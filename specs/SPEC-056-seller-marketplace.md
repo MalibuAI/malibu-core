@@ -1,6 +1,6 @@
 # SPEC-056 - Seller API-Key & Quota Marketplace
 
-**Version:** 0.4.2
+**Version:** 0.4.3
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/MalibuAI/malibu-core/issues/212
@@ -9,7 +9,7 @@ Issue: https://github.com/MalibuAI/malibu-core/issues/212
 {
   "spec_id": "SPEC-056",
   "title": "Seller API-Key & Quota Marketplace",
-  "version": "0.4.2",
+  "version": "0.4.3",
   "path": "specs/SPEC-056-seller-marketplace.md",
   "status": "draft",
   "owner": "@Augustas11",
@@ -26,7 +26,7 @@ Issue: https://github.com/MalibuAI/malibu-core/issues/212
     "verdict": "DECISION_REQUIRED",
     "owner": "@Augustas11",
     "issue": "https://github.com/Augustas11/macprovider/issues/2804",
-    "rationale": "SPEC-056 v0.4.2: the key vault, provider allowlist, prober, order book, seller routing, the public /v1/seller/* Gateway routes and the Gateway startup wiring (seller_marketplace.enabled, off by default, with the seller_marketplace_off runtime kill switch) are on main, with the Coordinator seller ledger (SPEC-005 Appendix H), which locks a bound payout wallet. v0.4.1 adds an operator-approved open-beta override permitting deploy/tee/docker-compose.prod.yaml to set self_serve: true while payout blast radius is bounded by an operator-managed seller treasury balance until R007-R009 ship. v0.4.0 adds wallet-first Console sellers (R003), partner and open seller tracks with a self_serve switch, and for open sellers trust levels, payout holds and ceilings (R007), provider-account binding and leaked-key screening (R008) and stolen-key reports (R009). Partners keep no hold. v0.4.2: the R007 Coordinator tracks, holds and level caps are implemented (SPEC-005 H.1); freeze, void, moving up, the Gateway side and R008-R009 are not."
+    "rationale": "SPEC-056 v0.4.3: the key vault, provider allowlist, prober, order book, seller routing, the public /v1/seller/* Gateway routes and the Gateway startup wiring (seller_marketplace.enabled, off by default, with the seller_marketplace_off runtime kill switch) are on main, with the Coordinator seller ledger (SPEC-005 Appendix H), which locks a bound payout wallet. v0.4.1 adds an operator-approved open-beta override permitting deploy/tee/docker-compose.prod.yaml to set self_serve: true while payout blast radius is bounded by an operator-managed seller treasury balance until R007-R009 ship. v0.4.0 adds wallet-first Console sellers (R003), partner and open seller tracks with a self_serve switch, and for open sellers trust levels, payout holds and ceilings (R007), provider-account binding and leaked-key screening (R008) and stolen-key reports (R009). Partners keep no hold. v0.4.2: the R007 Coordinator tracks, holds and level caps are implemented (SPEC-005 H.1); Coordinator freeze, unfreeze and void (R009 ledger part) are implemented; moving up, the Gateway side, the stolen-key report route and R008 are not."
   }
 }
 ```
@@ -45,7 +45,7 @@ needed.
 Out of scope: Mac provider onboarding (SPEC-003), hosted connectors, and any
 change to buyer pricing.
 
-### 1.1 Implementation status (v0.4.2)
+### 1.1 Implementation status (v0.4.3)
 
 | Area | Status | Where |
 |---|---|---|
@@ -64,7 +64,8 @@ change to buyer pricing.
 | Partner and open ledger tracks, trust levels, payout holds, payout caps (Coordinator) | on `main`, not deployed; the moving-up job is pending | R007; SPEC-005 Appendix H.1; `coordinator/internal/billing/seller_accounts.go` |
 | Open-track daily ceilings, order book track sync (Gateway) | not implemented | R004, R007 |
 | Provider-account binding, leaked-key screening | not implemented | R008 |
-| Stolen-key reports, seller freeze, void of unpaid earnings | not implemented | R009; SPEC-005 Appendix H |
+| Seller freeze, unfreeze, void of unpaid earnings (Coordinator) | on `main`, not deployed | R009; SPEC-005 Appendix H.1; `coordinator/internal/billing/seller_freeze.go` |
+| Stolen-key report route, automatic freeze (Gateway) | not implemented | R009 |
 
 ## 2. Dependencies and authority
 
@@ -564,8 +565,9 @@ fingerprint.
 
 ### SPEC-056-R009 - Stolen-key reports, freeze and void
 
-Contract added in v0.4.0. Not implemented. The freeze and void states are
-owned by SPEC-005 Appendix H.
+Contract added in v0.4.0. The Coordinator freeze, unfreeze and void are
+implemented (v0.4.3); the report route is not. The freeze and void states
+are owned by SPEC-005 Appendix H.
 
 - **Report route.** `POST /v1/seller/reports/stolen-key` takes a bounded JSON
   body (`<= 4 KiB`, over HTTPS only) `{provider_id, api_key}` with
@@ -661,6 +663,9 @@ None yet.
 
 ## 8. Changelog and history
 
+- 0.4.3 (2026-12-15): The Coordinator freeze, unfreeze and void of R009
+  are on `main` (SPEC-005 Appendix H.1 v0.6.44). The report route and the
+  Gateway automatic freeze are pending.
 - 0.4.2 (2026-12-15): The Coordinator ledger part of R007 is on `main`
   (SPEC-005 Appendix H.1 v0.6.43): tracks, levels, holds and payout caps.
   Freeze, void, the moving-up job and the Gateway parts are pending.

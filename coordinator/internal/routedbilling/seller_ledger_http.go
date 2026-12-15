@@ -170,6 +170,9 @@ var sellerLedgerErrs = []struct {
 	{billing.ErrSellerTransferVerifierUnavailable, 503, sellerErrSrv, "seller_transfer_verifier_unavailable", "Verifier unavailable"},
 	{billing.ErrSellerTransferVerificationFailed, 422, sellerErrInvalid, "seller_transfer_verification_failed", "Verification failed"},
 	{billing.ErrSellerTrackInvalid, 400, sellerErrInvalid, "seller_track_invalid", "Track must be partner or open"},
+	{billing.ErrSellerFrozen, 423, sellerErrInvalid, "seller_frozen", "Seller is frozen"},
+	{billing.ErrSellerVoidCaseConflict, 409, sellerErrInvalid, "seller_void_case_conflict", "case_id belongs to another seller"},
+	{billing.ErrSellerFreezeOperatorOnly, 403, "permission_error", "seller_freeze_operator_only", "Only an operator freezes a partner seller"},
 }
 
 func (s *Service) writeSellerLedgerError(w http.ResponseWriter, err error) {
@@ -193,6 +196,9 @@ type SellerAccountStore interface {
 	ListSellerAccountSnapshots(ctx context.Context) ([]billing.SellerAccountSnapshot, error)
 	SellerLedgerPublicConfig(ctx context.Context) (billing.SellerLedgerPublicConfig, error)
 	SetSellerTrack(ctx context.Context, in billing.SellerTrackChange, now time.Time) (billing.SellerAccount, error)
+	FreezeSeller(ctx context.Context, in billing.SellerFreeze, allowPartner bool, now time.Time) (billing.SellerAccount, error)
+	UnfreezeSeller(ctx context.Context, in billing.SellerUnfreeze, now time.Time) (billing.SellerAccount, error)
+	VoidSellerEarnings(ctx context.Context, in billing.SellerVoidRequest, now time.Time) (billing.SellerVoid, error)
 }
 
 type sellerTrackRequest struct {
@@ -223,7 +229,27 @@ var sellerLedgerRouteAuth = map[string]string{
 	"payouts/withdraw": "gateway", "payouts/submit": "gateway",
 	"payouts/fail": "gateway", "payouts/confirm": "gateway",
 	"accounts": "gateway_read", "config": "gateway_read",
-	"track": "operator",
+	"track": "operator", "unfreeze": "operator", "void": "operator",
+	"freeze": "gateway_or_operator", // Gateway: open sellers only (stolen-key report)
+}
+
+type sellerFreezeRequest struct {
+	SellerAccountID string `json:"seller_account_id"`
+	CaseID          string `json:"case_id"`
+	Reason          string `json:"reason"`
+}
+
+type sellerUnfreezeRequest struct {
+	SellerAccountID   string `json:"seller_account_id"`
+	CaseID            string `json:"case_id"`
+	RestoreTrustLevel bool   `json:"restore_trust_level,omitempty"`
+}
+
+type sellerVoidRequest struct {
+	SellerAccountID string `json:"seller_account_id"`
+	CaseID          string `json:"case_id"`
+	OfferID         string `json:"offer_id,omitempty"`
+	Reason          string `json:"reason"`
 }
 
 func (h sellerAccountsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -237,21 +263,22 @@ func (h sellerAccountsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 		h.svc.ServeHTTP(w, r)
 		return
 	}
-	isTrack := class == "operator"
 	svcTok := strings.TrimSpace(h.svc.cfg.GatewayServiceToken)
-	ok := svcTok != "" && auth.GatewayInternalBearerMatches(r.Header, svcTok) != auth.BearerKindNone
-	if !known {
-		if !ok {
-			writeError(w, http.StatusUnauthorized, "authentication_error", "unauthorized", "Unauthorized")
+	isGw := svcTok != "" && auth.GatewayInternalBearerMatches(r.Header, svcTok) != auth.BearerKindNone
+	isOp := h.operatorKey != "" && h.operatorKey != svcTok && auth.OperatorOnlyBearerMatches(r.Header, h.operatorKey)
+	ok := isGw
+	switch {
+	case !known:
+		if isGw {
+			writeError(w, http.StatusNotFound, "invalid_request_error", "not_found", "Not found")
 			return
 		}
-		writeError(w, http.StatusNotFound, "invalid_request_error", "not_found", "Not found")
-		return
+	case class == "operator":
+		ok = isOp
+	case class == "gateway_or_operator":
+		ok = isOp || isGw
 	}
-	if isTrack {
-		ok = h.operatorKey != "" && h.operatorKey != svcTok && auth.OperatorOnlyBearerMatches(r.Header, h.operatorKey)
-	}
-	if !ok {
+	if !known || !ok {
 		writeError(w, http.StatusUnauthorized, "authentication_error", "unauthorized", "Unauthorized")
 		return
 	}
@@ -260,9 +287,30 @@ func (h sellerAccountsHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusServiceUnavailable, "server_error", "seller_ledger_unavailable", "Seller ledger unavailable")
 		return
 	}
-	if isTrack {
+	now := h.svc.utcNow()
+	switch sub {
+	case "track":
 		serveSellerJSON(h.svc, w, r, func(q sellerTrackRequest) (any, error) {
-			return as.SetSellerTrack(r.Context(), billing.SellerTrackChange{SellerAccountID: q.SellerAccountID, Track: q.Track, PayoutCap24hCredits: q.PayoutCap24hCredits, Reason: q.Reason}, h.svc.utcNow())
+			return as.SetSellerTrack(r.Context(), billing.SellerTrackChange{SellerAccountID: q.SellerAccountID, Track: q.Track, PayoutCap24hCredits: q.PayoutCap24hCredits, Reason: q.Reason}, now)
+		})
+		return
+	case "freeze":
+		actor := billing.SellerActorGateway
+		if isOp {
+			actor = billing.SellerActorOperator
+		}
+		serveSellerJSON(h.svc, w, r, func(q sellerFreezeRequest) (any, error) {
+			return as.FreezeSeller(r.Context(), billing.SellerFreeze{SellerAccountID: q.SellerAccountID, CaseID: q.CaseID, Reason: q.Reason, Actor: actor}, isOp, now)
+		})
+		return
+	case "unfreeze":
+		serveSellerJSON(h.svc, w, r, func(q sellerUnfreezeRequest) (any, error) {
+			return as.UnfreezeSeller(r.Context(), billing.SellerUnfreeze{SellerAccountID: q.SellerAccountID, CaseID: q.CaseID, RestoreTrustLevel: q.RestoreTrustLevel}, now)
+		})
+		return
+	case "void":
+		serveSellerJSON(h.svc, w, r, func(q sellerVoidRequest) (any, error) {
+			return as.VoidSellerEarnings(r.Context(), billing.SellerVoidRequest{SellerAccountID: q.SellerAccountID, CaseID: q.CaseID, OfferID: q.OfferID, Reason: q.Reason}, now)
 		})
 		return
 	}

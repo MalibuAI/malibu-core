@@ -17828,15 +17828,29 @@
       "requirement_id": "SPEC-056-R009",
       "spec_id": "SPEC-056",
       "state": "pending",
-      "implementation": [],
-      "tests": [],
+      "implementation": [
+        "coordinator/internal/billing/seller_freeze.go:FreezeSeller",
+        "coordinator/internal/billing/seller_freeze.go:UnfreezeSeller",
+        "coordinator/internal/billing/seller_freeze.go:VoidSellerEarnings",
+        "coordinator/internal/billing/seller_ledger.go:sellerBalancesFullTx",
+        "coordinator/internal/payout/seller_worker.go:send"
+      ],
+      "tests": [
+        "coordinator/internal/billing/seller_freeze_test.go:TestSellerFreezeSavesPreFreezeOnceAndBlocksPayouts",
+        "coordinator/internal/billing/seller_freeze_test.go:TestSellerFreezePartnerOnlyByOperator",
+        "coordinator/internal/billing/seller_freeze_test.go:TestSellerVoidClampsPendingFirstAndIsIdempotent",
+        "coordinator/internal/billing/seller_freeze_test.go:TestSellerCaseIDSharedByFreezeAndVoid",
+        "coordinator/internal/billing/golden_db_trace_test.go:TestGoldenDBTrace_SellerLedgerHeld",
+        "coordinator/internal/payout/seller_worker_test.go:TestSellerWorkerFrozenSellerFailsQueuedWithoutBroadcast",
+        "coordinator/internal/routedbilling/seller_ledger_http_test.go:TestSellerLedgerHTTPTracksAndAuth"
+      ],
       "journeys": [],
       "evidence": [],
       "gap": {
         "verdict": "DECISION_REQUIRED",
         "owner": "@Augustas11",
         "issue": "https://github.com/Augustas11/macprovider/issues/2804",
-        "rationale": "Contract added in SPEC-056 v0.4.0 with SPEC-005 Appendix H.1: the unauthenticated stolen-key report route (offers go system:reported, key deny-listed, operator case), automatic freeze for open sellers only (partners are paged to an operator), and operator-only void of unpaid earnings. Not implemented."
+        "rationale": "Contract added in SPEC-056 v0.4.0 with SPEC-005 Appendix H.1: the unauthenticated stolen-key report route (offers go system:reported, key deny-listed, operator case), automatic freeze for open sellers only (partners are paged to an operator), and operator-only void of unpaid earnings. The Coordinator freeze, unfreeze and void (SPEC-005 H.1 v0.6.44) are implemented; the Gateway report route and automatic freeze are not."
       }
     }
   ]

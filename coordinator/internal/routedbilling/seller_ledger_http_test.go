@@ -158,6 +158,16 @@ func TestSellerLedgerHTTPRoutesAndLifecycle(t *testing.T) {
 	sp(pw, "s2", m{"amount_credits": 4_500_000}, 503, nil)
 	svc.cfg.SellerTransferVerifier = stubHTTPSTV{v: true}
 	sp(pc, "s2", m{"payout_id": p3.PayoutID, "tx_hash": tx3}, 200, nil)
+	// A frozen seller's withdraw is 423 seller_frozen.
+	if _, err := store.SeedSellerPartnerTracks(context.Background(), nil, true, t0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.FreezeSeller(context.Background(), billing.SellerFreeze{SellerAccountID: "s2", CaseID: "k", Reason: "report", Actor: billing.SellerActorOperator}, true, t0); err != nil {
+		t.Fatal(err)
+	}
+	if body := sp(pw, "s2", m{"amount_credits": 4_500_000}, 423, nil); !strings.Contains(body, "seller_frozen") {
+		t.Fatal(body)
+	}
 }
 
 func TestSellerLedgerHTTPTracksAndAuth(t *testing.T) {
@@ -188,9 +198,14 @@ func TestSellerLedgerHTTPTracksAndAuth(t *testing.T) {
 	call(http.MethodPost, "", "track", m{"seller_account_id": "p", "track": "partner", "reason": "x"}, 401)
 	// One route table, default deny: an unlisted sub-path never reaches a
 	// handler, and trailing-slash variants of operator routes are unknown.
-	call(http.MethodPost, svcTok, "freeze", m{"seller_account_id": "p"}, 404)
-	call(http.MethodPost, svcTok, "track/", m{"seller_account_id": "p"}, 404)
-	call(http.MethodPost, "", "freeze", m{"seller_account_id": "p"}, 401)
+	call(http.MethodPost, svcTok, "thaw", m{"seller_account_id": "p"}, 404)
+	call(http.MethodPost, svcTok, "freeze/", m{"seller_account_id": "p"}, 404)
+	call(http.MethodPost, "", "thaw", m{"seller_account_id": "p"}, 401)
+	// unfreeze and void are operator-only; freeze takes either credential.
+	for _, p := range []string{"unfreeze", "void"} {
+		call(http.MethodPost, svcTok, p, m{"seller_account_id": "s"}, 401)
+	}
+	call(http.MethodPost, "", "freeze", m{"seller_account_id": "s"}, 401)
 	// Gateway reads refuse the operator key and need GET.
 	call(http.MethodGet, opKey, "accounts", nil, 401)
 	call(http.MethodPost, svcTok, "config", m{}, 405)
@@ -210,6 +225,29 @@ func TestSellerLedgerHTTPTracksAndAuth(t *testing.T) {
 			t.Fatalf("accounts %s missing %s", body, want)
 		}
 	}
+	// The Gateway never freezes a partner; an operator may.
+	if body := call(http.MethodPost, svcTok, "freeze", m{"seller_account_id": "p", "case_id": "c1", "reason": "report"}, 403); !strings.Contains(body, "seller_freeze_operator_only") {
+		t.Fatal(body)
+	}
+	// Any freeze waits for the one-time partner seed.
+	if body := call(http.MethodPost, svcTok, "freeze", m{"seller_account_id": "f", "case_id": "c2", "reason": "report"}, 503); !strings.Contains(body, "seller_accounts_unavailable") {
+		t.Fatal(body)
+	}
+	call(http.MethodPost, opKey, "freeze", m{"seller_account_id": "p", "case_id": "c1", "reason": "review"}, 503)
+	if _, err := store.SeedSellerPartnerTracks(context.Background(), nil, true, time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)); err != nil {
+		t.Fatal(err)
+	}
+	call(http.MethodPost, opKey, "freeze", m{"seller_account_id": "p", "case_id": "c1", "reason": "review"}, 200)
+	call(http.MethodPost, svcTok, "freeze", m{"seller_account_id": "f", "case_id": "c2", "reason": "report"}, 200)
+	if body := call(http.MethodGet, svcTok, "accounts", nil, 200); !strings.Contains(body, `{"seller_account_id":"f","track":"open","trust_level":"new","frozen":true}`) {
+		t.Fatal(body)
+	}
+	call(http.MethodPost, opKey, "unfreeze", m{"seller_account_id": "p", "case_id": "c1"}, 200)
+	call(http.MethodPost, opKey, "void", m{"seller_account_id": "f", "case_id": "v1", "reason": "none"}, 200)
+	if body := call(http.MethodPost, opKey, "void", m{"seller_account_id": "p", "case_id": "v1", "reason": "x"}, 409); !strings.Contains(body, "seller_void_case_conflict") {
+		t.Fatal(body)
+	}
+	call(http.MethodPost, opKey, "void", m{"seller_account_id": "f", "case_id": "v2", "reason": "x", "amount_credits": 5}, 400)
 	var sum billing.SellerEarningsSummary
 	if err := json.Unmarshal([]byte(call(http.MethodPost, svcTok, "summary", m{"seller_account_id": "o"}, 200)), &sum); err != nil || sum.Track != "open" || sum.HoldWindowHours != 72 || sum.PayoutCap24h != 25_000_000 || sum.NextMatureAtUTC != nil {
 		t.Fatalf("summary %+v %v", sum, err)
@@ -217,4 +255,6 @@ func TestSellerLedgerHTTPTracksAndAuth(t *testing.T) {
 	// An operator key equal to the service token authorizes nothing operator-only.
 	svc = WithSellerAccounts(base, svcTok)
 	call(http.MethodPost, svcTok, "track", m{"seller_account_id": "p", "track": "open", "reason": "x"}, 401)
+	call(http.MethodPost, svcTok, "void", m{"seller_account_id": "f", "case_id": "v3", "reason": "x"}, 401)
+	call(http.MethodPost, svcTok, "freeze", m{"seller_account_id": "p", "case_id": "c4", "reason": "x"}, 403)
 }

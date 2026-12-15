@@ -154,6 +154,7 @@ type SellerEarningsSummary struct {
 	Frozen           bool                `json:"frozen"`
 	FrozenReason     string              `json:"frozen_reason,omitempty"`
 	NextMatureAtUTC  *string             `json:"next_mature_at_utc"`
+	VoidedCredits    int64               `json:"voided_credits"`
 	PayoutCap24h     int64               `json:"payout_cap_24h_credits"`
 }
 
@@ -188,7 +189,7 @@ func (s *Store) ensureSellerLedgerTables(ctx context.Context) error {
 		uidx + `idx_seller_payout_tx_attempts_hash ON seller_payout_tx_attempts(lower(tx_hash))`,
 		q + `seller_worker_leases (treasury TEXT PRIMARY KEY CHECK(treasury=lower(treasury)),holder_token TEXT NOT NULL,holder_host TEXT NOT NULL,holder_pid INTEGER NOT NULL,heartbeat_at_utc TEXT NOT NULL,acquired_at_utc TEXT NOT NULL,takeover_count INTEGER NOT NULL DEFAULT 0)`,
 		q + `seller_worker_controls (treasury TEXT PRIMARY KEY CHECK(treasury=lower(treasury)),paused INTEGER NOT NULL DEFAULT 0 CHECK(paused IN (0,1)),nonce_floor INTEGER NOT NULL DEFAULT -1,actor TEXT NOT NULL DEFAULT '',reason TEXT NOT NULL DEFAULT '',updated_at_utc TEXT NOT NULL)`,
-	}, sellerAccountDDL()...) {
+	}, append(sellerAccountDDL(), sellerVoidDDL()...)...) {
 		if _, err := s.db.ExecContext(ctx, stmt); err != nil {
 			return slErr("schema", err)
 		}
@@ -487,6 +488,11 @@ func (s *Store) precheckSellerPayout(ctx context.Context, sa, expAddr string, no
 	case expAddr != "" && !strings.EqualFold(w.PayoutAddress, expAddr):
 		return ErrSellerPayoutWalletMismatch
 	}
+	if acct, err := getSellerAccountTx(ctx, tx, sa); err != nil {
+		return err
+	} else if acct.Frozen {
+		return ErrSellerFrozen
+	}
 	_, avail, _, inFl, _, err := sellerBalancesTx(ctx, tx, sa, now)
 	switch {
 	case err != nil:
@@ -512,17 +518,30 @@ func getSellerPayoutWalletTx(ctx context.Context, q allowanceDB, sa string) (*Se
 }
 
 func sellerBalancesTx(ctx context.Context, q allowanceDB, sa string, now time.Time) (pend, avail, tot, inFl, paid int64, err error) {
-	var mat int64
-	if err = q.QueryRowContext(ctx, `SELECT COALESCE(SUM(CASE WHEN mature_at_utc>?2 THEN amount_credits ELSE 0 END),0),COALESCE(SUM(CASE WHEN mature_at_utc<=?2 THEN amount_credits ELSE 0 END),0),COALESCE(SUM(amount_credits),0) FROM seller_earnings WHERE seller_account_id=?1`, sa, formatSellerLedgerTime(now)).Scan(&pend, &mat, &tot); err != nil {
-		return 0, 0, 0, 0, 0, slErr("earnings", err)
+	b, err := sellerBalancesFullTx(ctx, q, sa, now)
+	return b.Pending, b.Available, b.Total, b.InFlight, b.Paid, err
+}
+
+// sellerBalances is a seller's balance split. Voids are allocated to earning
+// rows; Pending and Matured count only unvoided credit, and
+// in_flight + paid <= Matured.
+type sellerBalances struct {
+	Pending, Available, Total, InFlight, Paid, Voided, Matured int64
+}
+
+func sellerBalancesFullTx(ctx context.Context, q allowanceDB, sa string, now time.Time) (sellerBalances, error) {
+	var b sellerBalances
+	if err := q.QueryRowContext(ctx, `SELECT COALESCE(SUM(CASE WHEN v.mature_at_utc>?2 THEN v.amount_credits-COALESCE(v.amt,0) ELSE 0 END),0),COALESCE(SUM(CASE WHEN v.mature_at_utc<=?2 THEN v.amount_credits-COALESCE(v.amt,0) ELSE 0 END),0),COALESCE(SUM(v.amount_credits),0),COALESCE(SUM(COALESCE(v.amt,0)),0) FROM (SELECT e.mature_at_utc,e.amount_credits,(SELECT SUM(a.amount_credits) FROM seller_void_allocations a WHERE a.earning_id=e.earning_id) amt FROM seller_earnings e WHERE e.seller_account_id=?1) v`, sa, formatSellerLedgerTime(now)).Scan(&b.Pending, &b.Matured, &b.Total, &b.Voided); err != nil {
+		return b, slErr("earnings", err)
 	}
-	if err = q.QueryRowContext(ctx, `SELECT COALESCE(SUM(CASE WHEN status IN ('queued','submitted') THEN amount_credits ELSE 0 END),0),COALESCE(SUM(CASE WHEN status='paid' THEN amount_credits ELSE 0 END),0) FROM seller_payouts WHERE seller_account_id=?1`, sa).Scan(&inFl, &paid); err != nil {
-		return 0, 0, 0, 0, 0, slErr("payouts", err)
+	if err := q.QueryRowContext(ctx, `SELECT COALESCE(SUM(CASE WHEN status IN ('queued','submitted') THEN amount_credits ELSE 0 END),0),COALESCE(SUM(CASE WHEN status='paid' THEN amount_credits ELSE 0 END),0) FROM seller_payouts WHERE seller_account_id=?1`, sa).Scan(&b.InFlight, &b.Paid); err != nil {
+		return b, slErr("payouts", err)
 	}
-	if inFl+paid > mat {
-		return 0, 0, 0, 0, 0, fmt.Errorf("%w: %s mat=%d < in_flight=%d + paid=%d", ErrSellerLedgerInvariant, sa, mat, inFl, paid)
+	if b.InFlight+b.Paid > b.Matured {
+		return sellerBalances{}, fmt.Errorf("%w: %s unvoided mat=%d < in_flight=%d + paid=%d", ErrSellerLedgerInvariant, sa, b.Matured, b.InFlight, b.Paid)
 	}
-	return pend, mat - inFl - paid, tot, inFl, paid, nil
+	b.Available = b.Matured - b.InFlight - b.Paid
+	return b, nil
 }
 
 func clampSellerListLimit(limit int) int {
@@ -555,17 +574,17 @@ func (s *Store) GetSellerEarningsSummary(ctx context.Context, sa string, limit i
 	}
 	defer func() { _ = tx.Rollback() }()
 	var w *SellerPayoutWallet
-	var pend, avail, tot, inFl, paid int64
+	var b sellerBalances
 	var acct SellerAccount
 	var pol SellerLedgerPublicConfig
 	var next sql.NullString
 	if err := sellerLedgerSteps(
 		func() error { w, err = getSellerPayoutWalletTx(ctx, tx, sa); return err },
-		func() error { pend, avail, tot, inFl, paid, err = sellerBalancesTx(ctx, tx, sa, now); return err },
+		func() error { b, err = sellerBalancesFullTx(ctx, tx, sa, now); return err },
 		func() error { acct, err = getSellerAccountTx(ctx, tx, sa); return err },
 		func() error { pol, err = sellerLedgerPolicyTx(ctx, tx); return err },
 		func() error {
-			return slErr("next mature", tx.QueryRowContext(ctx, `SELECT MIN(mature_at_utc) FROM seller_earnings WHERE seller_account_id=? AND mature_at_utc>?`, sa, formatSellerLedgerTime(now)).Scan(&next))
+			return slErr("next mature", tx.QueryRowContext(ctx, `SELECT MIN(e.mature_at_utc) FROM seller_earnings e WHERE e.seller_account_id=? AND e.mature_at_utc>? AND e.amount_credits>COALESCE((SELECT SUM(a.amount_credits) FROM seller_void_allocations a WHERE a.earning_id=e.earning_id),0)`, sa, formatSellerLedgerTime(now)).Scan(&next))
 		},
 	); err != nil {
 		return SellerEarningsSummary{}, err
@@ -589,7 +608,7 @@ func (s *Store) GetSellerEarningsSummary(ctx context.Context, sa string, limit i
 	); err != nil {
 		return SellerEarningsSummary{}, err
 	}
-	out := SellerEarningsSummary{SellerAccountID: sa, Wallet: w, PendingCredits: pend, AvailableCredits: avail, TotalEarned: tot, InFlightCredits: inFl, PaidCredits: paid, MinPayoutCredits: MinSellerPayoutCredits, HoldWindowHours: int(sellerHoldFor(pol, acct) / time.Hour), RecentEarnings: es,
+	out := SellerEarningsSummary{SellerAccountID: sa, Wallet: w, PendingCredits: b.Pending, AvailableCredits: b.Available, TotalEarned: b.Total, InFlightCredits: b.InFlight, PaidCredits: b.Paid, VoidedCredits: b.Voided, MinPayoutCredits: MinSellerPayoutCredits, HoldWindowHours: int(sellerHoldFor(pol, acct) / time.Hour), RecentEarnings: es,
 		Track: acct.Track, TrustLevel: acct.TrustLevel, Frozen: acct.Frozen, FrozenReason: acct.FrozenReason, PayoutCap24h: sellerPayoutCap24hFor(pol, acct, DefaultMaxSellerPayoutPerSeller24hCredits)}
 	if next.Valid {
 		out.NextMatureAtUTC = strPtr(next.String)
@@ -702,6 +721,9 @@ func (s *Store) RequestSellerPayout(ctx context.Context, in SellerPayoutRequest)
 		acct, err := getSellerAccountTx(ctx, c, sa)
 		if err != nil {
 			return err
+		}
+		if acct.Frozen {
+			return ErrSellerFrozen
 		}
 		pol, err := sellerLedgerPolicyTx(ctx, c)
 		if err != nil {
@@ -883,6 +905,12 @@ func (s *Store) markSellerPayoutSubmitted(ctx context.Context, pid, txHash strin
 				return checkSellerWorkerLeaseTx(ctx, c, cur.TreasuryAddress, leaseToken)
 			},
 			func() error { _, _, _, _, _, err := sellerBalancesTx(ctx, c, cur.SellerAccountID, now); return err },
+			func() error {
+				if a, err := getSellerAccountTx(ctx, c, cur.SellerAccountID); err != nil || !a.Frozen {
+					return err
+				}
+				return ErrSellerFrozen
+			},
 			func() error { return ensureSellerPayoutWalletSafeTx(ctx, c, cur.SellerAccountID, cur.PayoutAddress) },
 			func() error { return checkTreasuryNonceUnusedTx(ctx, c, cur.TreasuryAddress, nonce) },
 			func() error { return recordSellerPayoutAttemptTx(ctx, c, pid, ntx, st) },

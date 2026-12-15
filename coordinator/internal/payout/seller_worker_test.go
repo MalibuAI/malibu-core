@@ -280,6 +280,15 @@ func TestSellerWorkerPersistsBeforeBroadcastThenConfirms(t *testing.T) {
 	}
 }
 
+func TestSellerWorkerFrozenSellerFailsQueuedWithoutBroadcast(t *testing.T) {
+	h := newSWHarness(t, swQueued("p1", 5_000_000))
+	h.l.markErr = billing.ErrSellerFrozen
+	h.run(t)
+	if got := strings.Join(h.ops, ","); got != "mark:p1,fail:p1" || h.l.failed["p1"] != billing.SellerFrozenFailureReason {
+		t.Fatalf("ops = %s failed=%v", got, h.l.failed)
+	}
+}
+
 func TestSellerWorkerMarkFailureNeverBroadcasts(t *testing.T) {
 	h := newSWHarness(t, swQueued("p1", 5_000_000))
 	h.l.markErr = errors.New("database is locked")

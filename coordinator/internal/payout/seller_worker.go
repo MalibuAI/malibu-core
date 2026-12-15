@@ -539,6 +539,9 @@ func (w *SellerWorker) send(ctx context.Context, p billing.SellerPayout, nonceFl
 			if gErr == nil && cur.Status == billing.SellerPayoutStatusQueued && sellerTerminalMarkErr(err) {
 				return w.fail(cctx, p, "seller_worker_wallet_rejected")
 			}
+			if gErr == nil && cur.Status == billing.SellerPayoutStatusQueued && errors.Is(err, billing.ErrSellerFrozen) {
+				return w.fail(cctx, p, billing.SellerFrozenFailureReason) // frozen after queueing: never broadcast
+			}
 			if errors.Is(err, billing.ErrSellerWorkerLeaseLost) {
 				w.held = false
 			}

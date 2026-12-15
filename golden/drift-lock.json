@@ -229,7 +229,7 @@
     },
     "seller-ledger": {
       "spec_file": "golden/specs/seller-ledger.spec.json",
-      "spec_sha256": "88a092c8342a0f0e25f9e28b1cf4da84f1d4257159aa25fed28b4d330144e6b1",
+      "spec_sha256": "0a685c2c8564940635b20fdf0e74bce9cb62351b8ca02498a7bfba28ae05e715",
       "broken_config": "golden/specs/seller-ledger.broken.json",
       "broken_sha256": "42f0069d07e611d4c4266ff2ec68bfaa4493566e4d002047f9eae6ecd8a90c78",
       "modeled_files": [
@@ -237,6 +237,7 @@
         "coordinator/internal/billing/crypto_headroom.go",
         "coordinator/internal/billing/seller_ledger.go",
         "coordinator/internal/billing/seller_accounts.go",
+        "coordinator/internal/billing/seller_freeze.go",
         "coordinator/internal/config/seller_ledger.go",
         "coordinator/internal/billing/routed_billing.go",
         "coordinator/internal/eip55/eip55.go",

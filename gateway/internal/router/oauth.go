@@ -183,6 +183,9 @@ func (s *Server) handleGitHubCallback(w http.ResponseWriter, r *http.Request) {
 		s.redirectOAuthReturn(w, r, returnTo, "no_key")
 		return
 	}
+	if action != oauthActionSellerBind {
+		fragment = s.optionalSellerBindFragment(r, returnTo, account.AccountID)
+	}
 	// The key is created when the console exchanges the handoff, so a failure
 	// here leaves no key behind.
 	if err := s.redirectOAuthHandoff(r.Context(), w, r, returnTo, account.AccountID, keyAction, extra, fragment); err != nil {

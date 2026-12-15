@@ -3,6 +3,7 @@ package router
 import (
 	"context"
 	"crypto/rand"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -34,6 +35,7 @@ type sellerAPIEnv struct {
 	console  string // GitHub-linked console key
 	plain    string // account key without a GitHub identity
 	sm       *SellerMarket
+	smPath   string // seller store SQLite file
 	mu       sync.Mutex
 	wallet   string           // Coordinator-bound wallet
 	ledger   []map[string]any // ledger request bodies, by path suffix in "path"
@@ -95,7 +97,8 @@ func newSellerAPIEnvGitHub(t *testing.T, enabled bool, githubID string) *sellerA
 	opts := []Option{func(s *Server) { e.srv = s }}
 	if enabled {
 		ctx := context.Background()
-		store, err := sellermarket.OpenStore(ctx, filepath.Join(t.TempDir(), "seller.db"))
+		e.smPath = filepath.Join(t.TempDir(), "seller.db")
+		store, err := sellermarket.OpenStore(ctx, e.smPath)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -496,8 +499,13 @@ func sellerBindOAuth(t *testing.T, h http.Handler) *url.URL {
 
 func sellerBindOAuthTo(t *testing.T, h http.Handler, returnTo string) *url.URL {
 	t.Helper()
+	return oauthActionTo(t, h, "seller_bind", returnTo)
+}
+
+func oauthActionTo(t *testing.T, h http.Handler, action, returnTo string) *url.URL {
+	t.Helper()
 	start := httptest.NewRecorder()
-	h.ServeHTTP(start, httptest.NewRequest(http.MethodGet, "/auth/github/start?action=seller_bind&return_to="+url.QueryEscape(returnTo)+
+	h.ServeHTTP(start, httptest.NewRequest(http.MethodGet, "/auth/github/start?action="+action+"&return_to="+url.QueryEscape(returnTo)+
 		"&redirect_uri="+url.QueryEscape("https://api.malibu.tech/auth/github/callback"), nil))
 	loc, err := url.Parse(start.Header().Get("Location"))
 	if start.Code != http.StatusFound || err != nil {
@@ -575,6 +583,89 @@ func TestSellerBindOAuthDropsPresetReturnParams(t *testing.T) {
 	if back.Query().Get("keep") != "1" || back.Query().Get("handoff") != "" || back.Query().Get("seller_bind") != "" || back.Query().Get("error") != "" ||
 		fragmentTicket(back) == "evil" || !strings.HasPrefix(fragmentTicket(back), sellermarket.SellerBindTicketPrefix) {
 		t.Fatalf("preset return_to params survived: %s", back)
+	}
+}
+
+// A key-issuing Console sign-in (action=mint, or a new account) also carries
+// a best-effort seller bind ticket, so a new seller signs in with GitHub once.
+func TestMintSignInCarriesSellerBindTicket(t *testing.T) {
+	e := newSellerAPIEnv(t, true)
+	back := oauthActionTo(t, e.h, "mint", testReturnTo)
+	ticket := fragmentTicket(back)
+	if back.Query().Get("handoff") == "" || !strings.HasPrefix(ticket, sellermarket.SellerBindTicketPrefix) || back.Query().Get("seller_bind") != "" {
+		t.Fatalf("mint sign-in with the marketplace on: %s", back)
+	}
+	priv, _ := secp256k1.GeneratePrivateKey()
+	addr, nonce, sig := e.signedChallenge(t, priv)
+	body := map[string]any{"payout_address": addr, "nonce": nonce, "signature": sig}
+	if status, out := e.doWith(t, http.MethodPost, "/v1/seller/payout-wallet", e.console, map[string]string{SellerBindTicketHeader: ticket}, body); status != http.StatusOK || out["payout_address"] != addr {
+		t.Fatalf("bind with the mint sign-in ticket: %d %v", status, out)
+	}
+	// A plain sign-in by a new GitHub user gets one too.
+	n := newSellerAPIEnvGitHub(t, true, "555")
+	if back := oauthActionTo(t, n.h, "", testReturnTo); back.Query().Get("handoff") == "" || !strings.HasPrefix(fragmentTicket(back), sellermarket.SellerBindTicketPrefix) {
+		t.Fatalf("new-account sign-in with the marketplace on: %s", back)
+	}
+}
+
+func TestMintSignInWithoutMarketplaceHasNoTicket(t *testing.T) {
+	e := newSellerAPIEnv(t, false)
+	if back := oauthActionTo(t, e.h, "mint", testReturnTo); back.Query().Get("handoff") == "" || back.Fragment != "" || back.Query().Get("error") != "" {
+		t.Fatalf("mint sign-in with the marketplace off: %s", back)
+	}
+	p := newSellerAPIEnv(t, true)
+	p.srv.mu.Lock()
+	p.srv.cfg.KillSwitch.SellerMarketplaceOff = true
+	p.srv.mu.Unlock()
+	if back := oauthActionTo(t, p.h, "mint", testReturnTo); back.Query().Get("handoff") == "" || back.Fragment != "" {
+		t.Fatalf("mint sign-in with the marketplace paused: %s", back)
+	}
+}
+
+func TestMintSignInKeepsPresetReturnFragment(t *testing.T) {
+	e := newSellerAPIEnv(t, true)
+	back := oauthActionTo(t, e.h, "mint", testReturnTo+"#/auth/callback?a=%2F")
+	if back.Query().Get("handoff") == "" || back.EscapedFragment() != "/auth/callback?a=%2F" || fragmentTicket(back) != "" {
+		t.Fatalf("mint sign-in must keep a hash-routed return_to: %s", back)
+	}
+}
+
+func TestMintSignInTicketFailureDoesNotBlockLogin(t *testing.T) {
+	e := newSellerAPIEnv(t, true)
+	_ = e.sm.Store.Close()
+	if back := oauthActionTo(t, e.h, "mint", testReturnTo); back.Query().Get("handoff") == "" || back.Fragment != "" || back.Query().Get("error") != "" {
+		t.Fatalf("mint sign-in with a failing ticket store: %s", back)
+	}
+}
+
+// A seller store held by another writer (busy, not failed) must not hold up
+// the sign-in past optionalSellerBindTimeout; the store's own busy timeout
+// is 5 s.
+func TestMintSignInLockedTicketStoreDoesNotStallLogin(t *testing.T) {
+	e := newSellerAPIEnv(t, true)
+	db, err := sql.Open("sqlite", e.smPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	conn, err := db.Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(context.Background(), `BEGIN IMMEDIATE`); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = conn.ExecContext(context.Background(), `ROLLBACK`)
+		_ = conn.Close()
+	})
+	start := time.Now()
+	back := oauthActionTo(t, e.h, "mint", testReturnTo)
+	if elapsed := time.Since(start); elapsed < optionalSellerBindTimeout || elapsed > optionalSellerBindTimeout+2*time.Second {
+		t.Fatalf("mint sign-in with a locked ticket store took %s; want about %s", elapsed, optionalSellerBindTimeout)
+	}
+	if back.Query().Get("handoff") == "" || back.Fragment != "" || back.Query().Get("error") != "" {
+		t.Fatalf("mint sign-in with a locked ticket store: %s", back)
 	}
 }
 

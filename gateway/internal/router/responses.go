@@ -30,14 +30,15 @@ type responsesAdapter struct {
 	requestID string
 	now       func() time.Time
 
-	model             string
-	instructions      *string
-	maxOutputTokens   *int64
-	stream            bool
-	tools             []map[string]any
-	toolChoice        any
-	textFormat        any
-	parallelToolCalls bool
+	model               string
+	instructions        *string
+	maxOutputTokens     *int64
+	origMaxOutputTokens *int64
+	stream              bool
+	tools               []map[string]any
+	toolChoice          any
+	textFormat          any
+	parallelToolCalls   bool
 	// promptCacheKey partitions the auto-prefix conversation key; it is not
 	// forwarded in the translated chat body.
 	promptCacheKey string
@@ -139,6 +140,21 @@ func newResponsesAdapter(dst http.ResponseWriter, requestID string, now func() t
 func responsesAdapterFromContext(ctx context.Context) *responsesAdapter {
 	adapter, _ := ctx.Value(responsesAdapterContextKey{}).(*responsesAdapter)
 	return adapter
+}
+
+func (a *responsesAdapter) setEffectiveMaxOutputTokens(limit int64) {
+	if a == nil || limit <= 0 {
+		return
+	}
+	v := limit
+	a.maxOutputTokens = &v
+}
+
+func (a *responsesAdapter) resetForFallbackAttempt() {
+	if a == nil {
+		return
+	}
+	a.maxOutputTokens = a.origMaxOutputTokens
 }
 
 func writeResponsesTranslationError(w http.ResponseWriter, status int, err *responsesTranslationError) {
@@ -438,6 +454,7 @@ func (a *responsesAdapter) translateRequest(body []byte) ([]byte, *responsesTran
 	a.promptCacheKey = promptCacheKeyString(req.PromptCacheKey)
 	a.instructions = req.Instructions
 	a.maxOutputTokens = req.MaxOutputTokens
+	a.origMaxOutputTokens = req.MaxOutputTokens
 	a.stream = req.Stream
 	a.tools = responsesToolsEchoFromChatTools(chatTools)
 	a.toolChoice = req.ToolChoice

@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
@@ -1007,6 +1008,7 @@ func (s *Server) coordinatorServesModel(ctx context.Context, model string) (bool
 }
 
 type routedBillingAdmitRequest struct {
+	HoldID               string `json:"hold_id,omitempty"`
 	AccountID            string `json:"account_id"`
 	RequestID            string `json:"request_id"`
 	Model                string `json:"model"`
@@ -1014,6 +1016,7 @@ type routedBillingAdmitRequest struct {
 	Day                  string `json:"day"`
 	MaxPromptTokensBound int64  `json:"max_prompt_tokens_bound"`
 	MaxOutputTokensBound int64  `json:"max_output_tokens_bound"`
+	ClampOutputTokens    bool   `json:"clamp_output_tokens,omitempty"`
 	// KeyID is the calling API key (SPEC-052-R006); the coordinator decodes
 	// this body strictly, so it must run a version that knows the field.
 	KeyID string `json:"key_id,omitempty"`
@@ -1029,6 +1032,7 @@ type routedBillingAdmitResponse struct {
 	NormalizedModel   string `json:"normalized_model"`
 	Funding           string `json:"funding"`
 	Day               string `json:"day"`
+	MaxOutputTokens   int64  `json:"max_output_tokens,omitempty"`
 	BoundCredits      int64  `json:"bound_credits"`
 	PromoBoundCredits int64  `json:"promo_bound_credits,omitempty"`
 	StripeFunded      bool   `json:"stripe_funded,omitempty"`
@@ -1116,10 +1120,12 @@ type routedBillingCloseResponse struct {
 }
 
 type routedBillingHTTPError struct {
-	Status  int
-	Type    string
-	Code    string
-	Message string
+	Status    int
+	Type      string
+	Code      string
+	Message   string
+	RawStatus int
+	RawCode   string
 }
 
 func (e *routedBillingHTTPError) Error() string {
@@ -1135,10 +1141,126 @@ func (s *Server) admitRoutedBilling(ctx context.Context, req routedBillingAdmitR
 	if strings.TrimSpace(out.HoldID) == "" {
 		return routedBillingAdmitResponse{}, &routedBillingHTTPError{
 			Status: http.StatusServiceUnavailable, Type: "server_error", Code: "routed_billing_unavailable",
-			Message: "Coordinator routed billing returned incomplete admission response",
+			Message: "Coordinator routed billing returned incomplete admission response", RawStatus: http.StatusOK,
 		}
 	}
 	return out, nil
+}
+
+func newGatewayRoutedHoldID() (string, error) {
+	var buf [16]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return "", err
+	}
+	return "rh_" + hex.EncodeToString(buf[:]), nil
+}
+
+// admitRoutedBillingWithBalanceClamp attempts a standard routed admission first,
+// and on a balance, allowance, or key-budget refusal with MaxOutputTokensBound > 1,
+// retries once with ClampOutputTokens=true and a fresh gateway-generated hold_id
+// so high-max-output models remain usable without colliding with RequestID retries
+// (MalibuAI/malibu-core#268).
+func (s *Server) admitRoutedBillingWithBalanceClamp(ctx context.Context, req routedBillingAdmitRequest) (routedBillingAdmitResponse, *routedBillingHTTPError) {
+	req.HoldID = ""
+	req.ClampOutputTokens = false
+	ctx1, cancel1 := context.WithTimeout(ctx, routedBillingTimeout)
+	resp, err := s.admitRoutedBilling(ctx1, req)
+	cancel1()
+	if err == nil {
+		return resp, nil
+	}
+	if (err.Code != "insufficient_balance" && err.Code != "allowance_exhausted" && err.Code != "key_budget_exceeded") || req.MaxOutputTokensBound <= 1 {
+		return routedBillingAdmitResponse{}, err
+	}
+	clampHoldID, idErr := newGatewayRoutedHoldID()
+	if idErr != nil {
+		return routedBillingAdmitResponse{}, &routedBillingHTTPError{
+			Status:  http.StatusServiceUnavailable,
+			Type:    "server_error",
+			Code:    "routed_billing_unavailable",
+			Message: "Failed to allocate clamped routed billing hold id",
+		}
+	}
+	clampReq := req
+	clampReq.HoldID = clampHoldID
+	clampReq.ClampOutputTokens = true
+	ctx2, cancel2 := context.WithTimeout(ctx, routedBillingTimeout)
+	resp2, err2 := s.admitRoutedBilling(ctx2, clampReq)
+	cancel2()
+	if err2 == nil {
+		if strings.TrimSpace(resp2.HoldID) == "" || resp2.MaxOutputTokens <= 0 || resp2.MaxOutputTokens > req.MaxOutputTokensBound {
+			cancelHoldID := strings.TrimSpace(resp2.HoldID)
+			if cancelHoldID == "" {
+				cancelHoldID = clampHoldID
+			}
+			s.cancelPreDispatchRoutedHold(req, cancelHoldID, "invalid_clamped_admit", resp2.Funding, resp2.Day, false)
+			return routedBillingAdmitResponse{}, &routedBillingHTTPError{
+				Status:  http.StatusServiceUnavailable,
+				Type:    "server_error",
+				Code:    "routed_billing_unavailable",
+				Message: "Coordinator routed billing returned invalid clamped token bound",
+			}
+		}
+		return resp2, nil
+	}
+	// Attempt 1 already validated the base JSON schema on the coordinator, so a
+	// 400 invalid_request_body on Attempt 2 (which adds only hold_id and
+	// clamp_output_tokens) uniquely identifies an older DisallowUnknownFields coordinator.
+	if err2.RawStatus == http.StatusBadRequest && err2.RawCode == "invalid_request_body" {
+		return routedBillingAdmitResponse{}, err
+	}
+	if err2.RawStatus < 400 || err2.RawStatus >= 500 {
+		s.cancelPreDispatchRoutedHold(req, clampHoldID, "admit_retry_ambiguous", req.Funding, req.Day, true)
+	}
+	return routedBillingAdmitResponse{}, err2
+}
+
+// cancelPreDispatchRoutedHold performs best-effort zero-credit cancellation by
+// holdID for a hold that never dispatched upstream (invalid_clamped_admit or
+// admit_retry_ambiguous), journaling EffectRoutedClose under a hold-scoped
+// RequestID so it can never collide with a subsequent buyer retry reusing
+// req.RequestID / Idempotency-Key.
+func (s *Server) cancelPreDispatchRoutedHold(req routedBillingAdmitRequest, holdID, reason, funding, day string, journalOnNotFound bool) {
+	var cancelErr *routedBillingHTTPError
+	for attempt := 0; attempt < 2; attempt++ {
+		closeCtx, closeCancel := context.WithTimeout(context.Background(), routedBillingTimeout)
+		cancelErr = s.closeRoutedBilling(closeCtx, routedBillingCloseRequest{
+			HoldID:       holdID,
+			SettleReason: reason,
+		})
+		closeCancel()
+		isTerminal4xx := cancelErr != nil && cancelErr.RawStatus >= 400 && cancelErr.RawStatus < 500 && cancelErr.RawStatus != http.StatusTooManyRequests
+		if cancelErr == nil || cancelErr.Status == http.StatusNotFound || cancelErr.Status == http.StatusConflict || isTerminal4xx {
+			break
+		}
+	}
+	if cancelErr == nil || cancelErr.Status == http.StatusConflict || (!journalOnNotFound && cancelErr.Status == http.StatusNotFound) {
+		return
+	}
+	if s.journal != nil {
+		if wErr := s.journal.WriteEffect(journal.Record{
+			Version:            journal.RecordVersion,
+			Kind:               journal.KindEffect,
+			AccountID:          req.AccountID,
+			RequestID:          req.RequestID + ":hold:" + holdID,
+			Effect:             journal.EffectRoutedClose,
+			WrittenAtUnixMS:    s.now().UTC().UnixMilli(),
+			RoutedHoldID:       holdID,
+			RoutedUseBound:     false,
+			RoutedSettleReason: reason,
+			RoutedModel:        req.Model,
+			RoutedFunding:      funding,
+			RoutedDay:          day,
+		}); wErr != nil {
+			slog.Warn("failed to journal zero-credit cancel for pre-dispatch routed hold",
+				"account_id", req.AccountID, "request_id", req.RequestID, "hold_id", holdID, "reason", reason, "close_error", cancelErr, "journal_error", wErr)
+		}
+		return
+	}
+	if cancelErr.Status != http.StatusNotFound {
+		slog.Warn("failed to cancel pre-dispatch routed hold",
+			"account_id", req.AccountID, "request_id", req.RequestID, "hold_id", holdID, "reason", reason, "error", cancelErr)
+	}
 }
 
 func (s *Server) closeRoutedBilling(ctx context.Context, req routedBillingCloseRequest) *routedBillingHTTPError {
@@ -1230,7 +1352,7 @@ func (s *Server) callRoutedBillingJSON(ctx context.Context, path string, payload
 	if call.transportFailed || call.status >= 500 {
 		return &routedBillingHTTPError{
 			Status: http.StatusServiceUnavailable, Type: "server_error", Code: "routed_billing_unavailable",
-			Message: "Coordinator routed billing unavailable",
+			Message: "Coordinator routed billing unavailable", RawStatus: call.status,
 		}
 	}
 	if call.status >= 200 && call.status < 300 {
@@ -1238,7 +1360,7 @@ func (s *Server) callRoutedBillingJSON(ctx context.Context, path string, payload
 			if err := json.Unmarshal(call.body, out); err != nil {
 				return &routedBillingHTTPError{
 					Status: http.StatusServiceUnavailable, Type: "server_error", Code: "routed_billing_unavailable",
-					Message: "Coordinator routed billing response invalid",
+					Message: "Coordinator routed billing response invalid", RawStatus: call.status,
 				}
 			}
 		}
@@ -1247,7 +1369,7 @@ func (s *Server) callRoutedBillingJSON(ctx context.Context, path string, payload
 	if call.status == http.StatusNotFound && path == routedBillingAdmitPath {
 		return &routedBillingHTTPError{
 			Status: http.StatusServiceUnavailable, Type: "server_error", Code: "routed_billing_unavailable",
-			Message: "Coordinator routed billing endpoint unavailable",
+			Message: "Coordinator routed billing endpoint unavailable", RawStatus: call.status,
 		}
 	}
 	var env struct {
@@ -1260,29 +1382,31 @@ func (s *Server) callRoutedBillingJSON(ctx context.Context, path string, payload
 	_ = json.Unmarshal(call.body, &env)
 	switch env.Error.Code {
 	case "routed_model_unpriced":
-		return &routedBillingHTTPError{Status: http.StatusBadRequest, Type: "invalid_request_error", Code: "routed_model_unpriced", Message: "Routed model has no active pricing"}
+		return &routedBillingHTTPError{Status: http.StatusBadRequest, Type: "invalid_request_error", Code: "routed_model_unpriced", Message: "Routed model has no active pricing", RawStatus: call.status, RawCode: env.Error.Code}
 	case "insufficient_balance", "key_budget_exceeded", "allowance_exhausted":
 		st, typ, code, msg := buyerBalanceRefusal(env.Error.Code, "routed request")
-		return &routedBillingHTTPError{Status: st, Type: typ, Code: code, Message: msg}
+		return &routedBillingHTTPError{Status: st, Type: typ, Code: code, Message: msg, RawStatus: call.status, RawCode: env.Error.Code}
 	case "model_not_allowed_for_key":
-		return &routedBillingHTTPError{Status: http.StatusForbidden, Type: "permission_error", Code: "model_not_allowed_for_key", Message: keyModelNotAllowedMessage}
+		return &routedBillingHTTPError{Status: http.StatusForbidden, Type: "permission_error", Code: "model_not_allowed_for_key", Message: keyModelNotAllowedMessage, RawStatus: call.status, RawCode: env.Error.Code}
 	case "routed_model_billing_unsupported":
-		return &routedBillingHTTPError{Status: http.StatusForbidden, Type: "permission_error", Code: "routed_model_billing_unsupported", Message: "Account billing mode is unsupported on routed models"}
+		return &routedBillingHTTPError{Status: http.StatusForbidden, Type: "permission_error", Code: "routed_model_billing_unsupported", Message: "Account billing mode is unsupported on routed models", RawStatus: call.status, RawCode: env.Error.Code}
 	case "plan_slots_busy":
-		return &routedBillingHTTPError{Status: http.StatusTooManyRequests, Type: "rate_limit_exceeded", Code: "plan_slots_busy", Message: "Both Unlimited plan agent slots are busy; retry when one finishes"}
+		return &routedBillingHTTPError{Status: http.StatusTooManyRequests, Type: "rate_limit_exceeded", Code: "plan_slots_busy", Message: "Both Unlimited plan agent slots are busy; retry when one finishes", RawStatus: call.status, RawCode: env.Error.Code}
 	case "routed_hold_conflict":
-		return &routedBillingHTTPError{Status: http.StatusConflict, Type: "invalid_request_error", Code: "duplicate_request_id", Message: "Request ID has already been used"}
+		return &routedBillingHTTPError{Status: http.StatusConflict, Type: "invalid_request_error", Code: "duplicate_request_id", Message: "Request ID has already been used", RawStatus: call.status, RawCode: env.Error.Code}
 	case "routed_hold_not_found":
-		return &routedBillingHTTPError{Status: http.StatusNotFound, Type: "invalid_request_error", Code: "routed_hold_not_found", Message: "Routed hold not found"}
+		return &routedBillingHTTPError{Status: http.StatusNotFound, Type: "invalid_request_error", Code: "routed_hold_not_found", Message: "Routed hold not found", RawStatus: call.status, RawCode: env.Error.Code}
 	default:
 		if path == routedBillingAdmitPath {
 			return &routedBillingHTTPError{
 				Status: http.StatusServiceUnavailable, Type: "server_error", Code: "routed_billing_unavailable",
-				Message: "Coordinator routed billing rejected admission",
+				Message:   "Coordinator routed billing rejected admission",
+				RawStatus: call.status, RawCode: env.Error.Code,
 			}
 		}
 		return &routedBillingHTTPError{
 			Status: call.status, Type: env.Error.Type, Code: env.Error.Code, Message: env.Error.Message,
+			RawStatus: call.status, RawCode: env.Error.Code,
 		}
 	}
 }
@@ -2815,8 +2939,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		}
 	}
 
-	admitCtx, admitCancel := context.WithTimeout(context.Background(), routedBillingTimeout)
-	admitResp, admitErr := s.admitRoutedBilling(admitCtx, routedBillingAdmitRequest{
+	admitResp, admitErr := s.admitRoutedBillingWithBalanceClamp(context.Background(), routedBillingAdmitRequest{
 		AccountID:            subject.AccountID,
 		RequestID:            reqID,
 		Model:                modelCfg.ID,
@@ -2827,7 +2950,6 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		KeyID:                subject.KeyID,
 		VideoInput:           videoMeter,
 	})
-	admitCancel()
 	if admitErr != nil {
 		// Only a definite 4xx refusal proves no hold exists. A transport
 		// failure, coordinator 5xx or unreadable response may have created a
@@ -2872,6 +2994,11 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 	}
 	if onCommit != nil {
 		onCommit()
+	}
+	clamped := false
+	if admitResp.MaxOutputTokens > 0 && admitResp.MaxOutputTokens < effectiveMaxTokens {
+		effectiveMaxTokens = admitResp.MaxOutputTokens
+		clamped = true
 	}
 	if spillover {
 		demand.resetForRoutedSpillover()
@@ -2998,6 +3125,24 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 	}
 	closeHold := func(promptTok, cachedTok, compTok int64, useBound bool, reason string) {
 		closeHoldWithVisual(promptTok, cachedTok, compTok, 0, useBound, reason)
+	}
+	if clamped {
+		rebuiltBody, rebuiltCustomTools, rebuildErr := buildRoutedRequestPayloadDetailed(rawBody, chat, modelCfg, primaryUpstreamID, effectiveMaxTokens, cacheKey, nativeHints, anthropicCacheSaltFor(subject.CacheScope, cacheKey))
+		if rebuildErr != nil {
+			closeHold(0, 0, 0, false, "clamped_rebuild_failed")
+			demand.markGatewayFailure(http.StatusServiceUnavailable, "routed_billing_unavailable")
+			writeError(w, http.StatusServiceUnavailable, "server_error", "routed_billing_unavailable", "Could not rebuild routed request payload")
+			return true
+		}
+		upstreamBody = rebuiltBody
+		emulatedCustomTools = rebuiltCustomTools
+		if adapter := responsesAdapterFromContext(r.Context()); adapter != nil {
+			adapter.setEffectiveMaxOutputTokens(effectiveMaxTokens)
+		}
+		if !spillover {
+			demand.setRequest(chat, "", "", effectiveMaxTokens)
+			demand.setAttemptedTokens(promptBound, effectiveMaxTokens)
+		}
 	}
 
 	// Unlimited Plan: release the general routed concurrency lease BEFORE

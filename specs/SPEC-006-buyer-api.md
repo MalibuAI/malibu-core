@@ -1,7 +1,9 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.132 (2026-12-15, Google OAuth sign-in rail)
+**Version:** 0.9.133 (2026-12-15, Balance-aware routed clamping retry)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.33, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.133 (2026-12-15, Related: MalibuAI/malibu-core#268):** `SPEC-006-R030` item 3 and EHBP routed dispatch: when `POST /internal/routed-billing/admit` refuses an un-clamped request with `402 insufficient_balance`, `429 allowance_exhausted`, or `402 key_budget_exceeded` and `max_output_tokens_bound > 1`, the gateway generates a fresh `hold_id` (`rh_` + 32 hex chars) and retries admission once with `clamp_output_tokens: true` and `hold_id` under the same `request_id` (SPEC-005 v0.6.46, Part 1 PR #269). If admitted with `0 < max_output_tokens <= max_output_tokens_bound`, the gateway enforces that ceiling in the rebuilt upstream request (updating `/v1/responses` `response.max_output_tokens`, reset across `models[]` fallback attempts, and EHBP `X-Malibu-Max-Tokens`) and settlement bounds. Invalid bounds retry zero-credit close by `hold_id` (with hold-scoped `EffectRoutedClose` journal fallback) and fail closed (`503`); older-coordinator `400 invalid_request_body` preserves the initial refusal; ambiguous transport/5xx retry failures best-effort cancel by the generated `hold_id` (`admit_retry_ambiguous`) with hold-scoped `EffectRoutedClose` journal fallback gated by `max(grace, routedBillingTimeout+10s)` across periodic/startup/peer recovery so slow coordinator commits are caught without colliding with buyer `request_id` retries.
 
 **Change log v0.9.132 (2026-12-15, Related: MalibuAI/malibu-core#272):** Add optional Google OAuth 2.0 / OIDC sign-in rail (§6.1a), disabled by default (`auth.google_oauth_enabled: false`). When enabled, mounts `GET /auth/google/start` and `GET /auth/google/callback` with isolated session cookie (`mp_google_oauth_session`, `Path: /auth/google`), `/auth/google/callback` allowlist path isolation (`400 oauth_callback_not_allowed`), minimal OIDC scopes (`openid email profile` checked by `GoogleScopesAllowed`, else `oauth_scope_forbidden`), immutable OIDC `sub` mapped to `provider = "google"` (`quota_class = "default"`, no email auto-merge with GitHub or instant accounts), `email_verified` gating before storing or backfilling deliverable email, GitHub-only `seller_bind` rejection (`400 oauth_action_unknown`), isolated `signup_google` / `signup_google_subnet` / `signup_google_global` signup caps (`quotas.google_signup_*`), coordinator `gateway-policy` schema parity for those three quota fields, and `auth: {github, google}` on `GET /v1/status` (§5.6).
 
@@ -6402,6 +6404,22 @@ later phases.
      funding, day, max_prompt_tokens_bound, max_output_tokens_bound}`. Duplicate
      `request_id` admissions return HTTP 409 `duplicate_request_id` without
      dispatching upstream; 404 or 5xx fails closed (`503 routed_billing_unavailable`).
+     When an initial admit returns `402 insufficient_balance`, `429 allowance_exhausted`,
+     or `402 key_budget_exceeded` with `max_output_tokens_bound > 1`, the gateway
+     generates a fresh `hold_id` (`rh_` + 32 hex chars) and retries once with
+     `clamp_output_tokens: true` under the same `request_id`: if admitted with
+     `0 < max_output_tokens <= max_output_tokens_bound`, the gateway enforces
+     that clamped output ceiling in the rebuilt upstream request
+     (`max_completion_tokens`, `/v1/responses` `max_output_tokens` echo, reset
+     between `models[]` fallback attempts, or `X-Malibu-Max-Tokens` on EHBP) and
+     settlement bounds; invalid bounds retry zero-credit close by `hold_id`
+     (with hold-scoped `EffectRoutedClose` journal fallback) and fail closed
+     (`503 routed_billing_unavailable`), a coordinator `400 invalid_request_body`
+     preserves the original refusal, and ambiguous transport/5xx retry failures
+     best-effort cancel by the generated `hold_id` (`admit_retry_ambiguous`) at
+     zero credits, journaling `EffectRoutedClose` under a hold-scoped key (gated
+     by `max(grace, routedBillingTimeout+10s)` across periodic/startup/peer recovery)
+     without sealing `EffectRoutedDispatch`.
    - After `admit` returns `{hold_id, bound_credits}`, the gateway writes a
      durable `EffectRoutedDispatch` journal record (`hold_id`, `bound_credits`,
      `model`, `funding`) before initiating the upstream HTTP request (`0` retries;

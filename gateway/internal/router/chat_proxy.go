@@ -590,6 +590,9 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		if adapter := anthropicMessagesAdapterFromContext(r.Context()); adapter != nil {
 			adapter.structuredThinkingAllowed = false
 		}
+		if adapter := responsesAdapterFromContext(r.Context()); adapter != nil {
+			adapter.resetForFallbackAttempt()
+		}
 	}
 }
 

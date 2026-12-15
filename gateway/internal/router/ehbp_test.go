@@ -501,3 +501,120 @@ func TestEHBPAnthropicErrorWriterRewritesOpenAIErrors(t *testing.T) {
 		t.Fatalf("encrypted passthrough: status=%d body=%q", rec.Code, rec.Body.String())
 	}
 }
+
+func TestEHBPRoutedBalanceClampForwardsClampedMaxTokens(t *testing.T) {
+	teeIdentity, err := ehbp.NewIdentity()
+	if err != nil {
+		t.Fatalf("NewIdentity tee: %v", err)
+	}
+	teeConfig, err := teeIdentity.MarshalConfig()
+	if err != nil {
+		t.Fatalf("MarshalConfig tee: %v", err)
+	}
+	teeFP := ehbp.ConfigFingerprint(teeConfig)
+
+	var seenMaxTokens atomic.Value
+	teeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case ehbp.KeysPath:
+			w.Header().Set("Content-Type", ehbp.KeysMediaType)
+			w.Header().Set(ehbpKeyIDHeader, teeFP)
+			_, _ = w.Write(teeConfig)
+		case "/v1/chat/completions":
+			seenMaxTokens.Store(r.Header.Get(ehbpMaxTokensHeader))
+			_, respCtx, decErr := teeIdentity.DecryptFullRequestBody(r, 1<<20)
+			if decErr != nil {
+				ehbp.WriteProblemKeyConfig(w, decErr.Error())
+				return
+			}
+			w.Header().Add("Trailer", ehbpUsagePromptHdr)
+			w.Header().Add("Trailer", ehbpUsageCompletionHdr)
+			encWriter, encErr := teeIdentity.SetupDerivedResponseEncryption(w, respCtx)
+			if encErr != nil {
+				t.Fatalf("SetupDerivedResponseEncryption: %v", encErr)
+			}
+			w.Header().Set(ehbpKeyIDHeader, teeFP)
+			_, _ = encWriter.Write([]byte(`{"id":"chatcmpl-ehbp","choices":[{"message":{"content":"ok"}}]}`))
+			_ = encWriter.Finish()
+			w.Header().Set(ehbpUsagePromptHdr, "5")
+			w.Header().Set(ehbpUsageCompletionHdr, "3")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer teeSrv.Close()
+
+	var admitCount atomic.Int32
+	coordSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/poolz":
+			writeJSON(w, http.StatusOK, map[string]any{"pool": []any{}})
+		case routedBillingAdmitPath:
+			var req routedBillingAdmitRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			admitCount.Add(1)
+			if !req.ClampOutputTokens {
+				writeError(w, http.StatusPaymentRequired, "insufficient_balance", "insufficient_balance", "Insufficient prepaid balance")
+				return
+			}
+			writeJSON(w, http.StatusOK, routedBillingAdmitResponse{
+				HoldID: "rh_ehbp_clamp", AccountID: req.AccountID, RequestID: req.RequestID,
+				Model: req.Model, NormalizedModel: req.Model, Funding: "prepaid", Day: req.Day,
+				MaxOutputTokens: 2048, BoundCredits: 500,
+			})
+		case routedBillingClosePath:
+			writeJSON(w, http.StatusOK, map[string]any{"gross_credits": 10})
+		default:
+			writeJSON(w, http.StatusOK, map[string]any{})
+		}
+	}))
+	defer coordSrv.Close()
+
+	h, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(c *config.Config) {
+		c.Coordinator.BuyerURL = coordSrv.URL
+		c.Coordinator.OperatorURL = coordSrv.URL
+		c.Features.EHBP = config.EHBPConfig{Enabled: true, MaxRequestBytes: 4 << 20}
+		c.RouterBackend = config.RouterBackendConfig{
+			Enabled: true, BaseURL: teeSrv.URL, APIKey: "tee-secret", TimeoutSeconds: 10,
+			MaxConcurrency: 4, PerModelConcurrency: 2,
+			Models: []config.RouterBackendModelConfig{{
+				ID: "deepseek-v4.1-flash-uncensored-tee", UpstreamID: "deepseek-v4.1",
+				MaxOutputTokens: 65536, ContextWindow: 131072,
+				EHBPEnabled: true, EHBPUpstreamURL: teeSrv.URL,
+			}},
+		}
+	})
+	if err := store.CreateAccount(context.Background(), storage.Account{
+		AccountID: "acct-ehbp-clamp", Status: "active", QuotaClass: "default", ConcurrencyClass: "default", CreatedAt: fixedNow(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	apiKey, _ := issueKey(t, store, cfg, "acct-ehbp-clamp")
+	gwSrv := httptest.NewServer(h)
+	defer gwSrv.Close()
+
+	teeTransport, err := ehbp.NewTransport(gwSrv.URL, ehbp.WithKeysQuery("model=deepseek-v4.1-flash-uncensored-tee"))
+	if err != nil {
+		t.Fatalf("NewTransport: %v", err)
+	}
+	teeClient := &http.Client{Transport: teeTransport}
+	req, _ := http.NewRequest(http.MethodPost, gwSrv.URL+"/v1/chat/completions", strings.NewReader(`{"model":"deepseek-v4.1-flash-uncensored-tee","messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Authorization", "Bearer "+apiKey)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(ehbpModelHeader, "deepseek-v4.1-flash-uncensored-tee")
+	resp, err := teeClient.Do(req)
+	if err != nil {
+		t.Fatalf("teeClient.Do: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("EHBP clamped status=%d body=%s", resp.StatusCode, body)
+	}
+	if admitCount.Load() != 2 {
+		t.Fatalf("admitCount=%d want 2", admitCount.Load())
+	}
+	if gotMax, _ := seenMaxTokens.Load().(string); gotMax != "2048" {
+		t.Fatalf("TEE %s=%q want 2048", ehbpMaxTokensHeader, gotMax)
+	}
+}

@@ -163,6 +163,13 @@ func (s *Server) recoverSettlementJournalIn(ctx context.Context, j SettlementJou
 				summary.Skipped++
 				continue
 			}
+			if rec.RoutedSettleReason == "admit_retry_ambiguous" {
+				ambigGrace := max(grace, routedBillingTimeout+10*time.Second)
+				if now.Sub(rec.WrittenAt()) < ambigGrace {
+					summary.Skipped++
+					continue
+				}
+			}
 		} else if rec.Effect == journal.EffectMediaAdmit || rec.Effect == journal.EffectMediaClose {
 			// The job's close record drives it and seals both.
 			if hasMediaClose[rec.Key()] {
@@ -493,6 +500,7 @@ func (s *Server) redriveRoutedCloseEffect(ctx context.Context, j SettlementJourn
 			VisualTokensIncludedInPrompt: rec.RoutedVideoVisualIncluded,
 		}
 	}
+	sealDispatchToo := rec.RoutedSettleReason != "admit_retry_ambiguous" && rec.RoutedSettleReason != "invalid_clamped_admit"
 	return s.redriveRoutedCloseWithRequest(ctx, j, rec, routedBillingCloseRequest{
 		HoldID:             rec.RoutedHoldID,
 		PromptTokens:       rec.PromptTokens,
@@ -506,7 +514,7 @@ func (s *Server) redriveRoutedCloseEffect(ctx context.Context, j SettlementJourn
 		SellerAccountID:     rec.RoutedSellerAccountID,
 		SellerPayoutAddress: rec.RoutedSellerPayoutAddress,
 		SellerEarnedCredits: rec.RoutedSellerEarnedCredits,
-	}, true)
+	}, sealDispatchToo)
 }
 
 func (s *Server) redriveRoutedCloseWithRequest(ctx context.Context, j SettlementJournal, rec journal.Record, req routedBillingCloseRequest, sealDispatchToo bool) (string, error) {

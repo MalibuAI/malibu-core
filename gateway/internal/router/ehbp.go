@@ -613,8 +613,7 @@ func (s *Server) handleEHBPTEERequestWithPolicy(
 	}
 	defer release()
 
-	admitCtx, admitCancel := context.WithTimeout(context.Background(), routedBillingTimeout)
-	admitResp, admitErr := s.admitRoutedBilling(admitCtx, routedBillingAdmitRequest{
+	admitResp, admitErr := s.admitRoutedBillingWithBalanceClamp(context.Background(), routedBillingAdmitRequest{
 		AccountID:            subject.AccountID,
 		RequestID:            reqID,
 		Model:                modelCfg.ID,
@@ -624,7 +623,6 @@ func (s *Server) handleEHBPTEERequestWithPolicy(
 		MaxOutputTokensBound: effectiveMaxTokens,
 		KeyID:                subject.KeyID,
 	})
-	admitCancel()
 	if admitErr != nil {
 		if admitErr.Status == http.StatusPaymentRequired && subject.AccountID != "" {
 			s.maybeProbeAccountFundingAsync(subject.AccountID)
@@ -635,6 +633,10 @@ func (s *Server) handleEHBPTEERequestWithPolicy(
 		demand.markGatewayFailure(admitErr.Status, admitErr.Code)
 		writeError(w, admitErr.Status, admitErr.Type, admitErr.Code, admitErr.Message)
 		return
+	}
+	if admitResp.MaxOutputTokens > 0 && admitResp.MaxOutputTokens < effectiveMaxTokens {
+		effectiveMaxTokens = admitResp.MaxOutputTokens
+		demand.setAttemptedTokens(promptBound, effectiveMaxTokens)
 	}
 	untrack := s.trackRoutedHold(admitResp.HoldID)
 	defer untrack()

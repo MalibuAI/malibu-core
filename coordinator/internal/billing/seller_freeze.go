@@ -59,6 +59,13 @@ func sellerVoidDDL() []string {
 		`CREATE INDEX IF NOT EXISTS idx_seller_voids_account ON seller_voids(seller_account_id)`,
 		`CREATE TRIGGER IF NOT EXISTS seller_voids_no_update BEFORE UPDATE ON seller_voids BEGIN SELECT RAISE(ABORT,'seller_voids append-only'); END`,
 		`CREATE TRIGGER IF NOT EXISTS seller_voids_no_delete BEFORE DELETE ON seller_voids BEGIN SELECT RAISE(ABORT,'seller_voids append-only'); END`,
+		// Each void is allocated to earning rows, so a voided held earning stays
+		// voided when it matures and never shortens another earning's hold.
+		`CREATE INDEX IF NOT EXISTS idx_seller_account_audit_case ON seller_account_audit(case_id)`,
+		`CREATE TABLE IF NOT EXISTS seller_void_allocations (case_id TEXT NOT NULL,earning_id INTEGER NOT NULL,amount_credits INTEGER NOT NULL CHECK(amount_credits>0),PRIMARY KEY(case_id,earning_id))`,
+		`CREATE INDEX IF NOT EXISTS idx_seller_void_allocations_earning ON seller_void_allocations(earning_id)`,
+		`CREATE TRIGGER IF NOT EXISTS seller_void_allocations_no_update BEFORE UPDATE ON seller_void_allocations BEGIN SELECT RAISE(ABORT,'seller_void_allocations append-only'); END`,
+		`CREATE TRIGGER IF NOT EXISTS seller_void_allocations_no_delete BEFORE DELETE ON seller_void_allocations BEGIN SELECT RAISE(ABORT,'seller_void_allocations append-only'); END`,
 	}
 }
 
@@ -97,6 +104,18 @@ func (s *Store) FreezeSeller(ctx context.Context, in SellerFreeze, allowPartner 
 		}
 		if cur.Track == SellerTrackPartner && !allowPartner {
 			return ErrSellerFreezeOperatorOnly
+		}
+		if !allowPartner {
+			// Before the one-time partner seed every seller reads as open, so a
+			// Gateway freeze could create an open row that the seed then never
+			// upgrades. Fail closed until the seed is applied.
+			seeded, err := txExists(ctx, c, `SELECT EXISTS(SELECT 1 FROM seller_ledger_meta WHERE key='partner_seed_applied')`)
+			if err != nil {
+				return slErr("freeze seed", err)
+			}
+			if !seeded {
+				return ErrSellerAccountsUnavailable
+			}
 		}
 		owner, err := caseSellerTx(ctx, c, cid)
 		if err != nil {
@@ -154,6 +173,11 @@ func (s *Store) UnfreezeSeller(ctx context.Context, in SellerUnfreeze, now time.
 		if err != nil {
 			return err
 		}
+		if owner, err := caseSellerTx(ctx, c, cid); err != nil {
+			return err
+		} else if owner != "" && owner != sa {
+			return ErrSellerVoidCaseConflict
+		}
 		if cur.Frozen {
 			lvl, at, why, detail := "'new'", "?1", "'unfreeze'", "restore_trust_level=false"
 			if in.RestoreTrustLevel {
@@ -174,17 +198,23 @@ func (s *Store) UnfreezeSeller(ctx context.Context, in SellerUnfreeze, now time.
 }
 
 // VoidSellerEarnings voids a seller's unpaid earnings for one case (operator
-// only). In one write transaction it records the lower of the scope's
-// unvoided earnings (the seller's, or one offer's) and the seller's
-// remaining unvoided pending + available; in_flight and paid are never
-// voided. A repeated case_id returns the stored void; a case_id of another
-// seller is refused.
+// only). In one write transaction it allocates the void to earning rows in
+// scope (the seller's, or one offer's): every unvoided held row in full, then
+// matured rows up to the seller's available balance, so in_flight and paid
+// are never voided. A repeated case_id returns the stored void; a case_id of
+// another seller is refused.
 func (s *Store) VoidSellerEarnings(ctx context.Context, in SellerVoidRequest, now time.Time) (SellerVoid, error) {
 	sa, ok1 := cleanSellerText(in.SellerAccountID, 256)
 	cid, ok2 := cleanSellerText(in.CaseID, maxSellerCaseIDLen)
 	rsn, ok3 := cleanSellerText(in.Reason, maxSellerReasonLen)
 	offer := strings.TrimSpace(in.OfferID)
-	if !ok1 || !ok2 || !ok3 || len(offer) > 256 {
+	if offer != "" {
+		var ok bool
+		if offer, ok = cleanSellerText(offer, 256); !ok {
+			return SellerVoid{}, ErrSellerLedgerInvalid
+		}
+	}
+	if !ok1 || !ok2 || !ok3 {
 		return SellerVoid{}, ErrSellerLedgerInvalid
 	}
 	stamp := formatSellerLedgerTime(now)
@@ -227,14 +257,44 @@ func (s *Store) VoidSellerEarnings(ctx context.Context, in SellerVoidRequest, no
 		if err != nil {
 			return err
 		}
-		remaining := b.Pending + b.Available
-		scope := remaining
-		if offer != "" {
-			if err := c.QueryRowContext(ctx, `SELECT COALESCE((SELECT SUM(amount_credits) FROM seller_earnings WHERE seller_account_id=?1 AND offer_id=?2),0)-COALESCE((SELECT SUM(amount_credits) FROM seller_voids WHERE seller_account_id=?1 AND offer_id=?2),0)`, sa, offer).Scan(&scope); err != nil {
+		// Paid and in-flight credit is charged to the oldest unvoided matured
+		// rows first; a void takes every unvoided held row in scope, then the
+		// newest matured rows' free credit, so it never touches paid,
+		// in-flight or another offer's credit.
+		type row struct {
+			id, free int64
+			held     bool
+		}
+		var all []row
+		var amt int64
+		rows, err := c.QueryContext(ctx, `SELECT e.earning_id,e.amount_credits-COALESCE((SELECT SUM(a.amount_credits) FROM seller_void_allocations a WHERE a.earning_id=e.earning_id),0),e.mature_at_utc>?3,?2='' OR e.offer_id=?2 FROM seller_earnings e WHERE e.seller_account_id=?1 ORDER BY e.mature_at_utc,e.earning_id`, sa, offer, formatSellerLedgerTime(now))
+		if err != nil {
+			return slErr("void scope", err)
+		}
+		used := b.InFlight + b.Paid
+		for rows.Next() {
+			var r row
+			var inScope bool
+			if err := rows.Scan(&r.id, &r.free, &r.held, &inScope); err != nil {
+				_ = rows.Close()
 				return slErr("void scope", err)
 			}
+			if !r.held {
+				charge := min(r.free, used)
+				r.free, used = r.free-charge, used-charge
+			}
+			if inScope && r.free > 0 {
+				all = append(all, r)
+			}
 		}
-		amt := min(scope, remaining)
+		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+			return slErr("void scope", err)
+		}
+		type alloc struct{ id, amt int64 }
+		var allocs []alloc
+		for i := len(all) - 1; i >= 0; i-- {
+			allocs, amt = append(allocs, alloc{all[i].id, all[i].free}), amt+all[i].free
+		}
 		if amt <= 0 {
 			return auditSellerAccountTx(ctx, c, sa, "void_nothing", cid, SellerActorOperator, rsn, "offer_id="+offer, stamp)
 		}
@@ -244,6 +304,11 @@ func (s *Store) VoidSellerEarnings(ctx context.Context, in SellerVoidRequest, no
 		}
 		if _, err := c.ExecContext(ctx, `INSERT INTO seller_voids (case_id,seller_account_id,offer_id,amount_credits,reason,created_at_utc) VALUES (?,?,?,?,?,?)`, cid, sa, offerArg, amt, rsn, stamp); err != nil {
 			return slErr("void insert", err)
+		}
+		for _, a := range allocs {
+			if _, err := c.ExecContext(ctx, `INSERT INTO seller_void_allocations (case_id,earning_id,amount_credits) VALUES (?,?,?)`, cid, a.id, a.amt); err != nil {
+				return slErr("void allocation", err)
+			}
 		}
 		if _, err := sellerBalancesFullTx(ctx, c, sa, now); err != nil { // invariant still holds
 			return err

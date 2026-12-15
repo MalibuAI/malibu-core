@@ -522,29 +522,25 @@ func sellerBalancesTx(ctx context.Context, q allowanceDB, sa string, now time.Ti
 	return b.Pending, b.Available, b.Total, b.InFlight, b.Paid, err
 }
 
-// sellerBalances is a seller's balance split. Voids come off pending first,
-// then available: in_flight + paid + max(0, voided - raw pending) <= matured.
+// sellerBalances is a seller's balance split. Voids are allocated to earning
+// rows; Pending and Matured count only unvoided credit, and
+// in_flight + paid <= Matured.
 type sellerBalances struct {
 	Pending, Available, Total, InFlight, Paid, Voided, Matured int64
 }
 
 func sellerBalancesFullTx(ctx context.Context, q allowanceDB, sa string, now time.Time) (sellerBalances, error) {
 	var b sellerBalances
-	var rawPend int64
-	if err := q.QueryRowContext(ctx, `SELECT COALESCE(SUM(CASE WHEN mature_at_utc>?2 THEN amount_credits ELSE 0 END),0),COALESCE(SUM(CASE WHEN mature_at_utc<=?2 THEN amount_credits ELSE 0 END),0),COALESCE(SUM(amount_credits),0) FROM seller_earnings WHERE seller_account_id=?1`, sa, formatSellerLedgerTime(now)).Scan(&rawPend, &b.Matured, &b.Total); err != nil {
+	if err := q.QueryRowContext(ctx, `SELECT COALESCE(SUM(CASE WHEN e.mature_at_utc>?2 THEN e.amount_credits-COALESCE(v.amt,0) ELSE 0 END),0),COALESCE(SUM(CASE WHEN e.mature_at_utc<=?2 THEN e.amount_credits-COALESCE(v.amt,0) ELSE 0 END),0),COALESCE(SUM(e.amount_credits),0),COALESCE(SUM(COALESCE(v.amt,0)),0) FROM seller_earnings e LEFT JOIN (SELECT earning_id,SUM(amount_credits) amt FROM seller_void_allocations GROUP BY earning_id) v ON v.earning_id=e.earning_id WHERE e.seller_account_id=?1`, sa, formatSellerLedgerTime(now)).Scan(&b.Pending, &b.Matured, &b.Total, &b.Voided); err != nil {
 		return b, slErr("earnings", err)
 	}
 	if err := q.QueryRowContext(ctx, `SELECT COALESCE(SUM(CASE WHEN status IN ('queued','submitted') THEN amount_credits ELSE 0 END),0),COALESCE(SUM(CASE WHEN status='paid' THEN amount_credits ELSE 0 END),0) FROM seller_payouts WHERE seller_account_id=?1`, sa).Scan(&b.InFlight, &b.Paid); err != nil {
 		return b, slErr("payouts", err)
 	}
-	if err := q.QueryRowContext(ctx, `SELECT COALESCE(SUM(amount_credits),0) FROM seller_voids WHERE seller_account_id=?`, sa).Scan(&b.Voided); err != nil {
-		return b, slErr("voids", err)
+	if b.InFlight+b.Paid > b.Matured {
+		return sellerBalances{}, fmt.Errorf("%w: %s unvoided mat=%d < in_flight=%d + paid=%d", ErrSellerLedgerInvariant, sa, b.Matured, b.InFlight, b.Paid)
 	}
-	excess := max(0, b.Voided-rawPend)
-	if b.InFlight+b.Paid+excess > b.Matured {
-		return sellerBalances{}, fmt.Errorf("%w: %s mat=%d < in_flight=%d + paid=%d + voided_matured=%d", ErrSellerLedgerInvariant, sa, b.Matured, b.InFlight, b.Paid, excess)
-	}
-	b.Pending, b.Available = max(0, rawPend-b.Voided), b.Matured-b.InFlight-b.Paid-excess
+	b.Available = b.Matured - b.InFlight - b.Paid
 	return b, nil
 }
 

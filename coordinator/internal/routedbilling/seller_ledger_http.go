@@ -168,6 +168,7 @@ var sellerLedgerErrs = []struct {
 	{billing.ErrSellerPayoutDuplicateNonce, 409, sellerErrInvalid, "seller_payout_duplicate_nonce", "Duplicate nonce"},
 	{billing.ErrSellerLedgerInvariant, 500, sellerErrSrv, "seller_ledger_invariant", "Invariant violation"},
 	{billing.ErrSellerTransferVerifierUnavailable, 503, sellerErrSrv, "seller_transfer_verifier_unavailable", "Verifier unavailable"},
+	{billing.ErrSellerAccountsUnavailable, 503, sellerErrSrv, "seller_accounts_unavailable", "Seller accounts unavailable"},
 	{billing.ErrSellerTransferVerificationFailed, 422, sellerErrInvalid, "seller_transfer_verification_failed", "Verification failed"},
 	{billing.ErrSellerTrackInvalid, 400, sellerErrInvalid, "seller_track_invalid", "Track must be partner or open"},
 	{billing.ErrSellerFrozen, 423, sellerErrInvalid, "seller_frozen", "Seller is frozen"},

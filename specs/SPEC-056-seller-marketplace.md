@@ -26,7 +26,7 @@ Issue: https://github.com/MalibuAI/malibu-core/issues/212
     "verdict": "DECISION_REQUIRED",
     "owner": "@Augustas11",
     "issue": "https://github.com/Augustas11/macprovider/issues/2804",
-    "rationale": "SPEC-056 v0.4.3: the key vault, provider allowlist, prober, order book, seller routing, the public /v1/seller/* Gateway routes and the Gateway startup wiring (seller_marketplace.enabled, off by default, with the seller_marketplace_off runtime kill switch) are on main, with the Coordinator seller ledger (SPEC-005 Appendix H), which locks a bound payout wallet. v0.4.1 adds an operator-approved open-beta override permitting deploy/tee/docker-compose.prod.yaml to set self_serve: true while payout blast radius is bounded by an operator-managed seller treasury balance until R007-R009 ship. v0.4.0 adds wallet-first Console sellers (R003), partner and open seller tracks with a self_serve switch, and for open sellers trust levels, payout holds and ceilings (R007), provider-account binding and leaked-key screening (R008) and stolen-key reports (R009). Partners keep no hold. v0.4.2: the R007 Coordinator tracks, holds and level caps are implemented (SPEC-005 H.1); Coordinator freeze, unfreeze and void (R009 ledger part) are implemented; moving up, the Gateway side, the stolen-key report route and R008 are not."
+    "rationale": "SPEC-056 v0.4.3: the key vault, provider allowlist, prober, order book, seller routing, the public /v1/seller/* Gateway routes and the Gateway startup wiring (seller_marketplace.enabled, off by default, with the seller_marketplace_off runtime kill switch) are on main, with the Coordinator seller ledger (SPEC-005 Appendix H), which locks a bound payout wallet. v0.4.1 adds an operator-approved open-beta override permitting deploy/tee/docker-compose.prod.yaml to set self_serve: true while payout blast radius is bounded by an operator-managed seller treasury balance until R007-R009 ship. v0.4.0 adds wallet-first Console sellers (R003), partner and open seller tracks with a self_serve switch, and for open sellers trust levels, payout holds and ceilings (R007), provider-account binding and leaked-key screening (R008) and stolen-key reports (R009). Partners keep no hold. v0.4.2: the R007 Coordinator tracks, holds and level caps are implemented (SPEC-005 H.1); with v0.4.3, the Coordinator freeze, unfreeze and void (R009 ledger part) are implemented; moving up, the Gateway side, the stolen-key report route and R008 are not."
   }
 }
 ```
@@ -569,6 +569,9 @@ Contract added in v0.4.0. The Coordinator freeze, unfreeze and void are
 implemented (v0.4.3); the report route is not. The freeze and void states
 are owned by SPEC-005 Appendix H.
 
+- **Case IDs.** The Gateway mints a fresh random `case_id` for each report
+  and never derives it from the key or provider, so a reporter cannot
+  pre-claim the case the real owner's report would use.
 - **Report route.** `POST /v1/seller/reports/stolen-key` takes a bounded JSON
   body (`<= 4 KiB`, over HTTPS only) `{provider_id, api_key}` with
   `ValidateKeyFormat` checked and no seller auth, so the key's real owner can

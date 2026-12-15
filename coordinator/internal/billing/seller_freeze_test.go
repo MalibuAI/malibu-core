@@ -3,12 +3,13 @@ package billing
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"testing"
 	"time"
 )
 
 func TestSellerFreezeSavesPreFreezeOnceAndBlocksPayouts(t *testing.T) {
-	st, ctx, t0 := openSLDefault(t), context.Background(), allowanceTestNow
+	st, ctx, t0 := openSLSeeded(t), context.Background(), allowanceTestNow
 	s := "fz"
 	nf(t, st.withImmediateTx(ctx, func(c *sql.Conn) error {
 		if err := ensureSellerAccountRowTx(ctx, c, s, "2026-01-01T00:00:00.000000000Z", "t"); err != nil {
@@ -72,7 +73,7 @@ func TestSellerFreezeSavesPreFreezeOnceAndBlocksPayouts(t *testing.T) {
 }
 
 func TestSellerFreezePartnerOnlyByOperator(t *testing.T) {
-	st, ctx, t0 := openSLDefault(t), context.Background(), allowanceTestNow
+	st, ctx, t0 := openSLSeeded(t), context.Background(), allowanceTestNow
 	_, err := st.SetSellerTrack(ctx, SellerTrackChange{SellerAccountID: "p", Track: SellerTrackPartner, Reason: "deal"}, t0)
 	nf(t, err)
 	_, err = st.FreezeSeller(ctx, SellerFreeze{SellerAccountID: "p", CaseID: "c", Reason: "r", Actor: SellerActorGateway}, false, t0)
@@ -88,7 +89,7 @@ func TestSellerFreezePartnerOnlyByOperator(t *testing.T) {
 }
 
 func TestSellerVoidClampsPendingFirstAndIsIdempotent(t *testing.T) {
-	st, ctx, t0 := openSLDefault(t), context.Background(), allowanceTestNow
+	st, ctx, t0 := openSLSeeded(t), context.Background(), allowanceTestNow
 	_, err := st.SetSellerTrack(ctx, SellerTrackChange{SellerAccountID: "v", Track: SellerTrackPartner, Reason: "deal"}, t0)
 	nf(t, err)
 	accrueT(t, st, "v", "oA", "r1", 10_000_000, t0)
@@ -128,6 +129,12 @@ func TestSellerVoidClampsPendingFirstAndIsIdempotent(t *testing.T) {
 		t.Fatalf("empty void: %+v %v", v3, err)
 	}
 	accrueT(t, st, "v", "oB", "r3", 2_000_000, t0)
+	// The voided held earning (r2) never shortens r3's hold.
+	sum, err = st.GetSellerEarningsSummary(ctx, "v", 5, t0)
+	nf(t, err)
+	if sum.PendingCredits != 2_000_000 || sum.AvailableCredits != 0 {
+		t.Fatalf("new held earning after void: %+v", sum)
+	}
 	if v3b, err := st.VoidSellerEarnings(ctx, SellerVoidRequest{SellerAccountID: "v", CaseID: "k3", Reason: "x"}, t0); err != nil || v3b.AmountCredits != 0 {
 		t.Fatalf("replayed empty case voided: %+v %v", v3b, err)
 	}
@@ -139,12 +146,19 @@ func TestSellerVoidClampsPendingFirstAndIsIdempotent(t *testing.T) {
 	if sum.AvailableCredits != 2_000_000 || sum.PendingCredits != 0 || sum.PaidCredits != 4_000_000 {
 		t.Fatalf("matured after void: %+v", sum)
 	}
+	// An offer-scoped void never takes another offer's credit.
+	if v4, err := st.VoidSellerEarnings(ctx, SellerVoidRequest{SellerAccountID: "v", CaseID: "k4", OfferID: "oA", Reason: "x"}, t0.Add(100*time.Hour)); err != nil || v4.Recorded {
+		t.Fatalf("offer void took other offer: %+v %v", v4, err)
+	}
+	if _, err := st.VoidSellerEarnings(ctx, SellerVoidRequest{SellerAccountID: "v", CaseID: "k5\x1b[2J", Reason: "x"}, t0); !errors.Is(err, ErrSellerLedgerInvalid) {
+		t.Fatalf("control char case id: %v", err)
+	}
 }
 
 // One incident's case_id may freeze and then void the same seller, but never
 // act on a second seller.
 func TestSellerCaseIDSharedByFreezeAndVoid(t *testing.T) {
-	st, ctx, t0 := openSLDefault(t), context.Background(), allowanceTestNow
+	st, ctx, t0 := openSLSeeded(t), context.Background(), allowanceTestNow
 	accrueT(t, st, "s1", "o", "r1", 5_000_000, t0)
 	_, err := st.FreezeSeller(ctx, SellerFreeze{SellerAccountID: "s1", CaseID: "inc", Reason: "stolen key", Actor: SellerActorGateway}, false, t0)
 	nf(t, err)
@@ -161,4 +175,43 @@ func TestSellerCaseIDSharedByFreezeAndVoid(t *testing.T) {
 	if a, err := st.FreezeSeller(ctx, SellerFreeze{SellerAccountID: "s3", CaseID: "inc2", Reason: "x", Actor: SellerActorOperator}, true, t0); err != nil || !a.Frozen {
 		t.Fatalf("freeze after void, same case: %+v %v", a, err)
 	}
+}
+
+// openSLSeeded applies an empty partner seed so Gateway freezes are allowed.
+func openSLSeeded(t *testing.T) *Store {
+	t.Helper()
+	st := openSLDefault(t)
+	_, err := st.SeedSellerPartnerTracks(context.Background(), nil, true, allowanceTestNow)
+	nf(t, err)
+	return st
+}
+
+func TestSellerGatewayFreezeWaitsForPartnerSeed(t *testing.T) {
+	st, ctx, t0 := openSLDefault(t), context.Background(), allowanceTestNow
+	_, err := st.FreezeSeller(ctx, SellerFreeze{SellerAccountID: "p1", CaseID: "c1", Reason: "report", Actor: SellerActorGateway}, false, t0)
+	we(t, err, ErrSellerAccountsUnavailable)
+	res, err := st.SeedSellerPartnerTracks(ctx, []string{"p1"}, true, t0)
+	nf(t, err)
+	if !res.Applied {
+		t.Fatalf("seed: %+v", res)
+	}
+	if a, _ := st.GetSellerAccount(ctx, "p1"); a.Track != SellerTrackPartner || a.Frozen {
+		t.Fatalf("partner after refused freeze: %+v", a)
+	}
+	_, err = st.FreezeSeller(ctx, SellerFreeze{SellerAccountID: "p1", CaseID: "c1", Reason: "report", Actor: SellerActorGateway}, false, t0)
+	we(t, err, ErrSellerFreezeOperatorOnly)
+}
+
+func TestSellerFrozenQueuedPayoutRefusedAtSubmit(t *testing.T) {
+	st, ctx, t0 := openSLSeeded(t), context.Background(), allowanceTestNow
+	_, err := st.SetSellerTrack(ctx, SellerTrackChange{SellerAccountID: "q", Track: SellerTrackPartner, Reason: "deal"}, t0)
+	nf(t, err)
+	accrueT(t, st, "q", "o", "r1", 10_000_000, t0)
+	mb(t, st, "q", testBW, t0)
+	p := mp0(t, st, "q", 6_000_000, 100, "", nil, t0)
+	// An older colour can leave a queued row for a frozen seller: submit refuses it.
+	_, err = st.db.ExecContext(ctx, `UPDATE seller_accounts SET frozen_at_utc=?,frozen_reason='x' WHERE seller_account_id='q'`, formatSellerLedgerTime(t0))
+	nf(t, err)
+	_, err = st.MarkSellerPayoutSubmitted(ctx, p.PayoutID, tX("1"), 7, t0)
+	we(t, err, ErrSellerFrozen)
 }

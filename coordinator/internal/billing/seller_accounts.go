@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/augstar/macprovider-coordinator/internal/config"
 )
@@ -332,7 +334,13 @@ func (s *Store) GetSellerAccount(ctx context.Context, sa string) (SellerAccount,
 
 func cleanSellerText(v string, max int) (string, bool) {
 	v = strings.TrimSpace(v)
-	return v, v != "" && len(v) <= max
+	ok := v != "" && len(v) <= max && utf8.ValidString(v)
+	for _, r := range v {
+		if unicode.Is(unicode.Cc, r) || unicode.Is(unicode.Cf, r) {
+			ok = false
+		}
+	}
+	return v, ok
 }
 
 // SetSellerTrack is the operator-only track change. Moving to open sets

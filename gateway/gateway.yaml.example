@@ -36,11 +36,14 @@ auth:
   key_hash: hmac_sha256
   key_hash_secret: env:MACPROVIDER_KEY_HASH_SECRET
   github_oauth_enabled: true
+  google_oauth_enabled: false
   oauth:
     state_max_per_ip: 20
     callback_allowlist:
       - https://api.malibu.tech/auth/github/callback
       - http://localhost:9443/auth/github/callback
+      - https://api.malibu.tech/auth/google/callback
+      - http://localhost:9443/auth/google/callback
     return_to_allowlist:
       - https://malibu.tech/console/auth/callback.html
       - https://www.malibu.tech/console/auth/callback.html
@@ -53,6 +56,12 @@ auth:
       token_url: https://github.com/login/oauth/access_token
       user_url: https://api.github.com/user
       emails_url: https://api.github.com/user/emails
+    google:
+      client_id: env:GOOGLE_OAUTH_CLIENT_ID
+      client_secret: env:GOOGLE_OAUTH_CLIENT_SECRET
+      authorize_url: https://accounts.google.com/o/oauth2/v2/auth
+      token_url: https://oauth2.googleapis.com/token
+      userinfo_url: https://openidconnect.googleapis.com/v1/userinfo
   demo:
     signing_secret: env:MACPROVIDER_DEMO_SIGNING_SECRET
   # Named wholesale partner accounts (OpenRouter). Empty by default.
@@ -77,6 +86,9 @@ quotas:
   github_signup_accounts_per_ip_per_day: 20
   github_signup_accounts_per_subnet_per_day: 40
   github_signup_global_per_day: 2000
+  google_signup_accounts_per_ip_per_day: 20
+  google_signup_accounts_per_subnet_per_day: 40
+  google_signup_global_per_day: 2000
   wallet_signup_accounts_per_ip_per_day: 10
   wallet_signup_accounts_per_subnet_per_day: 40
   wallet_signup_global_per_day: 1000

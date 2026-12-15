@@ -75,6 +75,7 @@ type Server struct {
 	keyMgr        auth.KeyManager
 	demoMgr       auth.DemoManager
 	oauth         auth.OAuthProvider
+	googleOAuth   auth.OAuthProvider
 	now           func() time.Time
 	client        *http.Client
 	// allowance caches SPEC-050 admission answers (SPEC-050-R014).
@@ -328,6 +329,16 @@ func WithVersion(v string) Option {
 	}
 }
 
+// WithGoogleOAuthProvider overrides the Google OAuth provider used by
+// /auth/google/start and /auth/google/callback.
+func WithGoogleOAuthProvider(provider auth.OAuthProvider) Option {
+	return func(s *Server) {
+		if provider != nil {
+			s.googleOAuth = provider
+		}
+	}
+}
+
 // WithReadStore registers a separate read-only handle for GET-only
 // handlers. The argument is typed as ReadStore (the narrow,
 // write-free interface) so callers can pass any read-only
@@ -381,6 +392,9 @@ func New(cfg config.Config, store Store, oauth auth.OAuthProvider, opts ...Optio
 	for _, opt := range opts {
 		opt(s)
 	}
+	if s.googleOAuth == nil {
+		s.googleOAuth = auth.NewGoogleProvider(cfg.Auth.OAuth.Google, nil)
+	}
 	s.runtimePolicyBase = runtimePolicyFromConfig(cfg)
 	s.runtimePolicy.Store(s.runtimePolicyBase)
 	s.applyCoordinatorClientCert()
@@ -430,6 +444,10 @@ func (s *Server) Handler() http.Handler {
 	if s.cfg.Auth.GitHubOAuthEnabled {
 		mux.HandleFunc("/auth/github/start", s.handleGitHubStart)
 		mux.HandleFunc("/auth/github/callback", s.handleGitHubCallback)
+	}
+	if s.cfg.Auth.GoogleOAuthEnabled {
+		mux.HandleFunc("/auth/google/start", s.handleGoogleStart)
+		mux.HandleFunc("/auth/google/callback", s.handleGoogleCallback)
 	}
 	mux.Handle("/auth/handoff/exchange", s.withCORS(http.MethodPost, http.HandlerFunc(s.handleHandoffExchange)))
 	mux.Handle("/auth/demo-session", s.withCORSWithCredentials(http.MethodPost, http.HandlerFunc(s.handleDemoSession)))
@@ -2065,10 +2083,19 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, statusResponse{
 			Status: "down", Degraded: false,
 			Coordinator: coordinatorStatus{Status: "down", CheckedAt: s.now().Format(time.RFC3339)},
+			Auth:        s.statusAuthSummary(),
 		})
 		return
 	}
+	resp.Auth = s.statusAuthSummary()
 	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) statusAuthSummary() *statusAuth {
+	return &statusAuth{
+		GitHub: s.cfg.Auth.GitHubOAuthEnabled,
+		Google: s.cfg.Auth.GoogleOAuthEnabled,
+	}
 }
 
 func (s *Server) handleFeedback(w http.ResponseWriter, r *http.Request) {
@@ -2160,12 +2187,18 @@ func (s *Server) handleFeedback(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "feedback_id": event.EventID, "received_at": now.Format(time.RFC3339)})
 }
 
+type statusAuth struct {
+	GitHub bool `json:"github"`
+	Google bool `json:"google"`
+}
+
 type statusResponse struct {
 	Status      string            `json:"status"`
 	Degraded    bool              `json:"degraded"`
 	Coordinator coordinatorStatus `json:"coordinator"`
 	Pool        statusPool        `json:"pool"`
 	Models      []statusModel     `json:"models"`
+	Auth        *statusAuth       `json:"auth,omitempty"`
 	// ServingMaxContextTokens maps a model id to the largest context a
 	// serving provider grants (#1570): ready or busy, serving-eligible, full
 	// or not. The OpenRouter document advertises it. Not serialized.

@@ -106,6 +106,10 @@ const (
 	SignupSurfaceGitHubSubnet = "signup_github_subnet"
 	SignupSurfaceGitHubGlobal = "signup_github_global"
 
+	SignupSurfaceGoogle       = "signup_google"
+	SignupSurfaceGoogleSubnet = "signup_google_subnet"
+	SignupSurfaceGoogleGlobal = "signup_google_global"
+
 	SignupSurfaceWallet       = "signup_wallet"
 	SignupSurfaceWalletSubnet = "signup_wallet_subnet"
 	SignupSurfaceWalletGlobal = "signup_wallet_global"
@@ -131,6 +135,7 @@ const (
 var SignupMetricSurfaces = []string{
 	SignupSurfaceShared,
 	SignupSurfaceGitHub, SignupSurfaceGitHubSubnet, SignupSurfaceGitHubGlobal,
+	SignupSurfaceGoogle, SignupSurfaceGoogleSubnet, SignupSurfaceGoogleGlobal,
 	SignupSurfaceWallet, SignupSurfaceWalletSubnet, SignupSurfaceWalletGlobal,
 	SignupSurfaceInstant, SignupSurfaceInstantSubnet, SignupSurfaceInstantEmail, SignupSurfaceInstantGlobal,
 	SignupSurfaceInstantProbe, SignupSurfaceInstantProbeSubnet, SignupSurfaceInstantProbeGlobal,

@@ -13,12 +13,13 @@ import (
 // Sign-up rails as GET /admin/signup-metrics names them.
 const (
 	signupRailGitHub  = "github"
+	signupRailGoogle  = "google"
 	signupRailWallet  = "wallet"
 	signupRailInstant = "instant_email"
 	signupRailPrepaid = "prepaid"
 )
 
-var signupRails = []string{signupRailGitHub, signupRailWallet, signupRailInstant, signupRailPrepaid}
+var signupRails = []string{signupRailGitHub, signupRailGoogle, signupRailWallet, signupRailInstant, signupRailPrepaid}
 
 // signupDenialCounter counts signup_rate_limited refusals per rail in
 // one-minute buckets over the last 24h. It is in memory only: the gateway runs
@@ -108,7 +109,7 @@ func (s *Server) handleSignupMetrics(w http.ResponseWriter, r *http.Request) {
 	}
 
 	created := func(src map[string]int) map[string]int {
-		out := map[string]int{"github": 0, "evm": 0, "solana": 0, instantSignupProvider: 0}
+		out := map[string]int{"github": 0, "google": 0, "evm": 0, "solana": 0, instantSignupProvider: 0}
 		for provider, n := range src {
 			if _, known := out[provider]; known {
 				out[provider] = n
@@ -121,6 +122,8 @@ func (s *Server) handleSignupMetrics(w http.ResponseWriter, r *http.Request) {
 		storage.SignupSurfaceShared:             q.SignupAccountsPerIPPerDay,
 		storage.SignupSurfaceGitHub:             q.GitHubSignupAccountsPerIPPerDay,
 		storage.SignupSurfaceGitHubSubnet:       q.GitHubSignupAccountsPerSubnetPerDay,
+		storage.SignupSurfaceGoogle:             q.GoogleSignupAccountsPerIPPerDay,
+		storage.SignupSurfaceGoogleSubnet:       q.GoogleSignupAccountsPerSubnetPerDay,
 		storage.SignupSurfaceWallet:             q.WalletSignupAccountsPerIPPerDay,
 		storage.SignupSurfaceWalletSubnet:       q.WalletSignupAccountsPerSubnetPerDay,
 		storage.SignupSurfaceInstant:            q.SignupAccountsPerIPPerDay,
@@ -131,6 +134,7 @@ func (s *Server) handleSignupMetrics(w http.ResponseWriter, r *http.Request) {
 	}
 	global := map[string]int{
 		storage.SignupSurfaceGitHubGlobal:       q.GitHubSignupGlobalPerDay,
+		storage.SignupSurfaceGoogleGlobal:       q.GoogleSignupGlobalPerDay,
 		storage.SignupSurfaceWalletGlobal:       q.WalletSignupGlobalPerDay,
 		storage.SignupSurfaceInstantGlobal:      q.InstantSignupGlobalPerDay,
 		storage.SignupSurfaceInstantProbeGlobal: q.InstantSignupGlobalPerDay,

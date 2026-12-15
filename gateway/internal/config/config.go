@@ -351,6 +351,7 @@ type AuthConfig struct {
 	KeyHash             string               `yaml:"key_hash"`
 	KeyHashSecret       string               `yaml:"key_hash_secret"`
 	GitHubOAuthEnabled  bool                 `yaml:"github_oauth_enabled"`
+	GoogleOAuthEnabled  bool                 `yaml:"google_oauth_enabled"`
 	OAuth               OAuthConfig          `yaml:"oauth"`
 	Demo                DemoConfig           `yaml:"demo"`
 	WalletSessions      WalletSessionsConfig `yaml:"wallet_sessions"`
@@ -389,6 +390,15 @@ type OAuthConfig struct {
 	ReturnToAllowlist []string          `yaml:"return_to_allowlist"`
 	StateMaxPerIP     int               `yaml:"state_max_per_ip"`
 	GitHub            GitHubOAuthConfig `yaml:"github"`
+	Google            GoogleOAuthConfig `yaml:"google"`
+}
+
+type GoogleOAuthConfig struct {
+	ClientID     string `yaml:"client_id"`
+	ClientSecret string `yaml:"client_secret"`
+	AuthorizeURL string `yaml:"authorize_url"`
+	TokenURL     string `yaml:"token_url"`
+	UserInfoURL  string `yaml:"userinfo_url"`
 }
 
 type GitHubOAuthConfig struct {
@@ -430,6 +440,12 @@ type QuotasConfig struct {
 	// and GitHubSignupGlobalPerDay network-wide, over 24h.
 	GitHubSignupAccountsPerSubnetPerDay int `yaml:"github_signup_accounts_per_subnet_per_day"`
 	GitHubSignupGlobalPerDay            int `yaml:"github_signup_global_per_day"`
+	// GoogleSignupAccountsPerIPPerDay, GoogleSignupAccountsPerSubnetPerDay,
+	// and GoogleSignupGlobalPerDay cap new Google OAuth accounts over 24h
+	// (surface signup_google) in their own isolated buckets.
+	GoogleSignupAccountsPerIPPerDay     int `yaml:"google_signup_accounts_per_ip_per_day"`
+	GoogleSignupAccountsPerSubnetPerDay int `yaml:"google_signup_accounts_per_subnet_per_day"`
+	GoogleSignupGlobalPerDay            int `yaml:"google_signup_global_per_day"`
 	// WalletSignupAccountsPerIPPerDay caps new wallet sign-in accounts per
 	// client IP (IPv6 /64) over 24h (surface signup_wallet). A wallet keypair
 	// costs nothing to make and each new account gets the free daily
@@ -809,6 +825,7 @@ func Default() Config {
 			KeyPrefix:          "mp_",
 			KeyHash:            "hmac_sha256",
 			GitHubOAuthEnabled: true,
+			GoogleOAuthEnabled: false,
 			OAuth: OAuthConfig{StateMaxPerIP: 20, CallbackAllowlist: []string{
 				"https://api.malibu.tech/auth/github/callback",
 			}, GitHub: GitHubOAuthConfig{
@@ -816,6 +833,10 @@ func Default() Config {
 				TokenURL:     "https://github.com/login/oauth/access_token",
 				UserURL:      "https://api.github.com/user",
 				EmailsURL:    "https://api.github.com/user/emails",
+			}, Google: GoogleOAuthConfig{
+				AuthorizeURL: "https://accounts.google.com/o/oauth2/v2/auth",
+				TokenURL:     "https://oauth2.googleapis.com/token",
+				UserInfoURL:  "https://openidconnect.googleapis.com/v1/userinfo",
 			}},
 			WalletSessions: WalletSessionsConfig{
 				Enabled:                          false,
@@ -864,6 +885,9 @@ func Default() Config {
 			GitHubSignupAccountsPerIPPerDay:     20,
 			GitHubSignupAccountsPerSubnetPerDay: 40,
 			GitHubSignupGlobalPerDay:            2000,
+			GoogleSignupAccountsPerIPPerDay:     20,
+			GoogleSignupAccountsPerSubnetPerDay: 40,
+			GoogleSignupGlobalPerDay:            2000,
 			WalletSignupAccountsPerIPPerDay:     10,
 			WalletSignupAccountsPerSubnetPerDay: 40,
 			WalletSignupGlobalPerDay:            1000,
@@ -1096,6 +1120,8 @@ func (c *Config) resolveEnv() error {
 		{"auth.key_hash_secret", &c.Auth.KeyHashSecret},
 		{"auth.oauth.github.client_id", &c.Auth.OAuth.GitHub.ClientID},
 		{"auth.oauth.github.client_secret", &c.Auth.OAuth.GitHub.ClientSecret},
+		{"auth.oauth.google.client_id", &c.Auth.OAuth.Google.ClientID},
+		{"auth.oauth.google.client_secret", &c.Auth.OAuth.Google.ClientSecret},
 		{"auth.demo.signing_secret", &c.Auth.Demo.SigningSecret},
 		{"auth.wallet_sessions.wallet_fingerprint_secret", &c.Auth.WalletSessions.WalletFingerprintSecret},
 		{"router_backend.api_key", &c.RouterBackend.APIKey},
@@ -1320,6 +1346,30 @@ func (c Config) Validate() error {
 			return err
 		}
 	}
+	if c.Auth.GoogleOAuthEnabled {
+		if c.Auth.OAuth.Google.ClientID == "" || c.Auth.OAuth.Google.ClientSecret == "" {
+			return fmt.Errorf("auth.oauth.google.client_id and client_secret must be set when Google OAuth is enabled")
+		}
+		if err := requireURL("auth.oauth.google.authorize_url", c.Auth.OAuth.Google.AuthorizeURL); err != nil {
+			return err
+		}
+		if err := requireURL("auth.oauth.google.token_url", c.Auth.OAuth.Google.TokenURL); err != nil {
+			return err
+		}
+		if err := requireURL("auth.oauth.google.userinfo_url", c.Auth.OAuth.Google.UserInfoURL); err != nil {
+			return err
+		}
+		hasGoogleCallback := false
+		for _, cb := range c.Auth.OAuth.CallbackAllowlist {
+			if u, err := url.Parse(cb); err == nil && u.Path == "/auth/google/callback" {
+				hasGoogleCallback = true
+				break
+			}
+		}
+		if !hasGoogleCallback {
+			return fmt.Errorf("auth.oauth.callback_allowlist must include a /auth/google/callback entry when Google OAuth is enabled")
+		}
+	}
 	if c.Auth.OAuth.StateMaxPerIP <= 0 {
 		return fmt.Errorf("auth.oauth.state_max_per_ip must be > 0")
 	}
@@ -1330,8 +1380,9 @@ func (c Config) Validate() error {
 		return fmt.Errorf("quota counters must be positive")
 	}
 	if c.Quotas.GitHubSignupAccountsPerIPPerDay <= 0 || c.Quotas.GitHubSignupAccountsPerSubnetPerDay <= 0 || c.Quotas.GitHubSignupGlobalPerDay <= 0 ||
+		c.Quotas.GoogleSignupAccountsPerIPPerDay <= 0 || c.Quotas.GoogleSignupAccountsPerSubnetPerDay <= 0 || c.Quotas.GoogleSignupGlobalPerDay <= 0 ||
 		c.Quotas.WalletSignupAccountsPerIPPerDay <= 0 || c.Quotas.WalletSignupAccountsPerSubnetPerDay <= 0 || c.Quotas.WalletSignupGlobalPerDay <= 0 {
-		return fmt.Errorf("quotas.github_signup_* and quotas.wallet_signup_* must be positive")
+		return fmt.Errorf("quotas.github_signup_*, quotas.google_signup_* and quotas.wallet_signup_* must be positive")
 	}
 	if c.Quotas.AccountRequestRatePerSecond <= 0 {
 		return fmt.Errorf("quotas.account_request_rate_per_second must be positive")
@@ -2164,6 +2215,7 @@ func rejectWalletSessionSecretReuse(c Config) error {
 		{name: "auth.key_hash_secret", value: strings.TrimSpace(c.Auth.KeyHashSecret)},
 		{name: "auth.demo.signing_secret", value: strings.TrimSpace(c.Auth.Demo.SigningSecret)},
 		{name: "auth.oauth.github.client_secret", value: strings.TrimSpace(c.Auth.OAuth.GitHub.ClientSecret)},
+		{name: "auth.oauth.google.client_secret", value: strings.TrimSpace(c.Auth.OAuth.Google.ClientSecret)},
 	}
 	walletSecrets := []namedSecret{
 		{name: "auth.wallet_sessions.wallet_fingerprint_secret", value: strings.TrimSpace(ws.WalletFingerprintSecret)},

@@ -37,9 +37,9 @@ type identityByProviderStore interface {
 	LookupAccountIdentityByProvider(ctx context.Context, accountID, provider string) (storage.AccountIdentity, error)
 }
 
-// backfillIdentityEmail stores a returning GitHub user's verified email when
+// backfillIdentityEmail stores a returning OAuth user's verified email when
 // none is on file. Best effort: a failure never affects the sign-in.
-func (s *Server) backfillIdentityEmail(ctx context.Context, identity auth.OAuthIdentity) {
+func (s *Server) backfillIdentityEmail(ctx context.Context, provider string, identity auth.OAuthIdentity) {
 	if !auth.DeliverableEmail(identity.Email) {
 		return
 	}
@@ -47,8 +47,8 @@ func (s *Server) backfillIdentityEmail(ctx context.Context, identity auth.OAuthI
 	if !ok {
 		return
 	}
-	if _, err := store.UpdateIdentityEmailIfEmpty(ctx, "github", identity.ProviderUserID, identity.Email); err != nil {
-		slog.Warn("github identity email backfill failed", "error", err)
+	if _, err := store.UpdateIdentityEmailIfEmpty(ctx, provider, identity.ProviderUserID, identity.Email); err != nil {
+		slog.Warn("oauth identity email backfill failed", "provider", provider, "error", err)
 	}
 }
 
@@ -299,12 +299,17 @@ func (s *Server) handleAccountNotifications(w http.ResponseWriter, r *http.Reque
 	}
 	emailOnFile := false
 	if idStore, ok := s.store.(identityByProviderStore); ok {
-		identity, err := idStore.LookupAccountIdentityByProvider(r.Context(), validation.AccountID, "github")
-		if err == nil {
-			emailOnFile = auth.DeliverableEmail(identity.Email)
-		} else if !errors.Is(err, storage.ErrNotFound) {
-			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "notification_settings_unavailable", "Notification settings are unavailable")
-			return
+		for _, provider := range []string{"github", "google"} {
+			identity, err := idStore.LookupAccountIdentityByProvider(r.Context(), validation.AccountID, provider)
+			if err == nil {
+				if auth.DeliverableEmail(identity.Email) {
+					emailOnFile = true
+					break
+				}
+			} else if !errors.Is(err, storage.ErrNotFound) {
+				writeError(w, http.StatusServiceUnavailable, "service_unavailable", "notification_settings_unavailable", "Notification settings are unavailable")
+				return
+			}
 		}
 	}
 	setNoStoreHeaders(w.Header())

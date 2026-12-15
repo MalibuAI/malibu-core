@@ -87,7 +87,7 @@ func (s *Store) QuotaRefillCandidates(ctx context.Context, q storage.QuotaRefill
 			FROM (
 				SELECT i.account_id AS account_id, MIN(i.email) AS email
 				  FROM account_identities i
-				 WHERE i.provider = 'github'
+				 WHERE i.provider IN ('github', 'google')
 				   AND i.email <> ''
 				   AND lower(i.email) NOT LIKE '%@users.noreply.github.com'
 				 GROUP BY i.account_id

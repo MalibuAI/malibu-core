@@ -187,7 +187,11 @@ func main() {
 	coordinatorClient := newCoordinatorClientTLS(cfg, coordinatorTLS)
 	oauthClient := &http.Client{Timeout: 30 * time.Second}
 	oauth := auth.NewGitHubProvider(cfg.Auth.OAuth.GitHub, oauthClient)
-	gatewayRouter := newGatewayRouter(cfg, store, readStore, oauth, coordinatorClient, settlementJournal, router.WithCoordinatorTLSConfig(coordinatorTLS))
+	googleOAuth := auth.NewGoogleProvider(cfg.Auth.OAuth.Google, oauthClient)
+	gatewayRouter := newGatewayRouter(cfg, store, readStore, oauth, coordinatorClient, settlementJournal,
+		router.WithCoordinatorTLSConfig(coordinatorTLS),
+		router.WithGoogleOAuthProvider(googleOAuth),
+	)
 	// SPEC-056: the seller marketplace starts only when enabled and its
 	// startup checks pass; a failed check leaves it off (fail closed) and
 	// the rest of the gateway serves.

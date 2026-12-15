@@ -1096,11 +1096,19 @@ func snapshotSellerLedgerDB(t *testing.T, st *Store, sAcct string, now time.Time
 	nf(t, st.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM seller_worker_leases WHERE treasury=? AND holder_token='g')`, testTr).Scan(&lh))
 	nf(t, st.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM seller_accounts WHERE seller_account_id=? AND track='partner')`, sAcct).Scan(&tp))
 	var fz, vd, vh int
+	lv := "new"
+	if a, err := st.GetSellerAccount(ctx, sAcct); err == nil && a.Track == SellerTrackPartner {
+		lv = "none"
+	} else if err == nil {
+		lv = a.Level()
+	} else {
+		t.Fatal(err)
+	}
 	nf(t, st.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM seller_accounts WHERE seller_account_id=?1 AND frozen_at_utc IS NOT NULL),(SELECT COUNT(*) FROM seller_void_allocations a JOIN seller_earnings e ON e.earning_id=a.earning_id WHERE e.seller_account_id=?1 AND e.mature_at_utc<=?2),(SELECT COUNT(*) FROM seller_void_allocations a JOIN seller_earnings e ON e.earning_id=a.earning_id WHERE e.seller_account_id=?1 AND e.mature_at_utc>?2)`, sAcct, formatSellerLedgerTime(now)).Scan(&fz, &vd, &vh))
 	ctl, err := st.GetSellerWorkerControl(ctx, testTr)
 	nf(t, err)
 	return map[string]any{"wallet_bound": b == 1, "earned_units": e, "matured_units": m, "in_flight_units": i, "paid_units": p, "payout_status": ps, "min_block_bound": mb == 1, "self_dealing": sd, "tx_broadcast": bc,
-		"lease_held": lh == 1, "worker_paused": ctl.Paused, "submit_fenced": fenced, "track_partner": tp == 1, "frozen": fz == 1, "voided_units": vd, "voided_held_units": vh}
+		"lease_held": lh == 1, "worker_paused": ctl.Paused, "submit_fenced": fenced, "track_partner": tp == 1, "frozen": fz == 1, "voided_units": vd, "voided_held_units": vh, "trust_level": lv}
 }
 
 func TestGoldenDBTrace_SellerLedger(t *testing.T) {
@@ -1225,7 +1233,7 @@ func TestGoldenDBTrace_SellerLedgerHeld(t *testing.T) {
 	step2("QueueSellerPayout")
 	_, err = st.FreezeSeller(ctx, SellerFreeze{SellerAccountID: s2, CaseID: "k1", Reason: "stolen key", Actor: SellerActorGateway}, false, clock)
 	nf(t, err)
-	step2("FreezeSellerFailsQueuedPayout")
+	step2("FreezeOpenSellerFailsQueuedPayout")
 	_, err = st.UnfreezeSeller(ctx, SellerUnfreeze{SellerAccountID: s2, CaseID: "k1"}, clock)
 	nf(t, err)
 	step2("UnfreezeSeller")
@@ -1234,7 +1242,7 @@ func TestGoldenDBTrace_SellerLedgerHeld(t *testing.T) {
 	step2("VoidSellerEarnings")
 	_, err = st.FreezeSeller(ctx, SellerFreeze{SellerAccountID: s2, CaseID: "k3", Reason: "review", Actor: SellerActorOperator}, true, clock)
 	nf(t, err)
-	step2("FreezeSeller")
+	step2("FreezeOpenSeller")
 	// A void of a held earning stays on that earning when it matures.
 	settleSH(t, st, b2, "rq_h2", "of_h1", s2, tA("3"), 2_000_000, clock)
 	step2("AccrueHeldSellerEarning")
@@ -1243,6 +1251,23 @@ func TestGoldenDBTrace_SellerLedgerHeld(t *testing.T) {
 	step2("VoidHeldSellerEarning")
 	clock = clock.Add(73 * time.Hour)
 	step2("MatureVoidedHeldEarning")
+	// Moving up: after an unfreeze, 7 clean days with a non-voided earning
+	// move the open seller to established.
+	_, err = st.UnfreezeSeller(ctx, SellerUnfreeze{SellerAccountID: s2, CaseID: "k3"}, clock)
+	nf(t, err)
+	step2("UnfreezeSeller")
+	settleSH(t, st, b2, "rq_h3", "of_h1", s2, tA("3"), 1_000_000, clock)
+	step2("AccrueHeldSellerEarning")
+	accruedAt := clock
+	clock = clock.Add(73 * time.Hour)
+	step2("MatureHeldEarning")
+	clock = accruedAt.Add(7 * 24 * time.Hour)
+	run, err := st.PromoteSellerLevels(ctx, clock)
+	nf(t, err)
+	if len(run.Promoted) != 1 {
+		t.Fatalf("promotion: %+v", run)
+	}
+	step2("PromoteSellerNewToEstablished")
 	verifyBillingGoldenTrace(t, "seller-ledger.spec.json", held)
 }
 
@@ -1405,4 +1430,57 @@ func TestGoldenDBTrace_UnlimitedPlan(t *testing.T) {
 
 	step("ExpireUnlimitedPeriod", now.Add(PlanDuration+time.Hour), nil)
 	verifyBillingGoldenTrace(t, "unlimited-plan.spec.json", trace)
+}
+
+// TestGoldenDBTrace_SellerLedgerLevels walks an open seller through the
+// moving-up job to trusted (whose accrual is not held), then a partner freeze.
+func TestGoldenDBTrace_SellerLedgerLevels(t *testing.T) {
+	_, st := newRequestAndBillingStores(t)
+	ctx, now := context.Background(), allowanceTestNow
+	cfg := config.DefaultSellerLedgerConfig()
+	cfg.Promotion.TrustedMinMaturedCredits = 5_000_000
+	_, err := st.SetSellerLedgerConfig(ctx, cfg)
+	nf(t, err)
+	_, err = st.SeedSellerPartnerTracks(ctx, nil, true, now)
+	nf(t, err)
+	s, b := "s_sl_levels", "b_sl_levels"
+	fundBC(t, st, tA("b")[:41]+"9", "0xn-lv", b, "0xhlv", now)
+	clock := now
+	cur := snapshotSellerLedgerDB(t, st, s, clock, false, false)
+	var trace []goldenBillingTraceStep
+	step := func(act string) {
+		after := snapshotSellerLedgerDB(t, st, s, clock, false, false)
+		trace = append(trace, goldenBillingTraceStep{Action: act, Before: cur, After: after})
+		cur = after
+	}
+	mustPromote := func(at time.Time) {
+		t.Helper()
+		run, err := st.PromoteSellerLevels(ctx, at)
+		nf(t, err)
+		if len(run.Promoted) != 1 {
+			t.Fatalf("promotion at %s: %+v", at, run)
+		}
+	}
+	settleSH(t, st, b, "rq_lv1", "of_lv", s, tA("5"), 9_500_000, clock)
+	step("AccrueHeldSellerEarning")
+	clock = now.Add(73 * time.Hour)
+	step("MatureHeldEarning")
+	clock = now.Add(7 * 24 * time.Hour)
+	mustPromote(clock)
+	step("PromoteSellerNewToEstablished")
+	clock = clock.Add(14 * 24 * time.Hour)
+	mustPromote(clock)
+	step("PromoteSellerEstablishedToTrusted")
+	settleSH(t, st, b, "rq_lv2", "of_lv", s, tA("5"), 1_000_000, clock)
+	step("AccrueSellerEarning")
+	_, err = st.SetSellerTrack(ctx, SellerTrackChange{SellerAccountID: s, Track: SellerTrackPartner, Reason: "agreement"}, clock)
+	nf(t, err)
+	step("SetSellerTrackPartner")
+	_, err = st.FreezeSeller(ctx, SellerFreeze{SellerAccountID: s, CaseID: "lv1", Reason: "review", Actor: SellerActorOperator}, true, clock)
+	nf(t, err)
+	step("FreezeSeller")
+	_, err = st.UnfreezeSeller(ctx, SellerUnfreeze{SellerAccountID: s, CaseID: "lv1"}, clock)
+	nf(t, err)
+	step("UnfreezeSeller")
+	verifyBillingGoldenTrace(t, "seller-ledger.spec.json", trace)
 }

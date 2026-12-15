@@ -1368,6 +1368,9 @@ func runCoordinator() (exitCode int) {
 	// because disabling it is one way to stop pool traffic before a rollback.
 	startPoolSettlementExpirySweeper(shutdownCtx, billingStore, moneySQLiteActivity, logger)
 	startRoutedHoldReaper(shutdownCtx, billingStore, moneySQLiteActivity, logger)
+	if billingStore != nil {
+		startSellerPromotionJob(shutdownCtx, billingStore, moneySQLiteActivity, logger)
+	}
 	startMediaHoldReaper(shutdownCtx, billingStore, moneySQLiteActivity, logger)
 	startProviderEarningsRollupRefresher(shutdownCtx, billingStore, moneySQLiteActivity, logger)
 	if privacyAuthority != nil {

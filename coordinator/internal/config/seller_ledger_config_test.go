@@ -45,3 +45,21 @@ func TestSellerLedgerPartnerSeedList(t *testing.T) {
 		t.Fatalf("env seed: %q %v", cfg.SellerLedger.PartnerSeedAccounts, err)
 	}
 }
+
+func TestSellerPromotionDefaultsAndBounds(t *testing.T) {
+	cfg := validTestConfig()
+	if got := cfg.SellerLedger.Promotion; got != DefaultSellerPromotion() || got.EstablishedAfterDays != 7 || got.TrustedAfterDays != 14 || got.TrustedMinMaturedCredits != 100_000_000 {
+		t.Fatalf("promotion defaults = %+v", got)
+	}
+	for _, bad := range []SellerPromotionConfig{
+		{EstablishedAfterDays: 0, TrustedAfterDays: 14, TrustedMinMaturedCredits: 1},
+		{EstablishedAfterDays: 7, TrustedAfterDays: 366, TrustedMinMaturedCredits: 1},
+		{EstablishedAfterDays: 7, TrustedAfterDays: 14, TrustedMinMaturedCredits: 0},
+	} {
+		c := validTestConfig()
+		c.SellerLedger.Promotion = bad
+		if err := c.Validate(); err == nil || !strings.Contains(err.Error(), "seller_ledger.promotion") {
+			t.Fatalf("%+v: %v", bad, err)
+		}
+	}
+}

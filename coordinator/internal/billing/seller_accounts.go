@@ -78,7 +78,10 @@ type SellerAccountSnapshot struct {
 type SellerLedgerPublicConfig struct {
 	HoldHours           config.SellerLevelValues `json:"hold_hours"`
 	PayoutCap24hCredits config.SellerLevelValues `json:"payout_cap_24h_credits"`
-	invalid             bool                     // see sellerLedgerPolicyTx
+	// Promotion is absent in a policy an older colour stored; absent reads
+	// as the launch defaults.
+	Promotion *config.SellerPromotionConfig `json:"promotion,omitempty"`
+	invalid   bool                          // see sellerLedgerPolicyTx
 }
 
 // SellerTrackChange is POST /internal/seller-ledger/track.
@@ -113,7 +116,8 @@ type SellerLedgerPolicyWrite struct {
 // (boot, SIGHUP) so every colour reads one policy inside its transactions.
 func (s *Store) SetSellerLedgerConfig(ctx context.Context, cfg config.SellerLedgerConfig) (SellerLedgerPolicyWrite, error) {
 	var out SellerLedgerPolicyWrite
-	raw, err := json.Marshal(SellerLedgerPublicConfig{HoldHours: cfg.HoldHours, PayoutCap24hCredits: cfg.PayoutCap24hCredits})
+	promo := cfg.Promotion
+	raw, err := json.Marshal(SellerLedgerPublicConfig{HoldHours: cfg.HoldHours, PayoutCap24hCredits: cfg.PayoutCap24hCredits, Promotion: &promo})
 	if err != nil {
 		return out, slErr("policy", err)
 	}
@@ -141,7 +145,14 @@ func (s *Store) SetSellerLedgerConfig(ctx context.Context, cfg config.SellerLedg
 // not parse or validate.
 func parseSellerLedgerPolicy(raw string) (SellerLedgerPublicConfig, bool) {
 	var p SellerLedgerPublicConfig
-	if json.Unmarshal([]byte(raw), &p) != nil || (config.Config{SellerLedger: config.SellerLedgerConfig{HoldHours: p.HoldHours, PayoutCap24hCredits: p.PayoutCap24hCredits}}).ValidateSellerLedger() != nil {
+	if json.Unmarshal([]byte(raw), &p) != nil {
+		return p, false
+	}
+	if p.Promotion == nil {
+		d := config.DefaultSellerPromotion()
+		p.Promotion = &d
+	}
+	if (config.Config{SellerLedger: config.SellerLedgerConfig{HoldHours: p.HoldHours, PayoutCap24hCredits: p.PayoutCap24hCredits, Promotion: *p.Promotion}}).ValidateSellerLedger() != nil {
 		return p, false
 	}
 	return p, true
@@ -151,7 +162,7 @@ func parseSellerLedgerPolicy(raw string) (SellerLedgerPublicConfig, bool) {
 // invalid row is the strictest defaults, marked invalid (withdraw refuses).
 func sellerLedgerPolicyTx(ctx context.Context, q allowanceDB) (SellerLedgerPublicConfig, error) {
 	def := config.DefaultSellerLedgerConfig()
-	out := SellerLedgerPublicConfig{HoldHours: def.HoldHours, PayoutCap24hCredits: def.PayoutCap24hCredits}
+	out := SellerLedgerPublicConfig{HoldHours: def.HoldHours, PayoutCap24hCredits: def.PayoutCap24hCredits, Promotion: &def.Promotion}
 	var raw string
 	switch err := q.QueryRowContext(ctx, `SELECT value FROM seller_ledger_meta WHERE key='policy'`).Scan(&raw); {
 	case errors.Is(err, sql.ErrNoRows):
@@ -256,9 +267,9 @@ func (s *Store) SeedSellerPartnerTracks(ctx context.Context, partners []string, 
 	var res SellerPartnerSeed
 	stamp := formatSellerLedgerTime(now)
 	err := s.withImmediateTx(ctx, func(c *sql.Conn) error {
-		done, err := txExists(ctx, c, `SELECT EXISTS(SELECT 1 FROM seller_ledger_meta WHERE key='partner_seed_applied')`)
+		done, err := sellerPartnerSeedAppliedTx(ctx, c)
 		if err != nil {
-			return slErr("seed marker", err)
+			return err
 		}
 		if !done && !configured {
 			res.Pending = true
@@ -373,9 +384,9 @@ func (s *Store) SetSellerTrack(ctx context.Context, in SellerTrackChange, now ti
 		}
 		if cur.Track != track {
 			if track == SellerTrackPartner {
-				_, err = c.ExecContext(ctx, `UPDATE seller_accounts SET track='partner',trust_level=NULL,track_changed_at_utc=?,track_reason=? WHERE seller_account_id=?`, stamp, rsn, sa)
+				_, err = c.ExecContext(ctx, `UPDATE seller_accounts SET track='partner',trust_level=NULL,pre_freeze_trust_level=NULL,pre_freeze_level_changed_at_utc=NULL,track_changed_at_utc=?,track_reason=? WHERE seller_account_id=?`, stamp, rsn, sa)
 			} else {
-				_, err = c.ExecContext(ctx, `UPDATE seller_accounts SET track='open',trust_level='new',level_changed_at_utc=?1,level_reason='track change to open',track_changed_at_utc=?1,track_reason=?2 WHERE seller_account_id=?3`, stamp, rsn, sa)
+				_, err = c.ExecContext(ctx, `UPDATE seller_accounts SET track='open',trust_level='new',pre_freeze_trust_level=NULL,pre_freeze_level_changed_at_utc=NULL,level_changed_at_utc=?1,level_reason='track change to open',track_changed_at_utc=?1,track_reason=?2 WHERE seller_account_id=?3`, stamp, rsn, sa)
 			}
 			if err != nil {
 				return slErr("track", err)

@@ -26,7 +26,7 @@
       "prompt_rate_per_mtok": 13500
     }
   },
-  "generated_at": "2026-12-15T14:13:00Z",
+  "generated_at": "2026-12-15T20:58:42Z",
   "global_multiplier_ppm": 1000000,
   "policy_version": "autotune-policy-v1",
   "provider_share_bps": 9000,
@@ -112,9 +112,9 @@
       "prompt_rate_per_mtok": 13500
     },
     "gemini-4-argon": {
-      "completion_rate_per_mtok": 24990000,
-      "prompt_cache_hit_rate_per_mtok": 250000,
-      "prompt_rate_per_mtok": 4990000
+      "completion_rate_per_mtok": 12450000,
+      "prompt_cache_hit_rate_per_mtok": 130000,
+      "prompt_rate_per_mtok": 2490000
     },
     "gemini-4-carbon": {
       "completion_rate_per_mtok": 12490000,
@@ -302,9 +302,9 @@
       "prompt_rate_per_mtok": 60000
     },
     "x-ai/grok-4.7": {
-      "completion_rate_per_mtok": 7490000,
-      "prompt_cache_hit_rate_per_mtok": 620000,
-      "prompt_rate_per_mtok": 2490000
+      "completion_rate_per_mtok": 4490000,
+      "prompt_cache_hit_rate_per_mtok": 380000,
+      "prompt_rate_per_mtok": 1490000
     },
     "xiaomi/mimo-v2.6-pro": {
       "completion_rate_per_mtok": 990000,

@@ -882,7 +882,7 @@ func TestSellerDenyListRoutes(t *testing.T) {
 	}
 	status, out := e.do(t, http.MethodPost, "/admin/seller/denylist", op, imp)
 	fps, _ := out["key_fingerprints"].([]any)
-	if status != http.StatusOK || out["imported"] != 1.0 || out["sellers_stopped"] != 1.0 || len(fps) != 1 {
+	if status != http.StatusOK || out["imported"] != 1.0 || out["sellers_stopped"] != 1.0 || out["book_reloaded"] != true || len(fps) != 1 {
 		t.Fatalf("import: %d %v", status, out)
 	}
 	if o, _ := e.sm.Store.GetOffer(context.Background(), offerID); o.Status != sellermarket.OfferStatusReported {

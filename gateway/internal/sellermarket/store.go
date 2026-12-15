@@ -413,11 +413,12 @@ INSERT INTO seller_offers (
 	status, healthy, consecutive_failures, first_failure_at, backoff_until,
 	last_error_code, last_error_status, last_error_message, created_at, updated_at
 ) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, 1, 0, '', '', '', 0, '', ?, ?
-WHERE NOT EXISTS (SELECT 1 FROM seller_credential_denylist WHERE key_fingerprint = ?9 AND removed_at = '')`,
+WHERE NOT EXISTS (SELECT 1 FROM seller_credential_denylist WHERE key_fingerprint = ? AND removed_at = '')`,
 		o.ID, o.SellerAccountID, o.ProviderID, o.BaseURL, o.RouteKind, o.Model, o.UpstreamModel,
 		o.EncryptedKey, o.KeyFingerprint, o.KeyLast4, o.PricingMode, o.CostMultiplierBps,
 		o.CapDailyCredits, o.DailySpentDay, o.RPMCap, o.ConcurrencyCap,
 		o.Status, formatFixedTime(o.CreatedAt), formatFixedTime(o.UpdatedAt),
+		o.KeyFingerprint,
 	)
 	if err != nil {
 		if isUniqueViolation(err, "seller_offers.key_fingerprint") {
@@ -492,6 +493,17 @@ func (s *Store) UpdateOffer(ctx context.Context, sellerAccountID, offerID string
 		}
 		if err := applyOfferPatch(&o, patch); err != nil {
 			return err
+		}
+		if patch.Status != nil && o.Status == OfferStatusActive {
+			// R008: a listed key is never reactivated, even when an older
+			// image left its offer in another status.
+			var n int
+			if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM seller_credential_denylist WHERE key_fingerprint = ? AND removed_at = ''`, o.KeyFingerprint).Scan(&n); err != nil {
+				return err
+			}
+			if n > 0 {
+				return ErrCredentialReported
+			}
 		}
 		o.UpdatedAt = time.Now().UTC()
 		if _, err := conn.ExecContext(ctx, `

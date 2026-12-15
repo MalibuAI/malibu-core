@@ -68,11 +68,13 @@ func (s *Server) handleAdminSellerDenylist(w http.ResponseWriter, r *http.Reques
 	// cannot leave this colour routing the stopped offers until the next
 	// periodic reload.
 	rctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 30*time.Second)
+	reloaded := true
 	if err := sm.Book.Reload(rctx); err != nil {
+		reloaded = false
 		slog.Warn("seller order book reload after deny-list import failed; the periodic reload drops the stopped offers", "error", err)
 	}
 	cancel()
-	writeJSON(w, http.StatusOK, map[string]any{"imported": len(fps), "key_fingerprints": fps, "sellers_stopped": stopped})
+	writeJSON(w, http.StatusOK, map[string]any{"imported": len(fps), "key_fingerprints": fps, "sellers_stopped": stopped, "book_reloaded": reloaded})
 }
 
 // handleAdminSellerDenylistRemove is POST /admin/seller/denylist/remove

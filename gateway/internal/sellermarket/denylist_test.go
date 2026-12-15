@@ -16,6 +16,7 @@ func TestCredentialDenyListStore(t *testing.T) {
 	mustCreate(t, s, testOffer("off_1", "acct_a", "fpleak"))
 	mustCreate(t, s, testOffer("off_2", "acct_b", "fpok"))
 
+	active := OfferStatusActive
 	if n, err := s.ImportDenied(ctx, []string{"fpleak", "fp_unused"}, now); err != nil || n != 1 {
 		t.Fatalf("import = %d %v", n, err)
 	}
@@ -36,6 +37,13 @@ func TestCredentialDenyListStore(t *testing.T) {
 	if act, err := s.ListActiveOffers(ctx); err != nil || len(act) != 1 || act[0].ID != "off_2" {
 		t.Fatalf("active offers with a listed key = %+v %v", act, err)
 	}
+	// A new image refuses to reactivate it from any status.
+	if _, err := s.db.ExecContext(ctx, `UPDATE seller_offers SET status = 'inactive' WHERE id = 'off_1'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.UpdateOffer(ctx, "acct_a", "off_1", OfferPatch{Status: &active}); !errors.Is(err, ErrCredentialReported) {
+		t.Fatalf("reactivate inactive offer with a listed key: %v", err)
+	}
 	if _, err := s.db.ExecContext(ctx, `UPDATE seller_offers SET status = ? WHERE id = 'off_1'`, OfferStatusReported); err != nil {
 		t.Fatal(err)
 	}
@@ -44,7 +52,6 @@ func TestCredentialDenyListStore(t *testing.T) {
 		t.Fatalf("re-import = %d %v", n, err)
 	}
 
-	active := OfferStatusActive
 	if _, err := s.UpdateOffer(ctx, "acct_a", "off_1", OfferPatch{Status: &active}); !errors.Is(err, ErrCredentialReported) {
 		t.Fatalf("reactivate listed offer: %v", err)
 	}
@@ -79,6 +86,13 @@ func TestCredentialDenyListStore(t *testing.T) {
 		t.Fatalf("re-list over a stopped offer: %v", err)
 	}
 	mustCreate(t, s, testOffer("off_4", "acct_a", "fpleak"))
+	// The insert binds every column right (the deny check adds a trailing
+	// argument).
+	want := testOffer("off_4", "acct_a", "fpleak")
+	if got, err := s.GetOffer(ctx, "off_4"); err != nil || got.KeyFingerprint != "fpleak" || got.SellerAccountID != "acct_a" || got.Model != want.Model ||
+		got.BaseURL != want.BaseURL || got.ProviderID != want.ProviderID || got.EncryptedKey != want.EncryptedKey || got.Status != OfferStatusActive || got.CapDailyCredits != want.CapDailyCredits {
+		t.Fatalf("created offer = %+v %v", got, err)
+	}
 	list, err := s.ListDenied(ctx, 0)
 	if err != nil || len(list) != 3 {
 		t.Fatalf("deny list = %+v %v", list, err)

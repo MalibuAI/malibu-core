@@ -8,7 +8,7 @@
     "crypto_paid_units": "billing.sqlite:prepaid_balances.paid_credits / UnlimitedPriceCredits (crypto-funded Base USDC or Tron TRC-20 USDT deposits)",
     "fee_units": "billing.sqlite:plan_fee_charges row count for the account (tier = 'unlimited'), revoked rows included",
     "spent_units": "fee_units - restored_units + 1 if any non-fee paid credit was charged (prepaid_balances.spent_credits less (SUM(plan_fee_charges.price_credits) - SUM(plan_fee_revocations.restore_credits)) > 0)",
-    "period": "none: no plan_fee_charges row; active: an unrevoked period covers now and period unlimited_usage.fair_use_units < fair_use_units_per_period and rolling 24h unlimited_usage_hourly.fair_use_units < fair_use_units_per_day (when > 0); fair_use_exhausted: an unrevoked period covers now and period or rolling daily fair use is used up; expired: rows exist but no unrevoked row covers now (ended or revoked)",
+    "period": "none: no row; active: unrevoked period covers now with 24h usage < daily_allowance x agents and optional period ceiling open; slow_lane: past daily allowance with slow lane on (zero-bound, paced by unlimited_pace); fair_use_exhausted: ceiling reached (or daily cap with slow lane off); expired: ended or revoked",
     "routed_hold": "billing.sqlite:routed_holds.status for the traced request: none | unlimited_active (active, unlimited_applied = 1) | paid_active (active, unlimited_applied = 0) | charged (closed)",
     "routed_usdc_held": "1 if the traced active routed hold has bound_credits > 0, else 0",
     "seller_earned_units": "1 if billing.sqlite:seller_earnings has any row with amount_credits > 0 for a charge of the account, else 0",
@@ -20,7 +20,7 @@
     "crypto_paid_units": [0, 1, 2],
     "fee_units": [0, 1, 2],
     "spent_units": [0, 1, 2],
-    "period": ["none", "active", "fair_use_exhausted", "expired"],
+    "period": ["none", "active", "slow_lane", "fair_use_exhausted", "expired"],
     "routed_hold": ["none", "unlimited_active", "paid_active", "charged"],
     "routed_usdc_held": [0, 1],
     "seller_earned_units": [0, 1],
@@ -43,18 +43,21 @@
   "actions": [
     {"name": "CreditCryptoDeposit", "guard": "crypto_paid_units < 2", "updates": {"crypto_paid_units": "crypto_paid_units + 1"}},
     {"name": "SubscribeUnlimited", "guard": "period in ['none', 'expired'] and fee_units < 2 and (crypto_paid_units - spent_units - routed_usdc_held) >= 1", "updates": {"fee_units": "fee_units + 1", "spent_units": "spent_units + 1", "period": "'active'", "live_fee_units": "1"}},
-    {"name": "RenewUnlimited", "guard": "period in ['active', 'fair_use_exhausted'] and fee_units < 2 and (crypto_paid_units - spent_units - routed_usdc_held) >= 1", "updates": {"fee_units": "fee_units + 1", "spent_units": "spent_units + 1", "live_fee_units": "live_fee_units + 1"}},
-    {"name": "AdmitRoutedUnlimitedHold", "guard": "routed_hold in ['none', 'charged'] and period == 'active'", "updates": {"routed_hold": "'unlimited_active'"}},
+    {"name": "RenewUnlimited", "guard": "period in ['active', 'slow_lane', 'fair_use_exhausted'] and fee_units < 2 and (crypto_paid_units - spent_units - routed_usdc_held) >= 1", "updates": {"fee_units": "fee_units + 1", "spent_units": "spent_units + 1", "live_fee_units": "live_fee_units + 1"}},
+    {"name": "AdmitRoutedUnlimitedHold", "guard": "routed_hold in ['none', 'charged'] and period in ['active', 'slow_lane']", "updates": {"routed_hold": "'unlimited_active'"}},
     {"name": "CloseRoutedUnlimitedHold", "guard": "routed_hold == 'unlimited_active'", "updates": {"routed_hold": "'charged'"}},
-    {"name": "CloseRoutedUnlimitedHoldExhaustingFairUse", "guard": "routed_hold == 'unlimited_active' and period == 'active'", "updates": {"routed_hold": "'charged'", "period": "'fair_use_exhausted'"}},
+    {"name": "CloseRoutedUnlimitedHoldExhaustingFairUse", "guard": "routed_hold == 'unlimited_active' and period in ['active', 'slow_lane']", "updates": {"routed_hold": "'charged'", "period": "'fair_use_exhausted'"}},
+    {"name": "CloseRoutedUnlimitedHoldExhaustingDailyAllowance", "guard": "routed_hold == 'unlimited_active' and period == 'active'", "updates": {"routed_hold": "'charged'", "period": "'slow_lane'"}},
+    {"name": "SlowLaneWindowRecovers", "guard": "period == 'slow_lane'", "updates": {"period": "'active'"}},
     {"name": "CloseRoutedUnlimitedHoldSellerServed", "guard": "routed_hold == 'unlimited_active'", "updates": {"routed_hold": "'charged'"}},
-    {"name": "ExpireUnlimitedPeriod", "guard": "period in ['active', 'fair_use_exhausted'] and live_fee_units <= 1", "updates": {"period": "'expired'", "live_fee_units": "0"}},
+    {"name": "ExpireUnlimitedPeriod", "guard": "period in ['active', 'slow_lane', 'fair_use_exhausted'] and live_fee_units <= 1", "updates": {"period": "'expired'", "live_fee_units": "0"}},
     {"name": "ExpireIntoRenewedPeriod", "guard": "period in ['active', 'fair_use_exhausted'] and live_fee_units == 2", "updates": {"live_fee_units": "1", "period": "'active'"}},
-    {"name": "RevokeUnlimited", "guard": "period in ['active', 'fair_use_exhausted'] and live_fee_units >= 1", "updates": {"revoked_units": "revoked_units + live_fee_units", "live_fee_units": "0", "period": "'expired'"}},
-    {"name": "RevokeUnlimitedRestoreFee", "guard": "period in ['active', 'fair_use_exhausted'] and live_fee_units >= 1", "updates": {"revoked_units": "revoked_units + live_fee_units", "live_fee_units": "0", "period": "'expired'", "restored_units": "restored_units + live_fee_units", "spent_units": "spent_units - live_fee_units"}},
-    {"name": "StripeDisputeLostAutoRevokeUnlimited", "guard": "period in ['active', 'fair_use_exhausted'] and live_fee_units >= 1 and crypto_paid_units >= 1 and (crypto_paid_units - spent_units - routed_usdc_held) == 0", "updates": {"revoked_units": "revoked_units + live_fee_units", "restored_units": "restored_units + live_fee_units", "spent_units": "spent_units - live_fee_units", "crypto_paid_units": "crypto_paid_units - 1", "live_fee_units": "0", "period": "'expired'"}},
-    {"name": "StripeRefundShortfallAutoRevokeUnlimited", "guard": "period in ['active', 'fair_use_exhausted'] and live_fee_units >= 1 and crypto_paid_units >= 1 and (crypto_paid_units - spent_units - routed_usdc_held) == 0", "updates": {"revoked_units": "revoked_units + live_fee_units", "restored_units": "restored_units + live_fee_units", "spent_units": "spent_units - live_fee_units", "crypto_paid_units": "crypto_paid_units - 1", "live_fee_units": "0", "period": "'expired'"}},
-    {"name": "AdmitRoutedPaidHold", "guard": "routed_hold in ['none', 'charged'] and period != 'active' and (crypto_paid_units - spent_units - routed_usdc_held) >= 1", "updates": {"routed_hold": "'paid_active'", "routed_usdc_held": "1"}},
+    {"name": "ExpireIntoRenewedPeriodInSlowLane", "guard": "period == 'slow_lane' and live_fee_units == 2", "updates": {"live_fee_units": "1"}},
+    {"name": "RevokeUnlimited", "guard": "period in ['active', 'slow_lane', 'fair_use_exhausted'] and live_fee_units >= 1", "updates": {"revoked_units": "revoked_units + live_fee_units", "live_fee_units": "0", "period": "'expired'"}},
+    {"name": "RevokeUnlimitedRestoreFee", "guard": "period in ['active', 'slow_lane', 'fair_use_exhausted'] and live_fee_units >= 1", "updates": {"revoked_units": "revoked_units + live_fee_units", "live_fee_units": "0", "period": "'expired'", "restored_units": "restored_units + live_fee_units", "spent_units": "spent_units - live_fee_units"}},
+    {"name": "StripeDisputeLostAutoRevokeUnlimited", "guard": "period in ['active', 'slow_lane', 'fair_use_exhausted'] and live_fee_units >= 1 and crypto_paid_units >= 1 and (crypto_paid_units - spent_units - routed_usdc_held) == 0", "updates": {"revoked_units": "revoked_units + live_fee_units", "restored_units": "restored_units + live_fee_units", "spent_units": "spent_units - live_fee_units", "crypto_paid_units": "crypto_paid_units - 1", "live_fee_units": "0", "period": "'expired'"}},
+    {"name": "StripeRefundShortfallAutoRevokeUnlimited", "guard": "period in ['active', 'slow_lane', 'fair_use_exhausted'] and live_fee_units >= 1 and crypto_paid_units >= 1 and (crypto_paid_units - spent_units - routed_usdc_held) == 0", "updates": {"revoked_units": "revoked_units + live_fee_units", "restored_units": "restored_units + live_fee_units", "spent_units": "spent_units - live_fee_units", "crypto_paid_units": "crypto_paid_units - 1", "live_fee_units": "0", "period": "'expired'"}},
+    {"name": "AdmitRoutedPaidHold", "guard": "routed_hold in ['none', 'charged'] and period != 'active' and period != 'slow_lane' and (crypto_paid_units - spent_units - routed_usdc_held) >= 1", "updates": {"routed_hold": "'paid_active'", "routed_usdc_held": "1"}},
     {"name": "CloseRoutedPaidHold", "guard": "routed_hold == 'paid_active' and routed_usdc_held == 1", "updates": {"routed_hold": "'charged'", "routed_usdc_held": "0", "spent_units": "spent_units + 1"}},
     {"name": "CloseRoutedPaidHoldSellerServed", "guard": "routed_hold == 'paid_active' and routed_usdc_held == 1", "updates": {"routed_hold": "'charged'", "routed_usdc_held": "0", "spent_units": "spent_units + 1", "seller_earned_units": "1"}}
   ],
@@ -65,12 +68,13 @@
     {"name": "UnlimitedHoldHoldsNothing", "expr": "routed_hold != 'unlimited_active' or (routed_usdc_held == 0 and fee_units >= 1)", "description": "An unlimited_applied hold is zero-bound and exists only for an account that paid a fee."},
     {"name": "NoRoutedHoldLeak", "expr": "(routed_usdc_held == 1) == (routed_hold == 'paid_active')", "description": "Paid credit is held exactly while a paid routed hold is active."},
     {"name": "SellerEarningOnlyFromPaidUsage", "expr": "seller_earned_units <= spent_units - fee_units + restored_units", "description": "Seller earnings come only from paid usage charges, never from a plan fee or an unlimited close."},
-    {"name": "RevocationBounded", "expr": "restored_units <= revoked_units and revoked_units + live_fee_units <= fee_units", "description": "Each fee charge is revoked at most once and restores at most its own price; restored credits never exceed revoked fees."}
+    {"name": "RevocationBounded", "expr": "restored_units <= revoked_units and revoked_units + live_fee_units <= fee_units", "description": "Each fee charge is revoked at most once and restores at most its own price; restored credits never exceed revoked fees."},
+    {"name": "SlowLaneNeverBillsCoveredRequests", "expr": "period != 'slow_lane' or routed_hold != 'paid_active'", "description": "Past the daily allowance with the slow lane on, covered requests are paced, never admitted on the paid lane: an entitled subscriber is not charged for the covered model."}
   ],
   "terminal_states": [
     "routed_hold in ['none', 'charged'] and period in ['none', 'expired'] and crypto_paid_units == 2 and (crypto_paid_units - spent_units) == 0",
     "routed_hold in ['none', 'charged'] and period == 'expired' and fee_units == 2 and crypto_paid_units == 2"
   ],
   "related_specs": ["billing-settlement", "seller-ledger"],
-  "latest_change_note": "MalibuAI/malibu-core#40 (PR 2): replaces Wholesale Pass comments with Malibu Plans in plans.go and plansapi/handler.go and shares applyWholesaleRateOverride across fleet and routed lanes; Unlimited Plan fee, entitlement, revocation, and state transitions are unchanged. + MalibuAI/malibu-core#330 (PR 1A-i, SPEC-005 I.9): configurable unlimited_plan.model (stored per period), 1-2 seats (agents in {1,2}, 2 slots/seat, $25/seat, lazy compat 12 on agents>1 or custom model), and optional fair_use_units_per_period=0; modeled states and transitions remain unchanged."
+  "latest_change_note": "MalibuAI/malibu-core#40 (PR 2): replaces Wholesale Pass comments with Malibu Plans in plans.go and plansapi/handler.go and shares applyWholesaleRateOverride across fleet and routed lanes; Unlimited Plan fee, entitlement, revocation, and state transitions are unchanged. + MalibuAI/malibu-core#330 (PR 1A-i, SPEC-005 I.9): configurable unlimited_plan.model (stored per period), 1-2 seats (agents in {1,2}, 2 slots/seat, $25/seat, lazy compat 12 on agents>1 or custom model), and optional fair_use_units_per_period=0; modeled states and transitions remain unchanged. + PR 1A-ii (SPEC-005 v0.6.51): adds slow_lane pacing state (unlimited_pace, ExpireIntoRenewedPeriodInSlowLane keeps slow_lane across renewal because rolling 24h usage carries over; CloseRoutedUnlimitedHoldExhaustingFairUse models optional period ceiling exhaustion from active or slow_lane; SlowLaneWindowRecovers abstracts 24h bucket roll-off; SlowLaneNeverBillsCoveredRequests invariant)."
 }

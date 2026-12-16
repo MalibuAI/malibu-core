@@ -23,7 +23,7 @@ import (
 // paid 30-day period [period_start_ms, period_end_ms); an account is entitled
 // while some row covers now, with the row's agents count. unlimited_usage
 // holds per-period fair-use counters fed by routed closes of holds admitted
-// under the plan.
+// under the plan; unlimited_pace holds the slow-lane pacing clock.
 const unlimitedPlanSchema = `
 CREATE TABLE IF NOT EXISTS plan_fee_charges (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -88,6 +88,14 @@ CREATE TABLE IF NOT EXISTS unlimited_usage (
     fair_use_units INTEGER NOT NULL DEFAULT 0 CHECK(fair_use_units >= 0),
     PRIMARY KEY(account_id, period_start_ms)
 );
+-- unlimited_pace is the slow-lane pacing clock: past the daily allowance a
+-- covered request is admitted only once now >= next_admit_ms, and each close
+-- in the slow lane pushes next_admit_ms forward by its units at the current
+-- slow-lane pace.
+CREATE TABLE IF NOT EXISTS unlimited_pace (
+    account_id TEXT PRIMARY KEY,
+    next_admit_ms INTEGER NOT NULL DEFAULT 0
+);
 CREATE TABLE IF NOT EXISTS unlimited_usage_hourly (
     account_id TEXT NOT NULL,
     hour_bucket_ms INTEGER NOT NULL,
@@ -117,6 +125,13 @@ const (
 	// subscribers map to 1 seat (= UnlimitedSlotsPerSeat = 2 slots) and
 	// renew at 1 seat ($25).
 	unlimitedLegacyAgents = 1
+	// UnlimitedMaxPaceDebt caps how far one close can push the slow-lane
+	// clock ahead of now, so a single huge request never locks an account
+	// out for more than an hour.
+	UnlimitedMaxPaceDebt = time.Hour
+	// unlimitedSlowLaneBusyRetry is the wait given to a slow-lane request
+	// while another covered request of the account is still open.
+	unlimitedSlowLaneBusyRetry = 2 * time.Second
 	// UnlimitedBillingMode marks the fee as consumed, not a retained deposit.
 	UnlimitedBillingMode = "subscription_fee"
 	// DepositBillingMode is the billing mode of the plans in PlanCatalog.
@@ -128,6 +143,10 @@ var (
 	ErrUnlimitedSoldOut         = errors.New("plans: unlimited plan subscriber cap reached")
 	ErrUnlimitedNotRenewableYet = errors.New("plans: unlimited plan is already active")
 	ErrUnlimitedSlotsBusy       = errors.New("plans: unlimited plan concurrent slot cap exceeded")
+	// ErrUnlimitedPaced means the account is in the slow lane and must wait
+	// before its next covered request; errors.As an *UnlimitedPaceError for
+	// the wait.
+	ErrUnlimitedPaced = errors.New("plans: unlimited plan slow lane pacing")
 	// ErrUnlimitedNotActive means there is no active or future unrevoked
 	// Unlimited Plan period to revoke.
 	ErrUnlimitedNotActive = errors.New("plans: no active unlimited plan period to revoke")
@@ -145,6 +164,19 @@ var (
 	// unrevoked period exists.
 	ErrUnlimitedRevokeOrder = errors.New("plans: revoke the latest unlimited period first")
 )
+
+// UnlimitedPaceError is returned by admission while the account is in the
+// slow lane and its pacing clock is ahead of now.
+type UnlimitedPaceError struct {
+	// RetryAfter is how long until the next covered request is admitted.
+	RetryAfter time.Duration
+}
+
+func (e *UnlimitedPaceError) Error() string {
+	return fmt.Sprintf("%v: retry after %s", ErrUnlimitedPaced, e.RetryAfter)
+}
+
+func (e *UnlimitedPaceError) Unwrap() error { return ErrUnlimitedPaced }
 
 // UnlimitedPriceFor returns the per-period fee for agents agents.
 func UnlimitedPriceFor(agents int) int64 {
@@ -214,10 +246,16 @@ type UnlimitedStatus struct {
 	FairUseUnitsPerPeriod int64  `json:"fair_use_units_per_period"`
 	FairUseUnits24h       int64  `json:"fair_use_units_24h"`
 	FairUseUnitsPerDay    int64  `json:"fair_use_units_per_day"`
-	// FairUseDailyExceeded means the daily allowance is used up.
+	// FairUseDailyExceeded means the full-speed daily allowance is used up.
 	FairUseDailyExceeded bool `json:"fair_use_daily_exceeded"`
-	// FairUseExceeded means covered requests are billed at normal rates
-	// because the period ceiling or daily allowance is used up.
+	// SlowLane means covered requests are free but paced at
+	// SlowLaneUnitsPerHour; NextAdmitUTC is when the next one is admitted.
+	SlowLane             bool   `json:"slow_lane"`
+	SlowLaneUnitsPerHour int64  `json:"slow_lane_units_per_hour,omitempty"`
+	NextAdmitUTC         string `json:"next_admit_utc,omitempty"`
+	// FairUseExceeded means covered requests are billed at normal rates:
+	// the optional period ceiling is used up, or the daily allowance is and
+	// the slow lane is off.
 	FairUseExceeded bool `json:"fair_use_exceeded"`
 }
 
@@ -416,17 +454,23 @@ SELECT fair_use_units
 // unlimitedLimits are the account's Unlimited Plan limits for one period,
 // already multiplied by its agent count. Zero disables a limit.
 type unlimitedLimits struct {
-	agents      int
-	periodUnits int64
-	dailyUnits  int64
+	agents        int
+	periodUnits   int64
+	dailyUnits    int64
+	slowStart     int64
+	slowFloor     int64
+	slowDecayStep int64
 }
 
 func unlimitedLimitsFor(cfg config.UnlimitedPlanConfig, agents int) unlimitedLimits {
 	n := int64(agents)
 	return unlimitedLimits{
-		agents:      agents,
-		periodUnits: satMul(cfg.FairUseUnitsPerPeriod, n),
-		dailyUnits:  satMul(cfg.FairUseUnitsPerDay, n),
+		agents:        agents,
+		periodUnits:   satMul(cfg.FairUseUnitsPerPeriod, n),
+		dailyUnits:    satMul(cfg.FairUseUnitsPerDay, n),
+		slowStart:     satMul(cfg.SlowLaneStartUnitsPerHour, n),
+		slowFloor:     satMul(cfg.SlowLaneFloorUnitsPerHour, n),
+		slowDecayStep: satMul(cfg.SlowLaneDecayStepUnits, n),
 	}
 }
 
@@ -440,14 +484,50 @@ func satMul(a, b int64) int64 {
 	return a * b
 }
 
+// slowLaneOn reports whether usage past the daily allowance is paced
+// instead of billed.
+func (l unlimitedLimits) slowLaneOn() bool {
+	return l.dailyUnits > 0 && l.slowStart > 0 && l.slowFloor > 0
+}
+
+// slowLaneRate is the slow-lane pace in units per hour once rolling 24h usage
+// is over units past the daily allowance: the start pace, halved for every
+// whole decay step, never below the floor.
+func (l unlimitedLimits) slowLaneRate(over int64) int64 {
+	rate := l.slowStart
+	if l.slowDecayStep > 0 && over > 0 {
+		for steps := over / l.slowDecayStep; steps > 0 && rate > l.slowFloor; steps-- {
+			rate /= 2
+		}
+	}
+	return max(rate, l.slowFloor)
+}
+
+func unlimitedNextAdmitTx(ctx context.Context, q allowanceDB, accountID string) (int64, error) {
+	var next int64
+	err := q.QueryRowContext(ctx, `SELECT next_admit_ms FROM unlimited_pace WHERE account_id = ?`, accountID).Scan(&next)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("unlimited plan: pace lookup: %w", err)
+	}
+	return next, nil
+}
+
 // admitUnlimitedCheckTx reports whether a covered request admitted now should
 // be billed under the Unlimited Plan, and with how many agents.
 //
-//   - No current period, or the optional period ceiling or daily allowance
-//     (settled + open holds + this request's worst case) is used up: not
-//     applied; the request is billed like any prepaid routed request.
+//   - No current period, or the optional period ceiling (settled + open holds
+//   - this request's worst case) is used up: not applied; the request is
+//     billed like any prepaid routed request.
+//   - With slow lane off and daily allowance used up: not applied (billed at
+//     normal rates).
 //   - Open unlimited holds at twice the agents' slots: ErrUnlimitedSlotsBusy.
-//   - Otherwise: applied at zero bound.
+//   - Rolling 24h usage below the daily allowance: applied at full speed (one
+//     request may finish past the allowance; that overshoot is paced).
+//   - Otherwise, with the slow lane on: applied once the pacing clock allows,
+//     else an *UnlimitedPaceError with the wait.
 func admitUnlimitedCheckTx(ctx context.Context, q allowanceDB, cfg config.UnlimitedPlanConfig, accountID, model, normalizedModel string, maxPrompt, maxOutput int64, now time.Time) (bool, int, error) {
 	nowMs := now.UnixMilli()
 	cur, active, _, err := currentUnlimitedPeriodTx(ctx, q, accountID, nowMs)
@@ -480,7 +560,7 @@ func admitUnlimitedCheckTx(ctx context.Context, q allowanceDB, cfg config.Unlimi
 		if err != nil {
 			return false, 0, err
 		}
-		if dailyUnits >= lim.dailyUnits || incomingUnits > lim.dailyUnits-dailyUnits {
+		if !lim.slowLaneOn() && (dailyUnits >= lim.dailyUnits || incomingUnits > lim.dailyUnits-dailyUnits) {
 			return false, 0, nil
 		}
 	}
@@ -522,7 +602,7 @@ SELECT max_prompt_tokens, max_output_tokens
 	if lim.periodUnits > 0 && needed > remPeriod {
 		return false, 0, nil
 	}
-	if lim.dailyUnits > 0 && needed > lim.dailyUnits-dailyUnits {
+	if lim.dailyUnits > 0 && !lim.slowLaneOn() && needed > lim.dailyUnits-dailyUnits {
 		return false, 0, nil
 	}
 	// Hard coordinator ceiling allows gateway-side bounded waiters while
@@ -531,7 +611,36 @@ SELECT max_prompt_tokens, max_output_tokens
 	if openCount >= slots*2 {
 		return false, 0, ErrUnlimitedSlotsBusy
 	}
-	return true, cur.agents, nil
+	if lim.dailyUnits == 0 || !lim.slowLaneOn() {
+		return true, cur.agents, nil
+	}
+	if dailyUnits < lim.dailyUnits {
+		// Wait for existing holds to settle if combined reserved + incoming
+		// worst-case exceeds remaining daily allowance, bounding burst
+		// overshoot to at most a single request across openCount == 0.
+		if openCount > 0 && needed > lim.dailyUnits-dailyUnits {
+			return false, 0, &UnlimitedPaceError{RetryAfter: unlimitedSlowLaneBusyRetry}
+		}
+		return true, cur.agents, nil
+	}
+	// Slow lane: one request at a time. The pacing clock only moves at
+	// close, so concurrent admits would all pass it; a second request waits
+	// for the open one to close and pay its pace.
+	if openCount > 0 {
+		return false, 0, &UnlimitedPaceError{RetryAfter: unlimitedSlowLaneBusyRetry}
+	}
+	next, err := unlimitedNextAdmitTx(ctx, q, accountID)
+	if err != nil {
+		return false, 0, err
+	}
+	if nowMs >= next {
+		return true, cur.agents, nil
+	}
+	wait := time.Duration(next-nowMs) * time.Millisecond
+	if wait > UnlimitedMaxPaceDebt {
+		wait = UnlimitedMaxPaceDebt
+	}
+	return false, 0, &UnlimitedPaceError{RetryAfter: wait}
 }
 
 // unlimitedFairUseUnits weights one request's tokens into output-token
@@ -598,6 +707,50 @@ ON CONFLICT(account_id, hour_bucket_ms) DO UPDATE SET
 DELETE FROM unlimited_usage_hourly WHERE account_id = ? AND hour_bucket_ms < ?`,
 		accountID, pruneBeforeMs); err != nil {
 		return fmt.Errorf("unlimited plan: prune daily usage: %w", err)
+	}
+	lim := unlimitedLimitsFor(cfg, cur.agents)
+	if !lim.slowLaneOn() || units <= 0 {
+		return nil
+	}
+	effectiveMs := effectiveAt.UnixMilli()
+	daily, err := unlimitedDailyUsageTx(ctx, conn, accountID, effectiveMs)
+	if err != nil {
+		return err
+	}
+	if daily <= lim.dailyUnits {
+		return nil
+	}
+	over := daily - lim.dailyUnits
+	paced := min(units, over)
+	rate := lim.slowLaneRate(over)
+	// paced units take paced/rate hours of the slow-lane clock. Compute the
+	// next_admit_ms advance atomically inside the SQL UPSERT (and inside the
+	// caller's BEGIN IMMEDIATE transaction) so concurrent closes never lose
+	// pace debt, capped at effectiveMs + UnlimitedMaxPaceDebt.
+	debtBig := new(big.Int).Mul(big.NewInt(paced), big.NewInt(unlimitedHourMs))
+	debtBig.Quo(debtBig, big.NewInt(rate))
+	maxDebtMs := UnlimitedMaxPaceDebt.Milliseconds()
+	debtMs := maxDebtMs
+	if debtBig.IsInt64() && debtBig.Int64() < maxDebtMs {
+		debtMs = debtBig.Int64()
+	}
+	capMs := effectiveMs + maxDebtMs
+	initialNext := effectiveMs + debtMs
+	if initialNext > capMs {
+		initialNext = capMs
+	}
+	if err := recordBillingCompatFloorExec(ctx, conn, billingCompatContractUnlimitedAgents); err != nil {
+		return fmt.Errorf("unlimited plan: record compat floor on pace: %w", err)
+	}
+	if _, err := conn.ExecContext(ctx, `
+INSERT INTO unlimited_pace (account_id, next_admit_ms) VALUES (?, ?)
+ON CONFLICT(account_id) DO UPDATE SET
+    next_admit_ms = MAX(
+        next_admit_ms,
+        MIN(?, MAX(next_admit_ms, ?) + ?)
+    )`,
+		accountID, initialNext, capMs, effectiveMs, debtMs); err != nil {
+		return fmt.Errorf("unlimited plan: advance pace: %w", err)
 	}
 	return nil
 }
@@ -681,7 +834,16 @@ func unlimitedStatusTx(ctx context.Context, q allowanceDB, cfg config.UnlimitedP
 	}
 	st.FairUseDailyExceeded = lim.dailyUnits > 0 && st.FairUseUnits24h >= lim.dailyUnits
 	periodExceeded := lim.periodUnits > 0 && st.FairUseUnits >= lim.periodUnits
-	st.FairUseExceeded = periodExceeded || st.FairUseDailyExceeded
+	if st.FairUseDailyExceeded && lim.slowLaneOn() && !periodExceeded {
+		st.SlowLane = true
+		st.SlowLaneUnitsPerHour = lim.slowLaneRate(st.FairUseUnits24h - lim.dailyUnits)
+		next, err := unlimitedNextAdmitTx(ctx, q, accountID)
+		if err != nil {
+			return UnlimitedStatus{}, err
+		}
+		st.NextAdmitUTC = time.UnixMilli(max(next, nowMs)).UTC().Format(time.RFC3339)
+	}
+	st.FairUseExceeded = periodExceeded || (st.FairUseDailyExceeded && !lim.slowLaneOn())
 	return st, nil
 }
 

@@ -55,5 +55,5 @@
     "in_flight_units == 0 and paid_units + converted_units + voided_units == matured_units",
     "self_dealing and earned_units == 3 and matured_units == 3 and in_flight_units == 0"
   ],
-  "latest_change_note": "MalibuAI/malibu-core#40 (PR 2): routed_billing.go refactors Malibu Plans wholesale rate clamping into shared applyWholesaleRateOverride with zero change to seller attribution, holds, or seller-ledger state transitions. + MalibuAI/malibu-core#330 (PR 1A-i): Unlimited Plan configurable model and multi-seat rebuild keeps unlimited_applied holds at gross 0 with zero seller earnings or supplier accrual."
+  "latest_change_note": "MalibuAI/malibu-core#40 (PR 2): routed_billing.go refactors Malibu Plans wholesale rate clamping into shared applyWholesaleRateOverride with zero change to seller attribution, holds, or seller-ledger state transitions. + MalibuAI/malibu-core#330 (PR 1A-i): Unlimited Plan configurable model and multi-seat rebuild keeps unlimited_applied holds at gross 0 with zero seller earnings or supplier accrual. + PR 1A-ii: slow-lane pacing keeps unlimited_applied closes at gross 0 with zero seller accrual."
 }

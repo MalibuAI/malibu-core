@@ -1180,6 +1180,7 @@ INSERT INTO routed_billing_charges (
 			if perr != nil {
 				admittedAt = in.Now
 			}
+			// Runs inside CloseRoutedHold's BEGIN IMMEDIATE tx, shared with ReapStaleRoutedHolds.
 			if err := recordUnlimitedUsageTx(ctx, conn, s.unlimitedPlanConfig(), hold.AccountID, admittedAt, in.Now, promptTok, cachedTok, compTok); err != nil {
 				return err
 			}

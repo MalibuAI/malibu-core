@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -243,6 +244,25 @@ func (s *Service) handleAdmit(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusForbidden, "permission_error", "model_not_allowed_for_key", billing.KeyModelNotAllowedMessage)
 		case errors.Is(err, billing.ErrKeyBudgetExceeded):
 			writeError(w, http.StatusPaymentRequired, "insufficient_quota", "key_budget_exceeded", billing.KeyBudgetExceededMessage)
+		case errors.Is(err, billing.ErrUnlimitedPaced):
+			// Slow lane: the request is free but must wait. The gateway
+			// holds it for retry_after_ms (bounded) and admits again.
+			wait := time.Second
+			var pe *billing.UnlimitedPaceError
+			if errors.As(err, &pe) && pe.RetryAfter > 0 {
+				wait = pe.RetryAfter
+			}
+			if wait > billing.UnlimitedMaxPaceDebt {
+				wait = billing.UnlimitedMaxPaceDebt
+			}
+			secs := int64((wait + time.Second - 1) / time.Second)
+			w.Header().Set("Retry-After", strconv.FormatInt(secs, 10))
+			writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": map[string]any{
+				"type":           "rate_limit_exceeded",
+				"code":           "plan_slow_lane_paced",
+				"message":        "Unlimited plan daily full-speed allowance used; slow lane is pacing requests",
+				"retry_after_ms": wait.Milliseconds(),
+			}})
 		case errors.Is(err, billing.ErrUnlimitedSlotsBusy):
 			w.Header().Set("Retry-After", "1")
 			writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "plan_slots_busy", "Unlimited plan concurrent slot limit reached")

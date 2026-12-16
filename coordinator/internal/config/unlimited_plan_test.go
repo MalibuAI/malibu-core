@@ -22,6 +22,10 @@ func TestDefaultUnlimitedPlanConfig(t *testing.T) {
 	if cfg.FairUseUnitsPerDay != 15_000_000 {
 		t.Fatalf("FairUseUnitsPerDay=%d, want 15000000", cfg.FairUseUnitsPerDay)
 	}
+	if cfg.SlowLaneStartUnitsPerHour != 0 || cfg.SlowLaneFloorUnitsPerHour != 18_000 || cfg.SlowLaneDecayStepUnits != 500_000 {
+		t.Fatalf("slow lane defaults = %d/%d/%d, want 0/18000/500000",
+			cfg.SlowLaneStartUnitsPerHour, cfg.SlowLaneFloorUnitsPerHour, cfg.SlowLaneDecayStepUnits)
+	}
 	if cfg.FairUseInputWeightPPM != 250_000 {
 		t.Fatalf("FairUseInputWeightPPM=%d, want 250000", cfg.FairUseInputWeightPPM)
 	}
@@ -87,21 +91,38 @@ unlimited_plan:
 	}
 }
 
-func TestValidateUnlimitedPlanPeriodCeilingAndModel(t *testing.T) {
-	c := Config{UnlimitedPlan: DefaultUnlimitedPlanConfig()}
-	c.UnlimitedPlan.FairUseUnitsPerPeriod = 0
-	if err := c.validateUnlimitedPlan(); err != nil {
-		t.Fatalf("FairUseUnitsPerPeriod=0: unexpected err %v", err)
+func TestValidateUnlimitedPlanSlowLaneAndModel(t *testing.T) {
+	enabled := func(u *UnlimitedPlanConfig) { u.SlowLaneStartUnitsPerHour = 100_000 }
+	ok := []func(*UnlimitedPlanConfig){
+		func(u *UnlimitedPlanConfig) {},
+		enabled,
+		func(u *UnlimitedPlanConfig) { enabled(u); u.SlowLaneFloorUnitsPerHour = u.SlowLaneStartUnitsPerHour },
+		func(u *UnlimitedPlanConfig) { u.FairUseUnitsPerPeriod = 0 },
 	}
-	for _, mut := range []func(*UnlimitedPlanConfig){
+	for i, mut := range ok {
+		c := Config{UnlimitedPlan: DefaultUnlimitedPlanConfig()}
+		mut(&c.UnlimitedPlan)
+		if err := c.validateUnlimitedPlan(); err != nil {
+			t.Fatalf("case %d: unexpected err %v", i, err)
+		}
+	}
+	bad := []func(*UnlimitedPlanConfig){
+		func(u *UnlimitedPlanConfig) { enabled(u); u.SlowLaneFloorUnitsPerHour = 0 },
+		func(u *UnlimitedPlanConfig) {
+			enabled(u)
+			u.SlowLaneFloorUnitsPerHour = u.SlowLaneStartUnitsPerHour + 1
+		},
+		func(u *UnlimitedPlanConfig) { enabled(u); u.SlowLaneDecayStepUnits = 0 },
+		func(u *UnlimitedPlanConfig) { u.SlowLaneStartUnitsPerHour = -1 },
 		func(u *UnlimitedPlanConfig) { u.FairUseUnitsPerPeriod = -1 },
 		func(u *UnlimitedPlanConfig) { u.Model = "deepseek v4.1" },
 		func(u *UnlimitedPlanConfig) { u.Model = string(make([]byte, 129)) },
-	} {
-		bad := Config{UnlimitedPlan: DefaultUnlimitedPlanConfig()}
-		mut(&bad.UnlimitedPlan)
-		if err := bad.validateUnlimitedPlan(); err == nil {
-			t.Fatalf("expected validation error for %+v", bad.UnlimitedPlan)
+	}
+	for i, mut := range bad {
+		c := Config{UnlimitedPlan: DefaultUnlimitedPlanConfig()}
+		mut(&c.UnlimitedPlan)
+		if err := c.validateUnlimitedPlan(); err == nil {
+			t.Fatalf("case %d: expected validation error", i)
 		}
 	}
 }

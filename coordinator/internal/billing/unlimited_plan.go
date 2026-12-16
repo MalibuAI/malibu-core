@@ -53,6 +53,12 @@ CREATE TABLE IF NOT EXISTS unlimited_usage (
     fair_use_units INTEGER NOT NULL DEFAULT 0 CHECK(fair_use_units >= 0),
     PRIMARY KEY(account_id, period_start_ms)
 );
+CREATE TABLE IF NOT EXISTS unlimited_usage_hourly (
+    account_id TEXT NOT NULL,
+    hour_bucket_ms INTEGER NOT NULL,
+    fair_use_units INTEGER NOT NULL DEFAULT 0 CHECK(fair_use_units >= 0),
+    PRIMARY KEY(account_id, hour_bucket_ms)
+);
 `
 
 const (
@@ -108,6 +114,9 @@ type UnlimitedStatus struct {
 	CompletionTokens      int64  `json:"completion_tokens"`
 	FairUseUnits          int64  `json:"fair_use_units"`
 	FairUseUnitsPerPeriod int64  `json:"fair_use_units_per_period"`
+	FairUseUnits24h       int64  `json:"fair_use_units_24h"`
+	FairUseUnitsPerDay    int64  `json:"fair_use_units_per_day"`
+	FairUseDailyExceeded  bool   `json:"fair_use_daily_exceeded"`
 	FairUseExceeded       bool   `json:"fair_use_exceeded"`
 }
 
@@ -186,12 +195,57 @@ SELECT requests, prompt_tokens, cached_prompt_tokens, completion_tokens, fair_us
 	return requests, prompt, cached, completion, units, nil
 }
 
+const (
+	unlimitedHourMs       int64 = 3_600_000
+	unlimitedRollingDayMs int64 = 24 * unlimitedHourMs
+)
+
+func unlimitedHourBucketMs(tsMs int64) int64 {
+	if tsMs >= 0 {
+		return (tsMs / unlimitedHourMs) * unlimitedHourMs
+	}
+	return ((tsMs - unlimitedHourMs + 1) / unlimitedHourMs) * unlimitedHourMs
+}
+
+func unlimitedDailyUsageTx(ctx context.Context, q allowanceDB, accountID string, nowMs int64) (int64, error) {
+	cutoffBucketMs := unlimitedHourBucketMs(nowMs - unlimitedRollingDayMs)
+	rows, err := q.QueryContext(ctx, `
+SELECT fair_use_units
+  FROM unlimited_usage_hourly
+ WHERE account_id = ? AND hour_bucket_ms >= ?`, accountID, cutoffBucketMs)
+	if err != nil {
+		return 0, fmt.Errorf("unlimited plan: daily usage lookup: %w", err)
+	}
+	defer rows.Close()
+
+	var total int64
+	for rows.Next() {
+		var u int64
+		if err := rows.Scan(&u); err != nil {
+			return 0, fmt.Errorf("unlimited plan: daily usage scan: %w", err)
+		}
+		if u <= 0 {
+			continue
+		}
+		if total > math.MaxInt64-u {
+			total = math.MaxInt64
+		} else {
+			total += u
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return 0, fmt.Errorf("unlimited plan: daily usage iter: %w", err)
+	}
+	return total, nil
+}
+
 // admitUnlimitedCheckTx reports whether a covered request admitted now should
 // be billed under the Unlimited Plan. Alongside the settled period fair-use
-// counter, it checks currently open active unlimited_applied holds so
-// concurrent admits cannot overshoot FairUseUnitsPerPeriod or exceed the
-// coordinator-side concurrent hold limit.
-func admitUnlimitedCheckTx(ctx context.Context, q allowanceDB, cfg config.UnlimitedPlanConfig, accountID string, now time.Time) (bool, error) {
+// and rolling 24h pace counters, it accounts for open active unlimited_applied
+// holds and the incoming request's worst-case weighted units so single or
+// concurrent admits cannot overshoot FairUseUnitsPerPeriod or
+// FairUseUnitsPerDay, and enforces the coordinator-side concurrent hold limit.
+func admitUnlimitedCheckTx(ctx context.Context, q allowanceDB, cfg config.UnlimitedPlanConfig, accountID string, maxPrompt, maxOutput int64, now time.Time) (bool, error) {
 	cur, active, _, err := currentUnlimitedPeriodTx(ctx, q, accountID, now.UnixMilli())
 	if err != nil || !active {
 		return false, err
@@ -201,6 +255,24 @@ func admitUnlimitedCheckTx(ctx context.Context, q allowanceDB, cfg config.Unlimi
 		return false, err
 	}
 	if settledUnits >= cfg.FairUseUnitsPerPeriod {
+		return false, nil
+	}
+	var dailyUnits int64
+	if cfg.FairUseUnitsPerDay > 0 {
+		dailyUnits, err = unlimitedDailyUsageTx(ctx, q, accountID, now.UnixMilli())
+		if err != nil {
+			return false, err
+		}
+		if dailyUnits >= cfg.FairUseUnitsPerDay {
+			return false, nil
+		}
+	}
+	incomingUnits := unlimitedFairUseUnits(cfg, maxPrompt, 0, maxOutput)
+	remPeriod := cfg.FairUseUnitsPerPeriod - settledUnits
+	if incomingUnits > remPeriod {
+		return false, nil
+	}
+	if cfg.FairUseUnitsPerDay > 0 && incomingUnits > cfg.FairUseUnitsPerDay-dailyUnits {
 		return false, nil
 	}
 	rows, err := q.QueryContext(ctx, `
@@ -215,12 +287,12 @@ SELECT max_prompt_tokens, max_output_tokens
 	var openCount int
 	var reservedUnits int64
 	for rows.Next() {
-		var maxPrompt, maxOutput int64
-		if err := rows.Scan(&maxPrompt, &maxOutput); err != nil {
+		var holdPrompt, holdOutput int64
+		if err := rows.Scan(&holdPrompt, &holdOutput); err != nil {
 			return false, fmt.Errorf("unlimited plan: scan active hold: %w", err)
 		}
 		openCount++
-		u := unlimitedFairUseUnits(cfg, maxPrompt, 0, maxOutput)
+		u := unlimitedFairUseUnits(cfg, holdPrompt, 0, holdOutput)
 		if reservedUnits > math.MaxInt64-u {
 			reservedUnits = math.MaxInt64
 		} else {
@@ -230,7 +302,16 @@ SELECT max_prompt_tokens, max_output_tokens
 	if err := rows.Err(); err != nil {
 		return false, fmt.Errorf("unlimited plan: active holds iter: %w", err)
 	}
-	if settledUnits >= cfg.FairUseUnitsPerPeriod-reservedUnits {
+	needed := reservedUnits
+	if needed > math.MaxInt64-incomingUnits {
+		needed = math.MaxInt64
+	} else {
+		needed += incomingUnits
+	}
+	if needed > remPeriod {
+		return false, nil
+	}
+	if cfg.FairUseUnitsPerDay > 0 && needed > cfg.FairUseUnitsPerDay-dailyUnits {
 		return false, nil
 	}
 	// Hard coordinator ceiling allows gateway-side bounded waiters while
@@ -259,9 +340,11 @@ func unlimitedFairUseUnits(cfg config.UnlimitedPlanConfig, prompt, cached, compl
 }
 
 // recordUnlimitedUsageTx adds a closed request's tokens to the fair-use
-// counter of the period that covered its admission. Zero-usage closes (such as
-// pre-dispatch slot rejections) do not increment the served request count.
-func recordUnlimitedUsageTx(ctx context.Context, conn *sql.Conn, cfg config.UnlimitedPlanConfig, accountID string, admittedAt time.Time, prompt, cached, completion int64) error {
+// counter of the period that covered its admission and records the hourly rolling
+// pace bucket at close time (max(admittedAt, closedAt)), pruning expired buckets
+// older than 48h for that account in the same transaction. Zero-usage closes
+// (such as pre-dispatch slot rejections) do not increment the served request count.
+func recordUnlimitedUsageTx(ctx context.Context, conn *sql.Conn, cfg config.UnlimitedPlanConfig, accountID string, admittedAt, closedAt time.Time, prompt, cached, completion int64) error {
 	prompt = max(prompt, 0)
 	completion = max(completion, 0)
 	if prompt == 0 && completion == 0 {
@@ -284,6 +367,25 @@ ON CONFLICT(account_id, period_start_ms) DO UPDATE SET
     fair_use_units = CASE WHEN fair_use_units > 9223372036854775807 - excluded.fair_use_units THEN 9223372036854775807 ELSE fair_use_units + excluded.fair_use_units END`,
 		accountID, cur.startMs, prompt, cached, completion, units); err != nil {
 		return fmt.Errorf("unlimited plan: record usage: %w", err)
+	}
+	effectiveAt := closedAt
+	if effectiveAt.IsZero() || effectiveAt.Before(admittedAt) {
+		effectiveAt = admittedAt
+	}
+	hourBucketMs := unlimitedHourBucketMs(effectiveAt.UnixMilli())
+	if _, err := conn.ExecContext(ctx, `
+INSERT INTO unlimited_usage_hourly (account_id, hour_bucket_ms, fair_use_units)
+VALUES (?, ?, ?)
+ON CONFLICT(account_id, hour_bucket_ms) DO UPDATE SET
+    fair_use_units = CASE WHEN fair_use_units > 9223372036854775807 - excluded.fair_use_units THEN 9223372036854775807 ELSE fair_use_units + excluded.fair_use_units END`,
+		accountID, hourBucketMs, units); err != nil {
+		return fmt.Errorf("unlimited plan: record daily usage: %w", err)
+	}
+	pruneBeforeMs := unlimitedHourBucketMs(effectiveAt.UnixMilli() - 2*unlimitedRollingDayMs)
+	if _, err := conn.ExecContext(ctx, `
+DELETE FROM unlimited_usage_hourly WHERE account_id = ? AND hour_bucket_ms < ?`,
+		accountID, pruneBeforeMs); err != nil {
+		return fmt.Errorf("unlimited plan: prune daily usage: %w", err)
 	}
 	return nil
 }
@@ -327,7 +429,10 @@ func (s *Store) UnlimitedPlanCatalogEntry(ctx context.Context, now time.Time) (U
 }
 
 func unlimitedStatusTx(ctx context.Context, q allowanceDB, cfg config.UnlimitedPlanConfig, accountID string, now time.Time) (UnlimitedStatus, error) {
-	st := UnlimitedStatus{FairUseUnitsPerPeriod: cfg.FairUseUnitsPerPeriod}
+	st := UnlimitedStatus{
+		FairUseUnitsPerPeriod: cfg.FairUseUnitsPerPeriod,
+		FairUseUnitsPerDay:    cfg.FairUseUnitsPerDay,
+	}
 	cur, active, paidThroughMs, err := currentUnlimitedPeriodTx(ctx, q, accountID, now.UnixMilli())
 	if err != nil || !active {
 		return st, err
@@ -343,11 +448,16 @@ func unlimitedStatusTx(ctx context.Context, q allowanceDB, cfg config.UnlimitedP
 	if err != nil {
 		return UnlimitedStatus{}, err
 	}
-	st.FairUseExceeded = st.FairUseUnits >= cfg.FairUseUnitsPerPeriod
+	st.FairUseUnits24h, err = unlimitedDailyUsageTx(ctx, q, accountID, now.UnixMilli())
+	if err != nil {
+		return UnlimitedStatus{}, err
+	}
+	st.FairUseDailyExceeded = cfg.FairUseUnitsPerDay > 0 && st.FairUseUnits24h >= cfg.FairUseUnitsPerDay
+	st.FairUseExceeded = st.FairUseUnits >= cfg.FairUseUnitsPerPeriod || st.FairUseDailyExceeded
 	return st, nil
 }
 
-// GetUnlimitedStatus returns the account's Unlimited Plan state.
+// GetUnlimitedStatus returns the account's Unlimited Plan state from one read snapshot.
 func (s *Store) GetUnlimitedStatus(ctx context.Context, accountID string, now time.Time) (UnlimitedStatus, error) {
 	accountID = strings.TrimSpace(accountID)
 	if accountID == "" {
@@ -356,7 +466,12 @@ func (s *Store) GetUnlimitedStatus(ctx context.Context, accountID string, now ti
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	return unlimitedStatusTx(ctx, s.db, s.unlimitedPlanConfig(), accountID, now)
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return UnlimitedStatus{}, fmt.Errorf("unlimited plan: status tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	return unlimitedStatusTx(ctx, tx, s.unlimitedPlanConfig(), accountID, now)
 }
 
 // SubscribeUnlimited charges one 30-day Unlimited Plan period. A new

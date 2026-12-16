@@ -826,8 +826,11 @@ func TestGoldenPath_UnlimitedPlan_SeededDB(t *testing.T) {
 	call(s.coordBuyerURL, http.MethodPost, "/internal/plans/subscribe", `{"tier":"unlimited","auto_renew":true}`, acct, http.StatusBadRequest)
 	type unl struct {
 		Unlimited struct {
-			Active   bool  `json:"active"`
-			Requests int64 `json:"requests"`
+			Active               bool  `json:"active"`
+			Requests             int64 `json:"requests"`
+			FairUseUnits24h      int64 `json:"fair_use_units_24h"`
+			FairUseUnitsPerDay   int64 `json:"fair_use_units_per_day"`
+			FairUseDailyExceeded bool  `json:"fair_use_daily_exceeded"`
 		} `json:"unlimited"`
 	}
 	var me unl
@@ -879,12 +882,15 @@ func TestGoldenPath_UnlimitedPlan_SeededDB(t *testing.T) {
 	if err := coord.QueryRow(`SELECT COUNT(*) FROM seller_earnings WHERE offer_id = 'off_e2e_unl'`).Scan(&sellerRows); err != nil || sellerRows != 0 {
 		t.Fatalf("seller_earnings rows=%d err=%v", sellerRows, err)
 	}
-	var usageUnits int64
-	if err := coord.QueryRow(`SELECT fair_use_units FROM unlimited_usage WHERE account_id = ?`, buyer.AccountID).Scan(&usageUnits); err != nil || usageUnits != 10_500 {
+	var usageUnits, hourlyUnits int64
+	if err := coord.QueryRow(`SELECT fair_use_units FROM unlimited_usage WHERE account_id = ?`, buyer.AccountID).Scan(&usageUnits); err != nil || usageUnits != 15_500 {
 		t.Fatalf("unlimited_usage units=%d err=%v", usageUnits, err)
 	}
+	if err := coord.QueryRow(`SELECT fair_use_units FROM unlimited_usage_hourly WHERE account_id = ?`, buyer.AccountID).Scan(&hourlyUnits); err != nil || hourlyUnits != 15_500 {
+		t.Fatalf("unlimited_usage_hourly units=%d err=%v", hourlyUnits, err)
+	}
 	_ = json.Unmarshal(call(s.coordBuyerURL, http.MethodGet, "/internal/plans/me", "", acct, http.StatusOK), &me)
-	if !me.Unlimited.Active || me.Unlimited.Requests != 1 {
+	if !me.Unlimited.Active || me.Unlimited.Requests != 1 || me.Unlimited.FairUseUnits24h != 15_500 || me.Unlimited.FairUseUnitsPerDay != 15_000_000 || me.Unlimited.FairUseDailyExceeded {
 		t.Fatalf("plans/me %+v", me)
 	}
 }

@@ -738,14 +738,14 @@
       "name": "Unlimited Plan Fee, Zero-Bound Admission & Fair Use",
       "description": "Consumed $25 Unlimited Plan fee in append-only plan_fee_charges counted as spent, zero-bound unlimited_applied routed admission for deepseek/deepseek-v4.1-flash, fair-use fallback to normal billing, and zero seller accrual on Unlimited closes.",
       "entry_points": ["GET /internal/plans/catalog", "GET /internal/plans/me", "POST /internal/plans/subscribe", "POST /internal/routed-billing/admit", "POST /internal/routed-billing/close"],
-      "state_mutated": ["billing.sqlite:plan_fee_charges", "billing.sqlite:unlimited_usage", "billing.sqlite:routed_holds", "billing.sqlite:routed_billing_charges", "billing.sqlite:prepaid_crypto_headroom"],
+      "state_mutated": ["billing.sqlite:plan_fee_charges", "billing.sqlite:unlimited_usage", "billing.sqlite:unlimited_usage_hourly", "billing.sqlite:routed_holds", "billing.sqlite:routed_billing_charges", "billing.sqlite:prepaid_crypto_headroom"],
       "owner_files": ["coordinator/internal/billing/plans.go", "coordinator/internal/billing/prepaid.go", "coordinator/internal/billing/routed_billing.go", "coordinator/internal/billing/store.go", "coordinator/internal/billing/unlimited_plan.go", "coordinator/internal/config/unlimited_plan.go", "coordinator/internal/plansapi/handler.go", "coordinator/internal/routedbilling/service.go"],
       "formal_spec": "golden/specs/unlimited-plan.spec.json",
       "broken_config": "golden/specs/unlimited-plan.broken.json",
       "e2e_test": {"dir": "test/integration", "pkg": ".", "run": "^TestGoldenPath_UnlimitedPlan_SeededDB$"},
       "db_trace_test": {"dir": "coordinator", "pkg": "./internal/billing", "run": "^TestGoldenDBTrace_UnlimitedPlan$"},
       "fuzz_tests": [{"dir": "coordinator", "pkg": "./internal/billing", "run": "^FuzzGoldenUnlimitedPlanCoverageAndFairUse"}],
-      "test_files": ["coordinator/internal/billing/unlimited_plan_test.go", "coordinator/internal/billing/golden_db_trace_test.go", "coordinator/internal/billing/golden_fuzz_test.go", "coordinator/internal/plansapi/unlimited_test.go", "test/integration/golden_paths_e2e_test.go"],
+      "test_files": ["coordinator/internal/billing/unlimited_plan_test.go", "coordinator/internal/billing/unlimited_plan_daily_test.go", "coordinator/internal/billing/golden_db_trace_test.go", "coordinator/internal/billing/golden_fuzz_test.go", "coordinator/internal/config/unlimited_plan_test.go", "coordinator/internal/plansapi/unlimited_test.go", "test/integration/golden_paths_e2e_test.go"],
       "adrs": ["ADR-001", "ADR-002", "ADR-003", "ADR-004"]
     }
   ]

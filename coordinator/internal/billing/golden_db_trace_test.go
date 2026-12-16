@@ -1353,7 +1353,7 @@ func TestGoldenDBTrace_UnlimitedPlan(t *testing.T) {
 	ctx := context.Background()
 	cfg := config.DefaultUnlimitedPlanConfig()
 	cfg.SalesEnabled = true
-	cfg.FairUseUnitsPerPeriod = 5_000
+	cfg.FairUseUnitsPerPeriod = 35_035
 	store.SetUnlimitedPlanConfig(cfg)
 	account, seller := "acct_golden_unl", "acct_golden_unl_seller"
 	now := allowanceTestNow
@@ -1368,11 +1368,11 @@ func TestGoldenDBTrace_UnlimitedPlan(t *testing.T) {
 		trace = append(trace, goldenBillingTraceStep{Action: act, Before: cur, After: after})
 		cur = after
 	}
-	admit := func(req string, at time.Time) RoutedHold {
+	admit := func(req string, maxPrompt, maxOutput int64, at time.Time) RoutedHold {
 		t.Helper()
 		h, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
 			AccountID: account, RequestID: req, Model: UnlimitedModel, NormalizedModel: UnlimitedModel,
-			Funding: RoutedFundingAuto, MaxPromptTokens: 200_000, MaxOutputTokens: 50_000,
+			Funding: RoutedFundingAuto, MaxPromptTokens: maxPrompt, MaxOutputTokens: maxOutput,
 			PromptRatePerMtok: 50_000, CompletionRateMtok: 250_000, GlobalMultiplierPPM: 1_000_000, Now: at,
 		})
 		if err != nil {
@@ -1401,7 +1401,7 @@ func TestGoldenDBTrace_UnlimitedPlan(t *testing.T) {
 	step("SubscribeUnlimited", now, err)
 
 	t1 := now.Add(time.Minute)
-	h1 := admit("req_golden_unl_1", t1)
+	h1 := admit("req_golden_unl_1", 1_000, 1_000, t1)
 	if !h1.UnlimitedApplied || h1.BoundCredits != 0 {
 		t.Fatalf("expected zero-bound unlimited hold, got %+v", h1)
 	}
@@ -1412,13 +1412,13 @@ func TestGoldenDBTrace_UnlimitedPlan(t *testing.T) {
 	step("CloseRoutedUnlimitedHoldSellerServed", t1, nil)
 
 	t2 := now.Add(2 * time.Minute)
-	h2 := admit("req_golden_unl_2", t2)
+	h2 := admit("req_golden_unl_2", 100_000, 10_000, t2)
 	step("AdmitRoutedUnlimitedHold", t2, nil)
 	closeHold(h2, 100_000, 10_000, false, t2)
 	step("CloseRoutedUnlimitedHoldExhaustingFairUse", t2, nil)
 
 	t3 := now.Add(3 * time.Minute)
-	h3 := admit("req_golden_unl_3", t3)
+	h3 := admit("req_golden_unl_3", 200_000, 50_000, t3)
 	if h3.UnlimitedApplied || h3.BoundCredits <= 0 {
 		t.Fatalf("after fair use the covered model must bill normally, got %+v", h3)
 	}

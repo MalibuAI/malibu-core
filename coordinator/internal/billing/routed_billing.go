@@ -634,7 +634,7 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 		// request keeps its own lane.
 		unlimitedApplied := false
 		if in.VideoPricingMode == "" && in.Funding != RoutedFundingAllowance && IsUnlimitedCoveredModel(in.Model, in.NormalizedModel) {
-			unlimitedApplied, err = admitUnlimitedCheckTx(ctx, conn, s.unlimitedPlanConfig(), in.AccountID, in.Now)
+			unlimitedApplied, err = admitUnlimitedCheckTx(ctx, conn, s.unlimitedPlanConfig(), in.AccountID, in.MaxPromptTokens, in.MaxOutputTokens, in.Now)
 			if err != nil {
 				return err
 			}
@@ -1140,7 +1140,7 @@ INSERT INTO routed_billing_charges (
 			if perr != nil {
 				admittedAt = in.Now
 			}
-			if err := recordUnlimitedUsageTx(ctx, conn, s.unlimitedPlanConfig(), hold.AccountID, admittedAt, promptTok, cachedTok, compTok); err != nil {
+			if err := recordUnlimitedUsageTx(ctx, conn, s.unlimitedPlanConfig(), hold.AccountID, admittedAt, in.Now, promptTok, cachedTok, compTok); err != nil {
 				return err
 			}
 		}

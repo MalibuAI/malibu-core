@@ -1,9 +1,11 @@
 package main
 
 import (
+	"context"
 	"net/http/httptest"
 	"reflect"
 	"testing"
+	"time"
 
 	"github.com/rs/zerolog"
 
@@ -49,6 +51,8 @@ func TestStartupOnlyConfigDrift(t *testing.T) {
 		RevokedIDs: []string{"Augustas11/macprovider:v1.8.1@bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
 	}
 	reloadable.Routing.MinProviderThroughputTPS = 12
+	reloadable.UnlimitedPlan.SalesEnabled = !startup.UnlimitedPlan.SalesEnabled
+	reloadable.UnlimitedPlan.FairUseUnitsPerDay = 10_000_000
 	reloadable.Billing.CeilingRestatementEnabled = !startup.Billing.CeilingRestatementEnabled
 	reloadable.Storage.RequestLogRetentionDays = startup.Storage.RequestLogRetentionDays + 1
 	if got := startupOnlyConfigDrift(baseline, reloadCandidate(t, reloadable)); len(got) != 0 {
@@ -110,5 +114,36 @@ func TestReloadCoordinatorConfigRejectsStartupOnlySectionChange(t *testing.T) {
 	reloadCoordinatorConfig(writeReloadConfig(t, next), "", startup.Tier2, zerolog.Nop(), wsServer, buyerServer, nil, nil, nil)
 	if got := fetchReloadCompatibilityHealth(t, server.URL).RecommendedBinaryVersion; got != "1.8.20" {
 		t.Fatalf("reload without startup-only changes did not apply: %q", got)
+	}
+}
+
+func TestReloadCoordinatorConfigAppliesUnlimitedPlan(t *testing.T) {
+	defer tier2.ResetForTest()
+	h := newPricingReloadHarness(t, config.Default().Rewards)
+	h.store.SetUnlimitedPlanConfig(h.startup.UnlimitedPlan)
+	_, baseline := reloadBaselineFor(t, h.startup)
+	reloadStartupOnlyBaseline.Store(&baseline)
+	defer reloadStartupOnlyBaseline.Store(nil)
+
+	next := h.startup
+	next.UnlimitedPlan.SalesEnabled = true
+	next.UnlimitedPlan.FairUseUnitsPerDay = 9_000_000
+	next.UnlimitedPlan.FairUseUnitsPerPeriod = 80_000_000
+	reloadCoordinatorConfig(writeReloadConfig(t, next), "", h.startup.Tier2, zerolog.Nop(), h.ws, h.buyer, nil, nil, nil, h.store)
+
+	now := time.Now().UTC()
+	st, err := h.store.GetUnlimitedStatus(context.Background(), "acct_reload_unl", now)
+	if err != nil {
+		t.Fatalf("GetUnlimitedStatus: %v", err)
+	}
+	if st.FairUseUnitsPerDay != 9_000_000 || st.FairUseUnitsPerPeriod != 80_000_000 {
+		t.Fatalf("reloaded unlimited limits not applied: %+v", st)
+	}
+	cat, err := h.store.UnlimitedPlanCatalogEntry(context.Background(), now)
+	if err != nil {
+		t.Fatalf("UnlimitedPlanCatalogEntry: %v", err)
+	}
+	if !cat.SalesEnabled {
+		t.Fatalf("reloaded unlimited sales_enabled not applied: %+v", cat)
 	}
 }

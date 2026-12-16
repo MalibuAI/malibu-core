@@ -1,6 +1,6 @@
 # SPEC-056 - Seller API-Key & Quota Marketplace
 
-**Version:** 0.4.18
+**Version:** 0.4.19
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/MalibuAI/malibu-core/issues/212
@@ -9,7 +9,7 @@ Issue: https://github.com/MalibuAI/malibu-core/issues/212
 {
   "spec_id": "SPEC-056",
   "title": "Seller API-Key & Quota Marketplace",
-  "version": "0.4.18",
+  "version": "0.4.19",
   "path": "specs/SPEC-056-seller-marketplace.md",
   "status": "draft",
   "owner": "@Augustas11",
@@ -220,13 +220,22 @@ Contract for the public routes. On `main` since v0.2.0; no environment enables t
 | `POST` | `/v1/seller/payouts/convert-credits` | Convert matured seller earnings into non-withdrawable Malibu API credits (proxied from SPEC-005 Appendix H.2, pending) |
 | `POST` | `/v1/seller/reports/stolen-key` | Unauthenticated stolen-key leak report (R009) |
 
-- **Two auth paths, one scope.** Every authenticated `/v1/seller/*` route MUST
-  accept either a Console session backed by a verified GitHub identity, or an
-  `ml_seller_` key. Demo, wallet-session, prepaid-only and budgeted sub-keys
-  MUST be rejected on all authenticated `/v1/seller/*` routes. (A SPEC-040
-  buyer wallet session stays rejected; a seller who signs in with a wallet uses
-  the SIWE seller routes below instead.) The four unauthenticated endpoints
-  (`GET /v1/seller/providers`, `POST /v1/seller/auth/challenge`,
+- **Two auth paths, one scope (extended to Google OAuth in v0.4.19).** Every
+  authenticated `/v1/seller/*` route MUST accept either a Console session
+  backed by a verified GitHub or Google OAuth identity (Google OAuth requires
+  `email_verified: true` per Gateway Google OAuth and `auth.google_oauth_enabled: true`
+  for fresh sign-in), or an `ml_seller_` key. Demo, wallet-session,
+  prepaid-only and budgeted sub-keys MUST be rejected on all authenticated
+  `/v1/seller/*` routes. (A SPEC-040 buyer wallet session stays rejected; a
+  seller who signs in with a wallet uses the SIWE seller routes below instead.)
+  Verified Google OAuth Console accounts are buyer-capable Console accounts and
+  MAY list offers, bind a Base payout wallet using a fresh Google OAuth
+  re-authentication ticket (`GET /auth/google/start?action=seller_bind` issuing
+  `X-Malibu-Seller-Bind-Ticket` alongside a wallet SIWE signature, and optional
+  `#seller_bind=<ticket>` on `action=mint`/new-account Google sign-in), convert
+  matured earnings into Malibu API credits (`POST /v1/seller/payouts/convert-credits`),
+  and withdraw USDC on Base identically to GitHub Console accounts. The four
+  unauthenticated endpoints (`GET /v1/seller/providers`, `POST /v1/seller/auth/challenge`,
   `POST /v1/seller/auth/keys`, and `POST /v1/seller/reports/stolen-key`) are
   exempt: `POST /v1/seller/reports/stolen-key` ignores any presented credentials,
   never grants seller scope, and MUST NOT be blocked by the demo/wallet/prepaid
@@ -866,6 +875,16 @@ All commits below are merged on `main` in this repository (`MalibuAI/malibu-core
 
 ## 8. Changelog and history
 
+- 0.4.19 (2026-12-16): Spec-first design for Google OAuth seller sign-in rail
+  (R003). Extends `authenticateSeller` to accept Console sessions backed by a
+  verified Google OAuth identity (`LookupAccountIdentityByProvider(..., "google")`)
+  alongside GitHub and wallet-only SIWE (`ml_seller_`), enables `action=seller_bind`
+  and optional `#seller_bind=<ticket>` on `/auth/google/{start,callback}`
+  (`googleOAuthFlow().allowSeller = true`), and allows verified Google Console
+  sellers to list offers, bind a Base payout wallet with fresh Google re-auth +
+  SIWE signature, convert matured earnings to API credits, and withdraw USDC.
+  Demo, buyer wallet-session, prepaid-only, and budgeted sub-keys remain
+  rejected. Pending implementation.
 - 0.4.18 (2026-12-16): Added operator-only `GET /admin/seller/analytics`
   (R006 item 7a) with `adminAnalyticsMaxInFlight=2` (`503 seller_analytics_busy`),
   `adminAnalyticsMaxOffers=10000`, `adminAnalyticsMaxSellers=500`, fixed

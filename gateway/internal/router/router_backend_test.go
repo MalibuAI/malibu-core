@@ -1889,10 +1889,14 @@ func TestRouterBackendPhaseBPerModelAndSpillover(t *testing.T) {
 		t.Fatalf("503_tier2_mismatch spilled to routed upstream (%d -> %d)", beforeTier2, hitsA.Load())
 	}
 
-	// 9. Idempotency-Key blocks spillover on Point B and dedupes deterministically on router-only models.
+	// 9. Idempotency-Key is preserved across Point B spillover (#37 P2b) with deterministic dedupe (200 first, 409 replay),
+	//    and dedupes deterministically on router-only models.
 	coordChatMode.Store("503_no_prior")
-	if rec := post(key, "", "zai-org/glm-5.3-flash-uncensored", false, map[string]string{"Idempotency-Key": "idem-no-spill"}); rec.Code != http.StatusServiceUnavailable {
-		t.Fatalf("Idempotency-Key on Point B expected 503 no spillover, got %d %s", rec.Code, rec.Body.String())
+	if rec := post(key, "", "zai-org/glm-5.3-flash-uncensored", false, map[string]string{"Idempotency-Key": "idem-spill-dedupe"}); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "from-A") {
+		t.Fatalf("first Idempotency-Key spillover on Point B expected 200 from-A, got %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := post(key, "", "zai-org/glm-5.3-flash-uncensored", false, map[string]string{"Idempotency-Key": "idem-spill-dedupe"}); rec.Code != http.StatusConflict {
+		t.Fatalf("second Idempotency-Key spillover on Point B expected 409 dedupe, got %d %s", rec.Code, rec.Body.String())
 	}
 	if rec := post(key, "", "routed/model-a", false, map[string]string{"Idempotency-Key": "idem-router-only"}); rec.Code != http.StatusOK {
 		t.Fatalf("first router-only Idempotency-Key expected 200, got %d %s", rec.Code, rec.Body.String())

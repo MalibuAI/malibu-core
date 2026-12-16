@@ -17695,7 +17695,9 @@
         "gateway/internal/router/seller_bind.go:sellerWalletBound",
         "gateway/internal/sellermarket/bind_ticket.go:ConsumeBindTicket",
         "gateway/internal/router/auth_helpers.go:requireBearer",
-        "gateway/internal/sellermarket/store.go:ensureOfferAckColumns"
+        "gateway/internal/sellermarket/store.go:ensureOfferAckColumns",
+        "coordinator/internal/billing/seller_credit_convert.go:ConvertSellerCredits",
+        "coordinator/internal/routedbilling/seller_ledger_http.go:serveSellerLedger"
       ],
       "tests": [
         "gateway/internal/router/seller_api_test.go:TestSellerAPIConsoleOfferLifecycle",
@@ -17714,7 +17716,11 @@
         "gateway/internal/router/seller_pricing_acks_test.go:TestSellerCreateOfferRequiresResaleAcks",
         "gateway/internal/router/seller_pricing_acks_test.go:TestSellerProvidersPublishesDiscountBoundsAndTerms",
         "gateway/internal/sellermarket/store_pricing_acks_test.go:TestStoreCreateOfferRequiresAndKeepsAcks",
-        "gateway/internal/sellermarket/store_pricing_acks_test.go:TestStoreAddsAckColumnsToPreviousReleaseDB"
+        "gateway/internal/sellermarket/store_pricing_acks_test.go:TestStoreAddsAckColumnsToPreviousReleaseDB",
+        "coordinator/internal/billing/seller_credit_convert_test.go:TestConvertSellerCreditsLifecycleAndGuards",
+        "coordinator/internal/billing/seller_credit_convert_test.go:TestConvertSellerCreditsPreventsWithdrawDoubleSpendAndSelfDealingLoop",
+        "coordinator/internal/billing/seller_credit_convert_test.go:TestPromoCreditEventsCheckConstraintMigrationPreservesRows",
+        "coordinator/internal/routedbilling/seller_credit_convert_http_test.go:TestSellerLedgerHTTPConvertCredits"
       ],
       "journeys": [],
       "evidence": [],

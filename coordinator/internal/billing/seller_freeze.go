@@ -276,7 +276,7 @@ func (s *Store) VoidSellerEarnings(ctx context.Context, in SellerVoidRequest, no
 		if err != nil {
 			return slErr("void scope", err)
 		}
-		used := b.InFlight + b.Paid
+		used := b.InFlight + b.Paid + b.Converted
 		for rows.Next() {
 			var r row
 			var inScope bool

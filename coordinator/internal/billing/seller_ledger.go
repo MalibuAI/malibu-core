@@ -146,6 +146,7 @@ type SellerEarningsSummary struct {
 	TotalEarned      int64               `json:"total_earned_credits"`
 	InFlightCredits  int64               `json:"in_flight_credits"`
 	PaidCredits      int64               `json:"paid_credits"`
+	ConvertedCredits int64               `json:"converted_credits,omitempty"`
 	MinPayoutCredits int64               `json:"min_payout_credits"`
 	HoldWindowHours  int                 `json:"hold_window_hours"`
 	RecentEarnings   []SellerEarning     `json:"recent_earnings"`
@@ -189,7 +190,7 @@ func (s *Store) ensureSellerLedgerTables(ctx context.Context) error {
 		uidx + `idx_seller_payout_tx_attempts_hash ON seller_payout_tx_attempts(lower(tx_hash))`,
 		q + `seller_worker_leases (treasury TEXT PRIMARY KEY CHECK(treasury=lower(treasury)),holder_token TEXT NOT NULL,holder_host TEXT NOT NULL,holder_pid INTEGER NOT NULL,heartbeat_at_utc TEXT NOT NULL,acquired_at_utc TEXT NOT NULL,takeover_count INTEGER NOT NULL DEFAULT 0)`,
 		q + `seller_worker_controls (treasury TEXT PRIMARY KEY CHECK(treasury=lower(treasury)),paused INTEGER NOT NULL DEFAULT 0 CHECK(paused IN (0,1)),nonce_floor INTEGER NOT NULL DEFAULT -1,actor TEXT NOT NULL DEFAULT '',reason TEXT NOT NULL DEFAULT '',updated_at_utc TEXT NOT NULL)`,
-	}, append(sellerAccountDDL(), sellerVoidDDL()...)...) {
+	}, append(append(sellerAccountDDL(), sellerVoidDDL()...), sellerCreditConversionDDL()...)...) {
 		if _, err := s.db.ExecContext(ctx, stmt); err != nil {
 			return slErr("schema", err)
 		}
@@ -524,9 +525,9 @@ func sellerBalancesTx(ctx context.Context, q allowanceDB, sa string, now time.Ti
 
 // sellerBalances is a seller's balance split. Voids are allocated to earning
 // rows; Pending and Matured count only unvoided credit, and
-// in_flight + paid <= Matured.
+// in_flight + paid + converted <= Matured.
 type sellerBalances struct {
-	Pending, Available, Total, InFlight, Paid, Voided, Matured int64
+	Pending, Available, Total, InFlight, Paid, Converted, Voided, Matured int64
 }
 
 func sellerBalancesFullTx(ctx context.Context, q allowanceDB, sa string, now time.Time) (sellerBalances, error) {
@@ -537,10 +538,13 @@ func sellerBalancesFullTx(ctx context.Context, q allowanceDB, sa string, now tim
 	if err := q.QueryRowContext(ctx, `SELECT COALESCE(SUM(CASE WHEN status IN ('queued','submitted') THEN amount_credits ELSE 0 END),0),COALESCE(SUM(CASE WHEN status='paid' THEN amount_credits ELSE 0 END),0) FROM seller_payouts WHERE seller_account_id=?1`, sa).Scan(&b.InFlight, &b.Paid); err != nil {
 		return b, slErr("payouts", err)
 	}
-	if b.InFlight+b.Paid > b.Matured {
-		return sellerBalances{}, fmt.Errorf("%w: %s unvoided mat=%d < in_flight=%d + paid=%d", ErrSellerLedgerInvariant, sa, b.Matured, b.InFlight, b.Paid)
+	if err := q.QueryRowContext(ctx, `SELECT COALESCE(SUM(amount_credits),0) FROM seller_credit_conversions WHERE seller_account_id=?1`, sa).Scan(&b.Converted); err != nil {
+		return b, slErr("conversions", err)
 	}
-	b.Available = b.Matured - b.InFlight - b.Paid
+	if b.InFlight+b.Paid+b.Converted > b.Matured {
+		return sellerBalances{}, fmt.Errorf("%w: %s unvoided mat=%d < in_flight=%d + paid=%d + converted=%d", ErrSellerLedgerInvariant, sa, b.Matured, b.InFlight, b.Paid, b.Converted)
+	}
+	b.Available = b.Matured - b.InFlight - b.Paid - b.Converted
 	return b, nil
 }
 
@@ -608,7 +612,7 @@ func (s *Store) GetSellerEarningsSummary(ctx context.Context, sa string, limit i
 	); err != nil {
 		return SellerEarningsSummary{}, err
 	}
-	out := SellerEarningsSummary{SellerAccountID: sa, Wallet: w, PendingCredits: b.Pending, AvailableCredits: b.Available, TotalEarned: b.Total, InFlightCredits: b.InFlight, PaidCredits: b.Paid, VoidedCredits: b.Voided, MinPayoutCredits: MinSellerPayoutCredits, HoldWindowHours: int(sellerHoldFor(pol, acct) / time.Hour), RecentEarnings: es,
+	out := SellerEarningsSummary{SellerAccountID: sa, Wallet: w, PendingCredits: b.Pending, AvailableCredits: b.Available, TotalEarned: b.Total, InFlightCredits: b.InFlight, PaidCredits: b.Paid, ConvertedCredits: b.Converted, VoidedCredits: b.Voided, MinPayoutCredits: MinSellerPayoutCredits, HoldWindowHours: int(sellerHoldFor(pol, acct) / time.Hour), RecentEarnings: es,
 		Track: acct.Track, TrustLevel: acct.TrustLevel, Frozen: acct.Frozen, FrozenReason: acct.FrozenReason, PayoutCap24h: sellerPayoutCap24hFor(pol, acct, DefaultMaxSellerPayoutPerSeller24hCredits)}
 	if next.Valid {
 		out.NextMatureAtUTC = strPtr(next.String)

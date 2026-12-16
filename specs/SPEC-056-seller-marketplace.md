@@ -832,7 +832,7 @@ All commits below are merged on `main` in this repository (`MalibuAI/malibu-core
 
 - `commit:15105e4953649cb1e5ac8141cd7888d8ac5fe644` (`deploy/tee/docker-compose.prod.yaml`, PR #271): enables `seller_marketplace.enabled: true` and `self_serve: true` in production under the SPEC-056 v0.4.1 open-beta override.
 - `commit:dd24ba8b783557a47584e108a05c9b122e03d66c` (`deploy/tee/docker-compose.prod.yaml`, PR #283): wires the R006/R007 ledger-track sync, open-track ceilings, and fail-closed `self_serve` startup gate in production compose.
-- `commit:98e9e73a5fa98290265e6be15d752fbeedc928ce` (`deploy/tee/docker-compose.prod.yaml`, PR #299, captured 2026-12-16): pins production TEE Gateway image `e7f3882f` (`sha256:99953a1f315e217c7d9c4875c557566408b0b5d8ea128e2061973d1aea7cf0ce`, SPEC-056 v0.4.12).
+- `commit:98e9e73a5fa98290265e6be15d752fbeedc928ce` (`deploy/tee/docker-compose.prod.yaml`, PR #299, captured 2026-12-16): pins production TEE Gateway image `e7f3882f` (SPEC-056 v0.4.12).
 - Live check (2026-12-16 UTC): `GET https://api.malibu.tech/v1/seller/providers` confirms `self_serve: true` and `seller_terms_version: "2026-12-16-v1"` alongside Coordinator `v1.8.351`.
 
 ## 7. Current contract notes

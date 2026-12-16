@@ -1693,6 +1693,10 @@ The recommendation engine fetches the current rate card from `https://coordinato
 
 `GET /v1/rate-card` is a read-only coordinator endpoint. It MUST NOT alter billing, settlement, routing, provider state, request logs, `RateCardEntry`, settlement arithmetic, or coordinator-held signing material. It is public-read because it exposes only prices already used for buyer/provider economics; no provider or buyer credential is required. Production serves literal signed `rate-card.json` bytes loaded from disk after Ed25519 verification at startup. Unconfigured local/development coordinators may compute the same recommendation-only projection from `Rewards.RateCard`, `Rewards.ProviderShare`, `Rewards.GlobalMultiplier`, and `stats.rollup.usd_per_million_credits`; clients still require the sidecar before trusting live bytes.
 
+When `billing.routed_rate_card` is configured:
+- Plain `GET /v1/rate-card` (without `include_routed=true` or `model=`) MUST continue serving the exact signed `rate-card.json` bytes matching `GET /v1/rate-card.sig`.
+- `GET /v1/rate-card?include_routed=true` (and `GET /v1/rate-card?model=<id>`) projects the merged effective table (signed native rows + `billing.routed_rate_card` rows). Merged responses are unsigned projections (`X-Malibu-Rate-Card-Merged: routed`, `Cache-Control: no-store` on `?include_routed=true`) and MUST NOT be verified against `GET /v1/rate-card.sig`; the lookup cache hash invalidates deterministically on SIGHUP whenever `rate-card.json` or `billing.routed_rate_card` changes.
+
 Repository routing contract:
 
 - The handler lives on the coordinator buyer HTTP mux (`buyer_port: 8443`), not the provider/operator mux (`provider_port: 8444`).

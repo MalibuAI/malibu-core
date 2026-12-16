@@ -1787,6 +1787,12 @@ Lookup **order** (§5.5) is unchanged. Ledger snapshots still freeze resolved ra
 
 Invariant check: every `ledger_config_snapshots` row inserted by a pricing reload equals a reviewed table (the candidate or the prior), and every provider-bound request row links to a snapshot id whose table was published when the row was priced.
 
+### 5.6.1 SIGHUP-reloadable `billing.routed_rate_card` (routed-only API models)
+
+Routed-only API models (models not present in `autotune-candidates.json` or the signed `rate-card.json` feed) MAY be priced under `billing.routed_rate_card` (`map[string]RateCardEntry`, SIGHUP-reloadable) without re-cutting the Ed25519-signed MLX catalog bundle.
+- **Strict native parity & collision guard:** `ValidateRuntimeRateCardParity` continues to enforce 1:1 signed parity between `rewards.rate_card` and `rate-card.json` for all native models and `default`. Config validation and SIGHUP/boot feed validation MUST fail closed if any key in `billing.routed_rate_card` is non-lowercase/untrimmed/`default`/overlong, has negative rates or `prompt_cache_hit_credits_per_mtok > prompt_credits_per_mtok`, or collides with any key (or normalized/alias form) in `rewards.rate_card`, `autotune-candidates.json`, or `rate-card.json`.
+- **Snapshot & settlement invariant:** `EffectiveRewardsConfig(rewards, routed_rate_card)` merges `billing.routed_rate_card` into the `ledger_config_snapshots.rate_card_json` row and `AppliedEconomics.RateTableSHA256` at boot and SIGHUP (without mutating `rewards.rate_card`), while `AppliedEconomics.SignedRateCardSHA256` continues to record the SHA-256 of the signed `rate-card.json` feed verbatim. In-flight request pricing resolves `RateForWithRouted` (native `rewards.rate_card` first, then `billing.routed_rate_card`, then `rewards.rate_card["default"]`) and `Store.SetRoutedRateCard` / `PublishEconomicsWithRouted` swap atomically after snapshot commit.
+
 ## 5.7 Pool-manifest trusted price source
 
 **SPEC-005-R015.** The three rates of a verified current SPEC-042-R015 pool model entry (the `pool_model_entries/v1` extension) are a trusted price source only for a SPEC-047-R011 binding and buyer route carrying the same `pool_id`, `manifest_version`, and `manifest_core_digest`. They are creator-signed policy, not a provider-proposed price and not a global catalog rate. Global/poolless routes, other pools, catalog lookup, `RateFor`, and the `default` fallback MUST ignore them.

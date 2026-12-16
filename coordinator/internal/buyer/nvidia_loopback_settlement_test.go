@@ -170,6 +170,7 @@ func newWSNVIDIAFixture(t *testing.T, profiles map[string]onboarding.VerifiedHar
 			Hash:                  buyerTestHash,
 			IsPrimary:             true,
 			RuntimeStatus:         "recommendable",
+			MinRAMGB:              16,
 			AllowedRuntimeSources: "mlx_cache",
 		},
 		{
@@ -179,6 +180,7 @@ func newWSNVIDIAFixture(t *testing.T, profiles map[string]onboarding.VerifiedHar
 			HashAlgorithm:         modelidentity.GGUFFileV1,
 			Hash:                  ggufHash,
 			RuntimeStatus:         "recommendable",
+			MinRAMGB:              16,
 			AllowedRuntimeSources: "llamacpp_loopback",
 		},
 	}

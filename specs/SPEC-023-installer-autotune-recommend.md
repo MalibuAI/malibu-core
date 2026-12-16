@@ -1,6 +1,6 @@
 # SPEC-023 — Installer-Integrated Autotune Recommend
 
-version: v0.22.62
+version: v0.22.63
 status: LOCKED
 owner: operator (a11)
 last-locked: 2026-10-02
@@ -8,6 +8,18 @@ lockstep: SPEC-005 v0.6.9 (SPEC-005-R011 money-table owner; SPEC-005-R013 price-
 
 ## Change log
 
+- **v0.22.63 (2026-12-16, Related: MalibuAI/malibu-core#38)** — Uncensored /
+  abliterated / heretic weight separation and per-artifact `min_ram_gb`
+  identity propagation. Both `scripts/catalog-release.py` and the coordinator's
+  `autotune-artifacts.json` validator now fail closed if an artifact carrying
+  uncensored/abliterated/heretic/dolphin-mistral weight markers (in `artifact_id`,
+  `source_ref.repo_id`, `source_ref.file_path`, `source_ref.library_tag`, or
+  `notes`) is attached under a non-uncensored base `model_id`, or if a
+  non-uncensored artifact is attached under an uncensored/abliterated/heretic
+  `model_id`. Each verified artifact's `min_ram_gb` (ceiling-rounded to an
+  integer GB) is propagated onto `artifactidentity.Member.MinRAMGB` so
+  multi-artifact runtimes gate VRAM on the artifact's own requirement rather
+  than the Apple MLX primary row.
 - **v0.22.62 (2026-12-11)** — Catalog paths and review anchor for the
   malibu-core repository. `SPEC-023-R017` (§3.7.9) and `SPEC-023-R019`
   (§3.7.10) name `catalog/autotune/**` and `catalog/static/**` in place of

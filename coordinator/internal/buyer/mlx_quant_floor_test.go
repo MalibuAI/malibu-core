@@ -184,11 +184,16 @@ func TestValidateMLXPrecisionFloors(t *testing.T) {
 
 func TestValidateCatalogArtifactsFeed_CommittedFeedPassesMLXFloor(t *testing.T) {
 	t.Parallel()
-	raw, err := os.ReadFile(filepath.Join("..", "..", "..", "catalog", "autotune", "autotune-artifacts.json"))
-	if err != nil {
-		t.Fatalf("read committed autotune-artifacts.json: %v", err)
-	}
-	if _, err := validateCatalogArtifactsFeed(raw, "catalog_artifacts"); err != nil {
-		t.Fatalf("committed autotune-artifacts.json failed validation: %v", err)
+	for _, rel := range []string{
+		filepath.Join("..", "..", "..", "catalog", "autotune", "autotune-artifacts.json"),
+		filepath.Join("..", "..", "..", "catalog", "static", "autotune-artifacts.json"),
+	} {
+		raw, err := os.ReadFile(rel)
+		if err != nil {
+			t.Fatalf("read committed %s: %v", rel, err)
+		}
+		if _, err := validateCatalogArtifactsFeed(raw, "catalog_artifacts"); err != nil {
+			t.Fatalf("committed %s failed validation (including MLX precision floor and uncensored weight separation): %v", rel, err)
+		}
 	}
 }

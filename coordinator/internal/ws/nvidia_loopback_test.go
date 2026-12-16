@@ -90,8 +90,8 @@ func TestCheckAutotuneHelloGate_VerifiedNVIDIALoopback(t *testing.T) {
 		}}
 	}`
 	members := []artifactidentity.Member{
-		{ModelKey: "small", ModelID: "model-a", ArtifactID: "mlx-4bit", HashAlgorithm: modelidentity.SnapshotManifestV1, Hash: primaryHash, IsPrimary: true, RuntimeStatus: "recommendable", AllowedRuntimeSources: "mlx_cache"},
-		{ModelKey: "small", ModelID: "model-a", ArtifactID: "gguf-q4", HashAlgorithm: modelidentity.GGUFFileV1, Hash: ggufHash, RuntimeStatus: "recommendable", AllowedRuntimeSources: "llamacpp_loopback"},
+		{ModelKey: "small", ModelID: "model-a", ArtifactID: "mlx-4bit", HashAlgorithm: modelidentity.SnapshotManifestV1, Hash: primaryHash, IsPrimary: true, RuntimeStatus: "recommendable", MinRAMGB: 16, AllowedRuntimeSources: "mlx_cache"},
+		{ModelKey: "small", ModelID: "model-a", ArtifactID: "gguf-q4", HashAlgorithm: modelidentity.GGUFFileV1, Hash: ggufHash, RuntimeStatus: "recommendable", MinRAMGB: 16, AllowedRuntimeSources: "llamacpp_loopback"},
 	}
 
 	profiles := map[string]onboarding.VerifiedHardwareProfile{
@@ -271,8 +271,8 @@ func TestVerifiedNVIDIALoopback_GateOffEnforcementSweepReloadAndWarmModels(t *te
 		}
 	}`
 	members := []artifactidentity.Member{
-		{ModelKey: "small", ModelID: "model-a", ArtifactID: "gguf-a", HashAlgorithm: modelidentity.GGUFFileV1, Hash: ggufA, RuntimeStatus: "recommendable", AllowedRuntimeSources: "llamacpp_loopback"},
-		{ModelKey: "large", ModelID: "model-b", ArtifactID: "gguf-b", HashAlgorithm: modelidentity.GGUFFileV1, Hash: ggufB, RuntimeStatus: "recommendable", AllowedRuntimeSources: "llamacpp_loopback"},
+		{ModelKey: "small", ModelID: "model-a", ArtifactID: "gguf-a", HashAlgorithm: modelidentity.GGUFFileV1, Hash: ggufA, RuntimeStatus: "recommendable", MinRAMGB: 16, AllowedRuntimeSources: "llamacpp_loopback"},
+		{ModelKey: "large", ModelID: "model-b", ArtifactID: "gguf-b", HashAlgorithm: modelidentity.GGUFFileV1, Hash: ggufB, RuntimeStatus: "recommendable", MinRAMGB: 32, AllowedRuntimeSources: "llamacpp_loopback"},
 	}
 	profiles := map[string]onboarding.VerifiedHardwareProfile{
 		"nv-24g": {
@@ -354,9 +354,14 @@ func TestVerifiedNVIDIALoopback_GateOffEnforcementSweepReloadAndWarmModels(t *te
 	profiles["nv-24g"] = onboarding.VerifiedHardwareProfile{ProviderID: "nv-24g", ChipNormalized: "nvidia rtx 4090", UnifiedMemoryGB: 24, Verified: true}
 	srv.runAdmissionEvidenceRevalidationSweep()
 
-	// 3. Heartbeat switching ModelID above 24 GB VRAM (model-b = 32 GB) excludes even when gate=false.
+	// 3. Heartbeat switching ModelID + GGUF artifact above 24 GB VRAM (model-b = 32 GB) excludes even when gate=false.
 	drifted := afterReload
 	drifted.ModelID = "model-b"
+	drifted.ModelHash = ggufB
+	drifted.ArtifactIdentity = &artifactidentity.Binding{
+		Member:     members[1],
+		Provenance: afterReload.ArtifactIdentity.Provenance,
+	}
 	drifted.AdmissionEvidenceStale = false
 	srv.applyAdmissionCeilingRouteExclusion(&drifted, "heartbeat")
 	if !drifted.AdmissionCeilingExcluded {
@@ -441,7 +446,7 @@ func TestHandleV2Conn_VerifiedNVIDIALoopbackCompatibleCatalog(t *testing.T) {
 			CandidateCatalogSHA256: c.SHA256,
 			FeedGeneratedAt:        now.Add(-time.Hour),
 		}, []artifactidentity.Member{
-			{ModelKey: "small", ModelID: "model-a", ArtifactID: "gguf-q4", HashAlgorithm: modelidentity.GGUFFileV1, Hash: ggufHash, RuntimeStatus: "recommendable", AllowedRuntimeSources: "llamacpp_loopback"},
+			{ModelKey: "small", ModelID: "model-a", ArtifactID: "gguf-q4", HashAlgorithm: modelidentity.GGUFFileV1, Hash: ggufHash, RuntimeStatus: "recommendable", MinRAMGB: 16, AllowedRuntimeSources: "llamacpp_loopback"},
 		})
 		if err != nil {
 			t.Fatalf("artifactidentity.New: %v", err)
@@ -553,5 +558,232 @@ func TestHandleV2Conn_VerifiedNVIDIALoopbackCompatibleCatalog(t *testing.T) {
 	}
 	if admitted.CatalogAdmissionMode != "previous" || admitted.CandidateCatalogSHA256 != v1.SHA256 {
 		t.Fatalf("expected previous catalog binding to %s, got mode=%q sha=%q", v1.SHA256, admitted.CatalogAdmissionMode, admitted.CandidateCatalogSHA256)
+	}
+}
+
+func TestVerifiedNVIDIALoopback_ArtifactMinRAMAndHashGating(t *testing.T) {
+	const mlxHashBig = "3975387f249977e5e8bfb7ed0d352f8258ac3d630f961ce1dd952f428ee7216a"
+	const mlxHashSmall = "4975387f249977e5e8bfb7ed0d352f8258ac3d630f961ce1dd952f428ee7216b"
+	ggufFits24 := strings.Repeat("1", 64)
+	ggufTooBig32 := strings.Repeat("2", 64)
+	ggufZeroRAM := strings.Repeat("3", 64)
+
+	// "small" has Apple MLX min_ram_gb=32, while its NVIDIA GGUF artifact requires only 20 GB.
+	// "compact-mlx" has Apple MLX min_ram_gb=16, while its NVIDIA GGUF artifact requires 32 GB
+	// and another artifact has MinRAMGB=0 (must fail closed).
+	catalogJSON := `{
+		"version":"test-nv-vram-1",
+		"policy_version":"pol-1",
+		"generated_at":"2026-09-10T00:00:00Z",
+		"source":"operator_curated_autotune_candidate_catalog",
+		"rows":{
+			"small":{
+				"model_id":"model-mlx32-gguf20",
+				"model_revision":"rev-a",
+				"model_sha256":"` + mlxHashBig + `",
+				"min_ram_gb":32,
+				"min_bandwidth_tier":"C",
+				"bench_gate":{"min_sustained_tps":10,"max_4k_ttft_ms":5000},
+				"runtime_status":"recommendable"
+			},
+			"compact-mlx":{
+				"model_id":"model-mlx16-gguf32",
+				"model_revision":"rev-b",
+				"model_sha256":"` + mlxHashSmall + `",
+				"min_ram_gb":16,
+				"min_bandwidth_tier":"C",
+				"bench_gate":{"min_sustained_tps":10,"max_4k_ttft_ms":5000},
+				"runtime_status":"recommendable"
+			}
+		}
+	}`
+	members := []artifactidentity.Member{
+		{ModelKey: "small", ModelID: "model-mlx32-gguf20", ArtifactID: "mlx-4bit", HashAlgorithm: modelidentity.SnapshotManifestV1, Hash: mlxHashBig, IsPrimary: true, RuntimeStatus: "recommendable", MinRAMGB: 32, AllowedRuntimeSources: "mlx_cache"},
+		{ModelKey: "small", ModelID: "model-mlx32-gguf20", ArtifactID: "gguf-20gb", HashAlgorithm: modelidentity.GGUFFileV1, Hash: ggufFits24, RuntimeStatus: "recommendable", MinRAMGB: 20, AllowedRuntimeSources: "llamacpp_loopback"},
+		{ModelKey: "compact-mlx", ModelID: "model-mlx16-gguf32", ArtifactID: "mlx-4bit", HashAlgorithm: modelidentity.SnapshotManifestV1, Hash: mlxHashSmall, IsPrimary: true, RuntimeStatus: "recommendable", MinRAMGB: 16, AllowedRuntimeSources: "mlx_cache"},
+		{ModelKey: "compact-mlx", ModelID: "model-mlx16-gguf32", ArtifactID: "gguf-32gb", HashAlgorithm: modelidentity.GGUFFileV1, Hash: ggufTooBig32, RuntimeStatus: "recommendable", MinRAMGB: 32, AllowedRuntimeSources: "llamacpp_loopback"},
+		{ModelKey: "compact-mlx", ModelID: "model-mlx16-gguf32", ArtifactID: "gguf-zero", HashAlgorithm: modelidentity.GGUFFileV1, Hash: ggufZeroRAM, RuntimeStatus: "recommendable", MinRAMGB: 0, AllowedRuntimeSources: "llamacpp_loopback"},
+	}
+	profiles := map[string]onboarding.VerifiedHardwareProfile{
+		"nv-24g": {
+			ProviderID:      "nv-24g",
+			ChipNormalized:  "nvidia rtx 4090",
+			UnifiedMemoryGB: 24,
+			Verified:        true,
+		},
+	}
+
+	srv, catalog, smallRowID := newNVIDIALoopbackGateTestServer(t, catalogJSON, members, profiles)
+	compactRowID, _ := catalog.RowIdentity("compact-mlx")
+
+	admit := func(h Hello) (*pool.Provider, bool) {
+		serverConn, peerConn := net.Pipe()
+		go func() {
+			_, _ = io.Copy(io.Discard, peerConn)
+			_ = peerConn.Close()
+		}()
+		t.Cleanup(func() { _ = serverConn.Close() })
+		return srv.prepareProviderAdmission(serverConn, providerAuth{validated: true, providerID: h.ProviderID}, h)
+	}
+
+	mkHello := func(modelID, hash, rowID string) Hello {
+		return Hello{
+			Type:                   "hello",
+			Version:                1,
+			ProviderID:             "nv-24g",
+			Hostname:               "host-nv-24g",
+			ModelID:                modelID,
+			ModelHash:              hash,
+			ModelHashAlgorithm:     modelidentity.GGUFFileV1,
+			RuntimeSource:          "llamacpp_loopback",
+			RAMGB:                  24,
+			MaxContextTokens:       32768,
+			MaxConcurrency:         2,
+			BinaryVersion:          "0.2.0",
+			CatalogReleaseID:       catalog.Version,
+			CatalogPolicyVersion:   catalog.PolicyVersion,
+			CandidateCatalogSHA256: catalog.SHA256,
+			CatalogSignerKeyID:     "k1",
+			CandidateRowIdentity:   rowID,
+		}
+	}
+
+	// 1. NVIDIA artifact MinRAMGB (20 GB) < Apple MLX MinRAMGB (32 GB) on a 24 GB GPU:
+	// must admit cleanly and revalidate cleanly without being rejected by the 32 GB MLX row.
+	admitted, ok := admit(mkHello("model-mlx32-gguf20", ggufFits24, smallRowID))
+	if !ok {
+		t.Fatal("expected prepareProviderAdmission to succeed when GGUF MinRAMGB (20) <= GPU VRAM (24) < MLX MinRAMGB (32)")
+	}
+	if admitted.AdmissionSandboxed || !admitted.VerifiedNVIDIALoopback || admitted.AdmissionCeilingExcluded || !admitted.RoutingEligible() {
+		t.Fatalf("expected routable non-sandboxed verified NVIDIA session: sandboxed=%v verifiedNV=%v ceilingExcluded=%v routable=%v",
+			admitted.AdmissionSandboxed, admitted.VerifiedNVIDIALoopback, admitted.AdmissionCeilingExcluded, admitted.RoutingEligible())
+	}
+	if minRAM, valid := admitted.VerifiedNVIDIALoopbackArtifactMinRAMGB(); !valid || minRAM != 20 {
+		t.Fatalf("VerifiedNVIDIALoopbackArtifactMinRAMGB() = (%d, %v), want (20, true)", minRAM, valid)
+	}
+	if stale, reason := srv.verifiedNVIDIALoopbackStaleVerdict(context.Background(), *admitted); stale || reason != "nvidia_profile_verified" {
+		t.Fatalf("revalidation for GGUF 20GB on 24GB GPU = (%v, %q), want (false, nvidia_profile_verified)", stale, reason)
+	}
+
+	// 2. NVIDIA artifact MinRAMGB (32 GB) > GPU VRAM (24 GB) even though Apple MLX row is 16 GB:
+	// must admit strictly sandboxed and non-routable (never verified NVIDIA loopback).
+	oversized, ok := admit(mkHello("model-mlx16-gguf32", ggufTooBig32, compactRowID))
+	if !ok {
+		t.Fatal("expected prepareProviderAdmission to return a sandboxed session for oversized llamacpp_loopback")
+	}
+	if !oversized.AdmissionSandboxed || oversized.VerifiedNVIDIALoopback || oversized.RoutingEligible() {
+		t.Fatalf("GGUF 32GB on 24GB GPU must stay sandboxed even when MLX row is 16GB: sandboxed=%v verifiedNV=%v routable=%v",
+			oversized.AdmissionSandboxed, oversized.VerifiedNVIDIALoopback, oversized.RoutingEligible())
+	}
+
+	// 3. Zero/missing artifact MinRAMGB (0 GB) must fail closed at admission and revalidation.
+	zeroRAM, ok := admit(mkHello("model-mlx16-gguf32", ggufZeroRAM, compactRowID))
+	if !ok {
+		t.Fatal("expected prepareProviderAdmission to return a sandboxed session for MinRAMGB=0 llamacpp_loopback")
+	}
+	if !zeroRAM.AdmissionSandboxed || zeroRAM.VerifiedNVIDIALoopback || zeroRAM.RoutingEligible() {
+		t.Fatalf("GGUF with MinRAMGB=0 must stay sandboxed fail-closed: sandboxed=%v verifiedNV=%v routable=%v",
+			zeroRAM.AdmissionSandboxed, zeroRAM.VerifiedNVIDIALoopback, zeroRAM.RoutingEligible())
+	}
+	zeroProvider := *admitted
+	zeroProvider.ArtifactIdentity = &artifactidentity.Binding{
+		Member:     members[4], // MinRAMGB == 0
+		Provenance: admitted.ArtifactIdentity.Provenance,
+	}
+	zeroProvider.ModelID = "model-mlx16-gguf32"
+	zeroProvider.ModelHash = ggufZeroRAM
+	if zeroProvider.VerifiedNVIDIALoopbackIdentityValid() {
+		t.Fatal("VerifiedNVIDIALoopbackIdentityValid() must fail closed when artifact MinRAMGB == 0")
+	}
+	if stale, reason := srv.verifiedNVIDIALoopbackStaleVerdict(context.Background(), zeroProvider); !stale {
+		t.Fatalf("revalidation with MinRAMGB=0 must fail closed, got stale=%v reason=%q", stale, reason)
+	}
+
+	// 4. Revoked / demoted / mismatched artifact hash on revalidation must fail closed.
+	mismatched := *admitted
+	mismatched.ModelID = "model-mlx16-gguf32" // hash still ggufFits24 (belongs to model-mlx32-gguf20)
+	if stale, reason := srv.verifiedNVIDIALoopbackStaleVerdict(context.Background(), mismatched); !stale || reason != "nvidia_artifact_unverified" {
+		t.Fatalf("revalidation with model/hash mismatch = (%v, %q), want (true, nvidia_artifact_unverified)", stale, reason)
+	}
+
+	// Replace the artifact index with a feed where gguf-20gb is demoted to "listed" (non-recommendable).
+	demotedMembers := append([]artifactidentity.Member(nil), members...)
+	demotedMembers[1].RuntimeStatus = "listed"
+	demotedIdx, err := artifactidentity.New(admitted.ArtifactIdentity.Provenance, demotedMembers)
+	if err != nil {
+		t.Fatalf("artifactidentity.New(demoted): %v", err)
+	}
+	srv.SetArtifactIdentitySets(map[string]*artifactidentity.Index{catalog.SHA256: demotedIdx})
+	if stale, reason := srv.verifiedNVIDIALoopbackStaleVerdict(context.Background(), *admitted); !stale || reason != "nvidia_artifact_unverified" {
+		t.Fatalf("revalidation after artifact demoted to listed = (%v, %q), want (true, nvidia_artifact_unverified)", stale, reason)
+	}
+
+	// Replace the artifact index with a feed where gguf-20gb is revoked (removed from index).
+	revokedIdx, err := artifactidentity.New(admitted.ArtifactIdentity.Provenance, []artifactidentity.Member{members[0]})
+	if err != nil {
+		t.Fatalf("artifactidentity.New(revoked): %v", err)
+	}
+	srv.SetArtifactIdentitySets(map[string]*artifactidentity.Index{catalog.SHA256: revokedIdx})
+	if stale, reason := srv.verifiedNVIDIALoopbackStaleVerdict(context.Background(), *admitted); !stale || reason != "nvidia_artifact_unverified" {
+		t.Fatalf("revalidation after artifact revoked = (%v, %q), want (true, nvidia_artifact_unverified)", stale, reason)
+	}
+
+	// 5. Non-primary warm models on VerifiedNVIDIALoopback:
+	//    - secondary GGUF artifact MinRAMGB (20) <= GPU VRAM (24) < MLX row (32): allowed
+	//    - secondary warm model missing GGUF hash/algorithm: fails closed identically in warmModelsForPool & admissionCeilingRouteVerdict
+	//    - secondary GGUF artifact MinRAMGB (32) > GPU VRAM (24): fails closed
+	restoredIdx, err := artifactidentity.New(admitted.ArtifactIdentity.Provenance, members)
+	if err != nil {
+		t.Fatalf("artifactidentity.New(restored): %v", err)
+	}
+	srv.SetArtifactIdentitySets(map[string]*artifactidentity.Index{catalog.SHA256: restoredIdx})
+
+	warmFits := mkHello("model-mlx32-gguf20", ggufFits24, smallRowID)
+	warmFits.WarmModels = []pool.WarmModel{
+		{ModelID: "model-mlx32-gguf20", State: pool.WarmModelWarm, Primary: true, Pinned: true, SlotsTotal: 2, SlotsFree: 2},
+		{ModelID: "model-mlx32-gguf20", State: pool.WarmModelWarm, SlotsTotal: 1, SlotsFree: 1, ModelHash: ggufFits24, ModelHashAlgorithm: modelidentity.GGUFFileV1},
+	}
+	warmFitsEntry, ok := admit(warmFits)
+	if !ok || warmFitsEntry.AdmissionCeilingExcluded || !warmFitsEntry.RoutingEligible() {
+		t.Fatalf("expected non-primary GGUF 20GB warm model on 24GB GPU to pass ceiling: ok=%v excluded=%v routable=%v",
+			ok, warmFitsEntry.AdmissionCeilingExcluded, warmFitsEntry.RoutingEligible())
+	}
+	if len(warmFitsEntry.WarmModels) < 2 || !warmFitsEntry.WarmModels[1].CatalogMinRAMKnown || warmFitsEntry.WarmModels[1].CatalogMinRAMGB != 20 {
+		t.Fatalf("warmModelsForPool secondary GGUF MinRAMGB = (%v, %d), want (true, 20)",
+			warmFitsEntry.WarmModels[1].CatalogMinRAMKnown, warmFitsEntry.WarmModels[1].CatalogMinRAMGB)
+	}
+
+	warmNoHash := mkHello("model-mlx32-gguf20", ggufFits24, smallRowID)
+	warmNoHash.WarmModels = []pool.WarmModel{
+		{ModelID: "model-mlx32-gguf20", State: pool.WarmModelWarm, Primary: true, Pinned: true, SlotsTotal: 2, SlotsFree: 2},
+		{ModelID: "model-mlx16-gguf32", State: pool.WarmModelWarm, SlotsTotal: 1, SlotsFree: 1}, // missing hash/alg
+	}
+	warmNoHashEntry, ok := admit(warmNoHash)
+	if !ok || !warmNoHashEntry.AdmissionCeilingExcluded || warmNoHashEntry.RoutingEligible() {
+		t.Fatalf("non-primary warm model without GGUF identity must fail closed: ok=%v excluded=%v routable=%v",
+			ok, warmNoHashEntry.AdmissionCeilingExcluded, warmNoHashEntry.RoutingEligible())
+	}
+	if len(warmNoHashEntry.WarmModels) < 2 || warmNoHashEntry.WarmModels[1].CatalogMinRAMKnown {
+		t.Fatalf("warmModelsForPool must leave CatalogMinRAMKnown=false for unhashed secondary warm model: %+v", warmNoHashEntry.WarmModels[1])
+	}
+
+	// 6. Renamed ArtifactID on the same hash fails closed as identity mismatch.
+	renamedMembers := append([]artifactidentity.Member(nil), members...)
+	renamedMembers[1].ArtifactID = "gguf-20gb-renamed"
+	renamedIdx, err := artifactidentity.New(admitted.ArtifactIdentity.Provenance, renamedMembers)
+	if err != nil {
+		t.Fatalf("artifactidentity.New(renamed): %v", err)
+	}
+	srv.SetArtifactIdentitySets(map[string]*artifactidentity.Index{catalog.SHA256: renamedIdx})
+	if stale, reason := srv.verifiedNVIDIALoopbackStaleVerdict(context.Background(), *admitted); !stale || reason != "nvidia_artifact_identity_mismatch" {
+		t.Fatalf("revalidation after ArtifactID renamed = (%v, %q), want (true, nvidia_artifact_identity_mismatch)", stale, reason)
+	}
+
+	// 7. Retiring the candidate catalog bound to the session while the artifact
+	//    index still holds the old SHA must fail closed on revalidation.
+	srv.SetArtifactIdentitySets(map[string]*artifactidentity.Index{catalog.SHA256: restoredIdx})
+	srv.SetAutotuneCatalog(nil)
+	if stale, reason := srv.verifiedNVIDIALoopbackStaleVerdict(context.Background(), *admitted); !stale || reason != "autotune_catalog_unavailable" {
+		t.Fatalf("revalidation after candidate catalog removed = (%v, %q), want (true, autotune_catalog_unavailable)", stale, reason)
 	}
 }

@@ -286,8 +286,9 @@ const (
 // Linked seller wallets of the buyer are caught by the Coordinator.
 func (s *Server) trySellerOffers(buyerCtx, upCtx context.Context, sr *sellerRouting, p sellerAttemptParams) (served *sellerServed, sentThenGone bool) {
 	deadline := time.Now().Add(sellerWindow(p.chat.Stream, p.upBudget))
+	modelKeys := sellerModelKeys(p.modelCfg)
 	tried := 0
-	for _, o := range sr.book.SelectOffers(sellerModelKeys(p.modelCfg), p.buyerAccountID) {
+	for _, o := range sr.book.SelectOffers(modelKeys, p.buyerAccountID) {
 		remaining := time.Until(deadline)
 		if tried >= maxSellerAttempts || remaining <= 0 || buyerCtx.Err() != nil || upCtx.Err() != nil {
 			break
@@ -311,6 +312,7 @@ func (s *Server) trySellerOffers(buyerCtx, upCtx context.Context, sr *sellerRout
 		sv, outcome := s.sellerAttempt(buyerCtx, upCtx, sr, lease, p, cutoff)
 		if sv != nil {
 			sellerMetrics.served.Add(1)
+			sr.book.RecordRoutingOutcome(modelKeys, p.buyerAccountID, o.ID)
 			slog.Info("seller offer served routed request", "offer_id", o.ID, "model", p.modelCfg.ID)
 			return sv, false
 		}
@@ -319,8 +321,14 @@ func (s *Server) trySellerOffers(buyerCtx, upCtx context.Context, sr *sellerRout
 		case outcome == sellerAttemptGone:
 			return nil, true
 		case outcome == sellerAttemptTimedOut && !p.chat.Stream:
+			if buyerCtx.Err() == nil && upCtx.Err() == nil {
+				sr.book.RecordRoutingOutcome(modelKeys, p.buyerAccountID, "")
+			}
 			return nil, false // the window is spent; Malibu keeps the rest
 		}
+	}
+	if buyerCtx.Err() == nil && upCtx.Err() == nil {
+		sr.book.RecordRoutingOutcome(modelKeys, p.buyerAccountID, "")
 	}
 	return nil, false
 }

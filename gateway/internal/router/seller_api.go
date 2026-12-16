@@ -228,6 +228,7 @@ func (s *Server) sellerRoute(methods []string) http.Handler {
 				"min_discount_percent": sellermarket.MinDiscountPercent, "max_discount_percent": sm.maxDiscount(),
 				"default_discount_percent": min(sellermarket.DefaultDiscountPercent, sm.maxDiscount()), "marketplace_fee_bps": sellermarket.MarketplaceFeeBps,
 				"payout_chain_id": 8453, "payout_token": "USDC", "self_serve": !sm.PartnersOnly, "seller_terms_version": sellermarket.SellerTermsVersion,
+				"market_summary": sm.Book.MarketSummary(sellermarket.MinDiscountPercent, sm.maxDiscount()),
 			})
 			return
 		case "auth/challenge":
@@ -643,10 +644,13 @@ type createOfferReq struct {
 	// CostMultiplier.
 	DiscountPercent *float64           `json:"discount_percent,omitempty"`
 	ModelDiscounts  map[string]float64 `json:"model_discounts,omitempty"`
-	CapDailyUSD     float64            `json:"cap_daily_usd,omitempty"`
-	RPMCap          int                `json:"rpm_cap,omitempty"`
-	ConcurrencyCap  int                `json:"concurrency_cap,omitempty"`
-	PayoutAddress   string             `json:"payout_address,omitempty"`
+	// MatchBest resolves each model's discount to the current privacy-floored
+	// best active discount clamped to [min_discount_percent, max_discount_percent].
+	MatchBest      bool    `json:"match_best,omitempty"`
+	CapDailyUSD    float64 `json:"cap_daily_usd,omitempty"`
+	RPMCap         int     `json:"rpm_cap,omitempty"`
+	ConcurrencyCap int     `json:"concurrency_cap,omitempty"`
+	PayoutAddress  string  `json:"payout_address,omitempty"`
 	// Both resale acknowledgements are required on every create; the
 	// Gateway stores its own time and SellerTermsVersion, never the client's.
 	AckProviderTerms bool `json:"ack_provider_terms"`
@@ -764,7 +768,16 @@ func (s *Server) handleSellerCreateOffers(w http.ResponseWriter, r *http.Request
 	created, failures := []sellerOfferView{}, []sellerFailure{}
 	for _, model := range models {
 		t := tmpl
-		if bps, ok := overrides[strings.ToLower(model)]; ok {
+		if req.MatchBest {
+			defPct := min(sellermarket.DefaultDiscountPercent, sm.maxDiscount())
+			pct := sm.Book.MatchBestDiscount(model, sellermarket.MinDiscountPercent, sm.maxDiscount(), defPct)
+			bps, ok := sellermarket.DiscountBps(pct)
+			if !ok {
+				failures = append(failures, sellerFailure{Model: model, Status: http.StatusBadRequest, Code: "invalid_pricing", Message: discountRangeMessage(sm.maxDiscount())})
+				continue
+			}
+			t.PricingMode, t.CostMultiplierBps = sellermarket.PricingModeCostMultiplier, bps
+		} else if bps, ok := overrides[strings.ToLower(model)]; ok {
 			t.PricingMode, t.CostMultiplierBps = sellermarket.PricingModeCostMultiplier, bps
 		}
 		o, f := s.createSellerOffer(r.Context(), sm, t, model, req.APIKey, verified[model])
@@ -849,6 +862,17 @@ func discountBps(pct float64, maxDiscount int) (int, bool) {
 func offerPricing(req createOfferReq, maxDiscount int) (string, int, *sellerFailure) {
 	bad := func(msg string) (string, int, *sellerFailure) {
 		return "", 0, &sellerFailure{Status: http.StatusBadRequest, Code: "invalid_pricing", Message: msg}
+	}
+	if req.MatchBest {
+		if req.DiscountPercent != nil || len(req.ModelDiscounts) > 0 || req.PricingMode != "" || req.CostMultiplier != 0 {
+			return bad("Give match_best, discount_percent, or pricing_mode and cost_multiplier, not more than one")
+		}
+		defPct := min(sellermarket.DefaultDiscountPercent, maxDiscount)
+		bps, ok := sellermarket.DiscountBps(defPct)
+		if !ok {
+			return bad(discountRangeMessage(maxDiscount))
+		}
+		return sellermarket.PricingModeCostMultiplier, bps, nil
 	}
 	if req.DiscountPercent != nil {
 		if req.PricingMode != "" || req.CostMultiplier != 0 {
@@ -1010,6 +1034,7 @@ func (s *Server) handleSellerOfferItem(w http.ResponseWriter, r *http.Request, s
 			PricingMode     *string  `json:"pricing_mode"`
 			CostMultiplier  *float64 `json:"cost_multiplier"`
 			DiscountPercent *float64 `json:"discount_percent"`
+			MatchBest       *bool    `json:"match_best"`
 			CapDailyUSD     *float64 `json:"cap_daily_usd"`
 			RPMCap          *int     `json:"rpm_cap"`
 			ConcurrencyCap  *int     `json:"concurrency_cap"`
@@ -1028,6 +1053,30 @@ func (s *Server) handleSellerOfferItem(w http.ResponseWriter, r *http.Request, s
 			return
 		}
 		patch := sellermarket.OfferPatch{PricingMode: req.PricingMode, RPMCap: req.RPMCap, ConcurrencyCap: req.ConcurrencyCap, Status: req.Status}
+		if req.MatchBest != nil && *req.MatchBest {
+			if req.DiscountPercent != nil || req.PricingMode != nil || req.CostMultiplier != nil {
+				writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_pricing", "Give match_best, discount_percent, or pricing_mode and cost_multiplier, not more than one")
+				return
+			}
+			existing, err := sm.Store.GetOfferForAccount(r.Context(), a.AccountID, id)
+			if errors.Is(err, sellermarket.ErrOfferNotFound) {
+				notFound()
+				return
+			}
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, "server_error", "offer_update_failed", "Could not load offer for match_best")
+				return
+			}
+			defPct := min(sellermarket.DefaultDiscountPercent, sm.maxDiscount())
+			pct := sm.Book.MatchBestDiscount(existing.Model, sellermarket.MinDiscountPercent, sm.maxDiscount(), defPct)
+			bps, ok := sellermarket.DiscountBps(pct)
+			if !ok {
+				writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_pricing", discountRangeMessage(sm.maxDiscount()))
+				return
+			}
+			mode := sellermarket.PricingModeCostMultiplier
+			patch.PricingMode, patch.CostMultiplierBps = &mode, &bps
+		}
 		if d := req.DiscountPercent; d != nil {
 			if req.PricingMode != nil || req.CostMultiplier != nil {
 				writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_pricing", "Give discount_percent or pricing_mode and cost_multiplier, not both")

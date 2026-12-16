@@ -1,6 +1,6 @@
 # SPEC-056 - Seller API-Key & Quota Marketplace
 
-**Version:** 0.4.14
+**Version:** 0.4.15
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/MalibuAI/malibu-core/issues/212
@@ -9,7 +9,7 @@ Issue: https://github.com/MalibuAI/malibu-core/issues/212
 {
   "spec_id": "SPEC-056",
   "title": "Seller API-Key & Quota Marketplace",
-  "version": "0.4.14",
+  "version": "0.4.15",
   "path": "specs/SPEC-056-seller-marketplace.md",
   "status": "draft",
   "owner": "@Augustas11",
@@ -843,6 +843,25 @@ All commits below are merged on `main` in this repository (`MalibuAI/malibu-core
 
 ## 8. Changelog and history
 
+- 0.4.15 (2026-12-16): Market intelligence (R003, R004):
+  - `GET /v1/seller/providers` adds `market_summary`, a non-supply-disclosing
+    per-model map `{model_id, best_discount_percent, competition_band}`
+    (`"low"` for 1-2 eligible distinct sellers with `best_discount_percent`
+    bucketed to the nearest 5% increment; `"active"` for 3+ distinct sellers
+    with exact integer `best_discount_percent`; models with 0 eligible offers
+    omitted). No seller identities or exact supply counts are exposed.
+  - `POST /v1/seller/offers`, `POST /v1/seller/offers/bulk`, and `PATCH
+    /v1/seller/offers/{id}` accept `match_best: true` (mutually exclusive with
+    `discount_percent`, `model_discounts`, `pricing_mode`, and
+    `cost_multiplier`; returns `400 invalid_pricing` if mixed). `match_best`
+    resolves each model at write time using the same privacy-floored
+    `market_summary` discount clamped to
+    `[min_discount_percent, max_discount_percent]` (fallback
+    `default_discount_percent`), storing a standard `cost_multiplier` offer.
+  - `GET /v1/seller/earnings` adds `demand_by_model` (per-model daily UTC
+    in-memory counters scoped strictly to the authenticated seller:
+    `requests_won`, `skipped_price`, `skipped_backoff`, `skipped_cap`,
+    `skipped_concurrency`, and `win_rate_pct`). On `main`, not deployed.
 - 0.4.14 (2026-12-16): Added 17 live-routable Tier 2 OpenAI-compatible
   routers and compute hosts (`baseten`, `ollama_cloud`, `morpheus`,
   `cheaperinference`, `jatevo`, `aiflow`, `dolphin`, `blazeapi`, `inferhub`,

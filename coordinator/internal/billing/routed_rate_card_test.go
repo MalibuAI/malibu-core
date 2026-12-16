@@ -113,6 +113,17 @@ func TestRoutedRateCardSnapshotSettlementRoundtrip(t *testing.T) {
 	if gotPrefixed := RateFor(snapRewards.RateCard, "malibu/grok-4.7"); gotPrefixed != resolved {
 		t.Fatalf("snapshot RateFor(malibu/grok-4.7) = %+v, want %+v", gotPrefixed, resolved)
 	}
+
+	// Parity check: RateForWithRouted == RateFor(EffectiveRewardsConfig(...).RateCard) across all query forms.
+	for _, query := range []string{
+		"default", "qwen3-8b", "grok-4.7", "malibu/grok-4.7", "x-ai/grok-4.7", "unknown-model",
+	} {
+		gotLive := RateForWithRouted(rewards.RateCard, routed, query)
+		gotMerged := RateFor(eff.RateCard, query)
+		if gotLive != gotMerged {
+			t.Fatalf("parity mismatch for %q: RateForWithRouted=%+v RateFor(merged)=%+v", query, gotLive, gotMerged)
+		}
+	}
 	p, c := int64(1_000_000), int64(500_000)
 	cached := int64(500_000)
 	billed := ComputeCreditsWithCache(&p, &cached, &c, nil, UsageProviderReported, FaultNone, resolved, mul, share)

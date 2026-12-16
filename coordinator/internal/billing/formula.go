@@ -38,23 +38,6 @@ type BilledRow struct {
 	ProviderShareBps          int64
 }
 
-func rateForExactNonDefault(rateCard map[string]RateCardEntry, model string) (RateCardEntry, bool) {
-	if len(rateCard) == 0 || model == "default" {
-		return RateCardEntry{}, false
-	}
-	if entry, ok := rateCard[model]; ok {
-		return entry, true
-	}
-	normalized := NormalizeModelKey(model)
-	if normalized != model && normalized != "default" {
-		if entry, ok := rateCard[normalized]; ok {
-			slog.Info("rate_card_normalized", "event", "rate_card_normalized", "requested", model, "normalized", normalized, "matched", normalized)
-			return entry, true
-		}
-	}
-	return RateCardEntry{}, false
-}
-
 func RateFor(rateCard map[string]RateCardEntry, model string) RateCardEntry {
 	if rateCard != nil {
 		if entry, ok := rateCard[model]; ok {
@@ -80,20 +63,39 @@ func RateFor(rateCard map[string]RateCardEntry, model string) RateCardEntry {
 	return RateCardEntry{}
 }
 
-// RateForWithRouted resolves model against rewards.rate_card (excluding
-// "default"), then billing.routed_rate_card, and finally rewards.rate_card["default"].
-// Native models in rewards.rate_card always take precedence over routed_rate_card.
+// RateForWithRouted resolves model identically to RateFor on
+// EffectiveRewardsConfig(rewards, routed).RateCard: exact match in rewards
+// then routed, then NormalizeModelKey match in rewards then routed, then
+// rewards["default"].
 func RateForWithRouted(rateCard map[string]RateCardEntry, routed map[string]RateCardEntry, model string) RateCardEntry {
 	if len(routed) == 0 {
 		return RateFor(rateCard, model)
 	}
-	if entry, ok := rateForExactNonDefault(rateCard, model); ok {
-		return entry
+	if rateCard != nil {
+		if entry, ok := rateCard[model]; ok {
+			return entry
+		}
 	}
-	if entry, ok := rateForExactNonDefault(routed, model); ok {
-		return entry
+	if model != "default" {
+		if entry, ok := routed[model]; ok {
+			return entry
+		}
 	}
 	normalized := NormalizeModelKey(model)
+	if normalized != model {
+		if rateCard != nil {
+			if entry, ok := rateCard[normalized]; ok {
+				slog.Info("rate_card_normalized", "event", "rate_card_normalized", "requested", model, "normalized", normalized, "matched", normalized)
+				return entry
+			}
+		}
+		if normalized != "default" {
+			if entry, ok := routed[normalized]; ok {
+				slog.Info("rate_card_normalized", "event", "rate_card_normalized", "requested", model, "normalized", normalized, "matched", normalized)
+				return entry
+			}
+		}
+	}
 	if rateCard != nil {
 		if entry, ok := rateCard["default"]; ok {
 			if normalized != model {

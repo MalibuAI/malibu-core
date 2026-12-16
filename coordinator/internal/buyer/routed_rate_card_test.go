@@ -138,6 +138,19 @@ func TestRateCardProjectsRoutedRowsAndInvalidatesCache(t *testing.T) {
 	if got := rrNative.Header().Get("Cache-Control"); got != "private, max-age=60" {
 		t.Fatalf("native ?model= Cache-Control=%q, want private, max-age=60", got)
 	}
+	var nativeModelResp recommendationRateCardModelResponse
+	if err := json.Unmarshal(rrNative.Body.Bytes(), &nativeModelResp); err != nil {
+		t.Fatal(err)
+	}
+	var signedCardMeta struct {
+		Version string `json:"version"`
+	}
+	if err := json.Unmarshal(feeds.RateCardJSON, &signedCardMeta); err != nil {
+		t.Fatal(err)
+	}
+	if nativeModelResp.Version != signedCardMeta.Version {
+		t.Fatalf("native ?model= version=%q, want signed %q", nativeModelResp.Version, signedCardMeta.Version)
+	}
 
 	// ?model=grok-4.7 resolves from merged index with no-store and merged header, and economicsSnapshotForModel resolves it.
 	reqModel := httptest.NewRequest(http.MethodGet, "/v1/rate-card?model=grok-4.7", nil)

@@ -90,7 +90,8 @@ func InEpsilonCohort(
 ) bool {
 	switch objective {
 	case ObjectiveAccurate:
-		return WithinRelativeEpsilon(top.ModelParamsB, candidate.ModelParamsB, epsilon)
+		return WithinRelativeEpsilon(top.ModelParamsB, candidate.ModelParamsB, epsilon) &&
+			WithinRelativeEpsilon(QuantizationPrecisionRank(top), QuantizationPrecisionRank(candidate), epsilon)
 	case ObjectiveBalanced:
 		if balancedScore == nil {
 			return false

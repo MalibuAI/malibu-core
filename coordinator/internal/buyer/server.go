@@ -9431,23 +9431,31 @@ func (s *Server) selectProviderExcluding(ctx context.Context, requestID string, 
 		}
 	}
 	var phaseDecision routeDecision
-	if stickyResult == "hit" || swarmResult == "hit" || prefixResult != "" {
+	seed, draw, reason := int64(0), float64(0), "sticky_hit"
+	if stickyResult == "hit" || swarmResult == "hit" {
 		phaseDecision = s.stickyRouteDecision(req, estimatedTokens, candidates)
 		if swarmResult == "hit" && stickyResult != "hit" {
 			phaseDecision.scope = "swarm"
-		} else if prefixResult != "" && stickyResult != "hit" && swarmResult != "hit" {
-			phaseDecision.scope = "prefix"
+			reason = "swarm_hit"
 		}
+	} else if prefixResult == string(routing.PrefixOutcomeStickyHit) && len(candidates) > 0 {
+		// #37 P2a: integrate prefix-cache affinity as a bounded score bonus
+		// inside PhaseOrder instead of unconditionally bypassing PhaseOrder.
+		// When no fresh measured evidence exists (BasisFallback), the prefix-
+		// sticky order from applyPrefixAffinity is preserved verbatim.
+		phaseDecision = s.applyPhaseOrderWithPrefixBonus(requestID, req, estimatedTokens, candidates, dailyKey, candidates[0].SortKey())
+		if phaseDecision.basis == routing.BasisFallback {
+			phaseDecision.scope = "prefix"
+			reason = prefixResult
+		} else {
+			reason = "phase_" + string(phaseDecision.basis)
+		}
+	} else if prefixResult != "" {
+		phaseDecision = s.stickyRouteDecision(req, estimatedTokens, candidates)
+		phaseDecision.scope = "prefix"
+		reason = prefixResult
 	} else {
 		phaseDecision = s.applyPhaseOrder(requestID, req, estimatedTokens, candidates, dailyKey)
-	}
-	seed, draw, reason := int64(0), float64(0), "sticky_hit"
-	if swarmResult == "hit" && stickyResult != "hit" {
-		reason = "swarm_hit"
-	} else if prefixResult != "" && stickyResult != "hit" && swarmResult != "hit" {
-		reason = prefixResult
-	}
-	if stickyResult != "hit" && swarmResult != "hit" && prefixResult == "" {
 		if phaseDecision.basis == routing.BasisFallback {
 			candidates, seed, draw, reason = s.applyRandomTiebreak(requestID, candidates, objective, dailyKey, view)
 		} else {

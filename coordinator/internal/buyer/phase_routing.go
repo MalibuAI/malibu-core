@@ -62,6 +62,12 @@ type routeDecision struct {
 // candidates. Draws come from the request seed so a decision is reproducible
 // within the day.
 func (s *Server) applyPhaseOrder(requestID string, req chatRequest, estimatedTokens int, candidates []pool.Provider, dailyKey string) routeDecision {
+	return s.applyPhaseOrderWithPrefixBonus(requestID, req, estimatedTokens, candidates, dailyKey, "")
+}
+
+// applyPhaseOrderWithPrefixBonus runs PhaseOrderWithOptions with an optional
+// bounded prefix-cache reuse bonus for prefixPreferredKey (#37 P2a).
+func (s *Server) applyPhaseOrderWithPrefixBonus(requestID string, req chatRequest, estimatedTokens int, candidates []pool.Provider, dailyKey, prefixPreferredKey string) routeDecision {
 	phase := routing.ClassifyPhase(estimatedTokens, req.maxTokens, req.Stream)
 	if dailyKey == "" {
 		dailyKey = defaultDailyKey()
@@ -71,7 +77,11 @@ func (s *Server) applyPhaseOrder(requestID string, req chatRequest, estimatedTok
 	rng := mrand.New(mrand.NewSource(seedForRequestWithKey(requestID, dailyKey)))
 	_ = rng.Float64()
 	exploreDraw, bandDraw := rng.Float64(), rng.Float64()
-	d := routing.PhaseOrder(candidates, phase, s.perf, s.now(), exploreDraw, bandDraw)
+	var opts routing.PhaseOptions
+	if prefixPreferredKey != "" {
+		opts.PrefixBonus = map[string]float64{prefixPreferredKey: routing.PhasePrefixBonus}
+	}
+	d := routing.PhaseOrderWithOptions(candidates, phase, s.perf, s.now(), exploreDraw, bandDraw, opts)
 	return routeDecision{phase: d.Phase, basis: d.Basis, scope: "ranked", inputTokens: estimatedTokens, candidates: d.Candidates, fresh: d.Fresh, scores: d.Scores, evidence: d.Evidence}
 }
 

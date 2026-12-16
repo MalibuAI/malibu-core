@@ -218,5 +218,5 @@
   "terminal_states": [
     "stream_state == 'done' and settlement_state in ['settled', 'refunded'] and not slot_held"
   ],
-  "latest_change_note": "MalibuAI/malibu-core#37 P0: throughput/headroom-aware ObjectiveDefault, prompt+max_tokens context reservation, /v1/models capability intersection, strict tools/response_format/reasoning_effort candidate filtering, and capability/privacy-gated spillover; single-terminal settlement and slot-release invariants remain unchanged."
+  "latest_change_note": "MalibuAI/malibu-core#37 P2a: integrates prefix-cache affinity as a bounded additive bonus (PhasePrefixBonus=0.25, capped at 0.35, non-saturated only) inside PhaseOrderWithOptions instead of unconditionally bypassing PhaseOrder, and adds quantization/precision ranking (BF16/FP16 > FP8/8-bit > 6-bit > 5-bit > 4-bit/default > 3-bit > 2-bit) to ObjectiveAccurate sort, measured blocks, and epsilon cohorts; modeled dispatch, slot lease, and settlement transitions are unchanged."
 }

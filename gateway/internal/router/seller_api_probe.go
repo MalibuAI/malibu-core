@@ -119,8 +119,8 @@ func (s *Server) handleSellerDiscover(w http.ResponseWriter, r *http.Request, sm
 		return
 	}
 	// Probe a few models at a time under one deadline; stop early once the
-	// provider rejects the key or reports the account out of quota (both
-	// hold for every model).
+	// provider rejects the key or an OpenAI-style 429 reports the account
+	// out of quota (both hold for every model; a bare 402 may be per model).
 	ctx, cancel := context.WithTimeout(r.Context(), sellerDiscoverDeadline)
 	defer cancel()
 	prs := make([]sellermarket.ProbeResult, len(candidates))
@@ -137,7 +137,7 @@ func (s *Server) handleSellerDiscover(w http.ResponseWriter, r *http.Request, sm
 				return
 			}
 			prs[i] = sm.Prober.ProbeModel(ctx, spec, baseURL, m, req.APIKey)
-			if prs[i].ErrorCode == "invalid_key" || prs[i].ErrorCode == "provider_quota_exhausted" {
+			if prs[i].ErrorCode == "invalid_key" || (prs[i].ErrorCode == "provider_quota_exhausted" && prs[i].StatusCode == http.StatusTooManyRequests) {
 				cancel()
 			}
 		}()

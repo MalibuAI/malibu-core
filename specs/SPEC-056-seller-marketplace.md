@@ -136,11 +136,15 @@ change to buyer pricing.
   the seller's provider account is out of credit or over its quota: the
   probe MUST answer `provider_quota_exhausted` (permanent; the seller adds
   credit or raises the limit). Any other `429` is `rate_limited` (retry in a
-  minute). Quota is per account, so discover stops probing the other models
-  and, when no model passed, answers `400 provider_quota_exhausted` (not
-  `no_servable_models`); create and check-again answer the same code. Only
-  the OpenAI error shape is read: other providers' quota errors, and a quota
-  error inside a `200` stream before the first token, keep their old codes.
+  minute). An OpenAI quota `429` holds for the whole account, so discover
+  stops probing the other models; when no model passed, discover answers
+  `400 provider_quota_exhausted` (not `no_servable_models`), and create and
+  check-again answer the same code. Only a `429` is read for the OpenAI
+  error shape (any `402` is quota already): other providers' quota `429`s,
+  and a quota error inside a `200` stream before the first token, keep their
+  old codes. Rollout: deploy this Gateway only after the Console maps
+  `provider_quota_exhausted` to its own copy, because the Console never
+  shows server text.
 
 ### SPEC-056-R003 - Seller API surface and auth boundaries
 

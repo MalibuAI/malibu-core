@@ -28,6 +28,11 @@ type Member struct {
 	Hash          string
 	IsPrimary     bool
 	RuntimeStatus string
+	// MinRAMGB is the artifact's own minimum memory requirement in GB
+	// (ceiling of catalog_artifacts min_ram_gb). Multi-artifact runtimes
+	// such as VerifiedNVIDIALoopback gate VRAM on this field rather than
+	// the Apple MLX primary row's min_ram_gb.
+	MinRAMGB int
 	// AllowedRuntimeSources is the artifact's SPEC-023 §3.7.4
 	// `allowed_runtime_sources`, sorted and comma-joined so Member stays
 	// comparable (session pins compare members by value).

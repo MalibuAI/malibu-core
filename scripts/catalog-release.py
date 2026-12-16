@@ -2360,6 +2360,51 @@ def validate_artifact_entry(entry: object, label: str, *, allow_unmeasured_size:
     _validate_artifact_source_ref(entry, kinds, label)
 
 
+UNCENSORED_WEIGHT_MARKER = re.compile(
+    r"(uncensored|abliterat|heretic|(?:^|[^a-z0-9])dolphin(?:$|[^a-z0-9]))",
+    re.IGNORECASE,
+)
+
+
+def _has_uncensored_weight_marker(value: object) -> bool:
+    return isinstance(value, str) and bool(UNCENSORED_WEIGHT_MARKER.search(value))
+
+
+def _artifact_has_uncensored_weight_marker(artifact_id: str, artifact: dict) -> bool:
+    if _has_uncensored_weight_marker(artifact_id):
+        return True
+    if _has_uncensored_weight_marker(artifact.get("notes")):
+        return True
+    source_ref = artifact.get("source_ref")
+    if isinstance(source_ref, dict):
+        for field in ("repo_id", "file_path", "library_tag"):
+            if _has_uncensored_weight_marker(source_ref.get(field)):
+                return True
+    return False
+
+
+def validate_uncensored_weight_separation(
+    model_key: str,
+    artifact_id: str,
+    artifact: dict,
+    label: str,
+) -> None:
+    """Fail closed if uncensored/abliterated/heretic weights are attached under
+    a non-uncensored base model_id, or vice versa."""
+    model_uncensored = _has_uncensored_weight_marker(model_key)
+    artifact_uncensored = _artifact_has_uncensored_weight_marker(artifact_id, artifact)
+    if not model_uncensored and artifact_uncensored:
+        fail(
+            f"{label}: uncensored/abliterated/heretic artifact may not be attached "
+            "to a non-uncensored base model_id"
+        )
+    if model_uncensored and not artifact_uncensored:
+        fail(
+            f"{label}: uncensored/abliterated/heretic model_id requires an "
+            "uncensored/abliterated/heretic artifact"
+        )
+
+
 def validate_artifact_models(models: object, label: str, *, allow_unmeasured_size: bool) -> None:
     """Validate the shared `models` block of the artifact source and published feed."""
     # SPEC-023 §3.7.3: `models` is an object; only each model's `artifacts` is
@@ -2391,6 +2436,12 @@ def validate_artifact_models(models: object, label: str, *, allow_unmeasured_siz
                 artifact,
                 f"{model_label} artifact {artifact_id}",
                 allow_unmeasured_size=allow_unmeasured_size,
+            )
+            validate_uncensored_weight_separation(
+                model_key,
+                artifact_id,
+                artifact,
+                f"{model_label} artifact {artifact_id}",
             )
         primary_id = entry["primary_artifact_id"]
         if not isinstance(primary_id, str) or primary_id not in artifacts:

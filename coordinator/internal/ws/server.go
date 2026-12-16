@@ -4283,8 +4283,15 @@ func (s *Server) prepareProviderAdmissionWithQuotaCheck(conn net.Conn, auth prov
 		member := hello
 		member.ModelID = modelID
 		return s.expectedAdmissionModelHashWithCatalog(member, catalogAdmissionMode, admissionCurrent, admissionCompatible)
-	}, func(modelID string) (int, bool) {
-		return s.catalogMinRAMWithCatalog(hello, catalogAdmissionMode, admissionCurrent, admissionCompatible, modelID)
+	}, func(wm pool.WarmModel) (int, bool) {
+		if verifiedNVIDIALoop {
+			member, ok := s.resolveVerifiedNVIDIALoopbackArtifact(wm.ModelID, wm.ModelHashAlgorithm, wm.ModelHash, catalogAdmissionMode, hello.CandidateCatalogSHA256)
+			if !ok {
+				return 0, false
+			}
+			return member.MinRAMGB, true
+		}
+		return s.catalogMinRAMWithCatalog(hello, catalogAdmissionMode, admissionCurrent, admissionCompatible, wm.ModelID)
 	})
 	if s.proofOfWeightsConfig().RequireAutotuneHelloGate || s.nvidiaLoopbackGateActive(hello.RuntimeSource, gateCatalog) {
 		entry.AdmissionCeilingExcluded = s.admissionCeilingRouteVerdict(*entry).excluded
@@ -7437,11 +7444,18 @@ func (s *Server) handleHeartbeat(conn net.Conn, providerID, assignedID string, p
 	}
 	warmModels := s.warmModelsForPool(runtimeSource, sandboxed, runtimeVerified, hb.WarmModels, func(modelID string) string {
 		return s.expectedProviderModelHash(providerID, assignedID, modelID)
-	}, func(modelID string) (int, bool) {
+	}, func(wm pool.WarmModel) (int, bool) {
 		if !hasLiveProvider {
 			return 0, false
 		}
-		return s.catalogMinRAMForProviderModel(liveProvider, modelID)
+		if liveProvider.VerifiedNVIDIALoopback {
+			member, ok := s.resolveVerifiedNVIDIALoopbackArtifact(wm.ModelID, wm.ModelHashAlgorithm, wm.ModelHash, liveProvider.CatalogAdmissionMode, liveProvider.CandidateCatalogSHA256)
+			if !ok {
+				return 0, false
+			}
+			return member.MinRAMGB, true
+		}
+		return s.catalogMinRAMForProviderModel(liveProvider, wm.ModelID)
 	})
 	// SPEC-047-R006(a)/(d): the registry mutation and the drift evaluation of
 	// the bound candidate are one linearization point under the provider's
@@ -7712,6 +7726,40 @@ type admissionCeilingRouteVerdict struct {
 func (s *Server) admissionCeilingRouteVerdict(provider pool.Provider) admissionCeilingRouteVerdict {
 	if provider.MaxAdmittedMinRAMGB <= 0 {
 		return admissionCeilingRouteVerdict{reason: "admission_cap_missing"}
+	}
+	if provider.VerifiedNVIDIALoopback {
+		member, ok := s.resolveVerifiedNVIDIALoopbackArtifact(
+			provider.ModelID,
+			provider.ModelHashAlgorithm,
+			provider.ModelHash,
+			provider.CatalogAdmissionMode,
+			provider.CandidateCatalogSHA256,
+		)
+		if !ok {
+			return admissionCeilingRouteVerdict{excluded: true, reason: "autotune_model_uncatalogued"}
+		}
+		if member.MinRAMGB > provider.MaxAdmittedMinRAMGB {
+			return admissionCeilingRouteVerdict{excluded: true, reason: "autotune_model_cap_exceeded", claimedMinRAMGB: member.MinRAMGB}
+		}
+		for _, wm := range provider.WarmModels {
+			if wm.Primary {
+				continue
+			}
+			wmMember, ok := s.resolveVerifiedNVIDIALoopbackArtifact(
+				wm.ModelID,
+				wm.ModelHashAlgorithm,
+				wm.ModelHash,
+				provider.CatalogAdmissionMode,
+				provider.CandidateCatalogSHA256,
+			)
+			if !ok {
+				return admissionCeilingRouteVerdict{excluded: true, reason: "autotune_model_uncatalogued"}
+			}
+			if wmMember.MinRAMGB > provider.MaxAdmittedMinRAMGB {
+				return admissionCeilingRouteVerdict{excluded: true, reason: "autotune_model_cap_exceeded", claimedMinRAMGB: wmMember.MinRAMGB}
+			}
+		}
+		return admissionCeilingRouteVerdict{reason: "admission_ceiling_valid", claimedMinRAMGB: member.MinRAMGB}
 	}
 	claimedMinRAMGB, ok := s.catalogMinRAMForProviderModel(provider, provider.ModelID)
 	if !ok {

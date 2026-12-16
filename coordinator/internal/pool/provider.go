@@ -1056,7 +1056,7 @@ func (p Provider) shardMemberAdmissible() bool {
 
 // VerifiedNVIDIALoopbackIdentityValid checks that a VerifiedNVIDIALoopback
 // session currently holds a verified catalog GGUF artifact identity under
-// llamacpp_loopback.
+// llamacpp_loopback with a positive artifact MinRAMGB.
 func (p Provider) VerifiedNVIDIALoopbackIdentityValid() bool {
 	if !p.VerifiedNVIDIALoopback ||
 		p.RuntimeSource != "llamacpp_loopback" ||
@@ -1069,7 +1069,19 @@ func (p Provider) VerifiedNVIDIALoopbackIdentityValid() bool {
 	return m.HashAlgorithm == modelidentity.GGUFFileV1 &&
 		strings.EqualFold(strings.TrimSpace(p.ModelHash), strings.TrimSpace(m.Hash)) &&
 		m.RuntimeStatus == "recommendable" &&
+		m.MinRAMGB > 0 &&
 		m.AllowsRuntimeSource("llamacpp_loopback")
+}
+
+// VerifiedNVIDIALoopbackArtifactMinRAMGB returns the verified artifact's own
+// minimum memory requirement in GB for a VerifiedNVIDIALoopback session,
+// failing closed (0, false) if the artifact identity is missing, invalid, or
+// lacks a positive MinRAMGB.
+func (p Provider) VerifiedNVIDIALoopbackArtifactMinRAMGB() (int, bool) {
+	if !p.VerifiedNVIDIALoopbackIdentityValid() {
+		return 0, false
+	}
+	return p.ArtifactIdentity.Member.MinRAMGB, true
 }
 
 // PoolExternalRuntimeRoutingEligible is RoutingEligible without the SPEC-032

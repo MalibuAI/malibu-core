@@ -193,7 +193,52 @@ func (f AutotuneFeeds) catalogArtifactsEnabled() bool {
 // parsing limit and float decoding here agree on every verdict.
 const artifactMinRAMGBMax = 1_048_576
 
-var artifactFeedTimestampGrammar = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:Z|[+-]\d{2}:\d{2})$`)
+var (
+	artifactFeedTimestampGrammar  = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:Z|[+-]\d{2}:\d{2})$`)
+	uncensoredWeightMarkerPattern = regexp.MustCompile(`(?i)(uncensored|abliterat|heretic|(?:^|[^a-z0-9])dolphin(?:$|[^a-z0-9]))`)
+)
+
+func hasUncensoredWeightMarker(value string) bool {
+	return uncensoredWeightMarkerPattern.MatchString(value)
+}
+
+func artifactHasUncensoredWeightMarker(artifactID string, entry catalogArtifactEntry) bool {
+	if hasUncensoredWeightMarker(artifactID) {
+		return true
+	}
+	if entry.Notes.present && hasUncensoredWeightMarker(entry.Notes.value) {
+		return true
+	}
+	if entry.SourceRef != nil {
+		if entry.SourceRef.RepoID.present && hasUncensoredWeightMarker(entry.SourceRef.RepoID.value) {
+			return true
+		}
+		if entry.SourceRef.FilePath.present && hasUncensoredWeightMarker(entry.SourceRef.FilePath.value) {
+			return true
+		}
+		if entry.SourceRef.LibraryTag.present && hasUncensoredWeightMarker(entry.SourceRef.LibraryTag.value) {
+			return true
+		}
+	}
+	return false
+}
+
+// validateUncensoredWeightSeparation enforces fail-closed separation between
+// censored base model IDs and uncensored/abliterated/heretic weight artifacts:
+// an uncensored/abliterated/heretic artifact may never be attached to a
+// non-uncensored base model_id, and an uncensored/abliterated/heretic model_id
+// may never attach a non-uncensored base artifact.
+func validateUncensoredWeightSeparation(modelKey, artifactID string, entry catalogArtifactEntry) error {
+	modelUncensored := hasUncensoredWeightMarker(modelKey)
+	artifactUncensored := artifactHasUncensoredWeightMarker(artifactID, entry)
+	if !modelUncensored && artifactUncensored {
+		return fmt.Errorf("model %q artifact %q: uncensored/abliterated/heretic artifact may not be attached to a non-uncensored base model_id", modelKey, artifactID)
+	}
+	if modelUncensored && !artifactUncensored {
+		return fmt.Errorf("model %q artifact %q: uncensored/abliterated/heretic model_id requires an uncensored/abliterated/heretic artifact", modelKey, artifactID)
+	}
+	return nil
+}
 
 func validateCatalogArtifactsFeed(raw []byte, _ string) (feedRelease, error) {
 	var feed catalogArtifactsFeed
@@ -258,6 +303,9 @@ func validateCatalogArtifactModels(models map[string]catalogArtifactModel) error
 			entry := model.Artifacts[artifactID]
 			label := fmt.Sprintf("model %q artifact %q", key, artifactID)
 			if err := validateCatalogArtifactEntry(label, entry); err != nil {
+				return err
+			}
+			if err := validateUncensoredWeightSeparation(key, artifactID, entry); err != nil {
 				return err
 			}
 			id := identity{entry.HashAlgorithm, entry.Hash}

@@ -2,6 +2,7 @@ package buyer
 
 import (
 	"fmt"
+	"math"
 	"strings"
 
 	"github.com/augstar/macprovider-coordinator/internal/artifactidentity"
@@ -96,6 +97,10 @@ func BuildArtifactIdentityIndex(feeds AutotuneFeeds) (*artifactidentity.Index, e
 			if entry.VerificationStatus != "verified" {
 				continue
 			}
+			minRAMGB := 0
+			if entry.MinRAMGB != nil && !math.IsNaN(*entry.MinRAMGB) && !math.IsInf(*entry.MinRAMGB, 0) && *entry.MinRAMGB > 0 && *entry.MinRAMGB <= artifactMinRAMGBMax {
+				minRAMGB = int(math.Ceil(*entry.MinRAMGB))
+			}
 			members = append(members, artifactidentity.Member{
 				ModelKey:      key,
 				ModelID:       strings.ToLower(strings.TrimSpace(row.ModelID)),
@@ -104,6 +109,7 @@ func BuildArtifactIdentityIndex(feeds AutotuneFeeds) (*artifactidentity.Index, e
 				Hash:          entry.Hash,
 				IsPrimary:     artifactID == model.PrimaryArtifactID,
 				RuntimeStatus: row.RuntimeStatus,
+				MinRAMGB:      minRAMGB,
 				// SPEC-047-R001 v0.1.5 offer-time admissibility and R003(ii).
 				AllowedRuntimeSources: artifactidentity.JoinRuntimeSources(entry.AllowedRuntimeSources),
 			})

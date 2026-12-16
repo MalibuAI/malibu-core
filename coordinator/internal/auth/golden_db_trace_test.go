@@ -242,6 +242,7 @@ func TestGoldenDBTrace_ProviderOnboarding(t *testing.T) {
 					HashAlgorithm:         modelidentity.GGUFFileV1,
 					Hash:                  ggufHash,
 					RuntimeStatus:         "recommendable",
+					MinRAMGB:              16,
 					AllowedRuntimeSources: "llamacpp_loopback",
 				},
 			},

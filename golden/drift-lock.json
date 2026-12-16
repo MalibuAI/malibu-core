@@ -27,7 +27,7 @@
     },
     "provider-onboarding": {
       "spec_file": "golden/specs/provider-onboarding.spec.json",
-      "spec_sha256": "9a54a656d11c82517c8a5481bf6e2b4d33c9807529307b6680a6d89e564c6619",
+      "spec_sha256": "cc454fa662adaa253c4bf4d303d8cfa04834671face841b0a4291ba71db07395",
       "broken_config": "golden/specs/provider-onboarding.broken.json",
       "broken_sha256": "f23e81bbe31f4caef3ced148893031b6dd5a243e76212ed107998626552f12dd",
       "modeled_files": [

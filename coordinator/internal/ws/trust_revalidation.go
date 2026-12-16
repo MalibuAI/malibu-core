@@ -3,6 +3,7 @@ package ws
 import (
 	"context"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/augstar/macprovider-coordinator/internal/autotune"
@@ -269,15 +270,25 @@ func (s *Server) verifiedNVIDIALoopbackStaleVerdict(ctx context.Context, provide
 	if !providerHasAdmittedTuple(provider) || profile.UnifiedMemoryGB < provider.AdmittedUnifiedMemoryGB {
 		return true, "nvidia_profile_memory_regressed"
 	}
-	catalog := s.autotuneCatalogForProvider(provider)
-	if catalog == nil {
-		return true, "autotune_catalog_unavailable"
-	}
-	claimedMinRAMGB, ok := s.catalogMinRAMForProviderModel(provider, provider.ModelID)
+	member, ok := s.resolveVerifiedNVIDIALoopbackArtifact(
+		provider.ModelID,
+		provider.ModelHashAlgorithm,
+		provider.ModelHash,
+		provider.CatalogAdmissionMode,
+		provider.CandidateCatalogSHA256,
+	)
 	if !ok {
-		return true, "nvidia_model_uncatalogued"
+		return true, "nvidia_artifact_unverified"
 	}
-	if claimedMinRAMGB > profile.UnifiedMemoryGB {
+	if provider.ArtifactIdentity == nil ||
+		!strings.EqualFold(strings.TrimSpace(member.Hash), strings.TrimSpace(provider.ArtifactIdentity.Member.Hash)) ||
+		member.ArtifactID != provider.ArtifactIdentity.Member.ArtifactID {
+		return true, "nvidia_artifact_identity_mismatch"
+	}
+	if member.MinRAMGB <= 0 {
+		return true, "nvidia_artifact_min_ram_invalid"
+	}
+	if member.MinRAMGB > profile.UnifiedMemoryGB {
 		return true, "nvidia_model_exceeds_verified_vram"
 	}
 	return false, "nvidia_profile_verified"

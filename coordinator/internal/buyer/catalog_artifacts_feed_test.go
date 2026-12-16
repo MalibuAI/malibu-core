@@ -579,3 +579,113 @@ func TestLoadAutotuneFeedsMLXLMLoopbackTuple(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadAutotuneFeedsEnforcesUncensoredWeightSeparation(t *testing.T) {
+	t.Parallel()
+	hash := strings.Repeat("5", 64)
+	baseGGUF := func(artifactID, repoID, filePath, notes string) string {
+		notesField := ""
+		if notes != "" {
+			notesField = fmt.Sprintf(`,"notes":%q`, notes)
+		}
+		return fmt.Sprintf(
+			`,%q:{"allowed_runtime_sources":["llamacpp_loopback"],"hash":%q,"hash_algorithm":"macprovider.gguf-file.v1","min_ram_gb":4%s,"quantization":"q4_k_m","runtime_format":"gguf","size_bytes":654321,"source_ref":{"file_path":%q,"kind":"huggingface_revision","repo_id":%q,"revision":"1111111111111111111111111111111111111111"},"verification_status":"verified","verified_at":"2026-09-01"}`,
+			artifactID, hash, notesField, filePath, repoID,
+		)
+	}
+
+	cases := []struct {
+		name     string
+		modelKey string
+		model    string
+		want     string
+	}{
+		{
+			name:     "heretic gguf repo under censored base model rejected",
+			modelKey: "test-model",
+			model:    artifactModelJSON(baseGGUF("gguf-q4", "llmfan46/Test-Model-uncensored-heretic-GGUF", "Test-Model-Q4_K_M.gguf", "")),
+			want:     "uncensored/abliterated/heretic artifact may not be attached to a non-uncensored base model_id",
+		},
+		{
+			name:     "abliterated artifact_id under censored base model rejected",
+			modelKey: "test-model",
+			model:    artifactModelJSON(baseGGUF("gguf-abliterated-q4", "bartowski/Test-Model-GGUF", "Test-Model-Q4_K_M.gguf", "")),
+			want:     "uncensored/abliterated/heretic artifact may not be attached to a non-uncensored base model_id",
+		},
+		{
+			name:     "uncensored file_path under censored base model rejected",
+			modelKey: "test-model",
+			model:    artifactModelJSON(baseGGUF("gguf-q4", "bartowski/Test-Model-GGUF", "Test-Model-Uncensored-Q4_K_M.gguf", "")),
+			want:     "uncensored/abliterated/heretic artifact may not be attached to a non-uncensored base model_id",
+		},
+		{
+			name:     "heretic notes under censored base model rejected",
+			modelKey: "test-model",
+			model:    artifactModelJSON(baseGGUF("gguf-q4", "bartowski/Test-Model-GGUF", "Test-Model-Q4_K_M.gguf", "Heretic fine-tune")),
+			want:     "uncensored/abliterated/heretic artifact may not be attached to a non-uncensored base model_id",
+		},
+		{
+			name:     "censored artifact under uncensored model_id rejected",
+			modelKey: "test-model-uncensored",
+			model:    artifactModelJSON(""),
+			want:     "uncensored/abliterated/heretic model_id requires an uncensored/abliterated/heretic artifact",
+		},
+		{
+			name:     "censored artifact under censored model_id accepted",
+			modelKey: "test-model",
+			model:    artifactModelJSON(baseGGUF("gguf-q4", "bartowski/Test-Model-GGUF", "Test-Model-Q4_K_M.gguf", "Standard base weights")),
+			want:     "",
+		},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			publicKey, privateKey := testSigningKey(t)
+			fixture := artifactBoundFeedSet(t, func(candidateSHA string) []byte {
+				models := fmt.Sprintf(`%q:%s`, tc.modelKey, tc.model)
+				return catalogArtifactsFeedWithModels("test-release", "2026-07-10T00:00:00Z", "autotune-policy-v1", candidateSHA, models)
+			}, privateKey, "test-key", map[string]ed25519.PublicKey{"test-key": publicKey}, privateKey)
+			_, err := buyer.LoadAutotuneFeeds(fixture.cfg)
+			if tc.want == "" {
+				if err != nil {
+					t.Fatalf("valid separation case rejected: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("LoadAutotuneFeeds error=%v, want %q", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestBuildArtifactIdentityIndexPopulatesMinRAMGB(t *testing.T) {
+	t.Parallel()
+	publicKey, privateKey := testSigningKey(t)
+	ggufHash := strings.Repeat("6", 64)
+	ggufExtra := fmt.Sprintf(
+		`,"gguf-q4":{"allowed_runtime_sources":["llamacpp_loopback"],"hash":%q,"hash_algorithm":"macprovider.gguf-file.v1","min_ram_gb":15.5,"quantization":"q4_k_m","runtime_format":"gguf","size_bytes":654321,"source_ref":{"file_path":"Test-Model-Q4_K_M.gguf","kind":"huggingface_revision","repo_id":"bartowski/Test-Model-GGUF","revision":"1111111111111111111111111111111111111111"},"verification_status":"verified","verified_at":"2026-09-01"}`,
+		ggufHash,
+	)
+	fixture := artifactBoundFeedSet(t, func(candidateSHA string) []byte {
+		return catalogArtifactsFeedWithModels("test-release", "2026-07-10T00:00:00Z", "autotune-policy-v1", candidateSHA, `"test-model":`+artifactModelJSON(ggufExtra))
+	}, privateKey, "test-key", map[string]ed25519.PublicKey{"test-key": publicKey}, privateKey)
+	feeds, err := buyer.LoadAutotuneFeeds(fixture.cfg)
+	if err != nil {
+		t.Fatalf("LoadAutotuneFeeds: %v", err)
+	}
+	idx, err := buyer.BuildArtifactIdentityIndex(feeds)
+	if err != nil {
+		t.Fatalf("BuildArtifactIdentityIndex: %v", err)
+	}
+	binding, ok := idx.Resolve("macprovider.gguf-file.v1", ggufHash)
+	if !ok {
+		t.Fatal("expected gguf-q4 in artifact identity index")
+	}
+	// Fractional 15.5 rounds up (ceil) to 16 GB fail-closed.
+	if binding.Member.MinRAMGB != 16 {
+		t.Fatalf("gguf-q4 Member.MinRAMGB = %d, want 16", binding.Member.MinRAMGB)
+	}
+}

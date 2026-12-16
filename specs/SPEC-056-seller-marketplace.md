@@ -1,6 +1,6 @@
 # SPEC-056 - Seller API-Key & Quota Marketplace
 
-**Version:** 0.4.16
+**Version:** 0.4.17
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/MalibuAI/malibu-core/issues/212
@@ -9,7 +9,7 @@ Issue: https://github.com/MalibuAI/malibu-core/issues/212
 {
   "spec_id": "SPEC-056",
   "title": "Seller API-Key & Quota Marketplace",
-  "version": "0.4.16",
+  "version": "0.4.17",
   "path": "specs/SPEC-056-seller-marketplace.md",
   "status": "draft",
   "owner": "@Augustas11",
@@ -217,6 +217,7 @@ Contract for the public routes. On `main` since v0.2.0; no environment enables t
 | `GET` | `/v1/seller/health-log` | Recent passive failures, backoffs and recoveries |
 | `GET` | `/v1/seller/payouts` | Balances and Base payout history (proxied from SPEC-005 Appendix H) |
 | `POST` | `/v1/seller/payouts/withdraw` | Withdraw to the bound Base wallet (proxied from SPEC-005 Appendix H) |
+| `POST` | `/v1/seller/payouts/convert-credits` | Convert matured seller earnings into non-withdrawable Malibu API credits (proxied from SPEC-005 Appendix H.2, pending) |
 | `POST` | `/v1/seller/reports/stolen-key` | Unauthenticated stolen-key leak report (R009) |
 
 - **Two auth paths, one scope.** Every authenticated `/v1/seller/*` route MUST
@@ -848,6 +849,19 @@ All commits below are merged on `main` in this repository (`MalibuAI/malibu-core
 
 ## 8. Changelog and history
 
+- 0.4.17 (2026-12-16): Spec-first design for Seller Payout Conversion to
+  Malibu API Credits (`POST /v1/seller/payouts/convert-credits`, SPEC-005
+  Appendix H.2, R003). Converts matured, unvoided available seller earnings
+  (`>= $0.01`) into non-withdrawable, non-expiring buyer inference credits
+  (`promo_credit_balances`) on the same buyer-capable Console account using a
+  required `idempotency_key`. Wallet-only `ml_seller_` bearers (synthetic
+  `seller_wallet_*` accounts with no buyer API key) are refused with `403
+  seller_credit_convert_requires_console_account` at both Gateway and
+  Coordinator so credits can never be stranded. Enforces `423 seller_frozen`,
+  per-minute Gateway rate limiting, no `crypto_headroom` increase, and
+  anti-self-dealing isolation (promo-funded spend never routes to seller
+  offers or accrues seller payouts). Exposes `converted_usdc` on `GET
+  /v1/seller/earnings` and `GET /v1/seller/payouts`. Pending implementation.
 - 0.4.16 (2026-12-16): Seller discount range updated to 30-95%
   (`MinDiscountPercent` 30, `MaxDiscountPercent` 95, `DefaultDiscountPercent`
   50, `MinCostMultiplierBps` 500, `MaxCostMultiplierBps` 7000,

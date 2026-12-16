@@ -2818,6 +2818,36 @@ func (s *Server) handleRoutedChatWithPolicy(
 	_ = s.handleRoutedChatForFailoverWithPolicy(w, r, authn, subject, requestedPrivacy, rawBody, chat, demand, false, p)
 }
 
+// routedWriteTracker observes whether any HTTP status or body bytes have been
+// committed to the underlying ResponseWriter so upstream -> WS failover is
+// strictly impossible after headers or SSE bytes are written.
+type routedWriteTracker struct {
+	http.ResponseWriter
+	committed atomic.Bool
+}
+
+func (t *routedWriteTracker) WriteHeader(status int) {
+	t.committed.Store(true)
+	t.ResponseWriter.WriteHeader(status)
+}
+
+func (t *routedWriteTracker) Write(p []byte) (int, error) {
+	if len(p) > 0 {
+		t.committed.Store(true)
+	}
+	return t.ResponseWriter.Write(p)
+}
+
+func (t *routedWriteTracker) Flush() {
+	if f, ok := t.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (t *routedWriteTracker) Unwrap() http.ResponseWriter {
+	return t.ResponseWriter
+}
+
 // handleRoutedChatForFailoverWithPolicy executes a routed chat attempt and
 // returns handled=false only when allowWSFailover is true AND the routed
 // attempt failed pre-stream with zero bytes written and zero confirmed charge
@@ -2871,12 +2901,23 @@ func (s *Server) handleRoutedChatForFailoverWithPolicy(
 		routedReq = r.WithContext(context.WithValue(r.Context(), requestIDKey{}, routedReqID))
 	}
 
-	handled := s.dispatchRoutedChatWithPolicy(w, routedReq, modelCfg, subject, rawBody, chat, demand, false, wsFailoverAllowed, true, nil, p)
+	var tracker *routedWriteTracker
+	dispatchWriter := w
+	if wsFailoverAllowed {
+		tracker = &routedWriteTracker{ResponseWriter: w}
+		dispatchWriter = tracker
+	}
+	handled := s.dispatchRoutedChatWithPolicy(dispatchWriter, routedReq, modelCfg, subject, rawBody, chat, demand, false, wsFailoverAllowed, true, nil, p)
 	if !handled {
+		if tracker != nil && tracker.committed.Load() {
+			// Defense in depth: never fall through if any bytes/headers were committed.
+			return true
+		}
 		if origReqID != "" {
 			w.Header().Set("X-Request-ID", origReqID)
 		}
 		w.Header().Del("Retry-After")
+		w.Header().Del(sellerSupplierHeader)
 		stripFlopHeaders(w.Header())
 		demand.setRoutedPath("")
 	}

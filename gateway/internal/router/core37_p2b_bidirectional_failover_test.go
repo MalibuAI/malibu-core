@@ -81,13 +81,25 @@ func TestUpstreamToWSFailoverSingleSettlementAndNoPingPong(t *testing.T) {
 	var upstreamHits atomic.Int32
 	var coordChatHits atomic.Int32
 	var coordSawIdemKey atomic.Value
+	var lastCloseBody atomic.Value
 	var closeStatus atomic.Int32
 	closeStatus.Store(http.StatusOK)
 	var coordChatStatus atomic.Int32
 	coordChatStatus.Store(http.StatusOK)
+	var upstreamStreamPartial atomic.Bool
 
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		upstreamHits.Add(1)
+		if upstreamStreamPartial.Load() {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("data: {\"id\":\"s1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"}}]}\n\n"))
+			if f, ok := w.(http.Flusher); ok {
+				f.Flush()
+			}
+			// Abort mid-stream without [DONE].
+			return
+		}
 		w.WriteHeader(http.StatusBadGateway)
 		_, _ = w.Write([]byte(`{"error":{"message":"upstream down"}}`))
 	}))
@@ -107,6 +119,9 @@ func TestUpstreamToWSFailoverSingleSettlementAndNoPingPong(t *testing.T) {
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"hold_id":"hold-1","max_output_tokens":2048}`))
 		case "/internal/routed-billing/close":
+			var cb routedBillingCloseRequest
+			_ = json.NewDecoder(r.Body).Decode(&cb)
+			lastCloseBody.Store(cb)
 			st := int(closeStatus.Load())
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(st)
@@ -190,6 +205,9 @@ func TestUpstreamToWSFailoverSingleSettlementAndNoPingPong(t *testing.T) {
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "from-ws") {
 		t.Fatalf("upstream->WS failover status=%d body=%s", rec.Code, rec.Body.String())
 	}
+	if cb, ok := lastCloseBody.Load().(routedBillingCloseRequest); !ok || cb.UseBound || cb.PromptTokens != 0 || cb.CompletionTokens != 0 {
+		t.Fatalf("routed close before WS failover must be zero-token non-bound, got %+v", cb)
+	}
 	if got, _ := coordSawIdemKey.Load().(string); got != "idem-up-to-ws-1" {
 		t.Fatalf("coordinator saw Idempotency-Key=%q, want idem-up-to-ws-1", got)
 	}
@@ -220,5 +238,24 @@ func TestUpstreamToWSFailoverSingleSettlementAndNoPingPong(t *testing.T) {
 	}
 	if upstreamHits.Load() != 1 || coordChatHits.Load() != 1 {
 		t.Fatalf("ping-pong detected: upstreamHits=%d coordChatHits=%d, want 1/1", upstreamHits.Load(), coordChatHits.Load())
+	}
+
+	// 4. Zero failover after SSE start: partial stream from upstream must NEVER fail over to WS pool.
+	upstreamHits.Store(0)
+	coordChatHits.Store(0)
+	upstreamStreamPartial.Store(true)
+	coordChatStatus.Store(http.StatusOK)
+	streamBody, _ := json.Marshal(map[string]any{
+		"model":    "hybrid/model-a",
+		"stream":   true,
+		"messages": []map[string]string{{"role": "user", "content": "hi"}},
+	})
+	streamReq := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(string(streamBody)))
+	streamReq.Header.Set("Content-Type", "application/json")
+	streamReq.Header.Set("Authorization", "Bearer "+key)
+	streamRec := httptest.NewRecorder()
+	h.ServeHTTP(streamRec, streamReq)
+	if coordChatHits.Load() != 0 {
+		t.Fatalf("partial SSE stream must never fail over to WS pool, got coordChatHits=%d", coordChatHits.Load())
 	}
 }

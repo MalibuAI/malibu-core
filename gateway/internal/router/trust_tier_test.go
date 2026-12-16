@@ -602,7 +602,7 @@ func TestKeyDefaultTrustTierFailClosed503AndSpilloverIsolation(t *testing.T) {
 	}
 
 	// Unsynced key with coordinator down fails closed with 503 key_budgets_unavailable
-	// across chat, count_tokens, swarm, and media.
+	// across inference dispatch lanes (chat, swarm, and media).
 	for _, tc := range []struct {
 		name string
 		path string
@@ -610,7 +610,6 @@ func TestKeyDefaultTrustTierFailClosed503AndSpilloverIsolation(t *testing.T) {
 		hdr  map[string]string
 	}{
 		{"chat", "/v1/chat/completions", `{"model":"m","messages":[{"role":"user","content":"hi"}]}`, nil},
-		{"count_tokens", "/v1/messages/count_tokens", `{"model":"m","messages":[{"role":"user","content":"hi"}]}`, map[string]string{"Anthropic-Version": "2023-06-01"}},
 		{"swarm", "/v1/swarm/completions", `{"task":"hi"}`, nil},
 	} {
 		rec := post(tc.path, tc.body, tc.hdr)

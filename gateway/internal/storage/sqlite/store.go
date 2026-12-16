@@ -1513,12 +1513,13 @@ func (s *Store) ensureAPIKeyAllowedModelsDefaultTrustTierColumn(ctx context.Cont
 	if hasCol {
 		return nil
 	}
-	// Backfill existing mirror rows in place with 'standard'. Because prior
-	// gateway builds reject unknown fields (DisallowUnknownFields) on PATCH
-	// /v1/keys/{id}, no buyer-reachable path can set a non-standard
-	// default_trust_tier before this gateway build starts; any subsequent
-	// PATCH invalidates and rewrites that key's row. Preserving existing rows
-	// avoids a fleet-wide resync burst on upgrade.
+	// Backfill existing mirror rows in place with 'standard'. The coordinator's
+	// internal /internal/prepaid/key-budgets PUT route is called exclusively by
+	// gateway PATCH /v1/keys/{id}, and prior gateway builds reject unknown
+	// fields (DisallowUnknownFields), so no path writes a non-standard
+	// default_trust_tier before this gateway build starts; any subsequent PATCH
+	// invalidates and rewrites that key's row. Preserving existing rows avoids
+	// a fleet-wide resync burst on upgrade.
 	_, err = s.db.ExecContext(ctx, `ALTER TABLE api_key_allowed_models ADD COLUMN default_trust_tier TEXT NOT NULL DEFAULT 'standard' CHECK (default_trust_tier IN ('standard', 'zdr', 'relay-blind', 'tee'))`)
 	return err
 }

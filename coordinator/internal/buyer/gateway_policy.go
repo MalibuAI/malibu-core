@@ -12,11 +12,17 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"regexp"
 	"strings"
 	"time"
 	"unicode/utf8"
 
 	"github.com/augstar/macprovider-coordinator/internal/billing"
+)
+
+var (
+	gatewayPolicyPublicIDPattern     = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,127}$`)
+	gatewayPolicyCanonicalKeyPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._:/-]{0,255}$`)
 )
 
 const (
@@ -46,6 +52,7 @@ type GatewayPolicySnapshot struct {
 	Version         int64
 	SHA256          string
 	LoadedAt        time.Time
+	PublicModelIDs  map[string]string
 }
 
 type gatewayPolicySidecar struct {
@@ -54,17 +61,19 @@ type gatewayPolicySidecar struct {
 }
 
 type gatewayPolicyDocument struct {
-	SchemaVersion string                    `json:"schema_version"`
-	Version       int64                     `json:"version"`
-	GeneratedAt   string                    `json:"generated_at"`
-	ExpiresAt     string                    `json:"expires_at,omitempty"`
-	Limits        *gatewayPolicyLimits      `json:"limits,omitempty"`
-	Quotas        *gatewayPolicyQuotas      `json:"quotas,omitempty"`
-	Capacity      *gatewayPolicyCapacity    `json:"capacity,omitempty"`
-	Retry503      *gatewayPolicyRetry503    `json:"retry_503,omitempty"`
-	Routing       *gatewayPolicyRouting     `json:"routing,omitempty"`
-	Timeouts      *gatewayPolicyTimeouts    `json:"timeouts,omitempty"`
-	Auth          *gatewayPolicyAuthSection `json:"auth,omitempty"`
+	SchemaVersion  string                    `json:"schema_version"`
+	Version        int64                     `json:"version"`
+	GeneratedAt    string                    `json:"generated_at"`
+	ExpiresAt      string                    `json:"expires_at,omitempty"`
+	Limits         *gatewayPolicyLimits      `json:"limits,omitempty"`
+	Quotas         *gatewayPolicyQuotas      `json:"quotas,omitempty"`
+	Capacity       *gatewayPolicyCapacity    `json:"capacity,omitempty"`
+	Retry503       *gatewayPolicyRetry503    `json:"retry_503,omitempty"`
+	Routing        *gatewayPolicyRouting     `json:"routing,omitempty"`
+	Timeouts       *gatewayPolicyTimeouts    `json:"timeouts,omitempty"`
+	Auth           *gatewayPolicyAuthSection `json:"auth,omitempty"`
+	PublicModelIDs map[string]string         `json:"public_model_ids,omitempty"`
+	DemandModelIDs []string                  `json:"demand_model_ids,omitempty"`
 }
 
 type gatewayPolicyModelSharedConcurrency struct {
@@ -276,6 +285,13 @@ func LoadAndVerifyGatewayPolicy(
 		}
 	}
 
+	var pubIDs map[string]string
+	if len(doc.PublicModelIDs) > 0 {
+		pubIDs = make(map[string]string, len(doc.PublicModelIDs))
+		for k, v := range doc.PublicModelIDs {
+			pubIDs[k] = v
+		}
+	}
 	return &GatewayPolicySnapshot{
 		PolicyBase64:    base64.StdEncoding.EncodeToString(raw),
 		KeyID:           sidecar.KeyID,
@@ -283,6 +299,7 @@ func LoadAndVerifyGatewayPolicy(
 		Version:         doc.Version,
 		SHA256:          sumHex,
 		LoadedAt:        now.UTC(),
+		PublicModelIDs:  pubIDs,
 	}, nil
 }
 
@@ -516,7 +533,44 @@ func validateGatewayPolicyDocumentFields(doc *gatewayPolicyDocument) error {
 			seen[id] = struct{}{}
 		}
 	}
+	if len(doc.PublicModelIDs) > maxGatewayPolicyMapEntries {
+		return fmt.Errorf("public_model_ids exceeds %d entries", maxGatewayPolicyMapEntries)
+	}
+	seenCanon := make(map[string]string, len(doc.PublicModelIDs))
+	for pub, canon := range doc.PublicModelIDs {
+		if !gatewayPolicyPublicIDPattern.MatchString(pub) || pub == "default" || isPoolScopedPolicyKey(pub) || strings.HasPrefix(pub, "malibu/") {
+			return fmt.Errorf("public_model_ids: invalid public model id %q", pub)
+		}
+		if !gatewayPolicyCanonicalKeyPattern.MatchString(canon) || canon == "default" || isPoolScopedPolicyKey(canon) {
+			return fmt.Errorf("public_model_ids[%q]: invalid canonical key %q", pub, canon)
+		}
+		if billing.PublicModelIDFor(pub) != "" || billing.NormalizeModelKey(pub) != pub || billing.PublicModelIDFor(canon) != "" {
+			return fmt.Errorf("public_model_ids[%q]: cannot override existing compiled/signed native key", pub)
+		}
+		if prevPub, dup := seenCanon[canon]; dup {
+			return fmt.Errorf("public_model_ids: canonical key %q mapped by both %q and %q", canon, prevPub, pub)
+		}
+		seenCanon[canon] = pub
+	}
+	if len(doc.DemandModelIDs) > maxGatewayPolicyMapEntries {
+		return fmt.Errorf("demand_model_ids exceeds %d entries", maxGatewayPolicyMapEntries)
+	}
+	seenDemand := make(map[string]struct{}, len(doc.DemandModelIDs))
+	for idx, id := range doc.DemandModelIDs {
+		if !gatewayPolicyCanonicalKeyPattern.MatchString(id) || id == "default" || isPoolScopedPolicyKey(id) {
+			return fmt.Errorf("demand_model_ids[%d]: invalid model id %q", idx, id)
+		}
+		if _, dup := seenDemand[id]; dup {
+			return fmt.Errorf("demand_model_ids duplicates %q", id)
+		}
+		seenDemand[id] = struct{}{}
+	}
 	return nil
+}
+
+func isPoolScopedPolicyKey(model string) bool {
+	lower := strings.ToLower(strings.TrimSpace(model))
+	return lower == "pool" || strings.HasPrefix(lower, "pool/") || strings.Contains(lower, "/pool/") || strings.HasSuffix(lower, "/pool")
 }
 
 // WithGatewayPolicy initializes the server with a pre-verified signed gateway
@@ -543,6 +597,15 @@ func (s *Server) CurrentGatewayPolicy() *GatewayPolicySnapshot {
 		return nil
 	}
 	return s.gatewayPolicy.Load()
+}
+
+func (s *Server) gatewayPolicyPublicModelAlias(model string) string {
+	snap := s.CurrentGatewayPolicy()
+	if snap == nil || len(snap.PublicModelIDs) == 0 {
+		return ""
+	}
+	trimmed := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(model)), "malibu/")
+	return snap.PublicModelIDs[trimmed]
 }
 
 func decodeStrictPolicyJSON(raw []byte, dst any) error {
@@ -618,7 +681,7 @@ func scanStrictPolicyJSONValue(dec *json.Decoder, allowMixedCaseKeys bool) error
 				return fmt.Errorf("JSON field %q must be canonical lowercase ASCII", key)
 			}
 			seen[key] = struct{}{}
-			childMixed := !allowMixedCaseKeys && (key == "model_max_output_tokens" || key == "model_shared_concurrency")
+			childMixed := !allowMixedCaseKeys && (key == "model_max_output_tokens" || key == "model_shared_concurrency" || key == "public_model_ids")
 			if err := scanStrictPolicyJSONValue(dec, childMixed); err != nil {
 				return err
 			}

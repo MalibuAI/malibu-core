@@ -110,6 +110,7 @@ type routerBackendManager struct {
 	dynamicNonStreamHeader time.Duration
 	dynamicNonStreamClient *http.Client
 	billingClient          *http.Client
+	policyFn               func() *RuntimePolicy
 	globalSem              chan struct{}
 	acctMu                 sync.Mutex
 	acctInFlight           map[string]int
@@ -377,6 +378,13 @@ func (s *Server) isRoutedHoldInFlight(holdID string) bool {
 	return ok
 }
 
+func (m *routerBackendManager) currentPolicy() *RuntimePolicy {
+	if m != nil && m.policyFn != nil {
+		return m.policyFn()
+	}
+	return nil
+}
+
 func (m *routerBackendManager) matchModel(model string) (config.RouterBackendModelConfig, bool) {
 	st := m.currentState()
 	if st == nil {
@@ -385,7 +393,7 @@ func (m *routerBackendManager) matchModel(model string) (config.RouterBackendMod
 	if entry, ok := st.byKey[strings.ToLower(strings.TrimSpace(model))]; ok {
 		return entry, true
 	}
-	if entry, ok := st.byKey[config.NormalizeModelKey(model)]; ok {
+	if entry, ok := st.byKey[m.currentPolicy().NormalizeModelKey(model)]; ok {
 		return entry, true
 	}
 	return config.RouterBackendModelConfig{}, false

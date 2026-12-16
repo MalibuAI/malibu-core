@@ -386,9 +386,10 @@ func (s *Server) recordPublicModelStats(state *demandTelemetryState, timing *gat
 	if config.IsPoolModelID(requestedModel) || config.IsPoolModelID(routedModel) {
 		return
 	}
-	pubID := config.PublicModelIDFor(routedModel)
+	pol := s.policy()
+	pubID := pol.PublicModelIDFor(routedModel)
 	if pubID == "" {
-		pubID = config.PublicModelIDFor(requestedModel)
+		pubID = pol.PublicModelIDFor(requestedModel)
 	}
 	if pubID == "" {
 		return

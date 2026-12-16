@@ -79,8 +79,8 @@ func TestGatewayPolicySIGHUPReload(t *testing.T) {
 	reloadStartupOnlyBaseline.Store(&baseline)
 	t.Cleanup(func() { reloadStartupOnlyBaseline.Store(nil) })
 
-	// 1. Valid version 2 swaps onto buyerServer cleanly on SIGHUP.
-	v2Raw := []byte(fmt.Sprintf(`{"schema_version":"macprovider.gateway-policy.v1","version":2,"generated_at":%q,"limits":{"max_tokens_per_request":24576}}`, nowRFC))
+	// 1. Valid version 2 swaps onto buyerServer cleanly on SIGHUP (including dynamic model IDs).
+	v2Raw := []byte(fmt.Sprintf(`{"schema_version":"macprovider.gateway-policy.v1","version":2,"generated_at":%q,"limits":{"max_tokens_per_request":24576},"public_model_ids":{"nova-frontier-1":"vendor/nova-frontier-1-preview"},"demand_model_ids":["vendor/nova-frontier-1-preview"]}`, nowRFC))
 	writeSignedPolicyFixture(t, dir, v2Raw, keyID, priv)
 	var logs bytes.Buffer
 	reloadCoordinatorConfig(writeReloadConfig(t, h.startup), "", h.startup.Tier2, zerolog.New(&logs), h.ws, h.buyer, nil, nil, nil, h.store)

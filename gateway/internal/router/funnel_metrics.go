@@ -9,8 +9,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-
-	"github.com/augstar/macprovider-gateway/internal/config"
 )
 
 const maxFunnelMetricsEntries = 1024
@@ -73,22 +71,24 @@ func normalizeFunnelCode(code string) string {
 }
 
 func normalizeFunnelModelCategory(rawModel string) string {
-	sanitized := sanitizeDemandModelID(rawModel)
+	return normalizeFunnelModelCategoryWithPolicy(rawModel, nil)
+}
+
+func normalizeFunnelModelCategoryWithPolicy(rawModel string, pol *RuntimePolicy) string {
+	sanitized := sanitizeDemandModelIDWithPolicy(rawModel, pol)
 	if sanitized == "" {
 		return "none"
 	}
 	if sanitized == demandUnknownModelID || sanitized == demandInvalidModelID {
 		return sanitized
 	}
-	// knownDemandModelID delegates to config.KnownDemandModelID, a compile-time
-	// closed catalog allowlist. Unlisted strings collapse to unknown_model_id.
-	if !knownDemandModelID(sanitized) {
+	if !knownDemandModelIDWithPolicy(sanitized, pol) {
 		return demandUnknownModelID
 	}
-	if pub := config.PublicModelIDFor(sanitized); pub != "" {
+	if pub := pol.PublicModelIDFor(sanitized); pub != "" {
 		return pub
 	}
-	if norm := config.NormalizeModelKey(sanitized); norm != "" {
+	if norm := pol.NormalizeModelKey(sanitized); norm != "" {
 		return norm
 	}
 	return demandUnknownModelID

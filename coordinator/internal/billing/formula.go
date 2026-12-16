@@ -43,10 +43,23 @@ func RateFor(rateCard map[string]RateCardEntry, model string) RateCardEntry {
 		if entry, ok := rateCard[model]; ok {
 			return entry
 		}
+		lowerTrimmed := strings.ToLower(strings.TrimSpace(model))
+		if lowerTrimmed != "" && lowerTrimmed != "default" && lowerTrimmed != model {
+			if entry, ok := rateCard[lowerTrimmed]; ok {
+				slog.Info("rate_card_normalized", "event", "rate_card_normalized", "requested", model, "normalized", lowerTrimmed, "matched", lowerTrimmed)
+				return entry
+			}
+		}
 		normalized := NormalizeModelKey(model)
 		if normalized != model {
 			if entry, ok := rateCard[normalized]; ok {
 				slog.Info("rate_card_normalized", "event", "rate_card_normalized", "requested", model, "normalized", normalized, "matched", normalized)
+				return entry
+			}
+		}
+		if pub := PublicModelIDFor(model); pub != "" && pub != "default" {
+			if entry, ok := rateCard[pub]; ok {
+				slog.Info("rate_card_normalized", "event", "rate_card_normalized", "requested", model, "normalized", pub, "matched", pub)
 				return entry
 			}
 		}

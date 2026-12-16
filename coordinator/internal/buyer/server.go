@@ -915,9 +915,6 @@ func WithBilling(store *billing.Store, cfg config.RewardsConfig) Option {
 		defer s.billingMu.Unlock()
 		s.billing = store
 		s.billingCfg = cfg
-		if store != nil {
-			s.routedRateCard = store.RoutedRateCard().Clone()
-		}
 		if store != nil && s.buyerOwnership == nil {
 			s.buyerOwnership = store.BuyerOwnedProviders
 		}

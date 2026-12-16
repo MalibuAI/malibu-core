@@ -88,12 +88,26 @@ func TestRateCardProjectsRoutedRowsAndInvalidatesCache(t *testing.T) {
 		WithAutotuneFeeds(feeds),
 	)
 
-	// Full /v1/rate-card merges routed rows alongside signed native rows.
-	req := httptest.NewRequest(http.MethodGet, "/v1/rate-card", nil)
+	// /v1/rate-card without include_routed preserves exact signed feed bytes matching /v1/rate-card.sig.
+	reqSigned := httptest.NewRequest(http.MethodGet, "/v1/rate-card", nil)
+	rrSigned := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rrSigned, reqSigned)
+	if rrSigned.Code != http.StatusOK || string(rrSigned.Body.Bytes()) != string(feeds.RateCardJSON) {
+		t.Fatalf("GET /v1/rate-card did not preserve exact signed bytes: code=%d", rrSigned.Code)
+	}
+	reqSig := httptest.NewRequest(http.MethodGet, "/v1/rate-card.sig", nil)
+	rrSig := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rrSig, reqSig)
+	if rrSig.Code != http.StatusOK || string(rrSig.Body.Bytes()) != string(feeds.RateCardSig) {
+		t.Fatalf("GET /v1/rate-card.sig mismatch: code=%d", rrSig.Code)
+	}
+
+	// /v1/rate-card?include_routed=true merges routed rows alongside signed native rows.
+	req := httptest.NewRequest(http.MethodGet, "/v1/rate-card?include_routed=true", nil)
 	rr := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rr, req)
 	if rr.Code != http.StatusOK {
-		t.Fatalf("GET /v1/rate-card status=%d body=%s", rr.Code, rr.Body.String())
+		t.Fatalf("GET /v1/rate-card?include_routed=true status=%d body=%s", rr.Code, rr.Body.String())
 	}
 	var cardV1 recommendationRateCardResponse
 	if err := json.Unmarshal(rr.Body.Bytes(), &cardV1); err != nil {

@@ -107,6 +107,11 @@ func TestRoutedRateCardSnapshotSettlementRoundtrip(t *testing.T) {
 	if resolved.PromptCreditsPerMtok != 120000 || resolved.EffectivePromptCacheHitCreditsPerMtok() != 30000 || resolved.CompletionCreditsPerMtok != 600000 {
 		t.Fatalf("snapshot resolved = %+v, want routed rates", resolved)
 	}
+	for _, variant := range []string{"Grok-4.7", "x-ai/grok-4.7"} {
+		if got := RateFor(snapRewards.RateCard, variant); got != resolved {
+			t.Fatalf("snapshot RateFor(%q) = %+v, want %+v", variant, got, resolved)
+		}
+	}
 	p, c := int64(1_000_000), int64(500_000)
 	cached := int64(500_000)
 	billed := ComputeCreditsWithCache(&p, &cached, &c, nil, UsageProviderReported, FaultNone, resolved, mul, share)

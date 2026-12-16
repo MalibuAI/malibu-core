@@ -193,7 +193,9 @@ func (s *Server) handleRateCard(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if served.feeds.rateCardEnabled() {
-		if len(served.routed) == 0 {
+		includeRouted := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("include_routed")), "true") ||
+			strings.TrimSpace(r.URL.Query().Get("include_routed")) == "1"
+		if !includeRouted || len(served.routed) == 0 {
 			s.serveAutotuneFeedBytes(w, r, served.feeds.RateCardJSON, true)
 			return
 		}
@@ -203,8 +205,6 @@ func (s *Server) handleRateCard(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		// Native signed feed bytes are only served verbatim when no routed rows
-		// are merged; /v1/rate-card.sig always covers the signed native feed.
 		w.Header().Set("X-Malibu-Rate-Card-Merged", "routed")
 		if r.Method == http.MethodHead {
 			w.WriteHeader(http.StatusOK)

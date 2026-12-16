@@ -492,16 +492,33 @@ func TestSIGHUPReloadsRoutedRateCardWithoutTouchingSignedFeed(t *testing.T) {
 			PromptRatePerMtok int64 `json:"prompt_rate_per_mtok"`
 		} `json:"rows"`
 	}
-	if err := json.Unmarshal([]byte(h.servedRateCard(t)), &card); err != nil {
+	reqMerged := httptest.NewRequest(http.MethodGet, "/v1/rate-card?include_routed=true", nil)
+	rrMerged := httptest.NewRecorder()
+	h.buyer.Handler().ServeHTTP(rrMerged, reqMerged)
+	if rrMerged.Code != http.StatusOK {
+		t.Fatalf("merged rate card status=%d", rrMerged.Code)
+	}
+	if err := json.Unmarshal(rrMerged.Body.Bytes(), &card); err != nil {
 		t.Fatal(err)
 	}
 	if card.Rows["grok-4.7"].PromptRatePerMtok != 120000 || card.Rows["qwen3-8b"].PromptRatePerMtok != 500 {
-		t.Fatalf("unexpected /v1/rate-card rows after SIGHUP: %+v", card.Rows)
+		t.Fatalf("unexpected /v1/rate-card?include_routed=true rows after SIGHUP: %+v", card.Rows)
 	}
 
-	// 2. SIGHUP that collides with a native autotune-candidates.json model is rejected.
+	// 2. SIGHUP that collides with a native autotune-candidates.json model is rejected,
+	// even when AutotuneCandidatesPath is empty and feeds come from buyerServer.CurrentAutotuneFeeds().
 	beforeCollision := h.state(t)
 	cfgBad := cfg
+	cfgBad.AutotuneFeeds.AutotuneCandidatesPath = ""
+	cfgBad.AutotuneFeeds.AutotuneCandidatesSigPath = ""
+	cfgBad.AutotuneFeeds.RateCardPath = ""
+	cfgBad.AutotuneFeeds.RateCardSigPath = ""
+	cfgBad.AutotuneFeeds.DemandRankPath = ""
+	cfgBad.AutotuneFeeds.DemandRankSigPath = ""
+	cfgBad.AutotuneFeeds.CatalogArtifactsPath = ""
+	cfgBad.AutotuneFeeds.CatalogArtifactsSigPath = ""
+	cfgBad.AutotuneFeeds.ContinuousBatchingPolicyPath = ""
+	cfgBad.AutotuneFeeds.ContinuousBatchingPolicySigPath = ""
 	cfgBad.Billing.RoutedRateCard = config.RoutedRateCard{
 		"qwen3-8b": coordinatorParityEntry(999, 999, 1998),
 	}

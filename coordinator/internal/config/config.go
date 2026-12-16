@@ -2093,6 +2093,9 @@ type BillingConfig struct {
 	// every video-input request is refused as unpriced. SIGHUP-reloadable; a
 	// hold freezes the price it admitted at.
 	VideoInputRateCard VideoInputRateCard `yaml:"video_input_rate_card"`
+	// RoutedRateCard prices routed-only API models per million tokens,
+	// decoupled from the signed Apple MLX rate-card feed. SIGHUP-reloadable.
+	RoutedRateCard RoutedRateCard `yaml:"routed_rate_card"`
 }
 
 // LedgerRollupConfig bounds the hot ledger: once a request's evidence is
@@ -3853,6 +3856,9 @@ func (c Config) Validate() error {
 		return err
 	}
 	if err := c.Billing.VideoInputRateCard.Validate(); err != nil {
+		return err
+	}
+	if err := c.Billing.RoutedRateCard.Validate(); err != nil {
 		return err
 	}
 	for model, entry := range c.Rewards.RateCard {

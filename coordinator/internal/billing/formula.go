@@ -63,6 +63,63 @@ func RateFor(rateCard map[string]RateCardEntry, model string) RateCardEntry {
 	return RateCardEntry{}
 }
 
+// RateForWithRouted resolves model against rewards.rate_card (excluding
+// "default"), then billing.routed_rate_card, and finally rewards.rate_card["default"].
+// Native models in rewards.rate_card always take precedence over routed_rate_card.
+func RateForWithRouted(rateCard map[string]RateCardEntry, routed map[string]RateCardEntry, model string) RateCardEntry {
+	if len(routed) == 0 {
+		return RateFor(rateCard, model)
+	}
+	normalized := NormalizeModelKey(model)
+	if rateCard != nil && model != "default" {
+		if entry, ok := rateCard[model]; ok {
+			return entry
+		}
+		if normalized != model && normalized != "default" {
+			if entry, ok := rateCard[normalized]; ok {
+				slog.Info("rate_card_normalized", "event", "rate_card_normalized", "requested", model, "normalized", normalized, "matched", normalized)
+				return entry
+			}
+		}
+	}
+	if model != "default" {
+		if entry, ok := routed[model]; ok {
+			return entry
+		}
+		lowerTrimmed := strings.ToLower(strings.TrimSpace(model))
+		if lowerTrimmed != "" && lowerTrimmed != "default" && lowerTrimmed != model {
+			if entry, ok := routed[lowerTrimmed]; ok {
+				slog.Info("rate_card_normalized", "event", "rate_card_normalized", "requested", model, "normalized", lowerTrimmed, "matched", lowerTrimmed)
+				return entry
+			}
+		}
+		if normalized != model && normalized != "default" {
+			if entry, ok := routed[normalized]; ok {
+				slog.Info("rate_card_normalized", "event", "rate_card_normalized", "requested", model, "normalized", normalized, "matched", normalized)
+				return entry
+			}
+		}
+		if pub := PublicModelIDFor(model); pub != "" && pub != "default" {
+			if entry, ok := routed[pub]; ok {
+				slog.Info("rate_card_normalized", "event", "rate_card_normalized", "requested", model, "normalized", pub, "matched", pub)
+				return entry
+			}
+		}
+	}
+	if rateCard != nil {
+		if entry, ok := rateCard["default"]; ok {
+			if normalized != model {
+				slog.Info("rate_card_normalized", "event", "rate_card_normalized", "requested", model, "normalized", normalized, "matched", "default")
+			}
+			return entry
+		}
+	}
+	if normalized != model {
+		slog.Info("rate_card_normalized", "event", "rate_card_normalized", "requested", model, "normalized", normalized, "matched", "")
+	}
+	return RateCardEntry{}
+}
+
 var catalogKeyToPublicID = func() map[string]string {
 	m := make(map[string]string, len(publicModelIDs))
 	for pub, canon := range publicModelIDs {

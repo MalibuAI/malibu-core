@@ -460,3 +460,47 @@ func TestLoadSingleYAMLDocumentRejectsMultiDocument(t *testing.T) {
 		t.Fatal("multi-document YAML accepted")
 	}
 }
+
+func TestSIGHUPReloadsRoutedRateCardWithoutTouchingSignedFeed(t *testing.T) {
+	rewards := pricingRewards(500, 1000)
+	h := newPricingReloadHarness(t, rewards)
+	before := h.state(t)
+
+	// 1. SIGHUP adds a routed-only model without changing signed rate-card.json.
+	cfg := h.startup
+	cfg.Rewards = rewards
+	cfg.Billing.RoutedRateCard = config.RoutedRateCard{
+		"grok-4.7": coordinatorParityEntry(120000, 30000, 600000),
+	}
+	var logs bytes.Buffer
+	reloadCoordinatorConfig(writeReloadConfig(t, cfg), "", h.startup.Tier2, zerolog.New(&logs), h.ws, h.buyer, nil, nil, nil, h.store)
+
+	if got := h.store.RoutedRateCard()["grok-4.7"].PromptCreditsPerMtok; got != 120000 {
+		t.Fatalf("store routed rate = %d, want 120000 (logs=%s)", got, logs.String())
+	}
+	var card struct {
+		Rows map[string]struct {
+			PromptRatePerMtok int64 `json:"prompt_rate_per_mtok"`
+		} `json:"rows"`
+	}
+	if err := json.Unmarshal([]byte(h.servedRateCard(t)), &card); err != nil {
+		t.Fatal(err)
+	}
+	if card.Rows["grok-4.7"].PromptRatePerMtok != 120000 || card.Rows["qwen3-8b"].PromptRatePerMtok != 500 {
+		t.Fatalf("unexpected /v1/rate-card rows after SIGHUP: %+v", card.Rows)
+	}
+
+	// 2. SIGHUP that collides with a native autotune-candidates.json model is rejected.
+	beforeCollision := h.state(t)
+	cfgBad := cfg
+	cfgBad.Billing.RoutedRateCard = config.RoutedRateCard{
+		"qwen3-8b": coordinatorParityEntry(999, 999, 1998),
+	}
+	logs.Reset()
+	reloadCoordinatorConfig(writeReloadConfig(t, cfgBad), "", h.startup.Tier2, zerolog.New(&logs), h.ws, h.buyer, nil, nil, nil, h.store)
+	if !strings.Contains(logs.String(), "autotune runtime economics reload rejected") {
+		t.Fatalf("expected collision rejection log, got: %s", logs.String())
+	}
+	h.assertUnchanged(t, beforeCollision, h.snapshotRows(t, "ledger_config_snapshots"), "native collision reload")
+	_ = before
+}

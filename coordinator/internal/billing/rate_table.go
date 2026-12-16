@@ -6,7 +6,48 @@ import (
 	"encoding/json"
 	"errors"
 	"math/big"
+
+	"github.com/augstar/macprovider-coordinator/internal/config"
 )
+
+// SetRoutedRateCard installs the validated billing.routed_rate_card (boot
+// and SIGHUP). Atomic pointer swap ensures in-flight readers never see torn reads.
+func (s *Store) SetRoutedRateCard(card config.RoutedRateCard) {
+	cp := card.Clone()
+	if cp == nil {
+		cp = config.RoutedRateCard{}
+	}
+	s.routedRateCard.Store(&cp)
+}
+
+// RoutedRateCard returns the routed token price table in force (empty if unset).
+func (s *Store) RoutedRateCard() config.RoutedRateCard {
+	if p := s.routedRateCard.Load(); p != nil {
+		return *p
+	}
+	return nil
+}
+
+// EffectiveRewardsConfig returns a RewardsConfig whose RateCard merges
+// rewards.RateCard with routed (without overwriting any rewards.RateCard key
+// or mutating either input map).
+func EffectiveRewardsConfig(rewards RewardsConfig, routed config.RoutedRateCard) RewardsConfig {
+	if len(routed) == 0 {
+		return rewards
+	}
+	merged := make(map[string]RateCardEntry, len(rewards.RateCard)+len(routed))
+	for k, v := range routed {
+		if k == "default" {
+			continue
+		}
+		merged[k] = v
+	}
+	for k, v := range rewards.RateCard {
+		merged[k] = v
+	}
+	rewards.RateCard = merged
+	return rewards
+}
 
 // rateTableJSON is the exact rate_card_json a ledger_config_snapshots row
 // stores for cfg. InsertConfigSnapshot, ReloadBillingConfigV05 and

@@ -193,11 +193,25 @@ func (s *Server) handleRateCard(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if served.feeds.rateCardEnabled() {
-		s.serveAutotuneFeedBytes(w, r, served.feeds.RateCardJSON, true)
+		if len(served.routed) == 0 {
+			s.serveAutotuneFeedBytes(w, r, served.feeds.RateCardJSON, true)
+			return
+		}
+		index, ok := s.recommendationRateCardIndex(served)
+		if !ok {
+			writeRateCardModelError(w, r.Method, http.StatusServiceUnavailable, "autotune_feed_not_found", "Signed rate card invalid")
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodHead {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(index.card)
 		return
 	}
 
-	rewards, usdPerMillionCredits := served.rewards, served.usdPerM
+	rewards, usdPerMillionCredits := billing.EffectiveRewardsConfig(served.rewards, served.routed), served.usdPerM
 	rows := buildRecommendationRateCardRows(rewards)
 	version := recommendationRateCardVersion(rows, billing.ParseShareBps(rewards.ProviderShare), billing.ParseMultiplierPPM(rewards.GlobalMultiplier), usdPerMillionCredits)
 
@@ -215,9 +229,61 @@ func (s *Server) handleRateCard(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) recommendationRateCardIndex(served rateCardServeState) (*rateCardLookupCache, bool) {
+func rateCardIndexHash(served rateCardServeState) [32]byte {
+	h := sha256.New()
 	if served.feeds.rateCardEnabled() {
-		sum := sha256.Sum256(served.feeds.RateCardJSON)
+		h.Write([]byte("signed:"))
+		h.Write(served.feeds.RateCardJSON)
+	} else {
+		h.Write([]byte("unsigned:"))
+		if b, err := json.Marshal(served.rewards.RateCard); err == nil {
+			h.Write(b)
+		}
+	}
+	h.Write([]byte("|routed:"))
+	h.Write([]byte(served.routed.Digest()))
+	h.Write([]byte("|share:"))
+	h.Write([]byte(strconv.FormatInt(billing.ParseShareBps(served.rewards.ProviderShare), 10)))
+	h.Write([]byte("|mul:"))
+	h.Write([]byte(strconv.FormatInt(billing.ParseMultiplierPPM(served.rewards.GlobalMultiplier), 10)))
+	h.Write([]byte("|usd:"))
+	h.Write([]byte(strconv.FormatFloat(served.usdPerM, 'f', -1, 64)))
+	var sum [32]byte
+	copy(sum[:], h.Sum(nil))
+	return sum
+}
+
+func mergeRoutedRowsIntoCard(card *recommendationRateCardResponse, rewards config.RewardsConfig, routed config.RoutedRateCard) {
+	if card == nil || len(routed) == 0 {
+		return
+	}
+	if card.Rows == nil {
+		card.Rows = make(map[string]recommendationRateCardRow, len(routed))
+	}
+	providerShareBPS := billing.ParseShareBps(rewards.ProviderShare)
+	globalMultiplierPPM := billing.ParseMultiplierPPM(rewards.GlobalMultiplier)
+	keys := make([]string, 0, len(routed))
+	for k := range routed {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		if key == "" || key == "default" {
+			continue
+		}
+		if _, exists := card.Rows[key]; exists {
+			continue
+		}
+		card.Rows[key] = recommendationRateCardRowFromEntry(routed[key], providerShareBPS, globalMultiplierPPM)
+	}
+	if v := recommendationRateCardVersion(card.Rows, providerShareBPS, globalMultiplierPPM, card.USDPerMillionCredits); v != "" {
+		card.Version = v
+	}
+}
+
+func (s *Server) recommendationRateCardIndex(served rateCardServeState) (*rateCardLookupCache, bool) {
+	sum := rateCardIndexHash(served)
+	if served.feeds.rateCardEnabled() {
 		s.rateCardIndexMu.Lock()
 		cached := s.rateCardIndex
 		s.rateCardIndexMu.Unlock()
@@ -228,13 +294,14 @@ func (s *Server) recommendationRateCardIndex(served rateCardServeState) (*rateCa
 		if err := json.Unmarshal(served.feeds.RateCardJSON, &card); err != nil {
 			return nil, false
 		}
+		mergeRoutedRowsIntoCard(&card, served.rewards, served.routed)
 		built := buildRateCardLookupCache(sum, card)
 		s.rateCardIndexMu.Lock()
 		s.rateCardIndex = built
 		s.rateCardIndexMu.Unlock()
 		return built, true
 	}
-	rewards, usdPerMillionCredits := served.rewards, served.usdPerM
+	rewards, usdPerMillionCredits := billing.EffectiveRewardsConfig(served.rewards, served.routed), served.usdPerM
 	rows := buildRecommendationRateCardRows(rewards)
 	version := recommendationRateCardVersion(rows, billing.ParseShareBps(rewards.ProviderShare), billing.ParseMultiplierPPM(rewards.GlobalMultiplier), usdPerMillionCredits)
 	card := recommendationRateCardResponse{
@@ -244,7 +311,7 @@ func (s *Server) recommendationRateCardIndex(served rateCardServeState) (*rateCa
 		USDPerMillionCredits: usdPerMillionCredits,
 		Rows:                 rows,
 	}
-	return buildRateCardLookupCache([32]byte{}, card), true
+	return buildRateCardLookupCache(sum, card), true
 }
 
 func (s *Server) handleRateCardSig(w http.ResponseWriter, r *http.Request) {

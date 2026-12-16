@@ -1,0 +1,146 @@
+package buyer
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/augstar/macprovider-coordinator/internal/config"
+	"github.com/augstar/macprovider-coordinator/internal/pool"
+	"github.com/rs/zerolog"
+)
+
+func TestValidateRoutedRateCardAgainstFeeds(t *testing.T) {
+	candidates := candidateCatalogFeed{
+		Version:       "rel-1",
+		PolicyVersion: "autotune-policy-v1",
+		GeneratedAt:   "2026-07-10T00:00:00Z",
+		Source:        "test",
+		Rows: map[string]candidateRow{
+			"qwen3-8b": {
+				ModelID:       "mlx-community/Qwen3-8B-4bit",
+				RuntimeStatus: "recommendable",
+			},
+			"google-gemma-4-26b-a4b-it": {
+				ModelID:       "mlx-community/gemma-4-26b-a4b-it-4bit",
+				RuntimeStatus: "recommendable",
+			},
+		},
+	}
+	candJSON, err := json.Marshal(candidates)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rewards := runtimeParityRewards(map[string]config.RateCardEntry{
+		"default":                   runtimeParityEntry(100, 100, 200),
+		"qwen3-8b":                  runtimeParityEntry(500, 500, 1000),
+		"google-gemma-4-26b-a4b-it": runtimeParityEntry(700, 700, 1400),
+	})
+	feeds := runtimeParityFeeds(t, rewards, 1.0)
+	feeds.AutotuneCandidatesJSON = candJSON
+	feeds.AutotuneCandidatesSig = []byte("sig")
+
+	// Valid routed-only models succeed.
+	good := config.RoutedRateCard{
+		"grok-4.7":                runtimeParityEntry(120000, 30000, 600000),
+		"deepseek-v4.1-flash-1214": runtimeParityEntry(50000, 10000, 200000),
+	}
+	if err := ValidateRoutedRateCardAgainstFeeds(feeds, good); err != nil {
+		t.Fatalf("valid routed rate card failed: %v", err)
+	}
+
+	// Collisions with native candidate keys, ModelIDs, or exact aliases fail closed.
+	for _, key := range []string{
+		"qwen3-8b",
+		"mlx-community/qwen3-8b-4bit",
+		"gemma-4-26b-a4b-it",
+		"google-gemma-4-26b-a4b-it",
+	} {
+		colliding := config.RoutedRateCard{
+			key: runtimeParityEntry(1000, 500, 2000),
+		}
+		if err := ValidateRoutedRateCardAgainstFeeds(feeds, colliding); err == nil || !strings.Contains(err.Error(), "collides with native") {
+			t.Fatalf("key %q: expected native collision error, got %v", key, err)
+		}
+	}
+}
+
+func TestRateCardProjectsRoutedRowsAndInvalidatesCache(t *testing.T) {
+	rewards := runtimeParityRewards(map[string]config.RateCardEntry{
+		"default":  runtimeParityEntry(100, 100, 200),
+		"qwen3-8b": runtimeParityEntry(500, 500, 1000),
+	})
+	feeds := runtimeParityFeeds(t, rewards, 1.0)
+	routedV1 := config.RoutedRateCard{
+		"grok-4.7": runtimeParityEntry(120000, 30000, 600000),
+	}
+
+	srv := NewServer(
+		pool.NewRegistry(nil),
+		zerolog.Nop(),
+		time.Unix(1700000000, 0),
+		WithBilling(nil, rewards),
+		WithRoutedRateCard(routedV1),
+		WithRateCardUSDPerMillionCredits(1.0),
+		WithAutotuneFeeds(feeds),
+	)
+
+	// Full /v1/rate-card merges routed rows alongside signed native rows.
+	req := httptest.NewRequest(http.MethodGet, "/v1/rate-card", nil)
+	rr := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("GET /v1/rate-card status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	var cardV1 recommendationRateCardResponse
+	if err := json.Unmarshal(rr.Body.Bytes(), &cardV1); err != nil {
+		t.Fatal(err)
+	}
+	if cardV1.Rows["qwen3-8b"].PromptRatePerMtok != 500 || cardV1.Rows["grok-4.7"].PromptRatePerMtok != 120000 {
+		t.Fatalf("unexpected merged rows: %+v", cardV1.Rows)
+	}
+
+	// ?model=grok-4.7 resolves from merged index, and economicsSnapshotForModel resolves it.
+	reqModel := httptest.NewRequest(http.MethodGet, "/v1/rate-card?model=grok-4.7", nil)
+	rrModel := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rrModel, reqModel)
+	if rrModel.Code != http.StatusOK {
+		t.Fatalf("GET /v1/rate-card?model=grok-4.7 status=%d", rrModel.Code)
+	}
+	var modelResp recommendationRateCardModelResponse
+	if err := json.Unmarshal(rrModel.Body.Bytes(), &modelResp); err != nil {
+		t.Fatal(err)
+	}
+	if modelResp.Row.PromptRatePerMtok != 120000 {
+		t.Fatalf("model query prompt rate = %d, want 120000", modelResp.Row.PromptRatePerMtok)
+	}
+	if snap := srv.economicsSnapshotForModel("grok-4.7"); snap.rateEntry.PromptCreditsPerMtok != 120000 {
+		t.Fatalf("economicsSnapshotForModel = %+v, want 120000", snap.rateEntry)
+	}
+
+	// SIGHUP-style PublishEconomicsWithRouted invalidates cache & updates prices.
+	routedV2 := config.RoutedRateCard{
+		"grok-4.7": runtimeParityEntry(150000, 37500, 750000),
+	}
+	srv.PublishEconomicsWithRouted(rewards, routedV2, 2, 1.0, nil)
+
+	reqModel2 := httptest.NewRequest(http.MethodGet, "/v1/rate-card?model=grok-4.7", nil)
+	rrModel2 := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rrModel2, reqModel2)
+	if rrModel2.Code != http.StatusOK {
+		t.Fatalf("GET /v1/rate-card?model=grok-4.7 v2 status=%d", rrModel2.Code)
+	}
+	var modelResp2 recommendationRateCardModelResponse
+	if err := json.Unmarshal(rrModel2.Body.Bytes(), &modelResp2); err != nil {
+		t.Fatal(err)
+	}
+	if modelResp2.Row.PromptRatePerMtok != 150000 || modelResp2.Version == modelResp.Version {
+		t.Fatalf("cache did not invalidate on reload: v1=%s v2=%s row=%+v", modelResp.Version, modelResp2.Version, modelResp2.Row)
+	}
+	if snap := srv.economicsSnapshotForModel("grok-4.7"); snap.rateEntry.PromptCreditsPerMtok != 150000 {
+		t.Fatalf("economicsSnapshotForModel v2 = %+v, want 150000", snap.rateEntry)
+	}
+}

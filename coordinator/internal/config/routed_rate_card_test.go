@@ -1,0 +1,61 @@
+package config
+
+import (
+	"strings"
+	"testing"
+)
+
+func TestRoutedRateCardValidateAndDigest(t *testing.T) {
+	good := RoutedRateCard{
+		"grok-4.7": {
+			PromptCreditsPerMtok:         120000,
+			PromptCacheHitCreditsPerMtok: 30000,
+			CompletionCreditsPerMtok:     600000,
+			promptCacheHitRateSet:        true,
+		},
+		"deepseek-v4.1-flash-1214": {
+			PromptCreditsPerMtok:     50000,
+			CompletionCreditsPerMtok: 200000,
+		},
+	}
+	if err := good.Validate(); err != nil {
+		t.Fatalf("valid routed rate card rejected: %v", err)
+	}
+	if d := good.Digest(); len(d) != 64 || d != good.Digest() || d == (RoutedRateCard{}).Digest() {
+		t.Fatalf("unexpected digest %q", d)
+	}
+	if cp := good.Clone(); len(cp) != len(good) || cp["grok-4.7"] != good["grok-4.7"] {
+		t.Fatalf("clone mismatch: %+v", cp)
+	}
+
+	bad := map[string]RoutedRateCard{
+		"empty key":           {"": {PromptCreditsPerMtok: 10, CompletionCreditsPerMtok: 20}},
+		"default key":         {"default": {PromptCreditsPerMtok: 10, CompletionCreditsPerMtok: 20}},
+		"uppercase key":       {"Grok-4.7": {PromptCreditsPerMtok: 10, CompletionCreditsPerMtok: 20}},
+		"padded key":          {" grok-4.7": {PromptCreditsPerMtok: 10, CompletionCreditsPerMtok: 20}},
+		"overlong key":        {strings.Repeat("a", 257): {PromptCreditsPerMtok: 10, CompletionCreditsPerMtok: 20}},
+		"negative prompt":     {"grok-4.7": {PromptCreditsPerMtok: -1, CompletionCreditsPerMtok: 20}},
+		"negative completion": {"grok-4.7": {PromptCreditsPerMtok: 10, CompletionCreditsPerMtok: -1}},
+		"negative cache": {
+			"grok-4.7": {
+				PromptCreditsPerMtok:         10,
+				PromptCacheHitCreditsPerMtok: -1,
+				CompletionCreditsPerMtok:     20,
+				promptCacheHitRateSet:        true,
+			},
+		},
+		"cache exceeds prompt": {
+			"grok-4.7": {
+				PromptCreditsPerMtok:         10,
+				PromptCacheHitCreditsPerMtok: 11,
+				CompletionCreditsPerMtok:     20,
+				promptCacheHitRateSet:        true,
+			},
+		},
+	}
+	for name, card := range bad {
+		if err := card.Validate(); err == nil || !strings.Contains(err.Error(), "billing.routed_rate_card") {
+			t.Fatalf("%s: expected billing.routed_rate_card error, got %v", name, err)
+		}
+	}
+}

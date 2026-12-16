@@ -31,12 +31,12 @@ var economicsResolveHookForTest func()
 func (s *Server) economicsSnapshotForModel(model string) economicsSnapshot {
 	s.economicsMu.RLock()
 	defer s.economicsMu.RUnlock()
-	_, cfg, snapshotID := s.billingState()
+	_, cfg, routed, snapshotID := s.billingStateWithRouted()
 	if hook := economicsResolveHookForTest; hook != nil {
 		hook()
 	}
 	return economicsSnapshot{
-		rateEntry:        billing.RateFor(cfg.RateCard, model),
+		rateEntry:        billing.RateForWithRouted(cfg.RateCard, routed, model),
 		multiplierPPM:    billing.ParseMultiplierPPM(cfg.GlobalMultiplier),
 		providerShareBps: billing.ParseShareBps(cfg.ProviderShare),
 		snapshotID:       snapshotID,
@@ -56,6 +56,7 @@ func (s *Server) CurrentRewardsConfig() config.RewardsConfig {
 type rateCardServeState struct {
 	feeds   AutotuneFeeds
 	rewards config.RewardsConfig
+	routed  config.RoutedRateCard
 	usdPerM float64
 }
 
@@ -68,8 +69,8 @@ func (s *Server) rateCardServeSnapshot() rateCardServeState {
 	s.economicsMu.RLock()
 	defer s.economicsMu.RUnlock()
 	feeds := s.autotuneFeedsSnapshot()
-	rewards, usdPerM := s.recommendationRateCardState()
-	return rateCardServeState{feeds: feeds, rewards: rewards, usdPerM: usdPerM}
+	rewards, routed, usdPerM := s.recommendationRateCardState()
+	return rateCardServeState{feeds: feeds, rewards: rewards, routed: routed, usdPerM: usdPerM}
 }
 
 // PublishEconomics publishes a reload's committed pricing table (cfg +
@@ -80,12 +81,18 @@ func (s *Server) rateCardServeSnapshot() rateCardServeState {
 // itself is pure in-memory assignment. With feeds nil only the table
 // switches.
 func (s *Server) PublishEconomics(cfg config.RewardsConfig, snapshotID int64, usdPerMillionCredits float64, feeds *AutotuneFeeds) {
+	s.PublishEconomicsWithRouted(cfg, nil, snapshotID, usdPerMillionCredits, feeds)
+}
+
+// PublishEconomicsWithRouted publishes rewards, routed_rate_card, snapshotID,
+// usd peg, and optional feeds in ONE economicsMu write hold.
+func (s *Server) PublishEconomicsWithRouted(cfg config.RewardsConfig, routed config.RoutedRateCard, snapshotID int64, usdPerMillionCredits float64, feeds *AutotuneFeeds) {
 	if feeds == nil {
-		s.SetBillingConfig(cfg, snapshotID, usdPerMillionCredits)
+		s.SetBillingConfigWithRouted(cfg, routed, snapshotID, usdPerMillionCredits)
 		return
 	}
 	s.publishAutotuneFeeds(*feeds, func() {
-		s.setBillingConfigLocked(cfg, snapshotID, usdPerMillionCredits)
+		s.setBillingConfigWithRoutedLocked(cfg, routed, snapshotID, usdPerMillionCredits)
 	})
 }
 
@@ -103,10 +110,10 @@ type AppliedEconomics struct {
 func (s *Server) AppliedEconomics() AppliedEconomics {
 	s.economicsMu.RLock()
 	defer s.economicsMu.RUnlock()
-	_, cfg, snapshotID := s.billingState()
+	_, cfg, routed, snapshotID := s.billingStateWithRouted()
 	feeds := s.autotuneFeedsSnapshot()
 	out := AppliedEconomics{BillingSnapshotID: snapshotID}
-	if digest, err := billing.RateTableDigest(cfg); err == nil {
+	if digest, err := billing.RateTableDigest(billing.EffectiveRewardsConfig(cfg, routed)); err == nil {
 		out.RateTableSHA256 = digest
 	}
 	if feeds.rateCardEnabled() {

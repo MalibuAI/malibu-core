@@ -180,7 +180,7 @@ in-process and relies on SPEC-006's single gateway instance: a multi-replica
 gateway MUST replace it with a shared per-account lock, or have the
 coordinator check and write in one transaction, before it scales out.
 `POST /auth/api-keys` refuses to rotate a key with a budget, non-empty
-`allowed_models`, or `spend_alert_webhook_url` with 409
+`allowed_models`, non-`standard` `default_trust_tier`, or `spend_alert_webhook_url` with 409
 `key_budget_rotation_blocked`, and with 503 `key_budgets_unavailable` when the
 coordinator cannot say whether it has one; a coordinator without the
 key-budget route (404) holds no policy, so rotation goes ahead.
@@ -213,6 +213,20 @@ key-budget route (404) holds no policy, so rotation goes ahead.
   unreadable stored allowlist matches no model. Deploy order: coordinator
   first, then gateway; a gateway colour older than this change must not take
   traffic once any key has an allowlist or webhook.
+- **`default_trust_tier`**: optional per-key default trust tier (`standard` |
+  `zdr` | `relay-blind` | `tee`; `null` or `""` resets to `standard`, default
+  `standard`). Invalid values fail closed with HTTP `400`
+  `invalid_request_error` / `invalid_default_trust_tier`. Stored in coordinator
+  `prepaid_key_budgets.default_trust_tier` and mirrored alongside
+  `allowed_models` in gateway `api_key_allowed_models.default_trust_tier` with
+  identical invalidation, unsynced re-read, absent-route (404 / unconfigured
+  coordinator treated as no policy without persisting), coordinator-first
+  deploy-order, and fail-closed `503 key_budgets_unavailable` guarantees. When `X-Malibu-Trust` is absent on an
+  authenticated API-key request, the key's `default_trust_tier` applies; an
+  explicit `X-Malibu-Trust` header overrides per request (including `standard` —
+  `default_trust_tier` is a default for headerless requests, not a mandatory
+  floor; rotation is blocked with `409 key_budget_rotation_blocked` so a
+  rotation never silently drops a non-standard default; SPEC-006 §5.4.7).
 - **`budget_interval`**: `none` (default, lifetime cap) | `daily` | `weekly`
   (Monday 00:00:00 UTC) | `monthly` (1st of month 00:00:00 UTC), accompanied by
   `budget_period_start` (RFC3339 UTC string or `null` when `none`). Period

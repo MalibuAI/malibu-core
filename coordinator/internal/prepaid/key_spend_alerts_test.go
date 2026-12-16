@@ -127,3 +127,22 @@ func TestKeySpendAlertEndToEndDeliveryAndDeduplication(t *testing.T) {
 		t.Fatalf("unexpected payload: %s", string(d.body))
 	}
 }
+
+func TestKeyBudgetDefaultTrustTierHTTP(t *testing.T) {
+	h := newHarness(t)
+	now := time.Date(2026, 4, 17, 12, 0, 0, 0, time.UTC)
+	h.service.now = func() time.Time { return now }
+
+	if rec := h.putBudget("acct_tt", "key_tt", `{"default_trust_tier":"bogus"}`); rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), `"invalid_default_trust_tier"`) {
+		t.Fatalf("invalid tier: %d %s", rec.Code, rec.Body)
+	}
+	if rec := h.putBudget("acct_tt", "key_tt", `{"default_trust_tier":"zdr"}`); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"default_trust_tier":"zdr"`) {
+		t.Fatalf("put zdr: %d %s", rec.Code, rec.Body)
+	}
+	if rec := h.call(http.MethodGet, "key-budgets", "acct_tt", ""); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"default_trust_tier":"zdr"`) {
+		t.Fatalf("get zdr: %d %s", rec.Code, rec.Body)
+	}
+	if rec := h.putBudget("acct_tt", "key_tt", `{"default_trust_tier":null}`); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"default_trust_tier":"standard"`) {
+		t.Fatalf("put null: %d %s", rec.Code, rec.Body)
+	}
+}

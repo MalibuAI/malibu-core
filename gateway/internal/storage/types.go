@@ -48,8 +48,10 @@ type KeyValidation struct {
 	Active           bool
 	CreatedAt        time.Time
 	AllowedModels    []string
+	DefaultTrustTier string
 	// AllowedModelsSynced: the gateway holds a readable mirror of the key's
-	// allowed_models. False means it must be re-read from the coordinator.
+	// allowed_models and default_trust_tier. False means it must be re-read
+	// from the coordinator.
 	AllowedModelsSynced bool
 }
 

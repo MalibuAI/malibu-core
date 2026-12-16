@@ -341,9 +341,14 @@ Intel SGX Root CA (DER SHA-256
      `""`; `store: true`; `background: true`; or a `tools` entry that is not
      client-executed. Client-executed tools are OpenAI `function` and
      `custom` tools, Anthropic custom tools (no `type`, or `custom`),
-     Anthropic client tools (`bash_*`, `text_editor_*`, `computer_*`) and the
-     Responses client tools `computer_use_preview` and `local_shell`; every
-     hosted tool (MCP, code interpreter, file or web search, server tools)
+     Anthropic client tools (`bash_*`, `text_editor_*`, `computer_*`,
+     `memory_*`) and the Responses client tools `computer_use_preview`,
+     `local_shell`, `shell` (strictly `{"type":"shell"}` or
+     `{"type":"shell","environment":null|{"type":"local"}}` with no extra
+     fields), and `apply_patch` (strictly `{"type":"apply_patch"}` with no
+     extra fields); every
+     hosted tool (MCP, code interpreter, file or web search, image generation,
+     server tools)
      is refused, and a `tools` value that is not an array is refused. The enclave keeps no upstream state and sends no prompt to
      third parties through these fields or tools, so it MUST NOT silently
      drop them. It sends `store: false` upstream on every path except

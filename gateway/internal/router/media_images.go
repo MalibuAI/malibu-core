@@ -354,7 +354,8 @@ func (s *Server) handleImages(w http.ResponseWriter, r *http.Request, edit bool)
 	}
 	// SPEC-006-R030 gates for every plaintext routed lane, before the body
 	// is read: an invalid privacy header is refused like any non-pool mode.
-	if !s.refuseMediaTrustTier(w, r) {
+	// Syncs &validation once if unsynced; downstream enforceKeyAllowedModelFor reuses it.
+	if !s.refuseMediaTrustTier(w, r, &validation) {
 		return
 	}
 	mode, modeOK := requestedPrivacyMode(r)

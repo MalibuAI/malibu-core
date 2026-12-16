@@ -335,12 +335,20 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", sortErrCode, sortErrMsg)
 		return
 	}
-	trustTier, trustErrCode, trustErrMsg := parseMalibuTrustHeader(r)
+	// Resolve effective trust tier once here for all /v1/chat/completions,
+	// /v1/responses, and /v1/messages requests (both plaintext and EHBP, all
+	// of which enter handleChatCompletions before handleEHBPChat or plaintext
+	// dispatch).
+	trustTier, trustErrStatus, trustErrType, trustErrCode, trustErrMsg := s.resolveRequestTrustTier(r, authn.Bearer)
 	if trustErrCode == "" {
 		r, trustErrCode, trustErrMsg = reconcileTrustWithPrivacyMode(r, trustTier, sortMode)
+		if trustErrCode != "" {
+			trustErrStatus = http.StatusBadRequest
+			trustErrType = "invalid_request_error"
+		}
 	}
 	if trustErrCode != "" {
-		writeError(w, http.StatusBadRequest, "invalid_request_error", trustErrCode, trustErrMsg)
+		writeError(w, trustErrStatus, trustErrType, trustErrCode, trustErrMsg)
 		return
 	}
 	r = r.WithContext(withTrustTier(r.Context(), trustTier))

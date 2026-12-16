@@ -460,7 +460,7 @@ type videoRequest struct {
 }
 
 func (s *Server) createVideo(w http.ResponseWriter, r *http.Request, vs videoJobStore, validation storage.KeyValidation) {
-	if !s.refuseMediaTrustTier(w, r) {
+	if !s.refuseMediaTrustTier(w, r, &validation) {
 		return
 	}
 	mode, modeOK := requestedPrivacyMode(r)

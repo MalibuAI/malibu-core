@@ -461,7 +461,7 @@ func TestReasoningModelSuffixAliasesEndToEnd(t *testing.T) {
 
 	// 10. Per-key AllowedModels & ModelMaxOutputTokens enforce base model rules cleanly.
 	restrictedSecret, restrictedSummary := issueKey(t, store, cfg, "acct-reasoning-aliases")
-	if err := store.SetAPIKeyAllowedModels(t.Context(), restrictedSummary.KeyID, []string{"openai/gpt-6.2-astra"}, fixedNow()); err != nil {
+	if err := store.SetAPIKeyAllowedModels(t.Context(), restrictedSummary.KeyID, []string{"openai/gpt-6.2-astra"}, "standard", fixedNow()); err != nil {
 		t.Fatalf("SetAPIKeyAllowedModels: %v", err)
 	}
 	deniedRec := postChat(t, h, restrictedSecret, `{"model":"claude-opus-5.5-high","messages":[{"role":"user","content":"hi"}]}`, nil)

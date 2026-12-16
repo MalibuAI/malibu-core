@@ -3078,6 +3078,7 @@ var gatewayPermanentCodes = map[string]bool{
 	"model_not_allowed_for_key":             true,
 	"invalid_budget":                        true,
 	"invalid_allowed_models":                true,
+	"invalid_default_trust_tier":            true,
 	"invalid_budget_interval":               true,
 	"invalid_spend_alert":                   true,
 	"key_budget_rotation_blocked":           true,

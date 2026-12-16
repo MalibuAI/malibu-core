@@ -2497,6 +2497,11 @@ func (s *Server) isRoutedSpilloverEligibleWithPolicy(
 	if hasNonEmptyHeaderValue(r.Header, privacyClassHeader) {
 		return config.RouterBackendModelConfig{}, false
 	}
+	// Only called from handleChatCompletions after resolveRequestTrustTier +
+	// withTrustTier; trustTierFromContext defaults to trustTierStandard when unset.
+	if trustTierFromContext(r.Context()) != trustTierStandard {
+		return config.RouterBackendModelConfig{}, false
+	}
 	if tier, code, _ := parseMalibuTrustHeader(r); code != "" || (tier != "" && tier != trustTierStandard) {
 		return config.RouterBackendModelConfig{}, false
 	}
@@ -2700,7 +2705,9 @@ func (s *Server) isUpstreamToWSFailoverEligibleWithPolicy(
 	if requestedPrivacy != privacyModePool || hasNonEmptyHeaderValue(r.Header, privacyClassHeader) {
 		return false
 	}
-	if trustTierRequiresRoutedTier(trustTierFromContext(r.Context())) {
+	// Only called from handleChatCompletions after resolveRequestTrustTier +
+	// withTrustTier; any non-standard effective tier disables routed->fleet failover.
+	if trustTierFromContext(r.Context()) != trustTierStandard {
 		return false
 	}
 	if tier, code, _ := parseMalibuTrustHeader(r); code != "" || (tier != "" && tier != trustTierStandard) {

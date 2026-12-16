@@ -1330,9 +1330,15 @@ func main() {
 // firstHostedTool reports the first tool in a tools array that is not
 // executed by the client. Client-executed tools are OpenAI function and
 // custom tools, Anthropic custom tools (no type, or "custom"), Anthropic
-// client tools (bash_*, text_editor_*, computer_*), and the Responses
-// client tools computer_use_preview and local_shell. A tools value that is
-// not an array of objects is refused.
+// versioned client-executed tools (bash_*, text_editor_*, computer_*, memory_*,
+// where the client executes all file/shell/memory operations locally; bare
+// "memory" without a version suffix is refused), and the Responses
+// client-executed coding-agent tools computer_use_preview, local_shell, shell,
+// and apply_patch. tee-router fronts self-hosted enclave inference engines
+// that return tool calls directly to the client without hosted execution; for
+// shell and apply_patch, any non-null container field or any environment other
+// than {"type":"local"} (e.g. container_auto) is refused as hosted execution.
+// A tools value that is not an array of objects is refused.
 func firstHostedTool(raw json.RawMessage) (string, bool) {
 	var tools []map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &tools); err != nil {
@@ -1347,10 +1353,52 @@ func firstHostedTool(raw json.RawMessage) (string, bool) {
 		}
 		switch {
 		case typ == "", typ == "function", typ == "custom", typ == "computer_use_preview", typ == "local_shell":
-		case strings.HasPrefix(typ, "bash_"), strings.HasPrefix(typ, "text_editor_"), strings.HasPrefix(typ, "computer_"):
+		case typ == "shell":
+			if !isClientOnlyShellTool(tool) {
+				return typ, true
+			}
+		case typ == "apply_patch":
+			if len(tool) != 1 {
+				return typ, true
+			}
+		case strings.HasPrefix(typ, "bash_"), strings.HasPrefix(typ, "text_editor_"), strings.HasPrefix(typ, "computer_"), strings.HasPrefix(typ, "memory_"):
 		default:
 			return typ, true
 		}
 	}
 	return "", false
+}
+
+// isClientOnlyShellTool permits only {"type":"shell"} or
+// {"type":"shell","environment":null|{"type":"local"}} with no extra keys
+// (refusing container, container_reference, skills, network_policy, etc.).
+func isClientOnlyShellTool(tool map[string]json.RawMessage) bool {
+	for k, v := range tool {
+		switch k {
+		case "type":
+		case "environment":
+			if !isStrictLocalOrNullEnvironment(v) {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func isStrictLocalOrNullEnvironment(raw json.RawMessage) bool {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return true
+	}
+	var env map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &env); err != nil || len(env) != 1 {
+		return false
+	}
+	var typ string
+	if err := json.Unmarshal(env["type"], &typ); err != nil {
+		return false
+	}
+	return typ == "local"
 }

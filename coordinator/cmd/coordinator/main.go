@@ -511,6 +511,8 @@ func runCoordinator() (exitCode int) {
 		fmt.Fprintf(os.Stderr, "billing ceiling-restatement flag init: %v\n", err)
 		os.Exit(1)
 	}
+	// validateAutotuneRuntimeEconomics already verified native parity and routed_rate_card
+	// collisions against signed feeds before any snapshot is inserted or served.
 	snapshotID, err := billingStore.InsertConfigSnapshot(context.Background(), billing.EffectiveRewardsConfig(cfg.Rewards, cfg.Billing.RoutedRateCard), time.Now().UTC())
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "billing config snapshot: %v\n", err)

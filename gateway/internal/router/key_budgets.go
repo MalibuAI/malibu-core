@@ -182,15 +182,19 @@ func (s *Server) keyBudgetsFor(ctx context.Context, accountID, reqID string) (ma
 // Empty allowedModels allows all models; non-empty fails closed using
 // NormalizeModelKey equivalence.
 func keyModelAllowed(allowedModels []string, model string) bool {
+	return keyModelAllowedWithPolicy(allowedModels, model, nil)
+}
+
+func keyModelAllowedWithPolicy(allowedModels []string, model string, pol *RuntimePolicy) bool {
 	if len(allowedModels) == 0 {
 		return true
 	}
-	reqNorm := config.NormalizeModelKey(model)
+	reqNorm := pol.NormalizeModelKey(model)
 	if reqNorm == "" {
 		return false
 	}
 	for _, allowed := range allowedModels {
-		if config.NormalizeModelKey(allowed) == reqNorm {
+		if pol.NormalizeModelKey(allowed) == reqNorm {
 			return true
 		}
 	}
@@ -201,10 +205,14 @@ func keyModelAllowed(allowedModels []string, model string) bool {
 // when the calling API key has a non-empty allowed_models allowlist that does
 // not include model. Returns true when dispatch may proceed.
 func enforceKeyAllowedModel(w http.ResponseWriter, allowedModels []string, model string) bool {
+	return enforceKeyAllowedModelWithPolicy(w, allowedModels, model, nil)
+}
+
+func enforceKeyAllowedModelWithPolicy(w http.ResponseWriter, allowedModels []string, model string, pol *RuntimePolicy) bool {
 	if len(allowedModels) == 0 {
 		return true
 	}
-	if !keyModelAllowed(allowedModels, model) {
+	if !keyModelAllowedWithPolicy(allowedModels, model, pol) {
 		writeError(w, http.StatusForbidden, "permission_error", "model_not_allowed_for_key", keyModelNotAllowedMessage)
 		return false
 	}
@@ -301,7 +309,7 @@ func (s *Server) enforceKeyAllowedModelFor(w http.ResponseWriter, r *http.Reques
 		writeKeyBudgetsUnavailable(w)
 		return false, http.StatusServiceUnavailable, "key_budgets_unavailable"
 	}
-	if !enforceKeyAllowedModel(w, v.AllowedModels, model) {
+	if !enforceKeyAllowedModelWithPolicy(w, v.AllowedModels, model, s.policy()) {
 		return false, http.StatusForbidden, "model_not_allowed_for_key"
 	}
 	return true, 0, ""

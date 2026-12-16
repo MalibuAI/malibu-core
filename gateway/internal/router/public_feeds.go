@@ -375,8 +375,9 @@ func (s *Server) lookupPublicRateCardRowCached(cache *publicRateCardDerivedCache
 			return entry.key, entry.row, true
 		}
 	}
+	pol := s.policy()
 	for _, cand := range candidates {
-		norm := config.NormalizeModelKey(cand)
+		norm := pol.NormalizeModelKey(cand)
 		if norm != "" && !strings.EqualFold(norm, "default") {
 			if row, ok := cache.exact[norm]; ok {
 				return norm, row, true

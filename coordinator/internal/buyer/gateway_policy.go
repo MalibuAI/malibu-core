@@ -52,6 +52,7 @@ type GatewayPolicySnapshot struct {
 	Version         int64
 	SHA256          string
 	LoadedAt        time.Time
+	PublicModelIDs  map[string]string
 }
 
 type gatewayPolicySidecar struct {
@@ -284,6 +285,13 @@ func LoadAndVerifyGatewayPolicy(
 		}
 	}
 
+	var pubIDs map[string]string
+	if len(doc.PublicModelIDs) > 0 {
+		pubIDs = make(map[string]string, len(doc.PublicModelIDs))
+		for k, v := range doc.PublicModelIDs {
+			pubIDs[k] = v
+		}
+	}
 	return &GatewayPolicySnapshot{
 		PolicyBase64:    base64.StdEncoding.EncodeToString(raw),
 		KeyID:           sidecar.KeyID,
@@ -291,6 +299,7 @@ func LoadAndVerifyGatewayPolicy(
 		Version:         doc.Version,
 		SHA256:          sumHex,
 		LoadedAt:        now.UTC(),
+		PublicModelIDs:  pubIDs,
 	}, nil
 }
 
@@ -588,6 +597,15 @@ func (s *Server) CurrentGatewayPolicy() *GatewayPolicySnapshot {
 		return nil
 	}
 	return s.gatewayPolicy.Load()
+}
+
+func (s *Server) gatewayPolicyPublicModelAlias(model string) string {
+	snap := s.CurrentGatewayPolicy()
+	if snap == nil || len(snap.PublicModelIDs) == 0 {
+		return ""
+	}
+	trimmed := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(model)), "malibu/")
+	return snap.PublicModelIDs[trimmed]
 }
 
 func decodeStrictPolicyJSON(raw []byte, dst any) error {

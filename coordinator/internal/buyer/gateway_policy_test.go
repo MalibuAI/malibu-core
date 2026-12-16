@@ -228,6 +228,9 @@ func TestLoadGatewayPolicyPublicAndDemandModelIDs(t *testing.T) {
 	if snap.Version != 3 {
 		t.Fatalf("Version = %d, want 3", snap.Version)
 	}
+	if snap.PublicModelIDs["nova-frontier-1"] != "vendor/nova-frontier-1-preview" {
+		t.Fatalf("snapshot PublicModelIDs = %+v", snap.PublicModelIDs)
+	}
 
 	badCases := map[string]string{
 		"override compiled public id": `{"schema_version":"macprovider.gateway-policy.v1","version":4,"generated_at":"2026-12-15T00:00:00Z","public_model_ids":{"grok-4.7":"x-ai/other"}}`,

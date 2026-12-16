@@ -175,6 +175,11 @@ func (s *Server) handleRateCard(w http.ResponseWriter, r *http.Request) {
 		}
 		resolvedKey, row, found := index.lookup(modelQuery)
 		if !found {
+			if canon := s.gatewayPolicyPublicModelAlias(modelQuery); canon != "" {
+				resolvedKey, row, found = index.lookup(canon)
+			}
+		}
+		if !found {
 			writeRateCardModelError(w, r.Method, http.StatusNotFound, "model_not_found", "Requested model has no rate-card row")
 			return
 		}

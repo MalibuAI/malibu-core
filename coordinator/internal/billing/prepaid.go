@@ -241,7 +241,11 @@ SELECT COALESCE((SELECT paid_credits FROM prepaid_balances WHERE account_id = ?1
          - COALESCE((SELECT SUM(promo_credits) FROM promo_credit_charges WHERE account_id = ?1 AND source_type = 'media'), 0),
            0
        )
-     + COALESCE((SELECT SUM(price_credits) FROM plan_fee_charges WHERE account_id = ?1), 0),
+     + MAX(
+           COALESCE((SELECT SUM(price_credits) FROM plan_fee_charges WHERE account_id = ?1), 0)
+         - COALESCE((SELECT SUM(restore_credits) FROM plan_fee_revocations WHERE account_id = ?1), 0),
+           0
+       ),
        COALESCE((SELECT SUM(bound_credits) FROM prepaid_holds WHERE account_id = ?1 AND status <> 'charged'), 0)
      + COALESCE((
            SELECT SUM(MAX(rh.bound_credits - COALESCE(pch.bound_credits, 0), 0))

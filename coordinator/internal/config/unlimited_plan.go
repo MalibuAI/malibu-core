@@ -24,6 +24,11 @@ type UnlimitedPlanConfig struct {
 	FairUseInputWeightPPM int64 `yaml:"fair_use_input_weight_ppm"`
 	// FairUseCachedWeightPPM weights cached prompt tokens.
 	FairUseCachedWeightPPM int64 `yaml:"fair_use_cached_weight_ppm"`
+	// RevocationEnabled turns on plan_fee_revocations writes: the operator
+	// revoke route and the Stripe refund/dispute auto-revoke. It stays off
+	// until every Coordinator colour sharing the database reads that table,
+	// because an older binary would ignore a revocation.
+	RevocationEnabled bool `yaml:"revocation_enabled"`
 }
 
 // DefaultUnlimitedPlanConfig returns the V1 beta defaults. Sales start

@@ -7,6 +7,9 @@ func TestDefaultUnlimitedPlanConfig(t *testing.T) {
 	if cfg.SalesEnabled {
 		t.Fatal("expected SalesEnabled=false by default")
 	}
+	if cfg.RevocationEnabled {
+		t.Fatal("expected RevocationEnabled=false by default (enable only after every colour reads plan_fee_revocations)")
+	}
 	if cfg.MaxActiveSubscribers != 50 {
 		t.Fatalf("MaxActiveSubscribers=%d, want 50", cfg.MaxActiveSubscribers)
 	}

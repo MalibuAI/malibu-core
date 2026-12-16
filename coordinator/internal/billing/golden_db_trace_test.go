@@ -1285,8 +1285,19 @@ func snapshotUnlimitedPlanDB(t *testing.T, store *Store, account string, now tim
 	if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(price_credits), 0) FROM plan_fee_charges WHERE account_id = ?`, account).Scan(&feeRows, &feeCredits); err != nil {
 		t.Fatalf("query plan_fee_charges: %v", err)
 	}
-	spentUnits := feeRows
-	if bal.SpentCredits-feeCredits > 0 {
+	var revokedRows, restoredCredits, liveRows int64
+	if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(restore_credits), 0) FROM plan_fee_revocations WHERE account_id = ?`, account).Scan(&revokedRows, &restoredCredits); err != nil {
+		t.Fatalf("query plan_fee_revocations: %v", err)
+	}
+	if err := store.db.QueryRowContext(ctx, `
+SELECT COUNT(*) FROM plan_fee_charges c
+ WHERE c.account_id = ? AND c.period_end_ms > ?
+   AND NOT EXISTS (SELECT 1 FROM plan_fee_revocations r WHERE r.charge_id = c.id)`, account, now.UnixMilli()).Scan(&liveRows); err != nil {
+		t.Fatalf("query live plan_fee_charges: %v", err)
+	}
+	restoredUnits := restoredCredits / UnlimitedPriceCredits
+	spentUnits := feeRows - restoredUnits
+	if bal.SpentCredits-(feeCredits-restoredCredits) > 0 {
 		spentUnits++
 	}
 	period := "none"
@@ -1341,6 +1352,9 @@ SELECT COUNT(*) FROM seller_earnings se JOIN routed_billing_charges c ON c.charg
 		"routed_hold":         routedHold,
 		"routed_usdc_held":    usdcHeld,
 		"seller_earned_units": sellerEarned,
+		"live_fee_units":      int(liveRows),
+		"revoked_units":       int(revokedRows),
+		"restored_units":      int(restoredUnits),
 	}
 }
 
@@ -1429,6 +1443,75 @@ func TestGoldenDBTrace_UnlimitedPlan(t *testing.T) {
 	step("CloseRoutedPaidHoldSellerServed", t3, nil)
 
 	step("ExpireUnlimitedPeriod", now.Add(PlanDuration+time.Hour), nil)
+	verifyBillingGoldenTrace(t, "unlimited-plan.spec.json", trace)
+}
+
+// TestGoldenDBTrace_UnlimitedPlanRevocation records real SQLite revocation
+// writes (#144) against golden/specs/unlimited-plan.spec.json: subscribe,
+// admit under the plan, revoke with the fee restored to PAYG while the hold
+// is in flight, close that hold at zero cost, subscribe again from the
+// restored balance, then revoke with nothing restored.
+func TestGoldenDBTrace_UnlimitedPlanRevocation(t *testing.T) {
+	_, store := newRequestAndBillingStores(t)
+	ctx := context.Background()
+	cfg := config.DefaultUnlimitedPlanConfig()
+	cfg.SalesEnabled = true
+	cfg.RevocationEnabled = true
+	store.SetUnlimitedPlanConfig(cfg)
+	account := "acct_golden_unl_rv"
+	now := allowanceTestNow
+	var trace []goldenBillingTraceStep
+	cur := snapshotUnlimitedPlanDB(t, store, account, now)
+	step := func(act string, at time.Time, err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatalf("%s: %v", act, err)
+		}
+		after := snapshotUnlimitedPlanDB(t, store, account, at)
+		trace = append(trace, goldenBillingTraceStep{Action: act, Before: cur, After: after})
+		cur = after
+	}
+
+	seedAdditionalPrepaidDeposit(t, store, account, "unl-rv-n1", UnlimitedPriceCredits, now)
+	step("CreditCryptoDeposit", now, nil)
+	seedAdditionalPrepaidDeposit(t, store, account, "unl-rv-n2", UnlimitedPriceCredits, now)
+	step("CreditCryptoDeposit", now, nil)
+	_, err := store.SubscribeUnlimited(ctx, account, "golden-unl-rv-1", now)
+	step("SubscribeUnlimited", now, err)
+
+	t1 := now.Add(time.Minute)
+	h, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+		AccountID: account, RequestID: "req_golden_unl_rv_1", Model: UnlimitedModel, NormalizedModel: UnlimitedModel,
+		Funding: RoutedFundingAuto, MaxPromptTokens: 1_000, MaxOutputTokens: 1_000,
+		PromptRatePerMtok: 50_000, CompletionRateMtok: 250_000, GlobalMultiplierPPM: 1_000_000, Now: t1,
+	})
+	if err == nil && (!h.UnlimitedApplied || h.BoundCredits != 0) {
+		t.Fatalf("expected zero-bound unlimited hold, got %+v", h)
+	}
+	step("AdmitRoutedUnlimitedHold", t1, err)
+
+	t2 := now.Add(2 * time.Minute)
+	_, err = store.RevokeUnlimited(ctx, RevokeUnlimitedInput{
+		AccountID: account, Reason: UnlimitedRevokeReasonOperatorConvertPAYG, RestoreCredits: true, IdempotencyKey: "golden-rv-1",
+	}, t2)
+	step("RevokeUnlimitedRestoreFee", t2, err)
+
+	t3 := now.Add(3 * time.Minute)
+	c, err := store.CloseRoutedHold(ctx, RoutedCloseInput{HoldID: h.HoldID, PromptTokens: 100, CompletionTokens: 10, SettleReason: "completed", Now: t3})
+	if err == nil && c.GrossCredits != 0 {
+		t.Fatalf("in-flight unlimited hold must close at zero cost after revoke: %+v", c)
+	}
+	step("CloseRoutedUnlimitedHold", t3, err)
+
+	t4 := now.Add(4 * time.Minute)
+	_, err = store.SubscribeUnlimited(ctx, account, "golden-unl-rv-2", t4)
+	step("SubscribeUnlimited", t4, err)
+
+	t5 := now.Add(5 * time.Minute)
+	_, err = store.RevokeUnlimited(ctx, RevokeUnlimitedInput{
+		AccountID: account, Reason: UnlimitedRevokeReasonOperatorRefund, IdempotencyKey: "golden-rv-2",
+	}, t5)
+	step("RevokeUnlimited", t5, err)
 	verifyBillingGoldenTrace(t, "unlimited-plan.spec.json", trace)
 }
 

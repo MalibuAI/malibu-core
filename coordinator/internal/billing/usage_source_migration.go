@@ -75,7 +75,14 @@ func (s *Store) ensureSettlementAttemptOutputUsageSourceVocabulary(ctx context.C
 // prepaid_crypto_headroom against concurrent non-crypto settlement, which a
 // contract-9 binary would drain on Stripe/mixed accounts. Recorded in the
 // transaction that inserts the first crypto_only media hold.
-const billingCompatContract = billingCompatContractCryptoOnlyMedia
+// 11 = SPEC-005 v0.6.49 (I.8): plan_fee_revocations rows end Unlimited Plan
+// periods and restore fees to PAYG balance, which a contract-10 binary would
+// ignore (re-granting entitlement and counting restored fees as spent).
+// Recorded in the transaction that inserts the first revocation row.
+const billingCompatContract = billingCompatContractUnlimitedRevocation
+
+// billingCompatContractUnlimitedRevocation is contract 11 (SPEC-005 I.8).
+const billingCompatContractUnlimitedRevocation = 11
 
 // billingCompatContractCryptoOnlyMedia is contract 10 (SPEC-005 §2.1e).
 const billingCompatContractCryptoOnlyMedia = 10

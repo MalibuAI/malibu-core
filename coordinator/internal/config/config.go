@@ -97,6 +97,106 @@ func SameCompatibilitySetRepository(lhs, rhs string) bool {
 	return isAppleRepo(lhs) && isAppleRepo(rhs)
 }
 
+// SameCompatibilitySetRepositoryWithAliases checks repository equivalence
+// including explicit operator-configured repository aliases (for repo
+// transfers across non-Apple runtimes as well as the legacy Apple alias).
+func SameCompatibilitySetRepositoryWithAliases(lhs, rhs string, aliases []string) bool {
+	if SameCompatibilitySetRepository(lhs, rhs) {
+		return true
+	}
+	if lhs == "" || rhs == "" || len(aliases) == 0 {
+		return false
+	}
+	inSet := func(repo string) bool {
+		if repo == rhs || SameCompatibilitySetRepository(repo, rhs) {
+			return true
+		}
+		for _, alias := range aliases {
+			if repo == alias {
+				return true
+			}
+		}
+		return false
+	}
+	return inSet(lhs) && inSet(rhs)
+}
+
+// DefaultAppleRuntimeTargetKey is the canonical (os, arch, runtime_family) key
+// for legacy Apple Silicon MLX providers that predate multi-OS target fields.
+const DefaultAppleRuntimeTargetKey = "darwin/arm64/mlx"
+
+var compatibilitySetRepoPattern = regexp.MustCompile(`^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$`)
+
+// ValidRuntimeOS reports whether osName is a supported canonical runtime OS.
+func ValidRuntimeOS(osName string) bool {
+	switch osName {
+	case "darwin", "linux", "windows":
+		return true
+	default:
+		return false
+	}
+}
+
+// ValidRuntimeArch reports whether arch is a supported canonical CPU arch.
+func ValidRuntimeArch(arch string) bool {
+	switch arch {
+	case "arm64", "amd64":
+		return true
+	default:
+		return false
+	}
+}
+
+// ValidRuntimeFamily reports whether family is a supported canonical runtime
+// family for multi-OS compatibility sets.
+func ValidRuntimeFamily(family string) bool {
+	switch family {
+	case "mlx", "llamacpp", "vllm", "sglang":
+		return true
+	default:
+		return false
+	}
+}
+
+// RuntimeFamilyFromSource maps a provider runtime_source string to its
+// canonical runtime_family. Empty or native Apple sources map to "mlx".
+// Unknown sources return ("", false) so multi-OS admission fails closed.
+func RuntimeFamilyFromSource(runtimeSource string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(runtimeSource)) {
+	case "", "mlx_cache", "mlx", "native", "mlxlm_loopback":
+		return "mlx", true
+	case "llamacpp_loopback", "llamacpp", "ollama_loopback", "lmstudio_loopback":
+		return "llamacpp", true
+	case "vllm_loopback", "vllm":
+		return "vllm", true
+	case "sglang_loopback", "sglang":
+		return "sglang", true
+	default:
+		return "", false
+	}
+}
+
+// ParseRuntimeTargetKey validates and splits a canonical "os/arch/runtime_family"
+// key. Non-canonical keys (uppercase, whitespace, unknown parts) fail closed.
+func ParseRuntimeTargetKey(key string) (osName, arch, runtimeFamily string, ok bool) {
+	parts := strings.Split(key, "/")
+	if len(parts) != 3 {
+		return "", "", "", false
+	}
+	if !ValidRuntimeOS(parts[0]) || !ValidRuntimeArch(parts[1]) || !ValidRuntimeFamily(parts[2]) {
+		return "", "", "", false
+	}
+	return parts[0], parts[1], parts[2], true
+}
+
+// CanonicalRuntimeTargetKey constructs a validated "os/arch/runtime_family" key.
+func CanonicalRuntimeTargetKey(osName, arch, runtimeFamily string) (string, bool) {
+	if !ValidRuntimeOS(osName) || !ValidRuntimeArch(arch) || !ValidRuntimeFamily(runtimeFamily) {
+		return "", false
+	}
+	return osName + "/" + arch + "/" + runtimeFamily, true
+}
+
 // CompatibilitySetIDVersion returns the MAJOR.MINOR.PATCH a valid id encodes.
 func CompatibilitySetIDVersion(id string) (string, bool) {
 	if ValidateCompatibilitySetID(id) != nil {
@@ -400,6 +500,71 @@ type TelemetryDriftConfig struct {
 type CoordinatorConfig struct {
 	RequireGatewayContext bool                   `yaml:"require_gateway_context"`
 	CompatibilitySet      CompatibilitySetConfig `yaml:"compatibility_set"`
+	// CompatibilitySetsByRuntimeTarget maps canonical "(os)/(arch)/(runtime_family)"
+	// keys (e.g. "darwin/arm64/mlx", "linux/amd64/vllm", "linux/amd64/sglang",
+	// "linux/amd64/llamacpp") to target-specific compatibility set policies and
+	// optional per-target binary version floors. When non-empty, unknown or
+	// unconfigured targets fail closed (with legacy darwin/arm64/mlx falling
+	// back to CompatibilitySet when configured).
+	CompatibilitySetsByRuntimeTarget map[string]RuntimeTargetCompatibilitySetConfig `yaml:"compatibility_sets_by_runtime_target"`
+}
+
+// RuntimeTargetCompatibilitySetConfig is the per-(os, arch, runtime_family)
+// release admission contract and optional version floor.
+type RuntimeTargetCompatibilitySetConfig struct {
+	TargetID              string   `yaml:"target_id"`
+	RevokedIDs            []string `yaml:"revoked_ids"`
+	AcceptedRepositories  []string `yaml:"accepted_repositories"`
+	RequiredBinaryVersion string   `yaml:"required_binary_version"`
+	LatestBinaryVersion   string   `yaml:"latest_binary_version"`
+}
+
+// CompatibilitySetPolicy projects the target config into CompatibilitySetConfig.
+func (r RuntimeTargetCompatibilitySetConfig) CompatibilitySetPolicy() CompatibilitySetConfig {
+	return CompatibilitySetConfig{
+		TargetID:             r.TargetID,
+		RevokedIDs:           append([]string(nil), r.RevokedIDs...),
+		AcceptedRepositories: append([]string(nil), r.AcceptedRepositories...),
+	}
+}
+
+// ResolveCompatibilitySetForTarget resolves the admission policy and optional
+// per-target binary version floor/recommendation for a connecting provider's
+// (runtimeOS, runtimeArch, runtimeSource). Returns a non-empty rejectionCode
+// when the target is malformed, missing for a non-Apple runtime, or
+// unsupported under a configured multi-OS map (fail closed).
+func (c CoordinatorConfig) ResolveCompatibilitySetForTarget(runtimeOS, runtimeArch, runtimeSource string) (policy CompatibilitySetConfig, requiredBinaryVersion, latestBinaryVersion, rejectionCode string) {
+	osNorm := strings.TrimSpace(runtimeOS)
+	archNorm := strings.TrimSpace(runtimeArch)
+	if osNorm != "" || archNorm != "" {
+		if !ValidRuntimeOS(osNorm) || !ValidRuntimeArch(archNorm) {
+			return CompatibilitySetConfig{}, "", "", "runtime_target_invalid"
+		}
+	}
+	if len(c.CompatibilitySetsByRuntimeTarget) == 0 {
+		return c.CompatibilitySet, "", "", ""
+	}
+	family, ok := RuntimeFamilyFromSource(runtimeSource)
+	if !ok {
+		return CompatibilitySetConfig{}, "", "", "runtime_target_invalid"
+	}
+	if osNorm == "" && archNorm == "" {
+		if family != "mlx" {
+			return CompatibilitySetConfig{}, "", "", "runtime_target_required"
+		}
+		osNorm, archNorm = "darwin", "arm64"
+	}
+	targetKey, ok := CanonicalRuntimeTargetKey(osNorm, archNorm, family)
+	if !ok {
+		return CompatibilitySetConfig{}, "", "", "runtime_target_invalid"
+	}
+	if targetCfg, found := c.CompatibilitySetsByRuntimeTarget[targetKey]; found {
+		return targetCfg.CompatibilitySetPolicy(), strings.TrimSpace(targetCfg.RequiredBinaryVersion), strings.TrimSpace(targetCfg.LatestBinaryVersion), ""
+	}
+	if targetKey == DefaultAppleRuntimeTargetKey && c.CompatibilitySet.Configured() {
+		return c.CompatibilitySet, "", "", ""
+	}
+	return CompatibilitySetConfig{}, "", "", "compatibility_set_target_unsupported"
 }
 
 // CompatibilitySetConfig is the coordinator release admission contract
@@ -414,10 +579,11 @@ type CoordinatorConfig struct {
 // #610 update bridge) still parse so existing configs load, but they are
 // ignored; DeprecatedFields names them for a startup warning.
 type CompatibilitySetConfig struct {
-	TargetID          string   `yaml:"target_id"`
-	RevokedIDs        []string `yaml:"revoked_ids"`
-	AcceptedIDs       []string `yaml:"accepted_ids"`
-	FirstHopBridgeIDs []string `yaml:"first_hop_bridge_ids"`
+	TargetID             string   `yaml:"target_id"`
+	RevokedIDs           []string `yaml:"revoked_ids"`
+	AcceptedRepositories []string `yaml:"accepted_repositories"`
+	AcceptedIDs          []string `yaml:"accepted_ids"`
+	FirstHopBridgeIDs    []string `yaml:"first_hop_bridge_ids"`
 }
 
 // Configured distinguishes an explicit policy from the legacy unconfigured
@@ -461,7 +627,7 @@ func (c CompatibilitySetConfig) SessionRejectionCode(id string) string {
 	}
 	repo, _ := CompatibilitySetIDRepository(id)
 	targetRepo, ok := CompatibilitySetIDRepository(c.TargetID)
-	if !ok || !SameCompatibilitySetRepository(repo, targetRepo) {
+	if !ok || !SameCompatibilitySetRepositoryWithAliases(repo, targetRepo, c.AcceptedRepositories) {
 		return "compatibility_set_repository_mismatch"
 	}
 	return ""
@@ -4541,29 +4707,63 @@ func trustedPoolsCreatorCredentialIDs(c TrustedPoolsConfig) map[string]bool {
 	return ids
 }
 
-func (c Config) validateCompatibilitySet() error {
-	policy := c.Coordinator.CompatibilitySet
+func validateCompatibilitySetPolicy(prefix string, policy CompatibilitySetConfig) error {
 	if !policy.Configured() {
 		return nil
 	}
 	if err := ValidateCompatibilitySetID(policy.TargetID); err != nil {
-		return fmt.Errorf("coordinator.compatibility_set.target_id: %w", err)
+		return fmt.Errorf("%s.target_id: %w", prefix, err)
+	}
+	seenRepos := make(map[string]struct{}, len(policy.AcceptedRepositories))
+	for i, repo := range policy.AcceptedRepositories {
+		if !compatibilitySetRepoPattern.MatchString(repo) {
+			return fmt.Errorf("%s.accepted_repositories[%d]: invalid repository %q", prefix, i, repo)
+		}
+		if _, dup := seenRepos[repo]; dup {
+			return fmt.Errorf("%s.accepted_repositories contains duplicate %q", prefix, repo)
+		}
+		seenRepos[repo] = struct{}{}
 	}
 	targetRepo, _ := CompatibilitySetIDRepository(policy.TargetID)
 	seen := make(map[string]struct{}, len(policy.RevokedIDs))
 	for i, id := range policy.RevokedIDs {
 		if err := ValidateCompatibilitySetID(id); err != nil {
-			return fmt.Errorf("coordinator.compatibility_set.revoked_ids[%d]: %w", i, err)
+			return fmt.Errorf("%s.revoked_ids[%d]: %w", prefix, i, err)
 		}
 		if _, duplicate := seen[id]; duplicate {
-			return fmt.Errorf("coordinator.compatibility_set.revoked_ids contains duplicate %q", id)
+			return fmt.Errorf("%s.revoked_ids contains duplicate %q", prefix, id)
 		}
 		seen[id] = struct{}{}
-		if repo, _ := CompatibilitySetIDRepository(id); !SameCompatibilitySetRepository(repo, targetRepo) {
-			return fmt.Errorf("coordinator.compatibility_set.revoked_ids[%d] repository must match target_id", i)
+		if repo, _ := CompatibilitySetIDRepository(id); !SameCompatibilitySetRepositoryWithAliases(repo, targetRepo, policy.AcceptedRepositories) {
+			return fmt.Errorf("%s.revoked_ids[%d] repository must match target_id", prefix, i)
 		}
 		if id == policy.TargetID {
-			return fmt.Errorf("coordinator.compatibility_set.revoked_ids must not contain target_id")
+			return fmt.Errorf("%s.revoked_ids must not contain target_id", prefix)
+		}
+	}
+	return nil
+}
+
+func (c Config) validateCompatibilitySet() error {
+	if err := validateCompatibilitySetPolicy("coordinator.compatibility_set", c.Coordinator.CompatibilitySet); err != nil {
+		return err
+	}
+	for targetKey, targetCfg := range c.Coordinator.CompatibilitySetsByRuntimeTarget {
+		if _, _, _, ok := ParseRuntimeTargetKey(targetKey); !ok {
+			return fmt.Errorf("coordinator.compatibility_sets_by_runtime_target[%q]: invalid runtime target key (expected canonical os/arch/runtime_family)", targetKey)
+		}
+		policy := targetCfg.CompatibilitySetPolicy()
+		if !policy.Configured() {
+			return fmt.Errorf("coordinator.compatibility_sets_by_runtime_target[%q].target_id: required", targetKey)
+		}
+		if err := validateCompatibilitySetPolicy(fmt.Sprintf("coordinator.compatibility_sets_by_runtime_target[%q]", targetKey), policy); err != nil {
+			return err
+		}
+		if v := strings.TrimSpace(targetCfg.RequiredBinaryVersion); v != "" && !versionfloor.Valid(v) {
+			return fmt.Errorf("coordinator.compatibility_sets_by_runtime_target[%q].required_binary_version: invalid semver %q", targetKey, v)
+		}
+		if v := strings.TrimSpace(targetCfg.LatestBinaryVersion); v != "" && !versionfloor.Valid(v) {
+			return fmt.Errorf("coordinator.compatibility_sets_by_runtime_target[%q].latest_binary_version: invalid semver %q", targetKey, v)
 		}
 	}
 	return nil

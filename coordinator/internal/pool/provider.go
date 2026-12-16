@@ -145,6 +145,8 @@ type Provider struct {
 	Hostname                string  `json:"hostname"`
 	ModelID                 string  `json:"model_id"`
 	RuntimeSource           string  `json:"runtime_source,omitempty"` // SPEC-047 v0.1.6 hello adapter (mlx_cache/ollama_loopback); provider assertion, never dereferenced
+	RuntimeOS               string  `json:"runtime_os,omitempty"`
+	RuntimeArch             string  `json:"runtime_arch,omitempty"`
 	FleetCacheProtocol      int     `json:"fleet_cache_protocol,omitempty"`
 	ModelParamsB            float64 `json:"model_params_b"`
 	RAMGB                   int     `json:"ram_gb"`
@@ -733,6 +735,12 @@ type ProviderHardwareCapacity struct {
 	NetworkPowerKW    float64 `json:"network_power_kw,omitempty"`
 	GPUCoresTotal     int     `json:"gpu_cores_total,omitempty"`
 	CPUCoresTotal     int     `json:"cpu_cores_total,omitempty"`
+	GPUVendor         string  `json:"gpu_vendor,omitempty"`
+	GPUModel          string  `json:"gpu_model,omitempty"`
+	GPUVRAMGB         int     `json:"gpu_vram_gb,omitempty"`
+	GPUCount          int     `json:"gpu_count,omitempty"`
+	GPUDriverVersion  string  `json:"gpu_driver_version,omitempty"`
+	CUDAVersion       string  `json:"cuda_version,omitempty"`
 }
 
 const (
@@ -741,6 +749,12 @@ const (
 	MaxProviderHardwareNetworkPowerKW    = 10.0
 	MaxProviderHardwareGPUCoresTotal     = 4_096
 	MaxProviderHardwareCPUCoresTotal     = 1_024
+	MaxProviderHardwareGPUVendorBytes    = 32
+	MaxProviderHardwareGPUModelBytes     = 120
+	MaxProviderHardwareGPUVRAMGB         = 4_096
+	MaxProviderHardwareGPUCount          = 64
+	MaxProviderHardwareGPUDriverBytes    = 64
+	MaxProviderHardwareCUDAVersionBytes  = 32
 )
 
 func cloneProviderHardwareCapacity(in *ProviderHardwareCapacity) *ProviderHardwareCapacity {
@@ -780,8 +794,38 @@ func sanitizeProviderHardwareCapacity(in *ProviderHardwareCapacity) *ProviderHar
 	} else if out.CPUCoresTotal > MaxProviderHardwareCPUCoresTotal {
 		out.CPUCoresTotal = MaxProviderHardwareCPUCoresTotal
 	}
+	out.GPUVendor = strings.ToLower(strings.TrimSpace(out.GPUVendor))
+	switch out.GPUVendor {
+	case "", "apple", "nvidia", "amd", "intel", "unknown":
+	default:
+		out.GPUVendor = ""
+	}
+	out.GPUModel = strings.TrimSpace(out.GPUModel)
+	if len([]byte(out.GPUModel)) > MaxProviderHardwareGPUModelBytes {
+		out.GPUModel = truncateUTF8Bytes(out.GPUModel, MaxProviderHardwareGPUModelBytes)
+	}
+	if out.GPUVRAMGB < 0 {
+		out.GPUVRAMGB = 0
+	} else if out.GPUVRAMGB > MaxProviderHardwareGPUVRAMGB {
+		out.GPUVRAMGB = MaxProviderHardwareGPUVRAMGB
+	}
+	if out.GPUCount < 0 {
+		out.GPUCount = 0
+	} else if out.GPUCount > MaxProviderHardwareGPUCount {
+		out.GPUCount = MaxProviderHardwareGPUCount
+	}
+	out.GPUDriverVersion = strings.TrimSpace(out.GPUDriverVersion)
+	if len([]byte(out.GPUDriverVersion)) > MaxProviderHardwareGPUDriverBytes {
+		out.GPUDriverVersion = truncateUTF8Bytes(out.GPUDriverVersion, MaxProviderHardwareGPUDriverBytes)
+	}
+	out.CUDAVersion = strings.TrimSpace(out.CUDAVersion)
+	if len([]byte(out.CUDAVersion)) > MaxProviderHardwareCUDAVersionBytes {
+		out.CUDAVersion = truncateUTF8Bytes(out.CUDAVersion, MaxProviderHardwareCUDAVersionBytes)
+	}
 	if out.Chip == "" && out.BandwidthGBPerSec == 0 && out.NetworkPowerKW == 0 &&
-		out.GPUCoresTotal == 0 && out.CPUCoresTotal == 0 {
+		out.GPUCoresTotal == 0 && out.CPUCoresTotal == 0 &&
+		out.GPUVendor == "" && out.GPUModel == "" && out.GPUVRAMGB == 0 &&
+		out.GPUCount == 0 && out.GPUDriverVersion == "" && out.CUDAVersion == "" {
 		return nil
 	}
 	return &out

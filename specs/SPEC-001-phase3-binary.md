@@ -5443,11 +5443,11 @@ these members, all required:
 | Member | Type | Rule |
 |---|---|---|
 | `version` | string | Exactly `engine-profile-v1`. |
-| `engine_family` | string | `native_mtp` when native MTP is active for the session's model (SPEC-048 status mode `active`); else `continuous_batching` when continuous batching is active (SPEC-038); else `general_mlx`. |
+| `engine_family` | string | `native_mtp` when native MTP is active for the session's model (SPEC-048 status mode `active`); else `continuous_batching` when continuous batching is active (SPEC-038); else `general_mlx`; or non-Apple runtime family `vllm`, `sglang`, or `llamacpp` (with `native_mtp_active: false`, #37 P1). |
 | `cb_granted_slots` | integer | Slots the continuous-batching scheduler currently grants, 0 when it is not active. Range 0..256. |
 | `native_mtp_active` | boolean | `true` exactly when the SPEC-048 status mode is `active`. |
-| `chip_class` | string | `mN`, `mN_pro`, `mN_max` or `mN_ultra` for an Apple M-series chip with generation N in 1..9, derived from the local chip name; `unknown` otherwise. |
-| `ram_class_gb` | integer | The largest of 8, 16, 24, 32, 48, 64, 96, 128, 192, 256, 512 not above the reported `ram_gb`; 8 when `ram_gb` is below 8. |
+| `chip_class` | string | `mN`, `mN_pro`, `mN_max` or `mN_ultra` for an Apple M-series chip with generation N in 1..9; canonical non-Apple GPU class matching `^(nvidia\|amd\|intel)_[a-z0-9][a-z0-9_]{0,38}$` (#37 P1); or `unknown`. |
+| `ram_class_gb` | integer | The largest of 8, 12, 16, 24, 32, 40, 48, 64, 80, 96, 128, 141, 160, 192, 256, 320, 512, 640, 768, 1024, 1536, 2048 not above the reported `ram_gb`/VRAM; 8 when below 8. |
 | `max_stable_context_tokens` | integer | The context length the provider serves for this model, equal to the heartbeat `max_context_tokens`. Range 0..10000000. |
 
 A provider serving through an external loopback runtime (SPEC-046-R002

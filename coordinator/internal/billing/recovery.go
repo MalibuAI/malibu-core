@@ -11,7 +11,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/augstar/macprovider-coordinator/internal/modelidentity"
 	"github.com/augstar/macprovider-coordinator/internal/poolmanifest"
 	"github.com/augstar/macprovider-coordinator/internal/sqliteutil"
 )
@@ -869,13 +868,13 @@ func (s *Store) recoveredLoopbackAttemptBillable(ctx context.Context, tx *sql.Tx
 		// transaction (already read for a pool_manifest route).
 		return fenceHeld || s.poolAttestationFenceHolds(ctx, tx, &verified.fence)
 	}
-	if runtimeSource.String == "llamacpp_loopback" {
-		return verifiedNVIDIALoopbackRecoverableTx(ctx, tx, id, prompt, reportedPrompt, completion)
+	if IsVerifiedNVIDIALoopbackRuntimeSource(runtimeSource.String) {
+		return verifiedNVIDIALoopbackRecoverableTx(ctx, tx, id, runtimeSource.String, prompt, reportedPrompt, completion)
 	}
 	return false
 }
 
-func verifiedNVIDIALoopbackRecoverableTx(ctx context.Context, tx *sql.Tx, id SettlementReceiptIdentity, prompt, reportedPrompt, completion *int64) bool {
+func verifiedNVIDIALoopbackRecoverableTx(ctx context.Context, tx *sql.Tx, id SettlementReceiptIdentity, runtimeSource string, prompt, reportedPrompt, completion *int64) bool {
 	route, _, err := loadSettlementRouteSnapshotConn(ctx, tx, id)
 	if err != nil {
 		return false
@@ -883,9 +882,9 @@ func verifiedNVIDIALoopbackRecoverableTx(ctx context.Context, tx *sql.Tx, id Set
 	if route.RouteSnapshotMode != RouteSnapshotModeEnforce ||
 		route.PoolID != "" ||
 		route.RuntimeSource != "" ||
-		route.ExpectedCatalogModelHashAlgorithm != modelidentity.GGUFFileV1 ||
+		!VerifiedNVIDIALoopbackRuntimeAllowsAlgorithm(runtimeSource, route.ExpectedCatalogModelHashAlgorithm) ||
 		route.ArtifactID == "" ||
-		route.ArtifactHashAlgorithm != modelidentity.GGUFFileV1 ||
+		route.ArtifactHashAlgorithm != route.ExpectedCatalogModelHashAlgorithm ||
 		route.ArtifactFeedSHA256 == "" ||
 		route.ArtifactFeedSignerKeyID == "" ||
 		route.ArtifactCandidateCatalogSHA256 == "" {
@@ -972,7 +971,7 @@ SELECT DISTINCT COALESCE(rl.account_id, ''), lpis.request_id, lpis.attempt_n, lp
     ON rl.request_id = lpis.request_id
    AND rl.provider_assigned_id = lpis.provider_assigned_id
 	 WHERE rl.id IN (`+clause+`)
-	   AND lpis.runtime_source IN ('ollama_loopback','lmstudio_loopback','llamacpp_loopback','openai_compatible_loopback','mlxlm_loopback','omlx_loopback','tensorfold_loopback','vllm_loopback')
+	   AND lpis.runtime_source IN ('ollama_loopback','lmstudio_loopback','llamacpp_loopback','openai_compatible_loopback','mlxlm_loopback','omlx_loopback','tensorfold_loopback','vllm_loopback','sglang_loopback')
    AND NOT EXISTS (
        SELECT 1 FROM ledger_request_credits lrc
         WHERE lrc.request_id = lpis.request_id

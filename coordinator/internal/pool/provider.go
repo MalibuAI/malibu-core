@@ -1054,23 +1054,35 @@ func (p Provider) shardMemberAdmissible() bool {
 	return (p.State == StateReady || p.State == StateBusy) && !p.capacitySafetyHold
 }
 
+// IsVerifiedNVIDIALoopbackRuntimeSource delegates to modelidentity (ADR-002).
+func IsVerifiedNVIDIALoopbackRuntimeSource(runtimeSource string) bool {
+	return modelidentity.IsVerifiedNVIDIALoopbackRuntimeSource(runtimeSource)
+}
+
+// VerifiedNVIDIALoopbackRuntimeAllowsAlgorithm delegates to modelidentity (ADR-002).
+func VerifiedNVIDIALoopbackRuntimeAllowsAlgorithm(runtimeSource, algorithm string) bool {
+	return modelidentity.VerifiedNVIDIALoopbackRuntimeAllowsAlgorithm(runtimeSource, algorithm)
+}
+
 // VerifiedNVIDIALoopbackIdentityValid checks that a VerifiedNVIDIALoopback
-// session currently holds a verified catalog GGUF artifact identity under
-// llamacpp_loopback with a positive artifact MinRAMGB.
+// session currently holds a verified catalog artifact identity matching its
+// runtime source (GGUF/split-GGUF for llamacpp_loopback; SafetensorsManifestV1
+// for vllm_loopback / sglang_loopback) with a positive artifact MinRAMGB.
 func (p Provider) VerifiedNVIDIALoopbackIdentityValid() bool {
+	alg := strings.TrimSpace(p.ModelHashAlgorithm)
 	if !p.VerifiedNVIDIALoopback ||
-		p.RuntimeSource != "llamacpp_loopback" ||
-		strings.TrimSpace(p.ModelHashAlgorithm) != modelidentity.GGUFFileV1 ||
+		!IsVerifiedNVIDIALoopbackRuntimeSource(p.RuntimeSource) ||
+		!VerifiedNVIDIALoopbackRuntimeAllowsAlgorithm(p.RuntimeSource, alg) ||
 		p.HashStatus != HashStatusVerified ||
 		p.ArtifactIdentity == nil {
 		return false
 	}
 	m := p.ArtifactIdentity.Member
-	return m.HashAlgorithm == modelidentity.GGUFFileV1 &&
+	return m.HashAlgorithm == alg &&
 		strings.EqualFold(strings.TrimSpace(p.ModelHash), strings.TrimSpace(m.Hash)) &&
 		m.RuntimeStatus == "recommendable" &&
 		m.MinRAMGB > 0 &&
-		m.AllowsRuntimeSource("llamacpp_loopback")
+		m.AllowsRuntimeSource(strings.TrimSpace(p.RuntimeSource))
 }
 
 // VerifiedNVIDIALoopbackArtifactMinRAMGB returns the verified artifact's own

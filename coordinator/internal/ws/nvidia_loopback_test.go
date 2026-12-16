@@ -787,3 +787,96 @@ func TestVerifiedNVIDIALoopback_ArtifactMinRAMAndHashGating(t *testing.T) {
 		t.Fatalf("revalidation after candidate catalog removed = (%v, %q), want (true, autotune_catalog_unavailable)", stale, reason)
 	}
 }
+
+func TestVerifiedNVIDIALoopback_VLLMSGLangAndSplitGGUFAdmission(t *testing.T) {
+	const mlxHash = "3975387f249977e5e8bfb7ed0d352f8258ac3d630f961ce1dd952f428ee7216a"
+	fp8Hash := strings.Repeat("5", 64)
+	splitHash := strings.Repeat("6", 64)
+
+	catalogJSON := `{
+		"version":"test-nv-v2-1",
+		"policy_version":"pol-1",
+		"generated_at":"2026-09-10T00:00:00Z",
+		"source":"operator_curated_autotune_candidate_catalog",
+		"rows":{"big":{
+			"model_id":"meta-llama/llama-3.3-70b-instruct",
+			"model_revision":"rev-a",
+			"model_sha256":"` + mlxHash + `",
+			"min_ram_gb":96,
+			"min_bandwidth_tier":"C",
+			"bench_gate":{"min_sustained_tps":10,"max_4k_ttft_ms":5000},
+			"runtime_status":"recommendable"
+		}}
+	}`
+	members := []artifactidentity.Member{
+		{ModelKey: "big", ModelID: "meta-llama/llama-3.3-70b-instruct", ArtifactID: "fp8-vllm", HashAlgorithm: modelidentity.SafetensorsManifestV1, Hash: fp8Hash, RuntimeStatus: "recommendable", MinRAMGB: 72, AllowedRuntimeSources: "sglang_loopback,vllm_loopback"},
+		{ModelKey: "big", ModelID: "meta-llama/llama-3.3-70b-instruct", ArtifactID: "gguf-split", HashAlgorithm: modelidentity.GGUFSplitManifestV1, Hash: splitHash, RuntimeStatus: "recommendable", MinRAMGB: 48, AllowedRuntimeSources: "llamacpp_loopback"},
+	}
+	profiles := map[string]onboarding.VerifiedHardwareProfile{
+		"nv-h100": {
+			ProviderID:      "nv-h100",
+			ChipNormalized:  "nvidia h100 80gb",
+			UnifiedMemoryGB: 80,
+			Verified:        true,
+		},
+	}
+	srv, catalog, _ := newNVIDIALoopbackGateTestServer(t, catalogJSON, members, profiles)
+	rowID, _ := catalog.RowIdentity("big")
+
+	admit := func(rt, alg, hash string) (*pool.Provider, bool) {
+		serverConn, peerConn := net.Pipe()
+		go func() {
+			_, _ = io.Copy(io.Discard, peerConn)
+			_ = peerConn.Close()
+		}()
+		t.Cleanup(func() { _ = serverConn.Close() })
+		return srv.prepareProviderAdmission(serverConn, providerAuth{validated: true, providerID: "nv-h100"}, Hello{
+			Type:                   "hello",
+			Version:                1,
+			ProviderID:             "nv-h100",
+			Hostname:               "host-h100",
+			ModelID:                "meta-llama/llama-3.3-70b-instruct",
+			ModelHash:              hash,
+			ModelHashAlgorithm:     alg,
+			RuntimeSource:          rt,
+			RAMGB:                  80,
+			MaxContextTokens:       131072,
+			MaxConcurrency:         16,
+			BinaryVersion:          "0.2.0",
+			CatalogReleaseID:       catalog.Version,
+			CatalogPolicyVersion:   catalog.PolicyVersion,
+			CandidateCatalogSHA256: catalog.SHA256,
+			CatalogSignerKeyID:     "k1",
+			CandidateRowIdentity:   rowID,
+		})
+	}
+
+	for _, tc := range []struct {
+		name, rt, alg, hash string
+		wantAdmitted        bool
+	}{
+		{"vllm safetensors fits 80GB (MLX row 96GB)", "vllm_loopback", modelidentity.SafetensorsManifestV1, fp8Hash, true},
+		{"sglang safetensors fits 80GB", "sglang_loopback", modelidentity.SafetensorsManifestV1, fp8Hash, true},
+		{"llamacpp split gguf fits 80GB", "llamacpp_loopback", modelidentity.GGUFSplitManifestV1, splitHash, true},
+		{"vllm with split gguf rejected", "vllm_loopback", modelidentity.GGUFSplitManifestV1, splitHash, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			entry, ok := admit(tc.rt, tc.alg, tc.hash)
+			if !ok {
+				t.Fatalf("prepareProviderAdmission returned ok=false")
+			}
+			if tc.wantAdmitted {
+				if entry.AdmissionSandboxed || !entry.VerifiedNVIDIALoopback || entry.AdmissionCeilingExcluded || !entry.RoutingEligible() {
+					t.Fatalf("expected routable verified NVIDIA session, got sandboxed=%v verifiedNV=%v excluded=%v routable=%v",
+						entry.AdmissionSandboxed, entry.VerifiedNVIDIALoopback, entry.AdmissionCeilingExcluded, entry.RoutingEligible())
+				}
+				if stale, reason := srv.verifiedNVIDIALoopbackStaleVerdict(context.Background(), *entry); stale || reason != "nvidia_profile_verified" {
+					t.Fatalf("revalidation = (%v, %q), want (false, nvidia_profile_verified)", stale, reason)
+				}
+			} else if !entry.AdmissionSandboxed || entry.VerifiedNVIDIALoopback || entry.RoutingEligible() {
+				t.Fatalf("mismatched runtime/alg must stay sandboxed, got sandboxed=%v verifiedNV=%v routable=%v",
+					entry.AdmissionSandboxed, entry.VerifiedNVIDIALoopback, entry.RoutingEligible())
+			}
+		})
+	}
+}

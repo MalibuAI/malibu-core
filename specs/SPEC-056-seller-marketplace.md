@@ -17,16 +17,35 @@ Issue: https://github.com/MalibuAI/malibu-core/issues/212
   "supersedes": [],
   "depends_on": ["SPEC-005", "SPEC-006", "SPEC-052"],
   "implementation_status": "partial",
-  "production_status": "not-deployed",
-  "last_reconciled_commit": null,
-  "last_reconciled_at": null,
-  "evidence": [],
+  "production_status": "partially-deployed",
+  "last_reconciled_commit": "98e9e73a5fa98290265e6be15d752fbeedc928ce",
+  "last_reconciled_at": "2026-12-16",
+  "evidence": [
+    {
+      "artifact": "commit:98e9e73a5fa98290265e6be15d752fbeedc928ce",
+      "source": "deploy/tee/docker-compose.prod.yaml",
+      "captured_at": "2026-12-16",
+      "expires_at": "2027-03-16"
+    },
+    {
+      "artifact": "commit:dd24ba8b783557a47584e108a05c9b122e03d66c",
+      "source": "deploy/tee/docker-compose.prod.yaml",
+      "captured_at": "2026-12-16",
+      "expires_at": "2027-03-16"
+    },
+    {
+      "artifact": "commit:15105e4953649cb1e5ac8141cd7888d8ac5fe644",
+      "source": "deploy/tee/docker-compose.prod.yaml",
+      "captured_at": "2026-12-16",
+      "expires_at": "2027-03-16"
+    }
+  ],
   "requirement_id_migration": "complete",
   "gap": {
     "verdict": "DECISION_REQUIRED",
     "owner": "@Augustas11",
     "issue": "https://github.com/Augustas11/macprovider/issues/2804",
-    "rationale": "SPEC-056 v0.4.14 adds 17 live-routable Tier 2 OpenAI-compatible routers and compute hosts (verified: false) to CuratedProviders() (R002), on main, not deployed. v0.4.13 expands the curated allowlist with 12 Tier 1 OpenAI-compatible providers and adds a verified boolean to ProviderSpec and GET /v1/seller/providers (R002), on main, not deployed. v0.4.12 adds Console session keys (24 h TTL, oldest-session eviction at the 20-key cap) and DELETE /v1/seller/auth/keys/current (R003), on main, not deployed. v0.4.11 adds discount pricing (whole-number 5-80% off the rate card, per model, 5% minimum fee) and server-enforced resale acknowledgements stored per offer (R003, R004), on main, not deployed. v0.4.10: the probe and passive health tell an out-of-quota provider account from a rate limit (R002, R004), on main, not deployed. v0.4.9: the Gateway R009 stolen-key report route and automatic freeze are on main, not deployed. v0.4.8: the Gateway R008 deny list is on main, not deployed. v0.4.7 lists in GET /v1/seller/providers only providers a seller can use now (R002). v0.4.6: the vault, allowlist, prober, order book, seller routing, /v1/seller/* routes and startup wiring (seller_marketplace.enabled, seller_marketplace_off kill switch) are on main with the Coordinator seller ledger (SPEC-005 Appendix H). v0.4.1 permits self_serve: true in prod under the open-beta override. v0.4.0 adds partner and open tracks, trust levels, holds and ceilings (R007), R008 and R009. On main, not deployed: the Coordinator tracks, holds and caps (v0.4.2), freeze, unfreeze and void (v0.4.3), the moving-up job (v0.4.4), the Gateway ledger reads with the seller-facing frozen flag (v0.4.5), and the Gateway order book use of R007 with ceilings and the self_serve startup gate (v0.4.6). Not implemented: R008 provider-account binding and the R009 freeze notice email."
+    "rationale": "SPEC-056 v0.4.12 is partially deployed in production (reconciled at commit 98e9e73a, Gateway image e7f3882f, Coordinator v1.8.351). v0.4.13-v0.4.14 (Tier 1 and Tier 2 OpenAI-compatible providers and verified flag on GET /v1/seller/providers, R002) are on main, not deployed. Remaining open gaps: R008 provider-account binding and the R009 freeze notice email."
   }
 }
 ```
@@ -809,7 +828,12 @@ Mappings live in `specs/CONFORMANCE.json`. Every requirement maps to code on
 
 ## 6. Evidence
 
-None yet.
+All commits below are merged on `main` in this repository (`MalibuAI/malibu-core`), modifying `deploy/tee/docker-compose.prod.yaml`; reconciliation date `2026-12-16` UTC is validated by `scripts/check_spec_governance.py`:
+
+- `commit:15105e4953649cb1e5ac8141cd7888d8ac5fe644` (`deploy/tee/docker-compose.prod.yaml`, PR #271): enables `seller_marketplace.enabled: true` and `self_serve: true` in production under the SPEC-056 v0.4.1 open-beta override.
+- `commit:dd24ba8b783557a47584e108a05c9b122e03d66c` (`deploy/tee/docker-compose.prod.yaml`, PR #283): wires the R006/R007 ledger-track sync, open-track ceilings, and fail-closed `self_serve` startup gate in production compose.
+- `commit:98e9e73a5fa98290265e6be15d752fbeedc928ce` (`deploy/tee/docker-compose.prod.yaml`, PR #299, captured 2026-12-16): pins production TEE Gateway image `e7f3882f` (SPEC-056 v0.4.12).
+- Live check (2026-12-16 UTC): `GET https://api.malibu.tech/v1/seller/providers` confirms `self_serve: true` and `seller_terms_version: "2026-12-16-v1"` alongside Coordinator `v1.8.351`.
 
 ## 7. Current contract notes
 

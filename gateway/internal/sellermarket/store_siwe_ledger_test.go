@@ -478,6 +478,45 @@ func TestSellerKeyExpiryColumnBackfill(t *testing.T) {
 	if k, ok, _ := s.LookupSellerAPIKeyByHash(ctx, "h_old_cli", now); !ok || !k.ExpiresAt.IsZero() {
 		t.Fatalf("a CLI key must keep no expiry: %v %+v", ok, k)
 	}
+	// An older colour, sharing the database after the column exists, mints
+	// Console keys without expiry; the next start fixes them, and expired
+	// session keys are marked revoked so an older image refuses them too.
+	for _, k := range []struct {
+		id  string
+		age time.Duration
+	}{{"overlap_old", 30 * time.Hour}, {"overlap_new", time.Hour}} {
+		if _, err := s.db.ExecContext(ctx, `INSERT INTO seller_api_keys (id, seller_account_id, wallet_address, key_prefix, key_hash, label, status, created_at) VALUES (?, 'a', '', '', ?, ?, 'active', ?)`,
+			k.id, "h_"+k.id, SellerSessionKeyLabel, formatFixedTime(now.Add(-k.age))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = s.Close()
+	s, err = OpenStore(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	status := func(id string) (st, exp string) {
+		if err := s.db.QueryRowContext(ctx, `SELECT status, COALESCE(expires_at, '') FROM seller_api_keys WHERE id = ?`, id).Scan(&st, &exp); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	for id, want := range map[string]string{"old_console": "revoked", "overlap_old": "revoked", "overlap_new": "active", "old_cli": "active"} {
+		if st, _ := status(id); st != want {
+			t.Fatalf("%s status = %s, want %s", id, st, want)
+		}
+	}
+	if _, exp := status("overlap_new"); exp == "" {
+		t.Fatal("a Console key minted by an older colour must get an expiry at the next start")
+	}
+	if _, exp := status("old_cli"); exp != "" {
+		t.Fatal("a CLI key must keep no expiry")
+	}
+	// A zero lookup time never makes expired keys live.
+	if _, ok, _ := s.LookupSellerAPIKeyByHash(ctx, "h_overlap_old", time.Time{}); ok {
+		t.Fatal("zero time revived an expired key")
+	}
 }
 
 type ledgerStub struct {

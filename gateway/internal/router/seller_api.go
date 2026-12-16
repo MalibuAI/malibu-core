@@ -209,6 +209,12 @@ func (s *Server) sellerRoute(methods []string) http.Handler {
 			return
 		}
 		sm := s.sellerMarket.Load()
+		if sm != nil && r.URL.Path == "/v1/seller/auth/keys/current" {
+			// Revoking only lowers access, so Sign out works while the
+			// marketplace kill switch is on.
+			s.handleSellerRevokeCurrentKey(w, r, sm)
+			return
+		}
 		if sm == nil || s.sellerMarketplacePaused() {
 			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "seller_marketplace_unavailable", "Seller marketplace is not enabled")
 			return
@@ -229,9 +235,6 @@ func (s *Server) sellerRoute(methods []string) http.Handler {
 			return
 		case "auth/keys":
 			s.handleSellerMintKey(w, r, sm)
-			return
-		case "auth/keys/current":
-			s.handleSellerRevokeCurrentKey(w, r, sm)
 			return
 		case "reports/stolen-key":
 			s.handleSellerStolenKeyReport(w, r, sm)

@@ -419,23 +419,23 @@ var offerAckColumns = []struct{ name, ddl string }{
 
 // ensureSellerKeyExpiryColumn adds seller_api_keys.expires_at (NULL = no
 // expiry) outside the versioned migrations, so an older image, which names
-// its columns, still opens and writes the database.
+// its columns, still opens and writes the database. On every start it then
+// gives the session lifetime to active Console keys without an expiry
+// (minted before v0.4.12, or by an older colour during an overlap or
+// rollback) and marks session keys already past expiry revoked, so an older
+// image never accepts them again.
 func (s *Store) ensureSellerKeyExpiryColumn(ctx context.Context) error {
 	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		var n int
 		if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('seller_api_keys') WHERE name = 'expires_at'`).Scan(&n); err != nil {
 			return fmt.Errorf("read seller_api_keys columns: %w", err)
 		}
-		if n > 0 {
-			return nil
+		if n == 0 {
+			if _, err := conn.ExecContext(ctx, `ALTER TABLE seller_api_keys ADD COLUMN expires_at TEXT`); err != nil {
+				return fmt.Errorf("add seller_api_keys.expires_at: %w", err)
+			}
 		}
-		if _, err := conn.ExecContext(ctx, `ALTER TABLE seller_api_keys ADD COLUMN expires_at TEXT`); err != nil {
-			return fmt.Errorf("add seller_api_keys.expires_at: %w", err)
-		}
-		// Once, with the column: Console keys minted before session keys
-		// existed get the session lifetime from their creation time, so
-		// they stop filling the key cap.
-		rows, err := conn.QueryContext(ctx, `SELECT id, created_at FROM seller_api_keys WHERE label = ? AND status = ?`, SellerSessionKeyLabel, SellerKeyStatusActive)
+		rows, err := conn.QueryContext(ctx, `SELECT id, created_at FROM seller_api_keys WHERE label = ? AND status = ? AND (expires_at IS NULL OR expires_at = '')`, SellerSessionKeyLabel, SellerKeyStatusActive)
 		if err != nil {
 			return fmt.Errorf("read console seller keys: %w", err)
 		}
@@ -454,13 +454,30 @@ func (s *Store) ensureSellerKeyExpiryColumn(ctx context.Context) error {
 			return err
 		}
 		for _, k := range old {
+			// An unparseable created_at gives an expiry in year 1: expired.
 			exp := parseTime(k.created).Add(SellerSessionKeyTTL)
 			if _, err := conn.ExecContext(ctx, `UPDATE seller_api_keys SET expires_at = ? WHERE id = ?`, formatFixedTime(exp), k.id); err != nil {
 				return fmt.Errorf("expire console seller key: %w", err)
 			}
 		}
-		return nil
+		return revokeExpiredSellerKeys(ctx, conn, "", time.Now().UTC())
 	})
+}
+
+// revokeExpiredSellerKeys marks active keys past their expiry revoked (all
+// accounts when account is empty), so an older image, which ignores
+// expires_at, refuses them too.
+func revokeExpiredSellerKeys(ctx context.Context, conn *sql.Conn, account string, now time.Time) error {
+	q := `UPDATE seller_api_keys SET status = ? WHERE status = ? AND expires_at IS NOT NULL AND expires_at != '' AND expires_at <= ?`
+	args := []any{SellerKeyStatusRevoked, SellerKeyStatusActive, formatFixedTime(now.UTC())}
+	if account != "" {
+		q += ` AND seller_account_id = ?`
+		args = append(args, account)
+	}
+	if _, err := conn.ExecContext(ctx, q, args...); err != nil {
+		return fmt.Errorf("revoke expired seller keys: %w", err)
+	}
+	return nil
 }
 
 // ensureOfferAckColumns adds any missing offerAckColumns. It runs in an
@@ -1159,6 +1176,15 @@ func (s *Store) ConsumeSIWEChallenge(ctx context.Context, nonce string, now time
 // time (the expires_at text is fixed width, so text order is time order).
 const sellerKeyLive = `status = 'active' AND (expires_at IS NULL OR expires_at = '' OR expires_at > ?)`
 
+// liveAt is the bound time for sellerKeyLive. A zero time would format as ""
+// and make every expired key live, so it falls back to the wall clock.
+func liveAt(now time.Time) string {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	return formatFixedTime(now.UTC())
+}
+
 // SaveSellerAPIKey stores a minted key hash, refusing once the account holds
 // MaxActiveSellerKeysPerAccount live keys. A session key (ExpiresAt set) at
 // the cap revokes the account's oldest live session keys to make room, so a
@@ -1172,6 +1198,9 @@ func (s *Store) SaveSellerAPIKey(ctx context.Context, k SellerAPIKey) (evicted [
 	now := formatFixedTime(k.CreatedAt)
 	err = s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		evicted = nil
+		if err := revokeExpiredSellerKeys(ctx, conn, k.SellerAccount, k.CreatedAt); err != nil {
+			return err
+		}
 		var n int
 		if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM seller_api_keys WHERE seller_account_id = ? AND `+sellerKeyLive, k.SellerAccount, now).Scan(&n); err != nil {
 			return err
@@ -1224,7 +1253,7 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 // LookupSellerAPIKeyByHash returns the key with keyHash that is live
 // (active, unexpired) at now, if any.
 func (s *Store) LookupSellerAPIKeyByHash(ctx context.Context, keyHash string, now time.Time) (SellerAPIKey, bool, error) {
-	k, err := scanSellerKey(s.db.QueryRowContext(ctx, sellerKeySelectCols+` WHERE key_hash = ? AND `+sellerKeyLive, keyHash, formatFixedTime(now.UTC())))
+	k, err := scanSellerKey(s.db.QueryRowContext(ctx, sellerKeySelectCols+` WHERE key_hash = ? AND `+sellerKeyLive, keyHash, liveAt(now)))
 	if errors.Is(err, sql.ErrNoRows) {
 		return SellerAPIKey{}, false, nil
 	}
@@ -1269,7 +1298,7 @@ func (s *Store) RevokeSellerAPIKey(ctx context.Context, sellerAccountID, keyID s
 // (the bearer revoking itself).
 func (s *Store) RevokeSellerAPIKeyByHash(ctx context.Context, keyHash string, now time.Time) error {
 	res, err := s.db.ExecContext(ctx, `UPDATE seller_api_keys SET status = ? WHERE key_hash = ? AND `+sellerKeyLive,
-		SellerKeyStatusRevoked, keyHash, formatFixedTime(now.UTC()))
+		SellerKeyStatusRevoked, keyHash, liveAt(now))
 	if err != nil {
 		return err
 	}

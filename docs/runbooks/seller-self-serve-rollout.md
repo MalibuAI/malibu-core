@@ -233,12 +233,20 @@ with any other label (CLI, agents) never expire and are refused at the cap,
 as before. The Console revokes its key on Sign out with
 `DELETE /v1/seller/auth/keys/current`.
 
-- **Mixed colours.** An older image ignores expiry: it still accepts an
-  expired session key and counts it toward the cap. Revoked keys (Sign out
-  or eviction) are refused on every colour. Keep the overlap short.
-- **Existing keys.** The first v0.4.12 start adds the `expires_at` column
-  and gives every active `Malibu Console` key an expiry 24 h after its
-  creation time, so old Console keys stop counting toward the cap and a
-  locked-out Console seller can sign in again. Older keys with other labels
-  keep no expiry.
+- **Mixed colours.** An older image ignores expiry: it accepts a session
+  key that expired since the last v0.4.12 start or mint for that seller,
+  and counts it toward the cap. A Console key an older colour mints has no
+  expiry until the next v0.4.12 start. Revoked keys (Sign out or eviction)
+  are refused on every colour, and an older colour has no revoke route
+  (Sign out there only clears the tab). Keep the overlap short.
+- **Every start.** v0.4.12 adds the `expires_at` column if needed, gives
+  every active `Malibu Console` key without an expiry one 24 h after its
+  creation time, and marks session keys past expiry revoked. Old Console
+  keys stop counting toward the cap, so a locked-out Console seller can sign
+  in again. Keys with other labels keep no expiry.
 - **Rollback.** The `expires_at` column stays and older images ignore it.
+  Before an older image takes traffic, revoke session keys that expired
+  since the last start so it cannot accept them:
+  `UPDATE seller_api_keys SET status = 'revoked' WHERE status = 'active' AND expires_at IS NOT NULL AND expires_at != '' AND expires_at <= strftime('%Y-%m-%dT%H:%M:%S.000000000Z', 'now');`
+- **Kill switch.** Sign out (the revoke route) keeps working while
+  `seller_marketplace_off` is on; every other seller route answers `503`.

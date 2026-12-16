@@ -206,8 +206,14 @@ Contract for the public routes. On `main` since v0.2.0; no environment enables t
   "key_id"}`); any other bearer, or a revoked or expired key, gets
   `401 invalid_seller_key`. The Console calls it on Sign out and ignores a
   failure. An expired or revoked key gets `401 invalid_seller_key` on every
-  seller route, which ends the Console session. Upgrading gives existing active
-  `Malibu Console` keys the same 24 h lifetime from their creation time. A seller who signs up this way is on the `open`
+  seller route, which ends the Console session. Every Gateway start gives active
+  `Malibu Console` keys without an expiry (older keys, or keys an older
+  colour minted) the 24 h lifetime from their creation time, and marks
+  session keys past expiry revoked, so an older image refuses them too.
+  `DELETE /v1/seller/auth/keys/current` works while
+  `seller_marketplace_off` is on. Clients MUST NOT send `session: true`
+  until every colour runs v0.4.12: an older Gateway refuses the unknown
+  field with `400`. A seller who signs up this way is on the `open`
   track (R007), so while `seller_marketplace.self_serve` is `false` they can
   sign in but cannot list offers. Seller abuse controls rest on R007-R009,
   not on the sign-in method.

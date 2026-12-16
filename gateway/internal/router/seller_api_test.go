@@ -545,6 +545,29 @@ func TestSellerAPIRevokeCurrentKey(t *testing.T) {
 			t.Fatalf("revoking one key touched another: %d %v", status, out)
 		}
 	}
+	// Sign out still works while the marketplace kill switch is on.
+	e.srv.mu.Lock()
+	e.srv.cfg.KillSwitch.SellerMarketplaceOff = true
+	e.srv.mu.Unlock()
+	if status, out := e.do(t, http.MethodGet, "/v1/seller/offers", cli, nil); status != http.StatusServiceUnavailable {
+		t.Fatalf("seller routes must be off under the kill switch: %d %v", status, out)
+	}
+	if status, out := e.do(t, http.MethodDelete, path, cli, nil); status != http.StatusOK || out["revoked"] != true {
+		t.Fatalf("revoke under the kill switch: %d %v", status, out)
+	}
+	e.srv.mu.Lock()
+	e.srv.cfg.KillSwitch.SellerMarketplaceOff = false
+	e.srv.mu.Unlock()
+	// Past the session lifetime a session key is refused on every seller
+	// route and cannot be revoked; it is already dead.
+	base := time.Now().UTC()
+	e.srv.now = func() time.Time { return base.Add(sellermarket.SellerSessionKeyTTL + time.Minute) }
+	if status, out := e.do(t, http.MethodGet, "/v1/seller/offers", flagged, nil); status != http.StatusUnauthorized || errCode(out) != "invalid_seller_key" {
+		t.Fatalf("an expired session key still authenticates: %d %v", status, out)
+	}
+	if status, _ := e.do(t, http.MethodDelete, path, flagged, nil); status != http.StatusUnauthorized {
+		t.Fatalf("revoking an expired key: %d", status)
+	}
 }
 
 func TestSellerAPILedgerDownFailsClosed(t *testing.T) {

@@ -76,12 +76,15 @@ func (s *Server) rateCardServeSnapshot() rateCardServeState {
 // PublishEconomics publishes a reload's committed pricing table (cfg +
 // snapshotID + usd peg) and, when feeds is non-nil, the served signed feeds
 // in ONE economicsMu write hold, inside the SPEC-047 release publication the
-// feeds observer runs. All fallible and I/O work (feed load, identity-set
-// build, billing snapshot COMMIT) must be done before the call; the hold
-// itself is pure in-memory assignment. With feeds nil only the table
-// switches.
+// feeds observer runs. Preserves any installed routedRateCard.
 func (s *Server) PublishEconomics(cfg config.RewardsConfig, snapshotID int64, usdPerMillionCredits float64, feeds *AutotuneFeeds) {
-	s.PublishEconomicsWithRouted(cfg, nil, snapshotID, usdPerMillionCredits, feeds)
+	if feeds == nil {
+		s.SetBillingConfig(cfg, snapshotID, usdPerMillionCredits)
+		return
+	}
+	s.publishAutotuneFeeds(*feeds, func() {
+		s.setBillingConfigLocked(cfg, snapshotID, usdPerMillionCredits)
+	})
 }
 
 // PublishEconomicsWithRouted publishes rewards, routed_rate_card, snapshotID,

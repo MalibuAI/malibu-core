@@ -976,7 +976,9 @@ func WithSlotQueueConfig(maxPendingPerProvider int, deadline, pollInterval time.
 // snapshot id. A reload that also publishes feeds uses PublishEconomics so the
 // table and the served signed card switch together.
 func (s *Server) SetBillingConfig(cfg config.RewardsConfig, snapshotID int64, usdPerMillionCredits float64) {
-	s.SetBillingConfigWithRouted(cfg, nil, snapshotID, usdPerMillionCredits)
+	s.economicsMu.Lock()
+	defer s.economicsMu.Unlock()
+	s.setBillingConfigLocked(cfg, snapshotID, usdPerMillionCredits)
 }
 
 func (s *Server) SetBillingConfigWithRouted(cfg config.RewardsConfig, routed config.RoutedRateCard, snapshotID int64, usdPerMillionCredits float64) {
@@ -986,8 +988,15 @@ func (s *Server) SetBillingConfigWithRouted(cfg config.RewardsConfig, routed con
 }
 
 // setBillingConfigLocked requires economicsMu held for writing.
+// Preserves the currently-installed routedRateCard so legacy callers cannot wipe it.
 func (s *Server) setBillingConfigLocked(cfg config.RewardsConfig, snapshotID int64, usdPerMillionCredits float64) {
-	s.setBillingConfigWithRoutedLocked(cfg, nil, snapshotID, usdPerMillionCredits)
+	s.billingMu.Lock()
+	defer s.billingMu.Unlock()
+	s.billingCfg = cfg
+	s.billingSnapshotID = snapshotID
+	if usdPerMillionCredits >= 0 && !math.IsNaN(usdPerMillionCredits) && !math.IsInf(usdPerMillionCredits, 0) {
+		s.rateCardUSDPerM = usdPerMillionCredits
+	}
 }
 
 func (s *Server) setBillingConfigWithRoutedLocked(cfg config.RewardsConfig, routed config.RoutedRateCard, snapshotID int64, usdPerMillionCredits float64) {

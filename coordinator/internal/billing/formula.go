@@ -38,31 +38,42 @@ type BilledRow struct {
 	ProviderShareBps          int64
 }
 
+func rateForExactNonDefault(rateCard map[string]RateCardEntry, model string) (RateCardEntry, bool) {
+	if len(rateCard) == 0 || model == "default" {
+		return RateCardEntry{}, false
+	}
+	if entry, ok := rateCard[model]; ok {
+		return entry, true
+	}
+	lowerTrimmed := strings.ToLower(strings.TrimSpace(model))
+	if lowerTrimmed != "" && lowerTrimmed != "default" && lowerTrimmed != model {
+		if entry, ok := rateCard[lowerTrimmed]; ok {
+			slog.Info("rate_card_normalized", "event", "rate_card_normalized", "requested", model, "normalized", lowerTrimmed, "matched", lowerTrimmed)
+			return entry, true
+		}
+	}
+	normalized := NormalizeModelKey(model)
+	if normalized != model && normalized != "default" {
+		if entry, ok := rateCard[normalized]; ok {
+			slog.Info("rate_card_normalized", "event", "rate_card_normalized", "requested", model, "normalized", normalized, "matched", normalized)
+			return entry, true
+		}
+	}
+	if pub := PublicModelIDFor(model); pub != "" && pub != "default" {
+		if entry, ok := rateCard[pub]; ok {
+			slog.Info("rate_card_normalized", "event", "rate_card_normalized", "requested", model, "normalized", pub, "matched", pub)
+			return entry, true
+		}
+	}
+	return RateCardEntry{}, false
+}
+
 func RateFor(rateCard map[string]RateCardEntry, model string) RateCardEntry {
 	if rateCard != nil {
-		if entry, ok := rateCard[model]; ok {
+		if entry, ok := rateForExactNonDefault(rateCard, model); ok {
 			return entry
 		}
-		lowerTrimmed := strings.ToLower(strings.TrimSpace(model))
-		if lowerTrimmed != "" && lowerTrimmed != "default" && lowerTrimmed != model {
-			if entry, ok := rateCard[lowerTrimmed]; ok {
-				slog.Info("rate_card_normalized", "event", "rate_card_normalized", "requested", model, "normalized", lowerTrimmed, "matched", lowerTrimmed)
-				return entry
-			}
-		}
 		normalized := NormalizeModelKey(model)
-		if normalized != model {
-			if entry, ok := rateCard[normalized]; ok {
-				slog.Info("rate_card_normalized", "event", "rate_card_normalized", "requested", model, "normalized", normalized, "matched", normalized)
-				return entry
-			}
-		}
-		if pub := PublicModelIDFor(model); pub != "" && pub != "default" {
-			if entry, ok := rateCard[pub]; ok {
-				slog.Info("rate_card_normalized", "event", "rate_card_normalized", "requested", model, "normalized", pub, "matched", pub)
-				return entry
-			}
-		}
 		if entry, ok := rateCard["default"]; ok {
 			if normalized != model {
 				slog.Info("rate_card_normalized", "event", "rate_card_normalized", "requested", model, "normalized", normalized, "matched", "default")
@@ -83,42 +94,13 @@ func RateForWithRouted(rateCard map[string]RateCardEntry, routed map[string]Rate
 	if len(routed) == 0 {
 		return RateFor(rateCard, model)
 	}
+	if entry, ok := rateForExactNonDefault(rateCard, model); ok {
+		return entry
+	}
+	if entry, ok := rateForExactNonDefault(routed, model); ok {
+		return entry
+	}
 	normalized := NormalizeModelKey(model)
-	if rateCard != nil && model != "default" {
-		if entry, ok := rateCard[model]; ok {
-			return entry
-		}
-		if normalized != model && normalized != "default" {
-			if entry, ok := rateCard[normalized]; ok {
-				slog.Info("rate_card_normalized", "event", "rate_card_normalized", "requested", model, "normalized", normalized, "matched", normalized)
-				return entry
-			}
-		}
-	}
-	if model != "default" {
-		if entry, ok := routed[model]; ok {
-			return entry
-		}
-		lowerTrimmed := strings.ToLower(strings.TrimSpace(model))
-		if lowerTrimmed != "" && lowerTrimmed != "default" && lowerTrimmed != model {
-			if entry, ok := routed[lowerTrimmed]; ok {
-				slog.Info("rate_card_normalized", "event", "rate_card_normalized", "requested", model, "normalized", lowerTrimmed, "matched", lowerTrimmed)
-				return entry
-			}
-		}
-		if normalized != model && normalized != "default" {
-			if entry, ok := routed[normalized]; ok {
-				slog.Info("rate_card_normalized", "event", "rate_card_normalized", "requested", model, "normalized", normalized, "matched", normalized)
-				return entry
-			}
-		}
-		if pub := PublicModelIDFor(model); pub != "" && pub != "default" {
-			if entry, ok := routed[pub]; ok {
-				slog.Info("rate_card_normalized", "event", "rate_card_normalized", "requested", model, "normalized", pub, "matched", pub)
-				return entry
-			}
-		}
-	}
 	if rateCard != nil {
 		if entry, ok := rateCard["default"]; ok {
 			if normalized != model {

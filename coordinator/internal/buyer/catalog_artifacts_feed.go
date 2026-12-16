@@ -246,7 +246,10 @@ func (f AutotuneFeeds) catalogArtifactsEnabled() bool {
 // artifactMinRAMGBMax bounds an artifact's min_ram_gb (1 PiB) identically in
 // the generator, the coordinator, and the CLI, so the generator's global int64
 // parsing limit and float decoding here agree on every verdict.
-const artifactMinRAMGBMax = 1_048_576
+const (
+	artifactMinRAMGBMax         = 1_048_576
+	artifactMaxContextTokensMax = 16_777_216
+)
 
 var (
 	artifactFeedTimestampGrammar  = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:Z|[+-]\d{2}:\d{2})$`)
@@ -406,8 +409,8 @@ func validateCatalogArtifactEntry(label string, entry catalogArtifactEntry) erro
 			return fmt.Errorf("%s: min_memory_gb must be a number in (0, %d]", label, artifactMinRAMGBMax)
 		}
 	}
-	if entry.MaxContextTokens != nil && *entry.MaxContextTokens <= 0 {
-		return fmt.Errorf("%s: max_context_tokens must be a positive integer", label)
+	if entry.MaxContextTokens != nil && (*entry.MaxContextTokens <= 0 || *entry.MaxContextTokens > artifactMaxContextTokensMax) {
+		return fmt.Errorf("%s: max_context_tokens must be an integer in (0, %d]", label, artifactMaxContextTokensMax)
 	}
 	if entry.MinComputeCapability.present && !computeCapabilityPattern.MatchString(entry.MinComputeCapability.value) {
 		return fmt.Errorf("%s: min_compute_capability %q must match ^[1-9][0-9]?\\.[0-9]$", label, entry.MinComputeCapability.value)

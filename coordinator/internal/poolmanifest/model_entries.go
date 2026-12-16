@@ -669,7 +669,8 @@ func RuntimeSourceFormat(runtimeSource string) (string, bool) {
 
 // RuntimeSourceAllowsFormat reports whether runtimeSource may serve an
 // artifact hashed under format (including split GGUF manifests for GGUF
-// runtimes).
+// runtimes, and legacy SnapshotManifestV1 compatibility for pre-v2 signed
+// manifests on vllm_loopback / tensorfold_loopback during rollout).
 func RuntimeSourceAllowsFormat(runtimeSource, format string) bool {
 	primary, ok := RuntimeSourceFormat(runtimeSource)
 	if !ok {
@@ -678,7 +679,14 @@ func RuntimeSourceAllowsFormat(runtimeSource, format string) bool {
 	if format == primary {
 		return true
 	}
-	return primary == ArtifactHashAlgorithmGGUFFileV1 && format == ArtifactHashAlgorithmGGUFSplitManifestV1
+	if primary == ArtifactHashAlgorithmGGUFFileV1 && format == ArtifactHashAlgorithmGGUFSplitManifestV1 {
+		return true
+	}
+	if (runtimeSource == RuntimeSourceVLLMLoopback || runtimeSource == RuntimeSourceTensorFoldLoopback) &&
+		format == ArtifactHashAlgorithmSnapshotManifestV1 {
+		return true
+	}
+	return false
 }
 
 func validPoolModelLicense(license string) bool {

@@ -242,7 +242,8 @@ ARTIFACT_IDENTITY_MATRIX = {
 }
 ARTIFACT_KV_CACHE_DTYPES = frozenset({"auto", "fp16", "bf16", "fp8", "fp8_e4m3", "fp8_e5m2", "q8_0", "q4_0"})
 COMPUTE_CAPABILITY_PATTERN = re.compile(r"^[1-9][0-9]?\.[0-9]$")
-CB_POLICY_ENGINE_FAMILIES = frozenset({"apple_mlx", "cuda_vllm", "cuda_sglang", "cuda_llamacpp"})
+ARTIFACT_MAX_CONTEXT_TOKENS_MAX = 16_777_216
+CB_POLICY_ENGINE_FAMILIES = frozenset({"apple_mlx", "cuda_vllm", "cuda_sglang", "cuda_llamacpp", "cuda_tensorfold"})
 ARTIFACT_VERIFICATION_STATUSES = frozenset({"declared", "verified", "blocked"})
 GGUF_FILE_PATH_PATTERN = re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*\.gguf$")
 # SPEC-023 v0.17.1 rollout gate: the oldest SPEC-023 consumer (provider CLI
@@ -1565,6 +1566,8 @@ def cb_policy_tuple_sha256(
 ) -> str:
     entry_without_digest = dict(entry)
     entry_without_digest.pop("tuple_sha256", None)
+    if entry_without_digest.get("engine_family") in ("", "apple_mlx"):
+        entry_without_digest.pop("engine_family", None)
     identity = {
         "schema_version": CB_POLICY_TUPLE_SCHEMA,
         "release_id": release_id,
@@ -2366,8 +2369,8 @@ def validate_artifact_entry(entry: object, label: str, *, allow_unmeasured_size:
             fail(f"{label}: min_memory_gb must be a number in (0, {ARTIFACT_MIN_RAM_GB_MAX}]")
     if "max_context_tokens" in entry:
         ctx = entry["max_context_tokens"]
-        if not isinstance(ctx, int) or isinstance(ctx, bool) or ctx <= 0:
-            fail(f"{label}: max_context_tokens must be a positive integer")
+        if not isinstance(ctx, int) or isinstance(ctx, bool) or not 0 < ctx <= ARTIFACT_MAX_CONTEXT_TOKENS_MAX:
+            fail(f"{label}: max_context_tokens must be an integer in (0, {ARTIFACT_MAX_CONTEXT_TOKENS_MAX}]")
     if "min_compute_capability" in entry:
         cc = entry["min_compute_capability"]
         if not isinstance(cc, str) or not COMPUTE_CAPABILITY_PATTERN.fullmatch(cc):

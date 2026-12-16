@@ -425,9 +425,16 @@ func TestRuntimeSourceFormatSeparatesCUDASafetensorsFromAppleMLX(t *testing.T) {
 		if !ok || got != ArtifactHashAlgorithmSafetensorsManifestV1 {
 			t.Fatalf("RuntimeSourceFormat(%q) = (%q, %v), want (%q, true)", cudaRT, got, ok, ArtifactHashAlgorithmSafetensorsManifestV1)
 		}
-		if RuntimeSourceAllowsFormat(cudaRT, ArtifactHashAlgorithmSnapshotManifestV1) {
-			t.Fatalf("CUDA runtime %q must not accept Apple MLX SnapshotManifestV1", cudaRT)
+		if RuntimeSourceAllowsFormat(cudaRT, ArtifactHashAlgorithmGGUFFileV1) {
+			t.Fatalf("CUDA safetensors runtime %q must not accept GGUFFileV1", cudaRT)
 		}
+	}
+	if !RuntimeSourceAllowsFormat(RuntimeSourceVLLMLoopback, ArtifactHashAlgorithmSnapshotManifestV1) ||
+		!RuntimeSourceAllowsFormat(RuntimeSourceTensorFoldLoopback, ArtifactHashAlgorithmSnapshotManifestV1) {
+		t.Fatal("vllm_loopback/tensorfold_loopback must retain backward-compatible SnapshotManifestV1 acceptance for pre-v2 signed pool manifests")
+	}
+	if RuntimeSourceAllowsFormat(RuntimeSourceSGLangLoopback, ArtifactHashAlgorithmSnapshotManifestV1) {
+		t.Fatal("new sglang_loopback runtime must not accept Apple MLX SnapshotManifestV1")
 	}
 	for _, mlxRT := range []string{RuntimeSourceNativeMLX, RuntimeSourceMLXLMLoopback, RuntimeSourceOMLXLoopback} {
 		got, ok := RuntimeSourceFormat(mlxRT)

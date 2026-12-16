@@ -162,7 +162,7 @@ func validateContinuousBatchingPolicyEntry(feed continuousBatchingPolicyFeed, in
 	}
 	engineFamily := entry.EngineFamily
 	switch engineFamily {
-	case "", "apple_mlx", "cuda_vllm", "cuda_sglang", "cuda_llamacpp":
+	case "", "apple_mlx", "cuda_vllm", "cuda_sglang", "cuda_llamacpp", "cuda_tensorfold":
 	default:
 		return fmt.Errorf("%s.engine_family %q is unsupported", label, engineFamily)
 	}
@@ -281,7 +281,7 @@ func continuousBatchingTupleSHA256(feed continuousBatchingPolicyFeed, entry cont
 			"live_executable_cdhash":  entry.Provenance.LiveExecutableCDHash,
 		},
 	}
-	if entry.EngineFamily != "" {
+	if entry.EngineFamily != "" && entry.EngineFamily != "apple_mlx" {
 		entryWithoutDigest["engine_family"] = entry.EngineFamily
 	}
 	if entry.EngineFamily == "" || entry.EngineFamily == "apple_mlx" || entry.MetallibSHA256 != "" {

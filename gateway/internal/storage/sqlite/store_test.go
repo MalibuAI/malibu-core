@@ -2350,9 +2350,10 @@ func TestAPIKeyPolicyMigrationAndLegacyWrapperPreservesTrustTier(t *testing.T) {
 	if err := store.ensureAPIKeyAllowedModelsDefaultTrustTierColumn(ctx); err != nil {
 		t.Fatal(err)
 	}
-	// Pre-migration row is backfilled in place with default_trust_tier='standard' and stays synced.
+	// Pre-migration row is invalidated so the next request re-reads its authoritative
+	// default_trust_tier from the coordinator.
 	v, err = store.ValidateAPIKeyHash(ctx, hash)
-	if err != nil || !v.AllowedModelsSynced || v.DefaultTrustTier != "standard" {
-		t.Fatalf("pre-migration row backfill mismatch: %+v %v", v, err)
+	if err != nil || v.AllowedModelsSynced {
+		t.Fatalf("pre-migration row must be unsynced after migration: %+v %v", v, err)
 	}
 }

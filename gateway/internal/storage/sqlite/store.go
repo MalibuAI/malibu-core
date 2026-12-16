@@ -1513,15 +1513,21 @@ func (s *Store) ensureAPIKeyAllowedModelsDefaultTrustTierColumn(ctx context.Cont
 	if hasCol {
 		return nil
 	}
-	// Backfill existing mirror rows in place with 'standard'. The coordinator's
-	// internal /internal/prepaid/key-budgets PUT route is called exclusively by
-	// gateway PATCH /v1/keys/{id}, and prior gateway builds reject unknown
-	// fields (DisallowUnknownFields), so no path writes a non-standard
-	// default_trust_tier before this gateway build starts; any subsequent PATCH
-	// invalidates and rewrites that key's row. Preserving existing rows avoids
-	// a fleet-wide resync burst on upgrade.
-	_, err = s.db.ExecContext(ctx, `ALTER TABLE api_key_allowed_models ADD COLUMN default_trust_tier TEXT NOT NULL DEFAULT 'standard' CHECK (default_trust_tier IN ('standard', 'zdr', 'relay-blind', 'tee'))`)
-	return err
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `ALTER TABLE api_key_allowed_models ADD COLUMN default_trust_tier TEXT NOT NULL DEFAULT 'standard' CHECK (default_trust_tier IN ('standard', 'zdr', 'relay-blind', 'tee'))`); err != nil {
+		return err
+	}
+	// Invalidate pre-migration mirror rows so keys re-sync their authoritative
+	// default_trust_tier from the coordinator (which deploys first per
+	// SPEC-052-R006) on their first post-upgrade request.
+	if _, err := tx.ExecContext(ctx, `DELETE FROM api_key_allowed_models`); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func validMirroredTrustTier(tier string) (string, bool) {

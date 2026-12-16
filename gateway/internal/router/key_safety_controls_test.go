@@ -271,8 +271,8 @@ func TestKeyAllowedModelsAbsentRouteNotPersistedAndInsertOnly(t *testing.T) {
 		t.Fatal("unsynced key must re-read the coordinator")
 	}
 	after, _ := store.ValidateAPIKeyHash(context.Background(), hash)
-	if after.AllowedModelsSynced {
-		t.Fatal("a 404 answer must not be stored as a synced mirror")
+	if after.AllowedModelsSynced || after.DefaultTrustTier != "" {
+		t.Fatalf("a 404 answer must not be stored as a synced mirror: %+v", after)
 	}
 	if err := store.SetAPIKeyAllowedModels(context.Background(), v.KeyID, []string{"new-model"}, "standard", time.Now()); err != nil {
 		t.Fatal(err)

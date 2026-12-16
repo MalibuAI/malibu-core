@@ -3760,14 +3760,12 @@ func (s *Server) handleAnthropicCountTokens(w http.ResponseWriter, r *http.Reque
 		adapter.finish()
 		return
 	}
-	// Apply mirrored default_trust_tier (when already synced locally) if
-	// X-Malibu-Trust is absent, without blocking read-only token counting on
-	// a coordinator round-trip.
-	if _, present, errCode, _ := parseExplicitMalibuTrustHeader(r); !present && errCode == "" && authn.Bearer != nil && authn.Bearer.AllowedModelsSynced {
-		if normTier, valid := normalizeDefaultTrustTier(authn.Bearer.DefaultTrustTier); valid {
-			r = r.WithContext(withTrustTier(r.Context(), normTier))
-		}
+	tier, status, errType, errCode, errMsg := s.resolveRequestTrustTier(r, authn.Bearer)
+	if errCode != "" {
+		writeAnthropicMessagesError(w, status, errType, errCode, errMsg)
+		return
 	}
+	r = r.WithContext(withTrustTier(r.Context(), tier))
 
 	limit := s.policy().Limits.RequestBodyBytes
 	if limit <= 0 {

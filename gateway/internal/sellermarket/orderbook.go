@@ -120,23 +120,25 @@ type OrderBook struct {
 	// seller is routable only once a successful accounts read covered it.
 	policy AccountPolicy
 
-	mu       sync.RWMutex
-	acct     map[string]LedgerAccount // every account the last good read listed
-	covered  map[string]struct{}      // sellers with offers at the last good read
-	group    map[string]int64         // credential group spend on groupDay
-	groupIn  map[string]int           // in-flight requests per credential group
-	leasedFP map[string]leasedKey     // offer ID -> key of its last lease
-	groupDay string
-	now      func() time.Time
-	byModel  map[string][]Offer
-	byID     map[string]Offer
-	inFlight map[string]int
-	rpm      map[string][]time.Time
-	wallet   map[string]cachedWallet
-	gen      uint64
-	floorGen uint64
-	touched  map[string]uint64
-	stats    Stats
+	mu        sync.RWMutex
+	acct      map[string]LedgerAccount // every account the last good read listed
+	covered   map[string]struct{}      // sellers with offers at the last good read
+	group     map[string]int64         // credential group spend on groupDay
+	groupIn   map[string]int           // in-flight requests per credential group
+	leasedFP  map[string]leasedKey     // offer ID -> key of its last lease
+	groupDay  string
+	now       func() time.Time
+	byModel   map[string][]Offer
+	byID      map[string]Offer
+	inFlight  map[string]int
+	rpm       map[string][]time.Time
+	wallet    map[string]cachedWallet
+	gen       uint64
+	floorGen  uint64
+	touched   map[string]uint64
+	stats     Stats
+	demand    map[string]map[string]*modelDemandCounters
+	demandDay string
 
 	stopCh    chan struct{}
 	wg        sync.WaitGroup
@@ -169,6 +171,7 @@ func NewOrderBook(store *Store, vault *Vault, wallets WalletSource, reloadInterv
 		groupIn:        map[string]int{},
 		leasedFP:       map[string]leasedKey{},
 		touched:        map[string]uint64{},
+		demand:         map[string]map[string]*modelDemandCounters{},
 		stopCh:         make(chan struct{}),
 	}
 }

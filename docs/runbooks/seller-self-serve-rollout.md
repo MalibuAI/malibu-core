@@ -195,20 +195,20 @@ table is created outside the versioned seller DB migrations, so an older image
 still opens the shared seller DB and ignores it; while an older colour serves,
 its spend is not counted toward group ceilings.
 
-## 9. Discount pricing and resale acknowledgements (SPEC-056 v0.4.11, updated v0.4.15)
+## 9. Discount pricing and resale acknowledgements (SPEC-056 v0.4.11, updated v0.4.16)
 
 1. Ship the Console that reads `min_discount_percent`, `max_discount_percent`,
    and `seller_terms_version` from `GET /v1/seller/providers` first. It sends
    `discount_percent` and the two acknowledgements only when
    `seller_terms_version` is present, so it works with both 5-50% and 30-95%
    Gateways.
-2. Deploy the v0.4.15 Gateway with `seller_marketplace.max_discount_percent`
+2. Deploy the v0.4.16 Gateway with `seller_marketplace.max_discount_percent`
    unset (50). On store open, any pre-existing active offer using retired
    `buyback` pricing or a discount under 30% (`cost_multiplier_bps > 7000`) is
    automatically paused (`status = 'inactive'`) and excluded from the order
    book until the seller reprices it into 30-95%; `user_version` does not
    change, so no manual DB surgery is needed.
-3. Once every serving colour and every rollback target runs v0.4.15 or later,
+3. Once every serving colour and every rollback target runs v0.4.16 or later,
    set `seller_marketplace.max_discount_percent: 95` and check that
    `GET /v1/seller/providers` reports `min_discount_percent: 30`,
    `max_discount_percent: 95`, `min_multiplier: 0.05`, and
@@ -218,10 +218,10 @@ its spend is not counted toward group ceilings.
 (discount > 50%) at its old 0.90 buyback factor and refuses to update such an
 offer. Pre-v0.4.11 Gateways MUST NEVER serve once >50% discounts exist, and
 `seller_marketplace.max_discount_percent` MUST NOT be raised to 95 until every
-serving colour and rollback target runs v0.4.15 or later. If an older Gateway
+serving colour and rollback target runs v0.4.16 or later. If an older Gateway
 must ever serve again after step 3, first set `max_discount_percent` back to
 50 and pause every offer with `pricing_mode = 'cost_multiplier' AND
-cost_multiplier_bps < 5000` on a v0.4.15+ colour (or directly in the seller
+cost_multiplier_bps < 5000` on a v0.4.16+ colour (or directly in the seller
 DB) before the older image takes traffic.
 
 ## 10. Seller session keys and Sign out (SPEC-056 v0.4.12)

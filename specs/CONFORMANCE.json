@@ -1751,7 +1751,7 @@
         "verdict": "DECISION_REQUIRED",
         "owner": "@Augustas11",
         "issue": "https://github.com/Augustas11/macprovider/issues/2804",
-        "rationale": "SPEC-056 v0.4.12 is partially deployed in production (reconciled at commit 98e9e73a, Gateway image e7f3882f, Coordinator v1.8.351). v0.4.13-v0.4.15 (Tier 1 and Tier 2 OpenAI-compatible providers and verified flag on GET /v1/seller/providers, R002; 30-95% discount range and retired buyback mode, R003/R004) are on main, not deployed. Remaining open gaps: R008 provider-account binding and the R009 freeze notice email."
+        "rationale": "SPEC-056 v0.4.12 is partially deployed in production (reconciled at commit 98e9e73a, Gateway image e7f3882f, Coordinator v1.8.351). v0.4.13-v0.4.16 (Tier 1 and Tier 2 OpenAI-compatible providers and verified flag on GET /v1/seller/providers, R002; privacy-floored market summary, match_best pricing, and per-model demand signals; 30-95% discount range and retired buyback mode, R003/R004) are on main, not deployed. Remaining open gaps: R008 provider-account binding and the R009 freeze notice email."
       }
     }
   ],
@@ -17736,7 +17736,11 @@
         "gateway/internal/router/router_seller.go:trySellerOffers",
         "gateway/internal/router/seller_api.go:offerPricing",
         "gateway/internal/router/seller_api.go:modelDiscountBps",
-        "gateway/internal/sellermarket/store.go:DiscountBps"
+        "gateway/internal/sellermarket/store.go:DiscountBps",
+        "gateway/internal/sellermarket/market_intel.go:MarketSummary",
+        "gateway/internal/sellermarket/market_intel.go:MatchBestDiscount",
+        "gateway/internal/sellermarket/market_intel.go:RecordRoutingOutcome",
+        "gateway/internal/sellermarket/market_intel.go:SellerDemand"
       ],
       "tests": [
         "gateway/internal/sellermarket/orderbook_test.go:TestOrderBookSortsCheapestFirstAndMatchesAliases",
@@ -17750,7 +17754,10 @@
         "gateway/internal/sellermarket/store_pricing_acks_test.go:TestStoreDiscountRangeAndSellerShare",
         "gateway/internal/router/seller_pricing_acks_test.go:TestSellerDiscountCapDefaultsToFifty",
         "gateway/internal/router/seller_pricing_acks_test.go:TestSellerBulkModelDiscountsPriceEachModel",
-        "gateway/internal/sellermarket/store_pricing_acks_test.go:TestSortOffersByPriceDeepDiscountsFirst"
+        "gateway/internal/sellermarket/store_pricing_acks_test.go:TestSortOffersByPriceDeepDiscountsFirst",
+        "gateway/internal/sellermarket/market_intel_test.go:TestMarketSummaryPrivacyFloorAndBucketing",
+        "gateway/internal/sellermarket/market_intel_test.go:TestSellerDemandAndWinRateSignals",
+        "gateway/internal/router/seller_market_intel_test.go:TestSellerProvidersMarketSummaryMatchBestAndDemand"
       ],
       "journeys": [],
       "evidence": [],

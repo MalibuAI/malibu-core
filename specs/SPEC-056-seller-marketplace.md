@@ -1,6 +1,6 @@
 # SPEC-056 - Seller API-Key & Quota Marketplace
 
-**Version:** 0.4.15
+**Version:** 0.4.16
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/MalibuAI/malibu-core/issues/212
@@ -9,7 +9,7 @@ Issue: https://github.com/MalibuAI/malibu-core/issues/212
 {
   "spec_id": "SPEC-056",
   "title": "Seller API-Key & Quota Marketplace",
-  "version": "0.4.15",
+  "version": "0.4.16",
   "path": "specs/SPEC-056-seller-marketplace.md",
   "status": "draft",
   "owner": "@Augustas11",
@@ -374,7 +374,7 @@ Contract for the public routes. On `main` since v0.2.0; no environment enables t
 
 Contract for routing. Not yet implemented in v0.1.0.
 
-- **Pricing modes (updated v0.4.15).** The buyer always pays Malibu's rate
+- **Pricing modes (updated v0.4.16).** The buyer always pays Malibu's rate
   card; the offer sets the seller's share of that charge. Malibu keeps a
   discount of at least 30%, so a seller is paid at most 70%
   (`marketplace_fee_bps` 3000, `MaxCostMultiplierBps` 7000) and at least 5%
@@ -386,7 +386,7 @@ Contract for routing. Not yet implemented in v0.1.0.
     the order book, and cannot be reactivated until repriced into 30-95%.
   - `cost_multiplier`: the seller sets a share of Malibu's reference price in
     `[0.05, 0.70]` (500..7000 bps) to rank earlier.
-- **Discount pricing (v0.4.11, widened v0.4.15).** `discount_percent`, a whole
+- **Discount pricing (v0.4.11, widened v0.4.16).** `discount_percent`, a whole
   number from 30 to `max_discount_percent` (`min_discount_percent` is 30; the
   Console pre-fills `default_discount_percent`, 50), is the seller-facing form
   of `cost_multiplier`: `cost_multiplier_bps = (100 - discount_percent) * 100`.
@@ -398,7 +398,7 @@ Contract for routing. Not yet implemented in v0.1.0.
   `[0.05, 0.70]`. The operator MUST NOT raise `max_discount_percent` above 50
   until every serving colour, and every release a rollback could return to,
   runs v0.4.11 or later (and MUST raise to 95 only once every serving colour
-  and rollback target runs v0.4.15 or later): a pre-v0.4.11 release pays any
+  and rollback target runs v0.4.16 or later): a pre-v0.4.11 release pays any
   stored share below 0.50 at its 0.90 buyback factor and refuses to update
   such an offer.
   It is accepted on `POST /v1/seller/offers`, `POST /v1/seller/offers/bulk`
@@ -848,7 +848,7 @@ All commits below are merged on `main` in this repository (`MalibuAI/malibu-core
 
 ## 8. Changelog and history
 
-- 0.4.15 (2026-12-16): Seller discount range updated to 30-95%
+- 0.4.16 (2026-12-16): Seller discount range updated to 30-95%
   (`MinDiscountPercent` 30, `MaxDiscountPercent` 95, `DefaultDiscountPercent`
   50, `MinCostMultiplierBps` 500, `MaxCostMultiplierBps` 7000,
   `MarketplaceFeeBps` 3000; R003, R004). Retired `buyback` mode on create and
@@ -857,6 +857,25 @@ All commits below are merged on `main` in this repository (`MalibuAI/malibu-core
   store open, excluded from `ListActiveOffers` and `OrderBook`, and require
   repricing into 30-95% before reactivation. `seller_marketplace.max_discount_percent`
   now accepts 0 (50) or `[30, 95]`. On `main`, not deployed.
+- 0.4.15 (2026-12-16): Market intelligence (R003, R004):
+  - `GET /v1/seller/providers` adds `market_summary`, a non-supply-disclosing
+    per-model map `{model_id, best_discount_percent, competition_band}`
+    (`"low"` for 1-2 eligible distinct sellers with `best_discount_percent`
+    bucketed to the nearest 5% increment; `"active"` for 3+ distinct sellers
+    with exact integer `best_discount_percent`; models with 0 eligible offers
+    omitted). No seller identities or exact supply counts are exposed.
+  - `POST /v1/seller/offers`, `POST /v1/seller/offers/bulk`, and `PATCH
+    /v1/seller/offers/{id}` accept `match_best: true` (mutually exclusive with
+    `discount_percent`, `model_discounts`, `pricing_mode`, and
+    `cost_multiplier`; returns `400 invalid_pricing` if mixed). `match_best`
+    resolves each model at write time using the same privacy-floored
+    `market_summary` discount clamped to
+    `[min_discount_percent, max_discount_percent]` (fallback
+    `default_discount_percent`), storing a standard `cost_multiplier` offer.
+  - `GET /v1/seller/earnings` adds `demand_by_model` (per-model daily UTC
+    in-memory counters scoped strictly to the authenticated seller:
+    `requests_won`, `skipped_price`, `skipped_backoff`, `skipped_cap`,
+    `skipped_concurrency`, and `win_rate_pct`). On `main`, not deployed.
 - 0.4.14 (2026-12-16): Added 17 live-routable Tier 2 OpenAI-compatible
   routers and compute hosts (`baseten`, `ollama_cloud`, `morpheus`,
   `cheaperinference`, `jatevo`, `aiflow`, `dolphin`, `blazeapi`, `inferhub`,

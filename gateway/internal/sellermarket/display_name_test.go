@@ -134,7 +134,7 @@ func TestKeyPrefixHints(t *testing.T) {
 		// No single documented prefix: see the comments in CuratedProviders.
 		"zai": "", "zai_coding": "", "mistral": "", "meta_llama": "",
 		"aws_bedrock_mantle": "", "venice": "", "together": "",
-		"akashml": "", "concentrate": "", "bankr": "", "typesafe": "",
+		"akashml": "", "concentrate": "", "bankr": "",
 		"uncensored_ai": "", "mordiem": "", "engy": "", "capminal": "",
 	}
 	for _, p := range CuratedProviders() {

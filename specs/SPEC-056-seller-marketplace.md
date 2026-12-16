@@ -26,7 +26,7 @@ Issue: https://github.com/MalibuAI/malibu-core/issues/212
     "verdict": "DECISION_REQUIRED",
     "owner": "@Augustas11",
     "issue": "https://github.com/Augustas11/macprovider/issues/2804",
-    "rationale": "SPEC-056 v0.4.13 expands the curated allowlist with 13 Tier 1 OpenAI-compatible providers and adds a verified boolean to ProviderSpec and GET /v1/seller/providers (R002), on main, not deployed. v0.4.12 adds Console session keys (24 h TTL, oldest-session eviction at the 20-key cap) and DELETE /v1/seller/auth/keys/current (R003), on main, not deployed. v0.4.11 adds discount pricing (whole-number 5-80% off the rate card, per model, 5% minimum fee) and server-enforced resale acknowledgements stored per offer (R003, R004), on main, not deployed. v0.4.10: the probe and passive health tell an out-of-quota provider account from a rate limit (R002, R004), on main, not deployed. v0.4.9: the Gateway R009 stolen-key report route and automatic freeze are on main, not deployed. v0.4.8: the Gateway R008 deny list is on main, not deployed. v0.4.7 lists in GET /v1/seller/providers only providers a seller can use now (R002). v0.4.6: the vault, allowlist, prober, order book, seller routing, /v1/seller/* routes and startup wiring (seller_marketplace.enabled, seller_marketplace_off kill switch) are on main with the Coordinator seller ledger (SPEC-005 Appendix H). v0.4.1 permits self_serve: true in prod under the open-beta override. v0.4.0 adds partner and open tracks, trust levels, holds and ceilings (R007), R008 and R009. On main, not deployed: the Coordinator tracks, holds and caps (v0.4.2), freeze, unfreeze and void (v0.4.3), the moving-up job (v0.4.4), the Gateway ledger reads with the seller-facing frozen flag (v0.4.5), and the Gateway order book use of R007 with ceilings and the self_serve startup gate (v0.4.6). Not implemented: R008 provider-account binding and the R009 freeze notice email."
+    "rationale": "SPEC-056 v0.4.13 expands the curated allowlist with 12 Tier 1 OpenAI-compatible providers and adds a verified boolean to ProviderSpec and GET /v1/seller/providers (R002), on main, not deployed. v0.4.12 adds Console session keys (24 h TTL, oldest-session eviction at the 20-key cap) and DELETE /v1/seller/auth/keys/current (R003), on main, not deployed. v0.4.11 adds discount pricing (whole-number 5-80% off the rate card, per model, 5% minimum fee) and server-enforced resale acknowledgements stored per offer (R003, R004), on main, not deployed. v0.4.10: the probe and passive health tell an out-of-quota provider account from a rate limit (R002, R004), on main, not deployed. v0.4.9: the Gateway R009 stolen-key report route and automatic freeze are on main, not deployed. v0.4.8: the Gateway R008 deny list is on main, not deployed. v0.4.7 lists in GET /v1/seller/providers only providers a seller can use now (R002). v0.4.6: the vault, allowlist, prober, order book, seller routing, /v1/seller/* routes and startup wiring (seller_marketplace.enabled, seller_marketplace_off kill switch) are on main with the Coordinator seller ledger (SPEC-005 Appendix H). v0.4.1 permits self_serve: true in prod under the open-beta override. v0.4.0 adds partner and open tracks, trust levels, holds and ceilings (R007), R008 and R009. On main, not deployed: the Coordinator tracks, holds and caps (v0.4.2), freeze, unfreeze and void (v0.4.3), the moving-up job (v0.4.4), the Gateway ledger reads with the seller-facing frozen flag (v0.4.5), and the Gateway order book use of R007 with ceilings and the self_serve startup gate (v0.4.6). Not implemented: R008 provider-account binding and the R009 freeze notice email."
   }
 }
 ```
@@ -108,21 +108,20 @@ change to buyer pricing.
   carries `id`, `name`, `category` (`direct_lab` or `cloud_aggregator`),
   `base_url`, `route_kind` (`openai` or `anthropic`), `live_routing_supported`
   and `verified` (boolean exposed on `GET /v1/seller/providers` since v0.4.13).
-  `verified: true` is a curation-tier flag indicating a Tier 1 live-routable
-  provider (major lab, cloud inference service, or primary OpenAI-compatible
-  gateway whose static HTTPS host and TLS endpoint are curated by Malibu);
-  Tier 2 / secondary endpoints carry `verified: false`, and non-routable
-  entries (`live_routing_supported: false`, such as direct `anthropic` or
-  `typesafe`) MUST keep `verified: false`. `verified` is a curation tier
-  indicator, not an endorsement of third-party terms or uptime.
+  `verified: true` is a curation-tier flag reserved for established labs and
+  cloud inference platforms whose static HTTPS host and TLS endpoint are
+  curated by Malibu; smaller or newer gateways and Tier 2 endpoints carry
+  `verified: false`, and non-routable entries (`live_routing_supported: false`,
+  such as direct `anthropic`) MUST keep `verified: false`. `verified` is a
+  curation tier indicator, not an endorsement of third-party terms or uptime.
 - v0.1.0 allowlist: `openai`, `google_ai_studio`, `moonshot`, `zai`,
   `aws_bedrock_mantle` (region-pinned host `bedrock-mantle.<region>.api.aws`),
   `venice`, `openrouter`, `together`, `fireworks`, `deepseek`, and `anthropic`.
-- v0.4.13 Tier 1 additions (static HTTPS host allowlist): `zai_coding`,
-  `groq`, `mistral`, `alibaba_dashscope_cn`, `meta_llama`, `akashml`,
-  `concentrate`, `bankr`, `typesafe` (`live_routing_supported: false` until
-  `/v1/chat/completions` is confirmed), `uncensored_ai`, `mordiem`, `engy`,
-  and `capminal`. The legacy `zai_coding_plan` ID was removed in v0.1.0
+- v0.4.13 Tier 1 additions (12 live-routable static HTTPS host allowlist
+  entries): `zai_coding`, `groq`, `mistral`, `alibaba_dashscope_cn`,
+  `meta_llama`, `akashml`, `concentrate` (`verified: true`), plus `bankr`,
+  `uncensored_ai`, `mordiem`, `engy`, and `capminal` (`verified: false` until
+  promoted). The legacy `zai_coding_plan` ID was removed in v0.1.0
   before per-offer resale terms acknowledgements existed and remains rejected;
   since v0.4.11, every offer creation enforces `ack_provider_terms` and
   `ack_persists_state` server-side so the seller attests their specific plan
@@ -814,9 +813,9 @@ None yet.
 
 ## 8. Changelog and history
 
-- 0.4.13 (2026-12-16): Added 13 Tier 1 verified OpenAI-compatible providers
-  (`zai_coding`, `groq`, `mistral`, `alibaba_dashscope_cn`, `meta_llama`,
-  `akashml`, `concentrate`, `bankr`, `typesafe`, `uncensored_ai`, `mordiem`,
+- 0.4.13 (2026-12-16): Added 12 live-routable Tier 1 OpenAI-compatible
+  providers (`zai_coding`, `groq`, `mistral`, `alibaba_dashscope_cn`,
+  `meta_llama`, `akashml`, `concentrate`, `bankr`, `uncensored_ai`, `mordiem`,
   `engy`, `capminal`) to `CuratedProviders()` and exposed the `verified`
   boolean on `GET /v1/seller/providers` (R002). Direct `anthropic` remains
   `live_routing_supported: false` and hidden from the public list. On `main`,

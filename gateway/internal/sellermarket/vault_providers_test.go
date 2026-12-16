@@ -85,7 +85,7 @@ func TestCuratedProvidersAndSSRFGuard(t *testing.T) {
 		"mistral", "alibaba_dashscope_cn", "meta_llama",
 		"aws_bedrock_mantle", "venice",
 		"openrouter", "together", "fireworks", "deepseek",
-		"groq", "akashml", "concentrate", "bankr", "typesafe",
+		"groq", "akashml", "concentrate", "bankr",
 		"uncensored_ai", "mordiem", "engy", "capminal",
 	}
 	byID := make(map[string]ProviderSpec, len(providers))
@@ -148,8 +148,8 @@ func TestCuratedProvidersAndSSRFGuard(t *testing.T) {
 	if byID["anthropic"].Verified || byID["anthropic"].LiveRoutingSupported {
 		t.Error("non-routable anthropic must have LiveRoutingSupported=false, Verified=false")
 	}
-	if byID["typesafe"].LiveRoutingSupported || byID["typesafe"].Verified {
-		t.Errorf("typesafe expected LiveRoutingSupported=false, Verified=false until chat route confirmed; got live=%v verified=%v", byID["typesafe"].LiveRoutingSupported, byID["typesafe"].Verified)
+	if !byID["bankr"].LiveRoutingSupported || byID["bankr"].Verified {
+		t.Errorf("bankr expected LiveRoutingSupported=true, Verified=false; got live=%v verified=%v", byID["bankr"].LiveRoutingSupported, byID["bankr"].Verified)
 	}
 	// Shared-host path pinning: zai (/api/paas/v4) and zai_coding (/api/coding/paas/v4) must reject each other's paths.
 	if err := ValidateAllowlistedURL(byID["zai"], byID["zai_coding"].BaseURL); !errors.Is(err, ErrInvalidBaseURL) {

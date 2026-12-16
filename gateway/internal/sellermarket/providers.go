@@ -280,15 +280,6 @@ func CuratedProviders() []ProviderSpec {
 			BaseURL:              "https://llm.bankr.bot/v1",
 			RouteKind:            RouteKindOpenAI,
 			LiveRoutingSupported: true,
-			Verified:             true,
-		},
-		{
-			ID:                   "typesafe",
-			Name:                 "TypeSafe",
-			Category:             ProviderCategoryCloudAggregator,
-			BaseURL:              "https://api.typesafe.ai/v1",
-			RouteKind:            RouteKindOpenAI,
-			LiveRoutingSupported: false, // /v1/models responds 401 with bearer auth, but /v1/chat/completions returned 404; hidden from public list until chat route is confirmed.
 			Verified:             false,
 		},
 		{
@@ -298,7 +289,7 @@ func CuratedProviders() []ProviderSpec {
 			BaseURL:              "https://api.uncensored.com/api/v1",
 			RouteKind:            RouteKindOpenAI,
 			LiveRoutingSupported: true,
-			Verified:             true,
+			Verified:             false,
 		},
 		{
 			ID:                   "mordiem",
@@ -307,7 +298,7 @@ func CuratedProviders() []ProviderSpec {
 			BaseURL:              "https://api.mordiem.com/api/v1",
 			RouteKind:            RouteKindOpenAI,
 			LiveRoutingSupported: true,
-			Verified:             true,
+			Verified:             false,
 		},
 		{
 			ID:                   "engy",
@@ -316,7 +307,7 @@ func CuratedProviders() []ProviderSpec {
 			BaseURL:              "https://api.engy.ai/v1",
 			RouteKind:            RouteKindOpenAI,
 			LiveRoutingSupported: true,
-			Verified:             true,
+			Verified:             false,
 		},
 		{
 			ID:                   "capminal",
@@ -325,7 +316,7 @@ func CuratedProviders() []ProviderSpec {
 			BaseURL:              "https://gw.capminal.ai/api/inference/v1",
 			RouteKind:            RouteKindOpenAI,
 			LiveRoutingSupported: true,
-			Verified:             true,
+			Verified:             false,
 		},
 	}
 }
@@ -494,7 +485,6 @@ func BuildCatalogProviders(catalog []CatalogModelHint) []ProviderSpec {
 			addModel("fireworks", pm, false)
 			addModel("venice", pm, false)
 			addModel("aws_bedrock_mantle", pm, false)
-			addModel("groq", pm, false)
 			addModel("alibaba_dashscope_cn", pm, false)
 			addMany(openWeightsAggregators, pm)
 			addMany(multiAggregators, pm)

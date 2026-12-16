@@ -31,6 +31,9 @@ func TestSellerProvidersPublicListHidesDeadEnds(t *testing.T) {
 		if id == "openai" && !verified {
 			t.Errorf("%s expected verified=true in public list", id)
 		}
+		if id == "bankr" && verified {
+			t.Errorf("%s expected verified=false in public list", id)
+		}
 		models, _ := p["supported_models"].([]map[string]string)
 		if len(models) == 0 {
 			t.Errorf("%s listed with no models", id)
@@ -46,9 +49,6 @@ func TestSellerProvidersPublicListHidesDeadEnds(t *testing.T) {
 	}
 	if listed["anthropic"] {
 		t.Error("direct Anthropic is not open for live routing and must not be listed")
-	}
-	if listed["typesafe"] {
-		t.Error("TypeSafe is not open for live routing and must not be listed")
 	}
 	// Moonshot, Z.ai, Z.ai Coding, DeepSeek, Fireworks, Mistral and Meta have no model from these hints.
 	for _, id := range []string{"moonshot", "zai", "zai_coding", "deepseek", "fireworks", "mistral", "meta_llama"} {

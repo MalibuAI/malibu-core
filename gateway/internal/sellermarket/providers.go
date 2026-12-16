@@ -262,7 +262,7 @@ func CuratedProviders() []ProviderSpec {
 			BaseURL:              "https://api.akashml.com/v1",
 			RouteKind:            RouteKindOpenAI,
 			LiveRoutingSupported: true,
-			Verified:             true,
+			Verified:             false,
 		},
 		{
 			ID:                   "concentrate",
@@ -271,7 +271,7 @@ func CuratedProviders() []ProviderSpec {
 			BaseURL:              "https://api.concentrate.ai/v1",
 			RouteKind:            RouteKindOpenAI,
 			LiveRoutingSupported: true,
-			Verified:             true,
+			Verified:             false,
 		},
 		{
 			ID:                   "bankr",

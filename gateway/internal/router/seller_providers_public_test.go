@@ -17,6 +17,13 @@ func TestSellerProvidersPublicListHidesDeadEnds(t *testing.T) {
 		{ModelID: "qwen/qwen-4-35b-a3b-uncensored"},
 	}
 	out := publicSellerProviders(sellermarket.BuildCatalogProviders(hints))
+	wantVerified := map[string]bool{
+		"openai": true, "google_ai_studio": true, "openrouter": true,
+		"aws_bedrock_mantle": true, "venice": true, "together": true,
+		"groq": true, "alibaba_dashscope_cn": true,
+		"akashml": false, "concentrate": false, "bankr": false,
+		"uncensored_ai": false, "mordiem": false, "engy": false, "capminal": false,
+	}
 	listed := map[string]bool{}
 	for _, p := range out {
 		id, _ := p["id"].(string)
@@ -27,12 +34,8 @@ func TestSellerProvidersPublicListHidesDeadEnds(t *testing.T) {
 		verified, ok := p["verified"].(bool)
 		if !ok {
 			t.Errorf("%s missing boolean verified flag: %v", id, p["verified"])
-		}
-		if id == "openai" && !verified {
-			t.Errorf("%s expected verified=true in public list", id)
-		}
-		if id == "bankr" && verified {
-			t.Errorf("%s expected verified=false in public list", id)
+		} else if want, known := wantVerified[id]; known && verified != want {
+			t.Errorf("%s verified = %v, want %v", id, verified, want)
 		}
 		models, _ := p["supported_models"].([]map[string]string)
 		if len(models) == 0 {

@@ -119,9 +119,10 @@ change to buyer pricing.
   `venice`, `openrouter`, `together`, `fireworks`, `deepseek`, and `anthropic`.
 - v0.4.13 Tier 1 additions (12 live-routable static HTTPS host allowlist
   entries): `zai_coding`, `groq`, `mistral`, `alibaba_dashscope_cn`,
-  `meta_llama`, `akashml`, `concentrate` (`verified: true`), plus `bankr`,
-  `uncensored_ai`, `mordiem`, `engy`, and `capminal` (`verified: false` until
-  promoted). The legacy `zai_coding_plan` ID was removed in v0.1.0
+  `meta_llama` (`verified: true`, major labs and cloud inference platforms),
+  plus `akashml`, `concentrate`, `bankr`, `uncensored_ai`, `mordiem`, `engy`,
+  and `capminal` (`verified: false` until promoted). The legacy
+  `zai_coding_plan` ID was removed in v0.1.0
   before per-offer resale terms acknowledgements existed and remains rejected;
   since v0.4.11, every offer creation enforces `ack_provider_terms` and
   `ack_persists_state` server-side so the seller attests their specific plan

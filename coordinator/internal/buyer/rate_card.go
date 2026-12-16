@@ -192,9 +192,9 @@ func (s *Server) handleRateCard(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	includeRouted := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("include_routed")), "true") ||
+		strings.TrimSpace(r.URL.Query().Get("include_routed")) == "1"
 	if served.feeds.rateCardEnabled() {
-		includeRouted := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("include_routed")), "true") ||
-			strings.TrimSpace(r.URL.Query().Get("include_routed")) == "1"
 		if !includeRouted || len(served.routed) == 0 {
 			s.serveAutotuneFeedBytes(w, r, served.feeds.RateCardJSON, true)
 			return
@@ -215,7 +215,12 @@ func (s *Server) handleRateCard(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	rewards, usdPerMillionCredits := billing.EffectiveRewardsConfig(served.rewards, served.routed), served.usdPerM
+	rewards, usdPerMillionCredits := served.rewards, served.usdPerM
+	if includeRouted && len(served.routed) > 0 {
+		rewards = billing.EffectiveRewardsConfig(served.rewards, served.routed)
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Malibu-Rate-Card-Merged", "routed")
+	}
 	rows := buildRecommendationRateCardRows(rewards)
 	version := recommendationRateCardVersion(rows, billing.ParseShareBps(rewards.ProviderShare), billing.ParseMultiplierPPM(rewards.GlobalMultiplier), usdPerMillionCredits)
 

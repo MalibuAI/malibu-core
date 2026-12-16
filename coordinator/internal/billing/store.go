@@ -30,8 +30,6 @@ type Store struct {
 	mediaRateCard atomic.Pointer[config.MediaRateCard]
 	// videoInputRateCard is billing.video_input_rate_card in force (SPEC-005 §2.1d, #64).
 	videoInputRateCard atomic.Pointer[config.VideoInputRateCard]
-	// routedRateCard is billing.routed_rate_card in force (SIGHUP-reloadable).
-	routedRateCard atomic.Pointer[config.RoutedRateCard]
 	// unlimitedCfg is unlimited_plan config; nil means the defaults.
 	unlimitedCfg atomic.Pointer[config.UnlimitedPlanConfig]
 	// keySpendAlertNotify wakes the async key spend-alert delivery worker after commit.

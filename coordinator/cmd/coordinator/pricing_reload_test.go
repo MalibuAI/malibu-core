@@ -474,9 +474,6 @@ func TestSIGHUPReloadsRoutedRateCardWithoutTouchingSignedFeed(t *testing.T) {
 	var logs bytes.Buffer
 	reloadCoordinatorConfig(writeReloadConfig(t, cfg), "", h.startup.Tier2, zerolog.New(&logs), h.ws, h.buyer, nil, nil, nil, h.store)
 
-	if got := h.store.RoutedRateCard()["grok-4.7"].PromptCreditsPerMtok; got != 120000 {
-		t.Fatalf("store routed rate = %d, want 120000 (logs=%s)", got, logs.String())
-	}
 	var storedJSON string
 	if err := h.db.QueryRow(`SELECT rate_card_json FROM ledger_config_snapshots ORDER BY id DESC LIMIT 1`).Scan(&storedJSON); err != nil {
 		t.Fatal(err)

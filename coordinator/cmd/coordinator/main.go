@@ -493,7 +493,6 @@ func runCoordinator() (exitCode int) {
 	}
 	billingStore.SetForceCreditSettlementHoldSeconds(int64(cfg.Billing.ForceCreditSettlementHoldSeconds))
 	billingStore.SetMediaRateCard(cfg.Billing.MediaRateCard)
-	billingStore.SetRoutedRateCard(cfg.Billing.RoutedRateCard)
 	billingStore.SetUnlimitedPlanConfig(cfg.UnlimitedPlan)
 	if err := storeSellerLedgerPolicy(billingStore, cfg.SellerLedger, logger, "startup"); err != nil {
 		fmt.Fprintf(os.Stderr, "seller ledger policy init: %v\n", err)
@@ -5073,7 +5072,6 @@ func reloadCoordinatorConfig(configPath, configOverlay string, startupTier2 conf
 		billingSnapshotCommitted, billingSnapshotID = true, snapshotID
 		billingStores[0].SetSettlementConfig(cfg.Settlement)
 		billingStores[0].SetMediaRateCard(cfg.Billing.MediaRateCard)
-		billingStores[0].SetRoutedRateCard(cfg.Billing.RoutedRateCard)
 		billingStores[0].SetUnlimitedPlanConfig(cfg.UnlimitedPlan)
 		if err := seedSellerPartnerTracks(billingStores[0], cfg.SellerLedger, logger); err != nil {
 			logger.Error().Err(err).Msg("SIGHUP: seller partner seed not applied")

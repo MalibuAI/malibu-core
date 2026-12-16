@@ -218,5 +218,5 @@
   "terminal_states": [
     "stream_state == 'done' and settlement_state in ['settled', 'refunded'] and not slot_held"
   ],
-  "latest_change_note": "MalibuAI/malibu-core#40 (SPEC-006 §5.4.7, SPEC-052-R006, SPEC-054-R009): per-API-key default_trust_tier (standard|zdr|relay-blind|tee) resolved via resolveRequestTrustTier (explicit X-Malibu-Trust overrides; absent applies key mirror synced fail-closed with 503 key_budgets_unavailable on coordinator error) and stored via withTrustTier across chat, /v1/responses, /v1/messages (plaintext & EHBP), count_tokens, media, swarm, and #315 bidirectional spillover isolation; registers permanent invalid_default_trust_tier; extends tee-router firstHostedTool allowlist with shell, apply_patch, and memory_* while continuing to refuse hosted tools with 400 zdr_stateful_unsupported. Modeled dispatch, slot lease, and settlement transitions are unchanged."
+  "latest_change_note": "MalibuAI/malibu-core#40 (PR 2): replaces leftover Wholesale Pass comment in gateway/internal/router/server.go with Malibu Plans; modeled dispatch, slot lease, and settlement transitions are unchanged."
 }

@@ -685,41 +685,33 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 			if wsPrompt, wsCompletion, wsCacheHit, ok, err := wholesaleRateOverrideTx(ctx, conn, in.AccountID, in.NormalizedModel, in.Now); err != nil {
 				return err
 			} else if ok {
-				// Guarantee members NEVER pay more than non-members on either leg,
-				// even if global_multiplier_ppm < 1_000_000 or PAYG rates drop below wholesale.
-				normalPrompt := scaleRateByMultiplierPPM(in.PromptRatePerMtok, in.GlobalMultiplierPPM)
-				normalCache := scaleRateByMultiplierPPM(effectiveCacheRate, in.GlobalMultiplierPPM)
-				normalCompletion := scaleRateByMultiplierPPM(in.CompletionRateMtok, in.GlobalMultiplierPPM)
-				if wsPrompt < normalPrompt || wsCompletion < normalCompletion {
-					chosenPrompt := min(normalPrompt, wsPrompt)
-					chosenCompletion := min(normalCompletion, wsCompletion)
-					if chosenPrompt > 0 && chosenCompletion > 0 {
-						var wsTextBound int64
-						if in.MaxPromptTokens > 0 || in.MaxOutputTokens > 0 {
-							var err error
-							wsTextBound, err = ComputeRoutedBoundCredits(in.MaxPromptTokens, in.MaxOutputTokens, RateCardEntry{
-								PromptCreditsPerMtok:     chosenPrompt,
-								CompletionCreditsPerMtok: chosenCompletion,
-							}, 1_000_000)
-							if err != nil {
-								return err
-							}
+				baseRate := RateCardEntry{
+					PromptCreditsPerMtok:     in.PromptRatePerMtok,
+					CompletionCreditsPerMtok: in.CompletionRateMtok,
+				}
+				baseRate.SetPromptCacheHitCreditsPerMtok(effectiveCacheRate)
+				if chosenRate, chosenMult, applied := applyWholesaleRateOverride(baseRate, in.GlobalMultiplierPPM, wsPrompt, wsCompletion, wsCacheHit); applied {
+					var wsTextBound int64
+					if in.MaxPromptTokens > 0 || in.MaxOutputTokens > 0 {
+						var err error
+						wsTextBound, err = ComputeRoutedBoundCredits(in.MaxPromptTokens, in.MaxOutputTokens, RateCardEntry{
+							PromptCreditsPerMtok:     chosenRate.PromptCreditsPerMtok,
+							CompletionCreditsPerMtok: chosenRate.CompletionCreditsPerMtok,
+						}, chosenMult)
+						if err != nil {
+							return err
 						}
-						wsBound, ok := checkedAdd(wsTextBound, videoBoundCredits)
-						if !ok {
-							return fmt.Errorf("%w: wholesale bound credits overflow", ErrRoutedInvalid)
-						}
-						chosenCache := min(normalCache, chosenPrompt)
-						if wsCacheHit > 0 {
-							chosenCache = min(chosenCache, wsCacheHit)
-						}
-						effectivePromptRate = chosenPrompt
-						effectiveCacheRate = effectiveRoutedCacheRate(chosenPrompt, chosenCache)
-						effectiveCompletionRate = chosenCompletion
-						effectiveMultiplierPPM = 1_000_000
-						effectiveBound = wsBound
-						wholesaleApplied = true
 					}
+					wsBound, ok := checkedAdd(wsTextBound, videoBoundCredits)
+					if !ok {
+						return fmt.Errorf("%w: wholesale bound credits overflow", ErrRoutedInvalid)
+					}
+					effectivePromptRate = chosenRate.PromptCreditsPerMtok
+					effectiveCacheRate = chosenRate.EffectivePromptCacheHitCreditsPerMtok()
+					effectiveCompletionRate = chosenRate.CompletionCreditsPerMtok
+					effectiveMultiplierPPM = chosenMult
+					effectiveBound = wsBound
+					wholesaleApplied = true
 				}
 			}
 		}

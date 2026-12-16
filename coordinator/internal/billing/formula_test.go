@@ -1,6 +1,10 @@
 package billing
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/augstar/macprovider-coordinator/internal/config"
+)
 
 func TestRateFor_ExactMatch_Wins(t *testing.T) {
 	rateA := RateCardEntry{PromptCreditsPerMtok: 100, CompletionCreditsPerMtok: 200}
@@ -394,5 +398,99 @@ func TestParseShareBps(t *testing.T) {
 		if got := ParseShareBps(tc.in); got != tc.want {
 			t.Fatalf("ParseShareBps(%v)=%d want %d", tc.in, got, tc.want)
 		}
+	}
+}
+
+func TestResolveProviderShareBps(t *testing.T) {
+	overrides := map[string]float64{
+		config.HardwareClassAppleSilicon: 0.90,
+		config.HardwareClassNVIDIAGPU:    0.85,
+		config.HardwareClassTEEEnclave:   0.80,
+	}
+	if got := ResolveProviderShareBps(9000, nil, config.HardwareClassNVIDIAGPU); got != 9000 {
+		t.Fatalf("nil overrides = %d, want 9000", got)
+	}
+	if got := ResolveProviderShareBps(9000, overrides, ""); got != 9000 {
+		t.Fatalf("empty class = %d, want 9000", got)
+	}
+	if got := ResolveProviderShareBps(9000, overrides, "unknown"); got != 9000 {
+		t.Fatalf("unknown class = %d, want 9000", got)
+	}
+	if got := ResolveProviderShareBps(9000, overrides, config.HardwareClassAppleSilicon); got != 9000 {
+		t.Fatalf("apple_silicon = %d, want 9000", got)
+	}
+	if got := ResolveProviderShareBps(9000, overrides, "NVIDIA_GPU"); got != 8500 {
+		t.Fatalf("nvidia_gpu = %d, want 8500", got)
+	}
+	if got := ResolveProviderShareBps(9000, overrides, config.HardwareClassTEEEnclave); got != 8000 {
+		t.Fatalf("tee_enclave = %d, want 8000", got)
+	}
+}
+
+func TestLongContextPrefillTiers(t *testing.T) {
+	tiers := []config.LongContextPrefillTier{
+		{MinPromptTokens: 32_768, PromptMultiplierPPM: 1_500_000},
+		{MinPromptTokens: 131_072, PromptMultiplierPPM: 2_000_000},
+	}
+	base := RateCardEntry{
+		PromptCreditsPerMtok:     100_000,
+		CompletionCreditsPerMtok: 400_000,
+	}
+	base.SetPromptCacheHitCreditsPerMtok(25_000)
+
+	// Unset tiers or prompt below first threshold keeps rate identical.
+	if got := ApplyLongContextPrefillTier(base, 50_000, nil); got != base {
+		t.Fatalf("nil tiers altered rate: %+v", got)
+	}
+	if got := ApplyLongContextPrefillTier(base, 32_767, tiers); got != base {
+		t.Fatalf("below threshold altered rate: %+v", got)
+	}
+
+	// Matching 32k tier scales prompt & cache-hit by 1.5x, leaves completion untouched.
+	mid := ApplyLongContextPrefillTier(base, 32_768, tiers)
+	if mid.PromptCreditsPerMtok != 150_000 || mid.EffectivePromptCacheHitCreditsPerMtok() != 37_500 || mid.CompletionCreditsPerMtok != 400_000 {
+		t.Fatalf("32k tier rate = %+v (cache=%d), want 150000/37500/400000", mid, mid.EffectivePromptCacheHitCreditsPerMtok())
+	}
+
+	// Matching 128k tier scales prompt & cache-hit by 2.0x.
+	high := ApplyLongContextPrefillTier(base, 200_000, tiers)
+	if high.PromptCreditsPerMtok != 200_000 || high.EffectivePromptCacheHitCreditsPerMtok() != 50_000 || high.CompletionCreditsPerMtok != 400_000 {
+		t.Fatalf("128k tier rate = %+v (cache=%d), want 200000/50000/400000", high, high.EffectivePromptCacheHitCreditsPerMtok())
+	}
+}
+
+func TestConfigValidateHardwareSharesAndLongContextTiers(t *testing.T) {
+	if err := config.ValidateHardwareClassProviderShares(nil); err != nil {
+		t.Fatalf("nil shares: %v", err)
+	}
+	if err := config.ValidateHardwareClassProviderShares(map[string]float64{"nvidia_gpu": 0.85, "tee_enclave": 0.80}); err != nil {
+		t.Fatalf("valid shares: %v", err)
+	}
+	if err := config.ValidateHardwareClassProviderShares(map[string]float64{"tpu": 0.85}); err == nil {
+		t.Fatal("expected error for unsupported hardware class")
+	}
+	if err := config.ValidateHardwareClassProviderShares(map[string]float64{"nvidia_gpu": 1.2}); err == nil {
+		t.Fatal("expected error for share > 1")
+	}
+
+	if err := config.ValidateLongContextPrefillTiers(nil); err != nil {
+		t.Fatalf("nil tiers: %v", err)
+	}
+	if err := config.ValidateLongContextPrefillTiers([]config.LongContextPrefillTier{
+		{MinPromptTokens: 32_768, PromptMultiplierPPM: 1_500_000},
+		{MinPromptTokens: 131_072, PromptMultiplierPPM: 2_000_000},
+	}); err != nil {
+		t.Fatalf("valid tiers: %v", err)
+	}
+	if err := config.ValidateLongContextPrefillTiers([]config.LongContextPrefillTier{
+		{MinPromptTokens: 32_768, PromptMultiplierPPM: 1_500_000},
+		{MinPromptTokens: 32_768, PromptMultiplierPPM: 2_000_000},
+	}); err == nil {
+		t.Fatal("expected error for non-strictly-increasing thresholds")
+	}
+	if err := config.ValidateLongContextPrefillTiers([]config.LongContextPrefillTier{
+		{MinPromptTokens: 32_768, PromptMultiplierPPM: 500_000},
+	}); err == nil {
+		t.Fatal("expected error for multiplier < 1_000_000")
 	}
 }

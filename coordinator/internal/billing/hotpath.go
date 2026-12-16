@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/augstar/macprovider-coordinator/internal/config"
 	"github.com/augstar/macprovider-coordinator/internal/modelidentity"
 	"github.com/augstar/macprovider-coordinator/internal/poolmanifest"
 	"github.com/augstar/macprovider-coordinator/internal/requestlog"
@@ -36,12 +37,17 @@ type HotPathInput struct {
 	ConversationKeyed            bool
 	// ConversationKeyWithheld marks an attempt dispatched without its
 	// conversation_key (#1998); no cached prompt tokens are creditable.
-	ConversationKeyWithheld      bool
-	ConfigSnapshotID             int64
-	RateEntry                    RateCardEntry
-	RateCard                     map[string]RateCardEntry
-	MultiplierPPM                int64
-	ProviderShareBps             int64
+	ConversationKeyWithheld bool
+	ConfigSnapshotID        int64
+	RateEntry               RateCardEntry
+	RateCard                map[string]RateCardEntry
+	MultiplierPPM           int64
+	ProviderShareBps        int64
+	// Optional hardware-class share override and long-context prefill tier
+	// schedule (SPEC-005). Empty/nil preserves the flat default split & rate.
+	HardwareClass                string
+	HardwareClassProviderShares  map[string]float64
+	LongContextPrefillTiers      []config.LongContextPrefillTier
 	SettlementAccountScopeHash   string
 	SettlementPolicyMode         string
 	SettlementPolicyVersion      string
@@ -341,6 +347,22 @@ func (s *Store) writeHotPath(ctx context.Context, reqLogStore *requestlog.Store,
 			}
 			return s.journalHotPathSettlementAttemptOutput(ctx, conn, in, poolAttestedUsage, verifiedNVIDIALoopbackUsage)
 		}
+		rateEntry := hotPathRateEntry(in)
+		effectiveMultiplierPPM := in.MultiplierPPM
+		effectiveShareBps := ResolveProviderShareBps(in.ProviderShareBps, in.HardwareClassProviderShares, in.HardwareClass)
+		if reqRow.AccountID != "" && !in.PoolManifestRoute && !poolmanifest.IsPoolModelID(in.Model) {
+			if wsPrompt, wsCompletion, wsCacheHit, ok, err := wholesaleRateOverrideTx(ctx, conn, reqRow.AccountID, NormalizeModelKey(in.Model), in.TSUtc); err != nil {
+				return err
+			} else if ok {
+				if chosenRate, chosenMult, applied := applyWholesaleRateOverride(rateEntry, effectiveMultiplierPPM, wsPrompt, wsCompletion, wsCacheHit); applied {
+					rateEntry = chosenRate
+					effectiveMultiplierPPM = chosenMult
+				}
+			}
+		}
+		if in.PromptTokens != nil && !in.PoolManifestRoute {
+			rateEntry = ApplyLongContextPrefillTier(rateEntry, *in.PromptTokens, in.LongContextPrefillTiers)
+		}
 		result := ComputeCreditsWithCache(
 			in.PromptTokens,
 			in.CachedPromptTokens,
@@ -348,9 +370,9 @@ func (s *Store) writeHotPath(ctx context.Context, reqLogStore *requestlog.Store,
 			in.EstimatedCompTokens,
 			usageFor(in.ErrorCode, in.EstimatedCompTokens),
 			in.FaultFlag,
-			hotPathRateEntry(in),
-			in.MultiplierPPM,
-			in.ProviderShareBps,
+			rateEntry,
+			effectiveMultiplierPPM,
+			effectiveShareBps,
 		)
 		now := time.Now().UTC().Format(time.RFC3339Nano)
 		if cacheQuarantineReason != "" {

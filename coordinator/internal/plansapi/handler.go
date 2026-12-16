@@ -16,7 +16,7 @@ import (
 )
 
 const (
-	// PlansPrefix mounts internal Wholesale Pass endpoints from gateway.
+	// PlansPrefix mounts internal Malibu Plans endpoints from gateway.
 	PlansPrefix = "/internal/plans/"
 
 	// AccountIDHeader matches the internal account identity header used by affiliateapi.

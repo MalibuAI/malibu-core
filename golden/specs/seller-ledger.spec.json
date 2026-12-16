@@ -55,5 +55,5 @@
     "in_flight_units == 0 and paid_units + converted_units + voided_units == matured_units",
     "self_dealing and earned_units == 3 and matured_units == 3 and in_flight_units == 0"
   ],
-  "latest_change_note": "SPEC-056 v0.4.17 (Gateway proxy for SPEC-005 H.2): Gateway mounts POST /v1/seller/payouts/convert-credits (rejects wallet-only ml_seller_ bearers with 403 seller_credit_convert_requires_console_account, shares 5/min payout rate limit, increments gateway_seller_credit_conversions_total) and exposes converted_usdc on GET /v1/seller/earnings and GET /v1/seller/payouts; seller-ledger state transitions remain unchanged."
+  "latest_change_note": "MalibuAI/malibu-core#40 (PR 2): routed_billing.go refactors Malibu Plans wholesale rate clamping into shared applyWholesaleRateOverride with zero change to seller attribution, holds, or seller-ledger state transitions."
 }

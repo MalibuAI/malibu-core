@@ -2262,6 +2262,69 @@ type BillingConfig struct {
 	// RoutedRateCard prices routed-only API models per million tokens,
 	// decoupled from the signed Apple MLX rate-card feed. SIGHUP-reloadable.
 	RoutedRateCard RoutedRateCard `yaml:"routed_rate_card"`
+	// HardwareClassProviderShares optionally overrides rewards.provider_share
+	// per hardware class (apple_silicon, nvidia_gpu, tee_enclave). When unset
+	// or absent for a class, rewards.provider_share (default 0.90) applies.
+	// SIGHUP-reloadable; never alters /v1/rate-card or /v1/rate-card.sig.
+	HardwareClassProviderShares map[string]float64 `yaml:"hardware_class_provider_shares"`
+	// LongContextPrefillTiers optionally scales prompt token rates above
+	// configured prompt-token thresholds (sorted strictly ascending by
+	// min_prompt_tokens, multiplier in [1_000_000, 10_000_000] PPM). Empty
+	// keeps flat per-token pricing. SIGHUP-reloadable.
+	LongContextPrefillTiers []LongContextPrefillTier `yaml:"long_context_prefill_tiers"`
+}
+
+// LongContextPrefillTier defines one prompt-token threshold above which the
+// prompt rate is multiplied by PromptMultiplierPPM / 1_000_000 (SPEC-005).
+type LongContextPrefillTier struct {
+	MinPromptTokens     int64 `yaml:"min_prompt_tokens" json:"min_prompt_tokens"`
+	PromptMultiplierPPM int64 `yaml:"prompt_multiplier_ppm" json:"prompt_multiplier_ppm"`
+}
+
+const (
+	HardwareClassAppleSilicon = "apple_silicon"
+	HardwareClassNVIDIAGPU    = "nvidia_gpu"
+	HardwareClassTEEEnclave   = "tee_enclave"
+
+	MinLongContextPrefillMultiplierPPM = 1_000_000
+	MaxLongContextPrefillMultiplierPPM = 10_000_000
+)
+
+// ValidateHardwareClassProviderShares validates optional per-hardware-class
+// provider share overrides. Empty/nil is valid and defaults to rewards.provider_share.
+func ValidateHardwareClassProviderShares(shares map[string]float64) error {
+	for rawClass, share := range shares {
+		class := strings.ToLower(strings.TrimSpace(rawClass))
+		switch class {
+		case HardwareClassAppleSilicon, HardwareClassNVIDIAGPU, HardwareClassTEEEnclave:
+		default:
+			return fmt.Errorf("billing.hardware_class_provider_shares.%s: unsupported hardware class (want apple_silicon, nvidia_gpu, or tee_enclave)", rawClass)
+		}
+		if math.IsNaN(share) || math.IsInf(share, 0) || share < 0 || share > 1 {
+			return fmt.Errorf("billing.hardware_class_provider_shares.%s must be finite and in [0, 1]", rawClass)
+		}
+	}
+	return nil
+}
+
+// ValidateLongContextPrefillTiers validates optional long-context prefill
+// pricing tiers. Tiers must have strictly increasing min_prompt_tokens > 0 and
+// prompt_multiplier_ppm in [1_000_000, 10_000_000].
+func ValidateLongContextPrefillTiers(tiers []LongContextPrefillTier) error {
+	var prevMin int64
+	for i, tier := range tiers {
+		if tier.MinPromptTokens <= 0 {
+			return fmt.Errorf("billing.long_context_prefill_tiers[%d].min_prompt_tokens must be > 0", i)
+		}
+		if i > 0 && tier.MinPromptTokens <= prevMin {
+			return fmt.Errorf("billing.long_context_prefill_tiers[%d].min_prompt_tokens (%d) must be strictly greater than previous (%d)", i, tier.MinPromptTokens, prevMin)
+		}
+		if tier.PromptMultiplierPPM < MinLongContextPrefillMultiplierPPM || tier.PromptMultiplierPPM > MaxLongContextPrefillMultiplierPPM {
+			return fmt.Errorf("billing.long_context_prefill_tiers[%d].prompt_multiplier_ppm (%d) must be in [%d, %d]", i, tier.PromptMultiplierPPM, MinLongContextPrefillMultiplierPPM, MaxLongContextPrefillMultiplierPPM)
+		}
+		prevMin = tier.MinPromptTokens
+	}
+	return nil
 }
 
 // LedgerRollupConfig bounds the hot ledger: once a request's evidence is
@@ -4025,6 +4088,12 @@ func (c Config) Validate() error {
 		return err
 	}
 	if err := c.Billing.RoutedRateCard.Validate(); err != nil {
+		return err
+	}
+	if err := ValidateHardwareClassProviderShares(c.Billing.HardwareClassProviderShares); err != nil {
+		return err
+	}
+	if err := ValidateLongContextPrefillTiers(c.Billing.LongContextPrefillTiers); err != nil {
 		return err
 	}
 	if len(c.Billing.RoutedRateCard) > 0 {

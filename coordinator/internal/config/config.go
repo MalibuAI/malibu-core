@@ -3865,8 +3865,13 @@ func (c Config) Validate() error {
 		if _, exists := c.Rewards.RateCard[model]; exists {
 			return fmt.Errorf("billing.routed_rate_card.%s collides with rewards.rate_card", model)
 		}
+		trimmedModel := strings.TrimPrefix(model, "malibu/")
 		for rk := range c.Rewards.RateCard {
-			if rk != "default" && strings.ToLower(strings.TrimSpace(rk)) == model {
+			if rk == "default" {
+				continue
+			}
+			normRK := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(rk)), "malibu/")
+			if strings.ToLower(strings.TrimSpace(rk)) == model || normRK == trimmedModel {
 				return fmt.Errorf("billing.routed_rate_card.%s collides with rewards.rate_card.%s", model, rk)
 			}
 		}

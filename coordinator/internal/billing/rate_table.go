@@ -20,10 +20,10 @@ func (s *Store) SetRoutedRateCard(card config.RoutedRateCard) {
 	s.routedRateCard.Store(&cp)
 }
 
-// RoutedRateCard returns the routed token price table in force (empty if unset).
+// RoutedRateCard returns a defensive clone of the routed token price table in force (empty if unset).
 func (s *Store) RoutedRateCard() config.RoutedRateCard {
 	if p := s.routedRateCard.Load(); p != nil {
-		return *p
+		return (*p).Clone()
 	}
 	return nil
 }

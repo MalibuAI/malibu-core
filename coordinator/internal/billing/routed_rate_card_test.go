@@ -20,7 +20,7 @@ func TestRateForWithRouted(t *testing.T) {
 	}
 	routedEntry.SetPromptCacheHitCreditsPerMtok(30000)
 	routed := config.RoutedRateCard{
-		"grok-4.7": routedEntry,
+		"x-ai/grok-4.7": routedEntry,
 	}
 
 	if got := RateFor(native, "default"); got.PromptCreditsPerMtok != 100 {
@@ -31,6 +31,9 @@ func TestRateForWithRouted(t *testing.T) {
 	}
 	if got := RateForWithRouted(native, routed, "grok-4.7"); got.PromptCreditsPerMtok != 120000 || got.EffectivePromptCacheHitCreditsPerMtok() != 30000 {
 		t.Fatalf("routed model = %+v, want 120000/30000", got)
+	}
+	if got := RateForWithRouted(native, routed, "malibu/grok-4.7"); got.PromptCreditsPerMtok != 120000 {
+		t.Fatalf("malibu/-prefixed routed model = %+v, want 120000", got)
 	}
 	if got := RateForWithRouted(native, routed, "unknown-model"); got.PromptCreditsPerMtok != 100 {
 		t.Fatalf("unknown model = %+v, want default 100", got)
@@ -92,7 +95,7 @@ func TestRoutedRateCardSnapshotSettlementRoundtrip(t *testing.T) {
 		CompletionCreditsPerMtok: 600000,
 	}
 	routedEntry.SetPromptCacheHitCreditsPerMtok(30000)
-	routed := config.RoutedRateCard{"grok-4.7": routedEntry}
+	routed := config.RoutedRateCard{"x-ai/grok-4.7": routedEntry}
 
 	eff := EffectiveRewardsConfig(rewards, routed)
 	snapID, err := store.InsertConfigSnapshot(t.Context(), eff, time.Unix(1700000000, 0).UTC())
@@ -106,6 +109,9 @@ func TestRoutedRateCardSnapshotSettlementRoundtrip(t *testing.T) {
 	resolved := RateFor(snapRewards.RateCard, "grok-4.7")
 	if resolved.PromptCreditsPerMtok != 120000 || resolved.EffectivePromptCacheHitCreditsPerMtok() != 30000 || resolved.CompletionCreditsPerMtok != 600000 {
 		t.Fatalf("snapshot resolved = %+v, want routed rates", resolved)
+	}
+	if gotPrefixed := RateFor(snapRewards.RateCard, "malibu/grok-4.7"); gotPrefixed != resolved {
+		t.Fatalf("snapshot RateFor(malibu/grok-4.7) = %+v, want %+v", gotPrefixed, resolved)
 	}
 	p, c := int64(1_000_000), int64(500_000)
 	cached := int64(500_000)

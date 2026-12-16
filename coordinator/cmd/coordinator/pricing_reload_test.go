@@ -525,4 +525,9 @@ func TestSIGHUPReloadsRoutedRateCardWithoutTouchingSignedFeed(t *testing.T) {
 		t.Fatalf("expected collision rejection log, got: %s", logs.String())
 	}
 	h.assertUnchanged(t, beforeCollision, h.snapshotRows(t, "ledger_config_snapshots"), "native collision reload")
+
+	// 3. Boot-time parity validator fails closed on routed collision before any snapshot is written.
+	if err := validateAutotuneRuntimeEconomics(h.buyer.CurrentAutotuneFeeds(), cfgBad); err == nil {
+		t.Fatal("boot-time validateAutotuneRuntimeEconomics accepted colliding routed_rate_card")
+	}
 }

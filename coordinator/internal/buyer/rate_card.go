@@ -175,7 +175,12 @@ func (s *Server) handleRateCard(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		w.Header().Set("Cache-Control", "private, max-age=60")
+		if _, isRouted := served.routed[resolvedKey]; isRouted {
+			w.Header().Set("Cache-Control", "no-store")
+			w.Header().Set("X-Malibu-Rate-Card-Merged", "routed")
+		} else {
+			w.Header().Set("Cache-Control", "private, max-age=60")
+		}
 		if r.Method == http.MethodHead {
 			w.WriteHeader(http.StatusOK)
 			return

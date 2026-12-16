@@ -139,7 +139,8 @@ func (Store) Sales(ctx context.Context, q ReadDB, p salesParams) (map[string]any
 
 	// Drive from prepaid_balances so every per-account subquery uses its index
 	// (idx_routed_charges_account, idx_media_charges_account, idx_pcc_account,
-	// idx_plan_fee_charges_account_end) instead of scanning charge tables.
+	// idx_plan_fee_charges_account_end, idx_plan_fee_revocations_account)
+	// instead of scanning charge tables.
 	balances, err := queryMaps(ctx, q, `
 		SELECT COUNT(*) AS accounts,
 		       COALESCE(SUM(CASE WHEN pb.paid_credits > 0 THEN 1 ELSE 0 END), 0) AS paying_accounts,
@@ -164,7 +165,9 @@ func (Store) Sales(ctx context.Context, q ReadDB, p salesParams) (map[string]any
 		             LEFT JOIN promo_credit_charges p
 		               ON p.account_id = m.account_id AND p.request_id = m.request_id AND p.source_type = 'media'
 		             WHERE m.account_id = pb.account_id AND m.funding = 'prepaid' AND m.outcome = 'succeeded'), 0)
-		         + COALESCE((SELECT SUM(price_credits) FROM plan_fee_charges WHERE account_id = pb.account_id), 0)
+		         -- Unlimited fees less any fee restored to PAYG by a revocation.
+		         + MAX(COALESCE((SELECT SUM(price_credits) FROM plan_fee_charges WHERE account_id = pb.account_id), 0)
+		             - COALESCE((SELECT SUM(restore_credits) FROM plan_fee_revocations WHERE account_id = pb.account_id), 0), 0)
 		       ), 0) AS spent_credits
 		FROM prepaid_balances pb WHERE 1 = 1`+exPB, exArgs...)
 	if err != nil {

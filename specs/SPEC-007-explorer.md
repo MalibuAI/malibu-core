@@ -1234,10 +1234,11 @@ Window contract:
   prepaid `media_billing_charges`, each net of `promo_credit_charges`.
 - `balances.spent_credits` drives from `prepaid_balances` using the per-account
   indexes (`idx_routed_charges_account`, `idx_media_charges_account`,
-  `idx_plan_fee_charges_account_end`) and the `promo_credit_charges`
+  `idx_plan_fee_charges_account_end`, `idx_plan_fee_revocations_account`) and the `promo_credit_charges`
   `UNIQUE(account_id, request_id, source_type)` key to sum
   `prepaid_balances.spent_credits`, prepaid `routed_billing_charges`, succeeded
-  prepaid `media_billing_charges`, and `plan_fee_charges`. Routed and media
+  prepaid `media_billing_charges`, and `plan_fee_charges` less any
+  `plan_fee_revocations.restore_credits` (floored at 0). Routed and media
   charges MUST be netted per charge against the promo row for the same request
   and source type (floored at 0 per charge), as in `hourly_spend`; promo on
   allowance-funded charges MUST NOT reduce prepaid spend. Bounded
@@ -1299,6 +1300,7 @@ Underlying coordinator sources:
 - `promo_credit_charges`.
 - `plan_subscriptions`.
 - `plan_fee_charges`.
+- `plan_fee_revocations`.
 Underlying gateway endpoint:
 - `GET /admin/explorer/health` (buyer counts only, as for §5.4).
 Timeout:

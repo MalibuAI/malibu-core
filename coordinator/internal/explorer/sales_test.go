@@ -108,6 +108,14 @@ func seedSales(t *testing.T, db *sql.DB, now time.Time) {
 		VALUES (?, ?, ?, 't1', 0, ?, ?, 0, 'active', ?)`
 	exec(plan, "acct_a", "builder", 19*usd, stamp(24*time.Hour), stamp(-29*24*time.Hour), stamp(24*time.Hour))
 	exec(plan, "acct_internal", "pro", 49*usd, stamp(24*time.Hour), stamp(-29*24*time.Hour), stamp(24*time.Hour))
+
+	// An Unlimited fee revoked with the whole fee restored to PAYG nets to
+	// zero spend, in both Sales and billing's prepaidBalance.
+	exec(`INSERT INTO plan_fee_charges (id, account_id, tier, event_type, model, price_credits, period_start_ms, period_end_ms, created_at_utc)
+		VALUES (9001, 'acct_a', 'unlimited', 'subscribe', 'deepseek/deepseek-v4.1-flash', ?, ?, ?, ?)`,
+		25*usd, now.Add(-time.Hour).UnixMilli(), now.Add(29*24*time.Hour).UnixMilli(), stamp(time.Hour))
+	exec(`INSERT INTO plan_fee_revocations (charge_id, account_id, reason, restore_credits, actor, created_at_utc)
+		VALUES (9001, 'acct_a', 'operator_convert_payg', ?, 'operator', ?)`, 25*usd, stamp(time.Hour/2))
 }
 
 func sumField(t *testing.T, rows []any, field string, match func(map[string]any) bool) float64 {

@@ -1523,19 +1523,22 @@ type CompatibilitySetPolicyReload struct {
 	released bool
 }
 
-// BeginCompatibilitySetPolicyReload refuses reload policies that would strand
-// currently connected sessions through accidental floor/repository/allowlist
-// drift. The server keeps compatibilitySetMu locked until Publish or Abort, so
-// admission verdicts, final ack release, and policy publication are serialized.
-func (s *Server) BeginCompatibilitySetPolicyReload(policy config.CompatibilitySetConfig) (*CompatibilitySetPolicyReload, error) {
-	s.compatibilitySetMu.Lock()
-	byTarget := cloneCompatibilitySetsByTarget(s.compatibilitySetsByTarget)
-	policy = cloneCompatibilitySetPolicy(policy)
+func (s *Server) beginCompatibilitySetReloadLocked(policy config.CompatibilitySetConfig, byTarget map[string]config.RuntimeTargetCompatibilitySetConfig) (*CompatibilitySetPolicyReload, error) {
 	if err := s.compatibilitySetPolicyReloadErrorLocked(policy, byTarget); err != nil {
 		s.compatibilitySetMu.Unlock()
 		return nil, err
 	}
 	return &CompatibilitySetPolicyReload{server: s, policy: policy, byTarget: byTarget}, nil
+}
+
+// BeginCompatibilitySetPolicyReload refuses reload policies that would strand
+// currently connected sessions through accidental floor/repository/allowlist
+// drift. The server keeps compatibilitySetMu locked until Publish or Abort, so
+// admission verdicts, final ack release, and policy publication are serialized.
+func (s *Server) BeginCompatibilitySetPolicyReload(policy config.CompatibilitySetConfig) (*CompatibilitySetPolicyReload, error) {
+	policy = cloneCompatibilitySetPolicy(policy)
+	s.compatibilitySetMu.Lock()
+	return s.beginCompatibilitySetReloadLocked(policy, cloneCompatibilitySetsByTarget(s.compatibilitySetsByTarget))
 }
 
 // BeginCompatibilitySetPoliciesReload validates and reserves a SIGHUP reload
@@ -1544,11 +1547,7 @@ func (s *Server) BeginCompatibilitySetPoliciesReload(policy config.Compatibility
 	policy = cloneCompatibilitySetPolicy(policy)
 	byTarget = cloneCompatibilitySetsByTarget(byTarget)
 	s.compatibilitySetMu.Lock()
-	if err := s.compatibilitySetPolicyReloadErrorLocked(policy, byTarget); err != nil {
-		s.compatibilitySetMu.Unlock()
-		return nil, err
-	}
-	return &CompatibilitySetPolicyReload{server: s, policy: policy, byTarget: byTarget}, nil
+	return s.beginCompatibilitySetReloadLocked(policy, byTarget)
 }
 
 // SetCompatibilitySetPolicy publishes the already-validated SIGHUP policy.

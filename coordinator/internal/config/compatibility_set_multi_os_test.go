@@ -76,6 +76,16 @@ func TestMultiOSCompatibilitySetResolutionAndFailClosed(t *testing.T) {
 	if !pol.Accepts(linuxVLLMSet) || !pol.IsUpdateOnly(linuxVLLMRev) || !pol.IsUpdateOnly(linuxAliasSet) {
 		t.Fatalf("linux policy verdict unexpected: accepts=%v rev=%v alias=%v", pol.Accepts(linuxVLLMSet), pol.IsUpdateOnly(linuxVLLMRev), pol.IsUpdateOnly(linuxAliasSet))
 	}
+	// Unlisted foreign repository is rejected even when accepted_repositories is configured.
+	const foreignSet = "EvilOrg/fake-cuda:v0.2.0@eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+	if got := pol.SessionRejectionCode(foreignSet); got != "compatibility_set_repository_mismatch" {
+		t.Fatalf("foreign repo rejection = %q, want compatibility_set_repository_mismatch", got)
+	}
+	// Cross-target downgrade attempt: an Apple binary claiming linux/amd64/vllm
+	// is rejected because the Linux target admits only MalibuAI/malibu-cuda (+ aliases).
+	if got := pol.SessionRejectionCode(appleTargetID); got != "compatibility_set_repository_mismatch" {
+		t.Fatalf("apple set against linux target = %q, want compatibility_set_repository_mismatch", got)
+	}
 
 	// Legacy Apple MLX provider omitting runtime_os/runtime_arch defaults to darwin/arm64/mlx.
 	pol, reqVer, _, code = cfg.Coordinator.ResolveCompatibilitySetForTarget("", "", "mlx_cache")

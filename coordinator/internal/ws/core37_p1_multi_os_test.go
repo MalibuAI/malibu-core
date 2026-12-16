@@ -235,6 +235,20 @@ func TestMultiOSCompatibilitySetAdmissionAndPerTargetVersionFloor(t *testing.T) 
 	if !ok || appleEntry == nil || appleEntry.CatalogAdmissionMode == "update_bridge" {
 		t.Fatalf("legacy apple hello = (entry=%+v, ok=%v), want normal admission", appleEntry, ok)
 	}
+
+	// 5. Cross-target spoofing: an Apple binary claiming linux/amd64/vllm to
+	// evade Apple's 1.8.40 floor is rejected by requireCompatibleSet because
+	// its repository does not match the Linux target's repository.
+	spoofConn1, spoofConn2 := net.Pipe()
+	go func() {
+		buf := make([]byte, 512)
+		_, _ = spoofConn2.Read(buf)
+		_ = spoofConn2.Close()
+	}()
+	if server.requireCompatibleSet(spoofConn1, "MalibuAI/malibu-apple:v1.8.30@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "1.8.30", "linux", "amd64", "vllm_loopback", false) {
+		t.Fatal("apple binary spoofing linux/amd64/vllm must be rejected")
+	}
+	_ = spoofConn1.Close()
 }
 
 func itoaTest(n int) string {

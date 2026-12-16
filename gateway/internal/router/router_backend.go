@@ -2500,9 +2500,6 @@ func (s *Server) isRoutedSpilloverEligibleWithPolicy(
 	if tier, code, _ := parseMalibuTrustHeader(r); code != "" || (tier != "" && tier != trustTierStandard) {
 		return config.RouterBackendModelConfig{}, false
 	}
-	if strings.TrimSpace(r.Header.Get("Idempotency-Key")) != "" {
-		return config.RouterBackendModelConfig{}, false
-	}
 	if strings.TrimSpace(r.Header.Get(swarmIDHeader)) != "" ||
 		isHostedSwarmSeat(r.Context()) {
 		return config.RouterBackendModelConfig{}, false
@@ -2676,6 +2673,52 @@ func (s *Server) tryRoutedSpilloverChat(
 	return s.tryRoutedSpilloverChatWithPolicy(w, r, modelCfg, subject, rawBody, chat, demand, claimLocalReservation, onCommit, s.policy())
 }
 
+// isUpstreamToWSFailoverEligibleWithPolicy gates pre-stream failover from a
+// failed upstream routed leg back to the WS provider pool (#37 P2b). It
+// strictly preserves opt-in (AllowSpillover), opt-out (X-Malibu-Spillover),
+// TEE/ZDR/privacy-class/pin isolation, and non-demo/non-wholesale scope.
+func (s *Server) isUpstreamToWSFailoverEligibleWithPolicy(
+	r *http.Request,
+	authn authResult,
+	subject usageSubject,
+	requestedPrivacy string,
+	modelCfg config.RouterBackendModelConfig,
+	p *RuntimePolicy,
+) bool {
+	if s.routerBackend == nil || r == nil || r.Context().Err() != nil {
+		return false
+	}
+	if !modelCfg.AllowSpillover || isTEERoutedModel(modelCfg) {
+		return false
+	}
+	if !spilloverHeaderAllows(r) {
+		return false
+	}
+	if authn.Demo || authn.WalletSession != nil || s.isWholesaleAccountWithPolicy(subject.AccountID, p) {
+		return false
+	}
+	if requestedPrivacy != privacyModePool || hasNonEmptyHeaderValue(r.Header, privacyClassHeader) {
+		return false
+	}
+	if trustTierRequiresRoutedTier(trustTierFromContext(r.Context())) {
+		return false
+	}
+	if tier, code, _ := parseMalibuTrustHeader(r); code != "" || (tier != "" && tier != trustTierStandard) {
+		return false
+	}
+	if strings.TrimSpace(r.Header.Get(swarmIDHeader)) != "" || isHostedSwarmSeat(r.Context()) {
+		return false
+	}
+	if hasNonEmptyHeaderValue(r.Header, poolSelectHeader) ||
+		hasNonEmptyHeaderValue(r.Header, engineSelectHeader) ||
+		hasNonEmptyHeaderValue(r.Header, "X-MacProvider-Engine") ||
+		hasNonEmptyHeaderValue(r.Header, "X-MacProvider-Provider") ||
+		hasNonEmptyHeaderValue(r.Header, "X-MacProvider-Session") {
+		return false
+	}
+	return true
+}
+
 func (s *Server) tryRoutedSpilloverChatWithPolicy(
 	w http.ResponseWriter,
 	r *http.Request,
@@ -2691,7 +2734,32 @@ func (s *Server) tryRoutedSpilloverChatWithPolicy(
 	if !modelCfg.AllowSpillover {
 		return false
 	}
-	return s.dispatchRoutedChatWithPolicy(w, r, modelCfg, subject, rawBody, chat, demand, true, claimLocalReservation, onCommit, p)
+	// Preserve buyer-supplied Idempotency-Key deterministically across WS ->
+	// routed spillover so replays dedupe cleanly (409) without double-charging.
+	origReqID := requestID(r)
+	rewroteReqIDHeader := false
+	if idemKey := strings.TrimSpace(r.Header.Get("Idempotency-Key")); idemKey != "" &&
+		requestIDClass(r) == retry503RequestIDClassGatewayGenerated {
+		routedReqID := deterministicRoutedIdempotencyRequestID(subject.AccountID, idemKey)
+		if curID := requestID(r); strings.Contains(curID, ":fb:") {
+			routedReqID += curID[strings.Index(curID, ":fb:"):]
+		} else {
+			w.Header().Set("X-Request-ID", routedReqID)
+			rewroteReqIDHeader = true
+		}
+		if routedReqID != requestID(r) {
+			// Rebound to deterministic routedReqID: claim local dedupe for
+			// routedReqID while onCommit still refunds any original Point B
+			// reservation under the prior request ID.
+			claimLocalReservation = true
+		}
+		r = r.WithContext(context.WithValue(r.Context(), requestIDKey{}, routedReqID))
+	}
+	ok := s.dispatchRoutedChatWithPolicy(w, r, modelCfg, subject, rawBody, chat, demand, true, false, claimLocalReservation, onCommit, p)
+	if !ok && rewroteReqIDHeader && origReqID != "" {
+		w.Header().Set("X-Request-ID", origReqID)
+	}
+	return ok
 }
 
 // routedLaneRefusal is a SPEC-006-R030 fail-closed refusal for a request
@@ -2754,6 +2822,57 @@ func (s *Server) handleRoutedChatWithPolicy(
 	demand *demandTelemetryState,
 	p *RuntimePolicy,
 ) {
+	_ = s.handleRoutedChatForFailoverWithPolicy(w, r, authn, subject, requestedPrivacy, rawBody, chat, demand, false, p)
+}
+
+// routedWriteTracker observes whether any HTTP status or body bytes have been
+// committed to the underlying ResponseWriter so upstream -> WS failover is
+// strictly impossible after headers or SSE bytes are written.
+type routedWriteTracker struct {
+	http.ResponseWriter
+	committed atomic.Bool
+}
+
+func (t *routedWriteTracker) WriteHeader(status int) {
+	t.committed.Store(true)
+	t.ResponseWriter.WriteHeader(status)
+}
+
+func (t *routedWriteTracker) Write(p []byte) (int, error) {
+	if len(p) > 0 {
+		t.committed.Store(true)
+	}
+	return t.ResponseWriter.Write(p)
+}
+
+func (t *routedWriteTracker) Flush() {
+	t.committed.Store(true)
+	if f, ok := t.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (t *routedWriteTracker) Unwrap() http.ResponseWriter {
+	return t.ResponseWriter
+}
+
+// handleRoutedChatForFailoverWithPolicy executes a routed chat attempt and
+// returns handled=false only when allowWSFailover is true AND the routed
+// attempt failed pre-stream with zero bytes written and zero confirmed charge
+// (no hold opened, or hold confirmed closed at 0 tokens with use_bound=false),
+// signaling chat_proxy to fall through cleanly to the WS provider pool (#37 P2b).
+func (s *Server) handleRoutedChatForFailoverWithPolicy(
+	w http.ResponseWriter,
+	r *http.Request,
+	authn authResult,
+	subject usageSubject,
+	requestedPrivacy string,
+	rawBody []byte,
+	chat chatRequest,
+	demand *demandTelemetryState,
+	allowWSFailover bool,
+	p *RuntimePolicy,
+) bool {
 	if p == nil {
 		p = s.policy()
 	}
@@ -2764,18 +2883,21 @@ func (s *Server) handleRoutedChatWithPolicy(
 	if authn.Demo {
 		demand.markGatewayFailure(http.StatusForbidden, "routed_model_demo_forbidden")
 		writeError(w, http.StatusForbidden, "permission_error", "routed_model_demo_forbidden", "Demo callers cannot access routed models")
-		return
+		return true
 	}
 	if authn.WalletSession != nil {
 		demand.markGatewayFailure(http.StatusForbidden, "routed_model_wallet_session_forbidden")
 		writeError(w, http.StatusForbidden, "permission_error", "routed_model_wallet_session_forbidden", "Wallet sessions cannot access routed models")
-		return
+		return true
 	}
 	if ref := s.routedLaneRefusalForWithPolicy(r, subject.AccountID, requestedPrivacy, false, p); ref != nil {
 		demand.markGatewayFailure(ref.status, ref.code)
 		writeError(w, ref.status, ref.typ, ref.code, ref.msg)
-		return
+		return true
 	}
+	origReqID := requestID(r)
+	wsFailoverAllowed := allowWSFailover && s.isUpstreamToWSFailoverEligibleWithPolicy(r, authn, subject, requestedPrivacy, modelCfg, p)
+	routedReq := r
 	if idemKey := strings.TrimSpace(r.Header.Get("Idempotency-Key")); idemKey != "" &&
 		requestIDClass(r) == retry503RequestIDClassGatewayGenerated {
 		routedReqID := deterministicRoutedIdempotencyRequestID(subject.AccountID, idemKey)
@@ -2784,10 +2906,30 @@ func (s *Server) handleRoutedChatWithPolicy(
 		} else {
 			w.Header().Set("X-Request-ID", routedReqID)
 		}
-		r = r.WithContext(context.WithValue(r.Context(), requestIDKey{}, routedReqID))
+		routedReq = r.WithContext(context.WithValue(r.Context(), requestIDKey{}, routedReqID))
 	}
 
-	s.dispatchRoutedChatWithPolicy(w, r, modelCfg, subject, rawBody, chat, demand, false, true, nil, p)
+	var tracker *routedWriteTracker
+	dispatchWriter := w
+	if wsFailoverAllowed {
+		tracker = &routedWriteTracker{ResponseWriter: w}
+		dispatchWriter = tracker
+	}
+	handled := s.dispatchRoutedChatWithPolicy(dispatchWriter, routedReq, modelCfg, subject, rawBody, chat, demand, false, wsFailoverAllowed, true, nil, p)
+	if !handled {
+		if tracker != nil && tracker.committed.Load() {
+			// Defense in depth: never fall through if any bytes/headers were committed.
+			return true
+		}
+		if origReqID != "" {
+			w.Header().Set("X-Request-ID", origReqID)
+		}
+		w.Header().Del("Retry-After")
+		w.Header().Del(sellerSupplierHeader)
+		stripFlopHeaders(w.Header())
+		demand.setRoutedPath("")
+	}
+	return handled
 }
 
 // newRoutedChatRequest builds an upstream chat completion request carrying only
@@ -2836,7 +2978,7 @@ func (s *Server) dispatchRoutedChat(
 	claimLocalReservation bool,
 	onCommit func(),
 ) bool {
-	return s.dispatchRoutedChatWithPolicy(w, r, modelCfg, subject, rawBody, chat, demand, spillover, claimLocalReservation, onCommit, s.policy())
+	return s.dispatchRoutedChatWithPolicy(w, r, modelCfg, subject, rawBody, chat, demand, spillover, false, claimLocalReservation, onCommit, s.policy())
 }
 
 func (s *Server) dispatchRoutedChatWithPolicy(
@@ -2848,6 +2990,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 	chat chatRequest,
 	demand *demandTelemetryState,
 	spillover bool,
+	allowWSFailover bool,
 	claimLocalReservation bool,
 	onCommit func(),
 	p *RuntimePolicy,
@@ -2922,7 +3065,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 	prefixKey := s.routerBackend.prefixAffinityKeyForRequest(subject, modelCfg, r, chat)
 	targets, allBroken, allCooled := s.routerBackend.selectTargetsForAttemptWithOptions(modelCfg, rawTargets, now, sortMode, prefixKey)
 	if allCooled {
-		if spillover {
+		if spillover || allowWSFailover {
 			return false
 		}
 		if retryAfterSec := s.routerBackend.earliestRateLimitRetryAfterSeconds(modelCfg, now); retryAfterSec > 0 {
@@ -2933,7 +3076,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		return true
 	}
 	if allBroken || len(targets) == 0 {
-		if spillover {
+		if spillover || allowWSFailover {
 			return false
 		}
 		demand.markGatewayFailure(http.StatusServiceUnavailable, "routed_backend_unavailable")
@@ -3087,6 +3230,9 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			ExpiresAt:       claimAt.Add(maxAge),
 		})
 		if errors.Is(claimErr, storage.ErrReservationExists) {
+			if onCommit != nil {
+				onCommit()
+			}
 			demand.markGatewayFailure(http.StatusConflict, "duplicate_request_id")
 			writeError(w, http.StatusConflict, "invalid_request_error", "duplicate_request_id", "Request ID already has an active quota reservation")
 			return true
@@ -3176,6 +3322,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		sellerOutcome sellerOutcomeState
 	)
 	var lastCloseResp routedBillingCloseResponse
+	var confirmedZeroClose bool
 	closeHoldWithVisual := func(promptTok, cachedTok, compTok, visualTok int64, useBound bool, reason string) {
 		sellerAttributed := false
 		if servedSeller != nil {
@@ -3231,6 +3378,9 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 					RequestID: reqID,
 					Effect:    journal.EffectRoutedDispatch,
 				}, journal.SealSettled)
+				if cErr == nil && zeroClose {
+					confirmedZeroClose = true
+				}
 				if cErr != nil || !zeroClose {
 					markFallbackBilled(r)
 				}
@@ -3876,6 +4026,9 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			}
 		}
 		closeHold(0, 0, 0, false, lastCloseReason)
+		if allowWSFailover && confirmedZeroClose {
+			return false
+		}
 		demand.markGatewayFailure(lastHTTPStatus, lastErrCode)
 		stripFlopHeaders(w.Header())
 		writeError(w, lastHTTPStatus, lastErrType, lastErrCode, lastErrMsg)

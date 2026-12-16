@@ -696,15 +696,19 @@ func (s *Server) dispatchSingleModelChat(
 		demand.markGatewayFailure(status, code)
 		return
 	}
+	fromRoutedFailover := false
 	if s.routerBackend != nil {
 		if modelCfg, isRouted, poolErr := s.willDispatchRouted(r.Context(), r, chat.Model); poolErr != nil {
 			demand.markGatewayFailure(http.StatusServiceUnavailable, "coordinator_unavailable")
 			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "coordinator_unavailable", "Coordinator status unavailable")
 			return
 		} else if isRouted {
-			s.handleRoutedChatWithPolicy(w, r, authn, subject, requestedPrivacy, body, chat, demand, p)
-			_ = modelCfg
-			return
+			if s.handleRoutedChatForFailoverWithPolicy(w, r, authn, subject, requestedPrivacy, body, chat, demand, true, p) {
+				_ = modelCfg
+				return
+			}
+			// Pre-stream uncharged routed failure eligible for WS pool failover (#37 P2b).
+			fromRoutedFailover = true
 		}
 	}
 	// X-Malibu-Trust tee and zdr never reach the fleet or the coordinator.
@@ -954,7 +958,7 @@ func (s *Server) dispatchSingleModelChat(
 			writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", concurrencyErrCode, concurrencyErrMsg)
 			return
 		}
-		if r.Context().Err() == nil {
+		if !fromRoutedFailover && r.Context().Err() == nil {
 			if modelCfg, eligible := s.isRoutedSpilloverEligibleWithPolicy(r, authn, subject, requestedPrivacy, poolID, engineClass, chat, promptEstimate, body, p); eligible {
 				if s.tryRoutedSpilloverChatWithPolicy(w, r, modelCfg, subject, body, chat, demand, true, func() {
 					clearSpilloverHeaders(w.Header())
@@ -1326,7 +1330,8 @@ func (s *Server) dispatchSingleModelChat(
 	// the closure reads the field after that on every path that reads it
 	// (SPEC-006-R028 served path).
 	defer func() { timing.observeCoordinatorTrailers(resp.Trailer) }()
-	if (resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusTooManyRequests) &&
+	if !fromRoutedFailover &&
+		(resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusTooManyRequests) &&
 		!priorProviderDispatch &&
 		strings.TrimSpace(resp.Header.Get(settlementNoPriorDispatchHeader)) == "1" {
 		if modelCfg, eligible := s.isRoutedSpilloverEligibleWithPolicy(r, authn, subject, requestedPrivacy, poolID, engineClass, chat, promptEstimate, body, p); eligible {

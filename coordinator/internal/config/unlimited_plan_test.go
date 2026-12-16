@@ -10,6 +10,9 @@ func TestDefaultUnlimitedPlanConfig(t *testing.T) {
 	if cfg.RevocationEnabled {
 		t.Fatal("expected RevocationEnabled=false by default (enable only after every colour reads plan_fee_revocations)")
 	}
+	if cfg.Model != "deepseek/deepseek-v4.1-flash" {
+		t.Fatalf("Model=%q, want deepseek/deepseek-v4.1-flash", cfg.Model)
+	}
 	if cfg.MaxActiveSubscribers != 50 {
 		t.Fatalf("MaxActiveSubscribers=%d, want 50", cfg.MaxActiveSubscribers)
 	}
@@ -64,14 +67,16 @@ unlimited_plan:
 
 	overlayZero := writeYAML(t, "overlay-zero.yaml", `
 unlimited_plan:
+  model: deepseek/deepseek-v4.1-flash-1214
+  fair_use_units_per_period: 0
   fair_use_units_per_day: 0
 `)
 	cfgZero, _, err := LoadWithOverlayDigests(base, overlayZero)
 	if err != nil {
 		t.Fatalf("LoadWithOverlayDigests(overlayZero): %v", err)
 	}
-	if cfgZero.UnlimitedPlan.FairUseUnitsPerDay != 0 || !cfgZero.UnlimitedPlan.SalesEnabled {
-		t.Fatalf("explicit zero overlay got %+v", cfgZero.UnlimitedPlan)
+	if cfgZero.UnlimitedPlan.Model != "deepseek/deepseek-v4.1-flash-1214" || cfgZero.UnlimitedPlan.FairUseUnitsPerPeriod != 0 || cfgZero.UnlimitedPlan.FairUseUnitsPerDay != 0 || !cfgZero.UnlimitedPlan.SalesEnabled {
+		t.Fatalf("explicit zero/model overlay got %+v", cfgZero.UnlimitedPlan)
 	}
 	cfgReload, _, err := LoadForSIGHUPReloadWithOverlayDigests(base, overlayZero)
 	if err != nil {
@@ -79,5 +84,24 @@ unlimited_plan:
 	}
 	if cfgReload.UnlimitedPlan.FairUseUnitsPerDay != 0 || !cfgReload.UnlimitedPlan.SalesEnabled {
 		t.Fatalf("reload zero overlay got %+v", cfgReload.UnlimitedPlan)
+	}
+}
+
+func TestValidateUnlimitedPlanPeriodCeilingAndModel(t *testing.T) {
+	c := Config{UnlimitedPlan: DefaultUnlimitedPlanConfig()}
+	c.UnlimitedPlan.FairUseUnitsPerPeriod = 0
+	if err := c.validateUnlimitedPlan(); err != nil {
+		t.Fatalf("FairUseUnitsPerPeriod=0: unexpected err %v", err)
+	}
+	for _, mut := range []func(*UnlimitedPlanConfig){
+		func(u *UnlimitedPlanConfig) { u.FairUseUnitsPerPeriod = -1 },
+		func(u *UnlimitedPlanConfig) { u.Model = "deepseek v4.1" },
+		func(u *UnlimitedPlanConfig) { u.Model = string(make([]byte, 129)) },
+	} {
+		bad := Config{UnlimitedPlan: DefaultUnlimitedPlanConfig()}
+		mut(&bad.UnlimitedPlan)
+		if err := bad.validateUnlimitedPlan(); err == nil {
+			t.Fatalf("expected validation error for %+v", bad.UnlimitedPlan)
+		}
 	}
 }

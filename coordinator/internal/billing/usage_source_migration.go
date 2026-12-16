@@ -79,7 +79,14 @@ func (s *Store) ensureSettlementAttemptOutputUsageSourceVocabulary(ctx context.C
 // periods and restore fees to PAYG balance, which a contract-10 binary would
 // ignore (re-granting entitlement and counting restored fees as spent).
 // Recorded in the transaction that inserts the first revocation row.
-const billingCompatContract = billingCompatContractUnlimitedRevocation
+// 12 = SPEC-005 I.9: plan_fee_charges.agents > 1 or custom unlimited_plan.model
+// requires contract 12; a contract-11 binary ignores seats > 1 and custom model
+// lock-in. Recorded lazily on the first fee row with agents > 1 or normalized
+// model != UnlimitedModel.
+const billingCompatContract = billingCompatContractUnlimitedAgents
+
+// billingCompatContractUnlimitedAgents is contract 12 (SPEC-005 I.9).
+const billingCompatContractUnlimitedAgents = 12
 
 // billingCompatContractUnlimitedRevocation is contract 11 (SPEC-005 I.8).
 const billingCompatContractUnlimitedRevocation = 11

@@ -153,7 +153,11 @@ type RoutedHold struct {
 	WholesaleApplied          bool  `json:"wholesale_applied,omitempty"`
 	// UnlimitedApplied marks a hold admitted under the Unlimited Plan:
 	// its bound is 0, so it settles at 0 credits while still recording usage.
-	UnlimitedApplied            bool   `json:"unlimited_applied,omitempty"`
+	UnlimitedApplied bool `json:"unlimited_applied,omitempty"`
+	// UnlimitedAgents is the subscription's seat count on an Unlimited
+	// admit (gateway allows UnlimitedAgents * UnlimitedSlotsPerSeat slots);
+	// not stored, 0 when not applied.
+	UnlimitedAgents             int    `json:"unlimited_agents,omitempty"`
 	VideoPricingMode            string `json:"video_pricing_mode,omitempty"`
 	VideoMaxUnits               int64  `json:"video_max_units,omitempty"`
 	VideoUnitRate               int64  `json:"video_unit_rate,omitempty"`
@@ -633,8 +637,10 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 		// needs no balance and settles at 0 credits. An explicit allowance
 		// request keeps its own lane.
 		unlimitedApplied := false
-		if in.VideoPricingMode == "" && in.Funding != RoutedFundingAllowance && IsUnlimitedCoveredModel(in.Model, in.NormalizedModel) {
-			unlimitedApplied, err = admitUnlimitedCheckTx(ctx, conn, s.unlimitedPlanConfig(), in.AccountID, in.MaxPromptTokens, in.MaxOutputTokens, in.Now)
+		unlimitedAgents := 0
+		unlimitedCfg := s.unlimitedPlanConfig()
+		if in.VideoPricingMode == "" && in.Funding != RoutedFundingAllowance {
+			unlimitedApplied, unlimitedAgents, err = admitUnlimitedCheckTx(ctx, conn, unlimitedCfg, in.AccountID, in.Model, in.NormalizedModel, in.MaxPromptTokens, in.MaxOutputTokens, in.Now)
 			if err != nil {
 				return err
 			}
@@ -978,6 +984,7 @@ INSERT INTO routed_holds (
 			GlobalMultiplierPPM:         effectiveMultiplierPPM,
 			WholesaleApplied:            wholesaleApplied,
 			UnlimitedApplied:            unlimitedApplied,
+			UnlimitedAgents:             unlimitedAgents,
 			VideoPricingMode:            in.VideoPricingMode,
 			VideoMaxUnits:               in.VideoMaxUnits,
 			VideoUnitRate:               in.VideoUnitRate,

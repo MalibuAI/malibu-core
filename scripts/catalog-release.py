@@ -2365,7 +2365,7 @@ UNCENSORED_WEIGHT_MARKER = re.compile(
     re.IGNORECASE,
 )
 NEGATED_UNCENSORED_NOTES = re.compile(
-    r"\b(?:not|non[\s-]+)(?:uncensored|abliterat[a-z]*|heretic)\b",
+    r"\b(?:not\s+|non[\s-]+)(?:uncensored|abliterat[a-z]*|heretic)\b",
     re.IGNORECASE,
 )
 

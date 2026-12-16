@@ -261,8 +261,80 @@ function resolveUpstreamModelId(providerId: string, canonicalModel: string): str
   return canonicalModel;
 }
 
+const AWS_REGION_RE = /^[a-z]{2}-[a-z]+-[0-9]+$/;
+
+// Static client-side host allowlist for --check-only so a spoofed /v1/seller/providers
+// response can never redirect a local provider key to an arbitrary HTTPS host.
+const CHECK_ONLY_ALLOWED_HOST_BY_PROVIDER: Readonly<Record<string, string>> = Object.freeze({
+  openai: "api.openai.com",
+  google_ai_studio: "generativelanguage.googleapis.com",
+  moonshot: "api.moonshot.ai",
+  zai: "api.z.ai",
+  zai_coding: "api.z.ai",
+  mistral: "api.mistral.ai",
+  alibaba_dashscope_cn: "dashscope.aliyuncs.com",
+  meta_llama: "api.meta.ai",
+  venice: "api.venice.ai",
+  openrouter: "openrouter.ai",
+  together: "api.together.xyz",
+  fireworks: "api.fireworks.ai",
+  deepseek: "api.deepseek.com",
+  groq: "api.groq.com",
+  akashml: "api.akashml.com",
+  concentrate: "api.concentrate.ai",
+  bankr: "llm.bankr.bot",
+  uncensored_ai: "api.uncensored.com",
+  mordiem: "api.mordiem.com",
+  engy: "api.engy.ai",
+  capminal: "gw.capminal.ai",
+  baseten: "inference.baseten.co",
+  ollama_cloud: "ollama.com",
+  morpheus: "api.mor.org",
+  cheaperinference: "api.cheaperinference.com",
+  jatevo: "jatevo.ai",
+  aiflow: "api.tryaiflow.io",
+  dolphin: "lighthouse.dphn.ai",
+  blazeapi: "api.blazeapi.org",
+  inferhub: "api.inferhub.dev",
+  neuralwatt: "api.neuralwatt.com",
+  oneapi: "api.oneapi.id",
+  orbio: "api.orbio.so",
+  pareto_inference: "api.paretoinference.com",
+  dot: "api.usedot.xyz",
+  zerog_compute: "router-api.0g.ai",
+  nararouter: "router.bynara.id",
+  softforge: "softforge.cc",
+});
+
+function validateCheckOnlyBaseUrl(providerId: string, rawBaseUrl: string): string {
+  let u: URL;
+  try {
+    u = new URL(rawBaseUrl);
+  } catch {
+    throw new Error("provider base_url is not a valid URL");
+  }
+  if (u.protocol !== "https:" || u.username || u.password || u.search || u.hash || (u.port && u.port !== "443")) {
+    throw new Error("provider base_url must be plain HTTPS on port 443");
+  }
+  const host = u.hostname.toLowerCase();
+  if (providerId === "aws_bedrock_mantle") {
+    if (!/^bedrock-mantle\.[a-z]{2}-[a-z]+-[0-9]+\.api\.aws$/.test(host)) {
+      throw new Error(`refusing non-allowlisted host "${host}" for ${providerId}`);
+    }
+    return rawBaseUrl.replace(/\/+$/, "");
+  }
+  const expected = CHECK_ONLY_ALLOWED_HOST_BY_PROVIDER[providerId];
+  if (!expected || host !== expected) {
+    throw new Error(`refusing non-allowlisted host "${host}" for ${providerId}`);
+  }
+  return rawBaseUrl.replace(/\/+$/, "");
+}
+
 function resolveLocalBaseUrl(prov: ProviderInfo, region?: string): string {
   if (prov.id === "aws_bedrock_mantle" && region) {
+    if (!AWS_REGION_RE.test(region)) {
+      throw new Error(`invalid AWS region "${region}"`);
+    }
     return `https://bedrock-mantle.${region}.api.aws/v1`;
   }
   return prov.base_url;
@@ -315,6 +387,7 @@ export async function runMalibuSellCli(args: readonly string[], io: SellCliIO): 
     io.stderr(redactSecrets(msg, secrets) + "\n");
   };
 
+  try {
   // 1. Fetch curated providers & discount bounds from Malibu Gateway (unauthenticated).
   const provRes = await fetchJSON(
     fetchFn,
@@ -332,9 +405,15 @@ export async function runMalibuSellCli(args: readonly string[], io: SellCliIO): 
     safeErr(`Error: provider "${parsed.provider}" is not on Malibu's live allowlist.`);
     return 2;
   }
-  if (prov.requires_region && parsed.region && prov.allowed_regions && !prov.allowed_regions.includes(parsed.region)) {
-    safeErr(`Error: unsupported region "${parsed.region}" for ${prov.id}. Allowed: ${prov.allowed_regions.join(", ")}`);
-    return 2;
+  if (prov.requires_region) {
+    if (!parsed.region) {
+      safeErr(`Error: --region <region> is required for ${prov.id}.${prov.allowed_regions?.length ? ` Allowed: ${prov.allowed_regions.join(", ")}` : ""}`);
+      return 2;
+    }
+    if (!AWS_REGION_RE.test(parsed.region) || (prov.allowed_regions && !prov.allowed_regions.includes(parsed.region))) {
+      safeErr(`Error: unsupported region "${parsed.region}" for ${prov.id}.${prov.allowed_regions?.length ? ` Allowed: ${prov.allowed_regions.join(", ")}` : ""}`);
+      return 2;
+    }
   }
 
   const candidateModels =
@@ -348,9 +427,11 @@ export async function runMalibuSellCli(args: readonly string[], io: SellCliIO): 
 
   // 2. --check-only mode: probe provider directly from local machine; NEVER upload key to Malibu.
   if (parsed.checkOnly) {
-    const localBase = resolveLocalBaseUrl(prov, parsed.region).replace(/\/+$/, "");
-    if (!localBase.startsWith("https://")) {
-      safeErr(`Error: refusing non-HTTPS provider endpoint.`);
+    let localBase: string;
+    try {
+      localBase = validateCheckOnlyBaseUrl(prov.id, resolveLocalBaseUrl(prov, parsed.region));
+    } catch (err) {
+      safeErr(`Error: ${err instanceof Error ? err.message : String(err)}`);
       return 1;
     }
     const results: Array<{
@@ -581,15 +662,22 @@ export async function runMalibuSellCli(args: readonly string[], io: SellCliIO): 
     // 7. Always revoke minted session key on exit (best effort, never prints the key).
     if (mintedSessionKey && sellerBearer) {
       try {
-        await fetchJSON(
+        const rev = await fetchJSON(
           fetchFn,
           `${origin}/v1/seller/auth/keys/current`,
           { method: "DELETE", headers: { Authorization: `Bearer ${sellerBearer}` } },
           Math.min(parsed.timeoutMs, 5_000),
         );
+        if (!rev.ok) {
+          safeErr(`Warning: could not revoke temporary seller session key (HTTP ${rev.status}); it expires automatically in 24h.`);
+        }
       } catch {
-        // best effort revoke on exit
+        safeErr("Warning: could not revoke temporary seller session key due to network error; it expires automatically in 24h.");
       }
     }
+  }
+  } catch (err) {
+    safeErr(`Error: ${err instanceof Error ? err.message : String(err)}`);
+    return 1;
   }
 }

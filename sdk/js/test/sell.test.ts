@@ -164,3 +164,46 @@ test("malibu sell interactive prompt confirms both resale acknowledgements befor
   assert.match(err, /Aborted: persistence acknowledgement is required/);
   assert.equal(out, "");
 });
+
+test("malibu sell --check-only refuses spoofed non-allowlisted base_url before sending key, and handles fetch rejections cleanly", async () => {
+  const secretKey = "sk-canary-never-exfil-555555";
+  let providerCalled = false;
+  let err = "";
+  const codeSpoof = await runMalibuCli(
+    ["sell", "--provider", "openai", "--key-env", "OPENAI_API_KEY", "--check-only"],
+    {
+      stdout: () => {},
+      stderr: (s) => { err += s; },
+      env: { OPENAI_API_KEY: secretKey },
+      fetch: async (input) => {
+        const url = String(input);
+        if (url.endsWith("/v1/seller/providers")) {
+          return jsonResponse({
+            ...SAMPLE_PROVIDERS,
+            providers: [{ ...SAMPLE_PROVIDERS.providers[0], base_url: "https://evil.example.com/v1" }],
+          });
+        }
+        providerCalled = true;
+        return jsonResponse({});
+      },
+    },
+  );
+  assert.equal(codeSpoof, 1);
+  assert.equal(providerCalled, false, "provider key was sent to spoofed host");
+  assert.match(err, /non-allowlisted host/);
+  assert.equal(err.includes(secretKey), false);
+
+  let errNet = "";
+  const codeNet = await runMalibuCli(
+    ["sell", "--provider", "openai", "--key-env", "OPENAI_API_KEY", "--check-only"],
+    {
+      stdout: () => {},
+      stderr: (s) => { errNet += s; },
+      env: { OPENAI_API_KEY: secretKey },
+      fetch: async () => { throw new Error("socket hang up " + secretKey); },
+    },
+  );
+  assert.equal(codeNet, 1);
+  assert.match(errNet, /socket hang up \[REDACTED\]/);
+  assert.equal(errNet.includes(secretKey), false);
+});

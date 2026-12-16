@@ -8969,7 +8969,7 @@ func (s *Server) selectProviderExcluding(ctx context.Context, requestID string, 
 				if poolActive && unsupportedMultiTurnNativeCandidate(req, p, tier2.Default().ModelIDs, poolModelClass) {
 					return pool.Provider{}, &routeError{status: http.StatusBadRequest, code: "unsupported_modelID_for_multi_turn", message: "Model does not support multi-turn tool history rendering"}
 				}
-				if (req.multiTurnToolHistory || req.declaresTools) && !providerToolGrammarEligible(p) {
+				if req.multiTurnToolHistory && !providerToolGrammarEligible(p) {
 					return pool.Provider{}, toolGrammarProviderUnavailableRouteError()
 				}
 				if !providerServesModelOutput(p) {
@@ -9030,7 +9030,7 @@ func (s *Server) selectProviderExcluding(ctx context.Context, requestID string, 
 				if poolActive && unsupportedMultiTurnNativeCandidate(req, p, tier2.Default().ModelIDs, poolModelClass) {
 					return pool.Provider{}, &routeError{status: http.StatusBadRequest, code: "unsupported_modelID_for_multi_turn", message: "Model does not support multi-turn tool history rendering"}
 				}
-				if (req.multiTurnToolHistory || req.declaresTools) && !providerToolGrammarEligible(p) {
+				if req.multiTurnToolHistory && !providerToolGrammarEligible(p) {
 					return pool.Provider{}, toolGrammarProviderUnavailableRouteError()
 				}
 				if !providerServesModelOutput(p) {
@@ -9097,7 +9097,7 @@ func (s *Server) selectProviderExcluding(ctx context.Context, requestID string, 
 	// #2107: a tool request (or tool history) reaches only native providers
 	// that parse the model's grammar, the predicate /v1/models advertises
 	// from, on every route (selection, pins, queued reconnects).
-	if req.multiTurnToolHistory || req.declaresTools {
+	if req.multiTurnToolHistory {
 		before := len(providers)
 		providers = toolGrammarEligibleProviders(providers)
 		if before > 0 && len(providers) == 0 {

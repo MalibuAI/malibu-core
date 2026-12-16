@@ -4133,7 +4133,8 @@ func (s *Server) prepareProviderAdmissionWithQuotaCheck(conn net.Conn, auth prov
 	// per-runtime ceilings apply only to coordinator-verified, non-sandboxed
 	// runtime sessions (VerifiedNVIDIALoopback or signed pool admission), never
 	// solely to provider-declared runtime_source or config TierPinned.
-	helloRuntimeVerified := verifiedNVIDIALoop
+	helloPoolID, _ := s.poolEntryForSession(hello.ProviderID, hello.RuntimeSource, hello.ModelHashAlgorithm, hello.ModelHash)
+	helloRuntimeVerified := providerRuntimeVerifiedForCeiling(verifiedNVIDIALoop, helloPoolID)
 	helloCeiling := s.maxConcurrencyCeilingForProvider(hello.RuntimeSource, admissionSandboxed, helloRuntimeVerified)
 	capacity := s.clampProviderCapacityForProvider(hello.RuntimeSource, admissionSandboxed, helloRuntimeVerified, hello.MaxConcurrency, hello.MaxConcurrency, hello.MaxConcurrency)
 	if capacity.OverClaimed {
@@ -7111,6 +7112,15 @@ func (s *Server) handlePreflightAck(providerID, assignedID string, payload []byt
 	s.log.Warn().Str("provider_id", providerID).Str("request_id", ack.RequestID).Msg("unexpected preflight_ack")
 }
 
+// providerRuntimeVerifiedForCeiling is the single shared predicate across
+// hello, heartbeat, warm-model, and state_update ingest points that authorizes
+// an elevated per-runtime concurrency ceiling. Both signals are strictly
+// coordinator-derived (hardware+artifact verification or signed pool manifest
+// binding per SPEC-047-R011), never self-declared in hello.
+func providerRuntimeVerifiedForCeiling(verifiedNVIDIALoopback bool, modelAdmissionPoolID string) bool {
+	return verifiedNVIDIALoopback || modelAdmissionPoolID != ""
+}
+
 // maxConcurrencyCeiling is the operator cap on provider-reported concurrency.
 // 0 (or negative, which Validate rejects) disables the clamp.
 func (s *Server) maxConcurrencyCeiling() int {
@@ -7292,7 +7302,7 @@ func (s *Server) handleHeartbeat(conn net.Conn, providerID, assignedID string, p
 	if hasLiveProvider {
 		runtimeSource = liveProvider.RuntimeSource
 		sandboxed = liveProvider.AdmissionSandboxed
-		runtimeVerified = liveProvider.VerifiedNVIDIALoopback || liveProvider.ModelAdmissionPoolID != ""
+		runtimeVerified = providerRuntimeVerifiedForCeiling(liveProvider.VerifiedNVIDIALoopback, liveProvider.ModelAdmissionPoolID)
 	}
 	// Issue #764: clamp before ApplyHeartbeat, which assigns MaxConcurrency /
 	// SlotsTotal / SlotsFree onto the pool entry verbatim. Clamping here (rather

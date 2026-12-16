@@ -69,6 +69,17 @@ func TestSortCandidates_Default_ThroughputDescThenSlotsDesc(t *testing.T) {
 			t.Fatalf("index %d: got %s, want %s (full order: %v)", i, cands[i].ProviderID, id, []string{cands[0].ProviderID, cands[1].ProviderID, cands[2].ProviderID, cands[3].ProviderID, cands[4].ProviderID})
 		}
 	}
+
+	// Load-distribution check: as equal-throughput nodes take requests, the
+	// higher-headroom node moves ahead so load spreads across healthy GPUs.
+	spread := []pool.Provider{
+		makeProvider("gpu-1", 200, 0, 63, pool.TierPinned),
+		makeProvider("gpu-2", 200, 0, 64, pool.TierPinned),
+	}
+	routing.SortCandidates(spread, routing.ObjectiveDefault, routing.DefaultWeights())
+	if spread[0].ProviderID != "gpu-2" {
+		t.Fatalf("expected higher-headroom gpu-2 (64 free) ahead of gpu-1 (63 free), got %s", spread[0].ProviderID)
+	}
 }
 
 func TestSortCandidates_StableUnderEqualOrdering(t *testing.T) {

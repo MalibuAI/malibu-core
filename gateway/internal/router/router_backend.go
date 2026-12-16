@@ -2429,8 +2429,8 @@ func spilloverBodyCompatible(modelCfg config.RouterBackendModelConfig, promptEst
 			}
 			if v > 0 {
 				requestedMaxTokens = v
-				break
 			}
+			break
 		}
 	}
 	if modelCfg.ContextWindow > 0 {

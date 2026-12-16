@@ -229,10 +229,11 @@ func TestExternalRuntimePlainToolsWithoutProbedCapabilitiesStaysRoutable(t *test
 	registry.Register(&oldNative, nil)
 	srv := NewServer(registry, zerolog.Nop(), time.Now().UTC())
 	glmToolsReq := chatRequest{
-		Model:         "zai-org/glm-5.3-flash",
-		declaresTools: true,
-		Messages:      []chatMessage{{Role: "user", Content: json.RawMessage(`"hi"`)}},
-		raw:           []byte(`{"model":"zai-org/glm-5.3-flash","tools":[{"type":"function","function":{"name":"f"}}],"messages":[{"role":"user","content":"hi"}]}`),
+		Model:                "zai-org/glm-5.3-flash",
+		declaresTools:        true,
+		multiTurnToolHistory: true, // set by handleChatCompletions whenever declaresTools is true
+		Messages:             []chatMessage{{Role: "user", Content: json.RawMessage(`"hi"`)}},
+		raw:                  []byte(`{"model":"zai-org/glm-5.3-flash","tools":[{"type":"function","function":{"name":"f"}}],"messages":[{"role":"user","content":"hi"}]}`),
 	}
 	for _, hdrName := range []string{"X-MacProvider-Provider", "X-MacProvider-Session"} {
 		hdr := http.Header{}

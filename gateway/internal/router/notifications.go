@@ -164,36 +164,51 @@ func (s *Server) handleNotificationsUnsubscribe(w http.ResponseWriter, r *http.R
 	token := r.URL.Query().Get("token")
 	signer, err := notifications.NewTokenSigner(s.cfg.Notifications.UnsubscribeHMACSecret)
 	if err != nil {
-		s.writeUnsubscribeResult(w, r, http.StatusBadRequest, "")
+		s.writeUnsubscribeResult(w, r, http.StatusBadRequest, "", quotaRefillUnsubscribeCopy)
 		return
 	}
 	accountID, err := signer.Verify(token, s.now())
 	if err != nil {
-		s.writeUnsubscribeResult(w, r, http.StatusBadRequest, "")
+		s.writeUnsubscribeResult(w, r, http.StatusBadRequest, "", quotaRefillUnsubscribeCopy)
 		return
 	}
 	if r.Method == http.MethodGet {
-		s.writeUnsubscribeResult(w, r, http.StatusOK, token)
+		s.writeUnsubscribeResult(w, r, http.StatusOK, token, quotaRefillUnsubscribeCopy)
 		return
 	}
 	store, ok := s.store.(notificationPrefsStore)
 	if !ok {
-		s.writeUnsubscribeResult(w, r, http.StatusServiceUnavailable, "")
+		s.writeUnsubscribeResult(w, r, http.StatusServiceUnavailable, "", quotaRefillUnsubscribeCopy)
 		return
 	}
 	if err := store.SetQuotaRefillEnabled(r.Context(), accountID, false, s.now()); err != nil {
 		slog.Warn("email unsubscribe failed", "error", err)
-		s.writeUnsubscribeResult(w, r, http.StatusServiceUnavailable, "")
+		s.writeUnsubscribeResult(w, r, http.StatusServiceUnavailable, "", quotaRefillUnsubscribeCopy)
 		return
 	}
-	s.writeUnsubscribeResult(w, r, http.StatusOK, "")
+	s.writeUnsubscribeResult(w, r, http.StatusOK, "", quotaRefillUnsubscribeCopy)
+}
+
+// unsubscribeCopy is the wording of one kind of mail's unsubscribe page and
+// the path its confirm button posts to.
+type unsubscribeCopy struct {
+	path                      string
+	doneBody                  string
+	confirmTitle, confirmBody string
+}
+
+var quotaRefillUnsubscribeCopy = unsubscribeCopy{
+	path:         notifications.UnsubscribePath,
+	doneBody:     "You will no longer get daily free-quota emails from Malibu. Your account and API keys are unchanged.",
+	confirmTitle: "Stop daily free-quota emails?",
+	confirmBody:  "You will no longer get the email that tells you your daily free tokens are back. Your account and API keys are unchanged.",
 }
 
 // writeUnsubscribeResult answers a mail client's one-click POST in plain
 // text and a browser (GET, or the page's form POST, which accepts HTML) with
 // the branded page. confirmToken, set only for a valid GET, renders the
 // confirm button instead of a result.
-func (s *Server) writeUnsubscribeResult(w http.ResponseWriter, r *http.Request, status int, confirmToken string) {
+func (s *Server) writeUnsubscribeResult(w http.ResponseWriter, r *http.Request, status int, confirmToken string, page unsubscribeCopy) {
 	h := w.Header()
 	if r.Method == http.MethodPost && !strings.Contains(r.Header.Get("Accept"), "text/html") {
 		h.Set("Content-Type", "text/plain; charset=utf-8")
@@ -213,11 +228,11 @@ func (s *Server) writeUnsubscribeResult(w http.ResponseWriter, r *http.Request, 
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("X-Frame-Options", "DENY")
 	w.WriteHeader(status)
-	title, body, form := "You're unsubscribed", "You will no longer get daily free-quota emails from Malibu. Your account and API keys are unchanged.", ""
+	title, body, form := "You're unsubscribed", page.doneBody, ""
 	switch {
 	case status == http.StatusOK && confirmToken != "":
-		title, body = "Stop daily free-quota emails?", "You will no longer get the email that tells you your daily free tokens are back. Your account and API keys are unchanged."
-		form = `<form method="post" action="` + html.EscapeString(notifications.UnsubscribePath+"?token="+url.QueryEscape(confirmToken)) + `" style="margin:24px 0 0 0;">` +
+		title, body = page.confirmTitle, page.confirmBody
+		form = `<form method="post" action="` + html.EscapeString(page.path+"?token="+url.QueryEscape(confirmToken)) + `" style="margin:24px 0 0 0;">` +
 			`<button type="submit" style="background-color:#F76B57;color:#FAFBFF;border:0;border-radius:10px;padding:13px 22px;font-size:14px;font-weight:700;font-family:inherit;cursor:pointer;">Unsubscribe</button></form>`
 	case status == http.StatusOK:
 	case status == http.StatusBadRequest:

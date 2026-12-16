@@ -37,21 +37,37 @@ var ErrInvalidToken = errors.New("invalid unsubscribe token")
 
 var b64 = base64.RawURLEncoding.Strict()
 
+// waitlistUnsubscribeTokenDomain separates waitlist unsubscribe tokens from
+// account ones: a token of one kind never verifies as the other, so a
+// waitlist row id can never be read as an account id.
+const waitlistUnsubscribeTokenDomain = "malibu-waitlist-unsubscribe-v1:"
+
 // TokenSigner signs and verifies unsubscribe tokens.
 type TokenSigner struct {
 	secret []byte
+	domain string
 }
 
 func NewTokenSigner(secret string) (*TokenSigner, error) {
+	return newTokenSigner(secret, unsubscribeTokenDomain)
+}
+
+// NewWaitlistTokenSigner signs waitlist unsubscribe tokens, whose subject is
+// a waitlist signup id.
+func NewWaitlistTokenSigner(secret string) (*TokenSigner, error) {
+	return newTokenSigner(secret, waitlistUnsubscribeTokenDomain)
+}
+
+func newTokenSigner(secret, domain string) (*TokenSigner, error) {
 	if len(secret) < 32 {
 		return nil, errors.New("unsubscribe secret must be at least 32 bytes")
 	}
-	return &TokenSigner{secret: []byte(secret)}, nil
+	return &TokenSigner{secret: []byte(secret), domain: domain}, nil
 }
 
 func (t *TokenSigner) mac(payload string) []byte {
 	m := hmac.New(sha256.New, t.secret)
-	m.Write([]byte(unsubscribeTokenDomain))
+	m.Write([]byte(t.domain))
 	m.Write([]byte(payload))
 	return m.Sum(nil)
 }

@@ -26,6 +26,7 @@ import (
 
 	"github.com/augstar/macprovider-gateway/internal/auth"
 	"github.com/augstar/macprovider-gateway/internal/config"
+	"github.com/augstar/macprovider-gateway/internal/notifications"
 	"github.com/augstar/macprovider-gateway/internal/storage"
 )
 
@@ -36,6 +37,8 @@ var (
 
 type Server struct {
 	cfg config.Config
+	// waitlistMail tracks waitlist confirmation sends still in flight.
+	waitlistMail sync.WaitGroup
 	// signupDenials counts signup_rate_limited refusals per rail for
 	// GET /admin/signup-metrics; startedAt marks when those counts began.
 	signupDenials signupDenialCounter
@@ -507,6 +510,12 @@ func (s *Server) Handler() http.Handler {
 	if s.cfg.Notifications.UnsubscribeEnabled() {
 		mux.HandleFunc("/v1/notifications/unsubscribe", s.handleNotificationsUnsubscribe)
 	}
+	// Launch waitlists: public signup (CORS for malibu.tech), its own
+	// one-click unsubscribe, and the operator's ordered list.
+	mux.Handle("/v1/waitlist", s.withCORS(http.MethodPost, http.HandlerFunc(s.handleWaitlist)))
+	if s.cfg.Notifications.UnsubscribeEnabled() {
+		mux.HandleFunc(notifications.WaitlistUnsubscribePath, s.handleWaitlistUnsubscribe)
+	}
 	mux.Handle("/v1/account/notifications", s.withCORSMethods([]string{http.MethodGet, http.MethodPatch}, http.HandlerFunc(s.handleAccountNotifications)))
 	// Base USDC Affiliate Program (#2710) & Node/Affiliate USDC Withdrawals (#2709).
 	mux.Handle("/v1/affiliate/", s.withCORSMethods([]string{http.MethodGet, http.MethodPost}, http.HandlerFunc(s.handleAffiliateProxy)))
@@ -552,6 +561,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/admin/capacity-signal", s.handleCapacitySignal)
 	mux.HandleFunc("/admin/signup-metrics", s.handleSignupMetrics)
 	mux.HandleFunc("/admin/notifications/stats", s.handleNotificationStats)
+	mux.HandleFunc("/admin/waitlist", s.handleAdminWaitlist)
 	mux.HandleFunc("/admin/capacity-tier/evaluate", s.handleCapacityEvaluate)
 	mux.HandleFunc("/admin/settlement/reconcile", s.handleSettlementReconcile)
 	mux.HandleFunc("/admin/settlement/release-holds", s.handleSettlementReleaseHolds)
@@ -3000,6 +3010,14 @@ var gatewayPermanentCodes = map[string]bool{
 	// it. Retrying the identical signup within the 24h window cannot
 	// succeed, so zero-backoff SDK auto-retry is pure DoS amplification.
 	"signup_rate_limited": true,
+	// POST /v1/waitlist per-IP hourly cap: same shape, no Retry-After.
+	"waitlist_rate_limited": true,
+	// Launch waitlist (POST /v1/waitlist, GET /admin/waitlist): bad input,
+	// a store without waitlist support, the daily signup cap, and store
+	// failures; none is worth an SDK auto-retry.
+	"invalid_campaign": true, "waitlist_unavailable": true, "waitlist_closed": true,
+	"waitlist_limit_check_failed": true, "waitlist_store_failed": true,
+	"waitlist_list_failed": true,
 	// GET /admin/signup-metrics: operator read, nothing to auto-retry.
 	"signup_metrics_failed":      true,
 	"signup_metrics_unavailable": true,

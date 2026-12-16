@@ -163,6 +163,8 @@ func (s *Store) Ping(ctx context.Context) error {
 //   - email_notification_prefs / email_notification_log (tables,
 //     migrate.go emailNotificationsDDL; malibu-core#208). An older gateway
 //     ignores them and sends no mail.
+//   - waitlist_signups (table, waitlist.go waitlistDDL). An older gateway
+//     ignores it.
 //
 // At Open time the store reads the current applied version; if it
 // exceeds this constant the binary is older than the DB and refuses
@@ -293,6 +295,9 @@ func (s *Store) Migrate(ctx context.Context) error {
 		return err
 	}
 	if _, err := s.db.ExecContext(ctx, emailNotificationsDDL); err != nil {
+		return err
+	}
+	if _, err := s.db.ExecContext(ctx, waitlistDDL); err != nil {
 		return err
 	}
 	// Stamp the schema version. We always insert v1 (preserves

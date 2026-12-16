@@ -497,7 +497,17 @@ export async function runMalibuSellCli(args: readonly string[], io: SellCliIO): 
     return passed > 0 ? 0 : 1;
   }
 
-  // 3. Live listing requires explicit SPEC-056 resale acknowledgements.
+  // 3. Validate discount bounds before prompting or minting a SIWE session key.
+  const minD = catalog.min_discount_percent ?? 30;
+  const maxD = catalog.max_discount_percent ?? 95;
+  const defD = catalog.default_discount_percent ?? 50;
+  const discountPct = parsed.discount ?? defD;
+  if (discountPct < minD || discountPct > maxD) {
+    safeErr(`Error: --discount ${discountPct} is outside allowed range [${minD}, ${maxD}].`);
+    return 2;
+  }
+
+  // 4. Live listing requires explicit SPEC-056 resale acknowledgements.
   let ackTerms = parsed.ackProviderTerms;
   let ackPersists = parsed.ackPersistsState;
   if (!ackTerms || !ackPersists) {
@@ -615,15 +625,6 @@ export async function runMalibuSellCli(args: readonly string[], io: SellCliIO): 
     }
 
     // 6. List passing models via POST /v1/seller/offers/bulk.
-    const minD = catalog.min_discount_percent ?? 5;
-    const maxD = catalog.max_discount_percent ?? 50;
-    const defD = catalog.default_discount_percent ?? 50;
-    const discountPct = parsed.discount ?? defD;
-    if (discountPct < minD || discountPct > maxD) {
-      safeErr(`Error: --discount ${discountPct} is outside allowed range [${minD}, ${maxD}].`);
-      return 2;
-    }
-
     const bulkBody: Record<string, unknown> = {
       provider_id: prov.id,
       api_key: providerApiKey,

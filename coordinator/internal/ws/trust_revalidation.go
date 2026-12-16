@@ -291,9 +291,6 @@ func (s *Server) verifiedNVIDIALoopbackStaleVerdict(ctx context.Context, provide
 		member.ModelID != provider.ArtifactIdentity.Member.ModelID {
 		return true, "nvidia_artifact_identity_mismatch"
 	}
-	if member.MinRAMGB <= 0 {
-		return true, "nvidia_artifact_min_ram_invalid"
-	}
 	if member.MinRAMGB > profile.UnifiedMemoryGB {
 		return true, "nvidia_model_exceeds_verified_vram"
 	}

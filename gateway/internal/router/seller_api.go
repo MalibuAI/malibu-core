@@ -187,6 +187,7 @@ func (s *Server) mountSellerRoutes(mux *http.ServeMux) {
 	route("/v1/seller/health-log", http.MethodGet)
 	route("/v1/seller/payouts", http.MethodGet)
 	route("/v1/seller/payouts/withdraw", http.MethodPost)
+	route("/v1/seller/payouts/convert-credits", http.MethodPost)
 }
 
 // sellerAuth is an authenticated seller: a GitHub console account or the
@@ -276,6 +277,8 @@ func (s *Server) sellerRoute(methods []string) http.Handler {
 			s.handleSellerPayouts(w, r, sm, a)
 		case path == "payouts/withdraw":
 			s.handleSellerWithdraw(w, r, sm, a)
+		case path == "payouts/convert-credits":
+			s.handleSellerConvertCredits(w, r, sm, a)
 		default:
 			writeError(w, http.StatusNotFound, "invalid_request_error", "not_found", "Not found")
 		}

@@ -177,6 +177,7 @@ func (s *Server) handleSellerEarnings(w http.ResponseWriter, r *http.Request, sm
 	writeJSON(w, http.StatusOK, map[string]any{
 		"available_usdc": creditsUSD(sum.AvailableCredits), "pending_usdc": creditsUSD(sum.PendingCredits),
 		"in_flight_usdc": creditsUSD(sum.InFlightCredits), "paid_usdc": creditsUSD(sum.PaidCredits),
+		"converted_usdc":    creditsUSD(sum.ConvertedCredits),
 		"total_earned_usdc": creditsUSD(sum.TotalEarned), "today_earned_usd": creditsUSD(today), "today_earned_partial": partial,
 		"today_cap_usd": creditsUSD(capCredits), "today_cap_unlimited": uncapped, "recent_requests": len(feed), "feed": feed,
 		"hold_window_hours": sum.HoldWindowHours, "next_mature_at_utc": sum.NextMatureAtUTC, "voided_usdc": creditsUSD(sum.VoidedCredits),
@@ -215,8 +216,9 @@ func (s *Server) handleSellerPayouts(w http.ResponseWriter, r *http.Request, sm 
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"available_usdc": creditsUSD(sum.AvailableCredits), "in_flight_usdc": creditsUSD(sum.InFlightCredits),
-		"paid_usdc": creditsUSD(sum.PaidCredits), "min_payout_usdc": creditsUSD(sum.MinPayoutCredits),
-		"payout_address": payout, "history": history, "frozen": sum.Frozen, "frozen_code": frozenCode(sum.Frozen),
+		"paid_usdc": creditsUSD(sum.PaidCredits), "converted_usdc": creditsUSD(sum.ConvertedCredits),
+		"min_payout_usdc": creditsUSD(sum.MinPayoutCredits),
+		"payout_address":  payout, "history": history, "frozen": sum.Frozen, "frozen_code": frozenCode(sum.Frozen),
 	})
 }
 
@@ -273,4 +275,62 @@ func (s *Server) handleSellerWithdraw(w http.ResponseWriter, r *http.Request, sm
 		return
 	}
 	writeJSON(w, http.StatusOK, payoutView(p))
+}
+
+// handleSellerConvertCredits proxies POST /v1/seller/payouts/convert-credits to
+// the Coordinator seller ledger (SPEC-005 Appendix H.2, SPEC-056-R003).
+// Wallet-only ml_seller_ bearers (synthetic seller_wallet_* accounts with no
+// buyer API key) are refused with 403 seller_credit_convert_requires_console_account
+// so converted credits can never be stranded.
+func (s *Server) handleSellerConvertCredits(w http.ResponseWriter, r *http.Request, sm *SellerMarket, a sellerAuth) {
+	if a.Wallet != "" || strings.HasPrefix(strings.ToLower(strings.TrimSpace(a.AccountID)), sellermarket.SellerWalletAccountPrefix) {
+		writeError(w, http.StatusForbidden, "permission_error", "seller_credit_convert_requires_console_account", "Sign in with a Malibu Console account to convert earnings into API credits")
+		return
+	}
+	var req struct {
+		IdempotencyKey string `json:"idempotency_key"`
+		AmountCredits  *int64 `json:"amount_credits,omitempty"`
+	}
+	if !decodeSellerJSON(w, r, &req, false) {
+		return
+	}
+	idem := strings.TrimSpace(req.IdempotencyKey)
+	if idem == "" || len(idem) > 128 {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "seller_ledger_invalid", "idempotency_key must be 1 to 128 characters")
+		return
+	}
+	for i := 0; i < len(idem); i++ {
+		if idem[i] < 0x21 || idem[i] > 0x7e {
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "seller_ledger_invalid", "idempotency_key must contain only printable ASCII characters")
+			return
+		}
+	}
+	var amount int64
+	if req.AmountCredits != nil {
+		if amount = *req.AmountCredits; amount <= 0 {
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "seller_ledger_invalid", "amount_credits must be positive")
+			return
+		}
+	}
+	if !sm.allowBudget(&sm.withdraws, a.AccountID, auth.NormalizeIPBucket(s.clientIP(r)), sellerMaxWithdrawsPerMinute, 1, s.now().UTC()) {
+		w.Header().Set("Retry-After", "60")
+		writeError(w, http.StatusTooManyRequests, "rate_limit_error", "seller_withdraw_rate_limited", "Too many payout requests; wait a minute before retrying")
+		return
+	}
+	conv, err := sm.Ledger.ConvertCredits(r.Context(), a.AccountID, sellermarket.ConvertCreditsRequest{
+		IdempotencyKey: idem, AmountCredits: amount,
+	})
+	if err != nil {
+		writeSellerLedgerError(w, err)
+		return
+	}
+	sellerMetrics.creditConversions.Add(1)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"conversion_id":   conv.ConversionID,
+		"amount_usdc":     creditsUSD(conv.AmountCredits),
+		"amount_credits":  conv.AmountCredits,
+		"promo_grant_id":  conv.PromoGrantID,
+		"idempotency_key": conv.IdempotencyKey,
+		"created_at":      conv.CreatedAtUTC,
+	})
 }

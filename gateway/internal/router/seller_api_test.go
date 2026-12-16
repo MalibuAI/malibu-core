@@ -125,6 +125,16 @@ func newSellerAPIEnvConfig(t *testing.T, enabled bool, githubID string, extra fu
 			}
 		case sellermarket.LedgerPathWithdraw:
 			writeJSON(w, http.StatusOK, map[string]any{"payout_id": "sp_2", "seller_account_id": acct, "amount_credits": 2_500_000, "status": "queued", "payout_address": e.wallet})
+		case sellermarket.LedgerPathConvertCredits:
+			amt := int64(1_000_000)
+			if v, ok := body["amount_credits"].(float64); ok && v > 0 {
+				amt = int64(v)
+			}
+			idem, _ := body["idempotency_key"].(string)
+			writeJSON(w, http.StatusOK, map[string]any{
+				"conversion_id": "scv_test1", "seller_account_id": acct, "amount_credits": amt,
+				"promo_grant_id": "seller_conv:scv_test1", "idempotency_key": idem, "created_at_utc": "2026-12-16T12:00:00Z",
+			})
 		default:
 			writeJSON(w, http.StatusOK, map[string]any{})
 		}

@@ -724,6 +724,64 @@ func usageFor(errorCode string, estimatedCompletionTokens *int64) string {
 	return UsageProviderReported
 }
 
+// SetHardwareClassProviderShares installs the validated SIGHUP-reloadable
+// billing.hardware_class_provider_shares map on the store (canonicalizing keys
+// to lowercase).
+func (s *Store) SetHardwareClassProviderShares(shares map[string]float64) {
+	if s == nil {
+		return
+	}
+	if len(shares) == 0 {
+		s.hardwareClassProviderShares.Store(nil)
+		return
+	}
+	copied := make(map[string]float64, len(shares))
+	for k, v := range shares {
+		copied[strings.ToLower(strings.TrimSpace(k))] = v
+	}
+	s.hardwareClassProviderShares.Store(&copied)
+}
+
+// HardwareClassProviderShares returns the active hardware-class provider share
+// override map (nil when unset).
+func (s *Store) HardwareClassProviderShares() map[string]float64 {
+	if s == nil {
+		return nil
+	}
+	p := s.hardwareClassProviderShares.Load()
+	if p == nil {
+		return nil
+	}
+	return *p
+}
+
+// SetLongContextPrefillTiers installs the validated SIGHUP-reloadable
+// billing.long_context_prefill_tiers slice on the store.
+func (s *Store) SetLongContextPrefillTiers(tiers []config.LongContextPrefillTier) {
+	if s == nil {
+		return
+	}
+	if len(tiers) == 0 {
+		s.longContextPrefillTiers.Store(nil)
+		return
+	}
+	copied := make([]config.LongContextPrefillTier, len(tiers))
+	copy(copied, tiers)
+	s.longContextPrefillTiers.Store(&copied)
+}
+
+// LongContextPrefillTiers returns the active long-context prefill tiers (nil when unset).
+func (s *Store) LongContextPrefillTiers() []config.LongContextPrefillTier {
+	if s == nil {
+		return nil
+	}
+	p := s.longContextPrefillTiers.Load()
+	if p == nil {
+		return nil
+	}
+	return *p
+}
+
 // ResolveProviderShareBps resolves the provider share in basis points (0..10000)
 // for a serving hardware class. When overrides is empty or does not contain
 // hardwareClass (normalized lowercase), defaultShareBps (e.g. 9000 for 90/10)

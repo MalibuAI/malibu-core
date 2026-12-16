@@ -472,6 +472,9 @@ func TestConfigValidateHardwareSharesAndLongContextTiers(t *testing.T) {
 	if err := config.ValidateHardwareClassProviderShares(map[string]float64{"nvidia_gpu": 1.2}); err == nil {
 		t.Fatal("expected error for share > 1")
 	}
+	if err := config.ValidateHardwareClassProviderShares(map[string]float64{"nvidia_gpu": 0.85, "NVIDIA_GPU": 0.80}); err == nil {
+		t.Fatal("expected error for duplicate normalized hardware class")
+	}
 
 	if err := config.ValidateLongContextPrefillTiers(nil); err != nil {
 		t.Fatalf("nil tiers: %v", err)

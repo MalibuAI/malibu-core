@@ -349,7 +349,20 @@ func (s *Store) writeHotPath(ctx context.Context, reqLogStore *requestlog.Store,
 		}
 		rateEntry := hotPathRateEntry(in)
 		effectiveMultiplierPPM := in.MultiplierPPM
-		effectiveShareBps := ResolveProviderShareBps(in.ProviderShareBps, in.HardwareClassProviderShares, in.HardwareClass)
+		shareOverrides := in.HardwareClassProviderShares
+		if shareOverrides == nil {
+			shareOverrides = s.HardwareClassProviderShares()
+		}
+		hwClass := in.HardwareClass
+		if hwClass == "" {
+			switch {
+			case verifiedNVIDIALoopbackUsage:
+				hwClass = config.HardwareClassNVIDIAGPU
+			case IsNativeRuntimeSource(in.ProviderRuntimeSource):
+				hwClass = config.HardwareClassAppleSilicon
+			}
+		}
+		effectiveShareBps := ResolveProviderShareBps(in.ProviderShareBps, shareOverrides, hwClass)
 		if reqRow.AccountID != "" && !in.PoolManifestRoute && !poolmanifest.IsPoolModelID(in.Model) {
 			if wsPrompt, wsCompletion, wsCacheHit, ok, err := wholesaleRateOverrideTx(ctx, conn, reqRow.AccountID, NormalizeModelKey(in.Model), in.TSUtc); err != nil {
 				return err
@@ -360,8 +373,12 @@ func (s *Store) writeHotPath(ctx context.Context, reqLogStore *requestlog.Store,
 				}
 			}
 		}
-		if in.PromptTokens != nil && !in.PoolManifestRoute {
-			rateEntry = ApplyLongContextPrefillTier(rateEntry, *in.PromptTokens, in.LongContextPrefillTiers)
+		prefillTiers := in.LongContextPrefillTiers
+		if len(prefillTiers) == 0 {
+			prefillTiers = s.LongContextPrefillTiers()
+		}
+		if in.PromptTokens != nil && !in.PoolManifestRoute && !poolmanifest.IsPoolModelID(in.Model) {
+			rateEntry = ApplyLongContextPrefillTier(rateEntry, *in.PromptTokens, prefillTiers)
 		}
 		result := ComputeCreditsWithCache(
 			in.PromptTokens,

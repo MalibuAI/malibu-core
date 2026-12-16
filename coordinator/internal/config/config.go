@@ -2293,6 +2293,7 @@ const (
 // ValidateHardwareClassProviderShares validates optional per-hardware-class
 // provider share overrides. Empty/nil is valid and defaults to rewards.provider_share.
 func ValidateHardwareClassProviderShares(shares map[string]float64) error {
+	seen := make(map[string]string, len(shares))
 	for rawClass, share := range shares {
 		class := strings.ToLower(strings.TrimSpace(rawClass))
 		switch class {
@@ -2300,6 +2301,10 @@ func ValidateHardwareClassProviderShares(shares map[string]float64) error {
 		default:
 			return fmt.Errorf("billing.hardware_class_provider_shares.%s: unsupported hardware class (want apple_silicon, nvidia_gpu, or tee_enclave)", rawClass)
 		}
+		if prev, dup := seen[class]; dup {
+			return fmt.Errorf("billing.hardware_class_provider_shares.%s duplicates %s", rawClass, prev)
+		}
+		seen[class] = rawClass
 		if math.IsNaN(share) || math.IsInf(share, 0) || share < 0 || share > 1 {
 			return fmt.Errorf("billing.hardware_class_provider_shares.%s must be finite and in [0, 1]", rawClass)
 		}

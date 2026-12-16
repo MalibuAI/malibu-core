@@ -503,6 +503,8 @@ func runCoordinator() (exitCode int) {
 		os.Exit(1)
 	}
 	billingStore.SetVideoInputRateCard(cfg.Billing.VideoInputRateCard)
+	billingStore.SetHardwareClassProviderShares(cfg.Billing.HardwareClassProviderShares)
+	billingStore.SetLongContextPrefillTiers(cfg.Billing.LongContextPrefillTiers)
 	billingStore.SetEvidenceRetentionOptions(billing.EvidenceRetentionOptionsFromConfig(cfg.Billing.Retention, cfg.Settlement))
 	billingStore.SetLedgerRollupOptions(billing.LedgerRollupOptionsFromConfig(cfg.Billing.LedgerRollup, cfg.Billing.Retention, cfg.Settlement, cfg.Storage.RequestLogRetentionDays))
 	billingStore.SetRequestLogRetention(time.Duration(cfg.Storage.RequestLogRetentionDays) * 24 * time.Hour)
@@ -5094,6 +5096,8 @@ func reloadCoordinatorConfig(configPath, configOverlay string, startupTier2 conf
 			logger.Error().Err(err).Msg("SIGHUP: seller ledger policy not stored; the previous policy stays in force")
 		}
 		billingStores[0].SetVideoInputRateCard(cfg.Billing.VideoInputRateCard)
+		billingStores[0].SetHardwareClassProviderShares(cfg.Billing.HardwareClassProviderShares)
+		billingStores[0].SetLongContextPrefillTiers(cfg.Billing.LongContextPrefillTiers)
 		billingStores[0].SetEvidenceRetentionOptions(billing.EvidenceRetentionOptionsFromConfig(cfg.Billing.Retention, cfg.Settlement))
 		billingStores[0].SetLedgerRollupOptions(billing.LedgerRollupOptionsFromConfig(cfg.Billing.LedgerRollup, cfg.Billing.Retention, cfg.Settlement, cfg.Storage.RequestLogRetentionDays))
 		if err := billingStores[0].SetCeilingRestatementEnabled(context.Background(), cfg.Billing.CeilingRestatementEnabled, "sighup"); err != nil {

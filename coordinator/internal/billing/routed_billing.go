@@ -716,6 +716,37 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 			}
 		}
 
+		if !unlimitedApplied && in.MaxPromptTokens > 0 {
+			if prefillTiers := s.LongContextPrefillTiers(); len(prefillTiers) > 0 {
+				curRate := RateCardEntry{
+					PromptCreditsPerMtok:     effectivePromptRate,
+					CompletionCreditsPerMtok: effectiveCompletionRate,
+				}
+				curRate.SetPromptCacheHitCreditsPerMtok(effectiveCacheRate)
+				scaledRate := ApplyLongContextPrefillTier(curRate, in.MaxPromptTokens, prefillTiers)
+				if scaledRate.PromptCreditsPerMtok != effectivePromptRate || scaledRate.EffectivePromptCacheHitCreditsPerMtok() != effectiveCacheRate {
+					var scaledTextBound int64
+					if in.MaxPromptTokens > 0 || effectiveMaxOutputTokens > 0 {
+						var err error
+						scaledTextBound, err = ComputeRoutedBoundCredits(in.MaxPromptTokens, effectiveMaxOutputTokens, RateCardEntry{
+							PromptCreditsPerMtok:     scaledRate.PromptCreditsPerMtok,
+							CompletionCreditsPerMtok: scaledRate.CompletionCreditsPerMtok,
+						}, effectiveMultiplierPPM)
+						if err != nil {
+							return err
+						}
+					}
+					scaledBound, ok := checkedAdd(scaledTextBound, videoBoundCredits)
+					if !ok {
+						return fmt.Errorf("%w: long-context bound credits overflow", ErrRoutedInvalid)
+					}
+					effectivePromptRate = scaledRate.PromptCreditsPerMtok
+					effectiveCacheRate = scaledRate.EffectivePromptCacheHitCreditsPerMtok()
+					effectiveBound = scaledBound
+				}
+			}
+		}
+
 		var promoBound int64
 		var stripeFunded bool
 		switch chosenFunding {

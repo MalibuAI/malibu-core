@@ -1119,6 +1119,9 @@ func TestHotPathHardwareClassShareAndLongContextPrefillTier(t *testing.T) {
 		config.HardwareClassNVIDIAGPU:  0.85,
 		config.HardwareClassTEEEnclave: 0.80,
 	}
+	// Install via store setters (matching coordinator main.go startup/SIGHUP path).
+	store.SetHardwareClassProviderShares(shares)
+	store.SetLongContextPrefillTiers(tiers)
 
 	if err := store.WriteHotPath(ctx, reqLog, requestlog.Row{
 		RequestID:          "req_hw_long_ctx",
@@ -1130,22 +1133,20 @@ func TestHotPathHardwareClassShareAndLongContextPrefillTier(t *testing.T) {
 		PromptTokens:       &promptLong,
 		CompletionTokens:   &comp,
 	}, HotPathInput{
-		RequestID:                   "req_hw_long_ctx",
-		AttemptN:                    0,
-		ProviderAssignedID:          "prov_nv",
-		ProviderID:                  "prov_nv",
-		Model:                       model,
-		Status:                      200,
-		TSUtc:                       now,
-		PromptTokens:                &promptLong,
-		CompletionTokens:            &comp,
-		ConfigSnapshotID:            snapID,
-		RateEntry:                   baseRate,
-		MultiplierPPM:               globalMultiplierDenom,
-		ProviderShareBps:            9000,
-		HardwareClass:               config.HardwareClassNVIDIAGPU,
-		HardwareClassProviderShares: shares,
-		LongContextPrefillTiers:     tiers,
+		RequestID:          "req_hw_long_ctx",
+		AttemptN:           0,
+		ProviderAssignedID: "prov_nv",
+		ProviderID:         "prov_nv",
+		Model:              model,
+		Status:             200,
+		TSUtc:              now,
+		PromptTokens:       &promptLong,
+		CompletionTokens:   &comp,
+		ConfigSnapshotID:   snapID,
+		RateEntry:          baseRate,
+		MultiplierPPM:      globalMultiplierDenom,
+		ProviderShareBps:   9000,
+		HardwareClass:      config.HardwareClassNVIDIAGPU,
 	}); err != nil {
 		t.Fatalf("WriteHotPath: %v", err)
 	}
@@ -1162,5 +1163,37 @@ SELECT r.gross_credits, r.provider_credits, o.operator_credits, r.provider_share
 	// NVIDIA share 85% (8500 bps): Provider = 29,750; Operator = 5,250.
 	if gross != 35_000 || provider != 29_750 || operator != 5_250 || shareBps != 8500 {
 		t.Fatalf("got gross=%d provider=%d operator=%d shareBps=%d, want 35000/29750/5250/8500", gross, provider, operator, shareBps)
+	}
+
+	// Verify routed lane applies identical long-context prefill tier (gross = 35,000).
+	seedAdditionalPrepaidDeposit(t, store, "acct_long_routed", "nonce_long_routed", 10_000_000, now)
+	hold, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+		AccountID:           "acct_long_routed",
+		RequestID:           "req_routed_long_ctx",
+		Model:               model,
+		NormalizedModel:     model,
+		Funding:             RoutedFundingPrepaid,
+		MaxPromptTokens:     promptLong,
+		MaxOutputTokens:     comp,
+		PromptRatePerMtok:   baseRate.PromptCreditsPerMtok,
+		CompletionRateMtok:  baseRate.CompletionCreditsPerMtok,
+		GlobalMultiplierPPM: globalMultiplierDenom,
+		Now:                 now.Add(time.Minute),
+	})
+	if err != nil {
+		t.Fatalf("AdmitRoutedHold(long): %v", err)
+	}
+	routedClose, err := store.CloseRoutedHold(ctx, RoutedCloseInput{
+		HoldID:           hold.HoldID,
+		PromptTokens:     promptLong,
+		CompletionTokens: comp,
+		SettleReason:     "completed",
+		Now:              now.Add(2 * time.Minute),
+	})
+	if err != nil {
+		t.Fatalf("CloseRoutedHold(long): %v", err)
+	}
+	if routedClose.GrossCredits != gross || hold.PromptRatePerMtok != 150_000 {
+		t.Fatalf("routed long-context parity mismatch: routed=%d promptRate=%d fleet=%d", routedClose.GrossCredits, hold.PromptRatePerMtok, gross)
 	}
 }

@@ -243,9 +243,9 @@ func TestAdminSellerAnalyticsConcurrencyAndEdges(t *testing.T) {
 				return
 			}
 			writeJSON(w, http.StatusOK, map[string]any{
-				"seller_account_id": acct,
-				"track":             sellermarket.SellerTrackOpen,
-				"trust_level":       sellermarket.SellerLevelEstablished,
+				"seller_account_id":    acct,
+				"track":                sellermarket.SellerTrackOpen,
+				"trust_level":          sellermarket.SellerLevelEstablished,
 				"total_earned_credits": 1_500_000,
 			})
 		default:
@@ -285,17 +285,17 @@ func TestAdminSellerAnalyticsConcurrencyAndEdges(t *testing.T) {
 			t.Fatalf("vault.Encrypt: %v", err)
 		}
 		if _, err := store.CreateOffer(ctx, sellermarket.Offer{
-			ID:                id,
-			SellerAccountID:   acct,
-			ProviderID:        "prov_1",
-			BaseURL:           "https://example.invalid/v1",
-			RouteKind:         "openai_compatible",
-			Model:             "deepseek/deepseek-v4.1-flash",
-			UpstreamModel:     "deepseek/deepseek-v4.1-flash",
-			Status:            sellermarket.OfferStatusActive,
-			Healthy:           true,
-			PricingMode:       "cost_multiplier",
-			CostMultiplierBps: 7000,
+			ID:                 id,
+			SellerAccountID:    acct,
+			ProviderID:         "prov_1",
+			BaseURL:            "https://example.invalid/v1",
+			RouteKind:          "openai_compatible",
+			Model:              "deepseek/deepseek-v4.1-flash",
+			UpstreamModel:      "deepseek/deepseek-v4.1-flash",
+			Status:             sellermarket.OfferStatusActive,
+			Healthy:            true,
+			PricingMode:        "cost_multiplier",
+			CostMultiplierBps:  7000,
 			EncryptedKey:       sealed,
 			KeyFingerprint:     strings.Repeat(string(rune('a'+i)), 64),
 			KeyLast4:           "6789",

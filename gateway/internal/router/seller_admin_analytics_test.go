@@ -145,6 +145,10 @@ func TestAdminSellerAnalyticsPartialAndLedgerError(t *testing.T) {
 	if err != nil || !truncated || len(limitedOffers) != 1 {
 		t.Fatalf("ListAllOffers(1): len=%d truncated=%v err=%v", len(limitedOffers), truncated, err)
 	}
+	zeroOffers, zeroTruncated, err := e.sm.Store.ListAllOffers(context.Background(), 0)
+	if err != nil || zeroTruncated || len(zeroOffers) != 0 {
+		t.Fatalf("ListAllOffers(0): len=%d truncated=%v err=%v", len(zeroOffers), zeroTruncated, err)
+	}
 
 	// Seller cap isolates sellers_truncated + sold_partial even with a healthy
 	// ledger summary, and prioritizes offer holders over ledger-only sellers
@@ -155,7 +159,13 @@ func TestAdminSellerAnalyticsPartialAndLedgerError(t *testing.T) {
 		{"seller_account_id": acct, "track": "partner", "frozen": false},
 		{"seller_account_id": second.SellerAccountID, "track": "open", "frozen": false},
 	}
-	e.summary = map[string]any{"seller_account_id": acct, "total_earned_credits": 100_000}
+	e.summary = map[string]any{
+		"seller_account_id":    acct,
+		"total_earned_credits": 100_000,
+		"recent_earnings": []any{
+			map[string]any{"earning_id": 1, "offer_id": offerID, "seller_account_id": acct, "amount_credits": 100_000, "created_at_utc": now.Format(time.RFC3339)},
+		},
+	}
 	e.mu.Unlock()
 	capped, err := buildSellerAnalyticsWithSellerCap(context.Background(), e.sm, append(allOffers, second), false, 1, now, true)
 	if err != nil {
@@ -169,10 +179,34 @@ func TestAdminSellerAnalyticsPartialAndLedgerError(t *testing.T) {
 	if len(cappedSellers) != 1 || cappedSellers[0].SellerAccountID != acct {
 		t.Fatalf("expected priority offer holder %q first, got %+v", acct, cappedSellers)
 	}
-	// When an offer holder is excluded by the cap, its offer row is also sold_partial.
+	// When an offer holder is excluded by the cap, its offer row is sold_partial
+	// while the summarized offer holder with complete feed has sold_partial=false.
 	cappedRows := capped["offers"].([]adminAnalyticsOffer)
-	if !cappedRows[1].SoldPartial {
-		t.Fatalf("expected truncated seller's offer row to have sold_partial=true: %+v", cappedRows)
+	if cappedRows[0].SoldPartial || !cappedRows[1].SoldPartial {
+		t.Fatalf("expected summarized offer sold_partial=false and truncated offer sold_partial=true: %+v", cappedRows)
+	}
+
+	// Even when len(recent_earnings) < adminAnalyticsFeedLimit, feed sum < total_earned_credits
+	// marks the seller's offers, model, and totals as sold_partial=true.
+	e.mu.Lock()
+	e.accounts = []map[string]any{{"seller_account_id": acct, "track": "partner", "frozen": false}}
+	e.summary = map[string]any{
+		"seller_account_id":    acct,
+		"total_earned_credits": 500_000,
+		"recent_earnings": []any{
+			map[string]any{"earning_id": 1, "offer_id": offerID, "seller_account_id": acct, "amount_credits": 100_000, "created_at_utc": now.Format(time.RFC3339)},
+		},
+	}
+	e.mu.Unlock()
+	feedGap, err := buildSellerAnalyticsWithSellerCap(context.Background(), e.sm, allOffers, false, 10, now, true)
+	if err != nil {
+		t.Fatalf("feedGap buildSellerAnalyticsWithSellerCap: %v", err)
+	}
+	feedGapTotals := feedGap["totals"].(map[string]any)
+	feedGapOffers := feedGap["offers"].([]adminAnalyticsOffer)
+	feedGapModels := feedGap["models"].([]adminAnalyticsModel)
+	if feedGapTotals["sold_partial"] != true || !feedGapOffers[0].SoldPartial || !feedGapModels[0].SoldPartial {
+		t.Fatalf("expected sold_partial=true when feed sum trails total_earned_credits: totals=%v offers=%+v models=%+v", feedGapTotals, feedGapOffers, feedGapModels)
 	}
 
 	// An explicitly empty Track populated from Ledger.Accounts is not overwritten by Summary.Track.

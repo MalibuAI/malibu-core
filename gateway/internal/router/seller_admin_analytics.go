@@ -246,14 +246,16 @@ func buildSellerAnalyticsWithSellerCap(ctx context.Context, sm *SellerMarket, of
 			available += sum.AvailableCredits
 			paid += sum.PaidCredits
 			voided += sum.VoidedCredits
-			if len(sum.RecentEarnings) >= adminAnalyticsFeedLimit {
-				partialSellers[id] = true
-			}
+			var feedEarned int64
 			for _, e := range sum.RecentEarnings {
+				feedEarned += e.AmountCredits
 				if j, ok := idx[e.OfferID]; ok {
 					soldCredits[j] += e.AmountCredits
 					rows[j].SoldRequests++
 				}
+			}
+			if len(sum.RecentEarnings) >= adminAnalyticsFeedLimit || feedEarned < sum.TotalEarned {
+				partialSellers[id] = true
 			}
 		}
 		sellerList = append(sellerList, *sl)

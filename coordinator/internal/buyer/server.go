@@ -390,6 +390,7 @@ type Server struct {
 	billingMu         sync.RWMutex
 	billing           *billing.Store
 	billingCfg        config.RewardsConfig
+	routedRateCard    config.RoutedRateCard
 	billingSnapshotID int64
 	rateCardUSDPerM   float64
 	autotuneFeedsMu   sync.RWMutex
@@ -920,6 +921,14 @@ func WithBilling(store *billing.Store, cfg config.RewardsConfig) Option {
 	}
 }
 
+func WithRoutedRateCard(card config.RoutedRateCard) Option {
+	return func(s *Server) {
+		s.billingMu.Lock()
+		defer s.billingMu.Unlock()
+		s.routedRateCard = card.Clone()
+	}
+}
+
 func WithVersion(v string) Option {
 	return func(s *Server) {
 		if v != "" {
@@ -972,11 +981,29 @@ func (s *Server) SetBillingConfig(cfg config.RewardsConfig, snapshotID int64, us
 	s.setBillingConfigLocked(cfg, snapshotID, usdPerMillionCredits)
 }
 
+func (s *Server) SetBillingConfigWithRouted(cfg config.RewardsConfig, routed config.RoutedRateCard, snapshotID int64, usdPerMillionCredits float64) {
+	s.economicsMu.Lock()
+	defer s.economicsMu.Unlock()
+	s.setBillingConfigWithRoutedLocked(cfg, routed, snapshotID, usdPerMillionCredits)
+}
+
 // setBillingConfigLocked requires economicsMu held for writing.
+// Preserves the currently-installed routedRateCard so legacy callers cannot wipe it.
 func (s *Server) setBillingConfigLocked(cfg config.RewardsConfig, snapshotID int64, usdPerMillionCredits float64) {
 	s.billingMu.Lock()
 	defer s.billingMu.Unlock()
 	s.billingCfg = cfg
+	s.billingSnapshotID = snapshotID
+	if usdPerMillionCredits >= 0 && !math.IsNaN(usdPerMillionCredits) && !math.IsInf(usdPerMillionCredits, 0) {
+		s.rateCardUSDPerM = usdPerMillionCredits
+	}
+}
+
+func (s *Server) setBillingConfigWithRoutedLocked(cfg config.RewardsConfig, routed config.RoutedRateCard, snapshotID int64, usdPerMillionCredits float64) {
+	s.billingMu.Lock()
+	defer s.billingMu.Unlock()
+	s.billingCfg = cfg
+	s.routedRateCard = routed.Clone()
 	s.billingSnapshotID = snapshotID
 	if usdPerMillionCredits >= 0 && !math.IsNaN(usdPerMillionCredits) && !math.IsInf(usdPerMillionCredits, 0) {
 		s.rateCardUSDPerM = usdPerMillionCredits
@@ -989,10 +1016,16 @@ func (s *Server) billingState() (*billing.Store, config.RewardsConfig, int64) {
 	return s.billing, s.billingCfg, s.billingSnapshotID
 }
 
-func (s *Server) recommendationRateCardState() (config.RewardsConfig, float64) {
+func (s *Server) billingStateWithRouted() (*billing.Store, config.RewardsConfig, config.RoutedRateCard, int64) {
 	s.billingMu.RLock()
 	defer s.billingMu.RUnlock()
-	return s.billingCfg, s.rateCardUSDPerM
+	return s.billing, s.billingCfg, s.routedRateCard, s.billingSnapshotID
+}
+
+func (s *Server) recommendationRateCardState() (config.RewardsConfig, config.RoutedRateCard, float64) {
+	s.billingMu.RLock()
+	defer s.billingMu.RUnlock()
+	return s.billingCfg, s.routedRateCard, s.rateCardUSDPerM
 }
 
 func NewServer(registry *pool.Registry, logger zerolog.Logger, startedAt time.Time, opts ...Option) *Server {
@@ -2643,7 +2676,8 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if !selectedPoolView {
-		data = appendIdleRateCardCatalogModels(data, providers, s.rateCardServeSnapshot().rewards, s.applyBuyerUXConformance)
+		served := s.rateCardServeSnapshot()
+		data = appendIdleRateCardCatalogModels(data, providers, billing.EffectiveRewardsConfig(served.rewards, served.routed), s.applyBuyerUXConformance)
 	}
 	sort.Slice(data, func(i, j int) bool {
 		return data[i].ID < data[j].ID

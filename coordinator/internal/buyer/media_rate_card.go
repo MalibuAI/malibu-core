@@ -120,7 +120,7 @@ func buildMediaRateCardResponse(card config.MediaRateCard, usdPerMillionCredits 
 
 func (s *Server) handleMediaRateCard(w http.ResponseWriter, r *http.Request) {
 	store, _, _ := s.billingState()
-	_, usdPerM := s.recommendationRateCardState()
+	_, _, usdPerM := s.recommendationRateCardState()
 	var card config.MediaRateCard
 	if store != nil {
 		card = store.MediaRateCard()

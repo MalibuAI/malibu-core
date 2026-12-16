@@ -54,6 +54,9 @@ func TestStartupOnlyConfigDrift(t *testing.T) {
 	reloadable.UnlimitedPlan.SalesEnabled = !startup.UnlimitedPlan.SalesEnabled
 	reloadable.UnlimitedPlan.FairUseUnitsPerDay = 10_000_000
 	reloadable.Billing.CeilingRestatementEnabled = !startup.Billing.CeilingRestatementEnabled
+	reloadable.Billing.RoutedRateCard = config.RoutedRateCard{
+		"grok-4.7": {PromptCreditsPerMtok: 120000, CompletionCreditsPerMtok: 600000},
+	}
 	reloadable.Storage.RequestLogRetentionDays = startup.Storage.RequestLogRetentionDays + 1
 	if got := startupOnlyConfigDrift(baseline, reloadCandidate(t, reloadable)); len(got) != 0 {
 		t.Fatalf("reloadable edits report startup-only drift %v", got)

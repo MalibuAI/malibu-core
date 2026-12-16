@@ -2093,6 +2093,9 @@ type BillingConfig struct {
 	// every video-input request is refused as unpriced. SIGHUP-reloadable; a
 	// hold freezes the price it admitted at.
 	VideoInputRateCard VideoInputRateCard `yaml:"video_input_rate_card"`
+	// RoutedRateCard prices routed-only API models per million tokens,
+	// decoupled from the signed Apple MLX rate-card feed. SIGHUP-reloadable.
+	RoutedRateCard RoutedRateCard `yaml:"routed_rate_card"`
 }
 
 // LedgerRollupConfig bounds the hot ledger: once a request's evidence is
@@ -3854,6 +3857,25 @@ func (c Config) Validate() error {
 	}
 	if err := c.Billing.VideoInputRateCard.Validate(); err != nil {
 		return err
+	}
+	if err := c.Billing.RoutedRateCard.Validate(); err != nil {
+		return err
+	}
+	if len(c.Billing.RoutedRateCard) > 0 {
+		rewardsKeys := make(map[string]string, len(c.Rewards.RateCard)*2)
+		for rk := range c.Rewards.RateCard {
+			if rk == "default" {
+				continue
+			}
+			lowerRK := strings.ToLower(strings.TrimSpace(rk))
+			rewardsKeys[lowerRK] = rk
+			rewardsKeys[strings.TrimPrefix(lowerRK, "malibu/")] = rk
+		}
+		for model := range c.Billing.RoutedRateCard {
+			if rk, ok := rewardsKeys[model]; ok {
+				return fmt.Errorf("billing.routed_rate_card.%s collides with rewards.rate_card.%s", model, rk)
+			}
+		}
 	}
 	for model, entry := range c.Rewards.RateCard {
 		cacheRate := entry.EffectivePromptCacheHitCreditsPerMtok()

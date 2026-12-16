@@ -8,6 +8,27 @@ import (
 	"math/big"
 )
 
+// EffectiveRewardsConfig returns a RewardsConfig whose RateCard merges
+// rewards.RateCard with routed (without overwriting any rewards.RateCard key
+// or mutating either input map).
+func EffectiveRewardsConfig(rewards RewardsConfig, routed map[string]RateCardEntry) RewardsConfig {
+	if len(routed) == 0 {
+		return rewards
+	}
+	merged := make(map[string]RateCardEntry, len(rewards.RateCard)+len(routed))
+	for k, v := range routed {
+		if k == "default" {
+			continue
+		}
+		merged[k] = v
+	}
+	for k, v := range rewards.RateCard {
+		merged[k] = v
+	}
+	rewards.RateCard = merged
+	return rewards
+}
+
 // rateTableJSON is the exact rate_card_json a ledger_config_snapshots row
 // stores for cfg. InsertConfigSnapshot, ReloadBillingConfigV05 and
 // RateTableDigest all go through it, so the digest an operator lane compares

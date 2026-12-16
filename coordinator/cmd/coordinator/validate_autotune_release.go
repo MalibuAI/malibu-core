@@ -94,7 +94,7 @@ func validateAutotuneRelease(configPath, configOverlay, dir, previousTarget stri
 		return r
 	}
 	r.ConfigSHA256, r.OverlaySHA256 = digests.ConfigSHA256, digests.OverlaySHA256
-	if digest, err := billing.RateTableDigest(cfg.Rewards); err != nil {
+	if digest, err := billing.RateTableDigest(billing.EffectiveRewardsConfig(cfg.Rewards, cfg.Billing.RoutedRateCard)); err != nil {
 		fail("rate table digest: %v", err)
 	} else {
 		r.RateTableSHA256 = digest

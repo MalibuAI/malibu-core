@@ -460,3 +460,74 @@ func TestLoadSingleYAMLDocumentRejectsMultiDocument(t *testing.T) {
 		t.Fatal("multi-document YAML accepted")
 	}
 }
+
+func TestSIGHUPReloadsRoutedRateCardWithoutTouchingSignedFeed(t *testing.T) {
+	rewards := pricingRewards(500, 1000)
+	h := newPricingReloadHarness(t, rewards)
+
+	// 1. SIGHUP adds a routed-only model without changing signed rate-card.json.
+	cfg := h.startup
+	cfg.Rewards = rewards
+	cfg.Billing.RoutedRateCard = config.RoutedRateCard{
+		"grok-4.7": coordinatorParityEntry(120000, 30000, 600000),
+	}
+	var logs bytes.Buffer
+	reloadCoordinatorConfig(writeReloadConfig(t, cfg), "", h.startup.Tier2, zerolog.New(&logs), h.ws, h.buyer, nil, nil, nil, h.store)
+
+	var storedJSON string
+	if err := h.db.QueryRow(`SELECT rate_card_json FROM ledger_config_snapshots ORDER BY id DESC LIMIT 1`).Scan(&storedJSON); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(storedJSON, `"grok-4.7"`) {
+		t.Fatalf("ledger_config_snapshots missing routed row: %s", storedJSON)
+	}
+	if gotDigest := h.buyer.AppliedEconomics().RateTableSHA256; gotDigest != sha256Hex([]byte(storedJSON)) {
+		t.Fatalf("AppliedEconomics RateTableSHA256=%s, want %s", gotDigest, sha256Hex([]byte(storedJSON)))
+	}
+	var card struct {
+		Rows map[string]struct {
+			PromptRatePerMtok int64 `json:"prompt_rate_per_mtok"`
+		} `json:"rows"`
+	}
+	reqMerged := httptest.NewRequest(http.MethodGet, "/v1/rate-card?include_routed=true", nil)
+	rrMerged := httptest.NewRecorder()
+	h.buyer.Handler().ServeHTTP(rrMerged, reqMerged)
+	if rrMerged.Code != http.StatusOK {
+		t.Fatalf("merged rate card status=%d", rrMerged.Code)
+	}
+	if err := json.Unmarshal(rrMerged.Body.Bytes(), &card); err != nil {
+		t.Fatal(err)
+	}
+	if card.Rows["grok-4.7"].PromptRatePerMtok != 120000 || card.Rows["qwen3-8b"].PromptRatePerMtok != 500 {
+		t.Fatalf("unexpected /v1/rate-card?include_routed=true rows after SIGHUP: %+v", card.Rows)
+	}
+
+	// 2. SIGHUP that collides with a native autotune-candidates.json model is rejected,
+	// even when AutotuneCandidatesPath is empty and feeds come from buyerServer.CurrentAutotuneFeeds().
+	beforeCollision := h.state(t)
+	cfgBad := cfg
+	cfgBad.AutotuneFeeds.AutotuneCandidatesPath = ""
+	cfgBad.AutotuneFeeds.AutotuneCandidatesSigPath = ""
+	cfgBad.AutotuneFeeds.RateCardPath = ""
+	cfgBad.AutotuneFeeds.RateCardSigPath = ""
+	cfgBad.AutotuneFeeds.DemandRankPath = ""
+	cfgBad.AutotuneFeeds.DemandRankSigPath = ""
+	cfgBad.AutotuneFeeds.CatalogArtifactsPath = ""
+	cfgBad.AutotuneFeeds.CatalogArtifactsSigPath = ""
+	cfgBad.AutotuneFeeds.ContinuousBatchingPolicyPath = ""
+	cfgBad.AutotuneFeeds.ContinuousBatchingPolicySigPath = ""
+	cfgBad.Billing.RoutedRateCard = config.RoutedRateCard{
+		"mlx-community/qwen3-8b-4bit": coordinatorParityEntry(999, 999, 1998),
+	}
+	logs.Reset()
+	reloadCoordinatorConfig(writeReloadConfig(t, cfgBad), "", h.startup.Tier2, zerolog.New(&logs), h.ws, h.buyer, nil, nil, nil, h.store)
+	if !strings.Contains(logs.String(), "autotune runtime economics reload rejected") {
+		t.Fatalf("expected collision rejection log, got: %s", logs.String())
+	}
+	h.assertUnchanged(t, beforeCollision, h.snapshotRows(t, "ledger_config_snapshots"), "native collision reload")
+
+	// 3. Boot-time parity validator fails closed on routed collision before any snapshot is written.
+	if err := validateAutotuneRuntimeEconomics(h.buyer.CurrentAutotuneFeeds(), cfgBad); err == nil {
+		t.Fatal("boot-time validateAutotuneRuntimeEconomics accepted colliding routed_rate_card")
+	}
+}

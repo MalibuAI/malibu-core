@@ -511,7 +511,11 @@ func runCoordinator() (exitCode int) {
 		fmt.Fprintf(os.Stderr, "billing ceiling-restatement flag init: %v\n", err)
 		os.Exit(1)
 	}
-	snapshotID, err := billingStore.InsertConfigSnapshot(context.Background(), cfg.Rewards, time.Now().UTC())
+	if err := buyer.ValidateRoutedRateCardAgainstFeeds(autotuneFeeds, cfg.Billing.RoutedRateCard, cfg.Rewards.RateCard); err != nil {
+		fmt.Fprintf(os.Stderr, "billing routed rate card: %v\n", err)
+		os.Exit(1)
+	}
+	snapshotID, err := billingStore.InsertConfigSnapshot(context.Background(), billing.EffectiveRewardsConfig(cfg.Rewards, cfg.Billing.RoutedRateCard), time.Now().UTC())
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "billing config snapshot: %v\n", err)
 		os.Exit(1)
@@ -1255,6 +1259,7 @@ func runCoordinator() (exitCode int) {
 		buyer.WithRequestLog(reqLogStore),
 		buyer.WithFleetCache(fleetCacheStore, wsServer.DispatchConversationCachePurge),
 		buyer.WithBilling(billingStore, cfg.Rewards),
+		buyer.WithRoutedRateCard(cfg.Billing.RoutedRateCard),
 		buyer.WithSourceEvidence(sourceEvidenceStore),
 		buyer.WithBillingSnapshotID(snapshotID),
 		buyer.WithRateCardUSDPerMillionCredits(cfg.Stats.Rollup.UsdPerMillionCredits),
@@ -4812,7 +4817,10 @@ func tier2CatalogIdentity(c *tier2.Catalog) (catalogID, sha string) {
 }
 
 func validateAutotuneRuntimeEconomics(feeds buyer.AutotuneFeeds, cfg config.Config) error {
-	return buyer.ValidateRuntimeRateCardParity(feeds, cfg.Rewards, cfg.Stats.Rollup.UsdPerMillionCredits)
+	if err := buyer.ValidateRuntimeRateCardParity(feeds, cfg.Rewards, cfg.Stats.Rollup.UsdPerMillionCredits); err != nil {
+		return err
+	}
+	return buyer.ValidateRoutedRateCardAgainstFeeds(feeds, cfg.Billing.RoutedRateCard, cfg.Rewards.RateCard)
 }
 
 func candidateAutotuneFeedsForRuntimeParity(buyerServer *buyer.Server, haveReloadedAutotune bool, reloadedAutotuneFeeds buyer.AutotuneFeeds) buyer.AutotuneFeeds {
@@ -5034,6 +5042,15 @@ func reloadCoordinatorConfig(configPath, configOverlay string, startupTier2 conf
 	billingSnapshotCommitted := false
 	var billingSnapshotID int64
 	if len(billingStores) > 0 && billingStores[0] != nil {
+		if err := buyer.ValidateRoutedRateCardAgainstFeeds(
+			candidateAutotuneFeedsForRuntimeParity(buyerServer, haveReloadedAutotune, reloadedAutotuneFeeds),
+			cfg.Billing.RoutedRateCard,
+			cfg.Rewards.RateCard,
+		); err != nil {
+			logger.Error().Err(err).Msg("routed rate card reload rejected")
+			wsServer.DiscardStagedRelease()
+			return
+		}
 		// R3 fix (ARCH-H1): snapshot + flag-change audit + in-memory
 		// publish are now ONE atomic operation in
 		// billing.Store.ReloadBillingConfig. If COMMIT fails, the
@@ -5043,7 +5060,7 @@ func reloadCoordinatorConfig(configPath, configOverlay string, startupTier2 conf
 		// in-memory configs that depend on the snapshot id.
 		snapshotID, err := reloadBillingConfigV05(billingStores[0],
 			context.Background(),
-			cfg.Rewards,
+			billing.EffectiveRewardsConfig(cfg.Rewards, cfg.Billing.RoutedRateCard),
 			cfg.Billing.QuarantineResolutionForceVoidEnabled,
 			cfg.Billing.QuarantineResolutionForceCreditEnabled,
 			int64(cfg.Billing.ForceCreditSettlementHoldSeconds),
@@ -5113,7 +5130,7 @@ func reloadCoordinatorConfig(configPath, configOverlay string, startupTier2 conf
 		stageNativeMTPCanaryBank()
 		wsServer.SetAutotuneCatalog(reloadedAutotuneCatalog, reloadedAutotuneCompatible...)
 		if billingSnapshotCommitted {
-			buyerServer.PublishEconomics(cfg.Rewards, billingSnapshotID, cfg.Stats.Rollup.UsdPerMillionCredits, &reloadedAutotuneFeeds)
+			buyerServer.PublishEconomicsWithRouted(cfg.Rewards, cfg.Billing.RoutedRateCard, billingSnapshotID, cfg.Stats.Rollup.UsdPerMillionCredits, &reloadedAutotuneFeeds)
 		} else {
 			buyerServer.SetAutotuneFeeds(reloadedAutotuneFeeds)
 		}
@@ -5127,7 +5144,7 @@ func reloadCoordinatorConfig(configPath, configOverlay string, startupTier2 conf
 			Str("event", "autotune_feed_sighup_reload").
 			Msg("autotune signed feed reloaded without restart")
 	} else if billingSnapshotCommitted {
-		buyerServer.PublishEconomics(cfg.Rewards, billingSnapshotID, cfg.Stats.Rollup.UsdPerMillionCredits, nil)
+		buyerServer.PublishEconomicsWithRouted(cfg.Rewards, cfg.Billing.RoutedRateCard, billingSnapshotID, cfg.Stats.Rollup.UsdPerMillionCredits, nil)
 	}
 	// Store the recommendation while Begin still holds compatibilitySetMu,
 	// before Publish swaps the policy and unlocks. An ack blocked on that

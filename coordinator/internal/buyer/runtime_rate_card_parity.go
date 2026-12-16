@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"strings"
 
 	"github.com/augstar/macprovider-coordinator/internal/billing"
 	"github.com/augstar/macprovider-coordinator/internal/config"
@@ -154,3 +155,98 @@ func sameFloat64(a, b float64) bool {
 }
 
 func formatFloat(v float64) string { return fmt.Sprintf("%g", v) }
+
+// ValidateRoutedRateCardAgainstFeeds fails closed if any key in
+// billing.routed_rate_card is invalid or collides with rewards.rate_card,
+// a native autotune-candidates.json model (or its exact alias), or a signed
+// rate-card.json row.
+func ValidateRoutedRateCardAgainstFeeds(feeds AutotuneFeeds, routed config.RoutedRateCard, rewardsRateCard map[string]config.RateCardEntry) error {
+	if len(routed) == 0 {
+		return nil
+	}
+	if err := routed.Validate(); err != nil {
+		return err
+	}
+
+	nativeKeys := make(map[string]string)
+	addNative := func(token, source string) {
+		token = strings.ToLower(strings.TrimSpace(token))
+		if token == "" || token == "default" {
+			return
+		}
+		if _, exists := nativeKeys[token]; !exists {
+			nativeKeys[token] = source
+		}
+		if norm := billing.NormalizeModelKey(token); norm != "" && norm != "default" {
+			if _, exists := nativeKeys[norm]; !exists {
+				nativeKeys[norm] = source
+			}
+		}
+		if target, ok := billing.ExactModelKeyAlias(token); ok && target != "" && target != "default" {
+			if _, exists := nativeKeys[target]; !exists {
+				nativeKeys[target] = source
+			}
+		}
+		for _, alias := range billing.ModelAliases(token) {
+			if alias != "" && alias != "default" {
+				if _, exists := nativeKeys[alias]; !exists {
+					nativeKeys[alias] = source
+				}
+			}
+		}
+	}
+
+	if feeds.autotuneCandidatesEnabled() {
+		var catalog candidateCatalogFeed
+		if err := decodeStrictJSON(feeds.AutotuneCandidatesJSON, &catalog); err != nil {
+			return fmt.Errorf("routed rate-card parity: malformed autotune-candidates feed: %w", err)
+		}
+		for key, row := range catalog.Rows {
+			addNative(key, key)
+			if row.ModelID != "" {
+				addNative(row.ModelID, key)
+			}
+		}
+	}
+
+	if feeds.rateCardEnabled() {
+		var feed rateCardFeed
+		if err := decodeStrictJSON(feeds.RateCardJSON, &feed); err != nil {
+			return fmt.Errorf("routed rate-card parity: malformed signed rate-card feed: %w", err)
+		}
+		for key := range feed.Rows {
+			addNative(key, key)
+		}
+	}
+
+	for key := range rewardsRateCard {
+		addNative(key, key)
+	}
+
+	keys := make([]string, 0, len(routed))
+	for k := range routed {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		if src, ok := nativeKeys[key]; ok {
+			return fmt.Errorf("billing.routed_rate_card: key %q collides with native catalog model %q", key, src)
+		}
+		if norm := billing.NormalizeModelKey(key); norm != "" {
+			if src, ok := nativeKeys[norm]; ok {
+				return fmt.Errorf("billing.routed_rate_card: key %q collides with native catalog model %q", key, src)
+			}
+		}
+		if target, ok := billing.ExactModelKeyAlias(key); ok {
+			if src, exists := nativeKeys[target]; exists {
+				return fmt.Errorf("billing.routed_rate_card: key %q collides with native catalog model %q", key, src)
+			}
+		}
+		for _, alias := range billing.ModelAliases(key) {
+			if src, exists := nativeKeys[alias]; exists {
+				return fmt.Errorf("billing.routed_rate_card: key %q collides with native catalog model %q", key, src)
+			}
+		}
+	}
+	return nil
+}

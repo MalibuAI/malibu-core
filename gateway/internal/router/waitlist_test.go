@@ -21,19 +21,31 @@ import (
 
 const waitlistTestSecret = "waitlist-test-unsubscribe-secret-0123456789"
 
-// fakeResend records sends and answers like Resend with status.
+// fakeResend records sends and answers like Resend with status. Like
+// Resend, a reused idempotency key with a different body is a 409.
 type fakeResend struct {
 	mu     sync.Mutex
 	status int
 	sent   []map[string]any
+	keys   map[string]string
 }
 
 func (f *fakeResend) handler(w http.ResponseWriter, r *http.Request) {
+	raw, _ := io.ReadAll(r.Body)
 	var body map[string]any
-	_ = json.NewDecoder(r.Body).Decode(&body)
+	_ = json.Unmarshal(raw, &body)
 	f.mu.Lock()
 	f.sent = append(f.sent, body)
 	status := f.status
+	if key := r.Header.Get("Idempotency-Key"); key != "" && status == 0 {
+		if f.keys == nil {
+			f.keys = map[string]string{}
+		}
+		if prev, ok := f.keys[key]; ok && prev != string(raw) {
+			status = http.StatusConflict
+		}
+		f.keys[key] = string(raw)
+	}
 	f.mu.Unlock()
 	if status != 0 && status != http.StatusOK {
 		w.WriteHeader(status)
@@ -180,7 +192,8 @@ func TestWaitlistMailerDailyBudgetStopAndPause(t *testing.T) {
 	if sent, _ := m.RunOnce(context.Background()); sent != 0 || fake.count() != 1 {
 		t.Fatalf("paused sent=%d", sent)
 	}
-	// Provider refuses (401): stop for the UTC day, unsent rows back to pending.
+	// Provider refuses (401): stop for the UTC day; rows go back to pending
+	// with their attempt restored.
 	m.Paused = nil
 	fake.mu.Lock()
 	fake.status = http.StatusUnauthorized
@@ -196,8 +209,59 @@ func TestWaitlistMailerDailyBudgetStopAndPause(t *testing.T) {
 	for _, r := range waitlistRows(t, store) {
 		statuses[r.EmailStatus]++
 	}
-	if statuses[storage.WaitlistEmailSent] != 1 || statuses[storage.WaitlistEmailFailed] != 1 || statuses[storage.WaitlistEmailPending] != 1 {
+	if statuses[storage.WaitlistEmailSent] != 1 || statuses[storage.WaitlistEmailPending] != 2 {
 		t.Fatalf("statuses=%v", statuses)
+	}
+}
+
+// Days of provider outage must not use up attempts: once the key works
+// again every waiting row is sent.
+func TestWaitlistMailerRecoversAfterProviderOutage(t *testing.T) {
+	h, store := newWaitlistHarness(t, nil)
+	for i := 0; i < 4; i++ {
+		postWaitlist(t, h, fmt.Sprintf("198.51.%d.7", 20+i), signupBody(fmt.Sprintf("o%d@example-mail.io", i)))
+	}
+	m, fake := newTestMailer(t, store, 100)
+	day := fixedNow()
+	m.Now = func() time.Time { return day }
+	fake.mu.Lock()
+	fake.status = http.StatusUnauthorized
+	fake.mu.Unlock()
+	for d := 0; d < 4; d++ {
+		day = fixedNow().Add(time.Duration(d) * 24 * time.Hour)
+		m.RunOnce(context.Background())
+	}
+	fake.mu.Lock()
+	fake.status = 0
+	fake.mu.Unlock()
+	day = fixedNow().Add(5 * 24 * time.Hour)
+	if sent, err := m.RunOnce(context.Background()); sent != 4 || err != nil {
+		t.Fatalf("after outage sent=%d err=%v", sent, err)
+	}
+}
+
+// A retry after an unrecorded success sends the identical body under the
+// same idempotency key, so the provider dedupes it instead of refusing.
+func TestWaitlistMailerRetryIsIdempotent(t *testing.T) {
+	h, store := newWaitlistHarness(t, nil)
+	postWaitlist(t, h, "203.0.113.70", signupBody("retry@example-mail.io"))
+	m, fake := newTestMailer(t, store, 100)
+	t0 := fixedNow()
+	m.Now = func() time.Time { return t0 }
+	if sent, _ := m.RunOnce(context.Background()); sent != 1 {
+		t.Fatalf("first send=%d", sent)
+	}
+	// The gateway stopped before recording the result.
+	if err := store.SetWaitlistEmailStatus(context.Background(), waitlistRows(t, store)[0].ID, storage.WaitlistEmailSending, "", t0); err != nil {
+		t.Fatal(err)
+	}
+	later := t0.Add(time.Hour)
+	m.Now = func() time.Time { return later }
+	if sent, _ := m.RunOnce(context.Background()); sent != 1 || fake.count() != 2 {
+		t.Fatalf("stale retry sent=%d sends=%d", sent, fake.count())
+	}
+	if rows := waitlistRows(t, store); rows[0].EmailStatus != storage.WaitlistEmailSent {
+		t.Fatalf("status=%q", rows[0].EmailStatus)
 	}
 }
 
@@ -208,6 +272,7 @@ func TestWaitlistMailerRetriesStaleClaim(t *testing.T) {
 	now := fixedNow()
 	jobs, err := store.ClaimWaitlistEmails(context.Background(), storage.WaitlistClaim{
 		Now: now.Add(-time.Hour), Limit: 10, StaleBefore: now.Add(-2 * time.Hour), RetryBefore: now.Add(-2 * time.Hour), MaxAttempts: 3,
+		MaxPerDay: 100, DayStart: now.Add(-24 * time.Hour),
 	})
 	if err != nil || len(jobs) != 1 {
 		t.Fatalf("claim jobs=%v err=%v", jobs, err)
@@ -306,7 +371,7 @@ func TestWaitlistFullDayAnswersTheSameForListedAndNew(t *testing.T) {
 	}
 }
 
-func TestWaitlistUnsubscribeRejoinAndKillSwitch(t *testing.T) {
+func TestWaitlistUnsubscribeIsFinal(t *testing.T) {
 	h, store := newWaitlistHarness(t, func(c *config.Config) { c.KillSwitch.AllPublicAPI = false })
 	postWaitlist(t, h, "203.0.113.60", signupBody("leaver@example-mail.io"))
 	postWaitlist(t, h, "203.0.113.61", signupBody("stayer@example-mail.io"))
@@ -353,12 +418,13 @@ func TestWaitlistUnsubscribeRejoinAndKillSwitch(t *testing.T) {
 		t.Fatalf("admin=%+v", resp)
 	}
 
-	// Rejoining puts the person at the back, emailed again.
-	postWaitlist(t, h, "203.0.113.62", signupBody("leaver@example-mail.io"))
-	rows := waitlistRows(t, store)
-	if len(rows) != 2 || rows[0].Email != "stayer@example-mail.io" || rows[1].Email != "leaver@example-mail.io" ||
-		!rows[1].UnsubscribedAt.IsZero() || rows[1].EmailStatus != storage.WaitlistEmailPending {
-		t.Fatalf("rejoin rows=%+v", rows)
+	// Anyone can submit the address again: the same 202, the opt-out
+	// stands and no email is sent.
+	sends := fake.count()
+	again := postWaitlist(t, h, "203.0.113.62", signupBody("leaver@example-mail.io"))
+	m.RunOnce(context.Background())
+	if rows := waitlistRows(t, store); again.Code != http.StatusAccepted || len(rows) != 2 || rows[0].UnsubscribedAt.IsZero() || fake.count() != sends {
+		t.Fatalf("resubmit status=%d rows=%+v sends=%d", again.Code, rows, fake.count())
 	}
 
 	// An account unsubscribe token does not verify here.

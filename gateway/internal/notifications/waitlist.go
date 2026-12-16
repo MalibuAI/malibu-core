@@ -48,7 +48,7 @@ const waitlistUnlimitedHTML = `<!doctype html>
                 You're on the list.
               </h1>
               <p style="margin:0 0 20px 0;font-size:15px;line-height:1.55;color:#B8D0D8;">
-                Thanks for claiming a seat in the Malibu Unlimited pilot. Seats go in signup order: the first 50 people get the first invitations to subscribe. We'll email you when the pilot opens, with the price and the full plan terms.
+                Thanks for claiming a seat in the Malibu Unlimited pilot. Seats go in signup order: the first 50 people get the first invitations to subscribe. The pilot is $29 a month, flat. We'll email you when the pilot opens, with the full plan terms.
               </p>
 
               <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="background-color:#0C262E;border:1px solid #225362;border-radius:10px;margin-bottom:20px;">
@@ -95,7 +95,7 @@ const waitlistUnlimitedHTML = `<!doctype html>
 
 const waitlistUnlimitedText = `You're on the list.
 
-Thanks for claiming a seat in the Malibu Unlimited pilot. Seats go in signup order: the first 50 people get the first invitations to subscribe. We'll email you when the pilot opens, with the price and the full plan terms.
+Thanks for claiming a seat in the Malibu Unlimited pilot. Seats go in signup order: the first 50 people get the first invitations to subscribe. The pilot is $29 a month, flat. We'll email you when the pilot opens, with the full plan terms.
 
 - DeepSeek V4.1 Flash 1214
 - No token cap, never billed extra

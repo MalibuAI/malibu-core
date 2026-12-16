@@ -15,7 +15,7 @@ import (
 // WaitlistStore is the storage the waitlist mailer needs.
 type WaitlistStore interface {
 	ClaimWaitlistEmails(ctx context.Context, c storage.WaitlistClaim) ([]storage.WaitlistEmailJob, error)
-	CountWaitlistEmailsSince(ctx context.Context, since time.Time) (int, error)
+	ReleaseWaitlistEmail(ctx context.Context, id int64, now time.Time) error
 	SetWaitlistEmailStatus(ctx context.Context, id int64, status, providerID string, now time.Time) error
 }
 
@@ -83,18 +83,10 @@ func (m *WaitlistMailer) RunOnce(ctx context.Context) (int, error) {
 		return 0, nil
 	}
 	dayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
-	used, err := m.Store.CountWaitlistEmailsSince(ctx, dayStart)
-	if err != nil {
-		return 0, err
-	}
-	budget := m.MaxPerDay - used
-	if budget <= 0 {
-		return 0, nil
-	}
 	jobs, err := m.Store.ClaimWaitlistEmails(ctx, storage.WaitlistClaim{
-		Now: now, Limit: min(budget, waitlistMailerBatch),
+		Now: now, Limit: waitlistMailerBatch,
 		StaleBefore: now.Add(-waitlistStaleClaim), RetryBefore: now.Add(-waitlistRetryAfter),
-		MaxAttempts: waitlistMaxAttempts,
+		MaxAttempts: waitlistMaxAttempts, MaxPerDay: m.MaxPerDay, DayStart: dayStart,
 	})
 	if err != nil {
 		return 0, err
@@ -114,33 +106,40 @@ func (m *WaitlistMailer) RunOnce(ctx context.Context) (int, error) {
 			}
 		}
 		status, providerID, err := m.send(ctx, job)
+		switch {
+		case err != nil && (errors.Is(err, ErrProviderStop) || ctx.Err() != nil):
+			// Not this row's fault: give its attempt back.
+			slog.Warn("waitlist confirmation email not sent", "signup_id", job.ID, "error", err)
+			if errors.Is(err, ErrProviderStop) {
+				m.stoppedDay = day
+			}
+			m.release(jobs[i:])
+			return sent, nil
+		case err != nil:
+			slog.Warn("waitlist confirmation email failed", "signup_id", job.ID, "attempt", job.Attempt, "error", err)
+		default:
+			sent++
+		}
 		if setErr := m.Store.SetWaitlistEmailStatus(context.Background(), job.ID, status, providerID, m.now()); setErr != nil {
 			slog.Warn("waitlist email status update failed", "signup_id", job.ID, "error", setErr)
 		}
-		if err != nil {
-			slog.Warn("waitlist confirmation email failed", "signup_id", job.ID, "attempt", job.Attempt, "error", err)
-			if errors.Is(err, ErrProviderStop) {
-				m.stoppedDay = day
-				m.release(jobs[i+1:])
-				return sent, nil
-			}
-			continue
-		}
-		sent++
 	}
 	return sent, nil
 }
 
-// release hands claimed but unsent rows back to pending.
+// release hands claimed but unsent rows back to pending, attempts restored.
 func (m *WaitlistMailer) release(jobs []storage.WaitlistEmailJob) {
 	for _, j := range jobs {
-		_ = m.Store.SetWaitlistEmailStatus(context.Background(), j.ID, storage.WaitlistEmailPending, "", m.now())
+		if err := m.Store.ReleaseWaitlistEmail(context.Background(), j.ID, m.now()); err != nil {
+			slog.Warn("waitlist email release failed", "signup_id", j.ID, "error", err)
+		}
 	}
 }
 
 func (m *WaitlistMailer) send(ctx context.Context, job storage.WaitlistEmailJob) (string, string, error) {
 	idText := strconv.FormatInt(job.ID, 10)
-	token, err := m.Signer.Sign(idText, m.now())
+	// Signed at the signup time so every attempt sends the same body.
+	token, err := m.Signer.Sign(idText, job.CreatedAt)
 	if err != nil {
 		return storage.WaitlistEmailFailed, "", err
 	}

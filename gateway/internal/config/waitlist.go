@@ -18,7 +18,9 @@ type WaitlistConfig struct {
 	PerIPPerHour int `yaml:"per_ip_per_hour"`
 	// PerSubnetPerHour caps signups per IPv4 /24 or IPv6 /48.
 	PerSubnetPerHour int `yaml:"per_subnet_per_hour"`
-	// GlobalPerDay caps new signups across all campaigns in 24 hours.
+	// GlobalPerDay caps new signups across all campaigns in 24 hours. Keep
+	// it at most about twice MaxEmailsPerDay so confirmations do not fall
+	// days behind.
 	GlobalPerDay int `yaml:"global_per_day"`
 	// MaxEmailsPerDay caps confirmation sends per UTC day, kept well below
 	// the provider quota the quota-refill email shares. Signups past it keep
@@ -34,7 +36,7 @@ func DefaultWaitlistConfig() WaitlistConfig {
 		Campaigns:        []string{"unlimited-pilot"},
 		PerIPPerHour:     5,
 		PerSubnetPerHour: 20,
-		GlobalPerDay:     5000,
+		GlobalPerDay:     1000,
 		MaxEmailsPerDay:  500,
 	}
 }

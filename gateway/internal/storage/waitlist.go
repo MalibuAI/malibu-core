@@ -42,6 +42,10 @@ type WaitlistEmailJob struct {
 	Campaign string
 	Email    string
 	Attempt  int
+	// CreatedAt is the signup time. The email is built from it, not from the
+	// send time, so a retry sends the same body under the same idempotency
+	// key.
+	CreatedAt time.Time
 }
 
 // WaitlistClaim selects confirmation emails to send.
@@ -56,4 +60,8 @@ type WaitlistClaim struct {
 	RetryBefore time.Time
 	// MaxAttempts stops retrying a row after this many attempts.
 	MaxAttempts int
+	// MaxPerDay caps send attempts claimed since DayStart; checked in the
+	// same transaction as the claim, so two gateway colors share it.
+	MaxPerDay int
+	DayStart  time.Time
 }

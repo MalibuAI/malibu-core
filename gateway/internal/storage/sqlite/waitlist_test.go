@@ -74,21 +74,20 @@ func TestWaitlistWindowEdgeIsExact(t *testing.T) {
 	}
 }
 
-func TestWaitlistRejoinAfterUnsubscribeGoesToBack(t *testing.T) {
+func TestWaitlistUnsubscribeIsFinal(t *testing.T) {
 	ctx := context.Background()
 	store := openWaitlistStore(t)
 	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
 	id1, _, _ := store.InsertWaitlistSignup(ctx, signup("a@x.io", "a@x.io", now, 10))
-	store.InsertWaitlistSignup(ctx, signup("b@x.io", "b@x.io", now, 10))
 	if err := store.UnsubscribeWaitlistSignup(ctx, id1, now); err != nil {
 		t.Fatal(err)
 	}
-	id3, created, err := store.InsertWaitlistSignup(ctx, signup("a@x.io", "a@x.io", now.Add(time.Minute), 10))
-	if err != nil || !created || id3 <= id1 {
-		t.Fatalf("rejoin id=%d created=%v err=%v", id3, created, err)
+	id, created, err := store.InsertWaitlistSignup(ctx, signup("a@x.io", "a@x.io", now.Add(time.Minute), 10))
+	if err != nil || created || id != id1 {
+		t.Fatalf("resubmit id=%d created=%v err=%v", id, created, err)
 	}
 	rows, _ := store.ListWaitlistSignups(ctx, "unlimited-pilot", 10)
-	if len(rows) != 2 || rows[0].Email != "b@x.io" || rows[1].ID != id3 || !rows[1].UnsubscribedAt.IsZero() || rows[1].EmailStatus != storage.WaitlistEmailPending {
+	if len(rows) != 1 || rows[0].UnsubscribedAt.IsZero() {
 		t.Fatalf("rows=%+v", rows)
 	}
 }
@@ -106,6 +105,7 @@ func TestWaitlistClaimLifecycle(t *testing.T) {
 		t.Helper()
 		jobs, err := store.ClaimWaitlistEmails(ctx, storage.WaitlistClaim{
 			Now: at, Limit: 10, StaleBefore: at.Add(-10 * time.Minute), RetryBefore: at.Add(-15 * time.Minute), MaxAttempts: 2,
+			MaxPerDay: 100, DayStart: at.Add(-24 * time.Hour),
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -121,9 +121,6 @@ func TestWaitlistClaimLifecycle(t *testing.T) {
 	}
 	store.SetWaitlistEmailStatus(ctx, idA, storage.WaitlistEmailSent, "m1", now)
 	store.SetWaitlistEmailStatus(ctx, idB, storage.WaitlistEmailFailed, "", now)
-	if n, _ := store.CountWaitlistEmailsSince(ctx, now.Add(-time.Hour)); n != 2 {
-		t.Fatalf("count=%d", n)
-	}
 	if early := claim(now.Add(5 * time.Minute)); len(early) != 0 {
 		t.Fatalf("failed row retried too soon: %+v", early)
 	}
@@ -134,5 +131,33 @@ func TestWaitlistClaimLifecycle(t *testing.T) {
 	store.SetWaitlistEmailStatus(ctx, idB, storage.WaitlistEmailFailed, "", now.Add(20*time.Minute))
 	if done := claim(now.Add(2 * time.Hour)); len(done) != 0 {
 		t.Fatalf("row retried past MaxAttempts: %+v", done)
+	}
+}
+
+func TestWaitlistClaimBudgetAndRelease(t *testing.T) {
+	ctx := context.Background()
+	store := openWaitlistStore(t)
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	for _, e := range []string{"a@x.io", "b@x.io", "c@x.io"} {
+		store.InsertWaitlistSignup(ctx, signup(e, e, now, 10))
+	}
+	c := storage.WaitlistClaim{Now: now, Limit: 10, StaleBefore: now.Add(-time.Hour), RetryBefore: now.Add(-time.Hour),
+		MaxAttempts: 3, MaxPerDay: 2, DayStart: now.Add(-time.Hour)}
+	jobs, err := store.ClaimWaitlistEmails(ctx, c)
+	if err != nil || len(jobs) != 2 || !jobs[0].CreatedAt.Equal(now) {
+		t.Fatalf("budget 2 claimed %+v err=%v", jobs, err)
+	}
+	if more, _ := store.ClaimWaitlistEmails(ctx, c); len(more) != 0 {
+		t.Fatalf("budget exceeded: %+v", more)
+	}
+	for _, j := range jobs {
+		if err := store.ReleaseWaitlistEmail(ctx, j.ID, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Released rows no longer count toward the budget and keep attempt 0.
+	again, _ := store.ClaimWaitlistEmails(ctx, c)
+	if len(again) != 2 || again[0].Attempt != 1 {
+		t.Fatalf("after release: %+v", again)
 	}
 }

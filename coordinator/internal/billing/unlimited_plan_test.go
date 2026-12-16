@@ -52,6 +52,9 @@ func TestUnlimitedCoveredModelExcludesVariants(t *testing.T) {
 			t.Errorf("%q should be covered", m)
 		}
 	}
+	if !IsUnlimitedCoveredModelFor("deepseek/deepseek-v4.1-flash-1214", "deepseek-v4.1-flash-1214", "deepseek/deepseek-v4.1-flash-1214") {
+		t.Errorf("configurable 1214 model override should be covered")
+	}
 	for _, m := range []string{
 		"deepseek/deepseek-v4.1-flash-1214",
 		"deepseek-v4.1-flash-1214",
@@ -366,7 +369,7 @@ func TestUnlimitedCrossTierIdempotencyConcurrencyVideoAndReap(t *testing.T) {
 		t.Fatal(err)
 	}
 	var holds []RoutedHold
-	for i := 0; i < UnlimitedMaxConcurrentSlots*2; i++ {
+	for i := 0; i < UnlimitedSlotsPerSeat*2; i++ {
 		h, err := admitUnlimitedTest(t, store, "acct_conc", "req_conc_"+string(rune('a'+i)), unlimitedTestModel, now.Add(time.Minute))
 		if err != nil {
 			t.Fatalf("admit %d: %v", i, err)

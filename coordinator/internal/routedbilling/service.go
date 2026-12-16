@@ -91,7 +91,10 @@ type admitResponse struct {
 	WholesaleApplied          bool   `json:"wholesale_applied,omitempty"`
 	// UnlimitedApplied tells the gateway the request is billed under the
 	// Unlimited Plan, for its slot limit and traffic-class header.
-	UnlimitedApplied            bool   `json:"unlimited_applied,omitempty"`
+	UnlimitedApplied bool `json:"unlimited_applied,omitempty"`
+	// UnlimitedAgents is the subscription's seat count when UnlimitedApplied
+	// (gateway runs UnlimitedAgents * UnlimitedSlotsPerSeat slots).
+	UnlimitedAgents             int    `json:"unlimited_agents,omitempty"`
 	VideoPricingMode            string `json:"video_pricing_mode,omitempty"`
 	VideoMaxUnits               int64  `json:"video_max_units,omitempty"`
 	VideoUnitRate               int64  `json:"video_unit_rate,omitempty"`
@@ -275,6 +278,7 @@ func (s *Service) handleAdmit(w http.ResponseWriter, r *http.Request) {
 		GlobalMultiplierPPM:         hold.GlobalMultiplierPPM,
 		WholesaleApplied:            hold.WholesaleApplied,
 		UnlimitedApplied:            hold.UnlimitedApplied,
+		UnlimitedAgents:             hold.UnlimitedAgents,
 		VideoPricingMode:            hold.VideoPricingMode,
 		VideoMaxUnits:               hold.VideoMaxUnits,
 		VideoUnitRate:               hold.VideoUnitRate,

@@ -9,16 +9,20 @@ type UnlimitedPlanConfig struct {
 	// SalesEnabled gates new subscriptions and renewals. Turning it off never
 	// shortens a period that is already paid for.
 	SalesEnabled bool `yaml:"sales_enabled"`
+	// Model is the routed model ID covered by the Unlimited Plan (default:
+	// deepseek/deepseek-v4.1-flash). Operators may switch it via config
+	// alongside matching fair-use weights.
+	Model string `yaml:"model"`
 	// MaxActiveSubscribers caps accounts holding a current or future paid
 	// period. Renewals of existing subscribers are not counted against it.
 	MaxActiveSubscribers int `yaml:"max_active_subscribers"`
-	// FairUseUnitsPerPeriod is the per-period fair-use allowance in
-	// output-token equivalents. Past it, covered requests are billed at
-	// normal rates until the next period.
+	// FairUseUnitsPerPeriod is an optional per-period ceiling in output-token
+	// equivalents, per agent. Past it, covered requests are billed at normal
+	// rates until the next period; 0 disables the per-period ceiling.
 	FairUseUnitsPerPeriod int64 `yaml:"fair_use_units_per_period"`
-	// FairUseUnitsPerDay caps rolling 24-hour usage in output-token equivalents
-	// so subscribers cannot burn their full period budget at once; 0 disables
-	// the daily pace cap.
+	// FairUseUnitsPerDay is the rolling 24-hour allowance per agent, in
+	// output-token equivalents. Past it, covered requests are billed at
+	// normal rates; 0 disables the daily allowance.
 	FairUseUnitsPerDay int64 `yaml:"fair_use_units_per_day"`
 	// FairUseInputWeightPPM weights uncached prompt tokens.
 	FairUseInputWeightPPM int64 `yaml:"fair_use_input_weight_ppm"`
@@ -31,12 +35,14 @@ type UnlimitedPlanConfig struct {
 	RevocationEnabled bool `yaml:"revocation_enabled"`
 }
 
-// DefaultUnlimitedPlanConfig returns the V1 beta defaults. Sales start
-// disabled so deploying the coordinator before the gateway and relay gates
-// never exposes unthrottled or uncapped Unlimited Plan subscriptions.
+// DefaultUnlimitedPlanConfig returns the default Unlimited Plan configuration
+// (all fields are configurable via unlimited_plan.*). Sales start disabled so
+// deploying the coordinator before the gateway and relay gates never exposes
+// unthrottled or uncapped Unlimited Plan subscriptions.
 func DefaultUnlimitedPlanConfig() UnlimitedPlanConfig {
 	return UnlimitedPlanConfig{
 		SalesEnabled:           false,
+		Model:                  "deepseek/deepseek-v4.1-flash",
 		MaxActiveSubscribers:   50,
 		FairUseUnitsPerPeriod:  100_000_000,
 		FairUseUnitsPerDay:     15_000_000,
@@ -47,11 +53,24 @@ func DefaultUnlimitedPlanConfig() UnlimitedPlanConfig {
 
 func (c Config) validateUnlimitedPlan() error {
 	u := c.UnlimitedPlan
+	if u.Model != "" {
+		if len(u.Model) > 128 {
+			return fmt.Errorf("unlimited_plan.model must be at most 128 characters")
+		}
+		for i := 0; i < len(u.Model); i++ {
+			ch := u.Model[i]
+			valid := (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+				(ch >= '0' && ch <= '9') || ch == '/' || ch == '-' || ch == '_' || ch == '.' || ch == ':'
+			if !valid {
+				return fmt.Errorf("unlimited_plan.model contains invalid character %q", ch)
+			}
+		}
+	}
 	if u.MaxActiveSubscribers < 0 || u.MaxActiveSubscribers > 1_000_000 {
 		return fmt.Errorf("unlimited_plan.max_active_subscribers must be in [0, 1000000]")
 	}
-	if u.FairUseUnitsPerPeriod <= 0 || u.FairUseUnitsPerPeriod > 1_000_000_000_000 {
-		return fmt.Errorf("unlimited_plan.fair_use_units_per_period must be in [1, 1000000000000]")
+	if u.FairUseUnitsPerPeriod < 0 || u.FairUseUnitsPerPeriod > 1_000_000_000_000 {
+		return fmt.Errorf("unlimited_plan.fair_use_units_per_period must be in [0, 1000000000000]")
 	}
 	if u.FairUseUnitsPerDay < 0 || u.FairUseUnitsPerDay > 1_000_000_000_000 {
 		return fmt.Errorf("unlimited_plan.fair_use_units_per_day must be in [0, 1000000000000]")

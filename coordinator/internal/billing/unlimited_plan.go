@@ -13,15 +13,17 @@ import (
 	"github.com/augstar/macprovider-coordinator/internal/config"
 )
 
-// Unlimited Plan: a flat monthly fee for unmetered use of one routed
-// model. Unlike the deposit plans in plans.go, the fee is consumed: it is
+// Unlimited Plan: a flat monthly fee per seat (1 or 2 agents; 2 concurrent
+// request slots per seat) for unmetered use of one routed model. Every limit
+// scales with the seat count. Unlike the deposit plans in plans.go, the fee is consumed: it is
 // recorded in the append-only plan_fee_charges ledger and counted as spent in
 // prepaidBalance, so the same credits can never also pay for other models.
 //
 // plan_fee_charges is the source of truth for entitlement. Each row is one
 // paid 30-day period [period_start_ms, period_end_ms); an account is entitled
-// while some row covers now. unlimited_usage holds per-period fair-use
-// counters fed by routed closes of holds admitted under the plan.
+// while some row covers now, with the row's agents count. unlimited_usage
+// holds per-period fair-use counters fed by routed closes of holds admitted
+// under the plan.
 const unlimitedPlanSchema = `
 CREATE TABLE IF NOT EXISTS plan_fee_charges (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -30,6 +32,7 @@ CREATE TABLE IF NOT EXISTS plan_fee_charges (
     event_type TEXT NOT NULL CHECK(event_type IN ('subscribe','renew')),
     model TEXT NOT NULL,
     price_credits INTEGER NOT NULL CHECK(price_credits > 0),
+    agents INTEGER NOT NULL DEFAULT 1 CHECK(agents IN (1,2)),
     period_start_ms INTEGER NOT NULL CHECK(period_start_ms > 0),
     period_end_ms INTEGER NOT NULL CHECK(period_end_ms > period_start_ms),
     idempotency_key TEXT NOT NULL DEFAULT '',
@@ -96,13 +99,24 @@ CREATE TABLE IF NOT EXISTS unlimited_usage_hourly (
 const (
 	// UnlimitedTier is the tier ID of the Unlimited Plan.
 	UnlimitedTier = "unlimited"
-	// UnlimitedModel is the one routed model the plan covers.
+	// UnlimitedModel is the default routed model the plan covers (overridable
+	// via unlimited_plan.model in coordinator config).
 	UnlimitedModel = "deepseek/deepseek-v4.1-flash"
-	// UnlimitedPriceCredits is the per-period fee ($25.00).
+	// UnlimitedPriceCredits is the per-period fee per seat ($25.00); a
+	// period with n agents costs n times this.
 	UnlimitedPriceCredits int64 = 25_000_000
-	// UnlimitedMaxConcurrentSlots is the per-account in-flight limit the
-	// gateway enforces on requests billed under the plan.
-	UnlimitedMaxConcurrentSlots = 2
+	// UnlimitedMaxAgents is the most seats one subscription can have.
+	UnlimitedMaxAgents = 2
+	// UnlimitedSlotsPerSeat is the number of concurrent streams included per seat.
+	UnlimitedSlotsPerSeat = 2
+	// UnlimitedMaxConcurrentSlots is the largest per-account in-flight limit
+	// the gateway enforces on requests billed under the plan.
+	UnlimitedMaxConcurrentSlots = UnlimitedMaxAgents * UnlimitedSlotsPerSeat
+	// unlimitedLegacyAgents is the agents value of fee rows written before
+	// the agents column existed ($25 periods sold with 2 slots): legacy
+	// subscribers map to 1 seat (= UnlimitedSlotsPerSeat = 2 slots) and
+	// renew at 1 seat ($25).
+	unlimitedLegacyAgents = 1
 	// UnlimitedBillingMode marks the fee as consumed, not a retained deposit.
 	UnlimitedBillingMode = "subscription_fee"
 	// DepositBillingMode is the billing mode of the plans in PlanCatalog.
@@ -131,6 +145,11 @@ var (
 	// unrevoked period exists.
 	ErrUnlimitedRevokeOrder = errors.New("plans: revoke the latest unlimited period first")
 )
+
+// UnlimitedPriceFor returns the per-period fee for agents agents.
+func UnlimitedPriceFor(agents int) int64 {
+	return int64(agents) * UnlimitedPriceCredits
+}
 
 // Revocation reasons and actors stored in plan_fee_revocations.
 const (
@@ -161,10 +180,11 @@ const unrevokedFeeSQL = `NOT EXISTS (SELECT 1 FROM plan_fee_revocations r WHERE 
 
 // UnlimitedPlanSpec is the catalog entry of the Unlimited Plan.
 type UnlimitedPlanSpec struct {
-	Tier               string   `json:"tier"`
-	BillingMode        string   `json:"billing_mode"`
-	PriceCredits       int64    `json:"price_credits"`
-	DurationDays       int      `json:"duration_days"`
+	Tier         string `json:"tier"`
+	BillingMode  string `json:"billing_mode"`
+	PriceCredits int64  `json:"price_credits"`
+	DurationDays int    `json:"duration_days"`
+	// MaxConcurrentSlots is the concurrent requests per seat.
 	MaxConcurrentSlots int      `json:"max_concurrent_slots"`
 	CoveredModels      []string `json:"covered_models"`
 	AutoRenew          bool     `json:"auto_renew"`
@@ -174,8 +194,11 @@ type UnlimitedPlanSpec struct {
 
 // UnlimitedStatus is an account's Unlimited Plan state.
 type UnlimitedStatus struct {
-	Active             bool   `json:"active"`
-	Model              string `json:"model,omitempty"`
+	Active bool   `json:"active"`
+	Model  string `json:"model,omitempty"`
+	// Agents is the current period's agent count; MaxConcurrentSlots and
+	// the fair-use limits below already include it.
+	Agents             int    `json:"agents,omitempty"`
 	MaxConcurrentSlots int    `json:"max_concurrent_slots,omitempty"`
 	PeriodStartUTC     string `json:"period_start_utc,omitempty"`
 	PeriodEndUTC       string `json:"period_end_utc,omitempty"`
@@ -191,8 +214,11 @@ type UnlimitedStatus struct {
 	FairUseUnitsPerPeriod int64  `json:"fair_use_units_per_period"`
 	FairUseUnits24h       int64  `json:"fair_use_units_24h"`
 	FairUseUnitsPerDay    int64  `json:"fair_use_units_per_day"`
-	FairUseDailyExceeded  bool   `json:"fair_use_daily_exceeded"`
-	FairUseExceeded       bool   `json:"fair_use_exceeded"`
+	// FairUseDailyExceeded means the daily allowance is used up.
+	FairUseDailyExceeded bool `json:"fair_use_daily_exceeded"`
+	// FairUseExceeded means covered requests are billed at normal rates
+	// because the period ceiling or daily allowance is used up.
+	FairUseExceeded bool `json:"fair_use_exceeded"`
 }
 
 // SetUnlimitedPlanConfig installs unlimited_plan config at boot and on each
@@ -209,24 +235,93 @@ func (s *Store) unlimitedPlanConfig() config.UnlimitedPlanConfig {
 	return config.DefaultUnlimitedPlanConfig()
 }
 
+func planFeeChargesHasAgentsColumn(ctx context.Context, q allowanceDB) (bool, error) {
+	rows, err := q.QueryContext(ctx, `PRAGMA table_info(plan_fee_charges)`)
+	if err != nil {
+		return false, fmt.Errorf("unlimited plan: check plan_fee_charges.agents: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid int
+		var name, typ string
+		var notNull, pk int
+		var dflt any
+		if err := rows.Scan(&cid, &name, &typ, &notNull, &dflt, &pk); err != nil {
+			return false, fmt.Errorf("unlimited plan: scan plan_fee_charges.agents: %w", err)
+		}
+		if name == "agents" {
+			return true, nil
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return false, fmt.Errorf("unlimited plan: iterate plan_fee_charges.agents: %w", err)
+	}
+	return false, nil
+}
+
 func (s *Store) ensureUnlimitedPlanTables(ctx context.Context) error {
 	if _, err := s.db.ExecContext(ctx, unlimitedPlanSchema); err != nil {
 		return fmt.Errorf("unlimited plan schema: %w", err)
 	}
-	return nil
+	// Fast-path: avoid taking a write lock on steady-state startups when
+	// plan_fee_charges.agents is already present.
+	exists, err := planFeeChargesHasAgentsColumn(ctx, s.db)
+	if err != nil {
+		return err
+	}
+	if exists {
+		return nil
+	}
+	// Fee rows written before agents existed represent 1 seat ($25, 2 slots),
+	// matching UnlimitedSlotsPerSeat = 2 so active buyers keep 2 slots and
+	// renew at $25 instead of being bumped to 2 seats ($50). Legacy agents=1
+	// rows stay rollback-safe under contract 11; floor 12 is recorded lazily
+	// only when a contract-12 feature (agents>1 or custom model) is exercised.
+	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		exists, err := planFeeChargesHasAgentsColumn(ctx, conn)
+		if err != nil {
+			return err
+		}
+		if !exists {
+			if _, err := conn.ExecContext(ctx, `ALTER TABLE plan_fee_charges ADD COLUMN agents INTEGER NOT NULL DEFAULT 1 CHECK(agents IN (1,2))`); err != nil {
+				return fmt.Errorf("unlimited plan: migrate plan_fee_charges.agents: %w", err)
+			}
+		}
+		return nil
+	})
 }
 
-// IsUnlimitedCoveredModel reports whether a request for model is covered by
-// the Unlimited Plan. Both the requested name and the rate-card key must
-// normalize to the covered model, so variants such as uncensored or fast
-// lanes are never covered.
-func IsUnlimitedCoveredModel(model, normalizedModel string) bool {
-	want := NormalizeModelKey(UnlimitedModel)
+// unlimitedCoveredModel returns the configured covered model, falling back to
+// UnlimitedModel when unset.
+func unlimitedCoveredModel(cfg config.UnlimitedPlanConfig) string {
+	if m := strings.TrimSpace(cfg.Model); m != "" {
+		return m
+	}
+	return UnlimitedModel
+}
+
+// IsUnlimitedCoveredModelFor reports whether a request for model is covered by
+// coveredModel. Both the requested name and the rate-card key must normalize
+// to coveredModel, so variants such as uncensored or fast lanes are never
+// covered.
+func IsUnlimitedCoveredModelFor(coveredModel, model, normalizedModel string) bool {
+	if strings.TrimSpace(coveredModel) == "" {
+		coveredModel = UnlimitedModel
+	}
+	want := NormalizeModelKey(coveredModel)
 	return want != "" && NormalizeModelKey(model) == want && NormalizeModelKey(normalizedModel) == want
 }
 
+// IsUnlimitedCoveredModel reports whether a request for model is covered by
+// the default UnlimitedModel.
+func IsUnlimitedCoveredModel(model, normalizedModel string) bool {
+	return IsUnlimitedCoveredModelFor(UnlimitedModel, model, normalizedModel)
+}
+
 type unlimitedPeriod struct {
+	model          string
 	startMs, endMs int64
+	agents         int
 }
 
 // currentUnlimitedPeriodTx returns the paid period covering nowMs and the end
@@ -242,17 +337,20 @@ SELECT COALESCE(MAX(period_end_ms), 0) FROM plan_fee_charges WHERE account_id = 
 		return unlimitedPeriod{}, false, paidThroughMs, nil
 	}
 	err = q.QueryRowContext(ctx, `
-SELECT period_start_ms, period_end_ms
+SELECT model, period_start_ms, period_end_ms, agents
   FROM plan_fee_charges
  WHERE account_id = ? AND tier = 'unlimited' AND period_start_ms <= ? AND period_end_ms > ?
    AND `+unrevokedFeeSQL+`
  ORDER BY period_start_ms DESC
- LIMIT 1`, accountID, nowMs, nowMs).Scan(&cur.startMs, &cur.endMs)
+ LIMIT 1`, accountID, nowMs, nowMs).Scan(&cur.model, &cur.startMs, &cur.endMs, &cur.agents)
 	if errors.Is(err, sql.ErrNoRows) {
 		return unlimitedPeriod{}, false, paidThroughMs, nil
 	}
 	if err != nil {
 		return unlimitedPeriod{}, false, 0, fmt.Errorf("unlimited plan: period lookup: %w", err)
+	}
+	if cur.agents < 1 || cur.agents > UnlimitedMaxAgents {
+		cur.agents = unlimitedLegacyAgents
 	}
 	return cur, true, paidThroughMs, nil
 }
@@ -315,57 +413,92 @@ SELECT fair_use_units
 	return total, nil
 }
 
+// unlimitedLimits are the account's Unlimited Plan limits for one period,
+// already multiplied by its agent count. Zero disables a limit.
+type unlimitedLimits struct {
+	agents      int
+	periodUnits int64
+	dailyUnits  int64
+}
+
+func unlimitedLimitsFor(cfg config.UnlimitedPlanConfig, agents int) unlimitedLimits {
+	n := int64(agents)
+	return unlimitedLimits{
+		agents:      agents,
+		periodUnits: satMul(cfg.FairUseUnitsPerPeriod, n),
+		dailyUnits:  satMul(cfg.FairUseUnitsPerDay, n),
+	}
+}
+
+func satMul(a, b int64) int64 {
+	if a <= 0 || b <= 0 {
+		return 0
+	}
+	if a > math.MaxInt64/b {
+		return math.MaxInt64
+	}
+	return a * b
+}
+
 // admitUnlimitedCheckTx reports whether a covered request admitted now should
-// be billed under the Unlimited Plan. Alongside the settled period fair-use
-// and rolling 24h pace counters, it accounts for open active unlimited_applied
-// holds and the incoming request's worst-case weighted units so single or
-// concurrent admits cannot overshoot FairUseUnitsPerPeriod or
-// FairUseUnitsPerDay, and enforces the coordinator-side concurrent hold limit.
-func admitUnlimitedCheckTx(ctx context.Context, q allowanceDB, cfg config.UnlimitedPlanConfig, accountID string, maxPrompt, maxOutput int64, now time.Time) (bool, error) {
-	cur, active, _, err := currentUnlimitedPeriodTx(ctx, q, accountID, now.UnixMilli())
+// be billed under the Unlimited Plan, and with how many agents.
+//
+//   - No current period, or the optional period ceiling or daily allowance
+//     (settled + open holds + this request's worst case) is used up: not
+//     applied; the request is billed like any prepaid routed request.
+//   - Open unlimited holds at twice the agents' slots: ErrUnlimitedSlotsBusy.
+//   - Otherwise: applied at zero bound.
+func admitUnlimitedCheckTx(ctx context.Context, q allowanceDB, cfg config.UnlimitedPlanConfig, accountID, model, normalizedModel string, maxPrompt, maxOutput int64, now time.Time) (bool, int, error) {
+	nowMs := now.UnixMilli()
+	cur, active, _, err := currentUnlimitedPeriodTx(ctx, q, accountID, nowMs)
 	if err != nil || !active {
-		return false, err
+		return false, 0, err
 	}
-	_, _, _, _, settledUnits, err := unlimitedUsageTx(ctx, q, accountID, cur.startMs)
-	if err != nil {
-		return false, err
+	periodModel := strings.TrimSpace(cur.model)
+	if periodModel == "" {
+		periodModel = unlimitedCoveredModel(cfg)
 	}
-	if settledUnits >= cfg.FairUseUnitsPerPeriod {
-		return false, nil
+	if !IsUnlimitedCoveredModelFor(periodModel, model, normalizedModel) {
+		return false, 0, nil
+	}
+	lim := unlimitedLimitsFor(cfg, cur.agents)
+	incomingUnits := unlimitedFairUseUnits(cfg, maxPrompt, 0, maxOutput)
+	var remPeriod int64
+	if lim.periodUnits > 0 {
+		_, _, _, _, settledUnits, err := unlimitedUsageTx(ctx, q, accountID, cur.startMs)
+		if err != nil {
+			return false, 0, err
+		}
+		remPeriod = lim.periodUnits - settledUnits
+		if settledUnits >= lim.periodUnits || incomingUnits > remPeriod {
+			return false, 0, nil
+		}
 	}
 	var dailyUnits int64
-	if cfg.FairUseUnitsPerDay > 0 {
-		dailyUnits, err = unlimitedDailyUsageTx(ctx, q, accountID, now.UnixMilli())
+	if lim.dailyUnits > 0 {
+		dailyUnits, err = unlimitedDailyUsageTx(ctx, q, accountID, nowMs)
 		if err != nil {
-			return false, err
+			return false, 0, err
 		}
-		if dailyUnits >= cfg.FairUseUnitsPerDay {
-			return false, nil
+		if dailyUnits >= lim.dailyUnits || incomingUnits > lim.dailyUnits-dailyUnits {
+			return false, 0, nil
 		}
 	}
-	incomingUnits := unlimitedFairUseUnits(cfg, maxPrompt, 0, maxOutput)
-	remPeriod := cfg.FairUseUnitsPerPeriod - settledUnits
-	if incomingUnits > remPeriod {
-		return false, nil
-	}
-	if cfg.FairUseUnitsPerDay > 0 && incomingUnits > cfg.FairUseUnitsPerDay-dailyUnits {
-		return false, nil
-	}
+
 	rows, err := q.QueryContext(ctx, `
 SELECT max_prompt_tokens, max_output_tokens
   FROM routed_holds
  WHERE account_id = ? AND unlimited_applied = 1 AND status = 'active'`, accountID)
 	if err != nil {
-		return false, fmt.Errorf("unlimited plan: active holds lookup: %w", err)
+		return false, 0, fmt.Errorf("unlimited plan: active holds lookup: %w", err)
 	}
 	defer rows.Close()
-
 	var openCount int
 	var reservedUnits int64
 	for rows.Next() {
 		var holdPrompt, holdOutput int64
 		if err := rows.Scan(&holdPrompt, &holdOutput); err != nil {
-			return false, fmt.Errorf("unlimited plan: scan active hold: %w", err)
+			return false, 0, fmt.Errorf("unlimited plan: scan active hold: %w", err)
 		}
 		openCount++
 		u := unlimitedFairUseUnits(cfg, holdPrompt, 0, holdOutput)
@@ -376,26 +509,29 @@ SELECT max_prompt_tokens, max_output_tokens
 		}
 	}
 	if err := rows.Err(); err != nil {
-		return false, fmt.Errorf("unlimited plan: active holds iter: %w", err)
+		return false, 0, fmt.Errorf("unlimited plan: active holds iter: %w", err)
 	}
+	_ = rows.Close()
+
 	needed := reservedUnits
 	if needed > math.MaxInt64-incomingUnits {
 		needed = math.MaxInt64
 	} else {
 		needed += incomingUnits
 	}
-	if needed > remPeriod {
-		return false, nil
+	if lim.periodUnits > 0 && needed > remPeriod {
+		return false, 0, nil
 	}
-	if cfg.FairUseUnitsPerDay > 0 && needed > cfg.FairUseUnitsPerDay-dailyUnits {
-		return false, nil
+	if lim.dailyUnits > 0 && needed > lim.dailyUnits-dailyUnits {
+		return false, 0, nil
 	}
 	// Hard coordinator ceiling allows gateway-side bounded waiters while
 	// stopping unbounded concurrency even across multiple gateway replicas.
-	if openCount >= UnlimitedMaxConcurrentSlots*2 {
-		return false, ErrUnlimitedSlotsBusy
+	slots := cur.agents * UnlimitedSlotsPerSeat
+	if openCount >= slots*2 {
+		return false, 0, ErrUnlimitedSlotsBusy
 	}
-	return true, nil
+	return true, cur.agents, nil
 }
 
 // unlimitedFairUseUnits weights one request's tokens into output-token
@@ -417,7 +553,7 @@ func unlimitedFairUseUnits(cfg config.UnlimitedPlanConfig, prompt, cached, compl
 
 // recordUnlimitedUsageTx adds a closed request's tokens to the fair-use
 // counter of the period that covered its admission and records the hourly rolling
-// pace bucket at close time (max(admittedAt, closedAt)), pruning expired buckets
+// bucket at close time (max(admittedAt, closedAt)), pruning expired buckets
 // older than 48h for that account in the same transaction. Zero-usage closes
 // (such as pre-dispatch slot rejections) do not increment the served request count.
 func recordUnlimitedUsageTx(ctx context.Context, conn *sql.Conn, cfg config.UnlimitedPlanConfig, accountID string, admittedAt, closedAt time.Time, prompt, cached, completion int64) error {
@@ -478,20 +614,25 @@ SELECT COUNT(DISTINCT account_id) FROM plan_fee_charges WHERE tier = 'unlimited'
 // UnlimitedPlanStaticEntry returns the Unlimited Plan catalog fields that
 // need no database read. SalesEnabled and SoldOut are left false.
 func UnlimitedPlanStaticEntry() UnlimitedPlanSpec {
+	return unlimitedPlanEntry(config.DefaultUnlimitedPlanConfig())
+}
+
+func unlimitedPlanEntry(cfg config.UnlimitedPlanConfig) UnlimitedPlanSpec {
+	model := unlimitedCoveredModel(cfg)
 	return UnlimitedPlanSpec{
 		Tier:               UnlimitedTier,
 		BillingMode:        UnlimitedBillingMode,
 		PriceCredits:       UnlimitedPriceCredits,
 		DurationDays:       PlanDurationDays,
-		MaxConcurrentSlots: UnlimitedMaxConcurrentSlots,
-		CoveredModels:      []string{UnlimitedModel},
+		MaxConcurrentSlots: UnlimitedSlotsPerSeat,
+		CoveredModels:      []string{model},
 	}
 }
 
 // UnlimitedPlanCatalogEntry returns the catalog entry with live sales state.
 func (s *Store) UnlimitedPlanCatalogEntry(ctx context.Context, now time.Time) (UnlimitedPlanSpec, error) {
 	cfg := s.unlimitedPlanConfig()
-	spec := UnlimitedPlanStaticEntry()
+	spec := unlimitedPlanEntry(cfg)
 	spec.SalesEnabled = cfg.SalesEnabled
 	if now.IsZero() {
 		now = time.Now().UTC()
@@ -505,17 +646,27 @@ func (s *Store) UnlimitedPlanCatalogEntry(ctx context.Context, now time.Time) (U
 }
 
 func unlimitedStatusTx(ctx context.Context, q allowanceDB, cfg config.UnlimitedPlanConfig, accountID string, now time.Time) (UnlimitedStatus, error) {
+	base := unlimitedLimitsFor(cfg, 1)
 	st := UnlimitedStatus{
-		FairUseUnitsPerPeriod: cfg.FairUseUnitsPerPeriod,
-		FairUseUnitsPerDay:    cfg.FairUseUnitsPerDay,
+		FairUseUnitsPerPeriod: base.periodUnits,
+		FairUseUnitsPerDay:    base.dailyUnits,
 	}
-	cur, active, paidThroughMs, err := currentUnlimitedPeriodTx(ctx, q, accountID, now.UnixMilli())
+	nowMs := now.UnixMilli()
+	cur, active, paidThroughMs, err := currentUnlimitedPeriodTx(ctx, q, accountID, nowMs)
 	if err != nil || !active {
 		return st, err
 	}
+	lim := unlimitedLimitsFor(cfg, cur.agents)
+	periodModel := strings.TrimSpace(cur.model)
+	if periodModel == "" {
+		periodModel = unlimitedCoveredModel(cfg)
+	}
 	st.Active = true
-	st.Model = UnlimitedModel
-	st.MaxConcurrentSlots = UnlimitedMaxConcurrentSlots
+	st.Model = periodModel
+	st.Agents = cur.agents
+	st.MaxConcurrentSlots = cur.agents * UnlimitedSlotsPerSeat
+	st.FairUseUnitsPerPeriod = lim.periodUnits
+	st.FairUseUnitsPerDay = lim.dailyUnits
 	st.PeriodStartUTC = time.UnixMilli(cur.startMs).UTC().Format(time.RFC3339)
 	st.PeriodEndUTC = time.UnixMilli(cur.endMs).UTC().Format(time.RFC3339)
 	st.PaidThroughUTC = time.UnixMilli(paidThroughMs).UTC().Format(time.RFC3339)
@@ -524,12 +675,13 @@ func unlimitedStatusTx(ctx context.Context, q allowanceDB, cfg config.UnlimitedP
 	if err != nil {
 		return UnlimitedStatus{}, err
 	}
-	st.FairUseUnits24h, err = unlimitedDailyUsageTx(ctx, q, accountID, now.UnixMilli())
+	st.FairUseUnits24h, err = unlimitedDailyUsageTx(ctx, q, accountID, nowMs)
 	if err != nil {
 		return UnlimitedStatus{}, err
 	}
-	st.FairUseDailyExceeded = cfg.FairUseUnitsPerDay > 0 && st.FairUseUnits24h >= cfg.FairUseUnitsPerDay
-	st.FairUseExceeded = st.FairUseUnits >= cfg.FairUseUnitsPerPeriod || st.FairUseDailyExceeded
+	st.FairUseDailyExceeded = lim.dailyUnits > 0 && st.FairUseUnits24h >= lim.dailyUnits
+	periodExceeded := lim.periodUnits > 0 && st.FairUseUnits >= lim.periodUnits
+	st.FairUseExceeded = periodExceeded || st.FairUseDailyExceeded
 	return st, nil
 }
 
@@ -556,11 +708,21 @@ func (s *Store) GetUnlimitedStatus(ctx context.Context, accountID string, now ti
 // from unspent, unheld paid balance (Stripe card, Base USDC, or Tron USDT, never
 // promo credits) and is recorded in plan_fee_charges. A repeated idempotency
 // key returns the current status without charging again; reusing a deposit
-// plan's key returns ErrPlanIdempotencyConflict.
+// plan's key returns ErrPlanIdempotencyConflict. It buys the default agent
+// count (see SubscribeUnlimitedAgents).
 func (s *Store) SubscribeUnlimited(ctx context.Context, accountID, idempotencyKey string, now time.Time) (UnlimitedStatus, error) {
+	return s.SubscribeUnlimitedAgents(ctx, accountID, 0, idempotencyKey, now)
+}
+
+// SubscribeUnlimitedAgents is SubscribeUnlimited for agents agents (1 to
+// UnlimitedMaxAgents) at UnlimitedPriceFor(agents). agents 0 picks the
+// default: 1 for a new subscription, the last period's count for a renewal.
+// The agent count of a period is fixed; a renewal may change it for the next
+// period.
+func (s *Store) SubscribeUnlimitedAgents(ctx context.Context, accountID string, agents int, idempotencyKey string, now time.Time) (UnlimitedStatus, error) {
 	accountID = strings.TrimSpace(accountID)
 	idempotencyKey = strings.TrimSpace(idempotencyKey)
-	if accountID == "" || len(idempotencyKey) > maxPlanIdempotencyKeyLen {
+	if accountID == "" || len(idempotencyKey) > maxPlanIdempotencyKeyLen || agents < 0 || agents > UnlimitedMaxAgents {
 		return UnlimitedStatus{}, ErrPlanInvalidInput
 	}
 	if now.IsZero() {
@@ -573,13 +735,17 @@ func (s *Store) SubscribeUnlimited(ctx context.Context, accountID, idempotencyKe
 	var out UnlimitedStatus
 	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		if idempotencyKey != "" {
-			var seen int
-			if err := conn.QueryRowContext(ctx, `
-SELECT EXISTS(SELECT 1 FROM plan_fee_charges WHERE account_id = ? AND idempotency_key = ?)`,
-				accountID, idempotencyKey).Scan(&seen); err != nil {
+			var storedAgents int
+			err := conn.QueryRowContext(ctx, `
+SELECT agents FROM plan_fee_charges WHERE account_id = ? AND tier = 'unlimited' AND idempotency_key = ? LIMIT 1`,
+				accountID, idempotencyKey).Scan(&storedAgents)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
 				return fmt.Errorf("unlimited plan: idempotency lookup: %w", err)
 			}
-			if seen == 1 {
+			if err == nil {
+				if agents > 0 && agents != storedAgents {
+					return ErrPlanIdempotencyConflict
+				}
 				st, err := unlimitedStatusTx(ctx, conn, cfg, accountID, nowUTC)
 				out = st
 				return err
@@ -609,6 +775,14 @@ SELECT EXISTS(SELECT 1 FROM plan_idempotency_keys WHERE account_id = ? AND idemp
 			}
 			eventType = "renew"
 			startMs = paidThroughMs
+			if agents == 0 {
+				if err := conn.QueryRowContext(ctx, `
+SELECT agents FROM plan_fee_charges
+ WHERE account_id = ? AND tier = 'unlimited' AND `+unrevokedFeeSQL+`
+ ORDER BY period_end_ms DESC, id DESC LIMIT 1`, accountID).Scan(&agents); err != nil && !errors.Is(err, sql.ErrNoRows) {
+					return fmt.Errorf("unlimited plan: renewal agents lookup: %w", err)
+				}
+			}
 		} else {
 			n, err := countUnlimitedSubscribersTx(ctx, conn, nowMs)
 			if err != nil {
@@ -619,24 +793,36 @@ SELECT EXISTS(SELECT 1 FROM plan_idempotency_keys WHERE account_id = ? AND idemp
 			}
 		}
 		endMs := startMs + PlanDuration.Milliseconds()
+		if agents < 1 || agents > UnlimitedMaxAgents {
+			agents = 1
+		}
+		price := UnlimitedPriceFor(agents)
 
 		bal, _, eligible, err := eligiblePlanBalanceTx(ctx, conn, accountID)
 		if err != nil {
 			return fmt.Errorf("unlimited plan: balance: %w", err)
 		}
-		if bal.StripeBlocked() || eligible < UnlimitedPriceCredits {
+		if bal.StripeBlocked() || eligible < price {
 			return ErrPlanInsufficientDeposit
 		}
+		model := unlimitedCoveredModel(cfg)
+		// A contract-11 binary ignores agents > 1 and custom unlimited_plan.model
+		// values, so record floor 12 lazily once either contract-12 feature is sold.
+		if agents > 1 || NormalizeModelKey(model) != NormalizeModelKey(UnlimitedModel) {
+			if err := recordBillingCompatFloorExec(ctx, conn, billingCompatContractUnlimitedAgents); err != nil {
+				return fmt.Errorf("unlimited plan: record billing compat floor: %w", err)
+			}
+		}
 		if _, err := conn.ExecContext(ctx, `
-INSERT INTO plan_fee_charges (account_id, tier, event_type, model, price_credits, period_start_ms, period_end_ms, idempotency_key, created_at_utc)
-VALUES (?, 'unlimited', ?, ?, ?, ?, ?, ?, ?)`,
-			accountID, eventType, UnlimitedModel, UnlimitedPriceCredits, startMs, endMs, idempotencyKey,
+INSERT INTO plan_fee_charges (account_id, tier, event_type, model, price_credits, agents, period_start_ms, period_end_ms, idempotency_key, created_at_utc)
+VALUES (?, 'unlimited', ?, ?, ?, ?, ?, ?, ?, ?)`,
+			accountID, eventType, model, price, agents, startMs, endMs, idempotencyKey,
 			nowUTC.Format(time.RFC3339Nano)); err != nil {
 			return fmt.Errorf("unlimited plan: insert fee charge: %w", err)
 		}
 		// Consume any crypto headroom matched to this spend so card-funded fees
 		// cannot inflate seller-eligible crypto headroom.
-		if _, err := debitCryptoHeadroomTx(ctx, conn, accountID, UnlimitedPriceCredits); err != nil {
+		if _, err := debitCryptoHeadroomTx(ctx, conn, accountID, price); err != nil {
 			return err
 		}
 		st, err := unlimitedStatusTx(ctx, conn, cfg, accountID, nowUTC)

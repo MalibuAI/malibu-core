@@ -72,5 +72,5 @@
     "routed_hold in ['none', 'charged'] and period == 'expired' and fee_units == 2 and crypto_paid_units == 2"
   ],
   "related_specs": ["billing-settlement", "seller-ledger"],
-  "latest_change_note": "MalibuAI/malibu-core#40 (PR 2): replaces Wholesale Pass comments with Malibu Plans in plans.go and plansapi/handler.go and shares applyWholesaleRateOverride across fleet and routed lanes; Unlimited Plan fee, entitlement, revocation, and state transitions are unchanged."
+  "latest_change_note": "MalibuAI/malibu-core#40 (PR 2): replaces Wholesale Pass comments with Malibu Plans in plans.go and plansapi/handler.go and shares applyWholesaleRateOverride across fleet and routed lanes; Unlimited Plan fee, entitlement, revocation, and state transitions are unchanged. + MalibuAI/malibu-core#330 (PR 1A-i, SPEC-005 I.9): configurable unlimited_plan.model (stored per period), 1-2 seats (agents in {1,2}, 2 slots/seat, $25/seat, lazy compat 12 on agents>1 or custom model), and optional fair_use_units_per_period=0; modeled states and transitions remain unchanged."
 }

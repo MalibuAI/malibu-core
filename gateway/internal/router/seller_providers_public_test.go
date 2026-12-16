@@ -87,4 +87,28 @@ func TestSellerProvidersPublicListNeedsLiveRouting(t *testing.T) {
 	if len(out) != 2 || out[0]["id"] != "openrouter" || out[0]["verified"] != true || out[1]["id"] != "community_router" || out[1]["verified"] != false {
 		t.Fatalf("want openrouter(verified=true) and community_router(verified=false), got %v", out)
 	}
+
+	// Verify the remaining direct/specialized labs also emit verified=true when they have a matching catalog model.
+	allHints := []sellermarket.CatalogModelHint{
+		{ModelID: "z-ai/glm-5.3"},
+		{ModelID: "moonshotai/kimi-k3"},
+		{ModelID: "deepseek/deepseek-v4"},
+		{ModelID: "mistralai/mistral-large"},
+		{ModelID: "meta-llama/llama-3.1-8b-instruct"},
+	}
+	allOut := publicSellerProviders(sellermarket.BuildCatalogProviders(allHints))
+	gotVerified := map[string]bool{}
+	for _, p := range allOut {
+		id, _ := p["id"].(string)
+		v, ok := p["verified"].(bool)
+		if !ok {
+			t.Fatalf("%s missing boolean verified flag", id)
+		}
+		gotVerified[id] = v
+	}
+	for _, id := range []string{"zai", "zai_coding", "moonshot", "deepseek", "fireworks", "mistral", "meta_llama"} {
+		if !gotVerified[id] {
+			t.Errorf("%s expected listed with verified=true, got %v", id, gotVerified[id])
+		}
+	}
 }

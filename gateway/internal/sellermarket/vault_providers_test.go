@@ -158,6 +158,11 @@ func TestCuratedProvidersAndSSRFGuard(t *testing.T) {
 	if err := ValidateAllowlistedURL(byID["zai_coding"], byID["zai"].BaseURL); !errors.Is(err, ErrInvalidBaseURL) {
 		t.Errorf("expected zai_coding spec to reject zai path with ErrInvalidBaseURL, got %v", err)
 	}
+	if badZai, err := url.Parse("https://api.z.ai/api/other/v4/chat/completions"); err != nil {
+		t.Fatalf("parse bad zai url: %v", err)
+	} else if err := validateAllowlistedEndpointURL(badZai); !errors.Is(err, ErrSSRFBlocked) {
+		t.Errorf("expected transport allowlist to reject unallowlisted path on shared host api.z.ai, got %v", err)
+	}
 
 	// AWS Bedrock Mantle region validation; legacy removed IDs gcp_vertex and
 	// zai_coding_plan remain rejected (Z.ai Coding uses canonical id zai_coding

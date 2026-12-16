@@ -377,6 +377,23 @@ func TestSelectProviderEnforcesResponseFormatAndReasoningEffortCapabilities(t *t
 			t.Fatalf("unserved model must not return 400 capability error, got %+v", err)
 		}
 	}
+
+	// 7. A model served only by a draining/offline provider must return 503
+	// no_provider_available rather than a permanent 400 capability error.
+	draining := pool.Provider{
+		ProviderID: "p-draining", AssignedID: "s-draining", ModelID: "draining-model",
+		RuntimeSource: "llamacpp_loopback", State: pool.StateDraining, AuthState: pool.AuthBearerValidated,
+		MaxContextTokens: 65536, MaxConcurrency: 4, SlotsTotal: 4, SlotsFree: 4,
+	}
+	registry.Register(&draining, nil)
+	drainingRF := chatRequest{
+		Model:            "draining-model",
+		structuredOutput: true,
+		raw:              []byte(`{"model":"draining-model","response_format":{"type":"json_object"},"messages":[{"role":"user","content":"hi"}]}`),
+	}
+	if _, err := s.selectProviderExcluding(context.Background(), "rid-draining", drainingRF, http.Header{}, nil, "2026-10-13", &forwardState{}); err == nil || err.status == http.StatusBadRequest {
+		t.Fatalf("draining-only model must not return 400 capability error, got %+v", err)
+	}
 }
 
 func TestObjectiveDefaultSelectionSpreadsLoadAcrossEqualThroughputNodes(t *testing.T) {

@@ -9122,7 +9122,7 @@ func (s *Server) selectProviderExcluding(ctx context.Context, requestID string, 
 		matchedAfter := 0
 		compatible := make([]pool.Provider, 0, len(providers))
 		for _, p := range providers {
-			isMatch := s.providerMatchesRequest(p, req.Model, class)
+			isMatch := s.providerMatchesRequest(p, req.Model, class) && p.CapacityEligible()
 			if isMatch {
 				matchedBefore++
 			}
@@ -9145,7 +9145,7 @@ func (s *Server) selectProviderExcluding(ctx context.Context, requestID string, 
 		matchedAfter := 0
 		compatible := make([]pool.Provider, 0, len(providers))
 		for _, p := range providers {
-			isMatch := s.providerMatchesRequest(p, req.Model, class)
+			isMatch := s.providerMatchesRequest(p, req.Model, class) && p.CapacityEligible()
 			if isMatch {
 				matchedBefore++
 			}
@@ -9168,7 +9168,7 @@ func (s *Server) selectProviderExcluding(ctx context.Context, requestID string, 
 		matchedAfter := 0
 		compatible := make([]pool.Provider, 0, len(providers))
 		for _, p := range providers {
-			isMatch := s.providerMatchesRequest(p, req.Model, class)
+			isMatch := s.providerMatchesRequest(p, req.Model, class) && p.CapacityEligible()
 			if isMatch {
 				matchedBefore++
 			}

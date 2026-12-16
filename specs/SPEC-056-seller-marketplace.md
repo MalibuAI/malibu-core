@@ -222,9 +222,16 @@ Contract for the public routes. On `main` since v0.2.0; no environment enables t
 
 - **Two auth paths, one scope (extended to Google OAuth in v0.4.19).** Every
   authenticated `/v1/seller/*` route MUST accept either a Console session
-  backed by a verified GitHub or Google OAuth identity (Google OAuth requires
-  `email_verified: true` per Gateway Google OAuth and `auth.google_oauth_enabled: true`
-  for fresh sign-in), or an `ml_seller_` key. Demo, wallet-session,
+  backed by a verified GitHub or Google OAuth identity, or an `ml_seller_` key.
+  Because `gateway/internal/auth/google_oauth.go` stores a `"google"` identity
+  row with `email = ""` when Google reports `email_verified: false`, Google
+  seller auth (`authenticateSeller`) and Google `action=seller_bind` MUST
+  require a stored `"google"` identity with a non-empty deliverable email;
+  Google accounts without a verified email MUST be rejected with
+  `403 seller_console_auth_required`. Setting `auth.google_oauth_enabled: false`
+  blocks new `/auth/google/*` sign-ins and fresh Google `action=seller_bind`
+  re-auth, while existing Console keys for accounts with an already-verified
+  Google identity keep working on `/v1/seller/*`. Demo, wallet-session,
   prepaid-only and budgeted sub-keys MUST be rejected on all authenticated
   `/v1/seller/*` routes. (A SPEC-040 buyer wallet session stays rejected; a
   seller who signs in with a wallet uses the SIWE seller routes below instead.)
@@ -294,10 +301,13 @@ Contract for the public routes. On `main` since v0.2.0; no environment enables t
   of active offers; `today_cap_unlimited` is true when one has no cap.
 - **Payout wallet binding.** A seller signed in with a wallet has the signing
   wallet bound when its `ml_seller_` key is minted, with no further step. A
-  Console seller signed in with GitHub binds separately: the first bind MUST carry a fresh
-  GitHub sign-in (a completed GitHub OAuth flow; GitHub may reuse an active
-  browser session) and a SIWE signature from the wallet being bound. The
-  sign-in is `GET /auth/github/start?action=seller_bind&return_to=...`; its
+  Console seller signed in with GitHub or Google OAuth binds separately: the
+  first bind MUST carry a fresh OAuth sign-in (a completed GitHub or Google
+  OAuth flow; the identity provider may reuse an active browser session, and
+  Google requires a verified non-empty email) and a SIWE signature from the
+  wallet being bound. The sign-in is
+  `GET /auth/github/start?action=seller_bind&return_to=...` or
+  `GET /auth/google/start?action=seller_bind&return_to=...`; its
   callback redirects to `return_to` with the ticket in the URL fragment
   (`#seller_bind=<ticket>`, never sent to a server) and, for a new account,
   the usual `?handoff=`. If no ticket can be issued, an existing account gets
@@ -308,11 +318,11 @@ Contract for the public routes. On `main` since v0.2.0; no environment enables t
   redirect-only codes are `seller_marketplace_unavailable` (retry later)
   and `seller_bind_ticket_failed` (sign in again). The ticket is single-use, belongs to the signed-in account,
   expires after 10 minutes, and a newer sign-in replaces it. A Console sign-in that issues a key
-  (`action=mint`, or a new account) MAY also carry `#seller_bind=<ticket>`
-  next to `?handoff=`, so a new seller signs in with GitHub once. It is best
-  effort: it is added only while the marketplace is active and `return_to`
-  has no fragment of its own, and when the ticket cannot be issued the
-  sign-in completes unchanged, without the fragment. The bind sends
+  (`action=mint`, or a new account) via GitHub or verified Google OAuth MAY
+  also carry `#seller_bind=<ticket>` next to `?handoff=`, so a new seller signs
+  in once. It is best effort: it is added only while the marketplace is active
+  and `return_to` has no fragment of its own, and when the ticket cannot be
+  issued the sign-in completes unchanged, without the fragment. The bind sends
   it in the `X-Malibu-Seller-Bind-Ticket` header; a missing, foreign, expired
   or spent ticket fails with `401 seller_fresh_signin_required` (a store
   failure is `503 seller_auth_unavailable`), and a failed signature check
@@ -325,8 +335,8 @@ Contract for the public routes. On `main` since v0.2.0; no environment enables t
   different one `409 payout_wallet_locked`. The Coordinator ledger enforces the
   lock (bind once), so concurrent first binds cannot both win. A Console seller's offer
   creation without a bound wallet fails with `412 seller_payout_wallet_required`.
-  Every new binding is recorded, and the account's GitHub email (when one is
-  on file and mail is configured) gets a notice naming the wallet.
+  Every new binding is recorded, and the account's deliverable GitHub or Google
+  email on file (when mail is configured) gets a notice naming the wallet.
 - **Seller keys stay scoped.** An `ml_seller_` key on any buyer route fails
   with `403 seller_key_not_for_inference`.
 - **Withdraw pinning.** `/v1/seller/payouts/withdraw` requires `payout_address`

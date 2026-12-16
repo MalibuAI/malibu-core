@@ -1568,6 +1568,10 @@ def cb_policy_tuple_sha256(
     entry_without_digest.pop("tuple_sha256", None)
     if entry_without_digest.get("engine_family") in ("", "apple_mlx"):
         entry_without_digest.pop("engine_family", None)
+    else:
+        for opt_key in ("metallib_sha256", "kernel_identifier"):
+            if entry_without_digest.get(opt_key) == "":
+                entry_without_digest.pop(opt_key, None)
     identity = {
         "schema_version": CB_POLICY_TUPLE_SCHEMA,
         "release_id": release_id,

@@ -345,7 +345,7 @@ func (r RouteSnapshot) validatePoolManifestSource() error {
 	if r.PoolGeneration == 0 || r.PoolGeneration > math.MaxInt64 {
 		return fmt.Errorf("route snapshot pool_manifest source requires pool_generation")
 	}
-	if r.ExpectedCatalogModelHashAlgorithm != modelidentity.GGUFFileV1 && r.ExpectedCatalogModelHashAlgorithm != modelidentity.SnapshotManifestV1 {
+	if !modelidentity.CanonicalAlgorithm(r.ExpectedCatalogModelHashAlgorithm) {
 		return fmt.Errorf("route snapshot pool_manifest source requires an exact artifact algorithm")
 	}
 	if r.PoolModelPromptRatePerMtok < 0 || r.PoolModelPromptCacheHitRatePerMtok < 0 || r.PoolModelCompletionRatePerMtok < 0 ||

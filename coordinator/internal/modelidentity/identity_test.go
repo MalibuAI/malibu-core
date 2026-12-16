@@ -42,3 +42,21 @@ func TestValidSHA256RequiresExactWireShape(t *testing.T) {
 		})
 	}
 }
+
+func TestCanonicalAlgorithmSupportsCatalogV2Formats(t *testing.T) {
+	for _, alg := range []string{
+		SnapshotManifestV1,
+		SafetensorsManifestV1,
+		GGUFFileV1,
+		GGUFSplitManifestV1,
+	} {
+		if !CanonicalAlgorithm(alg) {
+			t.Fatalf("CanonicalAlgorithm(%q) = false, want true", alg)
+		}
+	}
+	for _, bad := range []string{"", "sha256", "gguf", "macprovider.unknown.v1"} {
+		if CanonicalAlgorithm(bad) {
+			t.Fatalf("CanonicalAlgorithm(%q) = true, want false", bad)
+		}
+	}
+}

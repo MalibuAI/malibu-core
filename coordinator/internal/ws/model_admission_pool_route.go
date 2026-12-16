@@ -6,6 +6,7 @@ import (
 
 	"github.com/augstar/macprovider-coordinator/internal/modelidentity"
 	"github.com/augstar/macprovider-coordinator/internal/pool"
+	"github.com/augstar/macprovider-coordinator/internal/poolmanifest"
 )
 
 // SPEC-047-R003(iv) pool route-time member derivation (v0.2.0, #1690 M4).
@@ -24,11 +25,21 @@ func poolRuntimeMemberAlgorithm(runtimeSource string) (string, bool) {
 	switch {
 	case isMLXSnapshotLoopbackRuntimeSource(runtimeSource):
 		return modelidentity.SnapshotManifestV1, true
+	case isSafetensorsLoopbackRuntimeSource(runtimeSource):
+		return modelidentity.SafetensorsManifestV1, true
 	case IsBYOMLoopbackRuntimeSource(runtimeSource):
 		return modelidentity.GGUFFileV1, true
 	default:
 		return "", false
 	}
+}
+
+func allowsPoolRuntimeMemberAlgorithm(runtimeSource, algorithm string) bool {
+	if poolmanifest.RuntimeSourceAllowsFormat(runtimeSource, algorithm) {
+		return true
+	}
+	primary, ok := poolRuntimeMemberAlgorithm(runtimeSource)
+	return ok && primary == algorithm
 }
 
 // PoolRouteSessionBoundMember is the pool-route wrapper over sessionBoundMember:
@@ -45,8 +56,7 @@ func PoolRouteSessionBoundMember(provider pool.Provider, candidate ModelAdmissio
 	if !ok {
 		return ModelAdmissionCatalogMember{}, false
 	}
-	algorithm, ok := poolRuntimeMemberAlgorithm(candidate.RuntimeSource)
-	if !ok || member.HashAlgorithm != algorithm {
+	if !allowsPoolRuntimeMemberAlgorithm(candidate.RuntimeSource, member.HashAlgorithm) {
 		return ModelAdmissionCatalogMember{}, false
 	}
 	if member.Source == modelAdmissionMemberSourceCandidateRow {
@@ -100,8 +110,7 @@ func ModelAdmissionPoolSettlementBindingForRouteSnapshot(event ModelAdmissionEve
 	// member carries all six values with the expected identity equal to it;
 	// only an MLX-snapshot loopback row pair carries none, and then the expected
 	// identity is the event's recorded row pair (SPEC-010-R007(d) exemption).
-	algorithm, ok := poolRuntimeMemberAlgorithm(event.RuntimeSource)
-	if !ok || predicate.ExpectedCatalogModelHashAlgorithm != algorithm {
+	if !allowsPoolRuntimeMemberAlgorithm(event.RuntimeSource, predicate.ExpectedCatalogModelHashAlgorithm) {
 		return ModelAdmissionSettlementBinding{}, false
 	}
 	if predicate.ArtifactDerived() {

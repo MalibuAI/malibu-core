@@ -173,11 +173,10 @@ func validateMLXPrecisionFloors(models map[string]catalogArtifactModel) error {
 		if len(parsed) <= 1 {
 			continue
 		}
-		primary, ok := parsed[model.PrimaryArtifactID]
-		if !ok {
-			return fmt.Errorf("model %q primary_artifact_id %q is not an %s artifact", key, model.PrimaryArtifactID, artifactPrimaryFormat)
+		floorBits := mlxMinMultiVariantFloorBits
+		if primary, ok := parsed[model.PrimaryArtifactID]; ok {
+			floorBits = math.Max(mlxMinMultiVariantFloorBits, primary.effectiveBits)
 		}
-		floorBits := math.Max(mlxMinMultiVariantFloorBits, primary.effectiveBits)
 		for _, artifactID := range sortedKeys(parsed) {
 			pq := parsed[artifactID]
 			if pq.effectiveBits < floorBits {

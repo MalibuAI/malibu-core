@@ -23,10 +23,12 @@ import (
 // rather than reaching a provider. An unconfigured pair is the pre-activation
 // state and answers 404 (§3.7.6 rule 6).
 const (
-	catalogArtifactsSource      = "operator_curated_autotune_artifact_catalog"
-	artifactSnapshotManifestAlg = "macprovider.snapshot-manifest.v1"
-	artifactGGUFFileAlg         = "macprovider.gguf-file.v1"
-	artifactPrimaryFormat       = "mlx_safetensors"
+	catalogArtifactsSource         = "operator_curated_autotune_artifact_catalog"
+	artifactSnapshotManifestAlg    = "macprovider.snapshot-manifest.v1"
+	artifactSafetensorsManifestAlg = "macprovider.safetensors-manifest.v1"
+	artifactGGUFFileAlg            = "macprovider.gguf-file.v1"
+	artifactGGUFSplitManifestAlg   = "macprovider.gguf-split-manifest.v1"
+	artifactPrimaryFormat          = "mlx_safetensors"
 )
 
 // artifactIdentityRow is one row of the §3.7.4 closed artifact-identity matrix:
@@ -61,8 +63,57 @@ var (
 				"openai_compatible_loopback": {},
 			},
 		},
+		// Catalog v2 (#38 P1): multi-shard split GGUF manifests and CUDA
+		// safetensors (FP8/AWQ/BF16) artifacts for vLLM, SGLang, and TensorFold.
+		"gguf_split": {
+			hashAlgorithm:  artifactGGUFSplitManifestAlg,
+			sourceRefKinds: map[string]struct{}{"huggingface_revision": {}},
+			runtimeSources: map[string]struct{}{
+				"ollama_loopback":   {},
+				"llamacpp_loopback": {},
+				"lmstudio_loopback": {},
+			},
+		},
+		"safetensors_fp8": {
+			hashAlgorithm:  artifactSafetensorsManifestAlg,
+			sourceRefKinds: map[string]struct{}{"huggingface_revision": {}},
+			runtimeSources: map[string]struct{}{
+				"vllm_loopback":       {},
+				"sglang_loopback":     {},
+				"tensorfold_loopback": {},
+			},
+		},
+		"safetensors_awq": {
+			hashAlgorithm:  artifactSafetensorsManifestAlg,
+			sourceRefKinds: map[string]struct{}{"huggingface_revision": {}},
+			runtimeSources: map[string]struct{}{
+				"vllm_loopback":       {},
+				"sglang_loopback":     {},
+				"tensorfold_loopback": {},
+			},
+		},
+		"safetensors_bf16": {
+			hashAlgorithm:  artifactSafetensorsManifestAlg,
+			sourceRefKinds: map[string]struct{}{"huggingface_revision": {}},
+			runtimeSources: map[string]struct{}{
+				"vllm_loopback":       {},
+				"sglang_loopback":     {},
+				"tensorfold_loopback": {},
+			},
+		},
 	}
-	artifactRateClasses = map[string]struct{}{
+	artifactKVCacheDTypes = map[string]struct{}{
+		"auto":     {},
+		"fp16":     {},
+		"bf16":     {},
+		"fp8":      {},
+		"fp8_e4m3": {},
+		"fp8_e5m2": {},
+		"q8_0":     {},
+		"q4_0":     {},
+	}
+	computeCapabilityPattern = regexp.MustCompile(`^[1-9][0-9]?\.[0-9]$`)
+	artifactRateClasses      = map[string]struct{}{
 		"class-3b": {}, "class-8b": {}, "class-20b-moe": {}, "class-30b-moe": {},
 		"class-32b": {}, "class-70b": {}, "class-120b-moe": {},
 	}
@@ -171,6 +222,10 @@ type catalogArtifactEntry struct {
 	Hash                  string                    `json:"hash"`
 	SizeBytes             *int64                    `json:"size_bytes"`
 	MinRAMGB              *float64                  `json:"min_ram_gb"`
+	MinMemoryGB           *float64                  `json:"min_memory_gb,omitempty"`
+	MaxContextTokens      *int                      `json:"max_context_tokens,omitempty"`
+	MinComputeCapability  presentString             `json:"min_compute_capability"`
+	KVCacheDType          presentString             `json:"kv_cache_dtype"`
 	AllowedRuntimeSources []string                  `json:"allowed_runtime_sources"`
 	VerificationStatus    string                    `json:"verification_status"`
 	VerifiedAt            requiredNullableString    `json:"verified_at"`
@@ -191,7 +246,10 @@ func (f AutotuneFeeds) catalogArtifactsEnabled() bool {
 // artifactMinRAMGBMax bounds an artifact's min_ram_gb (1 PiB) identically in
 // the generator, the coordinator, and the CLI, so the generator's global int64
 // parsing limit and float decoding here agree on every verdict.
-const artifactMinRAMGBMax = 1_048_576
+const (
+	artifactMinRAMGBMax         = 1_048_576
+	artifactMaxContextTokensMax = 16_777_216
+)
 
 var (
 	artifactFeedTimestampGrammar  = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:Z|[+-]\d{2}:\d{2})$`)
@@ -319,12 +377,8 @@ func validateCatalogArtifactModels(models map[string]catalogArtifactModel) error
 			}
 			seen[id] = key + "/" + artifactID
 		}
-		primary, ok := model.Artifacts[model.PrimaryArtifactID]
-		if !ok {
+		if _, ok := model.Artifacts[model.PrimaryArtifactID]; !ok {
 			return fmt.Errorf("model %q primary_artifact_id %q does not name an artifact of this model", key, model.PrimaryArtifactID)
-		}
-		if primary.RuntimeFormat != artifactPrimaryFormat {
-			return fmt.Errorf("model %q primary_artifact_id must name an %s artifact", key, artifactPrimaryFormat)
 		}
 	}
 	return validateMLXPrecisionFloors(models)
@@ -349,6 +403,22 @@ func validateCatalogArtifactEntry(label string, entry catalogArtifactEntry) erro
 	}
 	if entry.MinRAMGB == nil || math.IsNaN(*entry.MinRAMGB) || math.IsInf(*entry.MinRAMGB, 0) || *entry.MinRAMGB <= 0 || *entry.MinRAMGB > artifactMinRAMGBMax {
 		return fmt.Errorf("%s: min_ram_gb must be a number in (0, %d]", label, artifactMinRAMGBMax)
+	}
+	if entry.MinMemoryGB != nil {
+		if math.IsNaN(*entry.MinMemoryGB) || math.IsInf(*entry.MinMemoryGB, 0) || *entry.MinMemoryGB <= 0 || *entry.MinMemoryGB > artifactMinRAMGBMax {
+			return fmt.Errorf("%s: min_memory_gb must be a number in (0, %d]", label, artifactMinRAMGBMax)
+		}
+	}
+	if entry.MaxContextTokens != nil && (*entry.MaxContextTokens <= 0 || *entry.MaxContextTokens > artifactMaxContextTokensMax) {
+		return fmt.Errorf("%s: max_context_tokens must be an integer in (0, %d]", label, artifactMaxContextTokensMax)
+	}
+	if entry.MinComputeCapability.present && !computeCapabilityPattern.MatchString(entry.MinComputeCapability.value) {
+		return fmt.Errorf("%s: min_compute_capability %q must match ^[1-9][0-9]?\\.[0-9]$", label, entry.MinComputeCapability.value)
+	}
+	if entry.KVCacheDType.present {
+		if _, ok := artifactKVCacheDTypes[entry.KVCacheDType.value]; !ok {
+			return fmt.Errorf("%s: kv_cache_dtype %q is unsupported", label, entry.KVCacheDType.value)
+		}
 	}
 	if len(entry.AllowedRuntimeSources) == 0 {
 		return fmt.Errorf("%s: allowed_runtime_sources must be a non-empty array", label)

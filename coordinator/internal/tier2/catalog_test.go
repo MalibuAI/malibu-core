@@ -403,3 +403,52 @@ func writeTempCatalog(t *testing.T, raw []byte) string {
 	}
 	return f.Name()
 }
+
+func TestVerifyProviderIdentity_MultiVariantCatalogV2(t *testing.T) {
+	t.Parallel()
+	const (
+		mlxHash  = "1111111111111111111111111111111111111111111111111111111111111111"
+		ggufHash = "2222222222222222222222222222222222222222222222222222222222222222"
+		fp8Hash  = "3333333333333333333333333333333333333333333333333333333333333333"
+		splitH   = "4444444444444444444444444444444444444444444444444444444444444444"
+	)
+	minRAM := 16
+	raw, pubB64 := signedCatalogFixtureWithModels(t, time.Now().UTC().Add(time.Hour), []ModelEntry{{
+		ArtifactKind: "mlx_weight_file",
+		HashScope:    modelidentity.SnapshotManifestV1,
+		ModelID:      "org/multi-model",
+		MinRAMGB:     &minRAM,
+		SHA256:       mlxHash,
+		Source:       "operator-curated",
+		Variants: []ArtifactVariant{
+			{Algorithm: modelidentity.GGUFFileV1, ArtifactKind: "gguf_file", SHA256: ggufHash, MinRAMGB: &minRAM},
+			{Algorithm: modelidentity.SafetensorsManifestV1, ArtifactKind: "safetensors_manifest", SHA256: fp8Hash, MinRAMGB: &minRAM},
+			{Algorithm: modelidentity.GGUFSplitManifestV1, ArtifactKind: "gguf_split_manifest", SHA256: splitH, MinRAMGB: &minRAM},
+		},
+	}})
+	cat := NewCatalog()
+	if err := cat.Configure(config.Tier2Config{
+		CatalogPath:      writeTempCatalog(t, raw),
+		CatalogPublicKey: pubB64,
+	}, zerolog.Nop()); err != nil {
+		t.Fatalf("Configure: %v", err)
+	}
+	for _, tc := range []struct {
+		name string
+		alg  string
+		hash string
+		want pool.HashStatus
+	}{
+		{"primary mlx", modelidentity.SnapshotManifestV1, mlxHash, pool.HashStatusVerified},
+		{"gguf variant", modelidentity.GGUFFileV1, ggufHash, pool.HashStatusVerified},
+		{"safetensors variant", modelidentity.SafetensorsManifestV1, fp8Hash, pool.HashStatusVerified},
+		{"gguf_split variant", modelidentity.GGUFSplitManifestV1, splitH, pool.HashStatusVerified},
+		{"wrong algorithm for gguf hash", modelidentity.SnapshotManifestV1, ggufHash, pool.HashStatusMismatch},
+		{"wrong hash for safetensors", modelidentity.SafetensorsManifestV1, mlxHash, pool.HashStatusMismatch},
+		{"unknown algorithm", "sha256", fp8Hash, pool.HashStatusInvalid},
+	} {
+		if got := cat.VerifyProviderIdentity("org/multi-model", tc.hash, tc.alg, false); got != tc.want {
+			t.Fatalf("%s: VerifyProviderIdentity = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}

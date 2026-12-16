@@ -1,9 +1,12 @@
 package billing
 
 import (
+	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/augstar/macprovider-coordinator/internal/config"
+	"github.com/augstar/macprovider-coordinator/internal/requestlog"
 )
 
 func TestRateForWithRouted(t *testing.T) {
@@ -64,5 +67,51 @@ func TestEffectiveRewardsConfigDoesNotMutateInputs(t *testing.T) {
 	}
 	if eff.RateCard["grok-4.7"].PromptCreditsPerMtok != 120000 {
 		t.Fatalf("routed entry missing: %+v", eff.RateCard["grok-4.7"])
+	}
+}
+
+func TestRoutedRateCardSnapshotSettlementRoundtrip(t *testing.T) {
+	reqStore, err := requestlog.OpenStore(filepath.Join(t.TempDir(), "billing.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = reqStore.Close() }()
+	store, err := NewStore(reqStore.DB())
+	if err != nil {
+		t.Fatal(err)
+	}
+	rewards := RewardsConfig{
+		GlobalMultiplier: 1.0,
+		ProviderShare:    0.9,
+		RateCard: map[string]RateCardEntry{
+			"default": {PromptCreditsPerMtok: 100, CompletionCreditsPerMtok: 200},
+		},
+	}
+	routedEntry := RateCardEntry{
+		PromptCreditsPerMtok:     120000,
+		CompletionCreditsPerMtok: 600000,
+	}
+	routedEntry.SetPromptCacheHitCreditsPerMtok(30000)
+	routed := config.RoutedRateCard{"grok-4.7": routedEntry}
+
+	eff := EffectiveRewardsConfig(rewards, routed)
+	snapID, err := store.InsertConfigSnapshot(t.Context(), eff, time.Unix(1700000000, 0).UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapRewards, mul, share, err := snapshotByIDQueryer(t.Context(), store.db, snapID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolved := RateFor(snapRewards.RateCard, "grok-4.7")
+	if resolved.PromptCreditsPerMtok != 120000 || resolved.EffectivePromptCacheHitCreditsPerMtok() != 30000 || resolved.CompletionCreditsPerMtok != 600000 {
+		t.Fatalf("snapshot resolved = %+v, want routed rates", resolved)
+	}
+	p, c := int64(1_000_000), int64(500_000)
+	cached := int64(500_000)
+	billed := ComputeCreditsWithCache(&p, &cached, &c, nil, UsageProviderReported, FaultNone, resolved, mul, share)
+	// 500k uncached * 120k + 500k cached * 30k + 500k comp * 600k = 60k + 15k + 300k = 375k
+	if billed.GrossCredits != 375000 {
+		t.Fatalf("billed gross = %d, want 375000", billed.GrossCredits)
 	}
 }

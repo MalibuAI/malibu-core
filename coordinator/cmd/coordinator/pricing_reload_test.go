@@ -464,7 +464,6 @@ func TestLoadSingleYAMLDocumentRejectsMultiDocument(t *testing.T) {
 func TestSIGHUPReloadsRoutedRateCardWithoutTouchingSignedFeed(t *testing.T) {
 	rewards := pricingRewards(500, 1000)
 	h := newPricingReloadHarness(t, rewards)
-	before := h.state(t)
 
 	// 1. SIGHUP adds a routed-only model without changing signed rate-card.json.
 	cfg := h.startup
@@ -477,6 +476,16 @@ func TestSIGHUPReloadsRoutedRateCardWithoutTouchingSignedFeed(t *testing.T) {
 
 	if got := h.store.RoutedRateCard()["grok-4.7"].PromptCreditsPerMtok; got != 120000 {
 		t.Fatalf("store routed rate = %d, want 120000 (logs=%s)", got, logs.String())
+	}
+	var storedJSON string
+	if err := h.db.QueryRow(`SELECT rate_card_json FROM ledger_config_snapshots ORDER BY id DESC LIMIT 1`).Scan(&storedJSON); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(storedJSON, `"grok-4.7"`) {
+		t.Fatalf("ledger_config_snapshots missing routed row: %s", storedJSON)
+	}
+	if gotDigest := h.buyer.AppliedEconomics().RateTableSHA256; gotDigest != sha256Hex([]byte(storedJSON)) {
+		t.Fatalf("AppliedEconomics RateTableSHA256=%s, want %s", gotDigest, sha256Hex([]byte(storedJSON)))
 	}
 	var card struct {
 		Rows map[string]struct {
@@ -502,5 +511,4 @@ func TestSIGHUPReloadsRoutedRateCardWithoutTouchingSignedFeed(t *testing.T) {
 		t.Fatalf("expected collision rejection log, got: %s", logs.String())
 	}
 	h.assertUnchanged(t, beforeCollision, h.snapshotRows(t, "ledger_config_snapshots"), "native collision reload")
-	_ = before
 }

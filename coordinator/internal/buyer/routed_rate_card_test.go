@@ -45,7 +45,7 @@ func TestValidateRoutedRateCardAgainstFeeds(t *testing.T) {
 
 	// Valid routed-only models succeed.
 	good := config.RoutedRateCard{
-		"grok-4.7":                runtimeParityEntry(120000, 30000, 600000),
+		"grok-4.7":                 runtimeParityEntry(120000, 30000, 600000),
 		"deepseek-v4.1-flash-1214": runtimeParityEntry(50000, 10000, 200000),
 	}
 	if err := ValidateRoutedRateCardAgainstFeeds(feeds, good); err != nil {

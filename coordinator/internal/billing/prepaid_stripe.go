@@ -722,7 +722,10 @@ UPDATE prepaid_stripe_disputes SET status = ?, updated_at_utc = ? WHERE dispute_
 			outcome, stamp, disputeID); err != nil {
 			return fmt.Errorf("prepaid stripe: update dispute status: %w", err)
 		}
-		if outcome == "lost" && shortfall > 0 && s.unlimitedPlanConfig().RevocationEnabled {
+		// Only a chargeback Stripe actually lost moves money; an inquiry closed
+		// as warning_closed (mapped to lost above for the legacy freeze) never
+		// pulled funds, so nothing is collected for it.
+		if status == "lost" && shortfall > 0 && s.unlimitedPlanConfig().RevocationEnabled {
 			if err := collectLostDisputeShortfallTx(ctx, conn, accountID, disputeID, shortfall, stamp, now); err != nil {
 				return err
 			}
@@ -1134,7 +1137,8 @@ SELECT account_id
 
 // collectLostDisputeShortfallTx runs when a dispute is lost with a shortfall
 // and the account has a live Unlimited Plan. The part of the shortfall still
-// owed (clawback_owed_credits may have been paid down by deposits since) is
+// owed (clawback_owed_credits, less other open disputes' shortfall, since
+// deposits may have paid the pooled debt down) is
 // collected first from unspent paid balance and, if that is not enough, from
 // the unused value of the plan's fees, which ends the plan; days already
 // served stay paid for. What is collected is deducted from paid_credits, moved
@@ -1158,7 +1162,16 @@ SELECT COALESCE((SELECT clawback_owed_credits FROM prepaid_stripe_customers WHER
 		accountID).Scan(&owed); err != nil {
 		return fmt.Errorf("prepaid stripe: lost dispute owed lookup: %w", err)
 	}
-	need := min(shortfall, owed)
+	// clawback_owed is pooled per account: leave the shortfall of the
+	// account's other open disputes in it, so a deposit that paid the pool down
+	// is not counted against this dispute and later forgiven on another's win.
+	var otherOpen int64
+	if err := conn.QueryRowContext(ctx, `
+SELECT COALESCE(SUM(shortfall_credits), 0) FROM prepaid_stripe_disputes
+ WHERE account_id = ? AND status = 'open' AND dispute_id <> ?`, accountID, disputeID).Scan(&otherOpen); err != nil {
+		return fmt.Errorf("prepaid stripe: lost dispute other open lookup: %w", err)
+	}
+	need := min(shortfall, max(owed-otherOpen, 0))
 	if need <= 0 {
 		return nil
 	}

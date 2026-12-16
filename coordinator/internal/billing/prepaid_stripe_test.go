@@ -1009,3 +1009,60 @@ func TestUnlimitedRestoreRefusedWhileStripeBlocked(t *testing.T) {
 		t.Fatalf("revoke without restore: %+v %v", res, err)
 	}
 }
+
+func TestStripeWarningClosedInquiryCollectsNothing(t *testing.T) {
+	store := newTestStripeBillingStore(t)
+	enableUnlimitedSalesForTest(t, store)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	subscribeUnlimitedByCardForTest(t, store, "acct_wc", "pi_wc", UnlimitedPriceCredits, now)
+	if _, err := store.ApplyStripeDisputeCreated(ctx, "evt_wc", "dp_wc", "pi_wc", UnlimitedPriceCredits, now.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ApplyStripeDisputeClosed(ctx, "evt_wc_c", "dp_wc", "warning_closed", now.Add(2*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if n, _, _, _ := unlimitedRevocationsForTest(t, store, "acct_wc"); n != 0 {
+		t.Fatalf("warning_closed must not revoke: %d", n)
+	}
+	bal, err := store.PrepaidBalanceFor(ctx, "acct_wc")
+	if err != nil || bal.PaidCredits != UnlimitedPriceCredits {
+		t.Fatalf("warning_closed must not collect: %+v %v", bal, err)
+	}
+}
+
+func TestStripeLostDisputeLeavesOtherOpenDisputeDebt(t *testing.T) {
+	store := newTestStripeBillingStore(t)
+	enableUnlimitedSalesForTest(t, store)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	half := UnlimitedPriceCredits / 2
+	subscribeUnlimitedByCardForTest(t, store, "acct_2d", "pi_2d", UnlimitedPriceCredits, now)
+	if _, err := store.ApplyStripeDisputeCreated(ctx, "evt_2a", "dp_2a", "pi_2d", half, now.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ApplyStripeDisputeCreated(ctx, "evt_2b", "dp_2b", "pi_2d", half, now.Add(2*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	// A checkout started before the disputes pays the pooled debt down to half.
+	if _, err := store.CreditStripeDeposit(ctx, StripeDepositInput{
+		EventID: "evt_2d_top", EventType: "checkout.session.completed", PaymentIntentID: "pi_2d_top",
+		AccountID: "acct_2d", StripeCustomerID: "cus_acct_2d", CheckoutSessionID: "cs_2d_top", AmountCredits: half,
+	}, now.Add(3*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ApplyStripeDisputeClosed(ctx, "evt_2a_c", "dp_2a", "lost", now.Add(4*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	// What remains owed is B's; A's share was paid by the deposit.
+	if n, _, _, _ := unlimitedRevocationsForTest(t, store, "acct_2d"); n != 0 {
+		t.Fatalf("A's paid-down share must not be collected again: %d", n)
+	}
+	if _, err := store.ApplyStripeDisputeClosed(ctx, "evt_2b_c", "dp_2b", "won", now.Add(5*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	bal, err := store.PrepaidBalanceFor(ctx, "acct_2d")
+	if err != nil || bal.StripeClawbackOwed != 0 || bal.SpentCredits+bal.HeldCredits > bal.PaidCredits {
+		t.Fatalf("after both close: %+v %v", bal, err)
+	}
+}

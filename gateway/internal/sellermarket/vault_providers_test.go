@@ -145,11 +145,11 @@ func TestCuratedProvidersAndSSRFGuard(t *testing.T) {
 			}
 		}
 	}
-	if byID["anthropic"].Verified {
-		t.Error("non-routable anthropic must have Verified=false")
+	if byID["anthropic"].Verified || byID["anthropic"].LiveRoutingSupported {
+		t.Error("non-routable anthropic must have LiveRoutingSupported=false, Verified=false")
 	}
-	if !byID["typesafe"].LiveRoutingSupported || byID["typesafe"].Verified {
-		t.Errorf("typesafe expected LiveRoutingSupported=true, Verified=false; got live=%v verified=%v", byID["typesafe"].LiveRoutingSupported, byID["typesafe"].Verified)
+	if byID["typesafe"].LiveRoutingSupported || byID["typesafe"].Verified {
+		t.Errorf("typesafe expected LiveRoutingSupported=false, Verified=false until chat route confirmed; got live=%v verified=%v", byID["typesafe"].LiveRoutingSupported, byID["typesafe"].Verified)
 	}
 
 	// AWS Bedrock Mantle region validation; legacy removed IDs gcp_vertex and

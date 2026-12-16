@@ -28,9 +28,6 @@ func TestSellerProvidersPublicListHidesDeadEnds(t *testing.T) {
 		if !ok {
 			t.Errorf("%s missing boolean verified flag: %v", id, p["verified"])
 		}
-		if id == "typesafe" && verified {
-			t.Errorf("%s expected verified=false in public list", id)
-		}
 		if id == "openai" && !verified {
 			t.Errorf("%s expected verified=true in public list", id)
 		}
@@ -50,6 +47,9 @@ func TestSellerProvidersPublicListHidesDeadEnds(t *testing.T) {
 	if listed["anthropic"] {
 		t.Error("direct Anthropic is not open for live routing and must not be listed")
 	}
+	if listed["typesafe"] {
+		t.Error("TypeSafe is not open for live routing and must not be listed")
+	}
 	// Moonshot, Z.ai, Z.ai Coding, DeepSeek, Fireworks, Mistral and Meta have no model from these hints.
 	for _, id := range []string{"moonshot", "zai", "zai_coding", "deepseek", "fireworks", "mistral", "meta_llama"} {
 		if listed[id] {
@@ -58,7 +58,7 @@ func TestSellerProvidersPublicListHidesDeadEnds(t *testing.T) {
 	}
 	for _, id := range []string{
 		"openai", "google_ai_studio", "openrouter", "aws_bedrock_mantle", "venice", "together",
-		"groq", "alibaba_dashscope_cn", "akashml", "concentrate", "bankr", "typesafe",
+		"groq", "alibaba_dashscope_cn", "akashml", "concentrate", "bankr",
 		"uncensored_ai", "mordiem", "engy", "capminal",
 	} {
 		if !listed[id] {
@@ -76,11 +76,12 @@ func TestSellerProvidersPublicListHidesDeadEnds(t *testing.T) {
 func TestSellerProvidersPublicListNeedsLiveRouting(t *testing.T) {
 	models := []sellermarket.ProviderModel{{ModelID: "anthropic/claude-opus-5.5", DisplayName: "Claude Opus 5.5"}}
 	specs := []sellermarket.ProviderSpec{
-		{ID: "anthropic", LiveRoutingSupported: false, SupportedModels: models},
-		{ID: "openrouter", LiveRoutingSupported: true, SupportedModels: models},
+		{ID: "anthropic", LiveRoutingSupported: false, Verified: false, SupportedModels: models},
+		{ID: "openrouter", LiveRoutingSupported: true, Verified: true, SupportedModels: models},
+		{ID: "community_router", LiveRoutingSupported: true, Verified: false, SupportedModels: models},
 	}
 	out := publicSellerProviders(specs)
-	if len(out) != 1 || out[0]["id"] != "openrouter" {
-		t.Fatalf("want only openrouter listed, got %v", out)
+	if len(out) != 2 || out[0]["id"] != "openrouter" || out[0]["verified"] != true || out[1]["id"] != "community_router" || out[1]["verified"] != false {
+		t.Fatalf("want openrouter(verified=true) and community_router(verified=false), got %v", out)
 	}
 }

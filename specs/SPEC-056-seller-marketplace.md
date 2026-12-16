@@ -108,22 +108,27 @@ change to buyer pricing.
   carries `id`, `name`, `category` (`direct_lab` or `cloud_aggregator`),
   `base_url`, `route_kind` (`openai` or `anthropic`), `live_routing_supported`
   and `verified` (boolean exposed on `GET /v1/seller/providers` since v0.4.13).
-  `verified: true` MUST be set only when `live_routing_supported: true` and an
-  operator has directly checked the provider's static HTTPS host, TLS
-  certificate, and non-redirecting `/chat/completions` endpoint (confirming
-  it responds as a live API route rather than a missing-route 404). It serves
-  as a curation tier indicator (Tier 1 labs, clouds, and primary gateways),
-  not an endorsement of third-party terms or uptime; non-routable entries such
-  as direct `anthropic` MUST keep `verified: false`.
+  `verified: true` is a curation-tier flag indicating a Tier 1 live-routable
+  provider (major lab, cloud inference service, or primary OpenAI-compatible
+  gateway whose static HTTPS host and TLS endpoint are curated by Malibu);
+  Tier 2 / secondary endpoints carry `verified: false`, and non-routable
+  entries (`live_routing_supported: false`, such as direct `anthropic` or
+  `typesafe`) MUST keep `verified: false`. `verified` is a curation tier
+  indicator, not an endorsement of third-party terms or uptime.
 - v0.1.0 allowlist: `openai`, `google_ai_studio`, `moonshot`, `zai`,
   `aws_bedrock_mantle` (region-pinned host `bedrock-mantle.<region>.api.aws`),
   `venice`, `openrouter`, `together`, `fireworks`, `deepseek`, and `anthropic`.
-- v0.4.13 Tier 1 verified additions (all OpenAI-compatible, static HTTPS host
-  allowlist): `zai_coding` (replaces the legacy `zai_coding_plan` ID, which
-  remains rejected; resale terms compliance is enforced per offer via
-  `ack_provider_terms` and `ack_persists_state`), `groq`, `mistral`,
-  `alibaba_dashscope_cn`, `meta_llama`, `akashml`, `concentrate`, `bankr`,
-  `typesafe`, `uncensored_ai`, `mordiem`, `engy`, and `capminal`. Per R004,
+- v0.4.13 Tier 1 additions (static HTTPS host allowlist): `zai_coding`,
+  `groq`, `mistral`, `alibaba_dashscope_cn`, `meta_llama`, `akashml`,
+  `concentrate`, `bankr`, `typesafe` (`live_routing_supported: false` until
+  `/v1/chat/completions` is confirmed), `uncensored_ai`, `mordiem`, `engy`,
+  and `capminal`. The legacy `zai_coding_plan` ID was removed in v0.1.0
+  before per-offer resale terms acknowledgements existed and remains rejected;
+  since v0.4.11, every offer creation enforces `ack_provider_terms` and
+  `ack_persists_state` server-side so the seller attests their specific plan
+  permits resale, enabling `zai_coding` (`https://api.z.ai/api/coding/paas/v4`)
+  under the same seller-attested terms model as all other allowlisted
+  providers. Per R004,
   seller offers only ever serve non-TEE, non-ZDR routed-tier buyer traffic
   (matching existing international endpoints such as `api.deepseek.com`,
   `api.moonshot.ai`, and `api.z.ai`); TEE and ZDR-required buyers are never

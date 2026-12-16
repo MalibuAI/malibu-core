@@ -56,10 +56,10 @@ type ProviderSpec struct {
 	BaseURL              string `json:"base_url"`
 	RouteKind            string `json:"route_kind"`
 	LiveRoutingSupported bool   `json:"live_routing_supported"`
-	// Verified marks a curated, live-routable Tier 1 provider whose static HTTPS
-	// host, TLS certificate, and non-redirecting /chat/completions endpoint have
-	// been directly checked by Malibu (SPEC-056 R002). It is a curation tier
-	// indicator, not an endorsement of third-party terms or uptime.
+	// Verified marks a curated Tier 1 live-routable provider (major lab, cloud,
+	// or primary OpenAI-compatible gateway whose static HTTPS base URL is
+	// maintained in the Malibu allowlist; SPEC-056 R002). Tier 2 and
+	// non-routable entries stay false.
 	Verified        bool            `json:"verified"`
 	KeyPrefixHint   string          `json:"key_prefix_hint,omitempty"`
 	RequiresRegion  bool            `json:"requires_region,omitempty"`
@@ -288,8 +288,8 @@ func CuratedProviders() []ProviderSpec {
 			Category:             ProviderCategoryCloudAggregator,
 			BaseURL:              "https://api.typesafe.ai/v1",
 			RouteKind:            RouteKindOpenAI,
-			LiveRoutingSupported: true,
-			Verified:             false, // /v1/models returns 401 with bearer auth; /v1/chat/completions returned 404 during unauthenticated probe.
+			LiveRoutingSupported: false, // /v1/models responds 401 with bearer auth, but /v1/chat/completions returned 404; hidden from public list until chat route is confirmed.
+			Verified:             false,
 		},
 		{
 			ID:                   "uncensored_ai",

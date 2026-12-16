@@ -54,18 +54,31 @@ func TestSortCandidates_Accurate_ParamsDescThenTpsThenSlots(t *testing.T) {
 	}
 }
 
-func TestSortCandidates_Default_SlotsAscThenTpsDesc(t *testing.T) {
+func TestSortCandidates_Default_ThroughputDescThenSlotsDesc(t *testing.T) {
 	cands := []pool.Provider{
-		makeProvider("a", 100, 0, 5, pool.TierPinned),
-		makeProvider("b", 200, 0, 5, pool.TierPinned), // ties a on slots; higher tps wins
-		makeProvider("c", 100, 0, 1, pool.TierPinned), // lowest slots wins overall
+		makeProvider("sat", 500, 0, 0, pool.TierPinned), // saturated high-tps node must rank below nodes with free slots
+		makeProvider("a", 100, 0, 1, pool.TierPinned),   // 1-slot node must not outrank higher-throughput/headroom nodes
+		makeProvider("b", 200, 0, 5, pool.TierPinned),   // top tps, lower headroom
+		makeProvider("c", 200, 0, 64, pool.TierPinned),  // top tps + highest headroom wins tiebreak
+		makeProvider("d", 100, 0, 16, pool.TierPinned),  // lower tps, higher headroom than a
 	}
 	routing.SortCandidates(cands, routing.ObjectiveDefault, routing.DefaultWeights())
-	if cands[0].ProviderID != "c" {
-		t.Fatalf("expected c (lowest slots) first, got %s", cands[0].ProviderID)
+	want := []string{"c", "b", "d", "a", "sat"}
+	for i, id := range want {
+		if cands[i].ProviderID != id {
+			t.Fatalf("index %d: got %s, want %s (full order: %v)", i, cands[i].ProviderID, id, []string{cands[0].ProviderID, cands[1].ProviderID, cands[2].ProviderID, cands[3].ProviderID, cands[4].ProviderID})
+		}
 	}
-	if cands[1].ProviderID != "b" {
-		t.Fatalf("expected b (tied slots, higher tps) second, got %s", cands[1].ProviderID)
+
+	// Load-distribution check: as equal-throughput nodes take requests, the
+	// higher-headroom node moves ahead so load spreads across healthy GPUs.
+	spread := []pool.Provider{
+		makeProvider("gpu-1", 200, 0, 63, pool.TierPinned),
+		makeProvider("gpu-2", 200, 0, 64, pool.TierPinned),
+	}
+	routing.SortCandidates(spread, routing.ObjectiveDefault, routing.DefaultWeights())
+	if spread[0].ProviderID != "gpu-2" {
+		t.Fatalf("expected higher-headroom gpu-2 (64 free) ahead of gpu-1 (63 free), got %s", spread[0].ProviderID)
 	}
 }
 

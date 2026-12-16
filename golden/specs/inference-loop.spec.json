@@ -218,5 +218,5 @@
   "terminal_states": [
     "stream_state == 'done' and settlement_state in ['settled', 'refunded'] and not slot_held"
   ],
-  "latest_change_note": "SPEC-006 v0.9.133 (#268): gateway routed admit retries over-budget 402/429 refusals once with clamp_output_tokens=true and a fresh hold_id, enforcing clamped max_completion_tokens / Responses max_output_tokens (reset on models[] fallback) / EHBP X-Malibu-Max-Tokens and canceling ambiguous retries by hold_id; single-terminal settlement and slot-release invariants remain unchanged."
+  "latest_change_note": "MalibuAI/malibu-core#37 P0: throughput/headroom-aware ObjectiveDefault, prompt+max_tokens context reservation, /v1/models capability intersection, strict tools/response_format/reasoning_effort candidate filtering, and capability/privacy-gated spillover; single-terminal settlement and slot-release invariants remain unchanged."
 }

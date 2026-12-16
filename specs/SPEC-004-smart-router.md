@@ -478,18 +478,19 @@ Objective semantics:
   MUST log the component values and final score. The weights are normative in
   v0.2 and may be made operator-tunable only in a future minor revision.
 
-Measured reorder (v0.3.7). After this sort, SPEC-002-R005 reorders only the
-decode-fresh candidates among the positions they already hold, within blocks
-of equal non-throughput keys (default mode: `slots_free`; `accurate`:
-`model_params_b`; `fast` and `balanced`: the whole list): by routed
-throughput times the tier weight, and for `balanced` by the score above with
-`norm(throughput_tps_estimate)` replaced by the routed throughput normalized
-over the decode-fresh candidates only (the other three terms are normalized
-over all candidates as above). Unmeasured candidates keep their positions; a
-fresh and an unmeasured candidate are compared on their estimates. With zero
-or one decode-fresh candidate the order is exactly the sort above. The
-FR-SR-16 cohorts compare routed values (for `balanced`, the measured scores)
-only when both candidates are decode-fresh.
+Measured reorder (v0.3.7, amended #37 P0). After this sort, SPEC-002-R005
+reorders only the decode-fresh candidates among the positions they already
+hold, within blocks of equal non-throughput keys (`accurate`: `model_params_b`;
+`default`, `fast` and `balanced`: the whole list): by routed throughput times
+the tier weight (with `default` tie-breaking on descending `slots_free` so
+high-headroom nodes outrank 1-slot nodes), and for `balanced` by the score
+above with `norm(throughput_tps_estimate)` replaced by the routed throughput
+normalized over the decode-fresh candidates only (the other three terms are
+normalized over all candidates as above). Unmeasured candidates keep their
+positions; a fresh and an unmeasured candidate are compared on their estimates.
+With zero or one decode-fresh candidate the order is exactly the sort above.
+The FR-SR-16 cohorts compare routed values (for `balanced`, the measured
+scores) only when both candidates are decode-fresh.
 
 **FR-SR-9. Model-class no-provider behavior.**
 If a class exists but no eligible provider remains after SPEC-002 filters,
@@ -618,9 +619,10 @@ that cohort instead of falling through to `connected_at`.
 
 The epsilon cohort is defined per objective:
 
-- default utilization mode: candidates with `slots_free` equal to the best
-  candidate and effective throughput within `routing.tiebreak_epsilon` of the
-  best effective throughput;
+- `default` (headroom-aware throughput mode, amended #37 P0): primary metric is
+  effective throughput descending with `slots_free` descending tiebreak;
+  candidates whose effective throughput is within `routing.tiebreak_epsilon` of
+  the best effective throughput enter the cohort;
 - `fast`: candidates whose effective throughput is within epsilon of the best;
 - `accurate`: candidates whose `model_params_b` is within epsilon of the best;
 - `balanced`: candidates whose balanced score is within epsilon of the best.

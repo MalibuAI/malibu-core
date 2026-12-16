@@ -12,9 +12,8 @@ import (
 type Objective string
 
 const (
-	// ObjectiveDefault is SPEC-002's pre-SPEC-004 utilization mode:
-	// concentrate load on fewest slots_free, break throughput ties
-	// via effective throughput.
+	// ObjectiveDefault is the throughput/headroom-aware default ranking:
+	// prefer higher effective throughput, tie-breaking on higher slots_free.
 	ObjectiveDefault Objective = "default"
 	// ObjectiveFast selects the highest effective throughput per
 	// SPEC-004 FR-SR-8 'fast' (throughput_tps_estimate * tier_weight).
@@ -68,8 +67,7 @@ func WithinRelativeEpsilon(top, candidate, epsilon float64) bool {
 // cohort per SPEC-004 FR-SR-16. The objective selects which metric
 // drives the cohort:
 //
-//   - ObjectiveDefault (utilization): slots_free MUST equal top's
-//     AND effective throughput is within epsilon.
+//   - ObjectiveDefault: effective throughput is within epsilon.
 //   - ObjectiveFast: effective throughput is within epsilon.
 //   - ObjectiveAccurate: model_params_b is within epsilon.
 //   - ObjectiveBalanced: caller supplies pre-computed balanced
@@ -109,13 +107,9 @@ func InEpsilonCohort(
 		tt, tc := pairThroughput(top, candidate, weights)
 		return WithinRelativeEpsilon(tt, tc, epsilon)
 	default:
-		// ObjectiveDefault (utilization mode): slots_free MUST equal
-		// top's, AND effective throughput within epsilon. Per
-		// SPEC-004 FR-SR-16 first bullet under "epsilon cohort
-		// per objective".
-		if top.SlotsFree != candidate.SlotsFree {
-			return false
-		}
+		// ObjectiveDefault: primary metric is effective throughput
+		// (tie-broken by higher slots_free), so cohort membership compares
+		// effective throughput within epsilon.
 		tt, tc := pairThroughput(top, candidate, weights)
 		return WithinRelativeEpsilon(tt, tc, epsilon)
 	}

@@ -14,7 +14,10 @@ import (
 //	"fast"      → effective_throughput desc, slots_free asc tiebreak
 //	"accurate"  → model_params_b desc, then eff_tps desc, then slots_free asc
 //	"balanced"  → BalancedScores desc, slots_free asc tiebreak
-//	default     → slots_free asc, eff_tps desc tiebreak
+//	default     → non-saturated (slots_free > 0) first, effective_throughput desc,
+//	              slots_free desc tiebreak (headroom-aware; herding is bounded by
+//	              SlotsFree>0 gating, epsilon-cohort tiebreak randomization, and
+//	              sticky-until-saturated P2C spillover)
 //
 // Stable sort everywhere so providers that compare equal under the
 // objective retain their input ordering — this matters because the
@@ -93,10 +96,17 @@ func SortCandidatesWithScores(candidates []pool.Provider, objective Objective, w
 		return scores
 	default:
 		sort.SliceStable(candidates, func(i, j int) bool {
-			if candidates[i].SlotsFree == candidates[j].SlotsFree {
-				return EffectiveThroughput(candidates[i], weights) > EffectiveThroughput(candidates[j], weights)
+			hasFreeI := candidates[i].SlotsFree > 0
+			hasFreeJ := candidates[j].SlotsFree > 0
+			if hasFreeI != hasFreeJ {
+				return hasFreeI
 			}
-			return candidates[i].SlotsFree < candidates[j].SlotsFree
+			ti := EffectiveThroughput(candidates[i], weights)
+			tj := EffectiveThroughput(candidates[j], weights)
+			if ti == tj {
+				return candidates[i].SlotsFree > candidates[j].SlotsFree
+			}
+			return ti > tj
 		})
 		return nil
 	}

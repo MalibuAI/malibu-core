@@ -2308,6 +2308,152 @@ func (s *Server) isRoutedSpilloverEligible(
 	return s.isRoutedSpilloverEligibleWithPolicy(r, authn, subject, requestedPrivacy, poolID, engineClass, chat, promptEstimate, rawBody, s.policy())
 }
 
+const spilloverOptInHeader = "X-Malibu-Spillover"
+
+func spilloverHeaderAllows(r *http.Request) bool {
+	if r == nil {
+		return true
+	}
+	values := r.Header.Values(spilloverOptInHeader)
+	if len(values) == 0 {
+		return true
+	}
+	if len(values) > 1 {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(values[0])) {
+	case "", "true", "1", "allow", "on", "yes":
+		return true
+	default:
+		return false
+	}
+}
+
+func spilloverBodyCompatible(modelCfg config.RouterBackendModelConfig, promptEstimate int64, rawBody []byte) bool {
+	if !modelCfg.Vision && (bytes.Contains(rawBody, []byte(`"image_url"`)) || bytes.Contains(rawBody, []byte(`"input_image"`))) {
+		return false
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(rawBody, &fields); err != nil || fields == nil {
+		return false
+	}
+	if rawTools, ok := fields["tools"]; ok {
+		trimmed := bytes.TrimSpace(rawTools)
+		if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+			var tools []json.RawMessage
+			if err := json.Unmarshal(trimmed, &tools); err != nil {
+				return false
+			}
+			if len(tools) > 0 && !modelCfg.Tools {
+				return false
+			}
+		}
+	}
+	if rawChoice, ok := fields["tool_choice"]; ok {
+		trimmed := bytes.TrimSpace(rawChoice)
+		if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+			var mode string
+			if err := json.Unmarshal(trimmed, &mode); err == nil {
+				norm := strings.ToLower(strings.TrimSpace(mode))
+				if norm == "" {
+					return false
+				}
+				if norm != "none" && !modelCfg.Tools {
+					return false
+				}
+			} else {
+				var obj map[string]json.RawMessage
+				if err := json.Unmarshal(trimmed, &obj); err != nil || obj == nil {
+					return false
+				}
+				if !modelCfg.Tools {
+					return false
+				}
+			}
+		}
+	}
+	if rawRF, ok := fields["response_format"]; ok {
+		trimmed := bytes.TrimSpace(rawRF)
+		if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+			var rf struct {
+				Type string `json:"type"`
+			}
+			if err := json.Unmarshal(trimmed, &rf); err != nil {
+				return false
+			}
+			rfType := strings.ToLower(strings.TrimSpace(rf.Type))
+			if rfType != "" && rfType != "text" && !modelCfg.ResponseFormat {
+				return false
+			}
+		}
+	}
+	if rawEffort, ok := fields["reasoning_effort"]; ok {
+		trimmed := bytes.TrimSpace(rawEffort)
+		if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+			var effort string
+			if err := json.Unmarshal(trimmed, &effort); err != nil {
+				return false
+			}
+			norm := strings.ToLower(strings.TrimSpace(effort))
+			if norm != "" && norm != "none" {
+				if !modelCfg.Reasoning {
+					return false
+				}
+				if supported := modelCfg.EffectiveSupportedReasoningEfforts(); len(supported) > 0 {
+					matched := false
+					for _, s := range supported {
+						if strings.EqualFold(strings.TrimSpace(s), norm) {
+							matched = true
+							break
+						}
+					}
+					if !matched {
+						return false
+					}
+				}
+			}
+		}
+	}
+	var requestedMaxTokens int64
+	for _, key := range []string{"max_tokens", "max_completion_tokens"} {
+		if rawMax, ok := fields[key]; ok {
+			trimmed := bytes.TrimSpace(rawMax)
+			if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+				continue
+			}
+			dec := json.NewDecoder(bytes.NewReader(trimmed))
+			dec.UseNumber()
+			var num json.Number
+			if err := dec.Decode(&num); err != nil {
+				return false
+			}
+			v, err := num.Int64()
+			if err != nil {
+				return false
+			}
+			if v > requestedMaxTokens {
+				requestedMaxTokens = v
+			}
+		}
+	}
+	if modelCfg.ContextWindow > 0 {
+		required := promptEstimate
+		if required < 0 {
+			required = 0
+		}
+		if requestedMaxTokens > 0 {
+			if required > math.MaxInt64-requestedMaxTokens {
+				return false
+			}
+			required += requestedMaxTokens
+		}
+		if required > int64(modelCfg.ContextWindow) {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *Server) isRoutedSpilloverEligibleWithPolicy(
 	r *http.Request,
 	authn authResult,
@@ -2325,10 +2471,10 @@ func (s *Server) isRoutedSpilloverEligibleWithPolicy(
 	if !ok || !modelCfg.AllowSpillover {
 		return config.RouterBackendModelConfig{}, false
 	}
-	if !modelCfg.Vision && bytes.Contains(rawBody, []byte(`"image_url"`)) {
+	if !spilloverHeaderAllows(r) {
 		return config.RouterBackendModelConfig{}, false
 	}
-	if modelCfg.ContextWindow > 0 && promptEstimate > int64(modelCfg.ContextWindow) {
+	if !spilloverBodyCompatible(modelCfg, promptEstimate, rawBody) {
 		return config.RouterBackendModelConfig{}, false
 	}
 	if allBroken, allCooled := s.routerBackend.allBreakersOrRateLimited(modelCfg, s.now().UTC()); allBroken || allCooled {
@@ -2340,6 +2486,12 @@ func (s *Server) isRoutedSpilloverEligibleWithPolicy(
 	if requestedPrivacy != privacyModePool || poolID != "" || engineClass != "" {
 		return config.RouterBackendModelConfig{}, false
 	}
+	if hasNonEmptyHeaderValue(r.Header, privacyClassHeader) {
+		return config.RouterBackendModelConfig{}, false
+	}
+	if tier, code, _ := parseMalibuTrustHeader(r); code != "" || (tier != "" && tier != trustTierStandard) {
+		return config.RouterBackendModelConfig{}, false
+	}
 	if strings.TrimSpace(r.Header.Get("Idempotency-Key")) != "" {
 		return config.RouterBackendModelConfig{}, false
 	}
@@ -2349,7 +2501,9 @@ func (s *Server) isRoutedSpilloverEligibleWithPolicy(
 	}
 	if hasNonEmptyHeaderValue(r.Header, poolSelectHeader) ||
 		hasNonEmptyHeaderValue(r.Header, engineSelectHeader) ||
-		hasNonEmptyHeaderValue(r.Header, "X-MacProvider-Engine") {
+		hasNonEmptyHeaderValue(r.Header, "X-MacProvider-Engine") ||
+		hasNonEmptyHeaderValue(r.Header, "X-MacProvider-Provider") ||
+		hasNonEmptyHeaderValue(r.Header, "X-MacProvider-Session") {
 		return config.RouterBackendModelConfig{}, false
 	}
 	return modelCfg, true

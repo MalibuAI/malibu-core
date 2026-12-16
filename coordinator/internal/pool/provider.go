@@ -4128,13 +4128,27 @@ func (r *Registry) Conn(providerID, assignedID string) (net.Conn, error) {
 // provider cannot report slot counts above its own admitted capacity (#764
 // audit R1, security lane).
 func (r *Registry) CurrentMaxConcurrency(providerID string) (int, bool) {
+	maxConc, _, _, _, ok := r.CurrentCapacityContext(providerID)
+	return maxConc, ok
+}
+
+// CurrentCapacityContext atomically returns the live (already ingest-clamped)
+// max_concurrency, runtime_source, admission_sandboxed flag, and whether the
+// provider's runtime/trust tier is coordinator-verified so state_update slot
+// clamping evaluates the runtime-specific ceiling consistently without
+// allowing unverified or sandboxed sessions to bypass the global ceiling.
+func (r *Registry) CurrentCapacityContext(providerID string) (int, string, bool, bool, bool) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	p := r.providers[providerID]
 	if p == nil {
-		return 0, false
+		return 0, "", false, false, false
 	}
-	return p.MaxConcurrency, true
+	// ModelAdmissionPoolID is never populated from hello; it is assigned solely
+	// by coordinator-verified signed pool manifest binding (SPEC-047-R011,
+	// enforcing manifest runtime_allowlist and artifact hash).
+	runtimeVerified := p.VerifiedNVIDIALoopback || p.ModelAdmissionPoolID != ""
+	return p.MaxConcurrency, p.RuntimeSource, p.AdmissionSandboxed, runtimeVerified, true
 }
 
 func (r *Registry) Snapshot() []Provider {

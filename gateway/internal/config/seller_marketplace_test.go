@@ -21,6 +21,10 @@ func TestSellerMarketplaceConfigValidate(t *testing.T) {
 		{"proxy credentials over http", SellerMarketplaceConfig{Enabled: true, DBPath: "s.db", ProxyURL: "http://u:p@proxy:3128"}, "credentials"},
 		{"bad egress ip", SellerMarketplaceConfig{Enabled: true, DBPath: "s.db", LocalEgressIP: "nope"}, "local_egress_ip"},
 		{"negative reload", SellerMarketplaceConfig{Enabled: true, DBPath: "s.db", AllowSharedEgress: true, ReloadIntervalSeconds: -1}, "reload_interval_seconds"},
+		{"discount cap unset", SellerMarketplaceConfig{Enabled: true, DBPath: "s.db", AllowSharedEgress: true}, ""},
+		{"discount cap 80", SellerMarketplaceConfig{Enabled: true, DBPath: "s.db", AllowSharedEgress: true, MaxDiscountPercent: 80}, ""},
+		{"discount cap 81", SellerMarketplaceConfig{Enabled: true, DBPath: "s.db", AllowSharedEgress: true, MaxDiscountPercent: 81}, "max_discount_percent"},
+		{"discount cap 4", SellerMarketplaceConfig{Enabled: true, DBPath: "s.db", AllowSharedEgress: true, MaxDiscountPercent: 4}, "max_discount_percent"},
 	}
 	for _, tc := range cases {
 		err := tc.cfg.validate()

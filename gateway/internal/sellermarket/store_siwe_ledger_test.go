@@ -36,8 +36,11 @@ func testOffer(id, account, fp string) Offer {
 		ID: id, SellerAccountID: account, ProviderID: "openai", BaseURL: "https://api.openai.com/v1",
 		RouteKind: RouteKindOpenAI, Model: "gpt-5.1", UpstreamModel: "gpt-5.1",
 		EncryptedKey: "ct", KeyFingerprint: fp, KeyLast4: "abcd",
+		TermsVersion: SellerTermsVersion, AckProviderTermsAt: testAckAt, AckPersistsStateAt: testAckAt,
 	}
 }
+
+var testAckAt = time.Unix(1_700_000_000, 0).UTC()
 
 func TestStoreOfferCRUDAndGlobalCredentialUniqueness(t *testing.T) {
 	ctx := context.Background()
@@ -110,7 +113,7 @@ func TestStoreUpdateOfferPatchRules(t *testing.T) {
 		t.Fatalf("multiplier on buyback must be rejected: %v", err)
 	}
 	o, _ = s.UpdateOffer(ctx, "acct_a", "off_1", OfferPatch{PricingMode: &bb})
-	if o.CostMultiplierBps != DefaultBuybackBps || o.SellerEarnedCredits(10_000) != 9_000 {
+	if o.CostMultiplierBps != DefaultBuybackBps || o.SellerEarnedCredits(10_000) != 9_500 {
 		t.Fatalf("buyback must pin multiplier, got %v", o.CostMultiplierBps)
 	}
 	if _, err := s.UpdateOffer(ctx, "acct_b", "off_1", OfferPatch{CapDailyCredits: &capCredits}); !errors.Is(err, ErrOfferNotFound) {

@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/augstar/macprovider-gateway/internal/auth"
+	"github.com/augstar/macprovider-gateway/internal/config"
 	"github.com/augstar/macprovider-gateway/internal/sellermarket"
 	"github.com/augstar/macprovider-gateway/internal/storage"
 	"github.com/decred/dcrd/dcrec/secp256k1/v4"
@@ -55,6 +56,13 @@ func newSellerAPIEnv(t *testing.T, enabled bool) *sellerAPIEnv {
 // newSellerAPIEnvGitHub signs GitHub OAuth flows in as githubID ("777" is
 // the console account's identity).
 func newSellerAPIEnvGitHub(t *testing.T, enabled bool, githubID string) *sellerAPIEnv {
+	t.Helper()
+	return newSellerAPIEnvConfig(t, enabled, githubID, nil)
+}
+
+// newSellerAPIEnvConfig is newSellerAPIEnvGitHub with an extra config edit
+// applied after the router backend test config.
+func newSellerAPIEnvConfig(t *testing.T, enabled bool, githubID string, extra func(*config.Config)) *sellerAPIEnv {
 	t.Helper()
 	e := &sellerAPIEnv{}
 	prov := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -152,7 +160,12 @@ func newSellerAPIEnvGitHub(t *testing.T, enabled bool, githubID string) *sellerA
 			Book: sellermarket.NewOrderBook(store, vault, ledger, 0)}
 		opts = append(opts, WithSellerMarket(e.sm))
 	}
-	h, gw, _, cfg := newTestHarnessConfig(t, fakeOAuth{identity: auth.OAuthIdentity{ProviderUserID: githubID, Scopes: []string{"read:user"}}}, testRouterBackendConfig(coord.URL, prov.URL), opts...)
+	h, gw, _, cfg := newTestHarnessConfig(t, fakeOAuth{identity: auth.OAuthIdentity{ProviderUserID: githubID, Scopes: []string{"read:user"}}}, func(c *config.Config) {
+		testRouterBackendConfig(coord.URL, prov.URL)(c)
+		if extra != nil {
+			extra(c)
+		}
+	}, opts...)
 	e.h = h
 	if e.sm != nil {
 		wctx, stop := context.WithCancel(context.Background())
@@ -285,6 +298,7 @@ func TestSellerProbeQuotaExhausted(t *testing.T) {
 	e.bindConsoleWallet(t)
 	bulk := map[string]any{
 		"provider_id": e.provider, "api_key": sellerNoQuotaKey, "models": []string{e.model},
+		"ack_provider_terms": true, "ack_persists_state": true,
 		"pricing_mode": "cost_multiplier", "cost_multiplier": 0.85,
 	}
 	status, out := e.do(t, http.MethodPost, "/v1/seller/offers/bulk", e.console, bulk)
@@ -297,7 +311,7 @@ func TestSellerAPIConsoleOfferLifecycle(t *testing.T) {
 	e := newSellerAPIEnv(t, true)
 	e.pickProvider(t)
 	bulk := map[string]any{
-		"provider_id": e.provider, "api_key": sellerAPIKey, "models": []string{e.model},
+		"provider_id": e.provider, "api_key": sellerAPIKey, "ack_provider_terms": true, "ack_persists_state": true, "models": []string{e.model},
 		"pricing_mode": "cost_multiplier", "cost_multiplier": 0.85, "cap_daily_usd": 12.5,
 	}
 	status, out := e.do(t, http.MethodPost, "/v1/seller/discover", e.console, map[string]any{"provider_id": e.provider, "api_key": sellerAPIKey, "models": []string{e.model}})
@@ -397,7 +411,7 @@ func TestSellerAPIPayoutAddressIsPinned(t *testing.T) {
 	e := newSellerAPIEnv(t, true)
 	e.pickProvider(t)
 	e.wallet = sellerAPIWallet
-	status, out := e.do(t, http.MethodPost, "/v1/seller/offers", e.console, map[string]any{"provider_id": e.provider, "api_key": sellerAPIKey, "model": e.model, "payout_address": sellerAPIOther})
+	status, out := e.do(t, http.MethodPost, "/v1/seller/offers", e.console, map[string]any{"provider_id": e.provider, "api_key": sellerAPIKey, "ack_provider_terms": true, "ack_persists_state": true, "model": e.model, "payout_address": sellerAPIOther})
 	if status != http.StatusForbidden || errCode(out) != "payout_address_mismatch" {
 		t.Fatalf("offer with another payout address: %d %v", status, out)
 	}
@@ -471,7 +485,7 @@ func TestSellerAPIWalletKeyMintBindsOwnWallet(t *testing.T) {
 	if status, out = e.do(t, http.MethodPost, "/v1/seller/payout-wallet", key, map[string]any{"payout_address": sellerAPIOther}); status != http.StatusConflict {
 		t.Fatalf("wallet key moved its payouts: %d %v", status, out)
 	}
-	if status, out = e.do(t, http.MethodPost, "/v1/seller/offers", key, map[string]any{"provider_id": e.provider, "api_key": sellerAPIKey, "model": e.model}); status != http.StatusCreated || out["payout_address"] != addr {
+	if status, out = e.do(t, http.MethodPost, "/v1/seller/offers", key, map[string]any{"provider_id": e.provider, "api_key": sellerAPIKey, "ack_provider_terms": true, "ack_persists_state": true, "model": e.model}); status != http.StatusCreated || out["payout_address"] != addr {
 		t.Fatalf("wallet key offer: %d %v", status, out)
 	}
 	if status, out = e.do(t, http.MethodPost, "/v1/chat/completions", key, map[string]any{"model": e.model}); status != http.StatusForbidden || errCode(out) != "seller_key_not_for_inference" {
@@ -486,7 +500,7 @@ func TestSellerAPILedgerDownFailsClosed(t *testing.T) {
 	if status, out := e.do(t, http.MethodPost, "/v1/seller/payout-wallet", e.console, map[string]any{"payout_address": sellerAPIWallet}); status != http.StatusServiceUnavailable || errCode(out) != "seller_ledger_unavailable" {
 		t.Fatalf("wallet bind with the ledger down: %d %v", status, out)
 	}
-	if status, out := e.do(t, http.MethodPost, "/v1/seller/offers", e.console, map[string]any{"provider_id": e.provider, "api_key": sellerAPIKey, "model": e.model}); status != http.StatusServiceUnavailable {
+	if status, out := e.do(t, http.MethodPost, "/v1/seller/offers", e.console, map[string]any{"provider_id": e.provider, "api_key": sellerAPIKey, "ack_provider_terms": true, "ack_persists_state": true, "model": e.model}); status != http.StatusServiceUnavailable {
 		t.Fatalf("offer listed with no ledger to pay it: %d %v", status, out)
 	}
 	for _, tc := range []struct {
@@ -762,7 +776,7 @@ func TestSellerAPISelfServeClosedLimitsListingToPartners(t *testing.T) {
 		t.Fatalf("providers must report self_serve=false: %v", out)
 	}
 	discover := map[string]any{"provider_id": e.provider, "api_key": sellerAPIKey, "models": []string{e.model}}
-	bulk := map[string]any{"provider_id": e.provider, "api_key": sellerAPIKey, "models": []string{e.model}, "pricing_mode": "cost_multiplier", "cost_multiplier": 0.9}
+	bulk := map[string]any{"provider_id": e.provider, "api_key": sellerAPIKey, "ack_provider_terms": true, "ack_persists_state": true, "models": []string{e.model}, "pricing_mode": "cost_multiplier", "cost_multiplier": 0.9}
 	closed := func(method, path string, body any) {
 		t.Helper()
 		if status, out := e.do(t, method, path, e.console, body); status != http.StatusForbidden || errCode(out) != "seller_self_serve_closed" {
@@ -862,7 +876,7 @@ func TestSellerAPIStandingVisibility(t *testing.T) {
 	}})
 	e.pickProvider(t)
 	e.bindConsoleWallet(t)
-	body := map[string]any{"provider_id": e.provider, "api_key": sellerAPIKey, "models": []string{e.model}, "pricing_mode": "cost_multiplier", "cost_multiplier": 0.9, "cap_daily_usd": 40.0}
+	body := map[string]any{"provider_id": e.provider, "api_key": sellerAPIKey, "ack_provider_terms": true, "ack_persists_state": true, "models": []string{e.model}, "pricing_mode": "cost_multiplier", "cost_multiplier": 0.9, "cap_daily_usd": 40.0}
 	if status, out := e.do(t, http.MethodPost, "/v1/seller/offers/bulk", e.console, body); status != http.StatusCreated {
 		t.Fatalf("create: %d %v", status, out)
 	}
@@ -918,7 +932,7 @@ func TestSellerDenyListRoutes(t *testing.T) {
 	e := newSellerAPIEnv(t, true)
 	e.pickProvider(t)
 	e.bindConsoleWallet(t)
-	body := map[string]any{"provider_id": e.provider, "api_key": sellerAPIKey, "models": []string{e.model}, "pricing_mode": "cost_multiplier", "cost_multiplier": 0.9}
+	body := map[string]any{"provider_id": e.provider, "api_key": sellerAPIKey, "ack_provider_terms": true, "ack_persists_state": true, "models": []string{e.model}, "pricing_mode": "cost_multiplier", "cost_multiplier": 0.9}
 	status, created := e.do(t, http.MethodPost, "/v1/seller/offers/bulk", e.console, body)
 	if status != http.StatusCreated {
 		t.Fatalf("create: %d %v", status, created)
@@ -983,7 +997,7 @@ func TestSellerStolenKeyReportRoute(t *testing.T) {
 	e := newSellerAPIEnv(t, true)
 	e.pickProvider(t)
 	e.bindConsoleWallet(t)
-	body := map[string]any{"provider_id": e.provider, "api_key": sellerAPIKey, "models": []string{e.model}, "pricing_mode": "cost_multiplier", "cost_multiplier": 0.9}
+	body := map[string]any{"provider_id": e.provider, "api_key": sellerAPIKey, "ack_provider_terms": true, "ack_persists_state": true, "models": []string{e.model}, "pricing_mode": "cost_multiplier", "cost_multiplier": 0.9}
 	status, created := e.do(t, http.MethodPost, "/v1/seller/offers/bulk", e.console, body)
 	if status != http.StatusCreated {
 		t.Fatalf("create: %d %v", status, created)
@@ -1091,7 +1105,8 @@ func TestSellerReportWorkerOutcomes(t *testing.T) {
 	e.srv.now = func() time.Time { return base }
 	e.freeze = map[string]int{"acct_partner": http.StatusForbidden, "acct_unseeded": http.StatusServiceUnavailable, "acct_conflict": http.StatusConflict}
 	mk := func(id, acct, fp string) {
-		o := sellermarket.Offer{ID: id, SellerAccountID: acct, ProviderID: "openai", BaseURL: "https://api.openai.com/v1", RouteKind: "openai", Model: "gpt-5.1", UpstreamModel: "gpt-5.1", EncryptedKey: "enc", KeyFingerprint: fp, KeyLast4: "1234"}
+		o := sellermarket.Offer{ID: id, SellerAccountID: acct, ProviderID: "openai", BaseURL: "https://api.openai.com/v1", RouteKind: "openai", Model: "gpt-5.1", UpstreamModel: "gpt-5.1", EncryptedKey: "enc", KeyFingerprint: fp, KeyLast4: "1234",
+			TermsVersion: sellermarket.SellerTermsVersion, AckProviderTermsAt: base, AckPersistsStateAt: base}
 		if _, err := st.CreateOffer(ctx, o); err != nil {
 			t.Fatal(err)
 		}

@@ -47,6 +47,11 @@ type SellerMarketplaceConfig struct {
 	// UTC day at the ceiling of its seller's open-track level (SPEC-056-R007).
 	// Unset levels take the launch defaults; 0 means no level ceiling.
 	OpenDailyCeilingUSD SellerCeilingUSD `yaml:"open_daily_ceiling_usd"`
+	// MaxDiscountPercent is the deepest discount a seller may set on a new
+	// price, 5..80 (SPEC-056-R004 v0.4.11); 0 means 50. Raise it above 50 only
+	// once every colour and every rollback target runs v0.4.11 or later: an
+	// older release pays a share under 50% at its 90% buyback share.
+	MaxDiscountPercent int `yaml:"max_discount_percent"`
 }
 
 // SellerCeilingUSD is one daily ceiling per open-track trust level, in USD.
@@ -146,6 +151,9 @@ func (c SellerMarketplaceConfig) validate() error {
 	}
 	if c.ReloadIntervalSeconds < 0 {
 		return fmt.Errorf("seller_marketplace.reload_interval_seconds must be >= 0")
+	}
+	if d := c.MaxDiscountPercent; d != 0 && (d < 5 || d > 80) {
+		return fmt.Errorf("seller_marketplace.max_discount_percent must be 0 (50) or in [5, 80]")
 	}
 	return nil
 }

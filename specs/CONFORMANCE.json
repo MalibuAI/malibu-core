@@ -17672,7 +17672,8 @@
         "gateway/internal/router/seller_bind.go:issueSellerBindTicket",
         "gateway/internal/router/seller_bind.go:sellerWalletBound",
         "gateway/internal/sellermarket/bind_ticket.go:ConsumeBindTicket",
-        "gateway/internal/router/auth_helpers.go:requireBearer"
+        "gateway/internal/router/auth_helpers.go:requireBearer",
+        "gateway/internal/sellermarket/store.go:ensureOfferAckColumns"
       ],
       "tests": [
         "gateway/internal/router/seller_api_test.go:TestSellerAPIConsoleOfferLifecycle",
@@ -17684,7 +17685,11 @@
         "gateway/internal/router/seller_api_test.go:TestSellerSIWEErrorsSplitClientFromStore",
         "gateway/internal/router/seller_api_test.go:TestSellerBindOAuthIssuesFreshSignInTicket",
         "gateway/internal/router/seller_api_test.go:TestSellerAPIWalletKeyMintBindsOwnWallet",
-        "gateway/internal/sellermarket/store_siwe_ledger_test.go:TestSellerBindTicketIsAccountBoundSingleUseAndShortLived"
+        "gateway/internal/sellermarket/store_siwe_ledger_test.go:TestSellerBindTicketIsAccountBoundSingleUseAndShortLived",
+        "gateway/internal/router/seller_pricing_acks_test.go:TestSellerCreateOfferRequiresResaleAcks",
+        "gateway/internal/router/seller_pricing_acks_test.go:TestSellerProvidersPublishesDiscountBoundsAndTerms",
+        "gateway/internal/sellermarket/store_pricing_acks_test.go:TestStoreCreateOfferRequiresAndKeepsAcks",
+        "gateway/internal/sellermarket/store_pricing_acks_test.go:TestStoreAddsAckColumnsToPreviousReleaseDB"
       ],
       "journeys": [],
       "evidence": [],
@@ -17703,14 +17708,24 @@
         "gateway/internal/sellermarket/orderbook.go:SelectOffers",
         "gateway/internal/sellermarket/orderbook.go:RecordFailure",
         "gateway/internal/sellermarket/quota.go:PassiveFailureStatus",
-        "gateway/internal/router/router_seller.go:trySellerOffers"
+        "gateway/internal/router/router_seller.go:trySellerOffers",
+        "gateway/internal/router/seller_api.go:offerPricing",
+        "gateway/internal/router/seller_api.go:modelDiscountBps",
+        "gateway/internal/sellermarket/store.go:DiscountBps"
       ],
       "tests": [
         "gateway/internal/sellermarket/orderbook_test.go:TestOrderBookSortsCheapestFirstAndMatchesAliases",
         "gateway/internal/sellermarket/orderbook_test.go:TestOrderBookPassiveBackoffAndRecovery",
         "gateway/internal/sellermarket/orderbook_test.go:TestOrderBookDailyCapRPMAndConcurrency",
         "gateway/internal/router/router_seller_test.go:TestSellerOfferServesEligibleRequestAndAttributesClose",
-        "gateway/internal/router/router_seller_test.go:TestSellerOfferFailureFallsThroughWithoutBuyerError"
+        "gateway/internal/router/router_seller_test.go:TestSellerOfferFailureFallsThroughWithoutBuyerError",
+        "gateway/internal/router/seller_pricing_acks_test.go:TestSellerBulkDiscountPercentPerModelAndAckStamp",
+        "gateway/internal/router/seller_pricing_acks_test.go:TestSellerCreateOfferRejectsBadDiscounts",
+        "gateway/internal/sellermarket/store_pricing_acks_test.go:TestDiscountBpsBounds",
+        "gateway/internal/sellermarket/store_pricing_acks_test.go:TestStoreDiscountRangeAndSellerShare",
+        "gateway/internal/router/seller_pricing_acks_test.go:TestSellerDiscountCapDefaultsToFifty",
+        "gateway/internal/router/seller_pricing_acks_test.go:TestSellerBulkModelDiscountsPriceEachModel",
+        "gateway/internal/sellermarket/store_pricing_acks_test.go:TestSortOffersByPriceDeepDiscountsFirst"
       ],
       "journeys": [],
       "evidence": [],

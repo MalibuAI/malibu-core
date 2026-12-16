@@ -194,3 +194,32 @@ Repin the previous Gateway image. Older images ignore
 table is created outside the versioned seller DB migrations, so an older image
 still opens the shared seller DB and ignores it; while an older colour serves,
 its spend is not counted toward group ceilings.
+
+## 9. Discount pricing and resale acknowledgements (SPEC-056 v0.4.11)
+
+1. Ship the Console that reads `seller_terms_version` from
+   `GET /v1/seller/providers` first. It sends `discount_percent` and the two
+   acknowledgements only when that field is present, so it works with the
+   current Gateway. The v0.4.11 Gateway refuses a create without the
+   acknowledgements (`400 seller_terms_ack_required`), so it goes second.
+2. Deploy the v0.4.11 Gateway with `seller_marketplace.max_discount_percent`
+   unset (50). It adds three nullable `seller_offers` columns on first open;
+   `user_version` does not change, so an older colour still opens the DB.
+   Existing buyback offers are paid 0.95 instead of 0.90 from now on, on the
+   new colour only while the colours overlap. While both colours serve, the
+   Console can read `GET /v1/seller/providers` from one colour and send the
+   create to the other: a create with the new fields reaching an older colour
+   fails with `400`, and a create without them reaching the new colour fails
+   with `400 seller_terms_ack_required`. Sellers see the error and retry;
+   nothing is stored. Keep the overlap short.
+3. Once no colour runs an older image and the rollback target is v0.4.11 or
+   later, set `max_discount_percent: 80` and check that
+   `GET /v1/seller/providers` reports `max_discount_percent: 80` and
+   `min_multiplier: 0.2`.
+
+An older image pays a stored share below 0.50 at its 0.90 buyback factor and
+refuses to update such an offer. If one must serve again after step 3, first
+set `max_discount_percent` back to 50 and pause every offer with
+`pricing_mode = 'cost_multiplier' AND cost_multiplier_bps < 5000`. Do the
+pause on a v0.4.11 colour (or directly in the seller DB) before the older
+image takes traffic: the older image refuses any update to such an offer.

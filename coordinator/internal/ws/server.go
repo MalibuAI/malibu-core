@@ -7129,16 +7129,20 @@ func (s *Server) maxConcurrencyCeiling() int {
 
 // maxConcurrencyCeilingForProvider returns the effective operator cap on
 // provider-reported concurrency. When the global ceiling is <= 0, clamping is
-// disabled everywhere. Otherwise, elevated per-runtime ceilings (above the
-// global ceiling, or 0) apply only to non-sandboxed, coordinator-verified
-// sessions so a self-declared runtime_source cannot bypass the global cap.
+// disabled everywhere. Otherwise, per-runtime entries must be positive (<= 0
+// falls back to the global cap so a single runtime cannot disable clamping),
+// and elevated per-runtime ceilings (above the global cap) apply only to
+// non-sandboxed, coordinator-verified sessions.
 func (s *Server) maxConcurrencyCeilingForProvider(runtimeSource string, sandboxed, runtimeVerified bool) int {
 	global := s.cfg.Pool.MaxConcurrencyCeiling
 	if global <= 0 {
 		return 0
 	}
 	rt := s.cfg.Pool.EffectiveMaxConcurrencyCeiling(runtimeSource)
-	if (sandboxed || !runtimeVerified) && (rt <= 0 || rt > global) {
+	if rt <= 0 {
+		return global
+	}
+	if (sandboxed || !runtimeVerified) && rt > global {
 		return global
 	}
 	return rt

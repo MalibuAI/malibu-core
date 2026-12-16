@@ -338,13 +338,14 @@ func TestUnverifiedOrSandboxedProviderCannotClaimElevatedRuntimeCeiling(t *testi
 	if got := server.maxConcurrencyCeilingForProvider("vllm_loopback", true, true); got != 32 {
 		t.Fatalf("sandboxed vllm_loopback ceiling = %d, want global cap 32", got)
 	}
-	// Runtime ceiling of 0 (disable) applies only to verified sessions; a
-	// below-global runtime ceiling (16) applies to both verified and unverified.
+	// Runtime ceiling of 0 falls back to global cap (cannot disable clamping per
+	// runtime); a below-global runtime ceiling (16) applies to both verified and
+	// unverified sessions.
 	cfgCustom := capacityTestConfig(32)
 	cfgCustom.Pool.MaxConcurrencyCeilingByRuntime = map[string]int{"vllm_loopback": 0, "small_rt": 16}
 	srvCustom := NewServer(cfgCustom, pool.NewRegistry(nil), zerolog.Nop())
-	if got := srvCustom.maxConcurrencyCeilingForProvider("vllm_loopback", false, true); got != 0 {
-		t.Fatalf("verified runtime ceiling 0 = %d, want 0 (disabled)", got)
+	if got := srvCustom.maxConcurrencyCeilingForProvider("vllm_loopback", false, true); got != 32 {
+		t.Fatalf("verified runtime ceiling 0 = %d, want global cap 32", got)
 	}
 	if got := srvCustom.maxConcurrencyCeilingForProvider("vllm_loopback", false, false); got != 32 {
 		t.Fatalf("unverified runtime ceiling 0 = %d, want global cap 32", got)

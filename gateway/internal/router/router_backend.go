@@ -2330,7 +2330,7 @@ func spilloverHeaderAllows(r *http.Request) bool {
 }
 
 func spilloverBodyCompatible(modelCfg config.RouterBackendModelConfig, promptEstimate int64, rawBody []byte) bool {
-	if !modelCfg.Vision && bytes.Contains(rawBody, []byte(`"image_url"`)) {
+	if !modelCfg.Vision && (bytes.Contains(rawBody, []byte(`"image_url"`)) || bytes.Contains(rawBody, []byte(`"input_image"`))) {
 		return false
 	}
 	var fields map[string]json.RawMessage

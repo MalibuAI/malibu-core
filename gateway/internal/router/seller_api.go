@@ -772,6 +772,8 @@ func probeFailure(pr sellermarket.ProbeResult) *sellerFailure {
 		status = http.StatusTooManyRequests
 	case "provider_probe_failed":
 		status = http.StatusBadGateway
+	case "provider_quota_exhausted":
+		return &sellerFailure{Status: status, Code: code, Message: "Your provider account is out of credit or over its quota. Add credit or raise the limit with your provider, then try again."}
 	}
 	return &sellerFailure{Status: status, Code: code, Message: "The live check with this key failed"}
 }

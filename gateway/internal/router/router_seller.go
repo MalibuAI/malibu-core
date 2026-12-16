@@ -376,9 +376,15 @@ func (s *Server) sellerAttempt(buyerCtx, upCtx context.Context, sr *sellerRoutin
 		return fail(0, "transport error or timeout", true)
 	}
 	if resp.StatusCode != http.StatusOK {
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 		_ = resp.Body.Close()
-		return fail(resp.StatusCode, "upstream status", false)
+		// An out-of-quota 429 is recorded as 402: quota code, long backoff.
+		// The reason keeps what the provider actually sent.
+		status, reason := sellermarket.PassiveFailureStatus(resp.StatusCode, errBody), "upstream status"
+		if status != resp.StatusCode {
+			reason = "upstream status 429 insufficient_quota"
+		}
+		return fail(status, reason, false)
 	}
 	sv := &sellerServed{lease: lease, resp: resp, start: start, cancel: cancel}
 	if p.chat.Stream {

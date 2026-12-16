@@ -132,6 +132,10 @@ func newSellerTestEnv(t *testing.T) *sellerTestEnv {
 			completionWithUsage(w, body["stream"] == true, "from seller", `,"usage":{"prompt_tokens":1000000000,"completion_tokens":50}`)
 		case "garbage":
 			_, _ = io.WriteString(w, "this is not json")
+		case "noquota":
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = io.WriteString(w, `{"error":{"message":"You exceeded your current quota","type":"insufficient_quota","code":"insufficient_quota"}}`)
 		default:
 			http.Error(w, "seller upstream error", map[string]int{"429": 429, "400": 400, "500": 500}[mode])
 		}
@@ -243,7 +247,7 @@ func TestSellerOfferFailureFallsThroughWithoutBuyerError(t *testing.T) {
 		mode     string
 		penalize bool
 		status   int
-	}{{"429", true, 429}, {"500", true, 500}, {"400", false, 400}, {"garbage", true, 502}, {"nousage", true, 502}, {"absurd", true, 502}}
+	}{{"429", true, 429}, {"noquota", true, 402}, {"500", true, 500}, {"400", false, 400}, {"garbage", true, 502}, {"nousage", true, 502}, {"absurd", true, 502}}
 	for _, tc := range cases {
 		e := newSellerTestEnv(t)
 		e.sellerMode.Store(tc.mode)

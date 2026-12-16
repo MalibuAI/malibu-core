@@ -2870,6 +2870,7 @@ var gatewayPermanentCodes = map[string]bool{
 	"payout_wallet_locked": true, "payout_wallet_signature_required": true, "too_many_offers": true,
 	"invalid_pricing": true, "model_not_supported": true, "duplicate_offer_for_credential": true,
 	"model_mismatch": true, "invalid_key_format": true, "provider_protocol_unsupported": true, "invalid_base_url": true,
+	"provider_quota_exhausted":      true,
 	"seller_payout_minimum_not_met": true, "seller_payout_not_found": true, "seller_payout_wallet_mismatch": true,
 	"seller_payout_self_dealing": true, "seller_payout_insufficient_available": true,
 	"seller_payout_already_in_flight": true, "seller_payout_state_invalid": true, "seller_payout_wallet_required": true,

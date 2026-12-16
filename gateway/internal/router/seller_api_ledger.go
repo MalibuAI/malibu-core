@@ -181,6 +181,7 @@ func (s *Server) handleSellerEarnings(w http.ResponseWriter, r *http.Request, sm
 		"today_cap_usd": creditsUSD(capCredits), "today_cap_unlimited": uncapped, "recent_requests": len(feed), "feed": feed,
 		"hold_window_hours": sum.HoldWindowHours, "next_mature_at_utc": sum.NextMatureAtUTC, "voided_usdc": creditsUSD(sum.VoidedCredits),
 		"track": sum.Track, "trust_level": sum.TrustLevel, "frozen": sum.Frozen, "frozen_code": frozenCode(sum.Frozen),
+		"demand_by_model": sm.Book.SellerDemand(a.AccountID),
 	})
 }
 

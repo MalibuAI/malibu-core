@@ -17736,7 +17736,11 @@
         "gateway/internal/router/router_seller.go:trySellerOffers",
         "gateway/internal/router/seller_api.go:offerPricing",
         "gateway/internal/router/seller_api.go:modelDiscountBps",
-        "gateway/internal/sellermarket/store.go:DiscountBps"
+        "gateway/internal/sellermarket/store.go:DiscountBps",
+        "gateway/internal/sellermarket/market_intel.go:MarketSummary",
+        "gateway/internal/sellermarket/market_intel.go:MatchBestDiscount",
+        "gateway/internal/sellermarket/market_intel.go:RecordRoutingOutcome",
+        "gateway/internal/sellermarket/market_intel.go:SellerDemand"
       ],
       "tests": [
         "gateway/internal/sellermarket/orderbook_test.go:TestOrderBookSortsCheapestFirstAndMatchesAliases",
@@ -17750,7 +17754,10 @@
         "gateway/internal/sellermarket/store_pricing_acks_test.go:TestStoreDiscountRangeAndSellerShare",
         "gateway/internal/router/seller_pricing_acks_test.go:TestSellerDiscountCapDefaultsToFifty",
         "gateway/internal/router/seller_pricing_acks_test.go:TestSellerBulkModelDiscountsPriceEachModel",
-        "gateway/internal/sellermarket/store_pricing_acks_test.go:TestSortOffersByPriceDeepDiscountsFirst"
+        "gateway/internal/sellermarket/store_pricing_acks_test.go:TestSortOffersByPriceDeepDiscountsFirst",
+        "gateway/internal/sellermarket/market_intel_test.go:TestMarketSummaryPrivacyFloorAndBucketing",
+        "gateway/internal/sellermarket/market_intel_test.go:TestSellerDemandAndWinRateSignals",
+        "gateway/internal/router/seller_market_intel_test.go:TestSellerProvidersMarketSummaryMatchBestAndDemand"
       ],
       "journeys": [],
       "evidence": [],

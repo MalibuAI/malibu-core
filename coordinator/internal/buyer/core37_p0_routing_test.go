@@ -9,6 +9,7 @@ import (
 
 	"github.com/rs/zerolog"
 
+	"github.com/augstar/macprovider-coordinator/internal/config"
 	"github.com/augstar/macprovider-coordinator/internal/pool"
 )
 
@@ -336,7 +337,36 @@ func TestSelectProviderEnforcesResponseFormatAndReasoningEffortCapabilities(t *t
 		t.Fatalf("served model without tool_choice support err = %+v, want 400 unsupported_tool_choice", err)
 	}
 
-	// 5. Requesting an absent/unserved model with tool_choice, response_format,
+	// 5. Model class with a mix of compatible and incompatible members routes
+	// tool_choice=required strictly to the compatible member.
+	compat := pool.Provider{
+		ProviderID: "p-compat", AssignedID: "s-compat", ModelID: "model-b",
+		BinaryVersion: "1.8.300", State: pool.StateReady, AuthState: pool.AuthBearerValidated,
+		MaxContextTokens: 131072, MaxConcurrency: 4, SlotsTotal: 4, SlotsFree: 4,
+		ThroughputTPSEstimate: 50,
+		ToolSelectionCapabilities: []pool.ToolSelectionCapability{{
+			ModelID: "model-b", Runtime: engineClassNative, Validation: "schema-holdback-v1",
+			Modes: []string{"auto", "none", "required", "named"},
+		}},
+	}
+	registry.Register(&compat, nil)
+	sClass := NewServer(registry, zerolog.Nop(), now, WithRoutingConfig(config.RoutingConfig{
+		ModelClasses: map[string]config.ModelClassConfig{
+			"mixed-class": {Models: []string{"qwen/qwen3.5-27b", "model-b"}, Objective: "default"},
+		},
+	}))
+	classTCReq := chatRequest{
+		Model:         "mixed-class",
+		toolSelection: &toolSelectionPolicy{mode: "required"},
+		Messages:      []chatMessage{{Role: "user", Content: json.RawMessage(`"hi"`)}},
+		raw:           []byte(`{"model":"mixed-class","tool_choice":"required","messages":[{"role":"user","content":"hi"}]}`),
+	}
+	chosen, routeErr = sClass.selectProviderExcluding(context.Background(), "rid-class-tc", classTCReq, http.Header{}, nil, "2026-10-13", &forwardState{})
+	if routeErr != nil || chosen.ProviderID != "p-compat" {
+		t.Fatalf("mixed model class tool_choice=required: chosen=%q err=%+v, want p-compat", chosen.ProviderID, routeErr)
+	}
+
+	// 6. Requesting an absent/unserved model with tool_choice, response_format,
 	// or reasoning_effort must not produce a spurious 400 capability error.
 	for _, unserved := range []chatRequest{
 		{Model: "unserved-model", toolSelection: &toolSelectionPolicy{mode: "required"}, raw: []byte(`{"model":"unserved-model","tool_choice":"required","messages":[{"role":"user","content":"hi"}]}`)},
@@ -346,5 +376,53 @@ func TestSelectProviderEnforcesResponseFormatAndReasoningEffortCapabilities(t *t
 		if _, err := s.selectProviderExcluding(context.Background(), "rid-unserved", unserved, http.Header{}, nil, "2026-10-13", &forwardState{}); err == nil || err.status == http.StatusBadRequest {
 			t.Fatalf("unserved model must not return 400 capability error, got %+v", err)
 		}
+	}
+}
+
+func TestObjectiveDefaultSelectionSpreadsLoadAcrossEqualThroughputNodes(t *testing.T) {
+	t.Parallel()
+
+	registry := pool.NewRegistry(nil)
+	now := time.Now().UTC()
+	g1 := pool.Provider{
+		ProviderID: "gpu-1", AssignedID: "s-1", ModelID: "model-a",
+		State: pool.StateReady, AuthState: pool.AuthBearerValidated,
+		MaxContextTokens: 65536, MaxConcurrency: 64, SlotsTotal: 64, SlotsFree: 64,
+		ThroughputTPSEstimate: 200,
+	}
+	g2 := pool.Provider{
+		ProviderID: "gpu-2", AssignedID: "s-2", ModelID: "model-a",
+		State: pool.StateReady, AuthState: pool.AuthBearerValidated,
+		MaxContextTokens: 65536, MaxConcurrency: 64, SlotsTotal: 64, SlotsFree: 64,
+		ThroughputTPSEstimate: 200,
+	}
+	registry.Register(&g1, nil)
+	registry.Register(&g2, nil)
+	s := NewServer(registry, zerolog.Nop(), now, WithRoutingConfig(config.RoutingConfig{
+		StickyEnabled:    true,
+		StickyTTLS:       1800,
+		StickyMaxEntries: 1000,
+		TiebreakEpsilon:  0.10,
+	}))
+	req := chatRequest{
+		Model:    "model-a",
+		Messages: []chatMessage{{Role: "user", Content: json.RawMessage(`"hi"`)}},
+		raw:      []byte(`{"model":"model-a","messages":[{"role":"user","content":"hi"}]}`),
+	}
+
+	// First selection picks gpu-1; once gpu-1 drops to 63 free slots, the next
+	// selection spreads to gpu-2 (64 free slots) instead of herding on gpu-1.
+	first, err := s.selectProviderExcluding(context.Background(), "rid-spread-1", req, http.Header{}, nil, "2026-10-13", &forwardState{})
+	if err != nil {
+		t.Fatalf("first select err = %+v", err)
+	}
+	free63 := 63
+	registry.ApplyStateUpdate(first.ProviderID, first.AssignedID, pool.StateUpdate{State: pool.StateReady, SlotsFree: &free63, At: now})
+	second, err := s.selectProviderExcluding(context.Background(), "rid-spread-2", req, http.Header{}, nil, "2026-10-13", &forwardState{})
+	if err != nil {
+		t.Fatalf("second select err = %+v", err)
+	}
+	if second.ProviderID == first.ProviderID {
+		t.Fatalf("load herded onto %q despite other equal-throughput GPU having more headroom", first.ProviderID)
 	}
 }

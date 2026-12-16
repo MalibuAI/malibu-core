@@ -338,6 +338,23 @@ func TestUnverifiedOrSandboxedProviderCannotClaimElevatedRuntimeCeiling(t *testi
 	if got := server.maxConcurrencyCeilingForProvider("vllm_loopback", true, true); got != 32 {
 		t.Fatalf("sandboxed vllm_loopback ceiling = %d, want global cap 32", got)
 	}
+	// Runtime ceiling of 0 (disable) applies only to verified sessions; a
+	// below-global runtime ceiling (16) applies to both verified and unverified.
+	cfgCustom := capacityTestConfig(32)
+	cfgCustom.Pool.MaxConcurrencyCeilingByRuntime = map[string]int{"vllm_loopback": 0, "small_rt": 16}
+	srvCustom := NewServer(cfgCustom, pool.NewRegistry(nil), zerolog.Nop())
+	if got := srvCustom.maxConcurrencyCeilingForProvider("vllm_loopback", false, true); got != 0 {
+		t.Fatalf("verified runtime ceiling 0 = %d, want 0 (disabled)", got)
+	}
+	if got := srvCustom.maxConcurrencyCeilingForProvider("vllm_loopback", false, false); got != 32 {
+		t.Fatalf("unverified runtime ceiling 0 = %d, want global cap 32", got)
+	}
+	if got := srvCustom.maxConcurrencyCeilingForProvider("small_rt", false, false); got != 16 {
+		t.Fatalf("unverified below-global runtime ceiling = %d, want 16", got)
+	}
+	if got := srvCustom.maxConcurrencyCeilingForProvider("small_rt", false, true); got != 16 {
+		t.Fatalf("verified below-global runtime ceiling = %d, want 16", got)
+	}
 
 	// Even a TierPinned provider without runtime verification declaring
 	// vllm_loopback in hello must be clamped to 32.

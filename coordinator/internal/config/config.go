@@ -3875,9 +3875,6 @@ func (c Config) Validate() error {
 			if rk, ok := rewardsKeys[model]; ok {
 				return fmt.Errorf("billing.routed_rate_card.%s collides with rewards.rate_card.%s", model, rk)
 			}
-			if rk, ok := rewardsKeys[strings.TrimPrefix(model, "malibu/")]; ok {
-				return fmt.Errorf("billing.routed_rate_card.%s collides with rewards.rate_card.%s", model, rk)
-			}
 		}
 	}
 	for model, entry := range c.Rewards.RateCard {

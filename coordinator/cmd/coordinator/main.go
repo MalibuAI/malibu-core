@@ -5042,6 +5042,15 @@ func reloadCoordinatorConfig(configPath, configOverlay string, startupTier2 conf
 	billingSnapshotCommitted := false
 	var billingSnapshotID int64
 	if len(billingStores) > 0 && billingStores[0] != nil {
+		if err := buyer.ValidateRoutedRateCardAgainstFeeds(
+			candidateAutotuneFeedsForRuntimeParity(buyerServer, haveReloadedAutotune, reloadedAutotuneFeeds),
+			cfg.Billing.RoutedRateCard,
+			cfg.Rewards.RateCard,
+		); err != nil {
+			logger.Error().Err(err).Msg("routed rate card reload rejected")
+			wsServer.DiscardStagedRelease()
+			return
+		}
 		// R3 fix (ARCH-H1): snapshot + flag-change audit + in-memory
 		// publish are now ONE atomic operation in
 		// billing.Store.ReloadBillingConfig. If COMMIT fails, the

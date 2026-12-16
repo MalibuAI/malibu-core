@@ -6,14 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"math/big"
-
-	"github.com/augstar/macprovider-coordinator/internal/config"
 )
 
 // EffectiveRewardsConfig returns a RewardsConfig whose RateCard merges
 // rewards.RateCard with routed (without overwriting any rewards.RateCard key
 // or mutating either input map).
-func EffectiveRewardsConfig(rewards RewardsConfig, routed config.RoutedRateCard) RewardsConfig {
+func EffectiveRewardsConfig(rewards RewardsConfig, routed map[string]RateCardEntry) RewardsConfig {
 	if len(routed) == 0 {
 		return rewards
 	}

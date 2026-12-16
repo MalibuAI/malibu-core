@@ -35,8 +35,12 @@ func (s *Server) economicsSnapshotForModel(model string) economicsSnapshot {
 	if hook := economicsResolveHookForTest; hook != nil {
 		hook()
 	}
+	resolved := model
+	if canon := s.gatewayPolicyPublicModelAlias(model); canon != "" {
+		resolved = canon
+	}
 	return economicsSnapshot{
-		rateEntry:        billing.RateForWithRouted(cfg.RateCard, routed, model),
+		rateEntry:        billing.RateForWithRouted(cfg.RateCard, routed, resolved),
 		multiplierPPM:    billing.ParseMultiplierPPM(cfg.GlobalMultiplier),
 		providerShareBps: billing.ParseShareBps(cfg.ProviderShare),
 		snapshotID:       snapshotID,

@@ -14,6 +14,7 @@ import (
 
 	"github.com/rs/zerolog"
 
+	"github.com/augstar/macprovider-coordinator/internal/config"
 	"github.com/augstar/macprovider-coordinator/internal/pool"
 )
 
@@ -230,6 +231,32 @@ func TestLoadGatewayPolicyPublicAndDemandModelIDs(t *testing.T) {
 	}
 	if snap.PublicModelIDs["nova-frontier-1"] != "vendor/nova-frontier-1-preview" {
 		t.Fatalf("snapshot PublicModelIDs = %+v", snap.PublicModelIDs)
+	}
+
+	// Coordinator rate-card ?model= and economicsSnapshotForModel resolve overlay aliases.
+	rewards := runtimeParityRewards(map[string]config.RateCardEntry{
+		"default": runtimeParityEntry(100, 100, 200),
+	})
+	routed := config.RoutedRateCard{
+		"vendor/nova-frontier-1-preview": runtimeParityEntry(80000, 20000, 320000),
+	}
+	srv := NewServer(
+		pool.NewRegistry(nil),
+		zerolog.Nop(),
+		now,
+		WithBilling(nil, rewards),
+		WithRoutedRateCard(routed),
+		WithRateCardUSDPerMillionCredits(1.0),
+		WithGatewayPolicy(snap),
+	)
+	if got := srv.economicsSnapshotForModel("nova-frontier-1"); got.rateEntry.PromptCreditsPerMtok != 80000 {
+		t.Fatalf("economicsSnapshotForModel(nova-frontier-1) = %+v, want 80000", got.rateEntry)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/v1/rate-card?model=nova-frontier-1", nil)
+	rr := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), `"prompt_rate_per_mtok":80000`) {
+		t.Fatalf("GET /v1/rate-card?model=nova-frontier-1 = (%d, %s)", rr.Code, rr.Body.String())
 	}
 
 	badCases := map[string]string{

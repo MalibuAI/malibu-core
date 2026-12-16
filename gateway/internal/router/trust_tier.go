@@ -131,7 +131,7 @@ func (s *Server) teeRouteFor(model string) (string, bool) {
 		base = strings.TrimSpace(baseCfg.ID)
 	} else if config.IsPoolModelID(config.StripMalibuModelPrefix(model)) {
 		return "", false
-	} else if key, ok := config.CatalogKeyForPublicModelID(model); ok {
+	} else if key, ok := s.policy().CatalogKeyForPublicModelID(model); ok {
 		base = key
 	} else {
 		base = strings.TrimPrefix(strings.TrimSpace(model), "malibu/")

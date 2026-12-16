@@ -283,6 +283,20 @@ func (p *RuntimePolicy) KnownDemandModelID(model string) bool {
 	return config.KnownDemandModelIDWithOverlay(model, p.demandModelNormSet, p.PublicModelIDs)
 }
 
+// CatalogKeyForPublicModelID resolves an exact public model ID (with optional
+// leading malibu/) to its canonical catalog key, checking compiled IDs first
+// and then the signed runtime policy overlay.
+func (p *RuntimePolicy) CatalogKeyForPublicModelID(model string) (string, bool) {
+	if key, ok := config.CatalogKeyForPublicModelID(model); ok {
+		return key, true
+	}
+	if p == nil || len(p.PublicModelIDs) == 0 {
+		return "", false
+	}
+	key, ok := p.PublicModelIDs[config.StripMalibuModelPrefix(model)]
+	return key, ok
+}
+
 func runtimePolicyFromConfig(cfg config.Config) *RuntimePolicy {
 	p := &RuntimePolicy{
 		Limits:                  cloneLimitsConfig(cfg.Limits),

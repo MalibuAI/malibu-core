@@ -269,7 +269,7 @@ func (s *Server) isModelSharedExemptWithPolicy(model, accountID string, p *Runti
 	if p == nil {
 		p = s.policy()
 	}
-	rule, limited := p.normalizedSharedSlots[config.NormalizeModelKey(strings.ToUpper(model))]
+	rule, limited := p.normalizedSharedSlots[p.NormalizeModelKey(strings.ToUpper(model))]
 	if !limited {
 		return false
 	}
@@ -300,7 +300,7 @@ func (s *Server) acquireModelSlotForWithPolicy(ctx context.Context, model, accou
 	if p == nil {
 		p = s.policy()
 	}
-	norm := config.NormalizeModelKey(strings.ToUpper(model))
+	norm := p.NormalizeModelKey(strings.ToUpper(model))
 	rule, limited := p.normalizedSharedSlots[norm]
 	if !limited {
 		return func() {}, nil

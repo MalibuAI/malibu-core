@@ -39,6 +39,11 @@ func TestQuantizationPrecisionRank(t *testing.T) {
 	if got := routing.QuantizationPrecisionRank(pArtifactFP8); got != routing.QuantizationPrecisionRank(pFP8) {
 		t.Fatalf("artifact-bound FP8 rank = %v, want %v", got, routing.QuantizationPrecisionRank(pFP8))
 	}
+	// Mixed-label name (e.g. base fp16 quantized to 4bit) uses conservative lower precision.
+	pMixed := pool.Provider{ModelID: "org/Llama-3.3-70B-fp16-to-4bit"}
+	if got := routing.QuantizationPrecisionRank(pMixed); got != routing.QuantizationPrecisionRank(pQ4) {
+		t.Fatalf("mixed fp16-to-4bit rank = %v, want %v", got, routing.QuantizationPrecisionRank(pQ4))
+	}
 }
 
 func TestObjectiveAccuratePrefersHigherPrecisionAndRespectsEpsilonAndMeasuredBlocks(t *testing.T) {

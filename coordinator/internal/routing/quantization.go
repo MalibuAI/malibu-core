@@ -44,8 +44,11 @@ func parseQuantizationPrecision(raw string) (float64, bool) {
 	})
 	best := 0.0
 	found := false
+	// When an artifact name carries both a base precision and a quantized
+	// target (e.g. "model-fp16-to-4bit"), the conservative lower precision
+	// reflects the served weights.
 	record := func(v float64) {
-		if !found || v > best {
+		if !found || v < best {
 			best = v
 			found = true
 		}

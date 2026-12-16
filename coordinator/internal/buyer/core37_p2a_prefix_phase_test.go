@@ -63,8 +63,25 @@ func TestPrefixAffinityIntegratedIntoPhaseOrderScoring(t *testing.T) {
 		t.Fatalf("cold fallback: chosen=%q err=%+v, want p-cached", chosen.ProviderID, err)
 	}
 
-	// 2. With severely degraded measured perf on p-cached vs fast GPU p-fast,
+	// 2. With equal measured perf, PhaseOrder keeps p-cached strictly ahead
+	// of p-fast via the bounded +0.25 prefix-reuse bonus (1.25 vs 1.00,
+	// outside the 0.85 band).
+	for i := 0; i < routing.PerfFreshMinSamples; i++ {
+		s.perf.Observe(routing.PerfObservation{ProviderID: "p-cached", Model: "model-a", Streamed: true, PromptTokens: 200, CompletionTokens: 101, TTFTMs: 100, DecodeMs: 1000, At: now})
+		s.perf.Observe(routing.PerfObservation{ProviderID: "p-fast", Model: "model-a", Streamed: true, PromptTokens: 200, CompletionTokens: 101, TTFTMs: 100, DecodeMs: 1000, At: now})
+	}
+	stateComparable := &forwardState{}
+	chosen, err = s.selectProviderExcluding(context.Background(), "rid-comparable", req, hdr, nil, "2026-12-16", stateComparable)
+	if err != nil || chosen.ProviderID != "p-cached" {
+		t.Fatalf("comparable cached node: chosen=%q err=%+v, want p-cached", chosen.ProviderID, err)
+	}
+	if stateComparable.routeDecision == nil || stateComparable.routeDecision.basis != routing.BasisMeasured {
+		t.Fatalf("expected BasisMeasured on comparable cached win, got %+v", stateComparable.routeDecision)
+	}
+
+	// 3. With severely degraded measured perf on p-cached vs fast GPU p-fast,
 	// PhaseOrder overrides prefix affinity instead of unconditionally bypassing.
+	s.perf = routing.NewPerfStore()
 	for i := 0; i < routing.PerfFreshMinSamples; i++ {
 		s.perf.Observe(routing.PerfObservation{ProviderID: "p-cached", Model: "model-a", Streamed: true, PromptTokens: 200, CompletionTokens: 101, TTFTMs: 2000, DecodeMs: 10000, At: now})
 		s.perf.Observe(routing.PerfObservation{ProviderID: "p-fast", Model: "model-a", Streamed: true, PromptTokens: 200, CompletionTokens: 101, TTFTMs: 40, DecodeMs: 500, At: now})

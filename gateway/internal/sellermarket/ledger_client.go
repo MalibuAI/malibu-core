@@ -19,13 +19,14 @@ import (
 // balances, payout wallets and payouts. It sends only the Gateway-derived
 // seller_account_id.
 const (
-	LedgerPathWallet   = "/internal/seller-ledger/wallet"
-	LedgerPathSummary  = "/internal/seller-ledger/summary"
-	LedgerPathPayouts  = "/internal/seller-ledger/payouts"
-	LedgerPathWithdraw = "/internal/seller-ledger/payouts/withdraw"
-	LedgerPathAccounts = "/internal/seller-ledger/accounts"
-	LedgerPathConfig   = "/internal/seller-ledger/config"
-	LedgerPathFreeze   = "/internal/seller-ledger/freeze"
+	LedgerPathWallet         = "/internal/seller-ledger/wallet"
+	LedgerPathSummary        = "/internal/seller-ledger/summary"
+	LedgerPathPayouts        = "/internal/seller-ledger/payouts"
+	LedgerPathWithdraw       = "/internal/seller-ledger/payouts/withdraw"
+	LedgerPathConvertCredits = "/internal/seller-ledger/convert-credits"
+	LedgerPathAccounts       = "/internal/seller-ledger/accounts"
+	LedgerPathConfig         = "/internal/seller-ledger/config"
+	LedgerPathFreeze         = "/internal/seller-ledger/freeze"
 
 	DefaultLedgerTimeout = 10 * time.Second
 	MaxLedgerListLimit   = 200
@@ -104,6 +105,7 @@ type LedgerSummary struct {
 	TotalEarned      int64           `json:"total_earned_credits"`
 	InFlightCredits  int64           `json:"in_flight_credits"`
 	PaidCredits      int64           `json:"paid_credits"`
+	ConvertedCredits int64           `json:"converted_credits"`
 	MinPayoutCredits int64           `json:"min_payout_credits"`
 	HoldWindowHours  int             `json:"hold_window_hours"`
 	RecentEarnings   []LedgerEarning `json:"recent_earnings"`
@@ -136,6 +138,22 @@ type WithdrawRequest struct {
 	ExpectedPayoutAddress string
 	AmountCredits         int64
 	Mode                  string
+}
+
+// ConvertCreditsRequest is a seller-initiated API-credit conversion request (SPEC-005 H.2).
+type ConvertCreditsRequest struct {
+	IdempotencyKey string
+	AmountCredits  int64
+}
+
+// LedgerCreditConversion mirrors Coordinator billing.SellerCreditConversion.
+type LedgerCreditConversion struct {
+	ConversionID    string `json:"conversion_id"`
+	SellerAccountID string `json:"seller_account_id"`
+	AmountCredits   int64  `json:"amount_credits"`
+	PromoGrantID    string `json:"promo_grant_id"`
+	IdempotencyKey  string `json:"idempotency_key"`
+	CreatedAtUTC    string `json:"created_at_utc"`
 }
 
 // LedgerError is a seller-facing error derived from a Coordinator response.
@@ -185,6 +203,9 @@ var ledgerPassthrough = map[string]LedgerError{
 	"seller_transfer_verifier_unavailable": {http.StatusServiceUnavailable, "server_error", "seller_transfer_verifier_unavailable", "Payouts are temporarily unavailable"},
 	// SPEC-056-R009: a frozen seller sees only this fixed text.
 	"seller_frozen": {http.StatusLocked, "permission_error", "seller_frozen", "Payouts are paused while Malibu reviews your account; contact support to request review"},
+	"seller_credit_convert_requires_console_account": {http.StatusForbidden, "permission_error", "seller_credit_convert_requires_console_account", "Sign in with a Malibu Console account to convert earnings into API credits"},
+	"seller_credit_convert_minimum_not_met":          {http.StatusBadRequest, "invalid_request_error", "seller_credit_convert_minimum_not_met", "Credit conversions start at $0.01 available"},
+	"seller_credit_convert_idempotency_conflict":     {http.StatusConflict, "invalid_request_error", "seller_credit_convert_idempotency_conflict", "That conversion key was already used for a different amount"},
 }
 
 // LedgerClient calls the Coordinator seller ledger with the Gateway service token.
@@ -311,6 +332,29 @@ func (c *LedgerClient) Withdraw(ctx context.Context, sellerAccountID string, req
 	}
 	if out.SellerAccountID != sellerAccountID || out.PayoutID == "" {
 		return LedgerPayout{}, unavailable()
+	}
+	return out, nil
+}
+
+// ConvertCredits proxies POST /internal/seller-ledger/convert-credits (SPEC-005 Appendix H.2).
+func (c *LedgerClient) ConvertCredits(ctx context.Context, sellerAccountID string, req ConvertCreditsRequest) (LedgerCreditConversion, error) {
+	idem := strings.TrimSpace(req.IdempotencyKey)
+	if idem == "" || len(idem) > 128 || req.AmountCredits < 0 {
+		return LedgerCreditConversion{}, &LedgerError{http.StatusBadRequest, "invalid_request_error", "seller_ledger_invalid", "idempotency_key is required and amount_credits must not be negative"}
+	}
+	body := map[string]any{
+		"seller_account_id": sellerAccountID,
+		"idempotency_key":   idem,
+	}
+	if req.AmountCredits > 0 {
+		body["amount_credits"] = req.AmountCredits
+	}
+	var out LedgerCreditConversion
+	if err := c.post(ctx, LedgerPathConvertCredits, sellerAccountID, body, &out); err != nil {
+		return LedgerCreditConversion{}, err
+	}
+	if out.SellerAccountID != sellerAccountID || out.ConversionID == "" || out.AmountCredits <= 0 {
+		return LedgerCreditConversion{}, unavailable()
 	}
 	return out, nil
 }

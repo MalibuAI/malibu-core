@@ -1,6 +1,6 @@
 # SPEC-056 - Seller API-Key & Quota Marketplace
 
-**Version:** 0.4.13
+**Version:** 0.4.14
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/MalibuAI/malibu-core/issues/212
@@ -9,7 +9,7 @@ Issue: https://github.com/MalibuAI/malibu-core/issues/212
 {
   "spec_id": "SPEC-056",
   "title": "Seller API-Key & Quota Marketplace",
-  "version": "0.4.13",
+  "version": "0.4.14",
   "path": "specs/SPEC-056-seller-marketplace.md",
   "status": "draft",
   "owner": "@Augustas11",
@@ -26,7 +26,7 @@ Issue: https://github.com/MalibuAI/malibu-core/issues/212
     "verdict": "DECISION_REQUIRED",
     "owner": "@Augustas11",
     "issue": "https://github.com/Augustas11/macprovider/issues/2804",
-    "rationale": "SPEC-056 v0.4.13 expands the curated allowlist with 12 Tier 1 OpenAI-compatible providers and adds a verified boolean to ProviderSpec and GET /v1/seller/providers (R002), on main, not deployed. v0.4.12 adds Console session keys (24 h TTL, oldest-session eviction at the 20-key cap) and DELETE /v1/seller/auth/keys/current (R003), on main, not deployed. v0.4.11 adds discount pricing (whole-number 5-80% off the rate card, per model, 5% minimum fee) and server-enforced resale acknowledgements stored per offer (R003, R004), on main, not deployed. v0.4.10: the probe and passive health tell an out-of-quota provider account from a rate limit (R002, R004), on main, not deployed. v0.4.9: the Gateway R009 stolen-key report route and automatic freeze are on main, not deployed. v0.4.8: the Gateway R008 deny list is on main, not deployed. v0.4.7 lists in GET /v1/seller/providers only providers a seller can use now (R002). v0.4.6: the vault, allowlist, prober, order book, seller routing, /v1/seller/* routes and startup wiring (seller_marketplace.enabled, seller_marketplace_off kill switch) are on main with the Coordinator seller ledger (SPEC-005 Appendix H). v0.4.1 permits self_serve: true in prod under the open-beta override. v0.4.0 adds partner and open tracks, trust levels, holds and ceilings (R007), R008 and R009. On main, not deployed: the Coordinator tracks, holds and caps (v0.4.2), freeze, unfreeze and void (v0.4.3), the moving-up job (v0.4.4), the Gateway ledger reads with the seller-facing frozen flag (v0.4.5), and the Gateway order book use of R007 with ceilings and the self_serve startup gate (v0.4.6). Not implemented: R008 provider-account binding and the R009 freeze notice email."
+    "rationale": "SPEC-056 v0.4.14 adds 17 live-routable Tier 2 OpenAI-compatible routers and compute hosts (verified: false) to CuratedProviders() (R002), on main, not deployed. v0.4.13 expands the curated allowlist with 12 Tier 1 OpenAI-compatible providers and adds a verified boolean to ProviderSpec and GET /v1/seller/providers (R002), on main, not deployed. v0.4.12 adds Console session keys (24 h TTL, oldest-session eviction at the 20-key cap) and DELETE /v1/seller/auth/keys/current (R003), on main, not deployed. v0.4.11 adds discount pricing (whole-number 5-80% off the rate card, per model, 5% minimum fee) and server-enforced resale acknowledgements stored per offer (R003, R004), on main, not deployed. v0.4.10: the probe and passive health tell an out-of-quota provider account from a rate limit (R002, R004), on main, not deployed. v0.4.9: the Gateway R009 stolen-key report route and automatic freeze are on main, not deployed. v0.4.8: the Gateway R008 deny list is on main, not deployed. v0.4.7 lists in GET /v1/seller/providers only providers a seller can use now (R002). v0.4.6: the vault, allowlist, prober, order book, seller routing, /v1/seller/* routes and startup wiring (seller_marketplace.enabled, seller_marketplace_off kill switch) are on main with the Coordinator seller ledger (SPEC-005 Appendix H). v0.4.1 permits self_serve: true in prod under the open-beta override. v0.4.0 adds partner and open tracks, trust levels, holds and ceilings (R007), R008 and R009. On main, not deployed: the Coordinator tracks, holds and caps (v0.4.2), freeze, unfreeze and void (v0.4.3), the moving-up job (v0.4.4), the Gateway ledger reads with the seller-facing frozen flag (v0.4.5), and the Gateway order book use of R007 with ceilings and the self_serve startup gate (v0.4.6). Not implemented: R008 provider-account binding and the R009 freeze notice email."
   }
 }
 ```
@@ -135,6 +135,11 @@ change to buyer pricing.
   routed to seller offers, so international endpoints such as
   `dashscope.aliyuncs.com` do not introduce new data-residency exposure for
   protected tiers.
+- v0.4.14 Tier 2 additions (17 live-routable OpenAI-compatible routers and
+  compute hosts, static HTTPS host allowlist, `verified: false`): `baseten`,
+  `ollama_cloud`, `morpheus`, `cheaperinference`, `jatevo`, `aiflow`,
+  `dolphin`, `blazeapi`, `inferhub`, `neuralwatt`, `oneapi`, `orbio`,
+  `pareto_inference`, `dot`, `zerog_compute`, `nararouter`, and `softforge`.
 - Each item in `GET /v1/seller/providers` `providers[]` has the JSON shape:
   `{"id", "name", "category", "base_url", "live_routing_supported", "verified", "key_prefix_hint", "requires_region", "allowed_regions", "supported_models": [{"model_id", "display_name"}]}`.
 - `anthropic` (direct `api.anthropic.com`) MUST stay
@@ -814,6 +819,13 @@ None yet.
 
 ## 8. Changelog and history
 
+- 0.4.14 (2026-12-16): Added 17 live-routable Tier 2 OpenAI-compatible
+  routers and compute hosts (`baseten`, `ollama_cloud`, `morpheus`,
+  `cheaperinference`, `jatevo`, `aiflow`, `dolphin`, `blazeapi`, `inferhub`,
+  `neuralwatt`, `oneapi`, `orbio`, `pareto_inference`, `dot`,
+  `zerog_compute`, `nararouter`, `softforge`), all with `verified: false`
+  (R002). Total allowlist is now 40 entries (39 live-routable + direct
+  `anthropic` hidden). On `main`, not deployed.
 - 0.4.13 (2026-12-16): Added 12 live-routable Tier 1 OpenAI-compatible
   providers (`zai_coding`, `groq`, `mistral`, `alibaba_dashscope_cn`,
   `meta_llama`, `akashml`, `concentrate`, `bankr`, `uncensored_ai`, `mordiem`,

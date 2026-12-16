@@ -23,6 +23,11 @@ func TestSellerProvidersPublicListHidesDeadEnds(t *testing.T) {
 		"groq": true, "alibaba_dashscope_cn": true,
 		"akashml": false, "concentrate": false, "bankr": false,
 		"uncensored_ai": false, "mordiem": false, "engy": false, "capminal": false,
+		"baseten": false, "ollama_cloud": false, "morpheus": false, "cheaperinference": false,
+		"jatevo": false, "aiflow": false, "dolphin": false, "blazeapi": false,
+		"inferhub": false, "neuralwatt": false, "oneapi": false, "orbio": false,
+		"pareto_inference": false, "dot": false, "zerog_compute": false,
+		"nararouter": false, "softforge": false,
 	}
 	listed := map[string]bool{}
 	for _, p := range out {
@@ -63,6 +68,10 @@ func TestSellerProvidersPublicListHidesDeadEnds(t *testing.T) {
 		"openai", "google_ai_studio", "openrouter", "aws_bedrock_mantle", "venice", "together",
 		"groq", "alibaba_dashscope_cn", "akashml", "concentrate", "bankr",
 		"uncensored_ai", "mordiem", "engy", "capminal",
+		"baseten", "ollama_cloud", "morpheus", "cheaperinference", "jatevo",
+		"aiflow", "dolphin", "blazeapi", "inferhub", "neuralwatt",
+		"oneapi", "orbio", "pareto_inference", "dot", "zerog_compute",
+		"nararouter", "softforge",
 	} {
 		if !listed[id] {
 			t.Errorf("%s missing from the public list", id)

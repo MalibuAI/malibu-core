@@ -87,6 +87,10 @@ func TestCuratedProvidersAndSSRFGuard(t *testing.T) {
 		"openrouter", "together", "fireworks", "deepseek",
 		"groq", "akashml", "concentrate", "bankr",
 		"uncensored_ai", "mordiem", "engy", "capminal",
+		"baseten", "ollama_cloud", "morpheus", "cheaperinference", "jatevo",
+		"aiflow", "dolphin", "blazeapi", "inferhub", "neuralwatt",
+		"oneapi", "orbio", "pareto_inference", "dot", "zerog_compute",
+		"nararouter", "softforge",
 	}
 	byID := make(map[string]ProviderSpec, len(providers))
 	for _, p := range providers {
@@ -372,7 +376,11 @@ func TestDynamicCatalogProviderMappingAndProtocolGuard(t *testing.T) {
 		t.Fatalf("expected groq not mapped to deepseek, got %q", got)
 	}
 	// Open-weights gateways (engy, uncensored_ai, akashml) must not be advertised for proprietary labs.
-	for _, ow := range []string{"engy", "uncensored_ai", "akashml"} {
+	for _, ow := range []string{
+		"engy", "uncensored_ai", "akashml",
+		"baseten", "ollama_cloud", "morpheus", "cheaperinference", "jatevo",
+		"dolphin", "inferhub", "neuralwatt", "pareto_inference", "zerog_compute", "softforge",
+	} {
 		if got := findUp(byID[ow], "anthropic/claude-opus-5.5"); got != "" {
 			t.Fatalf("expected open-weights gateway %s not mapped to anthropic, got %q", ow, got)
 		}

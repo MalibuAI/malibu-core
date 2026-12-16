@@ -136,6 +136,10 @@ func TestKeyPrefixHints(t *testing.T) {
 		"aws_bedrock_mantle": "", "venice": "", "together": "",
 		"akashml": "", "concentrate": "", "bankr": "",
 		"uncensored_ai": "", "mordiem": "", "engy": "", "capminal": "",
+		"baseten": "", "ollama_cloud": "", "morpheus": "", "cheaperinference": "",
+		"jatevo": "", "aiflow": "", "dolphin": "", "blazeapi": "", "inferhub": "",
+		"neuralwatt": "", "oneapi": "", "orbio": "", "pareto_inference": "",
+		"dot": "", "zerog_compute": "", "nararouter": "", "softforge": "",
 	}
 	for _, p := range CuratedProviders() {
 		hint, ok := want[p.ID]

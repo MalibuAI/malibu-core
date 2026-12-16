@@ -318,6 +318,161 @@ func CuratedProviders() []ProviderSpec {
 			LiveRoutingSupported: true,
 			Verified:             false,
 		},
+
+		// Tier 2 OpenAI-compatible routers and compute hosts (Verified: false)
+		{
+			ID:                   "baseten",
+			Name:                 "Baseten",
+			Category:             ProviderCategoryCloudAggregator,
+			BaseURL:              "https://inference.baseten.co/v1",
+			RouteKind:            RouteKindOpenAI,
+			LiveRoutingSupported: true,
+			Verified:             false,
+		},
+		{
+			ID:                   "ollama_cloud",
+			Name:                 "Ollama Cloud",
+			Category:             ProviderCategoryCloudAggregator,
+			BaseURL:              "https://ollama.com/v1",
+			RouteKind:            RouteKindOpenAI,
+			LiveRoutingSupported: true,
+			Verified:             false,
+		},
+		{
+			ID:                   "morpheus",
+			Name:                 "Morpheus",
+			Category:             ProviderCategoryCloudAggregator,
+			BaseURL:              "https://api.mor.org/api/v1",
+			RouteKind:            RouteKindOpenAI,
+			LiveRoutingSupported: true,
+			Verified:             false,
+		},
+		{
+			ID:                   "cheaperinference",
+			Name:                 "CheaperInference",
+			Category:             ProviderCategoryCloudAggregator,
+			BaseURL:              "https://api.cheaperinference.com/v1",
+			RouteKind:            RouteKindOpenAI,
+			LiveRoutingSupported: true,
+			Verified:             false,
+		},
+		{
+			ID:                   "jatevo",
+			Name:                 "Jatevo",
+			Category:             ProviderCategoryCloudAggregator,
+			BaseURL:              "https://jatevo.ai/v1",
+			RouteKind:            RouteKindOpenAI,
+			LiveRoutingSupported: true,
+			Verified:             false,
+		},
+		{
+			ID:                   "aiflow",
+			Name:                 "Aiflow / Arcflow",
+			Category:             ProviderCategoryCloudAggregator,
+			BaseURL:              "https://api.tryaiflow.io/v1",
+			RouteKind:            RouteKindOpenAI,
+			LiveRoutingSupported: true,
+			Verified:             false,
+		},
+		{
+			ID:                   "dolphin",
+			Name:                 "Dolphin",
+			Category:             ProviderCategoryCloudAggregator,
+			BaseURL:              "https://lighthouse.dphn.ai/run/text-v/v1",
+			RouteKind:            RouteKindOpenAI,
+			LiveRoutingSupported: true,
+			Verified:             false,
+		},
+		{
+			ID:                   "blazeapi",
+			Name:                 "BlazeAPI",
+			Category:             ProviderCategoryCloudAggregator,
+			BaseURL:              "https://api.blazeapi.org/paid/v1",
+			RouteKind:            RouteKindOpenAI,
+			LiveRoutingSupported: true,
+			Verified:             false,
+		},
+		{
+			ID:                   "inferhub",
+			Name:                 "InferHub",
+			Category:             ProviderCategoryCloudAggregator,
+			BaseURL:              "https://api.inferhub.dev/v1",
+			RouteKind:            RouteKindOpenAI,
+			LiveRoutingSupported: true,
+			Verified:             false,
+		},
+		{
+			ID:                   "neuralwatt",
+			Name:                 "NeuralWatt",
+			Category:             ProviderCategoryCloudAggregator,
+			BaseURL:              "https://api.neuralwatt.com/v1",
+			RouteKind:            RouteKindOpenAI,
+			LiveRoutingSupported: true,
+			Verified:             false,
+		},
+		{
+			ID:                   "oneapi",
+			Name:                 "OneAPI",
+			Category:             ProviderCategoryCloudAggregator,
+			BaseURL:              "https://api.oneapi.id/v1",
+			RouteKind:            RouteKindOpenAI,
+			LiveRoutingSupported: true,
+			Verified:             false,
+		},
+		{
+			ID:                   "orbio",
+			Name:                 "Orbio",
+			Category:             ProviderCategoryCloudAggregator,
+			BaseURL:              "https://api.orbio.so/api/v1",
+			RouteKind:            RouteKindOpenAI,
+			LiveRoutingSupported: true,
+			Verified:             false,
+		},
+		{
+			ID:                   "pareto_inference",
+			Name:                 "Pareto Inference",
+			Category:             ProviderCategoryCloudAggregator,
+			BaseURL:              "https://api.paretoinference.com/v1",
+			RouteKind:            RouteKindOpenAI,
+			LiveRoutingSupported: true,
+			Verified:             false,
+		},
+		{
+			ID:                   "dot",
+			Name:                 "Dot",
+			Category:             ProviderCategoryCloudAggregator,
+			BaseURL:              "https://api.usedot.xyz/agent/v1",
+			RouteKind:            RouteKindOpenAI,
+			LiveRoutingSupported: true,
+			Verified:             false,
+		},
+		{
+			ID:                   "zerog_compute",
+			Name:                 "0G Compute Router",
+			Category:             ProviderCategoryCloudAggregator,
+			BaseURL:              "https://router-api.0g.ai/v1",
+			RouteKind:            RouteKindOpenAI,
+			LiveRoutingSupported: true,
+			Verified:             false,
+		},
+		{
+			ID:                   "nararouter",
+			Name:                 "NaraRouter",
+			Category:             ProviderCategoryCloudAggregator,
+			BaseURL:              "https://router.bynara.id/v1",
+			RouteKind:            RouteKindOpenAI,
+			LiveRoutingSupported: true,
+			Verified:             false,
+		},
+		{
+			ID:                   "softforge",
+			Name:                 "SoftForge",
+			Category:             ProviderCategoryCloudAggregator,
+			BaseURL:              "https://softforge.cc/v1",
+			RouteKind:            RouteKindOpenAI,
+			LiveRoutingSupported: true,
+			Verified:             false,
+		},
 	}
 }
 
@@ -439,8 +594,15 @@ func BuildCatalogProviders(catalog []CatalogModelHint) []ProviderSpec {
 	// catalog models. These are candidates only: every offer must still pass
 	// Prober.ProbeModel (live completion + reported model match) before entering
 	// the routing order book, so unserved models cannot be listed.
-	multiAggregators := []string{"openrouter", "concentrate", "bankr", "mordiem", "capminal"}
-	openWeightsAggregators := []string{"akashml", "uncensored_ai", "engy"}
+	multiAggregators := []string{
+		"openrouter", "concentrate", "bankr", "mordiem", "capminal",
+		"aiflow", "blazeapi", "oneapi", "orbio", "dot", "nararouter",
+	}
+	openWeightsAggregators := []string{
+		"akashml", "uncensored_ai", "engy",
+		"baseten", "ollama_cloud", "morpheus", "cheaperinference", "jatevo",
+		"dolphin", "inferhub", "neuralwatt", "pareto_inference", "zerog_compute", "softforge",
+	}
 	addMany := func(ids []string, pm ProviderModel) {
 		for _, id := range ids {
 			addModel(id, pm, false)

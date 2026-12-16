@@ -103,7 +103,7 @@ func ReorderMeasured(candidates []pool.Provider, objective Objective, w Weights)
 	sameBlock := func(a, b pool.Provider) bool {
 		switch objective {
 		case ObjectiveAccurate:
-			return a.ModelParamsB == b.ModelParamsB
+			return a.ModelParamsB == b.ModelParamsB && QuantizationPrecisionRank(a) == QuantizationPrecisionRank(b)
 		default:
 			return true
 		}

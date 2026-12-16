@@ -460,8 +460,11 @@ Objective semantics:
 - `fast`: choose the highest effective throughput
   (`throughput_tps_estimate * tier_weight`), then fewer `slots_free`, then
   SPEC-002 deterministic or SPEC-004 randomized tiebreak.
-- `accurate`: choose highest `model_params_b`, then effective throughput, then
-  tiebreak.
+- `accurate`: choose highest `model_params_b`, then highest quantization
+  precision (`QuantizationPrecisionRank`: BF16/FP16 > FP8/8-bit > 6-bit >
+  5-bit > 4-bit/default > 3-bit > 2-bit, amended #37 P2a), then effective
+  throughput, then tiebreak. Epsilon cohorts and measured-throughput reordering
+  preserve `(model_params_b, quantization_precision)` equivalence.
 - `balanced`: choose the highest normalized score over the eligible candidate
   set:
 
@@ -624,7 +627,8 @@ The epsilon cohort is defined per objective:
   candidates whose effective throughput is within `routing.tiebreak_epsilon` of
   the best effective throughput enter the cohort;
 - `fast`: candidates whose effective throughput is within epsilon of the best;
-- `accurate`: candidates whose `model_params_b` is within epsilon of the best;
+- `accurate`: candidates whose `model_params_b` and quantization precision rank
+  are both within epsilon of the best (#37 P2a);
 - `balanced`: candidates whose balanced score is within epsilon of the best.
 
 The implementation MUST document whether epsilon is absolute or relative for

@@ -12,7 +12,7 @@ import (
 // #266 deferred refactor):
 //
 //	"fast"      → effective_throughput desc, slots_free asc tiebreak
-//	"accurate"  → model_params_b desc, then eff_tps desc, then slots_free asc
+//	"accurate"  → model_params_b desc, quantization precision desc, eff_tps desc, slots_free asc
 //	"balanced"  → BalancedScores desc, slots_free asc tiebreak
 //	default     → non-saturated (slots_free > 0) first, effective_throughput desc,
 //	              slots_free desc tiebreak (headroom-aware; herding is bounded by
@@ -69,15 +69,20 @@ func SortCandidatesWithScores(candidates []pool.Provider, objective Objective, w
 		return nil
 	case ObjectiveAccurate:
 		sort.SliceStable(candidates, func(i, j int) bool {
-			if candidates[i].ModelParamsB == candidates[j].ModelParamsB {
-				ti := EffectiveThroughput(candidates[i], weights)
-				tj := EffectiveThroughput(candidates[j], weights)
-				if ti != tj {
-					return ti > tj
-				}
-				return candidates[i].SlotsFree < candidates[j].SlotsFree
+			if candidates[i].ModelParamsB != candidates[j].ModelParamsB {
+				return candidates[i].ModelParamsB > candidates[j].ModelParamsB
 			}
-			return candidates[i].ModelParamsB > candidates[j].ModelParamsB
+			qi := QuantizationPrecisionRank(candidates[i])
+			qj := QuantizationPrecisionRank(candidates[j])
+			if qi != qj {
+				return qi > qj
+			}
+			ti := EffectiveThroughput(candidates[i], weights)
+			tj := EffectiveThroughput(candidates[j], weights)
+			if ti != tj {
+				return ti > tj
+			}
+			return candidates[i].SlotsFree < candidates[j].SlotsFree
 		})
 		return nil
 	case ObjectiveBalanced:

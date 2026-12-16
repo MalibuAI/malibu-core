@@ -43,12 +43,13 @@ func (s *Server) economicsSnapshotForModel(model string) economicsSnapshot {
 	}
 }
 
-// CurrentRewardsConfig returns the active live rewards configuration snapshot.
+// CurrentRewardsConfig returns the active live rewards configuration snapshot
+// merged with billing.routed_rate_card for routed-only models.
 func (s *Server) CurrentRewardsConfig() config.RewardsConfig {
 	s.economicsMu.RLock()
 	defer s.economicsMu.RUnlock()
-	_, cfg, _ := s.billingState()
-	return cfg
+	_, cfg, routed, _ := s.billingStateWithRouted()
+	return billing.EffectiveRewardsConfig(cfg, routed)
 }
 
 // rateCardServeState is what /v1/rate-card(.sig) serve: the signed feed pair

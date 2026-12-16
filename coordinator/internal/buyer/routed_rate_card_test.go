@@ -162,6 +162,9 @@ func TestRateCardProjectsRoutedRowsAndInvalidatesCache(t *testing.T) {
 	if snap := srv.economicsSnapshotForModel("grok-4.7"); snap.rateEntry.PromptCreditsPerMtok != 120000 {
 		t.Fatalf("economicsSnapshotForModel = %+v, want 120000", snap.rateEntry)
 	}
+	if got := srv.CurrentRewardsConfig().RateCard["grok-4.7"]; got.PromptCreditsPerMtok != 120000 {
+		t.Fatalf("CurrentRewardsConfig = %+v, want 120000", got)
+	}
 
 	// SIGHUP-style PublishEconomicsWithRouted invalidates cache & updates prices.
 	routedV2 := config.RoutedRateCard{

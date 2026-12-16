@@ -199,8 +199,8 @@ func (s *Server) handleRateCard(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	includeRouted := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("include_routed")), "true") ||
-		strings.TrimSpace(r.URL.Query().Get("include_routed")) == "1"
+	includeRoutedRaw := strings.TrimSpace(r.URL.Query().Get("include_routed"))
+	includeRouted := strings.EqualFold(includeRoutedRaw, "true") || includeRoutedRaw == "1"
 	if served.feeds.rateCardEnabled() {
 		if !includeRouted || len(served.routed) == 0 {
 			s.serveAutotuneFeedBytes(w, r, served.feeds.RateCardJSON, true)

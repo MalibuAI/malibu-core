@@ -62,7 +62,7 @@ func newSellerAPIEnvGitHub(t *testing.T, enabled bool, githubID string) *sellerA
 
 // newSellerAPIEnvConfig is newSellerAPIEnvGitHub with an extra config edit
 // applied after the router backend test config.
-func newSellerAPIEnvConfig(t *testing.T, enabled bool, githubID string, extra func(*config.Config)) *sellerAPIEnv {
+func newSellerAPIEnvConfig(t *testing.T, enabled bool, githubID string, extra func(*config.Config), extraOpts ...Option) *sellerAPIEnv {
 	t.Helper()
 	e := &sellerAPIEnv{}
 	prov := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -170,6 +170,7 @@ func newSellerAPIEnvConfig(t *testing.T, enabled bool, githubID string, extra fu
 			Book: sellermarket.NewOrderBook(store, vault, ledger, 0)}
 		opts = append(opts, WithSellerMarket(e.sm))
 	}
+	opts = append(opts, extraOpts...)
 	h, gw, _, cfg := newTestHarnessConfig(t, fakeOAuth{identity: auth.OAuthIdentity{ProviderUserID: githubID, Scopes: []string{"read:user"}}}, func(c *config.Config) {
 		testRouterBackendConfig(coord.URL, prov.URL)(c)
 		if extra != nil {

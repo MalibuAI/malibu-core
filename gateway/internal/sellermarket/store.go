@@ -707,6 +707,35 @@ func (s *Store) ListOffersByAccount(ctx context.Context, sellerAccountID string)
 	return scanOffers(rows)
 }
 
+// MaxAllOffersLimit is the hard cap on offers scanned in one ListAllOffers call.
+const MaxAllOffersLimit = 10000
+
+// ListAllOffers returns up to limit offers (clamped to MaxAllOffersLimit) across
+// all sellers, newest first, for operator analytics, reporting whether more
+// rows exist. Returns nil, false, nil when limit <= 0. Keys stay out of the
+// JSON form (see Offer).
+func (s *Store) ListAllOffers(ctx context.Context, limit int) ([]Offer, bool, error) {
+	if limit <= 0 {
+		return nil, false, nil
+	}
+	if limit > MaxAllOffersLimit {
+		limit = MaxAllOffersLimit
+	}
+	rows, err := s.db.QueryContext(ctx, offerSelectCols+` ORDER BY created_at DESC, id LIMIT ?`, limit+1)
+	if err != nil {
+		return nil, false, err
+	}
+	defer rows.Close()
+	offers, err := scanOffers(rows)
+	if err != nil {
+		return nil, false, err
+	}
+	if len(offers) > limit {
+		return offers[:limit], true, nil
+	}
+	return offers, false, nil
+}
+
 // ListActiveOffers returns every active, in-range offer whose key is not
 // deny-listed, for order-book reloads. The pricing and deny checks also cover
 // offers an older image left active.

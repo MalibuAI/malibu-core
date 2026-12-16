@@ -2776,7 +2776,7 @@ var gatewayRetryableByCode = map[string]bool{
 	// the per-minute probe and SIWE challenge budgets.
 	"seller_auth_unavailable": true, "seller_auth_failed": true, "seller_probe_rate_limited": true,
 	"seller_challenge_rate_limited": true, "seller_withdraw_rate_limited": true, "offers_list_failed": true,
-	"seller_denylist_unavailable": true, "seller_denylist_failed": true, "seller_reports_failed": true, "reports_busy": true,
+	"seller_denylist_unavailable": true, "seller_denylist_failed": true, "seller_reports_failed": true, "seller_analytics_failed": true, "seller_analytics_busy": true, "reports_busy": true,
 	"offer_create_failed": true, "offer_delete_failed": true, "offer_restore_failed": true,
 	"health_log_failed": true, "vault_error": true, "offer_update_failed": true, "provider_probe_failed": true,
 	"seller_ledger_unavailable": true, "seller_transfer_verifier_unavailable": true, "seller_payout_velocity_exceeded": true,

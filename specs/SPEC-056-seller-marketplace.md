@@ -1,6 +1,6 @@
 # SPEC-056 - Seller API-Key & Quota Marketplace
 
-**Version:** 0.4.10
+**Version:** 0.4.11
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/MalibuAI/malibu-core/issues/212
@@ -9,7 +9,7 @@ Issue: https://github.com/MalibuAI/malibu-core/issues/212
 {
   "spec_id": "SPEC-056",
   "title": "Seller API-Key & Quota Marketplace",
-  "version": "0.4.10",
+  "version": "0.4.11",
   "path": "specs/SPEC-056-seller-marketplace.md",
   "status": "draft",
   "owner": "@Augustas11",
@@ -26,7 +26,7 @@ Issue: https://github.com/MalibuAI/malibu-core/issues/212
     "verdict": "DECISION_REQUIRED",
     "owner": "@Augustas11",
     "issue": "https://github.com/Augustas11/macprovider/issues/2804",
-    "rationale": "SPEC-056 v0.4.10: the probe and passive health tell an out-of-quota provider account from a rate limit (R002, R004), on main, not deployed. v0.4.9: the Gateway R009 stolen-key report route and automatic freeze are on main, not deployed. v0.4.8: the Gateway R008 deny list is on main, not deployed. v0.4.7 lists in GET /v1/seller/providers only providers a seller can use now (R002). v0.4.6: the vault, allowlist, prober, order book, seller routing, /v1/seller/* routes and startup wiring (seller_marketplace.enabled, seller_marketplace_off kill switch) are on main with the Coordinator seller ledger (SPEC-005 Appendix H). v0.4.1 permits self_serve: true in prod under the open-beta override. v0.4.0 adds partner and open tracks, trust levels, holds and ceilings (R007), R008 and R009. On main, not deployed: the Coordinator tracks, holds and caps (v0.4.2), freeze, unfreeze and void (v0.4.3), the moving-up job (v0.4.4), the Gateway ledger reads with the seller-facing frozen flag (v0.4.5), and the Gateway order book use of R007 with ceilings and the self_serve startup gate (v0.4.6). Not implemented: R008 provider-account binding and the R009 freeze notice email."
+    "rationale": "SPEC-056 v0.4.11 adds discount pricing (whole-number 5-80% off the rate card, per model, 5% minimum fee) and server-enforced resale acknowledgements stored per offer (R003, R004), on main, not deployed. v0.4.10: the probe and passive health tell an out-of-quota provider account from a rate limit (R002, R004), on main, not deployed. v0.4.9: the Gateway R009 stolen-key report route and automatic freeze are on main, not deployed. v0.4.8: the Gateway R008 deny list is on main, not deployed. v0.4.7 lists in GET /v1/seller/providers only providers a seller can use now (R002). v0.4.6: the vault, allowlist, prober, order book, seller routing, /v1/seller/* routes and startup wiring (seller_marketplace.enabled, seller_marketplace_off kill switch) are on main with the Coordinator seller ledger (SPEC-005 Appendix H). v0.4.1 permits self_serve: true in prod under the open-beta override. v0.4.0 adds partner and open tracks, trust levels, holds and ceilings (R007), R008 and R009. On main, not deployed: the Coordinator tracks, holds and caps (v0.4.2), freeze, unfreeze and void (v0.4.3), the moving-up job (v0.4.4), the Gateway ledger reads with the seller-facing frozen flag (v0.4.5), and the Gateway order book use of R007 with ceilings and the self_serve startup gate (v0.4.6). Not implemented: R008 provider-account binding and the R009 freeze notice email."
   }
 }
 ```
@@ -45,7 +45,7 @@ needed.
 Out of scope: Mac provider onboarding (SPEC-003), hosted connectors, and any
 change to buyer pricing.
 
-### 1.1 Implementation status (v0.4.7)
+### 1.1 Implementation status (v0.4.11)
 
 | Area | Status | Where |
 |---|---|---|
@@ -56,6 +56,7 @@ change to buyer pricing.
 | Multi-RPC Base USDC transfer verifier | on `main` | `coordinator/internal/payout/base_transfer_verifier.go` |
 | Public `/v1/seller/*` routes, `ml_seller_` keys | on `main`, off until `seller_marketplace.enabled` | R003; `gateway/internal/router/seller_api*.go` |
 | Order book, dual pricing, passive health, seller routing | on `main`, off until `seller_marketplace.enabled` | R004; `gateway/internal/sellermarket/orderbook.go`, `gateway/internal/router/router_seller.go` |
+| Discount pricing 5-80% per model, 5% fee floor, resale acknowledgements per offer | on `main`, not deployed (v0.4.11) | R003, R004; `gateway/internal/router/seller_api.go`, `gateway/internal/sellermarket/store.go` |
 | `ml_seller_` rejection on buyer routes | on `main` | R003; `gateway/internal/router/auth_helpers.go` |
 | `seller_marketplace.enabled` wiring, `seller_marketplace_off` kill switch | on `main`; enabled in `deploy/tee/docker-compose.prod.yaml` | R006; `gateway/cmd/gateway/seller_market.go`, `gateway/internal/config/seller_marketplace.go` |
 | `self_serve` switch (`true` in prod under v0.4.1 open-beta override) & `partner_accounts` (deprecated) | on `main` (v0.3.2); ledger partner track and startup gate on `main`, not deployed (v0.4.6) | R003, R004, R006; `gateway/internal/config/seller_marketplace.go`, `gateway/internal/router/seller_api.go`, `gateway/internal/sellermarket/orderbook.go` |
@@ -156,7 +157,7 @@ Contract for the public routes. On `main` since v0.2.0; no environment enables t
 | `POST` | `/v1/seller/auth/challenge` | SIWE challenge for programmatic sellers |
 | `POST` | `/v1/seller/auth/keys` | Verify SIWE, mint a scoped `ml_seller_` key |
 | `POST` | `/v1/seller/discover` | Live probe per candidate model (R002) |
-| `POST` | `/v1/seller/offers` | Create an offer (pricing mode, `cap_daily_usd`) |
+| `POST` | `/v1/seller/offers` | Create an offer (`discount_percent` or pricing mode, `cap_daily_usd`, resale acknowledgements) |
 | `GET` | `/v1/seller/offers` | List offers with status, health and cap usage |
 | `PATCH` / `DELETE` | `/v1/seller/offers/{id}` | Reprice, change cap, pause or remove |
 | `POST` | `/v1/seller/offers/{id}/check-again` | Re-probe a retired offer and reactivate it |
@@ -271,6 +272,22 @@ Contract for the public routes. On `main` since v0.2.0; no environment enables t
   aliases only.
 - Sellers MUST NOT see prompts, outputs or buyer identity.
 - Errors use `{error:{type, code, message}}`.
+- **Resale acknowledgements (v0.4.11).** `POST /v1/seller/offers` and
+  `POST /v1/seller/offers/bulk` MUST carry `ack_provider_terms: true` (the
+  seller's agreement with the provider allows reselling or sharing access to
+  the key, and the seller alone answers for the provider's terms and their
+  account standing) and `ack_persists_state: true` (the provider may keep
+  records of buyers' calls on the seller's account). A missing or `false`
+  value fails with `400 seller_terms_ack_required` before any live probe.
+  The Gateway stores, per offer, its own `terms_version`
+  (`seller_terms_version` on `GET /v1/seller/providers`) and the server time
+  of both acknowledgements (`ack_provider_terms_at`, `ack_persists_state_at`),
+  never a client-supplied time, and returns them on offer views. Offers
+  created before v0.4.11 have none. The provider list is not filtered on
+  provider-terms grounds; the seller is responsible for having the right to
+  resell. The columns are nullable and added outside the versioned
+  migrations, so `PRAGMA user_version` is unchanged and the previous release
+  still opens the database.
 - **Self-serve gate (`v0.3.2` on `main`).** `GET /v1/seller/providers` exposes
   `self_serve` (`bool`). While `seller_marketplace.self_serve` is `false`,
   non-partner accounts MUST be rejected with `403 seller_self_serve_closed` on
@@ -285,12 +302,44 @@ Contract for the public routes. On `main` since v0.2.0; no environment enables t
 
 Contract for routing. Not yet implemented in v0.1.0.
 
-- **Pricing modes.** Every offer uses one of two modes:
-  - `buyback`: the seller accepts Malibu's standard buyback factor of the
-    reference price. No manual repricing. Where that factor is published is an
-    open design point; it is not part of the SPEC-023 rate card today.
+- **Pricing modes.** The buyer always pays Malibu's rate card; the offer
+  sets the seller's share of that charge. Malibu keeps a fee of at least 5%,
+  so a seller is paid at most 95% (`marketplace_fee_bps` 500, the
+  Coordinator's max seller share). Every offer uses one of two modes:
+  - `buyback`: the seller accepts Malibu's standard buyback factor, 0.95
+    (published as `buyback_factor` on `GET /v1/seller/providers`). No manual
+    repricing.
   - `cost_multiplier`: the seller sets a multiplier of Malibu's reference price
-    in `[0.50, 0.95]` to rank earlier.
+    in `[0.20, 0.95]` to rank earlier.
+- **Discount pricing (v0.4.11).** `discount_percent`, a whole number from 5 to
+  `max_discount_percent` (`min_discount_percent` is 5; the Console pre-fills
+  `default_discount_percent`, 50; a create with no price fields is still
+  `buyback`), is the seller-facing form of `cost_multiplier`:
+  `cost_multiplier_bps = (100 - discount_percent) * 100`. A fractional value
+  fails with `400 invalid_pricing`. `max_discount_percent` is
+  `seller_marketplace.max_discount_percent` (5..80; unset means 50), and
+  `min_multiplier` follows it. It caps new prices only: stored offers keep
+  their price, and routing and earnings accept any share in `[0.20, 0.95]`.
+  The operator MUST NOT raise it above 50 until every colour, and every
+  release a rollback could return to, runs v0.4.11 or later: an older release
+  pays a stored share below 0.50 at its 0.90 buyback factor and refuses to
+  update such an offer.
+  It is accepted on `POST /v1/seller/offers`, `POST /v1/seller/offers/bulk`
+  and `PATCH /v1/seller/offers/{id}`, and MUST NOT be combined with
+  `pricing_mode` or `cost_multiplier` (`400 invalid_pricing`). On bulk create,
+  `model_discounts` (`{model_id: discount_percent}`, matched case-insensitively
+  against `models`) overrides the `discount_percent` default per model; it
+  requires `discount_percent` and names only requested models. Offer views
+  return `discount_percent` next to `cost_multiplier`. `pricing_mode` and
+  `cost_multiplier` stay accepted for existing callers, with the same floor.
+  When a JSON object repeats the same key, the last value counts.
+- **Rollout order (v0.4.11).** The Console sends `discount_percent`,
+  `model_discounts` and the acknowledgements only when
+  `GET /v1/seller/providers` returns `seller_terms_version` (an older Gateway
+  refuses unknown fields), and otherwise sends `pricing_mode` and
+  `cost_multiplier`. That Console MUST be live before this Gateway is
+  deployed, because this Gateway refuses a create without the
+  acknowledgements.
 - **Seller protections:** per-offer `cap_daily_usd`, and pause or delete that
   takes effect in routing within one order-book reload (target 15–30 s). The
   daily cap applied in routing is the lower of the seller's `cap_daily_usd`
@@ -668,7 +717,12 @@ Mappings live in `specs/CONFORMANCE.json`. Every requirement maps to code on
 
 ## 5. Open gaps
 
-- R004: where the `buyback` factor is published is undecided.
+- R004: a release before v0.4.11, during a blue/green overlap or after a
+  rollback, pays an offer priced below `cost_multiplier` 0.50 at its 0.90
+  buyback factor, and pays buyback offers 0.90 instead of 0.95.
+  `seller_marketplace.max_discount_percent` stays at 50 until no such release
+  can serve; if one must serve again after it was raised, first lower it to 50
+  and pause offers with `cost_multiplier_bps < 5000`.
 - R006: the prod TEE vault-key passthroughs land with the PR that enables
   the marketplace there.
 - Every requirement stays `pending` until deployed evidence exists.
@@ -712,6 +766,18 @@ None yet.
 
 ## 8. Changelog and history
 
+- 0.4.11 (2026-12-16): Discount pricing and resale acknowledgements (R003,
+  R004). Offers price by whole-number `discount_percent` 5-80 (pre-filled 50),
+  per model on bulk create (`model_discounts`); `cost_multiplier` widens to
+  `[0.20, 0.95]` and the buyback factor rises from 0.90 to 0.95, so Malibu's
+  fee is at least 5%. New prices deeper than 50% need
+  `seller_marketplace.max_discount_percent` (default 50), raised only once no
+  older release can serve. The Console that sends the new fields must be
+  live before this Gateway. Creating an offer requires `ack_provider_terms` and
+  `ack_persists_state` (`400 seller_terms_ack_required`), stored per offer
+  with the server time and `terms_version`. `GET /v1/seller/providers` adds
+  `min_discount_percent`, `max_discount_percent`, `default_discount_percent`,
+  `marketplace_fee_bps` and `seller_terms_version`.
 - 0.4.10 (2026-12-16): The probe answers `provider_quota_exhausted` for a
   `402` or a `429` naming `insufficient_quota`, instead of `rate_limited` or
   `provider_probe_failed` (R002). Passive health records an out-of-quota

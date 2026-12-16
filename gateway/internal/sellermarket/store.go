@@ -35,11 +35,32 @@ const (
 	HealthEventProbe    = "probe_failed"
 
 	BpsDenominator = 10_000
-	// DefaultBuybackBps is the seller share under buyback pricing (90%).
-	DefaultBuybackBps = 9_000
-	// Explicit undercuts: 50%..95% (the Coordinator's max seller share).
-	MinCostMultiplierBps = 5_000
-	MaxCostMultiplierBps = 9_500
+	// MarketplaceFeeBps is Malibu's minimum fee: a seller is paid at most
+	// 95% of the buyer charge (the Coordinator's max seller share).
+	MarketplaceFeeBps = 500
+	// DefaultBuybackBps is the seller share under buyback pricing: the
+	// highest share, i.e. the smallest discount (5%).
+	DefaultBuybackBps = BpsDenominator - MarketplaceFeeBps
+	// Explicit undercuts: 20%..95% of the buyer charge, i.e. a discount of
+	// 80%..5% off Malibu's rate card.
+	MinCostMultiplierBps = 2_000
+	MaxCostMultiplierBps = BpsDenominator - MarketplaceFeeBps
+
+	// Discount pricing: a whole-number percent off Malibu's rate card that
+	// maps to cost_multiplier_bps = (100 - discount) * 100. The store and the
+	// earnings path accept the full 5..80 range; new prices deeper than
+	// SafeMaxDiscountPercent need seller_marketplace.max_discount_percent,
+	// because a release before v0.4.11 pays any stored share under 5000 bps at
+	// its 9000 buyback share (blue/green overlap or rollback).
+	MinDiscountPercent     = 5
+	MaxDiscountPercent     = 80
+	DefaultDiscountPercent = 50
+	SafeMaxDiscountPercent = 50
+
+	// SellerTermsVersion names the resale notice a seller accepts when
+	// listing an offer (ack_provider_terms, ack_persists_state). Bump it
+	// whenever the Console notice wording changes.
+	SellerTermsVersion = "2026-12-16-v1"
 
 	// CreditsPerUSD matches the Coordinator's integer micro-USD credit unit.
 	CreditsPerUSD = 1_000_000
@@ -64,7 +85,17 @@ var (
 	ErrChallengeExpired     = errors.New("challenge_expired")
 	ErrTooManySellerKeys    = errors.New("too_many_seller_keys")
 	ErrSellerKeyNotFound    = errors.New("seller_key_not_found")
+	ErrTermsAckRequired     = errors.New("seller_terms_ack_required")
 )
+
+// DiscountBps converts a whole-number discount percent (5..80) to
+// cost_multiplier_bps.
+func DiscountBps(discountPercent int) (int, bool) {
+	if discountPercent < MinDiscountPercent || discountPercent > MaxDiscountPercent {
+		return 0, false
+	}
+	return (100 - discountPercent) * 100, true
+}
 
 // Offer is a seller's listed API-key / quota offer. EncryptedKey and
 // KeyFingerprint are never serialized; only KeyLast4 is exposed.
@@ -96,6 +127,12 @@ type Offer struct {
 	LastErrorMessage    string    `json:"last_error_message,omitempty"`
 	CreatedAt           time.Time `json:"created_at"`
 	UpdatedAt           time.Time `json:"updated_at"`
+	// TermsVersion and the ack times record the resale notice the seller
+	// accepted at creation (server time). Empty for offers created before
+	// the notice existed.
+	TermsVersion       string    `json:"terms_version,omitempty"`
+	AckProviderTermsAt time.Time `json:"ack_provider_terms_at,omitzero"`
+	AckPersistsStateAt time.Time `json:"ack_persists_state_at,omitzero"`
 }
 
 // RemainingDailyCapCredits returns the remaining daily cap for day in credits,
@@ -190,6 +227,9 @@ type Store struct {
 // Blue/green colours overlap and a rollback binary refuses a newer
 // user_version, so migrations MUST stay additive and readable by the
 // previous release.
+// seller_offers also has the nullable offerAckColumns, added outside this
+// list by ensureOfferAckColumns: a migration that rebuilds seller_offers
+// MUST carry them.
 var storeMigrations = []string{
 	`
 CREATE TABLE seller_offers (
@@ -307,6 +347,10 @@ func OpenStore(ctx context.Context, path string) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	if err := s.ensureOfferAckColumns(ctx); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
 	if _, err := db.ExecContext(ctx, groupSpendSchema); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("create seller group spend table: %w", err)
@@ -345,6 +389,35 @@ func (s *Store) migrate(ctx context.Context) error {
 		if v != len(storeMigrations) {
 			if _, err := conn.ExecContext(ctx, fmt.Sprintf(`PRAGMA user_version = %d`, len(storeMigrations))); err != nil {
 				return fmt.Errorf("record seller marketplace schema version: %w", err)
+			}
+		}
+		return nil
+	})
+}
+
+// offerAckColumns are nullable seller_offers columns added outside the
+// versioned migrations, so PRAGMA user_version is unchanged and the previous
+// release (which names its columns) still opens and writes the database.
+var offerAckColumns = []struct{ name, ddl string }{
+	{"terms_version", "TEXT"},
+	{"ack_provider_terms_at", "INTEGER CHECK(ack_provider_terms_at IS NULL OR typeof(ack_provider_terms_at) = 'integer')"},
+	{"ack_persists_state_at", "INTEGER CHECK(ack_persists_state_at IS NULL OR typeof(ack_persists_state_at) = 'integer')"},
+}
+
+// ensureOfferAckColumns adds any missing offerAckColumns. It runs in an
+// immediate transaction so two colours starting together do not race.
+func (s *Store) ensureOfferAckColumns(ctx context.Context) error {
+	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		for _, c := range offerAckColumns {
+			var n int
+			if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('seller_offers') WHERE name = ?`, c.name).Scan(&n); err != nil {
+				return fmt.Errorf("read seller_offers columns: %w", err)
+			}
+			if n > 0 {
+				continue
+			}
+			if _, err := conn.ExecContext(ctx, "ALTER TABLE seller_offers ADD COLUMN "+c.name+" "+c.ddl); err != nil {
+				return fmt.Errorf("add seller_offers.%s: %w", c.name, err)
 			}
 		}
 		return nil
@@ -404,6 +477,10 @@ func (s *Store) CreateOffer(ctx context.Context, o Offer) (Offer, error) {
 	if !validCapDailyCredits(o.CapDailyCredits) {
 		return Offer{}, fmt.Errorf("%w: cap_daily_credits must be between 0 and %d", ErrInvalidOffer, MaxCapDailyCredits)
 	}
+	// Every new offer carries the seller's resale acknowledgements.
+	if o.TermsVersion == "" || o.AckProviderTermsAt.IsZero() || o.AckPersistsStateAt.IsZero() {
+		return Offer{}, ErrTermsAckRequired
+	}
 	o.RPMCap = max(o.RPMCap, 0)
 	o.ConcurrencyCap = max(o.ConcurrencyCap, 0)
 	// Offers are created only after a successful live probe.
@@ -421,13 +498,15 @@ INSERT INTO seller_offers (
 	encrypted_key, key_fingerprint, key_last4, pricing_mode, cost_multiplier_bps,
 	cap_daily_credits, daily_spent_credits, daily_spent_day, rpm_cap, concurrency_cap,
 	status, healthy, consecutive_failures, first_failure_at, backoff_until,
-	last_error_code, last_error_status, last_error_message, created_at, updated_at
-) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, 1, 0, '', '', '', 0, '', ?, ?
+	last_error_code, last_error_status, last_error_message, created_at, updated_at,
+	terms_version, ack_provider_terms_at, ack_persists_state_at
+) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, 1, 0, '', '', '', 0, '', ?, ?, ?, ?, ?
 WHERE NOT EXISTS (SELECT 1 FROM seller_credential_denylist WHERE key_fingerprint = ? AND removed_at = '')`,
 		o.ID, o.SellerAccountID, o.ProviderID, o.BaseURL, o.RouteKind, o.Model, o.UpstreamModel,
 		o.EncryptedKey, o.KeyFingerprint, o.KeyLast4, o.PricingMode, o.CostMultiplierBps,
 		o.CapDailyCredits, o.DailySpentDay, o.RPMCap, o.ConcurrencyCap,
 		o.Status, formatFixedTime(o.CreatedAt), formatFixedTime(o.UpdatedAt),
+		o.TermsVersion, o.AckProviderTermsAt.Unix(), o.AckPersistsStateAt.Unix(),
 		o.KeyFingerprint,
 	)
 	if err != nil {
@@ -1133,7 +1212,8 @@ SELECT id, seller_account_id, provider_id, base_url, route_kind, model, upstream
        encrypted_key, key_fingerprint, key_last4, pricing_mode, cost_multiplier_bps,
        cap_daily_credits, daily_spent_credits, daily_spent_day, rpm_cap, concurrency_cap,
        status, healthy, consecutive_failures, first_failure_at, backoff_until,
-       last_error_code, last_error_status, last_error_message, created_at, updated_at
+       last_error_code, last_error_status, last_error_message, created_at, updated_at,
+       terms_version, ack_provider_terms_at, ack_persists_state_at
 FROM seller_offers`
 
 type rowScanner interface {
@@ -1144,14 +1224,24 @@ func scanOffer(row rowScanner) (Offer, error) {
 	var o Offer
 	var healthy int
 	var firstFail, backoff, created, updated string
+	var termsVersion sql.NullString
+	var ackTerms, ackState sql.NullInt64
 	if err := row.Scan(
 		&o.ID, &o.SellerAccountID, &o.ProviderID, &o.BaseURL, &o.RouteKind, &o.Model, &o.UpstreamModel,
 		&o.EncryptedKey, &o.KeyFingerprint, &o.KeyLast4, &o.PricingMode, &o.CostMultiplierBps,
 		&o.CapDailyCredits, &o.DailySpentCredits, &o.DailySpentDay, &o.RPMCap, &o.ConcurrencyCap,
 		&o.Status, &healthy, &o.ConsecutiveFailures, &firstFail, &backoff,
 		&o.LastErrorCode, &o.LastErrorStatus, &o.LastErrorMessage, &created, &updated,
+		&termsVersion, &ackTerms, &ackState,
 	); err != nil {
 		return Offer{}, err
+	}
+	o.TermsVersion = termsVersion.String
+	if ackTerms.Valid && ackTerms.Int64 > 0 {
+		o.AckProviderTermsAt = time.Unix(ackTerms.Int64, 0).UTC()
+	}
+	if ackState.Valid && ackState.Int64 > 0 {
+		o.AckPersistsStateAt = time.Unix(ackState.Int64, 0).UTC()
 	}
 	o.Healthy = healthy != 0
 	o.FirstFailureAt = parseTime(firstFail)

@@ -88,7 +88,7 @@ func openSellerMarket(ctx context.Context, cfg config.Config, coordinatorClient 
 		return int64(math.Round(mc.OpenDailyCeilingUSD.For(level) * sellermarket.CreditsPerUSD))
 	}})
 	sm = &router.SellerMarket{Store: store, Vault: vault, Book: book, Prober: prober, Ledger: ledger, Client: routingClient,
-		PartnersOnly: !selfServe}
+		PartnersOnly: !selfServe, MaxDiscountPercent: mc.MaxDiscountPercent}
 	if err = book.Start(ctx); err != nil {
 		book.Stop()
 		return nil, nil, fmt.Errorf("seller order book: %w", err)

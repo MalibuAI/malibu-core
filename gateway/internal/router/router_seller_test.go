@@ -174,6 +174,7 @@ func newSellerTestEnv(t *testing.T) *sellerTestEnv {
 		ID: "off_1", SellerAccountID: "seller_wallet_test", ProviderID: "openai", BaseURL: "https://api.openai.com/v1",
 		RouteKind: sellermarket.RouteKindOpenAI, Model: sellerTestModel, UpstreamModel: "seller-upstream-model",
 		KeyFingerprint: "fp1", KeyLast4: "cdef", PricingMode: sellermarket.PricingModeCostMultiplier, CostMultiplierBps: 8000,
+		TermsVersion: sellermarket.SellerTermsVersion, AckProviderTermsAt: time.Unix(1_700_000_000, 0), AckPersistsStateAt: time.Unix(1_700_000_000, 0),
 	}
 	if o.EncryptedKey, err = vault.Encrypt(sellerTestKey, sellermarket.OfferAAD(o.SellerAccountID, o.ID, o.ProviderID, o.BaseURL)); err != nil {
 		t.Fatal(err)

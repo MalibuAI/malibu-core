@@ -38,6 +38,9 @@ func newTestBook(t *testing.T) (*OrderBook, *Store, *testClock) {
 
 func mustCreate(t *testing.T, s *Store, o Offer) Offer {
 	t.Helper()
+	if o.TermsVersion == "" {
+		o.TermsVersion, o.AckProviderTermsAt, o.AckPersistsStateAt = SellerTermsVersion, testAckAt, testAckAt
+	}
 	out, err := s.CreateOffer(context.Background(), o)
 	if err != nil {
 		t.Fatalf("CreateOffer(%s): %v", o.ID, err)

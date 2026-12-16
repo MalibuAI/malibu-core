@@ -2874,7 +2874,7 @@ var gatewayPermanentCodes = map[string]bool{
 	"seller_payout_minimum_not_met": true, "seller_payout_not_found": true, "seller_payout_wallet_mismatch": true,
 	"seller_payout_self_dealing": true, "seller_payout_insufficient_available": true,
 	"seller_payout_already_in_flight": true, "seller_payout_state_invalid": true, "seller_payout_wallet_required": true,
-	"seller_key_not_for_inference": true, "seller_fresh_signin_required": true,
+	"seller_key_not_for_inference": true, "seller_fresh_signin_required": true, "seller_terms_ack_required": true,
 	// SPEC-006 §5.12 image generation refusals that a retry cannot change.
 	"image_model_not_found": true, "image_edits_unsupported": true, "image_url_delivery_unsupported": true,
 	"image_request_rejected": true, "media_model_unpriced": true, "media_billing_unsupported": true,

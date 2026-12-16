@@ -3861,17 +3861,21 @@ func (c Config) Validate() error {
 	if err := c.Billing.RoutedRateCard.Validate(); err != nil {
 		return err
 	}
-	for model := range c.Billing.RoutedRateCard {
-		if _, exists := c.Rewards.RateCard[model]; exists {
-			return fmt.Errorf("billing.routed_rate_card.%s collides with rewards.rate_card", model)
-		}
-		trimmedModel := strings.TrimPrefix(model, "malibu/")
+	if len(c.Billing.RoutedRateCard) > 0 {
+		rewardsKeys := make(map[string]string, len(c.Rewards.RateCard)*2)
 		for rk := range c.Rewards.RateCard {
 			if rk == "default" {
 				continue
 			}
-			normRK := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(rk)), "malibu/")
-			if strings.ToLower(strings.TrimSpace(rk)) == model || normRK == trimmedModel {
+			lowerRK := strings.ToLower(strings.TrimSpace(rk))
+			rewardsKeys[lowerRK] = rk
+			rewardsKeys[strings.TrimPrefix(lowerRK, "malibu/")] = rk
+		}
+		for model := range c.Billing.RoutedRateCard {
+			if rk, ok := rewardsKeys[model]; ok {
+				return fmt.Errorf("billing.routed_rate_card.%s collides with rewards.rate_card.%s", model, rk)
+			}
+			if rk, ok := rewardsKeys[strings.TrimPrefix(model, "malibu/")]; ok {
 				return fmt.Errorf("billing.routed_rate_card.%s collides with rewards.rate_card.%s", model, rk)
 			}
 		}

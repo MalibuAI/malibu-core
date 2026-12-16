@@ -57,10 +57,16 @@ func rateForExactNonDefault(rateCard map[string]RateCardEntry, model string) (Ra
 
 func RateFor(rateCard map[string]RateCardEntry, model string) RateCardEntry {
 	if rateCard != nil {
-		if entry, ok := rateForExactNonDefault(rateCard, model); ok {
+		if entry, ok := rateCard[model]; ok {
 			return entry
 		}
 		normalized := NormalizeModelKey(model)
+		if normalized != model {
+			if entry, ok := rateCard[normalized]; ok {
+				slog.Info("rate_card_normalized", "event", "rate_card_normalized", "requested", model, "normalized", normalized, "matched", normalized)
+				return entry
+			}
+		}
 		if entry, ok := rateCard["default"]; ok {
 			if normalized != model {
 				slog.Info("rate_card_normalized", "event", "rate_card_normalized", "requested", model, "normalized", normalized, "matched", "default")

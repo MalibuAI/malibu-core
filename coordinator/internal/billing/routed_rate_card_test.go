@@ -23,6 +23,9 @@ func TestRateForWithRouted(t *testing.T) {
 		"grok-4.7": routedEntry,
 	}
 
+	if got := RateFor(native, "default"); got.PromptCreditsPerMtok != 100 {
+		t.Fatalf("RateFor(default) = %+v, want 100", got)
+	}
 	if got := RateForWithRouted(native, routed, "qwen3-8b"); got.PromptCreditsPerMtok != 500 {
 		t.Fatalf("native model = %+v, want 500", got)
 	}

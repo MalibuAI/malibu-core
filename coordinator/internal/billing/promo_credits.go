@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -20,7 +21,7 @@ CREATE TABLE IF NOT EXISTS promo_credit_balances (
 CREATE TABLE IF NOT EXISTS promo_credit_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     account_id TEXT NOT NULL,
-    source TEXT NOT NULL CHECK(source IN ('referral_first_deposit','affiliate_convert','admin_grant')),
+    source TEXT NOT NULL CHECK(source IN ('referral_first_deposit','affiliate_convert','admin_grant','seller_credit_convert')),
     amount_credits INTEGER NOT NULL CHECK(amount_credits > 0),
     idempotency_key TEXT NOT NULL UNIQUE,
     metadata_json TEXT NOT NULL DEFAULT '{}',
@@ -74,7 +75,53 @@ func (s *Store) ensurePromoCreditTables(ctx context.Context) error {
 	if _, err := s.db.ExecContext(ctx, promoCreditsSchema); err != nil {
 		return fmt.Errorf("promo credit schema: %w", err)
 	}
-	return nil
+	return s.ensurePromoCreditEventsSourceCheck(ctx)
+}
+
+// ensurePromoCreditEventsSourceCheck widens promo_credit_events.source CHECK
+// on pre-existing SQLite databases so 'seller_credit_convert' is accepted
+// while preserving all existing rows, indexes, and append-only triggers.
+func (s *Store) ensurePromoCreditEventsSourceCheck(ctx context.Context) error {
+	var ddl sql.NullString
+	if err := s.db.QueryRowContext(ctx, `SELECT sql FROM sqlite_master WHERE type='table' AND name='promo_credit_events'`).Scan(&ddl); err != nil {
+		return fmt.Errorf("promo credit events ddl check: %w", err)
+	}
+	if !ddl.Valid || strings.Contains(ddl.String, "'seller_credit_convert'") {
+		return nil
+	}
+	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		var cur sql.NullString
+		if err := conn.QueryRowContext(ctx, `SELECT sql FROM sqlite_master WHERE type='table' AND name='promo_credit_events'`).Scan(&cur); err != nil {
+			return fmt.Errorf("promo credit events ddl recheck: %w", err)
+		}
+		if !cur.Valid || strings.Contains(cur.String, "'seller_credit_convert'") {
+			return nil
+		}
+		stmts := []string{
+			`CREATE TABLE promo_credit_events_new (
+				id INTEGER PRIMARY KEY AUTOINCREMENT,
+				account_id TEXT NOT NULL,
+				source TEXT NOT NULL CHECK(source IN ('referral_first_deposit','affiliate_convert','admin_grant','seller_credit_convert')),
+				amount_credits INTEGER NOT NULL CHECK(amount_credits > 0),
+				idempotency_key TEXT NOT NULL UNIQUE,
+				metadata_json TEXT NOT NULL DEFAULT '{}',
+				created_at_utc TEXT NOT NULL
+			)`,
+			`INSERT INTO promo_credit_events_new (id, account_id, source, amount_credits, idempotency_key, metadata_json, created_at_utc)
+			 SELECT id, account_id, source, amount_credits, idempotency_key, metadata_json, created_at_utc FROM promo_credit_events`,
+			`DROP TABLE promo_credit_events`,
+			`ALTER TABLE promo_credit_events_new RENAME TO promo_credit_events`,
+			`CREATE INDEX IF NOT EXISTS idx_pce_account ON promo_credit_events(account_id, id)`,
+			`CREATE TRIGGER IF NOT EXISTS promo_credit_events_no_update BEFORE UPDATE ON promo_credit_events BEGIN SELECT RAISE(ABORT, 'promo_credit_events is append-only'); END`,
+			`CREATE TRIGGER IF NOT EXISTS promo_credit_events_no_delete BEFORE DELETE ON promo_credit_events BEGIN SELECT RAISE(ABORT, 'promo_credit_events is append-only'); END`,
+		}
+		for _, stmt := range stmts {
+			if _, err := conn.ExecContext(ctx, stmt); err != nil {
+				return fmt.Errorf("promo credit events migration: %w", err)
+			}
+		}
+		return nil
+	})
 }
 
 func promoBalance(ctx context.Context, q allowanceDB, accountID string) (PromoBalance, error) {

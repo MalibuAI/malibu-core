@@ -24,6 +24,7 @@ type SellerLedgerStore interface {
 	MarkSellerPayoutSubmitted(ctx context.Context, payoutID, txHash string, txNonce int64, now time.Time) (billing.SellerPayout, error)
 	FailSellerPayoutAndRelease(ctx context.Context, payoutID, reason string, now time.Time) (billing.SellerPayout, error)
 	MarkSellerPayoutPaid(ctx context.Context, payoutID, expectedFrom, txHash string, now time.Time, verifier billing.BaseTransferVerifier) (billing.SellerPayout, error)
+	ConvertSellerCredits(ctx context.Context, sellerAccountID, idempotencyKey string, amountCredits int64, now time.Time) (billing.SellerCreditConversion, error)
 }
 
 type sellerWalletBindRequest struct {
@@ -48,6 +49,12 @@ type sellerPayoutTxRequest struct {
 	PayoutID        string `json:"payout_id"`
 	TxHash          string `json:"tx_hash"`
 	TxNonce         *int64 `json:"tx_nonce"`
+}
+
+type sellerConvertCreditsRequest struct {
+	SellerAccountID string `json:"seller_account_id"`
+	IdempotencyKey  string `json:"idempotency_key"`
+	AmountCredits   int64  `json:"amount_credits,omitempty"`
 }
 
 type sellerPayoutFailRequest struct {
@@ -105,6 +112,10 @@ func (s *Service) serveSellerLedger(w http.ResponseWriter, r *http.Request) {
 		serveSellerJSON(s, w, r, func(q sellerSummaryRequest) (any, error) {
 			payouts, err := sl.ListSellerPayouts(r.Context(), q.SellerAccountID, q.Limit)
 			return map[string]any{"payouts": payouts}, err
+		})
+	case "convert-credits":
+		serveSellerJSON(s, w, r, func(q sellerConvertCreditsRequest) (any, error) {
+			return sl.ConvertSellerCredits(r.Context(), q.SellerAccountID, q.IdempotencyKey, q.AmountCredits, now)
 		})
 	case "payouts/withdraw":
 		serveSellerJSON(s, w, r, func(q sellerWithdrawRequest) (any, error) {
@@ -174,6 +185,9 @@ var sellerLedgerErrs = []struct {
 	{billing.ErrSellerFrozen, 423, sellerErrInvalid, "seller_frozen", "Seller is frozen"},
 	{billing.ErrSellerVoidCaseConflict, 409, sellerErrInvalid, "seller_void_case_conflict", "case_id belongs to another seller"},
 	{billing.ErrSellerFreezeOperatorOnly, 403, "permission_error", "seller_freeze_operator_only", "Only an operator freezes a partner seller"},
+	{billing.ErrSellerCreditConvertRequiresConsole, 403, "permission_error", "seller_credit_convert_requires_console_account", "Sign in with a Malibu Console account to convert earnings into API credits"},
+	{billing.ErrSellerCreditConvertMinimumNotMet, 400, sellerErrInvalid, "seller_credit_convert_minimum_not_met", "Min credit conversion $0.01"},
+	{billing.ErrSellerCreditConvertIdempotencyConflict, 409, sellerErrInvalid, "seller_credit_convert_idempotency_conflict", "Idempotency key already used with a different amount"},
 }
 
 func (s *Service) writeSellerLedgerError(w http.ResponseWriter, err error) {
@@ -227,6 +241,7 @@ func WithSellerAccounts(svc *Service, operatorKey string) http.Handler {
 // unlisted one is 404, so a new route is unreachable until classed here.
 var sellerLedgerRouteAuth = map[string]string{
 	"wallet": "gateway", "summary": "gateway", "payouts": "gateway",
+	"convert-credits":  "gateway",
 	"payouts/withdraw": "gateway", "payouts/submit": "gateway",
 	"payouts/fail": "gateway", "payouts/confirm": "gateway",
 	"accounts": "gateway_read", "config": "gateway_read",

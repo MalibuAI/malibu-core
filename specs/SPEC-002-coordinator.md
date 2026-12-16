@@ -1,6 +1,8 @@
 # SPEC-002 — Phase 4 Coordinator: Mac Provider Request Router
 
-**Version:** 1.6.52 (2026-12-16, #38 P1 Catalog v2 multi-format identity & verifier)
+**Version:** 1.6.53 (2026-12-16, #38 P2 generalized NVIDIA loopback settlement & artifact-identity billing)
+
+**Change log v1.6.53 (2026-12-16, Related: MalibuAI/malibu-core#38):** Generalizes coordinator-verified NVIDIA loopback admission, trust revalidation, hot-path settlement, and ledger recovery beyond `llamacpp_loopback` to `vllm_loopback` and `sglang_loopback` under `macprovider.safetensors-manifest.v1` (plus `macprovider.gguf-split-manifest.v1` for `llamacpp_loopback`), preserving bound v0.4 Ed25519 receipt and enforce-mode route-snapshot verification. Billing rate-card resolution (`ResolveBillingModelKey`, `RateForArtifact`, `RateForArtifactWithRouted`) now prefers the verified artifact identity's signed catalog `model_key` before falling back to `NormalizeModelKey`.
 
 **Change log v1.6.52 (2026-12-16, Related: MalibuAI/malibu-core#38):** Activates `macprovider.safetensors-manifest.v1` and `macprovider.gguf-split-manifest.v1` in `modelidentity.CanonicalAlgorithm`. Maps CUDA safetensors loopback runtimes (`vllm_loopback`, `sglang_loopback`, `tensorfold_loopback`) to `macprovider.safetensors-manifest.v1` instead of Apple MLX `macprovider.snapshot-manifest.v1` across `poolmanifest.RuntimeSourceFormat`, `ws/model_admission_binding.go`, `ws/model_admission_pool_route.go`, and `malibu-connector`. Extends `tier2/catalog.go` and `verify/` (`phase7-verify`) to accept signed multi-format `variants` (`(algorithm, sha256)`) under a logical `model_id` while remaining byte-compatible with v1 catalogs.
 

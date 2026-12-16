@@ -275,6 +275,7 @@ func (s *Server) verifiedNVIDIALoopbackStaleVerdict(ctx context.Context, provide
 		return true, "autotune_catalog_unavailable"
 	}
 	member, ok := s.resolveVerifiedNVIDIALoopbackArtifact(
+		provider.RuntimeSource,
 		provider.ModelID,
 		provider.ModelHashAlgorithm,
 		provider.ModelHash,

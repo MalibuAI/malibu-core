@@ -241,17 +241,23 @@ type pendingSettlementReceipt struct {
 	// SPEC-015 rotation-grace previous key included: that grace serves buyer
 	// verification only, and a provider signs every receipt after a
 	// rotation with the new key (SPEC-015 section 7.5 step 7).
-	pubkey                 []byte
-	verifiedNVIDIALoopback bool
+	pubkey                   []byte
+	verifiedNVIDIALoopback   bool
+	verifiedArtifactModelKey string
 }
 
 // withPendingReceipt runs a ledger write with the attempt's receipt in view.
 func (b *billingRecorder) withPendingReceipt(provider pool.Provider, header string, write func() error) error {
+	artifactModelKey := ""
+	if provider.ArtifactIdentity != nil && provider.HashStatus == pool.HashStatusVerified {
+		artifactModelKey = provider.ArtifactIdentity.Member.ModelKey
+	}
 	b.pendingReceipt = pendingSettlementReceipt{
-		header:                 normalizeReceiptHeaderValue(header),
-		providerID:             provider.ProviderID,
-		pubkey:                 provider.ReceiptPubkey,
-		verifiedNVIDIALoopback: provider.VerifiedNVIDIALoopback,
+		header:                   normalizeReceiptHeaderValue(header),
+		providerID:               provider.ProviderID,
+		pubkey:                   provider.ReceiptPubkey,
+		verifiedNVIDIALoopback:   provider.VerifiedNVIDIALoopback,
+		verifiedArtifactModelKey: artifactModelKey,
 	}
 	defer func() { b.pendingReceipt = pendingSettlementReceipt{} }()
 	return write()
@@ -570,10 +576,10 @@ func (b *billingRecorder) recordRow(
 	// snapshot on global routes so mid-request reloads never shift in-flight
 	// settlement; otherwise resolve before the write deadline starts.
 	var economics economicsSnapshot
-	if b.hasFrozenDispatchEconomics && frozenDispatchModelMatches(b.frozenDispatchModel, row.Model) {
+	if b.hasFrozenDispatchEconomics && frozenDispatchModelMatches(b.frozenDispatchModel, row.Model) && b.pendingReceipt.verifiedArtifactModelKey == "" {
 		economics = b.frozenDispatchEconomics
 	} else {
-		economics = s.economicsSnapshotForModel(row.Model)
+		economics = s.economicsSnapshotForArtifactModel(b.pendingReceipt.verifiedArtifactModelKey, row.Model)
 	}
 	if b.ownerSelfTest {
 		row.OwnerSelfTest = true
@@ -691,7 +697,7 @@ func (b *billingRecorder) recordRow(
 			PositiveVerificationExcluded: row.PositiveVerificationExcluded,
 			RewardsExcluded:              row.RewardsExcluded,
 		}
-		if !poolAttested && providerRuntimeSource == "llamacpp_loopback" &&
+		if !poolAttested && billing.IsVerifiedNVIDIALoopbackRuntimeSource(providerRuntimeSource) &&
 			b.verifiedNVIDIALoopback && b.pendingReceipt.verifiedNVIDIALoopback &&
 			b.settlementRouteSnapshotDigest != "" &&
 			b.pendingReceiptBacksUsage(stableProviderID, promptTok, cachedPromptTok, completionTok) {

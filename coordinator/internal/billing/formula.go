@@ -63,6 +63,66 @@ func RateFor(rateCard map[string]RateCardEntry, model string) RateCardEntry {
 	return RateCardEntry{}
 }
 
+// ResolveBillingModelKey resolves the canonical billing rate-card key,
+// preferring the verified artifact identity's signed catalog model_key when
+// present (Catalog v2 #38 P2) and falling back to NormalizeModelKey(model)
+// only when no verified artifact model_key is available.
+func ResolveBillingModelKey(verifiedArtifactModelKey, model string) string {
+	if key := strings.ToLower(strings.TrimSpace(verifiedArtifactModelKey)); key != "" {
+		return key
+	}
+	return NormalizeModelKey(model)
+}
+
+// RateForArtifact resolves the rate-card entry for a request, preferring the
+// verified artifact's signed catalog model_key before falling back to
+// RateFor(rateCard, model).
+func RateForArtifact(rateCard map[string]RateCardEntry, verifiedArtifactModelKey, model string) RateCardEntry {
+	if key := strings.ToLower(strings.TrimSpace(verifiedArtifactModelKey)); key != "" && rateCard != nil {
+		if entry, ok := rateCard[key]; ok {
+			return entry
+		}
+		if norm := NormalizeModelKey(key); norm != key {
+			if entry, ok := rateCard[norm]; ok {
+				return entry
+			}
+		}
+	}
+	return RateFor(rateCard, model)
+}
+
+// RateForArtifactWithRouted resolves the rate-card entry identically to
+// RateForWithRouted, preferring verifiedArtifactModelKey when present so
+// billing does not rely on fragile namespace stripping when a signed artifact
+// identity is bound (Catalog v2 #38 P2).
+func RateForArtifactWithRouted(rateCard map[string]RateCardEntry, routed map[string]RateCardEntry, verifiedArtifactModelKey, model string) RateCardEntry {
+	if key := strings.ToLower(strings.TrimSpace(verifiedArtifactModelKey)); key != "" {
+		if rateCard != nil {
+			if entry, ok := rateCard[key]; ok {
+				return entry
+			}
+		}
+		if key != "default" && routed != nil {
+			if entry, ok := routed[key]; ok {
+				return entry
+			}
+		}
+		if norm := NormalizeModelKey(key); norm != key {
+			if rateCard != nil {
+				if entry, ok := rateCard[norm]; ok {
+					return entry
+				}
+			}
+			if norm != "default" && routed != nil {
+				if entry, ok := routed[norm]; ok {
+					return entry
+				}
+			}
+		}
+	}
+	return RateForWithRouted(rateCard, routed, model)
+}
+
 // RateForWithRouted resolves model identically to RateFor on
 // EffectiveRewardsConfig(rewards, routed).RateCard: exact match in rewards
 // then routed, then NormalizeModelKey match in rewards then routed, then

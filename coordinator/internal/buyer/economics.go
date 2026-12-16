@@ -29,6 +29,10 @@ var economicsResolveHookForTest func()
 // never eats the billing insert's budget. It takes only economicsMu and
 // billingMu; callers must not hold the ws release read lock.
 func (s *Server) economicsSnapshotForModel(model string) economicsSnapshot {
+	return s.economicsSnapshotForArtifactModel("", model)
+}
+
+func (s *Server) economicsSnapshotForArtifactModel(verifiedArtifactModelKey, model string) economicsSnapshot {
 	s.economicsMu.RLock()
 	defer s.economicsMu.RUnlock()
 	_, cfg, routed, snapshotID := s.billingStateWithRouted()
@@ -40,7 +44,7 @@ func (s *Server) economicsSnapshotForModel(model string) economicsSnapshot {
 		resolved = canon
 	}
 	return economicsSnapshot{
-		rateEntry:        billing.RateForWithRouted(cfg.RateCard, routed, resolved),
+		rateEntry:        billing.RateForArtifactWithRouted(cfg.RateCard, routed, verifiedArtifactModelKey, resolved),
 		multiplierPPM:    billing.ParseMultiplierPPM(cfg.GlobalMultiplier),
 		providerShareBps: billing.ParseShareBps(cfg.ProviderShare),
 		snapshotID:       snapshotID,

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/augstar/macprovider-coordinator/internal/modelidentity"
@@ -120,7 +121,7 @@ func IsNativeRuntimeSource(value string) bool {
 
 func IsLoopbackRuntimeSource(value string) bool {
 	switch value {
-	case "ollama_loopback", "lmstudio_loopback", "llamacpp_loopback", "openai_compatible_loopback", "mlxlm_loopback", "omlx_loopback", "tensorfold_loopback", "vllm_loopback":
+	case "ollama_loopback", "lmstudio_loopback", "llamacpp_loopback", "openai_compatible_loopback", "mlxlm_loopback", "omlx_loopback", "tensorfold_loopback", "vllm_loopback", "sglang_loopback":
 		return true
 	default:
 		return false
@@ -394,9 +395,36 @@ func (s *Store) writeHotPath(ctx context.Context, reqLogStore *requestlog.Store,
 	return err
 }
 
+// IsVerifiedNVIDIALoopbackRuntimeSource reports whether runtimeSource is a
+// coordinator-verified NVIDIA loopback runtime eligible for global
+// receipt-backed settlement (Catalog v2 #38 P2: llamacpp_loopback,
+// vllm_loopback, and sglang_loopback).
+func IsVerifiedNVIDIALoopbackRuntimeSource(runtimeSource string) bool {
+	switch strings.TrimSpace(runtimeSource) {
+	case "llamacpp_loopback", "vllm_loopback", "sglang_loopback":
+		return true
+	default:
+		return false
+	}
+}
+
+// VerifiedNVIDIALoopbackRuntimeAllowsAlgorithm reports whether runtimeSource
+// may settle under the given canonical artifact hash algorithm.
+func VerifiedNVIDIALoopbackRuntimeAllowsAlgorithm(runtimeSource, algorithm string) bool {
+	alg := strings.TrimSpace(algorithm)
+	switch strings.TrimSpace(runtimeSource) {
+	case "llamacpp_loopback":
+		return alg == modelidentity.GGUFFileV1 || alg == modelidentity.GGUFSplitManifestV1
+	case "vllm_loopback", "sglang_loopback":
+		return alg == modelidentity.SafetensorsManifestV1
+	default:
+		return false
+	}
+}
+
 func verifiedNVIDIALoopbackUsageVerified(ctx context.Context, conn *sql.Conn, in HotPathInput) bool {
 	if !in.VerifiedNVIDIALoopback ||
-		in.ProviderRuntimeSource != "llamacpp_loopback" ||
+		!IsVerifiedNVIDIALoopbackRuntimeSource(in.ProviderRuntimeSource) ||
 		in.SettlementPolicyMode != RouteSnapshotModeEnforce ||
 		in.PromptTokens == nil ||
 		in.CompletionTokens == nil {
@@ -432,9 +460,9 @@ func verifiedNVIDIALoopbackUsageVerified(ctx context.Context, conn *sql.Conn, in
 	return route.RouteSnapshotMode == RouteSnapshotModeEnforce &&
 		route.PoolID == "" &&
 		route.RuntimeSource == "" &&
-		route.ExpectedCatalogModelHashAlgorithm == modelidentity.GGUFFileV1 &&
+		VerifiedNVIDIALoopbackRuntimeAllowsAlgorithm(in.ProviderRuntimeSource, route.ExpectedCatalogModelHashAlgorithm) &&
 		route.ArtifactID != "" &&
-		route.ArtifactHashAlgorithm == modelidentity.GGUFFileV1 &&
+		route.ArtifactHashAlgorithm == route.ExpectedCatalogModelHashAlgorithm &&
 		route.ArtifactFeedSHA256 != "" &&
 		route.ArtifactFeedSignerKeyID != "" &&
 		route.ArtifactCandidateCatalogSHA256 != ""

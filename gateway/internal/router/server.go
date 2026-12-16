@@ -206,6 +206,7 @@ type Server struct {
 	coordModelsReasoningMu        sync.RWMutex
 	coordModelsReasoningRefreshMu sync.Mutex
 	coordModelsReasoning          map[string][]string
+	coordModelsVision             map[string]bool
 	coordModelsKnown              map[string]bool
 	coordModelsReasoningAt        time.Time
 	coordModelsReasoningAttemptAt time.Time

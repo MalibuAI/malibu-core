@@ -453,6 +453,9 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		body = translatedBody
 	}
 	if adapter := anthropicMessagesAdapterFromContext(r.Context()); adapter != nil {
+		if adapter.modelSupportsVision == nil {
+			adapter.modelSupportsVision = s.anthropicModelSupportsVisionLocal(r)
+		}
 		translatedBody, translateErr := adapter.translateRequest(r.Header, body)
 		if translateErr != nil {
 			writeAnthropicMessagesError(w, http.StatusBadRequest, translateErr.typ, translateErr.code, translateErr.message)
@@ -529,12 +532,38 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		candChat.Models = nil
 		candChat.Candidates = []string{candModel}
 		candBody := body
+		if adapter := anthropicMessagesAdapterFromContext(r.Context()); adapter != nil {
+			candVision := s.anthropicCandidateSupportsVision(upCtx, r, candModel, adapter.hasTools)
+			if candVision != adapter.includeToolImages {
+				adapter.modelSupportsVision = func([]string, bool) bool { return candVision }
+				retranslated, translateErr := adapter.translateRequest(r.Header, originalBody)
+				if translateErr != nil {
+					demand.markGatewayFailure(http.StatusBadRequest, translateErr.code)
+					writeAnthropicMessagesError(w, http.StatusBadRequest, translateErr.typ, translateErr.code, translateErr.message)
+					return
+				}
+				retranslated = rewriteChatRequestToolCallIDs(retranslated)
+				reChat, pErr := parseChatRequest(retranslated)
+				if pErr != nil {
+					demand.markGatewayFailure(http.StatusBadRequest, "invalid_request")
+					writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", pErr.Error())
+					return
+				}
+				body = retranslated
+				chat = reChat
+				candBody = body
+				candChat = chat
+				candChat.Model = candModel
+				candChat.Models = nil
+				candChat.Candidates = []string{candModel}
+			}
+		}
 		if len(chat.Models) > 0 || candModel != chat.Model || cand.aliasEffort != "" {
 			allowAliasOverride := false
 			if adapter := anthropicMessagesAdapterFromContext(r.Context()); adapter != nil && adapter.adaptiveEffortDefaulted {
 				allowAliasOverride = true
 			}
-			rewritten, rwErr := rewriteBodyForCandidateModelWithReasoning(body, candModel, cand.aliasEffort, allowAliasOverride)
+			rewritten, rwErr := rewriteBodyForCandidateModelWithReasoning(candBody, candModel, cand.aliasEffort, allowAliasOverride)
 			if rwErr != nil {
 				errCode := "invalid_request"
 				errMsg := "Malformed JSON"

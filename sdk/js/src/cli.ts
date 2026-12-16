@@ -5,6 +5,7 @@ import {
   verifyMalibuProof,
   type VerifyMalibuProofOptions,
 } from "./proof.js";
+import { runMalibuSellCli } from "./sell.js";
 
 export interface CliRunIO {
   readonly stdout: (text: string) => void;
@@ -13,16 +14,20 @@ export interface CliRunIO {
   readonly env?: Record<string, string | undefined>;
   readonly fetch?: typeof globalThis.fetch;
   readonly nowMs?: number;
+  readonly prompt?: (question: string) => Promise<string>;
 }
 
 const USAGE = `Usage:
   malibu verify [options]
+  malibu sell --provider <id> --key-env <ENV_VAR> [options]
 
-Verifies live Intel TDX DCAP attestation, RTMR0-3 event-log replay,
-dstack v3 compose_hash, RAM-only EHBP key binding, and (when MALIBU_API_KEY
-is set in the environment) remaining balance + latest ZDR-safe request summary.
+Commands:
+  verify   Verify live Intel TDX DCAP attestation, RTMR0-3 replay, and EHBP key binding
+  sell     Check a provider key locally (--check-only) or list offers on Malibu Earn
 
-Options:
+Run "malibu <command> --help" for command options.
+
+Verify options:
   --url, --base-url <url>            Gateway origin (default: MALIBU_BASE_URL or ${DEFAULT_MALIBU_ORIGIN})
   --json                             Emit structured JSON report instead of terminal card
   --no-color                         Disable ANSI colors (also respects NO_COLOR)
@@ -141,6 +146,10 @@ export async function runMalibuCli(
   if (!cmd || cmd === "-h" || cmd === "--help") {
     io.stdout(USAGE);
     return 0;
+  }
+
+  if (cmd === "sell") {
+    return runMalibuSellCli(argv.slice(1), io);
   }
 
   if (cmd !== "verify") {

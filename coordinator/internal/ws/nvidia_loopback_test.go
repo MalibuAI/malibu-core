@@ -766,4 +766,11 @@ func TestVerifiedNVIDIALoopback_ArtifactMinRAMAndHashGating(t *testing.T) {
 	if len(warmNoHashEntry.WarmModels) < 2 || warmNoHashEntry.WarmModels[1].CatalogMinRAMKnown {
 		t.Fatalf("warmModelsForPool must leave CatalogMinRAMKnown=false for unhashed secondary warm model: %+v", warmNoHashEntry.WarmModels[1])
 	}
+
+	// 6. Retiring the candidate catalog bound to the session while the artifact
+	//    index still holds the old SHA must fail closed on revalidation.
+	srv.SetAutotuneCatalog(nil)
+	if stale, reason := srv.verifiedNVIDIALoopbackStaleVerdict(context.Background(), *admitted); !stale || reason != "autotune_catalog_unavailable" {
+		t.Fatalf("revalidation after candidate catalog removed = (%v, %q), want (true, autotune_catalog_unavailable)", stale, reason)
+	}
 }

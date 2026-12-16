@@ -12,7 +12,7 @@ lockstep: SPEC-005 v0.6.9 (SPEC-005-R011 money-table owner; SPEC-005-R013 price-
   abliterated / heretic weight separation and per-artifact `min_ram_gb`
   identity propagation. Both `scripts/catalog-release.py` and the coordinator's
   `autotune-artifacts.json` validator now fail closed if an artifact carrying
-  uncensored/abliterated/heretic/dolphin weight markers (in `artifact_id`,
+  uncensored/abliterated/heretic/dolphin-mistral weight markers (in `artifact_id`,
   `source_ref.repo_id`, `source_ref.file_path`, `source_ref.library_tag`, or
   `notes`) is attached under a non-uncensored base `model_id`, or if a
   non-uncensored artifact is attached under an uncensored/abliterated/heretic

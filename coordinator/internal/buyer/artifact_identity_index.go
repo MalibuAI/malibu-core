@@ -97,10 +97,10 @@ func BuildArtifactIdentityIndex(feeds AutotuneFeeds) (*artifactidentity.Index, e
 			if entry.VerificationStatus != "verified" {
 				continue
 			}
-			minRAMGB := 0
-			if entry.MinRAMGB != nil && !math.IsNaN(*entry.MinRAMGB) && !math.IsInf(*entry.MinRAMGB, 0) && *entry.MinRAMGB > 0 && *entry.MinRAMGB <= artifactMinRAMGBMax {
-				minRAMGB = int(math.Ceil(*entry.MinRAMGB))
+			if entry.MinRAMGB == nil || math.IsNaN(*entry.MinRAMGB) || math.IsInf(*entry.MinRAMGB, 0) || *entry.MinRAMGB <= 0 || *entry.MinRAMGB > artifactMinRAMGBMax {
+				return nil, fmt.Errorf("artifact identity index: %s/%s min_ram_gb must be in (0, %d]", key, artifactID, artifactMinRAMGBMax)
 			}
+			minRAMGB := int(math.Ceil(*entry.MinRAMGB))
 			members = append(members, artifactidentity.Member{
 				ModelKey:      key,
 				ModelID:       strings.ToLower(strings.TrimSpace(row.ModelID)),

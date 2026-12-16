@@ -195,7 +195,7 @@ const artifactMinRAMGBMax = 1_048_576
 
 var (
 	artifactFeedTimestampGrammar  = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:Z|[+-]\d{2}:\d{2})$`)
-	uncensoredWeightMarkerPattern = regexp.MustCompile(`(?i)(uncensored|abliterat|heretic|(?:^|[^a-z0-9])dolphin(?:$|[^a-z0-9]))`)
+	uncensoredWeightMarkerPattern = regexp.MustCompile(`(?i)(uncensored|abliterat|heretic|(?:^|[^a-z0-9])dolphin-mistral(?:$|[^a-z0-9]))`)
 )
 
 func hasUncensoredWeightMarker(value string) bool {

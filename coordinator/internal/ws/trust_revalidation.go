@@ -270,6 +270,10 @@ func (s *Server) verifiedNVIDIALoopbackStaleVerdict(ctx context.Context, provide
 	if !providerHasAdmittedTuple(provider) || profile.UnifiedMemoryGB < provider.AdmittedUnifiedMemoryGB {
 		return true, "nvidia_profile_memory_regressed"
 	}
+	catalog := s.autotuneCatalogForProvider(provider)
+	if catalog == nil {
+		return true, "autotune_catalog_unavailable"
+	}
 	member, ok := s.resolveVerifiedNVIDIALoopbackArtifact(
 		provider.ModelID,
 		provider.ModelHashAlgorithm,
@@ -282,7 +286,9 @@ func (s *Server) verifiedNVIDIALoopbackStaleVerdict(ctx context.Context, provide
 	}
 	if provider.ArtifactIdentity == nil ||
 		!strings.EqualFold(strings.TrimSpace(member.Hash), strings.TrimSpace(provider.ArtifactIdentity.Member.Hash)) ||
-		member.ArtifactID != provider.ArtifactIdentity.Member.ArtifactID {
+		member.ArtifactID != provider.ArtifactIdentity.Member.ArtifactID ||
+		member.ModelKey != provider.ArtifactIdentity.Member.ModelKey ||
+		member.ModelID != provider.ArtifactIdentity.Member.ModelID {
 		return true, "nvidia_artifact_identity_mismatch"
 	}
 	if member.MinRAMGB <= 0 {

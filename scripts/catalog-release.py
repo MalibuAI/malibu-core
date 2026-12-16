@@ -2361,7 +2361,7 @@ def validate_artifact_entry(entry: object, label: str, *, allow_unmeasured_size:
 
 
 UNCENSORED_WEIGHT_MARKER = re.compile(
-    r"(uncensored|abliterat|heretic|(?:^|[^a-z0-9])dolphin(?:$|[^a-z0-9]))",
+    r"(uncensored|abliterat|heretic|(?:^|[^a-z0-9])dolphin-mistral(?:$|[^a-z0-9]))",
     re.IGNORECASE,
 )
 

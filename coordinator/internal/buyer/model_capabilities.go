@@ -1,6 +1,7 @@
 package buyer
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -285,7 +286,7 @@ func providerSupportsReasoningEffort(p pool.Provider) bool {
 }
 
 func requestRequiresReasoningEffort(req chatRequest) bool {
-	if len(req.raw) == 0 {
+	if len(req.raw) == 0 || !bytes.Contains(req.raw, []byte(`"reasoning_effort"`)) {
 		return false
 	}
 	var fields map[string]json.RawMessage

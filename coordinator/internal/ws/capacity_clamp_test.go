@@ -280,8 +280,10 @@ func TestPerRuntimeMaxConcurrencyCeilingAdmitsHighSlotGPUs(t *testing.T) {
 		t.Run(rt, func(t *testing.T) {
 			t.Parallel()
 			reg := prometheus.NewRegistry()
-			registry := pool.NewRegistry(nil)
 			cfg := capacityTestConfig(32)
+			// Coordinator-pinned provider tier authorizes the elevated runtime ceiling.
+			cfg.Providers = []config.ProviderConfig{{ProviderID: "provider-gpu"}}
+			registry := pool.NewRegistry(cfg.Providers)
 			server := NewServer(cfg, registry, zerolog.Nop(),
 				WithCapacityOverClaimMetrics(statsmetrics.New(reg)))
 
@@ -323,25 +325,42 @@ func TestPerRuntimeMaxConcurrencyCeilingAdmitsHighSlotGPUs(t *testing.T) {
 	}
 }
 
-func TestSandboxedProviderCannotClaimElevatedRuntimeCeiling(t *testing.T) {
+func TestUnverifiedOrSandboxedProviderCannotClaimElevatedRuntimeCeiling(t *testing.T) {
 	t.Parallel()
 	registry := pool.NewRegistry(nil)
 	cfg := capacityTestConfig(32)
 	server := NewServer(cfg, registry, zerolog.Nop())
 
-	if got := server.maxConcurrencyCeilingForProvider("vllm_loopback", false); got != 128 {
+	if got := server.maxConcurrencyCeilingForProvider("vllm_loopback", false, true); got != 128 {
 		t.Fatalf("verified vllm_loopback ceiling = %d, want 128", got)
 	}
-	if got := server.maxConcurrencyCeilingForProvider("vllm_loopback", true); got != 32 {
+	if got := server.maxConcurrencyCeilingForProvider("vllm_loopback", false, false); got != 32 {
+		t.Fatalf("unverified non-sandboxed vllm_loopback ceiling = %d, want global cap 32", got)
+	}
+	if got := server.maxConcurrencyCeilingForProvider("vllm_loopback", true, true); got != 32 {
 		t.Fatalf("sandboxed vllm_loopback ceiling = %d, want global cap 32", got)
 	}
 
+	// Unverified non-sandboxed hello declaring vllm_loopback must be clamped to 32.
+	unverifiedHello := capacityTestHello(128)
+	unverifiedHello.ProviderID = "provider-unverified"
+	unverifiedHello.RuntimeSource = "vllm_loopback"
+	entry, ok := server.prepareProviderAdmission(nil, providerAuth{validated: true, providerID: "provider-unverified"}, unverifiedHello)
+	if !ok || entry == nil {
+		t.Fatal("prepareProviderAdmission rejected unverified hello")
+	}
+	if entry.MaxConcurrency != 32 || entry.SlotsTotal != 32 || entry.SlotsFree != 32 {
+		t.Fatalf("unverified non-sandboxed vllm_loopback hello = (max %d, total %d, free %d), want (32, 32, 32)", entry.MaxConcurrency, entry.SlotsTotal, entry.SlotsFree)
+	}
+
+	// Sandboxed heartbeat declaring vllm_loopback must also stay clamped to 32.
 	sandboxed := &pool.Provider{
 		ProviderID:         "provider-sandboxed",
 		AssignedID:         "assigned-sandboxed",
 		ModelID:            "model-a",
 		RuntimeSource:      "vllm_loopback",
 		AdmissionSandboxed: true,
+		Tier:               pool.TierPinned,
 		MaxConcurrency:     32,
 		SlotsTotal:         32,
 		SlotsFree:          32,

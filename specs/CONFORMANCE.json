@@ -1723,16 +1723,35 @@
         "SPEC-052"
       ],
       "implementation_status": "partial",
-      "production_status": "not-deployed",
-      "last_reconciled_commit": null,
-      "last_reconciled_at": null,
-      "evidence": [],
+      "production_status": "partially-deployed",
+      "last_reconciled_commit": "98e9e73a5fa98290265e6be15d752fbeedc928ce",
+      "last_reconciled_at": "2026-12-16",
+      "evidence": [
+        {
+          "artifact": "commit:98e9e73a5fa98290265e6be15d752fbeedc928ce",
+          "source": "deploy/tee/docker-compose.prod.yaml",
+          "captured_at": "2026-12-16",
+          "expires_at": "2027-03-16"
+        },
+        {
+          "artifact": "commit:dd24ba8b783557a47584e108a05c9b122e03d66c",
+          "source": "deploy/tee/docker-compose.prod.yaml",
+          "captured_at": "2026-12-16",
+          "expires_at": "2027-03-16"
+        },
+        {
+          "artifact": "commit:15105e4953649cb1e5ac8141cd7888d8ac5fe644",
+          "source": "deploy/tee/docker-compose.prod.yaml",
+          "captured_at": "2026-12-16",
+          "expires_at": "2027-03-16"
+        }
+      ],
       "requirement_id_migration": "complete",
       "gap": {
         "verdict": "DECISION_REQUIRED",
         "owner": "@Augustas11",
         "issue": "https://github.com/Augustas11/macprovider/issues/2804",
-        "rationale": "SPEC-056 v0.4.1: the key vault, provider allowlist, prober, order book, seller routing, the public /v1/seller/* Gateway routes, the self_serve/partner_accounts switch, and the Coordinator seller ledger (SPEC-005 Appendix H) are on main. v0.4.1 permits deploy/tee/docker-compose.prod.yaml to set self_serve: true under the operator-approved open-beta override (capped by a small operator-managed treasury balance) while keeping MALIBU_SELLER_PARTNER_ACCOUNTS required. v0.4.0 adds wallet-first Console sellers (R003), partner and open seller tracks with a self_serve switch, and for open sellers trust levels, payout holds and ceilings (R007), provider-account binding and leaked-key screening (R008) and stolen-key reports (R009). Partners keep no hold; none of R007-R009 is implemented yet."
+        "rationale": "SPEC-056 v0.4.12 is partially deployed in production (reconciled at commit 98e9e73a, Gateway image e7f3882f, Coordinator v1.8.351). v0.4.13-v0.4.14 (Tier 1 and Tier 2 OpenAI-compatible providers and verified flag on GET /v1/seller/providers, R002) are on main, not deployed. Remaining open gaps: R008 provider-account binding and the R009 freeze notice email."
       }
     }
   ],

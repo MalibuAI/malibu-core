@@ -133,6 +133,33 @@ func TestMultiOSCompatibilitySetValidationRejectsBadConfigs(t *testing.T) {
 			substr: "required_binary_version",
 		},
 		{
+			name: "missing darwin/arm64/mlx and legacy compatibility_set",
+			mutate: func(c *config.Config) {
+				delete(c.Coordinator.CompatibilitySetsByRuntimeTarget, "darwin/arm64/mlx")
+				c.Coordinator.CompatibilitySet = config.CompatibilitySetConfig{}
+			},
+			substr: "so legacy Apple MLX providers are not stranded",
+		},
+		{
+			name: "required_binary_version exceeds target_id version",
+			mutate: func(c *config.Config) {
+				e := c.Coordinator.CompatibilitySetsByRuntimeTarget["linux/amd64/vllm"]
+				e.RequiredBinaryVersion = "0.3.0"
+				c.Coordinator.CompatibilitySetsByRuntimeTarget["linux/amd64/vllm"] = e
+			},
+			substr: "must not exceed target_id version",
+		},
+		{
+			name: "latest_binary_version below required_binary_version",
+			mutate: func(c *config.Config) {
+				e := c.Coordinator.CompatibilitySetsByRuntimeTarget["linux/amd64/vllm"]
+				e.RequiredBinaryVersion = "0.2.0"
+				e.LatestBinaryVersion = "0.1.9"
+				c.Coordinator.CompatibilitySetsByRuntimeTarget["linux/amd64/vllm"] = e
+			},
+			substr: "must be >= required_binary_version",
+		},
+		{
 			name: "invalid accepted_repositories",
 			mutate: func(c *config.Config) {
 				e := c.Coordinator.CompatibilitySetsByRuntimeTarget["linux/amd64/vllm"]

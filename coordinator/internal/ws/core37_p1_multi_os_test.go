@@ -153,9 +153,46 @@ func TestMultiOSCompatibilitySetAdmissionAndPerTargetVersionFloor(t *testing.T) 
 		t.Fatalf("entry runtime target = (%q, %q), want (linux, amd64)", entry.RuntimeOS, entry.RuntimeArch)
 	}
 	var ack HelloAck
-	server.populateCompatibilityHelloAckForTarget(&ack, linuxTarget, "linux", "amd64", "vllm_loopback")
+	server.populateCompatibilityHelloAck(&ack, linuxTarget, "linux", "amd64", "vllm_loopback")
 	if ack.RecommendedCompatibilitySetID != linuxTarget || ack.RecommendedBinaryVersion != "0.2.0" || ack.CompatibilitySetRevoked {
 		t.Fatalf("linux ack = %+v", ack)
+	}
+	// Pre-compatibility-set client (empty acceptedID) must stay gated (no recommendation).
+	var gatedAck HelloAck
+	server.populateCompatibilityHelloAck(&gatedAck, "", "linux", "amd64", "vllm_loopback")
+	if gatedAck.RecommendedBinaryVersion != "" {
+		t.Fatalf("empty acceptedID must be gated, got RecommendedBinaryVersion=%q", gatedAck.RecommendedBinaryVersion)
+	}
+
+	// SIGHUP reload updates the per-target map atomically and rejects reloads
+	// that would strand connected multi-OS providers.
+	const linuxTargetNext = "MalibuAI/malibu-cuda:v0.2.1@eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+	updatedByTarget := map[string]config.RuntimeTargetCompatibilitySetConfig{
+		"darwin/arm64/mlx": cfg.Coordinator.CompatibilitySetsByRuntimeTarget["darwin/arm64/mlx"],
+		"linux/amd64/vllm": {
+			TargetID:              linuxTargetNext,
+			RequiredBinaryVersion: "0.2.0",
+			LatestBinaryVersion:   "0.2.1",
+		},
+	}
+	if _, err := server.SetCompatibilitySetPolicies(cfg.Coordinator.CompatibilitySet, updatedByTarget); err != nil {
+		t.Fatalf("SetCompatibilitySetPolicies valid reload failed: %v", err)
+	}
+	var reloadedAck HelloAck
+	server.populateCompatibilityHelloAck(&reloadedAck, linuxTarget, "linux", "amd64", "vllm_loopback")
+	if reloadedAck.RecommendedCompatibilitySetID != linuxTargetNext || reloadedAck.RecommendedBinaryVersion != "0.2.1" {
+		t.Fatalf("post-reload linux ack = %+v, want %s / 0.2.1", reloadedAck, linuxTargetNext)
+	}
+	// Register a connected Linux provider and verify a reload removing its target is rejected.
+	entry.AssignedID = "s-gpu-1"
+	cConn1, cConn2 := net.Pipe()
+	defer cConn1.Close()
+	defer cConn2.Close()
+	registry.Register(entry, cConn1)
+	if _, err := server.SetCompatibilitySetPolicies(cfg.Coordinator.CompatibilitySet, map[string]config.RuntimeTargetCompatibilitySetConfig{
+		"darwin/arm64/mlx": cfg.Coordinator.CompatibilitySetsByRuntimeTarget["darwin/arm64/mlx"],
+	}); err == nil || !strings.Contains(err.Error(), "compatibility_set_target_unsupported") {
+		t.Fatalf("reload removing connected linux target err = %v, want compatibility_set_target_unsupported", err)
 	}
 
 	// 2. Revoked Linux release connects update-only (never buyer-routable).

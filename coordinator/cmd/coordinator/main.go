@@ -5002,7 +5002,7 @@ func reloadCoordinatorConfig(configPath, configOverlay string, startupTier2 conf
 		return
 	}
 	warnDeprecatedCompatibilityFields(logger, cfg.Coordinator.CompatibilitySet)
-	compatibilityReload, err := wsServer.BeginCompatibilitySetPolicyReload(cfg.Coordinator.CompatibilitySet)
+	compatibilityReload, err := wsServer.BeginCompatibilitySetPoliciesReload(cfg.Coordinator.CompatibilitySet, cfg.Coordinator.CompatibilitySetsByRuntimeTarget)
 	if err != nil {
 		logger.Error().Err(err).Msg("compatibility_set config reload rejected")
 		return

@@ -4748,6 +4748,11 @@ func (c Config) validateCompatibilitySet() error {
 	if err := validateCompatibilitySetPolicy("coordinator.compatibility_set", c.Coordinator.CompatibilitySet); err != nil {
 		return err
 	}
+	if len(c.Coordinator.CompatibilitySetsByRuntimeTarget) > 0 {
+		if _, hasApple := c.Coordinator.CompatibilitySetsByRuntimeTarget[DefaultAppleRuntimeTargetKey]; !hasApple && !c.Coordinator.CompatibilitySet.Configured() {
+			return fmt.Errorf("coordinator.compatibility_sets_by_runtime_target requires either a %q entry or coordinator.compatibility_set so legacy Apple MLX providers are not stranded", DefaultAppleRuntimeTargetKey)
+		}
+	}
 	for targetKey, targetCfg := range c.Coordinator.CompatibilitySetsByRuntimeTarget {
 		if _, _, _, ok := ParseRuntimeTargetKey(targetKey); !ok {
 			return fmt.Errorf("coordinator.compatibility_sets_by_runtime_target[%q]: invalid runtime target key (expected canonical os/arch/runtime_family)", targetKey)
@@ -4759,11 +4764,26 @@ func (c Config) validateCompatibilitySet() error {
 		if err := validateCompatibilitySetPolicy(fmt.Sprintf("coordinator.compatibility_sets_by_runtime_target[%q]", targetKey), policy); err != nil {
 			return err
 		}
-		if v := strings.TrimSpace(targetCfg.RequiredBinaryVersion); v != "" && !versionfloor.Valid(v) {
-			return fmt.Errorf("coordinator.compatibility_sets_by_runtime_target[%q].required_binary_version: invalid semver %q", targetKey, v)
+		targetVer, _ := CompatibilitySetIDVersion(targetCfg.TargetID)
+		reqVer := strings.TrimSpace(targetCfg.RequiredBinaryVersion)
+		latestVer := strings.TrimSpace(targetCfg.LatestBinaryVersion)
+		if reqVer != "" {
+			if !versionfloor.Valid(reqVer) {
+				return fmt.Errorf("coordinator.compatibility_sets_by_runtime_target[%q].required_binary_version: invalid semver %q", targetKey, reqVer)
+			}
+			if cmp, ok := versionfloor.Compare(reqVer, targetVer); ok && cmp > 0 {
+				return fmt.Errorf("coordinator.compatibility_sets_by_runtime_target[%q].required_binary_version (%s) must not exceed target_id version (%s)", targetKey, reqVer, targetVer)
+			}
 		}
-		if v := strings.TrimSpace(targetCfg.LatestBinaryVersion); v != "" && !versionfloor.Valid(v) {
-			return fmt.Errorf("coordinator.compatibility_sets_by_runtime_target[%q].latest_binary_version: invalid semver %q", targetKey, v)
+		if latestVer != "" {
+			if !versionfloor.Valid(latestVer) {
+				return fmt.Errorf("coordinator.compatibility_sets_by_runtime_target[%q].latest_binary_version: invalid semver %q", targetKey, latestVer)
+			}
+			if reqVer != "" {
+				if cmp, ok := versionfloor.Compare(latestVer, reqVer); ok && cmp < 0 {
+					return fmt.Errorf("coordinator.compatibility_sets_by_runtime_target[%q].latest_binary_version (%s) must be >= required_binary_version (%s)", targetKey, latestVer, reqVer)
+				}
+			}
 		}
 	}
 	return nil

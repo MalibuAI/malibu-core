@@ -1488,12 +1488,16 @@ func cloneCompatibilitySetsByTarget(in map[string]config.RuntimeTargetCompatibil
 	return out
 }
 
-func (s *Server) resolveCompatibilitySetForTargetLocked(basePolicy config.CompatibilitySetConfig, runtimeOS, runtimeArch, runtimeSource string) (policy config.CompatibilitySetConfig, requiredBinaryVersion, latestBinaryVersion, rejectionCode string) {
+func (s *Server) resolveCompatibilitySetWithMapLocked(basePolicy config.CompatibilitySetConfig, byTarget map[string]config.RuntimeTargetCompatibilitySetConfig, runtimeOS, runtimeArch, runtimeSource string) (policy config.CompatibilitySetConfig, requiredBinaryVersion, latestBinaryVersion, rejectionCode string) {
 	coordCfg := config.CoordinatorConfig{
 		CompatibilitySet:                 basePolicy,
-		CompatibilitySetsByRuntimeTarget: s.compatibilitySetsByTarget,
+		CompatibilitySetsByRuntimeTarget: byTarget,
 	}
 	return coordCfg.ResolveCompatibilitySetForTarget(runtimeOS, runtimeArch, runtimeSource)
+}
+
+func (s *Server) resolveCompatibilitySetForTargetLocked(basePolicy config.CompatibilitySetConfig, runtimeOS, runtimeArch, runtimeSource string) (policy config.CompatibilitySetConfig, requiredBinaryVersion, latestBinaryVersion, rejectionCode string) {
+	return s.resolveCompatibilitySetWithMapLocked(basePolicy, s.compatibilitySetsByTarget, runtimeOS, runtimeArch, runtimeSource)
 }
 
 func (s *Server) resolveCompatibilitySetForTarget(runtimeOS, runtimeArch, runtimeSource string) (policy config.CompatibilitySetConfig, requiredBinaryVersion, latestBinaryVersion, rejectionCode string) {
@@ -1515,6 +1519,7 @@ func (s *Server) compatibilitySetPolicy() config.CompatibilitySetConfig {
 type CompatibilitySetPolicyReload struct {
 	server   *Server
 	policy   config.CompatibilitySetConfig
+	byTarget map[string]config.RuntimeTargetCompatibilitySetConfig
 	released bool
 }
 
@@ -1523,13 +1528,27 @@ type CompatibilitySetPolicyReload struct {
 // drift. The server keeps compatibilitySetMu locked until Publish or Abort, so
 // admission verdicts, final ack release, and policy publication are serialized.
 func (s *Server) BeginCompatibilitySetPolicyReload(policy config.CompatibilitySetConfig) (*CompatibilitySetPolicyReload, error) {
-	policy = cloneCompatibilitySetPolicy(policy)
 	s.compatibilitySetMu.Lock()
-	if err := s.compatibilitySetPolicyReloadErrorLocked(policy); err != nil {
+	byTarget := cloneCompatibilitySetsByTarget(s.compatibilitySetsByTarget)
+	policy = cloneCompatibilitySetPolicy(policy)
+	if err := s.compatibilitySetPolicyReloadErrorLocked(policy, byTarget); err != nil {
 		s.compatibilitySetMu.Unlock()
 		return nil, err
 	}
-	return &CompatibilitySetPolicyReload{server: s, policy: policy}, nil
+	return &CompatibilitySetPolicyReload{server: s, policy: policy, byTarget: byTarget}, nil
+}
+
+// BeginCompatibilitySetPoliciesReload validates and reserves a SIGHUP reload
+// of both the legacy compatibility_set and compatibility_sets_by_runtime_target.
+func (s *Server) BeginCompatibilitySetPoliciesReload(policy config.CompatibilitySetConfig, byTarget map[string]config.RuntimeTargetCompatibilitySetConfig) (*CompatibilitySetPolicyReload, error) {
+	policy = cloneCompatibilitySetPolicy(policy)
+	byTarget = cloneCompatibilitySetsByTarget(byTarget)
+	s.compatibilitySetMu.Lock()
+	if err := s.compatibilitySetPolicyReloadErrorLocked(policy, byTarget); err != nil {
+		s.compatibilitySetMu.Unlock()
+		return nil, err
+	}
+	return &CompatibilitySetPolicyReload{server: s, policy: policy, byTarget: byTarget}, nil
 }
 
 // SetCompatibilitySetPolicy publishes the already-validated SIGHUP policy.
@@ -1544,13 +1563,25 @@ func (s *Server) SetCompatibilitySetPolicy(policy config.CompatibilitySetConfig)
 	return closed, nil
 }
 
+// SetCompatibilitySetPolicies atomically publishes both the legacy policy and
+// per-runtime-target compatibility set map.
+func (s *Server) SetCompatibilitySetPolicies(policy config.CompatibilitySetConfig, byTarget map[string]config.RuntimeTargetCompatibilitySetConfig) (int, error) {
+	reload, err := s.BeginCompatibilitySetPoliciesReload(policy, byTarget)
+	if err != nil {
+		return 0, err
+	}
+	closed, _ := reload.Publish()
+	return closed, nil
+}
+
 func (r *CompatibilitySetPolicyReload) Publish() (closed, updateOnly int) {
 	if r == nil || r.released {
 		return 0, 0
 	}
 	s := r.server
 	s.compatibilitySet = r.policy
-	closed, updateOnly, pendingCloses := s.closeCompatibilitySetRejectedSessionsLocked(r.policy)
+	s.compatibilitySetsByTarget = r.byTarget
+	closed, updateOnly, pendingCloses := s.closeCompatibilitySetRejectedSessionsLocked(r.policy, r.byTarget)
 	notices := s.compatibilityPolicyNoticesLocked()
 	r.released = true
 	s.compatibilitySetMu.Unlock()
@@ -1578,7 +1609,6 @@ func (s *Server) compatibilityPolicyNoticesLocked() []compatibilityPolicyNotice 
 	if s.pool == nil || (!s.compatibilitySet.Configured() && len(s.compatibilitySetsByTarget) == 0) {
 		return nil
 	}
-	defaultVersion := s.liveRecommendedBinaryVersion()
 	notices := make([]compatibilityPolicyNotice, 0)
 	for _, provider := range s.pool.Snapshot() {
 		if strings.TrimSpace(provider.CompatibilitySetID) == "" || !s.isProviderTransportConnected(provider) {
@@ -1588,10 +1618,7 @@ func (s *Server) compatibilityPolicyNoticesLocked() []compatibilityPolicyNotice 
 		if targetReject != "" || !policy.Configured() {
 			continue
 		}
-		version := strings.TrimSpace(targetLatest)
-		if version == "" {
-			version = defaultVersion
-		}
+		version := s.gatedRecommendedBinaryVersionFor(provider.CompatibilitySetID, targetLatest)
 		session, found := s.storedSessionFor(provider.ProviderID, provider.AssignedID)
 		if !found || session == nil {
 			continue
@@ -2992,7 +3019,7 @@ func (s *Server) handleV1Conn(conn net.Conn, connectionAuth providerAuth, payloa
 		s.close(conn, CloseInvalidHello, teeAttestationFailed)
 		return "", ""
 	}
-	if !s.requireCompatibleSetForTarget(conn, hello.CompatibilitySetID, hello.BinaryVersion, hello.RuntimeOS, hello.RuntimeArch, hello.RuntimeSource, false) {
+	if !s.requireCompatibleSet(conn, hello.CompatibilitySetID, hello.BinaryVersion, hello.RuntimeOS, hello.RuntimeArch, hello.RuntimeSource, false) {
 		return "", ""
 	}
 	if s.tier2Config().RequireEncryptedLeg {
@@ -3133,7 +3160,7 @@ func (s *Server) handleV1Conn(conn net.Conn, connectionAuth providerAuth, payloa
 		AuthState:                 string(authState),
 	}
 	s.populateCatalogHelloAck(&ack)
-	s.populateCompatibilityHelloAckForTarget(&ack, hello.CompatibilitySetID, hello.RuntimeOS, hello.RuntimeArch, hello.RuntimeSource)
+	s.populateCompatibilityHelloAck(&ack, hello.CompatibilitySetID, hello.RuntimeOS, hello.RuntimeArch, hello.RuntimeSource)
 	b, err := json.Marshal(ack)
 	if err != nil {
 		// runWriter is already running for `session`; route the Close through
@@ -3204,7 +3231,7 @@ func (s *Server) handleV2Conn(conn net.Conn, connectionAuth providerAuth, payloa
 		binaryVersion:    initial.BinaryVersion,
 		identityVerified: connectionAuth.validated && connectionAuth.providerID != "" && connectionAuth.providerID == initial.ProviderID,
 	})
-	if !s.requireCompatibleSetForTarget(conn, initial.CompatibilitySetID, initial.BinaryVersion, initial.RuntimeOS, initial.RuntimeArch, initial.RuntimeSource, true) {
+	if !s.requireCompatibleSet(conn, initial.CompatibilitySetID, initial.BinaryVersion, initial.RuntimeOS, initial.RuntimeArch, initial.RuntimeSource, true) {
 		return "", ""
 	}
 	// See handleV1Conn: refuse an unauthenticated or bootstrap TEE claim
@@ -3500,7 +3527,7 @@ func (s *Server) handleV2Conn(conn net.Conn, connectionAuth providerAuth, payloa
 			},
 		}
 		s.populateCatalogAuthResponse(&response)
-		s.populateCompatibilityAuthResponseForTarget(&response, initial.CompatibilitySetID, initial.RuntimeOS, initial.RuntimeArch, initial.RuntimeSource)
+		s.populateCompatibilityAuthResponse(&response, initial.CompatibilitySetID, initial.RuntimeOS, initial.RuntimeArch, initial.RuntimeSource)
 		rawResponse, err := json.Marshal(response)
 		if err != nil || s.writeServerText(conn, rawResponse) != nil {
 			return "", ""
@@ -3815,7 +3842,7 @@ func (s *Server) handleV2Conn(conn net.Conn, connectionAuth providerAuth, payloa
 		response.AdmissionIdentityPreviousValidUntil = identityProof.PreviousValidUntil.UTC().Format(time.RFC3339Nano)
 	}
 	s.populateCatalogAuthResponse(&response)
-	s.populateCompatibilityAuthResponseForTarget(&response, initial.CompatibilitySetID, initial.RuntimeOS, initial.RuntimeArch, initial.RuntimeSource)
+	s.populateCompatibilityAuthResponse(&response, initial.CompatibilitySetID, initial.RuntimeOS, initial.RuntimeArch, initial.RuntimeSource)
 	rawResponse, err := json.Marshal(response)
 	if err != nil {
 		// runWriter is already running for `session`; route the Close through
@@ -4686,7 +4713,7 @@ func (s *Server) releaseAckedSessionIfCompatibilityAllowed(session *providerSess
 	return false
 }
 
-func (s *Server) compatibilitySetPolicyReloadErrorLocked(policy config.CompatibilitySetConfig) error {
+func (s *Server) compatibilitySetPolicyReloadErrorLocked(policy config.CompatibilitySetConfig, byTarget map[string]config.RuntimeTargetCompatibilitySetConfig) error {
 	if s.pool == nil {
 		return nil
 	}
@@ -4694,7 +4721,7 @@ func (s *Server) compatibilitySetPolicyReloadErrorLocked(policy config.Compatibi
 		if !s.isProviderTransportConnected(provider) {
 			continue
 		}
-		resolved, _, _, targetReject := s.resolveCompatibilitySetForTargetLocked(policy, provider.RuntimeOS, provider.RuntimeArch, provider.RuntimeSource)
+		resolved, _, _, targetReject := s.resolveCompatibilitySetWithMapLocked(policy, byTarget, provider.RuntimeOS, provider.RuntimeArch, provider.RuntimeSource)
 		code := targetReject
 		if code == "" {
 			code = compatibilitySetProviderRejectionLocked(resolved, provider.CompatibilitySetID, provider.BinaryVersion, provider.CatalogAdmissionMode)
@@ -4719,7 +4746,7 @@ func compatibilitySetExactRevocation(policy config.CompatibilitySetConfig, id, c
 	return false
 }
 
-func (s *Server) closeCompatibilitySetRejectedSessionsLocked(policy config.CompatibilitySetConfig) (int, int, []compatibilitySetPendingClose) {
+func (s *Server) closeCompatibilitySetRejectedSessionsLocked(policy config.CompatibilitySetConfig, byTarget map[string]config.RuntimeTargetCompatibilitySetConfig) (int, int, []compatibilitySetPendingClose) {
 	if s.pool == nil {
 		return 0, 0, nil
 	}
@@ -4727,7 +4754,7 @@ func (s *Server) closeCompatibilitySetRejectedSessionsLocked(policy config.Compa
 	updateOnly := 0
 	pendingCloses := []compatibilitySetPendingClose{}
 	for _, provider := range s.pool.Snapshot() {
-		resolved, _, _, targetReject := s.resolveCompatibilitySetForTargetLocked(policy, provider.RuntimeOS, provider.RuntimeArch, provider.RuntimeSource)
+		resolved, _, _, targetReject := s.resolveCompatibilitySetWithMapLocked(policy, byTarget, provider.RuntimeOS, provider.RuntimeArch, provider.RuntimeSource)
 		code := targetReject
 		if code == "" {
 			code = compatibilitySetProviderRejectionLocked(resolved, provider.CompatibilitySetID, provider.BinaryVersion, provider.CatalogAdmissionMode)
@@ -4862,7 +4889,7 @@ func (s *Server) populateCatalogAuthResponse(response *AuthResponse) {
 	response.CatalogSignerKeyID = catalog.SignerKeyID
 }
 
-func (s *Server) requireCompatibleSetForTarget(conn net.Conn, providedID, binaryVersion, runtimeOS, runtimeArch, runtimeSource string, authV2 bool) bool {
+func (s *Server) requireCompatibleSet(conn net.Conn, providedID, binaryVersion, runtimeOS, runtimeArch, runtimeSource string, authV2 bool) bool {
 	policy, _, _, targetReject := s.resolveCompatibilitySetForTarget(runtimeOS, runtimeArch, runtimeSource)
 	code := targetReject
 	if code == "" {
@@ -4937,7 +4964,7 @@ func compatibilitySetCloseReason(_ config.CompatibilitySetConfig, code string) s
 	return code
 }
 
-func (s *Server) populateCompatibilityHelloAckForTarget(ack *HelloAck, acceptedID, runtimeOS, runtimeArch, runtimeSource string) {
+func (s *Server) populateCompatibilityHelloAck(ack *HelloAck, acceptedID, runtimeOS, runtimeArch, runtimeSource string) {
 	if ack == nil {
 		return
 	}
@@ -4948,10 +4975,7 @@ func (s *Server) populateCompatibilityHelloAckForTarget(ack *HelloAck, acceptedI
 	s.compatibilitySetMu.RLock()
 	policy, _, targetLatest, _ := s.resolveCompatibilitySetForTargetLocked(s.compatibilitySet, runtimeOS, runtimeArch, runtimeSource)
 	policy = cloneCompatibilitySetPolicy(policy)
-	version := strings.TrimSpace(targetLatest)
-	if version == "" {
-		version = s.gatedRecommendedBinaryVersion(acceptedID)
-	}
+	version := s.gatedRecommendedBinaryVersionFor(acceptedID, targetLatest)
 	s.compatibilitySetMu.RUnlock()
 	ack.RecommendedBinaryVersion = version
 	if !policy.Configured() {
@@ -4964,17 +4988,14 @@ func (s *Server) populateCompatibilityHelloAckForTarget(ack *HelloAck, acceptedI
 	ack.CompatibilitySetRevoked = policy.IsUpdateOnly(acceptedID)
 }
 
-func (s *Server) populateCompatibilityAuthResponseForTarget(response *AuthResponse, acceptedID, runtimeOS, runtimeArch, runtimeSource string) {
+func (s *Server) populateCompatibilityAuthResponse(response *AuthResponse, acceptedID, runtimeOS, runtimeArch, runtimeSource string) {
 	if response == nil {
 		return
 	}
 	s.compatibilitySetMu.RLock()
 	policy, _, targetLatest, _ := s.resolveCompatibilitySetForTargetLocked(s.compatibilitySet, runtimeOS, runtimeArch, runtimeSource)
 	policy = cloneCompatibilitySetPolicy(policy)
-	version := strings.TrimSpace(targetLatest)
-	if version == "" {
-		version = s.gatedRecommendedBinaryVersion(acceptedID)
-	}
+	version := s.gatedRecommendedBinaryVersionFor(acceptedID, targetLatest)
 	s.compatibilitySetMu.RUnlock()
 	response.RecommendedBinaryVersion = version
 	if !policy.Configured() {
@@ -5014,8 +5035,15 @@ func compatibilityPolicyMode(policy config.CompatibilitySetConfig) string {
 // semantics are intentionally untouched — it is a hard admission floor, not an
 // autoupdate target, so it is gated separately (or not at all) by design.
 func (s *Server) gatedRecommendedBinaryVersion(compatibilitySetID string) string {
+	return s.gatedRecommendedBinaryVersionFor(compatibilitySetID, "")
+}
+
+func (s *Server) gatedRecommendedBinaryVersionFor(compatibilitySetID, targetLatest string) string {
 	if strings.TrimSpace(compatibilitySetID) == "" {
 		return ""
+	}
+	if v := strings.TrimSpace(targetLatest); v != "" {
+		return v
 	}
 	return s.liveRecommendedBinaryVersion()
 }

@@ -151,6 +151,13 @@ func TestCuratedProvidersAndSSRFGuard(t *testing.T) {
 	if byID["typesafe"].LiveRoutingSupported || byID["typesafe"].Verified {
 		t.Errorf("typesafe expected LiveRoutingSupported=false, Verified=false until chat route confirmed; got live=%v verified=%v", byID["typesafe"].LiveRoutingSupported, byID["typesafe"].Verified)
 	}
+	// Shared-host path pinning: zai (/api/paas/v4) and zai_coding (/api/coding/paas/v4) must reject each other's paths.
+	if err := ValidateAllowlistedURL(byID["zai"], byID["zai_coding"].BaseURL); !errors.Is(err, ErrInvalidBaseURL) {
+		t.Errorf("expected zai spec to reject zai_coding path with ErrInvalidBaseURL, got %v", err)
+	}
+	if err := ValidateAllowlistedURL(byID["zai_coding"], byID["zai"].BaseURL); !errors.Is(err, ErrInvalidBaseURL) {
+		t.Errorf("expected zai_coding spec to reject zai path with ErrInvalidBaseURL, got %v", err)
+	}
 
 	// AWS Bedrock Mantle region validation; legacy removed IDs gcp_vertex and
 	// zai_coding_plan remain rejected (Z.ai Coding uses canonical id zai_coding

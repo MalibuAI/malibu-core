@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/augstar/macprovider-gateway/internal/auth"
@@ -52,11 +53,12 @@ type SellerMarket struct {
 	// sellermarket.SafeMaxDiscountPercent.
 	MaxDiscountPercent int
 
-	probeMu    sync.Mutex
-	probeHits  map[string][]time.Time
-	withdraws  map[string][]time.Time // withdraw budgets, apart from probes
-	reportWork reportWorker
-	verified   map[string]time.Time // recent passing probes, by account+key+model
+	probeMu           sync.Mutex
+	probeHits         map[string][]time.Time
+	withdraws         map[string][]time.Time // withdraw budgets, apart from probes
+	reportWork        reportWorker
+	analyticsInFlight atomic.Int32
+	verified          map[string]time.Time // recent passing probes, by account+key+model
 }
 
 // WithSellerMarket enables the seller marketplace (see SetSellerMarket).
@@ -174,8 +176,9 @@ func (s *Server) mountSellerRoutes(mux *http.ServeMux) {
 	route("/v1/seller/auth/keys", http.MethodPost)
 	route("/v1/seller/auth/keys/current", http.MethodDelete)
 	route("/v1/seller/reports/stolen-key", http.MethodPost)
-	// Operator R008 deny list and R009 report cases (operator bearer).
+	// Operator analytics, R008 deny list, and R009 report cases (operator bearer).
 	mux.HandleFunc("/admin/seller/reports", s.handleAdminSellerReports)
+	mux.HandleFunc("/admin/seller/analytics", s.handleAdminSellerAnalytics)
 	mux.HandleFunc("/admin/seller/denylist", s.handleAdminSellerDenylist)
 	mux.HandleFunc("/admin/seller/denylist/remove", s.handleAdminSellerDenylistRemove)
 	route("/v1/seller/discover", http.MethodPost)

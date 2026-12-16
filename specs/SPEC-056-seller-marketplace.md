@@ -1,6 +1,6 @@
 # SPEC-056 - Seller API-Key & Quota Marketplace
 
-**Version:** 0.4.17
+**Version:** 0.4.18
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/MalibuAI/malibu-core/issues/212
@@ -9,7 +9,7 @@ Issue: https://github.com/MalibuAI/malibu-core/issues/212
 {
   "spec_id": "SPEC-056",
   "title": "Seller API-Key & Quota Marketplace",
-  "version": "0.4.17",
+  "version": "0.4.18",
   "path": "specs/SPEC-056-seller-marketplace.md",
   "status": "draft",
   "owner": "@Augustas11",
@@ -578,6 +578,23 @@ Before enabling the marketplace in an environment, the operator MUST confirm:
    gate. Only a `trusted` open seller, who reached that level through a clean
    window, may be paid with no hold.
 
+7a. **Operator analytics (`GET /admin/seller/analytics`).** Operator-bearer only
+   (matching sibling `/admin/seller/*` routes), returns a read-only rollup over
+   seller offers and Coordinator seller ledger balances (`generated_at`,
+   `marketplace_enabled`, `ledger_ok`, `totals`, `models`, `offers`, `sellers`),
+   omitting encrypted keys, key fingerprints, key `last4`, upstream model IDs,
+   and payout wallet addresses. Requests are guarded by a concurrency cap
+   (`adminAnalyticsMaxInFlight = 2` -> retryable `503 seller_analytics_busy`),
+   bounded offer scan (`adminAnalyticsMaxOffers = 10000`, setting
+   `totals.offers_truncated` and `totals.sold_partial`), bounded seller ledger
+   fan-out prioritizing sellers with offers (`adminAnalyticsMaxSellers = 500`
+   across a fixed `8`-worker pool, setting `totals.sellers_truncated` and
+   `totals.sold_partial`), and a single `20s` end-to-end deadline (deadline
+   expiry or client cancellation aborts with retryable `503
+   seller_analytics_failed` rather than returning partial `200`; store errors
+   return retryable `500 seller_analytics_failed`; no separate `schemas/` JSON
+   file per Section 5).
+
 **Runbook (store-only actions, SPEC-005 Appendix H):**
 
 - **Stuck `submitted` payout:** prove the transaction was dropped with
@@ -849,6 +866,12 @@ All commits below are merged on `main` in this repository (`MalibuAI/malibu-core
 
 ## 8. Changelog and history
 
+- 0.4.18 (2026-12-16): Added operator-only `GET /admin/seller/analytics`
+  (R006 item 7a) with `adminAnalyticsMaxInFlight=2` (`503 seller_analytics_busy`),
+  `adminAnalyticsMaxOffers=10000`, `adminAnalyticsMaxSellers=500`, fixed
+  `8`-worker ledger pool, `20s` single deadline, and retryable
+  `seller_analytics_failed`/`seller_analytics_busy` error codes, without
+  exposing keys, fingerprints, or `last4`.
 - 0.4.17 (2026-12-16): Spec-first design for Seller Payout Conversion to
   Malibu API Credits (`POST /v1/seller/payouts/convert-credits`, SPEC-005
   Appendix H.2, R003). Converts matured, unvoided available seller earnings

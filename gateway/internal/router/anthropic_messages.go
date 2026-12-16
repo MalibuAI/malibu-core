@@ -978,9 +978,11 @@ func (s *Server) anthropicModelSupportsVisionLocal(r *http.Request) func(candida
 			return true
 		}
 		if r != nil {
-			trustTier, trustErr, _ := parseMalibuTrustHeader(r)
+			trustTier, present, trustErr, _ := parseExplicitMalibuTrustHeader(r)
 			if trustErr != "" {
 				trustTier = ""
+			} else if !present {
+				trustTier = trustTierFromContext(ctx)
 			}
 			sortMode, sortErr, _ := parseMalibuSortHeader(r)
 			if sortErr != "" {
@@ -3753,9 +3755,17 @@ func (s *Server) handleAnthropicCountTokens(w http.ResponseWriter, r *http.Reque
 	adapter := newAnthropicMessagesAdapter(w, requestID(r), s.now)
 	ctx := context.WithValue(r.Context(), anthropicMessagesAdapterContextKey{}, adapter)
 	r = r.WithContext(ctx)
-	if _, ok := s.authenticateAny(adapter, r); !ok {
+	authn, ok := s.authenticateAny(adapter, r)
+	if !ok {
 		adapter.finish()
 		return
+	}
+	// adapter is only used by authenticateAny above; all responses below write directly to w.
+	if tier, status, errType, errCode, errMsg := s.resolveRequestTrustTier(r, authn.Bearer); errCode != "" {
+		writeAnthropicMessagesError(w, status, errType, errCode, errMsg)
+		return
+	} else {
+		r = r.WithContext(withTrustTier(r.Context(), tier))
 	}
 
 	limit := s.policy().Limits.RequestBodyBytes

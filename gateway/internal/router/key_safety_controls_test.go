@@ -274,14 +274,115 @@ func TestKeyAllowedModelsAbsentRouteNotPersistedAndInsertOnly(t *testing.T) {
 	if after.AllowedModelsSynced {
 		t.Fatal("a 404 answer must not be stored as a synced mirror")
 	}
-	if err := store.SetAPIKeyAllowedModels(context.Background(), v.KeyID, []string{"new-model"}, time.Now()); err != nil {
+	if err := store.SetAPIKeyAllowedModels(context.Background(), v.KeyID, []string{"new-model"}, "standard", time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.InsertAPIKeyAllowedModelsIfAbsent(context.Background(), v.KeyID, nil, time.Now()); err != nil {
+	if err := store.InsertAPIKeyAllowedModelsIfAbsent(context.Background(), v.KeyID, nil, "standard", time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	after, _ = store.ValidateAPIKeyHash(context.Background(), hash)
 	if len(after.AllowedModels) != 1 || after.AllowedModels[0] != "new-model" {
 		t.Fatalf("re-read must not overwrite a newer mirror: %+v", after.AllowedModels)
+	}
+}
+
+func TestKeyDefaultTrustTierPatchListLockAndRotation(t *testing.T) {
+	var mu sync.Mutex
+	budgets := map[string]coordinatorKeyBudget{}
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if r.URL.Path == prepaidUpstreamPrefix+"key-budgets" && r.Method == http.MethodGet {
+			list := make([]coordinatorKeyBudget, 0, len(budgets))
+			for _, b := range budgets {
+				list = append(list, b)
+			}
+			raw, _ := json.Marshal(map[string]any{"data": list})
+			return responseWithBody(http.StatusOK, nil, string(raw)), nil
+		}
+		if strings.HasPrefix(r.URL.Path, prepaidUpstreamPrefix+"key-budgets/") && r.Method == http.MethodPut {
+			keyID := strings.TrimPrefix(r.URL.Path, prepaidUpstreamPrefix+"key-budgets/")
+			var req map[string]json.RawMessage
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			b := budgets[keyID]
+			b.KeyID = keyID
+			if b.BudgetInterval == "" {
+				b.BudgetInterval = "none"
+			}
+			if raw, ok := req["default_trust_tier"]; ok {
+				var tier string
+				_ = json.Unmarshal(raw, &tier)
+				if tier == "" {
+					tier = trustTierStandard
+				}
+				b.DefaultTrustTier = tier
+			}
+			budgets[keyID] = b
+			raw, _ := json.Marshal(b)
+			return responseWithBody(http.StatusOK, nil, string(raw)), nil
+		}
+		return responseWithBody(http.StatusNotFound, nil, `{}`), nil
+	})}
+
+	h, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(c *config.Config) {
+		c.Coordinator.BuyerURL = "http://coordinator.test"
+	}, WithHTTPClient(client))
+	ownerKey := createAccountAndKey(t, store, cfg, "acct_trust_tier_controls")
+	agentKey, agentRec := issueKey(t, store, cfg, "acct_trust_tier_controls")
+	agentKeyID := agentRec.KeyID
+	km := auth.NewKeyManager(cfg.Auth.KeyPrefix, cfg.Auth.KeyHash, cfg.Auth.KeyHashSecret)
+
+	do := func(method, path, token, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+token)
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Default on GET /v1/keys is "standard".
+	rec := do(http.MethodGet, "/v1/keys", ownerKey, "")
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"default_trust_tier":"standard"`) {
+		t.Fatalf("GET /v1/keys default: %d %s", rec.Code, rec.Body)
+	}
+
+	// Invalid values fail closed with 400 invalid_default_trust_tier.
+	for _, bad := range []string{
+		`{"default_trust_tier":"bogus"}`,
+		`{"default_trust_tier":"TEE"}`,
+		`{"default_trust_tier":" zdr "}`,
+		`{"default_trust_tier":123}`,
+	} {
+		if r := do(http.MethodPatch, "/v1/keys/"+agentKeyID, ownerKey, bad); r.Code != http.StatusBadRequest || !strings.Contains(r.Body.String(), `"invalid_default_trust_tier"`) {
+			t.Fatalf("PATCH %s: want 400 invalid_default_trust_tier, got %d %s", bad, r.Code, r.Body)
+		}
+	}
+
+	// Owner sets default_trust_tier = "tee" on agentKey.
+	rec = do(http.MethodPatch, "/v1/keys/"+agentKeyID, ownerKey, `{"default_trust_tier":"tee"}`)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"default_trust_tier":"tee"`) {
+		t.Fatalf("PATCH tee: %d %s", rec.Code, rec.Body)
+	}
+	v, err := store.ValidateAPIKeyHash(context.Background(), km.Hash(agentKey))
+	if err != nil || !v.AllowedModelsSynced || v.DefaultTrustTier != trustTierTEE {
+		t.Fatalf("mirrored default_trust_tier = %+v %v", v, err)
+	}
+
+	// Key with non-standard default_trust_tier cannot rotate (would drop the tier).
+	if r := do(http.MethodPost, "/auth/api-keys", agentKey, ""); r.Code != http.StatusConflict || !strings.Contains(r.Body.String(), "key_budget_rotation_blocked") {
+		t.Fatalf("non-standard default_trust_tier key rotation: want 409 key_budget_rotation_blocked, got %d %s", r.Code, r.Body)
+	}
+
+	// Owner resets via null and empty string -> both normalize to standard.
+	rec = do(http.MethodPatch, "/v1/keys/"+agentKeyID, ownerKey, `{"default_trust_tier":null}`)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"default_trust_tier":"standard"`) {
+		t.Fatalf("PATCH null: %d %s", rec.Code, rec.Body)
+	}
+	rec = do(http.MethodPatch, "/v1/keys/"+agentKeyID, ownerKey, `{"default_trust_tier":""}`)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"default_trust_tier":"standard"`) {
+		t.Fatalf("PATCH empty: %d %s", rec.Code, rec.Body)
 	}
 }

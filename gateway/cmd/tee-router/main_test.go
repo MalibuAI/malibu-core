@@ -614,6 +614,8 @@ func TestPrepareUpstreamPayloadRefusesHostedTools(t *testing.T) {
 		`{"model":"m","input":"x","tools":[{"type":"code_interpreter","container":{"type":"auto"}}]}`,
 		`{"model":"m","input":"x","tools":[{"type":"file_search","vector_store_ids":["vs_1"]}]}`,
 		`{"model":"m","input":"x","tools":[{"type":"web_search_preview"}]}`,
+		`{"model":"m","input":"x","tools":[{"type":"web_search"}]}`,
+		`{"model":"m","input":"x","tools":[{"type":"image_generation"}]}`,
 		`{"model":"m","messages":[],"tools":[{"type":"web_search_20250305","name":"web_search"}]}`,
 		`{"model":"m","input":"x","prompt":{"id":"pmpt_1"}}`,
 		`{"model":"m","messages":[],"web_search_options":{}}`,
@@ -627,10 +629,51 @@ func TestPrepareUpstreamPayloadRefusesHostedTools(t *testing.T) {
 		`{"model":"m","messages":[],"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"container":{"type":"string"}}}}}]}`,
 		`{"model":"m","messages":[],"tools":[{"name":"get_weather","input_schema":{"type":"object"}}]}`,
 		`{"model":"m","messages":[],"tools":[{"type":"bash_20250124","name":"bash"},{"type":"custom","name":"c"}]}`,
+		`{"model":"m","input":"x","tools":[{"type":"shell"},{"type":"apply_patch"}]}`,
+		`{"model":"m","messages":[],"tools":[{"type":"memory_20250818","name":"memory"}]}`,
 		`{"model":"m","messages":[],"tools":[]}`,
 	} {
 		if _, _, status, code, _ := prepareUpstreamPayload("/v1/chat/completions", []byte(body), "m", "", 0, true, false, ""); status != 0 {
 			t.Fatalf("%s: status=%d code=%q", body, status, code)
+		}
+	}
+}
+
+func TestFirstHostedToolClientAllowlist(t *testing.T) {
+	allowed := []string{
+		`[{"type":"shell"}]`,
+		`[{"type":"shell","environment":{"type":"local"}}]`,
+		`[{"type":"apply_patch"}]`,
+		`[{"type":"memory_20250818","name":"memory"}]`,
+		`[{"type":"memory_20260101","name":"memory"}]`,
+		`[{"type":"local_shell"},{"type":"computer_use_preview"},{"type":"function"}]`,
+	}
+	for _, raw := range allowed {
+		if typ, bad := firstHostedTool(json.RawMessage(raw)); bad {
+			t.Fatalf("firstHostedTool(%s) = (%q, true), want allowed", raw, typ)
+		}
+	}
+	refused := []struct {
+		raw  string
+		want string
+	}{
+		{`[{"type":"web_search"}]`, "web_search"},
+		{`[{"type":"web_search_preview"}]`, "web_search_preview"},
+		{`[{"type":"file_search"}]`, "file_search"},
+		{`[{"type":"code_interpreter"}]`, "code_interpreter"},
+		{`[{"type":"mcp"}]`, "mcp"},
+		{`[{"type":"image_generation"}]`, "image_generation"},
+		{`[{"type":"memory"}]`, "memory"},
+		{`[{"type":"shell","environment":{"type":"container_auto"}}]`, "shell"},
+		{`[{"type":"shell","environment":{"type":"local","skills":["x"]}}]`, "shell"},
+		{`[{"type":"shell","container":{"type":"auto"}}]`, "shell"},
+		{`[{"type":"shell","container_reference":"c_1"}]`, "shell"},
+		{`[{"type":"apply_patch","environment":{"type":"local"}}]`, "apply_patch"},
+		{`[{"type":"apply_patch","container":{"type":"auto"}}]`, "apply_patch"},
+	}
+	for _, tc := range refused {
+		if typ, bad := firstHostedTool(json.RawMessage(tc.raw)); !bad || typ != tc.want {
+			t.Fatalf("firstHostedTool(%s) = (%q, %v), want (%q, true)", tc.raw, typ, bad, tc.want)
 		}
 	}
 }

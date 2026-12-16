@@ -292,6 +292,9 @@ func (s *Store) Migrate(ctx context.Context) error {
 	if err := s.ensureVideoJobsTable(ctx); err != nil {
 		return err
 	}
+	if err := s.ensureAPIKeyAllowedModelsDefaultTrustTierColumn(ctx); err != nil {
+		return err
+	}
 	if _, err := s.db.ExecContext(ctx, emailNotificationsDDL); err != nil {
 		return err
 	}
@@ -1480,6 +1483,57 @@ func (s *Store) CreateAPIKey(ctx context.Context, key storage.APIKey) error {
 	return tx.Commit()
 }
 
+func (s *Store) ensureAPIKeyAllowedModelsDefaultTrustTierColumn(ctx context.Context) error {
+	rows, err := s.db.QueryContext(ctx, `PRAGMA table_info(api_key_allowed_models)`)
+	if err != nil {
+		return err
+	}
+	hasCol := false
+	for rows.Next() {
+		var cid int
+		var name, typ string
+		var notNull int
+		var defaultValue sql.NullString
+		var pk int
+		if err := rows.Scan(&cid, &name, &typ, &notNull, &defaultValue, &pk); err != nil {
+			rows.Close()
+			return err
+		}
+		if name == "default_trust_tier" {
+			hasCol = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if hasCol {
+		return nil
+	}
+	// Backfill existing mirror rows in place with 'standard'. Because prior
+	// gateway builds reject unknown fields (DisallowUnknownFields) on PATCH
+	// /v1/keys/{id}, no buyer-reachable path can set a non-standard
+	// default_trust_tier before this gateway build starts; any subsequent
+	// PATCH invalidates and rewrites that key's row. Preserving existing rows
+	// avoids a fleet-wide resync burst on upgrade.
+	_, err = s.db.ExecContext(ctx, `ALTER TABLE api_key_allowed_models ADD COLUMN default_trust_tier TEXT NOT NULL DEFAULT 'standard' CHECK (default_trust_tier IN ('standard', 'zdr', 'relay-blind', 'tee'))`)
+	return err
+}
+
+func validMirroredTrustTier(tier string) (string, bool) {
+	switch tier {
+	case "", "standard":
+		return "standard", true
+	case "zdr", "relay-blind", "tee":
+		return tier, true
+	default:
+		return "", false
+	}
+}
+
 // insertNewKeyAllowedModels records a new key's allowlist mirror as synced and
 // empty: a key id that did not exist before has no coordinator policy, so its
 // first request needs no coordinator read.
@@ -1490,8 +1544,8 @@ func insertNewKeyAllowedModels(ctx context.Context, q interface {
 		now = time.Now().UTC()
 	}
 	_, err := q.ExecContext(ctx, `
-		INSERT INTO api_key_allowed_models(key_id, allowed_models_json, updated_at)
-		VALUES(?, '[]', ?) ON CONFLICT(key_id) DO NOTHING`, keyID, encodeTime(now))
+		INSERT INTO api_key_allowed_models(key_id, allowed_models_json, default_trust_tier, updated_at)
+		VALUES(?, '[]', 'standard', ?) ON CONFLICT(key_id) DO NOTHING`, keyID, encodeTime(now))
 	return err
 }
 
@@ -1499,7 +1553,7 @@ func (s *Store) ValidateAPIKeyHash(ctx context.Context, keyHash []byte) (storage
 	row := s.db.QueryRowContext(ctx, `
 		SELECT k.key_id, k.account_id, k.status, k.key_hash_prefix, k.created_at,
 		       a.status, a.quota_class, a.concurrency_class, a.privacy_required,
-		       m.allowed_models_json
+		       m.allowed_models_json, m.default_trust_tier
 		FROM api_keys k
 		JOIN accounts a ON a.account_id = k.account_id
 		LEFT JOIN api_key_allowed_models m ON m.key_id = k.key_id
@@ -1509,7 +1563,8 @@ func (s *Store) ValidateAPIKeyHash(ctx context.Context, keyHash []byte) (storage
 	var privacyRequired int
 	var created string
 	var allowedJSON sql.NullString
-	if err := row.Scan(&validation.KeyID, &validation.AccountID, &validation.KeyStatus, &validation.KeyHashPrefix, &created, &validation.AccountStatus, &validation.QuotaClass, &validation.ConcurrencyClass, &privacyRequired, &allowedJSON); err != nil {
+	var defaultTrustTier sql.NullString
+	if err := row.Scan(&validation.KeyID, &validation.AccountID, &validation.KeyStatus, &validation.KeyHashPrefix, &created, &validation.AccountStatus, &validation.QuotaClass, &validation.ConcurrencyClass, &privacyRequired, &allowedJSON, &defaultTrustTier); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return storage.KeyValidation{}, storage.ErrNotFound
 		}
@@ -1520,51 +1575,63 @@ func (s *Store) ValidateAPIKeyHash(ctx context.Context, keyHash []byte) (storage
 	validation.Active = validation.KeyStatus == "active" && validation.AccountStatus == "active"
 	// No row, or an unreadable one, leaves the key unsynced so the caller
 	// re-reads the coordinator instead of treating it as unrestricted.
-	if allowedJSON.Valid {
+	if allowedJSON.Valid && defaultTrustTier.Valid {
 		var models []string
 		if err := json.Unmarshal([]byte(allowedJSON.String), &models); err == nil {
-			validation.AllowedModels = models
-			validation.AllowedModelsSynced = true
+			if normTier, ok := validMirroredTrustTier(defaultTrustTier.String); ok {
+				validation.AllowedModels = models
+				validation.DefaultTrustTier = normTier
+				validation.AllowedModelsSynced = true
+			}
 		}
 	}
 	return validation, nil
 }
 
-// SetAPIKeyAllowedModels mirrors a key's canonical allowed_models allowlist in
-// gateway.db so inference routes can fail closed before dispatch without an
-// extra coordinator round-trip (SPEC-052-R006).
-func (s *Store) SetAPIKeyAllowedModels(ctx context.Context, keyID string, allowedModels []string, now time.Time) error {
+// SetAPIKeyAllowedModels mirrors a key's canonical allowed_models allowlist
+// and default_trust_tier in gateway.db so inference routes can fail closed
+// before dispatch without an extra coordinator round-trip (SPEC-052-R006,
+// SPEC-006 §5.4.7).
+func (s *Store) SetAPIKeyAllowedModels(ctx context.Context, keyID string, allowedModels []string, defaultTrustTier string, now time.Time) error {
 	if allowedModels == nil {
 		allowedModels = []string{}
+	}
+	normTier, ok := validMirroredTrustTier(defaultTrustTier)
+	if !ok {
+		return fmt.Errorf("invalid mirrored default_trust_tier %q", defaultTrustTier)
 	}
 	raw, err := json.Marshal(allowedModels)
 	if err != nil {
 		return err
 	}
 	_, err = s.db.ExecContext(ctx, `
-		INSERT INTO api_key_allowed_models(key_id, allowed_models_json, updated_at)
-		VALUES(?, ?, ?)
-		ON CONFLICT(key_id) DO UPDATE SET allowed_models_json = excluded.allowed_models_json, updated_at = excluded.updated_at`,
-		keyID, string(raw), encodeTime(now))
+		INSERT INTO api_key_allowed_models(key_id, allowed_models_json, default_trust_tier, updated_at)
+		VALUES(?, ?, ?, ?)
+		ON CONFLICT(key_id) DO UPDATE SET allowed_models_json = excluded.allowed_models_json, default_trust_tier = excluded.default_trust_tier, updated_at = excluded.updated_at`,
+		keyID, string(raw), normTier, encodeTime(now))
 	return err
 }
 
-// InsertAPIKeyAllowedModelsIfAbsent stores a re-read allowlist only when the
-// key has no mirror row, so a slow re-read never overwrites a newer value
-// written by a PATCH.
-func (s *Store) InsertAPIKeyAllowedModelsIfAbsent(ctx context.Context, keyID string, allowedModels []string, now time.Time) error {
+// InsertAPIKeyAllowedModelsIfAbsent stores a re-read allowlist and
+// default_trust_tier only when the key has no mirror row, so a slow re-read
+// never overwrites a newer value written by a PATCH.
+func (s *Store) InsertAPIKeyAllowedModelsIfAbsent(ctx context.Context, keyID string, allowedModels []string, defaultTrustTier string, now time.Time) error {
 	if allowedModels == nil {
 		allowedModels = []string{}
+	}
+	normTier, ok := validMirroredTrustTier(defaultTrustTier)
+	if !ok {
+		return fmt.Errorf("invalid mirrored default_trust_tier %q", defaultTrustTier)
 	}
 	raw, err := json.Marshal(allowedModels)
 	if err != nil {
 		return err
 	}
 	_, err = s.db.ExecContext(ctx, `
-		INSERT INTO api_key_allowed_models(key_id, allowed_models_json, updated_at)
-		VALUES(?, ?, ?)
+		INSERT INTO api_key_allowed_models(key_id, allowed_models_json, default_trust_tier, updated_at)
+		VALUES(?, ?, ?, ?)
 		ON CONFLICT(key_id) DO NOTHING`,
-		keyID, string(raw), encodeTime(now))
+		keyID, string(raw), normTier, encodeTime(now))
 	return err
 }
 

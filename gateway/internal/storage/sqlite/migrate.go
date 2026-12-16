@@ -521,6 +521,7 @@ CREATE INDEX IF NOT EXISTS idx_api_keys_account ON api_keys(account_id);
 CREATE TABLE IF NOT EXISTS api_key_allowed_models (
 	key_id TEXT PRIMARY KEY,
 	allowed_models_json TEXT NOT NULL DEFAULT '[]',
+	default_trust_tier TEXT NOT NULL DEFAULT 'standard' CHECK (default_trust_tier IN ('standard', 'zdr', 'relay-blind', 'tee')),
 	updated_at TEXT NOT NULL
 );
 

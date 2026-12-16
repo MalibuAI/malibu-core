@@ -249,9 +249,17 @@ func compileSwarmFlow(flow string, validNames map[string]struct{}) ([][]string, 
 func validateSwarmPolicyHeaders(r *http.Request) (string, string) {
 	// Swarm seats run on the provider fleet: only the standard trust tier is
 	// available (SPEC-006 §5.4.7).
-	if tier, code, msg := parseMalibuTrustHeader(r); code != "" {
+	tier, present, code, msg := parseExplicitMalibuTrustHeader(r)
+	if code != "" {
 		return code, msg
-	} else if tier != trustTierStandard {
+	}
+	if !present && r != nil {
+		tier = trustTierFromContext(r.Context())
+	}
+	if tier != trustTierStandard {
+		if !present {
+			return privacyModeUnsatisfied, "Key default_trust_tier (" + tier + ") is not available for swarm orchestration; pass X-Malibu-Trust: standard to override"
+		}
 		return privacyModeUnsatisfied, "X-Malibu-Trust: " + tier + " is not available for swarm orchestration"
 	}
 	if len(r.Header.Values("X-MacProvider-Privacy-Class")) > 0 {
@@ -1460,6 +1468,12 @@ func (s *Server) handleSwarmCompletions(w http.ResponseWriter, r *http.Request) 
 	if !ok {
 		return
 	}
+	if tier, status, errType, errCode, errMsg := s.resolveRequestTrustTier(r, &buyer); errCode != "" {
+		writeError(w, status, errType, errCode, errMsg)
+		return
+	} else {
+		r = r.WithContext(withTrustTier(r.Context(), tier))
+	}
 	if errCode, errMsg := validateSwarmPolicyHeaders(r); errCode != "" {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", errCode, errMsg)
 		return
@@ -1532,6 +1546,12 @@ func (s *Server) handleSwarmBatchCompletions(w http.ResponseWriter, r *http.Requ
 	buyer, ok := s.requireBearer(w, r)
 	if !ok {
 		return
+	}
+	if tier, status, errType, errCode, errMsg := s.resolveRequestTrustTier(r, &buyer); errCode != "" {
+		writeError(w, status, errType, errCode, errMsg)
+		return
+	} else {
+		r = r.WithContext(withTrustTier(r.Context(), tier))
 	}
 	if errCode, errMsg := validateSwarmPolicyHeaders(r); errCode != "" {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", errCode, errMsg)

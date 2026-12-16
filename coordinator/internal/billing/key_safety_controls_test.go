@@ -334,3 +334,61 @@ func TestKeySpendAlertRefusalQueuesOnlyBudgetThreshold(t *testing.T) {
 		t.Fatalf("refusal must queue only 100%% with real spend, got %+v err=%v", pending, err)
 	}
 }
+
+func TestKeyDefaultTrustTierNormalizationAndPersistence(t *testing.T) {
+	ctx := context.Background()
+	store := openTestBillingStore(t)
+	now := time.Date(2026, 4, 17, 10, 0, 0, 0, time.UTC)
+
+	for _, tc := range []struct {
+		raw  string
+		want string
+		ok   bool
+	}{
+		{"", DefaultTrustTierStandard, true},
+		{"standard", DefaultTrustTierStandard, true},
+		{"zdr", DefaultTrustTierZDR, true},
+		{"relay-blind", DefaultTrustTierRelayBlind, true},
+		{"tee", DefaultTrustTierTEE, true},
+		{"TEE", "", false},
+		{" zdr ", "", false},
+		{"enclave", "", false},
+	} {
+		got, err := NormalizeDefaultTrustTier(tc.raw)
+		if tc.ok {
+			if err != nil || got != tc.want {
+				t.Fatalf("NormalizeDefaultTrustTier(%q) = (%q, %v), want (%q, nil)", tc.raw, got, err, tc.want)
+			}
+		} else if !errors.Is(err, ErrKeyDefaultTrustTierInvalid) {
+			t.Fatalf("NormalizeDefaultTrustTier(%q) err = %v, want ErrKeyDefaultTrustTierInvalid", tc.raw, err)
+		}
+	}
+
+	if _, _, err := store.UpdateKeyBudget(ctx, "acct_trust", "key_t", KeyBudgetUpdate{
+		SetDefaultTrustTier: true,
+		DefaultTrustTier:    "bogus",
+	}, nil, now); !errors.Is(err, ErrKeyDefaultTrustTierInvalid) {
+		t.Fatalf("invalid tier err = %v, want ErrKeyDefaultTrustTierInvalid", err)
+	}
+
+	kb, _, err := store.UpdateKeyBudget(ctx, "acct_trust", "key_t", KeyBudgetUpdate{
+		SetDefaultTrustTier: true,
+		DefaultTrustTier:    DefaultTrustTierTEE,
+	}, nil, now)
+	if err != nil || kb.DefaultTrustTier != DefaultTrustTierTEE {
+		t.Fatalf("UpdateKeyBudget(tee) = (%+v, %v)", kb, err)
+	}
+	listed, err := store.KeyBudgetsAt(ctx, "acct_trust", now)
+	if err != nil || len(listed) != 1 || listed[0].DefaultTrustTier != DefaultTrustTierTEE {
+		t.Fatalf("KeyBudgetsAt = (%+v, %v)", listed, err)
+	}
+
+	// Clearing via empty string resets to standard.
+	kb, _, err = store.UpdateKeyBudget(ctx, "acct_trust", "key_t", KeyBudgetUpdate{
+		SetDefaultTrustTier: true,
+		DefaultTrustTier:    "",
+	}, nil, now)
+	if err != nil || kb.DefaultTrustTier != DefaultTrustTierStandard {
+		t.Fatalf("UpdateKeyBudget(clear) = (%+v, %v)", kb, err)
+	}
+}

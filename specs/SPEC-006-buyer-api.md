@@ -2356,8 +2356,18 @@ NOT establish image qualification.
 #### 5.4.7 `X-Malibu-Trust` trust tiers (`SPEC-006-R035`, malibu-core#40)
 
 A buyer MAY send `X-Malibu-Trust` on `POST /v1/chat/completions`,
-`/v1/responses` and `/v1/messages`, plaintext or EHBP. Absent means
-`standard`. The value is ASCII-trimmed and case-insensitive; a repeated,
+`/v1/responses` and `/v1/messages`, plaintext or EHBP. When `X-Malibu-Trust`
+is present it overrides any per-key `default_trust_tier` for that request
+(including an explicit `X-Malibu-Trust: standard` — `default_trust_tier` is a
+per-key default for headerless SDK requests, not a mandatory floor; rotation
+checks in SPEC-052-R006 prevent a rotation from silently dropping a configured
+non-standard default). When `X-Malibu-Trust` is absent on an
+authenticated API-key request, the key's `default_trust_tier` (SPEC-052-R006;
+default `standard`) applies automatically across all routing, spillover
+isolation, and fail-closed checks; if the gateway mirror for that key is
+unsynced and the coordinator cannot answer, the request fails closed with `503`
+`key_budgets_unavailable`. Absent on demo or wallet-session requests means
+`standard`. The header value is ASCII-trimmed and case-insensitive; a repeated,
 empty or unknown value is `400` `invalid_trust_header`.
 
 1. `standard`: today's routing, unchanged.

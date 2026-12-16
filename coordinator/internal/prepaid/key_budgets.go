@@ -45,6 +45,10 @@ func (s *Service) listKeyBudgets(w http.ResponseWriter, r *http.Request, account
 }
 
 func keyBudgetResponse(b billing.KeyBudget, newSecret string) map[string]any {
+	defaultTrustTier := b.DefaultTrustTier
+	if defaultTrustTier == "" {
+		defaultTrustTier = billing.DefaultTrustTierStandard
+	}
 	out := map[string]any{
 		"key_id":                     b.KeyID,
 		"budget_credits":             b.BudgetCredits,
@@ -52,6 +56,7 @@ func keyBudgetResponse(b billing.KeyBudget, newSecret string) map[string]any {
 		"budget_interval":            b.BudgetInterval,
 		"budget_period_start":        nil,
 		"allowed_models":             b.AllowedModels,
+		"default_trust_tier":         defaultTrustTier,
 		"spend_alert_webhook_url":    nil,
 		"spend_alert_thresholds_pct": b.SpendAlertThresholdsPct,
 		"spend_alert_secret_set":     b.SpendAlertSecretSet,
@@ -92,6 +97,7 @@ func (s *Service) putKeyBudget(w http.ResponseWriter, r *http.Request, accountID
 		ResetSpent              bool            `json:"reset_spent"`
 		BudgetInterval          json.RawMessage `json:"budget_interval"`
 		AllowedModels           json.RawMessage `json:"allowed_models"`
+		DefaultTrustTier        json.RawMessage `json:"default_trust_tier"`
 		SpendAlertWebhookURL    json.RawMessage `json:"spend_alert_webhook_url"`
 		SpendAlertThresholdsPct json.RawMessage `json:"spend_alert_thresholds_pct"`
 		RotateSpendAlertSecret  bool            `json:"rotate_spend_alert_secret"`
@@ -104,6 +110,7 @@ func (s *Service) putKeyBudget(w http.ResponseWriter, r *http.Request, accountID
 	}
 	hasAction := len(req.BudgetCredits) > 0 || req.ResetSpent ||
 		len(req.BudgetInterval) > 0 || len(req.AllowedModels) > 0 ||
+		len(req.DefaultTrustTier) > 0 ||
 		len(req.SpendAlertWebhookURL) > 0 || len(req.SpendAlertThresholdsPct) > 0 ||
 		req.RotateSpendAlertSecret
 	if !hasAction {
@@ -159,6 +166,25 @@ func (s *Service) putKeyBudget(w http.ResponseWriter, r *http.Request, accountID
 		}
 	}
 
+	if len(req.DefaultTrustTier) > 0 {
+		u.SetDefaultTrustTier = true
+		if string(req.DefaultTrustTier) == "null" {
+			u.DefaultTrustTier = billing.DefaultTrustTierStandard
+		} else {
+			var tier string
+			if err := json.Unmarshal(req.DefaultTrustTier, &tier); err != nil {
+				writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_default_trust_tier", "default_trust_tier must be one of standard, zdr, relay-blind, tee, or null")
+				return
+			}
+			norm, err := billing.NormalizeDefaultTrustTier(tier)
+			if err != nil {
+				writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_default_trust_tier", "default_trust_tier must be one of standard, zdr, relay-blind, tee, or null")
+				return
+			}
+			u.DefaultTrustTier = norm
+		}
+	}
+
 	if len(req.SpendAlertWebhookURL) > 0 {
 		u.SetSpendAlertWebhookURL = true
 		if string(req.SpendAlertWebhookURL) != "null" {
@@ -200,6 +226,8 @@ func (s *Service) putKeyBudget(w http.ResponseWriter, r *http.Request, accountID
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_budget", "budget_credits must be a non-negative integer or null")
 	case errors.Is(err, billing.ErrKeyAllowedModelsInvalid):
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_allowed_models", "allowed_models must contain at most 50 non-empty model IDs")
+	case errors.Is(err, billing.ErrKeyDefaultTrustTierInvalid):
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_default_trust_tier", "default_trust_tier must be one of standard, zdr, relay-blind, tee, or null")
 	case errors.Is(err, billing.ErrKeyBudgetIntervalInvalid):
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_budget_interval", "budget_interval must be one of none, daily, weekly, monthly")
 	case errors.Is(err, billing.ErrKeySpendAlertInvalid):

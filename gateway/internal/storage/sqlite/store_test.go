@@ -2306,3 +2306,53 @@ func TestInstantSignupReservedRereadsCapacityTier(t *testing.T) {
 		t.Fatalf("closed tier wrote rows: n=%d err=%v", n, err)
 	}
 }
+
+func TestAPIKeyPolicyMigrationAndLegacyWrapperPreservesTrustTier(t *testing.T) {
+	ctx := context.Background()
+	store := newTestStore(t)
+	now := fixedTime()
+	hash := []byte("hash-migration-test")
+	if err := store.CreateAccount(ctx, storage.Account{
+		AccountID: "acct_mig", Status: "active", QuotaClass: "default", ConcurrencyClass: "default", CreatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreateAPIKey(ctx, storage.APIKey{
+		KeyID: "key_mig", AccountID: "acct_mig", KeyHash: hash, KeyHashPrefix: "mp_mig", Status: "active", CreatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetAPIKeyAllowedModels(ctx, "key_mig", []string{"m1"}, "tee", now); err != nil {
+		t.Fatal(err)
+	}
+	v, err := store.ValidateAPIKeyHash(ctx, hash)
+	if err != nil || !v.AllowedModelsSynced || v.DefaultTrustTier != "tee" || len(v.AllowedModels) != 1 || v.AllowedModels[0] != "m1" {
+		t.Fatalf("mirrored policy mismatch: %+v %v", v, err)
+	}
+	if err := store.SetAPIKeyAllowedModels(ctx, "key_mig", []string{"m2"}, "standard", now); err != nil {
+		t.Fatal(err)
+	}
+	v, err = store.ValidateAPIKeyHash(ctx, hash)
+	if err != nil || !v.AllowedModelsSynced || v.DefaultTrustTier != "standard" || len(v.AllowedModels) != 1 || v.AllowedModels[0] != "m2" {
+		t.Fatalf("updated policy mismatch: %+v %v", v, err)
+	}
+
+	// Simulate a pre-migration api_key_allowed_models table without default_trust_tier.
+	if _, err := store.db.ExecContext(ctx, `DROP TABLE api_key_allowed_models`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(ctx, `CREATE TABLE api_key_allowed_models (key_id TEXT PRIMARY KEY, allowed_models_json TEXT NOT NULL DEFAULT '[]', updated_at TEXT NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(ctx, `INSERT INTO api_key_allowed_models(key_id, allowed_models_json, updated_at) VALUES('key_mig', '[]', ?)`, encodeTime(now)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ensureAPIKeyAllowedModelsDefaultTrustTierColumn(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// Pre-migration row is backfilled in place with default_trust_tier='standard' and stays synced.
+	v, err = store.ValidateAPIKeyHash(ctx, hash)
+	if err != nil || !v.AllowedModelsSynced || v.DefaultTrustTier != "standard" {
+		t.Fatalf("pre-migration row backfill mismatch: %+v %v", v, err)
+	}
+}

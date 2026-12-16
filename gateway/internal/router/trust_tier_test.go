@@ -1,13 +1,17 @@
 package router
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/augstar/macprovider-gateway/internal/auth"
 	"github.com/augstar/macprovider-gateway/internal/config"
+	"github.com/augstar/macprovider-gateway/internal/storage"
 )
 
 func TestParseMalibuTrustHeader(t *testing.T) {
@@ -280,7 +284,7 @@ func TestRefuseMediaTrustTier(t *testing.T) {
 			r.Header.Set(malibuTrustHeader, tc.val)
 		}
 		rec := httptest.NewRecorder()
-		if got := s.refuseMediaTrustTier(rec, r); got != tc.ok {
+		if got := s.refuseMediaTrustTier(rec, r, nil); got != tc.ok {
 			t.Fatalf("%q: ok=%v", tc.val, got)
 		}
 		if !tc.ok && (rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), tc.code)) {
@@ -414,5 +418,234 @@ func TestMalibuTrustZDRUnflaggedTEEHostLegNeedsSameUpstream(t *testing.T) {
 	}
 	if !ok || strings.Join(ids, ",") != "m-up,vendor/m" {
 		t.Fatalf("zdr legs = %v ok=%v", ids, ok)
+	}
+}
+
+func TestKeyDefaultTrustTierRoutingAndOverride(t *testing.T) {
+	var teeHits, baseHits atomic.Int64
+	tee := okUpstream(t, "from-tee", &teeHits)
+	base := okUpstream(t, "from-base", &baseHits)
+	coordSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			writeJSON(w, http.StatusOK, map[string]any{"object": "list", "data": []any{}})
+		case "/internal/routing":
+			writeJSON(w, http.StatusOK, map[string]any{"sticky": map[string]any{"enabled": false, "ttl_seconds": 1800}})
+		case "/poolz":
+			writeJSON(w, http.StatusOK, map[string]any{"pool": []any{}})
+		case routedBillingAdmitPath:
+			writeJSON(w, http.StatusOK, routedBillingAdmitResponse{
+				HoldID: "h1", BoundCredits: 100, Funding: "prepaid", Day: "2026-04-17",
+			})
+		case routedBillingClosePath:
+			writeJSON(w, http.StatusOK, map[string]any{"closed": true})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer coordSrv.Close()
+
+	h, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(c *config.Config) {
+		c.Features.EHBP.Enabled = true
+		c.Coordinator.BuyerURL = coordSrv.URL
+		c.Coordinator.OperatorURL = coordSrv.URL
+		c.RouterBackend.Enabled = true
+		c.RouterBackend.TimeoutSeconds = 5
+		c.RouterBackend.BreakerFailureThreshold = 10
+		c.RouterBackend.ImageModels = []config.RouterBackendImageModelConfig{
+			{ID: "img-test", UpstreamID: "img-test", BaseURL: base.URL},
+		}
+		c.RouterBackend.VideoModels = []config.RouterBackendVideoModelConfig{
+			{ID: "vid-test", UpstreamID: "vid-test", BaseURL: base.URL},
+		}
+		c.RouterBackend.Models = []config.RouterBackendModelConfig{
+			{ID: "secure", UpstreamID: "secure", MaxOutputTokens: 1024, ContextWindow: 32768, BaseURL: base.URL},
+			{
+				ID: "secure-tee", UpstreamID: "secure", MaxOutputTokens: 1024, ContextWindow: 32768,
+				EHBPEnabled: true, EHBPUpstreamURL: tee.URL,
+				Upstreams: []config.RouterBackendUpstreamConfig{{BaseURL: tee.URL}},
+			},
+			{ID: "plain-only", UpstreamID: "plain-only", MaxOutputTokens: 1024, ContextWindow: 32768, BaseURL: base.URL},
+		}
+	})
+	key := createAccountAndKey(t, store, cfg, "acct_key_default_trust")
+	km := auth.NewKeyManager(cfg.Auth.KeyPrefix, cfg.Auth.KeyHash, cfg.Auth.KeyHashSecret)
+	v, err := store.ValidateAPIKeyHash(context.Background(), km.Hash(key))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetAPIKeyAllowedModels(context.Background(), v.KeyID, nil, trustTierTEE, time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+
+	post := func(path, body string, hdr map[string]string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+key)
+		req.Header.Set("Content-Type", "application/json")
+		for k, val := range hdr {
+			req.Header.Set(k, val)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Absent X-Malibu-Trust applies the key's default_trust_tier (tee) on chat.
+	rec := post("/v1/chat/completions", `{"model":"secure","messages":[{"role":"user","content":"hi"}]}`, nil)
+	if rec.Code != http.StatusOK || teeHits.Load() != 1 || baseHits.Load() != 0 {
+		t.Fatalf("chat default tee: status=%d tee=%d base=%d body=%s", rec.Code, teeHits.Load(), baseHits.Load(), rec.Body.String())
+	}
+	if got := rec.Header().Get(malibuTrustHeader); got != trustTierTEE {
+		t.Fatalf("chat response %s = %q, want tee", malibuTrustHeader, got)
+	}
+
+	// 2. Absent X-Malibu-Trust applies key default (tee) on /v1/responses and /v1/messages.
+	rec = post("/v1/responses", `{"model":"secure","input":"hi"}`, nil)
+	if rec.Code != http.StatusOK || teeHits.Load() != 2 || baseHits.Load() != 0 || rec.Header().Get(malibuTrustHeader) != trustTierTEE {
+		t.Fatalf("responses default tee: status=%d tee=%d base=%d hdr=%q body=%s", rec.Code, teeHits.Load(), baseHits.Load(), rec.Header().Get(malibuTrustHeader), rec.Body.String())
+	}
+	rec = post("/v1/messages", `{"model":"secure","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`, map[string]string{"Anthropic-Version": "2023-06-01"})
+	if rec.Code != http.StatusOK || teeHits.Load() != 3 || baseHits.Load() != 0 || rec.Header().Get(malibuTrustHeader) != trustTierTEE {
+		t.Fatalf("messages default tee: status=%d tee=%d base=%d hdr=%q body=%s", rec.Code, teeHits.Load(), baseHits.Load(), rec.Header().Get(malibuTrustHeader), rec.Body.String())
+	}
+	rec = post("/v1/messages/count_tokens", `{"model":"secure","messages":[{"role":"user","content":"hi"}]}`, map[string]string{"Anthropic-Version": "2023-06-01"})
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"input_tokens"`) {
+		t.Fatalf("count_tokens default tee: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 2b. Swarm refuses key default tee with clear message, and explicit X-Malibu-Trust: standard overrides.
+	rec = post("/v1/swarm/completions", `{"task":"hi"}`, nil)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), privacyModeUnsatisfied) || !strings.Contains(rec.Body.String(), "default_trust_tier") {
+		t.Fatalf("swarm default tee: want 400 privacy_mode_unsatisfied mentioning default_trust_tier, got %d %s", rec.Code, rec.Body.String())
+	}
+	rec = post("/v1/swarm/completions", `{"task":"hi"}`, map[string]string{malibuTrustHeader: "standard"})
+	if strings.Contains(rec.Body.String(), privacyModeUnsatisfied) {
+		t.Fatalf("swarm explicit standard override must pass trust-tier gate, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 2c. Media HTTP routes (/v1/images/generations, /v1/images/edits, /v1/videos) refuse key default tee without header.
+	for _, mediaPath := range []string{"/v1/images/generations", "/v1/images/edits", "/v1/videos"} {
+		rec = post(mediaPath, `{"model":"img-test","prompt":"hi"}`, nil)
+		if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), privacyModeUnsatisfied) {
+			t.Fatalf("%s default tee: want 400 privacy_mode_unsatisfied, got %d %s", mediaPath, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 3. Model without TEE route fails closed under key default tee.
+	rec = post("/v1/chat/completions", `{"model":"plain-only","messages":[{"role":"user","content":"hi"}]}`, nil)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), privacyModeUnsatisfied) || baseHits.Load() != 0 {
+		t.Fatalf("plain-only under default tee must fail closed: status=%d base=%d body=%s", rec.Code, baseHits.Load(), rec.Body.String())
+	}
+
+	// 4. Explicit X-Malibu-Trust: standard overrides the key's default_trust_tier.
+	rec = post("/v1/chat/completions", `{"model":"secure","messages":[{"role":"user","content":"hi"}]}`, map[string]string{malibuTrustHeader: "standard"})
+	if rec.Code != http.StatusOK || baseHits.Load() != 1 || rec.Header().Get(malibuTrustHeader) != "" {
+		t.Fatalf("explicit standard override: status=%d base=%d hdr=%q body=%s", rec.Code, baseHits.Load(), rec.Header().Get(malibuTrustHeader), rec.Body.String())
+	}
+
+	// 5. Key with default_trust_tier: relay-blind refuses plaintext chat when header is absent.
+	if err := store.SetAPIKeyAllowedModels(context.Background(), v.KeyID, nil, trustTierRelayBlind, time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	rec = post("/v1/chat/completions", `{"model":"secure","messages":[{"role":"user","content":"hi"}]}`, nil)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), privacyModeUnsatisfied) {
+		t.Fatalf("plaintext chat under default relay-blind must fail closed: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 6. Media and fleet helpers respect context/key default trust tier.
+	s := &Server{}
+	req := httptest.NewRequest(http.MethodPost, "/v1/images/generations", nil)
+	bearerTEE := &storage.KeyValidation{KeyID: "k1", AllowedModelsSynced: true, DefaultTrustTier: trustTierTEE}
+	mediaRec := httptest.NewRecorder()
+	if s.refuseMediaTrustTier(mediaRec, req, bearerTEE) {
+		t.Fatal("media must refuse key default_trust_tier=tee")
+	}
+	reqFleet := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	reqFleet = reqFleet.WithContext(withTrustTier(reqFleet.Context(), trustTierZDR))
+	fleetRec := httptest.NewRecorder()
+	if refuseTrustTierForFleet(fleetRec, reqFleet) {
+		t.Fatal("fleet must refuse context trust tier zdr")
+	}
+}
+
+func TestKeyDefaultTrustTierFailClosed503AndSpilloverIsolation(t *testing.T) {
+	coordDown := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "down", http.StatusBadGateway)
+	}))
+	defer coordDown.Close()
+
+	h, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(c *config.Config) {
+		c.Coordinator.BuyerURL = coordDown.URL
+		c.Coordinator.OperatorURL = coordDown.URL
+	})
+	key := createAccountAndKey(t, store, cfg, "acct_failclosed_503")
+	km := auth.NewKeyManager(cfg.Auth.KeyPrefix, cfg.Auth.KeyHash, cfg.Auth.KeyHashSecret)
+	v, err := store.ValidateAPIKeyHash(context.Background(), km.Hash(key))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Invalidate mirror row so key must resync from coordinator.
+	if err := store.InvalidateAPIKeyAllowedModels(context.Background(), v.KeyID); err != nil {
+		t.Fatal(err)
+	}
+
+	post := func(path, body string, hdr map[string]string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+key)
+		req.Header.Set("Content-Type", "application/json")
+		for k, val := range hdr {
+			req.Header.Set(k, val)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Unsynced key with coordinator down fails closed with 503 key_budgets_unavailable
+	// across chat, count_tokens, swarm, and media.
+	for _, tc := range []struct {
+		name string
+		path string
+		body string
+		hdr  map[string]string
+	}{
+		{"chat", "/v1/chat/completions", `{"model":"m","messages":[{"role":"user","content":"hi"}]}`, nil},
+		{"count_tokens", "/v1/messages/count_tokens", `{"model":"m","messages":[{"role":"user","content":"hi"}]}`, map[string]string{"Anthropic-Version": "2023-06-01"}},
+		{"swarm", "/v1/swarm/completions", `{"task":"hi"}`, nil},
+	} {
+		rec := post(tc.path, tc.body, tc.hdr)
+		if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "key_budgets_unavailable") {
+			t.Fatalf("%s: want 503 key_budgets_unavailable, got %d %s", tc.name, rec.Code, rec.Body.String())
+		}
+	}
+	// Media lane refuses unsynced key with 503 key_budgets_unavailable when coordinator is down.
+	s := &Server{cfg: cfg, client: coordDown.Client(), store: store}
+	mediaReq := httptest.NewRequest(http.MethodPost, "/v1/images/generations", nil)
+	mediaRec := httptest.NewRecorder()
+	unsynced := storage.KeyValidation{KeyID: v.KeyID, AccountID: v.AccountID, AllowedModelsSynced: false}
+	if s.refuseMediaTrustTier(mediaRec, mediaReq, &unsynced) || mediaRec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("media unsynced 503: code=%d body=%s", mediaRec.Code, mediaRec.Body.String())
+	}
+
+	// Spillover isolation: context with key-defaulted tee/zdr disables both directions;
+	// unset context defaults to standard.
+	if got := trustTierFromContext(context.Background()); got != trustTierStandard {
+		t.Fatalf("unset context tier = %q, want standard", got)
+	}
+	spillModel := config.RouterBackendModelConfig{ID: "m", UpstreamID: "m", AllowSpillover: true, BaseURL: "https://up.example/v1", MaxOutputTokens: 1024, ContextWindow: 32768}
+	srv := &Server{
+		cfg:           cfg,
+		now:           func() time.Time { return time.Now().UTC() },
+		routerBackend: newRouterBackendManager(config.RouterBackendConfig{Enabled: true, Models: []config.RouterBackendModelConfig{spillModel}}, "", 5*time.Second),
+	}
+	for _, tier := range []string{trustTierTEE, trustTierZDR, trustTierRelayBlind} {
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		req = req.WithContext(withTrustTier(req.Context(), tier))
+		if _, ok := srv.isRoutedSpilloverEligibleWithPolicy(req, authResult{}, usageSubject{AccountID: "acct"}, privacyModePool, "", "", chatRequest{Model: "m"}, 10, []byte(`{"model":"m"}`), srv.policy()); ok {
+			t.Fatalf("fleet->routed spillover must be ineligible for context tier %q", tier)
+		}
+		if srv.isUpstreamToWSFailoverEligibleWithPolicy(req, authResult{}, usageSubject{AccountID: "acct"}, privacyModePool, spillModel, srv.policy()) {
+			t.Fatalf("routed->fleet failover must be ineligible for context tier %q", tier)
+		}
 	}
 }

@@ -349,6 +349,15 @@ func TestDynamicCatalogProviderMappingAndProtocolGuard(t *testing.T) {
 	if got := findUp(byID["concentrate"], "openai/gpt-6.2-astra"); got != "openai/gpt-6.2-astra" {
 		t.Fatalf("expected concentrate canonical model ID, got %q", got)
 	}
+	// Open-weights gateways (engy, uncensored_ai, akashml) must not be advertised for proprietary labs.
+	for _, ow := range []string{"engy", "uncensored_ai", "akashml"} {
+		if got := findUp(byID[ow], "anthropic/claude-opus-5.5"); got != "" {
+			t.Fatalf("expected open-weights gateway %s not mapped to anthropic, got %q", ow, got)
+		}
+		if got := findUp(byID[ow], "openai/gpt-6.2-astra"); got != "" {
+			t.Fatalf("expected open-weights gateway %s not mapped to openai proprietary model, got %q", ow, got)
+		}
+	}
 	if got := findUp(byID["aws_bedrock_mantle"], "anthropic/claude-sonnet-4.6"); got != "anthropic.claude-sonnet-4-6-v1" {
 		t.Fatalf("expected Pass 1 Bedrock upstream model preserved, got %q", got)
 	}

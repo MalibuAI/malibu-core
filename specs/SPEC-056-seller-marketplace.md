@@ -120,7 +120,13 @@ change to buyer pricing.
   remains rejected; resale terms compliance is enforced per offer via
   `ack_provider_terms` and `ack_persists_state`), `groq`, `mistral`,
   `alibaba_dashscope_cn`, `meta_llama`, `akashml`, `concentrate`, `bankr`,
-  `typesafe`, `uncensored_ai`, `mordiem`, `engy`, and `capminal`.
+  `typesafe`, `uncensored_ai`, `mordiem`, `engy`, and `capminal`. Per R004,
+  seller offers only ever serve non-TEE, non-ZDR routed-tier buyer traffic
+  (matching existing international endpoints such as `api.deepseek.com`,
+  `api.moonshot.ai`, and `api.z.ai`); TEE and ZDR-required buyers are never
+  routed to seller offers, so international endpoints such as
+  `dashscope.aliyuncs.com` do not introduce new data-residency exposure for
+  protected tiers.
 - Each item in `GET /v1/seller/providers` `providers[]` has the JSON shape:
   `{"id", "name", "category", "base_url", "live_routing_supported", "verified", "key_prefix_hint", "requires_region", "allowed_regions", "supported_models": [{"model_id", "display_name"}]}`.
 - `anthropic` (direct `api.anthropic.com`) MUST stay

@@ -12,8 +12,15 @@ import (
 // waitlistDDL holds launch waitlists (POST /v1/waitlist). Additive and
 // unversioned, like emailNotificationsDDL: an older gateway ignores the
 // table. The AUTOINCREMENT id is the signup order, so "first N" is the N
-// lowest ids. UNIQUE(campaign, email_canonical) keeps one row per person:
-// a repeat signup keeps its original place and sends no second email.
+// lowest ids among rows still subscribed. UNIQUE(campaign, email_canonical)
+// keeps one row per person. Times are fixed-width UTC strings
+// (waitlistTimeLayout) so text comparison is time order.
+//
+// Confirmation email lifecycle: a row starts pending; the mailer claims it
+// (sending, email_attempts+1), then marks it sent or failed. A failed row is
+// retried up to a bound; a sending row whose claim went stale (the gateway
+// stopped mid-send) is claimed again. Resend's idempotency key makes a
+// repeated send of the same row a no-op.
 const waitlistDDL = `
 CREATE TABLE IF NOT EXISTS waitlist_signups (
 	id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -22,45 +29,68 @@ CREATE TABLE IF NOT EXISTS waitlist_signups (
 	email_canonical TEXT NOT NULL,
 	source TEXT NOT NULL DEFAULT '',
 	created_at TEXT NOT NULL,
-	email_status TEXT NOT NULL DEFAULT 'pending' CHECK (email_status IN ('pending', 'sent', 'failed', 'skipped')),
+	email_status TEXT NOT NULL DEFAULT 'pending' CHECK (email_status IN ('pending', 'sending', 'sent', 'failed')),
+	email_attempts INTEGER NOT NULL DEFAULT 0 CHECK (email_attempts >= 0),
 	email_provider_id TEXT NOT NULL DEFAULT '',
 	email_updated_at TEXT NOT NULL DEFAULT '',
 	unsubscribed_at TEXT NOT NULL DEFAULT '',
 	UNIQUE (campaign, email_canonical)
 );
 CREATE INDEX IF NOT EXISTS idx_waitlist_signups_created ON waitlist_signups(created_at);
+CREATE INDEX IF NOT EXISTS idx_waitlist_signups_email_status ON waitlist_signups(email_status, id);
 `
 
-// InsertWaitlistSignup adds email to campaign unless the canonical address
-// is already on it. It returns the row id and whether a row was created.
-// globalPerDay caps new rows across all campaigns in the 24 hours before
-// now; past it the call returns storage.ErrQuotaExceeded and stores nothing.
-func (s *Store) InsertWaitlistSignup(ctx context.Context, campaign, email, canonical, source string, now time.Time, globalPerDay int) (int64, bool, error) {
+// waitlistTimeLayout is fixed width, unlike RFC3339Nano, which drops
+// trailing zeros and so does not sort as text.
+const waitlistTimeLayout = "2006-01-02T15:04:05.000000000Z"
+
+func encodeWaitlistTime(t time.Time) string { return t.UTC().Format(waitlistTimeLayout) }
+
+func decodeWaitlistTime(s string) time.Time {
+	t, _ := time.Parse(waitlistTimeLayout, s)
+	return t
+}
+
+// InsertWaitlistSignup adds the address to the campaign. It returns
+// storage.ErrQuotaExceeded, and stores nothing, when GlobalPerDay new rows
+// were created in the 24 hours before Now; this is checked before the
+// address is looked up, so a full day answers the same for a listed and an
+// unlisted address. An address already listed keeps its row and place.
+// One that unsubscribed rejoins at the back: its old row is replaced by a
+// new one, which is then emailed again. created reports a new row.
+func (s *Store) InsertWaitlistSignup(ctx context.Context, req storage.WaitlistSignupRequest) (int64, bool, error) {
 	tx, err := s.beginImmediate(ctx)
 	if err != nil {
 		return 0, false, err
 	}
 	defer tx.Rollback()
 
-	var id int64
-	err = tx.QueryRowContext(ctx, `SELECT id FROM waitlist_signups WHERE campaign = ? AND email_canonical = ?`, campaign, canonical).Scan(&id)
-	if err == nil {
-		return id, false, tx.Commit()
-	}
-	if !errors.Is(err, sql.ErrNoRows) {
-		return 0, false, err
-	}
 	var recent int
 	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM waitlist_signups WHERE created_at >= ?`,
-		encodeTime(now.Add(-24*time.Hour))).Scan(&recent); err != nil {
+		encodeWaitlistTime(req.Now.Add(-24*time.Hour))).Scan(&recent); err != nil {
 		return 0, false, err
 	}
-	if globalPerDay <= 0 || recent >= globalPerDay {
+	if req.GlobalPerDay <= 0 || recent >= req.GlobalPerDay {
 		return 0, false, storage.ErrQuotaExceeded
+	}
+
+	var id int64
+	var unsubscribed string
+	err = tx.QueryRowContext(ctx, `SELECT id, unsubscribed_at FROM waitlist_signups WHERE campaign = ? AND email_canonical = ?`,
+		req.Campaign, req.Canonical).Scan(&id, &unsubscribed)
+	switch {
+	case err == nil && unsubscribed == "":
+		return id, false, tx.Commit()
+	case err == nil:
+		if _, err := tx.ExecContext(ctx, `DELETE FROM waitlist_signups WHERE id = ?`, id); err != nil {
+			return 0, false, err
+		}
+	case !errors.Is(err, sql.ErrNoRows):
+		return 0, false, err
 	}
 	res, err := tx.ExecContext(ctx, `
 		INSERT INTO waitlist_signups(campaign, email, email_canonical, source, created_at)
-		VALUES(?, ?, ?, ?, ?)`, campaign, email, canonical, source, encodeTime(now))
+		VALUES(?, ?, ?, ?, ?)`, req.Campaign, req.Email, req.Canonical, req.Source, encodeWaitlistTime(req.Now))
 	if err != nil {
 		return 0, false, err
 	}
@@ -70,11 +100,73 @@ func (s *Store) InsertWaitlistSignup(ctx context.Context, campaign, email, canon
 	return id, true, tx.Commit()
 }
 
+// ClaimWaitlistEmails marks up to c.Limit subscribed rows as sending and
+// returns them, oldest signup first: pending rows, sending rows whose claim
+// is older than c.StaleBefore, and failed rows last tried before
+// c.RetryBefore, all below c.MaxAttempts.
+func (s *Store) ClaimWaitlistEmails(ctx context.Context, c storage.WaitlistClaim) ([]storage.WaitlistEmailJob, error) {
+	if c.Limit <= 0 || c.MaxAttempts <= 0 {
+		return nil, nil
+	}
+	tx, err := s.beginImmediate(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	rows, err := tx.QueryContext(ctx, `
+		SELECT id, campaign, email, email_attempts FROM waitlist_signups
+		WHERE unsubscribed_at = '' AND email_attempts < ?
+		  AND (email_status = 'pending'
+		       OR (email_status = 'sending' AND email_updated_at < ?)
+		       OR (email_status = 'failed' AND email_updated_at < ?))
+		ORDER BY id LIMIT ?`,
+		c.MaxAttempts, encodeWaitlistTime(c.StaleBefore), encodeWaitlistTime(c.RetryBefore), c.Limit)
+	if err != nil {
+		return nil, err
+	}
+	var jobs []storage.WaitlistEmailJob
+	for rows.Next() {
+		var j storage.WaitlistEmailJob
+		if err := rows.Scan(&j.ID, &j.Campaign, &j.Email, &j.Attempt); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		j.Attempt++
+		jobs = append(jobs, j)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	now := encodeWaitlistTime(c.Now)
+	for _, j := range jobs {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE waitlist_signups SET email_status = 'sending', email_attempts = ?, email_updated_at = ?
+			WHERE id = ?`, j.Attempt, now, j.ID); err != nil {
+			return nil, err
+		}
+	}
+	return jobs, tx.Commit()
+}
+
+// CountWaitlistEmailsSince counts send attempts (rows sent, failed or being
+// sent) last updated at or after since: the mailer's daily budget.
+func (s *Store) CountWaitlistEmailsSince(ctx context.Context, since time.Time) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM waitlist_signups
+		WHERE email_status IN ('sending', 'sent', 'failed') AND email_updated_at >= ?`,
+		encodeWaitlistTime(since)).Scan(&n)
+	return n, err
+}
+
 // SetWaitlistEmailStatus records the outcome of a confirmation send.
 func (s *Store) SetWaitlistEmailStatus(ctx context.Context, id int64, status, providerID string, now time.Time) error {
 	_, err := s.db.ExecContext(ctx, `
 		UPDATE waitlist_signups SET email_status = ?, email_provider_id = ?, email_updated_at = ?
-		WHERE id = ?`, status, providerID, encodeTime(now), id)
+		WHERE id = ?`, status, providerID, encodeWaitlistTime(now), id)
 	return err
 }
 
@@ -83,7 +175,7 @@ func (s *Store) SetWaitlistEmailStatus(ctx context.Context, id int64, status, pr
 func (s *Store) UnsubscribeWaitlistSignup(ctx context.Context, id int64, now time.Time) error {
 	_, err := s.db.ExecContext(ctx, `
 		UPDATE waitlist_signups SET unsubscribed_at = ?
-		WHERE id = ? AND unsubscribed_at = ''`, encodeTime(now), id)
+		WHERE id = ? AND unsubscribed_at = ''`, encodeWaitlistTime(now), id)
 	return err
 }
 
@@ -104,9 +196,9 @@ func (s *Store) ListWaitlistSignups(ctx context.Context, campaign string, limit 
 		if err := rows.Scan(&w.ID, &w.Campaign, &w.Email, &w.Source, &created, &w.EmailStatus, &unsub); err != nil {
 			return nil, err
 		}
-		w.CreatedAt = decodeTime(created)
+		w.CreatedAt = decodeWaitlistTime(created)
 		if unsub != "" {
-			w.UnsubscribedAt = decodeTime(unsub)
+			w.UnsubscribedAt = decodeWaitlistTime(unsub)
 		}
 		out = append(out, w)
 	}

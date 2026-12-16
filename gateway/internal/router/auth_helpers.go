@@ -181,7 +181,8 @@ func operatorBearerAuthorized(headers http.Header, expected string) bool {
 }
 
 func (s *Server) publicPaused(path string) bool {
-	if strings.HasPrefix(path, "/admin/") || path == "/v1/status" || path == "/healthz" || path == "/metrics" || path == notifications.UnsubscribePath {
+	if strings.HasPrefix(path, "/admin/") || path == "/v1/status" || path == "/healthz" || path == "/metrics" ||
+		path == notifications.UnsubscribePath || path == notifications.WaitlistUnsubscribePath {
 		return false
 	}
 	s.mu.RLock()

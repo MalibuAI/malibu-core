@@ -721,6 +721,7 @@ type FeaturesConfig struct {
 	TrustedPools             TrustedPoolsConfig       `yaml:"trusted_pools"`
 	EHBP                     EHBPConfig               `yaml:"ehbp"`
 	InstantSignup            InstantSignupConfig      `yaml:"instant_signup"`
+	Waitlist                 WaitlistConfig           `yaml:"waitlist"`
 }
 
 // PublishPublicModelIDs reports whether GET /v1/models emits clean canonical
@@ -994,7 +995,7 @@ func Default() Config {
 		}, InstantSignup: InstantSignupConfig{
 			Enabled:    true,
 			ConsoleURL: "https://malibu.tech/console",
-		}},
+		}, Waitlist: DefaultWaitlistConfig()},
 		Notifications: DefaultNotificationsConfig(),
 		RouterBackend: RouterBackendConfig{
 			Enabled:                 false,
@@ -1409,6 +1410,9 @@ func (c Config) Validate() error {
 	}
 	if c.Quotas.FreeAccountConcurrency < 0 {
 		return fmt.Errorf("quotas.free_account_concurrency must be >= 0")
+	}
+	if err := c.Features.Waitlist.validate(); err != nil {
+		return err
 	}
 	if u := strings.TrimSpace(c.Features.InstantSignup.ConsoleURL); u != "" {
 		parsed, err := url.Parse(u)

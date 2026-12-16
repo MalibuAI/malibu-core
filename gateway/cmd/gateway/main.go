@@ -272,6 +272,9 @@ func main() {
 	// Daily quota-refill email (malibu-core#208); returns at once unless
 	// notifications.enabled is true.
 	go gatewayRouter.RunQuotaRefillNotifier(ctx)
+	// Waitlist confirmation emails (POST /v1/waitlist); returns at once
+	// unless the waitlist and the notifications sender are configured.
+	go gatewayRouter.RunWaitlistMailer(ctx)
 	// SPEC-022 R-8.7: the stale-hold age-out starts only after startup
 	// journal recovery and the dead-peer sweep, so a journaled settlement
 	// lands before its hold can be aged out.

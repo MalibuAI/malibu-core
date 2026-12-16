@@ -37,8 +37,6 @@ var (
 
 type Server struct {
 	cfg config.Config
-	// waitlistMail tracks waitlist confirmation sends still in flight.
-	waitlistMail sync.WaitGroup
 	// signupDenials counts signup_rate_limited refusals per rail for
 	// GET /admin/signup-metrics; startedAt marks when those counts began.
 	signupDenials signupDenialCounter

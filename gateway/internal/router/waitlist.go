@@ -8,51 +8,47 @@ import (
 	"log/slog"
 	"mime"
 	"net/http"
-	"net/url"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/augstar/macprovider-gateway/internal/config"
 	"github.com/augstar/macprovider-gateway/internal/notifications"
 	"github.com/augstar/macprovider-gateway/internal/storage"
 )
 
 // Launch waitlists. POST /v1/waitlist adds an address to a campaign from the
-// public site (CORS allowed origins only) and, for a new address, sends one
-// confirmation email. GET /admin/waitlist lists a campaign in signup order.
+// public site (CORS allowed origins only) and stores it as a pending row; the
+// waitlist mailer (RunWaitlistMailer) sends the confirmation later, outside
+// the request. GET /admin/waitlist lists a campaign in signup order.
 //
 // The answer to a valid signup is the same 202 whether the address is new or
-// already listed, so the endpoint cannot be used to test whether someone
-// signed up. Only a new row sends mail, so it cannot be used to flood an
-// inbox either. A repeat signup keeps its original place.
+// already listed, and the daily cap is checked before the address is looked
+// up, so the endpoint cannot be used to test whether someone signed up. Only
+// a new row is emailed, so it cannot be used to flood an inbox either. A
+// repeat signup keeps its original place.
 
 const (
 	waitlistMaxBodyBytes  = 2 << 10
-	waitlistPerIPPerHour  = 5
-	waitlistGlobalPerDay  = 5000
 	waitlistAdminMaxRows  = 10000
 	waitlistMaxSourceLen  = 64
-	waitlistSendTimeout   = time.Minute
-	waitlistMaxConcurrent = 4
-	waitlistIssuanceLabel = "waitlist"
+	waitlistIPSurface     = "waitlist"
+	waitlistSubnetSurface = "waitlist_subnet"
 )
 
-// waitlistCampaigns are the campaigns POST /v1/waitlist accepts.
-var waitlistCampaigns = map[string]bool{
-	"unlimited-pilot": true,
-}
-
-// waitlistMailSlots bounds confirmation sends in flight.
-var waitlistMailSlots = make(chan struct{}, waitlistMaxConcurrent)
-
 type waitlistStore interface {
-	InsertWaitlistSignup(ctx context.Context, campaign, email, canonical, source string, now time.Time, globalPerDay int) (int64, bool, error)
-	SetWaitlistEmailStatus(ctx context.Context, id int64, status, providerID string, now time.Time) error
+	InsertWaitlistSignup(ctx context.Context, req storage.WaitlistSignupRequest) (int64, bool, error)
 	UnsubscribeWaitlistSignup(ctx context.Context, id int64, now time.Time) error
 }
 
 type waitlistListStore interface {
 	ListWaitlistSignups(ctx context.Context, campaign string, limit int) ([]storage.WaitlistSignup, error)
+}
+
+func (s *Server) waitlistConfig() config.WaitlistConfig {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.cfg.Features.Waitlist
 }
 
 func (s *Server) handleWaitlist(w http.ResponseWriter, r *http.Request) {
@@ -61,8 +57,9 @@ func (s *Server) handleWaitlist(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
 		return
 	}
+	cfg := s.waitlistConfig()
 	store, ok := s.store.(waitlistStore)
-	if !ok {
+	if !cfg.Enabled || !ok {
 		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "waitlist_unavailable", "The waitlist is not available")
 		return
 	}
@@ -90,11 +87,11 @@ func (s *Server) handleWaitlist(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	campaign := strings.TrimSpace(req.Campaign)
-	if !waitlistCampaigns[campaign] {
+	if !cfg.AcceptsCampaign(campaign) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_campaign", "campaign is not open")
 		return
 	}
-	if req.CompanyURL != "" {
+	if strings.TrimSpace(req.CompanyURL) != "" {
 		// Bot: answer like a success and store nothing.
 		writeJSON(w, http.StatusAccepted, map[string]any{"status": "ok"})
 		return
@@ -110,17 +107,26 @@ func (s *Server) handleWaitlist(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ctx, now := r.Context(), s.now()
-	if err := s.store.ReservePublicIssuance(ctx, storage.PublicIssuanceReservation{
-		Surface: waitlistIssuanceLabel, ClientIP: signupIPKey(s.clientIP(r)), WindowStart: now.Add(-time.Hour), Limit: waitlistPerIPPerHour, CreatedAt: now,
-	}); err != nil {
-		if errors.Is(err, storage.ErrRateLimit) {
-			writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "waitlist_rate_limited", "Too many signups from this network")
+	ip := s.clientIP(r)
+	// Per IPv4 address or IPv6 /64, then per IPv4 /24 or IPv6 /48, so one
+	// IPv6 allocation cannot spread signups over many /64s.
+	for _, res := range []storage.PublicIssuanceReservation{
+		{Surface: waitlistIPSurface, ClientIP: signupIPKey(ip), WindowStart: now.Add(-time.Hour), Limit: cfg.PerIPPerHour, CreatedAt: now},
+		{Surface: waitlistSubnetSurface, ClientIP: signupSubnetKey(ip), WindowStart: now.Add(-time.Hour), Limit: cfg.PerSubnetPerHour, CreatedAt: now},
+	} {
+		if err := s.store.ReservePublicIssuance(ctx, res); err != nil {
+			if errors.Is(err, storage.ErrRateLimit) {
+				writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "waitlist_rate_limited", "Too many signups from this network")
+				return
+			}
+			writeError(w, http.StatusInternalServerError, "server_error", "waitlist_limit_check_failed", "Could not check the signup limit")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "server_error", "waitlist_limit_check_failed", "Could not check the signup limit")
-		return
 	}
-	id, created, err := store.InsertWaitlistSignup(ctx, campaign, email, canonical, waitlistSource(req.Source), now, waitlistGlobalPerDay)
+	_, _, err = store.InsertWaitlistSignup(ctx, storage.WaitlistSignupRequest{
+		Campaign: campaign, Email: email, Canonical: canonical, Source: waitlistSource(req.Source),
+		Now: now, GlobalPerDay: cfg.GlobalPerDay,
+	})
 	if errors.Is(err, storage.ErrQuotaExceeded) {
 		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "waitlist_closed", "The waitlist is not taking more signups today")
 		return
@@ -128,9 +134,6 @@ func (s *Server) handleWaitlist(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "server_error", "waitlist_store_failed", "Could not save the signup")
 		return
-	}
-	if created {
-		s.sendWaitlistConfirmation(store, id, email)
 	}
 	writeJSON(w, http.StatusAccepted, map[string]any{"status": "ok"})
 }
@@ -152,47 +155,36 @@ func waitlistSource(raw string) string {
 	return raw
 }
 
-// sendWaitlistConfirmation sends the confirmation in the background and
-// records the outcome on the row. It sends nothing (status skipped) unless
-// the email sender is configured.
-func (s *Server) sendWaitlistConfirmation(store waitlistStore, id int64, email string) {
+// RunWaitlistMailer sends waitlist confirmation emails until ctx ends. It
+// returns at once when the waitlist or the email sender is not configured;
+// signups then stay pending and are sent once it is.
+func (s *Server) RunWaitlistMailer(ctx context.Context) {
 	cfg := s.cfg.Notifications
-	now := s.now()
+	wl := s.waitlistConfig()
+	if !wl.Enabled || !cfg.Enabled || !cfg.UnsubscribeEnabled() || (!cfg.DryRun && strings.TrimSpace(cfg.APIKey) == "") {
+		return
+	}
+	store, ok := s.store.(notifications.WaitlistStore)
+	if !ok {
+		slog.Error("waitlist mailer disabled: store does not support waitlists")
+		return
+	}
 	signer, err := notifications.NewWaitlistTokenSigner(cfg.UnsubscribeHMACSecret)
-	if !cfg.Enabled || !cfg.UnsubscribeEnabled() || err != nil {
-		_ = store.SetWaitlistEmailStatus(context.Background(), id, storage.WaitlistEmailSkipped, "", now)
-		return
-	}
-	idText := strconv.FormatInt(id, 10)
-	token, err := signer.Sign(idText, now)
 	if err != nil {
-		_ = store.SetWaitlistEmailStatus(context.Background(), id, storage.WaitlistEmailFailed, "", now)
+		slog.Error("waitlist mailer disabled", "error", err)
 		return
 	}
-	unsubscribeURL := strings.TrimRight(cfg.PublicAPIBaseURL, "/") + notifications.WaitlistUnsubscribePath + "?token=" + url.QueryEscape(token)
-	subject, htmlBody, textBody := notifications.RenderWaitlistUnlimited(unsubscribeURL)
-	sender := notifications.ResendClient{APIURL: cfg.APIURL, APIKey: cfg.APIKey, From: cfg.From, ReplyTo: cfg.ReplyTo, DryRun: cfg.DryRun}
-	msg := notifications.Message{
-		To: email, Subject: subject, HTML: htmlBody, Text: textBody,
-		UnsubscribeURL: unsubscribeURL, IdempotencyKey: "waitlist-" + idText,
+	m := &notifications.WaitlistMailer{
+		Store:            store,
+		Sender:           notifications.ResendClient{APIURL: cfg.APIURL, APIKey: cfg.APIKey, From: cfg.From, ReplyTo: cfg.ReplyTo, DryRun: cfg.DryRun},
+		Signer:           signer,
+		PublicAPIBaseURL: cfg.PublicAPIBaseURL,
+		MaxPerDay:        wl.MaxEmailsPerDay,
+		Paused:           s.notificationsPaused,
+		Now:              s.now,
 	}
-	s.waitlistMail.Add(1)
-	go func() {
-		defer s.waitlistMail.Done()
-		waitlistMailSlots <- struct{}{}
-		defer func() { <-waitlistMailSlots }()
-		ctx, cancel := context.WithTimeout(context.Background(), waitlistSendTimeout)
-		defer cancel()
-		status := storage.WaitlistEmailSent
-		providerID, err := sender.Send(ctx, msg)
-		if err != nil {
-			status, providerID = storage.WaitlistEmailFailed, ""
-			slog.Warn("waitlist confirmation email failed", "signup_id", id, "error", err)
-		}
-		if err := store.SetWaitlistEmailStatus(context.Background(), id, status, providerID, s.now()); err != nil {
-			slog.Warn("waitlist email status update failed", "signup_id", id, "error", err)
-		}
-	}()
+	slog.Info("waitlist mailer started", "dry_run", cfg.DryRun, "max_emails_per_day", wl.MaxEmailsPerDay)
+	m.Run(ctx)
 }
 
 var waitlistUnsubscribeCopy = unsubscribeCopy{
@@ -247,7 +239,7 @@ func (s *Server) handleWaitlistUnsubscribe(w http.ResponseWriter, r *http.Reques
 }
 
 type waitlistAdminRow struct {
-	Position     int    `json:"position"`
+	Position     int    `json:"position,omitempty"`
 	Email        string `json:"email"`
 	Source       string `json:"source"`
 	SignedUpAt   string `json:"signed_up_at"`
@@ -267,7 +259,7 @@ func (s *Server) handleAdminWaitlist(w http.ResponseWriter, r *http.Request) {
 	}
 	setNoStoreHeaders(w.Header())
 	campaign := r.URL.Query().Get("campaign")
-	if !waitlistCampaigns[campaign] {
+	if !s.waitlistConfig().AcceptsCampaign(campaign) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_campaign", "campaign is not known")
 		return
 	}
@@ -284,13 +276,21 @@ func (s *Server) handleAdminWaitlist(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "server_error", "waitlist_list_failed", "Could not load the waitlist")
 		return
 	}
+	// Position counts only people still on the list; an unsubscribed row
+	// has position 0.
 	out := make([]waitlistAdminRow, 0, len(rows))
-	for i, row := range rows {
-		out = append(out, waitlistAdminRow{
-			Position: i + 1, Email: row.Email, Source: row.Source,
+	active := 0
+	for _, row := range rows {
+		r := waitlistAdminRow{
+			Email: row.Email, Source: row.Source,
 			SignedUpAt: row.CreatedAt.UTC().Format(time.RFC3339), EmailStatus: row.EmailStatus,
 			Unsubscribed: !row.UnsubscribedAt.IsZero(),
-		})
+		}
+		if !r.Unsubscribed {
+			active++
+			r.Position = active
+		}
+		out = append(out, r)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"campaign": campaign, "count": len(out), "signups": out})
+	writeJSON(w, http.StatusOK, map[string]any{"campaign": campaign, "active": active, "total": len(out), "signups": out})
 }

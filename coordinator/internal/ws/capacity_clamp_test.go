@@ -371,4 +371,23 @@ func TestUnverifiedOrSandboxedProviderCannotClaimElevatedRuntimeCeiling(t *testi
 	if got, _ := registry.Resolve("provider-sandboxed", "assigned-sandboxed"); got.MaxConcurrency != 32 || got.SlotsTotal != 32 || got.SlotsFree != 32 {
 		t.Fatalf("sandboxed vllm_loopback heartbeat = (max %d, total %d, free %d), want (32, 32, 32)", got.MaxConcurrency, got.SlotsTotal, got.SlotsFree)
 	}
+
+	// Downgrade test: a previously verified 128-slot provider that loses
+	// verification is immediately re-clamped to 32 on its next heartbeat.
+	downgraded := &pool.Provider{
+		ProviderID:           "provider-downgraded",
+		AssignedID:           "assigned-downgraded",
+		ModelID:              "model-a",
+		RuntimeSource:        "vllm_loopback",
+		ModelAdmissionPoolID: "",
+		MaxConcurrency:       128,
+		SlotsTotal:           128,
+		SlotsFree:            128,
+		State:                pool.StateReady,
+	}
+	registry.Register(downgraded, nil)
+	server.handleHeartbeat(nil, "provider-downgraded", "assigned-downgraded", []byte(`{"type":"heartbeat","status":"ready","model_id":"model-a","model_params_b":7.0,"ram_gb":16,"max_context_tokens":32768,"max_concurrency":128,"slots_total":128,"slots_free":128,"throughput_tps_estimate":150,"requests_served_since_last":0,"avg_latency_ms_since_last":0.0,"throughput_tps_since_last":0.0}`))
+	if got, _ := registry.Resolve("provider-downgraded", "assigned-downgraded"); got.MaxConcurrency != 32 || got.SlotsTotal != 32 || got.SlotsFree != 32 {
+		t.Fatalf("downgraded vllm_loopback heartbeat = (max %d, total %d, free %d), want (32, 32, 32)", got.MaxConcurrency, got.SlotsTotal, got.SlotsFree)
+	}
 }

@@ -325,7 +325,18 @@ func TestSelectProviderEnforcesResponseFormatAndReasoningEffortCapabilities(t *t
 		t.Fatalf("pinned external reasoning_effort err = %+v, want unsupported_reasoning_effort", err)
 	}
 
-	// 4. Requesting an absent/unserved model with tool_choice, response_format,
+	// 4. Requesting tool_choice=required on a served model when no provider
+	// supports guaranteed tool selection must return 400 unsupported_tool_choice.
+	tcReq := chatRequest{
+		Model:         "qwen/qwen3.5-27b",
+		toolSelection: &toolSelectionPolicy{mode: "required"},
+		raw:           []byte(`{"model":"qwen/qwen3.5-27b","tool_choice":"required","messages":[{"role":"user","content":"hi"}]}`),
+	}
+	if _, err := s.selectProviderExcluding(context.Background(), "rid-tc-none", tcReq, http.Header{}, nil, "2026-10-13", &forwardState{}); err == nil || err.status != http.StatusBadRequest || err.code != "unsupported_tool_choice" {
+		t.Fatalf("served model without tool_choice support err = %+v, want 400 unsupported_tool_choice", err)
+	}
+
+	// 5. Requesting an absent/unserved model with tool_choice, response_format,
 	// or reasoning_effort must not produce a spurious 400 capability error.
 	for _, unserved := range []chatRequest{
 		{Model: "unserved-model", toolSelection: &toolSelectionPolicy{mode: "required"}, raw: []byte(`{"model":"unserved-model","tool_choice":"required","messages":[{"role":"user","content":"hi"}]}`)},

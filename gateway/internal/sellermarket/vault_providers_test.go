@@ -80,9 +80,12 @@ func TestVaultEnvelopeEncryptionAndCanaryRedaction(t *testing.T) {
 func TestCuratedProvidersAndSSRFGuard(t *testing.T) {
 	providers := CuratedProviders()
 	required := []string{
-		"anthropic", "openai", "google_ai_studio", "moonshot", "zai",
+		"anthropic", "openai", "google_ai_studio", "moonshot", "zai", "zai_coding",
+		"mistral", "alibaba_dashscope_cn", "meta_llama",
 		"aws_bedrock_mantle", "venice",
 		"openrouter", "together", "fireworks", "deepseek",
+		"groq", "akashml", "concentrate", "bankr", "typesafe",
+		"uncensored_ai", "mordiem", "engy", "capminal",
 	}
 	byID := make(map[string]ProviderSpec, len(providers))
 	for _, p := range providers {
@@ -94,8 +97,22 @@ func TestCuratedProvidersAndSSRFGuard(t *testing.T) {
 			t.Errorf("missing required curated provider %q", id)
 			continue
 		}
+		if !p.Verified {
+			t.Errorf("provider %q expected Verified=true", id)
+		}
 		if len(p.SupportedModels) != 0 {
 			t.Errorf("provider %q must not duplicate hardcoded catalog models (ADR-002), got %d", id, len(p.SupportedModels))
+		}
+		if p.LiveRoutingSupported {
+			spec, resolvedURL, err := ResolveProviderBaseURL(id, "")
+			if err != nil {
+				t.Errorf("ResolveProviderBaseURL(%q) failed: %v", id, err)
+			} else if spec.ID != id || !strings.HasPrefix(resolvedURL, "https://") {
+				t.Errorf("ResolveProviderBaseURL(%q) = (%q, %q), want id=%q https URL", id, spec.ID, resolvedURL, id)
+			}
+			if err := ValidateAllowlistedURL(p, p.BaseURL); err != nil {
+				t.Errorf("ValidateAllowlistedURL(%q, %q) failed: %v", id, p.BaseURL, err)
+			}
 		}
 	}
 
@@ -236,6 +253,9 @@ func TestDynamicCatalogProviderMappingAndProtocolGuard(t *testing.T) {
 		{ModelID: "z-ai/glm-5.3", UpstreamID: "glm-5.3"},
 		{ModelID: "deepseek/deepseek-v4", UpstreamID: "accounts/fireworks/models/deepseek-v4", UpstreamBaseURL: "https://api.fireworks.ai/inference/v1"},
 		{ModelID: "acme/zai-paas-only", UpstreamID: "zai-paas-v1", UpstreamBaseURL: "https://api.z.ai/api/paas/v4"},
+		{ModelID: "meta-llama/llama-3.1-8b-instruct", UpstreamID: "meta-llama/llama-3.1-8b-instruct"},
+		{ModelID: "mistralai/mistral-large", UpstreamID: "mistral-large"},
+		{ModelID: "qwen/qwen3-32b", UpstreamID: "qwen/qwen3-32b"},
 		{ModelID: "acme/custom-model", UpstreamID: "acme-custom-v1"},
 	}
 	providers := BuildCatalogProviders(catalog)
@@ -265,6 +285,24 @@ func TestDynamicCatalogProviderMappingAndProtocolGuard(t *testing.T) {
 	}
 	if got := findUp(byID["zai"], "z-ai/glm-5.3"); got != "glm-5.3" {
 		t.Fatalf("expected zai stripped ID, got %q", got)
+	}
+	if got := findUp(byID["zai_coding"], "z-ai/glm-5.3"); got != "glm-5.3" {
+		t.Fatalf("expected zai_coding stripped ID, got %q", got)
+	}
+	if got := findUp(byID["alibaba_dashscope_cn"], "qwen/qwen3-32b"); got != "qwen3-32b" {
+		t.Fatalf("expected alibaba_dashscope_cn stripped ID, got %q", got)
+	}
+	if got := findUp(byID["meta_llama"], "meta-llama/llama-3.1-8b-instruct"); got != "llama-3.1-8b-instruct" {
+		t.Fatalf("expected meta_llama stripped ID, got %q", got)
+	}
+	if got := findUp(byID["mistral"], "mistralai/mistral-large"); got != "mistral-large" {
+		t.Fatalf("expected mistral stripped ID, got %q", got)
+	}
+	if got := findUp(byID["groq"], "qwen/qwen3-32b"); got != "qwen/qwen3-32b" {
+		t.Fatalf("expected groq canonical model ID, got %q", got)
+	}
+	if got := findUp(byID["concentrate"], "openai/gpt-6.2-astra"); got != "openai/gpt-6.2-astra" {
+		t.Fatalf("expected concentrate canonical model ID, got %q", got)
 	}
 	if got := findUp(byID["aws_bedrock_mantle"], "anthropic/claude-sonnet-4.6"); got != "anthropic.claude-sonnet-4-6-v1" {
 		t.Fatalf("expected Pass 1 Bedrock upstream model preserved, got %q", got)

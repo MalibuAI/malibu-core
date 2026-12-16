@@ -130,8 +130,12 @@ func TestKeyPrefixHints(t *testing.T) {
 	want := map[string]string{
 		"anthropic": "sk-ant-", "openai": "sk-", "google_ai_studio": "AIza", "moonshot": "sk-",
 		"openrouter": "sk-or-", "deepseek": "sk-", "fireworks": "fw_",
+		"groq": "gsk_", "alibaba_dashscope_cn": "sk-",
 		// No single documented prefix: see the comments in CuratedProviders.
-		"zai": "", "aws_bedrock_mantle": "", "venice": "", "together": "",
+		"zai": "", "zai_coding": "", "mistral": "", "meta_llama": "",
+		"aws_bedrock_mantle": "", "venice": "", "together": "",
+		"akashml": "", "concentrate": "", "bankr": "", "typesafe": "",
+		"uncensored_ai": "", "mordiem": "", "engy": "", "capminal": "",
 	}
 	for _, p := range CuratedProviders() {
 		hint, ok := want[p.ID]

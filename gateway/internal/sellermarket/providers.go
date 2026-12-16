@@ -56,6 +56,7 @@ type ProviderSpec struct {
 	BaseURL              string          `json:"base_url"`
 	RouteKind            string          `json:"route_kind"`
 	LiveRoutingSupported bool            `json:"live_routing_supported"`
+	Verified             bool            `json:"verified"`
 	KeyPrefixHint        string          `json:"key_prefix_hint,omitempty"`
 	RequiresRegion       bool            `json:"requires_region,omitempty"`
 	AllowedRegions       []string        `json:"allowed_regions,omitempty"`
@@ -88,6 +89,7 @@ func CuratedProviders() []ProviderSpec {
 			BaseURL:              "https://api.anthropic.com/v1",
 			RouteKind:            RouteKindAnthropic,
 			LiveRoutingSupported: false, // Direct /v1/messages upstream adapter not yet wired; use Bedrock Mantle, Vertex, or OpenRouter.
+			Verified:             true,
 			KeyPrefixHint:        "sk-ant-",
 		},
 		{
@@ -97,6 +99,7 @@ func CuratedProviders() []ProviderSpec {
 			BaseURL:              "https://api.openai.com/v1",
 			RouteKind:            RouteKindOpenAI,
 			LiveRoutingSupported: true,
+			Verified:             true,
 			KeyPrefixHint:        "sk-",
 		},
 		{
@@ -106,6 +109,7 @@ func CuratedProviders() []ProviderSpec {
 			BaseURL:              "https://generativelanguage.googleapis.com/v1beta/openai",
 			RouteKind:            RouteKindOpenAI,
 			LiveRoutingSupported: true,
+			Verified:             true,
 			KeyPrefixHint:        "AIza",
 		},
 		{
@@ -115,6 +119,7 @@ func CuratedProviders() []ProviderSpec {
 			BaseURL:              "https://api.moonshot.ai/v1",
 			RouteKind:            RouteKindOpenAI,
 			LiveRoutingSupported: true,
+			Verified:             true,
 			KeyPrefixHint:        "sk-",
 		},
 		{
@@ -124,7 +129,48 @@ func CuratedProviders() []ProviderSpec {
 			BaseURL:              "https://api.z.ai/api/paas/v4",
 			RouteKind:            RouteKindOpenAI,
 			LiveRoutingSupported: true,
+			Verified:             true,
 			// No hint: Z.ai keys have no fixed prefix.
+		},
+		{
+			ID:                   "zai_coding",
+			Name:                 "Z.ai Coding",
+			Category:             ProviderCategoryDirectLab,
+			BaseURL:              "https://api.z.ai/api/coding/paas/v4",
+			RouteKind:            RouteKindOpenAI,
+			LiveRoutingSupported: true,
+			Verified:             true,
+			// No hint: Z.ai keys have no fixed prefix.
+		},
+		{
+			ID:                   "mistral",
+			Name:                 "Mistral AI",
+			Category:             ProviderCategoryDirectLab,
+			BaseURL:              "https://api.mistral.ai/v1",
+			RouteKind:            RouteKindOpenAI,
+			LiveRoutingSupported: true,
+			Verified:             true,
+			// No hint: Mistral keys have no fixed prefix.
+		},
+		{
+			ID:                   "alibaba_dashscope_cn",
+			Name:                 "Alibaba DashScope (China)",
+			Category:             ProviderCategoryDirectLab,
+			BaseURL:              "https://dashscope.aliyuncs.com/compatible-mode/v1",
+			RouteKind:            RouteKindOpenAI,
+			LiveRoutingSupported: true,
+			Verified:             true,
+			KeyPrefixHint:        "sk-",
+		},
+		{
+			ID:                   "meta_llama",
+			Name:                 "Meta Model API",
+			Category:             ProviderCategoryDirectLab,
+			BaseURL:              "https://api.meta.ai/v1",
+			RouteKind:            RouteKindOpenAI,
+			LiveRoutingSupported: true,
+			Verified:             true,
+			// No hint: Meta Model API keys have no single fixed prefix.
 		},
 
 		// Cloud & aggregator endpoints
@@ -135,6 +181,7 @@ func CuratedProviders() []ProviderSpec {
 			BaseURL:              "https://bedrock-mantle.us-east-1.api.aws/v1",
 			RouteKind:            RouteKindOpenAI,
 			LiveRoutingSupported: true,
+			Verified:             true,
 			RequiresRegion:       true,
 			AllowedRegions:       []string{"us-east-1", "us-west-2", "eu-west-1", "eu-central-1", "ap-northeast-1"},
 			hostPattern:          bedrockHostRe,
@@ -149,6 +196,7 @@ func CuratedProviders() []ProviderSpec {
 			BaseURL:              "https://api.venice.ai/api/v1",
 			RouteKind:            RouteKindOpenAI,
 			LiveRoutingSupported: true,
+			Verified:             true,
 			// No hint: Venice keys still in use carry different prefixes by
 			// generation and type, and the oldest have none.
 		},
@@ -159,6 +207,7 @@ func CuratedProviders() []ProviderSpec {
 			BaseURL:              "https://openrouter.ai/api/v1",
 			RouteKind:            RouteKindOpenAI,
 			LiveRoutingSupported: true,
+			Verified:             true,
 			KeyPrefixHint:        "sk-or-",
 		},
 		{
@@ -168,6 +217,7 @@ func CuratedProviders() []ProviderSpec {
 			BaseURL:              "https://api.together.xyz/v1",
 			RouteKind:            RouteKindOpenAI,
 			LiveRoutingSupported: true,
+			Verified:             true,
 			// No hint: Together project keys start "tgp_v1_" and organization
 			// keys "tgo_v1_", so no single prefix covers both.
 		},
@@ -178,6 +228,7 @@ func CuratedProviders() []ProviderSpec {
 			BaseURL:              "https://api.fireworks.ai/inference/v1",
 			RouteKind:            RouteKindOpenAI,
 			LiveRoutingSupported: true,
+			Verified:             true,
 			KeyPrefixHint:        "fw_",
 		},
 		{
@@ -187,7 +238,90 @@ func CuratedProviders() []ProviderSpec {
 			BaseURL:              "https://api.deepseek.com/v1",
 			RouteKind:            RouteKindOpenAI,
 			LiveRoutingSupported: true,
+			Verified:             true,
 			KeyPrefixHint:        "sk-",
+		},
+		{
+			ID:                   "groq",
+			Name:                 "Groq",
+			Category:             ProviderCategoryCloudAggregator,
+			BaseURL:              "https://api.groq.com/openai/v1",
+			RouteKind:            RouteKindOpenAI,
+			LiveRoutingSupported: true,
+			Verified:             true,
+			KeyPrefixHint:        "gsk_",
+		},
+		{
+			ID:                   "akashml",
+			Name:                 "AkashML",
+			Category:             ProviderCategoryCloudAggregator,
+			BaseURL:              "https://api.akashml.com/v1",
+			RouteKind:            RouteKindOpenAI,
+			LiveRoutingSupported: true,
+			Verified:             true,
+		},
+		{
+			ID:                   "concentrate",
+			Name:                 "Concentrate.ai",
+			Category:             ProviderCategoryCloudAggregator,
+			BaseURL:              "https://api.concentrate.ai/v1",
+			RouteKind:            RouteKindOpenAI,
+			LiveRoutingSupported: true,
+			Verified:             true,
+		},
+		{
+			ID:                   "bankr",
+			Name:                 "Bankr",
+			Category:             ProviderCategoryCloudAggregator,
+			BaseURL:              "https://llm.bankr.bot/v1",
+			RouteKind:            RouteKindOpenAI,
+			LiveRoutingSupported: true,
+			Verified:             true,
+		},
+		{
+			ID:                   "typesafe",
+			Name:                 "TypeSafe",
+			Category:             ProviderCategoryCloudAggregator,
+			BaseURL:              "https://api.typesafe.ai/v1",
+			RouteKind:            RouteKindOpenAI,
+			LiveRoutingSupported: true,
+			Verified:             true,
+		},
+		{
+			ID:                   "uncensored_ai",
+			Name:                 "Uncensored AI",
+			Category:             ProviderCategoryCloudAggregator,
+			BaseURL:              "https://api.uncensored.com/api/v1",
+			RouteKind:            RouteKindOpenAI,
+			LiveRoutingSupported: true,
+			Verified:             true,
+		},
+		{
+			ID:                   "mordiem",
+			Name:                 "Mordiem",
+			Category:             ProviderCategoryCloudAggregator,
+			BaseURL:              "https://api.mordiem.com/api/v1",
+			RouteKind:            RouteKindOpenAI,
+			LiveRoutingSupported: true,
+			Verified:             true,
+		},
+		{
+			ID:                   "engy",
+			Name:                 "Engy.ai",
+			Category:             ProviderCategoryCloudAggregator,
+			BaseURL:              "https://api.engy.ai/v1",
+			RouteKind:            RouteKindOpenAI,
+			LiveRoutingSupported: true,
+			Verified:             true,
+		},
+		{
+			ID:                   "capminal",
+			Name:                 "Capminal Gateway",
+			Category:             ProviderCategoryCloudAggregator,
+			BaseURL:              "https://gw.capminal.ai/api/inference/v1",
+			RouteKind:            RouteKindOpenAI,
+			LiveRoutingSupported: true,
+			Verified:             true,
 		},
 	}
 }
@@ -252,7 +386,7 @@ func BuildCatalogProviders(catalog []CatalogModelHint) []ProviderSpec {
 				pm.UpstreamModelID = pm.ModelID
 				if pSpec, ok := providerSpecs[providerID]; ok && pSpec.RouteKind == RouteKindOpenAI {
 					switch providerID {
-					case "openai", "google_ai_studio", "moonshot", "deepseek", "zai":
+					case "openai", "google_ai_studio", "moonshot", "deepseek", "zai", "zai_coding", "mistral", "alibaba_dashscope_cn", "meta_llama":
 						if idx := strings.Index(pm.ModelID, "/"); idx >= 0 && idx+1 < len(pm.ModelID) {
 							pm.UpstreamModelID = pm.ModelID[idx+1:]
 						}
@@ -307,6 +441,13 @@ func BuildCatalogProviders(catalog []CatalogModelHint) []ProviderSpec {
 
 	// Pass 2: Family-based fallback mapping onto OpenAI-compatible curated providers
 	// so sellers with cloud credits / aggregators can serve live Malibu catalog models.
+	multiAggregators := []string{"openrouter", "concentrate", "bankr", "typesafe", "mordiem", "engy", "capminal"}
+	openWeightsAggregators := []string{"akashml", "uncensored_ai"}
+	addMany := func(ids []string, pm ProviderModel) {
+		for _, id := range ids {
+			addModel(id, pm, false)
+		}
+	}
 	for i, hint := range catalog {
 		modelID := strings.TrimSpace(hint.ModelID)
 		if modelID == "" {
@@ -316,33 +457,61 @@ func BuildCatalogProviders(catalog []CatalogModelHint) []ProviderSpec {
 		pm := normalized[i]
 		switch {
 		case strings.HasPrefix(lowerModel, "anthropic/") || strings.HasPrefix(lowerModel, "claude-"):
-			addModel("openrouter", pm, false)
+			addMany(multiAggregators, pm)
 			addModel("aws_bedrock_mantle", pm, false)
 			addModel("anthropic", pm, false)
 		case strings.HasPrefix(lowerModel, "openai/") || strings.HasPrefix(lowerModel, "gpt-") || strings.HasPrefix(lowerModel, "o3") || strings.HasPrefix(lowerModel, "o4"):
 			addModel("openai", pm, false)
-			addModel("openrouter", pm, false)
+			addMany(multiAggregators, pm)
+			if strings.HasPrefix(lowerModel, "openai/gpt-oss-") {
+				addModel("groq", pm, false)
+				addMany(openWeightsAggregators, pm)
+			}
 		case strings.HasPrefix(lowerModel, "google/") || strings.HasPrefix(lowerModel, "gemini-"):
 			addModel("google_ai_studio", pm, false)
-			addModel("openrouter", pm, false)
+			addMany(multiAggregators, pm)
 		case strings.HasPrefix(lowerModel, "moonshot") || strings.HasPrefix(lowerModel, "kimi-"):
 			addModel("moonshot", pm, false)
 			addModel("fireworks", pm, false)
-			addModel("openrouter", pm, false)
-		case strings.HasPrefix(lowerModel, "z-ai/") || strings.HasPrefix(lowerModel, "zai/") || strings.HasPrefix(lowerModel, "glm-"):
+			addModel("groq", pm, false)
+			addMany(openWeightsAggregators, pm)
+			addMany(multiAggregators, pm)
+		case strings.HasPrefix(lowerModel, "z-ai/") || strings.HasPrefix(lowerModel, "zai/") || strings.HasPrefix(lowerModel, "zai-org/") || strings.HasPrefix(lowerModel, "glm-"):
 			addModel("zai", pm, false)
-			addModel("openrouter", pm, false)
+			addModel("zai_coding", pm, false)
+			addMany(openWeightsAggregators, pm)
+			addMany(multiAggregators, pm)
 		case strings.HasPrefix(lowerModel, "deepseek/") || strings.HasPrefix(lowerModel, "deepseek-"):
 			addModel("deepseek", pm, false)
 			addModel("together", pm, false)
 			addModel("fireworks", pm, false)
 			addModel("venice", pm, false)
 			addModel("aws_bedrock_mantle", pm, false)
-			addModel("openrouter", pm, false)
+			addModel("groq", pm, false)
+			addModel("alibaba_dashscope_cn", pm, false)
+			addMany(openWeightsAggregators, pm)
+			addMany(multiAggregators, pm)
 		case strings.HasPrefix(lowerModel, "qwen/") || strings.HasPrefix(lowerModel, "qwen-"):
 			addModel("venice", pm, false)
 			addModel("together", pm, false)
-			addModel("openrouter", pm, false)
+			addModel("groq", pm, false)
+			addModel("alibaba_dashscope_cn", pm, false)
+			addMany(openWeightsAggregators, pm)
+			addMany(multiAggregators, pm)
+		case strings.HasPrefix(lowerModel, "meta-llama/") || strings.HasPrefix(lowerModel, "llama-"):
+			addModel("meta_llama", pm, false)
+			addModel("groq", pm, false)
+			addModel("together", pm, false)
+			addModel("fireworks", pm, false)
+			addModel("venice", pm, false)
+			addMany(openWeightsAggregators, pm)
+			addMany(multiAggregators, pm)
+		case strings.HasPrefix(lowerModel, "mistralai/") || strings.HasPrefix(lowerModel, "mistral-"):
+			addModel("mistral", pm, false)
+			addModel("together", pm, false)
+			addMany(multiAggregators, pm)
+		case strings.HasPrefix(lowerModel, "x-ai/") || strings.HasPrefix(lowerModel, "grok-"):
+			addMany(multiAggregators, pm)
 		}
 	}
 

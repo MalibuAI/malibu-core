@@ -24,6 +24,9 @@ func TestSellerProvidersPublicListHidesDeadEnds(t *testing.T) {
 		if live, _ := p["live_routing_supported"].(bool); !live {
 			t.Errorf("%s listed without live routing", id)
 		}
+		if verified, ok := p["verified"].(bool); !ok || !verified {
+			t.Errorf("%s missing or false verified flag: %v", id, p["verified"])
+		}
 		models, _ := p["supported_models"].([]map[string]string)
 		if len(models) == 0 {
 			t.Errorf("%s listed with no models", id)
@@ -40,13 +43,17 @@ func TestSellerProvidersPublicListHidesDeadEnds(t *testing.T) {
 	if listed["anthropic"] {
 		t.Error("direct Anthropic is not open for live routing and must not be listed")
 	}
-	// Moonshot, Z.ai, DeepSeek and Fireworks have no model from these hints.
-	for _, id := range []string{"moonshot", "zai", "deepseek", "fireworks"} {
+	// Moonshot, Z.ai, Z.ai Coding, DeepSeek, Fireworks, Mistral and Meta have no model from these hints.
+	for _, id := range []string{"moonshot", "zai", "zai_coding", "deepseek", "fireworks", "mistral", "meta_llama"} {
 		if listed[id] {
 			t.Errorf("%s listed with no live catalog model", id)
 		}
 	}
-	for _, id := range []string{"openai", "google_ai_studio", "openrouter", "aws_bedrock_mantle", "venice", "together"} {
+	for _, id := range []string{
+		"openai", "google_ai_studio", "openrouter", "aws_bedrock_mantle", "venice", "together",
+		"groq", "alibaba_dashscope_cn", "akashml", "concentrate", "bankr", "typesafe",
+		"uncensored_ai", "mordiem", "engy", "capminal",
+	} {
 		if !listed[id] {
 			t.Errorf("%s missing from the public list", id)
 		}

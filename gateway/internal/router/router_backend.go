@@ -2354,7 +2354,11 @@ func spilloverBodyCompatible(modelCfg config.RouterBackendModelConfig, promptEst
 		if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
 			var mode string
 			if err := json.Unmarshal(trimmed, &mode); err == nil {
-				if !strings.EqualFold(strings.TrimSpace(mode), "none") && !modelCfg.Tools {
+				norm := strings.ToLower(strings.TrimSpace(mode))
+				if norm == "" {
+					return false
+				}
+				if norm != "none" && !modelCfg.Tools {
 					return false
 				}
 			} else {
@@ -2427,10 +2431,9 @@ func spilloverBodyCompatible(modelCfg config.RouterBackendModelConfig, promptEst
 			if err != nil {
 				return false
 			}
-			if v > 0 {
+			if v > requestedMaxTokens {
 				requestedMaxTokens = v
 			}
-			break
 		}
 	}
 	if modelCfg.ContextWindow > 0 {

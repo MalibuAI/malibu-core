@@ -11278,12 +11278,17 @@ func addContextTokens(promptTokens, maxOutputTokens int) int {
 }
 
 // effectiveRequestMaxTokens returns the request's explicit output-token budget
-// (from max_tokens or max_completion_tokens), capped by the authenticated
-// gateway ceiling header when both are present. Returns 0 when the request
-// omitted max_tokens / max_completion_tokens.
+// (taking the maximum of max_tokens and max_completion_tokens when both are
+// present), capped by the authenticated gateway ceiling header when present.
+// Returns 0 when the request omitted both max_tokens and max_completion_tokens
+// so a plan-level header ceiling (e.g., 32768) never blocks short prompts on
+// 32k providers.
 func effectiveRequestMaxTokens(req chatRequest, headers http.Header) int {
 	maxTokens := req.maxTokens
-	if maxTokens == 0 && len(req.raw) > 0 {
+	if maxTokens < 0 {
+		maxTokens = 0
+	}
+	if len(req.raw) > 0 && (bytes.Contains(req.raw, []byte(`"max_tokens"`)) || bytes.Contains(req.raw, []byte(`"max_completion_tokens"`))) {
 		dec := json.NewDecoder(bytes.NewReader(req.raw))
 		dec.UseNumber()
 		var parsed struct {
@@ -11291,23 +11296,23 @@ func effectiveRequestMaxTokens(req chatRequest, headers http.Header) int {
 			MaxCompletionTokens *json.Number `json:"max_completion_tokens"`
 		}
 		if err := dec.Decode(&parsed); err == nil {
-			rawNum := parsed.MaxTokens
-			if rawNum == nil {
-				rawNum = parsed.MaxCompletionTokens
-			}
-			if rawNum != nil {
+			for _, rawNum := range []*json.Number{parsed.MaxTokens, parsed.MaxCompletionTokens} {
+				if rawNum == nil {
+					continue
+				}
 				if v, ok := validatedTokenCount(rawNum); ok && v > 0 {
+					var candidate int
 					if v > math.MaxInt {
-						maxTokens = math.MaxInt
+						candidate = math.MaxInt
 					} else {
-						maxTokens = int(v)
+						candidate = int(v)
+					}
+					if candidate > maxTokens {
+						maxTokens = candidate
 					}
 				}
 			}
 		}
-	}
-	if maxTokens < 0 {
-		maxTokens = 0
 	}
 	if maxTokens > 0 && headers != nil {
 		if limit, ok, err := effectiveMaxOutputTokens(headers); err == nil && ok && limit > 0 && maxTokens > limit {

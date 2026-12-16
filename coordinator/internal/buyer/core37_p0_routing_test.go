@@ -57,13 +57,21 @@ func TestEffectiveRequestMaxTokensParsingAndHeaderClamp(t *testing.T) {
 		t.Fatalf("absent max_tokens = %d, want 0", got)
 	}
 
-	// max_completion_tokens is respected when max_tokens is absent.
+	// max_completion_tokens is respected when max_tokens is absent, and when
+	// both are present the larger explicit budget is reserved (clamped by header).
 	completionOnly := chatRequest{raw: []byte(`{"model":"model-a","max_completion_tokens":8000,"messages":[{"role":"user","content":"hi"}]}`)}
 	if got := effectiveRequestMaxTokens(completionOnly, nil); got != 8000 {
 		t.Fatalf("max_completion_tokens = %d, want 8000", got)
 	}
 	if got := effectiveRequestMaxTokens(completionOnly, hdr); got != 4096 {
 		t.Fatalf("clamped max_completion_tokens = %d, want 4096", got)
+	}
+	both := chatRequest{maxTokens: 10, raw: []byte(`{"model":"model-a","max_tokens":10,"max_completion_tokens":8000,"messages":[{"role":"user","content":"hi"}]}`)}
+	if got := effectiveRequestMaxTokens(both, nil); got != 8000 {
+		t.Fatalf("both max_tokens and max_completion_tokens = %d, want 8000", got)
+	}
+	if got := effectiveRequestMaxTokens(both, hdr); got != 4096 {
+		t.Fatalf("clamped both = %d, want 4096", got)
 	}
 }
 
@@ -196,6 +204,21 @@ func TestExternalRuntimePlainToolsWithoutProbedCapabilitiesStaysRoutable(t *test
 	}
 	if !providerToolGrammarEligible(unprobed) {
 		t.Fatal("unprobed external runtime must remain eligible for plain tools")
+	}
+	if providerParsesToolGrammar(unprobed) {
+		t.Fatal("unprobed external runtime must not advertise tools via providerParsesToolGrammar")
+	}
+	probedWithTools := unprobed
+	probedWithTools.ProbedCapabilitiesReported = true
+	probedWithTools.ProbedCapabilities = []pool.ProbedCapability{{
+		ModelID: "qwen/qwen3.5-27b",
+		Params:  []string{pool.ProbedParamTools},
+	}}
+	if !providerParsesToolGrammar(probedWithTools) {
+		t.Fatal("probed external runtime with tools param must pass providerParsesToolGrammar")
+	}
+	if providerParsesToolGrammar(probedWithoutTools) {
+		t.Fatal("probed external runtime without tools param must fail providerParsesToolGrammar")
 	}
 	filtered, rejected := filterProbedCapabilityCandidatesForModel([]pool.Provider{unprobed, probedWithoutTools}, toolsReq, func(p pool.Provider) bool {
 		return p.ModelID == toolsReq.Model

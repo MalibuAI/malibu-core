@@ -136,7 +136,11 @@ change to buyer pricing.
   the seller's provider account is out of credit or over its quota: the
   probe MUST answer `provider_quota_exhausted` (permanent; the seller adds
   credit or raises the limit). Any other `429` is `rate_limited` (retry in a
-  minute).
+  minute). Quota is per account, so discover stops probing the other models
+  and, when no model passed, answers `400 provider_quota_exhausted` (not
+  `no_servable_models`); create and check-again answer the same code. Only
+  the OpenAI error shape is read: other providers' quota errors, and a quota
+  error inside a `200` stream before the first token, keep their old codes.
 
 ### SPEC-056-R003 - Seller API surface and auth boundaries
 
@@ -315,8 +319,9 @@ Contract for routing. Not yet implemented in v0.1.0.
   | `401` / `402` / `403`, or a `429` naming `insufficient_quota` (v0.4.10) | 10 min → 1 h |
   | any other non-200 | same as `5xx` |
 
-  An out-of-quota `429` is recorded as `402`, code `upstream_quota_exhausted`;
-  a plain `429` keeps `upstream_rate_limited`.
+  An out-of-quota `429` is recorded as `402`, code `upstream_quota_exhausted`,
+  with the reason noting the provider sent `429`; a plain `429` keeps
+  `upstream_rate_limited`.
 
   After the backoff, the next eligible request is the recovery probe; success
   restores `healthy`. An offer with 100 consecutive failures spanning at least

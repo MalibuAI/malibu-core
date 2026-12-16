@@ -119,7 +119,8 @@ func (s *Server) handleSellerDiscover(w http.ResponseWriter, r *http.Request, sm
 		return
 	}
 	// Probe a few models at a time under one deadline; stop early once the
-	// provider rejects the key.
+	// provider rejects the key or reports the account out of quota (both
+	// hold for every model).
 	ctx, cancel := context.WithTimeout(r.Context(), sellerDiscoverDeadline)
 	defer cancel()
 	prs := make([]sellermarket.ProbeResult, len(candidates))
@@ -136,7 +137,7 @@ func (s *Server) handleSellerDiscover(w http.ResponseWriter, r *http.Request, sm
 				return
 			}
 			prs[i] = sm.Prober.ProbeModel(ctx, spec, baseURL, m, req.APIKey)
-			if prs[i].ErrorCode == "invalid_key" {
+			if prs[i].ErrorCode == "invalid_key" || prs[i].ErrorCode == "provider_quota_exhausted" {
 				cancel()
 			}
 		}()
@@ -145,12 +146,14 @@ func (s *Server) handleSellerDiscover(w http.ResponseWriter, r *http.Request, sm
 	results := make([]map[string]any, 0, len(candidates))
 	passed := 0
 	var transient *sellerFailure
+	quota := false
 	for i, m := range candidates {
 		pr := prs[i]
 		if pr.ErrorCode == "invalid_key" {
 			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_key", "The provider rejected this key")
 			return
 		}
+		quota = quota || pr.ErrorCode == "provider_quota_exhausted"
 		if pr.OK {
 			passed++
 			sm.markVerified(sm.probeKey(a.AccountID, req.APIKey, baseURL, m.ModelID), s.now().UTC())
@@ -158,6 +161,11 @@ func (s *Server) handleSellerDiscover(w http.ResponseWriter, r *http.Request, sm
 			transient = f
 		}
 		results = append(results, map[string]any{"model_id": m.ModelID, "display_name": m.DisplayName, "check": probeView(pr)})
+	}
+	if passed == 0 && quota {
+		f := probeFailure(sellermarket.ProbeResult{ErrorCode: "provider_quota_exhausted"})
+		writeError(w, f.Status, sellerErrType(f.Status), f.Code, f.Message)
+		return
 	}
 	if passed == 0 && transient != nil {
 		writeError(w, transient.Status, sellerErrType(transient.Status), transient.Code, transient.Message)

@@ -17640,6 +17640,7 @@
         "gateway/internal/sellermarket/vault_providers_test.go:TestCuratedProvidersAndSSRFGuard",
         "gateway/internal/sellermarket/vault_providers_test.go:TestProberLiveCheckAndRedirectBlock",
         "gateway/internal/sellermarket/quota_test.go:TestUpstreamQuotaExhausted",
+        "gateway/internal/router/seller_api_test.go:TestSellerProbeQuotaExhausted",
         "gateway/internal/sellermarket/vault_providers_test.go:TestDynamicCatalogProviderMappingAndProtocolGuard",
         "gateway/internal/sellermarket/display_name_test.go:TestCatalogDisplayNamesMatchCatalog",
         "gateway/internal/sellermarket/display_name_test.go:TestKeyPrefixHints",

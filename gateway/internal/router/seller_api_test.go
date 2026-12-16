@@ -61,6 +61,15 @@ func newSellerAPIEnvGitHub(t *testing.T, enabled bool, githubID string) *sellerA
 		e.probes.Add(1)
 		var body map[string]any
 		_ = json.NewDecoder(r.Body).Decode(&body)
+		switch r.Header.Get("Authorization") {
+		case "Bearer " + sellerNoQuotaKey:
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":{"message":"You exceeded your current quota","type":"insufficient_quota","code":"insufficient_quota"}}`))
+			return
+		case "Bearer " + sellerNoCreditKey:
+			w.WriteHeader(http.StatusPaymentRequired)
+			return
+		}
 		if r.Header.Get("Authorization") != "Bearer "+sellerAPIKey && r.Header.Get("x-api-key") != sellerAPIKey {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
@@ -254,6 +263,33 @@ func TestSellerAPIDisabledAnswersUnavailable(t *testing.T) {
 	e := newSellerAPIEnv(t, false)
 	if status, out := e.do(t, http.MethodGet, "/v1/seller/providers", "", nil); status != http.StatusServiceUnavailable || errCode(out) != "seller_marketplace_unavailable" {
 		t.Fatalf("disabled marketplace: %d %v", status, out)
+	}
+}
+
+const (
+	sellerNoQuotaKey  = "sk-test-no-quota-000000"
+	sellerNoCreditKey = "sk-test-no-credit-000000"
+)
+
+// An out-of-quota account surfaces as provider_quota_exhausted on discover
+// and create, never as no_servable_models or a rate limit.
+func TestSellerProbeQuotaExhausted(t *testing.T) {
+	e := newSellerAPIEnv(t, true)
+	e.pickProvider(t)
+	for _, key := range []string{sellerNoQuotaKey, sellerNoCreditKey} {
+		status, out := e.do(t, http.MethodPost, "/v1/seller/discover", e.console, map[string]any{"provider_id": e.provider, "api_key": key, "models": []string{e.model}})
+		if status != http.StatusBadRequest || errCode(out) != "provider_quota_exhausted" {
+			t.Fatalf("discover %s: %d %v", key, status, out)
+		}
+	}
+	e.bindConsoleWallet(t)
+	bulk := map[string]any{
+		"provider_id": e.provider, "api_key": sellerNoQuotaKey, "models": []string{e.model},
+		"pricing_mode": "cost_multiplier", "cost_multiplier": 0.85,
+	}
+	status, out := e.do(t, http.MethodPost, "/v1/seller/offers/bulk", e.console, bulk)
+	if raw, _ := json.Marshal(out); status == http.StatusCreated || !strings.Contains(string(raw), "provider_quota_exhausted") {
+		t.Fatalf("create with an out-of-quota key: %d %s", status, raw)
 	}
 }
 

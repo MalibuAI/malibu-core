@@ -392,3 +392,51 @@ func TestKeyDefaultTrustTierNormalizationAndPersistence(t *testing.T) {
 		t.Fatalf("UpdateKeyBudget(clear) = (%+v, %v)", kb, err)
 	}
 }
+
+func TestKeyDefaultTrustTierMigrationOnExistingTable(t *testing.T) {
+	ctx := context.Background()
+	store := openTestBillingStore(t)
+	now := time.Date(2026, 4, 17, 10, 0, 0, 0, time.UTC)
+
+	// Recreate prepaid_key_budgets without default_trust_tier and seed an existing row.
+	if _, err := store.db.ExecContext(ctx, `DROP TABLE prepaid_key_budgets`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(ctx, `
+CREATE TABLE prepaid_key_budgets (
+    account_id TEXT NOT NULL,
+    key_id TEXT NOT NULL,
+    budget_credits INTEGER CHECK(budget_credits IS NULL OR budget_credits >= 0),
+    spent_credits INTEGER NOT NULL DEFAULT 0,
+    epoch_unix_ns INTEGER NOT NULL DEFAULT 0 CHECK(epoch_unix_ns >= 0),
+    allowed_models_json TEXT NOT NULL DEFAULT '[]',
+    budget_interval TEXT NOT NULL DEFAULT 'none' CHECK(budget_interval IN ('none', 'daily', 'weekly', 'monthly')),
+    budget_period_start_utc TEXT NOT NULL DEFAULT '',
+    spend_alert_webhook_url TEXT NOT NULL DEFAULT '',
+    spend_alert_signing_secret TEXT NOT NULL DEFAULT '',
+    spend_alert_thresholds_json TEXT NOT NULL DEFAULT '[]',
+    updated_at_utc TEXT NOT NULL,
+    PRIMARY KEY(account_id, key_id)
+)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(ctx, `
+INSERT INTO prepaid_key_budgets (account_id, key_id, budget_credits, spent_credits, epoch_unix_ns, updated_at_utc)
+VALUES ('acct_pre', 'key_pre', 500, 0, 0, ?)`, now.Format(time.RFC3339Nano)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ensureKeyBudgetTables(ctx); err != nil {
+		t.Fatalf("ensureKeyBudgetTables on pre-existing table: %v", err)
+	}
+	listed, err := store.KeyBudgetsAt(ctx, "acct_pre", now)
+	if err != nil || len(listed) != 1 || listed[0].DefaultTrustTier != DefaultTrustTierStandard {
+		t.Fatalf("migrated row = (%+v, %v)", listed, err)
+	}
+	kb, _, err := store.UpdateKeyBudget(ctx, "acct_pre", "key_pre", KeyBudgetUpdate{
+		SetDefaultTrustTier: true,
+		DefaultTrustTier:    DefaultTrustTierZDR,
+	}, nil, now)
+	if err != nil || kb.DefaultTrustTier != DefaultTrustTierZDR {
+		t.Fatalf("update after migration = (%+v, %v)", kb, err)
+	}
+}

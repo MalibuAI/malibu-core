@@ -33,6 +33,7 @@ func (s *Server) recordCoordinatorReasoningFromModelsBody(body map[string]any, c
 	data, _ := body["data"].([]any)
 	known := make(map[string]bool, len(data)*2)
 	effortsByKey := make(map[string][]string, len(data)*2)
+	visionByKey := make(map[string]bool, len(data)*2)
 
 	addKnown := func(raw string) {
 		trimmed := strings.TrimSpace(raw)
@@ -70,6 +71,7 @@ func (s *Server) recordCoordinatorReasoningFromModelsBody(body map[string]any, c
 		id      string
 		aliases []string
 		efforts []string
+		vision  bool
 	}
 	entries := make([]parsedCoordEntry, 0, len(data))
 	for _, item := range data {
@@ -89,7 +91,11 @@ func (s *Server) recordCoordinatorReasoningFromModelsBody(body map[string]any, c
 			aliases = append(aliases, a)
 		}
 		var efforts []string
+		vision := false
 		if caps, _ := entry["capabilities"].(map[string]any); caps != nil {
+			if v, ok := caps["vision"].(bool); ok {
+				vision = v
+			}
 			if reasoning, _ := caps["reasoning"].(bool); reasoning {
 				efforts = extractStringSliceNormalized(caps["supported_reasoning_efforts"])
 				if len(efforts) == 0 {
@@ -101,32 +107,83 @@ func (s *Server) recordCoordinatorReasoningFromModelsBody(body map[string]any, c
 			id:      trimmedID,
 			aliases: aliases,
 			efforts: efforts,
+			vision:  vision,
 		})
+	}
+
+	addVisionExact := func(raw string, vision bool) {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" || config.IsPoolModelID(trimmed) {
+			return
+		}
+		lower := strings.ToLower(trimmed)
+		if _, exists := visionByKey[lower]; !exists {
+			visionByKey[lower] = vision
+		}
+	}
+	addVisionNorm := func(raw string, vision bool) {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" || config.IsPoolModelID(trimmed) {
+			return
+		}
+		if norm := config.NormalizeModelKey(trimmed); norm != "" && !config.IsPoolModelID(norm) {
+			if _, exists := visionByKey[norm]; !exists {
+				visionByKey[norm] = vision
+			}
+		}
 	}
 
 	// Pass 1: exact model IDs (including explicit non-reasoning models with nil efforts).
 	for _, e := range entries {
 		addExact(e.id, e.efforts)
+		addVisionExact(e.id, e.vision)
 	}
 	// Pass 2: exact model aliases.
 	for _, e := range entries {
 		for _, a := range e.aliases {
 			addExact(a, e.efforts)
+			addVisionExact(a, e.vision)
 		}
 	}
 	// Pass 3: NormalizeModelKey fallbacks only where no exact ID/alias claimed the key.
 	for _, e := range entries {
 		addNorm(e.id, e.efforts)
+		addVisionNorm(e.id, e.vision)
 		for _, a := range e.aliases {
 			addNorm(a, e.efforts)
+			addVisionNorm(a, e.vision)
 		}
 	}
 
 	s.coordModelsReasoningMu.Lock()
 	s.coordModelsKnown = known
 	s.coordModelsReasoning = effortsByKey
+	s.coordModelsVision = visionByKey
 	s.coordModelsReasoningAt = capturedAt
 	s.coordModelsReasoningMu.Unlock()
+}
+
+func (s *Server) coordinatorModelSupportsVision(raw string) (vision bool, known bool) {
+	if s == nil {
+		return false, false
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return false, false
+	}
+	lower := strings.ToLower(trimmed)
+	norm := config.NormalizeModelKey(trimmed)
+	s.coordModelsReasoningMu.RLock()
+	defer s.coordModelsReasoningMu.RUnlock()
+	if v, ok := s.coordModelsVision[lower]; ok {
+		return v, true
+	}
+	if norm != "" {
+		if v, ok := s.coordModelsVision[norm]; ok {
+			return v, true
+		}
+	}
+	return false, false
 }
 
 func (s *Server) isCoordinatorReasoningKnownExact(raw string) bool {

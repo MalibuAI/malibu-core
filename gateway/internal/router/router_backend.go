@@ -2322,7 +2322,7 @@ func spilloverHeaderAllows(r *http.Request) bool {
 		return false
 	}
 	switch strings.ToLower(strings.TrimSpace(values[0])) {
-	case "", "true", "1", "allow", "on":
+	case "", "true", "1", "allow", "on", "yes":
 		return true
 	default:
 		return false

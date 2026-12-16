@@ -4131,8 +4131,9 @@ func (s *Server) prepareProviderAdmissionWithQuotaCheck(conn net.Conn, auth prov
 	// no downstream consumer ever sees the raw claim. A fresh session starts
 	// fully free, so the reported triple is (max, max, max). Elevated
 	// per-runtime ceilings apply only to coordinator-verified, non-sandboxed
-	// sessions so a self-declared runtime_source cannot bypass the global cap.
-	helloRuntimeVerified := verifiedNVIDIALoop || tier == pool.TierPinned
+	// runtime sessions (VerifiedNVIDIALoopback or signed pool admission), never
+	// solely to provider-declared runtime_source or config TierPinned.
+	helloRuntimeVerified := verifiedNVIDIALoop
 	helloCeiling := s.maxConcurrencyCeilingForProvider(hello.RuntimeSource, admissionSandboxed, helloRuntimeVerified)
 	capacity := s.clampProviderCapacityForProvider(hello.RuntimeSource, admissionSandboxed, helloRuntimeVerified, hello.MaxConcurrency, hello.MaxConcurrency, hello.MaxConcurrency)
 	if capacity.OverClaimed {
@@ -7291,7 +7292,7 @@ func (s *Server) handleHeartbeat(conn net.Conn, providerID, assignedID string, p
 	if hasLiveProvider {
 		runtimeSource = liveProvider.RuntimeSource
 		sandboxed = liveProvider.AdmissionSandboxed
-		runtimeVerified = liveProvider.VerifiedNVIDIALoopback || liveProvider.Tier == pool.TierPinned || liveProvider.ModelAdmissionPoolID != ""
+		runtimeVerified = liveProvider.VerifiedNVIDIALoopback || liveProvider.ModelAdmissionPoolID != ""
 	}
 	// Issue #764: clamp before ApplyHeartbeat, which assigns MaxConcurrency /
 	// SlotsTotal / SlotsFree onto the pool entry verbatim. Clamping here (rather

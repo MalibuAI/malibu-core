@@ -93,6 +93,11 @@ func SortCandidatesWithScores(candidates []pool.Provider, objective Objective, w
 		return scores
 	default:
 		sort.SliceStable(candidates, func(i, j int) bool {
+			hasFreeI := candidates[i].SlotsFree > 0
+			hasFreeJ := candidates[j].SlotsFree > 0
+			if hasFreeI != hasFreeJ {
+				return hasFreeI
+			}
 			ti := EffectiveThroughput(candidates[i], weights)
 			tj := EffectiveThroughput(candidates[j], weights)
 			if ti == tj {

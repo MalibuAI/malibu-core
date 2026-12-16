@@ -56,16 +56,17 @@ func TestSortCandidates_Accurate_ParamsDescThenTpsThenSlots(t *testing.T) {
 
 func TestSortCandidates_Default_ThroughputDescThenSlotsDesc(t *testing.T) {
 	cands := []pool.Provider{
-		makeProvider("a", 100, 0, 1, pool.TierPinned),  // 1-slot node must not outrank higher-throughput/headroom nodes
-		makeProvider("b", 200, 0, 5, pool.TierPinned),  // top tps, lower headroom
-		makeProvider("c", 200, 0, 64, pool.TierPinned), // top tps + highest headroom wins tiebreak
-		makeProvider("d", 100, 0, 16, pool.TierPinned), // lower tps, higher headroom than a
+		makeProvider("sat", 500, 0, 0, pool.TierPinned), // saturated high-tps node must rank below nodes with free slots
+		makeProvider("a", 100, 0, 1, pool.TierPinned),   // 1-slot node must not outrank higher-throughput/headroom nodes
+		makeProvider("b", 200, 0, 5, pool.TierPinned),   // top tps, lower headroom
+		makeProvider("c", 200, 0, 64, pool.TierPinned),  // top tps + highest headroom wins tiebreak
+		makeProvider("d", 100, 0, 16, pool.TierPinned),  // lower tps, higher headroom than a
 	}
 	routing.SortCandidates(cands, routing.ObjectiveDefault, routing.DefaultWeights())
-	want := []string{"c", "b", "d", "a"}
+	want := []string{"c", "b", "d", "a", "sat"}
 	for i, id := range want {
 		if cands[i].ProviderID != id {
-			t.Fatalf("index %d: got %s, want %s (full order: %v)", i, cands[i].ProviderID, id, []string{cands[0].ProviderID, cands[1].ProviderID, cands[2].ProviderID, cands[3].ProviderID})
+			t.Fatalf("index %d: got %s, want %s (full order: %v)", i, cands[i].ProviderID, id, []string{cands[0].ProviderID, cands[1].ProviderID, cands[2].ProviderID, cands[3].ProviderID, cands[4].ProviderID})
 		}
 	}
 }

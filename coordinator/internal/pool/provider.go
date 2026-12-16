@@ -4144,7 +4144,7 @@ func (r *Registry) CurrentCapacityContext(providerID string) (int, string, bool,
 	if p == nil {
 		return 0, "", false, false, false
 	}
-	runtimeVerified := p.VerifiedNVIDIALoopback || p.Tier == TierPinned || p.ModelAdmissionPoolID != ""
+	runtimeVerified := p.VerifiedNVIDIALoopback || p.ModelAdmissionPoolID != ""
 	return p.MaxConcurrency, p.RuntimeSource, p.AdmissionSandboxed, runtimeVerified, true
 }
 

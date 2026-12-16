@@ -281,26 +281,23 @@ func TestPerRuntimeMaxConcurrencyCeilingAdmitsHighSlotGPUs(t *testing.T) {
 			t.Parallel()
 			reg := prometheus.NewRegistry()
 			cfg := capacityTestConfig(32)
-			// Coordinator-pinned provider tier authorizes the elevated runtime ceiling.
-			cfg.Providers = []config.ProviderConfig{{ProviderID: "provider-gpu"}}
-			registry := pool.NewRegistry(cfg.Providers)
+			registry := pool.NewRegistry(nil)
 			server := NewServer(cfg, registry, zerolog.Nop(),
 				WithCapacityOverClaimMetrics(statsmetrics.New(reg)))
 
-			hello := capacityTestHello(64)
-			hello.ProviderID = "provider-gpu"
-			hello.RuntimeSource = rt
-			entry, ok := server.prepareProviderAdmission(nil, providerAuth{validated: true, providerID: "provider-gpu"}, hello)
-			if !ok || entry == nil {
-				t.Fatalf("%s: prepareProviderAdmission rejected 64-slot hello", rt)
+			// Coordinator-verified runtime session (signed pool admission or verified
+			// NVIDIA loopback) is admitted up to the per-runtime ceiling (128).
+			entry := &pool.Provider{
+				ProviderID:           "provider-gpu",
+				AssignedID:           "assigned-gpu",
+				ModelID:              "model-a",
+				RuntimeSource:        rt,
+				ModelAdmissionPoolID: "pool-gpu-1",
+				MaxConcurrency:       64,
+				SlotsTotal:           64,
+				SlotsFree:            64,
+				State:                pool.StateReady,
 			}
-			if entry.MaxConcurrency != 64 || entry.SlotsTotal != 64 || entry.SlotsFree != 64 {
-				t.Fatalf("%s: 64-slot hello = (max %d, total %d, free %d), want (64, 64, 64)", rt, entry.MaxConcurrency, entry.SlotsTotal, entry.SlotsFree)
-			}
-			if got := capacityOverClaimMetricValue(t, reg, capacityPhaseHello); got != 0 {
-				t.Fatalf("%s: 64-slot hello unexpectedly tripped over-claim = %v", rt, got)
-			}
-			entry.AssignedID = "assigned-gpu"
 			registry.Register(entry, nil)
 
 			// Heartbeat at 128 slots is admitted; 256 is clamped to 128.
@@ -327,8 +324,9 @@ func TestPerRuntimeMaxConcurrencyCeilingAdmitsHighSlotGPUs(t *testing.T) {
 
 func TestUnverifiedOrSandboxedProviderCannotClaimElevatedRuntimeCeiling(t *testing.T) {
 	t.Parallel()
-	registry := pool.NewRegistry(nil)
 	cfg := capacityTestConfig(32)
+	cfg.Providers = []config.ProviderConfig{{ProviderID: "provider-pinned-unverified"}}
+	registry := pool.NewRegistry(cfg.Providers)
 	server := NewServer(cfg, registry, zerolog.Nop())
 
 	if got := server.maxConcurrencyCeilingForProvider("vllm_loopback", false, true); got != 128 {
@@ -341,30 +339,31 @@ func TestUnverifiedOrSandboxedProviderCannotClaimElevatedRuntimeCeiling(t *testi
 		t.Fatalf("sandboxed vllm_loopback ceiling = %d, want global cap 32", got)
 	}
 
-	// Unverified non-sandboxed hello declaring vllm_loopback must be clamped to 32.
+	// Even a TierPinned provider without runtime verification declaring
+	// vllm_loopback in hello must be clamped to 32.
 	unverifiedHello := capacityTestHello(128)
-	unverifiedHello.ProviderID = "provider-unverified"
+	unverifiedHello.ProviderID = "provider-pinned-unverified"
 	unverifiedHello.RuntimeSource = "vllm_loopback"
-	entry, ok := server.prepareProviderAdmission(nil, providerAuth{validated: true, providerID: "provider-unverified"}, unverifiedHello)
+	entry, ok := server.prepareProviderAdmission(nil, providerAuth{validated: true, providerID: "provider-pinned-unverified"}, unverifiedHello)
 	if !ok || entry == nil {
 		t.Fatal("prepareProviderAdmission rejected unverified hello")
 	}
 	if entry.MaxConcurrency != 32 || entry.SlotsTotal != 32 || entry.SlotsFree != 32 {
-		t.Fatalf("unverified non-sandboxed vllm_loopback hello = (max %d, total %d, free %d), want (32, 32, 32)", entry.MaxConcurrency, entry.SlotsTotal, entry.SlotsFree)
+		t.Fatalf("unverified pinned vllm_loopback hello = (max %d, total %d, free %d), want (32, 32, 32)", entry.MaxConcurrency, entry.SlotsTotal, entry.SlotsFree)
 	}
 
 	// Sandboxed heartbeat declaring vllm_loopback must also stay clamped to 32.
 	sandboxed := &pool.Provider{
-		ProviderID:         "provider-sandboxed",
-		AssignedID:         "assigned-sandboxed",
-		ModelID:            "model-a",
-		RuntimeSource:      "vllm_loopback",
-		AdmissionSandboxed: true,
-		Tier:               pool.TierPinned,
-		MaxConcurrency:     32,
-		SlotsTotal:         32,
-		SlotsFree:          32,
-		State:              pool.StateReady,
+		ProviderID:           "provider-sandboxed",
+		AssignedID:           "assigned-sandboxed",
+		ModelID:              "model-a",
+		RuntimeSource:        "vllm_loopback",
+		AdmissionSandboxed:   true,
+		ModelAdmissionPoolID: "pool-gpu-1",
+		MaxConcurrency:       32,
+		SlotsTotal:           32,
+		SlotsFree:            32,
+		State:                pool.StateReady,
 	}
 	registry.Register(sandboxed, nil)
 

@@ -86,6 +86,7 @@ var (
 	ErrDuplicateOffer       = errors.New("duplicate_offer_for_credential")
 	ErrOfferNotFound        = errors.New("offer_not_found")
 	ErrInvalidOffer         = errors.New("invalid_offer")
+	ErrInvalidPricing       = errors.New("invalid_pricing")
 	ErrChallengeRateLimited = errors.New("seller_challenge_rate_limited")
 	ErrClientIPRequired     = errors.New("seller_challenge_client_ip_required")
 	ErrChallengeNotFound    = errors.New("challenge_not_found")
@@ -396,15 +397,9 @@ func OpenStore(ctx context.Context, path string) (*Store, error) {
 	}
 	// Pause any pre-existing active offer using retired buyback pricing or a
 	// seller share outside [MinCostMultiplierBps, MaxCostMultiplierBps]
-	// (discount < 30% or > 95%) so it cannot serve until repriced into 30-95%.
-	if _, err := db.ExecContext(ctx, `
-UPDATE seller_offers
-SET status = ?, updated_at = ?
-WHERE status = ?
-  AND (pricing_mode != ? OR cost_multiplier_bps < ? OR cost_multiplier_bps > ?)`,
-		OfferStatusInactive, formatFixedTime(time.Now().UTC()),
-		OfferStatusActive, PricingModeCostMultiplier, MinCostMultiplierBps, MaxCostMultiplierBps,
-	); err != nil {
+	// (discount < 30% or > 95%) so it cannot serve until repriced into 30-95%,
+	// and log a health event for each auto-paused offer.
+	if err := s.pauseOutOfRangeOffers(ctx); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("pause out-of-range seller offers: %w", err)
 	}
@@ -540,14 +535,70 @@ func validPricing(mode string, bps int) error {
 	switch mode {
 	case PricingModeCostMultiplier:
 		if bps < MinCostMultiplierBps || bps > MaxCostMultiplierBps {
-			return fmt.Errorf("%w: cost_multiplier_bps must be between %d and %d", ErrInvalidOffer, MinCostMultiplierBps, MaxCostMultiplierBps)
+			return fmt.Errorf("%w: %w: cost_multiplier_bps must be between %d and %d", ErrInvalidOffer, ErrInvalidPricing, MinCostMultiplierBps, MaxCostMultiplierBps)
 		}
 		return nil
 	case PricingModeBuyback:
-		return fmt.Errorf("%w: buyback pricing_mode is retired; use discount pricing (%d-%d%%)", ErrInvalidOffer, MinDiscountPercent, MaxDiscountPercent)
+		return fmt.Errorf("%w: %w: buyback pricing_mode is retired; use discount pricing (%d-%d%%)", ErrInvalidOffer, ErrInvalidPricing, MinDiscountPercent, MaxDiscountPercent)
 	default:
-		return fmt.Errorf("%w: invalid pricing_mode", ErrInvalidOffer)
+		return fmt.Errorf("%w: %w: invalid pricing_mode", ErrInvalidOffer, ErrInvalidPricing)
 	}
+}
+
+// pauseOutOfRangeOffers atomically pauses any active offer whose stored
+// pricing falls outside the active 30-95% discount range (cost_multiplier,
+// 500..7000 bps) and records a health-log event for each paused offer.
+func (s *Store) pauseOutOfRangeOffers(ctx context.Context) error {
+	now := time.Now().UTC()
+	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		rows, err := conn.QueryContext(ctx, `
+SELECT id, seller_account_id
+FROM seller_offers
+WHERE status = ?
+  AND (pricing_mode != ? OR cost_multiplier_bps < ? OR cost_multiplier_bps > ?)`,
+			OfferStatusActive, PricingModeCostMultiplier, MinCostMultiplierBps, MaxCostMultiplierBps,
+		)
+		if err != nil {
+			return err
+		}
+		type target struct{ id, seller string }
+		var paused []target
+		for rows.Next() {
+			var t target
+			if err := rows.Scan(&t.id, &t.seller); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			paused = append(paused, t)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		_ = rows.Close()
+		if len(paused) == 0 {
+			return nil
+		}
+		if _, err := conn.ExecContext(ctx, `
+UPDATE seller_offers
+SET status = ?, updated_at = ?
+WHERE status = ?
+  AND (pricing_mode != ? OR cost_multiplier_bps < ? OR cost_multiplier_bps > ?)`,
+			OfferStatusInactive, formatFixedTime(now),
+			OfferStatusActive, PricingModeCostMultiplier, MinCostMultiplierBps, MaxCostMultiplierBps,
+		); err != nil {
+			return err
+		}
+		for _, t := range paused {
+			if err := insertHealthEvent(ctx, conn, HealthLogEvent{
+				OfferID: t.id, SellerAccount: t.seller, EventType: HealthEventBackoff,
+				Reason: "offer_paused_pricing_out_of_range_reprice_30_95", CreatedAt: now,
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 // CreateOffer inserts a new offer. A credential (key fingerprint) may be
@@ -1015,18 +1066,20 @@ func (s *Store) RestoreOfferTx(ctx context.Context, sellerAccountID, offerID str
 			return fmt.Errorf("%w: only a retired offer can be restored", ErrInvalidOffer)
 		}
 		resetOfferFailure(&o, now)
+		restoreReason := "check_again_probe_succeeded"
 		if o.PricingEligible() {
 			o.Status = OfferStatusActive
 		} else {
 			// Legacy out-of-range offers stay paused until repriced into 30-95%.
 			o.Status = OfferStatusInactive
+			restoreReason = "check_again_probe_succeeded_reprice_required"
 		}
 		if err := writeOfferHealth(ctx, conn, o); err != nil {
 			return err
 		}
 		if err := insertHealthEvent(ctx, conn, HealthLogEvent{
 			OfferID: o.ID, SellerAccount: o.SellerAccountID, EventType: HealthEventRestored,
-			StatusCode: 200, Reason: "check_again_probe_succeeded", CreatedAt: now,
+			StatusCode: 200, Reason: restoreReason, CreatedAt: now,
 		}); err != nil {
 			return err
 		}

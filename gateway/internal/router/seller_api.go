@@ -1124,6 +1124,9 @@ func (s *Server) handleSellerOfferItem(w http.ResponseWriter, r *http.Request, s
 		case errors.Is(err, sellermarket.ErrOfferNotFound):
 			notFound()
 			return
+		case errors.Is(err, sellermarket.ErrInvalidPricing):
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_pricing", fmt.Sprintf("Offer pricing must be within the allowed %d-%d%% discount range before activating", sellermarket.MinDiscountPercent, sm.maxDiscount()))
+			return
 		case errors.Is(err, sellermarket.ErrInvalidOffer):
 			invalid("Invalid offer update")
 			return

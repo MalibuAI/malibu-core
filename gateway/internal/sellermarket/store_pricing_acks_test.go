@@ -197,7 +197,24 @@ VALUES
 	if err != nil || hi.Status != OfferStatusInactive {
 		t.Fatalf("off_hi should be auto-paused, got %+v %v", hi, err)
 	}
-	// Even if a row is forced active in SQL, ListActiveOffers and OrderBook exclude it.
+	// Startup auto-pause records a health event for the paused offer.
+	events, err := s.ListHealthLog(ctx, "acct_a", 10)
+	if err != nil || len(events) != 1 || events[0].OfferID != "off_hi" || events[0].Reason != "offer_paused_pricing_out_of_range_reprice_30_95" {
+		t.Fatalf("auto-pause health log = %+v, %v", events, err)
+	}
+	// Even if a row is forced active in SQL (e.g. from an older image), ListActiveOffers and OrderBook exclude it.
+	if _, err := s.db.ExecContext(ctx, `UPDATE seller_offers SET status = 'active' WHERE id = 'off_hi'`); err != nil {
+		t.Fatal(err)
+	}
+	// A non-price edit on an active out-of-range offer fails with ErrInvalidPricing, while pausing it succeeds.
+	rpm := 10
+	if _, err := s.UpdateOffer(ctx, "acct_a", "off_hi", OfferPatch{RPMCap: &rpm}); !errors.Is(err, ErrInvalidPricing) {
+		t.Fatalf("non-price patch on active out-of-range offer: want ErrInvalidPricing, got %v", err)
+	}
+	paused := OfferStatusInactive
+	if got, err := s.UpdateOffer(ctx, "acct_a", "off_hi", OfferPatch{Status: &paused}); err != nil || got.Status != OfferStatusInactive {
+		t.Fatalf("pause active out-of-range offer: got %+v, %v", got, err)
+	}
 	if _, err := s.db.ExecContext(ctx, `UPDATE seller_offers SET status = 'active' WHERE id = 'off_hi'`); err != nil {
 		t.Fatal(err)
 	}
@@ -215,10 +232,15 @@ VALUES
 	if got := b.SelectOffers([]string{"gpt-5.1"}, ""); len(got) != 0 {
 		t.Fatalf("OrderBook must exclude out-of-range offer, got %+v", got)
 	}
-	// Restoring a retired legacy buyback offer transitions it to inactive (not active) until repriced.
+	// Restoring a retired legacy buyback offer transitions it to inactive (not active) until repriced
+	// and records the reprice-required reason in the health log.
 	restored, err := s.RestoreOfferTx(ctx, "acct_a", "off_ret", time.Now().UTC())
 	if err != nil || restored.Status != OfferStatusInactive || !restored.Healthy {
 		t.Fatalf("retired legacy offer must restore as inactive, got %+v %v", restored, err)
+	}
+	events, err = s.ListHealthLog(ctx, "acct_a", 10)
+	if err != nil || len(events) < 2 || events[0].Reason != "check_again_probe_succeeded_reprice_required" {
+		t.Fatalf("restore health log = %+v, %v", events, err)
 	}
 }
 

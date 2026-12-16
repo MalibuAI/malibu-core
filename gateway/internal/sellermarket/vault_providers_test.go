@@ -117,6 +117,25 @@ func TestCuratedProvidersAndSSRFGuard(t *testing.T) {
 			if err := ValidateAllowlistedURL(p, p.BaseURL); err != nil {
 				t.Errorf("ValidateAllowlistedURL(%q, %q) failed: %v", id, p.BaseURL, err)
 			}
+			// Negative SSRF checks per provider: plain HTTP, forged host, and cross-provider host must be blocked.
+			httpURL := strings.Replace(p.BaseURL, "https://", "http://", 1)
+			if err := ValidateAllowlistedURL(p, httpURL); !errors.Is(err, ErrSSRFBlocked) {
+				t.Errorf("ValidateAllowlistedURL(%q, %q) expected ErrSSRFBlocked, got %v", id, httpURL, err)
+			}
+			if err := ValidateAllowlistedURL(p, "https://evil.example.com/v1"); !errors.Is(err, ErrSSRFBlocked) {
+				t.Errorf("ValidateAllowlistedURL(%q, evil host) expected ErrSSRFBlocked, got %v", id, err)
+			}
+			crossURL := "https://api.openai.com/v1"
+			if id == "openai" {
+				crossURL = "https://api.deepseek.com/v1"
+			}
+			if err := ValidateAllowlistedURL(p, crossURL); !errors.Is(err, ErrSSRFBlocked) {
+				t.Errorf("ValidateAllowlistedURL(%q, cross-provider %q) expected ErrSSRFBlocked, got %v", id, crossURL, err)
+			}
+			// Forged spec struct without unexported hostPattern must still pin to canonical host.
+			if err := ValidateAllowlistedURL(ProviderSpec{ID: id, BaseURL: "https://evil.example.com/v1"}, "https://evil.example.com/v1"); !errors.Is(err, ErrSSRFBlocked) {
+				t.Errorf("forged ProviderSpec(%q) expected ErrSSRFBlocked, got %v", id, err)
+			}
 		}
 	}
 	if byID["anthropic"].Verified {

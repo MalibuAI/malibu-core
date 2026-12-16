@@ -37,5 +37,6 @@ Focus only on actionable problems introduced by the pull request:
 - missing tests when the changed behavior creates a concrete, untested regression risk
 
 Do not report style preferences, speculative concerns, or pre-existing problems unrelated to the diff. Do not claim to have run commands, opened external links, or executed tests.
+Do not flag missing evidence or confirmation of a private 4-lane sensitive-path audit: `AGENTS.md` requires storing 4-lane audit write-ups privately and forbids posting audit summaries or outcomes in public PR bodies or comments, so their absence is expected; flag a PR only if it leaks private audit write-ups, summaries, or security findings into public PR text or committed files.
 
 Severity: `critical` for exploitable security holes, secret leaks, or data loss; `high` for a demonstrable bug or a broken repository requirement; `medium` for a concrete suspicious change the author must verify; `low` for minor issues worth a note. Each finding body says the check, why it is a problem (impact and trigger), and what the author must change, verify, or provide. Reference a changed line whenever possible and keep each finding concise.

@@ -394,7 +394,11 @@ func eligiblePlanBalanceTx(ctx context.Context, q allowanceDB, accountID string)
 	var committedCredits, feeSpent int64
 	if err := q.QueryRowContext(ctx, `
 SELECT COALESCE((SELECT committed_credits FROM plan_committed_balances WHERE account_id = ?1), 0),
-       COALESCE((SELECT SUM(price_credits) FROM plan_fee_charges WHERE account_id = ?1), 0)`,
+       MAX(
+           COALESCE((SELECT SUM(price_credits) FROM plan_fee_charges WHERE account_id = ?1), 0)
+         - COALESCE((SELECT SUM(restore_credits) FROM plan_fee_revocations WHERE account_id = ?1), 0),
+           0
+       )`,
 		accountID).Scan(&committedCredits, &feeSpent); err != nil {
 		return PrepaidBalance{}, 0, 0, fmt.Errorf("plans: committed balance lookup: %w", err)
 	}
@@ -402,6 +406,7 @@ SELECT COALESCE((SELECT committed_credits FROM plan_committed_balances WHERE acc
 	// - (paid_credits - committed_credits - fee_spent) ensures each deposited
 	//   dollar can back at most one deposit-plan commitment or one consumed
 	//   Unlimited fee (no double-counting one deposit across Builder + Unlimited).
+	//   A fee restored to PAYG by a revocation is no longer consumed.
 	// - min(..., USDCAvailable()) ensures the account also holds unspent, unheld
 	//   funds (closing spend-first-subscribe-free) and passes Stripe blocks.
 	uncommitted := max(bal.PaidCredits-committedCredits-feeSpent, 0)

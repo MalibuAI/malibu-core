@@ -104,18 +104,29 @@ func BuildArtifactIdentityIndex(feeds AutotuneFeeds) (*artifactidentity.Index, e
 			// cannot take down admission for unrelated providers while NVIDIA
 			// loopback admission/revalidation still fail closed on MinRAMGB<=0.
 			minRAMGB := 0
-			if entry.MinRAMGB != nil && !math.IsNaN(*entry.MinRAMGB) && !math.IsInf(*entry.MinRAMGB, 0) && *entry.MinRAMGB > 0 && *entry.MinRAMGB <= artifactMinRAMGBMax {
-				minRAMGB = int(math.Ceil(*entry.MinRAMGB))
+			memSource := entry.MinRAMGB
+			if entry.MinMemoryGB != nil {
+				memSource = entry.MinMemoryGB
+			}
+			if memSource != nil && !math.IsNaN(*memSource) && !math.IsInf(*memSource, 0) && *memSource > 0 && *memSource <= artifactMinRAMGBMax {
+				minRAMGB = int(math.Ceil(*memSource))
+			}
+			maxCtx := 0
+			if entry.MaxContextTokens != nil && *entry.MaxContextTokens > 0 {
+				maxCtx = *entry.MaxContextTokens
 			}
 			members = append(members, artifactidentity.Member{
-				ModelKey:      key,
-				ModelID:       strings.ToLower(strings.TrimSpace(row.ModelID)),
-				ArtifactID:    artifactID,
-				HashAlgorithm: entry.HashAlgorithm,
-				Hash:          entry.Hash,
-				IsPrimary:     artifactID == model.PrimaryArtifactID,
-				RuntimeStatus: row.RuntimeStatus,
-				MinRAMGB:      minRAMGB,
+				ModelKey:             key,
+				ModelID:              strings.ToLower(strings.TrimSpace(row.ModelID)),
+				ArtifactID:           artifactID,
+				HashAlgorithm:        entry.HashAlgorithm,
+				Hash:                 entry.Hash,
+				IsPrimary:            artifactID == model.PrimaryArtifactID,
+				RuntimeStatus:        row.RuntimeStatus,
+				MinRAMGB:             minRAMGB,
+				MaxContextTokens:     maxCtx,
+				MinComputeCapability: entry.MinComputeCapability.value,
+				KVCacheDType:         entry.KVCacheDType.value,
 				// SPEC-047-R001 v0.1.5 offer-time admissibility and R003(ii).
 				AllowedRuntimeSources: artifactidentity.JoinRuntimeSources(entry.AllowedRuntimeSources),
 			})

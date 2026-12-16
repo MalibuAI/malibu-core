@@ -15,16 +15,46 @@ const (
 	// computed by the CLI over the bytes it holds — never a digest a runtime
 	// reports about itself.
 	GGUFFileV1 = "macprovider.gguf-file.v1"
+	// GGUFSplitManifestV1 is the Catalog v2 canonical wire pair for a
+	// multi-shard split GGUF artifact manifest.
+	GGUFSplitManifestV1 = "macprovider.gguf-split-manifest.v1"
 )
 
 // CanonicalAlgorithm reports whether `algorithm` is a SPEC-010-R002 canonical
 // model-identity wire pair. An unknown algorithm is rejected, never guessed.
 func CanonicalAlgorithm(algorithm string) bool {
 	switch algorithm {
-	case SnapshotManifestV1, GGUFFileV1:
+	case SnapshotManifestV1, SafetensorsManifestV1, GGUFFileV1, GGUFSplitManifestV1:
 		return true
 	}
 	return false
+}
+
+// IsVerifiedNVIDIALoopbackRuntimeSource reports whether runtimeSource is a
+// coordinator-verified NVIDIA loopback runtime (llamacpp_loopback,
+// vllm_loopback, or sglang_loopback). Single owner consumed by pool, ws,
+// buyer, and billing (ADR-002).
+func IsVerifiedNVIDIALoopbackRuntimeSource(runtimeSource string) bool {
+	switch strings.TrimSpace(runtimeSource) {
+	case "llamacpp_loopback", "vllm_loopback", "sglang_loopback":
+		return true
+	default:
+		return false
+	}
+}
+
+// VerifiedNVIDIALoopbackRuntimeAllowsAlgorithm reports whether runtimeSource
+// may hold a verified NVIDIA loopback identity or settle under algorithm.
+func VerifiedNVIDIALoopbackRuntimeAllowsAlgorithm(runtimeSource, algorithm string) bool {
+	alg := strings.TrimSpace(algorithm)
+	switch strings.TrimSpace(runtimeSource) {
+	case "llamacpp_loopback":
+		return alg == GGUFFileV1 || alg == GGUFSplitManifestV1
+	case "vllm_loopback", "sglang_loopback":
+		return alg == SafetensorsManifestV1
+	default:
+		return false
+	}
 }
 
 var sha256Pattern = regexp.MustCompile(`^[0-9a-f]{64}$`)

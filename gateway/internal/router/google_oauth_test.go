@@ -221,13 +221,19 @@ func TestGoogleOAuthRejectsSellerBindAndCrossProviderReplay(t *testing.T) {
 		WithGoogleOAuthProvider(fakeOAuth{identity: auth.OAuthIdentity{ProviderUserID: "gg-1", Scopes: []string{"openid", "email"}}}),
 	)
 
-	// ?action=seller_bind is GitHub-only.
+	// Unknown action is rejected; ?action=seller_bind is allowed on Google (SPEC-056 v0.4.19).
+	badAction := httptest.NewRecorder()
+	h.ServeHTTP(badAction, httptest.NewRequest(http.MethodGet, "/auth/google/start?action=bogus&return_to="+url.QueryEscape(testReturnTo), nil))
+	if badAction.Code != http.StatusBadRequest {
+		t.Fatalf("bogus action on google status=%d body=%s", badAction.Code, badAction.Body.String())
+	}
+	assertErrorCode(t, badAction.Body.String(), "oauth_action_unknown")
+
 	bindResp := httptest.NewRecorder()
 	h.ServeHTTP(bindResp, httptest.NewRequest(http.MethodGet, "/auth/google/start?action=seller_bind&return_to="+url.QueryEscape(testReturnTo), nil))
-	if bindResp.Code != http.StatusBadRequest {
-		t.Fatalf("seller_bind on google status=%d body=%s", bindResp.Code, bindResp.Body.String())
+	if bindResp.Code != http.StatusFound {
+		t.Fatalf("seller_bind on google status=%d body=%s, want 302", bindResp.Code, bindResp.Body.String())
 	}
-	assertErrorCode(t, bindResp.Body.String(), "oauth_action_unknown")
 
 	// Cross-provider callback URI on start must be rejected.
 	crossStart := httptest.NewRecorder()

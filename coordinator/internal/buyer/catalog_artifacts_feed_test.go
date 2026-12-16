@@ -695,3 +695,38 @@ func TestBuildArtifactIdentityIndexPopulatesMinRAMGB(t *testing.T) {
 		t.Fatalf("gguf-q4 Member.MinRAMGB = %d, want 16", binding.Member.MinRAMGB)
 	}
 }
+
+func TestLoadAutotuneFeeds_CatalogV2MultiFormatAndHardwareFields(t *testing.T) {
+	t.Parallel()
+	publicKey, privateKey := testSigningKey(t)
+	primaryHash := strings.Repeat("2", 64)
+	splitHash := strings.Repeat("8", 64)
+	// NVIDIA-only model with safetensors_fp8 primary (no Apple MLX row) + gguf_split secondary.
+	nvidiaModel := fmt.Sprintf(
+		`{"artifacts":{"fp8-vllm":{"allowed_runtime_sources":["vllm_loopback","sglang_loopback"],"hash":%q,"hash_algorithm":"macprovider.safetensors-manifest.v1","kv_cache_dtype":"fp8","max_context_tokens":131072,"min_compute_capability":"8.9","min_memory_gb":72,"min_ram_gb":4,"quantization":"fp8","runtime_format":"safetensors_fp8","size_bytes":70000000000,"source_ref":{"kind":"huggingface_revision","repo_id":"mlx-community/Test-Model-4bit","revision":"1111111111111111111111111111111111111111"},"verification_status":"verified","verified_at":"2026-09-01"},"gguf-split":{"allowed_runtime_sources":["llamacpp_loopback"],"hash":%q,"hash_algorithm":"macprovider.gguf-split-manifest.v1","max_context_tokens":32768,"min_memory_gb":48,"min_ram_gb":48,"quantization":"q4_k_m","runtime_format":"gguf_split","size_bytes":40000000000,"source_ref":{"kind":"huggingface_revision","repo_id":"bartowski/Test-Model-Split-GGUF","revision":"2222222222222222222222222222222222222222"},"verification_status":"verified","verified_at":"2026-09-01"}},"primary_artifact_id":"fp8-vllm","rate_class":"class-120b-moe"}`,
+		primaryHash, splitHash,
+	)
+	fixture := artifactBoundFeedSet(t, func(candidateSHA string) []byte {
+		return catalogArtifactsFeedWithModels("test-release", "2026-07-10T00:00:00Z", "autotune-policy-v1", candidateSHA, `"test-model":`+nvidiaModel)
+	}, privateKey, "test-key", map[string]ed25519.PublicKey{"test-key": publicKey}, privateKey)
+	feeds, err := buyer.LoadAutotuneFeeds(fixture.cfg)
+	if err != nil {
+		t.Fatalf("LoadAutotuneFeeds(NVIDIA-only safetensors_fp8 primary + gguf_split): %v", err)
+	}
+	idx, err := buyer.BuildArtifactIdentityIndex(feeds)
+	if err != nil {
+		t.Fatalf("BuildArtifactIdentityIndex: %v", err)
+	}
+	fp8Binding, ok := idx.Resolve("macprovider.safetensors-manifest.v1", primaryHash)
+	if !ok {
+		t.Fatal("expected fp8-vllm in artifact identity index")
+	}
+	if fp8Binding.Member.MinRAMGB != 72 || fp8Binding.Member.MaxContextTokens != 131072 ||
+		fp8Binding.Member.MinComputeCapability != "8.9" || fp8Binding.Member.KVCacheDType != "fp8" {
+		t.Fatalf("unexpected fp8 member hardware fields: %+v", fp8Binding.Member)
+	}
+	splitBinding, ok := idx.Resolve("macprovider.gguf-split-manifest.v1", splitHash)
+	if !ok || splitBinding.Member.MinRAMGB != 48 || splitBinding.Member.MaxContextTokens != 32768 {
+		t.Fatalf("unexpected gguf-split member: ok=%v member=%+v", ok, splitBinding.Member)
+	}
+}

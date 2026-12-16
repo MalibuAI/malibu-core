@@ -23,14 +23,22 @@ type signature struct {
 	Sig   string `json:"sig"`
 }
 
-type modelEntry struct {
-	ArtifactKind string `json:"artifact_kind"`
-	HashScope    string `json:"hash_scope"`
-	ModelID      string `json:"model_id"`
+type artifactVariant struct {
+	Algorithm    string `json:"algorithm"`
+	ArtifactKind string `json:"artifact_kind,omitempty"`
 	MinRAMGB     *int   `json:"min_ram_gb,omitempty"`
-	Notes        string `json:"notes,omitempty"`
 	SHA256       string `json:"sha256"`
-	Source       string `json:"source"`
+}
+
+type modelEntry struct {
+	ArtifactKind string            `json:"artifact_kind"`
+	HashScope    string            `json:"hash_scope"`
+	ModelID      string            `json:"model_id"`
+	MinRAMGB     *int              `json:"min_ram_gb,omitempty"`
+	Notes        string            `json:"notes,omitempty"`
+	SHA256       string            `json:"sha256"`
+	Source       string            `json:"source"`
+	Variants     []artifactVariant `json:"variants,omitempty"`
 }
 
 type signedCatalog struct {
@@ -266,11 +274,16 @@ func validateCatalogBodyExpiry(catalog signedCatalog, allowExpired bool) error {
 			return fmt.Errorf("duplicate catalog model_id %q", model.ModelID)
 		}
 		models[modelID] = struct{}{}
-		if model.ArtifactKind != "mlx_weight_file" {
-			return fmt.Errorf("catalog artifact_kind for %q must be mlx_weight_file", model.ModelID)
+		switch model.ArtifactKind {
+		case "mlx_weight_file", "gguf_file", "gguf_split_manifest", "safetensors_manifest":
+		default:
+			return fmt.Errorf("catalog artifact_kind for %q is unsupported", model.ModelID)
 		}
 		switch model.HashScope {
-		case "primary_weight_file", "artifact_manifest", "macprovider.snapshot-manifest.v1", "coordinator_endorsed_incremental":
+		case "primary_weight_file", "artifact_manifest",
+			"macprovider.snapshot-manifest.v1", "macprovider.safetensors-manifest.v1",
+			"macprovider.gguf-file.v1", "macprovider.gguf-split-manifest.v1",
+			"coordinator_endorsed_incremental":
 		default:
 			return fmt.Errorf("catalog hash_scope for %q is unsupported", model.ModelID)
 		}
@@ -282,6 +295,35 @@ func validateCatalogBodyExpiry(catalog signedCatalog, allowExpired bool) error {
 		}
 		if !hashPattern.MatchString(model.SHA256) {
 			return fmt.Errorf("catalog sha256 for %q must be 64 lowercase hex chars", model.ModelID)
+		}
+		if len(model.Variants) > 0 {
+			seenVariants := map[string]struct{}{}
+			for i, v := range model.Variants {
+				switch v.Algorithm {
+				case "macprovider.snapshot-manifest.v1", "macprovider.safetensors-manifest.v1",
+					"macprovider.gguf-file.v1", "macprovider.gguf-split-manifest.v1":
+				default:
+					return fmt.Errorf("catalog variant[%d] for %q has unsupported algorithm %q", i, model.ModelID, v.Algorithm)
+				}
+				if v.ArtifactKind != "" {
+					switch v.ArtifactKind {
+					case "mlx_weight_file", "gguf_file", "gguf_split_manifest", "safetensors_manifest":
+					default:
+						return fmt.Errorf("catalog variant[%d] for %q has unsupported artifact_kind %q", i, model.ModelID, v.ArtifactKind)
+					}
+				}
+				if v.MinRAMGB != nil && *v.MinRAMGB < 1 {
+					return fmt.Errorf("catalog variant[%d] for %q min_ram_gb must be positive", i, model.ModelID)
+				}
+				if !hashPattern.MatchString(v.SHA256) {
+					return fmt.Errorf("catalog variant[%d] for %q sha256 must be 64 lowercase hex chars", i, model.ModelID)
+				}
+				vk := v.Algorithm + "\x00" + v.SHA256
+				if _, dup := seenVariants[vk]; dup {
+					return fmt.Errorf("catalog variant[%d] for %q duplicates (%s, %s)", i, model.ModelID, v.Algorithm, v.SHA256)
+				}
+				seenVariants[vk] = struct{}{}
+			}
 		}
 	}
 	return nil

@@ -59,11 +59,20 @@ const (
 )
 
 // isMLXSnapshotLoopbackRuntimeSource reports whether a loopback class serves
-// a macprovider.snapshot-manifest.v1 member (SPEC-010-R009). Every other
-// loopback class serves a GGUF file (SPEC-010-R007).
+// an Apple MLX macprovider.snapshot-manifest.v1 member (SPEC-010-R009).
+// CUDA safetensors runtimes (vllm_loopback, tensorfold_loopback,
+// sglang_loopback) serve macprovider.safetensors-manifest.v1, not Apple MLX
+// SnapshotManifestV1.
 func isMLXSnapshotLoopbackRuntimeSource(runtimeSource string) bool {
-	return runtimeSource == modelAdmissionRuntimeSourceMLXLMLoopback || runtimeSource == modelAdmissionRuntimeSourceOMLXLoopback ||
-		runtimeSource == poolmanifest.RuntimeSourceTensorFoldLoopback || runtimeSource == poolmanifest.RuntimeSourceVLLMLoopback
+	return runtimeSource == modelAdmissionRuntimeSourceMLXLMLoopback || runtimeSource == modelAdmissionRuntimeSourceOMLXLoopback
+}
+
+// isSafetensorsLoopbackRuntimeSource reports whether a loopback class serves
+// a CUDA safetensors macprovider.safetensors-manifest.v1 artifact.
+func isSafetensorsLoopbackRuntimeSource(runtimeSource string) bool {
+	return runtimeSource == poolmanifest.RuntimeSourceTensorFoldLoopback ||
+		runtimeSource == poolmanifest.RuntimeSourceVLLMLoopback ||
+		runtimeSource == poolmanifest.RuntimeSourceSGLangLoopback
 }
 
 // modelAdmissionDriftReasons is the closed drift origin reason set.

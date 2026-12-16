@@ -1,6 +1,6 @@
 # SPEC-023 — Installer-Integrated Autotune Recommend
 
-version: v0.22.63
+version: v0.22.64
 status: LOCKED
 owner: operator (a11)
 last-locked: 2026-10-02
@@ -8,6 +8,20 @@ lockstep: SPEC-005 v0.6.9 (SPEC-005-R011 money-table owner; SPEC-005-R013 price-
 
 ## Change log
 
+- **v0.22.64 (2026-12-16, Related: MalibuAI/malibu-core#38)** — Catalog v2
+  multi-format artifacts, optional non-MLX primary, per-artifact hardware
+  capabilities, and engine-scoped CB sidecars. Expands `ARTIFACT_IDENTITY_MATRIX`
+  in both `scripts/catalog-release.py` and the coordinator's
+  `autotune-artifacts.json` validator with `gguf_split`
+  (`macprovider.gguf-split-manifest.v1`) and `safetensors_fp8`,
+  `safetensors_awq`, `safetensors_bf16` (`macprovider.safetensors-manifest.v1`
+  for `vllm_loopback`, `sglang_loopback`, `tensorfold_loopback`). Removes the
+  mandatory `mlx_safetensors` primary constraint so NVIDIA-only models can be
+  listed without a dummy Apple MLX row. Adds optional per-artifact
+  `max_context_tokens`, `min_memory_gb`, `min_compute_capability`, and
+  `kv_cache_dtype` (propagated onto `artifactidentity.Member`). Scopes
+  required `metallib_sha256` and `kernel_identifier` in CB policy sidecars to
+  `engine_family == "apple_mlx"` (default when omitted).
 - **v0.22.63 (2026-12-16, Related: MalibuAI/malibu-core#38)** — Uncensored /
   abliterated / heretic weight separation and per-artifact `min_ram_gb`
   identity propagation. Both `scripts/catalog-release.py` and the coordinator's

@@ -7879,7 +7879,7 @@ var gatewayEmittedErrorCodes = []string{
 	"seller_ledger_invalid", "offers_list_failed", "offer_delete_failed", "offer_restore_failed", "health_log_failed", "vault_error",
 	"credential_reported", "invalid_report", "invalid_denylist_import", "invalid_denylist_remove", "denylist_entry_not_found",
 	// invalid_report, seller_reports_failed and reports_busy are pre-registered for the R009 report route.
-	"seller_denylist_unavailable", "seller_denylist_failed", "seller_reports_failed", "reports_busy",
+	"seller_denylist_unavailable", "seller_denylist_failed", "seller_reports_failed", "seller_analytics_failed", "seller_analytics_busy", "reports_busy",
 	// Seller codes that reach writeError through probe results, ledger errors and helpers.
 	"offer_create_failed", "offer_update_failed", "provider_probe_failed", "seller_ledger_unavailable",
 	"seller_transfer_verifier_unavailable", "seller_payout_velocity_exceeded", "seller_auth_required",

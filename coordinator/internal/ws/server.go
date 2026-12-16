@@ -4285,7 +4285,7 @@ func (s *Server) prepareProviderAdmissionWithQuotaCheck(conn net.Conn, auth prov
 		return s.expectedAdmissionModelHashWithCatalog(member, catalogAdmissionMode, admissionCurrent, admissionCompatible)
 	}, func(wm pool.WarmModel) (int, bool) {
 		if verifiedNVIDIALoop {
-			member, ok := s.resolveVerifiedNVIDIALoopbackArtifact(wm.ModelID, wm.ModelHashAlgorithm, wm.ModelHash, catalogAdmissionMode, hello.CandidateCatalogSHA256)
+			member, ok := s.resolveVerifiedNVIDIALoopbackArtifact(hello.RuntimeSource, wm.ModelID, wm.ModelHashAlgorithm, wm.ModelHash, catalogAdmissionMode, hello.CandidateCatalogSHA256)
 			if !ok {
 				return 0, false
 			}
@@ -4387,7 +4387,7 @@ func applyHelloGateObservation(entry *pool.Provider, obs autotuneAdmissionObserv
 }
 
 func (s *Server) nvidiaLoopbackGateActive(runtimeSource string, catalog *autotune.Catalog) bool {
-	if s == nil || runtimeSource != verifiedNVIDIALoopbackRuntimeSource || s.verifiedHardwareProfiles == nil {
+	if s == nil || !pool.IsVerifiedNVIDIALoopbackRuntimeSource(runtimeSource) || s.verifiedHardwareProfiles == nil {
 		return false
 	}
 	return catalog != nil || s.currentAutotuneCatalog() != nil
@@ -4424,7 +4424,7 @@ func (s *Server) checkAutotuneHelloGateWithCatalog(conn net.Conn, hello Hello, c
 			Msg("unverified llamacpp_loopback session strictly sandboxed (SPEC-032 FR-HG8)")
 		return autotuneAdmissionObservation{Sandboxed: true}, true
 	}
-	if catalog == nil || (s.autotuneEvidence == nil && !(s.verifiedHardwareProfiles != nil && hello.RuntimeSource == verifiedNVIDIALoopbackRuntimeSource)) {
+	if catalog == nil || (s.autotuneEvidence == nil && !(s.verifiedHardwareProfiles != nil && pool.IsVerifiedNVIDIALoopbackRuntimeSource(hello.RuntimeSource))) {
 		if requireGate {
 			s.log.Error().Str("provider_id", hello.ProviderID).Msg("autotune hello gate enabled but dependencies are not wired")
 			s.close(conn, CloseInvalidHello, "autotune_gate_unavailable")
@@ -7449,7 +7449,7 @@ func (s *Server) handleHeartbeat(conn net.Conn, providerID, assignedID string, p
 			return 0, false
 		}
 		if liveProvider.VerifiedNVIDIALoopback {
-			member, ok := s.resolveVerifiedNVIDIALoopbackArtifact(wm.ModelID, wm.ModelHashAlgorithm, wm.ModelHash, liveProvider.CatalogAdmissionMode, liveProvider.CandidateCatalogSHA256)
+			member, ok := s.resolveVerifiedNVIDIALoopbackArtifact(liveProvider.RuntimeSource, wm.ModelID, wm.ModelHashAlgorithm, wm.ModelHash, liveProvider.CatalogAdmissionMode, liveProvider.CandidateCatalogSHA256)
 			if !ok {
 				return 0, false
 			}
@@ -7729,6 +7729,7 @@ func (s *Server) admissionCeilingRouteVerdict(provider pool.Provider) admissionC
 	}
 	if provider.VerifiedNVIDIALoopback {
 		member, ok := s.resolveVerifiedNVIDIALoopbackArtifact(
+			provider.RuntimeSource,
 			provider.ModelID,
 			provider.ModelHashAlgorithm,
 			provider.ModelHash,
@@ -7742,7 +7743,7 @@ func (s *Server) admissionCeilingRouteVerdict(provider pool.Provider) admissionC
 			return admissionCeilingRouteVerdict{excluded: true, reason: "autotune_model_cap_exceeded", claimedMinRAMGB: member.MinRAMGB}
 		}
 		// VerifiedNVIDIALoopback non-primary warm models must each carry a
-		// verified GGUF artifact identity (macprovider.gguf-file.v1 + hash).
+		// verified artifact identity matching the session runtime source.
 		// Missing/unverified warm-model identities fail closed here identically
 		// to warmModelsForPool setting CatalogMinRAMKnown=false.
 		for _, wm := range provider.WarmModels {
@@ -7750,6 +7751,7 @@ func (s *Server) admissionCeilingRouteVerdict(provider pool.Provider) admissionC
 				continue
 			}
 			wmMember, ok := s.resolveVerifiedNVIDIALoopbackArtifact(
+				provider.RuntimeSource,
 				wm.ModelID,
 				wm.ModelHashAlgorithm,
 				wm.ModelHash,

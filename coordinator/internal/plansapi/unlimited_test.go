@@ -2,10 +2,12 @@ package plansapi
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -158,5 +160,114 @@ func TestPlansCatalogDegradesWhenUnlimitedCountFails(t *testing.T) {
 	}
 	if !body.Unlimited.SoldOut || body.Unlimited.Tier != billing.UnlimitedTier || body.Unlimited.PriceCredits != billing.UnlimitedPriceCredits {
 		t.Fatalf("unlimited entry = %+v, want static entry reported sold out", body.Unlimited)
+	}
+}
+
+func TestAdminUnlimitedRevoke(t *testing.T) {
+	store := openTestBillingStore(t)
+	cfg := config.DefaultUnlimitedPlanConfig()
+	cfg.SalesEnabled = true
+	cfg.MaxActiveSubscribers = 1
+	store.SetUnlimitedPlanConfig(cfg)
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	seedDeposit(t, store, "acct_adm", "n1", billing.UnlimitedPriceCredits, now)
+	seedDeposit(t, store, "acct_adm2", "n2", billing.UnlimitedPriceCredits, now)
+	if _, err := store.SubscribeUnlimited(context.Background(), "acct_adm", "", now); err != nil {
+		t.Fatal(err)
+	}
+	at := now.Add(time.Hour)
+	h := NewAdminHandler(AdminDeps{OperatorKey: "op-secret", Store: store, Logger: zerolog.Nop(), Now: func() time.Time { return at }})
+	do := func(method, path, bearer, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, bytes.NewReader([]byte(body)))
+		if bearer != "" {
+			req.Header.Set("Authorization", "Bearer "+bearer)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+	body := `{"account_id":"acct_adm","reason":"operator_refund","restore_credits":false,"idempotency_key":"adm-1"}`
+
+	if rec := do(http.MethodPost, AdminUnlimitedRevokePath, "", body); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("missing key: %d", rec.Code)
+	}
+	if rec := do(http.MethodPost, AdminUnlimitedRevokePath, "wrong", body); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("wrong key: %d", rec.Code)
+	}
+	noKey := NewAdminHandler(AdminDeps{Store: store, Logger: zerolog.Nop()})
+	req := httptest.NewRequest(http.MethodPost, AdminUnlimitedRevokePath, bytes.NewReader([]byte(body)))
+	req.Header.Set("Authorization", "Bearer ")
+	rec := httptest.NewRecorder()
+	noKey.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("empty configured key must deny: %d", rec.Code)
+	}
+	if rec := do(http.MethodGet, AdminUnlimitedRevokePath, "op-secret", ""); rec.Code != http.StatusMethodNotAllowed || rec.Header().Get("Allow") != http.MethodPost {
+		t.Fatalf("GET: %d allow=%q", rec.Code, rec.Header().Get("Allow"))
+	}
+	for name, bad := range map[string]string{
+		"unknown field":  `{"account_id":"acct_adm","reason":"operator_refund","extra":1}`,
+		"trailing json":  body + `{}`,
+		"bad account":    `{"account_id":"bad acct","reason":"operator_refund"}`,
+		"stripe reason":  `{"account_id":"acct_adm","reason":"stripe_dispute"}`,
+		"missing reason": `{"account_id":"acct_adm"}`,
+	} {
+		if rec := do(http.MethodPost, AdminUnlimitedRevokePath, "op-secret", bad); rec.Code != http.StatusBadRequest {
+			t.Fatalf("%s: expected 400, got %d %s", name, rec.Code, rec.Body.String())
+		}
+	}
+	if rec := do(http.MethodPost, AdminUnlimitedRevokePath, "op-secret", `{"account_id":"acct_adm","reason":"`+strings.Repeat("x", 20<<10)+`"}`); rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized body: %d", rec.Code)
+	}
+
+	if rec := do(http.MethodPost, AdminUnlimitedRevokePath, "op-secret", body); rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "revocation_disabled") {
+		t.Fatalf("revocation disabled by default: %d %s", rec.Code, rec.Body.String())
+	}
+	cfg.RevocationEnabled = true
+	store.SetUnlimitedPlanConfig(cfg)
+
+	rec = do(http.MethodPost, AdminUnlimitedRevokePath, "op-secret", body)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("revoke: %d %s", rec.Code, rec.Body.String())
+	}
+	var resp billing.RevokeUnlimitedResult
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.AccountID != "acct_adm" || resp.RevokedCount != 1 || resp.RestoredCredits != 0 || resp.Unlimited.Active {
+		t.Fatalf("revoke response: %+v", resp)
+	}
+	// Retry with the same key returns the same result.
+	rec = do(http.MethodPost, AdminUnlimitedRevokePath, "op-secret", body)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("idempotent retry: %d %s", rec.Code, rec.Body.String())
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil || resp.RevokedCount != 1 {
+		t.Fatalf("retry response: %+v %v", resp, err)
+	}
+	if rec := do(http.MethodPost, AdminUnlimitedRevokePath, "op-secret",
+		`{"account_id":"acct_adm","reason":"operator_refund","restore_credits":true,"idempotency_key":"adm-1"}`); rec.Code != http.StatusConflict {
+		t.Fatalf("key reuse with restore: expected 409, got %d", rec.Code)
+	}
+	if rec := do(http.MethodPost, AdminUnlimitedRevokePath, "op-secret",
+		`{"account_id":"acct_adm","reason":"operator_refund","idempotency_key":"adm-2"}`); rec.Code != http.StatusNotFound {
+		t.Fatalf("nothing to revoke: expected 404, got %d", rec.Code)
+	}
+	// The seat is free again.
+	if _, err := store.SubscribeUnlimited(context.Background(), "acct_adm2", "", at); err != nil {
+		t.Fatalf("freed seat: %v", err)
+	}
+	// Restore converts the fee to PAYG balance.
+	rec = do(http.MethodPost, AdminUnlimitedRevokePath, "op-secret",
+		`{"account_id":"acct_adm2","reason":"operator_convert_payg","restore_credits":true,"idempotency_key":"adm-3"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("restore revoke: %d %s", rec.Code, rec.Body.String())
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil || resp.RestoredCredits != billing.UnlimitedPriceCredits {
+		t.Fatalf("restore response: %+v %v", resp, err)
+	}
+	bal, err := store.PrepaidBalanceFor(context.Background(), "acct_adm2")
+	if err != nil || bal.USDCAvailable() != billing.UnlimitedPriceCredits {
+		t.Fatalf("restored PAYG balance: %+v %v", bal, err)
 	}
 }

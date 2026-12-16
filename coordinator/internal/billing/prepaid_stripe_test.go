@@ -610,3 +610,502 @@ func TestDirectAndTronDepositsPreserveCryptoHeadroom(t *testing.T) {
 		}
 	}
 }
+
+func subscribeUnlimitedByCardForTest(t *testing.T, store *Store, account, pi string, amount int64, now time.Time) {
+	t.Helper()
+	ctx := context.Background()
+	if _, err := store.BindStripeCustomer(ctx, account, "cus_"+account, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CreditStripeDeposit(ctx, StripeDepositInput{
+		EventID: "evt_" + pi, EventType: "checkout.session.completed", PaymentIntentID: pi,
+		AccountID: account, StripeCustomerID: "cus_" + account, CheckoutSessionID: "cs_" + pi, AmountCredits: amount,
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+	if st, err := store.SubscribeUnlimited(ctx, account, "", now); err != nil || !st.Active {
+		t.Fatalf("subscribe: %+v %v", st, err)
+	}
+}
+
+func unlimitedRevocationsForTest(t *testing.T, store *Store, account string) (n int, reason, actor string, restored int64) {
+	t.Helper()
+	if err := store.db.QueryRowContext(context.Background(), `
+SELECT COUNT(*), COALESCE(MAX(reason), ''), COALESCE(MAX(actor), ''), COALESCE(SUM(restore_credits), 0)
+  FROM plan_fee_revocations WHERE account_id = ?`, account).Scan(&n, &reason, &actor, &restored); err != nil {
+		t.Fatal(err)
+	}
+	return
+}
+
+func TestStripeLostDisputeAutoRevokesUnlimitedPlan(t *testing.T) {
+	store := newTestStripeBillingStore(t)
+	enableUnlimitedSalesForTest(t, store)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	subscribeUnlimitedByCardForTest(t, store, "acct_dsp", "pi_dsp", UnlimitedPriceCredits, now)
+	if _, err := store.ApplyStripeDisputeCreated(ctx, "evt_dsp", "dp_dsp", "pi_dsp", UnlimitedPriceCredits, now.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	// While open, the freeze blocks admission and the plan is not revoked.
+	if n, _, _, _ := unlimitedRevocationsForTest(t, store, "acct_dsp"); n != 0 {
+		t.Fatalf("an open dispute must not revoke: %d", n)
+	}
+	if _, err := admitUnlimitedTest(t, store, "acct_dsp", "req_frozen", unlimitedTestModel, now.Add(2*time.Minute)); !errors.Is(err, ErrRoutedInsufficientPrepaid) {
+		t.Fatalf("open dispute must block admission, got %v", err)
+	}
+	if _, err := store.ApplyStripeDisputeClosed(ctx, "evt_dsp_lost", "dp_dsp", "lost", now.Add(3*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.GetUnlimitedStatus(ctx, "acct_dsp", now.Add(4*time.Minute))
+	if err != nil || st.Active {
+		t.Fatalf("lost dispute must revoke the plan: %+v %v", st, err)
+	}
+	n, reason, actor, restored := unlimitedRevocationsForTest(t, store, "acct_dsp")
+	if n != 1 || reason != UnlimitedRevokeReasonStripeDispute || actor != UnlimitedRevokeActorStripeWebhook || restored != UnlimitedPriceCredits {
+		t.Fatalf("revocation row: n=%d reason=%q actor=%q restored=%d", n, reason, actor, restored)
+	}
+	// The shortfall is clawed back from the restored fee: nothing owed, no
+	// spendable credit left over.
+	bal, err := store.PrepaidBalanceFor(ctx, "acct_dsp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bal.PaidCredits != 0 || bal.SpentCredits != 0 || bal.StripeClawbackOwed != 0 || bal.RawUSDCAvailable() != 0 {
+		t.Fatalf("balance after lost dispute: %+v", bal)
+	}
+	var clawed, short int64
+	if err := store.db.QueryRowContext(ctx, `SELECT clawed_back_credits, shortfall_credits FROM prepaid_stripe_disputes WHERE dispute_id = 'dp_dsp'`).Scan(&clawed, &short); err != nil || clawed != UnlimitedPriceCredits || short != 0 {
+		t.Fatalf("dispute row clawed=%d shortfall=%d err=%v", clawed, short, err)
+	}
+	var floor int64
+	if err := store.db.QueryRowContext(ctx, `SELECT contract FROM billing_compat_floor WHERE id = 1`).Scan(&floor); err != nil || floor != billingCompatContractUnlimitedRevocation {
+		t.Fatalf("compat floor=%d err=%v", floor, err)
+	}
+	// A replayed close changes nothing.
+	if _, err := store.ApplyStripeDisputeClosed(ctx, "evt_dsp_lost", "dp_dsp", "lost", now.Add(5*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if n2, _, _, r2 := unlimitedRevocationsForTest(t, store, "acct_dsp"); n2 != 1 || r2 != UnlimitedPriceCredits {
+		t.Fatalf("replay must not add revocations: n=%d restored=%d", n2, r2)
+	}
+}
+
+func TestStripeWonDisputeKeepsUnlimitedPlan(t *testing.T) {
+	store := newTestStripeBillingStore(t)
+	enableUnlimitedSalesForTest(t, store)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	subscribeUnlimitedByCardForTest(t, store, "acct_won", "pi_won", UnlimitedPriceCredits, now)
+	if _, err := store.ApplyStripeDisputeCreated(ctx, "evt_won", "dp_won", "pi_won", UnlimitedPriceCredits, now.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ApplyStripeDisputeClosed(ctx, "evt_won_c", "dp_won", "won", now.Add(2*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if n, _, _, _ := unlimitedRevocationsForTest(t, store, "acct_won"); n != 0 {
+		t.Fatalf("won dispute must not revoke: %d", n)
+	}
+	st, err := store.GetUnlimitedStatus(ctx, "acct_won", now.Add(3*time.Minute))
+	if err != nil || !st.Active {
+		t.Fatalf("won dispute keeps the plan: %+v %v", st, err)
+	}
+	bal, err := store.PrepaidBalanceFor(ctx, "acct_won")
+	if err != nil || bal.StripeBlocked() || bal.USDCAvailable() != 0 {
+		t.Fatalf("won dispute: no debt, no extra credit: %+v %v", bal, err)
+	}
+}
+
+func TestStripeLostDisputeCoveredByUnspentBalanceKeepsUnlimitedPlan(t *testing.T) {
+	store := newTestStripeBillingStore(t)
+	enableUnlimitedSalesForTest(t, store)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	subscribeUnlimitedByCardForTest(t, store, "acct_dk", "pi_dk_fee", UnlimitedPriceCredits, now)
+	if _, err := store.CreditStripeDeposit(ctx, StripeDepositInput{
+		EventID: "evt_dk_top", EventType: "checkout.session.completed", PaymentIntentID: "pi_dk_top",
+		AccountID: "acct_dk", StripeCustomerID: "cus_acct_dk", CheckoutSessionID: "cs_dk_top", AmountCredits: 10_000_000,
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ApplyStripeDisputeCreated(ctx, "evt_dk", "dp_dk", "pi_dk_top", 10_000_000, now.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ApplyStripeDisputeClosed(ctx, "evt_dk_c", "dp_dk", "lost", now.Add(2*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if n, _, _, _ := unlimitedRevocationsForTest(t, store, "acct_dk"); n != 0 {
+		t.Fatalf("a dispute covered by unspent balance must not revoke: %d", n)
+	}
+	if st, err := store.GetUnlimitedStatus(ctx, "acct_dk", now.Add(time.Minute)); err != nil || !st.Active {
+		t.Fatalf("plan must stay: %+v %v", st, err)
+	}
+}
+
+func TestStripeRefundShortfallAutoRevokesUnlimitedPlan(t *testing.T) {
+	store := newTestStripeBillingStore(t)
+	enableUnlimitedSalesForTest(t, store)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	subscribeUnlimitedByCardForTest(t, store, "acct_rf", "pi_rf", UnlimitedPriceCredits, now)
+	if _, err := store.ApplyStripeRefund(ctx, "evt_rf", "pi_rf", UnlimitedPriceCredits, now.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.GetUnlimitedStatus(ctx, "acct_rf", now.Add(2*time.Minute))
+	if err != nil || st.Active {
+		t.Fatalf("refund of the fee payment must revoke the plan: %+v %v", st, err)
+	}
+	n, reason, actor, restored := unlimitedRevocationsForTest(t, store, "acct_rf")
+	if n != 1 || reason != UnlimitedRevokeReasonStripeRefund || actor != UnlimitedRevokeActorStripeWebhook || restored != UnlimitedPriceCredits {
+		t.Fatalf("revocation row: n=%d reason=%q actor=%q restored=%d", n, reason, actor, restored)
+	}
+	bal, err := store.PrepaidBalanceFor(ctx, "acct_rf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bal.PaidCredits != 0 || bal.SpentCredits != 0 || bal.StripeClawbackOwed != 0 || bal.StripeBlocked() {
+		t.Fatalf("balance after refund: %+v", bal)
+	}
+	if _, err := store.RevokeUnlimited(ctx, RevokeUnlimitedInput{AccountID: "acct_rf", Reason: UnlimitedRevokeReasonOperatorAbuse}, now.Add(3*time.Minute)); !errors.Is(err, ErrUnlimitedNotActive) {
+		t.Fatalf("already revoked: expected ErrUnlimitedNotActive, got %v", err)
+	}
+}
+
+func TestStripePartialThenFullRefundLeavesNoDebt(t *testing.T) {
+	store := newTestStripeBillingStore(t)
+	enableUnlimitedSalesForTest(t, store)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	subscribeUnlimitedByCardForTest(t, store, "acct_pr", "pi_pr", UnlimitedPriceCredits, now)
+	if _, err := store.ApplyStripeRefund(ctx, "evt_pr1", "pi_pr", 5_000_000, now.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	// In the first day the whole fee is unused: it is restored and the refund
+	// taken from it, leaving the rest as the customer's balance.
+	n, _, _, restored := unlimitedRevocationsForTest(t, store, "acct_pr")
+	if n != 1 || restored != UnlimitedPriceCredits {
+		t.Fatalf("first-day refund restores the whole unused fee: n=%d restored=%d", n, restored)
+	}
+	bal, err := store.PrepaidBalanceFor(ctx, "acct_pr")
+	if err != nil || bal.PaidCredits != 20_000_000 || bal.SpentCredits != 0 || bal.USDCAvailable() != 20_000_000 || bal.StripeClawbackOwed != 0 {
+		t.Fatalf("after partial refund: %+v %v", bal, err)
+	}
+	// The rest of the payment refunded later comes out of that balance.
+	if _, err := store.ApplyStripeRefund(ctx, "evt_pr2", "pi_pr", UnlimitedPriceCredits, now.Add(2*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	bal, err = store.PrepaidBalanceFor(ctx, "acct_pr")
+	if err != nil || bal.PaidCredits != 0 || bal.USDCAvailable() != 0 || bal.StripeClawbackOwed != 0 || bal.StripeBlocked() {
+		t.Fatalf("after full refund: no debt: %+v %v", bal, err)
+	}
+}
+
+func TestStripeRefundRestoresOnlyUnservedDays(t *testing.T) {
+	store := newTestStripeBillingStore(t)
+	enableUnlimitedSalesForTest(t, store)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	subscribeUnlimitedByCardForTest(t, store, "acct_half", "pi_half", UnlimitedPriceCredits, now)
+	at := now.Add(15*24*time.Hour + time.Hour)
+	if _, err := store.ApplyStripeRefund(ctx, "evt_half", "pi_half", UnlimitedPriceCredits, at); err != nil {
+		t.Fatal(err)
+	}
+	// 15 of 30 days were served: half the fee is restored and refunded, the
+	// served half stays paid for and the rest of the refund is owed.
+	_, _, _, restored := unlimitedRevocationsForTest(t, store, "acct_half")
+	if restored != UnlimitedPriceCredits/2 {
+		t.Fatalf("restored=%d want %d", restored, UnlimitedPriceCredits/2)
+	}
+	bal, err := store.PrepaidBalanceFor(ctx, "acct_half")
+	if err != nil || bal.StripeClawbackOwed != UnlimitedPriceCredits/2 || bal.SpentCredits != UnlimitedPriceCredits/2 || bal.SpentCredits+bal.HeldCredits > bal.PaidCredits {
+		t.Fatalf("after mid-period refund: %+v %v", bal, err)
+	}
+}
+
+func TestStripeSmallRefundRestoresUnstartedRenewal(t *testing.T) {
+	store := newTestStripeBillingStore(t)
+	enableUnlimitedSalesForTest(t, store)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	subscribeUnlimitedByCardForTest(t, store, "acct_rn", "pi_rn1", UnlimitedPriceCredits, now)
+	renewAt := now.Add(PlanDuration - 24*time.Hour + time.Hour)
+	if _, err := store.CreditStripeDeposit(ctx, StripeDepositInput{
+		EventID: "evt_pi_rn2", EventType: "checkout.session.completed", PaymentIntentID: "pi_rn2",
+		AccountID: "acct_rn", StripeCustomerID: "cus_acct_rn", CheckoutSessionID: "cs_rn2", AmountCredits: UnlimitedPriceCredits,
+	}, renewAt); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.SubscribeUnlimited(ctx, "acct_rn", "", renewAt); err != nil {
+		t.Fatalf("renew: %v", err)
+	}
+	if _, err := store.ApplyStripeRefund(ctx, "evt_rn", "pi_rn1", 1_000_000, renewAt.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	// 29 of 30 days of the current period were served; the renewal has not
+	// started, so it comes back in full.
+	n, _, _, restored := unlimitedRevocationsForTest(t, store, "acct_rn")
+	want := UnlimitedPriceCredits + UnlimitedPriceCredits/30
+	if n != 2 || restored != want {
+		t.Fatalf("n=%d restored=%d want %d", n, restored, want)
+	}
+	bal, err := store.PrepaidBalanceFor(ctx, "acct_rn")
+	if err != nil || bal.USDCAvailable() != want-1_000_000 || bal.StripeClawbackOwed != 0 {
+		t.Fatalf("after small refund: %+v %v", bal, err)
+	}
+}
+
+func TestStripeLostDisputeAfterDebtRepaidKeepsUnlimitedPlan(t *testing.T) {
+	store := newTestStripeBillingStore(t)
+	enableUnlimitedSalesForTest(t, store)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	subscribeUnlimitedByCardForTest(t, store, "acct_rp", "pi_rp", UnlimitedPriceCredits, now)
+	if _, err := store.ApplyStripeDisputeCreated(ctx, "evt_rp", "dp_rp", "pi_rp", UnlimitedPriceCredits, now.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	// A checkout started before the dispute completes and pays the debt off.
+	if _, err := store.CreditStripeDeposit(ctx, StripeDepositInput{
+		EventID: "evt_rp_top", EventType: "checkout.session.completed", PaymentIntentID: "pi_rp_top",
+		AccountID: "acct_rp", StripeCustomerID: "cus_acct_rp", CheckoutSessionID: "cs_rp_top", AmountCredits: UnlimitedPriceCredits,
+	}, now.Add(2*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ApplyStripeDisputeClosed(ctx, "evt_rp_c", "dp_rp", "lost", now.Add(3*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if n, _, _, _ := unlimitedRevocationsForTest(t, store, "acct_rp"); n != 0 {
+		t.Fatalf("a repaid shortfall must not be collected again: %d revocations", n)
+	}
+	bal, err := store.PrepaidBalanceFor(ctx, "acct_rp")
+	if err != nil || bal.StripeClawbackOwed != 0 || bal.SpentCredits+bal.HeldCredits > bal.PaidCredits {
+		t.Fatalf("after lost dispute: %+v %v", bal, err)
+	}
+	if st, err := store.GetUnlimitedStatus(ctx, "acct_rp", now.Add(4*time.Minute)); err != nil || !st.Active {
+		t.Fatalf("plan stays: %+v %v", st, err)
+	}
+}
+
+func TestStripeLostDisputeCollectsFromBalanceAtClose(t *testing.T) {
+	store := newTestStripeBillingStore(t)
+	enableUnlimitedSalesForTest(t, store)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	subscribeUnlimitedByCardForTest(t, store, "acct_bc", "pi_bc", UnlimitedPriceCredits, now)
+	if _, err := store.ApplyStripeDisputeCreated(ctx, "evt_bc", "dp_bc", "pi_bc", UnlimitedPriceCredits, now.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	// A crypto deposit during the freeze does not pay the card debt down, but
+	// it is unspent balance when the dispute closes.
+	seedAdditionalPrepaidDeposit(t, store, "acct_bc", "bc-n1", UnlimitedPriceCredits, now.Add(2*time.Minute))
+	if _, err := store.ApplyStripeDisputeClosed(ctx, "evt_bc_c", "dp_bc", "lost", now.Add(3*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if n, _, _, _ := unlimitedRevocationsForTest(t, store, "acct_bc"); n != 0 {
+		t.Fatalf("a shortfall covered by balance at close must not revoke: %d", n)
+	}
+	bal, err := store.PrepaidBalanceFor(ctx, "acct_bc")
+	if err != nil || bal.StripeClawbackOwed != 0 || bal.USDCAvailable() != 0 || bal.SpentCredits+bal.HeldCredits > bal.PaidCredits {
+		t.Fatalf("after lost dispute: %+v %v", bal, err)
+	}
+	if st, err := store.GetUnlimitedStatus(ctx, "acct_bc", now.Add(4*time.Minute)); err != nil || !st.Active {
+		t.Fatalf("plan stays: %+v %v", st, err)
+	}
+}
+
+func TestStripeRefundWithRevocationDisabledKeepsLegacyClawback(t *testing.T) {
+	store := newTestStripeBillingStore(t)
+	cfg := enableUnlimitedSalesForTest(t, store)
+	cfg.RevocationEnabled = false
+	store.SetUnlimitedPlanConfig(cfg)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	subscribeUnlimitedByCardForTest(t, store, "acct_off", "pi_off", UnlimitedPriceCredits, now)
+	if _, err := store.ApplyStripeRefund(ctx, "evt_off", "pi_off", UnlimitedPriceCredits, now.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if n, _, _, _ := unlimitedRevocationsForTest(t, store, "acct_off"); n != 0 {
+		t.Fatalf("disabled revocation must write nothing: %d", n)
+	}
+	if bal, err := store.PrepaidBalanceFor(ctx, "acct_off"); err != nil || bal.StripeClawbackOwed != UnlimitedPriceCredits {
+		t.Fatalf("legacy clawback expected: %+v %v", bal, err)
+	}
+	// With the flag off nothing raises the compat floor to 11, so older
+	// colours keep starting.
+	var floor int64
+	if err := store.db.QueryRowContext(ctx, `SELECT COALESCE((SELECT contract FROM billing_compat_floor WHERE id = 1), 0)`).Scan(&floor); err != nil || floor >= billingCompatContractUnlimitedRevocation {
+		t.Fatalf("flag off must leave the compat floor below 11: %d %v", floor, err)
+	}
+}
+
+func TestStripeRefundOfUnusedTopUpKeepsUnlimitedPlan(t *testing.T) {
+	store := newTestStripeBillingStore(t)
+	enableUnlimitedSalesForTest(t, store)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	subscribeUnlimitedByCardForTest(t, store, "acct_keep", "pi_fee", UnlimitedPriceCredits, now)
+	// A separate top-up, left unspent, is refunded in full.
+	if _, err := store.CreditStripeDeposit(ctx, StripeDepositInput{
+		EventID: "evt_top", EventType: "checkout.session.completed", PaymentIntentID: "pi_top",
+		AccountID: "acct_keep", StripeCustomerID: "cus_acct_keep", CheckoutSessionID: "cs_top", AmountCredits: 10_000_000,
+	}, now.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ApplyStripeRefund(ctx, "evt_top_rf", "pi_top", 10_000_000, now.Add(2*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.GetUnlimitedStatus(ctx, "acct_keep", now.Add(3*time.Minute))
+	if err != nil || !st.Active {
+		t.Fatalf("refund covered by unspent balance must keep the plan: %+v %v", st, err)
+	}
+	if n, _, _, _ := unlimitedRevocationsForTest(t, store, "acct_keep"); n != 0 {
+		t.Fatalf("no revocation expected, got %d", n)
+	}
+	bal, err := store.PrepaidBalanceFor(ctx, "acct_keep")
+	if err != nil || bal.StripeClawbackOwed != 0 || bal.USDCAvailable() != 0 {
+		t.Fatalf("balance after unused top-up refund: %+v %v", bal, err)
+	}
+}
+
+func TestUnlimitedRestoreRefusedWhileStripeBlocked(t *testing.T) {
+	store := newTestStripeBillingStore(t)
+	enableUnlimitedSalesForTest(t, store)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	// The fee is paid by card; the account then owes a clawback (as after a
+	// refund shortfall) while the plan stays active.
+	subscribeUnlimitedByCardForTest(t, store, "acct_blk", "pi_blk_fee", UnlimitedPriceCredits, now)
+	if err := store.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		_, err := conn.ExecContext(ctx, `UPDATE prepaid_stripe_customers SET clawback_owed_credits = 1 WHERE account_id = 'acct_blk'`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.RevokeUnlimited(ctx, RevokeUnlimitedInput{
+		AccountID: "acct_blk", Reason: UnlimitedRevokeReasonOperatorConvertPAYG, RestoreCredits: true,
+	}, now.Add(time.Minute)); !errors.Is(err, ErrUnlimitedRestoreBlocked) {
+		t.Fatalf("clawback owed: expected ErrUnlimitedRestoreBlocked, got %v", err)
+	}
+	if st, err := store.GetUnlimitedStatus(ctx, "acct_blk", now.Add(time.Minute)); err != nil || !st.Active {
+		t.Fatalf("refused restore must leave the plan active: %+v %v", st, err)
+	}
+	// A card account cannot be revoked with nothing restored except for abuse.
+	for _, reason := range []string{UnlimitedRevokeReasonOperatorRefund, UnlimitedRevokeReasonOperatorOther} {
+		if _, err := store.RevokeUnlimited(ctx, RevokeUnlimitedInput{
+			AccountID: "acct_blk", Reason: reason,
+		}, now.Add(time.Minute)); !errors.Is(err, ErrUnlimitedUseStripeRefund) {
+			t.Fatalf("%s without restore on a card account: expected ErrUnlimitedUseStripeRefund, got %v", reason, err)
+		}
+	}
+	if _, err := store.RevokeUnlimited(ctx, RevokeUnlimitedInput{
+		AccountID: "acct_blk", Reason: UnlimitedRevokeReasonOperatorConvertPAYG,
+	}, now.Add(time.Minute)); !errors.Is(err, ErrPlanInvalidInput) {
+		t.Fatalf("convert_payg without restore: expected ErrPlanInvalidInput, got %v", err)
+	}
+	// With no plan, nothing to revoke wins over the card guard.
+	if _, err := store.RevokeUnlimited(ctx, RevokeUnlimitedInput{
+		AccountID: "acct_nobody", Reason: UnlimitedRevokeReasonOperatorRefund,
+	}, now.Add(time.Minute)); !errors.Is(err, ErrUnlimitedNotActive) {
+		t.Fatalf("no plan: expected ErrUnlimitedNotActive, got %v", err)
+	}
+	// Without restore the operator can still end the plan for abuse.
+	res, err := store.RevokeUnlimited(ctx, RevokeUnlimitedInput{
+		AccountID: "acct_blk", Reason: UnlimitedRevokeReasonOperatorAbuse,
+	}, now.Add(time.Minute))
+	if err != nil || res.RevokedCount != 1 || res.RestoredCredits != 0 {
+		t.Fatalf("revoke without restore: %+v %v", res, err)
+	}
+}
+
+func TestStripeWarningClosedInquiryCollectsNothing(t *testing.T) {
+	store := newTestStripeBillingStore(t)
+	enableUnlimitedSalesForTest(t, store)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	subscribeUnlimitedByCardForTest(t, store, "acct_wc", "pi_wc", UnlimitedPriceCredits, now)
+	if _, err := store.ApplyStripeDisputeCreated(ctx, "evt_wc", "dp_wc", "pi_wc", UnlimitedPriceCredits, now.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ApplyStripeDisputeClosed(ctx, "evt_wc_c", "dp_wc", "warning_closed", now.Add(2*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if n, _, _, _ := unlimitedRevocationsForTest(t, store, "acct_wc"); n != 0 {
+		t.Fatalf("warning_closed must not revoke: %d", n)
+	}
+	bal, err := store.PrepaidBalanceFor(ctx, "acct_wc")
+	if err != nil || bal.PaidCredits != UnlimitedPriceCredits {
+		t.Fatalf("warning_closed must not collect: %+v %v", bal, err)
+	}
+}
+
+func TestStripeLostDisputeLeavesOtherOpenDisputeDebt(t *testing.T) {
+	store := newTestStripeBillingStore(t)
+	enableUnlimitedSalesForTest(t, store)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	half := UnlimitedPriceCredits / 2
+	subscribeUnlimitedByCardForTest(t, store, "acct_2d", "pi_2d", UnlimitedPriceCredits, now)
+	if _, err := store.ApplyStripeDisputeCreated(ctx, "evt_2a", "dp_2a", "pi_2d", half, now.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ApplyStripeDisputeCreated(ctx, "evt_2b", "dp_2b", "pi_2d", half, now.Add(2*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	// A checkout started before the disputes pays the pooled debt down to half.
+	if _, err := store.CreditStripeDeposit(ctx, StripeDepositInput{
+		EventID: "evt_2d_top", EventType: "checkout.session.completed", PaymentIntentID: "pi_2d_top",
+		AccountID: "acct_2d", StripeCustomerID: "cus_acct_2d", CheckoutSessionID: "cs_2d_top", AmountCredits: half,
+	}, now.Add(3*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ApplyStripeDisputeClosed(ctx, "evt_2a_c", "dp_2a", "lost", now.Add(4*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	// What remains owed is B's; A's share was paid by the deposit.
+	if n, _, _, _ := unlimitedRevocationsForTest(t, store, "acct_2d"); n != 0 {
+		t.Fatalf("A's paid-down share must not be collected again: %d", n)
+	}
+	if _, err := store.ApplyStripeDisputeClosed(ctx, "evt_2b_c", "dp_2b", "won", now.Add(5*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	bal, err := store.PrepaidBalanceFor(ctx, "acct_2d")
+	if err != nil || bal.StripeClawbackOwed != 0 || bal.SpentCredits+bal.HeldCredits > bal.PaidCredits {
+		t.Fatalf("after both close: %+v %v", bal, err)
+	}
+}
+
+func TestStripeLostDisputePartialCollectionThenDeposit(t *testing.T) {
+	store := newTestStripeBillingStore(t)
+	enableUnlimitedSalesForTest(t, store)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	subscribeUnlimitedByCardForTest(t, store, "acct_pc", "pi_pc", UnlimitedPriceCredits, now)
+	at := now.Add(20*24*time.Hour + time.Hour)
+	if _, err := store.ApplyStripeDisputeCreated(ctx, "evt_pc", "dp_pc", "pi_pc", UnlimitedPriceCredits, at); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ApplyStripeDisputeClosed(ctx, "evt_pc_c", "dp_pc", "lost", at.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	// 20 of 30 days served: a third of the fee is collected, the rest owed.
+	collected := UnlimitedPriceCredits * 10 / 30
+	owed := UnlimitedPriceCredits - collected
+	bal, err := store.PrepaidBalanceFor(ctx, "acct_pc")
+	if err != nil || bal.PaidCredits != UnlimitedPriceCredits-collected || bal.StripeClawbackOwed != owed || bal.SpentCredits+bal.HeldCredits > bal.PaidCredits {
+		t.Fatalf("after partial collection: %+v %v", bal, err)
+	}
+	var clawed, shortfall int64
+	if err := store.db.QueryRowContext(ctx, `SELECT clawed_back_credits, shortfall_credits FROM prepaid_stripe_disputes WHERE dispute_id = 'dp_pc'`).Scan(&clawed, &shortfall); err != nil || clawed != collected || shortfall != owed {
+		t.Fatalf("dispute row: clawed=%d shortfall=%d %v", clawed, shortfall, err)
+	}
+	// A card deposit pays the rest of the debt; nothing is deducted twice.
+	if _, err := store.CreditStripeDeposit(ctx, StripeDepositInput{
+		EventID: "evt_pc_top", EventType: "checkout.session.completed", PaymentIntentID: "pi_pc_top",
+		AccountID: "acct_pc", StripeCustomerID: "cus_acct_pc", CheckoutSessionID: "cs_pc_top", AmountCredits: UnlimitedPriceCredits,
+	}, at.Add(2*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	bal, err = store.PrepaidBalanceFor(ctx, "acct_pc")
+	if err != nil || bal.StripeClawbackOwed != 0 || bal.RawUSDCAvailable() != UnlimitedPriceCredits-owed || bal.SpentCredits+bal.HeldCredits > bal.PaidCredits {
+		t.Fatalf("after deposit: %+v %v", bal, err)
+	}
+}

@@ -270,9 +270,9 @@ services:
       driver: none
 
   gateway:
-    # image-source-commit: f718ad6cc16570ded8bbf68db84f5dacd2438a9e
-    # image-inputs-id: 3a2b9408b0416a518bd6db37c755aed793234f84abe0adc4ebcf8b8458fec009
-    image: &gateway_image ghcr.io/malibuai/malibu-core-gateway@sha256:10f34b1fd179aa71a1ba44f913248eec13d0ad0c7cf382af22026d460368b0c5
+    # image-source-commit: 850bd8bc4320b006b949d1a7586bc190fc4a8298
+    # image-inputs-id: 3b1e962324604e509968ee4c94baf50eab31a7a3a2848f3e20bcf0f193476c57
+    image: &gateway_image ghcr.io/malibuai/malibu-core-gateway@sha256:c766682705597b2af843755f4164cf5d298d99249f3d04e5bc34aa057d5af275
     command: ["-config", "/etc/malibu/gateway.yaml"]
     depends_on:
       config-init:
@@ -365,8 +365,8 @@ services:
       driver: none
 
   tee-router:
-    # image-source-commit: f718ad6cc16570ded8bbf68db84f5dacd2438a9e
-    # image-inputs-id: 3a2b9408b0416a518bd6db37c755aed793234f84abe0adc4ebcf8b8458fec009
+    # image-source-commit: 850bd8bc4320b006b949d1a7586bc190fc4a8298
+    # image-inputs-id: 3b1e962324604e509968ee4c94baf50eab31a7a3a2848f3e20bcf0f193476c57
     image: ghcr.io/malibuai/malibu-core-tee-router@sha256:ad3750c4414f64ea0b2179413e7a2b7f9cdd06c9f37704a42f6e0edae33f35b3
     depends_on:
       netns:

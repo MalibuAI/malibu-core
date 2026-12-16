@@ -120,7 +120,7 @@ func IsNativeRuntimeSource(value string) bool {
 
 func IsLoopbackRuntimeSource(value string) bool {
 	switch value {
-	case "ollama_loopback", "lmstudio_loopback", "llamacpp_loopback", "openai_compatible_loopback", "mlxlm_loopback", "omlx_loopback", "tensorfold_loopback", "vllm_loopback":
+	case "ollama_loopback", "lmstudio_loopback", "llamacpp_loopback", "openai_compatible_loopback", "mlxlm_loopback", "omlx_loopback", "tensorfold_loopback", "vllm_loopback", "sglang_loopback":
 		return true
 	default:
 		return false
@@ -394,9 +394,19 @@ func (s *Store) writeHotPath(ctx context.Context, reqLogStore *requestlog.Store,
 	return err
 }
 
+// IsVerifiedNVIDIALoopbackRuntimeSource delegates to modelidentity (ADR-002).
+func IsVerifiedNVIDIALoopbackRuntimeSource(runtimeSource string) bool {
+	return modelidentity.IsVerifiedNVIDIALoopbackRuntimeSource(runtimeSource)
+}
+
+// VerifiedNVIDIALoopbackRuntimeAllowsAlgorithm delegates to modelidentity (ADR-002).
+func VerifiedNVIDIALoopbackRuntimeAllowsAlgorithm(runtimeSource, algorithm string) bool {
+	return modelidentity.VerifiedNVIDIALoopbackRuntimeAllowsAlgorithm(runtimeSource, algorithm)
+}
+
 func verifiedNVIDIALoopbackUsageVerified(ctx context.Context, conn *sql.Conn, in HotPathInput) bool {
 	if !in.VerifiedNVIDIALoopback ||
-		in.ProviderRuntimeSource != "llamacpp_loopback" ||
+		!IsVerifiedNVIDIALoopbackRuntimeSource(in.ProviderRuntimeSource) ||
 		in.SettlementPolicyMode != RouteSnapshotModeEnforce ||
 		in.PromptTokens == nil ||
 		in.CompletionTokens == nil {
@@ -432,9 +442,9 @@ func verifiedNVIDIALoopbackUsageVerified(ctx context.Context, conn *sql.Conn, in
 	return route.RouteSnapshotMode == RouteSnapshotModeEnforce &&
 		route.PoolID == "" &&
 		route.RuntimeSource == "" &&
-		route.ExpectedCatalogModelHashAlgorithm == modelidentity.GGUFFileV1 &&
+		VerifiedNVIDIALoopbackRuntimeAllowsAlgorithm(in.ProviderRuntimeSource, route.ExpectedCatalogModelHashAlgorithm) &&
 		route.ArtifactID != "" &&
-		route.ArtifactHashAlgorithm == modelidentity.GGUFFileV1 &&
+		route.ArtifactHashAlgorithm == route.ExpectedCatalogModelHashAlgorithm &&
 		route.ArtifactFeedSHA256 != "" &&
 		route.ArtifactFeedSignerKeyID != "" &&
 		route.ArtifactCandidateCatalogSHA256 != ""

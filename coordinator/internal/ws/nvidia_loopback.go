@@ -29,17 +29,23 @@ func WithVerifiedHardwareProfileChecker(checker VerifiedHardwareProfileChecker) 
 }
 
 // resolveVerifiedNVIDIALoopbackArtifact resolves a verified, recommendable
-// llamacpp_loopback GGUF artifact strictly from the release-bound artifact
-// identity index without gating on any Apple MLX candidate row hash or RAM
-// requirement. Fails closed if the artifact is missing, revoked, stale,
-// non-recommendable, disallowed for llamacpp_loopback, or has MinRAMGB <= 0.
-func (s *Server) resolveVerifiedNVIDIALoopbackArtifact(modelID, reportedAlg, reportedHash, catalogAdmissionMode, candidateCatalogSHA256 string) (artifactidentity.Member, bool) {
+// NVIDIA loopback artifact (GGUF / split-GGUF for llamacpp_loopback;
+// SafetensorsManifestV1 for vllm_loopback / sglang_loopback) strictly from the
+// release-bound artifact identity index without gating on any Apple MLX
+// candidate row hash or RAM requirement. Fails closed if the artifact is
+// missing, revoked, stale, non-recommendable, disallowed for runtimeSource, or
+// has MinRAMGB <= 0.
+func (s *Server) resolveVerifiedNVIDIALoopbackArtifact(runtimeSource, modelID, reportedAlg, reportedHash, catalogAdmissionMode, candidateCatalogSHA256 string) (artifactidentity.Member, bool) {
 	if s == nil {
 		return artifactidentity.Member{}, false
 	}
+	rt := strings.TrimSpace(runtimeSource)
+	if rt == "" {
+		rt = verifiedNVIDIALoopbackRuntimeSource
+	}
 	alg := strings.TrimSpace(reportedAlg)
 	hash := strings.ToLower(strings.TrimSpace(reportedHash))
-	if alg != modelidentity.GGUFFileV1 || !modelidentity.ValidSHA256(hash) {
+	if !pool.VerifiedNVIDIALoopbackRuntimeAllowsAlgorithm(rt, alg) || !modelidentity.ValidSHA256(hash) {
 		return artifactidentity.Member{}, false
 	}
 	verdict := s.verifyModelIdentity(pool.ModelIdentityRequest{
@@ -53,34 +59,36 @@ func (s *Server) resolveVerifiedNVIDIALoopbackArtifact(modelID, reportedAlg, rep
 		return artifactidentity.Member{}, false
 	}
 	member := verdict.Artifact.Member
-	if member.HashAlgorithm != modelidentity.GGUFFileV1 ||
+	if member.HashAlgorithm != alg ||
 		!strings.EqualFold(strings.TrimSpace(member.Hash), hash) ||
 		strings.TrimSpace(member.RuntimeStatus) != "recommendable" ||
 		member.MinRAMGB <= 0 ||
-		!member.AllowsRuntimeSource(verifiedNVIDIALoopbackRuntimeSource) {
+		!member.AllowsRuntimeSource(rt) {
 		return artifactidentity.Member{}, false
 	}
 	return member, true
 }
 
-// checkVerifiedNVIDIALoopbackAdmission evaluates whether a llamacpp_loopback
-// session qualifies to bypass SPEC-032 FR-HG8 sandboxing. Every condition is
-// coordinator-verified and fail-closed:
-//   - runtime_source == "llamacpp_loopback"
+// checkVerifiedNVIDIALoopbackAdmission evaluates whether an NVIDIA loopback
+// session (llamacpp_loopback, vllm_loopback, or sglang_loopback) qualifies to
+// bypass SPEC-032 FR-HG8 sandboxing. Every condition is coordinator-verified
+// and fail-closed:
+//   - runtime_source in {llamacpp_loopback, vllm_loopback, sglang_loopback}
 //   - provider has provider_hardware_profiles.verified = TRUE on canonical NVIDIA GPU
-//   - model_hash_algorithm == "macprovider.gguf-file.v1" with valid SHA-256
-//   - artifact resolves as verified & recommendable for llamacpp_loopback with MinRAMGB > 0
+//   - model_hash_algorithm matches the runtime source (GGUF/split-GGUF or SafetensorsManifestV1) with valid SHA-256
+//   - artifact resolves as verified & recommendable for runtime_source with MinRAMGB > 0
 //   - verified artifact fits within verified VRAM (member.MinRAMGB <= profile.UnifiedMemoryGB)
 func (s *Server) checkVerifiedNVIDIALoopbackAdmission(hello Hello, catalog *autotune.Catalog) (autotuneAdmissionObservation, bool) {
 	if s == nil || s.verifiedHardwareProfiles == nil || catalog == nil {
 		return autotuneAdmissionObservation{}, false
 	}
-	if strings.TrimSpace(hello.RuntimeSource) != verifiedNVIDIALoopbackRuntimeSource {
+	rt := strings.TrimSpace(hello.RuntimeSource)
+	if !pool.IsVerifiedNVIDIALoopbackRuntimeSource(rt) {
 		return autotuneAdmissionObservation{}, false
 	}
 	reportedAlg := strings.TrimSpace(hello.ModelHashAlgorithm)
 	reportedHash := strings.ToLower(strings.TrimSpace(hello.ModelHash))
-	if reportedAlg != modelidentity.GGUFFileV1 || !modelidentity.ValidSHA256(reportedHash) {
+	if !pool.VerifiedNVIDIALoopbackRuntimeAllowsAlgorithm(rt, reportedAlg) || !modelidentity.ValidSHA256(reportedHash) {
 		return autotuneAdmissionObservation{}, false
 	}
 
@@ -94,6 +102,7 @@ func (s *Server) checkVerifiedNVIDIALoopbackAdmission(hello Hello, catalog *auto
 	}
 
 	member, ok := s.resolveVerifiedNVIDIALoopbackArtifact(
+		rt,
 		hello.ModelID,
 		reportedAlg,
 		reportedHash,

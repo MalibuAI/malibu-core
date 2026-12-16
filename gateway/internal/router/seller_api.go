@@ -14,10 +14,12 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/augstar/macprovider-gateway/internal/auth"
 	"github.com/augstar/macprovider-gateway/internal/sellermarket"
+	"github.com/augstar/macprovider-gateway/internal/storage"
 )
 
 // SPEC-056 seller marketplace API (/v1/seller/*). Balances, wallets and
@@ -52,11 +54,12 @@ type SellerMarket struct {
 	// sellermarket.SafeMaxDiscountPercent.
 	MaxDiscountPercent int
 
-	probeMu    sync.Mutex
-	probeHits  map[string][]time.Time
-	withdraws  map[string][]time.Time // withdraw budgets, apart from probes
-	reportWork reportWorker
-	verified   map[string]time.Time // recent passing probes, by account+key+model
+	probeMu           sync.Mutex
+	probeHits         map[string][]time.Time
+	withdraws         map[string][]time.Time // withdraw budgets, apart from probes
+	reportWork        reportWorker
+	analyticsInFlight atomic.Int32
+	verified          map[string]time.Time // recent passing probes, by account+key+model
 }
 
 // WithSellerMarket enables the seller marketplace (see SetSellerMarket).
@@ -174,8 +177,9 @@ func (s *Server) mountSellerRoutes(mux *http.ServeMux) {
 	route("/v1/seller/auth/keys", http.MethodPost)
 	route("/v1/seller/auth/keys/current", http.MethodDelete)
 	route("/v1/seller/reports/stolen-key", http.MethodPost)
-	// Operator R008 deny list and R009 report cases (operator bearer).
+	// Operator analytics, R008 deny list, and R009 report cases (operator bearer).
 	mux.HandleFunc("/admin/seller/reports", s.handleAdminSellerReports)
+	mux.HandleFunc("/admin/seller/analytics", s.handleAdminSellerAnalytics)
 	mux.HandleFunc("/admin/seller/denylist", s.handleAdminSellerDenylist)
 	mux.HandleFunc("/admin/seller/denylist/remove", s.handleAdminSellerDenylistRemove)
 	route("/v1/seller/discover", http.MethodPost)
@@ -325,13 +329,13 @@ func (s *Server) authenticateSeller(w http.ResponseWriter, r *http.Request, sm *
 	if !ok {
 		return sellerAuth{}, false
 	}
-	ghID, err := s.lookupGitHubUserIDHeader(r.Context(), v.AccountID)
+	verifiedConsole, err := s.hasVerifiedConsoleSellerIdentity(r.Context(), v.AccountID)
 	if err != nil {
 		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "seller_auth_unavailable", "Could not verify console identity")
 		return sellerAuth{}, false
 	}
-	if ghID == "" {
-		writeError(w, http.StatusForbidden, "permission_error", "seller_console_auth_required", "Sign in to the console with GitHub, or use a scoped ml_seller_ key")
+	if !verifiedConsole {
+		writeError(w, http.StatusForbidden, "permission_error", "seller_console_auth_required", "Sign in to the console with GitHub or Google, or use a scoped ml_seller_ key")
 		return sellerAuth{}, false
 	}
 	if blocked, err := s.keyRotationBlocked(r.Context(), v.AccountID, v.KeyID, requestID(r)); err != nil {
@@ -342,6 +346,32 @@ func (s *Server) authenticateSeller(w http.ResponseWriter, r *http.Request, sm *
 		return sellerAuth{}, false
 	}
 	return sellerAuth{AccountID: v.AccountID}, true
+}
+
+// hasVerifiedConsoleSellerIdentity reports whether accountID has a verified
+// GitHub or Google OAuth identity on file (SPEC-056-R003 v0.4.19). Google
+// identities require a non-empty deliverable email (google_oauth.go stores
+// email="" when Google reports email_verified: false).
+func (s *Server) hasVerifiedConsoleSellerIdentity(ctx context.Context, accountID string) (bool, error) {
+	lookup, ok := s.store.(accountIdentityLookup)
+	if !ok {
+		return false, nil
+	}
+	if gh, err := lookup.LookupAccountIdentityByProvider(ctx, accountID, "github"); err == nil {
+		if strings.TrimSpace(gh.ProviderUserID) != "" {
+			return true, nil
+		}
+	} else if !errors.Is(err, storage.ErrNotFound) {
+		return false, err
+	}
+	if g, err := lookup.LookupAccountIdentityByProvider(ctx, accountID, "google"); err == nil {
+		if strings.TrimSpace(g.ProviderUserID) != "" && auth.DeliverableEmail(g.Email) {
+			return true, nil
+		}
+	} else if !errors.Is(err, storage.ErrNotFound) {
+		return false, err
+	}
+	return false, nil
 }
 
 // sellerProviders maps the curated allowlist onto Malibu's live, non-TEE

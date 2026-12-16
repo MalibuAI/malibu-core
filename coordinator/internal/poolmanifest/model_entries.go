@@ -28,9 +28,11 @@ const (
 
 // Closed vocabularies and bounds (SPEC-042-R015/R016).
 const (
-	ArtifactHashAlgorithmGGUFFileV1         = "macprovider.gguf-file.v1"
-	ArtifactHashAlgorithmSnapshotManifestV1 = "macprovider.snapshot-manifest.v1"
-	PoolModelDisclosureClass                = "pool_attested_unverified"
+	ArtifactHashAlgorithmGGUFFileV1            = "macprovider.gguf-file.v1"
+	ArtifactHashAlgorithmGGUFSplitManifestV1   = "macprovider.gguf-split-manifest.v1"
+	ArtifactHashAlgorithmSnapshotManifestV1    = "macprovider.snapshot-manifest.v1"
+	ArtifactHashAlgorithmSafetensorsManifestV1 = "macprovider.safetensors-manifest.v1"
+	PoolModelDisclosureClass                   = "pool_attested_unverified"
 	// RuntimeSourceNativeMLX is the native runtime. It is never listed in
 	// runtime_allowlist (native is always allowed in a pool) but a
 	// snapshot-manifest entry MAY name it in allowed_runtime_sources.
@@ -497,7 +499,10 @@ func (pc PolicyCore) validatePoolExtensions() error {
 			return errModelEntryPoolID
 		}
 		format := m.ArtifactHashAlgorithm
-		if format != ArtifactHashAlgorithmGGUFFileV1 && format != ArtifactHashAlgorithmSnapshotManifestV1 {
+		if format != ArtifactHashAlgorithmGGUFFileV1 &&
+			format != ArtifactHashAlgorithmGGUFSplitManifestV1 &&
+			format != ArtifactHashAlgorithmSnapshotManifestV1 &&
+			format != ArtifactHashAlgorithmSafetensorsManifestV1 {
 			return errModelEntryAlgorithm
 		}
 		if !artifactHashPattern.MatchString(m.ArtifactHash) {
@@ -514,7 +519,7 @@ func (pc PolicyCore) validatePoolExtensions() error {
 			if source != RuntimeSourceNativeMLX && !containsString(pc.RuntimeAllowlist, source) {
 				return errModelEntryRuntimes
 			}
-			if want, ok := RuntimeSourceFormat(source); !ok || want != format {
+			if !RuntimeSourceAllowsFormat(source, format) {
 				return errModelEntryPairing
 			}
 		}
@@ -645,18 +650,43 @@ func IsPoolModelID(id string) bool {
 	return false
 }
 
-// RuntimeSourceFormat is the artifact hash algorithm a runtime class serves
-// under R015: GGUF for llama.cpp, LM Studio and Ollama; the MLX snapshot
-// manifest for native MLX, mlx_lm.server, oMLX, TensorFold and vLLM.
+// RuntimeSourceFormat is the primary artifact hash algorithm a runtime class
+// serves: GGUF for llama.cpp, LM Studio and Ollama; Apple MLX snapshot
+// manifest for native MLX, mlx_lm.server, and oMLX; Safetensors manifest for
+// CUDA safetensors runtimes (TensorFold, vLLM, SGLang).
 func RuntimeSourceFormat(runtimeSource string) (string, bool) {
 	switch runtimeSource {
 	case RuntimeSourceLlamacppLoopback, RuntimeSourceLMStudioLoopback, RuntimeSourceOllamaLoopback:
 		return ArtifactHashAlgorithmGGUFFileV1, true
-	case RuntimeSourceNativeMLX, RuntimeSourceMLXLMLoopback, RuntimeSourceOMLXLoopback, RuntimeSourceTensorFoldLoopback, RuntimeSourceVLLMLoopback:
+	case RuntimeSourceNativeMLX, RuntimeSourceMLXLMLoopback, RuntimeSourceOMLXLoopback:
 		return ArtifactHashAlgorithmSnapshotManifestV1, true
+	case RuntimeSourceTensorFoldLoopback, RuntimeSourceVLLMLoopback, RuntimeSourceSGLangLoopback:
+		return ArtifactHashAlgorithmSafetensorsManifestV1, true
 	default:
 		return "", false
 	}
+}
+
+// RuntimeSourceAllowsFormat reports whether runtimeSource may serve an
+// artifact hashed under format (including split GGUF manifests for GGUF
+// runtimes, and legacy SnapshotManifestV1 compatibility for pre-v2 signed
+// manifests on vllm_loopback / tensorfold_loopback during rollout).
+func RuntimeSourceAllowsFormat(runtimeSource, format string) bool {
+	primary, ok := RuntimeSourceFormat(runtimeSource)
+	if !ok {
+		return false
+	}
+	if format == primary {
+		return true
+	}
+	if primary == ArtifactHashAlgorithmGGUFFileV1 && format == ArtifactHashAlgorithmGGUFSplitManifestV1 {
+		return true
+	}
+	if (runtimeSource == RuntimeSourceVLLMLoopback || runtimeSource == RuntimeSourceTensorFoldLoopback) &&
+		format == ArtifactHashAlgorithmSnapshotManifestV1 {
+		return true
+	}
+	return false
 }
 
 func validPoolModelLicense(license string) bool {

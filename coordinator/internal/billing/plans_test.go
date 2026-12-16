@@ -1193,7 +1193,79 @@ SELECT r.gross_credits, r.provider_credits, o.operator_credits, r.provider_share
 	if err != nil {
 		t.Fatalf("CloseRoutedHold(long): %v", err)
 	}
-	if routedClose.GrossCredits != gross || hold.PromptRatePerMtok != 150_000 {
-		t.Fatalf("routed long-context parity mismatch: routed=%d promptRate=%d fleet=%d", routedClose.GrossCredits, hold.PromptRatePerMtok, gross)
+	if routedClose.GrossCredits != gross || routedClose.PromptRatePerMtok != 150_000 || hold.BoundCredits != 35_000 {
+		t.Fatalf("routed long-context parity mismatch: routed=%d closePromptRate=%d bound=%d fleet=%d", routedClose.GrossCredits, routedClose.PromptRatePerMtok, hold.BoundCredits, gross)
+	}
+
+	// Straddling thresholds: MaxPromptTokens >= 32k reserves 1.5x bound, but
+	// actual PromptTokens < 32k settles at 1.0x with zero overpayment.
+	hold2, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+		AccountID:           "acct_long_routed",
+		RequestID:           "req_routed_short_actual",
+		Model:               model,
+		NormalizedModel:     model,
+		Funding:             RoutedFundingPrepaid,
+		MaxPromptTokens:     promptLong, // 100k (>= 32k) -> reserves 1.5x bound
+		MaxOutputTokens:     comp,
+		PromptRatePerMtok:   baseRate.PromptCreditsPerMtok,
+		CompletionRateMtok:  baseRate.CompletionCreditsPerMtok,
+		GlobalMultiplierPPM: globalMultiplierDenom,
+		Now:                 now.Add(3 * time.Minute),
+	})
+	if err != nil {
+		t.Fatalf("AdmitRoutedHold(straddle): %v", err)
+	}
+	if hold2.BoundCredits != 35_000 {
+		t.Fatalf("straddle bound = %d, want 35000", hold2.BoundCredits)
+	}
+	close2, err := store.CloseRoutedHold(ctx, RoutedCloseInput{
+		HoldID:           hold2.HoldID,
+		PromptTokens:     10_000, // < 32k -> 1.0x actual charge (1,000 prompt + 20,000 comp = 21,000)
+		CompletionTokens: comp,
+		SettleReason:     "completed",
+		Now:              now.Add(4 * time.Minute),
+	})
+	if err != nil {
+		t.Fatalf("CloseRoutedHold(straddle): %v", err)
+	}
+	if close2.GrossCredits != 21_000 || close2.PromptRatePerMtok != 100_000 {
+		t.Fatalf("straddle close = gross %d promptRate %d, want 21000 / 100000", close2.GrossCredits, close2.PromptRatePerMtok)
+	}
+
+	// Explicit tee_enclave hardware class resolves 80% (8000 bps) provider share.
+	promptShort := int64(10_000)
+	if err := store.WriteHotPath(ctx, reqLog, requestlog.Row{
+		RequestID:          "req_hw_tee",
+		AttemptN:           &attemptZero,
+		ProviderAssignedID: "prov_tee",
+		Model:              model,
+		Status:             200,
+		TSUtc:              now.Add(5 * time.Minute),
+		PromptTokens:       &promptShort,
+		CompletionTokens:   &comp,
+	}, HotPathInput{
+		RequestID:          "req_hw_tee",
+		AttemptN:           0,
+		ProviderAssignedID: "prov_tee",
+		ProviderID:         "prov_tee",
+		Model:              model,
+		Status:             200,
+		TSUtc:              now.Add(5 * time.Minute),
+		PromptTokens:       &promptShort,
+		CompletionTokens:   &comp,
+		ConfigSnapshotID:   snapID,
+		RateEntry:          baseRate,
+		MultiplierPPM:      globalMultiplierDenom,
+		ProviderShareBps:   9000,
+		HardwareClass:      config.HardwareClassTEEEnclave,
+	}); err != nil {
+		t.Fatalf("WriteHotPath(tee): %v", err)
+	}
+	var teeShareBps int64
+	if err := store.db.QueryRowContext(ctx, `SELECT provider_share_bps FROM ledger_request_credits WHERE request_id = 'req_hw_tee'`).Scan(&teeShareBps); err != nil {
+		t.Fatal(err)
+	}
+	if teeShareBps != 8000 {
+		t.Fatalf("tee_enclave provider_share_bps = %d, want 8000", teeShareBps)
 	}
 }

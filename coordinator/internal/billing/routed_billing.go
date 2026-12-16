@@ -740,8 +740,8 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 					if !ok {
 						return fmt.Errorf("%w: long-context bound credits overflow", ErrRoutedInvalid)
 					}
-					effectivePromptRate = scaledRate.PromptCreditsPerMtok
-					effectiveCacheRate = scaledRate.EffectivePromptCacheHitCreditsPerMtok()
+					// Reserve the worst-case bound while keeping base rates on
+					// the hold so CloseRoutedHold prices actual prompt tokens.
 					effectiveBound = scaledBound
 				}
 			}
@@ -1036,6 +1036,8 @@ func (s *Store) CloseRoutedHold(ctx context.Context, in RoutedCloseInput) (Route
 		cachedTok := in.CachedPromptTokens
 		compTok := in.CompletionTokens
 		effectiveCacheRate := effectiveRoutedCacheRate(hold.PromptRatePerMtok, hold.PromptCacheHitRatePerMtok)
+		closePromptRate := hold.PromptRatePerMtok
+		closeCacheRate := effectiveCacheRate
 		var (
 			grossCredits   int64
 			videoUnits     int64
@@ -1105,11 +1107,19 @@ func (s *Store) CloseRoutedHold(ctx context.Context, in RoutedCloseInput) (Route
 				}
 				promptTok, cachedTok, visualDeducted = DeductVisualTokensFromPrompt(promptTok, cachedTok, reportedVisual, includedInPrompt)
 			}
-			computedText, err := ComputeRoutedCredits(promptTok, cachedTok, compTok, RateCardEntry{
-				PromptCreditsPerMtok:         hold.PromptRatePerMtok,
-				PromptCacheHitCreditsPerMtok: effectiveCacheRate,
-				CompletionCreditsPerMtok:     hold.CompletionRateMtok,
-			}, hold.GlobalMultiplierPPM)
+			closeRate := RateCardEntry{
+				PromptCreditsPerMtok:     closePromptRate,
+				CompletionCreditsPerMtok: hold.CompletionRateMtok,
+			}
+			closeRate.SetPromptCacheHitCreditsPerMtok(closeCacheRate)
+			if !hold.UnlimitedApplied && promptTok > 0 {
+				if prefillTiers := s.LongContextPrefillTiers(); len(prefillTiers) > 0 {
+					closeRate = ApplyLongContextPrefillTier(closeRate, promptTok, prefillTiers)
+					closePromptRate = closeRate.PromptCreditsPerMtok
+					closeCacheRate = closeRate.EffectivePromptCacheHitCreditsPerMtok()
+				}
+			}
+			computedText, err := ComputeRoutedCredits(promptTok, cachedTok, compTok, closeRate, hold.GlobalMultiplierPPM)
 			if err != nil {
 				return err
 			}
@@ -1144,7 +1154,7 @@ INSERT INTO routed_billing_charges (
 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, ?, ?, ?)`,
 			hold.HoldID, hold.RequestID, hold.AccountID, hold.Model, hold.NormalizedModel, hold.Funding, hold.Day,
 			promptTok, compTok, cachedTok,
-			hold.PromptRatePerMtok, effectiveCacheRate, hold.CompletionRateMtok, hold.GlobalMultiplierPPM,
+			closePromptRate, closeCacheRate, hold.CompletionRateMtok, hold.GlobalMultiplierPPM,
 			wholesaleAppliedInt, unlimitedAppliedInt,
 			hold.VideoPricingMode, videoUnits, hold.VideoUnitRate, videoCredits, visualDeducted,
 			grossCredits, grossCredits, in.SettleReason, chargedAt)
@@ -1270,8 +1280,8 @@ INSERT INTO routed_charge_suppliers (
 			PromptTokens:              promptTok,
 			CompletionTokens:          compTok,
 			CachedPromptTokens:        cachedTok,
-			PromptRatePerMtok:         hold.PromptRatePerMtok,
-			PromptCacheHitRatePerMtok: effectiveCacheRate,
+			PromptRatePerMtok:         closePromptRate,
+			PromptCacheHitRatePerMtok: closeCacheRate,
 			CompletionRateMtok:        hold.CompletionRateMtok,
 			GlobalMultiplierPPM:       hold.GlobalMultiplierPPM,
 			WholesaleApplied:          hold.WholesaleApplied,

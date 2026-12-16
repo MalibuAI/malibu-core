@@ -77,7 +77,16 @@ func (m ModelEntry) primaryAlgorithm() string {
 	if isCanonicalVariantAlgorithm(m.HashScope) {
 		return m.HashScope
 	}
-	return "macprovider.snapshot-manifest.v1"
+	switch m.ArtifactKind {
+	case "gguf_file":
+		return "macprovider.gguf-file.v1"
+	case "gguf_split_manifest":
+		return "macprovider.gguf-split-manifest.v1"
+	case "safetensors_manifest":
+		return "macprovider.safetensors-manifest.v1"
+	default:
+		return "macprovider.snapshot-manifest.v1"
+	}
 }
 
 // MatchesHash reports whether sha256 (and optional algorithm) matches the

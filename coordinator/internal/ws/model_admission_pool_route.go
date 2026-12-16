@@ -34,13 +34,14 @@ func poolRuntimeMemberAlgorithm(runtimeSource string) (string, bool) {
 	}
 }
 
-func poolRuntimeMemberAlgorithmAllowed(runtimeSource, algorithm string) bool {
+func allowsPoolRuntimeMemberAlgorithm(runtimeSource, algorithm string) bool {
 	if poolmanifest.RuntimeSourceAllowsFormat(runtimeSource, algorithm) {
 		return true
 	}
 	primary, ok := poolRuntimeMemberAlgorithm(runtimeSource)
 	return ok && primary == algorithm
 }
+
 // PoolRouteSessionBoundMember is the pool-route wrapper over sessionBoundMember:
 // the recorded member the session's pinned verified identity names, whose
 // hash algorithm must match the candidate's recorded runtime class. A feed
@@ -55,7 +56,7 @@ func PoolRouteSessionBoundMember(provider pool.Provider, candidate ModelAdmissio
 	if !ok {
 		return ModelAdmissionCatalogMember{}, false
 	}
-	if !poolRuntimeMemberAlgorithmAllowed(candidate.RuntimeSource, member.HashAlgorithm) {
+	if !allowsPoolRuntimeMemberAlgorithm(candidate.RuntimeSource, member.HashAlgorithm) {
 		return ModelAdmissionCatalogMember{}, false
 	}
 	if member.Source == modelAdmissionMemberSourceCandidateRow {
@@ -109,7 +110,7 @@ func ModelAdmissionPoolSettlementBindingForRouteSnapshot(event ModelAdmissionEve
 	// member carries all six values with the expected identity equal to it;
 	// only an MLX-snapshot loopback row pair carries none, and then the expected
 	// identity is the event's recorded row pair (SPEC-010-R007(d) exemption).
-	if !poolRuntimeMemberAlgorithmAllowed(event.RuntimeSource, predicate.ExpectedCatalogModelHashAlgorithm) {
+	if !allowsPoolRuntimeMemberAlgorithm(event.RuntimeSource, predicate.ExpectedCatalogModelHashAlgorithm) {
 		return ModelAdmissionSettlementBinding{}, false
 	}
 	if predicate.ArtifactDerived() {

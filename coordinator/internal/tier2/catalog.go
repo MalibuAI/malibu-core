@@ -53,7 +53,16 @@ func (m ModelEntry) primaryAlgorithm() string {
 	if modelidentity.CanonicalAlgorithm(m.HashScope) {
 		return m.HashScope
 	}
-	return modelidentity.SnapshotManifestV1
+	switch m.ArtifactKind {
+	case "gguf_file":
+		return modelidentity.GGUFFileV1
+	case "gguf_split_manifest":
+		return modelidentity.GGUFSplitManifestV1
+	case "safetensors_manifest":
+		return modelidentity.SafetensorsManifestV1
+	default:
+		return modelidentity.SnapshotManifestV1
+	}
 }
 
 // MatchesVariant reports whether (algorithm, reportedHash) matches the primary

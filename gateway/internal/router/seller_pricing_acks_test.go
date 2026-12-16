@@ -9,7 +9,7 @@ import (
 	"github.com/augstar/macprovider-gateway/internal/sellermarket"
 )
 
-// SPEC-056 v0.4.11: discount pricing bounds and the 5% fee floor are published.
+// SPEC-056: discount pricing bounds (30-95%) and the 30% fee floor are published.
 func TestSellerProvidersPublishesDiscountBoundsAndTerms(t *testing.T) {
 	e := newSellerAPIEnv(t, true)
 	check := func(minMult, maxDiscount float64) {
@@ -19,9 +19,9 @@ func TestSellerProvidersPublishesDiscountBoundsAndTerms(t *testing.T) {
 			t.Fatalf("providers: %d %v", status, out)
 		}
 		want := map[string]any{
-			"min_multiplier": minMult, "max_multiplier": 0.95, "buyback_factor": 0.95,
-			"min_discount_percent": float64(5), "max_discount_percent": maxDiscount, "default_discount_percent": float64(50),
-			"marketplace_fee_bps": float64(500), "seller_terms_version": sellermarket.SellerTermsVersion,
+			"min_multiplier": minMult, "max_multiplier": 0.7, "buyback_factor": 0.7,
+			"min_discount_percent": float64(30), "max_discount_percent": maxDiscount, "default_discount_percent": float64(50),
+			"marketplace_fee_bps": float64(3000), "seller_terms_version": sellermarket.SellerTermsVersion,
 		}
 		for k, v := range want {
 			if out[k] != v {
@@ -31,14 +31,14 @@ func TestSellerProvidersPublishesDiscountBoundsAndTerms(t *testing.T) {
 	}
 	// Unset, the cap is the safe 50% until seller_marketplace.max_discount_percent is raised.
 	check(0.5, 50)
-	e.sm.MaxDiscountPercent = 80
-	check(0.2, 80)
-	e.sm.MaxDiscountPercent = 81 // out of range falls back to the safe cap
+	e.sm.MaxDiscountPercent = 95
+	check(0.05, 95)
+	e.sm.MaxDiscountPercent = 96 // out of range falls back to the safe cap
 	check(0.5, 50)
 	// The advertised pre-fill never exceeds the cap.
-	e.sm.MaxDiscountPercent = 20
-	if _, out := e.do(t, http.MethodGet, "/v1/seller/providers", "", nil); out["default_discount_percent"] != float64(20) || out["max_discount_percent"] != float64(20) {
-		t.Fatalf("default above a 20%% cap: %v", out)
+	e.sm.MaxDiscountPercent = 40
+	if _, out := e.do(t, http.MethodGet, "/v1/seller/providers", "", nil); out["default_discount_percent"] != float64(40) || out["max_discount_percent"] != float64(40) {
+		t.Fatalf("default above a 40%% cap: %v", out)
 	}
 }
 
@@ -77,7 +77,7 @@ func TestSellerDiscountCapDefaultsToFifty(t *testing.T) {
 		t.Fatalf("patch 60%% under the default cap: %d %v", status, out)
 	}
 	// The legacy cost_multiplier PATCH has the same floor as discount_percent.
-	if status, out := e.do(t, http.MethodPatch, "/v1/seller/offers/"+id, e.console, map[string]any{"pricing_mode": "cost_multiplier", "cost_multiplier": 0.49}); status != http.StatusBadRequest || errCode(out) != "invalid_offer" {
+	if status, out := e.do(t, http.MethodPatch, "/v1/seller/offers/"+id, e.console, map[string]any{"pricing_mode": "cost_multiplier", "cost_multiplier": 0.49}); status != http.StatusBadRequest || errCode(out) != "invalid_pricing" {
 		t.Fatalf("patch cost_multiplier 0.49 under the default cap: %d %v", status, out)
 	}
 	if status, out := e.do(t, http.MethodPatch, "/v1/seller/offers/"+id, e.console, map[string]any{"pricing_mode": "cost_multiplier", "cost_multiplier": 0.6}); status != http.StatusOK || out["cost_multiplier_bps"] != float64(6000) || out["discount_percent"] != float64(40) {
@@ -87,17 +87,22 @@ func TestSellerDiscountCapDefaultsToFifty(t *testing.T) {
 	if status, out := e.do(t, http.MethodPatch, "/v1/seller/offers/"+id, e.console, map[string]any{"discount_percent": nil, "rpm_cap": 5}); status != http.StatusOK || out["cost_multiplier_bps"] != float64(6000) {
 		t.Fatalf("patch discount_percent null: %d %v", status, out)
 	}
-	// Buyback with an explicit multiplier is refused, not silently priced.
-	if status, out := e.do(t, http.MethodPatch, "/v1/seller/offers/"+id, e.console, map[string]any{"pricing_mode": "buyback", "cost_multiplier": 0.6}); status != http.StatusBadRequest {
-		t.Fatalf("patch buyback with cost_multiplier: %d %v", status, out)
+	// Buyback mode is retired on both PATCH and create.
+	for _, buybackPatch := range []map[string]any{
+		{"pricing_mode": "buyback"},
+		{"pricing_mode": "buyback", "cost_multiplier": 0.6},
+	} {
+		if status, out := e.do(t, http.MethodPatch, "/v1/seller/offers/"+id, e.console, buybackPatch); status != http.StatusBadRequest || errCode(out) != "invalid_pricing" {
+			t.Fatalf("patch %v must be rejected as invalid_pricing: %d %v", buybackPatch, status, out)
+		}
 	}
-	e.sm.MaxDiscountPercent = 80
-	if status, out := e.do(t, http.MethodPatch, "/v1/seller/offers/"+id, e.console, map[string]any{"discount_percent": 80}); status != http.StatusOK || out["cost_multiplier_bps"] != float64(2000) {
-		t.Fatalf("patch 80%% with the cap raised: %d %v", status, out)
+	e.sm.MaxDiscountPercent = 95
+	if status, out := e.do(t, http.MethodPatch, "/v1/seller/offers/"+id, e.console, map[string]any{"discount_percent": 95}); status != http.StatusOK || out["cost_multiplier_bps"] != float64(500) {
+		t.Fatalf("patch 95%% with the cap raised: %d %v", status, out)
 	}
 	// Lowering the cap again never touches stored prices; a non-price edit still works.
 	e.sm.MaxDiscountPercent = 0
-	if status, out := e.do(t, http.MethodPatch, "/v1/seller/offers/"+id, e.console, map[string]any{"status": "inactive"}); status != http.StatusOK || out["cost_multiplier_bps"] != float64(2000) {
+	if status, out := e.do(t, http.MethodPatch, "/v1/seller/offers/"+id, e.console, map[string]any{"status": "inactive"}); status != http.StatusOK || out["cost_multiplier_bps"] != float64(500) {
 		t.Fatalf("pause after the cap is lowered: %d %v", status, out)
 	}
 }
@@ -240,18 +245,20 @@ func TestSellerBulkDiscountPercentPerModelAndAckStamp(t *testing.T) {
 	check(o, 7000, 30, 0.7)
 	id := o["id"].(string)
 
-	status, out := e.do(t, http.MethodPatch, "/v1/seller/offers/"+id, e.console, map[string]any{"discount_percent": 5})
-	if status != http.StatusOK || out["cost_multiplier_bps"] != float64(9500) || out["discount_percent"] != float64(5) {
-		t.Fatalf("patch discount_percent 5: %d %v", status, out)
+	e.sm.MaxDiscountPercent = 95
+	status, out := e.do(t, http.MethodPatch, "/v1/seller/offers/"+id, e.console, map[string]any{"discount_percent": 95})
+	if status != http.StatusOK || out["cost_multiplier_bps"] != float64(500) || out["discount_percent"] != float64(95) {
+		t.Fatalf("patch discount_percent 95: %d %v", status, out)
 	}
 	if out["terms_version"] != sellermarket.SellerTermsVersion {
 		t.Fatalf("patch dropped the acknowledgements: %v", out)
 	}
 	for _, bad := range []map[string]any{
-		{"discount_percent": 4},
-		{"discount_percent": 81},
+		{"discount_percent": 29},
+		{"discount_percent": 96},
 		{"discount_percent": 50, "pricing_mode": "cost_multiplier"},
 		{"discount_percent": 50, "cost_multiplier": 0.5},
+		{"pricing_mode": "buyback"},
 	} {
 		if status, out := e.do(t, http.MethodPatch, "/v1/seller/offers/"+id, e.console, bad); status != http.StatusBadRequest || errCode(out) != "invalid_pricing" {
 			t.Fatalf("patch %v: %d %v", bad, status, out)
@@ -271,7 +278,7 @@ func TestSellerBulkDiscountPercentPerModelAndAckStamp(t *testing.T) {
 // Bad discount inputs are refused before any probe.
 func TestSellerCreateOfferRejectsBadDiscounts(t *testing.T) {
 	e := newSellerAPIEnv(t, true)
-	e.sm.MaxDiscountPercent = 80
+	e.sm.MaxDiscountPercent = 95
 	e.pickProvider(t)
 	e.bindConsoleWallet(t)
 	acked := func(m map[string]any) map[string]any {
@@ -283,19 +290,22 @@ func TestSellerCreateOfferRejectsBadDiscounts(t *testing.T) {
 		path string
 		body map[string]any
 	}{
-		{"/v1/seller/offers", map[string]any{"model": e.model, "discount_percent": 4}},
-		{"/v1/seller/offers", map[string]any{"model": e.model, "discount_percent": 81}},
+		{"/v1/seller/offers", map[string]any{"model": e.model, "discount_percent": 29}},
+		{"/v1/seller/offers", map[string]any{"model": e.model, "discount_percent": 96}},
 		{"/v1/seller/offers", map[string]any{"model": e.model, "discount_percent": 0}},
 		{"/v1/seller/offers", map[string]any{"model": e.model, "discount_percent": 33.3}},
+		{"/v1/seller/offers", map[string]any{"model": e.model, "pricing_mode": "buyback"}},
+		{"/v1/seller/offers", map[string]any{"model": e.model}},
+		{"/v1/seller/offers/bulk", map[string]any{"models": []string{e.model}, "pricing_mode": "buyback"}},
 		{"/v1/seller/offers/bulk", map[string]any{"models": []string{e.model}, "discount_percent": 50, "model_discounts": map[string]any{e.model: 60.5}}},
 		{"/v1/seller/offers", map[string]any{"model": e.model, "discount_percent": 50, "pricing_mode": "buyback"}},
 		{"/v1/seller/offers", map[string]any{"model": e.model, "discount_percent": 50, "cost_multiplier": 0.5}},
 		{"/v1/seller/offers", map[string]any{"model": e.model, "discount_percent": 50, "model_discounts": map[string]int{e.model: 60}}},
-		{"/v1/seller/offers", map[string]any{"model": e.model, "pricing_mode": "cost_multiplier", "cost_multiplier": 0.19}},
-		{"/v1/seller/offers", map[string]any{"model": e.model, "pricing_mode": "cost_multiplier", "cost_multiplier": 0.96}},
+		{"/v1/seller/offers", map[string]any{"model": e.model, "pricing_mode": "cost_multiplier", "cost_multiplier": 0.04}},
+		{"/v1/seller/offers", map[string]any{"model": e.model, "pricing_mode": "cost_multiplier", "cost_multiplier": 0.71}},
 		{"/v1/seller/offers/bulk", map[string]any{"models": []string{e.model}, "model_discounts": map[string]int{e.model: 60}}},
 		{"/v1/seller/offers/bulk", map[string]any{"models": []string{e.model}, "discount_percent": 50, "model_discounts": map[string]int{"not-requested": 60}}},
-		{"/v1/seller/offers/bulk", map[string]any{"models": []string{e.model}, "discount_percent": 50, "model_discounts": map[string]int{e.model: 90}}},
+		{"/v1/seller/offers/bulk", map[string]any{"models": []string{e.model}, "discount_percent": 50, "model_discounts": map[string]int{e.model: 96}}},
 		{"/v1/seller/offers/bulk", map[string]any{"models": []string{e.model}, "discount_percent": 50, "model_discounts": map[string]int{e.model: 60, strings.ToUpper(e.model): 70}}},
 	} {
 		status, out := e.do(t, http.MethodPost, c.path, e.console, acked(c.body))
@@ -306,9 +316,9 @@ func TestSellerCreateOfferRejectsBadDiscounts(t *testing.T) {
 	if e.probes.Load() != probes {
 		t.Fatal("a refused pricing request spent a provider probe")
 	}
-	// The legacy cost_multiplier floor is now 0.20.
-	status, out := e.do(t, http.MethodPost, "/v1/seller/offers", e.console, acked(map[string]any{"model": e.model, "pricing_mode": "cost_multiplier", "cost_multiplier": 0.2}))
-	if status != http.StatusCreated || out["cost_multiplier_bps"] != float64(2000) || out["discount_percent"] != float64(80) {
-		t.Fatalf("legacy cost_multiplier 0.20: %d %v", status, out)
+	// The cost_multiplier floor at max_discount_percent 95 is 0.05 (500 bps).
+	status, out := e.do(t, http.MethodPost, "/v1/seller/offers", e.console, acked(map[string]any{"model": e.model, "pricing_mode": "cost_multiplier", "cost_multiplier": 0.05}))
+	if status != http.StatusCreated || out["cost_multiplier_bps"] != float64(500) || out["discount_percent"] != float64(95) {
+		t.Fatalf("cost_multiplier 0.05: %d %v", status, out)
 	}
 }

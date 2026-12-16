@@ -836,16 +836,16 @@ func (sm *SellerMarket) maxDiscount() int {
 // floorBps is the lowest cost_multiplier_bps allowed on a new price.
 func (sm *SellerMarket) floorBps() int { return (100 - sm.maxDiscount()) * 100 }
 
-// discountBps converts a whole-number discount within 5..maxDiscount.
+// discountBps converts a whole-number discount within 30..maxDiscount.
 func discountBps(pct float64, maxDiscount int) (int, bool) {
-	if math.IsNaN(pct) || pct != math.Trunc(pct) || pct > float64(maxDiscount) || pct < sellermarket.MinDiscountPercent {
+	if math.IsNaN(pct) || math.IsInf(pct, 0) || pct != math.Trunc(pct) || pct > float64(maxDiscount) || pct < sellermarket.MinDiscountPercent {
 		return 0, false
 	}
 	return sellermarket.DiscountBps(int(pct))
 }
 
 // offerPricing resolves the create-time default price: discount_percent, or
-// the legacy pricing_mode (buyback when omitted) and cost_multiplier.
+// explicit cost_multiplier. Buyback mode is retired.
 func offerPricing(req createOfferReq, maxDiscount int) (string, int, *sellerFailure) {
 	bad := func(msg string) (string, int, *sellerFailure) {
 		return "", 0, &sellerFailure{Status: http.StatusBadRequest, Code: "invalid_pricing", Message: msg}
@@ -860,18 +860,20 @@ func offerPricing(req createOfferReq, maxDiscount int) (string, int, *sellerFail
 		}
 		return sellermarket.PricingModeCostMultiplier, bps, nil
 	}
-	switch mode := cmpOr(req.PricingMode, sellermarket.PricingModeBuyback); mode {
+	switch mode := strings.TrimSpace(req.PricingMode); mode {
 	case sellermarket.PricingModeBuyback:
-		return mode, sellermarket.DefaultBuybackBps, nil
+		return bad(fmt.Sprintf("buyback pricing_mode is retired; specify discount_percent (%d to %d) or cost_multiplier", sellermarket.MinDiscountPercent, maxDiscount))
 	case sellermarket.PricingModeCostMultiplier:
 		bps := int(math.Round(req.CostMultiplier * sellermarket.BpsDenominator))
 		floor := (100 - maxDiscount) * 100
-		if math.IsNaN(req.CostMultiplier) || bps < floor || bps > sellermarket.MaxCostMultiplierBps {
+		if math.IsNaN(req.CostMultiplier) || math.IsInf(req.CostMultiplier, 0) || bps < floor || bps > sellermarket.MaxCostMultiplierBps {
 			return bad(fmt.Sprintf("cost_multiplier must be between %.2f and %.2f", bpsFactor(floor), bpsFactor(sellermarket.MaxCostMultiplierBps)))
 		}
 		return mode, bps, nil
+	case "":
+		return bad(discountRangeMessage(maxDiscount))
 	}
-	return bad("pricing_mode must be buyback or cost_multiplier")
+	return bad("pricing_mode must be cost_multiplier (or specify discount_percent)")
 }
 
 func discountRangeMessage(maxDiscount int) string {
@@ -1027,6 +1029,17 @@ func (s *Server) handleSellerOfferItem(w http.ResponseWriter, r *http.Request, s
 			invalid("rpm_cap and concurrency_cap must not be negative")
 			return
 		}
+		if req.PricingMode != nil {
+			mode := strings.TrimSpace(*req.PricingMode)
+			if mode == sellermarket.PricingModeBuyback {
+				writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_pricing", fmt.Sprintf("buyback pricing_mode is retired; specify discount_percent (%d to %d) or cost_multiplier", sellermarket.MinDiscountPercent, sm.maxDiscount()))
+				return
+			}
+			if mode != sellermarket.PricingModeCostMultiplier {
+				writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_pricing", "pricing_mode must be cost_multiplier (or specify discount_percent)")
+				return
+			}
+		}
 		patch := sellermarket.OfferPatch{PricingMode: req.PricingMode, RPMCap: req.RPMCap, ConcurrencyCap: req.ConcurrencyCap, Status: req.Status}
 		if d := req.DiscountPercent; d != nil {
 			if req.PricingMode != nil || req.CostMultiplier != nil {
@@ -1044,7 +1057,7 @@ func (s *Server) handleSellerOfferItem(w http.ResponseWriter, r *http.Request, s
 		if m := req.CostMultiplier; m != nil {
 			bps := int(math.Round(*m * sellermarket.BpsDenominator))
 			if math.IsNaN(*m) || math.IsInf(*m, 0) || bps < sm.floorBps() || bps > sellermarket.MaxCostMultiplierBps {
-				invalid("cost_multiplier is out of range")
+				writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_pricing", fmt.Sprintf("cost_multiplier must be between %.2f and %.2f", bpsFactor(sm.floorBps()), bpsFactor(sellermarket.MaxCostMultiplierBps)))
 				return
 			}
 			patch.CostMultiplierBps = &bps

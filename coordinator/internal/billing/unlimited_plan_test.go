@@ -753,3 +753,40 @@ func TestUnlimitedRevokeKeyReuseAfterResubscribeConflicts(t *testing.T) {
 		t.Fatalf("fresh key revokes the new period: %+v %v", res, err)
 	}
 }
+
+func TestUnlimitedRevokeChargeScopedKeyReplay(t *testing.T) {
+	store := openTestBillingStore(t)
+	enableUnlimitedSalesForTest(t, store)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	seedAdditionalPrepaidDeposit(t, store, "acct_cs", "cs1", 2*UnlimitedPriceCredits, now)
+	if _, err := store.SubscribeUnlimited(ctx, "acct_cs", "", now); err != nil {
+		t.Fatal(err)
+	}
+	renewAt := now.Add(PlanDuration - 24*time.Hour)
+	if _, err := store.SubscribeUnlimited(ctx, "acct_cs", "", renewAt); err != nil {
+		t.Fatalf("renew: %v", err)
+	}
+	var current, renewal int64
+	if err := store.db.QueryRowContext(ctx, `SELECT MIN(id), MAX(id) FROM plan_fee_charges WHERE account_id = 'acct_cs'`).Scan(&current, &renewal); err != nil {
+		t.Fatal(err)
+	}
+	at := renewAt.Add(time.Minute)
+	in := RevokeUnlimitedInput{AccountID: "acct_cs", ChargeID: renewal, Reason: UnlimitedRevokeReasonOperatorAbuse, IdempotencyKey: "cs-key"}
+	if res, err := store.RevokeUnlimited(ctx, in, at); err != nil || res.RevokedCount != 1 {
+		t.Fatalf("revoke renewal: %+v %v", res, err)
+	}
+	// Same charge: a true retry.
+	if res, err := store.RevokeUnlimited(ctx, in, at.Add(time.Second)); err != nil || res.RevokedCount != 1 {
+		t.Fatalf("charge-scoped retry: %+v %v", res, err)
+	}
+	// Another charge, or revoke-all, with the key: the current fee is live.
+	in.ChargeID = current
+	if _, err := store.RevokeUnlimited(ctx, in, at.Add(2*time.Second)); !errors.Is(err, ErrPlanIdempotencyConflict) {
+		t.Fatalf("key for another charge: want conflict, got %v", err)
+	}
+	in.ChargeID = 0
+	if _, err := store.RevokeUnlimited(ctx, in, at.Add(3*time.Second)); !errors.Is(err, ErrPlanIdempotencyConflict) {
+		t.Fatalf("revoke-all with key while a fee is live: want conflict, got %v", err)
+	}
+}

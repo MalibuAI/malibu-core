@@ -683,8 +683,9 @@ type RevokeUnlimitedResult struct {
 // Stripe card payments unless the reason is operator_abuse
 // (ErrUnlimitedUseStripeRefund): refund those in Stripe, whose webhook revokes
 // and restores the fee against the refund. operator_convert_payg requires a
-// restore. A repeated idempotency key returns the first
-// call's counts; reusing it with a different reason or restore choice returns
+// restore. A repeated idempotency key returns the first call's counts;
+// reusing it with a different reason or restore choice, for another charge, or
+// (for a revoke-all call) while the account has a live Unlimited fee returns
 // ErrPlanIdempotencyConflict.
 func (s *Store) RevokeUnlimited(ctx context.Context, in RevokeUnlimitedInput, now time.Time) (RevokeUnlimitedResult, error) {
 	in.AccountID = strings.TrimSpace(in.AccountID)
@@ -703,15 +704,15 @@ func (s *Store) RevokeUnlimited(ctx context.Context, in RevokeUnlimitedInput, no
 	out := RevokeUnlimitedResult{AccountID: in.AccountID}
 	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		if in.IdempotencyKey != "" {
-			var n, restored, otherReason, minRestore, maxCharge, sameCharge int64
+			var n, restored, otherReason, minRestore, sameCharge int64
 			if err := conn.QueryRowContext(ctx, `
 SELECT COUNT(*), COALESCE(SUM(restore_credits), 0),
        COALESCE(SUM(CASE WHEN reason <> ? THEN 1 ELSE 0 END), 0),
-       COALESCE(MIN(restore_credits), 0), COALESCE(MAX(charge_id), 0),
+       COALESCE(MIN(restore_credits), 0),
        COALESCE(SUM(CASE WHEN charge_id = ? THEN 1 ELSE 0 END), 0)
   FROM plan_fee_revocations
  WHERE account_id = ? AND idempotency_key = ?`,
-				in.Reason, in.ChargeID, in.AccountID, in.IdempotencyKey).Scan(&n, &restored, &otherReason, &minRestore, &maxCharge, &sameCharge); err != nil {
+				in.Reason, in.ChargeID, in.AccountID, in.IdempotencyKey).Scan(&n, &restored, &otherReason, &minRestore, &sameCharge); err != nil {
 				return fmt.Errorf("unlimited plan: revoke idempotency lookup: %w", err)
 			}
 			if n > 0 {
@@ -720,21 +721,23 @@ SELECT COUNT(*), COALESCE(SUM(restore_credits), 0),
 				if otherReason != 0 || in.RestoreCredits != (minRestore > 0) {
 					return ErrPlanIdempotencyConflict
 				}
-				// A replay names the same charge, and a key is not reused for
-				// a period bought after that call: answering with the old
-				// result would leave the newer fee live.
+				// A replay names the same charge as the keyed call.
 				if in.ChargeID > 0 && sameCharge == 0 {
 					return ErrPlanIdempotencyConflict
 				}
-				var newer int
-				if err := conn.QueryRowContext(ctx, `
+				// A revoke-all call left no live fee behind, so a live fee now
+				// means a period bought since: the key cannot answer for it.
+				if in.ChargeID == 0 {
+					var live int
+					if err := conn.QueryRowContext(ctx, `
 SELECT EXISTS(SELECT 1 FROM plan_fee_charges
- WHERE account_id = ? AND tier = 'unlimited' AND id > ? AND period_end_ms > ? AND `+unrevokedFeeSQL+`)`,
-					in.AccountID, maxCharge, nowUTC.UnixMilli()).Scan(&newer); err != nil {
-					return fmt.Errorf("unlimited plan: revoke idempotency newer lookup: %w", err)
-				}
-				if newer != 0 && in.ChargeID == 0 {
-					return ErrPlanIdempotencyConflict
+ WHERE account_id = ? AND tier = 'unlimited' AND period_end_ms > ? AND `+unrevokedFeeSQL+`)`,
+						in.AccountID, nowUTC.UnixMilli()).Scan(&live); err != nil {
+						return fmt.Errorf("unlimited plan: revoke idempotency live lookup: %w", err)
+					}
+					if live != 0 {
+						return ErrPlanIdempotencyConflict
+					}
 				}
 				out.RevokedCount, out.RestoredCredits = n, restored
 				st, err := unlimitedStatusTx(ctx, conn, cfg, in.AccountID, nowUTC)

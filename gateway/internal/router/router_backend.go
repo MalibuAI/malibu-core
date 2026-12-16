@@ -2736,6 +2736,8 @@ func (s *Server) tryRoutedSpilloverChatWithPolicy(
 	}
 	// Preserve buyer-supplied Idempotency-Key deterministically across WS ->
 	// routed spillover so replays dedupe cleanly (409) without double-charging.
+	origReqID := requestID(r)
+	rewroteReqIDHeader := false
 	if idemKey := strings.TrimSpace(r.Header.Get("Idempotency-Key")); idemKey != "" &&
 		requestIDClass(r) == retry503RequestIDClassGatewayGenerated {
 		routedReqID := deterministicRoutedIdempotencyRequestID(subject.AccountID, idemKey)
@@ -2743,6 +2745,7 @@ func (s *Server) tryRoutedSpilloverChatWithPolicy(
 			routedReqID += curID[strings.Index(curID, ":fb:"):]
 		} else {
 			w.Header().Set("X-Request-ID", routedReqID)
+			rewroteReqIDHeader = true
 		}
 		if routedReqID != requestID(r) {
 			// Rebound to deterministic routedReqID: claim local dedupe for
@@ -2752,7 +2755,11 @@ func (s *Server) tryRoutedSpilloverChatWithPolicy(
 		}
 		r = r.WithContext(context.WithValue(r.Context(), requestIDKey{}, routedReqID))
 	}
-	return s.dispatchRoutedChatWithPolicy(w, r, modelCfg, subject, rawBody, chat, demand, true, false, claimLocalReservation, onCommit, p)
+	ok := s.dispatchRoutedChatWithPolicy(w, r, modelCfg, subject, rawBody, chat, demand, true, false, claimLocalReservation, onCommit, p)
+	if !ok && rewroteReqIDHeader && origReqID != "" {
+		w.Header().Set("X-Request-ID", origReqID)
+	}
+	return ok
 }
 
 // routedLaneRefusal is a SPEC-006-R030 fail-closed refusal for a request
@@ -2839,6 +2846,7 @@ func (t *routedWriteTracker) Write(p []byte) (int, error) {
 }
 
 func (t *routedWriteTracker) Flush() {
+	t.committed.Store(true)
 	if f, ok := t.ResponseWriter.(http.Flusher); ok {
 		f.Flush()
 	}

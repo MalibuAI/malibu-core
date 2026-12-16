@@ -258,4 +258,7 @@ func TestUpstreamToWSFailoverSingleSettlementAndNoPingPong(t *testing.T) {
 	if coordChatHits.Load() != 0 {
 		t.Fatalf("partial SSE stream must never fail over to WS pool, got coordChatHits=%d", coordChatHits.Load())
 	}
+	if !strings.Contains(streamRec.Body.String(), "partial") {
+		t.Fatalf("partial SSE chunk missing from response: %s", streamRec.Body.String())
+	}
 }

@@ -1,6 +1,6 @@
 # SPEC-056 - Seller API-Key & Quota Marketplace
 
-**Version:** 0.4.11
+**Version:** 0.4.12
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/MalibuAI/malibu-core/issues/212
@@ -9,7 +9,7 @@ Issue: https://github.com/MalibuAI/malibu-core/issues/212
 {
   "spec_id": "SPEC-056",
   "title": "Seller API-Key & Quota Marketplace",
-  "version": "0.4.11",
+  "version": "0.4.12",
   "path": "specs/SPEC-056-seller-marketplace.md",
   "status": "draft",
   "owner": "@Augustas11",
@@ -26,7 +26,7 @@ Issue: https://github.com/MalibuAI/malibu-core/issues/212
     "verdict": "DECISION_REQUIRED",
     "owner": "@Augustas11",
     "issue": "https://github.com/Augustas11/macprovider/issues/2804",
-    "rationale": "SPEC-056 v0.4.11 adds discount pricing (whole-number 5-80% off the rate card, per model, 5% minimum fee) and server-enforced resale acknowledgements stored per offer (R003, R004), on main, not deployed. v0.4.10: the probe and passive health tell an out-of-quota provider account from a rate limit (R002, R004), on main, not deployed. v0.4.9: the Gateway R009 stolen-key report route and automatic freeze are on main, not deployed. v0.4.8: the Gateway R008 deny list is on main, not deployed. v0.4.7 lists in GET /v1/seller/providers only providers a seller can use now (R002). v0.4.6: the vault, allowlist, prober, order book, seller routing, /v1/seller/* routes and startup wiring (seller_marketplace.enabled, seller_marketplace_off kill switch) are on main with the Coordinator seller ledger (SPEC-005 Appendix H). v0.4.1 permits self_serve: true in prod under the open-beta override. v0.4.0 adds partner and open tracks, trust levels, holds and ceilings (R007), R008 and R009. On main, not deployed: the Coordinator tracks, holds and caps (v0.4.2), freeze, unfreeze and void (v0.4.3), the moving-up job (v0.4.4), the Gateway ledger reads with the seller-facing frozen flag (v0.4.5), and the Gateway order book use of R007 with ceilings and the self_serve startup gate (v0.4.6). Not implemented: R008 provider-account binding and the R009 freeze notice email."
+    "rationale": "SPEC-056 v0.4.12 adds Console session keys (24 h TTL, oldest-session eviction at the 20-key cap) and DELETE /v1/seller/auth/keys/current (R003), on main, not deployed. v0.4.11 adds discount pricing (whole-number 5-80% off the rate card, per model, 5% minimum fee) and server-enforced resale acknowledgements stored per offer (R003, R004), on main, not deployed. v0.4.10: the probe and passive health tell an out-of-quota provider account from a rate limit (R002, R004), on main, not deployed. v0.4.9: the Gateway R009 stolen-key report route and automatic freeze are on main, not deployed. v0.4.8: the Gateway R008 deny list is on main, not deployed. v0.4.7 lists in GET /v1/seller/providers only providers a seller can use now (R002). v0.4.6: the vault, allowlist, prober, order book, seller routing, /v1/seller/* routes and startup wiring (seller_marketplace.enabled, seller_marketplace_off kill switch) are on main with the Coordinator seller ledger (SPEC-005 Appendix H). v0.4.1 permits self_serve: true in prod under the open-beta override. v0.4.0 adds partner and open tracks, trust levels, holds and ceilings (R007), R008 and R009. On main, not deployed: the Coordinator tracks, holds and caps (v0.4.2), freeze, unfreeze and void (v0.4.3), the moving-up job (v0.4.4), the Gateway ledger reads with the seller-facing frozen flag (v0.4.5), and the Gateway order book use of R007 with ceilings and the self_serve startup gate (v0.4.6). Not implemented: R008 provider-account binding and the R009 freeze notice email."
   }
 }
 ```
@@ -156,6 +156,7 @@ Contract for the public routes. On `main` since v0.2.0; no environment enables t
 | `GET` | `/v1/seller/providers` | Usable allowlist entries from R002, with model display names |
 | `POST` | `/v1/seller/auth/challenge` | SIWE challenge for programmatic sellers |
 | `POST` | `/v1/seller/auth/keys` | Verify SIWE, mint a scoped `ml_seller_` key |
+| `DELETE` | `/v1/seller/auth/keys/current` | Revoke the presented `ml_seller_` key (Sign out) |
 | `POST` | `/v1/seller/discover` | Live probe per candidate model (R002) |
 | `POST` | `/v1/seller/offers` | Create an offer (`discount_percent` or pricing mode, `cap_daily_usd`, resale acknowledgements) |
 | `GET` | `/v1/seller/offers` | List offers with status, health and cap usage |
@@ -191,7 +192,22 @@ Contract for the public routes. On `main` since v0.2.0; no environment enables t
   cookies or the URL. Script injected into the page could read the key from
   memory as easily as from `sessionStorage`, and the key can only withdraw to
   the wallet bound when it was minted, so memory-only storage would cost a
-  signature on every reload for little protection. A seller who signs up this way is on the `open`
+  signature on every reload for little protection.
+- **Session keys and revoke (v0.4.12).** A key minted with `session: true`,
+  or with the label `Malibu Console` (what the Console sends), is a session
+  key: it expires 24 h after minting and the mint answer carries
+  `expires_at`. Other keys never expire. An account holds at most 20 live
+  keys; expired and revoked keys do not count. Minting a session key at the
+  cap revokes the account's oldest live session keys to make room, so a
+  Console seller is never locked out; minting another key at the cap, or a
+  session key when every live key is permanent, is refused with
+  `409 too_many_seller_keys`. `DELETE /v1/seller/auth/keys/current` accepts
+  only an `ml_seller_` bearer and revokes that key (`200 {"revoked": true,
+  "key_id"}`); any other bearer, or a revoked or expired key, gets
+  `401 invalid_seller_key`. The Console calls it on Sign out and ignores a
+  failure. An expired or revoked key gets `401 invalid_seller_key` on every
+  seller route, which ends the Console session. Upgrading gives existing active
+  `Malibu Console` keys the same 24 h lifetime from their creation time. A seller who signs up this way is on the `open`
   track (R007), so while `seller_marketplace.self_serve` is `false` they can
   sign in but cannot list offers. Seller abuse controls rest on R007-R009,
   not on the sign-in method.
@@ -766,6 +782,11 @@ None yet.
 
 ## 8. Changelog and history
 
+- 0.4.12 (2026-12-16): Console session keys (label `Malibu Console` or
+  `session: true`) expire after 24 h and at the 20-key cap evict the oldest
+  session keys; expired keys free their slot. `DELETE
+  /v1/seller/auth/keys/current` revokes the bearer key (R003). On `main`,
+  not deployed.
 - 0.4.11 (2026-12-16): Discount pricing and resale acknowledgements (R003,
   R004). Offers price by whole-number `discount_percent` 5-80 (pre-filled 50),
   per model on bulk create (`model_discounts`); `cost_multiplier` widens to

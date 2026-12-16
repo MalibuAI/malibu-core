@@ -172,6 +172,7 @@ func (s *Server) mountSellerRoutes(mux *http.ServeMux) {
 	route("/v1/seller/providers", http.MethodGet)
 	route("/v1/seller/auth/challenge", http.MethodPost)
 	route("/v1/seller/auth/keys", http.MethodPost)
+	route("/v1/seller/auth/keys/current", http.MethodDelete)
 	route("/v1/seller/reports/stolen-key", http.MethodPost)
 	// Operator R008 deny list and R009 report cases (operator bearer).
 	mux.HandleFunc("/admin/seller/reports", s.handleAdminSellerReports)
@@ -228,6 +229,9 @@ func (s *Server) sellerRoute(methods []string) http.Handler {
 			return
 		case "auth/keys":
 			s.handleSellerMintKey(w, r, sm)
+			return
+		case "auth/keys/current":
+			s.handleSellerRevokeCurrentKey(w, r, sm)
 			return
 		case "reports/stolen-key":
 			s.handleSellerStolenKeyReport(w, r, sm)
@@ -299,7 +303,7 @@ func sellerListingRequest(path string, r *http.Request) bool {
 // withdraw.
 func (s *Server) authenticateSeller(w http.ResponseWriter, r *http.Request, sm *SellerMarket) (sellerAuth, bool) {
 	if token, _ := extractBearerToken(r.Header.Get("Authorization")); sellermarket.IsSellerAPIKey(token) {
-		key, found, err := sellermarket.ValidateSellerAPIKey(r.Context(), sm.Store, token)
+		key, found, err := sellermarket.ValidateSellerAPIKey(r.Context(), sm.Store, token, s.now().UTC())
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "server_error", "seller_auth_failed", "Could not validate seller API key")
 			return sellerAuth{}, false
@@ -470,11 +474,12 @@ func (s *Server) handleSellerMintKey(w http.ResponseWriter, r *http.Request, sm 
 		Nonce     string `json:"nonce"`
 		Signature string `json:"signature"`
 		Label     string `json:"label,omitempty"`
+		Session   bool   `json:"session,omitempty"`
 	}
 	if !decodeSellerJSON(w, r, &req, false) {
 		return
 	}
-	token, key, err := sellermarket.VerifySIWEAndMintKey(r.Context(), sm.Store, req.Address, req.Nonce, req.Signature, req.Label, s.now().UTC())
+	token, key, evicted, err := sellermarket.VerifySIWEAndMintKey(r.Context(), sm.Store, req.Address, req.Nonce, req.Signature, req.Label, req.Session, s.now().UTC())
 	if errors.Is(err, sellermarket.ErrTooManySellerKeys) {
 		writeError(w, http.StatusConflict, "invalid_request_error", "too_many_seller_keys", "Too many active seller keys for this wallet")
 		return
@@ -482,6 +487,9 @@ func (s *Server) handleSellerMintKey(w http.ResponseWriter, r *http.Request, sm 
 	if err != nil {
 		writeSIWEError(w, err)
 		return
+	}
+	if len(evicted) > 0 {
+		slog.Info("seller session keys evicted at the key cap", "request_id", requestID(r), "seller_account_id", key.SellerAccount, "evicted", len(evicted))
 	}
 	bound := false
 	if current, ok := boundWallet(r.Context(), sm, key.SellerAccount); ok && strings.EqualFold(current, key.WalletAddress) {
@@ -495,11 +503,41 @@ func (s *Server) handleSellerMintKey(w http.ResponseWriter, r *http.Request, sm 
 			slog.Warn("seller wallet bind after key mint failed", "request_id", requestID(r), "error", err)
 		}
 	}
-	writeJSON(w, http.StatusCreated, map[string]any{
+	out := map[string]any{
 		"api_key": token, "key_id": key.ID, "key_prefix": key.KeyPrefix, "seller_account_id": key.SellerAccount,
 		"wallet_address": key.WalletAddress, "payout_wallet_bound": bound, "scope": "seller_only",
 		"created_at": key.CreatedAt.UTC().Format(time.RFC3339),
-	})
+	}
+	if !key.ExpiresAt.IsZero() {
+		out["expires_at"] = key.ExpiresAt.UTC().Format(time.RFC3339)
+	}
+	writeJSON(w, http.StatusCreated, out)
+}
+
+// handleSellerRevokeCurrentKey: DELETE /v1/seller/auth/keys/current revokes
+// the ml_seller_ key presented as the bearer (Console Sign out). Only that
+// key is accepted: a Console account session cannot revoke seller keys here.
+func (s *Server) handleSellerRevokeCurrentKey(w http.ResponseWriter, r *http.Request, sm *SellerMarket) {
+	token, _ := extractBearerToken(r.Header.Get("Authorization"))
+	key, found, err := sellermarket.ValidateSellerAPIKey(r.Context(), sm.Store, token, s.now().UTC())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "server_error", "seller_auth_failed", "Could not validate seller API key")
+		return
+	}
+	if !found {
+		writeError(w, http.StatusUnauthorized, "authentication_error", "invalid_seller_key", "Present the ml_seller_ key to revoke; it is invalid, expired or already revoked")
+		return
+	}
+	switch err := sm.Store.RevokeSellerAPIKeyByHash(r.Context(), key.KeyHash, s.now().UTC()); {
+	case errors.Is(err, sellermarket.ErrSellerKeyNotFound):
+		writeError(w, http.StatusUnauthorized, "authentication_error", "invalid_seller_key", "Present the ml_seller_ key to revoke; it is invalid, expired or already revoked")
+		return
+	case err != nil:
+		writeError(w, http.StatusInternalServerError, "server_error", "seller_auth_failed", "Could not revoke the seller API key")
+		return
+	}
+	slog.Info("seller key revoked by its bearer", "request_id", requestID(r), "seller_account_id", key.SellerAccount, "key_id", key.ID)
+	writeJSON(w, http.StatusOK, map[string]any{"revoked": true, "key_id": key.ID})
 }
 
 func writeProbeRateLimited(w http.ResponseWriter) {

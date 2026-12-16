@@ -223,3 +223,22 @@ set `max_discount_percent` back to 50 and pause every offer with
 `pricing_mode = 'cost_multiplier' AND cost_multiplier_bps < 5000`. Do the
 pause on a v0.4.11 colour (or directly in the seller DB) before the older
 image takes traffic: the older image refuses any update to such an offer.
+
+## 10. Seller session keys and Sign out (SPEC-056 v0.4.12)
+
+Console wallet sign-ins mint keys labelled `Malibu Console`. From v0.4.12
+they expire after 24 h, and at the 20-key cap a new one revokes the oldest
+session key instead of failing with `too_many_seller_keys`. Keys minted
+with any other label (CLI, agents) never expire and are refused at the cap,
+as before. The Console revokes its key on Sign out with
+`DELETE /v1/seller/auth/keys/current`.
+
+- **Mixed colours.** An older image ignores expiry: it still accepts an
+  expired session key and counts it toward the cap. Revoked keys (Sign out
+  or eviction) are refused on every colour. Keep the overlap short.
+- **Existing keys.** The first v0.4.12 start adds the `expires_at` column
+  and gives every active `Malibu Console` key an expiry 24 h after its
+  creation time, so old Console keys stop counting toward the cap and a
+  locked-out Console seller can sign in again. Older keys with other labels
+  keep no expiry.
+- **Rollback.** The `expires_at` column stays and older images ignore it.

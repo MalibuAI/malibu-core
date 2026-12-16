@@ -17,12 +17,25 @@ func TestSellerProvidersPublicListHidesDeadEnds(t *testing.T) {
 		{ModelID: "qwen/qwen-4-35b-a3b-uncensored"},
 	}
 	out := publicSellerProviders(sellermarket.BuildCatalogProviders(hints))
+	wantVerified := map[string]bool{
+		"openai": true, "google_ai_studio": true, "openrouter": true,
+		"aws_bedrock_mantle": true, "venice": true, "together": true,
+		"groq": true, "alibaba_dashscope_cn": true,
+		"akashml": false, "concentrate": false, "bankr": false,
+		"uncensored_ai": false, "mordiem": false, "engy": false, "capminal": false,
+	}
 	listed := map[string]bool{}
 	for _, p := range out {
 		id, _ := p["id"].(string)
 		listed[id] = true
 		if live, _ := p["live_routing_supported"].(bool); !live {
 			t.Errorf("%s listed without live routing", id)
+		}
+		verified, ok := p["verified"].(bool)
+		if !ok {
+			t.Errorf("%s missing boolean verified flag: %v", id, p["verified"])
+		} else if want, known := wantVerified[id]; known && verified != want {
+			t.Errorf("%s verified = %v, want %v", id, verified, want)
 		}
 		models, _ := p["supported_models"].([]map[string]string)
 		if len(models) == 0 {
@@ -40,13 +53,17 @@ func TestSellerProvidersPublicListHidesDeadEnds(t *testing.T) {
 	if listed["anthropic"] {
 		t.Error("direct Anthropic is not open for live routing and must not be listed")
 	}
-	// Moonshot, Z.ai, DeepSeek and Fireworks have no model from these hints.
-	for _, id := range []string{"moonshot", "zai", "deepseek", "fireworks"} {
+	// Moonshot, Z.ai, Z.ai Coding, DeepSeek, Fireworks, Mistral and Meta have no model from these hints.
+	for _, id := range []string{"moonshot", "zai", "zai_coding", "deepseek", "fireworks", "mistral", "meta_llama"} {
 		if listed[id] {
 			t.Errorf("%s listed with no live catalog model", id)
 		}
 	}
-	for _, id := range []string{"openai", "google_ai_studio", "openrouter", "aws_bedrock_mantle", "venice", "together"} {
+	for _, id := range []string{
+		"openai", "google_ai_studio", "openrouter", "aws_bedrock_mantle", "venice", "together",
+		"groq", "alibaba_dashscope_cn", "akashml", "concentrate", "bankr",
+		"uncensored_ai", "mordiem", "engy", "capminal",
+	} {
 		if !listed[id] {
 			t.Errorf("%s missing from the public list", id)
 		}
@@ -62,11 +79,36 @@ func TestSellerProvidersPublicListHidesDeadEnds(t *testing.T) {
 func TestSellerProvidersPublicListNeedsLiveRouting(t *testing.T) {
 	models := []sellermarket.ProviderModel{{ModelID: "anthropic/claude-opus-5.5", DisplayName: "Claude Opus 5.5"}}
 	specs := []sellermarket.ProviderSpec{
-		{ID: "anthropic", LiveRoutingSupported: false, SupportedModels: models},
-		{ID: "openrouter", LiveRoutingSupported: true, SupportedModels: models},
+		{ID: "anthropic", LiveRoutingSupported: false, Verified: false, SupportedModels: models},
+		{ID: "openrouter", LiveRoutingSupported: true, Verified: true, SupportedModels: models},
+		{ID: "community_router", LiveRoutingSupported: true, Verified: false, SupportedModels: models},
 	}
 	out := publicSellerProviders(specs)
-	if len(out) != 1 || out[0]["id"] != "openrouter" {
-		t.Fatalf("want only openrouter listed, got %v", out)
+	if len(out) != 2 || out[0]["id"] != "openrouter" || out[0]["verified"] != true || out[1]["id"] != "community_router" || out[1]["verified"] != false {
+		t.Fatalf("want openrouter(verified=true) and community_router(verified=false), got %v", out)
+	}
+
+	// Verify the remaining direct/specialized labs also emit verified=true when they have a matching catalog model.
+	allHints := []sellermarket.CatalogModelHint{
+		{ModelID: "z-ai/glm-5.3"},
+		{ModelID: "moonshotai/kimi-k3"},
+		{ModelID: "deepseek/deepseek-v4"},
+		{ModelID: "mistralai/mistral-large"},
+		{ModelID: "meta-llama/llama-3.1-8b-instruct"},
+	}
+	allOut := publicSellerProviders(sellermarket.BuildCatalogProviders(allHints))
+	gotVerified := map[string]bool{}
+	for _, p := range allOut {
+		id, _ := p["id"].(string)
+		v, ok := p["verified"].(bool)
+		if !ok {
+			t.Fatalf("%s missing boolean verified flag", id)
+		}
+		gotVerified[id] = v
+	}
+	for _, id := range []string{"zai", "zai_coding", "moonshot", "deepseek", "fireworks", "mistral", "meta_llama"} {
+		if !gotVerified[id] {
+			t.Errorf("%s expected listed with verified=true, got %v", id, gotVerified[id])
+		}
 	}
 }

@@ -373,8 +373,9 @@ func publicSellerProviders(specs []sellermarket.ProviderSpec) []map[string]any {
 		}
 		out = append(out, map[string]any{
 			"id": p.ID, "name": p.Name, "category": p.Category, "base_url": p.BaseURL,
-			"live_routing_supported": p.LiveRoutingSupported, "key_prefix_hint": p.KeyPrefixHint,
-			"requires_region": p.RequiresRegion, "allowed_regions": p.AllowedRegions, "supported_models": models,
+			"live_routing_supported": p.LiveRoutingSupported, "verified": p.Verified,
+			"key_prefix_hint": p.KeyPrefixHint, "requires_region": p.RequiresRegion,
+			"allowed_regions": p.AllowedRegions, "supported_models": models,
 		})
 	}
 	return out

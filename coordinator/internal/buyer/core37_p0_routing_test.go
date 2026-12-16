@@ -324,4 +324,16 @@ func TestSelectProviderEnforcesResponseFormatAndReasoningEffortCapabilities(t *t
 	if _, err := s.selectProviderExcluding(context.Background(), "rid-re-pin", reReq, pinHdr, nil, "2026-10-13", &forwardState{}); err == nil || err.code != "unsupported_reasoning_effort" {
 		t.Fatalf("pinned external reasoning_effort err = %+v, want unsupported_reasoning_effort", err)
 	}
+
+	// 4. Requesting an absent/unserved model with tool_choice, response_format,
+	// or reasoning_effort must not produce a spurious 400 capability error.
+	for _, unserved := range []chatRequest{
+		{Model: "unserved-model", toolSelection: &toolSelectionPolicy{mode: "required"}, raw: []byte(`{"model":"unserved-model","tool_choice":"required","messages":[{"role":"user","content":"hi"}]}`)},
+		{Model: "unserved-model", structuredOutput: true, raw: []byte(`{"model":"unserved-model","response_format":{"type":"json_object"},"messages":[{"role":"user","content":"hi"}]}`)},
+		{Model: "unserved-model", raw: []byte(`{"model":"unserved-model","reasoning_effort":"high","messages":[{"role":"user","content":"hi"}]}`)},
+	} {
+		if _, err := s.selectProviderExcluding(context.Background(), "rid-unserved", unserved, http.Header{}, nil, "2026-10-13", &forwardState{}); err == nil || err.status == http.StatusBadRequest {
+			t.Fatalf("unserved model must not return 400 capability error, got %+v", err)
+		}
+	}
 }

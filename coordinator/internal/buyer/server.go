@@ -9133,10 +9133,12 @@ func (s *Server) selectProviderExcluding(ctx context.Context, requestID string, 
 				}
 			}
 		}
-		if len(compatible) == 0 || (matchedBefore > 0 && matchedAfter == 0) {
-			return pool.Provider{}, unsupportedToolChoiceRouteError()
+		if matchedBefore > 0 {
+			if matchedAfter == 0 {
+				return pool.Provider{}, unsupportedToolChoiceRouteError()
+			}
+			providers = compatible
 		}
-		providers = compatible
 	}
 	if req.structuredOutput {
 		matchedBefore := 0
@@ -9154,10 +9156,12 @@ func (s *Server) selectProviderExcluding(ctx context.Context, requestID string, 
 				}
 			}
 		}
-		if matchedBefore > 0 && matchedAfter == 0 {
-			return pool.Provider{}, unsupportedResponseFormatRouteError()
+		if matchedBefore > 0 {
+			if matchedAfter == 0 {
+				return pool.Provider{}, unsupportedResponseFormatRouteError()
+			}
+			providers = compatible
 		}
-		providers = compatible
 	}
 	if requiresReasoningEffort {
 		matchedBefore := 0
@@ -9175,10 +9179,12 @@ func (s *Server) selectProviderExcluding(ctx context.Context, requestID string, 
 				}
 			}
 		}
-		if matchedBefore > 0 && matchedAfter == 0 {
-			return pool.Provider{}, unsupportedReasoningEffortRouteError()
+		if matchedBefore > 0 {
+			if matchedAfter == 0 {
+				return pool.Provider{}, unsupportedReasoningEffortRouteError()
+			}
+			providers = compatible
 		}
-		providers = compatible
 	}
 	if compatible, rejected := filterProbedCapabilityCandidatesForModel(providers, req, func(p pool.Provider) bool {
 		return s.providerMatchesRequest(p, req.Model, class)
@@ -11277,6 +11283,37 @@ func addContextTokens(promptTokens, maxOutputTokens int) int {
 	return promptTokens + maxOutputTokens
 }
 
+// parseExplicitRequestMaxTokens extracts the maximum validated explicit output
+// token budget from max_tokens and/or max_completion_tokens in a raw JSON body.
+// Shared by effectiveRequestMaxTokens and streamingRequestOutputHardByteCeiling
+// so context reservation and output-byte clamping use identical precedence.
+func parseExplicitRequestMaxTokens(body []byte) (int64, bool) {
+	if len(body) == 0 || (!bytes.Contains(body, []byte(`"max_tokens"`)) && !bytes.Contains(body, []byte(`"max_completion_tokens"`))) {
+		return 0, false
+	}
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber()
+	var parsed struct {
+		MaxTokens           *json.Number `json:"max_tokens"`
+		MaxCompletionTokens *json.Number `json:"max_completion_tokens"`
+	}
+	if err := dec.Decode(&parsed); err != nil {
+		return 0, false
+	}
+	maxTokens, ok := int64(0), false
+	for _, rawNum := range []*json.Number{parsed.MaxTokens, parsed.MaxCompletionTokens} {
+		if rawNum == nil {
+			continue
+		}
+		if v, valid := validatedTokenCount(rawNum); valid {
+			if !ok || v > maxTokens {
+				maxTokens, ok = v, true
+			}
+		}
+	}
+	return maxTokens, ok
+}
+
 // effectiveRequestMaxTokens returns the request's explicit output-token budget
 // (taking the maximum of max_tokens and max_completion_tokens when both are
 // present), capped by the authenticated gateway ceiling header when present.
@@ -11288,30 +11325,15 @@ func effectiveRequestMaxTokens(req chatRequest, headers http.Header) int {
 	if maxTokens < 0 {
 		maxTokens = 0
 	}
-	if len(req.raw) > 0 && (bytes.Contains(req.raw, []byte(`"max_tokens"`)) || bytes.Contains(req.raw, []byte(`"max_completion_tokens"`))) {
-		dec := json.NewDecoder(bytes.NewReader(req.raw))
-		dec.UseNumber()
-		var parsed struct {
-			MaxTokens           *json.Number `json:"max_tokens"`
-			MaxCompletionTokens *json.Number `json:"max_completion_tokens"`
+	if v, ok := parseExplicitRequestMaxTokens(req.raw); ok && v > 0 {
+		var candidate int
+		if v > math.MaxInt {
+			candidate = math.MaxInt
+		} else {
+			candidate = int(v)
 		}
-		if err := dec.Decode(&parsed); err == nil {
-			for _, rawNum := range []*json.Number{parsed.MaxTokens, parsed.MaxCompletionTokens} {
-				if rawNum == nil {
-					continue
-				}
-				if v, ok := validatedTokenCount(rawNum); ok && v > 0 {
-					var candidate int
-					if v > math.MaxInt {
-						candidate = math.MaxInt
-					} else {
-						candidate = int(v)
-					}
-					if candidate > maxTokens {
-						maxTokens = candidate
-					}
-				}
-			}
+		if candidate > maxTokens {
+			maxTokens = candidate
 		}
 	}
 	if maxTokens > 0 && headers != nil {
@@ -11822,21 +11844,7 @@ func tokenPointersFromSSE(line []byte) (*int64, *int64, *int64) {
 // provider over-generation tripwire. A body without max_tokens takes the
 // header limit; with neither there is no ceiling.
 func streamingRequestOutputHardByteCeiling(body []byte, headers http.Header) int64 {
-	dec := json.NewDecoder(bytes.NewReader(body))
-	dec.UseNumber()
-	var req struct {
-		MaxTokens           *json.Number `json:"max_tokens"`
-		MaxCompletionTokens *json.Number `json:"max_completion_tokens"`
-	}
-	if err := dec.Decode(&req); err != nil {
-		return 0
-	}
-	maxTokens, ok := int64(0), false
-	if req.MaxTokens != nil {
-		maxTokens, ok = validatedTokenCount(req.MaxTokens)
-	} else if req.MaxCompletionTokens != nil {
-		maxTokens, ok = validatedTokenCount(req.MaxCompletionTokens)
-	}
+	maxTokens, ok := parseExplicitRequestMaxTokens(body)
 	if limit, limited, err := effectiveMaxOutputTokens(headers); err == nil && limited && (!ok || maxTokens > int64(limit)) {
 		maxTokens, ok = int64(limit), true
 	}

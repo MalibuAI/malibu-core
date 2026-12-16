@@ -97,7 +97,7 @@ func (s *Server) canServeBuildWithReasoning(p pool.Provider, req chatRequest, re
 	return p.MaxContextTokens >= requiredTokens && providerSupportsToolSelection(p, req.toolSelection) &&
 		p.SupportsAllProbedParams(p.ModelID, probed) &&
 		(!req.hasVision || s.providerSupportsVision(p)) &&
-		(!(req.multiTurnToolHistory || req.declaresTools) || providerToolGrammarEligible(p)) &&
+		(!req.multiTurnToolHistory || providerToolGrammarEligible(p)) &&
 		(!req.structuredOutput || providerSupportsResponseFormat(p)) &&
 		(!requiresReasoning || providerSupportsReasoningEffort(p))
 }

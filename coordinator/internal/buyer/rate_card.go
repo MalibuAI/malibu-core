@@ -175,7 +175,9 @@ func (s *Server) handleRateCard(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		if _, isRouted := served.routed[resolvedKey]; isRouted {
+		_, isRoutedExact := served.routed[resolvedKey]
+		_, isNativeExact := served.rewards.RateCard[resolvedKey]
+		if len(served.routed) > 0 && (isRoutedExact || (!isNativeExact && resolvedKey != "default")) {
 			w.Header().Set("Cache-Control", "no-store")
 			w.Header().Set("X-Malibu-Rate-Card-Merged", "routed")
 		} else {

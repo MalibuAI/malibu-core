@@ -158,10 +158,16 @@ func TestCuratedProvidersAndSSRFGuard(t *testing.T) {
 	if err := ValidateAllowlistedURL(byID["zai_coding"], byID["zai"].BaseURL); !errors.Is(err, ErrInvalidBaseURL) {
 		t.Errorf("expected zai_coding spec to reject zai path with ErrInvalidBaseURL, got %v", err)
 	}
-	if badZai, err := url.Parse("https://api.z.ai/api/other/v4/chat/completions"); err != nil {
-		t.Fatalf("parse bad zai url: %v", err)
-	} else if err := validateAllowlistedEndpointURL(badZai); !errors.Is(err, ErrSSRFBlocked) {
-		t.Errorf("expected transport allowlist to reject unallowlisted path on shared host api.z.ai, got %v", err)
+	for _, bad := range []string{
+		"https://api.z.ai/api/other/v4/chat/completions",
+		"https://api.z.ai/api/paas/v4evil/chat/completions",
+		"https://api.z.ai/api/coding/paas/v4evil/chat/completions",
+	} {
+		if badZai, err := url.Parse(bad); err != nil {
+			t.Fatalf("parse bad zai url %q: %v", bad, err)
+		} else if err := validateAllowlistedEndpointURL(badZai); !errors.Is(err, ErrSSRFBlocked) {
+			t.Errorf("expected transport allowlist to reject %q with ErrSSRFBlocked, got %v", bad, err)
+		}
 	}
 
 	// AWS Bedrock Mantle region validation; legacy removed IDs gcp_vertex and
@@ -306,6 +312,7 @@ func TestDynamicCatalogProviderMappingAndProtocolGuard(t *testing.T) {
 		{ModelID: "meta-llama/llama-3.1-8b-instruct", UpstreamID: "meta-llama/llama-3.1-8b-instruct"},
 		{ModelID: "mistralai/mistral-large", UpstreamID: "mistral-large"},
 		{ModelID: "qwen/qwen3-32b", UpstreamID: "qwen/qwen3-32b"},
+		{ModelID: "x-ai/grok-4.7", UpstreamID: "x-ai/grok-4.7"},
 		{ModelID: "acme/custom-model", UpstreamID: "acme-custom-v1"},
 	}
 	providers := BuildCatalogProviders(catalog)
@@ -354,6 +361,16 @@ func TestDynamicCatalogProviderMappingAndProtocolGuard(t *testing.T) {
 	if got := findUp(byID["concentrate"], "openai/gpt-6.2-astra"); got != "openai/gpt-6.2-astra" {
 		t.Fatalf("expected concentrate canonical model ID, got %q", got)
 	}
+	if got := findUp(byID["openrouter"], "x-ai/grok-4.7"); got != "x-ai/grok-4.7" {
+		t.Fatalf("expected openrouter canonical x-ai/grok-4.7, got %q", got)
+	}
+	// Groq must not receive Anthropic or DeepSeek models.
+	if got := findUp(byID["groq"], "anthropic/claude-opus-5.5"); got != "" {
+		t.Fatalf("expected groq not mapped to anthropic, got %q", got)
+	}
+	if got := findUp(byID["groq"], "deepseek/deepseek-v4"); got != "" {
+		t.Fatalf("expected groq not mapped to deepseek, got %q", got)
+	}
 	// Open-weights gateways (engy, uncensored_ai, akashml) must not be advertised for proprietary labs.
 	for _, ow := range []string{"engy", "uncensored_ai", "akashml"} {
 		if got := findUp(byID[ow], "anthropic/claude-opus-5.5"); got != "" {
@@ -361,6 +378,9 @@ func TestDynamicCatalogProviderMappingAndProtocolGuard(t *testing.T) {
 		}
 		if got := findUp(byID[ow], "openai/gpt-6.2-astra"); got != "" {
 			t.Fatalf("expected open-weights gateway %s not mapped to openai proprietary model, got %q", ow, got)
+		}
+		if got := findUp(byID[ow], "x-ai/grok-4.7"); got != "" {
+			t.Fatalf("expected open-weights gateway %s not mapped to x-ai, got %q", ow, got)
 		}
 	}
 	if got := findUp(byID["aws_bedrock_mantle"], "anthropic/claude-sonnet-4.6"); got != "anthropic.claude-sonnet-4-6-v1" {

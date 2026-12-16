@@ -666,16 +666,22 @@ func TestVerifiedNVIDIALoopback_ArtifactMinRAMAndHashGating(t *testing.T) {
 	}
 
 	// 2. NVIDIA artifact MinRAMGB (32 GB) > GPU VRAM (24 GB) even though Apple MLX row is 16 GB:
-	// must reject/sandbox fail-closed at admission.
+	// must admit strictly sandboxed and non-routable (never verified NVIDIA loopback).
 	oversized, ok := admit(mkHello("model-mlx16-gguf32", ggufTooBig32, compactRowID))
-	if ok && (!oversized.AdmissionSandboxed || oversized.VerifiedNVIDIALoopback || oversized.RoutingEligible()) {
+	if !ok {
+		t.Fatal("expected prepareProviderAdmission to return a sandboxed session for oversized llamacpp_loopback")
+	}
+	if !oversized.AdmissionSandboxed || oversized.VerifiedNVIDIALoopback || oversized.RoutingEligible() {
 		t.Fatalf("GGUF 32GB on 24GB GPU must stay sandboxed even when MLX row is 16GB: sandboxed=%v verifiedNV=%v routable=%v",
 			oversized.AdmissionSandboxed, oversized.VerifiedNVIDIALoopback, oversized.RoutingEligible())
 	}
 
 	// 3. Zero/missing artifact MinRAMGB (0 GB) must fail closed at admission and revalidation.
 	zeroRAM, ok := admit(mkHello("model-mlx16-gguf32", ggufZeroRAM, compactRowID))
-	if ok && (!zeroRAM.AdmissionSandboxed || zeroRAM.VerifiedNVIDIALoopback || zeroRAM.RoutingEligible()) {
+	if !ok {
+		t.Fatal("expected prepareProviderAdmission to return a sandboxed session for MinRAMGB=0 llamacpp_loopback")
+	}
+	if !zeroRAM.AdmissionSandboxed || zeroRAM.VerifiedNVIDIALoopback || zeroRAM.RoutingEligible() {
 		t.Fatalf("GGUF with MinRAMGB=0 must stay sandboxed fail-closed: sandboxed=%v verifiedNV=%v routable=%v",
 			zeroRAM.AdmissionSandboxed, zeroRAM.VerifiedNVIDIALoopback, zeroRAM.RoutingEligible())
 	}
@@ -720,5 +726,44 @@ func TestVerifiedNVIDIALoopback_ArtifactMinRAMAndHashGating(t *testing.T) {
 	srv.SetArtifactIdentitySets(map[string]*artifactidentity.Index{catalog.SHA256: revokedIdx})
 	if stale, reason := srv.verifiedNVIDIALoopbackStaleVerdict(context.Background(), *admitted); !stale || reason != "nvidia_artifact_unverified" {
 		t.Fatalf("revalidation after artifact revoked = (%v, %q), want (true, nvidia_artifact_unverified)", stale, reason)
+	}
+
+	// 5. Non-primary warm models on VerifiedNVIDIALoopback:
+	//    - secondary GGUF artifact MinRAMGB (20) <= GPU VRAM (24) < MLX row (32): allowed
+	//    - secondary warm model missing GGUF hash/algorithm: fails closed identically in warmModelsForPool & admissionCeilingRouteVerdict
+	//    - secondary GGUF artifact MinRAMGB (32) > GPU VRAM (24): fails closed
+	restoredIdx, err := artifactidentity.New(admitted.ArtifactIdentity.Provenance, members)
+	if err != nil {
+		t.Fatalf("artifactidentity.New(restored): %v", err)
+	}
+	srv.SetArtifactIdentitySets(map[string]*artifactidentity.Index{catalog.SHA256: restoredIdx})
+
+	warmFits := mkHello("model-mlx32-gguf20", ggufFits24, smallRowID)
+	warmFits.WarmModels = []pool.WarmModel{
+		{ModelID: "model-mlx32-gguf20", State: pool.WarmModelWarm, Primary: true, Pinned: true, SlotsTotal: 2, SlotsFree: 2},
+		{ModelID: "model-mlx32-gguf20", State: pool.WarmModelWarm, SlotsTotal: 1, SlotsFree: 1, ModelHash: ggufFits24, ModelHashAlgorithm: modelidentity.GGUFFileV1},
+	}
+	warmFitsEntry, ok := admit(warmFits)
+	if !ok || warmFitsEntry.AdmissionCeilingExcluded || !warmFitsEntry.RoutingEligible() {
+		t.Fatalf("expected non-primary GGUF 20GB warm model on 24GB GPU to pass ceiling: ok=%v excluded=%v routable=%v",
+			ok, warmFitsEntry.AdmissionCeilingExcluded, warmFitsEntry.RoutingEligible())
+	}
+	if len(warmFitsEntry.WarmModels) < 2 || !warmFitsEntry.WarmModels[1].CatalogMinRAMKnown || warmFitsEntry.WarmModels[1].CatalogMinRAMGB != 20 {
+		t.Fatalf("warmModelsForPool secondary GGUF MinRAMGB = (%v, %d), want (true, 20)",
+			warmFitsEntry.WarmModels[1].CatalogMinRAMKnown, warmFitsEntry.WarmModels[1].CatalogMinRAMGB)
+	}
+
+	warmNoHash := mkHello("model-mlx32-gguf20", ggufFits24, smallRowID)
+	warmNoHash.WarmModels = []pool.WarmModel{
+		{ModelID: "model-mlx32-gguf20", State: pool.WarmModelWarm, Primary: true, Pinned: true, SlotsTotal: 2, SlotsFree: 2},
+		{ModelID: "model-mlx16-gguf32", State: pool.WarmModelWarm, SlotsTotal: 1, SlotsFree: 1}, // missing hash/alg
+	}
+	warmNoHashEntry, ok := admit(warmNoHash)
+	if !ok || !warmNoHashEntry.AdmissionCeilingExcluded || warmNoHashEntry.RoutingEligible() {
+		t.Fatalf("non-primary warm model without GGUF identity must fail closed: ok=%v excluded=%v routable=%v",
+			ok, warmNoHashEntry.AdmissionCeilingExcluded, warmNoHashEntry.RoutingEligible())
+	}
+	if len(warmNoHashEntry.WarmModels) < 2 || warmNoHashEntry.WarmModels[1].CatalogMinRAMKnown {
+		t.Fatalf("warmModelsForPool must leave CatalogMinRAMKnown=false for unhashed secondary warm model: %+v", warmNoHashEntry.WarmModels[1])
 	}
 }

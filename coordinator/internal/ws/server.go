@@ -7741,6 +7741,10 @@ func (s *Server) admissionCeilingRouteVerdict(provider pool.Provider) admissionC
 		if member.MinRAMGB > provider.MaxAdmittedMinRAMGB {
 			return admissionCeilingRouteVerdict{excluded: true, reason: "autotune_model_cap_exceeded", claimedMinRAMGB: member.MinRAMGB}
 		}
+		// VerifiedNVIDIALoopback non-primary warm models must each carry a
+		// verified GGUF artifact identity (macprovider.gguf-file.v1 + hash).
+		// Missing/unverified warm-model identities fail closed here identically
+		// to warmModelsForPool setting CatalogMinRAMKnown=false.
 		for _, wm := range provider.WarmModels {
 			if wm.Primary {
 				continue

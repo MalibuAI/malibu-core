@@ -70,7 +70,7 @@ func TestValidateRoutedRateCardAgainstFeeds(t *testing.T) {
 		colliding := config.RoutedRateCard{
 			key: runtimeParityEntry(1000, 500, 2000),
 		}
-		if err := ValidateRoutedRateCardAgainstFeeds(feeds, colliding); err == nil || !strings.Contains(err.Error(), "collides with native") {
+		if err := ValidateRoutedRateCardAgainstFeeds(feeds, colliding, rewards.RateCard); err == nil || !strings.Contains(err.Error(), "collides with native") {
 			t.Fatalf("key %q: expected native collision error, got %v", key, err)
 		}
 	}

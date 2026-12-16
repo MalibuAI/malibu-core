@@ -39,6 +39,9 @@ func (c RoutedRateCard) Validate() error {
 		if model == "" || model != norm || model == "default" || len(model) > 256 {
 			return fmt.Errorf("billing.routed_rate_card: model key %q must be a lowercase, trimmed, non-default id", model)
 		}
+		if strings.HasPrefix(model, "malibu/") {
+			return fmt.Errorf("billing.routed_rate_card: model key %q must not carry a malibu/ prefix", model)
+		}
 		entry := c[model]
 		cacheRate := entry.EffectivePromptCacheHitCreditsPerMtok()
 		if entry.PromptCreditsPerMtok < 0 || entry.CompletionCreditsPerMtok < 0 || cacheRate < 0 {

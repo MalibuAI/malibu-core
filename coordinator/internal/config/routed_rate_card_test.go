@@ -33,6 +33,7 @@ func TestRoutedRateCardValidateAndDigest(t *testing.T) {
 		"default key":         {"default": {PromptCreditsPerMtok: 10, CompletionCreditsPerMtok: 20}},
 		"uppercase key":       {"Grok-4.7": {PromptCreditsPerMtok: 10, CompletionCreditsPerMtok: 20}},
 		"padded key":          {" grok-4.7": {PromptCreditsPerMtok: 10, CompletionCreditsPerMtok: 20}},
+		"malibu prefix":       {"malibu/grok-4.7": {PromptCreditsPerMtok: 10, CompletionCreditsPerMtok: 20}},
 		"overlong key":        {strings.Repeat("a", 257): {PromptCreditsPerMtok: 10, CompletionCreditsPerMtok: 20}},
 		"negative prompt":     {"grok-4.7": {PromptCreditsPerMtok: -1, CompletionCreditsPerMtok: 20}},
 		"negative completion": {"grok-4.7": {PromptCreditsPerMtok: 10, CompletionCreditsPerMtok: -1}},

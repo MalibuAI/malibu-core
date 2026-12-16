@@ -160,7 +160,7 @@ func formatFloat(v float64) string { return fmt.Sprintf("%g", v) }
 // billing.routed_rate_card is invalid or collides with rewards.rate_card,
 // a native autotune-candidates.json model (or its exact alias), or a signed
 // rate-card.json row.
-func ValidateRoutedRateCardAgainstFeeds(feeds AutotuneFeeds, routed config.RoutedRateCard, rewardsRateCard ...map[string]config.RateCardEntry) error {
+func ValidateRoutedRateCardAgainstFeeds(feeds AutotuneFeeds, routed config.RoutedRateCard, rewardsRateCard map[string]config.RateCardEntry) error {
 	if len(routed) == 0 {
 		return nil
 	}
@@ -219,10 +219,8 @@ func ValidateRoutedRateCardAgainstFeeds(feeds AutotuneFeeds, routed config.Route
 		}
 	}
 
-	for _, rc := range rewardsRateCard {
-		for key := range rc {
-			addNative(key, key)
-		}
+	for key := range rewardsRateCard {
+		addNative(key, key)
 	}
 
 	keys := make([]string, 0, len(routed))

@@ -14,7 +14,10 @@ operator checklist, never here.
    Coordinator does not answer it, no seller is routable and only sellers
    already covered by an earlier good read keep listing (fail closed).
 2. **Seed the partner track** (section 2) on the Coordinator.
-3. **Then repin the Gateway image** in the TEE compose, in its own PR.
+3. **Then repin the Gateway image** in the TEE compose, in its own PR. A
+   Gateway with the quota probe code (SPEC-056 v0.4.10) needs the Console
+   to map `provider_quota_exhausted` first, because the Console never shows
+   server text.
 4. **Then decide `self_serve`** (section 4).
 
 ## 2. Partner seed: set it, even to "none"

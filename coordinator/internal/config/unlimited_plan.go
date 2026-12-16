@@ -16,6 +16,10 @@ type UnlimitedPlanConfig struct {
 	// output-token equivalents. Past it, covered requests are billed at
 	// normal rates until the next period.
 	FairUseUnitsPerPeriod int64 `yaml:"fair_use_units_per_period"`
+	// FairUseUnitsPerDay caps rolling 24-hour usage in output-token equivalents
+	// so subscribers cannot burn their full period budget at once; 0 disables
+	// the daily pace cap.
+	FairUseUnitsPerDay int64 `yaml:"fair_use_units_per_day"`
 	// FairUseInputWeightPPM weights uncached prompt tokens.
 	FairUseInputWeightPPM int64 `yaml:"fair_use_input_weight_ppm"`
 	// FairUseCachedWeightPPM weights cached prompt tokens.
@@ -29,8 +33,9 @@ func DefaultUnlimitedPlanConfig() UnlimitedPlanConfig {
 	return UnlimitedPlanConfig{
 		SalesEnabled:           false,
 		MaxActiveSubscribers:   50,
-		FairUseUnitsPerPeriod:  250_000_000,
-		FairUseInputWeightPPM:  125_000,
+		FairUseUnitsPerPeriod:  100_000_000,
+		FairUseUnitsPerDay:     15_000_000,
+		FairUseInputWeightPPM:  250_000,
 		FairUseCachedWeightPPM: 25_000,
 	}
 }
@@ -42,6 +47,9 @@ func (c Config) validateUnlimitedPlan() error {
 	}
 	if u.FairUseUnitsPerPeriod <= 0 || u.FairUseUnitsPerPeriod > 1_000_000_000_000 {
 		return fmt.Errorf("unlimited_plan.fair_use_units_per_period must be in [1, 1000000000000]")
+	}
+	if u.FairUseUnitsPerDay < 0 || u.FairUseUnitsPerDay > 1_000_000_000_000 {
+		return fmt.Errorf("unlimited_plan.fair_use_units_per_day must be in [0, 1000000000000]")
 	}
 	for name, w := range map[string]int64{
 		"fair_use_input_weight_ppm":  u.FairUseInputWeightPPM,

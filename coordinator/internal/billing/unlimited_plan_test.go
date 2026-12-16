@@ -165,8 +165,8 @@ func TestUnlimitedZeroBalanceAdmitsCoveredModelAtZeroCost(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// 40k uncached * 0.125 + 60k cached * 0.025 + 4k output = 5000 + 1500 + 4000.
-	if st.Requests != 1 || st.PromptTokens != 100_000 || st.CachedPromptTokens != 60_000 || st.FairUseUnits != 10_500 {
+	// 40k uncached * 0.25 + 60k cached * 0.025 + 4k output = 10000 + 1500 + 4000.
+	if st.Requests != 1 || st.PromptTokens != 100_000 || st.CachedPromptTokens != 60_000 || st.FairUseUnits != 15_500 {
 		t.Fatalf("unexpected usage %+v", st)
 	}
 
@@ -197,13 +197,17 @@ func TestUnlimitedFairUseFallsBackToNormalBilling(t *testing.T) {
 	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
 	cfg := config.DefaultUnlimitedPlanConfig()
 	cfg.SalesEnabled = true
-	cfg.FairUseUnitsPerPeriod = 5_000
+	cfg.FairUseUnitsPerPeriod = 6_000
 	store.SetUnlimitedPlanConfig(cfg)
 	seedAdditionalPrepaidDeposit(t, store, "acct_f", "n1", 30_000_000, now)
 	if _, err := store.SubscribeUnlimited(ctx, "acct_f", "", now); err != nil {
 		t.Fatal(err)
 	}
-	hold, err := admitUnlimitedTest(t, store, "acct_f", "req_1", unlimitedTestModel, now.Add(time.Minute))
+	hold, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+		AccountID: "acct_f", RequestID: "req_1", Model: unlimitedTestModel, NormalizedModel: unlimitedTestModel,
+		Funding: RoutedFundingAuto, MaxPromptTokens: 0, MaxOutputTokens: 6_000,
+		PromptRatePerMtok: 50_000, CompletionRateMtok: 250_000, GlobalMultiplierPPM: 1_000_000, Now: now.Add(time.Minute),
+	})
 	if err != nil || !hold.UnlimitedApplied {
 		t.Fatalf("first request should be unlimited: %+v %v", hold, err)
 	}

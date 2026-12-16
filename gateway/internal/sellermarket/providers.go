@@ -448,7 +448,7 @@ func BuildCatalogProviders(catalog []CatalogModelHint) []ProviderSpec {
 	// catalog models. These are candidates only: every offer must still pass
 	// Prober.ProbeModel (live completion + reported model match) before entering
 	// the routing order book, so unserved models cannot be listed.
-	multiAggregators := []string{"openrouter", "concentrate", "bankr", "typesafe", "mordiem", "engy", "capminal"}
+	multiAggregators := []string{"openrouter", "concentrate", "bankr", "mordiem", "engy", "capminal"}
 	openWeightsAggregators := []string{"akashml", "uncensored_ai"}
 	addMany := func(ids []string, pm ProviderModel) {
 		for _, id := range ids {

@@ -5,6 +5,8 @@ import (
 	"math"
 	"sort"
 	"strings"
+
+	"github.com/augstar/macprovider-coordinator/internal/config"
 )
 
 const (
@@ -720,4 +722,135 @@ func usageFor(errorCode string, estimatedCompletionTokens *int64) string {
 		return UsageByteEstimated
 	}
 	return UsageProviderReported
+}
+
+// SetHardwareClassProviderShares installs the validated SIGHUP-reloadable
+// billing.hardware_class_provider_shares map on the store (canonicalizing keys
+// to lowercase).
+func (s *Store) SetHardwareClassProviderShares(shares map[string]float64) {
+	if s == nil {
+		return
+	}
+	if len(shares) == 0 {
+		s.hardwareClassProviderShares.Store(nil)
+		return
+	}
+	copied := make(map[string]float64, len(shares))
+	for k, v := range shares {
+		copied[strings.ToLower(strings.TrimSpace(k))] = v
+	}
+	s.hardwareClassProviderShares.Store(&copied)
+}
+
+// HardwareClassProviderShares returns the active hardware-class provider share
+// override map (nil when unset).
+func (s *Store) HardwareClassProviderShares() map[string]float64 {
+	if s == nil {
+		return nil
+	}
+	p := s.hardwareClassProviderShares.Load()
+	if p == nil {
+		return nil
+	}
+	return *p
+}
+
+// SetLongContextPrefillTiers installs the validated SIGHUP-reloadable
+// billing.long_context_prefill_tiers slice on the store.
+func (s *Store) SetLongContextPrefillTiers(tiers []config.LongContextPrefillTier) {
+	if s == nil {
+		return
+	}
+	if len(tiers) == 0 {
+		s.longContextPrefillTiers.Store(nil)
+		return
+	}
+	copied := make([]config.LongContextPrefillTier, len(tiers))
+	copy(copied, tiers)
+	s.longContextPrefillTiers.Store(&copied)
+}
+
+// LongContextPrefillTiers returns the active long-context prefill tiers (nil when unset).
+func (s *Store) LongContextPrefillTiers() []config.LongContextPrefillTier {
+	if s == nil {
+		return nil
+	}
+	p := s.longContextPrefillTiers.Load()
+	if p == nil {
+		return nil
+	}
+	return *p
+}
+
+// ResolveProviderShareBps resolves the provider share in basis points (0..10000)
+// for a serving hardware class. When overrides is empty or does not contain
+// hardwareClass (normalized lowercase), defaultShareBps (e.g. 9000 for 90/10)
+// is returned unchanged.
+func ResolveProviderShareBps(defaultShareBps int64, overrides map[string]float64, hardwareClass string) int64 {
+	if len(overrides) == 0 {
+		return defaultShareBps
+	}
+	cls := strings.ToLower(strings.TrimSpace(hardwareClass))
+	if cls == "" {
+		return defaultShareBps
+	}
+	if share, ok := overrides[cls]; ok && !math.IsNaN(share) && !math.IsInf(share, 0) && share >= 0 && share <= 1 {
+		return ParseShareBps(share)
+	}
+	for k, share := range overrides {
+		if strings.EqualFold(strings.TrimSpace(k), cls) && !math.IsNaN(share) && !math.IsInf(share, 0) && share >= 0 && share <= 1 {
+			return ParseShareBps(share)
+		}
+	}
+	return defaultShareBps
+}
+
+// ResolveLongContextPrefillMultiplierPPM returns the prompt-rate multiplier in
+// PPM for promptTokens against tiers, choosing the highest threshold
+// min_prompt_tokens <= promptTokens. Returns 1_000_000 (1.0x) when tiers is
+// empty or promptTokens is below all configured thresholds.
+func ResolveLongContextPrefillMultiplierPPM(promptTokens int64, tiers []config.LongContextPrefillTier) int64 {
+	if len(tiers) == 0 || promptTokens <= 0 {
+		return globalMultiplierDenom
+	}
+	bestMin := int64(0)
+	bestMult := int64(globalMultiplierDenom)
+	for _, tier := range tiers {
+		if tier.MinPromptTokens <= 0 || promptTokens < tier.MinPromptTokens {
+			continue
+		}
+		if tier.PromptMultiplierPPM < config.MinLongContextPrefillMultiplierPPM || tier.PromptMultiplierPPM > config.MaxLongContextPrefillMultiplierPPM {
+			continue
+		}
+		if tier.MinPromptTokens >= bestMin {
+			bestMin = tier.MinPromptTokens
+			bestMult = tier.PromptMultiplierPPM
+		}
+	}
+	return bestMult
+}
+
+// ApplyLongContextPrefillTier scales the prompt (and prompt cache-hit) rates of
+// rateEntry by the matching long-context prefill tier multiplier, leaving
+// completion rate untouched. Returns rateEntry unchanged when tiers is empty or
+// multiplier == 1_000_000.
+func ApplyLongContextPrefillTier(rateEntry RateCardEntry, promptTokens int64, tiers []config.LongContextPrefillTier) RateCardEntry {
+	mult := ResolveLongContextPrefillMultiplierPPM(promptTokens, tiers)
+	if mult == globalMultiplierDenom {
+		return rateEntry
+	}
+	out := rateEntry
+	if num, ok := checkedMul(rateEntry.PromptCreditsPerMtok, mult); ok {
+		out.PromptCreditsPerMtok = RoundHalfEven(num, globalMultiplierDenom)
+	}
+	if cacheRate := rateEntry.EffectivePromptCacheHitCreditsPerMtok(); cacheRate > 0 {
+		if num, ok := checkedMul(cacheRate, mult); ok {
+			scaled := RoundHalfEven(num, globalMultiplierDenom)
+			if scaled > out.PromptCreditsPerMtok {
+				scaled = out.PromptCreditsPerMtok
+			}
+			out.SetPromptCacheHitCreditsPerMtok(scaled)
+		}
+	}
+	return out
 }

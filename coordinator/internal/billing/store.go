@@ -30,6 +30,10 @@ type Store struct {
 	mediaRateCard atomic.Pointer[config.MediaRateCard]
 	// videoInputRateCard is billing.video_input_rate_card in force (SPEC-005 §2.1d, #64).
 	videoInputRateCard atomic.Pointer[config.VideoInputRateCard]
+	// hardwareClassProviderShares is billing.hardware_class_provider_shares in force (SPEC-005 §5.6.2).
+	hardwareClassProviderShares atomic.Pointer[map[string]float64]
+	// longContextPrefillTiers is billing.long_context_prefill_tiers in force (SPEC-005 §5.6.2).
+	longContextPrefillTiers atomic.Pointer[[]config.LongContextPrefillTier]
 	// unlimitedCfg is unlimited_plan config; nil means the defaults.
 	unlimitedCfg atomic.Pointer[config.UnlimitedPlanConfig]
 	// keySpendAlertNotify wakes the async key spend-alert delivery worker after commit.

@@ -72,5 +72,5 @@
     "routed_hold in ['none', 'charged'] and period == 'expired' and fee_units == 2 and crypto_paid_units == 2"
   ],
   "related_specs": ["billing-settlement", "seller-ledger"],
-  "latest_change_note": "Add Unlimited Plan revocation (#144): append-only plan_fee_revocations, operator RevokeUnlimited with restore_credits 0 or the fee (convert to PAYG, no crypto headroom re-credit, refused under Stripe dispute/clawback), seat release, Stripe refund / lost-dispute auto-revoke restoring each fee's unused value (whole days served stay paid) before the deduction, ExpireIntoRenewedPeriod, the revocation_enabled rollout flag and billing compat contract 11."
+  "latest_change_note": "MalibuAI/malibu-core#40 (PR 2): replaces Wholesale Pass comments with Malibu Plans in plans.go and plansapi/handler.go and shares applyWholesaleRateOverride across fleet and routed lanes; Unlimited Plan fee, entitlement, revocation, and state transitions are unchanged."
 }

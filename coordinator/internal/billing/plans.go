@@ -54,7 +54,7 @@ CREATE TABLE IF NOT EXISTS plan_idempotency_keys (
 `
 
 const (
-	// PlanDuration is the 30-day validity window for each Wholesale Pass activation.
+	// PlanDuration is the 30-day validity window for each Malibu Plans activation.
 	PlanDuration = 30 * 24 * time.Hour
 	// PlanDurationDays is the integer day count exposed in the plan catalog.
 	PlanDurationDays = 30
@@ -98,7 +98,7 @@ type WholesaleModelRate struct {
 	CompletionCreditsPerMtok int64  `json:"completion_credits_per_mtok"`
 }
 
-// PlanSpec defines one Malibu Wholesale Pass v3 tier.
+// PlanSpec defines one Malibu Plans tier.
 type PlanSpec struct {
 	Tier             string               `json:"tier"`
 	BillingMode      string               `json:"billing_mode"`
@@ -111,7 +111,7 @@ type PlanSpec struct {
 	WholesaleRates   []WholesaleModelRate `json:"wholesale_rates"`
 }
 
-// PlanSubscription represents an account's stored Wholesale Pass subscription.
+// PlanSubscription represents an account's stored Malibu Plans subscription.
 type PlanSubscription struct {
 	AccountID        string `json:"account_id"`
 	Tier             string `json:"tier"`
@@ -197,7 +197,7 @@ func WholesaleRatesForTier(wholesaleTier string) []WholesaleModelRate {
 	}
 }
 
-// PlanCatalog returns the ordered catalog of Malibu Wholesale Pass v3 tiers.
+// PlanCatalog returns the ordered catalog of Malibu Plans tiers.
 // Only live-enforced entitlements are advertised (unwired flags remain zero/false).
 func PlanCatalog() []PlanSpec {
 	specs := []PlanSpec{
@@ -236,7 +236,7 @@ func PlanCatalog() []PlanSpec {
 	return specs
 }
 
-// PlanSpecByTier looks up a Wholesale Pass tier specification by tier ID.
+// PlanSpecByTier looks up a Malibu Plans tier specification by tier ID.
 func PlanSpecByTier(tier string) (PlanSpec, bool) {
 	key := strings.ToLower(strings.TrimSpace(tier))
 	for _, spec := range PlanCatalog() {
@@ -337,7 +337,7 @@ func getActivePlan(ctx context.Context, q allowanceDB, accountID string, now tim
 	return sub, true, nil
 }
 
-// GetActivePlan returns the account's currently active Wholesale Pass subscription,
+// GetActivePlan returns the account's currently active Malibu Plans subscription,
 // checking that expires_at_utc is strictly after now.
 func (s *Store) GetActivePlan(ctx context.Context, accountID string, now time.Time) (PlanSubscription, bool, error) {
 	return getActivePlan(ctx, s.db, accountID, now)
@@ -376,14 +376,43 @@ func wholesaleRateOverrideTx(ctx context.Context, q allowanceDB, accountID, norm
 }
 
 // WholesaleRateOverride returns the member wholesale per-1M-token rates when the
-// account holds an active Wholesale Pass and normalizedModel is covered by that
-// tier's wholesale rate card.
+// account holds an active Malibu Plans subscription and normalizedModel is
+// covered by that tier's wholesale rate card.
 func (s *Store) WholesaleRateOverride(ctx context.Context, accountID, normalizedModel string, now time.Time) (prompt, completion, cacheHit int64, ok bool) {
 	prompt, completion, cacheHit, ok, err := wholesaleRateOverrideTx(ctx, s.db, accountID, normalizedModel, now)
 	if err != nil {
 		return 0, 0, 0, false
 	}
 	return prompt, completion, cacheHit, ok
+}
+
+// applyWholesaleRateOverride applies a Malibu Plans wholesale rate override to
+// a base rate-card entry and multiplier, guaranteeing members never pay more
+// than non-members on either prompt or completion legs (even if
+// multiplierPPM < 1_000_000 or PAYG rates drop below wholesale). When applied,
+// the returned entry carries already-scaled rates with multiplier 1_000_000.
+func applyWholesaleRateOverride(base RateCardEntry, multiplierPPM int64, wsPrompt, wsCompletion, wsCacheHit int64) (RateCardEntry, int64, bool) {
+	normalPrompt := scaleRateByMultiplierPPM(base.PromptCreditsPerMtok, multiplierPPM)
+	normalCache := scaleRateByMultiplierPPM(base.EffectivePromptCacheHitCreditsPerMtok(), multiplierPPM)
+	normalCompletion := scaleRateByMultiplierPPM(base.CompletionCreditsPerMtok, multiplierPPM)
+	if wsPrompt >= normalPrompt && wsCompletion >= normalCompletion {
+		return base, multiplierPPM, false
+	}
+	chosenPrompt := min(normalPrompt, wsPrompt)
+	chosenCompletion := min(normalCompletion, wsCompletion)
+	if chosenPrompt <= 0 || chosenCompletion <= 0 {
+		return base, multiplierPPM, false
+	}
+	chosenCache := min(normalCache, chosenPrompt)
+	if wsCacheHit > 0 {
+		chosenCache = min(chosenCache, wsCacheHit)
+	}
+	out := RateCardEntry{
+		PromptCreditsPerMtok:     chosenPrompt,
+		CompletionCreditsPerMtok: chosenCompletion,
+	}
+	out.SetPromptCacheHitCreditsPerMtok(effectiveRoutedCacheRate(chosenPrompt, chosenCache))
+	return out, globalMultiplierDenom, true
 }
 
 func eligiblePlanBalanceTx(ctx context.Context, q allowanceDB, accountID string) (PrepaidBalance, int64, int64, error) {
@@ -459,7 +488,7 @@ func (s *Store) GetPlanAccountSummary(ctx context.Context, accountID string, now
 	return summary, nil
 }
 
-// SubscribePlan activates, upgrades, or renews a 30-day Wholesale Pass against
+// SubscribePlan activates, upgrades, or renews a 30-day Malibu Plans tier against
 // real uncommitted deposited USDC credits in prepaid_balances.paid_credits.
 // 100% of prepaid_balances.paid_credits remains spendable across all models;
 // plan_committed_balances prevents reusing the same deposit for multiple passes.
@@ -468,7 +497,7 @@ func (s *Store) SubscribePlan(ctx context.Context, accountID, tierID string, aut
 }
 
 // SubscribePlanWithIdempotency activates, upgrades, or renews a 30-day
-// Wholesale Pass with optional per-account idempotency key deduplication.
+// Malibu Plans subscription with optional per-account idempotency key deduplication.
 func (s *Store) SubscribePlanWithIdempotency(ctx context.Context, accountID, tierID string, autoRenew bool, idempotencyKey string, now time.Time) (PlanSubscription, error) {
 	accountID = strings.TrimSpace(accountID)
 	if accountID == "" {
@@ -635,7 +664,7 @@ VALUES (?, ?, ?, ?, ?)`,
 	return out, nil
 }
 
-// CancelPlanAutoRenew disables auto-renewal for an active Wholesale Pass while
+// CancelPlanAutoRenew disables auto-renewal for an active Malibu Plans subscription while
 // preserving expires_at_utc so the member keeps access through the paid period.
 func (s *Store) CancelPlanAutoRenew(ctx context.Context, accountID string, now time.Time) (PlanSubscription, error) {
 	accountID = strings.TrimSpace(accountID)

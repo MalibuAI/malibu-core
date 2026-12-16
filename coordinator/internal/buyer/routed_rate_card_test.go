@@ -48,8 +48,16 @@ func TestValidateRoutedRateCardAgainstFeeds(t *testing.T) {
 		"grok-4.7":                 runtimeParityEntry(120000, 30000, 600000),
 		"deepseek-v4.1-flash-1214": runtimeParityEntry(50000, 10000, 200000),
 	}
-	if err := ValidateRoutedRateCardAgainstFeeds(feeds, good); err != nil {
+	if err := ValidateRoutedRateCardAgainstFeeds(feeds, good, rewards.RateCard); err != nil {
 		t.Fatalf("valid routed rate card failed: %v", err)
+	}
+
+	// Even with no feeds loaded, rewards.RateCard normalized/alias collisions fail closed.
+	aliasCollision := config.RoutedRateCard{
+		"gemma-4-26b-a4b-it": runtimeParityEntry(1000, 500, 2000),
+	}
+	if err := ValidateRoutedRateCardAgainstFeeds(AutotuneFeeds{}, aliasCollision, rewards.RateCard); err == nil || !strings.Contains(err.Error(), "collides with native") {
+		t.Fatalf("expected rewards.RateCard alias collision error, got %v", err)
 	}
 
 	// Collisions with native candidate keys, ModelIDs, or exact aliases fail closed.
@@ -117,12 +125,32 @@ func TestRateCardProjectsRoutedRowsAndInvalidatesCache(t *testing.T) {
 		t.Fatalf("unexpected merged rows: %+v", cardV1.Rows)
 	}
 
-	// ?model=grok-4.7 resolves from merged index, and economicsSnapshotForModel resolves it.
+	// ?model=qwen3-8b (native) keeps private max-age=60 and no merged header.
+	reqNative := httptest.NewRequest(http.MethodGet, "/v1/rate-card?model=qwen3-8b", nil)
+	rrNative := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rrNative, reqNative)
+	if rrNative.Code != http.StatusOK {
+		t.Fatalf("GET /v1/rate-card?model=qwen3-8b status=%d", rrNative.Code)
+	}
+	if got := rrNative.Header().Get("X-Malibu-Rate-Card-Merged"); got != "" {
+		t.Fatalf("native ?model= unexpected merged header %q", got)
+	}
+	if got := rrNative.Header().Get("Cache-Control"); got != "private, max-age=60" {
+		t.Fatalf("native ?model= Cache-Control=%q, want private, max-age=60", got)
+	}
+
+	// ?model=grok-4.7 resolves from merged index with no-store and merged header, and economicsSnapshotForModel resolves it.
 	reqModel := httptest.NewRequest(http.MethodGet, "/v1/rate-card?model=grok-4.7", nil)
 	rrModel := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rrModel, reqModel)
 	if rrModel.Code != http.StatusOK {
 		t.Fatalf("GET /v1/rate-card?model=grok-4.7 status=%d", rrModel.Code)
+	}
+	if got := rrModel.Header().Get("X-Malibu-Rate-Card-Merged"); got != "routed" {
+		t.Fatalf("routed ?model= merged header=%q, want routed", got)
+	}
+	if got := rrModel.Header().Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("routed ?model= Cache-Control=%q, want no-store", got)
 	}
 	var modelResp recommendationRateCardModelResponse
 	if err := json.Unmarshal(rrModel.Body.Bytes(), &modelResp); err != nil {

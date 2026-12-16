@@ -1072,3 +1072,40 @@ func TestStripeLostDisputeLeavesOtherOpenDisputeDebt(t *testing.T) {
 		t.Fatalf("after both close: %+v %v", bal, err)
 	}
 }
+
+func TestStripeLostDisputePartialCollectionThenDeposit(t *testing.T) {
+	store := newTestStripeBillingStore(t)
+	enableUnlimitedSalesForTest(t, store)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	subscribeUnlimitedByCardForTest(t, store, "acct_pc", "pi_pc", UnlimitedPriceCredits, now)
+	at := now.Add(20*24*time.Hour + time.Hour)
+	if _, err := store.ApplyStripeDisputeCreated(ctx, "evt_pc", "dp_pc", "pi_pc", UnlimitedPriceCredits, at); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ApplyStripeDisputeClosed(ctx, "evt_pc_c", "dp_pc", "lost", at.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	// 20 of 30 days served: a third of the fee is collected, the rest owed.
+	collected := UnlimitedPriceCredits * 10 / 30
+	owed := UnlimitedPriceCredits - collected
+	bal, err := store.PrepaidBalanceFor(ctx, "acct_pc")
+	if err != nil || bal.PaidCredits != UnlimitedPriceCredits-collected || bal.StripeClawbackOwed != owed || bal.SpentCredits+bal.HeldCredits > bal.PaidCredits {
+		t.Fatalf("after partial collection: %+v %v", bal, err)
+	}
+	var clawed, shortfall int64
+	if err := store.db.QueryRowContext(ctx, `SELECT clawed_back_credits, shortfall_credits FROM prepaid_stripe_disputes WHERE dispute_id = 'dp_pc'`).Scan(&clawed, &shortfall); err != nil || clawed != collected || shortfall != owed {
+		t.Fatalf("dispute row: clawed=%d shortfall=%d %v", clawed, shortfall, err)
+	}
+	// A card deposit pays the rest of the debt; nothing is deducted twice.
+	if _, err := store.CreditStripeDeposit(ctx, StripeDepositInput{
+		EventID: "evt_pc_top", EventType: "checkout.session.completed", PaymentIntentID: "pi_pc_top",
+		AccountID: "acct_pc", StripeCustomerID: "cus_acct_pc", CheckoutSessionID: "cs_pc_top", AmountCredits: UnlimitedPriceCredits,
+	}, at.Add(2*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	bal, err = store.PrepaidBalanceFor(ctx, "acct_pc")
+	if err != nil || bal.StripeClawbackOwed != 0 || bal.RawUSDCAvailable() != UnlimitedPriceCredits-owed || bal.SpentCredits+bal.HeldCredits > bal.PaidCredits {
+		t.Fatalf("after deposit: %+v %v", bal, err)
+	}
+}

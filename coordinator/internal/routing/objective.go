@@ -14,7 +14,10 @@ import (
 //	"fast"      → effective_throughput desc, slots_free asc tiebreak
 //	"accurate"  → model_params_b desc, then eff_tps desc, then slots_free asc
 //	"balanced"  → BalancedScores desc, slots_free asc tiebreak
-//	default     → effective_throughput desc, slots_free desc tiebreak (headroom-aware)
+//	default     → non-saturated (slots_free > 0) first, effective_throughput desc,
+//	              slots_free desc tiebreak (headroom-aware; herding is bounded by
+//	              SlotsFree>0 gating, epsilon-cohort tiebreak randomization, and
+//	              sticky-until-saturated P2C spillover)
 //
 // Stable sort everywhere so providers that compare equal under the
 // objective retain their input ordering — this matters because the

@@ -210,6 +210,41 @@ func TestExternalRuntimePlainToolsWithoutProbedCapabilitiesStaysRoutable(t *test
 	if s.canServeBuild(probedWithoutTools, toolsReq, 100, requiredProbedParams(toolsReq)) {
 		t.Fatal("probed external runtime without tools param must be rejected in canServeBuild")
 	}
+
+	// Shard group head and pinned incompatible provider must reject plain tools.
+	shardHead := pool.Provider{
+		ProviderID: "p-shard-head", AssignedID: "s-shard-head", ModelID: "qwen/qwen3.5-27b",
+		ShardGroupHeadV1: true, State: pool.StateReady, AuthState: pool.AuthBearerValidated,
+		MaxContextTokens: 65536, MaxConcurrency: 4, SlotsTotal: 4, SlotsFree: 4,
+	}
+	if providerToolGrammarEligible(shardHead) {
+		t.Fatal("shard group head must not be tool-grammar eligible")
+	}
+	oldNative := pool.Provider{
+		ProviderID: "p-old-glm", AssignedID: "s-old-glm", ModelID: "zai-org/glm-5.3-flash",
+		BinaryVersion: "1.8.0", State: pool.StateReady, AuthState: pool.AuthBearerValidated,
+		MaxContextTokens: 65536, MaxConcurrency: 4, SlotsTotal: 4, SlotsFree: 4,
+	}
+	registry := pool.NewRegistry(nil)
+	registry.Register(&oldNative, nil)
+	srv := NewServer(registry, zerolog.Nop(), time.Now().UTC())
+	glmToolsReq := chatRequest{
+		Model:         "zai-org/glm-5.3-flash",
+		declaresTools: true,
+		Messages:      []chatMessage{{Role: "user", Content: json.RawMessage(`"hi"`)}},
+		raw:           []byte(`{"model":"zai-org/glm-5.3-flash","tools":[{"type":"function","function":{"name":"f"}}],"messages":[{"role":"user","content":"hi"}]}`),
+	}
+	for _, hdrName := range []string{"X-MacProvider-Provider", "X-MacProvider-Session"} {
+		hdr := http.Header{}
+		if hdrName == "X-MacProvider-Provider" {
+			hdr.Set(hdrName, "p-old-glm")
+		} else {
+			hdr.Set(hdrName, "s-old-glm")
+		}
+		if _, err := srv.selectProviderExcluding(context.Background(), "rid-pin-tools", glmToolsReq, hdr, nil, "2026-10-13", &forwardState{}); err == nil || err.code != "tool_grammar_provider_unavailable" {
+			t.Fatalf("%s pinned incompatible plain tools err = %+v, want tool_grammar_provider_unavailable", hdrName, err)
+		}
+	}
 }
 
 func TestSelectProviderEnforcesResponseFormatAndReasoningEffortCapabilities(t *testing.T) {

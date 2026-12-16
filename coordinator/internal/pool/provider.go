@@ -4144,6 +4144,9 @@ func (r *Registry) CurrentCapacityContext(providerID string) (int, string, bool,
 	if p == nil {
 		return 0, "", false, false, false
 	}
+	// ModelAdmissionPoolID is never populated from hello; it is assigned solely
+	// by coordinator-verified signed pool manifest binding (SPEC-047-R011,
+	// enforcing manifest runtime_allowlist and artifact hash).
 	runtimeVerified := p.VerifiedNVIDIALoopback || p.ModelAdmissionPoolID != ""
 	return p.MaxConcurrency, p.RuntimeSource, p.AdmissionSandboxed, runtimeVerified, true
 }

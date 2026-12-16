@@ -703,20 +703,37 @@ func (s *Store) RevokeUnlimited(ctx context.Context, in RevokeUnlimitedInput, no
 	out := RevokeUnlimitedResult{AccountID: in.AccountID}
 	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		if in.IdempotencyKey != "" {
-			var n, restored, otherReason, minRestore int64
+			var n, restored, otherReason, minRestore, maxCharge, sameCharge int64
 			if err := conn.QueryRowContext(ctx, `
 SELECT COUNT(*), COALESCE(SUM(restore_credits), 0),
        COALESCE(SUM(CASE WHEN reason <> ? THEN 1 ELSE 0 END), 0),
-       COALESCE(MIN(restore_credits), 0)
+       COALESCE(MIN(restore_credits), 0), COALESCE(MAX(charge_id), 0),
+       COALESCE(SUM(CASE WHEN charge_id = ? THEN 1 ELSE 0 END), 0)
   FROM plan_fee_revocations
  WHERE account_id = ? AND idempotency_key = ?`,
-				in.Reason, in.AccountID, in.IdempotencyKey).Scan(&n, &restored, &otherReason, &minRestore); err != nil {
+				in.Reason, in.ChargeID, in.AccountID, in.IdempotencyKey).Scan(&n, &restored, &otherReason, &minRestore, &maxCharge, &sameCharge); err != nil {
 				return fmt.Errorf("unlimited plan: revoke idempotency lookup: %w", err)
 			}
 			if n > 0 {
 				// One call writes the same reason on every row and either
 				// restores every fee (each > 0) or none.
 				if otherReason != 0 || in.RestoreCredits != (minRestore > 0) {
+					return ErrPlanIdempotencyConflict
+				}
+				// A replay names the same charge, and a key is not reused for
+				// a period bought after that call: answering with the old
+				// result would leave the newer fee live.
+				if in.ChargeID > 0 && sameCharge == 0 {
+					return ErrPlanIdempotencyConflict
+				}
+				var newer int
+				if err := conn.QueryRowContext(ctx, `
+SELECT EXISTS(SELECT 1 FROM plan_fee_charges
+ WHERE account_id = ? AND tier = 'unlimited' AND id > ? AND period_end_ms > ? AND `+unrevokedFeeSQL+`)`,
+					in.AccountID, maxCharge, nowUTC.UnixMilli()).Scan(&newer); err != nil {
+					return fmt.Errorf("unlimited plan: revoke idempotency newer lookup: %w", err)
+				}
+				if newer != 0 && in.ChargeID == 0 {
 					return ErrPlanIdempotencyConflict
 				}
 				out.RevokedCount, out.RestoredCredits = n, restored

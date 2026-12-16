@@ -723,3 +723,33 @@ func TestUnlimitedRevokeSingleChargeAndInputValidation(t *testing.T) {
 		t.Fatalf("disabled: expected ErrUnlimitedRevocationDisabled, got %v", err)
 	}
 }
+
+func TestUnlimitedRevokeKeyReuseAfterResubscribeConflicts(t *testing.T) {
+	store := openTestBillingStore(t)
+	enableUnlimitedSalesForTest(t, store)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	seedAdditionalPrepaidDeposit(t, store, "acct_ku", "ku1", 2*UnlimitedPriceCredits, now)
+	if _, err := store.SubscribeUnlimited(ctx, "acct_ku", "", now); err != nil {
+		t.Fatal(err)
+	}
+	in := RevokeUnlimitedInput{AccountID: "acct_ku", Reason: UnlimitedRevokeReasonOperatorAbuse, IdempotencyKey: "ku-key"}
+	if _, err := store.RevokeUnlimited(ctx, in, now.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.SubscribeUnlimited(ctx, "acct_ku", "", now.Add(2*time.Minute)); err != nil {
+		t.Fatalf("re-subscribe: %v", err)
+	}
+	// Reusing the key must not answer with the old result while the new
+	// period stays live.
+	if _, err := store.RevokeUnlimited(ctx, in, now.Add(3*time.Minute)); !errors.Is(err, ErrPlanIdempotencyConflict) {
+		t.Fatalf("key reuse after re-subscribe: want conflict, got %v", err)
+	}
+	if st, err := store.GetUnlimitedStatus(ctx, "acct_ku", now.Add(3*time.Minute)); err != nil || !st.Active {
+		t.Fatalf("new period untouched by the refused call: %+v %v", st, err)
+	}
+	in.IdempotencyKey = "ku-key-2"
+	if res, err := store.RevokeUnlimited(ctx, in, now.Add(4*time.Minute)); err != nil || res.RevokedCount != 1 || res.Unlimited.Active {
+		t.Fatalf("fresh key revokes the new period: %+v %v", res, err)
+	}
+}

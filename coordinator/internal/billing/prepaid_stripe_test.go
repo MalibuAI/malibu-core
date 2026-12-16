@@ -929,6 +929,12 @@ func TestStripeRefundWithRevocationDisabledKeepsLegacyClawback(t *testing.T) {
 	if bal, err := store.PrepaidBalanceFor(ctx, "acct_off"); err != nil || bal.StripeClawbackOwed != UnlimitedPriceCredits {
 		t.Fatalf("legacy clawback expected: %+v %v", bal, err)
 	}
+	// With the flag off nothing raises the compat floor to 11, so older
+	// colours keep starting.
+	var floor int64
+	if err := store.db.QueryRowContext(ctx, `SELECT COALESCE((SELECT contract FROM billing_compat_floor WHERE id = 1), 0)`).Scan(&floor); err != nil || floor >= billingCompatContractUnlimitedRevocation {
+		t.Fatalf("flag off must leave the compat floor below 11: %d %v", floor, err)
+	}
 }
 
 func TestStripeRefundOfUnusedTopUpKeepsUnlimitedPlan(t *testing.T) {

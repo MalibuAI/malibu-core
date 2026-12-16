@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -116,6 +117,12 @@ func TestCuratedProvidersAndSSRFGuard(t *testing.T) {
 			}
 			if err := ValidateAllowlistedURL(p, p.BaseURL); err != nil {
 				t.Errorf("ValidateAllowlistedURL(%q, %q) failed: %v", id, p.BaseURL, err)
+			}
+			// Transport-level allowlist must accept /chat/completions on the canonical HTTPS host.
+			if u, err := url.Parse(strings.TrimRight(p.BaseURL, "/") + "/chat/completions"); err != nil {
+				t.Errorf("parse %q chat URL: %v", id, err)
+			} else if err := validateAllowlistedEndpointURL(u); err != nil {
+				t.Errorf("validateAllowlistedEndpointURL(%q) failed: %v", u.String(), err)
 			}
 			// Negative SSRF checks per provider: plain HTTP, forged host, and cross-provider host must be blocked.
 			httpURL := strings.Replace(p.BaseURL, "https://", "http://", 1)

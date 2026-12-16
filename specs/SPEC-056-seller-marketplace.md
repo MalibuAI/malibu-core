@@ -109,9 +109,12 @@ change to buyer pricing.
   `base_url`, `route_kind` (`openai` or `anthropic`), `live_routing_supported`
   and `verified` (boolean exposed on `GET /v1/seller/providers` since v0.4.13).
   `verified: true` MUST be set only when `live_routing_supported: true` and an
-  operator has directly verified the provider's static HTTPS host, TLS
-  certificate, and non-redirecting OpenAI-compatible API surface; non-routable
-  entries such as direct `anthropic` MUST keep `verified: false`.
+  operator has directly checked the provider's static HTTPS host, TLS
+  certificate, and non-redirecting `/chat/completions` endpoint (confirming
+  it responds as a live API route rather than a missing-route 404). It serves
+  as a curation tier indicator (Tier 1 labs, clouds, and primary gateways),
+  not an endorsement of third-party terms or uptime; non-routable entries such
+  as direct `anthropic` MUST keep `verified: false`.
 - v0.1.0 allowlist: `openai`, `google_ai_studio`, `moonshot`, `zai`,
   `aws_bedrock_mantle` (region-pinned host `bedrock-mantle.<region>.api.aws`),
   `venice`, `openrouter`, `together`, `fireworks`, `deepseek`, and `anthropic`.

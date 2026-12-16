@@ -56,9 +56,10 @@ type ProviderSpec struct {
 	BaseURL              string `json:"base_url"`
 	RouteKind            string `json:"route_kind"`
 	LiveRoutingSupported bool   `json:"live_routing_supported"`
-	// Verified is true only for live-routable providers whose static HTTPS
-	// endpoint (TLS, non-redirecting OpenAI-compatible path) has been directly
-	// verified against the provider's official API surface (SPEC-056 R002).
+	// Verified marks a curated, live-routable Tier 1 provider whose static HTTPS
+	// host, TLS certificate, and non-redirecting /chat/completions endpoint have
+	// been directly checked by Malibu (SPEC-056 R002). It is a curation tier
+	// indicator, not an endorsement of third-party terms or uptime.
 	Verified        bool            `json:"verified"`
 	KeyPrefixHint   string          `json:"key_prefix_hint,omitempty"`
 	RequiresRegion  bool            `json:"requires_region,omitempty"`

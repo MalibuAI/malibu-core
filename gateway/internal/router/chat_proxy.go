@@ -532,9 +532,17 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		candChat.Models = nil
 		candChat.Candidates = []string{candModel}
 		candBody := body
-		if adapter := anthropicMessagesAdapterFromContext(r.Context()); adapter != nil {
+		if adapter := anthropicMessagesAdapterFromContext(r.Context()); adapter != nil && adapter.hasToolResultImages {
 			candVision := s.anthropicCandidateSupportsVision(upCtx, r, candModel, adapter.hasTools)
 			if candVision != adapter.includeToolImages {
+				// Retranslate from originalBody (the untouched client JSON)
+				// whenever a candidate's vision support differs from the current
+				// body/adapter state. Updating body/chat alongside
+				// adapter.includeToolImages keeps subsequent candidates (e.g.
+				// vision -> text -> vision fallback) consistent; each attempt's
+				// dispatchSingleModelChat computes admission/billing estimates
+				// from its own candBody/candChat, and winning adapter hints/stop
+				// sequences match the dispatched candidate.
 				adapter.modelSupportsVision = func([]string, bool) bool { return candVision }
 				retranslated, translateErr := adapter.translateRequest(r.Header, originalBody)
 				if translateErr != nil {

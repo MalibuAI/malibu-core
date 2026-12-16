@@ -36,6 +36,7 @@ type anthropicMessagesAdapter struct {
 	model                   string
 	stream                  bool
 	hasTools                bool
+	hasToolResultImages     bool
 	includeToolImages       bool
 	guaranteedToolSelection bool
 	// promptCacheKey is metadata.user_id, which partitions the auto-prefix
@@ -575,8 +576,9 @@ func (a *anthropicMessagesAdapter) translateRequest(header http.Header, body []b
 	}
 	a.guaranteedToolSelection = false
 	a.hasTools = len(req.Tools) > 0
-	includeToolImages := true
-	if a.modelSupportsVision != nil {
+	a.hasToolResultImages = anthropicMessagesHaveToolResultImages(req.Messages)
+	includeToolImages := a.hasToolResultImages
+	if a.hasToolResultImages && a.modelSupportsVision != nil {
 		includeToolImages = a.modelSupportsVision(candidates, a.hasTools)
 	}
 	a.includeToolImages = includeToolImages
@@ -903,6 +905,25 @@ func anthropicFormatToChatResponseFormat(format map[string]any, field string) (m
 
 const anthropicOmittedToolResultImagePlaceholder = "[image omitted: model does not support image inputs]"
 
+// anthropicCoordinatorSupportsVision determines whether a coordinator-fleet
+// candidate should receive tool_result images. Because the coordinator buyer API
+// rejects vision+tools combinations (400 unsupported_media), tool-bearing
+// coordinator requests always return false so tool_result images degrade cleanly
+// to text placeholders instead of failing the turn. Unknown models fail closed.
+func (s *Server) anthropicCoordinatorSupportsVision(ctx context.Context, candModel string, hasTools bool) bool {
+	if hasTools {
+		return false
+	}
+	if knownVision, known := s.coordinatorModelSupportsVision(candModel); known {
+		return knownVision
+	}
+	s.ensureCoordinatorReasoningCache(ctx)
+	if knownVision, known := s.coordinatorModelSupportsVision(candModel); known {
+		return knownVision
+	}
+	return false
+}
+
 func (s *Server) anthropicCandidateSupportsVision(ctx context.Context, r *http.Request, candModel string, hasTools bool) bool {
 	if s == nil {
 		return true
@@ -920,17 +941,7 @@ func (s *Server) anthropicCandidateSupportsVision(ctx context.Context, r *http.R
 	if s.routerBackend != nil {
 		if modelCfg, isRouted, err := s.willDispatchRouted(ctx, r, candModel); err == nil {
 			if !isRouted {
-				if hasTools {
-					return false
-				}
-				if knownVision, known := s.coordinatorModelSupportsVision(candModel); known {
-					return knownVision
-				}
-				s.ensureCoordinatorReasoningCache(ctx)
-				if knownVision, known := s.coordinatorModelSupportsVision(candModel); known {
-					return knownVision
-				}
-				return false
+				return s.anthropicCoordinatorSupportsVision(ctx, candModel, hasTools)
 			}
 			return modelCfg.Vision
 		}
@@ -939,13 +950,7 @@ func (s *Server) anthropicCandidateSupportsVision(ctx context.Context, r *http.R
 		}
 		return false
 	}
-	if hasTools {
-		return false
-	}
-	if knownVision, known := s.coordinatorModelSupportsVision(candModel); known {
-		return knownVision
-	}
-	return true
+	return s.anthropicCoordinatorSupportsVision(ctx, candModel, hasTools)
 }
 
 func (s *Server) anthropicModelSupportsVisionLocal(r *http.Request) func(candidates []string, hasTools bool) bool {
@@ -1253,12 +1258,6 @@ func anthropicValidateImageBlockRaw(blockPath string, m map[string]json.RawMessa
 			return err
 		}
 	}
-	if budget != nil {
-		budget.imageCount++
-		if budget.imageCount > routedMaxImagePartsPerRequest {
-			return fmt.Errorf("%s exceeds maximum of %d images per request", blockPath, routedMaxImagePartsPerRequest)
-		}
-	}
 	srcRaw, ok := m["source"]
 	if !ok {
 		return fmt.Errorf("%s.source is required", blockPath)
@@ -1270,6 +1269,15 @@ func anthropicValidateImageBlockRaw(blockPath string, m map[string]json.RawMessa
 	var srcType string
 	if v, ok := src["type"]; !ok || json.Unmarshal(v, &srcType) != nil {
 		return fmt.Errorf("%s.source.type must be a string", blockPath)
+	}
+	if srcType != "base64" && srcType != "url" {
+		return fmt.Errorf("%s.source.type %q is not supported", blockPath, srcType)
+	}
+	if budget != nil {
+		budget.imageCount++
+		if budget.imageCount > routedMaxImagePartsPerRequest {
+			return fmt.Errorf("%s exceeds maximum of %d images per request", blockPath, routedMaxImagePartsPerRequest)
+		}
 	}
 	switch srcType {
 	case "base64":
@@ -1409,6 +1417,38 @@ func anthropicSystemToChatMessages(raw json.RawMessage) ([]map[string]any, error
 	return []map[string]any{{"role": "system", "content": text}}, nil
 }
 
+func anthropicMessagesHaveToolResultImages(messages []anthropicInputMessage) bool {
+	for _, msg := range messages {
+		if strings.TrimSpace(msg.Role) != "user" {
+			continue
+		}
+		var blocks []struct {
+			Type    string          `json:"type"`
+			Content json.RawMessage `json:"content"`
+		}
+		if json.Unmarshal(msg.Content, &blocks) != nil {
+			continue
+		}
+		for _, block := range blocks {
+			if block.Type != "tool_result" {
+				continue
+			}
+			var inner []struct {
+				Type string `json:"type"`
+			}
+			if json.Unmarshal(block.Content, &inner) != nil {
+				continue
+			}
+			for _, part := range inner {
+				if part.Type == "image" {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 func anthropicMessagesToChatMessages(messages []anthropicInputMessage, includeToolImages bool) ([]map[string]any, error) {
 	out := make([]map[string]any, 0, len(messages))
 	for i, msg := range messages {
@@ -1517,6 +1557,9 @@ func anthropicUserBlocksToChat(blocks []map[string]any, includeToolImages bool) 
 	}
 	// Emit all tool replies contiguously first so interleaved text/image
 	// blocks never split assistant tool_calls from their role:tool responses.
+	// Extracted tool_result images are prepended before trailing user text/images
+	// inside the single follow-up role:user message so model vision input keeps
+	// valid OpenAI tool/user turn ordering.
 	out := toolMsgs
 	if hasUserImage || len(toolImageParts) > 0 {
 		combined := make([]map[string]any, 0, len(toolImageParts)+len(userParts))

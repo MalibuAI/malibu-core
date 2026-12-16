@@ -126,7 +126,11 @@ class UncensoredWeightSeparationTests(unittest.TestCase):
                 "primary_artifact_id": "mlx-4bit",
                 "artifacts": {
                     "mlx-4bit": _base_mlx("mlx-community/Test-Model-4bit"),
-                    "gguf-q4": _base_gguf("bartowski/Test-Model-GGUF", "Test-Model-Q4_K_M.gguf"),
+                    "gguf-q4": _base_gguf(
+                        "bartowski/Test-Model-GGUF",
+                        "Test-Model-Q4_K_M.gguf",
+                        notes="Standard base weights (not uncensored, not heretic).",
+                    ),
                 },
             },
             "test-model-uncensored": {

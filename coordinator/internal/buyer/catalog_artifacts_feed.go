@@ -196,17 +196,22 @@ const artifactMinRAMGBMax = 1_048_576
 var (
 	artifactFeedTimestampGrammar  = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:Z|[+-]\d{2}:\d{2})$`)
 	uncensoredWeightMarkerPattern = regexp.MustCompile(`(?i)(uncensored|abliterat|heretic|(?:^|[^a-z0-9])dolphin-mistral(?:$|[^a-z0-9]))`)
+	negatedUncensoredNotesPattern = regexp.MustCompile(`(?i)\b(?:not|non[\s-]+)(?:uncensored|abliterat[a-z]*|heretic)\b`)
 )
 
 func hasUncensoredWeightMarker(value string) bool {
 	return uncensoredWeightMarkerPattern.MatchString(value)
 }
 
+func notesHaveUncensoredWeightMarker(notes string) bool {
+	return hasUncensoredWeightMarker(negatedUncensoredNotesPattern.ReplaceAllString(notes, ""))
+}
+
 func artifactHasUncensoredWeightMarker(artifactID string, entry catalogArtifactEntry) bool {
 	if hasUncensoredWeightMarker(artifactID) {
 		return true
 	}
-	if entry.Notes.present && hasUncensoredWeightMarker(entry.Notes.value) {
+	if entry.Notes.present && notesHaveUncensoredWeightMarker(entry.Notes.value) {
 		return true
 	}
 	if entry.SourceRef != nil {

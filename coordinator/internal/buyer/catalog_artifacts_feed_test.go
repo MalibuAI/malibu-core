@@ -631,6 +631,12 @@ func TestLoadAutotuneFeedsEnforcesUncensoredWeightSeparation(t *testing.T) {
 			want:     "uncensored/abliterated/heretic model_id requires an uncensored/abliterated/heretic artifact",
 		},
 		{
+			name:     "censored artifact with negated uncensored notes accepted",
+			modelKey: "test-model",
+			model:    artifactModelJSON(baseGGUF("gguf-q4", "bartowski/Test-Model-GGUF", "Test-Model-Q4_K_M.gguf", "Standard base weights (not uncensored, not heretic)")),
+			want:     "",
+		},
+		{
 			name:     "censored artifact under censored model_id accepted",
 			modelKey: "test-model",
 			model:    artifactModelJSON(baseGGUF("gguf-q4", "bartowski/Test-Model-GGUF", "Test-Model-Q4_K_M.gguf", "Standard base weights")),

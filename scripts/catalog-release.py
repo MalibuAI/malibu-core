@@ -2364,16 +2364,26 @@ UNCENSORED_WEIGHT_MARKER = re.compile(
     r"(uncensored|abliterat|heretic|(?:^|[^a-z0-9])dolphin-mistral(?:$|[^a-z0-9]))",
     re.IGNORECASE,
 )
+NEGATED_UNCENSORED_NOTES = re.compile(
+    r"\b(?:not|non[\s-]+)(?:uncensored|abliterat[a-z]*|heretic)\b",
+    re.IGNORECASE,
+)
 
 
 def _has_uncensored_weight_marker(value: object) -> bool:
     return isinstance(value, str) and bool(UNCENSORED_WEIGHT_MARKER.search(value))
 
 
+def _notes_have_uncensored_weight_marker(value: object) -> bool:
+    if not isinstance(value, str):
+        return False
+    return _has_uncensored_weight_marker(NEGATED_UNCENSORED_NOTES.sub("", value))
+
+
 def _artifact_has_uncensored_weight_marker(artifact_id: str, artifact: dict) -> bool:
     if _has_uncensored_weight_marker(artifact_id):
         return True
-    if _has_uncensored_weight_marker(artifact.get("notes")):
+    if _notes_have_uncensored_weight_marker(artifact.get("notes")):
         return True
     source_ref = artifact.get("source_ref")
     if isinstance(source_ref, dict):

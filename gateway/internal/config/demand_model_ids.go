@@ -12,6 +12,19 @@ func KnownDemandModelID(model string) bool {
 	return ok
 }
 
+// KnownDemandModelIDWithOverlay reports whether model is a compiled baseline
+// demand model ID or matches the runtime policy's dynamic demand overlay.
+func KnownDemandModelIDWithOverlay(model string, overlayNormSet map[string]struct{}, overlayPubToCanon map[string]string) bool {
+	if KnownDemandModelID(model) {
+		return true
+	}
+	if len(overlayNormSet) == 0 {
+		return false
+	}
+	_, ok := overlayNormSet[NormalizeModelKeyWithOverlay(model, overlayPubToCanon)]
+	return ok
+}
+
 // knownDemandModelSpellings holds one or more spellings per demand-eligible
 // model. Only their NormalizeModelKey values are kept.
 var knownDemandModelSpellings = []string{

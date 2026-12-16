@@ -12,11 +12,17 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"regexp"
 	"strings"
 	"time"
 	"unicode/utf8"
 
 	"github.com/augstar/macprovider-coordinator/internal/billing"
+)
+
+var (
+	gatewayPolicyPublicIDPattern     = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,127}$`)
+	gatewayPolicyCanonicalKeyPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._:/-]{0,255}$`)
 )
 
 const (
@@ -54,17 +60,19 @@ type gatewayPolicySidecar struct {
 }
 
 type gatewayPolicyDocument struct {
-	SchemaVersion string                    `json:"schema_version"`
-	Version       int64                     `json:"version"`
-	GeneratedAt   string                    `json:"generated_at"`
-	ExpiresAt     string                    `json:"expires_at,omitempty"`
-	Limits        *gatewayPolicyLimits      `json:"limits,omitempty"`
-	Quotas        *gatewayPolicyQuotas      `json:"quotas,omitempty"`
-	Capacity      *gatewayPolicyCapacity    `json:"capacity,omitempty"`
-	Retry503      *gatewayPolicyRetry503    `json:"retry_503,omitempty"`
-	Routing       *gatewayPolicyRouting     `json:"routing,omitempty"`
-	Timeouts      *gatewayPolicyTimeouts    `json:"timeouts,omitempty"`
-	Auth          *gatewayPolicyAuthSection `json:"auth,omitempty"`
+	SchemaVersion  string                    `json:"schema_version"`
+	Version        int64                     `json:"version"`
+	GeneratedAt    string                    `json:"generated_at"`
+	ExpiresAt      string                    `json:"expires_at,omitempty"`
+	Limits         *gatewayPolicyLimits      `json:"limits,omitempty"`
+	Quotas         *gatewayPolicyQuotas      `json:"quotas,omitempty"`
+	Capacity       *gatewayPolicyCapacity    `json:"capacity,omitempty"`
+	Retry503       *gatewayPolicyRetry503    `json:"retry_503,omitempty"`
+	Routing        *gatewayPolicyRouting     `json:"routing,omitempty"`
+	Timeouts       *gatewayPolicyTimeouts    `json:"timeouts,omitempty"`
+	Auth           *gatewayPolicyAuthSection `json:"auth,omitempty"`
+	PublicModelIDs map[string]string         `json:"public_model_ids,omitempty"`
+	DemandModelIDs []string                  `json:"demand_model_ids,omitempty"`
 }
 
 type gatewayPolicyModelSharedConcurrency struct {
@@ -516,6 +524,38 @@ func validateGatewayPolicyDocumentFields(doc *gatewayPolicyDocument) error {
 			seen[id] = struct{}{}
 		}
 	}
+	if len(doc.PublicModelIDs) > maxGatewayPolicyMapEntries {
+		return fmt.Errorf("public_model_ids exceeds %d entries", maxGatewayPolicyMapEntries)
+	}
+	seenCanon := make(map[string]string, len(doc.PublicModelIDs))
+	for pub, canon := range doc.PublicModelIDs {
+		if !gatewayPolicyPublicIDPattern.MatchString(pub) || pub == "default" || strings.HasPrefix(pub, "pool/") || strings.HasPrefix(pub, "malibu/") {
+			return fmt.Errorf("public_model_ids: invalid public model id %q", pub)
+		}
+		if !gatewayPolicyCanonicalKeyPattern.MatchString(canon) || canon == "default" || strings.HasPrefix(canon, "pool/") || strings.Contains(canon, "/pool/") {
+			return fmt.Errorf("public_model_ids[%q]: invalid canonical key %q", pub, canon)
+		}
+		if billing.PublicModelIDFor(pub) != "" || billing.NormalizeModelKey(pub) != pub || billing.PublicModelIDFor(canon) != "" {
+			return fmt.Errorf("public_model_ids[%q]: cannot override existing compiled/signed native key", pub)
+		}
+		if prevPub, dup := seenCanon[canon]; dup {
+			return fmt.Errorf("public_model_ids: canonical key %q mapped by both %q and %q", canon, prevPub, pub)
+		}
+		seenCanon[canon] = pub
+	}
+	if len(doc.DemandModelIDs) > maxGatewayPolicyMapEntries {
+		return fmt.Errorf("demand_model_ids exceeds %d entries", maxGatewayPolicyMapEntries)
+	}
+	seenDemand := make(map[string]struct{}, len(doc.DemandModelIDs))
+	for idx, id := range doc.DemandModelIDs {
+		if !gatewayPolicyCanonicalKeyPattern.MatchString(id) || id == "default" || strings.HasPrefix(id, "pool/") || strings.Contains(id, "/pool/") {
+			return fmt.Errorf("demand_model_ids[%d]: invalid model id %q", idx, id)
+		}
+		if _, dup := seenDemand[id]; dup {
+			return fmt.Errorf("demand_model_ids duplicates %q", id)
+		}
+		seenDemand[id] = struct{}{}
+	}
 	return nil
 }
 
@@ -618,7 +658,7 @@ func scanStrictPolicyJSONValue(dec *json.Decoder, allowMixedCaseKeys bool) error
 				return fmt.Errorf("JSON field %q must be canonical lowercase ASCII", key)
 			}
 			seen[key] = struct{}{}
-			childMixed := !allowMixedCaseKeys && (key == "model_max_output_tokens" || key == "model_shared_concurrency")
+			childMixed := !allowMixedCaseKeys && (key == "model_max_output_tokens" || key == "model_shared_concurrency" || key == "public_model_ids")
 			if err := scanStrictPolicyJSONValue(dec, childMixed); err != nil {
 				return err
 			}

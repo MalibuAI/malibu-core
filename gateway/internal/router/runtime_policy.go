@@ -13,6 +13,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -20,6 +21,11 @@ import (
 	"unicode/utf8"
 
 	"github.com/augstar/macprovider-gateway/internal/config"
+)
+
+var (
+	gatewayPolicyPublicIDPattern     = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,127}$`)
+	gatewayPolicyCanonicalKeyPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9._:/-]{0,255}$`)
 )
 
 const (
@@ -55,6 +61,10 @@ type RuntimePolicy struct {
 	WholesaleAccountIDs     []string
 	wholesaleSet            map[string]struct{}
 	normalizedSharedSlots   map[string]modelSlotRule
+	PublicModelIDs          map[string]string
+	publicCanonToID         map[string]string
+	DemandModelIDs          []string
+	demandModelNormSet      map[string]struct{}
 	Version                 int64
 	SHA256                  string
 	KeyID                   string
@@ -101,17 +111,19 @@ type runtimePolicyPollState struct {
 }
 
 type gatewayPolicyDocument struct {
-	SchemaVersion string                    `json:"schema_version"`
-	Version       int64                     `json:"version"`
-	GeneratedAt   string                    `json:"generated_at"`
-	ExpiresAt     string                    `json:"expires_at,omitempty"`
-	Limits        *gatewayPolicyLimits      `json:"limits,omitempty"`
-	Quotas        *gatewayPolicyQuotas      `json:"quotas,omitempty"`
-	Capacity      *gatewayPolicyCapacity    `json:"capacity,omitempty"`
-	Retry503      *gatewayPolicyRetry503    `json:"retry_503,omitempty"`
-	Routing       *gatewayPolicyRouting     `json:"routing,omitempty"`
-	Timeouts      *gatewayPolicyTimeouts    `json:"timeouts,omitempty"`
-	Auth          *gatewayPolicyAuthSection `json:"auth,omitempty"`
+	SchemaVersion  string                    `json:"schema_version"`
+	Version        int64                     `json:"version"`
+	GeneratedAt    string                    `json:"generated_at"`
+	ExpiresAt      string                    `json:"expires_at,omitempty"`
+	Limits         *gatewayPolicyLimits      `json:"limits,omitempty"`
+	Quotas         *gatewayPolicyQuotas      `json:"quotas,omitempty"`
+	Capacity       *gatewayPolicyCapacity    `json:"capacity,omitempty"`
+	Retry503       *gatewayPolicyRetry503    `json:"retry_503,omitempty"`
+	Routing        *gatewayPolicyRouting     `json:"routing,omitempty"`
+	Timeouts       *gatewayPolicyTimeouts    `json:"timeouts,omitempty"`
+	Auth           *gatewayPolicyAuthSection `json:"auth,omitempty"`
+	PublicModelIDs map[string]string         `json:"public_model_ids,omitempty"`
+	DemandModelIDs []string                  `json:"demand_model_ids,omitempty"`
 }
 
 type gatewayPolicyModelSharedConcurrency struct {
@@ -244,6 +256,33 @@ func (p *RuntimePolicy) IsWholesaleAccount(accountID string) bool {
 	return ok
 }
 
+// PublicModelIDFor resolves the clean canonical public model ID for model,
+// checking compiled baseline IDs first and then the signed runtime policy overlay.
+func (p *RuntimePolicy) PublicModelIDFor(model string) string {
+	if p == nil {
+		return config.PublicModelIDFor(model)
+	}
+	return config.PublicModelIDForWithOverlay(model, p.PublicModelIDs, p.publicCanonToID)
+}
+
+// NormalizeModelKey resolves model using compiled baseline IDs and the signed
+// runtime policy public_model_ids overlay.
+func (p *RuntimePolicy) NormalizeModelKey(model string) string {
+	if p == nil {
+		return config.NormalizeModelKey(model)
+	}
+	return config.NormalizeModelKeyWithOverlay(model, p.PublicModelIDs)
+}
+
+// KnownDemandModelID reports whether model is a compiled baseline demand model
+// ID or listed in the signed runtime policy demand_model_ids overlay.
+func (p *RuntimePolicy) KnownDemandModelID(model string) bool {
+	if p == nil {
+		return config.KnownDemandModelID(model)
+	}
+	return config.KnownDemandModelIDWithOverlay(model, p.demandModelNormSet, p.PublicModelIDs)
+}
+
 func runtimePolicyFromConfig(cfg config.Config) *RuntimePolicy {
 	p := &RuntimePolicy{
 		Limits:                  cloneLimitsConfig(cfg.Limits),
@@ -306,12 +345,31 @@ func (p *RuntimePolicy) rebuildLookups() {
 			Exempt:      exempt,
 		}
 	}
+	p.publicCanonToID = make(map[string]string, len(p.PublicModelIDs))
+	for pub, canon := range p.PublicModelIDs {
+		p.publicCanonToID[canon] = pub
+	}
+	p.demandModelNormSet = make(map[string]struct{}, len(p.DemandModelIDs))
+	for _, id := range p.DemandModelIDs {
+		if norm := config.NormalizeModelKeyWithOverlay(id, p.PublicModelIDs); norm != "" {
+			p.demandModelNormSet[norm] = struct{}{}
+		}
+	}
 }
 
 func (p *RuntimePolicy) cloneForDerivedMutation() *RuntimePolicy {
 	out := *p
 	out.Limits = cloneLimitsConfig(p.Limits)
 	out.WholesaleAccountIDs = append([]string(nil), p.WholesaleAccountIDs...)
+	if len(p.PublicModelIDs) > 0 {
+		out.PublicModelIDs = make(map[string]string, len(p.PublicModelIDs))
+		for k, v := range p.PublicModelIDs {
+			out.PublicModelIDs[k] = v
+		}
+	} else {
+		out.PublicModelIDs = nil
+	}
+	out.DemandModelIDs = append([]string(nil), p.DemandModelIDs...)
 	out.ClampedFields = nil
 	out.rebuildLookups()
 	return &out
@@ -388,7 +446,7 @@ func scanStrictPolicyJSONValue(dec *json.Decoder, allowMixedCaseKeys bool) error
 			// Only direct map entries of model_max_output_tokens and
 			// model_shared_concurrency carry caller model IDs that may be mixed case;
 			// nested model_shared_concurrency values return to strict lowercase schema keys.
-			childMixed := !allowMixedCaseKeys && (key == "model_max_output_tokens" || key == "model_shared_concurrency")
+			childMixed := !allowMixedCaseKeys && (key == "model_max_output_tokens" || key == "model_shared_concurrency" || key == "public_model_ids")
 			if err := scanStrictPolicyJSONValue(dec, childMixed); err != nil {
 				return err
 			}
@@ -603,6 +661,9 @@ func VerifyAndResolveRuntimePolicy(
 		return nil, err
 	}
 	if err := applyPolicyAuth(doc.Auth, next); err != nil {
+		return nil, err
+	}
+	if err := applyPolicyModels(&doc, next); err != nil {
 		return nil, err
 	}
 	if err := validateResolvedRuntimePolicy(next, base); err != nil {
@@ -896,6 +957,52 @@ func applyPolicyAuth(a *gatewayPolicyAuthSection, next *RuntimePolicy) error {
 		copied = append(copied, id)
 	}
 	next.WholesaleAccountIDs = copied
+	return nil
+}
+
+func applyPolicyModels(doc *gatewayPolicyDocument, next *RuntimePolicy) error {
+	if doc.PublicModelIDs != nil {
+		if len(doc.PublicModelIDs) > maxGatewayPolicyMapEntries {
+			return fmt.Errorf("public_model_ids exceeds %d entries", maxGatewayPolicyMapEntries)
+		}
+		pubMap := make(map[string]string, len(doc.PublicModelIDs))
+		seenCanon := make(map[string]string, len(doc.PublicModelIDs))
+		for pub, canon := range doc.PublicModelIDs {
+			if !gatewayPolicyPublicIDPattern.MatchString(pub) || pub == "default" || strings.HasPrefix(pub, "pool/") || strings.HasPrefix(pub, "malibu/") {
+				return fmt.Errorf("public_model_ids: invalid public model id %q", pub)
+			}
+			if !gatewayPolicyCanonicalKeyPattern.MatchString(canon) || canon == "default" || strings.HasPrefix(canon, "pool/") || strings.Contains(canon, "/pool/") {
+				return fmt.Errorf("public_model_ids[%q]: invalid canonical key %q", pub, canon)
+			}
+			if config.HasCompiledPublicModelID(pub) || config.NormalizeModelKey(pub) != pub || config.PublicModelIDFor(canon) != "" {
+				return fmt.Errorf("public_model_ids[%q]: cannot override existing compiled/signed native key", pub)
+			}
+			if prevPub, dup := seenCanon[canon]; dup {
+				return fmt.Errorf("public_model_ids: canonical key %q mapped by both %q and %q", canon, prevPub, pub)
+			}
+			seenCanon[canon] = pub
+			pubMap[pub] = canon
+		}
+		next.PublicModelIDs = pubMap
+	}
+	if doc.DemandModelIDs != nil {
+		if len(doc.DemandModelIDs) > maxGatewayPolicyMapEntries {
+			return fmt.Errorf("demand_model_ids exceeds %d entries", maxGatewayPolicyMapEntries)
+		}
+		seenDemand := make(map[string]struct{}, len(doc.DemandModelIDs))
+		demandList := make([]string, 0, len(doc.DemandModelIDs))
+		for idx, id := range doc.DemandModelIDs {
+			if !gatewayPolicyCanonicalKeyPattern.MatchString(id) || id == "default" || strings.HasPrefix(id, "pool/") || strings.Contains(id, "/pool/") {
+				return fmt.Errorf("demand_model_ids[%d]: invalid model id %q", idx, id)
+			}
+			if _, dup := seenDemand[id]; dup {
+				return fmt.Errorf("demand_model_ids duplicates %q", id)
+			}
+			seenDemand[id] = struct{}{}
+			demandList = append(demandList, id)
+		}
+		next.DemandModelIDs = demandList
+	}
 	return nil
 }
 

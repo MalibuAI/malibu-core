@@ -1004,7 +1004,7 @@ func (s *Server) buildModelsPayload(ctx context.Context, reqID string, r *http.R
 		return nil, http.StatusBadGateway, "api_error", "tier2_metadata_unavailable", "Coordinator Tier-2 metadata unavailable"
 	}
 	if poolID == "" && s.cfg.Features.PublishPublicModelIDs() {
-		publishPublicModelIDs(body, &disclosure)
+		publishPublicModelIDsWithPolicy(body, &disclosure, s.policy())
 	}
 	annotateModelReasoningAliases(body)
 	if poolID == "" && !authn.Demo && authn.WalletSession == nil && authn.Bearer == nil {
@@ -1024,6 +1024,10 @@ func (s *Server) buildModelsPayload(ctx context.Context, reqID string, r *http.R
 // the previous `id` to the front of `aliases` so legacy clients and metadata
 // matchers still see it.
 func publishPublicModelIDs(body map[string]any, disclosure *tier1Disclosure) {
+	publishPublicModelIDsWithPolicy(body, disclosure, nil)
+}
+
+func publishPublicModelIDsWithPolicy(body map[string]any, disclosure *tier1Disclosure, pol *RuntimePolicy) {
 	data, ok := body["data"].([]any)
 	if !ok || len(data) == 0 {
 		return
@@ -1045,7 +1049,7 @@ func publishPublicModelIDs(body map[string]any, disclosure *tier1Disclosure) {
 		if oldID == "" || strings.HasPrefix(strings.ToLower(oldID), "pool/") {
 			continue
 		}
-		pubID := config.PublicModelIDFor(oldID)
+		pubID := pol.PublicModelIDFor(oldID)
 		if pubID != "" && !isPublicModelID(pubID) {
 			pubID = ""
 		}

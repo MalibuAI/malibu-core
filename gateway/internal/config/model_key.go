@@ -29,6 +29,57 @@ func PublicModelIDFor(model string) string {
 	return catalogKeyToPublicID[norm]
 }
 
+// HasCompiledPublicModelID reports whether pub is a compiled baseline public
+// model ID (matched on its exact lowercase/trimmed spelling without malibu/).
+func HasCompiledPublicModelID(pub string) bool {
+	_, ok := publicModelIDs[publicModelIDKey(pub)]
+	return ok
+}
+
+// NormalizeModelKeyWithOverlay resolves model against compiled publicModelIDs
+// first, then overlayPubToCanon, and finally NormalizeModelKeyWithoutPublicIDs.
+func NormalizeModelKeyWithOverlay(model string, overlayPubToCanon map[string]string) string {
+	key := publicModelIDKey(model)
+	if catalogKey, ok := publicModelIDs[key]; ok {
+		return catalogKey
+	}
+	if len(overlayPubToCanon) > 0 {
+		if catalogKey, ok := overlayPubToCanon[key]; ok {
+			return catalogKey
+		}
+	}
+	return NormalizeModelKeyWithoutPublicIDs(model)
+}
+
+// PublicModelIDForWithOverlay resolves the clean canonical public model ID for
+// model, checking compiled baseline IDs first and then overlay maps. Pool-scoped
+// IDs never map to a public ID.
+func PublicModelIDForWithOverlay(model string, overlayPubToCanon, overlayCanonToPub map[string]string) string {
+	if IsPoolModelID(model) {
+		return ""
+	}
+	if pub := PublicModelIDFor(model); pub != "" {
+		return pub
+	}
+	if len(overlayCanonToPub) == 0 && len(overlayPubToCanon) == 0 {
+		return ""
+	}
+	norm := NormalizeModelKeyWithOverlay(model, overlayPubToCanon)
+	if norm == "" {
+		return ""
+	}
+	if pub, ok := overlayCanonToPub[norm]; ok {
+		return pub
+	}
+	if canon, ok := overlayPubToCanon[publicModelIDKey(model)]; ok {
+		if pub, exists := overlayCanonToPub[canon]; exists {
+			return pub
+		}
+		return publicModelIDKey(model)
+	}
+	return ""
+}
+
 // CatalogKeyForPublicModelID returns the catalog key a public model ID (#117)
 // names, matched only on its exact spelling (one leading "malibu/" allowed).
 func CatalogKeyForPublicModelID(model string) (string, bool) {

@@ -214,3 +214,36 @@ func TestLoadGatewayPolicyAcceptsGoogleSignupQuotas(t *testing.T) {
 		t.Fatalf("Version = %d, want 2", snap.Version)
 	}
 }
+
+func TestLoadGatewayPolicyPublicAndDemandModelIDs(t *testing.T) {
+	keyID, pub, priv := testGatewayPolicySigningPair(t, 44)
+	now := time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC)
+
+	good := []byte(`{"schema_version":"macprovider.gateway-policy.v1","version":3,"generated_at":"2026-12-15T00:00:00Z","public_model_ids":{"nova-frontier-1":"vendor/nova-frontier-1-preview"},"demand_model_ids":["vendor/nova-frontier-1-preview","nova-frontier-1"]}`)
+	p, s := writeSignedGatewayPolicyFiles(t, t.TempDir(), good, keyID, priv)
+	snap, err := LoadAndVerifyGatewayPolicy(p, s, map[string]ed25519.PublicKey{keyID: pub}, nil, now)
+	if err != nil {
+		t.Fatalf("valid public_model_ids/demand_model_ids rejected: %v", err)
+	}
+	if snap.Version != 3 {
+		t.Fatalf("Version = %d, want 3", snap.Version)
+	}
+
+	badCases := map[string]string{
+		"override compiled public id": `{"schema_version":"macprovider.gateway-policy.v1","version":4,"generated_at":"2026-12-15T00:00:00Z","public_model_ids":{"grok-4.7":"x-ai/other"}}`,
+		"override compiled canonical": `{"schema_version":"macprovider.gateway-policy.v1","version":4,"generated_at":"2026-12-15T00:00:00Z","public_model_ids":{"custom-grok":"x-ai/grok-4.7"}}`,
+		"malibu prefix":               `{"schema_version":"macprovider.gateway-policy.v1","version":4,"generated_at":"2026-12-15T00:00:00Z","public_model_ids":{"malibu/nova":"vendor/nova"}}`,
+		"pool prefix pub":             `{"schema_version":"macprovider.gateway-policy.v1","version":4,"generated_at":"2026-12-15T00:00:00Z","public_model_ids":{"pool/nova":"vendor/nova"}}`,
+		"pool prefix canon":           `{"schema_version":"macprovider.gateway-policy.v1","version":4,"generated_at":"2026-12-15T00:00:00Z","public_model_ids":{"nova":"pool/secret/nova"}}`,
+		"duplicate canon":             `{"schema_version":"macprovider.gateway-policy.v1","version":4,"generated_at":"2026-12-15T00:00:00Z","public_model_ids":{"nova-1":"vendor/nova","nova-2":"vendor/nova"}}`,
+		"demand pool":                 `{"schema_version":"macprovider.gateway-policy.v1","version":4,"generated_at":"2026-12-15T00:00:00Z","demand_model_ids":["pool/secret/nova"]}`,
+		"demand dup":                  `{"schema_version":"macprovider.gateway-policy.v1","version":4,"generated_at":"2026-12-15T00:00:00Z","demand_model_ids":["vendor/nova","vendor/nova"]}`,
+	}
+	for name, raw := range badCases {
+		dir := t.TempDir()
+		bp, bs := writeSignedGatewayPolicyFiles(t, dir, []byte(raw), keyID, priv)
+		if _, err := LoadAndVerifyGatewayPolicy(bp, bs, map[string]ed25519.PublicKey{keyID: pub}, nil, now); err == nil {
+			t.Fatalf("%s: expected rejection, got nil", name)
+		}
+	}
+}

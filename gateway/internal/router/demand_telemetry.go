@@ -740,6 +740,10 @@ func nonEmptyString(v, fallback string) string {
 }
 
 func sanitizeDemandModelID(model string) string {
+	return sanitizeDemandModelIDWithPolicy(model, nil)
+}
+
+func sanitizeDemandModelIDWithPolicy(model string, pol *RuntimePolicy) string {
 	model = strings.TrimSpace(model)
 	if model == "" {
 		return ""
@@ -747,7 +751,7 @@ func sanitizeDemandModelID(model string) string {
 	if !demandModelIDLooksPublic(model) {
 		return demandInvalidModelID
 	}
-	if !knownDemandModelID(model) {
+	if !knownDemandModelIDWithPolicy(model, pol) {
 		return demandUnknownModelID
 	}
 	return model
@@ -781,11 +785,15 @@ func demandModelIDLooksPublic(model string) bool {
 }
 
 func knownDemandModelID(model string) bool {
+	return knownDemandModelIDWithPolicy(model, nil)
+}
+
+func knownDemandModelIDWithPolicy(model string, pol *RuntimePolicy) bool {
 	switch model {
 	case demandUnknownModelID, demandInvalidModelID:
 		return true
 	}
-	return config.KnownDemandModelID(model)
+	return pol.KnownDemandModelID(model)
 }
 
 func sanitizeDemandProviderID(providerID string) string {

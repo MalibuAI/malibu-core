@@ -429,7 +429,7 @@ func TestSellerAPIPayoutAddressIsPinned(t *testing.T) {
 	}
 	canonical, _ := sellermarket.ValidateBaseAddress(sellerAPIOther)
 	owner := sellermarket.SellerAccountIDForWallet(canonical)
-	if err := e.sm.Store.SaveSellerAPIKey(ctx, sellermarket.SellerAPIKey{ID: "sk_1", SellerAccount: owner, WalletAddress: canonical, KeyPrefix: "ml_seller_x", KeyHash: "h", Status: "active", CreatedAt: time.Now()}); err != nil {
+	if _, err := e.sm.Store.SaveSellerAPIKey(ctx, sellermarket.SellerAPIKey{ID: "sk_1", SellerAccount: owner, WalletAddress: canonical, KeyPrefix: "ml_seller_x", KeyHash: "h", Status: "active", CreatedAt: time.Now()}); err != nil {
 		t.Fatal(err)
 	}
 	if _, status, _, _ := checkPayoutAddress(ctx, e.sm, sellerAuth{AccountID: "acct_seller_console"}, sellerAPIOther); status != http.StatusForbidden {
@@ -490,6 +490,83 @@ func TestSellerAPIWalletKeyMintBindsOwnWallet(t *testing.T) {
 	}
 	if status, out = e.do(t, http.MethodPost, "/v1/chat/completions", key, map[string]any{"model": e.model}); status != http.StatusForbidden || errCode(out) != "seller_key_not_for_inference" {
 		t.Fatalf("seller key on a buyer route: %d %v", status, out)
+	}
+}
+
+// A Console session key expires, and its bearer can revoke it on Sign out;
+// a revoked key stops working everywhere and other keys keep working.
+func TestSellerAPIRevokeCurrentKey(t *testing.T) {
+	e := newSellerAPIEnv(t, true)
+	e.pickProvider(t)
+	priv, _ := secp256k1.GeneratePrivateKey()
+	mint := func(body map[string]any) (string, map[string]any) {
+		addr, nonce, sig := e.signedChallenge(t, priv)
+		body["address"], body["nonce"], body["signature"] = addr, nonce, sig
+		status, out := e.do(t, http.MethodPost, "/v1/seller/auth/keys", "", body)
+		key, _ := out["api_key"].(string)
+		if status != http.StatusCreated || key == "" {
+			t.Fatalf("mint %v: %d %v", body, status, out)
+		}
+		return key, out
+	}
+	console, out := mint(map[string]any{"label": "Malibu Console"})
+	if exp, _ := out["expires_at"].(string); exp == "" {
+		t.Fatalf("a Console key must carry expires_at: %v", out)
+	}
+	flagged, out := mint(map[string]any{"label": "my tab", "session": true})
+	if out["expires_at"] == nil {
+		t.Fatalf("session: true must give a session key: %v", out)
+	}
+	cli, out := mint(map[string]any{"label": "agent"})
+	if _, has := out["expires_at"]; has {
+		t.Fatalf("a CLI key must not expire: %v", out)
+	}
+	const path = "/v1/seller/auth/keys/current"
+	// Only an ml_seller_ bearer can use the route.
+	for _, bearer := range []string{"", e.console, "ml_seller_" + strings.Repeat("0", 64)} {
+		if status, out := e.do(t, http.MethodDelete, path, bearer, nil); status != http.StatusUnauthorized || errCode(out) != "invalid_seller_key" {
+			t.Fatalf("revoke with bearer %q: %d %v", bearer, status, out)
+		}
+	}
+	if status, _ := e.do(t, http.MethodPost, path, console, nil); status != http.StatusMethodNotAllowed {
+		t.Fatalf("POST on the revoke route: %d", status)
+	}
+	if status, out := e.do(t, http.MethodDelete, path, console, nil); status != http.StatusOK || out["revoked"] != true {
+		t.Fatalf("revoke: %d %v", status, out)
+	}
+	if status, out := e.do(t, http.MethodGet, "/v1/seller/offers", console, nil); status != http.StatusUnauthorized || errCode(out) != "invalid_seller_key" {
+		t.Fatalf("a revoked key still authenticates: %d %v", status, out)
+	}
+	if status, _ := e.do(t, http.MethodDelete, path, console, nil); status != http.StatusUnauthorized {
+		t.Fatalf("revoking twice: %d", status)
+	}
+	for _, k := range []string{flagged, cli} {
+		if status, out := e.do(t, http.MethodGet, "/v1/seller/offers", k, nil); status != http.StatusOK {
+			t.Fatalf("revoking one key touched another: %d %v", status, out)
+		}
+	}
+	// Sign out still works while the marketplace kill switch is on.
+	e.srv.mu.Lock()
+	e.srv.cfg.KillSwitch.SellerMarketplaceOff = true
+	e.srv.mu.Unlock()
+	if status, out := e.do(t, http.MethodGet, "/v1/seller/offers", cli, nil); status != http.StatusServiceUnavailable {
+		t.Fatalf("seller routes must be off under the kill switch: %d %v", status, out)
+	}
+	if status, out := e.do(t, http.MethodDelete, path, cli, nil); status != http.StatusOK || out["revoked"] != true {
+		t.Fatalf("revoke under the kill switch: %d %v", status, out)
+	}
+	e.srv.mu.Lock()
+	e.srv.cfg.KillSwitch.SellerMarketplaceOff = false
+	e.srv.mu.Unlock()
+	// Past the session lifetime a session key is refused on every seller
+	// route and cannot be revoked; it is already dead.
+	base := time.Now().UTC()
+	e.srv.now = func() time.Time { return base.Add(sellermarket.SellerSessionKeyTTL + time.Minute) }
+	if status, out := e.do(t, http.MethodGet, "/v1/seller/offers", flagged, nil); status != http.StatusUnauthorized || errCode(out) != "invalid_seller_key" {
+		t.Fatalf("an expired session key still authenticates: %d %v", status, out)
+	}
+	if status, _ := e.do(t, http.MethodDelete, path, flagged, nil); status != http.StatusUnauthorized {
+		t.Fatalf("revoking an expired key: %d", status)
 	}
 }
 

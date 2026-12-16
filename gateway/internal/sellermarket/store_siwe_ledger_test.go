@@ -289,32 +289,32 @@ func TestSIWEChallengeMintAndValidate(t *testing.T) {
 	}
 	// Buyer-login style messages are not accepted: the signature must cover the stored seller message.
 	buyerMsg, _ := auth.FormatWalletAuthMessage(auth.WalletAuthChainEVM, addr, auth.WalletAuthDomain, auth.WalletAuthURI, ch.Nonce, now, ch.ExpiresAt)
-	if _, _, err := VerifySIWEAndMintKey(ctx, s, addr, ch.Nonce, personalSign(priv, buyerMsg), "", now); !errors.Is(err, ErrInvalidSIWESignature) {
+	if _, _, _, err := VerifySIWEAndMintKey(ctx, s, addr, ch.Nonce, personalSign(priv, buyerMsg), "", false, now); !errors.Is(err, ErrInvalidSIWESignature) {
 		t.Fatalf("buyer message signature must fail, got %v", err)
 	}
 	// Failed attempts (bad signature, wrong address) do not burn the nonce.
 	_, otherAddr := testWallet(t)
-	if _, _, err := VerifySIWEAndMintKey(ctx, s, otherAddr, ch.Nonce, personalSign(priv, ch.Message), "", now); !errors.Is(err, ErrChallengeAddressMismatch) {
+	if _, _, _, err := VerifySIWEAndMintKey(ctx, s, otherAddr, ch.Nonce, personalSign(priv, ch.Message), "", false, now); !errors.Is(err, ErrChallengeAddressMismatch) {
 		t.Fatalf("address mismatch: %v", err)
 	}
-	key, meta, err := VerifySIWEAndMintKey(ctx, s, addr, ch.Nonce, personalSign(priv, ch.Message), "  bot\x00 one  ", now)
+	key, meta, _, err := VerifySIWEAndMintKey(ctx, s, addr, ch.Nonce, personalSign(priv, ch.Message), "  bot\x00 one  ", false, now)
 	if err != nil {
 		t.Fatalf("mint: %v", err)
 	}
 	if !IsSellerAPIKey(key) || meta.SellerAccount != SellerAccountIDForWallet(addr) || meta.Label != "bot one" || strings.Contains(meta.KeyPrefix, key[len(meta.KeyPrefix):]) {
 		t.Fatalf("bad mint: %q %+v", key, meta)
 	}
-	if _, _, err := VerifySIWEAndMintKey(ctx, s, addr, ch.Nonce, personalSign(priv, ch.Message), "", now); !errors.Is(err, ErrChallengeUsed) {
+	if _, _, _, err := VerifySIWEAndMintKey(ctx, s, addr, ch.Nonce, personalSign(priv, ch.Message), "", false, now); !errors.Is(err, ErrChallengeUsed) {
 		t.Fatalf("nonce must be single-use, got %v", err)
 	}
-	got, ok, err := ValidateSellerAPIKey(ctx, s, key)
+	got, ok, err := ValidateSellerAPIKey(ctx, s, key, now)
 	if err != nil || !ok || got.ID != meta.ID {
 		t.Fatalf("validate: %+v %v %v", got, ok, err)
 	}
-	if _, ok, _ := ValidateSellerAPIKey(ctx, s, key+"0"); ok {
+	if _, ok, _ := ValidateSellerAPIKey(ctx, s, key+"0", now); ok {
 		t.Fatal("tampered key validated")
 	}
-	if _, ok, _ := ValidateSellerAPIKey(ctx, s, "sk-buyer"); ok {
+	if _, ok, _ := ValidateSellerAPIKey(ctx, s, "sk-buyer", now); ok {
 		t.Fatal("non-seller key validated")
 	}
 	keys, _ := s.ListSellerAPIKeys(ctx, meta.SellerAccount)
@@ -327,7 +327,7 @@ func TestSIWEChallengeMintAndValidate(t *testing.T) {
 	if err := s.RevokeSellerAPIKey(ctx, meta.SellerAccount, meta.ID); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok, _ := ValidateSellerAPIKey(ctx, s, key); ok {
+	if _, ok, _ := ValidateSellerAPIKey(ctx, s, key, now); ok {
 		t.Fatal("revoked key validated")
 	}
 }
@@ -353,10 +353,10 @@ func TestSIWEChallengeExpiryAndPerIPCap(t *testing.T) {
 	if err != nil {
 		t.Fatalf("cap must reset after expiry: %v", err)
 	}
-	if _, _, err := VerifySIWEAndMintKey(ctx, s, addr, ch.Nonce, personalSign(priv, ch.Message), "", ch.ExpiresAt); !errors.Is(err, ErrChallengeExpired) {
+	if _, _, _, err := VerifySIWEAndMintKey(ctx, s, addr, ch.Nonce, personalSign(priv, ch.Message), "", false, ch.ExpiresAt); !errors.Is(err, ErrChallengeExpired) {
 		t.Fatalf("want expired, got %v", err)
 	}
-	if _, _, err := VerifySIWEAndMintKey(ctx, s, addr, "nope", "0x00", "", later); !errors.Is(err, ErrChallengeNotFound) {
+	if _, _, _, err := VerifySIWEAndMintKey(ctx, s, addr, "nope", "0x00", "", false, later); !errors.Is(err, ErrChallengeNotFound) {
 		t.Fatalf("want not found, got %v", err)
 	}
 	if _, err := CreateSIWEChallenge(ctx, s, "0x0000000000000000000000000000000000000000", "", 0, now); !errors.Is(err, ErrInvalidSellerAddress) {
@@ -368,16 +368,154 @@ func TestSellerKeyPerAccountCap(t *testing.T) {
 	ctx := context.Background()
 	s := openTestStore(t)
 	for i := 0; i < MaxActiveSellerKeysPerAccount; i++ {
-		if err := s.SaveSellerAPIKey(ctx, SellerAPIKey{ID: fmt.Sprintf("k%d", i), SellerAccount: "a", KeyHash: fmt.Sprintf("h%d", i)}); err != nil {
+		if _, err := s.SaveSellerAPIKey(ctx, SellerAPIKey{ID: fmt.Sprintf("k%d", i), SellerAccount: "a", KeyHash: fmt.Sprintf("h%d", i)}); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := s.SaveSellerAPIKey(ctx, SellerAPIKey{ID: "kx", SellerAccount: "a", KeyHash: "hx"}); !errors.Is(err, ErrTooManySellerKeys) {
+	if _, err := s.SaveSellerAPIKey(ctx, SellerAPIKey{ID: "kx", SellerAccount: "a", KeyHash: "hx"}); !errors.Is(err, ErrTooManySellerKeys) {
 		t.Fatalf("want cap, got %v", err)
 	}
 	_ = s.RevokeSellerAPIKey(ctx, "a", "k0")
-	if err := s.SaveSellerAPIKey(ctx, SellerAPIKey{ID: "kx", SellerAccount: "a", KeyHash: "hx"}); err != nil {
+	if _, err := s.SaveSellerAPIKey(ctx, SellerAPIKey{ID: "kx", SellerAccount: "a", KeyHash: "hx"}); err != nil {
 		t.Fatalf("revoking frees a slot: %v", err)
+	}
+}
+
+// Session keys expire, stop counting toward the cap once expired, and at the
+// cap evict the oldest session keys; keys without expiry are never evicted.
+func TestSellerSessionKeysExpireAndEvict(t *testing.T) {
+	ctx := context.Background()
+	s := openTestStore(t)
+	now := time.Now().UTC()
+	at := func(i int) time.Time { return now.Add(time.Duration(i) * time.Second) }
+	// 5 permanent keys and 15 session keys fill the cap.
+	for i := 0; i < 5; i++ {
+		if _, err := s.SaveSellerAPIKey(ctx, SellerAPIKey{ID: fmt.Sprintf("p%d", i), SellerAccount: "a", KeyHash: fmt.Sprintf("hp%d", i), CreatedAt: at(i)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 0; i < 15; i++ {
+		if _, err := s.SaveSellerAPIKey(ctx, SellerAPIKey{ID: fmt.Sprintf("s%02d", i), SellerAccount: "a", KeyHash: fmt.Sprintf("hs%d", i), CreatedAt: at(10 + i), ExpiresAt: at(10 + i).Add(SellerSessionKeyTTL)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A permanent key at the cap is refused.
+	if _, err := s.SaveSellerAPIKey(ctx, SellerAPIKey{ID: "px", SellerAccount: "a", KeyHash: "hpx", CreatedAt: at(40)}); !errors.Is(err, ErrTooManySellerKeys) {
+		t.Fatalf("permanent key at the cap: %v", err)
+	}
+	// A session key at the cap evicts the oldest session key only.
+	evicted, err := s.SaveSellerAPIKey(ctx, SellerAPIKey{ID: "snew", SellerAccount: "a", KeyHash: "hsnew", CreatedAt: at(41), ExpiresAt: at(41).Add(SellerSessionKeyTTL)})
+	if err != nil || len(evicted) != 1 || evicted[0] != "s00" {
+		t.Fatalf("session key at the cap: %v %v", evicted, err)
+	}
+	if _, ok, _ := s.LookupSellerAPIKeyByHash(ctx, "hs0", now); ok {
+		t.Fatal("an evicted session key still authenticates")
+	}
+	for _, h := range []string{"hp0", "hs1", "hsnew"} {
+		if _, ok, err := s.LookupSellerAPIKeyByHash(ctx, h, now); !ok || err != nil {
+			t.Fatalf("%s should still authenticate: %v", h, err)
+		}
+	}
+	// Expired session keys stop authenticating and free their slots.
+	if _, err := s.db.ExecContext(ctx, `UPDATE seller_api_keys SET expires_at = ? WHERE id IN ('s01', 's02')`, formatFixedTime(now.Add(-time.Minute))); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, _ := s.LookupSellerAPIKeyByHash(ctx, "hs1", now); ok {
+		t.Fatal("an expired session key still authenticates")
+	}
+	if ev, err := s.SaveSellerAPIKey(ctx, SellerAPIKey{ID: "px2", SellerAccount: "a", KeyHash: "hpx2", CreatedAt: at(42)}); err != nil || len(ev) != 0 {
+		t.Fatalf("expired keys must free cap slots: %v %v", ev, err)
+	}
+	// A cap held only by permanent keys refuses a session key too.
+	for i := 0; i < MaxActiveSellerKeysPerAccount; i++ {
+		if _, err := s.SaveSellerAPIKey(ctx, SellerAPIKey{ID: fmt.Sprintf("b%d", i), SellerAccount: "b", KeyHash: fmt.Sprintf("hb%d", i), CreatedAt: at(i)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.SaveSellerAPIKey(ctx, SellerAPIKey{ID: "bs", SellerAccount: "b", KeyHash: "hbs", CreatedAt: at(50), ExpiresAt: at(50).Add(SellerSessionKeyTTL)}); !errors.Is(err, ErrTooManySellerKeys) {
+		t.Fatalf("session key against a cap of permanent keys: %v", err)
+	}
+	// Revoke by hash: once only, then not found.
+	if err := s.RevokeSellerAPIKeyByHash(ctx, "hsnew", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RevokeSellerAPIKeyByHash(ctx, "hsnew", now); !errors.Is(err, ErrSellerKeyNotFound) {
+		t.Fatalf("second revoke: %v", err)
+	}
+	if !IsSellerSessionKey(" Malibu Console ", false) || !IsSellerSessionKey("cli", true) || IsSellerSessionKey("cli", false) {
+		t.Fatal("IsSellerSessionKey")
+	}
+}
+
+// Opening a database from before session keys adds expires_at once and gives
+// existing Console keys the session lifetime; other keys keep no expiry.
+func TestSellerKeyExpiryColumnBackfill(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "seller.db")
+	s, err := OpenStore(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.ExecContext(ctx, `ALTER TABLE seller_api_keys DROP COLUMN expires_at`); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	for _, k := range []struct{ id, label string }{{"old_console", SellerSessionKeyLabel}, {"old_cli", "agent"}} {
+		if _, err := s.db.ExecContext(ctx, `INSERT INTO seller_api_keys (id, seller_account_id, wallet_address, key_prefix, key_hash, label, status, created_at) VALUES (?, 'a', '', '', ?, ?, 'active', ?)`,
+			k.id, "h_"+k.id, k.label, formatFixedTime(now.Add(-48*time.Hour))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = s.Close()
+	s, err = OpenStore(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	if _, ok, _ := s.LookupSellerAPIKeyByHash(ctx, "h_old_console", now); ok {
+		t.Fatal("a Console key older than the session lifetime must expire after the upgrade")
+	}
+	if k, ok, _ := s.LookupSellerAPIKeyByHash(ctx, "h_old_cli", now); !ok || !k.ExpiresAt.IsZero() {
+		t.Fatalf("a CLI key must keep no expiry: %v %+v", ok, k)
+	}
+	// An older colour, sharing the database after the column exists, mints
+	// Console keys without expiry; the next start fixes them, and expired
+	// session keys are marked revoked so an older image refuses them too.
+	for _, k := range []struct {
+		id  string
+		age time.Duration
+	}{{"overlap_old", 30 * time.Hour}, {"overlap_new", time.Hour}} {
+		if _, err := s.db.ExecContext(ctx, `INSERT INTO seller_api_keys (id, seller_account_id, wallet_address, key_prefix, key_hash, label, status, created_at) VALUES (?, 'a', '', '', ?, ?, 'active', ?)`,
+			k.id, "h_"+k.id, SellerSessionKeyLabel, formatFixedTime(now.Add(-k.age))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_ = s.Close()
+	s, err = OpenStore(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	status := func(id string) (st, exp string) {
+		if err := s.db.QueryRowContext(ctx, `SELECT status, COALESCE(expires_at, '') FROM seller_api_keys WHERE id = ?`, id).Scan(&st, &exp); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	for id, want := range map[string]string{"old_console": "revoked", "overlap_old": "revoked", "overlap_new": "active", "old_cli": "active"} {
+		if st, _ := status(id); st != want {
+			t.Fatalf("%s status = %s, want %s", id, st, want)
+		}
+	}
+	if _, exp := status("overlap_new"); exp == "" {
+		t.Fatal("a Console key minted by an older colour must get an expiry at the next start")
+	}
+	if _, exp := status("old_cli"); exp != "" {
+		t.Fatal("a CLI key must keep no expiry")
+	}
+	// A zero lookup time never makes expired keys live.
+	if _, ok, _ := s.LookupSellerAPIKeyByHash(ctx, "h_overlap_old", time.Time{}); ok {
+		t.Fatal("zero time revived an expired key")
 	}
 }
 

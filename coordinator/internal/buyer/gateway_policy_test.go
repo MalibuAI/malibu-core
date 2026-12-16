@@ -252,6 +252,9 @@ func TestLoadGatewayPolicyPublicAndDemandModelIDs(t *testing.T) {
 	if got := srv.economicsSnapshotForModel("nova-frontier-1"); got.rateEntry.PromptCreditsPerMtok != 80000 {
 		t.Fatalf("economicsSnapshotForModel(nova-frontier-1) = %+v, want 80000", got.rateEntry)
 	}
+	if got := srv.CurrentRewardsConfig().RateCard["nova-frontier-1"]; got.PromptCreditsPerMtok != 80000 {
+		t.Fatalf("CurrentRewardsConfig()[nova-frontier-1] = %+v, want 80000", got)
+	}
 	req := httptest.NewRequest(http.MethodGet, "/v1/rate-card?model=nova-frontier-1", nil)
 	rr := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rr, req)

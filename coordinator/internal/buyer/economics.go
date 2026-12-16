@@ -48,12 +48,29 @@ func (s *Server) economicsSnapshotForModel(model string) economicsSnapshot {
 }
 
 // CurrentRewardsConfig returns the active live rewards configuration snapshot
-// merged with billing.routed_rate_card for routed-only models.
+// merged with billing.routed_rate_card and any active gateway_policy
+// public_model_ids aliases for routed-only models.
 func (s *Server) CurrentRewardsConfig() config.RewardsConfig {
 	s.economicsMu.RLock()
 	defer s.economicsMu.RUnlock()
 	_, cfg, routed, _ := s.billingStateWithRouted()
-	return billing.EffectiveRewardsConfig(cfg, routed)
+	eff := billing.EffectiveRewardsConfig(cfg, routed)
+	if snap := s.CurrentGatewayPolicy(); snap != nil && len(snap.PublicModelIDs) > 0 {
+		copied := make(map[string]config.RateCardEntry, len(eff.RateCard)+len(snap.PublicModelIDs))
+		for k, v := range eff.RateCard {
+			copied[k] = v
+		}
+		for pub, canon := range snap.PublicModelIDs {
+			if _, exists := copied[pub]; exists {
+				continue
+			}
+			if entry, ok := copied[canon]; ok {
+				copied[pub] = entry
+			}
+		}
+		eff.RateCard = copied
+	}
+	return eff
 }
 
 // rateCardServeState is what /v1/rate-card(.sig) serve: the signed feed pair

@@ -7882,7 +7882,7 @@ var gatewayEmittedErrorCodes = []string{
 	"seller_transfer_verifier_unavailable", "seller_payout_velocity_exceeded", "seller_auth_required",
 	"payout_address_mismatch", "payout_wallet_locked", "payout_wallet_signature_required", "too_many_offers",
 	"invalid_pricing", "model_not_supported", "duplicate_offer_for_credential", "model_mismatch", "invalid_key_format",
-	"provider_protocol_unsupported", "invalid_base_url", "seller_payout_minimum_not_met", "seller_payout_not_found",
+	"provider_protocol_unsupported", "invalid_base_url", "provider_quota_exhausted", "seller_payout_minimum_not_met", "seller_payout_not_found",
 	"seller_payout_wallet_mismatch", "seller_payout_self_dealing", "seller_payout_insufficient_available",
 	"seller_payout_already_in_flight", "seller_payout_state_invalid", "seller_payout_wallet_required",
 	"plan_slots_busy", "unlimited_capacity_unavailable",

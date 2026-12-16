@@ -170,6 +170,12 @@ func TestProberLiveCheckAndRedirectBlock(t *testing.T) {
 			_, _ = w.Write([]byte(`{"id":"chatcmpl-1","model":"gpt-3.5-turbo","choices":[]}`))
 		case "Bearer sk-rate-limit":
 			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":{"message":"Rate limit reached","type":"requests","code":"rate_limit_exceeded"}}`))
+		case "Bearer sk-no-quota":
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":{"message":"You exceeded your current quota","type":"insufficient_quota","code":"insufficient_quota"}}`))
+		case "Bearer sk-no-credit":
+			w.WriteHeader(http.StatusPaymentRequired)
 		case "Bearer sk-redirect":
 			http.Redirect(w, r, "https://example.com", http.StatusFound)
 		default:
@@ -194,6 +200,11 @@ func TestProberLiveCheckAndRedirectBlock(t *testing.T) {
 	}
 	if res := prober.ProbeModel(context.Background(), spec, srv.URL, model, "sk-rate-limit"); res.OK || res.ErrorCode != "rate_limited" {
 		t.Fatalf("expected rate_limited, got %+v", res)
+	}
+	for _, key := range []string{"sk-no-quota", "sk-no-credit"} {
+		if res := prober.ProbeModel(context.Background(), spec, srv.URL, model, key); res.OK || res.ErrorCode != "provider_quota_exhausted" {
+			t.Fatalf("%s: expected provider_quota_exhausted, got %+v", key, res)
+		}
 	}
 	if res := prober.ProbeModel(context.Background(), spec, srv.URL, model, "sk-wrong-model"); res.OK || res.ErrorCode != "model_mismatch" {
 		t.Fatalf("expected model_mismatch, got %+v", res)

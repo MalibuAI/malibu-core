@@ -1,6 +1,6 @@
 # SPEC-056 - Seller API-Key & Quota Marketplace
 
-**Version:** 0.4.9
+**Version:** 0.4.10
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/MalibuAI/malibu-core/issues/212
@@ -9,7 +9,7 @@ Issue: https://github.com/MalibuAI/malibu-core/issues/212
 {
   "spec_id": "SPEC-056",
   "title": "Seller API-Key & Quota Marketplace",
-  "version": "0.4.9",
+  "version": "0.4.10",
   "path": "specs/SPEC-056-seller-marketplace.md",
   "status": "draft",
   "owner": "@Augustas11",
@@ -26,7 +26,7 @@ Issue: https://github.com/MalibuAI/malibu-core/issues/212
     "verdict": "DECISION_REQUIRED",
     "owner": "@Augustas11",
     "issue": "https://github.com/Augustas11/macprovider/issues/2804",
-    "rationale": "SPEC-056 v0.4.9: the Gateway R009 stolen-key report route and automatic freeze are on main, not deployed. v0.4.8: the Gateway R008 deny list is on main, not deployed. v0.4.7 lists in GET /v1/seller/providers only providers a seller can use now (R002). v0.4.6: the vault, allowlist, prober, order book, seller routing, /v1/seller/* routes and startup wiring (seller_marketplace.enabled, seller_marketplace_off kill switch) are on main with the Coordinator seller ledger (SPEC-005 Appendix H). v0.4.1 permits self_serve: true in prod under the open-beta override. v0.4.0 adds partner and open tracks, trust levels, holds and ceilings (R007), R008 and R009. On main, not deployed: the Coordinator tracks, holds and caps (v0.4.2), freeze, unfreeze and void (v0.4.3), the moving-up job (v0.4.4), the Gateway ledger reads with the seller-facing frozen flag (v0.4.5), and the Gateway order book use of R007 with ceilings and the self_serve startup gate (v0.4.6). Not implemented: R008 provider-account binding and the R009 freeze notice email."
+    "rationale": "SPEC-056 v0.4.10: the probe and passive health tell an out-of-quota provider account from a rate limit (R002, R004), on main, not deployed. v0.4.9: the Gateway R009 stolen-key report route and automatic freeze are on main, not deployed. v0.4.8: the Gateway R008 deny list is on main, not deployed. v0.4.7 lists in GET /v1/seller/providers only providers a seller can use now (R002). v0.4.6: the vault, allowlist, prober, order book, seller routing, /v1/seller/* routes and startup wiring (seller_marketplace.enabled, seller_marketplace_off kill switch) are on main with the Coordinator seller ledger (SPEC-005 Appendix H). v0.4.1 permits self_serve: true in prod under the open-beta override. v0.4.0 adds partner and open tracks, trust levels, holds and ceilings (R007), R008 and R009. On main, not deployed: the Coordinator tracks, holds and caps (v0.4.2), freeze, unfreeze and void (v0.4.3), the moving-up job (v0.4.4), the Gateway ledger reads with the seller-facing frozen flag (v0.4.5), and the Gateway order book use of R007 with ceilings and the self_serve startup gate (v0.4.6). Not implemented: R008 provider-account binding and the R009 freeze notice email."
   }
 }
 ```
@@ -131,6 +131,12 @@ change to buyer pricing.
   Malibu model ID (dated or versioned suffixes allowed). Once intake exists
   (R003), it MUST run this probe per candidate model before an offer goes live.
   Probe calls are never billed to buyers or credited to sellers.
+- **Probe failures (v0.4.10).** A `429` whose OpenAI-style error names
+  `insufficient_quota` (in `error.code` or `error.type`), or any `402`, means
+  the seller's provider account is out of credit or over its quota: the
+  probe MUST answer `provider_quota_exhausted` (permanent; the seller adds
+  credit or raises the limit). Any other `429` is `rate_limited` (retry in a
+  minute).
 
 ### SPEC-056-R003 - Seller API surface and auth boundaries
 
@@ -304,10 +310,13 @@ Contract for routing. Not yet implemented in v0.1.0.
 
   | Upstream result | Backoff ladder |
   |---|---|
-  | `429` | 15 s → 20 s → 30 s |
+  | other `429` | 15 s → 20 s → 30 s |
   | `5xx` or timeout | 30 s → 10 min |
-  | `401` / `402` / `403` | 10 min → 1 h |
+  | `401` / `402` / `403`, or a `429` naming `insufficient_quota` (v0.4.10) | 10 min → 1 h |
   | any other non-200 | same as `5xx` |
+
+  An out-of-quota `429` is recorded as `402`, code `upstream_quota_exhausted`;
+  a plain `429` keeps `upstream_rate_limited`.
 
   After the backoff, the next eligible request is the recovery probe; success
   restores `healthy`. An offer with 100 consecutive failures spanning at least
@@ -694,6 +703,11 @@ None yet.
 
 ## 8. Changelog and history
 
+- 0.4.10 (2026-12-16): The probe answers `provider_quota_exhausted` for a
+  `402` or a `429` naming `insufficient_quota`, instead of `rate_limited` or
+  `provider_probe_failed` (R002). Passive health records an out-of-quota
+  `429` as `402` with the 10 min to 1 h backoff (R004). On `main`, not
+  deployed.
 - 0.4.9 (2026-12-16): The Gateway R009 report route is on `main`, not
   deployed. It answers `202` before doing the work, rate-limited per IP and
   per wider net. A report of a key any seller holds or once held stops every

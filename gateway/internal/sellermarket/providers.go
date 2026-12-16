@@ -56,6 +56,9 @@ type ProviderSpec struct {
 	BaseURL              string          `json:"base_url"`
 	RouteKind            string          `json:"route_kind"`
 	LiveRoutingSupported bool            `json:"live_routing_supported"`
+	// Verified is true only for live-routable providers whose static HTTPS
+	// endpoint (TLS, non-redirecting OpenAI-compatible path) has been directly
+	// verified against the provider's official API surface (SPEC-056 R002).
 	Verified             bool            `json:"verified"`
 	KeyPrefixHint        string          `json:"key_prefix_hint,omitempty"`
 	RequiresRegion       bool            `json:"requires_region,omitempty"`
@@ -89,7 +92,7 @@ func CuratedProviders() []ProviderSpec {
 			BaseURL:              "https://api.anthropic.com/v1",
 			RouteKind:            RouteKindAnthropic,
 			LiveRoutingSupported: false, // Direct /v1/messages upstream adapter not yet wired; use Bedrock Mantle, Vertex, or OpenRouter.
-			Verified:             true,
+			Verified:             false,
 			KeyPrefixHint:        "sk-ant-",
 		},
 		{
@@ -439,8 +442,11 @@ func BuildCatalogProviders(catalog []CatalogModelHint) []ProviderSpec {
 		}
 	}
 
-	// Pass 2: Family-based fallback mapping onto OpenAI-compatible curated providers
-	// so sellers with cloud credits / aggregators can serve live Malibu catalog models.
+	// Pass 2: Family-based candidate mapping onto OpenAI-compatible curated providers
+	// so sellers with cloud credits / aggregators can discover and list live Malibu
+	// catalog models. These are candidates only: every offer must still pass
+	// Prober.ProbeModel (live completion + reported model match) before entering
+	// the routing order book, so unserved models cannot be listed.
 	multiAggregators := []string{"openrouter", "concentrate", "bankr", "typesafe", "mordiem", "engy", "capminal"}
 	openWeightsAggregators := []string{"akashml", "uncensored_ai"}
 	addMany := func(ids []string, pm ProviderModel) {

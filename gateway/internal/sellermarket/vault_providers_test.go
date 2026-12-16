@@ -97,18 +97,22 @@ func TestCuratedProvidersAndSSRFGuard(t *testing.T) {
 			t.Errorf("missing required curated provider %q", id)
 			continue
 		}
-		if !p.Verified {
-			t.Errorf("provider %q expected Verified=true", id)
+		if p.Verified != p.LiveRoutingSupported {
+			t.Errorf("provider %q expected Verified=%v (matching LiveRoutingSupported), got %v", id, p.LiveRoutingSupported, p.Verified)
 		}
 		if len(p.SupportedModels) != 0 {
 			t.Errorf("provider %q must not duplicate hardcoded catalog models (ADR-002), got %d", id, len(p.SupportedModels))
 		}
 		if p.LiveRoutingSupported {
-			spec, resolvedURL, err := ResolveProviderBaseURL(id, "")
+			region := ""
+			if p.RequiresRegion && len(p.AllowedRegions) > 0 {
+				region = p.AllowedRegions[0]
+			}
+			spec, resolvedURL, err := ResolveProviderBaseURL(id, region)
 			if err != nil {
-				t.Errorf("ResolveProviderBaseURL(%q) failed: %v", id, err)
+				t.Errorf("ResolveProviderBaseURL(%q, %q) failed: %v", id, region, err)
 			} else if spec.ID != id || !strings.HasPrefix(resolvedURL, "https://") {
-				t.Errorf("ResolveProviderBaseURL(%q) = (%q, %q), want id=%q https URL", id, spec.ID, resolvedURL, id)
+				t.Errorf("ResolveProviderBaseURL(%q, %q) = (%q, %q), want id=%q https URL", id, region, spec.ID, resolvedURL, id)
 			}
 			if err := ValidateAllowlistedURL(p, p.BaseURL); err != nil {
 				t.Errorf("ValidateAllowlistedURL(%q, %q) failed: %v", id, p.BaseURL, err)
@@ -116,7 +120,9 @@ func TestCuratedProvidersAndSSRFGuard(t *testing.T) {
 		}
 	}
 
-	// AWS Bedrock Mantle region validation; removed gcp_vertex and zai_coding_plan must fail closed.
+	// AWS Bedrock Mantle region validation; legacy removed IDs gcp_vertex and
+	// zai_coding_plan remain rejected (Z.ai Coding uses canonical id zai_coding
+	// with per-offer resale terms acknowledgement per SPEC-056 v0.4.11+).
 	spec, u, err := ResolveProviderBaseURL("aws_bedrock_mantle", "us-west-2")
 	if err != nil || u != "https://bedrock-mantle.us-west-2.api.aws/v1" || spec.ID != "aws_bedrock_mantle" {
 		t.Fatalf("ResolveProviderBaseURL(bedrock): url=%q err=%v", u, err)

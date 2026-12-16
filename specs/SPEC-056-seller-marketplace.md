@@ -108,13 +108,21 @@ change to buyer pricing.
   carries `id`, `name`, `category` (`direct_lab` or `cloud_aggregator`),
   `base_url`, `route_kind` (`openai` or `anthropic`), `live_routing_supported`
   and `verified` (boolean exposed on `GET /v1/seller/providers` since v0.4.13).
+  `verified: true` MUST be set only when `live_routing_supported: true` and an
+  operator has directly verified the provider's static HTTPS host, TLS
+  certificate, and non-redirecting OpenAI-compatible API surface; non-routable
+  entries such as direct `anthropic` MUST keep `verified: false`.
 - v0.1.0 allowlist: `openai`, `google_ai_studio`, `moonshot`, `zai`,
   `aws_bedrock_mantle` (region-pinned host `bedrock-mantle.<region>.api.aws`),
   `venice`, `openrouter`, `together`, `fireworks`, `deepseek`, and `anthropic`.
 - v0.4.13 Tier 1 verified additions (all OpenAI-compatible, static HTTPS host
-  allowlist): `zai_coding`, `groq`, `mistral`, `alibaba_dashscope_cn`,
-  `meta_llama`, `akashml`, `concentrate`, `bankr`, `typesafe`,
-  `uncensored_ai`, `mordiem`, `engy`, and `capminal`.
+  allowlist): `zai_coding` (replaces the legacy `zai_coding_plan` ID, which
+  remains rejected; resale terms compliance is enforced per offer via
+  `ack_provider_terms` and `ack_persists_state`), `groq`, `mistral`,
+  `alibaba_dashscope_cn`, `meta_llama`, `akashml`, `concentrate`, `bankr`,
+  `typesafe`, `uncensored_ai`, `mordiem`, `engy`, and `capminal`.
+- Each item in `GET /v1/seller/providers` `providers[]` has the JSON shape:
+  `{"id", "name", "category", "base_url", "live_routing_supported", "verified", "key_prefix_hint", "requires_region", "allowed_regions", "supported_models": [{"model_id", "display_name"}]}`.
 - `anthropic` (direct `api.anthropic.com`) MUST stay
   `live_routing_supported: false` until a `/v1/messages` upstream adapter
   exists. Claude capacity is sellable through `aws_bedrock_mantle` or

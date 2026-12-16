@@ -1054,30 +1054,14 @@ func (p Provider) shardMemberAdmissible() bool {
 	return (p.State == StateReady || p.State == StateBusy) && !p.capacitySafetyHold
 }
 
-// IsVerifiedNVIDIALoopbackRuntimeSource reports whether runtimeSource is a
-// coordinator-verified NVIDIA loopback runtime (llamacpp_loopback,
-// vllm_loopback, or sglang_loopback).
+// IsVerifiedNVIDIALoopbackRuntimeSource delegates to modelidentity (ADR-002).
 func IsVerifiedNVIDIALoopbackRuntimeSource(runtimeSource string) bool {
-	switch strings.TrimSpace(runtimeSource) {
-	case "llamacpp_loopback", "vllm_loopback", "sglang_loopback":
-		return true
-	default:
-		return false
-	}
+	return modelidentity.IsVerifiedNVIDIALoopbackRuntimeSource(runtimeSource)
 }
 
-// VerifiedNVIDIALoopbackRuntimeAllowsAlgorithm reports whether runtimeSource
-// may hold a verified NVIDIA loopback identity under algorithm.
+// VerifiedNVIDIALoopbackRuntimeAllowsAlgorithm delegates to modelidentity (ADR-002).
 func VerifiedNVIDIALoopbackRuntimeAllowsAlgorithm(runtimeSource, algorithm string) bool {
-	alg := strings.TrimSpace(algorithm)
-	switch strings.TrimSpace(runtimeSource) {
-	case "llamacpp_loopback":
-		return alg == modelidentity.GGUFFileV1 || alg == modelidentity.GGUFSplitManifestV1
-	case "vllm_loopback", "sglang_loopback":
-		return alg == modelidentity.SafetensorsManifestV1
-	default:
-		return false
-	}
+	return modelidentity.VerifiedNVIDIALoopbackRuntimeAllowsAlgorithm(runtimeSource, algorithm)
 }
 
 // VerifiedNVIDIALoopbackIdentityValid checks that a VerifiedNVIDIALoopback

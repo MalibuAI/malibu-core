@@ -30,6 +30,33 @@ func CanonicalAlgorithm(algorithm string) bool {
 	return false
 }
 
+// IsVerifiedNVIDIALoopbackRuntimeSource reports whether runtimeSource is a
+// coordinator-verified NVIDIA loopback runtime (llamacpp_loopback,
+// vllm_loopback, or sglang_loopback). Single owner consumed by pool, ws,
+// buyer, and billing (ADR-002).
+func IsVerifiedNVIDIALoopbackRuntimeSource(runtimeSource string) bool {
+	switch strings.TrimSpace(runtimeSource) {
+	case "llamacpp_loopback", "vllm_loopback", "sglang_loopback":
+		return true
+	default:
+		return false
+	}
+}
+
+// VerifiedNVIDIALoopbackRuntimeAllowsAlgorithm reports whether runtimeSource
+// may hold a verified NVIDIA loopback identity or settle under algorithm.
+func VerifiedNVIDIALoopbackRuntimeAllowsAlgorithm(runtimeSource, algorithm string) bool {
+	alg := strings.TrimSpace(algorithm)
+	switch strings.TrimSpace(runtimeSource) {
+	case "llamacpp_loopback":
+		return alg == GGUFFileV1 || alg == GGUFSplitManifestV1
+	case "vllm_loopback", "sglang_loopback":
+		return alg == SafetensorsManifestV1
+	default:
+		return false
+	}
+}
+
 var sha256Pattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 func ValidSHA256(value string) bool {

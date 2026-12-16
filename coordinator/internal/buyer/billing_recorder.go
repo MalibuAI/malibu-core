@@ -249,7 +249,10 @@ type pendingSettlementReceipt struct {
 // withPendingReceipt runs a ledger write with the attempt's receipt in view.
 func (b *billingRecorder) withPendingReceipt(provider pool.Provider, header string, write func() error) error {
 	artifactModelKey := ""
-	if provider.ArtifactIdentity != nil && provider.HashStatus == pool.HashStatusVerified {
+	if provider.VerifiedNVIDIALoopback &&
+		provider.ArtifactIdentity != nil &&
+		provider.HashStatus == pool.HashStatusVerified &&
+		billing.ModelsEquivalent(provider.ArtifactIdentity.Member.ModelID, b.model) {
 		artifactModelKey = provider.ArtifactIdentity.Member.ModelKey
 	}
 	b.pendingReceipt = pendingSettlementReceipt{
@@ -574,9 +577,10 @@ func (b *billingRecorder) recordRow(
 	}
 	// SPEC-005-R013 I2 / SPEC-005-R015: prefer the dispatch-frozen economics
 	// snapshot on global routes so mid-request reloads never shift in-flight
-	// settlement; otherwise resolve before the write deadline starts.
+	// settlement; otherwise resolve before the write deadline starts, preferring
+	// the verified artifact's catalog model_key when bound to the settled model.
 	var economics economicsSnapshot
-	if b.hasFrozenDispatchEconomics && frozenDispatchModelMatches(b.frozenDispatchModel, row.Model) && b.pendingReceipt.verifiedArtifactModelKey == "" {
+	if b.hasFrozenDispatchEconomics && frozenDispatchModelMatches(b.frozenDispatchModel, row.Model) {
 		economics = b.frozenDispatchEconomics
 	} else {
 		economics = s.economicsSnapshotForArtifactModel(b.pendingReceipt.verifiedArtifactModelKey, row.Model)

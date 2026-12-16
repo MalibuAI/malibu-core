@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"strings"
 	"time"
 
 	"github.com/augstar/macprovider-coordinator/internal/modelidentity"
@@ -395,31 +394,14 @@ func (s *Store) writeHotPath(ctx context.Context, reqLogStore *requestlog.Store,
 	return err
 }
 
-// IsVerifiedNVIDIALoopbackRuntimeSource reports whether runtimeSource is a
-// coordinator-verified NVIDIA loopback runtime eligible for global
-// receipt-backed settlement (Catalog v2 #38 P2: llamacpp_loopback,
-// vllm_loopback, and sglang_loopback).
+// IsVerifiedNVIDIALoopbackRuntimeSource delegates to modelidentity (ADR-002).
 func IsVerifiedNVIDIALoopbackRuntimeSource(runtimeSource string) bool {
-	switch strings.TrimSpace(runtimeSource) {
-	case "llamacpp_loopback", "vllm_loopback", "sglang_loopback":
-		return true
-	default:
-		return false
-	}
+	return modelidentity.IsVerifiedNVIDIALoopbackRuntimeSource(runtimeSource)
 }
 
-// VerifiedNVIDIALoopbackRuntimeAllowsAlgorithm reports whether runtimeSource
-// may settle under the given canonical artifact hash algorithm.
+// VerifiedNVIDIALoopbackRuntimeAllowsAlgorithm delegates to modelidentity (ADR-002).
 func VerifiedNVIDIALoopbackRuntimeAllowsAlgorithm(runtimeSource, algorithm string) bool {
-	alg := strings.TrimSpace(algorithm)
-	switch strings.TrimSpace(runtimeSource) {
-	case "llamacpp_loopback":
-		return alg == modelidentity.GGUFFileV1 || alg == modelidentity.GGUFSplitManifestV1
-	case "vllm_loopback", "sglang_loopback":
-		return alg == modelidentity.SafetensorsManifestV1
-	default:
-		return false
-	}
+	return modelidentity.VerifiedNVIDIALoopbackRuntimeAllowsAlgorithm(runtimeSource, algorithm)
 }
 
 func verifiedNVIDIALoopbackUsageVerified(ctx context.Context, conn *sql.Conn, in HotPathInput) bool {

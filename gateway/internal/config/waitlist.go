@@ -18,13 +18,14 @@ type WaitlistConfig struct {
 	PerIPPerHour int `yaml:"per_ip_per_hour"`
 	// PerSubnetPerHour caps signups per IPv4 /24 or IPv6 /48.
 	PerSubnetPerHour int `yaml:"per_subnet_per_hour"`
-	// GlobalPerDay caps new signups across all campaigns in 24 hours. Keep
-	// it at most about twice MaxEmailsPerDay so confirmations do not fall
-	// days behind.
+	// GlobalPerDay caps new signups across all campaigns in 24 hours. Above
+	// MaxEmailsPerDay, a run of full days builds a confirmation backlog that
+	// drains at MaxEmailsPerDay a day; signups keep their place meanwhile.
 	GlobalPerDay int `yaml:"global_per_day"`
-	// MaxEmailsPerDay caps confirmation sends per UTC day, kept well below
-	// the provider quota the quota-refill email shares. Signups past it keep
-	// their place and are emailed the next day.
+	// MaxEmailsPerDay caps the signups emailed per UTC day (a row retried
+	// the same day counts once). Keep it well below the provider quota that
+	// the quota-refill email shares. Signups past it keep their place and
+	// are emailed the next day.
 	MaxEmailsPerDay int `yaml:"max_emails_per_day"`
 }
 

@@ -4129,9 +4129,11 @@ func (s *Server) prepareProviderAdmissionWithQuotaCheck(conn net.Conn, auth prov
 	initialState := pool.StateReady
 	// Issue #764: clamp the reported capacity BEFORE it enters the registry, so
 	// no downstream consumer ever sees the raw claim. A fresh session starts
-	// fully free, so the reported triple is (max, max, max).
-	helloCeiling := s.maxConcurrencyCeilingForRuntime(hello.RuntimeSource)
-	capacity := s.clampProviderCapacityForRuntime(hello.RuntimeSource, hello.MaxConcurrency, hello.MaxConcurrency, hello.MaxConcurrency)
+	// fully free, so the reported triple is (max, max, max). Sandboxed
+	// sessions never inherit an elevated per-runtime ceiling from a
+	// self-declared runtime_source.
+	helloCeiling := s.maxConcurrencyCeilingForProvider(hello.RuntimeSource, admissionSandboxed)
+	capacity := s.clampProviderCapacityForProvider(hello.RuntimeSource, admissionSandboxed, hello.MaxConcurrency, hello.MaxConcurrency, hello.MaxConcurrency)
 	if capacity.OverClaimed {
 		s.recordCapacityOverClaim(capacityPhaseHello)
 		s.log.Warn().
@@ -4139,6 +4141,7 @@ func (s *Server) prepareProviderAdmissionWithQuotaCheck(conn net.Conn, auth prov
 			Str("provider_id", hello.ProviderID).
 			Str("phase", capacityPhaseHello).
 			Str("runtime_source", hello.RuntimeSource).
+			Bool("admission_sandboxed", admissionSandboxed).
 			Int("reported_max_concurrency", capacity.ReportedMax).
 			Int("ceiling", helloCeiling).
 			Int("effective_max_concurrency", capacity.MaxConcurrency).
@@ -4198,7 +4201,7 @@ func (s *Server) prepareProviderAdmissionWithQuotaCheck(conn net.Conn, auth prov
 		AdmittedUnifiedMemoryGB:      admittedTuple.UnifiedMemoryGB,
 		VerifiedNVIDIALoopback:       verifiedNVIDIALoop,
 	}
-	entry.WarmModels = s.warmModelsForPool(hello.RuntimeSource, hello.WarmModels, func(modelID string) string {
+	entry.WarmModels = s.warmModelsForPool(hello.RuntimeSource, admissionSandboxed, hello.WarmModels, func(modelID string) string {
 		member := hello
 		member.ModelID = modelID
 		return s.expectedAdmissionModelHashWithCatalog(member, catalogAdmissionMode, admissionCurrent, admissionCompatible)
@@ -7111,22 +7114,24 @@ func (s *Server) maxConcurrencyCeiling() int {
 	return s.cfg.Pool.MaxConcurrencyCeiling
 }
 
-// maxConcurrencyCeilingForRuntime returns the runtime-specific operator cap on
-// provider-reported concurrency, falling back to the global default ceiling.
-func (s *Server) maxConcurrencyCeilingForRuntime(runtimeSource string) int {
-	return s.cfg.Pool.EffectiveMaxConcurrencyCeiling(runtimeSource)
+// maxConcurrencyCeilingForProvider returns the effective operator cap on
+// provider-reported concurrency. Sandboxed (unverified) sessions are capped at
+// the global default ceiling so a self-declared runtime_source cannot claim an
+// elevated per-runtime ceiling.
+func (s *Server) maxConcurrencyCeilingForProvider(runtimeSource string, sandboxed bool) int {
+	global := s.cfg.Pool.MaxConcurrencyCeiling
+	rt := s.cfg.Pool.EffectiveMaxConcurrencyCeiling(runtimeSource)
+	if sandboxed && global > 0 && (rt <= 0 || rt > global) {
+		return global
+	}
+	return rt
 }
 
-// clampProviderCapacity applies the default ceiling to one provider-reported triple.
-func (s *Server) clampProviderCapacity(maxConcurrency, slotsTotal, slotsFree int) pool.ClampedCapacity {
-	return s.clampProviderCapacityForRuntime("", maxConcurrency, slotsTotal, slotsFree)
-}
-
-// clampProviderCapacityForRuntime applies the runtime-specific ceiling to one
-// provider-reported triple. Every provider-controlled capacity ingest point
-// MUST route through this.
-func (s *Server) clampProviderCapacityForRuntime(runtimeSource string, maxConcurrency, slotsTotal, slotsFree int) pool.ClampedCapacity {
-	return pool.ClampCapacity(maxConcurrency, slotsTotal, slotsFree, s.maxConcurrencyCeilingForRuntime(runtimeSource))
+// clampProviderCapacityForProvider applies the effective provider ceiling to
+// one provider-reported triple. Every provider-controlled capacity ingest
+// point MUST route through this.
+func (s *Server) clampProviderCapacityForProvider(runtimeSource string, sandboxed bool, maxConcurrency, slotsTotal, slotsFree int) pool.ClampedCapacity {
+	return pool.ClampCapacity(maxConcurrency, slotsTotal, slotsFree, s.maxConcurrencyCeilingForProvider(runtimeSource, sandboxed))
 }
 
 // recordCapacityOverClaim fires the permanent tripwire. It is called once per
@@ -7275,16 +7280,18 @@ func (s *Server) handleHeartbeat(conn net.Conn, providerID, assignedID string, p
 	}
 	liveProvider, hasLiveProvider := s.pool.Resolve(providerID, assignedID)
 	runtimeSource := ""
+	sandboxed := false
 	if hasLiveProvider {
 		runtimeSource = liveProvider.RuntimeSource
+		sandboxed = liveProvider.AdmissionSandboxed
 	}
 	// Issue #764: clamp before ApplyHeartbeat, which assigns MaxConcurrency /
 	// SlotsTotal / SlotsFree onto the pool entry verbatim. Clamping here (rather
 	// than inside the registry) keeps the ceiling a single ingest-side concern
 	// and covers the relay's admission check, which reads
 	// provider.MaxConcurrency straight off the pool entry.
-	hbCeiling := s.maxConcurrencyCeilingForRuntime(runtimeSource)
-	capacity := s.clampProviderCapacityForRuntime(runtimeSource, hb.MaxConcurrency, hb.SlotsTotal, hb.SlotsFree)
+	hbCeiling := s.maxConcurrencyCeilingForProvider(runtimeSource, sandboxed)
+	capacity := s.clampProviderCapacityForProvider(runtimeSource, sandboxed, hb.MaxConcurrency, hb.SlotsTotal, hb.SlotsFree)
 	if capacity.OverClaimed {
 		s.recordCapacityOverClaim(capacityPhaseHeartbeat)
 		s.log.Warn().
@@ -7292,6 +7299,7 @@ func (s *Server) handleHeartbeat(conn net.Conn, providerID, assignedID string, p
 			Str("provider_id", providerID).
 			Str("phase", capacityPhaseHeartbeat).
 			Str("runtime_source", runtimeSource).
+			Bool("admission_sandboxed", sandboxed).
 			Int("reported_max_concurrency", capacity.ReportedMax).
 			Int("reported_slots_total", hb.SlotsTotal).
 			Int("ceiling", hbCeiling).
@@ -7299,7 +7307,7 @@ func (s *Server) handleHeartbeat(conn net.Conn, providerID, assignedID string, p
 			Int("effective_slots_total", capacity.SlotsTotal).
 			Msg("provider capacity claim exceeds the operator ceiling; clamped")
 	}
-	warmModels := s.warmModelsForPool(runtimeSource, hb.WarmModels, func(modelID string) string {
+	warmModels := s.warmModelsForPool(runtimeSource, sandboxed, hb.WarmModels, func(modelID string) string {
 		return s.expectedProviderModelHash(providerID, assignedID, modelID)
 	}, func(modelID string) (int, bool) {
 		if !hasLiveProvider {
@@ -7845,8 +7853,8 @@ func (s *Server) clampStateUpdateSlots(providerID string, slotsTotal, slotsFree 
 	if slotsTotal == nil && slotsFree == nil {
 		return slotsTotal, slotsFree, 0
 	}
-	live, runtimeSource, liveOK := s.pool.CurrentCapacityContext(providerID)
-	ceiling := s.maxConcurrencyCeilingForRuntime(runtimeSource)
+	live, runtimeSource, sandboxed, liveOK := s.pool.CurrentCapacityContext(providerID)
+	ceiling := s.maxConcurrencyCeilingForProvider(runtimeSource, sandboxed)
 	if ceiling <= 0 {
 		if slotsTotal != nil && liveOK && *slotsTotal > live {
 			raiseMax = *slotsTotal

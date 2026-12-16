@@ -15,13 +15,19 @@ import (
 func TestProviderContextSufficientReservesEffectiveMaxTokens(t *testing.T) {
 	t.Parallel()
 
-	// 30k prompt + 8k max_tokens = 38k required: must reject 32k node, accept 64k node.
+	// 30k prompt + 8k max_tokens = 38192 required: must reject 32k node, accept 64k node.
 	checker := &eligibilityCtx{estimatedTokens: 30000, effectiveMaxTokens: 8192}
 	if checker.ProviderContextSufficient(pool.Provider{MaxContextTokens: 32768}) {
 		t.Fatal("32k provider must be rejected for 30k prompt + 8192 max_tokens")
 	}
 	if checker.contextRejectedCapacity != 32768 {
 		t.Fatalf("contextRejectedCapacity = %d, want 32768", checker.contextRejectedCapacity)
+	}
+	if checker.ProviderContextSufficient(pool.Provider{MaxContextTokens: 38191}) {
+		t.Fatal("provider 1 token below exact prompt+max_tokens boundary must be rejected")
+	}
+	if !checker.ProviderContextSufficient(pool.Provider{MaxContextTokens: 38192}) {
+		t.Fatal("provider at exact prompt+max_tokens boundary must be accepted")
 	}
 	if !checker.ProviderContextSufficient(pool.Provider{MaxContextTokens: 65536}) {
 		t.Fatal("64k provider must be accepted for 30k prompt + 8192 max_tokens")
@@ -156,6 +162,53 @@ func TestMergeModelCapabilitiesIntersectsHeterogeneousPool(t *testing.T) {
 	}
 	if caps.ContextLength != 32768 {
 		t.Fatalf("heterogeneous pool context_length = %d, want 32768 (min)", caps.ContextLength)
+	}
+
+	// Zero-context (unknown) member must not clobber a known positive context length.
+	unknownCtx := pool.Provider{ProviderID: "p-zero", ModelID: "qwen/qwen3.5-27b", MaxContextTokens: 0}
+	caps = mergeModelCapabilities(caps, unknownCtx, false)
+	if caps.ContextLength != 32768 {
+		t.Fatalf("zero-context member clobbered context_length = %d, want 32768", caps.ContextLength)
+	}
+}
+
+func TestExternalRuntimePlainToolsWithoutProbedCapabilitiesStaysRoutable(t *testing.T) {
+	t.Parallel()
+
+	unprobed := pool.Provider{
+		ProviderID: "p-ext-legacy", AssignedID: "s-ext-legacy", ModelID: "qwen/qwen3.5-27b",
+		RuntimeSource: "llamacpp_loopback", State: pool.StateReady, AuthState: pool.AuthBearerValidated,
+		MaxContextTokens: 65536, MaxConcurrency: 4, SlotsTotal: 4, SlotsFree: 4,
+	}
+	probedWithoutTools := unprobed
+	probedWithoutTools.ProviderID = "p-ext-no-tools"
+	probedWithoutTools.ProbedCapabilitiesReported = true
+	probedWithoutTools.ProbedCapabilities = []pool.ProbedCapability{{
+		ModelID: "qwen/qwen3.5-27b",
+		Params:  []string{pool.ProbedParamJSONObject},
+	}}
+
+	toolsReq := chatRequest{
+		Model:         "qwen/qwen3.5-27b",
+		declaresTools: true,
+		Messages:      []chatMessage{{Role: "user", Content: json.RawMessage(`"hi"`)}},
+		raw:           []byte(`{"model":"qwen/qwen3.5-27b","tools":[{"type":"function","function":{"name":"f"}}],"messages":[{"role":"user","content":"hi"}]}`),
+	}
+	if !providerToolGrammarEligible(unprobed) {
+		t.Fatal("unprobed external runtime must remain eligible for plain tools")
+	}
+	filtered, rejected := filterProbedCapabilityCandidatesForModel([]pool.Provider{unprobed, probedWithoutTools}, toolsReq, func(p pool.Provider) bool {
+		return p.ModelID == toolsReq.Model
+	})
+	if rejected || len(filtered) != 1 || filtered[0].ProviderID != "p-ext-legacy" {
+		t.Fatalf("filtered=%+v rejected=%v, want only unprobed external runtime", filtered, rejected)
+	}
+	s := &Server{}
+	if !s.canServeBuild(unprobed, toolsReq, 100, requiredProbedParams(toolsReq)) {
+		t.Fatal("unprobed external runtime must remain servable in canServeBuild for plain tools")
+	}
+	if s.canServeBuild(probedWithoutTools, toolsReq, 100, requiredProbedParams(toolsReq)) {
+		t.Fatal("probed external runtime without tools param must be rejected in canServeBuild")
 	}
 }
 

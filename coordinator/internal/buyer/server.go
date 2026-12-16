@@ -10362,13 +10362,13 @@ func (s *Server) internalBearerAuthorizedFull(headers http.Header, remoteAddr, p
 	return true
 }
 
-func (s *Server) validatePinnedProviderForRequest(p pool.Provider, model string, estimatedTokens int, unavailableMessage string, class *config.ModelClassConfig, poolRequiresSettlementEnforce bool) (pool.Provider, *routeError) {
+func (s *Server) validatePinnedProviderForRequest(p pool.Provider, model string, requiredContextTokens int, unavailableMessage string, class *config.ModelClassConfig, poolRequiresSettlementEnforce bool) (pool.Provider, *routeError) {
 	admissionCtx, admissionCancel := newRouteSnapshotDispatchContext(context.Background())
 	defer admissionCancel()
-	return s.validatePinnedProviderForRequestWithState(p, model, estimatedTokens, unavailableMessage, class, poolRequiresSettlementEnforce, admissionCtx, nil)
+	return s.validatePinnedProviderForRequestWithState(p, model, requiredContextTokens, unavailableMessage, class, poolRequiresSettlementEnforce, admissionCtx, nil)
 }
 
-func (s *Server) validatePinnedProviderForRequestWithState(p pool.Provider, model string, estimatedTokens int, unavailableMessage string, class *config.ModelClassConfig, poolRequiresSettlementEnforce bool, admissionCtx context.Context, state *forwardState) (pool.Provider, *routeError) {
+func (s *Server) validatePinnedProviderForRequestWithState(p pool.Provider, model string, requiredContextTokens int, unavailableMessage string, class *config.ModelClassConfig, poolRequiresSettlementEnforce bool, admissionCtx context.Context, state *forwardState) (pool.Provider, *routeError) {
 	if !s.providerMatchesRequest(p, model, class) {
 		return pool.Provider{}, &routeError{status: http.StatusNotFound, code: "model_not_found", message: "Pinned provider serves different model"}
 	}
@@ -10407,7 +10407,7 @@ func (s *Server) validatePinnedProviderForRequestWithState(p pool.Provider, mode
 		}
 		return pool.Provider{}, &routeError{status: http.StatusServiceUnavailable, code: "no_provider_available", message: unavailableMessage}
 	}
-	if p.MaxContextTokens < estimatedTokens {
+	if p.MaxContextTokens < requiredContextTokens {
 		return pool.Provider{}, &routeError{status: http.StatusRequestEntityTooLarge, code: "context_exceeds_capacity", message: pinnedContextOverflowMessage(p.MaxContextTokens)}
 	}
 	if !routingEligibleForRoute(p, poolView) {

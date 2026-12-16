@@ -270,10 +270,10 @@ func providerSupportsResponseFormat(p pool.Provider) bool {
 // providerSupportsReasoningEffort reports whether p supports explicit
 // reasoning_effort requests (native reasoning families, on-request reasoning
 // switches, or external runtimes verified via live capability probing).
+// Always-on reasoning families remain reasoning-capable on shard heads, while
+// on-request thinking switches are refused on shard heads inside
+// providerServesOnRequestReasoning.
 func providerSupportsReasoningEffort(p pool.Provider) bool {
-	if p.ShardGroupHeadV1 {
-		return false
-	}
 	if reasoningFamily(p.ModelID) && (strings.Contains(strings.ToLower(p.ModelID), "gpt-oss") || providerServesToolGrammars(p)) &&
 		(!isSageS21Flash(p.ModelID) || providerAtLeast(p, sageProviderMinVersion)) {
 		return true
@@ -281,7 +281,7 @@ func providerSupportsReasoningEffort(p pool.Provider) bool {
 	if providerServesOnRequestReasoning(p) {
 		return true
 	}
-	return p.ProbedCapabilitiesReported && p.SupportsProbedParam(p.ModelID, pool.ProbedParamReasoning)
+	return !p.ShardGroupHeadV1 && p.ProbedCapabilitiesReported && p.SupportsProbedParam(p.ModelID, pool.ProbedParamReasoning)
 }
 
 func requestRequiresReasoningEffort(req chatRequest) bool {
@@ -372,9 +372,7 @@ func mergeModelCapabilities(current *modelCapabilities, p pool.Provider, vision 
 	current.Reasoning = current.Reasoning && next.Reasoning
 	current.ResponseFormat = current.ResponseFormat && next.ResponseFormat
 	current.Vision = current.Vision && next.Vision
-	if current.ContextLength == 0 || next.ContextLength == 0 {
-		current.ContextLength = 0
-	} else if next.ContextLength < current.ContextLength {
+	if next.ContextLength > 0 && (current.ContextLength == 0 || next.ContextLength < current.ContextLength) {
 		current.ContextLength = next.ContextLength
 	}
 	current.EHBP = current.EHBP && next.EHBP

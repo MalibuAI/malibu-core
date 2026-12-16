@@ -72,11 +72,12 @@ func (s *Server) resolvePoolModelBuild(ctx context.Context, headers http.Header,
 	}
 	providers := s.pool.Snapshot()
 	promptTokens, probed := routingRequestPromptTokenEstimate(req.raw, req.hasVision), requiredProbedParams(req)
+	requiredTokens := addContextTokens(promptTokens, effectiveRequestMaxTokens(req, headers))
 	members := make([][]pool.Provider, len(builds))
 	for i, entry := range builds {
 		view := poolModelListingView(req.poolSnapshot, entry)
 		for _, p := range providers {
-			if poolBinaryFloorMet(p.BinaryVersion, req.poolSnapshot.MinBinaryVersion) && s.poolModelListedMember(ctx, p, view) && s.canServeBuild(p, req, promptTokens, probed) {
+			if poolBinaryFloorMet(p.BinaryVersion, req.poolSnapshot.MinBinaryVersion) && s.poolModelListedMember(ctx, p, view) && s.canServeBuild(p, req, requiredTokens, probed) {
 				members[i] = append(members[i], p)
 			}
 		}
@@ -85,8 +86,9 @@ func (s *Server) resolvePoolModelBuild(ctx context.Context, headers http.Header,
 }
 
 // canServeBuild reports whether a member of a build can serve this request.
-func (s *Server) canServeBuild(p pool.Provider, req chatRequest, promptTokens int, probed []string) bool {
-	requiredTokens := addContextTokens(promptTokens, effectiveRequestMaxTokens(req, nil))
+// requiredTokens is the total context budget (prompt estimate + clamped
+// effectiveMaxTokens when explicitly requested).
+func (s *Server) canServeBuild(p pool.Provider, req chatRequest, requiredTokens int, probed []string) bool {
 	return p.MaxContextTokens >= requiredTokens && providerSupportsToolSelection(p, req.toolSelection) &&
 		p.SupportsAllProbedParams(p.ModelID, probed) &&
 		(!req.hasVision || s.providerSupportsVision(p)) &&

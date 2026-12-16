@@ -322,3 +322,35 @@ func TestPerRuntimeMaxConcurrencyCeilingAdmitsHighSlotGPUs(t *testing.T) {
 		})
 	}
 }
+
+func TestSandboxedProviderCannotClaimElevatedRuntimeCeiling(t *testing.T) {
+	t.Parallel()
+	registry := pool.NewRegistry(nil)
+	cfg := capacityTestConfig(32)
+	server := NewServer(cfg, registry, zerolog.Nop())
+
+	if got := server.maxConcurrencyCeilingForProvider("vllm_loopback", false); got != 128 {
+		t.Fatalf("verified vllm_loopback ceiling = %d, want 128", got)
+	}
+	if got := server.maxConcurrencyCeilingForProvider("vllm_loopback", true); got != 32 {
+		t.Fatalf("sandboxed vllm_loopback ceiling = %d, want global cap 32", got)
+	}
+
+	sandboxed := &pool.Provider{
+		ProviderID:         "provider-sandboxed",
+		AssignedID:         "assigned-sandboxed",
+		ModelID:            "model-a",
+		RuntimeSource:      "vllm_loopback",
+		AdmissionSandboxed: true,
+		MaxConcurrency:     32,
+		SlotsTotal:         32,
+		SlotsFree:          32,
+		State:              pool.StateReady,
+	}
+	registry.Register(sandboxed, nil)
+
+	server.handleHeartbeat(nil, "provider-sandboxed", "assigned-sandboxed", []byte(`{"type":"heartbeat","status":"ready","model_id":"model-a","model_params_b":7.0,"ram_gb":16,"max_context_tokens":32768,"max_concurrency":128,"slots_total":128,"slots_free":128,"throughput_tps_estimate":150,"requests_served_since_last":0,"avg_latency_ms_since_last":0.0,"throughput_tps_since_last":0.0}`))
+	if got, _ := registry.Resolve("provider-sandboxed", "assigned-sandboxed"); got.MaxConcurrency != 32 || got.SlotsTotal != 32 || got.SlotsFree != 32 {
+		t.Fatalf("sandboxed vllm_loopback heartbeat = (max %d, total %d, free %d), want (32, 32, 32)", got.MaxConcurrency, got.SlotsTotal, got.SlotsFree)
+	}
+}

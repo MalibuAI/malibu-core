@@ -27,7 +27,7 @@
     },
     "provider-onboarding": {
       "spec_file": "golden/specs/provider-onboarding.spec.json",
-      "spec_sha256": "3798b406d88685fbf485a2be93806ab2fa5e6e565e2c5f457a60b2ff2ad7bde4",
+      "spec_sha256": "1456e7656e9945d4cc964c4969da633ffdf9741edba782a70e82f87237247645",
       "broken_config": "golden/specs/provider-onboarding.broken.json",
       "broken_sha256": "f23e81bbe31f4caef3ced148893031b6dd5a243e76212ed107998626552f12dd",
       "modeled_files": [
@@ -47,7 +47,7 @@
     },
     "inference-loop": {
       "spec_file": "golden/specs/inference-loop.spec.json",
-      "spec_sha256": "fd5bd23e806fe6800ad339a7db27a7bd6416709165fb9023c9bf3c4ec69fa4f5",
+      "spec_sha256": "4feaa4669821d67def5feb1072de71103c80eab9266dc3a9dc19fede09a4f891",
       "broken_config": "golden/specs/inference-loop.broken.json",
       "broken_sha256": "8da9771398d2f8423cf12de46a38f1555dc3f7e76ad99d3410c08a2156d0bf75",
       "modeled_files": [

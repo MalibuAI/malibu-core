@@ -2215,7 +2215,7 @@ func Default() Config {
 			HeartbeatIntervalS:      30,
 			DisconnectGracePeriodS:  30,
 			HeartbeatMissThresholdS: 90,
-			MaxConcurrencyCeiling: 32,
+			MaxConcurrencyCeiling:   32,
 			MaxConcurrencyCeilingByRuntime: map[string]int{
 				"vllm_loopback":   128,
 				"sglang_loopback": 128,

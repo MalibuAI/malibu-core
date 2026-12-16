@@ -58,13 +58,14 @@ type rateCardIndexedRow struct {
 type rateCardLookupCache struct {
 	hash       [32]byte
 	card       recommendationRateCardResponse
+	routedKeys map[string]bool
 	exact      map[string]recommendationRateCardRow
 	lower      map[string]rateCardIndexedRow
 	norm       map[string]rateCardIndexedRow
 	defaultRow *rateCardIndexedRow
 }
 
-func buildRateCardLookupCache(hash [32]byte, card recommendationRateCardResponse) *rateCardLookupCache {
+func buildRateCardLookupCache(hash [32]byte, card recommendationRateCardResponse, routedKeys map[string]bool) *rateCardLookupCache {
 	keys := make([]string, 0, len(card.Rows))
 	for k := range card.Rows {
 		keys = append(keys, k)
@@ -72,11 +73,12 @@ func buildRateCardLookupCache(hash [32]byte, card recommendationRateCardResponse
 	sort.Strings(keys)
 
 	built := &rateCardLookupCache{
-		hash:  hash,
-		card:  card,
-		exact: make(map[string]recommendationRateCardRow, len(card.Rows)),
-		lower: make(map[string]rateCardIndexedRow, len(card.Rows)),
-		norm:  make(map[string]rateCardIndexedRow, len(card.Rows)),
+		hash:       hash,
+		card:       card,
+		routedKeys: routedKeys,
+		exact:      make(map[string]recommendationRateCardRow, len(card.Rows)),
+		lower:      make(map[string]rateCardIndexedRow, len(card.Rows)),
+		norm:       make(map[string]rateCardIndexedRow, len(card.Rows)),
 	}
 	for _, k := range keys {
 		row := card.Rows[k]
@@ -175,9 +177,7 @@ func (s *Server) handleRateCard(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_, isRoutedExact := served.routed[resolvedKey]
-		_, isNativeExact := served.rewards.RateCard[resolvedKey]
-		if len(served.routed) > 0 && (isRoutedExact || (!isNativeExact && resolvedKey != "default")) {
+		if index.routedKeys[resolvedKey] {
 			w.Header().Set("Cache-Control", "no-store")
 			w.Header().Set("X-Malibu-Rate-Card-Merged", "routed")
 		} else {
@@ -269,13 +269,14 @@ func rateCardIndexHash(served rateCardServeState) [32]byte {
 	return sum
 }
 
-func mergeRoutedRowsIntoCard(card *recommendationRateCardResponse, rewards config.RewardsConfig, routed config.RoutedRateCard) {
+func mergeRoutedRowsIntoCard(card *recommendationRateCardResponse, rewards config.RewardsConfig, routed config.RoutedRateCard) map[string]bool {
 	if card == nil || len(routed) == 0 {
-		return
+		return nil
 	}
 	if card.Rows == nil {
 		card.Rows = make(map[string]recommendationRateCardRow, len(routed))
 	}
+	routedKeys := make(map[string]bool, len(routed))
 	providerShareBPS := billing.ParseShareBps(rewards.ProviderShare)
 	globalMultiplierPPM := billing.ParseMultiplierPPM(rewards.GlobalMultiplier)
 	keys := make([]string, 0, len(routed))
@@ -291,10 +292,12 @@ func mergeRoutedRowsIntoCard(card *recommendationRateCardResponse, rewards confi
 			continue
 		}
 		card.Rows[key] = recommendationRateCardRowFromEntry(routed[key], providerShareBPS, globalMultiplierPPM)
+		routedKeys[key] = true
 	}
 	if v := recommendationRateCardVersion(card.Rows, providerShareBPS, globalMultiplierPPM, card.USDPerMillionCredits); v != "" {
 		card.Version = v
 	}
+	return routedKeys
 }
 
 func (s *Server) recommendationRateCardIndex(served rateCardServeState) (*rateCardLookupCache, bool) {
@@ -310,8 +313,8 @@ func (s *Server) recommendationRateCardIndex(served rateCardServeState) (*rateCa
 		if err := json.Unmarshal(served.feeds.RateCardJSON, &card); err != nil {
 			return nil, false
 		}
-		mergeRoutedRowsIntoCard(&card, served.rewards, served.routed)
-		built := buildRateCardLookupCache(sum, card)
+		routedKeys := mergeRoutedRowsIntoCard(&card, served.rewards, served.routed)
+		built := buildRateCardLookupCache(sum, card, routedKeys)
 		s.rateCardIndexMu.Lock()
 		s.rateCardIndex = built
 		s.rateCardIndexMu.Unlock()
@@ -327,7 +330,13 @@ func (s *Server) recommendationRateCardIndex(served rateCardServeState) (*rateCa
 		USDPerMillionCredits: usdPerMillionCredits,
 		Rows:                 rows,
 	}
-	return buildRateCardLookupCache(sum, card), true
+	routedKeys := make(map[string]bool, len(served.routed))
+	for k := range served.routed {
+		if _, isNative := served.rewards.RateCard[k]; !isNative && k != "default" {
+			routedKeys[k] = true
+		}
+	}
+	return buildRateCardLookupCache(sum, card, routedKeys), true
 }
 
 func (s *Server) handleRateCardSig(w http.ResponseWriter, r *http.Request) {

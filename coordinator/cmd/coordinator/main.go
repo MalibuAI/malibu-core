@@ -4816,7 +4816,7 @@ func validateAutotuneRuntimeEconomics(feeds buyer.AutotuneFeeds, cfg config.Conf
 	if err := buyer.ValidateRuntimeRateCardParity(feeds, cfg.Rewards, cfg.Stats.Rollup.UsdPerMillionCredits); err != nil {
 		return err
 	}
-	return buyer.ValidateRoutedRateCardAgainstFeeds(feeds, cfg.Billing.RoutedRateCard)
+	return buyer.ValidateRoutedRateCardAgainstFeeds(feeds, cfg.Billing.RoutedRateCard, cfg.Rewards.RateCard)
 }
 
 func candidateAutotuneFeedsForRuntimeParity(buyerServer *buyer.Server, haveReloadedAutotune bool, reloadedAutotuneFeeds buyer.AutotuneFeeds) buyer.AutotuneFeeds {

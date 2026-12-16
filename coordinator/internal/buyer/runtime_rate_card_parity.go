@@ -157,10 +157,10 @@ func sameFloat64(a, b float64) bool {
 func formatFloat(v float64) string { return fmt.Sprintf("%g", v) }
 
 // ValidateRoutedRateCardAgainstFeeds fails closed if any key in
-// billing.routed_rate_card is invalid or collides with a native
-// autotune-candidates.json model (or its exact alias) or a signed
+// billing.routed_rate_card is invalid or collides with rewards.rate_card,
+// a native autotune-candidates.json model (or its exact alias), or a signed
 // rate-card.json row.
-func ValidateRoutedRateCardAgainstFeeds(feeds AutotuneFeeds, routed config.RoutedRateCard) error {
+func ValidateRoutedRateCardAgainstFeeds(feeds AutotuneFeeds, routed config.RoutedRateCard, rewardsRateCard ...map[string]config.RateCardEntry) error {
 	if len(routed) == 0 {
 		return nil
 	}
@@ -215,6 +215,12 @@ func ValidateRoutedRateCardAgainstFeeds(feeds AutotuneFeeds, routed config.Route
 			return fmt.Errorf("routed rate-card parity: malformed signed rate-card feed: %w", err)
 		}
 		for key := range feed.Rows {
+			addNative(key, key)
+		}
+	}
+
+	for _, rc := range rewardsRateCard {
+		for key := range rc {
 			addNative(key, key)
 		}
 	}

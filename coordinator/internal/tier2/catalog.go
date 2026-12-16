@@ -31,14 +31,43 @@ type Signature struct {
 	Sig   string `json:"sig"`
 }
 
-type ModelEntry struct {
-	ArtifactKind string `json:"artifact_kind"`
-	HashScope    string `json:"hash_scope"`
-	ModelID      string `json:"model_id"`
+type ArtifactVariant struct {
+	Algorithm    string `json:"algorithm"`
+	ArtifactKind string `json:"artifact_kind,omitempty"`
 	MinRAMGB     *int   `json:"min_ram_gb,omitempty"`
-	Notes        string `json:"notes,omitempty"`
 	SHA256       string `json:"sha256"`
-	Source       string `json:"source"`
+}
+
+type ModelEntry struct {
+	ArtifactKind string            `json:"artifact_kind"`
+	HashScope    string            `json:"hash_scope"`
+	ModelID      string            `json:"model_id"`
+	MinRAMGB     *int              `json:"min_ram_gb,omitempty"`
+	Notes        string            `json:"notes,omitempty"`
+	SHA256       string            `json:"sha256"`
+	Source       string            `json:"source"`
+	Variants     []ArtifactVariant `json:"variants,omitempty"`
+}
+
+func (m ModelEntry) primaryAlgorithm() string {
+	if modelidentity.CanonicalAlgorithm(m.HashScope) {
+		return m.HashScope
+	}
+	return modelidentity.SnapshotManifestV1
+}
+
+// MatchesVariant reports whether (algorithm, reportedHash) matches the primary
+// entry or any signed multi-format variant of this logical model_id.
+func (m ModelEntry) MatchesVariant(algorithm, reportedHash string) bool {
+	if m.primaryAlgorithm() == algorithm && strings.EqualFold(reportedHash, m.SHA256) {
+		return true
+	}
+	for _, v := range m.Variants {
+		if v.Algorithm == algorithm && strings.EqualFold(reportedHash, v.SHA256) {
+			return true
+		}
+	}
+	return false
 }
 
 // ParsedCatalog is the verified, validated form of a tier-2 catalog file —
@@ -388,7 +417,7 @@ func (c *Catalog) VerifyProviderIdentity(modelID, reportedHash, reportedAlgorith
 		}
 		return pool.HashStatusInvalid
 	}
-	if algorithm != modelidentity.SnapshotManifestV1 {
+	if !modelidentity.CanonicalAlgorithm(algorithm) {
 		return pool.HashStatusInvalid
 	}
 	if strings.TrimSpace(reportedHash) == "" {
@@ -397,7 +426,30 @@ func (c *Catalog) VerifyProviderIdentity(modelID, reportedHash, reportedAlgorith
 	c.mu.RLock()
 	st := c.st
 	c.mu.RUnlock()
-	return hashStatusForState(st, modelID, reportedHash)
+	return hashStatusForIdentity(st, modelID, reportedHash, algorithm)
+}
+
+func hashStatusForIdentity(st state, modelID, reportedHash, algorithm string) pool.HashStatus {
+	parsed := activeParsedLocked(st)
+	if parsed == nil {
+		if catalogUnavailableLocked(st) {
+			return pool.HashStatusCatalogUnavailable
+		}
+		return pool.HashStatusUncatalogued
+	}
+	model, ok := parsed.Models[catalogModelKey(modelID)]
+	if !ok || strings.TrimSpace(reportedHash) == "" {
+		return pool.HashStatusUncatalogued
+	}
+	reported := strings.TrimSpace(reportedHash)
+	if !hashPattern.MatchString(reported) {
+		return pool.HashStatusInvalid
+	}
+	reported = strings.ToLower(reported)
+	if model.MatchesVariant(algorithm, reported) {
+		return pool.HashStatusVerified
+	}
+	return pool.HashStatusMismatch
 }
 
 func hashStatusForState(st state, modelID, reportedHash string) pool.HashStatus {
@@ -732,11 +784,16 @@ func ParseCatalog(raw []byte, publicKey string) (*ParsedCatalog, error) {
 		if _, exists := models[modelID]; exists {
 			return nil, fmt.Errorf("duplicate catalog model_id %q", model.ModelID)
 		}
-		if model.ArtifactKind != "mlx_weight_file" {
-			return nil, fmt.Errorf("catalog artifact_kind for %q must be mlx_weight_file", model.ModelID)
+		switch model.ArtifactKind {
+		case "mlx_weight_file", "gguf_file", "gguf_split_manifest", "safetensors_manifest":
+		default:
+			return nil, fmt.Errorf("catalog artifact_kind for %q is unsupported", model.ModelID)
 		}
 		switch model.HashScope {
-		case "primary_weight_file", "artifact_manifest", modelidentity.SnapshotManifestV1, "coordinator_endorsed_incremental":
+		case "primary_weight_file", "artifact_manifest",
+			modelidentity.SnapshotManifestV1, modelidentity.SafetensorsManifestV1,
+			modelidentity.GGUFFileV1, modelidentity.GGUFSplitManifestV1,
+			"coordinator_endorsed_incremental":
 		default:
 			return nil, fmt.Errorf("catalog hash_scope for %q is unsupported", model.ModelID)
 		}
@@ -750,6 +807,34 @@ func ParseCatalog(raw []byte, publicKey string) (*ParsedCatalog, error) {
 			return nil, fmt.Errorf("catalog sha256 for %q must be 64 lowercase hex chars", model.ModelID)
 		}
 		model.SHA256 = strings.ToLower(model.SHA256)
+		if len(model.Variants) > 0 {
+			seenVariants := map[string]struct{}{}
+			for i := range model.Variants {
+				v := &model.Variants[i]
+				if !modelidentity.CanonicalAlgorithm(v.Algorithm) {
+					return nil, fmt.Errorf("catalog variant[%d] for %q has unsupported algorithm %q", i, model.ModelID, v.Algorithm)
+				}
+				if v.ArtifactKind != "" {
+					switch v.ArtifactKind {
+					case "mlx_weight_file", "gguf_file", "gguf_split_manifest", "safetensors_manifest":
+					default:
+						return nil, fmt.Errorf("catalog variant[%d] for %q has unsupported artifact_kind %q", i, model.ModelID, v.ArtifactKind)
+					}
+				}
+				if v.MinRAMGB != nil && *v.MinRAMGB < 1 {
+					return nil, fmt.Errorf("catalog variant[%d] for %q min_ram_gb must be positive", i, model.ModelID)
+				}
+				if !hashPattern.MatchString(v.SHA256) {
+					return nil, fmt.Errorf("catalog variant[%d] for %q sha256 must be 64 lowercase hex chars", i, model.ModelID)
+				}
+				v.SHA256 = strings.ToLower(v.SHA256)
+				vk := v.Algorithm + "\x00" + v.SHA256
+				if _, dup := seenVariants[vk]; dup {
+					return nil, fmt.Errorf("catalog variant[%d] for %q duplicates (%s, %s)", i, model.ModelID, v.Algorithm, v.SHA256)
+				}
+				seenVariants[vk] = struct{}{}
+			}
+		}
 		models[modelID] = model
 	}
 	return &ParsedCatalog{

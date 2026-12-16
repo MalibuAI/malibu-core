@@ -45,8 +45,9 @@ type continuousBatchingPolicyEntry struct {
 	KVDType             string                              `json:"kv_dtype"`
 	RequiresMoE         *bool                               `json:"requires_moe"`
 	HardwareClass       string                              `json:"hardware_class"`
-	MetallibSHA256      string                              `json:"metallib_sha256"`
-	KernelIdentifier    string                              `json:"kernel_identifier"`
+	EngineFamily        string                              `json:"engine_family,omitempty"`
+	MetallibSHA256      string                              `json:"metallib_sha256,omitempty"`
+	KernelIdentifier    string                              `json:"kernel_identifier,omitempty"`
 	Rollout             string                              `json:"rollout"`
 	CachedTurnsAccepted *bool                               `json:"cached_turns_accepted"`
 	Provenance          *continuousBatchingPolicyProvenance `json:"provenance"`
@@ -159,11 +160,27 @@ func validateContinuousBatchingPolicyEntry(feed continuousBatchingPolicyFeed, in
 	if strings.TrimSpace(entry.HardwareClass) == "" || strings.TrimSpace(entry.HardwareClass) != entry.HardwareClass {
 		return fmt.Errorf("%s.hardware_class must be a non-empty trimmed string", label)
 	}
-	if !lowerHex64Pattern.MatchString(entry.MetallibSHA256) {
-		return fmt.Errorf("%s.metallib_sha256 must be lowercase 64-hex", label)
+	engineFamily := entry.EngineFamily
+	switch engineFamily {
+	case "", "apple_mlx", "cuda_vllm", "cuda_sglang", "cuda_llamacpp":
+	default:
+		return fmt.Errorf("%s.engine_family %q is unsupported", label, engineFamily)
 	}
-	if strings.TrimSpace(entry.KernelIdentifier) == "" || strings.TrimSpace(entry.KernelIdentifier) != entry.KernelIdentifier {
-		return fmt.Errorf("%s.kernel_identifier must be a non-empty trimmed string", label)
+	isAppleMLX := engineFamily == "" || engineFamily == "apple_mlx"
+	if isAppleMLX {
+		if !lowerHex64Pattern.MatchString(entry.MetallibSHA256) {
+			return fmt.Errorf("%s.metallib_sha256 must be lowercase 64-hex", label)
+		}
+		if strings.TrimSpace(entry.KernelIdentifier) == "" || strings.TrimSpace(entry.KernelIdentifier) != entry.KernelIdentifier {
+			return fmt.Errorf("%s.kernel_identifier must be a non-empty trimmed string", label)
+		}
+	} else {
+		if entry.MetallibSHA256 != "" && !lowerHex64Pattern.MatchString(entry.MetallibSHA256) {
+			return fmt.Errorf("%s.metallib_sha256 must be lowercase 64-hex", label)
+		}
+		if entry.KernelIdentifier != "" && strings.TrimSpace(entry.KernelIdentifier) != entry.KernelIdentifier {
+			return fmt.Errorf("%s.kernel_identifier must be a trimmed string", label)
+		}
 	}
 	switch entry.Rollout {
 	case "off", "canary", "on":
@@ -252,8 +269,6 @@ func continuousBatchingTupleSHA256(feed continuousBatchingPolicyFeed, entry cont
 		"kv_dtype":              entry.KVDType,
 		"requires_moe":          *entry.RequiresMoE,
 		"hardware_class":        entry.HardwareClass,
-		"metallib_sha256":       entry.MetallibSHA256,
-		"kernel_identifier":     entry.KernelIdentifier,
 		"rollout":               entry.Rollout,
 		"cached_turns_accepted": *entry.CachedTurnsAccepted,
 		"provenance": map[string]any{
@@ -265,6 +280,15 @@ func continuousBatchingTupleSHA256(feed continuousBatchingPolicyFeed, entry cont
 			"provider_cli_version":    entry.Provenance.ProviderCLIVersion,
 			"live_executable_cdhash":  entry.Provenance.LiveExecutableCDHash,
 		},
+	}
+	if entry.EngineFamily != "" {
+		entryWithoutDigest["engine_family"] = entry.EngineFamily
+	}
+	if entry.EngineFamily == "" || entry.EngineFamily == "apple_mlx" || entry.MetallibSHA256 != "" {
+		entryWithoutDigest["metallib_sha256"] = entry.MetallibSHA256
+	}
+	if entry.EngineFamily == "" || entry.EngineFamily == "apple_mlx" || entry.KernelIdentifier != "" {
+		entryWithoutDigest["kernel_identifier"] = entry.KernelIdentifier
 	}
 	if slots, present, err := continuousBatchingMaxServedSlots(entry); err != nil {
 		return "", err

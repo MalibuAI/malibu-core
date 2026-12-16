@@ -24,6 +24,8 @@ func poolRuntimeMemberAlgorithm(runtimeSource string) (string, bool) {
 	switch {
 	case isMLXSnapshotLoopbackRuntimeSource(runtimeSource):
 		return modelidentity.SnapshotManifestV1, true
+	case isSafetensorsLoopbackRuntimeSource(runtimeSource):
+		return modelidentity.SafetensorsManifestV1, true
 	case IsBYOMLoopbackRuntimeSource(runtimeSource):
 		return modelidentity.GGUFFileV1, true
 	default:

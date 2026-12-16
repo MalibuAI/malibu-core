@@ -418,3 +418,24 @@ func TestPoolModelPricingBoundsViolation(t *testing.T) {
 		t.Fatalf("bounds error classification: %v", err)
 	}
 }
+
+func TestRuntimeSourceFormatSeparatesCUDASafetensorsFromAppleMLX(t *testing.T) {
+	for _, cudaRT := range []string{RuntimeSourceVLLMLoopback, RuntimeSourceTensorFoldLoopback, RuntimeSourceSGLangLoopback} {
+		got, ok := RuntimeSourceFormat(cudaRT)
+		if !ok || got != ArtifactHashAlgorithmSafetensorsManifestV1 {
+			t.Fatalf("RuntimeSourceFormat(%q) = (%q, %v), want (%q, true)", cudaRT, got, ok, ArtifactHashAlgorithmSafetensorsManifestV1)
+		}
+		if RuntimeSourceAllowsFormat(cudaRT, ArtifactHashAlgorithmSnapshotManifestV1) {
+			t.Fatalf("CUDA runtime %q must not accept Apple MLX SnapshotManifestV1", cudaRT)
+		}
+	}
+	for _, mlxRT := range []string{RuntimeSourceNativeMLX, RuntimeSourceMLXLMLoopback, RuntimeSourceOMLXLoopback} {
+		got, ok := RuntimeSourceFormat(mlxRT)
+		if !ok || got != ArtifactHashAlgorithmSnapshotManifestV1 {
+			t.Fatalf("RuntimeSourceFormat(%q) = (%q, %v), want (%q, true)", mlxRT, got, ok, ArtifactHashAlgorithmSnapshotManifestV1)
+		}
+	}
+	if !RuntimeSourceAllowsFormat(RuntimeSourceLlamacppLoopback, ArtifactHashAlgorithmGGUFSplitManifestV1) {
+		t.Fatal("llamacpp_loopback must allow GGUFSplitManifestV1")
+	}
+}

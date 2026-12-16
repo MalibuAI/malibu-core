@@ -149,8 +149,9 @@ func applyCatalogCheck(parsed receipt.Parsed, opts VerifyOpts, now time.Time) ca
 	}
 
 	// §M.3.2 step 7 — hash comparison (case-sensitive; both sides
-	// lowercase by their respective spec).
-	if t.ModelHash != entry.SHA256 {
+	// lowercase by their respective spec). Accepts the primary entry
+	// or any signed Catalog v2 multi-format variant for this logical model_id.
+	if !entry.MatchesHash("", t.ModelHash) {
 		f := false
 		v.ModelHashVerified = &f
 		v.Result = resultInvalid

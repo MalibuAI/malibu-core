@@ -212,9 +212,12 @@ COORDINATOR_RATE_FIELD_MAP = {
     "completion_rate_per_mtok": "completion_credits_per_mtok",
 }
 SNAPSHOT_MANIFEST_ALG = "macprovider.snapshot-manifest.v1"
+SAFETENSORS_MANIFEST_ALG = "macprovider.safetensors-manifest.v1"
 GGUF_FILE_ALG = "macprovider.gguf-file.v1"
-# SPEC-023 §3.7.4 closed artifact-identity matrix: runtime_format determines the
-# only legal hash_algorithm, source_ref.kind set, and allowed_runtime_sources set.
+GGUF_SPLIT_MANIFEST_ALG = "macprovider.gguf-split-manifest.v1"
+# SPEC-023 §3.7.4 / Catalog v2 closed artifact-identity matrix: runtime_format
+# determines the only legal hash_algorithm, source_ref.kind set, and
+# allowed_runtime_sources set.
 ARTIFACT_IDENTITY_MATRIX = {
     # SPEC-023 v0.17.0: mlx_lm.server (mlxlm_loopback) serves the same snapshot;
     # v0.20.0 (#1690 M9): so does oMLX (omlx_loopback).
@@ -222,7 +225,24 @@ ARTIFACT_IDENTITY_MATRIX = {
     "gguf": (GGUF_FILE_ALG, frozenset({"ollama_library_tag", "huggingface_revision"}), frozenset({
         "ollama_loopback", "llamacpp_loopback", "lmstudio_loopback", "openai_compatible_loopback",
     })),
+    # Catalog v2 (#38 P1): multi-shard split GGUF manifests and CUDA safetensors
+    # (FP8/AWQ/BF16) artifacts for vLLM, SGLang, and TensorFold.
+    "gguf_split": (GGUF_SPLIT_MANIFEST_ALG, frozenset({"huggingface_revision"}), frozenset({
+        "ollama_loopback", "llamacpp_loopback", "lmstudio_loopback",
+    })),
+    "safetensors_fp8": (SAFETENSORS_MANIFEST_ALG, frozenset({"huggingface_revision"}), frozenset({
+        "vllm_loopback", "sglang_loopback", "tensorfold_loopback",
+    })),
+    "safetensors_awq": (SAFETENSORS_MANIFEST_ALG, frozenset({"huggingface_revision"}), frozenset({
+        "vllm_loopback", "sglang_loopback", "tensorfold_loopback",
+    })),
+    "safetensors_bf16": (SAFETENSORS_MANIFEST_ALG, frozenset({"huggingface_revision"}), frozenset({
+        "vllm_loopback", "sglang_loopback", "tensorfold_loopback",
+    })),
 }
+ARTIFACT_KV_CACHE_DTYPES = frozenset({"auto", "fp16", "bf16", "fp8", "fp8_e4m3", "fp8_e5m2", "q8_0", "q4_0"})
+COMPUTE_CAPABILITY_PATTERN = re.compile(r"^[1-9][0-9]?\.[0-9]$")
+CB_POLICY_ENGINE_FAMILIES = frozenset({"apple_mlx", "cuda_vllm", "cuda_sglang", "cuda_llamacpp"})
 ARTIFACT_VERIFICATION_STATUSES = frozenset({"declared", "verified", "blocked"})
 GGUF_FILE_PATH_PATTERN = re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*\.gguf$")
 # SPEC-023 v0.17.1 rollout gate: the oldest SPEC-023 consumer (provider CLI
@@ -1604,8 +1624,9 @@ def validate_cb_policy(
     entry_fields = {
         "tuple_sha256", "model_key", "model_id", "model_sha256", "tokenizer_sha256",
         "chat_template_sha256", "cache_class", "kv_dtype", "requires_moe", "hardware_class",
-        "metallib_sha256", "kernel_identifier", "rollout", "cached_turns_accepted", "provenance",
+        "rollout", "cached_turns_accepted", "provenance",
     }
+    apple_mlx_entry_fields = {"metallib_sha256", "kernel_identifier"}
     provenance_fields = {
         "source", "status", "evidence_id", "package_manifest_sha256",
         "studio_campaign_sha256", "provider_cli_version", "live_executable_cdhash",
@@ -1619,7 +1640,13 @@ def validate_cb_policy(
         entry_label = f"{label}.entries[{index}]"
         if not isinstance(entry, dict):
             fail(f"{entry_label}: must be an object")
-        exact_keys(entry, entry_fields | CB_POLICY_OPTIONAL_ENTRY_FIELDS, entry_fields, entry_label)
+        engine_family = entry.get("engine_family", "apple_mlx")
+        if not isinstance(engine_family, str) or engine_family not in CB_POLICY_ENGINE_FAMILIES:
+            fail(f"{entry_label}: engine_family {engine_family!r} is unsupported")
+        is_apple_mlx = engine_family == "apple_mlx"
+        required_entry_fields = entry_fields | (apple_mlx_entry_fields if is_apple_mlx else set())
+        allowed_entry_fields = entry_fields | apple_mlx_entry_fields | CB_POLICY_OPTIONAL_ENTRY_FIELDS | {"engine_family"}
+        exact_keys(entry, allowed_entry_fields, required_entry_fields, entry_label)
         if "max_served_slots" in entry and not valid_max_served_slots(entry["max_served_slots"]):
             fail(f"{entry_label}: max_served_slots must be an integer from 1 to {CB_MAX_SERVED_SLOTS_LIMIT}")
         tuple_sha256 = entry["tuple_sha256"]
@@ -1651,13 +1678,18 @@ def validate_cb_policy(
             fail(f"{entry_label}: model_sha256 does not match the candidate catalog row")
         if row["runtime_status"] not in {"candidate", "listed", "recommendable"}:
             fail(f"{entry_label}: runtime_status is not eligible for CB policy distribution")
-        for field in ("model_id", "hardware_class", "kernel_identifier"):
+        for field in ("model_id", "hardware_class"):
             require_short_string(entry[field], f"{entry_label}.{field}")
+        if is_apple_mlx or "kernel_identifier" in entry:
+            require_short_string(entry["kernel_identifier"], f"{entry_label}.kernel_identifier")
         if entry["cache_class"] not in {"KVCacheSimple", "mixed"}:
             fail(f"{entry_label}: cache_class must be KVCacheSimple or mixed")
         if entry["kv_dtype"] not in {"fp16", "bf16"}:
             fail(f"{entry_label}: kv_dtype must be fp16 or bf16")
-        for field in ("model_sha256", "tokenizer_sha256", "chat_template_sha256", "metallib_sha256"):
+        hex64_fields = ("model_sha256", "tokenizer_sha256", "chat_template_sha256")
+        if is_apple_mlx or "metallib_sha256" in entry:
+            hex64_fields = hex64_fields + ("metallib_sha256",)
+        for field in hex64_fields:
             if not isinstance(entry[field], str) or not HEX64.fullmatch(entry[field]):
                 fail(f"{entry_label}: {field} must be lowercase 64-hex")
         for field in ("requires_moe", "cached_turns_accepted"):
@@ -2298,12 +2330,16 @@ def validate_artifact_entry(entry: object, label: str, *, allow_unmeasured_size:
     """
     if not isinstance(entry, dict):
         fail(f"{label}: artifact entry must be an object")
-    allowed = {
+    optional_fields = {
+        "notes", "min_memory_gb", "max_context_tokens",
+        "min_compute_capability", "kv_cache_dtype",
+    }
+    required_fields = {
         "runtime_format", "quantization", "source_ref", "hash_algorithm", "hash",
         "size_bytes", "min_ram_gb", "allowed_runtime_sources", "verification_status",
-        "verified_at", "notes",
+        "verified_at",
     }
-    exact_keys(entry, allowed, allowed - {"notes"}, label)
+    exact_keys(entry, required_fields | optional_fields, required_fields, label)
     runtime_format = entry["runtime_format"]
     if runtime_format not in ARTIFACT_IDENTITY_MATRIX:
         fail(f"{label}: unknown runtime_format {runtime_format!r}")
@@ -2325,6 +2361,21 @@ def validate_artifact_entry(entry: object, label: str, *, allow_unmeasured_size:
         fail(f"{label}: size_bytes must be an integer > 0")
     if not finite_number(entry["min_ram_gb"]) or not 0 < entry["min_ram_gb"] <= ARTIFACT_MIN_RAM_GB_MAX:
         fail(f"{label}: min_ram_gb must be a number in (0, {ARTIFACT_MIN_RAM_GB_MAX}]")
+    if "min_memory_gb" in entry:
+        if not finite_number(entry["min_memory_gb"]) or not 0 < entry["min_memory_gb"] <= ARTIFACT_MIN_RAM_GB_MAX:
+            fail(f"{label}: min_memory_gb must be a number in (0, {ARTIFACT_MIN_RAM_GB_MAX}]")
+    if "max_context_tokens" in entry:
+        ctx = entry["max_context_tokens"]
+        if not isinstance(ctx, int) or isinstance(ctx, bool) or ctx <= 0:
+            fail(f"{label}: max_context_tokens must be a positive integer")
+    if "min_compute_capability" in entry:
+        cc = entry["min_compute_capability"]
+        if not isinstance(cc, str) or not COMPUTE_CAPABILITY_PATTERN.fullmatch(cc):
+            fail(f"{label}: min_compute_capability {cc!r} must match ^[1-9][0-9]?\\.[0-9]$")
+    if "kv_cache_dtype" in entry:
+        kvd = entry["kv_cache_dtype"]
+        if not isinstance(kvd, str) or kvd not in ARTIFACT_KV_CACHE_DTYPES:
+            fail(f"{label}: kv_cache_dtype {kvd!r} is unsupported")
     runtime_sources = entry["allowed_runtime_sources"]
     if (
         not isinstance(runtime_sources, list)
@@ -2456,8 +2507,6 @@ def validate_artifact_models(models: object, label: str, *, allow_unmeasured_siz
         primary_id = entry["primary_artifact_id"]
         if not isinstance(primary_id, str) or primary_id not in artifacts:
             fail(f"{model_label}: primary_artifact_id {primary_id!r} does not name an artifact of this model")
-        if artifacts[primary_id]["runtime_format"] != "mlx_safetensors":
-            fail(f"{model_label}: primary_artifact_id must name an mlx_safetensors artifact")
     try:
         MLX_ADMISSION_GATE.validate_mlx_precision_floors(models, label)
     except MLX_ADMISSION_GATE.MLXAdmissionGateError as exc:

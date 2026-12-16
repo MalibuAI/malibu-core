@@ -545,3 +545,62 @@ func mutateSignatureSig(t *testing.T, raw []byte) []byte {
 	}
 	return out
 }
+
+func TestParseAndMatchesHash_MultiVariantCatalogV2(t *testing.T) {
+	const (
+		mlxHash  = "1111111111111111111111111111111111111111111111111111111111111111"
+		ggufHash = "2222222222222222222222222222222222222222222222222222222222222222"
+		fp8Hash  = "3333333333333333333333333333333333333333333333333333333333333333"
+		badHash  = "9999999999999999999999999999999999999999999999999999999999999999"
+	)
+	raw, pub := signFixture(t, "cat-v2", time.Now().Add(time.Hour), []ModelEntry{{
+		ArtifactKind: "mlx_weight_file",
+		HashScope:    "macprovider.snapshot-manifest.v1",
+		ModelID:      "org/multi-model",
+		SHA256:       mlxHash,
+		Source:       "operator-curated",
+		Variants: []ArtifactVariant{
+			{Algorithm: "macprovider.gguf-file.v1", ArtifactKind: "gguf_file", SHA256: ggufHash},
+			{Algorithm: "macprovider.safetensors-manifest.v1", ArtifactKind: "safetensors_manifest", SHA256: fp8Hash},
+		},
+	}})
+	cat, err := Parse(raw)
+	if err != nil {
+		t.Fatalf("Parse multi-variant catalog: %v", err)
+	}
+	if err := Verify(cat, pub, time.Now()); err != nil {
+		t.Fatalf("Verify multi-variant catalog: %v", err)
+	}
+	entry, ok := Lookup(cat, "ORG/MULTI-MODEL")
+	if !ok {
+		t.Fatal("Lookup failed")
+	}
+	if !entry.MatchesHash("", mlxHash) || !entry.MatchesHash("", ggufHash) || !entry.MatchesHash("", fp8Hash) {
+		t.Fatal("MatchesHash must accept primary and all signed variants")
+	}
+	if entry.MatchesHash("", badHash) {
+		t.Fatal("MatchesHash must reject unsigned hash")
+	}
+	if !entry.MatchesHash("macprovider.safetensors-manifest.v1", fp8Hash) {
+		t.Fatal("MatchesHash must accept matching (algorithm, sha256) pair")
+	}
+	if entry.MatchesHash("macprovider.snapshot-manifest.v1", fp8Hash) {
+		t.Fatal("MatchesHash must reject wrong algorithm for variant hash")
+	}
+
+	// Duplicate (algorithm, sha256) variant must be rejected at Parse time.
+	dupRaw, _ := signFixture(t, "cat-v2-dup", time.Now().Add(time.Hour), []ModelEntry{{
+		ArtifactKind: "mlx_weight_file",
+		HashScope:    "macprovider.snapshot-manifest.v1",
+		ModelID:      "org/dup-model",
+		SHA256:       mlxHash,
+		Source:       "operator-curated",
+		Variants: []ArtifactVariant{
+			{Algorithm: "macprovider.gguf-file.v1", SHA256: ggufHash},
+			{Algorithm: "macprovider.gguf-file.v1", SHA256: ggufHash},
+		},
+	}})
+	if _, err := Parse(dupRaw); err == nil {
+		t.Fatal("Parse must reject duplicate (algorithm, sha256) variants")
+	}
+}

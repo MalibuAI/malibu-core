@@ -197,7 +197,7 @@
     },
     "trust-pools": {
       "spec_file": "golden/specs/trust-pools.spec.json",
-      "spec_sha256": "121de08397c6e2a339e9b9c635de8ad712e668616871c513e924c8ebf62d218a",
+      "spec_sha256": "7493343999364c4ee9e9c4a84a60f32df147dcdfa31ae2ddcf03131ef83fbe26",
       "broken_config": "golden/specs/trust-pools.broken.json",
       "broken_sha256": "353afedf74c8b934c1204b6b897423ce4593e4c8d160a6c62f534dc1d891b654",
       "modeled_files": [

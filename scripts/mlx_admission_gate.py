@@ -283,10 +283,7 @@ def validate_mlx_precision_floors(
 
         if len(mlx_parsed) > 1:
             primary_parsed = mlx_parsed.get(primary_id)
-            if primary_parsed is None:
-                raise MLXAdmissionGateError(
-                    f"{label} model {model_key}: primary_artifact_id {primary_id!r} is not an mlx_safetensors artifact"
-                )
+            primary_bits = primary_parsed.effective_bits if primary_parsed is not None else MIN_MULTI_VARIANT_FLOOR_BITS
             if explicit_floor is not None:
                 if explicit_floor < MIN_MULTI_VARIANT_FLOOR_BITS:
                     raise MLXAdmissionGateError(
@@ -294,15 +291,15 @@ def validate_mlx_precision_floors(
                         f"{explicit_floor:g}-bit is below the {MIN_MULTI_VARIANT_FLOOR_BITS:g}-bit minimum; "
                         "lower-precision checkpoints must use a separate canonical model key with distinct buyer pricing"
                     )
-                if explicit_floor < primary_parsed.effective_bits:
+                if primary_parsed is not None and explicit_floor < primary_parsed.effective_bits:
                     raise MLXAdmissionGateError(
                         f"{label} model {model_key}: configured multi-variant precision floor "
                         f"{explicit_floor:g}-bit cannot be lower than primary artifact {primary_id!r} "
                         f"({primary_parsed.effective_bits:g}-bit)"
                     )
-                effective_floor = max(float(default_min_bits), primary_parsed.effective_bits, explicit_floor)
+                effective_floor = max(float(default_min_bits), primary_bits, explicit_floor)
             else:
-                effective_floor = max(float(default_min_bits), primary_parsed.effective_bits)
+                effective_floor = max(float(default_min_bits), primary_bits)
 
             for artifact_id in sorted(mlx_parsed):
                 pq = mlx_parsed[artifact_id]

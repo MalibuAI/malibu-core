@@ -75,10 +75,9 @@ func (b *OrderBook) MarketSummary(minDiscount, maxDiscount int) map[string]Model
 	}
 	lo := clampIntRange(minDiscount, MinDiscountPercent, MaxDiscountPercent)
 	hi := clampIntRange(maxDiscount, lo, MaxDiscountPercent)
-	now := b.clock()
-
 	b.mu.RLock()
 	defer b.mu.RUnlock()
+	now := b.now().UTC()
 
 	for _, offers := range b.byModel {
 		var canonicalModel string

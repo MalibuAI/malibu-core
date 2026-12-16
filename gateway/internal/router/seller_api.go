@@ -771,9 +771,12 @@ func (s *Server) handleSellerCreateOffers(w http.ResponseWriter, r *http.Request
 		if req.MatchBest {
 			defPct := min(sellermarket.DefaultDiscountPercent, sm.maxDiscount())
 			pct := sm.Book.MatchBestDiscount(model, sellermarket.MinDiscountPercent, sm.maxDiscount(), defPct)
-			if bps, ok := sellermarket.DiscountBps(pct); ok {
-				t.PricingMode, t.CostMultiplierBps = sellermarket.PricingModeCostMultiplier, bps
+			bps, ok := sellermarket.DiscountBps(pct)
+			if !ok {
+				failures = append(failures, sellerFailure{Model: model, Status: http.StatusBadRequest, Code: "invalid_pricing", Message: discountRangeMessage(sm.maxDiscount())})
+				continue
 			}
+			t.PricingMode, t.CostMultiplierBps = sellermarket.PricingModeCostMultiplier, bps
 		} else if bps, ok := overrides[strings.ToLower(model)]; ok {
 			t.PricingMode, t.CostMultiplierBps = sellermarket.PricingModeCostMultiplier, bps
 		}
@@ -865,7 +868,10 @@ func offerPricing(req createOfferReq, maxDiscount int) (string, int, *sellerFail
 			return bad("Give match_best, discount_percent, or pricing_mode and cost_multiplier, not more than one")
 		}
 		defPct := min(sellermarket.DefaultDiscountPercent, maxDiscount)
-		bps, _ := sellermarket.DiscountBps(defPct)
+		bps, ok := sellermarket.DiscountBps(defPct)
+		if !ok {
+			return bad(discountRangeMessage(maxDiscount))
+		}
 		return sellermarket.PricingModeCostMultiplier, bps, nil
 	}
 	if req.DiscountPercent != nil {

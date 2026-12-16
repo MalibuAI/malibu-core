@@ -321,11 +321,15 @@ func (s *Server) trySellerOffers(buyerCtx, upCtx context.Context, sr *sellerRout
 		case outcome == sellerAttemptGone:
 			return nil, true
 		case outcome == sellerAttemptTimedOut && !p.chat.Stream:
-			sr.book.RecordRoutingOutcome(modelKeys, p.buyerAccountID, "")
+			if buyerCtx.Err() == nil && upCtx.Err() == nil {
+				sr.book.RecordRoutingOutcome(modelKeys, p.buyerAccountID, "")
+			}
 			return nil, false // the window is spent; Malibu keeps the rest
 		}
 	}
-	sr.book.RecordRoutingOutcome(modelKeys, p.buyerAccountID, "")
+	if buyerCtx.Err() == nil && upCtx.Err() == nil {
+		sr.book.RecordRoutingOutcome(modelKeys, p.buyerAccountID, "")
+	}
 	return nil, false
 }
 

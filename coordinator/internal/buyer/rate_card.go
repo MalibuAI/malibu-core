@@ -205,6 +205,7 @@ func (s *Server) handleRateCard(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("X-Malibu-Rate-Card-Merged", "routed")
 		if r.Method == http.MethodHead {
 			w.WriteHeader(http.StatusOK)

@@ -29,9 +29,6 @@ func TestRateForWithRouted(t *testing.T) {
 	if got := RateForWithRouted(native, routed, "grok-4.7"); got.PromptCreditsPerMtok != 120000 || got.EffectivePromptCacheHitCreditsPerMtok() != 30000 {
 		t.Fatalf("routed model = %+v, want 120000/30000", got)
 	}
-	if got := RateForWithRouted(native, routed, "Grok-4.7"); got.PromptCreditsPerMtok != 120000 {
-		t.Fatalf("case-folded routed model = %+v, want 120000", got)
-	}
 	if got := RateForWithRouted(native, routed, "unknown-model"); got.PromptCreditsPerMtok != 100 {
 		t.Fatalf("unknown model = %+v, want default 100", got)
 	}
@@ -106,11 +103,6 @@ func TestRoutedRateCardSnapshotSettlementRoundtrip(t *testing.T) {
 	resolved := RateFor(snapRewards.RateCard, "grok-4.7")
 	if resolved.PromptCreditsPerMtok != 120000 || resolved.EffectivePromptCacheHitCreditsPerMtok() != 30000 || resolved.CompletionCreditsPerMtok != 600000 {
 		t.Fatalf("snapshot resolved = %+v, want routed rates", resolved)
-	}
-	for _, variant := range []string{"Grok-4.7", "x-ai/grok-4.7"} {
-		if got := RateFor(snapRewards.RateCard, variant); got != resolved {
-			t.Fatalf("snapshot RateFor(%q) = %+v, want %+v", variant, got, resolved)
-		}
 	}
 	p, c := int64(1_000_000), int64(500_000)
 	cached := int64(500_000)

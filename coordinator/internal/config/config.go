@@ -3861,6 +3861,16 @@ func (c Config) Validate() error {
 	if err := c.Billing.RoutedRateCard.Validate(); err != nil {
 		return err
 	}
+	for model := range c.Billing.RoutedRateCard {
+		if _, exists := c.Rewards.RateCard[model]; exists {
+			return fmt.Errorf("billing.routed_rate_card.%s collides with rewards.rate_card", model)
+		}
+		for rk := range c.Rewards.RateCard {
+			if rk != "default" && strings.ToLower(strings.TrimSpace(rk)) == model {
+				return fmt.Errorf("billing.routed_rate_card.%s collides with rewards.rate_card.%s", model, rk)
+			}
+		}
+	}
 	for model, entry := range c.Rewards.RateCard {
 		cacheRate := entry.EffectivePromptCacheHitCreditsPerMtok()
 		if entry.PromptCreditsPerMtok < 0 || entry.CompletionCreditsPerMtok < 0 || cacheRate < 0 {

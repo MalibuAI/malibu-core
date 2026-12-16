@@ -58,4 +58,15 @@ func TestRoutedRateCardValidateAndDigest(t *testing.T) {
 			t.Fatalf("%s: expected billing.routed_rate_card error, got %v", name, err)
 		}
 	}
+
+	cfg := Default()
+	cfg.Auth.OperatorKey = "test-operator-key-0000000000000000"
+	cfg.Auth.GatewayServiceToken = "0000000000000000aaaaaaaaaaaaaaaa"
+	cfg.Rewards.RateCard["qwen3-8b"] = RateCardEntry{PromptCreditsPerMtok: 500, CompletionCreditsPerMtok: 1000}
+	cfg.Billing.RoutedRateCard = RoutedRateCard{
+		"qwen3-8b": {PromptCreditsPerMtok: 999, CompletionCreditsPerMtok: 1998},
+	}
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "collides with rewards.rate_card") {
+		t.Fatalf("expected rewards.rate_card collision error, got %v", err)
+	}
 }

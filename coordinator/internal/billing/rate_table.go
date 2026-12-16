@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"math/big"
-	"strings"
 
 	"github.com/augstar/macprovider-coordinator/internal/config"
 )
@@ -79,20 +78,9 @@ func RateKeyFor(rateCard map[string]RateCardEntry, model string) (string, RateCa
 	if entry, ok := rateCard[model]; ok {
 		return model, entry
 	}
-	lowerTrimmed := strings.ToLower(strings.TrimSpace(model))
-	if lowerTrimmed != "" && lowerTrimmed != "default" && lowerTrimmed != model {
-		if entry, ok := rateCard[lowerTrimmed]; ok {
-			return lowerTrimmed, entry
-		}
-	}
 	if normalized := NormalizeModelKey(model); normalized != model {
 		if entry, ok := rateCard[normalized]; ok {
 			return normalized, entry
-		}
-	}
-	if pub := PublicModelIDFor(model); pub != "" && pub != "default" {
-		if entry, ok := rateCard[pub]; ok {
-			return pub, entry
 		}
 	}
 	if entry, ok := rateCard["default"]; ok {

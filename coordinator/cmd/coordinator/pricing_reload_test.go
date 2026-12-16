@@ -520,7 +520,7 @@ func TestSIGHUPReloadsRoutedRateCardWithoutTouchingSignedFeed(t *testing.T) {
 	cfgBad.AutotuneFeeds.ContinuousBatchingPolicyPath = ""
 	cfgBad.AutotuneFeeds.ContinuousBatchingPolicySigPath = ""
 	cfgBad.Billing.RoutedRateCard = config.RoutedRateCard{
-		"qwen3-8b": coordinatorParityEntry(999, 999, 1998),
+		"mlx-community/qwen3-8b-4bit": coordinatorParityEntry(999, 999, 1998),
 	}
 	logs.Reset()
 	reloadCoordinatorConfig(writeReloadConfig(t, cfgBad), "", h.startup.Tier2, zerolog.New(&logs), h.ws, h.buyer, nil, nil, nil, h.store)

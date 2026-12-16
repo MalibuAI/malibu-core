@@ -11,79 +11,79 @@ func TestMarketSummaryPrivacyFloorAndBucketing(t *testing.T) {
 	ctx := context.Background()
 
 	// Empty book -> empty summary; MatchBestDiscount falls back to default.
-	if got := b.MarketSummary(5, 50); len(got) != 0 {
+	if got := b.MarketSummary(30, 50); len(got) != 0 {
 		t.Fatalf("expected empty market summary, got %v", got)
 	}
-	if got := b.MatchBestDiscount("openai/gpt-6.2-astra", 5, 50, 50); got != 50 {
+	if got := b.MatchBestDiscount("openai/gpt-6.2-astra", 30, 50, 50); got != 50 {
 		t.Fatalf("MatchBestDiscount fallback = %d, want 50", got)
 	}
 
-	// 1 seller at 23% discount (cost_multiplier_bps = 7700) -> low band, bucketed to 25%.
+	// 1 seller at 33% discount (cost_multiplier_bps = 6700) -> low band, bucketed to 35%.
 	mustCreate(t, s, Offer{
 		ID: "off_1", SellerAccountID: "acct_1", ProviderID: "openai", BaseURL: "https://api.openai.com/v1",
 		RouteKind: RouteKindOpenAI, Model: "openai/gpt-6.2-astra", UpstreamModel: "gpt-6.2-astra",
-		PricingMode: PricingModeCostMultiplier, CostMultiplierBps: 7700,
+		PricingMode: PricingModeCostMultiplier, CostMultiplierBps: 6700,
 		EncryptedKey: "ct1", KeyFingerprint: "fp1", KeyLast4: "1111", Status: OfferStatusActive, Healthy: true,
 	})
 	if err := b.Reload(ctx); err != nil {
 		t.Fatalf("Reload: %v", err)
 	}
-	sum := b.MarketSummary(5, 50)
+	sum := b.MarketSummary(30, 50)
 	m1, ok := sum["openai/gpt-6.2-astra"]
 	if !ok {
 		t.Fatalf("missing model in summary: %v", sum)
 	}
-	if m1.CompetitionBand != CompetitionBandLow || m1.BestDiscountPercent != 25 {
-		t.Fatalf("1 seller: got %+v, want band=low best=25 (bucketed from 23)", m1)
+	if m1.CompetitionBand != CompetitionBandLow || m1.BestDiscountPercent != 35 {
+		t.Fatalf("1 seller: got %+v, want band=low best=35 (bucketed from 33)", m1)
 	}
 	// MatchBestDiscount must also return the bucketed value (no exact-price oracle).
-	if got := b.MatchBestDiscount("openai/gpt-6.2-astra", 5, 50, 50); got != 25 {
-		t.Fatalf("MatchBestDiscount(1 seller) = %d, want 25", got)
+	if got := b.MatchBestDiscount("openai/gpt-6.2-astra", 30, 50, 50); got != 35 {
+		t.Fatalf("MatchBestDiscount(1 seller) = %d, want 35", got)
 	}
 
-	// 2 distinct sellers (second at 37% discount, bps = 6300) -> still low band, bucketed to 35%.
+	// 2 distinct sellers (second at 47% discount, bps = 5300) -> still low band, bucketed to 45%.
 	mustCreate(t, s, Offer{
 		ID: "off_2", SellerAccountID: "acct_2", ProviderID: "openai", BaseURL: "https://api.openai.com/v1",
 		RouteKind: RouteKindOpenAI, Model: "openai/gpt-6.2-astra", UpstreamModel: "gpt-6.2-astra",
-		PricingMode: PricingModeCostMultiplier, CostMultiplierBps: 6300,
+		PricingMode: PricingModeCostMultiplier, CostMultiplierBps: 5300,
 		EncryptedKey: "ct2", KeyFingerprint: "fp2", KeyLast4: "2222", Status: OfferStatusActive, Healthy: true,
 	})
 	if err := b.Reload(ctx); err != nil {
 		t.Fatalf("Reload 2: %v", err)
 	}
-	m2 := b.MarketSummary(5, 50)["openai/gpt-6.2-astra"]
-	if m2.CompetitionBand != CompetitionBandLow || m2.BestDiscountPercent != 35 {
-		t.Fatalf("2 sellers: got %+v, want band=low best=35 (bucketed from 37)", m2)
+	m2 := b.MarketSummary(30, 50)["openai/gpt-6.2-astra"]
+	if m2.CompetitionBand != CompetitionBandLow || m2.BestDiscountPercent != 45 {
+		t.Fatalf("2 sellers: got %+v, want band=low best=45 (bucketed from 47)", m2)
 	}
 
-	// 3rd distinct seller (at 20% discount, bps = 8000) -> crosses threshold (3 sellers), exact 37%.
+	// 3rd distinct seller (at 30% discount, bps = 7000) -> crosses threshold (3 sellers), exact 47%.
 	mustCreate(t, s, Offer{
 		ID: "off_3", SellerAccountID: "acct_3", ProviderID: "openai", BaseURL: "https://api.openai.com/v1",
 		RouteKind: RouteKindOpenAI, Model: "openai/gpt-6.2-astra", UpstreamModel: "gpt-6.2-astra",
-		PricingMode: PricingModeCostMultiplier, CostMultiplierBps: 8000,
+		PricingMode: PricingModeCostMultiplier, CostMultiplierBps: 7000,
 		EncryptedKey: "ct3", KeyFingerprint: "fp3", KeyLast4: "3333", Status: OfferStatusActive, Healthy: true,
 	})
 	if err := b.Reload(ctx); err != nil {
 		t.Fatalf("Reload 3: %v", err)
 	}
-	m3 := b.MarketSummary(5, 50)["openai/gpt-6.2-astra"]
-	if m3.CompetitionBand != CompetitionBandActive || m3.BestDiscountPercent != 37 {
-		t.Fatalf("3 sellers: got %+v, want band=active best=37", m3)
+	m3 := b.MarketSummary(30, 50)["openai/gpt-6.2-astra"]
+	if m3.CompetitionBand != CompetitionBandActive || m3.BestDiscountPercent != 47 {
+		t.Fatalf("3 sellers: got %+v, want band=active best=47", m3)
 	}
 
-	// Clamping: when maxDiscount is 30, BestDiscountPercent and MatchBestDiscount cap at 30.
-	if got := b.MarketSummary(5, 30)["openai/gpt-6.2-astra"].BestDiscountPercent; got != 30 {
-		t.Fatalf("clamped summary = %d, want 30", got)
+	// Clamping: when maxDiscount is 40, BestDiscountPercent and MatchBestDiscount cap at 40.
+	if got := b.MarketSummary(30, 40)["openai/gpt-6.2-astra"].BestDiscountPercent; got != 40 {
+		t.Fatalf("clamped summary = %d, want 40", got)
 	}
-	if got := b.MatchBestDiscount("openai/gpt-6.2-astra", 5, 30, 20); got != 30 {
-		t.Fatalf("clamped MatchBestDiscount = %d, want 30", got)
+	if got := b.MatchBestDiscount("openai/gpt-6.2-astra", 30, 40, 35); got != 40 {
+		t.Fatalf("clamped MatchBestDiscount = %d, want 40", got)
 	}
 
 	// Ineligible offer (backed off) is excluded from market summary.
 	b.RecordFailure(ctx, "off_2", 500, "upstream 500")
-	mAfter := b.MarketSummary(5, 50)["openai/gpt-6.2-astra"]
-	if mAfter.CompetitionBand != CompetitionBandLow || mAfter.BestDiscountPercent != 25 {
-		t.Fatalf("after off_2 backoff: got %+v, want band=low best=25", mAfter)
+	mAfter := b.MarketSummary(30, 50)["openai/gpt-6.2-astra"]
+	if mAfter.CompetitionBand != CompetitionBandLow || mAfter.BestDiscountPercent != 35 {
+		t.Fatalf("after off_2 backoff: got %+v, want band=low best=35", mAfter)
 	}
 	_ = clk
 }
@@ -106,7 +106,7 @@ func TestSellerDemandAndWinRateSignals(t *testing.T) {
 	mustCreate(t, s, Offer{
 		ID: "off_price", SellerAccountID: "acct_price", ProviderID: "openai", BaseURL: "https://api.openai.com/v1",
 		RouteKind: RouteKindOpenAI, Model: "openai/gpt-6.2-astra", UpstreamModel: "gpt-6.2-astra",
-		PricingMode: PricingModeCostMultiplier, CostMultiplierBps: 8000,
+		PricingMode: PricingModeCostMultiplier, CostMultiplierBps: 7000,
 		EncryptedKey: "ct2", KeyFingerprint: "fp2", KeyLast4: "2222", Status: OfferStatusActive, Healthy: true,
 	})
 	mustCreate(t, s, Offer{

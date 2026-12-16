@@ -12,7 +12,7 @@ func TestSellerProvidersMarketSummaryMatchBestAndDemand(t *testing.T) {
 	e := newSellerAPIEnv(t, true)
 	e.pickProvider(t)
 	e.bindConsoleWallet(t)
-	e.sm.MaxDiscountPercent = 80
+	e.sm.MaxDiscountPercent = 95
 
 	// Seed an active offer from another seller at 33% discount (bps 6700) -> 1 seller = low band, bucketed to 35%.
 	acctB := "acct_seller_b"
@@ -79,14 +79,14 @@ func TestSellerProvidersMarketSummaryMatchBestAndDemand(t *testing.T) {
 	}
 	offerID, _ := out["id"].(string)
 
-	// 3. PATCH /v1/seller/offers/{id} with match_best=true after tightening max_discount_percent to 25.
-	e.sm.MaxDiscountPercent = 25
+	// 3. PATCH /v1/seller/offers/{id} with match_best=true after tightening max_discount_percent to 30.
+	e.sm.MaxDiscountPercent = 30
 	status, out = e.do(t, http.MethodPatch, "/v1/seller/offers/"+offerID, e.console, map[string]any{"match_best": true})
 	if status != http.StatusOK {
 		t.Fatalf("match_best patch: %d %v", status, out)
 	}
-	if out["discount_percent"] != float64(25) {
-		t.Fatalf("match_best patch clamped discount = %v, want 25", out["discount_percent"])
+	if out["discount_percent"] != float64(30) {
+		t.Fatalf("match_best patch clamped discount = %v, want 30", out["discount_percent"])
 	}
 	status, out = e.do(t, http.MethodPatch, "/v1/seller/offers/"+offerID, e.console, map[string]any{"match_best": true, "discount_percent": 10})
 	if status != http.StatusBadRequest || errCode(out) != "invalid_pricing" {

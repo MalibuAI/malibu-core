@@ -35,25 +35,26 @@ const (
 	HealthEventProbe    = "probe_failed"
 
 	BpsDenominator = 10_000
-	// MarketplaceFeeBps is Malibu's minimum fee: a seller is paid at most
-	// 95% of the buyer charge (the Coordinator's max seller share).
-	MarketplaceFeeBps = 500
-	// DefaultBuybackBps is the seller share under buyback pricing: the
-	// highest share, i.e. the smallest discount (5%).
+	// MarketplaceFeeBps is Malibu's minimum fee (30% discount): a seller is
+	// paid at most 70% of the buyer charge (7000 bps).
+	MarketplaceFeeBps = 3_000
+	// DefaultBuybackBps is retained as the legacy ceiling constant for
+	// backwards-compatible response fields; buyback pricing_mode is retired
+	// for new offers and updates.
 	DefaultBuybackBps = BpsDenominator - MarketplaceFeeBps
-	// Explicit undercuts: 20%..95% of the buyer charge, i.e. a discount of
-	// 80%..5% off Malibu's rate card.
-	MinCostMultiplierBps = 2_000
+	// Explicit discounts: 5%..70% seller share of the buyer charge, i.e. a
+	// discount of 95%..30% off Malibu's rate card.
+	MinCostMultiplierBps = 500
 	MaxCostMultiplierBps = BpsDenominator - MarketplaceFeeBps
 
 	// Discount pricing: a whole-number percent off Malibu's rate card that
 	// maps to cost_multiplier_bps = (100 - discount) * 100. The store and the
-	// earnings path accept the full 5..80 range; new prices deeper than
+	// earnings path accept the full 30..95 range; new prices deeper than
 	// SafeMaxDiscountPercent need seller_marketplace.max_discount_percent,
 	// because a release before v0.4.11 pays any stored share under 5000 bps at
 	// its 9000 buyback share (blue/green overlap or rollback).
-	MinDiscountPercent     = 5
-	MaxDiscountPercent     = 80
+	MinDiscountPercent     = 30
+	MaxDiscountPercent     = 95
 	DefaultDiscountPercent = 50
 	SafeMaxDiscountPercent = 50
 
@@ -85,6 +86,7 @@ var (
 	ErrDuplicateOffer       = errors.New("duplicate_offer_for_credential")
 	ErrOfferNotFound        = errors.New("offer_not_found")
 	ErrInvalidOffer         = errors.New("invalid_offer")
+	ErrInvalidPricing       = errors.New("invalid_pricing")
 	ErrChallengeRateLimited = errors.New("seller_challenge_rate_limited")
 	ErrClientIPRequired     = errors.New("seller_challenge_client_ip_required")
 	ErrChallengeNotFound    = errors.New("challenge_not_found")
@@ -95,8 +97,8 @@ var (
 	ErrTermsAckRequired     = errors.New("seller_terms_ack_required")
 )
 
-// DiscountBps converts a whole-number discount percent (5..80) to
-// cost_multiplier_bps.
+// DiscountBps converts a whole-number discount percent (30..95) to
+// cost_multiplier_bps (7000..500).
 func DiscountBps(discountPercent int) (int, bool) {
 	if discountPercent < MinDiscountPercent || discountPercent > MaxDiscountPercent {
 		return 0, false
@@ -155,13 +157,24 @@ func (o Offer) RemainingDailyCapCredits(day string) int64 {
 	return max(o.CapDailyCredits-spent, 0)
 }
 
+// PricingEligible reports whether o's stored pricing is within the active
+// 30-95% discount range (cost_multiplier mode, 500..7000 bps). Legacy buyback
+// offers and offers with discount < 30% (> 7000 bps) are excluded until
+// repriced into range.
+func (o Offer) PricingEligible() bool {
+	return o.PricingMode == PricingModeCostMultiplier &&
+		o.CostMultiplierBps >= MinCostMultiplierBps &&
+		o.CostMultiplierBps <= MaxCostMultiplierBps
+}
+
 // EffectiveCostBps is the seller share in bps and the order-book sort key
-// (cheapest effective cost first).
+// (cheapest effective cost first). Out-of-range legacy rows clamp defensively
+// to MaxCostMultiplierBps so earnings can never exceed the 70% ceiling.
 func (o Offer) EffectiveCostBps() int {
-	if o.PricingMode == PricingModeCostMultiplier && o.CostMultiplierBps >= MinCostMultiplierBps && o.CostMultiplierBps <= MaxCostMultiplierBps {
+	if o.PricingEligible() {
 		return o.CostMultiplierBps
 	}
-	return DefaultBuybackBps
+	return MaxCostMultiplierBps
 }
 
 // SellerEarnedCredits returns the provisional seller share of a buyer gross
@@ -382,6 +395,14 @@ func OpenStore(ctx context.Context, path string) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("backfill seller key holders: %w", err)
 	}
+	// Pause any pre-existing active offer using retired buyback pricing or a
+	// seller share outside [MinCostMultiplierBps, MaxCostMultiplierBps]
+	// (discount < 30% or > 95%) so it cannot serve until repriced into 30-95%,
+	// and log a health event for each auto-paused offer.
+	if err := s.pauseOutOfRangeOffers(ctx); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("pause out-of-range seller offers: %w", err)
+	}
 	return s, nil
 }
 
@@ -512,16 +533,72 @@ func validCapDailyCredits(v int64) bool { return v >= 0 && v <= MaxCapDailyCredi
 
 func validPricing(mode string, bps int) error {
 	switch mode {
-	case PricingModeBuyback:
-		return nil
 	case PricingModeCostMultiplier:
 		if bps < MinCostMultiplierBps || bps > MaxCostMultiplierBps {
-			return fmt.Errorf("%w: cost_multiplier_bps must be between %d and %d", ErrInvalidOffer, MinCostMultiplierBps, MaxCostMultiplierBps)
+			return fmt.Errorf("%w: %w: cost_multiplier_bps must be between %d and %d", ErrInvalidOffer, ErrInvalidPricing, MinCostMultiplierBps, MaxCostMultiplierBps)
 		}
 		return nil
+	case PricingModeBuyback:
+		return fmt.Errorf("%w: %w: buyback pricing_mode is retired; use discount pricing (%d-%d%%)", ErrInvalidOffer, ErrInvalidPricing, MinDiscountPercent, MaxDiscountPercent)
 	default:
-		return fmt.Errorf("%w: invalid pricing_mode", ErrInvalidOffer)
+		return fmt.Errorf("%w: %w: invalid pricing_mode", ErrInvalidOffer, ErrInvalidPricing)
 	}
+}
+
+// pauseOutOfRangeOffers atomically pauses any active offer whose stored
+// pricing falls outside the active 30-95% discount range (cost_multiplier,
+// 500..7000 bps) and records a health-log event for each paused offer.
+func (s *Store) pauseOutOfRangeOffers(ctx context.Context) error {
+	now := time.Now().UTC()
+	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		rows, err := conn.QueryContext(ctx, `
+SELECT id, seller_account_id
+FROM seller_offers
+WHERE status = ?
+  AND (pricing_mode != ? OR cost_multiplier_bps < ? OR cost_multiplier_bps > ?)`,
+			OfferStatusActive, PricingModeCostMultiplier, MinCostMultiplierBps, MaxCostMultiplierBps,
+		)
+		if err != nil {
+			return err
+		}
+		type target struct{ id, seller string }
+		var paused []target
+		for rows.Next() {
+			var t target
+			if err := rows.Scan(&t.id, &t.seller); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			paused = append(paused, t)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		_ = rows.Close()
+		if len(paused) == 0 {
+			return nil
+		}
+		if _, err := conn.ExecContext(ctx, `
+UPDATE seller_offers
+SET status = ?, updated_at = ?
+WHERE status = ?
+  AND (pricing_mode != ? OR cost_multiplier_bps < ? OR cost_multiplier_bps > ?)`,
+			OfferStatusInactive, formatFixedTime(now),
+			OfferStatusActive, PricingModeCostMultiplier, MinCostMultiplierBps, MaxCostMultiplierBps,
+		); err != nil {
+			return err
+		}
+		for _, t := range paused {
+			if err := insertHealthEvent(ctx, conn, HealthLogEvent{
+				OfferID: t.id, SellerAccount: t.seller, EventType: HealthEventBackoff,
+				Reason: "offer_paused_pricing_out_of_range_reprice_30_95", CreatedAt: now,
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 // CreateOffer inserts a new offer. A credential (key fingerprint) may be
@@ -542,13 +619,10 @@ func (s *Store) CreateOffer(ctx context.Context, o Offer) (Offer, error) {
 		return Offer{}, fmt.Errorf("%w: status must be active or inactive", ErrInvalidOffer)
 	}
 	if o.PricingMode == "" {
-		o.PricingMode = PricingModeBuyback
+		return Offer{}, fmt.Errorf("%w: pricing_mode is required", ErrInvalidOffer)
 	}
 	if err := validPricing(o.PricingMode, o.CostMultiplierBps); err != nil {
 		return Offer{}, err
-	}
-	if o.PricingMode == PricingModeBuyback {
-		o.CostMultiplierBps = DefaultBuybackBps
 	}
 	if !validCapDailyCredits(o.CapDailyCredits) {
 		return Offer{}, fmt.Errorf("%w: cap_daily_credits must be between 0 and %d", ErrInvalidOffer, MaxCapDailyCredits)
@@ -633,11 +707,12 @@ func (s *Store) ListOffersByAccount(ctx context.Context, sellerAccountID string)
 	return scanOffers(rows)
 }
 
-// ListActiveOffers returns every active offer whose key is not deny-listed,
-// for order-book reloads. The deny check also covers an offer an older image
-// (no R008) set back to active.
+// ListActiveOffers returns every active, in-range offer whose key is not
+// deny-listed, for order-book reloads. The pricing and deny checks also cover
+// offers an older image left active.
 func (s *Store) ListActiveOffers(ctx context.Context) ([]Offer, error) {
-	rows, err := s.db.QueryContext(ctx, offerSelectCols+` WHERE status = ? AND NOT EXISTS (SELECT 1 FROM seller_credential_denylist d WHERE d.key_fingerprint = seller_offers.key_fingerprint AND d.removed_at = '') ORDER BY created_at ASC, id`, OfferStatusActive)
+	rows, err := s.db.QueryContext(ctx, offerSelectCols+` WHERE status = ? AND pricing_mode = ? AND cost_multiplier_bps >= ? AND cost_multiplier_bps <= ? AND NOT EXISTS (SELECT 1 FROM seller_credential_denylist d WHERE d.key_fingerprint = seller_offers.key_fingerprint AND d.removed_at = '') ORDER BY created_at ASC, id`,
+		OfferStatusActive, PricingModeCostMultiplier, MinCostMultiplierBps, MaxCostMultiplierBps)
 	if err != nil {
 		return nil, err
 	}
@@ -690,24 +765,18 @@ func applyOfferPatch(o *Offer, patch OfferPatch) error {
 	if patch.PricingMode != nil {
 		mode = strings.TrimSpace(*patch.PricingMode)
 	}
-	switch mode {
-	case PricingModeBuyback:
-		if patch.CostMultiplierBps != nil {
+	pricingTouched := patch.PricingMode != nil || patch.CostMultiplierBps != nil
+	if patch.PricingMode != nil && mode == PricingModeBuyback {
+		return fmt.Errorf("%w: buyback pricing_mode is retired; use discount pricing (%d-%d%%)", ErrInvalidOffer, MinDiscountPercent, MaxDiscountPercent)
+	}
+	if patch.CostMultiplierBps != nil {
+		if mode != PricingModeCostMultiplier {
 			return fmt.Errorf("%w: cost_multiplier_bps applies only to cost_multiplier pricing", ErrInvalidOffer)
 		}
-		o.CostMultiplierBps = DefaultBuybackBps
-	case PricingModeCostMultiplier:
-		switch {
-		case patch.CostMultiplierBps != nil:
-			o.CostMultiplierBps = *patch.CostMultiplierBps
-		case o.PricingMode != PricingModeCostMultiplier:
-			return fmt.Errorf("%w: cost_multiplier_bps is required when switching to cost_multiplier pricing", ErrInvalidOffer)
-		}
+		o.CostMultiplierBps = *patch.CostMultiplierBps
+	} else if patch.PricingMode != nil && o.PricingMode != PricingModeCostMultiplier {
+		return fmt.Errorf("%w: cost_multiplier_bps is required when switching to cost_multiplier pricing", ErrInvalidOffer)
 	}
-	if err := validPricing(mode, o.CostMultiplierBps); err != nil {
-		return err
-	}
-	o.PricingMode = mode
 	if patch.CapDailyCredits != nil {
 		if !validCapDailyCredits(*patch.CapDailyCredits) {
 			return fmt.Errorf("%w: cap_daily_credits must be between 0 and %d", ErrInvalidOffer, MaxCapDailyCredits)
@@ -733,6 +802,15 @@ func applyOfferPatch(o *Offer, patch OfferPatch) error {
 		}
 		o.Status = st
 	}
+	// Any pricing change or any active offer (including reactivating a paused
+	// legacy offer) must satisfy the active 30-95% discount range. Pausing an
+	// out-of-range legacy offer without changing its price remains allowed.
+	if pricingTouched || o.Status == OfferStatusActive {
+		if err := validPricing(mode, o.CostMultiplierBps); err != nil {
+			return err
+		}
+	}
+	o.PricingMode = mode
 	return nil
 }
 
@@ -988,13 +1066,20 @@ func (s *Store) RestoreOfferTx(ctx context.Context, sellerAccountID, offerID str
 			return fmt.Errorf("%w: only a retired offer can be restored", ErrInvalidOffer)
 		}
 		resetOfferFailure(&o, now)
-		o.Status = OfferStatusActive
+		restoreReason := "check_again_probe_succeeded"
+		if o.PricingEligible() {
+			o.Status = OfferStatusActive
+		} else {
+			// Legacy out-of-range offers stay paused until repriced into 30-95%.
+			o.Status = OfferStatusInactive
+			restoreReason = "check_again_probe_succeeded_reprice_required"
+		}
 		if err := writeOfferHealth(ctx, conn, o); err != nil {
 			return err
 		}
 		if err := insertHealthEvent(ctx, conn, HealthLogEvent{
 			OfferID: o.ID, SellerAccount: o.SellerAccountID, EventType: HealthEventRestored,
-			StatusCode: 200, Reason: "check_again_probe_succeeded", CreatedAt: now,
+			StatusCode: 200, Reason: restoreReason, CreatedAt: now,
 		}); err != nil {
 			return err
 		}

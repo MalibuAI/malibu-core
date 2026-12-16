@@ -173,7 +173,7 @@ func newSellerTestEnv(t *testing.T) *sellerTestEnv {
 	o := sellermarket.Offer{
 		ID: "off_1", SellerAccountID: "seller_wallet_test", ProviderID: "openai", BaseURL: "https://api.openai.com/v1",
 		RouteKind: sellermarket.RouteKindOpenAI, Model: sellerTestModel, UpstreamModel: "seller-upstream-model",
-		KeyFingerprint: "fp1", KeyLast4: "cdef", PricingMode: sellermarket.PricingModeCostMultiplier, CostMultiplierBps: 8000,
+		KeyFingerprint: "fp1", KeyLast4: "cdef", PricingMode: sellermarket.PricingModeCostMultiplier, CostMultiplierBps: 7000,
 		TermsVersion: sellermarket.SellerTermsVersion, AckProviderTermsAt: time.Unix(1_700_000_000, 0), AckPersistsStateAt: time.Unix(1_700_000_000, 0),
 	}
 	if o.EncryptedKey, err = vault.Encrypt(sellerTestKey, sellermarket.OfferAAD(o.SellerAccountID, o.ID, o.ProviderID, o.BaseURL)); err != nil {
@@ -223,9 +223,9 @@ func TestSellerOfferServesEligibleRequestAndAttributesClose(t *testing.T) {
 			t.Fatalf("hits malibu=%d seller=%d", e.malibuHits.Load(), e.sellerHits.Load())
 		}
 		c := e.lastClose(t)
-		// gross 100*1+50*2 = 200; 80% quote.
+		// gross 100*1+50*2 = 200; 70% quote (30% discount).
 		if c.SettleReason != "completed" || c.SupplierOfferID != "off_1" || c.SellerAccountID != "seller_wallet_test" ||
-			c.SellerPayoutAddress != sellerTestPayout || c.SellerEarnedCredits != 160 {
+			c.SellerPayoutAddress != sellerTestPayout || c.SellerEarnedCredits != 140 {
 			t.Fatalf("stream=%v close attribution: %+v", stream, c)
 		}
 		e.mu.Lock()

@@ -600,7 +600,7 @@ func effectiveConcurrencyCap(o Offer, now time.Time) int {
 
 // eligibleLocked reports whether o may take a request at now. b.mu must be held.
 func (b *OrderBook) eligibleLocked(o Offer, now time.Time) bool {
-	if o.Status != OfferStatusActive || o.RouteKind != RouteKindOpenAI {
+	if o.Status != OfferStatusActive || o.RouteKind != RouteKindOpenAI || !o.PricingEligible() {
 		return false
 	}
 	if b.policy.Source != nil {

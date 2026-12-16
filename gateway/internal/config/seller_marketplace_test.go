@@ -22,9 +22,10 @@ func TestSellerMarketplaceConfigValidate(t *testing.T) {
 		{"bad egress ip", SellerMarketplaceConfig{Enabled: true, DBPath: "s.db", LocalEgressIP: "nope"}, "local_egress_ip"},
 		{"negative reload", SellerMarketplaceConfig{Enabled: true, DBPath: "s.db", AllowSharedEgress: true, ReloadIntervalSeconds: -1}, "reload_interval_seconds"},
 		{"discount cap unset", SellerMarketplaceConfig{Enabled: true, DBPath: "s.db", AllowSharedEgress: true}, ""},
-		{"discount cap 80", SellerMarketplaceConfig{Enabled: true, DBPath: "s.db", AllowSharedEgress: true, MaxDiscountPercent: 80}, ""},
-		{"discount cap 81", SellerMarketplaceConfig{Enabled: true, DBPath: "s.db", AllowSharedEgress: true, MaxDiscountPercent: 81}, "max_discount_percent"},
-		{"discount cap 4", SellerMarketplaceConfig{Enabled: true, DBPath: "s.db", AllowSharedEgress: true, MaxDiscountPercent: 4}, "max_discount_percent"},
+		{"discount cap 30", SellerMarketplaceConfig{Enabled: true, DBPath: "s.db", AllowSharedEgress: true, MaxDiscountPercent: 30}, ""},
+		{"discount cap 95", SellerMarketplaceConfig{Enabled: true, DBPath: "s.db", AllowSharedEgress: true, MaxDiscountPercent: 95}, ""},
+		{"discount cap 96", SellerMarketplaceConfig{Enabled: true, DBPath: "s.db", AllowSharedEgress: true, MaxDiscountPercent: 96}, "max_discount_percent"},
+		{"discount cap 29", SellerMarketplaceConfig{Enabled: true, DBPath: "s.db", AllowSharedEgress: true, MaxDiscountPercent: 29}, "max_discount_percent"},
 	}
 	for _, tc := range cases {
 		err := tc.cfg.validate()

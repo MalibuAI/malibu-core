@@ -36,6 +36,7 @@ func testOffer(id, account, fp string) Offer {
 		ID: id, SellerAccountID: account, ProviderID: "openai", BaseURL: "https://api.openai.com/v1",
 		RouteKind: RouteKindOpenAI, Model: "gpt-5.1", UpstreamModel: "gpt-5.1",
 		EncryptedKey: "ct", KeyFingerprint: fp, KeyLast4: "abcd",
+		PricingMode: PricingModeCostMultiplier, CostMultiplierBps: 5_000,
 		TermsVersion: SellerTermsVersion, AckProviderTermsAt: testAckAt, AckPersistsStateAt: testAckAt,
 	}
 }
@@ -49,7 +50,7 @@ func TestStoreOfferCRUDAndGlobalCredentialUniqueness(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateOffer: %v", err)
 	}
-	if !o.Healthy || o.Status != OfferStatusActive || o.PricingMode != PricingModeBuyback || o.CostMultiplierBps != DefaultBuybackBps {
+	if !o.Healthy || o.Status != OfferStatusActive || o.PricingMode != PricingModeCostMultiplier || o.CostMultiplierBps != 5_000 {
 		t.Fatalf("unexpected defaults: %+v", o)
 	}
 	// Same credential listed by a different seller is still a duplicate.
@@ -74,11 +75,15 @@ func TestStoreOfferCRUDAndGlobalCredentialUniqueness(t *testing.T) {
 	}
 
 	bad := testOffer("off_4", "acct_a", "fp4")
-	bad.PricingMode, bad.CostMultiplierBps = PricingModeCostMultiplier, 9_900
+	bad.PricingMode, bad.CostMultiplierBps = PricingModeCostMultiplier, 7_001
 	if _, err := s.CreateOffer(ctx, bad); !errors.Is(err, ErrInvalidOffer) {
 		t.Fatalf("want ErrInvalidOffer for multiplier, got %v", err)
 	}
-	bad.PricingMode, bad.CapDailyCredits = PricingModeBuyback, -1
+	bad.PricingMode, bad.CostMultiplierBps = PricingModeBuyback, DefaultBuybackBps
+	if _, err := s.CreateOffer(ctx, bad); !errors.Is(err, ErrInvalidOffer) {
+		t.Fatalf("want ErrInvalidOffer for retired buyback, got %v", err)
+	}
+	bad.PricingMode, bad.CostMultiplierBps, bad.CapDailyCredits = PricingModeCostMultiplier, 5_000, -1
 	if _, err := s.CreateOffer(ctx, bad); !errors.Is(err, ErrInvalidOffer) {
 		t.Fatalf("want ErrInvalidOffer for cap, got %v", err)
 	}
@@ -98,10 +103,6 @@ func TestStoreUpdateOfferPatchRules(t *testing.T) {
 		t.Fatal(err)
 	}
 	mode := PricingModeCostMultiplier
-	// Switching to cost_multiplier requires an explicit multiplier.
-	if _, err := s.UpdateOffer(ctx, "acct_a", "off_1", OfferPatch{PricingMode: &mode}); !errors.Is(err, ErrInvalidOffer) {
-		t.Fatalf("switch without multiplier: %v", err)
-	}
 	m := 6_000
 	capCredits := int64(25 * CreditsPerUSD)
 	o, err := s.UpdateOffer(ctx, "acct_a", "off_1", OfferPatch{PricingMode: &mode, CostMultiplierBps: &m, CapDailyCredits: &capCredits})
@@ -110,11 +111,10 @@ func TestStoreUpdateOfferPatchRules(t *testing.T) {
 	}
 	bb := PricingModeBuyback
 	if _, err := s.UpdateOffer(ctx, "acct_a", "off_1", OfferPatch{PricingMode: &bb, CostMultiplierBps: &m}); !errors.Is(err, ErrInvalidOffer) {
-		t.Fatalf("multiplier on buyback must be rejected: %v", err)
+		t.Fatalf("retired buyback with multiplier must be rejected: %v", err)
 	}
-	o, _ = s.UpdateOffer(ctx, "acct_a", "off_1", OfferPatch{PricingMode: &bb})
-	if o.CostMultiplierBps != DefaultBuybackBps || o.SellerEarnedCredits(10_000) != 9_500 {
-		t.Fatalf("buyback must pin multiplier, got %v", o.CostMultiplierBps)
+	if _, err := s.UpdateOffer(ctx, "acct_a", "off_1", OfferPatch{PricingMode: &bb}); !errors.Is(err, ErrInvalidOffer) {
+		t.Fatalf("retired buyback patch must be rejected: %v", err)
 	}
 	if _, err := s.UpdateOffer(ctx, "acct_b", "off_1", OfferPatch{CapDailyCredits: &capCredits}); !errors.Is(err, ErrOfferNotFound) {
 		t.Fatalf("cross-account patch must be not found, got %v", err)

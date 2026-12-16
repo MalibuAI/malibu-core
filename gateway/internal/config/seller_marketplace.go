@@ -152,8 +152,8 @@ func (c SellerMarketplaceConfig) validate() error {
 	if c.ReloadIntervalSeconds < 0 {
 		return fmt.Errorf("seller_marketplace.reload_interval_seconds must be >= 0")
 	}
-	if d := c.MaxDiscountPercent; d != 0 && (d < 5 || d > 80) {
-		return fmt.Errorf("seller_marketplace.max_discount_percent must be 0 (50) or in [5, 80]")
+	if d := c.MaxDiscountPercent; d != 0 && (d < 30 || d > 95) {
+		return fmt.Errorf("seller_marketplace.max_discount_percent must be 0 (50) or in [30, 95]")
 	}
 	return nil
 }

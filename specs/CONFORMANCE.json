@@ -17699,7 +17699,8 @@
         "coordinator/internal/billing/seller_credit_convert.go:ConvertSellerCredits",
         "coordinator/internal/routedbilling/seller_ledger_http.go:serveSellerLedger",
         "gateway/internal/sellermarket/ledger_client.go:ConvertCredits",
-        "gateway/internal/router/seller_api_ledger.go:handleSellerConvertCredits"
+        "gateway/internal/router/seller_api_ledger.go:handleSellerConvertCredits",
+        "gateway/internal/router/seller_api.go:hasVerifiedConsoleSellerIdentity"
       ],
       "tests": [
         "gateway/internal/router/seller_api_test.go:TestSellerAPIConsoleOfferLifecycle",
@@ -17723,7 +17724,8 @@
         "coordinator/internal/billing/seller_credit_convert_test.go:TestConvertSellerCreditsPreventsWithdrawDoubleSpendAndSelfDealingLoop",
         "coordinator/internal/billing/seller_credit_convert_test.go:TestPromoCreditEventsCheckConstraintMigrationPreservesRows",
         "coordinator/internal/routedbilling/seller_credit_convert_http_test.go:TestSellerLedgerHTTPConvertCredits",
-        "gateway/internal/router/seller_credit_convert_test.go:TestSellerAPIConvertCreditsProxyGuardsAndRateLimit"
+        "gateway/internal/router/seller_credit_convert_test.go:TestSellerAPIConvertCreditsProxyGuardsAndRateLimit",
+        "gateway/internal/router/seller_google_oauth_test.go:TestSellerGoogleOAuthAuthBindAndUnverifiedRejection"
       ],
       "journeys": [],
       "evidence": [],

@@ -74,16 +74,16 @@ func (s *Server) optionalSellerBindFragment(r *http.Request, returnTo, accountID
 // failure is retryable.
 func writeBindTicketError(w http.ResponseWriter, err error) {
 	if !errors.Is(err, sellermarket.ErrBindTicketInvalid) {
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "seller_auth_unavailable", "Could not verify your GitHub sign-in; try again")
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "seller_auth_unavailable", "Could not verify your console sign-in; try again")
 		return
 	}
 	writeError(w, http.StatusUnauthorized, "authentication_error", "seller_fresh_signin_required",
-		"Sign in with GitHub again to bind a payout wallet")
+		"Sign in with GitHub or Google again to bind a payout wallet")
 }
 
 // sellerWalletBound records a new payout wallet binding and, for an account
-// with a deliverable GitHub email, sends a notice in the background. It never
-// fails the bind.
+// with a deliverable GitHub or Google email, sends a notice in the background.
+// It never fails the bind.
 func (s *Server) sellerWalletBound(r *http.Request, accountID, wallet, via string) {
 	_ = s.store.InsertAuditEvent(r.Context(), storage.AuditEvent{
 		EventID: mustID("audit"), RequestID: requestID(r), Actor: "seller", Type: "seller_payout_wallet_bound",
@@ -99,12 +99,19 @@ func (s *Server) sellerWalletBound(r *http.Request, accountID, wallet, via strin
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), sellerBindNoticeTimeout)
 		defer cancel()
-		identity, err := idStore.LookupAccountIdentityByProvider(ctx, accountID, "github")
-		if err != nil || !auth.DeliverableEmail(identity.Email) {
+		var email string
+		for _, provider := range []string{"github", "google"} {
+			identity, err := idStore.LookupAccountIdentityByProvider(ctx, accountID, provider)
+			if err == nil && auth.DeliverableEmail(identity.Email) {
+				email = identity.Email
+				break
+			}
+		}
+		if email == "" {
 			return
 		}
 		sender := notifications.ResendClient{APIURL: cfg.APIURL, APIKey: cfg.APIKey, From: cfg.From, ReplyTo: cfg.ReplyTo, DryRun: cfg.DryRun}
-		if _, err := sender.Send(ctx, sellerWalletBoundMessage(identity.Email, wallet, at)); err != nil {
+		if _, err := sender.Send(ctx, sellerWalletBoundMessage(email, wallet, at)); err != nil {
 			slog.Warn("seller wallet bound notice failed", "error", err)
 		}
 	}()

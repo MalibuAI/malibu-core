@@ -55,7 +55,7 @@ func (s *Server) googleOAuthFlow() oauthFlowConfig {
 		cookieName:   "mp_google_oauth_session",
 		cookiePath:   "/auth/google",
 		callbackPath: "/auth/google/callback",
-		allowSeller:  false,
+		allowSeller:  true,
 		auditActor:   "google_oauth",
 		providerImpl: s.googleOAuth,
 		authURLFn: func(redirectURI, state string) string {
@@ -231,9 +231,17 @@ func (s *Server) handleOAuthCallback(flow oauthFlowConfig, w http.ResponseWriter
 	}
 	// The seller bind ticket rides in the URL fragment, which browsers never
 	// send to a server, so it stays out of access logs.
+	// Google accounts require a verified deliverable email (email_verified: true)
+	// before gaining seller scope or a seller_bind ticket (SPEC-056 v0.4.19).
+	googleUnverified := flow.provider == "google" && !auth.DeliverableEmail(identity.Email)
 	var extra, fragment url.Values
 	if flow.allowSeller && action == oauthActionSellerBind {
-		ticket, code := s.issueSellerBindTicket(r, account.AccountID)
+		var ticket, code string
+		if googleUnverified {
+			code = "seller_console_auth_required"
+		} else {
+			ticket, code = s.issueSellerBindTicket(r, account.AccountID)
+		}
 		switch {
 		case code != "" && !issueKey:
 			s.redirectOAuthReturn(w, r, returnTo, code)
@@ -254,7 +262,7 @@ func (s *Server) handleOAuthCallback(flow oauthFlowConfig, w http.ResponseWriter
 		s.redirectOAuthReturn(w, r, returnTo, "no_key")
 		return
 	}
-	if flow.allowSeller && action != oauthActionSellerBind {
+	if flow.allowSeller && action != oauthActionSellerBind && !googleUnverified {
 		fragment = s.optionalSellerBindFragment(r, returnTo, account.AccountID)
 	}
 	// The key is created when the console exchanges the handoff, so a failure

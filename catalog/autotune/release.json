@@ -1,40 +1,40 @@
 {
   "feeds": {
     "autotune-artifacts.json": {
-      "bytes": 42514,
-      "sha256": "2dbb62b984be2a12acd3b43741dad7586cb6fec320d51e5f9d412fe34069d5b7",
+      "bytes": 42506,
+      "sha256": "029b399ef1d15232530b366b638e2fc3349e6ad2a94e24411f64ac1832b51694",
       "signer_key_id": "streamvc-autotune-static-v4",
-      "version": "published-2026-12-16-flash-cached-reprice-v319"
+      "version": "published-2026-12-16-grok-4-7-reprice-v320"
     },
     "autotune-candidates.json": {
-      "bytes": 43384,
-      "sha256": "13eddb5ac55336ea43fb2ac062e4e77c4d970351b92d7f9b092f6c23551e48e3",
+      "bytes": 43380,
+      "sha256": "3f3b2ef17a2e2aad943c486279adc91269eee24af2235394eba34b5f71517f01",
       "signer_key_id": "streamvc-autotune-static-v4",
-      "version": "published-2026-12-16-flash-cached-reprice-v319"
+      "version": "published-2026-12-16-grok-4-7-reprice-v320"
     },
     "continuous-batching-policy.json": {
-      "bytes": 9569,
-      "sha256": "51111fca83d6b57d45af5d84fce2525dcdd8ff4f6b57da32d45876eaa0e3586f",
+      "bytes": 9565,
+      "sha256": "2866b66b1e6208a3968c19a6eec287527d691b0fd9debc0423f3a5240f59ab2a",
       "signer_key_id": "streamvc-autotune-static-v4",
-      "version": "published-2026-12-16-flash-cached-reprice-v319"
+      "version": "published-2026-12-16-grok-4-7-reprice-v320"
     },
     "demand-rank.json": {
-      "bytes": 4414,
-      "sha256": "68252aad530bfded34787ee984131d6c928ad25f3e81837f22f97c0b506284ad",
+      "bytes": 4410,
+      "sha256": "e156636cf247027d70cd3ff5c9832d74bf7143d1c120cb659663a72d23d191a2",
       "signer_key_id": "streamvc-autotune-static-v4",
-      "version": "published-2026-12-16-flash-cached-reprice-v319"
+      "version": "published-2026-12-16-grok-4-7-reprice-v320"
     },
     "native-mtp-admission.json": {
-      "bytes": 94749,
-      "sha256": "5c4aba581e27ed0e2bec1269873d05d6d94213d7c21b8661faf5cc945e718282",
+      "bytes": 94745,
+      "sha256": "1e549ce76d110ca20f9b5f2035c4cefd8712f612945dc5549e14064b1c02ec8f",
       "signer_key_id": "streamvc-autotune-static-v4",
-      "version": "published-2026-12-16-flash-cached-reprice-v319"
+      "version": "published-2026-12-16-grok-4-7-reprice-v320"
     },
     "rate-card.json": {
       "bytes": 12936,
-      "sha256": "1c79f6ae8d93275f98d6501457fa4fb6244930be9b97af38210fd7e972b24ada",
+      "sha256": "db36480d98cd605317d29586c246f378cd45f725ece39bc3027474cb964b24bc",
       "signer_key_id": "streamvc-autotune-static-v4",
-      "version": "baceb71557e66bc09ee6a9355adb229ce37df8be5ced1b3ed103474198627394"
+      "version": "b06b89b8457d5b866ffc957f356046cd0ad12005e93f572a2b28b72a72d7f44b"
     },
     "tier2-catalog.json": {
       "bytes": 15367,
@@ -43,8 +43,8 @@
       "version": "macprovider-tier2-model-catalog-2026-12-04-venice-uncensored-24b-v1"
     }
   },
-  "generated_at": "2026-12-16T02:06:22Z",
+  "generated_at": "2026-12-16T04:37:04Z",
   "policy_version": "autotune-policy-v1",
-  "release_id": "published-2026-12-16-flash-cached-reprice-v319",
+  "release_id": "published-2026-12-16-grok-4-7-reprice-v320",
   "schema_version": "macprovider.autotune-release.v1"
 }

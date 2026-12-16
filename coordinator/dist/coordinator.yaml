@@ -627,10 +627,10 @@ rewards:
       prompt_credits_per_mtok: 2490000       # $2.49/M
       prompt_cache_hit_credits_per_mtok: 130000 # $0.13/M prefix-cache hit
       completion_credits_per_mtok: 12450000  # $12.45/M
-    x-ai/grok-4.7:                         # v319 routed catalog parity 2026-12-16
-      prompt_credits_per_mtok: 1590000       # $1.59/M
-      prompt_cache_hit_credits_per_mtok: 380000 # $0.38/M prefix-cache hit
-      completion_credits_per_mtok: 4790000   # $4.79/M
+    x-ai/grok-4.7:                         # v320 routed catalog parity 2026-12-16
+      prompt_credits_per_mtok: 1790000       # $1.79/M
+      prompt_cache_hit_credits_per_mtok: 450000 # $0.45/M prefix-cache hit
+      completion_credits_per_mtok: 5390000   # $5.39/M
     xiaomi/mimo-v2.6-pro:                  # v316 routed catalog parity 2026-12-15
       prompt_credits_per_mtok: 490000        # $0.49/M
       prompt_cache_hit_credits_per_mtok: 80000 # $0.08/M prefix-cache hit

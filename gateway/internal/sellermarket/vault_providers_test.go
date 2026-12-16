@@ -97,8 +97,8 @@ func TestCuratedProvidersAndSSRFGuard(t *testing.T) {
 			t.Errorf("missing required curated provider %q", id)
 			continue
 		}
-		if p.Verified != p.LiveRoutingSupported {
-			t.Errorf("provider %q expected Verified=%v (matching LiveRoutingSupported), got %v", id, p.LiveRoutingSupported, p.Verified)
+		if p.Verified && !p.LiveRoutingSupported {
+			t.Errorf("provider %q has Verified=true without LiveRoutingSupported=true", id)
 		}
 		if len(p.SupportedModels) != 0 {
 			t.Errorf("provider %q must not duplicate hardcoded catalog models (ADR-002), got %d", id, len(p.SupportedModels))
@@ -118,6 +118,12 @@ func TestCuratedProvidersAndSSRFGuard(t *testing.T) {
 				t.Errorf("ValidateAllowlistedURL(%q, %q) failed: %v", id, p.BaseURL, err)
 			}
 		}
+	}
+	if byID["anthropic"].Verified {
+		t.Error("non-routable anthropic must have Verified=false")
+	}
+	if !byID["typesafe"].LiveRoutingSupported || byID["typesafe"].Verified {
+		t.Errorf("typesafe expected LiveRoutingSupported=true, Verified=false; got live=%v verified=%v", byID["typesafe"].LiveRoutingSupported, byID["typesafe"].Verified)
 	}
 
 	// AWS Bedrock Mantle region validation; legacy removed IDs gcp_vertex and

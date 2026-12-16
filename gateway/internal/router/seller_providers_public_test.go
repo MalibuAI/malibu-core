@@ -24,8 +24,15 @@ func TestSellerProvidersPublicListHidesDeadEnds(t *testing.T) {
 		if live, _ := p["live_routing_supported"].(bool); !live {
 			t.Errorf("%s listed without live routing", id)
 		}
-		if verified, ok := p["verified"].(bool); !ok || !verified {
-			t.Errorf("%s missing or false verified flag: %v", id, p["verified"])
+		verified, ok := p["verified"].(bool)
+		if !ok {
+			t.Errorf("%s missing boolean verified flag: %v", id, p["verified"])
+		}
+		if id == "typesafe" && verified {
+			t.Errorf("%s expected verified=false in public list", id)
+		}
+		if id == "openai" && !verified {
+			t.Errorf("%s expected verified=true in public list", id)
 		}
 		models, _ := p["supported_models"].([]map[string]string)
 		if len(models) == 0 {

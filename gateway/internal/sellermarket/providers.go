@@ -50,20 +50,20 @@ type CatalogModelHint struct {
 
 // ProviderSpec defines a curated, allowlisted seller upstream provider.
 type ProviderSpec struct {
-	ID                   string          `json:"id"`
-	Name                 string          `json:"name"`
-	Category             string          `json:"category"`
-	BaseURL              string          `json:"base_url"`
-	RouteKind            string          `json:"route_kind"`
-	LiveRoutingSupported bool            `json:"live_routing_supported"`
+	ID                   string `json:"id"`
+	Name                 string `json:"name"`
+	Category             string `json:"category"`
+	BaseURL              string `json:"base_url"`
+	RouteKind            string `json:"route_kind"`
+	LiveRoutingSupported bool   `json:"live_routing_supported"`
 	// Verified is true only for live-routable providers whose static HTTPS
 	// endpoint (TLS, non-redirecting OpenAI-compatible path) has been directly
 	// verified against the provider's official API surface (SPEC-056 R002).
-	Verified             bool            `json:"verified"`
-	KeyPrefixHint        string          `json:"key_prefix_hint,omitempty"`
-	RequiresRegion       bool            `json:"requires_region,omitempty"`
-	AllowedRegions       []string        `json:"allowed_regions,omitempty"`
-	SupportedModels      []ProviderModel `json:"supported_models"`
+	Verified        bool            `json:"verified"`
+	KeyPrefixHint   string          `json:"key_prefix_hint,omitempty"`
+	RequiresRegion  bool            `json:"requires_region,omitempty"`
+	AllowedRegions  []string        `json:"allowed_regions,omitempty"`
+	SupportedModels []ProviderModel `json:"supported_models"`
 
 	hostPattern *regexp.Regexp
 }
@@ -288,7 +288,7 @@ func CuratedProviders() []ProviderSpec {
 			BaseURL:              "https://api.typesafe.ai/v1",
 			RouteKind:            RouteKindOpenAI,
 			LiveRoutingSupported: true,
-			Verified:             true,
+			Verified:             false, // /v1/models returns 401 with bearer auth; /v1/chat/completions returned 404 during unauthenticated probe.
 		},
 		{
 			ID:                   "uncensored_ai",

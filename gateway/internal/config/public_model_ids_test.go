@@ -223,3 +223,28 @@ func TestIsPoolModelIDReservesPoolSegment(t *testing.T) {
 		}
 	}
 }
+
+func TestOverlayModelIDAndDemandHelpers(t *testing.T) {
+	if !HasCompiledPublicModelID("grok-4.7") || HasCompiledPublicModelID("nova-frontier-1") {
+		t.Fatal("HasCompiledPublicModelID mismatch")
+	}
+	pubToCanon := map[string]string{"nova-frontier-1": "vendor/nova-frontier-1-preview"}
+	canonToPub := map[string]string{"vendor/nova-frontier-1-preview": "nova-frontier-1"}
+	demandSet := map[string]struct{}{"vendor/nova-frontier-1-preview": {}}
+
+	if got := NormalizeModelKeyWithOverlay("malibu/nova-frontier-1", pubToCanon); got != "vendor/nova-frontier-1-preview" {
+		t.Fatalf("NormalizeModelKeyWithOverlay = %q, want vendor/nova-frontier-1-preview", got)
+	}
+	if got := PublicModelIDForWithOverlay("vendor/nova-frontier-1-preview", pubToCanon, canonToPub); got != "nova-frontier-1" {
+		t.Fatalf("PublicModelIDForWithOverlay(canon) = %q, want nova-frontier-1", got)
+	}
+	if got := PublicModelIDForWithOverlay("pool/acct/vendor/nova-frontier-1-preview", pubToCanon, canonToPub); got != "" {
+		t.Fatalf("PublicModelIDForWithOverlay(pool) = %q, want empty", got)
+	}
+	if got := PublicModelIDForWithOverlay("x-ai/grok-4.7", pubToCanon, canonToPub); got != "grok-4.7" {
+		t.Fatalf("PublicModelIDForWithOverlay(compiled) = %q, want grok-4.7", got)
+	}
+	if !KnownDemandModelIDWithOverlay("nova-frontier-1", demandSet, pubToCanon) {
+		t.Fatal("KnownDemandModelIDWithOverlay did not match overlay public id")
+	}
+}

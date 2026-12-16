@@ -399,6 +399,9 @@ func New(cfg config.Config, store Store, oauth auth.OAuthProvider, opts ...Optio
 	s.runtimePolicyBase = runtimePolicyFromConfig(cfg)
 	s.runtimePolicy.Store(s.runtimePolicyBase)
 	s.applyCoordinatorClientCert()
+	if s.routerBackend != nil {
+		s.routerBackend.policyFn = s.policy
+	}
 	s.createdAt = s.now().Unix()
 	s.pruneDemandTelemetryRetention(context.Background())
 	s.startDemandTelemetryRetentionPruner()

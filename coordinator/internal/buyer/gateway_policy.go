@@ -529,10 +529,10 @@ func validateGatewayPolicyDocumentFields(doc *gatewayPolicyDocument) error {
 	}
 	seenCanon := make(map[string]string, len(doc.PublicModelIDs))
 	for pub, canon := range doc.PublicModelIDs {
-		if !gatewayPolicyPublicIDPattern.MatchString(pub) || pub == "default" || strings.HasPrefix(pub, "pool/") || strings.HasPrefix(pub, "malibu/") {
+		if !gatewayPolicyPublicIDPattern.MatchString(pub) || pub == "default" || isPoolScopedPolicyKey(pub) || strings.HasPrefix(pub, "malibu/") {
 			return fmt.Errorf("public_model_ids: invalid public model id %q", pub)
 		}
-		if !gatewayPolicyCanonicalKeyPattern.MatchString(canon) || canon == "default" || strings.HasPrefix(canon, "pool/") || strings.Contains(canon, "/pool/") {
+		if !gatewayPolicyCanonicalKeyPattern.MatchString(canon) || canon == "default" || isPoolScopedPolicyKey(canon) {
 			return fmt.Errorf("public_model_ids[%q]: invalid canonical key %q", pub, canon)
 		}
 		if billing.PublicModelIDFor(pub) != "" || billing.NormalizeModelKey(pub) != pub || billing.PublicModelIDFor(canon) != "" {
@@ -548,7 +548,7 @@ func validateGatewayPolicyDocumentFields(doc *gatewayPolicyDocument) error {
 	}
 	seenDemand := make(map[string]struct{}, len(doc.DemandModelIDs))
 	for idx, id := range doc.DemandModelIDs {
-		if !gatewayPolicyCanonicalKeyPattern.MatchString(id) || id == "default" || strings.HasPrefix(id, "pool/") || strings.Contains(id, "/pool/") {
+		if !gatewayPolicyCanonicalKeyPattern.MatchString(id) || id == "default" || isPoolScopedPolicyKey(id) {
 			return fmt.Errorf("demand_model_ids[%d]: invalid model id %q", idx, id)
 		}
 		if _, dup := seenDemand[id]; dup {
@@ -557,6 +557,11 @@ func validateGatewayPolicyDocumentFields(doc *gatewayPolicyDocument) error {
 		seenDemand[id] = struct{}{}
 	}
 	return nil
+}
+
+func isPoolScopedPolicyKey(model string) bool {
+	lower := strings.ToLower(strings.TrimSpace(model))
+	return lower == "pool" || strings.HasPrefix(lower, "pool/") || strings.Contains(lower, "/pool/") || strings.HasSuffix(lower, "/pool")
 }
 
 // WithGatewayPolicy initializes the server with a pre-verified signed gateway

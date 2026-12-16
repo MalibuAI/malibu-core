@@ -80,10 +80,27 @@ func TestRuntimePolicyDynamicModelIDsAndFallback(t *testing.T) {
 		t.Fatalf("publishPublicModelIDsWithPolicy did not rewrite id: %s", string(encoded))
 	}
 
-	// Reject override of compiled baseline native keys.
-	overrideRaw := []byte(`{"schema_version":"macprovider.gateway-policy.v1","version":3,"generated_at":"2026-12-15T00:00:00Z","public_model_ids":{"grok-4.7":"x-ai/other"}}`)
-	overrideEnv, overrideKeyring := testSignGatewayPolicy(t, overrideRaw)
-	if _, err := VerifyAndResolveRuntimePolicy(overrideEnv, overrideKeyring, base, nil, now); err == nil {
-		t.Fatal("expected override of compiled grok-4.7 to fail closed")
+	// routerBackendManager.matchModel resolves overlay public IDs via policyFn.
+	mgr := newRouterBackendManager(config.RouterBackendConfig{
+		Enabled: true,
+		Models: []config.RouterBackendModelConfig{
+			{ID: "vendor/nova-frontier-1-preview", UpstreamID: "nova-frontier-1-preview", BaseURL: "https://example.invalid"},
+		},
+	}, "", time.Second)
+	mgr.policyFn = func() *RuntimePolicy { return pol }
+	if matched, ok := mgr.matchModel("nova-frontier-1"); !ok || matched.ID != "vendor/nova-frontier-1-preview" {
+		t.Fatalf("routerBackendManager.matchModel(nova-frontier-1) = (%+v, %v), want vendor/nova-frontier-1-preview", matched, ok)
+	}
+
+	// Reject override of compiled baseline native keys and trailing /pool segment.
+	for _, badRaw := range []string{
+		`{"schema_version":"macprovider.gateway-policy.v1","version":3,"generated_at":"2026-12-15T00:00:00Z","public_model_ids":{"grok-4.7":"x-ai/other"}}`,
+		`{"schema_version":"macprovider.gateway-policy.v1","version":3,"generated_at":"2026-12-15T00:00:00Z","public_model_ids":{"nova":"vendor/pool"}}`,
+		`{"schema_version":"macprovider.gateway-policy.v1","version":3,"generated_at":"2026-12-15T00:00:00Z","demand_model_ids":["vendor/pool"]}`,
+	} {
+		badEnv, badKeyring := testSignGatewayPolicy(t, []byte(badRaw))
+		if _, err := VerifyAndResolveRuntimePolicy(badEnv, badKeyring, base, nil, now); err == nil {
+			t.Fatalf("expected failure for %s", badRaw)
+		}
 	}
 }

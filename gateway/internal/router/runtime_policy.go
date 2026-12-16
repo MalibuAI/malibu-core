@@ -968,10 +968,10 @@ func applyPolicyModels(doc *gatewayPolicyDocument, next *RuntimePolicy) error {
 		pubMap := make(map[string]string, len(doc.PublicModelIDs))
 		seenCanon := make(map[string]string, len(doc.PublicModelIDs))
 		for pub, canon := range doc.PublicModelIDs {
-			if !gatewayPolicyPublicIDPattern.MatchString(pub) || pub == "default" || strings.HasPrefix(pub, "pool/") || strings.HasPrefix(pub, "malibu/") {
+			if !gatewayPolicyPublicIDPattern.MatchString(pub) || pub == "default" || config.IsPoolModelID(pub) || strings.HasPrefix(pub, "malibu/") {
 				return fmt.Errorf("public_model_ids: invalid public model id %q", pub)
 			}
-			if !gatewayPolicyCanonicalKeyPattern.MatchString(canon) || canon == "default" || strings.HasPrefix(canon, "pool/") || strings.Contains(canon, "/pool/") {
+			if !gatewayPolicyCanonicalKeyPattern.MatchString(canon) || canon == "default" || config.IsPoolModelID(canon) {
 				return fmt.Errorf("public_model_ids[%q]: invalid canonical key %q", pub, canon)
 			}
 			if config.HasCompiledPublicModelID(pub) || config.NormalizeModelKey(pub) != pub || config.PublicModelIDFor(canon) != "" {
@@ -992,7 +992,7 @@ func applyPolicyModels(doc *gatewayPolicyDocument, next *RuntimePolicy) error {
 		seenDemand := make(map[string]struct{}, len(doc.DemandModelIDs))
 		demandList := make([]string, 0, len(doc.DemandModelIDs))
 		for idx, id := range doc.DemandModelIDs {
-			if !gatewayPolicyCanonicalKeyPattern.MatchString(id) || id == "default" || strings.HasPrefix(id, "pool/") || strings.Contains(id, "/pool/") {
+			if !gatewayPolicyCanonicalKeyPattern.MatchString(id) || id == "default" || config.IsPoolModelID(id) {
 				return fmt.Errorf("demand_model_ids[%d]: invalid model id %q", idx, id)
 			}
 			if _, dup := seenDemand[id]; dup {

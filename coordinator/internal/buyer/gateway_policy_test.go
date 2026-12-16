@@ -235,8 +235,10 @@ func TestLoadGatewayPolicyPublicAndDemandModelIDs(t *testing.T) {
 		"malibu prefix":               `{"schema_version":"macprovider.gateway-policy.v1","version":4,"generated_at":"2026-12-15T00:00:00Z","public_model_ids":{"malibu/nova":"vendor/nova"}}`,
 		"pool prefix pub":             `{"schema_version":"macprovider.gateway-policy.v1","version":4,"generated_at":"2026-12-15T00:00:00Z","public_model_ids":{"pool/nova":"vendor/nova"}}`,
 		"pool prefix canon":           `{"schema_version":"macprovider.gateway-policy.v1","version":4,"generated_at":"2026-12-15T00:00:00Z","public_model_ids":{"nova":"pool/secret/nova"}}`,
+		"pool trailing canon":         `{"schema_version":"macprovider.gateway-policy.v1","version":4,"generated_at":"2026-12-15T00:00:00Z","public_model_ids":{"nova":"vendor/pool"}}`,
 		"duplicate canon":             `{"schema_version":"macprovider.gateway-policy.v1","version":4,"generated_at":"2026-12-15T00:00:00Z","public_model_ids":{"nova-1":"vendor/nova","nova-2":"vendor/nova"}}`,
 		"demand pool":                 `{"schema_version":"macprovider.gateway-policy.v1","version":4,"generated_at":"2026-12-15T00:00:00Z","demand_model_ids":["pool/secret/nova"]}`,
+		"demand pool trailing":        `{"schema_version":"macprovider.gateway-policy.v1","version":4,"generated_at":"2026-12-15T00:00:00Z","demand_model_ids":["vendor/pool"]}`,
 		"demand dup":                  `{"schema_version":"macprovider.gateway-policy.v1","version":4,"generated_at":"2026-12-15T00:00:00Z","demand_model_ids":["vendor/nova","vendor/nova"]}`,
 	}
 	for name, raw := range badCases {

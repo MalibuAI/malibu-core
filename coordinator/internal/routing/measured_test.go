@@ -138,8 +138,8 @@ func TestMeasuredReorderOnlyAmongFreshPositions(t *testing.T) {
 					for j := i + 1; j < len(freshPositionsGot); j++ {
 						a, b := got[freshPositionsGot[i]], got[freshPositionsGot[j]]
 						sameBlock := objective == ObjectiveFast || objective == ObjectiveBalanced ||
-							(objective == ObjectiveAccurate && a.ModelParamsB == b.ModelParamsB) ||
-							(objective == ObjectiveDefault && a.SlotsFree == b.SlotsFree)
+							objective == ObjectiveDefault ||
+							(objective == ObjectiveAccurate && a.ModelParamsB == b.ModelParamsB)
 						if !sameBlock {
 							continue
 						}

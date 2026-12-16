@@ -273,3 +273,52 @@ func TestStateUpdateSlotRaiseWithCeilingDisabled(t *testing.T) {
 		t.Fatalf("state_update raise with ceiling 0 = (total %d, max %d), want (12, 12)", snap[0].SlotsTotal, snap[0].MaxConcurrency)
 	}
 }
+
+func TestPerRuntimeMaxConcurrencyCeilingAdmitsHighSlotGPUs(t *testing.T) {
+	t.Parallel()
+	for _, rt := range []string{"vllm_loopback", "sglang_loopback"} {
+		t.Run(rt, func(t *testing.T) {
+			t.Parallel()
+			reg := prometheus.NewRegistry()
+			registry := pool.NewRegistry(nil)
+			cfg := capacityTestConfig(32)
+			server := NewServer(cfg, registry, zerolog.Nop(),
+				WithCapacityOverClaimMetrics(statsmetrics.New(reg)))
+
+			hello := capacityTestHello(64)
+			hello.ProviderID = "provider-gpu"
+			hello.RuntimeSource = rt
+			entry, ok := server.prepareProviderAdmission(nil, providerAuth{validated: true, providerID: "provider-gpu"}, hello)
+			if !ok || entry == nil {
+				t.Fatalf("%s: prepareProviderAdmission rejected 64-slot hello", rt)
+			}
+			if entry.MaxConcurrency != 64 || entry.SlotsTotal != 64 || entry.SlotsFree != 64 {
+				t.Fatalf("%s: 64-slot hello = (max %d, total %d, free %d), want (64, 64, 64)", rt, entry.MaxConcurrency, entry.SlotsTotal, entry.SlotsFree)
+			}
+			if got := capacityOverClaimMetricValue(t, reg, capacityPhaseHello); got != 0 {
+				t.Fatalf("%s: 64-slot hello unexpectedly tripped over-claim = %v", rt, got)
+			}
+			entry.AssignedID = "assigned-gpu"
+			registry.Register(entry, nil)
+
+			// Heartbeat at 128 slots is admitted; 256 is clamped to 128.
+			server.handleHeartbeat(nil, "provider-gpu", "assigned-gpu", []byte(`{"type":"heartbeat","status":"ready","model_id":"model-a","model_params_b":7.0,"ram_gb":16,"max_context_tokens":32768,"max_concurrency":128,"slots_total":128,"slots_free":100,"throughput_tps_estimate":150,"requests_served_since_last":0,"avg_latency_ms_since_last":0.0,"throughput_tps_since_last":0.0}`))
+			if got, _ := registry.Resolve("provider-gpu", "assigned-gpu"); got.MaxConcurrency != 128 || got.SlotsTotal != 128 || got.SlotsFree != 100 {
+				t.Fatalf("%s: 128-slot heartbeat = (max %d, total %d, free %d), want (128, 128, 100)", rt, got.MaxConcurrency, got.SlotsTotal, got.SlotsFree)
+			}
+			server.handleHeartbeat(nil, "provider-gpu", "assigned-gpu", []byte(`{"type":"heartbeat","status":"ready","model_id":"model-a","model_params_b":7.0,"ram_gb":16,"max_context_tokens":32768,"max_concurrency":256,"slots_total":256,"slots_free":256,"throughput_tps_estimate":150,"requests_served_since_last":0,"avg_latency_ms_since_last":0.0,"throughput_tps_since_last":0.0}`))
+			if got, _ := registry.Resolve("provider-gpu", "assigned-gpu"); got.MaxConcurrency != 128 || got.SlotsTotal != 128 || got.SlotsFree != 128 {
+				t.Fatalf("%s: 256-slot heartbeat = (max %d, total %d, free %d), want (128, 128, 128)", rt, got.MaxConcurrency, got.SlotsTotal, got.SlotsFree)
+			}
+			if got := capacityOverClaimMetricValue(t, reg, capacityPhaseHeartbeat); got != 1 {
+				t.Fatalf("%s: 256-slot heartbeat tripwire = %v, want 1", rt, got)
+			}
+
+			// Negative claim still floors to 1 on high-ceiling runtimes.
+			server.handleHeartbeat(nil, "provider-gpu", "assigned-gpu", []byte(`{"type":"heartbeat","status":"ready","model_id":"model-a","model_params_b":7.0,"ram_gb":16,"max_context_tokens":32768,"max_concurrency":-5,"slots_total":10,"slots_free":10,"throughput_tps_estimate":150,"requests_served_since_last":0,"avg_latency_ms_since_last":0.0,"throughput_tps_since_last":0.0}`))
+			if got, _ := registry.Resolve("provider-gpu", "assigned-gpu"); got.MaxConcurrency != 1 {
+				t.Fatalf("%s: negative claim MaxConcurrency = %d, want 1", rt, got.MaxConcurrency)
+			}
+		})
+	}
+}

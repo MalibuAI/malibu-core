@@ -41,6 +41,46 @@ func TestValidateMaxConcurrencyCeiling(t *testing.T) {
 	}
 }
 
+func TestMaxConcurrencyCeilingByRuntimeDefaultsAndValidation(t *testing.T) {
+	def := config.Default().Pool
+	if got := def.EffectiveMaxConcurrencyCeiling(""); got != 32 {
+		t.Fatalf("default runtime ceiling = %d, want 32", got)
+	}
+	if got := def.EffectiveMaxConcurrencyCeiling("mlx_cache"); got != 32 {
+		t.Fatalf("mlx_cache ceiling = %d, want 32", got)
+	}
+	if got := def.EffectiveMaxConcurrencyCeiling("vllm_loopback"); got != 128 {
+		t.Fatalf("vllm_loopback ceiling = %d, want 128", got)
+	}
+	if got := def.EffectiveMaxConcurrencyCeiling("SGLANG_LOOPBACK"); got != 128 {
+		t.Fatalf("SGLANG_LOOPBACK ceiling = %d, want 128", got)
+	}
+
+	cfg := seamValidatableConfig()
+	cfg.Pool.MaxConcurrencyCeilingByRuntime = map[string]int{"vllm_loopback": -1}
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "max_concurrency_ceiling_by_runtime") {
+		t.Fatalf("Validate() negative runtime ceiling = %v, want error", err)
+	}
+
+	cfg = seamValidatableConfig()
+	cfg.Pool.MaxConcurrencyCeilingByRuntime = map[string]int{"  ": 64}
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "keys must be non-empty") {
+		t.Fatalf("Validate() blank runtime key = %v, want error", err)
+	}
+
+	cfg = seamValidatableConfig()
+	cfg.Pool.MaxConcurrencyCeilingByRuntime = map[string]int{"vllm_loopback": 64, "VLLM_LOOPBACK": 128}
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "duplicate runtime key") {
+		t.Fatalf("Validate() duplicate runtime key = %v, want error", err)
+	}
+
+	cfg = seamValidatableConfig()
+	cfg.Pool.MaxConcurrencyCeilingByRuntime = map[string]int{"vllm_loopback": 0, "sglang_loopback": 256}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("Validate() valid runtime ceilings = %v, want nil", err)
+	}
+}
+
 // Issue #765 dormancy: the quarantine must be off by default and must not be
 // configurable without the drift evaluator that produces its verdict.
 func TestQuarantineMissingBenchmarkDefaultsOffAndRequiresDriftEnabled(t *testing.T) {

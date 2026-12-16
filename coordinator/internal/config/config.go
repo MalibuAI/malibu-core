@@ -1057,7 +1057,15 @@ type PoolConfig struct {
 	// old or misconfigured build) — it is clamped and counted by the permanent
 	// over-claim tripwire. 0 disables the clamp entirely.
 	MaxConcurrencyCeiling int `yaml:"max_concurrency_ceiling"`
-	WakeGapThresholdS     int `yaml:"wake_gap_threshold_s"`
+	// MaxConcurrencyCeilingByRuntime overrides MaxConcurrencyCeiling for
+	// specific runtime sources / hardware classes (e.g., vllm_loopback and
+	// sglang_loopback GPUs that serve 64-128 concurrent slots). Keys are
+	// matched case-insensitively after trimming; values follow the same
+	// semantics as MaxConcurrencyCeiling (0 disables the clamp for that
+	// runtime, negative values fail validation). Unlisted runtimes fall back
+	// to MaxConcurrencyCeiling.
+	MaxConcurrencyCeilingByRuntime map[string]int `yaml:"max_concurrency_ceiling_by_runtime"`
+	WakeGapThresholdS              int            `yaml:"wake_gap_threshold_s"`
 	// WakeGapThresholdMs, when > 0, overrides WakeGapThresholdS for
 	// millisecond-precision test scenarios. Not for production use.
 	WakeGapThresholdMs      int  `yaml:"wake_gap_threshold_ms"`
@@ -1100,6 +1108,24 @@ type PoolConfig struct {
 	ModelClassChallenges     map[string][]CanaryChallengeConfig `yaml:"model_class_challenges"`
 	NativeMTPCanary          NativeMTPCanaryConfig              `yaml:"native_mtp_canary"`
 	LosslessnessProbe        LosslessnessProbeConfig            `yaml:"losslessness_probe"`
+}
+
+// EffectiveMaxConcurrencyCeiling returns the concurrency ceiling for a
+// provider runtime source, falling back to MaxConcurrencyCeiling when no
+// runtime-specific override is configured.
+func (p PoolConfig) EffectiveMaxConcurrencyCeiling(runtimeSource string) int {
+	key := strings.ToLower(strings.TrimSpace(runtimeSource))
+	if key != "" && len(p.MaxConcurrencyCeilingByRuntime) > 0 {
+		if v, ok := p.MaxConcurrencyCeilingByRuntime[key]; ok {
+			return v
+		}
+		for k, v := range p.MaxConcurrencyCeilingByRuntime {
+			if strings.ToLower(strings.TrimSpace(k)) == key {
+				return v
+			}
+		}
+	}
+	return p.MaxConcurrencyCeiling
 }
 
 // CanaryLatencyMode normalizes CanaryLatencyEnforcement (empty defaults to
@@ -2189,7 +2215,11 @@ func Default() Config {
 			HeartbeatIntervalS:      30,
 			DisconnectGracePeriodS:  30,
 			HeartbeatMissThresholdS: 90,
-			MaxConcurrencyCeiling:   32,
+			MaxConcurrencyCeiling: 32,
+			MaxConcurrencyCeilingByRuntime: map[string]int{
+				"vllm_loopback":   128,
+				"sglang_loopback": 128,
+			},
 			WakeGapThresholdS:       120,
 			WarmupFallbackS:         60,
 			WarmupGateEnabled:       true,
@@ -3558,6 +3588,22 @@ func (c Config) Validate() error {
 	// negatives are always an operator typo.
 	if c.Pool.MaxConcurrencyCeiling < 0 {
 		return fmt.Errorf("pool.max_concurrency_ceiling must be >= 0 (0 disables the clamp)")
+	}
+	if len(c.Pool.MaxConcurrencyCeilingByRuntime) > 0 {
+		seen := make(map[string]string, len(c.Pool.MaxConcurrencyCeilingByRuntime))
+		for rawKey, ceiling := range c.Pool.MaxConcurrencyCeilingByRuntime {
+			norm := strings.ToLower(strings.TrimSpace(rawKey))
+			if norm == "" {
+				return fmt.Errorf("pool.max_concurrency_ceiling_by_runtime keys must be non-empty")
+			}
+			if prev, dup := seen[norm]; dup {
+				return fmt.Errorf("pool.max_concurrency_ceiling_by_runtime has duplicate runtime key %q and %q", prev, rawKey)
+			}
+			seen[norm] = rawKey
+			if ceiling < 0 {
+				return fmt.Errorf("pool.max_concurrency_ceiling_by_runtime[%q] must be >= 0 (0 disables the clamp)", rawKey)
+			}
+		}
 	}
 	if c.Pool.WarmupGateEnabled && (c.Pool.WarmupGateTimeoutS <= 0 || c.Pool.WarmupGateMaxTokens <= 0) {
 		return fmt.Errorf("pool warmup gate settings must be > 0 when enabled")

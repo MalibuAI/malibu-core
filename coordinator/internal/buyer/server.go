@@ -8935,6 +8935,14 @@ func (s *Server) selectProviderExcluding(ctx context.Context, requestID string, 
 	if state != nil {
 		state.shardRoute = shardRoute
 	}
+	effectiveMaxTokens := effectiveRequestMaxTokens(req, headers)
+	requiredContextTokens := addContextTokens(estimatedTokens, effectiveMaxTokens)
+	requiresReasoningEffort := requestRequiresReasoningEffort(req)
+	if state != nil {
+		state.structuredOutput = req.structuredOutput
+		state.requiresReasoningEffort = requiresReasoningEffort
+		state.effectiveMaxTokens = effectiveMaxTokens
+	}
 	if session := headers.Get("X-MacProvider-Session"); session != "" {
 		for _, p := range s.pinnedEntries(providers, req.Model, class) {
 			if p.AssignedID == session {
@@ -8961,7 +8969,7 @@ func (s *Server) selectProviderExcluding(ctx context.Context, requestID string, 
 				if poolActive && unsupportedMultiTurnNativeCandidate(req, p, tier2.Default().ModelIDs, poolModelClass) {
 					return pool.Provider{}, &routeError{status: http.StatusBadRequest, code: "unsupported_modelID_for_multi_turn", message: "Model does not support multi-turn tool history rendering"}
 				}
-				if req.multiTurnToolHistory && !providerToolGrammarEligible(p) {
+				if (req.multiTurnToolHistory || req.declaresTools) && !providerToolGrammarEligible(p) {
 					return pool.Provider{}, toolGrammarProviderUnavailableRouteError()
 				}
 				if !providerServesModelOutput(p) {
@@ -8974,13 +8982,19 @@ func (s *Server) selectProviderExcluding(ctx context.Context, requestID string, 
 				if !providerSupportsToolSelection(p, req.toolSelection) {
 					return pool.Provider{}, unsupportedToolChoiceRouteError()
 				}
+				if req.structuredOutput && !providerSupportsResponseFormat(p) {
+					return pool.Provider{}, unsupportedResponseFormatRouteError()
+				}
+				if requiresReasoningEffort && !providerSupportsReasoningEffort(p) {
+					return pool.Provider{}, unsupportedReasoningEffortRouteError()
+				}
 				if req.hasVision && !s.providerSupportsVision(p) {
 					return pool.Provider{}, visionCapacityUnavailableRouteError()
 				}
 				if req.nonStrictSchemaLegacyRejection != nil && s.providerMatchesRequest(p, req.Model, class) && !providerAcceptsNonStrictJSONSchema(p.BinaryVersion) {
 					return pool.Provider{}, nonStrictJSONSchemaRouteError(req)
 				}
-				provider, routeErr := s.validatePinnedProviderForRequestWithState(p, req.Model, estimatedTokens, "Pinned session not available", class, poolRequiresSettlementEnforce, admissionCtx, state)
+				provider, routeErr := s.validatePinnedProviderForRequestWithState(p, req.Model, requiredContextTokens, "Pinned session not available", class, poolRequiresSettlementEnforce, admissionCtx, state)
 				if routeErr != nil {
 					return provider, routeErr
 				}
@@ -9016,7 +9030,7 @@ func (s *Server) selectProviderExcluding(ctx context.Context, requestID string, 
 				if poolActive && unsupportedMultiTurnNativeCandidate(req, p, tier2.Default().ModelIDs, poolModelClass) {
 					return pool.Provider{}, &routeError{status: http.StatusBadRequest, code: "unsupported_modelID_for_multi_turn", message: "Model does not support multi-turn tool history rendering"}
 				}
-				if req.multiTurnToolHistory && !providerToolGrammarEligible(p) {
+				if (req.multiTurnToolHistory || req.declaresTools) && !providerToolGrammarEligible(p) {
 					return pool.Provider{}, toolGrammarProviderUnavailableRouteError()
 				}
 				if !providerServesModelOutput(p) {
@@ -9029,13 +9043,19 @@ func (s *Server) selectProviderExcluding(ctx context.Context, requestID string, 
 				if !providerSupportsToolSelection(p, req.toolSelection) {
 					return pool.Provider{}, unsupportedToolChoiceRouteError()
 				}
+				if req.structuredOutput && !providerSupportsResponseFormat(p) {
+					return pool.Provider{}, unsupportedResponseFormatRouteError()
+				}
+				if requiresReasoningEffort && !providerSupportsReasoningEffort(p) {
+					return pool.Provider{}, unsupportedReasoningEffortRouteError()
+				}
 				if req.hasVision && !s.providerSupportsVision(p) {
 					return pool.Provider{}, visionCapacityUnavailableRouteError()
 				}
 				if req.nonStrictSchemaLegacyRejection != nil && s.providerMatchesRequest(p, req.Model, class) && !providerAcceptsNonStrictJSONSchema(p.BinaryVersion) {
 					return pool.Provider{}, nonStrictJSONSchemaRouteError(req)
 				}
-				provider, routeErr := s.validatePinnedProviderForRequestWithState(p, req.Model, estimatedTokens, "Pinned provider not available", class, poolRequiresSettlementEnforce, admissionCtx, state)
+				provider, routeErr := s.validatePinnedProviderForRequestWithState(p, req.Model, requiredContextTokens, "Pinned provider not available", class, poolRequiresSettlementEnforce, admissionCtx, state)
 				if routeErr != nil {
 					return provider, routeErr
 				}
@@ -9077,7 +9097,7 @@ func (s *Server) selectProviderExcluding(ctx context.Context, requestID string, 
 	// #2107: a tool request (or tool history) reaches only native providers
 	// that parse the model's grammar, the predicate /v1/models advertises
 	// from, on every route (selection, pins, queued reconnects).
-	if req.multiTurnToolHistory {
+	if req.multiTurnToolHistory || req.declaresTools {
 		before := len(providers)
 		providers = toolGrammarEligibleProviders(providers)
 		if before > 0 && len(providers) == 0 {
@@ -9098,14 +9118,65 @@ func (s *Server) selectProviderExcluding(ctx context.Context, requestID string, 
 	// model it gets the pre-v0.3.0 400, so the coordinator and the provider CLI
 	// can deploy in either order.
 	if req.toolSelection != nil {
+		matchedBefore := 0
+		matchedAfter := 0
 		compatible := make([]pool.Provider, 0, len(providers))
 		for _, p := range providers {
+			isMatch := s.providerMatchesRequest(p, req.Model, class)
+			if isMatch {
+				matchedBefore++
+			}
 			if providerSupportsToolSelection(p, req.toolSelection) {
 				compatible = append(compatible, p)
+				if isMatch {
+					matchedAfter++
+				}
 			}
 		}
-		if len(compatible) == 0 {
+		if len(compatible) == 0 || (matchedBefore > 0 && matchedAfter == 0) {
 			return pool.Provider{}, unsupportedToolChoiceRouteError()
+		}
+		providers = compatible
+	}
+	if req.structuredOutput {
+		matchedBefore := 0
+		matchedAfter := 0
+		compatible := make([]pool.Provider, 0, len(providers))
+		for _, p := range providers {
+			isMatch := s.providerMatchesRequest(p, req.Model, class)
+			if isMatch {
+				matchedBefore++
+			}
+			if providerSupportsResponseFormat(p) {
+				compatible = append(compatible, p)
+				if isMatch {
+					matchedAfter++
+				}
+			}
+		}
+		if matchedBefore > 0 && matchedAfter == 0 {
+			return pool.Provider{}, unsupportedResponseFormatRouteError()
+		}
+		providers = compatible
+	}
+	if requiresReasoningEffort {
+		matchedBefore := 0
+		matchedAfter := 0
+		compatible := make([]pool.Provider, 0, len(providers))
+		for _, p := range providers {
+			isMatch := s.providerMatchesRequest(p, req.Model, class)
+			if isMatch {
+				matchedBefore++
+			}
+			if providerSupportsReasoningEffort(p) {
+				compatible = append(compatible, p)
+				if isMatch {
+					matchedAfter++
+				}
+			}
+		}
+		if matchedBefore > 0 && matchedAfter == 0 {
+			return pool.Provider{}, unsupportedReasoningEffortRouteError()
 		}
 		providers = compatible
 	}
@@ -9137,14 +9208,15 @@ func (s *Server) selectProviderExcluding(ctx context.Context, requestID string, 
 		exSet.AddKey(k)
 	}
 	checker := &eligibilityCtx{
-		s:                 s,
-		state:             state,
-		routeAdmissionCtx: admissionCtx,
-		model:             req.Model,
-		class:             class,
-		estimatedTokens:   estimatedTokens,
-		tier2Cfg:          tier2Cfg,
-		settlementEnforce: s.settlementEnforceMode(),
+		s:                  s,
+		state:              state,
+		routeAdmissionCtx:  admissionCtx,
+		model:              req.Model,
+		class:              class,
+		estimatedTokens:    estimatedTokens,
+		effectiveMaxTokens: effectiveMaxTokens,
+		tier2Cfg:           tier2Cfg,
+		settlementEnforce:  s.settlementEnforceMode(),
 	}
 	// Only arm the pool gate when the pool is active. Leaving poolID == ""
 	// otherwise keeps ProviderInPool a no-op (byte-identical global routing)
@@ -10588,6 +10660,12 @@ func (s *Server) pollQueuedProviderWithContext(ctx context.Context, waiter *slot
 		if state != nil && !providerSupportsToolSelection(provider, state.toolSelection) {
 			return pool.Provider{}, queuedProviderTerminal
 		}
+		if state != nil && state.structuredOutput && !providerSupportsResponseFormat(provider) {
+			return pool.Provider{}, queuedProviderTerminal
+		}
+		if state != nil && state.requiresReasoningEffort && !providerSupportsReasoningEffort(provider) {
+			return pool.Provider{}, queuedProviderTerminal
+		}
 		if state != nil && state.hasVision && !s.providerSupportsVision(provider) {
 			return pool.Provider{}, queuedProviderTerminal
 		}
@@ -10625,7 +10703,11 @@ func (s *Server) pollQueuedProviderWithContext(ctx context.Context, waiter *slot
 		if byomEligibility.storePressure {
 			return pool.Provider{}, queuedProviderAdmissionStorePressure
 		}
-		if !byomEligibility.eligible || provider.MaxContextTokens < estimatedTokens {
+		requiredTokens := estimatedTokens
+		if state != nil {
+			requiredTokens = addContextTokens(estimatedTokens, state.effectiveMaxTokens)
+		}
+		if !byomEligibility.eligible || provider.MaxContextTokens < requiredTokens {
 			return pool.Provider{}, queuedProviderTerminal
 		}
 		// #768 audit R1 (security+architect MEDIUM): the waiter stores only
@@ -11066,6 +11148,7 @@ type eligibilityCtx struct {
 	model                        string
 	class                        *config.ModelClassConfig
 	estimatedTokens              int
+	effectiveMaxTokens           int
 	tier2Cfg                     config.Tier2Config
 	// settlementEnforce is snapshotted ONCE at checker construction
 	// (like tier2Cfg) so the EligibilityChecker contract "config
@@ -11173,8 +11256,73 @@ func (c *eligibilityCtx) ProviderMeetsRoutingQuality(p pool.Provider) bool {
 	return c.s.providerMeetsRoutingQuality(p)
 }
 
+func unsupportedResponseFormatRouteError() *routeError {
+	return &routeError{status: http.StatusBadRequest, code: "unsupported_response_format", message: "No compatible provider supports the requested response_format"}
+}
+
+func unsupportedReasoningEffortRouteError() *routeError {
+	return &routeError{status: http.StatusBadRequest, code: "unsupported_reasoning_effort", message: "No compatible provider supports the requested reasoning_effort"}
+}
+
+func addContextTokens(promptTokens, maxOutputTokens int) int {
+	if promptTokens < 0 {
+		promptTokens = 0
+	}
+	if maxOutputTokens <= 0 {
+		return promptTokens
+	}
+	if promptTokens > math.MaxInt-maxOutputTokens {
+		return math.MaxInt
+	}
+	return promptTokens + maxOutputTokens
+}
+
+// effectiveRequestMaxTokens returns the request's explicit output-token budget
+// (from max_tokens or max_completion_tokens), capped by the authenticated
+// gateway ceiling header when both are present. Returns 0 when the request
+// omitted max_tokens / max_completion_tokens.
+func effectiveRequestMaxTokens(req chatRequest, headers http.Header) int {
+	maxTokens := req.maxTokens
+	if maxTokens == 0 && len(req.raw) > 0 {
+		dec := json.NewDecoder(bytes.NewReader(req.raw))
+		dec.UseNumber()
+		var parsed struct {
+			MaxTokens           *json.Number `json:"max_tokens"`
+			MaxCompletionTokens *json.Number `json:"max_completion_tokens"`
+		}
+		if err := dec.Decode(&parsed); err == nil {
+			rawNum := parsed.MaxTokens
+			if rawNum == nil {
+				rawNum = parsed.MaxCompletionTokens
+			}
+			if rawNum != nil {
+				if v, ok := validatedTokenCount(rawNum); ok && v > 0 {
+					if v > math.MaxInt {
+						maxTokens = math.MaxInt
+					} else {
+						maxTokens = int(v)
+					}
+				}
+			}
+		}
+	}
+	if maxTokens < 0 {
+		maxTokens = 0
+	}
+	if maxTokens > 0 && headers != nil {
+		if limit, ok, err := effectiveMaxOutputTokens(headers); err == nil && ok && limit > 0 && maxTokens > limit {
+			maxTokens = limit
+		}
+	}
+	return maxTokens
+}
+
+func (c *eligibilityCtx) requiredContextTokens() int {
+	return addContextTokens(c.estimatedTokens, c.effectiveMaxTokens)
+}
+
 func (c *eligibilityCtx) ProviderContextSufficient(p pool.Provider) bool {
-	sufficient := p.MaxContextTokens >= c.estimatedTokens
+	sufficient := p.MaxContextTokens >= c.requiredContextTokens()
 	if !sufficient && p.MaxContextTokens > c.contextRejectedCapacity {
 		c.contextRejectedCapacity = p.MaxContextTokens
 	}
@@ -11672,7 +11820,8 @@ func streamingRequestOutputHardByteCeiling(body []byte, headers http.Header) int
 	dec := json.NewDecoder(bytes.NewReader(body))
 	dec.UseNumber()
 	var req struct {
-		MaxTokens *json.Number `json:"max_tokens"`
+		MaxTokens           *json.Number `json:"max_tokens"`
+		MaxCompletionTokens *json.Number `json:"max_completion_tokens"`
 	}
 	if err := dec.Decode(&req); err != nil {
 		return 0
@@ -11680,6 +11829,8 @@ func streamingRequestOutputHardByteCeiling(body []byte, headers http.Header) int
 	maxTokens, ok := int64(0), false
 	if req.MaxTokens != nil {
 		maxTokens, ok = validatedTokenCount(req.MaxTokens)
+	} else if req.MaxCompletionTokens != nil {
+		maxTokens, ok = validatedTokenCount(req.MaxCompletionTokens)
 	}
 	if limit, limited, err := effectiveMaxOutputTokens(headers); err == nil && limited && (!ok || maxTokens > int64(limit)) {
 		maxTokens, ok = int64(limit), true

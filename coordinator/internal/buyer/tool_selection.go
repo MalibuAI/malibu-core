@@ -58,9 +58,9 @@ func providerSupportsToolSelection(p pool.Provider, policy *toolSelectionPolicy)
 	ordinary := policy.needsOrdinaryParameters()
 	// SPEC-018 §3.11: guaranteed selection follows the native provider's
 	// declared capability for its exact loaded model; the coordinator still
-	// validates every guaranteed output (schema holdback). Legacy and external
-	// adapters cannot gain authority by declaring a mode.
-	if p.RuntimeSource != "" && p.RuntimeSource != engineClassNative {
+	// validates every guaranteed output (schema holdback). Legacy, external
+	// adapters, and shard group heads cannot gain authority by declaring a mode.
+	if p.ShardGroupHeadV1 || (p.RuntimeSource != "" && p.RuntimeSource != engineClassNative) {
 		return false
 	}
 	for _, cap := range p.ToolSelectionCapabilities {

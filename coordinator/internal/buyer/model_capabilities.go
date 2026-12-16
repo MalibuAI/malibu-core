@@ -66,6 +66,12 @@ func legacyToolFamily(model string) bool {
 // capability derivation and request eligibility. A SPEC-051 shard group head
 // refuses tools (shard_group_tools_unsupported), so it never counts.
 func providerParsesToolGrammar(p pool.Provider) bool {
+	if p.ShardGroupHeadV1 {
+		return false
+	}
+	if p.RuntimeSource != "" && p.RuntimeSource != engineClassNative {
+		return p.ProbedCapabilitiesReported && p.SupportsProbedParam(p.ModelID, pool.ProbedParamTools)
+	}
 	if isDaisyRose27B(p.ModelID) && !providerAtLeast(p, daisyRoseProviderMinVersion) {
 		// A released CLI before the DaisyRose cut has no DaisyRose family, so
 		// it neither parses its Qwen tool calls by family nor keeps its
@@ -245,45 +251,85 @@ func providerServesOnRequestReasoning(p pool.Provider) bool {
 	return providerAtLeast(p, onRequestReasoningProviderMinVersion)
 }
 
-func mergeModelCapabilities(current *modelCapabilities, p pool.Provider, vision bool) *modelCapabilities {
-	caps := current
-	if caps == nil {
-		caps = &modelCapabilities{}
+// providerSupportsResponseFormat reports whether p can serve structured
+// response_format (json_object or json_schema). A shard group head refuses
+// response_format (shard_group_response_format_unsupported); external runtimes
+// must have passed live capability probing for json_object or json_schema.
+func providerSupportsResponseFormat(p pool.Provider) bool {
+	if p.ShardGroupHeadV1 {
+		return false
 	}
+	if p.RuntimeSource == "" || p.RuntimeSource == engineClassNative {
+		return true
+	}
+	return p.ProbedCapabilitiesReported &&
+		(p.SupportsProbedParam(p.ModelID, pool.ProbedParamJSONObject) ||
+			p.SupportsProbedParam(p.ModelID, pool.ProbedParamJSONSchema))
+}
+
+// providerSupportsReasoningEffort reports whether p supports explicit
+// reasoning_effort requests (native reasoning families, on-request reasoning
+// switches, or external runtimes verified via live capability probing).
+func providerSupportsReasoningEffort(p pool.Provider) bool {
+	if p.ShardGroupHeadV1 {
+		return false
+	}
+	if reasoningFamily(p.ModelID) && (strings.Contains(strings.ToLower(p.ModelID), "gpt-oss") || providerServesToolGrammars(p)) &&
+		(!isSageS21Flash(p.ModelID) || providerAtLeast(p, sageProviderMinVersion)) {
+		return true
+	}
+	if providerServesOnRequestReasoning(p) {
+		return true
+	}
+	return p.ProbedCapabilitiesReported && p.SupportsProbedParam(p.ModelID, pool.ProbedParamReasoning)
+}
+
+func requestRequiresReasoningEffort(req chatRequest) bool {
+	if len(req.raw) == 0 {
+		return false
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(req.raw, &fields); err != nil {
+		return false
+	}
+	rawEffort, ok := fields["reasoning_effort"]
+	if !ok {
+		return false
+	}
+	var effort string
+	if err := json.Unmarshal(rawEffort, &effort); err != nil {
+		return false
+	}
+	effort = strings.ToLower(strings.TrimSpace(effort))
+	return effort != "" && effort != "none"
+}
+
+func providerModelCapabilities(p pool.Provider, vision bool) *modelCapabilities {
+	caps := &modelCapabilities{}
 	if providerParsesToolGrammar(p) {
 		caps.Tools = true
 		modes := map[string]bool{"auto": true}
-		for _, mode := range caps.ToolChoice {
-			modes[mode] = true
-		}
 		for _, mode := range []string{"none", "required", "named"} {
 			if providerSupportsToolSelection(p, &toolSelectionPolicy{mode: mode}) {
 				modes[mode] = true
 			}
 		}
-		caps.ToolChoice = caps.ToolChoice[:0]
 		for _, mode := range []string{"auto", "none", "required", "named"} {
 			if modes[mode] {
 				caps.ToolChoice = append(caps.ToolChoice, mode)
 			}
 		}
 	}
-	if reasoningFamily(p.ModelID) && (strings.Contains(strings.ToLower(p.ModelID), "gpt-oss") || providerServesToolGrammars(p)) &&
-		(!isSageS21Flash(p.ModelID) || providerAtLeast(p, sageProviderMinVersion)) {
+	if providerSupportsReasoningEffort(p) {
 		caps.Reasoning = true
 	}
-	if providerServesOnRequestReasoning(p) {
-		caps.Reasoning = true
-	}
-	// A shard group head refuses response_format
-	// (shard_group_response_format_unsupported).
-	if (p.RuntimeSource == "" || p.RuntimeSource == engineClassNative) && !p.ShardGroupHeadV1 {
+	if providerSupportsResponseFormat(p) {
 		caps.ResponseFormat = true
 	}
 	if vision {
 		caps.Vision = true
 	}
-	if p.MaxContextTokens > caps.ContextLength {
+	if p.MaxContextTokens > 0 {
 		caps.ContextLength = p.MaxContextTokens
 	}
 	// Mirrors ResolveEHBPProviderExcluding: trusted-pool and non-WS-tunneled
@@ -292,6 +338,47 @@ func mergeModelCapabilities(current *modelCapabilities, p pool.Provider, vision 
 		caps.EHBP = true
 	}
 	return caps
+}
+
+// mergeModelCapabilities intersects provider capabilities across a model's
+// serving pool so heterogeneous pools never advertise capabilities on
+// /v1/models that individual candidates cannot serve cleanly.
+func mergeModelCapabilities(current *modelCapabilities, p pool.Provider, vision bool) *modelCapabilities {
+	next := providerModelCapabilities(p, vision)
+	if current == nil {
+		return next
+	}
+	current.Tools = current.Tools && next.Tools
+	if !current.Tools {
+		current.ToolChoice = nil
+	} else {
+		nextModes := make(map[string]bool, len(next.ToolChoice))
+		for _, mode := range next.ToolChoice {
+			nextModes[mode] = true
+		}
+		kept := make([]string, 0, len(current.ToolChoice))
+		for _, mode := range []string{"auto", "none", "required", "named"} {
+			if nextModes[mode] {
+				for _, cur := range current.ToolChoice {
+					if cur == mode {
+						kept = append(kept, mode)
+						break
+					}
+				}
+			}
+		}
+		current.ToolChoice = kept
+	}
+	current.Reasoning = current.Reasoning && next.Reasoning
+	current.ResponseFormat = current.ResponseFormat && next.ResponseFormat
+	current.Vision = current.Vision && next.Vision
+	if current.ContextLength == 0 || next.ContextLength == 0 {
+		current.ContextLength = 0
+	} else if next.ContextLength < current.ContextLength {
+		current.ContextLength = next.ContextLength
+	}
+	current.EHBP = current.EHBP && next.EHBP
+	return current
 }
 
 // finishModelCapabilities derives the OpenRouter-style supported_parameters

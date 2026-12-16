@@ -86,10 +86,13 @@ func (s *Server) resolvePoolModelBuild(ctx context.Context, headers http.Header,
 
 // canServeBuild reports whether a member of a build can serve this request.
 func (s *Server) canServeBuild(p pool.Provider, req chatRequest, promptTokens int, probed []string) bool {
-	return p.MaxContextTokens >= promptTokens && providerSupportsToolSelection(p, req.toolSelection) &&
+	requiredTokens := addContextTokens(promptTokens, effectiveRequestMaxTokens(req, nil))
+	return p.MaxContextTokens >= requiredTokens && providerSupportsToolSelection(p, req.toolSelection) &&
 		p.SupportsAllProbedParams(p.ModelID, probed) &&
 		(!req.hasVision || s.providerSupportsVision(p)) &&
-		(!req.multiTurnToolHistory || providerToolGrammarEligible(p))
+		(!(req.multiTurnToolHistory || req.declaresTools) || providerToolGrammarEligible(p)) &&
+		(!req.structuredOutput || providerSupportsResponseFormat(p)) &&
+		(!requestRequiresReasoningEffort(req) || providerSupportsReasoningEffort(p))
 }
 
 // pickBuild returns the index of the build to use, given the members that can

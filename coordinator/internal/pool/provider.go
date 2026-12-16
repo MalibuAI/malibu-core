@@ -4128,13 +4128,21 @@ func (r *Registry) Conn(providerID, assignedID string) (net.Conn, error) {
 // provider cannot report slot counts above its own admitted capacity (#764
 // audit R1, security lane).
 func (r *Registry) CurrentMaxConcurrency(providerID string) (int, bool) {
+	maxConc, _, ok := r.CurrentCapacityContext(providerID)
+	return maxConc, ok
+}
+
+// CurrentCapacityContext atomically returns the live (already ingest-clamped)
+// max_concurrency and runtime_source for a registered provider so state_update
+// slot clamping evaluates the runtime-specific ceiling consistently.
+func (r *Registry) CurrentCapacityContext(providerID string) (int, string, bool) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	p := r.providers[providerID]
 	if p == nil {
-		return 0, false
+		return 0, "", false
 	}
-	return p.MaxConcurrency, true
+	return p.MaxConcurrency, p.RuntimeSource, true
 }
 
 func (r *Registry) Snapshot() []Provider {

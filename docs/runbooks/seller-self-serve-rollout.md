@@ -243,10 +243,15 @@ as before. The Console revokes its key on Sign out with
   every active `Malibu Console` key without an expiry one 24 h after its
   creation time, and marks session keys past expiry revoked. Old Console
   keys stop counting toward the cap, so a locked-out Console seller can sign
-  in again. Keys with other labels keep no expiry.
+  in again. Keys with other labels keep no expiry. The first start signs
+  out Console tabs whose key is over 24 h old (they sign in again), and a
+  CLI or agent key someone labelled `Malibu Console` is treated as a
+  session key too.
 - **Rollback.** The `expires_at` column stays and older images ignore it.
   Before an older image takes traffic, revoke session keys that expired
   since the last start so it cannot accept them:
   `UPDATE seller_api_keys SET status = 'revoked' WHERE status = 'active' AND expires_at IS NOT NULL AND expires_at != '' AND expires_at <= strftime('%Y-%m-%dT%H:%M:%S.000000000Z', 'now');`
+  Session keys still valid at rollback keep working on the older image
+  until a v0.4.12 colour starts again.
 - **Kill switch.** Sign out (the revoke route) keeps working while
   `seller_marketplace_off` is on; every other seller route answers `503`.

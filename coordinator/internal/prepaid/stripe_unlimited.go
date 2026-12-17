@@ -545,7 +545,10 @@ func (s *Service) handleUnlimitedInvoicePaid(ctx context.Context, eventID, invoi
 		// The payment was refunded or disputed before the ledger saw the
 		// invoice (a dropped or retried event): it never grants, and the
 		// money is already back with the buyer or in dispute.
-		return s.rejectUnlimitedInvoice(ctx, us, eventID, "charge refunded or disputed", in, st, !seatInvoice, false)
+		// Only the subscription's current invoice ends it: an old reversed
+		// invoice resent later leaves a subscription that renewed since.
+		cancel := !seatInvoice && st.latestInvoiceID() == inv.ID
+		return s.rejectUnlimitedInvoice(ctx, us, eventID, "charge refunded or disputed", in, st, cancel, false)
 	}
 	var reject string
 	switch {

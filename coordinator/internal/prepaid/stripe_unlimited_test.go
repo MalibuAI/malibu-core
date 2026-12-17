@@ -516,4 +516,20 @@ func TestUnlimitedReversedChargeNeverGrants(t *testing.T) {
 	if len(fake.deleted) == 0 || fake.deleted[0] != "sub_v" {
 		t.Fatalf("deleted %v", fake.deleted)
 	}
+
+	// An old reversed invoice resent after the subscription renewed records
+	// no grant and leaves the subscription alone.
+	fake.addSub("sub_w", "acct_w", "monthly", "active", 1, *now, end)
+	fake.addInvoice("in_w1", "sub_w", "acct_w", "pi_w1", "subscription_create", "fp_w", billing.UnlimitedMonthlyCentsPerSeat, 1, *now, end)
+	fake.mu.Lock()
+	fake.subs["sub_w"]["latest_invoice"] = "in_w2"
+	fake.invoices["in_w1"]["charge"].(map[string]any)["refunded"] = true
+	fake.mu.Unlock()
+	deleted := len(fake.deleted)
+	if rec := postStripeEvent(t, svc, *now, "evt_w1", "invoice.paid", map[string]any{"id": "in_w1"}); rec.Code != 200 {
+		t.Fatalf("old invoice.paid %d %s", rec.Code, rec.Body)
+	}
+	if len(fake.deleted) != deleted {
+		t.Fatalf("an old reversed invoice must not cancel the subscription: %v", fake.deleted)
+	}
 }

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"mime"
 	"net/http"
 	"net/url"
@@ -129,6 +130,14 @@ func (s *Server) deviceAuthGate(w http.ResponseWriter, r *http.Request) (storage
 		return nil, false
 	}
 	return s.store, true
+}
+
+// deviceAudit writes an audit event; a failure is logged (type and account
+// only, never a key or code) because the decision or key is already committed.
+func (s *Server) deviceAudit(r *http.Request, event storage.AuditEvent) {
+	if err := s.store.InsertAuditEvent(r.Context(), event); err != nil {
+		slog.Warn("device auth audit write failed", "type", event.Type, "account_id", event.AccountID, "request_id", event.RequestID, "error", err)
+	}
 }
 
 // deviceAuditPayload encodes an audit payload as JSON.
@@ -491,7 +500,7 @@ func (s *Server) handleDeviceAuthApprove(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusInternalServerError, "server_error", "device_auth_failed", "Could not record the decision")
 		return
 	}
-	_ = s.store.InsertAuditEvent(r.Context(), storage.AuditEvent{
+	s.deviceAudit(r, storage.AuditEvent{
 		EventID: mustID("audit"), RequestID: requestID(r), AccountID: validation.AccountID, Actor: validation.AccountID,
 		Type:    "device_authorization_decided",
 		Payload: deviceAuditPayload(map[string]string{"status": d.Status, "client_name": d.ClientName, "approver_key_id": validation.KeyID, "start_subnet": d.StartSubnet}),
@@ -572,6 +581,7 @@ func (s *Server) handleDeviceAuthPoll(w http.ResponseWriter, r *http.Request) {
 	policy := storage.DevicePollPolicy{MaxActiveKeys: s.cfg.Features.DeviceAuth.MaxActiveKeysPerAccount}
 	var fullKey string
 	var key storage.APIKey
+	release := func() {}
 	if peek.Status == "approved" && s.now().Before(peek.ExpiresAt) {
 		// SPEC-052-R006 at collection: under the key-management lock that
 		// budget changes take, the approving key must still have no budget
@@ -582,7 +592,10 @@ func (s *Server) handleDeviceAuthPoll(w http.ResponseWriter, r *http.Request) {
 			writeDeviceTokenError(w, http.StatusBadRequest, storage.DevicePollPending, peek.IntervalSeconds)
 			return
 		}
-		defer unlock()
+		// Held from the budget check through the mint transaction only;
+		// released before the response is written.
+		release = sync.OnceFunc(unlock)
+		defer release()
 		blocked, err := s.keyRotationBlocked(r.Context(), peek.AccountID, peek.ApproverKeyID, requestID(r))
 		if err != nil {
 			writeDeviceTokenError(w, http.StatusBadRequest, storage.DevicePollPending, peek.IntervalSeconds)
@@ -597,6 +610,7 @@ func (s *Server) handleDeviceAuthPoll(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	result, err := ds.PollDeviceAuthorization(r.Context(), hash, key, policy, s.now())
+	release()
 	if errors.Is(err, storage.ErrNotFound) {
 		writeDeviceTokenError(w, http.StatusBadRequest, "invalid_grant", 0)
 		return
@@ -607,7 +621,7 @@ func (s *Server) handleDeviceAuthPoll(w http.ResponseWriter, r *http.Request) {
 	}
 	switch result.Outcome {
 	case storage.DevicePollApproved:
-		_ = s.store.InsertAuditEvent(r.Context(), storage.AuditEvent{
+		s.deviceAudit(r, storage.AuditEvent{
 			EventID: mustID("audit"), RequestID: requestID(r), AccountID: result.AccountID, Actor: result.AccountID,
 			Type:    "api_key_minted_via_device",
 			Payload: deviceAuditPayload(map[string]string{"key_id": key.KeyID, "key_prefix": key.KeyHashPrefix, "client_name": result.ClientName}),

@@ -120,7 +120,9 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx := context.WithValue(r.Context(), responsesAdapterContextKey{}, adapter)
 	s.handleChatCompletions(adapter, r.WithContext(ctx))
-	adapter.finish()
+	if r.Context().Err() == nil || adapter.status != 0 || adapter.body.Len() != 0 {
+		adapter.finish()
+	}
 }
 
 func newResponsesAdapter(dst http.ResponseWriter, requestID string, now func() time.Time) *responsesAdapter {

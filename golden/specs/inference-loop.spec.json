@@ -218,5 +218,5 @@
   "terminal_states": [
     "stream_state == 'done' and settlement_state in ['settled', 'refunded'] and not slot_held"
   ],
-  "latest_change_note": "MalibuAI/malibu-core#40 (PR 2): replaces leftover Wholesale Pass comment in gateway/internal/router/server.go with Malibu Plans; modeled dispatch, slot lease, and settlement transitions are unchanged."
+  "latest_change_note": "MalibuAI/malibu-core#40 (PR 2): replaces leftover Wholesale Pass comment in gateway/internal/router/server.go with Malibu Plans; modeled dispatch, slot lease, and settlement transitions are unchanged. + PR 1B (#335, SPEC-005 v0.6.52): scales Gateway unlimitedSlots limit to 2 x unlimited_agents (defaulting 0 to unlimitedSlotsPerSeat=2), adds waitUnlimitedPace slow-lane waiter releasing the general routed lease across waits (skipped on spillover and non-final models fallback candidates) with clamped retry_after_ms, guards UnlimitedApplied against allowWSFailover, preserves silent client_disconnect across /v1/chat/completions, /v1/messages, /v1/responses, and models fallback, and maps 429 plan_slow_lane_paced Retry-After headers; modeled dispatch, slot lease, and settlement transitions remain unchanged."
 }

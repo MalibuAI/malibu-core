@@ -613,7 +613,7 @@ func demandTerminalFromOutcome(outcome string) (string, string) {
 		return "failure", "unsupported_tools"
 	case "no_provider_available", "unlimited_capacity_unavailable":
 		return "failure", "all_providers_busy"
-	case "quota_exhausted", "account_request_rate_exceeded", "account_concurrency_exceeded", "plan_slots_busy", "demo_concurrency_exceeded":
+	case "quota_exhausted", "account_request_rate_exceeded", "account_concurrency_exceeded", "plan_slots_busy", "plan_slow_lane_paced", "demo_concurrency_exceeded":
 		return "failure", normalizeDemandFailureReason(0, outcome)
 	default:
 		return "failure", "upstream_provider_failure"
@@ -656,7 +656,7 @@ func normalizeDemandFailureReason(status int, code string) string {
 		"routed_model_unpriced", "routed_backend_error", "duplicate_request_id",
 		"unsupported_media":
 		return "gateway_rejection"
-	case "account_request_rate_exceeded", "account_concurrency_exceeded", "plan_slots_busy", "demo_concurrency_exceeded":
+	case "account_request_rate_exceeded", "account_concurrency_exceeded", "plan_slots_busy", "plan_slow_lane_paced", "demo_concurrency_exceeded":
 		return "tenant_concurrency_limited"
 	case "context_exceeds_capacity", "context_length_exceeded", "max_tokens_exceeded":
 		return "unsupported_context"
@@ -697,7 +697,7 @@ func knownDemandFailureCode(code string) bool {
 		"routed_model_demo_forbidden", "routed_model_wallet_session_forbidden",
 		"routed_model_endpoint_unsupported", "routed_model_billing_unsupported",
 		"routed_model_unpriced", "routed_backend_error", "duplicate_request_id", "unsupported_media",
-		"account_request_rate_exceeded", "account_concurrency_exceeded", "plan_slots_busy", "demo_concurrency_exceeded",
+		"account_request_rate_exceeded", "account_concurrency_exceeded", "plan_slots_busy", "plan_slow_lane_paced", "demo_concurrency_exceeded",
 		"context_exceeds_capacity", "context_length_exceeded", "max_tokens_exceeded", "error_context_exceeded",
 		"unsupported_tools", "tool_calling_unsupported", "structured_output_unsupported",
 		"trust_rejected", "trust_pool_rejected", "pool_not_authorized", "pool_unavailable",

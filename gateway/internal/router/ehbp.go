@@ -630,6 +630,13 @@ func (s *Server) handleEHBPTEERequestWithPolicy(
 		if admitErr.Code == "plan_slots_busy" {
 			setConcurrencyRateLimitHeaders(w, unlimitedSlotsPerAccount, 0, concurrencyRetryAfterSeconds, s.now())
 		}
+		if admitErr.Code == "plan_slow_lane_paced" {
+			wait := admitErr.RetryAfter
+			if wait <= 0 {
+				wait = time.Second
+			}
+			w.Header().Set("Retry-After", strconv.FormatInt(int64((wait+time.Second-1)/time.Second), 10))
+		}
 		demand.markGatewayFailure(admitErr.Status, admitErr.Code)
 		writeError(w, admitErr.Status, admitErr.Type, admitErr.Code, admitErr.Message)
 		return

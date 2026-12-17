@@ -7885,7 +7885,7 @@ var gatewayEmittedErrorCodes = []string{
 	"provider_protocol_unsupported", "invalid_base_url", "provider_quota_exhausted", "seller_payout_minimum_not_met", "seller_payout_not_found",
 	"seller_payout_wallet_mismatch", "seller_payout_self_dealing", "seller_payout_insufficient_available",
 	"seller_payout_already_in_flight", "seller_payout_state_invalid", "seller_payout_wallet_required",
-	"plan_slots_busy", "unlimited_capacity_unavailable",
+	"plan_slots_busy", "plan_slow_lane_paced", "unlimited_capacity_unavailable",
 	"seller_withdraw_rate_limited", "seller_key_not_for_inference", "seller_fresh_signin_required", "seller_terms_ack_required",
 	"seller_credit_convert_requires_console_account", "seller_credit_convert_minimum_not_met", "seller_credit_convert_idempotency_conflict",
 	"media_billing_unavailable", "image_upstream_error", "image_upstream_timeout", "image_model_not_found",

@@ -22,30 +22,30 @@ const (
 func TestUnlimitedSlotsArePerAccountAndBounded(t *testing.T) {
 	var u unlimitedSlots
 	ctx := context.Background()
-	r1, ok1 := u.acquire(ctx, "a", false, 0)
-	r2, ok2 := u.acquire(ctx, "a", false, 0)
+	r1, ok1 := u.acquire(ctx, "a", unlimitedSlotsPerSeat, false, 0)
+	r2, ok2 := u.acquire(ctx, "a", unlimitedSlotsPerSeat, false, 0)
 	if !ok1 || !ok2 {
 		t.Fatal("the first two slots must be free")
 	}
-	if _, ok := u.acquire(ctx, "a", false, 0); ok {
+	if _, ok := u.acquire(ctx, "a", unlimitedSlotsPerSeat, false, 0); ok {
 		t.Fatal("a third fail-fast request must be refused")
 	}
-	if rb, ok := u.acquire(ctx, "b", false, 0); !ok {
+	if rb, ok := u.acquire(ctx, "b", unlimitedSlotsPerSeat, false, 0); !ok {
 		t.Fatal("another account has its own slots")
 	} else {
 		rb()
 	}
-	if _, ok := u.acquire(ctx, "a", true, 20*time.Millisecond); ok {
+	if _, ok := u.acquire(ctx, "a", unlimitedSlotsPerSeat, true, 20*time.Millisecond); ok {
 		t.Fatal("a waiting request must give up after the wait")
 	}
 	cctx, cancel := context.WithCancel(ctx)
 	cancel()
-	if _, ok := u.acquire(cctx, "a", true, time.Minute); ok {
+	if _, ok := u.acquire(cctx, "a", unlimitedSlotsPerSeat, true, time.Minute); ok {
 		t.Fatal("a cancelled request must give up")
 	}
 	done := make(chan bool, 1)
 	go func() {
-		r, ok := u.acquire(ctx, "a", true, 5*time.Second)
+		r, ok := u.acquire(ctx, "a", unlimitedSlotsPerSeat, true, 5*time.Second)
 		if ok {
 			r()
 		}
@@ -102,6 +102,14 @@ type unlimitedHarness struct {
 	mu      sync.Mutex
 	classes map[string][]string // model -> traffic class headers seen upstream
 	closed  []routedBillingCloseRequest
+	// agents is the unlimited_agents the fake coordinator reports (0 = omit).
+	agents int
+	// paced is how many covered admits the fake coordinator refuses with
+	// plan_slow_lane_paced (retry_after_ms = paceMs) before admitting.
+	paced            int
+	paceMs           int64
+	admits           int
+	revokedAfterPace bool
 }
 
 func newUnlimitedHarness(t *testing.T, accountConcurrency int) *unlimitedHarness {
@@ -119,9 +127,34 @@ func newUnlimitedHarness(t *testing.T, accountConcurrency int) *unlimitedHarness
 			if unl {
 				bound = 0
 			}
+			e.mu.Lock()
+			agents := e.agents
+			pace := unl && e.paced > 0
+			if pace {
+				e.paced--
+			}
+			if unl {
+				e.admits++
+			}
+			paceMs := e.paceMs
+			revoked := unl && !pace && e.revokedAfterPace
+			e.mu.Unlock()
+			if pace {
+				writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": map[string]any{
+					"type": "rate_limit_exceeded", "code": "plan_slow_lane_paced", "message": "paced", "retry_after_ms": paceMs,
+				}})
+				return
+			}
+			if revoked {
+				writeJSON(w, http.StatusPaymentRequired, map[string]any{"error": map[string]any{
+					"type": "insufficient_balance", "code": "insufficient_balance", "message": "plan expired or revoked",
+				}})
+				return
+			}
 			writeJSON(w, http.StatusOK, routedBillingAdmitResponse{
 				HoldID: "hold-" + req.RequestID, AccountID: req.AccountID, RequestID: req.RequestID,
 				Model: req.Model, Funding: "prepaid", Day: req.Day, BoundCredits: bound, UnlimitedApplied: unl,
+				UnlimitedAgents: agents,
 			})
 		case routedBillingClosePath:
 			var req routedBillingCloseRequest
@@ -184,8 +217,12 @@ func newUnlimitedHarness(t *testing.T, accountConcurrency int) *unlimitedHarness
 }
 
 func (e *unlimitedHarness) do(model, content string, headers map[string]string) *httptest.ResponseRecorder {
+	return e.doCtx(context.Background(), model, content, headers)
+}
+
+func (e *unlimitedHarness) doCtx(ctx context.Context, model, content string, headers map[string]string) *httptest.ResponseRecorder {
 	body := `{"model":"` + model + `","max_tokens":64,"messages":[{"role":"user","content":"` + content + `"}]}`
-	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body)).WithContext(ctx)
 	req.Header.Set("Authorization", "Bearer "+e.key)
 	req.Header.Set("Content-Type", "application/json")
 	for k, v := range headers {
@@ -294,8 +331,8 @@ func TestUnlimitedAdmitLiftsFreeBoundsOnCoveredModelOnly(t *testing.T) {
 func TestUnlimitedWaiterCapFailsFast(t *testing.T) {
 	var u unlimitedSlots
 	ctx := context.Background()
-	r1, ok1 := u.acquire(ctx, "a", false, 0)
-	r2, ok2 := u.acquire(ctx, "a", false, 0)
+	r1, ok1 := u.acquire(ctx, "a", unlimitedSlotsPerSeat, false, 0)
+	r2, ok2 := u.acquire(ctx, "a", unlimitedSlotsPerSeat, false, 0)
 	if !ok1 || !ok2 {
 		t.Fatal("first two slots must be acquired")
 	}
@@ -304,7 +341,7 @@ func TestUnlimitedWaiterCapFailsFast(t *testing.T) {
 	waitDone := make(chan bool, 2)
 	for range 2 {
 		go func() {
-			rel, ok := u.acquire(ctx, "a", true, 5*time.Second)
+			rel, ok := u.acquire(ctx, "a", unlimitedSlotsPerSeat, true, 5*time.Second)
 			if ok {
 				rel()
 			}
@@ -326,7 +363,7 @@ func TestUnlimitedWaiterCapFailsFast(t *testing.T) {
 	}
 	// A 3rd waiter must fail fast without sleeping up to maxWait.
 	start := time.Now()
-	if _, ok := u.acquire(ctx, "a", true, 5*time.Second); ok {
+	if _, ok := u.acquire(ctx, "a", unlimitedSlotsPerSeat, true, 5*time.Second); ok {
 		t.Fatal("waiter beyond unlimitedMaxWaitersPerAccount must be refused")
 	}
 	if time.Since(start) > 250*time.Millisecond {
@@ -514,7 +551,7 @@ func TestUnlimitedCoordinatorPlanSlotsBusyMaps429WithHeaders(t *testing.T) {
 	if rec.Code != http.StatusTooManyRequests || !strings.Contains(rec.Body.String(), "plan_slots_busy") {
 		t.Fatalf("coordinator plan_slots_busy: code=%d body=%s", rec.Code, rec.Body.String())
 	}
-	if rec.Header().Get("Retry-After") != "1" || rec.Header().Get("X-RateLimit-Limit-Requests") != "2" || rec.Header().Get("X-RateLimit-Remaining-Requests") != "0" || rec.Header().Get("X-RateLimit-Reset-Requests") == "" {
+	if rec.Header().Get("Retry-After") != "1" || rec.Header().Get("X-RateLimit-Limit-Requests") != "4" || rec.Header().Get("X-RateLimit-Remaining-Requests") != "0" || rec.Header().Get("X-RateLimit-Reset-Requests") == "" {
 		t.Fatalf("missing expected 429 rate-limit headers: %+v", rec.Header())
 	}
 }
@@ -955,5 +992,343 @@ func TestUnlimitedAnthropicMessagesOverloadedError(t *testing.T) {
 	}
 	if rec.Header().Get("Retry-After") != "5" {
 		t.Fatalf("expected Retry-After: 5 on /v1/messages, got %q", rec.Header().Get("Retry-After"))
+	}
+}
+
+func TestUnlimitedSlotsHonourLimitAndWakeWaiters(t *testing.T) {
+	var u unlimitedSlots
+	ctx := context.Background()
+	r1, ok := u.acquire(ctx, "one", 1, false, 0)
+	if !ok {
+		t.Fatal("first slot of a 1-agent account must be free")
+	}
+	if _, ok := u.acquire(ctx, "one", 1, false, 0); ok {
+		t.Fatal("a 1-agent account has one slot")
+	}
+	if unlimitedSlotLimit(0) != 2 || unlimitedSlotLimit(1) != 2 || unlimitedSlotLimit(2) != 4 || unlimitedSlotLimit(9) != 4 {
+		t.Fatal("unlimitedSlotLimit must map seats*2 and clamp to 4")
+	}
+	got := make(chan bool, 1)
+	go func() {
+		rel, ok := u.acquire(ctx, "one", 1, true, 5*time.Second)
+		if ok {
+			rel()
+		}
+		got <- ok
+	}()
+	time.Sleep(20 * time.Millisecond)
+	r1()
+	if !<-got {
+		t.Fatal("a waiter must take the freed slot")
+	}
+	if n := u.inFlight("one"); n != 0 {
+		t.Fatalf("in flight after release = %d", n)
+	}
+}
+
+func TestUnlimitedOneSeatAdmitGetsTwoSlots(t *testing.T) {
+	e := newUnlimitedHarness(t, 4)
+	e.mu.Lock()
+	e.agents = 1
+	e.mu.Unlock()
+	first := make(chan int, 2)
+	for i := 0; i < 2; i++ {
+		go func() { first <- e.do(unlimitedTestModel, "block", nil).Code }()
+		select {
+		case <-e.started:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("request %d did not reach the upstream", i+1)
+		}
+	}
+	rec := e.do(unlimitedTestModel, "third", map[string]string{waitForSlotHeader: "false"})
+	if rec.Code != http.StatusTooManyRequests || !strings.Contains(rec.Body.String(), "plan_slots_busy") ||
+		rec.Header().Get("X-RateLimit-Limit-Requests") != "2" {
+		t.Fatalf("third request on 1 seat: %d %s %v", rec.Code, rec.Body.String(), rec.Header())
+	}
+	close(e.release)
+	for i := 0; i < 2; i++ {
+		if code := <-first; code != http.StatusOK {
+			t.Fatalf("in-flight request: %d", code)
+		}
+	}
+}
+
+func TestUnlimitedSlowLanePacedRequestWaitsThenRuns(t *testing.T) {
+	e := newUnlimitedHarness(t, 2)
+	e.mu.Lock()
+	e.paced, e.paceMs = 2, 30
+	e.mu.Unlock()
+	start := time.Now()
+	rec := e.do(unlimitedTestModel, "hi", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("paced request must run after the wait: %d %s", rec.Code, rec.Body.String())
+	}
+	if waited := time.Since(start); waited < 60*time.Millisecond {
+		t.Fatalf("waited %s, want at least two 30ms paces", waited)
+	}
+	e.mu.Lock()
+	admits := e.admits
+	e.mu.Unlock()
+	if admits != 3 {
+		t.Fatalf("admits = %d, want 2 paced + 1 admitted", admits)
+	}
+}
+
+func TestUnlimitedSlowLaneTooLongOrOptOutReturns429(t *testing.T) {
+	old := unlimitedPaceMaxWait
+	unlimitedPaceMaxWait = 50 * time.Millisecond
+	t.Cleanup(func() { unlimitedPaceMaxWait = old })
+	e := newUnlimitedHarness(t, 2)
+	e.mu.Lock()
+	e.paced, e.paceMs = 10, 90_500
+	e.mu.Unlock()
+	rec := e.do(unlimitedTestModel, "hi", nil)
+	if rec.Code != http.StatusTooManyRequests || !strings.Contains(rec.Body.String(), "plan_slow_lane_paced") ||
+		rec.Header().Get("Retry-After") != "91" {
+		t.Fatalf("over the max wait: %d %s %v", rec.Code, rec.Body.String(), rec.Header())
+	}
+	e.mu.Lock()
+	e.paceMs = 10
+	e.mu.Unlock()
+	rec = e.do(unlimitedTestModel, "hi", map[string]string{waitForSlotHeader: "false"})
+	if rec.Code != http.StatusTooManyRequests || rec.Header().Get("Retry-After") != "1" {
+		t.Fatalf("X-Wait-For-Slot: false must not wait: %d %v", rec.Code, rec.Header())
+	}
+	// Pay-as-you-go models are never paced.
+	if rec := e.do(paygTestModel, "hi", nil); rec.Code != http.StatusOK {
+		t.Fatalf("PAYG during slow lane: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestUnlimitedPaceWaitersAreBounded(t *testing.T) {
+	var u unlimitedSlots
+	var leaves []func()
+	for i := 0; i < unlimitedMaxPaceWaitersPerAccount; i++ {
+		leave, ok := u.enterPaceWait("a")
+		if !ok {
+			t.Fatalf("pace waiter %d refused", i)
+		}
+		leaves = append(leaves, leave)
+	}
+	if _, ok := u.enterPaceWait("a"); ok {
+		t.Fatal("pace waiters past the cap must be refused")
+	}
+	if leave, ok := u.enterPaceWait("b"); !ok {
+		t.Fatal("another account has its own pace waiters")
+	} else {
+		leave()
+	}
+	leaves[0]()
+	leaves[0]() // idempotent
+	if _, ok := u.enterPaceWait("a"); !ok {
+		t.Fatal("a freed pace waiter place must be reusable")
+	}
+}
+
+func TestUnlimitedSlowLanePlanRevokedDuringPaceFails402WithoutLeak(t *testing.T) {
+	old := unlimitedPaceMaxWait
+	unlimitedPaceMaxWait = 200 * time.Millisecond
+	t.Cleanup(func() { unlimitedPaceMaxWait = old })
+	e := newUnlimitedHarness(t, 2)
+	e.mu.Lock()
+	e.paced, e.paceMs, e.revokedAfterPace = 1, 10, true
+	e.mu.Unlock()
+	rec := e.do(unlimitedTestModel, "hi", nil)
+	if rec.Code != http.StatusPaymentRequired || !strings.Contains(rec.Body.String(), "insufficient_balance") {
+		t.Fatalf("revoked/expired mid-pace: expected 402 insufficient_balance, got %d %s", rec.Code, rec.Body.String())
+	}
+	e.mu.Lock()
+	admits := e.admits
+	e.mu.Unlock()
+	if admits < 2 {
+		t.Fatalf("admits = %d, want at least 2 (paced + revoked post-wait admit)", admits)
+	}
+	e.srv.unlimitedSlots.mu.Lock()
+	leaked := len(e.srv.unlimitedSlots.accounts)
+	e.srv.unlimitedSlots.mu.Unlock()
+	if leaked != 0 {
+		t.Fatalf("leaked unlimited slot entries: %d", leaked)
+	}
+}
+
+func TestUnlimitedSlowLaneClientDisconnectDuringPaceReturnsSilentlyWithout429OrLeak(t *testing.T) {
+	e := newUnlimitedHarness(t, 2)
+	e.mu.Lock()
+	e.paced, e.paceMs = 2, 5_000
+	e.mu.Unlock()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		done <- e.doCtx(ctx, unlimitedTestModel, "hi", nil)
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		e.srv.unlimitedSlots.mu.Lock()
+		a := e.srv.unlimitedSlots.accounts["acct_unlimited"]
+		pacing := a != nil && a.pacing == 1
+		e.srv.unlimitedSlots.mu.Unlock()
+		if pacing {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	cancel()
+	var rec *httptest.ResponseRecorder
+	select {
+	case rec = <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("paced request did not abort on client disconnect")
+	}
+	if rec.Flushed || rec.Body.Len() != 0 {
+		t.Fatalf("disconnect during slow lane must not write HTTP response (no 429): code=%d body=%q", rec.Code, rec.Body.String())
+	}
+	e.srv.unlimitedSlots.mu.Lock()
+	leaked := len(e.srv.unlimitedSlots.accounts)
+	e.srv.unlimitedSlots.mu.Unlock()
+	if leaked != 0 {
+		t.Fatalf("leaked unlimited slot entries after disconnect: %d", leaked)
+	}
+}
+
+func TestUnlimitedSlowLaneDisconnectSilentAcrossMessagesAndResponses(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		path string
+		body string
+	}{
+		{
+			name: "messages",
+			path: "/v1/messages",
+			body: `{"model":"` + unlimitedTestModel + `","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`,
+		},
+		{
+			name: "responses",
+			path: "/v1/responses",
+			body: `{"model":"` + unlimitedTestModel + `","max_output_tokens":64,"input":"hi"}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newUnlimitedHarness(t, 2)
+			e.mu.Lock()
+			e.paced, e.paceMs = 2, 5_000
+			e.mu.Unlock()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			done := make(chan *httptest.ResponseRecorder, 1)
+			go func() {
+				req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body)).WithContext(ctx)
+				req.Header.Set("Authorization", "Bearer "+e.key)
+				req.Header.Set("Content-Type", "application/json")
+				rec := httptest.NewRecorder()
+				e.h.ServeHTTP(rec, req)
+				done <- rec
+			}()
+			deadline := time.Now().Add(2 * time.Second)
+			for time.Now().Before(deadline) {
+				e.srv.unlimitedSlots.mu.Lock()
+				a := e.srv.unlimitedSlots.accounts["acct_unlimited"]
+				pacing := a != nil && a.pacing == 1
+				e.srv.unlimitedSlots.mu.Unlock()
+				if pacing {
+					break
+				}
+				time.Sleep(time.Millisecond)
+			}
+			cancel()
+			var rec *httptest.ResponseRecorder
+			select {
+			case rec = <-done:
+			case <-time.After(2 * time.Second):
+				t.Fatalf("%s: paced request did not abort on disconnect", tc.name)
+			}
+			if rec.Flushed || rec.Body.Len() != 0 {
+				t.Fatalf("%s: disconnect during slow lane must not synthesize error response: code=%d body=%q", tc.name, rec.Code, rec.Body.String())
+			}
+			e.srv.unlimitedSlots.mu.Lock()
+			leaked := len(e.srv.unlimitedSlots.accounts)
+			e.srv.unlimitedSlots.mu.Unlock()
+			if leaked != 0 {
+				t.Fatalf("%s: leaked unlimited slot entries after disconnect: %d", tc.name, leaked)
+			}
+		})
+	}
+}
+
+func TestUnlimitedSlowLaneMultiModelFallbackSkipsPaceWait(t *testing.T) {
+	e := newUnlimitedHarness(t, 4)
+	e.mu.Lock()
+	e.paced, e.paceMs = 1, 5_000
+	e.mu.Unlock()
+	body := `{"models":["` + unlimitedTestModel + `","` + paygTestModel + `"],"max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+e.key)
+	req.Header.Set("Content-Type", "application/json")
+	start := time.Now()
+	rec := httptest.NewRecorder()
+	e.h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), paygTestModel) {
+		t.Fatalf("models fallback must skip pace wait and run fallback model: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if waited := time.Since(start); waited >= 500*time.Millisecond {
+		t.Fatalf("non-final fallback candidate waited %s in slow lane instead of falling back immediately", waited)
+	}
+}
+
+func TestUnlimitedNeverFailsOverToWSOnUpstreamFailure(t *testing.T) {
+	var coordChatHits int
+	coordSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/poolz":
+			writeJSON(w, http.StatusOK, map[string]any{"pool": []any{map[string]any{"id": "p1"}}})
+		case routedBillingAdmitPath:
+			var req routedBillingAdmitRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			writeJSON(w, http.StatusOK, routedBillingAdmitResponse{
+				HoldID: "hold-" + req.RequestID, AccountID: req.AccountID, RequestID: req.RequestID,
+				Model: req.Model, Funding: "prepaid", Day: req.Day, BoundCredits: 0, UnlimitedApplied: true, UnlimitedAgents: 1,
+			})
+		case routedBillingClosePath:
+			writeJSON(w, http.StatusOK, map[string]any{"settled": true, "charged_credits": 0})
+		case "/v1/chat/completions":
+			coordChatHits++
+			writeJSON(w, http.StatusOK, map[string]any{"id": "ws-1", "choices": []any{map[string]any{"message": map[string]any{"content": "from-ws"}}}})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(coordSrv.Close)
+	upstreamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	t.Cleanup(upstreamSrv.Close)
+
+	h, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(c *config.Config) {
+		c.Coordinator.BuyerURL = coordSrv.URL
+		c.Coordinator.OperatorURL = coordSrv.URL
+		c.Coordinator.ServiceToken = "svc-tok"
+		c.Settlement.JournalRecoveryGraceSeconds = 10
+		c.RouterBackend = config.RouterBackendConfig{
+			Enabled: true, BaseURL: upstreamSrv.URL, APIKey: "sk-up", TimeoutSeconds: 10,
+			MaxConcurrency: 16, PerModelConcurrency: 8, CacheKeySecret: "unlimited-cache-secret",
+			BreakerFailureThreshold: 10, BreakerCooldownSeconds: 30,
+			Models: []config.RouterBackendModelConfig{{
+				ID: unlimitedTestModel, UpstreamID: unlimitedTestModel,
+				ContextWindow: 128000, MaxOutputTokens: 4096,
+				BaseURL: upstreamSrv.URL, APIKey: "sk-up", AllowSpillover: true,
+			}},
+		}
+	})
+	key := createAccountAndKey(t, store, cfg, "acct_unl_ws")
+	for i := 0; i <= 11; i++ {
+		body := `{"model":"` + unlimitedTestModel + `","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+key)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code == http.StatusOK || coordChatHits != 0 {
+			t.Fatalf("attempt %d: UnlimitedApplied must never fail over to paid WS pool (even once allBroken trips): status=%d wsHits=%d body=%s", i+1, rec.Code, coordChatHits, rec.Body.String())
+		}
 	}
 }

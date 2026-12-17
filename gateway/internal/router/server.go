@@ -2823,6 +2823,7 @@ var gatewayRetryableByCode = map[string]bool{
 	"account_request_rate_exceeded":     true,
 	"account_concurrency_exceeded":      true,
 	"plan_slots_busy":                   true,
+	"plan_slow_lane_paced":              true,
 	"demo_concurrency_exceeded":         true,
 	"wallet_session_rate_limited":       true,
 	"wallet_session_storage_conflict":   true,

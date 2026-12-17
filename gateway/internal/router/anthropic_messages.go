@@ -233,6 +233,9 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 	adapter := newAnthropicMessagesAdapter(w, requestID(r), s.now)
 	ctx := context.WithValue(r.Context(), anthropicMessagesAdapterContextKey{}, adapter)
 	s.handleChatCompletions(adapter, r.WithContext(ctx))
+	if r.Context().Err() != nil && adapter.status == 0 && adapter.body.Len() == 0 {
+		return
+	}
 	adapter.finish()
 }
 
@@ -2964,7 +2967,7 @@ func anthropicErrorTypeFromOpenAI(openAIType, code string) string {
 		return "overloaded_error"
 	}
 	switch code {
-	case "quota_exhausted", "provisional_quota_exceeded", "allowance_exhausted", "rate_limited", "routed_backend_busy", "wallet_session_rate_limited", "account_request_rate_exceeded", "account_concurrency_exceeded", "plan_slots_busy", "demo_concurrency_exceeded":
+	case "quota_exhausted", "provisional_quota_exceeded", "allowance_exhausted", "rate_limited", "routed_backend_busy", "wallet_session_rate_limited", "account_request_rate_exceeded", "account_concurrency_exceeded", "plan_slots_busy", "plan_slow_lane_paced", "demo_concurrency_exceeded":
 		return "rate_limit_error"
 	case "no_provider_available", "routed_backend_unavailable", "provider_unavailable", "engine_unavailable", "overloaded_error", "unlimited_capacity_unavailable":
 		return "overloaded_error"

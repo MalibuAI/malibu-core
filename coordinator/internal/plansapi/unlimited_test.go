@@ -57,7 +57,8 @@ func TestPlansHandlerUnlimitedPlan(t *testing.T) {
 	}
 	u := catResp.Unlimited
 	if u.Tier != "unlimited" || u.BillingMode != "subscription_fee" || u.PriceCredits != 25_000_000 ||
-		u.MaxConcurrentSlots != 2 || len(u.CoveredModels) != 1 || u.SalesEnabled || u.SoldOut || u.AutoRenew {
+		u.MaxConcurrentSlots != 2 || u.MaxAgents != 2 || u.FairUseUnitsPerDay != 15_000_000 ||
+		u.SlowLaneStartUnitsPerHour != 0 || u.SlowLaneFloorUnitsPerHour != 0 || len(u.CoveredModels) != 1 || u.SalesEnabled || u.SoldOut || u.AutoRenew {
 		t.Fatalf("unexpected default unlimited catalog entry (want sales_enabled=false): %+v", u)
 	}
 	// Sales closed by default -> 503 plan_sales_closed.
@@ -67,12 +68,16 @@ func TestPlansHandlerUnlimitedPlan(t *testing.T) {
 
 	cfg := config.DefaultUnlimitedPlanConfig()
 	cfg.SalesEnabled = true
+	cfg.FairUseUnitsPerDay = 1_750_000
+	cfg.SlowLaneStartUnitsPerHour = 100_000
+	cfg.SlowLaneFloorUnitsPerHour = 18_000
 	store.SetUnlimitedPlanConfig(cfg)
 
 	catOn := do(http.MethodGet, "catalog", "", "")
 	_ = json.Unmarshal(catOn.Body.Bytes(), &catResp)
-	if !catResp.Unlimited.SalesEnabled {
-		t.Fatalf("expected sales_enabled=true after config enable: %+v", catResp.Unlimited)
+	if !catResp.Unlimited.SalesEnabled || catResp.Unlimited.FairUseUnitsPerDay != 1_750_000 ||
+		catResp.Unlimited.SlowLaneStartUnitsPerHour != 100_000 || catResp.Unlimited.SlowLaneFloorUnitsPerHour != 18_000 {
+		t.Fatalf("expected sales_enabled=true and slow-lane config in catalog: %+v", catResp.Unlimited)
 	}
 
 	if rec := do(http.MethodPost, "subscribe", `{"tier":"unlimited"}`, ""); rec.Code != http.StatusPaymentRequired {
@@ -82,8 +87,14 @@ func TestPlansHandlerUnlimitedPlan(t *testing.T) {
 		t.Fatalf("auto_renew must be refused, got %d", rec.Code)
 	}
 
-	seedDeposit(t, store, "acct_unl", "n1", 25_000_000, now)
-	rec := do(http.MethodPost, "subscribe", `{"tier":"unlimited"}`, "k1")
+	for _, body := range []string{`{"tier":"unlimited","agents":0}`, `{"tier":"unlimited","agents":3}`, `{"tier":"starter","agents":1}`} {
+		if rec := do(http.MethodPost, "subscribe", body, ""); rec.Code != http.StatusBadRequest || !bytes.Contains(rec.Body.Bytes(), []byte("invalid_agents")) {
+			t.Fatalf("%s: expected 400 invalid_agents, got %d %s", body, rec.Code, rec.Body.String())
+		}
+	}
+
+	seedDeposit(t, store, "acct_unl", "n1", billing.UnlimitedPriceFor(2), now)
+	rec := do(http.MethodPost, "subscribe", `{"tier":"unlimited","agents":2}`, "k1")
 	if rec.Code != http.StatusOK {
 		t.Fatalf("subscribe: %d %s", rec.Code, rec.Body.String())
 	}
@@ -91,7 +102,8 @@ func TestPlansHandlerUnlimitedPlan(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &summary); err != nil {
 		t.Fatal(err)
 	}
-	if summary.Active || summary.Unlimited == nil || !summary.Unlimited.Active || summary.Unlimited.MaxConcurrentSlots != 2 {
+	if summary.Active || summary.Unlimited == nil || !summary.Unlimited.Active || summary.Unlimited.Agents != 2 || summary.Unlimited.MaxConcurrentSlots != 4 ||
+		summary.Unlimited.FairUseUnitsPerDay != 3_500_000 {
 		t.Fatalf("unexpected summary after subscribe: %+v", summary)
 	}
 	// Idempotent retry returns 200 without a second charge.
@@ -108,7 +120,7 @@ func TestPlansHandlerUnlimitedPlan(t *testing.T) {
 	// Cap reached -> 409 plan_sold_out.
 	cfg.MaxActiveSubscribers = 1
 	store.SetUnlimitedPlanConfig(cfg)
-	seedDeposit(t, store, "acct_unl_2", "n2", 25_000_000, now)
+	seedDeposit(t, store, "acct_unl_2", "n2", billing.UnlimitedPriceCredits, now)
 	req2 := httptest.NewRequest(http.MethodPost, PlansPrefix+"subscribe", bytes.NewReader([]byte(`{"tier":"unlimited"}`)))
 	req2.Header.Set("Authorization", "Bearer gw-secret-token")
 	req2.Header.Set(AccountIDHeader, "acct_unl_2")
@@ -120,6 +132,42 @@ func TestPlansHandlerUnlimitedPlan(t *testing.T) {
 	me := do(http.MethodGet, "me", "", "")
 	if me.Code != http.StatusOK || !bytes.Contains(me.Body.Bytes(), []byte(`"fair_use_exceeded":false`)) {
 		t.Fatalf("me: %d %s", me.Code, me.Body.String())
+	}
+
+	// Renewal within the renewal window omitting agents inherits the current period's agent count (2),
+	// whereas a fresh subscriber with agents=1 gets 1 agent (2 concurrent slots).
+	now = now.Add(time.Duration(billing.PlanDurationDays-2) * 24 * time.Hour)
+	seedDeposit(t, store, "acct_unl", "n-renew", billing.UnlimitedPriceFor(2), now)
+	if rec := do(http.MethodPost, "subscribe", `{"tier":"unlimited"}`, "k-renew"); rec.Code != http.StatusOK {
+		t.Fatalf("omitted-agents renewal: %d %s", rec.Code, rec.Body.String())
+	} else {
+		var renewed billing.PlanAccountSummary
+		if err := json.Unmarshal(rec.Body.Bytes(), &renewed); err != nil {
+			t.Fatal(err)
+		}
+		if renewed.Unlimited == nil || renewed.Unlimited.Agents != 2 || renewed.Unlimited.MaxConcurrentSlots != 4 {
+			t.Fatalf("omitted-agents renewal must inherit 2 agents: %+v", renewed.Unlimited)
+		}
+	}
+
+	cfg.MaxActiveSubscribers = 10
+	store.SetUnlimitedPlanConfig(cfg)
+	seedDeposit(t, store, "acct_unl_1", "n-1", billing.UnlimitedPriceFor(1), now)
+	req1 := httptest.NewRequest(http.MethodPost, PlansPrefix+"subscribe", bytes.NewReader([]byte(`{"tier":"unlimited","agents":1}`)))
+	req1.Header.Set("Authorization", "Bearer gw-secret-token")
+	req1.Header.Set(AccountIDHeader, "acct_unl_1")
+	req1.Header.Set("Idempotency-Key", "k-1seat")
+	rec1 := httptest.NewRecorder()
+	h.ServeHTTP(rec1, req1)
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("1-seat subscribe: %d %s", rec1.Code, rec1.Body.String())
+	}
+	var oneSeat billing.PlanAccountSummary
+	if err := json.Unmarshal(rec1.Body.Bytes(), &oneSeat); err != nil {
+		t.Fatal(err)
+	}
+	if oneSeat.Unlimited == nil || oneSeat.Unlimited.Agents != 1 || oneSeat.Unlimited.MaxConcurrentSlots != 2 {
+		t.Fatalf("1-seat subscribe summary: %+v", oneSeat.Unlimited)
 	}
 }
 

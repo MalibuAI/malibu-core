@@ -622,6 +622,9 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if !attemptW.shouldRetryPreStreamFallback(r.Context(), upCtx, ledger) {
+			if r.Context().Err() != nil && attemptW.status == 0 && attemptW.buf.Len() == 0 {
+				return
+			}
 			attemptW.flushBufferedToDst()
 			return
 		}
@@ -875,10 +878,18 @@ func (s *Server) dispatchSingleModelChat(
 						s.idlessDedupe.drop(dedupeFingerprint, requestID(r))
 						return
 					}
+					if r.Context().Err() != nil && attemptW.status == 0 && attemptW.buf.Len() == 0 {
+						s.idlessDedupe.drop(dedupeFingerprint, requestID(r))
+						return
+					}
 					attemptW.flushBufferedToDst()
 				}
 				adapter := responsesAdapterFromContext(r.Context())
 				if adapter != nil {
+					if r.Context().Err() != nil && adapter.status == 0 && adapter.body.Len() == 0 {
+						s.idlessDedupe.drop(dedupeFingerprint, requestID(r))
+						return
+					}
 					adapter.finish()
 				}
 				if amAdapter := anthropicMessagesAdapterFromContext(r.Context()); amAdapter != nil && amAdapter.poisoned {

@@ -60,6 +60,7 @@ func normalizeFunnelCode(code string) string {
 		"unlimited_capacity_unavailable",
 		"account_concurrency_exceeded",
 		"plan_slots_busy",
+		"plan_slow_lane_paced",
 		"account_request_rate_exceeded",
 		"demo_concurrency_exceeded",
 		"rate_limit_exceeded",

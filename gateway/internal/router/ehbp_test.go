@@ -358,6 +358,9 @@ func TestGatewayEHBPCoordinatorAndTEERoutes(t *testing.T) {
 		}
 		rBody, _ := io.ReadAll(rResp.Body)
 		_ = rResp.Body.Close()
+		if got := rResp.Header.Get(malibuTEEHeader); got != "" {
+			t.Fatalf("TEE route error response carries %s = %q", malibuTEEHeader, got)
+		}
 		if rResp.StatusCode != http.StatusBadRequest || !bytes.Contains(rBody, []byte(enclaveCacheRouteUnsupported)) {
 			t.Fatalf("responses on enclave-cache route: status=%d body=%s", rResp.StatusCode, rBody)
 		}

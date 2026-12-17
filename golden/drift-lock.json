@@ -100,7 +100,8 @@
         "ehbp/middleware.go",
         "ehbp/tdx_binding.go",
         "gateway/internal/router/trust_tier.go",
-        "gateway/internal/router/unlimited_plan.go"
+        "gateway/internal/router/unlimited_plan.go",
+        "gateway/internal/router/malibu_tee_header.go"
       ]
     },
     "billing-settlement": {

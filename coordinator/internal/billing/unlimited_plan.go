@@ -217,11 +217,15 @@ type UnlimitedPlanSpec struct {
 	PriceCredits int64  `json:"price_credits"`
 	DurationDays int    `json:"duration_days"`
 	// MaxConcurrentSlots is the concurrent requests per seat.
-	MaxConcurrentSlots int      `json:"max_concurrent_slots"`
-	CoveredModels      []string `json:"covered_models"`
-	AutoRenew          bool     `json:"auto_renew"`
-	SalesEnabled       bool     `json:"sales_enabled"`
-	SoldOut            bool     `json:"sold_out"`
+	MaxConcurrentSlots        int      `json:"max_concurrent_slots"`
+	MaxAgents                 int      `json:"max_agents"`
+	FairUseUnitsPerDay        int64    `json:"fair_use_units_per_day"`
+	SlowLaneStartUnitsPerHour int64    `json:"slow_lane_start_units_per_hour"`
+	SlowLaneFloorUnitsPerHour int64    `json:"slow_lane_floor_units_per_hour"`
+	CoveredModels             []string `json:"covered_models"`
+	AutoRenew                 bool     `json:"auto_renew"`
+	SalesEnabled              bool     `json:"sales_enabled"`
+	SoldOut                   bool     `json:"sold_out"`
 }
 
 // UnlimitedStatus is an account's Unlimited Plan state.
@@ -636,7 +640,11 @@ SELECT max_prompt_tokens, max_output_tokens
 	if nowMs >= next {
 		return true, cur.agents, nil
 	}
-	wait := time.Duration(next-nowMs) * time.Millisecond
+	waitMs := next - nowMs
+	if maxMs := UnlimitedMaxPaceDebt.Milliseconds(); waitMs > maxMs {
+		waitMs = maxMs
+	}
+	wait := time.Duration(waitMs) * time.Millisecond
 	if wait > UnlimitedMaxPaceDebt {
 		wait = UnlimitedMaxPaceDebt
 	}
@@ -772,13 +780,22 @@ func UnlimitedPlanStaticEntry() UnlimitedPlanSpec {
 
 func unlimitedPlanEntry(cfg config.UnlimitedPlanConfig) UnlimitedPlanSpec {
 	model := unlimitedCoveredModel(cfg)
+	lim := unlimitedLimitsFor(cfg, 1)
+	var slowStart, slowFloor int64
+	if lim.slowLaneOn() {
+		slowStart, slowFloor = lim.slowStart, lim.slowFloor
+	}
 	return UnlimitedPlanSpec{
-		Tier:               UnlimitedTier,
-		BillingMode:        UnlimitedBillingMode,
-		PriceCredits:       UnlimitedPriceCredits,
-		DurationDays:       PlanDurationDays,
-		MaxConcurrentSlots: UnlimitedSlotsPerSeat,
-		CoveredModels:      []string{model},
+		Tier:                      UnlimitedTier,
+		BillingMode:               UnlimitedBillingMode,
+		PriceCredits:              UnlimitedPriceCredits,
+		DurationDays:              PlanDurationDays,
+		MaxConcurrentSlots:        UnlimitedSlotsPerSeat,
+		MaxAgents:                 UnlimitedMaxAgents,
+		FairUseUnitsPerDay:        cfg.FairUseUnitsPerDay,
+		SlowLaneStartUnitsPerHour: slowStart,
+		SlowLaneFloorUnitsPerHour: slowFloor,
+		CoveredModels:             []string{model},
 	}
 }
 

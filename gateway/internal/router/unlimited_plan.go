@@ -8,19 +8,34 @@ import (
 	"time"
 )
 
-// Unlimited Plan (SPEC-005 Appendix I.7). The coordinator decides entitlement
+// Unlimited Plan (SPEC-005 Appendix I.9). The coordinator decides entitlement
 // at admit and reports it as unlimited_applied; the gateway then:
-//   - runs the request in a per-account pool of unlimitedSlotsPerAccount
-//     slots, apart from the account's other routed traffic,
+//   - runs the request in a per-account pool of unlimitedSlotsPerSeat slots
+//     per agent (admit's unlimited_agents * 2, at most unlimitedSlotsPerAccount),
+//     apart from the account's other routed traffic,
+//   - in the slow lane (plan_slow_lane_paced), holds the request for the
+//     coordinator's wait, up to unlimitedPaceMaxWait, and admits again,
 //   - marks the upstream request X-Malibu-Traffic-Class: unlimited so the
 //     control plane only uses legs under the Unlimited cost ceiling,
 //   - never routes it to a seller offer, and
 //   - stops treating a subscriber whose balance the fee used up as a free
 //     account on the covered model.
+//
+// unlimitedPaceMaxWait bounds how long one request is held for the slow
+// lane before the gateway answers 429 with Retry-After instead (agent HTTP
+// clients time out after a few minutes). A var for tests.
+var unlimitedPaceMaxWait = 2 * time.Minute
+
 const (
-	unlimitedSlotsPerAccount      = 2
+	// unlimitedSlotsPerSeat is the concurrent slot count per Unlimited seat.
+	unlimitedSlotsPerSeat = 2
+	// unlimitedSlotsPerAccount is the largest Unlimited slot pool (2 seats x 2 streams).
+	unlimitedSlotsPerAccount      = 4
 	unlimitedMaxWaitersPerAccount = 2
-	unlimitedMaxEntitledEntries   = 4096
+	// unlimitedMaxPaceWaitersPerAccount bounds the requests one account can
+	// have held in the slow-lane wait at once; more get 429 at once.
+	unlimitedMaxPaceWaitersPerAccount = 2 * unlimitedSlotsPerAccount
+	unlimitedMaxEntitledEntries       = 4096
 	// trafficClassHeader is set by the gateway only; client copies are never
 	// forwarded because routed upstream requests carry allowlisted headers.
 	trafficClassHeader    = "X-Malibu-Traffic-Class"
@@ -53,18 +68,74 @@ func waitForUnlimitedSlot(r *http.Request) bool {
 	return true
 }
 
+// unlimitedSlotLimit is the account's Unlimited slot count for an admit
+// that reported agents seats (0 from an older coordinator: 1 legacy seat = 2).
+func unlimitedSlotLimit(agents int) int {
+	if agents < 1 {
+		return unlimitedSlotsPerSeat
+	}
+	slots := agents * unlimitedSlotsPerSeat
+	if slots > unlimitedSlotsPerAccount {
+		return unlimitedSlotsPerAccount
+	}
+	return slots
+}
+
+// waitUnlimitedPace holds a request the coordinator refused with
+// plan_slow_lane_paced for the wait it gave, then admits again, while the
+// total stays within unlimitedPaceMaxWait and the client is connected.
+// releaseSlot (idempotent) frees the general routed lease before the first
+// wait. It reports whether it released it. X-Wait-For-Slot: false opts out.
+func (s *Server) waitUnlimitedPace(r *http.Request, req routedBillingAdmitRequest, resp routedBillingAdmitResponse, admitErr *routedBillingHTTPError, releaseSlot func()) (routedBillingAdmitResponse, *routedBillingHTTPError, bool) {
+	if !waitForUnlimitedSlot(r) {
+		return resp, admitErr, false
+	}
+	leave, ok := s.unlimitedSlots.enterPaceWait(req.AccountID)
+	if !ok {
+		return resp, admitErr, false
+	}
+	defer leave()
+	deadline := time.Now().Add(unlimitedPaceMaxWait)
+	released := false
+	for admitErr != nil && admitErr.Code == "plan_slow_lane_paced" {
+		wait := admitErr.RetryAfter
+		if wait <= 0 {
+			wait = time.Second
+		}
+		if time.Now().Add(wait).After(deadline) {
+			break
+		}
+		if !released {
+			releaseSlot()
+			released = true
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-timer.C:
+		case <-r.Context().Done():
+			timer.Stop()
+			return resp, admitErr, released
+		}
+		resp, admitErr = s.admitRoutedBillingWithBalanceClamp(context.Background(), req)
+	}
+	return resp, admitErr, released
+}
+
 // unlimitedSlots is the per-account Unlimited Plan concurrency pool. Its zero
-// value is ready to use.
+// value is ready to use. Each acquire passes the account's limit (its agent
+// count), so a pool never needs resizing when a subscription changes.
 type unlimitedSlots struct {
 	mu       sync.Mutex
 	accounts map[string]*unlimitedAccountSlots
 }
 
 type unlimitedAccountSlots struct {
-	places  chan struct{}
+	inUse   int
+	wake    chan struct{} // closed and cleared when a slot frees
 	refs    int
 	waiters int
 	probing int
+	pacing  int
 }
 
 const unlimitedNegativeEntitlementTTL = 30 * time.Second
@@ -77,7 +148,7 @@ func (u *unlimitedSlots) ref(accountID string) *unlimitedAccountSlots {
 	}
 	a := u.accounts[accountID]
 	if a == nil {
-		a = &unlimitedAccountSlots{places: make(chan struct{}, unlimitedSlotsPerAccount)}
+		a = &unlimitedAccountSlots{}
 		u.accounts[accountID] = a
 	}
 	a.refs++
@@ -116,50 +187,92 @@ func (u *unlimitedSlots) tryAcquirePreAdmitProbe(accountID string) (func(), bool
 	}, true
 }
 
-// acquire takes one of the account's Unlimited slots. With wait it blocks up
+// enterPaceWait admits one more slow-lane waiter for accountID, up to
+// unlimitedMaxPaceWaitersPerAccount.
+func (u *unlimitedSlots) enterPaceWait(accountID string) (func(), bool) {
+	a := u.ref(accountID)
+	u.mu.Lock()
+	if a.pacing >= unlimitedMaxPaceWaitersPerAccount {
+		u.mu.Unlock()
+		u.unref(accountID, a)
+		return nil, false
+	}
+	a.pacing++
+	u.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			u.mu.Lock()
+			a.pacing--
+			u.mu.Unlock()
+			u.unref(accountID, a)
+		})
+	}, true
+}
+
+// acquire takes one of the account's Unlimited slots, of which there are
+// limit (clamped to [1, unlimitedSlotsPerAccount]). With wait it blocks up
 // to maxWait or until ctx ends (up to unlimitedMaxWaitersPerAccount waiters);
 // otherwise it fails at once.
-func (u *unlimitedSlots) acquire(ctx context.Context, accountID string, wait bool, maxWait time.Duration) (func(), bool) {
+func (u *unlimitedSlots) acquire(ctx context.Context, accountID string, limit int, wait bool, maxWait time.Duration) (func(), bool) {
+	if limit < 1 {
+		limit = unlimitedSlotsPerSeat
+	} else if limit > unlimitedSlotsPerAccount {
+		limit = unlimitedSlotsPerAccount
+	}
 	a := u.ref(accountID)
 	var once sync.Once
 	release := func() {
 		once.Do(func() {
-			<-a.places
+			u.mu.Lock()
+			a.inUse--
+			if a.wake != nil {
+				close(a.wake)
+				a.wake = nil
+			}
+			u.mu.Unlock()
 			u.unref(accountID, a)
 		})
 	}
-	select {
-	case a.places <- struct{}{}:
-		return release, true
-	default:
-	}
-	if !wait || maxWait <= 0 {
-		u.unref(accountID, a)
-		return nil, false
-	}
 	u.mu.Lock()
-	if a.waiters >= unlimitedMaxWaitersPerAccount {
+	if a.inUse < limit {
+		a.inUse++
+		u.mu.Unlock()
+		return release, true
+	}
+	if !wait || maxWait <= 0 || a.waiters >= unlimitedMaxWaitersPerAccount {
 		u.mu.Unlock()
 		u.unref(accountID, a)
 		return nil, false
 	}
 	a.waiters++
 	u.mu.Unlock()
-	leaveWaiter := func() {
-		u.mu.Lock()
-		a.waiters--
-		u.mu.Unlock()
-	}
 	timer := time.NewTimer(maxWait)
 	defer timer.Stop()
-	select {
-	case a.places <- struct{}{}:
-		leaveWaiter()
-		return release, true
-	case <-timer.C:
-	case <-ctx.Done():
+	for {
+		u.mu.Lock()
+		if a.inUse < limit {
+			a.inUse++
+			a.waiters--
+			u.mu.Unlock()
+			return release, true
+		}
+		if a.wake == nil {
+			a.wake = make(chan struct{})
+		}
+		woken := a.wake
+		u.mu.Unlock()
+		select {
+		case <-woken:
+			continue
+		case <-timer.C:
+		case <-ctx.Done():
+		}
+		break
 	}
-	leaveWaiter()
+	u.mu.Lock()
+	a.waiters--
+	u.mu.Unlock()
 	u.unref(accountID, a)
 	return nil, false
 }
@@ -169,7 +282,7 @@ func (u *unlimitedSlots) inFlight(accountID string) int {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	if a := u.accounts[accountID]; a != nil {
-		return len(a.places)
+		return a.inUse
 	}
 	return 0
 }

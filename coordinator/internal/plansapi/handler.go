@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"regexp"
@@ -149,6 +150,9 @@ func (h *Handler) handleSubscribe(w http.ResponseWriter, r *http.Request, accoun
 	var req struct {
 		Tier      string `json:"tier"`
 		AutoRenew *bool  `json:"auto_renew,omitempty"`
+		// Agents picks the Unlimited Plan agent count (1 or 2); omitted means
+		// 1 for a new subscription and the current count for a renewal.
+		Agents *int `json:"agents,omitempty"`
 	}
 	if err := decodeJSON(r.Body, &req); err != nil {
 		var maxErr *http.MaxBytesError
@@ -166,7 +170,19 @@ func (h *Handler) handleSubscribe(w http.ResponseWriter, r *http.Request, accoun
 	idempotencyKey := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
 	now := h.deps.Now()
 	if strings.EqualFold(strings.TrimSpace(req.Tier), billing.UnlimitedTier) {
-		h.handleSubscribeUnlimited(w, r, accountID, autoRenew, idempotencyKey, now)
+		agents := 0
+		if req.Agents != nil {
+			agents = *req.Agents
+			if agents < 1 || agents > billing.UnlimitedMaxAgents {
+				writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_agents", fmt.Sprintf("agents must be between 1 and %d", billing.UnlimitedMaxAgents))
+				return
+			}
+		}
+		h.handleSubscribeUnlimited(w, r, accountID, agents, autoRenew, idempotencyKey, now)
+		return
+	}
+	if req.Agents != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_agents", "agents applies only to the Unlimited plan")
 		return
 	}
 	if _, err := h.deps.Store.SubscribePlanWithIdempotency(r.Context(), accountID, req.Tier, autoRenew, idempotencyKey, now); err != nil {
@@ -198,12 +214,12 @@ func (h *Handler) handleSubscribe(w http.ResponseWriter, r *http.Request, accoun
 
 // handleSubscribeUnlimited charges one Unlimited Plan period. V1 has
 // no automatic renewal, so auto_renew: true is refused.
-func (h *Handler) handleSubscribeUnlimited(w http.ResponseWriter, r *http.Request, accountID string, autoRenew bool, idempotencyKey string, now time.Time) {
+func (h *Handler) handleSubscribeUnlimited(w http.ResponseWriter, r *http.Request, accountID string, agents int, autoRenew bool, idempotencyKey string, now time.Time) {
 	if autoRenew {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "auto_renew_unsupported", "The Unlimited plan does not renew automatically; renew it within 7 days of the end of the period")
 		return
 	}
-	if _, err := h.deps.Store.SubscribeUnlimited(r.Context(), accountID, idempotencyKey, now); err != nil {
+	if _, err := h.deps.Store.SubscribeUnlimitedAgents(r.Context(), accountID, agents, idempotencyKey, now); err != nil {
 		switch {
 		case errors.Is(err, billing.ErrPlanInvalidInput):
 			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_plan_tier", err.Error())

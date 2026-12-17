@@ -1047,7 +1047,11 @@ type routedBillingAdmitResponse struct {
 	WholesaleApplied  bool   `json:"wholesale_applied,omitempty"`
 	// UnlimitedApplied marks a zero-bound Unlimited Plan hold (SPEC-005
 	// Appendix I); unlimited_plan.go applies its gateway rules.
-	UnlimitedApplied            bool   `json:"unlimited_applied,omitempty"`
+	UnlimitedApplied bool `json:"unlimited_applied,omitempty"`
+	// UnlimitedAgents is the subscription's agent count on an Unlimited
+	// admit: the account's Unlimited slot limit (0 from an older
+	// coordinator means unlimitedSlotsPerAccount).
+	UnlimitedAgents             int    `json:"unlimited_agents,omitempty"`
 	PromptRatePerMtok           int64  `json:"prompt_rate_per_mtok"`
 	PromptCacheHitRatePerMtok   int64  `json:"prompt_cache_hit_rate_per_mtok"`
 	CompletionRateMtok          int64  `json:"completion_rate_per_mtok"`
@@ -1134,6 +1138,8 @@ type routedBillingHTTPError struct {
 	Message   string
 	RawStatus int
 	RawCode   string
+	// RetryAfter is the coordinator's wait on plan_slow_lane_paced.
+	RetryAfter time.Duration
 }
 
 func (e *routedBillingHTTPError) Error() string {
@@ -1382,13 +1388,23 @@ func (s *Server) callRoutedBillingJSON(ctx context.Context, path string, payload
 	}
 	var env struct {
 		Error struct {
-			Type    string `json:"type"`
-			Code    string `json:"code"`
-			Message string `json:"message"`
+			Type         string `json:"type"`
+			Code         string `json:"code"`
+			Message      string `json:"message"`
+			RetryAfterMs int64  `json:"retry_after_ms"`
 		} `json:"error"`
 	}
 	_ = json.Unmarshal(call.body, &env)
 	switch env.Error.Code {
+	case "plan_slow_lane_paced":
+		ms := env.Error.RetryAfterMs
+		if ms <= 0 {
+			ms = 1000
+		} else if ms > 3_600_000 {
+			ms = 3_600_000
+		}
+		wait := time.Duration(ms) * time.Millisecond
+		return &routedBillingHTTPError{Status: http.StatusTooManyRequests, Type: "rate_limit_exceeded", Code: "plan_slow_lane_paced", Message: "Unlimited plan daily full-speed allowance used; the slow lane admits the next request after Retry-After", RawStatus: call.status, RawCode: env.Error.Code, RetryAfter: wait}
 	case "routed_model_unpriced":
 		return &routedBillingHTTPError{Status: http.StatusBadRequest, Type: "invalid_request_error", Code: "routed_model_unpriced", Message: "Routed model has no active pricing", RawStatus: call.status, RawCode: env.Error.Code}
 	case "insufficient_balance", "key_budget_exceeded", "allowance_exhausted":
@@ -1399,7 +1415,7 @@ func (s *Server) callRoutedBillingJSON(ctx context.Context, path string, payload
 	case "routed_model_billing_unsupported":
 		return &routedBillingHTTPError{Status: http.StatusForbidden, Type: "permission_error", Code: "routed_model_billing_unsupported", Message: "Account billing mode is unsupported on routed models", RawStatus: call.status, RawCode: env.Error.Code}
 	case "plan_slots_busy":
-		return &routedBillingHTTPError{Status: http.StatusTooManyRequests, Type: "rate_limit_exceeded", Code: "plan_slots_busy", Message: "Both Unlimited plan agent slots are busy; retry when one finishes", RawStatus: call.status, RawCode: env.Error.Code}
+		return &routedBillingHTTPError{Status: http.StatusTooManyRequests, Type: "rate_limit_exceeded", Code: "plan_slots_busy", Message: "All Unlimited plan agent slots are busy; retry when one finishes", RawStatus: call.status, RawCode: env.Error.Code}
 	case "routed_hold_conflict":
 		return &routedBillingHTTPError{Status: http.StatusConflict, Type: "invalid_request_error", Code: "duplicate_request_id", Message: "Request ID has already been used", RawStatus: call.status, RawCode: env.Error.Code}
 	case "routed_hold_not_found":
@@ -3254,7 +3270,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		}
 	}
 
-	admitResp, admitErr := s.admitRoutedBillingWithBalanceClamp(context.Background(), routedBillingAdmitRequest{
+	admitReq := routedBillingAdmitRequest{
 		AccountID:            subject.AccountID,
 		RequestID:            reqID,
 		Model:                modelCfg.ID,
@@ -3264,7 +3280,20 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		MaxOutputTokensBound: effectiveMaxTokens,
 		KeyID:                subject.KeyID,
 		VideoInput:           videoMeter,
-	})
+	}
+	admitResp, admitErr := s.admitRoutedBillingWithBalanceClamp(context.Background(), admitReq)
+	// paceReleasedLease is set when the slow-lane wait gave the general
+	// routed lease back; a request that is then admitted as a normal billed
+	// request must win it again before dispatch (non-Unlimited branch below).
+	var paceReleasedLease bool
+	if admitErr != nil && admitErr.Code == "plan_slow_lane_paced" {
+		// Unlimited slow lane: the coordinator refused with no hold and
+		// said when the next request is admitted. Hold the request that
+		// long (bounded) instead of failing it, so agents slow down rather
+		// than stop. The general routed lease is released while waiting so
+		// a paced account never pins global, model or account slots.
+		admitResp, admitErr, paceReleasedLease = s.waitUnlimitedPace(r, admitReq, admitResp, admitErr, releaseSlot)
+	}
 	if admitErr != nil {
 		// Only a definite 4xx refusal proves no hold exists. A transport
 		// failure, coordinator 5xx or unreadable response may have created a
@@ -3287,6 +3316,10 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			return true
 		}
 		releaseUncommittedClaim()
+		if r.Context().Err() != nil {
+			demand.markTerminalOutcome(0, 0, "client_disconnect", true)
+			return true
+		}
 		if spillover {
 			return false
 		}
@@ -3296,6 +3329,9 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		}
 		if admitErr.Code == "plan_slots_busy" {
 			setConcurrencyRateLimitHeaders(w, unlimitedSlotsPerAccount, 0, concurrencyRetryAfterSeconds, s.now())
+		}
+		if admitErr.Code == "plan_slow_lane_paced" {
+			w.Header().Set("Retry-After", strconv.FormatInt(int64((admitErr.RetryAfter+time.Second-1)/time.Second), 10))
 		}
 		demand.markGatewayFailure(admitErr.Status, admitErr.Code)
 		writeError(w, admitErr.Status, admitErr.Type, admitErr.Code, admitErr.Message)
@@ -3478,16 +3514,17 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			writeError(w, http.StatusServiceUnavailable, "server_error", "unlimited_capacity_unavailable", "Unlimited plan capacity is temporarily unavailable")
 			return true
 		}
-		releaseUnlimited, ok := s.unlimitedSlots.acquire(r.Context(), subject.AccountID, waitForUnlimitedSlot(r), s.modelSlotWait)
+		unlimitedLimit := unlimitedSlotLimit(admitResp.UnlimitedAgents)
+		releaseUnlimited, ok := s.unlimitedSlots.acquire(r.Context(), subject.AccountID, unlimitedLimit, waitForUnlimitedSlot(r), s.modelSlotWait)
 		if !ok {
 			closeHold(0, 0, 0, false, "unlimited_slots_busy")
 			if r.Context().Err() != nil {
 				demand.markTerminalOutcome(0, 0, "client_disconnect", true)
 				return true
 			}
-			setConcurrencyRateLimitHeaders(w, unlimitedSlotsPerAccount, 0, concurrencyRetryAfterSeconds, s.now())
+			setConcurrencyRateLimitHeaders(w, unlimitedLimit, 0, concurrencyRetryAfterSeconds, s.now())
 			demand.markGatewayFailure(http.StatusTooManyRequests, "plan_slots_busy")
-			writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "plan_slots_busy", "Both Unlimited plan agent slots are busy; retry when one finishes")
+			writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "plan_slots_busy", "All Unlimited plan agent slots are busy; retry when one finishes")
 			return true
 		}
 		defer releaseUnlimited()
@@ -3510,6 +3547,22 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			demand.markGatewayFailure(http.StatusTooManyRequests, "account_concurrency_exceeded")
 			writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "account_concurrency_exceeded", "Account concurrency limit exceeded")
 			return true
+		}
+		if paceReleasedLease {
+			// Rare: the plan ended during a slow-lane wait, so this is now
+			// a normal billed request whose lease was given back. Win it
+			// again or refuse; never dispatch a billed request without one.
+			rel, code, ok := s.routerBackend.acquireSlots(modelCfg.ID, subject.AccountID, accountConc)
+			if !ok {
+				closeHold(0, 0, 0, false, code)
+				if code == "account_concurrency_exceeded" {
+					setConcurrencyRateLimitHeaders(w, accountConc, 0, concurrencyRetryAfterSeconds, s.now())
+				}
+				demand.markGatewayFailure(http.StatusTooManyRequests, code)
+				writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", code, "Routed backend concurrency limit reached")
+				return true
+			}
+			defer rel()
 		}
 	}
 

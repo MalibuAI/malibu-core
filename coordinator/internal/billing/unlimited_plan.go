@@ -1193,8 +1193,6 @@ SELECT COUNT(*), COALESCE(SUM(r.restore_credits), 0),
 				return fmt.Errorf("unlimited plan: revoke idempotency lookup: %w", err)
 			}
 			if n > 0 {
-				// A balance row stores the restore choice. Card rows store 0 and use the
-				// suffix only when that choice restores credits. One call writes both.
 				restoreMismatch := in.RestoreCredits != (askedRestore == 1)
 				if balanceRows > 0 {
 					restoreMismatch = in.RestoreCredits != (minRestore > 0)

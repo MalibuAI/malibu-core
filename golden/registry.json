@@ -227,6 +227,7 @@
         "gateway/internal/router/request_field_validation.go",
         "gateway/internal/router/stream_ordering.go",
         "gateway/internal/router/stream_fsm.go",
+        "gateway/internal/router/stream_line_reader.go",
         "gateway/cmd/tee-router/main.go",
         "gateway/cmd/tee-router/enclave_cache.go",
         "gateway/cmd/tee-router/keyfile_disk.go",

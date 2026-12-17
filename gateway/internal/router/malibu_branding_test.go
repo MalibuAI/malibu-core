@@ -392,3 +392,42 @@ func TestMalibuAliasSemanticHeadersHashMatchesLegacy(t *testing.T) {
 		}
 	}
 }
+
+// malibu-core#338: every upstream X-Malibu-* response header is dropped on the
+// buyer path unless allowlisted, so an upstream cannot pose as a gateway-set
+// trust, privacy or billing claim. Gateway-set values already on dst survive.
+func TestCopyCleanHeadersDropsUpstreamMalibuNamespace(t *testing.T) {
+	spoofed := []string{
+		"X-Malibu-Trust", "X-Malibu-TEE", "X-Malibu-Privacy-Mode", "X-Malibu-EHBP-Boundary",
+		"X-Malibu-Video-Credits", "X-Malibu-Usage-Prompt-Tokens", "X-Malibu-Unserved-Tools",
+		"X-Malibu-Made-Up-Claim", "x-malibu-lowercase",
+	}
+	src := http.Header{}
+	for _, k := range spoofed {
+		src[k] = []string{"spoofed"}
+	}
+	src.Set("Content-Type", "application/json")
+	src.Set("X-Upstream-Other", "kept")
+	for _, copyFn := range []func(dst, src http.Header){copyCleanHeaders, copyCleanHeadersWithoutPoolModelDisclosure, copyReceiptEligibleHeaders, copyReceiptEligibleHeadersWithoutPoolModelDisclosure} {
+		dst := http.Header{}
+		dst.Set(malibuTrustHeader, "tee")
+		copyFn(dst, src)
+		for _, k := range spoofed {
+			if k == malibuTrustHeader {
+				continue
+			}
+			if v := dst.Values(k); len(v) != 0 {
+				t.Fatalf("upstream %s reached buyer: %v", k, v)
+			}
+		}
+		if v := dst.Values(malibuTrustHeader); len(v) != 1 || v[0] != "tee" {
+			t.Fatalf("gateway-set %s changed: %v", malibuTrustHeader, v)
+		}
+		if dst.Get("Content-Type") != "application/json" || dst.Get("X-Upstream-Other") != "kept" {
+			t.Fatalf("non-Malibu headers dropped: %v", dst)
+		}
+	}
+	if !isUpstreamMalibuResponseHeaderDropped("X-Malibu-Anything") || isUpstreamMalibuResponseHeaderDropped("X-MalibuX") {
+		t.Fatal("namespace match wrong")
+	}
+}

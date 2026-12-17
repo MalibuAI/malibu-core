@@ -4219,6 +4219,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		} else if admitResp.VideoPricingMode != "" {
 			w.Header().Set(videoPricingModeHeader, admitResp.VideoPricingMode)
 		}
+		s.stampRoutedMalibuTEEHeader(w.Header(), modelCfg, endpoint, servedSeller != nil)
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(http.StatusOK)
@@ -4258,6 +4259,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 	if admitResp.VideoPricingMode != "" {
 		w.Header().Set(videoPricingModeHeader, admitResp.VideoPricingMode)
 	}
+	s.stampRoutedMalibuTEEHeader(w.Header(), modelCfg, endpoint, servedSeller != nil)
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)

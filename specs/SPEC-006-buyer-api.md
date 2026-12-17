@@ -1,7 +1,9 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.135 (2026-12-17, public `GET /v1/speed`)
+**Version:** 0.9.136 (2026-12-17, `X-Malibu-TEE` and gateway-owned `X-Malibu-*` responses)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.54, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.136 (2026-12-17, Related: MalibuAI/malibu-core#294, MalibuAI/malibu-core#338):** Add `SPEC-006-R039` and §5.4.8. (1) Every response served by a model's attested TEE route carries `X-Malibu-TEE`: `v=1`, then `ehbp=rfc9458; attestation=client-verify` (EHBP-sealed) or `ehbp=none; attestation=none` (plain HTTPS), then `upstream=tls-unmeasured`; clients ignore unknown keys and values and do not depend on order. The gateway never claims a verified attestation (SPEC-054 §1); a plaintext request to a `-tee` model that fails over to a non-TEE leg carries no header. `X-Malibu-TEE` joins `Access-Control-Expose-Headers`. (2) The `X-Malibu-*` response namespace is gateway-owned: the coordinator response copy drops every upstream `X-Malibu-*` header unless it is on an allowlist, which is empty.
 
 **Change log v0.9.135 (2026-12-17):** Add unauthenticated `GET /v1/speed` (and `HEAD`), the Unlimited Plan landing-page speed strip. It reports the rolling 24h `median_tok_s` (p50 decode rate, one decimal), `p50_ttft_ms`, `p95_ttft_ms`, `window_hours` (`24`), `sample_count` (successful requests in the window), `model` (canonical public model ID) and `updated_at` for the Unlimited Plan's covered model only (first `unlimited.covered_models` entry of the plans catalog, read through the gateway's existing 5-minute plans catalog cache). Values come from the same bounded in-memory per-gateway-instance aggregator as `GET /v1/stats/models` (no new hot-path writes, no database read); the three metric fields are omitted, never `0` or `null`, below 20 samples. **What the numbers measure:** model-wide timings of one served upstream attempt of the covered model, pooled across every traffic class on that model (pay-as-you-go included) and every upstream leg that served it, including legs Unlimited traffic may not use; they exclude Unlimited slot waits, the slow-lane pace hold (up to 2 minutes) and failed failover attempts, and are not an Unlimited-only series. The encoded answer is cached for 60s (`Cache-Control: public, max-age=60, s-maxage=60, stale-while-revalidate=60`) and refreshed by one in-flight refresh outside the cache lock, during which readers get the stale answer (a reader with none waits for the refresh or its own cancellation, and a reader that stops waiting gets a `Cache-Control: no-store` `503`), is CORS-enabled for the configured origins, shares the per-IP public stats rate limit, and carries no prompts, account, IP, provider or upstream identifiers. When the catalog cannot be read (transport error, non-`200`, or an unparseable body) it keeps using the last covered model it resolved; a catalog that answers with an empty `covered_models` clears that model and publishes no model or metrics. With no model it answers `503` `speed_unavailable` (new retryable code, `writeError` envelope with `retryable: true` and `param`, `Retry-After`), cached for 15s.
 
@@ -741,6 +743,10 @@ changing them:
   folding with fail-closed conflict rejection, response mirrors, internal
   namespace stripping and `owned_by: malibu` (v0.9.134,
   `Related: MalibuAI/malibu-core#40`).
+- `SPEC-006-R039` — `X-Malibu-TEE` boundary disclosure on attested TEE
+  route responses and gateway-owned `X-Malibu-*` response namespace
+  (§5.4.8, v0.9.136, `Related: MalibuAI/malibu-core#294`,
+  `MalibuAI/malibu-core#338`).
 - `SPEC-006-R036` — Signed RAM-only dynamic gateway runtime policy plane:
   decoupled operational tuning knobs (`macprovider.gateway-policy.v1`),
   domain-separated Ed25519 verification, monotonic anti-rollback, enclave
@@ -2443,6 +2449,34 @@ empty or unknown value is `400` `invalid_trust_header`.
 The prompt still reaches the gateway in plaintext over TLS unless the client
 uses EHBP; `tee` limits where the gateway sends it, and does not by itself
 hide it from the gateway.
+
+#### 5.4.8 `X-Malibu-TEE` and the gateway-owned `X-Malibu-*` namespace (`SPEC-006-R039`)
+
+A response served by a model's attested TEE route (§5.4.7 item 2) carries
+`X-Malibu-TEE`, `key=value` pairs joined by `"; "`. Version 1 sends `v=1`
+first, then the pairs below. Clients MUST ignore unknown keys and unknown
+values, MUST NOT depend on the order of the pairs after `v`, and MUST read a
+missing header as unknown, not as "not a TEE route" (mixed gateway versions
+and idempotent replays omit it).
+
+| Key | Values | Meaning |
+|---|---|---|
+| `v` | `1` | Grammar version. |
+| `ehbp` | `rfc9458`, `none` | Bodies sealed end to end with RFC 9458 EHBP (SPEC-054), or plain HTTPS. |
+| `attestation` | `client-verify`, `none` | `client-verify` (sealed only): the body was encrypted to a key bound to the route's Intel TDX attestation at `/v1/ehbp/attestation`, which a client verifies itself (SPEC-054 §5). The gateway never sends `verified`; SDKs report their own verification result separately and do not rewrite this header. `none` (plain HTTPS): the plaintext crossed the gateway, so the route's attestation says nothing about this request's path. |
+| `upstream` | `tls-unmeasured` | Inside the enclave the decrypted request goes over TLS to an inference host whose code is not measured. `gpu-tee-attested` is reserved for GPU-TEE attestation (malibu-core#18). |
+
+A plaintext request carries it only when the leg that served it has the
+scheme and host of the model's `ehbp_upstream_url`; a `-tee` model that fails
+over to another leg, a seller-served response, a provider-boundary EHBP
+response, an error response and every other route carry none. On the TEE
+EHBP path `X-Malibu-EHBP-Boundary` is always `proxy`. The value has no host, supplier or
+account identifier.
+
+Buyer responses carry only gateway-set `X-Malibu-*` headers. When the gateway
+copies a coordinator response, it drops every upstream `X-Malibu-*` header
+that is not on an explicit allowlist (empty in v0.9.136), so an upstream
+cannot pose as a gateway trust, privacy or billing claim.
 
 ### 5.4a `POST /v1/messages` experimental facade
 

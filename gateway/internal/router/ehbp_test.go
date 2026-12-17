@@ -254,6 +254,9 @@ func TestGatewayEHBPCoordinatorAndTEERoutes(t *testing.T) {
 	if cResp.StatusCode != http.StatusOK || !bytes.Contains(cPlain, []byte(coordReply)) {
 		t.Fatalf("coord EHBP status=%d body=%s", cResp.StatusCode, cPlain)
 	}
+	if got := cResp.Header.Get(malibuTEEHeader); got != "" {
+		t.Fatalf("provider-boundary EHBP response carries %s = %q", malibuTEEHeader, got)
+	}
 	if cResp.Header.Get(ehbpBoundaryHeader) != "provider" {
 		t.Fatalf("expected boundary=provider, got %q", cResp.Header.Get(ehbpBoundaryHeader))
 	}
@@ -315,6 +318,9 @@ func TestGatewayEHBPCoordinatorAndTEERoutes(t *testing.T) {
 	if tResp.Header.Get(ehbpBoundaryHeader) != "proxy" {
 		t.Fatalf("expected boundary=proxy, got %q", tResp.Header.Get(ehbpBoundaryHeader))
 	}
+	if got := tResp.Header.Get(malibuTEEHeader); got != "v=1; ehbp=rfc9458; attestation=client-verify; upstream=tls-unmeasured" {
+		t.Fatalf("EHBP tee response %s = %q", malibuTEEHeader, got)
+	}
 	if routedAdmitCalls.Load() != 1 || routedCloseCalls.Load() != 1 {
 		t.Fatalf("expected routed billing admit=1 close=1, got %d/%d", routedAdmitCalls.Load(), routedCloseCalls.Load())
 	}
@@ -352,6 +358,9 @@ func TestGatewayEHBPCoordinatorAndTEERoutes(t *testing.T) {
 		}
 		rBody, _ := io.ReadAll(rResp.Body)
 		_ = rResp.Body.Close()
+		if got := rResp.Header.Get(malibuTEEHeader); got != "" {
+			t.Fatalf("TEE route error response carries %s = %q", malibuTEEHeader, got)
+		}
 		if rResp.StatusCode != http.StatusBadRequest || !bytes.Contains(rBody, []byte(enclaveCacheRouteUnsupported)) {
 			t.Fatalf("responses on enclave-cache route: status=%d body=%s", rResp.StatusCode, rBody)
 		}

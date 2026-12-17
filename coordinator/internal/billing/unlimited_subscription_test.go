@@ -266,8 +266,8 @@ func TestUnlimitedCardAdmitScopingAndGuards(t *testing.T) {
 
 func TestUnlimitedRevocationDisabledRollsBackAndSecondLiveStatus(t *testing.T) {
 	s, ctx, now := uSetup(t)
-	uCfg(s, false, false, false)
 	uMint(t, s, uInv("iro", "sro", "aro", "pro", now), now)
+	uCfg(s, false, false, false) // turned off after the subscription started
 	ok(t, e2(s.RevokeUnlimitedSubscriptionPayment(ctx, "ero", "charge.refunded", "pro", UnlimitedRevokeReasonStripeRefund, uMn(now, 1))), ErrUnlimitedRevocationDisabled)
 	ok(t, e2(s.RecordUnlimitedSubscriptionDispute(ctx, "edr", "dpr", "pro", 1, uMn(now, 1))), ErrUnlimitedRevocationDisabled)
 	if uQ(t, s, `SELECT COUNT(*) FROM prepaid_stripe_events`)+uQ(t, s, `SELECT COUNT(*) FROM prepaid_stripe_disputes`) != 0 || uBal(t, s, "aro").StripeBlocked() {

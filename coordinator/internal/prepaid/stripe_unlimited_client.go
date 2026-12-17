@@ -179,6 +179,20 @@ type stripeInvoice struct {
 	} `json:"lines"`
 }
 
+// chargeReversed reports whether the expanded charge was refunded (in any
+// amount) or disputed. A Stripe invoice stays paid after either.
+func (inv stripeInvoice) chargeReversed() bool {
+	var ch struct {
+		Refunded       bool  `json:"refunded"`
+		AmountRefunded int64 `json:"amount_refunded"`
+		Disputed       bool  `json:"disputed"`
+	}
+	if len(inv.Charge) == 0 || inv.Charge[0] != '{' || json.Unmarshal(inv.Charge, &ch) != nil {
+		return false
+	}
+	return ch.Refunded || ch.AmountRefunded > 0 || ch.Disputed
+}
+
 // cardFingerprint reads the expanded charge's card fingerprint.
 func (inv stripeInvoice) cardFingerprint() string {
 	var ch struct {

@@ -467,8 +467,9 @@ func (s *Service) handleUnlimitedSubscriptionEvent(ctx context.Context, eventID,
 // healUnlimitedLatestInvoice mints the subscription's latest invoice when it
 // is paid but missing from the ledger, for example because its invoice.paid
 // event reached a Coordinator colour that predates card subscriptions and
-// acknowledged it without applying it. Stripe sends a subscription event on
-// every renewal, so a dropped invoice is picked up at the next one.
+// acknowledged it without applying it. It only sees the latest invoice, so
+// it helps when that invoice's other events reach a current colour;
+// resending the dropped invoice.paid from Stripe is the main recovery.
 func (s *Service) healUnlimitedLatestInvoice(ctx context.Context, us UnlimitedCardStore, eventID string, st stripeSubscription) unlimitedEventResult {
 	done := unlimitedEventResult{handled: true}
 	invID := st.latestInvoiceID()
@@ -494,7 +495,10 @@ func (s *Service) healUnlimitedLatestInvoice(ctx context.Context, us UnlimitedCa
 	}
 	s.cfg.Logger.Warn().Str("event_id", eventID).Str("invoice_id", invID).Str("subscription_id", st.ID).Msg("unlimited webhook: paid invoice missing from the ledger; applying it")
 	if res := s.handleUnlimitedInvoicePaid(ctx, eventID, invID); res.status != 0 {
-		return res
+		// The subscription state is already synced; the invoice's own
+		// invoice.paid retries (or an operator resend) carry the fix, so a
+		// stuck invoice never holds subscription events hostage.
+		s.cfg.Logger.Error().Str("event_id", eventID).Str("invoice_id", invID).Str("subscription_id", st.ID).Int("status", res.status).Str("code", res.code).Msg("unlimited webhook: could not apply the latest invoice; left for invoice.paid retry")
 	}
 	return done
 }
@@ -537,6 +541,12 @@ func (s *Service) handleUnlimitedInvoicePaid(ctx context.Context, eventID, invoi
 	}
 	now := s.now().UTC()
 	seatInvoice := inv.BillingReason == "subscription_update"
+	if inv.chargeReversed() {
+		// The payment was refunded or disputed before the ledger saw the
+		// invoice (a dropped or retried event): it never grants, and the
+		// money is already back with the buyer or in dispute.
+		return s.rejectUnlimitedInvoice(ctx, us, eventID, "charge refunded or disputed", in, st, !seatInvoice, false)
+	}
 	var reject string
 	switch {
 	case !strings.EqualFold(inv.Currency, "usd") || inv.Lines.HasMore:
@@ -569,7 +579,7 @@ func (s *Service) handleUnlimitedInvoicePaid(ctx context.Context, eventID, invoi
 		return unlimitedFail(errors.New(reject))
 	}
 	if reject != "" {
-		return s.rejectUnlimitedInvoice(ctx, us, eventID, reject, in, st, !seatInvoice)
+		return s.rejectUnlimitedInvoice(ctx, us, eventID, reject, in, st, !seatInvoice, true)
 	}
 	if inv.AmountPaid > 0 {
 		grant, err := us.GetUnlimitedInvoiceGrant(ctx, inv.ID)
@@ -601,7 +611,7 @@ func (s *Service) handleUnlimitedInvoicePaid(ctx context.Context, eventID, invoi
 // stored without a grant, refunded, and (unless it is a seat invoice) its
 // subscription is ended in Stripe, since the next renewal would fail the same
 // way. Periods already granted keep their end dates.
-func (s *Service) rejectUnlimitedInvoice(ctx context.Context, us UnlimitedCardStore, eventID, reason string, in billing.UnlimitedInvoiceInput, st stripeSubscription, cancel bool) unlimitedEventResult {
+func (s *Service) rejectUnlimitedInvoice(ctx context.Context, us UnlimitedCardStore, eventID, reason string, in billing.UnlimitedInvoiceInput, st stripeSubscription, cancel, refund bool) unlimitedEventResult {
 	s.cfg.Logger.Error().Str("event_id", eventID).Str("invoice_id", in.InvoiceID).Str("subscription_id", st.ID).Str("account_id", in.AccountID).Int64("amount_cents", in.AmountCents).Str("reason", reason).Msg("unlimited webhook: invoice can never grant; refunding")
 	if err := us.RecordUnlimitedInvoiceRejected(ctx, in, s.now().UTC()); err != nil {
 		return unlimitedFail(err)
@@ -613,7 +623,7 @@ func (s *Service) rejectUnlimitedInvoice(ctx context.Context, us UnlimitedCardSt
 		s.cfg.Logger.Error().Str("event_id", eventID).Str("invoice_id", in.InvoiceID).Msg("unlimited webhook: rejected invoice was already granted; left in place")
 		return unlimitedEventResult{handled: true}
 	}
-	if in.PaymentIntentID != "" && in.AmountCents > 0 {
+	if refund && in.PaymentIntentID != "" && in.AmountCents > 0 {
 		if err := s.stripeClient.RefundPaymentIntent(ctx, in.PaymentIntentID, "unlim-refund:"+in.InvoiceID); err != nil {
 			var apiErr *stripeAPIError
 			if !errors.As(err, &apiErr) || apiErr.Code != "charge_already_refunded" {

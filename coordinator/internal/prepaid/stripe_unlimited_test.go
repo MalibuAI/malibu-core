@@ -485,3 +485,35 @@ func TestUnlimitedSubscriptionEventAppliesDroppedPaidInvoice(t *testing.T) {
 		t.Fatalf("refunds %v", fake.refunds)
 	}
 }
+
+func TestUnlimitedReversedChargeNeverGrants(t *testing.T) {
+	svc, store, fake, now := newUnlimitedTestService(t)
+	ctx := context.Background()
+	end := now.Add(30 * 24 * time.Hour)
+	fake.addSub("sub_v", "acct_v", "monthly", "active", 1, *now, end)
+	fake.addInvoice("in_v", "sub_v", "acct_v", "pi_v", "subscription_create", "fp_v", billing.UnlimitedMonthlyCentsPerSeat, 1, *now, end)
+	fake.mu.Lock()
+	fake.subs["sub_v"]["latest_invoice"] = "in_v"
+	fake.invoices["in_v"]["charge"].(map[string]any)["disputed"] = true
+	fake.mu.Unlock()
+	// The invoice was disputed before the ledger saw it; a later subscription
+	// event (or a resent invoice.paid) must not grant it.
+	if rec := postStripeEvent(t, svc, *now, "evt_v1", "customer.subscription.updated", map[string]any{"id": "sub_v"}); rec.Code != 200 {
+		t.Fatalf("subscription.updated %d %s", rec.Code, rec.Body)
+	}
+	if rec := postStripeEvent(t, svc, *now, "evt_v2", "invoice.paid", map[string]any{"id": "in_v"}); rec.Code != 200 {
+		t.Fatalf("invoice.paid %d %s", rec.Code, rec.Body)
+	}
+	if st, _ := store.GetUnlimitedStatus(ctx, "acct_v", *now); st.Active {
+		t.Fatal("a disputed payment must not grant")
+	}
+	if g, _ := store.GetUnlimitedInvoiceGrant(ctx, "in_v"); !g.Found || g.Granted {
+		t.Fatalf("grant %+v", g)
+	}
+	if len(fake.refunds) != 0 {
+		t.Fatalf("a disputed charge must not be refunded again: %v", fake.refunds)
+	}
+	if len(fake.deleted) == 0 || fake.deleted[0] != "sub_v" {
+		t.Fatalf("deleted %v", fake.deleted)
+	}
+}

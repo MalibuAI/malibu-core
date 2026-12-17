@@ -1166,7 +1166,7 @@ func (s *Store) RevokeUnlimited(ctx context.Context, in RevokeUnlimitedInput, no
 	in.Reason = strings.TrimSpace(in.Reason)
 	in.IdempotencyKey = strings.TrimSpace(in.IdempotencyKey)
 	if in.AccountID == "" || in.ChargeID < 0 || !IsOperatorUnlimitedRevokeReason(in.Reason) ||
-		len(in.IdempotencyKey) > maxPlanIdempotencyKeyLen ||
+		len(in.IdempotencyKey) > maxPlanIdempotencyKeyLen || strings.ContainsRune(in.IdempotencyKey, '\x1f') ||
 		(in.Reason == UnlimitedRevokeReasonOperatorConvertPAYG && !in.RestoreCredits) {
 		return RevokeUnlimitedResult{}, ErrPlanInvalidInput
 	}

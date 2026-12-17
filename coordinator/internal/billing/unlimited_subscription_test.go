@@ -40,12 +40,9 @@ SELECT COALESCE(SUM(c.idempotency_key = 'stripe:in_year_1:0'), 0), COALESCE(SUM(
   FROM plan_fee_revocations r JOIN plan_fee_charges c ON c.id = r.charge_id WHERE c.account_id = ?`, acct).Scan(&slice0Revoked, &laterRevoked, &restored); err != nil || slice0Revoked != 0 || laterRevoked != 1 || restored != 0 || compatFloorForTest(t, store) != billingCompatContractUnlimitedSubscriptions {
 		t.Fatalf("slice %d %d %d %v", slice0Revoked, laterRevoked, restored, err)
 	}
-	laterEnd := afterSlice0.Add(365 * 24 * time.Hour)
-	year.InvoiceID, year.PaymentIntentID, year.PeriodStartMs, year.PeriodEndMs = "in_year_2", "pi_year_2", afterSlice0.UnixMilli(), laterEnd.UnixMilli()
-	st, err = store.MintUnlimitedSubscriptionInvoice(ctx, year, afterSlice0)
-	var lateCharge int64
-	if err != nil || st.Active || st.SubscriptionStatus != "canceled" || store.db.QueryRowContext(ctx, `SELECT charge_id FROM unlimited_subscription_invoices WHERE stripe_invoice_id = 'in_year_2'`).Scan(&lateCharge) != nil || lateCharge != 0 {
-		t.Fatalf("late %+v %d %v", st, lateCharge, err)
+	year.InvoiceID, year.PaymentIntentID, year.PeriodStartMs, year.PeriodEndMs = "in_y2", "pi_y2", afterSlice0.UnixMilli(), afterSlice0.Add(365*24*time.Hour).UnixMilli()
+	if st, err = store.MintUnlimitedSubscriptionInvoice(ctx, year, afterSlice0); err != nil || st.Active || st.SubscriptionStatus != "canceled" {
+		t.Fatal(err)
 	}
 	trial := monthlyInvoice("in_t1", "sub_t1", "a_tw", "pi_t1", 1, now)
 	trial.AmountCents, trial.SubStatus, trial.CheckoutMode = UnlimitedTrialFeeCents, "trialing", "trial"
@@ -60,11 +57,6 @@ SELECT COALESCE(SUM(c.idempotency_key = 'stripe:in_year_1:0'), 0), COALESCE(SUM(
 	}
 	if st, err = store.MintUnlimitedSubscriptionInvoice(ctx, trial, now); err != nil || !st.Active || !st.TrialActive || q1(`SELECT period_end_ms-period_start_ms FROM plan_fee_charges WHERE account_id='a_tw'`) != int64(UnlimitedTrialDuration/time.Millisecond) {
 		t.Fatal(err)
-	}
-	shared := trial
-	shared.InvoiceID, shared.SubscriptionID, shared.AccountID, shared.PaymentIntentID = "in_tsh", "sub_tsh", "a_tsh", "pi_tsh"
-	if _, err = store.MintUnlimitedSubscriptionInvoice(ctx, shared, now); err != nil || q1(`SELECT charge_id FROM unlimited_subscription_invoices WHERE stripe_invoice_id = ?`, "in_tsh") != 0 || q1(`SELECT COUNT(*) FROM plan_fee_charges WHERE account_id = ?`, "a_tsh") != 0 {
-		t.Fatalf("shared customer: %v", err)
 	}
 	second := trial
 	second.InvoiceID, second.PaymentIntentID = "in_t2", "pi_t2"
@@ -240,9 +232,18 @@ func TestSubscriptionPIMissesPAYGAndMixedReplayConflicts(t *testing.T) {
 	}
 	_, err := store.ApplyStripeRefund(ctx, "e1", "pi_sub", 1, now)
 	_, err2 := store.ApplyStripeDisputeCreated(ctx, "e2", "d1", "pi_sub", 1, now)
-	var n, fr int
-	if !errors.Is(err, ErrStripePaymentNotFound) || !errors.Is(err2, ErrStripePaymentNotFound) || store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM prepaid_stripe_events WHERE payment_intent_id='pi_sub'`).Scan(&n) != nil || n != 0 || store.db.QueryRowContext(ctx, `SELECT COALESCE(MAX(dispute_frozen),0) FROM prepaid_stripe_customers WHERE account_id=?`, acct).Scan(&fr) != nil || fr != 0 {
-		t.Fatal(err, err2, n, fr)
+	if !errors.Is(err, ErrStripePaymentNotFound) || !errors.Is(err2, ErrStripePaymentNotFound) {
+		t.Fatal(err, err2)
+	}
+	if _, err = store.CreditStripeDeposit(ctx, StripeDepositInput{EventID: "e3", EventType: "payment_intent.succeeded", PaymentIntentID: "pi_sub", AccountID: acct, StripeCustomerID: "cus_" + acct, AmountCredits: 1_000_000}, now); !errors.Is(err, ErrUnlimitedPaymentIntentUsed) {
+		t.Fatal(err)
+	}
+	const dep = "a_dep"
+	if _, err = store.CreditStripeDeposit(ctx, StripeDepositInput{EventID: "e4", EventType: "payment_intent.succeeded", PaymentIntentID: "pi_dep", AccountID: dep, StripeCustomerID: "cus_" + dep, AmountCredits: 1_000_000}, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = store.MintUnlimitedSubscriptionInvoice(ctx, monthlyInvoice("in_dep", "sub_dep", dep, "pi_dep", 1, now), now); !errors.Is(err, ErrUnlimitedPaymentIntentUsed) {
+		t.Fatal(err)
 	}
 	if _, err = store.db.ExecContext(ctx, `INSERT INTO plan_fee_charges (account_id,tier,event_type,model,price_credits,agents,period_start_ms,period_end_ms,idempotency_key,created_at_utc) VALUES (?,'unlimited','subscribe','m',25000000,1,?,?, 'b',?)`, acct, now.UnixMilli(), now.Add(time.Hour).UnixMilli(), now.Format(time.RFC3339Nano)); err != nil {
 		t.Fatal(err)

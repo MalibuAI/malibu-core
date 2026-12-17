@@ -161,7 +161,7 @@ ALLOWED_KEYS = {
     "caddy": HARDENING
     | {"image", "command", "user", "environment", "depends_on", "ports", "volumes", "networks", "cap_add", "tmpfs"},
     "gateway": HARDENING
-    | {"image", "command", "depends_on", "network_mode", "environment", "volumes", "tmpfs"},
+    | {"image", "command", "depends_on", "network_mode", "environment", "volumes", "tmpfs", "stop_grace_period"},
     "tee-router": HARDENING | {"image", "depends_on", "network_mode", "environment", "volumes", "tmpfs"},
     "db-import": HARDENING | {"image", "command", "depends_on", "networks", "environment", "volumes", "tmpfs"},
 }
@@ -237,9 +237,14 @@ TEE_ROUTER_LITERAL_ENV = {
 TEE_ROUTER_REF_ENV = {"TEE_ROUTER_UPSTREAM_URL", "TEE_ROUTER_UPSTREAM_API_KEY", "TEE_ROUTER_INBOUND_TOKEN"}
 TEE_ROUTER_HASH_ENV = {"TEE_ROUTER_CONFINEMENT_HASH", "TEE_ROUTER_BINARY_ZDR_PROOF_SHA256"}
 TEE_ROUTER_ENV = set(TEE_ROUTER_LITERAL_ENV) | TEE_ROUTER_REF_ENV | TEE_ROUTER_HASH_ENV
-GATEWAY_LITERAL_ENV = {"GOMEMLIMIT": "1024MiB"}
+# The gateway drains in-flight HTTP for SHUTDOWN_DRAIN_SECONDS after SIGTERM;
+# the container stop grace period must outlast it so Docker does not SIGKILL
+# the process mid-drain (Docker's default grace is 10s).
+GATEWAY_LITERAL_ENV = {"GOMEMLIMIT": "1024MiB", "MACPROVIDER_GATEWAY_SHUTDOWN_DRAIN_SECONDS": "45"}
+GATEWAY_STOP_GRACE_PERIOD = "60s"
 GATEWAY_ENV = {
     "GOMEMLIMIT",
+    "MACPROVIDER_GATEWAY_SHUTDOWN_DRAIN_SECONDS",
     "COORDINATOR_OPERATOR_KEY",
     "COORDINATOR_SERVICE_TOKEN",
     "COORDINATOR_CLIENT_CERT_PEM",
@@ -708,6 +713,8 @@ def check(
     for key, want in GATEWAY_LITERAL_ENV.items():
         if gw_env.get(key) != want:
             errors.append(f"gateway: {key} must be {want!r}")
+    if services["gateway"].get("stop_grace_period") != GATEWAY_STOP_GRACE_PERIOD:
+        errors.append(f"gateway: stop_grace_period must be {GATEWAY_STOP_GRACE_PERIOD!r}")
 
     # --- db-import ----------------------------------------------------------------
     di_env = _env(services["db-import"])
@@ -1367,8 +1374,10 @@ services:
       netns:
         condition: service_started
     network_mode: service:netns
+    stop_grace_period: 60s
     environment:
       GOMEMLIMIT: "1024MiB"
+      MACPROVIDER_GATEWAY_SHUTDOWN_DRAIN_SECONDS: "45"
       COORDINATOR_OPERATOR_KEY: ${COORDINATOR_OPERATOR_KEY:?required}
       COORDINATOR_SERVICE_TOKEN: ${COORDINATOR_SERVICE_TOKEN:?required}
       COORDINATOR_CLIENT_CERT_PEM: ${COORDINATOR_CLIENT_CERT_PEM:?required}
@@ -1652,6 +1661,8 @@ def check_prod(
     for key, want in GATEWAY_LITERAL_ENV.items():
         if prod_gw_env.get(key) != want:
             errors.append(f"docker-compose.prod.yaml: gateway: {key} must be {want!r}")
+    if services["gateway"].get("stop_grace_period") != GATEWAY_STOP_GRACE_PERIOD:
+        errors.append(f"docker-compose.prod.yaml: gateway: stop_grace_period must be {GATEWAY_STOP_GRACE_PERIOD!r}")
     if services["tee-router"].get("network_mode") != "service:netns":
         errors.append("docker-compose.prod.yaml: tee-router: network_mode must be 'service:netns'")
     if services["config-init"].get("network_mode") != "none":

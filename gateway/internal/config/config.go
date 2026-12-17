@@ -473,7 +473,12 @@ type QuotasConfig struct {
 	// (covering regular GitHub/wallet free accounts as well as acct_inst_*).
 	// Paid/funded, wholesale, and model-exempt accounts keep normal limits.
 	// 0 disables the free-tier concurrency cap.
-	FreeAccountConcurrency int  `yaml:"free_account_concurrency"`
+	FreeAccountConcurrency int `yaml:"free_account_concurrency"`
+	// ReaperIntervalHours is the cadence of terminal quota_reservations
+	// retention and the SPEC-022 stale settlement-hold age-out. Expiry of
+	// stale active holds runs on its own one-minute sweep (cmd/gateway
+	// reservationExpirySweepInterval) and inside each admission for the
+	// admitted account.
 	ReaperIntervalHours    uint `yaml:"reaper_interval_hours"`
 	ReservationMaxAgeHours uint `yaml:"reservation_max_age_hours"`
 	// StaleSettlementHoldGraceHours is how long past its expiry a SPEC-022

@@ -25,6 +25,15 @@ const (
 
 var demandTelemetryPruneInterval = time.Hour
 
+// Time budgets for one demand_events retention pass. The store deletes in
+// bounded batches until the backlog is drained or the budget ends; a
+// remainder carries over to the next pass. The startup pass runs inline in
+// NewServer, so it keeps the shorter budget.
+const (
+	demandTelemetryPruneBudget        = 10 * time.Second
+	demandTelemetryStartupPruneBudget = 2 * time.Second
+)
+
 type demandTelemetryContextKey struct{}
 
 type demandTelemetryState struct {
@@ -497,10 +506,11 @@ func (s *Server) flushDemandTelemetry(r *http.Request, state *demandTelemetrySta
 	}
 }
 
-func (s *Server) pruneDemandTelemetryRetention(ctx context.Context) {
+func (s *Server) pruneDemandTelemetryRetention(ctx context.Context, budget time.Duration) {
 	cutoff := s.now().Add(-demandTelemetryRetention)
-	pruneCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	pruneCtx, cancel := context.WithTimeout(ctx, budget)
 	deleted, err := s.store.PruneDemandEvents(pruneCtx, cutoff)
+	truncated := pruneCtx.Err() != nil
 	cancel()
 	if err != nil {
 		slog.Warn("gateway demand telemetry retention prune failed",
@@ -509,6 +519,7 @@ func (s *Server) pruneDemandTelemetryRetention(ctx context.Context) {
 	} else if deleted > 0 {
 		slog.Info("gateway demand telemetry retention pruned",
 			"rows_deleted", deleted,
+			"budget_exhausted", truncated,
 			"retention_hours", int(demandTelemetryRetention.Hours()))
 	}
 	var swarmDeletedTotal int64
@@ -551,7 +562,7 @@ func (s *Server) startDemandTelemetryRetentionPruner() {
 			case <-stop:
 				return
 			}
-			s.pruneDemandTelemetryRetention(context.Background())
+			s.pruneDemandTelemetryRetention(context.Background(), demandTelemetryPruneBudget)
 		}
 	}(stop)
 }

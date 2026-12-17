@@ -397,7 +397,7 @@ func TestDemandEventsPrivacySchemaAndRetentionPrune(t *testing.T) {
 	}
 }
 
-func TestPruneDemandEventsIsBatchBounded(t *testing.T) {
+func TestPruneDemandEventsDrainsInBatches(t *testing.T) {
 	ctx := context.Background()
 	store := newTestStore(t)
 	old := fixedTime().Add(-48 * time.Hour)
@@ -417,15 +417,30 @@ func TestPruneDemandEventsIsBatchBounded(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PruneDemandEvents: %v", err)
 	}
-	if deleted != demandPruneBatchLimit {
-		t.Fatalf("PruneDemandEvents deleted=%d want %d", deleted, demandPruneBatchLimit)
+	if deleted != demandPruneBatchLimit+1 {
+		t.Fatalf("PruneDemandEvents deleted=%d want %d", deleted, demandPruneBatchLimit+1)
 	}
 	var remaining int
 	if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM demand_events`).Scan(&remaining); err != nil {
 		t.Fatalf("count demand_events: %v", err)
 	}
-	if remaining != 1 {
-		t.Fatalf("remaining demand_events=%d want 1", remaining)
+	if remaining != 0 {
+		t.Fatalf("remaining demand_events=%d want 0", remaining)
+	}
+}
+
+func TestPruneDemandEventsCanceledContextDeletesNothing(t *testing.T) {
+	store := newTestStore(t)
+	if err := store.InsertDemandEvent(context.Background(), storage.DemandEvent{
+		RequestID: "old", BuyerHash: "buyer_old", TrafficClass: "paid", RequestedModel: "llama",
+		TerminalResult: "success", CreatedAt: fixedTime().Add(-48 * time.Hour),
+	}); err != nil {
+		t.Fatalf("InsertDemandEvent: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if deleted, err := store.PruneDemandEvents(ctx, fixedTime().Add(-24*time.Hour)); err == nil || deleted != 0 {
+		t.Fatalf("PruneDemandEvents on a canceled context deleted=%d err=%v, want 0 and an error", deleted, err)
 	}
 }
 
@@ -1261,6 +1276,12 @@ func TestQuotaSettlementHoldColumnMigration(t *testing.T) {
 func TestDeleteTerminalQuotaReservationsKeepsActiveAndDropsOld(t *testing.T) {
 	ctx := context.Background()
 	store := newTestStore(t)
+	// A small window makes the walk take several windows. The boundary row
+	// is inserted right after the old rows, so the window that examines it
+	// is reached before the walk stops at the recent rows.
+	oldBatch := terminalReservationDeleteBatch
+	terminalReservationDeleteBatch = 7
+	t.Cleanup(func() { terminalReservationDeleteBatch = oldBatch })
 	createAccount(t, store, "acct_delete_terminal")
 
 	// 100 reservations created 8 days ago and settled then — terminal,
@@ -1281,6 +1302,24 @@ func TestDeleteTerminalQuotaReservationsKeepsActiveAndDropsOld(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("SettleReservation old #%d: %v", i, err)
 		}
+	}
+
+	// 1 reservation settled EXACTLY at the cutoff (7 days ago). Must
+	// survive because the predicate is strict less-than (settled_at <
+	// before), not less-or-equal. Pins the boundary semantic.
+	boundaryAt := fixedTime().Add(-7 * 24 * time.Hour)
+	if _, err := store.ReserveQuota(ctx, storage.ReservationRequest{
+		AccountID: "acct_delete_terminal", RequestID: "req_boundary", WindowDate: "2026-05-22",
+		RequestedTokens: 1, DailyQuota: 1000000, CreatedAt: boundaryAt, ExpiresAt: boundaryAt.Add(24 * time.Hour),
+	}); err != nil {
+		t.Fatalf("ReserveQuota boundary: %v", err)
+	}
+	if err := store.SettleReservation(ctx, storage.ReservationSettlement{
+		AccountID: "acct_delete_terminal", RequestID: "req_boundary",
+		PromptTokens: 1, CompletionTokens: 0, TotalTokens: 1, MaxTotalTokens: 1000,
+		TokenSource: "provider_reported", Outcome: "ok", SettledAt: boundaryAt,
+	}); err != nil {
+		t.Fatalf("SettleReservation boundary: %v", err)
 	}
 
 	// 5 recently-settled reservations (3 days ago) — terminal but INSIDE
@@ -1304,24 +1343,6 @@ func TestDeleteTerminalQuotaReservationsKeepsActiveAndDropsOld(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("SettleReservation recent #%d: %v", i, err)
 		}
-	}
-
-	// 1 reservation settled EXACTLY at the cutoff (7 days ago). Must
-	// survive because the predicate is strict less-than (settled_at <
-	// before), not less-or-equal. Pins the boundary semantic.
-	boundaryAt := fixedTime().Add(-7 * 24 * time.Hour)
-	if _, err := store.ReserveQuota(ctx, storage.ReservationRequest{
-		AccountID: "acct_delete_terminal", RequestID: "req_boundary", WindowDate: "2026-05-22",
-		RequestedTokens: 1, DailyQuota: 1000000, CreatedAt: boundaryAt, ExpiresAt: boundaryAt.Add(24 * time.Hour),
-	}); err != nil {
-		t.Fatalf("ReserveQuota boundary: %v", err)
-	}
-	if err := store.SettleReservation(ctx, storage.ReservationSettlement{
-		AccountID: "acct_delete_terminal", RequestID: "req_boundary",
-		PromptTokens: 1, CompletionTokens: 0, TotalTokens: 1, MaxTotalTokens: 1000,
-		TokenSource: "provider_reported", Outcome: "ok", SettledAt: boundaryAt,
-	}); err != nil {
-		t.Fatalf("SettleReservation boundary: %v", err)
 	}
 
 	// 10 active reservations created now — not yet terminal, must survive.

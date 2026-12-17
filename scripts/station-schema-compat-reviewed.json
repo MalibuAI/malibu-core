@@ -598,5 +598,71 @@
     "kind": "reused",
     "review_sha256": "1395721c2d92e1ef66f0ac995c43281902b209b16b0c60d46c6ebd5aa8d025be",
     "reason": "ensureWalletAuthChallengesTable (wallet_login.go) is byte-identical to v1.8.336 with the same callers; its caller gateway Store.Migrate changed only by appending the ensureReservationOwnerInstanceColumns call after the existing steps, and it still calls ensureWalletAuthChallengesTable at the same point with no new or removed guard"
+  },
+  {
+    "table": "quota_reservations",
+    "kind": "data_migration",
+    "review_sha256": "c21f0c13e73277217a1cf04595f6113bd5df10f7d5df49c9bb8e18f39cae72f3",
+    "reason": "Same active->expired reaper transition an older gateway already runs on every admission and in its hourly reaper (identical SET and predicates); moved to a package constant run by the background sweep, so older and newer binaries make the same transition on shared rows"
+  },
+  {
+    "table": "quota_reservations",
+    "kind": "data_migration",
+    "review_sha256": "80a9aace58341c87aae07c7c9ca5a16009d8dcec64aafd671c8745eb83705ff1",
+    "reason": "Account-scoped copy of the reaper's active->expired transition (adds AND account_id = ?), run inside ReserveQuota/AdmitWalletSessionInference for the admitted account; touches a subset of the rows an older gateway's global in-admission reaper already expires"
+  },
+  {
+    "table": "wallet_session_reservations",
+    "kind": "data_migration",
+    "review_sha256": "48307baf678fbff2456fe77bb353d250742cf02d6e87b87e63e3a02395447967",
+    "reason": "Wallet-session claim refund an older gateway already runs before every reap (identical statement), moved to a package constant"
+  },
+  {
+    "table": "wallet_session_reservations",
+    "kind": "data_migration",
+    "review_sha256": "3bddd9a6b33ddb0202ce8155497d99132adb5c9019e461941b76a4a604e50854",
+    "reason": "Account-scoped copy of the existing wallet-session claim refund (adds account_id = ?); a subset of the rows an older gateway's global refund already transitions"
+  },
+  {
+    "table": "quota_reservations",
+    "kind": "data_migration",
+    "review_sha256": "484be11bcfb65d9c9bfa0f98feaeade36f29dacb8063cbbe1afb5aa0845d9549",
+    "reason": "Quota side of the existing wallet-session claim refund, identical to the statement an older gateway runs, moved to a package constant"
+  },
+  {
+    "table": "quota_reservations",
+    "kind": "data_migration",
+    "review_sha256": "d2698b1faf8d22001fd745050ce83343bd80e794c67ec31f68bf9b9e4b22416f",
+    "reason": "Account-scoped copy of the quota side of the existing wallet-session claim refund (adds account_id = ?); a subset of rows an older gateway already refunds"
+  },
+  {
+    "table": "wallet_session_replays",
+    "kind": "data_migration",
+    "review_sha256": "94ba3019aa17d5b1b58daac608199451db3db3753a0f5708e4e4bb8490a4aa71",
+    "reason": "Replay side of the existing wallet-session claim refund, identical to the statement an older gateway runs, moved to a package constant"
+  },
+  {
+    "table": "wallet_session_replays",
+    "kind": "data_migration",
+    "review_sha256": "0de6e486594743719a158df3aa97f708c0c4b4fe75b1f78cd285c83af65f1c9f",
+    "reason": "Account-scoped copy of the replay side of the existing wallet-session claim refund (adds sr.account_id = ?); a subset of rows an older gateway already refunds"
+  },
+  {
+    "table": "quota_reservations",
+    "kind": "data_migration",
+    "review_sha256": "9d17ee5b0c16423f349f67d900ad654475c3d02769d35512f75cc37dceab2018",
+    "reason": "Terminal-row retention delete over a rowid window with the same status/settled_at predicate an older gateway's retention delete uses, minus rows wallet_session_request_map references; so it deletes a subset of the rows an older gateway's retention delete already removes"
+  },
+  {
+    "table": "demand_events",
+    "kind": "data_migration",
+    "review_sha256": "0c815008b4f70ed3b0f575b643622277fd5ba96ce7f9a7f09463f5e3e88bd474",
+    "reason": "Demand telemetry retention delete with the same created_at cutoff an older gateway uses, ordered by created_at instead of event_id; deletes only rows past retention"
+  },
+  {
+    "table": "wallet_session_replays",
+    "kind": "data_migration",
+    "review_sha256": "981d154f75fc40f9ebfad079fbf0dccb506d281868669acb7b61f9fe9d7c1779",
+    "reason": "AdmitWalletSessionInference changed only by scoping its in-transaction reap to the admitted account; this replay UPDATE in it is unchanged"
   }
 ]

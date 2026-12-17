@@ -624,9 +624,10 @@ CREATE TABLE IF NOT EXISTS settlement_receipt_verdicts (
 );
 CREATE INDEX IF NOT EXISTS idx_srv_outcome ON settlement_receipt_verdicts(settlement_outcome, closed, received_at_unix_ms);
 CREATE INDEX IF NOT EXISTS idx_srv_provider_recent ON settlement_receipt_verdicts(provider_id, received_at_unix_ms DESC, id DESC);
--- Covers the per-provider outcome counts (verified-receipt count, receipt
--- summaries) so they read index entries instead of every verdict row.
-CREATE INDEX IF NOT EXISTS idx_srv_provider_outcome ON settlement_receipt_verdicts(provider_id, settlement_outcome, receipt_result, closed, received_at_unix_ms);
+-- Covers the per-provider outcome counts (verified-receipt count, ranged and
+-- unranged receipt summaries) so they read index entries instead of every
+-- verdict row; received_at second keeps the ranged summary's window seek.
+CREATE INDEX IF NOT EXISTS idx_srv_provider_outcome ON settlement_receipt_verdicts(provider_id, received_at_unix_ms, settlement_outcome, receipt_result, closed);
 CREATE INDEX IF NOT EXISTS idx_srv_provider_failed_recent ON settlement_receipt_verdicts(provider_id, received_at_unix_ms DESC, id DESC)
     WHERE closed=1 AND settlement_outcome='quarantined';
 CREATE INDEX IF NOT EXISTS idx_srv_pending_deadline ON settlement_receipt_verdicts(pending_deadline_unix_ms, id)

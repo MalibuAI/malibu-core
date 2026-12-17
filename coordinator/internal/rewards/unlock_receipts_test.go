@@ -72,7 +72,7 @@ func TestCountVerifiedReceiptsUsesProviderIndexOnBillingSchema(t *testing.T) {
 	// The billing schema carries idx_srv_provider_outcome, so the runner's
 	// count is answered from index entries alone.
 	covered := explainPlan(t, db, countVerifiedReceiptsCoveredSQL, "provider-a")
-	if !strings.Contains(covered, "USING COVERING INDEX idx_srv_provider_outcome (provider_id=? AND settlement_outcome=? AND receipt_result=? AND closed=?)") {
+	if !strings.Contains(covered, "USING COVERING INDEX idx_srv_provider_outcome (provider_id=?)") {
 		t.Fatalf("count does not use the covering provider index:\n%s", covered)
 	}
 
@@ -157,7 +157,7 @@ CREATE INDEX idx_srv_provider_recent ON settlement_receipt_verdicts(provider_id,
 
 	// With the covering provider index present the runner switches to it and
 	// returns the same count as the provider-index and unpinned reads.
-	if _, err := db.Exec(`CREATE INDEX idx_srv_provider_outcome ON settlement_receipt_verdicts(provider_id, settlement_outcome, receipt_result, closed, received_at_unix_ms)`); err != nil {
+	if _, err := db.Exec(`CREATE INDEX idx_srv_provider_outcome ON settlement_receipt_verdicts(provider_id, received_at_unix_ms, settlement_outcome, receipt_result, closed)`); err != nil {
 		t.Fatal(err)
 	}
 	covered := explainPlan(t, db, countVerifiedReceiptsCoveredSQL, "provider-a")

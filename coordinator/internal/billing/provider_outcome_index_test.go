@@ -60,12 +60,10 @@ func TestBillingMigrationCreatesProviderOutcomeIndex(t *testing.T) {
 	}
 }
 
-// The unranged receipt summary (the default earnings read) counts a
-// provider's whole history, so it must be answered from
-// idx_srv_provider_outcome alone: falling back to idx_srv_provider_recent
-// fetches every verdict row of the provider on each read. A ranged read seeks
-// the window by received_at, which already bounds the rows it fetches; it
-// must only never scan the table.
+// Both receipt summaries must be answered from idx_srv_provider_outcome
+// alone. Falling back to idx_srv_provider_recent fetches verdict rows: every
+// row of the provider for the unranged (default) read, every row in the window
+// for a ranged read. The ranged read must also keep its received_at seek.
 func TestSettlementReceiptSummariesQueryUsesCoveringProviderIndex(t *testing.T) {
 	db := openBillingSchemaForPlanTest(t)
 	from := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
@@ -74,7 +72,7 @@ func TestSettlementReceiptSummariesQueryUsesCoveringProviderIndex(t *testing.T) 
 
 	query, args := settlementReceiptSummariesQuery(providers, from, to, false)
 	plan := explainBillingPlan(t, db, query, args...)
-	if !strings.Contains(plan, "settlement_receipt_verdicts USING COVERING INDEX idx_srv_provider_outcome") {
+	if !strings.Contains(plan, "settlement_receipt_verdicts USING COVERING INDEX idx_srv_provider_outcome (provider_id=?)") {
 		t.Fatalf("unranged summary does not use the covering provider index:\n%s", plan)
 	}
 	if strings.Contains(plan, "SCAN settlement_receipt_verdicts") {
@@ -83,7 +81,7 @@ func TestSettlementReceiptSummariesQueryUsesCoveringProviderIndex(t *testing.T) 
 
 	query, args = settlementReceiptSummariesQuery(providers, from, to, true)
 	plan = explainBillingPlan(t, db, query, args...)
-	if !strings.Contains(plan, "SEARCH settlement_receipt_verdicts") || strings.Contains(plan, "SCAN settlement_receipt_verdicts") {
-		t.Fatalf("ranged summary must search, not scan, settlement_receipt_verdicts:\n%s", plan)
+	if !strings.Contains(plan, "settlement_receipt_verdicts USING COVERING INDEX idx_srv_provider_outcome (provider_id=? AND received_at_unix_ms>? AND received_at_unix_ms<?)") {
+		t.Fatalf("ranged summary must seek its window on the covering provider index:\n%s", plan)
 	}
 }

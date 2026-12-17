@@ -1516,22 +1516,22 @@ func TestGoldenDBTrace_UnlimitedPlanStripe(t *testing.T) {
 	ctx, cfg, acct, now := context.Background(), config.DefaultUnlimitedPlanConfig(), "a_gs", allowanceTestNow
 	cfg.SalesEnabled, cfg.RevocationEnabled = true, true
 	s.SetUnlimitedPlanConfig(cfg)
-	cur, varT := snapshotUnlimitedPlanDB(t, s, acct, now), []goldenBillingTraceStep{}
+	cur, tr := snapshotUnlimitedPlanDB(t, s, acct, now), []goldenBillingTraceStep{}
 	step := func(act string, at time.Time, err error) {
 		nf(t, err)
 		nxt := snapshotUnlimitedPlanDB(t, s, acct, at)
-		varT, cur = append(varT, goldenBillingTraceStep{Action: act, Before: cur, After: nxt}), nxt
+		tr, cur = append(tr, goldenBillingTraceStep{Action: act, Before: cur, After: nxt}), nxt
 	}
 	t1 := now.Add(time.Minute)
-	_, err := s.MintUnlimitedSubscriptionInvoice(ctx, UnlimitedInvoiceInput{InvoiceID: "in_g1", SubscriptionID: "sub_g1", AccountID: acct, CustomerID: "cus_g1", PaymentIntentID: "pi_g1", AmountCents: 2500, Agents: 1, SubStatus: "active", CheckoutMode: "monthly", PeriodStartMs: t1.UnixMilli(), PeriodEndMs: t1.Add(30 * 24 * time.Hour).UnixMilli()}, t1)
+	_, err := s.MintUnlimitedSubscriptionInvoice(ctx, UnlimitedInvoiceInput{InvoiceID: "ig1", SubscriptionID: "sg1", AccountID: acct, CustomerID: "cg1", PaymentIntentID: "pg1", AmountCents: 2500, Agents: 1, SubStatus: "active", CheckoutMode: "monthly", PeriodStartMs: t1.UnixMilli(), PeriodEndMs: t1.Add(30 * 24 * time.Hour).UnixMilli()}, t1)
 	step("MintStripeUnlimitedFee", t1, err)
-	h, err := admitUnlimitedTest(t, s, acct, "req_g1", UnlimitedModel, t1.Add(time.Minute))
+	h, err := admitUnlimitedTest(t, s, acct, "rg1", UnlimitedModel, t1.Add(time.Minute))
 	step("AdmitRoutedUnlimitedHold", t1.Add(time.Minute), err)
 	_, err = s.CloseRoutedHold(ctx, RoutedCloseInput{HoldID: h.HoldID, PromptTokens: 100, CompletionTokens: 10, SettleReason: "completed", Now: t1.Add(2 * time.Minute)})
 	step("CloseRoutedUnlimitedHold", t1.Add(2*time.Minute), err)
-	_, err = s.RevokeUnlimitedSubscriptionPayment(ctx, "evt_g1", "charge.refunded", "pi_g1", UnlimitedRevokeReasonStripeRefund, t1.Add(3*time.Minute))
+	_, err = s.RevokeUnlimitedSubscriptionPayment(ctx, "eg1", "charge.refunded", "pg1", UnlimitedRevokeReasonStripeRefund, t1.Add(3*time.Minute))
 	step("RevokeStripeUnlimitedFee", t1.Add(3*time.Minute), err)
-	verifyBillingGoldenTrace(t, "unlimited-plan.spec.json", varT)
+	verifyBillingGoldenTrace(t, "unlimited-plan.spec.json", tr)
 }
 
 // TestGoldenDBTrace_SellerLedgerLevels walks an open seller through the

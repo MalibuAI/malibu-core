@@ -138,12 +138,13 @@ CREATE TABLE IF NOT EXISTS unlimited_subscription_invoices (
     stripe_invoice_id TEXT PRIMARY KEY,
     stripe_subscription_id TEXT NOT NULL,
     account_id TEXT NOT NULL,
+    stripe_customer_id TEXT NOT NULL DEFAULT '',
     charge_id INTEGER NOT NULL DEFAULT 0,
     payment_intent_id TEXT NOT NULL DEFAULT '',
     amount_cents INTEGER NOT NULL,
     created_at_utc TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_unlimited_sub_invoices_pi ON unlimited_subscription_invoices(payment_intent_id) WHERE payment_intent_id <> '';
+CREATE UNIQUE INDEX IF NOT EXISTS idx_unlimited_sub_invoices_pi ON unlimited_subscription_invoices(payment_intent_id) WHERE payment_intent_id <> '';
 CREATE INDEX IF NOT EXISTS idx_unlimited_sub_invoices_sub ON unlimited_subscription_invoices(stripe_subscription_id);
 `
 
@@ -206,9 +207,6 @@ var (
 	// ErrUnlimitedRevokeOrder refuses to revoke one period while a later
 	// unrevoked period exists.
 	ErrUnlimitedRevokeOrder              = errors.New("plans: revoke the latest unlimited period first")
-	ErrUnlimitedTrialUsed                = errors.New("plans: unlimited trial already used")
-	ErrUnlimitedTrialDisabled            = errors.New("plans: unlimited trial is disabled")
-	ErrUnlimitedAnnualDisabled           = errors.New("plans: unlimited annual billing is disabled")
 	ErrUnlimitedSubscriptionNotFound     = errors.New("plans: unlimited subscription not found")
 	ErrUnlimitedPaymentIntentUsed        = errors.New("plans: payment intent is already used on the other rail")
 	ErrUnlimitedStripeSubscriptionActive = errors.New("plans: unlimited stripe subscription is already active")
@@ -337,10 +335,10 @@ func (s *Store) unlimitedPlanConfig() config.UnlimitedPlanConfig {
 	return config.DefaultUnlimitedPlanConfig()
 }
 
-func planFeeChargesHasColumn(ctx context.Context, q allowanceDB, column string) (bool, error) {
+func planFeeChargesHasAgentsColumn(ctx context.Context, q allowanceDB) (bool, error) {
 	rows, err := q.QueryContext(ctx, `PRAGMA table_info(plan_fee_charges)`)
 	if err != nil {
-		return false, fmt.Errorf("unlimited plan: check plan_fee_charges.%s: %w", column, err)
+		return false, fmt.Errorf("unlimited plan: check plan_fee_charges.agents: %w", err)
 	}
 	defer rows.Close()
 	for rows.Next() {
@@ -349,14 +347,14 @@ func planFeeChargesHasColumn(ctx context.Context, q allowanceDB, column string) 
 		var notNull, pk int
 		var dflt any
 		if err := rows.Scan(&cid, &name, &typ, &notNull, &dflt, &pk); err != nil {
-			return false, fmt.Errorf("unlimited plan: scan plan_fee_charges.%s: %w", column, err)
+			return false, fmt.Errorf("unlimited plan: scan plan_fee_charges.agents: %w", err)
 		}
-		if name == column {
+		if name == "agents" {
 			return true, nil
 		}
 	}
 	if err := rows.Err(); err != nil {
-		return false, fmt.Errorf("unlimited plan: iterate plan_fee_charges.%s: %w", column, err)
+		return false, fmt.Errorf("unlimited plan: iterate plan_fee_charges.agents: %w", err)
 	}
 	return false, nil
 }
@@ -367,43 +365,32 @@ func (s *Store) ensureUnlimitedPlanTables(ctx context.Context) error {
 	}
 	// Fast-path: avoid taking a write lock on steady-state startups when
 	// plan_fee_charges.agents is already present.
-	hasAgents, err := planFeeChargesHasColumn(ctx, s.db, "agents")
+	exists, err := planFeeChargesHasAgentsColumn(ctx, s.db)
 	if err != nil {
 		return err
-	}
-	hasFunding, err := planFeeChargesHasColumn(ctx, s.db, "funding")
-	if err != nil {
-		return err
-	}
-	if hasAgents && hasFunding {
-		return nil
 	}
 	// Fee rows written before agents existed represent 1 seat ($25, 2 slots),
 	// matching UnlimitedSlotsPerSeat = 2 so active buyers keep 2 slots and
 	// renew at $25 instead of being bumped to 2 seats ($50). Legacy agents=1
 	// rows stay rollback-safe under contract 11; floor 12 is recorded lazily
 	// only when a contract-12 feature (agents>1 or custom model) is exercised.
-	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
-		hasAgents, err := planFeeChargesHasColumn(ctx, conn, "agents")
-		if err != nil {
+	if !exists {
+		if err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+			exists, err := planFeeChargesHasAgentsColumn(ctx, conn)
+			if err != nil {
+				return err
+			}
+			if !exists {
+				if _, err := conn.ExecContext(ctx, `ALTER TABLE plan_fee_charges ADD COLUMN agents INTEGER NOT NULL DEFAULT 1 CHECK(agents IN (1,2))`); err != nil {
+					return fmt.Errorf("unlimited plan: migrate plan_fee_charges.agents: %w", err)
+				}
+			}
+			return nil
+		}); err != nil {
 			return err
 		}
-		if !hasAgents {
-			if _, err := conn.ExecContext(ctx, `ALTER TABLE plan_fee_charges ADD COLUMN agents INTEGER NOT NULL DEFAULT 1 CHECK(agents IN (1,2))`); err != nil {
-				return fmt.Errorf("unlimited plan: migrate plan_fee_charges.agents: %w", err)
-			}
-		}
-		hasFunding, err := planFeeChargesHasColumn(ctx, conn, "funding")
-		if err != nil {
-			return err
-		}
-		if !hasFunding {
-			if _, err := conn.ExecContext(ctx, `ALTER TABLE plan_fee_charges ADD COLUMN funding TEXT NOT NULL DEFAULT 'balance' CHECK(funding IN ('balance','stripe_subscription'))`); err != nil {
-				return fmt.Errorf("unlimited plan: migrate plan_fee_charges.funding: %w", err)
-			}
-		}
-		return nil
-	})
+	}
+	return s.ensureUnlimitedPlanFunding(ctx)
 }
 
 // unlimitedCoveredModel returns the configured covered model, falling back to
@@ -899,10 +886,7 @@ func unlimitedStatusTx(ctx context.Context, q allowanceDB, cfg config.UnlimitedP
 		return st, err
 	}
 	if !active {
-		if err := attachUnlimitedBillingStatus(ctx, q, cfg, accountID, now, &st); err != nil {
-			return UnlimitedStatus{}, err
-		}
-		return st, nil
+		return st, attachUnlimitedBillingStatus(ctx, q, cfg, accountID, now, &st)
 	}
 	lim := unlimitedLimitsFor(cfg, cur.agents)
 	periodModel := strings.TrimSpace(cur.model)
@@ -939,10 +923,7 @@ func unlimitedStatusTx(ctx context.Context, q allowanceDB, cfg config.UnlimitedP
 		st.NextAdmitUTC = time.UnixMilli(max(next, nowMs)).UTC().Format(time.RFC3339)
 	}
 	st.FairUseExceeded = periodExceeded || (st.FairUseDailyExceeded && !lim.slowLaneOn())
-	if err := attachUnlimitedBillingStatus(ctx, q, cfg, accountID, now, &st); err != nil {
-		return UnlimitedStatus{}, err
-	}
-	return st, nil
+	return st, attachUnlimitedBillingStatus(ctx, q, cfg, accountID, now, &st)
 }
 
 // GetUnlimitedStatus returns the account's Unlimited Plan state from one read snapshot.
@@ -1161,16 +1142,7 @@ func (s *Store) RevokeUnlimited(ctx context.Context, in RevokeUnlimitedInput, no
 	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		if in.IdempotencyKey != "" {
 			var n, restored, otherReason, balanceRows, minRestore, sameCharge, askedRestore int64
-			if err := conn.QueryRowContext(ctx, `
-SELECT COUNT(*), COALESCE(SUM(r.restore_credits), 0),
-       COALESCE(SUM(CASE WHEN r.reason <> ? THEN 1 ELSE 0 END), 0),
-       COALESCE(SUM(CASE WHEN c.funding = 'balance' THEN 1 ELSE 0 END), 0),
-       COALESCE(MIN(CASE WHEN c.funding = 'balance' THEN r.restore_credits END), 0),
-       COALESCE(SUM(CASE WHEN r.charge_id = ? THEN 1 ELSE 0 END), 0),
-       COALESCE(MAX(r.idempotency_key <> ?), 0)
-  FROM plan_fee_revocations r
-  JOIN plan_fee_charges c ON c.id = r.charge_id
- WHERE r.account_id = ? AND (r.idempotency_key = ? OR r.idempotency_key = ?)`,
+			if err := conn.QueryRowContext(ctx, `SELECT COUNT(*),COALESCE(SUM(r.restore_credits),0),COALESCE(SUM(CASE WHEN r.reason<>? THEN 1 ELSE 0 END),0),COALESCE(SUM(CASE WHEN c.funding='balance' THEN 1 ELSE 0 END),0),COALESCE(MIN(CASE WHEN c.funding='balance' THEN r.restore_credits END),0),COALESCE(SUM(CASE WHEN r.charge_id=? THEN 1 ELSE 0 END),0),COALESCE(MAX(r.idempotency_key<>?),0) FROM plan_fee_revocations r JOIN plan_fee_charges c ON c.id=r.charge_id WHERE r.account_id=? AND (r.idempotency_key=? OR r.idempotency_key=?)`,
 				in.Reason, in.ChargeID, in.IdempotencyKey, in.AccountID, in.IdempotencyKey, in.IdempotencyKey+unlimitedStripeRestoreSuffix).Scan(&n, &restored, &otherReason, &balanceRows, &minRestore, &sameCharge, &askedRestore); err != nil {
 				return fmt.Errorf("unlimited plan: revoke idempotency lookup: %w", err)
 			}
@@ -1179,11 +1151,7 @@ SELECT COUNT(*), COALESCE(SUM(r.restore_credits), 0),
 				if balanceRows > 0 {
 					restoreMismatch = in.RestoreCredits != (minRestore > 0)
 				}
-				if otherReason != 0 || restoreMismatch {
-					return ErrPlanIdempotencyConflict
-				}
-				// A replay with ChargeID > 0 must match a single-charge revocation for that charge.
-				if in.ChargeID > 0 && (sameCharge == 0 || n != 1) {
+				if otherReason != 0 || restoreMismatch || (in.ChargeID > 0 && (sameCharge == 0 || n != 1)) {
 					return ErrPlanIdempotencyConflict
 				}
 				// A revoke-all call left no live fee behind, so a live fee now
@@ -1221,15 +1189,9 @@ SELECT EXISTS(SELECT 1 FROM plan_fee_charges
 		if n == 0 {
 			return ErrUnlimitedNotActive
 		}
-		if _, err := conn.ExecContext(ctx, `
-UPDATE unlimited_subscriptions SET status = 'canceled', updated_at_utc = ?
- WHERE account_id = ? AND status IN (`+unlimitedLiveStatusSQL+`)
-   AND NOT EXISTS (
-     SELECT 1 FROM plan_fee_charges
-      WHERE account_id = unlimited_subscriptions.account_id AND tier = 'unlimited'
-        AND funding = ? AND period_end_ms > ? AND `+unrevokedFeeSQL+`)`,
-			nowUTC.Format(time.RFC3339Nano), in.AccountID, UnlimitedFundingStripe, nowUTC.UnixMilli()); err != nil {
-			return fmt.Errorf("unlimited plan: cancel card subscription after revoke: %w", err)
+		if _, err := conn.ExecContext(ctx, `UPDATE unlimited_subscriptions SET status='canceled',updated_at_utc=? WHERE account_id=? AND status IN (`+unlimitedLiveStatusSQL+`) AND NOT EXISTS (SELECT 1 FROM plan_fee_charges WHERE account_id=? AND tier='unlimited' AND funding=? AND period_end_ms>? AND `+unrevokedFeeSQL+`)`,
+			nowUTC.Format(time.RFC3339Nano), in.AccountID, in.AccountID, UnlimitedFundingStripe, nowUTC.UnixMilli()); err != nil {
+			return fmt.Errorf("unlimited plan: cancel sub: %w", err)
 		}
 		out.RevokedCount, out.RestoredCredits = n, restored
 		st, err := unlimitedStatusTx(ctx, conn, cfg, in.AccountID, nowUTC)

@@ -23,6 +23,7 @@ type publicSpeedHarness struct {
 	catalogFail  atomic.Bool
 	catalogGate  atomic.Pointer[chan struct{}]
 	catalogPanic atomic.Bool
+	catalogEmpty atomic.Bool
 	mu           sync.Mutex
 	now          time.Time
 }
@@ -50,8 +51,12 @@ func newPublicSpeedHarness(t *testing.T) *publicSpeedHarness {
 		if e.catalogFail.Load() {
 			return responseWithBody(http.StatusInternalServerError, nil, `{"error":"down"}`), nil
 		}
+		covered := `["` + publicSpeedTestModel + `"]`
+		if e.catalogEmpty.Load() {
+			covered = `[]`
+		}
 		return responseWithBody(http.StatusOK, http.Header{"Content-Type": []string{"application/json"}},
-			`{"plans":[],"unlimited":{"covered_models":["`+publicSpeedTestModel+`"],"sales_enabled":true}}`), nil
+			`{"plans":[],"unlimited":{"covered_models":`+covered+`,"sales_enabled":true}}`), nil
 	})}
 	h, _, _, _ := newTestHarnessConfig(t, fakeOAuth{}, func(cfg *config.Config) {
 		cfg.Coordinator.BuyerURL = "http://coordinator.test"
@@ -241,6 +246,21 @@ func TestPublicSpeedCatalogUnavailableIs503AndBounded(t *testing.T) {
 	if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "speed_unavailable") {
 		t.Fatalf("catalog down: %d %s", rec.Code, rec.Body.String())
 	}
+	var env struct {
+		Error map[string]any `json:"error"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+		t.Fatalf("503 body: %v", err)
+	}
+	if env.Error["retryable"] != true || env.Error["type"] != "api_error" || env.Error["code"] != "speed_unavailable" {
+		t.Fatalf("503 must use the writeError envelope with retryable=true: %s", rec.Body.String())
+	}
+	if _, ok := env.Error["param"]; !ok {
+		t.Fatalf("503 envelope must carry param: %s", rec.Body.String())
+	}
+	if rec.Header().Get("Retry-After") == "" || !gatewayRetryable("speed_unavailable") {
+		t.Fatalf("speed_unavailable must be retryable with Retry-After: %v", rec.Header())
+	}
 	if strings.Contains(rec.Body.String(), "coordinator") {
 		t.Fatalf("error must not name internal services: %s", rec.Body.String())
 	}
@@ -270,15 +290,16 @@ func TestPublicSpeedWindowExpiresOldSamples(t *testing.T) {
 func TestUnlimitedCoveredModel(t *testing.T) {
 	for _, tc := range []struct {
 		in, want string
+		ok       bool
 	}{
-		{`{"unlimited":{"covered_models":["a/b","c/d"]}}`, "a/b"},
-		{`{"unlimited":{"covered_models":["  ","c/d"]}}`, "c/d"},
-		{`{"unlimited":{"covered_models":[]}}`, ""},
-		{`{"plans":[]}`, ""},
-		{`not json`, ""},
+		{`{"unlimited":{"covered_models":["a/b","c/d"]}}`, "a/b", true},
+		{`{"unlimited":{"covered_models":["  ","c/d"]}}`, "c/d", true},
+		{`{"unlimited":{"covered_models":[]}}`, "", true},
+		{`{"plans":[]}`, "", true},
+		{`not json`, "", false},
 	} {
-		if got := unlimitedCoveredModel([]byte(tc.in)); got != tc.want {
-			t.Fatalf("unlimitedCoveredModel(%s)=%q want %q", tc.in, got, tc.want)
+		if got, ok := unlimitedCoveredModel([]byte(tc.in)); got != tc.want || ok != tc.ok {
+			t.Fatalf("unlimitedCoveredModel(%s)=(%q,%v) want (%q,%v)", tc.in, got, ok, tc.want, tc.ok)
 		}
 	}
 }
@@ -404,5 +425,28 @@ func TestPublicSpeedCatalogBlipKeepsLiveNumbers(t *testing.T) {
 	}
 	if n := e.catalogCalls.Load(); n != 2 {
 		t.Fatalf("catalog fetches = %d, want 2", n)
+	}
+}
+
+func TestPublicSpeedEmptyCoveredModelsPublishesNothing(t *testing.T) {
+	e := newPublicSpeedHarness(t)
+	e.record(publicSpeedTestModel, 25)
+	if rec := e.get(http.MethodGet); rec.Code != http.StatusOK {
+		t.Fatalf("warm: %d %s", rec.Code, rec.Body.String())
+	}
+	// The catalog answers 200 but covers no model: the last model is not
+	// reused, so no model and no metrics are published.
+	e.catalogEmpty.Store(true)
+	e.advance(plansCatalogCacheTTL + time.Second)
+	rec := e.getFresh(t)
+	if rec.Code != http.StatusServiceUnavailable || strings.Contains(rec.Body.String(), "median_tok_s") || strings.Contains(rec.Body.String(), publicSpeedTestModel) {
+		t.Fatalf("empty covered_models must publish no model or metrics: %d %s", rec.Code, rec.Body.String())
+	}
+	// A later fetch failure must not resurrect the old model either.
+	e.catalogEmpty.Store(false)
+	e.catalogFail.Store(true)
+	e.advance(plansCatalogCacheTTL + time.Second)
+	if rec := e.getFresh(t); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("after an empty catalog, a failed fetch must not reuse the old model: %d %s", rec.Code, rec.Body.String())
 	}
 }

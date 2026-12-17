@@ -17,6 +17,13 @@ import (
 // Plan landing page. It reports the rolling 24h median decode rate and the
 // p50/p95 time to first token of the Unlimited Plan's covered model.
 //
+// What the numbers measure: model-wide timings of one served upstream
+// attempt of the covered model. They pool every traffic class on that model
+// (pay-as-you-go included) and every upstream leg that served it, including
+// legs Unlimited traffic may not use. They exclude Unlimited slot waits, the
+// slow-lane pace hold (up to unlimitedPaceMaxWait) and failed failover
+// attempts. They are not an Unlimited-only series.
+//
 // It adds no hot-path work: it reads the bounded in-memory aggregator that
 // already feeds GET /v1/stats/models (aggregate reservoirs keyed by public
 // model ID only; no prompts, accounts, IPs, providers or upstream hosts). The
@@ -149,6 +156,9 @@ func (s *Server) handlePublicSpeed(w http.ResponseWriter, r *http.Request) {
 	default:
 		h.Set("Cache-Control", "public, max-age=15, s-maxage=15")
 	}
+	if status != http.StatusOK {
+		setGatewayRetryAfter(w, status, publicSpeedUnavailableCode, gatewayRetryable(publicSpeedUnavailableCode))
+	}
 	w.WriteHeader(status)
 	if r.Method == http.MethodHead {
 		return
@@ -213,10 +223,14 @@ func (s *Server) refreshPublicSpeed(done chan struct{}) {
 }
 
 func (s *Server) computePublicSpeed(ctx context.Context, now time.Time) (int, []byte, time.Duration) {
-	model := s.unlimitedSpeedModel(ctx)
-	if model == "" {
+	model, fetched := s.unlimitedSpeedModel(ctx)
+	switch {
+	case !fetched:
+		// The catalog could not be read: keep the last covered model.
 		model = s.publicSpeed.lastModel
-	} else {
+	default:
+		// The catalog answered; an empty covered_models means no model is
+		// covered, so nothing is published.
 		s.publicSpeed.lastModel = model
 	}
 	if model == "" {
@@ -233,14 +247,27 @@ func (s *Server) computePublicSpeed(ctx context.Context, now time.Time) (int, []
 	return http.StatusOK, append(payload, '\n'), publicSpeedCacheTTL
 }
 
+// publicSpeedUnavailableCode is retryable in gatewayRetryableByCode.
+const publicSpeedUnavailableCode = "speed_unavailable"
+
+// publicSpeedUnavailable is the 503 body in writeError's envelope (message,
+// type, param, code, retryable), encoded once so it can be cached.
 func publicSpeedUnavailable() []byte {
-	return []byte(`{"error":{"type":"api_error","code":"speed_unavailable","message":"Speed telemetry is temporarily unavailable"}}` + "\n")
+	payload, _ := json.Marshal(map[string]any{"error": map[string]any{
+		"message":   "Speed telemetry is temporarily unavailable",
+		"type":      "api_error",
+		"param":     nil,
+		"code":      publicSpeedUnavailableCode,
+		"retryable": gatewayRetryable(publicSpeedUnavailableCode),
+	}})
+	return append(payload, '\n')
 }
 
 // unlimitedSpeedModel resolves the Unlimited Plan's covered model from the
 // plans catalog, reusing (and refreshing) the GET /v1/plans catalog cache.
-// It returns "" when the catalog cannot be read or names no model.
-func (s *Server) unlimitedSpeedModel(ctx context.Context) string {
+// fetched is false only when the catalog could not be read; a read catalog
+// that names no model returns ("", true).
+func (s *Server) unlimitedSpeedModel(ctx context.Context) (model string, fetched bool) {
 	now := s.now()
 	s.plansCatalogMu.RLock()
 	cached := s.plansCatalogPayload
@@ -249,7 +276,7 @@ func (s *Server) unlimitedSpeedModel(ctx context.Context) string {
 	if !fresh {
 		payload, ok := s.fetchPlansCatalog(ctx)
 		if !ok {
-			return ""
+			return "", false
 		}
 		// Another writer (GET /v1/plans) may have refreshed the cache during
 		// the fetch: keep its fresher entry rather than overwrite it.
@@ -292,20 +319,21 @@ func (s *Server) fetchPlansCatalog(ctx context.Context) ([]byte, bool) {
 }
 
 // unlimitedCoveredModel returns the first non-empty covered model of the
-// catalog's Unlimited entry ("" if none).
-func unlimitedCoveredModel(catalog []byte) string {
+// catalog's Unlimited entry ("" if none). ok is false when the catalog does
+// not parse, which counts as a failed read.
+func unlimitedCoveredModel(catalog []byte) (model string, ok bool) {
 	var parsed struct {
 		Unlimited struct {
 			CoveredModels []string `json:"covered_models"`
 		} `json:"unlimited"`
 	}
 	if err := json.Unmarshal(catalog, &parsed); err != nil {
-		return ""
+		return "", false
 	}
 	for _, m := range parsed.Unlimited.CoveredModels {
 		if m = strings.TrimSpace(m); m != "" {
-			return m
+			return m, true
 		}
 	}
-	return ""
+	return "", true
 }

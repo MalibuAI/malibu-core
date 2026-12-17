@@ -2791,6 +2791,8 @@ func writeJSON(w http.ResponseWriter, status int, body any) {
 // not silently reintroduce finding H2 by defaulting a transient code to
 // false just because it took the fallback path.
 var gatewayRetryableByCode = map[string]bool{
+	// Public GET /v1/speed: the Unlimited covered model is briefly unknown.
+	"speed_unavailable": true,
 	// SPEC-056 seller API: store, vault or identity briefly unavailable, and
 	// the per-minute probe and SIWE challenge budgets.
 	"seller_auth_unavailable": true, "seller_auth_failed": true, "seller_probe_rate_limited": true,

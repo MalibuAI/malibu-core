@@ -58,7 +58,8 @@ func TestPlansHandlerUnlimitedPlan(t *testing.T) {
 	u := catResp.Unlimited
 	if u.Tier != "unlimited" || u.BillingMode != "subscription_fee" || u.PriceCredits != 25_000_000 ||
 		u.MaxConcurrentSlots != 2 || u.MaxAgents != 2 || u.FairUseUnitsPerDay != 15_000_000 ||
-		u.SlowLaneStartUnitsPerHour != 0 || u.SlowLaneFloorUnitsPerHour != 0 || len(u.CoveredModels) != 1 || u.SalesEnabled || u.SoldOut || u.AutoRenew {
+		u.SlowLaneStartUnitsPerHour != 0 || u.SlowLaneFloorUnitsPerHour != 0 || len(u.CoveredModels) != 1 || u.SalesEnabled || u.SoldOut || u.AutoRenew ||
+		u.TrialEnabled || u.AnnualEnabled {
 		t.Fatalf("unexpected default unlimited catalog entry (want sales_enabled=false): %+v", u)
 	}
 	// Sales closed by default -> 503 plan_sales_closed.
@@ -168,6 +169,52 @@ func TestPlansHandlerUnlimitedPlan(t *testing.T) {
 	}
 	if oneSeat.Unlimited == nil || oneSeat.Unlimited.Agents != 1 || oneSeat.Unlimited.MaxConcurrentSlots != 2 {
 		t.Fatalf("1-seat subscribe summary: %+v", oneSeat.Unlimited)
+	}
+}
+
+func TestPlansSubscribeRejectsLiveCardSubscription(t *testing.T) {
+	store := openTestBillingStore(t)
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	cfg := config.DefaultUnlimitedPlanConfig()
+	cfg.SalesEnabled = true
+	store.SetUnlimitedPlanConfig(cfg)
+	const accountID = "acct_card"
+	seedDeposit(t, store, accountID, "n-card", billing.UnlimitedPriceCredits, now)
+	if err := store.UpsertUnlimitedSubscription(context.Background(), billing.UnlimitedSubscriptionWrite{
+		AccountID:            accountID,
+		StripeSubscriptionID: "sub_live_1",
+		StripeCustomerID:     "cus_live_1",
+		Mode:                 "monthly",
+		Agents:               1,
+		Status:               "active",
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+	before, err := store.PrepaidBalanceFor(context.Background(), accountID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := NewHandler(Deps{
+		GatewayServiceToken: "gw-secret-token",
+		Store:               store,
+		Logger:              zerolog.Nop(),
+		Now:                 func() time.Time { return now },
+	})
+	req := httptest.NewRequest(http.MethodPost, PlansPrefix+"subscribe", bytes.NewReader([]byte(`{"tier":"unlimited","agents":1}`)))
+	req.Header.Set("Authorization", "Bearer gw-secret-token")
+	req.Header.Set(AccountIDHeader, accountID)
+	req.Header.Set("Idempotency-Key", "k-card-block")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusConflict || !bytes.Contains(rec.Body.Bytes(), []byte("plan_already_active")) {
+		t.Fatalf("live card subscription: expected 409 plan_already_active, got %d %s", rec.Code, rec.Body.String())
+	}
+	after, err := store.PrepaidBalanceFor(context.Background(), accountID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.PaidCredits != before.PaidCredits || after.SpentCredits != before.SpentCredits {
+		t.Fatalf("rejected subscribe changed balance: before=%+v after=%+v", before, after)
 	}
 }
 

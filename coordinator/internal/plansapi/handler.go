@@ -229,6 +229,8 @@ func (h *Handler) handleSubscribeUnlimited(w http.ResponseWriter, r *http.Reques
 			writeError(w, http.StatusConflict, "invalid_request_error", "plan_idempotency_conflict", "Idempotency-Key was already used with different plan parameters")
 		case errors.Is(err, billing.ErrUnlimitedNotRenewableYet):
 			writeError(w, http.StatusConflict, "invalid_request_error", "plan_already_active", "The Unlimited plan is already active; it can be renewed within 7 days of the end of the period")
+		case errors.Is(err, billing.ErrUnlimitedStripeSubscriptionActive):
+			writeError(w, http.StatusConflict, "invalid_request_error", "plan_already_active", "A card subscription for the Unlimited plan is already active")
 		case errors.Is(err, billing.ErrUnlimitedSalesClosed):
 			writeError(w, http.StatusServiceUnavailable, "server_error", "plan_sales_closed", "Unlimited plan sales are paused")
 		case errors.Is(err, billing.ErrUnlimitedSoldOut):

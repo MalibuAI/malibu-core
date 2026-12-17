@@ -599,10 +599,19 @@ base-owned like `rate_card`: preflight refuses an overlay that carries
 SIGHUP. Check that the applied `rate_table_sha256` is unchanged (rewards rows
 still win every lookup), and that `/v1/rate-card?model=<key>` still resolves.
 
-Before step 2, probe the public gateway: for each moving key,
-`/v1/rate-card?model=<key>` must answer 200 from a gateway colour that has the
-merged-view change. After step 2 an older gateway answers 404 there, and its
-swarm budgets and price ranking lose the model.
+Before step 2, probe every serving gateway colour for the merged view. While
+the signed row exists, `?model=<key>` answers 200 on any gateway, so it proves
+nothing. Probe instead:
+- `/v1/rate-card?include_routed=1` must answer without
+  `Cache-Control: public, max-age=300`. A gateway without the merged view
+  ignores the query and serves the signed card with that header.
+- if any key is already routed-only, `/v1/rate-card?model=<that key>` must
+  answer 200 with `X-Malibu-Rate-Card-Merged: routed`. An older gateway
+  answers 404.
+
+After step 2 an older gateway answers 404 for the moved key, and its swarm
+budgets and price ranking lose the model. After step 2 that needs a forward
+pricing release to undo.
 
 **Step 2 (pricing release).** Remove the same rows from
 `catalog/autotune/rate-card-source.json` and from the `rewards.rate_card` block

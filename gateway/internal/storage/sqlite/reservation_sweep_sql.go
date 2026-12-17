@@ -135,20 +135,20 @@ const refundExpiredWalletClaimReplaysAccountSQL = `
 			)`
 
 // Terminal-row retention walks quota_reservations in rowid order, one
-// window of rows per short write transaction. Rows are inserted at
-// admission time, so rowid order follows created_at closely; the walk stops
-// at the first window holding a row created at or after the cutoff, since a
-// row created after the cutoff cannot have settled before it. The walk
-// needs no index beyond the rowid itself.
+// window of rows per short write transaction. Both insert sites stamp
+// created_at with the admission time, so rowid order follows created_at up
+// to clock skew between processes. The walk stops at the first window in
+// which every row was created at or after the cutoff: a row created after
+// the cutoff cannot have settled before it, and an older row behind a
+// whole window of newer rows would need skew longer than it takes to
+// admit a full window. Windows that mix older and newer rows are examined
+// in full, so an out-of-order older row among newer ones is still pruned.
+// The walk needs no index beyond the rowid itself.
 //
 // terminalQuotaRetentionWindowSQL sizes the next window: its row count,
-// last rowid and newest created_at. Rows stamped later than the given
-// horizon (a clock that ran ahead) are left out of the newest created_at,
-// so one such row cannot end every later walk at its window.
-// Args: created_at horizon, rowid cursor, window size.
+// last rowid and oldest created_at. Args: rowid cursor, window size.
 const terminalQuotaRetentionWindowSQL = `
-		SELECT COUNT(*), COALESCE(MAX(rowid), 0),
-			COALESCE(MAX(CASE WHEN created_at <= ? THEN created_at END), '')
+		SELECT COUNT(*), COALESCE(MAX(rowid), 0), COALESCE(MIN(created_at), '')
 		FROM (
 			SELECT rowid, created_at FROM quota_reservations
 			WHERE rowid > ?

@@ -510,6 +510,7 @@ func (s *Server) pruneDemandTelemetryRetention(ctx context.Context, budget time.
 	cutoff := s.now().Add(-demandTelemetryRetention)
 	pruneCtx, cancel := context.WithTimeout(ctx, budget)
 	deleted, err := s.store.PruneDemandEvents(pruneCtx, cutoff)
+	truncated := pruneCtx.Err() != nil
 	cancel()
 	if err != nil {
 		slog.Warn("gateway demand telemetry retention prune failed",
@@ -518,6 +519,7 @@ func (s *Server) pruneDemandTelemetryRetention(ctx context.Context, budget time.
 	} else if deleted > 0 {
 		slog.Info("gateway demand telemetry retention pruned",
 			"rows_deleted", deleted,
+			"budget_exhausted", truncated,
 			"retention_hours", int(demandTelemetryRetention.Hours()))
 	}
 	var swarmDeletedTotal int64

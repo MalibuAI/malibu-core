@@ -2,6 +2,7 @@ package sqlite
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -130,7 +131,7 @@ func TestReservationSweepQueryPlansUseIndexes(t *testing.T) {
 		{"background expiry", reapExpiredQuotaHoldsGlobalSQL, []any{at, at}, "idx_quota_active_expires"},
 		{"background probe", expiredActiveQuotaHoldExistsSQL, []any{at}, "idx_quota_active_expires"},
 		{"account claim refund quota", refundExpiredWalletClaimQuotaAccountSQL, []any{at, at, "acct", at}, "idx_quota_active_account_expires"},
-		{"terminal retention window", terminalQuotaRetentionWindowSQL, []any{at, 0, 10}, "INTEGER PRIMARY KEY"},
+		{"terminal retention window", terminalQuotaRetentionWindowSQL, []any{0, 10}, "INTEGER PRIMARY KEY"},
 		{"terminal retention delete", deleteTerminalQuotaReservationsWindowSQL, []any{0, 10, at}, "INTEGER PRIMARY KEY"},
 		{"demand prune batch", pruneDemandEventsBatchSQL, []any{at, 10}, "idx_demand_created_model"},
 	} {
@@ -230,6 +231,57 @@ func TestDeleteTerminalQuotaReservationsWalkIgnoresFutureCreatedAt(t *testing.T)
 	}
 	if got := quotaStatus(t, store, "acct_future_walk", "req_future"); got != "active" {
 		t.Fatalf("future row status=%q, want active and kept", got)
+	}
+}
+
+// TestDeleteTerminalQuotaReservationsWalkPrunesOutOfOrderOlderRows pins
+// that an older terminal row inserted after newer rows (clock skew between
+// processes, a backdated created_at) is still pruned while the walk is in
+// windows that mix older and newer rows.
+func TestDeleteTerminalQuotaReservationsWalkPrunesOutOfOrderOlderRows(t *testing.T) {
+	ctx := context.Background()
+	store := newTestStore(t)
+	oldBatch := terminalReservationDeleteBatch
+	terminalReservationDeleteBatch = 3
+	t.Cleanup(func() { terminalReservationDeleteBatch = oldBatch })
+	createAccount(t, store, "acct_out_of_order")
+	oldAt := fixedTime().Add(-8 * 24 * time.Hour)
+	recentAt := fixedTime().Add(-time.Hour)
+	add := func(requestID string, at time.Time) {
+		t.Helper()
+		if _, err := store.ReserveQuota(ctx, storage.ReservationRequest{
+			AccountID: "acct_out_of_order", RequestID: requestID, WindowDate: "2026-05-21",
+			RequestedTokens: 1, DailyQuota: 1000000, CreatedAt: at, ExpiresAt: at.Add(time.Hour),
+		}); err != nil {
+			t.Fatalf("ReserveQuota %s: %v", requestID, err)
+		}
+		if err := store.SettleReservation(ctx, storage.ReservationSettlement{
+			AccountID: "acct_out_of_order", RequestID: requestID,
+			PromptTokens: 1, TotalTokens: 1, MaxTotalTokens: 1000,
+			TokenSource: "provider_reported", Outcome: "ok", SettledAt: at,
+		}); err != nil {
+			t.Fatalf("SettleReservation %s: %v", requestID, err)
+		}
+	}
+	add("req_old_1", oldAt)
+	add("req_recent_1", recentAt) // window 1 now holds a newer row
+	add("req_old_2", oldAt)
+	add("req_recent_2", recentAt)
+	add("req_old_late", oldAt) // older row behind newer rows, window 2
+	add("req_recent_3", recentAt)
+	for i := 0; i < 3; i++ { // a whole window of newer rows ends the walk
+		add(fmt.Sprintf("req_recent_tail_%d", i), recentAt)
+	}
+	deleted, err := store.DeleteTerminalQuotaReservations(ctx, fixedTime().Add(-7*24*time.Hour))
+	if err != nil {
+		t.Fatalf("DeleteTerminalQuotaReservations: %v", err)
+	}
+	if deleted != 3 {
+		t.Fatalf("deleted=%d, want the 3 older rows including the out-of-order one", deleted)
+	}
+	var remaining int
+	if err := store.db.QueryRow(`SELECT COUNT(*) FROM quota_reservations WHERE account_id = 'acct_out_of_order'`).Scan(&remaining); err != nil || remaining != 6 {
+		t.Fatalf("remaining=%d err=%v, want the 6 newer rows", remaining, err)
 	}
 }
 

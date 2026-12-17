@@ -32,11 +32,6 @@ import (
 // force several windows.
 var terminalReservationDeleteBatch int64 = 1000
 
-// terminalRetentionClockSlack is how far past the current time a row's
-// created_at may lie and still end the retention walk (see
-// terminalQuotaRetentionWindowSQL).
-const terminalRetentionClockSlack = time.Hour
-
 type Store struct {
 	db            *sql.DB
 	demandPruneMu sync.Mutex
@@ -47,6 +42,9 @@ type Store struct {
 
 const (
 	demandPruneBatchLimit = 1000
+	// demandPruneTruncatedCheckpointTimeout bounds the passive WAL
+	// checkpoint after a demand prune that used up its budget.
+	demandPruneTruncatedCheckpointTimeout = 250 * time.Millisecond
 	// pruneBatchPause separates the write batches of a retention prune.
 	pruneBatchPause      = 10 * time.Millisecond
 	demandUnknownModelID = "unknown_model_id"
@@ -4270,7 +4268,8 @@ func nullableInt64(v *int64) any {
 // Batches take the oldest rows first through idx_demand_created_model, so
 // the last, short batch is an index range rather than a table scan.
 // When ctx ends after at least one batch, the rows deleted so far are
-// returned without an error and the WAL checkpoint is skipped; the next
+// returned without an error (the caller can tell a truncated pass by its
+// own ctx), the WAL checkpoint runs on a short fresh deadline, and the next
 // call resumes where this one stopped.
 func (s *Store) PruneDemandEvents(ctx context.Context, before time.Time) (int64, error) {
 	if before.IsZero() {
@@ -4303,12 +4302,16 @@ func (s *Store) PruneDemandEvents(ctx context.Context, before time.Time) (int64,
 			break
 		}
 	}
-	// A pass that used up its budget skips the checkpoint; SQLite's
-	// automatic checkpoint and the next pass cover it.
+	checkpointCtx := ctx
 	if ctx.Err() != nil {
-		return total, nil
+		// The pass used up its budget: checkpoint on a short fresh deadline
+		// so a sustained backlog does not leave the WAL to grow between
+		// passes. PASSIVE never waits on readers or writers.
+		var cancel context.CancelFunc
+		checkpointCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), demandPruneTruncatedCheckpointTimeout)
+		defer cancel()
 	}
-	if err := s.checkpointDemandPruneWALPassive(ctx); err != nil {
+	if err := s.checkpointDemandPruneWALPassive(checkpointCtx); err != nil {
 		return total, fmt.Errorf("checkpoint demand_events prune: %w", err)
 	}
 	return total, nil
@@ -5037,8 +5040,8 @@ func (s *Store) DeleteTerminalQuotaReservations(ctx context.Context, before time
 // deleteTerminalQuotaReservationsWindow deletes the qualifying rows among
 // the next `limit` rows after rowid cursor, in one short write transaction.
 // It returns the rows deleted, the window's last rowid, and whether the
-// walk is done (the table ended, or the window reached rows created at or
-// after the cutoff).
+// walk is done (the table ended, or every row in the window was created at
+// or after the cutoff).
 func (s *Store) deleteTerminalQuotaReservationsWindow(ctx context.Context, cursor int64, beforeText string, limit int64) (deleted, last int64, done bool, err error) {
 	tx, err := s.beginImmediate(ctx)
 	if err != nil {
@@ -5046,9 +5049,8 @@ func (s *Store) deleteTerminalQuotaReservationsWindow(ctx context.Context, curso
 	}
 	defer tx.Rollback()
 	var count int64
-	var newestCreated string
-	horizon := encodeTime(time.Now().UTC().Add(terminalRetentionClockSlack))
-	if err := tx.QueryRowContext(ctx, terminalQuotaRetentionWindowSQL, horizon, cursor, limit).Scan(&count, &last, &newestCreated); err != nil {
+	var oldestCreated string
+	if err := tx.QueryRowContext(ctx, terminalQuotaRetentionWindowSQL, cursor, limit).Scan(&count, &last, &oldestCreated); err != nil {
 		return 0, cursor, true, err
 	}
 	if count == 0 {
@@ -5064,7 +5066,7 @@ func (s *Store) deleteTerminalQuotaReservationsWindow(ctx context.Context, curso
 	if err := tx.Commit(); err != nil {
 		return 0, cursor, true, err
 	}
-	return deleted, last, count < limit || newestCreated >= beforeText, nil
+	return deleted, last, count < limit || oldestCreated >= beforeText, nil
 }
 
 func (s *Store) InsertFeedbackEvent(ctx context.Context, event storage.FeedbackEvent) error {

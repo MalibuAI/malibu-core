@@ -792,3 +792,26 @@ func TestDeviceAuthWrongCodesLockOut(t *testing.T) {
 		t.Fatalf("after the window = %d, want 404 (code expired)", rec.Code)
 	}
 }
+
+func TestDeviceAuthPollsPerCodeAnsweredFromMemory(t *testing.T) {
+	d := newDeviceHarness(t, func(c *config.Config) { c.Features.DeviceAuth.PollPerIPPerMinute = 1000 })
+	st := d.start("agent")
+	db := openDeviceTestDB(t, d.dbPath)
+	lastPolled := func() string {
+		var v string
+		if err := db.QueryRow(`SELECT last_polled_at FROM device_authorizations`).Scan(&v); err != nil {
+			t.Fatal(err)
+		}
+		return v
+	}
+	for i := 0; i < devicePollsPerCodePerMinute; i++ {
+		d.poll(st.DeviceCode)
+		d.clock.advance(time.Millisecond)
+	}
+	before := lastPolled()
+	code, body := d.poll(st.DeviceCode)
+	wantDeviceError(t, code, body, http.StatusBadRequest, "slow_down")
+	if after := lastPolled(); after != before {
+		t.Fatalf("over-limit poll wrote the row: last_polled_at %s -> %s", before, after)
+	}
+}

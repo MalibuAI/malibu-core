@@ -3886,7 +3886,8 @@ answer 404. Every response carries `Cache-Control: no-store`.
    address or IPv6 /64), lock lookup and approve for the rest of that hour
    (429 `device_code_attempts_exceeded` with `Retry-After`). The Console calls
    lookup and approve from the buyer's browser (both routes allow CORS); it
-   MUST NOT proxy them through a shared server address. An unknown, expired,
+   MUST NOT proxy them through a shared server address. These counters and
+   the per-minute limits are kept in each gateway process's memory. An unknown, expired,
    decided or malformed code answers 404 `device_code_not_found`; 400
    `invalid_decision` for any other decision. Audit event
    `device_authorization_decided` records status, client name and the
@@ -3902,6 +3903,8 @@ answer 404. Every response carries `Cache-Control: no-store`.
    `expires_in`, approved or not); `invalid_request` (no `device_code`);
    `invalid_grant` (malformed, unknown or already collected; answered from a
    read without taking the database write lock); `unsupported_grant_type`.
+   More than 12 polls of one live device code per minute answer `slow_down`
+   after a plain read, without a database write.
    `access_denied` also covers an approval withdrawn before collection: the
    approving key was revoked or gained a budget, model allowlist, spend alert
    or non-standard trust tier, or the account reached

@@ -41,6 +41,10 @@ const (
 	deviceGrantType        = "urn:ietf:params:oauth:grant-type:device_code"
 	deviceBodyMaxBytes     = 4 << 10
 	deviceUserCodeAttempts = 5
+	// devicePollsPerCodePerMinute bounds polls of one device code that reach
+	// the database (one every 5 s); more answer slow_down from memory, so
+	// polling cannot be multiplied into SQLite writes across many addresses.
+	devicePollsPerCodePerMinute = 12
 	// deviceFailedCodeLimit wrong, expired or used user codes per account
 	// (deviceFailedCodeIPLimit well-formed ones per client: IPv4 address or
 	// IPv6 /64, higher because many buyers can share one address) lock
@@ -557,6 +561,12 @@ func (s *Server) handleDeviceAuthPoll(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		writeDeviceTokenError(w, http.StatusInternalServerError, "server_error", 0)
+		return
+	}
+	// Per-code limit, after the read so only live codes get a bucket, and in
+	// its own limiter so it cannot evict the per-client buckets.
+	if decision := s.devicePollCodeLimits.allowPerMinute(base64.RawURLEncoding.EncodeToString(hash), devicePollsPerCodePerMinute, s.now()); !decision.Admitted {
+		writeDeviceTokenError(w, http.StatusBadRequest, storage.DevicePollSlowDown, max(decision.RetryAfterSeconds, deviceAuthInterval))
 		return
 	}
 	policy := storage.DevicePollPolicy{MaxActiveKeys: s.cfg.Features.DeviceAuth.MaxActiveKeysPerAccount}

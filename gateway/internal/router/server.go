@@ -107,6 +107,7 @@ type Server struct {
 	usageReadLimits          *requestRateLimiter
 	plansLimits              *requestRateLimiter
 	deviceAuthLimits         *requestRateLimiter
+	devicePollCodeLimits     *requestRateLimiter
 	deviceAuthFailures       *deviceFailureLimiter
 	publicStatsLimits        *publicStatsRateLimiter
 	modelStats               *modelStatsAggregator
@@ -409,6 +410,7 @@ func New(cfg config.Config, store Store, oauth auth.OAuthProvider, opts ...Optio
 		usageReadLimits:          newRequestRateLimiter(),
 		plansLimits:              newRequestRateLimiter(),
 		deviceAuthLimits:         newRequestRateLimiter(),
+		devicePollCodeLimits:     newRequestRateLimiter(),
 		deviceAuthFailures:       newDeviceFailureLimiter(),
 		publicStatsLimits:        newPublicStatsRateLimiter(),
 		modelStats:               newModelStatsAggregator(),

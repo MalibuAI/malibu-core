@@ -32,6 +32,8 @@ type fakeUnlimitedStripe struct {
 	refunds   []string
 	refundKey []string
 	versions  map[string]bool
+	// failRefunds makes that many refund calls fail with a 500 first.
+	failRefunds int
 }
 
 func newFakeUnlimitedStripe() *fakeUnlimitedStripe {
@@ -98,6 +100,11 @@ func (f *fakeUnlimitedStripe) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 		}
 		w.WriteHeader(http.StatusNotFound)
 	case r.Method == http.MethodPost && r.URL.Path == "/v1/refunds":
+		if f.failRefunds > 0 {
+			f.failRefunds--
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
 		f.refunds = append(f.refunds, form.Get("payment_intent"))
 		f.refundKey = append(f.refundKey, r.Header.Get("Idempotency-Key"))
 		write(map[string]any{"id": "re_1"})
@@ -531,5 +538,33 @@ func TestUnlimitedReversedChargeNeverGrants(t *testing.T) {
 	}
 	if len(fake.deleted) != deleted {
 		t.Fatalf("an old reversed invoice must not cancel the subscription: %v", fake.deleted)
+	}
+}
+
+func TestUnlimitedRejectRefundRetriesOnce(t *testing.T) {
+	svc, store, fake, now := newUnlimitedTestService(t)
+	ctx := context.Background()
+	end := now.Add(30 * 24 * time.Hour)
+	fake.addSub("sub_f", "acct_f", "monthly", "active", 1, *now, end)
+	fake.addInvoice("in_f", "sub_f", "acct_f", "pi_f", "subscription_create", "fp_f", billing.UnlimitedMonthlyCentsPerSeat-1, 1, *now, end)
+	fake.mu.Lock()
+	fake.failRefunds = 1
+	fake.mu.Unlock()
+	// The invoice is recorded, then the refund fails: Stripe must retry.
+	if rec := postStripeEvent(t, svc, *now, "evt_f1", "invoice.paid", map[string]any{"id": "in_f"}); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("failed refund must ask for a retry, got %d %s", rec.Code, rec.Body)
+	}
+	if g, _ := store.GetUnlimitedInvoiceGrant(ctx, "in_f"); !g.Found || g.Granted {
+		t.Fatalf("grant after first try %+v", g)
+	}
+	// The retry replays the record step and refunds once, with the same key.
+	if rec := postStripeEvent(t, svc, *now, "evt_f2", "invoice.paid", map[string]any{"id": "in_f"}); rec.Code != 200 {
+		t.Fatalf("retry %d %s", rec.Code, rec.Body)
+	}
+	if len(fake.refunds) != 1 || fake.refunds[0] != "pi_f" || fake.refundKey[0] != "unlim-refund:in_f" {
+		t.Fatalf("refunds %v keys %v", fake.refunds, fake.refundKey)
+	}
+	if len(fake.deleted) != 1 {
+		t.Fatalf("deleted %v", fake.deleted)
 	}
 }

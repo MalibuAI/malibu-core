@@ -685,6 +685,8 @@ class EffectiveDiffCliTests(unittest.TestCase):
             {"qwen3-8b": live["qwen3-8b"]},
         )
         self.assertEqual(verdict["candidate_effective_rate_table_sha256"], cr.go_rate_table_sha256(expected))
+        self.assertEqual(verdict["live_effective_rate_table_sha256"],
+                         cr.go_rate_table_sha256(cr.pricing_effective_table(live, {"qwen3-8b": live["qwen3-8b"]})))
         data = json.loads((self.tmp / "routed.json").read_bytes())
         self.assertEqual([r["row"] for r in data["rows"]["removed"]], ["qwen3-8b"])
         # An unreadable routed card fails the diff instead of reading as empty.

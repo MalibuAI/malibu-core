@@ -461,6 +461,30 @@ func TestValidateAutotuneReleaseResolvesRoutedHandoffAsNoChange(t *testing.T) {
 	}
 }
 
+func TestBoundNewSignedKeysAgainstRouted(t *testing.T) {
+	def := coordinatorParityEntry(13500, 13500, 27000)
+	routed := coordinatorParityEntry(100000, 20000, 400000)
+	liveSigned := map[string]config.RateCardEntry{"default": def}
+	liveEffective := map[string]config.RateCardEntry{"default": def, "routed-only": routed}
+	// The new signed key resolves (exactly here) to the routed-only row.
+	far := map[string]config.RateCardEntry{"default": def, "routed-only": coordinatorParityEntry(10000, 2000, 40000)}
+	if err := boundNewSignedKeysAgainstRouted(liveSigned, liveEffective, far, 0.5); err == nil || !strings.Contains(err.Error(), "routed row routed-only") {
+		t.Fatalf("90%% drop from a routed row not bounded: %v", err)
+	}
+	near := map[string]config.RateCardEntry{"default": def, "routed-only": coordinatorParityEntry(110000, 22000, 440000)}
+	if err := boundNewSignedKeysAgainstRouted(liveSigned, liveEffective, near, 0.5); err != nil {
+		t.Fatalf("10%% move refused: %v", err)
+	}
+	// A key with no routed predecessor resolves to default: not bounded here.
+	fresh := map[string]config.RateCardEntry{"default": def, "brand-new": coordinatorParityEntry(1, 1, 1)}
+	if err := boundNewSignedKeysAgainstRouted(liveSigned, liveEffective, fresh, 0.5); err != nil {
+		t.Fatalf("new key without routed predecessor refused: %v", err)
+	}
+	if err := boundNewSignedKeysAgainstRouted(liveSigned, liveEffective, far, 0); err != nil {
+		t.Fatalf("inactive delta refused: %v", err)
+	}
+}
+
 func TestYAMLTreesEquivalentExceptRateCardMatrix(t *testing.T) {
 	const live = `# live
 stats:

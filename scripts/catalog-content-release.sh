@@ -1315,9 +1315,9 @@ PY
 pf_pricing_stage_results() {
   local out
   out="$(python3 - "$WORK/stage.out" "$WORK/dryload.json" "$PRICING_DIR" "$CONFIG_DISK_SHA" "$(sha256_file "$REL/rate-card.json")" \
-      "$SCRIPT_DIR/catalog-release.py" <<'PY'
+      "$SCRIPT_DIR/catalog-release.py" "$PRIOR_RATE_SHA" <<'PY'
 import base64, hashlib, json, os, re, runpy, sys
-stage, dryload, pdir, live_sha, card_sha, cr_path = sys.argv[1:]
+stage, dryload, pdir, live_sha, card_sha, cr_path, prior_rate = sys.argv[1:]
 cr = runpy.run_path(cr_path)
 vals = {}
 for line in open(stage, encoding="utf-8", errors="replace"):
@@ -1358,10 +1358,14 @@ if signed != card_sha:
     problems.append("the live binary loaded rate card %s, the release card is %s" % (signed, card_sha))
 # The effective table of pricing-effective-diff (release rows plus the billing.routed_rate_card
 # it read) must be byte-for-byte the table the live binary loaded; any reader
-# difference (quoting, documents, octal, overlay rows) refuses here.
+# difference (quoting, documents, octal, overlay rows) refuses here. The live
+# side is pinned the same way, to the rate_table_sha256 of the applied record.
 if diff_out.get("candidate_effective_rate_table_sha256") != rate:
     problems.append("the effective rate table pricing-effective-diff priced (%s) is not the one the live binary loaded (%s): "
                     "billing.routed_rate_card is read differently; fix its layout" % (diff_out.get("candidate_effective_rate_table_sha256"), rate))
+if diff_out.get("live_effective_rate_table_sha256") != prior_rate:
+    problems.append("the live effective rate table pricing-effective-diff priced (%s) is not the applied one (%s): "
+                    "billing.routed_rate_card is read differently; fix its layout" % (diff_out.get("live_effective_rate_table_sha256"), prior_rate))
 d = json.loads(diff)
 acks = set()
 for m in json.load(open(os.path.join(pdir, "ack.json"))).get("moves", []):

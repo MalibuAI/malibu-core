@@ -8236,6 +8236,9 @@ def cmd_pricing_effective_diff(
         "ok": ok,
         # Checked against the candidate dry-load's rate_table_sha256 on the host.
         "candidate_effective_rate_table_sha256": go_rate_table_sha256(pricing_effective_table(candidate, routed)),
+        # Checked against the applied record's rate_table_sha256: a routed row
+        # this reader sees but the coordinator does not load shows on one side.
+        "live_effective_rate_table_sha256": go_rate_table_sha256(pricing_effective_table(live, routed)),
         "pricing_diff_sha256": sha256(data),
         "pinned_names_sha256": diff["pinned_names_sha256"],
         "unresolved_names": diff["unresolved_names"],

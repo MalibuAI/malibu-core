@@ -532,7 +532,7 @@ SELECT COALESCE(SUM(clawed_back_credits + shortfall_credits), 0)
 		// rather than left as a clawback on top of a fee for service never
 		// delivered. Days already served stay paid for.
 		if delta > bal.RawUSDCAvailable() && s.unlimitedPlanConfig().RevocationEnabled {
-			n, _, err := revokeUnlimitedTx(ctx, conn, accountID, 0, UnlimitedRevokeReasonStripeRefund,
+			n, _, err := revokeUnlimitedTx(ctx, conn, accountID, 0, UnlimitedFundingBalance, UnlimitedRevokeReasonStripeRefund,
 				UnlimitedRevokeActorStripeWebhook, unlimitedRestoreUnused, "", now)
 			if err != nil {
 				return fmt.Errorf("prepaid stripe: revoke unlimited plan on refund: %w", err)
@@ -1149,7 +1149,7 @@ func collectLostDisputeShortfallTx(ctx context.Context, conn *sql.Conn, accountI
 	var live int
 	if err := conn.QueryRowContext(ctx, `
 SELECT EXISTS(SELECT 1 FROM plan_fee_charges
- WHERE account_id = ? AND tier = 'unlimited' AND period_end_ms > ? AND `+unrevokedFeeSQL+`)`,
+ WHERE account_id = ? AND tier = 'unlimited' AND funding = 'balance' AND period_end_ms > ? AND `+unrevokedFeeSQL+`)`,
 		accountID, now.UnixMilli()).Scan(&live); err != nil {
 		return fmt.Errorf("prepaid stripe: lost dispute plan lookup: %w", err)
 	}
@@ -1180,7 +1180,7 @@ SELECT COALESCE(SUM(shortfall_credits), 0) FROM prepaid_stripe_disputes
 		return err
 	}
 	if need > bal.RawUSDCAvailable() {
-		n, _, err := revokeUnlimitedTx(ctx, conn, accountID, 0, UnlimitedRevokeReasonStripeDispute,
+		n, _, err := revokeUnlimitedTx(ctx, conn, accountID, 0, UnlimitedFundingBalance, UnlimitedRevokeReasonStripeDispute,
 			UnlimitedRevokeActorStripeWebhook, unlimitedRestoreUnused, "", now)
 		if err != nil {
 			return fmt.Errorf("prepaid stripe: revoke unlimited plan on lost dispute: %w", err)

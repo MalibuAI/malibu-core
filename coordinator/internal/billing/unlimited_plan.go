@@ -1223,7 +1223,7 @@ SELECT EXISTS(SELECT 1 FROM plan_fee_charges
 		if in.RestoreCredits {
 			mode = unlimitedRestoreFull
 		}
-		n, restored, err := revokeUnlimitedTx(ctx, conn, in.AccountID, in.ChargeID, in.Reason,
+		n, restored, err := revokeUnlimitedTx(ctx, conn, in.AccountID, in.ChargeID, "", in.Reason,
 			UnlimitedRevokeActorOperator, mode, in.IdempotencyKey, nowUTC)
 		if err != nil {
 			return err
@@ -1287,12 +1287,16 @@ func unusedUnlimitedFee(price, startMs, endMs, nowMs int64) int64 {
 // against the refund. Operator restores are refused while the account has an
 // open Stripe dispute or owes a clawback; Stripe callers deduct from the
 // restore in the same transaction, so they bypass that check.
-func revokeUnlimitedTx(ctx context.Context, conn *sql.Conn, accountID string, chargeID int64, reason, actor string, mode unlimitedRestoreMode, idempotencyKey string, now time.Time) (int64, int64, error) {
+func revokeUnlimitedTx(ctx context.Context, conn *sql.Conn, accountID string, chargeID int64, funding, reason, actor string, mode unlimitedRestoreMode, idempotencyKey string, now time.Time) (int64, int64, error) {
 	nowMs := now.UnixMilli()
 	q := `
-SELECT id, price_credits, period_start_ms, period_end_ms FROM plan_fee_charges
+SELECT id, price_credits, period_start_ms, period_end_ms, funding FROM plan_fee_charges
  WHERE account_id = ? AND tier = 'unlimited' AND period_end_ms > ? AND ` + unrevokedFeeSQL
 	args := []any{accountID, nowMs}
+	if funding != "" {
+		q += ` AND funding = ?`
+		args = append(args, funding)
+	}
 	if chargeID > 0 {
 		q += ` AND id = ?`
 		args = append(args, chargeID)
@@ -1302,11 +1306,14 @@ SELECT id, price_credits, period_start_ms, period_end_ms FROM plan_fee_charges
 	if err != nil {
 		return 0, 0, fmt.Errorf("unlimited plan: revoke lookup: %w", err)
 	}
-	type feeRow struct{ id, price, startMs, endMs int64 }
+	type feeRow struct {
+		id, price, startMs, endMs int64
+		funding                   string
+	}
 	var fees []feeRow
 	for rows.Next() {
 		var f feeRow
-		if err := rows.Scan(&f.id, &f.price, &f.startMs, &f.endMs); err != nil {
+		if err := rows.Scan(&f.id, &f.price, &f.startMs, &f.endMs, &f.funding); err != nil {
 			_ = rows.Close()
 			return 0, 0, fmt.Errorf("unlimited plan: revoke scan: %w", err)
 		}
@@ -1369,6 +1376,9 @@ SELECT EXISTS(SELECT 1 FROM prepaid_stripe_payments WHERE account_id = ?)`, acco
 			credits = f.price
 		case unlimitedRestoreUnused:
 			credits = unusedUnlimitedFee(f.price, f.startMs, f.endMs, nowMs)
+		}
+		if f.funding == UnlimitedFundingStripe {
+			credits = 0
 		}
 		if _, err := conn.ExecContext(ctx, `
 INSERT INTO plan_fee_revocations (charge_id, account_id, reason, restore_credits, actor, idempotency_key, created_at_utc)

@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bufio"
 	"fmt"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -59,8 +61,9 @@ func withWriteStallDeadline(next http.Handler, stall time.Duration) http.Handler
 		// on the same keep-alive connection.
 		sw.arm()
 		defer func() {
-			// Bound net/http's final flush after the handler returns.
-			if !sw.owned.Load() {
+			// Bound net/http's final flush after the handler returns. A
+			// hijacked connection belongs to the handler, so leave it alone.
+			if !sw.owned.Load() && !sw.hijacked.Load() {
 				sw.arm()
 			}
 		}()
@@ -71,19 +74,34 @@ func withWriteStallDeadline(next http.Handler, stall time.Duration) http.Handler
 type stallDeadlineWriter struct {
 	http.ResponseWriter
 	rc    *http.ResponseController
-	stall time.Duration
-	owned atomic.Bool
+	stall    time.Duration
+	owned    atomic.Bool
+	hijacked atomic.Bool
 }
 
+// Hijack is exposed so the wrapper knows to stop touching the connection.
+func (w *stallDeadlineWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	conn, rw, err := w.rc.Hijack()
+	if err == nil {
+		w.hijacked.Store(true)
+	}
+	return conn, rw, err
+}
+
+// arm is a no-op once the handler owns the deadline. The owned check and the
+// set are not atomic together; no handler sets its own deadline while another
+// goroutine writes, which is the only way the two could interleave.
 func (w *stallDeadlineWriter) arm() {
-	if w.owned.Load() {
+	if w.owned.Load() || w.hijacked.Load() {
 		return
 	}
 	_ = w.rc.SetWriteDeadline(time.Now().Add(w.stall))
 }
 
 func (w *stallDeadlineWriter) Write(p []byte) (int, error) {
-	if w.owned.Load() {
+	if w.owned.Load() || len(p) == 0 {
+		// An empty write still commits the status and headers.
+		w.arm()
 		return w.ResponseWriter.Write(p)
 	}
 	written := 0

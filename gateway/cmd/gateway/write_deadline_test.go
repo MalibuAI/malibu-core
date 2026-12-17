@@ -229,3 +229,49 @@ func TestWriteStallDisabledReturnsHandlerUnchanged(t *testing.T) {
 		t.Fatal("stall 0 must not wrap the handler")
 	}
 }
+
+func TestWriteStallEmptyWriteCommitsHeaders(t *testing.T) {
+	addr := startStallServer(t, time.Second, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(nil)
+		w.Header().Set("X-Late", "1")
+		w.WriteHeader(http.StatusInternalServerError)
+	})
+	resp, err := http.Get("http://" + addr + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || resp.Header.Get("X-Late") != "" {
+		t.Fatalf("status %d X-Late=%q; an empty write must commit 200 as net/http does", resp.StatusCode, resp.Header.Get("X-Late"))
+	}
+}
+
+func TestWriteStallLeavesHijackedConnectionsAlone(t *testing.T) {
+	const stall = 200 * time.Millisecond
+	result := make(chan error, 1)
+	addr := startStallServer(t, stall, func(w http.ResponseWriter, r *http.Request) {
+		conn, _, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			result <- err
+			return
+		}
+		go func() {
+			defer conn.Close()
+			time.Sleep(3 * stall) // past any deadline the wrapper could have set
+			_, err := io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+			result <- err
+		}()
+	})
+	c := dialNoRead(t, addr, "/")
+	if err := <-result; err != nil {
+		t.Fatalf("write on hijacked connection: %v", err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(c), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	if string(body) != "ok" {
+		t.Fatalf("body %q", body)
+	}
+}

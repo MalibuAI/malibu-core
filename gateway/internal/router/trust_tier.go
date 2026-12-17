@@ -3,7 +3,6 @@ package router
 import (
 	"context"
 	"net/http"
-	"net/url"
 	"strings"
 
 	"github.com/augstar/macprovider-gateway/internal/config"
@@ -242,11 +241,10 @@ func (s *Server) filterTrustCandidates(candidates []string, tier string) []strin
 // zdrTargets keeps the legs an operator flagged zdr: true plus, when EHBP is
 // enabled, the model's TEE route legs. Nothing qualifies by default.
 func (s *Server) zdrTargets(modelCfg config.RouterBackendModelConfig, targets []routedUpstreamTarget) []routedUpstreamTarget {
-	var teeHost *url.URL
-	if s != nil && s.cfg.Features.EHBP.Enabled && isTEERoutedModel(modelCfg) {
-		if u, err := url.Parse(strings.TrimSpace(modelCfg.EHBPUpstreamURL)); err == nil && u.Host != "" {
-			teeHost = u
-		}
+	var tee teeOrigin
+	haveTEE := false
+	if s != nil && s.cfg.Features.EHBP.Enabled {
+		tee, haveTEE = teeRouteOriginFor(modelCfg)
 	}
 	out := make([]routedUpstreamTarget, 0, len(targets))
 	for _, t := range targets {
@@ -254,10 +252,7 @@ func (s *Server) zdrTargets(modelCfg config.RouterBackendModelConfig, targets []
 			out = append(out, t)
 			continue
 		}
-		if teeHost == nil {
-			continue
-		}
-		if u, err := url.Parse(t.baseURL); err == nil && strings.EqualFold(u.Scheme, teeHost.Scheme) && strings.EqualFold(u.Host, teeHost.Host) {
+		if haveTEE && tee.matches(t.baseURL) {
 			out = append(out, t)
 		}
 	}

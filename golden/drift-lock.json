@@ -47,7 +47,7 @@
     },
     "inference-loop": {
       "spec_file": "golden/specs/inference-loop.spec.json",
-      "spec_sha256": "a6d26cd0a453bcd2cc9bc71f42e42ed7f2f89a65b6778788c7fd7e293e46bf2d",
+      "spec_sha256": "529af82efdcae6cc1ec452003a8b696f77a22e9d9970945e8596f8ac872c304d",
       "broken_config": "golden/specs/inference-loop.broken.json",
       "broken_sha256": "8da9771398d2f8423cf12de46a38f1555dc3f7e76ad99d3410c08a2156d0bf75",
       "modeled_files": [
@@ -103,7 +103,8 @@
         "ehbp/tdx_binding.go",
         "gateway/internal/router/trust_tier.go",
         "gateway/internal/router/unlimited_plan.go",
-        "gateway/internal/router/malibu_tee_header.go"
+        "gateway/internal/router/malibu_tee_header.go",
+        "gateway/internal/router/tee_leg.go"
       ]
     },
     "billing-settlement": {

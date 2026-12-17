@@ -809,6 +809,7 @@ func (s *Server) handleEHBPTEERequestWithPolicy(
 
 	s.routerBackend.recordSuccess(endpoint)
 	copyEHBPBuyerResponseHeaders(w.Header(), resp.Header, "proxy", streamHint)
+	w.Header().Set(malibuTEEHeader, malibuTEEHeaderValue(true))
 	if tier := trustTierFromContext(r.Context()); trustTierRequiresRoutedTier(tier) {
 		w.Header().Set(malibuTrustHeader, tier)
 	}

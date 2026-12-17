@@ -3324,6 +3324,13 @@ func copyCleanHeadersFiltered(dst, src http.Header, allowReceipt bool, allowPool
 		if isMacProviderHeader(key) || isProviderIdentityHeader(key) || isInternalMacProviderHeader(key) || isMalibuResponseMirrorHeader(key) {
 			continue
 		}
+		// malibu-core#338: the X-Malibu-* namespace is gateway-owned on
+		// buyer responses. An upstream copy (X-Malibu-Trust, X-Malibu-TEE,
+		// X-Malibu-Privacy-Mode, ...) could pose as a gateway-set trust or
+		// privacy claim, so it is dropped unless explicitly allowlisted.
+		if isUpstreamMalibuResponseHeaderDropped(key) {
+			continue
+		}
 		// Issue #190: the gateway is authoritative for rate-limit
 		// and Retry-After headers on chat responses. Dropping any
 		// upstream values prevents duplicate / contradictory
@@ -3592,6 +3599,25 @@ var malibuResponseHeaderMirrors = [][2]string{
 	{privacyModeDisclosureHeader, "X-Malibu-Privacy-Mode-Disclosure"},
 	{routeTraceResponseHeader, "X-Malibu-Route-Trace"},
 	{engineResponseHeader, "X-Malibu-Engine"},
+}
+
+// upstreamMalibuResponseHeaderAllowlist names the X-Malibu-* response headers
+// an upstream (coordinator) may pass through copyCleanHeadersFiltered to the
+// buyer. It is empty: the coordinator sets no buyer-visible X-Malibu-* header
+// on this path (its EHBP and rate-card headers travel other paths), and every
+// buyer-visible X-Malibu-* header is set by the gateway itself. Add a name
+// here, lowercased, only with a validator for its value.
+var upstreamMalibuResponseHeaderAllowlist = map[string]struct{}{}
+
+// isUpstreamMalibuResponseHeaderDropped reports an upstream-supplied X-Malibu-*
+// response header that must not reach the buyer (malibu-core#338).
+func isUpstreamMalibuResponseHeaderDropped(key string) bool {
+	lower := strings.ToLower(key)
+	if !strings.HasPrefix(lower, "x-malibu-") {
+		return false
+	}
+	_, allowed := upstreamMalibuResponseHeaderAllowlist[lower]
+	return !allowed
 }
 
 // isMalibuResponseMirrorHeader reports an X-Malibu-* response mirror name.

@@ -2554,6 +2554,35 @@ func newMoneySQLiteRollupGate(idle moneySQLiteIdleTracker) *moneySQLiteRollupGat
 	return &moneySQLiteRollupGate{idle: idle}
 }
 
+// moneySQLiteRollupFreshnessMaxDeferral caps how long the rollup gate may
+// defer a job whose public endpoint has a 120s stale budget (SPEC-017 §9.5:
+// overview and routability 503 past 120s; the timeseries components share
+// that shape). The shared 2-minute deferral let the gate hold these jobs
+// until the row was already 120-150s old, and the tick itself takes several
+// seconds, so /v1/stats/overview served stats_stale 503s on every cycle
+// under steady buyer traffic. With 30s ticks a 45s cap runs the
+// job at most 60s after its last run, so the row stays well inside budget
+// even with a slow tick.
+const moneySQLiteRollupFreshnessMaxDeferral = 45 * time.Second
+
+// The keys are the rollup runner's own job-name constants, so a renamed job
+// cannot silently fall back to the 2-minute deferral. These jobs read and
+// write the Postgres stats pool only; they never touch money SQLite.
+var moneySQLiteRollupFreshnessJobs = map[string]struct{}{
+	statsrollup.JobOverview:      {},
+	statsrollup.JobRoutability:   {},
+	statsrollup.JobTimeseriesRpm: {},
+	statsrollup.JobTimeseriesTpm: {},
+}
+
+// rollupJobMaxDeferral returns the deferral cap for job.
+func rollupJobMaxDeferral(job string) time.Duration {
+	if _, ok := moneySQLiteRollupFreshnessJobs[job]; ok {
+		return moneySQLiteRollupFreshnessMaxDeferral
+	}
+	return moneySQLiteMaintenanceMaxDeferral
+}
+
 func (g *moneySQLiteRollupGate) ShouldYield(job string, now time.Time) bool {
 	if g == nil {
 		return false
@@ -2561,12 +2590,19 @@ func (g *moneySQLiteRollupGate) ShouldYield(job string, now time.Time) bool {
 	if job == "" {
 		job = "unknown"
 	}
-	value, _ := g.attempts.LoadOrStore(job, newMoneySQLiteMaintenanceAttemptState(now))
+	initial := newMoneySQLiteMaintenanceAttemptState(now)
+	if _, freshness := moneySQLiteRollupFreshnessJobs[job]; freshness {
+		// A freshness job's first tick after start never yields: the row
+		// in Postgres is as old as the downtime, so deferring it would
+		// serve 503s right after every coordinator restart.
+		initial = &moneySQLiteMaintenanceAttemptState{}
+	}
+	value, _ := g.attempts.LoadOrStore(job, initial)
 	attempts, ok := value.(*moneySQLiteMaintenanceAttemptState)
 	if !ok {
 		return false
 	}
-	if shouldYieldMoneySQLiteMaintenance(g.idle, moneySQLiteMaintenanceMinIdle, attempts, moneySQLiteMaintenanceMaxDeferral, now) {
+	if shouldYieldMoneySQLiteMaintenance(g.idle, moneySQLiteMaintenanceMinIdle, attempts, rollupJobMaxDeferral(job), now) {
 		return true
 	}
 	attempts.MarkAttempt(now)

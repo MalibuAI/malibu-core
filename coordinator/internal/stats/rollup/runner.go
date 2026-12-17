@@ -96,23 +96,33 @@ func New(db *sql.DB, cfg Config, snap SnapshotProvider, logger zerolog.Logger) (
 	}, nil
 }
 
+// Job names the runner passes to its TickGate for the components with a
+// 120s public stale budget. The coordinator's gate keys its tighter
+// deferral cap on these exact values.
+const (
+	JobOverview      = "overview"
+	JobRoutability   = "routability"
+	JobTimeseriesRpm = "timeseries_rpm"
+	JobTimeseriesTpm = "timeseries_tpm"
+)
+
 // Start spawns the per-table goroutines AND the nightly
 // rebuild scheduler. Returns immediately; the goroutines run
 // until ctx is cancelled. Use Wait() at shutdown to drain them.
 func (r *Runner) Start(ctx context.Context) {
-	r.spawnTick(ctx, "overview", r.cfg.OverviewInterval, componentOverview, func(c context.Context) error {
+	r.spawnTick(ctx, JobOverview, r.cfg.OverviewInterval, componentOverview, func(c context.Context) error {
 		return runOverviewTick(c, r.db, r.cfg, r.snap, r.logger)
 	})
-	r.spawnTick(ctx, "routability", r.cfg.OverviewInterval, componentRoutability, func(c context.Context) error {
+	r.spawnTick(ctx, JobRoutability, r.cfg.OverviewInterval, componentRoutability, func(c context.Context) error {
 		return runRoutabilityTick(c, r.db, r.snap)
 	})
 	r.spawnTick(ctx, "intake", r.cfg.IntakeInterval, componentIntake, func(c context.Context) error {
 		return runIntakeTick(c, r.db, r.snap, time.Now().UTC())
 	})
-	r.spawnTick(ctx, "timeseries_rpm", r.cfg.TimeseriesRpmInterval, componentTimeseriesRpm, func(c context.Context) error {
+	r.spawnTick(ctx, JobTimeseriesRpm, r.cfg.TimeseriesRpmInterval, componentTimeseriesRpm, func(c context.Context) error {
 		return runTimeseriesRpmTick(c, r.db, r.cfg)
 	})
-	r.spawnTick(ctx, "timeseries_tpm", r.cfg.TimeseriesTpmInterval, componentTimeseriesTpm, func(c context.Context) error {
+	r.spawnTick(ctx, JobTimeseriesTpm, r.cfg.TimeseriesTpmInterval, componentTimeseriesTpm, func(c context.Context) error {
 		return runTimeseriesTpmTick(c, r.db, r.cfg)
 	})
 	r.spawnTick(ctx, "leaderboard_24h", r.cfg.Leaderboard24hInterval, componentLeaderboard24h, func(c context.Context) error {

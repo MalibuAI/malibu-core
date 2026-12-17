@@ -1,7 +1,6 @@
 package router
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -276,7 +275,7 @@ func TestSecurityFacadeFinalityDrainBounds(t *testing.T) {
 				"Trailer": {settlementModeHeader},
 			}, strings.Repeat("x", maxStreamingLineBytes*2))
 			var canceled atomic.Bool
-			drainFacadeSettlementTrailers(ctx, bufio.NewReaderSize(resp.Body, maxStreamingLineBytes), resp, func() {
+			drainFacadeSettlementTrailers(ctx, newStreamLineReader(resp.Body, maxStreamingLineBytes), resp, func() {
 				canceled.Store(true)
 			})
 			if !canceled.Load() {

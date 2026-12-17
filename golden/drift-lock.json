@@ -47,7 +47,7 @@
     },
     "inference-loop": {
       "spec_file": "golden/specs/inference-loop.spec.json",
-      "spec_sha256": "60a98e5c96c23d1b57320678a9017c0d8ccf7187dc324de32a1cea5cd3864b4e",
+      "spec_sha256": "432530be51faf8eb5295b509d845475d8d794c07558c01d2d5c4e908144827b6",
       "broken_config": "golden/specs/inference-loop.broken.json",
       "broken_sha256": "8da9771398d2f8423cf12de46a38f1555dc3f7e76ad99d3410c08a2156d0bf75",
       "modeled_files": [
@@ -76,6 +76,7 @@
         "gateway/internal/router/request_field_validation.go",
         "gateway/internal/router/stream_ordering.go",
         "gateway/internal/router/stream_fsm.go",
+        "gateway/internal/router/stream_line_reader.go",
         "gateway/cmd/tee-router/main.go",
         "gateway/cmd/tee-router/enclave_cache.go",
         "gateway/cmd/tee-router/keyfile_disk.go",

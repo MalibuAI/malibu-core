@@ -1,7 +1,6 @@
 package router
 
 import (
-	"bufio"
 	"context"
 	"errors"
 	"io"
@@ -40,7 +39,7 @@ func sseEvents(n int) []string {
 func drainStream(tb testing.TB, events []string) int {
 	tb.Helper()
 	src := &eventChunkReader{events: events}
-	reader := bufio.NewReaderSize(src, maxStreamingLineBytes)
+	reader := newStreamLineReader(src, maxStreamingLineBytes)
 	deadline := time.Now().Add(time.Minute)
 	lines := 0
 	for {
@@ -72,7 +71,7 @@ func (nopStreamCloser) Close() error { return nil }
 // for the deadline race (goroutine, channel, timer): zero allocations. The
 // first read fills the buffer through the timed path.
 func TestStreamingReadBufferedLineAllocatesNothing(t *testing.T) {
-	reader := bufio.NewReaderSize(strings.NewReader(strings.Repeat("data: x\n", 5000)), maxStreamingLineBytes)
+	reader := newStreamLineReader(strings.NewReader(strings.Repeat("data: x\n", 5000)), maxStreamingLineBytes)
 	deadline := time.Now().Add(time.Minute)
 	if _, err := readStreamingLineWithIdleTimeout(context.Background(), reader, deadline, func() {}, nopStreamCloser{}); err != nil {
 		t.Fatalf("priming read: %v", err)
@@ -95,7 +94,7 @@ func TestStreamingReadIdleTimeoutStillFiresAfterBufferedLine(t *testing.T) {
 	pr, pw := io.Pipe()
 	defer pw.Close()
 	go func() { _, _ = pw.Write([]byte("data: x\n\n")) }()
-	reader := bufio.NewReaderSize(pr, maxStreamingLineBytes)
+	reader := newStreamLineReader(pr, maxStreamingLineBytes)
 	cancelled := false
 	cancel := func() { cancelled = true }
 	deadline := time.Now().Add(150 * time.Millisecond)
@@ -121,7 +120,7 @@ func TestStreamingReadIdleTimeoutStillFiresAfterBufferedLine(t *testing.T) {
 // line is sitting in the buffer (pre-change behaviour).
 func TestStreamingReadExpiredDeadlineWinsOverBufferedLine(t *testing.T) {
 	src := &eventChunkReader{events: sseEvents(2)}
-	reader := bufio.NewReaderSize(src, maxStreamingLineBytes)
+	reader := newStreamLineReader(src, maxStreamingLineBytes)
 	if _, err := readStreamingLineWithIdleTimeout(context.Background(), reader, time.Now().Add(time.Minute), func() {}, src); err != nil {
 		t.Fatalf("first read: %v", err)
 	}

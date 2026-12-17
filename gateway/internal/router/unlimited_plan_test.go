@@ -154,7 +154,7 @@ func newUnlimitedHarness(t *testing.T, accountConcurrency int) *unlimitedHarness
 			writeJSON(w, http.StatusOK, routedBillingAdmitResponse{
 				HoldID: "hold-" + req.RequestID, AccountID: req.AccountID, RequestID: req.RequestID,
 				Model: req.Model, Funding: "prepaid", Day: req.Day, BoundCredits: bound, UnlimitedApplied: unl,
-				UnlimitedAgents: agents,
+				UnlimitedAgents: agents, UnlimitedLane: unlimitedLaneFor(unl), UnlimitedDailyResetMs: unlimitedResetFor(unl),
 			})
 		case routedBillingClosePath:
 			var req routedBillingCloseRequest

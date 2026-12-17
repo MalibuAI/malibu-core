@@ -1,0 +1,333 @@
+package prepaid
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+)
+
+// stripeUnlimitedAPIVersion pins the Stripe API version of every Unlimited
+// card subscription call, so the invoice and subscription shapes read here
+// (invoice.subscription, invoice.payment_intent, invoice.charge and
+// subscription.current_period_*) do not depend on the account default or the
+// webhook endpoint version. Webhook payloads are only used for object ids;
+// the objects are always re-read through this version.
+const stripeUnlimitedAPIVersion = "2024-06-20"
+
+func (c *stripeAPIClient) doUnlimited(ctx context.Context, method, path string, form url.Values, idempotencyKey string, out any) (*stripeAPIError, error) {
+	var body io.Reader
+	if form != nil {
+		body = strings.NewReader(form.Encode())
+	}
+	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, body)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.secretKey)
+	req.Header.Set("Stripe-Version", stripeUnlimitedAPIVersion)
+	if form != nil {
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	}
+	if idempotencyKey != "" {
+		req.Header.Set("Idempotency-Key", idempotencyKey)
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, stripeAPIMaxResponseBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) > stripeAPIMaxResponseBytes {
+		return nil, errors.New("stripe api response too large")
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		var env struct {
+			Error stripeAPIError `json:"error"`
+		}
+		_ = json.Unmarshal(raw, &env)
+		apiErr := &env.Error
+		apiErr.HTTPStatus = resp.StatusCode
+		return apiErr, apiErr
+	}
+	if out != nil {
+		if err := json.Unmarshal(raw, out); err != nil {
+			return nil, fmt.Errorf("stripe api decode: %w", err)
+		}
+	}
+	return nil, nil
+}
+
+type stripePrice struct {
+	ID         string `json:"id"`
+	Active     bool   `json:"active"`
+	Currency   string `json:"currency"`
+	UnitAmount int64  `json:"unit_amount"`
+	Type       string `json:"type"`
+	Recurring  *struct {
+		Interval      string `json:"interval"`
+		IntervalCount int    `json:"interval_count"`
+		UsageType     string `json:"usage_type"`
+	} `json:"recurring"`
+	BillingScheme string `json:"billing_scheme"`
+}
+
+func (c *stripeAPIClient) RetrievePrice(ctx context.Context, id string) (stripePrice, error) {
+	var p stripePrice
+	_, err := c.doUnlimited(ctx, http.MethodGet, "/v1/prices/"+url.PathEscape(id), nil, "", &p)
+	return p, err
+}
+
+type stripeSubscriptionItem struct {
+	ID       string `json:"id"`
+	Quantity int    `json:"quantity"`
+	Price    struct {
+		ID string `json:"id"`
+	} `json:"price"`
+}
+
+type stripeSubscription struct {
+	ID                 string            `json:"id"`
+	Status             string            `json:"status"`
+	Customer           string            `json:"customer"`
+	CancelAtPeriodEnd  bool              `json:"cancel_at_period_end"`
+	CurrentPeriodStart int64             `json:"current_period_start"`
+	CurrentPeriodEnd   int64             `json:"current_period_end"`
+	TrialEnd           int64             `json:"trial_end"`
+	Metadata           map[string]string `json:"metadata"`
+	Items              struct {
+		Data []stripeSubscriptionItem `json:"data"`
+	} `json:"items"`
+	PendingUpdate json.RawMessage `json:"pending_update"`
+}
+
+// item returns the subscription's only item; Unlimited subscriptions have
+// exactly one recurring item (the trial fee is a one-time line item).
+func (s stripeSubscription) item() (stripeSubscriptionItem, bool) {
+	if len(s.Items.Data) != 1 {
+		return stripeSubscriptionItem{}, false
+	}
+	return s.Items.Data[0], true
+}
+
+func (s stripeSubscription) hasPendingUpdate() bool {
+	v := strings.TrimSpace(string(s.PendingUpdate))
+	return v != "" && v != "null"
+}
+
+func (c *stripeAPIClient) RetrieveSubscription(ctx context.Context, id string) (stripeSubscription, error) {
+	var s stripeSubscription
+	_, err := c.doUnlimited(ctx, http.MethodGet, "/v1/subscriptions/"+url.PathEscape(id), nil, "", &s)
+	return s, err
+}
+
+type stripeInvoiceLine struct {
+	Amount    int64 `json:"amount"`
+	Quantity  int   `json:"quantity"`
+	Proration bool  `json:"proration"`
+	Period    struct {
+		Start int64 `json:"start"`
+		End   int64 `json:"end"`
+	} `json:"period"`
+	Price *struct {
+		ID        string `json:"id"`
+		Recurring *struct {
+			Interval string `json:"interval"`
+		} `json:"recurring"`
+	} `json:"price"`
+}
+
+type stripeInvoice struct {
+	ID            string          `json:"id"`
+	Status        string          `json:"status"`
+	Customer      string          `json:"customer"`
+	Subscription  string          `json:"subscription"`
+	PaymentIntent string          `json:"payment_intent"`
+	BillingReason string          `json:"billing_reason"`
+	Currency      string          `json:"currency"`
+	AmountPaid    int64           `json:"amount_paid"`
+	Paid          bool            `json:"paid"`
+	Charge        json.RawMessage `json:"charge"`
+	Lines         struct {
+		Data    []stripeInvoiceLine `json:"data"`
+		HasMore bool                `json:"has_more"`
+	} `json:"lines"`
+}
+
+// cardFingerprint reads the expanded charge's card fingerprint.
+func (inv stripeInvoice) cardFingerprint() string {
+	var ch struct {
+		PaymentMethodDetails struct {
+			Card struct {
+				Fingerprint string `json:"fingerprint"`
+			} `json:"card"`
+		} `json:"payment_method_details"`
+	}
+	if len(inv.Charge) == 0 || inv.Charge[0] != '{' {
+		return ""
+	}
+	if err := json.Unmarshal(inv.Charge, &ch); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(ch.PaymentMethodDetails.Card.Fingerprint)
+}
+
+// recurringLine returns the invoice's non-proration line for the recurring
+// plan price: its period is the paid window and its quantity the seats.
+func (inv stripeInvoice) recurringLine() (stripeInvoiceLine, bool) {
+	var out stripeInvoiceLine
+	found := false
+	for _, l := range inv.Lines.Data {
+		if l.Proration || l.Price == nil || l.Price.Recurring == nil {
+			continue
+		}
+		if found {
+			return stripeInvoiceLine{}, false
+		}
+		out, found = l, true
+	}
+	return out, found
+}
+
+// maxQuantity is the largest recurring quantity on a proration invoice: the
+// seat count after the change.
+func (inv stripeInvoice) maxQuantity() int {
+	q := 0
+	for _, l := range inv.Lines.Data {
+		if l.Price != nil && l.Price.Recurring != nil && l.Amount > 0 {
+			q = max(q, l.Quantity)
+		}
+	}
+	return q
+}
+
+func (c *stripeAPIClient) RetrieveInvoice(ctx context.Context, id string) (stripeInvoice, error) {
+	var inv stripeInvoice
+	_, err := c.doUnlimited(ctx, http.MethodGet, "/v1/invoices/"+url.PathEscape(id)+"?expand%5B%5D=charge", nil, "", &inv)
+	return inv, err
+}
+
+type stripeUnlimitedCheckoutReq struct {
+	AccountID, CustomerID, Mode, Src, ReferralCode string
+	RecurringPriceID, TrialFeePriceID              string
+	Seats                                          int
+	SuccessURL, CancelURL, RenewalText             string
+	// ExpiresAtUnix closes the session early so a pause in sales takes
+	// effect quickly (Stripe requires at least 30 minutes).
+	ExpiresAtUnix int64
+}
+
+func (c *stripeAPIClient) CreateUnlimitedCheckoutSession(ctx context.Context, r stripeUnlimitedCheckoutReq) (stripeCheckoutResp, error) {
+	form := url.Values{}
+	form.Set("mode", "subscription")
+	form.Set("customer", r.CustomerID)
+	form.Set("client_reference_id", r.AccountID)
+	form.Set("success_url", r.SuccessURL)
+	form.Set("cancel_url", r.CancelURL)
+	form.Set("payment_method_types[0]", "card")
+	form.Set("payment_method_collection", "always")
+	form.Set("line_items[0][price]", r.RecurringPriceID)
+	form.Set("line_items[0][quantity]", strconv.Itoa(r.Seats))
+	if r.Mode == "trial" {
+		form.Set("line_items[1][price]", r.TrialFeePriceID)
+		form.Set("line_items[1][quantity]", "1")
+		form.Set("subscription_data[trial_period_days]", "1")
+		form.Set("subscription_data[trial_settings][end_behavior][missing_payment_method]", "cancel")
+	}
+	form.Set("custom_text[submit][message]", r.RenewalText)
+	if r.ExpiresAtUnix > 0 {
+		form.Set("expires_at", strconv.FormatInt(r.ExpiresAtUnix, 10))
+	}
+	for k, v := range map[string]string{
+		"account_id":     r.AccountID,
+		"malibu_product": stripeUnlimitedProduct,
+		"mode":           r.Mode,
+		"src":            r.Src,
+		"referral_code":  r.ReferralCode,
+	} {
+		if v == "" {
+			continue
+		}
+		form.Set("metadata["+k+"]", v)
+		form.Set("subscription_data[metadata]["+k+"]", v)
+	}
+	var resp stripeCheckoutResp
+	if _, err := c.doUnlimited(ctx, http.MethodPost, "/v1/checkout/sessions", form, "", &resp); err != nil {
+		return stripeCheckoutResp{}, err
+	}
+	if resp.ID == "" || resp.URL == "" {
+		return stripeCheckoutResp{}, errors.New("stripe checkout session missing id or url")
+	}
+	return resp, nil
+}
+
+func (c *stripeAPIClient) SetSubscriptionCancelAtPeriodEnd(ctx context.Context, id string) (stripeSubscription, error) {
+	form := url.Values{}
+	form.Set("cancel_at_period_end", "true")
+	var s stripeSubscription
+	_, err := c.doUnlimited(ctx, http.MethodPost, "/v1/subscriptions/"+url.PathEscape(id), form, "", &s)
+	return s, err
+}
+
+// CancelSubscriptionNow ends a subscription at once, without a final invoice
+// or proration.
+func (c *stripeAPIClient) CancelSubscriptionNow(ctx context.Context, id string) (stripeSubscription, error) {
+	var s stripeSubscription
+	_, err := c.doUnlimited(ctx, http.MethodDelete, "/v1/subscriptions/"+url.PathEscape(id), nil, "", &s)
+	return s, err
+}
+
+// UpdateSubscriptionSeats sets the item quantity. An increase is invoiced
+// at once for the prorated difference and only applies once that invoice is
+// paid (pending_if_incomplete); a decrease is not prorated and bills from the
+// next renewal.
+func (c *stripeAPIClient) UpdateSubscriptionSeats(ctx context.Context, id, itemID string, seats int, increase bool) (stripeSubscription, error) {
+	form := url.Values{}
+	form.Set("items[0][id]", itemID)
+	form.Set("items[0][quantity]", strconv.Itoa(seats))
+	if increase {
+		form.Set("proration_behavior", "always_invoice")
+		form.Set("payment_behavior", "pending_if_incomplete")
+	} else {
+		form.Set("proration_behavior", "none")
+	}
+	var s stripeSubscription
+	_, err := c.doUnlimited(ctx, http.MethodPost, "/v1/subscriptions/"+url.PathEscape(id), form, "", &s)
+	return s, err
+}
+
+// RefundPaymentIntent refunds a payment in full; idempotencyKey makes a
+// redelivered webhook issue the same refund.
+func (c *stripeAPIClient) RefundPaymentIntent(ctx context.Context, pi, idempotencyKey string) error {
+	form := url.Values{}
+	form.Set("payment_intent", pi)
+	form.Set("metadata[malibu_product]", stripeUnlimitedProduct)
+	form.Set("metadata[reason]", "no_entitlement")
+	_, err := c.doUnlimited(ctx, http.MethodPost, "/v1/refunds", form, idempotencyKey, nil)
+	return err
+}
+
+func (c *stripeAPIClient) CreateBillingPortalSession(ctx context.Context, customerID, configurationID, returnURL string) (string, error) {
+	form := url.Values{}
+	form.Set("customer", customerID)
+	form.Set("configuration", configurationID)
+	form.Set("return_url", returnURL)
+	var resp struct {
+		URL string `json:"url"`
+	}
+	if _, err := c.doUnlimited(ctx, http.MethodPost, "/v1/billing_portal/sessions", form, "", &resp); err != nil {
+		return "", err
+	}
+	if resp.URL == "" {
+		return "", errors.New("stripe billing portal session missing url")
+	}
+	return resp.URL, nil
+}

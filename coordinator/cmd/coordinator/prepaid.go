@@ -13,9 +13,9 @@ import (
 
 // withPrepaid mounts the SPEC-052 balance surface and starts its charge and
 // payment checks.
-func withPrepaid(ctx context.Context, base http.Handler, cfg *config.Config, store *billing.Store, logger zerolog.Logger) http.Handler {
+func withPrepaid(ctx context.Context, base http.Handler, cfg *config.Config, store *billing.Store, logger zerolog.Logger) (http.Handler, *prepaid.Service) {
 	if store == nil {
-		return base
+		return base, nil
 	}
 	tronRPCs := make([]prepaid.TronRPCEndpointConfig, 0, len(cfg.Prepaid.Tron.RPCURLs))
 	for _, ep := range cfg.Prepaid.Tron.RPCURLs {
@@ -53,6 +53,10 @@ func withPrepaid(ctx context.Context, base http.Handler, cfg *config.Config, sto
 			MaxTopUpCredits:                  cfg.Prepaid.Stripe.EffectiveMaxTopUpCredits(),
 			AutoRechargeMaxMonthlyCapCredits: cfg.Prepaid.Stripe.EffectiveAutoRechargeMaxMonthlyCapCredits(),
 			WebhookTolerance:                 time.Duration(cfg.Prepaid.Stripe.EffectiveWebhookToleranceSeconds()) * time.Second,
+			UnlimitedMonthlyPriceID:          cfg.Prepaid.Stripe.UnlimitedMonthlyPriceID,
+			UnlimitedAnnualPriceID:           cfg.Prepaid.Stripe.UnlimitedAnnualPriceID,
+			UnlimitedTrialFeePriceID:         cfg.Prepaid.Stripe.UnlimitedTrialFeePriceID,
+			UnlimitedPortalConfigurationID:   cfg.Prepaid.Stripe.UnlimitedPortalConfigurationID,
 		},
 		// The allowance refresher renews the process lease at this interval.
 		LeaseTTL: 3 * time.Duration(cfg.StakeAllowance.RefreshCheckIntervalSeconds) * time.Second,
@@ -62,5 +66,5 @@ func withPrepaid(ctx context.Context, base http.Handler, cfg *config.Config, sto
 	mux := http.NewServeMux()
 	mux.Handle(prepaid.Prefix, service)
 	mux.Handle("/", base)
-	return mux
+	return mux, service
 }

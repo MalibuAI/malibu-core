@@ -41,6 +41,7 @@ import (
 	"github.com/augstar/macprovider-coordinator/internal/pool"
 	"github.com/augstar/macprovider-coordinator/internal/poolmanifest"
 	"github.com/augstar/macprovider-coordinator/internal/pow"
+	"github.com/augstar/macprovider-coordinator/internal/prepaid"
 	"github.com/augstar/macprovider-coordinator/internal/providerevents"
 	"github.com/augstar/macprovider-coordinator/internal/providerhttp"
 	"github.com/augstar/macprovider-coordinator/internal/referralapi"
@@ -1821,13 +1822,14 @@ func runCoordinator() (exitCode int) {
 	}
 	buyerHandler = withReferralAdvocacy(buyerHandler, referralStatus, referralChallenge, referralVerify)
 	buyerHandler = withStakeAllowance(buyerHandler, setupStakeAllowance(shutdownCtx, &cfg, reqLogStore.DB(), rewardsDB, billingStore, logger))
-	buyerHandler = withPrepaid(shutdownCtx, buyerHandler, &cfg, billingStore, logger)
+	var prepaidService *prepaid.Service
+	buyerHandler, prepaidService = withPrepaid(shutdownCtx, buyerHandler, &cfg, billingStore, logger)
 	buyerHandler = withActivity(buyerHandler, &cfg, billingReadDB, logger)
 	buyerHandler = withRoutedBilling(buyerHandler, routedBillingHandler)
 	buyerHandler = withMediaBilling(buyerHandler, mediaBillingHandler)
 	buyerHandler = withAffiliateAndPayoutAccount(buyerHandler, &cfg, reqLogStore.DB(), billingStore, registry, logger)
 	buyerHandler = withFlopCampaign(buyerHandler, &cfg, flopService, logger)
-	buyerHandler = withPlans(buyerHandler, &cfg, billingStore, logger)
+	buyerHandler = withPlans(buyerHandler, &cfg, billingStore, prepaidService, logger)
 	buyerHandler = withMoneySQLiteActivity(buyerHandler, moneySQLiteActivity)
 
 	providerHTTP := newHTTPServer(providerAddr, providerMux)

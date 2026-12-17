@@ -158,7 +158,12 @@ type RoutedHold struct {
 	// UnlimitedAgents is the subscription's seat count on an Unlimited
 	// admit (gateway allows UnlimitedAgents * UnlimitedSlotsPerSeat slots);
 	// not stored, 0 when not applied.
-	UnlimitedAgents             int    `json:"unlimited_agents,omitempty"`
+	UnlimitedAgents int `json:"unlimited_agents,omitempty"`
+	// UnlimitedLane ("fast" or "slow") and UnlimitedDailyResetMs report the
+	// account's daily lane on an Unlimited admit, for the gateway's
+	// X-Malibu-Priority and X-Malibu-Daily-Reset-At headers; not stored.
+	UnlimitedLane               string `json:"unlimited_lane,omitempty"`
+	UnlimitedDailyResetMs       int64  `json:"unlimited_daily_reset_ms,omitempty"`
 	VideoPricingMode            string `json:"video_pricing_mode,omitempty"`
 	VideoMaxUnits               int64  `json:"video_max_units,omitempty"`
 	VideoUnitRate               int64  `json:"video_unit_rate,omitempty"`
@@ -637,15 +642,15 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 		// account is admitted on the prepaid lane with a zero bound, so it
 		// needs no balance and settles at 0 credits. An explicit allowance
 		// request keeps its own lane.
-		unlimitedApplied := false
-		unlimitedAgents := 0
+		var unlimited UnlimitedAdmit
 		unlimitedCfg := s.unlimitedPlanConfig()
 		if in.VideoPricingMode == "" && in.Funding != RoutedFundingAllowance {
-			unlimitedApplied, unlimitedAgents, err = admitUnlimitedCheckTx(ctx, conn, unlimitedCfg, in.AccountID, in.Model, in.NormalizedModel, in.MaxPromptTokens, in.MaxOutputTokens, in.Now)
+			unlimited, err = admitUnlimitedCheckTx(ctx, conn, unlimitedCfg, in.AccountID, in.Model, in.NormalizedModel, in.MaxPromptTokens, in.MaxOutputTokens, in.Now)
 			if err != nil {
 				return err
 			}
 		}
+		unlimitedApplied, unlimitedAgents := unlimited.Applied, unlimited.Agents
 
 		chosenFunding := in.Funding
 		if unlimitedApplied {
@@ -988,6 +993,8 @@ INSERT INTO routed_holds (
 			WholesaleApplied:            wholesaleApplied,
 			UnlimitedApplied:            unlimitedApplied,
 			UnlimitedAgents:             unlimitedAgents,
+			UnlimitedLane:               unlimited.Lane,
+			UnlimitedDailyResetMs:       unlimited.DailyResetMs,
 			VideoPricingMode:            in.VideoPricingMode,
 			VideoMaxUnits:               in.VideoMaxUnits,
 			VideoUnitRate:               in.VideoUnitRate,

@@ -142,6 +142,18 @@ type PrepaidStripeConfig struct {
 	MaxTopUpCredits                  int64  `yaml:"max_topup_credits"`
 	AutoRechargeMaxMonthlyCapCredits int64  `yaml:"auto_recharge_max_monthly_cap_credits"`
 	WebhookToleranceSeconds          int    `yaml:"webhook_tolerance_seconds"`
+	// Unlimited Plan card subscription prices (SPEC-005 I.10). Each is a
+	// Stripe Price id; checkout checks its amount and interval against the
+	// plan price in code before use. Unset ids turn that card mode off.
+	UnlimitedMonthlyPriceID  string `yaml:"unlimited_monthly_price_id"`
+	UnlimitedAnnualPriceID   string `yaml:"unlimited_annual_price_id"`
+	UnlimitedTrialFeePriceID string `yaml:"unlimited_trial_fee_price_id"`
+	// UnlimitedPortalConfigurationID is the Stripe Billing Portal
+	// configuration (bpc_...) used for Unlimited portal sessions. It should
+	// allow payment-method updates, invoices and cancel at period end, with
+	// subscription updates off; seat changes go through the API. Unset turns
+	// the portal route off.
+	UnlimitedPortalConfigurationID string `yaml:"unlimited_portal_configuration_id"`
 }
 
 // Enabled reports whether Stripe card top-up is configured.
@@ -347,8 +359,28 @@ func (c Config) validatePrepaidStripe() error {
 	if s.WebhookToleranceSeconds < 0 || s.WebhookToleranceSeconds > 3600 {
 		return fmt.Errorf("prepaid.stripe.webhook_tolerance_seconds must be between 0 and 3600")
 	}
+	for _, pair := range []struct {
+		name string
+		raw  string
+	}{
+		{"prepaid.stripe.unlimited_monthly_price_id", s.UnlimitedMonthlyPriceID},
+		{"prepaid.stripe.unlimited_annual_price_id", s.UnlimitedAnnualPriceID},
+		{"prepaid.stripe.unlimited_trial_fee_price_id", s.UnlimitedTrialFeePriceID},
+	} {
+		if v := strings.TrimSpace(pair.raw); v != "" && !stripePriceIDPattern.MatchString(v) {
+			return fmt.Errorf("%s must be a Stripe price id (price_...)", pair.name)
+		}
+	}
+	if v := strings.TrimSpace(s.UnlimitedPortalConfigurationID); v != "" && !stripePortalConfigIDPattern.MatchString(v) {
+		return fmt.Errorf("prepaid.stripe.unlimited_portal_configuration_id must be a Stripe portal configuration id (bpc_...)")
+	}
 	return nil
 }
+
+var (
+	stripePriceIDPattern        = regexp.MustCompile(`^price_[A-Za-z0-9]{1,200}$`)
+	stripePortalConfigIDPattern = regexp.MustCompile(`^bpc_[A-Za-z0-9]{1,200}$`)
+)
 
 func (c Config) validatePrepaidTron() error {
 	t := c.Prepaid.Tron

@@ -32,8 +32,11 @@ var accountIDPattern = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,128}$`)
 type Deps struct {
 	GatewayServiceToken string
 	Store               *billing.Store
-	Logger              zerolog.Logger
-	Now                 func() time.Time
+	// Card manages Unlimited card subscriptions in Stripe; nil turns the
+	// unlimited/checkout, cancel, seats and portal routes off (503).
+	Card   UnlimitedCard
+	Logger zerolog.Logger
+	Now    func() time.Time
 }
 
 // Handler serves /internal/plans/*.
@@ -106,6 +109,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		h.handleCancel(w, r, accountID)
 	default:
+		if sub, ok := strings.CutPrefix(route, "unlimited/"); ok {
+			h.serveUnlimited(w, r, sub)
+			return
+		}
 		writeError(w, http.StatusNotFound, "invalid_request_error", "not_found", "Not found")
 	}
 }

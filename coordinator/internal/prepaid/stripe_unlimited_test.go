@@ -1,0 +1,436 @@
+package prepaid
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/augstar/macprovider-coordinator/internal/billing"
+	"github.com/augstar/macprovider-coordinator/internal/config"
+	"github.com/rs/zerolog"
+)
+
+// fakeUnlimitedStripe is an in-memory Stripe for Unlimited card flows.
+type fakeUnlimitedStripe struct {
+	mu        sync.Mutex
+	prices    map[string]map[string]any
+	subs      map[string]map[string]any
+	invoices  map[string]map[string]any
+	forms     map[string][]url.Values
+	deleted   []string
+	refunds   []string
+	refundKey []string
+	versions  map[string]bool
+}
+
+func newFakeUnlimitedStripe() *fakeUnlimitedStripe {
+	return &fakeUnlimitedStripe{
+		prices: map[string]map[string]any{
+			"price_month": {"id": "price_month", "active": true, "currency": "usd", "unit_amount": billing.UnlimitedMonthlyCentsPerSeat, "type": "recurring", "recurring": map[string]any{"interval": "month", "interval_count": 1, "usage_type": "licensed"}},
+			"price_year":  {"id": "price_year", "active": true, "currency": "usd", "unit_amount": billing.UnlimitedAnnualCentsPerSeat, "type": "recurring", "recurring": map[string]any{"interval": "year", "interval_count": 1}},
+			"price_trial": {"id": "price_trial", "active": true, "currency": "usd", "unit_amount": billing.UnlimitedTrialFeeCents, "type": "one_time"},
+		},
+		subs:     map[string]map[string]any{},
+		invoices: map[string]map[string]any{},
+		forms:    map[string][]url.Values{},
+		versions: map[string]bool{},
+	}
+}
+
+func (f *fakeUnlimitedStripe) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.versions[r.Header.Get("Stripe-Version")] = true
+	raw, _ := io.ReadAll(r.Body)
+	form, _ := url.ParseQuery(string(raw))
+	key := r.Method + " " + r.URL.Path
+	f.forms[key] = append(f.forms[key], form)
+	write := func(v any) { _ = json.NewEncoder(w).Encode(v) }
+	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
+	switch {
+	case r.Method == http.MethodPost && r.URL.Path == "/v1/customers":
+		write(map[string]any{"id": "cus_" + form.Get("metadata[account_id]")})
+	case r.Method == http.MethodGet && len(parts) == 3 && parts[1] == "prices":
+		if p, ok := f.prices[parts[2]]; ok {
+			write(p)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	case r.Method == http.MethodPost && r.URL.Path == "/v1/checkout/sessions":
+		write(map[string]any{"id": "cs_1", "url": "https://checkout.stripe.com/c/pay/cs_1"})
+	case len(parts) == 3 && parts[1] == "subscriptions":
+		sub, ok := f.subs[parts[2]]
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
+			write(map[string]any{"error": map[string]any{"code": "resource_missing"}})
+			return
+		}
+		switch r.Method {
+		case http.MethodDelete:
+			sub["status"] = "canceled"
+			f.deleted = append(f.deleted, parts[2])
+		case http.MethodPost:
+			if form.Get("cancel_at_period_end") == "true" {
+				sub["cancel_at_period_end"] = true
+			}
+			if q := form.Get("items[0][quantity]"); q != "" {
+				var n int
+				_, _ = fmt.Sscan(q, &n)
+				sub["items"].(map[string]any)["data"].([]any)[0].(map[string]any)["quantity"] = n
+			}
+		}
+		write(sub)
+	case r.Method == http.MethodGet && len(parts) == 3 && parts[1] == "invoices":
+		if inv, ok := f.invoices[parts[2]]; ok {
+			write(inv)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	case r.Method == http.MethodPost && r.URL.Path == "/v1/refunds":
+		f.refunds = append(f.refunds, form.Get("payment_intent"))
+		f.refundKey = append(f.refundKey, r.Header.Get("Idempotency-Key"))
+		write(map[string]any{"id": "re_1"})
+	case r.Method == http.MethodPost && r.URL.Path == "/v1/billing_portal/sessions":
+		if form.Get("configuration") != "bpc_test" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		write(map[string]any{"url": "https://billing.stripe.com/p/session/1"})
+	default:
+		w.WriteHeader(http.StatusNotFound)
+	}
+}
+
+func (f *fakeUnlimitedStripe) addSub(id, account, mode, status string, qty int, start, end time.Time) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.subs[id] = map[string]any{
+		"id": id, "status": status, "customer": "cus_" + account, "cancel_at_period_end": false,
+		"current_period_start": start.Unix(), "current_period_end": end.Unix(), "trial_end": 0,
+		"metadata": map[string]any{"account_id": account, "malibu_product": "unlimited", "mode": mode},
+		"items":    map[string]any{"data": []any{map[string]any{"id": "si_" + id, "quantity": qty, "price": map[string]any{"id": "price_month"}}}},
+	}
+	if status == "trialing" {
+		f.subs[id]["trial_end"] = end.Unix()
+	}
+}
+
+func (f *fakeUnlimitedStripe) addInvoice(id, sub, account, pi, reason, fingerprint string, cents int64, qty int, start, end time.Time) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	lines := []any{map[string]any{"amount": cents, "quantity": qty, "proration": false, "period": map[string]any{"start": start.Unix(), "end": end.Unix()}, "price": map[string]any{"id": "price_month", "recurring": map[string]any{"interval": "month"}}}}
+	if reason == "trial" {
+		reason = "subscription_create"
+		lines = []any{
+			map[string]any{"amount": cents, "quantity": 1, "proration": false, "period": map[string]any{"start": start.Unix(), "end": start.Unix()}, "price": map[string]any{"id": "price_trial"}},
+			map[string]any{"amount": 0, "quantity": 1, "proration": false, "period": map[string]any{"start": start.Unix(), "end": end.Unix()}, "price": map[string]any{"id": "price_month", "recurring": map[string]any{"interval": "month"}}},
+		}
+	}
+	if reason == "subscription_update" {
+		lines = []any{
+			map[string]any{"amount": -cents, "quantity": qty - 1, "proration": true, "period": map[string]any{"start": start.Unix(), "end": end.Unix()}, "price": map[string]any{"id": "price_month", "recurring": map[string]any{"interval": "month"}}},
+			map[string]any{"amount": 2 * cents, "quantity": qty, "proration": true, "period": map[string]any{"start": start.Unix(), "end": end.Unix()}, "price": map[string]any{"id": "price_month", "recurring": map[string]any{"interval": "month"}}},
+		}
+	}
+	f.invoices[id] = map[string]any{
+		"id": id, "status": "paid", "paid": true, "customer": "cus_" + account, "subscription": sub, "payment_intent": pi,
+		"billing_reason": reason, "currency": "usd", "amount_paid": cents,
+		"charge": map[string]any{"id": "ch_" + id, "payment_method_details": map[string]any{"card": map[string]any{"fingerprint": fingerprint}}},
+		"lines":  map[string]any{"data": lines, "has_more": false},
+	}
+}
+
+func newUnlimitedTestService(t *testing.T) (*Service, *billing.Store, *fakeUnlimitedStripe, *time.Time) {
+	t.Helper()
+	fake := newFakeUnlimitedStripe()
+	srv := httptest.NewServer(fake)
+	t.Cleanup(srv.Close)
+	store := openTestBillingStore(t)
+	cfg := config.DefaultUnlimitedPlanConfig()
+	cfg.SalesEnabled, cfg.RevocationEnabled, cfg.TrialEnabled, cfg.AnnualEnabled = true, true, true, true
+	store.SetUnlimitedPlanConfig(cfg)
+	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+	svc := New(Config{
+		GatewayServiceToken: "gw-secret",
+		Stripe: StripeConfig{
+			SecretKey: "sk_test_123456", WebhookSecret: "whsec_test_secret_123", APIBaseURL: srv.URL,
+			MinTopUpCredits: 9_000_000, MaxTopUpCredits: 500_000_000, AutoRechargeMaxMonthlyCapCredits: 10_000_000_000,
+			WebhookTolerance:        300 * time.Second,
+			UnlimitedMonthlyPriceID: "price_month", UnlimitedAnnualPriceID: "price_year", UnlimitedTrialFeePriceID: "price_trial", UnlimitedPortalConfigurationID: "bpc_test",
+		},
+		Logger: zerolog.Nop(),
+	}, store)
+	svc.now = func() time.Time { return now }
+	return svc, store, fake, &now
+}
+
+func postStripeEvent(t *testing.T, svc *Service, now time.Time, id, typ string, obj map[string]any) *httptest.ResponseRecorder {
+	t.Helper()
+	body, _ := json.Marshal(map[string]any{"id": id, "type": typ, "livemode": false, "data": map[string]any{"object": obj}})
+	req := httptest.NewRequest(http.MethodPost, Prefix+"stripe/webhook", bytes.NewReader(body))
+	req.Header.Set("Authorization", "Bearer gw-secret")
+	req.Header.Set("Stripe-Signature", signStripePayload(t, body, "whsec_test_secret_123", now))
+	rec := httptest.NewRecorder()
+	svc.ServeHTTP(rec, req)
+	return rec
+}
+
+func TestUnlimitedCheckoutSessionShape(t *testing.T) {
+	svc, _, fake, nowp := newUnlimitedTestService(t)
+	now := *nowp
+	ctx := context.Background()
+	res, err := svc.CreateUnlimitedCheckout(ctx, UnlimitedCheckoutRequest{AccountID: "acct_t", Mode: "trial", Seats: 1, Src: "vs-x", SuccessURL: "https://malibu.tech/ok", CancelURL: "https://malibu.tech/no"})
+	if err != nil || res.URL == "" {
+		t.Fatalf("checkout: %v %+v", err, res)
+	}
+	f := fake.forms["POST /v1/checkout/sessions"][0]
+	for k, want := range map[string]string{
+		"mode": "subscription", "customer": "cus_acct_t", "line_items[0][price]": "price_month", "line_items[0][quantity]": "1",
+		"line_items[1][price]": "price_trial", "subscription_data[trial_period_days]": "1", "payment_method_collection": "always",
+		"payment_method_types[0]": "card", "subscription_data[metadata][account_id]": "acct_t", "subscription_data[metadata][malibu_product]": "unlimited",
+		"subscription_data[metadata][mode]": "trial", "subscription_data[metadata][src]": "vs-x", "success_url": "https://malibu.tech/ok",
+	} {
+		if got := f.Get(k); got != want {
+			t.Fatalf("%s = %q want %q", k, got, want)
+		}
+	}
+	if got, want := f.Get("expires_at"), strconv.FormatInt(now.Add(unlimitedCheckoutSessionTTL).Unix(), 10); got != want {
+		t.Fatalf("expires_at = %q want %q", got, want)
+	}
+	msg := f.Get("custom_text[submit][message]")
+	if !strings.Contains(msg, formatCentsUSD(billing.UnlimitedTrialFeeCents)) || !strings.Contains(msg, formatCentsUSD(billing.UnlimitedMonthlyCentsPerSeat)) || !strings.Contains(msg, "every month") {
+		t.Fatalf("renewal text %q", msg)
+	}
+	if !fake.versions[stripeUnlimitedAPIVersion] {
+		t.Fatal("Stripe-Version not pinned")
+	}
+	// Annual, 2 seats.
+	if _, err := svc.CreateUnlimitedCheckout(ctx, UnlimitedCheckoutRequest{AccountID: "acct_y", Mode: "annual", Seats: 2, SuccessURL: "https://malibu.tech/ok", CancelURL: "https://malibu.tech/no"}); err != nil {
+		t.Fatal(err)
+	}
+	f = fake.forms["POST /v1/checkout/sessions"][1]
+	if f.Get("line_items[0][price]") != "price_year" || f.Get("line_items[0][quantity]") != "2" || f.Get("subscription_data[trial_period_days]") != "" {
+		t.Fatalf("annual form %v", f)
+	}
+	// A price that does not match the code price refuses checkout.
+	fake.mu.Lock()
+	fake.prices["price_month"]["unit_amount"] = billing.UnlimitedMonthlyCentsPerSeat + 400
+	fake.mu.Unlock()
+	svc.unlimitedPrices = stripePriceCache{}
+	if _, err := svc.CreateUnlimitedCheckout(ctx, UnlimitedCheckoutRequest{AccountID: "acct_m", Mode: "monthly", Seats: 1}); !errors.Is(err, ErrUnlimitedCardUnavailable) {
+		t.Fatalf("mismatched price: %v", err)
+	}
+	// Unconfigured mode.
+	svc.cfg.Stripe.UnlimitedAnnualPriceID = ""
+	if _, err := svc.CreateUnlimitedCheckout(ctx, UnlimitedCheckoutRequest{AccountID: "acct_m", Mode: "annual", Seats: 1}); !errors.Is(err, ErrUnlimitedCardUnavailable) {
+		t.Fatalf("unconfigured annual: %v", err)
+	}
+}
+
+func TestUnlimitedWebhookTrialGrantAndDuplicateCard(t *testing.T) {
+	svc, store, fake, now := newUnlimitedTestService(t)
+	ctx := context.Background()
+	end := now.Add(24 * time.Hour)
+	fake.addSub("sub_a", "acct_a", "trial", "trialing", 1, *now, end)
+	fake.addInvoice("in_a", "sub_a", "acct_a", "pi_a", "trial", "fp_same", billing.UnlimitedTrialFeeCents, 1, *now, end)
+
+	if rec := postStripeEvent(t, svc, *now, "evt_cs_a", "checkout.session.completed", map[string]any{"id": "cs_a", "mode": "subscription", "subscription": "sub_a"}); rec.Code != 200 {
+		t.Fatalf("checkout completed %d %s", rec.Code, rec.Body)
+	}
+	for i := 0; i < 2; i++ { // replay is idempotent
+		if rec := postStripeEvent(t, svc, *now, "evt_inv_a", "invoice.paid", map[string]any{"id": "in_a"}); rec.Code != 200 {
+			t.Fatalf("invoice.paid %d %s", rec.Code, rec.Body)
+		}
+	}
+	st, err := store.GetUnlimitedStatus(ctx, "acct_a", *now)
+	if err != nil || !st.Active || !st.TrialActive || st.SubscriptionMode != "trial" || st.TrialEligible {
+		t.Fatalf("trial status %+v %v", st, err)
+	}
+	if len(fake.refunds) != 0 || len(fake.deleted) != 0 {
+		t.Fatal("granted trial must not be refunded or canceled")
+	}
+
+	// Same card on another account: no grant, $1 refunded, subscription ended.
+	fake.addSub("sub_b", "acct_b", "trial", "trialing", 1, *now, end)
+	fake.addInvoice("in_b", "sub_b", "acct_b", "pi_b", "trial", "fp_same", billing.UnlimitedTrialFeeCents, 1, *now, end)
+	for i := 0; i < 2; i++ {
+		if rec := postStripeEvent(t, svc, *now, fmt.Sprintf("evt_inv_b%d", i), "invoice.paid", map[string]any{"id": "in_b"}); rec.Code != 200 {
+			t.Fatalf("dup trial invoice.paid %d %s", rec.Code, rec.Body)
+		}
+	}
+	if st, _ := store.GetUnlimitedStatus(ctx, "acct_b", *now); st.Active {
+		t.Fatal("duplicate-card trial must not grant")
+	}
+	if len(fake.refunds) != 2 || fake.refunds[0] != "pi_b" || fake.refundKey[0] != fake.refundKey[1] || fake.refundKey[0] != "unlim-refund:in_b" {
+		t.Fatalf("refunds %v keys %v", fake.refunds, fake.refundKey)
+	}
+	if len(fake.deleted) != 1 || fake.deleted[0] != "sub_b" {
+		t.Fatalf("deleted %v", fake.deleted)
+	}
+	// acct_b never had a trial, so checkout stays open for it; its card is
+	// refused again when a trial invoice is paid, as on any other account.
+	if _, err := store.UnlimitedCheckoutPrecheck(ctx, "acct_b", "trial", 1, now.Add(48*time.Hour)); err != nil {
+		t.Fatalf("precheck after a refused trial: %v", err)
+	}
+	// acct_a, which had the trial, is refused.
+	if _, err := store.UnlimitedCheckoutPrecheck(ctx, "acct_a", "trial", 1, now.Add(48*time.Hour)); !errors.Is(err, billing.ErrUnlimitedTrialUsed) && !errors.Is(err, billing.ErrUnlimitedStripeSubscriptionActive) {
+		t.Fatalf("precheck after a used trial: %v", err)
+	}
+}
+
+func TestUnlimitedWebhookRenewalSeatsCancelRefund(t *testing.T) {
+	svc, store, fake, now := newUnlimitedTestService(t)
+	ctx := context.Background()
+	end := now.Add(30 * 24 * time.Hour)
+	fake.addSub("sub_m", "acct_m", "monthly", "active", 1, *now, end)
+	fake.addInvoice("in_m1", "sub_m", "acct_m", "pi_m1", "subscription_create", "fp_m", billing.UnlimitedMonthlyCentsPerSeat, 1, *now, end)
+	if rec := postStripeEvent(t, svc, *now, "evt_m1", "invoice.paid", map[string]any{"id": "in_m1"}); rec.Code != 200 {
+		t.Fatalf("invoice.paid %d %s", rec.Code, rec.Body)
+	}
+	if st, _ := store.GetUnlimitedStatus(ctx, "acct_m", *now); !st.Active || st.Agents != 1 || st.SubscriptionStatus != "active" {
+		t.Fatalf("monthly %+v", st)
+	}
+
+	// Seats 1 -> 2: prorated, applied once the update invoice is paid.
+	status, err := svc.ChangeUnlimitedSeats(ctx, "acct_m", 2)
+	if err != nil || status != UnlimitedSeatsApplied {
+		t.Fatalf("seats: %v %s", err, status)
+	}
+	sf := fake.forms["POST /v1/subscriptions/sub_m"]
+	if f := sf[len(sf)-1]; f.Get("proration_behavior") != "always_invoice" || f.Get("payment_behavior") != "pending_if_incomplete" || f.Get("items[0][quantity]") != "2" {
+		t.Fatalf("seat form %v", f)
+	}
+	fake.addInvoice("in_m2", "sub_m", "acct_m", "pi_m2", "subscription_update", "fp_m", billing.UnlimitedMonthlyCentsPerSeat/2, 2, *now, end)
+	if rec := postStripeEvent(t, svc, *now, "evt_m2", "invoice.paid", map[string]any{"id": "in_m2"}); rec.Code != 200 {
+		t.Fatalf("seat invoice.paid %d %s", rec.Code, rec.Body)
+	}
+	if st, _ := store.GetUnlimitedStatus(ctx, "acct_m", *now); st.Agents != 2 {
+		t.Fatalf("after seat invoice %+v", st)
+	}
+	if _, err := svc.ChangeUnlimitedSeats(ctx, "acct_m", 2); err != nil {
+		t.Fatal(err)
+	}
+	if s, _ := svc.ChangeUnlimitedSeats(ctx, "acct_m", 1); s != UnlimitedSeatsScheduled {
+		t.Fatalf("decrease %s", s)
+	}
+	sf = fake.forms["POST /v1/subscriptions/sub_m"]
+	if f := sf[len(sf)-1]; f.Get("payment_behavior") != "" || f.Get("proration_behavior") != "none" {
+		t.Fatal("decrease must not use pending_if_incomplete")
+	}
+
+	// Cancel at period end.
+	if err := svc.CancelUnlimited(ctx, "acct_m"); err != nil {
+		t.Fatal(err)
+	}
+	if st, _ := store.GetUnlimitedStatus(ctx, "acct_m", *now); !st.CancelAtPeriodEnd || !st.Active {
+		t.Fatalf("cancel %+v", st)
+	}
+	if u, err := svc.CreateUnlimitedPortal(ctx, "acct_m", "https://malibu.tech/console/"); err != nil || u == "" {
+		t.Fatalf("portal %v", err)
+	}
+
+	// Refund of the base payment revokes everything and ends the subscription.
+	if rec := postStripeEvent(t, svc, *now, "evt_r1", "charge.refunded", map[string]any{"payment_intent": "pi_m1", "currency": "usd", "amount_refunded": billing.UnlimitedMonthlyCentsPerSeat}); rec.Code != 200 || !strings.Contains(rec.Body.String(), `"recheck_free_tier":true`) {
+		t.Fatalf("refund %d %s", rec.Code, rec.Body)
+	}
+	if st, _ := store.GetUnlimitedStatus(ctx, "acct_m", *now); st.Active || st.SubscriptionStatus != "canceled" {
+		t.Fatalf("after refund %+v", st)
+	}
+	if len(fake.deleted) != 1 || fake.deleted[0] != "sub_m" {
+		t.Fatalf("deleted %v", fake.deleted)
+	}
+	// Redelivery stays a no-op and does not cancel twice.
+	if rec := postStripeEvent(t, svc, *now, "evt_r1", "charge.refunded", map[string]any{"payment_intent": "pi_m1", "currency": "usd", "amount_refunded": billing.UnlimitedMonthlyCentsPerSeat}); rec.Code != 200 || len(fake.deleted) != 1 {
+		t.Fatalf("refund replay %d deleted=%v", rec.Code, fake.deleted)
+	}
+	// subscription.deleted converges the row.
+	if rec := postStripeEvent(t, svc, *now, "evt_del", "customer.subscription.deleted", map[string]any{"id": "sub_m"}); rec.Code != 200 {
+		t.Fatalf("deleted event %d %s", rec.Code, rec.Body)
+	}
+}
+
+func TestUnlimitedWebhookDisputeAndRevocationDisabled(t *testing.T) {
+	svc, store, fake, now := newUnlimitedTestService(t)
+	ctx := context.Background()
+	end := now.Add(30 * 24 * time.Hour)
+	fake.addSub("sub_d", "acct_d", "monthly", "active", 1, *now, end)
+	fake.addInvoice("in_d", "sub_d", "acct_d", "pi_d", "subscription_create", "fp_d", billing.UnlimitedMonthlyCentsPerSeat, 1, *now, end)
+	if rec := postStripeEvent(t, svc, *now, "evt_d1", "invoice.paid", map[string]any{"id": "in_d"}); rec.Code != 200 {
+		t.Fatalf("invoice.paid %d %s", rec.Code, rec.Body)
+	}
+	cfg := config.DefaultUnlimitedPlanConfig()
+	cfg.SalesEnabled = true
+	store.SetUnlimitedPlanConfig(cfg)
+	disp := map[string]any{"id": "dp_1", "payment_intent": "pi_d", "currency": "usd", "amount": billing.UnlimitedMonthlyCentsPerSeat}
+	if rec := postStripeEvent(t, svc, *now, "evt_dp", "charge.dispute.created", disp); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("revocation disabled must ask for retry, got %d", rec.Code)
+	}
+	if st, _ := store.GetUnlimitedStatus(ctx, "acct_d", *now); !st.Active {
+		t.Fatal("nothing should change while revocation is disabled")
+	}
+	cfg.RevocationEnabled = true
+	store.SetUnlimitedPlanConfig(cfg)
+	if rec := postStripeEvent(t, svc, *now, "evt_dp", "charge.dispute.created", disp); rec.Code != 200 ||
+		!strings.Contains(rec.Body.String(), `"revoke_free_tier":true`) || !strings.Contains(rec.Body.String(), `"account_id":"acct_d"`) {
+		t.Fatalf("dispute retry %d %s", rec.Code, rec.Body)
+	}
+	if st, _ := store.GetUnlimitedStatus(ctx, "acct_d", *now); st.Active {
+		t.Fatal("dispute must revoke")
+	}
+	if len(fake.deleted) != 1 {
+		t.Fatalf("dispute must end the Stripe subscription: %v", fake.deleted)
+	}
+	// A refund for a payment that is not a subscription stays on the PAYG path.
+	if rec := postStripeEvent(t, svc, *now, "evt_payg", "charge.refunded", map[string]any{"payment_intent": "pi_unknown", "currency": "usd", "amount_refunded": 100}); rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "not yet recorded") {
+		t.Fatalf("PAYG path %d %s", rec.Code, rec.Body)
+	}
+	// Non-Unlimited subscriptions are ignored.
+	fake.mu.Lock()
+	fake.subs["sub_x"] = map[string]any{"id": "sub_x", "status": "active", "metadata": map[string]any{}, "items": map[string]any{"data": []any{}}}
+	fake.mu.Unlock()
+	if rec := postStripeEvent(t, svc, *now, "evt_x", "customer.subscription.updated", map[string]any{"id": "sub_x"}); rec.Code != 200 || !strings.Contains(rec.Body.String(), "ignored") {
+		t.Fatalf("foreign sub %d %s", rec.Code, rec.Body)
+	}
+}
+
+func TestUnlimitedWebhookUnmintableInvoiceIsRefundedAndEnded(t *testing.T) {
+	svc, store, fake, now := newUnlimitedTestService(t)
+	ctx := context.Background()
+	end := now.Add(30 * 24 * time.Hour)
+	// An amount no plan price matches (a coupon or tax changed it) can never
+	// mint: it is stored without a grant, refunded, and the subscription ends.
+	fake.addSub("sub_x", "acct_x", "monthly", "active", 1, *now, end)
+	fake.addInvoice("in_x", "sub_x", "acct_x", "pi_x", "subscription_create", "fp_x", billing.UnlimitedMonthlyCentsPerSeat-1, 1, *now, end)
+	for i := 0; i < 2; i++ {
+		if rec := postStripeEvent(t, svc, *now, fmt.Sprintf("evt_x%d", i), "invoice.paid", map[string]any{"id": "in_x"}); rec.Code != 200 {
+			t.Fatalf("invoice.paid %d %s", rec.Code, rec.Body)
+		}
+	}
+	if st, _ := store.GetUnlimitedStatus(ctx, "acct_x", *now); st.Active {
+		t.Fatal("an unmintable invoice must not grant")
+	}
+	g, err := store.GetUnlimitedInvoiceGrant(ctx, "in_x")
+	if err != nil || !g.Found || g.Granted {
+		t.Fatalf("grant %+v %v", g, err)
+	}
+	if len(fake.refunds) == 0 || fake.refunds[0] != "pi_x" || fake.refundKey[0] != "unlim-refund:in_x" {
+		t.Fatalf("refunds %v keys %v", fake.refunds, fake.refundKey)
+	}
+	if len(fake.deleted) == 0 || fake.deleted[0] != "sub_x" {
+		t.Fatalf("deleted %v", fake.deleted)
+	}
+	if sub, found, _ := store.GetUnlimitedSubscriptionByID(ctx, "sub_x"); !found || sub.Status != "canceled" {
+		t.Fatalf("sub %+v found=%v", sub, found)
+	}
+}

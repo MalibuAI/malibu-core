@@ -46,6 +46,35 @@ const (
 	unlimitedEntitlementTTL = 5 * time.Minute
 )
 
+// Response headers on Unlimited-covered requests.
+const (
+	unlimitedPriorityHeader   = "X-Malibu-Priority"
+	unlimitedDailyResetHeader = "X-Malibu-Daily-Reset-At"
+	unlimitedLaneFast         = "fast"
+	unlimitedLaneSlow         = "slow"
+)
+
+// setUnlimitedLaneHeaders reports the daily lane of an Unlimited admit on
+// the response (X-Malibu-Priority: fast|slow, and X-Malibu-Daily-Reset-At
+// when the coordinator gave a reset time) and clears both for any other
+// admit, so a models-fallback candidate never inherits them.
+func setUnlimitedLaneHeaders(h http.Header, resp routedBillingAdmitResponse) {
+	lane := resp.UnlimitedLane
+	if !resp.UnlimitedApplied || (lane != unlimitedLaneFast && lane != unlimitedLaneSlow) {
+		// Not plan traffic, or an older coordinator (or an admit replay)
+		// that sent no lane: say nothing rather than guess.
+		h.Del(unlimitedPriorityHeader)
+		h.Del(unlimitedDailyResetHeader)
+		return
+	}
+	h.Set(unlimitedPriorityHeader, lane)
+	if resp.UnlimitedDailyResetMs > 0 {
+		h.Set(unlimitedDailyResetHeader, time.UnixMilli(resp.UnlimitedDailyResetMs).UTC().Format(time.RFC3339))
+	} else {
+		h.Del(unlimitedDailyResetHeader)
+	}
+}
+
 type unlimitedTrafficClassKey struct{}
 
 func withUnlimitedTrafficClass(ctx context.Context) context.Context {

@@ -103,6 +103,7 @@ type Server struct {
 	plansCatalogMu           sync.RWMutex
 	plansCatalogPayload      []byte
 	plansCatalogExpiresAt    time.Time
+	publicSpeed              publicSpeedCache
 	// coordinatorBillingTransport carries the coordinator client certificate
 	// for routed-billing calls when one is configured; nil otherwise
 	// (coordinator_tls.go).
@@ -537,6 +538,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("/v1/stats/overview", s.withCORS(http.MethodGet, http.HandlerFunc(s.handlePublicStatsOverview)))
 	mux.Handle("/v1/stats/routability", s.withCORS(http.MethodGet, http.HandlerFunc(s.handlePublicStatsRoutability)))
 	mux.Handle("/v1/stats/models", s.withCORS(http.MethodGet, http.HandlerFunc(s.handlePublicStatsModels)))
+	mux.Handle(publicSpeedPath, s.withCORS(http.MethodGet, http.HandlerFunc(s.handlePublicSpeed)))
 	mux.Handle("/v1/stats/providers", s.withCORS(http.MethodGet, http.HandlerFunc(s.handlePublicStatsProviders)))
 	mux.Handle("/v1/stats/genesis-leaderboard", s.withCORS(http.MethodGet, http.HandlerFunc(s.handlePublicStatsGenesisLeaderboard)))
 	mux.Handle("/v1/stats/flop-leaderboard", s.withCORS(http.MethodGet, http.HandlerFunc(s.handlePublicStatsFlopLeaderboard)))

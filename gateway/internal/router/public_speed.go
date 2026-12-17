@@ -1,0 +1,241 @@
+package router
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"math"
+	"net/http"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+)
+
+// GET /v1/speed is the public, unauthenticated speed strip for the Unlimited
+// Plan landing page. It reports the rolling 24h median decode rate and the
+// p50/p95 time to first token of the Unlimited Plan's covered model.
+//
+// It adds no hot-path work: it reads the bounded in-memory aggregator that
+// already feeds GET /v1/stats/models (aggregate reservoirs keyed by public
+// model ID only; no prompts, accounts, IPs, providers or upstream hosts). The
+// covered model comes from the coordinator's plans catalog
+// (unlimited.covered_models), the one owner of the Unlimited model, through
+// the gateway's existing 5-minute plans catalog cache. The encoded answer is
+// cached for publicSpeedCacheTTL, so public traffic costs one map read and a
+// copy per request at most once a minute.
+const (
+	publicSpeedPath = "/v1/speed"
+	// publicSpeedCacheTTL is how long one encoded answer is served.
+	publicSpeedCacheTTL = 60 * time.Second
+	// publicSpeedErrorCacheTTL bounds coordinator lookups while the covered
+	// model cannot be resolved.
+	publicSpeedErrorCacheTTL = 15 * time.Second
+	// publicSpeedMinSamples is the smallest reservoir that publishes a
+	// metric. Below it the metric fields are omitted (never 0), so a client
+	// falls back to its static numbers instead of showing a fake zero.
+	publicSpeedMinSamples = 20
+	// publicSpeedCatalogTimeout bounds the coordinator catalog fetch.
+	publicSpeedCatalogTimeout = 2 * time.Second
+)
+
+type publicSpeedCache struct {
+	mu        sync.Mutex
+	status    int
+	payload   []byte
+	expiresAt time.Time
+}
+
+// publicSpeedResponse is the wire shape fetchLiveSpeedTelemetry reads.
+// Metric fields are omitted, not zero, below publicSpeedMinSamples.
+type publicSpeedResponse struct {
+	Model       string   `json:"model"`
+	MedianTokS  *float64 `json:"median_tok_s,omitempty"`
+	P50TTFTMs   *int64   `json:"p50_ttft_ms,omitempty"`
+	P95TTFTMs   *int64   `json:"p95_ttft_ms,omitempty"`
+	WindowHours int      `json:"window_hours"`
+	SampleCount int64    `json:"sample_count"`
+	UpdatedAt   string   `json:"updated_at"`
+}
+
+// modelSpeedSnapshot is one model's 24h successful-request count and its
+// copied TTFT and decode reservoirs.
+type modelSpeedSnapshot struct {
+	successCount  int64
+	ttftSamples   []int64
+	decodeSamples []int64 // milli-tokens/sec
+}
+
+// SpeedSnapshot copies one public model's 24h reservoirs under the read lock.
+// Sorting runs in the caller, after the lock is released.
+func (a *modelStatsAggregator) SpeedSnapshot(now time.Time, pubID string) modelSpeedSnapshot {
+	var out modelSpeedSnapshot
+	if a == nil || pubID == "" {
+		return out
+	}
+	currentSlot := modelStatsSlot(now)
+	minSlot := currentSlot - modelStatsNumBuckets + 1
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	series := a.models[pubID]
+	if series == nil {
+		return out
+	}
+	for i := range series.buckets {
+		b := &series.buckets[i]
+		if b.slot == 0 || b.slot < minSlot || b.slot > currentSlot {
+			continue
+		}
+		out.successCount += b.successCount
+		out.ttftSamples = append(out.ttftSamples, b.ttftSamples...)
+		out.decodeSamples = append(out.decodeSamples, b.decodeTPSSamples...)
+	}
+	return out
+}
+
+func buildPublicSpeedResponse(model string, snap modelSpeedSnapshot, now time.Time) publicSpeedResponse {
+	resp := publicSpeedResponse{
+		Model:       model,
+		WindowHours: int(modelStatsWindow / time.Hour),
+		SampleCount: snap.successCount,
+		UpdatedAt:   now.UTC().Format(time.RFC3339),
+	}
+	if len(snap.ttftSamples) >= publicSpeedMinSamples {
+		slices.Sort(snap.ttftSamples)
+		p50 := percentileInt64(snap.ttftSamples, 0.50)
+		p95 := percentileInt64(snap.ttftSamples, 0.95)
+		resp.P50TTFTMs = &p50
+		resp.P95TTFTMs = &p95
+	}
+	if len(snap.decodeSamples) >= publicSpeedMinSamples {
+		slices.Sort(snap.decodeSamples)
+		tps := round1(float64(percentileInt64(snap.decodeSamples, 0.50)) / 1000.0)
+		if !math.IsNaN(tps) && tps > 0 {
+			resp.MedianTokS = &tps
+		}
+	}
+	return resp
+}
+
+func (s *Server) handlePublicSpeed(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
+		return
+	}
+	if !s.admitPublicStatsFeed(w, r, publicSpeedPath) {
+		return
+	}
+	status, payload := s.publicSpeedPayload(r.Context())
+	h := w.Header()
+	h.Set("Content-Type", "application/json")
+	h.Set("Vary", "Accept-Encoding, Origin")
+	if status == http.StatusOK {
+		h.Set("Cache-Control", "public, max-age=60, s-maxage=60, stale-while-revalidate=60")
+	} else {
+		h.Set("Cache-Control", "public, max-age=15, s-maxage=15")
+	}
+	w.WriteHeader(status)
+	if r.Method == http.MethodHead {
+		return
+	}
+	_, _ = w.Write(payload)
+}
+
+// publicSpeedPayload returns the cached encoded answer, recomputing it at
+// most once per TTL. The lock makes concurrent misses wait for one compute.
+func (s *Server) publicSpeedPayload(ctx context.Context) (int, []byte) {
+	c := &s.publicSpeed
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := s.now()
+	if len(c.payload) > 0 && now.Before(c.expiresAt) {
+		return c.status, c.payload
+	}
+	status, payload, ttl := s.computePublicSpeed(ctx, now)
+	c.status, c.payload, c.expiresAt = status, payload, now.Add(ttl)
+	return status, payload
+}
+
+func (s *Server) computePublicSpeed(ctx context.Context, now time.Time) (int, []byte, time.Duration) {
+	model := s.unlimitedSpeedModel(ctx)
+	if model == "" {
+		return http.StatusServiceUnavailable, publicSpeedUnavailable(), publicSpeedErrorCacheTTL
+	}
+	pubID := s.policy().PublicModelIDFor(model)
+	if pubID == "" {
+		pubID = model
+	}
+	payload, err := json.Marshal(buildPublicSpeedResponse(pubID, s.modelStats.SpeedSnapshot(now, pubID), now))
+	if err != nil {
+		return http.StatusServiceUnavailable, publicSpeedUnavailable(), publicSpeedErrorCacheTTL
+	}
+	return http.StatusOK, append(payload, '\n'), publicSpeedCacheTTL
+}
+
+func publicSpeedUnavailable() []byte {
+	return []byte(`{"error":{"type":"api_error","code":"speed_unavailable","message":"Speed telemetry is temporarily unavailable"}}` + "\n")
+}
+
+// unlimitedSpeedModel resolves the Unlimited Plan's covered model from the
+// plans catalog, reusing (and refreshing) the GET /v1/plans catalog cache.
+// It returns "" when the catalog cannot be read or names no model.
+func (s *Server) unlimitedSpeedModel(ctx context.Context) string {
+	now := s.now()
+	s.plansCatalogMu.RLock()
+	cached := s.plansCatalogPayload
+	fresh := len(cached) > 0 && now.Before(s.plansCatalogExpiresAt)
+	s.plansCatalogMu.RUnlock()
+	if !fresh {
+		payload, ok := s.fetchPlansCatalog(ctx)
+		if !ok {
+			return ""
+		}
+		s.plansCatalogMu.Lock()
+		s.plansCatalogPayload = payload
+		s.plansCatalogExpiresAt = now.Add(plansCatalogCacheTTL)
+		s.plansCatalogMu.Unlock()
+		cached = payload
+	}
+	return unlimitedCoveredModel(cached)
+}
+
+func (s *Server) fetchPlansCatalog(ctx context.Context) ([]byte, bool) {
+	ctx, cancel := context.WithTimeout(ctx, publicSpeedCatalogTimeout)
+	defer cancel()
+	target := strings.TrimRight(s.coordinatorBuyerURL(), "/") + plansUpstreamPrefix + "catalog"
+	upReq, err := newInternalUpstreamRequest(ctx, http.MethodGet, target, plansUpstreamPrefix, nil)
+	if err != nil {
+		return nil, false
+	}
+	upReq.Header.Set("Authorization", "Bearer "+s.cfg.Coordinator.UpstreamCoordinatorBearer())
+	resp, err := s.client.Do(upReq)
+	if err != nil {
+		return nil, false
+	}
+	defer func() { _ = resp.Body.Close() }()
+	payload, err := io.ReadAll(io.LimitReader(resp.Body, stakeProxyMaxResult+1))
+	if err != nil || len(payload) > stakeProxyMaxResult || resp.StatusCode != http.StatusOK {
+		return nil, false
+	}
+	return payload, true
+}
+
+// unlimitedCoveredModel returns the first non-empty covered model of the
+// catalog's Unlimited entry ("" if none).
+func unlimitedCoveredModel(catalog []byte) string {
+	var parsed struct {
+		Unlimited struct {
+			CoveredModels []string `json:"covered_models"`
+		} `json:"unlimited"`
+	}
+	if err := json.Unmarshal(catalog, &parsed); err != nil {
+		return ""
+	}
+	for _, m := range parsed.Unlimited.CoveredModels {
+		if m = strings.TrimSpace(m); m != "" {
+			return m
+		}
+	}
+	return ""
+}

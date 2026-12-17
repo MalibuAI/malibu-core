@@ -1332,3 +1332,103 @@ func TestUnlimitedNeverFailsOverToWSOnUpstreamFailure(t *testing.T) {
 		}
 	}
 }
+
+// unlimitedEndpointBodies are the three buyer inference surfaces Unlimited
+// covers; /v1/messages and /v1/responses translate into the chat path.
+var unlimitedEndpointBodies = []struct {
+	name string
+	path string
+	body func(model, content string) string
+}{
+	{"chat_completions", "/v1/chat/completions", func(model, content string) string {
+		return `{"model":"` + model + `","max_tokens":64,"messages":[{"role":"user","content":"` + content + `"}]}`
+	}},
+	{"messages", "/v1/messages", func(model, content string) string {
+		return `{"model":"` + model + `","max_tokens":64,"messages":[{"role":"user","content":"` + content + `"}]}`
+	}},
+	{"responses", "/v1/responses", func(model, content string) string {
+		return `{"model":"` + model + `","max_output_tokens":64,"input":"` + content + `"}`
+	}},
+}
+
+func (e *unlimitedHarness) doPath(path, body string, headers map[string]string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+e.key)
+	req.Header.Set("Content-Type", "application/json")
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	rec := httptest.NewRecorder()
+	e.h.ServeHTTP(rec, req)
+	return rec
+}
+
+// TestUnlimitedCoversChatMessagesAndResponsesAlike proves /v1/responses (and
+// /v1/messages) get the same Unlimited admission as /v1/chat/completions:
+// the gateway-owned traffic class upstream, the per-account slot pool of
+// 2 slots per agent, and the slow-lane pace wait.
+func TestUnlimitedCoversChatMessagesAndResponsesAlike(t *testing.T) {
+	for _, ep := range unlimitedEndpointBodies {
+		t.Run(ep.name+"/traffic_class_and_pace", func(t *testing.T) {
+			e := newUnlimitedHarness(t, 4)
+			e.mu.Lock()
+			e.paced, e.paceMs = 2, 20
+			e.mu.Unlock()
+			start := time.Now()
+			rec := e.doPath(ep.path, ep.body(unlimitedTestModel, "hi"), nil)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("%s paced request must run after the wait: %d %s", ep.path, rec.Code, rec.Body.String())
+			}
+			if waited := time.Since(start); waited < 40*time.Millisecond {
+				t.Fatalf("%s waited %s, want at least two 20ms paces", ep.path, waited)
+			}
+			e.mu.Lock()
+			admits := e.admits
+			e.mu.Unlock()
+			if admits != 3 {
+				t.Fatalf("%s admits = %d, want 2 paced + 1 admitted", ep.path, admits)
+			}
+			if got := e.seenClasses(unlimitedTestModel); len(got) != 1 || got[0] != trafficClassUnlimited {
+				t.Fatalf("%s upstream traffic class = %v, want [%s]", ep.path, got, trafficClassUnlimited)
+			}
+			// Pay-as-you-go traffic on the same endpoint is never marked.
+			if rec := e.doPath(ep.path, ep.body(paygTestModel, "hi"), nil); rec.Code != http.StatusOK {
+				t.Fatalf("%s PAYG: %d %s", ep.path, rec.Code, rec.Body.String())
+			}
+			if got := e.seenClasses(paygTestModel); len(got) != 1 || got[0] != "" {
+				t.Fatalf("%s PAYG traffic class = %v, want none", ep.path, got)
+			}
+			e.srv.unlimitedSlots.mu.Lock()
+			leaked := len(e.srv.unlimitedSlots.accounts)
+			e.srv.unlimitedSlots.mu.Unlock()
+			if leaked != 0 {
+				t.Fatalf("%s leaked unlimited slot entries: %d", ep.path, leaked)
+			}
+		})
+		t.Run(ep.name+"/slot_pool", func(t *testing.T) {
+			e := newUnlimitedHarness(t, 4)
+			e.mu.Lock()
+			e.agents = 1
+			e.mu.Unlock()
+			first := make(chan int, 2)
+			for i := 0; i < 2; i++ {
+				go func() { first <- e.doPath(ep.path, ep.body(unlimitedTestModel, "block"), nil).Code }()
+				select {
+				case <-e.started:
+				case <-time.After(5 * time.Second):
+					t.Fatalf("%s request %d did not reach the upstream", ep.path, i+1)
+				}
+			}
+			rec := e.doPath(ep.path, ep.body(unlimitedTestModel, "third"), map[string]string{waitForSlotHeader: "false"})
+			if rec.Code != http.StatusTooManyRequests || !strings.Contains(rec.Body.String(), "plan_slots_busy") {
+				t.Fatalf("%s third request on 1 agent (2 slots): %d %s", ep.path, rec.Code, rec.Body.String())
+			}
+			close(e.release)
+			for i := 0; i < 2; i++ {
+				if code := <-first; code != http.StatusOK {
+					t.Fatalf("%s in-flight request: %d", ep.path, code)
+				}
+			}
+		})
+	}
+}

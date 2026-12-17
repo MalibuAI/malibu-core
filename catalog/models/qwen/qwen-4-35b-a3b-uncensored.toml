@@ -22,7 +22,7 @@ response_format = true
 
 [probe]
 max_prompt_tokens = 64
-reason = "Native Qwen 4 chat template framing adds ~35 tokens (verified clean with no hidden system prompt)."
+reason = "Prompt overhead is ~35 tokens for a one-word message, including the Qwen 4 chat template and any routed-leg system prompt."
 
 [verification]
 verified_at = "2026-12-10T02:22:45Z"

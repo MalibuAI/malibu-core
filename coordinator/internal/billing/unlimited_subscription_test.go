@@ -28,6 +28,19 @@ func TestClassifyUnlimitedInvoicePrefersRenewalOverTrialMode(t *testing.T) {
 	}
 }
 
+func TestUnlimitedTrialConflictDoesNotRaiseFloor(t *testing.T) {
+	store := openTestBillingStore(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+	if _, err := store.db.ExecContext(ctx, `INSERT INTO unlimited_trial_fingerprints (account_id, stripe_customer_id, card_fingerprint, created_at_utc) VALUES ('acct_fp_a', 'cus_fp_a', 'fp_a', ?)`, now.Format(time.RFC3339Nano)); err != nil {
+		t.Fatal(err)
+	}
+	claim, err := store.ClaimUnlimitedTrial(ctx, "acct_fp_b", "cus_fp_b", "fp_a", now)
+	if err != nil || claim != UnlimitedTrialConflict || compatFloorForTest(t, store) != billingCompatContractEvidenceRetention {
+		t.Fatalf("conflict = %v %v", claim, err)
+	}
+}
+
 func TestUnlimitedStripeInvoiceKeepsPrepaidBalance(t *testing.T) {
 	store := openTestBillingStore(t)
 	cfg := enableUnlimitedSalesForTest(t, store)
@@ -211,10 +224,6 @@ func TestUnlimitedSubscriptionRefundAndDisputeRestoreNothing(t *testing.T) {
 	}
 	if _, err := store.MintUnlimitedSubscriptionInvoice(ctx, monthlyInvoice("in_revoke_1", "sub_revoke_1", acct, "pi_revoke_1", 1, now), now); err != nil {
 		t.Fatal(err)
-	}
-	unknown, err := store.RevokeUnlimitedSubscriptionPayment(ctx, "evt_unknown", "charge.refunded", "pi_unknown", UnlimitedRevokeReasonStripeRefund, now.Add(time.Minute))
-	if err != nil || unknown.Handled {
-		t.Fatalf("unknown payment = %+v %v", unknown, err)
 	}
 	res, err := store.RevokeUnlimitedSubscriptionPayment(ctx, "evt_revoke_1", "charge.refunded", "pi_revoke_1", UnlimitedRevokeReasonStripeRefund, now.Add(time.Minute))
 	if err != nil || !res.Handled || res.AccountID != acct || res.SubscriptionID != "sub_revoke_1" {

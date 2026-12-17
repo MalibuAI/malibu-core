@@ -186,6 +186,17 @@ func testStreamThroughProxy(t *testing.T, tc streamCase) {
 		b, _ := io.ReadAll(resp.Body)
 		t.Fatalf("status=%d body=%s", resp.StatusCode, string(b))
 	}
+	// SPEC-006-R038 item 3 (malibu-core#338): the caller gets each verified
+	// privacy header under both names.
+	for legacy, mirror := range map[string]string{
+		privacyClassHeader:              "X-Malibu-Privacy-Class",
+		privacyAssuranceHeader:          "X-Malibu-Privacy-Assurance",
+		privacyResponseEncryptionHeader: "X-Malibu-Response-Encryption",
+	} {
+		if v := resp.Header.Get(legacy); v == "" || resp.Header.Get(mirror) != v {
+			t.Fatalf("%s=%q %s=%q", legacy, v, mirror, resp.Header.Get(mirror))
+		}
+	}
 
 	scanner := bufio.NewScanner(resp.Body)
 	var firstLine string

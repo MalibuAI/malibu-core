@@ -3786,11 +3786,33 @@ func normalizeMalibuAliasRequestHeaders(h http.Header) (conflict string) {
 	return ""
 }
 
+// malibuResponseHeaderMirrors pairs every legacy X-MacProvider-* header a
+// buyer response can carry with its X-Malibu-* mirror (SPEC-006-R038). The
+// legacy headers either pass copyCleanHeadersFiltered's validators (receipt,
+// streaming mode, route trace, engine, pool model disclosure) or are set by
+// the gateway itself. Add a pair here when a new legacy buyer response header
+// appears (the receipt is the one exception, below).
 var malibuResponseHeaderMirrors = [][2]string{
 	{privacyModeHeader, "X-Malibu-Privacy-Mode"},
 	{privacyModeDisclosureHeader, "X-Malibu-Privacy-Mode-Disclosure"},
 	{routeTraceResponseHeader, "X-Malibu-Route-Trace"},
 	{engineResponseHeader, "X-Malibu-Engine"},
+	// malibu-core#338: the remaining buyer-visible legacy headers.
+	// X-MacProvider-Receipt has no mirror on purpose: SPEC-015 AC-15 sizes
+	// the edge proxy's response header buffers for one receipt of up to
+	// 4096 bytes, and a second copy could overflow them on a billed reply.
+	{streamingModeResponseHeader, "X-Malibu-Streaming-Mode"},
+	{poolModelDisclosureResponseHeader, "X-Malibu-Model-Disclosure"},
+	{poolManifestCoreDigestResponseHeader, "X-Malibu-Pool-Manifest-Core-Digest"},
+	{privacyClassHeader, "X-Malibu-Privacy-Class"},
+	{privacyAssuranceHeader, "X-Malibu-Privacy-Assurance"},
+	{privacyResponseEncryptionHeader, "X-Malibu-Response-Encryption"},
+	{relayBlindRequestedHeader, "X-Malibu-Requested-Privacy-Mode"},
+	{relayBlindEffectiveHeader, "X-Malibu-Effective-Privacy-Outcome"},
+	{"X-MacProvider-Request-Encryption-Scope", "X-Malibu-Request-Encryption-Scope"},
+	{"X-MacProvider-Relay-Blind-Retry-Action", "X-Malibu-Relay-Blind-Retry-Action"},
+	{idlessDedupeHeader, "X-Malibu-Dedupe"},
+	{"X-MacProvider-Gateway-FirstByte-Unix-Ms", "X-Malibu-Gateway-FirstByte-Unix-Ms"},
 }
 
 // upstreamMalibuResponseHeaderAllowlist names the X-Malibu-* response headers
@@ -3834,12 +3856,23 @@ func mirrorMalibuResponseHeaders(h http.Header) {
 	}
 	for _, pair := range malibuResponseHeaderMirrors {
 		legacyKey, malibuKey := pair[0], pair[1]
-		if v := h.Get(legacyKey); v != "" {
-			h.Set(malibuKey, v)
+		if vals := h.Values(legacyKey); anyNonEmpty(vals) {
+			// Every value is copied, so a repeated legacy header
+			// mirrors in full, exactly as the buyer receives it.
+			h[http.CanonicalHeaderKey(malibuKey)] = append([]string(nil), vals...)
 		} else {
 			h.Del(malibuKey)
 		}
 	}
+}
+
+func anyNonEmpty(vals []string) bool {
+	for _, v := range vals {
+		if v != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func setRateLimitHeaders(w http.ResponseWriter, limit, remaining, reset int64) {

@@ -142,7 +142,26 @@ func (s *Server) mergeRouterMediaModels(body map[string]any, poolID, viewerAccou
 }
 
 func mediaOwnedBy(v string) string {
-	if v = strings.TrimSpace(v); v != "" {
+	return publicOwnedBy(v)
+}
+
+// normalizeLegacyOwnedBy maps the legacy owner "macprovider" (any case) to
+// "malibu" and trims; any other value, including "", is returned trimmed.
+// SPEC-006-R038 item 6: "macprovider" is Malibu's own old name, never a
+// third-party owner, so an explicit operator value of it is normalised too
+// (malibu-core#338). Every other operator override is kept as written.
+func normalizeLegacyOwnedBy(v string) string {
+	v = strings.TrimSpace(v)
+	if strings.EqualFold(v, "macprovider") {
+		return "malibu"
+	}
+	return v
+}
+
+// publicOwnedBy is the owned_by a configured model reports on GET /v1/models:
+// the normalised operator value, or "malibu" when none is set.
+func publicOwnedBy(v string) string {
+	if v = normalizeLegacyOwnedBy(v); v != "" {
 		return v
 	}
 	return "malibu"

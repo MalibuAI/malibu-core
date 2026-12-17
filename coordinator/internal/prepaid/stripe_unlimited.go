@@ -573,8 +573,9 @@ func (s *Service) handleUnlimitedInvoicePaid(ctx context.Context, eventID, invoi
 		s.cfg.Logger.Warn().Err(err).Str("event_id", eventID).Str("invoice_id", inv.ID).Str("account_id", accountID).Int64("amount_cents", inv.AmountPaid).Str("billing_reason", inv.BillingReason).Msg("unlimited webhook: invoice mint failed")
 		return unlimitedFail(err)
 	}
-	if reject != "" && inv.BillingReason == "subscription_cycle" {
-		// A renewal that matches no plan price points at drift on our side
+	if reject != "" && inv.BillingReason != "subscription_create" && !seatInvoice {
+		// A renewal (or any other invoice on a running subscription, such as
+		// a manual one) that matches no plan price points at drift on our side
 		// (a price change not yet migrated in Stripe, tax or a discount
 		// turned on): never refund and cancel paying subscribers
 		// automatically. Stripe retries while an operator fixes the cause.

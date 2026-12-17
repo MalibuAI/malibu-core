@@ -568,3 +568,20 @@ func TestUnlimitedRejectRefundRetriesOnce(t *testing.T) {
 		t.Fatalf("deleted %v", fake.deleted)
 	}
 }
+
+func TestUnlimitedWebhookManualInvoiceMismatchRetries(t *testing.T) {
+	svc, _, fake, now := newUnlimitedTestService(t)
+	end := now.Add(30 * 24 * time.Hour)
+	fake.addSub("sub_mn", "acct_mn", "monthly", "active", 1, *now, end)
+	fake.addInvoice("in_mn1", "sub_mn", "acct_mn", "pi_mn1", "subscription_create", "fp_mn", billing.UnlimitedMonthlyCentsPerSeat, 1, *now, end)
+	if rec := postStripeEvent(t, svc, *now, "evt_mn1", "invoice.paid", map[string]any{"id": "in_mn1"}); rec.Code != 200 {
+		t.Fatalf("first invoice %d %s", rec.Code, rec.Body)
+	}
+	fake.addInvoice("in_mn2", "sub_mn", "acct_mn", "pi_mn2", "manual", "fp_mn", 700, 1, *now, end)
+	if rec := postStripeEvent(t, svc, *now, "evt_mn2", "invoice.paid", map[string]any{"id": "in_mn2"}); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("manual invoice mismatch must retry, got %d %s", rec.Code, rec.Body)
+	}
+	if len(fake.refunds) != 0 || len(fake.deleted) != 0 {
+		t.Fatalf("a running subscription must not be refunded or canceled: %v %v", fake.refunds, fake.deleted)
+	}
+}

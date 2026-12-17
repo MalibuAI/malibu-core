@@ -4,6 +4,9 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -316,20 +319,15 @@ func TestSanitizeModelEntryOwnedByNormalizesToMalibu(t *testing.T) {
 			t.Fatalf("owned_by %#v must be dropped", in)
 		}
 	}
-	if got := mediaOwnedBy(""); got != "malibu" {
-		t.Fatalf("mediaOwnedBy default=%q", got)
-	}
-	if got := mediaOwnedBy(" openai "); got != "openai" {
-		t.Fatalf("mediaOwnedBy explicit=%q", got)
-	}
 	// malibu-core#338: an explicit legacy "macprovider" in static routed or
 	// media config reports "malibu"; any other operator value is kept.
 	for in, want := range map[string]string{"": "malibu", "  ": "malibu", "macprovider": "malibu", " MacProvider ": "malibu", "malibu": "malibu", "zai": "zai", " openai ": "openai", "macprovider-labs": "macprovider-labs"} {
 		if got := publicOwnedBy(in); got != want {
 			t.Fatalf("publicOwnedBy(%q)=%q, want %q", in, got, want)
 		}
-		if got := mediaOwnedBy(in); got != want {
-			t.Fatalf("mediaOwnedBy(%q)=%q, want %q", in, got, want)
+		img := imageModelEntry(config.RouterBackendImageModelConfig{ID: "img", OwnedBy: in}, 1, nil)
+		if img["owned_by"] != want {
+			t.Fatalf("image owned_by %q -> %v, want %q", in, img["owned_by"], want)
 		}
 	}
 	s := &Server{}
@@ -586,6 +584,53 @@ func TestGatewayOnlyMirroredHeadersNeverCopiedFromUpstream(t *testing.T) {
 			// accepts; "upstream-spoof" is in no closed vocabulary.
 			if v := dst.Get(pair[0]); v == "upstream-spoof" {
 				t.Fatalf("%s: invalid upstream %s survived", name, pair[0])
+			}
+		}
+	}
+}
+
+// SPEC-006-R038 item 5 (malibu-core#338): CORS exposes only the original four
+// mirrors; none of the later mirrors becomes readable by browser scripts.
+func TestCORSExposesOnlyOriginalMalibuMirrors(t *testing.T) {
+	rec := httptest.NewRecorder()
+	setCORSHeaders(rec.Header(), "https://console.malibu.tech")
+	exposed := map[string]bool{}
+	for _, name := range strings.Split(rec.Header().Get("Access-Control-Expose-Headers"), ",") {
+		exposed[strings.ToLower(strings.TrimSpace(name))] = true
+	}
+	original := map[string]bool{"x-malibu-privacy-mode": true, "x-malibu-privacy-mode-disclosure": true, "x-malibu-route-trace": true, "x-malibu-engine": true}
+	for _, pair := range malibuResponseHeaderMirrors {
+		m := strings.ToLower(pair[1])
+		if exposed[m] != original[m] {
+			t.Fatalf("%s exposed=%v, want %v", pair[1], exposed[m], original[m])
+		}
+	}
+}
+
+// malibu-core#338: a mirror republishes only gateway-set or validated values
+// because upstream response headers reach the buyer only through the
+// filtering helpers (copyCleanHeadersFiltered, copySanitizedErrorHeaders,
+// copyPublicUpstreamHeaders). This guard fails if code starts iterating an
+// upstream response's headers, or copies one of its values onto a response,
+// anywhere else in the package.
+func TestUpstreamResponseHeadersOnlyCopiedThroughFilters(t *testing.T) {
+	files, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	iterate := regexp.MustCompile(`range\s+(resp|res|upResp|upstreamResp|upstreamResponse|response)\.Header\s*\{`)
+	direct := regexp.MustCompile(`Header\(\)\.(Set|Add)\([^)]*,\s*(resp|res|upResp|upstreamResp|upstreamResponse|response)\.Header\.(Get|Values)\(`)
+	for _, f := range files {
+		if strings.HasSuffix(f, "_test.go") {
+			continue
+		}
+		b, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, line := range strings.Split(string(b), "\n") {
+			if iterate.MatchString(line) || direct.MatchString(line) {
+				t.Errorf("%s:%d copies upstream response headers outside the filtering helpers: %s", f, i+1, strings.TrimSpace(line))
 			}
 		}
 	}

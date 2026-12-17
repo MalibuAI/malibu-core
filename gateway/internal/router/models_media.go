@@ -141,10 +141,6 @@ func (s *Server) mergeRouterMediaModels(body map[string]any, poolID, viewerAccou
 	body["data"] = data
 }
 
-func mediaOwnedBy(v string) string {
-	return publicOwnedBy(v)
-}
-
 // normalizeLegacyOwnedBy maps the legacy owner "macprovider" (any case) to
 // "malibu" and trims; any other value, including "", is returned trimmed.
 // SPEC-006-R038 item 6: "macprovider" is Malibu's own old name, never a
@@ -172,7 +168,7 @@ func imageModelEntry(m config.RouterBackendImageModelConfig, created int64, alia
 		"id":                m.ID,
 		"object":            "model",
 		"created":           created,
-		"owned_by":          mediaOwnedBy(m.OwnedBy),
+		"owned_by":          publicOwnedBy(m.OwnedBy),
 		"available":         true,
 		"routed":            true,
 		"modality":          "image",
@@ -193,7 +189,7 @@ func videoModelEntry(m config.RouterBackendVideoModelConfig, created int64, alia
 		"id":                m.ID,
 		"object":            "model",
 		"created":           created,
-		"owned_by":          mediaOwnedBy(m.OwnedBy),
+		"owned_by":          publicOwnedBy(m.OwnedBy),
 		"available":         true,
 		"routed":            true,
 		"modality":          "video",

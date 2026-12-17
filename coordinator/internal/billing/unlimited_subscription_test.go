@@ -37,7 +37,7 @@ SELECT COUNT(*), COALESCE(SUM(period_end_ms - period_start_ms), 0), COALESCE(SUM
 	var restored int64
 	if err := store.db.QueryRowContext(ctx, `
 SELECT COALESCE(SUM(c.idempotency_key = 'stripe:in_year_1:0'), 0), COALESCE(SUM(c.idempotency_key = 'stripe:in_year_1:1'), 0), COALESCE(SUM(r.restore_credits), 0)
-  FROM plan_fee_revocations r JOIN plan_fee_charges c ON c.id = r.charge_id WHERE c.account_id = ?`, acct).Scan(&slice0Revoked, &laterRevoked, &restored); err != nil || slice0Revoked != 0 || laterRevoked != 1 || restored != 0 {
+  FROM plan_fee_revocations r JOIN plan_fee_charges c ON c.id = r.charge_id WHERE c.account_id = ?`, acct).Scan(&slice0Revoked, &laterRevoked, &restored); err != nil || slice0Revoked != 0 || laterRevoked != 1 || restored != 0 || compatFloorForTest(t, store) != billingCompatContractUnlimitedSubscriptions {
 		t.Fatalf("slice %d %d %d %v", slice0Revoked, laterRevoked, restored, err)
 	}
 	laterEnd := afterSlice0.Add(365 * 24 * time.Hour)

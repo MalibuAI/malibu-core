@@ -58,7 +58,8 @@ func TestPlansHandlerUnlimitedPlan(t *testing.T) {
 	u := catResp.Unlimited
 	if u.Tier != "unlimited" || u.BillingMode != "subscription_fee" || u.PriceCredits != 25_000_000 ||
 		u.MaxConcurrentSlots != 2 || u.MaxAgents != 2 || u.FairUseUnitsPerDay != 15_000_000 ||
-		u.SlowLaneStartUnitsPerHour != 0 || u.SlowLaneFloorUnitsPerHour != 0 || len(u.CoveredModels) != 1 || u.SalesEnabled || u.SoldOut || u.AutoRenew {
+		u.SlowLaneStartUnitsPerHour != 0 || u.SlowLaneFloorUnitsPerHour != 0 || len(u.CoveredModels) != 1 || u.SalesEnabled || u.SoldOut || u.AutoRenew ||
+		u.TrialEnabled || u.AnnualEnabled {
 		t.Fatalf("unexpected default unlimited catalog entry (want sales_enabled=false): %+v", u)
 	}
 	// Sales closed by default -> 503 plan_sales_closed.
@@ -168,6 +169,37 @@ func TestPlansHandlerUnlimitedPlan(t *testing.T) {
 	}
 	if oneSeat.Unlimited == nil || oneSeat.Unlimited.Agents != 1 || oneSeat.Unlimited.MaxConcurrentSlots != 2 {
 		t.Fatalf("1-seat subscribe summary: %+v", oneSeat.Unlimited)
+	}
+}
+
+func TestPlansSubscribeRejectsLiveCardSubscription(t *testing.T) {
+	store, now := openTestBillingStore(t), time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	cfg := config.DefaultUnlimitedPlanConfig()
+	cfg.SalesEnabled, cfg.TrialEnabled, cfg.AnnualEnabled = true, true, true
+	store.SetUnlimitedPlanConfig(cfg)
+	if err := store.UpsertUnlimitedSubscription(context.Background(), billing.UnlimitedSubscriptionWrite{AccountID: "acct_card", StripeSubscriptionID: "sub_live_1", StripeCustomerID: "cus_card", Mode: "monthly", Agents: 1, Status: "active", PeriodEndMs: now.Add(30 * 24 * time.Hour).UnixMilli(), CancelAtPeriodEnd: true}, now); err != nil {
+		t.Fatal(err)
+	}
+	h := NewHandler(Deps{GatewayServiceToken: "gw-secret-token", Store: store, Logger: zerolog.Nop(), Now: func() time.Time { return now }})
+	call := func(m, route, body string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(m, PlansPrefix+route, bytes.NewBufferString(body))
+		r.Header.Set("Authorization", "Bearer gw-secret-token")
+		r.Header.Set(AccountIDHeader, "acct_card")
+		r.Header.Set("Idempotency-Key", "k-card-block")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w
+	}
+	var cat struct{ Unlimited billing.UnlimitedPlanSpec }
+	var me billing.PlanAccountSummary
+	if err := json.Unmarshal(call(http.MethodGet, "catalog", "").Body.Bytes(), &cat); err != nil || !cat.Unlimited.TrialEnabled || !cat.Unlimited.AnnualEnabled {
+		t.Fatalf("cat: %+v %v", cat.Unlimited, err)
+	}
+	if err := json.Unmarshal(call(http.MethodGet, "me", "").Body.Bytes(), &me); err != nil || me.Unlimited == nil || me.Unlimited.SubscriptionStatus != "active" || !me.Unlimited.CancelAtPeriodEnd || me.Unlimited.RenewalDateUTC == "" || !me.Unlimited.TrialEligible || me.Unlimited.TrialActive {
+		t.Fatalf("me: %+v %v", me.Unlimited, err)
+	}
+	if rec := call(http.MethodPost, "subscribe", `{"tier":"unlimited","agents":1}`); rec.Code != http.StatusConflict || !bytes.Contains(rec.Body.Bytes(), []byte("plan_already_active")) {
+		t.Fatalf("sub: %d %s", rec.Code, rec.Body.String())
 	}
 }
 

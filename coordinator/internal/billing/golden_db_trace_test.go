@@ -1281,27 +1281,19 @@ func snapshotUnlimitedPlanDB(t *testing.T, store *Store, account string, now tim
 	if err != nil {
 		t.Fatalf("PrepaidBalanceFor: %v", err)
 	}
-	var feeRows, feeCredits int64
-	if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(price_credits), 0) FROM plan_fee_charges WHERE account_id = ?`, account).Scan(&feeRows, &feeCredits); err != nil {
-		t.Fatalf("query plan_fee_charges: %v", err)
-	}
+	var feeRows, feeCredits, stripeFeeRows, stripeLiveRows int64
+	nf(t, store.db.QueryRowContext(ctx, `SELECT COUNT(*),COALESCE(SUM(price_credits),0) FROM plan_fee_charges WHERE account_id=? AND funding='balance'`, account).Scan(&feeRows, &feeCredits))
 	var revokedRows, restoredCredits, liveRows int64
-	if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(restore_credits), 0) FROM plan_fee_revocations WHERE account_id = ?`, account).Scan(&revokedRows, &restoredCredits); err != nil {
-		t.Fatalf("query plan_fee_revocations: %v", err)
-	}
-	if err := store.db.QueryRowContext(ctx, `
-SELECT COUNT(*) FROM plan_fee_charges c
- WHERE c.account_id = ? AND c.period_end_ms > ?
-   AND NOT EXISTS (SELECT 1 FROM plan_fee_revocations r WHERE r.charge_id = c.id)`, account, now.UnixMilli()).Scan(&liveRows); err != nil {
-		t.Fatalf("query live plan_fee_charges: %v", err)
-	}
+	nf(t, store.db.QueryRowContext(ctx, `SELECT COUNT(*),COALESCE(SUM(r.restore_credits),0) FROM plan_fee_revocations r JOIN plan_fee_charges c ON c.id=r.charge_id WHERE r.account_id=? AND c.funding='balance'`, account).Scan(&revokedRows, &restoredCredits))
+	nf(t, store.db.QueryRowContext(ctx, `SELECT COUNT(*),COALESCE(SUM(period_end_ms>? AND NOT EXISTS (SELECT 1 FROM plan_fee_revocations r WHERE r.charge_id=plan_fee_charges.id)),0) FROM plan_fee_charges WHERE account_id=? AND funding=?`, now.UnixMilli(), account, UnlimitedFundingStripe).Scan(&stripeFeeRows, &stripeLiveRows))
+	nf(t, store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM plan_fee_charges c WHERE c.account_id=? AND c.funding='balance' AND c.period_end_ms>? AND NOT EXISTS (SELECT 1 FROM plan_fee_revocations r WHERE r.charge_id=c.id)`, account, now.UnixMilli()).Scan(&liveRows))
 	restoredUnits := restoredCredits / UnlimitedPriceCredits
 	spentUnits := feeRows - restoredUnits
 	if bal.SpentCredits-(feeCredits-restoredCredits) > 0 {
 		spentUnits++
 	}
 	period := "none"
-	if feeRows > 0 {
+	if feeRows > 0 || stripeFeeRows > 0 {
 		st, err := store.GetUnlimitedStatus(ctx, account, now)
 		if err != nil {
 			t.Fatalf("GetUnlimitedStatus: %v", err)
@@ -1309,6 +1301,8 @@ SELECT COUNT(*) FROM plan_fee_charges c
 		switch {
 		case !st.Active:
 			period = "expired"
+		case st.SlowLane:
+			period = "slow_lane"
 		case st.FairUseExceeded:
 			period = "fair_use_exhausted"
 		default:
@@ -1344,7 +1338,7 @@ SELECT COUNT(*) FROM seller_earnings se JOIN routed_billing_charges c ON c.charg
 	if sellerRows > 0 {
 		sellerEarned = 1
 	}
-	return map[string]any{
+	out := map[string]any{
 		"crypto_paid_units":   int(bal.PaidCredits / UnlimitedPriceCredits),
 		"fee_units":           int(feeRows),
 		"spent_units":         int(spentUnits),
@@ -1356,6 +1350,8 @@ SELECT COUNT(*) FROM seller_earnings se JOIN routed_billing_charges c ON c.charg
 		"revoked_units":       int(revokedRows),
 		"restored_units":      int(restoredUnits),
 	}
+	out["stripe_fee_units"], out["stripe_live_fee_units"] = int(stripeFeeRows), int(stripeLiveRows)
+	return out
 }
 
 // TestGoldenDBTrace_UnlimitedPlan records real SQLite Unlimited Plan writes
@@ -1513,6 +1509,29 @@ func TestGoldenDBTrace_UnlimitedPlanRevocation(t *testing.T) {
 	}, t5)
 	step("RevokeUnlimited", t5, err)
 	verifyBillingGoldenTrace(t, "unlimited-plan.spec.json", trace)
+}
+
+func TestGoldenDBTrace_UnlimitedPlanStripe(t *testing.T) {
+	_, s := newRequestAndBillingStores(t)
+	ctx, cfg, acct, now := context.Background(), config.DefaultUnlimitedPlanConfig(), "a_gs", allowanceTestNow
+	cfg.SalesEnabled, cfg.RevocationEnabled = true, true
+	s.SetUnlimitedPlanConfig(cfg)
+	cur, tr := snapshotUnlimitedPlanDB(t, s, acct, now), []goldenBillingTraceStep{}
+	step := func(act string, at time.Time, err error) {
+		nf(t, err)
+		nxt := snapshotUnlimitedPlanDB(t, s, acct, at)
+		tr, cur = append(tr, goldenBillingTraceStep{Action: act, Before: cur, After: nxt}), nxt
+	}
+	t1 := now.Add(time.Minute)
+	_, err := s.MintUnlimitedSubscriptionInvoice(ctx, UnlimitedInvoiceInput{InvoiceID: "ig1", SubscriptionID: "sg1", AccountID: acct, CustomerID: "cg1", PaymentIntentID: "pg1", AmountCents: 2500, Agents: 1, SubStatus: "active", CheckoutMode: "monthly", PeriodStartMs: t1.UnixMilli(), PeriodEndMs: t1.Add(30 * 24 * time.Hour).UnixMilli()}, t1)
+	step("MintStripeUnlimitedFee", t1, err)
+	h, err := admitUnlimitedTest(t, s, acct, "rg1", UnlimitedModel, t1.Add(time.Minute))
+	step("AdmitRoutedUnlimitedHold", t1.Add(time.Minute), err)
+	_, err = s.CloseRoutedHold(ctx, RoutedCloseInput{HoldID: h.HoldID, PromptTokens: 100, CompletionTokens: 10, SettleReason: "completed", Now: t1.Add(2 * time.Minute)})
+	step("CloseRoutedUnlimitedHold", t1.Add(2*time.Minute), err)
+	_, err = s.RevokeUnlimitedSubscriptionPayment(ctx, "eg1", "charge.refunded", "pg1", UnlimitedRevokeReasonStripeRefund, t1.Add(3*time.Minute))
+	step("RevokeStripeUnlimitedFee", t1.Add(3*time.Minute), err)
+	verifyBillingGoldenTrace(t, "unlimited-plan.spec.json", tr)
 }
 
 // TestGoldenDBTrace_SellerLedgerLevels walks an open seller through the

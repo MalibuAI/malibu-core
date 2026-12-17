@@ -16,8 +16,10 @@ import (
 // Unlimited Plan: a flat monthly fee per seat (1 or 2 agents; 2 concurrent
 // request slots per seat) for unmetered use of one routed model. Every limit
 // scales with the seat count. Unlike the deposit plans in plans.go, the fee is consumed: it is
-// recorded in the append-only plan_fee_charges ledger and counted as spent in
-// prepaidBalance, so the same credits can never also pay for other models.
+// recorded in the append-only plan_fee_charges ledger. Balance-funded rows are
+// counted as spent in prepaidBalance, so the same credits can never also pay
+// for other models. Rows with funding stripe_subscription grant the same
+// entitlement but are excluded from prepaid balance and crypto headroom.
 //
 // plan_fee_charges is the source of truth for entitlement. Each row is one
 // paid 30-day period [period_start_ms, period_end_ms); an account is entitled
@@ -33,6 +35,7 @@ CREATE TABLE IF NOT EXISTS plan_fee_charges (
     model TEXT NOT NULL,
     price_credits INTEGER NOT NULL CHECK(price_credits > 0),
     agents INTEGER NOT NULL DEFAULT 1 CHECK(agents IN (1,2)),
+    funding TEXT NOT NULL DEFAULT 'balance' CHECK(funding IN ('balance','stripe_subscription')),
     period_start_ms INTEGER NOT NULL CHECK(period_start_ms > 0),
     period_end_ms INTEGER NOT NULL CHECK(period_end_ms > period_start_ms),
     idempotency_key TEXT NOT NULL DEFAULT '',
@@ -102,6 +105,47 @@ CREATE TABLE IF NOT EXISTS unlimited_usage_hourly (
     fair_use_units INTEGER NOT NULL DEFAULT 0 CHECK(fair_use_units >= 0),
     PRIMARY KEY(account_id, hour_bucket_ms)
 );
+
+-- Card subscriptions. Creating these empty tables does not raise the compat
+-- floor; the first inserted row records contract 13.
+CREATE TABLE IF NOT EXISTS unlimited_subscriptions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id TEXT NOT NULL,
+    stripe_subscription_id TEXT NOT NULL UNIQUE,
+    stripe_customer_id TEXT NOT NULL DEFAULT '',
+    mode TEXT NOT NULL CHECK(mode IN ('trial','monthly','annual')),
+    agents INTEGER NOT NULL CHECK(agents IN (1,2)),
+    status TEXT NOT NULL CHECK(status IN ('incomplete','trialing','active','past_due','canceled','unpaid','paused')),
+    trial_end_ms INTEGER NOT NULL DEFAULT 0,
+    current_period_start_ms INTEGER NOT NULL DEFAULT 0,
+    current_period_end_ms INTEGER NOT NULL DEFAULT 0,
+    cancel_at_period_end INTEGER NOT NULL DEFAULT 0 CHECK(cancel_at_period_end IN (0,1)),
+    attribution_src TEXT NOT NULL DEFAULT '',
+    referral_code TEXT NOT NULL DEFAULT '',
+    created_at_utc TEXT NOT NULL,
+    updated_at_utc TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_unlimited_subscriptions_account ON unlimited_subscriptions(account_id);
+CREATE TABLE IF NOT EXISTS unlimited_trial_fingerprints (
+    account_id TEXT NOT NULL UNIQUE,
+    stripe_customer_id TEXT NOT NULL DEFAULT '',
+    card_fingerprint TEXT NOT NULL DEFAULT '',
+    created_at_utc TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_unlimited_trial_customer ON unlimited_trial_fingerprints(stripe_customer_id) WHERE stripe_customer_id <> '';
+CREATE UNIQUE INDEX IF NOT EXISTS idx_unlimited_trial_card ON unlimited_trial_fingerprints(card_fingerprint) WHERE card_fingerprint <> '';
+CREATE TABLE IF NOT EXISTS unlimited_subscription_invoices (
+    stripe_invoice_id TEXT PRIMARY KEY,
+    stripe_subscription_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    stripe_customer_id TEXT NOT NULL DEFAULT '',
+    charge_id INTEGER NOT NULL DEFAULT 0,
+    payment_intent_id TEXT NOT NULL DEFAULT '',
+    amount_cents INTEGER NOT NULL,
+    created_at_utc TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_unlimited_sub_invoices_pi ON unlimited_subscription_invoices(payment_intent_id) WHERE payment_intent_id <> '';
+CREATE INDEX IF NOT EXISTS idx_unlimited_sub_invoices_sub ON unlimited_subscription_invoices(stripe_subscription_id);
 `
 
 const (
@@ -162,7 +206,11 @@ var (
 	ErrUnlimitedRevocationDisabled = errors.New("plans: unlimited plan revocation is disabled")
 	// ErrUnlimitedRevokeOrder refuses to revoke one period while a later
 	// unrevoked period exists.
-	ErrUnlimitedRevokeOrder = errors.New("plans: revoke the latest unlimited period first")
+	ErrUnlimitedRevokeOrder              = errors.New("plans: revoke the latest unlimited period first")
+	ErrUnlimitedSubscriptionNotFound     = errors.New("plans: unlimited subscription not found")
+	ErrUnlimitedPaymentIntentUsed        = errors.New("plans: payment intent is already used on the other rail")
+	ErrUnlimitedStripeSubscriptionActive = errors.New("plans: unlimited stripe subscription is already active")
+	ErrUnlimitedInvoiceAmount            = errors.New("plans: unlimited invoice amount does not match the subscription")
 )
 
 // UnlimitedPaceError is returned by admission while the account is in the
@@ -210,6 +258,8 @@ func IsOperatorUnlimitedRevokeReason(reason string) bool {
 // unrevokedFeeSQL filters plan_fee_charges rows to those without a revocation.
 const unrevokedFeeSQL = `NOT EXISTS (SELECT 1 FROM plan_fee_revocations r WHERE r.charge_id = plan_fee_charges.id)`
 
+const unlimitedStripeRestoreSuffix = "\x1f1"
+
 // UnlimitedPlanSpec is the catalog entry of the Unlimited Plan.
 type UnlimitedPlanSpec struct {
 	Tier         string `json:"tier"`
@@ -226,6 +276,8 @@ type UnlimitedPlanSpec struct {
 	AutoRenew                 bool     `json:"auto_renew"`
 	SalesEnabled              bool     `json:"sales_enabled"`
 	SoldOut                   bool     `json:"sold_out"`
+	TrialEnabled              bool     `json:"trial_enabled"`
+	AnnualEnabled             bool     `json:"annual_enabled"`
 }
 
 // UnlimitedStatus is an account's Unlimited Plan state.
@@ -260,7 +312,13 @@ type UnlimitedStatus struct {
 	// FairUseExceeded means covered requests are billed at normal rates:
 	// the optional period ceiling is used up, or the daily allowance is and
 	// the slow lane is off.
-	FairUseExceeded bool `json:"fair_use_exceeded"`
+	FairUseExceeded    bool   `json:"fair_use_exceeded"`
+	SubscriptionStatus string `json:"subscription_status,omitempty"`
+	RenewalDateUTC     string `json:"renewal_date_utc,omitempty"`
+	CancelAtPeriodEnd  bool   `json:"cancel_at_period_end"`
+	TrialActive        bool   `json:"trial_active"`
+	TrialEndsUTC       string `json:"trial_ends_utc,omitempty"`
+	TrialEligible      bool   `json:"trial_eligible"`
 }
 
 // SetUnlimitedPlanConfig installs unlimited_plan config at boot and on each
@@ -311,26 +369,28 @@ func (s *Store) ensureUnlimitedPlanTables(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if exists {
-		return nil
-	}
 	// Fee rows written before agents existed represent 1 seat ($25, 2 slots),
 	// matching UnlimitedSlotsPerSeat = 2 so active buyers keep 2 slots and
 	// renew at $25 instead of being bumped to 2 seats ($50). Legacy agents=1
 	// rows stay rollback-safe under contract 11; floor 12 is recorded lazily
 	// only when a contract-12 feature (agents>1 or custom model) is exercised.
-	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
-		exists, err := planFeeChargesHasAgentsColumn(ctx, conn)
-		if err != nil {
+	if !exists {
+		if err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+			exists, err := planFeeChargesHasAgentsColumn(ctx, conn)
+			if err != nil {
+				return err
+			}
+			if !exists {
+				if _, err := conn.ExecContext(ctx, `ALTER TABLE plan_fee_charges ADD COLUMN agents INTEGER NOT NULL DEFAULT 1 CHECK(agents IN (1,2))`); err != nil {
+					return fmt.Errorf("unlimited plan: migrate plan_fee_charges.agents: %w", err)
+				}
+			}
+			return nil
+		}); err != nil {
 			return err
 		}
-		if !exists {
-			if _, err := conn.ExecContext(ctx, `ALTER TABLE plan_fee_charges ADD COLUMN agents INTEGER NOT NULL DEFAULT 1 CHECK(agents IN (1,2))`); err != nil {
-				return fmt.Errorf("unlimited plan: migrate plan_fee_charges.agents: %w", err)
-			}
-		}
-		return nil
-	})
+	}
+	return s.ensureUnlimitedPlanFunding(ctx)
 }
 
 // unlimitedCoveredModel returns the configured covered model, falling back to
@@ -383,7 +443,7 @@ SELECT model, period_start_ms, period_end_ms, agents
   FROM plan_fee_charges
  WHERE account_id = ? AND tier = 'unlimited' AND period_start_ms <= ? AND period_end_ms > ?
    AND `+unrevokedFeeSQL+`
- ORDER BY period_start_ms DESC
+ ORDER BY period_start_ms DESC, id DESC
  LIMIT 1`, accountID, nowMs, nowMs).Scan(&cur.model, &cur.startMs, &cur.endMs, &cur.agents)
 	if errors.Is(err, sql.ErrNoRows) {
 		return unlimitedPeriod{}, false, paidThroughMs, nil
@@ -801,6 +861,8 @@ func (s *Store) UnlimitedPlanCatalogEntry(ctx context.Context, now time.Time) (U
 	cfg := s.unlimitedPlanConfig()
 	spec := unlimitedPlanEntry(cfg)
 	spec.SalesEnabled = cfg.SalesEnabled
+	spec.TrialEnabled = cfg.TrialEnabled
+	spec.AnnualEnabled = cfg.AnnualEnabled
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
@@ -820,8 +882,11 @@ func unlimitedStatusTx(ctx context.Context, q allowanceDB, cfg config.UnlimitedP
 	}
 	nowMs := now.UnixMilli()
 	cur, active, paidThroughMs, err := currentUnlimitedPeriodTx(ctx, q, accountID, nowMs)
-	if err != nil || !active {
+	if err != nil {
 		return st, err
+	}
+	if !active {
+		return st, attachUnlimitedBillingStatus(ctx, q, cfg, accountID, now, &st)
 	}
 	lim := unlimitedLimitsFor(cfg, cur.agents)
 	periodModel := strings.TrimSpace(cur.model)
@@ -858,7 +923,7 @@ func unlimitedStatusTx(ctx context.Context, q allowanceDB, cfg config.UnlimitedP
 		st.NextAdmitUTC = time.UnixMilli(max(next, nowMs)).UTC().Format(time.RFC3339)
 	}
 	st.FairUseExceeded = periodExceeded || (st.FairUseDailyExceeded && !lim.slowLaneOn())
-	return st, nil
+	return st, attachUnlimitedBillingStatus(ctx, q, cfg, accountID, now, &st)
 }
 
 // GetUnlimitedStatus returns the account's Unlimited Plan state from one read snapshot.
@@ -938,6 +1003,16 @@ SELECT EXISTS(SELECT 1 FROM plan_idempotency_keys WHERE account_id = ? AND idemp
 		}
 		if !cfg.SalesEnabled {
 			return ErrUnlimitedSalesClosed
+		}
+		var liveStripe int
+		if err := conn.QueryRowContext(ctx, `
+SELECT EXISTS(SELECT 1 FROM unlimited_subscriptions WHERE account_id = ?1 AND status IN (`+unlimitedLiveStatusSQL+`))
+    OR EXISTS(SELECT 1 FROM plan_fee_charges WHERE account_id = ?1 AND tier = 'unlimited' AND funding = ?2 AND period_end_ms > ?3 AND `+unrevokedFeeSQL+`)`,
+			accountID, UnlimitedFundingStripe, nowMs).Scan(&liveStripe); err != nil {
+			return fmt.Errorf("unlimited plan: stripe subscription lookup: %w", err)
+		}
+		if liveStripe == 1 {
+			return ErrUnlimitedStripeSubscriptionActive
 		}
 		_, _, paidThroughMs, err := currentUnlimitedPeriodTx(ctx, conn, accountID, nowMs)
 		if err != nil {
@@ -1054,7 +1129,7 @@ func (s *Store) RevokeUnlimited(ctx context.Context, in RevokeUnlimitedInput, no
 	in.Reason = strings.TrimSpace(in.Reason)
 	in.IdempotencyKey = strings.TrimSpace(in.IdempotencyKey)
 	if in.AccountID == "" || in.ChargeID < 0 || !IsOperatorUnlimitedRevokeReason(in.Reason) ||
-		len(in.IdempotencyKey) > maxPlanIdempotencyKeyLen ||
+		len(in.IdempotencyKey) > maxPlanIdempotencyKeyLen || strings.ContainsRune(in.IdempotencyKey, '\x1f') ||
 		(in.Reason == UnlimitedRevokeReasonOperatorConvertPAYG && !in.RestoreCredits) {
 		return RevokeUnlimitedResult{}, ErrPlanInvalidInput
 	}
@@ -1066,25 +1141,17 @@ func (s *Store) RevokeUnlimited(ctx context.Context, in RevokeUnlimitedInput, no
 	out := RevokeUnlimitedResult{AccountID: in.AccountID}
 	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		if in.IdempotencyKey != "" {
-			var n, restored, otherReason, minRestore, sameCharge int64
-			if err := conn.QueryRowContext(ctx, `
-SELECT COUNT(*), COALESCE(SUM(restore_credits), 0),
-       COALESCE(SUM(CASE WHEN reason <> ? THEN 1 ELSE 0 END), 0),
-       COALESCE(MIN(restore_credits), 0),
-       COALESCE(SUM(CASE WHEN charge_id = ? THEN 1 ELSE 0 END), 0)
-  FROM plan_fee_revocations
- WHERE account_id = ? AND idempotency_key = ?`,
-				in.Reason, in.ChargeID, in.AccountID, in.IdempotencyKey).Scan(&n, &restored, &otherReason, &minRestore, &sameCharge); err != nil {
+			var n, restored, otherReason, balanceRows, minRestore, sameCharge, askedRestore int64
+			if err := conn.QueryRowContext(ctx, `SELECT COUNT(*),COALESCE(SUM(r.restore_credits),0),COALESCE(SUM(CASE WHEN r.reason<>? THEN 1 ELSE 0 END),0),COALESCE(SUM(CASE WHEN c.funding='balance' THEN 1 ELSE 0 END),0),COALESCE(MIN(CASE WHEN c.funding='balance' THEN r.restore_credits END),0),COALESCE(SUM(CASE WHEN r.charge_id=? THEN 1 ELSE 0 END),0),COALESCE(MAX(r.idempotency_key<>?),0) FROM plan_fee_revocations r JOIN plan_fee_charges c ON c.id=r.charge_id WHERE r.account_id=? AND (r.idempotency_key=? OR r.idempotency_key=?)`,
+				in.Reason, in.ChargeID, in.IdempotencyKey, in.AccountID, in.IdempotencyKey, in.IdempotencyKey+unlimitedStripeRestoreSuffix).Scan(&n, &restored, &otherReason, &balanceRows, &minRestore, &sameCharge, &askedRestore); err != nil {
 				return fmt.Errorf("unlimited plan: revoke idempotency lookup: %w", err)
 			}
 			if n > 0 {
-				// One call writes the same reason on every row and either
-				// restores every fee (each > 0) or none.
-				if otherReason != 0 || in.RestoreCredits != (minRestore > 0) {
-					return ErrPlanIdempotencyConflict
+				restoreMismatch := in.RestoreCredits != (askedRestore == 1)
+				if balanceRows > 0 {
+					restoreMismatch = in.RestoreCredits != (minRestore > 0)
 				}
-				// A replay names the same charge as the keyed call.
-				if in.ChargeID > 0 && sameCharge == 0 {
+				if otherReason != 0 || restoreMismatch || (in.ChargeID > 0 && (sameCharge == 0 || n != 1)) {
 					return ErrPlanIdempotencyConflict
 				}
 				// A revoke-all call left no live fee behind, so a live fee now
@@ -1114,13 +1181,17 @@ SELECT EXISTS(SELECT 1 FROM plan_fee_charges
 		if in.RestoreCredits {
 			mode = unlimitedRestoreFull
 		}
-		n, restored, err := revokeUnlimitedTx(ctx, conn, in.AccountID, in.ChargeID, in.Reason,
+		n, restored, err := revokeUnlimitedTx(ctx, conn, in.AccountID, in.ChargeID, "", in.Reason,
 			UnlimitedRevokeActorOperator, mode, in.IdempotencyKey, nowUTC)
 		if err != nil {
 			return err
 		}
 		if n == 0 {
 			return ErrUnlimitedNotActive
+		}
+		if _, err := conn.ExecContext(ctx, `UPDATE unlimited_subscriptions SET status='canceled',updated_at_utc=? WHERE account_id=? AND status IN (`+unlimitedLiveStatusSQL+`) AND NOT EXISTS (SELECT 1 FROM plan_fee_charges WHERE account_id=? AND tier='unlimited' AND funding=? AND period_end_ms>? AND `+unrevokedFeeSQL+`)`,
+			nowUTC.Format(time.RFC3339Nano), in.AccountID, in.AccountID, UnlimitedFundingStripe, nowUTC.UnixMilli()); err != nil {
+			return fmt.Errorf("unlimited plan: cancel sub: %w", err)
 		}
 		out.RevokedCount, out.RestoredCredits = n, restored
 		st, err := unlimitedStatusTx(ctx, conn, cfg, in.AccountID, nowUTC)
@@ -1178,12 +1249,16 @@ func unusedUnlimitedFee(price, startMs, endMs, nowMs int64) int64 {
 // against the refund. Operator restores are refused while the account has an
 // open Stripe dispute or owes a clawback; Stripe callers deduct from the
 // restore in the same transaction, so they bypass that check.
-func revokeUnlimitedTx(ctx context.Context, conn *sql.Conn, accountID string, chargeID int64, reason, actor string, mode unlimitedRestoreMode, idempotencyKey string, now time.Time) (int64, int64, error) {
+func revokeUnlimitedTx(ctx context.Context, conn *sql.Conn, accountID string, chargeID int64, funding, reason, actor string, mode unlimitedRestoreMode, idempotencyKey string, now time.Time) (int64, int64, error) {
 	nowMs := now.UnixMilli()
 	q := `
-SELECT id, price_credits, period_start_ms, period_end_ms FROM plan_fee_charges
+SELECT id, price_credits, period_start_ms, period_end_ms, funding FROM plan_fee_charges
  WHERE account_id = ? AND tier = 'unlimited' AND period_end_ms > ? AND ` + unrevokedFeeSQL
 	args := []any{accountID, nowMs}
+	if funding != "" {
+		q += ` AND funding = ?`
+		args = append(args, funding)
+	}
 	if chargeID > 0 {
 		q += ` AND id = ?`
 		args = append(args, chargeID)
@@ -1193,11 +1268,14 @@ SELECT id, price_credits, period_start_ms, period_end_ms FROM plan_fee_charges
 	if err != nil {
 		return 0, 0, fmt.Errorf("unlimited plan: revoke lookup: %w", err)
 	}
-	type feeRow struct{ id, price, startMs, endMs int64 }
+	type feeRow struct {
+		id, price, startMs, endMs int64
+		funding                   string
+	}
 	var fees []feeRow
 	for rows.Next() {
 		var f feeRow
-		if err := rows.Scan(&f.id, &f.price, &f.startMs, &f.endMs); err != nil {
+		if err := rows.Scan(&f.id, &f.price, &f.startMs, &f.endMs, &f.funding); err != nil {
 			_ = rows.Close()
 			return 0, 0, fmt.Errorf("unlimited plan: revoke scan: %w", err)
 		}
@@ -1261,9 +1339,16 @@ SELECT EXISTS(SELECT 1 FROM prepaid_stripe_payments WHERE account_id = ?)`, acco
 		case unlimitedRestoreUnused:
 			credits = unusedUnlimitedFee(f.price, f.startMs, f.endMs, nowMs)
 		}
+		key := idempotencyKey
+		if f.funding == UnlimitedFundingStripe {
+			credits = 0
+			if key != "" && mode != unlimitedRestoreNone {
+				key += unlimitedStripeRestoreSuffix
+			}
+		}
 		if _, err := conn.ExecContext(ctx, `
 INSERT INTO plan_fee_revocations (charge_id, account_id, reason, restore_credits, actor, idempotency_key, created_at_utc)
-VALUES (?, ?, ?, ?, ?, ?, ?)`, f.id, accountID, reason, credits, actor, idempotencyKey, stamp); err != nil {
+VALUES (?, ?, ?, ?, ?, ?, ?)`, f.id, accountID, reason, credits, actor, key, stamp); err != nil {
 			return 0, 0, fmt.Errorf("unlimited plan: insert revocation: %w", err)
 		}
 		restored += credits

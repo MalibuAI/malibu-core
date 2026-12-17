@@ -258,6 +258,9 @@ SELECT account_id, stripe_customer_id, default_payment_method_id, card_brand, ca
 		if !errors.Is(err, sql.ErrNoRows) {
 			return fmt.Errorf("prepaid stripe: lookup customer: %w", err)
 		}
+		if err := checkSubCustomerOwnerTx(ctx, conn, accountID, stripeCustomerID); err != nil {
+			return err
+		}
 		if _, err := conn.ExecContext(ctx, `
 INSERT INTO prepaid_stripe_customers (
     account_id, stripe_customer_id, created_at_utc, updated_at_utc
@@ -331,6 +334,9 @@ SELECT account_id FROM prepaid_stripe_customers WHERE stripe_customer_id = ?`, i
 			if oErr != nil && !errors.Is(oErr, sql.ErrNoRows) {
 				return fmt.Errorf("prepaid stripe: lookup customer owner: %w", oErr)
 			}
+			if err := checkSubCustomerOwnerTx(ctx, conn, in.AccountID, in.StripeCustomerID); err != nil {
+				return err
+			}
 			if _, err := conn.ExecContext(ctx, `
 INSERT INTO prepaid_stripe_customers (account_id, stripe_customer_id, created_at_utc, updated_at_utc)
 VALUES (?, ?, ?, ?)`, in.AccountID, in.StripeCustomerID, stamp, stamp); err != nil {
@@ -350,6 +356,14 @@ VALUES (?, ?, ?, ?, ?)`, in.EventID, in.EventType, in.PaymentIntentID, in.Accoun
 		if n, _ := evRes.RowsAffected(); n == 0 {
 			res.AlreadyProcessed = true
 			return nil
+		}
+		// A subscription invoice PI is never a deposit (tx rolls back the event row).
+		var subPI int
+		if err := conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM unlimited_subscription_invoices WHERE payment_intent_id = ?)`, in.PaymentIntentID).Scan(&subPI); err != nil {
+			return fmt.Errorf("prepaid stripe: subscription payment lookup: %w", err)
+		}
+		if subPI == 1 {
+			return ErrUnlimitedPaymentIntentUsed
 		}
 
 		// 3. PaymentIntent-level idempotency (checkout.session.completed + payment_intent.succeeded
@@ -532,7 +546,7 @@ SELECT COALESCE(SUM(clawed_back_credits + shortfall_credits), 0)
 		// rather than left as a clawback on top of a fee for service never
 		// delivered. Days already served stay paid for.
 		if delta > bal.RawUSDCAvailable() && s.unlimitedPlanConfig().RevocationEnabled {
-			n, _, err := revokeUnlimitedTx(ctx, conn, accountID, 0, UnlimitedRevokeReasonStripeRefund,
+			n, _, err := revokeUnlimitedTx(ctx, conn, accountID, 0, UnlimitedFundingBalance, UnlimitedRevokeReasonStripeRefund,
 				UnlimitedRevokeActorStripeWebhook, unlimitedRestoreUnused, "", now)
 			if err != nil {
 				return fmt.Errorf("prepaid stripe: revoke unlimited plan on refund: %w", err)
@@ -1146,14 +1160,14 @@ SELECT account_id
 // clawback_owed_credits, all in the caller's transaction. An account without
 // a live plan keeps the legacy behaviour (the debt waits for card deposits).
 func collectLostDisputeShortfallTx(ctx context.Context, conn *sql.Conn, accountID, disputeID string, shortfall int64, stamp string, now time.Time) error {
-	var live int
+	var liveBalance, liveStripe int
 	if err := conn.QueryRowContext(ctx, `
-SELECT EXISTS(SELECT 1 FROM plan_fee_charges
- WHERE account_id = ? AND tier = 'unlimited' AND period_end_ms > ? AND `+unrevokedFeeSQL+`)`,
-		accountID, now.UnixMilli()).Scan(&live); err != nil {
+SELECT COALESCE(MAX(funding='balance'),0), COALESCE(MAX(funding=?),0) FROM plan_fee_charges
+ WHERE account_id=? AND tier='unlimited' AND period_end_ms>? AND `+unrevokedFeeSQL,
+		UnlimitedFundingStripe, accountID, now.UnixMilli()).Scan(&liveBalance, &liveStripe); err != nil {
 		return fmt.Errorf("prepaid stripe: lost dispute plan lookup: %w", err)
 	}
-	if live == 0 {
+	if liveBalance == 0 && liveStripe == 0 {
 		return nil
 	}
 	var owed int64
@@ -1179,8 +1193,8 @@ SELECT COALESCE(SUM(shortfall_credits), 0) FROM prepaid_stripe_disputes
 	if err != nil {
 		return err
 	}
-	if need > bal.RawUSDCAvailable() {
-		n, _, err := revokeUnlimitedTx(ctx, conn, accountID, 0, UnlimitedRevokeReasonStripeDispute,
+	if liveBalance == 1 && need > bal.RawUSDCAvailable() {
+		n, _, err := revokeUnlimitedTx(ctx, conn, accountID, 0, UnlimitedFundingBalance, UnlimitedRevokeReasonStripeDispute,
 			UnlimitedRevokeActorStripeWebhook, unlimitedRestoreUnused, "", now)
 		if err != nil {
 			return fmt.Errorf("prepaid stripe: revoke unlimited plan on lost dispute: %w", err)

@@ -45,6 +45,10 @@ type UnlimitedPlanConfig struct {
 	// until every Coordinator colour sharing the database reads that table,
 	// because an older binary would ignore a revocation.
 	RevocationEnabled bool `yaml:"revocation_enabled"`
+	// TrialEnabled gates the $1 24-hour card trial. Default false.
+	TrialEnabled bool `yaml:"trial_enabled"`
+	// AnnualEnabled gates the annual card price. Default false.
+	AnnualEnabled bool `yaml:"annual_enabled"`
 }
 
 // DefaultUnlimitedPlanConfig returns the default Unlimited Plan configuration

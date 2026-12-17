@@ -757,12 +757,14 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 		var stripeFunded bool
 		switch chosenFunding {
 		case RoutedFundingPrepaid:
-			prepaidKnown, err := prepaidKnownTx(ctx, conn, in.AccountID)
-			if err != nil {
-				return err
-			}
-			if !prepaidKnown {
-				return ErrRoutedBillingUnsupported
+			if !unlimitedApplied {
+				prepaidKnown, err := prepaidKnownTx(ctx, conn, in.AccountID)
+				if err != nil {
+					return err
+				}
+				if !prepaidKnown {
+					return ErrRoutedBillingUnsupported
+				}
 			}
 			bal, err := prepaidBalance(ctx, conn, in.AccountID)
 			if err != nil {

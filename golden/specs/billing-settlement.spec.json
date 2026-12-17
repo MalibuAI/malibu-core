@@ -130,6 +130,7 @@
       "delivered"
     ]
   },
+  "stripe_subscription_note": "A fee funded by stripe_subscription stays outside prepaid balance. A PAYG refund does not revoke it.",
   "initial": {
     "payment_status": "none",
     "deposit_intent_status": "none",

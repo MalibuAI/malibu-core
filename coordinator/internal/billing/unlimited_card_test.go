@@ -331,3 +331,17 @@ func TestUnlimitedMintRefusesNewSubscriptionWhenSalesClosed(t *testing.T) {
 		t.Fatalf("status must agree with checkout: %+v", st)
 	}
 }
+
+func TestUnlimitedMintRefusesNewSubscriptionWhenRevocationOff(t *testing.T) {
+	s, _, now := uSetup(t)
+	uMint(t, s, uInv("iv1", "sv1", "av1", "pv1", now), now)
+	c := s.unlimitedPlanConfig()
+	c.RevocationEnabled = false
+	s.SetUnlimitedPlanConfig(c)
+	if st := uMint(t, s, uInv("iv2", "sv2", "av2", "pv2", now), now); st.Active || uCh(t, s, "iv2") != 0 {
+		t.Fatal("a new subscription must not grant while revocation is off")
+	}
+	if st := uMint(t, s, uInv("iv3", "sv1", "av1", "pv3", uDy(now, 30)), uDy(now, 30)); !st.Active {
+		t.Fatal("renewal still grants")
+	}
+}

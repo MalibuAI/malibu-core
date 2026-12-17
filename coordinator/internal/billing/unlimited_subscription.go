@@ -452,8 +452,9 @@ func (s *Store) MintUnlimitedSubscriptionInvoice(ctx context.Context, in Unlimit
 			if err != nil {
 				return err
 			}
-			if !prior && !cfg.SalesEnabled {
-				// Sales were closed after the checkout session was opened.
+			if !prior && (!cfg.SalesEnabled || !cfg.RevocationEnabled) {
+				// Sales were closed (or revocation turned off) after the
+				// checkout session was opened.
 				noGrant = true
 			} else if !prior {
 				n, err := countUnlimitedSubscribersTx(ctx, conn, now.UnixMilli())

@@ -107,6 +107,23 @@ type stripeSubscription struct {
 		Data []stripeSubscriptionItem `json:"data"`
 	} `json:"items"`
 	PendingUpdate json.RawMessage `json:"pending_update"`
+	// LatestInvoice is the unexpanded invoice id (an object if expanded).
+	LatestInvoice json.RawMessage `json:"latest_invoice"`
+}
+
+// latestInvoiceID returns the subscription's latest invoice id, expanded or not.
+func (s stripeSubscription) latestInvoiceID() string {
+	var id string
+	if json.Unmarshal(s.LatestInvoice, &id) == nil {
+		return strings.TrimSpace(id)
+	}
+	var obj struct {
+		ID string `json:"id"`
+	}
+	if json.Unmarshal(s.LatestInvoice, &obj) == nil {
+		return strings.TrimSpace(obj.ID)
+	}
+	return ""
 }
 
 // item returns the subscription's only item; Unlimited subscriptions have

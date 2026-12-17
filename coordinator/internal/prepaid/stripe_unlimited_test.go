@@ -434,3 +434,54 @@ func TestUnlimitedWebhookUnmintableInvoiceIsRefundedAndEnded(t *testing.T) {
 		t.Fatalf("sub %+v found=%v", sub, found)
 	}
 }
+
+func TestUnlimitedWebhookRenewalMismatchRetriesWithoutRefund(t *testing.T) {
+	svc, store, fake, now := newUnlimitedTestService(t)
+	ctx := context.Background()
+	end := now.Add(30 * 24 * time.Hour)
+	fake.addSub("sub_r", "acct_r", "monthly", "active", 1, *now, end)
+	fake.addInvoice("in_r1", "sub_r", "acct_r", "pi_r1", "subscription_create", "fp_r", billing.UnlimitedMonthlyCentsPerSeat, 1, *now, end)
+	if rec := postStripeEvent(t, svc, *now, "evt_r1", "invoice.paid", map[string]any{"id": "in_r1"}); rec.Code != 200 {
+		t.Fatalf("first invoice %d %s", rec.Code, rec.Body)
+	}
+	// A renewal at an amount no plan price matches (price drift on our side)
+	// is retried for operator review: never refunded or canceled.
+	end2 := end.Add(30 * 24 * time.Hour)
+	fake.addInvoice("in_r2", "sub_r", "acct_r", "pi_r2", "subscription_cycle", "fp_r", billing.UnlimitedMonthlyCentsPerSeat+400, 1, end, end2)
+	*now = end
+	if rec := postStripeEvent(t, svc, *now, "evt_r2", "invoice.paid", map[string]any{"id": "in_r2"}); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("renewal mismatch must retry, got %d %s", rec.Code, rec.Body)
+	}
+	if len(fake.refunds) != 0 || len(fake.deleted) != 0 {
+		t.Fatalf("renewal mismatch must not refund or cancel: refunds %v deleted %v", fake.refunds, fake.deleted)
+	}
+	if g, _ := store.GetUnlimitedInvoiceGrant(ctx, "in_r2"); g.Found {
+		t.Fatalf("renewal mismatch must not be recorded: %+v", g)
+	}
+}
+
+func TestUnlimitedSubscriptionEventAppliesDroppedPaidInvoice(t *testing.T) {
+	svc, store, fake, now := newUnlimitedTestService(t)
+	ctx := context.Background()
+	end := now.Add(30 * 24 * time.Hour)
+	fake.addSub("sub_h", "acct_h", "monthly", "active", 1, *now, end)
+	fake.addInvoice("in_h", "sub_h", "acct_h", "pi_h", "subscription_create", "fp_h", billing.UnlimitedMonthlyCentsPerSeat, 1, *now, end)
+	fake.mu.Lock()
+	fake.subs["sub_h"]["latest_invoice"] = "in_h"
+	fake.mu.Unlock()
+	// invoice.paid never arrived (an older colour acknowledged it); the next
+	// subscription event applies it.
+	if rec := postStripeEvent(t, svc, *now, "evt_h", "customer.subscription.updated", map[string]any{"id": "sub_h"}); rec.Code != 200 {
+		t.Fatalf("subscription.updated %d %s", rec.Code, rec.Body)
+	}
+	if st, _ := store.GetUnlimitedStatus(ctx, "acct_h", *now); !st.Active {
+		t.Fatalf("dropped paid invoice must be applied: %+v", st)
+	}
+	// A repeat event is a no-op.
+	if rec := postStripeEvent(t, svc, *now, "evt_h2", "customer.subscription.updated", map[string]any{"id": "sub_h"}); rec.Code != 200 {
+		t.Fatalf("repeat %d %s", rec.Code, rec.Body)
+	}
+	if len(fake.refunds) != 0 {
+		t.Fatalf("refunds %v", fake.refunds)
+	}
+}

@@ -461,7 +461,42 @@ func (s *Service) handleUnlimitedSubscriptionEvent(ctx context.Context, eventID,
 		s.cfg.Logger.Warn().Err(err).Str("event_id", eventID).Str("subscription_id", st.ID).Msg("unlimited webhook: enforce cancel failed")
 		return unlimitedFail(err)
 	}
-	return unlimitedEventResult{handled: true}
+	return s.healUnlimitedLatestInvoice(ctx, us, eventID, st)
+}
+
+// healUnlimitedLatestInvoice mints the subscription's latest invoice when it
+// is paid but missing from the ledger, for example because its invoice.paid
+// event reached a Coordinator colour that predates card subscriptions and
+// acknowledged it without applying it. Stripe sends a subscription event on
+// every renewal, so a dropped invoice is picked up at the next one.
+func (s *Service) healUnlimitedLatestInvoice(ctx context.Context, us UnlimitedCardStore, eventID string, st stripeSubscription) unlimitedEventResult {
+	done := unlimitedEventResult{handled: true}
+	invID := st.latestInvoiceID()
+	if invID == "" {
+		return done
+	}
+	g, err := us.GetUnlimitedInvoiceGrant(ctx, invID)
+	if err != nil {
+		if errors.Is(err, billing.ErrPlanInvalidInput) {
+			return done
+		}
+		return unlimitedFail(err)
+	}
+	if g.Found {
+		return done
+	}
+	inv, err := s.stripeClient.RetrieveInvoice(ctx, invID)
+	if err != nil {
+		return unlimitedFail(err)
+	}
+	if !inv.Paid || inv.Status != "paid" || inv.AmountPaid <= 0 {
+		return done
+	}
+	s.cfg.Logger.Warn().Str("event_id", eventID).Str("invoice_id", invID).Str("subscription_id", st.ID).Msg("unlimited webhook: paid invoice missing from the ledger; applying it")
+	if res := s.handleUnlimitedInvoicePaid(ctx, eventID, invID); res.status != 0 {
+		return res
+	}
+	return done
 }
 
 // handleUnlimitedInvoicePaid mints the paid invoice into the ledger. An
@@ -525,6 +560,14 @@ func (s *Service) handleUnlimitedInvoicePaid(ctx context.Context, eventID, invoi
 		s.cfg.Logger.Warn().Err(err).Str("event_id", eventID).Str("invoice_id", inv.ID).Str("account_id", accountID).Int64("amount_cents", inv.AmountPaid).Str("billing_reason", inv.BillingReason).Msg("unlimited webhook: invoice mint failed")
 		return unlimitedFail(err)
 	}
+	if reject != "" && inv.BillingReason == "subscription_cycle" {
+		// A renewal that matches no plan price points at drift on our side
+		// (a price change not yet migrated in Stripe, tax or a discount
+		// turned on): never refund and cancel paying subscribers
+		// automatically. Stripe retries while an operator fixes the cause.
+		s.cfg.Logger.Error().Str("event_id", eventID).Str("invoice_id", inv.ID).Str("subscription_id", st.ID).Str("account_id", accountID).Int64("amount_cents", inv.AmountPaid).Str("reason", reject).Msg("unlimited webhook: renewal invoice cannot mint; needs operator review")
+		return unlimitedFail(errors.New(reject))
+	}
 	if reject != "" {
 		return s.rejectUnlimitedInvoice(ctx, us, eventID, reject, in, st, !seatInvoice)
 	}
@@ -562,6 +605,13 @@ func (s *Service) rejectUnlimitedInvoice(ctx context.Context, us UnlimitedCardSt
 	s.cfg.Logger.Error().Str("event_id", eventID).Str("invoice_id", in.InvoiceID).Str("subscription_id", st.ID).Str("account_id", in.AccountID).Int64("amount_cents", in.AmountCents).Str("reason", reason).Msg("unlimited webhook: invoice can never grant; refunding")
 	if err := us.RecordUnlimitedInvoiceRejected(ctx, in, s.now().UTC()); err != nil {
 		return unlimitedFail(err)
+	}
+	if g, err := us.GetUnlimitedInvoiceGrant(ctx, in.InvoiceID); err != nil {
+		return unlimitedFail(err)
+	} else if g.Granted {
+		// An earlier delivery granted this invoice: never refund it here.
+		s.cfg.Logger.Error().Str("event_id", eventID).Str("invoice_id", in.InvoiceID).Msg("unlimited webhook: rejected invoice was already granted; left in place")
+		return unlimitedEventResult{handled: true}
 	}
 	if in.PaymentIntentID != "" && in.AmountCents > 0 {
 		if err := s.stripeClient.RefundPaymentIntent(ctx, in.PaymentIntentID, "unlim-refund:"+in.InvoiceID); err != nil {

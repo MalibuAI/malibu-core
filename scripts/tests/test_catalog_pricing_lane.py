@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import pathlib
 import unittest
 from datetime import timedelta
 from pathlib import Path
@@ -557,6 +558,16 @@ class RoutedRateCardReaderTests(unittest.TestCase):
         }.items():
             with self.subTest(name), self.assertRaises(cr.CatalogError):
                 cr.parse_coordinator_routed_rate_card(text)
+
+
+class TrackedCoordinatorYamlRoutedLayoutTests(unittest.TestCase):
+    """Every pricing release reads billing.routed_rate_card with the narrow
+    reader, so the tracked coordinator.yaml must stay readable by it."""
+
+    def test_tracked_coordinator_yaml_routed_card_is_readable(self) -> None:
+        tracked = pathlib.Path(__file__).resolve().parents[2] / "coordinator" / "dist" / "coordinator.yaml"
+        routed = cr.parse_coordinator_routed_rate_card(tracked.read_text(encoding="utf-8"))
+        self.assertIsInstance(routed, dict)
 
 
 class GoRateTableDigestTests(unittest.TestCase):

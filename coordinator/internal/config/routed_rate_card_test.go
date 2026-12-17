@@ -1,6 +1,7 @@
 package config
 
 import (
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -102,5 +103,37 @@ func TestRoutedRateCardValidateAndDigest(t *testing.T) {
 		if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "collides with rewards.rate_card") {
 			t.Fatalf("run %d: expected deterministic collision with two claimants, got %v", i, err)
 		}
+	}
+}
+
+// TestRoutedRateCardEntryIdenticalCoversEveryField: RoutedRateCardEntryIdentical
+// is struct equality. A new RateCardEntry field must be reviewed there (and in
+// the pricing lane's routed reader) before the overlap tolerance trusts it.
+func TestRoutedRateCardEntryIdenticalCoversEveryField(t *testing.T) {
+	if n := reflect.TypeOf(RateCardEntry{}).NumField(); n != 4 {
+		t.Fatalf("RateCardEntry has %d fields; review RoutedRateCardEntryIdentical and parse_coordinator_routed_rate_card, then update this count", n)
+	}
+	a := RateCardEntry{PromptCreditsPerMtok: 10, CompletionCreditsPerMtok: 20}
+	b := a
+	b.SetPromptCacheHitCreditsPerMtok(10) // same effective rate, spelled explicitly
+	if RoutedRateCardEntryIdentical(a, b) {
+		t.Fatal("an explicit cache-hit rate must not equal an implicit one")
+	}
+}
+
+// TestRoutedOverlapCaseMismatchRefusedByConfigValidate: a rewards key that
+// differs from the routed key only by case is a collision in Config.Validate
+// (the buyer feed validator refuses it the same way: its source is not the
+// routed key itself).
+func TestRoutedOverlapCaseMismatchRefusedByConfigValidate(t *testing.T) {
+	cfg := Default()
+	cfg.Auth.OperatorKey = "test-operator-key-0000000000000000"
+	cfg.Auth.GatewayServiceToken = "0000000000000000aaaaaaaaaaaaaaaa"
+	entry := RateCardEntry{PromptCreditsPerMtok: 500, CompletionCreditsPerMtok: 1000}
+	entry.SetPromptCacheHitCreditsPerMtok(100)
+	cfg.Rewards.RateCard["Qwen3-8B"] = entry
+	cfg.Billing.RoutedRateCard = RoutedRateCard{"qwen3-8b": entry}
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "collides with rewards.rate_card.Qwen3-8B") {
+		t.Fatalf("case-mismatched overlap not refused: %v", err)
 	}
 }

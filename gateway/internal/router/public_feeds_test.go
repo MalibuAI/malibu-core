@@ -1,7 +1,9 @@
 package router
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -977,6 +979,87 @@ func TestPublicRateCardMergedViewExpiresAt60sAndFallsBackToFreshSignedPair(t *te
 	defer mu.Unlock()
 	if mergedHits != 2 {
 		t.Fatalf("merged fetches after expiry=%d want 2", mergedHits)
+	}
+	mu.Unlock()
+	// A failed fetch is remembered for 5 s: no second upstream call.
+	assertStatus(t, h, http.MethodGet, "/v1/rate-card?model=signed-model", "", "", "192.0.2.14", http.StatusOK)
+	mu.Lock()
+	if mergedHits != 2 {
+		t.Fatalf("merged fetches inside the failure window=%d want 2", mergedHits)
+	}
+	mu.Unlock()
+	advance(6 * time.Second)
+	assertStatus(t, h, http.MethodGet, "/v1/rate-card?model=signed-model", "", "", "192.0.2.15", http.StatusOK)
+	mu.Lock()
+	if mergedHits != 3 {
+		t.Fatalf("merged fetches after the failure window=%d want 3", mergedHits)
+	}
+}
+
+// TestPublicRateCardMergedFetchIsSharedAcrossWaiters: concurrent misses while
+// the coordinator is slow share one upstream fetch, and a waiter whose request
+// ends stops waiting without cancelling the fetch for the others.
+func TestPublicRateCardMergedFetchIsSharedAcrossWaiters(t *testing.T) {
+	const row = `{"prompt_rate_per_mtok":10,"prompt_cache_hit_rate_per_mtok":1,"completion_rate_per_mtok":20,"provider_share_bps":9000,"global_multiplier_ppm":1000000}`
+	const body = `{"version":"v-merged","policy_version":"autotune-policy-v1","rows":{"default":` + row + `,"m":` + row + `}}`
+	release := make(chan struct{})
+	var hits atomic.Int32
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/v1/rate-card" && r.URL.RawQuery == "include_routed=1" {
+			hits.Add(1)
+			<-release
+			return responseWithBody(http.StatusOK, nil, body), nil
+		}
+		return responseWithBody(http.StatusNotFound, nil, ""), nil
+	})}
+	h, _, _, _ := newTestHarnessConfig(t, fakeOAuth{}, func(cfg *config.Config) {
+		cfg.Coordinator.BuyerURL = "http://buyer.test"
+		cfg.Coordinator.OperatorURL = "http://operator.test"
+	}, WithHTTPClient(client))
+
+	// One waiter gives up early.
+	ctx, cancel := context.WithCancel(context.Background())
+	gaveUp := make(chan int, 1)
+	go func() {
+		req := httptest.NewRequest(http.MethodGet, "/v1/rate-card?include_routed=1", nil).WithContext(ctx)
+		req.RemoteAddr = "192.0.2.20:1234"
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		gaveUp <- rec.Code
+	}()
+	var wg sync.WaitGroup
+	codes := make([]int, 8)
+	for i := range codes {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			req := httptest.NewRequest(http.MethodGet, "/v1/rate-card?include_routed=1", nil)
+			req.RemoteAddr = fmt.Sprintf("192.0.2.%d:1234", 30+i)
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			codes[i] = rec.Code
+		}(i)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for hits.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancel()
+	select {
+	case <-gaveUp:
+	case <-time.After(5 * time.Second):
+		t.Fatal("a waiter whose request ended kept waiting on the shared fetch")
+	}
+	time.Sleep(20 * time.Millisecond)
+	close(release)
+	wg.Wait()
+	for i, c := range codes {
+		if c != http.StatusOK {
+			t.Fatalf("waiter %d status=%d want 200", i, c)
+		}
+	}
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("upstream merged fetches=%d want 1", got)
 	}
 }
 

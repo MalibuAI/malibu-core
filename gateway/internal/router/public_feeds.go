@@ -33,7 +33,10 @@ const (
 	publicStatsCacheTTL          = 30 * time.Second
 	publicRateCardCacheTTL       = 5 * time.Minute
 	publicRateCardMergedCacheTTL = 60 * time.Second
-	publicStatsRPM               = 60
+	// publicRateCardMergedFailureTTL bounds how often a failing coordinator
+	// is asked for the merged view.
+	publicRateCardMergedFailureTTL = 5 * time.Second
+	publicStatsRPM                 = 60
 )
 
 const (
@@ -173,30 +176,79 @@ func (s *Server) fetchAndStoreRateCardPair(ctx context.Context, r *http.Request,
 // narrower than the signed card. The unfiltered /v1/rate-card keeps serving
 // the signed bytes paired with /v1/rate-card.sig.
 //
-// Concurrent misses are coalesced into one upstream fetch. When that fetch
-// fails while the signed pair is still fresh in the cache, the signed body is
-// used instead (never narrower than before this view existed); it is not
+// Concurrent misses share one upstream fetch, run detached from any single
+// request so a disconnecting client cannot cancel it for the others; each
+// waiter stops waiting when its own request ends. A failed fetch is shared
+// with its waiters and remembered for publicRateCardMergedFailureTTL, so a
+// slow or failing coordinator costs at most one fetch per window instead of
+// one per waiter. On failure the signed body is used when it is still fresh
+// in the cache (never narrower than before this view existed); it is not
 // stored under the merged key.
 func (s *Server) resolveRateCardBody(r *http.Request) (http.Header, []byte, bool, publicFeedFetch) {
 	if cached, ok := s.lookupPublicFeed(publicRateCardMergedKey); ok {
 		return cached.header, cached.body, true, publicFeedFetch{}
 	}
-	s.rateCardMergedFetchMu.Lock()
-	defer s.rateCardMergedFetchMu.Unlock()
-	if cached, ok := s.lookupPublicFeed(publicRateCardMergedKey); ok {
-		return cached.header, cached.body, true, publicFeedFetch{}
+	flight := s.mergedRateCardFlight(r)
+	select {
+	case <-flight.done:
+	case <-r.Context().Done():
+		return nil, nil, false, publicFeedFetch{transportErr: true}
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), publicUpstreamTimeout)
-	defer cancel()
-	fetched := s.fetchPublicFeed(ctx, r, s.coordinatorBuyerURL(), publicRateCardMergedKey, false)
+	fetched := flight.fetched
 	if fetched.transportErr || fetched.gatewayErr || fetched.status != http.StatusOK {
 		if signed, ok := s.lookupPublicFeed(publicRateCardPath); ok {
 			return signed.header, signed.body, true, publicFeedFetch{}
 		}
 		return fetched.header, fetched.body, false, fetched
 	}
-	s.storePublicFeed(publicRateCardMergedKey, fetched.status, fetched.header, fetched.body)
 	return fetched.header, fetched.body, true, fetched
+}
+
+// mergedRateCardFetch is one shared upstream fetch of the merged view.
+type mergedRateCardFetch struct {
+	done     chan struct{}
+	fetched  publicFeedFetch
+	finished time.Time
+}
+
+// mergedRateCardFlight returns the in-flight fetch, a recent failed one, or
+// starts a new fetch.
+func (s *Server) mergedRateCardFlight(r *http.Request) *mergedRateCardFetch {
+	s.rateCardMergedFetchMu.Lock()
+	defer s.rateCardMergedFetchMu.Unlock()
+	if f := s.rateCardMergedFetch; f != nil {
+		select {
+		case <-f.done:
+			if s.now().Sub(f.finished) < publicRateCardMergedFailureTTL {
+				return f // a recent failure (successes are served from the cache)
+			}
+		default:
+			return f // in flight
+		}
+	}
+	f := &mergedRateCardFetch{done: make(chan struct{})}
+	s.rateCardMergedFetch = f
+	// The fetch reads only a private copy of the request, never r itself.
+	req := r.Clone(context.Background())
+	baseURL := s.coordinatorBuyerURL()
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), publicUpstreamTimeout)
+		defer cancel()
+		fetched := s.fetchPublicFeed(ctx, req, baseURL, publicRateCardMergedKey, false)
+		ok := !fetched.transportErr && !fetched.gatewayErr && fetched.status == http.StatusOK
+		if ok {
+			s.storePublicFeed(publicRateCardMergedKey, fetched.status, fetched.header, fetched.body)
+		}
+		s.rateCardMergedFetchMu.Lock()
+		f.fetched = fetched
+		f.finished = s.now()
+		if ok && s.rateCardMergedFetch == f {
+			s.rateCardMergedFetch = nil
+		}
+		s.rateCardMergedFetchMu.Unlock()
+		close(f.done)
+	}()
+	return f
 }
 
 // mergedRateCardHeaders sets the client cache headers for a merged-view

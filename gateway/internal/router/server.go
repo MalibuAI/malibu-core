@@ -194,6 +194,7 @@ type Server struct {
 	// rateCardMergedFetchMu coalesces merged rate-card fetches: one
 	// upstream fetch per cache miss, later callers reuse its result.
 	rateCardMergedFetchMu sync.Mutex
+	rateCardMergedFetch   *mergedRateCardFetch
 	rateCardSignedIndexMu sync.Mutex
 	rateCardSignedIndex   *signedRateCardIndex
 	rateCardDerived       *publicRateCardDerivedCache

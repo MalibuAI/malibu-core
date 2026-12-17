@@ -69,6 +69,12 @@ func TestCountVerifiedReceiptsUsesProviderIndexOnBillingSchema(t *testing.T) {
 	if !strings.Contains(plan, "USING INDEX idx_srv_provider_recent (provider_id=?)") || strings.Contains(plan, "idx_srv_outcome") {
 		t.Fatalf("count does not search idx_srv_provider_recent:\n%s", plan)
 	}
+	// The billing schema carries idx_srv_provider_outcome, so the runner's
+	// count is answered from index entries alone.
+	covered := explainPlan(t, db, countVerifiedReceiptsCoveredSQL, "provider-a")
+	if !strings.Contains(covered, "USING COVERING INDEX idx_srv_provider_outcome (provider_id=?)") {
+		t.Fatalf("count does not use the covering provider index:\n%s", covered)
+	}
 
 	runner := &Runner{payoutReader: db, cfg: Config{SQLitePayoutDBPath: filepath.Join(t.TempDir(), "unused.sqlite")}}
 	count, err := runner.countVerifiedReceipts(context.Background(), "provider-a")
@@ -147,6 +153,35 @@ CREATE INDEX idx_srv_provider_recent ON settlement_receipt_verdicts(provider_id,
 	cancel()
 	if _, err := runner.countVerifiedReceipts(ctx, "provider-a"); err == nil {
 		t.Fatal("canceled read must surface an error, not a zero count")
+	}
+
+	// With the covering provider index present the runner switches to it and
+	// returns the same count as the provider-index and unpinned reads.
+	if _, err := db.Exec(`CREATE INDEX idx_srv_provider_outcome ON settlement_receipt_verdicts(provider_id, received_at_unix_ms, settlement_outcome, receipt_result, closed)`); err != nil {
+		t.Fatal(err)
+	}
+	covered := explainPlan(t, db, countVerifiedReceiptsCoveredSQL, "provider-a")
+	if !strings.Contains(covered, "USING COVERING INDEX idx_srv_provider_outcome") {
+		t.Fatalf("count does not use the covering provider index:\n%s", covered)
+	}
+	for _, r := range []*Runner{{payoutReader: db}, {cfg: Config{SQLitePayoutDBPath: path}}} {
+		got, err := r.countVerifiedReceipts(context.Background(), "provider-a")
+		if err != nil || got != 7 || got != want {
+			t.Fatalf("covered count = %d, %v; want 7 (unpinned %d)", got, err, want)
+		}
+	}
+	for i := 0; i < 20; i++ {
+		var pinned, coveredCount int
+		provider := fmt.Sprintf("fleet-%02d", i)
+		if err := db.QueryRow(countVerifiedReceiptsSQL, provider).Scan(&pinned); err != nil {
+			t.Fatal(err)
+		}
+		if err := db.QueryRow(countVerifiedReceiptsCoveredSQL, provider).Scan(&coveredCount); err != nil {
+			t.Fatal(err)
+		}
+		if pinned != 5 || coveredCount != pinned {
+			t.Fatalf("%s: covered=%d pinned=%d, want 5", provider, coveredCount, pinned)
+		}
 	}
 }
 

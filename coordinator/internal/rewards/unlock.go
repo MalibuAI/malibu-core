@@ -179,6 +179,18 @@ func (r *Runner) providerUptimeOK(providerID string, now time.Time) bool {
 	return r.connectivity.HeartbeatOK(providerID, now)
 }
 
+// countVerifiedReceiptsCoveredSQL pins idx_srv_provider_outcome, which holds
+// every filtered column: the count reads only the matching index entries and
+// never fetches a verdict row.
+const countVerifiedReceiptsCoveredSQL = `
+        SELECT COUNT(*)
+          FROM settlement_receipt_verdicts INDEXED BY idx_srv_provider_outcome
+         WHERE provider_id = ?1
+           AND closed = 1
+           AND settlement_outcome = 'verified'
+           AND receipt_result = 'valid'
+    `
+
 // countVerifiedReceiptsSQL pins idx_srv_provider_recent (leading column
 // provider_id). Without sqlite_stat1 the planner otherwise picks
 // idx_srv_outcome and walks every verified verdict in the fleet (#1925).
@@ -233,12 +245,18 @@ func (r *Runner) countVerifiedReceipts(ctx context.Context, providerID string) (
 		}
 		return 0, nil
 	}
-	query := countVerifiedReceiptsSQL
-	if !indexExists(ctx, source, "idx_srv_provider_recent") {
+	query := countVerifiedReceiptsCoveredSQL
+	if !indexExists(ctx, source, "idx_srv_provider_outcome") {
 		if err := ctx.Err(); err != nil {
 			return 0, err
 		}
-		query = countVerifiedReceiptsUnpinnedSQL
+		query = countVerifiedReceiptsSQL
+		if !indexExists(ctx, source, "idx_srv_provider_recent") {
+			if err := ctx.Err(); err != nil {
+				return 0, err
+			}
+			query = countVerifiedReceiptsUnpinnedSQL
+		}
 	}
 	// SPEC-022 R-15.6: verdicts moved to the settled-evidence archive still
 	// count toward the unlock threshold. Retention moves a verdict from the

@@ -613,6 +613,17 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 			}
 		}
 		w.Header().Set("X-Request-ID", requestID)
+		if malibuAliasRoute(r.URL.Path) {
+			if conflict := normalizeMalibuAliasRequestHeaders(r.Header); conflict != "" {
+				msg := conflict + " must be sent at most once and must match its X-MacProvider-* equivalent"
+				if (r.URL.Path == "/v1/messages" || r.URL.Path == "/v1/messages/count_tokens") && s.cfg.Features.AnthropicMessagesEnabled {
+					writeAnthropicMessagesError(w, http.StatusBadRequest, "invalid_request_error", "conflicting_header_alias", msg)
+					return
+				}
+				writeError(w, http.StatusBadRequest, "invalid_request_error", "conflicting_header_alias", msg)
+				return
+			}
+		}
 		if s.publicPaused(r.URL.Path) {
 			if (r.URL.Path == "/v1/messages" || r.URL.Path == "/v1/messages/count_tokens") && s.cfg.Features.AnthropicMessagesEnabled {
 				writeAnthropicMessagesError(w, http.StatusServiceUnavailable, "server_error", "public_api_paused", "Malibu beta is paused while capacity catches up. Please retry later.")
@@ -806,6 +817,9 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 		poolSelectHeader,
 		"X-MacProvider-Session-Signature",
 		"X-MacProvider-Session-Timestamp",
+		"X-Malibu-Pool-Select",
+		"X-Malibu-Session-Signature",
+		"X-Malibu-Session-Timestamp",
 		"Cookie",
 	)
 	if r.Method != http.MethodGet {
@@ -1427,7 +1441,10 @@ func sanitizeModelEntryValue(key string, value any) (any, bool) {
 	case "object":
 		return value, valueIsStringEnum(value, "model")
 	case "owned_by":
-		return value, valueIsStringEnum(value, "macprovider")
+		if valueIsStringEnum(value, "malibu", "macprovider") {
+			return "malibu", true
+		}
+		return value, false
 	case "objective":
 		return value, valueIsStringEnum(value, "fast", "balanced", "accurate")
 	case "created", "provider_count", "context_length", "max_context_tokens", "max_output_tokens", "total_slots":
@@ -3062,6 +3079,7 @@ var gatewayPermanentCodes = map[string]bool{
 	"invalid_privacy_mode": true, "privacy_mode_unsatisfied": true,
 	"invalid_sort_header":             true,
 	"invalid_trust_header":            true,
+	"conflicting_header_alias":        true, // SPEC-006-R038
 	"zdr_stateful_unsupported":        true,
 	"enclave_cache_route_unsupported": true,
 	// The stream reached its stream_ceiling while the provider was still
@@ -3299,7 +3317,7 @@ func copyCleanHeadersFiltered(dst, src http.Header, allowReceipt bool, allowPool
 			}
 			continue
 		}
-		if isMacProviderHeader(key) || isProviderIdentityHeader(key) {
+		if isMacProviderHeader(key) || isProviderIdentityHeader(key) || isInternalMacProviderHeader(key) || isMalibuResponseMirrorHeader(key) {
 			continue
 		}
 		// Issue #190: the gateway is authoritative for rate-limit
@@ -3452,6 +3470,7 @@ func (w *scrubProviderIdentityWriter) scrub() {
 	}
 	w.wroteHeader = true
 	w.deleteIdentity()
+	mirrorMalibuResponseHeaders(w.Header())
 }
 
 func (w *scrubProviderIdentityWriter) deleteIdentity() {
@@ -3493,14 +3512,112 @@ func isMacProviderHeader(key string) bool {
 func isInternalMacProviderHeader(key string) bool {
 	lower := strings.ToLower(key)
 	// The posture timestamp and internal identity headers are coordinator-to-gateway
-	// or gateway-to-coordinator only. A buyer-supplied copy is stripped at ingress
-	// and is never a source of usage or account metadata.
+	// or gateway-to-coordinator only. A buyer-supplied copy (in either the legacy
+	// X-MacProvider-Internal-* or X-Malibu-Internal-* namespace) is stripped at
+	// ingress and is never a source of usage or account metadata.
 	return lower == "x-macprovider-internal-conv" ||
 		strings.HasPrefix(lower, "x-macprovider-internal-") ||
+		strings.HasPrefix(lower, "x-malibu-internal-") ||
 		strings.HasPrefix(lower, "x-macprovider-prepaid-") ||
+		strings.HasPrefix(lower, "x-malibu-prepaid-") ||
+		lower == "x-malibu-traffic-class" ||
 		lower == "x-macprovider-privacy-posture-verified-at" ||
 		lower == "x-macprovider-affiliate-account-id" ||
 		lower == "x-macprovider-github-user-id"
+}
+
+// malibuAliasRoute reports a buyer route that reads the aliased headers: the
+// /v1/ API and the wallet-session management routes. Other routes (OAuth,
+// health, webhooks, admin) never fold or reject an alias.
+func malibuAliasRoute(path string) bool {
+	return strings.HasPrefix(path, "/v1/") || path == "/auth/wallet-sessions" || strings.HasPrefix(path, "/auth/wallet-sessions/")
+}
+
+// malibuRequestHeaderAliases maps each buyer-facing X-Malibu-* request header
+// onto the legacy X-MacProvider-* header every downstream check reads
+// (SPEC-006, malibu-core#40).
+var malibuRequestHeaderAliases = [][2]string{
+	{"X-Malibu-Pool-Select", poolSelectHeader},
+	{"X-Malibu-Privacy-Mode", privacyModeHeader},
+	{"X-Malibu-Engine-Select", engineSelectHeader},
+	{"X-Malibu-Retry", "X-MacProvider-Retry"},
+	{"X-Malibu-Conversation", "X-MacProvider-Conversation"},
+	{"X-Malibu-Session-Signature", "X-MacProvider-Session-Signature"},
+	{"X-Malibu-Session-Timestamp", "X-MacProvider-Session-Timestamp"},
+}
+
+// normalizeMalibuAliasRequestHeaders folds buyer-facing X-Malibu-* request
+// headers into their legacy X-MacProvider-* equivalents so one code path
+// validates both spellings. It fails closed: an alias sent more than once, or
+// sent next to its legacy header with anything but the same single value,
+// returns the alias name and leaves the request for the caller to reject.
+// On success the X-Malibu-* copy is removed, so downstream code sees exactly
+// one spelling.
+func normalizeMalibuAliasRequestHeaders(h http.Header) (conflict string) {
+	if h == nil {
+		return ""
+	}
+	for _, pair := range malibuRequestHeaderAliases {
+		malibuKey, legacyKey := pair[0], pair[1]
+		malibuVals := h.Values(malibuKey)
+		if len(malibuVals) == 0 {
+			continue
+		}
+		if len(malibuVals) != 1 {
+			return malibuKey
+		}
+		legacyVals := h.Values(legacyKey)
+		switch {
+		case len(legacyVals) == 0:
+			// Copied byte-for-byte: every reader trims, so the alias
+			// behaves exactly like the legacy header, including a
+			// whitespace-only value.
+			h.Set(legacyKey, malibuVals[0])
+		case len(legacyVals) == 1 && strings.TrimSpace(legacyVals[0]) == strings.TrimSpace(malibuVals[0]):
+			// Same value under both spellings: keep the legacy copy.
+		default:
+			return malibuKey
+		}
+		h.Del(malibuKey)
+	}
+	return ""
+}
+
+var malibuResponseHeaderMirrors = [][2]string{
+	{privacyModeHeader, "X-Malibu-Privacy-Mode"},
+	{privacyModeDisclosureHeader, "X-Malibu-Privacy-Mode-Disclosure"},
+	{routeTraceResponseHeader, "X-Malibu-Route-Trace"},
+	{engineResponseHeader, "X-Malibu-Engine"},
+}
+
+// isMalibuResponseMirrorHeader reports an X-Malibu-* response mirror name.
+// Only mirrorMalibuResponseHeaders sets these; an upstream copy is dropped.
+func isMalibuResponseMirrorHeader(key string) bool {
+	for _, pair := range malibuResponseHeaderMirrors {
+		if strings.EqualFold(key, pair[1]) {
+			return true
+		}
+	}
+	return false
+}
+
+// mirrorMalibuResponseHeaders emits X-Malibu-* response headers next to the
+// legacy X-MacProvider-* buyer response headers (SPEC-006, malibu-core#40).
+// The legacy header, already validated by the gateway, is authoritative: the
+// mirror is overwritten from it, and removed when it is absent, so no
+// upstream-supplied X-Malibu-* copy reaches the buyer.
+func mirrorMalibuResponseHeaders(h http.Header) {
+	if h == nil {
+		return
+	}
+	for _, pair := range malibuResponseHeaderMirrors {
+		legacyKey, malibuKey := pair[0], pair[1]
+		if v := h.Get(legacyKey); v != "" {
+			h.Set(malibuKey, v)
+		} else {
+			h.Del(malibuKey)
+		}
+	}
 }
 
 func setRateLimitHeaders(w http.ResponseWriter, limit, remaining, reset int64) {

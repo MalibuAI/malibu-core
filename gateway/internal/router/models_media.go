@@ -145,7 +145,7 @@ func mediaOwnedBy(v string) string {
 	if v = strings.TrimSpace(v); v != "" {
 		return v
 	}
-	return "macprovider"
+	return "malibu"
 }
 
 func imageModelEntry(m config.RouterBackendImageModelConfig, created int64, aliases []string) map[string]any {

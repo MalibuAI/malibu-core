@@ -23,6 +23,8 @@ func TestParseShutdownDrain(t *testing.T) {
 		{name: "over max", flag: "361", wantErr: true},
 		{name: "duration syntax refused", env: "45s", wantErr: true},
 		{name: "garbage", env: "abc", wantErr: true},
+		{name: "duration overflow wraps small", env: "18446744074", wantErr: true},
+		{name: "duration overflow wraps negative", flag: "9223372037", wantErr: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

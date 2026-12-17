@@ -1325,7 +1325,7 @@ func main() {
 		ctx, cancel := context.WithTimeout(context.Background(), shutdownDrain)
 		defer cancel()
 		if err := srv.Shutdown(ctx); err != nil {
-			logger.Warn("tee-router drain bound reached; closing remaining connections", "drain", shutdownDrain.String(), "err", err)
+			logger.Warn("tee-router drain bound reached; exiting with connections still open", "drain", shutdownDrain.String(), "err", err)
 		}
 	case serveErr := <-errCh:
 		logger.Error("tee-router stopped", "err", serveErr)

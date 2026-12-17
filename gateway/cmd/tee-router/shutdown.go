@@ -29,7 +29,9 @@ func parseShutdownDrain(flagValue, envValue string) (time.Duration, error) {
 		return defaultShutdownDrain, nil
 	}
 	secs, err := strconv.Atoi(raw)
-	if err != nil || secs < 1 || time.Duration(secs)*time.Second > maxShutdownDrain {
+	// Compare whole seconds before converting so a huge value cannot overflow
+	// time.Duration into a small or negative bound that passes the check.
+	if err != nil || secs < 1 || secs > int(maxShutdownDrain/time.Second) {
 		return 0, fmt.Errorf("shutdown drain %q: must be 1-%d seconds", raw, int(maxShutdownDrain/time.Second))
 	}
 	return time.Duration(secs) * time.Second, nil

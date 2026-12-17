@@ -1251,10 +1251,17 @@ func main() {
 	flag.DurationVar(&cfg.HeaderTimeout, "header-timeout", defaultUpstreamHeaderWait, "Upstream response header timeout")
 	flag.StringVar(&cfg.RouteSnapshotPath, "route-snapshot", strings.TrimSpace(os.Getenv("TEE_ROUTER_ROUTE_SNAPSHOT")), "Optional path to signed versioned route snapshot JSON for zero-downtime hot-reload")
 	flag.StringVar(&cfg.RouteSnapshotSigPath, "route-snapshot-sig", strings.TrimSpace(os.Getenv("TEE_ROUTER_ROUTE_SNAPSHOT_SIG")), "Optional path to route snapshot Ed25519 signature sidecar (defaults to <route-snapshot>.sig)")
+	drainFlag := flag.String("shutdown-drain-seconds", "", "SIGTERM HTTP drain bound, 1-360 seconds (env "+envShutdownDrain+"; default 15)")
 	flag.StringVar(&cfg.RouteSnapshotPublicKeysJSON, "route-snapshot-public-keys", strings.TrimSpace(os.Getenv("TEE_ROUTER_ROUTE_SNAPSHOT_PUBLIC_KEYS")), "JSON object mapping key_id -> base64 Ed25519 public key for route snapshot verification")
 	flag.Parse()
 
 	logger := slog.New(slog.NewJSONHandler(os.Stderr, nil))
+
+	shutdownDrain, err := parseShutdownDrain(*drainFlag, os.Getenv(envShutdownDrain))
+	if err != nil {
+		logger.Error("invalid shutdown drain", "err", err)
+		os.Exit(1)
+	}
 
 	cfg.KeyFile = strings.TrimSpace(cfg.KeyFile)
 	boundaryLower := strings.ToLower(strings.TrimSpace(cfg.Boundary))
@@ -1262,10 +1269,7 @@ func main() {
 		logger.Error("enclave/tee boundary requires RAM-only HPKE keys; --key-file must be empty")
 		os.Exit(1)
 	}
-	var (
-		id  *ehbp.Identity
-		err error
-	)
+	var id *ehbp.Identity
 	if cfg.KeyFile != "" {
 		id, err = loadPersistedIdentity(cfg.KeyFile)
 	} else {
@@ -1289,7 +1293,7 @@ func main() {
 	}
 
 	fp, _ := id.KeyFingerprint()
-	logger.Info("tee-router listening", "addr", cfg.ListenAddr, "key_id", fp, "require_ehbp", cfg.RequireEHBP)
+	logger.Info("tee-router listening", "addr", cfg.ListenAddr, "key_id", fp, "require_ehbp", cfg.RequireEHBP, "shutdown_drain", shutdownDrain.String())
 
 	errCh := make(chan error, 1)
 	go func() {
@@ -1318,9 +1322,11 @@ func main() {
 	select {
 	case sig := <-sigCh:
 		logger.Info("tee-router shutting down", "signal", sig.String())
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), shutdownDrain)
 		defer cancel()
-		_ = srv.Shutdown(ctx)
+		if err := srv.Shutdown(ctx); err != nil {
+			logger.Warn("tee-router drain bound reached; exiting with connections still open", "drain", shutdownDrain.String(), "err", err)
+		}
 	case serveErr := <-errCh:
 		logger.Error("tee-router stopped", "err", serveErr)
 		os.Exit(1)

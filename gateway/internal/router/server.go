@@ -559,6 +559,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/admin/buyer-hold", s.handleBuyerHold)
 	mux.HandleFunc("/admin/capacity-signal", s.handleCapacitySignal)
 	mux.HandleFunc("/admin/signup-metrics", s.handleSignupMetrics)
+	mux.HandleFunc("/admin/signups/summary", s.handleSignupsSummary)
 	mux.HandleFunc("/admin/notifications/stats", s.handleNotificationStats)
 	mux.HandleFunc("/admin/capacity-tier/evaluate", s.handleCapacityEvaluate)
 	mux.HandleFunc("/admin/settlement/reconcile", s.handleSettlementReconcile)
@@ -596,6 +597,9 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write([]byte(s.videoMetricsPrometheus(r.Context())))
 	if s.privacyMetricsAllowed(r) { // marketplace size is internal
 		_, _ = w.Write([]byte(s.sellerMetricsPrometheus()))
+	}
+	if s.routerBackend != nil && s.privacyMetricsAllowed(r) { // routed load is internal
+		_, _ = w.Write([]byte(s.routerBackend.slots.prometheus()))
 	}
 	_, _ = w.Write([]byte(s.runtimePolicyPrometheus()))
 }
@@ -3031,6 +3035,9 @@ var gatewayPermanentCodes = map[string]bool{
 	// GET /admin/signup-metrics: operator read, nothing to auto-retry.
 	"signup_metrics_failed":      true,
 	"signup_metrics_unavailable": true,
+	"signup_summary_failed":      true,
+	"signup_summary_unavailable": true,
+	"invalid_days":               true,
 	// GET /admin/notifications/stats: operator read, nothing to auto-retry.
 	"notification_stats_failed":      true,
 	"notification_stats_unavailable": true,

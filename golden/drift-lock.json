@@ -47,7 +47,7 @@
     },
     "inference-loop": {
       "spec_file": "golden/specs/inference-loop.spec.json",
-      "spec_sha256": "1b6cb3e1b37d5f073fcd5bbdddf32f2ad0dbef55c3f59a56279a4a0573ba043f",
+      "spec_sha256": "9efa775ca4ebd8ac434f78956cea12bcdb9ed593807dffda1ffdf18316a62919",
       "broken_config": "golden/specs/inference-loop.broken.json",
       "broken_sha256": "8da9771398d2f8423cf12de46a38f1555dc3f7e76ad99d3410c08a2156d0bf75",
       "modeled_files": [
@@ -61,6 +61,7 @@
         "gateway/internal/router/ehbp.go",
         "gateway/internal/router/ehbp_anthropic_errors.go",
         "gateway/internal/router/model_slots.go",
+        "gateway/internal/router/routed_slot_queue.go",
         "gateway/internal/router/relay_blind_success.go",
         "gateway/internal/router/router_backend.go",
         "gateway/internal/router/router_backend_adaptive.go",
@@ -76,6 +77,7 @@
         "gateway/internal/router/request_field_validation.go",
         "gateway/internal/router/stream_ordering.go",
         "gateway/internal/router/stream_fsm.go",
+        "gateway/internal/router/stream_line_reader.go",
         "gateway/cmd/tee-router/main.go",
         "gateway/cmd/tee-router/enclave_cache.go",
         "gateway/cmd/tee-router/keyfile_disk.go",
@@ -215,7 +217,7 @@
     },
     "zdr-confinement": {
       "spec_file": "golden/specs/zdr-confinement.spec.json",
-      "spec_sha256": "02f1f5b58c4506fc01b9d88eeb21a9e5622f64fdf3b830c084f5acf2ca5b65e5",
+      "spec_sha256": "dd2ddf654b086ff6e3fe1b456949ab684c511d1f91e3e4912f19a6c97c8f5849",
       "broken_config": "golden/specs/zdr-confinement.broken.json",
       "broken_sha256": "d08ebea4787ef04cbca8ed9c0ef500554164781ded750064b913888f4dfcde95",
       "modeled_files": [
@@ -255,7 +257,7 @@
     },
     "unlimited-plan": {
       "spec_file": "golden/specs/unlimited-plan.spec.json",
-      "spec_sha256": "c91b7605d8990dfafafcf603c0e3f7fb35468695c5f33a94c301e683bf365265",
+      "spec_sha256": "bd203ceb1395ec866ab6ba13719bc16bbc483a8b5f098086ea33b80499db68b1",
       "broken_config": "golden/specs/unlimited-plan.broken.json",
       "broken_sha256": "b42a6c7887774df61a71f750d8264a414e17521a2342649e735744f926bc7eee",
       "modeled_files": [

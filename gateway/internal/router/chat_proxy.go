@@ -1921,7 +1921,7 @@ func (s *Server) forwardStreamingChatWithPolicy(w http.ResponseWriter, r *http.R
 	// on its own clock, disarmed below the moment one arrives.
 	// SPEC-006-R026: the prefill budget grows with the prompt.
 	deadlines.armPhase(deadlinePhaseFirstToken, p.FirstTokenTimeoutForPrompt(promptEstimate))
-	reader := bufio.NewReaderSize(resp.Body, maxStreamingLineBytes)
+	reader := newStreamLineReader(resp.Body, maxStreamingLineBytes)
 	var cancelOnce sync.Once
 	cancelCoordinator := func() {
 		cancelOnce.Do(cancelUpstream)
@@ -2813,7 +2813,7 @@ type streamingReadResult struct {
 
 // The facade terminal event is not HTTP EOF. Read only a bounded tail so the
 // transport can publish finality, without forwarding or accounting later data.
-func drainFacadeSettlementTrailers(ctx context.Context, reader *bufio.Reader, resp *http.Response, cancel func()) {
+func drainFacadeSettlementTrailers(ctx context.Context, reader *streamLineReader, resp *http.Response, cancel func()) {
 	if !hasSettlementFinalityTrailerDeclaration(resp) || hasAnySettlementFinalityHeader(resp.Trailer) {
 		return
 	}
@@ -2941,9 +2941,9 @@ func expectedDecodeTokensPerSecond(model string) (float64, bool) {
 // generated text, so heartbeat/keepalive/usage-only frames consume the budget
 // instead of renewing it. A zero deadline means "no idle timeout" and matches
 // the pre-#760 `idleTimeout <= 0` sentinel.
-func readStreamingLineWithIdleTimeout(ctx context.Context, reader *bufio.Reader, deadline time.Time, cancelUpstream func(), body io.Closer) ([]byte, error) {
+func readStreamingLineWithIdleTimeout(ctx context.Context, reader *streamLineReader, deadline time.Time, cancelUpstream func(), body io.Closer) ([]byte, error) {
 	if deadline.IsZero() {
-		return reader.ReadSlice('\n')
+		return reader.ReadLine()
 	}
 	remaining := time.Until(deadline)
 	if remaining <= 0 {
@@ -2955,14 +2955,12 @@ func readStreamingLineWithIdleTimeout(ctx context.Context, reader *bufio.Reader,
 	// no deadline race. Every SSE event ends in a blank separator line
 	// that arrives with its data line, so this skips the goroutine,
 	// channel and timer for at least half of all reads.
-	if buffered := reader.Buffered(); buffered > 0 {
-		if peek, _ := reader.Peek(buffered); bytes.IndexByte(peek, '\n') >= 0 {
-			return reader.ReadSlice('\n')
-		}
+	if reader.hasBufferedLine() {
+		return reader.ReadLine()
 	}
 	ch := make(chan streamingReadResult, 1)
 	go func() {
-		line, err := reader.ReadSlice('\n')
+		line, err := reader.ReadLine()
 		ch <- streamingReadResult{line: line, err: err}
 	}()
 	timer := time.NewTimer(remaining)

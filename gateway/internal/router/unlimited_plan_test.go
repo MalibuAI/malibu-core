@@ -379,7 +379,7 @@ func TestUnlimitedWaiterCapFailsFast(t *testing.T) {
 
 func TestUnlimitedWaiterReleasesRoutedLeaseBeforeWaiting(t *testing.T) {
 	e := newUnlimitedHarness(t, 1)
-	e.srv.routerBackend.globalSem = make(chan struct{}, 3)
+	e.srv.routerBackend.slots = newRoutedSlotPool(3, 0, 0)
 	e.srv.modelSlotWait = 150 * time.Millisecond
 
 	slotRes := make(chan int, 2)

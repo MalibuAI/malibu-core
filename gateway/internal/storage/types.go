@@ -184,6 +184,16 @@ type SignupMetrics struct {
 	ActiveBySurface      map[string]int
 }
 
+// SignupSummary is the aggregate-only signup history behind GET
+// /admin/signups/summary: account creations per signup_events provider,
+// all-time and per UTC day since the requested start. No account ids,
+// identities or IPs.
+type SignupSummary struct {
+	AllTimeByProvider map[string]int
+	// DailyByProvider maps a UTC date (YYYY-MM-DD) to provider counts.
+	DailyByProvider map[string]map[string]int
+}
+
 type PublicIssuanceReservation struct {
 	Surface     string
 	ClientIP    string

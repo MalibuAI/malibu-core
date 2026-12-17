@@ -36,6 +36,7 @@ func main() {
 	showVersion := flag.Bool("version", false, "print build version and exit")
 	listenFlag := flag.String("listen", "", "override the listen address host:port (env "+envListen+"); blue/green colors bind loopback ports")
 	instanceFlag := flag.String("instance", "", "blue/green instance: blue or green; empty is the legacy single process (env "+envInstance+")")
+	writeStallFlag := flag.String("write-stall-seconds", "", "per-write bound for a client that stops reading, 0-3600, 0 disables (env "+envWriteStall+"; default 120)")
 	drainFlag := flag.String("shutdown-drain-seconds", "", "SIGTERM HTTP drain bound, 1-360 (env "+envShutdownDrain+"; default 40)")
 	// One-shot database-transfer modes (deploy/tee/DB-IMPORT.md). Each
 	// exits before the instance lock, storage or journal are opened.
@@ -91,6 +92,11 @@ func main() {
 		os.Exit(1)
 	}
 	opts, err := resolveRuntimeOptions(*listenFlag, *instanceFlag, *drainFlag, os.Getenv)
+	if err != nil {
+		slog.Error("invalid runtime options", "error", err)
+		os.Exit(1)
+	}
+	writeStall, err := resolveWriteStall(*writeStallFlag, os.Getenv)
 	if err != nil {
 		slog.Error("invalid runtime options", "error", err)
 		os.Exit(1)
@@ -168,7 +174,8 @@ func main() {
 		"instance", instance.Label(opts.Instance),
 		"db_path", cfg.Storage.DBPath,
 		"settlement_journal_dir", journalDir,
-		"shutdown_drain", opts.ShutdownDrain.String())
+		"shutdown_drain", opts.ShutdownDrain.String(),
+		"write_stall", writeStall.String())
 	slog.Info("gateway oauth", "github_oauth", cfg.Auth.GitHubOAuthEnabled, "google_oauth", cfg.Auth.GoogleOAuthEnabled)
 	if *checkOnly {
 		return
@@ -307,7 +314,7 @@ func main() {
 	if cfg.RuntimePolicy.Enabled {
 		go gatewayRouter.RunRuntimePolicyPoller(ctx)
 	}
-	httpServer := newHTTPServer(opts.listenAddress(cfg), gatewayRouter.Handler())
+	httpServer := newHTTPServer(opts.listenAddress(cfg), withWriteStallDeadline(gatewayRouter.Handler(), writeStall))
 	go func() {
 		slog.Info("gateway listening", "address", opts.listenAddress(cfg), "instance", instance.Label(opts.Instance))
 		if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
@@ -325,6 +332,7 @@ func main() {
 	// Image jobs run detached from their connections; end them inside the
 	// drain so no hold is left open by the restart (SPEC-006-R032 item 5).
 	gatewayRouter.BeginImageDrain(opts.ShutdownDrain)
+	gatewayRouter.BeginRoutedSlotDrain()
 	// Background loops have already stopped (they all watch ctx); only the
 	// HTTP drain remains, so live streams finish and settle.
 	drainHTTPServer(httpServer, opts.ShutdownDrain)

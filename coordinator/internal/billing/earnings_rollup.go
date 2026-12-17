@@ -51,6 +51,7 @@ import (
 	"database/sql"
 	"database/sql/driver"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -465,28 +466,87 @@ type sqlQueryer interface {
 	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
 }
 
+// earningsGap is an hour range [lo, hi) read live; "" means unbounded on
+// that side.
+type earningsGap struct{ lo, hi string }
+
+// earningsGapsJSON encodes gaps for the json_each bounds of the live-read
+// statements: [loTs, hiTs, loHour, hiHour] per gap. An unbounded upper side
+// is JSON null, which the statements turn into the empty BLOB literal (every
+// TEXT value sorts before any BLOB); an unbounded lower side is the empty
+// string, the least TEXT value.
+// ts_utc and hour_utc are TEXT NOT NULL, so these bounds select exactly what
+// omitting the predicate did, and they keep both sides of the index seek.
+func earningsGapsJSON(gaps []earningsGap) (string, error) {
+	out := make([][4]any, 0, len(gaps))
+	for _, g := range gaps {
+		row := [4]any{"", nil, "", nil}
+		if g.lo != "" {
+			row[0], row[2] = earningsHourBoundary(g.lo), g.lo
+		}
+		if g.hi != "" {
+			row[1], row[3] = earningsHourBoundary(g.hi), g.hi
+		}
+		out = append(out, row)
+	}
+	b, err := json.Marshal(out)
+	return string(b), err
+}
+
+// earningsLiveReadSQL are the live-read statements. Their text is fixed, so
+// they prepare once per read connection (read_stmt_cache.go); the gaps are a
+// bound JSON array. Gaps are disjoint, so every row matches at most one.
+var (
+	earningsLivePayableSQL = `
+SELECT ` + earningsHourKeySQL("c.ts_utc") + `, c.model, COUNT(*), COALESCE(SUM(c.provider_credits), 0)
+  FROM json_each(?) g
+ CROSS JOIN spec022_payable_request_credits c
+ WHERE c.provider_id = ?
+   AND c.ts_utc >= json_extract(g.value, '$[0]')
+   AND c.ts_utc < COALESCE(json_extract(g.value, '$[1]'), x'')
+ GROUP BY 1, 2`
+	earningsLiveFaultSQL = `
+SELECT ` + earningsHourKeySQL("c.ts_utc") + `, c.model, COUNT(*)
+  FROM json_each(?) g
+ CROSS JOIN ledger_request_credits c
+ WHERE c.provider_id = ?
+   AND c.ts_utc >= json_extract(g.value, '$[0]')
+   AND c.ts_utc < COALESCE(json_extract(g.value, '$[1]'), x'')
+   AND c.fault_flag != 'none'
+ GROUP BY 1, 2`
+	// SPEC-022 R-15.11: rolled-up credits were payable and keep their hour
+	// and model in ledger_settled_rollups.
+	earningsLiveRollupSQL = `
+SELECT r.hour_utc, r.model, SUM(r.credit_count), SUM(r.provider_credits),
+       SUM(CASE WHEN r.fault_flag != 'none' THEN r.credit_count ELSE 0 END)
+  FROM json_each(?) g
+ CROSS JOIN ledger_settled_rollups r
+ WHERE r.provider_id = ?
+   AND r.hour_utc >= json_extract(g.value, '$[2]')
+   AND r.hour_utc < COALESCE(json_extract(g.value, '$[3]'), x'')
+ GROUP BY 1, 2`
+)
+
 // computeEarningsBuckets reads the provider's payable credits and fault counts
 // live, grouped by hour and model, for loHour <= ts_utc < hiHour ("" means
 // unbounded). Payable figures come from spec022_payable_request_credits
 // itself, so a live read is the view by definition.
 func computeEarningsBuckets(ctx context.Context, q sqlQueryer, providerID, loHour, hiHour string) (earningsBuckets, error) {
-	where := "provider_id = ?"
-	args := []any{providerID}
-	if loHour != "" {
-		where += " AND " + sqliteTimeSince("ts_utc")
-		args = append(args, earningsHourBoundary(loHour))
-	}
-	if hiHour != "" {
-		where += " AND " + sqliteTimeBefore("ts_utc")
-		args = append(args, earningsHourBoundary(hiHour))
-	}
+	return computeEarningsBucketsInGaps(ctx, q, providerID, []earningsGap{{lo: loHour, hi: hiHour}})
+}
+
+// computeEarningsBucketsInGaps is computeEarningsBuckets over several
+// disjoint gaps at once: three statements whatever the number of gaps.
+func computeEarningsBucketsInGaps(ctx context.Context, q sqlQueryer, providerID string, gaps []earningsGap) (earningsBuckets, error) {
 	out := earningsBuckets{}
-	hk := earningsHourKeySQL("ts_utc")
-	rows, err := q.QueryContext(ctx, `
-SELECT `+hk+`, model, COUNT(*), COALESCE(SUM(provider_credits), 0)
-  FROM spec022_payable_request_credits
- WHERE `+where+`
- GROUP BY 1, 2`, args...)
+	if len(gaps) == 0 {
+		return out, nil
+	}
+	bounds, err := earningsGapsJSON(gaps)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := q.QueryContext(ctx, earningsLivePayableSQL, bounds, providerID)
 	if err != nil {
 		return nil, err
 	}
@@ -506,11 +566,7 @@ SELECT `+hk+`, model, COUNT(*), COALESCE(SUM(provider_credits), 0)
 	if err := rows.Close(); err != nil {
 		return nil, err
 	}
-	rows, err = q.QueryContext(ctx, `
-SELECT `+hk+`, model, COUNT(*)
-  FROM ledger_request_credits
- WHERE `+where+` AND fault_flag != 'none'
- GROUP BY 1, 2`, args...)
+	rows, err = q.QueryContext(ctx, earningsLiveFaultSQL, bounds, providerID)
 	if err != nil {
 		return nil, err
 	}
@@ -529,15 +585,7 @@ SELECT `+hk+`, model, COUNT(*)
 	if err := rows.Close(); err != nil {
 		return nil, err
 	}
-	// SPEC-022 R-15.11: rolled-up credits were payable and keep their hour
-	// and model in ledger_settled_rollups.
-	rwhere, rargs := ledgerRollupWhere(providerID, loHour, hiHour)
-	rows, err = q.QueryContext(ctx, `
-SELECT hour_utc, model, SUM(credit_count), SUM(provider_credits),
-       SUM(CASE WHEN fault_flag != 'none' THEN credit_count ELSE 0 END)
-  FROM ledger_settled_rollups
- WHERE `+rwhere+`
- GROUP BY 1, 2`, rargs...)
+	rows, err = q.QueryContext(ctx, earningsLiveRollupSQL, bounds, providerID)
 	if err != nil {
 		return nil, err
 	}
@@ -1024,7 +1072,7 @@ UPDATE provider_earnings_rollup_state
 // commits it only if neither its generation nor the epoch moved since the
 // read snapshot.
 func (s *Store) recomputeProviderEarningsBucket(ctx context.Context, providerID, hour string) error {
-	tx, err := s.reader().BeginTx(ctx, nil)
+	tx, err := s.beginCachedRead(ctx)
 	if err != nil {
 		return err
 	}
@@ -1141,7 +1189,7 @@ func (s *Store) providerEarningsFromRollup(ctx context.Context, providerID strin
 }
 
 func (s *Store) providerEarningsFromRollupOnce(ctx context.Context, providerID string, win earningsWindows) (providerEarningsFigures, bool, error) {
-	tx, err := s.reader().BeginTx(ctx, nil)
+	tx, err := s.beginCachedRead(ctx)
 	if err != nil {
 		return providerEarningsFigures{}, false, err
 	}
@@ -1149,7 +1197,7 @@ func (s *Store) providerEarningsFromRollupOnce(ctx context.Context, providerID s
 	return s.providerEarningsFromRollupTx(ctx, tx, providerID, win)
 }
 
-func (s *Store) providerEarningsFromRollupTx(ctx context.Context, tx *sql.Tx, providerID string, win earningsWindows) (providerEarningsFigures, bool, error) {
+func (s *Store) providerEarningsFromRollupTx(ctx context.Context, tx sqlQueryer, providerID string, win earningsWindows) (providerEarningsFigures, bool, error) {
 	// cutoff is the maturity instant every figure is evaluated at.
 	var cutoff string
 	var complete int
@@ -1162,11 +1210,7 @@ func (s *Store) providerEarningsFromRollupTx(ctx context.Context, tx *sql.Tx, pr
 	if complete != 1 {
 		return providerEarningsFigures{}, false, nil
 	}
-	rows, err := tx.QueryContext(ctx, `
-SELECT bucket_hour,
-       gen = computed_gen AND computed_epoch = ? AND (stale_at_utc IS NULL OR stale_at_utc > ?)
-  FROM provider_earnings_rollup_buckets
- WHERE provider_id = ?`, epoch, cutoff, providerID)
+	rows, err := tx.QueryContext(ctx, earningsCleanHoursSQL, epoch, cutoff, providerID)
 	if err != nil {
 		return providerEarningsFigures{}, false, err
 	}
@@ -1195,10 +1239,7 @@ SELECT bucket_hour,
 		return providerEarningsFigures{}, false, nil
 	}
 	buckets := earningsBuckets{}
-	rows, err = tx.QueryContext(ctx, `
-SELECT bucket_hour, model, payable_count, payable_credits, fault_count
-  FROM provider_earnings_rollup
- WHERE provider_id = ?`, providerID)
+	rows, err = tx.QueryContext(ctx, earningsCachedCellsSQL, providerID)
 	if err != nil {
 		return providerEarningsFigures{}, false, err
 	}
@@ -1223,46 +1264,43 @@ SELECT bucket_hour, model, payable_count, payable_credits, fault_count
 	}
 	// Every hour that is not clean is read live: the gaps between clean hours
 	// plus everything before the first and after the last. Hours with no
-	// bucket hold no rows, so merging them into a gap costs nothing.
+	// bucket hold no rows, so merging them into a gap costs nothing. All gaps
+	// are read by one set of statements.
 	cleanHours := make([]string, 0, len(clean))
 	for hour := range clean {
 		cleanHours = append(cleanHours, hour)
 	}
 	sort.Strings(cleanHours)
+	var gaps []earningsGap
 	lo := ""
-	readGap := func(hi string) error {
-		live, err := computeEarningsBuckets(ctx, tx, providerID, lo, hi)
-		if err != nil {
-			return err
-		}
-		for hour, models := range live {
-			if hour == "" || clean[hour] {
-				// Cannot happen when the triggers hold; never double count.
-				return errEarningsRollupMoved
-			}
-			for model, agg := range models {
-				buckets.add(hour, model, func(a *earningsBucketAgg) { *a = agg })
-			}
-		}
-		return nil
-	}
 	for _, hour := range cleanHours {
 		if lo != hour {
-			if err := readGap(hour); errors.Is(err, errEarningsRollupMoved) {
-				return providerEarningsFigures{}, false, nil
-			} else if err != nil {
-				return providerEarningsFigures{}, false, err
-			}
+			gaps = append(gaps, earningsGap{lo: lo, hi: hour})
 		}
 		var err error
 		if lo, err = nextEarningsHour(hour); err != nil {
 			return providerEarningsFigures{}, false, err
 		}
+		if lo <= hour {
+			// The next hour does not sort after this one (year 10000), so
+			// the gaps would overlap and one statement would count a row
+			// twice. Fall back to the view.
+			return providerEarningsFigures{}, false, nil
+		}
 	}
-	if err := readGap(""); errors.Is(err, errEarningsRollupMoved) {
-		return providerEarningsFigures{}, false, nil
-	} else if err != nil {
+	gaps = append(gaps, earningsGap{lo: lo})
+	live, err := computeEarningsBucketsInGaps(ctx, tx, providerID, gaps)
+	if err != nil {
 		return providerEarningsFigures{}, false, err
+	}
+	for hour, models := range live {
+		if hour == "" || clean[hour] {
+			// Cannot happen when the triggers hold; never double count.
+			return providerEarningsFigures{}, false, nil
+		}
+		for model, agg := range models {
+			buckets.add(hour, model, func(a *earningsBucketAgg) { *a = agg })
+		}
 	}
 	// The view's payable set changes over time only when a force credit
 	// matures. If none of this provider's matured after cutoff (up to now,
@@ -1278,11 +1316,25 @@ SELECT bucket_hour, model, payable_count, payable_credits, fault_count
 	return foldEarningsBuckets(buckets, win), true, nil
 }
 
+// earningsCleanHoursSQL lists the provider's buckets, each with whether its
+// cached cells are current at the cutoff.
+const earningsCleanHoursSQL = `
+SELECT bucket_hour,
+       gen = computed_gen AND computed_epoch = ? AND (stale_at_utc IS NULL OR stale_at_utc > ?)
+  FROM provider_earnings_rollup_buckets
+ WHERE provider_id = ?`
+
+// earningsCachedCellsSQL reads the provider's cached cells.
+const earningsCachedCellsSQL = `
+SELECT bucket_hour, model, payable_count, payable_credits, fault_count
+  FROM provider_earnings_rollup
+ WHERE provider_id = ?`
+
 // providerMaturedSince reports whether a force credit of the provider matured
 // after cutoff, up to now (no earlier than any statement already run in tx).
 // Force credits are operator actions, so walking them through
 // idx_lqr_kind_created stays small without a startup index build.
-func providerMaturedSince(ctx context.Context, tx *sql.Tx, providerID, cutoff string) (bool, error) {
+func providerMaturedSince(ctx context.Context, tx sqlQueryer, providerID, cutoff string) (bool, error) {
 	var raced bool
 	err := tx.QueryRowContext(ctx, `
 SELECT EXISTS (

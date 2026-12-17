@@ -24,6 +24,7 @@ type publicSpeedHarness struct {
 	catalogGate  atomic.Pointer[chan struct{}]
 	catalogPanic atomic.Bool
 	catalogEmpty atomic.Bool
+	catalogJunk  atomic.Bool
 	mu           sync.Mutex
 	now          time.Time
 }
@@ -50,6 +51,9 @@ func newPublicSpeedHarness(t *testing.T) *publicSpeedHarness {
 		}
 		if e.catalogFail.Load() {
 			return responseWithBody(http.StatusInternalServerError, nil, `{"error":"down"}`), nil
+		}
+		if e.catalogJunk.Load() {
+			return responseWithBody(http.StatusOK, http.Header{"Content-Type": []string{"application/json"}}, `<html>not json`), nil
 		}
 		covered := `["` + publicSpeedTestModel + `"]`
 		if e.catalogEmpty.Load() {
@@ -448,5 +452,26 @@ func TestPublicSpeedEmptyCoveredModelsPublishesNothing(t *testing.T) {
 	e.advance(plansCatalogCacheTTL + time.Second)
 	if rec := e.getFresh(t); rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("after an empty catalog, a failed fetch must not reuse the old model: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestPublicSpeedUnparseableCatalogIsNotCachedForPlans(t *testing.T) {
+	e := newPublicSpeedHarness(t)
+	e.record(publicSpeedTestModel, 25)
+	if rec := e.get(http.MethodGet); rec.Code != http.StatusOK {
+		t.Fatalf("warm: %d %s", rec.Code, rec.Body.String())
+	}
+	// A 200 with an unparseable body is a failed read: the last model keeps
+	// the numbers live, and the junk never reaches the GET /v1/plans cache.
+	e.catalogJunk.Store(true)
+	e.advance(plansCatalogCacheTTL + time.Second)
+	if rec := e.getFresh(t); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "median_tok_s") {
+		t.Fatalf("unparseable catalog must keep the last model: %d %s", rec.Code, rec.Body.String())
+	}
+	e.srv.plansCatalogMu.RLock()
+	cached := string(e.srv.plansCatalogPayload)
+	e.srv.plansCatalogMu.RUnlock()
+	if strings.Contains(cached, "not json") {
+		t.Fatalf("unparseable catalog was written to the shared plans cache: %q", cached)
 	}
 }

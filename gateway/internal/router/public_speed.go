@@ -59,7 +59,7 @@ type publicSpeedCache struct {
 	refreshing chan struct{}
 	// lastModel is the last covered model the catalog named. A failed
 	// catalog lookup keeps using it, so a coordinator blip never replaces
-	// live numbers with a 503. Read and written only by the single refresh.
+	// live numbers with a 503. Guarded by mu.
 	lastModel string
 }
 
@@ -195,6 +195,9 @@ func (s *Server) publicSpeedPayload(ctx context.Context) (status int, payload []
 	case <-done:
 		c.mu.Lock()
 		defer c.mu.Unlock()
+		if len(c.payload) == 0 {
+			return http.StatusServiceUnavailable, publicSpeedUnavailable(), false
+		}
 		return c.status, c.payload, true
 	case <-ctx.Done():
 		return http.StatusServiceUnavailable, publicSpeedUnavailable(), false
@@ -227,11 +230,15 @@ func (s *Server) computePublicSpeed(ctx context.Context, now time.Time) (int, []
 	switch {
 	case !fetched:
 		// The catalog could not be read: keep the last covered model.
+		s.publicSpeed.mu.Lock()
 		model = s.publicSpeed.lastModel
+		s.publicSpeed.mu.Unlock()
 	default:
 		// The catalog answered; an empty covered_models means no model is
 		// covered, so nothing is published.
+		s.publicSpeed.mu.Lock()
 		s.publicSpeed.lastModel = model
+		s.publicSpeed.mu.Unlock()
 	}
 	if model == "" {
 		return http.StatusServiceUnavailable, publicSpeedUnavailable(), publicSpeedErrorCacheTTL
@@ -278,18 +285,27 @@ func (s *Server) unlimitedSpeedModel(ctx context.Context) (model string, fetched
 		if !ok {
 			return "", false
 		}
+		// Only a catalog that parses goes into the cache GET /v1/plans
+		// serves; an unparseable 200 counts as a failed read.
+		model, ok := unlimitedCoveredModel(payload)
+		if !ok {
+			return "", false
+		}
 		// Another writer (GET /v1/plans) may have refreshed the cache during
 		// the fetch: keep its fresher entry rather than overwrite it.
 		fetchedAt := s.now()
 		s.plansCatalogMu.Lock()
 		if len(s.plansCatalogPayload) > 0 && fetchedAt.Before(s.plansCatalogExpiresAt) {
-			payload = s.plansCatalogPayload
+			cached = s.plansCatalogPayload
 		} else {
 			s.plansCatalogPayload = payload
 			s.plansCatalogExpiresAt = fetchedAt.Add(plansCatalogCacheTTL)
+			cached = nil
 		}
 		s.plansCatalogMu.Unlock()
-		cached = payload
+		if cached == nil {
+			return model, true
+		}
 	}
 	return unlimitedCoveredModel(cached)
 }

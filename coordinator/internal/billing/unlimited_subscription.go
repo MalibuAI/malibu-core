@@ -208,6 +208,13 @@ SELECT stripe_subscription_id FROM unlimited_subscriptions
 	return fmt.Errorf("unlimited plan: other subscription lookup: %w", err)
 }
 
+const unlimitedSubFeeSQL = ` AND EXISTS (
+SELECT 1 FROM unlimited_subscription_invoices i
+ WHERE i.stripe_subscription_id = ? AND i.account_id = plan_fee_charges.account_id
+ AND (plan_fee_charges.idempotency_key = 'stripe:' || i.stripe_invoice_id
+ OR plan_fee_charges.idempotency_key LIKE 'stripe:' || i.stripe_invoice_id || ':%'
+ OR plan_fee_charges.idempotency_key LIKE 'stripe-seats:' || i.stripe_subscription_id || ':%'))`
+
 func stripeSubscriptionFeeRevokedTx(ctx context.Context, conn *sql.Conn, subscriptionID string) (bool, error) {
 	var n int
 	err := conn.QueryRowContext(ctx, `
@@ -761,14 +768,8 @@ UPDATE unlimited_subscriptions SET agents = ?, updated_at_utc = ? WHERE stripe_s
 		rows, err := conn.QueryContext(ctx, `
 SELECT id, model, price_credits, agents, period_start_ms, period_end_ms FROM plan_fee_charges
  WHERE account_id = ? AND tier = 'unlimited' AND funding = ? AND period_end_ms > ? AND agents <> ?
-   AND `+unrevokedFeeSQL+`
-   AND EXISTS (
-        SELECT 1 FROM unlimited_subscription_invoices i
-         WHERE i.stripe_subscription_id = ?
-           AND (plan_fee_charges.idempotency_key = 'stripe:' || i.stripe_invoice_id
-             OR plan_fee_charges.idempotency_key LIKE 'stripe:' || i.stripe_invoice_id || ':%'
-             OR plan_fee_charges.idempotency_key LIKE 'stripe-seats:' || ? || ':%'))
- ORDER BY id ASC`, accountID, UnlimitedFundingStripe, now.UnixMilli(), agents, subscriptionID, subscriptionID)
+   AND `+unrevokedFeeSQL+unlimitedSubFeeSQL+`
+ ORDER BY id ASC`, accountID, UnlimitedFundingStripe, now.UnixMilli(), agents, subscriptionID)
 		if err != nil {
 			return fmt.Errorf("unlimited plan: seat fee lookup: %w", err)
 		}
@@ -980,8 +981,8 @@ func applyUnlimitedPaymentTx(ctx context.Context, conn *sql.Conn, cfg config.Unl
 	var live int
 	if err := conn.QueryRowContext(ctx, `
 SELECT COUNT(*) FROM plan_fee_charges
- WHERE account_id = ? AND funding = ? AND period_end_ms > ? AND `+unrevokedFeeSQL,
-		accountID, UnlimitedFundingStripe, now.UnixMilli()).Scan(&live); err != nil {
+ WHERE account_id = ? AND funding = ? AND period_end_ms > ? AND `+unrevokedFeeSQL+unlimitedSubFeeSQL,
+		accountID, UnlimitedFundingStripe, now.UnixMilli(), subID).Scan(&live); err != nil {
 		return fmt.Errorf("unlimited plan: live stripe fee count: %w", err)
 	}
 	ev, err := conn.ExecContext(ctx, `
@@ -1004,7 +1005,7 @@ VALUES (?, ?, ?, ?, ?)`, eventID, eventType, paymentIntentID, accountID, stamp)
 		return ErrUnlimitedRevocationDisabled
 	}
 	if live > 0 {
-		if err := revokeStripeFundedUnlimitedTx(ctx, conn, accountID, reason, eventID, now); err != nil {
+		if err := revokeStripeFundedUnlimitedTx(ctx, conn, accountID, subID, reason, eventID, now); err != nil {
 			return err
 		}
 	}
@@ -1046,11 +1047,11 @@ UPDATE prepaid_stripe_auto_recharge
 	return nil
 }
 
-func revokeStripeFundedUnlimitedTx(ctx context.Context, conn *sql.Conn, accountID, reason, eventID string, now time.Time) error {
+func revokeStripeFundedUnlimitedTx(ctx context.Context, conn *sql.Conn, accountID, subscriptionID, reason, eventID string, now time.Time) error {
 	rows, err := conn.QueryContext(ctx, `
 SELECT id FROM plan_fee_charges
- WHERE account_id = ? AND tier = 'unlimited' AND funding = ? AND period_end_ms > ? AND `+unrevokedFeeSQL,
-		accountID, UnlimitedFundingStripe, now.UnixMilli())
+ WHERE account_id = ? AND tier = 'unlimited' AND funding = ? AND period_end_ms > ? AND `+unrevokedFeeSQL+unlimitedSubFeeSQL,
+		accountID, UnlimitedFundingStripe, now.UnixMilli(), subscriptionID)
 	if err != nil {
 		return fmt.Errorf("unlimited plan: stripe revoke lookup: %w", err)
 	}

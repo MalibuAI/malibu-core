@@ -268,6 +268,8 @@ func IsOperatorUnlimitedRevokeReason(reason string) bool {
 // unrevokedFeeSQL filters plan_fee_charges rows to those without a revocation.
 const unrevokedFeeSQL = `NOT EXISTS (SELECT 1 FROM plan_fee_revocations r WHERE r.charge_id = plan_fee_charges.id)`
 
+const unlimitedStripeRestoreSuffix = "\x1f1"
+
 // UnlimitedPlanSpec is the catalog entry of the Unlimited Plan.
 type UnlimitedPlanSpec struct {
 	Tier         string `json:"tier"`
@@ -1186,8 +1188,8 @@ SELECT COUNT(*), COALESCE(SUM(r.restore_credits), 0),
        COALESCE(MAX(r.idempotency_key <> ?), 0)
   FROM plan_fee_revocations r
   JOIN plan_fee_charges c ON c.id = r.charge_id
- WHERE r.account_id = ? AND (r.idempotency_key = ? OR r.idempotency_key = ? || char(31) || '1')`,
-				in.Reason, in.ChargeID, in.IdempotencyKey, in.AccountID, in.IdempotencyKey, in.IdempotencyKey).Scan(&n, &restored, &otherReason, &balanceRows, &minRestore, &sameCharge, &askedRestore); err != nil {
+ WHERE r.account_id = ? AND (r.idempotency_key = ? OR r.idempotency_key = ?)`,
+				in.Reason, in.ChargeID, in.IdempotencyKey, in.AccountID, in.IdempotencyKey, in.IdempotencyKey+unlimitedStripeRestoreSuffix).Scan(&n, &restored, &otherReason, &balanceRows, &minRestore, &sameCharge, &askedRestore); err != nil {
 				return fmt.Errorf("unlimited plan: revoke idempotency lookup: %w", err)
 			}
 			if n > 0 {
@@ -1397,7 +1399,7 @@ SELECT EXISTS(SELECT 1 FROM prepaid_stripe_payments WHERE account_id = ?)`, acco
 		if f.funding == UnlimitedFundingStripe {
 			credits = 0
 			if key != "" && mode != unlimitedRestoreNone {
-				key += "\x1f1"
+				key += unlimitedStripeRestoreSuffix
 			}
 		}
 		if _, err := conn.ExecContext(ctx, `

@@ -4,6 +4,10 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -152,10 +156,12 @@ func TestInternalHeaderStripCoversMalibuNamespace(t *testing.T) {
 
 func TestMirrorMalibuResponseHeadersIsAuthoritative(t *testing.T) {
 	h := http.Header{}
-	h.Set(privacyModeHeader, "strict")
-	h.Set(privacyModeDisclosureHeader, "relay_blind")
+	for i, pair := range malibuResponseHeaderMirrors {
+		h.Set(pair[0], "legacy-value-"+strconv.Itoa(i))
+	}
 	h.Set(routeTraceResponseHeader, "v=1; phase=interactive; basis=measured; evidence=fresh; engine=vllm_cuda; latency=low")
 	h.Set(engineResponseHeader, "mlx_cache")
+	h.Set("X-Malibu-Privacy-Class", "spoofed")
 	// Upstream-supplied mirrors must never survive: present ones are
 	// overwritten from the legacy header, orphan ones removed.
 	h.Set("X-Malibu-Engine", "spoofed")
@@ -168,13 +174,110 @@ func TestMirrorMalibuResponseHeadersIsAuthoritative(t *testing.T) {
 	}
 
 	orphan := http.Header{}
-	orphan.Set("X-Malibu-Engine", "spoofed")
-	orphan.Set("X-Malibu-Privacy-Mode", "strict")
+	for _, pair := range malibuResponseHeaderMirrors {
+		orphan.Set(pair[1], "spoofed")
+	}
 	mirrorMalibuResponseHeaders(orphan)
-	if orphan.Get("X-Malibu-Engine") != "" || orphan.Get("X-Malibu-Privacy-Mode") != "" {
+	if len(orphan) != 0 {
 		t.Fatalf("orphan mirrors kept: %v", orphan)
 	}
 	mirrorMalibuResponseHeaders(nil)
+}
+
+// malibu-core#338: a repeated legacy header mirrors every value, in order,
+// and an empty legacy value clears the mirror.
+func TestMirrorMalibuResponseHeadersCopiesEveryValue(t *testing.T) {
+	h := http.Header{}
+	h.Add(privacyClassHeader, "c1")
+	h.Add(privacyClassHeader, "c2")
+	h.Set(idlessDedupeHeader, "")
+	h.Set("X-Malibu-Dedupe", "spoofed")
+	mirrorMalibuResponseHeaders(h)
+	if got := h.Values("X-Malibu-Privacy-Class"); len(got) != 2 || got[0] != "c1" || got[1] != "c2" {
+		t.Fatalf("X-Malibu-Privacy-Class=%q", got)
+	}
+	if h.Values("X-Malibu-Dedupe") != nil {
+		t.Fatalf("empty legacy kept a mirror: %v", h)
+	}
+	// The mirror is a copy: changing it leaves the legacy values alone.
+	h["X-Malibu-Privacy-Class"][0] = "changed"
+	if h.Get(privacyClassHeader) != "c1" {
+		t.Fatal("mirror aliases the legacy slice")
+	}
+	// An empty first value does not hide a later one.
+	e := http.Header{}
+	e.Add(privacyAssuranceHeader, "")
+	e.Add(privacyAssuranceHeader, "a2")
+	mirrorMalibuResponseHeaders(e)
+	if got := e.Values("X-Malibu-Privacy-Assurance"); len(got) != 2 || got[1] != "a2" {
+		t.Fatalf("X-Malibu-Privacy-Assurance=%q", got)
+	}
+	// The receipt is never mirrored (SPEC-015 AC-15 header budget).
+	r := http.Header{}
+	r.Set("X-MacProvider-Receipt", "receipt")
+	mirrorMalibuResponseHeaders(r)
+	if len(r) != 1 {
+		t.Fatalf("receipt mirrored: %v", r)
+	}
+}
+
+// Every mirror is the legacy name with X-MacProvider- swapped for X-Malibu-,
+// mirrors no name twice, and stays inside the gateway-owned namespace.
+func TestMalibuResponseHeaderMirrorsNaming(t *testing.T) {
+	seen := map[string]bool{}
+	for _, pair := range malibuResponseHeaderMirrors {
+		legacy, mirror := pair[0], pair[1]
+		if !strings.HasPrefix(legacy, "X-MacProvider-") {
+			t.Fatalf("legacy %q", legacy)
+		}
+		if want := "X-Malibu-" + strings.TrimPrefix(legacy, "X-MacProvider-"); mirror != want {
+			t.Fatalf("mirror %q, want %q", mirror, want)
+		}
+		if seen[strings.ToLower(legacy)] {
+			t.Fatalf("duplicate %q", legacy)
+		}
+		seen[strings.ToLower(legacy)] = true
+		if !isUpstreamMalibuResponseHeaderDropped(mirror) {
+			t.Fatalf("%s is not dropped from upstream responses", mirror)
+		}
+	}
+	if seen["x-macprovider-receipt"] {
+		t.Fatal("X-MacProvider-Receipt must not be mirrored (SPEC-015 AC-15 header budget)")
+	}
+	for _, name := range []string{"X-MacProvider-Streaming-Mode", "X-MacProvider-Model-Disclosure", "X-MacProvider-Pool-Manifest-Core-Digest", "X-MacProvider-Privacy-Class", "X-MacProvider-Privacy-Assurance", "X-MacProvider-Response-Encryption", "X-MacProvider-Requested-Privacy-Mode", "X-MacProvider-Effective-Privacy-Outcome", "X-MacProvider-Request-Encryption-Scope", "X-MacProvider-Relay-Blind-Retry-Action", "X-MacProvider-Dedupe", "X-MacProvider-Gateway-FirstByte-Unix-Ms"} {
+		if !seen[strings.ToLower(name)] {
+			t.Fatalf("%s has no mirror", name)
+		}
+	}
+}
+
+// The new mirrors reach the buyer through the boundary writer like the
+// original four: a gateway-set relay-blind success and a validated upstream
+// streaming mode both arrive under both names.
+func TestScrubWriterMirrorsRemainingLegacyHeaders(t *testing.T) {
+	rec := httptest.NewRecorder()
+	w := &scrubProviderIdentityWriter{ResponseWriter: rec}
+	relayBlindHeaders(w.Header(), true)
+	w.Header().Set(privacyClassHeader, privacyClassV1)
+	src := http.Header{}
+	src.Set(streamingModeResponseHeader, streamingModeValues[0])
+	src.Set("X-Malibu-Streaming-Mode", "spoofed")
+	copyCleanHeaders(w.Header(), src)
+	w.WriteHeader(http.StatusOK)
+	got := rec.Result().Header
+	for legacy, mirror := range map[string]string{
+		relayBlindRequestedHeader:                "X-Malibu-Requested-Privacy-Mode",
+		relayBlindEffectiveHeader:                "X-Malibu-Effective-Privacy-Outcome",
+		"X-MacProvider-Request-Encryption-Scope": "X-Malibu-Request-Encryption-Scope",
+		privacyClassHeader:                       "X-Malibu-Privacy-Class",
+	} {
+		if v := got.Get(legacy); v == "" || got.Get(mirror) != v {
+			t.Fatalf("%s=%q %s=%q", legacy, v, mirror, got.Get(mirror))
+		}
+	}
+	if got.Get(streamingModeResponseHeader) != streamingModeValues[0] || got.Get("X-Malibu-Streaming-Mode") != streamingModeValues[0] {
+		t.Fatalf("streaming mode legacy=%q mirror=%q", got.Get(streamingModeResponseHeader), got.Get("X-Malibu-Streaming-Mode"))
+	}
 }
 
 func TestScrubWriterMirrorsMalibuHeadersOnEveryWritePath(t *testing.T) {
@@ -216,11 +319,23 @@ func TestSanitizeModelEntryOwnedByNormalizesToMalibu(t *testing.T) {
 			t.Fatalf("owned_by %#v must be dropped", in)
 		}
 	}
-	if got := mediaOwnedBy(""); got != "malibu" {
-		t.Fatalf("mediaOwnedBy default=%q", got)
+	// malibu-core#338: an explicit legacy "macprovider" in static routed or
+	// media config reports "malibu"; any other operator value is kept.
+	for in, want := range map[string]string{"": "malibu", "  ": "malibu", "macprovider": "malibu", " MacProvider ": "malibu", "malibu": "malibu", "zai": "zai", " openai ": "openai", "macprovider-labs": "macprovider-labs"} {
+		if got := publicOwnedBy(in); got != want {
+			t.Fatalf("publicOwnedBy(%q)=%q, want %q", in, got, want)
+		}
+		img := imageModelEntry(config.RouterBackendImageModelConfig{ID: "img", OwnedBy: in}, 1, nil)
+		if img["owned_by"] != want {
+			t.Fatalf("image owned_by %q -> %v, want %q", in, img["owned_by"], want)
+		}
 	}
-	if got := mediaOwnedBy(" openai "); got != "openai" {
-		t.Fatalf("mediaOwnedBy explicit=%q", got)
+	s := &Server{}
+	for in, want := range map[string]string{"MACPROVIDER": "malibu", "": "malibu", "qwen": "qwen"} {
+		e := s.buildRoutedModelEntry(config.RouterBackendModelConfig{ID: "m", OwnedBy: in}, 1, false, map[string]bool{})
+		if e["owned_by"] != want {
+			t.Fatalf("routed owned_by %q -> %v, want %q", in, e["owned_by"], want)
+		}
 	}
 }
 
@@ -429,5 +544,108 @@ func TestCopyCleanHeadersDropsUpstreamMalibuNamespace(t *testing.T) {
 	}
 	if !isUpstreamMalibuResponseHeaderDropped("X-Malibu-Anything") || isUpstreamMalibuResponseHeaderDropped("X-MalibuX") {
 		t.Fatal("namespace match wrong")
+	}
+}
+
+// malibu-core#338: the mirrors republish only values the gateway set or
+// validated. Every mirrored legacy header that has no validator is
+// gateway-set only: an upstream copy of it never survives either header copy
+// path, so it can never reach a mirror.
+func TestGatewayOnlyMirroredHeadersNeverCopiedFromUpstream(t *testing.T) {
+	validated := map[string]bool{
+		strings.ToLower(privacyModeHeader):                    true, // set by the gateway; listed for completeness
+		strings.ToLower(routeTraceResponseHeader):             true,
+		strings.ToLower(engineResponseHeader):                 true,
+		strings.ToLower(streamingModeResponseHeader):          true,
+		strings.ToLower(poolModelDisclosureResponseHeader):    true,
+		strings.ToLower(poolManifestCoreDigestResponseHeader): true,
+	}
+	src := http.Header{}
+	for _, pair := range malibuResponseHeaderMirrors {
+		src.Set(pair[0], "upstream-spoof")
+		src.Set(pair[1], "upstream-spoof")
+	}
+	copies := map[string]func(dst, src http.Header){
+		"copyCleanHeaders":                           copyCleanHeaders,
+		"copyCleanHeadersWithoutPoolModelDisclosure": copyCleanHeadersWithoutPoolModelDisclosure,
+		"copySanitizedErrorHeaders":                  func(dst, src http.Header) { copySanitizedErrorHeaders(dst, src, true) },
+	}
+	for name, copyFn := range copies {
+		dst := http.Header{}
+		copyFn(dst, src)
+		for _, pair := range malibuResponseHeaderMirrors {
+			if dst.Get(pair[1]) != "" {
+				t.Fatalf("%s: upstream %s copied", name, pair[1])
+			}
+			if v := dst.Get(pair[0]); v != "" && !validated[strings.ToLower(pair[0])] {
+				t.Fatalf("%s: unvalidated upstream %s=%q copied", name, pair[0], v)
+			}
+			// A validated header only survives with a value its validator
+			// accepts; "upstream-spoof" is in no closed vocabulary.
+			if v := dst.Get(pair[0]); v == "upstream-spoof" {
+				t.Fatalf("%s: invalid upstream %s survived", name, pair[0])
+			}
+		}
+	}
+}
+
+// SPEC-006-R038 item 5 (malibu-core#338): CORS exposes only the original four
+// mirrors; none of the later mirrors becomes readable by browser scripts.
+func TestCORSExposesOnlyOriginalMalibuMirrors(t *testing.T) {
+	rec := httptest.NewRecorder()
+	setCORSHeaders(rec.Header(), "https://console.malibu.tech")
+	exposed := map[string]bool{}
+	for _, name := range strings.Split(rec.Header().Get("Access-Control-Expose-Headers"), ",") {
+		exposed[strings.ToLower(strings.TrimSpace(name))] = true
+	}
+	original := map[string]bool{"x-malibu-privacy-mode": true, "x-malibu-privacy-mode-disclosure": true, "x-malibu-route-trace": true, "x-malibu-engine": true}
+	for _, pair := range malibuResponseHeaderMirrors {
+		m := strings.ToLower(pair[1])
+		if exposed[m] != original[m] {
+			t.Fatalf("%s exposed=%v, want %v", pair[1], exposed[m], original[m])
+		}
+	}
+}
+
+// malibu-core#338: a mirror republishes only gateway-set or validated values
+// because upstream response headers reach the buyer only through the
+// filtering helpers (copyCleanHeadersFiltered, copySanitizedErrorHeaders,
+// copyPublicUpstreamHeaders). This guard fails if code starts iterating an
+// upstream response's headers, or copies one of its values onto a response,
+// anywhere else in the package. It is a line-level check: a copy split
+// across lines or through an alias of the request variable can slip past it,
+// which TestGatewayOnlyMirroredHeadersNeverCopiedFromUpstream and the mirror
+// table review cover.
+func TestUpstreamResponseHeadersOnlyCopiedThroughFilters(t *testing.T) {
+	files, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Any "range X.Header {" or "Header().Set/Add(..., X.Header.Get/Values("
+	// where X is not the inbound request (r, req) is flagged; the filtering
+	// helpers range over a plain http.Header parameter (src, h), not .Header.
+	iterate := regexp.MustCompile(`range\s+([A-Za-z_][A-Za-z0-9_.]*)\.Header\s*\{`)
+	direct := regexp.MustCompile(`Header\(\)\.(Set|Add)\([^)]*,\s*([A-Za-z_][A-Za-z0-9_.]*)\.Header\.(Get|Values)\(`)
+	isRequest := func(ident string) bool { return ident == "r" || ident == "req" }
+	for _, f := range files {
+		if strings.HasSuffix(f, "_test.go") {
+			continue
+		}
+		b, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, line := range strings.Split(string(b), "\n") {
+			flagged := false
+			if m := iterate.FindStringSubmatch(line); m != nil && !isRequest(m[1]) {
+				flagged = true
+			}
+			if m := direct.FindStringSubmatch(line); m != nil && !isRequest(m[2]) {
+				flagged = true
+			}
+			if flagged {
+				t.Errorf("%s:%d copies upstream response headers outside the filtering helpers: %s", f, i+1, strings.TrimSpace(line))
+			}
+		}
 	}
 }

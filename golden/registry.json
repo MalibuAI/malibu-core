@@ -36,7 +36,7 @@
     {
       "id": "buyer-auth",
       "name": "Buyer Signup & Auth",
-      "description": "Buyer OAuth/handoff signup, demo sessions, API key lifecycle (mint/rotate/revoke), and wallet session challenge/registration/revocation.",
+      "description": "Buyer OAuth/handoff signup, demo sessions, API key lifecycle (mint/rotate/revoke), and wallet session challenge/registration/revocation, and RFC 8628 device authorization (start/lookup/approve/poll).",
       "entry_points": [
         "GET /auth/github/start",
         "GET /auth/github/callback",
@@ -49,7 +49,11 @@
         "POST /auth/wallet-sessions",
         "DELETE /auth/wallet-sessions/{session_id}",
         "POST /v1/auth/wallet/challenge",
-        "POST /v1/auth/wallet/verify"
+        "POST /v1/auth/wallet/verify",
+        "POST /v1/auth/device/start",
+        "POST /v1/auth/device/lookup",
+        "POST /v1/auth/device/approve",
+        "POST /v1/auth/device/poll"
       ],
       "state_mutated": [
         "gateway.sqlite:oauth_states",
@@ -60,7 +64,8 @@
         "gateway.sqlite:api_key_events",
         "gateway.sqlite:wallet_auth_challenges",
         "gateway.sqlite:wallet_session_challenges",
-        "gateway.sqlite:wallet_sessions"
+        "gateway.sqlite:wallet_sessions",
+        "gateway.sqlite:device_authorizations"
       ],
       "owner_files": [
         "gateway/internal/auth/demo.go",
@@ -78,7 +83,9 @@
         "gateway/internal/router/instant_signup.go",
         "gateway/internal/router/instant_signup_blocklist.go",
         "gateway/internal/storage/sqlite/instant_signup.go",
-        "gateway/internal/storage/email.go"
+        "gateway/internal/storage/email.go",
+        "gateway/internal/router/device_auth.go",
+        "gateway/internal/storage/sqlite/device_auth.go"
       ],
       "formal_spec": "golden/specs/buyer-auth.spec.json",
       "broken_config": "golden/specs/buyer-auth.broken.json",
@@ -254,7 +261,8 @@
         "ehbp/tdx_binding.go",
         "gateway/internal/router/trust_tier.go",
         "gateway/internal/router/unlimited_plan.go",
-        "gateway/internal/router/malibu_tee_header.go"
+        "gateway/internal/router/malibu_tee_header.go",
+        "gateway/internal/router/tee_leg.go"
       ],
       "formal_spec": "golden/specs/inference-loop.spec.json",
       "broken_config": "golden/specs/inference-loop.broken.json",

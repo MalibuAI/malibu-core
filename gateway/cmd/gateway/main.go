@@ -764,6 +764,15 @@ func runOAuthStatePruner(ctx context.Context, store oauthStatePruner, interval t
 		} else if deleted > 0 {
 			slog.Info("expired oauth handoffs pruned", "count", deleted)
 		}
+		if devicePruner, ok := store.(interface {
+			PruneExpiredDeviceAuthorizations(context.Context, time.Time) (int64, error)
+		}); ok {
+			if deleted, err := devicePruner.PruneExpiredDeviceAuthorizations(ctx, now); err != nil {
+				slog.Warn("device authorization prune failed", "error", err)
+			} else if deleted > 0 {
+				slog.Info("expired device authorizations pruned", "count", deleted)
+			}
+		}
 		if walletPruner, ok := store.(interface {
 			PruneExpiredWalletAuthChallenges(context.Context, time.Time) (int64, error)
 		}); ok {

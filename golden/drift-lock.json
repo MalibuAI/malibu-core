@@ -3,7 +3,7 @@
   "paths": {
     "buyer-auth": {
       "spec_file": "golden/specs/buyer-auth.spec.json",
-      "spec_sha256": "9759ff6be43f040850c52dcb7d7b7785b1b93fcf50ed94893eb22608bc4e6689",
+      "spec_sha256": "87bf63e2930d2681289df7b85667b880df62dd6dd2b7f74de2ddba730426ae3b",
       "broken_config": "golden/specs/buyer-auth.broken.json",
       "broken_sha256": "ef255780de884b7700458cba5be4fe0e70b0db9f7b2d85d03c98223b916e05f8",
       "modeled_files": [
@@ -22,7 +22,9 @@
         "gateway/internal/router/instant_signup.go",
         "gateway/internal/router/instant_signup_blocklist.go",
         "gateway/internal/storage/sqlite/instant_signup.go",
-        "gateway/internal/storage/email.go"
+        "gateway/internal/storage/email.go",
+        "gateway/internal/router/device_auth.go",
+        "gateway/internal/storage/sqlite/device_auth.go"
       ]
     },
     "provider-onboarding": {
@@ -47,7 +49,7 @@
     },
     "inference-loop": {
       "spec_file": "golden/specs/inference-loop.spec.json",
-      "spec_sha256": "cc0f6b2739f6cf63062e28c9602b4384d8a733e1addc169d8440694cf9ecf847",
+      "spec_sha256": "ebde43a4933d653281b58239469af39d6c5fcdee08146c626deb7cbc69aced71",
       "broken_config": "golden/specs/inference-loop.broken.json",
       "broken_sha256": "8da9771398d2f8423cf12de46a38f1555dc3f7e76ad99d3410c08a2156d0bf75",
       "modeled_files": [
@@ -103,7 +105,8 @@
         "ehbp/tdx_binding.go",
         "gateway/internal/router/trust_tier.go",
         "gateway/internal/router/unlimited_plan.go",
-        "gateway/internal/router/malibu_tee_header.go"
+        "gateway/internal/router/malibu_tee_header.go",
+        "gateway/internal/router/tee_leg.go"
       ]
     },
     "billing-settlement": {
@@ -200,7 +203,7 @@
     },
     "trust-pools": {
       "spec_file": "golden/specs/trust-pools.spec.json",
-      "spec_sha256": "7493343999364c4ee9e9c4a84a60f32df147dcdfa31ae2ddcf03131ef83fbe26",
+      "spec_sha256": "275b76949c5612d1c44678a8a9fc25652adf561335fde9e70039f0e36a5e4bb3",
       "broken_config": "golden/specs/trust-pools.broken.json",
       "broken_sha256": "353afedf74c8b934c1204b6b897423ce4593e4c8d160a6c62f534dc1d891b654",
       "modeled_files": [

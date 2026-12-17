@@ -40,7 +40,15 @@ type verifiedModel struct {
 	ContextWindow   int          `json:"context_window"`
 	MaxOutputTokens int64        `json:"max_output_tokens"`
 	Capabilities    Capabilities `json:"capabilities"`
-	Verification    verification `json:"verification"`
+	// Serving is supplier-declared, not probe-verified (see [serving]).
+	Serving      *servingDoc  `json:"serving,omitempty"`
+	Verification verification `json:"verification"`
+}
+
+type servingDoc struct {
+	Quantization    string   `json:"quantization"`
+	Quantizations   []string `json:"quantizations,omitempty"`
+	PrecisionSource string   `json:"precision_source"`
 }
 
 // verification tells consumers whether the capability claims have passed a
@@ -98,6 +106,17 @@ func BuildVerifiedModels(reg *Registry) ([]byte, error) {
 			MaxOutputTokens: m.MaxOutputTokens,
 			Capabilities:    caps,
 			Verification:    verification{Status: "unverified"},
+		}
+		if sv := m.Serving; sv != nil {
+			src := sv.PrecisionSource
+			if src == "" {
+				src = "unknown"
+			}
+			vm.Serving = &servingDoc{
+				Quantization:    sv.Quantization,
+				Quantizations:   append([]string(nil), sv.Quantizations...),
+				PrecisionSource: src,
+			}
 		}
 		if m.Verification != nil {
 			vm.Verification = verification{Status: "verified", VerifiedAt: m.Verification.VerifiedAt, ProbeEvidence: m.Verification.ProbeEvidence}

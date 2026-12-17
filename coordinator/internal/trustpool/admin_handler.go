@@ -2457,7 +2457,7 @@ func buildAdminDistributionPackage(p *ReconstructedPoolState, state *Reconstruct
 		Disclosures: []string{
 			"pool_id is not a bearer secret; access is credential-bound",
 			"this distribution package is candidate/admin evidence and is not a production launch artifact",
-			"prompts and responses are visible to the MacProvider coordinator",
+			"prompts and responses are visible to the Malibu coordinator",
 			"prompts and responses may be visible to the selected provider operator",
 			"this package describes a Trusted Pool, not a Privacy Pool",
 		},

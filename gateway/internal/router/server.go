@@ -106,6 +106,9 @@ type Server struct {
 	relayBlindMetadataLimits *requestRateLimiter
 	usageReadLimits          *requestRateLimiter
 	plansLimits              *requestRateLimiter
+	deviceAuthLimits         *requestRateLimiter
+	devicePollCodeLimits     *requestRateLimiter
+	deviceAuthFailures       *deviceFailureLimiter
 	publicStatsLimits        *publicStatsRateLimiter
 	modelStats               *modelStatsAggregator
 	plansCatalogMu           sync.RWMutex
@@ -275,6 +278,7 @@ type Store interface {
 	storage.SwarmUsageStore
 	storage.WalletSessionStore
 	storage.WalletAuthStore
+	storage.DeviceAuthStore
 	storage.RelayBlindStore
 	storage.AuditStore
 	storage.FeedbackStore
@@ -411,6 +415,9 @@ func New(cfg config.Config, store Store, oauth auth.OAuthProvider, opts ...Optio
 		relayBlindMetadataLimits: newRequestRateLimiter(),
 		usageReadLimits:          newRequestRateLimiter(),
 		plansLimits:              newRequestRateLimiter(),
+		deviceAuthLimits:         newRequestRateLimiter(),
+		devicePollCodeLimits:     newRequestRateLimiter(),
+		deviceAuthFailures:       newDeviceFailureLimiter(),
 		publicStatsLimits:        newPublicStatsRateLimiter(),
 		modelStats:               newModelStatsAggregator(),
 		idlessDedupe:             newIdlessDedupeIndex(),
@@ -491,6 +498,11 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("/auth/demo-session", s.withCORSWithCredentials(http.MethodPost, http.HandlerFunc(s.handleDemoSession)))
 	mux.Handle("/v1/auth/wallet/challenge", s.withCORS(http.MethodPost, http.HandlerFunc(s.handleWalletAuthChallenge)))
 	mux.Handle("/v1/auth/wallet/verify", s.withCORS(http.MethodPost, http.HandlerFunc(s.handleWalletAuthVerify)))
+	// SPEC-006-R040: RFC 8628 device authorization (features.device_auth).
+	mux.HandleFunc("/v1/auth/device/start", s.handleDeviceAuthStart)
+	mux.HandleFunc("/v1/auth/device/poll", s.handleDeviceAuthPoll)
+	mux.Handle("/v1/auth/device/lookup", s.withCORS(http.MethodPost, http.HandlerFunc(s.handleDeviceAuthLookup)))
+	mux.Handle("/v1/auth/device/approve", s.withCORS(http.MethodPost, http.HandlerFunc(s.handleDeviceAuthApprove)))
 	mux.HandleFunc("/auth/api-keys", s.handleAPIKeys)
 	mux.HandleFunc("/auth/api-keys/", s.handleAPIKeyAction)
 	mux.HandleFunc("/v1/signup/instant", s.handleInstantSignup)
@@ -591,6 +603,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/admin/capacity-tier/evaluate", s.handleCapacityEvaluate)
 	mux.HandleFunc("/admin/settlement/reconcile", s.handleSettlementReconcile)
 	mux.HandleFunc("/admin/settlement/release-holds", s.handleSettlementReleaseHolds)
+	mux.HandleFunc("/admin/metrics", s.handleAdminMetrics)
 	mux.HandleFunc("/admin/router-backend/status", s.handleRouterBackendStatus)
 	mux.HandleFunc("/admin/router-backend/reload", s.handleRouterBackendReload)
 	mux.HandleFunc("/admin/policy", s.handleAdminPolicyStatus)
@@ -605,6 +618,23 @@ func (s *Server) Handler() http.Handler {
 	}
 	mux.HandleFunc("/", s.handleNotFound)
 	return s.middleware(mux)
+}
+
+// handleAdminMetrics serves the full /metrics output, internal series
+// included, to the operator bearer only. Deployments whose edge proxy does
+// not route /metrics but forwards /admin/* can scrape it here.
+func (s *Server) handleAdminMetrics(w http.ResponseWriter, r *http.Request) {
+	// Authorize first, so a caller without the operator bearer gets 401
+	// whatever the method.
+	if !s.operatorAuthorized(w, r) {
+		return
+	}
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	s.handleMetrics(w, r)
 }
 
 func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
@@ -2052,6 +2082,10 @@ func usageKeysJSON(keys []storage.APIKeySummary) []map[string]any {
 			"status":     k.Status,
 			"created_at": k.CreatedAt.UTC().Format(time.RFC3339),
 		}
+		if k.Label != "" {
+			// SPEC-006-R040: the client a device key was issued to.
+			key["label"] = k.Label
+		}
 		if !k.RevokedAt.IsZero() {
 			key["revoked_at"] = k.RevokedAt.UTC().Format(time.RFC3339)
 		}
@@ -2966,6 +3000,9 @@ func writeJSON(w http.ResponseWriter, status int, body any) {
 // not silently reintroduce finding H2 by defaulting a transient code to
 // false just because it took the fallback path.
 var gatewayRetryableByCode = map[string]bool{
+	// SPEC-006-R040 device authorization: store briefly unavailable or at
+	// its live-authorization cap.
+	"device_auth_failed": true, "device_auth_busy": true, "device_code_attempts_exceeded": true,
 	// Public GET /v1/speed: the Unlimited covered model is briefly unknown.
 	"speed_unavailable": true,
 	// SPEC-056 seller API: store, vault or identity briefly unavailable, and
@@ -3065,6 +3102,9 @@ var gatewayRetryableByCode = map[string]bool{
 // code must be explicitly triaged into one set or the other rather than
 // silently defaulting to false.
 var gatewayPermanentCodes = map[string]bool{
+	// SPEC-006-R040 device authorization refusals.
+	"invalid_client_name": true, "device_code_not_found": true, "invalid_decision": true,
+	"device_approve_restricted_key": true, "too_many_api_keys": true,
 	// SPEC-056 seller API refusals.
 	"seller_marketplace_unavailable": true, "invalid_seller_key": true, "seller_console_auth_required": true, "seller_self_serve_closed": true,
 	"credential_reported": true, "invalid_report": true, "invalid_denylist_import": true, "invalid_denylist_remove": true, "denylist_entry_not_found": true,
@@ -3774,11 +3814,33 @@ func normalizeMalibuAliasRequestHeaders(h http.Header) (conflict string) {
 	return ""
 }
 
+// malibuResponseHeaderMirrors pairs every legacy X-MacProvider-* header a
+// buyer response can carry with its X-Malibu-* mirror (SPEC-006-R038). The
+// legacy headers either pass copyCleanHeadersFiltered's validators (receipt,
+// streaming mode, route trace, engine, pool model disclosure) or are set by
+// the gateway itself. Add a pair here when a new legacy buyer response header
+// appears (the receipt is the one exception, below).
 var malibuResponseHeaderMirrors = [][2]string{
 	{privacyModeHeader, "X-Malibu-Privacy-Mode"},
 	{privacyModeDisclosureHeader, "X-Malibu-Privacy-Mode-Disclosure"},
 	{routeTraceResponseHeader, "X-Malibu-Route-Trace"},
 	{engineResponseHeader, "X-Malibu-Engine"},
+	// malibu-core#338: the remaining buyer-visible legacy headers.
+	// X-MacProvider-Receipt has no mirror on purpose: SPEC-015 AC-15 sizes
+	// the edge proxy's response header buffers for one receipt of up to
+	// 4096 bytes, and a second copy could overflow them on a billed reply.
+	{streamingModeResponseHeader, "X-Malibu-Streaming-Mode"},
+	{poolModelDisclosureResponseHeader, "X-Malibu-Model-Disclosure"},
+	{poolManifestCoreDigestResponseHeader, "X-Malibu-Pool-Manifest-Core-Digest"},
+	{privacyClassHeader, "X-Malibu-Privacy-Class"},
+	{privacyAssuranceHeader, "X-Malibu-Privacy-Assurance"},
+	{privacyResponseEncryptionHeader, "X-Malibu-Response-Encryption"},
+	{relayBlindRequestedHeader, "X-Malibu-Requested-Privacy-Mode"},
+	{relayBlindEffectiveHeader, "X-Malibu-Effective-Privacy-Outcome"},
+	{"X-MacProvider-Request-Encryption-Scope", "X-Malibu-Request-Encryption-Scope"},
+	{"X-MacProvider-Relay-Blind-Retry-Action", "X-Malibu-Relay-Blind-Retry-Action"},
+	{idlessDedupeHeader, "X-Malibu-Dedupe"},
+	{"X-MacProvider-Gateway-FirstByte-Unix-Ms", "X-Malibu-Gateway-FirstByte-Unix-Ms"},
 }
 
 // upstreamMalibuResponseHeaderAllowlist names the X-Malibu-* response headers
@@ -3822,12 +3884,23 @@ func mirrorMalibuResponseHeaders(h http.Header) {
 	}
 	for _, pair := range malibuResponseHeaderMirrors {
 		legacyKey, malibuKey := pair[0], pair[1]
-		if v := h.Get(legacyKey); v != "" {
-			h.Set(malibuKey, v)
+		if vals := h.Values(legacyKey); anyNonEmpty(vals) {
+			// Every value is copied, so a repeated legacy header
+			// mirrors in full, exactly as the buyer receives it.
+			h[http.CanonicalHeaderKey(malibuKey)] = append([]string(nil), vals...)
 		} else {
 			h.Del(malibuKey)
 		}
 	}
+}
+
+func anyNonEmpty(vals []string) bool {
+	for _, v := range vals {
+		if v != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func setRateLimitHeaders(w http.ResponseWriter, limit, remaining, reset int64) {

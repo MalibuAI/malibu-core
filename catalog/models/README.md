@@ -89,13 +89,12 @@ weights it links. We do not measure it.
   endpoint or weights repo. Like upstream IDs and base URLs, those stay
   host-side, so a `base_checkpoint` (or any other) key is rejected.
 
-`[serving]` is published in `verified-models.json` (`schema_version`
-`malibu.verified-models.v1`) as `serving`. The feed's canonical owner is
-`BuildVerifiedModels` in `gateway/cmd/model-verify/generate.go`, which
-generates it; `TestRepositoryServingPublishedAsDocumented` checks the committed
-feed. No schema, spec or conformance fixture under `schemas/` or `specs/`
-covers this feed. `serving` is an optional, additive object, present only on
-models whose TOML has `[serving]`:
+`[serving]` is published in `verified-models.json` as `serving`. The feed's
+contract is `schemas/verified-models-v1.schema.json` (`malibu.verified-models.v1`);
+`BuildVerifiedModels` in `gateway/cmd/model-verify/generate.go` generates the
+feed, and `TestVerifiedModelsFeedMatchesSchema` checks the committed feed against
+the schema. `serving` is an optional, additive object, present only on models
+whose TOML has `[serving]`:
 
 | Field | Type | Values |
 | --- | --- | --- |

@@ -92,7 +92,7 @@ func TestEveryCoordinatorChatBuilderNegotiatesSignedFinality(t *testing.T) {
 		"router_discovery.go:fetchDiscoveredModelsFromSource":             true, // GET configured outbound router /v1/models
 		"router_seller.go:newSellerChatRequest":                           true, // POST allowlisted seller base URL /chat/completions
 		"server.go:handleStickyDelete":                                    true, // DELETE operator /internal/sticky
-		"server.go:statusFromPoolz":                                       true, // GET operator /poolz
+		"server.go:fetchPoolz":                                            true, // GET operator /poolz
 		"runtime_policy.go:fetchCoordinatorGatewayPolicy":                 true, // GET operator /internal/gateway-policy
 		"settlement_reconcile.go:fetchCoordinatorSettlementFinalityQuery": true, // GET /internal/settlement/finality
 		"wallet_onchain.go:callOnChainJSONRPC":                            true, // POST configured read-only blockchain RPC

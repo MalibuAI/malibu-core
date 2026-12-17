@@ -48,7 +48,6 @@ type verifiedModel struct {
 type servingDoc struct {
 	Quantization    string   `json:"quantization"`
 	Quantizations   []string `json:"quantizations,omitempty"`
-	BaseCheckpoint  string   `json:"base_checkpoint,omitempty"`
 	PrecisionSource string   `json:"precision_source"`
 }
 
@@ -116,7 +115,6 @@ func BuildVerifiedModels(reg *Registry) ([]byte, error) {
 			vm.Serving = &servingDoc{
 				Quantization:    sv.Quantization,
 				Quantizations:   append([]string(nil), sv.Quantizations...),
-				BaseCheckpoint:  sv.BaseCheckpoint,
 				PrecisionSource: src,
 			}
 		}

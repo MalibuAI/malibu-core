@@ -181,7 +181,7 @@ func TestRegistryRejections(t *testing.T) {
 			return s + "\n[verification]\nverified_at = \"2026-12-01T00:00:00Z\"\nprobe_evidence = \"trust me\"\nclaims_sha256 = \"00\"\n"
 		}, "", "probe_evidence must be"},
 		{"serving without quantization", func(s string) string {
-			return s + "\n[serving]\nbase_checkpoint = \"Qwen/Widget-Base\"\n"
+			return s + "\n[serving]\nprecision_source = \"declared\"\n"
 		}, "", "[serving] requires quantization"},
 		{"serving bad quantization", func(s string) string {
 			return s + "\n[serving]\nquantization = \"fp6\"\n"
@@ -204,36 +204,6 @@ func TestRegistryRejections(t *testing.T) {
 		{"serving mixed unsorted", func(s string) string {
 			return s + "\n[serving]\nquantization = \"mixed\"\nquantizations = [\"unknown\", \"fp8\"]\n"
 		}, "", "must be sorted"},
-		{"serving checkpoint url", func(s string) string {
-			return s + "\n[serving]\nquantization = \"unknown\"\nbase_checkpoint = \"https://huggingface.co/acme/w\"\n"
-		}, "", "serving.base_checkpoint"},
-		{"serving checkpoint hostname", func(s string) string {
-			return s + "\n[serving]\nquantization = \"unknown\"\nbase_checkpoint = \"build.box.lan/model\"\n"
-		}, "", "serving.base_checkpoint"},
-		{"serving checkpoint ip", func(s string) string {
-			return s + "\n[serving]\nquantization = \"unknown\"\nbase_checkpoint = \"10.1.2.3\"\n"
-		}, "", "serving.base_checkpoint"},
-		{"serving checkpoint host port", func(s string) string {
-			return s + "\n[serving]\nquantization = \"unknown\"\nbase_checkpoint = \"gpu-box:8000/v1\"\n"
-		}, "", "serving.base_checkpoint"},
-		{"serving checkpoint user at host", func(s string) string {
-			return s + "\n[serving]\nquantization = \"unknown\"\nbase_checkpoint = \"root@gpubox\"\n"
-		}, "", "serving.base_checkpoint"},
-		{"serving checkpoint scheme", func(s string) string {
-			return s + "\n[serving]\nquantization = \"unknown\"\nbase_checkpoint = \"javascript:alert\"\n"
-		}, "", "serving.base_checkpoint"},
-		{"serving checkpoint infra term", func(s string) string {
-			return s + "\n[serving]\nquantization = \"unknown\"\nbase_checkpoint = \"acme/w.internal\"\n"
-		}, "", "public-safety"},
-		{"serving base_checkpoint single-label host", func(s string) string {
-			return s + "\n[serving]\nquantization = \"unknown\"\nbase_checkpoint = \"gpubox/model\"\n"
-		}, "", "serving.base_checkpoint"},
-		{"serving base_checkpoint localhost", func(s string) string {
-			return s + "\n[serving]\nquantization = \"unknown\"\nbase_checkpoint = \"localhost/model\"\n"
-		}, "", "serving.base_checkpoint"},
-		{"serving base_checkpoint unknown vendor release", func(s string) string {
-			return s + "\n[serving]\nquantization = \"unknown\"\nbase_checkpoint = \"buildhost:model-1\"\n"
-		}, "", "serving.base_checkpoint"},
 		{"serving on apple silicon", func(s string) string {
 			s = strings.Replace(s, `trust_tier = "routed"`, `trust_tier = "apple_silicon"`, 1)
 			return s + "\n[serving]\nquantization = \"unknown\"\n"
@@ -241,6 +211,9 @@ func TestRegistryRejections(t *testing.T) {
 		{"serving unknown key", func(s string) string {
 			return s + "\n[serving]\nquantization = \"unknown\"\nsupplier = \"x\"\n"
 		}, "", "unknown keys serving.supplier"},
+		{"serving base_checkpoint is not a registry key", func(s string) string {
+			return s + "\n[serving]\nquantization = \"unknown\"\nbase_checkpoint = \"Qwen/Qwen4-35B-A3B\"\n"
+		}, "", "unknown keys serving.base_checkpoint"},
 		{"verification non-UTC datetime", func(s string) string {
 			return s + "\n[verification]\nverified_at = \"2026-12-01T08:00:00+08:00\"\nprobe_evidence = \"https://github.com/MalibuAI/malibu-core/actions/runs/1\"\nclaims_sha256 = \"00\"\n"
 		}, "", "UTC RFC 3339"},
@@ -625,7 +598,7 @@ func TestServingIsPublishedButNotPartOfClaims(t *testing.T) {
 		}
 	}
 	writeFile(t, root, "catalog/models/acme/widget-1.toml", validModelTOML+
-		"\n[serving]\nquantization = \"mixed\"\nquantizations = [\"fp8\", \"unknown\"]\nbase_checkpoint = \"Qwen/Widget-Base\"\n")
+		"\n[serving]\nquantization = \"mixed\"\nquantizations = [\"fp8\", \"unknown\"]\n")
 	if errs := loadAndValidate(t, root); len(errs) != 0 {
 		t.Fatalf("mixed serving must validate: %v", errs)
 	}
@@ -658,7 +631,7 @@ func TestServingIsPublishedButNotPartOfClaims(t *testing.T) {
 			if m.Serving == nil {
 				t.Fatal("widget-1 serving missing from verified-models.json")
 			}
-			want := map[string]any{"quantization": "mixed", "quantizations": []any{"fp8", "unknown"}, "base_checkpoint": "Qwen/Widget-Base", "precision_source": "unknown"}
+			want := map[string]any{"quantization": "mixed", "quantizations": []any{"fp8", "unknown"}, "precision_source": "unknown"}
 			if !reflect.DeepEqual(*m.Serving, want) {
 				t.Fatalf("serving = %v, want %v", *m.Serving, want)
 			}
@@ -670,14 +643,9 @@ func TestServingIsPublishedButNotPartOfClaims(t *testing.T) {
 	}
 
 	writeFile(t, root, "catalog/models/acme/widget-1.toml", validModelTOML+
-		"\n[serving]\nquantization = \"fp8\"\nprecision_source = \"published_weights\"\nbase_checkpoint = \"Qwen/Widget-FP8\"\n")
+		"\n[serving]\nquantization = \"fp8\"\nprecision_source = \"published_weights\"\n")
 	if errs := loadAndValidate(t, root); len(errs) != 0 {
 		t.Fatalf("concrete serving must validate: %v", errs)
-	}
-	for _, ok := range []string{"deepseek-ai/DeepSeek-V4.1-Flash-1214", "anthropic:claude-opus-5.5", "Qwen/Qwen4-35B-A3B@main", "Qwen/Qwen4-35B-A3B"} {
-		if !validBaseCheckpoint(ok) {
-			t.Fatalf("%q must be a valid base checkpoint", ok)
-		}
 	}
 }
 

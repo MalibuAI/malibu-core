@@ -57,7 +57,6 @@ reason = "Chat template injects a fixed system preamble."
 [serving]                       # optional, routed and tee only; before [verification]
 quantization = "fp8"            # bf16|fp16|fp8|fp4|mxfp4|int8|int4|gguf|unknown|mixed
 quantizations = []              # only with "mixed": sorted distinct values
-base_checkpoint = "Qwen/Qwen4-35B-A3B"  # HF repo id or vendor release id
 precision_source = "declared"   # declared|published_weights; required for a concrete format
 
 [verification]                  # optional, written after a passing live probe
@@ -86,23 +85,22 @@ weights it links. We do not measure it.
 - A concrete format needs `precision_source`. In `verified-models.json`,
   `serving.precision_source` is `unknown` when the TOML omits it (that value
   appears only in the generated output).
-- `base_checkpoint` rejects URL schemes, host names, IPs, `host:port` and
-  `user@host` forms before the public-safety lint runs. Its org or vendor
-  must be a known public model vendor (`baseCheckpointOrgs` in
-  `gateway/cmd/model-verify/registry.go`), so a bare machine name is rejected too.
-- `base_checkpoint` names the upstream base model the served weights derive
-  from (for an uncensored derivative, its parent). Set it only when every
-  serving upstream agrees on it.
+- `[serving]` holds no upstream identifiers: no base checkpoint, supplier,
+  endpoint or weights repo. Like upstream IDs and base URLs, those stay
+  host-side, so a `base_checkpoint` (or any other) key is rejected.
 
-`[serving]` is published in `verified-models.json` as `serving`. No schema
-under `schemas/` or `specs/` describes that feed; this section is its contract
-for `serving`. The object is present only on models whose TOML has `[serving]`:
+`[serving]` is published in `verified-models.json` (`schema_version`
+`malibu.verified-models.v1`) as `serving`. The feed's canonical owner is
+`BuildVerifiedModels` in `gateway/cmd/model-verify/generate.go`, which
+generates it; `TestRepositoryServingPublishedAsDocumented` checks the committed
+feed. No schema, spec or conformance fixture under `schemas/` or `specs/`
+covers this feed. `serving` is an optional, additive object, present only on
+models whose TOML has `[serving]`:
 
 | Field | Type | Values |
 | --- | --- | --- |
 | `quantization` | string, always | `bf16`, `fp16`, `fp8`, `fp4`, `mxfp4`, `int8`, `int4`, `gguf`, `unknown`, `mixed` |
 | `quantizations` | string array, only with `mixed` | two or more of the values above except `mixed`, sorted; may include `unknown` |
-| `base_checkpoint` | string, optional | Hugging Face `org/name` (optional `@revision`) or `vendor:release` |
 | `precision_source` | string, always | `declared`, `published_weights`, or `unknown` (the output-only default when the TOML omits it) |
 
 Consumers should treat any value they do not recognise as `unknown`.

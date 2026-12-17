@@ -57,14 +57,14 @@ type ProbeOverrides struct {
 }
 
 // Serving is the upstream-declared serving precision of a routed or TEE model.
-// It is not probe-verified, so ClaimsSHA256 does not cover it.
+// It is not probe-verified, so ClaimsSHA256 does not cover it. It holds no
+// upstream identifiers (no base checkpoint, supplier or endpoint): those stay
+// host-side, like upstream IDs and base URLs.
 type Serving struct {
 	// Quantization is a format, "unknown", or "mixed" when serving legs disagree.
 	Quantization string `toml:"quantization"`
 	// Quantizations lists the distinct upstream values; required exactly when mixed.
 	Quantizations []string `toml:"quantizations"`
-	// BaseCheckpoint is a Hugging Face repo id or vendor release id.
-	BaseCheckpoint string `toml:"base_checkpoint"`
 	// PrecisionSource says where a concrete quantization comes from.
 	PrecisionSource string `toml:"precision_source"`
 }
@@ -481,9 +481,6 @@ func validateModelFields(m Model, now time.Time, add func(Model, string, ...any)
 	if m.Probe != nil {
 		fields = append(fields, m.Probe.Reason)
 	}
-	if m.Serving != nil {
-		fields = append(fields, m.Serving.BaseCheckpoint)
-	}
 	for _, problem := range publicSafetyProblems(fields...) {
 		add(m, "%s", problem)
 	}
@@ -493,51 +490,6 @@ func validateModelFields(m Model, now time.Time, add func(Model, string, ...any)
 var servingQuantizations = map[string]bool{
 	"bf16": true, "fp16": true, "fp8": true, "fp4": true, "mxfp4": true,
 	"int8": true, "int4": true, "gguf": true,
-}
-
-var baseCheckpointRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*(?:[/:@][A-Za-z0-9][A-Za-z0-9._+-]*){0,3}$`)
-
-var (
-	allDigitsDotsRe = regexp.MustCompile(`^[0-9.]+$`)
-	portRe          = regexp.MustCompile(`:[0-9]+(?:$|[/@])`)
-	schemeLike      = map[string]bool{"http": true, "https": true, "ftp": true, "ws": true, "wss": true, "file": true, "data": true, "javascript": true, "vbscript": true, "blob": true, "about": true, "mailto": true}
-)
-
-// validBaseCheckpoint accepts a Hugging Face repo id (org/name, optional @revision)
-// or a vendor release id (vendor:release). Host names, IPs, host:port and URL-like
-// values are rejected even before the public-safety lint.
-func validBaseCheckpoint(v string) bool {
-	if len(v) > 160 || !baseCheckpointRe.MatchString(v) || strings.Contains(v, "..") {
-		return false
-	}
-	if allDigitsDotsRe.MatchString(v) || portRe.MatchString(v) {
-		return false
-	}
-	head := strings.ToLower(strings.FieldsFunc(v, func(r rune) bool { return r == '/' || r == ':' || r == '@' })[0])
-	if schemeLike[head] {
-		return false
-	}
-	// The first segment is an org or vendor name: a dot makes it look like a host.
-	if j := strings.IndexAny(v, ":@/"); j >= 0 && strings.Contains(v[:j], ".") {
-		return false
-	}
-	// '@revision' only after org/name.
-	if i := strings.Index(v, "@"); i >= 0 && !strings.Contains(v[:i], "/") {
-		return false
-	}
-	// A bare machine name (gpubox/model, localhost/model) is structurally an org:
-	// only public model vendors are accepted.
-	return baseCheckpointOrgs[head]
-}
-
-// baseCheckpointOrgs are the public model vendors (Hugging Face orgs or vendor
-// ids, lowercase) a base_checkpoint may name. Add a vendor here in the same
-// change that first uses it.
-var baseCheckpointOrgs = map[string]bool{
-	"anthropic": true, "deepseek-ai": true, "google": true, "inclusionai": true,
-	"meta-llama": true, "minimaxai": true, "mistralai": true, "moonshotai": true,
-	"nvidia": true, "openai": true, "qwen": true, "tencent": true,
-	"thinkingmachines": true, "xai-org": true, "xiaomimimo": true, "zai-org": true,
 }
 
 func validateServing(m Model, add func(Model, string, ...any)) {
@@ -581,9 +533,6 @@ func validateServing(m Model, add func(Model, string, ...any)) {
 		}
 	default:
 		add(m, "serving.precision_source %q must be declared or published_weights", s.PrecisionSource)
-	}
-	if s.BaseCheckpoint != "" && !validBaseCheckpoint(s.BaseCheckpoint) {
-		add(m, "serving.base_checkpoint %q must be a Hugging Face repo id (org/name) or vendor release id from a known public model vendor", s.BaseCheckpoint)
 	}
 }
 

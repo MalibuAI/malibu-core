@@ -2,6 +2,7 @@ package billing
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 )
@@ -343,5 +344,25 @@ func TestUnlimitedMintRefusesNewSubscriptionWhenRevocationOff(t *testing.T) {
 	}
 	if st := uMint(t, s, uInv("iv3", "sv1", "av1", "pv3", uDy(now, 30)), uDy(now, 30)); !st.Active {
 		t.Fatal("renewal still grants")
+	}
+}
+
+func TestUnlimitedRefundedTrialStaysUsed(t *testing.T) {
+	s, ctx, now := uSetup(t)
+	c := s.unlimitedPlanConfig()
+	c.TrialEnabled = true
+	s.SetUnlimitedPlanConfig(c)
+	tr := uInv("itr", "str", "atr", "ptr", now)
+	tr.AmountCents, tr.SubStatus, tr.CheckoutMode, tr.CardFingerprint = UnlimitedTrialFeeCents, "trialing", "trial", "fptr"
+	tr.PeriodEndMs = now.Add(24 * time.Hour).UnixMilli()
+	uMint(t, s, tr, now)
+	// A granted trial that is later refunded is still the account's one trial.
+	uRev(t, s, "evtr", "ptr", uMn(now, 5))
+	later := uDy(now, 2)
+	if _, err := s.UnlimitedCheckoutPrecheck(ctx, "atr", "trial", 1, later); !errors.Is(err, ErrUnlimitedTrialUsed) {
+		t.Fatalf("refunded trial must stay used: %v", err)
+	}
+	if st := uSt(t, s, "atr", later); st.TrialEligible {
+		t.Fatal("status must agree")
 	}
 }

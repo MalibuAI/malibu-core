@@ -281,6 +281,10 @@ func (s *Store) MintUnlimitedSeatInvoice(ctx context.Context, in UnlimitedInvoic
 		if err := rows.Close(); err != nil {
 			return uErr("seat periods close", err)
 		}
+		// Every live window of one subscription carries the same seat count
+		// (a seat invoice adds a sibling to each), so the added seats are the
+		// same in each window. The cap is the full price of the added seats
+		// for one window; Stripe's proration is never more than that.
 		grant := len(periods) > 0 && unlimitedStatusIsLive(status) && mode != UnlimitedModeTrial
 		var maxCents int64
 		for _, p := range periods {
@@ -298,6 +302,8 @@ func (s *Store) MintUnlimitedSeatInvoice(ctx context.Context, in UnlimitedInvoic
 		if in.AmountCents > maxCents {
 			grant = false
 		}
+		// Each sibling row must carry at least one credit (amount in credits
+		// = cents x 10_000, so this only refuses a sub-cent split).
 		if grant && int64(len(periods)) > in.AmountCents*10_000 {
 			grant = false
 		}
@@ -311,6 +317,9 @@ func (s *Store) MintUnlimitedSeatInvoice(ctx context.Context, in UnlimitedInvoic
 			out, err = unlimitedStatusTx(ctx, conn, cfg, in.AccountID, now)
 			return err
 		}
+		// The paid amount is split evenly across the windows it covers. The
+		// split is bookkeeping only: a card refund or dispute revokes with
+		// restore_credits 0, so it never moves money.
 		total, n := in.AmountCents*10_000, int64(len(periods))
 		model, ts, first := unlimitedCoveredModel(cfg), now.Format(unlimTSFmt), int64(0)
 		var curModel string

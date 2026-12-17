@@ -976,7 +976,6 @@ func TestPublicRateCardMergedViewExpiresAt60sAndFallsBackToFreshSignedPair(t *te
 	advance(2 * time.Second) // merged entry expired; signed pair (300 s) still fresh
 	assertStatus(t, h, http.MethodGet, "/v1/rate-card?model=signed-model", "", "", "192.0.2.13", http.StatusOK)
 	mu.Lock()
-	defer mu.Unlock()
 	if mergedHits != 2 {
 		t.Fatalf("merged fetches after expiry=%d want 2", mergedHits)
 	}
@@ -994,6 +993,7 @@ func TestPublicRateCardMergedViewExpiresAt60sAndFallsBackToFreshSignedPair(t *te
 	if mergedHits != 3 {
 		t.Fatalf("merged fetches after the failure window=%d want 3", mergedHits)
 	}
+	mu.Unlock()
 }
 
 // TestPublicRateCardMergedFetchIsSharedAcrossWaiters: concurrent misses while
@@ -1064,7 +1064,7 @@ func TestPublicRateCardMergedFetchIsSharedAcrossWaiters(t *testing.T) {
 }
 
 func TestPublicUpstreamURLWithQueryReplacesQuery(t *testing.T) {
-	got, err := publicUpstreamURLWithQuery("http://user:pw@buyer.test/base?x=1#f", "/v1/rate-card", "include_routed=1")
+	got, err := publicUpstreamURLWithQuery("http://example-user:example-pass@buyer.test/base?x=1#f", "/v1/rate-card", "include_routed=1")
 	if err != nil {
 		t.Fatal(err)
 	}

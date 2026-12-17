@@ -1,7 +1,9 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.137 (2026-12-17, operator `GET /admin/signups/summary`)
+**Version:** 0.9.138 (2026-12-17, bounded routed slot queue)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.54, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.138 (2026-12-17):** `SPEC-006-R030` item 5 gains an optional bounded wait for routed concurrency slots. New `router_backend.slot_queue_max_wait_ms` (`[0, 30000]`) and `router_backend.slot_queue_max_depth` (`[0, 512]`), both default `0` and set together (both `0` or both above `0`). With both at `0` nothing changes: a request without a free global and per-model slot is refused at once with `429` `routed_backend_busy`, and `/metrics` is unchanged. With both set, such a request waits in one FIFO queue for at most the max wait. A freed slot goes to the oldest waiter whose model has room, so waiters of one model are served in arrival order and a full model never blocks another model's waiters. One account holds at most 2 places (resumed requests included). A request body above 4 MiB never queues, and queued requests together hold at most 256 MiB of request body. The per-account limit (`account_concurrency_exceeded`) never waits and is still checked first; a waiting request counts against it. These never wait: spillover attempts, `models[]` fallback candidates other than the last, demo subjects, instant-signup-bounded accounts, and the Unlimited pre-admit probe past the account limit. A request that already held a slot and gave it back (the Unlimited handoff of v0.9.126, the slow-lane pace wait) waits again ahead of requests that never held one, in its own arrival order, so an Unlimited request can wait at most twice. EHBP routed dispatch uses the same queue. After the first wait the gateway re-checks the client and re-reads the clock and breaker and cooldown state before admission; the dispatch journal record is stamped with the time after any wait. A full queue, an expired wait, or a gateway drain (SIGTERM wakes every waiter and stops new ones queueing) answers the same `429` `routed_backend_busy` with `Retry-After` set to the max wait rounded up to whole seconds (at least 1), or `1` while draining. A client that disconnects while waiting leaves the queue at once, gets no answer and is recorded as `client_disconnect`. While the queue is on, operator-only `/metrics` (loopback or operator bearer) adds `gateway_routed_slot_queue_enabled`, `gateway_routed_slot_queue_depth`, `gateway_routed_slot_queue_depth_max`, `gateway_routed_slots_in_use`, `gateway_routed_slot_queue_total{outcome}` (`granted`, `timeout`, `cancelled`, `drained`, `queue_full`, `account_queue_full`, `bytes_full`, `refused_no_wait`) and the `gateway_routed_slot_queue_wait_ms` histogram of granted waits. An older gateway refuses to start with the new keys, so remove them before rolling back.
 
 **Change log v0.9.137 (2026-12-17):** Add operator-bearer `GET /admin/signups/summary?days=N` (`N` 1 to 366, default 30; anything else is `400 invalid_days`; other methods `405`). It counts `signup_events` rows (append-only; one per account created through GitHub or Google OAuth, wallet sign-in or `POST /v1/signup/instant`; keyless prepaid accounts from `POST /v1/balance/account` write none and are not counted) grouped by signup source: `instant` (`instant_email`), `oauth` (`github`, `google`), `wallet` (`evm`, `solana`) and `other` (any other provider). The response carries `generated_at`, `days`, `sources`, `all_time` (`total`, `by_source`) and `daily`, one entry per UTC date from `N-1` days ago through today, oldest first, zero-filled, each with `date` (`YYYY-MM-DD`), `total` and `by_source`. It is aggregate-only (no account id, identity, email, IP or raw provider name) and sent with no-store cache headers. New permanent codes: `invalid_days`, `signup_summary_unavailable`, `signup_summary_failed`. Read-only: no admission, dispatch, slot or settlement change.
 
@@ -6507,6 +6509,16 @@ later phases.
    and optional `router_backend.models[].api_key` `env:` override, defaulting to
    `router_backend.base_url` and `router_backend.api_key`), isolated from coordinator
    pools and from failures on unrelated upstream endpoints.
+   Global (`router_backend.max_concurrency`) and per-model
+   (`router_backend.per_model_concurrency`) slots are taken together. By
+   default a request without both refuses at once (`429` `routed_backend_busy`).
+   With `router_backend.slot_queue_max_wait_ms` and `slot_queue_max_depth`
+   above 0 it waits FIFO for up to the max wait (oldest waiter whose model has
+   room first; at most 2 places per account; bodies above 4 MiB never
+   queue; disconnect or drain leaves the
+   queue; spillover, non-final fallback candidates, demo and instant-signup
+   subjects and the Unlimited pre-admit probe never wait), then refuses with
+   the same `429` plus `Retry-After` (v0.9.138).
 6. **Apple Silicon-first → routed spillover (`allow_spillover: true`).**
    When a model is served by Apple Silicon providers (`coordinatorServesModel == true`)
    and is configured with `router_backend.models[].allow_spillover: true`, requests

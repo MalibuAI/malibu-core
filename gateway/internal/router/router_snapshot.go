@@ -524,16 +524,16 @@ func (m *routerBackendManager) reloadSnapshotBytes(raw, sigRaw []byte, now time.
 	if snap.BreakerCooldownSeconds > 0 {
 		cooldown = time.Duration(snap.BreakerCooldownSeconds) * time.Second
 	}
-	var prevSem map[string]chan struct{}
+	var prevSlots map[string]*routedModelSlots
 	if cur != nil {
-		prevSem = cur.modelSem
+		prevSlots = cur.modelSlots
 	}
 	m.baseModels = append([]config.RouterBackendModelConfig(nil), snap.Models...)
 	merged, added := mergeBaseAndDiscoveredModelsWithPresence(m.baseModels, m.discoveredModels, m.discoveredPresence, m.cfg.Discovery.ShouldEnrichStaticModels())
 	next := buildRouterBackendState(
 		merged,
 		max(m.cfg.PerModelConcurrency, 1),
-		prevSem,
+		prevSlots,
 		thresh,
 		cooldown,
 		snap.Version,

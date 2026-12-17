@@ -212,6 +212,7 @@
         "gateway/internal/router/ehbp.go",
         "gateway/internal/router/ehbp_anthropic_errors.go",
         "gateway/internal/router/model_slots.go",
+        "gateway/internal/router/routed_slot_queue.go",
         "gateway/internal/router/relay_blind_success.go",
         "gateway/internal/router/router_backend.go",
         "gateway/internal/router/router_backend_adaptive.go",

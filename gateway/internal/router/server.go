@@ -592,6 +592,9 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	if s.privacyMetricsAllowed(r) { // marketplace size is internal
 		_, _ = w.Write([]byte(s.sellerMetricsPrometheus()))
 	}
+	if s.routerBackend != nil && s.privacyMetricsAllowed(r) { // routed load is internal
+		_, _ = w.Write([]byte(s.routerBackend.slots.prometheus()))
+	}
 	_, _ = w.Write([]byte(s.runtimePolicyPrometheus()))
 }
 

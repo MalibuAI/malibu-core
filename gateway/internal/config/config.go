@@ -91,6 +91,12 @@ type RouterBackendConfig struct {
 	// VideoInputReferenceMaxTotalBytes caps the memory all held start
 	// frames may use together (default 64 MiB, at most 128 MiB).
 	VideoInputReferenceMaxTotalBytes int64 `yaml:"video_input_reference_max_total_bytes,omitempty" json:"video_input_reference_max_total_bytes,omitempty"`
+	// SlotQueueMaxWaitMs ([0, 30000]) and SlotQueueMaxDepth ([0, 512]) bound
+	// the FIFO wait for a routed concurrency slot (SPEC-006-R030 item 5).
+	// Both 0 (default) refuses at once with 429 routed_backend_busy; both
+	// must be set together.
+	SlotQueueMaxWaitMs int `yaml:"slot_queue_max_wait_ms,omitempty" json:"slot_queue_max_wait_ms,omitempty"`
+	SlotQueueMaxDepth  int `yaml:"slot_queue_max_depth,omitempty" json:"slot_queue_max_depth,omitempty"`
 }
 
 type RouterBackendDiscoveryConfig struct {
@@ -1742,6 +1748,15 @@ func validateRouterBackendConfig(rb RouterBackendConfig, keyHashSecret string) e
 	}
 	if rb.MaxConcurrency <= 0 || rb.PerModelConcurrency <= 0 {
 		return fmt.Errorf("router_backend concurrency limits must be > 0")
+	}
+	if rb.SlotQueueMaxWaitMs < 0 || rb.SlotQueueMaxWaitMs > 30000 {
+		return fmt.Errorf("router_backend.slot_queue_max_wait_ms must be in [0, 30000]")
+	}
+	if rb.SlotQueueMaxDepth < 0 || rb.SlotQueueMaxDepth > 512 {
+		return fmt.Errorf("router_backend.slot_queue_max_depth must be in [0, 512]")
+	}
+	if (rb.SlotQueueMaxWaitMs > 0) != (rb.SlotQueueMaxDepth > 0) {
+		return fmt.Errorf("router_backend.slot_queue_max_wait_ms and slot_queue_max_depth must both be 0 (queue off) or both > 0")
 	}
 	if rb.BreakerFailureThreshold <= 0 || rb.BreakerCooldownSeconds <= 0 {
 		return fmt.Errorf("router_backend breaker settings must be > 0")

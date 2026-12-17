@@ -605,13 +605,31 @@ func (s *Server) handleEHBPTEERequestWithPolicy(
 		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "routed_backend_unavailable", "Routed backend temporarily unavailable")
 		return
 	}
-	release, slotCode, acquired := s.routerBackend.acquireSlots(modelCfg.ID, subject.AccountID, s.concurrencyLimitForModelWithPolicy(subject.AccountID, modelCfg.ID, p))
+	release, slotCode, acquired, slotWaited := s.routerBackend.acquireSlots(r.Context(), modelCfg.ID, subject.AccountID, s.concurrencyLimitForModelWithPolicy(subject.AccountID, modelCfg.ID, p), s.routedSlotWaitFor(r, subject.AccountID, false, len(encBody)))
 	if !acquired {
+		if r.Context().Err() != nil && s.routerBackend.slots.queueEnabled() {
+			demand.markTerminalOutcome(0, 0, "client_disconnect", true)
+			return
+		}
+		s.routerBackend.setRoutedSlotRetryAfter(w, slotCode)
 		demand.markGatewayFailure(http.StatusTooManyRequests, slotCode)
 		writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", slotCode, "Routed backend concurrency limit reached")
 		return
 	}
 	defer release()
+	if slotWaited {
+		// The wait may have outlived the client, the day or the breaker.
+		if r.Context().Err() != nil {
+			demand.markTerminalOutcome(0, 0, "client_disconnect", true)
+			return
+		}
+		now = s.now().UTC()
+		if s.routerBackend.breakerOpen(endpoint, now) {
+			demand.markGatewayFailure(http.StatusServiceUnavailable, "routed_backend_unavailable")
+			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "routed_backend_unavailable", "Routed backend temporarily unavailable")
+			return
+		}
+	}
 
 	admitResp, admitErr := s.admitRoutedBillingWithBalanceClamp(context.Background(), routedBillingAdmitRequest{
 		AccountID:            subject.AccountID,

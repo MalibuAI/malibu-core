@@ -332,6 +332,7 @@ func main() {
 	// Image jobs run detached from their connections; end them inside the
 	// drain so no hold is left open by the restart (SPEC-006-R032 item 5).
 	gatewayRouter.BeginImageDrain(opts.ShutdownDrain)
+	gatewayRouter.BeginRoutedSlotDrain()
 	// Background loops have already stopped (they all watch ctx); only the
 	// HTTP drain remains, so live streams finish and settle.
 	drainHTTPServer(httpServer, opts.ShutdownDrain)

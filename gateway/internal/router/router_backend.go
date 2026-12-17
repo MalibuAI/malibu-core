@@ -2715,7 +2715,7 @@ func (s *Server) isUpstreamToWSFailoverEligibleWithPolicy(
 	if !spilloverHeaderAllows(r) {
 		return false
 	}
-	if authn.Demo || authn.WalletSession != nil || s.isWholesaleAccountWithPolicy(subject.AccountID, p) {
+	if authn.Demo || authn.WalletSession != nil || s.isWholesaleAccountWithPolicy(subject.AccountID, p) || s.unlimitedEntitledFor(subject.AccountID, modelCfg.ID) {
 		return false
 	}
 	if requestedPrivacy != privacyModePool || hasNonEmptyHeaderValue(r.Header, privacyClassHeader) {
@@ -3318,12 +3318,12 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			return true
 		}
 		releaseUncommittedClaim()
-		if r.Context().Err() != nil {
-			demand.markTerminalOutcome(0, 0, "client_disconnect", true)
-			return true
-		}
 		if spillover {
 			return false
+		}
+		if r.Context().Err() != nil && admitErr.Code == "plan_slow_lane_paced" {
+			demand.markTerminalOutcome(0, 0, "client_disconnect", true)
+			return true
 		}
 		if admitErr.Status == http.StatusPaymentRequired && subject.AccountID != "" {
 			s.noteUnlimitedAdmit(subject.AccountID, modelCfg.ID, false)
@@ -3538,6 +3538,10 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		releaseGlobalModel, gmCode, gmOK := s.routerBackend.acquireGlobalAndModelSlots(modelCfg.ID)
 		if !gmOK {
 			closeHold(0, 0, 0, false, gmCode)
+			if r.Context().Err() != nil {
+				demand.markTerminalOutcome(0, 0, "client_disconnect", true)
+				return true
+			}
 			demand.markGatewayFailure(http.StatusTooManyRequests, gmCode)
 			writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", gmCode, "Routed backend capacity temporarily busy")
 			return true
@@ -3549,6 +3553,10 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		if probedPastAcctCap {
 			releaseSlot()
 			closeHold(0, 0, 0, false, "account_concurrency_exceeded")
+			if r.Context().Err() != nil {
+				demand.markTerminalOutcome(0, 0, "client_disconnect", true)
+				return true
+			}
 			setConcurrencyRateLimitHeaders(w, accountConc, 0, concurrencyRetryAfterSeconds, s.now())
 			demand.markGatewayFailure(http.StatusTooManyRequests, "account_concurrency_exceeded")
 			writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "account_concurrency_exceeded", "Account concurrency limit exceeded")

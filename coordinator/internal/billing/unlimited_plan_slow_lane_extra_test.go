@@ -71,7 +71,7 @@ func TestUnlimitedSlowLaneAdmitHugePaceWaitDoesNotOverflow(t *testing.T) {
 	closeUnlimitedTest(t, store, h.HoldID, 0, 0, 20_000, t0)
 	// Simulate an extreme future next_admit_ms (> 292 years ahead) so raw
 	// (next - nowMs) * time.Millisecond would overflow int64 without clamping.
-	hugeNextMs := t0.UnixMilli() + math.MaxInt64/int64(time.Millisecond) + 1000
+	hugeNextMs := t0.UnixMilli() + math.MaxInt64/int64(time.Millisecond) + 10_000
 	if _, err := store.db.Exec(`INSERT OR REPLACE INTO unlimited_pace(account_id, next_admit_ms) VALUES ('acct_huge', ?)`, hugeNextMs); err != nil {
 		t.Fatalf("seed huge unlimited_pace: %v", err)
 	}

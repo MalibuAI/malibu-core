@@ -1320,13 +1320,15 @@ func TestUnlimitedNeverFailsOverToWSOnUpstreamFailure(t *testing.T) {
 		}
 	})
 	key := createAccountAndKey(t, store, cfg, "acct_unl_ws")
-	body := `{"model":"` + unlimitedTestModel + `","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`
-	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
-	req.Header.Set("Authorization", "Bearer "+key)
-	req.Header.Set("Content-Type", "application/json")
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
-	if rec.Code == http.StatusOK || coordChatHits != 0 {
-		t.Fatalf("UnlimitedApplied must never fail over to paid WS pool: status=%d wsHits=%d body=%s", rec.Code, coordChatHits, rec.Body.String())
+	for i := 0; i <= 11; i++ {
+		body := `{"model":"` + unlimitedTestModel + `","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+key)
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code == http.StatusOK || coordChatHits != 0 {
+			t.Fatalf("attempt %d: UnlimitedApplied must never fail over to paid WS pool (even once allBroken trips): status=%d wsHits=%d body=%s", i+1, rec.Code, coordChatHits, rec.Body.String())
+		}
 	}
 }

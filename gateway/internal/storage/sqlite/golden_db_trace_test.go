@@ -162,7 +162,7 @@ func (d *goldenDeviceTracker) poll(t *testing.T, store *Store, id string, now ti
 	t.Helper()
 	key := oauthHandoffTestKey(id)
 	d.keyIDs = append(d.keyIDs, key.KeyID)
-	return store.PollDeviceAuthorization(context.Background(), d.hash, key, storage.DeviceKeyLimit{MaxActiveKeys: 25}, now)
+	return store.PollDeviceAuthorization(context.Background(), d.hash, key, storage.DevicePollPolicy{MaxActiveKeys: 25}, now)
 }
 
 // TestGoldenDBTrace_BuyerAuth records real SQLite writes for the buyer-auth

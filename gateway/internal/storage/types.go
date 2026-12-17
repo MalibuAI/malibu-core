@@ -118,6 +118,15 @@ type DeviceKeyLimit struct {
 	MaxActiveKeys int
 }
 
+// DevicePollPolicy is what the gateway decided before an approved poll may
+// mint: MaxActiveKeys as in DeviceKeyLimit, and Withdraw when the approving
+// key gained a coordinator budget or other control since it approved
+// (SPEC-052-R006), which denies the authorization and mints nothing.
+type DevicePollPolicy struct {
+	MaxActiveKeys int
+	Withdraw      bool
+}
+
 // Device poll outcomes (RFC 8628 section 3.5).
 const (
 	DevicePollPending  = "authorization_pending"

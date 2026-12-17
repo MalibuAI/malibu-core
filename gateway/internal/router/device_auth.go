@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/augstar/macprovider-gateway/internal/storage"
@@ -40,7 +41,75 @@ const (
 	deviceGrantType        = "urn:ietf:params:oauth:grant-type:device_code"
 	deviceBodyMaxBytes     = 4 << 10
 	deviceUserCodeAttempts = 5
+	// deviceFailedCodeLimit wrong, expired or used user codes per account
+	// (deviceFailedCodeIPLimit well-formed ones per client: IPv4 address or
+	// IPv6 /64, higher because many buyers can share one address) lock
+	// lookup and approve for the rest of deviceFailedCodeWindow, so codes
+	// cannot be guessed.
+	deviceFailedCodeLimit   = 10
+	deviceFailedCodeIPLimit = 50
+	deviceFailedCodeWindow  = time.Hour
+	deviceFailureMaxKeys    = 8192
 )
+
+// deviceFailureLimiter counts failed user codes per key in fixed windows.
+type deviceFailureLimiter struct {
+	mu sync.Mutex
+	m  map[string]deviceFailureWindow
+}
+
+// deviceFailureKey is one counted key and the failures that lock it.
+type deviceFailureKey struct {
+	key   string
+	limit int
+}
+
+type deviceFailureWindow struct {
+	start time.Time
+	count int
+}
+
+func newDeviceFailureLimiter() *deviceFailureLimiter {
+	return &deviceFailureLimiter{m: map[string]deviceFailureWindow{}}
+}
+
+// locked reports the seconds left on a lockout for any of keys, or 0.
+func (l *deviceFailureLimiter) locked(now time.Time, keys ...deviceFailureKey) int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	wait := 0
+	for _, k := range keys {
+		w, ok := l.m[k.key]
+		if !ok || now.Sub(w.start) >= deviceFailedCodeWindow || w.count < k.limit {
+			continue
+		}
+		wait = max(wait, int(w.start.Add(deviceFailedCodeWindow).Sub(now)/time.Second)+1)
+	}
+	return wait
+}
+
+func (l *deviceFailureLimiter) record(now time.Time, keys ...deviceFailureKey) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.m) >= deviceFailureMaxKeys {
+		for k, w := range l.m {
+			if now.Sub(w.start) >= deviceFailedCodeWindow {
+				delete(l.m, k)
+			}
+		}
+	}
+	for _, k := range keys {
+		w, ok := l.m[k.key]
+		if !ok || now.Sub(w.start) >= deviceFailedCodeWindow {
+			if !ok && len(l.m) >= deviceFailureMaxKeys {
+				continue // full of live lockouts: the rate limits still apply
+			}
+			w = deviceFailureWindow{start: now}
+		}
+		w.count++
+		l.m[k.key] = w
+	}
+}
 
 // deviceAuthGate refuses when the feature is off (404, as if the route did
 // not exist) or the method is not POST.
@@ -265,6 +334,19 @@ type deviceDecideRequest struct {
 	validation storage.KeyValidation
 	userCode   string
 	decision   string // lowercased; only approve reads it
+	accountKey deviceFailureKey
+	clientKey  deviceFailureKey
+}
+
+// deviceCodeNotFound answers a wrong, expired or used code and charges it to
+// the caller's account, and a well-formed code also to the client address.
+func (s *Server) deviceCodeNotFound(w http.ResponseWriter, req deviceDecideRequest, wellFormed bool) {
+	if wellFormed {
+		s.deviceAuthFailures.record(s.now(), req.accountKey, req.clientKey)
+	} else {
+		s.deviceAuthFailures.record(s.now(), req.accountKey)
+	}
+	writeDeviceCodeNotFound(w)
 }
 
 func (s *Server) deviceAuthDecider(w http.ResponseWriter, r *http.Request) (deviceDecideRequest, bool) {
@@ -282,6 +364,13 @@ func (s *Server) deviceAuthDecider(w http.ResponseWriter, r *http.Request) (devi
 		writeError(w, http.StatusTooManyRequests, "rate_limit_error", "rate_limited", "Too many device sign-in requests; retry later")
 		return deviceDecideRequest{}, false
 	}
+	accountKey := deviceFailureKey{key: "acct|" + validation.AccountID, limit: deviceFailedCodeLimit}
+	clientKey := deviceFailureKey{key: "ip|" + signupIPKey(s.clientIP(r)), limit: deviceFailedCodeIPLimit}
+	if wait := s.deviceAuthFailures.locked(s.now(), accountKey, clientKey); wait > 0 {
+		w.Header().Set("Retry-After", strconv.Itoa(wait))
+		writeError(w, http.StatusTooManyRequests, "rate_limit_error", "device_code_attempts_exceeded", "Too many wrong device codes; retry later")
+		return deviceDecideRequest{}, false
+	}
 	var req struct {
 		UserCode string `json:"user_code"`
 		Decision string `json:"decision"`
@@ -290,12 +379,14 @@ func (s *Server) deviceAuthDecider(w http.ResponseWriter, r *http.Request) (devi
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", "Request body must be a JSON object")
 		return deviceDecideRequest{}, false
 	}
+	out := deviceDecideRequest{store: ds, validation: validation, decision: strings.ToLower(strings.TrimSpace(req.Decision)), accountKey: accountKey, clientKey: clientKey}
 	userCode, ok := normalizeDeviceUserCode(req.UserCode)
 	if !ok {
-		writeDeviceCodeNotFound(w)
+		s.deviceCodeNotFound(w, out, false)
 		return deviceDecideRequest{}, false
 	}
-	return deviceDecideRequest{store: ds, validation: validation, userCode: userCode, decision: strings.ToLower(strings.TrimSpace(req.Decision))}, true
+	out.userCode = userCode
+	return out, true
 }
 
 // publicDeviceNetwork turns a signupSubnetKey ("v4:203.0.113.0/24",
@@ -326,7 +417,7 @@ func (s *Server) handleDeviceAuthLookup(w http.ResponseWriter, r *http.Request) 
 	}
 	d, err := req.store.LookupDeviceAuthorization(r.Context(), req.userCode, s.now())
 	if errors.Is(err, storage.ErrNotFound) {
-		writeDeviceCodeNotFound(w)
+		s.deviceCodeNotFound(w, req, true)
 		return
 	}
 	if err != nil {
@@ -385,7 +476,7 @@ func (s *Server) handleDeviceAuthApprove(w http.ResponseWriter, r *http.Request)
 	d, err := req.store.DecideDeviceAuthorization(r.Context(), req.userCode, validation.AccountID, validation.KeyID, approve,
 		storage.DeviceKeyLimit{MaxActiveKeys: s.cfg.Features.DeviceAuth.MaxActiveKeysPerAccount}, s.now())
 	if errors.Is(err, storage.ErrNotFound) {
-		writeDeviceCodeNotFound(w)
+		s.deviceCodeNotFound(w, req, true)
 		return
 	}
 	if errors.Is(err, storage.ErrDeviceKeyLimit) {
@@ -458,13 +549,44 @@ func (s *Server) handleDeviceAuthPoll(w http.ResponseWriter, r *http.Request) {
 		writeDeviceTokenError(w, http.StatusBadRequest, "invalid_grant", 0)
 		return
 	}
-	fullKey, key, err := s.keyMgr.Generate("")
+	hash := hashDeviceCode(deviceCode)
+	peek, err := ds.PeekDeviceAuthorization(r.Context(), hash)
+	if errors.Is(err, storage.ErrNotFound) {
+		writeDeviceTokenError(w, http.StatusBadRequest, "invalid_grant", 0)
+		return
+	}
 	if err != nil {
 		writeDeviceTokenError(w, http.StatusInternalServerError, "server_error", 0)
 		return
 	}
-	result, err := ds.PollDeviceAuthorization(r.Context(), hashDeviceCode(deviceCode), key,
-		storage.DeviceKeyLimit{MaxActiveKeys: s.cfg.Features.DeviceAuth.MaxActiveKeysPerAccount}, s.now())
+	policy := storage.DevicePollPolicy{MaxActiveKeys: s.cfg.Features.DeviceAuth.MaxActiveKeysPerAccount}
+	var fullKey string
+	var key storage.APIKey
+	if peek.Status == "approved" && s.now().Before(peek.ExpiresAt) {
+		// SPEC-052-R006 at collection: under the key-management lock that
+		// budget changes take, the approving key must still have no budget
+		// or other control, or the approval is withdrawn. When that cannot
+		// be read, mint nothing and let the client poll again.
+		unlock, locked := lockKeyManagement(r.Context(), peek.AccountID)
+		if !locked {
+			writeDeviceTokenError(w, http.StatusBadRequest, storage.DevicePollPending, peek.IntervalSeconds)
+			return
+		}
+		defer unlock()
+		blocked, err := s.keyRotationBlocked(r.Context(), peek.AccountID, peek.ApproverKeyID, requestID(r))
+		if err != nil {
+			writeDeviceTokenError(w, http.StatusBadRequest, storage.DevicePollPending, peek.IntervalSeconds)
+			return
+		}
+		policy.Withdraw = blocked
+		if !blocked {
+			if fullKey, key, err = s.keyMgr.Generate(""); err != nil {
+				writeDeviceTokenError(w, http.StatusInternalServerError, "server_error", 0)
+				return
+			}
+		}
+	}
+	result, err := ds.PollDeviceAuthorization(r.Context(), hash, key, policy, s.now())
 	if errors.Is(err, storage.ErrNotFound) {
 		writeDeviceTokenError(w, http.StatusBadRequest, "invalid_grant", 0)
 		return

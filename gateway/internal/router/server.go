@@ -107,6 +107,7 @@ type Server struct {
 	usageReadLimits          *requestRateLimiter
 	plansLimits              *requestRateLimiter
 	deviceAuthLimits         *requestRateLimiter
+	deviceAuthFailures       *deviceFailureLimiter
 	publicStatsLimits        *publicStatsRateLimiter
 	modelStats               *modelStatsAggregator
 	plansCatalogMu           sync.RWMutex
@@ -408,6 +409,7 @@ func New(cfg config.Config, store Store, oauth auth.OAuthProvider, opts ...Optio
 		usageReadLimits:          newRequestRateLimiter(),
 		plansLimits:              newRequestRateLimiter(),
 		deviceAuthLimits:         newRequestRateLimiter(),
+		deviceAuthFailures:       newDeviceFailureLimiter(),
 		publicStatsLimits:        newPublicStatsRateLimiter(),
 		modelStats:               newModelStatsAggregator(),
 		idlessDedupe:             newIdlessDedupeIndex(),
@@ -2992,7 +2994,7 @@ func writeJSON(w http.ResponseWriter, status int, body any) {
 var gatewayRetryableByCode = map[string]bool{
 	// SPEC-006-R040 device authorization: store briefly unavailable or at
 	// its live-authorization cap.
-	"device_auth_failed": true, "device_auth_busy": true,
+	"device_auth_failed": true, "device_auth_busy": true, "device_code_attempts_exceeded": true,
 	// Public GET /v1/speed: the Unlimited covered model is briefly unknown.
 	"speed_unavailable": true,
 	// SPEC-056 seller API: store, vault or identity briefly unavailable, and

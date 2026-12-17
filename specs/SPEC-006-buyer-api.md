@@ -3881,7 +3881,12 @@ answer 404. Every response carries `Cache-Control: no-store`.
    lock. 409 `too_many_api_keys` when the account already holds
    `max_active_keys_per_account` (default 25) active keys. Lookup and approve
    share `decide_per_account_per_minute` per account, and three times that per
-   client IP (429 `rate_limited`). An unknown, expired,
+   client IP (429 `rate_limited`). Ten wrong, expired or used codes within an
+   hour from one account, or fifty well-formed ones from one client (IPv4
+   address or IPv6 /64), lock lookup and approve for the rest of that hour
+   (429 `device_code_attempts_exceeded` with `Retry-After`). The Console calls
+   lookup and approve from the buyer's browser (both routes allow CORS); it
+   MUST NOT proxy them through a shared server address. An unknown, expired,
    decided or malformed code answers 404 `device_code_not_found`; 400
    `invalid_decision` for any other decision. Audit event
    `device_authorization_decided` records status, client name and the
@@ -3898,10 +3903,12 @@ answer 404. Every response carries `Cache-Control: no-store`.
    `invalid_grant` (malformed, unknown or already collected; answered from a
    read without taking the database write lock); `unsupported_grant_type`.
    `access_denied` also covers an approval withdrawn before collection: the
-   approving key was revoked or gained a model allowlist or non-standard
-   trust tier, or the account reached `max_active_keys_per_account`. A
-   coordinator budget added to the approving key after the approval does not
-   withdraw it; revoke the key to withdraw. On approval it answers 200
+   approving key was revoked or gained a budget, model allowlist, spend alert
+   or non-standard trust tier, or the account reached
+   `max_active_keys_per_account`. The poll checks the approving key's
+   coordinator budget under the same key-management lock as budget changes;
+   when it cannot be read it answers `authorization_pending` and mints
+   nothing. A key is generated only for an approved authorization. On approval it answers 200
    with `access_token` and `api_key` (the same new key), `token_type:
    Bearer`, `key_id`, `key_prefix` and `client_name`.
 

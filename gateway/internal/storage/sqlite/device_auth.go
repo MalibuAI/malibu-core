@@ -188,7 +188,23 @@ func (s *Store) DecideDeviceAuthorization(ctx context.Context, userCode, account
 	return d, nil
 }
 
-func (s *Store) PollDeviceAuthorization(ctx context.Context, deviceCodeHash []byte, key storage.APIKey, limit storage.DeviceKeyLimit, now time.Time) (storage.DevicePollResult, error) {
+func (s *Store) PeekDeviceAuthorization(ctx context.Context, deviceCodeHash []byte) (storage.DeviceAuthorization, error) {
+	var d storage.DeviceAuthorization
+	var expires string
+	err := s.db.QueryRowContext(ctx, `
+		SELECT status, client_name, account_id, approver_key_id, interval_seconds, expires_at
+		FROM device_authorizations WHERE device_code_hash = ?`, deviceCodeHash).Scan(&d.Status, &d.ClientName, &d.AccountID, &d.ApproverKeyID, &d.IntervalSeconds, &expires)
+	if errors.Is(err, sql.ErrNoRows) {
+		return storage.DeviceAuthorization{}, storage.ErrNotFound
+	}
+	if err != nil {
+		return storage.DeviceAuthorization{}, err
+	}
+	d.DeviceCodeHash, d.ExpiresAt = deviceCodeHash, decodeTime(expires)
+	return d, nil
+}
+
+func (s *Store) PollDeviceAuthorization(ctx context.Context, deviceCodeHash []byte, key storage.APIKey, policy storage.DevicePollPolicy, now time.Time) (storage.DevicePollResult, error) {
 	now = now.UTC()
 	// Unknown or already-collected codes are answered from a plain read, so
 	// unauthenticated junk polls never take the database write lock.
@@ -230,12 +246,16 @@ func (s *Store) PollDeviceAuthorization(ctx context.Context, deviceCodeHash []by
 		if err := finish(storage.DevicePollDenied); err != nil {
 			return storage.DevicePollResult{}, err
 		}
+	case status == "approved" && key.KeyID == "" && !policy.Withdraw:
+		// Approved after the caller peeked: it mints on its next poll.
+		result.Outcome = storage.DevicePollPending
+		return result, nil
 	case status == "approved":
 		// Re-check everything the approval relied on: the account is still
 		// active, the approving key was not revoked since (revoking it
 		// withdraws the approval) and has not gained a model allowlist or
 		// non-standard trust tier, and the account is under its key limit.
-		// A coordinator budget added after the approval is not visible here.
+		// Coordinator budgets are checked by the caller (policy.Withdraw).
 		var ok int
 		if err := tx.QueryRowContext(ctx, `
 			SELECT COUNT(*) FROM accounts a
@@ -246,12 +266,15 @@ func (s *Store) PollDeviceAuthorization(ctx context.Context, deviceCodeHash []by
 			  AND COALESCE(m.default_trust_tier, 'standard') = 'standard'`, approverKeyID, accountID).Scan(&ok); err != nil {
 			return storage.DevicePollResult{}, err
 		}
-		if ok == 1 && limit.MaxActiveKeys > 0 {
+		if policy.Withdraw {
+			ok = 0
+		}
+		if ok == 1 && policy.MaxActiveKeys > 0 {
 			active, err := countActiveKeys(ctx, tx, accountID)
 			if err != nil {
 				return storage.DevicePollResult{}, err
 			}
-			if active >= limit.MaxActiveKeys {
+			if active >= policy.MaxActiveKeys {
 				ok = 0
 			}
 		}

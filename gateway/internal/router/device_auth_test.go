@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -715,4 +716,79 @@ func TestDeviceAuthDeniedThenExpiredAndSlowDownGrace(t *testing.T) {
 	d.clock.advance(3900 * time.Millisecond)
 	code, body = d.poll(st.DeviceCode)
 	wantDeviceError(t, code, body, http.StatusBadRequest, "slow_down")
+}
+
+func TestDeviceAuthBudgetAddedAfterApprovalWithdrawsIt(t *testing.T) {
+	d := newDeviceHarness(t, nil)
+	buyerKey, buyer := issueKeyForNewAccount(t, d, "acct_device")
+	st := d.start("agent")
+	if rec := d.decide(buyerKey, st.UserCode, "approve"); rec.Code != http.StatusOK {
+		t.Fatalf("approve = %d", rec.Code)
+	}
+	// Budgets unreadable at collection: nothing is minted, the client keeps
+	// polling, and the authorization survives.
+	d.budgetMu.Lock()
+	d.budgetsDown = true
+	d.budgetMu.Unlock()
+	code, body := d.poll(st.DeviceCode)
+	wantDeviceError(t, code, body, http.StatusBadRequest, "authorization_pending")
+
+	d.budgetMu.Lock()
+	d.budgetsDown = false
+	d.budgets[buyer.KeyID] = 500
+	d.budgetMu.Unlock()
+	d.clock.advance(10 * time.Second)
+	code, body = d.poll(st.DeviceCode)
+	wantDeviceError(t, code, body, http.StatusBadRequest, "access_denied")
+	code, body = d.poll(st.DeviceCode)
+	wantDeviceError(t, code, body, http.StatusBadRequest, "invalid_grant")
+	if keys, _ := d.store.ListAPIKeys(context.Background(), "acct_device"); len(keys) != 1 {
+		t.Fatalf("keys = %d, want only the approver", len(keys))
+	}
+}
+
+func TestDeviceAuthWrongCodesLockOut(t *testing.T) {
+	d := newDeviceHarness(t, func(c *config.Config) { c.Features.DeviceAuth.DecidePerAccountPerMinute = 1000 })
+	buyerKey := createAccountAndKey(t, d.store, d.cfg, "acct_device")
+	st := d.start("agent")
+	for i := 0; i < deviceFailedCodeLimit; i++ {
+		if rec := d.decide(buyerKey, "BCDF-GHJK", "approve"); rec.Code != http.StatusNotFound {
+			t.Fatalf("wrong code %d = %d, want 404", i, rec.Code)
+		}
+	}
+	// Even the right code is refused while locked out, for lookup too.
+	rec := d.decide(buyerKey, st.UserCode, "approve")
+	if rec.Code != http.StatusTooManyRequests || !strings.Contains(rec.Body.String(), "device_code_attempts_exceeded") || rec.Header().Get("Retry-After") == "" {
+		t.Fatalf("approve while locked out = %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := d.do("/v1/auth/device/lookup", buyerKey, "", "", `{"user_code":`+jsonString(st.UserCode)+`}`); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("lookup while locked out = %d, want 429", rec.Code)
+	}
+	// Another account behind the same address is not locked out by one
+	// account's failures, until the address itself reaches its higher limit
+	// with well-formed codes (malformed ones count against the account only).
+	otherKey := createAccountAndKey(t, d.store, d.cfg, "acct_other")
+	if rec := d.do("/v1/auth/device/lookup", otherKey, "", "", `{"user_code":`+jsonString(st.UserCode)+`}`); rec.Code != http.StatusOK {
+		t.Fatalf("other account from the same client = %d, want 200", rec.Code)
+	}
+	for i := 0; i < deviceFailedCodeIPLimit-deviceFailedCodeLimit; i++ {
+		acct := "acct_ip_" + strconv.Itoa(i/9)
+		if i%9 == 0 {
+			createAccountAndKey(t, d.store, d.cfg, acct)
+		}
+	}
+	for i := 0; i < deviceFailedCodeIPLimit-deviceFailedCodeLimit; i++ {
+		k, _ := issueKey(t, d.store, d.cfg, "acct_ip_"+strconv.Itoa(i/9))
+		if rec := d.decide(k, "BCDF-GHJK", "deny"); rec.Code != http.StatusNotFound {
+			t.Fatalf("filler wrong code %d = %d", i, rec.Code)
+		}
+	}
+	if rec := d.decide(otherKey, st.UserCode, "deny"); rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("other account after the address reached its limit = %d, want 429", rec.Code)
+	}
+	d.clock.advance(deviceFailedCodeWindow)
+	if rec := d.decide(buyerKey, st.UserCode, "deny"); rec.Code != http.StatusNotFound {
+		// The code expired during the lockout; the lockout itself is over.
+		t.Fatalf("after the window = %d, want 404 (code expired)", rec.Code)
+	}
 }

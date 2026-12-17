@@ -767,7 +767,12 @@ func TestGoldenPath_UnlimitedPlan_SeededDB(t *testing.T) {
 	s := newScenario(t, scenarioOpts{
 		seedAccount: true, settlementReceiptProvider: true, settlementEnforceMode: true,
 		coordinatorConfig: func(_ *scenario, m map[string]any) {
-			m["unlimited_plan"] = map[string]any{"sales_enabled": true}
+			// A 10k-unit daily allowance so one close crosses into the slow lane.
+			m["unlimited_plan"] = map[string]any{
+				"sales_enabled": true, "model": "deepseek/deepseek-v4.1-flash-1214",
+				"fair_use_units_per_period": 0, "fair_use_units_per_day": 10_000,
+				"slow_lane_start_units_per_hour": 100_000, "fair_use_cached_weight_ppm": 5_000,
+			}
 		},
 	})
 	defer s.shutdown()
@@ -827,6 +832,8 @@ func TestGoldenPath_UnlimitedPlan_SeededDB(t *testing.T) {
 	type unl struct {
 		Unlimited struct {
 			Active               bool  `json:"active"`
+			Agents               int   `json:"agents"`
+			SlowLane             bool  `json:"slow_lane"`
 			Requests             int64 `json:"requests"`
 			FairUseUnits24h      int64 `json:"fair_use_units_24h"`
 			FairUseUnitsPerDay   int64 `json:"fair_use_units_per_day"`
@@ -835,7 +842,7 @@ func TestGoldenPath_UnlimitedPlan_SeededDB(t *testing.T) {
 	}
 	var me unl
 	_ = json.Unmarshal(call(s.coordBuyerURL, http.MethodPost, "/internal/plans/subscribe", `{"tier":"unlimited"}`, acct, http.StatusOK), &me)
-	if !me.Unlimited.Active {
+	if !me.Unlimited.Active || me.Unlimited.Agents != 1 {
 		t.Fatalf("subscribe %+v", me)
 	}
 	// An idempotent retry charges nothing more.
@@ -860,7 +867,7 @@ func TestGoldenPath_UnlimitedPlan_SeededDB(t *testing.T) {
 		BoundCredits     int64  `json:"bound_credits"`
 		UnlimitedApplied bool   `json:"unlimited_applied"`
 	}
-	_ = json.Unmarshal(admit("00000000-0000-4000-8000-000000009202", "deepseek/deepseek-v4.1-flash", http.StatusOK), &hold)
+	_ = json.Unmarshal(admit("00000000-0000-4000-8000-000000009202", "deepseek/deepseek-v4.1-flash-1214", http.StatusOK), &hold)
 	if !hold.UnlimitedApplied || hold.BoundCredits != 0 {
 		t.Fatalf("unlimited admit %+v", hold)
 	}
@@ -883,14 +890,36 @@ func TestGoldenPath_UnlimitedPlan_SeededDB(t *testing.T) {
 		t.Fatalf("seller_earnings rows=%d err=%v", sellerRows, err)
 	}
 	var usageUnits, hourlyUnits int64
-	if err := coord.QueryRow(`SELECT fair_use_units FROM unlimited_usage WHERE account_id = ?`, buyer.AccountID).Scan(&usageUnits); err != nil || usageUnits != 15_500 {
+	if err := coord.QueryRow(`SELECT fair_use_units FROM unlimited_usage WHERE account_id = ?`, buyer.AccountID).Scan(&usageUnits); err != nil || usageUnits != 14_300 {
 		t.Fatalf("unlimited_usage units=%d err=%v", usageUnits, err)
 	}
-	if err := coord.QueryRow(`SELECT fair_use_units FROM unlimited_usage_hourly WHERE account_id = ?`, buyer.AccountID).Scan(&hourlyUnits); err != nil || hourlyUnits != 15_500 {
+	if err := coord.QueryRow(`SELECT fair_use_units FROM unlimited_usage_hourly WHERE account_id = ?`, buyer.AccountID).Scan(&hourlyUnits); err != nil || hourlyUnits != 14_300 {
 		t.Fatalf("unlimited_usage_hourly units=%d err=%v", hourlyUnits, err)
 	}
 	_ = json.Unmarshal(call(s.coordBuyerURL, http.MethodGet, "/internal/plans/me", "", acct, http.StatusOK), &me)
-	if !me.Unlimited.Active || me.Unlimited.Requests != 1 || me.Unlimited.FairUseUnits24h != 15_500 || me.Unlimited.FairUseUnitsPerDay != 15_000_000 || me.Unlimited.FairUseDailyExceeded {
+	if !me.Unlimited.Active || me.Unlimited.Requests != 1 || me.Unlimited.FairUseUnits24h != 14_300 || me.Unlimited.FairUseUnitsPerDay != 10_000 ||
+		!me.Unlimited.FairUseDailyExceeded || !me.Unlimited.SlowLane {
 		t.Fatalf("plans/me %+v", me)
+	}
+	// Slow lane: 4.3k units past the allowance at 100k/h is 154.8 s of pace, so
+	// the next covered admit is refused with the wait and writes no hold;
+	// it is never admitted on the paid lane.
+	var paced struct {
+		Error struct {
+			Code         string `json:"code"`
+			RetryAfterMs int64  `json:"retry_after_ms"`
+		} `json:"error"`
+	}
+	_ = json.Unmarshal(admit("00000000-0000-4000-8000-000000009203", "deepseek/deepseek-v4.1-flash-1214", http.StatusTooManyRequests), &paced)
+	if paced.Error.Code != "plan_slow_lane_paced" || paced.Error.RetryAfterMs <= 0 || paced.Error.RetryAfterMs > 155_000 {
+		t.Fatalf("slow-lane admit %+v", paced)
+	}
+	var holds int
+	if err := coord.QueryRow(`SELECT COUNT(*) FROM routed_holds WHERE account_id = ?`, buyer.AccountID).Scan(&holds); err != nil || holds != 1 {
+		t.Fatalf("paced admit must write no hold: holds=%d err=%v", holds, err)
+	}
+	var nextAdmit int64
+	if err := coord.QueryRow(`SELECT next_admit_ms FROM unlimited_pace WHERE account_id = ?`, buyer.AccountID).Scan(&nextAdmit); err != nil || nextAdmit <= 0 {
+		t.Fatalf("unlimited_pace next_admit_ms=%d err=%v", nextAdmit, err)
 	}
 }

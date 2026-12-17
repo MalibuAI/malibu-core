@@ -20,10 +20,22 @@ type UnlimitedPlanConfig struct {
 	// equivalents, per agent. Past it, covered requests are billed at normal
 	// rates until the next period; 0 disables the per-period ceiling.
 	FairUseUnitsPerPeriod int64 `yaml:"fair_use_units_per_period"`
-	// FairUseUnitsPerDay is the rolling 24-hour allowance per agent, in
-	// output-token equivalents. Past it, covered requests are billed at
-	// normal rates; 0 disables the daily allowance.
+	// FairUseUnitsPerDay is the full-speed allowance per agent over a rolling
+	// 24 hours, in output-token equivalents. Past it the account enters the
+	// paced slow lane (when enabled). 0 disables the daily allowance.
 	FairUseUnitsPerDay int64 `yaml:"fair_use_units_per_day"`
+	// SlowLaneStartUnitsPerHour is the slow-lane pace per agent right after
+	// the daily allowance is used up. Each SlowLaneDecayStepUnits of rolling
+	// 24h usage past the allowance halves the pace, down to
+	// SlowLaneFloorUnitsPerHour. 0 disables the slow lane: past the daily
+	// allowance, covered requests are billed at normal rates (pre-rebuild
+	// behaviour).
+	SlowLaneStartUnitsPerHour int64 `yaml:"slow_lane_start_units_per_hour"`
+	// SlowLaneFloorUnitsPerHour is the lowest slow-lane pace per agent.
+	SlowLaneFloorUnitsPerHour int64 `yaml:"slow_lane_floor_units_per_hour"`
+	// SlowLaneDecayStepUnits is the rolling 24h usage past the allowance, per
+	// agent, after which the slow-lane pace halves again.
+	SlowLaneDecayStepUnits int64 `yaml:"slow_lane_decay_step_units"`
 	// FairUseInputWeightPPM weights uncached prompt tokens.
 	FairUseInputWeightPPM int64 `yaml:"fair_use_input_weight_ppm"`
 	// FairUseCachedWeightPPM weights cached prompt tokens.
@@ -41,13 +53,16 @@ type UnlimitedPlanConfig struct {
 // unthrottled or uncapped Unlimited Plan subscriptions.
 func DefaultUnlimitedPlanConfig() UnlimitedPlanConfig {
 	return UnlimitedPlanConfig{
-		SalesEnabled:           false,
-		Model:                  "deepseek/deepseek-v4.1-flash",
-		MaxActiveSubscribers:   50,
-		FairUseUnitsPerPeriod:  100_000_000,
-		FairUseUnitsPerDay:     15_000_000,
-		FairUseInputWeightPPM:  250_000,
-		FairUseCachedWeightPPM: 25_000,
+		SalesEnabled:              false,
+		Model:                     "deepseek/deepseek-v4.1-flash",
+		MaxActiveSubscribers:      50,
+		FairUseUnitsPerPeriod:     100_000_000,
+		FairUseUnitsPerDay:        15_000_000,
+		SlowLaneStartUnitsPerHour: 0,
+		SlowLaneFloorUnitsPerHour: 18_000,
+		SlowLaneDecayStepUnits:    500_000,
+		FairUseInputWeightPPM:     250_000,
+		FairUseCachedWeightPPM:    25_000,
 	}
 }
 
@@ -74,6 +89,23 @@ func (c Config) validateUnlimitedPlan() error {
 	}
 	if u.FairUseUnitsPerDay < 0 || u.FairUseUnitsPerDay > 1_000_000_000_000 {
 		return fmt.Errorf("unlimited_plan.fair_use_units_per_day must be in [0, 1000000000000]")
+	}
+	for name, v := range map[string]int64{
+		"slow_lane_start_units_per_hour": u.SlowLaneStartUnitsPerHour,
+		"slow_lane_floor_units_per_hour": u.SlowLaneFloorUnitsPerHour,
+		"slow_lane_decay_step_units":     u.SlowLaneDecayStepUnits,
+	} {
+		if v < 0 || v > 1_000_000_000_000 {
+			return fmt.Errorf("unlimited_plan.%s must be in [0, 1000000000000]", name)
+		}
+	}
+	if u.SlowLaneStartUnitsPerHour > 0 {
+		if u.SlowLaneFloorUnitsPerHour <= 0 || u.SlowLaneFloorUnitsPerHour > u.SlowLaneStartUnitsPerHour {
+			return fmt.Errorf("unlimited_plan.slow_lane_floor_units_per_hour must be in [1, slow_lane_start_units_per_hour]")
+		}
+		if u.SlowLaneDecayStepUnits <= 0 {
+			return fmt.Errorf("unlimited_plan.slow_lane_decay_step_units must be > 0 when the slow lane is on")
+		}
 	}
 	for name, w := range map[string]int64{
 		"fair_use_input_weight_ppm":  u.FairUseInputWeightPPM,

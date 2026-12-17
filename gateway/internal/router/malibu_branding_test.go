@@ -548,3 +548,45 @@ func TestCopyCleanHeadersDropsUpstreamMalibuNamespace(t *testing.T) {
 		t.Fatal("namespace match wrong")
 	}
 }
+
+// malibu-core#338: the mirrors republish only values the gateway set or
+// validated. Every mirrored legacy header that has no validator is
+// gateway-set only: an upstream copy of it never survives either header copy
+// path, so it can never reach a mirror.
+func TestGatewayOnlyMirroredHeadersNeverCopiedFromUpstream(t *testing.T) {
+	validated := map[string]bool{
+		strings.ToLower(privacyModeHeader):                    true, // set by the gateway; listed for completeness
+		strings.ToLower(routeTraceResponseHeader):             true,
+		strings.ToLower(engineResponseHeader):                 true,
+		strings.ToLower(streamingModeResponseHeader):          true,
+		strings.ToLower(poolModelDisclosureResponseHeader):    true,
+		strings.ToLower(poolManifestCoreDigestResponseHeader): true,
+	}
+	src := http.Header{}
+	for _, pair := range malibuResponseHeaderMirrors {
+		src.Set(pair[0], "upstream-spoof")
+		src.Set(pair[1], "upstream-spoof")
+	}
+	copies := map[string]func(dst, src http.Header){
+		"copyCleanHeaders":                           copyCleanHeaders,
+		"copyCleanHeadersWithoutPoolModelDisclosure": copyCleanHeadersWithoutPoolModelDisclosure,
+		"copySanitizedErrorHeaders":                  func(dst, src http.Header) { copySanitizedErrorHeaders(dst, src, true) },
+	}
+	for name, copyFn := range copies {
+		dst := http.Header{}
+		copyFn(dst, src)
+		for _, pair := range malibuResponseHeaderMirrors {
+			if dst.Get(pair[1]) != "" {
+				t.Fatalf("%s: upstream %s copied", name, pair[1])
+			}
+			if v := dst.Get(pair[0]); v != "" && !validated[strings.ToLower(pair[0])] {
+				t.Fatalf("%s: unvalidated upstream %s=%q copied", name, pair[0], v)
+			}
+			// A validated header only survives with a value its validator
+			// accepts; "upstream-spoof" is in no closed vocabulary.
+			if v := dst.Get(pair[0]); v == "upstream-spoof" {
+				t.Fatalf("%s: invalid upstream %s survived", name, pair[0])
+			}
+		}
+	}
+}

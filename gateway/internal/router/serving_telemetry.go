@@ -5,9 +5,12 @@ import (
 	"encoding/json"
 	"math"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/augstar/macprovider-gateway/internal/storage"
 )
 
 // SPEC-006-R028 gateway serving telemetry. Every value here is telemetry for
@@ -299,7 +302,12 @@ func servingEngineFromRouteTrace(h http.Header) string {
 		}
 		for _, part := range strings.Split(trace, "; ") {
 			if engine, ok := strings.CutPrefix(part, "engine="); ok {
-				return engine
+				// demand_events keeps the original SPEC-002-R007 subset;
+				// a malibu-core#40 class outside it records as unknown.
+				if slices.Contains(storage.DemandServingEngines, engine) {
+					return engine
+				}
+				return "unknown"
 			}
 		}
 	}

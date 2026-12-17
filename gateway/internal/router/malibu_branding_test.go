@@ -1,0 +1,394 @@
+package router
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"github.com/augstar/macprovider-gateway/internal/auth"
+	"github.com/augstar/macprovider-gateway/internal/config"
+)
+
+// malibu-core#40: clean X-Malibu-* wire branding with backward compatibility.
+
+func TestNormalizeMalibuAliasRequestHeadersFoldsAliases(t *testing.T) {
+	for _, pair := range malibuRequestHeaderAliases {
+		malibuKey, legacyKey := pair[0], pair[1]
+		h := http.Header{}
+		h.Set(malibuKey, " v1 ")
+		if conflict := normalizeMalibuAliasRequestHeaders(h); conflict != "" {
+			t.Fatalf("%s: unexpected conflict %q", malibuKey, conflict)
+		}
+		if got := h.Values(legacyKey); len(got) != 1 || got[0] != " v1 " {
+			t.Fatalf("%s: legacy %s=%q", malibuKey, legacyKey, got)
+		}
+		if got := h.Values(malibuKey); len(got) != 0 {
+			t.Fatalf("%s: alias kept after fold: %q", malibuKey, got)
+		}
+	}
+}
+
+func TestNormalizeMalibuAliasRequestHeadersIdenticalValuesKeepLegacy(t *testing.T) {
+	h := http.Header{}
+	h.Set(privacyModeHeader, "strict")
+	h.Set("X-Malibu-Privacy-Mode", " strict ")
+	if conflict := normalizeMalibuAliasRequestHeaders(h); conflict != "" {
+		t.Fatalf("unexpected conflict %q", conflict)
+	}
+	if got := h.Values(privacyModeHeader); len(got) != 1 || got[0] != "strict" {
+		t.Fatalf("legacy=%q", got)
+	}
+	if h.Get("X-Malibu-Privacy-Mode") != "" {
+		t.Fatal("alias kept after fold")
+	}
+}
+
+func TestNormalizeMalibuAliasRequestHeadersFailsClosed(t *testing.T) {
+	for _, pair := range malibuRequestHeaderAliases {
+		malibuKey, legacyKey := pair[0], pair[1]
+		cases := map[string]func(http.Header){
+			"conflicting values": func(h http.Header) {
+				h.Set(legacyKey, "a")
+				h.Set(malibuKey, "b")
+			},
+			"repeated alias": func(h http.Header) {
+				h.Add(malibuKey, "a")
+				h.Add(malibuKey, "a")
+			},
+			"repeated legacy with alias": func(h http.Header) {
+				h.Add(legacyKey, "a")
+				h.Add(legacyKey, "a")
+				h.Set(malibuKey, "a")
+			},
+		}
+		for name, setup := range cases {
+			h := http.Header{}
+			setup(h)
+			if conflict := normalizeMalibuAliasRequestHeaders(h); conflict != malibuKey {
+				t.Fatalf("%s %s: conflict=%q, want %q", malibuKey, name, conflict, malibuKey)
+			}
+		}
+	}
+	if conflict := normalizeMalibuAliasRequestHeaders(nil); conflict != "" {
+		t.Fatalf("nil header conflict=%q", conflict)
+	}
+}
+
+func TestNormalizeMalibuAliasRequestHeadersLegacyOnlyUntouched(t *testing.T) {
+	h := http.Header{}
+	h.Add(poolSelectHeader, "a")
+	h.Add(poolSelectHeader, "b")
+	if conflict := normalizeMalibuAliasRequestHeaders(h); conflict != "" {
+		t.Fatalf("legacy-only conflict=%q", conflict)
+	}
+	if got := h.Values(poolSelectHeader); len(got) != 2 {
+		t.Fatalf("legacy-only values changed: %q", got)
+	}
+}
+
+func TestMiddlewareRejectsConflictingMalibuAlias(t *testing.T) {
+	h, _, _, _ := newTestHarness(t, fakeOAuth{})
+	for _, path := range []string{"/v1/chat/completions", "/v1/models"} {
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{}`))
+		if path == "/v1/models" {
+			req = httptest.NewRequest(http.MethodGet, path, nil)
+		}
+		req.Header.Set(privacyModeHeader, "standard")
+		req.Header.Set("X-Malibu-Privacy-Mode", "strict")
+		resp := httptest.NewRecorder()
+		h.ServeHTTP(resp, req)
+		if resp.Code != http.StatusBadRequest {
+			t.Fatalf("%s status=%d body=%s", path, resp.Code, resp.Body.String())
+		}
+		var body struct {
+			Error struct {
+				Type    string `json:"type"`
+				Code    string `json:"code"`
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal(resp.Body.Bytes(), &body); err != nil {
+			t.Fatalf("%s json: %v", path, err)
+		}
+		if body.Error.Type != "invalid_request_error" || body.Error.Code != "conflicting_header_alias" || !strings.Contains(body.Error.Message, "X-Malibu-Privacy-Mode") {
+			t.Fatalf("%s error=%+v", path, body.Error)
+		}
+		if resp.Header().Get("X-Request-ID") == "" {
+			t.Fatalf("%s missing X-Request-ID", path)
+		}
+	}
+}
+
+func TestInternalHeaderStripCoversMalibuNamespace(t *testing.T) {
+	for _, key := range []string{
+		"X-Malibu-Internal-Conv",
+		"X-Malibu-Internal-Engine",
+		"x-malibu-internal-anything",
+		"X-Malibu-Prepaid-Reservation",
+		"X-Malibu-Traffic-Class",
+		"X-MacProvider-Internal-Conv",
+		"X-MacProvider-Prepaid-Hold",
+	} {
+		if !isInternalMacProviderHeader(key) {
+			t.Fatalf("%s must be stripped at ingress", key)
+		}
+	}
+	for _, key := range []string{"X-Malibu-Trust", "X-Malibu-Sort", "X-Malibu-Privacy-Mode", "X-Malibu-Pool-Select", "X-Malibu-Swarm-Id"} {
+		if isInternalMacProviderHeader(key) {
+			t.Fatalf("%s is buyer-facing and must not be stripped", key)
+		}
+	}
+	h := http.Header{}
+	h.Set("X-Malibu-Internal-Conv", "conv:attacker")
+	h.Set("X-Malibu-Traffic-Class", "unlimited")
+	h.Set("X-Malibu-Trust", "tee")
+	stripped := stripInternalMacProviderHeaders(h)
+	if len(stripped) != 2 || h.Get("X-Malibu-Internal-Conv") != "" || h.Get("X-Malibu-Traffic-Class") != "" || h.Get("X-Malibu-Trust") != "tee" {
+		t.Fatalf("stripped=%v header=%v", stripped, h)
+	}
+}
+
+func TestMirrorMalibuResponseHeadersIsAuthoritative(t *testing.T) {
+	h := http.Header{}
+	h.Set(privacyModeHeader, "strict")
+	h.Set(privacyModeDisclosureHeader, "relay_blind")
+	h.Set(routeTraceResponseHeader, "v=1; phase=interactive; basis=measured; evidence=fresh; engine=vllm_cuda; latency=low")
+	h.Set(engineResponseHeader, "mlx_cache")
+	// Upstream-supplied mirrors must never survive: present ones are
+	// overwritten from the legacy header, orphan ones removed.
+	h.Set("X-Malibu-Engine", "spoofed")
+	h.Set("X-Malibu-Route-Trace", "spoofed")
+	mirrorMalibuResponseHeaders(h)
+	for _, pair := range malibuResponseHeaderMirrors {
+		if got, want := h.Get(pair[1]), h.Get(pair[0]); got != want || got == "" {
+			t.Fatalf("%s=%q, want %q", pair[1], got, want)
+		}
+	}
+
+	orphan := http.Header{}
+	orphan.Set("X-Malibu-Engine", "spoofed")
+	orphan.Set("X-Malibu-Privacy-Mode", "strict")
+	mirrorMalibuResponseHeaders(orphan)
+	if orphan.Get("X-Malibu-Engine") != "" || orphan.Get("X-Malibu-Privacy-Mode") != "" {
+		t.Fatalf("orphan mirrors kept: %v", orphan)
+	}
+	mirrorMalibuResponseHeaders(nil)
+}
+
+func TestScrubWriterMirrorsMalibuHeadersOnEveryWritePath(t *testing.T) {
+	paths := map[string]func(w http.ResponseWriter){
+		"WriteHeader": func(w http.ResponseWriter) { w.WriteHeader(http.StatusTooManyRequests) },
+		"Write":       func(w http.ResponseWriter) { _, _ = w.Write([]byte("data: x\n\n")) },
+		"Flush":       func(w http.ResponseWriter) { w.(http.Flusher).Flush() },
+	}
+	for name, write := range paths {
+		rec := httptest.NewRecorder()
+		w := &scrubProviderIdentityWriter{ResponseWriter: rec}
+		w.Header().Set(engineResponseHeader, "vllm_loopback")
+		w.Header().Set(privacyModeHeader, "standard")
+		w.Header().Set("X-Malibu-Route-Trace", "spoofed")
+		w.Header().Set("X-MacProvider-Provider", "provider-secret")
+		write(w)
+		got := rec.Result().Header
+		if got.Get("X-Malibu-Engine") != "vllm_loopback" || got.Get(engineResponseHeader) != "vllm_loopback" {
+			t.Fatalf("%s: engine headers=%v", name, got)
+		}
+		if got.Get("X-Malibu-Privacy-Mode") != "standard" || got.Get(privacyModeHeader) != "standard" {
+			t.Fatalf("%s: privacy headers=%v", name, got)
+		}
+		if got.Get("X-Malibu-Route-Trace") != "" || got.Get("X-MacProvider-Provider") != "" {
+			t.Fatalf("%s: spoofed/identity header leaked: %v", name, got)
+		}
+	}
+}
+
+func TestSanitizeModelEntryOwnedByNormalizesToMalibu(t *testing.T) {
+	for _, in := range []string{"macprovider", "malibu"} {
+		got, ok := sanitizeModelEntryValue("owned_by", in)
+		if !ok || got != "malibu" {
+			t.Fatalf("owned_by %q -> %v ok=%v", in, got, ok)
+		}
+	}
+	for _, in := range []any{"openai", "", float64(1), nil} {
+		if _, ok := sanitizeModelEntryValue("owned_by", in); ok {
+			t.Fatalf("owned_by %#v must be dropped", in)
+		}
+	}
+	if got := mediaOwnedBy(""); got != "malibu" {
+		t.Fatalf("mediaOwnedBy default=%q", got)
+	}
+	if got := mediaOwnedBy(" openai "); got != "openai" {
+		t.Fatalf("mediaOwnedBy explicit=%q", got)
+	}
+}
+
+func TestPublicPausedCopyNamesMalibu(t *testing.T) {
+	h, _, _, _ := newTestHarnessConfig(t, fakeOAuth{}, func(cfg *config.Config) {
+		cfg.KillSwitch.AllPublicAPI = true
+	})
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{}`))
+	resp := httptest.NewRecorder()
+	h.ServeHTTP(resp, req)
+	if resp.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status=%d body=%s", resp.Code, resp.Body.String())
+	}
+	body := resp.Body.String()
+	if !strings.Contains(body, "public_api_paused") || !strings.Contains(body, "Malibu") || strings.Contains(strings.ToLower(body), "macprovider") {
+		t.Fatalf("paused body=%s", body)
+	}
+}
+
+func TestCopyCleanHeadersDropsUpstreamInternalMalibuHeaders(t *testing.T) {
+	src := http.Header{}
+	src.Set("X-Malibu-Internal-Conv", "conv:x")
+	src.Set("X-Malibu-Prepaid-Hold", "h")
+	src.Set("X-Malibu-Traffic-Class", "unlimited")
+	src.Set("Content-Type", "application/json")
+	dst := http.Header{}
+	copyCleanHeaders(dst, src)
+	for _, key := range []string{"X-Malibu-Internal-Conv", "X-Malibu-Prepaid-Hold", "X-Malibu-Traffic-Class"} {
+		if dst.Get(key) != "" {
+			t.Fatalf("%s forwarded to buyer: %v", key, dst)
+		}
+	}
+	if dst.Get("Content-Type") != "application/json" {
+		t.Fatalf("content-type dropped: %v", dst)
+	}
+}
+
+func TestDiscoveredModelOwnedByMacProviderNormalizes(t *testing.T) {
+	for _, raw := range []upstreamDiscoveredModel{
+		{ID: "model-a", OwnedBy: "macprovider"},
+		{ID: "model-b", OwnedBy: "MacProvider"},
+		{ID: "model-c"},
+	} {
+		m, _ := convertDiscoveredModelWithPresence(raw, config.RouterBackendDiscoverySourceConfig{}, config.RouterBackendDiscoveryConfig{})
+		if m.OwnedBy != "malibu" {
+			t.Fatalf("%s owned_by=%q", raw.ID, m.OwnedBy)
+		}
+	}
+	m, _ := convertDiscoveredModelWithPresence(upstreamDiscoveredModel{ID: "qwen/qwen3"}, config.RouterBackendDiscoverySourceConfig{}, config.RouterBackendDiscoveryConfig{})
+	if m.OwnedBy != "qwen" {
+		t.Fatalf("vendor owned_by=%q", m.OwnedBy)
+	}
+}
+
+func TestCopyCleanHeadersDropsUpstreamMalibuMirrors(t *testing.T) {
+	src := http.Header{}
+	for _, pair := range malibuResponseHeaderMirrors {
+		src.Set(pair[1], "spoofed")
+	}
+	for _, copyFn := range []func(dst, src http.Header){copyCleanHeaders, copyCleanHeadersWithoutPoolModelDisclosure} {
+		dst := http.Header{}
+		copyFn(dst, src)
+		for _, pair := range malibuResponseHeaderMirrors {
+			if dst.Get(pair[1]) != "" {
+				t.Fatalf("upstream %s copied to buyer: %v", pair[1], dst)
+			}
+		}
+	}
+}
+
+// An aliased conversation tag goes through the same validation as the legacy
+// header: a whitespace-only X-Malibu-Conversation is refused exactly like a
+// whitespace-only X-MacProvider-Conversation.
+func TestMalibuConversationAliasValidatedLikeLegacy(t *testing.T) {
+	h, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(cfg *config.Config) {
+		cfg.Coordinator.BuyerURL = "http://coordinator.test"
+		cfg.Coordinator.OperatorURL = "http://operator.test"
+		cfg.Routing.StickyEnabled = true
+	})
+	fullKey := createAccountAndKey(t, store, cfg, "acct_malibu_conv_alias")
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"llama","max_tokens":20,"messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Authorization", "Bearer "+fullKey)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Malibu-Conversation", "   ")
+	resp := httptest.NewRecorder()
+	h.ServeHTTP(resp, req)
+	if resp.Code != http.StatusBadRequest {
+		t.Fatalf("status=%d body=%s, want 400", resp.Code, resp.Body.String())
+	}
+	assertErrorCode(t, resp.Body.String(), "invalid_conversation_tag")
+}
+
+// Only buyer routes (/v1/ and wallet-session management) fold or reject
+// aliases; other routes never see a conflicting_header_alias 400.
+func TestMalibuAliasScopedToBuyerRoutes(t *testing.T) {
+	for path, want := range map[string]bool{
+		"/v1/chat/completions":             true,
+		"/v1/models":                       true,
+		"/auth/wallet-sessions":            true,
+		"/auth/wallet-sessions/ws_1":       true,
+		"/auth/wallet-sessions/ws_1/usage": true,
+		"/healthz":                         false,
+		"/metrics":                         false,
+		"/auth/github/callback":            false,
+		"/admin/policy":                    false,
+		"/v1":                              false,
+	} {
+		if got := malibuAliasRoute(path); got != want {
+			t.Fatalf("malibuAliasRoute(%q)=%v want %v", path, got, want)
+		}
+	}
+	h, _, _, _ := newTestHarness(t, fakeOAuth{})
+	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	req.Header.Add("X-Malibu-Retry", "1")
+	req.Header.Add("X-Malibu-Retry", "2")
+	resp := httptest.NewRecorder()
+	h.ServeHTTP(resp, req)
+	if strings.Contains(resp.Body.String(), "conflicting_header_alias") {
+		t.Fatalf("non-buyer route rejected alias: %d %s", resp.Code, resp.Body.String())
+	}
+}
+
+func TestCopyCleanHeadersStillDropsLegacyInternalHeaders(t *testing.T) {
+	src := http.Header{}
+	for _, key := range []string{"X-MacProvider-Internal-Conv", "X-MacProvider-Prepaid-Hold", "X-MacProvider-Affiliate-Account-Id", "X-MacProvider-Github-User-Id", "X-MacProvider-Privacy-Posture-Verified-At"} {
+		src.Set(key, "v")
+	}
+	dst := http.Header{}
+	copyCleanHeaders(dst, src)
+	if len(dst) != 0 {
+		t.Fatalf("legacy internal headers copied to buyer: %v", dst)
+	}
+}
+
+// Wallet-session signatures cover the semantic headers under their legacy
+// names. A request that sends X-Malibu-Conversation / X-Malibu-Retry hashes
+// identically, after the fold, to the same request with the legacy spelling,
+// so an alias neither bypasses nor changes the signed headers.
+func TestMalibuAliasSemanticHeadersHashMatchesLegacy(t *testing.T) {
+	for _, route := range []string{"/v1/chat/completions", "/v1/responses", "/v1/messages"} {
+		legacy := http.Header{}
+		legacy.Set("Accept", "application/json")
+		legacy.Set("X-MacProvider-Conversation", "conv-1")
+		legacy.Set("X-MacProvider-Retry", "1")
+		want, err := auth.SemanticHeadersSHA256Base64URL(route, legacy)
+		if err != nil {
+			t.Fatalf("%s legacy hash: %v", route, err)
+		}
+		alias := http.Header{}
+		alias.Set("Accept", "application/json")
+		alias.Set("X-Malibu-Conversation", " conv-1 ")
+		alias.Set("X-Malibu-Retry", "1")
+		unfolded, err := auth.SemanticHeadersSHA256Base64URL(route, alias)
+		if err != nil {
+			t.Fatalf("%s unfolded hash: %v", route, err)
+		}
+		if unfolded == want {
+			t.Fatalf("%s: unfolded alias must not already match the legacy hash", route)
+		}
+		if conflict := normalizeMalibuAliasRequestHeaders(alias); conflict != "" {
+			t.Fatalf("%s conflict %q", route, conflict)
+		}
+		got, err := auth.SemanticHeadersSHA256Base64URL(route, alias)
+		if err != nil {
+			t.Fatalf("%s folded hash: %v", route, err)
+		}
+		if got != want {
+			t.Fatalf("%s: folded alias hash %s != legacy %s", route, got, want)
+		}
+	}
+}

@@ -1,6 +1,6 @@
 # SPEC-004 — Smart Router
 
-**Version:** 0.3.7 (2026-11-13, measured reorder of decode-fresh candidates)
+**Version:** 0.3.8 (2026-12-17, Malibu wire branding and extended engine classes)
 **Extends:** SPEC-002 v1.6.2 § 5 (routing algorithm)
 **Depends on:** SPEC-001 v1.2.4 (Phase 3 binary wire protocol, locked), SPEC-003 v0.7, SPEC-006 v0.9.8 (Pillar A gated on SPEC-006 v0.8; the v0.3.2 FR-SR-2 provider-visibility carve-out is coordinated with SPEC-006 v0.9.8 / SPEC-008 v0.4.1)
 
@@ -10,6 +10,16 @@ deterministic equal-metric tie-breaking, one-shot F-4 failover only, exact
 model ID routing, and no sticky affinity.
 
 ## Changelog
+
+### v0.3.8 (2026-12-17)
+
+- **FR-SR-10 / route trace (Related: MalibuAI/malibu-core#40, SPEC-002 v1.6.54,
+  SPEC-006 v0.9.134).** Class entries advertise `owned_by: malibu`; the gateway
+  normalizes a legacy `macprovider` value to `malibu` on every `/v1/models`
+  entry. The SPEC-002-R007 route-trace `engine` member reports the extended
+  engine classes `llamacpp_cuda`, `vllm_cuda`, `sglang_cuda`, `tee_enclave` and
+  `router_upstream` next to the native MLX families. The engine class labels
+  the route only; it is not a routing input.
 
 ### v0.3.7 (2026-11-13)
 
@@ -511,7 +521,7 @@ remain compatible. Class entries SHOULD include:
 
 - `id`: class alias, e.g. `mlx-fast`.
 - `object`: `model`.
-- `owned_by`: `macprovider`.
+- `owned_by`: `malibu` (the gateway normalizes a legacy `macprovider` value).
 - `type`: `model_class`.
 - `models`: concrete model IDs in the class that are currently known.
 - `available`: true when at least one concrete model in the class has an

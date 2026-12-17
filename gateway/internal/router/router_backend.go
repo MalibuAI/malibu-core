@@ -869,7 +869,7 @@ func jsonNumberAsInt64(v any) int64 {
 func (s *Server) buildRoutedModelEntry(m config.RouterBackendModelConfig, created int64, isDemo bool, seenExactLower map[string]bool) map[string]any {
 	ownedBy := strings.TrimSpace(m.OwnedBy)
 	if ownedBy == "" {
-		ownedBy = "macprovider"
+		ownedBy = "malibu"
 	}
 	maxOut := s.effectiveRouterMaxOutputTokens(m, isDemo)
 	toolChoice := []string{}

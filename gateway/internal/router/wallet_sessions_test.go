@@ -992,3 +992,39 @@ func TestWalletSessionAliasNormalizationChallengeModelsAndAdmission(t *testing.T
 		t.Fatal("expected spoofed/whitespace pool model IDs to be rejected")
 	}
 }
+
+// SPEC-006-R038 item 7: a repeated wallet-session timestamp or signature is
+// refused even when one copy is the valid signed value; an X-Malibu-* alias of
+// a validly signed request is accepted.
+func TestWalletSessionSignatureRejectsRepeatedHeaders(t *testing.T) {
+	h, store, _, cfg := newWalletSessionHarness(t, walletModelsClient())
+	apiKey := createAccountAndKey(t, store, cfg, "acct_wallet_repeated_sig")
+	client := registerWalletSessionViaAPI(t, h, cfg, apiKey, "acct_wallet_repeated_sig", []string{"model-a"})
+	cases := []struct {
+		name, header, code, id string
+	}{
+		{"repeated timestamp", "X-MacProvider-Session-Timestamp", "wallet_session_signature_stale", "77777777-7777-4777-8777-777777777771"},
+		{"repeated signature", "X-MacProvider-Session-Signature", "wallet_session_signature_invalid", "77777777-7777-4777-8777-777777777772"},
+	}
+	for _, tc := range cases {
+		req := signedWalletRequest(t, client, http.MethodGet, "/v1/models", "/v1/models", tc.id, nil)
+		req.Header.Add(tc.header, req.Header.Get(tc.header))
+		resp := httptest.NewRecorder()
+		h.ServeHTTP(resp, req)
+		if resp.Code != http.StatusUnauthorized {
+			t.Fatalf("%s: status=%d want 401 body=%s", tc.name, resp.Code, resp.Body.String())
+		}
+		assertErrorCode(t, resp.Body.String(), tc.code)
+	}
+	req := signedWalletRequest(t, client, http.MethodGet, "/v1/models", "/v1/models", "77777777-7777-4777-8777-777777777773", nil)
+	for _, k := range []string{"Timestamp", "Signature"} {
+		legacy := "X-MacProvider-Session-" + k
+		req.Header.Set("X-Malibu-Session-"+k, req.Header.Get(legacy))
+		req.Header.Del(legacy)
+	}
+	resp := httptest.NewRecorder()
+	h.ServeHTTP(resp, req)
+	if resp.Code != http.StatusOK {
+		t.Fatalf("X-Malibu-* signed alias status=%d want 200 body=%s", resp.Code, resp.Body.String())
+	}
+}

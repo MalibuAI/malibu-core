@@ -16,7 +16,7 @@ import (
 
 var phaseTestNow = time.Date(2026, 10, 13, 12, 0, 0, 0, time.UTC)
 
-var routeTraceGrammar = regexp.MustCompile(`^v=1; phase=(interactive|long_input|throughput); basis=(measured|explore|fallback|pinned); evidence=(fresh|none); engine=(general_mlx|continuous_batching|native_mtp|unknown); latency=(low|medium|high|unknown)$`)
+var routeTraceGrammar = regexp.MustCompile(`^v=1; phase=(interactive|long_input|throughput); basis=(measured|explore|fallback|pinned); evidence=(fresh|none); engine=(general_mlx|continuous_batching|native_mtp|llamacpp_cuda|vllm_cuda|sglang_cuda|tee_enclave|router_upstream|unknown); latency=(low|medium|high|unknown)$`)
 
 func phaseTestServer(t *testing.T) (*Server, *pool.Registry) {
 	t.Helper()

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math/rand"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -318,5 +319,36 @@ func TestProviderEarningsReadStatementCacheOnReadOnlyPool(t *testing.T) {
 	defer store.readStmts.mu.Unlock()
 	if _, ok := store.readStmts.m[readStmtKey{db: readDB, query: earningsLivePayableSQL}]; !ok {
 		t.Fatal("live payable statement not cached on the read pool")
+	}
+}
+
+// A clean bucket at the last four-digit hour makes the next hour sort before
+// every other hour, so the gaps would overlap. The read must fall back to the
+// view instead of counting a row twice.
+func TestProviderEarningsRollupLastHourBucketFallsBack(t *testing.T) {
+	ctx := context.Background()
+	_, store := newRequestAndBillingStores(t)
+	createAuditLogForTest(t, store.db)
+	insertRollupCredit(t, store.db, rollupCredit{requestID: "a", provider: "p", ts: "2026-12-01T05:10:00.000000000Z", model: "m", credits: 7})
+	id := insertRollupCredit(t, store.db, rollupCredit{requestID: "z", provider: "p", ts: "9999-12-31T23:10:00.000000000Z", model: "m", credits: 3})
+	drainRollup(t, store)
+	if _, err := store.db.Exec(`UPDATE ledger_request_credits SET ts_utc = '2026-12-01T05:20:00.000000000Z' WHERE id = ?`, id); err != nil {
+		t.Fatalf("move credit: %v", err)
+	}
+	drainRollup(t, store)
+	if _, err := store.db.Exec(`UPDATE ledger_request_credits SET provider_credits = provider_credits + 1 WHERE request_id = 'a'`); err != nil {
+		t.Fatalf("dirty hour: %v", err)
+	}
+	win := earningsWindows{week: time.Date(2026, 11, 30, 0, 0, 0, 0, time.UTC), today: time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)}
+	got, ok, err := store.providerEarningsFromRollup(ctx, "p", win)
+	if err != nil {
+		t.Fatalf("rollup read: %v", err)
+	}
+	want, err := viewEarningsReference(ctx, store.db, "p", win)
+	if err != nil {
+		t.Fatalf("view read: %v", err)
+	}
+	if ok && !reflect.DeepEqual(got, want) {
+		t.Fatalf("rollup %+v differs from view %+v", got, want)
 	}
 }

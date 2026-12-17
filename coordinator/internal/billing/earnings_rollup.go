@@ -1281,6 +1281,12 @@ func (s *Store) providerEarningsFromRollupTx(ctx context.Context, tx sqlQueryer,
 		if lo, err = nextEarningsHour(hour); err != nil {
 			return providerEarningsFigures{}, false, err
 		}
+		if lo <= hour {
+			// The next hour does not sort after this one (year 10000), so
+			// the gaps would overlap and one statement would count a row
+			// twice. Fall back to the view.
+			return providerEarningsFigures{}, false, nil
+		}
 	}
 	gaps = append(gaps, earningsGap{lo: lo})
 	live, err := computeEarningsBucketsInGaps(ctx, tx, providerID, gaps)

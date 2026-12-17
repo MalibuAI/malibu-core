@@ -12,11 +12,11 @@
     "routed_hold": "billing.sqlite:routed_holds.status for the traced request: none | unlimited_active (active, unlimited_applied = 1) | paid_active (active, unlimited_applied = 0) | charged (closed)",
     "routed_usdc_held": "1 if the traced active routed hold has bound_credits > 0, else 0",
     "seller_earned_units": "1 if billing.sqlite:seller_earnings has any row with amount_credits > 0 for a charge of the account, else 0",
-    "live_fee_units": "billing.sqlite:plan_fee_charges rows for the account with funding = 'balance' (matching balance-scoped fee_units), period_end_ms > now and no plan_fee_revocations row",
-    "stripe_fee_units": "billing.sqlite:plan_fee_charges row count for the account with tier = 'unlimited' and funding = 'stripe_subscription'",
-    "stripe_live_fee_units": "billing.sqlite:plan_fee_charges rows for the account with funding = 'stripe_subscription', period_end_ms > now, and no plan_fee_revocations row",
-    "revoked_units": "billing.sqlite:plan_fee_revocations row count joined to funding = 'balance' plan_fee_charges for the account",
-    "restored_units": "billing.sqlite:SUM(plan_fee_revocations.restore_credits) / UnlimitedPriceCredits for funding = 'balance' charges of the account (partial restores round down)"
+    "live_fee_units": "billing.sqlite:balance plan_fee_charges with period_end_ms > now and no revocation",
+    "stripe_fee_units": "billing.sqlite:plan_fee_charges count with tier='unlimited', funding='stripe_subscription'",
+    "stripe_live_fee_units": "billing.sqlite:stripe_subscription plan_fee_charges with period_end_ms > now and no revocation",
+    "revoked_units": "billing.sqlite:plan_fee_revocations count joined to balance plan_fee_charges",
+    "restored_units": "billing.sqlite:SUM(restore_credits)/UnlimitedPriceCredits for balance plan_fee_charges"
   },
   "variables": {
     "crypto_paid_units": [0, 1, 2],
@@ -79,7 +79,7 @@
     {"name": "SellerEarningOnlyFromPaidUsage", "expr": "seller_earned_units <= spent_units - fee_units + restored_units", "description": "Seller earnings come only from paid usage charges, never from a plan fee or an unlimited close."},
     {"name": "RevocationBounded", "expr": "restored_units <= revoked_units and revoked_units + live_fee_units <= fee_units", "description": "Each fee charge is revoked at most once and restores at most its own price; restored credits never exceed revoked fees."},
     {"name": "SlowLaneNeverBillsCoveredRequests", "expr": "period != 'slow_lane' or routed_hold != 'paid_active'", "description": "Past the daily allowance with the slow lane on, covered requests are paced, never admitted on the paid lane: an entitled subscriber is not charged for the covered model."},
-    {"name": "FundingMutuallyExclusive", "expr": "live_fee_units == 0 or stripe_live_fee_units == 0", "description": "A live balance-funded fee and a live Stripe card-subscription fee never overlap."}
+    {"name": "FundingMutuallyExclusive", "expr": "live_fee_units == 0 or stripe_live_fee_units == 0", "description": "Live balance and Stripe card fees never overlap."}
   ],
   "terminal_states": [
     "routed_hold in ['none', 'charged'] and period in ['none', 'expired'] and crypto_paid_units == 2 and (crypto_paid_units - spent_units) == 0",

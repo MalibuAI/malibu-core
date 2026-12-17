@@ -258,6 +258,9 @@ SELECT account_id, stripe_customer_id, default_payment_method_id, card_brand, ca
 		if !errors.Is(err, sql.ErrNoRows) {
 			return fmt.Errorf("prepaid stripe: lookup customer: %w", err)
 		}
+		if err := checkSubCustomerOwnerTx(ctx, conn, accountID, stripeCustomerID); err != nil {
+			return err
+		}
 		if _, err := conn.ExecContext(ctx, `
 INSERT INTO prepaid_stripe_customers (
     account_id, stripe_customer_id, created_at_utc, updated_at_utc
@@ -330,6 +333,9 @@ SELECT account_id FROM prepaid_stripe_customers WHERE stripe_customer_id = ?`, i
 			}
 			if oErr != nil && !errors.Is(oErr, sql.ErrNoRows) {
 				return fmt.Errorf("prepaid stripe: lookup customer owner: %w", oErr)
+			}
+			if err := checkSubCustomerOwnerTx(ctx, conn, in.AccountID, in.StripeCustomerID); err != nil {
+				return err
 			}
 			if _, err := conn.ExecContext(ctx, `
 INSERT INTO prepaid_stripe_customers (account_id, stripe_customer_id, created_at_utc, updated_at_utc)
@@ -1156,10 +1162,9 @@ SELECT account_id
 func collectLostDisputeShortfallTx(ctx context.Context, conn *sql.Conn, accountID, disputeID string, shortfall int64, stamp string, now time.Time) error {
 	var liveBalance, liveStripe int
 	if err := conn.QueryRowContext(ctx, `
-SELECT
-  EXISTS(SELECT 1 FROM plan_fee_charges WHERE account_id = ? AND tier = 'unlimited' AND funding = 'balance' AND period_end_ms > ? AND `+unrevokedFeeSQL+`),
-  EXISTS(SELECT 1 FROM plan_fee_charges WHERE account_id = ? AND tier = 'unlimited' AND funding = ? AND period_end_ms > ? AND `+unrevokedFeeSQL+`)`,
-		accountID, now.UnixMilli(), accountID, UnlimitedFundingStripe, now.UnixMilli()).Scan(&liveBalance, &liveStripe); err != nil {
+SELECT COALESCE(MAX(funding='balance'),0), COALESCE(MAX(funding=?),0) FROM plan_fee_charges
+ WHERE account_id=? AND tier='unlimited' AND period_end_ms>? AND `+unrevokedFeeSQL,
+		UnlimitedFundingStripe, accountID, now.UnixMilli()).Scan(&liveBalance, &liveStripe); err != nil {
 		return fmt.Errorf("prepaid stripe: lost dispute plan lookup: %w", err)
 	}
 	if liveBalance == 0 && liveStripe == 0 {

@@ -178,46 +178,36 @@ func TestPlansSubscribeRejectsLiveCardSubscription(t *testing.T) {
 	cfg := config.DefaultUnlimitedPlanConfig()
 	cfg.SalesEnabled, cfg.TrialEnabled, cfg.AnnualEnabled = true, true, true
 	store.SetUnlimitedPlanConfig(cfg)
-	const accountID = "acct_card"
+	const acct = "acct_card"
 	if err := store.UpsertUnlimitedSubscription(context.Background(), billing.UnlimitedSubscriptionWrite{
-		AccountID: accountID, StripeSubscriptionID: "sub_live_1", Mode: "monthly", Agents: 1, Status: "active",
+		AccountID: acct, StripeSubscriptionID: "sub_live_1", Mode: "monthly", Agents: 1, Status: "active",
 		PeriodEndMs: now.Add(30 * 24 * time.Hour).UnixMilli(), CancelAtPeriodEnd: true,
 	}, now); err != nil {
 		t.Fatal(err)
 	}
-	h := NewHandler(Deps{
-		GatewayServiceToken: "gw-secret-token",
-		Store:               store,
-		Logger:              zerolog.Nop(),
-		Now:                 func() time.Time { return now },
-	})
-	get := func(route string, body string) *httptest.ResponseRecorder {
+	h := NewHandler(Deps{GatewayServiceToken: "gw-secret-token", Store: store, Logger: zerolog.Nop(), Now: func() time.Time { return now }})
+	call := func(route, body string) *httptest.ResponseRecorder {
 		r := httptest.NewRequest(http.MethodGet, PlansPrefix+route, nil)
 		if body != "" {
 			r = httptest.NewRequest(http.MethodPost, PlansPrefix+route, bytes.NewReader([]byte(body)))
 		}
 		r.Header.Set("Authorization", "Bearer gw-secret-token")
-		r.Header.Set(AccountIDHeader, accountID)
+		r.Header.Set(AccountIDHeader, acct)
 		r.Header.Set("Idempotency-Key", "k-card-block")
 		w := httptest.NewRecorder()
 		h.ServeHTTP(w, r)
 		return w
 	}
-	var cat struct {
-		Unlimited billing.UnlimitedPlanSpec `json:"unlimited"`
-	}
-	if err := json.Unmarshal(get("catalog", "").Body.Bytes(), &cat); err != nil || !cat.Unlimited.TrialEnabled || !cat.Unlimited.AnnualEnabled {
-		t.Fatalf("catalog: %+v %v", cat.Unlimited, err)
-	}
+	var cat struct{ Unlimited billing.UnlimitedPlanSpec }
 	var me billing.PlanAccountSummary
-	if err := json.Unmarshal(get("me", "").Body.Bytes(), &me); err != nil || me.Unlimited == nil ||
-		me.Unlimited.SubscriptionStatus != "active" || !me.Unlimited.CancelAtPeriodEnd ||
-		me.Unlimited.RenewalDateUTC == "" || !me.Unlimited.TrialEligible || me.Unlimited.TrialActive {
+	if err := json.Unmarshal(call("catalog", "").Body.Bytes(), &cat); err != nil || !cat.Unlimited.TrialEnabled || !cat.Unlimited.AnnualEnabled {
+		t.Fatalf("cat: %+v %v", cat.Unlimited, err)
+	}
+	if err := json.Unmarshal(call("me", "").Body.Bytes(), &me); err != nil || me.Unlimited == nil || me.Unlimited.SubscriptionStatus != "active" || !me.Unlimited.CancelAtPeriodEnd || me.Unlimited.RenewalDateUTC == "" || !me.Unlimited.TrialEligible || me.Unlimited.TrialActive {
 		t.Fatalf("me: %+v %v", me.Unlimited, err)
 	}
-	rec := get("subscribe", `{"tier":"unlimited","agents":1}`)
-	if rec.Code != http.StatusConflict || !bytes.Contains(rec.Body.Bytes(), []byte("plan_already_active")) {
-		t.Fatalf("live card subscription: %d %s", rec.Code, rec.Body.String())
+	if rec := call("subscribe", `{"tier":"unlimited","agents":1}`); rec.Code != http.StatusConflict || !bytes.Contains(rec.Body.Bytes(), []byte("plan_already_active")) {
+		t.Fatalf("sub: %d %s", rec.Code, rec.Body.String())
 	}
 }
 

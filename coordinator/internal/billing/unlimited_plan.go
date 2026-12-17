@@ -205,22 +205,14 @@ var (
 	ErrUnlimitedRevocationDisabled = errors.New("plans: unlimited plan revocation is disabled")
 	// ErrUnlimitedRevokeOrder refuses to revoke one period while a later
 	// unrevoked period exists.
-	ErrUnlimitedRevokeOrder = errors.New("plans: revoke the latest unlimited period first")
-	// ErrUnlimitedTrialUsed means this account, Stripe customer, or card
-	// already consumed the one Unlimited trial.
-	ErrUnlimitedTrialUsed = errors.New("plans: unlimited trial already used")
-	// ErrUnlimitedTrialDisabled means unlimited_plan.trial_enabled is off.
-	ErrUnlimitedTrialDisabled = errors.New("plans: unlimited trial is disabled")
-	// ErrUnlimitedAnnualDisabled means unlimited_plan.annual_enabled is off.
-	ErrUnlimitedAnnualDisabled = errors.New("plans: unlimited annual billing is disabled")
-	// ErrUnlimitedSubscriptionNotFound means the account has no Unlimited card subscription.
-	ErrUnlimitedSubscriptionNotFound = errors.New("plans: unlimited subscription not found")
-	// ErrUnlimitedPaymentIntentUsed means a Stripe payment intent is already bound to the other rail.
-	ErrUnlimitedPaymentIntentUsed = errors.New("plans: payment intent is already used on the other rail")
-	// ErrUnlimitedStripeSubscriptionActive means a live card subscription already exists.
+	ErrUnlimitedRevokeOrder              = errors.New("plans: revoke the latest unlimited period first")
+	ErrUnlimitedTrialUsed                = errors.New("plans: unlimited trial already used")
+	ErrUnlimitedTrialDisabled            = errors.New("plans: unlimited trial is disabled")
+	ErrUnlimitedAnnualDisabled           = errors.New("plans: unlimited annual billing is disabled")
+	ErrUnlimitedSubscriptionNotFound     = errors.New("plans: unlimited subscription not found")
+	ErrUnlimitedPaymentIntentUsed        = errors.New("plans: payment intent is already used on the other rail")
 	ErrUnlimitedStripeSubscriptionActive = errors.New("plans: unlimited stripe subscription is already active")
-	// ErrUnlimitedInvoiceAmount means a paid invoice does not match the trial, monthly, or annual price.
-	ErrUnlimitedInvoiceAmount = errors.New("plans: unlimited invoice amount does not match the subscription")
+	ErrUnlimitedInvoiceAmount            = errors.New("plans: unlimited invoice amount does not match the subscription")
 )
 
 // UnlimitedPaceError is returned by admission while the account is in the
@@ -322,19 +314,13 @@ type UnlimitedStatus struct {
 	// FairUseExceeded means covered requests are billed at normal rates:
 	// the optional period ceiling is used up, or the daily allowance is and
 	// the slow lane is off.
-	FairUseExceeded bool `json:"fair_use_exceeded"`
-	// SubscriptionStatus is the live card subscription status, when one exists.
+	FairUseExceeded    bool   `json:"fair_use_exceeded"`
 	SubscriptionStatus string `json:"subscription_status,omitempty"`
-	// RenewalDateUTC is the card subscription's current period end.
-	RenewalDateUTC string `json:"renewal_date_utc,omitempty"`
-	// CancelAtPeriodEnd is true when the card subscription will not renew.
-	CancelAtPeriodEnd bool `json:"cancel_at_period_end"`
-	// TrialActive means the card subscription is inside its trial window.
-	TrialActive bool `json:"trial_active"`
-	// TrialEndsUTC is the trial end, when TrialActive is set.
-	TrialEndsUTC string `json:"trial_ends_utc,omitempty"`
-	// TrialEligible means this account has not used the one trial and trials are on.
-	TrialEligible bool `json:"trial_eligible"`
+	RenewalDateUTC     string `json:"renewal_date_utc,omitempty"`
+	CancelAtPeriodEnd  bool   `json:"cancel_at_period_end"`
+	TrialActive        bool   `json:"trial_active"`
+	TrialEndsUTC       string `json:"trial_ends_utc,omitempty"`
+	TrialEligible      bool   `json:"trial_eligible"`
 }
 
 // SetUnlimitedPlanConfig installs unlimited_plan config at boot and on each
@@ -379,9 +365,8 @@ func (s *Store) ensureUnlimitedPlanTables(ctx context.Context) error {
 	if _, err := s.db.ExecContext(ctx, unlimitedPlanSchema); err != nil {
 		return fmt.Errorf("unlimited plan schema: %w", err)
 	}
-	// Fast-path: avoid taking a write lock on steady-state startups when both
-	// migrated columns are already present. Empty subscription tables do not
-	// raise the compat floor.
+	// Fast-path: avoid taking a write lock on steady-state startups when
+	// plan_fee_charges.agents is already present.
 	hasAgents, err := planFeeChargesHasColumn(ctx, s.db, "agents")
 	if err != nil {
 		return err
@@ -393,9 +378,11 @@ func (s *Store) ensureUnlimitedPlanTables(ctx context.Context) error {
 	if hasAgents && hasFunding {
 		return nil
 	}
-	// Fee rows written before agents existed represent 1 seat ($25, 2 slots).
-	// funding defaults to balance so those rows stay in prepaid spend. Neither
-	// ALTER records a compat floor.
+	// Fee rows written before agents existed represent 1 seat ($25, 2 slots),
+	// matching UnlimitedSlotsPerSeat = 2 so active buyers keep 2 slots and
+	// renew at $25 instead of being bumped to 2 seats ($50). Legacy agents=1
+	// rows stay rollback-safe under contract 11; floor 12 is recorded lazily
+	// only when a contract-12 feature (agents>1 or custom model) is exercised.
 	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		hasAgents, err := planFeeChargesHasColumn(ctx, conn, "agents")
 		if err != nil {
@@ -1038,8 +1025,9 @@ SELECT EXISTS(SELECT 1 FROM plan_idempotency_keys WHERE account_id = ? AND idemp
 		}
 		var liveStripe int
 		if err := conn.QueryRowContext(ctx, `
-SELECT EXISTS(SELECT 1 FROM unlimited_subscriptions
- WHERE account_id = ? AND status IN (`+unlimitedLiveStatusSQL+`))`, accountID).Scan(&liveStripe); err != nil {
+SELECT EXISTS(SELECT 1 FROM unlimited_subscriptions WHERE account_id = ?1 AND status IN (`+unlimitedLiveStatusSQL+`))
+    OR EXISTS(SELECT 1 FROM plan_fee_charges WHERE account_id = ?1 AND tier = 'unlimited' AND funding = ?2 AND period_end_ms > ?3 AND `+unrevokedFeeSQL+`)`,
+			accountID, UnlimitedFundingStripe, nowMs).Scan(&liveStripe); err != nil {
 			return fmt.Errorf("unlimited plan: stripe subscription lookup: %w", err)
 		}
 		if liveStripe == 1 {

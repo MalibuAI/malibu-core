@@ -1176,20 +1176,26 @@ func (s *Store) RevokeUnlimited(ctx context.Context, in RevokeUnlimitedInput, no
 	out := RevokeUnlimitedResult{AccountID: in.AccountID}
 	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		if in.IdempotencyKey != "" {
-			var n, restored, otherReason, minRestore, sameCharge int64
+			var n, restored, otherReason, balanceRows, minRestore, sameCharge, askedRestore int64
 			if err := conn.QueryRowContext(ctx, `
 SELECT COUNT(*), COALESCE(SUM(r.restore_credits), 0),
        COALESCE(SUM(CASE WHEN r.reason <> ? THEN 1 ELSE 0 END), 0),
-       COALESCE(MIN(CASE WHEN c.funding = 'balance' THEN r.restore_credits END), -1),
-       COALESCE(SUM(CASE WHEN r.charge_id = ? THEN 1 ELSE 0 END), 0)
+       COALESCE(SUM(CASE WHEN c.funding = 'balance' THEN 1 ELSE 0 END), 0),
+       COALESCE(MIN(CASE WHEN c.funding = 'balance' THEN r.restore_credits END), 0),
+       COALESCE(SUM(CASE WHEN r.charge_id = ? THEN 1 ELSE 0 END), 0),
+       COALESCE(MAX(r.idempotency_key <> ?), 0)
   FROM plan_fee_revocations r
   JOIN plan_fee_charges c ON c.id = r.charge_id
- WHERE r.account_id = ? AND r.idempotency_key = ?`,
-				in.Reason, in.ChargeID, in.AccountID, in.IdempotencyKey).Scan(&n, &restored, &otherReason, &minRestore, &sameCharge); err != nil {
+ WHERE r.account_id = ? AND (r.idempotency_key = ? OR r.idempotency_key = ? || char(31) || '1')`,
+				in.Reason, in.ChargeID, in.IdempotencyKey, in.AccountID, in.IdempotencyKey, in.IdempotencyKey).Scan(&n, &restored, &otherReason, &balanceRows, &minRestore, &sameCharge, &askedRestore); err != nil {
 				return fmt.Errorf("unlimited plan: revoke idempotency lookup: %w", err)
 			}
 			if n > 0 {
-				if otherReason != 0 || (minRestore >= 0 && in.RestoreCredits != (minRestore > 0)) {
+				restoreMismatch := in.RestoreCredits != (askedRestore == 1)
+				if balanceRows > 0 {
+					restoreMismatch = in.RestoreCredits != (minRestore > 0)
+				}
+				if otherReason != 0 || restoreMismatch {
 					return ErrPlanIdempotencyConflict
 				}
 				// A replay names the same charge as the keyed call.
@@ -1230,6 +1236,16 @@ SELECT EXISTS(SELECT 1 FROM plan_fee_charges
 		}
 		if n == 0 {
 			return ErrUnlimitedNotActive
+		}
+		if _, err := conn.ExecContext(ctx, `
+UPDATE unlimited_subscriptions SET status = 'canceled', updated_at_utc = ?
+ WHERE account_id = ? AND status IN (`+unlimitedLiveStatusSQL+`)
+   AND NOT EXISTS (
+     SELECT 1 FROM plan_fee_charges
+      WHERE account_id = unlimited_subscriptions.account_id AND tier = 'unlimited'
+        AND funding = ? AND period_end_ms > ? AND `+unrevokedFeeSQL+`)`,
+			nowUTC.Format(time.RFC3339Nano), in.AccountID, UnlimitedFundingStripe, nowUTC.UnixMilli()); err != nil {
+			return fmt.Errorf("unlimited plan: cancel card subscription after revoke: %w", err)
 		}
 		out.RevokedCount, out.RestoredCredits = n, restored
 		st, err := unlimitedStatusTx(ctx, conn, cfg, in.AccountID, nowUTC)
@@ -1377,12 +1393,16 @@ SELECT EXISTS(SELECT 1 FROM prepaid_stripe_payments WHERE account_id = ?)`, acco
 		case unlimitedRestoreUnused:
 			credits = unusedUnlimitedFee(f.price, f.startMs, f.endMs, nowMs)
 		}
+		key := idempotencyKey
 		if f.funding == UnlimitedFundingStripe {
 			credits = 0
+			if key != "" && mode != unlimitedRestoreNone {
+				key += "\x1f1"
+			}
 		}
 		if _, err := conn.ExecContext(ctx, `
 INSERT INTO plan_fee_revocations (charge_id, account_id, reason, restore_credits, actor, idempotency_key, created_at_utc)
-VALUES (?, ?, ?, ?, ?, ?, ?)`, f.id, accountID, reason, credits, actor, idempotencyKey, stamp); err != nil {
+VALUES (?, ?, ?, ?, ?, ?, ?)`, f.id, accountID, reason, credits, actor, key, stamp); err != nil {
 			return 0, 0, fmt.Errorf("unlimited plan: insert revocation: %w", err)
 		}
 		restored += credits

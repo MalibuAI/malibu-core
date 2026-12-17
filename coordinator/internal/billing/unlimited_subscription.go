@@ -559,6 +559,7 @@ SELECT account_id FROM unlimited_subscription_invoices WHERE stripe_invoice_id =
 				return ErrUnlimitedPaymentIntentUsed
 			}
 		}
+		noGrant := false
 		if kind == "trial" {
 			var existingSub string
 			err = conn.QueryRowContext(ctx, `
@@ -566,9 +567,8 @@ SELECT stripe_subscription_id FROM unlimited_subscription_invoices
  WHERE account_id = ? AND amount_cents = ? AND stripe_invoice_id <> ? LIMIT 1`,
 				in.AccountID, UnlimitedTrialFeeCents, in.InvoiceID).Scan(&existingSub)
 			if err == nil {
-				return &UnlimitedTrialUsedError{ExistingSubscriptionID: existingSub}
-			}
-			if !errors.Is(err, sql.ErrNoRows) {
+				noGrant = true
+			} else if !errors.Is(err, sql.ErrNoRows) {
 				return fmt.Errorf("unlimited plan: prior trial invoice lookup: %w", err)
 			}
 		}
@@ -586,6 +586,21 @@ SELECT status, account_id FROM unlimited_subscriptions WHERE stripe_subscription
 			return err
 		}
 		if revoked || (existingStatus == "canceled" && kind == "trial") {
+			noGrant = true
+		}
+		if !noGrant && kind == "trial" {
+			claim, cerr := claimUnlimitedTrialTx(ctx, conn, in.AccountID, in.CustomerID, "", now)
+			if errors.Is(cerr, errUnlimitedTrialConflict) {
+				return &UnlimitedTrialUsedError{ExistingSubscriptionID: in.SubscriptionID}
+			}
+			if cerr != nil {
+				return cerr
+			}
+			if claim == UnlimitedTrialConflict {
+				noGrant = true
+			}
+		}
+		if noGrant {
 			if _, err := conn.ExecContext(ctx, `
 INSERT INTO unlimited_subscription_invoices (
     stripe_invoice_id, stripe_subscription_id, account_id, charge_id, payment_intent_id, amount_cents, created_at_utc
@@ -633,15 +648,6 @@ SELECT EXISTS(SELECT 1 FROM plan_fee_charges WHERE account_id = ? AND tier = 'un
 		eventType := "subscribe"
 		if prior == 1 {
 			eventType = "renew"
-		}
-		if kind == "trial" {
-			claim, cerr := claimUnlimitedTrialTx(ctx, conn, in.AccountID, in.CustomerID, "", now)
-			if errors.Is(cerr, errUnlimitedTrialConflict) || claim == UnlimitedTrialConflict {
-				return &UnlimitedTrialUsedError{ExistingSubscriptionID: in.SubscriptionID}
-			}
-			if cerr != nil {
-				return cerr
-			}
 		}
 		model := unlimitedCoveredModel(cfg)
 		var firstCharge int64

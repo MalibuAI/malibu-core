@@ -173,6 +173,10 @@ func (s *Store) Ping(ctx context.Context) error {
 //   - email_notification_prefs / email_notification_log (tables,
 //     migrate.go emailNotificationsDDL; malibu-core#208). An older gateway
 //     ignores them and sends no mail.
+//   - device_authorizations / api_key_labels (tables, device_auth.go
+//     deviceAuthorizationsDDL; SPEC-006-R040, malibu-core#300). An older
+//     gateway ignores them: it serves no device routes, and its key list
+//     omits the label.
 //   - idx_quota_active_account_expires / idx_quota_active_expires
 //     (partial indexes over active rows, migrate.go
 //     quotaReservationsSweepIndexDDL). An older gateway ignores them. The
@@ -311,6 +315,9 @@ func (s *Store) Migrate(ctx context.Context) error {
 		return err
 	}
 	if _, err := s.db.ExecContext(ctx, emailNotificationsDDL); err != nil {
+		return err
+	}
+	if _, err := s.db.ExecContext(ctx, deviceAuthorizationsDDL); err != nil {
 		return err
 	}
 	// Stamp the schema version. We always insert v1 (preserves
@@ -1671,10 +1678,10 @@ func (s *Store) InvalidateAPIKeyAllowedModels(ctx context.Context, keyID string)
 
 func (s *Store) ListAPIKeys(ctx context.Context, accountID string) ([]storage.APIKeySummary, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT key_id, key_hash_prefix, status, created_at, revoked_at
-		FROM api_keys
-		WHERE account_id = ?
-		ORDER BY created_at ASC`, accountID)
+		SELECT k.key_id, k.key_hash_prefix, k.status, k.created_at, k.revoked_at, COALESCE(l.label, '')
+		FROM api_keys k LEFT JOIN api_key_labels l ON l.key_id = k.key_id
+		WHERE k.account_id = ?
+		ORDER BY k.created_at ASC`, accountID)
 	if err != nil {
 		return nil, err
 	}
@@ -1684,7 +1691,7 @@ func (s *Store) ListAPIKeys(ctx context.Context, accountID string) ([]storage.AP
 		var key storage.APIKeySummary
 		var created string
 		var revoked string
-		if err := rows.Scan(&key.KeyID, &key.KeyHashPrefix, &key.Status, &created, &revoked); err != nil {
+		if err := rows.Scan(&key.KeyID, &key.KeyHashPrefix, &key.Status, &created, &revoked, &key.Label); err != nil {
 			return nil, err
 		}
 		key.CreatedAt = decodeTime(created)

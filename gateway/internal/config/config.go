@@ -732,6 +732,34 @@ type FeaturesConfig struct {
 	TrustedPools             TrustedPoolsConfig       `yaml:"trusted_pools"`
 	EHBP                     EHBPConfig               `yaml:"ehbp"`
 	InstantSignup            InstantSignupConfig      `yaml:"instant_signup"`
+	DeviceAuth               DeviceAuthConfig         `yaml:"device_auth"`
+}
+
+// DeviceAuthConfig configures SPEC-006-R040 RFC 8628 device authorization
+// (/v1/auth/device/*, malibu-core#300): a CLI or agent gets an API key after
+// the buyer approves it in Console. Default-off.
+//
+// VerificationURI is the Console connect page shown to the buyer; the
+// user code is appended as ?code= for verification_uri_complete.
+// MaxLive caps live (unexpired) authorizations across all clients.
+// StartPerIPPerMinute and PollPerIPPerMinute bound start and poll per
+// client (an IPv4 address or an IPv6 /64); StartPerSubnetPerMinute bounds
+// start per IPv4 /24 or IPv6 /48. DecidePerAccountPerMinute bounds lookup
+// and approve per account (and, at three times the value, per client).
+// MaxActiveKeysPerAccount is the most active API keys an account may hold
+// for a device approval to add one. MaxLivePerSubnet caps live
+// authorizations started from one IPv4 /24 or IPv6 /48, so filling MaxLive
+// takes MaxLive/MaxLivePerSubnet subnets.
+type DeviceAuthConfig struct {
+	Enabled                   bool   `yaml:"enabled"`
+	VerificationURI           string `yaml:"verification_uri"`
+	MaxLive                   int    `yaml:"max_live"`
+	StartPerIPPerMinute       int    `yaml:"start_per_ip_per_minute"`
+	StartPerSubnetPerMinute   int    `yaml:"start_per_subnet_per_minute"`
+	PollPerIPPerMinute        int    `yaml:"poll_per_ip_per_minute"`
+	DecidePerAccountPerMinute int    `yaml:"decide_per_account_per_minute"`
+	MaxActiveKeysPerAccount   int    `yaml:"max_active_keys_per_account"`
+	MaxLivePerSubnet          int    `yaml:"max_live_per_subnet"`
 }
 
 // PublishPublicModelIDs reports whether GET /v1/models emits clean canonical
@@ -1005,6 +1033,16 @@ func Default() Config {
 		}, InstantSignup: InstantSignupConfig{
 			Enabled:    true,
 			ConsoleURL: "https://malibu.tech/console",
+		}, DeviceAuth: DeviceAuthConfig{
+			Enabled:                   false,
+			VerificationURI:           "https://malibu.tech/console/connect",
+			MaxLive:                   5000,
+			StartPerIPPerMinute:       10,
+			StartPerSubnetPerMinute:   30,
+			PollPerIPPerMinute:        60,
+			DecidePerAccountPerMinute: 30,
+			MaxActiveKeysPerAccount:   25,
+			MaxLivePerSubnet:          20,
 		}},
 		Notifications: DefaultNotificationsConfig(),
 		RouterBackend: RouterBackendConfig{
@@ -1429,6 +1467,15 @@ func (c Config) Validate() error {
 	}
 	if c.Quotas.WholesaleAccountConcurrency < 0 {
 		return fmt.Errorf("quotas.wholesale_account_concurrency must be >= 0")
+	}
+	if d := c.Features.DeviceAuth; d.Enabled {
+		parsed, err := url.Parse(strings.TrimSpace(d.VerificationURI))
+		if err != nil || parsed.Scheme != "https" || parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
+			return fmt.Errorf("features.device_auth.verification_uri must be an absolute https URL without query or fragment")
+		}
+		if d.MaxLive <= 0 || d.StartPerIPPerMinute <= 0 || d.StartPerSubnetPerMinute <= 0 || d.PollPerIPPerMinute <= 0 || d.DecidePerAccountPerMinute <= 0 || d.MaxActiveKeysPerAccount <= 0 || d.MaxLivePerSubnet <= 0 {
+			return fmt.Errorf("features.device_auth: max_live, max_live_per_subnet, max_active_keys_per_account and the per-minute limits must be > 0 when enabled")
+		}
 	}
 	if c.Quotas.ReaperIntervalHours < 1 {
 		return fmt.Errorf("quotas.reaper_interval_hours must be >= 1")

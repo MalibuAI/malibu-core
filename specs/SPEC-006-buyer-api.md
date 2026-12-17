@@ -1,7 +1,9 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.142 (2026-12-18, remaining X-Malibu-* response mirrors)
+**Version:** 0.9.143 (2026-12-18, RFC 8628 device authorization)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.54, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.143 (2026-12-18, Related: MalibuAI/malibu-core#300):** Add `SPEC-006-R040` and §6.6a: RFC 8628 device authorization behind `features.device_auth` (default off; enable once every gateway colour runs this binary and the Console connect page is live). A CLI or agent calls `POST /v1/auth/device/start`, the buyer approves the shown code on the Console connect page (`POST /v1/auth/device/lookup` and `/approve`, bearer-authenticated), and the client's next `POST /v1/auth/device/poll` returns a new API key for the buyer's account exactly once. Only the SHA-256 of the device code is stored, and no key is stored: the poll that collects the key inserts it in the same transaction that deletes the authorization. Approving needs an unrestricted key (`SPEC-052-R006`), revoking the approving key withdraws the approval, accounts hold at most `max_active_keys_per_account` active keys, and `GET /v1/keys` labels device keys with their client.
 
 **Change log v0.9.142 (2026-12-18, Related: MalibuAI/malibu-core#338):** `SPEC-006-R038` item 3 mirrors the remaining buyer-visible legacy response headers: `X-MacProvider-Streaming-Mode`, `-Model-Disclosure`, `-Pool-Manifest-Core-Digest`, `-Privacy-Class`, `-Privacy-Assurance`, `-Response-Encryption`, `-Requested-Privacy-Mode`, `-Effective-Privacy-Outcome`, `-Request-Encryption-Scope`, `-Relay-Blind-Retry-Action`, `-Dedupe` and `-Gateway-FirstByte-Unix-Ms` now also arrive as `X-Malibu-*` with every value copied, in gateway responses and the local privacy proxy; the legacy headers stay and are authoritative. `X-MacProvider-Receipt` stays unmirrored to keep the SPEC-015 AC-15 edge header budget. Item 5: CORS exposes only the original four mirrors, so no header becomes newly readable by browser scripts. Item 6: an explicit `owned_by: macprovider` (any case) in static routed or media model config reports `malibu`, like discovery; every other operator value is kept.
 
@@ -759,6 +761,9 @@ changing them:
   route responses and gateway-owned `X-Malibu-*` response namespace
   (§5.4.8, v0.9.136, `Related: MalibuAI/malibu-core#294`,
   `MalibuAI/malibu-core#338`).
+- `SPEC-006-R040` — RFC 8628 device authorization: a CLI or agent gets a
+  revocable API key after the buyer approves its user code in Console
+  (§6.6a, v0.9.143, `Related: MalibuAI/malibu-core#300`).
 - `SPEC-006-R036` — Signed RAM-only dynamic gateway runtime policy plane:
   decoupled operational tuning knobs (`macprovider.gateway-policy.v1`),
   domain-separated Ed25519 verification, monotonic anti-rollback, enclave
@@ -3833,6 +3838,89 @@ Multi-instance deployments after the D1 storage migration MUST honor the same bo
 Revocation MUST NOT reveal the full key.
 
 Key issuance records MUST be immutable.
+
+### 6.6a Device authorization (`SPEC-006-R040`)
+
+RFC 8628 device authorization lets a CLI or agent that cannot open a browser
+callback get an API key: the client shows a short code, the buyer approves it
+in Console, and the client's next poll receives the key. The flow is behind
+`features.device_auth.enabled` (default off); while it is off all four routes
+answer 404. Every response carries `Cache-Control: no-store`.
+
+1. `POST /v1/auth/device/start` (no auth). Body `{"client_name"}` (optional,
+   1-64 characters of `a-z 0-9 . _ -` starting with a letter or digit,
+   case-folded; default `cli`). Response 200:
+   `device_code` (`mdc_` + 32 random bytes, base64url), `user_code`
+   (`XXXX-XXXX`, eight characters drawn uniformly from
+   `BCDFGHJKLMNPQRSTVWXZ`), `verification_uri`
+   (`features.device_auth.verification_uri`, absolute https, no query),
+   `verification_uri_complete` (the same with `?code=<user_code>`),
+   `expires_in` 600 and `interval` 5. Refusals: 400 `invalid_client_name`;
+   429 `rate_limited` with `Retry-After` over `start_per_ip_per_minute` per
+   client IP; 503 `device_auth_busy` with `Retry-After: 60` when `max_live`
+   unexpired authorizations already exist (nothing is stored). The per-IP limits
+   key an IPv4 address or an IPv6 /64; start also has
+   `start_per_subnet_per_minute` per IPv4 /24 or IPv6 /48, and a /24 or /48
+   may hold at most `max_live_per_subnet` (default 20) live authorizations
+   (429 `rate_limited`), so filling `max_live` takes many networks.
+2. `POST /v1/auth/device/lookup` (Console bearer). Body `{"user_code"}`,
+   matched case-insensitively with dashes and spaces ignored. Returns
+   `user_code`, `client_name`, `requested_at`, `requested_from_network`
+   (the IPv4 /24 or IPv6 /48 that called start; never the full address) and
+   `expires_in` for a live pending authorization. `client_name` is chosen by whoever called start, so the
+   Console page shows the time and network and asks the buyer to approve only a
+   code they started themselves.
+3. `POST /v1/auth/device/approve` (Console bearer). Body
+   `{"user_code", "decision": "approve" | "deny"}`. Binds the caller's account
+   (which must be active) to a live pending authorization, or denies it, once.
+   No key is minted here. Approving needs an unrestricted key, as rotation
+   does (`SPEC-052-R006`): a key with a budget, model allowlist, spend alert
+   or non-standard default trust tier gets 403 `device_approve_restricted_key`
+   (denying stays open to it), and 503 `key_budgets_unavailable` when the
+   coordinator cannot say. Approval runs under the account's key-management
+   lock. 409 `too_many_api_keys` when the account already holds
+   `max_active_keys_per_account` (default 25) active keys. Lookup and approve
+   share `decide_per_account_per_minute` per account, and three times that per
+   client IP (429 `rate_limited`). An unknown, expired,
+   decided or malformed code answers 404 `device_code_not_found`; 400
+   `invalid_decision` for any other decision. Audit event
+   `device_authorization_decided` records status, client name and the
+   approving key ID.
+4. `POST /v1/auth/device/poll` (no auth). JSON `{"device_code"}` or the RFC
+   form body (`grant_type=urn:ietf:params:oauth:grant-type:device_code`,
+   `device_code`). Errors use the RFC 6749 §5.2 shape `{"error": ...}`:
+   `authorization_pending` (400, with `interval`); `slow_down` (400, the
+   interval grows by 5 s up to 60 s, when a poll arrives more than 1 s before
+   the current interval has passed since the previous poll; 429 when the
+   client IP exceeds `poll_per_ip_per_minute`); `access_denied` (denied, or
+   the approving account is no longer active); `expired_token` (past
+   `expires_in`, approved or not); `invalid_request` (no `device_code`);
+   `invalid_grant` (malformed, unknown or already collected; answered from a
+   read without taking the database write lock); `unsupported_grant_type`.
+   `access_denied` also covers an approval withdrawn before collection: the
+   approving key was revoked or gained a model allowlist or non-standard
+   trust tier, or the account reached `max_active_keys_per_account`. A
+   coordinator budget added to the approving key after the approval does not
+   withdraw it; revoke the key to withdraw. On approval it answers 200
+   with `access_token` and `api_key` (the same new key), `token_type:
+   Bearer`, `key_id`, `key_prefix` and `client_name`.
+
+Secrets: only the SHA-256 of the device code is stored, and the key is never
+stored. The approved poll generates the key and, in one `BEGIN IMMEDIATE`
+transaction, re-checks that the authorization is approved and unexpired, that
+its account is active, that the approving key is still active with no model
+allowlist or non-standard trust tier, and that the account is under its key
+limit, inserts the key (with its
+`api_key_allowed_models` row, like every key-creation path, and an
+`api_key_labels` row naming the client) and deletes the authorization. A device code therefore yields at most one key, however many
+polls race; an expired or denied poll also deletes the row. Neither the device
+code nor the key appears in logs or audit payloads; audit event
+`api_key_minted_via_device` records key ID, key prefix and client name. The
+minted key is an ordinary unrestricted account key: `GET /v1/keys` lists it
+with `label` set to the client name, and it is revoked like any other (§6.6).
+If the key response is lost after the commit, a retried poll gets
+`invalid_grant`; the key stays listed and can be revoked. Expired rows are deleted by the start
+transaction and by the gateway's periodic auth-state pruner.
 
 ### 6.7 Auth failure semantics
 

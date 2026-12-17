@@ -32,11 +32,15 @@ type readStmtKey struct {
 // payable view.
 //
 // Nothing is prepared while a transaction is open. DB.PrepareContext takes a
-// pool connection of its own, and the read pool can be a single connection
-// that the transaction already holds, so preparing there would wait forever.
+// pool connection of its own, and without a separate read pool reads run on
+// the store's single-connection pool, which the transaction already holds, so
+// preparing there would wait forever.
 // A query that misses inside a transaction runs unprepared, as before, and
 // is recorded; the next cached read prepares the recorded queries before it
 // begins its transaction.
+//
+// Call Store.SetReadDB before the first read: entries for a replaced pool
+// keep their slots until the Store is dropped.
 type readStmtCache struct {
 	mu     sync.Mutex
 	m      map[readStmtKey]*sql.Stmt
@@ -93,6 +97,11 @@ func (c *readStmtCache) prepareWanted(ctx context.Context, db *sql.DB) {
 
 // cachedReadTx is a read transaction whose queries use the Store's prepared
 // statement cache. It satisfies sqlQueryer.
+//
+// A cached statement is one compiled statement per connection: close the rows
+// of a query before running the same query text again in the same
+// transaction, or the second run resets the first's cursor. Every current
+// caller reads its rows to the end and closes them before the next query.
 type cachedReadTx struct {
 	tx    *sql.Tx
 	db    *sql.DB

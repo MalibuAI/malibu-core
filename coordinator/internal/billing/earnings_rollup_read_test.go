@@ -2,11 +2,17 @@ package billing
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"math/rand"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/augstar/macprovider-coordinator/internal/requestlog"
+	"github.com/augstar/macprovider-coordinator/internal/sqliteutil"
 )
 
 // The live-read statements take every gap as one bound JSON array. Each gap
@@ -123,13 +129,14 @@ UPDATE ledger_request_credits SET provider_credits = provider_credits + 1
 	}
 }
 
-// The coordinator's billing store runs on a one-connection pool. Preparing a
-// statement while a read transaction holds that connection would wait
-// forever, so a read must finish and later reads must use the cache.
+// Without a separate read pool, the billing store reads on its one-connection
+// writer pool. Preparing a statement while a read transaction holds that
+// connection would wait forever, so a read must finish and later reads must
+// use the cache.
 func TestProviderEarningsReadStatementCacheOnSingleConnectionPool(t *testing.T) {
 	_, store := newRequestAndBillingStores(t)
 	if got := store.reader().Stats().MaxOpenConnections; got != 1 {
-		t.Fatalf("fixture pool max open connections=%d, want the production single connection", got)
+		t.Fatalf("fixture pool max open connections=%d, want the single-connection writer pool", got)
 	}
 	insertRollupCredit(t, store.db, rollupCredit{requestID: "c-1", provider: "p", ts: "2026-09-16T01:00:00.000000000Z", model: "m", credits: 5})
 	drainRollup(t, store)
@@ -182,5 +189,134 @@ func TestReadStmtCacheIsBounded(t *testing.T) {
 	}
 	if len(store.readStmts.m) != readStmtCacheMax {
 		t.Fatalf("cache prepared %d statements, want it filled to %d", len(store.readStmts.m), readStmtCacheMax)
+	}
+}
+
+// Settled rollups across many gaps: the multi-gap statement must return,
+// per hour and model, what an independent per-gap query with the old
+// omitted-predicate bounds returns, including the open leading and trailing
+// gaps.
+func TestEarningsLiveRollupReadAcrossGapsMatchesPerGapQuery(t *testing.T) {
+	_, store := newRequestAndBillingStores(t)
+	rng := rand.New(rand.NewSource(9))
+	start := time.Date(2026, 9, 10, 0, 0, 0, 0, time.UTC)
+	for i := 0; i < 300; i++ {
+		hour := earningsHourKey(start.Add(time.Duration(rng.Intn(96)) * time.Hour))
+		fault := "none"
+		if rng.Intn(4) == 0 {
+			fault = "breaker_qualifying"
+		}
+		n := int64(1 + rng.Intn(5))
+		if _, err := store.db.Exec(`
+INSERT OR IGNORE INTO ledger_settled_rollups(settlement_id, provider_id, hour_utc, model, fault_flag, credit_count, gross_credits, provider_credits, operator_credits, min_ts_utc, max_ts_utc)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`, i, []string{"p-a", "p-b"}[rng.Intn(2)], hour, []string{"m-a", "m-b"}[rng.Intn(2)], fault, n, 10*n, 9*n, hour+":00:00Z", hour+":59:59Z"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Clean hours at random; gaps are the runs between them.
+	var gaps []earningsGap
+	lo := ""
+	for h := 0; h < 96; h++ {
+		if rng.Intn(3) != 0 {
+			continue
+		}
+		hour := earningsHourKey(start.Add(time.Duration(h) * time.Hour))
+		if lo != hour {
+			gaps = append(gaps, earningsGap{lo: lo, hi: hour})
+		}
+		lo = earningsHourKey(start.Add(time.Duration(h+1) * time.Hour))
+	}
+	gaps = append(gaps, earningsGap{lo: lo})
+	if len(gaps) < 10 || gaps[0].lo != "" || gaps[len(gaps)-1].hi != "" {
+		t.Fatalf("fixture gaps not interleaved: %d", len(gaps))
+	}
+	ctx := context.Background()
+	for _, provider := range []string{"p-a", "p-b", "p-none"} {
+		got, err := computeEarningsBucketsInGaps(ctx, store.db, provider, gaps)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := earningsBuckets{}
+		for _, g := range gaps {
+			q := `SELECT hour_utc, model, SUM(credit_count), SUM(provider_credits), SUM(CASE WHEN fault_flag != 'none' THEN credit_count ELSE 0 END) FROM ledger_settled_rollups WHERE provider_id = ?`
+			args := []any{provider}
+			if g.lo != "" {
+				q += ` AND hour_utc >= ?`
+				args = append(args, g.lo)
+			}
+			if g.hi != "" {
+				q += ` AND hour_utc < ?`
+				args = append(args, g.hi)
+			}
+			rows, err := store.db.Query(q+` GROUP BY 1, 2`, args...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for rows.Next() {
+				var hour, model string
+				var a earningsBucketAgg
+				if err := rows.Scan(&hour, &model, &a.payableCount, &a.payableCredits, &a.faultCount); err != nil {
+					t.Fatal(err)
+				}
+				want.add(hour, model, func(x *earningsBucketAgg) { *x = a })
+			}
+			if err := rows.Close(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if fmt.Sprint(got) != fmt.Sprint(want) {
+			t.Fatalf("%s: multi-gap rollup read=%v per-gap=%v", provider, got, want)
+		}
+		if provider != "p-none" && len(want) == 0 {
+			t.Fatalf("%s: fixture put no rollups in any gap", provider)
+		}
+	}
+}
+
+// Production reads go through a read-only pool of several connections
+// (SetReadDB). Reads on that pool must equal the view and use the cache.
+func TestProviderEarningsReadStatementCacheOnReadOnlyPool(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "pool.db")
+	reqStore, err := requestlog.OpenStore(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reqStore.Close() })
+	store, err := NewStore(reqStore.DB())
+	if err != nil {
+		t.Fatal(err)
+	}
+	readDB, err := sql.Open("sqlite", sqliteutil.ReadOnlyDSN(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = readDB.Close() })
+	readDB.SetMaxOpenConns(4)
+	store.SetReadDB(readDB)
+	for i := 0; i < 24; i += 2 {
+		insertRollupCredit(t, store.db, rollupCredit{requestID: fmt.Sprintf("r-%d", i), provider: "p", ts: sqliteTimeText(time.Date(2026, 9, 16, i, 5, 0, 0, time.UTC)), model: "m", credits: int64(i + 1)})
+	}
+	drainRollup(t, store)
+	insertRollupCredit(t, store.db, rollupCredit{requestID: "late", provider: "p", ts: "2026-09-16T07:00:00.000000000Z", model: "m", credits: 100})
+	wins := rollupTestWindows(time.Date(2026, 9, 16, 0, 0, 0, 0, time.UTC))
+	var wg sync.WaitGroup
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 5; i++ {
+				if _, ok, err := store.providerEarningsFromRollup(context.Background(), "p", wins[0]); err != nil || !ok {
+					t.Errorf("concurrent read: ok=%v err=%v", ok, err)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	checkRollupMatchesView(t, store, []string{"p"}, wins)
+	store.readStmts.mu.Lock()
+	defer store.readStmts.mu.Unlock()
+	if _, ok := store.readStmts.m[readStmtKey{db: readDB, query: earningsLivePayableSQL}]; !ok {
+		t.Fatal("live payable statement not cached on the read pool")
 	}
 }

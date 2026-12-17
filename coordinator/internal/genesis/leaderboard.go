@@ -1387,15 +1387,23 @@ SELECT runtime_source
  LIMIT 1`
 
 func loadIdentityRuntimeSources(ctx context.Context, db *sql.DB, candidates map[string]*providerCandidate) error {
-	// One compiled statement for every candidate of this refresh.
-	stmt, err := db.PrepareContext(ctx, identityRuntimeSourceSQL)
-	if err != nil {
-		return err
-	}
-	defer stmt.Close()
+	// One compiled statement for every candidate of this refresh, prepared
+	// only once a candidate needs it.
+	var stmt *sql.Stmt
+	defer func() {
+		if stmt != nil {
+			_ = stmt.Close()
+		}
+	}()
 	for pid, c := range candidates {
 		if strings.TrimSpace(c.runtimeSource) != "" {
 			continue
+		}
+		if stmt == nil {
+			var err error
+			if stmt, err = db.PrepareContext(ctx, identityRuntimeSourceSQL); err != nil {
+				return err
+			}
 		}
 		var rs string
 		err := stmt.QueryRowContext(ctx, pid).Scan(&rs)

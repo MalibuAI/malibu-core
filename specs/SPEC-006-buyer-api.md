@@ -1,7 +1,9 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.140 (2026-12-17, operator `/admin/metrics`)
+**Version:** 0.9.141 (2026-12-17, one TEE route origin rule)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.54, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.141 (2026-12-17, Related: MalibuAI/malibu-core#347):** Define the TEE route origin once (§5.4.7 item 2): the scheme, host and port of `ehbp_upstream_url`, with scheme and host case-insensitive, an omitted port read as the scheme's default (`443`/`80`), path and fragment ignored, and a non-ASCII host never matching. `X-Malibu-Trust: tee` and `zdr`, `X-Malibu-Sort: privacy` and the `X-Malibu-TEE` header (§5.4.8) all use it, so `https://h` and `https://h:443` are now the same TEE leg (before, that mismatch was refused or left unmarked). Other differences still fail closed.
 
 **Change log v0.9.140 (2026-12-17):** Add operator-bearer `GET /admin/metrics`. It serves the same Prometheus text as `/metrics` does for an operator-authorized caller, for deployments whose edge forwards `/admin/*` but not `/metrics`. Only the operator bearer is accepted: any caller without it gets `401` whatever the method, a direct loopback caller included (unlike `/metrics`). An operator using another method gets `405`. The response is `Cache-Control: no-store`. `/metrics` itself is unchanged.
 
@@ -2361,7 +2363,7 @@ NOT establish image qualification.
    - `privacy` MUST restrict candidate models and upstream selection strictly to
      attested Intel TDX TEE routes (`ehbp_enabled` with configured
      `ehbp_upstream_url`, with EHBP enabled on the gateway); only upstream legs
-     on the scheme and host of `ehbp_upstream_url` may receive the request,
+     on the TEE route origin (§5.4.7 item 2) may receive the request,
      including on failover. The prompt reaches the gateway in plaintext over
      TLS; use EHBP for end-to-end encryption. It fails closed with HTTP 400
      `privacy_mode_unsatisfied` if no attested TEE route is eligible; it MUST
@@ -2400,8 +2402,15 @@ empty or unknown value is `400` `invalid_trust_header`.
    gateway, else the route whose id is exactly the model's canonical id with
    `-tee` appended, when that is a TEE route.
    The resolved route is dispatched and billed. Only upstream legs on the
-   scheme and host of its `ehbp_upstream_url` that serve the billed model may
-   receive the request, including on failover (item 10). A key's
+   route's TEE route origin that serve the billed model may receive the
+   request, including on failover (item 10). The TEE route origin is the
+   scheme, host and port of `ehbp_upstream_url`: scheme and host compare
+   case-insensitively (an IPv6 zone keeps its case), an omitted port is the
+   scheme's default (`443` for `https`, `80` for `http`), and path and
+   fragment are ignored, so every path on that origin counts as the TEE
+   route. A host with non-ASCII characters never matches (write it as
+   punycode). Any other difference (another port spelling, a trailing dot)
+   is a different origin. A key's
    `allowed_models` is checked against the resolved route. An EHBP request is served only through the TEE
    route of its `X-Malibu-Model` (the client encrypted to that route's key, so
    no `-tee` resolution applies).
@@ -2474,8 +2483,8 @@ and idempotent replays omit it).
 | `attestation` | `client-verify`, `none` | `client-verify` (sealed only): the body was encrypted to a key bound to the route's Intel TDX attestation at `/v1/ehbp/attestation`, which a client verifies itself (SPEC-054 §5). The gateway never sends `verified`; SDKs report their own verification result separately and do not rewrite this header. `none` (plain HTTPS): the plaintext crossed the gateway, so the route's attestation says nothing about this request's path. |
 | `upstream` | `tls-unmeasured` | Inside the enclave the decrypted request goes over TLS to an inference host whose code is not measured. `gpu-tee-attested` is reserved for GPU-TEE attestation (malibu-core#18). |
 
-A plaintext request carries it only when the leg that served it has the
-scheme and host of the model's `ehbp_upstream_url`; a `-tee` model that fails
+A plaintext request carries it only when the leg that served it is on the
+model's TEE route origin (§5.4.7 item 2); a `-tee` model that fails
 over to another leg, a seller-served response, a provider-boundary EHBP
 response, an error response and every other route carry none. On the TEE
 EHBP path `X-Malibu-EHBP-Boundary` is always `proxy`. The value has no host, supplier or

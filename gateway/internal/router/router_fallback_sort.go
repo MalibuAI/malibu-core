@@ -7,7 +7,6 @@ import (
 	"errors"
 	"math"
 	"net/http"
-	"net/url"
 	"strings"
 	"sync"
 
@@ -169,24 +168,17 @@ func (s *Server) isAttestedTEERoute(model string) bool {
 }
 
 // privacyTargets keeps only the upstream legs served by the model's TEE
-// route (same scheme and host as its EHBP upstream). Under
+// route (same origin as its EHBP upstream, teeOrigin). Under
 // X-Malibu-Sort: privacy a plaintext prompt must never reach another leg,
 // including verified-equivalent failover legs.
 func privacyTargets(modelCfg config.RouterBackendModelConfig, targets []routedUpstreamTarget) []routedUpstreamTarget {
-	if !isTEERoutedModel(modelCfg) {
-		return nil
-	}
-	teeURL, err := url.Parse(strings.TrimSpace(modelCfg.EHBPUpstreamURL))
-	if err != nil || teeURL.Host == "" {
+	tee, ok := teeRouteOriginFor(modelCfg)
+	if !ok {
 		return nil
 	}
 	out := make([]routedUpstreamTarget, 0, len(targets))
 	for _, t := range targets {
-		u, err := url.Parse(t.baseURL)
-		if err != nil {
-			continue
-		}
-		if strings.EqualFold(u.Scheme, teeURL.Scheme) && strings.EqualFold(u.Host, teeURL.Host) {
+		if tee.matches(t.baseURL) {
 			out = append(out, t)
 		}
 	}

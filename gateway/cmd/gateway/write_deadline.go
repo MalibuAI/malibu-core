@@ -48,6 +48,10 @@ func resolveWriteStall(flagValue string, getenv func(string) string) (time.Durat
 // that cannot make progress for stall fails; net/http then cancels the
 // request context, so the handler's normal client-gone path runs.
 //
+// The gateway serves HTTP/1.1 only, where a write deadline is per
+// connection and one request runs on it at a time. Writers that do not
+// support deadlines (tests' recorders) make arming a no-op.
+//
 // A handler that sets its own write deadline through http.ResponseController
 // keeps it: from then on this wrapper leaves the deadline alone (clearing it
 // with the zero time hands control back).
@@ -73,7 +77,7 @@ func withWriteStallDeadline(next http.Handler, stall time.Duration) http.Handler
 
 type stallDeadlineWriter struct {
 	http.ResponseWriter
-	rc    *http.ResponseController
+	rc       *http.ResponseController
 	stall    time.Duration
 	owned    atomic.Bool
 	hijacked atomic.Bool

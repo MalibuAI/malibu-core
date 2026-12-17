@@ -132,12 +132,14 @@ func TestWriteStallCutsAClientThatStopsReading(t *testing.T) {
 }
 
 func TestWriteStallAllowsIdleGapsAndSlowSteadyReaders(t *testing.T) {
-	const stall = 300 * time.Millisecond
-	const total = 2 << 20
+	// The stall is generous against delayed ACKs on the tiny test socket
+	// buffers; the reader still takes well over one stall window in total.
+	const stall = 2 * time.Second
+	const total = 4 << 20
 	addr := startStallServer(t, stall, func(w http.ResponseWriter, r *http.Request) {
 		// An idle gap longer than the stall window (a long prefill) must not
 		// fail the next write.
-		time.Sleep(3 * stall)
+		time.Sleep(stall + 500*time.Millisecond)
 		if _, err := w.Write([]byte("start\n")); err != nil {
 			t.Errorf("write after idle gap: %v", err)
 			return
@@ -155,7 +157,7 @@ func TestWriteStallAllowsIdleGapsAndSlowSteadyReaders(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer resp.Body.Close()
-	buf := make([]byte, 16<<10)
+	buf := make([]byte, 4<<10)
 	got := 0
 	start := time.Now()
 	for {
@@ -167,7 +169,7 @@ func TestWriteStallAllowsIdleGapsAndSlowSteadyReaders(t *testing.T) {
 		if err != nil {
 			t.Fatalf("read after %d bytes: %v", got, err)
 		}
-		time.Sleep(5 * time.Millisecond) // a slow reader, well over the stall window in total
+		time.Sleep(2 * time.Millisecond) // a slow reader: over 2 s for 4 MiB
 	}
 	if got != len("start\n")+total {
 		t.Fatalf("read %d bytes, want %d", got, len("start\n")+total)

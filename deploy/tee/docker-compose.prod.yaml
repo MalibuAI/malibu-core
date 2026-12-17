@@ -563,6 +563,7 @@ services:
     ports:
       - "443:443"
       - "8080:8080"
+    stop_grace_period: 75s
     environment:
       XDG_DATA_HOME: /data
       XDG_CONFIG_HOME: /tmp/caddy-config
@@ -603,7 +604,7 @@ services:
       netns:
         condition: service_started
     network_mode: service:netns
-    stop_grace_period: 60s
+    stop_grace_period: 75s
     environment:
       GOMEMLIMIT: "1024MiB"
       MACPROVIDER_GATEWAY_SHUTDOWN_DRAIN_SECONDS: "45"
@@ -691,6 +692,7 @@ services:
       netns:
         condition: service_started
     network_mode: service:netns
+    stop_grace_period: 75s
     environment:
       TEE_ROUTER_LISTEN: 127.0.0.1:18443
       TEE_ROUTER_UPSTREAM_URL: ${TEE_ROUTER_UPSTREAM_URL:?required}

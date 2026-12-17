@@ -159,10 +159,11 @@ ALLOWED_KEYS = {
     "config-init": HARDENING | {"image", "entrypoint", "command", "environment", "volumes", "network_mode"},
     "netns": HARDENING | {"image", "networks"},
     "caddy": HARDENING
-    | {"image", "command", "user", "environment", "depends_on", "ports", "volumes", "networks", "cap_add", "tmpfs"},
+    | {"image", "command", "user", "environment", "depends_on", "ports", "volumes", "networks", "cap_add", "tmpfs",
+       "stop_grace_period"},
     "gateway": HARDENING
     | {"image", "command", "depends_on", "network_mode", "environment", "volumes", "tmpfs", "stop_grace_period"},
-    "tee-router": HARDENING | {"image", "depends_on", "network_mode", "environment", "volumes", "tmpfs"},
+    "tee-router": HARDENING | {"image", "depends_on", "network_mode", "environment", "volumes", "tmpfs", "stop_grace_period"},
     "db-import": HARDENING | {"image", "command", "depends_on", "networks", "environment", "volumes", "tmpfs"},
 }
 # Services that run another service's pinned image (a YAML alias in the file).
@@ -237,11 +238,14 @@ TEE_ROUTER_LITERAL_ENV = {
 TEE_ROUTER_REF_ENV = {"TEE_ROUTER_UPSTREAM_URL", "TEE_ROUTER_UPSTREAM_API_KEY", "TEE_ROUTER_INBOUND_TOKEN"}
 TEE_ROUTER_HASH_ENV = {"TEE_ROUTER_CONFINEMENT_HASH", "TEE_ROUTER_BINARY_ZDR_PROOF_SHA256"}
 TEE_ROUTER_ENV = set(TEE_ROUTER_LITERAL_ENV) | TEE_ROUTER_REF_ENV | TEE_ROUTER_HASH_ENV
-# The gateway drains in-flight HTTP for SHUTDOWN_DRAIN_SECONDS after SIGTERM;
-# the container stop grace period must outlast it so Docker does not SIGKILL
-# the process mid-drain (Docker's default grace is 10s).
+# The gateway drains in-flight HTTP for SHUTDOWN_DRAIN_SECONDS after SIGTERM,
+# then waits up to 25s for seller reports (gateway/cmd/gateway/main.go). The
+# stop grace period must outlast both (45s + 25s + margin), and the services in
+# front of it (caddy) and beside it (tee-router, 15s drain) get the same grace
+# so Docker's 10s default does not cut proxied requests first.
 GATEWAY_LITERAL_ENV = {"GOMEMLIMIT": "1024MiB", "MACPROVIDER_GATEWAY_SHUTDOWN_DRAIN_SECONDS": "45"}
-GATEWAY_STOP_GRACE_PERIOD = "60s"
+STOP_GRACE_PERIOD = "75s"
+STOP_GRACE_SERVICES = ("caddy", "gateway", "tee-router")
 GATEWAY_ENV = {
     "GOMEMLIMIT",
     "MACPROVIDER_GATEWAY_SHUTDOWN_DRAIN_SECONDS",
@@ -713,8 +717,9 @@ def check(
     for key, want in GATEWAY_LITERAL_ENV.items():
         if gw_env.get(key) != want:
             errors.append(f"gateway: {key} must be {want!r}")
-    if services["gateway"].get("stop_grace_period") != GATEWAY_STOP_GRACE_PERIOD:
-        errors.append(f"gateway: stop_grace_period must be {GATEWAY_STOP_GRACE_PERIOD!r}")
+    for name in STOP_GRACE_SERVICES:
+        if services[name].get("stop_grace_period") != STOP_GRACE_PERIOD:
+            errors.append(f"{name}: stop_grace_period must be {STOP_GRACE_PERIOD!r}")
 
     # --- db-import ----------------------------------------------------------------
     di_env = _env(services["db-import"])
@@ -1318,6 +1323,7 @@ services:
     image: caddy:2.11.9-alpine@sha256:fc9cbc100585871d18d4e451cca7021785c90a7006087427ae5ceb3e4efe6424
     command: ["caddy", "run", "--adapter", "caddyfile", "--config", "/etc/malibu/Caddyfile"]
     user: "65532:65532"
+    stop_grace_period: 75s
     environment:
       XDG_CONFIG_HOME: /tmp/caddy-config
       XDG_DATA_HOME: /tmp/caddy-data
@@ -1374,7 +1380,7 @@ services:
       netns:
         condition: service_started
     network_mode: service:netns
-    stop_grace_period: 60s
+    stop_grace_period: 75s
     environment:
       GOMEMLIMIT: "1024MiB"
       MACPROVIDER_GATEWAY_SHUTDOWN_DRAIN_SECONDS: "45"
@@ -1463,6 +1469,7 @@ services:
         condition: service_started
     # Same namespace as the gateway: listens on loopback only.
     network_mode: service:netns
+    stop_grace_period: 75s
     environment:
       TEE_ROUTER_LISTEN: 127.0.0.1:18443
       TEE_ROUTER_UPSTREAM_URL: ${TEE_ROUTER_UPSTREAM_URL:?required}
@@ -1661,8 +1668,14 @@ def check_prod(
     for key, want in GATEWAY_LITERAL_ENV.items():
         if prod_gw_env.get(key) != want:
             errors.append(f"docker-compose.prod.yaml: gateway: {key} must be {want!r}")
-    if services["gateway"].get("stop_grace_period") != GATEWAY_STOP_GRACE_PERIOD:
-        errors.append(f"docker-compose.prod.yaml: gateway: stop_grace_period must be {GATEWAY_STOP_GRACE_PERIOD!r}")
+    for name in STOP_GRACE_SERVICES:
+        if services[name].get("stop_grace_period") != STOP_GRACE_PERIOD:
+            errors.append(f"docker-compose.prod.yaml: {name}: stop_grace_period must be {STOP_GRACE_PERIOD!r}")
+    for name, svc in services.items():
+        if isinstance(svc, dict) and "stop_signal" in svc:
+            errors.append(f"docker-compose.prod.yaml: {name}: stop_signal must not be set")
+        if name not in STOP_GRACE_SERVICES and isinstance(svc, dict) and "stop_grace_period" in svc:
+            errors.append(f"docker-compose.prod.yaml: {name}: stop_grace_period is only allowed on {list(STOP_GRACE_SERVICES)}")
     if services["tee-router"].get("network_mode") != "service:netns":
         errors.append("docker-compose.prod.yaml: tee-router: network_mode must be 'service:netns'")
     if services["config-init"].get("network_mode") != "none":

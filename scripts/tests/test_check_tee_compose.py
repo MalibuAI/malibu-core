@@ -297,8 +297,10 @@ CASES = [
     Case("gateway extra env", setenv("gateway", "GATEWAY_DEBUG", "1"), "gateway: environment must be exactly"),
     Case("gateway wrong gomemlimit", setenv("gateway", "GOMEMLIMIT", "512MiB"), "gateway: GOMEMLIMIT must be '1024MiB'"),
     Case("gateway wrong shutdown drain", setenv("gateway", "MACPROVIDER_GATEWAY_SHUTDOWN_DRAIN_SECONDS", "360"), "gateway: MACPROVIDER_GATEWAY_SHUTDOWN_DRAIN_SECONDS must be '45'"),
-    Case("gateway missing stop grace", delkey("gateway", "stop_grace_period"), "gateway: stop_grace_period must be '60s'"),
-    Case("gateway short stop grace", setkey("gateway", "stop_grace_period", "10s"), "gateway: stop_grace_period must be '60s'"),
+    Case("gateway missing stop grace", delkey("gateway", "stop_grace_period"), "gateway: stop_grace_period must be '75s'"),
+    Case("gateway short stop grace", setkey("gateway", "stop_grace_period", "10s"), "gateway: stop_grace_period must be '75s'"),
+    Case("caddy missing stop grace", delkey("caddy", "stop_grace_period"), "caddy: stop_grace_period must be '75s'"),
+    Case("tee-router short stop grace", setkey("tee-router", "stop_grace_period", "10s"), "tee-router: stop_grace_period must be '75s'"),
     Case("tee-router key file", setenv("tee-router", "TEE_ROUTER_KEY_FILE", "/tmp/k.json"), "tee-router: environment must be exactly"),
     Case("tee-router boundary proxy", setenv("tee-router", "TEE_ROUTER_BOUNDARY", "proxy"), "TEE_ROUTER_BOUNDARY must be 'tee'"),
     Case("tee-router ehbp off", setenv("tee-router", "TEE_ROUTER_REQUIRE_EHBP", "false"), "TEE_ROUTER_REQUIRE_EHBP must be"),
@@ -689,15 +691,24 @@ class ProdComposeTest(unittest.TestCase):
         self.assertTrue(any("gateway: MACPROVIDER_GATEWAY_SHUTDOWN_DRAIN_SECONDS must be '45'" in e for e in errs), errs)
 
     def test_prod_rejects_missing_or_short_stop_grace_period(self) -> None:
-        for value in (None, "10s"):
-            with self.subTest(value=value):
-                prod_doc, prod_text, staging_doc, prod_phala, profile = self._load()
-                if value is None:
-                    del prod_doc["services"]["gateway"]["stop_grace_period"]
-                else:
-                    prod_doc["services"]["gateway"]["stop_grace_period"] = value
-                errs = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
-                self.assertTrue(any("gateway: stop_grace_period must be '60s'" in e for e in errs), errs)
+        for name in ("caddy", "gateway", "tee-router"):
+            for value in (None, "10s"):
+                with self.subTest(service=name, value=value):
+                    prod_doc, prod_text, staging_doc, prod_phala, profile = self._load()
+                    if value is None:
+                        del prod_doc["services"][name]["stop_grace_period"]
+                    else:
+                        prod_doc["services"][name]["stop_grace_period"] = value
+                    errs = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
+                    self.assertTrue(any(f"{name}: stop_grace_period must be '75s'" in e for e in errs), errs)
+
+    def test_prod_rejects_stop_signal_and_stray_grace(self) -> None:
+        prod_doc, prod_text, staging_doc, prod_phala, profile = self._load()
+        prod_doc["services"]["gateway"]["stop_signal"] = "SIGKILL"
+        prod_doc["services"]["netns"]["stop_grace_period"] = "0s"
+        errs = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
+        self.assertTrue(any("gateway: stop_signal must not be set" in e for e in errs), errs)
+        self.assertTrue(any("netns: stop_grace_period is only allowed on" in e for e in errs), errs)
 
     def test_prod_rejects_missing_tls_alpn_or_origin_routes(self) -> None:
         prod_doc, prod_text, staging_doc, prod_phala, profile = self._load()

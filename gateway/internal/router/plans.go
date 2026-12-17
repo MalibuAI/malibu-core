@@ -32,7 +32,8 @@ func (s *Server) handlePlansProxy(w http.ResponseWriter, r *http.Request) {
 	case "me":
 		method = http.MethodGet
 		rpmLimit = plansMeRateLimitRPM
-	case "subscribe", "cancel":
+	case "subscribe", "cancel",
+		"unlimited/checkout", "unlimited/cancel", "unlimited/seats", "unlimited/portal", "unlimited/activate":
 		method = http.MethodPost
 		rpmLimit = plansMutateLimitRPM
 	default:
@@ -58,7 +59,7 @@ func (s *Server) handlePlansProxy(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	s.proxyInternalPlansRoute(w, r, validation.AccountID, method, route, func(_ []byte) {
-		if route == "subscribe" {
+		if route == "subscribe" || route == "unlimited/activate" {
 			s.notePrepaid(r.Context(), validation.AccountID)
 		}
 	})

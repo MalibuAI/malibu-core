@@ -1,0 +1,719 @@
+package prepaid
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/augstar/macprovider-coordinator/internal/billing"
+)
+
+// Unlimited Plan card subscriptions (SPEC-005 I.10): Stripe Checkout in
+// subscription mode, cancel / seats / Billing Portal, and the webhook side
+// that feeds the billing ledger. Every webhook re-reads the Stripe object it
+// names through the pinned API version and applies the current state, so
+// redelivered and out-of-order events converge on the same ledger.
+
+// stripeUnlimitedProduct tags the checkout session and subscription metadata
+// of Unlimited card subscriptions.
+const stripeUnlimitedProduct = "unlimited"
+
+const stripePriceCheckTTL = 10 * time.Minute
+
+// unlimitedCheckoutSessionTTL is the Checkout session lifetime: Stripe's
+// 30-minute minimum plus a margin for clock skew.
+const unlimitedCheckoutSessionTTL = 35 * time.Minute
+
+var (
+	// ErrUnlimitedCardUnavailable: card subscriptions are not configured (no
+	// Stripe key or no price id for the mode) or a configured price does not
+	// match the plan price in code.
+	ErrUnlimitedCardUnavailable = errors.New("prepaid: unlimited card subscriptions unavailable")
+	// ErrStripeUpstream: a Stripe API call failed.
+	ErrStripeUpstream = errors.New("prepaid: stripe upstream error")
+	// ErrUnlimitedNoSubscription: the account has no live card subscription.
+	ErrUnlimitedNoSubscription = errors.New("prepaid: no live unlimited card subscription")
+	// ErrUnlimitedNoCustomer: the account has no Stripe customer.
+	ErrUnlimitedNoCustomer = errors.New("prepaid: no stripe customer")
+)
+
+// UnlimitedCardStore is the ledger side of card subscriptions
+// (implemented by billing.Store).
+type UnlimitedCardStore interface {
+	UnlimitedCheckoutPrecheck(ctx context.Context, accountID, mode string, seats int, now time.Time) (billing.UnlimitedCheckoutCheck, error)
+	GetUnlimitedCardSubscription(ctx context.Context, accountID string) (billing.UnlimitedCardSubscription, bool, error)
+	GetUnlimitedSubscriptionByID(ctx context.Context, sub string) (billing.UnlimitedCardSubscription, bool, error)
+	GetUnlimitedInvoiceGrant(ctx context.Context, invoiceID string) (billing.UnlimitedInvoiceGrant, error)
+	UpsertUnlimitedSubscription(ctx context.Context, in billing.UnlimitedSubscriptionWrite, now time.Time) error
+	SetUnlimitedSubscriptionStatus(ctx context.Context, sub, status string, cancelAtPeriodEnd bool, periodStartMs, periodEndMs, trialEndMs int64, agents int, now time.Time) error
+	MintUnlimitedSubscriptionInvoice(ctx context.Context, in billing.UnlimitedInvoiceInput, now time.Time) (billing.UnlimitedStatus, error)
+	MintUnlimitedSeatInvoice(ctx context.Context, in billing.UnlimitedInvoiceInput, now time.Time) (billing.UnlimitedStatus, error)
+	RecordUnlimitedInvoiceRejected(ctx context.Context, in billing.UnlimitedInvoiceInput, now time.Time) error
+	RevokeUnlimitedSubscriptionPayment(ctx context.Context, eventID, eventType, paymentIntentID, reason string, now time.Time) (billing.UnlimitedRevokeResult, error)
+	RecordUnlimitedSubscriptionDispute(ctx context.Context, eventID, disputeID, paymentIntentID string, amountCredits int64, now time.Time) (billing.UnlimitedRevokeResult, error)
+}
+
+// UnlimitedCheckoutRequest is a validated checkout request.
+type UnlimitedCheckoutRequest struct {
+	AccountID, Mode, Src, ReferralCode string
+	Seats                              int
+	SuccessURL, CancelURL              string
+}
+
+// UnlimitedCheckoutResult is the Stripe Checkout session to redirect to.
+type UnlimitedCheckoutResult struct {
+	SessionID, URL string
+}
+
+// Seat change outcomes.
+const (
+	UnlimitedSeatsApplied        = "applied"
+	UnlimitedSeatsPendingPayment = "pending_payment"
+	UnlimitedSeatsScheduled      = "scheduled"
+	UnlimitedSeatsUnchanged      = "unchanged"
+)
+
+type stripePriceCheck struct {
+	ok bool
+	at time.Time
+}
+
+type stripePriceCache struct {
+	mu sync.Mutex
+	m  map[string]stripePriceCheck
+}
+
+func (s *Service) unlimitedCard() (UnlimitedCardStore, StripeStore, bool) {
+	if !s.stripeOpen() {
+		return nil, nil, false
+	}
+	us, ok := s.store.(UnlimitedCardStore)
+	if !ok {
+		return nil, nil, false
+	}
+	ss, _ := s.store.(StripeStore)
+	return us, ss, true
+}
+
+func (s *Service) unlimitedPriceIDs(mode string) (recurring, trialFee string, ok bool) {
+	st := s.cfg.Stripe
+	switch mode {
+	case billing.UnlimitedModeMonthly:
+		recurring = strings.TrimSpace(st.UnlimitedMonthlyPriceID)
+	case billing.UnlimitedModeTrial:
+		recurring, trialFee = strings.TrimSpace(st.UnlimitedMonthlyPriceID), strings.TrimSpace(st.UnlimitedTrialFeePriceID)
+		if trialFee == "" {
+			return "", "", false
+		}
+	case billing.UnlimitedModeAnnual:
+		recurring = strings.TrimSpace(st.UnlimitedAnnualPriceID)
+	}
+	return recurring, trialFee, recurring != ""
+}
+
+// checkUnlimitedPrice confirms a configured Stripe price bills exactly what
+// the ledger accepts, so no paid invoice can fail ClassifyUnlimitedInvoice.
+// A successful check is cached for stripePriceCheckTTL.
+func (s *Service) checkUnlimitedPrice(ctx context.Context, id, kind string) error {
+	now := s.now()
+	s.unlimitedPrices.mu.Lock()
+	if c, ok := s.unlimitedPrices.m[id]; ok && c.ok && now.Sub(c.at) < stripePriceCheckTTL {
+		s.unlimitedPrices.mu.Unlock()
+		return nil
+	}
+	s.unlimitedPrices.mu.Unlock()
+	p, err := s.stripeClient.RetrievePrice(ctx, id)
+	if err != nil {
+		return fmt.Errorf("%w: retrieve price: %v", ErrStripeUpstream, err)
+	}
+	var want int64
+	var interval string
+	switch kind {
+	case billing.UnlimitedModeMonthly:
+		want, interval = billing.UnlimitedMonthlyCentsPerSeat, "month"
+	case billing.UnlimitedModeAnnual:
+		want, interval = billing.UnlimitedAnnualCentsPerSeat, "year"
+	case "trial_fee":
+		want = billing.UnlimitedTrialFeeCents
+	}
+	ok := p.Active && strings.EqualFold(p.Currency, "usd") && p.UnitAmount == want && (p.BillingScheme == "" || p.BillingScheme == "per_unit")
+	if interval == "" {
+		ok = ok && p.Type == "one_time" && p.Recurring == nil
+	} else {
+		ok = ok && p.Type == "recurring" && p.Recurring != nil && p.Recurring.Interval == interval && p.Recurring.IntervalCount == 1 && (p.Recurring.UsageType == "" || p.Recurring.UsageType == "licensed")
+	}
+	if !ok {
+		s.cfg.Logger.Error().Str("price_id", id).Str("kind", kind).Int64("unit_amount", p.UnitAmount).Int64("want", want).Msg("unlimited stripe price does not match the plan price; card checkout refused")
+		return ErrUnlimitedCardUnavailable
+	}
+	s.unlimitedPrices.mu.Lock()
+	if s.unlimitedPrices.m == nil {
+		s.unlimitedPrices.m = map[string]stripePriceCheck{}
+	}
+	s.unlimitedPrices.m[id] = stripePriceCheck{ok: true, at: now}
+	s.unlimitedPrices.mu.Unlock()
+	return nil
+}
+
+func formatCentsUSD(c int64) string { return fmt.Sprintf("$%d.%02d", c/100, c%100) }
+
+// unlimitedRenewalText is the renewal disclosure shown on the Stripe
+// Checkout submit button.
+func unlimitedRenewalText(mode string, seats int) string {
+	switch mode {
+	case billing.UnlimitedModeTrial:
+		return fmt.Sprintf("You pay %s today for a 24-hour trial. Unless you cancel before it ends, your card is then charged %s every month until you cancel. Cancel any time in Malibu Console.",
+			formatCentsUSD(billing.UnlimitedTrialFeeCents), formatCentsUSD(billing.UnlimitedCardPriceCents(billing.UnlimitedModeMonthly, 1)))
+	case billing.UnlimitedModeAnnual:
+		return fmt.Sprintf("Your card is charged %s now and every year until you cancel. Cancel any time in Malibu Console.", formatCentsUSD(billing.UnlimitedCardPriceCents(mode, seats)))
+	}
+	return fmt.Sprintf("Your card is charged %s now and every month until you cancel. Cancel any time in Malibu Console.", formatCentsUSD(billing.UnlimitedCardPriceCents(mode, seats)))
+}
+
+// CreateUnlimitedCheckout opens a Stripe Checkout session for an Unlimited
+// card subscription. Ledger refusals come back as billing errors.
+func (s *Service) CreateUnlimitedCheckout(ctx context.Context, req UnlimitedCheckoutRequest) (UnlimitedCheckoutResult, error) {
+	us, ss, ok := s.unlimitedCard()
+	if !ok || ss == nil {
+		return UnlimitedCheckoutResult{}, ErrUnlimitedCardUnavailable
+	}
+	recurring, trialFee, ok := s.unlimitedPriceIDs(req.Mode)
+	if !ok {
+		return UnlimitedCheckoutResult{}, ErrUnlimitedCardUnavailable
+	}
+	check, err := us.UnlimitedCheckoutPrecheck(ctx, req.AccountID, req.Mode, req.Seats, s.now().UTC())
+	if err != nil {
+		return UnlimitedCheckoutResult{}, err
+	}
+	kind := req.Mode
+	if kind == billing.UnlimitedModeTrial {
+		kind = billing.UnlimitedModeMonthly
+		if err := s.checkUnlimitedPrice(ctx, trialFee, "trial_fee"); err != nil {
+			return UnlimitedCheckoutResult{}, err
+		}
+	}
+	if err := s.checkUnlimitedPrice(ctx, recurring, kind); err != nil {
+		return UnlimitedCheckoutResult{}, err
+	}
+	customerID := check.StripeCustomerID
+	if customerID == "" {
+		created, err := s.stripeClient.CreateCustomer(ctx, req.AccountID)
+		if err != nil {
+			return UnlimitedCheckoutResult{}, fmt.Errorf("%w: create customer: %v", ErrStripeUpstream, err)
+		}
+		bound, err := ss.BindStripeCustomer(ctx, req.AccountID, created, s.now().UTC())
+		if err != nil {
+			return UnlimitedCheckoutResult{}, err
+		}
+		customerID = bound.StripeCustomerID
+	}
+	sess, err := s.stripeClient.CreateUnlimitedCheckoutSession(ctx, stripeUnlimitedCheckoutReq{
+		AccountID: req.AccountID, CustomerID: customerID, Mode: req.Mode, Src: req.Src, ReferralCode: req.ReferralCode,
+		RecurringPriceID: recurring, TrialFeePriceID: trialFee, Seats: req.Seats,
+		SuccessURL: req.SuccessURL, CancelURL: req.CancelURL, RenewalText: unlimitedRenewalText(req.Mode, req.Seats),
+		ExpiresAtUnix: s.now().UTC().Add(unlimitedCheckoutSessionTTL).Unix(),
+	})
+	if err != nil {
+		return UnlimitedCheckoutResult{}, fmt.Errorf("%w: checkout session: %v", ErrStripeUpstream, err)
+	}
+	return UnlimitedCheckoutResult{SessionID: sess.ID, URL: sess.URL}, nil
+}
+
+func (s *Service) liveUnlimitedSubscription(ctx context.Context, accountID string) (UnlimitedCardStore, billing.UnlimitedCardSubscription, error) {
+	us, _, ok := s.unlimitedCard()
+	if !ok {
+		return nil, billing.UnlimitedCardSubscription{}, ErrUnlimitedCardUnavailable
+	}
+	sub, found, err := us.GetUnlimitedCardSubscription(ctx, accountID)
+	if err != nil {
+		return nil, billing.UnlimitedCardSubscription{}, err
+	}
+	if !found {
+		return nil, billing.UnlimitedCardSubscription{}, ErrUnlimitedNoSubscription
+	}
+	return us, sub, nil
+}
+
+// CancelUnlimited sets cancel_at_period_end on the account's live card
+// subscription: the paid period (or trial) runs out and nothing more is
+// charged.
+func (s *Service) CancelUnlimited(ctx context.Context, accountID string) error {
+	us, sub, err := s.liveUnlimitedSubscription(ctx, accountID)
+	if err != nil {
+		return err
+	}
+	st, err := s.stripeClient.SetSubscriptionCancelAtPeriodEnd(ctx, sub.StripeSubscriptionID)
+	if err != nil {
+		return fmt.Errorf("%w: cancel subscription: %v", ErrStripeUpstream, err)
+	}
+	return s.syncUnlimitedSubscriptionRow(ctx, us, st, accountID)
+}
+
+// ChangeUnlimitedSeats changes the seat count of the account's live card
+// subscription.
+func (s *Service) ChangeUnlimitedSeats(ctx context.Context, accountID string, seats int) (string, error) {
+	if seats < 1 || seats > billing.UnlimitedMaxAgents {
+		return "", billing.ErrPlanInvalidInput
+	}
+	us, sub, err := s.liveUnlimitedSubscription(ctx, accountID)
+	if err != nil {
+		return "", err
+	}
+	st, err := s.stripeClient.RetrieveSubscription(ctx, sub.StripeSubscriptionID)
+	if err != nil {
+		return "", fmt.Errorf("%w: retrieve subscription: %v", ErrStripeUpstream, err)
+	}
+	if sub.Mode == billing.UnlimitedModeTrial || st.Status == "trialing" {
+		return "", billing.ErrUnlimitedSeatsInTrial
+	}
+	item, ok := st.item()
+	if !ok || st.Status != "active" {
+		return "", ErrUnlimitedNoSubscription
+	}
+	if item.Quantity == seats {
+		return UnlimitedSeatsUnchanged, nil
+	}
+	increase := seats > item.Quantity
+	updated, err := s.stripeClient.UpdateSubscriptionSeats(ctx, st.ID, item.ID, seats, increase)
+	if err != nil {
+		return "", fmt.Errorf("%w: update seats: %v", ErrStripeUpstream, err)
+	}
+	if err := s.syncUnlimitedSubscriptionRow(ctx, us, updated, accountID); err != nil {
+		return "", err
+	}
+	switch {
+	case !increase:
+		return UnlimitedSeatsScheduled, nil
+	case updated.hasPendingUpdate():
+		return UnlimitedSeatsPendingPayment, nil
+	}
+	return UnlimitedSeatsApplied, nil
+}
+
+// CreateUnlimitedPortal opens a Stripe Billing Portal session for the
+// account's Stripe customer.
+func (s *Service) CreateUnlimitedPortal(ctx context.Context, accountID, returnURL string) (string, error) {
+	us, ss, ok := s.unlimitedCard()
+	if !ok || ss == nil {
+		return "", ErrUnlimitedCardUnavailable
+	}
+	portalConfig := strings.TrimSpace(s.cfg.Stripe.UnlimitedPortalConfigurationID)
+	if portalConfig == "" {
+		return "", ErrUnlimitedCardUnavailable
+	}
+	customerID := ""
+	if cust, found, err := ss.GetStripeCustomer(ctx, accountID); err != nil {
+		return "", err
+	} else if found {
+		customerID = cust.StripeCustomerID
+	}
+	if customerID == "" {
+		if sub, found, err := us.GetUnlimitedCardSubscription(ctx, accountID); err != nil {
+			return "", err
+		} else if found {
+			customerID = sub.StripeCustomerID
+		}
+	}
+	if customerID == "" {
+		return "", ErrUnlimitedNoCustomer
+	}
+	u, err := s.stripeClient.CreateBillingPortalSession(ctx, customerID, portalConfig, returnURL)
+	if err != nil {
+		return "", fmt.Errorf("%w: billing portal: %v", ErrStripeUpstream, err)
+	}
+	return u, nil
+}
+
+func unlimitedSubscriptionAccount(st stripeSubscription) (string, bool) {
+	if st.Metadata["malibu_product"] != stripeUnlimitedProduct {
+		return "", false
+	}
+	a := strings.TrimSpace(st.Metadata["account_id"])
+	return a, accountIDPattern.MatchString(a)
+}
+
+func unlimitedSubscriptionMode(st stripeSubscription) string {
+	switch m := st.Metadata["mode"]; m {
+	case billing.UnlimitedModeTrial, billing.UnlimitedModeMonthly, billing.UnlimitedModeAnnual:
+		return m
+	}
+	return billing.UnlimitedModeMonthly
+}
+
+// syncUnlimitedSubscriptionRow writes the Stripe subscription's state to
+// the ledger row, creating the row on first sight.
+func (s *Service) syncUnlimitedSubscriptionRow(ctx context.Context, us UnlimitedCardStore, st stripeSubscription, accountID string) error {
+	seats := 0
+	if item, ok := st.item(); ok {
+		seats = item.Quantity
+	}
+	now := s.now().UTC()
+	row, found, err := us.GetUnlimitedSubscriptionByID(ctx, st.ID)
+	if err != nil {
+		return err
+	}
+	if found {
+		if row.AccountID != accountID {
+			return billing.ErrStripeCustomerMismatch
+		}
+		if seats < 1 || seats > billing.UnlimitedMaxAgents {
+			seats = 0
+		}
+		return us.SetUnlimitedSubscriptionStatus(ctx, st.ID, st.Status, st.CancelAtPeriodEnd, st.CurrentPeriodStart*1000, st.CurrentPeriodEnd*1000, st.TrialEnd*1000, seats, now)
+	}
+	return us.UpsertUnlimitedSubscription(ctx, billing.UnlimitedSubscriptionWrite{
+		AccountID: accountID, StripeSubscriptionID: st.ID, StripeCustomerID: st.Customer,
+		Mode: unlimitedSubscriptionMode(st), Status: st.Status, Agents: seats,
+		TrialEndMs: st.TrialEnd * 1000, PeriodStartMs: st.CurrentPeriodStart * 1000, PeriodEndMs: st.CurrentPeriodEnd * 1000,
+		CancelAtPeriodEnd: st.CancelAtPeriodEnd, Src: st.Metadata["src"], ReferralCode: st.Metadata["referral_code"],
+	}, now)
+}
+
+func stripeSubscriptionLive(status string) bool {
+	switch status {
+	case "canceled", "incomplete_expired":
+		return false
+	}
+	return true
+}
+
+// enforceUnlimitedCancel ends the Stripe subscription at once when the ledger
+// holds it canceled (revoked by a refund or dispute, or never granted) while
+// Stripe would keep billing it.
+func (s *Service) enforceUnlimitedCancel(ctx context.Context, us UnlimitedCardStore, subID string, st *stripeSubscription) error {
+	row, found, err := us.GetUnlimitedSubscriptionByID(ctx, subID)
+	if err != nil || !found || row.Status != "canceled" {
+		return err
+	}
+	if st == nil {
+		cur, err := s.stripeClient.RetrieveSubscription(ctx, subID)
+		if err != nil {
+			return fmt.Errorf("%w: retrieve subscription: %v", ErrStripeUpstream, err)
+		}
+		st = &cur
+	}
+	if !stripeSubscriptionLive(st.Status) {
+		return nil
+	}
+	if _, err := s.stripeClient.CancelSubscriptionNow(ctx, subID); err != nil {
+		return fmt.Errorf("%w: cancel subscription: %v", ErrStripeUpstream, err)
+	}
+	s.cfg.Logger.Info().Str("subscription_id", subID).Str("account_id", row.AccountID).Msg("unlimited stripe subscription canceled after ledger cancel")
+	return nil
+}
+
+// unlimitedEventResult is what an Unlimited webhook handler did.
+type unlimitedEventResult struct {
+	handled bool
+	status  int
+	code    string
+	message string
+	// accountID with revokeFreeTier or recheckFreeTier asks the Gateway to
+	// act on the account's wallet free tier, as the pay-as-you-go dispute
+	// and refund paths do.
+	accountID                       string
+	revokeFreeTier, recheckFreeTier bool
+}
+
+func unlimitedFail(err error) unlimitedEventResult {
+	if errors.Is(err, billing.ErrStripeCustomerMismatch) {
+		return unlimitedEventResult{handled: true, status: http.StatusBadRequest, code: "customer_mismatch", message: "Stripe customer does not match account"}
+	}
+	return unlimitedEventResult{handled: true, status: http.StatusServiceUnavailable, code: "stripe_unavailable", message: "Could not apply Unlimited subscription event; retry"}
+}
+
+// handleUnlimitedSubscriptionEvent syncs a subscription named by
+// checkout.session.completed, invoice.payment_failed or
+// customer.subscription.*; handled is false for subscriptions that are not
+// Unlimited ones.
+func (s *Service) handleUnlimitedSubscriptionEvent(ctx context.Context, eventID, eventType, subID string) unlimitedEventResult {
+	us, _, ok := s.unlimitedCard()
+	if !ok || strings.TrimSpace(subID) == "" {
+		return unlimitedEventResult{}
+	}
+	st, err := s.stripeClient.RetrieveSubscription(ctx, subID)
+	if err != nil {
+		s.cfg.Logger.Warn().Err(err).Str("event_id", eventID).Str("subscription_id", subID).Msg("unlimited webhook: retrieve subscription failed")
+		return unlimitedFail(err)
+	}
+	accountID, ok := unlimitedSubscriptionAccount(st)
+	if !ok {
+		return unlimitedEventResult{}
+	}
+	if err := s.syncUnlimitedSubscriptionRow(ctx, us, st, accountID); err != nil {
+		if errors.Is(err, billing.ErrUnlimitedStripeSubscriptionActive) {
+			// A second subscription while one is live never grants: end it.
+			if _, cErr := s.stripeClient.CancelSubscriptionNow(ctx, st.ID); cErr != nil && stripeSubscriptionLive(st.Status) {
+				s.cfg.Logger.Warn().Err(cErr).Str("event_id", eventID).Str("subscription_id", st.ID).Msg("unlimited webhook: cancel duplicate subscription failed")
+				return unlimitedFail(cErr)
+			}
+			s.cfg.Logger.Warn().Str("event_id", eventID).Str("subscription_id", st.ID).Str("account_id", accountID).Msg("unlimited webhook: duplicate live subscription canceled")
+			return unlimitedEventResult{handled: true}
+		}
+		s.cfg.Logger.Warn().Err(err).Str("event_id", eventID).Str("event_type", eventType).Str("subscription_id", st.ID).Msg("unlimited webhook: subscription sync failed")
+		return unlimitedFail(err)
+	}
+	if err := s.enforceUnlimitedCancel(ctx, us, st.ID, &st); err != nil {
+		s.cfg.Logger.Warn().Err(err).Str("event_id", eventID).Str("subscription_id", st.ID).Msg("unlimited webhook: enforce cancel failed")
+		return unlimitedFail(err)
+	}
+	return s.healUnlimitedLatestInvoice(ctx, us, eventID, st)
+}
+
+// healUnlimitedLatestInvoice mints the subscription's latest invoice when it
+// is paid but missing from the ledger, for example because its invoice.paid
+// event reached a Coordinator colour that predates card subscriptions and
+// acknowledged it without applying it. It only sees the latest invoice, so
+// it helps when that invoice's other events reach a current colour;
+// resending the dropped invoice.paid from Stripe is the main recovery.
+func (s *Service) healUnlimitedLatestInvoice(ctx context.Context, us UnlimitedCardStore, eventID string, st stripeSubscription) unlimitedEventResult {
+	done := unlimitedEventResult{handled: true}
+	invID := st.latestInvoiceID()
+	if invID == "" {
+		return done
+	}
+	g, err := us.GetUnlimitedInvoiceGrant(ctx, invID)
+	if err != nil {
+		if errors.Is(err, billing.ErrPlanInvalidInput) {
+			return done
+		}
+		return unlimitedFail(err)
+	}
+	if g.Found {
+		return done
+	}
+	inv, err := s.stripeClient.RetrieveInvoice(ctx, invID)
+	if err != nil {
+		return unlimitedFail(err)
+	}
+	if !inv.Paid || inv.Status != "paid" || inv.AmountPaid <= 0 {
+		return done
+	}
+	s.cfg.Logger.Warn().Str("event_id", eventID).Str("invoice_id", invID).Str("subscription_id", st.ID).Msg("unlimited webhook: paid invoice missing from the ledger; applying it")
+	if res := s.handleUnlimitedInvoicePaid(ctx, eventID, invID); res.status != 0 {
+		// The subscription state is already synced; the invoice's own
+		// invoice.paid retries (or an operator resend) carry the fix, so a
+		// stuck invoice never holds subscription events hostage.
+		s.cfg.Logger.Error().Str("event_id", eventID).Str("invoice_id", invID).Str("subscription_id", st.ID).Int("status", res.status).Str("code", res.code).Msg("unlimited webhook: could not apply the latest invoice; left for invoice.paid retry")
+	}
+	return done
+}
+
+// handleUnlimitedInvoicePaid mints the paid invoice into the ledger. An
+// invoice the ledger records without a grant (trial already used, another
+// live subscription or balance period, subscriber cap, revoked or canceled
+// subscription, or a seat invoice that cannot apply) is refunded, and a
+// subscription the ledger holds canceled is ended in Stripe.
+func (s *Service) handleUnlimitedInvoicePaid(ctx context.Context, eventID, invoiceID string) unlimitedEventResult {
+	us, _, ok := s.unlimitedCard()
+	if !ok || strings.TrimSpace(invoiceID) == "" {
+		return unlimitedEventResult{}
+	}
+	inv, err := s.stripeClient.RetrieveInvoice(ctx, invoiceID)
+	if err != nil {
+		s.cfg.Logger.Warn().Err(err).Str("event_id", eventID).Str("invoice_id", invoiceID).Msg("unlimited webhook: retrieve invoice failed")
+		return unlimitedFail(err)
+	}
+	if inv.Subscription == "" {
+		return unlimitedEventResult{}
+	}
+	st, err := s.stripeClient.RetrieveSubscription(ctx, inv.Subscription)
+	if err != nil {
+		s.cfg.Logger.Warn().Err(err).Str("event_id", eventID).Str("subscription_id", inv.Subscription).Msg("unlimited webhook: retrieve subscription failed")
+		return unlimitedFail(err)
+	}
+	accountID, ok := unlimitedSubscriptionAccount(st)
+	if !ok {
+		return unlimitedEventResult{}
+	}
+	if !inv.Paid || inv.Status != "paid" {
+		s.cfg.Logger.Warn().Str("event_id", eventID).Str("invoice_id", inv.ID).Str("status", inv.Status).Msg("unlimited webhook: invoice not paid yet; retry")
+		return unlimitedFail(errors.New("invoice not paid"))
+	}
+	in := billing.UnlimitedInvoiceInput{
+		InvoiceID: inv.ID, SubscriptionID: st.ID, AccountID: accountID, CustomerID: inv.Customer,
+		PaymentIntentID: inv.PaymentIntent, CardFingerprint: inv.cardFingerprint(), AmountCents: inv.AmountPaid,
+		SubStatus: st.Status, CheckoutMode: st.Metadata["mode"], BillingReason: inv.BillingReason, TrialEndMs: st.TrialEnd * 1000,
+	}
+	now := s.now().UTC()
+	seatInvoice := inv.BillingReason == "subscription_update"
+	if inv.chargeReversed() {
+		// The payment was refunded or disputed before the ledger saw the
+		// invoice (a dropped or retried event): it never grants, and the
+		// money is already back with the buyer or in dispute.
+		// Only the subscription's current invoice ends it: an old reversed
+		// invoice resent later leaves a subscription that renewed since.
+		cancel := !seatInvoice && st.latestInvoiceID() == inv.ID
+		return s.rejectUnlimitedInvoice(ctx, us, eventID, "charge refunded or disputed", in, st, cancel, false)
+	}
+	var reject string
+	switch {
+	case !strings.EqualFold(inv.Currency, "usd") || inv.Lines.HasMore:
+		reject = "invoice not usable"
+	case seatInvoice:
+		in.Agents = inv.maxQuantity()
+		_, err = us.MintUnlimitedSeatInvoice(ctx, in, now)
+	case inv.AmountPaid > 0:
+		line, ok := inv.recurringLine()
+		if !ok {
+			reject = "no single recurring line"
+			break
+		}
+		in.Agents, in.PeriodStartMs, in.PeriodEndMs = line.Quantity, line.Period.Start*1000, line.Period.End*1000
+		_, err = us.MintUnlimitedSubscriptionInvoice(ctx, in, now)
+	}
+	if err != nil && (errors.Is(err, billing.ErrUnlimitedInvoiceAmount) || errors.Is(err, billing.ErrPlanInvalidInput)) {
+		reject, err = err.Error(), nil
+	}
+	if err != nil {
+		s.cfg.Logger.Warn().Err(err).Str("event_id", eventID).Str("invoice_id", inv.ID).Str("account_id", accountID).Int64("amount_cents", inv.AmountPaid).Str("billing_reason", inv.BillingReason).Msg("unlimited webhook: invoice mint failed")
+		return unlimitedFail(err)
+	}
+	if reject != "" && inv.BillingReason != "subscription_create" && !seatInvoice {
+		// A renewal (or any other invoice on a running subscription, such as
+		// a manual one) that matches no plan price points at drift on our side
+		// (a price change not yet migrated in Stripe, tax or a discount
+		// turned on): never refund and cancel paying subscribers
+		// automatically. Stripe retries while an operator fixes the cause.
+		s.cfg.Logger.Error().Str("event_id", eventID).Str("invoice_id", inv.ID).Str("subscription_id", st.ID).Str("account_id", accountID).Int64("amount_cents", inv.AmountPaid).Str("reason", reject).Msg("unlimited webhook: renewal invoice cannot mint; needs operator review")
+		return unlimitedFail(errors.New(reject))
+	}
+	if reject != "" {
+		return s.rejectUnlimitedInvoice(ctx, us, eventID, reject, in, st, !seatInvoice, true)
+	}
+	if inv.AmountPaid > 0 {
+		grant, err := us.GetUnlimitedInvoiceGrant(ctx, inv.ID)
+		if err != nil {
+			return unlimitedFail(err)
+		}
+		if grant.Found && !grant.Granted && grant.PaymentIntentID != "" {
+			if err := s.stripeClient.RefundPaymentIntent(ctx, grant.PaymentIntentID, "unlim-refund:"+inv.ID); err != nil {
+				var apiErr *stripeAPIError
+				if !errors.As(err, &apiErr) || apiErr.Code != "charge_already_refunded" {
+					s.cfg.Logger.Warn().Err(err).Str("event_id", eventID).Str("invoice_id", inv.ID).Msg("unlimited webhook: refund of non-granting invoice failed")
+					return unlimitedFail(err)
+				}
+			}
+			s.cfg.Logger.Warn().Str("event_id", eventID).Str("invoice_id", inv.ID).Str("account_id", accountID).Msg("unlimited webhook: invoice granted nothing; refunded")
+		}
+	}
+	if err := s.syncUnlimitedSubscriptionRow(ctx, us, st, accountID); err != nil && !errors.Is(err, billing.ErrUnlimitedStripeSubscriptionActive) {
+		s.cfg.Logger.Warn().Err(err).Str("event_id", eventID).Str("subscription_id", st.ID).Msg("unlimited webhook: subscription sync after invoice failed")
+		return unlimitedFail(err)
+	}
+	if err := s.enforceUnlimitedCancel(ctx, us, st.ID, &st); err != nil {
+		return unlimitedFail(err)
+	}
+	return unlimitedEventResult{handled: true}
+}
+
+// rejectUnlimitedInvoice handles a paid invoice that can never mint: it is
+// stored without a grant, refunded, and (unless it is a seat invoice) its
+// subscription is ended in Stripe, since the next renewal would fail the same
+// way. Periods already granted keep their end dates.
+func (s *Service) rejectUnlimitedInvoice(ctx context.Context, us UnlimitedCardStore, eventID, reason string, in billing.UnlimitedInvoiceInput, st stripeSubscription, cancel, refund bool) unlimitedEventResult {
+	s.cfg.Logger.Error().Str("event_id", eventID).Str("invoice_id", in.InvoiceID).Str("subscription_id", st.ID).Str("account_id", in.AccountID).Int64("amount_cents", in.AmountCents).Str("reason", reason).Msg("unlimited webhook: invoice can never grant; refunding")
+	if err := us.RecordUnlimitedInvoiceRejected(ctx, in, s.now().UTC()); err != nil {
+		return unlimitedFail(err)
+	}
+	if g, err := us.GetUnlimitedInvoiceGrant(ctx, in.InvoiceID); err != nil {
+		return unlimitedFail(err)
+	} else if g.Granted {
+		// An earlier delivery granted this invoice: never refund it here.
+		s.cfg.Logger.Error().Str("event_id", eventID).Str("invoice_id", in.InvoiceID).Msg("unlimited webhook: rejected invoice was already granted; left in place")
+		return unlimitedEventResult{handled: true}
+	}
+	if refund && in.PaymentIntentID != "" && in.AmountCents > 0 {
+		if err := s.stripeClient.RefundPaymentIntent(ctx, in.PaymentIntentID, "unlim-refund:"+in.InvoiceID); err != nil {
+			var apiErr *stripeAPIError
+			if !errors.As(err, &apiErr) || apiErr.Code != "charge_already_refunded" {
+				return unlimitedFail(err)
+			}
+		}
+	}
+	if cancel && stripeSubscriptionLive(st.Status) {
+		if _, err := s.stripeClient.CancelSubscriptionNow(ctx, st.ID); err != nil {
+			return unlimitedFail(fmt.Errorf("%w: cancel subscription: %v", ErrStripeUpstream, err))
+		}
+		st.Status = "canceled"
+	}
+	if err := s.syncUnlimitedSubscriptionRow(ctx, us, st, in.AccountID); err != nil && !errors.Is(err, billing.ErrUnlimitedStripeSubscriptionActive) {
+		return unlimitedFail(err)
+	}
+	return unlimitedEventResult{handled: true}
+}
+
+// handleUnlimitedInvoiceFailed syncs the subscription after a failed
+// renewal (Stripe moves it to past_due or unpaid; nothing is granted).
+func (s *Service) handleUnlimitedInvoiceFailed(ctx context.Context, eventID, invoiceID string) unlimitedEventResult {
+	if _, _, ok := s.unlimitedCard(); !ok || strings.TrimSpace(invoiceID) == "" {
+		return unlimitedEventResult{}
+	}
+	inv, err := s.stripeClient.RetrieveInvoice(ctx, invoiceID)
+	if err != nil {
+		return unlimitedFail(err)
+	}
+	if inv.Subscription == "" {
+		return unlimitedEventResult{}
+	}
+	return s.handleUnlimitedSubscriptionEvent(ctx, eventID, "invoice.payment_failed", inv.Subscription)
+}
+
+// handleUnlimitedRefundOrDispute routes a refund or new dispute on a
+// subscription payment to the Unlimited ledger; handled is false for any
+// other payment, which stays on the PAYG path.
+func (s *Service) handleUnlimitedRefundOrDispute(ctx context.Context, eventID, eventType, pi, disputeID string, amountCredits int64) unlimitedEventResult {
+	us, _, ok := s.unlimitedCard()
+	if !ok {
+		return unlimitedEventResult{}
+	}
+	now := s.now().UTC()
+	var res billing.UnlimitedRevokeResult
+	var err error
+	if disputeID != "" {
+		res, err = us.RecordUnlimitedSubscriptionDispute(ctx, eventID, disputeID, pi, amountCredits, now)
+	} else {
+		res, err = us.RevokeUnlimitedSubscriptionPayment(ctx, eventID, eventType, pi, billing.UnlimitedRevokeReasonStripeRefund, now)
+	}
+	if err != nil {
+		if errors.Is(err, billing.ErrUnlimitedRevocationDisabled) {
+			s.cfg.Logger.Error().Str("event_id", eventID).Str("payment_intent_id", pi).Msg("unlimited webhook: revocation disabled; refund/dispute left for retry")
+		} else {
+			s.cfg.Logger.Warn().Err(err).Str("event_id", eventID).Str("payment_intent_id", pi).Msg("unlimited webhook: refund/dispute apply failed")
+		}
+		return unlimitedFail(err)
+	}
+	if !res.Handled {
+		return unlimitedEventResult{}
+	}
+	if err := s.enforceUnlimitedCancel(ctx, us, res.SubscriptionID, nil); err != nil {
+		s.cfg.Logger.Warn().Err(err).Str("event_id", eventID).Str("subscription_id", res.SubscriptionID).Msg("unlimited webhook: enforce cancel after refund/dispute failed")
+		return unlimitedFail(err)
+	}
+	s.cfg.Logger.Warn().Str("event_id", eventID).Str("event_type", eventType).Str("account_id", res.AccountID).Str("subscription_id", res.SubscriptionID).Msg("unlimited subscription payment refunded or disputed")
+	return unlimitedEventResult{handled: true, accountID: res.AccountID, revokeFreeTier: disputeID != "", recheckFreeTier: disputeID == ""}
+}
+
+func writeUnlimitedEventResult(w http.ResponseWriter, res unlimitedEventResult) {
+	switch res.status {
+	case 0:
+		resp := map[string]any{"received": true, "unlimited": true}
+		if res.accountID != "" && (res.revokeFreeTier || res.recheckFreeTier) {
+			resp["account_id"] = res.accountID
+			if res.revokeFreeTier {
+				resp["revoke_free_tier"] = true
+			} else {
+				resp["recheck_free_tier"] = true
+			}
+		}
+		writeJSON(w, http.StatusOK, resp)
+	case http.StatusBadRequest:
+		writeError(w, res.status, "invalid_request_error", res.code, res.message)
+	default:
+		writeError(w, res.status, "service_unavailable", res.code, res.message)
+	}
+}

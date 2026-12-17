@@ -66,6 +66,13 @@ type StripeConfig struct {
 	MaxTopUpCredits                  int64
 	AutoRechargeMaxMonthlyCapCredits int64
 	WebhookTolerance                 time.Duration
+	// Unlimited Plan card subscription Stripe Price ids (SPEC-005 I.10).
+	UnlimitedMonthlyPriceID  string
+	UnlimitedAnnualPriceID   string
+	UnlimitedTrialFeePriceID string
+	// UnlimitedPortalConfigurationID pins the Billing Portal configuration;
+	// empty turns the Unlimited portal route off.
+	UnlimitedPortalConfigurationID string
 }
 
 func (s *Service) stripeOpen() bool {
@@ -294,6 +301,8 @@ func (s *Service) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 	case "checkout.session.completed":
 		var obj struct {
 			ID                string            `json:"id"`
+			Mode              string            `json:"mode"`
+			Subscription      string            `json:"subscription"`
 			Customer          string            `json:"customer"`
 			ClientReferenceID string            `json:"client_reference_id"`
 			PaymentIntent     string            `json:"payment_intent"`
@@ -304,6 +313,16 @@ func (s *Service) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 		}
 		if err := json.Unmarshal(event.Data.Object, &obj); err != nil {
 			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Malformed checkout.session object")
+			return
+		}
+		if obj.Mode == "subscription" {
+			// Unlimited card subscriptions (SPEC-005 I.10); invoice.paid
+			// grants the period, this only records the subscription.
+			if res := s.handleUnlimitedSubscriptionEvent(r.Context(), event.ID, event.Type, obj.Subscription); res.handled {
+				writeUnlimitedEventResult(w, res)
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"received": true, "ignored": true})
 			return
 		}
 		if obj.PaymentStatus != "paid" || strings.ToLower(obj.Currency) != "usd" || obj.AmountTotal <= 0 || strings.TrimSpace(obj.PaymentIntent) == "" {
@@ -417,6 +436,12 @@ func (s *Service) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusOK, map[string]any{"received": true, "ignored": true})
 			return
 		}
+		// A subscription payment goes to the Unlimited ledger; any other
+		// payment stays on the PAYG path below.
+		if res := s.handleUnlimitedRefundOrDispute(r.Context(), event.ID, event.Type, obj.PaymentIntent, "", 0); res.handled {
+			writeUnlimitedEventResult(w, res)
+			return
+		}
 		if _, err := ss.ApplyStripeRefund(r.Context(), event.ID, obj.PaymentIntent, obj.AmountRefunded*10_000, now); err != nil {
 			if errors.Is(err, billing.ErrStripePaymentNotFound) {
 				s.cfg.Logger.Warn().Str("event_id", event.ID).Str("payment_intent_id", obj.PaymentIntent).Msg("stripe refund arrived before payment credit; requesting retry")
@@ -450,6 +475,10 @@ func (s *Service) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 		}
 		if strings.ToLower(obj.Currency) != "usd" || strings.TrimSpace(obj.ID) == "" || strings.TrimSpace(obj.PaymentIntent) == "" || obj.Amount <= 0 {
 			writeJSON(w, http.StatusOK, map[string]any{"received": true, "ignored": true})
+			return
+		}
+		if res := s.handleUnlimitedRefundOrDispute(r.Context(), event.ID, event.Type, obj.PaymentIntent, obj.ID, obj.Amount*10_000); res.handled {
+			writeUnlimitedEventResult(w, res)
 			return
 		}
 		if _, err := ss.ApplyStripeDisputeCreated(r.Context(), event.ID, obj.ID, obj.PaymentIntent, obj.Amount*10_000, now); err != nil {
@@ -497,6 +526,29 @@ func (s *Service) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 		}
 		s.cfg.Logger.Info().Str("event_id", event.ID).Str("dispute_id", obj.ID).Str("status", obj.Status).Msg("stripe dispute closed")
 		writeJSON(w, http.StatusOK, map[string]any{"received": true})
+
+	case "invoice.paid", "invoice.payment_failed", "customer.subscription.created", "customer.subscription.updated", "customer.subscription.deleted":
+		var obj struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal(event.Data.Object, &obj); err != nil || strings.TrimSpace(obj.ID) == "" {
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Malformed "+event.Type+" object")
+			return
+		}
+		var res unlimitedEventResult
+		switch event.Type {
+		case "invoice.paid":
+			res = s.handleUnlimitedInvoicePaid(r.Context(), event.ID, obj.ID)
+		case "invoice.payment_failed":
+			res = s.handleUnlimitedInvoiceFailed(r.Context(), event.ID, obj.ID)
+		default:
+			res = s.handleUnlimitedSubscriptionEvent(r.Context(), event.ID, event.Type, obj.ID)
+		}
+		if res.handled {
+			writeUnlimitedEventResult(w, res)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"received": true, "ignored": true})
 
 	default:
 		writeJSON(w, http.StatusOK, map[string]any{"received": true, "ignored": true})

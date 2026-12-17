@@ -75,6 +75,6 @@ func setCORSHeadersCredentials(h http.Header, origin string, allowCredentials bo
 	} else {
 		h.Set("Access-Control-Allow-Credentials", "false")
 	}
-	h.Set("Access-Control-Expose-Headers", "X-Request-ID, X-MacProvider-Privacy-Mode, X-MacProvider-Privacy-Mode-Disclosure, X-MacProvider-Route-Trace, X-Malibu-Privacy-Mode, X-Malibu-Privacy-Mode-Disclosure, X-Malibu-Route-Trace, X-Malibu-Engine, Ehbp-Response-Nonce, X-Malibu-EHBP-Key-ID, X-Malibu-EHBP-Boundary, X-Malibu-Trust")
+	h.Set("Access-Control-Expose-Headers", "X-Request-ID, X-MacProvider-Privacy-Mode, X-MacProvider-Privacy-Mode-Disclosure, X-MacProvider-Route-Trace, X-Malibu-Privacy-Mode, X-Malibu-Privacy-Mode-Disclosure, X-Malibu-Route-Trace, X-Malibu-Engine, Ehbp-Response-Nonce, X-Malibu-EHBP-Key-ID, X-Malibu-EHBP-Boundary, X-Malibu-Trust, X-Malibu-Priority, X-Malibu-Daily-Reset-At")
 	h.Add("Vary", "Origin")
 }

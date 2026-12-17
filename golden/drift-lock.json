@@ -3,7 +3,7 @@
   "paths": {
     "buyer-auth": {
       "spec_file": "golden/specs/buyer-auth.spec.json",
-      "spec_sha256": "d701095ab2b840ded2560d5c754ac559a3c0c520a2e5764416e6104910cf772b",
+      "spec_sha256": "491e28e31005018c0361d3cb62aa308b3433c20ecc193c1688d7e0c434435aad",
       "broken_config": "golden/specs/buyer-auth.broken.json",
       "broken_sha256": "ef255780de884b7700458cba5be4fe0e70b0db9f7b2d85d03c98223b916e05f8",
       "modeled_files": [
@@ -47,7 +47,7 @@
     },
     "inference-loop": {
       "spec_file": "golden/specs/inference-loop.spec.json",
-      "spec_sha256": "2f43dbe09d6526397990ef9128b3cab03995e20f6e8a223e7410cba754afd247",
+      "spec_sha256": "330aa09216cbe4a451749968c05fe2479abf6013b504c3791c71d1f3bd08307b",
       "broken_config": "golden/specs/inference-loop.broken.json",
       "broken_sha256": "8da9771398d2f8423cf12de46a38f1555dc3f7e76ad99d3410c08a2156d0bf75",
       "modeled_files": [
@@ -105,7 +105,7 @@
     },
     "billing-settlement": {
       "spec_file": "golden/specs/billing-settlement.spec.json",
-      "spec_sha256": "1e94de1783f1f4f4350fa086f0fcb711028e2a536f3f830a88e374f1af290a3a",
+      "spec_sha256": "0094f4ef621e669104580bf657b55b9f7ee9f8f8e778f53fbb7a14aefed3ef86",
       "broken_config": "golden/specs/billing-settlement.broken.json",
       "broken_sha256": "3cdee64440cdbf409e223ef11fde795d5d99d6367b5ae6186a217205886fe893",
       "modeled_files": [
@@ -229,7 +229,7 @@
     },
     "seller-ledger": {
       "spec_file": "golden/specs/seller-ledger.spec.json",
-      "spec_sha256": "ed5270767682d45a855c24497eb15de30faaf279230928335b323c49c2adb200",
+      "spec_sha256": "c6c3710e79fff5f230a12c49020db2bc65fe305f6579a98bea50dec1c35a40fe",
       "broken_config": "golden/specs/seller-ledger.broken.json",
       "broken_sha256": "42f0069d07e611d4c4266ff2ec68bfaa4493566e4d002047f9eae6ecd8a90c78",
       "modeled_files": [
@@ -254,7 +254,7 @@
     },
     "unlimited-plan": {
       "spec_file": "golden/specs/unlimited-plan.spec.json",
-      "spec_sha256": "831c43331204a838a4a40370017c8da735e8c67bc44dd3788b5a1d0867a35043",
+      "spec_sha256": "c91b7605d8990dfafafcf603c0e3f7fb35468695c5f33a94c301e683bf365265",
       "broken_config": "golden/specs/unlimited-plan.broken.json",
       "broken_sha256": "b42a6c7887774df61a71f750d8264a414e17521a2342649e735744f926bc7eee",
       "modeled_files": [
@@ -263,12 +263,15 @@
         "coordinator/internal/billing/prepaid_stripe.go",
         "coordinator/internal/billing/routed_billing.go",
         "coordinator/internal/billing/store.go",
+        "coordinator/internal/billing/unlimited_card.go",
         "coordinator/internal/billing/unlimited_plan.go",
         "coordinator/internal/billing/unlimited_subscription.go",
         "coordinator/internal/config/unlimited_plan.go",
         "coordinator/internal/explorer/sales.go",
         "coordinator/internal/plansapi/admin.go",
         "coordinator/internal/plansapi/handler.go",
+        "coordinator/internal/plansapi/unlimited_card.go",
+        "coordinator/internal/prepaid/stripe_unlimited.go",
         "coordinator/internal/routedbilling/service.go"
       ]
     }

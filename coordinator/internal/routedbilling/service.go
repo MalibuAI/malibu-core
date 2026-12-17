@@ -95,7 +95,11 @@ type admitResponse struct {
 	UnlimitedApplied bool `json:"unlimited_applied,omitempty"`
 	// UnlimitedAgents is the subscription's seat count when UnlimitedApplied
 	// (gateway runs UnlimitedAgents * UnlimitedSlotsPerSeat slots).
-	UnlimitedAgents             int    `json:"unlimited_agents,omitempty"`
+	UnlimitedAgents int `json:"unlimited_agents,omitempty"`
+	// UnlimitedLane and UnlimitedDailyResetMs feed the gateway's
+	// X-Malibu-Priority and X-Malibu-Daily-Reset-At headers.
+	UnlimitedLane               string `json:"unlimited_lane,omitempty"`
+	UnlimitedDailyResetMs       int64  `json:"unlimited_daily_reset_ms,omitempty"`
 	VideoPricingMode            string `json:"video_pricing_mode,omitempty"`
 	VideoMaxUnits               int64  `json:"video_max_units,omitempty"`
 	VideoUnitRate               int64  `json:"video_unit_rate,omitempty"`
@@ -299,6 +303,8 @@ func (s *Service) handleAdmit(w http.ResponseWriter, r *http.Request) {
 		WholesaleApplied:            hold.WholesaleApplied,
 		UnlimitedApplied:            hold.UnlimitedApplied,
 		UnlimitedAgents:             hold.UnlimitedAgents,
+		UnlimitedLane:               hold.UnlimitedLane,
+		UnlimitedDailyResetMs:       hold.UnlimitedDailyResetMs,
 		VideoPricingMode:            hold.VideoPricingMode,
 		VideoMaxUnits:               hold.VideoMaxUnits,
 		VideoUnitRate:               hold.VideoUnitRate,

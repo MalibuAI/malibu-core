@@ -1051,7 +1051,12 @@ type routedBillingAdmitResponse struct {
 	// UnlimitedAgents is the subscription's agent count on an Unlimited
 	// admit (0 from an older coordinator defaults to 1 legacy seat =
 	// unlimitedSlotsPerSeat, i.e. 2 concurrent slots).
-	UnlimitedAgents             int    `json:"unlimited_agents,omitempty"`
+	UnlimitedAgents int `json:"unlimited_agents,omitempty"`
+	// UnlimitedLane ("fast" or "slow") and UnlimitedDailyResetMs come with an
+	// Unlimited admit for the X-Malibu-Priority and X-Malibu-Daily-Reset-At
+	// response headers (absent from an older coordinator).
+	UnlimitedLane               string `json:"unlimited_lane,omitempty"`
+	UnlimitedDailyResetMs       int64  `json:"unlimited_daily_reset_ms,omitempty"`
 	PromptRatePerMtok           int64  `json:"prompt_rate_per_mtok"`
 	PromptCacheHitRatePerMtok   int64  `json:"prompt_cache_hit_rate_per_mtok"`
 	CompletionRateMtok          int64  `json:"completion_rate_per_mtok"`
@@ -3338,6 +3343,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 				wait = time.Second
 			}
 			w.Header().Set("Retry-After", strconv.FormatInt(int64((wait+time.Second-1)/time.Second), 10))
+			w.Header().Set(unlimitedPriorityHeader, unlimitedLaneSlow)
 		}
 		demand.markGatewayFailure(admitErr.Status, admitErr.Code)
 		writeError(w, admitErr.Status, admitErr.Type, admitErr.Code, admitErr.Message)
@@ -3506,6 +3512,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		}
 	}
 
+	setUnlimitedLaneHeaders(w.Header(), admitResp)
 	// Unlimited Plan: release the general routed concurrency lease BEFORE
 	// waiting for an Unlimited slot so waiting never pins globalSem/modelSem
 	// or acctInFlight (releaseSlot is sync.Once-guarded across all held

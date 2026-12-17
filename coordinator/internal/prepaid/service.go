@@ -176,6 +176,7 @@ type Service struct {
 	stripeMaxTopUpCredits      int64
 	stripeMaxMonthlyCapCredits int64
 	stripeWebhookTolerance     time.Duration
+	unlimitedPrices            stripePriceCache
 	client                     *http.Client
 	now                        func() time.Time
 	wait                       time.Duration

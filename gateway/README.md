@@ -17,7 +17,7 @@ Phase 5 gateway implementation for SPEC-006 v0.9.13. The gateway is intentionall
 - Chat/Responses admission rejects duplicate or noncanonical recognized request fields before reservation and dispatch, preventing case-dependent token-cap interpretation across services.
 - Storage-backed per-account concurrency caps.
 - Inbound and outbound `X-MacProvider-*` stripping plus UUID-v4 `X-Request-ID` generation/forwarding.
-- Buyer-safe `/v1/status` from coordinator `/poolz` with redaction and 10-second cache.
+- Buyer-safe `/v1/status` from coordinator `/poolz` with redaction, a 10-second cache, and the last good answer kept for up to 60 seconds through `/poolz` failures.
 - Operator endpoints for feedback summary, kill-switch toggles, capacity signals, Tier 2 quota reduction, Tier 3 public pause, and capacity-tier de-escalation.
 - Deployment templates in `dist/` and AC status matrix in `docs/AC_STATUS.md`.
 

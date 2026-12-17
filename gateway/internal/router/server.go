@@ -84,6 +84,12 @@ type Server struct {
 	version          string
 	mu               sync.RWMutex
 	poolz            statusCache
+	// poolzFlight is the /poolz fetch in progress (guarded by mu).
+	poolzFlight *poolzFlight
+	// poolzFetchTimeout overrides the shared fetch bound (tests only).
+	poolzFetchTimeout time.Duration
+	poolzFetchErrors  atomic.Int64
+	poolzStaleServed  atomic.Int64
 	// routingMeta is a small TTL cache for /internal/routing probes. Without
 	// it, every sticky-eligible chat-completion AND every /v1/models request
 	// fires a coordinator roundtrip (the SPEC-004 audit's HIGH perf finding).
@@ -299,9 +305,28 @@ type ReadStore interface {
 type Option func(*Server)
 
 type statusCache struct {
+	// checkedAt/body are the last good /poolz answer (zero when none).
 	checkedAt time.Time
 	body      statusResponse
+	// failedAt/failErr record the last failed fetch, for the retry backoff.
+	failedAt time.Time
+	failErr  error
 }
+
+const (
+	// poolzFreshTTL is how long a /poolz answer is used without refetching.
+	poolzFreshTTL = 10 * time.Second
+	// poolzStaleServeWindow bounds how old a last good answer may be and
+	// still stand in for a failed fetch. Past it, callers get the error.
+	poolzStaleServeWindow = 60 * time.Second
+	// poolzFailureBackoff spaces refetches after a failure, so a coordinator
+	// outage does not turn every buyer request into another /poolz call.
+	poolzFailureBackoff = 2 * time.Second
+)
+
+// poolzFetchTimeout bounds one shared fetch, body included (the coordinator
+// client bounds only the wait for response headers).
+const poolzFetchTimeout = 10 * time.Second
 
 func WithNow(fn func() time.Time) Option {
 	return func(s *Server) {
@@ -596,6 +621,19 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(s.routerBackend.slots.prometheus()))
 	}
 	_, _ = w.Write([]byte(s.runtimePolicyPrometheus()))
+	if s.privacyMetricsAllowed(r) { // coordinator reachability is internal
+		_, _ = w.Write([]byte(s.poolzCachePrometheus()))
+	}
+}
+
+func (s *Server) poolzCachePrometheus() string {
+	return fmt.Sprintf("# HELP gateway_poolz_fetch_errors_total Coordinator /poolz fetches that failed.\n"+
+		"# TYPE gateway_poolz_fetch_errors_total counter\n"+
+		"gateway_poolz_fetch_errors_total %d\n"+
+		"# HELP gateway_poolz_stale_served_total Answers served from a /poolz result older than the fresh TTL (during a refresh or after a failed fetch).\n"+
+		"# TYPE gateway_poolz_stale_served_total counter\n"+
+		"gateway_poolz_stale_served_total %d\n",
+		s.poolzFetchErrors.Load(), s.poolzStaleServed.Load())
 }
 
 func (s *Server) middleware(next http.Handler) http.Handler {
@@ -2344,13 +2382,139 @@ type poolzResponse struct {
 }
 
 func (s *Server) statusFromPoolz(ctx context.Context) (statusResponse, error) {
-	s.mu.RLock()
-	if !s.poolz.checkedAt.IsZero() && s.now().Sub(s.poolz.checkedAt) < 10*time.Second {
-		cached := s.poolz.body
-		s.mu.RUnlock()
-		return cached, nil
+	if body, ok, err := s.poolzFromCache(); ok {
+		return body, err
 	}
-	s.mu.RUnlock()
+	// One shared fetch at a time, detached from any one caller (it carries
+	// no caller's cancellation or values): a caller that leaves stops
+	// waiting but does not abort the fetch, so every fetch ends as a cached
+	// answer or a recorded failure.
+	s.mu.Lock()
+	flight := s.poolzFlight
+	if flight == nil {
+		flight = &poolzFlight{done: make(chan struct{})}
+		s.poolzFlight = flight
+		go s.runPoolzFlight(context.Background(), flight)
+	}
+	s.mu.Unlock()
+	// With a last good answer on hand, do not wait for the refresh.
+	if body, ok := s.poolzStaleBody(); ok {
+		return body, nil
+	}
+	select {
+	case <-flight.done:
+		if flight.stale {
+			s.poolzStaleServed.Add(1)
+		}
+		return flight.body, flight.err
+	case <-ctx.Done():
+		return statusResponse{}, ctx.Err()
+	}
+}
+
+type poolzFlight struct {
+	done chan struct{}
+	body statusResponse
+	err  error
+	// stale marks body as the last good answer standing in for a failure.
+	stale bool
+}
+
+func (s *Server) runPoolzFlight(base context.Context, flight *poolzFlight) {
+	timeout := poolzFetchTimeout
+	if s.poolzFetchTimeout > 0 {
+		timeout = s.poolzFetchTimeout
+	}
+	fetchCtx, cancel := context.WithTimeout(base, timeout)
+	out, err := s.fetchPoolzRecovered(fetchCtx)
+	cancel()
+	s.mu.Lock()
+	now := s.now()
+	defer func() {
+		s.poolzFlight = nil
+		s.mu.Unlock()
+		close(flight.done)
+	}()
+	if err == nil {
+		s.poolz = statusCache{checkedAt: now, body: out}
+		flight.body = out
+		return
+	}
+	s.poolzFetchErrors.Add(1)
+	var statusErr *poolzStatusError
+	definitive := errors.As(err, &statusErr) && (statusErr.code == http.StatusUnauthorized || statusErr.code == http.StatusForbidden)
+	age := now.Sub(s.poolz.checkedAt)
+	if !definitive && !s.poolz.checkedAt.IsZero() && age >= 0 && age < poolzStaleServeWindow {
+		s.poolz.failedAt = now
+		s.poolz.failErr = err
+		flight.stale = true
+		slog.Warn("coordinator /poolz fetch failed; serving last good answer", "error", err, "age", age.Round(time.Second).String())
+		flight.body = s.poolz.body
+		return
+	}
+	// No good answer young enough (or the coordinator refused the operator
+	// key): fail closed and drop what is cached.
+	s.poolz = statusCache{failedAt: now, failErr: err}
+	flight.err = err
+}
+
+// fetchPoolzRecovered runs fetchPoolz outside any request's panic recovery,
+// so it turns a panic into a fetch error instead of crashing the process.
+func (s *Server) fetchPoolzRecovered(ctx context.Context) (out statusResponse, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			slog.Error("coordinator /poolz fetch panicked", "panic", fmt.Sprint(r))
+			out, err = statusResponse{}, fmt.Errorf("poolz fetch panicked: %v", r)
+		}
+	}()
+	return s.fetchPoolz(ctx)
+}
+
+// poolzStatusError is a non-2xx /poolz answer.
+type poolzStatusError struct{ code int }
+
+func (e *poolzStatusError) Error() string { return fmt.Sprintf("poolz status %d", e.code) }
+
+// poolzFromCache answers from the cache when it may: a fresh answer, or,
+// within the failure backoff, the last good answer (or the last error when
+// there is none young enough). ok=false means the caller should fetch.
+func (s *Server) poolzFromCache() (statusResponse, bool, error) {
+	now := s.now()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	c := s.poolz
+	age := now.Sub(c.checkedAt)
+	haveGood := !c.checkedAt.IsZero() && age >= 0
+	if haveGood && age < poolzFreshTTL {
+		return c.body, true, nil
+	}
+	if sinceFail := now.Sub(c.failedAt); !c.failedAt.IsZero() && sinceFail >= 0 && sinceFail < poolzFailureBackoff {
+		if haveGood && age < poolzStaleServeWindow {
+			s.poolzStaleServed.Add(1)
+			return c.body, true, nil
+		}
+		return statusResponse{}, true, c.failErr
+	}
+	return statusResponse{}, false, nil
+}
+
+// poolzStaleBody returns the last good answer while it is younger than the
+// stale window. A refresh is running when this is called.
+func (s *Server) poolzStaleBody() (statusResponse, bool) {
+	now := s.now()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	age := now.Sub(s.poolz.checkedAt)
+	if s.poolz.checkedAt.IsZero() || age < 0 || age >= poolzStaleServeWindow {
+		return statusResponse{}, false
+	}
+	if age >= poolzFreshTTL {
+		s.poolzStaleServed.Add(1)
+	}
+	return s.poolz.body, true
+}
+
+func (s *Server) fetchPoolz(ctx context.Context) (statusResponse, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(s.cfg.Coordinator.OperatorURL, "/")+"/poolz", nil)
 	if err != nil {
 		return statusResponse{}, err
@@ -2363,24 +2527,17 @@ func (s *Server) statusFromPoolz(ctx context.Context) (statusResponse, error) {
 	req.Header.Set("Authorization", "Bearer "+s.cfg.Coordinator.OperatorKey)
 	resp, err := s.client.Do(req)
 	if err != nil {
-		s.flushStatusCache()
 		return statusResponse{}, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		s.flushStatusCache()
-		return statusResponse{}, fmt.Errorf("poolz status %d", resp.StatusCode)
+		return statusResponse{}, &poolzStatusError{code: resp.StatusCode}
 	}
 	var poolz poolzResponse
 	if err := json.NewDecoder(resp.Body).Decode(&poolz); err != nil {
-		s.flushStatusCache()
 		return statusResponse{}, err
 	}
-	out := aggregateStatus(poolz, s.policy().Capacity.ReadyProviderDegradedThreshold, s.now())
-	s.mu.Lock()
-	s.poolz = statusCache{checkedAt: s.now(), body: out}
-	s.mu.Unlock()
-	return out, nil
+	return aggregateStatus(poolz, s.policy().Capacity.ReadyProviderDegradedThreshold, s.now()), nil
 }
 
 func (s *Server) coordinatorBuyerURL() string {
@@ -2391,6 +2548,8 @@ func (s *Server) coordinatorOperatorURL() string {
 	return s.cfg.Coordinator.OperatorURL
 }
 
+// flushStatusCache drops the cached /poolz answer and failure state. Tests
+// use it to start from a cold cache.
 func (s *Server) flushStatusCache() {
 	s.mu.Lock()
 	s.poolz = statusCache{}

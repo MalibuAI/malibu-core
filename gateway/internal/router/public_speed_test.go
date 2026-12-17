@@ -22,6 +22,7 @@ type publicSpeedHarness struct {
 	catalogCalls atomic.Int64
 	catalogFail  atomic.Bool
 	catalogGate  atomic.Pointer[chan struct{}]
+	catalogPanic atomic.Bool
 	mu           sync.Mutex
 	now          time.Time
 }
@@ -34,6 +35,9 @@ func newPublicSpeedHarness(t *testing.T) *publicSpeedHarness {
 			return responseWithBody(http.StatusNotFound, nil, `{}`), nil
 		}
 		e.catalogCalls.Add(1)
+		if e.catalogPanic.Load() {
+			panic("catalog transport panic")
+		}
 		if gate := e.catalogGate.Load(); gate != nil {
 			select {
 			case <-*gate:
@@ -310,6 +314,9 @@ func TestPublicSpeedSlowCatalogNeverBlocksReadersOnTheCacheLock(t *testing.T) {
 	if rec.Code != http.StatusServiceUnavailable || time.Since(start) > time.Second {
 		t.Fatalf("canceled reader during slow fetch: %d after %s", rec.Code, time.Since(start))
 	}
+	if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("a canceled reader's 503 must not be cacheable by an edge: Cache-Control=%q", got)
+	}
 	var wg sync.WaitGroup
 	codes := make(chan int, 8)
 	for i := 0; i < 8; i++ {
@@ -349,5 +356,30 @@ func TestPublicSpeedSlowCatalogNeverBlocksReadersOnTheCacheLock(t *testing.T) {
 	e.settle(t)
 	if n := e.catalogCalls.Load(); n != 2 {
 		t.Fatalf("catalog fetches = %d, want 2 (one per expired catalog)", n)
+	}
+}
+
+func TestPublicSpeedRefreshPanicIsContainedAndReleasesWaiters(t *testing.T) {
+	e := newPublicSpeedHarness(t)
+	e.record(publicSpeedTestModel, 25)
+	e.catalogPanic.Store(true)
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() { done <- e.get(http.MethodGet) }()
+	select {
+	case rec := <-done:
+		if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "speed_unavailable") {
+			t.Fatalf("panicking refresh: %d %s", rec.Code, rec.Body.String())
+		}
+		if got := rec.Header().Get("Cache-Control"); got != "public, max-age=15, s-maxage=15" {
+			t.Fatalf("panicking refresh answer Cache-Control=%q", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("a panicking refresh left the waiter hanging")
+	}
+	e.settle(t)
+	e.catalogPanic.Store(false)
+	e.advance(publicSpeedErrorCacheTTL + time.Second)
+	if rec := e.getFresh(t); rec.Code != http.StatusOK {
+		t.Fatalf("after the panic the next refresh must recover: %d %s", rec.Code, rec.Body.String())
 	}
 }

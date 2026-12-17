@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"log/slog"
 	"math"
 	"net/http"
 	"slices"
@@ -131,13 +132,17 @@ func (s *Server) handlePublicSpeed(w http.ResponseWriter, r *http.Request) {
 	if !s.admitPublicStatsFeed(w, r, publicSpeedPath) {
 		return
 	}
-	status, payload := s.publicSpeedPayload(r.Context())
+	status, payload, shared := s.publicSpeedPayload(r.Context())
 	h := w.Header()
 	h.Set("Content-Type", "application/json")
 	h.Set("Vary", "Accept-Encoding, Origin")
-	if status == http.StatusOK {
+	switch {
+	case !shared:
+		// This reader stopped waiting; no edge may keep its answer.
+		setNoStoreHeaders(h)
+	case status == http.StatusOK:
 		h.Set("Cache-Control", "public, max-age=60, s-maxage=60, stale-while-revalidate=60")
-	} else {
+	default:
 		h.Set("Cache-Control", "public, max-age=15, s-maxage=15")
 	}
 	w.WriteHeader(status)
@@ -150,46 +155,57 @@ func (s *Server) handlePublicSpeed(w http.ResponseWriter, r *http.Request) {
 // publicSpeedPayload returns the cached encoded answer, refreshing it at
 // most once per TTL with a single in-flight refresh. While it runs, a stale
 // answer is served; a reader with none waits for it or for its own context.
-func (s *Server) publicSpeedPayload(ctx context.Context) (int, []byte) {
+// shared is false only for a reader that stopped waiting: its 503 is its own
+// and must not be cached by anyone.
+func (s *Server) publicSpeedPayload(ctx context.Context) (status int, payload []byte, shared bool) {
 	c := &s.publicSpeed
 	c.mu.Lock()
 	if len(c.payload) > 0 && s.now().Before(c.expiresAt) {
-		status, payload := c.status, c.payload
+		status, payload = c.status, c.payload
 		c.mu.Unlock()
-		return status, payload
+		return status, payload, true
 	}
 	done := c.refreshing
 	if done == nil {
 		done = make(chan struct{})
 		c.refreshing = done
-		go s.refreshPublicSpeed(ctx, done)
+		go s.refreshPublicSpeed(done)
 	}
 	if len(c.payload) > 0 {
-		status, payload := c.status, c.payload
+		status, payload = c.status, c.payload
 		c.mu.Unlock()
-		return status, payload
+		return status, payload, true
 	}
 	c.mu.Unlock()
 	select {
 	case <-done:
 		c.mu.Lock()
 		defer c.mu.Unlock()
-		return c.status, c.payload
+		return c.status, c.payload, true
 	case <-ctx.Done():
-		return http.StatusServiceUnavailable, publicSpeedUnavailable()
+		return http.StatusServiceUnavailable, publicSpeedUnavailable(), false
 	}
 }
 
-// refreshPublicSpeed computes one answer outside the cache lock. It is
-// detached from the reader that started it: the answer is shared.
-func (s *Server) refreshPublicSpeed(ctx context.Context, done chan struct{}) {
-	status, payload, ttl := s.computePublicSpeed(context.WithoutCancel(ctx), s.now())
-	c := &s.publicSpeed
-	c.mu.Lock()
-	c.status, c.payload, c.expiresAt = status, payload, s.now().Add(ttl)
-	c.refreshing = nil
-	c.mu.Unlock()
-	close(done)
+// refreshPublicSpeed computes one answer outside the cache lock, on its own
+// context: the answer is shared, so no reader's cancellation or values reach
+// it. A panic stores the unavailable answer instead of crashing the gateway
+// or leaving waiters hanging.
+func (s *Server) refreshPublicSpeed(done chan struct{}) {
+	status, payload, ttl := http.StatusServiceUnavailable, publicSpeedUnavailable(), publicSpeedErrorCacheTTL
+	defer func() {
+		if rec := recover(); rec != nil {
+			slog.Error("public speed refresh panicked", "panic", rec)
+			status, payload, ttl = http.StatusServiceUnavailable, publicSpeedUnavailable(), publicSpeedErrorCacheTTL
+		}
+		c := &s.publicSpeed
+		c.mu.Lock()
+		c.status, c.payload, c.expiresAt = status, payload, s.now().Add(ttl)
+		c.refreshing = nil
+		c.mu.Unlock()
+		close(done)
+	}()
+	status, payload, ttl = s.computePublicSpeed(context.Background(), s.now())
 }
 
 func (s *Server) computePublicSpeed(ctx context.Context, now time.Time) (int, []byte, time.Duration) {

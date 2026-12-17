@@ -230,6 +230,7 @@ services:
     image: caddy:2.11.9-alpine@sha256:fc9cbc100585871d18d4e451cca7021785c90a7006087427ae5ceb3e4efe6424
     command: ["caddy", "run", "--adapter", "caddyfile", "--config", "/etc/malibu/Caddyfile"]
     user: "65532:65532"
+    stop_grace_period: 75s
     environment:
       XDG_CONFIG_HOME: /tmp/caddy-config
       XDG_DATA_HOME: /tmp/caddy-data
@@ -286,8 +287,10 @@ services:
       netns:
         condition: service_started
     network_mode: service:netns
+    stop_grace_period: 75s
     environment:
       GOMEMLIMIT: "1024MiB"
+      MACPROVIDER_GATEWAY_SHUTDOWN_DRAIN_SECONDS: "45"
       COORDINATOR_OPERATOR_KEY: ${COORDINATOR_OPERATOR_KEY:?required}
       COORDINATOR_SERVICE_TOKEN: ${COORDINATOR_SERVICE_TOKEN:?required}
       COORDINATOR_CLIENT_CERT_PEM: ${COORDINATOR_CLIENT_CERT_PEM:?required}
@@ -373,6 +376,7 @@ services:
         condition: service_started
     # Same namespace as the gateway: listens on loopback only.
     network_mode: service:netns
+    stop_grace_period: 75s
     environment:
       TEE_ROUTER_LISTEN: 127.0.0.1:18443
       TEE_ROUTER_UPSTREAM_URL: ${TEE_ROUTER_UPSTREAM_URL:?required}

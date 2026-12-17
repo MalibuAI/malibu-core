@@ -22,7 +22,7 @@ response_format = true
 
 [probe]
 max_prompt_tokens = 64
-reason = "Prompt overhead is ~35 tokens for a one-word message, including the Qwen 4 chat template and any routed-leg system prompt."
+reason = "Measured ~35 prompt tokens for a one-word message: ~10 from the Qwen 4 chat template plus a ~25-token identity system prompt added on the routed leg."
 
 [verification]
 verified_at = "2026-12-10T02:22:45Z"

@@ -212,11 +212,10 @@ var (
 	ErrUnlimitedTrialDisabled = errors.New("plans: unlimited trial is disabled")
 	// ErrUnlimitedAnnualDisabled means unlimited_plan.annual_enabled is off.
 	ErrUnlimitedAnnualDisabled = errors.New("plans: unlimited annual billing is disabled")
-	// ErrUnlimitedInvalidRedirect means a checkout or portal URL origin is not allowlisted.
-	ErrUnlimitedInvalidRedirect = errors.New("plans: unlimited checkout redirect is not allowed")
 	// ErrUnlimitedSubscriptionNotFound means the account has no Unlimited card subscription.
 	ErrUnlimitedSubscriptionNotFound = errors.New("plans: unlimited subscription not found")
-	ErrUnlimitedPaymentIntentUsed    = errors.New("plans: payment intent is already used on the other rail")
+	// ErrUnlimitedPaymentIntentUsed means a Stripe payment intent is already bound to the other rail.
+	ErrUnlimitedPaymentIntentUsed = errors.New("plans: payment intent is already used on the other rail")
 	// ErrUnlimitedStripeSubscriptionActive means a live card subscription already exists.
 	ErrUnlimitedStripeSubscriptionActive = errors.New("plans: unlimited stripe subscription is already active")
 	// ErrUnlimitedInvoiceAmount means a paid invoice does not match the trial, monthly, or annual price.
@@ -349,12 +348,6 @@ func (s *Store) unlimitedPlanConfig() config.UnlimitedPlanConfig {
 		return *p
 	}
 	return config.DefaultUnlimitedPlanConfig()
-}
-
-// CurrentUnlimitedPlanConfig returns the Unlimited Plan config installed at
-// boot or the latest reload.
-func (s *Store) CurrentUnlimitedPlanConfig() config.UnlimitedPlanConfig {
-	return s.unlimitedPlanConfig()
 }
 
 func planFeeChargesHasColumn(ctx context.Context, q allowanceDB, column string) (bool, error) {

@@ -80,29 +80,13 @@ type UnlimitedSubscriptionWrite struct {
 	ReferralCode         string
 }
 
-type UnlimitedCheckoutParams struct {
-	AccountID      string
-	CustomerID     string
-	Mode           string
-	Agents         int
-	MonthlyPriceID string
-	AnnualPriceID  string
-	TrialPriceID   string
-	TrialEndUnix   int64
-	SuccessURL     string
-	CancelURL      string
-	Src            string
-	ReferralCode   string
-	ConsentText    string
-	IdempotencyKey string
-}
-
 type UnlimitedInvoiceInput struct {
 	InvoiceID       string
 	SubscriptionID  string
 	AccountID       string
 	CustomerID      string
 	PaymentIntentID string
+	CardFingerprint string
 	AmountCents     int64
 	Agents          int
 	SubStatus       string
@@ -117,17 +101,6 @@ type UnlimitedRevokeResult struct {
 	AccountID      string
 	SubscriptionID string
 	Handled        bool
-}
-
-func UnlimitedCheckoutConsent(mode string) string {
-	switch mode {
-	case "trial":
-		return "You will be charged $1.00 today for 24 hours of Malibu Unlimited. When the trial ends, the subscription renews automatically at $25 per seat each month until you cancel. You can cancel any time before renewal."
-	case "annual":
-		return "The subscription renews automatically at $250 per seat each year until you cancel."
-	default:
-		return "The subscription renews automatically at $25 per seat each month until you cancel."
-	}
 }
 
 func ValidUnlimitedAttribution(src, referral string) bool {
@@ -177,8 +150,15 @@ func unlimitedInvoicePeriodOK(kind string, start, end int64) bool {
 	}
 }
 
-func isSQLiteUnique(err error) bool {
-	return isSQLiteUniqueConstraint(err)
+func isSQLiteUnique(err error) bool { return isSQLiteUniqueConstraint(err) }
+
+func uErr(op string, err error) error { return fmt.Errorf("unlimited plan: %s: %w", op, err) }
+
+func utcNow(t time.Time) time.Time {
+	if t.IsZero() {
+		return time.Now().UTC()
+	}
+	return t.UTC()
 }
 
 func unlimitedStatusIsLive(status string) bool {
@@ -195,38 +175,22 @@ func refuseOtherLiveUnlimitedSubscriptionTx(ctx context.Context, conn *sql.Conn,
 		return nil
 	}
 	var other string
-	err := conn.QueryRowContext(ctx, `
-SELECT stripe_subscription_id FROM unlimited_subscriptions
- WHERE account_id = ? AND stripe_subscription_id <> ? AND status IN (`+unlimitedLiveStatusSQL+`) LIMIT 1`,
-		accountID, subscriptionID).Scan(&other)
+	err := conn.QueryRowContext(ctx, `SELECT stripe_subscription_id FROM unlimited_subscriptions WHERE account_id=? AND stripe_subscription_id<>? AND status IN (`+unlimitedLiveStatusSQL+`) LIMIT 1`, accountID, subscriptionID).Scan(&other)
 	if err == nil {
 		return ErrUnlimitedStripeSubscriptionActive
 	}
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
-	return fmt.Errorf("unlimited plan: other subscription lookup: %w", err)
+	return uErr("other subscription lookup", err)
 }
 
-const unlimitedSubFeeSQL = ` AND EXISTS (
-SELECT 1 FROM unlimited_subscription_invoices i
- WHERE i.stripe_subscription_id = ? AND i.account_id = plan_fee_charges.account_id
- AND (plan_fee_charges.idempotency_key = 'stripe:' || i.stripe_invoice_id
- OR plan_fee_charges.idempotency_key LIKE 'stripe:' || i.stripe_invoice_id || ':%'
- OR plan_fee_charges.idempotency_key LIKE 'stripe-seats:' || i.stripe_subscription_id || ':%'))`
+const unlimitedSubFeeSQL = ` AND EXISTS (SELECT 1 FROM unlimited_subscription_invoices i WHERE i.stripe_subscription_id=? AND i.account_id=plan_fee_charges.account_id AND (plan_fee_charges.idempotency_key='stripe:'||i.stripe_invoice_id OR plan_fee_charges.idempotency_key LIKE 'stripe:'||i.stripe_invoice_id||':%' OR plan_fee_charges.idempotency_key LIKE 'stripe-seats:'||i.stripe_subscription_id||':%'))`
 
 func stripeSubscriptionFeeRevokedTx(ctx context.Context, conn *sql.Conn, subscriptionID string) (bool, error) {
 	var n int
-	err := conn.QueryRowContext(ctx, `
-SELECT EXISTS(SELECT 1 FROM plan_fee_revocations r JOIN plan_fee_charges c ON c.id = r.charge_id
- WHERE c.funding = ? AND EXISTS (SELECT 1 FROM unlimited_subscription_invoices i
- WHERE i.stripe_subscription_id = ? AND i.account_id = c.account_id
- AND (c.idempotency_key = 'stripe:' || i.stripe_invoice_id
- OR c.idempotency_key LIKE 'stripe:' || i.stripe_invoice_id || ':%'
- OR c.idempotency_key LIKE 'stripe-seats:' || i.stripe_subscription_id || ':%')))`,
-		UnlimitedFundingStripe, subscriptionID).Scan(&n)
-	if err != nil {
-		return false, fmt.Errorf("unlimited plan: revoked subscription lookup: %w", err)
+	if err := conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM plan_fee_revocations r JOIN plan_fee_charges ON plan_fee_charges.id=r.charge_id WHERE plan_fee_charges.funding=?`+unlimitedSubFeeSQL+`)`, UnlimitedFundingStripe, subscriptionID).Scan(&n); err != nil {
+		return false, uErr("revoked subscription lookup", err)
 	}
 	return n == 1, nil
 }
@@ -266,9 +230,7 @@ func (s *Store) ValidateUnlimitedCheckout(ctx context.Context, accountID, custom
 	if !unlimitedAccountIDPattern.MatchString(accountID) || agents < 1 || agents > UnlimitedMaxAgents {
 		return ErrPlanInvalidInput
 	}
-	if now.IsZero() {
-		now = time.Now().UTC()
-	}
+	now = utcNow(now)
 	cfg := s.unlimitedPlanConfig()
 	if !cfg.SalesEnabled {
 		return ErrUnlimitedSalesClosed
@@ -286,20 +248,15 @@ func (s *Store) ValidateUnlimitedCheckout(ctx context.Context, accountID, custom
 	default:
 		return ErrPlanInvalidInput
 	}
-	var frozen, owed int64
-	if err := s.db.QueryRowContext(ctx, `
-SELECT COALESCE(dispute_frozen, 0), COALESCE(clawback_owed_credits, 0)
-  FROM prepaid_stripe_customers WHERE account_id = ?`, accountID).Scan(&frozen, &owed); err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return fmt.Errorf("unlimited plan: stripe customer lookup: %w", err)
+	var frozen, owed, live, used int64
+	if err := s.db.QueryRowContext(ctx, `SELECT COALESCE(dispute_frozen,0), COALESCE(clawback_owed_credits,0) FROM prepaid_stripe_customers WHERE account_id=?`, accountID).Scan(&frozen, &owed); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return uErr("stripe customer lookup", err)
 	}
 	if frozen != 0 || owed > 0 {
 		return ErrStripeAccountFrozen
 	}
-	var live int
-	if err := s.db.QueryRowContext(ctx, `
-SELECT EXISTS(SELECT 1 FROM unlimited_subscriptions
- WHERE account_id = ? AND status IN (`+unlimitedLiveStatusSQL+`))`, accountID).Scan(&live); err != nil {
-		return fmt.Errorf("unlimited plan: live subscription lookup: %w", err)
+	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM unlimited_subscriptions WHERE account_id=? AND status IN (`+unlimitedLiveStatusSQL+`))`, accountID).Scan(&live); err != nil {
+		return uErr("live subscription lookup", err)
 	}
 	if live == 1 {
 		return ErrUnlimitedStripeSubscriptionActive
@@ -312,11 +269,8 @@ SELECT EXISTS(SELECT 1 FROM unlimited_subscriptions
 		return ErrUnlimitedNotRenewableYet
 	}
 	if mode == "trial" {
-		var used int
-		if err := s.db.QueryRowContext(ctx, `
-SELECT EXISTS(SELECT 1 FROM unlimited_trial_fingerprints
- WHERE account_id = ? OR (? <> '' AND stripe_customer_id = ?))`, accountID, customerID, customerID).Scan(&used); err != nil {
-			return fmt.Errorf("unlimited plan: trial lookup: %w", err)
+		if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM unlimited_trial_fingerprints WHERE account_id=? OR (?<>'' AND stripe_customer_id=?))`, accountID, customerID, customerID).Scan(&used); err != nil {
+			return uErr("trial lookup", err)
 		}
 		if used == 1 {
 			return ErrUnlimitedTrialUsed
@@ -339,13 +293,11 @@ func (s *Store) ClaimUnlimitedTrial(ctx context.Context, accountID, customerID, 
 	if !unlimitedAccountIDPattern.MatchString(accountID) {
 		return 0, ErrPlanInvalidInput
 	}
-	if now.IsZero() {
-		now = time.Now().UTC()
-	}
+	now = utcNow(now)
 	var claim UnlimitedTrialClaim
 	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		var err error
-		claim, err = claimUnlimitedTrialTx(ctx, conn, accountID, customerID, cardFingerprint, now.UTC())
+		claim, err = claimUnlimitedTrialTx(ctx, conn, accountID, customerID, cardFingerprint, now)
 		return err
 	})
 	if errors.Is(err, errUnlimitedTrialConflict) {
@@ -354,16 +306,27 @@ func (s *Store) ClaimUnlimitedTrial(ctx context.Context, accountID, customerID, 
 	return claim, err
 }
 
+func trialConflictColTx(ctx context.Context, conn *sql.Conn, col, val, accountID string) (bool, error) {
+	if val == "" {
+		return false, nil
+	}
+	var other string
+	err := conn.QueryRowContext(ctx, `SELECT account_id FROM unlimited_trial_fingerprints WHERE `+col+`=? AND account_id<>?`, val, accountID).Scan(&other)
+	if err == nil {
+		return true, nil
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return false, uErr("trial "+col+" lookup", err)
+}
+
 func claimUnlimitedTrialTx(ctx context.Context, conn *sql.Conn, accountID, customerID, cardFP string, now time.Time) (UnlimitedTrialClaim, error) {
 	var existingCustomer, existingCard string
-	err := conn.QueryRowContext(ctx, `
-SELECT stripe_customer_id, card_fingerprint FROM unlimited_trial_fingerprints WHERE account_id = ?`, accountID).
-		Scan(&existingCustomer, &existingCard)
+	err := conn.QueryRowContext(ctx, `SELECT stripe_customer_id, card_fingerprint FROM unlimited_trial_fingerprints WHERE account_id=?`, accountID).Scan(&existingCustomer, &existingCard)
 	if err == nil {
-		if customerID != "" && existingCustomer != "" && customerID != existingCustomer {
-			return UnlimitedTrialConflict, nil
-		}
-		if cardFP != "" && existingCard != "" && cardFP != existingCard {
+		if (customerID != "" && existingCustomer != "" && customerID != existingCustomer) ||
+			(cardFP != "" && existingCard != "" && cardFP != existingCard) {
 			return UnlimitedTrialConflict, nil
 		}
 		nextCustomer, nextCard := existingCustomer, existingCard
@@ -376,61 +339,42 @@ SELECT stripe_customer_id, card_fingerprint FROM unlimited_trial_fingerprints WH
 		if nextCustomer == existingCustomer && nextCard == existingCard {
 			return UnlimitedTrialReplay, nil
 		}
-		if _, err := conn.ExecContext(ctx, `
-UPDATE unlimited_trial_fingerprints SET stripe_customer_id = ?, card_fingerprint = ? WHERE account_id = ?`,
-			nextCustomer, nextCard, accountID); err != nil {
+		if _, err := conn.ExecContext(ctx, `UPDATE unlimited_trial_fingerprints SET stripe_customer_id=?, card_fingerprint=? WHERE account_id=?`, nextCustomer, nextCard, accountID); err != nil {
 			if isSQLiteUnique(err) {
 				return UnlimitedTrialConflict, nil
 			}
-			return 0, fmt.Errorf("unlimited plan: update trial fingerprint: %w", err)
+			return 0, uErr("update trial fingerprint", err)
 		}
 		return UnlimitedTrialReplay, nil
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
-		return 0, fmt.Errorf("unlimited plan: trial fingerprint lookup: %w", err)
+		return 0, uErr("trial fingerprint lookup", err)
 	}
-	if customerID != "" {
-		var other string
-		err = conn.QueryRowContext(ctx, `
-SELECT account_id FROM unlimited_trial_fingerprints WHERE stripe_customer_id = ? AND account_id <> ?`, customerID, accountID).Scan(&other)
-		if err == nil {
+	for _, pair := range [][2]string{{"stripe_customer_id", customerID}, {"card_fingerprint", cardFP}} {
+		conflict, err := trialConflictColTx(ctx, conn, pair[0], pair[1], accountID)
+		if err != nil {
+			return 0, err
+		}
+		if conflict {
 			return UnlimitedTrialConflict, nil
-		}
-		if !errors.Is(err, sql.ErrNoRows) {
-			return 0, fmt.Errorf("unlimited plan: trial customer lookup: %w", err)
-		}
-	}
-	if cardFP != "" {
-		var other string
-		err = conn.QueryRowContext(ctx, `
-SELECT account_id FROM unlimited_trial_fingerprints WHERE card_fingerprint = ? AND account_id <> ?`, cardFP, accountID).Scan(&other)
-		if err == nil {
-			return UnlimitedTrialConflict, nil
-		}
-		if !errors.Is(err, sql.ErrNoRows) {
-			return 0, fmt.Errorf("unlimited plan: trial card lookup: %w", err)
 		}
 	}
 	if err := recordBillingCompatFloorExec(ctx, conn, billingCompatContractUnlimitedSubscriptions); err != nil {
-		return 0, fmt.Errorf("unlimited plan: record compat floor on trial: %w", err)
+		return 0, uErr("record compat floor on trial", err)
 	}
-	if _, err := conn.ExecContext(ctx, `
-INSERT INTO unlimited_trial_fingerprints (account_id, stripe_customer_id, card_fingerprint, created_at_utc)
-VALUES (?, ?, ?, ?)`, accountID, customerID, cardFP, now.Format(time.RFC3339Nano)); err != nil {
+	if _, err := conn.ExecContext(ctx, `INSERT INTO unlimited_trial_fingerprints (account_id, stripe_customer_id, card_fingerprint, created_at_utc) VALUES (?,?,?,?)`, accountID, customerID, cardFP, now.Format(time.RFC3339Nano)); err != nil {
 		if isSQLiteUnique(err) {
 			return 0, errUnlimitedTrialConflict
 		}
-		return 0, fmt.Errorf("unlimited plan: insert trial fingerprint: %w", err)
+		return 0, uErr("insert trial fingerprint", err)
 	}
 	return UnlimitedTrialNew, nil
 }
 
 func (s *Store) UpsertUnlimitedSubscription(ctx context.Context, in UnlimitedSubscriptionWrite, now time.Time) error {
-	if now.IsZero() {
-		now = time.Now().UTC()
-	}
+	now = utcNow(now)
 	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
-		return upsertUnlimitedSubscriptionTx(ctx, conn, in, now.UTC())
+		return upsertUnlimitedSubscriptionTx(ctx, conn, in, now)
 	})
 }
 
@@ -448,53 +392,30 @@ func upsertUnlimitedSubscriptionTx(ctx context.Context, conn *sql.Conn, in Unlim
 		return ErrPlanInvalidInput
 	}
 	var existingAccount string
-	err := conn.QueryRowContext(ctx, `
-SELECT account_id FROM unlimited_subscriptions WHERE stripe_subscription_id = ?`, in.StripeSubscriptionID).Scan(&existingAccount)
+	err := conn.QueryRowContext(ctx, `SELECT account_id FROM unlimited_subscriptions WHERE stripe_subscription_id=?`, in.StripeSubscriptionID).Scan(&existingAccount)
 	if err == nil {
 		if existingAccount != in.AccountID {
 			return ErrStripeCustomerMismatch
 		}
-		in.Status, err = canceledIfStripeRevokedTx(ctx, conn, in.StripeSubscriptionID, in.Status)
-		if err != nil {
-			return err
-		}
-		if err := refuseOtherLiveUnlimitedSubscriptionTx(ctx, conn, in.AccountID, in.StripeSubscriptionID, in.Status); err != nil {
+		if in.Status, err = canceledIfStripeRevokedTx(ctx, conn, in.StripeSubscriptionID, in.Status); err != nil {
 			return err
 		}
 	} else if !errors.Is(err, sql.ErrNoRows) {
-		return fmt.Errorf("unlimited plan: subscription lookup: %w", err)
-	} else {
-		if err := refuseOtherLiveUnlimitedSubscriptionTx(ctx, conn, in.AccountID, in.StripeSubscriptionID, in.Status); err != nil {
-			return err
-		}
-		if err := recordBillingCompatFloorExec(ctx, conn, billingCompatContractUnlimitedSubscriptions); err != nil {
-			return fmt.Errorf("unlimited plan: record compat floor on subscription: %w", err)
-		}
+		return uErr("subscription lookup", err)
+	} else if err := recordBillingCompatFloorExec(ctx, conn, billingCompatContractUnlimitedSubscriptions); err != nil {
+		return uErr("record compat floor on subscription", err)
+	}
+	if err := refuseOtherLiveUnlimitedSubscriptionTx(ctx, conn, in.AccountID, in.StripeSubscriptionID, in.Status); err != nil {
+		return err
 	}
 	cancel := 0
 	if in.CancelAtPeriodEnd {
 		cancel = 1
 	}
 	stamp := now.Format(time.RFC3339Nano)
-	if _, err := conn.ExecContext(ctx, `
-INSERT INTO unlimited_subscriptions (
-    account_id, stripe_subscription_id, stripe_customer_id, mode, agents, status,
-    trial_end_ms, current_period_start_ms, current_period_end_ms, cancel_at_period_end,
-    attribution_src, referral_code, created_at_utc, updated_at_utc
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-ON CONFLICT(stripe_subscription_id) DO UPDATE SET
-    stripe_customer_id = CASE WHEN excluded.stripe_customer_id <> '' THEN excluded.stripe_customer_id ELSE unlimited_subscriptions.stripe_customer_id END,
-    mode = excluded.mode,
-    agents = excluded.agents,
-    status = excluded.status,
-    trial_end_ms = CASE WHEN excluded.trial_end_ms > 0 THEN excluded.trial_end_ms ELSE unlimited_subscriptions.trial_end_ms END,
-    current_period_start_ms = CASE WHEN excluded.current_period_start_ms > 0 THEN excluded.current_period_start_ms ELSE unlimited_subscriptions.current_period_start_ms END,
-    current_period_end_ms = CASE WHEN excluded.current_period_end_ms > 0 THEN excluded.current_period_end_ms ELSE unlimited_subscriptions.current_period_end_ms END,
-    cancel_at_period_end = excluded.cancel_at_period_end,
-    updated_at_utc = excluded.updated_at_utc`,
-		in.AccountID, in.StripeSubscriptionID, in.StripeCustomerID, in.Mode, in.Agents, in.Status,
-		in.TrialEndMs, in.PeriodStartMs, in.PeriodEndMs, cancel, in.Src, in.ReferralCode, stamp, stamp); err != nil {
-		return fmt.Errorf("unlimited plan: upsert subscription: %w", err)
+	if _, err := conn.ExecContext(ctx, `INSERT INTO unlimited_subscriptions (account_id, stripe_subscription_id, stripe_customer_id, mode, agents, status, trial_end_ms, current_period_start_ms, current_period_end_ms, cancel_at_period_end, attribution_src, referral_code, created_at_utc, updated_at_utc) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(stripe_subscription_id) DO UPDATE SET stripe_customer_id=CASE WHEN excluded.stripe_customer_id<>'' THEN excluded.stripe_customer_id ELSE unlimited_subscriptions.stripe_customer_id END, mode=excluded.mode, agents=excluded.agents, status=excluded.status, trial_end_ms=CASE WHEN excluded.trial_end_ms>0 THEN excluded.trial_end_ms ELSE unlimited_subscriptions.trial_end_ms END, current_period_start_ms=CASE WHEN excluded.current_period_start_ms>0 THEN excluded.current_period_start_ms ELSE unlimited_subscriptions.current_period_start_ms END, current_period_end_ms=CASE WHEN excluded.current_period_end_ms>0 THEN excluded.current_period_end_ms ELSE unlimited_subscriptions.current_period_end_ms END, cancel_at_period_end=excluded.cancel_at_period_end, updated_at_utc=excluded.updated_at_utc`,
+		in.AccountID, in.StripeSubscriptionID, in.StripeCustomerID, in.Mode, in.Agents, in.Status, in.TrialEndMs, in.PeriodStartMs, in.PeriodEndMs, cancel, in.Src, in.ReferralCode, stamp, stamp); err != nil {
+		return uErr("upsert subscription", err)
 	}
 	return nil
 }
@@ -505,16 +426,14 @@ func (s *Store) MintUnlimitedSubscriptionInvoice(ctx context.Context, in Unlimit
 	in.AccountID = strings.TrimSpace(in.AccountID)
 	in.CustomerID = strings.TrimSpace(in.CustomerID)
 	in.PaymentIntentID = strings.TrimSpace(in.PaymentIntentID)
+	in.CardFingerprint = strings.TrimSpace(in.CardFingerprint)
 	if !validUnlimitedStripeID(in.InvoiceID) || !validUnlimitedStripeID(in.SubscriptionID) || !unlimitedAccountIDPattern.MatchString(in.AccountID) {
 		return UnlimitedStatus{}, ErrPlanInvalidInput
 	}
 	if in.PaymentIntentID != "" && !validUnlimitedStripeID(in.PaymentIntentID) {
 		return UnlimitedStatus{}, ErrPlanInvalidInput
 	}
-	if now.IsZero() {
-		now = time.Now().UTC()
-	}
-	now = now.UTC()
+	now = utcNow(now)
 	if in.AmountCents < 0 {
 		return UnlimitedStatus{}, ErrPlanInvalidInput
 	}
@@ -527,6 +446,9 @@ func (s *Store) MintUnlimitedSubscriptionInvoice(ctx context.Context, in Unlimit
 	kind, ok := ClassifyUnlimitedInvoice(in.AmountCents, in.Agents, in.SubStatus, in.CheckoutMode)
 	if !ok {
 		return UnlimitedStatus{}, ErrUnlimitedInvoiceAmount
+	}
+	if kind == "trial" && in.CardFingerprint == "" {
+		return UnlimitedStatus{}, ErrPlanInvalidInput
 	}
 	if kind == "trial" && in.PeriodStartMs > 0 {
 		capEnd := in.PeriodStartMs + int64(UnlimitedTrialDuration/time.Millisecond)
@@ -544,23 +466,21 @@ func (s *Store) MintUnlimitedSubscriptionInvoice(ctx context.Context, in Unlimit
 	var out UnlimitedStatus
 	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		var existingAccount string
-		err := conn.QueryRowContext(ctx, `
-SELECT account_id FROM unlimited_subscription_invoices WHERE stripe_invoice_id = ?`, in.InvoiceID).Scan(&existingAccount)
+		err := conn.QueryRowContext(ctx, `SELECT account_id FROM unlimited_subscription_invoices WHERE stripe_invoice_id=?`, in.InvoiceID).Scan(&existingAccount)
 		if err == nil {
 			if existingAccount != in.AccountID {
 				return ErrStripeCustomerMismatch
 			}
-			st, err := unlimitedStatusTx(ctx, conn, cfg, in.AccountID, now)
-			out = st
+			out, err = unlimitedStatusTx(ctx, conn, cfg, in.AccountID, now)
 			return err
 		}
 		if !errors.Is(err, sql.ErrNoRows) {
-			return fmt.Errorf("unlimited plan: invoice lookup: %w", err)
+			return uErr("invoice lookup", err)
 		}
 		if in.PaymentIntentID != "" {
 			var used int
-			if err := conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM prepaid_stripe_payments WHERE payment_intent_id = ?)`, in.PaymentIntentID).Scan(&used); err != nil {
-				return fmt.Errorf("unlimited plan: payment intent lookup: %w", err)
+			if err := conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM prepaid_stripe_payments WHERE payment_intent_id=?)`, in.PaymentIntentID).Scan(&used); err != nil {
+				return uErr("payment intent lookup", err)
 			}
 			if used == 1 {
 				return ErrUnlimitedPaymentIntentUsed
@@ -569,24 +489,20 @@ SELECT account_id FROM unlimited_subscription_invoices WHERE stripe_invoice_id =
 		noGrant := false
 		if kind == "trial" {
 			var existingSub string
-			err = conn.QueryRowContext(ctx, `
-SELECT stripe_subscription_id FROM unlimited_subscription_invoices
- WHERE account_id = ? AND amount_cents = ? AND stripe_invoice_id <> ? LIMIT 1`,
-				in.AccountID, UnlimitedTrialFeeCents, in.InvoiceID).Scan(&existingSub)
+			err = conn.QueryRowContext(ctx, `SELECT stripe_subscription_id FROM unlimited_subscription_invoices WHERE account_id=? AND amount_cents=? AND stripe_invoice_id<>? LIMIT 1`, in.AccountID, UnlimitedTrialFeeCents, in.InvoiceID).Scan(&existingSub)
 			if err == nil {
 				noGrant = true
 			} else if !errors.Is(err, sql.ErrNoRows) {
-				return fmt.Errorf("unlimited plan: prior trial invoice lookup: %w", err)
+				return uErr("prior trial invoice lookup", err)
 			}
 		}
 		var existingStatus, subAccount string
-		err = conn.QueryRowContext(ctx, `
-SELECT status, account_id FROM unlimited_subscriptions WHERE stripe_subscription_id = ?`, in.SubscriptionID).Scan(&existingStatus, &subAccount)
+		err = conn.QueryRowContext(ctx, `SELECT status, account_id FROM unlimited_subscriptions WHERE stripe_subscription_id=?`, in.SubscriptionID).Scan(&existingStatus, &subAccount)
 		if err == nil && subAccount != in.AccountID {
 			return ErrStripeCustomerMismatch
 		}
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return fmt.Errorf("unlimited plan: subscription status lookup: %w", err)
+			return uErr("subscription status lookup", err)
 		}
 		revoked, err := stripeSubscriptionFeeRevokedTx(ctx, conn, in.SubscriptionID)
 		if err != nil {
@@ -596,7 +512,7 @@ SELECT status, account_id FROM unlimited_subscriptions WHERE stripe_subscription
 			noGrant = true
 		}
 		if !noGrant && kind == "trial" {
-			claim, cerr := claimUnlimitedTrialTx(ctx, conn, in.AccountID, in.CustomerID, "", now)
+			claim, cerr := claimUnlimitedTrialTx(ctx, conn, in.AccountID, in.CustomerID, in.CardFingerprint, now)
 			if errors.Is(cerr, errUnlimitedTrialConflict) {
 				return &UnlimitedTrialUsedError{ExistingSubscriptionID: in.SubscriptionID}
 			}
@@ -608,19 +524,14 @@ SELECT status, account_id FROM unlimited_subscriptions WHERE stripe_subscription
 			}
 		}
 		if noGrant {
-			if _, err := conn.ExecContext(ctx, `
-INSERT INTO unlimited_subscription_invoices (
-    stripe_invoice_id, stripe_subscription_id, account_id, charge_id, payment_intent_id, amount_cents, created_at_utc
-) VALUES (?, ?, ?, 0, ?, ?, ?)`,
-				in.InvoiceID, in.SubscriptionID, in.AccountID, in.PaymentIntentID, in.AmountCents, now.Format(time.RFC3339Nano)); err != nil {
-				return fmt.Errorf("unlimited plan: record canceled invoice: %w", err)
+			if _, err := conn.ExecContext(ctx, `INSERT INTO unlimited_subscription_invoices (stripe_invoice_id, stripe_subscription_id, account_id, charge_id, payment_intent_id, amount_cents, created_at_utc) VALUES (?,?,?,0,?,?,?)`, in.InvoiceID, in.SubscriptionID, in.AccountID, in.PaymentIntentID, in.AmountCents, now.Format(time.RFC3339Nano)); err != nil {
+				return uErr("record canceled invoice", err)
 			}
-			st, err := unlimitedStatusTx(ctx, conn, cfg, in.AccountID, now)
-			out = st
+			out, err = unlimitedStatusTx(ctx, conn, cfg, in.AccountID, now)
 			return err
 		}
 		if err := recordBillingCompatFloorExec(ctx, conn, billingCompatContractUnlimitedSubscriptions); err != nil {
-			return fmt.Errorf("unlimited plan: record compat floor on stripe fee: %w", err)
+			return uErr("record compat floor on stripe fee", err)
 		}
 		status := normalizeUnlimitedSubStatus(in.SubStatus, kind)
 		if existingStatus == "canceled" {
@@ -629,17 +540,9 @@ INSERT INTO unlimited_subscription_invoices (
 			status = "trialing"
 		}
 		if err := upsertUnlimitedSubscriptionTx(ctx, conn, UnlimitedSubscriptionWrite{
-			AccountID:            in.AccountID,
-			StripeSubscriptionID: in.SubscriptionID,
-			StripeCustomerID:     in.CustomerID,
-			Mode:                 kind,
-			Agents:               in.Agents,
-			Status:               status,
-			TrialEndMs:           in.TrialEndMs,
-			PeriodStartMs:        in.PeriodStartMs,
-			PeriodEndMs:          in.PeriodEndMs,
-			Src:                  "",
-			ReferralCode:         "",
+			AccountID: in.AccountID, StripeSubscriptionID: in.SubscriptionID, StripeCustomerID: in.CustomerID,
+			Mode: kind, Agents: in.Agents, Status: status, TrialEndMs: in.TrialEndMs,
+			PeriodStartMs: in.PeriodStartMs, PeriodEndMs: in.PeriodEndMs,
 		}, now); err != nil {
 			return err
 		}
@@ -648,9 +551,8 @@ INSERT INTO unlimited_subscription_invoices (
 			return err
 		}
 		var prior int
-		if err := conn.QueryRowContext(ctx, `
-SELECT EXISTS(SELECT 1 FROM plan_fee_charges WHERE account_id = ? AND tier = 'unlimited')`, in.AccountID).Scan(&prior); err != nil {
-			return fmt.Errorf("unlimited plan: prior fee lookup: %w", err)
+		if err := conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM plan_fee_charges WHERE account_id=? AND tier='unlimited')`, in.AccountID).Scan(&prior); err != nil {
+			return uErr("prior fee lookup", err)
 		}
 		eventType := "subscribe"
 		if prior == 1 {
@@ -663,30 +565,21 @@ SELECT EXISTS(SELECT 1 FROM plan_fee_charges WHERE account_id = ? AND tier = 'un
 			if kind == "annual" {
 				key = fmt.Sprintf("stripe:%s:%d", in.InvoiceID, i)
 			}
-			res, err := conn.ExecContext(ctx, `
-INSERT INTO plan_fee_charges (
-    account_id, tier, event_type, model, price_credits, agents, period_start_ms, period_end_ms,
-    idempotency_key, created_at_utc, funding
-) VALUES (?, 'unlimited', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-				in.AccountID, eventType, model, sl.price, in.Agents, sl.start, sl.end, key,
-				now.Format(time.RFC3339Nano), UnlimitedFundingStripe)
+			res, err := conn.ExecContext(ctx, `INSERT INTO plan_fee_charges (account_id, tier, event_type, model, price_credits, agents, period_start_ms, period_end_ms, idempotency_key, created_at_utc, funding) VALUES (?,'unlimited',?,?,?,?,?,?,?,?,?)`,
+				in.AccountID, eventType, model, sl.price, in.Agents, sl.start, sl.end, key, now.Format(time.RFC3339Nano), UnlimitedFundingStripe)
 			if err != nil {
-				return fmt.Errorf("unlimited plan: insert stripe fee: %w", err)
+				return uErr("insert stripe fee", err)
 			}
 			if i == 0 {
 				firstCharge, _ = res.LastInsertId()
 			}
 			eventType = "renew"
 		}
-		if _, err := conn.ExecContext(ctx, `
-INSERT INTO unlimited_subscription_invoices (
-    stripe_invoice_id, stripe_subscription_id, account_id, charge_id, payment_intent_id, amount_cents, created_at_utc
-) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		if _, err := conn.ExecContext(ctx, `INSERT INTO unlimited_subscription_invoices (stripe_invoice_id, stripe_subscription_id, account_id, charge_id, payment_intent_id, amount_cents, created_at_utc) VALUES (?,?,?,?,?,?,?)`,
 			in.InvoiceID, in.SubscriptionID, in.AccountID, firstCharge, in.PaymentIntentID, in.AmountCents, now.Format(time.RFC3339Nano)); err != nil {
-			return fmt.Errorf("unlimited plan: insert subscription invoice: %w", err)
+			return uErr("insert subscription invoice", err)
 		}
-		st, err := unlimitedStatusTx(ctx, conn, cfg, in.AccountID, now)
-		out = st
+		out, err = unlimitedStatusTx(ctx, conn, cfg, in.AccountID, now)
 		return err
 	})
 	if err != nil {
@@ -702,35 +595,26 @@ func unlimitedInvoiceSlices(kind string, start, end, totalCredits int64) ([]unli
 		return nil, ErrUnlimitedInvoiceAmount
 	}
 	if kind != "annual" {
-		return []unlimitedSlice{{start: start, end: end, price: totalCredits}}, nil
+		return []unlimitedSlice{{start, end, totalCredits}}, nil
 	}
-	n := int64(UnlimitedAnnualSlices)
+	const n = int64(UnlimitedAnnualSlices)
 	if totalCredits < n || end-start < n {
 		return nil, ErrUnlimitedInvoiceAmount
 	}
-	baseDur := (end - start) / n
-	durRem := (end - start) % n
-	basePrice := totalCredits / n
-	priceRem := totalCredits % n
+	baseDur, durRem := (end-start)/n, (end-start)%n
+	basePrice, priceRem := totalCredits/n, totalCredits%n
 	out := make([]unlimitedSlice, 0, n)
 	cursor := start
 	for i := int64(0); i < n; i++ {
-		dur := baseDur
+		dur, price := baseDur, basePrice
 		if i >= n-durRem {
 			dur++
 		}
-		price := basePrice
 		if i >= n-priceRem {
 			price++
 		}
-		if dur <= 0 || price <= 0 {
-			return nil, ErrUnlimitedInvoiceAmount
-		}
-		out = append(out, unlimitedSlice{start: cursor, end: cursor + dur, price: price})
+		out = append(out, unlimitedSlice{cursor, cursor + dur, price})
 		cursor += dur
-	}
-	if cursor != end {
-		return nil, ErrUnlimitedInvoiceAmount
 	}
 	return out, nil
 }
@@ -741,37 +625,27 @@ func (s *Store) SyncUnlimitedSubscriptionSeats(ctx context.Context, accountID, s
 	if !unlimitedAccountIDPattern.MatchString(accountID) || !validUnlimitedStripeID(subscriptionID) || agents < 1 || agents > UnlimitedMaxAgents {
 		return UnlimitedStatus{}, ErrPlanInvalidInput
 	}
-	if now.IsZero() {
-		now = time.Now().UTC()
-	}
-	now = now.UTC()
+	now = utcNow(now)
 	cfg := s.unlimitedPlanConfig()
 	var out UnlimitedStatus
 	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		var owner string
-		err := conn.QueryRowContext(ctx, `
-SELECT account_id FROM unlimited_subscriptions WHERE stripe_subscription_id = ?`, subscriptionID).Scan(&owner)
-		if errors.Is(err, sql.ErrNoRows) || (err == nil && owner != accountID) {
-			if err == nil && owner != accountID {
-				return ErrStripeCustomerMismatch
-			}
+		err := conn.QueryRowContext(ctx, `SELECT account_id FROM unlimited_subscriptions WHERE stripe_subscription_id=?`, subscriptionID).Scan(&owner)
+		if errors.Is(err, sql.ErrNoRows) {
 			return ErrUnlimitedSubscriptionNotFound
 		}
 		if err != nil {
-			return fmt.Errorf("unlimited plan: seat subscription lookup: %w", err)
+			return uErr("seat subscription lookup", err)
 		}
-		if _, err := conn.ExecContext(ctx, `
-UPDATE unlimited_subscriptions SET agents = ?, updated_at_utc = ? WHERE stripe_subscription_id = ?`,
-			agents, now.Format(time.RFC3339Nano), subscriptionID); err != nil {
-			return fmt.Errorf("unlimited plan: update subscription agents: %w", err)
+		if owner != accountID {
+			return ErrStripeCustomerMismatch
 		}
-		rows, err := conn.QueryContext(ctx, `
-SELECT id, model, price_credits, agents, period_start_ms, period_end_ms FROM plan_fee_charges
- WHERE account_id = ? AND tier = 'unlimited' AND funding = ? AND period_end_ms > ? AND agents <> ?
-   AND `+unrevokedFeeSQL+unlimitedSubFeeSQL+`
- ORDER BY id ASC`, accountID, UnlimitedFundingStripe, now.UnixMilli(), agents, subscriptionID)
+		if _, err := conn.ExecContext(ctx, `UPDATE unlimited_subscriptions SET agents=?, updated_at_utc=? WHERE stripe_subscription_id=?`, agents, now.Format(time.RFC3339Nano), subscriptionID); err != nil {
+			return uErr("update subscription agents", err)
+		}
+		rows, err := conn.QueryContext(ctx, `SELECT id, model, price_credits, agents, period_start_ms, period_end_ms FROM plan_fee_charges WHERE account_id=? AND tier='unlimited' AND funding=? AND period_end_ms>? AND agents<>? AND `+unrevokedFeeSQL+unlimitedSubFeeSQL+` ORDER BY id ASC`, accountID, UnlimitedFundingStripe, now.UnixMilli(), agents, subscriptionID)
 		if err != nil {
-			return fmt.Errorf("unlimited plan: seat fee lookup: %w", err)
+			return uErr("seat fee lookup", err)
 		}
 		type fee struct {
 			id, price, agents, start, end int64
@@ -782,7 +656,7 @@ SELECT id, model, price_credits, agents, period_start_ms, period_end_ms FROM pla
 			var f fee
 			if err := rows.Scan(&f.id, &f.model, &f.price, &f.agents, &f.start, &f.end); err != nil {
 				_ = rows.Close()
-				return fmt.Errorf("unlimited plan: seat fee scan: %w", err)
+				return uErr("seat fee scan", err)
 			}
 			fees = append(fees, f)
 		}
@@ -799,9 +673,8 @@ SELECT id, model, price_credits, agents, period_start_ms, period_end_ms FROM pla
 		for _, f := range fees {
 			key := fmt.Sprintf("stripe-seats:%s:%d:%d", subscriptionID, f.id, agents)
 			var seen int
-			if err := conn.QueryRowContext(ctx, `
-SELECT EXISTS(SELECT 1 FROM plan_fee_charges WHERE account_id = ? AND idempotency_key = ?)`, accountID, key).Scan(&seen); err != nil {
-				return fmt.Errorf("unlimited plan: seat idempotency lookup: %w", err)
+			if err := conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM plan_fee_charges WHERE account_id=? AND idempotency_key=?)`, accountID, key).Scan(&seen); err != nil {
+				return uErr("seat idempotency lookup", err)
 			}
 			if seen == 1 {
 				continue
@@ -817,17 +690,12 @@ SELECT EXISTS(SELECT 1 FROM plan_fee_charges WHERE account_id = ? AND idempotenc
 			if price < 1 {
 				return ErrPlanInvalidInput
 			}
-			if _, err := conn.ExecContext(ctx, `
-INSERT INTO plan_fee_charges (
-    account_id, tier, event_type, model, price_credits, agents, period_start_ms, period_end_ms,
-    idempotency_key, created_at_utc, funding
-) VALUES (?, 'unlimited', 'renew', ?, ?, ?, ?, ?, ?, ?, ?)`,
+			if _, err := conn.ExecContext(ctx, `INSERT INTO plan_fee_charges (account_id, tier, event_type, model, price_credits, agents, period_start_ms, period_end_ms, idempotency_key, created_at_utc, funding) VALUES (?,'unlimited','renew',?,?,?,?,?,?,?,?)`,
 				accountID, model, price, agents, f.start, f.end, key, now.Format(time.RFC3339Nano), UnlimitedFundingStripe); err != nil {
-				return fmt.Errorf("unlimited plan: insert seat sibling: %w", err)
+				return uErr("insert seat sibling", err)
 			}
 		}
-		st, err := unlimitedStatusTx(ctx, conn, cfg, accountID, now)
-		out = st
+		out, err = unlimitedStatusTx(ctx, conn, cfg, accountID, now)
 		return err
 	})
 	if err != nil {
@@ -842,9 +710,7 @@ func (s *Store) SetUnlimitedSubscriptionStatus(ctx context.Context, subscription
 	if !validUnlimitedStripeID(subscriptionID) {
 		return ErrPlanInvalidInput
 	}
-	if now.IsZero() {
-		now = time.Now().UTC()
-	}
+	now = utcNow(now)
 	cancel := 0
 	if cancelAtPeriodEnd {
 		cancel = 1
@@ -852,35 +718,23 @@ func (s *Store) SetUnlimitedSubscriptionStatus(ctx context.Context, subscription
 	var rows int64
 	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		var accountID string
-		err := conn.QueryRowContext(ctx, `
-SELECT account_id FROM unlimited_subscriptions WHERE stripe_subscription_id = ?`, subscriptionID).Scan(&accountID)
+		err := conn.QueryRowContext(ctx, `SELECT account_id FROM unlimited_subscriptions WHERE stripe_subscription_id=?`, subscriptionID).Scan(&accountID)
 		if errors.Is(err, sql.ErrNoRows) {
 			return ErrUnlimitedSubscriptionNotFound
 		}
 		if err != nil {
-			return fmt.Errorf("unlimited plan: subscription status lookup: %w", err)
+			return uErr("subscription status lookup", err)
 		}
-		status, err = canceledIfStripeRevokedTx(ctx, conn, subscriptionID, status)
-		if err != nil {
+		if status, err = canceledIfStripeRevokedTx(ctx, conn, subscriptionID, status); err != nil {
 			return err
 		}
 		if err := refuseOtherLiveUnlimitedSubscriptionTx(ctx, conn, accountID, subscriptionID, status); err != nil {
 			return err
 		}
-		res, err := conn.ExecContext(ctx, `
-UPDATE unlimited_subscriptions SET
-    status = ?,
-    cancel_at_period_end = ?,
-    trial_end_ms = CASE WHEN ? > 0 THEN ? ELSE trial_end_ms END,
-    current_period_start_ms = CASE WHEN ? > 0 THEN ? ELSE current_period_start_ms END,
-    current_period_end_ms = CASE WHEN ? > 0 THEN ? ELSE current_period_end_ms END,
-    agents = CASE WHEN ? BETWEEN 1 AND 2 THEN ? ELSE agents END,
-    updated_at_utc = ?
- WHERE stripe_subscription_id = ?`,
-			status, cancel, trialEndMs, trialEndMs, periodStartMs, periodStartMs, periodEndMs, periodEndMs,
-			agents, agents, now.UTC().Format(time.RFC3339Nano), subscriptionID)
+		res, err := conn.ExecContext(ctx, `UPDATE unlimited_subscriptions SET status=?, cancel_at_period_end=?, trial_end_ms=CASE WHEN ?>0 THEN ? ELSE trial_end_ms END, current_period_start_ms=CASE WHEN ?>0 THEN ? ELSE current_period_start_ms END, current_period_end_ms=CASE WHEN ?>0 THEN ? ELSE current_period_end_ms END, agents=CASE WHEN ? BETWEEN 1 AND 2 THEN ? ELSE agents END, updated_at_utc=? WHERE stripe_subscription_id=?`,
+			status, cancel, trialEndMs, trialEndMs, periodStartMs, periodStartMs, periodEndMs, periodEndMs, agents, agents, now.Format(time.RFC3339Nano), subscriptionID)
 		if err != nil {
-			return fmt.Errorf("unlimited plan: update subscription status: %w", err)
+			return uErr("update subscription status", err)
 		}
 		rows, _ = res.RowsAffected()
 		return nil
@@ -907,25 +761,19 @@ func (s *Store) lookupUnlimitedSubscription(ctx context.Context, accountID strin
 	if !unlimitedAccountIDPattern.MatchString(accountID) {
 		return UnlimitedSubscription{}, ErrPlanInvalidInput
 	}
-	q := `
-SELECT account_id, stripe_subscription_id, stripe_customer_id, mode, agents, status,
-       trial_end_ms, current_period_start_ms, current_period_end_ms, cancel_at_period_end,
-       attribution_src, referral_code
-  FROM unlimited_subscriptions WHERE account_id = ?`
+	q := `SELECT account_id, stripe_subscription_id, stripe_customer_id, mode, agents, status, trial_end_ms, current_period_start_ms, current_period_end_ms, cancel_at_period_end, attribution_src, referral_code FROM unlimited_subscriptions WHERE account_id=?`
 	if liveOnly {
 		q += ` AND status IN (` + unlimitedLiveStatusSQL + `)`
 	}
 	q += ` ORDER BY CASE WHEN status IN (` + unlimitedLiveStatusSQL + `) THEN 0 ELSE 1 END, id DESC LIMIT 1`
 	var sub UnlimitedSubscription
 	var cancel int
-	err := s.db.QueryRowContext(ctx, q, accountID).Scan(
-		&sub.AccountID, &sub.StripeSubscriptionID, &sub.StripeCustomerID, &sub.Mode, &sub.Agents, &sub.Status,
-		&sub.TrialEndMs, &sub.CurrentPeriodStartMs, &sub.CurrentPeriodEndMs, &cancel, &sub.AttributionSrc, &sub.ReferralCode)
+	err := s.db.QueryRowContext(ctx, q, accountID).Scan(&sub.AccountID, &sub.StripeSubscriptionID, &sub.StripeCustomerID, &sub.Mode, &sub.Agents, &sub.Status, &sub.TrialEndMs, &sub.CurrentPeriodStartMs, &sub.CurrentPeriodEndMs, &cancel, &sub.AttributionSrc, &sub.ReferralCode)
 	if errors.Is(err, sql.ErrNoRows) {
 		return UnlimitedSubscription{}, ErrUnlimitedSubscriptionNotFound
 	}
 	if err != nil {
-		return UnlimitedSubscription{}, fmt.Errorf("unlimited plan: load subscription: %w", err)
+		return UnlimitedSubscription{}, uErr("load subscription", err)
 	}
 	sub.CancelAtPeriodEnd = cancel != 0
 	return sub, nil
@@ -948,21 +796,14 @@ func (s *Store) finishUnlimitedPayment(ctx context.Context, eventID, eventType, 
 	if eventID == "" || paymentIntentID == "" || !validUnlimitedStripeID(paymentIntentID) {
 		return UnlimitedRevokeResult{}, nil
 	}
-	if now.IsZero() {
-		now = time.Now().UTC()
-	}
-	now = now.UTC()
+	now = utcNow(now)
 	var accountID, subID, customerID string
-	err := s.db.QueryRowContext(ctx, `
-SELECT i.account_id, i.stripe_subscription_id, COALESCE(s.stripe_customer_id, '')
-  FROM unlimited_subscription_invoices i
-  LEFT JOIN unlimited_subscriptions s ON s.stripe_subscription_id = i.stripe_subscription_id
- WHERE i.payment_intent_id = ? LIMIT 1`, paymentIntentID).Scan(&accountID, &subID, &customerID)
+	err := s.db.QueryRowContext(ctx, `SELECT i.account_id, i.stripe_subscription_id, COALESCE(s.stripe_customer_id,'') FROM unlimited_subscription_invoices i LEFT JOIN unlimited_subscriptions s ON s.stripe_subscription_id=i.stripe_subscription_id WHERE i.payment_intent_id=? LIMIT 1`, paymentIntentID).Scan(&accountID, &subID, &customerID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return UnlimitedRevokeResult{}, nil
 	}
 	if err != nil {
-		return UnlimitedRevokeResult{}, fmt.Errorf("unlimited plan: invoice payment lookup: %w", err)
+		return UnlimitedRevokeResult{}, uErr("invoice payment lookup", err)
 	}
 	err = s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		return applyUnlimitedPaymentTx(ctx, conn, s.unlimitedPlanConfig(), eventID, eventType, paymentIntentID, accountID, subID, customerID, reason, disputeID, amountCredits, freeze, now)
@@ -979,24 +820,26 @@ func applyUnlimitedPaymentTx(ctx context.Context, conn *sql.Conn, cfg config.Unl
 	}
 	stamp := now.Format(time.RFC3339Nano)
 	var live int
-	if err := conn.QueryRowContext(ctx, `
-SELECT COUNT(*) FROM plan_fee_charges
- WHERE account_id = ? AND funding = ? AND period_end_ms > ? AND `+unrevokedFeeSQL+unlimitedSubFeeSQL,
-		accountID, UnlimitedFundingStripe, now.UnixMilli(), subID).Scan(&live); err != nil {
-		return fmt.Errorf("unlimited plan: live stripe fee count: %w", err)
+	if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM plan_fee_charges WHERE account_id=? AND funding=? AND period_end_ms>? AND `+unrevokedFeeSQL+unlimitedSubFeeSQL, accountID, UnlimitedFundingStripe, now.UnixMilli(), subID).Scan(&live); err != nil {
+		return uErr("live stripe fee count", err)
 	}
-	ev, err := conn.ExecContext(ctx, `
-INSERT OR IGNORE INTO prepaid_stripe_events (event_id, event_type, payment_intent_id, account_id, processed_at_utc)
-VALUES (?, ?, ?, ?, ?)`, eventID, eventType, paymentIntentID, accountID, stamp)
+	ev, err := conn.ExecContext(ctx, `INSERT OR IGNORE INTO prepaid_stripe_events (event_id, event_type, payment_intent_id, account_id, processed_at_utc) VALUES (?,?,?,?,?)`, eventID, eventType, paymentIntentID, accountID, stamp)
 	if err != nil {
-		return fmt.Errorf("unlimited plan: record stripe event: %w", err)
+		return uErr("record stripe event", err)
 	}
 	if n, _ := ev.RowsAffected(); n == 0 {
+		var prevType, prevPI, prevAcct string
+		if err := conn.QueryRowContext(ctx, `SELECT event_type, payment_intent_id, account_id FROM prepaid_stripe_events WHERE event_id=?`, eventID).Scan(&prevType, &prevPI, &prevAcct); err != nil {
+			return uErr("lookup stripe event", err)
+		}
+		if prevType != eventType || prevPI != paymentIntentID || prevAcct != accountID {
+			return ErrPlanIdempotencyConflict
+		}
 		return nil
 	}
 	var granted int
-	if err := conn.QueryRowContext(ctx, `SELECT MAX(charge_id) > 0 FROM unlimited_subscription_invoices WHERE payment_intent_id = ?`, paymentIntentID).Scan(&granted); err != nil {
-		return fmt.Errorf("unlimited plan: granted invoice: %w", err)
+	if err := conn.QueryRowContext(ctx, `SELECT MAX(charge_id)>0 FROM unlimited_subscription_invoices WHERE payment_intent_id=?`, paymentIntentID).Scan(&granted); err != nil {
+		return uErr("granted invoice", err)
 	}
 	if granted == 0 {
 		return nil
@@ -1009,51 +852,35 @@ VALUES (?, ?, ?, ?, ?)`, eventID, eventType, paymentIntentID, accountID, stamp)
 			return err
 		}
 	}
-	if _, err := conn.ExecContext(ctx, `
-UPDATE unlimited_subscriptions SET status = 'canceled', updated_at_utc = ? WHERE stripe_subscription_id = ?`,
-		stamp, subID); err != nil {
-		return fmt.Errorf("unlimited plan: cancel subscription row: %w", err)
+	if _, err := conn.ExecContext(ctx, `UPDATE unlimited_subscriptions SET status='canceled', updated_at_utc=? WHERE stripe_subscription_id=?`, stamp, subID); err != nil {
+		return uErr("cancel subscription row", err)
 	}
 	if disputeID != "" {
-		if _, err := conn.ExecContext(ctx, `
-INSERT INTO prepaid_stripe_disputes (
-    dispute_id, payment_intent_id, account_id, amount_credits,
-    clawed_back_credits, shortfall_credits, status, created_at_utc, updated_at_utc
-) VALUES (?, ?, ?, ?, 0, 0, 'open', ?, ?)`,
-			strings.TrimSpace(disputeID), paymentIntentID, accountID, amountCredits, stamp, stamp); err != nil {
-			return fmt.Errorf("unlimited plan: insert subscription dispute: %w", err)
+		if _, err := conn.ExecContext(ctx, `INSERT INTO prepaid_stripe_disputes (dispute_id, payment_intent_id, account_id, amount_credits, clawed_back_credits, shortfall_credits, status, created_at_utc, updated_at_utc) VALUES (?,?,?,?,0,0,'open',?,?)`, strings.TrimSpace(disputeID), paymentIntentID, accountID, amountCredits, stamp, stamp); err != nil {
+			return uErr("insert subscription dispute", err)
 		}
 	}
 	if freeze {
-		res, err := conn.ExecContext(ctx, `
-UPDATE prepaid_stripe_customers SET dispute_frozen = 1, updated_at_utc = ? WHERE account_id = ?`, stamp, accountID)
+		res, err := conn.ExecContext(ctx, `UPDATE prepaid_stripe_customers SET dispute_frozen=1, updated_at_utc=? WHERE account_id=?`, stamp, accountID)
 		if err != nil {
-			return fmt.Errorf("unlimited plan: freeze customer: %w", err)
+			return uErr("freeze customer", err)
 		}
 		if n, _ := res.RowsAffected(); n == 0 && customerID != "" {
-			if _, err := conn.ExecContext(ctx, `
-INSERT INTO prepaid_stripe_customers (account_id, stripe_customer_id, dispute_frozen, created_at_utc, updated_at_utc)
-VALUES (?, ?, 1, ?, ?)`, accountID, customerID, stamp, stamp); err != nil && !isSQLiteUnique(err) {
-				return fmt.Errorf("unlimited plan: insert frozen customer: %w", err)
+			if _, err := conn.ExecContext(ctx, `INSERT INTO prepaid_stripe_customers (account_id, stripe_customer_id, dispute_frozen, created_at_utc, updated_at_utc) VALUES (?,?,1,?,?)`, accountID, customerID, stamp, stamp); err != nil && !isSQLiteUnique(err) {
+				return uErr("insert frozen customer", err)
 			}
 		}
-		if _, err := conn.ExecContext(ctx, `
-UPDATE prepaid_stripe_auto_recharge
-   SET enabled = 0, circuit_open = 1, last_error_code = 'dispute_frozen', updated_at_utc = ?
- WHERE account_id = ?`, stamp, accountID); err != nil {
-			return fmt.Errorf("unlimited plan: disable auto-recharge on dispute: %w", err)
+		if _, err := conn.ExecContext(ctx, `UPDATE prepaid_stripe_auto_recharge SET enabled=0, circuit_open=1, last_error_code='dispute_frozen', updated_at_utc=? WHERE account_id=?`, stamp, accountID); err != nil {
+			return uErr("disable auto-recharge on dispute", err)
 		}
 	}
 	return nil
 }
 
 func revokeStripeFundedUnlimitedTx(ctx context.Context, conn *sql.Conn, accountID, subscriptionID, reason, eventID string, now time.Time) error {
-	rows, err := conn.QueryContext(ctx, `
-SELECT id FROM plan_fee_charges
- WHERE account_id = ? AND tier = 'unlimited' AND funding = ? AND period_end_ms > ? AND `+unrevokedFeeSQL+unlimitedSubFeeSQL,
-		accountID, UnlimitedFundingStripe, now.UnixMilli(), subscriptionID)
+	rows, err := conn.QueryContext(ctx, `SELECT id FROM plan_fee_charges WHERE account_id=? AND tier='unlimited' AND funding=? AND period_end_ms>? AND `+unrevokedFeeSQL+unlimitedSubFeeSQL, accountID, UnlimitedFundingStripe, now.UnixMilli(), subscriptionID)
 	if err != nil {
-		return fmt.Errorf("unlimited plan: stripe revoke lookup: %w", err)
+		return uErr("stripe revoke lookup", err)
 	}
 	var ids []int64
 	for rows.Next() {
@@ -1077,43 +904,30 @@ SELECT id FROM plan_fee_charges
 	}
 	stamp := now.UTC().Format(time.RFC3339Nano)
 	for _, id := range ids {
-		if _, err := conn.ExecContext(ctx, `
-INSERT INTO plan_fee_revocations (charge_id, account_id, reason, restore_credits, actor, idempotency_key, created_at_utc)
-VALUES (?, ?, ?, 0, ?, ?, ?)`,
-			id, accountID, reason, UnlimitedRevokeActorStripeWebhook, fmt.Sprintf("stripe-revoke:%s:%d", eventID, id), stamp); err != nil {
-			return fmt.Errorf("unlimited plan: revoke stripe fee: %w", err)
+		if _, err := conn.ExecContext(ctx, `INSERT INTO plan_fee_revocations (charge_id, account_id, reason, restore_credits, actor, idempotency_key, created_at_utc) VALUES (?,?,?,0,?,?,?)`, id, accountID, reason, UnlimitedRevokeActorStripeWebhook, fmt.Sprintf("stripe-revoke:%s:%d", eventID, id), stamp); err != nil {
+			return uErr("revoke stripe fee", err)
 		}
 	}
 	return nil
 }
 
 func attachUnlimitedBillingStatus(ctx context.Context, q allowanceDB, cfg config.UnlimitedPlanConfig, accountID string, now time.Time, st *UnlimitedStatus) error {
-	st.CancelAtPeriodEnd = false
-	st.TrialActive = false
-	st.TrialEligible = false
-	st.SubscriptionStatus = ""
-	st.RenewalDateUTC = ""
-	st.TrialEndsUTC = ""
+	st.CancelAtPeriodEnd, st.TrialActive, st.TrialEligible = false, false, false
+	st.SubscriptionStatus, st.RenewalDateUTC, st.TrialEndsUTC = "", "", ""
 	var fp int
-	if err := q.QueryRowContext(ctx, `
-SELECT EXISTS(SELECT 1 FROM unlimited_trial_fingerprints WHERE account_id = ?)`, accountID).Scan(&fp); err != nil {
-		return fmt.Errorf("unlimited plan: trial eligibility: %w", err)
+	if err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM unlimited_trial_fingerprints WHERE account_id=?)`, accountID).Scan(&fp); err != nil {
+		return uErr("trial eligibility", err)
 	}
 	st.TrialEligible = cfg.TrialEnabled && fp == 0
 	var mode, status string
 	var cancel int
 	var trialEnd, periodEnd int64
-	err := q.QueryRowContext(ctx, `
-SELECT mode, status, cancel_at_period_end, trial_end_ms, current_period_end_ms
-  FROM unlimited_subscriptions
- WHERE account_id = ?
- ORDER BY CASE WHEN status IN (`+unlimitedLiveStatusSQL+`) THEN 0 ELSE 1 END, id DESC
- LIMIT 1`, accountID).Scan(&mode, &status, &cancel, &trialEnd, &periodEnd)
+	err := q.QueryRowContext(ctx, `SELECT mode, status, cancel_at_period_end, trial_end_ms, current_period_end_ms FROM unlimited_subscriptions WHERE account_id=? ORDER BY CASE WHEN status IN (`+unlimitedLiveStatusSQL+`) THEN 0 ELSE 1 END, id DESC LIMIT 1`, accountID).Scan(&mode, &status, &cancel, &trialEnd, &periodEnd)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
 	if err != nil {
-		return fmt.Errorf("unlimited plan: subscription status: %w", err)
+		return uErr("subscription status", err)
 	}
 	st.SubscriptionStatus = status
 	st.CancelAtPeriodEnd = cancel != 0

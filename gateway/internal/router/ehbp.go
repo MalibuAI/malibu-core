@@ -809,6 +809,9 @@ func (s *Server) handleEHBPTEERequestWithPolicy(
 
 	s.routerBackend.recordSuccess(endpoint)
 	copyEHBPBuyerResponseHeaders(w.Header(), resp.Header, "proxy", streamHint)
+	// The TEE route is always the proxy boundary: an upstream "provider"
+	// value would contradict X-Malibu-TEE.
+	w.Header().Set(ehbpBoundaryHeader, "proxy")
 	w.Header().Set(malibuTEEHeader, malibuTEEHeaderValue(true))
 	if tier := trustTierFromContext(r.Context()); trustTierRequiresRoutedTier(tier) {
 		w.Header().Set(malibuTrustHeader, tier)

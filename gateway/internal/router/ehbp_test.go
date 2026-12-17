@@ -318,7 +318,7 @@ func TestGatewayEHBPCoordinatorAndTEERoutes(t *testing.T) {
 	if tResp.Header.Get(ehbpBoundaryHeader) != "proxy" {
 		t.Fatalf("expected boundary=proxy, got %q", tResp.Header.Get(ehbpBoundaryHeader))
 	}
-	if got := tResp.Header.Get(malibuTEEHeader); got != "ehbp=rfc9458; attestation=client-verify; upstream=tls-unmeasured" {
+	if got := tResp.Header.Get(malibuTEEHeader); got != "v=1; ehbp=rfc9458; attestation=client-verify; upstream=tls-unmeasured" {
 		t.Fatalf("EHBP tee response %s = %q", malibuTEEHeader, got)
 	}
 	if routedAdmitCalls.Load() != 1 || routedCloseCalls.Load() != 1 {

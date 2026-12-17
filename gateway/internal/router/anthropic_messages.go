@@ -428,6 +428,7 @@ func (a *anthropicMessagesAdapter) finish() {
 	if a.writeErr == nil && a.prepared == nil {
 		body, err := a.translateNonStreamingResponse(a.body.Bytes())
 		if err != nil {
+			a.dst.Header().Del(malibuTEEHeader)
 			writeAnthropicMessagesError(a.dst, http.StatusBadGateway, "api_error", "invalid_provider_response", "Upstream provider returned invalid response")
 			return
 		}

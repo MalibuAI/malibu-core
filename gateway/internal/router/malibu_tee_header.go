@@ -10,17 +10,22 @@ import (
 
 // X-Malibu-TEE (malibu-core#294) tells the buyer, on every response served by
 // a model's attested TEE route, what the request crossed. It is a list of
-// key=value pairs separated by "; ", always in this order:
+// key=value pairs separated by "; ". Version 1 sends, in this order:
 //
+//	v=1
+//	    Grammar version. Clients MUST ignore unknown keys and unknown values
+//	    and MUST NOT depend on the order of the pairs after v.
 //	ehbp=rfc9458 | ehbp=none
 //	    Whether the request and response bodies were sealed end to end with
 //	    RFC 9458 EHBP (SPEC-054), or travelled as plain HTTPS.
-//	attestation=client-verify
-//	    The TEE route publishes an Intel TDX attestation bundle at
-//	    /v1/ehbp/attestation. The gateway never claims that it is verified
-//	    (SPEC-054 §1, A1): only a client that checks the quote and event log
-//	    itself may treat it as verified. Client SDKs that do so may rewrite
-//	    this pair to attestation=verified locally.
+//	attestation=client-verify | attestation=none
+//	    client-verify (sealed only): the body was encrypted to a key bound to
+//	    the route's Intel TDX attestation at /v1/ehbp/attestation, so a
+//	    client that checks the quote and event log itself learns where its
+//	    plaintext could be read. The gateway never claims that it is
+//	    verified (SPEC-054 §1, A1). none (plain HTTPS): the plaintext crossed
+//	    the gateway, so the route's attestation says nothing about this
+//	    request's path.
 //	upstream=tls-unmeasured
 //	    Inside the enclave the decrypted request is forwarded over TLS to an
 //	    inference host whose code is not measured. This is the only value
@@ -33,18 +38,17 @@ import (
 const malibuTEEHeader = "X-Malibu-TEE"
 
 const (
-	malibuTEESealed   = "ehbp=rfc9458"
-	malibuTEEUnsealed = "ehbp=none"
-	malibuTEETail     = "; attestation=client-verify; upstream=tls-unmeasured"
+	malibuTEESealed   = "v=1; ehbp=rfc9458; attestation=client-verify; upstream=tls-unmeasured"
+	malibuTEEUnsealed = "v=1; ehbp=none; attestation=none; upstream=tls-unmeasured"
 )
 
 // malibuTEEHeaderValue returns the X-Malibu-TEE value for a TEE-route
 // response; sealed reports whether the body was EHBP-encrypted.
 func malibuTEEHeaderValue(sealed bool) string {
 	if sealed {
-		return malibuTEESealed + malibuTEETail
+		return malibuTEESealed
 	}
-	return malibuTEEUnsealed + malibuTEETail
+	return malibuTEEUnsealed
 }
 
 // isTEERouteLeg reports whether baseURL is a leg of modelCfg's TEE route: the

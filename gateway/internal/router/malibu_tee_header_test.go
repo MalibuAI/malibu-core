@@ -1,6 +1,7 @@
 package router
 
 import (
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -11,8 +12,8 @@ import (
 )
 
 const (
-	wantTEEPlain  = "ehbp=none; attestation=client-verify; upstream=tls-unmeasured"
-	wantTEESealed = "ehbp=rfc9458; attestation=client-verify; upstream=tls-unmeasured"
+	wantTEEPlain  = "v=1; ehbp=none; attestation=none; upstream=tls-unmeasured"
+	wantTEESealed = "v=1; ehbp=rfc9458; attestation=client-verify; upstream=tls-unmeasured"
 )
 
 func TestMalibuTEEHeaderValueGrammar(t *testing.T) {
@@ -124,5 +125,36 @@ func TestMalibuTEEHeaderAbsentWhenEHBPDisabled(t *testing.T) {
 	s.stampRoutedMalibuTEEHeader(h, tee, "https://tee.example", false)
 	if got := h.Get(malibuTEEHeader); got != wantTEEPlain {
 		t.Fatalf("tee leg: %s = %q", malibuTEEHeader, got)
+	}
+}
+
+// The streaming 200 commit stamps the header too.
+func TestMalibuTEEHeaderOnStreamingTEERoute(t *testing.T) {
+	var hits atomic.Int64
+	tee := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set(malibuTEEHeader, "v=1; ehbp=rfc9458; attestation=verified; upstream=gpu-tee-attested")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `data: {"id":"up","object":"chat.completion.chunk","created":1700000000,"model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":"hello"},"finish_reason":null}]}`+"\n\n")
+		_, _ = io.WriteString(w, `data: {"id":"up","object":"chat.completion.chunk","created":1700000000,"model":"m","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}`+"\n\n")
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	}))
+	t.Cleanup(tee.Close)
+	fh := newFallbackBillingHarness(t, "acct-tee-header-stream", func(cfg *config.Config) {
+		cfg.Features.EHBP.Enabled = true
+		cfg.RouterBackend.Models = []config.RouterBackendModelConfig{{
+			ID: "secure-tee", UpstreamID: "secure-tee", MaxOutputTokens: 1024, ContextWindow: 32768,
+			EHBPEnabled: true, EHBPUpstreamURL: tee.URL,
+			Upstreams: []config.RouterBackendUpstreamConfig{{BaseURL: tee.URL}},
+		}}
+	})
+	rec := fh.send(t, `{"model":"secure-tee","stream":true,"messages":[{"role":"user","content":"hi"}]}`, nil)
+	if rec.Code != http.StatusOK || hits.Load() != 1 || !strings.Contains(rec.Body.String(), "hello") {
+		t.Fatalf("stream: status=%d hits=%d body=%s", rec.Code, hits.Load(), rec.Body.String())
+	}
+	// The gateway's value wins over the upstream's overclaiming copy.
+	if got := rec.Header().Values(malibuTEEHeader); len(got) != 1 || got[0] != wantTEEPlain {
+		t.Fatalf("stream %s = %v, want %q", malibuTEEHeader, got, wantTEEPlain)
 	}
 }

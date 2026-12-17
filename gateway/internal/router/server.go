@@ -3328,6 +3328,8 @@ func copyCleanHeadersFiltered(dst, src http.Header, allowReceipt bool, allowPool
 		// buyer responses. An upstream copy (X-Malibu-Trust, X-Malibu-TEE,
 		// X-Malibu-Privacy-Mode, ...) could pose as a gateway-set trust or
 		// privacy claim, so it is dropped unless explicitly allowlisted.
+		// This also covers the mirror names checked above, kept there for
+		// readability.
 		if isUpstreamMalibuResponseHeaderDropped(key) {
 			continue
 		}

@@ -442,7 +442,6 @@
       },
       "serving": {
         "quantization": "unknown",
-        "base_checkpoint": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
         "precision_source": "unknown"
       },
       "verification": {

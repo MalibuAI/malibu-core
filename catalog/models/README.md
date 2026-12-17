@@ -82,7 +82,9 @@ weights it links. We do not measure it.
   disagree (then list them in `quantizations`), or `unknown` when no
   supplier states it.
 - A concrete format needs `precision_source`.
-- `base_checkpoint` names the checkpoint the served weights derive from.
+- `base_checkpoint` names the upstream base model the served weights derive
+  from (for an uncensored derivative, its parent). Set it only when every
+  serving upstream agrees on it.
 
 `[serving]` is published in `verified-models.json` as `serving`.
 

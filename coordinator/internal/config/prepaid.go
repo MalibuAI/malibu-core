@@ -198,7 +198,9 @@ func (s PrepaidStripeConfig) EffectiveWebhookToleranceSeconds() int {
 // PrepaidConfig is the SPEC-052 wallet top-up. PayTo is the Base address that
 // receives buyers' USDC; without it no Base payment is taken. Tron configures
 // optional watch-only TRC-20 USDT deposits. Stripe configures optional card
-// top-ups and auto-recharge. Values apply at coordinator start.
+// top-ups and auto-recharge. Unlimited card subscriptions use
+// unlimited_plan.stripe_*_price_id and redirect_origins, which reload with
+// unlimited_plan. The Stripe secret and webhook secret still apply at start.
 type PrepaidConfig struct {
 	PayTo          string              `yaml:"pay_to"`
 	FacilitatorURL string              `yaml:"facilitator_url"`

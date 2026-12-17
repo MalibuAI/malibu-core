@@ -84,7 +84,15 @@ func (s *Store) ensureSettlementAttemptOutputUsageSourceVocabulary(ctx context.C
 // ignores seats > 1, custom model lock-in, and the slow lane. Recorded lazily
 // on the first fee row with agents > 1 or normalized model != UnlimitedModel, or
 // before inserting into unlimited_pace.
-const billingCompatContract = billingCompatContractUnlimitedAgents
+// 13 = SPEC-005 I.10: unlimited_subscriptions, unlimited_trial_fingerprints,
+// and plan_fee_charges.funding = 'stripe_subscription' are invisible to a
+// contract-12 binary, which would count those fees as PAYG spend. Recorded
+// lazily on the first subscription row, trial fingerprint, or stripe-funded
+// fee, not when the empty tables are created.
+const billingCompatContract = billingCompatContractUnlimitedSubscriptions
+
+// billingCompatContractUnlimitedSubscriptions is contract 13 (SPEC-005 I.10).
+const billingCompatContractUnlimitedSubscriptions = 13
 
 // billingCompatContractUnlimitedAgents is contract 12 (SPEC-005 I.9).
 const billingCompatContractUnlimitedAgents = 12

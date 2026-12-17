@@ -68,6 +68,9 @@ unlimited_plan:
 	if cfg.UnlimitedPlan.FairUseUnitsPerDay != 15_000_000 {
 		t.Fatalf("omitted fair_use_units_per_day=%d, want 15000000", cfg.UnlimitedPlan.FairUseUnitsPerDay)
 	}
+	if cfg.UnlimitedPlan.TrialEnabled || cfg.UnlimitedPlan.AnnualEnabled || cfg.UnlimitedPlan.StripeMonthlyPriceID != "" {
+		t.Fatalf("omitted card-subscription fields must stay off: %+v", cfg.UnlimitedPlan)
+	}
 
 	overlayZero := writeYAML(t, "overlay-zero.yaml", `
 unlimited_plan:
@@ -98,6 +101,14 @@ func TestValidateUnlimitedPlanSlowLaneAndModel(t *testing.T) {
 		enabled,
 		func(u *UnlimitedPlanConfig) { enabled(u); u.SlowLaneFloorUnitsPerHour = u.SlowLaneStartUnitsPerHour },
 		func(u *UnlimitedPlanConfig) { u.FairUseUnitsPerPeriod = 0 },
+		func(u *UnlimitedPlanConfig) {
+			u.TrialEnabled = true
+			u.AnnualEnabled = true
+			u.StripeMonthlyPriceID = "price_monthly123"
+			u.StripeAnnualPriceID = "price_annual123"
+			u.StripeTrialFeePriceID = "price_trial123"
+			u.RedirectOrigins = []string{"https://malibu.tech/console/balance/"}
+		},
 	}
 	for i, mut := range ok {
 		c := Config{UnlimitedPlan: DefaultUnlimitedPlanConfig()}
@@ -117,6 +128,8 @@ func TestValidateUnlimitedPlanSlowLaneAndModel(t *testing.T) {
 		func(u *UnlimitedPlanConfig) { u.FairUseUnitsPerPeriod = -1 },
 		func(u *UnlimitedPlanConfig) { u.Model = "deepseek v4.1" },
 		func(u *UnlimitedPlanConfig) { u.Model = string(make([]byte, 129)) },
+		func(u *UnlimitedPlanConfig) { u.StripeMonthlyPriceID = "not_a_price" },
+		func(u *UnlimitedPlanConfig) { u.RedirectOrigins = []string{"http://malibu.tech"} },
 	}
 	for i, mut := range bad {
 		c := Config{UnlimitedPlan: DefaultUnlimitedPlanConfig()}

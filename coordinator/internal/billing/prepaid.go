@@ -242,8 +242,10 @@ SELECT COALESCE((SELECT paid_credits FROM prepaid_balances WHERE account_id = ?1
            0
        )
      + MAX(
-           COALESCE((SELECT SUM(price_credits) FROM plan_fee_charges WHERE account_id = ?1), 0)
-         - COALESCE((SELECT SUM(restore_credits) FROM plan_fee_revocations WHERE account_id = ?1), 0),
+           COALESCE((SELECT SUM(price_credits) FROM plan_fee_charges WHERE account_id = ?1 AND funding = 'balance'), 0)
+         - COALESCE((SELECT SUM(r.restore_credits) FROM plan_fee_revocations r
+                      JOIN plan_fee_charges c ON c.id = r.charge_id
+                     WHERE r.account_id = ?1 AND c.funding = 'balance'), 0),
            0
        ),
        COALESCE((SELECT SUM(bound_credits) FROM prepaid_holds WHERE account_id = ?1 AND status <> 'charged'), 0)

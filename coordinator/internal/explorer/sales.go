@@ -165,9 +165,12 @@ func (Store) Sales(ctx context.Context, q ReadDB, p salesParams) (map[string]any
 		             LEFT JOIN promo_credit_charges p
 		               ON p.account_id = m.account_id AND p.request_id = m.request_id AND p.source_type = 'media'
 		             WHERE m.account_id = pb.account_id AND m.funding = 'prepaid' AND m.outcome = 'succeeded'), 0)
-		         -- Unlimited fees less any fee restored to PAYG by a revocation.
-		         + MAX(COALESCE((SELECT SUM(price_credits) FROM plan_fee_charges WHERE account_id = pb.account_id), 0)
-		             - COALESCE((SELECT SUM(restore_credits) FROM plan_fee_revocations WHERE account_id = pb.account_id), 0), 0)
+		         -- Balance-funded Unlimited fees less any of those fees restored to PAYG.
+		         -- stripe_subscription fees are entitlement only and are not spend.
+		         + MAX(COALESCE((SELECT SUM(price_credits) FROM plan_fee_charges WHERE account_id = pb.account_id AND funding = 'balance'), 0)
+		             - COALESCE((SELECT SUM(r.restore_credits) FROM plan_fee_revocations r
+		                          JOIN plan_fee_charges c ON c.id = r.charge_id
+		                         WHERE r.account_id = pb.account_id AND c.funding = 'balance'), 0), 0)
 		       ), 0) AS spent_credits
 		FROM prepaid_balances pb WHERE 1 = 1`+exPB, exArgs...)
 	if err != nil {

@@ -424,8 +424,10 @@ func eligiblePlanBalanceTx(ctx context.Context, q allowanceDB, accountID string)
 	if err := q.QueryRowContext(ctx, `
 SELECT COALESCE((SELECT committed_credits FROM plan_committed_balances WHERE account_id = ?1), 0),
        MAX(
-           COALESCE((SELECT SUM(price_credits) FROM plan_fee_charges WHERE account_id = ?1), 0)
-         - COALESCE((SELECT SUM(restore_credits) FROM plan_fee_revocations WHERE account_id = ?1), 0),
+           COALESCE((SELECT SUM(price_credits) FROM plan_fee_charges WHERE account_id = ?1 AND funding = 'balance'), 0)
+         - COALESCE((SELECT SUM(r.restore_credits) FROM plan_fee_revocations r
+                      JOIN plan_fee_charges c ON c.id = r.charge_id
+                     WHERE r.account_id = ?1 AND c.funding = 'balance'), 0),
            0
        )`,
 		accountID).Scan(&committedCredits, &feeSpent); err != nil {

@@ -90,6 +90,8 @@ type Server struct {
 	poolzFetchTimeout time.Duration
 	poolzFetchErrors  atomic.Int64
 	poolzStaleServed  atomic.Int64
+	// inflight counts running handlers per route class (saturation gauge).
+	inflight inflightGauges
 	// routingMeta is a small TTL cache for /internal/routing probes. Without
 	// it, every sticky-eligible chat-completion AND every /v1/models request
 	// fires a coordinator roundtrip (the SPEC-004 audit's HIGH perf finding).
@@ -616,6 +618,9 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write([]byte(s.videoMetricsPrometheus(r.Context())))
 	if s.privacyMetricsAllowed(r) { // marketplace size is internal
 		_, _ = w.Write([]byte(s.sellerMetricsPrometheus()))
+		// Load and capacity are internal too.
+		_, _ = w.Write([]byte(s.inflight.prometheus()))
+		_, _ = w.Write([]byte(s.routedSlotsPrometheus()))
 	}
 	if s.routerBackend != nil && s.privacyMetricsAllowed(r) { // routed load is internal
 		_, _ = w.Write([]byte(s.routerBackend.slots.prometheus()))
@@ -638,6 +643,7 @@ func (s *Server) poolzCachePrometheus() string {
 
 func (s *Server) middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer s.inflight.begin(r.URL.Path)()
 		w = &scrubProviderIdentityWriter{ResponseWriter: w}
 		requestID := r.Header.Get("X-Request-ID")
 		requestIDClass := retry503RequestIDClassClientSupplied

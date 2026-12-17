@@ -19,3 +19,7 @@ supported_reasoning_efforts = ["low", "medium", "high"]
 reasoning_effort_map = {}
 reasoning_field = "reasoning_content"
 response_format = true
+
+[serving]
+quantization = "unknown"
+base_checkpoint = "deepseek-ai/DeepSeek-V4.1-Flash-1214"

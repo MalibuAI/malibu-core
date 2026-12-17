@@ -56,6 +56,19 @@ type ProbeOverrides struct {
 	Reason          string `toml:"reason"`
 }
 
+// Serving is the upstream-declared serving precision of a routed or TEE model.
+// It is not probe-verified, so ClaimsSHA256 does not cover it.
+type Serving struct {
+	// Quantization is a format, "unknown", or "mixed" when serving legs disagree.
+	Quantization string `toml:"quantization"`
+	// Quantizations lists the distinct upstream values; required exactly when mixed.
+	Quantizations []string `toml:"quantizations"`
+	// BaseCheckpoint is a Hugging Face repo id or vendor release id.
+	BaseCheckpoint string `toml:"base_checkpoint"`
+	// PrecisionSource says where a concrete quantization comes from.
+	PrecisionSource string `toml:"precision_source"`
+}
+
 // Verification records the most recent successful live probe run.
 type Verification struct {
 	VerifiedAt    string `toml:"verified_at"`
@@ -78,6 +91,7 @@ type Model struct {
 	Status          string          `toml:"status"`
 	Capabilities    Capabilities    `toml:"capabilities"`
 	Probe           *ProbeOverrides `toml:"probe"`
+	Serving         *Serving        `toml:"serving"`
 	Verification    *Verification   `toml:"verification"`
 
 	// RelPath is the slash-separated path relative to catalog/models.
@@ -250,6 +264,9 @@ func loadModel(p, rel string) (*Model, []error) {
 		if !md.IsDefined(key...) {
 			errs = append(errs, fmt.Errorf("%s: required key %q is missing", rel, strings.Join(key, ".")))
 		}
+	}
+	if md.IsDefined("serving") && !md.IsDefined("serving", "quantization") {
+		errs = append(errs, fmt.Errorf("%s: [serving] requires quantization (use \"unknown\" when not declared)", rel))
 	}
 	if md.IsDefined("verification") {
 		if !md.IsDefined("verification", "verified_at") || !md.IsDefined("verification", "probe_evidence") || !md.IsDefined("verification", "claims_sha256") {
@@ -441,6 +458,9 @@ func validateModelFields(m Model, now time.Time, add func(Model, string, ...any)
 			add(m, "probe.reason must explain the reviewed prompt-token overhead")
 		}
 	}
+	if m.Serving != nil {
+		validateServing(m, add)
+	}
 	if v := m.Verification; v != nil {
 		if t, err := time.Parse(time.RFC3339, v.VerifiedAt); err != nil || !strings.HasSuffix(v.VerifiedAt, "Z") || t.After(now.Add(time.Hour)) {
 			add(m, "verification.verified_at must be a UTC RFC 3339 string (not in the future) such as \"2026-12-10T00:00:00Z\"")
@@ -461,8 +481,66 @@ func validateModelFields(m Model, now time.Time, add func(Model, string, ...any)
 	if m.Probe != nil {
 		fields = append(fields, m.Probe.Reason)
 	}
+	if m.Serving != nil {
+		fields = append(fields, m.Serving.BaseCheckpoint)
+	}
 	for _, problem := range publicSafetyProblems(fields...) {
 		add(m, "%s", problem)
+	}
+}
+
+// Serving quantization formats.
+var servingQuantizations = map[string]bool{
+	"bf16": true, "fp16": true, "fp8": true, "fp4": true, "mxfp4": true,
+	"int8": true, "int4": true, "gguf": true,
+}
+
+var baseCheckpointRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*(?:[/:@][A-Za-z0-9][A-Za-z0-9._+-]*){0,3}$`)
+
+func validateServing(m Model, add func(Model, string, ...any)) {
+	s := m.Serving
+	if m.TrustTier != trustTierRouted && m.TrustTier != trustTierTEE {
+		add(m, "[serving] is only for routed and tee models (trust_tier %q)", m.TrustTier)
+	}
+	q := s.Quantization
+	concrete := servingQuantizations[q]
+	if !concrete && q != "unknown" && q != "mixed" {
+		add(m, "serving.quantization %q must be one of bf16, fp16, fp8, fp4, mxfp4, int8, int4, gguf, unknown, mixed", q)
+	}
+	if q == "mixed" {
+		if len(s.Quantizations) < 2 {
+			add(m, "serving.quantization=\"mixed\" requires at least two serving.quantizations")
+		}
+		seen := map[string]bool{}
+		for _, v := range s.Quantizations {
+			if !servingQuantizations[v] && v != "unknown" {
+				add(m, "serving.quantizations value %q is not a quantization", v)
+			}
+			if seen[v] {
+				add(m, "serving.quantizations repeats %q", v)
+			}
+			seen[v] = true
+		}
+		if !sort.StringsAreSorted(s.Quantizations) {
+			add(m, "serving.quantizations must be sorted")
+		}
+	} else if len(s.Quantizations) > 0 {
+		add(m, "serving.quantizations is only allowed with quantization = \"mixed\"")
+	}
+	switch s.PrecisionSource {
+	case "":
+		if concrete {
+			add(m, "serving.quantization %q requires precision_source declared or published_weights", q)
+		}
+	case "declared", "published_weights":
+		if !concrete {
+			add(m, "serving.precision_source %q requires a concrete quantization", s.PrecisionSource)
+		}
+	default:
+		add(m, "serving.precision_source %q must be declared or published_weights", s.PrecisionSource)
+	}
+	if s.BaseCheckpoint != "" && (len(s.BaseCheckpoint) > 160 || !baseCheckpointRe.MatchString(s.BaseCheckpoint) || strings.Contains(s.BaseCheckpoint, "..")) {
+		add(m, "serving.base_checkpoint %q must be a Hugging Face repo id (org/name) or vendor release id", s.BaseCheckpoint)
 	}
 }
 

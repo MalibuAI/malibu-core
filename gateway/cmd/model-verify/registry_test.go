@@ -180,6 +180,43 @@ func TestRegistryRejections(t *testing.T) {
 		{"verification without evidence url", func(s string) string {
 			return s + "\n[verification]\nverified_at = \"2026-12-01T00:00:00Z\"\nprobe_evidence = \"trust me\"\nclaims_sha256 = \"00\"\n"
 		}, "", "probe_evidence must be"},
+		{"serving without quantization", func(s string) string {
+			return s + "\n[serving]\nbase_checkpoint = \"acme/widget-base\"\n"
+		}, "", "[serving] requires quantization"},
+		{"serving bad quantization", func(s string) string {
+			return s + "\n[serving]\nquantization = \"fp6\"\n"
+		}, "", "serving.quantization \"fp6\""},
+		{"serving concrete without source", func(s string) string {
+			return s + "\n[serving]\nquantization = \"fp8\"\n"
+		}, "", "requires precision_source"},
+		{"serving source without concrete value", func(s string) string {
+			return s + "\n[serving]\nquantization = \"unknown\"\nprecision_source = \"declared\"\n"
+		}, "", "requires a concrete quantization"},
+		{"serving bad source", func(s string) string {
+			return s + "\n[serving]\nquantization = \"fp8\"\nprecision_source = \"measured\"\n"
+		}, "", "must be declared or published_weights"},
+		{"serving mixed without list", func(s string) string {
+			return s + "\n[serving]\nquantization = \"mixed\"\n"
+		}, "", "requires at least two"},
+		{"serving list without mixed", func(s string) string {
+			return s + "\n[serving]\nquantization = \"unknown\"\nquantizations = [\"fp8\", \"unknown\"]\n"
+		}, "", "only allowed with"},
+		{"serving mixed unsorted", func(s string) string {
+			return s + "\n[serving]\nquantization = \"mixed\"\nquantizations = [\"unknown\", \"fp8\"]\n"
+		}, "", "must be sorted"},
+		{"serving checkpoint url", func(s string) string {
+			return s + "\n[serving]\nquantization = \"unknown\"\nbase_checkpoint = \"https://huggingface.co/acme/w\"\n"
+		}, "", "serving.base_checkpoint"},
+		{"serving checkpoint infra term", func(s string) string {
+			return s + "\n[serving]\nquantization = \"unknown\"\nbase_checkpoint = \"acme/w.internal\"\n"
+		}, "", "public-safety"},
+		{"serving on apple silicon", func(s string) string {
+			s = strings.Replace(s, `trust_tier = "routed"`, `trust_tier = "apple_silicon"`, 1)
+			return s + "\n[serving]\nquantization = \"unknown\"\n"
+		}, "", "only for routed and tee"},
+		{"serving unknown key", func(s string) string {
+			return s + "\n[serving]\nquantization = \"unknown\"\nsupplier = \"x\"\n"
+		}, "", "unknown keys"},
 		{"verification non-UTC datetime", func(s string) string {
 			return s + "\n[verification]\nverified_at = \"2026-12-01T08:00:00+08:00\"\nprobe_evidence = \"https://github.com/MalibuAI/malibu-core/actions/runs/1\"\nclaims_sha256 = \"00\"\n"
 		}, "", "UTC RFC 3339"},
@@ -546,5 +583,71 @@ func TestBuildRouterSnapshotCarriesDisableAnthropicNative(t *testing.T) {
 	}
 	if len(snap.Models) != 1 || snap.Models[0]["disable_anthropic_native"] != true {
 		t.Fatalf("snapshot must carry disable_anthropic_native: %s", out)
+	}
+}
+
+// [serving] is supplier-declared, not probe-verified: it must not change the
+// claims hash, and it is published in verified-models.json.
+func TestServingIsPublishedButNotPartOfClaims(t *testing.T) {
+	root := fixtureRoot(t)
+	reg, errs := LoadRegistry(root)
+	if len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	before := ""
+	for _, m := range reg.Models {
+		if m.ID == "acme/widget-1" {
+			before = ClaimsSHA256(m)
+		}
+	}
+	writeFile(t, root, "catalog/models/acme/widget-1.toml", validModelTOML+
+		"\n[serving]\nquantization = \"mixed\"\nquantizations = [\"fp8\", \"unknown\"]\nbase_checkpoint = \"acme/widget-base\"\n")
+	if errs := loadAndValidate(t, root); len(errs) != 0 {
+		t.Fatalf("mixed serving must validate: %v", errs)
+	}
+	reg, _ = LoadRegistry(root)
+	var widget Model
+	for _, m := range reg.Models {
+		if m.ID == "acme/widget-1" {
+			widget = m
+		}
+	}
+	if got := ClaimsSHA256(widget); got != before {
+		t.Fatalf("serving changed claims hash: %s != %s", got, before)
+	}
+	raw, err := BuildVerifiedModels(reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		Models []struct {
+			ID      string          `json:"id"`
+			Serving *map[string]any `json:"serving"`
+		} `json:"models"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range doc.Models {
+		switch m.ID {
+		case "acme/widget-1":
+			if m.Serving == nil {
+				t.Fatal("widget-1 serving missing from verified-models.json")
+			}
+			want := map[string]any{"quantization": "mixed", "quantizations": []any{"fp8", "unknown"}, "base_checkpoint": "acme/widget-base", "precision_source": "unknown"}
+			if !reflect.DeepEqual(*m.Serving, want) {
+				t.Fatalf("serving = %v, want %v", *m.Serving, want)
+			}
+		default:
+			if m.Serving != nil {
+				t.Fatalf("%s: serving must be omitted when not declared", m.ID)
+			}
+		}
+	}
+
+	writeFile(t, root, "catalog/models/acme/widget-1.toml", validModelTOML+
+		"\n[serving]\nquantization = \"fp8\"\nprecision_source = \"published_weights\"\nbase_checkpoint = \"acme/widget-fp8\"\n")
+	if errs := loadAndValidate(t, root); len(errs) != 0 {
+		t.Fatalf("concrete serving must validate: %v", errs)
 	}
 }

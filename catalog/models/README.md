@@ -54,6 +54,12 @@ response_format = true
 max_prompt_tokens = 96          # default ceiling is 40 for the 10-token probe
 reason = "Chat template injects a fixed system preamble."
 
+[serving]                       # optional, routed and tee only; before [verification]
+quantization = "fp8"            # bf16|fp16|fp8|fp4|mxfp4|int8|int4|gguf|unknown|mixed
+quantizations = []              # only with "mixed": sorted distinct values
+base_checkpoint = "acme/widget-1-base"  # HF repo id or vendor release id
+precision_source = "declared"   # declared|published_weights; required for a concrete format
+
 [verification]                  # optional, written after a passing live probe
 verified_at = "2026-12-10T00:00:00Z"
 probe_evidence = "https://github.com/MalibuAI/malibu-core/actions/runs/<run-id>"
@@ -65,6 +71,24 @@ check. Efforts must follow the canonical order (`none`, `minimal`, `low`,
 `medium`, `high`, `xhigh`, `max`). Aliases are ASCII `<org>/<model>` or
 `<model>` and unique. String values are linted for URLs, IP addresses, local paths, and
 credential-shaped values.
+
+## Serving precision
+
+`[serving]` states the numeric format a routed model is served at. It comes
+from upstream metadata: a provider's declared quantization, or the dtypes of
+weights it links. We do not measure it.
+
+- `quantization` is the value all serving upstreams agree on, `mixed` when they
+  disagree (then list them in `quantizations`), or `unknown` when no
+  supplier states it.
+- A concrete format needs `precision_source`.
+- `base_checkpoint` names the checkpoint the served weights derive from.
+
+`[serving]` is published in `verified-models.json` as `serving`.
+
+`claims_sha256` deliberately does not cover `[serving]`. The live probe can't
+check precision, so a `verified` status must not appear to vouch for it.
+Updating a declaration also does not need a re-probe.
 
 ## Public IDs
 

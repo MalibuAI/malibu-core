@@ -20,6 +20,9 @@ reasoning_effort_map = {}
 reasoning_field = "reasoning_content"
 response_format = true
 
+[serving]
+quantization = "unknown"
+
 [verification]
 verified_at = "2026-12-10T02:22:45Z"
 probe_evidence = "https://github.com/MalibuAI/malibu-core/actions/runs/48455703343"

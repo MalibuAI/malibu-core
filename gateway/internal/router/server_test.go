@@ -7826,7 +7826,7 @@ func TestGatewayRetryableByCodeClassification(t *testing.T) {
 		// header and no account-level rate clamp on these paths — retryable:true
 		// would invite SDK auto-retry hot-looping (DoS amplifier).
 		"feedback_rate_limited", "oauth_state_rate_limited", "demo_session_rate_limited",
-		"signup_rate_limited", "signup_metrics_failed", "signup_metrics_unavailable",
+		"signup_rate_limited", "signup_metrics_failed", "signup_metrics_unavailable", "signup_summary_failed", "signup_summary_unavailable", "invalid_days",
 		"notification_stats_failed", "notification_stats_unavailable",
 		"relay_blind_disabled", "relay_blind_envelope_invalid", "relay_blind_replay",
 		"relay_blind_route_reservation_invalid", "relay_blind_required_unavailable",
@@ -7942,7 +7942,7 @@ var gatewayEmittedErrorCodes = []string{
 	"quota_reservation_failed", "receipt_forbidden", "request_content_encoding_unsupported", "request_too_large",
 	"session_generation_failed", "session_id_untyped", "settlement_failed",
 	"settlement_hold_not_found", "settlement_reconcile_load_failed", "settlement_release_holds_load_failed", "signup_event_failed", "signup_limit_check_failed",
-	"signup_rate_limited", "signup_metrics_failed", "signup_metrics_unavailable", "notification_stats_failed", "notification_stats_unavailable", "state_generation_failed", "stream_malformed",
+	"signup_rate_limited", "signup_metrics_failed", "signup_metrics_unavailable", "signup_summary_failed", "signup_summary_unavailable", "invalid_days", "notification_stats_failed", "notification_stats_unavailable", "state_generation_failed", "stream_malformed",
 	"stream_output_exceeded", "stream_truncated", "tier2_metadata_unavailable",
 	"token_limit_overflow", "upstream_provider_error", "usage_load_failed",
 	"invalid_swarm_id", "invalid_seat_id", "invalid_swarm_spec", "invalid_swarm_flow", "swarm_not_found", "swarm_usage_load_failed",

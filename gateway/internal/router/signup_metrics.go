@@ -4,6 +4,7 @@ import (
 	"context"
 	"math"
 	"net/http"
+	"strconv"
 	"sync"
 	"time"
 
@@ -176,4 +177,113 @@ func saturationPct(n, limit int) float64 {
 		return 100
 	}
 	return math.Round(float64(n)*1000/float64(limit)) / 10
+}
+
+// Signup sources as GET /admin/signups/summary groups signup_events
+// providers.
+const (
+	signupSourceInstant = "instant"
+	signupSourceOAuth   = "oauth"
+	signupSourceWallet  = "wallet"
+	signupSourceOther   = "other"
+)
+
+var signupSources = []string{signupSourceInstant, signupSourceOAuth, signupSourceWallet, signupSourceOther}
+
+const (
+	signupsSummaryDefaultDays = 30
+	signupsSummaryMaxDays     = 366
+)
+
+func signupSourceForProvider(provider string) string {
+	switch provider {
+	case instantSignupProvider:
+		return signupSourceInstant
+	case "github", "google":
+		return signupSourceOAuth
+	case "evm", "solana":
+		return signupSourceWallet
+	default:
+		return signupSourceOther
+	}
+}
+
+type signupSummaryStore interface {
+	SignupSummary(ctx context.Context, since time.Time) (storage.SignupSummary, error)
+}
+
+type signupSourceCounts struct {
+	Total    int            `json:"total"`
+	BySource map[string]int `json:"by_source"`
+}
+
+type signupDayCounts struct {
+	Date string `json:"date"`
+	signupSourceCounts
+}
+
+func newSignupSourceCounts(byProvider map[string]int) signupSourceCounts {
+	out := signupSourceCounts{BySource: make(map[string]int, len(signupSources))}
+	for _, source := range signupSources {
+		out.BySource[source] = 0
+	}
+	for provider, n := range byProvider {
+		out.BySource[signupSourceForProvider(provider)] += n
+		out.Total += n
+	}
+	return out
+}
+
+// handleSignupsSummary serves GET /admin/signups/summary?days=N (operator
+// bearer): accounts created per signup source, all-time and per UTC day for
+// the last N days (default 30, at most 366), oldest first and zero-filled so
+// operator reporting can upsert every day it reads. Aggregates only: no
+// account id, identity, email or IP leaves this handler. Keyless prepaid
+// accounts (POST /v1/balance/account) write no signup_events row and are not
+// counted.
+func (s *Server) handleSignupsSummary(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
+		return
+	}
+	if !s.operatorAuthorized(w, r) {
+		return
+	}
+	days := signupsSummaryDefaultDays
+	if raw := r.URL.Query().Get("days"); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 1 || n > signupsSummaryMaxDays {
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_days", "days must be an integer from 1 to 366")
+			return
+		}
+		days = n
+	}
+	// The read-only pool keeps these full scans off the single writer
+	// connection.
+	store, ok := s.readStore().(signupSummaryStore)
+	if !ok {
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "signup_summary_unavailable", "Signup summary is not available on this store")
+		return
+	}
+	now := s.now().UTC()
+	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
+	start := today.AddDate(0, 0, -(days - 1))
+	summary, err := store.SignupSummary(r.Context(), start)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "server_error", "signup_summary_failed", "Could not load signup summary")
+		return
+	}
+	daily := make([]signupDayCounts, 0, days)
+	for d := start; !d.After(today); d = d.AddDate(0, 0, 1) {
+		date := d.Format(time.DateOnly)
+		daily = append(daily, signupDayCounts{Date: date, signupSourceCounts: newSignupSourceCounts(summary.DailyByProvider[date])})
+	}
+	setNoStoreHeaders(w.Header())
+	writeJSON(w, http.StatusOK, map[string]any{
+		"generated_at": now.Format(time.RFC3339),
+		"days":         days,
+		"sources":      signupSources,
+		"all_time":     newSignupSourceCounts(summary.AllTimeByProvider),
+		"daily":        daily,
+	})
 }

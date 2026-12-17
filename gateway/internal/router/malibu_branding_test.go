@@ -238,3 +238,38 @@ func TestPublicPausedCopyNamesMalibu(t *testing.T) {
 		t.Fatalf("paused body=%s", body)
 	}
 }
+
+func TestCopyCleanHeadersDropsUpstreamInternalMalibuHeaders(t *testing.T) {
+	src := http.Header{}
+	src.Set("X-Malibu-Internal-Conv", "conv:x")
+	src.Set("X-Malibu-Prepaid-Hold", "h")
+	src.Set("X-Malibu-Traffic-Class", "unlimited")
+	src.Set("Content-Type", "application/json")
+	dst := http.Header{}
+	copyCleanHeaders(dst, src)
+	for _, key := range []string{"X-Malibu-Internal-Conv", "X-Malibu-Prepaid-Hold", "X-Malibu-Traffic-Class"} {
+		if dst.Get(key) != "" {
+			t.Fatalf("%s forwarded to buyer: %v", key, dst)
+		}
+	}
+	if dst.Get("Content-Type") != "application/json" {
+		t.Fatalf("content-type dropped: %v", dst)
+	}
+}
+
+func TestDiscoveredModelOwnedByMacProviderNormalizes(t *testing.T) {
+	for _, raw := range []upstreamDiscoveredModel{
+		{ID: "model-a", OwnedBy: "macprovider"},
+		{ID: "model-b", OwnedBy: "MacProvider"},
+		{ID: "model-c"},
+	} {
+		m, _ := convertDiscoveredModelWithPresence(raw, config.RouterBackendDiscoverySourceConfig{}, config.RouterBackendDiscoveryConfig{})
+		if m.OwnedBy != "malibu" {
+			t.Fatalf("%s owned_by=%q", raw.ID, m.OwnedBy)
+		}
+	}
+	m, _ := convertDiscoveredModelWithPresence(upstreamDiscoveredModel{ID: "qwen/qwen3"}, config.RouterBackendDiscoverySourceConfig{}, config.RouterBackendDiscoveryConfig{})
+	if m.OwnedBy != "qwen" {
+		t.Fatalf("vendor owned_by=%q", m.OwnedBy)
+	}
+}

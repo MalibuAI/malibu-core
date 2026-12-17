@@ -145,6 +145,9 @@ func convertDiscoveredModelWithPresence(raw upstreamDiscoveredModel, src config.
 	if ownedBy == "" {
 		ownedBy = strings.TrimSpace(src.OwnedBy)
 	}
+	if strings.EqualFold(ownedBy, "macprovider") {
+		ownedBy = "malibu" // SPEC-006-R038 item 6
+	}
 	if ownedBy == "" {
 		if slash := strings.IndexByte(id, '/'); slash > 0 {
 			ownedBy = id[:slash]

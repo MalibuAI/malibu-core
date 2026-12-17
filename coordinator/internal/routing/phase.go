@@ -224,33 +224,36 @@ func LatencyClass(phase Phase, inputTokens int, e PerfEvidence, now time.Time) s
 
 // EngineClass returns the buyer-visible engine family of a provider
 // (SPEC-002-R007, SPEC-004, malibu-core#40). Only coordinator-verified state
-// can name tee_enclave; a provider's self-reported EngineProfile names only
-// the native MLX families, so no self-report can claim a TEE or CUDA class.
+// can name tee_enclave or a CUDA class; a provider's self-reported
+// EngineProfile names only the native MLX families, and a self-reported
+// runtime source or hardware capacity alone never earns a CUDA label.
 //
-//  1. tee_enclave: admission verified confidential-compute evidence
-//     (TEEAttestation is nil unless verified).
+//  1. tee_enclave: admission-verified confidential-compute evidence bound to
+//     the session's current EHBP key (pool.Provider.ConfidentialComputeAttested,
+//     the same predicate as the SPEC-054 privacy-assurance tier).
 //  2. A loopback runtime (RuntimeSource ends in _loopback) is never native
-//     MLX: vllm/sglang/llamacpp map to <engine>_cuda only on CUDA hardware,
+//     MLX: vllm/sglang/llamacpp map to <engine>_cuda only after
+//     coordinator-verified NVIDIA loopback admission,
 //     openai_compatible_loopback maps to router_upstream, anything else is
 //     unknown.
 //  3. A native session reports its EngineProfile MLX family.
 //  4. Otherwise unknown.
 func EngineClass(p pool.Provider) string {
-	if p.TEEAttestation != nil {
+	if p.ConfidentialComputeAttested() {
 		return "tee_enclave"
 	}
 	if source := strings.ToLower(strings.TrimSpace(p.RuntimeSource)); strings.HasSuffix(source, "_loopback") {
 		switch source {
 		case "vllm_loopback":
-			if isCUDAHardware(p) {
+			if p.VerifiedNVIDIALoopback {
 				return "vllm_cuda"
 			}
 		case "sglang_loopback":
-			if isCUDAHardware(p) {
+			if p.VerifiedNVIDIALoopback {
 				return "sglang_cuda"
 			}
 		case "llamacpp_loopback":
-			if isCUDAHardware(p) {
+			if p.VerifiedNVIDIALoopback {
 				return "llamacpp_cuda"
 			}
 		case "openai_compatible_loopback":
@@ -265,20 +268,6 @@ func EngineClass(p pool.Provider) string {
 		}
 	}
 	return "unknown"
-}
-
-// isCUDAHardware reports NVIDIA CUDA hardware: coordinator-verified NVIDIA
-// loopback admission, or a hardware-capacity report naming an NVIDIA GPU or
-// a CUDA version. It only labels the engine class; it never gates routing.
-func isCUDAHardware(p pool.Provider) bool {
-	if p.VerifiedNVIDIALoopback {
-		return true
-	}
-	if p.HardwareCapacity == nil {
-		return false
-	}
-	return strings.EqualFold(strings.TrimSpace(p.HardwareCapacity.GPUVendor), "nvidia") ||
-		strings.TrimSpace(p.HardwareCapacity.CUDAVersion) != ""
 }
 
 // RouteTraceHeader renders the SPEC-002-R007 buyer-visible trace.

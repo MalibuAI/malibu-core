@@ -6645,10 +6645,11 @@ legacy `X-MacProvider-*` spelling stays supported and authoritative.
    spelling. Wallet-session semantic headers stay canonicalized under the
    legacy names.
 2. **Fail closed.** An alias sent more than once, or sent with its legacy
-   header when the two are not one identical value each (compared after
-   trimming spaces), is refused with `400` `invalid_request_error`
+   header when the two are not one identical value each (compared
+   case-sensitively after trimming spaces), is refused with `400` `invalid_request_error`
    `conflicting_header_alias` (permanent; the Anthropic error envelope on
-   `/v1/messages`). The gateway never picks one spelling over the other.
+   `/v1/messages` and `/v1/messages/count_tokens` when the Anthropic
+   Messages facade is enabled). The gateway never picks one spelling over the other.
 3. **Response mirrors.** Every buyer response that carries
    `X-MacProvider-Privacy-Mode`, `X-MacProvider-Privacy-Mode-Disclosure`,
    `X-MacProvider-Route-Trace` or `X-MacProvider-Engine`, after the gateway's
@@ -6661,7 +6662,8 @@ legacy `X-MacProvider-*` spelling stays supported and authoritative.
 4. **Internal namespace.** A buyer-supplied `X-Malibu-Internal-*`,
    `X-Malibu-Prepaid-*` or `X-Malibu-Traffic-Class` header is stripped at
    ingress like the `X-MacProvider-Internal-*` headers and is never a source
-   of routing, usage or account metadata.
+   of routing, usage or account metadata. An upstream response copy of any
+   of these names is dropped before the buyer response.
 5. **CORS.** Browser responses allow the request aliases and expose the
    response mirrors.
 6. **Model ownership.** `GET /v1/models` entries report `owned_by: malibu`.

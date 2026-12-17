@@ -3315,7 +3315,7 @@ func copyCleanHeadersFiltered(dst, src http.Header, allowReceipt bool, allowPool
 			}
 			continue
 		}
-		if isMacProviderHeader(key) || isProviderIdentityHeader(key) {
+		if isMacProviderHeader(key) || isProviderIdentityHeader(key) || isInternalMacProviderHeader(key) {
 			continue
 		}
 		// Issue #190: the gateway is authoritative for rate-limit

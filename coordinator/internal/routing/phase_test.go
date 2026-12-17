@@ -1,6 +1,7 @@
 package routing
 
 import (
+	"crypto/sha256"
 	"regexp"
 	"testing"
 	"time"
@@ -247,10 +248,9 @@ func TestPhaseOrderUsesEndToEndEvidence(t *testing.T) {
 }
 
 func TestEngineClassBranches(t *testing.T) {
-	nvidia := &pool.ProviderHardwareCapacity{GPUVendor: "NVIDIA"}
-	cuda := &pool.ProviderHardwareCapacity{CUDAVersion: "12.4"}
-	apple := &pool.ProviderHardwareCapacity{GPUVendor: "apple"}
-	tee := &pool.TEEAttestation{Kind: "tdx"}
+	nvidia := &pool.ProviderHardwareCapacity{GPUVendor: "NVIDIA", CUDAVersion: "12.4"}
+	teeConfig := []byte("ehbp-key-config")
+	tee := &pool.TEEAttestation{Kind: "tdx", KeyID: "k1", KeyConfigSHA256: sha256.Sum256(teeConfig)}
 	cases := []struct {
 		name string
 		p    pool.Provider
@@ -265,19 +265,20 @@ func TestEngineClassBranches(t *testing.T) {
 		{"self-reported cuda family", pool.Provider{EngineProfile: &pool.EngineProfile{EngineFamily: "vllm_cuda"}}, "unknown"},
 		{"self-reported router family", pool.Provider{EngineProfile: &pool.EngineProfile{EngineFamily: "router_upstream"}}, "unknown"},
 		{"llamacpp verified nvidia", pool.Provider{RuntimeSource: "llamacpp_loopback", VerifiedNVIDIALoopback: true}, "llamacpp_cuda"},
-		{"llamacpp reported nvidia", pool.Provider{RuntimeSource: "llamacpp_loopback", HardwareCapacity: nvidia}, "llamacpp_cuda"},
-		{"llamacpp on apple", pool.Provider{RuntimeSource: "llamacpp_loopback", HardwareCapacity: apple}, "unknown"},
+		{"llamacpp self-reported nvidia only", pool.Provider{RuntimeSource: "llamacpp_loopback", HardwareCapacity: nvidia}, "unknown"},
 		{"llamacpp no hardware", pool.Provider{RuntimeSource: "llamacpp_loopback"}, "unknown"},
 		{"llamacpp ignores mlx profile", pool.Provider{RuntimeSource: "llamacpp_loopback", EngineProfile: &pool.EngineProfile{EngineFamily: "general_mlx"}}, "unknown"},
-		{"vllm cuda", pool.Provider{RuntimeSource: "vllm_loopback", HardwareCapacity: cuda}, "vllm_cuda"},
-		{"vllm no cuda", pool.Provider{RuntimeSource: "vllm_loopback"}, "unknown"},
-		{"sglang cuda", pool.Provider{RuntimeSource: " SGLang_Loopback ", HardwareCapacity: nvidia}, "sglang_cuda"},
-		{"sglang no cuda", pool.Provider{RuntimeSource: "sglang_loopback", HardwareCapacity: apple}, "unknown"},
+		{"vllm verified", pool.Provider{RuntimeSource: "vllm_loopback", VerifiedNVIDIALoopback: true}, "vllm_cuda"},
+		{"vllm self-reported cuda only", pool.Provider{RuntimeSource: "vllm_loopback", HardwareCapacity: nvidia}, "unknown"},
+		{"sglang verified", pool.Provider{RuntimeSource: " SGLang_Loopback ", VerifiedNVIDIALoopback: true}, "sglang_cuda"},
+		{"sglang unverified", pool.Provider{RuntimeSource: "sglang_loopback"}, "unknown"},
 		{"router upstream", pool.Provider{RuntimeSource: "openai_compatible_loopback"}, "router_upstream"},
 		{"ollama loopback", pool.Provider{RuntimeSource: "ollama_loopback", HardwareCapacity: nvidia}, "unknown"},
 		{"native runtime source", pool.Provider{RuntimeSource: "mlx_cache", EngineProfile: &pool.EngineProfile{EngineFamily: "native_mtp"}}, "native_mtp"},
-		{"tee beats profile", pool.Provider{TEEAttestation: tee, EngineProfile: &pool.EngineProfile{EngineFamily: "general_mlx"}}, "tee_enclave"},
-		{"tee beats loopback", pool.Provider{TEEAttestation: tee, RuntimeSource: "vllm_loopback", HardwareCapacity: nvidia}, "tee_enclave"},
+		{"tee beats profile", pool.Provider{TEEAttestation: tee, EHBPKeyID: "k1", EHBPKeyConfig: teeConfig, EngineProfile: &pool.EngineProfile{EngineFamily: "general_mlx"}}, "tee_enclave"},
+		{"tee beats loopback", pool.Provider{TEEAttestation: tee, EHBPKeyID: "k1", EHBPKeyConfig: teeConfig, RuntimeSource: "vllm_loopback", VerifiedNVIDIALoopback: true}, "tee_enclave"},
+		{"stale tee attestation", pool.Provider{TEEAttestation: tee, EHBPKeyID: "k2", EHBPKeyConfig: teeConfig, EngineProfile: &pool.EngineProfile{EngineFamily: "general_mlx"}}, "general_mlx"},
+		{"tee attestation without key", pool.Provider{TEEAttestation: tee}, "unknown"},
 	}
 	for _, tc := range cases {
 		if got := EngineClass(tc.p); got != tc.want {

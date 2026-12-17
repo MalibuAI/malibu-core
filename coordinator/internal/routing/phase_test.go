@@ -169,7 +169,7 @@ func TestPhaseOrderBandSharesNearEqualProvidersAndLoadDemotesBusy(t *testing.T) 
 }
 
 func TestRouteTraceHeaderGrammar(t *testing.T) {
-	grammar := regexp.MustCompile(`^v=1; phase=(interactive|long_input|throughput); basis=(measured|explore|fallback|pinned); evidence=(fresh|none); engine=(general_mlx|continuous_batching|native_mtp|unknown); latency=(low|medium|high|unknown)$`)
+	grammar := regexp.MustCompile(`^v=1; phase=(interactive|long_input|throughput); basis=(measured|explore|fallback|pinned); evidence=(fresh|none); engine=(general_mlx|continuous_batching|native_mtp|llamacpp_cuda|vllm_cuda|sglang_cuda|tee_enclave|router_upstream|unknown); latency=(low|medium|high|unknown)$`)
 	p := phaseProvider("a", 1, 1)
 	if EngineClass(p) != "unknown" {
 		t.Fatal("no profile must be unknown")
@@ -243,5 +243,54 @@ func TestPhaseOrderUsesEndToEndEvidence(t *testing.T) {
 	d = PhaseOrder([]pool.Provider{phaseProvider("slow", 1, 1), phaseProvider("fast", 1, 1)}, PhaseLongInput, s, perfNow, 0.99, 0)
 	if d.Basis != BasisFallback || d.Fresh != 0 {
 		t.Fatalf("long input: basis=%s fresh=%d", d.Basis, d.Fresh)
+	}
+}
+
+func TestEngineClassBranches(t *testing.T) {
+	nvidia := &pool.ProviderHardwareCapacity{GPUVendor: "NVIDIA"}
+	cuda := &pool.ProviderHardwareCapacity{CUDAVersion: "12.4"}
+	apple := &pool.ProviderHardwareCapacity{GPUVendor: "apple"}
+	tee := &pool.TEEAttestation{Kind: "tdx"}
+	cases := []struct {
+		name string
+		p    pool.Provider
+		want string
+	}{
+		{"no profile", pool.Provider{}, "unknown"},
+		{"general_mlx", pool.Provider{EngineProfile: &pool.EngineProfile{EngineFamily: "general_mlx"}}, "general_mlx"},
+		{"continuous_batching", pool.Provider{EngineProfile: &pool.EngineProfile{EngineFamily: "continuous_batching"}}, "continuous_batching"},
+		{"native_mtp", pool.Provider{EngineProfile: &pool.EngineProfile{EngineFamily: "native_mtp"}}, "native_mtp"},
+		{"unrecognized family", pool.Provider{EngineProfile: &pool.EngineProfile{EngineFamily: "vllm"}}, "unknown"},
+		{"self-reported tee family", pool.Provider{EngineProfile: &pool.EngineProfile{EngineFamily: "tee_enclave"}}, "unknown"},
+		{"self-reported cuda family", pool.Provider{EngineProfile: &pool.EngineProfile{EngineFamily: "vllm_cuda"}}, "unknown"},
+		{"self-reported router family", pool.Provider{EngineProfile: &pool.EngineProfile{EngineFamily: "router_upstream"}}, "unknown"},
+		{"llamacpp verified nvidia", pool.Provider{RuntimeSource: "llamacpp_loopback", VerifiedNVIDIALoopback: true}, "llamacpp_cuda"},
+		{"llamacpp reported nvidia", pool.Provider{RuntimeSource: "llamacpp_loopback", HardwareCapacity: nvidia}, "llamacpp_cuda"},
+		{"llamacpp on apple", pool.Provider{RuntimeSource: "llamacpp_loopback", HardwareCapacity: apple}, "unknown"},
+		{"llamacpp no hardware", pool.Provider{RuntimeSource: "llamacpp_loopback"}, "unknown"},
+		{"llamacpp ignores mlx profile", pool.Provider{RuntimeSource: "llamacpp_loopback", EngineProfile: &pool.EngineProfile{EngineFamily: "general_mlx"}}, "unknown"},
+		{"vllm cuda", pool.Provider{RuntimeSource: "vllm_loopback", HardwareCapacity: cuda}, "vllm_cuda"},
+		{"vllm no cuda", pool.Provider{RuntimeSource: "vllm_loopback"}, "unknown"},
+		{"sglang cuda", pool.Provider{RuntimeSource: " SGLang_Loopback ", HardwareCapacity: nvidia}, "sglang_cuda"},
+		{"sglang no cuda", pool.Provider{RuntimeSource: "sglang_loopback", HardwareCapacity: apple}, "unknown"},
+		{"router upstream", pool.Provider{RuntimeSource: "openai_compatible_loopback"}, "router_upstream"},
+		{"ollama loopback", pool.Provider{RuntimeSource: "ollama_loopback", HardwareCapacity: nvidia}, "unknown"},
+		{"native runtime source", pool.Provider{RuntimeSource: "mlx_cache", EngineProfile: &pool.EngineProfile{EngineFamily: "native_mtp"}}, "native_mtp"},
+		{"tee beats profile", pool.Provider{TEEAttestation: tee, EngineProfile: &pool.EngineProfile{EngineFamily: "general_mlx"}}, "tee_enclave"},
+		{"tee beats loopback", pool.Provider{TEEAttestation: tee, RuntimeSource: "vllm_loopback", HardwareCapacity: nvidia}, "tee_enclave"},
+	}
+	for _, tc := range cases {
+		if got := EngineClass(tc.p); got != tc.want {
+			t.Errorf("%s: EngineClass=%q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestRouteTraceHeaderReportsExtendedEngines(t *testing.T) {
+	for _, engine := range []string{"llamacpp_cuda", "vllm_cuda", "sglang_cuda", "tee_enclave", "router_upstream"} {
+		want := "v=1; phase=interactive; basis=fallback; evidence=none; engine=" + engine + "; latency=unknown"
+		if got := RouteTraceHeader(PhaseInteractive, BasisFallback, false, engine, "unknown"); got != want {
+			t.Fatalf("RouteTraceHeader=%q, want %q", got, want)
+		}
 	}
 }

@@ -145,10 +145,13 @@ func effectivePrivacyModeForPlaintext(w http.ResponseWriter, requested, poolID s
 	return effective, true
 }
 
-// routeTraceEngineValues is the SPEC-002-R007 engine vocabulary.
-// TestServingVocabulariesMatchStoredChecks pins it to the demand_events
-// serving_engine CHECK (storage.DemandServingEngines).
-var routeTraceEngineValues = []string{"general_mlx", "continuous_batching", "native_mtp", "unknown"}
+// routeTraceEngineValues is the SPEC-002-R007 engine vocabulary
+// (malibu-core#40 adds the CUDA, TEE and router classes). The demand_events
+// serving_engine CHECK (storage.DemandServingEngines) keeps its original
+// subset: a class outside it stores "unknown", so the wider buyer-visible
+// vocabulary needs no schema change. TestServingVocabulariesMatchStoredChecks
+// pins the subset relation.
+var routeTraceEngineValues = []string{"general_mlx", "continuous_batching", "native_mtp", "llamacpp_cuda", "vllm_cuda", "sglang_cuda", "tee_enclave", "router_upstream", "unknown"}
 
 // buyerVisibleRouteTraceHeader returns value only when it byte-exactly
 // matches the SPEC-002-R007 grammar (SPEC-006-R020).

@@ -1,6 +1,8 @@
 # SPEC-002 — Phase 4 Coordinator: Mac Provider Request Router
 
-**Version:** 1.6.53 (2026-12-16, #38 P2 generalized NVIDIA loopback settlement & artifact-identity billing)
+**Version:** 1.6.54 (2026-12-17, #40 extended route-trace engine classes)
+
+**Change log v1.6.54 (2026-12-17, Related: MalibuAI/malibu-core#40):** SPEC-002-R007 route trace: `routing.EngineClass` reports `tee_enclave` (admission-verified confidential-compute evidence only), `vllm_cuda`, `sglang_cuda` and `llamacpp_cuda` for the matching loopback runtime on CUDA hardware, `router_upstream` for `openai_compatible_loopback`, and `unknown` for any other loopback, ahead of the native SPEC-001-R006 MLX families. A self-reported `engine_family` never names a TEE, CUDA or router class. The class labels the route only; it never gates routing. The coordinator keeps emitting `owned_by: macprovider` on `/v1/models` so gateway colours that predate SPEC-006 v0.9.134 keep accepting it; the gateway normalizes it to `malibu` for buyers.
 
 **Change log v1.6.53 (2026-12-16, Related: MalibuAI/malibu-core#38):** Generalizes coordinator-verified NVIDIA loopback admission, trust revalidation, hot-path settlement, and ledger recovery beyond `llamacpp_loopback` to `vllm_loopback` and `sglang_loopback` under `macprovider.safetensors-manifest.v1` (plus `macprovider.gguf-split-manifest.v1` for `llamacpp_loopback`), preserving bound v0.4 Ed25519 receipt and enforce-mode route-snapshot verification. Billing rate-card resolution (`ResolveBillingModelKey`, `RateForArtifact`, `RateForArtifactWithRouted`) now prefers the verified artifact identity's signed catalog `model_key` before falling back to `NormalizeModelKey`.
 
@@ -6161,11 +6163,22 @@ and reports basis `fallback`, because the queue keeps its own order.
 The response MUST carry `X-MacProvider-Route-Trace` with exactly this grammar
 and member order, and no provider identity:
 
-`v=1; phase=<interactive|long_input|throughput>; basis=<measured|explore|fallback|pinned>; evidence=<fresh|none>; engine=<general_mlx|continuous_batching|native_mtp|unknown>; latency=<low|medium|high|unknown>`
+`v=1; phase=<interactive|long_input|throughput>; basis=<measured|explore|fallback|pinned>; evidence=<fresh|none>; engine=<general_mlx|continuous_batching|native_mtp|llamacpp_cuda|vllm_cuda|sglang_cuda|tee_enclave|router_upstream|unknown>; latency=<low|medium|high|unknown>`
 
 `evidence` is `fresh` when the chosen provider's record is fresh for the
-request's phase. `engine` is the chosen provider's SPEC-001-R006
-`engine_family`, or `unknown` without a valid profile. `latency` is the
+request's phase. `engine` is the chosen provider's engine class
+(malibu-core#40), in this precedence: `tee_enclave` when admission verified
+the provider's confidential-compute evidence; for a loopback runtime
+(`runtime_source` ending in `_loopback`), `vllm_cuda`, `sglang_cuda` or
+`llamacpp_cuda` for `vllm_loopback`, `sglang_loopback` or `llamacpp_loopback`
+on CUDA hardware (coordinator-verified NVIDIA loopback admission, or a
+hardware-capacity report naming an NVIDIA GPU or a CUDA version),
+`router_upstream` for `openai_compatible_loopback`, and `unknown` for any
+other loopback; otherwise the native SPEC-001-R006 `engine_family`
+(`general_mlx`, `continuous_batching` or `native_mtp`), or `unknown` without
+a valid profile. A provider's self-reported `engine_family` never names a
+TEE, CUDA or router class. The class labels the route only; it never gates
+routing. `latency` is the
 expected time to first token for the chosen provider: the coordinator's input
 estimate over the prefill average for `long_input` when prefill is fresh, else
 the TTFT average when TTFT is fresh; `low` below 0.5 s, `medium` below 2 s,

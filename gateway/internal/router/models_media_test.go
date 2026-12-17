@@ -127,7 +127,7 @@ func TestModelsListsRoutedImageAndVideoModels(t *testing.T) {
 		}
 	}
 	noEdits := byID["test/no-edits"]
-	if noEdits == nil || noEdits["owned_by"] != "macprovider" {
+	if noEdits == nil || noEdits["owned_by"] != "malibu" {
 		t.Fatalf("second image model = %#v", noEdits)
 	}
 	if caps, _ := noEdits["capabilities"].(map[string]any); caps["edits"] != false || caps["max_images"] != float64(1) {

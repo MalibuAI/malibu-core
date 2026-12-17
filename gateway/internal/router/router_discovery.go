@@ -149,7 +149,7 @@ func convertDiscoveredModelWithPresence(raw upstreamDiscoveredModel, src config.
 		if slash := strings.IndexByte(id, '/'); slash > 0 {
 			ownedBy = id[:slash]
 		} else {
-			ownedBy = "macprovider"
+			ownedBy = "malibu"
 		}
 	}
 	if len(ownedBy) > maxDiscoveredOwnedByLen {

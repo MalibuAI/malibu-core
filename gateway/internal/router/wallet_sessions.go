@@ -490,12 +490,22 @@ func (s *Server) requireWalletSessionSignature(w http.ResponseWriter, r *http.Re
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "wallet_session_query_forbidden", "Wallet-session signed routes do not accept query strings")
 		return nil, false
 	}
-	ts, err := strconv.ParseInt(strings.TrimSpace(r.Header.Get("X-MacProvider-Session-Timestamp")), 10, 64)
+	tsVals := r.Header.Values("X-MacProvider-Session-Timestamp")
+	if len(tsVals) != 1 {
+		writeError(w, http.StatusUnauthorized, "authentication_error", "wallet_session_signature_stale", "Wallet-session timestamp is invalid")
+		return nil, false
+	}
+	ts, err := strconv.ParseInt(strings.TrimSpace(tsVals[0]), 10, 64)
 	if err != nil {
 		writeError(w, http.StatusUnauthorized, "authentication_error", "wallet_session_signature_stale", "Wallet-session timestamp is invalid")
 		return nil, false
 	}
-	signature := strings.TrimSpace(r.Header.Get("X-MacProvider-Session-Signature"))
+	sigVals := r.Header.Values("X-MacProvider-Session-Signature")
+	if len(sigVals) != 1 {
+		writeError(w, http.StatusUnauthorized, "authentication_error", "wallet_session_signature_invalid", "Wallet-session signature is invalid")
+		return nil, false
+	}
+	signature := strings.TrimSpace(sigVals[0])
 	if signature == "" {
 		writeError(w, http.StatusUnauthorized, "authentication_error", "wallet_session_signature_invalid", "Wallet-session signature is invalid")
 		return nil, false

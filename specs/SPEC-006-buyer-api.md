@@ -1,7 +1,9 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.133 (2026-12-15, Balance-aware routed clamping retry)
-**Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.33, SPEC-003 v0.7, SPEC-004 v0.3.2
+**Version:** 0.9.134 (2026-12-17, X-Malibu-* wire branding aliases)
+**Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.54, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.134 (2026-12-17, Related: MalibuAI/malibu-core#40):** Add `SPEC-006-R038`, clean `X-Malibu-*` wire branding with backward compatibility. Every buyer request header `X-MacProvider-Pool-Select`, `-Privacy-Mode`, `-Engine-Select`, `-Retry`, `-Conversation`, `-Session-Signature` and `-Session-Timestamp` gains an `X-Malibu-*` alias; the gateway folds the alias into the legacy header before any handler runs and fails closed with `400` `conflicting_header_alias` (new permanent code) when an alias repeats or differs from a legacy header sent with it. Buyer responses carry `X-Malibu-Privacy-Mode`, `X-Malibu-Privacy-Mode-Disclosure`, `X-Malibu-Route-Trace` and `X-Malibu-Engine` mirroring the validated legacy headers, which stay. Ingress stripping also covers `X-Malibu-Internal-*`, `X-Malibu-Prepaid-*` and the gateway-only `X-Malibu-Traffic-Class`. `GET /v1/models` entries report `owned_by: malibu` (a legacy `macprovider` is normalized). Wallet-session routes require exactly one timestamp and one signature value. `SPEC-006-R020`: the route-trace `engine` member follows SPEC-002 v1.6.54 (adds `llamacpp_cuda`, `vllm_cuda`, `sglang_cuda`, `tee_enclave`, `router_upstream`); `SPEC-006-R028` demand rows keep their stored engine subset and record any other class as `unknown`.
 
 **Change log v0.9.133 (2026-12-15, Related: MalibuAI/malibu-core#268):** `SPEC-006-R030` item 3 and EHBP routed dispatch: when `POST /internal/routed-billing/admit` refuses an un-clamped request with `402 insufficient_balance`, `429 allowance_exhausted`, or `402 key_budget_exceeded` and `max_output_tokens_bound > 1`, the gateway generates a fresh `hold_id` (`rh_` + 32 hex chars) and retries admission once with `clamp_output_tokens: true` and `hold_id` under the same `request_id` (SPEC-005 v0.6.46, Part 1 PR #269). If admitted with `0 < max_output_tokens <= max_output_tokens_bound`, the gateway enforces that ceiling in the rebuilt upstream request (updating `/v1/responses` `response.max_output_tokens`, reset across `models[]` fallback attempts, and EHBP `X-Malibu-Max-Tokens`) and settlement bounds. Invalid bounds retry zero-credit close by `hold_id` (with hold-scoped `EffectRoutedClose` journal fallback) and fail closed (`503`); older-coordinator `400 invalid_request_body` preserves the initial refusal; ambiguous transport/5xx retry failures best-effort cancel by the generated `hold_id` (`admit_retry_ambiguous`) with hold-scoped `EffectRoutedClose` journal fallback gated by `max(grace, routedBillingTimeout+10s)` across periodic/startup/peer recovery so slow coordinator commits are caught without colliding with buyer `request_id` retries.
 
@@ -732,6 +734,10 @@ changing them:
   `Related: MalibuAI/malibu-core#169`).
 - `SPEC-006-R035` — Orthogonal trust tiers: `X-Malibu-Trust` closed
   vocabulary, fail-closed tier routing and media refusal (§5.4.7, v0.9.114,
+  `Related: MalibuAI/malibu-core#40`).
+- `SPEC-006-R038` — `X-Malibu-*` wire branding aliases: request alias
+  folding with fail-closed conflict rejection, response mirrors, internal
+  namespace stripping and `owned_by: malibu` (v0.9.134,
   `Related: MalibuAI/malibu-core#40`).
 - `SPEC-006-R036` — Signed RAM-only dynamic gateway runtime policy plane:
   decoupled operational tuning knobs (`macprovider.gateway-policy.v1`),
@@ -1815,7 +1821,7 @@ Response shape:
       "id": "mlx-community/Qwen2.5-7B-Instruct-4bit",
       "object": "model",
       "created": 1710000000,
-      "owned_by": "macprovider",
+      "owned_by": "malibu",
       "provider_count": 3,
       "total_slots": 5,
       "max_context_tokens": 8192,
@@ -2900,7 +2906,7 @@ transformed provider error) may omit it. The header carries classes only
 names a provider, session, host or measured number. Browser CORS responses
 allow the `X-MacProvider-Privacy-Mode` request header and expose
 `X-MacProvider-Privacy-Mode`, `X-MacProvider-Privacy-Mode-Disclosure` and
-`X-MacProvider-Route-Trace`. Buyer docs MUST describe it as an explanation of the
+`X-MacProvider-Route-Trace`, and their `SPEC-006-R038` `X-Malibu-*` aliases. Buyer docs MUST describe it as an explanation of the
 routing choice, not a performance guarantee.
 
 ### 5.5 `GET /v1/usage`
@@ -6623,3 +6629,46 @@ The gateway supports opt-in effort-suffixed model IDs (`<base_model>-<effort>`) 
 3. **Explicit parameter conflict detection.** When an alias effort is active and the caller also provides `reasoning_effort` (Chat Completions), `reasoning.effort` (Responses), or `thinking`/`output_config.effort` (Messages), an equal value succeeds while a differing value returns `400` `invalid_request`. Explicit empty-string values are also rejected pre-dispatch (`400` `invalid_request` for Chat `reasoning_effort`, or the endpoint's native validation code `unsupported_parameter` / `unsupported_content_shape` on Responses/Messages). On `/v1/messages`, `thinking: {"type": "adaptive"}` without an explicit `output_config.effort` preserves `thinking` block emission and adopts the alias suffix effort cleanly without spurious conflict.
 4. **Canonical downstream identity.** Once resolved, candidate routing rewrite sends the canonical base `model` plus normalized `reasoning_effort` (for `models[]` fallbacks too) so coordinator admission, billing/settled usage, per-key `AllowedModels`, `model_max_output_tokens`, shared model concurrency limits, hosted swarm dollar-cap estimation, and `adapters`/`tools` checks always evaluate against the base model ID.
 5. **Model discovery.** Default `GET /v1/models` responses keep `data[]` length bounded and add `capabilities.reasoning_aliases` (`{effort: "<id>-<effort>"}`, excluding exact collisions) on reasoning models; `GET /v1/models?include_reasoning_aliases=true` appends synthetic alias entries (`id`, `alias_of`, `default_reasoning_effort`) per-response without mutating the cached default discovery payload.
+
+## SPEC-006-R038 — `X-Malibu-*` wire branding aliases (#40)
+
+Buyers MAY use the `X-Malibu-*` spelling of the buyer-facing headers. The
+legacy `X-MacProvider-*` spelling stays supported and authoritative.
+
+1. **Request aliases.** `X-Malibu-Pool-Select`, `X-Malibu-Privacy-Mode`,
+   `X-Malibu-Engine-Select`, `X-Malibu-Retry`, `X-Malibu-Conversation`,
+   `X-Malibu-Session-Signature` and `X-Malibu-Session-Timestamp` alias the
+   matching `X-MacProvider-*` header. Before any route handler runs, the
+   gateway folds an alias into its legacy header and removes the alias, so
+   every existing check (privacy mode, pool and engine selection, sticky
+   conversation, retry hint, wallet-session signature) validates one
+   spelling. Wallet-session semantic headers stay canonicalized under the
+   legacy names.
+2. **Fail closed.** An alias sent more than once, or sent with its legacy
+   header when the two are not one identical value each (compared after
+   trimming spaces), is refused with `400` `invalid_request_error`
+   `conflicting_header_alias` (permanent; the Anthropic error envelope on
+   `/v1/messages`). The gateway never picks one spelling over the other.
+3. **Response mirrors.** Every buyer response that carries
+   `X-MacProvider-Privacy-Mode`, `X-MacProvider-Privacy-Mode-Disclosure`,
+   `X-MacProvider-Route-Trace` or `X-MacProvider-Engine`, after the gateway's
+   validation of that header, also carries the same value as
+   `X-Malibu-Privacy-Mode`, `X-Malibu-Privacy-Mode-Disclosure`,
+   `X-Malibu-Route-Trace` or `X-Malibu-Engine`. The mirror is set at the
+   buyer boundary on every write path (status line, body write, stream
+   flush). An `X-Malibu-*` mirror without its legacy header, or one an
+   upstream supplied, is removed.
+4. **Internal namespace.** A buyer-supplied `X-Malibu-Internal-*`,
+   `X-Malibu-Prepaid-*` or `X-Malibu-Traffic-Class` header is stripped at
+   ingress like the `X-MacProvider-Internal-*` headers and is never a source
+   of routing, usage or account metadata.
+5. **CORS.** Browser responses allow the request aliases and expose the
+   response mirrors.
+6. **Model ownership.** `GET /v1/models` entries report `owned_by: malibu`.
+   The gateway normalizes a coordinator `macprovider` value to `malibu`, and
+   routed, media and discovered models default to `malibu` when no owner is
+   configured.
+7. **Wallet-session single values.** Wallet-session signed routes require
+   exactly one `X-MacProvider-Session-Timestamp` and one
+   `X-MacProvider-Session-Signature` value; otherwise `401`
+   `wallet_session_signature_stale` or `wallet_session_signature_invalid`.

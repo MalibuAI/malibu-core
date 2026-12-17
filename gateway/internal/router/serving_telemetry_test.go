@@ -375,8 +375,10 @@ func TestServingSnapshotRateGates(t *testing.T) {
 func TestServingEngineFromRouteTrace(t *testing.T) {
 	cases := map[string]string{
 		servingTestRouteTrace: "continuous_batching",
-		"v=1; phase=interactive; basis=measured; evidence=fresh; engine=native_mtp; latency=low": "native_mtp",
-		"v=1; phase=interactive; basis=measured; evidence=fresh; engine=shard; latency=low":      "unknown",
+		"v=1; phase=interactive; basis=measured; evidence=fresh; engine=native_mtp; latency=low":  "native_mtp",
+		"v=1; phase=interactive; basis=measured; evidence=fresh; engine=shard; latency=low":       "unknown",
+		"v=1; phase=interactive; basis=measured; evidence=fresh; engine=vllm_cuda; latency=low":   "unknown",
+		"v=1; phase=interactive; basis=measured; evidence=fresh; engine=tee_enclave; latency=low": "unknown",
 		"": "unknown",
 	}
 	for value, want := range cases {
@@ -720,8 +722,12 @@ func TestServingProviderLabelsNonStreamedAndKeepLastValue(t *testing.T) {
 }
 
 func TestServingVocabulariesMatchStoredChecks(t *testing.T) {
-	if !slices.Equal(routeTraceEngineValues, storage.DemandServingEngines) {
-		t.Fatalf("route-trace engines %v != stored %v", routeTraceEngineValues, storage.DemandServingEngines)
+	// malibu-core#40: the buyer-visible vocabulary is a superset of the
+	// stored one; classes outside the stored CHECK record as unknown.
+	for _, engine := range storage.DemandServingEngines {
+		if !slices.Contains(routeTraceEngineValues, engine) {
+			t.Fatalf("stored engine %q missing from route-trace engines %v", engine, routeTraceEngineValues)
+		}
 	}
 	if !slices.Equal(streamingModeValues, storage.DemandStreamingModes) {
 		t.Fatalf("streaming modes %v != stored %v", streamingModeValues, storage.DemandStreamingModes)

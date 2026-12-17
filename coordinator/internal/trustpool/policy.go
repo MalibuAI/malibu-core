@@ -268,12 +268,12 @@ func buildPolicyDocumentForPool(p *ReconstructedPoolState, approval CreatorAppro
 	claimValidationStatus := "manifest_overclaim_rejection_enabled_candidate_surface_not_public"
 	runtimeScope, runtimeDisclosure := policyRuntimeDisclosure(p)
 	disclosures := []string{
-		"prompts and responses are visible to the MacProvider coordinator",
+		"prompts and responses are visible to the Malibu coordinator",
 		"prompts and responses may be visible to the selected provider operator",
 		"supply_mode shared means admitted providers may also serve global traffic",
 		"single-operator Trusted Pools do not provide a high-availability guarantee",
 		"root issuer custody class is not yet recorded as an immutable approved class; production activation remains blocked",
-		"retention policy id is resolved against MacProvider registered retention policy records; unknown ids fail activation",
+		"retention policy id is resolved against Malibu registered retention policy records; unknown ids fail activation",
 		runtimeDisclosure,
 		"only providers owned by the creator account earn through an allowlisted external runtime; a delegated provider is never selected for external-runtime serving",
 		"this policy document is not a Privacy Pool, anonymous-routing, zero-knowledge, confidential-compute, end-to-end-encryption, or regulated-compliance claim",

@@ -203,7 +203,7 @@ func buildStatusDocumentForPool(state *ReconstructedState, p *ReconstructedPoolS
 	visibility := "authorized"
 	runtimeScope, runtimeDisclosure := policyRuntimeDisclosure(p)
 	disclosures := []string{
-		"prompts and responses are visible to the MacProvider coordinator",
+		"prompts and responses are visible to the Malibu coordinator",
 		"prompts and responses may be visible to the selected provider operator",
 		"single-operator Trusted Pools do not provide a high-availability guarantee",
 		statusEligibilityDisclosure(false, live != nil),
@@ -610,7 +610,7 @@ const (
 	RuntimeScopeNativeMLXOnly             = "native_mlx_only"
 	RuntimeScopeNativeAndExternalRuntimes = "native_mlx_and_allowlisted_external_runtimes"
 	runtimeDisclosureNativeOnly           = "this pool serves native MLX only; no external runtime is allowlisted"
-	runtimeDisclosureExternal             = "allowlisted external runtimes serve under administrative trust: the pool operator attests which process executes, the weights it loaded, and its token counts, and MacProvider does not verify them; the allowlist constrains the runtime identity the operator declares and the coordinator records, not the executing process; external runtimes are not attested, verified, or confidential"
+	runtimeDisclosureExternal             = "allowlisted external runtimes serve under administrative trust: the pool operator attests which process executes, the weights it loaded, and its token counts, and Malibu does not verify them; the allowlist constrains the runtime identity the operator declares and the coordinator records, not the executing process; external runtimes are not attested, verified, or confidential"
 )
 
 // policyRuntimeDisclosure returns the SPEC-043-R013 runtime scope and the

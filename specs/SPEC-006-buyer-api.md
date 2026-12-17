@@ -1,7 +1,9 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.141 (2026-12-17, one TEE route origin rule)
+**Version:** 0.9.142 (2026-12-18, remaining X-Malibu-* response mirrors)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.54, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.142 (2026-12-18, Related: MalibuAI/malibu-core#338):** `SPEC-006-R038` item 3 mirrors the remaining buyer-visible legacy response headers: `X-MacProvider-Streaming-Mode`, `-Model-Disclosure`, `-Pool-Manifest-Core-Digest`, `-Privacy-Class`, `-Privacy-Assurance`, `-Response-Encryption`, `-Requested-Privacy-Mode`, `-Effective-Privacy-Outcome`, `-Request-Encryption-Scope`, `-Relay-Blind-Retry-Action`, `-Dedupe` and `-Gateway-FirstByte-Unix-Ms` now also arrive as `X-Malibu-*` with every value copied, in gateway responses and the local privacy proxy; the legacy headers stay and are authoritative. `X-MacProvider-Receipt` stays unmirrored to keep the SPEC-015 AC-15 edge header budget. Item 5: CORS exposes only the original four mirrors, so no header becomes newly readable by browser scripts. Item 6: an explicit `owned_by: macprovider` (any case) in static routed or media model config reports `malibu`, like discovery; every other operator value is kept.
 
 **Change log v0.9.141 (2026-12-17, Related: MalibuAI/malibu-core#347):** Define the TEE route origin once (§5.4.7 item 2): the scheme, host and port of `ehbp_upstream_url`, with scheme and host case-insensitive, an omitted port read as the scheme's default (`443`/`80`), path and fragment ignored, and a non-ASCII host never matching. `X-Malibu-Trust: tee` and `zdr`, `X-Malibu-Sort: privacy` and the `X-Malibu-TEE` header (§5.4.8) all use it, so `https://h` and `https://h:443` are now the same TEE leg (before, that mismatch was refused or left unmarked). Other differences still fail closed.
 
@@ -6723,7 +6725,20 @@ legacy `X-MacProvider-*` spelling stays supported and authoritative.
    `X-MacProvider-Route-Trace` or `X-MacProvider-Engine`, after the gateway's
    validation of that header, also carries the same value as
    `X-Malibu-Privacy-Mode`, `X-Malibu-Privacy-Mode-Disclosure`,
-   `X-Malibu-Route-Trace` or `X-Malibu-Engine`. The mirror is set at the
+   `X-Malibu-Route-Trace` or `X-Malibu-Engine`. The same holds for every
+   other legacy header a buyer response can carry (v0.9.142,
+   `MalibuAI/malibu-core#338`), in gateway responses and in the local
+   privacy proxy: `X-MacProvider-Streaming-Mode`,
+   `-Model-Disclosure`, `-Pool-Manifest-Core-Digest`, `-Privacy-Class`,
+   `-Privacy-Assurance`, `-Response-Encryption`, `-Requested-Privacy-Mode`,
+   `-Effective-Privacy-Outcome`, `-Request-Encryption-Scope`,
+   `-Relay-Blind-Retry-Action`, `-Dedupe` and `-Gateway-FirstByte-Unix-Ms`,
+   each mirrored as `X-Malibu-` plus the same suffix. Every value of a
+   repeated legacy header is copied, in order. `X-MacProvider-Receipt` has
+   no mirror: SPEC-015 AC-15 sizes edge header buffers for one receipt of up
+   to 4096 bytes, and a second copy could overflow them on a billed reply.
+   The receipt is the coordinator's signed claim, which buyers verify
+   themselves (SPEC-015); the gateway checks only its format. The mirror is set at the
    buyer boundary on every write path (status line, body write, stream
    flush). An `X-Malibu-*` mirror without its legacy header, or one an
    upstream supplied, is removed.
@@ -6733,11 +6748,15 @@ legacy `X-MacProvider-*` spelling stays supported and authoritative.
    of routing, usage or account metadata. An upstream response copy of any
    of these names is dropped before the buyer response.
 5. **CORS.** Browser responses allow the request aliases and expose the
-   response mirrors.
+   `X-Malibu-Privacy-Mode`, `X-Malibu-Privacy-Mode-Disclosure`,
+   `X-Malibu-Route-Trace` and `X-Malibu-Engine` mirrors. The other mirrors
+   are not exposed, like their legacy headers.
 6. **Model ownership.** `GET /v1/models` entries report `owned_by: malibu`.
    The gateway normalizes a coordinator `macprovider` value to `malibu`, and
    routed, media and discovered models default to `malibu` when no owner is
-   configured.
+   configured. An explicit `owned_by: macprovider` (any case, trimmed) in
+   static routed or media model config, or from a discovery source, also
+   reports `malibu`; any other configured owner is reported as written.
 7. **Wallet-session single values.** Wallet-session signed routes require
    exactly one `X-MacProvider-Session-Timestamp` and one
    `X-MacProvider-Session-Signature` value; otherwise `401`

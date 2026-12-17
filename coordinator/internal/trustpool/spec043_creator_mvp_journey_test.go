@@ -300,6 +300,10 @@ func TestJourneyTrustedPoolCreatorMVPCandidate(t *testing.T) {
 	if !strings.Contains(joined, "not a privacy pool") {
 		t.Fatalf("status disclosures missing non-Privacy-Pool disclaimer: %v", statusDoc.Disclosures)
 	}
+	// malibu-core#338: the promise text names Malibu, never the legacy brand.
+	if !strings.Contains(joined, "visible to the malibu coordinator") || strings.Contains(joined, "macprovider") {
+		t.Fatalf("status disclosures brand: %v", statusDoc.Disclosures)
+	}
 	policyReq := httptest.NewRequest(http.MethodGet, "/v1/trust-pools/"+root.poolID+"/pool_policy.json", nil)
 	policyReq.Header.Set("Authorization", "Bearer gateway-secret")
 	policyReq.Header.Set("X-MacProvider-Account", creatorMVPBuyerAccount)

@@ -20,20 +20,41 @@ func (s *Store) ensureCryptoHeadroomTables(ctx context.Context) error {
 	return nil
 }
 
+// cryptoAttribution carries the two account-history sums used to cap how much
+// settled spend may be attributed to crypto deposits (affiliate commission and
+// supplier earnings): credited non-Stripe deposits, and spend already
+// attributed to affiliates or suppliers.
+type cryptoAttribution struct {
+	cryptoPaid     int64
+	alreadyAttribs int64
+}
+
 // ensureCryptoHeadroomRowTx loads the account's persisted unspent crypto pool
 // (creating and lazily seeding it from pre-migration balances on first access).
-func ensureCryptoHeadroomRowTx(ctx context.Context, conn *sql.Conn, accountID string, excludedNewCryptoCredits, currentChargeAlreadyInSpent int64) (remaining int64, cryptoPaid int64, hasStripe bool, alreadyAttribs int64, bal PrepaidBalance, err error) {
-	hasStripe, bal, cryptoPaid, alreadyAttribs, err = cryptoHeadroomQueryTx(ctx, conn, accountID)
-	if err != nil {
-		return 0, 0, false, 0, PrepaidBalance{}, err
-	}
+//
+// Once the prepaid_crypto_headroom row exists, the seed inputs (Stripe deposit
+// flag and full prepaid balance, which re-sums the account's charge history)
+// are not needed, so they are only read on the seeding path. needAttribution
+// asks for the attribution sums, which are returned on every path when set;
+// when false and the row already exists, attr is zero.
+func ensureCryptoHeadroomRowTx(ctx context.Context, conn *sql.Conn, accountID string, excludedNewCryptoCredits, currentChargeAlreadyInSpent int64, needAttribution bool) (remaining int64, attr cryptoAttribution, err error) {
 	err = conn.QueryRowContext(ctx, `SELECT remaining_credits FROM prepaid_crypto_headroom WHERE account_id = ?`, accountID).Scan(&remaining)
 	if err == nil {
-		return remaining, cryptoPaid, hasStripe, alreadyAttribs, bal, nil
+		if needAttribution {
+			if attr, err = cryptoAttributionTx(ctx, conn, accountID); err != nil {
+				return 0, cryptoAttribution{}, err
+			}
+		}
+		return remaining, attr, nil
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
-		return 0, 0, false, 0, PrepaidBalance{}, fmt.Errorf("billing: lookup crypto headroom: %w", err)
+		return 0, cryptoAttribution{}, fmt.Errorf("billing: lookup crypto headroom: %w", err)
 	}
+	_, bal, cryptoPaid, alreadyAttribs, err := cryptoHeadroomQueryTx(ctx, conn, accountID)
+	if err != nil {
+		return 0, cryptoAttribution{}, err
+	}
+	attr = cryptoAttribution{cryptoPaid: cryptoPaid, alreadyAttribs: alreadyAttribs}
 	priorCrypto := max(cryptoPaid-excludedNewCryptoCredits, 0)
 	priorSpent := max(bal.SpentCredits-currentChargeAlreadyInSpent, 0)
 	priorConsumed := max(priorSpent, alreadyAttribs)
@@ -41,12 +62,12 @@ func ensureCryptoHeadroomRowTx(ctx context.Context, conn *sql.Conn, accountID st
 	if _, err := conn.ExecContext(ctx, `
 INSERT INTO prepaid_crypto_headroom (account_id, remaining_credits) VALUES (?, ?)
 ON CONFLICT(account_id) DO NOTHING`, accountID, seed); err != nil {
-		return 0, 0, false, 0, PrepaidBalance{}, fmt.Errorf("billing: seed crypto headroom: %w", err)
+		return 0, cryptoAttribution{}, fmt.Errorf("billing: seed crypto headroom: %w", err)
 	}
 	if err := conn.QueryRowContext(ctx, `SELECT remaining_credits FROM prepaid_crypto_headroom WHERE account_id = ?`, accountID).Scan(&remaining); err != nil {
-		return 0, 0, false, 0, PrepaidBalance{}, fmt.Errorf("billing: reload seeded crypto headroom: %w", err)
+		return 0, cryptoAttribution{}, fmt.Errorf("billing: reload seeded crypto headroom: %w", err)
 	}
-	return remaining, cryptoPaid, hasStripe, alreadyAttribs, bal, nil
+	return remaining, attr, nil
 }
 
 // creditCryptoHeadroomTx adds a confirmed non-Stripe crypto deposit to unspent crypto headroom.
@@ -55,7 +76,7 @@ func creditCryptoHeadroomTx(ctx context.Context, conn *sql.Conn, accountID strin
 	if amountCredits <= 0 {
 		return nil
 	}
-	if _, _, _, _, _, err := ensureCryptoHeadroomRowTx(ctx, conn, accountID, amountCredits, 0); err != nil {
+	if _, _, err := ensureCryptoHeadroomRowTx(ctx, conn, accountID, amountCredits, 0, false); err != nil {
 		return err
 	}
 	if _, err := conn.ExecContext(ctx, `
@@ -93,7 +114,7 @@ func debitCryptoHeadroomTx(ctx context.Context, conn *sql.Conn, accountID string
 	if usdcSpend <= 0 {
 		return 0, nil
 	}
-	remaining, cryptoPaid, _, alreadyAttribs, _, err := ensureCryptoHeadroomRowTx(ctx, conn, accountID, 0, usdcSpend)
+	remaining, attr, err := ensureCryptoHeadroomRowTx(ctx, conn, accountID, 0, usdcSpend, true)
 	if err != nil {
 		return 0, err
 	}
@@ -111,6 +132,6 @@ UPDATE prepaid_crypto_headroom
 			return 0, fmt.Errorf("billing: debit crypto headroom: %w", err)
 		}
 	}
-	attribRemaining := max(cryptoPaid-alreadyAttribs-reserved, 0)
+	attribRemaining := max(attr.cryptoPaid-attr.alreadyAttribs-reserved, 0)
 	return min(consumed, attribRemaining), nil
 }

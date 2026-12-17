@@ -35,8 +35,8 @@ type cryptoAttribution struct {
 // Once the prepaid_crypto_headroom row exists, the seed inputs (Stripe deposit
 // flag and full prepaid balance, which re-sums the account's charge history)
 // are not needed, so they are only read on the seeding path. needAttribution
-// asks for the attribution sums, which are returned on every path when set;
-// when false and the row already exists, attr is zero.
+// asks for the attribution sums; attr is filled on every path when it is set
+// and is always zero when it is not.
 func ensureCryptoHeadroomRowTx(ctx context.Context, conn *sql.Conn, accountID string, excludedNewCryptoCredits, currentChargeAlreadyInSpent int64, needAttribution bool) (remaining int64, attr cryptoAttribution, err error) {
 	err = conn.QueryRowContext(ctx, `SELECT remaining_credits FROM prepaid_crypto_headroom WHERE account_id = ?`, accountID).Scan(&remaining)
 	if err == nil {
@@ -54,11 +54,10 @@ func ensureCryptoHeadroomRowTx(ctx context.Context, conn *sql.Conn, accountID st
 	if err != nil {
 		return 0, cryptoAttribution{}, err
 	}
-	attr = cryptoAttribution{cryptoPaid: cryptoPaid, alreadyAttribs: alreadyAttribs}
-	priorCrypto := max(cryptoPaid-excludedNewCryptoCredits, 0)
-	priorSpent := max(bal.SpentCredits-currentChargeAlreadyInSpent, 0)
-	priorConsumed := max(priorSpent, alreadyAttribs)
-	seed := max(priorCrypto-priorConsumed, 0)
+	if needAttribution {
+		attr = cryptoAttribution{cryptoPaid: cryptoPaid, alreadyAttribs: alreadyAttribs}
+	}
+	seed := cryptoHeadroomSeed(cryptoPaid, bal.SpentCredits, alreadyAttribs, excludedNewCryptoCredits, currentChargeAlreadyInSpent)
 	if _, err := conn.ExecContext(ctx, `
 INSERT INTO prepaid_crypto_headroom (account_id, remaining_credits) VALUES (?, ?)
 ON CONFLICT(account_id) DO NOTHING`, accountID, seed); err != nil {
@@ -68,6 +67,18 @@ ON CONFLICT(account_id) DO NOTHING`, accountID, seed); err != nil {
 		return 0, cryptoAttribution{}, fmt.Errorf("billing: reload seeded crypto headroom: %w", err)
 	}
 	return remaining, attr, nil
+}
+
+// cryptoHeadroomSeed is the one formula for an account's unspent crypto
+// headroom derived from history: credited non-Stripe deposits (less a deposit
+// being credited right now) minus the larger of prior prepaid spend (less a
+// charge already counted in spent) and spend already attributed to affiliates
+// or suppliers, floored at zero.
+func cryptoHeadroomSeed(cryptoPaid, spentCredits, alreadyAttribs, excludedNewCryptoCredits, currentChargeAlreadyInSpent int64) int64 {
+	priorCrypto := max(cryptoPaid-excludedNewCryptoCredits, 0)
+	priorSpent := max(spentCredits-currentChargeAlreadyInSpent, 0)
+	priorConsumed := max(priorSpent, alreadyAttribs)
+	return max(priorCrypto-priorConsumed, 0)
 }
 
 // creditCryptoHeadroomTx adds a confirmed non-Stripe crypto deposit to unspent crypto headroom.

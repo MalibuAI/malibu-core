@@ -43,7 +43,7 @@ CREATE TABLE IF NOT EXISTS routed_holds (
     closed_at TEXT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_routed_holds_account_status ON routed_holds(account_id, status, funding, day);
-CREATE INDEX IF NOT EXISTS idx_routed_holds_status_created ON routed_holds(status, created_at);
+CREATE INDEX IF NOT EXISTS idx_routed_holds_active_created ON routed_holds(created_at) WHERE status = 'active';
 CREATE TABLE IF NOT EXISTS routed_billing_charges (
     charge_id INTEGER PRIMARY KEY AUTOINCREMENT,
     hold_id TEXT NOT NULL UNIQUE,
@@ -1320,9 +1320,11 @@ INSERT INTO routed_charge_suppliers (
 	return out, err
 }
 
-// Stale-hold reads seek idx_routed_holds_status_created, so the reaper reads
-// only active holds past the cutoff in created_at order instead of scanning
-// every hold the table has ever recorded.
+// Stale-hold reads seek the partial index idx_routed_holds_active_created
+// (active holds only, by created_at), so the reaper reads only active holds
+// past the cutoff in created_at order instead of scanning every hold the
+// table has ever recorded. Both statements must keep the literal
+// status = 'active' predicate for the planner to use the partial index.
 const (
 	countStaleRoutedHoldsSQL = `SELECT COUNT(*) FROM routed_holds WHERE status = 'active' AND created_at < ?`
 	listStaleRoutedHoldsSQL  = `SELECT hold_id FROM routed_holds WHERE status = 'active' AND created_at < ? ORDER BY created_at ASC LIMIT ?`
@@ -1591,8 +1593,7 @@ SELECT EXISTS(SELECT 1 FROM prepaid_stripe_payments WHERE account_id = ?)`, acco
 	var remaining int64
 	err = conn.QueryRowContext(ctx, `SELECT remaining_credits FROM prepaid_crypto_headroom WHERE account_id = ?`, accountID).Scan(&remaining)
 	if errors.Is(err, sql.ErrNoRows) {
-		priorConsumed := max(bal.SpentCredits, alreadyAttribs)
-		remaining = max(cryptoPaid-priorConsumed, 0)
+		remaining = cryptoHeadroomSeed(cryptoPaid, bal.SpentCredits, alreadyAttribs, 0, 0)
 	} else if err != nil {
 		return 0, true, fmt.Errorf("billing: lookup persisted crypto headroom: %w", err)
 	}

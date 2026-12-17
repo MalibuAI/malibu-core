@@ -55,31 +55,31 @@ func routedHoldsQueryPlan(t *testing.T, db *sql.DB, query string, args ...any) s
 	return strings.Join(plan, "\n")
 }
 
-func TestBillingMigrationCreatesRoutedHoldsStatusCreatedIndex(t *testing.T) {
+func TestBillingMigrationCreatesRoutedHoldsActiveCreatedIndex(t *testing.T) {
 	db := openRoutedHoldsPlanDB(t)
-	if !indexExists(t, db, "routed_holds", "idx_routed_holds_status_created") {
-		t.Fatal("missing idx_routed_holds_status_created after migration")
+	if !indexExists(t, db, "routed_holds", "idx_routed_holds_active_created") {
+		t.Fatal("missing idx_routed_holds_active_created after migration")
 	}
 }
 
 // The stale-hold reaper and its gauge must seek active holds past the cutoff
-// through idx_routed_holds_status_created. Without it the planner scans every
+// through idx_routed_holds_active_created. Without it the planner scans every
 // routed hold ever recorded (closed holds are never deleted) and the reaper
 // also sorts the result in a temp b-tree.
-func TestStaleRoutedHoldQueriesUseStatusCreatedIndex(t *testing.T) {
+func TestStaleRoutedHoldQueriesUseActiveCreatedIndex(t *testing.T) {
 	db := openRoutedHoldsPlanDB(t)
 	cutoff := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC).Format(time.RFC3339Nano)
 
 	plan := routedHoldsQueryPlan(t, db, listStaleRoutedHoldsSQL, cutoff, 100)
-	if !strings.Contains(plan, "SEARCH routed_holds USING INDEX idx_routed_holds_status_created (status=? AND created_at<?)") {
-		t.Fatalf("stale hold list does not seek idx_routed_holds_status_created:\n%s", plan)
+	if !strings.Contains(plan, "SEARCH routed_holds USING INDEX idx_routed_holds_active_created (created_at<?)") {
+		t.Fatalf("stale hold list does not seek idx_routed_holds_active_created:\n%s", plan)
 	}
 	if strings.Contains(plan, "SCAN routed_holds") || strings.Contains(plan, "TEMP B-TREE") {
 		t.Fatalf("stale hold list scans or sorts routed_holds:\n%s", plan)
 	}
 
 	plan = routedHoldsQueryPlan(t, db, countStaleRoutedHoldsSQL, cutoff)
-	if !strings.Contains(plan, "SEARCH routed_holds USING COVERING INDEX idx_routed_holds_status_created (status=? AND created_at<?)") {
-		t.Fatalf("stale hold count is not answered from idx_routed_holds_status_created:\n%s", plan)
+	if !strings.Contains(plan, "SEARCH routed_holds USING COVERING INDEX idx_routed_holds_active_created (created_at<?)") {
+		t.Fatalf("stale hold count is not answered from idx_routed_holds_active_created:\n%s", plan)
 	}
 }

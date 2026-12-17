@@ -9,9 +9,11 @@ import (
 	"time"
 )
 
-// referenceEnsureCryptoHeadroomRowTx is the pre-shortcut implementation of
-// ensureCryptoHeadroomRowTx, kept verbatim so tests can prove the shortcut
-// (skip the history re-sum once the row exists) returns identical values.
+// referenceEnsureCryptoHeadroomRowTx is ensureCryptoHeadroomRowTx as it was
+// before cryptoAttributionTx was introduced, kept verbatim so tests can prove
+// the shortcut (skip the history re-sum once the row exists) returns identical
+// values. It is a test oracle only; replace it with fixed expectations if the
+// headroom formula itself changes.
 func referenceEnsureCryptoHeadroomRowTx(ctx context.Context, conn *sql.Conn, accountID string, excludedNewCryptoCredits, currentChargeAlreadyInSpent int64) (remaining int64, cryptoPaid int64, hasStripe bool, alreadyAttribs int64, bal PrepaidBalance, err error) {
 	hasStripe, bal, cryptoPaid, alreadyAttribs, err = cryptoHeadroomQueryTx(ctx, conn, accountID)
 	if err != nil {
@@ -141,6 +143,45 @@ func observeHeadroomRolledBack(t *testing.T, store *Store, accountID string, dro
 	return obs
 }
 
+// observeCreditSeedRolledBack drops the headroom row and credits a deposit
+// first, so seeding is triggered by the deposit path itself (excluded =
+// amount), then returns the persisted headroom; always rolled back.
+func observeCreditSeedRolledBack(t *testing.T, store *Store, accountID string, useReference bool, credit int64) int64 {
+	t.Helper()
+	ctx := context.Background()
+	conn, err := store.db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if _, err := conn.ExecContext(ctx, `ROLLBACK`); err != nil {
+			t.Fatal(err)
+		}
+	}()
+	if _, err := conn.ExecContext(ctx, `DELETE FROM prepaid_crypto_headroom WHERE account_id = ?`, accountID); err != nil {
+		t.Fatal(err)
+	}
+	if useReference {
+		if _, _, _, _, _, err := referenceEnsureCryptoHeadroomRowTx(ctx, conn, accountID, credit, 0); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := conn.ExecContext(ctx, `UPDATE prepaid_crypto_headroom SET remaining_credits = remaining_credits + ? WHERE account_id = ?`, credit, accountID); err != nil {
+			t.Fatal(err)
+		}
+	} else if err := creditCryptoHeadroomTx(ctx, conn, accountID, credit); err != nil {
+		t.Fatal(err)
+	}
+	var v int64
+	if err := conn.QueryRowContext(ctx, `SELECT remaining_credits FROM prepaid_crypto_headroom WHERE account_id = ?`, accountID).Scan(&v); err != nil {
+		t.Fatal(err)
+	}
+	return v
+}
+
 // TestCryptoHeadroomShortcutMatchesReference proves that skipping the
 // account-history re-sum when the headroom row already exists returns exactly
 // the same remaining headroom, attribution sums and debit results as the
@@ -174,6 +215,11 @@ func TestCryptoHeadroomShortcutMatchesReference(t *testing.T) {
 				got := observeHeadroomRolledBack(t, store, acct, dropRow, false, p.excluded, p.current, p.debit, p.credit)
 				if got != ref {
 					t.Fatalf("%s (rowExists=%d dropRow=%v params=%+v): shortcut %+v != reference %+v", stage, exists, dropRow, p, got, ref)
+				}
+				if dropRow && p.credit > 0 {
+					if got, ref := observeCreditSeedRolledBack(t, store, acct, false, p.credit), observeCreditSeedRolledBack(t, store, acct, true, p.credit); got != ref {
+						t.Fatalf("%s credit-seeded (params=%+v): shortcut %d != reference %d", stage, p, got, ref)
+					}
 				}
 			}
 		}
@@ -262,8 +308,12 @@ func TestEnsureCryptoHeadroomRowSkipsHistoryWhenRowExists(t *testing.T) {
 	}
 	defer conn.ExecContext(ctx, `ROLLBACK`) //nolint:errcheck
 	// Make every history read fail: prepaidBalance and the attribution sums
-	// both read routed_billing_charges.
+	// both read routed_billing_charges, and the seed path's Stripe flag reads
+	// prepaid_stripe_payments.
 	if _, err := conn.ExecContext(ctx, `ALTER TABLE routed_billing_charges RENAME TO routed_billing_charges_hidden`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `ALTER TABLE prepaid_stripe_payments RENAME TO prepaid_stripe_payments_hidden`); err != nil {
 		t.Fatal(err)
 	}
 	remaining, attr, err := ensureCryptoHeadroomRowTx(ctx, conn, acct, 0, 0, false)
@@ -278,5 +328,52 @@ func TestEnsureCryptoHeadroomRowSkipsHistoryWhenRowExists(t *testing.T) {
 	}
 	if _, _, err := ensureCryptoHeadroomRowTx(ctx, conn, "acct_headroom_unseeded", 0, 0, false); err == nil {
 		t.Fatal("seeding path must still read history")
+	}
+}
+
+// TestEnsureCryptoHeadroomRowAttributionOnlyWhenRequested pins that the
+// attribution sums are returned only when asked for, on the seeding path as
+// well as the existing-row path, so a caller cannot see values that depend on
+// whether the row happened to exist.
+func TestEnsureCryptoHeadroomRowAttributionOnlyWhenRequested(t *testing.T) {
+	store := newTestStripeBillingStore(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+	const acct = "acct_headroom_attr"
+	intent, err := store.CreateDepositIntent(ctx, acct, "0x9999999999999999999999999999999999999999", "wallet", "0x1414141414141414141414141414141414141414", 3_000, 100, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CreditDirectDeposit(ctx, acct, intent.ID, "0x1414141414141414141414141414141414141414", "0x9999999999999999999999999999999999999999", "0xheadroomattr1", 3_000, 101, now); err != nil {
+		t.Fatal(err)
+	}
+	for _, dropRow := range []bool{true, false} {
+		for _, need := range []bool{false, true} {
+			conn, err := store.db.Conn(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+				t.Fatal(err)
+			}
+			if dropRow {
+				if _, err := conn.ExecContext(ctx, `DELETE FROM prepaid_crypto_headroom WHERE account_id = ?`, acct); err != nil {
+					t.Fatal(err)
+				}
+			}
+			remaining, attr, err := ensureCryptoHeadroomRowTx(ctx, conn, acct, 0, 0, need)
+			_, _ = conn.ExecContext(ctx, `ROLLBACK`)
+			_ = conn.Close()
+			if err != nil || remaining != 3_000 {
+				t.Fatalf("dropRow=%v need=%v: remaining=%d err=%v, want 3000", dropRow, need, remaining, err)
+			}
+			want := cryptoAttribution{}
+			if need {
+				want = cryptoAttribution{cryptoPaid: 3_000}
+			}
+			if attr != want {
+				t.Fatalf("dropRow=%v need=%v: attr=%+v, want %+v", dropRow, need, attr, want)
+			}
+		}
 	}
 }

@@ -123,6 +123,9 @@ type Store struct {
 	// earningsViewFallbacks counts earnings reads the rollup could not serve.
 	earningsViewFallbacks atomic.Int64
 	earningsRollupSched   earningsRollupScheduler
+	// readStmts caches prepared statements for the earnings read and rollup
+	// recompute queries (read_stmt_cache.go).
+	readStmts readStmtCache
 	// evidenceRetention holds the SPEC-022 R-15 settings and last report;
 	// evidenceRetentionRun makes runs single-flight.
 	evidenceRetention    evidenceRetentionRuntime
@@ -1470,6 +1473,18 @@ ALTER TABLE ledger_provider_identity_snapshots
 ADD COLUMN runtime_source TEXT NULL`); err != nil {
 			return err
 		}
+	}
+	// The Genesis leaderboard reads each provider's newest recorded
+	// runtime_source (genesis.loadIdentityRuntimeSources) on every refresh.
+	// idx_lpis_provider orders a provider's rows by created_at_utc, not id,
+	// so that read sorted every identity row of the provider; this index
+	// holds only rows with a runtime_source, in id order per provider, so the
+	// newest one is a single seek. Built once on first start.
+	if _, err := s.db.ExecContext(ctx, `
+CREATE INDEX IF NOT EXISTS idx_lpis_provider_runtime_source
+    ON ledger_provider_identity_snapshots(provider_id)
+ WHERE COALESCE(runtime_source, '') != ''`); err != nil {
+		return err
 	}
 	return nil
 }

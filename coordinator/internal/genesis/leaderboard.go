@@ -1373,19 +1373,32 @@ SELECT provider_id,
 	return rows.Err()
 }
 
-func loadIdentityRuntimeSources(ctx context.Context, db *sql.DB, candidates map[string]*providerCandidate) error {
-	for pid, c := range candidates {
-		if strings.TrimSpace(c.runtimeSource) != "" {
-			continue
-		}
-		var rs string
-		err := db.QueryRowContext(ctx, `
+// identityRuntimeSourceSQL reads a provider's newest recorded runtime_source.
+// Its COALESCE term matches the WHERE of the billing schema's partial index
+// idx_lpis_provider_runtime_source, so SQLite answers it with one seek
+// instead of sorting every identity row of the provider (pinned by
+// TestIdentityRuntimeSourceQueryUsesPartialIndex).
+const identityRuntimeSourceSQL = `
 SELECT runtime_source
   FROM ledger_provider_identity_snapshots
  WHERE provider_id = ?
    AND COALESCE(runtime_source, '') != ''
  ORDER BY id DESC
- LIMIT 1`, pid).Scan(&rs)
+ LIMIT 1`
+
+func loadIdentityRuntimeSources(ctx context.Context, db *sql.DB, candidates map[string]*providerCandidate) error {
+	// One compiled statement for every candidate of this refresh.
+	stmt, err := db.PrepareContext(ctx, identityRuntimeSourceSQL)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	for pid, c := range candidates {
+		if strings.TrimSpace(c.runtimeSource) != "" {
+			continue
+		}
+		var rs string
+		err := stmt.QueryRowContext(ctx, pid).Scan(&rs)
 		if errors.Is(err, sql.ErrNoRows) {
 			continue
 		}

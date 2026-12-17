@@ -383,3 +383,26 @@ func TestPublicSpeedRefreshPanicIsContainedAndReleasesWaiters(t *testing.T) {
 		t.Fatalf("after the panic the next refresh must recover: %d %s", rec.Code, rec.Body.String())
 	}
 }
+
+func TestPublicSpeedCatalogBlipKeepsLiveNumbers(t *testing.T) {
+	e := newPublicSpeedHarness(t)
+	e.record(publicSpeedTestModel, 20)
+	if rec := e.get(http.MethodGet); rec.Code != http.StatusOK {
+		t.Fatalf("warm: %d %s", rec.Code, rec.Body.String())
+	}
+	// The plans catalog cache expires and the coordinator is down: the
+	// refresh keeps the last covered model and still publishes fresh numbers.
+	e.catalogFail.Store(true)
+	e.record(publicSpeedTestModel, 5)
+	e.advance(plansCatalogCacheTTL + time.Second)
+	rec := e.getFresh(t)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"sample_count":25`) {
+		t.Fatalf("a catalog failure must not replace live numbers with a 503: %d %s", rec.Code, rec.Body.String())
+	}
+	if got := rec.Header().Get("Cache-Control"); got != "public, max-age=60, s-maxage=60, stale-while-revalidate=60" {
+		t.Fatalf("Cache-Control=%q", got)
+	}
+	if n := e.catalogCalls.Load(); n != 2 {
+		t.Fatalf("catalog fetches = %d, want 2", n)
+	}
+}

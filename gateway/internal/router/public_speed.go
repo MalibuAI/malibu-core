@@ -50,6 +50,10 @@ type publicSpeedCache struct {
 	payload    []byte
 	expiresAt  time.Time
 	refreshing chan struct{}
+	// lastModel is the last covered model the catalog named. A failed
+	// catalog lookup keeps using it, so a coordinator blip never replaces
+	// live numbers with a 503. Read and written only by the single refresh.
+	lastModel string
 }
 
 // publicSpeedResponse is the wire shape fetchLiveSpeedTelemetry reads.
@@ -210,6 +214,11 @@ func (s *Server) refreshPublicSpeed(done chan struct{}) {
 
 func (s *Server) computePublicSpeed(ctx context.Context, now time.Time) (int, []byte, time.Duration) {
 	model := s.unlimitedSpeedModel(ctx)
+	if model == "" {
+		model = s.publicSpeed.lastModel
+	} else {
+		s.publicSpeed.lastModel = model
+	}
 	if model == "" {
 		return http.StatusServiceUnavailable, publicSpeedUnavailable(), publicSpeedErrorCacheTTL
 	}

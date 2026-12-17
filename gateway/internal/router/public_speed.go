@@ -39,11 +39,16 @@ const (
 	publicSpeedCatalogTimeout = 2 * time.Second
 )
 
+// publicSpeedCache holds the last encoded answer. mu guards the fields only
+// and is never held across the coordinator fetch: one refresh runs at a time
+// (refreshing), readers that find a stale answer get it at once, and readers
+// with no answer yet wait for the refresh or their own cancellation.
 type publicSpeedCache struct {
-	mu        sync.Mutex
-	status    int
-	payload   []byte
-	expiresAt time.Time
+	mu         sync.Mutex
+	status     int
+	payload    []byte
+	expiresAt  time.Time
+	refreshing chan struct{}
 }
 
 // publicSpeedResponse is the wire shape fetchLiveSpeedTelemetry reads.
@@ -142,19 +147,49 @@ func (s *Server) handlePublicSpeed(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(payload)
 }
 
-// publicSpeedPayload returns the cached encoded answer, recomputing it at
-// most once per TTL. The lock makes concurrent misses wait for one compute.
+// publicSpeedPayload returns the cached encoded answer, refreshing it at
+// most once per TTL with a single in-flight refresh. While it runs, a stale
+// answer is served; a reader with none waits for it or for its own context.
 func (s *Server) publicSpeedPayload(ctx context.Context) (int, []byte) {
 	c := &s.publicSpeed
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	now := s.now()
-	if len(c.payload) > 0 && now.Before(c.expiresAt) {
-		return c.status, c.payload
+	if len(c.payload) > 0 && s.now().Before(c.expiresAt) {
+		status, payload := c.status, c.payload
+		c.mu.Unlock()
+		return status, payload
 	}
-	status, payload, ttl := s.computePublicSpeed(ctx, now)
-	c.status, c.payload, c.expiresAt = status, payload, now.Add(ttl)
-	return status, payload
+	done := c.refreshing
+	if done == nil {
+		done = make(chan struct{})
+		c.refreshing = done
+		go s.refreshPublicSpeed(ctx, done)
+	}
+	if len(c.payload) > 0 {
+		status, payload := c.status, c.payload
+		c.mu.Unlock()
+		return status, payload
+	}
+	c.mu.Unlock()
+	select {
+	case <-done:
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return c.status, c.payload
+	case <-ctx.Done():
+		return http.StatusServiceUnavailable, publicSpeedUnavailable()
+	}
+}
+
+// refreshPublicSpeed computes one answer outside the cache lock. It is
+// detached from the reader that started it: the answer is shared.
+func (s *Server) refreshPublicSpeed(ctx context.Context, done chan struct{}) {
+	status, payload, ttl := s.computePublicSpeed(context.WithoutCancel(ctx), s.now())
+	c := &s.publicSpeed
+	c.mu.Lock()
+	c.status, c.payload, c.expiresAt = status, payload, s.now().Add(ttl)
+	c.refreshing = nil
+	c.mu.Unlock()
+	close(done)
 }
 
 func (s *Server) computePublicSpeed(ctx context.Context, now time.Time) (int, []byte, time.Duration) {
@@ -191,9 +226,16 @@ func (s *Server) unlimitedSpeedModel(ctx context.Context) string {
 		if !ok {
 			return ""
 		}
+		// Another writer (GET /v1/plans) may have refreshed the cache during
+		// the fetch: keep its fresher entry rather than overwrite it.
+		fetchedAt := s.now()
 		s.plansCatalogMu.Lock()
-		s.plansCatalogPayload = payload
-		s.plansCatalogExpiresAt = now.Add(plansCatalogCacheTTL)
+		if len(s.plansCatalogPayload) > 0 && fetchedAt.Before(s.plansCatalogExpiresAt) {
+			payload = s.plansCatalogPayload
+		} else {
+			s.plansCatalogPayload = payload
+			s.plansCatalogExpiresAt = fetchedAt.Add(plansCatalogCacheTTL)
+		}
 		s.plansCatalogMu.Unlock()
 		cached = payload
 	}

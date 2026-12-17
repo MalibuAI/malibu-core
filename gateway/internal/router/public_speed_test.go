@@ -21,6 +21,7 @@ type publicSpeedHarness struct {
 	srv          *Server
 	catalogCalls atomic.Int64
 	catalogFail  atomic.Bool
+	catalogGate  atomic.Pointer[chan struct{}]
 	mu           sync.Mutex
 	now          time.Time
 }
@@ -33,6 +34,12 @@ func newPublicSpeedHarness(t *testing.T) *publicSpeedHarness {
 			return responseWithBody(http.StatusNotFound, nil, `{}`), nil
 		}
 		e.catalogCalls.Add(1)
+		if gate := e.catalogGate.Load(); gate != nil {
+			select {
+			case <-*gate:
+			case <-r.Context().Done():
+			}
+		}
 		if err := r.Context().Err(); err != nil {
 			return nil, err
 		}
@@ -58,6 +65,31 @@ func (e *publicSpeedHarness) advance(d time.Duration) {
 	e.mu.Lock()
 	e.now = e.now.Add(d)
 	e.mu.Unlock()
+}
+
+// settle waits until no /v1/speed refresh is in flight.
+func (e *publicSpeedHarness) settle(t *testing.T) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		e.srv.publicSpeed.mu.Lock()
+		busy := e.srv.publicSpeed.refreshing != nil
+		e.srv.publicSpeed.mu.Unlock()
+		if !busy {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatal("/v1/speed refresh did not finish")
+}
+
+// getFresh serves the stale answer once (kicking the refresh), waits for the
+// refresh and returns the new answer.
+func (e *publicSpeedHarness) getFresh(t *testing.T) *httptest.ResponseRecorder {
+	t.Helper()
+	_ = e.get(http.MethodGet)
+	e.settle(t)
+	return e.get(http.MethodGet)
 }
 
 func (e *publicSpeedHarness) clock() time.Time {
@@ -154,6 +186,10 @@ func TestPublicSpeedCachesSixtySecondsAndReusesPlansCatalog(t *testing.T) {
 		t.Fatalf("within 60s the cached answer must be served:\nfirst=%s\nagain=%s", first.Body.String(), again.Body.String())
 	}
 	e.advance(2 * time.Second)
+	if stale := e.get(http.MethodGet); stale.Body.String() != first.Body.String() {
+		t.Fatalf("an expired answer is served while it refreshes: %s", stale.Body.String())
+	}
+	e.settle(t)
 	fresh := e.get(http.MethodGet)
 	if fresh.Code != http.StatusOK || !strings.Contains(fresh.Body.String(), `"sample_count":30`) {
 		t.Fatalf("after 60s the answer must be recomputed: %d %s", fresh.Code, fresh.Body.String())
@@ -212,7 +248,7 @@ func TestPublicSpeedCatalogUnavailableIs503AndBounded(t *testing.T) {
 	}
 	e.catalogFail.Store(false)
 	e.advance(publicSpeedErrorCacheTTL + time.Second)
-	if rec := e.get(http.MethodGet); rec.Code != http.StatusOK {
+	if rec := e.getFresh(t); rec.Code != http.StatusOK {
 		t.Fatalf("after recovery: %d %s", rec.Code, rec.Body.String())
 	}
 }
@@ -221,7 +257,7 @@ func TestPublicSpeedWindowExpiresOldSamples(t *testing.T) {
 	e := newPublicSpeedHarness(t)
 	e.record(publicSpeedTestModel, 25)
 	e.advance(modelStatsWindow + modelStatsBucketDuration)
-	rec := e.get(http.MethodGet)
+	rec := e.getFresh(t)
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"sample_count":0`) || strings.Contains(rec.Body.String(), "median_tok_s") {
 		t.Fatalf("samples older than 24h must not count: %s", rec.Body.String())
 	}
@@ -253,5 +289,65 @@ func TestPublicSpeedCanceledReaderDoesNotCacheOutage(t *testing.T) {
 	e.h.ServeHTTP(httptest.NewRecorder(), req)
 	if rec := e.get(http.MethodGet); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "median_tok_s") {
 		t.Fatalf("a canceled first reader must not cache an outage: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestPublicSpeedSlowCatalogNeverBlocksReadersOnTheCacheLock(t *testing.T) {
+	e := newPublicSpeedHarness(t)
+	e.record(publicSpeedTestModel, 25)
+	gate := make(chan struct{})
+	e.catalogGate.Store(&gate)
+
+	// Cold cache, slow catalog: concurrent readers share one fetch, and a
+	// reader whose context ends stops waiting at once with an uncached 503.
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	req := httptest.NewRequest(http.MethodGet, "/v1/speed", nil).WithContext(ctx)
+	req.RemoteAddr = "192.0.2.42:1234"
+	start := time.Now()
+	rec := httptest.NewRecorder()
+	e.h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusServiceUnavailable || time.Since(start) > time.Second {
+		t.Fatalf("canceled reader during slow fetch: %d after %s", rec.Code, time.Since(start))
+	}
+	var wg sync.WaitGroup
+	codes := make(chan int, 8)
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			codes <- e.get(http.MethodGet).Code
+		}()
+	}
+	time.Sleep(20 * time.Millisecond)
+	close(gate)
+	wg.Wait()
+	close(codes)
+	for code := range codes {
+		if code != http.StatusOK {
+			t.Fatalf("waiting reader got %d", code)
+		}
+	}
+	if n := e.catalogCalls.Load(); n != 1 {
+		t.Fatalf("catalog fetches = %d, want 1 shared refresh", n)
+	}
+
+	// Warm cache, catalog expired and slow again: readers get the stale
+	// answer immediately instead of queueing behind the refresh.
+	first := e.get(http.MethodGet)
+	slow := make(chan struct{})
+	e.catalogGate.Store(&slow)
+	e.advance(plansCatalogCacheTTL + time.Second)
+	for i := 0; i < 5; i++ {
+		start := time.Now()
+		rec := e.get(http.MethodGet)
+		if rec.Code != http.StatusOK || rec.Body.String() != first.Body.String() || time.Since(start) > 200*time.Millisecond {
+			t.Fatalf("stale read during slow refresh: %d after %s", rec.Code, time.Since(start))
+		}
+	}
+	close(slow)
+	e.settle(t)
+	if n := e.catalogCalls.Load(); n != 2 {
+		t.Fatalf("catalog fetches = %d, want 2 (one per expired catalog)", n)
 	}
 }

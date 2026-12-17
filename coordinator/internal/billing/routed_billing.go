@@ -43,6 +43,7 @@ CREATE TABLE IF NOT EXISTS routed_holds (
     closed_at TEXT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_routed_holds_account_status ON routed_holds(account_id, status, funding, day);
+CREATE INDEX IF NOT EXISTS idx_routed_holds_active_created ON routed_holds(created_at) WHERE status = 'active';
 CREATE TABLE IF NOT EXISTS routed_billing_charges (
     charge_id INTEGER PRIMARY KEY AUTOINCREMENT,
     hold_id TEXT NOT NULL UNIQUE,
@@ -1319,6 +1320,16 @@ INSERT INTO routed_charge_suppliers (
 	return out, err
 }
 
+// Stale-hold reads seek the partial index idx_routed_holds_active_created
+// (active holds only, by created_at), so the reaper reads only active holds
+// past the cutoff in created_at order instead of scanning every hold the
+// table has ever recorded. Both statements must keep the literal
+// status = 'active' predicate for the planner to use the partial index.
+const (
+	countStaleRoutedHoldsSQL = `SELECT COUNT(*) FROM routed_holds WHERE status = 'active' AND created_at < ?`
+	listStaleRoutedHoldsSQL  = `SELECT hold_id FROM routed_holds WHERE status = 'active' AND created_at < ? ORDER BY created_at ASC LIMIT ?`
+)
+
 // CountStaleRoutedHolds returns the number of active routed holds older than olderThan.
 func (s *Store) CountStaleRoutedHolds(ctx context.Context, olderThan time.Duration, now time.Time) (int, error) {
 	if now.IsZero() {
@@ -1326,7 +1337,7 @@ func (s *Store) CountStaleRoutedHolds(ctx context.Context, olderThan time.Durati
 	}
 	cutoff := now.UTC().Add(-olderThan).Format(time.RFC3339Nano)
 	var count int
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM routed_holds WHERE status = 'active' AND created_at < ?`, cutoff).Scan(&count); err != nil {
+	if err := s.db.QueryRowContext(ctx, countStaleRoutedHoldsSQL, cutoff).Scan(&count); err != nil {
 		return 0, fmt.Errorf("routed billing: count stale holds: %w", err)
 	}
 	return count, nil
@@ -1342,7 +1353,7 @@ func (s *Store) ReapStaleRoutedHolds(ctx context.Context, olderThan time.Duratio
 		limit = 100
 	}
 	cutoff := now.UTC().Add(-olderThan).Format(time.RFC3339Nano)
-	rows, err := s.db.QueryContext(ctx, `SELECT hold_id FROM routed_holds WHERE status = 'active' AND created_at < ? ORDER BY created_at ASC LIMIT ?`, cutoff, limit)
+	rows, err := s.db.QueryContext(ctx, listStaleRoutedHoldsSQL, cutoff, limit)
 	if err != nil {
 		return 0, fmt.Errorf("routed billing: list stale holds: %w", err)
 	}
@@ -1542,15 +1553,25 @@ SELECT EXISTS(SELECT 1 FROM prepaid_stripe_payments WHERE account_id = ?)`, acco
 	if err != nil {
 		return hasStripe, PrepaidBalance{}, 0, 0, fmt.Errorf("billing: lookup prepaid balance for crypto headroom: %w", err)
 	}
-	var alreadyCommissioned, alreadySupplierSpend int64
-	if err = conn.QueryRowContext(ctx, `
+	attr, err := cryptoAttributionTx(ctx, conn, accountID)
+	if err != nil {
+		return hasStripe, PrepaidBalance{}, 0, 0, err
+	}
+	return hasStripe, bal, attr.cryptoPaid, attr.alreadyAttribs, nil
+}
+
+// cryptoAttributionTx sums credited non-Stripe deposits and spend already
+// attributed to affiliates or suppliers for accountID.
+func cryptoAttributionTx(ctx context.Context, conn *sql.Conn, accountID string) (cryptoAttribution, error) {
+	var cryptoPaid, alreadyCommissioned, alreadySupplierSpend int64
+	if err := conn.QueryRowContext(ctx, `
 SELECT COALESCE((SELECT SUM(amount_credits) FROM prepaid_payments WHERE account_id = ?1 AND status = 'credited' AND payer <> 'stripe'), 0),
        COALESCE((SELECT SUM(paid_spend_credits) FROM affiliate_ledger WHERE referred_account_id = ?1 AND status <> 'void'), 0),
        COALESCE((SELECT SUM(rcs.eligible_usdc_credits) FROM routed_charge_suppliers rcs JOIN routed_billing_charges rc ON rc.charge_id = rcs.charge_id WHERE rc.account_id = ?1), 0)`,
 		accountID).Scan(&cryptoPaid, &alreadyCommissioned, &alreadySupplierSpend); err != nil {
-		return hasStripe, PrepaidBalance{}, 0, 0, fmt.Errorf("billing: lookup crypto eligible spend: %w", err)
+		return cryptoAttribution{}, fmt.Errorf("billing: lookup crypto eligible spend: %w", err)
 	}
-	return hasStripe, bal, cryptoPaid, alreadyCommissioned + alreadySupplierSpend, nil
+	return cryptoAttribution{cryptoPaid: cryptoPaid, alreadyAttribs: alreadyCommissioned + alreadySupplierSpend}, nil
 }
 
 // unspentCryptoHeadroomTx computes remaining unspent crypto USDC deposit headroom
@@ -1572,8 +1593,7 @@ SELECT EXISTS(SELECT 1 FROM prepaid_stripe_payments WHERE account_id = ?)`, acco
 	var remaining int64
 	err = conn.QueryRowContext(ctx, `SELECT remaining_credits FROM prepaid_crypto_headroom WHERE account_id = ?`, accountID).Scan(&remaining)
 	if errors.Is(err, sql.ErrNoRows) {
-		priorConsumed := max(bal.SpentCredits, alreadyAttribs)
-		remaining = max(cryptoPaid-priorConsumed, 0)
+		remaining = cryptoHeadroomSeed(cryptoPaid, bal.SpentCredits, alreadyAttribs, 0, 0)
 	} else if err != nil {
 		return 0, true, fmt.Errorf("billing: lookup persisted crypto headroom: %w", err)
 	}

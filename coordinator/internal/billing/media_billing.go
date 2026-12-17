@@ -454,10 +454,11 @@ func (s *Store) AdmitMediaHold(ctx context.Context, in MediaHoldAdmission) (Medi
 				if bal.StripeBlocked() {
 					return ErrMediaInsufficientPrepaid
 				}
-				remaining, cryptoPaid, _, alreadyAttribs, _, err := ensureCryptoHeadroomRowTx(ctx, conn, in.AccountID, 0, 0)
+				remaining, attr, err := ensureCryptoHeadroomRowTx(ctx, conn, in.AccountID, 0, 0, true)
 				if err != nil {
 					return err
 				}
+				cryptoPaid, alreadyAttribs := attr.cryptoPaid, attr.alreadyAttribs
 				reservedCryptoOnly, err := reservedCryptoOnlyMediaHoldsTx(ctx, conn, in.AccountID)
 				if err != nil {
 					return err

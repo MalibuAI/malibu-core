@@ -86,5 +86,5 @@
     "routed_hold in ['none', 'charged'] and period == 'expired' and fee_units == 2 and crypto_paid_units == 2"
   ],
   "related_specs": ["billing-settlement", "seller-ledger"],
-  "latest_change_note": "Coordinator billing store.go adds idx_srv_provider_outcome(provider_id, received_at_unix_ms, settlement_outcome, receipt_result, closed) on settlement_receipt_verdicts so per-provider receipt outcome counts (verified-receipt count, receipt summaries) read index entries instead of verdict rows; a read-path index only. Modeled Unlimited Plan fee, admission, slot, fair-use and settlement transitions are unchanged."
+  "latest_change_note": "Coordinator billing store.go adds idx_srv_provider_outcome(provider_id, received_at_unix_ms, settlement_outcome, receipt_result, closed) on settlement_receipt_verdicts so per-provider receipt outcome counts (verified-receipt count, receipt summaries) read index entries instead of verdict rows; a read-path index only. Modeled Unlimited Plan fee, admission, slot, fair-use and settlement transitions are unchanged. + Write-path read trims: partial index idx_routed_holds_active_created for the stale routed-hold reaper and the prepaid_crypto_headroom shortcut leave Unlimited Plan admission, zero-bound closes and fee transitions unchanged."
 }

@@ -99,7 +99,8 @@ func (s *Server) fetchSwarmRateCard(ctx context.Context, parentReq *http.Request
 	}
 	upReq.Header.Set("X-Request-ID", requestID(parentReq))
 	if ip := s.clientIP(parentReq); ip != "" {
-		// The coordinator rate-limits this read per client.
+		// Per-client identity for the coordinator. Its signed-card branch
+		// rate-limits per client; its merged (include_routed) branch does not.
 		upReq.Header.Set("X-Real-IP", ip)
 		upReq.Header.Set("X-Forwarded-For", ip)
 	}

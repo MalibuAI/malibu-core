@@ -39,6 +39,10 @@ type swarmCostUpstream struct {
 
 func (u *swarmCostUpstream) RoundTrip(r *http.Request) (*http.Response, error) {
 	if r.URL.Path == "/v1/rate-card" {
+		if r.URL.RawQuery != "include_routed=1" {
+			// The seat price must come from the merged (signed + routed) view.
+			return responseWithBody(http.StatusBadRequest, nil, `{}`), nil
+		}
 		if u.onCard != nil {
 			u.onCard()
 		}

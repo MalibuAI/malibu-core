@@ -172,7 +172,17 @@ func (s *Server) fetchAndStoreRateCardPair(ctx context.Context, r *http.Request,
 // include_routed) answers with the signed bytes, so the result is never
 // narrower than the signed card. The unfiltered /v1/rate-card keeps serving
 // the signed bytes paired with /v1/rate-card.sig.
+//
+// Concurrent misses are coalesced into one upstream fetch. When that fetch
+// fails while the signed pair is still fresh in the cache, the signed body is
+// used instead (never narrower than before this view existed); it is not
+// stored under the merged key.
 func (s *Server) resolveRateCardBody(r *http.Request) (http.Header, []byte, bool, publicFeedFetch) {
+	if cached, ok := s.lookupPublicFeed(publicRateCardMergedKey); ok {
+		return cached.header, cached.body, true, publicFeedFetch{}
+	}
+	s.rateCardMergedFetchMu.Lock()
+	defer s.rateCardMergedFetchMu.Unlock()
 	if cached, ok := s.lookupPublicFeed(publicRateCardMergedKey); ok {
 		return cached.header, cached.body, true, publicFeedFetch{}
 	}
@@ -180,10 +190,68 @@ func (s *Server) resolveRateCardBody(r *http.Request) (http.Header, []byte, bool
 	defer cancel()
 	fetched := s.fetchPublicFeed(ctx, r, s.coordinatorBuyerURL(), publicRateCardMergedKey, false)
 	if fetched.transportErr || fetched.gatewayErr || fetched.status != http.StatusOK {
+		if signed, ok := s.lookupPublicFeed(publicRateCardPath); ok {
+			return signed.header, signed.body, true, publicFeedFetch{}
+		}
 		return fetched.header, fetched.body, false, fetched
 	}
 	s.storePublicFeed(publicRateCardMergedKey, fetched.status, fetched.header, fetched.body)
 	return fetched.header, fetched.body, true, fetched
+}
+
+// mergedRateCardHeaders sets the client cache headers for a merged-view
+// response: no-store plus the unsigned marker when the coordinator merged
+// routed rows (SPEC-023 merged responses), else the derived-view default.
+func mergedRateCardHeaders(w http.ResponseWriter, upstream http.Header) {
+	if strings.EqualFold(strings.TrimSpace(upstream.Get("X-Malibu-Rate-Card-Merged")), "routed") {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Malibu-Rate-Card-Merged", "routed")
+		return
+	}
+	w.Header().Set("Cache-Control", "private, max-age=60")
+}
+
+// signedRateCardIndex is the signed card's version and row keys, so a
+// ?model= answer for a signed row reports the signed version (as the
+// coordinator's own ?model= does) and a routed row is marked unsigned.
+type signedRateCardIndex struct {
+	hash    [32]byte
+	version string
+	keys    map[string]bool
+}
+
+func (s *Server) signedRateCardIndexFor(r *http.Request) (*signedRateCardIndex, bool) {
+	var body []byte
+	if cached, ok := s.lookupPublicFeed(publicRateCardPath); ok {
+		body = cached.body
+	} else {
+		ctx, cancel := context.WithTimeout(r.Context(), publicUpstreamTimeout)
+		defer cancel()
+		bodyFetch, _ := s.fetchAndStoreRateCardPair(ctx, r, s.coordinatorBuyerURL(), publicRateCardPath, false)
+		if bodyFetch.transportErr || bodyFetch.gatewayErr || bodyFetch.status != http.StatusOK {
+			return nil, false
+		}
+		body = bodyFetch.body
+	}
+	sum := sha256.Sum256(body)
+	s.rateCardSignedIndexMu.Lock()
+	cached := s.rateCardSignedIndex
+	s.rateCardSignedIndexMu.Unlock()
+	if cached != nil && cached.hash == sum {
+		return cached, true
+	}
+	var doc publicRateCardDoc
+	if err := json.Unmarshal(body, &doc); err != nil || doc.Rows == nil {
+		return nil, false
+	}
+	built := &signedRateCardIndex{hash: sum, version: doc.Version, keys: make(map[string]bool, len(doc.Rows))}
+	for k := range doc.Rows {
+		built.keys[k] = true
+	}
+	s.rateCardSignedIndexMu.Lock()
+	s.rateCardSignedIndex = built
+	s.rateCardSignedIndexMu.Unlock()
+	return built, true
 }
 
 // serveMergedRateCard answers /v1/rate-card?include_routed=1 with the
@@ -198,10 +266,7 @@ func (s *Server) serveMergedRateCard(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "private, max-age=60")
-	if strings.EqualFold(strings.TrimSpace(header.Get("X-Malibu-Rate-Card-Merged")), "routed") {
-		w.Header().Set("X-Malibu-Rate-Card-Merged", "routed")
-	}
+	mergedRateCardHeaders(w, header)
 	w.WriteHeader(http.StatusOK)
 	if r.Method == http.MethodHead {
 		return
@@ -344,7 +409,7 @@ func (s *Server) serveDerivedRateCardView(w http.ResponseWriter, r *http.Request
 		writeDerivedRateCardError(w, r.Method, http.StatusNotFound, "invalid_request_error", "not_found", "Requested model has no rate-card row")
 		return
 	}
-	_, rawBody, ok, fetch := s.resolveRateCardBody(r)
+	mergedHeader, rawBody, ok, fetch := s.resolveRateCardBody(r)
 	if !ok {
 		s.writeFetchedPublicFeed(w, r, fetch, "coordinator_rate_card_error", "Coordinator rate-card error")
 		return
@@ -360,14 +425,26 @@ func (s *Server) serveDerivedRateCardView(w http.ResponseWriter, r *http.Request
 			writeDerivedRateCardError(w, r.Method, http.StatusNotFound, "invalid_request_error", "not_found", "Requested model has no rate-card row")
 			return
 		}
+		version := cache.doc.Version
 		w.Header().Set("Cache-Control", "private, max-age=60")
+		if strings.EqualFold(strings.TrimSpace(mergedHeader.Get("X-Malibu-Rate-Card-Merged")), "routed") {
+			// The body carries routed rows. A signed row answers with the
+			// signed card's version (matching /v1/rate-card and its .sig, as
+			// the coordinator's own ?model= does); any other row is unsigned.
+			if signed, ok := s.signedRateCardIndexFor(r); ok && signed.keys[resolvedKey] {
+				version = signed.version
+			} else {
+				w.Header().Set("Cache-Control", "no-store")
+				w.Header().Set("X-Malibu-Rate-Card-Merged", "routed")
+			}
+		}
 		if r.Method == http.MethodHead {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusOK)
 			return
 		}
 		resp := map[string]any{
-			"version":        cache.doc.Version,
+			"version":        version,
 			"policy_version": cache.doc.PolicyVersion,
 			"generated_at":   cache.doc.GeneratedAt,
 			"model":          modelQuery,
@@ -382,7 +459,7 @@ func (s *Server) serveDerivedRateCardView(w http.ResponseWriter, r *http.Request
 		return
 	}
 	if expandAliases {
-		w.Header().Set("Cache-Control", "private, max-age=60")
+		mergedRateCardHeaders(w, mergedHeader)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		if r.Method == http.MethodHead {
@@ -570,7 +647,11 @@ func (s *Server) fetchPublicFeed(ctx context.Context, clientReq *http.Request, b
 		return publicFeedFetch{transportErr: true}
 	}
 	upReq.Header.Set("X-Request-ID", requestID(clientReq))
-	if accept := strings.TrimSpace(clientReq.Header.Get("Accept")); accept != "" {
+	if upstreamPath == publicRateCardMergedKey {
+		// Cached and served to every client: never let one caller's Accept
+		// decide its representation.
+		upReq.Header.Set("Accept", "application/json")
+	} else if accept := strings.TrimSpace(clientReq.Header.Get("Accept")); accept != "" {
 		upReq.Header.Set("Accept", accept)
 	}
 	if forwardIfNoneMatch {

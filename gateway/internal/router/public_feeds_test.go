@@ -689,7 +689,7 @@ func TestPublicRateCardExactIDLookupAndAliasExpansion(t *testing.T) {
 	const signedBody = `{"version":"v-parity","policy_version":"autotune-policy-v1","generated_at":"2026-12-07T00:00:00Z","usd_per_million_credits":1.0,"rows":{"default":{"prompt_rate_per_mtok":13500,"prompt_cache_hit_rate_per_mtok":3375,"completion_rate_per_mtok":27000,"provider_share_bps":9000,"global_multiplier_ppm":1000000},"gpt-6.2-astra":{"prompt_rate_per_mtok":3990000,"prompt_cache_hit_rate_per_mtok":290000,"completion_rate_per_mtok":19990000,"provider_share_bps":9000,"global_multiplier_ppm":1000000},"gemini-4-neon":{"prompt_rate_per_mtok":1850000,"prompt_cache_hit_rate_per_mtok":120000,"completion_rate_per_mtok":9250000,"provider_share_bps":9000,"global_multiplier_ppm":1000000},"qwen3-8b":{"prompt_rate_per_mtok":13500,"prompt_cache_hit_rate_per_mtok":3375,"completion_rate_per_mtok":27000,"provider_share_bps":9000,"global_multiplier_ppm":1000000}}}`
 	var pathHits atomic.Int32
 	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		if r.URL.RawQuery != "" && r.URL.RawQuery != "include_routed=1" {
+		if r.URL.RawQuery != "" && (r.URL.Path != "/v1/rate-card" || r.URL.RawQuery != "include_routed=1") {
 			t.Errorf("upstream rate-card request leaked query %q", r.URL.RawQuery)
 		}
 		pathHits.Add(1)
@@ -834,7 +834,7 @@ func TestPublicRateCardServesRoutedRowsFromMergedView(t *testing.T) {
 	if merged.Body.String() != mergedBody {
 		t.Fatalf("include_routed body=%q want merged upstream bytes", merged.Body.String())
 	}
-	if merged.Header().Get("X-Malibu-Rate-Card-Merged") != "routed" || merged.Header().Get("Cache-Control") != "private, max-age=60" {
+	if merged.Header().Get("X-Malibu-Rate-Card-Merged") != "routed" || merged.Header().Get("Cache-Control") != "no-store" {
 		t.Fatalf("include_routed headers=%v", merged.Header())
 	}
 	head := assertStatus(t, h, http.MethodHead, "/v1/rate-card?include_routed=true", "", "", "192.0.2.10", http.StatusOK)
@@ -856,6 +856,127 @@ func TestPublicRateCardServesRoutedRowsFromMergedView(t *testing.T) {
 		if strings.Contains(q, "evil") || strings.Contains(q, "model=") || strings.Contains(q, "expand") {
 			t.Fatalf("client query forwarded upstream: %v", queries)
 		}
+	}
+}
+
+// TestPublicRateCardModelViewKeepsSignedVersionAndMarksRoutedRows: while
+// routed rows exist, ?model= for a signed row reports the signed card's
+// version (what /v1/rate-card.sig covers) and caches normally; a routed row
+// reports the merged version with no-store and the unsigned marker.
+func TestPublicRateCardModelViewKeepsSignedVersionAndMarksRoutedRows(t *testing.T) {
+	const row = `{"prompt_rate_per_mtok":3990000,"prompt_cache_hit_rate_per_mtok":290000,"completion_rate_per_mtok":19990000,"provider_share_bps":9000,"global_multiplier_ppm":1000000}`
+	const signedBody = `{"version":"v-signed","policy_version":"autotune-policy-v1","generated_at":"2026-12-07T00:00:00Z","rows":{"default":` + row + `,"signed-model":` + row + `}}`
+	const mergedBody = `{"version":"v-merged","policy_version":"autotune-policy-v1","generated_at":"2026-12-07T00:00:00Z","rows":{"default":` + row + `,"signed-model":` + row + `,"routed-model":` + row + `}}`
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch {
+		case r.URL.Path == "/v1/rate-card" && r.URL.RawQuery == "include_routed=1":
+			if got := r.Header.Get("Accept"); got != "application/json" {
+				t.Errorf("merged fetch Accept=%q want application/json", got)
+			}
+			return responseWithBody(http.StatusOK, http.Header{"X-Malibu-Rate-Card-Merged": []string{"routed"}}, mergedBody), nil
+		case r.URL.Path == "/v1/rate-card":
+			return responseWithBody(http.StatusOK, nil, signedBody), nil
+		case r.URL.Path == "/v1/rate-card.sig":
+			return responseWithBody(http.StatusOK, nil, testRateCardSig), nil
+		}
+		return responseWithBody(http.StatusNotFound, nil, ""), nil
+	})}
+	h, _, _, _ := newTestHarnessConfig(t, fakeOAuth{}, func(cfg *config.Config) {
+		cfg.Coordinator.BuyerURL = "http://buyer.test"
+		cfg.Coordinator.OperatorURL = "http://operator.test"
+	}, WithHTTPClient(client))
+	decode := func(body []byte) map[string]any {
+		var got map[string]any
+		if err := json.Unmarshal(body, &got); err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+	req := httptest.NewRequest(http.MethodGet, "/v1/rate-card?model=signed-model", nil)
+	req.Header.Set("Accept", "text/evil")
+	req.RemoteAddr = "192.0.2.10:1234"
+	signedResp := httptest.NewRecorder()
+	h.ServeHTTP(signedResp, req)
+	if signedResp.Code != http.StatusOK {
+		t.Fatalf("signed ?model= status=%d body=%s", signedResp.Code, signedResp.Body.String())
+	}
+	if v := decode(signedResp.Body.Bytes())["version"]; v != "v-signed" {
+		t.Fatalf("signed row version=%v want v-signed", v)
+	}
+	if signedResp.Header().Get("X-Malibu-Rate-Card-Merged") != "" || signedResp.Header().Get("Cache-Control") != "private, max-age=60" {
+		t.Fatalf("signed row headers=%v", signedResp.Header())
+	}
+	routed := assertStatus(t, h, http.MethodGet, "/v1/rate-card?model=routed-model", "", "", "192.0.2.10", http.StatusOK)
+	if v := decode(routed.Body.Bytes())["version"]; v != "v-merged" {
+		t.Fatalf("routed row version=%v want v-merged", v)
+	}
+	if routed.Header().Get("X-Malibu-Rate-Card-Merged") != "routed" || routed.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("routed row headers=%v", routed.Header())
+	}
+	expanded := assertStatus(t, h, http.MethodGet, "/v1/rate-card?expand_aliases=1", "", "", "192.0.2.10", http.StatusOK)
+	if expanded.Header().Get("Cache-Control") != "no-store" || expanded.Header().Get("X-Malibu-Rate-Card-Merged") != "routed" {
+		t.Fatalf("expand_aliases headers=%v", expanded.Header())
+	}
+	merged := assertStatus(t, h, http.MethodGet, "/v1/rate-card?include_routed=1", "", "", "192.0.2.10", http.StatusOK)
+	if merged.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("include_routed Cache-Control=%q want no-store", merged.Header().Get("Cache-Control"))
+	}
+}
+
+// TestPublicRateCardMergedViewExpiresAt60sAndFallsBackToFreshSignedPair: the
+// merged entry expires after 60 s while the signed pair is still held; if the
+// merged refetch then fails, price lookups keep working from the fresh signed
+// pair instead of failing (never narrower than before the merged view).
+func TestPublicRateCardMergedViewExpiresAt60sAndFallsBackToFreshSignedPair(t *testing.T) {
+	const row = `{"prompt_rate_per_mtok":10,"prompt_cache_hit_rate_per_mtok":1,"completion_rate_per_mtok":20,"provider_share_bps":9000,"global_multiplier_ppm":1000000}`
+	const signedBody = `{"version":"v-signed","policy_version":"autotune-policy-v1","rows":{"default":` + row + `,"signed-model":` + row + `}}`
+	var (
+		mu          sync.Mutex
+		mergedHits  int
+		mergedFails bool
+	)
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case r.URL.Path == "/v1/rate-card" && r.URL.RawQuery == "include_routed=1":
+			mergedHits++
+			if mergedFails {
+				return responseWithBody(http.StatusInternalServerError, nil, `{}`), nil
+			}
+			return responseWithBody(http.StatusOK, nil, signedBody), nil
+		case r.URL.Path == "/v1/rate-card":
+			return responseWithBody(http.StatusOK, nil, signedBody), nil
+		case r.URL.Path == "/v1/rate-card.sig":
+			return responseWithBody(http.StatusOK, nil, testRateCardSig), nil
+		}
+		return responseWithBody(http.StatusNotFound, nil, ""), nil
+	})}
+	now := time.Date(2026, 12, 17, 0, 0, 0, 0, time.UTC)
+	var clockMu sync.Mutex
+	h, _, _, _ := newTestHarnessConfig(t, fakeOAuth{}, func(cfg *config.Config) {
+		cfg.Coordinator.BuyerURL = "http://buyer.test"
+		cfg.Coordinator.OperatorURL = "http://operator.test"
+	}, WithHTTPClient(client), WithNow(func() time.Time { clockMu.Lock(); defer clockMu.Unlock(); return now }))
+	advance := func(d time.Duration) { clockMu.Lock(); now = now.Add(d); clockMu.Unlock() }
+
+	assertStatus(t, h, http.MethodGet, "/v1/rate-card", "", "", "192.0.2.10", http.StatusOK) // warm the signed pair
+	assertStatus(t, h, http.MethodGet, "/v1/rate-card?model=signed-model", "", "", "192.0.2.11", http.StatusOK)
+	advance(59 * time.Second)
+	assertStatus(t, h, http.MethodGet, "/v1/rate-card?model=signed-model", "", "", "192.0.2.12", http.StatusOK)
+	mu.Lock()
+	if mergedHits != 1 {
+		mu.Unlock()
+		t.Fatalf("merged fetches before 60s=%d want 1", mergedHits)
+	}
+	mergedFails = true
+	mu.Unlock()
+	advance(2 * time.Second) // merged entry expired; signed pair (300 s) still fresh
+	assertStatus(t, h, http.MethodGet, "/v1/rate-card?model=signed-model", "", "", "192.0.2.13", http.StatusOK)
+	mu.Lock()
+	defer mu.Unlock()
+	if mergedHits != 2 {
+		t.Fatalf("merged fetches after expiry=%d want 2", mergedHits)
 	}
 }
 

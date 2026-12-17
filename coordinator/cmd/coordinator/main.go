@@ -1381,6 +1381,7 @@ func runCoordinator() (exitCode int) {
 	}
 	startMediaHoldReaper(shutdownCtx, billingStore, moneySQLiteActivity, logger)
 	startProviderEarningsRollupRefresher(shutdownCtx, billingStore, moneySQLiteActivity, logger)
+	startPlannerStatsOptimizer(shutdownCtx, sqlitePlannerStatsRunner(reqLogStore.DB()), moneySQLiteActivity, logger, defaultPlannerStatsConfig())
 	if privacyAuthority != nil {
 		buyerOpts = append(buyerOpts, buyer.WithPrivacyAuthority(privacyAuthority))
 	}

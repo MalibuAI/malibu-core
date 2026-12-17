@@ -94,7 +94,18 @@ weights it links. We do not measure it.
   from (for an uncensored derivative, its parent). Set it only when every
   serving upstream agrees on it.
 
-`[serving]` is published in `verified-models.json` as `serving`.
+`[serving]` is published in `verified-models.json` as `serving`. No schema
+under `schemas/` or `specs/` describes that feed; this section is its contract
+for `serving`. The object is present only on models whose TOML has `[serving]`:
+
+| Field | Type | Values |
+| --- | --- | --- |
+| `quantization` | string, always | `bf16`, `fp16`, `fp8`, `fp4`, `mxfp4`, `int8`, `int4`, `gguf`, `unknown`, `mixed` |
+| `quantizations` | string array, only with `mixed` | two or more of the values above except `mixed`, sorted; may include `unknown` |
+| `base_checkpoint` | string, optional | Hugging Face `org/name` (optional `@revision`) or `vendor:release` |
+| `precision_source` | string, always | `declared`, `published_weights`, or `unknown` (the output-only default when the TOML omits it) |
+
+Consumers should treat any value they do not recognise as `unknown`.
 
 `claims_sha256` deliberately does not cover `[serving]`. The live probe can't
 check precision, so a `verified` status must not appear to vouch for it.

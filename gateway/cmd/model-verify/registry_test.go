@@ -240,7 +240,7 @@ func TestRegistryRejections(t *testing.T) {
 		}, "", "only for routed and tee"},
 		{"serving unknown key", func(s string) string {
 			return s + "\n[serving]\nquantization = \"unknown\"\nsupplier = \"x\"\n"
-		}, "", "unknown keys"},
+		}, "", "unknown keys serving.supplier"},
 		{"verification non-UTC datetime", func(s string) string {
 			return s + "\n[verification]\nverified_at = \"2026-12-01T08:00:00+08:00\"\nprobe_evidence = \"https://github.com/MalibuAI/malibu-core/actions/runs/1\"\nclaims_sha256 = \"00\"\n"
 		}, "", "UTC RFC 3339"},
@@ -678,5 +678,63 @@ func TestServingIsPublishedButNotPartOfClaims(t *testing.T) {
 		if !validBaseCheckpoint(ok) {
 			t.Fatalf("%q must be a valid base checkpoint", ok)
 		}
+	}
+}
+
+// TestRepositoryServingPublishedAsDocumented checks the committed feed, not a
+// fixture: every catalog model with [serving] appears in verified-models.json
+// with the same quantization, and precision_source is the TOML value or the
+// output-only default "unknown".
+func TestRepositoryServingPublishedAsDocumented(t *testing.T) {
+	root, err := findRoot(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg, errs := LoadRegistry(root)
+	if len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	raw, err := os.ReadFile(filepath.Join(root, "catalog", "dist", "verified-models.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var feed struct {
+		Models []struct {
+			ID      string         `json:"id"`
+			Serving map[string]any `json:"serving"`
+		} `json:"models"`
+	}
+	if err := json.Unmarshal(raw, &feed); err != nil {
+		t.Fatal(err)
+	}
+	published := map[string]map[string]any{}
+	for _, m := range feed.Models {
+		if m.Serving != nil {
+			published[m.ID] = m.Serving
+		}
+	}
+	checked := 0
+	for _, m := range reg.Models {
+		if m.Serving == nil {
+			continue
+		}
+		got, ok := published[m.ID]
+		if !ok {
+			continue // not in the verified feed (not verified yet)
+		}
+		checked++
+		if got["quantization"] != m.Serving.Quantization {
+			t.Errorf("%s: published quantization %v, TOML %q", m.ID, got["quantization"], m.Serving.Quantization)
+		}
+		want := m.Serving.PrecisionSource
+		if want == "" {
+			want = "unknown"
+		}
+		if got["precision_source"] != want {
+			t.Errorf("%s: published precision_source %v, want %q", m.ID, got["precision_source"], want)
+		}
+	}
+	if checked == 0 {
+		t.Fatal("no published [serving] entries checked")
 	}
 }

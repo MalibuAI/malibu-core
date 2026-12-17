@@ -3560,6 +3560,9 @@ func normalizeMalibuAliasRequestHeaders(h http.Header) (conflict string) {
 		legacyVals := h.Values(legacyKey)
 		switch {
 		case len(legacyVals) == 0:
+			// Copied byte-for-byte: every reader trims, so the alias
+			// behaves exactly like the legacy header, including a
+			// whitespace-only value.
 			h.Set(legacyKey, malibuVals[0])
 		case len(legacyVals) == 1 && strings.TrimSpace(legacyVals[0]) == strings.TrimSpace(malibuVals[0]):
 			// Same value under both spellings: keep the legacy copy.

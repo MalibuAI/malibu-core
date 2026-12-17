@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/augstar/macprovider-gateway/internal/auth"
 	"github.com/augstar/macprovider-gateway/internal/config"
 )
 
@@ -323,5 +324,43 @@ func TestMiddlewareWithoutAliasesUnaffected(t *testing.T) {
 	h.ServeHTTP(resp, req)
 	if resp.Code == http.StatusBadRequest && strings.Contains(resp.Body.String(), "conflicting_header_alias") {
 		t.Fatalf("legacy-only request rejected: %s", resp.Body.String())
+	}
+}
+
+// Wallet-session signatures cover the semantic headers under their legacy
+// names. A request that sends X-Malibu-Conversation / X-Malibu-Retry hashes
+// identically, after the fold, to the same request with the legacy spelling,
+// so an alias neither bypasses nor changes the signed headers.
+func TestMalibuAliasSemanticHeadersHashMatchesLegacy(t *testing.T) {
+	for _, route := range []string{"/v1/chat/completions", "/v1/responses", "/v1/messages"} {
+		legacy := http.Header{}
+		legacy.Set("Accept", "application/json")
+		legacy.Set("X-MacProvider-Conversation", "conv-1")
+		legacy.Set("X-MacProvider-Retry", "1")
+		want, err := auth.SemanticHeadersSHA256Base64URL(route, legacy)
+		if err != nil {
+			t.Fatalf("%s legacy hash: %v", route, err)
+		}
+		alias := http.Header{}
+		alias.Set("Accept", "application/json")
+		alias.Set("X-Malibu-Conversation", " conv-1 ")
+		alias.Set("X-Malibu-Retry", "1")
+		unfolded, err := auth.SemanticHeadersSHA256Base64URL(route, alias)
+		if err != nil {
+			t.Fatalf("%s unfolded hash: %v", route, err)
+		}
+		if unfolded == want {
+			t.Fatalf("%s: unfolded alias must not already match the legacy hash", route)
+		}
+		if conflict := normalizeMalibuAliasRequestHeaders(alias); conflict != "" {
+			t.Fatalf("%s conflict %q", route, conflict)
+		}
+		got, err := auth.SemanticHeadersSHA256Base64URL(route, alias)
+		if err != nil {
+			t.Fatalf("%s folded hash: %v", route, err)
+		}
+		if got != want {
+			t.Fatalf("%s: folded alias hash %s != legacy %s", route, got, want)
+		}
 	}
 }

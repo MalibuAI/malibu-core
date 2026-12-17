@@ -216,6 +216,7 @@ var (
 	ErrUnlimitedInvalidRedirect = errors.New("plans: unlimited checkout redirect is not allowed")
 	// ErrUnlimitedSubscriptionNotFound means the account has no Unlimited card subscription.
 	ErrUnlimitedSubscriptionNotFound = errors.New("plans: unlimited subscription not found")
+	ErrUnlimitedPaymentIntentUsed    = errors.New("plans: payment intent is already used on the other rail")
 	// ErrUnlimitedStripeSubscriptionActive means a live card subscription already exists.
 	ErrUnlimitedStripeSubscriptionActive = errors.New("plans: unlimited stripe subscription is already active")
 	// ErrUnlimitedInvoiceAmount means a paid invoice does not match the trial, monthly, or annual price.
@@ -1177,19 +1178,18 @@ func (s *Store) RevokeUnlimited(ctx context.Context, in RevokeUnlimitedInput, no
 		if in.IdempotencyKey != "" {
 			var n, restored, otherReason, minRestore, sameCharge int64
 			if err := conn.QueryRowContext(ctx, `
-SELECT COUNT(*), COALESCE(SUM(restore_credits), 0),
-       COALESCE(SUM(CASE WHEN reason <> ? THEN 1 ELSE 0 END), 0),
-       COALESCE(MIN(restore_credits), 0),
-       COALESCE(SUM(CASE WHEN charge_id = ? THEN 1 ELSE 0 END), 0)
-  FROM plan_fee_revocations
- WHERE account_id = ? AND idempotency_key = ?`,
+SELECT COUNT(*), COALESCE(SUM(r.restore_credits), 0),
+       COALESCE(SUM(CASE WHEN r.reason <> ? THEN 1 ELSE 0 END), 0),
+       COALESCE(MIN(CASE WHEN c.funding = 'balance' THEN r.restore_credits END), -1),
+       COALESCE(SUM(CASE WHEN r.charge_id = ? THEN 1 ELSE 0 END), 0)
+  FROM plan_fee_revocations r
+  JOIN plan_fee_charges c ON c.id = r.charge_id
+ WHERE r.account_id = ? AND r.idempotency_key = ?`,
 				in.Reason, in.ChargeID, in.AccountID, in.IdempotencyKey).Scan(&n, &restored, &otherReason, &minRestore, &sameCharge); err != nil {
 				return fmt.Errorf("unlimited plan: revoke idempotency lookup: %w", err)
 			}
 			if n > 0 {
-				// One call writes the same reason on every row and either
-				// restores every fee (each > 0) or none.
-				if otherReason != 0 || in.RestoreCredits != (minRestore > 0) {
+				if otherReason != 0 || (minRestore >= 0 && in.RestoreCredits != (minRestore > 0)) {
 					return ErrPlanIdempotencyConflict
 				}
 				// A replay names the same charge as the keyed call.

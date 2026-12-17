@@ -1282,15 +1282,11 @@ func snapshotUnlimitedPlanDB(t *testing.T, store *Store, account string, now tim
 		t.Fatalf("PrepaidBalanceFor: %v", err)
 	}
 	var feeRows, feeCredits int64
-	if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(price_credits), 0) FROM plan_fee_charges WHERE account_id = ? AND funding = 'balance'`, account).Scan(&feeRows, &feeCredits); err != nil {
+	if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(price_credits), 0) FROM plan_fee_charges WHERE account_id = ?`, account).Scan(&feeRows, &feeCredits); err != nil {
 		t.Fatalf("query plan_fee_charges: %v", err)
 	}
 	var revokedRows, restoredCredits, liveRows int64
-	if err := store.db.QueryRowContext(ctx, `
-SELECT COUNT(*), COALESCE(SUM(r.restore_credits), 0)
-  FROM plan_fee_revocations r
-  JOIN plan_fee_charges c ON c.id = r.charge_id
- WHERE r.account_id = ? AND c.funding = 'balance'`, account).Scan(&revokedRows, &restoredCredits); err != nil {
+	if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(restore_credits), 0) FROM plan_fee_revocations WHERE account_id = ?`, account).Scan(&revokedRows, &restoredCredits); err != nil {
 		t.Fatalf("query plan_fee_revocations: %v", err)
 	}
 	if err := store.db.QueryRowContext(ctx, `

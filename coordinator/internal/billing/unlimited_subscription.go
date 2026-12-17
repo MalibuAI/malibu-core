@@ -211,14 +211,28 @@ SELECT stripe_subscription_id FROM unlimited_subscriptions
 func stripeSubscriptionFeeRevokedTx(ctx context.Context, conn *sql.Conn, subscriptionID string) (bool, error) {
 	var n int
 	err := conn.QueryRowContext(ctx, `
-SELECT EXISTS(
-  SELECT 1 FROM unlimited_subscription_invoices i
-  JOIN plan_fee_revocations r ON r.charge_id = i.charge_id
-  WHERE i.stripe_subscription_id = ? AND i.charge_id > 0)`, subscriptionID).Scan(&n)
+SELECT EXISTS(SELECT 1 FROM plan_fee_revocations r JOIN plan_fee_charges c ON c.id = r.charge_id
+ WHERE c.funding = ? AND EXISTS (SELECT 1 FROM unlimited_subscription_invoices i
+ WHERE i.stripe_subscription_id = ? AND i.account_id = c.account_id
+ AND (c.idempotency_key = 'stripe:' || i.stripe_invoice_id
+ OR c.idempotency_key LIKE 'stripe:' || i.stripe_invoice_id || ':%'
+ OR c.idempotency_key LIKE 'stripe-seats:' || i.stripe_subscription_id || ':%')))`,
+		UnlimitedFundingStripe, subscriptionID).Scan(&n)
 	if err != nil {
 		return false, fmt.Errorf("unlimited plan: revoked subscription lookup: %w", err)
 	}
 	return n == 1, nil
+}
+
+func canceledIfStripeRevokedTx(ctx context.Context, conn *sql.Conn, subscriptionID, status string) (string, error) {
+	if !unlimitedStatusIsLive(status) {
+		return status, nil
+	}
+	revoked, err := stripeSubscriptionFeeRevokedTx(ctx, conn, subscriptionID)
+	if err != nil || !revoked {
+		return status, err
+	}
+	return "canceled", nil
 }
 
 func validUnlimitedStripeID(id string) bool {
@@ -433,6 +447,10 @@ SELECT account_id FROM unlimited_subscriptions WHERE stripe_subscription_id = ?`
 		if existingAccount != in.AccountID {
 			return ErrStripeCustomerMismatch
 		}
+		in.Status, err = canceledIfStripeRevokedTx(ctx, conn, in.StripeSubscriptionID, in.Status)
+		if err != nil {
+			return err
+		}
 		if err := refuseOtherLiveUnlimitedSubscriptionTx(ctx, conn, in.AccountID, in.StripeSubscriptionID, in.Status); err != nil {
 			return err
 		}
@@ -532,6 +550,15 @@ SELECT account_id FROM unlimited_subscription_invoices WHERE stripe_invoice_id =
 		if !errors.Is(err, sql.ErrNoRows) {
 			return fmt.Errorf("unlimited plan: invoice lookup: %w", err)
 		}
+		if in.PaymentIntentID != "" {
+			var used int
+			if err := conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM prepaid_stripe_payments WHERE payment_intent_id = ?)`, in.PaymentIntentID).Scan(&used); err != nil {
+				return fmt.Errorf("unlimited plan: payment intent lookup: %w", err)
+			}
+			if used == 1 {
+				return ErrUnlimitedPaymentIntentUsed
+			}
+		}
 		if kind == "trial" {
 			var existingSub string
 			err = conn.QueryRowContext(ctx, `
@@ -554,26 +581,21 @@ SELECT status, account_id FROM unlimited_subscriptions WHERE stripe_subscription
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return fmt.Errorf("unlimited plan: subscription status lookup: %w", err)
 		}
-		if existingStatus == "canceled" {
-			block := kind == "trial"
-			if !block {
-				block, err = stripeSubscriptionFeeRevokedTx(ctx, conn, in.SubscriptionID)
-				if err != nil {
-					return err
-				}
-			}
-			if block {
-				if _, err := conn.ExecContext(ctx, `
+		revoked, err := stripeSubscriptionFeeRevokedTx(ctx, conn, in.SubscriptionID)
+		if err != nil {
+			return err
+		}
+		if revoked || (existingStatus == "canceled" && kind == "trial") {
+			if _, err := conn.ExecContext(ctx, `
 INSERT INTO unlimited_subscription_invoices (
     stripe_invoice_id, stripe_subscription_id, account_id, charge_id, payment_intent_id, amount_cents, created_at_utc
 ) VALUES (?, ?, ?, 0, ?, ?, ?)`,
-					in.InvoiceID, in.SubscriptionID, in.AccountID, in.PaymentIntentID, in.AmountCents, now.Format(time.RFC3339Nano)); err != nil {
-					return fmt.Errorf("unlimited plan: record canceled invoice: %w", err)
-				}
-				st, err := unlimitedStatusTx(ctx, conn, cfg, in.AccountID, now)
-				out = st
-				return err
+				in.InvoiceID, in.SubscriptionID, in.AccountID, in.PaymentIntentID, in.AmountCents, now.Format(time.RFC3339Nano)); err != nil {
+				return fmt.Errorf("unlimited plan: record canceled invoice: %w", err)
 			}
+			st, err := unlimitedStatusTx(ctx, conn, cfg, in.AccountID, now)
+			out = st
+			return err
 		}
 		if err := recordBillingCompatFloorExec(ctx, conn, billingCompatContractUnlimitedSubscriptions); err != nil {
 			return fmt.Errorf("unlimited plan: record compat floor on stripe fee: %w", err)
@@ -611,6 +633,15 @@ SELECT EXISTS(SELECT 1 FROM plan_fee_charges WHERE account_id = ? AND tier = 'un
 		eventType := "subscribe"
 		if prior == 1 {
 			eventType = "renew"
+		}
+		if kind == "trial" {
+			claim, cerr := claimUnlimitedTrialTx(ctx, conn, in.AccountID, in.CustomerID, "", now)
+			if errors.Is(cerr, errUnlimitedTrialConflict) || claim == UnlimitedTrialConflict {
+				return &UnlimitedTrialUsedError{ExistingSubscriptionID: in.SubscriptionID}
+			}
+			if cerr != nil {
+				return cerr
+			}
 		}
 		model := unlimitedCoveredModel(cfg)
 		var firstCharge int64
@@ -821,6 +852,10 @@ SELECT account_id FROM unlimited_subscriptions WHERE stripe_subscription_id = ?`
 		}
 		if err != nil {
 			return fmt.Errorf("unlimited plan: subscription status lookup: %w", err)
+		}
+		status, err = canceledIfStripeRevokedTx(ctx, conn, subscriptionID, status)
+		if err != nil {
+			return err
 		}
 		if err := refuseOtherLiveUnlimitedSubscriptionTx(ctx, conn, accountID, subscriptionID, status); err != nil {
 			return err

@@ -340,6 +340,14 @@ VALUES (?, ?, ?, ?)`, in.AccountID, in.StripeCustomerID, stamp, stamp); err != n
 			return fmt.Errorf("prepaid stripe: lookup customer: %w", err)
 		}
 
+		var subPI int
+		if err := conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM unlimited_subscription_invoices WHERE payment_intent_id = ?)`, in.PaymentIntentID).Scan(&subPI); err != nil {
+			return fmt.Errorf("prepaid stripe: subscription payment lookup: %w", err)
+		}
+		if subPI == 1 {
+			return ErrUnlimitedPaymentIntentUsed
+		}
+
 		// 2. Event-level idempotency.
 		evRes, err := conn.ExecContext(ctx, `
 INSERT OR IGNORE INTO prepaid_stripe_events (event_id, event_type, payment_intent_id, account_id, processed_at_utc)
@@ -1146,14 +1154,15 @@ SELECT account_id
 // clawback_owed_credits, all in the caller's transaction. An account without
 // a live plan keeps the legacy behaviour (the debt waits for card deposits).
 func collectLostDisputeShortfallTx(ctx context.Context, conn *sql.Conn, accountID, disputeID string, shortfall int64, stamp string, now time.Time) error {
-	var live int
+	var liveBalance, liveStripe int
 	if err := conn.QueryRowContext(ctx, `
-SELECT EXISTS(SELECT 1 FROM plan_fee_charges
- WHERE account_id = ? AND tier = 'unlimited' AND funding = 'balance' AND period_end_ms > ? AND `+unrevokedFeeSQL+`)`,
-		accountID, now.UnixMilli()).Scan(&live); err != nil {
+SELECT
+  EXISTS(SELECT 1 FROM plan_fee_charges WHERE account_id = ? AND tier = 'unlimited' AND funding = 'balance' AND period_end_ms > ? AND `+unrevokedFeeSQL+`),
+  EXISTS(SELECT 1 FROM plan_fee_charges WHERE account_id = ? AND tier = 'unlimited' AND funding = ? AND period_end_ms > ? AND `+unrevokedFeeSQL+`)`,
+		accountID, now.UnixMilli(), accountID, UnlimitedFundingStripe, now.UnixMilli()).Scan(&liveBalance, &liveStripe); err != nil {
 		return fmt.Errorf("prepaid stripe: lost dispute plan lookup: %w", err)
 	}
-	if live == 0 {
+	if liveBalance == 0 && liveStripe == 0 {
 		return nil
 	}
 	var owed int64
@@ -1179,7 +1188,7 @@ SELECT COALESCE(SUM(shortfall_credits), 0) FROM prepaid_stripe_disputes
 	if err != nil {
 		return err
 	}
-	if need > bal.RawUSDCAvailable() {
+	if liveBalance == 1 && need > bal.RawUSDCAvailable() {
 		n, _, err := revokeUnlimitedTx(ctx, conn, accountID, 0, UnlimitedFundingBalance, UnlimitedRevokeReasonStripeDispute,
 			UnlimitedRevokeActorStripeWebhook, unlimitedRestoreUnused, "", now)
 		if err != nil {

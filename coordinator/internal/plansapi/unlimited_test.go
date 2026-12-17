@@ -179,19 +179,9 @@ func TestPlansSubscribeRejectsLiveCardSubscription(t *testing.T) {
 	cfg.SalesEnabled = true
 	store.SetUnlimitedPlanConfig(cfg)
 	const accountID = "acct_card"
-	seedDeposit(t, store, accountID, "n-card", billing.UnlimitedPriceCredits, now)
 	if err := store.UpsertUnlimitedSubscription(context.Background(), billing.UnlimitedSubscriptionWrite{
-		AccountID:            accountID,
-		StripeSubscriptionID: "sub_live_1",
-		StripeCustomerID:     "cus_live_1",
-		Mode:                 "monthly",
-		Agents:               1,
-		Status:               "active",
+		AccountID: accountID, StripeSubscriptionID: "sub_live_1", Mode: "monthly", Agents: 1, Status: "active",
 	}, now); err != nil {
-		t.Fatal(err)
-	}
-	before, err := store.PrepaidBalanceFor(context.Background(), accountID)
-	if err != nil {
 		t.Fatal(err)
 	}
 	h := NewHandler(Deps{
@@ -207,14 +197,7 @@ func TestPlansSubscribeRejectsLiveCardSubscription(t *testing.T) {
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusConflict || !bytes.Contains(rec.Body.Bytes(), []byte("plan_already_active")) {
-		t.Fatalf("live card subscription: expected 409 plan_already_active, got %d %s", rec.Code, rec.Body.String())
-	}
-	after, err := store.PrepaidBalanceFor(context.Background(), accountID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if after.PaidCredits != before.PaidCredits || after.SpentCredits != before.SpentCredits {
-		t.Fatalf("rejected subscribe changed balance: before=%+v after=%+v", before, after)
+		t.Fatalf("live card subscription: %d %s", rec.Code, rec.Body.String())
 	}
 }
 

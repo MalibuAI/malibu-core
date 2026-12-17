@@ -612,14 +612,21 @@ func TestCORSExposesOnlyOriginalMalibuMirrors(t *testing.T) {
 // filtering helpers (copyCleanHeadersFiltered, copySanitizedErrorHeaders,
 // copyPublicUpstreamHeaders). This guard fails if code starts iterating an
 // upstream response's headers, or copies one of its values onto a response,
-// anywhere else in the package.
+// anywhere else in the package. It is a line-level check: a copy split
+// across lines or through an alias of the request variable can slip past it,
+// which TestGatewayOnlyMirroredHeadersNeverCopiedFromUpstream and the mirror
+// table review cover.
 func TestUpstreamResponseHeadersOnlyCopiedThroughFilters(t *testing.T) {
 	files, err := filepath.Glob("*.go")
 	if err != nil {
 		t.Fatal(err)
 	}
-	iterate := regexp.MustCompile(`range\s+(resp|res|upResp|upstreamResp|upstreamResponse|response)\.Header\s*\{`)
-	direct := regexp.MustCompile(`Header\(\)\.(Set|Add)\([^)]*,\s*(resp|res|upResp|upstreamResp|upstreamResponse|response)\.Header\.(Get|Values)\(`)
+	// Any "range X.Header {" or "Header().Set/Add(..., X.Header.Get/Values("
+	// where X is not the inbound request (r, req) is flagged; the filtering
+	// helpers range over a plain http.Header parameter (src, h), not .Header.
+	iterate := regexp.MustCompile(`range\s+([A-Za-z_][A-Za-z0-9_.]*)\.Header\s*\{`)
+	direct := regexp.MustCompile(`Header\(\)\.(Set|Add)\([^)]*,\s*([A-Za-z_][A-Za-z0-9_.]*)\.Header\.(Get|Values)\(`)
+	isRequest := func(ident string) bool { return ident == "r" || ident == "req" }
 	for _, f := range files {
 		if strings.HasSuffix(f, "_test.go") {
 			continue
@@ -629,7 +636,14 @@ func TestUpstreamResponseHeadersOnlyCopiedThroughFilters(t *testing.T) {
 			t.Fatal(err)
 		}
 		for i, line := range strings.Split(string(b), "\n") {
-			if iterate.MatchString(line) || direct.MatchString(line) {
+			flagged := false
+			if m := iterate.FindStringSubmatch(line); m != nil && !isRequest(m[1]) {
+				flagged = true
+			}
+			if m := direct.FindStringSubmatch(line); m != nil && !isRequest(m[2]) {
+				flagged = true
+			}
+			if flagged {
 				t.Errorf("%s:%d copies upstream response headers outside the filtering helpers: %s", f, i+1, strings.TrimSpace(line))
 			}
 		}

@@ -27,6 +27,16 @@ import (
 	_ "modernc.org/sqlite"
 )
 
+// terminalReservationDeleteBatch is the rowid window one retention-delete
+// write transaction on quota_reservations examines. A variable so tests can
+// force several windows.
+var terminalReservationDeleteBatch int64 = 1000
+
+// terminalRetentionClockSlack is how far past the current time a row's
+// created_at may lie and still end the retention walk (see
+// terminalQuotaRetentionWindowSQL).
+const terminalRetentionClockSlack = time.Hour
+
 type Store struct {
 	db            *sql.DB
 	demandPruneMu sync.Mutex
@@ -37,8 +47,10 @@ type Store struct {
 
 const (
 	demandPruneBatchLimit = 1000
-	demandUnknownModelID  = "unknown_model_id"
-	demandInvalidModelID  = "invalid_model_id"
+	// pruneBatchPause separates the write batches of a retention prune.
+	pruneBatchPause      = 10 * time.Millisecond
+	demandUnknownModelID = "unknown_model_id"
+	demandInvalidModelID = "invalid_model_id"
 )
 
 var (
@@ -163,6 +175,11 @@ func (s *Store) Ping(ctx context.Context) error {
 //   - email_notification_prefs / email_notification_log (tables,
 //     migrate.go emailNotificationsDDL; malibu-core#208). An older gateway
 //     ignores them and sends no mail.
+//   - idx_quota_active_account_expires / idx_quota_active_expires
+//     (partial indexes over active rows, migrate.go
+//     quotaReservationsSweepIndexDDL). An older gateway ignores them. The
+//     first open of an existing database builds them, which reads
+//     quota_reservations once while holding the write lock.
 //
 // At Open time the store reads the current applied version; if it
 // exceeds this constant the binary is older than the DB and refuses
@@ -364,6 +381,11 @@ func (s *Store) Migrate(ctx context.Context) error {
 		return err
 	}
 	if _, err := s.db.ExecContext(ctx, "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(19, ?)", now); err != nil {
+		return err
+	}
+	// Last, so the indexes also land on a table the stale_held rebuild
+	// above recreated in this run.
+	if _, err := s.db.ExecContext(ctx, quotaReservationsSweepIndexDDL); err != nil {
 		return err
 	}
 	return nil
@@ -2174,7 +2196,7 @@ func (s *Store) ReserveQuota(ctx context.Context, req storage.ReservationRequest
 	if req.CreatedAt.IsZero() {
 		req.CreatedAt = time.Now().UTC()
 	}
-	if _, err := reapExpiredReservationsTx(ctx, tx, req.CreatedAt); err != nil {
+	if _, err := reapExpiredAccountReservationsTx(ctx, tx, req.CreatedAt, req.AccountID); err != nil {
 		return storage.QuotaDecision{}, err
 	}
 	var existingStatus string
@@ -3333,7 +3355,7 @@ func (s *Store) AdmitWalletSessionInference(ctx context.Context, req storage.Wal
 	if req.Replay.CanonicalRoute == "" {
 		req.Replay.CanonicalRoute = req.CanonicalRoute
 	}
-	if _, err := reapExpiredReservationsTx(ctx, tx, now); err != nil {
+	if _, err := reapExpiredAccountReservationsTx(ctx, tx, now, req.AccountID); err != nil {
 		return storage.WalletSessionAdmissionDecision{}, err
 	}
 	session, accountStatus, err := activeWalletSessionTx(ctx, tx, req.AccountID, req.SessionID, now)
@@ -4242,32 +4264,67 @@ func nullableInt64(v *int64) any {
 	return *v
 }
 
+// PruneDemandEvents deletes demand_events rows created before `before`,
+// in batches of demandPruneBatchLimit rows, until none remain or ctx ends.
+// Each batch is its own statement, so other writers run between batches.
+// Batches take the oldest rows first through idx_demand_created_model, so
+// the last, short batch is an index range rather than a table scan.
+// When ctx ends after at least one batch, the rows deleted so far are
+// returned without an error and the WAL checkpoint is skipped; the next
+// call resumes where this one stopped.
 func (s *Store) PruneDemandEvents(ctx context.Context, before time.Time) (int64, error) {
 	if before.IsZero() {
 		return 0, fmt.Errorf("demand prune cutoff is required")
 	}
 	s.demandPruneMu.Lock()
 	defer s.demandPruneMu.Unlock()
-	res, err := s.db.ExecContext(ctx, `
-		DELETE FROM demand_events
-		WHERE event_id IN (
-			SELECT event_id
-			FROM demand_events
-			WHERE created_at < ?
-			ORDER BY event_id
-			LIMIT ?
-		)`, encodeTime(before.UTC()), demandPruneBatchLimit)
-	if err != nil {
-		return 0, err
+	cutoff := encodeTime(before.UTC())
+	var total int64
+	for {
+		if ctx.Err() != nil && total > 0 {
+			break
+		}
+		res, err := s.db.ExecContext(ctx, pruneDemandEventsBatchSQL, cutoff, demandPruneBatchLimit)
+		if err != nil {
+			if total > 0 && ctx.Err() != nil {
+				break
+			}
+			return total, err
+		}
+		deleted, err := res.RowsAffected()
+		if err != nil {
+			return total, err
+		}
+		total += deleted
+		if deleted < demandPruneBatchLimit {
+			break
+		}
+		if pauseBetweenPruneBatches(ctx) != nil {
+			break
+		}
 	}
-	deleted, err := res.RowsAffected()
-	if err != nil {
-		return 0, err
+	// A pass that used up its budget skips the checkpoint; SQLite's
+	// automatic checkpoint and the next pass cover it.
+	if ctx.Err() != nil {
+		return total, nil
 	}
 	if err := s.checkpointDemandPruneWALPassive(ctx); err != nil {
-		return deleted, fmt.Errorf("checkpoint demand_events prune: %w", err)
+		return total, fmt.Errorf("checkpoint demand_events prune: %w", err)
 	}
-	return deleted, nil
+	return total, nil
+}
+
+// pauseBetweenPruneBatches waits pruneBatchPause, or returns ctx's error
+// if ctx ends first.
+func pauseBetweenPruneBatches(ctx context.Context) error {
+	timer := time.NewTimer(pruneBatchPause)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
 
 func (s *Store) checkpointDemandPruneWALPassive(ctx context.Context) error {
@@ -4858,6 +4915,18 @@ func (s *Store) DailyUsage(ctx context.Context, accountID, windowDate string) (i
 }
 
 func (s *Store) ReapExpiredReservations(ctx context.Context, now time.Time) (int64, error) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	// The sweep runs every minute; skip the write transaction when nothing
+	// can have expired.
+	var due bool
+	if err := s.db.QueryRowContext(ctx, expiredActiveQuotaHoldExistsSQL, encodeTime(now)).Scan(&due); err != nil {
+		return 0, err
+	}
+	if !due {
+		return 0, nil
+	}
 	tx, err := s.beginImmediate(ctx)
 	if err != nil {
 		return 0, err
@@ -4947,25 +5016,55 @@ func (s *Store) DeleteTerminalQuotaReservations(ctx context.Context, before time
 	if before.IsZero() {
 		return 0, fmt.Errorf("before time must be non-zero")
 	}
+	beforeText := encodeTime(before)
+	var total, cursor int64
+	for {
+		n, next, done, err := s.deleteTerminalQuotaReservationsWindow(ctx, cursor, beforeText, terminalReservationDeleteBatch)
+		total += n
+		if err != nil || done {
+			return total, err
+		}
+		cursor = next
+		// Each window commits on its own; the pause lets admissions waiting
+		// on the write connection, or on the file lock in a peer process,
+		// run between windows.
+		if err := pauseBetweenPruneBatches(ctx); err != nil {
+			return total, err
+		}
+	}
+}
+
+// deleteTerminalQuotaReservationsWindow deletes the qualifying rows among
+// the next `limit` rows after rowid cursor, in one short write transaction.
+// It returns the rows deleted, the window's last rowid, and whether the
+// walk is done (the table ended, or the window reached rows created at or
+// after the cutoff).
+func (s *Store) deleteTerminalQuotaReservationsWindow(ctx context.Context, cursor int64, beforeText string, limit int64) (deleted, last int64, done bool, err error) {
 	tx, err := s.beginImmediate(ctx)
 	if err != nil {
-		return 0, err
+		return 0, cursor, true, err
 	}
 	defer tx.Rollback()
-	res, err := tx.ExecContext(ctx, `
-		DELETE FROM quota_reservations
-		WHERE status IN ('expired', 'settled', 'refunded')
-		  AND settled_at IS NOT NULL
-		  AND settled_at < ?`,
-		encodeTime(before))
-	if err != nil {
-		return 0, err
+	var count int64
+	var newestCreated string
+	horizon := encodeTime(time.Now().UTC().Add(terminalRetentionClockSlack))
+	if err := tx.QueryRowContext(ctx, terminalQuotaRetentionWindowSQL, horizon, cursor, limit).Scan(&count, &last, &newestCreated); err != nil {
+		return 0, cursor, true, err
 	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return 0, err
+	if count == 0 {
+		return 0, cursor, true, nil
 	}
-	return n, tx.Commit()
+	res, err := tx.ExecContext(ctx, deleteTerminalQuotaReservationsWindowSQL, cursor, last, beforeText)
+	if err != nil {
+		return 0, cursor, true, err
+	}
+	if deleted, err = res.RowsAffected(); err != nil {
+		return 0, cursor, true, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, cursor, true, err
+	}
+	return deleted, last, count < limit || newestCreated >= beforeText, nil
 }
 
 func (s *Store) InsertFeedbackEvent(ctx context.Context, event storage.FeedbackEvent) error {
@@ -5238,26 +5337,40 @@ type execer interface {
 }
 
 func reapExpiredReservationsTx(ctx context.Context, q execer, now time.Time) (int64, error) {
+	return reapExpiredReservationsScopedTx(ctx, q, now, "")
+}
+
+// reapExpiredAccountReservationsTx is reapExpiredReservationsTx limited to
+// one account. Admission paths call it for the account being admitted: the
+// daily quota and wallet-session caps they evaluate read only that
+// account's holds, so expiring other accounts' holds there changes no
+// decision and only lengthens the write transaction. Other accounts' holds
+// are expired by the background sweep (ReapExpiredReservations).
+func reapExpiredAccountReservationsTx(ctx context.Context, q execer, now time.Time, accountID string) (int64, error) {
+	if accountID == "" {
+		return 0, fmt.Errorf("account id is required for a scoped reservation sweep")
+	}
+	return reapExpiredReservationsScopedTx(ctx, q, now, accountID)
+}
+
+// reapExpiredReservationsScopedTx expires active, unheld quota holds past
+// expires_at. accountID "" sweeps every account; otherwise only that
+// account's rows are touched.
+func reapExpiredReservationsScopedTx(ctx context.Context, q execer, now time.Time, accountID string) (int64, error) {
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	if _, err := refundExpiredWalletSessionClaimsTx(ctx, q, now.UTC()); err != nil {
+	if _, err := refundExpiredWalletSessionClaimsTx(ctx, q, now.UTC(), accountID); err != nil {
 		return 0, err
 	}
-	res, err := q.ExecContext(ctx, `
-		UPDATE quota_reservations
-		SET status = 'expired', settled_tokens = 0, settled_at = ?
-		WHERE status = 'active' AND settlement_hold = 0 AND expires_at <= ?
-			AND NOT EXISTS (
-				SELECT 1
-				FROM wallet_session_reservations sr
-				JOIN wallet_session_replays r ON r.session_id = sr.session_id AND r.request_id = sr.request_id
-				WHERE sr.account_id = quota_reservations.account_id
-					AND sr.request_id = quota_reservations.request_id
-					AND sr.status = 'active'
-					AND r.state IN ('dispatch_armed', 'dispatched')
-			)`,
-		encodeTime(now), encodeTime(now))
+	nowText := encodeTime(now)
+	var res sql.Result
+	var err error
+	if accountID == "" {
+		res, err = q.ExecContext(ctx, reapExpiredQuotaHoldsGlobalSQL, nowText, nowText)
+	} else {
+		res, err = q.ExecContext(ctx, reapExpiredQuotaHoldsAccountSQL, nowText, nowText, accountID)
+	}
 	if err != nil {
 		return 0, err
 	}
@@ -5744,24 +5857,18 @@ func refundStaleWalletSessionClaimsTx(ctx context.Context, q execer, before, ref
 	return refunded, nil
 }
 
-func refundExpiredWalletSessionClaimsTx(ctx context.Context, q execer, now time.Time) (int64, error) {
+// refundExpiredWalletSessionClaimsTx refunds wallet-session claims whose
+// quota hold expired before dispatch. accountID "" covers every account;
+// otherwise only that account's claims are refunded.
+func refundExpiredWalletSessionClaimsTx(ctx context.Context, q execer, now time.Time, accountID string) (int64, error) {
 	whenText := encodeTime(now.UTC())
-	res, err := q.ExecContext(ctx, `
-		UPDATE wallet_session_reservations
-		SET status = 'refunded', settled_tokens = 0, settled_at = ?
-		WHERE status = 'active'
-			AND EXISTS (
-				SELECT 1
-				FROM wallet_session_replays r
-				JOIN quota_reservations qr ON qr.account_id = wallet_session_reservations.account_id
-					AND qr.request_id = wallet_session_reservations.request_id
-				WHERE r.session_id = wallet_session_reservations.session_id
-					AND r.request_id = wallet_session_reservations.request_id
-					AND r.state = 'claimed'
-					AND qr.status = 'active'
-					AND qr.expires_at <= ?
-			)`,
-		whenText, whenText)
+	var res sql.Result
+	var err error
+	if accountID == "" {
+		res, err = q.ExecContext(ctx, refundExpiredWalletClaimsGlobalSQL, whenText, whenText)
+	} else {
+		res, err = q.ExecContext(ctx, refundExpiredWalletClaimsAccountSQL, whenText, accountID, whenText)
+	}
 	if err != nil {
 		return 0, err
 	}
@@ -5772,37 +5879,20 @@ func refundExpiredWalletSessionClaimsTx(ctx context.Context, q execer, now time.
 	if refunded == 0 {
 		return 0, nil
 	}
-	if _, err := q.ExecContext(ctx, `
-		UPDATE quota_reservations
-		SET status = 'refunded', settled_tokens = 0, settled_at = ?, settlement_hold = 0
-		WHERE status = 'active'
-			AND expires_at <= ?
-			AND EXISTS (
-				SELECT 1
-				FROM wallet_session_reservations sr
-				JOIN wallet_session_replays r ON r.session_id = sr.session_id AND r.request_id = sr.request_id
-				WHERE sr.account_id = quota_reservations.account_id
-					AND sr.request_id = quota_reservations.request_id
-					AND sr.status = 'refunded'
-					AND sr.settled_at = ?
-					AND r.state = 'claimed'
-			)`,
-		whenText, whenText, whenText); err != nil {
+	if accountID == "" {
+		_, err = q.ExecContext(ctx, refundExpiredWalletClaimQuotaGlobalSQL, whenText, whenText, whenText)
+	} else {
+		_, err = q.ExecContext(ctx, refundExpiredWalletClaimQuotaAccountSQL, whenText, whenText, accountID, whenText)
+	}
+	if err != nil {
 		return 0, err
 	}
-	if _, err := q.ExecContext(ctx, `
-		UPDATE wallet_session_replays
-		SET state = 'refunded', terminal_state = 'refunded', updated_at = ?
-		WHERE state = 'claimed'
-			AND EXISTS (
-				SELECT 1
-				FROM wallet_session_reservations sr
-				WHERE sr.session_id = wallet_session_replays.session_id
-					AND sr.request_id = wallet_session_replays.request_id
-					AND sr.status = 'refunded'
-					AND sr.settled_at = ?
-			)`,
-		whenText, whenText); err != nil {
+	if accountID == "" {
+		_, err = q.ExecContext(ctx, refundExpiredWalletClaimReplaysGlobalSQL, whenText, whenText)
+	} else {
+		_, err = q.ExecContext(ctx, refundExpiredWalletClaimReplaysAccountSQL, whenText, whenText, accountID)
+	}
+	if err != nil {
 		return 0, err
 	}
 	return refunded, nil

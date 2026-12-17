@@ -779,37 +779,55 @@ func runOAuthStatePruner(ctx context.Context, store oauthStatePruner, interval t
 	}
 }
 
-func runReservationReaper(ctx context.Context, store reservationReaper, interval time.Duration) {
-	if interval <= 0 {
-		interval = time.Hour
+// reservationExpirySweepInterval is the cadence of the background sweep
+// that expires active quota holds past expires_at for every account.
+// Admission paths expire only the admitted account's holds (see
+// ReserveQuota), so this sweep is what retires holds of accounts that send
+// no further requests. With idx_quota_active_expires it reads only active
+// rows.
+const reservationExpirySweepInterval = time.Minute
+
+// runReservationReaper expires stale quota holds every
+// reservationExpirySweepInterval and prunes terminal rows past
+// terminalReservationRetention every retentionInterval.
+func runReservationReaper(ctx context.Context, store reservationReaper, retentionInterval time.Duration) {
+	if retentionInterval <= 0 {
+		retentionInterval = time.Hour
 	}
 	reap := func() {
-		now := time.Now().UTC()
-		n, err := store.ReapExpiredReservations(ctx, now)
+		n, err := store.ReapExpiredReservations(ctx, time.Now().UTC())
 		if err != nil {
 			slog.Warn("quota reservation reaper failed", "error", err)
 		} else if n > 0 {
 			slog.Info("expired quota reservations reaped", "count", n)
 		}
-		// M2-4 / PERF-1 Part B: after marking expired, prune terminal-state
-		// rows past the retention window. concurrency_reservations has an
-		// append-only trigger; only quota_reservations is touched here.
+	}
+	prune := func() {
+		// M2-4 / PERF-1 Part B: prune terminal-state rows past the
+		// retention window, in bounded batches. concurrency_reservations
+		// has an append-only trigger; only quota_reservations is touched.
+		now := time.Now().UTC()
 		deleted, err := store.DeleteTerminalQuotaReservations(ctx, now.Add(-terminalReservationRetention))
-		if err != nil {
-			slog.Warn("quota reservation terminal-prune failed", "error", err)
+		if err != nil && ctx.Err() == nil {
+			slog.Warn("quota reservation terminal-prune failed", "error", err, "deleted", deleted)
 		} else if deleted > 0 {
 			slog.Info("terminal quota reservations pruned", "count", deleted, "retention_hours", int(terminalReservationRetention.Hours()))
 		}
 	}
 	reap()
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
+	prune()
+	expiryTicker := time.NewTicker(reservationExpirySweepInterval)
+	defer expiryTicker.Stop()
+	retentionTicker := time.NewTicker(retentionInterval)
+	defer retentionTicker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case <-expiryTicker.C:
 			reap()
+		case <-retentionTicker.C:
+			prune()
 		}
 	}
 }

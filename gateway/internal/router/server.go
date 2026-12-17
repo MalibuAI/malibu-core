@@ -403,7 +403,7 @@ func New(cfg config.Config, store Store, oauth auth.OAuthProvider, opts ...Optio
 		s.routerBackend.policyFn = s.policy
 	}
 	s.createdAt = s.now().Unix()
-	s.pruneDemandTelemetryRetention(context.Background())
+	s.pruneDemandTelemetryRetention(context.Background(), demandTelemetryStartupPruneBudget)
 	s.startDemandTelemetryRetentionPruner()
 	s.loadRuntimeKillSwitch(context.Background())
 	return s

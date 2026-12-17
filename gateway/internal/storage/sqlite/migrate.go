@@ -91,6 +91,20 @@ CREATE INDEX IF NOT EXISTS idx_quota_expires_at ON quota_reservations(expires_at
 CREATE INDEX IF NOT EXISTS idx_quota_request ON quota_reservations(request_id);
 `
 
+// quotaReservationsSweepIndexDDL holds the partial indexes of the hold
+// expiry sweeps. It runs after
+// quotaReservationsAuxiliaryDDL wherever that runs (fresh install and the
+// stale_held rebuild). Unversioned and additive: an older gateway ignores
+// these indexes.
+const quotaReservationsSweepIndexDDL = `
+-- Expiry of active holds: the per-account sweep inside ReserveQuota and
+-- AdmitWalletSessionInference probes (account_id, expires_at) and the
+-- background sweep ranges over expires_at. Both cover only active rows,
+-- so they stay small while terminal rows accumulate.
+CREATE INDEX IF NOT EXISTS idx_quota_active_account_expires ON quota_reservations(account_id, expires_at) WHERE status = 'active';
+CREATE INDEX IF NOT EXISTS idx_quota_active_expires ON quota_reservations(expires_at) WHERE status = 'active';
+`
+
 const walletSessionDDL = `
 CREATE TABLE IF NOT EXISTS wallet_session_challenges (
 	nonce_hash BLOB PRIMARY KEY,

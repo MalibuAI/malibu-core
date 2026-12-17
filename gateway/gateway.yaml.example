@@ -92,6 +92,9 @@ quotas:
   wallet_signup_accounts_per_ip_per_day: 10
   wallet_signup_accounts_per_subnet_per_day: 40
   wallet_signup_global_per_day: 1000
+  # Cadence of terminal quota-reservation retention and the stale
+  # settlement-hold age-out. Stale active holds expire on a separate
+  # one-minute sweep.
   reaper_interval_hours: 1
   reservation_max_age_hours: 24
   # SPEC-022 settlement holds in operator review for

@@ -340,6 +340,10 @@ func TestSubscriptionPIMissesPAYGAndMixedReplayConflicts(t *testing.T) {
 	ok(t, e2(s.ApplyStripeDisputeCreated(ctx, "e2", "d1", "psub", 1, now)), ErrStripePaymentNotFound)
 	ok(t, uDep(s, "e3", "psub", a, "cus_"+a, 1_000_000, now), ErrUnlimitedPaymentIntentUsed)
 	ok(t, uDep(s, "e4", "pdep", "adep", "cus_adep", 1_000_000, now))
+	ok(t, uDep(s, "e4", "pdep", "adep", "cus_adep", 1_000_000, uMn(now, 1))) // replay no-op
+	if uQ(t, s, `SELECT COUNT(*) FROM prepaid_stripe_events WHERE payment_intent_id='psub'`) != 0 || uBal(t, s, "adep").PaidCredits != 1_000_000 {
+		t.Fatal("replay")
+	}
 	ok(t, e2(s.MintUnlimitedSubscriptionInvoice(ctx, uInv("idep", "sdep", "adep", "pdep", now), now)), ErrUnlimitedPaymentIntentUsed)
 	ok(t, e2(s.db.ExecContext(ctx, `INSERT INTO plan_fee_charges (account_id,tier,event_type,model,price_credits,agents,period_start_ms,period_end_ms,idempotency_key,created_at_utc) VALUES (?,'unlimited','subscribe','m',25000000,1,?,?,'b',?)`, a, now.UnixMilli(), uMn(now, 60).UnixMilli(), now.Format(tsFmt))))
 	ok(t, uOpRev(s, a, "k", 0, true, uMn(now, 1)))

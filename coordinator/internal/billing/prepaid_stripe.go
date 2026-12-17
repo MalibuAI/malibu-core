@@ -346,14 +346,6 @@ VALUES (?, ?, ?, ?)`, in.AccountID, in.StripeCustomerID, stamp, stamp); err != n
 			return fmt.Errorf("prepaid stripe: lookup customer: %w", err)
 		}
 
-		var subPI int
-		if err := conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM unlimited_subscription_invoices WHERE payment_intent_id = ?)`, in.PaymentIntentID).Scan(&subPI); err != nil {
-			return fmt.Errorf("prepaid stripe: subscription payment lookup: %w", err)
-		}
-		if subPI == 1 {
-			return ErrUnlimitedPaymentIntentUsed
-		}
-
 		// 2. Event-level idempotency.
 		evRes, err := conn.ExecContext(ctx, `
 INSERT OR IGNORE INTO prepaid_stripe_events (event_id, event_type, payment_intent_id, account_id, processed_at_utc)
@@ -364,6 +356,14 @@ VALUES (?, ?, ?, ?, ?)`, in.EventID, in.EventType, in.PaymentIntentID, in.Accoun
 		if n, _ := evRes.RowsAffected(); n == 0 {
 			res.AlreadyProcessed = true
 			return nil
+		}
+		// A subscription invoice PI is never a deposit (tx rolls back the event row).
+		var subPI int
+		if err := conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM unlimited_subscription_invoices WHERE payment_intent_id = ?)`, in.PaymentIntentID).Scan(&subPI); err != nil {
+			return fmt.Errorf("prepaid stripe: subscription payment lookup: %w", err)
+		}
+		if subPI == 1 {
+			return ErrUnlimitedPaymentIntentUsed
 		}
 
 		// 3. PaymentIntent-level idempotency (checkout.session.completed + payment_intent.succeeded

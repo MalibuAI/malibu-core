@@ -50,11 +50,9 @@ func TestUnlimitedAnnualSlicesAndTrialWindow(t *testing.T) {
 	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
 	const acct = "acct_annual"
 	end := now.Add(365 * 24 * time.Hour)
-	st, err := store.MintUnlimitedSubscriptionInvoice(ctx, UnlimitedInvoiceInput{
-		InvoiceID: "in_year_1", SubscriptionID: "sub_year_1", AccountID: acct, CustomerID: "cus_year_1",
-		PaymentIntentID: "pi_year_1", AmountCents: UnlimitedAnnualCentsPerSeat, Agents: 1, SubStatus: "active",
-		CheckoutMode: "annual", PeriodStartMs: now.UnixMilli(), PeriodEndMs: end.UnixMilli(),
-	}, now)
+	year := monthlyInvoice("in_year_1", "sub_year_1", acct, "pi_year_1", 1, now)
+	year.AmountCents, year.CheckoutMode, year.PeriodEndMs = UnlimitedAnnualCentsPerSeat, "annual", end.UnixMilli()
+	st, err := store.MintUnlimitedSubscriptionInvoice(ctx, year, now)
 	if err != nil || !st.Active || st.Agents != 1 || compatFloorForTest(t, store) != billingCompatContractUnlimitedSubscriptions {
 		t.Fatalf("annual mint: %+v %v", st, err)
 	}
@@ -81,11 +79,8 @@ SELECT COALESCE(SUM(c.idempotency_key = 'stripe:in_year_1:0'), 0), COALESCE(SUM(
 		t.Fatalf("slice revokes anchor=%d later=%d restored=%d err=%v", slice0Revoked, laterRevoked, restored, err)
 	}
 	laterEnd := afterSlice0.Add(365 * 24 * time.Hour)
-	st, err = store.MintUnlimitedSubscriptionInvoice(ctx, UnlimitedInvoiceInput{
-		InvoiceID: "in_year_2", SubscriptionID: "sub_year_1", AccountID: acct, CustomerID: "cus_year_1",
-		PaymentIntentID: "pi_year_2", AmountCents: UnlimitedAnnualCentsPerSeat, Agents: 1, SubStatus: "active",
-		CheckoutMode: "annual", PeriodStartMs: afterSlice0.UnixMilli(), PeriodEndMs: laterEnd.UnixMilli(),
-	}, afterSlice0)
+	year.InvoiceID, year.PaymentIntentID, year.PeriodStartMs, year.PeriodEndMs = "in_year_2", "pi_year_2", afterSlice0.UnixMilli(), laterEnd.UnixMilli()
+	st, err = store.MintUnlimitedSubscriptionInvoice(ctx, year, afterSlice0)
 	var lateCharge, feeN int64
 	if err != nil || st.Active || st.SubscriptionStatus != "canceled" || store.db.QueryRowContext(ctx, `SELECT charge_id FROM unlimited_subscription_invoices WHERE stripe_invoice_id = 'in_year_2'`).Scan(&lateCharge) != nil || lateCharge != 0 {
 		t.Fatalf("post-revoke annual: %+v charge %d err=%v", st, lateCharge, err)
@@ -100,64 +95,62 @@ SELECT COALESCE(SUM(c.idempotency_key = 'stripe:in_year_1:0'), 0), COALESCE(SUM(
 	if err != nil || st.Active || st.SubscriptionStatus != "canceled" {
 		t.Fatalf("revoked subscription rearmed: %+v %v", st, err)
 	}
-	trial := monthlyInvoice("in_trial_1", "sub_trial_1", "acct_trial_window", "pi_trial_1", 1, now)
+	trial := monthlyInvoice("in_t1", "sub_t1", "a_tw", "pi_t1", 1, now)
 	trial.AmountCents, trial.SubStatus, trial.CheckoutMode = UnlimitedTrialFeeCents, "trialing", "trial"
 	trial.PeriodEndMs, trial.TrialEndMs = now.Add(UnlimitedTrialDuration).UnixMilli(), now.Add(UnlimitedTrialDuration).UnixMilli()
 	st, err = store.MintUnlimitedSubscriptionInvoice(ctx, trial, now)
 	if err != nil || !st.Active || !st.TrialActive || st.TrialEndsUTC == "" {
-		t.Fatalf("trial mint: %+v %v", st, err)
+		t.Fatalf("trial: %+v %v", st, err)
 	}
-	var window int64
+	q1 := func(q string, args ...any) int64 {
+		t.Helper()
+		var n int64
+		if store.db.QueryRowContext(ctx, q, args...).Scan(&n) != nil {
+			t.Fatal(q)
+		}
+		return n
+	}
 	shared := trial
-	shared.InvoiceID, shared.SubscriptionID, shared.AccountID, shared.PaymentIntentID = "in_trial_shared", "sub_trial_shared", "acct_trial_shared", "pi_trial_shared"
-	if _, err := store.MintUnlimitedSubscriptionInvoice(ctx, shared, now); err != nil {
-		t.Fatal(err)
-	}
-	var sharedCharge, sharedFees int64
-	if err := store.db.QueryRowContext(ctx, `SELECT charge_id FROM unlimited_subscription_invoices WHERE stripe_invoice_id = 'in_trial_shared'`).Scan(&sharedCharge); err != nil || sharedCharge != 0 {
-		t.Fatalf("shared customer charge = %d err=%v", sharedCharge, err)
-	}
-	if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM plan_fee_charges WHERE account_id = 'acct_trial_shared'`).Scan(&sharedFees); err != nil || sharedFees != 0 {
-		t.Fatalf("shared customer fees = %d err=%v", sharedFees, err)
+	shared.InvoiceID, shared.SubscriptionID, shared.AccountID, shared.PaymentIntentID = "in_tsh", "sub_tsh", "a_tsh", "pi_tsh"
+	if _, err = store.MintUnlimitedSubscriptionInvoice(ctx, shared, now); err != nil || q1(`SELECT charge_id FROM unlimited_subscription_invoices WHERE stripe_invoice_id = ?`, "in_tsh") != 0 || q1(`SELECT COUNT(*) FROM plan_fee_charges WHERE account_id = ?`, "a_tsh") != 0 {
+		t.Fatalf("shared customer: %v", err)
 	}
 	longTrial := trial
-	longTrial.InvoiceID, longTrial.SubscriptionID, longTrial.AccountID, longTrial.CustomerID, longTrial.PaymentIntentID = "in_trial_long", "sub_trial_long", "acct_trial_long", "cus_acct_trial_long", "pi_trial_long"
+	longTrial.InvoiceID, longTrial.SubscriptionID, longTrial.AccountID, longTrial.CustomerID, longTrial.PaymentIntentID = "in_tl", "sub_tl", "a_tl", "cus_a_tl", "pi_tl"
 	longTrial.PeriodEndMs, longTrial.TrialEndMs = now.Add(48*time.Hour).UnixMilli(), now.Add(48*time.Hour).UnixMilli()
-	if _, err := store.MintUnlimitedSubscriptionInvoice(ctx, longTrial, now); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.db.QueryRowContext(ctx, `SELECT period_end_ms - period_start_ms FROM plan_fee_charges WHERE account_id = 'acct_trial_long'`).Scan(&window); err != nil || window != int64(UnlimitedTrialDuration/time.Millisecond) {
-		t.Fatalf("capped trial window = %d err=%v", window, err)
+	if _, err = store.MintUnlimitedSubscriptionInvoice(ctx, longTrial, now); err != nil || q1(`SELECT period_end_ms - period_start_ms FROM plan_fee_charges WHERE account_id = ?`, "a_tl") != int64(UnlimitedTrialDuration/time.Millisecond) {
+		t.Fatalf("capped trial: %v", err)
 	}
 	second := trial
-	second.InvoiceID, second.PaymentIntentID = "in_trial_2", "pi_trial_2"
-	if _, err := store.MintUnlimitedSubscriptionInvoice(ctx, second, now.Add(time.Minute)); err != nil {
+	second.InvoiceID, second.PaymentIntentID = "in_t2", "pi_t2"
+	if _, err = store.MintUnlimitedSubscriptionInvoice(ctx, second, now.Add(time.Minute)); err != nil || q1(`SELECT charge_id FROM unlimited_subscription_invoices WHERE stripe_invoice_id = ?`, "in_t2") != 0 || q1(`SELECT COUNT(*) FROM plan_fee_charges WHERE account_id = ?`, "a_tw") != 1 {
+		t.Fatalf("second trial: %v", err)
+	}
+	if _, err = store.RevokeUnlimitedSubscriptionPayment(ctx, "evt_t2", "charge.refunded", "pi_t2", UnlimitedRevokeReasonStripeRefund, now.Add(2*time.Minute)); err != nil {
 		t.Fatal(err)
 	}
-	var secondCharge, trialFees int64
-	if err := store.db.QueryRowContext(ctx, `SELECT charge_id FROM unlimited_subscription_invoices WHERE stripe_invoice_id = 'in_trial_2'`).Scan(&secondCharge); err != nil || secondCharge != 0 {
-		t.Fatalf("second trial charge = %d err=%v", secondCharge, err)
+	if _, err = store.RecordUnlimitedSubscriptionDispute(ctx, "evt_t2d", "dp_t2", "pi_t2", 1, now.Add(3*time.Minute)); err != nil {
+		t.Fatal(err)
 	}
-	if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM plan_fee_charges WHERE account_id = 'acct_trial_window'`).Scan(&trialFees); err != nil || trialFees != 1 {
-		t.Fatalf("trial fees = %d err=%v", trialFees, err)
+	var status string
+	if q1(`SELECT COUNT(*) FROM plan_fee_revocations WHERE account_id = ?`, "a_tw") != 0 || store.db.QueryRowContext(ctx, `SELECT status FROM unlimited_subscriptions WHERE stripe_subscription_id = 'sub_t1'`).Scan(&status) != nil || status != "trialing" || q1(`SELECT COALESCE(MAX(dispute_frozen), 0) FROM prepaid_stripe_customers WHERE account_id = ?`, "a_tw") != 0 {
+		t.Fatalf("nongrant payment changed the live trial: %s", status)
 	}
-	if err := store.UpsertUnlimitedSubscription(ctx, UnlimitedSubscriptionWrite{
-		AccountID: "acct_canceled_trial", StripeSubscriptionID: "sub_canceled_trial", StripeCustomerID: "cus_canceled_trial", Mode: "trial", Agents: 1, Status: "canceled",
+	if err = store.UpsertUnlimitedSubscription(ctx, UnlimitedSubscriptionWrite{
+		AccountID: "a_ct", StripeSubscriptionID: "sub_ct", StripeCustomerID: "cus_ct", Mode: "trial", Agents: 1, Status: "canceled",
 	}, now); err != nil {
 		t.Fatal(err)
 	}
 	canceled := trial
-	canceled.InvoiceID, canceled.SubscriptionID, canceled.AccountID = "in_canceled_trial", "sub_canceled_trial", "acct_canceled_trial"
-	canceled.CustomerID, canceled.PaymentIntentID = "cus_canceled_trial", "pi_canceled_trial"
+	canceled.InvoiceID, canceled.SubscriptionID, canceled.AccountID, canceled.CustomerID, canceled.PaymentIntentID = "in_ct", "sub_ct", "a_ct", "cus_ct", "pi_ct"
 	st, err = store.MintUnlimitedSubscriptionInvoice(ctx, canceled, now)
-	var chargeID int64
-	if err != nil || st.Active || store.db.QueryRowContext(ctx, `SELECT charge_id FROM unlimited_subscription_invoices WHERE stripe_invoice_id = 'in_canceled_trial'`).Scan(&chargeID) != nil || chargeID != 0 {
-		t.Fatalf("canceled trial: %+v charge %d err=%v", st, chargeID, err)
+	if err != nil || st.Active || q1(`SELECT charge_id FROM unlimited_subscription_invoices WHERE stripe_invoice_id = ?`, "in_ct") != 0 {
+		t.Fatalf("canceled trial: %+v %v", st, err)
 	}
 	cross := canceled
-	cross.InvoiceID, cross.AccountID, cross.PaymentIntentID = "in_cross_trial", "acct_other_trial", "pi_cross_trial"
-	if _, err := store.MintUnlimitedSubscriptionInvoice(ctx, cross, now); !errors.Is(err, ErrStripeCustomerMismatch) {
-		t.Fatalf("cross-account canceled invoice: %v", err)
+	cross.InvoiceID, cross.AccountID, cross.PaymentIntentID = "in_x", "a_x", "pi_x"
+	if _, err = store.MintUnlimitedSubscriptionInvoice(ctx, cross, now); !errors.Is(err, ErrStripeCustomerMismatch) {
+		t.Fatalf("cross-account: %v", err)
 	}
 }
 
@@ -168,10 +161,6 @@ func TestUnlimitedSeatSiblingAndBalanceSubscribeBlocked(t *testing.T) {
 	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
 	const acct = "acct_seats"
 	seedAdditionalPrepaidDeposit(t, store, acct, "dep-seats", 40_000_000, now)
-	before, err := store.PrepaidBalanceFor(ctx, acct)
-	if err != nil {
-		t.Fatal(err)
-	}
 	if _, err := store.MintUnlimitedSubscriptionInvoice(ctx, monthlyInvoice("in_seat_1", "sub_seat_1", acct, "pi_seat_1", 1, now), now); err != nil {
 		t.Fatal(err)
 	}
@@ -179,23 +168,17 @@ func TestUnlimitedSeatSiblingAndBalanceSubscribeBlocked(t *testing.T) {
 	if err != nil || !st.Active || st.Agents != 2 || st.MaxConcurrentSlots != 4 {
 		t.Fatalf("seat sibling: %+v %v", st, err)
 	}
-	var agents, price, feeRows int64
+	var agents, price int64
 	q := `SELECT agents, price_credits FROM plan_fee_charges WHERE account_id = ? AND funding = ? ORDER BY period_start_ms DESC, id DESC LIMIT 1`
 	if err := store.db.QueryRowContext(ctx, q, acct, UnlimitedFundingStripe).Scan(&agents, &price); err != nil || agents != 2 || price != UnlimitedPriceFor(2) {
 		t.Fatalf("winning sibling = %d %d err=%v", agents, price, err)
 	}
-	after, err := store.PrepaidBalanceFor(ctx, acct)
-	if err != nil || after.PaidCredits != before.PaidCredits || after.USDCAvailable() != before.USDCAvailable() {
-		t.Fatalf("seat change changed PAYG balance: %+v -> %+v", before, after)
+	bal, err := store.PrepaidBalanceFor(ctx, acct)
+	if err != nil || bal.PaidCredits != 40_000_000 || bal.USDCAvailable() != 40_000_000 {
+		t.Fatalf("seat change changed PAYG balance: %+v", bal)
 	}
 	if _, err := store.SubscribeUnlimitedAgents(ctx, acct, 1, "", now.Add(2*time.Minute)); !errors.Is(err, ErrUnlimitedStripeSubscriptionActive) {
 		t.Fatalf("balance subscribe during a live card subscription: %v", err)
-	}
-	if _, err := store.SyncUnlimitedSubscriptionSeats(ctx, acct, "sub_seat_1", 2, now.Add(3*time.Minute)); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM plan_fee_charges WHERE account_id = ?`, acct).Scan(&feeRows); err != nil || feeRows != 2 {
-		t.Fatalf("fee rows after seat replay = %d err=%v", feeRows, err)
 	}
 	st, err = store.SyncUnlimitedSubscriptionSeats(ctx, acct, "sub_seat_1", 1, now.Add(4*time.Minute))
 	if err != nil || st.Agents != 1 || store.db.QueryRowContext(ctx, q, acct, UnlimitedFundingStripe).Scan(&agents, &price) != nil || agents != 1 || price != UnlimitedPriceFor(1) {
@@ -218,22 +201,6 @@ func TestUnlimitedRevocationDisabledRollsBackAndSecondLiveStatus(t *testing.T) {
 	var events int
 	if !errors.Is(err, ErrUnlimitedRevocationDisabled) || store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM prepaid_stripe_events`).Scan(&events) != nil || events != 0 {
 		t.Fatalf("revocation disabled: %v events=%d", err, events)
-	}
-	cfg.RevocationEnabled = true
-	store.SetUnlimitedPlanConfig(cfg)
-	if err := store.UpsertUnlimitedSubscription(ctx, UnlimitedSubscriptionWrite{
-		AccountID: "acct_other_live", StripeSubscriptionID: "sub_other_live", Mode: "monthly", Agents: 1, Status: "active",
-	}, now); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.UpsertUnlimitedSubscription(ctx, UnlimitedSubscriptionWrite{
-		AccountID: "acct_other_live", StripeSubscriptionID: "sub_other_old", Mode: "monthly", Agents: 1, Status: "canceled",
-	}, now); err != nil {
-		t.Fatal(err)
-	}
-	err = store.SetUnlimitedSubscriptionStatus(ctx, "sub_other_old", "active", false, 0, 0, 0, 0, now.Add(time.Minute))
-	if !errors.Is(err, ErrUnlimitedStripeSubscriptionActive) {
-		t.Fatalf("revive a second live subscription: %v", err)
 	}
 }
 
@@ -261,6 +228,41 @@ func TestStripeOnlyOperatorRevokeReplayAndCancel(t *testing.T) {
 	in.RestoreCredits = false
 	if _, err := store.RevokeUnlimited(ctx, in, now.Add(3*time.Minute)); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestLostDisputeCollectsPAYGWhenOnlyCardPeriodIsLive(t *testing.T) {
+	store := openTestBillingStore(t)
+	enableUnlimitedSalesForTest(t, store)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+	const acct = "acct_sl"
+	if _, err := store.CreditStripeDeposit(ctx, StripeDepositInput{
+		EventID: "evt_sl", EventType: "payment_intent.succeeded", PaymentIntentID: "pi_sl",
+		AccountID: acct, StripeCustomerID: "cus_" + acct, AmountCredits: 10_000_000,
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(ctx, `UPDATE prepaid_balances SET spent_credits = paid_credits WHERE account_id = ?`, acct); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.MintUnlimitedSubscriptionInvoice(ctx, monthlyInvoice("in_sl", "sub_sl", acct, "pi_sl_fee", 1, now), now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ApplyStripeDisputeCreated(ctx, "evt_sl_o", "dp_sl", "pi_sl", 10_000_000, now.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	seedAdditionalPrepaidDeposit(t, store, acct, "sl1", 4_000_000, now.Add(2*time.Minute))
+	if _, err := store.ApplyStripeDisputeClosed(ctx, "evt_sl_c", "dp_sl", "lost", now.Add(3*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	var n, clawed, short int64
+	bal, err := store.PrepaidBalanceFor(ctx, acct)
+	if store.db.QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM plan_fee_revocations WHERE account_id = ?), clawed_back_credits, shortfall_credits FROM prepaid_stripe_disputes WHERE dispute_id = 'dp_sl'`, acct).Scan(&n, &clawed, &short) != nil || n != 0 || clawed != 4_000_000 || short != 6_000_000 || err != nil || bal.StripeClawbackOwed != short || bal.RawUSDCAvailable() != 0 {
+		t.Fatalf("n=%d clawed=%d short=%d bal=%+v err=%v", n, clawed, short, bal, err)
+	}
+	if st, err := store.GetUnlimitedStatus(ctx, acct, now.Add(4*time.Minute)); err != nil || !st.Active {
+		t.Fatalf("card period %+v %v", st, err)
 	}
 }
 

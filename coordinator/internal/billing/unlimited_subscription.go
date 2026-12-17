@@ -993,6 +993,13 @@ VALUES (?, ?, ?, ?, ?)`, eventID, eventType, paymentIntentID, accountID, stamp)
 	if n, _ := ev.RowsAffected(); n == 0 {
 		return nil
 	}
+	var granted int
+	if err := conn.QueryRowContext(ctx, `SELECT MAX(charge_id) > 0 FROM unlimited_subscription_invoices WHERE payment_intent_id = ?`, paymentIntentID).Scan(&granted); err != nil {
+		return fmt.Errorf("unlimited plan: granted invoice: %w", err)
+	}
+	if granted == 0 {
+		return nil
+	}
 	if live > 0 && !cfg.RevocationEnabled {
 		return ErrUnlimitedRevocationDisabled
 	}

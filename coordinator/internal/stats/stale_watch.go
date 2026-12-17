@@ -24,12 +24,19 @@ type staleWatch struct {
 	mu         sync.Mutex
 	staleSince time.Time
 	lastAlert  time.Time
+	latest     time.Time
 }
 
 // observe records one probe result for endpoint at now.
 func (w *staleWatch) observe(logger zerolog.Logger, endpoint string, stale bool, now, snapshotGen time.Time) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	// Concurrent requests can arrive out of order; a probe older than one
+	// already seen carries no new information.
+	if now.Before(w.latest) {
+		return
+	}
+	w.latest = now
 	if !stale {
 		if !w.staleSince.IsZero() && !w.lastAlert.IsZero() {
 			logger.Info().

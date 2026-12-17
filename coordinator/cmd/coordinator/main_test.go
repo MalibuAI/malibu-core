@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	statsrollup "github.com/augstar/macprovider-coordinator/internal/stats/rollup"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -776,7 +777,7 @@ func TestMoneySQLiteRollupGateKeepsFreshnessJobsInsideBudget(t *testing.T) {
 	const statsOverview503Budget = 120 * time.Second
 	const tick = 30 * time.Second
 	const slowTick = 10 * time.Second
-	for _, job := range []string{"overview", "routability", "timeseries_rpm", "timeseries_tpm"} {
+	for _, job := range []string{statsrollup.JobOverview, statsrollup.JobRoutability, statsrollup.JobTimeseriesRpm, statsrollup.JobTimeseriesTpm} {
 		t.Run(job, func(t *testing.T) {
 			gate := newMoneySQLiteRollupGate(fixedIdleTracker{idleFor: 0})
 			start := time.Unix(1_000, 0)

@@ -47,6 +47,11 @@ func TestStaleWatchAlertsOnlyOnSustainedStale(t *testing.T) {
 	if n := strings.Count(buf.String(), "stats_stale_sustained"); n != 2 {
 		t.Fatalf("repeat after a minute: %d alerts, want 2", n)
 	}
+	// An out-of-order fresh probe from an older request does not reset it.
+	w.observe(logger, "overview", false, t0.Add(time.Minute), t0.Add(time.Minute))
+	if strings.Contains(buf.String(), "stats_stale_recovered") {
+		t.Fatalf("out-of-order probe reset the outage: %s", buf.String())
+	}
 	// Recovery after an alert is logged once.
 	w.observe(logger, "overview", false, t0.Add(4*time.Minute), t0.Add(4*time.Minute))
 	w.observe(logger, "overview", false, t0.Add(5*time.Minute), t0.Add(5*time.Minute))

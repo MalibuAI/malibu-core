@@ -2565,11 +2565,14 @@ func newMoneySQLiteRollupGate(idle moneySQLiteIdleTracker) *moneySQLiteRollupGat
 // even with a slow tick.
 const moneySQLiteRollupFreshnessMaxDeferral = 45 * time.Second
 
+// The keys are the rollup runner's own job-name constants, so a renamed job
+// cannot silently fall back to the 2-minute deferral. These jobs read and
+// write the Postgres stats pool only; they never touch money SQLite.
 var moneySQLiteRollupFreshnessJobs = map[string]struct{}{
-	"overview":       {},
-	"routability":    {},
-	"timeseries_rpm": {},
-	"timeseries_tpm": {},
+	statsrollup.JobOverview:      {},
+	statsrollup.JobRoutability:   {},
+	statsrollup.JobTimeseriesRpm: {},
+	statsrollup.JobTimeseriesTpm: {},
 }
 
 // rollupJobMaxDeferral returns the deferral cap for job.

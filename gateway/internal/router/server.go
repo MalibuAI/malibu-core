@@ -3315,7 +3315,7 @@ func copyCleanHeadersFiltered(dst, src http.Header, allowReceipt bool, allowPool
 			}
 			continue
 		}
-		if isMacProviderHeader(key) || isProviderIdentityHeader(key) || isInternalMacProviderHeader(key) {
+		if isMacProviderHeader(key) || isProviderIdentityHeader(key) || isInternalMacProviderHeader(key) || isMalibuResponseMirrorHeader(key) {
 			continue
 		}
 		// Issue #190: the gateway is authoritative for rate-limit
@@ -3576,6 +3576,17 @@ var malibuResponseHeaderMirrors = [][2]string{
 	{privacyModeDisclosureHeader, "X-Malibu-Privacy-Mode-Disclosure"},
 	{routeTraceResponseHeader, "X-Malibu-Route-Trace"},
 	{engineResponseHeader, "X-Malibu-Engine"},
+}
+
+// isMalibuResponseMirrorHeader reports an X-Malibu-* response mirror name.
+// Only mirrorMalibuResponseHeaders sets these; an upstream copy is dropped.
+func isMalibuResponseMirrorHeader(key string) bool {
+	for _, pair := range malibuResponseHeaderMirrors {
+		if strings.EqualFold(key, pair[1]) {
+			return true
+		}
+	}
+	return false
 }
 
 // mirrorMalibuResponseHeaders emits X-Malibu-* response headers next to the

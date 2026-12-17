@@ -273,3 +273,55 @@ func TestDiscoveredModelOwnedByMacProviderNormalizes(t *testing.T) {
 		t.Fatalf("vendor owned_by=%q", m.OwnedBy)
 	}
 }
+
+func TestCopyCleanHeadersDropsUpstreamMalibuMirrors(t *testing.T) {
+	src := http.Header{}
+	for _, pair := range malibuResponseHeaderMirrors {
+		src.Set(pair[1], "spoofed")
+	}
+	for _, copyFn := range []func(dst, src http.Header){copyCleanHeaders, copyCleanHeadersWithoutPoolModelDisclosure} {
+		dst := http.Header{}
+		copyFn(dst, src)
+		for _, pair := range malibuResponseHeaderMirrors {
+			if dst.Get(pair[1]) != "" {
+				t.Fatalf("upstream %s copied to buyer: %v", pair[1], dst)
+			}
+		}
+	}
+}
+
+// An aliased conversation tag goes through the same validation as the legacy
+// header: a whitespace-only X-Malibu-Conversation is refused exactly like a
+// whitespace-only X-MacProvider-Conversation.
+func TestMalibuConversationAliasValidatedLikeLegacy(t *testing.T) {
+	h, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(cfg *config.Config) {
+		cfg.Coordinator.BuyerURL = "http://coordinator.test"
+		cfg.Coordinator.OperatorURL = "http://operator.test"
+		cfg.Routing.StickyEnabled = true
+	})
+	fullKey := createAccountAndKey(t, store, cfg, "acct_malibu_conv_alias")
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"llama","max_tokens":20,"messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Authorization", "Bearer "+fullKey)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Malibu-Conversation", "   ")
+	resp := httptest.NewRecorder()
+	h.ServeHTTP(resp, req)
+	if resp.Code != http.StatusBadRequest {
+		t.Fatalf("status=%d body=%s, want 400", resp.Code, resp.Body.String())
+	}
+	assertErrorCode(t, resp.Body.String(), "invalid_conversation_tag")
+}
+
+// Requests without any X-Malibu-* alias are untouched on every route,
+// including non-buyer routes.
+func TestMiddlewareWithoutAliasesUnaffected(t *testing.T) {
+	h, _, _, _ := newTestHarness(t, fakeOAuth{})
+	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	req.Header.Add("X-MacProvider-Retry", "1")
+	req.Header.Add("X-MacProvider-Retry", "2")
+	resp := httptest.NewRecorder()
+	h.ServeHTTP(resp, req)
+	if resp.Code == http.StatusBadRequest && strings.Contains(resp.Body.String(), "conflicting_header_alias") {
+		t.Fatalf("legacy-only request rejected: %s", resp.Body.String())
+	}
+}

@@ -497,6 +497,37 @@ var servingQuantizations = map[string]bool{
 
 var baseCheckpointRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*(?:[/:@][A-Za-z0-9][A-Za-z0-9._+-]*){0,3}$`)
 
+var (
+	allDigitsDotsRe = regexp.MustCompile(`^[0-9.]+$`)
+	portRe          = regexp.MustCompile(`:[0-9]+(?:$|[/@])`)
+	schemeLike      = map[string]bool{"http": true, "https": true, "ftp": true, "ws": true, "wss": true, "file": true, "data": true, "javascript": true, "vbscript": true, "blob": true, "about": true, "mailto": true}
+)
+
+// validBaseCheckpoint accepts a Hugging Face repo id (org/name, optional @revision)
+// or a vendor release id (vendor:release). Host names, IPs, host:port and URL-like
+// values are rejected even before the public-safety lint.
+func validBaseCheckpoint(v string) bool {
+	if len(v) > 160 || !baseCheckpointRe.MatchString(v) || strings.Contains(v, "..") {
+		return false
+	}
+	if allDigitsDotsRe.MatchString(v) || portRe.MatchString(v) {
+		return false
+	}
+	head := strings.ToLower(strings.FieldsFunc(v, func(r rune) bool { return r == '/' || r == ':' || r == '@' })[0])
+	if schemeLike[head] {
+		return false
+	}
+	// The first segment is an org or vendor name: a dot makes it look like a host.
+	if j := strings.IndexAny(v, ":@/"); j >= 0 && strings.Contains(v[:j], ".") {
+		return false
+	}
+	// '@revision' only after org/name.
+	if i := strings.Index(v, "@"); i >= 0 && !strings.Contains(v[:i], "/") {
+		return false
+	}
+	return true
+}
+
 func validateServing(m Model, add func(Model, string, ...any)) {
 	s := m.Serving
 	if m.TrustTier != trustTierRouted && m.TrustTier != trustTierTEE {
@@ -539,7 +570,7 @@ func validateServing(m Model, add func(Model, string, ...any)) {
 	default:
 		add(m, "serving.precision_source %q must be declared or published_weights", s.PrecisionSource)
 	}
-	if s.BaseCheckpoint != "" && (len(s.BaseCheckpoint) > 160 || !baseCheckpointRe.MatchString(s.BaseCheckpoint) || strings.Contains(s.BaseCheckpoint, "..")) {
+	if s.BaseCheckpoint != "" && !validBaseCheckpoint(s.BaseCheckpoint) {
 		add(m, "serving.base_checkpoint %q must be a Hugging Face repo id (org/name) or vendor release id", s.BaseCheckpoint)
 	}
 }

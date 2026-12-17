@@ -207,6 +207,21 @@ func TestRegistryRejections(t *testing.T) {
 		{"serving checkpoint url", func(s string) string {
 			return s + "\n[serving]\nquantization = \"unknown\"\nbase_checkpoint = \"https://huggingface.co/acme/w\"\n"
 		}, "", "serving.base_checkpoint"},
+		{"serving checkpoint hostname", func(s string) string {
+			return s + "\n[serving]\nquantization = \"unknown\"\nbase_checkpoint = \"build.box.lan/model\"\n"
+		}, "", "serving.base_checkpoint"},
+		{"serving checkpoint ip", func(s string) string {
+			return s + "\n[serving]\nquantization = \"unknown\"\nbase_checkpoint = \"10.1.2.3\"\n"
+		}, "", "serving.base_checkpoint"},
+		{"serving checkpoint host port", func(s string) string {
+			return s + "\n[serving]\nquantization = \"unknown\"\nbase_checkpoint = \"gpu-box:8000/v1\"\n"
+		}, "", "serving.base_checkpoint"},
+		{"serving checkpoint user at host", func(s string) string {
+			return s + "\n[serving]\nquantization = \"unknown\"\nbase_checkpoint = \"root@gpubox\"\n"
+		}, "", "serving.base_checkpoint"},
+		{"serving checkpoint scheme", func(s string) string {
+			return s + "\n[serving]\nquantization = \"unknown\"\nbase_checkpoint = \"javascript:alert\"\n"
+		}, "", "serving.base_checkpoint"},
 		{"serving checkpoint infra term", func(s string) string {
 			return s + "\n[serving]\nquantization = \"unknown\"\nbase_checkpoint = \"acme/w.internal\"\n"
 		}, "", "public-safety"},
@@ -649,5 +664,10 @@ func TestServingIsPublishedButNotPartOfClaims(t *testing.T) {
 		"\n[serving]\nquantization = \"fp8\"\nprecision_source = \"published_weights\"\nbase_checkpoint = \"acme/widget-fp8\"\n")
 	if errs := loadAndValidate(t, root); len(errs) != 0 {
 		t.Fatalf("concrete serving must validate: %v", errs)
+	}
+	for _, ok := range []string{"deepseek-ai/DeepSeek-V4.1-Flash-1214", "anthropic:claude-opus-5.5", "org/model@main", "Qwen/Qwen4-35B-A3B"} {
+		if !validBaseCheckpoint(ok) {
+			t.Fatalf("%q must be a valid base checkpoint", ok)
+		}
 	}
 }

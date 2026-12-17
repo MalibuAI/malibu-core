@@ -81,7 +81,13 @@ weights it links. We do not measure it.
 - `quantization` is the value all serving upstreams agree on, `mixed` when they
   disagree (then list them in `quantizations`), or `unknown` when no
   supplier states it.
-- A concrete format needs `precision_source`.
+  `quantizations` may include `unknown` when some upstreams state a format
+  and others do not.
+- A concrete format needs `precision_source`. In `verified-models.json`,
+  `serving.precision_source` is `unknown` when the TOML omits it (that value
+  appears only in the generated output).
+- `base_checkpoint` rejects URL schemes, host names, IPs, `host:port` and
+  `user@host` forms before the public-safety lint runs.
 - `base_checkpoint` names the upstream base model the served weights derive
   from (for an uncensored derivative, its parent). Set it only when every
   serving upstream agrees on it.

@@ -548,9 +548,34 @@ class RoutedRateCardReaderTests(unittest.TestCase):
             "flow billing": "billing: {routed_rate_card: {}}\n",
             "twice": good + "billing2:\n  x: 1\n" + good,
             "deep line": good.replace("      completion", "        completion"),
+            "octal-looking value": good.replace(": 9", ": 09"),
+            "trailing quote key": good.replace("    a/b:", '    a/b":'),
+            "escaped quoted key": good.replace("    a/b:", '    "a\\x2fb":'),
+            "uppercase key": good.replace("    a/b:", "    A/b:"),
+            "second document": TRACKED.decode() + "---\n" + good,
+            "end marker": good + "...\nbilling2: 1\n",
         }.items():
             with self.subTest(name), self.assertRaises(cr.CatalogError):
                 cr.parse_coordinator_routed_rate_card(text)
+
+
+class GoRateTableDigestTests(unittest.TestCase):
+    """go_rate_table_sha256 reproduces Go billing.RateTableDigest; the table and
+    digest are shared with coordinator/internal/billing/rate_table_python_port_test.go."""
+
+    def test_matches_go_golden(self) -> None:
+        def row(p: int, c: int, o: int) -> dict:
+            return {"prompt_rate_per_mtok": p, "prompt_cache_hit_rate_per_mtok": c, "completion_rate_per_mtok": o}
+
+        table = {
+            "default": row(13500, 3375, 27000),
+            "x-ai/grok-4.7": row(1790000, 450000, 5390000),
+            "a<b&c>d": row(1, 0, 2),
+            "z-ai/glm-5.3": row(550000, 90000, 2150000),
+            "qwen3.8-27b": row(75000, 19000, 1420000),
+            "routed-only-model": row(0, 0, 0),
+        }
+        self.assertEqual(cr.go_rate_table_sha256(table), "3235e7fd0cf055327dcc453e3157788b3fdc53a788346f3f83a4fbcf5754a4f8")
 
 
 class RoutedHandoffDiffTests(unittest.TestCase):
@@ -655,6 +680,11 @@ class EffectiveDiffCliTests(unittest.TestCase):
         verdict = json.loads(proc.stdout)
         self.assertTrue(verdict["ok"], verdict)
         self.assertEqual(verdict["unacknowledged_moves"], [])
+        expected = cr.pricing_effective_table(
+            cr.pricing_credit_rows(json.loads((self.release / "rate-card.json").read_bytes())["rows"]),
+            {"qwen3-8b": live["qwen3-8b"]},
+        )
+        self.assertEqual(verdict["candidate_effective_rate_table_sha256"], cr.go_rate_table_sha256(expected))
         data = json.loads((self.tmp / "routed.json").read_bytes())
         self.assertEqual([r["row"] for r in data["rows"]["removed"]], ["qwen3-8b"])
         # An unreadable routed card fails the diff instead of reading as empty.

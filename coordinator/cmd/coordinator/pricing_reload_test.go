@@ -412,7 +412,9 @@ func TestValidateAutotuneReleaseResolvesRoutedHandoffAsNoChange(t *testing.T) {
 	live := validatorConfig(filepath.Join(base, "live"), tier2Pub)
 	live.Rewards = pricingRewards(13500, 27000)
 	live.Rewards.RateCard["routed-model-x"] = moved
-	live.Billing.RoutedRateCard = config.RoutedRateCard{"routed-model-x": moved}
+	// routed-only-cheap never passes through a pricing release: the guard's
+	// floor must not judge it.
+	live.Billing.RoutedRateCard = config.RoutedRateCard{"routed-model-x": moved, "routed-only-cheap": coordinatorParityEntry(1, 1, 1)}
 	next := live
 	next.Rewards = pricingRewards(13500, 27000)
 	writeValidatorSigned(t, filepath.Join(dir, "rate-card.json"), coordinatorParityFeeds(t, next.Rewards, 1.0).RateCardJSON)
@@ -422,7 +424,7 @@ func TestValidateAutotuneReleaseResolvesRoutedHandoffAsNoChange(t *testing.T) {
 	if err := os.WriteFile(names, []byte(`["routed-model-x","qwen3-8b"]`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	guard := buyer.RateCardDeltaGuard{MaxRelativeDelta: 0.5}
+	guard := buyer.RateCardDeltaGuard{MaxRelativeDelta: 0.5, MinCreditsPerMtok: 50}
 	var out bytes.Buffer
 	code := runValidateAutotuneRelease(&out, candidate, "", dir, "", autotuneReleaseValidationOptions{ExpectBaseEquivalent: liveBase, ResolveModelNames: names, DeltaGuard: guard})
 	if code != 0 {

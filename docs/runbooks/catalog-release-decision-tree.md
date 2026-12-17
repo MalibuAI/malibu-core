@@ -570,6 +570,23 @@ Prerequisites, both live:
   gateway reads signed rows only, so moved models vanish from those paths.
 - a coordinator that accepts an identical routed and `rewards.rate_card` overlap,
   and whose pricing release tooling judges moves on the merged table.
+- **no rollback target without that tolerance.** A coordinator binary that predates
+  it refuses the step-1 overlap in config validation and does not boot. Do
+  step 1 only after the deploy that ships the tolerance is finalized, with no
+  deploy-recovery snapshot, updater rollback binary or watchdog restore target
+  older than it. Keep the time between step 1 and step 2 short.
+- **routed rows already live are in the narrow layout.** Every pricing release
+  now reads the live base `billing.routed_rate_card`. Rows in the overlay, in
+  another layout, or with the cache-hit rate omitted make every pricing release
+  NO_GO, not only moves. Before the first pricing release on this tooling, move
+  any existing routed rows into the base yaml in the layout below, with all
+  three rates spelled out. SIGHUP, and confirm that `rate_table_sha256` is
+  unchanged.
+
+The preflight also checks that the effective table it priced (release rows
+plus the routed rows the script read) is byte-for-byte the table the live
+binary loaded (`rate_table_sha256`). Any difference in how the routed card is
+read refuses the release.
 
 **Step 1 (no catalog release).** Add each moving model to
 `billing.routed_rate_card`, with exactly the key and the three credit rates of
@@ -581,6 +598,11 @@ base-owned like `rate_card`: preflight refuses an overlay that carries
 `billing:`, `routed_rate_card:` at 2 spaces, rows at 4, fields at 6. Then
 SIGHUP. Check that the applied `rate_table_sha256` is unchanged (rewards rows
 still win every lookup), and that `/v1/rate-card?model=<key>` still resolves.
+
+Before step 2, probe the public gateway: for each moving key,
+`/v1/rate-card?model=<key>` must answer 200 from a gateway colour that has the
+merged-view change. After step 2 an older gateway answers 404 there, and its
+swarm budgets and price ranking lose the model.
 
 **Step 2 (pricing release).** Remove the same rows from
 `catalog/autotune/rate-card-source.json` and from the `rewards.rate_card` block
@@ -604,9 +626,18 @@ Before step 2, never move:
 - a model in a fixed gateway listing that requires a signed row;
 - `default`.
 
-Rollback: before step 2, delete the routed rows and SIGHUP. After step 2, roll
-back the release (its rows return to the signed card, which the identical
-routed rows tolerate), then delete the routed rows if wanted.
+Rollback:
+- Before step 2: delete the routed rows and SIGHUP.
+- A step-2 transaction that fails before verification recovers in-lane
+  (exit 4 or a recovered journal): the step-1 yaml and the prior release come
+  back together, and the identical routed rows are tolerated.
+- After step 2 has verified: there is no release rollback. Re-add the identical
+  rows with a forward pricing release (the overlap is tolerated), then delete
+  the routed rows if wanted.
+
+After step 2, a moved model is priced only by unsigned routed config. Later
+edits to its row go through SIGHUP, not the pricing lane and its acknowledged
+price table.
 
 ## Cutting and signing a release
 

@@ -135,6 +135,27 @@ func TestValidateRoutedRateCardAllowsOnlyIdenticalRewardsOverlap(t *testing.T) {
 		}
 	}
 
+	// The tolerated overlap is never published twice: grok-4.7's signed row
+	// lives at its projection key x-ai/grok-4.7, and the identical routed row
+	// must not reappear as an unsigned routed row.
+	var card recommendationRateCardResponse
+	if err := json.Unmarshal(feeds.RateCardJSON, &card); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := card.Rows["x-ai/grok-4.7"]; !ok {
+		t.Fatalf("fixture: signed card lacks the projection row: %v", card.Rows)
+	}
+	routedKeys := mergeRoutedRowsIntoCard(&card, rewards, identical)
+	if routedKeys["grok-4.7"] || routedKeys["deepseek/deepseek-v4-pro"] {
+		t.Fatalf("overlap keys re-published as routed: %v", routedKeys)
+	}
+	if _, dup := card.Rows["grok-4.7"]; dup {
+		t.Fatal("overlap key added as a second row")
+	}
+	if !routedKeys["routed-only-model"] {
+		t.Fatalf("routed-only row not published: %v", routedKeys)
+	}
+
 	// A cache-hit rate spelled on one side and omitted on the other is not
 	// the same row (the merged rate-table bytes would differ).
 	var implicit config.RateCardEntry

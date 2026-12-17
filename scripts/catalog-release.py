@@ -7817,6 +7817,9 @@ def coordinator_credit_rows(text: str) -> dict:
     return out
 
 
+# Lowercase model keys only (RoutedRateCard.Validate requires lowercase):
+# no quotes, escapes, spaces, colons or comment characters.
+ROUTED_RATE_CARD_KEY = re.compile(r"[a-z0-9][a-z0-9._/+-]{0,255}")
 COORDINATOR_ROUTED_RATE_CARD_LINE = re.compile(r"^\s*[\"']?routed_rate_card[\"']?\s*:")
 # Any spelling of a routed_rate_card key, block or flow (the overlay check's shape).
 COORDINATOR_ROUTED_RATE_CARD_ANY = re.compile(r"""(^|[\s{,])["']?routed_rate_card["']?\s*:""")
@@ -7839,6 +7842,8 @@ def parse_coordinator_routed_rate_card(text: str) -> dict:
     found = 0
     current: str | None = None
     for raw_line in text.splitlines():
+        if raw_line.startswith(("---", "...", "%")):
+            fail("coordinator.yaml: multi-document markers and directives are refused")
         line = re.sub(r"(?:(?<=\s)|^)#.*$", "", raw_line).rstrip()
         if not line.strip():
             continue
@@ -7869,8 +7874,14 @@ def parse_coordinator_routed_rate_card(text: str) -> dict:
             continue
         if indent == 4:
             if not body.endswith(":"):
-                fail(f"coordinator.yaml: unexpected billing.routed_rate_card entry {body!r}")
-            current = body[:-1].strip().strip("\"'")
+                fail(f"coordinator.yaml: unexpected billing.routed_rate_card entry {escape_model_name(body)!r}")
+            raw_key = body[:-1].strip()
+            if len(raw_key) >= 2 and raw_key[0] == raw_key[-1] and raw_key[0] in "\"'":
+                raw_key = raw_key[1:-1]
+            if not ROUTED_RATE_CARD_KEY.fullmatch(raw_key):
+                fail(f"coordinator.yaml: billing.routed_rate_card key {escape_model_name(raw_key)!r} is outside "
+                     "the lowercase model-key grammar this reader accepts")
+            current = raw_key
             if current in rows:
                 fail(f"coordinator.yaml: duplicate billing.routed_rate_card row {current!r}")
             rows[current] = {}
@@ -7879,14 +7890,15 @@ def parse_coordinator_routed_rate_card(text: str) -> dict:
             name, _, value = body.partition(":")
             name = name.strip()
             if name not in COORDINATOR_RATE_FIELD_MAP.values():
-                fail(f"coordinator.yaml: billing.routed_rate_card.{current}.{name} is not a credit field")
+                fail(f"coordinator.yaml: billing.routed_rate_card.{current}.{escape_model_name(name)!r} is not a credit field")
             if name in rows[current]:
                 fail(f"coordinator.yaml: duplicate billing.routed_rate_card.{current}.{name}")
-            if not re.fullmatch(r"[0-9]+", value.strip()):
+            # 0 or no leading zero: yaml.v3 reads a zero-padded plain integer as octal.
+            if not re.fullmatch(r"0|[1-9][0-9]*", value.strip()):
                 fail(f"coordinator.yaml: billing.routed_rate_card.{current}.{name} must be a non-negative integer")
             rows[current][name] = int(value.strip())
             continue
-        fail(f"coordinator.yaml: unexpected line in billing.routed_rate_card: {raw_line.strip()!r}")
+        fail(f"coordinator.yaml: unexpected line in billing.routed_rate_card: {escape_model_name(raw_line.strip())!r}")
     spelled = sum(
         len(COORDINATOR_ROUTED_RATE_CARD_ANY.findall(re.sub(r"(?:(?<=\s)|^)#.*$", "", raw_line)))
         for raw_line in text.splitlines()
@@ -7904,6 +7916,48 @@ def parse_coordinator_routed_rate_card(text: str) -> dict:
                  "(a pricing release reads only explicitly spelled routed rows)")
         out[key] = {field: row[coordinator_field] for field, coordinator_field in COORDINATOR_RATE_FIELD_MAP.items()}
     return out
+
+
+def _go_json_string(value: str) -> str:
+    """`encoding/json` string encoding (HTML-escaping on, as json.Marshal)."""
+    out = ['"']
+    for ch in value:
+        code = ord(ch)
+        if ch in '"\\':
+            out.append("\\" + ch)
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ch == "\t":
+            out.append("\\t")
+        elif ch == "\b":
+            out.append("\\b")
+        elif ch == "\f":
+            out.append("\\f")
+        elif code < 0x20 or ch in "<>&" or code in (0x2028, 0x2029):
+            out.append(f"\\u{code:04x}")
+        else:
+            out.append(ch)
+    out.append('"')
+    return "".join(out)
+
+
+def go_rate_table_sha256(table: dict) -> str:
+    """`billing.RateTableDigest` of a credit table: sha256 of Go's json.Marshal of
+    map[string]RateCardEntry (keys in byte order, each entry as
+    RateCardEntry.MarshalJSON). Comparing it with the coordinator's dry-load
+    `rate_table_sha256` proves this script's view of the effective table,
+    routed rows included, is exactly what the coordinator loaded."""
+    parts = []
+    for key in sorted(table, key=lambda k: k.encode("utf-8")):
+        row = table[key]
+        parts.append(
+            _go_json_string(key)
+            + ':{"prompt_rate_per_mtok":%d,"prompt_cache_hit_rate_per_mtok":%d,"completion_rate_per_mtok":%d}'
+            % (row["prompt_rate_per_mtok"], row["prompt_cache_hit_rate_per_mtok"], row["completion_rate_per_mtok"])
+        )
+    return sha256(("{" + ",".join(parts) + "}").encode("utf-8"))
 
 
 def pricing_effective_table(rows: dict, routed: dict) -> dict:
@@ -8180,6 +8234,8 @@ def cmd_pricing_effective_diff(
     ok = not diff["unacknowledged_moves"] and not new_moves["unacknowledged_moves"]
     print(json.dumps({
         "ok": ok,
+        # Checked against the candidate dry-load's rate_table_sha256 on the host.
+        "candidate_effective_rate_table_sha256": go_rate_table_sha256(pricing_effective_table(candidate, routed)),
         "pricing_diff_sha256": sha256(data),
         "pinned_names_sha256": diff["pinned_names_sha256"],
         "unresolved_names": diff["unresolved_names"],

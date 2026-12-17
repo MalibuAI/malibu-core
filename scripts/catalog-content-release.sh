@@ -1356,6 +1356,12 @@ if not (isinstance(rate, str) and hexre.fullmatch(rate)):
     problems.append("the live binary reported no rate_table_sha256 (pricing needs the #1693 coordinator)")
 if signed != card_sha:
     problems.append("the live binary loaded rate card %s, the release card is %s" % (signed, card_sha))
+# The effective table of pricing-effective-diff (release rows plus the billing.routed_rate_card
+# it read) must be byte-for-byte the table the live binary loaded; any reader
+# difference (quoting, documents, octal, overlay rows) refuses here.
+if diff_out.get("candidate_effective_rate_table_sha256") != rate:
+    problems.append("the effective rate table pricing-effective-diff priced (%s) is not the one the live binary loaded (%s): "
+                    "billing.routed_rate_card is read differently; fix its layout" % (diff_out.get("candidate_effective_rate_table_sha256"), rate))
 d = json.loads(diff)
 acks = set()
 for m in json.load(open(os.path.join(pdir, "ack.json"))).get("moves", []):

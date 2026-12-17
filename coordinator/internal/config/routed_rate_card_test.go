@@ -95,4 +95,12 @@ func TestRoutedRateCardValidateAndDigest(t *testing.T) {
 	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "collides with rewards.rate_card") {
 		t.Fatalf("expected collision with malibu/-prefixed rewards key, got %v", err)
 	}
+	// Both qwen3-8b and malibu/qwen3-8b claim the token: refused on every
+	// run, whatever the map iteration order.
+	cfg.Rewards.RateCard["qwen3-8b"] = RateCardEntry{PromptCreditsPerMtok: 500, CompletionCreditsPerMtok: 1000}
+	for i := 0; i < 50; i++ {
+		if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "collides with rewards.rate_card") {
+			t.Fatalf("run %d: expected deterministic collision with two claimants, got %v", i, err)
+		}
+	}
 }

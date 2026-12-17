@@ -101,14 +101,31 @@ func validatePricingRelease(r *autotuneReleaseValidation, opts autotuneReleaseVa
 			fail("live config: %v", err)
 			return
 		}
-		// Both sides are the effective tables the coordinator bills from:
-		// rewards.rate_card merged with billing.routed_rate_card (rewards wins).
-		// A row that leaves the signed card while an identical routed row
-		// stays live is therefore no price change and no removal.
+		// Name resolution uses the effective tables the coordinator bills
+		// from: rewards.rate_card merged with billing.routed_rate_card
+		// (rewards wins). A row that leaves the signed card while an identical
+		// routed row stays live is therefore no price change.
 		liveTable := billing.EffectiveRewardsConfig(liveCfg.Rewards, liveCfg.Billing.RoutedRateCard).RateCard
 		candidateTable := billing.EffectiveRewardsConfig(cfg.Rewards, cfg.Billing.RoutedRateCard).RateCard
 		if opts.DeltaGuard.Active() {
-			if err := buyer.ValidateRateCardDelta(liveTable, candidateTable, opts.DeltaGuard); err != nil {
+			// The guard (per-row delta, floor, ceiling, removals) judges the
+			// signed rows. A signed row handed off to an identical live routed
+			// row counts as its routed row on the candidate side, so the
+			// handoff is no removal; routed-only rows, which never pass
+			// through a pricing release, stay out of the floor and ceiling.
+			guardNext := make(map[string]config.RateCardEntry, len(cfg.Rewards.RateCard))
+			for k, v := range cfg.Rewards.RateCard {
+				guardNext[k] = v
+			}
+			for k := range liveCfg.Rewards.RateCard {
+				if _, kept := guardNext[k]; kept {
+					continue
+				}
+				if routedEntry, ok := cfg.Billing.RoutedRateCard[k]; ok {
+					guardNext[k] = routedEntry
+				}
+			}
+			if err := buyer.ValidateRateCardDelta(liveCfg.Rewards.RateCard, guardNext, opts.DeltaGuard); err != nil {
 				fail("%v", err)
 			}
 		}

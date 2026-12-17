@@ -70,4 +70,29 @@ func TestRoutedRateCardValidateAndDigest(t *testing.T) {
 	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "collides with rewards.rate_card") {
 		t.Fatalf("expected rewards.rate_card collision error, got %v", err)
 	}
+
+	// An identical row under the same key is the tolerated first step of a
+	// routed migration.
+	cfg.Billing.RoutedRateCard = RoutedRateCard{
+		"qwen3-8b": {PromptCreditsPerMtok: 500, CompletionCreditsPerMtok: 1000},
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("identical rewards overlap rejected: %v", err)
+	}
+	// Spelling the cache-hit rate on one side only is not identical.
+	cfg.Billing.RoutedRateCard = RoutedRateCard{
+		"qwen3-8b": {PromptCreditsPerMtok: 500, PromptCacheHitCreditsPerMtok: 500, CompletionCreditsPerMtok: 1000, promptCacheHitRateSet: true},
+	}
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "collides with rewards.rate_card") {
+		t.Fatalf("expected collision for implicit/explicit cache-hit overlap, got %v", err)
+	}
+	// A malibu/-prefixed rewards key is never an identical overlap.
+	delete(cfg.Rewards.RateCard, "qwen3-8b")
+	cfg.Rewards.RateCard["malibu/qwen3-8b"] = RateCardEntry{PromptCreditsPerMtok: 500, CompletionCreditsPerMtok: 1000}
+	cfg.Billing.RoutedRateCard = RoutedRateCard{
+		"qwen3-8b": {PromptCreditsPerMtok: 500, CompletionCreditsPerMtok: 1000},
+	}
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), "collides with rewards.rate_card") {
+		t.Fatalf("expected collision with malibu/-prefixed rewards key, got %v", err)
+	}
 }

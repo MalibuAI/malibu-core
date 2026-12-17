@@ -66,3 +66,11 @@ func (c RoutedRateCard) Digest() string {
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])
 }
+
+// RoutedRateCardEntryIdentical reports whether a billing.routed_rate_card row
+// and a rewards.rate_card row are the same row: all three rates equal and the
+// cache-hit rate spelled (or omitted) the same way, so the merged rate table
+// and its digest are byte-identical whichever side supplies the row.
+func RoutedRateCardEntryIdentical(a, b RateCardEntry) bool {
+	return a == b
+}

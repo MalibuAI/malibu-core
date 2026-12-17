@@ -7817,6 +7817,109 @@ def coordinator_credit_rows(text: str) -> dict:
     return out
 
 
+COORDINATOR_ROUTED_RATE_CARD_LINE = re.compile(r"^\s*[\"']?routed_rate_card[\"']?\s*:")
+# Any spelling of a routed_rate_card key, block or flow (the overlay check's shape).
+COORDINATOR_ROUTED_RATE_CARD_ANY = re.compile(r"""(^|[\s{,])["']?routed_rate_card["']?\s*:""")
+
+
+def parse_coordinator_routed_rate_card(text: str) -> dict:
+    """`billing.routed_rate_card` of a coordinator yaml (SPEC-005 §5.6.1),
+    mapped onto the published credit fields.
+
+    Same narrow, fail-closed reader shape as `parse_coordinator_rewards`:
+    column-0 `billing:`, the `routed_rate_card:` child at indent 2, rows at
+    indent 4, the three credit fields at indent 6, each spelled explicitly.
+    `routed_rate_card: {}` and an absent key read as no rows. Any other
+    spelling of a `routed_rate_card` key anywhere in the file fails closed,
+    so a card this reader cannot see is never treated as empty.
+    """
+    rows: dict[str, dict] = {}
+    in_billing = False
+    in_routed = False
+    found = 0
+    current: str | None = None
+    for raw_line in text.splitlines():
+        line = re.sub(r"(?:(?<=\s)|^)#.*$", "", raw_line).rstrip()
+        if not line.strip():
+            continue
+        if "\t" in line:
+            if in_routed:
+                fail("coordinator.yaml: tabs are not permitted in billing.routed_rate_card")
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        body = line.strip()
+        if indent == 0:
+            in_billing = body == "billing:"
+            in_routed = False
+            current = None
+            continue
+        if in_billing and indent == 2:
+            in_routed = False
+            current = None
+            if COORDINATOR_ROUTED_RATE_CARD_LINE.match(body):
+                found += 1
+                value = body.split(":", 1)[1].strip()
+                if value == "{}":
+                    continue
+                if value:
+                    fail(f"coordinator.yaml: billing.routed_rate_card must be a block mapping or {{}}, got {value!r}")
+                in_routed = True
+            continue
+        if not in_routed:
+            continue
+        if indent == 4:
+            if not body.endswith(":"):
+                fail(f"coordinator.yaml: unexpected billing.routed_rate_card entry {body!r}")
+            current = body[:-1].strip().strip("\"'")
+            if current in rows:
+                fail(f"coordinator.yaml: duplicate billing.routed_rate_card row {current!r}")
+            rows[current] = {}
+            continue
+        if indent == 6 and current is not None:
+            name, _, value = body.partition(":")
+            name = name.strip()
+            if name not in COORDINATOR_RATE_FIELD_MAP.values():
+                fail(f"coordinator.yaml: billing.routed_rate_card.{current}.{name} is not a credit field")
+            if name in rows[current]:
+                fail(f"coordinator.yaml: duplicate billing.routed_rate_card.{current}.{name}")
+            if not re.fullmatch(r"[0-9]+", value.strip()):
+                fail(f"coordinator.yaml: billing.routed_rate_card.{current}.{name} must be a non-negative integer")
+            rows[current][name] = int(value.strip())
+            continue
+        fail(f"coordinator.yaml: unexpected line in billing.routed_rate_card: {raw_line.strip()!r}")
+    spelled = sum(
+        len(COORDINATOR_ROUTED_RATE_CARD_ANY.findall(re.sub(r"(?:(?<=\s)|^)#.*$", "", raw_line)))
+        for raw_line in text.splitlines()
+    )
+    if spelled != found or found > 1:
+        fail("coordinator.yaml: cannot read billing.routed_rate_card unambiguously "
+             "(it must appear once, as a 2-space child of a column-0 billing: block)")
+    out = {}
+    for key, row in rows.items():
+        if key == "default":
+            fail("coordinator.yaml: billing.routed_rate_card.default is not allowed")
+        missing = sorted(set(COORDINATOR_RATE_FIELD_MAP.values()) - set(row))
+        if missing:
+            fail(f"coordinator.yaml: billing.routed_rate_card.{key} is missing {missing} "
+                 "(a pricing release reads only explicitly spelled routed rows)")
+        out[key] = {field: row[coordinator_field] for field, coordinator_field in COORDINATOR_RATE_FIELD_MAP.items()}
+    return out
+
+
+def pricing_effective_table(rows: dict, routed: dict) -> dict:
+    """Port of `billing.EffectiveRewardsConfig`: the table the coordinator bills
+    from, rewards.rate_card rows merged with billing.routed_rate_card rows
+    (rewards wins; a routed `default` never applies). `rate_row_for` over this
+    table resolves exactly as `billing.RateForWithRouted` while routed keys are
+    disjoint from rewards keys or identical to them, which the coordinator
+    enforces."""
+    if not routed:
+        return rows
+    merged = {key: row for key, row in routed.items() if key != "default"}
+    merged.update(rows)
+    return merged
+
+
 def pricing_table_sha256(credit_rows: dict) -> str:
     return sha256(pricing_canonical_bytes(credit_rows))
 
@@ -7943,14 +8046,24 @@ def pricing_effective_diff(
     pinned_names: set[str],
     ack_data: bytes,
     new_names: set[str] = frozenset(),
+    routed: dict | None = None,
 ) -> tuple[dict, dict]:
     """(diff, new): `diff` is the operator-acked object over table keys ∪ release
     names ∪ PINNED names; `new` covers only names first seen after pinning and is
     kept out of the digest, so a name leaving the window never invalidates the
-    ack while a new name that creates an unacknowledged move still refuses."""
+    ack while a new name that creates an unacknowledged move still refuses.
+
+    `rows` and the table digests describe the signed rate-card rows (what the
+    release changes); per-name moves are judged on the effective tables, the
+    signed rows merged with the live `billing.routed_rate_card` (`routed`,
+    the same on both sides: a pricing release changes only rewards.rate_card).
+    A row that leaves the signed card while an identical routed row is live is
+    therefore a row removal but no price move."""
     acks = load_pricing_move_acks(ack_data, "acknowledged-pricing-moves.json")
     names = set(base_names) | set(live) | set(candidate) | set(pinned_names)
-    moves = pricing_model_moves(live, candidate, names, acks)
+    routed = routed or {}
+    live_effective, candidate_effective = pricing_effective_table(live, routed), pricing_effective_table(candidate, routed)
+    moves = pricing_model_moves(live_effective, candidate_effective, names, acks)
     diff = {
         "schema_version": PRICING_EFFECTIVE_DIFF_SCHEMA,
         "live_table_sha256": pricing_table_sha256(live),
@@ -7961,7 +8074,7 @@ def pricing_effective_diff(
         "rows": pricing_rows_diff(live, candidate),
         **moves,
     }
-    return diff, pricing_model_moves(live, candidate, set(new_names) - names, acks)
+    return diff, pricing_model_moves(live_effective, candidate_effective, set(new_names) - names, acks)
 
 
 PRICING_ACKNOWLEDGED_SCHEMA = "macprovider.pricing-acknowledged.v1"
@@ -8048,8 +8161,10 @@ def cmd_pricing_effective_diff(
         except UnicodeDecodeError as exc:
             fail(f"{live_config}: not UTF-8: {exc}")
         live = coordinator_credit_rows(live_text)
+        routed = parse_coordinator_routed_rate_card(live_text)
     else:
         live = pricing_credit_rows(validate_rate_card(live_rate_card.read_bytes())["rows"])
+        routed = {}
     candidate = pricing_credit_rows(validate_rate_card(candidate_rate_card.read_bytes())["rows"])
     base_names: set[str] = set()
     try:
@@ -8059,7 +8174,7 @@ def cmd_pricing_effective_diff(
         fail(f"pricing-effective-diff: malformed release input: {exc!r}")
     pinned = load_model_name_list(pinned_names_path.read_bytes(), str(pinned_names_path))
     new = set() if new_names_path is None else load_model_name_list(new_names_path.read_bytes(), str(new_names_path))
-    diff, new_moves = pricing_effective_diff(live, candidate, base_names, pinned, ack_path.read_bytes(), new)
+    diff, new_moves = pricing_effective_diff(live, candidate, base_names, pinned, ack_path.read_bytes(), new, routed)
     data = pricing_canonical_bytes(diff)
     write_new_file(output, data)
     ok = not diff["unacknowledged_moves"] and not new_moves["unacknowledged_moves"]
@@ -8082,8 +8197,14 @@ def _content_gate_pricing(
     ack_data: bytes | None,
     pricing_diff: bytes | None,
     pricing_diff_sha256: str | None,
+    routed_config: bytes | None = None,
 ) -> dict:
-    """#1693 pricing scope. Returns the `pricing` rows diff; appends refusals to `by_lane`."""
+    """#1693 pricing scope. Returns the `pricing` rows diff; appends refusals to `by_lane`.
+
+    `routed_config` is the reviewed coordinator.yaml whose
+    `billing.routed_rate_card` the offline move check merges into both tables
+    (see `pricing_effective_diff`); the on-host diff merges the live one, so a
+    move is accepted only when both agree that it is none."""
     release_obj = strict_json((release / RATE_CARD_FEED_NAME).read_bytes(), f"{release}/{RATE_CARD_FEED_NAME}")
     live_obj = strict_json((live / RATE_CARD_FEED_NAME).read_bytes(), f"{live}/{RATE_CARD_FEED_NAME}")
     live_rows, release_rows = live_obj["rows"], release_obj["rows"]
@@ -8113,8 +8234,20 @@ def _content_gate_pricing(
     except CatalogError as exc:
         by_lane["pricing-unacked-move"].append(str(exc))
         return rows_diff
+    routed: dict = {}
+    if routed_config is not None:
+        try:
+            routed = parse_coordinator_routed_rate_card(routed_config.decode("utf-8"))
+        except (CatalogError, UnicodeDecodeError) as exc:
+            by_lane["pricing-unacked-move"].append(f"reviewed coordinator.yaml billing.routed_rate_card: {exc}")
+            return rows_diff
     names = release_model_names(release) | release_model_names(live)
-    offline = pricing_model_moves(live_credits, release_credits, names | set(live_credits) | set(release_credits), acks)
+    offline = pricing_model_moves(
+        pricing_effective_table(live_credits, routed),
+        pricing_effective_table(release_credits, routed),
+        names | set(live_credits) | set(release_credits),
+        acks,
+    )
     for name in offline["unacknowledged_moves"]:
         by_lane["pricing-unacked-move"].append(
             f"served model {name!r} moves rate row without an entry in acknowledged-pricing-moves.json"
@@ -8270,7 +8403,18 @@ def content_gate(
 
     if ack_data is None and commit is None and ACKNOWLEDGED_PRICING_MOVES_PATH.exists():
         ack_data = ACKNOWLEDGED_PRICING_MOVES_PATH.read_bytes()
-    pricing = _content_gate_pricing(release, live, by_lane, ack_data, pricing_diff, pricing_diff_sha256)
+    # The reviewed coordinator.yaml carries the billing.routed_rate_card the
+    # offline move check merges: the commit's bytes, else the sha-pinned Tier-2
+    # trust root (the reviewed commit's coordinator.yaml beside a shipped
+    # verifier), else the working tree's.
+    if commit is not None:
+        routed_config = _git_show(repo, commit, COORDINATOR_CONFIG_REPO_PATH)
+    elif tier2_coordinator_config is not None:
+        routed_config = tier2_coordinator_config.read_bytes()
+    else:
+        working = repo / COORDINATOR_CONFIG_REPO_PATH
+        routed_config = working.read_bytes() if working.exists() else None
+    pricing = _content_gate_pricing(release, live, by_lane, ack_data, pricing_diff, pricing_diff_sha256, routed_config)
     if ack_missing and any(pricing.values()):
         by_lane["unverified-commit"].append(f"commit {commit} lacks {ACKNOWLEDGED_PRICING_MOVES_PATH.relative_to(ROOT)}")
     commit_block_sha256 = None

@@ -25,7 +25,8 @@ type autotuneReleaseValidationOptions struct {
 	// must be the release's signed rows.
 	ExpectBaseEquivalent string
 	// ResolveModelNames is a JSON array of model names. Each is resolved with
-	// RateFor against the live table (ExpectBaseEquivalent + --config-overlay)
+	// RateFor against the live effective table (ExpectBaseEquivalent +
+	// --config-overlay, rewards.rate_card merged with billing.routed_rate_card)
 	// and the candidate effective table.
 	ResolveModelNames string
 	// DeltaGuard enforces automated price-delta circuit breakers (issue #70)
@@ -100,8 +101,14 @@ func validatePricingRelease(r *autotuneReleaseValidation, opts autotuneReleaseVa
 			fail("live config: %v", err)
 			return
 		}
+		// Both sides are the effective tables the coordinator bills from:
+		// rewards.rate_card merged with billing.routed_rate_card (rewards wins).
+		// A row that leaves the signed card while an identical routed row
+		// stays live is therefore no price change and no removal.
+		liveTable := billing.EffectiveRewardsConfig(liveCfg.Rewards, liveCfg.Billing.RoutedRateCard).RateCard
+		candidateTable := billing.EffectiveRewardsConfig(cfg.Rewards, cfg.Billing.RoutedRateCard).RateCard
 		if opts.DeltaGuard.Active() {
-			if err := buyer.ValidateRateCardDelta(liveCfg.Rewards.RateCard, cfg.Rewards.RateCard, opts.DeltaGuard); err != nil {
+			if err := buyer.ValidateRateCardDelta(liveTable, candidateTable, opts.DeltaGuard); err != nil {
 				fail("%v", err)
 			}
 		}
@@ -114,8 +121,8 @@ func validatePricingRelease(r *autotuneReleaseValidation, opts autotuneReleaseVa
 			for _, name := range names {
 				r.ModelResolutions = append(r.ModelResolutions, autotuneModelResolution{
 					Name: name,
-					Old:  resolvedRate(liveCfg.Rewards.RateCard, name),
-					New:  resolvedRate(cfg.Rewards.RateCard, name),
+					Old:  resolvedRate(liveTable, name),
+					New:  resolvedRate(candidateTable, name),
 				})
 			}
 		}

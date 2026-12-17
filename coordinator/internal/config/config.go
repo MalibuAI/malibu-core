@@ -4111,8 +4111,15 @@ func (c Config) Validate() error {
 			rewardsKeys[lowerRK] = rk
 			rewardsKeys[strings.TrimPrefix(lowerRK, "malibu/")] = rk
 		}
-		for model := range c.Billing.RoutedRateCard {
+		for model, routedEntry := range c.Billing.RoutedRateCard {
 			if rk, ok := rewardsKeys[model]; ok {
+				// The one tolerated overlap is a routed row identical to the
+				// rewards row of the same key: the first step of moving a
+				// routed model out of the signed card (prices unchanged,
+				// rewards.rate_card still wins in every lookup).
+				if rk == model && RoutedRateCardEntryIdentical(routedEntry, c.Rewards.RateCard[rk]) {
+					continue
+				}
 				return fmt.Errorf("billing.routed_rate_card.%s collides with rewards.rate_card.%s", model, rk)
 			}
 		}

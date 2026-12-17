@@ -796,7 +796,7 @@ except FileNotFoundError:
     print("OVERLAY=ok"); raise SystemExit
 except (OSError, UnicodeDecodeError):
     print("OVERLAY=unreadable"); raise SystemExit
-key = re.compile(r"""(^|[\s{,])["']?(rate_card|provider_share|global_multiplier|usd_per_million_credits)["']?\s*:""")
+key = re.compile(r"""(^|[\s{,])["']?(rate_card|routed_rate_card|provider_share|global_multiplier|usd_per_million_credits)["']?\s*:""")
 hits = sorted({m.group(2) for line in text.splitlines() for m in [key.search(line.split("#", 1)[0])] if m})
 print("OVERLAY=" + ("ok" if not hits else "carries " + ",".join(hits)))
 PY

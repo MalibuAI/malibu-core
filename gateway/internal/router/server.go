@@ -106,6 +106,9 @@ type Server struct {
 	relayBlindMetadataLimits *requestRateLimiter
 	usageReadLimits          *requestRateLimiter
 	plansLimits              *requestRateLimiter
+	deviceAuthLimits         *requestRateLimiter
+	devicePollCodeLimits     *requestRateLimiter
+	deviceAuthFailures       *deviceFailureLimiter
 	publicStatsLimits        *publicStatsRateLimiter
 	modelStats               *modelStatsAggregator
 	plansCatalogMu           sync.RWMutex
@@ -269,6 +272,7 @@ type Store interface {
 	storage.SwarmUsageStore
 	storage.WalletSessionStore
 	storage.WalletAuthStore
+	storage.DeviceAuthStore
 	storage.RelayBlindStore
 	storage.AuditStore
 	storage.FeedbackStore
@@ -405,6 +409,9 @@ func New(cfg config.Config, store Store, oauth auth.OAuthProvider, opts ...Optio
 		relayBlindMetadataLimits: newRequestRateLimiter(),
 		usageReadLimits:          newRequestRateLimiter(),
 		plansLimits:              newRequestRateLimiter(),
+		deviceAuthLimits:         newRequestRateLimiter(),
+		devicePollCodeLimits:     newRequestRateLimiter(),
+		deviceAuthFailures:       newDeviceFailureLimiter(),
 		publicStatsLimits:        newPublicStatsRateLimiter(),
 		modelStats:               newModelStatsAggregator(),
 		idlessDedupe:             newIdlessDedupeIndex(),
@@ -485,6 +492,11 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("/auth/demo-session", s.withCORSWithCredentials(http.MethodPost, http.HandlerFunc(s.handleDemoSession)))
 	mux.Handle("/v1/auth/wallet/challenge", s.withCORS(http.MethodPost, http.HandlerFunc(s.handleWalletAuthChallenge)))
 	mux.Handle("/v1/auth/wallet/verify", s.withCORS(http.MethodPost, http.HandlerFunc(s.handleWalletAuthVerify)))
+	// SPEC-006-R040: RFC 8628 device authorization (features.device_auth).
+	mux.HandleFunc("/v1/auth/device/start", s.handleDeviceAuthStart)
+	mux.HandleFunc("/v1/auth/device/poll", s.handleDeviceAuthPoll)
+	mux.Handle("/v1/auth/device/lookup", s.withCORS(http.MethodPost, http.HandlerFunc(s.handleDeviceAuthLookup)))
+	mux.Handle("/v1/auth/device/approve", s.withCORS(http.MethodPost, http.HandlerFunc(s.handleDeviceAuthApprove)))
 	mux.HandleFunc("/auth/api-keys", s.handleAPIKeys)
 	mux.HandleFunc("/auth/api-keys/", s.handleAPIKeyAction)
 	mux.HandleFunc("/v1/signup/instant", s.handleInstantSignup)
@@ -2064,6 +2076,10 @@ func usageKeysJSON(keys []storage.APIKeySummary) []map[string]any {
 			"status":     k.Status,
 			"created_at": k.CreatedAt.UTC().Format(time.RFC3339),
 		}
+		if k.Label != "" {
+			// SPEC-006-R040: the client a device key was issued to.
+			key["label"] = k.Label
+		}
 		if !k.RevokedAt.IsZero() {
 			key["revoked_at"] = k.RevokedAt.UTC().Format(time.RFC3339)
 		}
@@ -2978,6 +2994,9 @@ func writeJSON(w http.ResponseWriter, status int, body any) {
 // not silently reintroduce finding H2 by defaulting a transient code to
 // false just because it took the fallback path.
 var gatewayRetryableByCode = map[string]bool{
+	// SPEC-006-R040 device authorization: store briefly unavailable or at
+	// its live-authorization cap.
+	"device_auth_failed": true, "device_auth_busy": true, "device_code_attempts_exceeded": true,
 	// Public GET /v1/speed: the Unlimited covered model is briefly unknown.
 	"speed_unavailable": true,
 	// SPEC-056 seller API: store, vault or identity briefly unavailable, and
@@ -3077,6 +3096,9 @@ var gatewayRetryableByCode = map[string]bool{
 // code must be explicitly triaged into one set or the other rather than
 // silently defaulting to false.
 var gatewayPermanentCodes = map[string]bool{
+	// SPEC-006-R040 device authorization refusals.
+	"invalid_client_name": true, "device_code_not_found": true, "invalid_decision": true,
+	"device_approve_restricted_key": true, "too_many_api_keys": true,
 	// SPEC-056 seller API refusals.
 	"seller_marketplace_unavailable": true, "invalid_seller_key": true, "seller_console_auth_required": true, "seller_self_serve_closed": true,
 	"credential_reported": true, "invalid_report": true, "invalid_denylist_import": true, "invalid_denylist_remove": true, "denylist_entry_not_found": true,

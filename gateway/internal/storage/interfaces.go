@@ -237,3 +237,39 @@ type ExplorerStore interface {
 	ExplorerActivity(ctx context.Context, q ExplorerActivityQuery) (ExplorerActivityList, error)
 	ExplorerHealth(ctx context.Context, since time.Time) (ExplorerHealth, error)
 }
+
+// DeviceAuthStore holds RFC 8628 device authorizations (SPEC-006-R040).
+type DeviceAuthStore interface {
+	// CreateDeviceAuthorization stores a pending authorization. It first
+	// deletes expired rows, then refuses with ErrDeviceAuthSubnetCapacity
+	// when d.StartSubnet already holds caps.MaxLivePerSubnet live rows, with
+	// ErrDeviceAuthCapacity when caps.MaxLive are live in total, and with
+	// ErrDeviceUserCodeTaken when the user code is in use.
+	CreateDeviceAuthorization(ctx context.Context, d DeviceAuthorization, caps DeviceStartCaps, now time.Time) error
+	// LookupDeviceAuthorization returns the live pending authorization for a
+	// user code, or ErrNotFound.
+	LookupDeviceAuthorization(ctx context.Context, userCode string, now time.Time) (DeviceAuthorization, error)
+	// DecideDeviceAuthorization approves (binding accountID) or denies the
+	// live pending authorization for a user code, once. ErrNotFound when
+	// there is none, the account is not active or the approving key is not
+	// an active key of that account. An approval is refused with
+	// ErrDeviceKeyLimit when the account already holds limit.MaxActiveKeys
+	// active keys.
+	DecideDeviceAuthorization(ctx context.Context, userCode, accountID, approverKeyID string, approve bool, limit DeviceKeyLimit, now time.Time) (DeviceAuthorization, error)
+	// PeekDeviceAuthorization reads the authorization for a device code hash
+	// without changing it (status, account, approving key, expiry), or
+	// ErrNotFound.
+	PeekDeviceAuthorization(ctx context.Context, deviceCodeHash []byte) (DeviceAuthorization, error)
+	// PollDeviceAuthorization applies one poll for a device code hash. When
+	// the authorization is approved, its account is active, the approving
+	// key is still active with no model allowlist or non-standard trust
+	// tier, the account is under policy.MaxActiveKeys and policy.Withdraw is
+	// false, key is inserted for that account, labelled with the client name,
+	// and the authorization deleted, atomically. An approved authorization
+	// polled with an empty key.KeyID (it was approved after the caller
+	// peeked) answers authorization_pending and changes nothing. ErrNotFound
+	// for an unknown or already-collected code (answered without taking the
+	// write lock).
+	PollDeviceAuthorization(ctx context.Context, deviceCodeHash []byte, key APIKey, policy DevicePollPolicy, now time.Time) (DevicePollResult, error)
+	PruneExpiredDeviceAuthorizations(ctx context.Context, now time.Time) (int64, error)
+}

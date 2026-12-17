@@ -200,8 +200,11 @@ func (s *Server) unlimitedSpeedModel(ctx context.Context) string {
 	return unlimitedCoveredModel(cached)
 }
 
+// fetchPlansCatalog detaches from the caller's cancellation: the answer is
+// shared through the cache, so one disconnecting reader must not turn it into
+// a cached 503 for everyone.
 func (s *Server) fetchPlansCatalog(ctx context.Context) ([]byte, bool) {
-	ctx, cancel := context.WithTimeout(ctx, publicSpeedCatalogTimeout)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), publicSpeedCatalogTimeout)
 	defer cancel()
 	target := strings.TrimRight(s.coordinatorBuyerURL(), "/") + plansUpstreamPrefix + "catalog"
 	upReq, err := newInternalUpstreamRequest(ctx, http.MethodGet, target, plansUpstreamPrefix, nil)

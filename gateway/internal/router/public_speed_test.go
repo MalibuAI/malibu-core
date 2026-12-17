@@ -1,6 +1,7 @@
 package router
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -32,6 +33,9 @@ func newPublicSpeedHarness(t *testing.T) *publicSpeedHarness {
 			return responseWithBody(http.StatusNotFound, nil, `{}`), nil
 		}
 		e.catalogCalls.Add(1)
+		if err := r.Context().Err(); err != nil {
+			return nil, err
+		}
 		if e.catalogFail.Load() {
 			return responseWithBody(http.StatusInternalServerError, nil, `{"error":"down"}`), nil
 		}
@@ -236,5 +240,18 @@ func TestUnlimitedCoveredModel(t *testing.T) {
 		if got := unlimitedCoveredModel([]byte(tc.in)); got != tc.want {
 			t.Fatalf("unlimitedCoveredModel(%s)=%q want %q", tc.in, got, tc.want)
 		}
+	}
+}
+
+func TestPublicSpeedCanceledReaderDoesNotCacheOutage(t *testing.T) {
+	e := newPublicSpeedHarness(t)
+	e.record(publicSpeedTestModel, 25)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	req := httptest.NewRequest(http.MethodGet, "/v1/speed", nil).WithContext(ctx)
+	req.RemoteAddr = "192.0.2.41:1234"
+	e.h.ServeHTTP(httptest.NewRecorder(), req)
+	if rec := e.get(http.MethodGet); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "median_tok_s") {
+		t.Fatalf("a canceled first reader must not cache an outage: %d %s", rec.Code, rec.Body.String())
 	}
 }

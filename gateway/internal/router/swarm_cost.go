@@ -87,12 +87,13 @@ func (s *Server) swarmSeatPrice(ctx context.Context, parentReq *http.Request, us
 	}, http.StatusOK, nil
 }
 
-// fetchSwarmRateCard reads the coordinator's live rate card, never the
-// gateway's public-feed cache.
+// fetchSwarmRateCard reads the coordinator's live merged rate card (signed
+// rows plus billing.routed_rate_card rows), never the gateway's public-feed
+// cache.
 func (s *Server) fetchSwarmRateCard(ctx context.Context, parentReq *http.Request) (*swarmRateCard, error) {
 	ctx, cancel := context.WithTimeout(ctx, swarmRateCardTimeout)
 	defer cancel()
-	upReq, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(s.coordinatorBuyerURL(), "/")+publicRateCardPath, nil)
+	upReq, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(s.coordinatorBuyerURL(), "/")+publicRateCardPath+"?"+publicRateCardMergedQuery, nil)
 	if err != nil {
 		return nil, err
 	}

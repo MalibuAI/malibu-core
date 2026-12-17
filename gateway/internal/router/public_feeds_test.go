@@ -689,7 +689,7 @@ func TestPublicRateCardExactIDLookupAndAliasExpansion(t *testing.T) {
 	const signedBody = `{"version":"v-parity","policy_version":"autotune-policy-v1","generated_at":"2026-12-07T00:00:00Z","usd_per_million_credits":1.0,"rows":{"default":{"prompt_rate_per_mtok":13500,"prompt_cache_hit_rate_per_mtok":3375,"completion_rate_per_mtok":27000,"provider_share_bps":9000,"global_multiplier_ppm":1000000},"gpt-6.2-astra":{"prompt_rate_per_mtok":3990000,"prompt_cache_hit_rate_per_mtok":290000,"completion_rate_per_mtok":19990000,"provider_share_bps":9000,"global_multiplier_ppm":1000000},"gemini-4-neon":{"prompt_rate_per_mtok":1850000,"prompt_cache_hit_rate_per_mtok":120000,"completion_rate_per_mtok":9250000,"provider_share_bps":9000,"global_multiplier_ppm":1000000},"qwen3-8b":{"prompt_rate_per_mtok":13500,"prompt_cache_hit_rate_per_mtok":3375,"completion_rate_per_mtok":27000,"provider_share_bps":9000,"global_multiplier_ppm":1000000}}}`
 	var pathHits atomic.Int32
 	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		if r.URL.RawQuery != "" {
+		if r.URL.RawQuery != "" && r.URL.RawQuery != "include_routed=1" {
 			t.Errorf("upstream rate-card request leaked query %q", r.URL.RawQuery)
 		}
 		pathHits.Add(1)
@@ -779,7 +779,92 @@ func TestPublicRateCardExactIDLookupAndAliasExpansion(t *testing.T) {
 	if raw.Body.String() != signedBody {
 		t.Fatalf("unfiltered /v1/rate-card mutated signed bytes: %s", raw.Body.String())
 	}
-	if pathHits.Load() != 2 {
-		t.Fatalf("upstream fetch count=%d want 2 (1 paired fetch cached across derived lookups)", pathHits.Load())
+	if pathHits.Load() != 3 {
+		t.Fatalf("upstream fetch count=%d want 3 (1 merged fetch cached across derived lookups + 1 paired fetch)", pathHits.Load())
+	}
+}
+
+// TestPublicRateCardServesRoutedRowsFromMergedView: a model priced only in the
+// coordinator's billing.routed_rate_card is visible through ?model=,
+// ?expand_aliases and ?include_routed=1, while the unfiltered card stays the
+// signed bytes, and no client query reaches the coordinator.
+func TestPublicRateCardServesRoutedRowsFromMergedView(t *testing.T) {
+	const row = `{"prompt_rate_per_mtok":3990000,"prompt_cache_hit_rate_per_mtok":290000,"completion_rate_per_mtok":19990000,"provider_share_bps":9000,"global_multiplier_ppm":1000000}`
+	const defaultRow = `{"prompt_rate_per_mtok":13500,"prompt_cache_hit_rate_per_mtok":3375,"completion_rate_per_mtok":27000,"provider_share_bps":9000,"global_multiplier_ppm":1000000}`
+	const signedBody = `{"version":"v-signed","policy_version":"autotune-policy-v1","generated_at":"2026-12-07T00:00:00Z","usd_per_million_credits":1.0,"rows":{"default":` + defaultRow + `}}`
+	const mergedBody = `{"version":"v-merged","policy_version":"autotune-policy-v1","generated_at":"2026-12-07T00:00:00Z","usd_per_million_credits":1.0,"rows":{"default":` + defaultRow + `,"routed-only-model":` + row + `}}`
+	var mu sync.Mutex
+	queries := map[string]int{}
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		mu.Lock()
+		queries[r.URL.Path+"?"+r.URL.RawQuery]++
+		mu.Unlock()
+		switch {
+		case r.URL.Path == "/v1/rate-card" && r.URL.RawQuery == "include_routed=1":
+			return responseWithBody(http.StatusOK, http.Header{"Content-Type": []string{"application/json"}, "Cache-Control": []string{"no-store"}, "X-Malibu-Rate-Card-Merged": []string{"routed"}}, mergedBody), nil
+		case r.URL.Path == "/v1/rate-card" && r.URL.RawQuery == "":
+			return responseWithBody(http.StatusOK, http.Header{"Content-Type": []string{"application/json"}}, signedBody), nil
+		case r.URL.Path == "/v1/rate-card.sig" && r.URL.RawQuery == "":
+			return responseWithBody(http.StatusOK, http.Header{"Content-Type": []string{"application/json"}}, testRateCardSig), nil
+		default:
+			t.Errorf("unexpected upstream %s", r.URL.String())
+			return responseWithBody(http.StatusNotFound, nil, ""), nil
+		}
+	})}
+	h, _, _, _ := newTestHarnessConfig(t, fakeOAuth{}, func(cfg *config.Config) {
+		cfg.Coordinator.BuyerURL = "http://buyer.test"
+		cfg.Coordinator.OperatorURL = "http://operator.test"
+	}, WithHTTPClient(client))
+
+	byModel := assertStatus(t, h, http.MethodGet, "/v1/rate-card?model=routed-only-model", "", "", "192.0.2.10", http.StatusOK)
+	var got map[string]any
+	if err := json.Unmarshal(byModel.Body.Bytes(), &got); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if got["resolved_key"] != "routed-only-model" {
+		t.Fatalf("routed-only model not resolved: %s", byModel.Body.String())
+	}
+
+	expanded := assertStatus(t, h, http.MethodGet, "/v1/rate-card?expand_aliases=1", "", "", "192.0.2.10", http.StatusOK)
+	if !strings.Contains(expanded.Body.String(), `"routed-only-model"`) {
+		t.Fatalf("expand_aliases misses routed row: %s", expanded.Body.String())
+	}
+
+	merged := assertStatus(t, h, http.MethodGet, "/v1/rate-card?include_routed=1&evil=1", "", "", "192.0.2.10", http.StatusOK)
+	if merged.Body.String() != mergedBody {
+		t.Fatalf("include_routed body=%q want merged upstream bytes", merged.Body.String())
+	}
+	if merged.Header().Get("X-Malibu-Rate-Card-Merged") != "routed" || merged.Header().Get("Cache-Control") != "private, max-age=60" {
+		t.Fatalf("include_routed headers=%v", merged.Header())
+	}
+	head := assertStatus(t, h, http.MethodHead, "/v1/rate-card?include_routed=true", "", "", "192.0.2.10", http.StatusOK)
+	if head.Body.Len() != 0 {
+		t.Fatalf("HEAD body=%q", head.Body.String())
+	}
+
+	raw := assertStatus(t, h, http.MethodGet, "/v1/rate-card", "", "", "192.0.2.10", http.StatusOK)
+	if raw.Body.String() != signedBody {
+		t.Fatalf("unfiltered /v1/rate-card=%q want the signed bytes", raw.Body.String())
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if queries["/v1/rate-card?include_routed=1"] != 1 {
+		t.Fatalf("merged fetches=%v want one cached merged fetch", queries)
+	}
+	for q := range queries {
+		if strings.Contains(q, "evil") || strings.Contains(q, "model=") || strings.Contains(q, "expand") {
+			t.Fatalf("client query forwarded upstream: %v", queries)
+		}
+	}
+}
+
+func TestPublicUpstreamURLWithQueryReplacesQuery(t *testing.T) {
+	got, err := publicUpstreamURLWithQuery("http://user:pw@buyer.test/base?x=1#f", "/v1/rate-card", "include_routed=1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != "http://buyer.test/base/v1/rate-card?include_routed=1" {
+		t.Fatalf("url=%q", got)
 	}
 }

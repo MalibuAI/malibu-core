@@ -1049,8 +1049,8 @@ type routedBillingAdmitResponse struct {
 	// Appendix I); unlimited_plan.go applies its gateway rules.
 	UnlimitedApplied bool `json:"unlimited_applied,omitempty"`
 	// UnlimitedAgents is the subscription's agent count on an Unlimited
-	// admit: the account's Unlimited slot limit (0 from an older
-	// coordinator means unlimitedSlotsPerAccount).
+	// admit (0 from an older coordinator defaults to 1 legacy seat =
+	// unlimitedSlotsPerSeat, i.e. 2 concurrent slots).
 	UnlimitedAgents             int    `json:"unlimited_agents,omitempty"`
 	PromptRatePerMtok           int64  `json:"prompt_rate_per_mtok"`
 	PromptCacheHitRatePerMtok   int64  `json:"prompt_cache_hit_rate_per_mtok"`
@@ -3286,12 +3286,14 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 	// routed lease back; a request that is then admitted as a normal billed
 	// request must win it again before dispatch (non-Unlimited branch below).
 	var paceReleasedLease bool
-	if admitErr != nil && admitErr.Code == "plan_slow_lane_paced" {
+	if !spillover && fallbackAttemptLedgerFrom(r) == nil && admitErr != nil && admitErr.Code == "plan_slow_lane_paced" {
 		// Unlimited slow lane: the coordinator refused with no hold and
 		// said when the next request is admitted. Hold the request that
 		// long (bounded) instead of failing it, so agents slow down rather
 		// than stop. The general routed lease is released while waiting so
 		// a paced account never pins global, model or account slots.
+		// Skipped on spillover and non-final models fallback candidates so
+		// fallback runs immediately while upCtx is still fresh.
 		admitResp, admitErr, paceReleasedLease = s.waitUnlimitedPace(r, admitReq, admitResp, admitErr, releaseSlot)
 	}
 	if admitErr != nil {
@@ -3331,7 +3333,11 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			setConcurrencyRateLimitHeaders(w, unlimitedSlotsPerAccount, 0, concurrencyRetryAfterSeconds, s.now())
 		}
 		if admitErr.Code == "plan_slow_lane_paced" {
-			w.Header().Set("Retry-After", strconv.FormatInt(int64((admitErr.RetryAfter+time.Second-1)/time.Second), 10))
+			wait := admitErr.RetryAfter
+			if wait <= 0 {
+				wait = time.Second
+			}
+			w.Header().Set("Retry-After", strconv.FormatInt(int64((wait+time.Second-1)/time.Second), 10))
 		}
 		demand.markGatewayFailure(admitErr.Status, admitErr.Code)
 		writeError(w, admitErr.Status, admitErr.Type, admitErr.Code, admitErr.Message)
@@ -3555,11 +3561,17 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			rel, code, ok := s.routerBackend.acquireSlots(modelCfg.ID, subject.AccountID, accountConc)
 			if !ok {
 				closeHold(0, 0, 0, false, code)
+				if r.Context().Err() != nil {
+					demand.markTerminalOutcome(0, 0, "client_disconnect", true)
+					return true
+				}
+				msg := "Routed backend concurrency limit reached"
 				if code == "account_concurrency_exceeded" {
 					setConcurrencyRateLimitHeaders(w, accountConc, 0, concurrencyRetryAfterSeconds, s.now())
+					msg = "Account concurrency limit exceeded"
 				}
 				demand.markGatewayFailure(http.StatusTooManyRequests, code)
-				writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", code, "Routed backend concurrency limit reached")
+				writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", code, msg)
 				return true
 			}
 			defer rel()
@@ -4086,7 +4098,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			}
 		}
 		closeHold(0, 0, 0, false, lastCloseReason)
-		if allowWSFailover && confirmedZeroClose {
+		if allowWSFailover && confirmedZeroClose && !admitResp.UnlimitedApplied {
 			return false
 		}
 		demand.markGatewayFailure(lastHTTPStatus, lastErrCode)

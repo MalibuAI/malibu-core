@@ -645,9 +645,6 @@ SELECT max_prompt_tokens, max_output_tokens
 		waitMs = maxMs
 	}
 	wait := time.Duration(waitMs) * time.Millisecond
-	if wait > UnlimitedMaxPaceDebt {
-		wait = UnlimitedMaxPaceDebt
-	}
 	return false, 0, &UnlimitedPaceError{RetryAfter: wait}
 }
 
@@ -792,7 +789,7 @@ func unlimitedPlanEntry(cfg config.UnlimitedPlanConfig) UnlimitedPlanSpec {
 		DurationDays:              PlanDurationDays,
 		MaxConcurrentSlots:        UnlimitedSlotsPerSeat,
 		MaxAgents:                 UnlimitedMaxAgents,
-		FairUseUnitsPerDay:        cfg.FairUseUnitsPerDay,
+		FairUseUnitsPerDay:        lim.dailyUnits,
 		SlowLaneStartUnitsPerHour: slowStart,
 		SlowLaneFloorUnitsPerHour: slowFloor,
 		CoveredModels:             []string{model},

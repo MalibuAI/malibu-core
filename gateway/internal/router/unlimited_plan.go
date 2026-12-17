@@ -165,7 +165,7 @@ func (u *unlimitedSlots) unref(accountID string, a *unlimitedAccountSlots) {
 
 // tryAcquirePreAdmitProbe reserves a bounded pre-admit slot so an account whose
 // general routed concurrency is capped (e.g. free/instant or full PAYG) can
-// still probe coordinator admission for UnlimitedApplied up to 2 concurrent checks.
+// still probe coordinator admission for UnlimitedApplied up to unlimitedSlotsPerAccount concurrent checks.
 func (u *unlimitedSlots) tryAcquirePreAdmitProbe(accountID string) (func(), bool) {
 	a := u.ref(accountID)
 	u.mu.Lock()

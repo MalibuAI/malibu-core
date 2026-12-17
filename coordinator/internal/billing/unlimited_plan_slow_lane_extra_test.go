@@ -2,6 +2,7 @@ package billing
 
 import (
 	"context"
+	"math"
 	"testing"
 	"time"
 )
@@ -55,5 +56,27 @@ func TestUnlimitedSlowLaneAdmitsOneRequestAtATime(t *testing.T) {
 	_, err = admitUnlimitedTest(t, store, "acct_serial", "req_x2", slowLaneModel, t0.Add(2*time.Second))
 	if got := paceWait(t, err); got != time.Hour {
 		t.Fatalf("wait after close = %s, want 1h", got)
+	}
+}
+
+func TestUnlimitedSlowLaneAdmitHugePaceWaitDoesNotOverflow(t *testing.T) {
+	store := openTestBillingStore(t)
+	slowLaneTestConfig(store)
+	t0 := time.Date(2026, 12, 17, 9, 0, 0, 0, time.UTC)
+	subscribeAgentsForTest(t, store, "acct_huge", 1, t0)
+	h, err := admitUnlimitedTest(t, store, "acct_huge", "req_h0", slowLaneModel, t0)
+	if err != nil || !h.UnlimitedApplied {
+		t.Fatalf("admit: %+v %v", h, err)
+	}
+	closeUnlimitedTest(t, store, h.HoldID, 0, 0, 20_000, t0)
+	// Simulate an extreme future next_admit_ms (> 292 years ahead) so raw
+	// (next - nowMs) * time.Millisecond would overflow int64 without clamping.
+	hugeNextMs := t0.UnixMilli() + math.MaxInt64/int64(time.Millisecond) + 1000
+	if _, err := store.db.Exec(`INSERT OR REPLACE INTO unlimited_pace(account_id, next_admit_ms) VALUES ('acct_huge', ?)`, hugeNextMs); err != nil {
+		t.Fatalf("seed huge unlimited_pace: %v", err)
+	}
+	_, err = admitUnlimitedTest(t, store, "acct_huge", "req_h1", slowLaneModel, t0.Add(time.Second))
+	if got := paceWait(t, err); got != UnlimitedMaxPaceDebt {
+		t.Fatalf("huge wait clamped = %s, want %s", got, UnlimitedMaxPaceDebt)
 	}
 }

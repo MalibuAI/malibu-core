@@ -233,6 +233,9 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 	adapter := newAnthropicMessagesAdapter(w, requestID(r), s.now)
 	ctx := context.WithValue(r.Context(), anthropicMessagesAdapterContextKey{}, adapter)
 	s.handleChatCompletions(adapter, r.WithContext(ctx))
+	if r.Context().Err() != nil && adapter.status == 0 && adapter.body.Len() == 0 {
+		return
+	}
 	adapter.finish()
 }
 

@@ -1190,3 +1190,143 @@ func TestUnlimitedSlowLaneClientDisconnectDuringPaceReturnsSilentlyWithout429OrL
 		t.Fatalf("leaked unlimited slot entries after disconnect: %d", leaked)
 	}
 }
+
+func TestUnlimitedSlowLaneDisconnectSilentAcrossMessagesAndResponses(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		path string
+		body string
+	}{
+		{
+			name: "messages",
+			path: "/v1/messages",
+			body: `{"model":"` + unlimitedTestModel + `","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`,
+		},
+		{
+			name: "responses",
+			path: "/v1/responses",
+			body: `{"model":"` + unlimitedTestModel + `","max_output_tokens":64,"input":"hi"}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newUnlimitedHarness(t, 2)
+			e.mu.Lock()
+			e.paced, e.paceMs = 2, 5_000
+			e.mu.Unlock()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			done := make(chan *httptest.ResponseRecorder, 1)
+			go func() {
+				req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body)).WithContext(ctx)
+				req.Header.Set("Authorization", "Bearer "+e.key)
+				req.Header.Set("Content-Type", "application/json")
+				rec := httptest.NewRecorder()
+				e.h.ServeHTTP(rec, req)
+				done <- rec
+			}()
+			deadline := time.Now().Add(2 * time.Second)
+			for time.Now().Before(deadline) {
+				e.srv.unlimitedSlots.mu.Lock()
+				a := e.srv.unlimitedSlots.accounts["acct_unlimited"]
+				pacing := a != nil && a.pacing == 1
+				e.srv.unlimitedSlots.mu.Unlock()
+				if pacing {
+					break
+				}
+				time.Sleep(time.Millisecond)
+			}
+			cancel()
+			var rec *httptest.ResponseRecorder
+			select {
+			case rec = <-done:
+			case <-time.After(2 * time.Second):
+				t.Fatalf("%s: paced request did not abort on disconnect", tc.name)
+			}
+			if rec.Flushed || rec.Body.Len() != 0 {
+				t.Fatalf("%s: disconnect during slow lane must not synthesize error response: code=%d body=%q", tc.name, rec.Code, rec.Body.String())
+			}
+			e.srv.unlimitedSlots.mu.Lock()
+			leaked := len(e.srv.unlimitedSlots.accounts)
+			e.srv.unlimitedSlots.mu.Unlock()
+			if leaked != 0 {
+				t.Fatalf("%s: leaked unlimited slot entries after disconnect: %d", tc.name, leaked)
+			}
+		})
+	}
+}
+
+func TestUnlimitedSlowLaneMultiModelFallbackSkipsPaceWait(t *testing.T) {
+	e := newUnlimitedHarness(t, 4)
+	e.mu.Lock()
+	e.paced, e.paceMs = 1, 5_000
+	e.mu.Unlock()
+	body := `{"models":["` + unlimitedTestModel + `","` + paygTestModel + `"],"max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+e.key)
+	req.Header.Set("Content-Type", "application/json")
+	start := time.Now()
+	rec := httptest.NewRecorder()
+	e.h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), paygTestModel) {
+		t.Fatalf("models fallback must skip pace wait and run fallback model: code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if waited := time.Since(start); waited >= 500*time.Millisecond {
+		t.Fatalf("non-final fallback candidate waited %s in slow lane instead of falling back immediately", waited)
+	}
+}
+
+func TestUnlimitedNeverFailsOverToWSOnUpstreamFailure(t *testing.T) {
+	var coordChatHits int
+	coordSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/poolz":
+			writeJSON(w, http.StatusOK, map[string]any{"pool": []any{map[string]any{"id": "p1"}}})
+		case routedBillingAdmitPath:
+			var req routedBillingAdmitRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			writeJSON(w, http.StatusOK, routedBillingAdmitResponse{
+				HoldID: "hold-" + req.RequestID, AccountID: req.AccountID, RequestID: req.RequestID,
+				Model: req.Model, Funding: "prepaid", Day: req.Day, BoundCredits: 0, UnlimitedApplied: true, UnlimitedAgents: 1,
+			})
+		case routedBillingClosePath:
+			writeJSON(w, http.StatusOK, map[string]any{"settled": true, "charged_credits": 0})
+		case "/v1/chat/completions":
+			coordChatHits++
+			writeJSON(w, http.StatusOK, map[string]any{"id": "ws-1", "choices": []any{map[string]any{"message": map[string]any{"content": "from-ws"}}}})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(coordSrv.Close)
+	upstreamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	t.Cleanup(upstreamSrv.Close)
+
+	h, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(c *config.Config) {
+		c.Coordinator.BuyerURL = coordSrv.URL
+		c.Coordinator.OperatorURL = coordSrv.URL
+		c.Coordinator.ServiceToken = "svc-tok"
+		c.Settlement.JournalRecoveryGraceSeconds = 10
+		c.RouterBackend = config.RouterBackendConfig{
+			Enabled: true, BaseURL: upstreamSrv.URL, APIKey: "sk-up", TimeoutSeconds: 10,
+			MaxConcurrency: 16, PerModelConcurrency: 8, CacheKeySecret: "unlimited-cache-secret",
+			BreakerFailureThreshold: 10, BreakerCooldownSeconds: 30,
+			Models: []config.RouterBackendModelConfig{{
+				ID: unlimitedTestModel, UpstreamID: unlimitedTestModel,
+				ContextWindow: 128000, MaxOutputTokens: 4096,
+				BaseURL: upstreamSrv.URL, APIKey: "sk-up", AllowSpillover: true,
+			}},
+		}
+	})
+	key := createAccountAndKey(t, store, cfg, "acct_unl_ws")
+	body := `{"model":"` + unlimitedTestModel + `","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+key)
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code == http.StatusOK || coordChatHits != 0 {
+		t.Fatalf("UnlimitedApplied must never fail over to paid WS pool: status=%d wsHits=%d body=%s", rec.Code, coordChatHits, rec.Body.String())
+	}
+}

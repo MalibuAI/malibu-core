@@ -1072,3 +1072,90 @@ func TestPublicUpstreamURLWithQueryReplacesQuery(t *testing.T) {
 		t.Fatalf("url=%q", got)
 	}
 }
+
+// TestPublicRateCardMergedColdCacheFallsBackToOneSignedFetch: on a cold cache,
+// when the merged fetch fails, the shared fetch fetches the signed pair once
+// and every concurrent waiter answers from it.
+func TestPublicRateCardMergedColdCacheFallsBackToOneSignedFetch(t *testing.T) {
+	const row = `{"prompt_rate_per_mtok":10,"prompt_cache_hit_rate_per_mtok":1,"completion_rate_per_mtok":20,"provider_share_bps":9000,"global_multiplier_ppm":1000000}`
+	const signedBody = `{"version":"v-signed","policy_version":"autotune-policy-v1","rows":{"default":` + row + `,"signed-model":` + row + `}}`
+	var mergedHits, signedHits atomic.Int32
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch {
+		case r.URL.Path == "/v1/rate-card" && r.URL.RawQuery == "include_routed=1":
+			mergedHits.Add(1)
+			time.Sleep(20 * time.Millisecond)
+			return responseWithBody(http.StatusInternalServerError, nil, `{}`), nil
+		case r.URL.Path == "/v1/rate-card":
+			signedHits.Add(1)
+			return responseWithBody(http.StatusOK, nil, signedBody), nil
+		case r.URL.Path == "/v1/rate-card.sig":
+			return responseWithBody(http.StatusOK, nil, testRateCardSig), nil
+		}
+		return responseWithBody(http.StatusNotFound, nil, ""), nil
+	})}
+	h, _, _, _ := newTestHarnessConfig(t, fakeOAuth{}, func(cfg *config.Config) {
+		cfg.Coordinator.BuyerURL = "http://buyer.test"
+		cfg.Coordinator.OperatorURL = "http://operator.test"
+	}, WithHTTPClient(client))
+	var wg sync.WaitGroup
+	codes := make([]int, 6)
+	for i := range codes {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			req := httptest.NewRequest(http.MethodGet, "/v1/rate-card?model=signed-model", nil)
+			req.RemoteAddr = fmt.Sprintf("192.0.2.%d:1234", 40+i)
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			codes[i] = rec.Code
+		}(i)
+	}
+	wg.Wait()
+	for i, c := range codes {
+		if c != http.StatusOK {
+			t.Fatalf("waiter %d status=%d want 200 from the signed fallback", i, c)
+		}
+	}
+	if m, s := mergedHits.Load(), signedHits.Load(); m != 1 || s != 1 {
+		t.Fatalf("merged fetches=%d signed fetches=%d want 1 and 1", m, s)
+	}
+}
+
+// TestDiscoveryRateCardColdCachePricesRoutedRowsAndCachesMergedView: on a
+// cold cache, discovery price parity reads the merged view (so a routed-only
+// model is priced), stores it under the merged key, and the next pass reuses
+// it without another upstream fetch.
+func TestDiscoveryRateCardColdCachePricesRoutedRowsAndCachesMergedView(t *testing.T) {
+	const row = `{"prompt_rate_per_mtok":10,"prompt_cache_hit_rate_per_mtok":1,"completion_rate_per_mtok":20,"provider_share_bps":9000,"global_multiplier_ppm":1000000}`
+	const mergedBody = `{"version":"v-merged","policy_version":"autotune-policy-v1","rows":{"default":` + row + `,"routed-model":` + row + `}}`
+	var mergedHits, other atomic.Int32
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/v1/rate-card" && r.URL.RawQuery == "include_routed=1" {
+			mergedHits.Add(1)
+			return responseWithBody(http.StatusOK, http.Header{"X-Malibu-Rate-Card-Merged": {"routed"}}, mergedBody), nil
+		}
+		other.Add(1)
+		return responseWithBody(http.StatusNotFound, nil, ""), nil
+	})}
+	_, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(cfg *config.Config) {
+		cfg.Coordinator.BuyerURL = "http://buyer.test"
+		cfg.Coordinator.OperatorURL = "http://operator.test"
+	})
+	srv := New(cfg, store, fakeOAuth{}, WithHTTPClient(client))
+	for pass := 0; pass < 2; pass++ {
+		cache, ok := srv.loadPublicRateCardCacheForDiscovery(context.Background())
+		if !ok {
+			t.Fatalf("pass %d: discovery could not load the rate card", pass)
+		}
+		if _, _, found := srv.lookupPublicRateCardRowCached(cache, "routed-model"); !found {
+			t.Fatalf("pass %d: routed-only model not priced on the discovery path", pass)
+		}
+	}
+	if m, o := mergedHits.Load(), other.Load(); m != 1 || o != 0 {
+		t.Fatalf("merged fetches=%d other fetches=%d want 1 and 0", m, o)
+	}
+	if _, ok := srv.lookupPublicFeed(publicRateCardMergedKey); !ok {
+		t.Fatal("merged view not stored under the merged key")
+	}
+}

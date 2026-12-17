@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"sort"
@@ -181,8 +182,9 @@ func (s *Server) fetchAndStoreRateCardPair(ctx context.Context, r *http.Request,
 // waiter stops waiting when its own request ends. A failed fetch is shared
 // with its waiters and remembered for publicRateCardMergedFailureTTL, so a
 // slow or failing coordinator costs at most one fetch per window instead of
-// one per waiter. On failure the signed body is used when it is still fresh
-// in the cache (never narrower than before this view existed); it is not
+// one per waiter. On failure the signed body is used when it is fresh in the
+// cache; on a cold cache the shared fetch first fetches the signed pair once
+// (never narrower than before this view existed). The signed body is never
 // stored under the merged key.
 func (s *Server) resolveRateCardBody(r *http.Request) (http.Header, []byte, bool, publicFeedFetch) {
 	if cached, ok := s.lookupPublicFeed(publicRateCardMergedKey); ok {
@@ -232,12 +234,33 @@ func (s *Server) mergedRateCardFlight(r *http.Request) *mergedRateCardFetch {
 	req := r.Clone(context.Background())
 	baseURL := s.coordinatorBuyerURL()
 	go func() {
+		var fetched publicFeedFetch
+		published := false
+		// A panic here is outside every handler's recovery: record a gateway
+		// error for the waiters instead of taking the process down.
+		defer func() {
+			if rec := recover(); rec != nil && !published {
+				slog.Error("merged rate-card fetch panicked", "panic", rec)
+				s.rateCardMergedFetchMu.Lock()
+				f.fetched = publicFeedFetch{gatewayErr: true, status: http.StatusBadGateway}
+				f.finished = s.now()
+				s.rateCardMergedFetchMu.Unlock()
+				close(f.done)
+			}
+		}()
 		ctx, cancel := context.WithTimeout(context.Background(), publicUpstreamTimeout)
 		defer cancel()
-		fetched := s.fetchPublicFeed(ctx, req, baseURL, publicRateCardMergedKey, false)
+		fetched = s.fetchPublicFeed(ctx, req, baseURL, publicRateCardMergedKey, false)
 		ok := !fetched.transportErr && !fetched.gatewayErr && fetched.status == http.StatusOK
 		if ok {
 			s.storePublicFeed(publicRateCardMergedKey, fetched.status, fetched.header, fetched.body)
+		} else if _, warm := s.lookupPublicFeed(publicRateCardPath); !warm {
+			// Cold cache: fetch the signed pair once, here, so every waiter
+			// can fall back to it (as price lookups did before the merged
+			// view) without each sending its own request.
+			signedCtx, signedCancel := context.WithTimeout(context.Background(), publicUpstreamTimeout)
+			s.fetchAndStoreRateCardPair(signedCtx, req, baseURL, publicRateCardPath, false)
+			signedCancel()
 		}
 		s.rateCardMergedFetchMu.Lock()
 		f.fetched = fetched
@@ -245,6 +268,7 @@ func (s *Server) mergedRateCardFlight(r *http.Request) *mergedRateCardFetch {
 		if ok && s.rateCardMergedFetch == f {
 			s.rateCardMergedFetch = nil
 		}
+		published = true
 		s.rateCardMergedFetchMu.Unlock()
 		close(f.done)
 	}()

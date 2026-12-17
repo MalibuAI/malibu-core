@@ -57,7 +57,7 @@ reason = "Chat template injects a fixed system preamble."
 [serving]                       # optional, routed and tee only; before [verification]
 quantization = "fp8"            # bf16|fp16|fp8|fp4|mxfp4|int8|int4|gguf|unknown|mixed
 quantizations = []              # only with "mixed": sorted distinct values
-base_checkpoint = "acme/widget-1-base"  # HF repo id or vendor release id
+base_checkpoint = "Qwen/Qwen4-35B-A3B"  # HF repo id or vendor release id
 precision_source = "declared"   # declared|published_weights; required for a concrete format
 
 [verification]                  # optional, written after a passing live probe
@@ -87,7 +87,9 @@ weights it links. We do not measure it.
   `serving.precision_source` is `unknown` when the TOML omits it (that value
   appears only in the generated output).
 - `base_checkpoint` rejects URL schemes, host names, IPs, `host:port` and
-  `user@host` forms before the public-safety lint runs.
+  `user@host` forms before the public-safety lint runs. Its org or vendor
+  must be a known public model vendor (`baseCheckpointOrgs` in
+  `gateway/cmd/model-verify/registry.go`), so a bare machine name is rejected too.
 - `base_checkpoint` names the upstream base model the served weights derive
   from (for an uncensored derivative, its parent). Set it only when every
   serving upstream agrees on it.

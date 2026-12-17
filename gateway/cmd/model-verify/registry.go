@@ -525,7 +525,19 @@ func validBaseCheckpoint(v string) bool {
 	if i := strings.Index(v, "@"); i >= 0 && !strings.Contains(v[:i], "/") {
 		return false
 	}
-	return true
+	// A bare machine name (gpubox/model, localhost/model) is structurally an org:
+	// only public model vendors are accepted.
+	return baseCheckpointOrgs[head]
+}
+
+// baseCheckpointOrgs are the public model vendors (Hugging Face orgs or vendor
+// ids, lowercase) a base_checkpoint may name. Add a vendor here in the same
+// change that first uses it.
+var baseCheckpointOrgs = map[string]bool{
+	"anthropic": true, "deepseek-ai": true, "google": true, "inclusionai": true,
+	"meta-llama": true, "minimaxai": true, "mistralai": true, "moonshotai": true,
+	"nvidia": true, "openai": true, "qwen": true, "tencent": true,
+	"thinkingmachines": true, "xai-org": true, "xiaomimimo": true, "zai-org": true,
 }
 
 func validateServing(m Model, add func(Model, string, ...any)) {
@@ -571,7 +583,7 @@ func validateServing(m Model, add func(Model, string, ...any)) {
 		add(m, "serving.precision_source %q must be declared or published_weights", s.PrecisionSource)
 	}
 	if s.BaseCheckpoint != "" && !validBaseCheckpoint(s.BaseCheckpoint) {
-		add(m, "serving.base_checkpoint %q must be a Hugging Face repo id (org/name) or vendor release id", s.BaseCheckpoint)
+		add(m, "serving.base_checkpoint %q must be a Hugging Face repo id (org/name) or vendor release id from a known public model vendor", s.BaseCheckpoint)
 	}
 }
 

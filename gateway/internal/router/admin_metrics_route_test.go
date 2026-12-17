@@ -40,6 +40,11 @@ func TestAdminMetricsServesFullMetricsBehindAProxy(t *testing.T) {
 	if rec.Header().Get("Cache-Control") != "no-store" {
 		t.Fatal("operator metrics must not be cached")
 	}
+	// Behind a proxy, the operator bearer alone unlocks the operator-only
+	// series.
+	if !strings.Contains(rec.Body.String(), `gateway_inflight_requests{class="admin"} 1`) {
+		t.Fatalf("/admin/metrics lacks the operator-only in-flight series:\n%s", rec.Body.String())
+	}
 	// The same internal series /metrics shows only to the operator.
 	pub := httptest.NewRecorder()
 	pubReq := httptest.NewRequest(http.MethodGet, "/metrics", nil)
@@ -56,6 +61,12 @@ func TestAdminMetricsServesFullMetricsBehindAProxy(t *testing.T) {
 	h.ServeHTTP(rec, post)
 	if rec.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("POST status %d", rec.Code)
+	}
+	anonPost := httptest.NewRequest(http.MethodPost, "/admin/metrics", nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, anonPost)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("POST without the operator bearer: status %d, want 401", rec.Code)
 	}
 }
 

@@ -606,11 +606,13 @@ func (s *Server) Handler() http.Handler {
 // included, to the operator bearer only. Deployments whose edge proxy does
 // not route /metrics but forwards /admin/* can scrape it here.
 func (s *Server) handleAdminMetrics(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
+	// Authorize first, so a caller without the operator bearer gets 401
+	// whatever the method.
+	if !s.operatorAuthorized(w, r) {
 		return
 	}
-	if !s.operatorAuthorized(w, r) {
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")

@@ -1281,19 +1281,28 @@ func snapshotUnlimitedPlanDB(t *testing.T, store *Store, account string, now tim
 	if err != nil {
 		t.Fatalf("PrepaidBalanceFor: %v", err)
 	}
-	var feeRows, feeCredits int64
-	if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(price_credits), 0) FROM plan_fee_charges WHERE account_id = ?`, account).Scan(&feeRows, &feeCredits); err != nil {
+	var feeRows, feeCredits, stripeFeeRows, stripeLiveRows int64
+	if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(price_credits), 0) FROM plan_fee_charges WHERE account_id = ? AND funding = 'balance'`, account).Scan(&feeRows, &feeCredits); err != nil {
 		t.Fatalf("query plan_fee_charges: %v", err)
 	}
+	if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM plan_fee_charges WHERE account_id = ? AND funding = ?`, account, UnlimitedFundingStripe).Scan(&stripeFeeRows); err != nil {
+		t.Fatalf("query stripe plan_fee_charges: %v", err)
+	}
 	var revokedRows, restoredCredits, liveRows int64
-	if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(restore_credits), 0) FROM plan_fee_revocations WHERE account_id = ?`, account).Scan(&revokedRows, &restoredCredits); err != nil {
+	if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(SUM(r.restore_credits), 0) FROM plan_fee_revocations r JOIN plan_fee_charges c ON c.id = r.charge_id WHERE r.account_id = ? AND c.funding = 'balance'`, account).Scan(&revokedRows, &restoredCredits); err != nil {
 		t.Fatalf("query plan_fee_revocations: %v", err)
 	}
 	if err := store.db.QueryRowContext(ctx, `
 SELECT COUNT(*) FROM plan_fee_charges c
- WHERE c.account_id = ? AND c.period_end_ms > ?
+ WHERE c.account_id = ? AND c.funding = 'balance' AND c.period_end_ms > ?
    AND NOT EXISTS (SELECT 1 FROM plan_fee_revocations r WHERE r.charge_id = c.id)`, account, now.UnixMilli()).Scan(&liveRows); err != nil {
 		t.Fatalf("query live plan_fee_charges: %v", err)
+	}
+	if err := store.db.QueryRowContext(ctx, `
+SELECT COUNT(*) FROM plan_fee_charges c
+ WHERE c.account_id = ? AND c.funding = ? AND c.period_end_ms > ?
+   AND NOT EXISTS (SELECT 1 FROM plan_fee_revocations r WHERE r.charge_id = c.id)`, account, UnlimitedFundingStripe, now.UnixMilli()).Scan(&stripeLiveRows); err != nil {
+		t.Fatalf("query stripe live plan_fee_charges: %v", err)
 	}
 	restoredUnits := restoredCredits / UnlimitedPriceCredits
 	spentUnits := feeRows - restoredUnits
@@ -1301,7 +1310,7 @@ SELECT COUNT(*) FROM plan_fee_charges c
 		spentUnits++
 	}
 	period := "none"
-	if feeRows > 0 {
+	if feeRows > 0 || stripeFeeRows > 0 {
 		st, err := store.GetUnlimitedStatus(ctx, account, now)
 		if err != nil {
 			t.Fatalf("GetUnlimitedStatus: %v", err)
@@ -1345,16 +1354,18 @@ SELECT COUNT(*) FROM seller_earnings se JOIN routed_billing_charges c ON c.charg
 		sellerEarned = 1
 	}
 	return map[string]any{
-		"crypto_paid_units":   int(bal.PaidCredits / UnlimitedPriceCredits),
-		"fee_units":           int(feeRows),
-		"spent_units":         int(spentUnits),
-		"period":              period,
-		"routed_hold":         routedHold,
-		"routed_usdc_held":    usdcHeld,
-		"seller_earned_units": sellerEarned,
-		"live_fee_units":      int(liveRows),
-		"revoked_units":       int(revokedRows),
-		"restored_units":      int(restoredUnits),
+		"crypto_paid_units":     int(bal.PaidCredits / UnlimitedPriceCredits),
+		"fee_units":             int(feeRows),
+		"spent_units":           int(spentUnits),
+		"period":                period,
+		"routed_hold":           routedHold,
+		"routed_usdc_held":      usdcHeld,
+		"seller_earned_units":   sellerEarned,
+		"live_fee_units":        int(liveRows),
+		"stripe_fee_units":      int(stripeFeeRows),
+		"stripe_live_fee_units": int(stripeLiveRows),
+		"revoked_units":         int(revokedRows),
+		"restored_units":        int(restoredUnits),
 	}
 }
 

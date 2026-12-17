@@ -144,6 +144,7 @@ CREATE TABLE IF NOT EXISTS unlimited_subscription_invoices (
     created_at_utc TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_unlimited_sub_invoices_pi ON unlimited_subscription_invoices(payment_intent_id) WHERE payment_intent_id <> '';
+CREATE INDEX IF NOT EXISTS idx_unlimited_sub_invoices_sub ON unlimited_subscription_invoices(stripe_subscription_id);
 `
 
 const (
@@ -1193,8 +1194,8 @@ SELECT COUNT(*), COALESCE(SUM(r.restore_credits), 0),
 				if otherReason != 0 || restoreMismatch {
 					return ErrPlanIdempotencyConflict
 				}
-				// A replay names the same charge as the keyed call.
-				if in.ChargeID > 0 && sameCharge == 0 {
+				// A replay with ChargeID > 0 must match a single-charge revocation for that charge.
+				if in.ChargeID > 0 && (sameCharge == 0 || n != 1) {
 					return ErrPlanIdempotencyConflict
 				}
 				// A revoke-all call left no live fee behind, so a live fee now

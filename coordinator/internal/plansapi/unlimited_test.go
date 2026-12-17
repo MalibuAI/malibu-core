@@ -176,11 +176,12 @@ func TestPlansSubscribeRejectsLiveCardSubscription(t *testing.T) {
 	store := openTestBillingStore(t)
 	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
 	cfg := config.DefaultUnlimitedPlanConfig()
-	cfg.SalesEnabled = true
+	cfg.SalesEnabled, cfg.TrialEnabled, cfg.AnnualEnabled = true, true, true
 	store.SetUnlimitedPlanConfig(cfg)
 	const accountID = "acct_card"
 	if err := store.UpsertUnlimitedSubscription(context.Background(), billing.UnlimitedSubscriptionWrite{
 		AccountID: accountID, StripeSubscriptionID: "sub_live_1", Mode: "monthly", Agents: 1, Status: "active",
+		PeriodEndMs: now.Add(30 * 24 * time.Hour).UnixMilli(), CancelAtPeriodEnd: true,
 	}, now); err != nil {
 		t.Fatal(err)
 	}
@@ -190,12 +191,31 @@ func TestPlansSubscribeRejectsLiveCardSubscription(t *testing.T) {
 		Logger:              zerolog.Nop(),
 		Now:                 func() time.Time { return now },
 	})
-	req := httptest.NewRequest(http.MethodPost, PlansPrefix+"subscribe", bytes.NewReader([]byte(`{"tier":"unlimited","agents":1}`)))
-	req.Header.Set("Authorization", "Bearer gw-secret-token")
-	req.Header.Set(AccountIDHeader, accountID)
-	req.Header.Set("Idempotency-Key", "k-card-block")
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
+	get := func(route string, body string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodGet, PlansPrefix+route, nil)
+		if body != "" {
+			r = httptest.NewRequest(http.MethodPost, PlansPrefix+route, bytes.NewReader([]byte(body)))
+		}
+		r.Header.Set("Authorization", "Bearer gw-secret-token")
+		r.Header.Set(AccountIDHeader, accountID)
+		r.Header.Set("Idempotency-Key", "k-card-block")
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		return w
+	}
+	var cat struct {
+		Unlimited billing.UnlimitedPlanSpec `json:"unlimited"`
+	}
+	if err := json.Unmarshal(get("catalog", "").Body.Bytes(), &cat); err != nil || !cat.Unlimited.TrialEnabled || !cat.Unlimited.AnnualEnabled {
+		t.Fatalf("catalog: %+v %v", cat.Unlimited, err)
+	}
+	var me billing.PlanAccountSummary
+	if err := json.Unmarshal(get("me", "").Body.Bytes(), &me); err != nil || me.Unlimited == nil ||
+		me.Unlimited.SubscriptionStatus != "active" || !me.Unlimited.CancelAtPeriodEnd ||
+		me.Unlimited.RenewalDateUTC == "" || !me.Unlimited.TrialEligible || me.Unlimited.TrialActive {
+		t.Fatalf("me: %+v %v", me.Unlimited, err)
+	}
+	rec := get("subscribe", `{"tier":"unlimited","agents":1}`)
 	if rec.Code != http.StatusConflict || !bytes.Contains(rec.Body.Bytes(), []byte("plan_already_active")) {
 		t.Fatalf("live card subscription: %d %s", rec.Code, rec.Body.String())
 	}

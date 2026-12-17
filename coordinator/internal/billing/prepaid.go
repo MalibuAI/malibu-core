@@ -272,7 +272,9 @@ SELECT COALESCE((SELECT paid_credits FROM prepaid_balances WHERE account_id = ?1
        COALESCE((SELECT granted_credits FROM promo_credit_balances WHERE account_id = ?1), 0),
        COALESCE((SELECT spent_credits FROM promo_credit_balances WHERE account_id = ?1), 0),
        COALESCE((SELECT SUM(bound_credits) FROM promo_credit_holds WHERE account_id = ?1 AND status <> 'charged'), 0),
-       COALESCE((SELECT dispute_frozen FROM prepaid_stripe_customers WHERE account_id = ?1), 0),
+       CASE WHEN COALESCE((SELECT dispute_frozen FROM prepaid_stripe_customers WHERE account_id = ?1), 0) <> 0
+              OR EXISTS(SELECT 1 FROM prepaid_stripe_disputes WHERE account_id = ?1 AND status = 'open')
+            THEN 1 ELSE 0 END,
        COALESCE((SELECT clawback_owed_credits FROM prepaid_stripe_customers WHERE account_id = ?1), 0)`,
 		accountID).Scan(
 		&b.PaidCredits, &b.SpentCredits, &b.HeldCredits,

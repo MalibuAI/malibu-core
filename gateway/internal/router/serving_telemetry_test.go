@@ -722,6 +722,11 @@ func TestServingProviderLabelsNonStreamedAndKeepLastValue(t *testing.T) {
 }
 
 func TestServingVocabulariesMatchStoredChecks(t *testing.T) {
+	// The stored demand_events serving_engine CHECK vocabulary is pinned
+	// exactly; widening it needs a table-rebuild migration.
+	if want := []string{"general_mlx", "continuous_batching", "native_mtp", "unknown"}; !slices.Equal(storage.DemandServingEngines, want) {
+		t.Fatalf("stored engines %v != pinned %v", storage.DemandServingEngines, want)
+	}
 	// malibu-core#40: the buyer-visible vocabulary is a superset of the
 	// stored one; classes outside the stored CHECK record as unknown.
 	for _, engine := range storage.DemandServingEngines {

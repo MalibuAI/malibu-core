@@ -313,17 +313,45 @@ func TestMalibuConversationAliasValidatedLikeLegacy(t *testing.T) {
 	assertErrorCode(t, resp.Body.String(), "invalid_conversation_tag")
 }
 
-// Requests without any X-Malibu-* alias are untouched on every route,
-// including non-buyer routes.
-func TestMiddlewareWithoutAliasesUnaffected(t *testing.T) {
+// Only buyer routes (/v1/ and wallet-session management) fold or reject
+// aliases; other routes never see a conflicting_header_alias 400.
+func TestMalibuAliasScopedToBuyerRoutes(t *testing.T) {
+	for path, want := range map[string]bool{
+		"/v1/chat/completions":             true,
+		"/v1/models":                       true,
+		"/auth/wallet-sessions":            true,
+		"/auth/wallet-sessions/ws_1":       true,
+		"/auth/wallet-sessions/ws_1/usage": true,
+		"/healthz":                         false,
+		"/metrics":                         false,
+		"/auth/github/callback":            false,
+		"/admin/policy":                    false,
+		"/v1":                              false,
+	} {
+		if got := malibuAliasRoute(path); got != want {
+			t.Fatalf("malibuAliasRoute(%q)=%v want %v", path, got, want)
+		}
+	}
 	h, _, _, _ := newTestHarness(t, fakeOAuth{})
 	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
-	req.Header.Add("X-MacProvider-Retry", "1")
-	req.Header.Add("X-MacProvider-Retry", "2")
+	req.Header.Add("X-Malibu-Retry", "1")
+	req.Header.Add("X-Malibu-Retry", "2")
 	resp := httptest.NewRecorder()
 	h.ServeHTTP(resp, req)
-	if resp.Code == http.StatusBadRequest && strings.Contains(resp.Body.String(), "conflicting_header_alias") {
-		t.Fatalf("legacy-only request rejected: %s", resp.Body.String())
+	if strings.Contains(resp.Body.String(), "conflicting_header_alias") {
+		t.Fatalf("non-buyer route rejected alias: %d %s", resp.Code, resp.Body.String())
+	}
+}
+
+func TestCopyCleanHeadersStillDropsLegacyInternalHeaders(t *testing.T) {
+	src := http.Header{}
+	for _, key := range []string{"X-MacProvider-Internal-Conv", "X-MacProvider-Prepaid-Hold", "X-MacProvider-Affiliate-Account-Id", "X-MacProvider-Github-User-Id", "X-MacProvider-Privacy-Posture-Verified-At"} {
+		src.Set(key, "v")
+	}
+	dst := http.Header{}
+	copyCleanHeaders(dst, src)
+	if len(dst) != 0 {
+		t.Fatalf("legacy internal headers copied to buyer: %v", dst)
 	}
 }
 

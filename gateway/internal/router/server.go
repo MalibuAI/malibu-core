@@ -613,14 +613,16 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 			}
 		}
 		w.Header().Set("X-Request-ID", requestID)
-		if conflict := normalizeMalibuAliasRequestHeaders(r.Header); conflict != "" {
-			msg := conflict + " must be sent at most once and must match its X-MacProvider-* equivalent"
-			if (r.URL.Path == "/v1/messages" || r.URL.Path == "/v1/messages/count_tokens") && s.cfg.Features.AnthropicMessagesEnabled {
-				writeAnthropicMessagesError(w, http.StatusBadRequest, "invalid_request_error", "conflicting_header_alias", msg)
+		if malibuAliasRoute(r.URL.Path) {
+			if conflict := normalizeMalibuAliasRequestHeaders(r.Header); conflict != "" {
+				msg := conflict + " must be sent at most once and must match its X-MacProvider-* equivalent"
+				if (r.URL.Path == "/v1/messages" || r.URL.Path == "/v1/messages/count_tokens") && s.cfg.Features.AnthropicMessagesEnabled {
+					writeAnthropicMessagesError(w, http.StatusBadRequest, "invalid_request_error", "conflicting_header_alias", msg)
+					return
+				}
+				writeError(w, http.StatusBadRequest, "invalid_request_error", "conflicting_header_alias", msg)
 				return
 			}
-			writeError(w, http.StatusBadRequest, "invalid_request_error", "conflicting_header_alias", msg)
-			return
 		}
 		if s.publicPaused(r.URL.Path) {
 			if (r.URL.Path == "/v1/messages" || r.URL.Path == "/v1/messages/count_tokens") && s.cfg.Features.AnthropicMessagesEnabled {
@@ -3522,6 +3524,13 @@ func isInternalMacProviderHeader(key string) bool {
 		lower == "x-macprovider-privacy-posture-verified-at" ||
 		lower == "x-macprovider-affiliate-account-id" ||
 		lower == "x-macprovider-github-user-id"
+}
+
+// malibuAliasRoute reports a buyer route that reads the aliased headers: the
+// /v1/ API and the wallet-session management routes. Other routes (OAuth,
+// health, webhooks, admin) never fold or reject an alias.
+func malibuAliasRoute(path string) bool {
+	return strings.HasPrefix(path, "/v1/") || path == "/auth/wallet-sessions" || strings.HasPrefix(path, "/auth/wallet-sessions/")
 }
 
 // malibuRequestHeaderAliases maps each buyer-facing X-Malibu-* request header

@@ -24,6 +24,9 @@ response_format = true
 max_prompt_tokens = 64
 reason = "Measured ~35 prompt tokens for a one-word message: ~10 from the Qwen 4 chat template plus a ~25-token identity system prompt added on the routed leg."
 
+[serving]
+quantization = "unknown"
+
 [verification]
 verified_at = "2026-12-10T02:22:45Z"
 probe_evidence = "https://github.com/MalibuAI/malibu-core/actions/runs/48455703343"

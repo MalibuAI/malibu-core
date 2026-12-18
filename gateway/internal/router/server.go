@@ -119,6 +119,9 @@ type Server struct {
 	// for routed-billing calls when one is configured; nil otherwise
 	// (coordinator_tls.go).
 	coordinatorBillingTransport http.RoundTripper
+	// coordinatorBillingWrap, when set, wraps coordinatorBillingTransport
+	// (WithCoordinatorBillingTransportWrapper).
+	coordinatorBillingWrap func(http.RoundTripper) http.RoundTripper
 	// coordinatorTLS is the parsed coordinator client TLS configuration, or
 	// nil when no client certificate is configured.
 	coordinatorTLS *tls.Config
@@ -210,9 +213,19 @@ type Server struct {
 	rateCardSignedIndex   *signedRateCardIndex
 	rateCardDerived       *publicRateCardDerivedCache
 
-	publicModelsMu           sync.Mutex
-	publicModelsPayload      []byte
-	publicModelsExpiresAt    time.Time
+	publicModelsMu        sync.Mutex
+	publicModelsPayload   []byte
+	publicModelsExpiresAt time.Time
+	// publicModelsFetchedAt is when publicModelsPayload was fetched.
+	// publicModelsFailing is set while the coordinator is down (transport
+	// error, timeout or 5xx) and that payload stands in for it (see
+	// publicModelsStaleServeWindow); publicModelsFailUntil is the earliest
+	// time of the next background refetch.
+	publicModelsFetchedAt    time.Time
+	publicModelsFailing      bool
+	publicModelsFailUntil    time.Time
+	publicModelsFetchErrors  atomic.Int64
+	publicModelsStaleServed  atomic.Int64
 	publicModelsRouterSt     *routerBackendState
 	publicModelsEHBPEnable   bool
 	publicModelsFlight       *publicModelsFlight
@@ -250,10 +263,14 @@ type syncProbeFlight struct {
 type publicModelsFlight struct {
 	done    chan struct{}
 	payload []byte
-	status  int
-	errType string
-	errCode string
-	errMsg  string
+	// stale is set when payload is the last good listing served because the
+	// coordinator was down; fetchedAt is when that listing was fetched.
+	stale     bool
+	fetchedAt time.Time
+	status    int
+	errType   string
+	errCode   string
+	errMsg    string
 }
 
 // readStore returns the read-only view of the database. M2-4: this
@@ -440,6 +457,7 @@ func New(cfg config.Config, store Store, oauth auth.OAuthProvider, opts ...Optio
 	s.runtimePolicyBase = runtimePolicyFromConfig(cfg)
 	s.runtimePolicy.Store(s.runtimePolicyBase)
 	s.applyCoordinatorClientCert()
+	s.wrapCoordinatorBillingTransport()
 	if s.routerBackend != nil {
 		s.routerBackend.policyFn = s.policy
 	}
@@ -673,8 +691,15 @@ func (s *Server) poolzCachePrometheus() string {
 		"gateway_poolz_fetch_errors_total %d\n"+
 		"# HELP gateway_poolz_stale_served_total Answers served from a /poolz result older than the fresh TTL (during a refresh or after a failed fetch).\n"+
 		"# TYPE gateway_poolz_stale_served_total counter\n"+
-		"gateway_poolz_stale_served_total %d\n",
-		s.poolzFetchErrors.Load(), s.poolzStaleServed.Load())
+		"gateway_poolz_stale_served_total %d\n"+
+		"# HELP gateway_public_models_fetch_errors_total Coordinator /v1/models fetches that failed because the coordinator was down (transport error, timeout or 5xx) or the fetch panicked.\n"+
+		"# TYPE gateway_public_models_fetch_errors_total counter\n"+
+		"gateway_public_models_fetch_errors_total %d\n"+
+		"# HELP gateway_public_models_stale_served_total /v1/models answers served from the last good listing while the coordinator was down.\n"+
+		"# TYPE gateway_public_models_stale_served_total counter\n"+
+		"gateway_public_models_stale_served_total %d\n",
+		s.poolzFetchErrors.Load(), s.poolzStaleServed.Load(),
+		s.publicModelsFetchErrors.Load(), s.publicModelsStaleServed.Load())
 }
 
 func (s *Server) middleware(next http.Handler) http.Handler {
@@ -787,8 +812,14 @@ func addVaryHeaders(h http.Header, names ...string) {
 }
 
 const (
-	maxModelsUpstreamBytes             = 4 << 20
-	publicModelsCacheTTL               = 5 * time.Second
+	maxModelsUpstreamBytes = 4 << 20
+	publicModelsCacheTTL   = 5 * time.Second
+	// publicModelsStaleServeWindow: when the coordinator /v1/models fetch
+	// fails (5xx, timeout, unreachable), GET /v1/models answers with the last
+	// good payload if it is at most this old, instead of an error.
+	// publicModelsFailBackoff spaces the fetch retries while it does.
+	publicModelsStaleServeWindow       = 10 * time.Minute
+	publicModelsFailBackoff            = 5 * time.Second
 	coordinatorGenericModelNotFoundMsg = "No provider has advertised the requested model. Call GET /v1/models to list currently available models."
 	notFoundHintModelCatalogKey        = "zai-org/glm-5.3-flash-uncensored"
 )
@@ -877,13 +908,30 @@ func (s *Server) enrichModelNotFoundBody(body []byte) []byte {
 }
 
 func (s *Server) cachedPublicModelsLocked(now time.Time) ([]byte, bool) {
-	if len(s.publicModelsPayload) == 0 || !now.Before(s.publicModelsExpiresAt) {
+	if len(s.publicModelsPayload) == 0 {
+		return nil, false
+	}
+	if !now.Before(s.publicModelsExpiresAt) {
 		return nil, false
 	}
 	if s.publicModelsRouterSt != s.routerBackend.currentState() || s.publicModelsEHBPEnable != s.cfg.Features.EHBP.Enabled {
 		return nil, false
 	}
 	return s.publicModelsPayload, true
+}
+
+// publicModelsStaleUsableLocked reports whether the last good /v1/models
+// payload may stand in for a failed coordinator fetch: it exists, is at most
+// publicModelsStaleServeWindow old, and was built for the current router
+// backend state and EHBP setting.
+func (s *Server) publicModelsStaleUsableLocked(now time.Time) bool {
+	if len(s.publicModelsPayload) == 0 || s.publicModelsFetchedAt.IsZero() {
+		return false
+	}
+	if now.Sub(s.publicModelsFetchedAt) > publicModelsStaleServeWindow {
+		return false
+	}
+	return s.publicModelsRouterSt == s.routerBackend.currentState() && s.publicModelsEHBPEnable == s.cfg.Features.EHBP.Enabled
 }
 
 func writeJSONRawBytes(w http.ResponseWriter, status int, payload []byte) {
@@ -952,11 +1000,97 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	if poolID != "" {
 		poolAccountID = accountID
 	}
-	payload, errStatus, errType, errCode, errMsg := s.buildModelsPayload(r.Context(), requestID(r), r, authn, poolID, poolAccountID, true)
+	// While the coordinator is down, an authenticated listing that would
+	// otherwise be built from the full public view (no pool selection, wallet
+	// session, demo token or wholesale account) is answered at once with the
+	// last good public listing (publicModelsStaleServeWindow). Account-specific
+	// additions are missing until the coordinator is back; admission still
+	// enforces every per-key rule.
+	staleEligible := poolID == "" && authn.WalletSession == nil && !authn.Demo &&
+		(authn.Bearer == nil || !s.isWholesaleAccount(authn.Bearer.AccountID))
+	if staleEligible {
+		if stale, fetchedAt, ok := s.publicModelsWhileFailing(requestID(r)); ok {
+			s.writeStalePublicModels(w, r, stale, fetchedAt)
+			return
+		}
+	}
+	payload, errStatus, errType, errCode, errMsg, coordinatorDown := s.buildModelsPayload(r.Context(), requestID(r), r, authn, poolID, poolAccountID, true)
+	if coordinatorDown && staleEligible && r.Context().Err() == nil {
+		if stale, fetchedAt, ok := s.notePublicModelsCoordinatorDown(); ok {
+			s.writeStalePublicModels(w, r, stale, fetchedAt)
+			return
+		}
+	}
 	if errStatus != 0 {
 		writeError(w, errStatus, errType, errCode, errMsg)
 		return
 	}
+	writeJSONRawBytes(w, http.StatusOK, s.maybeExpandModelsPayloadForRequest(r, payload))
+}
+
+// publicModelsWhileFailing returns the last good public /v1/models listing
+// while the coordinator is known to be down and that listing may stand in for
+// it (publicModelsStaleUsableLocked), starting a background refetch when one
+// is due.
+func (s *Server) publicModelsWhileFailing(reqID string) ([]byte, time.Time, bool) {
+	s.publicModelsMu.Lock()
+	defer s.publicModelsMu.Unlock()
+	now := s.now()
+	if !s.publicModelsFailing || !s.publicModelsStaleUsableLocked(now) {
+		return nil, time.Time{}, false
+	}
+	s.startPublicModelsRefreshLocked(now, reqID)
+	return s.publicModelsPayload, s.publicModelsFetchedAt, true
+}
+
+// notePublicModelsCoordinatorDown records a coordinator-down /v1/models fetch
+// (transport error, timeout or 5xx) and returns the last good public listing
+// when it may stand in. Further callers get that listing at once until a
+// background refetch succeeds or the listing ages out.
+func (s *Server) notePublicModelsCoordinatorDown() ([]byte, time.Time, bool) {
+	s.publicModelsFetchErrors.Add(1)
+	s.publicModelsMu.Lock()
+	defer s.publicModelsMu.Unlock()
+	now := s.now()
+	if !s.publicModelsStaleUsableLocked(now) {
+		s.publicModelsFailing = false
+		return nil, time.Time{}, false
+	}
+	if !s.publicModelsFailing {
+		s.publicModelsFailing = true
+		s.publicModelsFailUntil = now.Add(publicModelsFailBackoff)
+		slog.Warn("serving last good /v1/models while the coordinator is down",
+			"age_s", int(now.Sub(s.publicModelsFetchedAt).Seconds()))
+	}
+	return s.publicModelsPayload, s.publicModelsFetchedAt, true
+}
+
+// startPublicModelsRefreshLocked starts one detached public /v1/models fetch
+// when the coordinator is down, none is running and the backoff has passed.
+// Callers keep getting the last good listing meanwhile.
+func (s *Server) startPublicModelsRefreshLocked(now time.Time, reqID string) {
+	if s.publicModelsFlight != nil || now.Before(s.publicModelsFailUntil) {
+		return
+	}
+	// Space refetches even if this one hangs until its timeout.
+	s.publicModelsFailUntil = now.Add(publicModelsFailBackoff)
+	flight := &publicModelsFlight{done: make(chan struct{})}
+	s.publicModelsFlight = flight
+	state := s.routerBackend.currentState()
+	ehbp := s.cfg.Features.EHBP.Enabled
+	go s.runPublicModelsFetch(flight, reqID, state, ehbp)
+}
+
+// writeStalePublicModels answers with the last good public listing, marked
+// with X-Malibu-Stale and Age.
+func (s *Server) writeStalePublicModels(w http.ResponseWriter, r *http.Request, payload []byte, fetchedAt time.Time) {
+	s.publicModelsStaleServed.Add(1)
+	age := int64(s.now().Sub(fetchedAt) / time.Second)
+	if age < 0 {
+		age = 0
+	}
+	w.Header().Set("X-Malibu-Stale", "1")
+	w.Header().Set("Age", strconv.FormatInt(age, 10))
 	writeJSONRawBytes(w, http.StatusOK, s.maybeExpandModelsPayloadForRequest(r, payload))
 }
 
@@ -979,80 +1113,121 @@ func (s *Server) servePublicModels(w http.ResponseWriter, r *http.Request, start
 		writeJSONRawBytes(w, http.StatusOK, s.maybeExpandModelsPayloadForRequest(r, cached))
 		return
 	}
-	if flight := s.publicModelsFlight; flight != nil {
+	if s.publicModelsFailing && s.publicModelsStaleUsableLocked(start) {
+		s.startPublicModelsRefreshLocked(start, requestID(r))
+		stale, fetchedAt := s.publicModelsPayload, s.publicModelsFetchedAt
 		s.publicModelsMu.Unlock()
-		select {
-		case <-flight.done:
-			if flight.status != 0 {
-				writeError(w, flight.status, flight.errType, flight.errCode, flight.errMsg)
-				return
-			}
-			writeJSONRawBytes(w, http.StatusOK, s.maybeExpandModelsPayloadForRequest(r, flight.payload))
-		case <-r.Context().Done():
-		}
+		s.writeStalePublicModels(w, r, stale, fetchedAt)
 		return
 	}
-	flight := &publicModelsFlight{done: make(chan struct{})}
-	s.publicModelsFlight = flight
-	sampledState := s.routerBackend.currentState()
-	sampledEHBP := s.cfg.Features.EHBP.Enabled
-	s.publicModelsMu.Unlock()
+	flight := s.publicModelsFlight
+	if flight == nil {
+		flight = &publicModelsFlight{done: make(chan struct{})}
+		s.publicModelsFlight = flight
+		state := s.routerBackend.currentState()
+		ehbp := s.cfg.Features.EHBP.Enabled
+		s.publicModelsMu.Unlock()
+		s.runPublicModelsFetch(flight, requestID(r), state, ehbp)
+	} else {
+		s.publicModelsMu.Unlock()
+	}
+	select {
+	case <-flight.done:
+	case <-r.Context().Done():
+		return
+	}
+	if r.Context().Err() != nil {
+		return
+	}
+	if flight.status != 0 {
+		writeError(w, flight.status, flight.errType, flight.errCode, flight.errMsg)
+		return
+	}
+	if flight.stale {
+		s.writeStalePublicModels(w, r, flight.payload, flight.fetchedAt)
+		return
+	}
+	writeJSONRawBytes(w, http.StatusOK, s.maybeExpandModelsPayloadForRequest(r, flight.payload))
+}
 
+// runPublicModelsFetch performs one shared public /v1/models fetch and
+// publishes its outcome on flight. It is detached from any caller's context
+// so a single aborted probe cannot poison concurrent followers.
+func (s *Server) runPublicModelsFetch(flight *publicModelsFlight, reqID string, sampledState *routerBackendState, sampledEHBP bool) {
 	var (
 		payload                  []byte
 		errStatus                int
 		errType, errCode, errMsg string
+		coordinatorDown          bool
 		completedNormally        bool
 	)
-	func() {
-		defer func() {
-			s.publicModelsMu.Lock()
-			if !completedNormally {
-				flight.status = http.StatusServiceUnavailable
-				flight.errType = "service_unavailable"
-				flight.errCode = "coordinator_unavailable"
-				flight.errMsg = "Coordinator unavailable"
-			} else if errStatus == 0 {
-				copied := append([]byte(nil), payload...)
-				s.publicModelsPayload = copied
-				s.publicModelsExpiresAt = s.now().Add(publicModelsCacheTTL)
-				s.publicModelsRouterSt = sampledState
-				s.publicModelsEHBPEnable = sampledEHBP
-				flight.payload = copied
-			} else {
-				flight.status = errStatus
-				flight.errType = errType
-				flight.errCode = errCode
-				flight.errMsg = errMsg
+	defer func() {
+		// The refetch may run on its own goroutine, outside net/http's
+		// per-request recovery: a panic here must not take the gateway down.
+		if p := recover(); p != nil {
+			s.publicModelsFetchErrors.Add(1)
+			slog.Error("public /v1/models fetch panicked", "panic", fmt.Sprint(p), "stack", string(debug.Stack()))
+		}
+		if coordinatorDown {
+			s.publicModelsFetchErrors.Add(1)
+		}
+		s.publicModelsMu.Lock()
+		now := s.now()
+		switch {
+		case !completedNormally:
+			flight.status = http.StatusServiceUnavailable
+			flight.errType = "service_unavailable"
+			flight.errCode = "coordinator_unavailable"
+			flight.errMsg = "Coordinator unavailable"
+		case errStatus == 0:
+			copied := append([]byte(nil), payload...)
+			s.publicModelsPayload = copied
+			s.publicModelsExpiresAt = now.Add(publicModelsCacheTTL)
+			s.publicModelsFetchedAt = now
+			s.publicModelsFailing = false
+			s.publicModelsFailUntil = time.Time{}
+			s.publicModelsRouterSt = sampledState
+			s.publicModelsEHBPEnable = sampledEHBP
+			flight.payload = copied
+		case coordinatorDown && s.publicModelsStaleUsableLocked(now):
+			if !s.publicModelsFailing {
+				slog.Warn("serving last good /v1/models while the coordinator is down",
+					"status", errStatus, "code", errCode,
+					"age_s", int(now.Sub(s.publicModelsFetchedAt).Seconds()))
 			}
-			s.publicModelsFlight = nil
-			close(flight.done)
-			s.publicModelsMu.Unlock()
-		}()
-		// Decouple shared cache fill from leader client disconnects so a single
-		// aborted probe cannot poison concurrent followers or trigger fan-out.
-		fetchCtx, cancel := context.WithTimeout(context.Background(), s.coordinatorModelsTimeout())
-		defer cancel()
-		payload, errStatus, errType, errCode, errMsg = s.buildModelsPayload(fetchCtx, requestID(r), r, authResult{}, "", "", false)
-		completedNormally = true
+			s.publicModelsFailing = true
+			if s.publicModelsFailUntil.Before(now.Add(publicModelsFailBackoff)) {
+				s.publicModelsFailUntil = now.Add(publicModelsFailBackoff)
+			}
+			flight.payload = s.publicModelsPayload
+			flight.stale = true
+			flight.fetchedAt = s.publicModelsFetchedAt
+		default:
+			// A refusal (4xx, malformed listing, Tier-2 metadata unavailable)
+			// or no usable last good listing: fail closed.
+			s.publicModelsFailing = false
+			flight.status = errStatus
+			flight.errType = errType
+			flight.errCode = errCode
+			flight.errMsg = errMsg
+		}
+		s.publicModelsFlight = nil
+		close(flight.done)
+		s.publicModelsMu.Unlock()
 	}()
-
-	if r.Context().Err() != nil {
-		return
-	}
-	if errStatus != 0 {
-		writeError(w, errStatus, errType, errCode, errMsg)
-		return
-	}
-	writeJSONRawBytes(w, http.StatusOK, s.maybeExpandModelsPayloadForRequest(r, payload))
+	fetchCtx, cancel := context.WithTimeout(context.Background(), s.coordinatorModelsTimeout())
+	defer cancel()
+	// r is only read for pool selections; the public view has none.
+	payload, errStatus, errType, errCode, errMsg, coordinatorDown = s.buildModelsPayload(fetchCtx, reqID, nil, authResult{}, "", "", false)
+	completedNormally = true
 }
 
-func (s *Server) buildModelsPayload(ctx context.Context, reqID string, r *http.Request, authn authResult, poolID, poolAccountID string, preferFreshMeta bool) ([]byte, int, string, string, string) {
+func (s *Server) buildModelsPayload(ctx context.Context, reqID string, r *http.Request, authn authResult, poolID, poolAccountID string, preferFreshMeta bool) ([]byte, int, string, string, string, bool) {
 	reqCtx, cancel := context.WithTimeout(ctx, s.coordinatorModelsTimeout())
 	defer cancel()
 	upReq, err := http.NewRequestWithContext(reqCtx, http.MethodGet, strings.TrimRight(s.coordinatorBuyerURL(), "/")+"/v1/models", nil)
 	if err != nil {
-		return nil, http.StatusServiceUnavailable, "service_unavailable", "coordinator_unavailable", "Coordinator unavailable"
+		return nil, http.StatusServiceUnavailable, "service_unavailable", "coordinator_unavailable", "Coordinator unavailable", false
 	}
 	// SPEC-006 v0.X R-G3 / SPEC-002 v1.4.2 R-2: gateway forwards the
 	// buyer-visible request id verbatim so the coordinator's
@@ -1066,20 +1241,25 @@ func (s *Server) buildModelsPayload(ctx context.Context, reqID string, r *http.R
 	}
 	resp, err := s.client.Do(upReq)
 	if err != nil {
-		return nil, http.StatusServiceUnavailable, "service_unavailable", "coordinator_unavailable", "Coordinator unavailable"
+		return nil, http.StatusServiceUnavailable, "service_unavailable", "coordinator_unavailable", "Coordinator unavailable", true
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		return nil, http.StatusBadGateway, "api_error", "coordinator_models_error", "Coordinator models error"
+		// Only a coordinator 5xx counts as down; a 4xx is a refusal.
+		return nil, http.StatusBadGateway, "api_error", "coordinator_models_error", "Coordinator models error", resp.StatusCode >= http.StatusInternalServerError
 	}
 	rawBody, err := io.ReadAll(io.LimitReader(resp.Body, maxModelsUpstreamBytes+1))
-	if err != nil || int64(len(rawBody)) > maxModelsUpstreamBytes {
-		return nil, http.StatusBadGateway, "api_error", "coordinator_models_error", "Coordinator models error"
+	if err != nil {
+		// The connection broke or timed out mid-body.
+		return nil, http.StatusBadGateway, "api_error", "coordinator_models_error", "Coordinator models error", true
+	}
+	if int64(len(rawBody)) > maxModelsUpstreamBytes {
+		return nil, http.StatusBadGateway, "api_error", "coordinator_models_error", "Coordinator models error", false
 	}
 	var body map[string]any
 	if err := json.Unmarshal(rawBody, &body); err != nil || body == nil {
-		return nil, http.StatusBadGateway, "api_error", "coordinator_models_error", "Coordinator models error"
+		return nil, http.StatusBadGateway, "api_error", "coordinator_models_error", "Coordinator models error", false
 	}
 	sanitizeModelsResponse(body, poolID)
 	if poolID == "" {
@@ -1105,7 +1285,7 @@ func (s *Server) buildModelsPayload(ctx context.Context, reqID string, r *http.R
 	}
 	disclosure, ok := s.tier1DisclosureForModelsWithFreshness(body, reqCtx, preferFreshMeta)
 	if !ok {
-		return nil, http.StatusBadGateway, "api_error", "tier2_metadata_unavailable", "Coordinator Tier-2 metadata unavailable"
+		return nil, http.StatusBadGateway, "api_error", "tier2_metadata_unavailable", "Coordinator Tier-2 metadata unavailable", false
 	}
 	if poolID == "" && s.cfg.Features.PublishPublicModelIDs() {
 		publishPublicModelIDsWithPolicy(body, &disclosure, s.policy())
@@ -1118,9 +1298,9 @@ func (s *Server) buildModelsPayload(ctx context.Context, reqID string, r *http.R
 	body["onboarding"] = modelsOnboardingMetadata()
 	encoded, err := json.Marshal(body)
 	if err != nil {
-		return nil, http.StatusBadGateway, "api_error", "coordinator_models_error", "Coordinator models error"
+		return nil, http.StatusBadGateway, "api_error", "coordinator_models_error", "Coordinator models error", false
 	}
-	return encoded, 0, "", "", ""
+	return encoded, 0, "", "", "", false
 }
 
 // publishPublicModelIDs rewrites each GET /v1/models entry's `id` to its clean

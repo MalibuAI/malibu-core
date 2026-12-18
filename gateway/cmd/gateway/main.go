@@ -531,6 +531,11 @@ func newGatewayRouter(
 		router.WithReadStore(readStore),
 		router.WithSettlementJournal(settlementJournal),
 		router.WithBuyerHoldAtStart(os.Getenv(router.BuyerHoldStartEnv) == "1"),
+		// Routed and media billing calls to the coordinator get the same
+		// dial-failure retry budget as the main coordinator client.
+		router.WithCoordinatorBillingTransportWrapper(func(base http.RoundTripper) http.RoundTripper {
+			return newCoordinatorRetryTransport(base, cfg.Coordinator.BuyerURL, cfg.Coordinator.OperatorURL)
+		}),
 	}
 	return router.New(cfg, store, oauth, append(opts, extra...)...)
 }

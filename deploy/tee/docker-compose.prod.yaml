@@ -316,6 +316,15 @@ x-malibu-templates:
             Permissions-Policy "geolocation=(), microphone=(), camera=(), payment=()"
         }
 
+        # GET /v1/models is a large JSON list (about 66 KB): gzip it for
+        # clients that accept it. Only this route, so streamed responses
+        # (SSE) are never touched.
+        @models_list {
+            method GET
+            path /v1/models
+        }
+        encode @models_list gzip
+
         @blocked {
             path /v1/pool/check /poolz
         }

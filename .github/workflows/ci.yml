@@ -284,6 +284,14 @@ jobs:
         with:
           persist-credentials: false
 
+      # The deploy feed-access guard verifies the signed catalog's Ed25519 signature with Go.
+      - name: Set up Go
+        if: needs.classify.outputs.pin_only != '1'
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: coordinator/go.mod
+          cache-dependency-path: coordinator/go.sum
+
       - name: make test-dist-nginx
         if: needs.classify.outputs.pin_only != '1'
         run: make test-dist-nginx

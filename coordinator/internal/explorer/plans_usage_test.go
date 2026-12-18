@@ -1,0 +1,174 @@
+package explorer
+
+import (
+	"context"
+	"database/sql"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+)
+
+func seedPlansUsage(t *testing.T, db *sql.DB, now time.Time) {
+	t.Helper()
+	ctx := context.Background()
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := db.ExecContext(ctx, q, args...); err != nil {
+			t.Fatalf("seed: %v\n%s", err, q)
+		}
+	}
+	at := func(d time.Duration) time.Time { return now.Add(-d).UTC() }
+	ts := func(d time.Duration) string { return at(d).Format(time.RFC3339Nano) }
+	day := 24 * time.Hour
+
+	// Unlimited: one live charge, one revoked (left out).
+	fee := `INSERT INTO plan_fee_charges (id, account_id, tier, event_type, model, price_credits, period_start_ms, period_end_ms, created_at_utc)
+		VALUES (?, ?, 'unlimited', 'subscribe', 'deepseek/deepseek-v4.1-flash', ?, ?, ?, ?)`
+	exec(fee, 1, "acct_u", 25*usd, at(3*day).UnixMilli(), at(3*day).Add(planPeriod).UnixMilli(), ts(3*day))
+	exec(fee, 2, "acct_r", 25*usd, at(2*day).UnixMilli(), at(2*day).Add(planPeriod).UnixMilli(), ts(2*day))
+	exec(`INSERT INTO plan_fee_revocations (charge_id, account_id, reason, restore_credits, actor, created_at_utc)
+		VALUES (2, 'acct_r', 'operator_refund', 0, 'operator', ?)`, ts(day))
+
+	// Credit plan: starter 5 days ago, upgraded to pro 2 days ago; a cancel row is ignored.
+	ev := `INSERT INTO plan_events (account_id, event_type, tier, price_credits, committed_credits, created_at_utc) VALUES (?, ?, ?, ?, ?, ?)`
+	exec(ev, "acct_c", "subscribe", "starter", 9*usd, 9*usd, ts(5*day))
+	exec(ev, "acct_c", "upgrade", "pro", 49*usd, 49*usd, ts(2*day))
+	exec(ev, "acct_c", "cancel", "pro", 49*usd, 0, ts(day))
+	// Expired long ago: outside the window.
+	exec(ev, "acct_old", "subscribe", "max", 99*usd, 99*usd, ts(200*day))
+
+	ch := `INSERT INTO routed_billing_charges (hold_id, request_id, account_id, model, normalized_model, funding, day,
+		prompt_tokens, completion_tokens, cached_prompt_tokens, prompt_rate_per_mtok, prompt_cache_hit_rate_per_mtok,
+		completion_rate_per_mtok, global_multiplier_ppm, gross_credits, operator_credits, settle_reason, charged_at, unlimited_applied)
+		VALUES (?, ?, ?, 'm', ?, ?, ?, ?, ?, ?, 1000000, 0, 2000000, 1000000, ?, ?, 'ok', ?, ?)`
+	n := 0
+	charge := func(account, model, funding string, ago time.Duration, prompt, cached, completion, gross int64, unlimited int) {
+		n++
+		id := strings.Repeat("x", n)
+		exec(ch, "h"+id, "r"+id, account, model, funding, at(ago).Format("2006-01-02"), prompt, completion, cached, gross, gross, ts(ago), unlimited)
+	}
+	// Unlimited subscriber: covered and PAYG rows on the same day.
+	charge("acct_u", "deepseek/deepseek-v4.1-flash", "prepaid", 2*day, 1000, 400, 100, 0, 1)
+	charge("acct_u", "deepseek/deepseek-v4.1-flash", "prepaid", 2*day+time.Hour, 500, 0, 50, 0, 1)
+	charge("acct_u", "deepseek/deepseek-v4.1-flash", "prepaid", 2*day, 10, 0, 10, 3*usd, 0)
+	// Before the Unlimited period: not exported.
+	charge("acct_u", "deepseek/deepseek-v4.1-flash", "prepaid", 4*day, 99, 0, 99, usd, 0)
+	// Revoked subscriber's usage: not exported.
+	charge("acct_r", "deepseek/deepseek-v4.1-flash", "prepaid", day, 7, 0, 7, 0, 1)
+	// Credit plan: starter-period usage, allowance usage (no revenue), pro-period usage,
+	// and a row an Unlimited plan covered (never counted for a credit plan).
+	charge("acct_c", "zai/glm-x", "prepaid", 4*day, 2000, 0, 1000, 4*usd, 0)
+	charge("acct_c", "zai/glm-x", "allowance", 4*day, 300, 0, 100, 2*usd, 0)
+	charge("acct_c", "zai/glm-x", "prepaid", day, 100, 0, 100, usd, 0)
+	charge("acct_c", "zai/glm-x", "prepaid", day, 100, 0, 100, 0, 1)
+}
+
+func TestPlansUsageExport(t *testing.T) {
+	h, db := newTestExplorer(t, nil)
+	now := time.Now().UTC()
+	seedPlansUsage(t, db, now)
+	resp := requestExplorer(t, h, http.MethodGet, "/admin/explorer/plans-usage", "operator-key")
+	if resp.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", resp.Code, resp.Body.String())
+	}
+	raw := resp.Body.String()
+	for _, leak := range []string{"acct_u", "acct_c", "acct_r", "acct_old", "account"} {
+		if strings.Contains(raw, leak) {
+			t.Fatalf("export leaks %q: %s", leak, raw)
+		}
+	}
+	body := decodeObject(t, resp)
+	subs := body["subscriptions"].([]any)
+	if len(subs) != 3 {
+		t.Fatalf("subscriptions=%v", subs)
+	}
+	// Ordered by start: starter (5d), unlimited (3d), pro (2d).
+	byPlan := map[string]map[string]any{}
+	for i, want := range []string{"starter", "unlimited", "pro"} {
+		s := subs[i].(map[string]any)
+		if s["plan"] != want || s["sub"] != float64(i+1) {
+			t.Fatalf("subs[%d]=%v want plan %s", i, s, want)
+		}
+		byPlan[want] = s
+	}
+	// The starter period ends at the upgrade, not 30 days later.
+	if byPlan["starter"]["end_utc"] != byPlan["pro"]["start_utc"] {
+		t.Fatalf("starter end=%v pro start=%v", byPlan["starter"]["end_utc"], byPlan["pro"]["start_utc"])
+	}
+	if byPlan["unlimited"]["price_credits"] != float64(25*usd) {
+		t.Fatalf("unlimited=%v", byPlan["unlimited"])
+	}
+
+	type key struct {
+		sub       float64
+		unlimited float64
+	}
+	got := map[key]map[string]float64{}
+	for _, r := range body["usage"].([]any) {
+		m := r.(map[string]any)
+		k := key{m["sub"].(float64), m["unlimited_applied"].(float64)}
+		if got[k] == nil {
+			got[k] = map[string]float64{}
+		}
+		for _, f := range []string{"requests", "prompt_tokens", "cached_prompt_tokens", "completion_tokens", "gross_credits"} {
+			got[k][f] += m[f].(float64)
+		}
+	}
+	check := func(k key, want map[string]float64) {
+		t.Helper()
+		for f, v := range want {
+			if got[k][f] != v {
+				t.Fatalf("usage %v %s=%v want %v (all=%v)", k, f, got[k][f], v, got)
+			}
+		}
+	}
+	check(key{2, 1}, map[string]float64{"requests": 2, "prompt_tokens": 1500, "cached_prompt_tokens": 400, "completion_tokens": 150})
+	check(key{2, 0}, map[string]float64{"requests": 1, "gross_credits": float64(3 * usd)})
+	check(key{1, 0}, map[string]float64{"requests": 2, "prompt_tokens": 2300, "gross_credits": float64(4 * usd)})
+	check(key{3, 0}, map[string]float64{"requests": 1, "prompt_tokens": 100, "gross_credits": float64(usd)})
+	if _, ok := got[key{3, 1}]; ok {
+		t.Fatalf("credit plan exported an Unlimited-covered row: %v", got)
+	}
+	if len(got) != 4 {
+		t.Fatalf("usage groups=%v", got)
+	}
+}
+
+func TestPlansUsageRenewExtendsAndEmpty(t *testing.T) {
+	h, db := newTestExplorer(t, nil)
+	now := time.Now().UTC()
+	if body := decodeObject(t, requestExplorer(t, h, http.MethodGet, "/admin/explorer/plans-usage", "operator-key")); len(body["subscriptions"].([]any)) != 0 || len(body["usage"].([]any)) != 0 {
+		t.Fatalf("empty db body=%v", body)
+	}
+	ev := `INSERT INTO plan_events (account_id, event_type, tier, price_credits, committed_credits, created_at_utc) VALUES ('a', ?, 'builder', 19000000, 19000000, ?)`
+	first := now.Add(-25 * 24 * time.Hour)
+	renew := now.Add(-24 * time.Hour)
+	for _, e := range []struct {
+		kind string
+		at   time.Time
+	}{{"subscribe", first}, {"renew", renew}} {
+		if _, err := db.Exec(ev, e.kind, e.at.Format(time.RFC3339Nano)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	subs := decodeObject(t, requestExplorer(t, h, http.MethodGet, "/admin/explorer/plans-usage", "operator-key"))["subscriptions"].([]any)
+	if len(subs) != 2 {
+		t.Fatalf("subs=%v", subs)
+	}
+	renewSub := subs[1].(map[string]any)
+	// Live expiry (first+30d) extended by 30 days: first+60d, under the 60-day cap from the renewal.
+	if want := first.Add(2 * planPeriod).Format(time.RFC3339); renewSub["end_utc"] != want {
+		t.Fatalf("renew end=%v want %s", renewSub["end_utc"], want)
+	}
+}
+
+func TestPlansUsageRequiresOperatorBearer(t *testing.T) {
+	h, _ := newTestExplorer(t, nil)
+	if resp := requestExplorer(t, h, http.MethodGet, "/admin/explorer/plans-usage", ""); resp.Code != http.StatusUnauthorized {
+		t.Fatalf("no bearer status=%d", resp.Code)
+	}
+	if resp := requestExplorer(t, h, http.MethodGet, "/admin/explorer/plans-usage", "wrong"); resp.Code != http.StatusUnauthorized {
+		t.Fatalf("wrong bearer status=%d", resp.Code)
+	}
+}

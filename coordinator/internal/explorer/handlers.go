@@ -102,6 +102,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.handleLedger(ctx, w, r)
 	case path == "/sales":
 		h.handleSales(ctx, w, r)
+	case path == "/plans-usage":
+		h.handlePlansUsage(ctx, w)
 	case path == "/settlements":
 		h.handleSettlements(ctx, w, r)
 	case strings.HasPrefix(path, "/settlements/"):

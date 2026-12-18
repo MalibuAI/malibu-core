@@ -196,6 +196,23 @@ func TestUnlimitedBalancePurchaseRequiresRecoverableLogin(t *testing.T) {
 	}
 	mu.Unlock()
 
+	// Order is unchanged: method and route are checked first, then the rate
+	// limit, then the 16 KiB body cap, then the gate.
+	big := `{"tier":"unlimited","pad":"` + strings.Repeat("x", plansProxyMaxBody+64) + `"}`
+	if rec := post(keyless, "subscribe", big); rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized keyless subscribe: %d %s", rec.Code, rec.Body)
+	}
+	if rec := post(keyless, "unknown-route", `{}`); rec.Code != http.StatusNotFound {
+		t.Fatalf("unknown route: %d %s", rec.Code, rec.Body)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/v1/plans/subscribe", nil)
+	req.Header.Set("Authorization", "Bearer "+keyless)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("GET subscribe: %d %s", rec.Code, rec.Body)
+	}
+
 	if !isInternalMacProviderHeader(plansBuyerEmailHeader) {
 		t.Fatal("the buyer email header must be stripped at ingress")
 	}
@@ -230,8 +247,9 @@ func TestUnlimitedSignInGateFailsClosed(t *testing.T) {
 	if ok, code, body := gate(identityStub{err: errors.New("db down")}, "prepaid_x"); ok || code != http.StatusServiceUnavailable || !strings.Contains(body, "plans_unavailable") {
 		t.Fatalf("read error: ok=%v %d %s", ok, code, body)
 	}
-	// A store without identity lookup refuses keyless accounts.
-	if ok, code, _ := gate(noLookupStub{}, "acct_inst_x"); ok || code != http.StatusForbidden {
+	// A store without identity lookup refuses keyless accounts (server
+	// fault: retryable 503).
+	if ok, code, _ := gate(noLookupStub{}, "acct_inst_x"); ok || code != http.StatusServiceUnavailable {
 		t.Fatalf("no lookup: ok=%v %d", ok, code)
 	}
 	// An identity row with an empty provider user id does not count.

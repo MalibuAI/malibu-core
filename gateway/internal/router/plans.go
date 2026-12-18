@@ -129,7 +129,10 @@ func (s *Server) unlimitedSignInGate(ctx context.Context, w http.ResponseWriter,
 	}
 	lookup, ok := s.store.(accountIdentityLookup)
 	if !ok {
-		writeUnlimitedSignInRequired(w)
+		// A store that cannot read identities is a server fault, not the
+		// buyer's: refuse (fail closed) with a retryable 503, not a 403.
+		slog.Error("unlimited plan: store has no identity lookup; refusing keyless purchase")
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "plans_unavailable", "Could not check the account's sign-in; try again shortly")
 		return false
 	}
 	for _, provider := range recoverableLoginProviders {

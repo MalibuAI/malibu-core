@@ -265,6 +265,34 @@ func (s *Server) matchEHBPTEEModel(ctx context.Context, model string) (config.Ro
 	return config.RouterBackendModelConfig{}, false, nil
 }
 
+// ehbpExpectedModelName is the model name tee-router must find in the sealed
+// body. The gateway cannot read or rewrite that body, so when the client
+// selected the route by its registered public ID (#117) it expects that ID.
+// Only the exact public ID qualifies, not every spelling that normalizes to
+// the route, and only on a route with an upstream ID, so tee-router always
+// rewrites the body model to the upstream ID before the engine sees it. Any
+// other selector falls back to the configured ID, as before.
+func (s *Server) ehbpExpectedModelName(inbound *http.Request, modelCfg config.RouterBackendModelConfig) string {
+	if inbound == nil || s.routerBackend == nil || strings.TrimSpace(modelCfg.UpstreamID) == "" {
+		return modelCfg.ID
+	}
+	// With no selector the client seals the configured ID, as before.
+	requested := ehbpInboundModel(inbound)
+	if requested == "" || len(requested) > 256 || strings.EqualFold(requested, modelCfg.ID) {
+		return modelCfg.ID
+	}
+	for i := 0; i < len(requested); i++ {
+		if c := requested[i]; c < 0x21 || c > 0x7e {
+			return modelCfg.ID
+		}
+	}
+	pub := s.routerBackend.currentPolicy().PublicModelIDFor(modelCfg.ID)
+	if pub == "" || !strings.EqualFold(requested, pub) {
+		return modelCfg.ID
+	}
+	return pub
+}
+
 func (s *Server) resolveEHBPKey(r *http.Request, model string, requestedKeyID string) (resolvedEHBPKey, int, string, string) {
 	ctx := r.Context()
 	if m, isTEE, err := s.matchEHBPTEEModel(ctx, model); err != nil {
@@ -921,7 +949,7 @@ func (s *Server) forwardEHBPToTEEWithClient(
 	}
 	upReq.Header.Set("Content-Type", "application/octet-stream")
 	upReq.Header.Set(ehbp.EncapsulatedKeyHeader, strings.TrimSpace(inbound.Header.Get(ehbp.EncapsulatedKeyHeader)))
-	upReq.Header.Set(ehbpExpectedModelHdr, modelCfg.ID)
+	upReq.Header.Set(ehbpExpectedModelHdr, s.ehbpExpectedModelName(inbound, modelCfg))
 	if modelCfg.UpstreamID != "" {
 		upReq.Header.Set(ehbpUpstreamModelHdr, modelCfg.UpstreamID)
 	}

@@ -906,6 +906,49 @@ class ProdComposeTest(unittest.TestCase):
         self.assertTrue(quota_keys <= set(gw_cfg["quotas"].keys()))
         self.assertTrue(quota_keys <= quotas_tags, f"missing Go tags in QuotasConfig: {quota_keys - quotas_tags}")
 
+    def test_prod_image_max_concurrency_gives_account_four_slots(self) -> None:
+        # Decode the committed template the way
+        # config-init renders it and apply the gateway's account-cap formula.
+        prod_doc, _, _, _, _ = self._load()
+        tmpl = prod_doc["x-malibu-templates"]["gateway_yaml"]
+        rendered = re.sub(r"^[ \t]*@@[A-Z0-9_]+@@[ \t]*$", "", tmpl, flags=re.MULTILINE)
+        rendered = re.sub(r"@@[A-Z0-9_]+@@", "placeholder", rendered)
+        rb = yaml.safe_load(rendered)["router_backend"]
+        self.assertEqual(rb["image_max_concurrency"], 16)
+        self.assertEqual(min(4, max(1, rb["image_max_concurrency"] // 4)), 4)
+        go_src = (ctc.REPO_ROOT / "gateway" / "internal" / "config" / "config.go").read_text()
+        self.assertIn('yaml:"image_max_concurrency,omitempty"', go_src)
+        router_src = (ctc.REPO_ROOT / "gateway" / "internal" / "router" / "media_images.go").read_text()
+        self.assertIn("imageJobsPerAccount = 4", router_src)
+        limits_src = (ctc.REPO_ROOT / "gateway" / "internal" / "config" / "router_image_models.go").read_text()
+        self.assertRegex(limits_src, rf"MaxImageJobConcurrency\s*=\s*{ctc.IMAGE_MAX_CONCURRENCY_LIMIT}\n")
+
+    def test_prod_rejects_low_or_missing_image_max_concurrency(self) -> None:
+        old = "  image_max_concurrency: 16\n"
+        for new in ("", "  image_max_concurrency: 4\n", "  image_max_concurrency: 15\n",
+                    "  image_max_concurrency: 65\n", "  image_max_concurrency: true\n",
+                    "  image_max_concurrency: \"16\"\n"):
+            with self.subTest(new=new):
+                prod_doc, prod_text, staging_doc, prod_phala, profile = self._load()
+                tmpl = prod_doc["x-malibu-templates"]["gateway_yaml"]
+                self.assertIn(old, tmpl)
+                prod_doc["x-malibu-templates"]["gateway_yaml"] = tmpl.replace(old, new, 1)
+                prod_doc["services"]["config-init"]["environment"]["GATEWAY_YAML_TEMPLATE"] = prod_doc["x-malibu-templates"]["gateway_yaml"]
+                errs = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
+                self.assertTrue(any("router_backend.image_max_concurrency must be an int in [16, 64]" in e for e in errs), errs)
+
+    def test_prod_config_init_drops_fragment_image_cap(self) -> None:
+        prod_doc, prod_text, staging_doc, prod_phala, profile = self._load()
+        cmd = prod_doc["services"]["config-init"]["command"]
+        joined = " ".join(str(x) for x in cmd) if isinstance(cmd, list) else str(cmd)
+        self.assertIn(ctc.PROD_FRAGMENT_IMAGE_CAP_GUARD, joined)
+        if isinstance(cmd, list):
+            prod_doc["services"]["config-init"]["command"] = [str(x).replace(ctc.PROD_FRAGMENT_IMAGE_CAP_GUARD, "true; :") for x in cmd]
+        else:
+            prod_doc["services"]["config-init"]["command"] = cmd.replace(ctc.PROD_FRAGMENT_IMAGE_CAP_GUARD, "true; :")
+        errs = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
+        self.assertTrue(any("config-init must drop image_max_concurrency from the models fragment" in e for e in errs), errs)
+
     def test_prod_requires_google_oauth_config_and_env_isolation(self) -> None:
         cases = (
             ("  google_oauth_enabled: true\n", "  google_oauth_enabled: false\n", "auth.google_oauth_enabled must be true"),

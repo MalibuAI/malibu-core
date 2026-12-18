@@ -238,6 +238,11 @@ TEE_ROUTER_LITERAL_ENV = {
 TEE_ROUTER_REF_ENV = {"TEE_ROUTER_UPSTREAM_URL", "TEE_ROUTER_UPSTREAM_API_KEY", "TEE_ROUTER_INBOUND_TOKEN"}
 TEE_ROUTER_HASH_ENV = {"TEE_ROUTER_CONFINEMENT_HASH", "TEE_ROUTER_BINARY_ZDR_PROOF_SHA256"}
 TEE_ROUTER_ENV = set(TEE_ROUTER_LITERAL_ENV) | TEE_ROUTER_REF_ENV | TEE_ROUTER_HASH_ENV
+# Prod image job cap (one account must fit a 4-image batch). Mirrors the gateway's
+# config.MaxImageJobConcurrency and router.imageAccountCap.
+PROD_IMAGE_MAX_CONCURRENCY_MIN = 16
+IMAGE_MAX_CONCURRENCY_LIMIT = 64
+PROD_FRAGMENT_IMAGE_CAP_GUARD = "sed -i '/^ *image_max_concurrency *:/d' /tmp/models.yaml"
 # The gateway drains in-flight HTTP for SHUTDOWN_DRAIN_SECONDS after SIGTERM,
 # then waits up to 25s for seller reports (gateway/cmd/gateway/main.go). The
 # stop grace period must outlast both (45s + 25s + margin), and the services in
@@ -1850,6 +1855,20 @@ def check_prod(
                 quota_val = quotas_cfg.get(quota_key)
                 if type(quota_val) is not int or quota_val <= 0:
                     errors.append(f"docker-compose.prod.yaml: quotas.{quota_key} must be a positive int")
+
+        # The prod image job cap is measured in the template
+        # (not the unmeasured models fragment) and at least 16, so one account
+        # gets 4 slots (the gateway gives an account a quarter of the cap, at
+        # most 4).
+        rb_cfg = gw_cfg.get("router_backend")
+        img_cap = rb_cfg.get("image_max_concurrency") if isinstance(rb_cfg, dict) else None
+        if type(img_cap) is not int or not PROD_IMAGE_MAX_CONCURRENCY_MIN <= img_cap <= IMAGE_MAX_CONCURRENCY_LIMIT:
+            errors.append(
+                "docker-compose.prod.yaml: router_backend.image_max_concurrency must be an int in "
+                f"[{PROD_IMAGE_MAX_CONCURRENCY_MIN}, {IMAGE_MAX_CONCURRENCY_LIMIT}]"
+            )
+    if PROD_FRAGMENT_IMAGE_CAP_GUARD not in ci_cmd:
+        errors.append("docker-compose.prod.yaml: config-init must drop image_max_concurrency from the models fragment")
 
     gateway_only_env_names = (
         "MALIBU_SELLER_VAULT_KEK",

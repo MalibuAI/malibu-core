@@ -1,7 +1,9 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.152 (2026-12-19, settled request id replay answers 409)
+**Version:** 0.9.153 (2026-12-19, instant-signup accounts start in prepaid with zero free daily quota)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.54, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.153 (2026-12-19):** `SPEC-006-R031`: newly created `POST /v1/signup/instant` accounts (`acct_inst_*`) start with `quota_class: "prepaid"`, `free_daily_tokens: 0`, `daily_tokens_limit: 0`, and `billing_class: "prepaid"` (zero daily free token quota; inference requires funding a prepaid/promo balance, while OAuth sign-in provisions a `default` free-tier account). `CreateInstantSignupAccountReserved` defaults an empty `quota_class` to `prepaid`. A one-shot startup backfill gated by `runtime_config` (`migration.instant_signup_prepaid_quota.v1`, no schema version bump) moves pre-existing instant-signup accounts (`acct_inst_%` or `instant_email`-only identities) from `default` to `prepaid` once while preserving any dual-identity accounts and subsequent manual `quota_class` overrides across restarts. `next_steps` tells callers to add prepaid balance via the Console or sign in with GitHub or Google for free daily quota. Unfunded `acct_inst_*` accounts continue to run under `quotas.instant_signup_concurrency` and `quotas.instant_signup_request_rate_per_second` until confirmed spendable funding.
 
 **Change log v0.9.152 (2026-12-19):** §14.3a: a request whose id already has a `usage_events` row for the account is refused with `409` `invalid_request_error` `duplicate_request_id` ("Request ID was already settled for this account") on the chat, EHBP and relay-blind paths, instead of `500` `concurrency_reservation_failed` (relay-blind answered `429` `account_concurrency_exceeded`). The check runs before the account concurrency count, so an account at its limit also gets the `409`, not a retryable `429`. The quota hold taken before admission is refunded and nothing reaches upstream. A fallback attempt (`<id>:fb:<n>`) whose derived id already settled gets the same `409`, which ends the fallback chain; before, the `500` let the chain move on. The EHBP path also answers a request id that still has a quota reservation (in flight, or finished within the last 7 days) with `409` `duplicate_request_id`, as the plaintext chat path already did, instead of `500` `quota_reservation_failed`. `duplicate_request_id` was already a permanent, documented code, so clients that handle it need no change.
 
@@ -6827,8 +6829,9 @@ later phases.
 
 ## SPEC-006-R031 — Browserless instant signup
 
-`POST /v1/signup/instant` lets a coding agent create a free-tier account and
-its first API key without a browser. It is on by default
+`POST /v1/signup/instant` lets a coding agent create a prepaid account (zero
+daily free token quota) and its first API key without a browser. It is on by
+default
 (`features.instant_signup.enabled`). The operator closes it at runtime with the
 kill switch field `instant_signup_off` (`POST /admin/kill-switch`, audited in
 `kill_switch_toggled`). It is also closed when `auth.key_hash_secret` is unset.
@@ -6889,19 +6892,24 @@ immediate SQLite transaction, so concurrent attempts for one address create at
 most one account. A `409` necessarily reveals that an address has an account;
 the caps bound how fast that can be probed.
 
-**Success.** The account (`quota_class` `default`, `concurrency_class`
+**Success.** The account (`quota_class` `prepaid`, `concurrency_class`
 `instant_signup`), identity, signup event and API key are written in one
 transaction. The `201` response, sent `Cache-Control: no-store`, carries
 `api_key` (shown once), `key_id`, `key_prefix`, `base_url` (the public base URL
-plus `/v1`), `free_daily_tokens` (the account daily quota in force), `console_url`,
+plus `/v1`), `free_daily_tokens` (`0`), `console_url`,
 `next_steps` (which say the key is the account's only credential: there is no
-password or email sign-in, and the Console takes it through "Paste an API
-key"), and `default_model` when `features.instant_signup.default_model` is
-set. No paid credit is granted. The audit event
+password or email sign-in, instant-signup accounts start with 0 free daily
+tokens so callers should add prepaid balance through "Paste an API key" or sign
+in with GitHub or Google at the Console for free daily quota, and the Console
+takes the key through "Paste an API key"), and `default_model` when
+`features.instant_signup.default_model` is set. No paid credit or free daily
+token quota is granted. The audit event
 `api_key_minted_via_instant_signup` records the key id, key prefix and agent,
 never the email.
 
-**Bounds until funded.** An `acct_inst_` account runs under
+**Bounds until funded.** An `acct_inst_` account starts with zero daily free
+token quota (`quota_class: "prepaid"`, `billing_class: "prepaid"`,
+`daily_tokens_limit: 0`) and also runs under
 `quotas.instant_signup_concurrency` (default 2) and
 `quotas.instant_signup_request_rate_per_second` (default 2), each capped at the
 account default, on every dispatch path that admits by account: Chat

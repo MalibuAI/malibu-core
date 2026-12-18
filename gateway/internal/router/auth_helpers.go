@@ -238,7 +238,7 @@ func (s *Server) isWholesaleAccountWithPolicy(accountID string, p *RuntimePolicy
 
 // isPrepaidOnlyQuota reports whether accountID (or knownQuotaClass) is a
 // prepaid-only account (either a keyless prepaid_* account or an account with
-// quota_class="prepaid", such as a wallet-only sign-in account).
+// quota_class="prepaid", such as a wallet-only or instant-signup account).
 func (s *Server) isPrepaidOnlyQuota(ctx context.Context, accountID, knownQuotaClass string) (bool, error) {
 	if isPrepaidAccount(accountID) {
 		return true, nil
@@ -534,8 +534,9 @@ func (s *Server) isPrepaidOnlyAccountBestEffort(accountID string) bool {
 // isFreeAccountBounded reports whether accountID is serving on free daily
 // allowance without confirmed spendable paid/promo credit. Demo subjects
 // ("demo:<ip>" or empty) are intentionally treated as free-tier without a DB
-// lookup. Wholesale and prepaid-only accounts (both keyless prepaid_* and
-// wallet-only quota_class="prepaid") are never free-tier bounded.
+// lookup. Wholesale and prepaid-only accounts (keyless prepaid_*, wallet-only,
+// and instant-signup accounts with quota_class="prepaid") are never free-tier
+// bounded.
 func (s *Server) isFreeAccountBounded(accountID string) bool {
 	return s.isFreeAccountBoundedWithPolicy(accountID, s.policy())
 }

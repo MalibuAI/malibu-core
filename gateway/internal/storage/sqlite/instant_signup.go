@@ -2,12 +2,55 @@ package sqlite
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"strings"
 	"time"
 
 	"github.com/augstar/macprovider-gateway/internal/storage"
 )
+
+const instantSignupPrepaidMigrationKey = "migration.instant_signup_prepaid_quota.v1"
+
+// ensureInstantSignupPrepaidBackfill runs once to move pre-migration
+// instant-signup accounts from quota_class='default' to 'prepaid', preserving
+// dual-identity accounts and any subsequent operator overrides.
+func (s *Store) ensureInstantSignupPrepaidBackfill(ctx context.Context) error {
+	tx, err := s.beginImmediate(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var applied string
+	err = tx.QueryRowContext(ctx, `SELECT value FROM runtime_config WHERE key = ?`, instantSignupPrepaidMigrationKey).Scan(&applied)
+	if err == nil {
+		return nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE accounts
+		SET quota_class = 'prepaid'
+		WHERE quota_class = 'default'
+		  AND (
+		    account_id LIKE 'acct_inst_%'
+		    OR EXISTS (
+		      SELECT 1 FROM account_identities i
+		      WHERE i.account_id = accounts.account_id AND i.provider = 'instant_email'
+		    )
+		  )
+		  AND NOT EXISTS (
+		    SELECT 1 FROM account_identities j
+		    WHERE j.account_id = accounts.account_id AND j.provider <> 'instant_email'
+		  )`); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO runtime_config(key, value, updated_at) VALUES(?, 'done', ?)`, instantSignupPrepaidMigrationKey, encodeTime(time.Now().UTC())); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
 
 // CreateInstantSignupAccountReserved is the SPEC-006-R031 write. In one BEGIN
 // IMMEDIATE transaction it checks the caps in res (global first, then per-IP,
@@ -107,7 +150,7 @@ func (s *Store) CreateInstantSignupAccountReserved(ctx context.Context, res *sto
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO accounts(account_id, status, quota_class, concurrency_class, privacy_required, created_at)
 		VALUES(?, ?, ?, ?, ?, ?)`,
-		account.AccountID, nonEmpty(account.Status, "active"), nonEmpty(account.QuotaClass, "default"),
+		account.AccountID, nonEmpty(account.Status, "active"), nonEmpty(account.QuotaClass, "prepaid"),
 		nonEmpty(account.ConcurrencyClass, "default"), privacyRequired, encodeTime(now)); err != nil {
 		return err
 	}

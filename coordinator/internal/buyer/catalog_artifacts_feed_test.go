@@ -594,17 +594,23 @@ func TestLoadAutotuneFeedsEnforcesUncensoredWeightSeparation(t *testing.T) {
 		)
 	}
 
+	const ggufAlgo = "macprovider.gguf-file.v1"
 	cases := []struct {
-		name     string
-		modelKey string
-		model    string
-		want     string
+		name       string
+		modelKey   string
+		model      string
+		want       string
+		deniedAlgo string
+		deniedHash string
+		loadErr    string
 	}{
 		{
-			name:     "heretic gguf repo under censored base model rejected",
-			modelKey: "test-model",
-			model:    artifactModelJSON(baseGGUF("gguf-q4", "llmfan46/Test-Model-uncensored-heretic-GGUF", "Test-Model-Q4_K_M.gguf", "")),
-			want:     "uncensored/abliterated/heretic artifact may not be attached to a non-uncensored base model_id",
+			name:       "heretic gguf repo under censored base model denied, base artifact kept",
+			deniedAlgo: ggufAlgo,
+			deniedHash: hash,
+			modelKey:   "test-model",
+			model:      artifactModelJSON(baseGGUF("gguf-q4", "llmfan46/Test-Model-uncensored-heretic-GGUF", "Test-Model-Q4_K_M.gguf", "")),
+			want:       "uncensored/abliterated/heretic artifact may not be attached to a non-uncensored base model_id",
 		},
 		{
 			name:     "abliterated artifact_id under censored base model rejected",
@@ -629,6 +635,24 @@ func TestLoadAutotuneFeedsEnforcesUncensoredWeightSeparation(t *testing.T) {
 			modelKey: "test-model-uncensored",
 			model:    artifactModelJSON(""),
 			want:     "uncensored/abliterated/heretic model_id requires an uncensored/abliterated/heretic artifact",
+			// Its only artifact is the primary, so the breach stays fatal.
+			loadErr: "(primary artifact)",
+		},
+		{
+			name:     "abliterated primary artifact under censored base model stays fatal",
+			modelKey: "test-model",
+			model:    strings.ReplaceAll(artifactModelJSON(""), `"mlx-4bit"`, `"mlx-abliterated-4bit"`),
+			want:     "uncensored/abliterated/heretic artifact may not be attached to a non-uncensored base model_id",
+			// The primary is bound to the candidate row's hash and admitted on
+			// the primary-row path, so a breach there must not load.
+			loadErr: "(primary artifact)",
+		},
+		{
+			name:     "heretic non-primary sharing the primary's hash value stays fatal",
+			modelKey: "test-model",
+			model:    artifactModelJSON(strings.ReplaceAll(baseGGUF("gguf-q4", "llmfan46/Test-Model-uncensored-heretic-GGUF", "Test-Model-Q4_K_M.gguf", ""), hash, strings.Repeat("2", 64))),
+			want:     "uncensored/abliterated/heretic artifact may not be attached to a non-uncensored base model_id",
+			loadErr:  "(shares the primary artifact's hash)",
 		},
 		{
 			name:     "censored artifact with negated uncensored notes accepted",
@@ -653,15 +677,44 @@ func TestLoadAutotuneFeedsEnforcesUncensoredWeightSeparation(t *testing.T) {
 				models := fmt.Sprintf(`%q:%s`, tc.modelKey, tc.model)
 				return catalogArtifactsFeedWithModels("test-release", "2026-07-10T00:00:00Z", "autotune-policy-v1", candidateSHA, models)
 			}, privateKey, "test-key", map[string]ed25519.PublicKey{"test-key": publicKey}, privateKey)
-			_, err := buyer.LoadAutotuneFeeds(fixture.cfg)
-			if tc.want == "" {
-				if err != nil {
-					t.Fatalf("valid separation case rejected: %v", err)
+			// The feed is signed and otherwise valid: it loads either way. A
+			// content-rule breach is denied at admission, never fatal.
+			feeds, err := buyer.LoadAutotuneFeeds(fixture.cfg)
+			if tc.loadErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.loadErr) {
+					t.Fatalf("LoadAutotuneFeeds error=%v, want %q", err, tc.loadErr)
 				}
 				return
 			}
-			if err == nil || !strings.Contains(err.Error(), tc.want) {
-				t.Fatalf("LoadAutotuneFeeds error=%v, want %q", err, tc.want)
+			if err != nil {
+				t.Fatalf("LoadAutotuneFeeds: %v", err)
+			}
+			rejected := buyer.ContentRejectedCatalogArtifacts(feeds)
+			idx, err := buyer.BuildArtifactIdentityIndex(feeds)
+			if err != nil {
+				t.Fatalf("BuildArtifactIdentityIndex: %v", err)
+			}
+			if tc.want == "" {
+				if len(rejected) != 0 {
+					t.Fatalf("valid separation case reported: %v", rejected)
+				}
+				return
+			}
+			if len(rejected) != 1 || !strings.Contains(rejected[0], tc.want) {
+				t.Fatalf("ContentRejectedCatalogArtifacts = %v, want one entry containing %q", rejected, tc.want)
+			}
+			if tc.deniedHash == "" {
+				return
+			}
+			if _, ok := idx.Resolve(tc.deniedAlgo, tc.deniedHash); ok {
+				t.Fatalf("content-rejected artifact resolved as an expected identity")
+			}
+			if !idx.Blocked(tc.deniedAlgo, tc.deniedHash) {
+				t.Fatalf("content-rejected artifact is not on the blocked list")
+			}
+			// The model's base primary artifact stays an expected identity.
+			if _, ok := idx.Resolve("macprovider.snapshot-manifest.v1", strings.Repeat("2", 64)); !ok {
+				t.Fatalf("base primary artifact no longer resolves")
 			}
 		})
 	}

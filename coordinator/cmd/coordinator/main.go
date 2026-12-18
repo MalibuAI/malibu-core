@@ -269,6 +269,12 @@ func runCoordinator() (exitCode int) {
 		fmt.Fprintf(os.Stderr, "artifact identity sets: %v\n", setErrs)
 		os.Exit(1)
 	}
+	// Artifacts that break a per-artifact content rule are denied at
+	// admission instead of failing the start; name them so the catalog gets
+	// corrected. Printed on stderr so --validate-boot shows them too.
+	for _, rejected := range buyer.ContentRejectedCatalogArtifacts(autotuneFeeds) {
+		fmt.Fprintf(os.Stderr, "WARNING: catalog artifact denied at admission: %s\n", rejected)
+	}
 	var bootGatewayPolicy *buyer.GatewayPolicySnapshot
 	if strings.TrimSpace(cfg.GatewayPolicy.Path) != "" {
 		keyring, kerr := cfg.GatewayPolicy.Keyring()
@@ -1315,6 +1321,9 @@ func runCoordinator() (exitCode int) {
 				logger.Warn().Err(previousErr).Str("event", "autotune_feed_sighup_reload").Msg("retained previous release feeds not loaded; its sessions keep the primary-row path only")
 			}
 			sets, errs := buyer.BuildArtifactIdentitySets(feeds, previous)
+			for _, rejected := range buyer.ContentRejectedCatalogArtifacts(feeds) {
+				logger.Warn().Str("event", "autotune_feed_sighup_reload").Str("artifact", rejected).Msg("catalog artifact denied at admission")
+			}
 			for _, err := range errs {
 				logger.Warn().Err(err).Str("event", "autotune_feed_sighup_reload").Msg("retained previous release identity set rejected")
 			}

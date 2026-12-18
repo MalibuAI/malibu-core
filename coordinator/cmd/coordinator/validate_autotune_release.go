@@ -151,6 +151,9 @@ func validateAutotuneRelease(configPath, configOverlay, dir, previousTarget stri
 	if err != nil {
 		fail("retained previous release feeds: %v", err)
 	}
+	if rejected := buyer.ContentRejectedCatalogArtifacts(feeds); len(rejected) > 0 {
+		fail("catalog artifacts break a content rule: %s", strings.Join(rejected, "; "))
+	}
 	if _, errs := buyer.BuildArtifactIdentitySets(feeds, previousFeeds); len(errs) > 0 {
 		for _, err := range errs {
 			fail("artifact identity set: %v", err)

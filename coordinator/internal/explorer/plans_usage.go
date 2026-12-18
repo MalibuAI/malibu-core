@@ -1,0 +1,348 @@
+// Read-only invariant per SPEC-007 section 3.1 (the explorer MUST be read-only); mutating queries MUST NOT be added to this file.
+package explorer
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"sort"
+	"strings"
+	"time"
+)
+
+// Plan usage export for operator reporting: one row per plan purchase and one
+// row per purchase, UTC day, model and plan-coverage flag with token totals.
+//
+// The export carries no buyer identifiers: "sub" is a number assigned per
+// response, never an account or charge id. It is not anonymized against
+// correlation: exact purchase times and per-day usage could be matched to an
+// account by someone who already knows that account's activity. That is
+// accepted because the endpoint is behind the explorer operator bearer, the
+// same audience that /sales already shows account ids to.
+//
+// Each purchase has two windows:
+//   - period_end_utc: the end of the period the price paid for, so a fee can
+//     be spread over it.
+//   - end_utc: when the purchase stopped being the account's plan: its period
+//     end, or the start of the account's next purchase of the same family
+//     (Unlimited, or Starter-Max) if that is earlier. One account's [start_utc,
+//     end_utc) windows of a family never overlap, so no usage row is counted
+//     for two purchases.
+//
+// Purchases:
+//   - Unlimited: each plan_fee_charges row. Revoked charges are left out:
+//     their fee was refunded or converted to PAYG, and they grant no
+//     entitlement. Entitlement goes to the latest-starting charge that covers
+//     the moment, so a charge's window ends at the next charge's start.
+//   - Starter/Builder/Pro/Max: each subscribe, upgrade or renew row in
+//     plan_events. plan_subscriptions keeps only the latest state per
+//     account, so earlier purchases' periods are replayed with SubscribePlan's
+//     rules (30 days; a same-tier renew extends a live expiry by 30 days,
+//     capped at 60 days from the renewal; a test checks the replay against
+//     SubscribePlan), and the latest takes plan_subscriptions.expires_at_utc.
+//     A cancel event only turns off auto-renew and the plan runs to its
+//     expiry, so it does not end a window.
+//
+// Usage is routed_billing_charges within each purchase's [start_utc, end_utc),
+// grouped by UTC day of charged_at, normalized model and unlimited_applied:
+//   - Unlimited counts the account's rows of every funding; consumers keep
+//     only unlimited_applied = 1.
+//   - Credit plans count rows with unlimited_applied = 0 only, so a request an
+//     Unlimited plan covered is never also counted for a credit plan.
+//   - gross_credits sums prepaid-funded rows only (before promo): the daily
+//     allowance is free, so its rows add tokens but no revenue.
+//
+// Only purchases whose window ends inside the last plansUsageWindowDays are
+// exported, at most plansUsageMaxPurchases of them (newest first), and the
+// usage of all of them is read in one query.
+
+const (
+	plansUsageWindowDays   = 120
+	planPeriod             = 30 * 24 * time.Hour
+	planMaxExpiryHorizon   = 60 * 24 * time.Hour
+	plansUsageSecondLayout = "2006-01-02T15:04:05"
+)
+
+// plansUsageSQL reads every window's usage in one query: CROSS JOIN keeps the
+// window list as the outer loop, so each window is one
+// idx_routed_charges_account (account_id, funding, day) range scan.
+const plansUsageSQL = `
+	WITH w AS (
+		SELECT json_extract(value, '$.s') AS sub, json_extract(value, '$.a') AS account_id,
+		       json_extract(value, '$.c') AS credit,
+		       json_extract(value, '$.ld') AS lo_day, json_extract(value, '$.hd') AS hi_day,
+		       json_extract(value, '$.l') AS lo, json_extract(value, '$.h') AS hi
+		FROM json_each(?)
+	)
+	SELECT w.sub AS sub,
+	       substr(c.charged_at, 1, 10) AS day,
+	       COALESCE(NULLIF(c.normalized_model, ''), c.model) AS model,
+	       c.unlimited_applied AS unlimited_applied,
+	       COUNT(*) AS requests,
+	       COALESCE(SUM(c.prompt_tokens), 0) AS prompt_tokens,
+	       COALESCE(SUM(c.cached_prompt_tokens), 0) AS cached_prompt_tokens,
+	       COALESCE(SUM(c.completion_tokens), 0) AS completion_tokens,
+	       COALESCE(SUM(CASE WHEN c.funding = 'prepaid' THEN c.gross_credits ELSE 0 END), 0) AS gross_credits
+	FROM w CROSS JOIN routed_billing_charges c
+	WHERE c.account_id = w.account_id AND c.funding IN ('prepaid', 'allowance')
+	  AND c.day >= w.lo_day AND c.day <= w.hi_day
+	  AND substr(c.charged_at, 1, 19) >= w.lo AND substr(c.charged_at, 1, 19) < w.hi
+	  AND (w.credit = 0 OR c.unlimited_applied = 0)
+	GROUP BY 1, 2, 3, 4 ORDER BY 1, 2, 3, 4`
+
+// plansUsageMaxPurchases is a var so tests can exercise truncation; not
+// configurable at runtime.
+var plansUsageMaxPurchases = 5000
+
+type planPurchase struct {
+	account   string
+	plan      string
+	price     int64
+	start     time.Time
+	end       time.Time // window end (see above)
+	periodEnd time.Time // paid period end
+}
+
+// PlansUsage returns the plan usage export.
+func (Store) PlansUsage(ctx context.Context, q ReadDB, now time.Time) (map[string]any, error) {
+	now = now.UTC()
+	since := now.Add(-plansUsageWindowDays * 24 * time.Hour)
+
+	purchases, err := unlimitedPurchases(ctx, q, since)
+	if err != nil {
+		return nil, err
+	}
+	credit, skippedEvents, err := creditPlanPurchases(ctx, q, since)
+	if err != nil {
+		return nil, err
+	}
+	purchases = append(purchases, credit...)
+	// Newest first for the cap, then oldest first so sub numbers follow start
+	// order and do not depend on row order.
+	sort.SliceStable(purchases, func(i, j int) bool {
+		if !purchases[i].start.Equal(purchases[j].start) {
+			return purchases[i].start.After(purchases[j].start)
+		}
+		return purchases[i].plan < purchases[j].plan
+	})
+	truncated := len(purchases) > plansUsageMaxPurchases
+	if truncated {
+		purchases = purchases[:plansUsageMaxPurchases]
+	}
+	sort.SliceStable(purchases, func(i, j int) bool { return purchases[i].start.Before(purchases[j].start) })
+
+	type window struct {
+		Sub     int    `json:"s"`
+		Account string `json:"a"`
+		Credit  int    `json:"c"`
+		LoDay   string `json:"ld"`
+		HiDay   string `json:"hd"`
+		Lo      string `json:"l"`
+		Hi      string `json:"h"`
+	}
+	subs := make([]map[string]any, 0, len(purchases))
+	windows := make([]window, 0, len(purchases))
+	for i, p := range purchases {
+		sub := i + 1
+		subs = append(subs, map[string]any{
+			"sub":            sub,
+			"plan":           p.plan,
+			"price_credits":  p.price,
+			"start_utc":      p.start.Format(time.RFC3339),
+			"end_utc":        p.end.Format(time.RFC3339),
+			"period_end_utc": p.periodEnd.Format(time.RFC3339),
+		})
+		end := p.end
+		if end.After(now) {
+			end = now
+		}
+		if !end.After(p.start) {
+			continue
+		}
+		credit := 0
+		if p.plan != "unlimited" {
+			credit = 1
+		}
+		// day is the admission day, which can be the day before charged_at,
+		// hence the one-day slack; it only narrows the index range. charged_at
+		// is RFC3339Nano UTC: compared on its first 19 characters, a window
+		// boundary resolves to the second.
+		windows = append(windows, window{
+			Sub: sub, Account: p.account, Credit: credit,
+			LoDay: p.start.Add(-24 * time.Hour).Format("2006-01-02"), HiDay: end.Format("2006-01-02"),
+			Lo: p.start.Format(plansUsageSecondLayout), Hi: end.Format(plansUsageSecondLayout),
+		})
+	}
+
+	usage := []map[string]any{}
+	if len(windows) > 0 {
+		raw, err := json.Marshal(windows)
+		if err != nil {
+			return nil, err
+		}
+		usage, err = queryMaps(ctx, q, plansUsageSQL, string(raw))
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	return map[string]any{
+		"generated_at":   now.Format(time.RFC3339),
+		"window_days":    plansUsageWindowDays,
+		"truncated":      truncated,
+		"skipped_events": skippedEvents,
+		"subscriptions":  subs,
+		"usage":          usage,
+	}, nil
+}
+
+func unlimitedPurchases(ctx context.Context, q ReadDB, since time.Time) ([]planPurchase, error) {
+	// A charge whose period ended before the window cannot end a later
+	// charge's window, so the bound loses nothing.
+	rows, err := q.QueryContext(ctx, `
+		SELECT c.account_id, c.price_credits, c.period_start_ms, c.period_end_ms
+		FROM plan_fee_charges c
+		WHERE c.period_end_ms > ?
+		  AND NOT EXISTS (SELECT 1 FROM plan_fee_revocations r WHERE r.charge_id = c.id)
+		ORDER BY c.account_id, c.period_start_ms, c.id`, since.UnixMilli())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var all []planPurchase
+	for rows.Next() {
+		var p planPurchase
+		var startMs, endMs int64
+		if err := rows.Scan(&p.account, &p.price, &startMs, &endMs); err != nil {
+			return nil, err
+		}
+		p.plan = "unlimited"
+		p.start = time.UnixMilli(startMs).UTC()
+		p.periodEnd = time.UnixMilli(endMs).UTC()
+		p.end = p.periodEnd
+		all = append(all, p)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return cutWindows(all, since), nil
+}
+
+func creditPlanPurchases(ctx context.Context, q ReadDB, since time.Time) ([]planPurchase, int, error) {
+	// Rows stream in (account_id, id) order, the idx_plan_events_account
+	// order, which is each account's purchase order. Only one account's events
+	// are held at a time, so memory follows one account's history and the
+	// output. Only accounts with a purchase since since - planMaxExpiryHorizon
+	// are read: an account whose latest purchase is older has every window
+	// ended before since (no expiry runs more than the horizon past its
+	// purchase). Those accounts are read in full, so each renew chain is
+	// replayed from its start.
+	rows, err := q.QueryContext(ctx, `
+		SELECT e.account_id, e.event_type, e.tier, e.price_credits, e.created_at_utc,
+		       COALESCE(s.expires_at_utc, '')
+		FROM plan_events e
+		LEFT JOIN plan_subscriptions s ON s.account_id = e.account_id
+		WHERE e.event_type IN ('subscribe', 'upgrade', 'renew')
+		  AND e.account_id IN (
+		      SELECT account_id FROM plan_events
+		      WHERE event_type IN ('subscribe', 'upgrade', 'renew') AND created_at_utc >= ?)
+		ORDER BY e.account_id, e.id`, since.Add(-planMaxExpiryHorizon-24*time.Hour).Format(time.RFC3339))
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	var out, group []planPurchase
+	var kinds []string
+	var current, account string
+	broken := false
+	skipped := 0
+	flush := func() {
+		// An account with an unparseable event cannot be replayed reliably,
+		// so none of its purchases are exported; skipped_events counts them.
+		if broken {
+			skipped += len(group)
+		} else if len(group) > 0 {
+			out = append(out, cutWindows(replayCreditExpiry(group, kinds, current), since)...)
+		}
+		group, kinds, current, broken = group[:0], kinds[:0], "", false
+	}
+	for rows.Next() {
+		var p planPurchase
+		var kind, at, expires string
+		if err := rows.Scan(&p.account, &kind, &p.plan, &p.price, &at, &expires); err != nil {
+			return nil, 0, err
+		}
+		if p.account != account {
+			flush()
+			account = p.account
+		}
+		t, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(at))
+		if err != nil {
+			// Billing writes RFC3339Nano UTC; this is not expected.
+			skipped++
+			broken = true
+			continue
+		}
+		p.start = t.UTC()
+		group = append(group, p)
+		kinds = append(kinds, kind)
+		current = expires
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
+	flush()
+	return out, skipped, nil
+}
+
+// replayCreditExpiry sets each purchase's paid period end with SubscribePlan's
+// rules: a renew of a live plan extends its expiry, capped at
+// planMaxExpiryHorizon from the renewal; anything else runs planPeriod. The
+// account's latest purchase takes plan_subscriptions.expires_at_utc, billing's
+// own record of the current period, when it parses.
+func replayCreditExpiry(group []planPurchase, kinds []string, current string) []planPurchase {
+	var expiry time.Time
+	for i := range group {
+		next := group[i].start.Add(planPeriod)
+		if kinds[i] == "renew" && expiry.After(group[i].start) {
+			next = expiry.Add(planPeriod)
+			if limit := group[i].start.Add(planMaxExpiryHorizon); next.After(limit) {
+				next = limit
+			}
+		}
+		expiry = next
+		group[i].periodEnd = expiry
+		group[i].end = expiry
+	}
+	if t, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(current)); err == nil && t.After(group[len(group)-1].start) {
+		last := &group[len(group)-1]
+		last.periodEnd, last.end = t.UTC(), t.UTC()
+	}
+	return group
+}
+
+// cutWindows ends each purchase's window at the next purchase of the same
+// account (purchases must be grouped by account in start order) and drops
+// windows that are empty or end before since.
+func cutWindows(all []planPurchase, since time.Time) []planPurchase {
+	out := make([]planPurchase, 0, len(all))
+	for i, p := range all {
+		if i+1 < len(all) && all[i+1].account == p.account && all[i+1].start.Before(p.end) {
+			p.end = all[i+1].start
+		}
+		if !p.end.After(p.start) || !p.end.After(since) {
+			continue
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
+func (h *Handler) handlePlansUsage(ctx context.Context, w http.ResponseWriter) {
+	body, err := h.store.PlansUsage(ctx, h.db, time.Now())
+	if err != nil {
+		writeExplorerStorageError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, body)
+}

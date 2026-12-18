@@ -557,9 +557,15 @@ func (p *privacyProxy) handleInference(w http.ResponseWriter, r *http.Request, f
 	}
 
 	// Copy verified privacy disclosure headers to caller.
-	w.Header().Set(privacyClassHeader, relayblind.PrivacyClassV1)
-	w.Header().Set(privacyAssuranceHeader, relayblind.PrivacyAssuranceCodeBound)
-	w.Header().Set(privacyResponseEncryptionHeader, relayblind.PrivacyResponseEncryption)
+	// SPEC-006-R038 item 3: the X-Malibu-* mirrors carry the same values.
+	for _, h := range [][3]string{
+		{privacyClassHeader, "X-Malibu-Privacy-Class", relayblind.PrivacyClassV1},
+		{privacyAssuranceHeader, "X-Malibu-Privacy-Assurance", relayblind.PrivacyAssuranceCodeBound},
+		{privacyResponseEncryptionHeader, "X-Malibu-Response-Encryption", relayblind.PrivacyResponseEncryption},
+	} {
+		w.Header().Set(h[0], h[2])
+		w.Header().Set(h[1], h[2])
+	}
 
 	if input.Stream {
 		p.streamDecrypt(w, upResp.Body, respKeys, envDigest, env.KID, env.RequestID, func() {

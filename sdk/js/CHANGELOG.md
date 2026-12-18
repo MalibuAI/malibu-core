@@ -1,0 +1,34 @@
+# Changelog
+
+## 0.3.0
+
+- **App identity pin.** New `MALIBU_TEE_APP_IDENTITY` preset and
+  `expectedAppId` / `expectedKeyProviderId` / `requireAppIdentity` in
+  `AttestationPolicy`. `appIdentityPinned` is true when MRTD, RTMR0-2, the
+  dstack app-id and the KMS key-provider id (read from the replayed RTMR3 event
+  log) all match. Unlike an RTMR3 pin, it stays valid across Malibu releases. It
+  never sets `codeIdentityPinned`. Rule:
+  [`sdk/reference/APP-IDENTITY.md`](https://github.com/MalibuAI/malibu-core/blob/main/sdk/reference/APP-IDENTITY.md).
+- `malibu verify --require-app-identity`; the proof card shows
+  `app ID PINNED`.
+- `malibu sell`: check a provider key locally (`--check-only`) or list offers
+  on Malibu Earn.
+- **Behaviour change:** `verifyEventLog` now fails when any RTMR3 entry does
+  not carry dstack's runtime `event_type` (`0x08000001`) or its digest does
+  not equal SHA-384 of its type, name and payload. Previously only the
+  `compose-hash` event was checked. `appId` is now set only when the replay
+  verifies and exactly one app-id event exists. New fields:
+  `keyProviderId`, `appIdentityEventsVerified`, `appIdentityReasons`.
+- `verifyEventLog`, `EventLogEntry`, `EventLogVerification` and
+  `MAX_EVENT_LOG_ENTRIES` now live in `event-log.ts`. They are still exported
+  from the package and from `proof.js`.
+
+## 0.2.0
+
+- `malibu verify`: terminal cryptographic proof card (Intel TDX DCAP, RTMR0-3
+  event-log replay, EHBP key binding, optional balance and latest request).
+
+## 0.1.0
+
+- First release: drop-in EHBP (RFC 9458) encrypted inference for the OpenAI
+  and Anthropic SDKs, with Intel TDX DCAP attestation.

@@ -11,6 +11,18 @@ var (
 	ErrReservationTerminal = errors.New("quota reservation is terminal")
 	ErrRateLimit           = errors.New("rate limit exceeded")
 	ErrOAuthStateCap       = errors.New("oauth state cap exceeded")
+	// ErrDeviceAuthCapacity: too many live device authorizations
+	// (SPEC-006-R040); the start request is refused, nothing is stored.
+	ErrDeviceAuthCapacity = errors.New("device authorization capacity exceeded")
+	// ErrDeviceAuthSubnetCapacity: the start subnet already holds its share
+	// of live device authorizations.
+	ErrDeviceAuthSubnetCapacity = errors.New("device authorization subnet capacity exceeded")
+	// ErrDeviceUserCodeTaken: the generated user code collides with a live
+	// one; the caller retries with a fresh code.
+	ErrDeviceUserCodeTaken = errors.New("device user code taken")
+	// ErrDeviceKeyLimit: the approving account already holds the most active
+	// API keys a device approval may add to.
+	ErrDeviceKeyLimit = errors.New("device authorization key limit reached")
 	// ErrUsageEventConflict is returned by EnsureUsageEvent when the
 	// request_id PK already has a row whose identity fields
 	// (account_id, demo_identity, token_source, outcome) DISAGREE

@@ -7406,10 +7406,15 @@
       "state": "pending",
       "implementation": [
         "gateway/internal/router/server.go:handleModels",
-        "gateway/internal/router/disclosure.go:makeTier1Disclosure"
+        "gateway/internal/router/disclosure.go:makeTier1Disclosure",
+        "gateway/internal/router/models_serving.go:annotateModelServingPrecision",
+        "gateway/internal/config/serving_precision.go:ServingPrecisionFor"
       ],
       "tests": [
-        "gateway/internal/router/server_test.go:TestModelsResponseIncludesTier1Disclosure"
+        "gateway/internal/router/server_test.go:TestModelsResponseIncludesTier1Disclosure",
+        "gateway/internal/router/models_serving_test.go:TestModelsResponseServingPrecision",
+        "gateway/internal/router/models_serving_test.go:TestAnnotateModelServingPrecision",
+        "gateway/internal/config/serving_precision_test.go:TestServingPrecisionFor"
       ],
       "journeys": [],
       "evidence": [],
@@ -7491,13 +7496,22 @@
       "state": "pending",
       "implementation": [
         "gateway/internal/router/public_feeds.go:handlePublicRateCard",
+        "gateway/internal/router/public_feeds.go:func (s *Server) resolveRateCardBody",
+        "gateway/internal/router/public_feeds.go:func (s *Server) mergedRateCardFlight",
         "gateway/internal/router/public_feeds.go:handlePublicStatsOverview"
       ],
       "tests": [
         "gateway/internal/router/public_feeds_test.go:TestPublicFeedsUnauthenticatedExactBytes",
         "gateway/internal/router/public_feeds_test.go:TestPublicFeedsDoNotExposePartnerStatsRoutes",
         "gateway/internal/router/public_feeds_test.go:TestPublicFeedsRateCardAndSigCacheTogether",
-        "gateway/internal/router/public_feeds_test.go:TestPublicRateCardCacheBoundIsFiveMinutes"
+        "gateway/internal/router/public_feeds_test.go:TestPublicRateCardCacheBoundIsFiveMinutes",
+        "gateway/internal/router/public_feeds_test.go:TestPublicRateCardServesRoutedRowsFromMergedView",
+        "gateway/internal/router/public_feeds_test.go:TestPublicRateCardModelViewKeepsSignedVersionAndMarksRoutedRows",
+        "gateway/internal/router/public_feeds_test.go:TestPublicRateCardMergedViewExpiresAt60sAndFallsBackToFreshSignedPair",
+        "gateway/internal/router/public_feeds_test.go:TestPublicRateCardMergedFetchIsSharedAcrossWaiters",
+        "gateway/internal/router/public_feeds_test.go:TestPublicRateCardMergedColdCacheFallsBackToOneSignedFetch",
+        "gateway/internal/router/public_feeds_test.go:TestDiscoveryRateCardColdCachePricesRoutedRowsAndCachesMergedView",
+        "gateway/internal/router/public_feeds_test.go:TestPublicRateCardOlderCoordinatorIgnoringIncludeRouted"
       ],
       "journeys": [],
       "evidence": [],
@@ -15580,6 +15594,7 @@
         "gateway/internal/router/swarm_cost_test.go:func TestSwarmSeatPriceRoundsUpAndSaturates",
         "gateway/internal/router/swarm_cost_test.go:func TestSwarmUsageReportsSeatLatencyPerAccount",
         "gateway/internal/router/swarm_cost_test.go:func TestSwarmDollarCapRefusalsShareOneRateCardRead",
+        "gateway/internal/router/swarm_cost_test.go:func TestSwarmDollarCapConcurrentRequestsShareOneRateCardRead",
         "gateway/internal/router/swarm_cost_test.go:func TestSwarmCouncilFailsWhenACapSkipsJudges",
         "gateway/internal/router/swarm_cost_test.go:func TestSwarmDollarCapDefaultSeatOutputLimit",
         "gateway/internal/router/swarm_cost_test.go:func TestSwarmPanickingSeatStopsTheCap",

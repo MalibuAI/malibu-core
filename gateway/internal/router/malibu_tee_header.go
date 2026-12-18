@@ -2,8 +2,6 @@ package router
 
 import (
 	"net/http"
-	"net/url"
-	"strings"
 
 	"github.com/augstar/macprovider-gateway/internal/config"
 )
@@ -49,24 +47,6 @@ func malibuTEEHeaderValue(sealed bool) string {
 		return malibuTEESealed
 	}
 	return malibuTEEUnsealed
-}
-
-// isTEERouteLeg reports whether baseURL is a leg of modelCfg's TEE route: the
-// model is TEE-routed and the leg has the scheme and host of its EHBP
-// upstream (the same test privacyTargets applies).
-func isTEERouteLeg(modelCfg config.RouterBackendModelConfig, baseURL string) bool {
-	if !isTEERoutedModel(modelCfg) {
-		return false
-	}
-	teeURL, err := url.Parse(strings.TrimSpace(modelCfg.EHBPUpstreamURL))
-	if err != nil || teeURL.Host == "" {
-		return false
-	}
-	u, err := url.Parse(strings.TrimSpace(baseURL))
-	if err != nil || u.Host == "" {
-		return false
-	}
-	return strings.EqualFold(u.Scheme, teeURL.Scheme) && strings.EqualFold(u.Host, teeURL.Host)
 }
 
 // stampRoutedMalibuTEEHeader sets X-Malibu-TEE: ehbp=none on a plaintext

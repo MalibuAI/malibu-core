@@ -145,9 +145,7 @@ func convertDiscoveredModelWithPresence(raw upstreamDiscoveredModel, src config.
 	if ownedBy == "" {
 		ownedBy = strings.TrimSpace(src.OwnedBy)
 	}
-	if strings.EqualFold(ownedBy, "macprovider") {
-		ownedBy = "malibu" // SPEC-006-R038 item 6
-	}
+	ownedBy = normalizeLegacyOwnedBy(ownedBy)
 	if ownedBy == "" {
 		if slash := strings.IndexByte(id, '/'); slash > 0 {
 			ownedBy = id[:slash]
@@ -349,7 +347,7 @@ func (s *Server) fetchDiscoveredModelsFromSource(ctx context.Context, client *ht
 }
 
 func (s *Server) loadPublicRateCardCacheForDiscovery(ctx context.Context) (*publicRateCardDerivedCache, bool) {
-	if cached, ok := s.lookupPublicFeed(publicRateCardPath); ok {
+	if cached, ok := s.lookupPublicFeed(publicRateCardMergedKey); ok {
 		return s.derivedRateCardCache(cached.body)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, publicRateCardPath, nil)
@@ -485,13 +483,13 @@ func (s *Server) RefreshRouterBackendDiscovery(ctx context.Context) (int, error)
 	mgr.discoveredModels = discovered
 	mgr.discoveredPresence = mergedPresence
 	cur := mgr.state.Load()
-	var prevSem map[string]chan struct{}
+	var prevSlots map[string]*routedModelSlots
 	var snapVer int64
 	var snapSHA string
 	thresh := max(mgr.cfg.BreakerFailureThreshold, 1)
 	cooldown := time.Duration(max(mgr.cfg.BreakerCooldownSeconds, 1)) * time.Second
 	if cur != nil {
-		prevSem = cur.modelSem
+		prevSlots = cur.modelSlots
 		snapVer = cur.snapshotVersion
 		snapSHA = cur.snapshotSHA256
 		if cur.breakerThresh > 0 {
@@ -505,7 +503,7 @@ func (s *Server) RefreshRouterBackendDiscovery(ctx context.Context) (int, error)
 	next := buildRouterBackendState(
 		merged,
 		max(mgr.cfg.PerModelConcurrency, 1),
-		prevSem,
+		prevSlots,
 		thresh,
 		cooldown,
 		snapVer,

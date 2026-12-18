@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"math"
 	"math/big"
 	"net/http"
@@ -47,7 +46,8 @@ type swarmUSDBudget struct {
 }
 
 // swarmSeatPrice prices the model from the call's rate card, reading it first
-// when a seat was dispatched since the last read. An error carries the HTTP
+// (from the gateway's shared merged view) when a seat was dispatched since the
+// last read. An error carries the HTTP
 // status the seat reports.
 func (s *Server) swarmSeatPrice(ctx context.Context, parentReq *http.Request, usd *swarmUSDBudget, model string) (swarmSeatPrice, int, error) {
 	if usd.card == nil {
@@ -87,32 +87,17 @@ func (s *Server) swarmSeatPrice(ctx context.Context, parentReq *http.Request, us
 	}, http.StatusOK, nil
 }
 
-// fetchSwarmRateCard reads the coordinator's live rate card, never the
-// gateway's public-feed cache.
+// fetchSwarmRateCard reads the merged rate card (signed rows plus
+// billing.routed_rate_card rows) through the gateway's shared merged view:
+// at most 60 s old, one upstream fetch shared by all concurrent callers, and
+// a failed fetch remembered for 5 s, so buyer traffic cannot multiply
+// coordinator reads.
 func (s *Server) fetchSwarmRateCard(ctx context.Context, parentReq *http.Request) (*swarmRateCard, error) {
 	ctx, cancel := context.WithTimeout(ctx, swarmRateCardTimeout)
 	defer cancel()
-	upReq, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(s.coordinatorBuyerURL(), "/")+publicRateCardPath, nil)
-	if err != nil {
-		return nil, err
-	}
-	upReq.Header.Set("X-Request-ID", requestID(parentReq))
-	if ip := s.clientIP(parentReq); ip != "" {
-		// The coordinator rate-limits this read per client.
-		upReq.Header.Set("X-Real-IP", ip)
-		upReq.Header.Set("X-Forwarded-For", ip)
-	}
-	resp, err := s.doPublicUpstream(upReq)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("rate-card status %d", resp.StatusCode)
-	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, openRouterRateCardMaxBytes+1))
-	if err != nil {
-		return nil, err
+	_, body, ok, fetch := s.resolveRateCardBody(parentReq.WithContext(ctx))
+	if !ok {
+		return nil, fmt.Errorf("rate-card unavailable (status %d)", fetch.status)
 	}
 	if int64(len(body)) > openRouterRateCardMaxBytes {
 		return nil, errors.New("rate-card too large")

@@ -286,11 +286,19 @@ func artifactHasUncensoredWeightMarker(artifactID string, entry catalogArtifactE
 	return false
 }
 
-// validateUncensoredWeightSeparation enforces fail-closed separation between
+// validateUncensoredWeightSeparation reports a breach of the separation between
 // censored base model IDs and uncensored/abliterated/heretic weight artifacts:
 // an uncensored/abliterated/heretic artifact may never be attached to a
 // non-uncensored base model_id, and an uncensored/abliterated/heretic model_id
 // may never attach a non-uncensored base artifact.
+//
+// For a non-primary artifact it is a per-artifact content rule: a signed feed
+// with such an entry still loads, and the entry is denied at admission
+// (BuildArtifactIdentityIndex keeps it out of the expected identities and puts
+// its pair on the blocked list), so one mislabelled extra artifact cannot keep
+// the coordinator from starting. A breach on a model's primary artifact stays
+// fatal at feed load (the primary is bound to the candidate row's hash). The
+// publisher and the pre-activation release check refuse any breach.
 func validateUncensoredWeightSeparation(modelKey, artifactID string, entry catalogArtifactEntry) error {
 	modelUncensored := hasUncensoredWeightMarker(modelKey)
 	artifactUncensored := artifactHasUncensoredWeightMarker(artifactID, entry)
@@ -368,8 +376,21 @@ func validateCatalogArtifactModels(models map[string]catalogArtifactModel) error
 			if err := validateCatalogArtifactEntry(label, entry); err != nil {
 				return err
 			}
-			if err := validateUncensoredWeightSeparation(key, artifactID, entry); err != nil {
-				return err
+			// A breaching primary stays fatal: the primary is bound to the
+			// candidate row's model_sha256, and the primary-row admission
+			// path matches on that hash without consulting the deny list.
+			// A breaching non-primary artifact is denied per artifact.
+			if artifactID == model.PrimaryArtifactID {
+				if err := validateUncensoredWeightSeparation(key, artifactID, entry); err != nil {
+					return fmt.Errorf("%w (primary artifact)", err)
+				}
+			} else if primary, ok := model.Artifacts[model.PrimaryArtifactID]; ok && entry.Hash == primary.Hash {
+				// The primary-row path matches an offer on the primary's hash
+				// value under any snapshot algorithm, without the deny list; a
+				// breaching non-primary sharing that value must not load.
+				if err := validateUncensoredWeightSeparation(key, artifactID, entry); err != nil {
+					return fmt.Errorf("%w (shares the primary artifact's hash)", err)
+				}
 			}
 			id := identity{entry.HashAlgorithm, entry.Hash}
 			if prior, dup := seen[id]; dup {
@@ -382,6 +403,32 @@ func validateCatalogArtifactModels(models map[string]catalogArtifactModel) error
 		}
 	}
 	return validateMLXPrecisionFloors(models)
+}
+
+// ContentRejectedCatalogArtifacts lists the artifacts of the current catalog
+// artifacts feed that break a per-artifact content rule (see
+// validateUncensoredWeightSeparation). They are denied at admission; callers
+// log them so an operator can publish a corrected catalog.
+func ContentRejectedCatalogArtifacts(feeds AutotuneFeeds) []string {
+	if !feeds.catalogArtifactsEnabled() {
+		return nil
+	}
+	var feed catalogArtifactsFeed
+	if err := decodeStrictJSON(feeds.CatalogArtifactsJSON, &feed); err != nil {
+		// Fail closed: a feed that cannot be checked is reported, never
+		// treated as having no breaches.
+		return []string{fmt.Sprintf("catalog artifacts feed could not be checked: %v", err)}
+	}
+	var out []string
+	for _, key := range sortedKeys(feed.Models) {
+		model := feed.Models[key]
+		for _, artifactID := range sortedKeys(model.Artifacts) {
+			if err := validateUncensoredWeightSeparation(key, artifactID, model.Artifacts[artifactID]); err != nil {
+				out = append(out, err.Error())
+			}
+		}
+	}
+	return out
 }
 
 func validateCatalogArtifactEntry(label string, entry catalogArtifactEntry) error {

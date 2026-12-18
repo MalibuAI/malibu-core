@@ -332,6 +332,7 @@ func main() {
 	// Image jobs run detached from their connections; end them inside the
 	// drain so no hold is left open by the restart (SPEC-006-R032 item 5).
 	gatewayRouter.BeginImageDrain(opts.ShutdownDrain)
+	gatewayRouter.BeginRoutedSlotDrain()
 	// Background loops have already stopped (they all watch ctx); only the
 	// HTTP drain remains, so live streams finish and settle.
 	drainHTTPServer(httpServer, opts.ShutdownDrain)
@@ -762,6 +763,15 @@ func runOAuthStatePruner(ctx context.Context, store oauthStatePruner, interval t
 			slog.Warn("oauth handoff prune failed", "error", err)
 		} else if deleted > 0 {
 			slog.Info("expired oauth handoffs pruned", "count", deleted)
+		}
+		if devicePruner, ok := store.(interface {
+			PruneExpiredDeviceAuthorizations(context.Context, time.Time) (int64, error)
+		}); ok {
+			if deleted, err := devicePruner.PruneExpiredDeviceAuthorizations(ctx, now); err != nil {
+				slog.Warn("device authorization prune failed", "error", err)
+			} else if deleted > 0 {
+				slog.Info("expired device authorizations pruned", "count", deleted)
+			}
 		}
 		if walletPruner, ok := store.(interface {
 			PruneExpiredWalletAuthChallenges(context.Context, time.Time) (int64, error)

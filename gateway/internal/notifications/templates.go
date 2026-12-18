@@ -77,7 +77,7 @@ const quotaRefillHTML = `<!doctype html>
               <!-- Compact models line -->
               <p style="margin:0;font-size:12px;line-height:1.6;color:#8FB3BE;">
                 <strong style="color:#FAFBFF;font-weight:600;">Models on your key:</strong>
-                GLM 5.3 Flash Uncensored (1M/day free) &middot; DeepSeek V4.1 Flash Uncensored &middot; GLM 5.3 Uncensored &middot; Claude Opus 5.5 &middot; GPT-6.2 Astra &middot; Gemini 4 Neon
+                GLM 5.3 Flash Uncensored (1M/day free) &middot; DeepSeek V4.1 Flash 1214 Uncensored (Fast) &middot; GLM 5.3 Uncensored &middot; Claude Opus 5.5 &middot; GPT-6.2 Astra &middot; Gemini 4 Neon
               </p>
             </td>
           </tr>
@@ -120,7 +120,7 @@ Base URL: https://api.malibu.tech/v1
 Model: glm-5.3-flash-uncensored
 
 Models on your key:
-GLM 5.3 Flash Uncensored (1M/day free), DeepSeek V4.1 Flash Uncensored, GLM 5.3 Uncensored, Claude Opus 5.5, GPT-6.2 Astra, Gemini 4 Neon
+GLM 5.3 Flash Uncensored (1M/day free), DeepSeek V4.1 Flash 1214 Uncensored (Fast), GLM 5.3 Uncensored, Claude Opus 5.5, GPT-6.2 Astra, Gemini 4 Neon
 
 Hit the 1M cap yesterday? Add $9 for a Starter Plan and remove daily limits. 100% of your deposit stays as non-expiring credits across all Malibu models: https://malibu.tech/plans
 

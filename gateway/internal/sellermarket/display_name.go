@@ -27,6 +27,8 @@ var displayNameWords = map[string]string{
 var catalogDisplayNameOverrides = map[string]string{
 	"openai/gpt-oss-120b": "gpt-oss-120b",
 	"openai/gpt-oss-20b":  "gpt-oss-20b",
+	// Serves the 1214 abliterated fast build; the id predates the version tag.
+	"deepseek/deepseek-v4.1-flash-uncensored": "DeepSeek V4.1 Flash 1214 Uncensored (Fast)",
 }
 
 // CatalogDisplayName is the seller-facing name of a catalog model: its

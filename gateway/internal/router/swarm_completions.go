@@ -551,7 +551,7 @@ func (s *Server) executeSwarmSeat(
 		if price.upperBoundUSDMicro(promptCapTokens(rawBody), maxOutput) > usd.max-usd.consumed.Load() {
 			return res, true
 		}
-		usd.card = nil // The next seat reads current prices.
+		usd.card = nil // The next seat re-reads prices from the gateway's shared merged view (at most 60 s old).
 	}
 
 	var (

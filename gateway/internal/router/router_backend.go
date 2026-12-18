@@ -85,7 +85,7 @@ type routedClientCacheKey struct {
 type routerBackendState struct {
 	ordered         []config.RouterBackendModelConfig
 	byKey           map[string]config.RouterBackendModelConfig
-	modelSem        map[string]chan struct{}
+	modelSlots      map[string]*routedModelSlots
 	breakerThresh   int
 	breakerCooldown time.Duration
 	snapshotVersion int64
@@ -111,7 +111,7 @@ type routerBackendManager struct {
 	dynamicNonStreamClient *http.Client
 	billingClient          *http.Client
 	policyFn               func() *RuntimePolicy
-	globalSem              chan struct{}
+	slots                  *routedSlotPool
 	acctMu                 sync.Mutex
 	acctInFlight           map[string]int
 	cacheSecret            []byte
@@ -224,7 +224,7 @@ func cloneTransportWithConnectAndHeaderTimeout(connectTimeout, headerTimeout tim
 func buildRouterBackendState(
 	models []config.RouterBackendModelConfig,
 	perModelCap int,
-	prevSem map[string]chan struct{},
+	prevSlots map[string]*routedModelSlots,
 	breakerThresh int,
 	breakerCooldown time.Duration,
 	snapshotVersion int64,
@@ -234,20 +234,20 @@ func buildRouterBackendState(
 ) *routerBackendState {
 	ordered := append([]config.RouterBackendModelConfig(nil), models...)
 	byKey := make(map[string]config.RouterBackendModelConfig, len(ordered)*2)
-	modelSem := make(map[string]chan struct{}, len(ordered))
+	modelSlots := make(map[string]*routedModelSlots, len(ordered))
 	if perModelCap < 1 {
 		perModelCap = 1
 	}
 	for _, m := range ordered {
 		byKey[strings.ToLower(strings.TrimSpace(m.ID))] = m
 		byKey[config.NormalizeModelKey(m.ID)] = m
-		if prevSem != nil {
-			if existing, ok := prevSem[m.ID]; ok && existing != nil {
-				modelSem[m.ID] = existing
+		if prevSlots != nil {
+			if existing, ok := prevSlots[m.ID]; ok && existing != nil {
+				modelSlots[m.ID] = existing
 				continue
 			}
 		}
-		modelSem[m.ID] = make(chan struct{}, perModelCap)
+		modelSlots[m.ID] = newRoutedModelSlots(perModelCap)
 	}
 	// Index operator-configured aliases second so primary model IDs always win.
 	for _, m := range ordered {
@@ -270,7 +270,7 @@ func buildRouterBackendState(
 	return &routerBackendState{
 		ordered:         ordered,
 		byKey:           byKey,
-		modelSem:        modelSem,
+		modelSlots:      modelSlots,
 		breakerThresh:   max(breakerThresh, 1),
 		breakerCooldown: max(breakerCooldown, time.Second),
 		snapshotVersion: snapshotVersion,
@@ -311,7 +311,7 @@ func newRouterBackendManager(cfg config.RouterBackendConfig, keyHashSecret strin
 		nonStreamClient:        &http.Client{Transport: cloneTransportWithHeaderTimeout(nonStreamHeaderTimeout), CheckRedirect: noRedirect},
 		nonStreamHeaderTimeout: nonStreamHeaderTimeout,
 		billingClient:          &http.Client{Timeout: routedBillingTimeout, CheckRedirect: noRedirect},
-		globalSem:              make(chan struct{}, globalCap),
+		slots:                  newRoutedSlotPool(globalCap, time.Duration(cfg.SlotQueueMaxWaitMs)*time.Millisecond, cfg.SlotQueueMaxDepth),
 		acctInFlight:           make(map[string]int),
 		cacheSecret:            []byte(secret),
 		headerClients:          make(map[routedClientCacheKey]*http.Client),
@@ -605,12 +605,18 @@ func (m *routerBackendManager) recordFailure(endpoint string, now time.Time) {
 	m.breakerMu.Unlock()
 }
 
-func (m *routerBackendManager) acquireSlots(modelID, accountID string, accountLimit int) (func(), string, bool) {
+// acquireSlots takes the account's routed concurrency slot (never waits),
+// then one global and one per-model routed slot. With wait.allow and the slot
+// queue enabled it waits FIFO for the global/model slots for up to
+// router_backend.slot_queue_max_wait_ms, holding the account slot meanwhile;
+// ctx ending gives up the place. Refusals hold nothing. The returned release
+// is idempotent; waited reports whether the request queued.
+func (m *routerBackendManager) acquireSlots(ctx context.Context, modelID, accountID string, accountLimit int, wait routedSlotWait) (release func(), code string, ok, waited bool) {
 	if accountID != "" && accountLimit > 0 {
 		m.acctMu.Lock()
 		if m.acctInFlight[accountID] >= accountLimit {
 			m.acctMu.Unlock()
-			return nil, "account_concurrency_exceeded", false
+			return nil, "account_concurrency_exceeded", false, false
 		}
 		m.acctInFlight[accountID]++
 		m.acctMu.Unlock()
@@ -631,47 +637,46 @@ func (m *routerBackendManager) acquireSlots(modelID, accountID string, accountLi
 		})
 	}
 
-	select {
-	case m.globalSem <- struct{}{}:
-	default:
-		releaseAcct()
-		return nil, "routed_backend_busy", false
-	}
-	var sem chan struct{}
+	var ms *routedModelSlots
 	if st := m.currentState(); st != nil {
-		sem = st.modelSem[modelID]
+		ms = st.modelSlots[modelID]
 	}
-	if sem == nil {
-		var once sync.Once
-		return func() {
-			once.Do(func() {
-				<-m.globalSem
-				releaseAcct()
-			})
-		}, "", true
-	}
-	select {
-	case sem <- struct{}{}:
-		var once sync.Once
-		return func() {
-			once.Do(func() {
-				<-sem
-				<-m.globalSem
-				releaseAcct()
-			})
-		}, "", true
-	default:
-		<-m.globalSem
+	releaseSlots, ok, waited := m.slots.acquire(ctx, ms, wait)
+	if !ok {
 		releaseAcct()
-		return nil, "routed_backend_busy", false
+		return nil, "routed_backend_busy", false, waited
 	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			releaseSlots()
+			releaseAcct()
+		})
+	}, "", true, waited
 }
 
 // acquireGlobalAndModelSlots acquires global and per-model routed slots without
 // claiming a per-account general routed concurrency slot (used after an
 // Unlimited Plan request releases its general lease and wins an Unlimited slot).
-func (m *routerBackendManager) acquireGlobalAndModelSlots(modelID string) (func(), string, bool) {
-	return m.acquireSlots(modelID, "", 0)
+func (m *routerBackendManager) acquireGlobalAndModelSlots(ctx context.Context, modelID string, wait routedSlotWait) (func(), string, bool) {
+	release, code, ok, _ := m.acquireSlots(ctx, modelID, "", 0, wait)
+	return release, code, ok
+}
+
+// routedSlotWaitFor decides whether a routed request may wait for a slot.
+// Spillover attempts and non-final models[] fallback candidates never wait
+// (they have somewhere else to go while the request deadline is fresh);
+// demo subjects and instant-signup-bounded accounts never wait, so cheap
+// identities cannot hold queue places. The account ID bounds one account's
+// waiters; bodyBytes counts against the queued-bytes bound.
+func (s *Server) routedSlotWaitFor(r *http.Request, accountID string, spillover bool, bodyBytes int) routedSlotWait {
+	if s.routerBackend == nil || !s.routerBackend.slots.queueEnabled() {
+		return routedSlotWait{} // queue off: no extra lookups on the hot path
+	}
+	if spillover || fallbackAttemptLedgerFrom(r) != nil || accountID == "" || strings.HasPrefix(accountID, "demo:") || s.isInstantSignupBounded(accountID) {
+		return routedSlotWait{}
+	}
+	return routedSlotWait{allow: true, key: accountID, bytes: int64(bodyBytes)}
 }
 
 func (m *routerBackendManager) cacheKeyFor(cacheScope, upstreamModel string, now time.Time) string {
@@ -867,10 +872,7 @@ func jsonNumberAsInt64(v any) int64 {
 }
 
 func (s *Server) buildRoutedModelEntry(m config.RouterBackendModelConfig, created int64, isDemo bool, seenExactLower map[string]bool) map[string]any {
-	ownedBy := strings.TrimSpace(m.OwnedBy)
-	if ownedBy == "" {
-		ownedBy = "malibu"
-	}
+	ownedBy := publicOwnedBy(m.OwnedBy)
 	maxOut := s.effectiveRouterMaxOutputTokens(m, isDemo)
 	toolChoice := []string{}
 	if m.Tools {
@@ -3117,12 +3119,15 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		accountConc = p.Quotas.DemoConcurrency
 	}
 	var probedPastAcctCap bool
-	releaseSlot, slotCode, acquired := s.routerBackend.acquireSlots(modelCfg.ID, subject.AccountID, accountConc)
+	slotWait := s.routedSlotWaitFor(r, subject.AccountID, spillover, len(rawBody))
+	releaseSlot, slotCode, acquired, slotWaited := s.routerBackend.acquireSlots(r.Context(), modelCfg.ID, subject.AccountID, accountConc, slotWait)
 	if !acquired && !spillover && slotCode == "account_concurrency_exceeded" &&
 		subject.AccountID != "" && !strings.HasPrefix(subject.AccountID, "demo:") &&
 		!s.unlimitedNegativeCached(subject.AccountID, modelCfg.ID) {
 		if releaseProbe, probeOK := s.unlimitedSlots.tryAcquirePreAdmitProbe(subject.AccountID); probeOK {
-			if releaseGlobal, gmCode, gmOK := s.routerBackend.acquireGlobalAndModelSlots(modelCfg.ID); gmOK {
+			// The probe path never waits: it would hold the account's probe
+			// for the whole wait.
+			if releaseGlobal, gmCode, gmOK := s.routerBackend.acquireGlobalAndModelSlots(r.Context(), modelCfg.ID, routedSlotWait{}); gmOK {
 				probedPastAcctCap = true
 				acquired = true
 				var wrapOnce sync.Once
@@ -3142,15 +3147,49 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		if spillover {
 			return false
 		}
+		if r.Context().Err() != nil && s.routerBackend.slots.queueEnabled() {
+			demand.markTerminalOutcome(0, 0, "client_disconnect", true)
+			return true
+		}
 		msg := "Routed backend concurrency limit reached"
 		if slotCode == "account_concurrency_exceeded" {
 			msg = "Account concurrency limit exceeded"
 		}
+		s.routerBackend.setRoutedSlotRetryAfter(w, slotCode)
 		demand.markGatewayFailure(http.StatusTooManyRequests, slotCode)
 		writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", slotCode, msg)
 		return true
 	}
 	defer releaseSlot()
+	if slotWaited {
+		// Up to slot_queue_max_wait_ms passed: re-check the client and
+		// re-read the clock (admit day, journal time) and breaker state.
+		if r.Context().Err() != nil {
+			demand.markTerminalOutcome(0, 0, "client_disconnect", true)
+			return true
+		}
+		now = s.now().UTC()
+		targets, allBroken, allCooled = s.routerBackend.selectTargetsForAttemptWithOptions(modelCfg, rawTargets, now, sortMode, prefixKey)
+		if allCooled {
+			if allowWSFailover {
+				return false
+			}
+			if retryAfterSec := s.routerBackend.earliestRateLimitRetryAfterSeconds(modelCfg, now); retryAfterSec > 0 {
+				w.Header().Set("Retry-After", strconv.Itoa(retryAfterSec))
+			}
+			demand.markGatewayFailure(http.StatusTooManyRequests, "routed_backend_busy")
+			writeError(w, http.StatusTooManyRequests, "rate_limit_error", "routed_backend_busy", "Routed backend capacity temporarily saturated")
+			return true
+		}
+		if allBroken || len(targets) == 0 {
+			if allowWSFailover {
+				return false
+			}
+			demand.markGatewayFailure(http.StatusServiceUnavailable, "routed_backend_unavailable")
+			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "routed_backend_unavailable", "Routed backend temporarily unavailable")
+			return true
+		}
+	}
 
 	hasVideoParts, videoCheckErr := requestHasVideoInputParts(rawBody)
 	if videoCheckErr != nil {
@@ -3542,13 +3581,16 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		}
 		defer releaseUnlimited()
 		s.noteUnlimitedAdmit(subject.AccountID, modelCfg.ID, true)
-		releaseGlobalModel, gmCode, gmOK := s.routerBackend.acquireGlobalAndModelSlots(modelCfg.ID)
+		resumeWait := slotWait
+		resumeWait.resume = true
+		releaseGlobalModel, gmCode, gmOK := s.routerBackend.acquireGlobalAndModelSlots(r.Context(), modelCfg.ID, resumeWait)
 		if !gmOK {
 			closeHold(0, 0, 0, false, gmCode)
 			if r.Context().Err() != nil {
 				demand.markTerminalOutcome(0, 0, "client_disconnect", true)
 				return true
 			}
+			s.routerBackend.setRoutedSlotRetryAfter(w, gmCode)
 			demand.markGatewayFailure(http.StatusTooManyRequests, gmCode)
 			writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", gmCode, "Routed backend capacity temporarily busy")
 			return true
@@ -3573,7 +3615,9 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			// Rare: the plan ended during a slow-lane wait, so this is now
 			// a normal billed request whose lease was given back. Win it
 			// again or refuse; never dispatch a billed request without one.
-			rel, code, ok := s.routerBackend.acquireSlots(modelCfg.ID, subject.AccountID, accountConc)
+			paceWait := slotWait
+			paceWait.resume = true
+			rel, code, ok, _ := s.routerBackend.acquireSlots(r.Context(), modelCfg.ID, subject.AccountID, accountConc, paceWait)
 			if !ok {
 				closeHold(0, 0, 0, false, code)
 				if r.Context().Err() != nil {
@@ -3585,6 +3629,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 					setConcurrencyRateLimitHeaders(w, accountConc, 0, concurrencyRetryAfterSeconds, s.now())
 					msg = "Account concurrency limit exceeded"
 				}
+				s.routerBackend.setRoutedSlotRetryAfter(w, code)
 				demand.markGatewayFailure(http.StatusTooManyRequests, code)
 				writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", code, msg)
 				return true
@@ -3605,7 +3650,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		AccountID:          subject.AccountID,
 		RequestID:          reqID,
 		Effect:             journal.EffectRoutedDispatch,
-		WrittenAtUnixMS:    now.UnixMilli(),
+		WrittenAtUnixMS:    s.now().UTC().UnixMilli(), // after any Unlimited or queue wait; cache keys keep the earlier now
 		RoutedHoldID:       admitResp.HoldID,
 		RoutedBoundCredits: admitResp.BoundCredits,
 		RoutedModel:        modelCfg.ID,

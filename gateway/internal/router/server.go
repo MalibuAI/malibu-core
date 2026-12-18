@@ -84,6 +84,14 @@ type Server struct {
 	version          string
 	mu               sync.RWMutex
 	poolz            statusCache
+	// poolzFlight is the /poolz fetch in progress (guarded by mu).
+	poolzFlight *poolzFlight
+	// poolzFetchTimeout overrides the shared fetch bound (tests only).
+	poolzFetchTimeout time.Duration
+	poolzFetchErrors  atomic.Int64
+	poolzStaleServed  atomic.Int64
+	// inflight counts running handlers per route class (saturation gauge).
+	inflight inflightGauges
 	// routingMeta is a small TTL cache for /internal/routing probes. Without
 	// it, every sticky-eligible chat-completion AND every /v1/models request
 	// fires a coordinator roundtrip (the SPEC-004 audit's HIGH perf finding).
@@ -98,6 +106,9 @@ type Server struct {
 	relayBlindMetadataLimits *requestRateLimiter
 	usageReadLimits          *requestRateLimiter
 	plansLimits              *requestRateLimiter
+	deviceAuthLimits         *requestRateLimiter
+	devicePollCodeLimits     *requestRateLimiter
+	deviceAuthFailures       *deviceFailureLimiter
 	publicStatsLimits        *publicStatsRateLimiter
 	modelStats               *modelStatsAggregator
 	plansCatalogMu           sync.RWMutex
@@ -191,7 +202,13 @@ type Server struct {
 	prepaidObs             map[string]*prepaidObservation
 	syncProbeFlights       map[string]*syncProbeFlight
 	rateCardDerivedMu      sync.Mutex
-	rateCardDerived        *publicRateCardDerivedCache
+	// rateCardMergedFetchMu coalesces merged rate-card fetches: one
+	// upstream fetch per cache miss, later callers reuse its result.
+	rateCardMergedFetchMu sync.Mutex
+	rateCardMergedFetch   *mergedRateCardFetch
+	rateCardSignedIndexMu sync.Mutex
+	rateCardSignedIndex   *signedRateCardIndex
+	rateCardDerived       *publicRateCardDerivedCache
 
 	publicModelsMu           sync.Mutex
 	publicModelsPayload      []byte
@@ -261,6 +278,7 @@ type Store interface {
 	storage.SwarmUsageStore
 	storage.WalletSessionStore
 	storage.WalletAuthStore
+	storage.DeviceAuthStore
 	storage.RelayBlindStore
 	storage.AuditStore
 	storage.FeedbackStore
@@ -299,9 +317,28 @@ type ReadStore interface {
 type Option func(*Server)
 
 type statusCache struct {
+	// checkedAt/body are the last good /poolz answer (zero when none).
 	checkedAt time.Time
 	body      statusResponse
+	// failedAt/failErr record the last failed fetch, for the retry backoff.
+	failedAt time.Time
+	failErr  error
 }
+
+const (
+	// poolzFreshTTL is how long a /poolz answer is used without refetching.
+	poolzFreshTTL = 10 * time.Second
+	// poolzStaleServeWindow bounds how old a last good answer may be and
+	// still stand in for a failed fetch. Past it, callers get the error.
+	poolzStaleServeWindow = 60 * time.Second
+	// poolzFailureBackoff spaces refetches after a failure, so a coordinator
+	// outage does not turn every buyer request into another /poolz call.
+	poolzFailureBackoff = 2 * time.Second
+)
+
+// poolzFetchTimeout bounds one shared fetch, body included (the coordinator
+// client bounds only the wait for response headers).
+const poolzFetchTimeout = 10 * time.Second
 
 func WithNow(fn func() time.Time) Option {
 	return func(s *Server) {
@@ -378,6 +415,9 @@ func New(cfg config.Config, store Store, oauth auth.OAuthProvider, opts ...Optio
 		relayBlindMetadataLimits: newRequestRateLimiter(),
 		usageReadLimits:          newRequestRateLimiter(),
 		plansLimits:              newRequestRateLimiter(),
+		deviceAuthLimits:         newRequestRateLimiter(),
+		devicePollCodeLimits:     newRequestRateLimiter(),
+		deviceAuthFailures:       newDeviceFailureLimiter(),
 		publicStatsLimits:        newPublicStatsRateLimiter(),
 		modelStats:               newModelStatsAggregator(),
 		idlessDedupe:             newIdlessDedupeIndex(),
@@ -458,6 +498,11 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("/auth/demo-session", s.withCORSWithCredentials(http.MethodPost, http.HandlerFunc(s.handleDemoSession)))
 	mux.Handle("/v1/auth/wallet/challenge", s.withCORS(http.MethodPost, http.HandlerFunc(s.handleWalletAuthChallenge)))
 	mux.Handle("/v1/auth/wallet/verify", s.withCORS(http.MethodPost, http.HandlerFunc(s.handleWalletAuthVerify)))
+	// SPEC-006-R040: RFC 8628 device authorization (features.device_auth).
+	mux.HandleFunc("/v1/auth/device/start", s.handleDeviceAuthStart)
+	mux.HandleFunc("/v1/auth/device/poll", s.handleDeviceAuthPoll)
+	mux.Handle("/v1/auth/device/lookup", s.withCORS(http.MethodPost, http.HandlerFunc(s.handleDeviceAuthLookup)))
+	mux.Handle("/v1/auth/device/approve", s.withCORS(http.MethodPost, http.HandlerFunc(s.handleDeviceAuthApprove)))
 	mux.HandleFunc("/auth/api-keys", s.handleAPIKeys)
 	mux.HandleFunc("/auth/api-keys/", s.handleAPIKeyAction)
 	mux.HandleFunc("/v1/signup/instant", s.handleInstantSignup)
@@ -553,10 +598,12 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/admin/buyer-hold", s.handleBuyerHold)
 	mux.HandleFunc("/admin/capacity-signal", s.handleCapacitySignal)
 	mux.HandleFunc("/admin/signup-metrics", s.handleSignupMetrics)
+	mux.HandleFunc("/admin/signups/summary", s.handleSignupsSummary)
 	mux.HandleFunc("/admin/notifications/stats", s.handleNotificationStats)
 	mux.HandleFunc("/admin/capacity-tier/evaluate", s.handleCapacityEvaluate)
 	mux.HandleFunc("/admin/settlement/reconcile", s.handleSettlementReconcile)
 	mux.HandleFunc("/admin/settlement/release-holds", s.handleSettlementReleaseHolds)
+	mux.HandleFunc("/admin/metrics", s.handleAdminMetrics)
 	mux.HandleFunc("/admin/router-backend/status", s.handleRouterBackendStatus)
 	mux.HandleFunc("/admin/router-backend/reload", s.handleRouterBackendReload)
 	mux.HandleFunc("/admin/policy", s.handleAdminPolicyStatus)
@@ -571,6 +618,23 @@ func (s *Server) Handler() http.Handler {
 	}
 	mux.HandleFunc("/", s.handleNotFound)
 	return s.middleware(mux)
+}
+
+// handleAdminMetrics serves the full /metrics output, internal series
+// included, to the operator bearer only. Deployments whose edge proxy does
+// not route /metrics but forwards /admin/* can scrape it here.
+func (s *Server) handleAdminMetrics(w http.ResponseWriter, r *http.Request) {
+	// Authorize first, so a caller without the operator bearer gets 401
+	// whatever the method.
+	if !s.operatorAuthorized(w, r) {
+		return
+	}
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	s.handleMetrics(w, r)
 }
 
 func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
@@ -590,12 +654,32 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write([]byte(s.videoMetricsPrometheus(r.Context())))
 	if s.privacyMetricsAllowed(r) { // marketplace size is internal
 		_, _ = w.Write([]byte(s.sellerMetricsPrometheus()))
+		// Load and capacity are internal too.
+		_, _ = w.Write([]byte(s.inflight.prometheus()))
+		_, _ = w.Write([]byte(s.routedSlotsPrometheus()))
+	}
+	if s.routerBackend != nil && s.privacyMetricsAllowed(r) { // routed load is internal
+		_, _ = w.Write([]byte(s.routerBackend.slots.prometheus()))
 	}
 	_, _ = w.Write([]byte(s.runtimePolicyPrometheus()))
+	if s.privacyMetricsAllowed(r) { // coordinator reachability is internal
+		_, _ = w.Write([]byte(s.poolzCachePrometheus()))
+	}
+}
+
+func (s *Server) poolzCachePrometheus() string {
+	return fmt.Sprintf("# HELP gateway_poolz_fetch_errors_total Coordinator /poolz fetches that failed.\n"+
+		"# TYPE gateway_poolz_fetch_errors_total counter\n"+
+		"gateway_poolz_fetch_errors_total %d\n"+
+		"# HELP gateway_poolz_stale_served_total Answers served from a /poolz result older than the fresh TTL (during a refresh or after a failed fetch).\n"+
+		"# TYPE gateway_poolz_stale_served_total counter\n"+
+		"gateway_poolz_stale_served_total %d\n",
+		s.poolzFetchErrors.Load(), s.poolzStaleServed.Load())
 }
 
 func (s *Server) middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer s.inflight.begin(r.URL.Path)()
 		w = &scrubProviderIdentityWriter{ResponseWriter: w}
 		requestID := r.Header.Get("X-Request-ID")
 		requestIDClass := retry503RequestIDClassClientSupplied
@@ -1015,6 +1099,7 @@ func (s *Server) buildModelsPayload(ctx context.Context, reqID string, r *http.R
 	// must not advertise capabilities.ehbp=false.
 	stripModelsEHBPCapability(body, s.cfg.Features.EHBP.Enabled)
 	normalizeModelsResponse(body)
+	annotateModelServingPrecision(body)
 	if authn.WalletSession != nil {
 		filterModelsForWalletSession(body, walletModelAllowlist(authn.WalletSession.Session))
 	}
@@ -1998,6 +2083,10 @@ func usageKeysJSON(keys []storage.APIKeySummary) []map[string]any {
 			"status":     k.Status,
 			"created_at": k.CreatedAt.UTC().Format(time.RFC3339),
 		}
+		if k.Label != "" {
+			// SPEC-006-R040: the client a device key was issued to.
+			key["label"] = k.Label
+		}
 		if !k.RevokedAt.IsZero() {
 			key["revoked_at"] = k.RevokedAt.UTC().Format(time.RFC3339)
 		}
@@ -2340,13 +2429,139 @@ type poolzResponse struct {
 }
 
 func (s *Server) statusFromPoolz(ctx context.Context) (statusResponse, error) {
-	s.mu.RLock()
-	if !s.poolz.checkedAt.IsZero() && s.now().Sub(s.poolz.checkedAt) < 10*time.Second {
-		cached := s.poolz.body
-		s.mu.RUnlock()
-		return cached, nil
+	if body, ok, err := s.poolzFromCache(); ok {
+		return body, err
 	}
-	s.mu.RUnlock()
+	// One shared fetch at a time, detached from any one caller (it carries
+	// no caller's cancellation or values): a caller that leaves stops
+	// waiting but does not abort the fetch, so every fetch ends as a cached
+	// answer or a recorded failure.
+	s.mu.Lock()
+	flight := s.poolzFlight
+	if flight == nil {
+		flight = &poolzFlight{done: make(chan struct{})}
+		s.poolzFlight = flight
+		go s.runPoolzFlight(context.Background(), flight)
+	}
+	s.mu.Unlock()
+	// With a last good answer on hand, do not wait for the refresh.
+	if body, ok := s.poolzStaleBody(); ok {
+		return body, nil
+	}
+	select {
+	case <-flight.done:
+		if flight.stale {
+			s.poolzStaleServed.Add(1)
+		}
+		return flight.body, flight.err
+	case <-ctx.Done():
+		return statusResponse{}, ctx.Err()
+	}
+}
+
+type poolzFlight struct {
+	done chan struct{}
+	body statusResponse
+	err  error
+	// stale marks body as the last good answer standing in for a failure.
+	stale bool
+}
+
+func (s *Server) runPoolzFlight(base context.Context, flight *poolzFlight) {
+	timeout := poolzFetchTimeout
+	if s.poolzFetchTimeout > 0 {
+		timeout = s.poolzFetchTimeout
+	}
+	fetchCtx, cancel := context.WithTimeout(base, timeout)
+	out, err := s.fetchPoolzRecovered(fetchCtx)
+	cancel()
+	s.mu.Lock()
+	now := s.now()
+	defer func() {
+		s.poolzFlight = nil
+		s.mu.Unlock()
+		close(flight.done)
+	}()
+	if err == nil {
+		s.poolz = statusCache{checkedAt: now, body: out}
+		flight.body = out
+		return
+	}
+	s.poolzFetchErrors.Add(1)
+	var statusErr *poolzStatusError
+	definitive := errors.As(err, &statusErr) && (statusErr.code == http.StatusUnauthorized || statusErr.code == http.StatusForbidden)
+	age := now.Sub(s.poolz.checkedAt)
+	if !definitive && !s.poolz.checkedAt.IsZero() && age >= 0 && age < poolzStaleServeWindow {
+		s.poolz.failedAt = now
+		s.poolz.failErr = err
+		flight.stale = true
+		slog.Warn("coordinator /poolz fetch failed; serving last good answer", "error", err, "age", age.Round(time.Second).String())
+		flight.body = s.poolz.body
+		return
+	}
+	// No good answer young enough (or the coordinator refused the operator
+	// key): fail closed and drop what is cached.
+	s.poolz = statusCache{failedAt: now, failErr: err}
+	flight.err = err
+}
+
+// fetchPoolzRecovered runs fetchPoolz outside any request's panic recovery,
+// so it turns a panic into a fetch error instead of crashing the process.
+func (s *Server) fetchPoolzRecovered(ctx context.Context) (out statusResponse, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			slog.Error("coordinator /poolz fetch panicked", "panic", fmt.Sprint(r))
+			out, err = statusResponse{}, fmt.Errorf("poolz fetch panicked: %v", r)
+		}
+	}()
+	return s.fetchPoolz(ctx)
+}
+
+// poolzStatusError is a non-2xx /poolz answer.
+type poolzStatusError struct{ code int }
+
+func (e *poolzStatusError) Error() string { return fmt.Sprintf("poolz status %d", e.code) }
+
+// poolzFromCache answers from the cache when it may: a fresh answer, or,
+// within the failure backoff, the last good answer (or the last error when
+// there is none young enough). ok=false means the caller should fetch.
+func (s *Server) poolzFromCache() (statusResponse, bool, error) {
+	now := s.now()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	c := s.poolz
+	age := now.Sub(c.checkedAt)
+	haveGood := !c.checkedAt.IsZero() && age >= 0
+	if haveGood && age < poolzFreshTTL {
+		return c.body, true, nil
+	}
+	if sinceFail := now.Sub(c.failedAt); !c.failedAt.IsZero() && sinceFail >= 0 && sinceFail < poolzFailureBackoff {
+		if haveGood && age < poolzStaleServeWindow {
+			s.poolzStaleServed.Add(1)
+			return c.body, true, nil
+		}
+		return statusResponse{}, true, c.failErr
+	}
+	return statusResponse{}, false, nil
+}
+
+// poolzStaleBody returns the last good answer while it is younger than the
+// stale window. A refresh is running when this is called.
+func (s *Server) poolzStaleBody() (statusResponse, bool) {
+	now := s.now()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	age := now.Sub(s.poolz.checkedAt)
+	if s.poolz.checkedAt.IsZero() || age < 0 || age >= poolzStaleServeWindow {
+		return statusResponse{}, false
+	}
+	if age >= poolzFreshTTL {
+		s.poolzStaleServed.Add(1)
+	}
+	return s.poolz.body, true
+}
+
+func (s *Server) fetchPoolz(ctx context.Context) (statusResponse, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(s.cfg.Coordinator.OperatorURL, "/")+"/poolz", nil)
 	if err != nil {
 		return statusResponse{}, err
@@ -2359,24 +2574,17 @@ func (s *Server) statusFromPoolz(ctx context.Context) (statusResponse, error) {
 	req.Header.Set("Authorization", "Bearer "+s.cfg.Coordinator.OperatorKey)
 	resp, err := s.client.Do(req)
 	if err != nil {
-		s.flushStatusCache()
 		return statusResponse{}, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		s.flushStatusCache()
-		return statusResponse{}, fmt.Errorf("poolz status %d", resp.StatusCode)
+		return statusResponse{}, &poolzStatusError{code: resp.StatusCode}
 	}
 	var poolz poolzResponse
 	if err := json.NewDecoder(resp.Body).Decode(&poolz); err != nil {
-		s.flushStatusCache()
 		return statusResponse{}, err
 	}
-	out := aggregateStatus(poolz, s.policy().Capacity.ReadyProviderDegradedThreshold, s.now())
-	s.mu.Lock()
-	s.poolz = statusCache{checkedAt: s.now(), body: out}
-	s.mu.Unlock()
-	return out, nil
+	return aggregateStatus(poolz, s.policy().Capacity.ReadyProviderDegradedThreshold, s.now()), nil
 }
 
 func (s *Server) coordinatorBuyerURL() string {
@@ -2387,6 +2595,8 @@ func (s *Server) coordinatorOperatorURL() string {
 	return s.cfg.Coordinator.OperatorURL
 }
 
+// flushStatusCache drops the cached /poolz answer and failure state. Tests
+// use it to start from a cold cache.
 func (s *Server) flushStatusCache() {
 	s.mu.Lock()
 	s.poolz = statusCache{}
@@ -2791,6 +3001,9 @@ func writeJSON(w http.ResponseWriter, status int, body any) {
 // not silently reintroduce finding H2 by defaulting a transient code to
 // false just because it took the fallback path.
 var gatewayRetryableByCode = map[string]bool{
+	// SPEC-006-R040 device authorization: store briefly unavailable or at
+	// its live-authorization cap.
+	"device_auth_failed": true, "device_auth_busy": true, "device_code_attempts_exceeded": true,
 	// Public GET /v1/speed: the Unlimited covered model is briefly unknown.
 	"speed_unavailable": true,
 	// SPEC-056 seller API: store, vault or identity briefly unavailable, and
@@ -2890,6 +3103,9 @@ var gatewayRetryableByCode = map[string]bool{
 // code must be explicitly triaged into one set or the other rather than
 // silently defaulting to false.
 var gatewayPermanentCodes = map[string]bool{
+	// SPEC-006-R040 device authorization refusals.
+	"invalid_client_name": true, "device_code_not_found": true, "invalid_decision": true,
+	"device_approve_restricted_key": true, "too_many_api_keys": true,
 	// SPEC-056 seller API refusals.
 	"seller_marketplace_unavailable": true, "invalid_seller_key": true, "seller_console_auth_required": true, "seller_self_serve_closed": true,
 	"credential_reported": true, "invalid_report": true, "invalid_denylist_import": true, "invalid_denylist_remove": true, "denylist_entry_not_found": true,
@@ -3025,6 +3241,9 @@ var gatewayPermanentCodes = map[string]bool{
 	// GET /admin/signup-metrics: operator read, nothing to auto-retry.
 	"signup_metrics_failed":      true,
 	"signup_metrics_unavailable": true,
+	"signup_summary_failed":      true,
+	"signup_summary_unavailable": true,
+	"invalid_days":               true,
 	// GET /admin/notifications/stats: operator read, nothing to auto-retry.
 	"notification_stats_failed":      true,
 	"notification_stats_unavailable": true,
@@ -3596,11 +3815,33 @@ func normalizeMalibuAliasRequestHeaders(h http.Header) (conflict string) {
 	return ""
 }
 
+// malibuResponseHeaderMirrors pairs every legacy X-MacProvider-* header a
+// buyer response can carry with its X-Malibu-* mirror (SPEC-006-R038). The
+// legacy headers either pass copyCleanHeadersFiltered's validators (receipt,
+// streaming mode, route trace, engine, pool model disclosure) or are set by
+// the gateway itself. Add a pair here when a new legacy buyer response header
+// appears (the receipt is the one exception, below).
 var malibuResponseHeaderMirrors = [][2]string{
 	{privacyModeHeader, "X-Malibu-Privacy-Mode"},
 	{privacyModeDisclosureHeader, "X-Malibu-Privacy-Mode-Disclosure"},
 	{routeTraceResponseHeader, "X-Malibu-Route-Trace"},
 	{engineResponseHeader, "X-Malibu-Engine"},
+	// malibu-core#338: the remaining buyer-visible legacy headers.
+	// X-MacProvider-Receipt has no mirror on purpose: SPEC-015 AC-15 sizes
+	// the edge proxy's response header buffers for one receipt of up to
+	// 4096 bytes, and a second copy could overflow them on a billed reply.
+	{streamingModeResponseHeader, "X-Malibu-Streaming-Mode"},
+	{poolModelDisclosureResponseHeader, "X-Malibu-Model-Disclosure"},
+	{poolManifestCoreDigestResponseHeader, "X-Malibu-Pool-Manifest-Core-Digest"},
+	{privacyClassHeader, "X-Malibu-Privacy-Class"},
+	{privacyAssuranceHeader, "X-Malibu-Privacy-Assurance"},
+	{privacyResponseEncryptionHeader, "X-Malibu-Response-Encryption"},
+	{relayBlindRequestedHeader, "X-Malibu-Requested-Privacy-Mode"},
+	{relayBlindEffectiveHeader, "X-Malibu-Effective-Privacy-Outcome"},
+	{"X-MacProvider-Request-Encryption-Scope", "X-Malibu-Request-Encryption-Scope"},
+	{"X-MacProvider-Relay-Blind-Retry-Action", "X-Malibu-Relay-Blind-Retry-Action"},
+	{idlessDedupeHeader, "X-Malibu-Dedupe"},
+	{"X-MacProvider-Gateway-FirstByte-Unix-Ms", "X-Malibu-Gateway-FirstByte-Unix-Ms"},
 }
 
 // upstreamMalibuResponseHeaderAllowlist names the X-Malibu-* response headers
@@ -3644,12 +3885,23 @@ func mirrorMalibuResponseHeaders(h http.Header) {
 	}
 	for _, pair := range malibuResponseHeaderMirrors {
 		legacyKey, malibuKey := pair[0], pair[1]
-		if v := h.Get(legacyKey); v != "" {
-			h.Set(malibuKey, v)
+		if vals := h.Values(legacyKey); anyNonEmpty(vals) {
+			// Every value is copied, so a repeated legacy header
+			// mirrors in full, exactly as the buyer receives it.
+			h[http.CanonicalHeaderKey(malibuKey)] = append([]string(nil), vals...)
 		} else {
 			h.Del(malibuKey)
 		}
 	}
+}
+
+func anyNonEmpty(vals []string) bool {
+	for _, v := range vals {
+		if v != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func setRateLimitHeaders(w http.ResponseWriter, limit, remaining, reset int64) {

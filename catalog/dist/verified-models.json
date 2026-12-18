@@ -313,6 +313,10 @@
         "reasoning_field": "reasoning_content",
         "response_format": true
       },
+      "serving": {
+        "quantization": "fp8",
+        "precision_source": "declared"
+      },
       "verification": {
         "status": "unverified"
       }
@@ -440,6 +444,10 @@
         "reasoning_field": "reasoning_content",
         "response_format": true
       },
+      "serving": {
+        "quantization": "unknown",
+        "precision_source": "unknown"
+      },
       "verification": {
         "status": "unverified"
       }
@@ -447,7 +455,7 @@
     {
       "id": "deepseek/deepseek-v4.1-flash-uncensored",
       "public_id": "deepseek-v4.1-flash-uncensored",
-      "display_name": "DeepSeek V4.1 Flash Uncensored",
+      "display_name": "DeepSeek V4.1 Flash 1214 Uncensored (Fast)",
       "owned_by": "deepseek",
       "created": 1796856677,
       "aliases": [],
@@ -885,6 +893,10 @@
         "reasoning_field": "reasoning_content",
         "response_format": true
       },
+      "serving": {
+        "quantization": "unknown",
+        "precision_source": "unknown"
+      },
       "verification": {
         "status": "verified",
         "verified_at": "2026-12-10T02:22:45Z",
@@ -1194,6 +1206,10 @@
         "reasoning_effort_map": {},
         "reasoning_field": "reasoning_content",
         "response_format": true
+      },
+      "serving": {
+        "quantization": "unknown",
+        "precision_source": "unknown"
       },
       "verification": {
         "status": "verified",
@@ -1820,6 +1836,10 @@
         "reasoning_effort_map": {},
         "reasoning_field": "reasoning_content",
         "response_format": true
+      },
+      "serving": {
+        "quantization": "unknown",
+        "precision_source": "unknown"
       },
       "verification": {
         "status": "verified",

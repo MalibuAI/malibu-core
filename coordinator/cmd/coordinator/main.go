@@ -136,7 +136,7 @@ func runCoordinator() (exitCode int) {
 		if !strings.HasPrefix(arg1, "-") {
 			fmt.Fprintf(os.Stderr, "coordinator: unknown subcommand %q\n", arg1)
 			fmt.Fprintln(os.Stderr, "usage:")
-			fmt.Fprintln(os.Stderr, "  coordinator --config <path> [--config-overlay <path>] [--validate-config]")
+			fmt.Fprintln(os.Stderr, "  coordinator --config <path> [--config-overlay <path>] [--validate-config | --validate-boot]")
 			fmt.Fprintln(os.Stderr, "  coordinator --config <path> [--config-overlay <path>] --validate-autotune-release <dir> [--previous-target <file>] [--expect-base-equivalent <live-base> [--resolve-model-names <json>]]")
 			fmt.Fprintln(os.Stderr, "  coordinator --version           (print build version)")
 			fmt.Fprintln(os.Stderr, "  coordinator partner-keys <issue|revoke|list> [flags]")
@@ -153,6 +153,7 @@ func runCoordinator() (exitCode int) {
 	configPath := flag.String("config", "coordinator.yaml", "path to coordinator YAML config")
 	configOverlay := flag.String("config-overlay", "", "optional YAML overlay merged after --config (overlay keys override)")
 	validateConfig := flag.Bool("validate-config", false, "load config (with overlay if set), validate, and exit")
+	validateBoot := flag.Bool("validate-boot", false, "run every boot check that precedes opening storage (config, autotune feeds and catalogs, artifact identity sets, gateway policy, Tier-2 binding), print \"boot: ok\", and exit; never opens the database or listens")
 	showVersion := flag.Bool("version", false, "print build version and exit")
 	validateAutotuneRelease := flag.String("validate-autotune-release", "", "offline: prove the SIGHUP reload would accept the candidate release in DIR against --config, print one JSON line, and exit")
 	previousTarget := flag.String("previous-target", "", "with --validate-autotune-release: retained-release pointer file (lines releases/<id>, relative to its directory); unset means no retained releases")
@@ -168,6 +169,14 @@ func runCoordinator() (exitCode int) {
 	if *showVersion {
 		fmt.Println(version)
 		return
+	}
+	if *validateConfig && *validateBoot {
+		fmt.Fprintln(os.Stderr, "--validate-config and --validate-boot are mutually exclusive")
+		os.Exit(2)
+	}
+	if *validateBoot && *validateAutotuneRelease != "" {
+		fmt.Fprintln(os.Stderr, "--validate-boot and --validate-autotune-release are mutually exclusive")
+		os.Exit(2)
 	}
 	if *previousTarget != "" && *validateAutotuneRelease == "" {
 		fmt.Fprintln(os.Stderr, "--previous-target requires --validate-autotune-release")
@@ -260,6 +269,12 @@ func runCoordinator() (exitCode int) {
 		fmt.Fprintf(os.Stderr, "artifact identity sets: %v\n", setErrs)
 		os.Exit(1)
 	}
+	// Artifacts that break a per-artifact content rule are denied at
+	// admission instead of failing the start; name them so the catalog gets
+	// corrected. Printed on stderr so --validate-boot shows them too.
+	for _, rejected := range buyer.ContentRejectedCatalogArtifacts(autotuneFeeds) {
+		fmt.Fprintf(os.Stderr, "WARNING: catalog artifact denied at admission: %s\n", rejected)
+	}
 	var bootGatewayPolicy *buyer.GatewayPolicySnapshot
 	if strings.TrimSpace(cfg.GatewayPolicy.Path) != "" {
 		keyring, kerr := cfg.GatewayPolicy.Keyring()
@@ -293,6 +308,23 @@ func runCoordinator() (exitCode int) {
 	if err := catalogbind.RequireActiveReleaseBinding(autotuneCatalog, tier2.Default()); err != nil {
 		fmt.Fprintf(os.Stderr, "catalog binding: %v\n", err)
 		os.Exit(1)
+	}
+	// --validate-boot: every check above runs exactly as a real start would,
+	// against the live feeds, and nothing below (storage, migrations,
+	// listeners) runs. A deploy runs this with the new binary before it stops
+	// the live coordinator, so a release that cannot boot on the live feeds
+	// is refused while the running coordinator keeps serving.
+	// Config/feed-only checks that the start below repeats where it wires the
+	// affected components; every start (and --validate-boot) runs them here,
+	// before storage opens, so a release that would exit on them is refused
+	// before a deploy stops the live coordinator.
+	if err := validateBootPostStorageChecks(cfg, autotuneFeeds, autotuneCatalog != nil); err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
+		os.Exit(1)
+	}
+	if *validateBoot {
+		fmt.Println("boot: ok")
+		return
 	}
 	metricsRegistry := prom.NewRegistry()
 	metricsHandle := statsmetrics.New(metricsRegistry)
@@ -1289,6 +1321,9 @@ func runCoordinator() (exitCode int) {
 				logger.Warn().Err(previousErr).Str("event", "autotune_feed_sighup_reload").Msg("retained previous release feeds not loaded; its sessions keep the primary-row path only")
 			}
 			sets, errs := buyer.BuildArtifactIdentitySets(feeds, previous)
+			for _, rejected := range buyer.ContentRejectedCatalogArtifacts(feeds) {
+				logger.Warn().Str("event", "autotune_feed_sighup_reload").Str("artifact", rejected).Msg("catalog artifact denied at admission")
+			}
 			for _, err := range errs {
 				logger.Warn().Err(err).Str("event", "autotune_feed_sighup_reload").Msg("retained previous release identity set rejected")
 			}
@@ -5627,4 +5662,41 @@ func reloadGatewayPolicyOnBuyerServer(cfg config.GatewayPolicyConfig, buyerServe
 		Str("gateway_policy_key_id", next.KeyID).
 		Str("event", "gateway_policy_sighup_reload").
 		Msg("gateway_policy signed runtime policy reloaded without restart")
+}
+
+// validateBootPostStorageChecks repeats, for --validate-boot, the boot checks
+// that a real start runs after opening storage but that depend only on the
+// config and the loaded feeds. A real start still runs each of them in place.
+func validateBootPostStorageChecks(cfg config.Config, feeds buyer.AutotuneFeeds, haveCatalog bool) error {
+	if err := buyer.ValidateRoutedRateCardAgainstFeeds(feeds, cfg.Billing.RoutedRateCard, cfg.Rewards.RateCard); err != nil {
+		return fmt.Errorf("billing routed rate card: %w", err)
+	}
+	if haveCatalog {
+		if _, err := cfg.AutotuneFeeds.ProviderAdmissionBridgeDeadlineTime(); err != nil {
+			return fmt.Errorf("parse provider catalog admission bridge deadline: %w", err)
+		}
+	}
+	if cfg.ProofOfWeights.RequireAutotuneHelloGate && !haveCatalog {
+		return fmt.Errorf("proof_of_weights.require_autotune_hello_gate requires autotune candidate catalog feeds")
+	}
+	if cfg.ProofOfWeights.TelemetryDrift.Enabled {
+		if !haveCatalog {
+			return fmt.Errorf("proof_of_weights.telemetry_drift.enabled requires autotune candidate catalog feeds")
+		}
+		if _, err := pow.TelemetryDriftConfigFrom(
+			true,
+			cfg.ProofOfWeights.TelemetryDrift.TPSRatioThreshold,
+			cfg.ProofOfWeights.TelemetryDrift.TPSMinAbsolute,
+			cfg.ProofOfWeights.TelemetryDrift.TPSMinRequestsWindow,
+			cfg.ProofOfWeights.TelemetryDrift.HashAlertOnStatus,
+			cfg.ProofOfWeights.TelemetryDrift.HashAlertOnArtifactDrift,
+			cfg.ProofOfWeights.TelemetryDrift.OPoIPassRateWindow,
+			cfg.ProofOfWeights.TelemetryDrift.OPoIPassRateThreshold,
+			cfg.ProofOfWeights.TelemetryDrift.AlertCooldownSeconds,
+			cfg.ProofOfWeights.TelemetryDrift.QuarantineMissingBenchmark,
+		); err != nil {
+			return fmt.Errorf("proof_of_weights.telemetry_drift config invalid: %w", err)
+		}
+	}
+	return nil
 }

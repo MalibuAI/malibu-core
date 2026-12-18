@@ -1,7 +1,25 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.136 (2026-12-17, `X-Malibu-TEE` and gateway-owned `X-Malibu-*` responses)
+**Version:** 0.9.145 (2026-12-18, merged routed rate-card view)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.54, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.145 (2026-12-18, Related: MalibuAI/malibu-core#297, MalibuAI/malibu-core#359):** `SPEC-006-R008` adds the merged routed view. `GET /v1/rate-card?include_routed=1` (or `=true`) proxies the coordinator's unsigned merged card (signed rows plus `billing.routed_rate_card`, SPEC-005 §5.6.1), cached at the gateway for at most 60 s and never with the signature. A response the coordinator marked `X-Malibu-Rate-Card-Merged: routed` is forwarded with `Cache-Control: no-store` and that header; otherwise `private, max-age=60`. `?model=` reads the merged view: a signed row keeps the signed version (`private, max-age=60`), a routed-only row is `no-store` and carries the merged header; `?expand_aliases` is `no-store` with the merged header when the body is marked routed. When the merged fetch fails, the gateway falls back to the signed pair (fetched once by the shared fetch on a cold cache) without storing it as merged. Concurrent misses share one detached fetch; a failure is shared for 5 s. `?include_routed` has its own per-IP public-stats bucket (60/min). Swarm budget pricing (at most 60 s old; up to 300 s on the signed fallback) and discovery price ranking read the shared merged view; the OpenRouter listing stays signed-only. The merged view and the signed pair are cached separately and can disagree for up to 300 s. Deploy order: every gateway colour serving this view before any catalog release removes a signed row that stays priced by a routed row. The signed `/v1/rate-card` and `/v1/rate-card.sig` bytes are unchanged.
+
+**Change log v0.9.144 (2026-12-18):** §5.3: each `GET /v1/models` entry whose catalog model has a `[serving]` table (SPEC-010 catalog, `catalog/models/**/*.toml`) carries top-level `quantization`, `quantizations` (only when `quantization` is `mixed`) and `precision_source`, the same values `catalog/dist/verified-models.json` publishes as `serving`. Entries without `[serving]` omit all three. The gateway sets them from a table that `model-verify -write` compiles from the catalog (`gateway/internal/config/serving_precision_gen.go`, drift-checked with the other generated artifacts) and drops any value the coordinator sends. They are upstream-declared, not measured, and name no supplier, checkpoint, endpoint or weights repository. `GET /v1/openrouter/models` is unchanged: its fixed `quantization` covers Mac-pool weights, which never have `[serving]`.
+
+**Change log v0.9.143 (2026-12-18, Related: MalibuAI/malibu-core#300):** Add `SPEC-006-R040` and §6.6a: RFC 8628 device authorization behind `features.device_auth` (default off; enable once every gateway colour runs this binary and the Console connect page is live). A CLI or agent calls `POST /v1/auth/device/start`, the buyer approves the shown code on the Console connect page (`POST /v1/auth/device/lookup` and `/approve`, bearer-authenticated), and the client's next `POST /v1/auth/device/poll` returns a new API key for the buyer's account exactly once. Only the SHA-256 of the device code is stored, and no key is stored: the poll that collects the key inserts it in the same transaction that deletes the authorization. Approving needs an unrestricted key (`SPEC-052-R006`), revoking the approving key withdraws the approval, accounts hold at most `max_active_keys_per_account` active keys, and `GET /v1/keys` labels device keys with their client.
+
+**Change log v0.9.142 (2026-12-18, Related: MalibuAI/malibu-core#338):** `SPEC-006-R038` item 3 mirrors the remaining buyer-visible legacy response headers: `X-MacProvider-Streaming-Mode`, `-Model-Disclosure`, `-Pool-Manifest-Core-Digest`, `-Privacy-Class`, `-Privacy-Assurance`, `-Response-Encryption`, `-Requested-Privacy-Mode`, `-Effective-Privacy-Outcome`, `-Request-Encryption-Scope`, `-Relay-Blind-Retry-Action`, `-Dedupe` and `-Gateway-FirstByte-Unix-Ms` now also arrive as `X-Malibu-*` with every value copied, in gateway responses and the local privacy proxy; the legacy headers stay and are authoritative. `X-MacProvider-Receipt` stays unmirrored to keep the SPEC-015 AC-15 edge header budget. Item 5: CORS exposes only the original four mirrors, so no header becomes newly readable by browser scripts. Item 6: an explicit `owned_by: macprovider` (any case) in static routed or media model config reports `malibu`, like discovery; every other operator value is kept.
+
+**Change log v0.9.141 (2026-12-17, Related: MalibuAI/malibu-core#347):** Define the TEE route origin once (§5.4.7 item 2): the scheme, host and port of `ehbp_upstream_url`, with scheme and host case-insensitive, an omitted port read as the scheme's default (`443`/`80`), path and fragment ignored, and a non-ASCII host never matching. `X-Malibu-Trust: tee` and `zdr`, `X-Malibu-Sort: privacy` and the `X-Malibu-TEE` header (§5.4.8) all use it, so `https://h` and `https://h:443` are now the same TEE leg (before, that mismatch was refused or left unmarked). Other differences still fail closed.
+
+**Change log v0.9.140 (2026-12-17):** Add operator-bearer `GET /admin/metrics`. It serves the same Prometheus text as `/metrics` does for an operator-authorized caller, for deployments whose edge forwards `/admin/*` but not `/metrics`. Only the operator bearer is accepted: any caller without it gets `401` whatever the method, a direct loopback caller included (unlike `/metrics`). An operator using another method gets `405`. The response is `Cache-Control: no-store`. `/metrics` itself is unchanged.
+
+**Change log v0.9.139 (2026-12-17):** §5.6 gateway `/poolz` status bridge: a failed `/poolz` read no longer flushes the cache at once. The last good answer stands in for up to 60 seconds; refetches after a failure are spaced at least 2 seconds apart; one shared fetch runs at a time, detached from the calling request and bounded at 10 seconds (body included), and a caller waits for it only when it has no answer younger than 60 seconds, giving up at its own deadline. With no good answer younger than 60 seconds, or when `/poolz` rejects the operator key (`401`/`403`), the cache is flushed and callers get the error (fail closed, as before). While `/v1/status` reports the coordinator up, `coordinator.checked_at` is the time of the last successful read and can lag by up to 60 seconds. Operator-only `/metrics` adds `gateway_poolz_fetch_errors_total` and `gateway_poolz_stale_served_total`.
+
+**Change log v0.9.138 (2026-12-17):** `SPEC-006-R030` item 5 gains an optional bounded wait for routed concurrency slots. New `router_backend.slot_queue_max_wait_ms` (`[0, 30000]`) and `router_backend.slot_queue_max_depth` (`[0, 512]`), both default `0` and set together (both `0` or both above `0`). With both at `0` nothing changes: a request without a free global and per-model slot is refused at once with `429` `routed_backend_busy`, and `/metrics` is unchanged. With both set, such a request waits in one FIFO queue for at most the max wait. A freed slot goes to the oldest waiter whose model has room, so waiters of one model are served in arrival order and a full model never blocks another model's waiters. One account holds at most 2 places (resumed requests included). A request body above 4 MiB never queues, and queued requests together hold at most 256 MiB of request body. The per-account limit (`account_concurrency_exceeded`) never waits and is still checked first; a waiting request counts against it. These never wait: spillover attempts, `models[]` fallback candidates other than the last, demo subjects, instant-signup-bounded accounts, and the Unlimited pre-admit probe past the account limit. A request that already held a slot and gave it back (the Unlimited handoff of v0.9.126, the slow-lane pace wait) waits again ahead of requests that never held one, in its own arrival order, so an Unlimited request can wait at most twice. EHBP routed dispatch uses the same queue. After the first wait the gateway re-checks the client and re-reads the clock and breaker and cooldown state before admission; the dispatch journal record is stamped with the time after any wait. A full queue, an expired wait, or a gateway drain (SIGTERM wakes every waiter and stops new ones queueing) answers the same `429` `routed_backend_busy` with `Retry-After` set to the max wait rounded up to whole seconds (at least 1), or `1` while draining. A client that disconnects while waiting leaves the queue at once, gets no answer and is recorded as `client_disconnect`. While the queue is on, operator-only `/metrics` (loopback or operator bearer) adds `gateway_routed_slot_queue_enabled`, `gateway_routed_slot_queue_depth`, `gateway_routed_slot_queue_depth_max`, `gateway_routed_slots_in_use`, `gateway_routed_slot_queue_total{outcome}` (`granted`, `timeout`, `cancelled`, `drained`, `queue_full`, `account_queue_full`, `bytes_full`, `refused_no_wait`) and the `gateway_routed_slot_queue_wait_ms` histogram of granted waits. An older gateway refuses to start with the new keys, so remove them before rolling back.
+
+**Change log v0.9.137 (2026-12-17):** Add operator-bearer `GET /admin/signups/summary?days=N` (`N` 1 to 366, default 30; anything else is `400 invalid_days`; other methods `405`). It counts `signup_events` rows (append-only; one per account created through GitHub or Google OAuth, wallet sign-in or `POST /v1/signup/instant`; keyless prepaid accounts from `POST /v1/balance/account` write none and are not counted) grouped by signup source: `instant` (`instant_email`), `oauth` (`github`, `google`), `wallet` (`evm`, `solana`) and `other` (any other provider). The response carries `generated_at`, `days`, `sources`, `all_time` (`total`, `by_source`) and `daily`, one entry per UTC date from `N-1` days ago through today, oldest first, zero-filled, each with `date` (`YYYY-MM-DD`), `total` and `by_source`. It is aggregate-only (no account id, identity, email, IP or raw provider name) and sent with no-store cache headers. New permanent codes: `invalid_days`, `signup_summary_unavailable`, `signup_summary_failed`. Read-only: no admission, dispatch, slot or settlement change.
 
 **Change log v0.9.136 (2026-12-17, Related: MalibuAI/malibu-core#294, MalibuAI/malibu-core#338):** Add `SPEC-006-R039` and §5.4.8. (1) Every response served by a model's attested TEE route carries `X-Malibu-TEE`: `v=1`, then `ehbp=rfc9458; attestation=client-verify` (EHBP-sealed) or `ehbp=none; attestation=none` (plain HTTPS), then `upstream=tls-unmeasured`; clients ignore unknown keys and values and do not depend on order. The gateway never claims a verified attestation (SPEC-054 §1); a plaintext request to a `-tee` model that fails over to a non-TEE leg carries no header. `X-Malibu-TEE` joins `Access-Control-Expose-Headers`. (2) The `X-Malibu-*` response namespace is gateway-owned: the coordinator response copy drops every upstream `X-Malibu-*` header unless it is on an allowlist, which is empty.
 
@@ -747,6 +765,9 @@ changing them:
   route responses and gateway-owned `X-Malibu-*` response namespace
   (§5.4.8, v0.9.136, `Related: MalibuAI/malibu-core#294`,
   `MalibuAI/malibu-core#338`).
+- `SPEC-006-R040` — RFC 8628 device authorization: a CLI or agent gets a
+  revocable API key after the buyer approves its user code in Console
+  (§6.6a, v0.9.143, `Related: MalibuAI/malibu-core#300`).
 - `SPEC-006-R036` — Signed RAM-only dynamic gateway runtime policy plane:
   decoupled operational tuning knobs (`macprovider.gateway-policy.v1`),
   domain-separated Ed25519 verification, monotonic anti-rollback, enclave
@@ -1079,6 +1100,7 @@ This section is read-only design input and MUST NOT be treated as a place to pro
   - `GET /v1/status`
   - `GET /v1/rate-card` and `GET /v1/rate-card.sig` (unauthenticated public recommendation feed; same bytes as coordinator)
     - **Staleness bound (v0.9.36, `SPEC-006-R008`).** The gateway MUST NOT serve a cached rate-card body or signature older than 300 s, MUST cache and refresh the body and its signature as one unit, and MUST forward the coordinator's `Cache-Control` header (`public, max-age=300`) unchanged. A coordinator price change is therefore visible through the gateway plus one direct client cache that honors `max-age` within 600 s. This is the gateway half of the SPEC-005 §13.2 propagation contract (SPEC-005-R013 I3), which SPEC-005 owns; further caches are unbounded, and the feed is informational — buyer billing never reads it.
+    - **Merged routed view (v0.9.145, `SPEC-006-R008`).** `?include_routed=1` (or `=true`) returns the coordinator's unsigned merged card: signed rows plus `billing.routed_rate_card` rows (SPEC-005 §5.6.1). The gateway caches it for at most 60 s, separately from the signed pair and never with a signature; it forwards `Cache-Control: no-store` plus `X-Malibu-Rate-Card-Merged: routed` when the coordinator marked the body routed, else `private, max-age=60`, sends `Accept: application/json` upstream, and shares one detached upstream fetch among concurrent misses (each waiter stops waiting when its own request ends); a failed fetch is shared and remembered for 5 s. `?include_routed` requests have their own per-IP public-stats bucket (60/min). `?model=` derives from the merged view: a signed row answers with the signed version and `private, max-age=60`, a routed-only row with `no-store` and the merged header. `?expand_aliases` is judged per document: `no-store` plus the merged header when the merged body is marked routed. On a merged fetch failure the gateway serves the signed body if the signed pair is fresh in its cache; on a cold cache the shared fetch first fetches the signed pair once. The signed body is never stored under the merged key. Swarm `max_total_usd_micro` seat pricing and discovery price ranking read this shared merged view (so a seat price is at most 60 s old, or up to 300 s on the signed fallback after a failed merged fetch, and buyer traffic cannot multiply coordinator reads); the OpenRouter listing stays signed-only. The two caches can disagree for up to 300 s. Every gateway colour must serve this view before a catalog release removes a signed row that a routed row keeps priced.
   - `GET /v1/media-rate-card` (unauthenticated buyer media prices for the media models this gateway routes; `SPEC-006-R032` item 9)
   - `GET /v1/stats/overview` (unauthenticated public SPEC-017 snapshot; same body as stats host)
   - `GET /v1/stats/models` (unauthenticated public rolling 24h per-model live telemetry on `api.malibu.tech`: `ttft_p50_ms`, `ttft_p95_ms`, `decode_tok_per_s_p50`, `uptime_24h_pct`, `cache_hit_rate_pct`, `sample_count_24h`, keyed strictly by canonical public model ID with minimum observation floors (`uptime >= 5`, `percentiles >= 10`) and `Cache-Control: public, max-age=30`; maintained in-memory per gateway instance so the rolling window resets on restart and warms cleanly behind the observation floors; zero prompts, account IDs, pool/private models, or upstream/provider identifiers; `stats.malibu.tech/v1/stats/models` remains the SPEC-017 coordinator routability projection)
@@ -1858,6 +1880,16 @@ The `id` field returned by `/v1/models` reflects the model identifier as adverti
 
 Each model entry MUST include `compute_integrity`. Until live sanitized compute-integrity telemetry backs the buyer models surface, implementations MUST return `status: "unavailable"`, `mode: "unavailable"`, `live_telemetry_available: false`, and `settlement_effect: "not_evaluated"`. Implementations MUST NOT derive observing, warn-only, enforcing, quarantined, blocked, stale, or expired buyer-visible status from static SPEC text, package availability, binary presence, or configured intent alone. When a future live source is wired, labels MUST preserve the distinction between sampled/overt observation, warn-only telemetry, enforcement that can affect covered verified-model settlement and admission gates, quarantined/blocked states, and stale/expired evidence.
 
+(v0.9.144) Serving precision. An entry whose catalog model has a `[serving]` table MUST carry:
+
+| Field | Type | Values |
+| --- | --- | --- |
+| `quantization` | string | `bf16`, `fp16`, `fp8`, `fp4`, `mxfp4`, `int8`, `int4`, `gguf`, `unknown`, or `mixed` when serving upstreams disagree |
+| `quantizations` | string array, only when `quantization` is `mixed` | the distinct values, sorted; may include `unknown` |
+| `precision_source` | string | `declared`, `published_weights`, or `unknown` |
+
+An entry whose model has no `[serving]` table (Mac-pool models, media models, and routed models nobody has declared) MUST omit all three. The values MUST come only from the catalog `[serving]` table, the same source as `serving` in `catalog/dist/verified-models.json`; the gateway MUST drop these fields from coordinator entries. They are upstream-declared, not measured, and MUST NOT name a supplier, base checkpoint, endpoint or weights repository. Clients SHOULD treat an unrecognised value as `unknown`.
+
 Gateways MUST allowlist public model-entry fields and MUST replace upstream per-model `compute_integrity` with the gateway-approved unavailable object until a trusted live status source exists. A coordinator or cached snapshot MUST NOT be able to inject provider identifiers, raw prompt/output material, false live-telemetry flags, enforcement labels, or prohibited proof/attestation/private-inference claims into buyer-visible model entries.
 
 The gateway MUST tolerate `/` and `\/` escaped model IDs.
@@ -2353,7 +2385,7 @@ NOT establish image qualification.
    - `privacy` MUST restrict candidate models and upstream selection strictly to
      attested Intel TDX TEE routes (`ehbp_enabled` with configured
      `ehbp_upstream_url`, with EHBP enabled on the gateway); only upstream legs
-     on the scheme and host of `ehbp_upstream_url` may receive the request,
+     on the TEE route origin (§5.4.7 item 2) may receive the request,
      including on failover. The prompt reaches the gateway in plaintext over
      TLS; use EHBP for end-to-end encryption. It fails closed with HTTP 400
      `privacy_mode_unsatisfied` if no attested TEE route is eligible; it MUST
@@ -2392,8 +2424,15 @@ empty or unknown value is `400` `invalid_trust_header`.
    gateway, else the route whose id is exactly the model's canonical id with
    `-tee` appended, when that is a TEE route.
    The resolved route is dispatched and billed. Only upstream legs on the
-   scheme and host of its `ehbp_upstream_url` that serve the billed model may
-   receive the request, including on failover (item 10). A key's
+   route's TEE route origin that serve the billed model may receive the
+   request, including on failover (item 10). The TEE route origin is the
+   scheme, host and port of `ehbp_upstream_url`: scheme and host compare
+   case-insensitively (an IPv6 zone keeps its case), an omitted port is the
+   scheme's default (`443` for `https`, `80` for `http`), and path and
+   fragment are ignored, so every path on that origin counts as the TEE
+   route. A host with non-ASCII characters never matches (write it as
+   punycode). Any other difference (another port spelling, a trailing dot)
+   is a different origin. A key's
    `allowed_models` is checked against the resolved route. An EHBP request is served only through the TEE
    route of its `X-Malibu-Model` (the client encrypted to that route's key, so
    no `-tee` resolution applies).
@@ -2466,8 +2505,8 @@ and idempotent replays omit it).
 | `attestation` | `client-verify`, `none` | `client-verify` (sealed only): the body was encrypted to a key bound to the route's Intel TDX attestation at `/v1/ehbp/attestation`, which a client verifies itself (SPEC-054 §5). The gateway never sends `verified`; SDKs report their own verification result separately and do not rewrite this header. `none` (plain HTTPS): the plaintext crossed the gateway, so the route's attestation says nothing about this request's path. |
 | `upstream` | `tls-unmeasured` | Inside the enclave the decrypted request goes over TLS to an inference host whose code is not measured. `gpu-tee-attested` is reserved for GPU-TEE attestation (malibu-core#18). |
 
-A plaintext request carries it only when the leg that served it has the
-scheme and host of the model's `ehbp_upstream_url`; a `-tee` model that fails
+A plaintext request carries it only when the leg that served it is on the
+model's TEE route origin (§5.4.7 item 2); a `-tee` model that fails
 over to another leg, a seller-served response, a provider-boundary EHBP
 response, an error response and every other route carry none. On the TEE
 EHBP path `X-Malibu-EHBP-Boundary` is always `proxy`. The value has no host, supplier or
@@ -3536,8 +3575,9 @@ Gateway-internal coordinator status bridge:
 - The gateway MUST redact `provider_id`, `assigned_id`, `hostname`, endpoint URLs, per-provider RAM/CPU specs, and operator identity metadata.
 - The gateway MAY aggregate counts for ready, degraded, draining, unavailable providers, per-model slot totals, degraded-state booleans, and per-model availability fields.
 - Cache TTL for `/poolz` polling is 10 seconds.
-- The status cache MAY serve stale data for up to 10 seconds during coordinator restart after coordinator returns.
-- The gateway MUST flush cached `/poolz` data when `/poolz` is not reachable or returns an HTTP error.
+- When `/poolz` is not reachable or returns an HTTP error, the gateway MAY keep serving the last good answer for up to 60 seconds from when it was read, and MUST NOT refetch more often than every 2 seconds after a failure. One shared fetch runs at a time, bounded at 10 seconds; a caller with no answer younger than 60 seconds waits for it at most until its own deadline.
+- The gateway MUST flush cached `/poolz` data, and return the error, when it has no good answer younger than 60 seconds or when `/poolz` rejects the operator key (`401`/`403`).
+- While `coordinator.status` is `up`, `coordinator.checked_at` reports the last successful `/poolz` read.
 - SPEC-002 v1.1.4 defines the `/poolz` summary fields consumed by the gateway for these aggregation rules.
 
 ### 5.7 `POST /v1/feedback`
@@ -3813,6 +3853,99 @@ Multi-instance deployments after the D1 storage migration MUST honor the same bo
 Revocation MUST NOT reveal the full key.
 
 Key issuance records MUST be immutable.
+
+### 6.6a Device authorization (`SPEC-006-R040`)
+
+RFC 8628 device authorization lets a CLI or agent that cannot open a browser
+callback get an API key: the client shows a short code, the buyer approves it
+in Console, and the client's next poll receives the key. The flow is behind
+`features.device_auth.enabled` (default off); while it is off all four routes
+answer 404. Every response carries `Cache-Control: no-store`.
+
+1. `POST /v1/auth/device/start` (no auth). Body `{"client_name"}` (optional,
+   1-64 characters of `a-z 0-9 . _ -` starting with a letter or digit,
+   case-folded; default `cli`). Response 200:
+   `device_code` (`mdc_` + 32 random bytes, base64url), `user_code`
+   (`XXXX-XXXX`, eight characters drawn uniformly from
+   `BCDFGHJKLMNPQRSTVWXZ`), `verification_uri`
+   (`features.device_auth.verification_uri`, absolute https, no query),
+   `verification_uri_complete` (the same with `?code=<user_code>`),
+   `expires_in` 600 and `interval` 5. Refusals: 400 `invalid_client_name`;
+   429 `rate_limited` with `Retry-After` over `start_per_ip_per_minute` per
+   client IP; 503 `device_auth_busy` with `Retry-After: 60` when `max_live`
+   unexpired authorizations already exist (nothing is stored). The per-IP limits
+   key an IPv4 address or an IPv6 /64; start also has
+   `start_per_subnet_per_minute` per IPv4 /24 or IPv6 /48, and a /24 or /48
+   may hold at most `max_live_per_subnet` (default 20) live authorizations
+   (429 `rate_limited`), so filling `max_live` takes many networks.
+2. `POST /v1/auth/device/lookup` (Console bearer). Body `{"user_code"}`,
+   matched case-insensitively with dashes and spaces ignored. Returns
+   `user_code`, `client_name`, `requested_at`, `requested_from_network`
+   (the IPv4 /24 or IPv6 /48 that called start; never the full address) and
+   `expires_in` for a live pending authorization. `client_name` is chosen by whoever called start, so the
+   Console page shows the time and network and asks the buyer to approve only a
+   code they started themselves.
+3. `POST /v1/auth/device/approve` (Console bearer). Body
+   `{"user_code", "decision": "approve" | "deny"}`. Binds the caller's account
+   (which must be active) to a live pending authorization, or denies it, once.
+   No key is minted here. Approving needs an unrestricted key, as rotation
+   does (`SPEC-052-R006`): a key with a budget, model allowlist, spend alert
+   or non-standard default trust tier gets 403 `device_approve_restricted_key`
+   (denying stays open to it), and 503 `key_budgets_unavailable` when the
+   coordinator cannot say. Approval runs under the account's key-management
+   lock. 409 `too_many_api_keys` when the account already holds
+   `max_active_keys_per_account` (default 25) active keys. Lookup and approve
+   share `decide_per_account_per_minute` per account, and three times that per
+   client IP (429 `rate_limited`). Ten wrong, expired or used codes within an
+   hour from one account, or fifty well-formed ones from one client (IPv4
+   address or IPv6 /64), lock lookup and approve for the rest of that hour
+   (429 `device_code_attempts_exceeded` with `Retry-After`). The Console calls
+   lookup and approve from the buyer's browser (both routes allow CORS); it
+   MUST NOT proxy them through a shared server address. These counters and
+   the per-minute limits are kept in each gateway process's memory. An unknown, expired,
+   decided or malformed code answers 404 `device_code_not_found`; 400
+   `invalid_decision` for any other decision. Audit event
+   `device_authorization_decided` records status, client name and the
+   approving key ID.
+4. `POST /v1/auth/device/poll` (no auth). JSON `{"device_code"}` or the RFC
+   form body (`grant_type=urn:ietf:params:oauth:grant-type:device_code`,
+   `device_code`). Errors use the RFC 6749 §5.2 shape `{"error": ...}`:
+   `authorization_pending` (400, with `interval`); `slow_down` (400, the
+   interval grows by 5 s up to 60 s, when a poll arrives more than 1 s before
+   the current interval has passed since the previous poll; 429 when the
+   client IP exceeds `poll_per_ip_per_minute`); `access_denied` (denied, or
+   the approving account is no longer active); `expired_token` (past
+   `expires_in`, approved or not); `invalid_request` (no `device_code`);
+   `invalid_grant` (malformed, unknown or already collected; answered from a
+   read without taking the database write lock); `unsupported_grant_type`.
+   More than 12 polls of one live device code per minute answer `slow_down`
+   after a plain read, without a database write.
+   `access_denied` also covers an approval withdrawn before collection: the
+   approving key was revoked or gained a budget, model allowlist, spend alert
+   or non-standard trust tier, or the account reached
+   `max_active_keys_per_account`. The poll checks the approving key's
+   coordinator budget under the same key-management lock as budget changes;
+   when it cannot be read it answers `authorization_pending` and mints
+   nothing. A key is generated only for an approved authorization. On approval it answers 200
+   with `access_token` and `api_key` (the same new key), `token_type:
+   Bearer`, `key_id`, `key_prefix` and `client_name`.
+
+Secrets: only the SHA-256 of the device code is stored, and the key is never
+stored. The approved poll generates the key and, in one `BEGIN IMMEDIATE`
+transaction, re-checks that the authorization is approved and unexpired, that
+its account is active, that the approving key is still active with no model
+allowlist or non-standard trust tier, and that the account is under its key
+limit, inserts the key (with its
+`api_key_allowed_models` row, like every key-creation path, and an
+`api_key_labels` row naming the client) and deletes the authorization. A device code therefore yields at most one key, however many
+polls race; an expired or denied poll also deletes the row. Neither the device
+code nor the key appears in logs or audit payloads; audit event
+`api_key_minted_via_device` records key ID, key prefix and client name. The
+minted key is an ordinary unrestricted account key: `GET /v1/keys` lists it
+with `label` set to the client name, and it is revoked like any other (§6.6).
+If the key response is lost after the commit, a retried poll gets
+`invalid_grant`; the key stays listed and can be revoked. Expired rows are deleted by the start
+transaction and by the gateway's periodic auth-state pruner.
 
 ### 6.7 Auth failure semantics
 
@@ -6505,6 +6638,16 @@ later phases.
    and optional `router_backend.models[].api_key` `env:` override, defaulting to
    `router_backend.base_url` and `router_backend.api_key`), isolated from coordinator
    pools and from failures on unrelated upstream endpoints.
+   Global (`router_backend.max_concurrency`) and per-model
+   (`router_backend.per_model_concurrency`) slots are taken together. By
+   default a request without both refuses at once (`429` `routed_backend_busy`).
+   With `router_backend.slot_queue_max_wait_ms` and `slot_queue_max_depth`
+   above 0 it waits FIFO for up to the max wait (oldest waiter whose model has
+   room first; at most 2 places per account; bodies above 4 MiB never
+   queue; disconnect or drain leaves the
+   queue; spillover, non-final fallback candidates, demo and instant-signup
+   subjects and the Unlimited pre-admit probe never wait), then refuses with
+   the same `429` plus `Retry-After` (v0.9.138).
 6. **Apple Silicon-first → routed spillover (`allow_spillover: true`).**
    When a model is served by Apple Silicon providers (`coordinatorServesModel == true`)
    and is configured with `router_backend.models[].allow_spillover: true`, requests
@@ -6695,7 +6838,20 @@ legacy `X-MacProvider-*` spelling stays supported and authoritative.
    `X-MacProvider-Route-Trace` or `X-MacProvider-Engine`, after the gateway's
    validation of that header, also carries the same value as
    `X-Malibu-Privacy-Mode`, `X-Malibu-Privacy-Mode-Disclosure`,
-   `X-Malibu-Route-Trace` or `X-Malibu-Engine`. The mirror is set at the
+   `X-Malibu-Route-Trace` or `X-Malibu-Engine`. The same holds for every
+   other legacy header a buyer response can carry (v0.9.142,
+   `MalibuAI/malibu-core#338`), in gateway responses and in the local
+   privacy proxy: `X-MacProvider-Streaming-Mode`,
+   `-Model-Disclosure`, `-Pool-Manifest-Core-Digest`, `-Privacy-Class`,
+   `-Privacy-Assurance`, `-Response-Encryption`, `-Requested-Privacy-Mode`,
+   `-Effective-Privacy-Outcome`, `-Request-Encryption-Scope`,
+   `-Relay-Blind-Retry-Action`, `-Dedupe` and `-Gateway-FirstByte-Unix-Ms`,
+   each mirrored as `X-Malibu-` plus the same suffix. Every value of a
+   repeated legacy header is copied, in order. `X-MacProvider-Receipt` has
+   no mirror: SPEC-015 AC-15 sizes edge header buffers for one receipt of up
+   to 4096 bytes, and a second copy could overflow them on a billed reply.
+   The receipt is the coordinator's signed claim, which buyers verify
+   themselves (SPEC-015); the gateway checks only its format. The mirror is set at the
    buyer boundary on every write path (status line, body write, stream
    flush). An `X-Malibu-*` mirror without its legacy header, or one an
    upstream supplied, is removed.
@@ -6705,11 +6861,15 @@ legacy `X-MacProvider-*` spelling stays supported and authoritative.
    of routing, usage or account metadata. An upstream response copy of any
    of these names is dropped before the buyer response.
 5. **CORS.** Browser responses allow the request aliases and expose the
-   response mirrors.
+   `X-Malibu-Privacy-Mode`, `X-Malibu-Privacy-Mode-Disclosure`,
+   `X-Malibu-Route-Trace` and `X-Malibu-Engine` mirrors. The other mirrors
+   are not exposed, like their legacy headers.
 6. **Model ownership.** `GET /v1/models` entries report `owned_by: malibu`.
    The gateway normalizes a coordinator `macprovider` value to `malibu`, and
    routed, media and discovered models default to `malibu` when no owner is
-   configured.
+   configured. An explicit `owned_by: macprovider` (any case, trimmed) in
+   static routed or media model config, or from a discovery source, also
+   reports `malibu`; any other configured owner is reported as written.
 7. **Wallet-session single values.** Wallet-session signed routes require
    exactly one `X-MacProvider-Session-Timestamp` and one
    `X-MacProvider-Session-Signature` value; otherwise `401`

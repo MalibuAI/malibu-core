@@ -22,7 +22,10 @@ response_format = true
 
 [probe]
 max_prompt_tokens = 64
-reason = "Native Qwen 4 chat template framing adds ~35 tokens (verified clean with no hidden system prompt)."
+reason = "Measured ~35 prompt tokens for a one-word message: ~10 from the Qwen 4 chat template plus a ~25-token identity system prompt added on the routed leg."
+
+[serving]
+quantization = "unknown"
 
 [verification]
 verified_at = "2026-12-10T02:22:45Z"

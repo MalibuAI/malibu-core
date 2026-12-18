@@ -54,6 +54,11 @@ response_format = true
 max_prompt_tokens = 96          # default ceiling is 40 for the 10-token probe
 reason = "Chat template injects a fixed system preamble."
 
+[serving]                       # optional, routed and tee only; before [verification]
+quantization = "fp8"            # bf16|fp16|fp8|fp4|mxfp4|int8|int4|gguf|unknown|mixed
+quantizations = []              # only with "mixed": sorted distinct values
+precision_source = "declared"   # declared|published_weights; required for a concrete format
+
 [verification]                  # optional, written after a passing live probe
 verified_at = "2026-12-10T00:00:00Z"
 probe_evidence = "https://github.com/MalibuAI/malibu-core/actions/runs/<run-id>"
@@ -65,6 +70,49 @@ check. Efforts must follow the canonical order (`none`, `minimal`, `low`,
 `medium`, `high`, `xhigh`, `max`). Aliases are ASCII `<org>/<model>` or
 `<model>` and unique. String values are linted for URLs, IP addresses, local paths, and
 credential-shaped values.
+
+## Serving precision
+
+`[serving]` states the numeric format a routed model is served at. It comes
+from upstream metadata: a provider's declared quantization, or the dtypes of
+weights it links. We do not measure it.
+
+- `quantization` is the value all serving upstreams agree on, `mixed` when they
+  disagree (then list them in `quantizations`), or `unknown` when no
+  supplier states it.
+  `quantizations` may include `unknown` when some upstreams state a format
+  and others do not.
+- A concrete format needs `precision_source`. In `verified-models.json`,
+  `serving.precision_source` is `unknown` when the TOML omits it (that value
+  appears only in the generated output).
+- `[serving]` holds no upstream identifiers: no base checkpoint, supplier,
+  endpoint or weights repo. Like upstream IDs and base URLs, those stay
+  host-side, so a `base_checkpoint` (or any other) key is rejected.
+
+`[serving]` is published in `verified-models.json` as `serving`. The feed's
+contract is `schemas/verified-models-v1.schema.json` (`malibu.verified-models.v1`);
+`BuildVerifiedModels` in `gateway/cmd/model-verify/generate.go` generates the
+feed, and `TestVerifiedModelsFeedMatchesSchema` checks the committed feed against
+the schema. `serving` is an optional, additive object, present only on models
+whose TOML has `[serving]`:
+
+| Field | Type | Values |
+| --- | --- | --- |
+| `quantization` | string, always | `bf16`, `fp16`, `fp8`, `fp4`, `mxfp4`, `int8`, `int4`, `gguf`, `unknown`, `mixed` |
+| `quantizations` | string array, only with `mixed` | two or more of the values above except `mixed`, sorted; may include `unknown` |
+| `precision_source` | string, always | `declared`, `published_weights`, or `unknown` (the output-only default when the TOML omits it) |
+
+Consumers should treat any value they do not recognise as `unknown`.
+
+The gateway also lists these three fields on each `GET /v1/models` entry whose
+model has `[serving]` (SPEC-006 §5.3), and omits them otherwise. `model-verify
+-write` compiles them into `gateway/internal/config/serving_precision_gen.go`,
+which `make model-registry-check` drift-checks like the other generated files;
+a gateway redeploy publishes a changed declaration.
+
+`claims_sha256` deliberately does not cover `[serving]`. The live probe can't
+check precision, so a `verified` status must not appear to vouch for it.
+Updating a declaration also does not need a re-probe.
 
 ## Public IDs
 

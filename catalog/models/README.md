@@ -159,6 +159,11 @@ make model-registry-generate   # rewrite catalog/dist after editing TOML
 MALIBU_API_KEY=... make model-registry-probe MODELS=acme/widget-1   # live probes
 ```
 
+Rate-card parity counts a model as priced when it has a row in the signed
+`catalog/static/rate-card.json` or in `billing.routed_rate_card` of
+`coordinator/dist/coordinator.yaml` (routed models priced outside the signed
+card, SPEC-005 §5.6.1). Pass `-coordinator-config` to read another yaml.
+
 `make model-registry-check` runs in CI on every PR. The
 `model-registry-probe` workflow runs live probes for changed model files on
 PRs (every active model when the verifier changes), for every active model

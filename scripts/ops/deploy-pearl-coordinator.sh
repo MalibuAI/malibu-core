@@ -667,13 +667,28 @@ print(f"{s.st_ino}:{s.st_size}:{s.st_mtime_ns}/{w}")
 PY
 }
 
-# db_unchanged_since PATH RECORDED: true when the main file still has the
-# recorded inode/size/mtime and its WAL is absent or empty.
+# db_unchanged_since PATH RECORDED_STAT RECORDED_SHA256: true only when the
+# main file still has the recorded inode/size/mtime, its WAL is absent or
+# empty, and its bytes hash to the SHA-256 taken during the locked copy.
 db_unchanged_since() {
   local now
-  [ -n "${2:-}" ] || return 1
+  [ -n "${2:-}" ] && [ -n "${3:-}" ] || return 1
   now="$(db_file_stat "$1" 2>/dev/null)" || return 1
-  [ "${now%%/*}" = "${2%%/*}" ] && [ "${now##*/}" = "0" ]
+  [ "${now%%/*}" = "${2%%/*}" ] && [ "${now##*/}" = "0" ] || return 1
+  python3 - "$1" "$3" <<'PY'
+import hashlib, os, sys
+h = hashlib.sha256()
+fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW)
+try:
+    while True:
+        chunk = os.read(fd, 8 << 20)
+        if not chunk:
+            break
+        h.update(chunk)
+finally:
+    os.close(fd)
+raise SystemExit(0 if h.hexdigest() == sys.argv[2] else 1)
+PY
 }
 
 restore_quiesced_units() {
@@ -714,16 +729,17 @@ on_exit() {
         for u in "${db_writer_units[@]}"; do
           systemctl stop "$u" 2>/dev/null || true
         done
-        # Restore only the databases that changed since their backup (same
-        # inode, size and mtime and an absent or empty WAL means unchanged:
-        # the old binary can serve that file as it is). Each changed file is
+        # Restore only the databases that changed since their backup. A file
+        # counts as unchanged only if inode, size and mtime match, its WAL is
+        # absent or empty, and its bytes hash to the value taken during the
+        # copy; the old binary can then serve it as it is. Each changed file is
         # staged from its backup while the backup's bytes are re-hashed and
         # compared with the hash taken during the copy; nothing is renamed
         # into place unless every staged file verifies.
         declare -a restore_staged=()
         for entry in "${db_pairs[@]}"; do
           IFS='|' read -r db_path db_bak db_owner db_mode db_stat db_sha <<<"$entry"
-          if db_unchanged_since "$db_path" "$db_stat"; then
+          if db_unchanged_since "$db_path" "$db_stat" "$db_sha"; then
             echo "[deploy-pearl-coordinator] $db_path unchanged since backup; not restored" >&2
             continue
           fi
@@ -771,8 +787,18 @@ PY
         if [ "$all_qc_ok" -eq 1 ]; then
           for db_path in "${restore_staged[@]:-}"; do
             [ -z "$db_path" ] && continue
+            # rename(2) replaces the entry itself and never follows a symlink;
+            # refuse anything at the database path that is not a regular file.
             rm -f -- "${db_path}-wal" "${db_path}-shm" "${db_path}-journal" &&
-              mv -f "${db_path}.restore.tmp" "$db_path" || {
+              python3 -c 'import os, stat, sys
+dst = sys.argv[2]
+try:
+    st = os.lstat(dst)
+except FileNotFoundError:
+    st = None
+if st is not None and not stat.S_ISREG(st.st_mode):
+    raise SystemExit(f"refusing restore: {dst} is not a regular file")
+os.replace(sys.argv[1], dst)' "${db_path}.restore.tmp" "$db_path" || {
               echo "ERROR: failed restoring $db_path" >&2
               all_qc_ok=0
               break
@@ -1137,14 +1163,18 @@ def copy_and_hash():
 
 last_err = ""
 try:
-    conn = sqlite3.connect(str(db), timeout=10, isolation_level=None)
+    conn = sqlite3.connect(str(db), timeout=5, isolation_level=None)
 except sqlite3.Error as exc:
     raise SystemExit(f"cannot open {db}: {exc}")
 try:
     # Checkpoint and take the write lock back to back on one connection, so a
     # writer that keeps committing has (almost) no gap to commit into; retry
     # without sleeping until the WAL is empty under the lock.
+    deadline = time.monotonic() + 60
     for attempt in range(200):
+        if time.monotonic() > deadline:
+            last_err = f"gave up after 60 s ({attempt} attempts); last: {last_err}"
+            break
         try:
             conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
             conn.execute("BEGIN IMMEDIATE")
@@ -1166,7 +1196,7 @@ try:
         raise SystemExit(0)
 finally:
     conn.close()
-raise SystemExit(f"could not copy {db} under a write lock with an empty WAL after 200 attempts: {last_err}")
+raise SystemExit(f"could not copy {db} under a write lock with an empty WAL: {last_err}")
 PY
 )"; then
       exit 1
@@ -1206,6 +1236,10 @@ if [ "$restart_rc" -eq 0 ]; then
     if [[ "$restarts_base" =~ ^[0-9]+$ ]] && [[ "$restarts_now" =~ ^[0-9]+$ ]] &&
       [ "$restarts_now" -gt "$restarts_base" ]; then
       echo "coordinator crash-looping (NRestarts $restarts_base -> $restarts_now); rolling back" >&2
+      break
+    fi
+    if [ "$(systemctl show -p ActiveState --value macprovider-coordinator.service 2>/dev/null || true)" = "failed" ]; then
+      echo "coordinator unit failed; rolling back" >&2
       break
     fi
     sleep 1

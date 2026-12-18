@@ -849,10 +849,16 @@ class RemoteRolloutExecutionTest(unittest.TestCase):
             "        mutate_db = os.environ.get('FAKE_MUTATE_DB_ON_RESTART')\n"
             "        coord_bin = pathlib.Path(os.environ['FAKE_OPT_MP']) / 'coordinator'\n"
             "        if mutate_db and 'v1.0.1' in coord_bin.read_text(encoding='utf-8'):\n"
+            "            keep = os.environ.get('FAKE_MUTATE_KEEP_STAT') == '1'\n"
+            "            st0 = os.stat(mutate_db)\n"
             "            conn = sqlite3.connect(mutate_db)\n"
             "            conn.execute(\"UPDATE items SET val='mutated_by_bad_release' WHERE id=1\")\n"
             "            conn.commit()\n"
+            "            if keep:\n"
+            "                conn.execute('PRAGMA wal_checkpoint(TRUNCATE)')\n"
             "            conn.close()\n"
+            "            if keep:\n"
+            "                os.utime(mutate_db, ns=(st0.st_atime_ns, st0.st_mtime_ns))\n"
             "            corrupt_bak = os.environ.get('FAKE_CORRUPT_BAK_GLOB')\n"
             "            if corrupt_bak:\n"
             "                for p in pathlib.Path(corrupt_bak).parent.glob(pathlib.Path(corrupt_bak).name):\n"
@@ -1329,6 +1335,22 @@ class RemoteRolloutExecutionTest(unittest.TestCase):
             conn = sqlite3.connect(f"file:{baks[0]}?mode=ro", uri=True)
             self.assertEqual(conn.execute("PRAGMA integrity_check").fetchone()[0], "ok")
             conn.close()
+
+    def test_change_hidden_from_inode_size_and_mtime_is_still_restored(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            h = self._prepare_harness(pathlib.Path(tmp), db_journal_mode="WAL", healthz_fail=True)
+            db_path = h["db_path"]
+            assert isinstance(db_path, pathlib.Path)
+            proc = self._run_remote(
+                h,
+                extra_env={"FAKE_MUTATE_DB_ON_RESTART": str(db_path), "FAKE_MUTATE_KEEP_STAT": "1"},
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertNotIn("coordinator.db unchanged since backup", proc.stderr)
+            conn = sqlite3.connect(str(db_path))
+            val = conn.execute("SELECT val FROM items WHERE id=1").fetchone()[0]
+            conn.close()
+            self.assertEqual(val, "before")
 
 
 if __name__ == "__main__":

@@ -12,7 +12,7 @@ settlement mutator. It is not a parallel analytics store.
 ## 1. Change log
 | Version | Date | Author | Summary |
 |---|---|---|---|
-| v0.5.5 | 2026-12-18 | docs+impl (#368) | Adds §5.16 `GET /admin/explorer/plans-usage`: an operator-only, read-only, anonymous export of plan purchases (Unlimited `plan_fee_charges`, Starter–Max `plan_events`) and their routed usage by UTC day, model and `unlimited_applied`, for per-plan reporting. No change to existing endpoints. |
+| v0.5.5 | 2026-12-18 | docs+impl (#368) | Adds §5.16 `GET /admin/explorer/plans-usage`: an operator-only, read-only export without buyer identifiers of plan purchases (Unlimited `plan_fee_charges`, Starter–Max `plan_events`) and their routed usage by UTC day, model and `unlimited_applied`, for per-plan reporting. No change to existing endpoints. |
 | v0.5.4 | 2026-12-14 | docs+impl (#240) | Adds §5.15 `GET /admin/explorer/sales`: an operator-only, read-only direct-sales summary over the coordinator prepaid tables (credited top-ups by rail and UTC day, card refunds, new paying accounts, latest payments, top accounts, dispute totals, prepaid balance totals, charged usage by hour and model) with best-effort gateway buyer counts. The charged-usage scan is row-bounded and reports `spend_truncated`. No change to existing endpoints. |
 | v0.5.3 | 2026-11-16 | docs+impl (Related: #2338) | Multi-model providers (SPEC-002-R011): `pool.models_available` lists every warm-set entry's model, as the `/poolz` summary does, while the provider counts and slot totals stay per provider session. Each provider row in `/admin/explorer/providers` and the provider detail adds `warm_models`, one object per entry (primary first) with `model_id`, `primary`, `state`, `slots_total` and `slots_free`, empty when the provider reports no warm set. The new fields sit behind the same operator bearer as every explorer data route and carry the privacy tags of the neighbouring `model_id` and slot fields. |
 | v0.5.2 | 2026-10-13 | docs (#1793) | §12.3: lookups by `request_id` on `ledger_request_credits` use the unique `(request_id, attempt_n, provider_id)` key. SPEC-005 v0.6.20 dropped the redundant `idx_lrc_request` (SPEC-022 R-15.10). No explorer behavior changes. |
@@ -1320,10 +1320,14 @@ Headers:
 - `Authorization: Bearer <coordinator operator bearer>` is required.
 Query parameters:
 - None.
-Anonymity:
+Buyer identifiers:
 - The response MUST NOT include account ids, charge ids, request ids or any
   other buyer identifier. `sub` is a number assigned per response in start
   order; it is not stable across responses.
+- The response is not anonymized against correlation: exact purchase times and
+  per-day usage could be matched to an account by someone who already knows
+  that account's activity. This is accepted for the operator bearer audience,
+  which §5.15 already serves account ids.
 Purchases (`subscriptions`):
 - Unlimited: one row per `plan_fee_charges` row with no
   `plan_fee_revocations` row. `period_end_utc` is `period_end_ms`.
@@ -1338,8 +1342,11 @@ Purchases (`subscriptions`):
   One account's `[start_utc, end_utc)` windows of a family MUST NOT overlap.
 - Only purchases whose `end_utc` falls inside the last `window_days` (120) are
   returned, at most 5000, newest kept; `truncated` reports the cap.
-- `plan_events` rows whose `created_at_utc` does not parse are left out and
-  counted in `skipped_events`.
+- Only accounts with a Starter–Max purchase in the last `window_days` + 61
+  days are read; each such account's events are all read, so renew chains are
+  replayed from their start.
+- An account with a `plan_events` row whose `created_at_utc` does not parse
+  is left out entirely; its rows are counted in `skipped_events`.
 Usage (`usage`):
 - `routed_billing_charges` rows of the purchase's account with `charged_at` in
   `[start_utc, end_utc)` (compared to the second), grouped by UTC day of

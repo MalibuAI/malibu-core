@@ -13,8 +13,12 @@ import (
 // Plan usage export for operator reporting: one row per plan purchase and one
 // row per purchase, UTC day, model and plan-coverage flag with token totals.
 //
-// The export is anonymous: "sub" is a number assigned per response, never an
-// account or charge id, and nothing else identifies the buyer.
+// The export carries no buyer identifiers: "sub" is a number assigned per
+// response, never an account or charge id. It is not anonymized against
+// correlation: exact purchase times and per-day usage could be matched to an
+// account by someone who already knows that account's activity. That is
+// accepted because the endpoint is behind the explorer operator bearer, the
+// same audience that /sales already shows account ids to.
 //
 // Each purchase has two windows:
 //   - period_end_utc: the end of the period the price paid for, so a fee can
@@ -99,7 +103,7 @@ type planPurchase struct {
 	periodEnd time.Time // paid period end
 }
 
-// PlansUsage returns the anonymous plan usage export.
+// PlansUsage returns the plan usage export.
 func (Store) PlansUsage(ctx context.Context, q ReadDB, now time.Time) (map[string]any, error) {
 	now = now.UTC()
 	since := now.Add(-plansUsageWindowDays * 24 * time.Hour)
@@ -228,27 +232,39 @@ func creditPlanPurchases(ctx context.Context, q ReadDB, since time.Time) ([]plan
 	// Rows stream in (account_id, id) order, the idx_plan_events_account
 	// order, which is each account's purchase order. Only one account's events
 	// are held at a time, so memory follows one account's history and the
-	// output, not the table. The whole table is read so that every renew
-	// chain is replayed from its start; plan_events has one row per purchase.
+	// output. Only accounts with a purchase since since - planMaxExpiryHorizon
+	// are read: an account whose latest purchase is older has every window
+	// ended before since (no expiry runs more than the horizon past its
+	// purchase). Those accounts are read in full, so each renew chain is
+	// replayed from its start.
 	rows, err := q.QueryContext(ctx, `
 		SELECT e.account_id, e.event_type, e.tier, e.price_credits, e.created_at_utc,
-		       COALESCE((SELECT s.expires_at_utc FROM plan_subscriptions s WHERE s.account_id = e.account_id), '')
+		       COALESCE(s.expires_at_utc, '')
 		FROM plan_events e
+		LEFT JOIN plan_subscriptions s ON s.account_id = e.account_id
 		WHERE e.event_type IN ('subscribe', 'upgrade', 'renew')
-		ORDER BY e.account_id, e.id`)
+		  AND e.account_id IN (
+		      SELECT account_id FROM plan_events
+		      WHERE event_type IN ('subscribe', 'upgrade', 'renew') AND created_at_utc >= ?)
+		ORDER BY e.account_id, e.id`, since.Add(-planMaxExpiryHorizon-24*time.Hour).Format(time.RFC3339))
 	if err != nil {
 		return nil, 0, err
 	}
 	defer rows.Close()
 	var out, group []planPurchase
 	var kinds []string
-	var current string
+	var current, account string
+	broken := false
 	skipped := 0
 	flush := func() {
-		if len(group) > 0 {
+		// An account with an unparseable event cannot be replayed reliably,
+		// so none of its purchases are exported; skipped_events counts them.
+		if broken {
+			skipped += len(group)
+		} else if len(group) > 0 {
 			out = append(out, cutWindows(replayCreditExpiry(group, kinds, current), since)...)
 		}
-		group, kinds, current = group[:0], kinds[:0], ""
+		group, kinds, current, broken = group[:0], kinds[:0], "", false
 	}
 	for rows.Next() {
 		var p planPurchase
@@ -256,14 +272,15 @@ func creditPlanPurchases(ctx context.Context, q ReadDB, since time.Time) ([]plan
 		if err := rows.Scan(&p.account, &kind, &p.plan, &p.price, &at, &expires); err != nil {
 			return nil, 0, err
 		}
-		if len(group) > 0 && group[0].account != p.account {
+		if p.account != account {
 			flush()
+			account = p.account
 		}
 		t, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(at))
 		if err != nil {
-			// Billing writes RFC3339Nano UTC; a row that does not parse is
-			// reported in skipped_events rather than guessed at.
+			// Billing writes RFC3339Nano UTC; this is not expected.
 			skipped++
+			broken = true
 			continue
 		}
 		p.start = t.UTC()

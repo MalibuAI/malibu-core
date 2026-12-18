@@ -335,3 +335,25 @@ func TestPlansUsageReplayMatchesSubscribePlan(t *testing.T) {
 		t.Fatalf("skipped_events=%v", body["skipped_events"])
 	}
 }
+
+func TestPlansUsageDropsAccountWithUnparseableEvent(t *testing.T) {
+	h, db := newTestExplorer(t, nil)
+	now := time.Now().UTC()
+	ev := `INSERT INTO plan_events (account_id, event_type, tier, price_credits, committed_credits, created_at_utc) VALUES (?, ?, 'builder', 19000000, 19000000, ?)`
+	for _, r := range []struct{ account, kind, at string }{
+		{"acct_bad", "subscribe", "not-a-time"},
+		{"acct_bad", "renew", now.Add(-24 * time.Hour).Format(time.RFC3339Nano)},
+		{"acct_ok", "subscribe", now.Add(-24 * time.Hour).Format(time.RFC3339Nano)},
+	} {
+		if _, err := db.Exec(ev, r.account, r.kind, r.at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	body := decodeObject(t, requestExplorer(t, h, http.MethodGet, "/admin/explorer/plans-usage", "operator-key"))
+	if subs := body["subscriptions"].([]any); len(subs) != 1 {
+		t.Fatalf("only acct_ok's purchase may be exported: %v", subs)
+	}
+	if body["skipped_events"] != float64(2) {
+		t.Fatalf("skipped_events=%v want 2", body["skipped_events"])
+	}
+}

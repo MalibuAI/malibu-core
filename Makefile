@@ -93,6 +93,7 @@ test-dist-nginx:
 	bash coordinator/dist/test/check_nginx_stats_test.sh
 	bash coordinator/dist/test/check_nginx_referral_routes_test.sh
 	bash coordinator/dist/test/coordinator_deploy_recovery.test.sh
+	bash coordinator/dist/test/deploy_retire_confd_snippets.test.sh
 	bash coordinator/dist/test/check_deploy_static_feed_access.test.sh
 
 # Catalog-content release lane (scripts/catalog-content-release.sh) and the

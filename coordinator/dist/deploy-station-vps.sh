@@ -4272,13 +4272,23 @@ $SSH "set -e
   exec 8>/opt/macprovider/.coordinator-deploy-operation.lock
   flock -s 8
   rm -f /etc/nginx/sites-available/$DOMAIN.full
+  # BEGIN retire-stale-confd-snippets
   # Retire the old conf.d/ copies of the location-level stats snippets once
   # the loaded config (nginx -T: nginx.conf and every file it includes) has
-  # no include of them by absolute or conf.d-relative path. A domain that
-  # kept its ACME stub this run, or a host-local vhost, may still include
-  # one: that copy stays, refreshed from this deploy, so nginx -t passes.
-  # If nginx -T fails nothing is removed.
+  # no include that names or globs them under conf.d/ (quoted or not,
+  # absolute or relative, trailing comment or not), apart from the stock
+  # http-level conf.d/*.conf. A domain that kept its ACME stub this run, or a
+  # host-local vhost, may still include one: that copy stays, refreshed from
+  # this deploy. If nginx -T fails nothing is removed; if nginx -t fails after
+  # the removal, every removed copy is put back before the check runs again.
+  # No reload happens between step 6b and here; a reload from outside in
+  # that window loads the old conf.d copies next to the new vhosts, which is
+  # the previous behaviour and a valid config.
   _nginx_dump=\$(nginx -T 2>/dev/null) || _nginx_dump=KEEP_ALL
+  _confd_incs=\$(printf '%s\n' \"\$_nginx_dump\" | tr -d \"\\\"'\" |
+    sed -nE 's#^[[:space:]]*include[[:space:]]+(/etc/nginx/)?conf[.]d/([^[:space:];]+).*#\2#p' |
+    grep -vxF '*.conf' || true)
+  _retired=''
   for _stale in cors-429.conf stats-proxy-public.conf stats-proxy-partner.conf; do
     _stale_path=/etc/nginx/conf.d/\$_stale
     [ -e \"\$_stale_path\" ] || continue
@@ -4286,14 +4296,32 @@ $SSH "set -e
       cors-429.conf) _fresh=$DEPLOY_TMP/nginx-stats-cors-429.conf ;;
       *) _fresh=$DEPLOY_TMP/nginx-\$_stale ;;
     esac
-    if [ \"\$_nginx_dump\" = KEEP_ALL ] ||
-      printf '%s\n' \"\$_nginx_dump\" | grep -Eq \"^[[:space:]]*include[[:space:]]+(/etc/nginx/)?conf[.]d/\$_stale[[:space:]]*;\"; then
+    _keep=0
+    [ \"\$_nginx_dump\" = KEEP_ALL ] && _keep=1
+    set -f
+    for _pat in \$_confd_incs; do
+      case \"\$_stale\" in \$_pat) _keep=1 ;; esac
+    done
+    set +f
+    if [ \"\$_keep\" = 1 ]; then
       echo \"  WARN: keeping \$_stale_path (still included); its http-level effects remain until that include is repointed to /etc/nginx/snippets/\" >&2
       install -o root -g root -m 0644 \"\$_fresh\" \"\$_stale_path\"
     else
       rm -f \"\$_stale_path\"
+      _retired=\"\$_retired \$_stale\"
     fi
   done
+  if [ -n \"\$_retired\" ] && ! nginx -t 2>/dev/null; then
+    echo \"  WARN: nginx -t failed after retiring\$_retired from conf.d/; putting them back\" >&2
+    for _stale in \$_retired; do
+      case \"\$_stale\" in
+        cors-429.conf) _fresh=$DEPLOY_TMP/nginx-stats-cors-429.conf ;;
+        *) _fresh=$DEPLOY_TMP/nginx-\$_stale ;;
+      esac
+      install -o root -g root -m 0644 \"\$_fresh\" /etc/nginx/conf.d/\$_stale
+    done
+  fi
+  # END retire-stale-confd-snippets
   nginx -t
   systemctl reload nginx
 "

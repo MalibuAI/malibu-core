@@ -56,12 +56,19 @@ echo "ok: no shipped nginx config uses real_ip (stats_keyed trusted-client match
 # the host (SPEC-017 §5.6 v0.2.10). Only the http-context declarations and
 # the pure add_header security-header default may go there.
 DEPLOY_SH="$DIST_DIR/deploy-station-vps.sh"
-confd_installs=$(grep -oE 'install -o root -g root -m 0644 [^ ]+ /etc/nginx/conf[.]d/[A-Za-z0-9._-]+' "$DEPLOY_SH" |
+# Every conf.d path the deploy names, however it writes it (install, cp,
+# tee, redirect...), outside the rollback snapshots and the block that
+# retires the old location-level copies.
+confd_installs=$(awk '/# BEGIN retire-stale-confd-snippets/{skip=1} /# END retire-stale-confd-snippets/{skip=0; next} !skip' "$DEPLOY_SH" |
+  grep -vE '^[[:space:]]*(#|snapshot_node[[:space:]])' |
+  grep -oE '/etc/nginx/conf[.]d/[^[:space:]"'"'"';|)]*' |
   sed 's|.*/etc/nginx/conf[.]d/||' | sort -u | tr '\n' ' ')
 if [ "$confd_installs" != "stats-security-headers.conf stats-shared.conf " ]; then
-  echo "FAIL: deploy installs into /etc/nginx/conf.d/ more than the http-safe stats files: $confd_installs" >&2
+  echo "FAIL: deploy writes into /etc/nginx/conf.d/ more than the http-safe stats files: $confd_installs" >&2
   exit 1
 fi
+grep -q '# BEGIN retire-stale-confd-snippets' "$DEPLOY_SH" && grep -q '# END retire-stale-confd-snippets' "$DEPLOY_SH" ||
+  { echo "FAIL: deploy retire-block markers missing" >&2; exit 1; }
 bad_sechdr=$(grep -vE '^[[:space:]]*(#|$)|^[[:space:]]*add_header[[:space:]]' "$DIST_DIR/nginx-snippets/stats-security-headers.conf" || true)
 if [ -n "$bad_sechdr" ]; then
   echo "FAIL: stats-security-headers.conf is loaded at http level and must hold only add_header lines:" >&2
@@ -517,10 +524,14 @@ if [ "$ACAO_N" -ne 1 ]; then fail "non-stats vhost: expected the upstream's sing
 if ! grep -qi '^access-control-allow-origin: https://upstream.example' "$TMP/other.h"; then fail "leak: non-stats vhost hid or replaced the upstream's Access-Control-Allow-Origin"; fi
 if ! grep -qi '^x-content-type-options: nosniff' "$TMP/other.h"; then fail "non-stats vhost lost the host-wide nosniff default"; fi
 # 700 Authorization-bearing requests from one client: above the 600-burst
-# stats_keyed ceiling, so a leaked limit would 503 some of them.
+# stats_keyed ceiling, so a leaked limit would reject some of them (429 or 503).
 OTHER_CODES=$(seq 1 700 | xargs -P 16 -I{} curl -s -o /dev/null -w '%{http_code}\n' \
   -H 'Authorization: Bearer mpk_leakcheck' "${OTHER}/v1/stats/leaderboard" | sort | uniq -c | tr '\n' ' ')
-if echo "$OTHER_CODES" | grep -q ' 503'; then fail "leak: stats_keyed limit applied on a non-stats vhost ($OTHER_CODES)"; fi
+if echo "$OTHER_CODES" | grep -qE ' (429|503) '; then fail "leak: stats_keyed limit applied on a non-stats vhost ($OTHER_CODES)"; fi
+# More 200s than the 600 burst, so the ceiling was really crossed (a few
+# local connection resets, curl 000, are not a limit).
+OTHER_OK=$(echo "$OTHER_CODES" | grep -oE '[0-9]+ 200( |$)' | awk '{print $1}')
+[ "${OTHER_OK:-0}" -gt 600 ] || fail "non-stats vhost: expected over 600 x 200, got ($OTHER_CODES)"
 [ "$FAIL" -eq 0 ] && ok "no stats snippet leaks onto a non-stats vhost ($OTHER_CODES)"
 
 if [ "$FAIL" -ne 0 ]; then exit 1; fi

@@ -7907,6 +7907,7 @@ var gatewayEmittedErrorCodes = []string{
 	"notification_settings_unavailable", "invalid_notification_settings",
 	"balance_alerts_unavailable", "alert_test_rate_limited", "invalid_webhook_url", "invalid_threshold", "webhook_not_configured",
 	"stripe_unavailable", "stripe_upstream_error", "invalid_amount", "invalid_auto_recharge", "invalid_livemode", "customer_mismatch", "no_payment_method", "stripe_account_frozen",
+	"plans_unavailable", "unlimited_sign_in_required",
 	"api_keys_unavailable", "invalid_budget", "invalid_allowed_models", "invalid_default_trust_tier", "invalid_budget_interval", "invalid_spend_alert",
 	"key_budget_locked", "key_budget_rotation_blocked", "key_budgets_unavailable", "model_not_allowed_for_key",
 	"activity_unavailable", "activity_rate_limited", "ambiguous_key_id",

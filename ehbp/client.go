@@ -71,7 +71,7 @@ func WithHTTPClient(c *http.Client) Option {
 	}
 }
 
-// WithKeysQuery appends a raw query string (e.g. "model=deepseek-v4.1-flash-uncensored-tee")
+// WithKeysQuery appends a raw query string (e.g. "model=deepseek-v4.1-flash-1214-uncensored-tee")
 // when fetching /.well-known/hpke-keys.
 func WithKeysQuery(rawQuery string) Option {
 	return func(t *Transport) {

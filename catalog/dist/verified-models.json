@@ -219,6 +219,36 @@
       }
     },
     {
+      "id": "deepseek-v4.1-flash-1214-uncensored-tee",
+      "public_id": "deepseek-v4.1-flash-1214-uncensored-tee",
+      "display_name": "DeepSeek V4.1 Flash 1214 Uncensored TEE",
+      "owned_by": "deepseek",
+      "created": 1796856677,
+      "aliases": [],
+      "status": "active",
+      "trust_tier": "tee",
+      "uncensored": true,
+      "context_window": 1048576,
+      "max_output_tokens": 131072,
+      "capabilities": {
+        "vision": true,
+        "tools": true,
+        "custom_tools": false,
+        "reasoning": true,
+        "supported_reasoning_efforts": [
+          "low",
+          "medium",
+          "high"
+        ],
+        "reasoning_effort_map": {},
+        "reasoning_field": "reasoning_content",
+        "response_format": true
+      },
+      "verification": {
+        "status": "unverified"
+      }
+    },
+    {
       "id": "deepseek/deepseek-v4-flash",
       "public_id": "deepseek-v4-flash",
       "display_name": "DeepSeek V4 Flash",
@@ -491,7 +521,7 @@
       "owned_by": "deepseek",
       "created": 1796856677,
       "aliases": [],
-      "status": "active",
+      "status": "deprecated",
       "trust_tier": "tee",
       "uncensored": true,
       "context_window": 1048576,
@@ -511,9 +541,7 @@
         "response_format": true
       },
       "verification": {
-        "status": "verified",
-        "verified_at": "2026-12-10T02:22:45Z",
-        "probe_evidence": "https://github.com/MalibuAI/malibu-core/actions/runs/48455703343"
+        "status": "unverified"
       }
     },
     {

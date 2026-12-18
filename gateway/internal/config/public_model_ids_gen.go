@@ -52,6 +52,7 @@ var catalogKeyToPublicID = map[string]string{
 	"anthropic/claude-sonnet-5":                                "claude-sonnet-5",
 	"anthropic/claude-sonnet-5.5":                              "claude-sonnet-5.5",
 	"cognitivecomputations/dolphin-mistral-24b-venice-edition": "dolphin-mistral-24b-venice",
+	"deepseek-v4.1-flash-1214-uncensored-tee":                  "deepseek-v4.1-flash-1214-uncensored-tee",
 	"deepseek/deepseek-v4-flash":                               "deepseek-v4-flash",
 	"deepseek/deepseek-v4-flash-abliterated":                   "deepseek-v4-flash-abliterated",
 	"deepseek/deepseek-v4-pro":                                 "deepseek-v4-pro",

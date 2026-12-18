@@ -189,7 +189,7 @@ def build_weight_manifest(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Generate reproducible dm-verity model weight manifest.")
-    parser.add_argument("--model-id", required=True, help="Canonical model ID (e.g. deepseek/deepseek-v4.1-flash-uncensored-tee)")
+    parser.add_argument("--model-id", required=True, help="Canonical model ID (e.g. deepseek-v4.1-flash-1214-uncensored-tee)")
     parser.add_argument("--hf-revision", required=True, help="Pinned HuggingFace git commit SHA (7-40 hex)")
     parser.add_argument("--model-dir", required=True, type=Path, help="Directory containing model weights")
     parser.add_argument("--build-image", action="store_true", help="Also build squashfs + dm-verity hash tree (Linux)")

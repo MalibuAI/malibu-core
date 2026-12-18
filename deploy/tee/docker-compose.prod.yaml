@@ -264,8 +264,13 @@ x-malibu-templates:
       api_key: env:MALIBU_ROUTER_API_KEY
       cache_key_secret: env:MALIBU_ROUTER_CACHE_SECRET
       timeout_s: 120
-      max_concurrency: 16
-      per_model_concurrency: 8
+      # Routed slots (SPEC-006-R030 item 5): 32 in flight, 16 per model.
+      # A request that finds no free slot waits up to 5 s in a FIFO queue of
+      # at most 32 before the usual 429 routed_backend_busy.
+      max_concurrency: 32
+      per_model_concurrency: 16
+      slot_queue_max_wait_ms: 5000
+      slot_queue_max_depth: 32
       # Image jobs per gateway instance (SPEC-006 section 5.13). One account
       # may hold a quarter: 16 gives 4, so a 4-image batch fits in one account.
       # Measured here: config-init drops it from ROUTER_BACKEND_MODELS_YAML_B64.
@@ -596,9 +601,9 @@ services:
       driver: none
 
   gateway:
-    # image-source-commit: 4935dc780d398eaec65b357eb04a79d7b4846336
-    # image-inputs-id: a18beef97706c749c5eb202d7afce3790b2cba07636630acf303f5c1f75e6aab
-    image: &gateway_image ghcr.io/malibuai/malibu-core-gateway@sha256:ca2ee3a942b4b98b7f437ab6f53ac2b7f5aa27dfb3252a768b0a842b4f2ef340
+    # image-source-commit: 093dc8bd9a3ab5d9072c55f38d5b05a3f52b0b68
+    # image-inputs-id: 10e259fff6ab9b8bb45a86fa8f602122dd782dd6f88f65fd55198c89d908b61c
+    image: &gateway_image ghcr.io/malibuai/malibu-core-gateway@sha256:72fda57f75f2125fb109e41fd60e743f13cc10627b7fccaa02b75dfa44f896f7
     command: ["-config", "/etc/malibu/gateway.yaml"]
     depends_on:
       config-init:
@@ -690,9 +695,9 @@ services:
       driver: none
 
   tee-router:
-    # image-source-commit: 4935dc780d398eaec65b357eb04a79d7b4846336
-    # image-inputs-id: a18beef97706c749c5eb202d7afce3790b2cba07636630acf303f5c1f75e6aab
-    image: ghcr.io/malibuai/malibu-core-tee-router@sha256:21f623a7dcd4954315128839c3b96d8963bc447673d0e31b7c8c9ae3d334a951
+    # image-source-commit: 093dc8bd9a3ab5d9072c55f38d5b05a3f52b0b68
+    # image-inputs-id: 10e259fff6ab9b8bb45a86fa8f602122dd782dd6f88f65fd55198c89d908b61c
+    image: ghcr.io/malibuai/malibu-core-tee-router@sha256:551b3cf03db03da891e129efb2ae34a0a55fac32d97f1e118fb530e220613ce8
     depends_on:
       netns:
         condition: service_started
@@ -708,7 +713,7 @@ services:
       TEE_ROUTER_STRICT_ZDR: "true"
       TEE_ROUTER_TDX_QUOTE_SOCKET: /var/run/dstack.sock
       TEE_ROUTER_CONFINEMENT_HASH: c01ac14c46d0058f8e4dfedd410f307f70db977216c51ec5fd372205103648ce
-      TEE_ROUTER_BINARY_ZDR_PROOF_SHA256: 5458db6c8a7fe6929576fd5dada27a16458a7958185aaf09c1da8e38f72b16dc
+      TEE_ROUTER_BINARY_ZDR_PROOF_SHA256: 5c8b350a0df634f786d77b30b19d79e4de1730e412b4db5828cfca685b8b7918
     volumes:
       - type: bind
         source: /var/run/dstack.sock

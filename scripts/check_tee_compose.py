@@ -100,7 +100,8 @@ GATEWAY_CONFIG_KEYS = {
     "router_backend.models[].ehbp_inbound_token", "router_backend.models[].ehbp_upstream_url",
     "router_backend.models[].id", "router_backend.models[].max_output_tokens", "router_backend.models[].owned_by",
     "router_backend.models[].reasoning", "router_backend.models[].response_format", "router_backend.models[].tools",
-    "router_backend.models[].upstream_id", "router_backend.per_model_concurrency", "router_backend.timeout_s",
+    "router_backend.models[].upstream_id", "router_backend.per_model_concurrency",
+    "router_backend.slot_queue_max_depth", "router_backend.slot_queue_max_wait_ms", "router_backend.timeout_s",
     "storage", "storage.db_path", "storage.driver",
 }
 GATEWAY_PINNED_VALUES: dict[tuple[str, ...], Any] = {
@@ -1188,8 +1189,13 @@ x-malibu-templates:
       base_url: "@@ROUTER_BACKEND_BASE_URL@@"
       api_key: env:MALIBU_ROUTER_API_KEY
       timeout_s: 120
-      max_concurrency: 16
-      per_model_concurrency: 8
+      # Routed slots (SPEC-006-R030 item 5): 32 in flight, 16 per model.
+      # A request that finds no free slot waits up to 5 s in a FIFO queue of
+      # at most 32 before the usual 429 routed_backend_busy.
+      max_concurrency: 32
+      per_model_concurrency: 16
+      slot_queue_max_wait_ms: 5000
+      slot_queue_max_depth: 32
       breaker_failure_threshold: 5
       breaker_cooldown_s: 30
       models:

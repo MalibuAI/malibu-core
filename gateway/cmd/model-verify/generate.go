@@ -107,17 +107,7 @@ func BuildVerifiedModels(reg *Registry) ([]byte, error) {
 			Capabilities:    caps,
 			Verification:    verification{Status: "unverified"},
 		}
-		if sv := m.Serving; sv != nil {
-			src := sv.PrecisionSource
-			if src == "" {
-				src = "unknown"
-			}
-			vm.Serving = &servingDoc{
-				Quantization:    sv.Quantization,
-				Quantizations:   append([]string(nil), sv.Quantizations...),
-				PrecisionSource: src,
-			}
-		}
+		vm.Serving = servingDocFor(m)
 		if m.Verification != nil {
 			vm.Verification = verification{Status: "verified", VerifiedAt: m.Verification.VerifiedAt, ProbeEvidence: m.Verification.ProbeEvidence}
 		}
@@ -191,12 +181,17 @@ func Artifacts(reg *Registry) (map[string][]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	sp, err := BuildServingPrecisionGo(reg)
+	if err != nil {
+		return nil, err
+	}
 	return map[string][]byte{
 		distDir + "/" + verifiedModelsFile: vm,
 		distDir + "/" + routerMetadataFile: rm,
 		distDir + "/" + publicIDMapFile:    pm,
 		gatewayPublicIDsFile:               gw,
 		coordinatorPublicIDsFile:           co,
+		gatewayServingPrecisionFile:        sp,
 		publicIDLockFile:                   lock,
 	}, nil
 }

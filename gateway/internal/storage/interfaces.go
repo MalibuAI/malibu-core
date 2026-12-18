@@ -44,6 +44,12 @@ type AccountStore interface {
 	ReservePublicIssuance(ctx context.Context, reservation PublicIssuanceReservation) error
 }
 
+// KeyValidator looks up an API key by its hash. The read-only database
+// handle implements it, so key validation needs no writer connection.
+type KeyValidator interface {
+	ValidateAPIKeyHash(ctx context.Context, keyHash []byte) (KeyValidation, error)
+}
+
 type KeyStore interface {
 	CreateAPIKey(ctx context.Context, key APIKey) error
 	ValidateAPIKeyHash(ctx context.Context, keyHash []byte) (KeyValidation, error)

@@ -316,6 +316,7 @@ type Store interface {
 type ReadStore interface {
 	routingIdentityLookup
 	storage.ExplorerStore
+	storage.KeyValidator
 	LookupAccount(ctx context.Context, accountID string) (storage.Account, error)
 	DailyUsage(ctx context.Context, accountID, windowDate string) (int64, int64, error)
 	ListAPIKeys(ctx context.Context, accountID string) ([]storage.APIKeySummary, error)

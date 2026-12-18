@@ -375,6 +375,15 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			readLimit = ehbpLimit
 		}
 	}
+	// A declared length over the outer limit is refused before any of the
+	// body is buffered. The account request rate is still checked after the
+	// read: only the body shows whether this is relay-blind traffic, which
+	// must not consume the plaintext rate bucket.
+	if r.ContentLength > readLimit {
+		drainOversizeRequestBody(w, r.Body, 0)
+		writeError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "request_too_large", "Request body too large")
+		return
+	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, readLimit+1))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Could not read request body")

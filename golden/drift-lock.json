@@ -3,7 +3,7 @@
   "paths": {
     "buyer-auth": {
       "spec_file": "golden/specs/buyer-auth.spec.json",
-      "spec_sha256": "84041d9277fd19995d487607bdea94174454abc77e090aff03d886eceb992248",
+      "spec_sha256": "82e849d00d8dce87566ae6d892f783f6a7d73180bf117dcc8b41adc6e491c07b",
       "broken_config": "golden/specs/buyer-auth.broken.json",
       "broken_sha256": "ef255780de884b7700458cba5be4fe0e70b0db9f7b2d85d03c98223b916e05f8",
       "modeled_files": [
@@ -49,7 +49,7 @@
     },
     "inference-loop": {
       "spec_file": "golden/specs/inference-loop.spec.json",
-      "spec_sha256": "d6e553dcfad0234d104a0b6888d5d22a05de5f505e250a81dda3330d3f34aa0e",
+      "spec_sha256": "7fb15517444964e0d1b98cc81c9be17eef382a00f5f400b5794f2cfa5d3166f0",
       "broken_config": "golden/specs/inference-loop.broken.json",
       "broken_sha256": "8da9771398d2f8423cf12de46a38f1555dc3f7e76ad99d3410c08a2156d0bf75",
       "modeled_files": [

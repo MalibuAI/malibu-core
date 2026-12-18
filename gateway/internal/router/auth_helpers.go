@@ -148,7 +148,7 @@ func (s *Server) shouldPersistInternalHeaderAudit(r *http.Request) bool {
 	if strings.HasPrefix(bearerTok, walletSessionBearerPrefix) {
 		return s.hasActiveWalletSession(r.Context(), bearerTok)
 	}
-	validation, err := s.keyMgr.Validate(r.Context(), s.store, bearerTok)
+	validation, err := s.keyMgr.Validate(r.Context(), s.readStore(), bearerTok)
 	return err == nil && validation.Active && validation.KeyStatus != "revoked" && validation.AccountStatus != "blocked"
 }
 
@@ -754,7 +754,10 @@ func (s *Server) requireBearer(w http.ResponseWriter, r *http.Request) (storage.
 		writeError(w, http.StatusForbidden, "permission_error", "seller_key_not_for_inference", "Seller keys (ml_seller_) can only use /v1/seller/* routes; use an account API key here")
 		return storage.KeyValidation{}, false
 	}
-	validation, err := s.keyMgr.Validate(r.Context(), s.store, token)
+	// Key validation reads through the read-only handle (WAL readers), not
+	// the single writer connection, so it never queues behind writes and
+	// still sees every committed revocation at once.
+	validation, err := s.keyMgr.Validate(r.Context(), s.readStore(), token)
 	if errors.Is(err, storage.ErrNotFound) {
 		writeError(w, http.StatusUnauthorized, "authentication_error", "invalid_api_key", "Invalid API key")
 		return storage.KeyValidation{}, false

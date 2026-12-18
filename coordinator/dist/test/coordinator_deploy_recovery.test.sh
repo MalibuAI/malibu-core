@@ -276,6 +276,20 @@ grep -qx 'start stats-inventory-sync.timer' "$SYSTEMCTL_LOG" || fail "active sta
 grep -qx 'start stats-billing-mirror.service' "$SYSTEMCTL_LOG" || fail "active stats service state was not restored"
 grep -qx 'try-reload-or-restart nginx' "$SYSTEMCTL_LOG" || fail "restored nginx graph was not reloaded"
 
+# A host already on the snippets/ layout before the failed deploy: its
+# snippets/ files are restored from the snapshot, not removed.
+seed_transaction
+for nginx_file in stats-cors-429.conf stats-proxy-public.conf stats-proxy-partner.conf; do
+  printf 'old-snippets-%s' "$nginx_file" >"$ROLLBACK/snippets-$nginx_file"
+  touch "$ROLLBACK/had-nginx-snippets-${nginx_file%.conf}"
+done
+run_recover
+for nginx_file in stats-cors-429.conf stats-proxy-public.conf stats-proxy-partner.conf; do
+  [ "$(cat "$NGINX_ROOT/snippets/$nginx_file")" = "old-snippets-$nginx_file" ] ||
+    fail "prior snippets/$nginx_file was not restored on rollback"
+done
+rm -f "$NGINX_ROOT/snippets/"*.conf
+
 seed_transaction
 rm -f "$ROLLBACK/macprovider-coordinator.wants" "$ROLLBACK/had-wants-link"
 run_recover

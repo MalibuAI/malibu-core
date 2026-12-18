@@ -40,9 +40,8 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 DIST_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 # Static guard (runs without docker): the stats_keyed trusted-client map
-# matches $remote_addr and the partner limit is inherited by every vhost on
-# the host, so no shipped nginx config may derive $remote_addr from a
-# forwarded header (SPEC-017 §5.6 v0.2.9).
+# matches $remote_addr, so no shipped nginx config may derive $remote_addr
+# from a forwarded header (SPEC-017 §5.6 v0.2.9).
 realip_hits=$(grep -rnE '^[[:space:]]*(real_ip_header|set_real_ip_from|real_ip_recursive)[[:space:]]' \
   "$DIST_DIR" --include='*.conf' 2>/dev/null || true)
 if [ -n "$realip_hits" ]; then
@@ -51,6 +50,32 @@ if [ -n "$realip_hits" ]; then
   exit 1
 fi
 echo "ok: no shipped nginx config uses real_ip (stats_keyed trusted-client match is the socket peer)"
+
+# Static guard (runs without docker): nginx includes conf.d/*.conf at
+# http {} level, so whatever the deploy puts there applies to every vhost on
+# the host (SPEC-017 §5.6 v0.2.10). Only the http-context declarations and
+# the pure add_header security-header default may go there.
+DEPLOY_SH="$DIST_DIR/deploy-station-vps.sh"
+confd_installs=$(grep -oE 'install -o root -g root -m 0644 [^ ]+ /etc/nginx/conf[.]d/[A-Za-z0-9._-]+' "$DEPLOY_SH" |
+  sed 's|.*/etc/nginx/conf[.]d/||' | sort -u | tr '\n' ' ')
+if [ "$confd_installs" != "stats-security-headers.conf stats-shared.conf " ]; then
+  echo "FAIL: deploy installs into /etc/nginx/conf.d/ more than the http-safe stats files: $confd_installs" >&2
+  exit 1
+fi
+bad_sechdr=$(grep -vE '^[[:space:]]*(#|$)|^[[:space:]]*add_header[[:space:]]' "$DIST_DIR/nginx-snippets/stats-security-headers.conf" || true)
+if [ -n "$bad_sechdr" ]; then
+  echo "FAIL: stats-security-headers.conf is loaded at http level and must hold only add_header lines:" >&2
+  echo "$bad_sechdr" >&2
+  exit 1
+fi
+bad_vhost_inc=$(grep -nE '^[[:space:]]*include[[:space:]]+/etc/nginx/conf[.]d/' "$DIST_DIR"/nginx-*.conf |
+  grep -vE 'conf[.]d/stats-security-headers[.]conf;' || true)
+if [ -n "$bad_vhost_inc" ]; then
+  echo "FAIL: vhost templates must include location-level stats snippets from /etc/nginx/snippets/:" >&2
+  echo "$bad_vhost_inc" >&2
+  exit 1
+fi
+echo "ok: conf.d gets only http-safe stats files; vhosts include location snippets from snippets/"
 
 if ! command -v docker >/dev/null 2>&1; then
   echo "SKIP: docker not available locally; CI runs this test"
@@ -98,7 +123,7 @@ cp "$DIST_DIR/nginx-snippets/stats-shared.conf"           "$TMP/conf.d/stats-sha
 cp "$DIST_DIR/nginx-snippets/stats-security-headers.conf" "$TMP/conf.d/stats-security-headers.conf"
 # Location-level snippets go where the deploy installs them: snippets/,
 # not conf.d/ (which nginx includes at http {} level).
-cp "$DIST_DIR/nginx-snippets/cors-429.conf"               "$TMP/snippets/stats-cors-429.conf"
+cp "$DIST_DIR/nginx-snippets/stats-cors-429.conf"         "$TMP/snippets/stats-cors-429.conf"
 cp "$DIST_DIR/nginx-snippets/stats-proxy-public.conf"     "$TMP/snippets/stats-proxy-public.conf"
 cp "$DIST_DIR/nginx-snippets/stats-proxy-partner.conf"    "$TMP/snippets/stats-proxy-partner.conf"
 
@@ -214,7 +239,8 @@ class H(http.server.BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Cache-Control", "public, max-age=30, s-maxage=30")
-        self.send_header("Access-Control-Allow-Origin", "*")
+        # Distinct from the edge's "*", so a test can tell whose header it sees.
+        self.send_header("Access-Control-Allow-Origin", "https://upstream.example")
         self.end_headers()
         self.wfile.write(b'{"projection":"public"}')
     def log_message(self, fmt, *args): pass
@@ -307,6 +333,7 @@ OVERVIEW_HDRS=$(curl -s -i "${BASE}/v1/stats/overview")
 if ! grep -q '^HTTP/1.1 200' <<<"$OVERVIEW_HDRS"; then fail "CORS dedup: /overview did not return 200: $(head -1 <<<"$OVERVIEW_HDRS")"; fi
 ACAO_COUNT=$(grep -ci '^Access-Control-Allow-Origin:' <<<"$OVERVIEW_HDRS")
 if [ "$ACAO_COUNT" -ne 1 ]; then fail "CORS dedup: /overview must carry exactly one ACAO; got $ACAO_COUNT"; fi
+if ! grep -qiE '^Access-Control-Allow-Origin: \*' <<<"$OVERVIEW_HDRS"; then fail "CORS dedup: /overview must carry the edge's ACAO *, not the upstream's"; fi
 if grep -qi '^X-Stats-Rate-Limit:' <<<"$OVERVIEW_HDRS"; then fail "CORS dedup: /overview 200 must not carry X-Stats-Rate-Limit"; fi
 [ "$FAIL" -eq 0 ] && ok "CORS dedup: /overview 200 carries exactly one Access-Control-Allow-Origin"
 
@@ -483,6 +510,7 @@ if grep -qi '^retry-after:' "$TMP/other.h"; then fail "leak: Retry-After on a no
 if grep -qi '^x-stats-rate-limit:' "$TMP/other.h"; then fail "leak: X-Stats-Rate-Limit on a non-stats vhost"; fi
 ACAO_N=$(grep -ci '^access-control-allow-origin:' "$TMP/other.h")
 if [ "$ACAO_N" -ne 1 ]; then fail "non-stats vhost: expected the upstream's single Access-Control-Allow-Origin, got $ACAO_N"; fi
+if ! grep -qi '^access-control-allow-origin: https://upstream.example' "$TMP/other.h"; then fail "leak: non-stats vhost hid or replaced the upstream's Access-Control-Allow-Origin"; fi
 if ! grep -qi '^x-content-type-options: nosniff' "$TMP/other.h"; then fail "non-stats vhost lost the host-wide nosniff default"; fi
 # 700 Authorization-bearing requests from one client: above the 600-burst
 # stats_keyed ceiling, so a leaked limit would 503 some of them.

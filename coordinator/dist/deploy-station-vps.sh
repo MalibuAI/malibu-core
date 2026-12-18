@@ -715,7 +715,7 @@ TCP_BBR_MODULES_LOAD="$PINNED_DIST_DIR/modules-load.d/tcp_bbr.conf"
 # installed below alongside the coordinator vhost.
 NGINX_STATS_SHARED="$PINNED_DIST_DIR/nginx-snippets/stats-shared.conf"
 NGINX_STATS_SECHEADERS="$PINNED_DIST_DIR/nginx-snippets/stats-security-headers.conf"
-NGINX_STATS_CORS_429="$PINNED_DIST_DIR/nginx-snippets/cors-429.conf"
+NGINX_STATS_CORS_429="$PINNED_DIST_DIR/nginx-snippets/stats-cors-429.conf"
 NGINX_STATS_PROXY_PUBLIC="$PINNED_DIST_DIR/nginx-snippets/stats-proxy-public.conf"
 NGINX_STATS_PROXY_PARTNER="$PINNED_DIST_DIR/nginx-snippets/stats-proxy-partner.conf"
 NGINX_STATS_SITE="$PINNED_DIST_DIR/nginx-stats.malibu.tech.conf"
@@ -4273,14 +4273,23 @@ $SSH "set -e
   flock -s 8
   rm -f /etc/nginx/sites-available/$DOMAIN.full
   # Retire the old conf.d/ copies of the location-level stats snippets once
-  # no enabled vhost or conf.d file still includes them by that path (a
-  # domain that kept its ACME stub this run keeps its old vhost). While any
-  # reference remains the old copy stays, so nginx -t still passes.
+  # the loaded config (nginx -T: nginx.conf and every file it includes) has
+  # no include of them by absolute or conf.d-relative path. A domain that
+  # kept its ACME stub this run, or a host-local vhost, may still include
+  # one: that copy stays, refreshed from this deploy, so nginx -t passes.
+  # If nginx -T fails nothing is removed.
+  _nginx_dump=\$(nginx -T 2>/dev/null) || _nginx_dump=KEEP_ALL
   for _stale in cors-429.conf stats-proxy-public.conf stats-proxy-partner.conf; do
     _stale_path=/etc/nginx/conf.d/\$_stale
     [ -e \"\$_stale_path\" ] || continue
-    if grep -RlsF -- \"\$_stale_path\" /etc/nginx/sites-enabled /etc/nginx/conf.d >/dev/null; then
-      echo \"  WARN: keeping \$_stale_path: an enabled vhost still includes it\" >&2
+    case \"\$_stale\" in
+      cors-429.conf) _fresh=$DEPLOY_TMP/nginx-stats-cors-429.conf ;;
+      *) _fresh=$DEPLOY_TMP/nginx-\$_stale ;;
+    esac
+    if [ \"\$_nginx_dump\" = KEEP_ALL ] ||
+      printf '%s\n' \"\$_nginx_dump\" | grep -Eq \"^[[:space:]]*include[[:space:]]+(/etc/nginx/)?conf[.]d/\$_stale[[:space:]]*;\"; then
+      echo \"  WARN: keeping \$_stale_path (still included); its http-level effects remain until that include is repointed to /etc/nginx/snippets/\" >&2
+      install -o root -g root -m 0644 \"\$_fresh\" \"\$_stale_path\"
     else
       rm -f \"\$_stale_path\"
     fi

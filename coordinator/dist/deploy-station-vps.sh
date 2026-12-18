@@ -3405,6 +3405,9 @@ $SSH "set -e
   snapshot_node /etc/nginx/conf.d/cors-429.conf cors-429.conf had-nginx-stats-cors-429
   snapshot_node /etc/nginx/conf.d/stats-proxy-public.conf stats-proxy-public.conf had-nginx-stats-proxy-public
   snapshot_node /etc/nginx/conf.d/stats-proxy-partner.conf stats-proxy-partner.conf had-nginx-stats-proxy-partner
+  snapshot_node /etc/nginx/snippets/stats-cors-429.conf snippets-stats-cors-429.conf had-nginx-snippets-stats-cors-429
+  snapshot_node /etc/nginx/snippets/stats-proxy-public.conf snippets-stats-proxy-public.conf had-nginx-snippets-stats-proxy-public
+  snapshot_node /etc/nginx/snippets/stats-proxy-partner.conf snippets-stats-proxy-partner.conf had-nginx-snippets-stats-proxy-partner
   snapshot_node /etc/nginx/sites-available/$DOMAIN nginx-coordinator.site had-nginx-coordinator-site
   snapshot_node /etc/nginx/sites-available/$STATS_DOMAIN nginx-stats.site had-nginx-stats-site
   snapshot_node /etc/nginx/sites-enabled/$DOMAIN nginx-coordinator.enabled had-nginx-coordinator-enabled
@@ -4232,9 +4235,13 @@ $SSH "set -e
   flock -s 8
   install -o root -g root -m 0644 $DEPLOY_TMP/nginx-stats-shared.conf /etc/nginx/conf.d/stats-shared.conf
   install -o root -g root -m 0644 $DEPLOY_TMP/nginx-stats-security-headers.conf /etc/nginx/conf.d/stats-security-headers.conf
-  install -o root -g root -m 0644 $DEPLOY_TMP/nginx-stats-cors-429.conf /etc/nginx/conf.d/cors-429.conf
-  install -o root -g root -m 0644 $DEPLOY_TMP/nginx-stats-proxy-public.conf /etc/nginx/conf.d/stats-proxy-public.conf
-  install -o root -g root -m 0644 $DEPLOY_TMP/nginx-stats-proxy-partner.conf /etc/nginx/conf.d/stats-proxy-partner.conf
+  # Location-level stats snippets live outside conf.d/: nginx includes
+  # conf.d/*.conf at http {} level, where their limit_req, add_header and
+  # proxy_hide_header lines would reach every vhost on the host.
+  install -d -o root -g root -m 0755 /etc/nginx/snippets
+  install -o root -g root -m 0644 $DEPLOY_TMP/nginx-stats-cors-429.conf /etc/nginx/snippets/stats-cors-429.conf
+  install -o root -g root -m 0644 $DEPLOY_TMP/nginx-stats-proxy-public.conf /etc/nginx/snippets/stats-proxy-public.conf
+  install -o root -g root -m 0644 $DEPLOY_TMP/nginx-stats-proxy-partner.conf /etc/nginx/snippets/stats-proxy-partner.conf
 "
 
 # Install the full TLS vhost ONLY for domains with a valid cert. Domains
@@ -4265,6 +4272,19 @@ $SSH "set -e
   exec 8>/opt/macprovider/.coordinator-deploy-operation.lock
   flock -s 8
   rm -f /etc/nginx/sites-available/$DOMAIN.full
+  # Retire the old conf.d/ copies of the location-level stats snippets once
+  # no enabled vhost or conf.d file still includes them by that path (a
+  # domain that kept its ACME stub this run keeps its old vhost). While any
+  # reference remains the old copy stays, so nginx -t still passes.
+  for _stale in cors-429.conf stats-proxy-public.conf stats-proxy-partner.conf; do
+    _stale_path=/etc/nginx/conf.d/\$_stale
+    [ -e \"\$_stale_path\" ] || continue
+    if grep -RlsF -- \"\$_stale_path\" /etc/nginx/sites-enabled /etc/nginx/conf.d >/dev/null; then
+      echo \"  WARN: keeping \$_stale_path: an enabled vhost still includes it\" >&2
+    else
+      rm -f \"\$_stale_path\"
+    fi
+  done
   nginx -t
   systemctl reload nginx
 "

@@ -211,8 +211,16 @@ seed_transaction() {
   done
   ln -s ../stats-inventory-sync.timer "$SYSTEMD/timers.target.wants/stats-inventory-sync.timer"
   ln -s ../stats-billing-mirror.timer "$SYSTEMD/timers.target.wants/stats-billing-mirror.timer"
-  for nginx_file in stats-shared.conf stats-security-headers.conf cors-429.conf stats-proxy-public.conf stats-proxy-partner.conf; do
+  for nginx_file in stats-shared.conf stats-security-headers.conf; do
     printf 'new-%s' "$nginx_file" >"$NGINX_ROOT/conf.d/$nginx_file"
+  done
+  # The deploy installs the location-level stats snippets under snippets/
+  # and retires their old conf.d/ copies.
+  rm -f "$NGINX_ROOT/conf.d/cors-429.conf" "$NGINX_ROOT/conf.d/stats-proxy-public.conf" \
+    "$NGINX_ROOT/conf.d/stats-proxy-partner.conf"
+  mkdir -p "$NGINX_ROOT/snippets"
+  for nginx_file in stats-cors-429.conf stats-proxy-public.conf stats-proxy-partner.conf; do
+    printf 'new-%s' "$nginx_file" >"$NGINX_ROOT/snippets/$nginx_file"
   done
   printf new-coordinator-site >"$NGINX_ROOT/sites-available/coordinator.malibu.tech"
   printf new-stats-site >"$NGINX_ROOT/sites-available/stats.malibu.tech"
@@ -246,6 +254,12 @@ run_recover
 [ -L "$SYSTEMD/timers.target.wants/stats-inventory-sync.timer" ] || fail "prior stats timer enablement was not restored"
 [ ! -e "$SYSTEMD/timers.target.wants/stats-billing-mirror.timer" ] || fail "new stats timer enablement was not removed"
 [ "$(cat "$NGINX_ROOT/conf.d/stats-shared.conf")" = old-stats-shared.conf ] || fail "nginx snippet was not restored"
+for nginx_file in cors-429.conf stats-proxy-public.conf stats-proxy-partner.conf; do
+  [ "$(cat "$NGINX_ROOT/conf.d/$nginx_file")" = "old-$nginx_file" ] || fail "retired conf.d stats snippet $nginx_file was not restored"
+done
+for nginx_file in stats-cors-429.conf stats-proxy-public.conf stats-proxy-partner.conf; do
+  [ ! -e "$NGINX_ROOT/snippets/$nginx_file" ] || fail "new snippets/$nginx_file was not removed on rollback"
+done
 [ "$(cat "$NGINX_ROOT/sites-available/coordinator.malibu.tech")" = old-coordinator-site ] || fail "coordinator nginx site was not restored"
 [ ! -e "$NGINX_ROOT/sites-enabled/stats.malibu.tech" ] || fail "new stats nginx enablement was not removed"
 grep -qx -- "--restore=$ROLLBACK/request-log-db.acl" "$SETFACL_LOG" || fail "request-log ACL was not restored"

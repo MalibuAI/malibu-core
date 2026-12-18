@@ -4102,19 +4102,33 @@ func (c Config) Validate() error {
 		return err
 	}
 	if len(c.Billing.RoutedRateCard) > 0 {
-		rewardsKeys := make(map[string]string, len(c.Rewards.RateCard)*2)
+		// Every rewards key claiming a token, so the result never depends on
+		// map iteration order.
+		rewardsKeys := make(map[string][]string, len(c.Rewards.RateCard)*2)
 		for rk := range c.Rewards.RateCard {
 			if rk == "default" {
 				continue
 			}
 			lowerRK := strings.ToLower(strings.TrimSpace(rk))
-			rewardsKeys[lowerRK] = rk
-			rewardsKeys[strings.TrimPrefix(lowerRK, "malibu/")] = rk
-		}
-		for model := range c.Billing.RoutedRateCard {
-			if rk, ok := rewardsKeys[model]; ok {
-				return fmt.Errorf("billing.routed_rate_card.%s collides with rewards.rate_card.%s", model, rk)
+			rewardsKeys[lowerRK] = append(rewardsKeys[lowerRK], rk)
+			if stripped := strings.TrimPrefix(lowerRK, "malibu/"); stripped != lowerRK {
+				rewardsKeys[stripped] = append(rewardsKeys[stripped], rk)
 			}
+		}
+		for model, routedEntry := range c.Billing.RoutedRateCard {
+			claimants := rewardsKeys[model]
+			if len(claimants) == 0 {
+				continue
+			}
+			// The one tolerated overlap is a routed row identical to the
+			// rewards row of the same key, with no other claimant: the first
+			// step of moving a routed model out of the signed card (prices
+			// unchanged, rewards.rate_card still wins in every lookup).
+			if len(claimants) == 1 && claimants[0] == model && RoutedRateCardEntryIdentical(routedEntry, c.Rewards.RateCard[model]) {
+				continue
+			}
+			sort.Strings(claimants)
+			return fmt.Errorf("billing.routed_rate_card.%s collides with rewards.rate_card.%s", model, claimants[0])
 		}
 	}
 	for model, entry := range c.Rewards.RateCard {

@@ -408,7 +408,7 @@ def applied(source):  # the coordinator's applied-config record (applied_config.
            "overlay_sha256": sha(overlay), "loaded_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f000Z"),
            "source": source, "version": "stub"}
     if not c("record-legacy"):  # #1693 C3 fields (a pre-#1693 coordinator lacks them)
-        rec.update(rate_table_sha256=stubparity.rate_table_sha(stubparity.yaml_rows(config)),
+        rec.update(rate_table_sha256=stubparity.rate_table_sha(stubparity.yaml_rows(config), config),
                    signed_rate_card_sha256=hashlib.sha256(state["files"]["rate-card.json"]).hexdigest(),
                    autotune_release_id=state["version"], billing_snapshot_id=state["snap"])
     os.makedirs(os.path.join(fake, "run/macprovider"), exist_ok=True)
@@ -867,8 +867,13 @@ def yaml_rows(path):
     return _cr["coordinator_credit_rows"](open(path, encoding="utf-8").read())
 def card_rows(path):
     return _cr["pricing_credit_rows"](json.load(open(path))["rows"])
-def rate_table_sha(rows):
-    return hashlib.sha256(json.dumps(rows, sort_keys=True).encode()).hexdigest()
+def rate_table_sha(rows, config_path=None):
+    # Go billing.RateTableDigest of the effective table (rewards rows merged
+    # with billing.routed_rate_card), as the real coordinator reports it.
+    routed = {}
+    if config_path is not None:
+        routed = _cr["parse_coordinator_routed_rate_card"](open(config_path, encoding="utf-8").read())
+    return _cr["go_rate_table_sha256"](_cr["pricing_effective_table"](rows, routed))
 PY
 # Pricing commits on top of COMMIT (same release id, rate-card rows changed):
 #   PRICE_COMMIT   qwen3-32b completion C -> C + 10000 (card + tracked yaml)
@@ -1095,7 +1100,7 @@ print(json.dumps({"ok": not bad, "release_id": m["release_id"], "candidates_sha2
                   "tier2_catalog_id": json.loads(t2)["catalog_id"], "tier2_sha256": hashlib.sha256(t2).hexdigest(),
                   "config_sha256": config_sha, "overlay_sha256": overlay_sha,
                   "previous_loaded": previous_loaded, "admitted": [] if bad else admitted,
-                  "rate_table_sha256": stubparity.rate_table_sha(cand_rows), "signed_rate_card_sha256": hashlib.sha256(open(os.path.join(d, "rate-card.json"), "rb").read()).hexdigest(),
+                  "rate_table_sha256": stubparity.rate_table_sha(cand_rows, config_path), "signed_rate_card_sha256": hashlib.sha256(open(os.path.join(d, "rate-card.json"), "rb").read()).hexdigest(),
                   "model_resolutions": resolutions,
                   "errors": (errors or ["tier2: stub reject"]) if bad else [], "notes": []}))
 sys.exit(1 if bad else 0)

@@ -76,6 +76,108 @@ func TestValidateRoutedRateCardAgainstFeeds(t *testing.T) {
 	}
 }
 
+// TestValidateRoutedRateCardAllowsOnlyIdenticalRewardsOverlap: the first step
+// of moving a routed model out of the signed card puts an identical row in
+// billing.routed_rate_card while rewards.rate_card (and the signed row) still
+// carry it. Only that exact, identical, non-native overlap is tolerated.
+func TestValidateRoutedRateCardAllowsOnlyIdenticalRewardsOverlap(t *testing.T) {
+	candidates := candidateCatalogFeed{
+		Version:       "rel-1",
+		PolicyVersion: "autotune-policy-v1",
+		GeneratedAt:   "2026-07-10T00:00:00Z",
+		Source:        "test",
+		Rows: map[string]candidateRow{
+			"qwen3-8b":                  {ModelID: "mlx-community/Qwen3-8B-4bit", RuntimeStatus: "recommendable"},
+			"google-gemma-4-26b-a4b-it": {ModelID: "mlx-community/gemma-4-26b-a4b-it-4bit", RuntimeStatus: "recommendable"},
+		},
+	}
+	candJSON, err := json.Marshal(candidates)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rewards := runtimeParityRewards(map[string]config.RateCardEntry{
+		"default":                   runtimeParityEntry(100, 100, 200),
+		"qwen3-8b":                  runtimeParityEntry(500, 500, 1000),
+		"google-gemma-4-26b-a4b-it": runtimeParityEntry(700, 700, 1400),
+		"gemma-4-26b-a4b-it":        runtimeParityEntry(700, 700, 1400),
+		"grok-4.7":                  runtimeParityEntry(120000, 30000, 600000),
+		"deepseek/deepseek-v4-pro":  runtimeParityEntry(50000, 10000, 200000),
+	})
+	feeds := runtimeParityFeeds(t, rewards, 1.0)
+	feeds.AutotuneCandidatesJSON = candJSON
+	feeds.AutotuneCandidatesSig = []byte("sig")
+
+	identical := config.RoutedRateCard{
+		"grok-4.7":                 runtimeParityEntry(120000, 30000, 600000),
+		"deepseek/deepseek-v4-pro": runtimeParityEntry(50000, 10000, 200000),
+		"routed-only-model":        runtimeParityEntry(1000, 500, 2000),
+	}
+	if err := ValidateRoutedRateCardAgainstFeeds(feeds, identical, rewards.RateCard); err != nil {
+		t.Fatalf("identical rewards overlap rejected: %v", err)
+	}
+	// Same with no feeds loaded (config-only boot path).
+	if err := ValidateRoutedRateCardAgainstFeeds(AutotuneFeeds{}, identical, rewards.RateCard); err != nil {
+		t.Fatalf("identical rewards overlap rejected without feeds: %v", err)
+	}
+
+	for name, card := range map[string]config.RoutedRateCard{
+		"different prompt rate":     {"grok-4.7": runtimeParityEntry(120001, 30000, 600000)},
+		"different cache-hit rate":  {"grok-4.7": runtimeParityEntry(120000, 30001, 600000)},
+		"different completion rate": {"grok-4.7": runtimeParityEntry(120000, 30000, 600001)},
+		// The rewards row is identical but the key is a native candidate.
+		"identical native candidate": {"qwen3-8b": runtimeParityEntry(500, 500, 1000)},
+		// The rewards row is identical but its alias is also claimed by a
+		// native candidate key: a second claimant is never shadowed.
+		"identical row, shared alias": {"gemma-4-26b-a4b-it": runtimeParityEntry(700, 700, 1400)},
+		// The routed key is the projection key of a rewards row with another
+		// key (grok-4.7 publishes as x-ai/grok-4.7): it is not the tolerated
+		// same-key overlap, so it can never be published next to that row.
+		"identical row at the projection key": {"x-ai/grok-4.7": runtimeParityEntry(120000, 30000, 600000)},
+	} {
+		if err := ValidateRoutedRateCardAgainstFeeds(feeds, card, rewards.RateCard); err == nil || !strings.Contains(err.Error(), "collides with native") {
+			t.Fatalf("%s: expected collision error, got %v", name, err)
+		}
+	}
+
+	// The tolerated overlap is never published twice: grok-4.7's signed row
+	// lives at its projection key x-ai/grok-4.7, and the identical routed row
+	// must not reappear as an unsigned routed row.
+	var card recommendationRateCardResponse
+	if err := json.Unmarshal(feeds.RateCardJSON, &card); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := card.Rows["x-ai/grok-4.7"]; !ok {
+		t.Fatalf("fixture: signed card lacks the projection row: %v", card.Rows)
+	}
+	routedKeys := mergeRoutedRowsIntoCard(&card, rewards, identical)
+	if routedKeys["grok-4.7"] || routedKeys["deepseek/deepseek-v4-pro"] {
+		t.Fatalf("overlap keys re-published as routed: %v", routedKeys)
+	}
+	if _, dup := card.Rows["grok-4.7"]; dup {
+		t.Fatal("overlap key added as a second row")
+	}
+	if !routedKeys["routed-only-model"] {
+		t.Fatalf("routed-only row not published: %v", routedKeys)
+	}
+
+	// A cache-hit rate spelled on one side and omitted on the other is not
+	// the same row (the merged rate-table bytes would differ).
+	var implicit config.RateCardEntry
+	implicit.PromptCreditsPerMtok = 120000
+	implicit.CompletionCreditsPerMtok = 600000
+	explicit := runtimeParityEntry(120000, 120000, 600000)
+	if config.RoutedRateCardEntryIdentical(implicit, explicit) {
+		t.Fatal("implicit and explicit cache-hit rows must not count as identical")
+	}
+	rewardsImplicit := runtimeParityRewards(map[string]config.RateCardEntry{
+		"default":  runtimeParityEntry(100, 100, 200),
+		"grok-4.7": implicit,
+	})
+	if err := ValidateRoutedRateCardAgainstFeeds(AutotuneFeeds{}, config.RoutedRateCard{"grok-4.7": explicit}, rewardsImplicit.RateCard); err == nil {
+		t.Fatal("implicit/explicit cache-hit overlap accepted")
+	}
+}
+
 func TestRateCardProjectsRoutedRowsAndInvalidatesCache(t *testing.T) {
 	rewards := runtimeParityRewards(map[string]config.RateCardEntry{
 		"default":  runtimeParityEntry(100, 100, 200),

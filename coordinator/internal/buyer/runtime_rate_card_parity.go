@@ -160,6 +160,14 @@ func formatFloat(v float64) string { return fmt.Sprintf("%g", v) }
 // billing.routed_rate_card is invalid or collides with rewards.rate_card,
 // a native autotune-candidates.json model (or its exact alias), or a signed
 // rate-card.json row.
+//
+// The one tolerated overlap is the first step of moving a routed model out of
+// the signed card: a routed key k whose every colliding token comes only from
+// rewards.rate_card[k] itself (and the signed row, at k or its projection key,
+// that runtime parity ties to it),
+// where the routed row is identical to rewards.rate_card[k] and k is not a
+// native autotune-candidates.json model. rewards.rate_card wins in every
+// lookup, so prices and the merged rate-table digest are unchanged.
 func ValidateRoutedRateCardAgainstFeeds(feeds AutotuneFeeds, routed config.RoutedRateCard, rewardsRateCard map[string]config.RateCardEntry) error {
 	if len(routed) == 0 {
 		return nil
@@ -168,31 +176,37 @@ func ValidateRoutedRateCardAgainstFeeds(feeds AutotuneFeeds, routed config.Route
 		return err
 	}
 
-	nativeKeys := make(map[string]string)
+	const (
+		srcCandidate = "candidate:"
+		srcSigned    = "signed:"
+		srcRewards   = "rewards:"
+	)
+	// nativeKeys maps every claimed token to ALL of its sources (kind-prefixed
+	// key), so a tolerated overlap can never shadow a second claimant.
+	nativeKeys := make(map[string]map[string]bool)
+	claim := func(token, source string) {
+		if token == "" || token == "default" {
+			return
+		}
+		if nativeKeys[token] == nil {
+			nativeKeys[token] = make(map[string]bool, 1)
+		}
+		nativeKeys[token][source] = true
+	}
 	addNative := func(token, source string) {
 		token = strings.ToLower(strings.TrimSpace(token))
 		if token == "" || token == "default" {
 			return
 		}
-		if _, exists := nativeKeys[token]; !exists {
-			nativeKeys[token] = source
-		}
+		claim(token, source)
 		if norm := billing.NormalizeModelKey(token); norm != "" && norm != "default" {
-			if _, exists := nativeKeys[norm]; !exists {
-				nativeKeys[norm] = source
-			}
+			claim(norm, source)
 		}
 		if target, ok := billing.ExactModelKeyAlias(token); ok && target != "" && target != "default" {
-			if _, exists := nativeKeys[target]; !exists {
-				nativeKeys[target] = source
-			}
+			claim(target, source)
 		}
 		for _, alias := range billing.ModelAliases(token) {
-			if alias != "" && alias != "default" {
-				if _, exists := nativeKeys[alias]; !exists {
-					nativeKeys[alias] = source
-				}
-			}
+			claim(alias, source)
 		}
 	}
 
@@ -202,9 +216,9 @@ func ValidateRoutedRateCardAgainstFeeds(feeds AutotuneFeeds, routed config.Route
 			return fmt.Errorf("routed rate-card parity: malformed autotune-candidates feed: %w", err)
 		}
 		for key, row := range catalog.Rows {
-			addNative(key, key)
+			addNative(key, srcCandidate+key)
 			if row.ModelID != "" {
-				addNative(row.ModelID, key)
+				addNative(row.ModelID, srcCandidate+key)
 			}
 		}
 	}
@@ -215,12 +229,12 @@ func ValidateRoutedRateCardAgainstFeeds(feeds AutotuneFeeds, routed config.Route
 			return fmt.Errorf("routed rate-card parity: malformed signed rate-card feed: %w", err)
 		}
 		for key := range feed.Rows {
-			addNative(key, key)
+			addNative(key, srcSigned+key)
 		}
 	}
 
 	for key := range rewardsRateCard {
-		addNative(key, key)
+		addNative(key, srcRewards+key)
 	}
 
 	keys := make([]string, 0, len(routed))
@@ -229,22 +243,48 @@ func ValidateRoutedRateCardAgainstFeeds(feeds AutotuneFeeds, routed config.Route
 	}
 	sort.Strings(keys)
 	for _, key := range keys {
-		if src, ok := nativeKeys[key]; ok {
-			return fmt.Errorf("billing.routed_rate_card: key %q collides with native catalog model %q", key, src)
-		}
-		if norm := billing.NormalizeModelKey(key); norm != "" {
-			if src, ok := nativeKeys[norm]; ok {
-				return fmt.Errorf("billing.routed_rate_card: key %q collides with native catalog model %q", key, src)
+		rewardsEntry, inRewards := rewardsRateCard[key]
+		identical := inRewards && config.RoutedRateCardEntryIdentical(routed[key], rewardsEntry)
+		// The signed row runtime parity ties to rewards.rate_card[key] is
+		// published under its projection key (the normalized spelling).
+		signedOwn := srcSigned + recommendationRateCardProjectionKey(key)
+		check := func(token string) error {
+			sources, ok := nativeKeys[token]
+			if !ok {
+				return nil
 			}
+			names := make([]string, 0, len(sources))
+			tolerated := identical
+			for src := range sources {
+				names = append(names, src)
+				if src != srcRewards+key && src != srcSigned+key && src != signedOwn {
+					tolerated = false
+				}
+			}
+			if tolerated {
+				return nil
+			}
+			sort.Strings(names)
+			first := names[0]
+			for _, prefix := range []string{srcCandidate, srcSigned, srcRewards} {
+				first = strings.TrimPrefix(first, prefix)
+			}
+			if inRewards && !identical {
+				return fmt.Errorf("billing.routed_rate_card: key %q collides with native catalog model %q (an overlap with rewards.rate_card is allowed only when the rows are identical)", key, first)
+			}
+			return fmt.Errorf("billing.routed_rate_card: key %q collides with native catalog model %q", key, first)
+		}
+		tokens := []string{key}
+		if norm := billing.NormalizeModelKey(key); norm != "" {
+			tokens = append(tokens, norm)
 		}
 		if target, ok := billing.ExactModelKeyAlias(key); ok {
-			if src, exists := nativeKeys[target]; exists {
-				return fmt.Errorf("billing.routed_rate_card: key %q collides with native catalog model %q", key, src)
-			}
+			tokens = append(tokens, target)
 		}
-		for _, alias := range billing.ModelAliases(key) {
-			if src, exists := nativeKeys[alias]; exists {
-				return fmt.Errorf("billing.routed_rate_card: key %q collides with native catalog model %q", key, src)
+		tokens = append(tokens, billing.ModelAliases(key)...)
+		for _, token := range tokens {
+			if err := check(token); err != nil {
+				return err
 			}
 		}
 	}

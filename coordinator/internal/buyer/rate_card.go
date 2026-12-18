@@ -302,6 +302,12 @@ func mergeRoutedRowsIntoCard(card *recommendationRateCardResponse, rewards confi
 		if _, exists := card.Rows[key]; exists {
 			continue
 		}
+		// A routed row identical to a rewards row (the tolerated handoff
+		// overlap) is already published as that row's signed row, possibly
+		// under its normalized projection key: never add it again as routed.
+		if _, inRewards := rewards.RateCard[key]; inRewards {
+			continue
+		}
 		card.Rows[key] = recommendationRateCardRowFromEntry(routed[key], providerShareBPS, globalMultiplierPPM)
 		routedKeys[key] = true
 	}

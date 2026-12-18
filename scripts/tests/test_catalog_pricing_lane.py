@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import pathlib
 import unittest
 from datetime import timedelta
 from pathlib import Path
@@ -33,6 +34,19 @@ def acks(*moves: tuple[str, str, str]) -> bytes:
         "schema_version": cr.ACKNOWLEDGED_PRICING_MOVES_SCHEMA,
         "moves": [{"model": m, "from_row": f, "to_row": t} for m, f, t in moves],
     }).encode()
+
+
+def routed_yaml(rows: dict) -> bytes:
+    """A column-0 billing.routed_rate_card block for `rows` (credit-field rows)."""
+    out = ["billing:", "  routed_rate_card:"]
+    for key, row in rows.items():
+        out.append(f"    {key}:")
+        for field, coordinator_field in cr.COORDINATOR_RATE_FIELD_MAP.items():
+            out.append(f"      {coordinator_field}: {row[field]}")
+    return ("\n".join(out) + "\n").encode()
+
+
+ROUTED_KEY = "x-ai/grok-4.7"
 
 
 def run_cli(*args: str) -> subprocess.CompletedProcess:
@@ -509,6 +523,111 @@ class EffectiveDiffTests(unittest.TestCase):
         self.assertIsNone(cr.rate_row_for({"x": {}}, "y"))
 
 
+class RoutedRateCardReaderTests(unittest.TestCase):
+    ROW = {"prompt_rate_per_mtok": 7, "prompt_cache_hit_rate_per_mtok": 3, "completion_rate_per_mtok": 9}
+
+    def test_absent_empty_and_block(self) -> None:
+        self.assertEqual(cr.parse_coordinator_routed_rate_card(TRACKED.decode()), {})
+        self.assertEqual(cr.parse_coordinator_routed_rate_card("billing:\n  routed_rate_card: {}\n"), {})
+        text = "top: 1\nbilling:\n  other: 2\n" + routed_yaml({"a/b": self.ROW}).decode().split("\n", 1)[1] + "tail: 3\n"
+        self.assertEqual(cr.parse_coordinator_routed_rate_card(text), {"a/b": self.ROW})
+        with_comments = routed_yaml({"a/b": self.ROW}).decode().replace("      prompt_credits", "      # note\n      prompt_credits")
+        self.assertEqual(cr.parse_coordinator_routed_rate_card(with_comments + "# trailing\n"), {"a/b": self.ROW})
+
+    def test_refusals(self) -> None:
+        good = routed_yaml({"a/b": self.ROW}).decode()
+        for name, text in {
+            "missing field": good.replace("      prompt_cache_hit_credits_per_mtok: 3\n", ""),
+            "flow value": "billing:\n  routed_rate_card: {a: 1}\n",
+            "unknown field": good.replace("prompt_cache_hit_credits_per_mtok", "bogus"),
+            "negative": good.replace(": 9", ": -9"),
+            "not an integer": good.replace(": 9", ": 9.5"),
+            "duplicate row": good + good.split("\n", 2)[2],
+            "default row": routed_yaml({"default": self.ROW}).decode(),
+            "wrong indent": "billing:\n    routed_rate_card:\n      a/b:\n",
+            "outside billing": "rewards:\n  routed_rate_card: {}\n",
+            "flow billing": "billing: {routed_rate_card: {}}\n",
+            "twice": good + "billing2:\n  x: 1\n" + good,
+            "deep line": good.replace("      completion", "        completion"),
+            "octal-looking value": good.replace(": 9", ": 09"),
+            "trailing quote key": good.replace("    a/b:", '    a/b":'),
+            "escaped quoted key": good.replace("    a/b:", '    "a\\x2fb":'),
+            "uppercase key": good.replace("    a/b:", "    A/b:"),
+            "second document": TRACKED.decode() + "---\n" + good,
+            "end marker": good + "...\nbilling2: 1\n",
+        }.items():
+            with self.subTest(name), self.assertRaises(cr.CatalogError):
+                cr.parse_coordinator_routed_rate_card(text)
+
+
+class TrackedCoordinatorYamlRoutedLayoutTests(unittest.TestCase):
+    """Every pricing release reads billing.routed_rate_card with the narrow
+    reader, so the tracked coordinator.yaml must stay readable by it."""
+
+    def test_tracked_coordinator_yaml_routed_card_is_readable(self) -> None:
+        tracked = pathlib.Path(__file__).resolve().parents[2] / "coordinator" / "dist" / "coordinator.yaml"
+        routed = cr.parse_coordinator_routed_rate_card(tracked.read_text(encoding="utf-8"))
+        self.assertIsInstance(routed, dict)
+
+
+class GoRateTableDigestTests(unittest.TestCase):
+    """go_rate_table_sha256 reproduces Go billing.RateTableDigest; the table and
+    digest are shared with coordinator/internal/billing/rate_table_python_port_test.go."""
+
+    def test_matches_go_golden(self) -> None:
+        def row(p: int, c: int, o: int) -> dict:
+            return {"prompt_rate_per_mtok": p, "prompt_cache_hit_rate_per_mtok": c, "completion_rate_per_mtok": o}
+
+        table = {
+            "default": row(13500, 3375, 27000),
+            "x-ai/grok-4.7": row(1790000, 450000, 5390000),
+            "a<b&c>d": row(1, 0, 2),
+            "z-ai/glm-5.3": row(550000, 90000, 2150000),
+            "qwen3.8-27b": row(75000, 19000, 1420000),
+            "routed-only-model": row(0, 0, 0),
+        }
+        self.assertEqual(cr.go_rate_table_sha256(table), "3235e7fd0cf055327dcc453e3157788b3fdc53a788346f3f83a4fbcf5754a4f8")
+
+
+class RoutedHandoffDiffTests(unittest.TestCase):
+    """A row leaving the signed card while an identical billing.routed_rate_card
+    row is live is a row removal but no price move (the coordinator's
+    RateForWithRouted bills the routed row)."""
+
+    def setUp(self) -> None:
+        self.live = cr.pricing_credit_rows(json.loads((STATIC / "rate-card.json").read_bytes())["rows"])
+        self.candidate = copy.deepcopy(self.live)
+        del self.candidate[ROUTED_KEY]
+        self.served = {ROUTED_KEY, "grok-4.7", "X-AI/Grok-4.7"}
+
+    def test_identical_routed_row_is_no_move(self) -> None:
+        routed = {ROUTED_KEY: self.live[ROUTED_KEY]}
+        diff, new = cr.pricing_effective_diff(self.live, self.candidate, self.served, set(), EMPTY_ACKS, {"x-ai/grok-4.7"}, routed)
+        self.assertEqual(diff["unacknowledged_moves"], [])
+        self.assertEqual(diff["models"], [])
+        self.assertEqual(new["unacknowledged_moves"], [])
+        # The signed card still reports the row it drops.
+        self.assertEqual(diff["rows"]["removed"], [{"row": ROUTED_KEY, "old": self.live[ROUTED_KEY]}])
+        self.assertEqual(diff["candidate_table_sha256"], cr.pricing_table_sha256(self.candidate))
+
+    def test_without_routed_row_the_removal_is_an_unacknowledged_move(self) -> None:
+        diff, _ = cr.pricing_effective_diff(self.live, self.candidate, self.served, set(), EMPTY_ACKS)
+        self.assertIn(ROUTED_KEY, diff["unacknowledged_moves"])
+        entry = next(e for e in diff["models"] if e["model"] == ROUTED_KEY)
+        self.assertEqual((entry["new_row"], entry["move"]), ("default", True))
+
+    def test_different_routed_row_is_a_listed_price_change(self) -> None:
+        cheaper = dict(self.live[ROUTED_KEY], prompt_rate_per_mtok=self.live[ROUTED_KEY]["prompt_rate_per_mtok"] - 1)
+        diff, _ = cr.pricing_effective_diff(self.live, self.candidate, self.served, set(), EMPTY_ACKS, frozenset(), {ROUTED_KEY: cheaper})
+        entry = next(e for e in diff["models"] if e["model"] == ROUTED_KEY)
+        self.assertEqual((entry["old_row"], entry["new_row"], entry["move"]), (ROUTED_KEY, ROUTED_KEY, False))
+        self.assertEqual(entry["new"], cheaper)
+
+    def test_routed_default_never_applies(self) -> None:
+        self.assertEqual(cr.pricing_effective_table({"default": {"x": 1}}, {"default": {"x": 2}, "r": {"x": 3}}),
+                         {"default": {"x": 1}, "r": {"x": 3}})
+
+
 class EffectiveDiffCliTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp())
@@ -563,6 +682,28 @@ class EffectiveDiffCliTests(unittest.TestCase):
         self.assertEqual(again["pricing_diff_sha256"], verdict["pricing_diff_sha256"])
         self.assertEqual(again["new_names"]["unacknowledged_moves"], ["Qwen3-8B"])
 
+    def test_live_routed_row_makes_the_removal_no_move(self) -> None:
+        self.ack.write_bytes(EMPTY_ACKS)
+        live = cr.pricing_credit_rows(json.loads((STATIC / "rate-card.json").read_bytes())["rows"])
+        self.live_yaml.write_bytes(TRACKED + routed_yaml({"qwen3-8b": live["qwen3-8b"]}))
+        proc = self.run_diff("routed.json")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        verdict = json.loads(proc.stdout)
+        self.assertTrue(verdict["ok"], verdict)
+        self.assertEqual(verdict["unacknowledged_moves"], [])
+        expected = cr.pricing_effective_table(
+            cr.pricing_credit_rows(json.loads((self.release / "rate-card.json").read_bytes())["rows"]),
+            {"qwen3-8b": live["qwen3-8b"]},
+        )
+        self.assertEqual(verdict["candidate_effective_rate_table_sha256"], cr.go_rate_table_sha256(expected))
+        self.assertEqual(verdict["live_effective_rate_table_sha256"],
+                         cr.go_rate_table_sha256(cr.pricing_effective_table(live, {"qwen3-8b": live["qwen3-8b"]})))
+        data = json.loads((self.tmp / "routed.json").read_bytes())
+        self.assertEqual([r["row"] for r in data["rows"]["removed"]], ["qwen3-8b"])
+        # An unreadable routed card fails the diff instead of reading as empty.
+        self.live_yaml.write_bytes(TRACKED + b"billing:\n  routed_rate_card: {qwen3-8b: 1}\n")
+        self.assertEqual(self.run_diff("bad.json").returncode, 1)
+
     def test_malformed_inputs_exit_1(self) -> None:
         self.ack.write_bytes(EMPTY_ACKS)
         self.pinned.write_text(json.dumps({"names": []}))
@@ -609,6 +750,24 @@ class GatePricingScopeTests(unittest.TestCase):
         self.assertEqual(result["pricing"]["changed"][0]["row"], "qwen3-8b")
         self.assertEqual(result["pricing"]["added"], [])
         self.assertIsNone(result["commit_block_sha256"])
+
+    def test_routed_handoff_needs_no_acknowledgement_only_with_the_reviewed_routed_row(self) -> None:
+        live = cr.pricing_credit_rows(json.loads((self.live / "rate-card.json").read_bytes())["rows"])
+        self.rate_card(lambda o: o["rows"].pop(ROUTED_KEY))
+        refused = self.gate()
+        self.assertLane(refused, "pricing-unacked-move")
+        config = self.tmp / "reviewed-coordinator.yaml"
+        config.write_bytes(TRACKED + routed_yaml({ROUTED_KEY: live[ROUTED_KEY]}))
+        with mock.patch.object(cr, "verify_directory", lambda _directory, **_kw: None):
+            result = cr.content_gate(self.release, self.live, LEDGER, now=NOW, exclusions_data=NO_EXCLUSIONS,
+                                     ack_data=EMPTY_ACKS, tier2_coordinator_config=config)
+        self.assertTrue(result["ok"], result)
+        self.assertEqual([r["row"] for r in result["pricing"]["removed"]], [ROUTED_KEY])
+        config.write_bytes(TRACKED + b"billing:\n  routed_rate_card: {x: 1}\n")
+        with mock.patch.object(cr, "verify_directory", lambda _directory, **_kw: None):
+            bad = cr.content_gate(self.release, self.live, LEDGER, now=NOW, exclusions_data=NO_EXCLUSIONS,
+                                  ack_data=EMPTY_ACKS, tier2_coordinator_config=config)
+        self.assertLane(bad, "pricing-unacked-move")
 
     def test_non_pricing_release_has_empty_pricing_object(self) -> None:
         self.assertEqual(self.gate()["pricing"], {"changed": [], "added": [], "removed": []})

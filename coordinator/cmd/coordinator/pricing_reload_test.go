@@ -399,6 +399,92 @@ func TestValidateAutotuneReleaseResolvesModelNamesAgainstLiveAndCandidate(t *tes
 	assertValidatorError(t, noBase, "requires --expect-base-equivalent")
 }
 
+// TestValidateAutotuneReleaseResolvesRoutedHandoffAsNoChange: a release that
+// removes a row from the signed card while billing.routed_rate_card (live and
+// candidate alike) carries an identical row resolves that name to the same
+// row key and credits, and the delta guard does not count it as removed.
+func TestValidateAutotuneReleaseResolvesRoutedHandoffAsNoChange(t *testing.T) {
+	defer tier2.ResetForTest()
+	base := t.TempDir()
+	dir := filepath.Join(base, "candidate")
+	_, _, tier2Pub := writeValidatorRelease(t, dir, "release-next", reloadTestHash)
+	moved := coordinatorParityEntry(50000, 10000, 200000)
+	live := validatorConfig(filepath.Join(base, "live"), tier2Pub)
+	live.Rewards = pricingRewards(13500, 27000)
+	live.Rewards.RateCard["routed-model-x"] = moved
+	// routed-only-cheap never passes through a pricing release: the guard's
+	// floor must not judge it.
+	live.Billing.RoutedRateCard = config.RoutedRateCard{"routed-model-x": moved, "routed-only-cheap": coordinatorParityEntry(1, 1, 1)}
+	next := live
+	next.Rewards = pricingRewards(13500, 27000)
+	writeValidatorSigned(t, filepath.Join(dir, "rate-card.json"), coordinatorParityFeeds(t, next.Rewards, 1.0).RateCardJSON)
+	liveBase := writeReloadConfig(t, live)
+	candidate := writeReloadConfig(t, next)
+	names := filepath.Join(t.TempDir(), "names.json")
+	if err := os.WriteFile(names, []byte(`["routed-model-x","qwen3-8b"]`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	guard := buyer.RateCardDeltaGuard{MaxRelativeDelta: 0.5, MinCreditsPerMtok: 50}
+	var out bytes.Buffer
+	code := runValidateAutotuneRelease(&out, candidate, "", dir, "", autotuneReleaseValidationOptions{ExpectBaseEquivalent: liveBase, ResolveModelNames: names, DeltaGuard: guard})
+	if code != 0 {
+		t.Fatalf("exit=%d output=%s", code, out.String())
+	}
+	var got autotuneReleaseValidation
+	if err := json.Unmarshal(out.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	want := []autotuneModelResolution{
+		{Name: "qwen3-8b", Old: autotuneResolvedRate{"qwen3-8b", 13500, 13500, 27000}, New: autotuneResolvedRate{"qwen3-8b", 13500, 13500, 27000}},
+		{Name: "routed-model-x", Old: autotuneResolvedRate{"routed-model-x", 50000, 10000, 200000}, New: autotuneResolvedRate{"routed-model-x", 50000, 10000, 200000}},
+	}
+	if len(got.ModelResolutions) != len(want) {
+		t.Fatalf("model_resolutions=%+v want %+v", got.ModelResolutions, want)
+	}
+	for i := range want {
+		if got.ModelResolutions[i] != want[i] {
+			t.Fatalf("model_resolutions[%d]=%+v want %+v", i, got.ModelResolutions[i], want[i])
+		}
+	}
+	if want, _ := billing.RateTableDigest(billing.EffectiveRewardsConfig(live.Rewards, live.Billing.RoutedRateCard)); got.RateTableSHA256 != want {
+		t.Fatalf("rate_table_sha256=%s want the live merged digest %s (a handoff changes no stored rate table)", got.RateTableSHA256, want)
+	}
+
+	// Without the routed row the same release is a removal the guard refuses.
+	noRouted := live
+	noRouted.Billing.RoutedRateCard = nil
+	nextNoRouted := next
+	nextNoRouted.Billing.RoutedRateCard = nil
+	got2 := validateAutotuneRelease(writeReloadConfig(t, nextNoRouted), "", dir, "", zerolog.Nop(), autotuneReleaseValidationOptions{ExpectBaseEquivalent: writeReloadConfig(t, noRouted), DeltaGuard: guard})
+	if got2.OK {
+		t.Fatalf("removal without a routed row passed the delta guard: %+v", got2)
+	}
+}
+
+func TestBoundNewSignedKeysAgainstRouted(t *testing.T) {
+	def := coordinatorParityEntry(13500, 13500, 27000)
+	routed := coordinatorParityEntry(100000, 20000, 400000)
+	liveSigned := map[string]config.RateCardEntry{"default": def}
+	liveEffective := map[string]config.RateCardEntry{"default": def, "routed-only": routed}
+	// The new signed key resolves (exactly here) to the routed-only row.
+	far := map[string]config.RateCardEntry{"default": def, "routed-only": coordinatorParityEntry(10000, 2000, 40000)}
+	if err := boundNewSignedKeysAgainstRouted(liveSigned, liveEffective, far, 0.5); err == nil || !strings.Contains(err.Error(), "routed row routed-only") {
+		t.Fatalf("90%% drop from a routed row not bounded: %v", err)
+	}
+	near := map[string]config.RateCardEntry{"default": def, "routed-only": coordinatorParityEntry(110000, 22000, 440000)}
+	if err := boundNewSignedKeysAgainstRouted(liveSigned, liveEffective, near, 0.5); err != nil {
+		t.Fatalf("10%% move refused: %v", err)
+	}
+	// A key with no routed predecessor resolves to default: not bounded here.
+	fresh := map[string]config.RateCardEntry{"default": def, "brand-new": coordinatorParityEntry(1, 1, 1)}
+	if err := boundNewSignedKeysAgainstRouted(liveSigned, liveEffective, fresh, 0.5); err != nil {
+		t.Fatalf("new key without routed predecessor refused: %v", err)
+	}
+	if err := boundNewSignedKeysAgainstRouted(liveSigned, liveEffective, far, 0); err != nil {
+		t.Fatalf("inactive delta refused: %v", err)
+	}
+}
+
 func TestYAMLTreesEquivalentExceptRateCardMatrix(t *testing.T) {
 	const live = `# live
 stats:

@@ -853,6 +853,14 @@ func TestPublicRateCardServesRoutedRowsFromMergedView(t *testing.T) {
 	if corsResp.Code != http.StatusOK || !strings.Contains(vary, "Origin") || !strings.Contains(vary, "Accept-Encoding") {
 		t.Fatalf("include_routed with Origin: code=%d Vary=%q", corsResp.Code, vary)
 	}
+	if n := strings.Count(vary, "Origin"); n != 1 {
+		t.Fatalf("include_routed with Origin: Vary=%q names Origin %d times", vary, n)
+	}
+	// Without Origin the CORS layer adds nothing; the handler still names it.
+	plainVary := strings.Join(merged.Header().Values("Vary"), ",")
+	if !strings.Contains(plainVary, "Origin") || !strings.Contains(plainVary, "Accept-Encoding") {
+		t.Fatalf("include_routed without Origin: Vary=%q", plainVary)
+	}
 
 	raw := assertStatus(t, h, http.MethodGet, "/v1/rate-card", "", "", "192.0.2.10", http.StatusOK)
 	if raw.Body.String() != signedBody {

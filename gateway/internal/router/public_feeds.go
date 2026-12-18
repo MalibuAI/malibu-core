@@ -354,7 +354,11 @@ func (s *Server) serveMergedRateCard(w http.ResponseWriter, r *http.Request) {
 	// no-store answer would send every page view through a site's rewrite
 	// proxy to this gateway, where all of them share one per-IP bucket.
 	w.Header().Set("Cache-Control", "public, max-age=60")
-	w.Header().Add("Vary", "Accept-Encoding") // keep the CORS Vary: Origin
+	// Append, so a CORS Vary: Origin stays; also name Origin when the CORS
+	// layer did not (a request without Origin), so a shared cache never
+	// answers a browser with a copy stored without its CORS headers.
+	addVaryToken(w.Header(), "Accept-Encoding")
+	addVaryToken(w.Header(), "Origin")
 	if strings.EqualFold(strings.TrimSpace(header.Get("X-Malibu-Rate-Card-Merged")), "routed") {
 		w.Header().Set("X-Malibu-Rate-Card-Merged", "routed")
 	}
@@ -937,4 +941,16 @@ func cloneHeader(h http.Header) http.Header {
 		out[key] = append([]string(nil), values...)
 	}
 	return out
+}
+
+// addVaryToken appends token to Vary unless a Vary value already names it.
+func addVaryToken(h http.Header, token string) {
+	for _, v := range h.Values("Vary") {
+		for _, part := range strings.Split(v, ",") {
+			if strings.EqualFold(strings.TrimSpace(part), token) {
+				return
+			}
+		}
+	}
+	h.Add("Vary", token)
 }

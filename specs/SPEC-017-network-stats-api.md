@@ -2153,6 +2153,15 @@ exists for the operator's own services. The partner snippet's
 such a service would otherwise share one 600/min bucket across every
 call it makes from its address.
 
+A listed address is exempt on every vhost that inherits the limit, so
+the list MUST hold only addresses dedicated to the operator's own
+service, never a shared NAT or proxy egress: any client behind a listed
+address also escapes the ceiling. The match uses `$remote_addr`, so no
+vhost that inherits the limit may set `real_ip_header` or
+`set_real_ip_from`. Otherwise a client-supplied forwarding header could
+claim a listed address. If either condition cannot be met, the address
+MUST NOT be listed.
+
 The `stats_keyed` zone is a ceiling on partner limits: one client IP
 gets at most 600 Authorization-bearing requests per minute per
 partner-capable endpoint at the edge, whatever `rate_limit_rpm` says.

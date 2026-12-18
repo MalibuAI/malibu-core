@@ -116,9 +116,9 @@ func TestProdComposeImageConcurrencyGivesOneAccountFourSlots(t *testing.T) {
 	}
 }
 
-// The models fragment arrives unmeasured; it must not be able to set (and so
-// clash with) the measured image job cap. The gateway refuses the duplicate
-// key, and config-init refuses it before that with a clear message.
+// The models fragment arrives unmeasured; it must not be able to override the
+// measured image job cap. config-init drops a plain line setting it; any other
+// form reaches the gateway, which refuses the duplicate key.
 func TestProdComposeFragmentCannotSetImageConcurrency(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "gateway.yaml")
 	fragment := "  image_max_concurrency: 64\n" + prodModelsFragmentForTest

@@ -919,8 +919,9 @@ class ProdComposeTest(unittest.TestCase):
         go_src = (ctc.REPO_ROOT / "gateway" / "internal" / "config" / "config.go").read_text()
         self.assertIn('yaml:"image_max_concurrency,omitempty"', go_src)
         router_src = (ctc.REPO_ROOT / "gateway" / "internal" / "router" / "media_images.go").read_text()
-        self.assertIn("return min(imageJobsPerAccount, max(1, globalCap/4))", router_src)
         self.assertIn("imageJobsPerAccount = 4", router_src)
+        limits_src = (ctc.REPO_ROOT / "gateway" / "internal" / "config" / "router_image_models.go").read_text()
+        self.assertRegex(limits_src, rf"MaxImageJobConcurrency\s*=\s*{ctc.IMAGE_MAX_CONCURRENCY_LIMIT}\n")
 
     def test_prod_rejects_low_or_missing_image_max_concurrency(self) -> None:
         old = "  image_max_concurrency: 16\n"
@@ -936,7 +937,7 @@ class ProdComposeTest(unittest.TestCase):
                 errs = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
                 self.assertTrue(any("router_backend.image_max_concurrency must be an int in [16, 64]" in e for e in errs), errs)
 
-    def test_prod_config_init_refuses_fragment_image_cap(self) -> None:
+    def test_prod_config_init_drops_fragment_image_cap(self) -> None:
         prod_doc, prod_text, staging_doc, prod_phala, profile = self._load()
         cmd = prod_doc["services"]["config-init"]["command"]
         joined = " ".join(str(x) for x in cmd) if isinstance(cmd, list) else str(cmd)
@@ -946,7 +947,7 @@ class ProdComposeTest(unittest.TestCase):
         else:
             prod_doc["services"]["config-init"]["command"] = cmd.replace(ctc.PROD_FRAGMENT_IMAGE_CAP_GUARD, "true; :")
         errs = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
-        self.assertTrue(any("config-init must refuse a models fragment that sets image_max_concurrency" in e for e in errs), errs)
+        self.assertTrue(any("config-init must drop image_max_concurrency from the models fragment" in e for e in errs), errs)
 
     def test_prod_requires_google_oauth_config_and_env_isolation(self) -> None:
         cases = (

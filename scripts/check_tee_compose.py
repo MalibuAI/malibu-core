@@ -238,16 +238,16 @@ TEE_ROUTER_LITERAL_ENV = {
 TEE_ROUTER_REF_ENV = {"TEE_ROUTER_UPSTREAM_URL", "TEE_ROUTER_UPSTREAM_API_KEY", "TEE_ROUTER_INBOUND_TOKEN"}
 TEE_ROUTER_HASH_ENV = {"TEE_ROUTER_CONFINEMENT_HASH", "TEE_ROUTER_BINARY_ZDR_PROOF_SHA256"}
 TEE_ROUTER_ENV = set(TEE_ROUTER_LITERAL_ENV) | TEE_ROUTER_REF_ENV | TEE_ROUTER_HASH_ENV
+# Prod image job cap (one account must fit a 4-image batch). Mirrors the gateway's
+# config.MaxImageJobConcurrency and router.imageAccountCap.
+PROD_IMAGE_MAX_CONCURRENCY_MIN = 16
+IMAGE_MAX_CONCURRENCY_LIMIT = 64
+PROD_FRAGMENT_IMAGE_CAP_GUARD = "sed -i '/^ *image_max_concurrency *:/d' /tmp/models.yaml"
 # The gateway drains in-flight HTTP for SHUTDOWN_DRAIN_SECONDS after SIGTERM,
 # then waits up to 25s for seller reports (gateway/cmd/gateway/main.go). The
 # stop grace period must outlast both (45s + 25s + margin), and the services in
 # front of it (caddy) and beside it (tee-router, 15s drain) get the same grace
 # so Docker's 10s default does not cut proxied requests first.
-# Prod image job cap (one account must fit a 4-image batch). Mirrors the gateway's
-# config.MaxImageJobConcurrency and router.imageAccountCap.
-PROD_IMAGE_MAX_CONCURRENCY_MIN = 16
-IMAGE_MAX_CONCURRENCY_LIMIT = 64
-PROD_FRAGMENT_IMAGE_CAP_GUARD = "if grep -Eq '^ *image_max_concurrency *:' /tmp/models.yaml; then fail"
 GATEWAY_LITERAL_ENV = {"GOMEMLIMIT": "1024MiB", "MACPROVIDER_GATEWAY_SHUTDOWN_DRAIN_SECONDS": "45"}
 STOP_GRACE_PERIOD = "75s"
 STOP_GRACE_SERVICES = ("caddy", "gateway", "tee-router")
@@ -1868,7 +1868,7 @@ def check_prod(
                 f"[{PROD_IMAGE_MAX_CONCURRENCY_MIN}, {IMAGE_MAX_CONCURRENCY_LIMIT}]"
             )
     if PROD_FRAGMENT_IMAGE_CAP_GUARD not in ci_cmd:
-        errors.append("docker-compose.prod.yaml: config-init must refuse a models fragment that sets image_max_concurrency")
+        errors.append("docker-compose.prod.yaml: config-init must drop image_max_concurrency from the models fragment")
 
     gateway_only_env_names = (
         "MALIBU_SELLER_VAULT_KEK",

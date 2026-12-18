@@ -38,6 +38,14 @@ type Store struct {
 	// ownerInstance is stamped on every reservation this store admits; see
 	// instance_ownership.go. "" is the legacy single-process gateway.
 	ownerInstance string
+	// retentionPassMu serializes RetentionPass; retention holds the
+	// metrics of the last pass (retention.go).
+	retentionPassMu sync.Mutex
+	retention       retentionMetrics
+	// retentionConcurrencyCursor is where the next concurrency_reservations
+	// walk starts, per mode (index true = dry run); guarded by
+	// retentionPassMu.
+	retentionConcurrencyCursor [2]int64
 }
 
 const (
@@ -177,6 +185,12 @@ func (s *Store) Ping(ctx context.Context) error {
 //     deviceAuthorizationsDDL; SPEC-006-R040, malibu-core#300). An older
 //     gateway ignores them: it serves no device routes, and its key list
 //     omits the label.
+//   - usage_events_no_delete / concurrency_reservations_no_delete guarded
+//     by a fixed retention floor, and usage_daily_rollups (retention.go;
+//     decision log Entry 77A). The triggers keep their names, so an older
+//     gateway's CREATE TRIGGER IF NOT EXISTS leaves them as they are; an
+//     older gateway never deletes from either table and ignores the
+//     rollup table, so a binary rollback is a plain swap.
 //   - idx_quota_active_account_expires / idx_quota_active_expires
 //     (partial indexes over active rows, migrate.go
 //     quotaReservationsSweepIndexDDL). An older gateway ignores them. The
@@ -300,6 +314,11 @@ func (s *Store) Migrate(ctx context.Context) error {
 		return err
 	}
 	if err := s.ensureUsageEventsPoolOperatorAttestedSource(ctx); err != nil {
+		return err
+	}
+	// After every table rebuild above, so the guarded triggers replace
+	// whatever text a rebuild re-applied.
+	if err := s.ensureRetentionDeleteTriggers(ctx); err != nil {
 		return err
 	}
 	if err := s.ensureWalletAuthChallengesTable(ctx); err != nil {
@@ -2986,6 +3005,19 @@ func (s *Store) AcquireConcurrency(ctx context.Context, req storage.ConcurrencyR
 		}
 		return decision, storage.ErrQuotaExceeded
 	}
+	// The concurrency_reservations primary key refuses a reused request id
+	// only while the earlier row exists. Finished rows are pruned after 8
+	// days but usage rows only after 35 (retention.go), so a settled
+	// request's id stays refused here for as long as its usage row exists:
+	// a replay must not be served and then fail to settle.
+	var settled int
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM usage_events WHERE account_id = ? AND request_id = ?)`,
+		req.AccountID, req.RequestID).Scan(&settled); err != nil {
+		return storage.ConcurrencyDecision{}, err
+	}
+	if settled != 0 {
+		return storage.ConcurrencyDecision{}, ErrRequestIDAlreadySettled
+	}
 	_, err = tx.ExecContext(ctx, `
 		INSERT INTO concurrency_reservations(account_id, request_id, status, expires_at, created_at, owner_instance)
 		VALUES(?, ?, 'active', ?, ?, ?)`,
@@ -5018,10 +5050,10 @@ func (s *Store) ReleaseOrphanedReservations(ctx context.Context, bootedAt, now t
 // so they're safe to delete past a retention threshold. The caller picks
 // `before` (the reaper uses now - 7d).
 //
-// Only quota_reservations is touched here. concurrency_reservations has
-// a `concurrency_reservations_no_delete` BEFORE DELETE trigger that
-// forbids deletion; treating that as a Q4-gated decision per the audit's
-// PERF-1 / Open Q4 ("append-only-forever: requirement or default?").
+// Only quota_reservations is touched here. concurrency_reservations is
+// pruned separately (retention.go, decision log Entry 77A): its
+// `concurrency_reservations_no_delete` trigger allows a delete only past
+// a fixed floor.
 func (s *Store) DeleteTerminalQuotaReservations(ctx context.Context, before time.Time) (int64, error) {
 	if before.IsZero() {
 		return 0, fmt.Errorf("before time must be non-zero")

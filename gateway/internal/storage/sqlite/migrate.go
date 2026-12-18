@@ -286,9 +286,22 @@ CREATE TRIGGER IF NOT EXISTS usage_events_no_update BEFORE UPDATE ON usage_event
 BEGIN
 	SELECT RAISE(ABORT, 'usage_events are append-only');
 END;
+` + usageEventsNoDeleteTriggerDDL
+
+// usageEventsNoDeleteTriggerDDL guards usage_events deletes (decision log
+// Entry 77A): a row may be deleted only once it is older than
+// usageEventsRetentionFloor (35 days) and its created_at has the RFC3339
+// shape the store writes; every other delete still aborts. The floor is
+// fixed here, not read from config. The name is unchanged, so an older
+// binary's CREATE TRIGGER IF NOT EXISTS is a no-op where this one exists.
+// Shared by usageEventsAuxiliaryDDL (fresh installs and the table
+// rebuilds) and ensureRetentionDeleteTriggers so the text is identical.
+const usageEventsNoDeleteTriggerDDL = `
 CREATE TRIGGER IF NOT EXISTS usage_events_no_delete BEFORE DELETE ON usage_events
+WHEN OLD.created_at >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-35 days')
+	OR OLD.created_at NOT GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]*Z'
 BEGIN
-	SELECT RAISE(ABORT, 'usage_events are append-only');
+	SELECT RAISE(ABORT, 'usage_events are append-only until the retention floor');
 END;
 `
 
@@ -712,8 +725,21 @@ CREATE TRIGGER IF NOT EXISTS demo_session_events_no_delete BEFORE DELETE ON demo
 BEGIN
 	SELECT RAISE(ABORT, 'demo_session_events are append-only');
 END;
+` + concurrencyReservationsNoDeleteTriggerDDL
+
+// concurrencyReservationsNoDeleteTriggerDDL guards concurrency_reservations
+// deletes (decision log Entry 77A): only a finished row
+// (status released or expired) older than
+// concurrencyReservationsRetentionFloor (8 days) whose created_at has the
+// RFC3339 shape the store writes may be deleted. An active row always
+// aborts. Shared by schemaSQL and ensureRetentionDeleteTriggers so fresh and
+// migrated databases carry the same text.
+const concurrencyReservationsNoDeleteTriggerDDL = `
 CREATE TRIGGER IF NOT EXISTS concurrency_reservations_no_delete BEFORE DELETE ON concurrency_reservations
+WHEN OLD.status = 'active'
+	OR OLD.created_at >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-8 days')
+	OR OLD.created_at NOT GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]*Z'
 BEGIN
-	SELECT RAISE(ABORT, 'concurrency_reservations cannot be deleted');
+	SELECT RAISE(ABORT, 'concurrency_reservations cannot be deleted until finished and past the retention floor');
 END;
-	`
+`

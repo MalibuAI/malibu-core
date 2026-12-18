@@ -364,6 +364,17 @@ func (s *Server) trackRoutedHold(holdID string) func() {
 	}
 }
 
+// routedHoldsInFlightSnapshot copies the set of routed holds in flight.
+func (s *Server) routedHoldsInFlightSnapshot() map[string]struct{} {
+	s.routedMu.Lock()
+	defer s.routedMu.Unlock()
+	out := make(map[string]struct{}, len(s.routedInFlight))
+	for id := range s.routedInFlight {
+		out[id] = struct{}{}
+	}
+	return out
+}
+
 func (s *Server) isRoutedHoldInFlight(holdID string) bool {
 	if strings.TrimSpace(holdID) == "" {
 		return false
@@ -1065,6 +1076,15 @@ type routedBillingAdmitResponse struct {
 	VideoBoundCredits           int64  `json:"video_bound_credits,omitempty"`
 	VideoRateCardSHA256         string `json:"video_rate_card_sha256,omitempty"`
 	VideoVisualIncludedInPrompt bool   `json:"video_visual_included_in_prompt,omitempty"`
+	// OfflineEligible, PrepaidAvailableCredits and KeyRemainingCredits are
+	// the coordinator's offline-admission snapshot (SPEC-005 §2.1d item 6);
+	// routed_offline_admit.go keeps them for an outage.
+	OfflineEligible         bool   `json:"offline_eligible,omitempty"`
+	PrepaidAvailableCredits int64  `json:"prepaid_available_credits,omitempty"`
+	KeyRemainingCredits     *int64 `json:"key_remaining_credits,omitempty"`
+	// Offline marks a hold this gateway admitted offline. Set only locally
+	// by tryRoutedOfflineAdmit, never decoded from a coordinator answer.
+	Offline bool `json:"-"`
 }
 
 // ptrInt64 returns a pointer to a copy of v.
@@ -1132,6 +1152,9 @@ type routedBillingCloseResponse struct {
 	ProviderCredits           int64  `json:"provider_credits"`
 	OperatorCredits           int64  `json:"operator_credits"`
 	SettleReason              string `json:"settle_reason"`
+	// OverdraftCredits is the USDC deficit increase an offline hold's close
+	// caused (SPEC-005 §2.1d item 6); absent on every other close.
+	OverdraftCredits int64 `json:"overdraft_credits,omitempty"`
 }
 
 type routedBillingHTTPError struct {
@@ -1143,6 +1166,9 @@ type routedBillingHTTPError struct {
 	RawCode   string
 	// RetryAfter is the coordinator's wait on plan_slow_lane_paced.
 	RetryAfter time.Duration
+	// ClampRetry marks the error of the clamped second admit attempt; an
+	// offline admit never follows it.
+	ClampRetry bool
 }
 
 func (e *routedBillingHTTPError) Error() string {
@@ -1178,11 +1204,17 @@ func newGatewayRoutedHoldID() (string, error) {
 // so high-max-output models remain usable without colliding with RequestID retries
 // (MalibuAI/malibu-core#268).
 func (s *Server) admitRoutedBillingWithBalanceClamp(ctx context.Context, req routedBillingAdmitRequest) (routedBillingAdmitResponse, *routedBillingHTTPError) {
-	req.HoldID = ""
+	// With the offline admit on, the caller sends its own hold id
+	// (routedOfflineAdmitHoldID) so a late admit of the same request reuses
+	// it; otherwise the coordinator generates one, as before.
+	if !s.offlineAdmitConfig().Enabled {
+		req.HoldID = ""
+	}
 	req.ClampOutputTokens = false
 	ctx1, cancel1 := context.WithTimeout(ctx, routedBillingTimeout)
 	resp, err := s.admitRoutedBilling(ctx1, req)
 	cancel1()
+	s.observeRoutedAdmitForOffline(req, resp, err)
 	if err == nil {
 		return resp, nil
 	}
@@ -1229,6 +1261,7 @@ func (s *Server) admitRoutedBillingWithBalanceClamp(ctx context.Context, req rou
 	if err2.RawStatus < 400 || err2.RawStatus >= 500 {
 		s.cancelPreDispatchRoutedHold(req, clampHoldID, "admit_retry_ambiguous", req.Funding, req.Day, true)
 	}
+	err2.ClampRetry = true
 	return routedBillingAdmitResponse{}, err2
 }
 
@@ -3311,6 +3344,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 	}
 
 	admitReq := routedBillingAdmitRequest{
+		HoldID:               s.routedOfflineAdmitHoldID(),
 		AccountID:            subject.AccountID,
 		RequestID:            reqID,
 		Model:                modelCfg.ID,
@@ -3335,6 +3369,28 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		// Skipped on spillover and non-final models fallback candidates so
 		// fallback runs immediately while upCtx is still fresh.
 		admitResp, admitErr, paceReleasedLease = s.waitUnlimitedPace(r, admitReq, admitResp, admitErr, releaseSlot)
+	}
+	if admitErr != nil && routedOfflineTrigger(admitErr) {
+		// Coordinator admit outage: a funded request may be admitted
+		// offline (SPEC-006-R030 item 3). Spillover keeps its pool
+		// fallback, and every non-final models fallback leg (the only legs
+		// carrying a fallback ledger) keeps its next candidate; the final
+		// leg has no next candidate and may be admitted offline.
+		refusal := routedOfflineRequestIDRefusal(r)
+		switch {
+		case refusal != "":
+		case spillover:
+			refusal = "spillover"
+		case fallbackAttemptLedgerFrom(r) != nil:
+			refusal = "fallback_leg"
+		case hasVideoParts || videoMeter != nil:
+			refusal = "video_input"
+		case paceReleasedLease:
+			refusal = "unlimited"
+		}
+		if offlineResp, ok := s.tryRoutedOfflineAdmit(admitReq, admitErr, refusal); ok {
+			admitResp, admitErr = offlineResp, nil
+		}
 	}
 	if admitErr != nil {
 		// Only a definite 4xx refusal proves no hold exists. A transport
@@ -3450,7 +3506,12 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			sellerCloseAttribution(&reqBody, servedSeller, admitResp, promptBound, effectiveMaxTokens)
 		}
 		var cErr *routedBillingHTTPError
+		// An offline hold's close always goes to the journal: recovery
+		// sends it after the late admit (journalOfflineRoutedClose).
 		for attempt, delay := range []time.Duration{0, 150 * time.Millisecond, 400 * time.Millisecond} {
+			if admitResp.Offline {
+				break
+			}
 			if attempt > 0 {
 				time.Sleep(delay)
 			}
@@ -3511,6 +3572,10 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			closeRec.RoutedVideoFrames = videoClose.Frames
 			closeRec.RoutedVideoVisualTokens = videoClose.VisualTokens
 			closeRec.RoutedVideoVisualIncluded = videoClose.VisualTokensIncludedInPrompt
+		}
+		if admitResp.Offline {
+			s.journalOfflineRoutedClose(closeRec)
+			return
 		}
 		if wErr := s.journal.WriteEffect(closeRec); wErr == nil {
 			s.sealSettlementEffect(journal.Key{
@@ -3658,7 +3723,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			"account_id", subject.AccountID, "request_id", reqID, "hold_id", admitResp.HoldID, "error", err)
 		// The hold may stay open if this close fails: never fall back from here.
 		markFallbackBilled(r)
-		for attempt := 0; attempt < 2; attempt++ {
+		for attempt := 0; attempt < 2 && !admitResp.Offline; attempt++ {
 			if cErr := s.closeRoutedBilling(context.Background(), routedBillingCloseRequest{
 				HoldID:       admitResp.HoldID,
 				SettleReason: "journal_write_failed",
@@ -3797,7 +3862,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 	}
 
 	// Seller offers go first (never hedged); failures fall through below.
-	if sellerRoute != nil && sellerRouteEligible(r, modelCfg, admitResp, sortMode, s.isWholesaleAccountWithPolicy(subject.AccountID, p), hasVideoParts || videoMeter != nil, nativeHints != nil) {
+	if sellerRoute != nil && !admitResp.Offline && sellerRouteEligible(r, modelCfg, admitResp, sortMode, s.isWholesaleAccountWithPolicy(subject.AccountID, p), hasVideoParts || videoMeter != nil, nativeHints != nil) {
 		sv, sentThenGone := s.trySellerOffers(r.Context(), upCtx, sellerRoute, sellerAttemptParams{
 			rawBody: rawBody, chat: chat, modelCfg: modelCfg,
 			maxTokens: effectiveMaxTokens, maxStreamBytes: maxStreamBytes,

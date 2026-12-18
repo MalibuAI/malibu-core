@@ -21,12 +21,15 @@ const coordinatorRetryBudget = 3 * time.Second
 // coordinatorIdempotentPaths are POST endpoints whose server side is
 // idempotent per request body, so a call that may already have been
 // processed can be re-sent. /internal/routed-billing/close returns the
-// persisted charge for a hold that is already closed. ADMIT IS NOT HERE: a
+// persisted charge for a hold that is already closed;
+// /internal/routed-billing/late-admit returns the stored hold for a hold_id
+// it already recorded for the same request. ADMIT IS NOT HERE: a
 // replayed admit fails closed with a hold conflict, so admit (like every
 // other call) is retried only when the request provably never reached the
 // coordinator (dial failure).
 var coordinatorIdempotentPaths = map[string]bool{
-	"/internal/routed-billing/close": true,
+	"/internal/routed-billing/close":      true,
+	"/internal/routed-billing/late-admit": true,
 }
 
 // coordinatorRetryTransport retries coordinator-bound requests on transport

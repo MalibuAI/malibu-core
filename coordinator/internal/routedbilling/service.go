@@ -411,7 +411,7 @@ func (s *Service) handleLateAdmit(w http.ResponseWriter, r *http.Request) {
 		case errors.Is(err, billing.ErrRoutedRequestOpenHold):
 			var open *billing.RoutedOpenHoldError
 			if !errors.As(err, &open) || strings.TrimSpace(open.HoldID) == "" {
-				// Never send routed_request_open_hold without the hold to close.
+				// Never send routed_request_open_hold without naming the open hold.
 				s.cfg.Logger.Warn().Err(err).Str("request_id", req.RequestID).Msg("routed late admit open hold without id")
 				writeError(w, http.StatusServiceUnavailable, "server_error", "routed_billing_unavailable", "Routed billing unavailable")
 				return
@@ -421,7 +421,7 @@ func (s *Service) handleLateAdmit(w http.ResponseWriter, r *http.Request) {
 				"error": map[string]string{
 					"type":    "invalid_request_error",
 					"code":    "routed_request_open_hold",
-					"message": "Routed request has an open hold; close that hold with the request's usage",
+					"message": "Routed request has an open hold; seal the offline record without closing it (its owner or the reaper closes that hold)",
 				},
 				"hold_id": holdID,
 			})

@@ -659,7 +659,8 @@ func (s *Server) handleEHBPTEERequestWithPolicy(
 		}
 	}
 
-	admitResp, admitErr := s.admitRoutedBillingWithBalanceClamp(context.Background(), routedBillingAdmitRequest{
+	admitReq := routedBillingAdmitRequest{
+		HoldID:               s.routedOfflineAdmitHoldID(),
 		AccountID:            subject.AccountID,
 		RequestID:            reqID,
 		Model:                modelCfg.ID,
@@ -668,7 +669,15 @@ func (s *Server) handleEHBPTEERequestWithPolicy(
 		MaxPromptTokensBound: promptBound,
 		MaxOutputTokensBound: effectiveMaxTokens,
 		KeyID:                subject.KeyID,
-	})
+	}
+	admitResp, admitErr := s.admitRoutedBillingWithBalanceClamp(context.Background(), admitReq)
+	if admitErr != nil && routedOfflineTrigger(admitErr) {
+		// Coordinator admit outage: same offline admit as the plaintext
+		// lane (SPEC-006-R030 item 3); the bound sets X-Malibu-Max-Tokens.
+		if offlineResp, ok := s.tryRoutedOfflineAdmit(admitReq, admitErr, routedOfflineRequestIDRefusal(r)); ok {
+			admitResp, admitErr = offlineResp, nil
+		}
+	}
 	if admitErr != nil {
 		if admitErr.Status == http.StatusPaymentRequired && subject.AccountID != "" {
 			s.maybeProbeAccountFundingAsync(subject.AccountID)
@@ -708,6 +717,26 @@ func (s *Server) handleEHBPTEERequestWithPolicy(
 			CompletionTokens:   compTok,
 			UseBound:           useBound,
 			SettleReason:       reason,
+		}
+		closeRec := journal.Record{
+			AccountID:                       subject.AccountID,
+			RequestID:                       reqID,
+			WrittenAtUnixMS:                 s.now().UTC().UnixMilli(),
+			RoutedHoldID:                    admitResp.HoldID,
+			RoutedPromptCacheHitRatePerMtok: ptrInt64(admitResp.PromptCacheHitRatePerMtok),
+			RoutedCachedPromptTokens:        cachedTok,
+			PromptTokens:                    promptTok,
+			CompletionTokens:                compTok,
+			RoutedUseBound:                  useBound,
+			RoutedSettleReason:              reason,
+			RoutedModel:                     modelCfg.ID,
+			RoutedFunding:                   admitResp.Funding,
+			RoutedDay:                       admitResp.Day,
+		}
+		if admitResp.Offline {
+			// Sent by recovery after the late admit.
+			s.journalOfflineRoutedClose(closeRec)
+			return
 		}
 		var cErr *routedBillingHTTPError
 		for attempt, delay := range []time.Duration{0, 150 * time.Millisecond, 400 * time.Millisecond} {

@@ -137,6 +137,9 @@ type Server struct {
 	journal SettlementJournal
 	// journalAttempts bounds conflicted re-drives before quarantine.
 	journalAttempts *settlementJournalAttempts
+	// offlineAdmit is the routed offline admit state: funding snapshots,
+	// rates and unsealed offline exposure (routed_offline_admit.go).
+	offlineAdmit    routedOfflineAdmitState
 	publicFeedCache map[string]publicFeedCacheEntry
 	// inputRefs holds image-to-video start frames in memory only
 	// (video_input_reference.go).
@@ -676,6 +679,7 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 		// Load and capacity are internal too.
 		_, _ = w.Write([]byte(s.inflight.prometheus()))
 		_, _ = w.Write([]byte(s.routedSlotsPrometheus()))
+		_, _ = w.Write([]byte(s.routedOfflinePrometheus()))
 	}
 	if s.routerBackend != nil && s.privacyMetricsAllowed(r) { // routed load is internal
 		_, _ = w.Write([]byte(s.routerBackend.slots.prometheus()))

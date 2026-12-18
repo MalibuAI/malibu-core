@@ -1159,3 +1159,42 @@ func TestDiscoveryRateCardColdCachePricesRoutedRowsAndCachesMergedView(t *testin
 		t.Fatal("merged view not stored under the merged key")
 	}
 }
+
+// TestPublicRateCardOlderCoordinatorIgnoringIncludeRouted: a coordinator that
+// predates the merged view ignores ?include_routed=1 and serves its signed
+// card with no merged marker. The gateway then serves exactly the signed
+// rows, with normal caching and no unsigned marker, as before the merged view.
+func TestPublicRateCardOlderCoordinatorIgnoringIncludeRouted(t *testing.T) {
+	const row = `{"prompt_rate_per_mtok":10,"prompt_cache_hit_rate_per_mtok":1,"completion_rate_per_mtok":20,"provider_share_bps":9000,"global_multiplier_ppm":1000000}`
+	const signedBody = `{"version":"v-signed","policy_version":"autotune-policy-v1","generated_at":"2026-12-07T00:00:00Z","rows":{"default":` + row + `,"signed-model":` + row + `}}`
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Path { // the query string is ignored, as an older coordinator does
+		case "/v1/rate-card":
+			return responseWithBody(http.StatusOK, nil, signedBody), nil
+		case "/v1/rate-card.sig":
+			return responseWithBody(http.StatusOK, nil, testRateCardSig), nil
+		}
+		return responseWithBody(http.StatusNotFound, nil, ""), nil
+	})}
+	h, _, _, _ := newTestHarnessConfig(t, fakeOAuth{}, func(cfg *config.Config) {
+		cfg.Coordinator.BuyerURL = "http://buyer.test"
+		cfg.Coordinator.OperatorURL = "http://operator.test"
+	}, WithHTTPClient(client))
+	full := assertStatus(t, h, http.MethodGet, "/v1/rate-card", "", "", "192.0.2.10", http.StatusOK)
+	if full.Body.String() != signedBody {
+		t.Fatalf("unfiltered body=%q want signed bytes", full.Body.String())
+	}
+	merged := assertStatus(t, h, http.MethodGet, "/v1/rate-card?include_routed=1", "", "", "192.0.2.10", http.StatusOK)
+	if merged.Body.String() != signedBody || merged.Header().Get("X-Malibu-Rate-Card-Merged") != "" || merged.Header().Get("Cache-Control") != "private, max-age=60" {
+		t.Fatalf("include_routed body=%q headers=%v", merged.Body.String(), merged.Header())
+	}
+	signed := assertStatus(t, h, http.MethodGet, "/v1/rate-card?model=signed-model", "", "", "192.0.2.10", http.StatusOK)
+	var got map[string]any
+	if err := json.Unmarshal(signed.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got["version"] != "v-signed" || signed.Header().Get("X-Malibu-Rate-Card-Merged") != "" || signed.Header().Get("Cache-Control") != "private, max-age=60" {
+		t.Fatalf("signed ?model= version=%v headers=%v", got["version"], signed.Header())
+	}
+	assertStatus(t, h, http.MethodGet, "/v1/rate-card?model=routed-only-model", "", "", "192.0.2.10", http.StatusNotFound)
+}

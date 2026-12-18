@@ -7499,7 +7499,8 @@
         "gateway/internal/router/public_feeds_test.go:TestPublicRateCardMergedViewExpiresAt60sAndFallsBackToFreshSignedPair",
         "gateway/internal/router/public_feeds_test.go:TestPublicRateCardMergedFetchIsSharedAcrossWaiters",
         "gateway/internal/router/public_feeds_test.go:TestPublicRateCardMergedColdCacheFallsBackToOneSignedFetch",
-        "gateway/internal/router/public_feeds_test.go:TestDiscoveryRateCardColdCachePricesRoutedRowsAndCachesMergedView"
+        "gateway/internal/router/public_feeds_test.go:TestDiscoveryRateCardColdCachePricesRoutedRowsAndCachesMergedView",
+        "gateway/internal/router/public_feeds_test.go:TestPublicRateCardOlderCoordinatorIgnoringIncludeRouted"
       ],
       "journeys": [],
       "evidence": [],

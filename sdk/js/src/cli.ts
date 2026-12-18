@@ -5,6 +5,7 @@ import {
   verifyMalibuProof,
   type VerifyMalibuProofOptions,
 } from "./proof.js";
+import { runMalibuProxyCli } from "./proxy-cli.js";
 import { runMalibuSellCli } from "./sell.js";
 
 export interface CliRunIO {
@@ -20,10 +21,12 @@ export interface CliRunIO {
 const USAGE = `Usage:
   malibu verify [options]
   malibu sell --provider <id> --key-env <ENV_VAR> [options]
+  malibu proxy [options]
 
 Commands:
   verify   Verify live Intel TDX DCAP attestation, RTMR0-3 replay, and EHBP key binding
   sell     Check a provider key locally (--check-only) or list offers on Malibu Earn
+  proxy    Local 127.0.0.1 proxy that seals OpenAI/Anthropic requests with EHBP to a verified TEE
 
 Run "malibu <command> --help" for command options.
 
@@ -156,6 +159,10 @@ export async function runMalibuCli(
 
   if (cmd === "sell") {
     return runMalibuSellCli(argv.slice(1), io);
+  }
+
+  if (cmd === "proxy") {
+    return runMalibuProxyCli(argv.slice(1), { stdout: io.stdout, stderr: io.stderr, env, fetch: io.fetch });
   }
 
   if (cmd !== "verify") {

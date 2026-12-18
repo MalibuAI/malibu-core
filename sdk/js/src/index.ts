@@ -100,3 +100,11 @@ export {
   verifyMalibuProof,
   type VerifyMalibuProofOptions,
 } from "./proof.js";
+export {
+  DEFAULT_PROXY_PORT,
+  type MalibuProxy,
+  type MalibuProxyOptions,
+  PROXY_STATUS_HEADER,
+  readMalibuApiKeyFile,
+  startMalibuProxy,
+} from "./proxy.js";

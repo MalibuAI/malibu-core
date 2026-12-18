@@ -843,6 +843,9 @@ func TestPublicRateCardServesRoutedRowsFromMergedView(t *testing.T) {
 	if head.Body.Len() != 0 {
 		t.Fatalf("HEAD body=%q", head.Body.String())
 	}
+	if head.Header().Get("Cache-Control") != "public, max-age=60" || head.Header().Get("X-Malibu-Rate-Card-Merged") != "routed" || !strings.Contains(strings.Join(head.Header().Values("Vary"), ","), "Origin") {
+		t.Fatalf("HEAD include_routed headers=%v", head.Header())
+	}
 	// A shared cache must key on Origin (CORS) as well as Accept-Encoding.
 	corsReq := httptest.NewRequest(http.MethodGet, "/v1/rate-card?include_routed=1", nil)
 	corsReq.Header.Set("Origin", "https://malibu.tech")

@@ -154,9 +154,9 @@ const (
 	// UnlimitedModel is the default routed model the plan covers (overridable
 	// via unlimited_plan.model in coordinator config).
 	UnlimitedModel = "deepseek/deepseek-v4.1-flash"
-	// UnlimitedPriceCredits is the per-period fee per seat ($25.00); a
+	// UnlimitedPriceCredits is the per-period fee per seat ($29.00); a
 	// period with n agents costs n times this.
-	UnlimitedPriceCredits int64 = 25_000_000
+	UnlimitedPriceCredits int64 = 29_000_000
 	// UnlimitedMaxAgents is the most seats one subscription can have.
 	UnlimitedMaxAgents = 2
 	// UnlimitedSlotsPerSeat is the number of concurrent streams included per seat.
@@ -167,7 +167,7 @@ const (
 	// unlimitedLegacyAgents is the agents value of fee rows written before
 	// the agents column existed ($25 periods sold with 2 slots): legacy
 	// subscribers map to 1 seat (= UnlimitedSlotsPerSeat = 2 slots) and
-	// renew at 1 seat ($25).
+	// renew at 1 seat, at the current UnlimitedPriceCredits.
 	unlimitedLegacyAgents = 1
 	// UnlimitedMaxPaceDebt caps how far one close can push the slow-lane
 	// clock ahead of now, so a single huge request never locks an account
@@ -399,9 +399,9 @@ func (s *Store) ensureUnlimitedPlanTables(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	// Fee rows written before agents existed represent 1 seat ($25, 2 slots),
+	// Fee rows written before agents existed represent 1 seat (2 slots),
 	// matching UnlimitedSlotsPerSeat = 2 so active buyers keep 2 slots and
-	// renew at $25 instead of being bumped to 2 seats ($50). Legacy agents=1
+	// renew at one seat's price instead of being bumped to 2 seats. Legacy agents=1
 	// rows stay rollback-safe under contract 11; floor 12 is recorded lazily
 	// only when a contract-12 feature (agents>1 or custom model) is exercised.
 	if !exists {

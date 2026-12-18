@@ -787,7 +787,7 @@ func TestStripePartialThenFullRefundLeavesNoDebt(t *testing.T) {
 		t.Fatalf("first-day refund restores the whole unused fee: n=%d restored=%d", n, restored)
 	}
 	bal, err := store.PrepaidBalanceFor(ctx, "acct_pr")
-	if err != nil || bal.PaidCredits != 20_000_000 || bal.SpentCredits != 0 || bal.USDCAvailable() != 20_000_000 || bal.StripeClawbackOwed != 0 {
+	if left := UnlimitedPriceCredits - 5_000_000; err != nil || bal.PaidCredits != left || bal.SpentCredits != 0 || bal.USDCAvailable() != left || bal.StripeClawbackOwed != 0 {
 		t.Fatalf("after partial refund: %+v %v", bal, err)
 	}
 	// The rest of the payment refunded later comes out of that balance.

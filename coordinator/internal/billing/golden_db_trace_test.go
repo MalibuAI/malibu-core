@@ -1523,7 +1523,7 @@ func TestGoldenDBTrace_UnlimitedPlanStripe(t *testing.T) {
 		tr, cur = append(tr, goldenBillingTraceStep{Action: act, Before: cur, After: nxt}), nxt
 	}
 	t1 := now.Add(time.Minute)
-	_, err := s.MintUnlimitedSubscriptionInvoice(ctx, UnlimitedInvoiceInput{InvoiceID: "ig1", SubscriptionID: "sg1", AccountID: acct, CustomerID: "cg1", PaymentIntentID: "pg1", AmountCents: 2500, Agents: 1, SubStatus: "active", CheckoutMode: "monthly", PeriodStartMs: t1.UnixMilli(), PeriodEndMs: t1.Add(30 * 24 * time.Hour).UnixMilli()}, t1)
+	_, err := s.MintUnlimitedSubscriptionInvoice(ctx, UnlimitedInvoiceInput{InvoiceID: "ig1", SubscriptionID: "sg1", AccountID: acct, CustomerID: "cg1", PaymentIntentID: "pg1", AmountCents: UnlimitedMonthlyCentsPerSeat, Agents: 1, SubStatus: "active", CheckoutMode: "monthly", PeriodStartMs: t1.UnixMilli(), PeriodEndMs: t1.Add(30 * 24 * time.Hour).UnixMilli()}, t1)
 	step("MintStripeUnlimitedFee", t1, err)
 	h, err := admitUnlimitedTest(t, s, acct, "rg1", UnlimitedModel, t1.Add(time.Minute))
 	step("AdmitRoutedUnlimitedHold", t1.Add(time.Minute), err)

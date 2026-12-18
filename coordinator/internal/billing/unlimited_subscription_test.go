@@ -29,12 +29,12 @@ func uMn(t time.Time, m int) time.Time { return t.Add(time.Duration(m) * time.Mi
 func uDy(t time.Time, d int) time.Time { return t.Add(time.Duration(d) * 24 * time.Hour) }
 
 func uInv(inv, sub, a, pi string, st time.Time) UnlimitedInvoiceInput {
-	return UnlimitedInvoiceInput{InvoiceID: inv, SubscriptionID: sub, AccountID: a, CustomerID: "cus_" + a, PaymentIntentID: pi, AmountCents: 2500, Agents: 1, SubStatus: "active", CheckoutMode: "monthly", PeriodStartMs: st.UnixMilli(), PeriodEndMs: uDy(st, 30).UnixMilli()}
+	return UnlimitedInvoiceInput{InvoiceID: inv, SubscriptionID: sub, AccountID: a, CustomerID: "cus_" + a, PaymentIntentID: pi, AmountCents: UnlimitedMonthlyCentsPerSeat, Agents: 1, SubStatus: "active", CheckoutMode: "monthly", PeriodStartMs: st.UnixMilli(), PeriodEndMs: uDy(st, 30).UnixMilli()}
 }
 
 func uYInv(inv, sub, a, pi string, st time.Time) UnlimitedInvoiceInput {
 	in := uInv(inv, sub, a, pi, st)
-	in.AmountCents, in.CheckoutMode, in.PeriodEndMs = 25000, "annual", uDy(st, 365).UnixMilli()
+	in.AmountCents, in.CheckoutMode, in.PeriodEndMs = UnlimitedAnnualCentsPerSeat, "annual", uDy(st, 365).UnixMilli()
 	return in
 }
 
@@ -120,7 +120,7 @@ func TestUnlimitedAnnualSlicesAndTrialWindow(t *testing.T) {
 		t.Fatal(st)
 	}
 	var n, dur, price, s0, s1, rest int64
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*),COALESCE(SUM(period_end_ms-period_start_ms),0),COALESCE(SUM(price_credits),0) `+qChg+` AND funding=?`, "ay", UnlimitedFundingStripe).Scan(&n, &dur, &price); err != nil || n != UnlimitedAnnualSlices || dur != yr.PeriodEndMs-yr.PeriodStartMs || price != 25000*10_000 {
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*),COALESCE(SUM(period_end_ms-period_start_ms),0),COALESCE(SUM(price_credits),0) `+qChg+` AND funding=?`, "ay", UnlimitedFundingStripe).Scan(&n, &dur, &price); err != nil || n != UnlimitedAnnualSlices || dur != yr.PeriodEndMs-yr.PeriodStartMs || price != UnlimitedAnnualCentsPerSeat*10_000 {
 		t.Fatal(n, dur, price, err)
 	}
 	a0 := uDy(now, 31)

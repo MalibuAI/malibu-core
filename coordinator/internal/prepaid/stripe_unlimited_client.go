@@ -365,16 +365,18 @@ func (c *stripeAPIClient) CreateBillingPortalSession(ctx context.Context, custom
 	return resp.URL, nil
 }
 
-// stripeEmailKeyHash is a short, stable hash of an email for idempotency
-// keys, so the address itself never appears in a key.
+// stripeEmailKeyHash is a short hash of exactly the email sent, for
+// idempotency keys, so the address itself never appears in a key.
 func stripeEmailKeyHash(email string) string {
-	sum := sha256.Sum256([]byte(strings.ToLower(strings.TrimSpace(email))))
+	sum := sha256.Sum256([]byte(email))
 	return hex.EncodeToString(sum[:8])
 }
 
 // SetCustomerEmailIfEmpty sets email on a Stripe Customer that has none. A
 // customer that already has an email (for example one the buyer changed in
-// the billing portal) or that was deleted is left alone.
+// the billing portal) or that was deleted is left alone. Stripe has no
+// conditional update, so an email set between the GET and the POST can be
+// replaced; that window is a few hundred milliseconds.
 func (c *stripeAPIClient) SetCustomerEmailIfEmpty(ctx context.Context, customerID, email string) error {
 	if customerID == "" || email == "" {
 		return nil

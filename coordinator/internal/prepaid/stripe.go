@@ -218,7 +218,7 @@ func (s *Service) createStripeCheckout(w http.ResponseWriter, r *http.Request, a
 	}
 	customerID := cust.StripeCustomerID
 	if !exists {
-		createdID, cErr := s.stripeClient.CreateCustomer(r.Context(), accountID, "")
+		createdID, cErr := s.stripeClient.CreateCustomer(r.Context(), accountID)
 		if cErr != nil {
 			s.cfg.Logger.Warn().Err(cErr).Str("account_id", accountID).Msg("stripe customer creation failed")
 			writeError(w, http.StatusBadGateway, "api_error", "stripe_upstream_error", "Could not create Stripe checkout session")

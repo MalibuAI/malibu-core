@@ -620,18 +620,25 @@ func TestUnlimitedCheckoutPutsBuyerEmailOnCustomer(t *testing.T) {
 		}
 	}
 
-	// New customer: email set on create; the idempotency key carries a
-	// hash, never the address.
+	// New customer: created with the same idempotency key as a card top-up
+	// (so the two replay one customer), then the email is set on it; the
+	// email update's key carries a hash, never the address.
 	ok("acct_e", "buyer@example.com")
 	if got := fake.customers["cus_acct_e"]; got != "buyer@example.com" {
 		t.Fatalf("new customer email = %q", got)
 	}
-	if k := fake.custKeys[len(fake.custKeys)-1]; !strings.HasPrefix(k, "customer:acct_e:") || strings.Contains(k, "example.com") {
+	if k := fake.custKeys[len(fake.custKeys)-1]; k != "customer:acct_e" {
 		t.Fatalf("customer idempotency key %q", k)
 	}
+	if f := fake.forms["POST /v1/customers"]; f[len(f)-1].Get("email") != "" {
+		t.Fatal("create must not carry the email (top-up path uses the same key)")
+	}
 
-	// No email: unchanged key and no email field.
+	// No email: no email field and no update call.
 	ok("acct_n", "")
+	if len(fake.forms["GET /v1/customers/cus_acct_n"]) != 0 {
+		t.Fatal("no email must not read the customer")
+	}
 	if got := fake.customers["cus_acct_n"]; got != "" {
 		t.Fatalf("no-email customer email = %q", got)
 	}

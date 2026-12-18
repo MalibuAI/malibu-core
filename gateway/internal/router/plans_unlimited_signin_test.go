@@ -3,6 +3,7 @@ package router
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -126,4 +127,123 @@ func TestUnlimitedCheckoutRequiresRecoverableLogin(t *testing.T) {
 		t.Fatalf("portal forwarded an email header: %v", gotEmail)
 	}
 	mu.Unlock()
+}
+
+// Balance purchases of Unlimited (activate, subscribe tier=unlimited) need
+// the same sign-in; other subscribe tiers and a client copy of the email
+// header are unaffected.
+func TestUnlimitedBalancePurchaseRequiresRecoverableLogin(t *testing.T) {
+	var mu sync.Mutex
+	var upstream []string
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		var body []byte
+		if r.Body != nil {
+			body, _ = io.ReadAll(r.Body)
+		}
+		mu.Lock()
+		upstream = append(upstream, r.URL.Path+" "+string(body))
+		mu.Unlock()
+		return responseWithBody(http.StatusOK, http.Header{"Content-Type": []string{"application/json"}}, `{}`), nil
+	})}
+	h, store, _, cfg := newRetryHarness(t, client, nil)
+	keyless := createAccountAndKey(t, store, cfg, "prepaid_bal")
+	instant := createAccountAndKey(t, store, cfg, "acct_inst_bal")
+	github := createAccountAndKey(t, store, cfg, "acct_gh_bal")
+	if err := store.AddAccountIdentity(context.Background(), storage.AccountIdentity{AccountID: "acct_gh_bal", Provider: "github", ProviderUserID: "gh_bal", CreatedAt: fixedNow()}); err != nil {
+		t.Fatal(err)
+	}
+	post := func(key, route, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/v1/plans/"+route, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+key)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+	for _, key := range []string{keyless, instant} {
+		for _, c := range []struct{ route, body string }{
+			{"unlimited/activate", `{}`},
+			{"subscribe", `{"tier":"unlimited"}`},
+			{"subscribe", `{"tier":" UNLIMITED ","agents":2}`},
+			{"subscribe", `{"TIER":"unlimited"}`},
+		} {
+			rec := post(key, c.route, c.body)
+			if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "unlimited_sign_in_required") {
+				t.Fatalf("%s %s: %d %s", c.route, c.body, rec.Code, rec.Body)
+			}
+		}
+	}
+	mu.Lock()
+	if len(upstream) != 0 {
+		t.Fatalf("refused purchases reached the coordinator: %v", upstream)
+	}
+	mu.Unlock()
+
+	// Other tiers stay open to keyless accounts, and the body is forwarded intact.
+	if rec := post(keyless, "subscribe", `{"tier":"builder"}`); rec.Code != http.StatusOK {
+		t.Fatalf("keyless builder: %d %s", rec.Code, rec.Body)
+	}
+	// Signed-in accounts pass on every Unlimited route.
+	if rec := post(github, "subscribe", `{"tier":"unlimited"}`); rec.Code != http.StatusOK {
+		t.Fatalf("github subscribe unlimited: %d %s", rec.Code, rec.Body)
+	}
+	if rec := post(github, "unlimited/activate", `{}`); rec.Code != http.StatusOK {
+		t.Fatalf("github activate: %d %s", rec.Code, rec.Body)
+	}
+	mu.Lock()
+	want := []string{`/internal/plans/subscribe {"tier":"builder"}`, `/internal/plans/subscribe {"tier":"unlimited"}`, `/internal/plans/unlimited/activate {}`}
+	if strings.Join(upstream, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("upstream = %q", upstream)
+	}
+	mu.Unlock()
+
+	if !isInternalMacProviderHeader(plansBuyerEmailHeader) {
+		t.Fatal("the buyer email header must be stripped at ingress")
+	}
+}
+
+type identityStub struct {
+	Store
+	ids map[string]storage.AccountIdentity
+	err error
+}
+
+func (s identityStub) LookupAccountIdentityByProvider(_ context.Context, _ string, provider string) (storage.AccountIdentity, error) {
+	if s.err != nil {
+		return storage.AccountIdentity{}, s.err
+	}
+	if id, ok := s.ids[provider]; ok {
+		return id, nil
+	}
+	return storage.AccountIdentity{}, storage.ErrNotFound
+}
+
+type noLookupStub struct{ Store }
+
+func TestUnlimitedSignInGateFailsClosed(t *testing.T) {
+	gate := func(st Store, account string) (bool, int, string) {
+		s := &Server{store: st}
+		rec := httptest.NewRecorder()
+		ok := s.unlimitedSignInGate(context.Background(), rec, account)
+		return ok, rec.Code, rec.Body.String()
+	}
+	// Read error: 503, never let through.
+	if ok, code, body := gate(identityStub{err: errors.New("db down")}, "prepaid_x"); ok || code != http.StatusServiceUnavailable || !strings.Contains(body, "plans_unavailable") {
+		t.Fatalf("read error: ok=%v %d %s", ok, code, body)
+	}
+	// A store without identity lookup refuses keyless accounts.
+	if ok, code, _ := gate(noLookupStub{}, "acct_inst_x"); ok || code != http.StatusForbidden {
+		t.Fatalf("no lookup: ok=%v %d", ok, code)
+	}
+	// An identity row with an empty provider user id does not count.
+	empty := identityStub{ids: map[string]storage.AccountIdentity{"github": {ProviderUserID: "  "}}}
+	if ok, code, _ := gate(empty, "prepaid_x"); ok || code != http.StatusForbidden {
+		t.Fatalf("empty identity: ok=%v %d", ok, code)
+	}
+	// Signed-in accounts never touch the store, even a broken one.
+	if ok, _, _ := gate(identityStub{err: errors.New("db down")}, "acct_x"); !ok {
+		t.Fatal("acct_ account refused")
+	}
+	if ok, _, _ := gate(identityStub{ids: map[string]storage.AccountIdentity{"solana": {ProviderUserID: "So1"}}}, "prepaid_x"); !ok {
+		t.Fatal("wallet identity refused")
+	}
 }

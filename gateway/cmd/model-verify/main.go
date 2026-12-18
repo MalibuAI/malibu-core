@@ -37,6 +37,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	root := fs.String("root", "", "repository root containing catalog/models (default: search upward from the working directory)")
 	rateCard := fs.String("rate-card", "", "rate-card.json used for pricing parity (default: <root>/"+defaultRateCardPath+")")
+	coordConfig := fs.String("coordinator-config", "", "coordinator yaml whose billing.routed_rate_card rows also count for pricing parity (default: <root>/"+defaultCoordinatorConfigPath+")")
 	write := fs.Bool("write", false, "regenerate catalog/dist artifacts instead of failing on drift")
 	live := fs.Bool("live", false, "run live capability probes (requires MALIBU_API_KEY)")
 	apiBase := fs.String("api-base", "https://api.malibu.tech/v1", "OpenAI-compatible API base for -live")
@@ -72,6 +73,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 	if *rateCard == "" {
 		*rateCard = filepath.Join(*root, filepath.FromSlash(defaultRateCardPath))
+	}
+	if *coordConfig == "" {
+		*coordConfig = filepath.Join(*root, filepath.FromSlash(defaultCoordinatorConfigPath))
 	}
 
 	if *stampReport != "" {
@@ -126,6 +130,17 @@ func run(args []string, stdout, stderr io.Writer) int {
 	reg, errs := LoadRegistry(*root)
 	errs = append(errs, ValidateRegistry(reg, time.Now().UTC())...)
 	rows, err := LoadRateCardRowKeys(*rateCard)
+	if err == nil {
+		// Routed models priced by billing.routed_rate_card (SPEC-005 §5.6.1)
+		// are priced as much as signed rows: the coordinator bills them and
+		// /v1/rate-card?include_routed=1 publishes them.
+		routed, rErr := LoadRoutedRateCardKeys(*coordConfig)
+		if rErr != nil {
+			err = fmt.Errorf("coordinator config %s: %w", *coordConfig, rErr)
+		} else {
+			rows = mergeRowKeys(rows, routed)
+		}
+	}
 	if err != nil {
 		errs = append(errs, fmt.Errorf("rate card: %w", err))
 	} else {

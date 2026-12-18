@@ -60,16 +60,16 @@ func TestAnthropicInConversationSystemMessages(t *testing.T) {
 	if c := msgs[0].(map[string]any)["content"]; c != "top" {
 		t.Fatalf("top-level system = %v", c)
 	}
-	// "reminder one" follows the last user message before it: there is no
-	// later user message before the tool round trip, so it waits for the
-	// next one, after that message's tool results.
-	if c := msgs[1].(map[string]any)["content"]; c != "read a.txt" {
-		t.Fatalf("first user = %v", c)
+	// "reminder one" follows the first user message directly, so it stays
+	// there, before the assistant turn. "reminder two" follows the assistant
+	// turn, so it joins the next user message after its tool results.
+	if c := msgs[1].(map[string]any)["content"]; c != "read a.txt\n\nreminder one" {
+		t.Fatalf("first user = %q", c)
 	}
 	if c := msgs[3].(map[string]any)["tool_call_id"]; c != "toolu_1" {
 		t.Fatalf("tool reply = %v", msgs[3])
 	}
-	if c := msgs[4].(map[string]any)["content"]; c != "reminder one\n\nreminder two\n\nand then?" {
+	if c := msgs[4].(map[string]any)["content"]; c != "reminder two\n\nand then?" {
 		t.Fatalf("merged user = %q", c)
 	}
 }

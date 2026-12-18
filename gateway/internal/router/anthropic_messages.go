@@ -1530,10 +1530,12 @@ func anthropicStripToolAdditions(raw json.RawMessage) (json.RawMessage, error) {
 // anthropicNormalizeSystemMessages accepts the role "system" messages that
 // current Claude Code clients send inside messages. Many open-weight chat
 // templates refuse a system message that is not first, so each one's text
-// (tool_addition blocks dropped) is merged into the next user message, after
-// its tool_result blocks and before its own content; system text after the
-// last user message is appended to that message (a later turn moves it on
-// to the next user message). No system role reaches the chat sequence; a
+// (tool_addition blocks dropped) joins the nearest user message: appended to
+// the user message right before it, else merged into the next user message
+// after its tool_result blocks and before its own content. System text after
+// an assistant turn with no user message following is appended to the last
+// user message, so an assistant prefill stays last. Text stays attached to
+// the same user message on later turns. No system role reaches the chat sequence; a
 // user message holding only tool results gains a user text message after
 // its tool replies, a shape every route already handles.
 // Conversion and native-hint extraction both read the normalized list, so
@@ -1564,9 +1566,20 @@ func anthropicNormalizeSystemMessages(messages []anthropicInputMessage) ([]anthr
 			if err != nil {
 				return nil, fmt.Errorf("messages[%d]: %w", i, err)
 			}
-			if strings.TrimSpace(text) != "" {
-				pending = append(pending, text)
+			if strings.TrimSpace(text) == "" {
+				continue
 			}
+			if n := len(out); n > 0 && strings.TrimSpace(out[n-1].Role) == "user" && len(pending) == 0 {
+				// Right after a user message: keep it there, before the
+				// assistant turn, as the client ordered it.
+				merged, err := anthropicMergeSystemText(out[n-1].Content, []string{text}, false)
+				if err != nil {
+					return nil, fmt.Errorf("messages[%d]: %w", i, err)
+				}
+				out[n-1] = anthropicInputMessage{Role: out[n-1].Role, Content: merged}
+				continue
+			}
+			pending = append(pending, text)
 			continue
 		}
 		if role == "user" && len(pending) > 0 {

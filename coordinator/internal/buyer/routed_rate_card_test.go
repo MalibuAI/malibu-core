@@ -129,6 +129,10 @@ func TestValidateRoutedRateCardAllowsOnlyIdenticalRewardsOverlap(t *testing.T) {
 		// The rewards row is identical but its alias is also claimed by a
 		// native candidate key: a second claimant is never shadowed.
 		"identical row, shared alias": {"gemma-4-26b-a4b-it": runtimeParityEntry(700, 700, 1400)},
+		// The routed key is the projection key of a rewards row with another
+		// key (grok-4.7 publishes as x-ai/grok-4.7): it is not the tolerated
+		// same-key overlap, so it can never be published next to that row.
+		"identical row at the projection key": {"x-ai/grok-4.7": runtimeParityEntry(120000, 30000, 600000)},
 	} {
 		if err := ValidateRoutedRateCardAgainstFeeds(feeds, card, rewards.RateCard); err == nil || !strings.Contains(err.Error(), "collides with native") {
 			t.Fatalf("%s: expected collision error, got %v", name, err)

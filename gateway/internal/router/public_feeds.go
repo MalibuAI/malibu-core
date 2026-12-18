@@ -349,18 +349,24 @@ func (s *Server) serveMergedRateCard(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	// The full merged view is the same for every caller and is already held
-	// here for up to 60 s, so shared caches may hold it for 60 s too. A
-	// no-store answer would send every page view through a site's rewrite
-	// proxy to this gateway, where all of them share one per-IP bucket.
-	w.Header().Set("Cache-Control", "public, max-age=60")
-	// Append, so a CORS Vary: Origin stays; also name Origin when the CORS
-	// layer did not (a request without Origin), so a shared cache never
-	// answers a browser with a copy stored without its CORS headers.
-	addVaryToken(w.Header(), "Accept-Encoding")
-	addVaryToken(w.Header(), "Origin")
 	if strings.EqualFold(strings.TrimSpace(header.Get("X-Malibu-Rate-Card-Merged")), "routed") {
+		// The full merged view is the same for every caller and is already
+		// held here for up to 60 s, so shared caches may hold it for 60 s
+		// too. A no-store answer would send every page view through a site's
+		// rewrite proxy to this gateway, where all of them share one per-IP
+		// bucket.
+		w.Header().Set("Cache-Control", "public, max-age=60")
 		w.Header().Set("X-Malibu-Rate-Card-Merged", "routed")
+		// Append, so a CORS Vary: Origin stays; also name Origin when the
+		// CORS layer did not (a request without Origin), so a shared cache
+		// never answers a browser with a copy stored without CORS headers.
+		addVaryToken(w.Header(), "Accept-Encoding")
+		addVaryToken(w.Header(), "Origin")
+	} else {
+		// A signed body served under the merged URL (fallback after a failed
+		// merged fetch, or a coordinator that ignored include_routed) is
+		// never stored in shared caches under the merged URL.
+		w.Header().Set("Cache-Control", "private, max-age=60")
 	}
 	w.WriteHeader(http.StatusOK)
 	if r.Method == http.MethodHead {

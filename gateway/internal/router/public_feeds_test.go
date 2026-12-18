@@ -1005,6 +1005,17 @@ func TestPublicRateCardMergedViewExpiresAt60sAndFallsBackToFreshSignedPair(t *te
 		t.Fatalf("merged fetches inside the failure window=%d want 2", mergedHits)
 	}
 	mu.Unlock()
+	// The full view falls back to the fresh signed body, which must not be
+	// shared-cacheable under the merged URL.
+	fallback := assertStatus(t, h, http.MethodGet, "/v1/rate-card?include_routed=1", "", "", "192.0.2.16", http.StatusOK)
+	if fallback.Body.String() != signedBody || fallback.Header().Get("Cache-Control") != "private, max-age=60" || fallback.Header().Get("X-Malibu-Rate-Card-Merged") != "" {
+		t.Fatalf("include_routed fallback: body=%q headers=%v", fallback.Body.String(), fallback.Header())
+	}
+	mu.Lock()
+	if mergedHits != 2 {
+		t.Fatalf("merged fetches after the fallback read=%d want 2", mergedHits)
+	}
+	mu.Unlock()
 	advance(6 * time.Second)
 	assertStatus(t, h, http.MethodGet, "/v1/rate-card?model=signed-model", "", "", "192.0.2.15", http.StatusOK)
 	mu.Lock()
@@ -1203,7 +1214,7 @@ func TestPublicRateCardOlderCoordinatorIgnoringIncludeRouted(t *testing.T) {
 		t.Fatalf("unfiltered body=%q want signed bytes", full.Body.String())
 	}
 	merged := assertStatus(t, h, http.MethodGet, "/v1/rate-card?include_routed=1", "", "", "192.0.2.10", http.StatusOK)
-	if merged.Body.String() != signedBody || merged.Header().Get("X-Malibu-Rate-Card-Merged") != "" || merged.Header().Get("Cache-Control") != "public, max-age=60" {
+	if merged.Body.String() != signedBody || merged.Header().Get("X-Malibu-Rate-Card-Merged") != "" || merged.Header().Get("Cache-Control") != "private, max-age=60" {
 		t.Fatalf("include_routed body=%q headers=%v", merged.Body.String(), merged.Header())
 	}
 	signed := assertStatus(t, h, http.MethodGet, "/v1/rate-card?model=signed-model", "", "", "192.0.2.10", http.StatusOK)

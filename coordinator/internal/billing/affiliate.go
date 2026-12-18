@@ -763,14 +763,14 @@ SELECT COUNT(*)
          NOT EXISTS(SELECT 1 FROM prepaid_stripe_payments sp WHERE sp.account_id = aa.referred_account_id)
          AND (
              COALESCE((SELECT spent_credits FROM prepaid_balances pb WHERE pb.account_id = aa.referred_account_id), 0) >= ?2
-          OR COALESCE((SELECT SUM(usdc_credits) FROM promo_credit_charges pcc WHERE pcc.account_id = aa.referred_account_id), 0) >= ?2
+          OR COALESCE((SELECT t.promo_usdc_credits + t.unlogged_usdc_credits FROM prepaid_ledger_totals t WHERE t.account_id = aa.referred_account_id), 0) >= ?2
          )
        )
     OR MIN(
            COALESCE((SELECT spent_credits FROM prepaid_balances pb WHERE pb.account_id = aa.referred_account_id), 0),
-           COALESCE((SELECT SUM(amount_credits) FROM prepaid_payments pp WHERE pp.account_id = aa.referred_account_id AND pp.status = 'credited' AND pp.payer <> 'stripe'), 0)
+           COALESCE((SELECT t.crypto_paid_credits FROM prepaid_ledger_totals t WHERE t.account_id = aa.referred_account_id), 0)
        ) >= ?2
-    OR COALESCE((SELECT SUM(paid_spend_credits) FROM affiliate_ledger al WHERE al.referred_account_id = aa.referred_account_id AND al.status <> 'void'), 0) >= ?2
+    OR COALESCE((SELECT t.affiliate_attributed_credits FROM prepaid_ledger_totals t WHERE t.account_id = aa.referred_account_id), 0) >= ?2
    )`, referrerAccountID, minSpend).Scan(&count)
 	if err != nil {
 		return 0, fmt.Errorf("affiliate: paying referrals count: %w", err)

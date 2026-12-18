@@ -637,6 +637,9 @@ func runCoordinator() (exitCode int) {
 	defer closeFlopDB()
 	moneySQLiteActivity := newMoneySQLiteActivity(time.Now())
 	startMoneySQLiteWALCheckpointer(shutdownCtx, moneyCheckpointDB, metricsHandle, logger, moneySQLiteActivity, cfg.Storage.DBPath)
+	// Compares prepaid_ledger_totals with the ledger sums it replaced and
+	// logs any drift (never fatal): 10 minutes after start, then daily.
+	go billingStore.RunPrepaidLedgerTotalsCheck(shutdownCtx, 10*time.Minute, 24*time.Hour)
 	startRouteSnapshotJournalWALCheckpointer(shutdownCtx, routeSnapshotJournalCheckpointDB, metricsHandle, logger, moneySQLiteActivity, routeSnapshotJournalDBPath(cfg.Storage.DBPath))
 	// SPEC-017 v0.1.8 Step 2 — rollup runner. Reads OLTP source
 	// tables via `statsPools.Rollup`, writes the seven

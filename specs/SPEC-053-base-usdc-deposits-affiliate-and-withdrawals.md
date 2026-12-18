@@ -1,6 +1,6 @@
 # SPEC-053 - Base USDC Direct Deposits, Promo Credits, Affiliate Revshare, and Payout Account Surface
 
-**Version:** 0.3.0
+**Version:** 0.3.1
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/Augustas11/macprovider/issues/2710
@@ -9,7 +9,7 @@ Issue: https://github.com/Augustas11/macprovider/issues/2710
 {
   "spec_id": "SPEC-053",
   "title": "Base USDC Direct Deposits, Promo Credits, Affiliate Revshare, and Payout Account Surface",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "path": "specs/SPEC-053-base-usdc-deposits-affiliate-and-withdrawals.md",
   "status": "draft",
   "owner": "@Augustas11",
@@ -142,6 +142,10 @@ added to `prepaid_balances.paid_credits` or withdrawn as USDC.
   `promo_credit_charges` is unique on `(account_id, request_id, source_type)` so
   neither cross-account request ID collisions nor fleet-to-routed fallback under
   the same request ID can drop or double-charge promo credits.
+- A routed or media settlement with zero promo share writes no
+  `promo_credit_charges` row (SPEC-005 v0.6.60 §2.1d item 2); a missing row
+  means zero promo, and the USDC it would have recorded is counted in
+  `prepaid_ledger_totals.unlogged_usdc_credits`.
 - Promo spend MUST NEVER earn affiliate commissions.
 
 ### SPEC-053-R003 - Margin-capped affiliate revshare and anti-abuse

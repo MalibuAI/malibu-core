@@ -695,7 +695,8 @@ exit 1
                 self.assertEqual(qc.stdout.strip(), "ok")
 
         body = DEPLOY_SCRIPT.read_text(encoding="utf-8")
-        self.assertIn("?mode=ro&immutable=1", body)
+        self.assertIn("backup verification failed", body)
+        self.assertIn("os.O_EXCL | os.O_NOFOLLOW", body)
         self.assertIn("set +e", body)
         self.assertIn("O_NOFOLLOW", body)
         self.assertIn("--max-time 5", body)
@@ -823,7 +824,14 @@ class RemoteRolloutExecutionTest(unittest.TestCase):
             "state_path = pathlib.Path(os.environ['FAKE_SYSTEMD_STATE'])\n"
             "log_path = pathlib.Path(os.environ['FAKE_SYSTEMD_LOG'])\n"
             "state = json.loads(state_path.read_text(encoding='utf-8'))\n"
-            "cmd, unit = sys.argv[1], sys.argv[2]\n"
+            "cmd, unit = sys.argv[1], sys.argv[-1]\n"
+            "if cmd == 'show':\n"
+            "    n = state.setdefault('_nrestarts', 0)\n"
+            "    if os.environ.get('FAKE_CRASHLOOP') == '1' and state.get(unit, {}).get('active') == 'active':\n"
+            "        state['_nrestarts'] = n + 1\n"
+            "    state_path.write_text(json.dumps(state), encoding='utf-8')\n"
+            "    print(state['_nrestarts'])\n"
+            "    sys.exit(0)\n"
             "with log_path.open('a', encoding='utf-8') as f:\n"
             "    f.write(f'{cmd} {unit}\\n')\n"
             "info = state.setdefault(unit, {'active': 'inactive', 'enabled': 'disabled'})\n"
@@ -978,6 +986,7 @@ class RemoteRolloutExecutionTest(unittest.TestCase):
         db_action: str = "offline-copy",
         health_timeout: str = "1",
         extra_env: dict[str, str] | None = None,
+        allow_config_only: bool = False,
     ) -> subprocess.CompletedProcess[str]:
         env = dict(h["env"])  # type: ignore[arg-type]
         if extra_env:
@@ -996,6 +1005,7 @@ class RemoteRolloutExecutionTest(unittest.TestCase):
                 "v1.0.1",
                 "non_additive",
                 str(h["sidecar_spec"]),
+                "1" if allow_config_only else "0",
             ],
             env=env,
             capture_output=True,
@@ -1149,7 +1159,22 @@ class RemoteRolloutExecutionTest(unittest.TestCase):
                 'if [ "$1" = "--validate-config" ]; then echo "config: ok"; exit 0; fi\n'
                 "echo 'v1.0.1'\n",
             )
-            proc = self._run_remote(h)
+            refused = self._run_remote(h)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("--allow-config-only-check", refused.stderr)
+            self.assertIn("nothing was stopped", refused.stderr)
+            calls = pathlib.Path(str(h["log_file"])).read_text(encoding="utf-8") if pathlib.Path(str(h["log_file"])).exists() else ""
+            self.assertNotIn("stop macprovider-coordinator.service", calls)
+        with tempfile.TemporaryDirectory() as tmp2:
+            h2 = self._prepare_harness(pathlib.Path(tmp2), db_journal_mode="WAL", hold_stats_sidecar=False)
+            self._replace_new_coordinator(
+                h2,
+                "#!/bin/sh\n"
+                'if [ "$1" = "--validate-boot" ]; then echo "flag provided but not defined: -validate-boot" >&2; exit 2; fi\n'
+                'if [ "$1" = "--validate-config" ]; then echo "config: ok"; exit 0; fi\n'
+                "echo 'v1.0.1'\n",
+            )
+            proc = self._run_remote(h2, allow_config_only=True)
             self.assertEqual(proc.returncode, 0, msg=proc.stderr)
             self.assertIn("predates --validate-boot", proc.stderr)
 
@@ -1159,9 +1184,13 @@ class RemoteRolloutExecutionTest(unittest.TestCase):
             db_path = h["db_path"]
             assert isinstance(db_path, pathlib.Path)
             # A corrupt backup would abort a restore; the fast path must never read it.
+            inode_before = db_path.stat().st_ino
             proc = self._run_remote(h, extra_env={"FAKE_CORRUPT_BAK_GLOB": f"{db_path}.bak-pre-*"})
             self.assertNotEqual(proc.returncode, 0)
-            self.assertIn("databases unchanged since backup", proc.stderr)
+            self.assertIn("unchanged since backup; not restored", proc.stderr)
+            self.assertNotIn("backup verification failed", proc.stderr)
+            self.assertEqual(db_path.stat().st_ino, inode_before)
+            self.assertFalse((db_path.parent / (db_path.name + ".restore.tmp")).exists())
             self.assertNotIn("CRITICAL", proc.stderr)
             state = json.loads(pathlib.Path(str(h["state_file"])).read_text(encoding="utf-8"))
             self.assertEqual(state["macprovider-coordinator.service"]["active"], "active")
@@ -1176,29 +1205,30 @@ class RemoteRolloutExecutionTest(unittest.TestCase):
             assert isinstance(db_path, pathlib.Path)
             proc = self._run_remote(h, extra_env={"FAKE_MUTATE_DB_ON_RESTART": str(db_path)})
             self.assertNotEqual(proc.returncode, 0)
-            self.assertNotIn("databases unchanged since backup", proc.stderr)
+            self.assertNotIn("coordinator.db unchanged since backup", proc.stderr)
             conn = sqlite3.connect(str(db_path))
             val = conn.execute("SELECT val FROM items WHERE id=1").fetchone()[0]
             conn.close()
             self.assertEqual(val, "before")
 
-    def test_new_db_writer_units_are_quiesced_and_restored(self) -> None:
+    def test_db_writer_units_are_quiesced_and_read_only_watchers_are_not(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             h = self._prepare_harness(pathlib.Path(tmp), db_journal_mode="WAL", hold_stats_sidecar=False)
             state_file = pathlib.Path(str(h["state_file"]))
             state = json.loads(state_file.read_text(encoding="utf-8"))
-            for unit in ("macprovider-monitor.timer", "malibu-kpi-watchdog.timer"):
+            for unit in ("stats-billing-mirror.timer", "macprovider-monitor.timer", "malibu-kpi-watchdog.timer"):
                 state[unit] = {"active": "active", "enabled": "enabled"}
             state_file.write_text(json.dumps(state), encoding="utf-8")
             proc = self._run_remote(h)
             self.assertEqual(proc.returncode, 0, msg=proc.stderr)
             calls = pathlib.Path(str(h["log_file"])).read_text(encoding="utf-8")
+            self.assertIn("stop stats-billing-mirror.timer", calls)
+            self.assertIn("start stats-billing-mirror.timer", calls)
+            # Read-only watchers (outage alerting) keep running through a deploy.
             for unit in ("macprovider-monitor.timer", "malibu-kpi-watchdog.timer"):
-                self.assertIn(f"stop {unit}", calls)
-                self.assertIn(f"start {unit}", calls)
+                self.assertNotIn(f"stop {unit}", calls)
             state = json.loads(state_file.read_text(encoding="utf-8"))
-            self.assertEqual(state["macprovider-monitor.timer"]["active"], "active")
-            self.assertEqual(state["malibu-kpi-watchdog.timer"]["active"], "active")
+            self.assertEqual(state["stats-billing-mirror.timer"]["active"], "active")
 
     def test_writer_holding_the_lock_is_waited_for_and_its_commit_is_in_the_backup(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1222,6 +1252,75 @@ class RemoteRolloutExecutionTest(unittest.TestCase):
             try:
                 proc = self._run_remote(h)
             finally:
+                writer.wait(timeout=30)
+            self.assertNotIn("modified during offline copy", proc.stderr)
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            baks = list(db_path.parent.glob("coordinator.db.bak-pre-*"))
+            self.assertEqual(len(baks), 1)
+            conn = sqlite3.connect(f"file:{baks[0]}?mode=ro", uri=True)
+            self.assertEqual(conn.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+            conn.close()
+
+    def test_crash_loop_is_detected_without_waiting_for_the_full_health_timeout(self) -> None:
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            h = self._prepare_harness(pathlib.Path(tmp), db_journal_mode="WAL", healthz_fail=True)
+            started = time.monotonic()
+            proc = self._run_remote(h, health_timeout="60", extra_env={"FAKE_CRASHLOOP": "1"})
+            elapsed = time.monotonic() - started
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("crash-looping", proc.stderr)
+            self.assertLess(elapsed, 30, msg=f"waited {elapsed:.1f}s")
+            opt_mp = h["opt_mp"]
+            assert isinstance(opt_mp, pathlib.Path)
+            self.assertIn("v1.0.0", (opt_mp / "coordinator").read_text(encoding="utf-8"))
+
+    def test_restore_never_writes_through_a_planted_restore_tmp_symlink(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            h = self._prepare_harness(pathlib.Path(tmp), db_journal_mode="WAL", healthz_fail=True)
+            db_path = h["db_path"]
+            assert isinstance(db_path, pathlib.Path)
+            victim = pathlib.Path(tmp) / "victim.txt"
+            victim.write_text("untouched", encoding="utf-8")
+            (db_path.parent / (db_path.name + ".restore.tmp")).symlink_to(victim)
+            proc = self._run_remote(h, extra_env={"FAKE_MUTATE_DB_ON_RESTART": str(db_path)})
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertEqual(victim.read_text(encoding="utf-8"), "untouched")
+            conn = sqlite3.connect(str(db_path))
+            val = conn.execute("SELECT val FROM items WHERE id=1").fetchone()[0]
+            conn.close()
+            self.assertEqual(val, "before")
+
+    def test_backup_is_never_written_through_a_symlink(self) -> None:
+        body = DEPLOY_SCRIPT.read_text(encoding="utf-8")
+        self.assertNotIn("shutil.copy2(db, bak)", body)
+        self.assertNotIn('cp -p "$db_bak"', body)
+        self.assertNotIn('chmod 0600 "$db_bak"', body)
+        self.assertNotIn("fix_sidecar_owners", body)
+
+    def test_writer_keeping_its_connection_open_does_not_block_the_copy(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            h = self._prepare_harness(pathlib.Path(tmp), db_journal_mode="WAL", hold_stats_sidecar=False)
+            db_path = h["db_path"]
+            assert isinstance(db_path, pathlib.Path)
+            stop_file = pathlib.Path(tmp) / "stop-writer"
+            writer = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-c",
+                    "import os, sqlite3, time\n"
+                    "c = sqlite3.connect(%r, timeout=10, isolation_level=None)\n"
+                    "while not os.path.exists(%r):\n"
+                    "    c.execute(\"INSERT INTO items (val) VALUES ('hot')\")\n"
+                    "    time.sleep(0.005)\n"
+                    "c.close()\n" % (str(db_path), str(stop_file)),
+                ]
+            )
+            try:
+                proc = self._run_remote(h)
+            finally:
+                stop_file.write_text("x", encoding="utf-8")
                 writer.wait(timeout=30)
             self.assertNotIn("modified during offline copy", proc.stderr)
             self.assertEqual(proc.returncode, 0, msg=proc.stderr)

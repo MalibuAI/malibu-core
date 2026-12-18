@@ -8,6 +8,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/augstar/macprovider-coordinator/internal/buyer"
+	"github.com/augstar/macprovider-coordinator/internal/config"
 )
 
 // runValidateMode runs the built coordinator binary with one validate flag
@@ -87,5 +90,23 @@ func TestValidateBootAndValidateConfigAreExclusive(t *testing.T) {
 	var exitErr *exec.ExitError
 	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 2 || !strings.Contains(stderr.String(), "mutually exclusive") {
 		t.Fatalf("err=%v stderr=%q, want exit 2 mutually exclusive", err, stderr.String())
+	}
+}
+
+func TestValidateBootPostStorageChecksRefuseWhatAStartWouldRefuse(t *testing.T) {
+	var cfg config.Config
+	if err := validateBootPostStorageChecks(cfg, buyer.AutotuneFeeds{}, false); err != nil {
+		t.Fatalf("empty config: %v", err)
+	}
+	cfg.ProofOfWeights.RequireAutotuneHelloGate = true
+	err := validateBootPostStorageChecks(cfg, buyer.AutotuneFeeds{}, false)
+	if err == nil || !strings.Contains(err.Error(), "require_autotune_hello_gate") {
+		t.Fatalf("hello gate without catalog: got %v", err)
+	}
+	cfg.ProofOfWeights.RequireAutotuneHelloGate = false
+	cfg.ProofOfWeights.TelemetryDrift.Enabled = true
+	err = validateBootPostStorageChecks(cfg, buyer.AutotuneFeeds{}, false)
+	if err == nil || !strings.Contains(err.Error(), "telemetry_drift") {
+		t.Fatalf("telemetry drift without catalog: got %v", err)
 	}
 }

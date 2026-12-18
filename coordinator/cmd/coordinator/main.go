@@ -309,6 +309,13 @@ func runCoordinator() (exitCode int) {
 	// the live coordinator, so a release that cannot boot on the live feeds
 	// is refused while the running coordinator keeps serving.
 	if *validateBoot {
+		// Checks that a real start runs after opening storage but that need
+		// neither the database nor the network; run them here too so a
+		// release that would exit on them is refused before the stop.
+		if err := validateBootPostStorageChecks(cfg, autotuneFeeds, autotuneCatalog != nil); err != nil {
+			fmt.Fprintf(os.Stderr, "%v\n", err)
+			os.Exit(1)
+		}
 		fmt.Println("boot: ok")
 		return
 	}
@@ -5645,4 +5652,41 @@ func reloadGatewayPolicyOnBuyerServer(cfg config.GatewayPolicyConfig, buyerServe
 		Str("gateway_policy_key_id", next.KeyID).
 		Str("event", "gateway_policy_sighup_reload").
 		Msg("gateway_policy signed runtime policy reloaded without restart")
+}
+
+// validateBootPostStorageChecks repeats, for --validate-boot, the boot checks
+// that a real start runs after opening storage but that depend only on the
+// config and the loaded feeds. A real start still runs each of them in place.
+func validateBootPostStorageChecks(cfg config.Config, feeds buyer.AutotuneFeeds, haveCatalog bool) error {
+	if err := buyer.ValidateRoutedRateCardAgainstFeeds(feeds, cfg.Billing.RoutedRateCard, cfg.Rewards.RateCard); err != nil {
+		return fmt.Errorf("billing routed rate card: %w", err)
+	}
+	if haveCatalog {
+		if _, err := cfg.AutotuneFeeds.ProviderAdmissionBridgeDeadlineTime(); err != nil {
+			return fmt.Errorf("parse provider catalog admission bridge deadline: %w", err)
+		}
+	}
+	if cfg.ProofOfWeights.RequireAutotuneHelloGate && !haveCatalog {
+		return fmt.Errorf("proof_of_weights.require_autotune_hello_gate requires autotune candidate catalog feeds")
+	}
+	if cfg.ProofOfWeights.TelemetryDrift.Enabled {
+		if !haveCatalog {
+			return fmt.Errorf("proof_of_weights.telemetry_drift.enabled requires autotune candidate catalog feeds")
+		}
+		if _, err := pow.TelemetryDriftConfigFrom(
+			true,
+			cfg.ProofOfWeights.TelemetryDrift.TPSRatioThreshold,
+			cfg.ProofOfWeights.TelemetryDrift.TPSMinAbsolute,
+			cfg.ProofOfWeights.TelemetryDrift.TPSMinRequestsWindow,
+			cfg.ProofOfWeights.TelemetryDrift.HashAlertOnStatus,
+			cfg.ProofOfWeights.TelemetryDrift.HashAlertOnArtifactDrift,
+			cfg.ProofOfWeights.TelemetryDrift.OPoIPassRateWindow,
+			cfg.ProofOfWeights.TelemetryDrift.OPoIPassRateThreshold,
+			cfg.ProofOfWeights.TelemetryDrift.AlertCooldownSeconds,
+			cfg.ProofOfWeights.TelemetryDrift.QuarantineMissingBenchmark,
+		); err != nil {
+			return fmt.Errorf("proof_of_weights.telemetry_drift config invalid: %w", err)
+		}
+	}
+	return nil
 }

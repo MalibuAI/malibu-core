@@ -15,8 +15,9 @@ live online `sqlite3 .backup`) for non-additive or unknown schemas.
 Before anything is stopped, the new binary runs `--validate-boot` against the
 live config, overlay and autotune feeds (binaries without that flag fall back
 to `--validate-config` with a warning). The offline copy is taken under a
-SQLite write lock, and a rollback skips the backup check and restore when no
-database changed since its backup.
+SQLite write lock and hashed; a rollback restores only the databases that
+changed since their backup, verifying each against that hash, and stops
+waiting as soon as systemd restarts a crash-looping coordinator.
 
 Options:
   --tag TAG                       Release tag, vX.Y.Z (required)
@@ -27,6 +28,9 @@ Options:
   --release-dir DIR               Use already-downloaded release directory
   --health-timeout SECONDS        Loopback /healthz wait timeout, 10..600 (default: 90)
   --dry-run                       Verify release, host posture, and schema diff without mutating host
+  --allow-config-only-check       Deploy a binary that predates --validate-boot (for example an
+                                  older tag as a rollback) with only --validate-config; the live
+                                  autotune feeds are then NOT checked before the stop
   -h, --help                      Show help
 EOF
 }
@@ -51,6 +55,7 @@ db_backup="auto"
 release_dir=""
 health_timeout="90"
 dry_run=false
+allow_config_only_check=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -91,6 +96,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --dry-run)
       dry_run=true
+      shift
+      ;;
+    --allow-config-only-check)
+      allow_config_only_check=1
       shift
       ;;
     -h|--help)
@@ -586,7 +595,7 @@ PY
 scp -q "${scp_files[@]}" "$host:$remote_stage/"
 
 ssh "$host" 'sudo bash -s --' \
-  "$remote_stage" "$tag" "$expected_commit" "$coord_sha" "$cli_sha" "$db_action" "$health_timeout" "$expected_embedded_version" "$schema_cls" "$sidecar_specs" <<'EOF'
+  "$remote_stage" "$tag" "$expected_commit" "$coord_sha" "$cli_sha" "$db_action" "$health_timeout" "$expected_embedded_version" "$schema_cls" "$sidecar_specs" "$allow_config_only_check" <<'EOF'
 set -euo pipefail
 stage_dir="$1"
 tag="$2"
@@ -598,6 +607,7 @@ health_timeout="$7"
 expected_version="$8"
 schema_cls="$9"
 sidecar_specs="${10:-}"
+allow_config_only_check="${11:-0}"
 
 deploy_ok=0
 locks_acquired=0
@@ -616,8 +626,6 @@ declare -a changed_sidecars=()
 db_writer_units=(
   stats-billing-mirror.timer stats-billing-mirror.service
   macprovider-archive-rotate.timer macprovider-archive-rotate.service
-  macprovider-monitor.timer macprovider-monitor.service
-  malibu-kpi-watchdog.timer malibu-kpi-watchdog.service
 )
 
 probe_healthz() {
@@ -645,15 +653,17 @@ if p4.get("version") != p3.get("version"):
 PY
 }
 
-# db_file_stat PATH -> "ino:size:mtime_ns|wal_size" (wal_size 0 when absent).
+# db_file_stat PATH -> "ino:size:mtime_ns/wal_size" (wal_size 0 when absent).
 db_file_stat() {
   python3 - "$1" <<'PY'
-import pathlib, sys
-p = pathlib.Path(sys.argv[1])
-s = p.stat()
-wal = p.with_name(p.name + "-wal")
-w = wal.stat().st_size if wal.exists() else 0
-print(f"{s.st_ino}:{s.st_size}:{s.st_mtime_ns}|{w}")
+import os, sys
+p = sys.argv[1]
+s = os.lstat(p)
+try:
+    w = os.lstat(p + "-wal").st_size
+except FileNotFoundError:
+    w = 0
+print(f"{s.st_ino}:{s.st_size}:{s.st_mtime_ns}/{w}")
 PY
 }
 
@@ -663,7 +673,7 @@ db_unchanged_since() {
   local now
   [ -n "${2:-}" ] || return 1
   now="$(db_file_stat "$1" 2>/dev/null)" || return 1
-  [ "${now%%|*}" = "${2%%|*}" ] && [ "${now##*|}" = "0" ]
+  [ "${now%%/*}" = "${2%%/*}" ] && [ "${now##*/}" = "0" ]
 }
 
 restore_quiesced_units() {
@@ -704,47 +714,74 @@ on_exit() {
         for u in "${db_writer_units[@]}"; do
           systemctl stop "$u" 2>/dev/null || true
         done
-        # Fast path: if no database changed since its backup was taken (same
-        # inode, size and mtime, and an absent or empty WAL), the new release
-        # never wrote to them, so there is nothing to restore and no backup
-        # needs checking. Only the binaries are swapped back.
-        all_unchanged=1
+        # Restore only the databases that changed since their backup (same
+        # inode, size and mtime and an absent or empty WAL means unchanged:
+        # the old binary can serve that file as it is). Each changed file is
+        # staged from its backup while the backup's bytes are re-hashed and
+        # compared with the hash taken during the copy; nothing is renamed
+        # into place unless every staged file verifies.
+        declare -a restore_staged=()
         for entry in "${db_pairs[@]}"; do
-          IFS='|' read -r u_db_path _u_bak _u_owner _u_mode u_stat <<<"$entry"
-          if ! db_unchanged_since "$u_db_path" "$u_stat"; then
-            all_unchanged=0
-            break
+          IFS='|' read -r db_path db_bak db_owner db_mode db_stat db_sha <<<"$entry"
+          if db_unchanged_since "$db_path" "$db_stat"; then
+            echo "[deploy-pearl-coordinator] $db_path unchanged since backup; not restored" >&2
+            continue
           fi
-        done
-        if [ "$all_unchanged" -eq 1 ]; then
-          echo "[deploy-pearl-coordinator] databases unchanged since backup; skipping quick_check and restore" >&2
-          db_pairs=()
-        fi
-        for entry in "${db_pairs[@]:-}"; do
-          [ -z "$entry" ] && continue
-          IFS='|' read -r _db_path db_bak _db_owner _db_mode _db_stat <<<"$entry"
-          bak_uri="$(python3 -c 'import pathlib, sys, urllib.parse; print("file:" + urllib.parse.quote(str(pathlib.Path(sys.argv[1])), safe="/") + "?mode=ro&immutable=1")' "$db_bak")"
-          qc="$(/opt/macprovider-tools/sqlite-3.53.2/bin/sqlite3 -bail "$bak_uri" 'PRAGMA quick_check;' 2>/dev/null || true)"
-          if [ "$qc" != "ok" ]; then
-            echo "ERROR: quick_check failed for $db_bak (qc=$qc); refusing partial DB restore and leaving backups intact" >&2
+          if ! python3 - "$db_bak" "${db_path}.restore.tmp" "$db_owner" "$db_mode" "$db_sha" <<'PY'
+import hashlib, os, stat, sys
+bak, tmp, owner, mode, want = sys.argv[1:6]
+uid, gid = (int(x) for x in owner.split(":"))
+try:
+    st = os.lstat(tmp)
+    os.unlink(tmp)  # removes a planted symlink itself, never its target
+except FileNotFoundError:
+    pass
+h = hashlib.sha256()
+src = os.open(bak, os.O_RDONLY | os.O_NOFOLLOW)
+try:
+    dst = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        os.fchown(dst, uid, gid)
+        os.fchmod(dst, int(mode, 8))
+        while True:
+            chunk = os.read(src, 8 << 20)
+            if not chunk:
+                break
+            h.update(chunk)
+            view = memoryview(chunk)
+            while view:
+                n = os.write(dst, view)
+                view = view[n:]
+        os.fsync(dst)
+    finally:
+        os.close(dst)
+finally:
+    os.close(src)
+if not want or h.hexdigest() != want:
+    os.unlink(tmp)
+    raise SystemExit(f"backup {bak} does not match the hash taken during the copy")
+PY
+          then
+            echo "ERROR: backup verification failed for $db_bak; refusing DB restore and leaving backups intact" >&2
             all_qc_ok=0
             break
           fi
+          restore_staged+=("$db_path")
         done
         if [ "$all_qc_ok" -eq 1 ]; then
-          for entry in "${db_pairs[@]:-}"; do
-            [ -z "$entry" ] && continue
-            IFS='|' read -r db_path db_bak db_owner db_mode _db_stat <<<"$entry"
-            cp -p "$db_bak" "${db_path}.restore.tmp" &&
-              chown "$db_owner" "${db_path}.restore.tmp" &&
-              chmod "$db_mode" "${db_path}.restore.tmp" &&
-              rm -f -- "${db_path}-wal" "${db_path}-shm" "${db_path}-journal" &&
+          for db_path in "${restore_staged[@]:-}"; do
+            [ -z "$db_path" ] && continue
+            rm -f -- "${db_path}-wal" "${db_path}-shm" "${db_path}-journal" &&
               mv -f "${db_path}.restore.tmp" "$db_path" || {
-              echo "ERROR: failed restoring $db_path from $db_bak" >&2
-              rm -f -- "${db_path}.restore.tmp" 2>/dev/null || true
+              echo "ERROR: failed restoring $db_path" >&2
               all_qc_ok=0
               break
             }
+          done
+        else
+          for db_path in "${restore_staged[@]:-}"; do
+            [ -z "$db_path" ] && continue
+            rm -f -- "${db_path}.restore.tmp" 2>/dev/null || true
           done
         fi
       fi
@@ -877,6 +914,7 @@ run_new_coordinator_check() {
   systemd-run --quiet --wait --pipe --collect \
     -p User=macprovider -p Group=macprovider \
     -p EnvironmentFile=-/etc/macprovider/coordinator.env \
+    -p RuntimeMaxSec=120 \
     /opt/macprovider/coordinator.new "$1" \
     --config /opt/macprovider/coordinator.yaml \
     --config-overlay /etc/macprovider/coordinator.pearl-overlays.yaml
@@ -884,8 +922,12 @@ run_new_coordinator_check() {
 boot_check_rc=0
 boot_check_out="$(run_new_coordinator_check --validate-boot 2>&1)" || boot_check_rc=$?
 if [ "$boot_check_rc" -ne 0 ]; then
-  if printf '%s' "$boot_check_out" | grep -q 'flag provided but not defined: -validate-boot'; then
-    echo "[deploy-pearl-coordinator] WARNING: $tag predates --validate-boot; falling back to --validate-config (the live autotune feeds are NOT checked before the coordinator is stopped)" >&2
+  if grep -q 'flag provided but not defined: -validate-boot' <<<"$boot_check_out"; then
+    if [ "$allow_config_only_check" != "1" ]; then
+      echo "[deploy-pearl-coordinator] ERROR: $tag predates --validate-boot; re-run with --allow-config-only-check to deploy it with only --validate-config; nothing was stopped" >&2
+      exit 1
+    fi
+    echo "[deploy-pearl-coordinator] WARNING: $tag predates --validate-boot; --allow-config-only-check given, using --validate-config (the live autotune feeds are NOT checked before the coordinator is stopped)" >&2
     run_new_coordinator_check --validate-config
   else
     printf '%s\n' "$boot_check_out" | tail -n 20 >&2
@@ -1012,10 +1054,13 @@ PY
       exit 1
     fi
     sqlite_bin="/opt/macprovider-tools/sqlite-3.53.2/bin/sqlite3"
-    if ! ckpt_out="$("$sqlite_bin" -bail -cmd '.timeout 5000' "$db_path" 'PRAGMA wal_checkpoint(TRUNCATE);')"; then
-      echo "sqlite3 wal_checkpoint failed on $db_path" >&2
-      exit 1
-    fi
+    # First checkpoint pass. A writer outside systemd can commit right after
+    # it, so a busy or incomplete result is only reported here: the locked
+    # copy below checkpoints again and requires an empty WAL under the lock.
+    ckpt_out="$("$sqlite_bin" -bail -cmd '.timeout 5000' "$db_path" 'PRAGMA wal_checkpoint(TRUNCATE);' 2>&1)" || {
+      echo "[deploy-pearl-coordinator] note: first wal_checkpoint on $db_path did not complete; the locked copy retries" >&2
+      ckpt_out="0|-1|-1"
+    }
     if ! python3 - "$ckpt_out" "$db_path" <<'PY'
 import pathlib
 import sys
@@ -1035,7 +1080,7 @@ if wal.exists() and wal.stat().st_size != 0:
     raise SystemExit(f"non-empty WAL remains after checkpoint on {db_path}: {wal.stat().st_size} bytes")
 PY
     then
-      exit 1
+      echo "[deploy-pearl-coordinator] note: WAL on $db_path not empty after the first checkpoint; the locked copy retries" >&2
     fi
 
     db_owner="$(stat -c '%u:%g' "$db_path")"
@@ -1046,66 +1091,91 @@ PY
     # systemd (for example a cron job) cannot commit mid-copy; it waits or
     # fails instead. The WAL must be empty under the lock; a frame written
     # after the checkpoint above is checkpointed again before copying.
-    if ! copy_stat="$(python3 - "$db_path" "$db_bak" "$sqlite_bin" <<'PY'
-import os, pathlib, shutil, sqlite3, subprocess, sys, time
-db, bak, sqlite_bin = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3]
+    if ! copy_out="$(python3 - "$db_path" "$db_bak" "$sqlite_bin" <<'PY'
+import hashlib, os, pathlib, sqlite3, stat, sys, time
+db, bak = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
 wal = db.with_name(db.name + "-wal")
-
-owner = db.stat()
-
-def fix_sidecar_owners():
-    # This helper runs as root; never leave root-owned -wal/-shm files behind
-    # for a coordinator that runs as the database owner.
-    for side in (wal, db.with_name(db.name + "-shm")):
-        try:
-            st = side.stat()
-        except FileNotFoundError:
-            continue
-        if (st.st_uid, st.st_gid) != (owner.st_uid, owner.st_gid):
-            os.chown(side, owner.st_uid, owner.st_gid)
+owner = os.lstat(db)
+if not stat.S_ISREG(owner.st_mode):
+    raise SystemExit(f"{db} is not a regular file")
 
 def stat_line():
-    s = db.stat()
-    w = wal.stat().st_size if wal.exists() else 0
-    return f"{s.st_ino}:{s.st_size}:{s.st_mtime_ns}|{w}"
-
-for attempt in range(5):
-    conn = sqlite3.connect(str(db), timeout=10, isolation_level=None)
+    s = os.lstat(db)
     try:
-        conn.execute("BEGIN IMMEDIATE")
-        if wal.exists() and wal.stat().st_size != 0:
-            conn.execute("ROLLBACK")
-            conn.close()
-            fix_sidecar_owners()
-            subprocess.run([sqlite_bin, "-bail", "-cmd", ".timeout 5000", str(db), "PRAGMA wal_checkpoint(TRUNCATE);"], check=True, capture_output=True)
-            time.sleep(0.2)
+        w = os.lstat(wal).st_size
+    except FileNotFoundError:
+        w = 0
+    return f"{s.st_ino}:{s.st_size}:{s.st_mtime_ns}/{w}"
+
+def copy_and_hash():
+    # Root writes the backup: create it exclusively and never through a
+    # symlink, set owner and mode on the open descriptor, and hash the bytes
+    # as they are copied so a later restore can verify the backup cheaply.
+    h = hashlib.sha256()
+    src = os.open(db, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        dst = os.open(bak, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        try:
+            os.fchown(dst, owner.st_uid, owner.st_gid)
+            os.fchmod(dst, 0o600)
+            while True:
+                chunk = os.read(src, 8 << 20)
+                if not chunk:
+                    break
+                h.update(chunk)
+                view = memoryview(chunk)
+                while view:
+                    n = os.write(dst, view)
+                    view = view[n:]
+            os.fsync(dst)
+            os.utime(dst, ns=(owner.st_atime_ns, owner.st_mtime_ns))
+        finally:
+            os.close(dst)
+    finally:
+        os.close(src)
+    return h.hexdigest()
+
+last_err = ""
+try:
+    conn = sqlite3.connect(str(db), timeout=10, isolation_level=None)
+except sqlite3.Error as exc:
+    raise SystemExit(f"cannot open {db}: {exc}")
+try:
+    # Checkpoint and take the write lock back to back on one connection, so a
+    # writer that keeps committing has (almost) no gap to commit into; retry
+    # without sleeping until the WAL is empty under the lock.
+    for attempt in range(200):
+        try:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+            conn.execute("BEGIN IMMEDIATE")
+        except sqlite3.OperationalError as exc:
+            last_err = f"write lock: {exc}"
+            time.sleep(0.05)
             continue
         before = stat_line()
-        shutil.copy2(db, bak)
-        os.chown(bak, owner.st_uid, owner.st_gid)
-        fd = os.open(bak, os.O_RDONLY)
-        try:
-            os.fsync(fd)
-        finally:
-            os.close(fd)
+        if before.rsplit("/", 1)[1] != "0":
+            conn.execute("ROLLBACK")
+            last_err = "WAL not empty under the write lock"
+            continue
+        digest = copy_and_hash()
         after = stat_line()
         conn.execute("ROLLBACK")
-    finally:
-        conn.close()
-        fix_sidecar_owners()
-    if before != after:
-        raise SystemExit(f"database file {db} modified during offline copy")
-    print(before)
-    raise SystemExit(0)
-raise SystemExit(f"could not get an empty WAL under a write lock on {db} after 5 attempts")
+        if before != after:
+            raise SystemExit(f"database file {db} modified during offline copy")
+        print(f"{before} {digest}")
+        raise SystemExit(0)
+finally:
+    conn.close()
+raise SystemExit(f"could not copy {db} under a write lock with an empty WAL after 200 attempts: {last_err}")
 PY
 )"; then
       exit 1
     fi
-    chmod 0600 "$db_bak"
+    copy_stat="${copy_out% *}"
+    copy_sha="${copy_out##* }"
     sync
     incomplete_db_bak=""
-    db_pairs+=("${db_path}|${db_bak}|${db_owner}|${db_mode}|${copy_stat}")
+    db_pairs+=("${db_path}|${db_bak}|${db_owner}|${db_mode}|${copy_stat}|${copy_sha}")
   done <<<"$db_list"
 fi
 
@@ -1124,9 +1194,18 @@ systemctl restart macprovider-coordinator.service || restart_rc=$?
 
 healthy=0
 if [ "$restart_rc" -eq 0 ]; then
+  restarts_base="$(systemctl show -p NRestarts --value macprovider-coordinator.service 2>/dev/null || true)"
   for _ in $(seq 1 "$health_timeout"); do
     if probe_healthz "$expected_version"; then
       healthy=1
+      break
+    fi
+    # A unit that systemd has already restarted is crash-looping: stop
+    # waiting and roll back now instead of after the full timeout.
+    restarts_now="$(systemctl show -p NRestarts --value macprovider-coordinator.service 2>/dev/null || true)"
+    if [[ "$restarts_base" =~ ^[0-9]+$ ]] && [[ "$restarts_now" =~ ^[0-9]+$ ]] &&
+      [ "$restarts_now" -gt "$restarts_base" ]; then
+      echo "coordinator crash-looping (NRestarts $restarts_base -> $restarts_now); rolling back" >&2
       break
     fi
     sleep 1

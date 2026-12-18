@@ -279,9 +279,9 @@ func (s *Server) mergedRateCardFlight(r *http.Request) *mergedRateCardFetch {
 	return f
 }
 
-// mergedRateCardHeaders sets the client cache headers for a merged-view
-// response: no-store plus the unsigned marker when the coordinator merged
-// routed rows (SPEC-023 merged responses), else the derived-view default.
+// mergedRateCardHeaders sets the client cache headers for a derived merged-view
+// response (?expand_aliases): no-store plus the unsigned marker when the
+// coordinator merged routed rows, else the derived-view default.
 func mergedRateCardHeaders(w http.ResponseWriter, upstream http.Header) {
 	if strings.EqualFold(strings.TrimSpace(upstream.Get("X-Malibu-Rate-Card-Merged")), "routed") {
 		w.Header().Set("Cache-Control", "no-store")
@@ -349,7 +349,15 @@ func (s *Server) serveMergedRateCard(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	mergedRateCardHeaders(w, header)
+	// The full merged view is the same for every caller and is already held
+	// here for up to 60 s, so shared caches may hold it for 60 s too. A
+	// no-store answer would send every page view through a site's rewrite
+	// proxy to this gateway, where all of them share one per-IP bucket.
+	w.Header().Set("Cache-Control", "public, max-age=60")
+	w.Header().Set("Vary", "Accept-Encoding")
+	if strings.EqualFold(strings.TrimSpace(header.Get("X-Malibu-Rate-Card-Merged")), "routed") {
+		w.Header().Set("X-Malibu-Rate-Card-Merged", "routed")
+	}
 	w.WriteHeader(http.StatusOK)
 	if r.Method == http.MethodHead {
 		return

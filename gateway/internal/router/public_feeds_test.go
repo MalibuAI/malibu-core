@@ -836,7 +836,7 @@ func TestPublicRateCardServesRoutedRowsFromMergedView(t *testing.T) {
 	if merged.Body.String() != mergedBody {
 		t.Fatalf("include_routed body=%q want merged upstream bytes", merged.Body.String())
 	}
-	if merged.Header().Get("X-Malibu-Rate-Card-Merged") != "routed" || merged.Header().Get("Cache-Control") != "no-store" {
+	if merged.Header().Get("X-Malibu-Rate-Card-Merged") != "routed" || merged.Header().Get("Cache-Control") != "public, max-age=60" {
 		t.Fatalf("include_routed headers=%v", merged.Header())
 	}
 	head := assertStatus(t, h, http.MethodHead, "/v1/rate-card?include_routed=true", "", "", "192.0.2.10", http.StatusOK)
@@ -920,8 +920,8 @@ func TestPublicRateCardModelViewKeepsSignedVersionAndMarksRoutedRows(t *testing.
 		t.Fatalf("expand_aliases headers=%v", expanded.Header())
 	}
 	merged := assertStatus(t, h, http.MethodGet, "/v1/rate-card?include_routed=1", "", "", "192.0.2.10", http.StatusOK)
-	if merged.Header().Get("Cache-Control") != "no-store" {
-		t.Fatalf("include_routed Cache-Control=%q want no-store", merged.Header().Get("Cache-Control"))
+	if merged.Header().Get("Cache-Control") != "public, max-age=60" || merged.Header().Get("X-Malibu-Rate-Card-Merged") != "routed" {
+		t.Fatalf("include_routed headers=%v want public, max-age=60 and the merged marker", merged.Header())
 	}
 }
 
@@ -1185,7 +1185,7 @@ func TestPublicRateCardOlderCoordinatorIgnoringIncludeRouted(t *testing.T) {
 		t.Fatalf("unfiltered body=%q want signed bytes", full.Body.String())
 	}
 	merged := assertStatus(t, h, http.MethodGet, "/v1/rate-card?include_routed=1", "", "", "192.0.2.10", http.StatusOK)
-	if merged.Body.String() != signedBody || merged.Header().Get("X-Malibu-Rate-Card-Merged") != "" || merged.Header().Get("Cache-Control") != "private, max-age=60" {
+	if merged.Body.String() != signedBody || merged.Header().Get("X-Malibu-Rate-Card-Merged") != "" || merged.Header().Get("Cache-Control") != "public, max-age=60" {
 		t.Fatalf("include_routed body=%q headers=%v", merged.Body.String(), merged.Header())
 	}
 	signed := assertStatus(t, h, http.MethodGet, "/v1/rate-card?model=signed-model", "", "", "192.0.2.10", http.StatusOK)

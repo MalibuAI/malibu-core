@@ -711,9 +711,9 @@ billing:
       prompt_credits_per_mtok: 140000
       prompt_cache_hit_credits_per_mtok: 24000
       completion_credits_per_mtok: 480000
-    deepseek/deepseek-v4.1-flash-uncensored-tee:
-      prompt_credits_per_mtok: 450000
-      prompt_cache_hit_credits_per_mtok: 60000
+    deepseek-v4.1-flash-1214-uncensored-tee:
+      prompt_credits_per_mtok: 580000
+      prompt_cache_hit_credits_per_mtok: 82000
       completion_credits_per_mtok: 1790000
     gemini-4-argon:
       prompt_credits_per_mtok: 2490000

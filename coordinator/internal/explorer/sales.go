@@ -47,6 +47,23 @@ const salesRailSQL = `CASE
 
 const salesPaidAtSQL = `COALESCE(NULLIF(closed_at_utc, ''), created_at_utc)`
 
+// salesDirectPaidSQL is every Direct payment: credited prepaid deposits plus
+// paid Unlimited subscription invoices. An invoice row is written only when
+// Stripe reports it paid (invoice.paid), so created_at_utc is the paid time;
+// a paid invoice that could not grant (canceled, rejected, refunded) keeps
+// charge_id 0 and is left out. Card payments for a subscription invoice never
+// become prepaid_payments rows (prepaid_stripe.go refuses their payment
+// intents, and the invoice path refuses a payment intent already used as a
+// deposit), so the two sets do not overlap. Invoice cents become credits at
+// 10,000 credits per cent ($1 = 1,000,000 credits).
+const salesDirectPaidSQL = `(
+	SELECT account_id, ` + salesPaidAtSQL + ` AS paid_at, ` + salesRailSQL + ` AS rail, amount_credits
+	FROM prepaid_payments WHERE status = 'credited'
+	UNION ALL
+	SELECT account_id, created_at_utc AS paid_at, 'unlimited_card' AS rail, amount_cents * 10000 AS amount_credits
+	FROM unlimited_subscription_invoices WHERE amount_cents > 0 AND charge_id > 0
+)`
+
 type salesParams struct {
 	days           int
 	spendHours     int
@@ -135,7 +152,7 @@ func (Store) Sales(ctx context.Context, q ReadDB, p salesParams) (map[string]any
 	// prepaid_payments holds one row per deposit (a small table). The paid-at
 	// expression cannot use an index, so these queries scan it; the explorer
 	// query timeout bounds them. Revisit with an index if deposits grow large.
-	credited := ` FROM prepaid_payments WHERE status = 'credited'` + ex
+	credited := ` FROM ` + salesDirectPaidSQL + ` WHERE 1 = 1` + ex
 
 	// Drive from prepaid_balances so every per-account subquery uses its index
 	// (idx_routed_charges_account, idx_media_charges_account, idx_pcc_account,
@@ -177,9 +194,9 @@ func (Store) Sales(ctx context.Context, q ReadDB, p salesParams) (map[string]any
 		return nil, err
 	}
 	daily, err := queryMaps(ctx, q, `
-		SELECT substr(`+salesPaidAtSQL+`, 1, 10) AS day, `+salesRailSQL+` AS rail,
+		SELECT substr(paid_at, 1, 10) AS day, rail,
 		       COUNT(*) AS payments, SUM(amount_credits) AS credits, COUNT(DISTINCT account_id) AS payers`+
-		credited+` AND `+salesPaidAtSQL+` >= ?
+		credited+` AND paid_at >= ?
 		GROUP BY 1, 2 ORDER BY 1, 2`, withArgs(exArgs, sinceDay)...)
 	if err != nil {
 		return nil, err
@@ -199,20 +216,20 @@ func (Store) Sales(ctx context.Context, q ReadDB, p salesParams) (map[string]any
 	}
 	newPayers, err := queryMaps(ctx, q, `
 		SELECT substr(first_paid, 1, 10) AS day, COUNT(*) AS new_payers FROM (
-			SELECT account_id, MIN(`+salesPaidAtSQL+`) AS first_paid`+credited+` GROUP BY account_id
+			SELECT account_id, MIN(paid_at) AS first_paid`+credited+` GROUP BY account_id
 		) WHERE first_paid >= ? GROUP BY 1 ORDER BY 1`, withArgs(exArgs, sinceDay)...)
 	if err != nil {
 		return nil, err
 	}
 	recent, err := queryMaps(ctx, q, `
-		SELECT `+salesPaidAtSQL+` AS ts, `+salesRailSQL+` AS rail, amount_credits AS credits, account_id`+
+		SELECT paid_at AS ts, rail, amount_credits AS credits, account_id`+
 		credited+` ORDER BY ts DESC LIMIT ?`, withArgs(exArgs, salesRecentLimit)...)
 	if err != nil {
 		return nil, err
 	}
 	top, err := queryMaps(ctx, q, `
 		SELECT account_id, SUM(amount_credits) AS paid_credits, COUNT(*) AS payments,
-		       MAX(`+salesPaidAtSQL+`) AS last_paid`+credited+` AND `+salesPaidAtSQL+` >= ?
+		       MAX(paid_at) AS last_paid`+credited+` AND paid_at >= ?
 		GROUP BY account_id ORDER BY paid_credits DESC, account_id LIMIT ?`,
 		withArgs(exArgs, topSince, salesTopAccountsLimit)...)
 	if err != nil {

@@ -23,7 +23,7 @@ const client = new OpenAI({
 });
 
 const response = await client.chat.completions.create({
-  model: "deepseek-v4.1-flash-uncensored-tee",
+  model: "deepseek-v4.1-flash-1214-uncensored-tee",
   messages: [{ role: "user", content: "Summarize confidential computing in two sentences." }],
 });
 console.log(response.choices[0]?.message.content);
@@ -55,7 +55,7 @@ const client = new Anthropic({
 });
 
 const message = await client.messages.create({
-  model: "deepseek-v4.1-flash-uncensored-tee",
+  model: "deepseek-v4.1-flash-1214-uncensored-tee",
   max_tokens: 256,
   messages: [{ role: "user", content: "Hello from an encrypted channel." }],
 });
@@ -83,7 +83,7 @@ npx @malibu-ai/sdk proxy    # listens on http://127.0.0.1:8473
 Claude Code (point every model slot at a TEE model, so no request falls back to a model the proxy refuses):
 
 ```bash
-M=deepseek/deepseek-v4.1-flash-uncensored-tee
+M=deepseek-v4.1-flash-1214-uncensored-tee
 ANTHROPIC_BASE_URL=http://127.0.0.1:8473 ANTHROPIC_AUTH_TOKEN=unused \
 ANTHROPIC_MODEL=$M ANTHROPIC_SMALL_FAST_MODEL=$M ANTHROPIC_DEFAULT_HAIKU_MODEL=$M \
 ANTHROPIC_DEFAULT_SONNET_MODEL=$M ANTHROPIC_DEFAULT_OPUS_MODEL=$M claude

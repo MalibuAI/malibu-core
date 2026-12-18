@@ -881,7 +881,7 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 					if available <= 0 || effectiveBound > available {
 						return ErrRoutedInsufficientPrepaid
 					}
-					cryptoHeadroom, hasStripe, err := unspentCryptoHeadroomTx(ctx, conn, in.AccountID)
+					cryptoHeadroom, hasStripe, err := unspentCryptoHeadroomTx(ctx, conn, in.AccountID, bal)
 					if err != nil {
 						return err
 					}
@@ -977,7 +977,7 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 							effectiveMaxOutputTokens = clampedOut
 							effectiveBound = clampedBound
 						}
-						cryptoHeadroom, hasStripe, err := unspentCryptoHeadroomTx(ctx, conn, in.AccountID)
+						cryptoHeadroom, hasStripe, err := unspentCryptoHeadroomTx(ctx, conn, in.AccountID, bal)
 						if err != nil {
 							return err
 						}
@@ -1448,7 +1448,7 @@ func (s *Store) lateAdmitRoutedHold(ctx context.Context, in RoutedLateAdmission)
 		if err != nil {
 			return err
 		}
-		cryptoHeadroom, hasStripe, err := unspentCryptoHeadroomTx(ctx, conn, in.AccountID)
+		cryptoHeadroom, hasStripe, err := unspentCryptoHeadroomTx(ctx, conn, in.AccountID, bal)
 		if err != nil {
 			return err
 		}
@@ -1855,6 +1855,10 @@ INSERT INTO routed_charge_suppliers (
 				chargeID, hold.HoldID, hold.RequestID, supplierOfferID, sellerAccountID, sellerPayoutAddr, sellerEarnedCredits, usdcCharge, eligibleUSDC, chargedAt); err != nil {
 				return fmt.Errorf("routed billing: insert charge supplier attribution: %w", err)
 			}
+			// cryptoAttributionTx reads this running total (SPEC-005 §2.1d item 2).
+			if err := addSupplierAttributedTx(ctx, conn, hold.AccountID, chargeID, eligibleUSDC); err != nil {
+				return err
+			}
 			// Preconditions above enforce RoutedFundingPrepaid + irreversible crypto headroom + non-self-dealing.
 			if sellerAccountID != "" && sellerEarnedCredits > 0 {
 				if err := accrueSellerEarningTx(ctx, conn, chargeID, hold.HoldID, supplierOfferID, hold.RequestID, sellerAccountID, sellerEarnedCredits, in.Now); err != nil {
@@ -2159,10 +2163,13 @@ SELECT EXISTS(SELECT 1 FROM prepaid_stripe_payments WHERE account_id = ?)`, acco
 // attributed to affiliates or suppliers for accountID.
 func cryptoAttributionTx(ctx context.Context, conn *sql.Conn, accountID string) (cryptoAttribution, error) {
 	var cryptoPaid, alreadyCommissioned, alreadySupplierSpend int64
+	// One primary-key read of the trigger-kept totals (SPEC-005 §2.1d item 2):
+	// credited non-Stripe deposits, non-void affiliate paid spend, and
+	// supplier-eligible USDC of the account's routed charges.
 	if err := conn.QueryRowContext(ctx, `
-SELECT COALESCE((SELECT SUM(amount_credits) FROM prepaid_payments WHERE account_id = ?1 AND status = 'credited' AND payer <> 'stripe'), 0),
-       COALESCE((SELECT SUM(paid_spend_credits) FROM affiliate_ledger WHERE referred_account_id = ?1 AND status <> 'void'), 0),
-       COALESCE((SELECT SUM(rcs.eligible_usdc_credits) FROM routed_charge_suppliers rcs JOIN routed_billing_charges rc ON rc.charge_id = rcs.charge_id WHERE rc.account_id = ?1), 0)`,
+SELECT COALESCE((SELECT crypto_paid_credits FROM prepaid_ledger_totals WHERE account_id = ?1), 0),
+       COALESCE((SELECT affiliate_attributed_credits FROM prepaid_ledger_totals WHERE account_id = ?1), 0),
+       COALESCE((SELECT supplier_attributed_credits FROM prepaid_ledger_totals WHERE account_id = ?1), 0)`,
 		accountID).Scan(&cryptoPaid, &alreadyCommissioned, &alreadySupplierSpend); err != nil {
 		return cryptoAttribution{}, fmt.Errorf("billing: lookup crypto eligible spend: %w", err)
 	}
@@ -2172,7 +2179,10 @@ SELECT COALESCE((SELECT SUM(amount_credits) FROM prepaid_payments WHERE account_
 // unspentCryptoHeadroomTx computes remaining unspent crypto USDC deposit headroom
 // at admit time so accounts with older Stripe deposits (even after spending Stripe
 // before a fresh crypto deposit) can still route on fresh crypto.
-func unspentCryptoHeadroomTx(ctx context.Context, conn *sql.Conn, accountID string) (int64, bool, error) {
+//
+// bal is the caller's prepaidBalance read earlier in the same transaction,
+// with no balance write in between, so it is not read a second time.
+func unspentCryptoHeadroomTx(ctx context.Context, conn *sql.Conn, accountID string, bal PrepaidBalance) (int64, bool, error) {
 	var hasStripeInt int
 	if err := conn.QueryRowContext(ctx, `
 SELECT EXISTS(SELECT 1 FROM prepaid_stripe_payments WHERE account_id = ?)`, accountID).Scan(&hasStripeInt); err != nil {
@@ -2181,10 +2191,11 @@ SELECT EXISTS(SELECT 1 FROM prepaid_stripe_payments WHERE account_id = ?)`, acco
 	if hasStripeInt == 0 {
 		return 0, false, nil
 	}
-	hasStripe, bal, cryptoPaid, alreadyAttribs, err := cryptoHeadroomQueryTx(ctx, conn, accountID)
-	if err != nil || !hasStripe {
-		return 0, hasStripe, err
+	attr, err := cryptoAttributionTx(ctx, conn, accountID)
+	if err != nil {
+		return 0, true, err
 	}
+	cryptoPaid, alreadyAttribs := attr.cryptoPaid, attr.alreadyAttribs
 	var remaining int64
 	err = conn.QueryRowContext(ctx, `SELECT remaining_credits FROM prepaid_crypto_headroom WHERE account_id = ?`, accountID).Scan(&remaining)
 	if errors.Is(err, sql.ErrNoRows) {

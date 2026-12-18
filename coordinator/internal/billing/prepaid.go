@@ -225,6 +225,11 @@ func (s *Store) ensurePrepaidTables(ctx context.Context) error {
 	return s.ensurePrepaidStripeTables(ctx)
 }
 
+// prepaidBalance reads routed and media prepaid spend from the
+// prepaid_ledger_totals counters (SPEC-005 §2.1d item 2), which equal the
+// SUM(gross_credits) and SUM(promo_credits) over the charge ledgers that this
+// query re-summed before; holds and plan fees stay summed (bounded per
+// account).
 func prepaidBalance(ctx context.Context, q allowanceDB, accountID string) (PrepaidBalance, error) {
 	var b PrepaidBalance
 	var disputeFrozen int
@@ -232,13 +237,11 @@ func prepaidBalance(ctx context.Context, q allowanceDB, accountID string) (Prepa
 SELECT COALESCE((SELECT paid_credits FROM prepaid_balances WHERE account_id = ?1), 0),
        COALESCE((SELECT spent_credits FROM prepaid_balances WHERE account_id = ?1), 0)
      + MAX(
-           COALESCE((SELECT SUM(gross_credits) FROM routed_billing_charges WHERE account_id = ?1 AND funding = 'prepaid'), 0)
-         - COALESCE((SELECT SUM(promo_credits) FROM promo_credit_charges WHERE account_id = ?1 AND source_type = 'routed'), 0),
+           COALESCE((SELECT routed_prepaid_gross_credits - routed_promo_credits FROM prepaid_ledger_totals WHERE account_id = ?1), 0),
            0
        )
      + MAX(
-           COALESCE((SELECT SUM(gross_credits) FROM media_billing_charges WHERE account_id = ?1 AND funding = 'prepaid'), 0)
-         - COALESCE((SELECT SUM(promo_credits) FROM promo_credit_charges WHERE account_id = ?1 AND source_type = 'media'), 0),
+           COALESCE((SELECT media_prepaid_gross_credits - media_promo_credits FROM prepaid_ledger_totals WHERE account_id = ?1), 0),
            0
        )
      + MAX(

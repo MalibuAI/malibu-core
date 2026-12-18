@@ -316,6 +316,11 @@ func TestEnsureCryptoHeadroomRowSkipsHistoryWhenRowExists(t *testing.T) {
 	if _, err := conn.ExecContext(ctx, `ALTER TABLE prepaid_stripe_payments RENAME TO prepaid_stripe_payments_hidden`); err != nil {
 		t.Fatal(err)
 	}
+	// Attribution and prepaidBalance read the running totals (SPEC-005 §2.1d
+	// item 2) instead of the charge history; hide those too.
+	if _, err := conn.ExecContext(ctx, `ALTER TABLE prepaid_ledger_totals RENAME TO prepaid_ledger_totals_hidden`); err != nil {
+		t.Fatal(err)
+	}
 	remaining, attr, err := ensureCryptoHeadroomRowTx(ctx, conn, acct, 0, 0, false)
 	if err != nil || remaining != 42 || attr != (cryptoAttribution{}) {
 		t.Fatalf("existing row without attribution = %d, %+v, %v; want 42 with no history read", remaining, attr, err)

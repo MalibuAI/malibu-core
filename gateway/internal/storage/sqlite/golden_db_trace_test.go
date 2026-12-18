@@ -293,7 +293,7 @@ func TestGoldenDBTrace_BuyerAuth(t *testing.T) {
 	ik := oauthHandoffTestKey("golden_instant1")
 	ik.AccountID = instantAcctID
 	if err := store.CreateInstantSignupAccountReserved(ctx, goldenInstantReservation(now, goldenInstantIP, "golden", 1000),
-		storage.Account{AccountID: instantAcctID, Status: "active", QuotaClass: "default", ConcurrencyClass: "instant_signup", CreatedAt: now},
+		storage.Account{AccountID: instantAcctID, Status: "active", QuotaClass: "prepaid", ConcurrencyClass: "instant_signup", CreatedAt: now},
 		storage.AccountIdentity{AccountID: instantAcctID, Provider: "instant_email", ProviderUserID: "golden@mail-box.io", Email: "golden@mail-box.io", CreatedAt: now},
 		storage.SignupEvent{EventID: "signup_golden_instant", AccountID: instantAcctID, ClientIP: goldenInstantIP, Provider: "instant_email", CreatedAt: now},
 		ik,
@@ -309,7 +309,7 @@ func TestGoldenDBTrace_BuyerAuth(t *testing.T) {
 	dup := oauthHandoffTestKey("golden_instant_dup")
 	dup.AccountID = "acct_inst_golden_dup"
 	if err := store.CreateInstantSignupAccountReserved(ctx, goldenInstantReservation(now, goldenInstantIP, "golden-dup", 1000),
-		storage.Account{AccountID: dup.AccountID, Status: "active", QuotaClass: "default", ConcurrencyClass: "instant_signup", CreatedAt: now},
+		storage.Account{AccountID: dup.AccountID, Status: "active", QuotaClass: "prepaid", ConcurrencyClass: "instant_signup", CreatedAt: now},
 		storage.AccountIdentity{AccountID: dup.AccountID, Provider: "instant_email", ProviderUserID: "golden+2@mail-box.io", Email: "golden+2@mail-box.io", CreatedAt: now},
 		storage.SignupEvent{EventID: "signup_golden_instant_dup", AccountID: dup.AccountID, ClientIP: goldenInstantIP, Provider: "instant_email", CreatedAt: now},
 		dup,
@@ -328,7 +328,7 @@ func TestGoldenDBTrace_BuyerAuth(t *testing.T) {
 	capped.AccountID = "acct_inst_golden_cap"
 	var capErr *storage.SignupCapError
 	if err := store.CreateInstantSignupAccountReserved(ctx, goldenInstantReservation(now, goldenInstantIP, "golden-cap", 1),
-		storage.Account{AccountID: capped.AccountID, Status: "active", QuotaClass: "default", ConcurrencyClass: "instant_signup", CreatedAt: now},
+		storage.Account{AccountID: capped.AccountID, Status: "active", QuotaClass: "prepaid", ConcurrencyClass: "instant_signup", CreatedAt: now},
 		storage.AccountIdentity{AccountID: capped.AccountID, Provider: "instant_email", ProviderUserID: "other@mail-box.io", Email: "other@mail-box.io", CreatedAt: now},
 		storage.SignupEvent{EventID: "signup_golden_instant_cap", AccountID: capped.AccountID, ClientIP: goldenInstantIP, Provider: "instant_email", CreatedAt: now},
 		capped,
@@ -364,7 +364,7 @@ func TestGoldenDBTrace_BuyerAuth(t *testing.T) {
 	ck := oauthHandoffTestKey("golden_instant_claim")
 	ck.AccountID = claimAcctID
 	if err := store.CreateInstantSignupAccountReserved(ctx, goldenInstantReservation(now, goldenClaimIP, "claim", 1000),
-		storage.Account{AccountID: claimAcctID, Status: "active", QuotaClass: "default", ConcurrencyClass: "instant_signup", CreatedAt: now},
+		storage.Account{AccountID: claimAcctID, Status: "active", QuotaClass: "prepaid", ConcurrencyClass: "instant_signup", CreatedAt: now},
 		storage.AccountIdentity{AccountID: claimAcctID, Provider: "instant_email", ProviderUserID: "claim.me+x@googlemail.com", Email: "claim.me+x@googlemail.com", CreatedAt: now},
 		storage.SignupEvent{EventID: "signup_golden_instant_claim", AccountID: claimAcctID, ClientIP: goldenClaimIP, Provider: "instant_email", CreatedAt: now},
 		ck,

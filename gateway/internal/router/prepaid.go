@@ -714,12 +714,28 @@ func (s *Server) probePrepaidBalanceStatusOpts(ctx context.Context, accountID st
 		close(fl.done)
 	}()
 
+	if isInstantSignupAccount(accountID) && s.instantFundingProbeSem != nil {
+		waitTimer := time.NewTimer(150 * time.Millisecond)
+		select {
+		case s.instantFundingProbeSem <- struct{}{}:
+			waitTimer.Stop()
+			defer func() { <-s.instantFundingProbeSem }()
+		case <-ctx.Done():
+			waitTimer.Stop()
+			return false, false, false
+		case <-waitTimer.C:
+			fl.semSaturated = true
+			return false, false, true
+		}
+	}
 	if s.syncFundingProbeSem != nil {
 		waitTimer := time.NewTimer(150 * time.Millisecond)
 		defer waitTimer.Stop()
 		select {
 		case s.syncFundingProbeSem <- struct{}{}:
 			defer func() { <-s.syncFundingProbeSem }()
+		case <-ctx.Done():
+			return false, false, false
 		case <-waitTimer.C:
 			fl.semSaturated = true
 			return false, false, true

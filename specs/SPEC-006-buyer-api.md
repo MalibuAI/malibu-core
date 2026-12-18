@@ -3,7 +3,7 @@
 **Version:** 0.9.153 (2026-12-19, instant-signup accounts start in prepaid with zero free daily quota)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.54, SPEC-003 v0.7, SPEC-004 v0.3.2
 
-**Change log v0.9.153 (2026-12-19):** `SPEC-006-R031`: newly created `POST /v1/signup/instant` accounts (`acct_inst_*`) start with `quota_class: "prepaid"`, `free_daily_tokens: 0`, `daily_tokens_limit: 0`, and `billing_class: "prepaid"` (zero daily free token quota; inference requires funding a prepaid/promo balance, while OAuth sign-in provisions a `default` free-tier account). `CreateInstantSignupAccountReserved` defaults an empty `quota_class` to `prepaid`. A one-shot startup backfill gated by `runtime_config` (`migration.instant_signup_prepaid_quota.v1`, no schema version bump) moves pre-existing instant-signup accounts (`acct_inst_%` or `instant_email`-only identities) from `default` to `prepaid` once while preserving any dual-identity accounts and subsequent manual `quota_class` overrides across restarts. `next_steps` tells callers to add prepaid balance via the Console or sign in with GitHub or Google for free daily quota. Unfunded `acct_inst_*` accounts continue to run under `quotas.instant_signup_concurrency` and `quotas.instant_signup_request_rate_per_second` until confirmed spendable funding.
+**Change log v0.9.153 (2026-12-19):** `SPEC-006-R031`: newly created `POST /v1/signup/instant` accounts (`acct_inst_*`) start with `quota_class: "prepaid"`, `free_daily_tokens: 0` (derived via `resolveQuotaAndBillingClass`), and `billing_class: "prepaid"` (zero daily free token quota; inference requires funding a prepaid/promo balance, while OAuth sign-in provisions a `default` free-tier account). `CreateInstantSignupAccountReserved` defaults an empty `quota_class` to `prepaid`. A one-shot startup backfill gated by `runtime_config` (`migration.instant_signup_prepaid_quota.v1`, no schema version bump) moves pre-existing instant-signup accounts (`substr(account_id, 1, 10) = 'acct_inst_'` or `instant_email`-only identities with `LOWER(quota_class) = 'default'`, intentionally covering bare `acct_inst_*` rows without non-`instant_email` identities) from `default` to `prepaid` once while preserving any dual-identity accounts and subsequent manual `quota_class` overrides across restarts. `next_steps` tells callers to add prepaid balance via the Console or sign in with GitHub (or Google when `auth.google_oauth_enabled` is true) for free daily quota. Unfunded `acct_inst_*` accounts continue to run under `quotas.instant_signup_concurrency` and `quotas.instant_signup_request_rate_per_second` until confirmed spendable funding; their synchronous balance probes are capped at 2 of the 8 shared probe slots (`instantFundingProbeSem`) and fail closed locally with `429 quota_exhausted` when saturated (and bypass shared model slot queuing), preventing probe amplification and cross-endpoint media saturation. Coordinator `429 quota_exhausted` responses on `AllowanceRequired` requests without spendable funding or `prepaidMarker` record a short zero-balance probe cooldown. Rollout: keep `kill_switch.instant_signup_off = true` (or drain instant signups on older colors) across any blue/green overlap or temporary rollback to a pre-v0.9.153 binary, and run a post-cutover SQL sweep if any `acct_inst_*` accounts were created on an older binary after the one-shot marker was written. `scripts/station-schema-compat.py` flags the `ensureInstantSignupPrepaidBackfill` data migration on `accounts` for release review.
 
 **Change log v0.9.152 (2026-12-19):** §14.3a: a request whose id already has a `usage_events` row for the account is refused with `409` `invalid_request_error` `duplicate_request_id` ("Request ID was already settled for this account") on the chat, EHBP and relay-blind paths, instead of `500` `concurrency_reservation_failed` (relay-blind answered `429` `account_concurrency_exceeded`). The check runs before the account concurrency count, so an account at its limit also gets the `409`, not a retryable `429`. The quota hold taken before admission is refunded and nothing reaches upstream. A fallback attempt (`<id>:fb:<n>`) whose derived id already settled gets the same `409`, which ends the fallback chain; before, the `500` let the chain move on. The EHBP path also answers a request id that still has a quota reservation (in flight, or finished within the last 7 days) with `409` `duplicate_request_id`, as the plaintext chat path already did, instead of `500` `quota_reservation_failed`. `duplicate_request_id` was already a permanent, documented code, so clients that handle it need no change.
 
@@ -2276,7 +2276,7 @@ Gateway request caps:
 - Demo `max_tokens` SHOULD be further capped by `demo.max_tokens_per_request`, default 512.
 - (v0.9.84) On a plaintext request, a `max_tokens` (Responses `max_output_tokens`) above the cap that applies to the request MUST be clamped to that cap, not refused. Relay-blind envelopes keep refusing a value above the cap. The clamped value is the accepted `max_tokens` for the reservation, the forwarded `X-MacProvider-Internal-Max-Output-Tokens`, the #760 stream ceiling and the usage bounds; the request body is forwarded unchanged. A negative value MUST receive `400` `max_tokens_exceeded`.
 - (v0.9.96) For a model with a `limits.model_shared_concurrency` entry, accounts outside `exempt_account_ids` MUST together hold at most `max_in_flight` requests in flight, on every inference route (hosted swarm seats, demo and relay-blind requests included). Listed accounts are not counted. Keys match as for `limits.model_max_output_tokens`. A request over the limit waits up to 10 seconds, before any quota reservation, then MUST receive the §7.8 capacity `429` `no_provider_available` with `Retry-After`. A hosted swarm seat instead keeps waiting until its own request time limit, and MUST rejoin the back of the queue every 10 seconds. An account's waiting and running requests on the model together MUST NOT exceed its concurrency limit; a request above it MUST receive the account concurrency `429` at once. A limited model MUST NOT be a member of a coordinator `routing.model_classes` entry, because a class name is not limited. A request holds its place until its response, streamed or not, has ended.
-- (v0.9.97) Accounts serving on free daily allowance without confirmed spendable paid/promo credit (covering regular OAuth/wallet accounts and `acct_inst_*`, while excluding wholesale, prepaid-only `prepaid_*`, model-exempt `limits.model_shared_concurrency[model].exempt_account_ids` accounts, and, on the covered model only, accounts the coordinator recently admitted under the Unlimited Plan) MUST be bounded per account to `quotas.free_account_concurrency` (default 2, `0` disables) concurrent in-flight requests (`429` `account_concurrency_exceeded` on excess, including hosted swarm seat fan-out) and capped in streaming wall time to `timeouts.free_stream_max_seconds` (default 180 s, `0` disables) via the stream-ceiling `request_timeout` path. Demo sessions (`demo:<ip>`) keep `quotas.demo_concurrency` for concurrency and are also capped in streaming wall time to `timeouts.free_stream_max_seconds`. Spendable-credit confirmation reuses the durable non-date `instant_funded` marker and coordinator balance cache from SPEC-006-R031 (fail-closed on lookup miss, lifted automatically on `/v1/balance*` positive replies or 402 probes while preserving full free daily quota access). `GET /v1/usage` `quota.concurrency_limit` MUST report the calling account's model-agnostic concurrency limit (reflecting `quotas.free_account_concurrency` while unfunded, or `quotas.account_concurrency` / `quotas.wholesale_account_concurrency` once funded or wholesale; per-model `limits.model_shared_concurrency` exemptions apply per request).
+- (v0.9.97) Accounts serving on free daily allowance without confirmed spendable paid/promo credit (covering regular OAuth accounts and any `acct_inst_*`/wallet account manually set to `quota_class: "default"`, while excluding wholesale, `quota_class: "prepaid"` accounts including `prepaid_*`, wallet-only, and `acct_inst_*`, model-exempt `limits.model_shared_concurrency[model].exempt_account_ids` accounts, and, on the covered model only, accounts the coordinator recently admitted under the Unlimited Plan) MUST be bounded per account to `quotas.free_account_concurrency` (default 2, `0` disables) concurrent in-flight requests (`429` `account_concurrency_exceeded` on excess, including hosted swarm seat fan-out) and capped in streaming wall time to `timeouts.free_stream_max_seconds` (default 180 s, `0` disables) via the stream-ceiling `request_timeout` path. Unfunded `acct_inst_*` accounts separately keep their `SPEC-006-R031` bounds (`quotas.instant_signup_concurrency`, `quotas.instant_signup_request_rate_per_second`, no routed slot-queue wait, and media balance pre-check). Demo sessions (`demo:<ip>`) keep `quotas.demo_concurrency` for concurrency and are also capped in streaming wall time to `timeouts.free_stream_max_seconds`. Spendable-credit confirmation reuses the durable non-date `instant_funded` marker and coordinator balance cache from SPEC-006-R031 (fail-closed on lookup miss, lifted automatically on `/v1/balance*` positive replies or 402 probes while preserving full free daily quota access). `GET /v1/usage` `quota.concurrency_limit` MUST report the calling account's model-agnostic concurrency limit (reflecting `quotas.free_account_concurrency` while unfunded, or `quotas.account_concurrency` / `quotas.wholesale_account_concurrency` once funded or wholesale; per-model `limits.model_shared_concurrency` exemptions apply per request).
 
 The gateway MUST match model IDs ASCII case-insensitively when interpreting coordinator availability.
 
@@ -6896,26 +6896,48 @@ the caps bound how fast that can be probed.
 `instant_signup`), identity, signup event and API key are written in one
 transaction. The `201` response, sent `Cache-Control: no-store`, carries
 `api_key` (shown once), `key_id`, `key_prefix`, `base_url` (the public base URL
-plus `/v1`), `free_daily_tokens` (`0`), `console_url`,
-`next_steps` (which say the key is the account's only credential: there is no
-password or email sign-in, instant-signup accounts start with 0 free daily
-tokens so callers should add prepaid balance through "Paste an API key" or sign
-in with GitHub or Google at the Console for free daily quota, and the Console
-takes the key through "Paste an API key"), and `default_model` when
+plus `/v1`), `free_daily_tokens` (derived via `resolveQuotaAndBillingClass`,
+`0` for `prepaid`), `console_url`, `next_steps` (which say the key is the
+account's only credential: there is no password or email sign-in,
+instant-signup accounts start with 0 free daily tokens so callers should add
+prepaid balance through "Paste an API key" or sign in with GitHub — or Google
+when `auth.google_oauth_enabled` is true — at the Console for free daily quota,
+and how to manage or revoke the key), and `default_model` when
 `features.instant_signup.default_model` is set. No paid credit or free daily
 token quota is granted. The audit event
 `api_key_minted_via_instant_signup` records the key id, key prefix and agent,
 never the email.
 
-**Bounds until funded.** An `acct_inst_` account starts with zero daily free
-token quota (`quota_class: "prepaid"`, `billing_class: "prepaid"`,
-`daily_tokens_limit: 0`) and also runs under
+**Quota class, backfill, and bounds until funded.** Quota enforcement is
+DB-driven via `accounts.quota_class` (`isPrepaidOnlyQuota`, cached 60 s / 3 s on
+error in `prepaidOnlyQuota`; bearer validation and chat/usage quota checks read
+the live row). New accounts are written with `quota_class: "prepaid"`
+(`CreateInstantSignupAccountReserved` defaults an empty `quota_class` to
+`"prepaid"`), giving `billing_class: "prepaid"` and `daily_tokens_limit: 0`. A
+one-shot `runtime_config`-gated startup backfill
+(`migration.instant_signup_prepaid_quota.v1`, no schema version bump) updates
+pre-existing accounts where `LOWER(quota_class) = 'default'`,
+`substr(account_id, 1, 10) = 'acct_inst_'` or an `instant_email` identity
+exists, and no non-`instant_email` identity exists; bare `acct_inst_*` rows
+without non-`instant_email` identities are intentionally included, while
+dual-identity rows and subsequent manual overrides survive restarts. Keep
+`kill_switch.instant_signup_off = true` (or drain instant signups on older
+colors) across blue/green overlap or temporary rollbacks to pre-v0.9.153
+binaries, and sweep any `acct_inst_*` accounts created on an older binary after
+the marker was written. Separately, the `acct_inst_` account-id prefix
+(`isInstantSignupAccount`, surviving restarts and replicas while stored
+`concurrency_class` is informational) keeps unfunded accounts under
 `quotas.instant_signup_concurrency` (default 2) and
 `quotas.instant_signup_request_rate_per_second` (default 2), each capped at the
 account default, on every dispatch path that admits by account: Chat
-Completions, Responses, Messages, EHBP, relay-blind and wallet sessions. The
-class is read from the account id, so it holds across restarts and replicas;
-the stored `concurrency_class` is informational. The account is funded once a
+Completions, Responses, Messages, EHBP, relay-blind and wallet sessions.
+Synchronous balance probes for `acct_inst_` accounts are bounded to 2 of the 8
+shared probe slots (`instantFundingProbeSem`); saturation fails closed locally
+with `429 quota_exhausted` and bypasses shared model slot queuing so floods
+cannot amplify coordinator/SQLite load or starve paying media buyers. Because
+`quota_class` is `"prepaid"`, `isFreeAccountBounded` excludes `acct_inst_`
+accounts from `free_account_concurrency` and `free_stream_max_seconds` unless
+an operator overrides `quota_class` to `"default"`. The account is funded once a
 coordinator balance answer (SPEC-052) reports spendable credit (`available` or
 promo `credit_balance` above zero) or a credited deposit; lifetime paid credits
 alone do not count. The gateway then records the shared `instant_funded`

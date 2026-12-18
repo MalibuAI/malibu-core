@@ -29,12 +29,15 @@ func (s *Store) ensureInstantSignupPrepaidBackfill(ctx context.Context) error {
 	if !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
+	// Bare acct_inst_* rows (even without an identity row) are intentionally
+	// migrated because acct_inst_ is reserved for SPEC-006-R031 instant signup;
+	// substr avoids SQLite LIKE '_' wildcards and ASCII case-insensitivity.
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE accounts
 		SET quota_class = 'prepaid'
-		WHERE quota_class = 'default'
+		WHERE LOWER(quota_class) = 'default'
 		  AND (
-		    account_id LIKE 'acct_inst_%'
+		    substr(account_id, 1, 10) = 'acct_inst_'
 		    OR EXISTS (
 		      SELECT 1 FROM account_identities i
 		      WHERE i.account_id = accounts.account_id AND i.provider = 'instant_email'

@@ -180,18 +180,23 @@ func (s *Server) handleInstantSignup(w http.ResponseWriter, r *http.Request) {
 	})
 
 	consoleURL := s.instantSignupConsoleURL()
+	freeDailyTokens, _, _ := s.resolveQuotaAndBillingClass(ctx, accountID, "prepaid")
+	signInRails := "GitHub"
+	if s.cfg.Auth.GoogleOAuthEnabled {
+		signInRails = "GitHub or Google"
+	}
 	resp := map[string]any{
 		"api_key":           fullKey,
 		"key_id":            key.KeyID,
 		"key_prefix":        key.KeyHashPrefix,
-		"free_daily_tokens": int64(0),
+		"free_daily_tokens": freeDailyTokens,
 		"console_url":       consoleURL,
 		"next_steps": []string{
 			"Save api_key to a file only you can read and expose it as the MALIBU_API_KEY environment variable. Never print it or put it in a file a repository tracks. It is shown once.",
 			"api_key is this account's only credential: there is no password or email sign-in. Back it up; a lost key cannot be recovered.",
-			"Instant-signup accounts start with 0 free daily tokens. Add prepaid balance at " + consoleURL + "/keys (Paste an API key) to make requests, or sign in with GitHub or Google at " + consoleURL + " for an account with free daily quota.",
+			"Instant-signup accounts start with 0 free daily tokens. Add prepaid balance at " + consoleURL + "/keys (Paste an API key) to make requests, or sign in with " + signInRails + " at " + consoleURL + " for an account with free daily quota.",
 			"Point the agent's OpenAI-compatible base URL at base_url and list models with GET base_url/models.",
-			"To manage or revoke the key or add balance, open " + consoleURL + "/keys and choose Paste an API key.",
+			"To manage or revoke the key, open " + consoleURL + "/keys and choose Paste an API key.",
 		},
 	}
 	if base := strings.TrimRight(strings.TrimSpace(s.cfg.Public.BaseURL), "/"); base != "" {

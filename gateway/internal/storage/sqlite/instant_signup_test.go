@@ -20,6 +20,9 @@ func TestInstantSignupPrepaidBackfillMigration(t *testing.T) {
 		{AccountID: "acct_legacy_identity_only", Status: "active", QuotaClass: "default", ConcurrencyClass: "instant_signup", CreatedAt: now},
 		{AccountID: "acct_github_regular", Status: "active", QuotaClass: "default", ConcurrencyClass: "default", CreatedAt: now},
 		{AccountID: "acct_inst_dual", Status: "active", QuotaClass: "default", ConcurrencyClass: "default", CreatedAt: now},
+		{AccountID: "acctXinstYother", Status: "active", QuotaClass: "default", ConcurrencyClass: "default", CreatedAt: now},
+		{AccountID: "ACCT_INST_upper", Status: "active", QuotaClass: "default", ConcurrencyClass: "default", CreatedAt: now},
+		{AccountID: "acct_inst_wholesale", Status: "active", QuotaClass: "wholesale", ConcurrencyClass: "default", CreatedAt: now},
 	} {
 		if err := store.CreateAccount(ctx, acct); err != nil {
 			t.Fatalf("CreateAccount %s: %v", acct.AccountID, err)
@@ -50,6 +53,9 @@ func TestInstantSignupPrepaidBackfillMigration(t *testing.T) {
 		"acct_legacy_identity_only": "prepaid",
 		"acct_github_regular":       "default",
 		"acct_inst_dual":            "default",
+		"acctXinstYother":           "default",
+		"ACCT_INST_upper":           "default",
+		"acct_inst_wholesale":       "wholesale",
 	} {
 		acct, err := store.LookupAccount(ctx, id)
 		if err != nil || acct.QuotaClass != want {

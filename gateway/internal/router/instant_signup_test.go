@@ -75,6 +75,9 @@ func TestInstantSignupMintsWorkingFreeTierKey(t *testing.T) {
 	if !strings.Contains(strings.Join(resp.NextSteps, " "), "0 free daily tokens") {
 		t.Fatalf("next_steps missing zero free daily tokens note: %+v", resp.NextSteps)
 	}
+	if strings.Contains(strings.Join(resp.NextSteps, " "), "Google") {
+		t.Fatalf("next_steps should omit Google when GoogleOAuthEnabled is false: %+v", resp.NextSteps)
+	}
 
 	// The key authenticates, and its account is prepaid, instant-signup bounded.
 	validation := validateKeyForTest(t, store, resp.APIKey)
@@ -540,7 +543,96 @@ func TestInstantSignupZeroFreeQuotaAndPrepaidFunding(t *testing.T) {
 	if out.Code != http.StatusTooManyRequests || !strings.Contains(out.Body.String(), "quota_exhausted") {
 		t.Fatalf("migrated unfunded chat status=%d body=%s", out.Code, out.Body.String())
 	}
+	if got := out.Header().Get("X-RateLimit-Limit"); got != "0" {
+		t.Fatalf("migrated X-RateLimit-Limit=%q want 0", got)
+	}
+	migratedAcct, err := store.LookupAccount(context.Background(), "acct_inst_migrated_legacy")
+	if err != nil || migratedAcct.QuotaClass != "prepaid" {
+		t.Fatalf("migrated account=(%+v, %v), want quota_class=prepaid", migratedAcct, err)
+	}
 	if chatCalls.Load() != 1 {
 		t.Fatalf("migrated unfunded chat reached upstream: chatCalls=%d", chatCalls.Load())
+	}
+}
+
+func TestInstantSignupNextStepsIncludesGoogleWhenEnabled(t *testing.T) {
+	h, _, _, _ := newTestHarnessConfig(t, nil, func(c *config.Config) {
+		c.Auth.GoogleOAuthEnabled = true
+	})
+	rec := postInstantSignup(t, h, "203.0.113.95", `{"email":"g-enabled@example-mail.io","agent":"claude-code"}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "GitHub or Google") {
+		t.Fatalf("expected Google sign-in mention when enabled: %s", rec.Body.String())
+	}
+}
+
+func TestInstantSignupProbeSaturationFailsClosedAndIsolatesPayingProbes(t *testing.T) {
+	var balanceCalls atomic.Int32
+	var chatCalls atomic.Int32
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		jsonHeader := http.Header{"Content-Type": []string{"application/json"}}
+		switch r.URL.Path {
+		case prepaidUpstreamPrefix + "balance":
+			balanceCalls.Add(1)
+			return responseWithBody(http.StatusOK, jsonHeader, `{"paid":"5.000000","available":"5.000000"}`), nil
+		case "/v1/chat/completions":
+			chatCalls.Add(1)
+			return responseWithBody(http.StatusOK, jsonHeader, retryChatSuccessBody), nil
+		default:
+			return responseWithBody(http.StatusNotFound, jsonHeader, `{}`), nil
+		}
+	})}
+	_, store, _, cfg := newRetryHarness(t, client, nil)
+	srv := New(cfg, store, nil, WithHTTPClient(client))
+	h := srv.Handler()
+
+	// Sign up through the real endpoint so quota_class='prepaid'.
+	rec := postInstantSignup(t, h, "203.0.113.97", `{"email":"sat@example-mail.io","agent":"claude-code"}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("signup status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var signup struct {
+		APIKey string `json:"api_key"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &signup); err != nil {
+		t.Fatal(err)
+	}
+
+	// Fill only the instant-signup probe semaphore (cap 2), leaving syncFundingProbeSem open.
+	for range cap(srv.instantFundingProbeSem) {
+		srv.instantFundingProbeSem <- struct{}{}
+	}
+	defer func() {
+		for len(srv.instantFundingProbeSem) > 0 {
+			<-srv.instantFundingProbeSem
+		}
+	}()
+
+	// Unfunded instant-signup chat must fail closed locally without hitting chat or balance upstream.
+	out := postChat(t, h, signup.APIKey, chatBody(false), map[string]string{"X-Request-ID": "00000000-0000-4000-8000-00000000c101"})
+	if out.Code != http.StatusTooManyRequests || !strings.Contains(out.Body.String(), "quota_exhausted") {
+		t.Fatalf("saturated instant chat status=%d body=%s", out.Code, out.Body.String())
+	}
+	if got := out.Header().Get("X-RateLimit-Limit"); got != "0" {
+		t.Fatalf("saturated X-RateLimit-Limit=%q want 0", got)
+	}
+	if chatCalls.Load() != 0 || balanceCalls.Load() != 0 {
+		t.Fatalf("saturated instant probe leaked upstream: chatCalls=%d balanceCalls=%d", chatCalls.Load(), balanceCalls.Load())
+	}
+
+	// Paying prepaid_* accounts still have full access to syncFundingProbeSem.
+	funded, _, semSat := srv.probePrepaidBalanceStatus(context.Background(), "prepaid_paying_ok")
+	if !funded || semSat {
+		t.Fatalf("paying probe blocked by instant saturation: funded=%v semSat=%v", funded, semSat)
+	}
+
+	// Context cancellation during semaphore wait returns cleanly without setting semSaturated.
+	cancelledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	funded, confirmedZero, semSat := srv.probePrepaidBalanceStatus(cancelledCtx, "acct_inst_cancel_test")
+	if funded || confirmedZero || semSat {
+		t.Fatalf("cancelled instant probe = (%v,%v,%v), want (false,false,false)", funded, confirmedZero, semSat)
 	}
 }

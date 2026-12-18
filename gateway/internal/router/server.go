@@ -53,6 +53,7 @@ type Server struct {
 	prepaidOnlyQuotaWrites atomic.Uint64
 	fundingProbeInFlight   sync.Map
 	fundingProbeSem        chan struct{}
+	instantFundingProbeSem chan struct{}
 	syncFundingProbeSem    chan struct{}
 	fundingProbeCooldownMu sync.Mutex
 	fundingProbeCooldown   map[string]time.Time
@@ -448,6 +449,7 @@ func New(cfg config.Config, store Store, oauth auth.OAuthProvider, opts ...Optio
 		modelSlots:               newModelSlots(cfg.Limits.ModelSharedConcurrency),
 		modelSlotWait:            modelSlotWait,
 		fundingProbeSem:          make(chan struct{}, 8),
+		instantFundingProbeSem:   make(chan struct{}, 2),
 		syncFundingProbeSem:      make(chan struct{}, 8),
 		routerBackend:            newRouterBackendManager(cfg.RouterBackend, cfg.Auth.KeyHashSecret, cfg.NonStreamRequestTimeout()),
 		routedInFlight:           make(map[string]struct{}),

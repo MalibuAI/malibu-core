@@ -673,6 +673,9 @@ func (s *Server) probePrepaidBalanceStatusOpts(ctx context.Context, accountID st
 	var fl *syncProbeFlight
 	leaderCancelRetries := 0
 	for {
+		if ctx.Err() != nil {
+			return false, false, false
+		}
 		now := s.now().UTC()
 		s.prepaidZeroProbeMu.Lock()
 		if !ignoreZeroCooldown && !forceFresh {

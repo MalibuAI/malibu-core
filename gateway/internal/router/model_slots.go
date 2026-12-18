@@ -340,7 +340,7 @@ func (s *Server) acquireModelSlotForWithPolicy(ctx context.Context, model, accou
 		// Only bypass shared slot queuing when the balance is confirmed zero (or
 		// an instant-signup probe saturated) and no daily stake allowance is
 		// active; other coordinator errors and saturation fail safe into queuing.
-		if !hasBalance && (confirmedZero && !semSaturated || semSaturated && isInstantSignupAccount(accountID)) && !s.allowanceActive(ctx, accountID, s.now().UTC().Format("2006-01-02")) {
+		if !hasBalance && ((confirmedZero && !semSaturated) || (semSaturated && isInstantSignupAccount(accountID))) && !s.allowanceActive(ctx, accountID, s.now().UTC().Format("2006-01-02")) {
 			return leaveOnly, nil
 		}
 	}

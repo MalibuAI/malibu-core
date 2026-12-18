@@ -585,7 +585,11 @@ func TestInstantSignupProbeSaturationFailsClosedAndIsolatesPayingProbes(t *testi
 			return responseWithBody(http.StatusNotFound, jsonHeader, `{}`), nil
 		}
 	})}
-	_, store, _, cfg := newRetryHarness(t, client, nil)
+	_, store, _, cfg := newRetryHarness(t, client, func(c *config.Config) {
+		c.Limits.ModelSharedConcurrency = map[string]config.ModelSharedConcurrency{
+			"llama": {MaxInFlight: 1},
+		}
+	})
 	srv := New(cfg, store, nil, WithHTTPClient(client))
 	h := srv.Handler()
 
@@ -631,8 +635,36 @@ func TestInstantSignupProbeSaturationFailsClosedAndIsolatesPayingProbes(t *testi
 	if out.Code != http.StatusTooManyRequests || !strings.Contains(out.Body.String(), "quota_exhausted") {
 		t.Fatalf("prepaidMarker-primed saturated instant chat status=%d body=%s", out.Code, out.Body.String())
 	}
+	if got := out.Header().Get("X-RateLimit-Limit"); got != "0" {
+		t.Fatalf("prepaidMarker-primed X-RateLimit-Limit=%q want 0", got)
+	}
 	if chatCalls.Load() != 0 || balanceCalls.Load() != 0 {
 		t.Fatalf("prepaidMarker-primed saturated instant probe leaked upstream: chatCalls=%d balanceCalls=%d", chatCalls.Load(), balanceCalls.Load())
+	}
+
+	// A funded instant-signup account (confirmed instant_funded marker) is still
+	// admitted without waiting on instantFundingProbeSem.
+	srv.noteAccountFunding(v.AccountID, true)
+	out = postChat(t, h, signup.APIKey, chatBody(false), map[string]string{"X-Request-ID": "00000000-0000-4000-8000-00000000c103"})
+	if out.Code != http.StatusOK || chatCalls.Load() != 1 {
+		t.Fatalf("funded instant chat under saturation: status=%d chatCalls=%d body=%s", out.Code, chatCalls.Load(), out.Body.String())
+	}
+	srv.noteAccountFunding(v.AccountID, false)
+
+	// Shared-slot model bypass: an unfunded instant-signup account bypasses the
+	// shared model slot queue immediately when instantFundingProbeSem is saturated.
+	holdSlot, err := srv.acquireModelSlot(context.Background(), "llama", "acct_holder", 1)
+	if err != nil {
+		t.Fatalf("acquireModelSlot holder: %v", err)
+	}
+	defer holdSlot()
+	bypassStart := time.Now()
+	out = postChat(t, h, signup.APIKey, chatBody(false), map[string]string{"X-Request-ID": "00000000-0000-4000-8000-00000000c104"})
+	if out.Code != http.StatusTooManyRequests || !strings.Contains(out.Body.String(), "quota_exhausted") {
+		t.Fatalf("shared-slot saturated instant chat status=%d body=%s", out.Code, out.Body.String())
+	}
+	if elapsed := time.Since(bypassStart); elapsed >= time.Second {
+		t.Fatalf("shared-slot saturated instant chat waited %s in slot queue", elapsed)
 	}
 
 	// Paying prepaid_* accounts still have full access to syncFundingProbeSem.
@@ -677,13 +709,17 @@ func TestProbeLeaderCancelRetriesLiveWaiter(t *testing.T) {
 		srv.probePrepaidBalanceStatus(leaderCtx, acct)
 	}()
 	// Wait until the leader has registered its flight.
+	var flight *syncProbeFlight
 	for deadline := time.Now().Add(time.Second); time.Now().Before(deadline); time.Sleep(2 * time.Millisecond) {
 		srv.prepaidZeroProbeMu.Lock()
-		_, ok := srv.syncProbeFlights[acct]
+		flight = srv.syncProbeFlights[acct]
 		srv.prepaidZeroProbeMu.Unlock()
-		if ok {
+		if flight != nil {
 			break
 		}
+	}
+	if flight == nil {
+		t.Fatal("timed out waiting for probe leader flight registration")
 	}
 	waiterDone := make(chan struct {
 		funded, confirmedZero, semSat bool
@@ -693,17 +729,23 @@ func TestProbeLeaderCancelRetriesLiveWaiter(t *testing.T) {
 		waiterDone <- struct{ funded, confirmedZero, semSat bool }{f, z, s}
 	}()
 	// Wait until the waiter joins the flight, then cancel the leader and release a slot.
+	joined := false
 	for deadline := time.Now().Add(time.Second); time.Now().Before(deadline); time.Sleep(2 * time.Millisecond) {
 		srv.prepaidZeroProbeMu.Lock()
-		fl := srv.syncProbeFlights[acct]
-		joined := fl != nil && fl.joinedWaiters > 0
+		joined = flight.joinedWaiters > 0
 		srv.prepaidZeroProbeMu.Unlock()
 		if joined {
 			break
 		}
 	}
+	if !joined {
+		t.Fatal("timed out waiting for live waiter to join probe flight")
+	}
 	cancelLeader()
 	<-leaderDone
+	if !flight.leaderCanceled {
+		t.Fatal("expected flight.leaderCanceled=true after leader cancel")
+	}
 	<-srv.instantFundingProbeSem
 	res := <-waiterDone
 	<-srv.instantFundingProbeSem

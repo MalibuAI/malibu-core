@@ -25,6 +25,8 @@ from scripts.tests.test_catalog_content_gate import GENERATED_AT, NO_EXCLUSIONS,
 
 COORDINATOR_YAML = REPO / "coordinator" / "dist" / "coordinator.yaml"
 TRACKED = COORDINATOR_YAML.read_bytes()
+# The tracked yaml without its billing: block, for fixtures that append one.
+TRACKED_NO_BILLING = re.sub(rb"(?ms)^billing:\n.*?(?=^[a-z_]+:)", b"", TRACKED)
 EMPTY_ACKS = json.dumps({"schema_version": cr.ACKNOWLEDGED_PRICING_MOVES_SCHEMA, "moves": []}).encode()
 SETTLEMENT_TAIL = b"\n# SPEC-015 / SPEC-022 settlement policy.\n"
 
@@ -527,7 +529,7 @@ class RoutedRateCardReaderTests(unittest.TestCase):
     ROW = {"prompt_rate_per_mtok": 7, "prompt_cache_hit_rate_per_mtok": 3, "completion_rate_per_mtok": 9}
 
     def test_absent_empty_and_block(self) -> None:
-        self.assertEqual(cr.parse_coordinator_routed_rate_card(TRACKED.decode()), {})
+        self.assertEqual(cr.parse_coordinator_routed_rate_card(TRACKED_NO_BILLING.decode()), {})
         self.assertEqual(cr.parse_coordinator_routed_rate_card("billing:\n  routed_rate_card: {}\n"), {})
         text = "top: 1\nbilling:\n  other: 2\n" + routed_yaml({"a/b": self.ROW}).decode().split("\n", 1)[1] + "tail: 3\n"
         self.assertEqual(cr.parse_coordinator_routed_rate_card(text), {"a/b": self.ROW})
@@ -553,7 +555,7 @@ class RoutedRateCardReaderTests(unittest.TestCase):
             "trailing quote key": good.replace("    a/b:", '    a/b":'),
             "escaped quoted key": good.replace("    a/b:", '    "a\\x2fb":'),
             "uppercase key": good.replace("    a/b:", "    A/b:"),
-            "second document": TRACKED.decode() + "---\n" + good,
+            "second document": TRACKED_NO_BILLING.decode() + "---\n" + good,
             "end marker": good + "...\nbilling2: 1\n",
         }.items():
             with self.subTest(name), self.assertRaises(cr.CatalogError):
@@ -685,7 +687,7 @@ class EffectiveDiffCliTests(unittest.TestCase):
     def test_live_routed_row_makes_the_removal_no_move(self) -> None:
         self.ack.write_bytes(EMPTY_ACKS)
         live = cr.pricing_credit_rows(json.loads((STATIC / "rate-card.json").read_bytes())["rows"])
-        self.live_yaml.write_bytes(TRACKED + routed_yaml({"qwen3-8b": live["qwen3-8b"]}))
+        self.live_yaml.write_bytes(TRACKED_NO_BILLING + routed_yaml({"qwen3-8b": live["qwen3-8b"]}))
         proc = self.run_diff("routed.json")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         verdict = json.loads(proc.stdout)
@@ -701,7 +703,7 @@ class EffectiveDiffCliTests(unittest.TestCase):
         data = json.loads((self.tmp / "routed.json").read_bytes())
         self.assertEqual([r["row"] for r in data["rows"]["removed"]], ["qwen3-8b"])
         # An unreadable routed card fails the diff instead of reading as empty.
-        self.live_yaml.write_bytes(TRACKED + b"billing:\n  routed_rate_card: {qwen3-8b: 1}\n")
+        self.live_yaml.write_bytes(TRACKED_NO_BILLING + b"billing:\n  routed_rate_card: {qwen3-8b: 1}\n")
         self.assertEqual(self.run_diff("bad.json").returncode, 1)
 
     def test_malformed_inputs_exit_1(self) -> None:
@@ -754,16 +756,19 @@ class GatePricingScopeTests(unittest.TestCase):
     def test_routed_handoff_needs_no_acknowledgement_only_with_the_reviewed_routed_row(self) -> None:
         live = cr.pricing_credit_rows(json.loads((self.live / "rate-card.json").read_bytes())["rows"])
         self.rate_card(lambda o: o["rows"].pop(ROUTED_KEY))
-        refused = self.gate()
-        self.assertLane(refused, "pricing-unacked-move")
         config = self.tmp / "reviewed-coordinator.yaml"
-        config.write_bytes(TRACKED + routed_yaml({ROUTED_KEY: live[ROUTED_KEY]}))
+        config.write_bytes(TRACKED_NO_BILLING)
+        with mock.patch.object(cr, "verify_directory", lambda _directory, **_kw: None):
+            refused = cr.content_gate(self.release, self.live, LEDGER, now=NOW, exclusions_data=NO_EXCLUSIONS,
+                                      ack_data=EMPTY_ACKS, tier2_coordinator_config=config)
+        self.assertLane(refused, "pricing-unacked-move")
+        config.write_bytes(TRACKED_NO_BILLING + routed_yaml({ROUTED_KEY: live[ROUTED_KEY]}))
         with mock.patch.object(cr, "verify_directory", lambda _directory, **_kw: None):
             result = cr.content_gate(self.release, self.live, LEDGER, now=NOW, exclusions_data=NO_EXCLUSIONS,
                                      ack_data=EMPTY_ACKS, tier2_coordinator_config=config)
         self.assertTrue(result["ok"], result)
         self.assertEqual([r["row"] for r in result["pricing"]["removed"]], [ROUTED_KEY])
-        config.write_bytes(TRACKED + b"billing:\n  routed_rate_card: {x: 1}\n")
+        config.write_bytes(TRACKED_NO_BILLING + b"billing:\n  routed_rate_card: {x: 1}\n")
         with mock.patch.object(cr, "verify_directory", lambda _directory, **_kw: None):
             bad = cr.content_gate(self.release, self.live, LEDGER, now=NOW, exclusions_data=NO_EXCLUSIONS,
                                   ack_data=EMPTY_ACKS, tier2_coordinator_config=config)

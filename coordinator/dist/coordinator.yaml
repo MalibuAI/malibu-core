@@ -669,6 +669,117 @@ rewards:
 settlement:
   verified_model_settlement_mode: enforce
 
+billing:
+  # Step 1 of moving routed models out of the signed card
+  # (docs/runbooks/catalog-release-decision-tree.md, "Moving a routed model
+  # to billing.routed_rate_card"). Each row is identical to its
+  # rewards.rate_card row, so no price changes; rewards rows still win.
+  routed_rate_card:
+    anthropic/claude-fable-5.1:
+      prompt_credits_per_mtok: 7950000
+      prompt_cache_hit_credits_per_mtok: 200000
+      completion_credits_per_mtok: 39750000
+    anthropic/claude-fable-5.2:
+      prompt_credits_per_mtok: 6350000
+      prompt_cache_hit_credits_per_mtok: 160000
+      completion_credits_per_mtok: 31750000
+    anthropic/claude-opus-5.5:
+      prompt_credits_per_mtok: 2640000
+      prompt_cache_hit_credits_per_mtok: 140000
+      completion_credits_per_mtok: 13200000
+    anthropic/claude-sonnet-5:
+      prompt_credits_per_mtok: 1590000
+      prompt_cache_hit_credits_per_mtok: 160000
+      completion_credits_per_mtok: 7950000
+    anthropic/claude-sonnet-5.5:
+      prompt_credits_per_mtok: 1590000
+      prompt_cache_hit_credits_per_mtok: 80000
+      completion_credits_per_mtok: 7970000
+    deepseek/deepseek-v4-pro:
+      prompt_credits_per_mtok: 1050000
+      prompt_cache_hit_credits_per_mtok: 150000
+      completion_credits_per_mtok: 1950000
+    deepseek/deepseek-v4-pro-0813:
+      prompt_credits_per_mtok: 1200000
+      prompt_cache_hit_credits_per_mtok: 120000
+      completion_credits_per_mtok: 2450000
+    deepseek/deepseek-v4.1-flash-1214:
+      prompt_credits_per_mtok: 99000
+      prompt_cache_hit_credits_per_mtok: 2000
+      completion_credits_per_mtok: 395000
+    deepseek/deepseek-v4.1-flash-1214-uncensored:
+      prompt_credits_per_mtok: 140000
+      prompt_cache_hit_credits_per_mtok: 24000
+      completion_credits_per_mtok: 480000
+    deepseek/deepseek-v4.1-flash-uncensored-tee:
+      prompt_credits_per_mtok: 450000
+      prompt_cache_hit_credits_per_mtok: 60000
+      completion_credits_per_mtok: 1790000
+    gemini-4-argon:
+      prompt_credits_per_mtok: 2490000
+      prompt_cache_hit_credits_per_mtok: 130000
+      completion_credits_per_mtok: 12450000
+    gemini-4-carbon:
+      prompt_credits_per_mtok: 2490000
+      prompt_cache_hit_credits_per_mtok: 150000
+      completion_credits_per_mtok: 12490000
+    gemini-4-neon:
+      prompt_credits_per_mtok: 1860000
+      prompt_cache_hit_credits_per_mtok: 95000
+      completion_credits_per_mtok: 9300000
+    gpt-5.6-sol:
+      prompt_credits_per_mtok: 3650000
+      prompt_cache_hit_credits_per_mtok: 370000
+      completion_credits_per_mtok: 18250000
+    gpt-6-astra:
+      prompt_credits_per_mtok: 4190000
+      prompt_cache_hit_credits_per_mtok: 420000
+      completion_credits_per_mtok: 20950000
+    gpt-6.1-sol:
+      prompt_credits_per_mtok: 1090000
+      prompt_cache_hit_credits_per_mtok: 100000
+      completion_credits_per_mtok: 3790000
+    gpt-6.2-astra:
+      prompt_credits_per_mtok: 3890000
+      prompt_cache_hit_credits_per_mtok: 290000
+      completion_credits_per_mtok: 19490000
+    gpt-6.2-sol:
+      prompt_credits_per_mtok: 1150000
+      prompt_cache_hit_credits_per_mtok: 100000
+      completion_credits_per_mtok: 2690000
+    moonshotai/kimi-k3:
+      prompt_credits_per_mtok: 1990000
+      prompt_cache_hit_credits_per_mtok: 250000
+      completion_credits_per_mtok: 9950000
+    moonshotai/kimi-k3.1-pro:
+      prompt_credits_per_mtok: 400000
+      prompt_cache_hit_credits_per_mtok: 170000
+      completion_credits_per_mtok: 2880000
+    moonshotai/kimi-k3.1-pro-highspeed:
+      prompt_credits_per_mtok: 1790000
+      prompt_cache_hit_credits_per_mtok: 180000
+      completion_credits_per_mtok: 8990000
+    moonshotai/kimi-k3.1-pro-uncensored:
+      prompt_credits_per_mtok: 1740000
+      prompt_cache_hit_credits_per_mtok: 220000
+      completion_credits_per_mtok: 3480000
+    xiaomi/mimo-v2.6-pro:
+      prompt_credits_per_mtok: 490000
+      prompt_cache_hit_credits_per_mtok: 80000
+      completion_credits_per_mtok: 990000
+    z-ai/glm-5.2:
+      prompt_credits_per_mtok: 750000
+      prompt_cache_hit_credits_per_mtok: 130000
+      completion_credits_per_mtok: 2390000
+    z-ai/glm-5.3:
+      prompt_credits_per_mtok: 550000
+      prompt_cache_hit_credits_per_mtok: 90000
+      completion_credits_per_mtok: 2150000
+    zai-org/glm-5.3-uncensored:
+      prompt_credits_per_mtok: 1290000
+      prompt_cache_hit_credits_per_mtok: 200000
+      completion_credits_per_mtok: 2690000
+
 # Admission tier (SPEC-002 v1.1.2 § 7.1 amendment to F-2).
 # Pinned providers are enumerated below in `providers:`. Provisional
 # providers connect dynamically (curl-install path) up to these caps.

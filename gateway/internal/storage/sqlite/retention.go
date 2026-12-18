@@ -39,11 +39,6 @@ const (
 	retentionMaxBatchSize = 1000
 )
 
-// ErrRequestIDAlreadySettled is AcquireConcurrency's refusal of a request
-// id that already has a usage_events row for the account. Callers treat it
-// like any other acquire error (refund the hold, fail the request).
-var ErrRequestIDAlreadySettled = errors.New("request id already settled for this account")
-
 // Retention modes, per table.
 const (
 	RetentionModeOff    = "off"

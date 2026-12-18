@@ -2991,6 +2991,20 @@ func (s *Store) AcquireConcurrency(ctx context.Context, req storage.ConcurrencyR
 	if err != nil {
 		return storage.ConcurrencyDecision{}, err
 	}
+	// The concurrency_reservations primary key refuses a reused request id
+	// only while the earlier row exists. Finished rows are pruned after 8
+	// days but usage rows only after 35 (retention.go), so a settled
+	// request's id stays refused here for as long as its usage row exists:
+	// a replay must not be served and then fail to settle. Checked before
+	// the capacity count so a replay is refused 409, never a retryable 429.
+	var settled int
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM usage_events WHERE account_id = ? AND request_id = ?)`,
+		req.AccountID, req.RequestID).Scan(&settled); err != nil {
+		return storage.ConcurrencyDecision{}, err
+	}
+	if settled != 0 {
+		return storage.ConcurrencyDecision{}, storage.ErrRequestIDAlreadySettled
+	}
 	var active int
 	if err := tx.QueryRowContext(ctx, `
 		SELECT COUNT(*) FROM concurrency_reservations
@@ -3004,19 +3018,6 @@ func (s *Store) AcquireConcurrency(ctx context.Context, req storage.ConcurrencyR
 			return storage.ConcurrencyDecision{}, err
 		}
 		return decision, storage.ErrQuotaExceeded
-	}
-	// The concurrency_reservations primary key refuses a reused request id
-	// only while the earlier row exists. Finished rows are pruned after 8
-	// days but usage rows only after 35 (retention.go), so a settled
-	// request's id stays refused here for as long as its usage row exists:
-	// a replay must not be served and then fail to settle.
-	var settled int
-	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM usage_events WHERE account_id = ? AND request_id = ?)`,
-		req.AccountID, req.RequestID).Scan(&settled); err != nil {
-		return storage.ConcurrencyDecision{}, err
-	}
-	if settled != 0 {
-		return storage.ConcurrencyDecision{}, ErrRequestIDAlreadySettled
 	}
 	_, err = tx.ExecContext(ctx, `
 		INSERT INTO concurrency_reservations(account_id, request_id, status, expires_at, created_at, owner_instance)

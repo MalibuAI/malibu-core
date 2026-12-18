@@ -1141,6 +1141,14 @@ func (s *Server) dispatchSingleModelChat(
 		if errors.Is(concurrencyErr, context.Canceled) || errors.Is(concurrencyErr, context.DeadlineExceeded) {
 			return
 		}
+		if errors.Is(concurrencyErr, storage.ErrRequestIDAlreadySettled) {
+			// The id belongs to a settled request: do not write a 409 swarm
+			// row under it (same rule as the active-reservation 409 above).
+			*swarmRecordEligible = false
+			demand.markGatewayFailure(http.StatusConflict, "duplicate_request_id")
+			writeDuplicateSettledRequestID(w)
+			return
+		}
 		writeError(w, http.StatusInternalServerError, "server_error", "concurrency_reservation_failed", "Could not reserve concurrency")
 		return
 	}
@@ -5761,4 +5769,11 @@ func contentTypeOrJSON(header http.Header) string {
 		return ct
 	}
 	return "application/json"
+}
+
+// writeDuplicateSettledRequestID answers a request whose id already settled
+// for the account (storage.ErrRequestIDAlreadySettled): the replay is not
+// served, so it cannot be served twice or served unbilled.
+func writeDuplicateSettledRequestID(w http.ResponseWriter) {
+	writeError(w, http.StatusConflict, "invalid_request_error", "duplicate_request_id", "Request ID was already settled for this account")
 }

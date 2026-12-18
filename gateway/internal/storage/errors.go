@@ -11,6 +11,10 @@ var (
 	ErrReservationTerminal = errors.New("quota reservation is terminal")
 	ErrRateLimit           = errors.New("rate limit exceeded")
 	ErrOAuthStateCap       = errors.New("oauth state cap exceeded")
+	// ErrRequestIDAlreadySettled: AcquireConcurrency refuses a request id
+	// that already has a usage_events row for the account. Handlers answer
+	// 409 duplicate_request_id.
+	ErrRequestIDAlreadySettled = errors.New("request id already settled for this account")
 	// ErrDeviceAuthCapacity: too many live device authorizations
 	// (SPEC-006-R040); the start request is refused, nothing is stored.
 	ErrDeviceAuthCapacity = errors.New("device authorization capacity exceeded")

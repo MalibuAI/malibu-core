@@ -405,6 +405,10 @@ func (s *Server) dispatchRelayBlindChat(w http.ResponseWriter, r *http.Request, 
 	}
 	if _, err = s.store.AcquireConcurrency(r.Context(), storage.ConcurrencyRequest{AccountID: account, RequestID: requestID(r), Limit: accountLimit, CreatedAt: now, ExpiresAt: now.Add(bound + time.Minute)}); err != nil {
 		_ = s.refundWalletAwareReservation(subject, requestID(r))
+		if errors.Is(err, storage.ErrRequestIDAlreadySettled) {
+			writeDuplicateSettledRequestID(w)
+			return
+		}
 		writeError(w, 429, "rate_limit_exceeded", "account_concurrency_exceeded", "Account concurrency exceeded")
 		return
 	}

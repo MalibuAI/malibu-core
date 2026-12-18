@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/augstar/macprovider-coordinator/internal/billing"
 )
 
 func seedPlansUsage(t *testing.T, db *sql.DB, now time.Time) {
@@ -266,5 +268,70 @@ func TestPlansUsageQueryUsesAccountIndex(t *testing.T) {
 	}
 	if strings.Contains(joined, "SCAN c") || strings.Contains(joined, "SCAN routed_billing_charges") {
 		t.Fatalf("usage query scans routed_billing_charges:\n%s", joined)
+	}
+}
+
+// The replay must agree with billing's own SubscribePlan: drive a subscribe,
+// an early renew and an upgrade through it and compare.
+func TestPlansUsageReplayMatchesSubscribePlan(t *testing.T) {
+	h, db := newTestExplorer(t, nil)
+	store, err := billing.NewStore(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	now := time.Now().UTC()
+	t0 := now.Add(-50 * 24 * time.Hour)
+	deposit := func(nonce string, credits int64, at time.Time) {
+		t.Helper()
+		payer := "0xpayer"
+		if _, err := store.BeginPrepaidPayment(ctx, billing.PrepaidPayment{
+			Payer: payer, Nonce: nonce, AccountID: "acct_p", PayTo: "0xrecipient",
+			AmountCredits: credits, FromBlock: 1, ValidBefore: at.Add(time.Hour).Unix(),
+		}, at); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.CreditPrepaidPayment(ctx, payer, nonce, "0xtx-"+nonce, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	deposit("n1", 200*usd, t0)
+	subscribe := func(tier string, at time.Time) billing.PlanSubscription {
+		t.Helper()
+		sub, err := store.SubscribePlan(ctx, "acct_p", tier, true, at)
+		if err != nil {
+			t.Fatalf("SubscribePlan(%s): %v", tier, err)
+		}
+		return sub
+	}
+	subscribe("builder", t0)
+	renewed := subscribe("builder", t0.Add(25*24*time.Hour)) // inside the 7-day renewal window: extends
+	upgraded := subscribe("pro", t0.Add(40*24*time.Hour))
+
+	body := decodeObject(t, requestExplorer(t, h, http.MethodGet, "/admin/explorer/plans-usage", "operator-key"))
+	subs := body["subscriptions"].([]any)
+	if len(subs) != 3 {
+		t.Fatalf("subs=%v", subs)
+	}
+	norm := func(ts string) string {
+		t.Helper()
+		v, err := time.Parse(time.RFC3339Nano, ts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return v.UTC().Format(time.RFC3339)
+	}
+	renew, pro := subs[1].(map[string]any), subs[2].(map[string]any)
+	if renew["period_end_utc"] != norm(renewed.ExpiresAtUTC) {
+		t.Fatalf("replayed renew expiry %v, SubscribePlan gave %s", renew["period_end_utc"], renewed.ExpiresAtUTC)
+	}
+	if renew["end_utc"] != pro["start_utc"] {
+		t.Fatalf("renew window must end at the upgrade: %v %v", renew, pro)
+	}
+	if pro["period_end_utc"] != norm(upgraded.ExpiresAtUTC) || pro["plan"] != "pro" {
+		t.Fatalf("upgrade %v, SubscribePlan gave %s", pro, upgraded.ExpiresAtUTC)
+	}
+	if body["skipped_events"] != float64(0) {
+		t.Fatalf("skipped_events=%v", body["skipped_events"])
 	}
 }

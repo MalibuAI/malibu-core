@@ -1,6 +1,6 @@
 # SPEC-007 — Internal Operator Protocol Explorer
 
-**Version:** 0.5.4
+**Version:** 0.5.5
 **Status:** Implemented & shipped — the coordinator `internal/explorer` package enforces this spec's read-only + typed-path MUSTs (served at `/admin/explorer/*`). Restored to the canonical `specs/` root on 2026-07-10 (corpus-hygiene pass) from `specs/design/spec-007/`, where the supporting design, operator-decision, and audit records remain.
 
 Dependency lines: depends on `specs/SPEC-002-coordinator.md`, `specs/SPEC-005-billing.md`, `specs/SPEC-006-buyer-api.md`, `specs/design/spec-007/SPEC-007-explorer-design.md`, and `specs/design/spec-007/SPEC-007-operator-decisions.md`.
@@ -12,6 +12,7 @@ settlement mutator. It is not a parallel analytics store.
 ## 1. Change log
 | Version | Date | Author | Summary |
 |---|---|---|---|
+| v0.5.5 | 2026-12-18 | docs+impl (#368) | Adds §5.16 `GET /admin/explorer/plans-usage`: an operator-only, read-only, anonymous export of plan purchases (Unlimited `plan_fee_charges`, Starter–Max `plan_events`) and their routed usage by UTC day, model and `unlimited_applied`, for per-plan reporting. No change to existing endpoints. |
 | v0.5.4 | 2026-12-14 | docs+impl (#240) | Adds §5.15 `GET /admin/explorer/sales`: an operator-only, read-only direct-sales summary over the coordinator prepaid tables (credited top-ups by rail and UTC day, card refunds, new paying accounts, latest payments, top accounts, dispute totals, prepaid balance totals, charged usage by hour and model) with best-effort gateway buyer counts. The charged-usage scan is row-bounded and reports `spend_truncated`. No change to existing endpoints. |
 | v0.5.3 | 2026-11-16 | docs+impl (Related: #2338) | Multi-model providers (SPEC-002-R011): `pool.models_available` lists every warm-set entry's model, as the `/poolz` summary does, while the provider counts and slot totals stay per provider session. Each provider row in `/admin/explorer/providers` and the provider detail adds `warm_models`, one object per entry (primary first) with `model_id`, `primary`, `state`, `slots_total` and `slots_free`, empty when the provider reports no warm set. The new fields sit behind the same operator bearer as every explorer data route and carry the privacy tags of the neighbouring `model_id` and slot fields. |
 | v0.5.2 | 2026-10-13 | docs (#1793) | §12.3: lookups by `request_id` on `ledger_request_credits` use the unique `(request_id, attempt_n, provider_id)` key. SPEC-005 v0.6.20 dropped the redundant `idx_lrc_request` (SPEC-022 R-15.10). No explorer behavior changes. |
@@ -1308,6 +1309,69 @@ Timeout:
 Error behavior:
 - Invalid `days`, `spend_hours`, `exclude_account` or `include_gateway` MUST return 400.
 - Gateway failure MUST return 200 with `partial=true` and empty `buyers`.
+- Methods other than GET MUST NOT be served (404, as for other explorer read paths).
+### 5.16 `GET /admin/explorer/plans-usage`
+Method and path:
+- `GET /admin/explorer/plans-usage`.
+Purpose:
+- Return plan purchases and the routed usage inside each purchase, for
+  per-plan reporting by an operator tool.
+Headers:
+- `Authorization: Bearer <coordinator operator bearer>` is required.
+Query parameters:
+- None.
+Anonymity:
+- The response MUST NOT include account ids, charge ids, request ids or any
+  other buyer identifier. `sub` is a number assigned per response in start
+  order; it is not stable across responses.
+Purchases (`subscriptions`):
+- Unlimited: one row per `plan_fee_charges` row with no
+  `plan_fee_revocations` row. `period_end_utc` is `period_end_ms`.
+- Starter/Builder/Pro/Max: one row per `plan_events` row of type `subscribe`,
+  `upgrade` or `renew`. The account's latest purchase takes
+  `plan_subscriptions.expires_at_utc` as `period_end_utc`; earlier purchases
+  replay `SubscribePlan`'s expiry rules (30 days; a renew of a live plan
+  extends the expiry by 30 days, capped at 60 days from the renewal). `cancel`
+  events only turn off auto-renew and do not end a purchase.
+- `end_utc` is `period_end_utc`, or the start of the same account's next
+  purchase of the same family (Unlimited, or Starter–Max) if that is earlier.
+  One account's `[start_utc, end_utc)` windows of a family MUST NOT overlap.
+- Only purchases whose `end_utc` falls inside the last `window_days` (120) are
+  returned, at most 5000, newest kept; `truncated` reports the cap.
+- `plan_events` rows whose `created_at_utc` does not parse are left out and
+  counted in `skipped_events`.
+Usage (`usage`):
+- `routed_billing_charges` rows of the purchase's account with `charged_at` in
+  `[start_utc, end_utc)` (compared to the second), grouped by UTC day of
+  `charged_at`, `COALESCE(NULLIF(normalized_model, ''), model)` and
+  `unlimited_applied`.
+- Unlimited purchases include rows of every `unlimited_applied` value;
+  Starter–Max purchases include only `unlimited_applied = 0` rows.
+- `gross_credits` sums `prepaid`-funded rows only, before promo; `allowance`
+  rows add requests and tokens but no credits.
+- All windows MUST be read in one query, each window an
+  `idx_routed_charges_account` range seek.
+Response schema:
+```json
+{
+  "generated_at": "string",
+  "window_days": 120,
+  "truncated": false,
+  "skipped_events": 0,
+  "subscriptions": [{"sub": 0, "plan": "unlimited|starter|builder|pro|max", "price_credits": 0, "start_utc": "string", "end_utc": "string", "period_end_utc": "string"}],
+  "usage": [{"sub": 0, "day": "string", "model": "string", "unlimited_applied": 0, "requests": 0, "prompt_tokens": 0, "cached_prompt_tokens": 0, "completion_tokens": 0, "gross_credits": 0}]
+}
+```
+Credits are micro-USD.
+Underlying coordinator sources:
+- `plan_fee_charges`.
+- `plan_fee_revocations`.
+- `plan_events`.
+- `plan_subscriptions`.
+- `routed_billing_charges`.
+Timeout:
+- The explorer query timeout (`explorer.query_timeout_ms`).
+Error behavior:
 - Methods other than GET MUST NOT be served (404, as for other explorer read paths).
 ## 6. Read-only endpoint surface (gateway)
 ### 6.1 Common gateway endpoint contract

@@ -32,10 +32,12 @@ import (
 //     the moment, so a charge's window ends at the next charge's start.
 //   - Starter/Builder/Pro/Max: each subscribe, upgrade or renew row in
 //     plan_events. plan_subscriptions keeps only the latest state per
-//     account, so each purchase's period is replayed with SubscribePlan's
+//     account, so earlier purchases' periods are replayed with SubscribePlan's
 //     rules (30 days; a same-tier renew extends a live expiry by 30 days,
-//     capped at 60 days from the renewal). A cancel event only turns off
-//     auto-renew and the plan runs to its expiry, so it does not end a window.
+//     capped at 60 days from the renewal; a test checks the replay against
+//     SubscribePlan), and the latest takes plan_subscriptions.expires_at_utc.
+//     A cancel event only turns off auto-renew and the plan runs to its
+//     expiry, so it does not end a window.
 //
 // Usage is routed_billing_charges within each purchase's [start_utc, end_utc),
 // grouped by UTC day of charged_at, normalized model and unlimited_applied:
@@ -106,7 +108,7 @@ func (Store) PlansUsage(ctx context.Context, q ReadDB, now time.Time) (map[strin
 	if err != nil {
 		return nil, err
 	}
-	credit, err := creditPlanPurchases(ctx, q, since)
+	credit, skippedEvents, err := creditPlanPurchases(ctx, q, since)
 	if err != nil {
 		return nil, err
 	}
@@ -181,11 +183,12 @@ func (Store) PlansUsage(ctx context.Context, q ReadDB, now time.Time) (map[strin
 	}
 
 	return map[string]any{
-		"generated_at":  now.Format(time.RFC3339),
-		"window_days":   plansUsageWindowDays,
-		"truncated":     truncated,
-		"subscriptions": subs,
-		"usage":         usage,
+		"generated_at":   now.Format(time.RFC3339),
+		"window_days":    plansUsageWindowDays,
+		"truncated":      truncated,
+		"skipped_events": skippedEvents,
+		"subscriptions":  subs,
+		"usage":          usage,
 	}, nil
 }
 
@@ -221,59 +224,84 @@ func unlimitedPurchases(ctx context.Context, q ReadDB, since time.Time) ([]planP
 	return cutWindows(all, since), nil
 }
 
-func creditPlanPurchases(ctx context.Context, q ReadDB, since time.Time) ([]planPurchase, error) {
-	// Any purchase's expiry is at most planMaxExpiryHorizon after it, so an
-	// event older than since - 2*horizon neither reaches the window nor can be
-	// extended by a renew that does: the replay from this bound is exact.
-	// created_at_utc is RFC3339Nano UTC; the bound is far from any boundary.
+func creditPlanPurchases(ctx context.Context, q ReadDB, since time.Time) ([]planPurchase, int, error) {
+	// Rows stream in (account_id, id) order, the idx_plan_events_account
+	// order, which is each account's purchase order. Only one account's events
+	// are held at a time, so memory follows one account's history and the
+	// output, not the table. The whole table is read so that every renew
+	// chain is replayed from its start; plan_events has one row per purchase.
 	rows, err := q.QueryContext(ctx, `
-		SELECT account_id, event_type, tier, price_credits, created_at_utc
-		FROM plan_events
-		WHERE event_type IN ('subscribe', 'upgrade', 'renew') AND created_at_utc >= ?
-		ORDER BY account_id, id`, since.Add(-2*planMaxExpiryHorizon).Format(time.RFC3339))
+		SELECT e.account_id, e.event_type, e.tier, e.price_credits, e.created_at_utc,
+		       COALESCE((SELECT s.expires_at_utc FROM plan_subscriptions s WHERE s.account_id = e.account_id), '')
+		FROM plan_events e
+		WHERE e.event_type IN ('subscribe', 'upgrade', 'renew')
+		ORDER BY e.account_id, e.id`)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer rows.Close()
-	var all []planPurchase
+	var out, group []planPurchase
 	var kinds []string
+	var current string
+	skipped := 0
+	flush := func() {
+		if len(group) > 0 {
+			out = append(out, cutWindows(replayCreditExpiry(group, kinds, current), since)...)
+		}
+		group, kinds, current = group[:0], kinds[:0], ""
+	}
 	for rows.Next() {
 		var p planPurchase
-		var kind, at string
-		if err := rows.Scan(&p.account, &kind, &p.plan, &p.price, &at); err != nil {
-			return nil, err
+		var kind, at, expires string
+		if err := rows.Scan(&p.account, &kind, &p.plan, &p.price, &at, &expires); err != nil {
+			return nil, 0, err
+		}
+		if len(group) > 0 && group[0].account != p.account {
+			flush()
 		}
 		t, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(at))
 		if err != nil {
+			// Billing writes RFC3339Nano UTC; a row that does not parse is
+			// reported in skipped_events rather than guessed at.
+			skipped++
 			continue
 		}
 		p.start = t.UTC()
-		all = append(all, p)
+		group = append(group, p)
 		kinds = append(kinds, kind)
+		current = expires
 	}
 	if err := rows.Err(); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	// Replay SubscribePlan's expiry per account (rows are grouped by account
-	// in purchase order): a renew of a live plan extends its expiry, capped at
-	// planMaxExpiryHorizon from the renewal; anything else runs planPeriod.
+	flush()
+	return out, skipped, nil
+}
+
+// replayCreditExpiry sets each purchase's paid period end with SubscribePlan's
+// rules: a renew of a live plan extends its expiry, capped at
+// planMaxExpiryHorizon from the renewal; anything else runs planPeriod. The
+// account's latest purchase takes plan_subscriptions.expires_at_utc, billing's
+// own record of the current period, when it parses.
+func replayCreditExpiry(group []planPurchase, kinds []string, current string) []planPurchase {
 	var expiry time.Time
-	for i := range all {
-		if i == 0 || all[i].account != all[i-1].account {
-			expiry = time.Time{}
-		}
-		next := all[i].start.Add(planPeriod)
-		if kinds[i] == "renew" && expiry.After(all[i].start) {
+	for i := range group {
+		next := group[i].start.Add(planPeriod)
+		if kinds[i] == "renew" && expiry.After(group[i].start) {
 			next = expiry.Add(planPeriod)
-			if limit := all[i].start.Add(planMaxExpiryHorizon); next.After(limit) {
+			if limit := group[i].start.Add(planMaxExpiryHorizon); next.After(limit) {
 				next = limit
 			}
 		}
 		expiry = next
-		all[i].periodEnd = expiry
-		all[i].end = expiry
+		group[i].periodEnd = expiry
+		group[i].end = expiry
 	}
-	return cutWindows(all, since), nil
+	if t, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(current)); err == nil && t.After(group[len(group)-1].start) {
+		last := &group[len(group)-1]
+		last.periodEnd, last.end = t.UTC(), t.UTC()
+	}
+	return group
 }
 
 // cutWindows ends each purchase's window at the next purchase of the same

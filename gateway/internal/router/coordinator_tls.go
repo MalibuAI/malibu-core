@@ -29,8 +29,9 @@ func WithCoordinatorBillingTransportWrapper(wrap func(http.RoundTripper) http.Ro
 }
 
 // wrapCoordinatorBillingTransport applies the billing transport wrapper, if
-// any, to the billing transport (the client-certificate transport, else the
-// default transport) and hands the result to the routed-billing client.
+// any, to the pooled billing transport applyCoordinatorClientCert installed
+// (the default transport only for a Server built without New) and hands the
+// result to the routed-billing client.
 func (s *Server) wrapCoordinatorBillingTransport() {
 	if s.coordinatorBillingWrap == nil {
 		return
@@ -55,7 +56,8 @@ func (s *Server) wrapCoordinatorBillingTransport() {
 // the FLOP proof worker, both on the coordinator buyer URL) a transport that
 // presents the configured coordinator client certificate. The main
 // coordinator client gets the same TLS configuration in cmd/gateway
-// (newCoordinatorClient). Nothing changes when no certificate is configured.
+// (newCoordinatorClient). With no certificate configured the billing
+// transport is the same pooled transport without a client certificate.
 // Timeouts and redirect policy of the billing client are kept.
 //
 // It fails closed: a configured but unusable certificate panics, so the
@@ -71,14 +73,16 @@ func (s *Server) applyCoordinatorClientCert() {
 			panic(fmt.Sprintf("router.New: %v", err))
 		}
 	}
-	if tlsCfg == nil {
-		return
-	}
-	s.coordinatorTLS = tlsCfg
+	// The billing transport is always a pooled clone (outbound.NewTransport):
+	// admit/close calls all go to one coordinator host, and the default
+	// transport keeps only 2 idle connections per host.
 	tr := cloneTransportWithHeaderTimeout(0)
-	// A copy per transport: net/http (HTTP/2 setup) writes NextProtos into
-	// the transport's TLS config, so it must not be shared.
-	tr.TLSClientConfig = tlsCfg.Clone()
+	if tlsCfg != nil {
+		s.coordinatorTLS = tlsCfg
+		// A copy per transport: net/http (HTTP/2 setup) writes NextProtos
+		// into the transport's TLS config, so it must not be shared.
+		tr.TLSClientConfig = tlsCfg.Clone()
+	}
 	s.coordinatorBillingTransport = tr
 	if s.routerBackend != nil && s.routerBackend.billingClient != nil {
 		cloned := *s.routerBackend.billingClient

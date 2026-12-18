@@ -264,11 +264,12 @@ x-malibu-templates:
       api_key: env:MALIBU_ROUTER_API_KEY
       cache_key_secret: env:MALIBU_ROUTER_CACHE_SECRET
       timeout_s: 120
-      # Routed slots (SPEC-006-R030 item 5): 32 in flight, 16 per model.
+      # Routed slots (SPEC-006-R030 item 5): 64 in flight, 32 per model.
       # A request that finds no free slot waits up to 5 s in a FIFO queue of
-      # at most 32 before the usual 429 routed_backend_busy.
-      max_concurrency: 32
-      per_model_concurrency: 16
+      # at most 32 before the usual 429 routed_backend_busy. Not higher
+      # without re-measuring the gateway VM (SPEC-006 v0.9.149).
+      max_concurrency: 64
+      per_model_concurrency: 32
       slot_queue_max_wait_ms: 5000
       slot_queue_max_depth: 32
       # Image jobs per gateway instance (SPEC-006 section 5.13). One account

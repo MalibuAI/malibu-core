@@ -1,7 +1,9 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.148 (2026-12-18, cacheable merged rate-card view)
+**Version:** 0.9.149 (2026-12-18, gateway scale hardening: read-only capacity tier read, outbound connection pools, settlement journal retention, routed slot caps)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.54, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.149 (2026-12-18):** Operational gateway changes for a planning load of 300,000 requests/day; no buyer-visible API change. (1) The capacity tier behind the account daily token limit (§7) is read through the gateway's read-only database pool instead of the single writer connection; it reads committed rows, so a tier change applies from the next request. (2) The gateway's outbound HTTP transports (coordinator, coordinator routed/media billing, routed and media upstreams, and the TEE router's upstream) keep up to 64 idle connections per host (256 per transport, 90 s idle timeout) instead of Go's default of 2, so concurrent calls to one host reuse connections instead of opening a new TCP and TLS connection each. (3) Settlement journal (`SPEC-006-R030` item 3): `settlement.journal_retention_hours` defaults to 6 (was 168); `settlement.journal_max_total_bytes` stays 512 MiB and `journal_segment_max_bytes` 16 MiB. Only fully sealed segments with no quarantined effect, other than the active segment, are removed once last written longer ago than the retention; unsealed and quarantined effects are never pruned. New in this version: seals and quarantines usually land in a later segment than their effect, so before a segment is removed, every seal or quarantine record in it for an effect in a kept segment is written again to the active segment and fsynced (not counted against the cap, since the removed segment is larger). Pruning therefore never makes a settled effect look unsealed again or drops a quarantine marker, and a pinned segment does not pin the segments after it. Sizing counts routed records (fleet chat settle effects are smaller; media records are capped at three quarters of the journal), measured by writing records to a journal (`TestJournalDefaultsHoldPlanningLoadWithinRetention`): a routed request in the worst case journals a dispatch effect, a close effect with seller and video fields, and a seal for each, 2,007 bytes in all (the common case, dispatch plus its seal, is about 555 bytes). At 300,000 requests/day that is 574 MiB/day worst case (159 MiB/day common case). The unit is one routed attempt: a request whose earlier `models[]` fallback candidates failed before streaming adds a dispatch effect and seal (about 690 bytes) per failed candidate; even with every request walking four failed candidates (about 3.3 KB per request at the common case) the retained journal stays near 268 MiB, under the cap. Retained bytes are at most the retention window plus two segments (the one the age check has not yet passed and the active one): 574 MiB x 6/24 + 32 MiB = 176 MiB worst case, 2.9x under the cap (common case 72 MiB, 7x). If nothing could be pruned at all (for example every segment pinned by unsealed effects), the cap holds 21 hours of worst-case records (77 hours common case) before the journal refuses records and routed and TEE requests are answered `503` `routed_billing_unavailable`. The cap is deliberately not raised: every recovery pass (every 30 s, twice: recovery and prune) reads the whole journal and holds about 2.5x its size in memory (measured on a developer machine: 387 MiB live heap and about 5 s for a 158 MiB journal), so a larger cap or a long retention would not fit the gateway VM's memory and would take most of its CPU; the 6 h retention keeps the steady-state journal near 72 MiB. `/metrics` adds `gateway_settlement_journal_oldest_segment_age_seconds`: seconds since the least recently written segment other than the active one was last written, as of the last recovery pass (0 with none); well past the retention it means a segment is pinned by an unsealed or quarantined effect. (4) Production routed slots (`SPEC-006-R030` item 5): `router_backend.max_concurrency` 64 (was 32) and `per_model_concurrency` 32 (was 16); the slot queue settings are unchanged. They are not raised further without re-measuring the gateway VM.
 
 **Change log v0.9.148 (2026-12-18):** `SPEC-006-R008`: the full merged view `GET /v1/rate-card?include_routed=1`, when the coordinator marked the body routed, answers `Cache-Control: public, max-age=60` with `Vary` naming `Accept-Encoding` and `Origin` (also when the request has no `Origin`) and `X-Malibu-Rate-Card-Merged: routed`, instead of `no-store`. A signed body served under the merged URL keeps `private, max-age=60`, so shared caches never store it there. Site pages read this view to show routed prices; `no-store` sent every page view through the site's rewrite proxy to the gateway, where they all share one per-IP public-stats bucket. A routed price change now reaches readers within 120 s (60 s gateway cache plus 60 s shared cache), inside the 300 s window the merged view and the signed pair may already disagree. `?model=` and `?expand_aliases` keep their headers.
 
@@ -6622,6 +6624,17 @@ later phases.
      durable `EffectRoutedDispatch` journal record (`hold_id`, `bound_credits`,
      `model`, `funding`) before initiating the upstream HTTP request (`0` retries;
      `DisallowRedirects`; HTTPS non-loopback `base_url`).
+   - Journal size (v0.9.149): segments of at most
+     `settlement.journal_segment_max_bytes` (16 MiB); fully sealed,
+     quarantine-free segments other than the active one are pruned once last
+     written more than `settlement.journal_retention_hours` (6) ago; seal and
+     quarantine records in them for effects of kept segments are first
+     written again to the active segment. Unsealed and quarantined effects,
+     and the records that seal or quarantine a kept effect, are never lost. Past
+     `settlement.journal_max_total_bytes` (512 MiB) the journal refuses records
+     and routed requests fail closed (`503 routed_billing_unavailable`). The
+     defaults keep the retained journal at most about a third of the cap at
+     300,000 routed requests/day (arithmetic in the v0.9.149 change log).
    - Pre-response upstream transport/timeout/status errors and explicit upstream error payloads with zero relayed choice content settle at `0` credits; valid responses lacking usable `usage` or post-dispatch/mid-response client disconnects without usage settle at `bound_credits`; client disconnects do not trip the circuit breaker. Transient inline close failures retry up to 3 times before persisting a durable `EffectRoutedClose` journal record for measured recovery. Startup journal recovery bypasses grace for `EffectRoutedDispatch` before listening, while periodic recovery skips live in-flight holds and respects `max(grace, router_backend.timeout_s + 30s)`.
 4. **Strict request/response allowlists and prefix-cache isolation.**
    - `validateChatRequestFieldNames` accepts `max_completion_tokens` (clamped
@@ -6647,8 +6660,9 @@ later phases.
    and optional `router_backend.models[].api_key` `env:` override, defaulting to
    `router_backend.base_url` and `router_backend.api_key`), isolated from coordinator
    pools and from failures on unrelated upstream endpoints.
-   Global (`router_backend.max_concurrency`) and per-model
-   (`router_backend.per_model_concurrency`) slots are taken together. By
+   Global (`router_backend.max_concurrency`, 64 in production) and per-model
+   (`router_backend.per_model_concurrency`, 32 in production) slots are taken
+   together. By
    default a request without both refuses at once (`429` `routed_backend_busy`).
    With `router_backend.slot_queue_max_wait_ms` and `slot_queue_max_depth`
    above 0 it waits FIFO for up to the max wait (oldest waiter whose model has

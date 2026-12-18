@@ -422,6 +422,29 @@ func (j *Journal) WriteQuarantine(key Key, reason string, attempts int) error {
 }
 
 func (j *Journal) append(rec Record, sync bool) error {
+	return j.appendRecord(rec, sync, true)
+}
+
+// syncActive fsyncs the active segment.
+func (j *Journal) syncActive() error {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if j.closed {
+		return ErrClosed
+	}
+	if j.file == nil {
+		return nil
+	}
+	if err := j.file.Sync(); err != nil {
+		j.metrics.incWriteFailures()
+		return fmt.Errorf("settlement journal: fsync carried records: %w", err)
+	}
+	return nil
+}
+
+// appendRecord writes one record. capped=false skips the size cap; only
+// Prune uses it, for records it carries out of a segment it then unlinks.
+func (j *Journal) appendRecord(rec Record, sync, capped bool) error {
 	rec.Version = RecordVersion
 	if rec.WrittenAtUnixMS == 0 {
 		rec.WrittenAtUnixMS = j.now().UTC().UnixMilli()
@@ -439,7 +462,7 @@ func (j *Journal) append(rec Record, sync bool) error {
 		j.metrics.incWriteFailures()
 		return ErrClosed
 	}
-	if j.totalBytes+int64(len(line)) > j.maxTotalBytes {
+	if capped && j.totalBytes+int64(len(line)) > j.maxTotalBytes {
 		j.metrics.incWriteFailures()
 		// CRITICAL, not Warn: durability is off until an operator drains the
 		// directory. Refusing the write is the lesser harm — see
@@ -480,6 +503,11 @@ func (j *Journal) ensureSegmentLocked(need int64) error {
 		return nil
 	}
 	if j.file != nil {
+		// Records written without fsync (seals, records Prune carried
+		// forward) must be durable before Prune can unlink their source.
+		if err := j.file.Sync(); err != nil {
+			return fmt.Errorf("settlement journal: fsync segment %s: %w", j.segmentName, err)
+		}
 		if err := j.file.Close(); err != nil {
 			return fmt.Errorf("settlement journal: close segment %s: %w", j.segmentName, err)
 		}
@@ -546,6 +574,37 @@ type SegmentState struct {
 	// Quarantined counts this segment's effects that carry a quarantine.
 	Quarantined int
 	ModTime     time.Time
+
+	// effectKeys are the keys of this segment's effect records; resolves are
+	// its seal and quarantine records (often for effects in an earlier
+	// segment). Prune uses both to carry forward the seal or quarantine of
+	// an effect whose own segment it keeps before it drops this segment.
+	effectKeys []Key
+	resolves   []resolveRecord
+}
+
+// resolveRecord is the part of a seal or quarantine record Prune needs to
+// write it again.
+type resolveRecord struct {
+	key       Key
+	kind      string
+	result    string
+	reason    string
+	attempts  int
+	writtenAt int64
+}
+
+func (r resolveRecord) record() Record {
+	return Record{
+		Kind:            r.kind,
+		AccountID:       r.key.AccountID,
+		RequestID:       r.key.RequestID,
+		Effect:          r.key.Effect,
+		WrittenAtUnixMS: r.writtenAt,
+		Result:          r.result,
+		Reason:          r.reason,
+		Attempts:        r.attempts,
+	}
 }
 
 // ScanResult is the whole-journal view the recovery pass works from.
@@ -631,8 +690,10 @@ func (j *Journal) Scan() (ScanResult, error) {
 			case KindSeal:
 				result.Seals++
 				sealed[key] = true
+				state.resolves = append(state.resolves, resolveRecord{key: key, kind: KindSeal, result: rec.Result, writtenAt: rec.WrittenAtUnixMS})
 			case KindQuarantine:
 				quarantined[key] = true
+				state.resolves = append(state.resolves, resolveRecord{key: key, kind: KindQuarantine, reason: rec.Reason, attempts: rec.Attempts, writtenAt: rec.WrittenAtUnixMS})
 			default:
 				result.Malformed++
 				slog.Error("gateway settlement journal record has an unknown kind; skipping it",
@@ -649,6 +710,7 @@ func (j *Journal) Scan() (ScanResult, error) {
 		result.Unsealed = append(result.Unsealed, effects[key])
 	}
 	for i := range result.Segments {
+		result.Segments[i].effectKeys = segmentKeys[result.Segments[i].Name]
 		for _, key := range segmentKeys[result.Segments[i].Name] {
 			if quarantined[key] {
 				result.Segments[i].Quarantined++
@@ -660,39 +722,134 @@ func (j *Journal) Scan() (ScanResult, error) {
 		}
 	}
 	result.Quarantined = len(quarantined)
+	j.metrics.setOldestSegmentAge(oldestSegmentAgeSeconds(result.Segments, j.activeSegment(), nil, j.clock()))
 	return result, nil
+}
+
+// clock is j.now, or the wall clock for a journal ScanDir built without Open.
+func (j *Journal) clock() time.Time {
+	if j.now != nil {
+		return j.now()
+	}
+	return time.Now().UTC()
+}
+
+func (j *Journal) activeSegment() string {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.segmentName
+}
+
+// oldestSegmentAgeSeconds is the age of the least recently written segment
+// other than the active one and those in skip (by modification time, the
+// clock Prune uses), 0 with none. The active segment is excluded because it
+// is never pruned: an idle journal must not look pinned.
+func oldestSegmentAgeSeconds(segments []SegmentState, active string, skip map[string]bool, now time.Time) int64 {
+	var oldest time.Time
+	for _, seg := range segments {
+		if seg.ModTime.IsZero() || seg.Name == active || skip[seg.Name] {
+			continue
+		}
+		if oldest.IsZero() || seg.ModTime.Before(oldest) {
+			oldest = seg.ModTime
+		}
+	}
+	if oldest.IsZero() || !now.After(oldest) {
+		return 0
+	}
+	return int64(now.Sub(oldest) / time.Second)
 }
 
 // Prune unlinks segments that are fully sealed, hold no quarantined effect,
 // and were last written before `before`. The ACTIVE segment is never pruned.
+// Seal and quarantine records usually land in a later segment than their
+// effect. Before a segment is unlinked, every seal or quarantine record in it
+// for an effect in a kept segment (one no other kept segment already
+// resolves) is written again to the active segment and fsynced, so pruning
+// never makes a settled effect look unsealed or drops a quarantine marker,
+// and a pinned segment never pins the segments after it.
 func (j *Journal) Prune(before time.Time) (int, error) {
 	scan, err := j.Scan()
 	if err != nil {
 		return 0, err
 	}
-	j.mu.Lock()
-	active := j.segmentName
-	j.mu.Unlock()
+	active := j.activeSegment()
 
-	pruned := 0
+	keep := make(map[string]bool, len(scan.Segments))
 	for _, seg := range scan.Segments {
-		if seg.Name == active || seg.Unsealed > 0 || seg.Quarantined > 0 {
+		if seg.Name == active || seg.Unsealed > 0 || seg.Quarantined > 0 ||
+			seg.ModTime.IsZero() || !seg.ModTime.Before(before) {
+			keep[seg.Name] = true
+		}
+	}
+	// needed: effects in kept segments. held: (kind, key) resolutions a kept
+	// segment already holds, or that were carried forward below.
+	type held struct {
+		kind string
+		key  Key
+	}
+	needed := map[Key]bool{}
+	have := map[held]bool{}
+	for _, seg := range scan.Segments {
+		if !keep[seg.Name] {
 			continue
 		}
-		if seg.ModTime.IsZero() || !seg.ModTime.Before(before) {
+		for _, k := range seg.effectKeys {
+			needed[k] = true
+		}
+		for _, r := range seg.resolves {
+			have[held{r.kind, r.key}] = true
+		}
+	}
+
+	pruned := 0
+	removed := map[string]bool{}
+	defer func() {
+		j.metrics.setOldestSegmentAge(oldestSegmentAgeSeconds(scan.Segments, active, removed, j.clock()))
+	}()
+	for _, seg := range scan.Segments {
+		if keep[seg.Name] {
 			continue
+		}
+		carried := false
+		for _, r := range seg.resolves {
+			h := held{r.kind, r.key}
+			if !needed[r.key] || have[h] {
+				continue
+			}
+			// Not capped: the segment about to be unlinked is larger than
+			// what is carried out of it, so a full journal can still prune.
+			if err := j.appendRecord(r.record(), false, false); err != nil {
+				return pruned, fmt.Errorf("settlement journal: carry %s forward from %s: %w", r.kind, seg.Name, err)
+			}
+			have[h] = true
+			carried = true
+		}
+		if carried {
+			if err := j.syncActive(); err != nil {
+				return pruned, err
+			}
 		}
 		path := filepath.Join(j.dir, seg.Name)
 		info, err := os.Stat(path)
 		if err != nil {
 			continue
 		}
+		// Written since the scan (it became the active segment for a
+		// moment): it may hold an effect the scan did not see.
+		if !info.ModTime().Before(before) || seg.Name == j.activeSegment() {
+			continue
+		}
 		if err := os.Remove(path); err != nil {
 			if os.IsNotExist(err) {
 				continue
 			}
-			return pruned, fmt.Errorf("settlement journal: prune segment %s: %w", path, err)
+			// Keep going: a segment that cannot be unlinked must not stop
+			// every later one from being pruned.
+			slog.Warn("gateway settlement journal prune could not remove a segment", "segment", path, "error", err)
+			continue
 		}
+		removed[seg.Name] = true
 		if err := fsyncDir(j.dir); err != nil {
 			return pruned, err
 		}

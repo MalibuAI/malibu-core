@@ -211,7 +211,9 @@ func (s *Server) effectiveAccountDailyQuotaWithPolicy(ctx context.Context, p *Ru
 		p = s.policy()
 	}
 	limit := p.Quotas.AccountDailyTokens
-	tier, err := s.store.GetCapacityTier(ctx)
+	// Read through the read-only pool: this runs on every quota check and
+	// must not queue behind the single writer connection.
+	tier, err := s.readStore().GetCapacityTier(ctx)
 	if err == nil && tier.Tier >= 2 {
 		limit = limit / 2
 		if limit < 1 {

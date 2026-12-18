@@ -30,6 +30,7 @@ import (
 	"unicode"
 
 	"github.com/augstar/macprovider-gateway/internal/config"
+	"github.com/augstar/macprovider-gateway/internal/outbound"
 	"github.com/augstar/macprovider-gateway/internal/settlement/journal"
 	"github.com/augstar/macprovider-gateway/internal/storage"
 )
@@ -198,12 +199,7 @@ type routerBreakerState struct {
 }
 
 func cloneTransportWithHeaderTimeout(d time.Duration) *http.Transport {
-	var tr *http.Transport
-	if baseTr, ok := http.DefaultTransport.(*http.Transport); ok && baseTr != nil {
-		tr = baseTr.Clone()
-	} else {
-		tr = &http.Transport{}
-	}
+	tr := outbound.NewTransport()
 	tr.ResponseHeaderTimeout = d
 	return tr
 }

@@ -678,7 +678,12 @@ type SettlementConfig struct {
 	// fail-open).
 	JournalMaxTotalBytes int64 `yaml:"journal_max_total_bytes"`
 	// JournalRetentionHours bounds how long a fully-sealed, quarantine-free
-	// segment is kept before pruning.
+	// segment is kept before pruning. Segments holding an unsealed or
+	// quarantined effect are never pruned, whatever their age. The default
+	// (6 h) keeps the retained journal far under JournalMaxTotalBytes at
+	// 300k routed requests/day and keeps each recovery scan (which reads the
+	// whole journal, holding roughly 2.5x its size in memory) small; see
+	// SPEC-006 v0.9.149 and TestJournalDefaultsHoldPlanningLoadWithinRetention.
 	JournalRetentionHours int `yaml:"journal_retention_hours"`
 	// JournalRecoveryIntervalSeconds paces the recovery loop. It is
 	// deliberately its OWN knob rather than a reuse of
@@ -1008,7 +1013,7 @@ func Default() Config {
 			JournalFsync:                   true,
 			JournalSegmentMaxBytes:         16 << 20,
 			JournalMaxTotalBytes:           512 << 20,
-			JournalRetentionHours:          168,
+			JournalRetentionHours:          6,
 			JournalRecoveryIntervalSeconds: 30,
 			JournalRecoveryBatchLimit:      100,
 			JournalRecoveryGraceSeconds:    60,

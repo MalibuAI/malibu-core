@@ -1101,6 +1101,14 @@ func (s *Server) handleEHBPCoordinatorRequest(
 		writeQuotaExhausted(w, decision)
 		return
 	}
+	if errors.Is(err, storage.ErrReservationExists) {
+		// The id already has a quota reservation (in flight or finished): the
+		// same 409 the plaintext chat path answers. The row is not this
+		// request's, so nothing is refunded.
+		demand.markGatewayFailure(http.StatusConflict, "duplicate_request_id")
+		writeError(w, http.StatusConflict, "invalid_request_error", "duplicate_request_id", "Request ID already has an active quota reservation")
+		return
+	}
 	if err != nil {
 		if decision.Admitted {
 			_ = s.refundWalletAwareReservation(subject, requestID(r))
@@ -1120,6 +1128,11 @@ func (s *Server) handleEHBPCoordinatorRequest(
 			demand.setFunnelFailureCode("account_concurrency_exceeded")
 			setConcurrencyRateLimitHeaders(w, concurrencyLimit, 0, concurrencyRetryAfterSeconds, s.now())
 			writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "account_concurrency_exceeded", "Account concurrency limit exceeded")
+			return
+		}
+		if errors.Is(concurrencyErr, storage.ErrRequestIDAlreadySettled) {
+			demand.markGatewayFailure(http.StatusConflict, "duplicate_request_id")
+			writeDuplicateSettledRequestID(w)
 			return
 		}
 		writeError(w, http.StatusInternalServerError, "server_error", "concurrency_reservation_failed", "Could not reserve concurrency")

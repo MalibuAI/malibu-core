@@ -518,7 +518,7 @@ func TestAcquireConcurrencyRefusesSettledRequestIDAfterPrune(t *testing.T) {
 		t.Fatalf("prune = %+v", res[0])
 	}
 	_, err := store.AcquireConcurrency(ctx, storage.ConcurrencyRequest{AccountID: "a", RequestID: "settled", Limit: 10})
-	if !errors.Is(err, ErrRequestIDAlreadySettled) {
+	if !errors.Is(err, storage.ErrRequestIDAlreadySettled) {
 		t.Fatalf("replayed settled id: err = %v, want ErrRequestIDAlreadySettled", err)
 	}
 	// Another account may use the same id, and an id that never settled

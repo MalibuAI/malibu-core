@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -186,5 +187,42 @@ func TestUnlimitedCardRoutes(t *testing.T) {
 	h2.ServeHTTP(rec, req)
 	if rec.Code != http.StatusServiceUnavailable || code(rec) != "plan_checkout_unavailable" {
 		t.Fatalf("no card %d %s", rec.Code, rec.Body)
+	}
+}
+
+func TestUnlimitedCheckoutBuyerEmailHeader(t *testing.T) {
+	store := openTestBillingStore(t)
+	cfg := config.DefaultUnlimitedPlanConfig()
+	cfg.SalesEnabled = true
+	store.SetUnlimitedPlanConfig(cfg)
+	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+	card := &fakeCard{}
+	h := NewHandler(Deps{GatewayServiceToken: "gw", Store: store, Card: card, Logger: zerolog.Nop(), Now: func() time.Time { return now }})
+	for name, tc := range map[string]struct {
+		values []string
+		want   string
+	}{
+		"none":      {nil, ""},
+		"valid":     {[]string{"buyer@example.com"}, "buyer@example.com"},
+		"two":       {[]string{"a@example.com", "b@example.com"}, ""},
+		"display":   {[]string{"Bob <bob@example.com>"}, ""},
+		"no at":     {[]string{"bob.example.com"}, ""},
+		"spaces":    {[]string{" bob@example.com"}, ""},
+		"two at":    {[]string{"a@b@example.com"}, ""},
+		"too long":  {[]string{strings.Repeat("a", 250) + "@example.com"}, ""},
+		"comma":     {[]string{"a@example.com,b@example.com"}, ""},
+		"empty val": {[]string{""}, ""},
+	} {
+		req := httptest.NewRequest(http.MethodPost, PlansPrefix+"unlimited/checkout", bytes.NewReader([]byte(`{"mode":"monthly"}`)))
+		req.Header.Set("Authorization", "Bearer gw")
+		req.Header.Set(AccountIDHeader, "acct_c")
+		for _, v := range tc.values {
+			req.Header.Add(BuyerEmailHeader, v)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK || card.checkout.BuyerEmail != tc.want {
+			t.Errorf("%s: %d %s email=%q want %q", name, rec.Code, rec.Body, card.checkout.BuyerEmail, tc.want)
+		}
 	}
 }

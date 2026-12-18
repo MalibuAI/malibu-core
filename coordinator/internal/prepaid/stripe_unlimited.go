@@ -62,6 +62,10 @@ type UnlimitedCheckoutRequest struct {
 	AccountID, Mode, Src, ReferralCode string
 	Seats                              int
 	SuccessURL, CancelURL              string
+	// BuyerEmail is the buyer's sign-in email from the gateway, or "". It is
+	// set on the Stripe Customer (Checkout gets a pre-created customer, so
+	// customer_email cannot be passed) so Stripe can email receipts.
+	BuyerEmail string
 }
 
 // UnlimitedCheckoutResult is the Stripe Checkout session to redirect to.
@@ -174,6 +178,25 @@ func unlimitedRenewalText(mode string, seats int) string {
 	return fmt.Sprintf("Your card is charged %s now and every month until you cancel. Cancel any time in Malibu Console.", formatCentsUSD(billing.UnlimitedCardPriceCents(mode, seats)))
 }
 
+// unlimitedCustomerEmailTimeout bounds the best-effort email fill so a slow
+// Stripe cannot use up the gateway's timeout before the session exists.
+const unlimitedCustomerEmailTimeout = 3 * time.Second
+
+// fillUnlimitedCustomerEmail puts the buyer's email on the bound Stripe
+// Customer when it has none, so Stripe can send receipts. It runs after the
+// bind (whichever customer won a race gets it), never overwrites an email,
+// and never blocks checkout: a failure is only logged.
+func (s *Service) fillUnlimitedCustomerEmail(ctx context.Context, accountID, customerID, email string) {
+	if customerID == "" || email == "" {
+		return
+	}
+	fillCtx, cancel := context.WithTimeout(ctx, unlimitedCustomerEmailTimeout)
+	defer cancel()
+	if err := s.stripeClient.SetCustomerEmailIfEmpty(fillCtx, customerID, email); err != nil {
+		s.cfg.Logger.Warn().Err(err).Str("account_id", accountID).Msg("unlimited checkout: could not set the stripe customer email")
+	}
+}
+
 // CreateUnlimitedCheckout opens a Stripe Checkout session for an Unlimited
 // card subscription. Ledger refusals come back as billing errors.
 func (s *Service) CreateUnlimitedCheckout(ctx context.Context, req UnlimitedCheckoutRequest) (UnlimitedCheckoutResult, error) {
@@ -211,6 +234,7 @@ func (s *Service) CreateUnlimitedCheckout(ctx context.Context, req UnlimitedChec
 		}
 		customerID = bound.StripeCustomerID
 	}
+	s.fillUnlimitedCustomerEmail(ctx, req.AccountID, customerID, req.BuyerEmail)
 	sess, err := s.stripeClient.CreateUnlimitedCheckoutSession(ctx, stripeUnlimitedCheckoutReq{
 		AccountID: req.AccountID, CustomerID: customerID, Mode: req.Mode, Src: req.Src, ReferralCode: req.ReferralCode,
 		RecurringPriceID: recurring, TrialFeePriceID: trialFee, Seats: req.Seats,

@@ -2,11 +2,17 @@ package router
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/augstar/macprovider-gateway/internal/auth"
+	"github.com/augstar/macprovider-gateway/internal/storage"
 )
 
 const (
@@ -18,7 +24,20 @@ const (
 	plansCatalogCacheTTL = 5 * time.Minute
 	plansMeRateLimitRPM  = 30
 	plansMutateLimitRPM  = 10
+
+	// plansBuyerEmailHeader carries the buyer's sign-in email to the
+	// coordinator on unlimited/checkout, for the Stripe Customer.
+	plansBuyerEmailHeader = "X-MacProvider-Buyer-Email"
 )
+
+// recoverableLoginProviders are the sign-in methods that can get a key back
+// for an account in a new browser: OAuth (GitHub, Google) and wallet login.
+// An instant-signup email identity is not one: no sign-in reuses it.
+var recoverableLoginProviders = []string{"github", "google", "evm", "solana"}
+
+// buyerEmailProviders are the identities whose email is verified by the
+// provider, in the order they are preferred for the Stripe Customer.
+var buyerEmailProviders = []string{"github", "google"}
 
 func (s *Server) handlePlansProxy(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path == plansProxyPath || r.URL.Path == plansProxyPrefix || r.URL.Path == plansProxyPrefix+"catalog" {
@@ -58,24 +77,118 @@ func (s *Server) handlePlansProxy(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	s.proxyInternalPlansRoute(w, r, validation.AccountID, method, route, func(_ []byte) {
+	var body []byte
+	if method == http.MethodPost {
+		raw, ok := readPlansBody(w, r)
+		if !ok {
+			return
+		}
+		body = raw
+	}
+	// Every way to buy the Unlimited Plan (card checkout, balance activation,
+	// balance subscribe) needs a recoverable sign-in.
+	if route == "unlimited/checkout" || route == "unlimited/activate" || (route == "subscribe" && subscribesUnlimited(body)) {
+		if !s.unlimitedSignInGate(r.Context(), w, validation.AccountID) {
+			return
+		}
+	}
+	var extraHeaders map[string]string
+	if route == "unlimited/checkout" {
+		if email := s.unlimitedBuyerEmail(r.Context(), validation.AccountID); email != "" {
+			extraHeaders = map[string]string{plansBuyerEmailHeader: email}
+		}
+	}
+	s.proxyInternalPlansRoute(w, r, validation.AccountID, method, route, body, extraHeaders, func(_ []byte) {
 		if route == "subscribe" || route == "unlimited/activate" {
 			s.notePrepaid(r.Context(), validation.AccountID)
 		}
 	})
 }
 
-func (s *Server) proxyInternalPlansRoute(w http.ResponseWriter, r *http.Request, accountID, method, route string, onSuccess func([]byte)) {
-	var body []byte
-	if method == http.MethodPost {
-		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, plansProxyMaxBody))
-		if err != nil {
-			drainIfMaxBytesExceeded(w, r, err, plansProxyMaxBody+1)
-			writeError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "request_too_large", "Request body too large")
-			return
-		}
-		body = raw
+// subscribesUnlimited reports a subscribe body for the Unlimited tier,
+// matched the way the coordinator matches it (trimmed, case-insensitive).
+// A body that does not parse is left for the coordinator to refuse.
+func subscribesUnlimited(body []byte) bool {
+	var req struct {
+		Tier string `json:"tier"`
 	}
+	if err := json.Unmarshal(body, &req); err != nil {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(req.Tier), "unlimited")
+}
+
+// unlimitedSignInGate refuses keyless prepaid_ and instant-signup acct_inst_
+// accounts with no GitHub, Google or wallet identity: their only key lives in
+// one browser, so a lost key would strand a paid plan. Accounts made by OAuth
+// or wallet login pass without a lookup. It fails closed and writes the error
+// response itself when it returns false.
+func (s *Server) unlimitedSignInGate(ctx context.Context, w http.ResponseWriter, accountID string) bool {
+	if !isPrepaidAccount(accountID) && !isInstantSignupAccount(accountID) {
+		return true
+	}
+	lookup, ok := s.store.(accountIdentityLookup)
+	if !ok {
+		// A store that cannot read identities is a server fault, not the
+		// buyer's: refuse (fail closed) with a retryable 503, not a 403.
+		slog.Error("unlimited plan: store has no identity lookup; refusing keyless purchase")
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "plans_unavailable", "Could not check the account's sign-in; try again shortly")
+		return false
+	}
+	for _, provider := range recoverableLoginProviders {
+		identity, err := lookup.LookupAccountIdentityByProvider(ctx, accountID, provider)
+		if err == nil {
+			if strings.TrimSpace(identity.ProviderUserID) != "" {
+				return true
+			}
+			continue
+		}
+		if !errors.Is(err, storage.ErrNotFound) {
+			slog.Warn("unlimited plan: identity lookup failed", "error", err)
+			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "plans_unavailable", "Could not check the account's sign-in; try again shortly")
+			return false
+		}
+	}
+	writeUnlimitedSignInRequired(w)
+	return false
+}
+
+// unlimitedBuyerEmail returns the account's verified GitHub (else Google)
+// email for the Stripe Customer, or "". Best effort: a read error only means
+// no email.
+func (s *Server) unlimitedBuyerEmail(ctx context.Context, accountID string) string {
+	lookup, ok := s.store.(accountIdentityLookup)
+	if !ok {
+		return ""
+	}
+	for _, provider := range buyerEmailProviders {
+		identity, err := lookup.LookupAccountIdentityByProvider(ctx, accountID, provider)
+		if err == nil && auth.DeliverableEmail(identity.Email) {
+			return identity.Email
+		}
+	}
+	return ""
+}
+
+func writeUnlimitedSignInRequired(w http.ResponseWriter) {
+	setNoStoreHeaders(w.Header())
+	writeError(w, http.StatusForbidden, "permission_error", "unlimited_sign_in_required",
+		"Sign in to Malibu Console with GitHub, Google, or a crypto wallet to buy the Unlimited Plan. Keyless and instant-signup keys cannot buy it because a lost key cannot be recovered.")
+}
+
+// readPlansBody reads a plans POST body (at most plansProxyMaxBody) and
+// writes the 413 itself when it returns false.
+func readPlansBody(w http.ResponseWriter, r *http.Request) ([]byte, bool) {
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, plansProxyMaxBody))
+	if err != nil {
+		drainIfMaxBytesExceeded(w, r, err, plansProxyMaxBody+1)
+		writeError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "request_too_large", "Request body too large")
+		return nil, false
+	}
+	return raw, true
+}
+
+func (s *Server) proxyInternalPlansRoute(w http.ResponseWriter, r *http.Request, accountID, method, route string, body []byte, extraHeaders map[string]string, onSuccess func([]byte)) {
 	ctx, cancel := context.WithTimeout(r.Context(), s.policy().CoordinatorTimeout())
 	defer cancel()
 	target := strings.TrimRight(s.coordinatorBuyerURL(), "/") + plansUpstreamPrefix + route
@@ -87,6 +200,9 @@ func (s *Server) proxyInternalPlansRoute(w http.ResponseWriter, r *http.Request,
 	upReq.Header.Set("Authorization", "Bearer "+s.cfg.Coordinator.UpstreamCoordinatorBearer())
 	upReq.Header.Set(affiliateAccountHeader, accountID)
 	upReq.Header.Set("X-Request-ID", requestID(r))
+	for k, v := range extraHeaders {
+		upReq.Header.Set(k, v)
+	}
 	if method == http.MethodPost {
 		upReq.Header.Set("Content-Type", "application/json")
 	}

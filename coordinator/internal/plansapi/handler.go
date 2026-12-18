@@ -23,6 +23,12 @@ const (
 	// AccountIDHeader matches the internal account identity header used by affiliateapi.
 	AccountIDHeader = "X-MacProvider-Affiliate-Account-ID"
 
+	// BuyerEmailHeader carries the buyer's verified sign-in email from the
+	// gateway's identity record on unlimited/checkout only. The gateway sets it
+	// on a fresh upstream request, so a client cannot supply it. It is put on
+	// the Stripe Customer so Stripe can send receipts.
+	BuyerEmailHeader = "X-MacProvider-Buyer-Email"
+
 	maxRequestBodyBytes = 16 << 10
 )
 

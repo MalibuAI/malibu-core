@@ -648,6 +648,13 @@ func TestLoadAutotuneFeedsEnforcesUncensoredWeightSeparation(t *testing.T) {
 			loadErr: "(primary artifact)",
 		},
 		{
+			name:     "heretic non-primary sharing the primary's hash value stays fatal",
+			modelKey: "test-model",
+			model:    artifactModelJSON(strings.ReplaceAll(baseGGUF("gguf-q4", "llmfan46/Test-Model-uncensored-heretic-GGUF", "Test-Model-Q4_K_M.gguf", ""), hash, strings.Repeat("2", 64))),
+			want:     "uncensored/abliterated/heretic artifact may not be attached to a non-uncensored base model_id",
+			loadErr:  "(shares the primary artifact's hash)",
+		},
+		{
 			name:     "censored artifact with negated uncensored notes accepted",
 			modelKey: "test-model",
 			model:    artifactModelJSON(baseGGUF("gguf-q4", "bartowski/Test-Model-GGUF", "Test-Model-Q4_K_M.gguf", "Standard base weights (not uncensored, uncensored-free, not heretic)")),
@@ -704,6 +711,10 @@ func TestLoadAutotuneFeedsEnforcesUncensoredWeightSeparation(t *testing.T) {
 			}
 			if !idx.Blocked(tc.deniedAlgo, tc.deniedHash) {
 				t.Fatalf("content-rejected artifact is not on the blocked list")
+			}
+			// The model's base primary artifact stays an expected identity.
+			if _, ok := idx.Resolve("macprovider.snapshot-manifest.v1", strings.Repeat("2", 64)); !ok {
+				t.Fatalf("base primary artifact no longer resolves")
 			}
 		})
 	}

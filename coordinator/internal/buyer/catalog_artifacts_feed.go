@@ -384,6 +384,13 @@ func validateCatalogArtifactModels(models map[string]catalogArtifactModel) error
 				if err := validateUncensoredWeightSeparation(key, artifactID, entry); err != nil {
 					return fmt.Errorf("%w (primary artifact)", err)
 				}
+			} else if primary, ok := model.Artifacts[model.PrimaryArtifactID]; ok && entry.Hash == primary.Hash {
+				// The primary-row path matches an offer on the primary's hash
+				// value under any snapshot algorithm, without the deny list; a
+				// breaching non-primary sharing that value must not load.
+				if err := validateUncensoredWeightSeparation(key, artifactID, entry); err != nil {
+					return fmt.Errorf("%w (shares the primary artifact's hash)", err)
+				}
 			}
 			id := identity{entry.HashAlgorithm, entry.Hash}
 			if prior, dup := seen[id]; dup {

@@ -39,6 +39,19 @@ set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 DIST_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
+# Static guard (runs without docker): the stats_keyed trusted-client map
+# matches $remote_addr and the partner limit is inherited by every vhost on
+# the host, so no shipped nginx config may derive $remote_addr from a
+# forwarded header (SPEC-017 §5.6 v0.2.9).
+realip_hits=$(grep -rnE '^[[:space:]]*(real_ip_header|set_real_ip_from|real_ip_recursive)[[:space:]]' \
+  "$DIST_DIR" --include='*.conf' 2>/dev/null || true)
+if [ -n "$realip_hits" ]; then
+  echo "FAIL: real_ip directives would make the stats_keyed trusted-client map spoofable:" >&2
+  echo "$realip_hits" >&2
+  exit 1
+fi
+echo "ok: no shipped nginx config uses real_ip (stats_keyed trusted-client match is the socket peer)"
+
 if ! command -v docker >/dev/null 2>&1; then
   echo "SKIP: docker not available locally; CI runs this test"
   exit 0
@@ -134,6 +147,25 @@ if ! grep -q "syntax is ok"     "$TMP/nginx-t.out"; then fail "nginx -t syntax n
 if ! grep -q "test is successful" "$TMP/nginx-t.out"; then fail "nginx -t not successful: $(cat "$TMP/nginx-t.out")"; fi
 [ "$FAIL" -ne 0 ] && exit "$FAIL"
 ok "nginx -t passes against composed config"
+
+# Step 1b — the stats_keyed trusted-client list is host-local. Step 1 ran
+# with no /etc/nginx/private (no trusted clients: the glob include must
+# match nothing and still pass). Here a host-local list is present: the
+# config must still pass and the entry must be loaded into the map.
+mkdir -p "$TMP/private"
+printf '192.0.2.10 1;\n' > "$TMP/private/stats-keyed-trusted-test.map"
+docker run --rm \
+  --add-host=host.docker.internal:host-gateway \
+  -v "$TMP/nginx.conf:/etc/nginx/nginx.conf:ro" \
+  -v "$TMP/conf.d:/etc/nginx/conf.d:ro" \
+  -v "$TMP/sites-enabled:/etc/nginx/sites-enabled:ro" \
+  -v "$TMP/private:/etc/nginx/private:ro" \
+  "$NGINX_IMAGE" nginx -T > "$TMP/nginx-T-trusted.out" 2>&1
+if ! grep -q "test is successful" "$TMP/nginx-T-trusted.out"; then fail "nginx -t with trusted-client list not successful: $(cat "$TMP/nginx-T-trusted.out")"; fi
+if ! grep -q "^192.0.2.10 1;" "$TMP/nginx-T-trusted.out"; then fail "trusted-client list was not loaded into the stats_keyed map"; fi
+if ! grep -q 'map $stats_keyed_trusted_client $stats_keyed_rl_key' "$TMP/nginx-T-trusted.out"; then fail "stats_keyed key does not honor the trusted-client map"; fi
+[ "$FAIL" -ne 0 ] && exit "$FAIL"
+ok "stats_keyed trusted-client list is optional and host-local"
 
 # Step 2 — start upstream mock (Python http.server with custom
 # handler) that returns 200 for `Bearer mpk_*` and 401 for any

@@ -172,3 +172,99 @@ func TestPlansUsageRequiresOperatorBearer(t *testing.T) {
 		t.Fatalf("wrong bearer status=%d", resp.Code)
 	}
 }
+
+func TestPlansUsageOverlappingUnlimitedCountsUsageOnce(t *testing.T) {
+	h, db := newTestExplorer(t, nil)
+	now := time.Now().UTC()
+	day := 24 * time.Hour
+	// Charge A runs 10 days ago + 30d; charge B starts 4 days ago, overlapping A.
+	aStart, bStart := now.Add(-10*day), now.Add(-4*day)
+	fee := `INSERT INTO plan_fee_charges (id, account_id, tier, event_type, model, price_credits, period_start_ms, period_end_ms, created_at_utc)
+		VALUES (?, 'acct_o', 'unlimited', ?, 'm', ?, ?, ?, ?)`
+	for _, c := range []struct {
+		id    int
+		kind  string
+		start time.Time
+	}{{1, "subscribe", aStart}, {2, "renew", bStart}} {
+		if _, err := db.Exec(fee, c.id, c.kind, 25*usd, c.start.UnixMilli(), c.start.Add(planPeriod).UnixMilli(), c.start.Format(time.RFC3339Nano)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ch := `INSERT INTO routed_billing_charges (hold_id, request_id, account_id, model, normalized_model, funding, day,
+		prompt_tokens, completion_tokens, cached_prompt_tokens, prompt_rate_per_mtok, prompt_cache_hit_rate_per_mtok,
+		completion_rate_per_mtok, global_multiplier_ppm, gross_credits, operator_credits, settle_reason, charged_at, unlimited_applied)
+		VALUES (?, ?, 'acct_o', 'm', 'm', 'prepaid', ?, 100, 10, 0, 1000000, 0, 2000000, 1000000, 0, 0, 'ok', ?, 1)`
+	for i, ago := range []time.Duration{6 * day, 2 * day} {
+		at := now.Add(-ago)
+		if _, err := db.Exec(ch, "h"+strings.Repeat("o", i+1), "r"+strings.Repeat("o", i+1), at.Format("2006-01-02"), at.Format(time.RFC3339Nano)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	body := decodeObject(t, requestExplorer(t, h, http.MethodGet, "/admin/explorer/plans-usage", "operator-key"))
+	subs := body["subscriptions"].([]any)
+	if len(subs) != 2 {
+		t.Fatalf("subs=%v", subs)
+	}
+	a, b := subs[0].(map[string]any), subs[1].(map[string]any)
+	if a["end_utc"] != b["start_utc"] {
+		t.Fatalf("A's window must end at B's start: A=%v B=%v", a, b)
+	}
+	if a["period_end_utc"] != aStart.Add(planPeriod).Format(time.RFC3339) {
+		t.Fatalf("A keeps its paid period: %v", a)
+	}
+	perSub := map[float64]float64{}
+	for _, r := range body["usage"].([]any) {
+		m := r.(map[string]any)
+		perSub[m["sub"].(float64)] += m["requests"].(float64)
+	}
+	if perSub[1] != 1 || perSub[2] != 1 {
+		t.Fatalf("each request must be counted once, in the charge that covered it: %v", perSub)
+	}
+}
+
+func TestPlansUsageTruncatesToNewestPurchases(t *testing.T) {
+	h, db := newTestExplorer(t, nil)
+	old := plansUsageMaxPurchases
+	plansUsageMaxPurchases = 2
+	t.Cleanup(func() { plansUsageMaxPurchases = old })
+	now := time.Now().UTC()
+	ev := `INSERT INTO plan_events (account_id, event_type, tier, price_credits, committed_credits, created_at_utc) VALUES (?, 'subscribe', 'starter', 9000000, 9000000, ?)`
+	for i, ago := range []int{3, 2, 1} {
+		if _, err := db.Exec(ev, "acct_t"+strings.Repeat("x", i), now.Add(-time.Duration(ago)*24*time.Hour).Format(time.RFC3339Nano)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	body := decodeObject(t, requestExplorer(t, h, http.MethodGet, "/admin/explorer/plans-usage", "operator-key"))
+	subs := body["subscriptions"].([]any)
+	if body["truncated"] != true || len(subs) != 2 {
+		t.Fatalf("truncated=%v subs=%v", body["truncated"], subs)
+	}
+	if want := now.Add(-2 * 24 * time.Hour).Format(time.RFC3339); subs[0].(map[string]any)["start_utc"] != want {
+		t.Fatalf("oldest purchase must be dropped: %v", subs)
+	}
+}
+
+func TestPlansUsageQueryUsesAccountIndex(t *testing.T) {
+	_, db := newTestExplorer(t, nil)
+	rows, err := db.Query(`EXPLAIN QUERY PLAN `+plansUsageSQL, `[{"s":1,"a":"x","c":0,"ld":"2026-01-01","hd":"2026-01-02","l":"2026-01-01T00:00:00","h":"2026-01-02T00:00:00"}]`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var plan []string
+	for rows.Next() {
+		var id, parent, notused int
+		var detail string
+		if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+			t.Fatal(err)
+		}
+		plan = append(plan, detail)
+	}
+	joined := strings.Join(plan, "\n")
+	if !strings.Contains(joined, "idx_routed_charges_account ") && !strings.Contains(joined, "idx_routed_charges_account(") {
+		t.Fatalf("usage query must seek idx_routed_charges_account:\n%s", joined)
+	}
+	if strings.Contains(joined, "SCAN c") || strings.Contains(joined, "SCAN routed_billing_charges") {
+		t.Fatalf("usage query scans routed_billing_charges:\n%s", joined)
+	}
+}

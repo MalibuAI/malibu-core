@@ -156,6 +156,7 @@ func newRoutedBillingHandler(cfg *config.Config, store *billing.Store, buyerServ
 		RewardsConfig:          buyerServer.CurrentRewardsConfig,
 		SellerTransferVerifier: verifier,
 		SellerTreasuryAddress:  treasuryAddr,
+		LateAdmit:              cfg.RoutedBilling.LateAdmit,
 		Logger:                 subLogger,
 	}, sellerLedgerForRoutes(cfg, store)), cfg.Auth.OperatorKey)
 }

@@ -503,6 +503,8 @@ func runCoordinator() (exitCode int) {
 	}
 	defer closePayoutReadDB()
 	billingStore.SetSQLiteMetrics(metricsHandle)
+	billingStore.SetRoutedBillingObserver(metricsHandle)
+	billingStore.SetRoutedLateAdmitEnabled(cfg.RoutedBilling.LateAdmit.Enabled)
 	billingStore.SetPayoutsEnabled(cfg.Payout.Enabled)
 	billingStore.SetRouteSnapshotDB(routeSnapshotDB)
 	billingStore.SetRouteSnapshotJournalDB(routeSnapshotJournalDB)

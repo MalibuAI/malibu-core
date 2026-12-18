@@ -89,7 +89,15 @@ func (s *Store) ensureSettlementAttemptOutputUsageSourceVocabulary(ctx context.C
 // contract-12 binary, which would count those fees as PAYG spend. Recorded
 // lazily on the first subscription row, trial fingerprint, or stripe-funded
 // fee, not when the empty tables are created.
-const billingCompatContract = billingCompatContractUnlimitedSubscriptions
+// 14 = SPEC-005 §2.1d item 6: routed_holds.offline = 1 holds (late admit)
+// skip affiliate and seller accrual and record routed_overdrafts on close; a
+// contract-13 binary would close them as ordinary prepaid holds (accruing
+// affiliate commission and seller share on unfunded spend, recording no
+// overdraft). Recorded on the first offline hold insert.
+const billingCompatContract = billingCompatContractRoutedOffline
+
+// billingCompatContractRoutedOffline is contract 14 (SPEC-005 §2.1d item 6).
+const billingCompatContractRoutedOffline = 14
 
 // billingCompatContractUnlimitedSubscriptions is contract 13 (SPEC-005 I.10).
 const billingCompatContractUnlimitedSubscriptions = 13

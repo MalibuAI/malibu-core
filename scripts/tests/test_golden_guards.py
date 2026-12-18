@@ -148,6 +148,67 @@ class TestGoldenGuards(unittest.TestCase):
         )
         self.assertNotEqual(res.returncode, 0, msg="verify_specs must reject unknown --path-id")
 
+    def test_verify_specs_bounds_spec_max_states(self) -> None:
+        import sys
+
+        sys.path.insert(0, str(REPO_ROOT / "scripts" / "golden"))
+        try:
+            import verify_specs
+        finally:
+            sys.path.pop(0)
+        tiny = {
+            "variables": {"x": [0, 1, 2]},
+            "initial": {"x": 0},
+            "actions": [{"name": "Inc", "guard": "x < 2", "updates": {"x": "x + 1"}}],
+            "invariants": [],
+            "terminal_states": ["x == 2"],
+        }
+        self.assertEqual(verify_specs.spec_max_states(tiny), verify_specs.DEFAULT_MAX_STATES)
+        self.assertTrue(verify_specs.check_spec(tiny)["ok"])
+        capped = dict(tiny, max_states=2)
+        self.assertEqual(verify_specs.check_spec(capped).get("violation"), "state_space_limit")
+        for bad in (0, -1, True, "120000", verify_specs.MAX_STATES_CEILING + 1):
+            with self.assertRaises(verify_specs.SafeExprError, msg=f"max_states={bad!r} must be refused"):
+                verify_specs.spec_max_states(dict(tiny, max_states=bad))
+
+    def test_verify_specs_checks_each_additional_defect(self) -> None:
+        import sys
+
+        sys.path.insert(0, str(REPO_ROOT / "scripts" / "golden"))
+        try:
+            import verify_specs
+        finally:
+            sys.path.pop(0)
+        base = {
+            "variables": {"x": [0, 1, 2], "y": [0, 1, 2]},
+            "initial": {"x": 0, "y": 0},
+            "actions": [
+                {"name": "IncX", "guard": "x < 1", "updates": {"x": "x + 1"}},
+                {"name": "IncY", "guard": "y < 1", "updates": {"y": "y + 1"}},
+            ],
+            "invariants": [{"name": "XBound", "expr": "x <= 1"}, {"name": "YBound", "expr": "y <= 1"}],
+            "terminal_states": ["x == 1 and y == 1"],
+        }
+        self.assertTrue(verify_specs.check_spec(base)["ok"])
+        broken = {
+            "expected_violation": "XBound",
+            "override_actions": [{"name": "IncX", "guard": "x < 2", "updates": {"x": "x + 1"}}],
+            "additional_defects": [
+                {
+                    "expected_violation": "YBound",
+                    "override_actions": [{"name": "IncY", "guard": "y < 2", "updates": {"y": "y + 1"}}],
+                }
+            ],
+        }
+        defects = verify_specs.broken_defects(broken)
+        self.assertEqual([label for label, _ in defects], ["primary", "additional_defects[0]"])
+        # Each defect is applied alone: the additional one fails YBound, not XBound.
+        violations = [verify_specs.check_spec(verify_specs.apply_broken_overlay(base, d)).get("violation") for _, d in defects]
+        self.assertEqual(violations, ["XBound", "YBound"])
+        for bad in ({"additional_defects": {}}, {"additional_defects": [{"additional_defects": []}]}):
+            with self.assertRaises(verify_specs.SafeExprError):
+                verify_specs.broken_defects(bad)
+
     def test_lint_catches_duplicate_helper_disable_comment_and_skipped_test(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

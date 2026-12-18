@@ -843,6 +843,16 @@ func TestPublicRateCardServesRoutedRowsFromMergedView(t *testing.T) {
 	if head.Body.Len() != 0 {
 		t.Fatalf("HEAD body=%q", head.Body.String())
 	}
+	// A shared cache must key on Origin (CORS) as well as Accept-Encoding.
+	corsReq := httptest.NewRequest(http.MethodGet, "/v1/rate-card?include_routed=1", nil)
+	corsReq.Header.Set("Origin", "https://malibu.tech")
+	corsReq.Header.Set("X-Real-IP", "192.0.2.11")
+	corsResp := httptest.NewRecorder()
+	h.ServeHTTP(corsResp, corsReq)
+	vary := strings.Join(corsResp.Header().Values("Vary"), ",")
+	if corsResp.Code != http.StatusOK || !strings.Contains(vary, "Origin") || !strings.Contains(vary, "Accept-Encoding") {
+		t.Fatalf("include_routed with Origin: code=%d Vary=%q", corsResp.Code, vary)
+	}
 
 	raw := assertStatus(t, h, http.MethodGet, "/v1/rate-card", "", "", "192.0.2.10", http.StatusOK)
 	if raw.Body.String() != signedBody {
@@ -1197,4 +1207,27 @@ func TestPublicRateCardOlderCoordinatorIgnoringIncludeRouted(t *testing.T) {
 		t.Fatalf("signed ?model= version=%v headers=%v", got["version"], signed.Header())
 	}
 	assertStatus(t, h, http.MethodGet, "/v1/rate-card?model=routed-only-model", "", "", "192.0.2.10", http.StatusNotFound)
+}
+
+// TestPublicRateCardMergedErrorIsNotSharedCacheable: when neither the merged
+// view nor the signed pair can be fetched, the error answer must not carry the
+// public cache header the full merged view uses.
+func TestPublicRateCardMergedErrorIsNotSharedCacheable(t *testing.T) {
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return responseWithBody(http.StatusInternalServerError, http.Header{"Content-Type": []string{"application/json"}}, `{}`), nil
+	})}
+	h, _, _, _ := newTestHarnessConfig(t, fakeOAuth{}, func(cfg *config.Config) {
+		cfg.Coordinator.BuyerURL = "http://buyer.test"
+		cfg.Coordinator.OperatorURL = "http://operator.test"
+	}, WithHTTPClient(client))
+	req := httptest.NewRequest(http.MethodGet, "/v1/rate-card?include_routed=1", nil)
+	req.Header.Set("X-Real-IP", "192.0.2.12")
+	resp := httptest.NewRecorder()
+	h.ServeHTTP(resp, req)
+	if resp.Code == http.StatusOK {
+		t.Fatalf("include_routed with failing upstream answered 200: %s", resp.Body.String())
+	}
+	if cc := resp.Header().Get("Cache-Control"); strings.Contains(cc, "public") || strings.Contains(cc, "max-age=60") {
+		t.Fatalf("include_routed error Cache-Control=%q must not be shared-cacheable", cc)
+	}
 }

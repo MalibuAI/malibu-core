@@ -583,9 +583,11 @@ func (a *anthropicMessagesAdapter) translateRequest(header http.Header, body []b
 		return nil, &anthropicMessagesTranslationError{typ: "invalid_request_error", code: "unsupported_content_shape", message: normErr.Error()}
 	}
 	req.Messages = normalized
-	if stripped, stripErr := anthropicStripToolAdditions(req.System); stripErr == nil {
-		req.System = stripped
+	strippedSystem, stripErr := anthropicStripToolAdditions(req.System)
+	if stripErr != nil {
+		return nil, &anthropicMessagesTranslationError{typ: "invalid_request_error", code: "unsupported_content_shape", message: "system: " + stripErr.Error()}
 	}
+	req.System = strippedSystem
 	a.guaranteedToolSelection = false
 	a.hasTools = len(req.Tools) > 0
 	a.hasToolResultImages = anthropicMessagesHaveToolResultImages(req.Messages)

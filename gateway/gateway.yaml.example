@@ -30,6 +30,15 @@ coordinator:
 storage:
   driver: sqlite
   db_path: gateway.db
+  # SPEC-006 §14.3a: off | dry_run | delete per table. The retention
+  # periods (35 / 8 days) are fixed in code and in the database triggers.
+  retention:
+    concurrency_reservations: off
+    usage_events: off
+    interval_minutes: 60
+    batch_size: 250
+    batch_pause_ms: 250
+    max_rows_per_pass: 100000
 
 auth:
   key_prefix: mp_

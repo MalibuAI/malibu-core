@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"sort"
@@ -1148,8 +1149,23 @@ func parseWalletSessionUsageRange(w http.ResponseWriter, r *http.Request, now ti
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", "Invalid usage time range")
 		return time.Time{}, time.Time{}, false
 	}
+	// usage_events rows older than the retention floor may be pruned
+	// (SPEC-006 §14.3), so the range starts no earlier than the floor; the
+	// response's since_unix reports the start actually used.
+	if floor := now.UTC().Add(-walletSessionUsageRetention); since.Before(floor) {
+		since = floor
+		if !since.Before(until) {
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request",
+				fmt.Sprintf("Invalid usage time range: usage older than %d days is not retained", int(walletSessionUsageRetention.Hours()/24)))
+			return time.Time{}, time.Time{}, false
+		}
+	}
 	return since, until, true
 }
+
+// walletSessionUsageRetention is the usage_events retention floor
+// (sqlite.UsageEventsRetention, 35 days).
+const walletSessionUsageRetention = 35 * 24 * time.Hour
 
 func modelAllowlistFromJSON(raw string) []string {
 	var models []string

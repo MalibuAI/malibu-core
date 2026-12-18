@@ -150,8 +150,8 @@ type UsageStore interface {
 	// DeleteTerminalQuotaReservations drops quota_reservations rows in a
 	// terminal status (expired / settled / refunded) whose settled_at is
 	// strictly before `before`. M2-4 / PERF-1 Part B. Implementations
-	// MUST leave concurrency_reservations alone — that table is protected
-	// by an append-only trigger (Q4 territory).
+	// MUST leave concurrency_reservations alone: its retention is the
+	// separate, trigger-guarded pruner of decision log Entry 77A.
 	DeleteTerminalQuotaReservations(ctx context.Context, before time.Time) (int64, error)
 	AcquireConcurrency(ctx context.Context, req ConcurrencyRequest) (ConcurrencyDecision, error)
 	ReleaseConcurrency(ctx context.Context, accountID, requestID string, releasedAt time.Time) error

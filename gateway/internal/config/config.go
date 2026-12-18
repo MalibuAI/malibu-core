@@ -383,6 +383,58 @@ type CoordinatorConfig struct {
 type StorageConfig struct {
 	Driver string `yaml:"driver"`
 	DBPath string `yaml:"db_path"`
+	// Retention runs the background pruner of usage_events and
+	// concurrency_reservations (decision log Entry 77A, SPEC-006 §14.3).
+	// The retention periods are fixed in code and in the database
+	// triggers (35 days / 8 days); only the mode and pacing are set here.
+	Retention StorageRetentionConfig `yaml:"retention"`
+}
+
+// StorageRetentionConfig sets each table's retention mode and the pruner's
+// pacing. Modes: "off" (default), "dry_run" (count rows past the floor,
+// delete nothing) and "delete".
+type StorageRetentionConfig struct {
+	ConcurrencyReservations string `yaml:"concurrency_reservations"`
+	UsageEvents             string `yaml:"usage_events"`
+	// IntervalMinutes is the time between passes (default 60).
+	IntervalMinutes int `yaml:"interval_minutes"`
+	// BatchSize is the rows per write transaction (default 250, max 1000).
+	BatchSize int `yaml:"batch_size"`
+	// BatchPauseMillis is the sleep between write transactions (default 250).
+	BatchPauseMillis int `yaml:"batch_pause_ms"`
+	// MaxRowsPerPass caps one pass per table (default 100000).
+	MaxRowsPerPass int `yaml:"max_rows_per_pass"`
+}
+
+// RetentionModeValid reports whether mode is a storage.retention mode.
+func RetentionModeValid(mode string) bool {
+	switch mode {
+	case "off", "dry_run", "delete":
+		return true
+	}
+	return false
+}
+
+func (r StorageRetentionConfig) validate() error {
+	if !RetentionModeValid(r.ConcurrencyReservations) {
+		return fmt.Errorf("storage.retention.concurrency_reservations must be off, dry_run or delete")
+	}
+	if !RetentionModeValid(r.UsageEvents) {
+		return fmt.Errorf("storage.retention.usage_events must be off, dry_run or delete")
+	}
+	if r.IntervalMinutes < 5 || r.IntervalMinutes > 24*60 {
+		return fmt.Errorf("storage.retention.interval_minutes must be between 5 and 1440")
+	}
+	if r.BatchSize < 1 || r.BatchSize > 1000 {
+		return fmt.Errorf("storage.retention.batch_size must be between 1 and 1000")
+	}
+	if r.BatchPauseMillis < 0 || r.BatchPauseMillis > 10_000 {
+		return fmt.Errorf("storage.retention.batch_pause_ms must be between 0 and 10000")
+	}
+	if r.MaxRowsPerPass < r.BatchSize || r.MaxRowsPerPass > 10_000_000 {
+		return fmt.Errorf("storage.retention.max_rows_per_pass must be between batch_size and 10000000")
+	}
+	return nil
 }
 
 type AuthConfig struct {
@@ -897,7 +949,14 @@ func Default() Config {
 		Coordinator: CoordinatorConfig{
 			BuyerURL: "http://127.0.0.1:8443", OperatorURL: "http://127.0.0.1:8444", PoolzPollInterval: 10,
 		},
-		Storage: StorageConfig{Driver: "sqlite", DBPath: "gateway.db"},
+		Storage: StorageConfig{Driver: "sqlite", DBPath: "gateway.db", Retention: StorageRetentionConfig{
+			ConcurrencyReservations: "off",
+			UsageEvents:             "off",
+			IntervalMinutes:         60,
+			BatchSize:               250,
+			BatchPauseMillis:        250,
+			MaxRowsPerPass:          100_000,
+		}},
 		Auth: AuthConfig{
 			KeyPrefix:          "mp_",
 			KeyHash:            "hmac_sha256",
@@ -1350,6 +1409,9 @@ func (c Config) Validate() error {
 	}
 	if c.Storage.DBPath == "" {
 		return fmt.Errorf("storage.db_path must be set")
+	}
+	if err := c.Storage.Retention.validate(); err != nil {
+		return err
 	}
 	if c.Coordinator.BuyerURL == "" {
 		return fmt.Errorf("coordinator.buyer_url must be set")

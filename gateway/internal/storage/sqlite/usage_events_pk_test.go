@@ -26,6 +26,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/augstar/macprovider-gateway/internal/storage"
 )
@@ -206,8 +207,14 @@ func TestUsageEventsCompositePKUpgradeFromLegacyPK(t *testing.T) {
 		}
 	}
 
-	// Append-only DELETE trigger still fires.
-	if _, err := store.db.ExecContext(ctx, `DELETE FROM usage_events WHERE request_id = 'legacy-req-1'`); err == nil {
+	// The DELETE trigger still fires for a row inside the retention
+	// floor (the 2026-06 seed rows are past it; a fresh one is not).
+	if _, err := store.db.ExecContext(ctx, `
+		INSERT INTO usage_events(request_id, account_id, window_date, prompt_tokens, completion_tokens, total_tokens, token_source, outcome, created_at)
+		VALUES('fresh-req', 'acct_X', '2026-06-27', 0, 1, 1, 'provider_reported', 'ok', ?)`, encodeTime(time.Now().UTC())); err != nil {
+		t.Fatalf("insert fresh row: %v", err)
+	}
+	if _, err := store.db.ExecContext(ctx, `DELETE FROM usage_events WHERE request_id = 'fresh-req'`); err == nil {
 		t.Fatal("DELETE on usage_events after migration unexpectedly succeeded; append-only trigger lost")
 	}
 

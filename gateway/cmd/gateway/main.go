@@ -184,6 +184,7 @@ func main() {
 
 	go runReservationReaper(ctx, store, time.Duration(cfg.Quotas.ReaperIntervalHours)*time.Hour)
 	go runOAuthStatePruner(ctx, store, time.Minute)
+	go runTableRetention(ctx, store, cfg.Storage.Retention)
 
 	// Parsed once; the coordinator client and the router's routed-billing
 	// client share it. A bad certificate stops the gateway here.
@@ -690,6 +691,56 @@ func releaseOrphanedReservations(ctx context.Context, store orphanedReservationR
 // the durable record) — M2-4 / PERF-1 Part B.
 const terminalReservationRetention = 7 * 24 * time.Hour
 
+// tableRetentionStartDelay holds the first retention pass back from
+// process start, so it does not compete with startup and a colour switch.
+var tableRetentionStartDelay = 5 * time.Minute
+
+type tableRetentionStore interface {
+	RetentionPass(context.Context, sqlite.RetentionOptions, time.Time) []sqlite.RetentionTableResult
+	SetRetentionModes(sqlite.RetentionOptions)
+}
+
+// runTableRetention runs the usage_events / concurrency_reservations
+// pruner (decision log Entry 77A) every interval. With both tables off it
+// still runs, to keep the oldest-row and file-size metrics current.
+func runTableRetention(ctx context.Context, store tableRetentionStore, cfg config.StorageRetentionConfig) {
+	opts := sqlite.RetentionOptions{
+		UsageEventsMode:             cfg.UsageEvents,
+		ConcurrencyReservationsMode: cfg.ConcurrencyReservations,
+		BatchSize:                   cfg.BatchSize,
+		BatchPause:                  time.Duration(cfg.BatchPauseMillis) * time.Millisecond,
+		MaxRowsPerPass:              int64(cfg.MaxRowsPerPass),
+	}
+	store.SetRetentionModes(opts)
+	interval := time.Duration(cfg.IntervalMinutes) * time.Minute
+	if interval <= 0 {
+		interval = time.Hour
+	}
+	pass := func() {
+		started := time.Now()
+		for _, r := range store.RetentionPass(ctx, opts, time.Now().UTC()) {
+			switch {
+			case r.Err != nil && ctx.Err() == nil:
+				slog.Warn("table retention pass failed", "table", r.Table, "mode", r.Mode, "deleted", r.Deleted, "error", r.Err)
+			case r.Deleted > 0 || r.Eligible > 0:
+				slog.Info("table retention pass", "table", r.Table, "mode", r.Mode, "deleted", r.Deleted,
+					"eligible", r.Eligible, "elapsed_ms", time.Since(started).Milliseconds())
+			}
+		}
+	}
+	timer := time.NewTimer(tableRetentionStartDelay)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+			pass()
+			timer.Reset(interval)
+		}
+	}
+}
+
 type reservationReaper interface {
 	ReapExpiredReservations(context.Context, time.Time) (int64, error)
 	DeleteTerminalQuotaReservations(context.Context, time.Time) (int64, error)
@@ -827,8 +878,9 @@ func runReservationReaper(ctx context.Context, store reservationReaper, retentio
 	}
 	prune := func() {
 		// M2-4 / PERF-1 Part B: prune terminal-state rows past the
-		// retention window, in bounded batches. concurrency_reservations
-		// has an append-only trigger; only quota_reservations is touched.
+		// retention window, in bounded batches. Only quota_reservations
+		// is touched; concurrency_reservations has its own pruner
+		// (runTableRetention).
 		now := time.Now().UTC()
 		deleted, err := store.DeleteTerminalQuotaReservations(ctx, now.Add(-terminalReservationRetention))
 		if err != nil && ctx.Err() == nil {

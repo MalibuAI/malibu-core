@@ -235,7 +235,7 @@ The gateway trusts nginx-set `X-Real-IP` only when the TCP peer is inside `proxy
 
 SQLite is the v1 storage backend for the single-gateway-instance Pearl VPS deployment. Handler packages depend on `internal/storage` interfaces only; future PostgreSQL, Cloudflare D1, or Workers KV migrations should stay behind those interfaces.
 
-Usage, feedback, audit, demo usage, API-key event, and capacity signal tables are append-only at the database trigger layer. Quota reservation is storage-backed and settled after upstream completion or cancellation. Active quota reservations expire after 24 hours; the gateway reclaims expired reservations before new quota admission and runs a background reaper every hour.
+Usage, feedback, audit, demo usage, API-key event, and capacity signal tables are append-only at the database trigger layer; the one exception is the bounded retention of `usage_events` (35 days) and `concurrency_reservations` (8 days) in SPEC-006 §14.3a, which the triggers enforce. Quota reservation is storage-backed and settled after upstream completion or cancellation. Active quota reservations expire after 24 hours; the gateway reclaims expired reservations before new quota admission and runs a background reaper every hour.
 
 When provider usage is absent, the gateway estimates prompt or emitted completion tokens with `ceil(bytes / 4)` and records the source as `gateway_estimated`.
 

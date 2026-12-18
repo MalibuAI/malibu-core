@@ -688,6 +688,17 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	if s.privacyMetricsAllowed(r) { // coordinator reachability is internal
 		_, _ = w.Write([]byte(s.poolzCachePrometheus()))
 	}
+	// Row counts and database size are internal. The store renders the
+	// last retention pass's numbers without querying.
+	if rm, ok := s.store.(retentionMetricsSource); ok && s.privacyMetricsAllowed(r) {
+		_, _ = w.Write([]byte(rm.RetentionMetricsPrometheus()))
+	}
+}
+
+// retentionMetricsSource is the SQLite store's table-retention metrics
+// (decision log Entry 77A); test stores need not implement it.
+type retentionMetricsSource interface {
+	RetentionMetricsPrometheus() string
 }
 
 func (s *Server) poolzCachePrometheus() string {

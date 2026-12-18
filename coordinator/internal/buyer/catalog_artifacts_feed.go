@@ -286,11 +286,17 @@ func artifactHasUncensoredWeightMarker(artifactID string, entry catalogArtifactE
 	return false
 }
 
-// validateUncensoredWeightSeparation enforces fail-closed separation between
+// validateUncensoredWeightSeparation reports a breach of the separation between
 // censored base model IDs and uncensored/abliterated/heretic weight artifacts:
 // an uncensored/abliterated/heretic artifact may never be attached to a
 // non-uncensored base model_id, and an uncensored/abliterated/heretic model_id
 // may never attach a non-uncensored base artifact.
+//
+// It is a per-artifact content rule, not a feed-integrity rule: a signed feed
+// with such an entry still loads, and the entry is denied at admission
+// (BuildArtifactIdentityIndex puts its pair on the blocked list) so a single
+// mislabelled artifact can never be served under the base model_id nor keep
+// the coordinator from starting. The publisher refuses such a release.
 func validateUncensoredWeightSeparation(modelKey, artifactID string, entry catalogArtifactEntry) error {
 	modelUncensored := hasUncensoredWeightMarker(modelKey)
 	artifactUncensored := artifactHasUncensoredWeightMarker(artifactID, entry)
@@ -368,9 +374,6 @@ func validateCatalogArtifactModels(models map[string]catalogArtifactModel) error
 			if err := validateCatalogArtifactEntry(label, entry); err != nil {
 				return err
 			}
-			if err := validateUncensoredWeightSeparation(key, artifactID, entry); err != nil {
-				return err
-			}
 			id := identity{entry.HashAlgorithm, entry.Hash}
 			if prior, dup := seen[id]; dup {
 				return fmt.Errorf("(%s, %s) appears under both %s and %s/%s; one hash must resolve to exactly one identity", id.algorithm, id.hash, prior, key, artifactID)
@@ -382,6 +385,30 @@ func validateCatalogArtifactModels(models map[string]catalogArtifactModel) error
 		}
 	}
 	return validateMLXPrecisionFloors(models)
+}
+
+// ContentRejectedCatalogArtifacts lists the artifacts of the current catalog
+// artifacts feed that break a per-artifact content rule (see
+// validateUncensoredWeightSeparation). They are denied at admission; callers
+// log them so an operator can publish a corrected catalog.
+func ContentRejectedCatalogArtifacts(feeds AutotuneFeeds) []string {
+	if !feeds.catalogArtifactsEnabled() {
+		return nil
+	}
+	var feed catalogArtifactsFeed
+	if err := decodeStrictJSON(feeds.CatalogArtifactsJSON, &feed); err != nil {
+		return nil
+	}
+	var out []string
+	for _, key := range sortedKeys(feed.Models) {
+		model := feed.Models[key]
+		for _, artifactID := range sortedKeys(model.Artifacts) {
+			if err := validateUncensoredWeightSeparation(key, artifactID, model.Artifacts[artifactID]); err != nil {
+				out = append(out, err.Error())
+			}
+		}
+	}
+	return out
 }
 
 func validateCatalogArtifactEntry(label string, entry catalogArtifactEntry) error {

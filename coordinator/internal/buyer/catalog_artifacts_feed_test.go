@@ -594,17 +594,23 @@ func TestLoadAutotuneFeedsEnforcesUncensoredWeightSeparation(t *testing.T) {
 		)
 	}
 
+	const ggufAlgo = "macprovider.gguf-file.v1"
 	cases := []struct {
-		name     string
-		modelKey string
-		model    string
-		want     string
+		name       string
+		modelKey   string
+		model      string
+		want       string
+		deniedAlgo string
+		deniedHash string
+		loadErr    string
 	}{
 		{
-			name:     "heretic gguf repo under censored base model rejected",
-			modelKey: "test-model",
-			model:    artifactModelJSON(baseGGUF("gguf-q4", "llmfan46/Test-Model-uncensored-heretic-GGUF", "Test-Model-Q4_K_M.gguf", "")),
-			want:     "uncensored/abliterated/heretic artifact may not be attached to a non-uncensored base model_id",
+			name:       "heretic gguf repo under censored base model denied, base artifact kept",
+			deniedAlgo: ggufAlgo,
+			deniedHash: hash,
+			modelKey:   "test-model",
+			model:      artifactModelJSON(baseGGUF("gguf-q4", "llmfan46/Test-Model-uncensored-heretic-GGUF", "Test-Model-Q4_K_M.gguf", "")),
+			want:       "uncensored/abliterated/heretic artifact may not be attached to a non-uncensored base model_id",
 		},
 		{
 			name:     "abliterated artifact_id under censored base model rejected",
@@ -629,6 +635,9 @@ func TestLoadAutotuneFeedsEnforcesUncensoredWeightSeparation(t *testing.T) {
 			modelKey: "test-model-uncensored",
 			model:    artifactModelJSON(""),
 			want:     "uncensored/abliterated/heretic model_id requires an uncensored/abliterated/heretic artifact",
+			// The fixture's candidate catalog has no row for this key, and
+			// that binding check (feed integrity) stays fatal.
+			loadErr: "is absent from the candidate catalog",
 		},
 		{
 			name:     "censored artifact with negated uncensored notes accepted",
@@ -653,15 +662,40 @@ func TestLoadAutotuneFeedsEnforcesUncensoredWeightSeparation(t *testing.T) {
 				models := fmt.Sprintf(`%q:%s`, tc.modelKey, tc.model)
 				return catalogArtifactsFeedWithModels("test-release", "2026-07-10T00:00:00Z", "autotune-policy-v1", candidateSHA, models)
 			}, privateKey, "test-key", map[string]ed25519.PublicKey{"test-key": publicKey}, privateKey)
-			_, err := buyer.LoadAutotuneFeeds(fixture.cfg)
-			if tc.want == "" {
-				if err != nil {
-					t.Fatalf("valid separation case rejected: %v", err)
+			// The feed is signed and otherwise valid: it loads either way. A
+			// content-rule breach is denied at admission, never fatal.
+			feeds, err := buyer.LoadAutotuneFeeds(fixture.cfg)
+			if tc.loadErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.loadErr) {
+					t.Fatalf("LoadAutotuneFeeds error=%v, want %q", err, tc.loadErr)
 				}
 				return
 			}
-			if err == nil || !strings.Contains(err.Error(), tc.want) {
-				t.Fatalf("LoadAutotuneFeeds error=%v, want %q", err, tc.want)
+			if err != nil {
+				t.Fatalf("LoadAutotuneFeeds: %v", err)
+			}
+			rejected := buyer.ContentRejectedCatalogArtifacts(feeds)
+			idx, err := buyer.BuildArtifactIdentityIndex(feeds)
+			if err != nil {
+				t.Fatalf("BuildArtifactIdentityIndex: %v", err)
+			}
+			if tc.want == "" {
+				if len(rejected) != 0 {
+					t.Fatalf("valid separation case reported: %v", rejected)
+				}
+				return
+			}
+			if len(rejected) != 1 || !strings.Contains(rejected[0], tc.want) {
+				t.Fatalf("ContentRejectedCatalogArtifacts = %v, want one entry containing %q", rejected, tc.want)
+			}
+			if tc.deniedHash == "" {
+				return
+			}
+			if _, ok := idx.Resolve(tc.deniedAlgo, tc.deniedHash); ok {
+				t.Fatalf("content-rejected artifact resolved as an expected identity")
+			}
+			if !idx.Blocked(tc.deniedAlgo, tc.deniedHash) {
+				t.Fatalf("content-rejected artifact is not on the blocked list")
 			}
 		})
 	}

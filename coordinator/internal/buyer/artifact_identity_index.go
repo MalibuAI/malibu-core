@@ -78,8 +78,21 @@ func BuildArtifactIdentityIndex(feeds AutotuneFeeds) (*artifactidentity.Index, e
 		// SPEC-042-R015 / SPEC-032-R004 (#1816 freeze audit R1 S-H4): every
 		// artifact of a blocked row, verified or not, is kept as a deny
 		// pair so a pool entry can never readmit or keep it.
+		// A content-rule breach (an uncensored/abliterated/heretic artifact
+		// under a base model_id, or the reverse) is denied like an artifact
+		// of a blocked row, whatever the row's or the artifact's status.
+		model := feed.Models[key]
+		contentDenied := map[string]bool{}
+		for _, artifactID := range sortedKeys(model.Artifacts) {
+			entry := model.Artifacts[artifactID]
+			if validateUncensoredWeightSeparation(key, artifactID, entry) != nil {
+				contentDenied[artifactID] = true
+				if row.RuntimeStatus != "blocked" {
+					blocked = append(blocked, artifactidentity.Member{ModelKey: key, ArtifactID: artifactID, HashAlgorithm: entry.HashAlgorithm, Hash: entry.Hash})
+				}
+			}
+		}
 		if row.RuntimeStatus == "blocked" {
-			model := feed.Models[key]
 			for _, artifactID := range sortedKeys(model.Artifacts) {
 				entry := model.Artifacts[artifactID]
 				blocked = append(blocked, artifactidentity.Member{ModelKey: key, ArtifactID: artifactID, HashAlgorithm: entry.HashAlgorithm, Hash: entry.Hash})
@@ -91,10 +104,9 @@ func BuildArtifactIdentityIndex(feeds AutotuneFeeds) (*artifactidentity.Index, e
 		if row.RuntimeStatus != "listed" && row.RuntimeStatus != "recommendable" {
 			continue
 		}
-		model := feed.Models[key]
 		for _, artifactID := range sortedKeys(model.Artifacts) {
 			entry := model.Artifacts[artifactID]
-			if entry.VerificationStatus != "verified" {
+			if entry.VerificationStatus != "verified" || contentDenied[artifactID] {
 				continue
 			}
 			// validateCatalogArtifactEntry already enforces min_ram_gb in

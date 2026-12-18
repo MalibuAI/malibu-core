@@ -336,7 +336,13 @@ func runCoordinator() (exitCode int) {
 		os.Exit(1)
 	}
 	defer tokenStore.Close()
-	reqLogStore, err := requestlog.OpenStoreWithManualWALCheckpoint(cfg.Storage.DBPath)
+	// SPEC-002 FR-O5 (v1.6.55): page cache + mmap on the money database.
+	// Only the request-log/billing writer, the route-snapshot materializer
+	// pool and the billing read pool are tuned; every other handle on the
+	// file keeps SQLite's defaults.
+	moneyDBWriterCache := sqliteutil.CacheTuning{CacheSizeMiB: cfg.Storage.SQLiteWriterCacheMiB, MmapSizeMiB: cfg.Storage.SQLiteMmapMiB}
+	moneyDBReaderCache := sqliteutil.CacheTuning{CacheSizeMiB: cfg.Storage.SQLiteReaderCacheMiB, MmapSizeMiB: cfg.Storage.SQLiteMmapMiB}
+	reqLogStore, err := requestlog.OpenStoreWithManualWALCheckpointAndCache(cfg.Storage.DBPath, moneyDBWriterCache)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "requestlog: %v\n", err)
 		os.Exit(1)
@@ -363,7 +369,7 @@ func runCoordinator() (exitCode int) {
 	moneyCheckpointDB.SetMaxOpenConns(1)
 	moneyCheckpointDB.SetMaxIdleConns(1)
 	defer moneyCheckpointDB.Close()
-	routeSnapshotDB, err := sql.Open("sqlite", sqliteutil.WithManualWALCheckpointPragmas(cfg.Storage.DBPath))
+	routeSnapshotDB, err := sql.Open("sqlite", sqliteutil.WithCacheTuning(sqliteutil.WithManualWALCheckpointPragmas(cfg.Storage.DBPath), moneyDBReaderCache))
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "route snapshot sqlite: %v\n", err)
 		os.Exit(1)
@@ -485,14 +491,14 @@ func runCoordinator() (exitCode int) {
 	billingReadDB := reqLogStore.DB()
 	var billingReadStore *requestlog.Store
 	if dbPath := strings.TrimSpace(cfg.Storage.DBPath); dbPath != "" && dbPath != ":memory:" {
-		billingReadStore, err = requestlog.OpenStoreReadOnly(dbPath)
+		billingReadStore, err = requestlog.OpenStoreReadOnlyWithCache(dbPath, moneyDBReaderCache)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "billing read db: %v\n", err)
 			os.Exit(1)
 		}
 		billingReadDB = billingReadStore.DB()
-		billingReadDB.SetMaxOpenConns(4)
-		billingReadDB.SetMaxIdleConns(4)
+		billingReadDB.SetMaxOpenConns(billingReadSQLiteMaxOpenConns)
+		billingReadDB.SetMaxIdleConns(billingReadSQLiteMaxOpenConns)
 		defer billingReadStore.Close()
 		billingStore.SetReadDB(billingReadDB)
 	}
@@ -2382,6 +2388,10 @@ const (
 	moneySQLiteCheckpointBusyTimeout = 100 * time.Millisecond
 	settlementStartupScanTimeout     = 30 * time.Second
 	routeSnapshotSQLiteMaxOpenConns  = 4
+	// billingReadSQLiteMaxOpenConns sizes the read-only billing pool. Its sum
+	// with routeSnapshotSQLiteMaxOpenConns must equal
+	// config.SQLiteMoneyDBTunedPoolConns (SPEC-002 FR-O5 cache budget).
+	billingReadSQLiteMaxOpenConns = 4
 	// SQLite has one writer. Keep the pre-dispatch journal on one connection so
 	// concurrent buyer requests queue in database/sql instead of competing for
 	// the writer lock until their route-snapshot deadlines expire. The primary

@@ -1961,7 +1961,8 @@
         "coordinator/cmd/coordinator/main.go:startRouteSnapshotJournalMirrorWithConfig",
         "coordinator/cmd/coordinator/main.go:startSettlementReceiptAuditOutboxDrainerWithConfig",
         "coordinator/internal/billing/store.go:ensureLedgerReconciliationRecoveryColumns",
-        "coordinator/internal/sqliteutil/dsn.go:WithManualWALCheckpointPragmas"
+        "coordinator/internal/sqliteutil/dsn.go:WithManualWALCheckpointPragmas",
+        "coordinator/internal/sqliteutil/dsn.go:WithCacheTuning"
       ],
       "tests": [
         "coordinator/cmd/coordinator/main_test.go:TestMoneySQLiteWALCheckpointerKeepsCheckpointingUnderSustainedWrites",
@@ -1969,7 +1970,9 @@
         "coordinator/cmd/coordinator/main_test.go:TestMoneySQLiteIdleTruncateDoesNotHoldWriterPastBusyCap",
         "coordinator/cmd/coordinator/main_test.go:TestRouteSnapshotJournalMirrorCapsBatchesPerRun",
         "coordinator/cmd/coordinator/main_test.go:TestSettlementReceiptAuditOutboxDrainerRunsDuringContinuousTraffic",
-        "coordinator/internal/billing/store_test.go:TestRecoverySelectorQueryPlansUseTimeIDKeysets"
+        "coordinator/internal/billing/store_test.go:TestRecoverySelectorQueryPlansUseTimeIDKeysets",
+        "coordinator/internal/sqliteutil/dsn_test.go:TestWithCacheTuningAppliesPragmasOnEveryConnection",
+        "coordinator/cmd/coordinator/main_test.go:TestMoneyDBTunedPoolSizesMatchCacheBudget"
       ],
       "journeys": [],
       "evidence": [],

@@ -202,7 +202,13 @@ type Server struct {
 	prepaidObs             map[string]*prepaidObservation
 	syncProbeFlights       map[string]*syncProbeFlight
 	rateCardDerivedMu      sync.Mutex
-	rateCardDerived        *publicRateCardDerivedCache
+	// rateCardMergedFetchMu coalesces merged rate-card fetches: one
+	// upstream fetch per cache miss, later callers reuse its result.
+	rateCardMergedFetchMu sync.Mutex
+	rateCardMergedFetch   *mergedRateCardFetch
+	rateCardSignedIndexMu sync.Mutex
+	rateCardSignedIndex   *signedRateCardIndex
+	rateCardDerived       *publicRateCardDerivedCache
 
 	publicModelsMu           sync.Mutex
 	publicModelsPayload      []byte

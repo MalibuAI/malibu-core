@@ -347,7 +347,7 @@ func (s *Server) fetchDiscoveredModelsFromSource(ctx context.Context, client *ht
 }
 
 func (s *Server) loadPublicRateCardCacheForDiscovery(ctx context.Context) (*publicRateCardDerivedCache, bool) {
-	if cached, ok := s.lookupPublicFeed(publicRateCardPath); ok {
+	if cached, ok := s.lookupPublicFeed(publicRateCardMergedKey); ok {
 		return s.derivedRateCardCache(cached.body)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, publicRateCardPath, nil)

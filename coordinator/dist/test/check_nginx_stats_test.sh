@@ -39,6 +39,19 @@ set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 DIST_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
+# Static guard (runs without docker): the stats_keyed trusted-client map
+# matches $remote_addr and the partner limit is inherited by every vhost on
+# the host, so no shipped nginx config may derive $remote_addr from a
+# forwarded header (SPEC-017 §5.6 v0.2.9).
+realip_hits=$(grep -rnE '^[[:space:]]*(real_ip_header|set_real_ip_from|real_ip_recursive)[[:space:]]' \
+  "$DIST_DIR" --include='*.conf' 2>/dev/null || true)
+if [ -n "$realip_hits" ]; then
+  echo "FAIL: real_ip directives would make the stats_keyed trusted-client map spoofable:" >&2
+  echo "$realip_hits" >&2
+  exit 1
+fi
+echo "ok: no shipped nginx config uses real_ip (stats_keyed trusted-client match is the socket peer)"
+
 if ! command -v docker >/dev/null 2>&1; then
   echo "SKIP: docker not available locally; CI runs this test"
   exit 0

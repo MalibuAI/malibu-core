@@ -2158,7 +2158,8 @@ the list MUST hold only addresses dedicated to the operator's own
 service, never a shared NAT or proxy egress: any client behind a listed
 address also escapes the ceiling. The match uses `$remote_addr`, so no
 vhost that inherits the limit may set `real_ip_header` or
-`set_real_ip_from`. Otherwise a client-supplied forwarding header could
+`set_real_ip_from` (`check_nginx_stats_test.sh` fails if a shipped config
+does). Otherwise a client-supplied forwarding header could
 claim a listed address. If either condition cannot be met, the address
 MUST NOT be listed.
 

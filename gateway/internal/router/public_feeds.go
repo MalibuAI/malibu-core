@@ -279,9 +279,9 @@ func (s *Server) mergedRateCardFlight(r *http.Request) *mergedRateCardFetch {
 	return f
 }
 
-// mergedRateCardHeaders sets the client cache headers for a merged-view
-// response: no-store plus the unsigned marker when the coordinator merged
-// routed rows (SPEC-023 merged responses), else the derived-view default.
+// mergedRateCardHeaders sets the client cache headers for a derived merged-view
+// response (?expand_aliases): no-store plus the unsigned marker when the
+// coordinator merged routed rows, else the derived-view default.
 func mergedRateCardHeaders(w http.ResponseWriter, upstream http.Header) {
 	if strings.EqualFold(strings.TrimSpace(upstream.Get("X-Malibu-Rate-Card-Merged")), "routed") {
 		w.Header().Set("Cache-Control", "no-store")
@@ -349,7 +349,25 @@ func (s *Server) serveMergedRateCard(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	mergedRateCardHeaders(w, header)
+	if strings.EqualFold(strings.TrimSpace(header.Get("X-Malibu-Rate-Card-Merged")), "routed") {
+		// The full merged view is the same for every caller and is already
+		// held here for up to 60 s, so shared caches may hold it for 60 s
+		// too. A no-store answer would send every page view through a site's
+		// rewrite proxy to this gateway, where all of them share one per-IP
+		// bucket.
+		w.Header().Set("Cache-Control", "public, max-age=60")
+		w.Header().Set("X-Malibu-Rate-Card-Merged", "routed")
+		// Append, so a CORS Vary: Origin stays; also name Origin when the
+		// CORS layer did not (a request without Origin), so a shared cache
+		// never answers a browser with a copy stored without CORS headers.
+		addVaryToken(w.Header(), "Accept-Encoding")
+		addVaryToken(w.Header(), "Origin")
+	} else {
+		// A signed body served under the merged URL (fallback after a failed
+		// merged fetch, or a coordinator that ignored include_routed) is
+		// never stored in shared caches under the merged URL.
+		w.Header().Set("Cache-Control", "private, max-age=60")
+	}
 	w.WriteHeader(http.StatusOK)
 	if r.Method == http.MethodHead {
 		return
@@ -929,4 +947,16 @@ func cloneHeader(h http.Header) http.Header {
 		out[key] = append([]string(nil), values...)
 	}
 	return out
+}
+
+// addVaryToken appends token to Vary unless a Vary value already names it.
+func addVaryToken(h http.Header, token string) {
+	for _, v := range h.Values("Vary") {
+		for _, part := range strings.Split(v, ",") {
+			if strings.EqualFold(strings.TrimSpace(part), token) {
+				return
+			}
+		}
+	}
+	h.Add("Vary", token)
 }

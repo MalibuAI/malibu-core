@@ -836,12 +836,33 @@ func TestPublicRateCardServesRoutedRowsFromMergedView(t *testing.T) {
 	if merged.Body.String() != mergedBody {
 		t.Fatalf("include_routed body=%q want merged upstream bytes", merged.Body.String())
 	}
-	if merged.Header().Get("X-Malibu-Rate-Card-Merged") != "routed" || merged.Header().Get("Cache-Control") != "no-store" {
+	if merged.Header().Get("X-Malibu-Rate-Card-Merged") != "routed" || merged.Header().Get("Cache-Control") != "public, max-age=60" {
 		t.Fatalf("include_routed headers=%v", merged.Header())
 	}
 	head := assertStatus(t, h, http.MethodHead, "/v1/rate-card?include_routed=true", "", "", "192.0.2.10", http.StatusOK)
 	if head.Body.Len() != 0 {
 		t.Fatalf("HEAD body=%q", head.Body.String())
+	}
+	if head.Header().Get("Cache-Control") != "public, max-age=60" || head.Header().Get("X-Malibu-Rate-Card-Merged") != "routed" || !strings.Contains(strings.Join(head.Header().Values("Vary"), ","), "Origin") {
+		t.Fatalf("HEAD include_routed headers=%v", head.Header())
+	}
+	// A shared cache must key on Origin (CORS) as well as Accept-Encoding.
+	corsReq := httptest.NewRequest(http.MethodGet, "/v1/rate-card?include_routed=1", nil)
+	corsReq.Header.Set("Origin", "https://malibu.tech")
+	corsReq.Header.Set("X-Real-IP", "192.0.2.11")
+	corsResp := httptest.NewRecorder()
+	h.ServeHTTP(corsResp, corsReq)
+	vary := strings.Join(corsResp.Header().Values("Vary"), ",")
+	if corsResp.Code != http.StatusOK || !strings.Contains(vary, "Origin") || !strings.Contains(vary, "Accept-Encoding") {
+		t.Fatalf("include_routed with Origin: code=%d Vary=%q", corsResp.Code, vary)
+	}
+	if n := strings.Count(vary, "Origin"); n != 1 {
+		t.Fatalf("include_routed with Origin: Vary=%q names Origin %d times", vary, n)
+	}
+	// Without Origin the CORS layer adds nothing; the handler still names it.
+	plainVary := strings.Join(merged.Header().Values("Vary"), ",")
+	if !strings.Contains(plainVary, "Origin") || !strings.Contains(plainVary, "Accept-Encoding") {
+		t.Fatalf("include_routed without Origin: Vary=%q", plainVary)
 	}
 
 	raw := assertStatus(t, h, http.MethodGet, "/v1/rate-card", "", "", "192.0.2.10", http.StatusOK)
@@ -920,8 +941,8 @@ func TestPublicRateCardModelViewKeepsSignedVersionAndMarksRoutedRows(t *testing.
 		t.Fatalf("expand_aliases headers=%v", expanded.Header())
 	}
 	merged := assertStatus(t, h, http.MethodGet, "/v1/rate-card?include_routed=1", "", "", "192.0.2.10", http.StatusOK)
-	if merged.Header().Get("Cache-Control") != "no-store" {
-		t.Fatalf("include_routed Cache-Control=%q want no-store", merged.Header().Get("Cache-Control"))
+	if merged.Header().Get("Cache-Control") != "public, max-age=60" || merged.Header().Get("X-Malibu-Rate-Card-Merged") != "routed" {
+		t.Fatalf("include_routed headers=%v want public, max-age=60 and the merged marker", merged.Header())
 	}
 }
 
@@ -985,6 +1006,17 @@ func TestPublicRateCardMergedViewExpiresAt60sAndFallsBackToFreshSignedPair(t *te
 	mu.Lock()
 	if mergedHits != 2 {
 		t.Fatalf("merged fetches inside the failure window=%d want 2", mergedHits)
+	}
+	mu.Unlock()
+	// The full view falls back to the fresh signed body, which must not be
+	// shared-cacheable under the merged URL.
+	fallback := assertStatus(t, h, http.MethodGet, "/v1/rate-card?include_routed=1", "", "", "192.0.2.16", http.StatusOK)
+	if fallback.Body.String() != signedBody || fallback.Header().Get("Cache-Control") != "private, max-age=60" || fallback.Header().Get("X-Malibu-Rate-Card-Merged") != "" {
+		t.Fatalf("include_routed fallback: body=%q headers=%v", fallback.Body.String(), fallback.Header())
+	}
+	mu.Lock()
+	if mergedHits != 2 {
+		t.Fatalf("merged fetches after the fallback read=%d want 2", mergedHits)
 	}
 	mu.Unlock()
 	advance(6 * time.Second)
@@ -1197,4 +1229,27 @@ func TestPublicRateCardOlderCoordinatorIgnoringIncludeRouted(t *testing.T) {
 		t.Fatalf("signed ?model= version=%v headers=%v", got["version"], signed.Header())
 	}
 	assertStatus(t, h, http.MethodGet, "/v1/rate-card?model=routed-only-model", "", "", "192.0.2.10", http.StatusNotFound)
+}
+
+// TestPublicRateCardMergedErrorIsNotSharedCacheable: when neither the merged
+// view nor the signed pair can be fetched, the error answer must not carry the
+// public cache header the full merged view uses.
+func TestPublicRateCardMergedErrorIsNotSharedCacheable(t *testing.T) {
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return responseWithBody(http.StatusInternalServerError, http.Header{"Content-Type": []string{"application/json"}}, `{}`), nil
+	})}
+	h, _, _, _ := newTestHarnessConfig(t, fakeOAuth{}, func(cfg *config.Config) {
+		cfg.Coordinator.BuyerURL = "http://buyer.test"
+		cfg.Coordinator.OperatorURL = "http://operator.test"
+	}, WithHTTPClient(client))
+	req := httptest.NewRequest(http.MethodGet, "/v1/rate-card?include_routed=1", nil)
+	req.Header.Set("X-Real-IP", "192.0.2.12")
+	resp := httptest.NewRecorder()
+	h.ServeHTTP(resp, req)
+	if resp.Code == http.StatusOK {
+		t.Fatalf("include_routed with failing upstream answered 200: %s", resp.Body.String())
+	}
+	if cc := resp.Header().Get("Cache-Control"); strings.Contains(cc, "public") || strings.Contains(cc, "max-age=60") {
+		t.Fatalf("include_routed error Cache-Control=%q must not be shared-cacheable", cc)
+	}
 }

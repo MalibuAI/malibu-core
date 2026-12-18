@@ -59,6 +59,7 @@ SHELL_SWALLOW_RE = re.compile(
 ZDR_NON_LOGGING_DIRS: tuple[str, ...] = (
     "ehbp",
     "gateway/cmd/tee-router",
+    "gateway/internal/outbound",
     "gateway/internal/router",
     "coordinator/internal/buyer",
     "coordinator/internal/ws",
@@ -71,6 +72,7 @@ ZDR_NON_LOGGING_DIRS: tuple[str, ...] = (
 ZDR_NO_WRITE_DIRS: tuple[str, ...] = (
     "ehbp",
     "gateway/cmd/tee-router",
+    "gateway/internal/outbound",
 )
 ZDR_WRITE_OPEN_RE = re.compile(
     r"\bos\.OpenFile\s*\([^;{}]{0,200}?\bO_(?:WRONLY|RDWR|CREATE|APPEND|TRUNC)\b"

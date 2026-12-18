@@ -2,6 +2,7 @@ package journal
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -401,5 +402,273 @@ func TestSettlementJournal_MetricsSnapshotRenders(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Fatalf("metrics output missing %q:\n%s", want, out)
 		}
+	}
+}
+
+// The oldest-segment age gauge reports, as of the last scan, how long ago
+// the least recently written segment was written, and drops once Prune
+// removes it.
+func TestSettlementJournal_OldestSegmentAgeGauge(t *testing.T) {
+	now := time.Now().UTC()
+	clock := now.Add(-time.Minute)
+	ticking := true
+	j := testJournal(t, func(o *Options) {
+		o.SegmentMaxBytes = 512
+		// Segment names carry the clock in ms: advance it while writing so
+		// each rotation gets its own file, then hold it at now for the scans.
+		o.Now = func() time.Time {
+			if ticking {
+				clock = clock.Add(time.Millisecond)
+			}
+			return clock
+		}
+	})
+	if got := j.MetricsSnapshot().OldestSegmentAgeSeconds; got != 0 {
+		t.Fatalf("empty journal age = %d, want 0", got)
+	}
+	for i := 0; i < 6; i++ {
+		rec := effect(fmt.Sprintf("req-age-%d", i))
+		rec.Effect = EffectSettle
+		if err := j.WriteEffect(rec); err != nil {
+			t.Fatal(err)
+		}
+		if err := j.WriteSeal(rec.Key(), SealSettled); err != nil {
+			t.Fatal(err)
+		}
+	}
+	names, err := segmentNames(j.Dir())
+	if err != nil || len(names) < 3 {
+		t.Fatalf("segments = %v (%v), want rotation", names, err)
+	}
+	ticking, clock = false, now
+	old := now.Add(-10 * time.Hour)
+	for _, name := range names[:len(names)-1] {
+		if err := os.Chtimes(filepath.Join(j.Dir(), name), old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := j.Scan(); err != nil {
+		t.Fatal(err)
+	}
+	if got := j.MetricsSnapshot().OldestSegmentAgeSeconds; got != int64(10*time.Hour/time.Second) {
+		t.Fatalf("age = %d, want %d", got, int64(10*time.Hour/time.Second))
+	}
+	if !strings.Contains(j.MetricsSnapshot().Prometheus(), "gateway_settlement_journal_oldest_segment_age_seconds 36000\n") {
+		t.Fatal("age gauge not rendered")
+	}
+	if n, err := j.Prune(now.Add(-6 * time.Hour)); err != nil || n == 0 {
+		t.Fatalf("prune removed %d segments: %v", n, err)
+	}
+	if _, err := j.Scan(); err != nil {
+		t.Fatal(err)
+	}
+	if got := j.MetricsSnapshot().OldestSegmentAgeSeconds; got >= int64(6*time.Hour/time.Second) {
+		t.Fatalf("age after prune = %d, want under the 6 h retention", got)
+	}
+}
+
+// writeSegmentFile writes records as one segment file named for stamp and
+// sets its modification time.
+func writeSegmentFile(t *testing.T, dir string, stamp int64, mtime time.Time, recs ...Record) string {
+	t.Helper()
+	name := fmt.Sprintf("%s%d-1%s", segmentPrefix, stamp, segmentSuffix)
+	var b strings.Builder
+	for _, r := range recs {
+		r.Version = RecordVersion
+		line, err := json.Marshal(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		b.Write(line)
+		b.WriteByte('\n')
+	}
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, []byte(b.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(path, mtime, mtime); err != nil {
+		t.Fatal(err)
+	}
+	return name
+}
+
+// Prune drops old sealed segments even when they hold the seal or
+// quarantine of an effect in a kept segment: those records are written again
+// to the active segment first, so no settled effect reappears unsealed, no
+// quarantine marker is lost, and one pinned segment does not pin later ones.
+func TestSettlementJournal_PruneCarriesResolutionsOfKeptEffects(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "settlement-journal")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-10 * time.Hour)
+	eff := func(id string) Record {
+		r := effect(id)
+		r.Kind, r.Effect = KindEffect, EffectSettle
+		return r
+	}
+	seal := func(r Record) Record {
+		return Record{Kind: KindSeal, AccountID: r.AccountID, RequestID: r.RequestID, Effect: r.Effect, Result: SealSettled}
+	}
+	quar := func(r Record) Record {
+		return Record{Kind: KindQuarantine, AccountID: r.AccountID, RequestID: r.RequestID, Effect: r.Effect, Reason: "test", Attempts: 3}
+	}
+	e1, e2, e3, e4, e5, e6, e7 := eff("e1"), eff("e2"), eff("e3"), eff("e4"), eff("e5"), eff("e6"), eff("e7")
+	// A: e1 (sealed in B) and e2 (never sealed) -> A pinned.
+	a := writeSegmentFile(t, dir, 1000, old, e1, e2)
+	// B: e1's seal, and e3 whose seal spills into C.
+	b := writeSegmentFile(t, dir, 2000, old, seal(e1), e3)
+	// C: e3's seal, e4 whose quarantine is in D, e5 sealed in D.
+	c := writeSegmentFile(t, dir, 3000, old, seal(e3), e4, e5)
+	// D: e4's quarantine (C stays pinned by it), e5's seal, e6 sealed in E.
+	d := writeSegmentFile(t, dir, 4000, old, quar(e4), seal(e5), e6)
+	// E: e6's seal and a self-contained e7.
+	e := writeSegmentFile(t, dir, 5000, old, seal(e6), e7, seal(e7))
+
+	j := testJournal(t, func(o *Options) { o.Dir = dir })
+	n, err := j.Prune(time.Now().Add(-6 * time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A (unsealed e2) and C (quarantined e4) stay; B, D and E go.
+	if n != 3 {
+		t.Fatalf("pruned %d segments, want 3", n)
+	}
+	for _, name := range []string{a, c} {
+		if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
+			t.Fatalf("pinned segment %s was pruned: %v", name, err)
+		}
+	}
+	for _, name := range []string{b, d, e} {
+		if _, err := os.Stat(filepath.Join(dir, name)); !os.IsNotExist(err) {
+			t.Fatalf("segment %s kept: %v", name, err)
+		}
+	}
+	scan, err := j.Scan()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(scan.Unsealed) != 1 || scan.Unsealed[0].RequestID != "e2" || scan.Quarantined != 1 {
+		t.Fatalf("after prune unsealed=%v quarantined=%d, want only e2 unsealed and e4 quarantined", scan.Unsealed, scan.Quarantined)
+	}
+	// Only the resolutions kept segments need were carried: e1, e3 seals,
+	// the e4 quarantine and e5 seal (C is kept). Not e6/e7 (E's own effects).
+	if scan.Seals != 3 {
+		t.Fatalf("seals after prune = %d, want 3 carried (e1, e3, e5)", scan.Seals)
+	}
+	// A second pass carries nothing again and prunes nothing.
+	if n, err := j.Prune(time.Now().Add(-6 * time.Hour)); err != nil || n != 0 {
+		t.Fatalf("second prune = %d, %v", n, err)
+	}
+	if again, _ := j.Scan(); again.Seals != 3 {
+		t.Fatalf("second prune carried duplicates: seals=%d", again.Seals)
+	}
+}
+
+// Carry-forward is not capped, so a full journal can still prune.
+func TestSettlementJournal_PruneCarriesWhenFull(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "settlement-journal")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-10 * time.Hour)
+	e1, e2 := effect("f1"), effect("f2")
+	e1.Kind, e1.Effect = KindEffect, EffectSettle
+	e2.Kind, e2.Effect = KindEffect, EffectSettle
+	writeSegmentFile(t, dir, 1000, old, e1, e2)
+	b := writeSegmentFile(t, dir, 2000, old, Record{Kind: KindSeal, AccountID: e1.AccountID, RequestID: e1.RequestID, Effect: e1.Effect, Result: SealSettled}, e1)
+	size, err := dirBytes(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	j := testJournal(t, func(o *Options) { o.Dir = dir; o.MaxTotalBytes = size; o.SegmentMaxBytes = size })
+	if err := j.WriteSeal(Key{AccountID: "x", RequestID: "y", Effect: EffectSettle}, SealSettled); err != ErrFull {
+		t.Fatalf("journal not full: %v", err)
+	}
+	if n, err := j.Prune(time.Now().Add(-6 * time.Hour)); err != nil || n != 1 {
+		t.Fatalf("prune of a full journal = %d, %v", n, err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, b)); !os.IsNotExist(err) {
+		t.Fatalf("segment %s kept", b)
+	}
+	if scan, _ := j.Scan(); len(scan.Unsealed) != 1 || scan.Unsealed[0].RequestID != "f2" {
+		t.Fatalf("unsealed after prune = %v, want only f2", scan.Unsealed)
+	}
+}
+
+// ScanDir works on a journal that was never opened (operator status tool).
+func TestSettlementJournal_ScanDirWithSegments(t *testing.T) {
+	dir := t.TempDir()
+	r := effect("sd")
+	r.Kind, r.Effect = KindEffect, EffectSettle
+	writeSegmentFile(t, dir, 1000, time.Now(), r)
+	res, err := ScanDir(dir)
+	if err != nil || len(res.Unsealed) != 1 {
+		t.Fatalf("ScanDir = %+v, %v", res, err)
+	}
+}
+
+// The age gauge ignores the active segment: an idle journal is not pinned.
+func TestSettlementJournal_OldestSegmentAgeIgnoresActive(t *testing.T) {
+	j := testJournal(t, nil)
+	rec := effect("idle")
+	rec.Effect = EffectSettle
+	if err := j.WriteEffect(rec); err != nil {
+		t.Fatal(err)
+	}
+	if err := j.WriteSeal(rec.Key(), SealSettled); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-48 * time.Hour)
+	if err := os.Chtimes(filepath.Join(j.Dir(), j.activeSegment()), old, old); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := j.Scan(); err != nil {
+		t.Fatal(err)
+	}
+	if got := j.MetricsSnapshot().OldestSegmentAgeSeconds; got != 0 {
+		t.Fatalf("age = %d for a journal with only its active segment, want 0", got)
+	}
+}
+
+// Carrying many records rotates the active segment mid-Prune; every carried
+// record survives in some segment and nothing reappears unsealed.
+func TestSettlementJournal_PruneCarryRotatesActiveSegment(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "settlement-journal")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-10 * time.Hour)
+	pin := effect("pin")
+	pin.Kind, pin.Effect = KindEffect, EffectSettle
+	recs := []Record{pin}
+	var seals []Record
+	for i := 0; i < 20; i++ {
+		r := effect(fmt.Sprintf("rot-%d", i))
+		r.Kind, r.Effect = KindEffect, EffectSettle
+		recs = append(recs, r)
+		seals = append(seals, Record{Kind: KindSeal, AccountID: r.AccountID, RequestID: r.RequestID, Effect: r.Effect, Result: SealSettled})
+	}
+	writeSegmentFile(t, dir, 1000, old, recs...)  // pinned by "pin"
+	writeSegmentFile(t, dir, 2000, old, seals...) // all 20 seals, unlinked
+	clock := time.Now().UTC()
+	j := testJournal(t, func(o *Options) {
+		o.Dir = dir
+		o.SegmentMaxBytes = 400 // a few carried seals per segment
+		o.Now = func() time.Time { clock = clock.Add(time.Millisecond); return clock }
+	})
+	if n, err := j.Prune(time.Now().Add(-6 * time.Hour)); err != nil || n != 1 {
+		t.Fatalf("prune = %d, %v", n, err)
+	}
+	names, err := segmentNames(dir)
+	if err != nil || len(names) < 4 {
+		t.Fatalf("segments after carry = %v (%v), want the pinned one plus several rotated", names, err)
+	}
+	scan, err := j.Scan()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if scan.Seals != 20 || len(scan.Unsealed) != 1 || scan.Unsealed[0].RequestID != "pin" {
+		t.Fatalf("seals=%d unsealed=%v, want 20 carried seals and only pin unsealed", scan.Seals, scan.Unsealed)
 	}
 }

@@ -17,6 +17,7 @@ import (
 	"github.com/augstar/macprovider-gateway/internal/config"
 	"github.com/augstar/macprovider-gateway/internal/dbimport"
 	"github.com/augstar/macprovider-gateway/internal/instance"
+	"github.com/augstar/macprovider-gateway/internal/outbound"
 	"github.com/augstar/macprovider-gateway/internal/router"
 	"github.com/augstar/macprovider-gateway/internal/settlement/journal"
 	"github.com/augstar/macprovider-gateway/internal/storage"
@@ -458,7 +459,7 @@ func newCoordinatorClient(cfg config.Config) (*http.Client, error) {
 // newCoordinatorClientTLS is newCoordinatorClient with the TLS client
 // configuration already parsed (nil: none configured).
 func newCoordinatorClientTLS(cfg config.Config, tlsCfg *tls.Config) *http.Client {
-	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport := outbound.NewTransport()
 	if tlsCfg != nil {
 		// A copy per transport: net/http writes NextProtos into it.
 		transport.TLSClientConfig = tlsCfg.Clone()

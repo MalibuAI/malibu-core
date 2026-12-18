@@ -27,6 +27,8 @@ import (
 	"time"
 
 	"github.com/augstar/macprovider-ehbp"
+
+	"github.com/augstar/macprovider-gateway/internal/outbound"
 )
 
 const (
@@ -191,12 +193,7 @@ func newTEERouter(id *ehbp.Identity, cfg config, logger *slog.Logger) (*teeRoute
 		maxReq = defaultMaxRequestBytes
 	}
 
-	var baseTr *http.Transport
-	if defTr, ok := http.DefaultTransport.(*http.Transport); ok && defTr != nil {
-		baseTr = defTr.Clone()
-	} else {
-		baseTr = &http.Transport{}
-	}
+	baseTr := outbound.NewTransport()
 	baseTr.ResponseHeaderTimeout = headerTimeout
 
 	keyring, err := parseTEEKeyringJSON(cfg.RouteSnapshotPublicKeysJSON)

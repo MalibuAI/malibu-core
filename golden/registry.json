@@ -237,6 +237,7 @@
         "gateway/internal/router/stream_fsm.go",
         "gateway/internal/router/stream_line_reader.go",
         "gateway/cmd/tee-router/main.go",
+        "gateway/internal/outbound/transport.go",
         "gateway/cmd/tee-router/enclave_cache.go",
         "gateway/cmd/tee-router/keyfile_disk.go",
         "gateway/cmd/tee-router/keyfile_ramonly.go",
@@ -701,6 +702,7 @@
         "ehbp/middleware.go",
         "ehbp/tdx_binding.go",
         "gateway/cmd/tee-router/main.go",
+        "gateway/internal/outbound/transport.go",
         "gateway/cmd/tee-router/enclave_cache.go",
         "gateway/cmd/tee-router/keyfile_disk.go",
         "gateway/cmd/tee-router/keyfile_ramonly.go"

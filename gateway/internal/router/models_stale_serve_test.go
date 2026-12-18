@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/augstar/macprovider-gateway/internal/config"
+	"github.com/augstar/macprovider-gateway/internal/outbound"
 	"github.com/augstar/macprovider-gateway/internal/storage/sqlite"
 )
 
@@ -303,8 +304,11 @@ func TestCoordinatorBillingTransportWrapperWrapsBillingClient(t *testing.T) {
 		if withTLS && seenBase == http.DefaultTransport {
 			t.Fatalf("tls=%v: wrapper got the default transport instead of the client-certificate transport", withTLS)
 		}
-		if !withTLS && seenBase != http.DefaultTransport {
-			t.Fatalf("tls=%v: wrapper base = %T, want default transport", withTLS, seenBase)
+		if !withTLS {
+			base, ok := seenBase.(*http.Transport)
+			if !ok || base == http.DefaultTransport || base.MaxIdleConnsPerHost != outbound.MaxIdleConnsPerHost {
+				t.Fatalf("tls=%v: wrapper base = %T, want the pooled billing transport", withTLS, seenBase)
+			}
 		}
 		if s.coordinatorBillingTransport != wrapped {
 			t.Fatalf("tls=%v: billing transport not wrapped", withTLS)

@@ -115,9 +115,9 @@ type Server struct {
 	plansCatalogPayload      []byte
 	plansCatalogExpiresAt    time.Time
 	publicSpeed              publicSpeedCache
-	// coordinatorBillingTransport carries the coordinator client certificate
-	// for routed-billing calls when one is configured; nil otherwise
-	// (coordinator_tls.go).
+	// coordinatorBillingTransport is the pooled transport for routed and
+	// media billing calls, carrying the coordinator client certificate when
+	// one is configured (coordinator_tls.go).
 	coordinatorBillingTransport http.RoundTripper
 	// coordinatorBillingWrap, when set, wraps coordinatorBillingTransport
 	// (WithCoordinatorBillingTransportWrapper).

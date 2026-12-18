@@ -477,8 +477,8 @@ func TestSettlementJournalDefaults(t *testing.T) {
 	if cfg.Settlement.JournalMaxTotalBytes != 512<<20 {
 		t.Fatalf("JournalMaxTotalBytes=%d want 512MiB", cfg.Settlement.JournalMaxTotalBytes)
 	}
-	if cfg.Settlement.JournalRetentionHours != 168 {
-		t.Fatalf("JournalRetentionHours=%d want 168", cfg.Settlement.JournalRetentionHours)
+	if cfg.Settlement.JournalRetentionHours != 6 {
+		t.Fatalf("JournalRetentionHours=%d want 6", cfg.Settlement.JournalRetentionHours)
 	}
 	if cfg.Settlement.JournalRecoveryIntervalSeconds != 30 {
 		t.Fatalf("JournalRecoveryIntervalSeconds=%d want 30", cfg.Settlement.JournalRecoveryIntervalSeconds)

@@ -1,6 +1,6 @@
 {
-  "autotune_candidates_sha256": "45d190cee49bfb0181868f399ce841b42514cac461e5f11d1f1a390f320641c3",
-  "generated_at": "2026-12-16T07:16:01Z",
+  "autotune_candidates_sha256": "3616d60ffd0085434b1058cdd72429affa6c08b27f52445230aaae4b737f1e9d",
+  "generated_at": "2026-12-18T03:53:14Z",
   "models": [
     {
       "catalog_key": "deepseek/deepseek-v4-flash-abliterated",
@@ -249,6 +249,6 @@
     }
   ],
   "policy_version": "autotune-policy-v1",
-  "release_id": "published-2026-12-16-uncensored-weight-separation-v321",
+  "release_id": "published-2026-12-18-grok-4-7-reprice-v322",
   "schema_version": "macprovider.tier2-identity-binding.v1"
 }

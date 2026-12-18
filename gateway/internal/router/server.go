@@ -1099,6 +1099,7 @@ func (s *Server) buildModelsPayload(ctx context.Context, reqID string, r *http.R
 	// must not advertise capabilities.ehbp=false.
 	stripModelsEHBPCapability(body, s.cfg.Features.EHBP.Enabled)
 	normalizeModelsResponse(body)
+	annotateModelServingPrecision(body)
 	if authn.WalletSession != nil {
 		filterModelsForWalletSession(body, walletModelAllowlist(authn.WalletSession.Session))
 	}

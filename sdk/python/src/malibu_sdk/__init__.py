@@ -5,6 +5,7 @@ from .attestation import (
     MAX_ATTESTATION_BYTES,
     MAX_QUOTE_BYTES,
     MEASUREMENT_BYTES,
+    MALIBU_TEE_APP_IDENTITY,
     MALIBU_TEE_IMAGE_PINS,
     MEASUREMENT_HEX_LENGTH,
     REPORT_DATA_SIZE,
@@ -44,6 +45,12 @@ from .ehbp import (
     parse_ohttp_keys,
     seal_request_body,
 )
+from .event_log import (
+    MAX_EVENT_LOG_ENTRIES,
+    EventLogVerification,
+    parse_key_provider_payload,
+    verify_event_log,
+)
 from .errors import EHBPErrorCode, MalibuEHBPError
 from .hpke import (
     AEAD_ID_AES256_GCM,
@@ -82,6 +89,7 @@ __all__ = [
     "AsyncMalibuHTTPXTransport",
     "AsyncMalibuKeyManager",
     "AttestationPolicy",
+    "MALIBU_TEE_APP_IDENTITY",
     "MALIBU_TEE_IMAGE_PINS",
     "AttestationVerificationResult",
     "CachedKeyState",
@@ -93,6 +101,7 @@ __all__ = [
     "ENCAPSULATED_KEY_HEADER",
     "EXPORT_LABEL",
     "EXPORT_LENGTH",
+    "EventLogVerification",
     "HPKERecipient",
     "HPKESender",
     "HPKE_REQUEST_INFO",
@@ -108,6 +117,7 @@ __all__ = [
     "MAX_CHUNK_BYTES",
     "MAX_CONSECUTIVE_EMPTY_FRAMES",
     "MAX_DISCOVERY_BYTES",
+    "MAX_EVENT_LOG_ENTRIES",
     "MAX_KEY_TTL_S",
     "MAX_QUOTE_BYTES",
     "MEASUREMENT_BYTES",
@@ -131,10 +141,12 @@ __all__ = [
     "create_httpx_client",
     "derive_response_keys",
     "is_reserved_ehbp_header",
+    "parse_key_provider_payload",
     "parse_ohttp_keys",
     "seal_request_body",
     "setup_base_recipient",
     "setup_base_sender",
     "verify_attestation_bundle",
     "verify_dcap_quote",
+    "verify_event_log",
 ]

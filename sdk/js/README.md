@@ -83,6 +83,9 @@ malibu verify
 # Machine-readable JSON output (exits 0 if valid, 1 if failed):
 malibu verify --json
 
+# Require Malibu's app identity (image + app-id + KMS; stays valid across Malibu releases):
+malibu verify --require-app-identity
+
 # Pin a reviewed compose_hash, RTMR3 release, or Malibu's published CVM image pins:
 malibu verify --require-image-pins --expected-compose-hash <64-hex> --expected-rtmr3 <96-hex>
 
@@ -129,6 +132,18 @@ const fetch = createMalibuFetch({
 ```
 
 The current RTMR3 is shown on https://malibu.tech/verify and in `malibu-verify tee --json` ([MalibuAI/malibu-core](https://github.com/MalibuAI/malibu-core), `verify/`). To tie it to reviewed source, check the deployment's `app_compose.json` with `deploy/tee/verify_app_compose.py` (see `deploy/tee/README.md`). It changes with each release, so re-pin when Malibu deploys.
+
+### App identity (survives Malibu releases)
+
+`MALIBU_TEE_APP_IDENTITY` pins the image registers (MRTD, RTMR0-2) plus the dstack `app-id` and KMS `key-provider` id read from the replayed RTMR3 event log, and sets `requireAppIdentity`. Each event must appear exactly once in RTMR3, and its digest must match its payload. `appIdentityPinned` is then `true`.
+
+```ts
+import { MALIBU_TEE_APP_IDENTITY, createMalibuFetch } from "@malibu-ai/sdk";
+
+const fetch = createMalibuFetch({ attestationPolicy: MALIBU_TEE_APP_IDENTITY });
+```
+
+It proves the endpoint is a CVM of Malibu's app, on the reference dstack image, configured to take its keys from the pinned KMS (this rests on assumptions about the dstack image and the KMS, listed in APP-IDENTITY.md). It does not pin which Malibu release runs: that is whichever `compose_hash` the app's owner has authorized in that KMS, so `codeIdentityPinned` stays `false`. Add `expectedRtmr3` (or `expectedComposeHash` in `verifyMalibuProof`) for exact code identity. A dstack OS image upgrade changes MRTD and RTMR0-2, so this preset is opt-in. The rule and the reference values are in [`sdk/reference/`](../reference/APP-IDENTITY.md).
 
 An empty string is a malformed pin and fails verification; leave a field unset instead. `expectedConfinementHash` pins are checked against `report_data[32:64]`, which the guest supplies, so they never count toward code identity.
 

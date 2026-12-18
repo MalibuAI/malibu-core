@@ -104,6 +104,12 @@ whose TOML has `[serving]`:
 
 Consumers should treat any value they do not recognise as `unknown`.
 
+The gateway also lists these three fields on each `GET /v1/models` entry whose
+model has `[serving]` (SPEC-006 §5.3), and omits them otherwise. `model-verify
+-write` compiles them into `gateway/internal/config/serving_precision_gen.go`,
+which `make model-registry-check` drift-checks like the other generated files;
+a gateway redeploy publishes a changed declaration.
+
 `claims_sha256` deliberately does not cover `[serving]`. The live probe can't
 check precision, so a `verified` status must not appear to vouch for it.
 Updating a declaration also does not need a re-probe.

@@ -7395,10 +7395,15 @@
       "state": "pending",
       "implementation": [
         "gateway/internal/router/server.go:handleModels",
-        "gateway/internal/router/disclosure.go:makeTier1Disclosure"
+        "gateway/internal/router/disclosure.go:makeTier1Disclosure",
+        "gateway/internal/router/models_serving.go:annotateModelServingPrecision",
+        "gateway/internal/config/serving_precision.go:ServingPrecisionFor"
       ],
       "tests": [
-        "gateway/internal/router/server_test.go:TestModelsResponseIncludesTier1Disclosure"
+        "gateway/internal/router/server_test.go:TestModelsResponseIncludesTier1Disclosure",
+        "gateway/internal/router/models_serving_test.go:TestModelsResponseServingPrecision",
+        "gateway/internal/router/models_serving_test.go:TestAnnotateModelServingPrecision",
+        "gateway/internal/config/serving_precision_test.go:TestServingPrecisionFor"
       ],
       "journeys": [],
       "evidence": [],

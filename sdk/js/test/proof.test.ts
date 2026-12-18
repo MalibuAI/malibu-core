@@ -194,11 +194,12 @@ describe("verifyEventLog", () => {
     assert.deepEqual(res.rtmrMatched, [true, true, true, true]);
     assert.ok(res.reasons.some((r) => r.includes("SHA-384")));
 
-    // Tampered app-id payload must not be exposed when its SHA-384 digest does not match
+    // A tampered app-id payload fails the whole replay (every RTMR3 entry must
+    // reproduce its digest) and is never exposed.
     const badAppIdEntries = JSON.parse(eventLogJson) as Array<Record<string, unknown>>;
     badAppIdEntries[3]!.event_payload = "deadbeef".repeat(5);
     const badAppIdRes = await verifyEventLog(JSON.stringify(badAppIdEntries), measurements);
-    assert.equal(badAppIdRes.verified, true);
+    assert.equal(badAppIdRes.verified, false);
     assert.equal(badAppIdRes.appId, "");
   });
 

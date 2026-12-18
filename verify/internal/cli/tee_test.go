@@ -8,8 +8,11 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/augstar/macprovider/verify/internal/tee"
 )
@@ -136,5 +139,124 @@ func TestRunTEEMalformedBundleIsInvalid(t *testing.T) {
 	var res tee.Result
 	if err := json.Unmarshal(out.Bytes(), &res); err != nil || res.Status != tee.StatusInvalid || len(res.Checks) != 1 || res.Checks[0].Name != "bundle_format" {
 		t.Fatalf("--json: %v %s", err, out.String())
+	}
+}
+
+func TestRunTEEAppIdentityFlags(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "..", "sdk", "test-vectors", "tee-app-identity-corpus.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var corpus struct {
+		NowMS        int64           `json:"now_ms"`
+		OHTTPKeysHex string          `json:"ohttp_keys_hex"`
+		Bundle       json.RawMessage `json:"bundle"`
+	}
+	if err := json.Unmarshal(raw, &corpus); err != nil {
+		t.Fatal(err)
+	}
+	keys, err := hex.DecodeString(corpus.OHTTPKeysHex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prev := teeNow
+	teeNow = func() time.Time { return time.UnixMilli(corpus.NowMS).UTC() }
+	t.Cleanup(func() { teeNow = prev })
+
+	mux := http.NewServeMux()
+	mux.HandleFunc(tee.KeysPath, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/ohttp-keys")
+		_, _ = w.Write(keys)
+	})
+	mux.HandleFunc(tee.AttestationPath, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(corpus.Bundle)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	run := func(args ...string) (int, string) {
+		var out, errBuf bytes.Buffer
+		code := runTEEWithClient(append([]string{"--url", srv.URL}, args...), &out, &errBuf, srv.Client())
+		return code, out.String() + errBuf.String()
+	}
+
+	// The preset pins the Malibu image, app-id and key-provider: PARTIAL (TCB, exact code identity) but app identity pinned.
+	code, out := run("--require-app-identity", "--json")
+	if code != exitPartial {
+		t.Fatalf("--require-app-identity exit = %d, want %d: %s", code, exitPartial, out)
+	}
+	var res tee.Result
+	if err := json.Unmarshal([]byte(out), &res); err != nil {
+		t.Fatal(err)
+	}
+	if !res.AppIdentityPinned || res.CodeIdentityPinned || res.AppID != tee.MalibuAppID || res.KeyProviderID != tee.MalibuKeyProviderID {
+		t.Fatalf("unexpected result: %+v", res)
+	}
+	if !strings.Contains(out, `"app_identity_pinned": true`) || !strings.Contains(out, `"app_id": "`+tee.MalibuAppID+`"`) {
+		t.Fatalf("JSON field names: %s", out)
+	}
+
+	code, out = run("--require-app-identity")
+	if code != exitPartial || !strings.Contains(out, "app_identity: pinned") || !strings.Contains(out, "app_id:          "+tee.MalibuAppID) ||
+		!strings.Contains(out, "exact code identity not pinned: app identity is pinned") {
+		t.Fatalf("text output (exit %d): %s", code, out)
+	}
+
+	// Without app-identity flags the event log is not replayed and nothing is reported.
+	code, out = run("--json")
+	if code != exitPartial || strings.Contains(out, `"app_identity_pinned": true`) || strings.Contains(out, "event_log_replay") || strings.Contains(out, `"app_id"`) {
+		t.Fatalf("default run (exit %d): %s", code, out)
+	}
+
+	// Explicit pins override the preset.
+	if code, out = run("--require-app-identity", "--expected-app-id", strings.Repeat("ab", 20)); code != exitInvalid || !strings.Contains(out, "app-id does not match") {
+		t.Fatalf("wrong --expected-app-id exit = %d: %s", code, out)
+	}
+	if code, out = run("--require-app-identity", "--expected-mrtd", strings.Repeat("00", 48)); code != exitInvalid {
+		t.Fatalf("wrong --expected-mrtd exit = %d: %s", code, out)
+	}
+	// Caller-supplied app-identity pins that differ from the Malibu reference are called out.
+	if code, out = run("--require-app-identity"); strings.Contains(out, "NOTE:") || strings.Contains(out, "caller-supplied") {
+		t.Fatalf("preset run mentions caller-supplied pins (exit %d): %s", code, out)
+	}
+	if code, out = run("--require-app-identity", "--json"); strings.Contains(out, "app_identity_caller_pins") {
+		t.Fatalf("preset --json lists caller pins (exit %d): %s", code, out)
+	}
+	if code, out = run("--require-app-identity", "--expected-app-id", tee.MalibuAppID, "--expected-mrtd", strings.ToUpper(tee.MalibuImageMRTD)); code != exitPartial || strings.Contains(out, "NOTE:") {
+		t.Fatalf("reference-equal explicit pins (exit %d): %s", code, out)
+	}
+	code, out = run("--require-app-identity", "--expected-app-id", strings.Repeat("ab", 20), "--expected-rtmr1", strings.Repeat("00", 48))
+	if code != exitInvalid || !strings.Contains(out, "NOTE: app identity pinned to caller-supplied values, not Malibu's reference (--expected-rtmr1, --expected-app-id)") {
+		t.Fatalf("caller-supplied pins text (exit %d): %s", code, out)
+	}
+	code, out = run("--require-app-identity", "--expected-key-provider-id", "abcd", "--json")
+	var callerRes tee.Result
+	if err := json.Unmarshal([]byte(out), &callerRes); err != nil {
+		t.Fatalf("%v: %s", err, out)
+	}
+	if code != exitInvalid || len(callerRes.AppIdentityCallerPins) != 1 || callerRes.AppIdentityCallerPins[0] != "--expected-key-provider-id" ||
+		!strings.Contains(out, `"app_identity_caller_pins": [`) {
+		t.Fatalf("caller-supplied pins JSON (exit %d): %s", code, out)
+	}
+	// Without --require-app-identity there is no Malibu default to differ from.
+	if _, out = run("--expected-app-id", strings.Repeat("ab", 20)); strings.Contains(out, "NOTE:") {
+		t.Fatalf("NOTE without --require-app-identity: %s", out)
+	}
+
+	// App-id and key-provider without image pins: verified events, but app identity is not pinned.
+	if code, out = run("--expected-app-id", tee.MalibuAppID, "--expected-key-provider-id", tee.MalibuKeyProviderID, "--json"); code != exitPartial || strings.Contains(out, `"app_identity_pinned": true`) {
+		t.Fatalf("unpinned image exit = %d: %s", code, out)
+	}
+
+	// Malformed pins are usage errors.
+	for _, args := range [][]string{
+		{"--expected-app-id", strings.ToUpper(tee.MalibuAppID)},
+		{"--expected-app-id", "abcd"},
+		{"--expected-key-provider-id", "abc"},
+		{"--expected-key-provider-id", "ABCD"},
+	} {
+		if code, out := run(args...); code != exitUsage {
+			t.Fatalf("%v exit = %d, want %d: %s", args, code, exitUsage, out)
+		}
 	}
 }

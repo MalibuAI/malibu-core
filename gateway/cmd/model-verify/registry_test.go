@@ -302,7 +302,7 @@ func TestArtifactsDeterministicAndDriftChecked(t *testing.T) {
 	if !reflect.DeepEqual(a1, a2) {
 		t.Fatal("artifacts are not deterministic")
 	}
-	if errs := CheckArtifacts(root, a1); len(errs) != 6 {
+	if errs := CheckArtifacts(root, a1); len(errs) != 7 {
 		t.Fatalf("missing artifacts must be reported, got %v", errs)
 	}
 	if err := WriteArtifacts(root, a1); err != nil {
@@ -641,11 +641,33 @@ func TestServingIsPublishedButNotPartOfClaims(t *testing.T) {
 			}
 		}
 	}
+	// The gateway's /v1/models table carries the same values: the mixed list
+	// only for mixed, and no row for a model without [serving].
+	gen, err := BuildServingPrecisionGo(reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantRow := `"acme/widget-1": {Quantization: "mixed", Quantizations: []string{"fp8", "unknown"}, PrecisionSource: "unknown"},`
+	if !strings.Contains(string(gen), wantRow) {
+		t.Fatalf("generated serving table missing %s:\n%s", wantRow, gen)
+	}
+	if strings.Count(string(gen), "Quantization:") != 1 {
+		t.Fatalf("generated serving table must list only models with [serving]:\n%s", gen)
+	}
 
 	writeFile(t, root, "catalog/models/acme/widget-1.toml", validModelTOML+
 		"\n[serving]\nquantization = \"fp8\"\nprecision_source = \"published_weights\"\n")
 	if errs := loadAndValidate(t, root); len(errs) != 0 {
 		t.Fatalf("concrete serving must validate: %v", errs)
+	}
+	reg, _ = LoadRegistry(root)
+	gen, err = BuildServingPrecisionGo(reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantRow = `"acme/widget-1": {Quantization: "fp8", PrecisionSource: "published_weights"},`
+	if !strings.Contains(string(gen), wantRow) {
+		t.Fatalf("generated serving table missing %s:\n%s", wantRow, gen)
 	}
 }
 

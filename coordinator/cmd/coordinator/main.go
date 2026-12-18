@@ -308,14 +308,15 @@ func runCoordinator() (exitCode int) {
 	// listeners) runs. A deploy runs this with the new binary before it stops
 	// the live coordinator, so a release that cannot boot on the live feeds
 	// is refused while the running coordinator keeps serving.
+	// Config/feed-only checks that the start below repeats where it wires the
+	// affected components; every start (and --validate-boot) runs them here,
+	// before storage opens, so a release that would exit on them is refused
+	// before a deploy stops the live coordinator.
+	if err := validateBootPostStorageChecks(cfg, autotuneFeeds, autotuneCatalog != nil); err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
+		os.Exit(1)
+	}
 	if *validateBoot {
-		// Checks that a real start runs after opening storage but that need
-		// neither the database nor the network; run them here too so a
-		// release that would exit on them is refused before the stop.
-		if err := validateBootPostStorageChecks(cfg, autotuneFeeds, autotuneCatalog != nil); err != nil {
-			fmt.Fprintf(os.Stderr, "%v\n", err)
-			os.Exit(1)
-		}
 		fmt.Println("boot: ok")
 		return
 	}

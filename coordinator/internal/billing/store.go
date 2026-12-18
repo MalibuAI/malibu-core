@@ -796,6 +796,14 @@ CREATE INDEX IF NOT EXISTS idx_lqr_request_latest ON ledger_quarantine_resolutio
 	if err := EnsurePoolProvenRollup(ctx, s.db); err != nil {
 		return err
 	}
+	// After every table rebuild above: a rebuild of a source table drops its
+	// counter triggers, and this rebuilds the totals when any is missing.
+	if err := s.ensurePrepaidLedgerTotals(ctx); err != nil {
+		return err
+	}
+	if err := s.ensureSelfDealingLookupIndexes(ctx); err != nil {
+		return err
+	}
 	// Last: it fingerprints the payable view rebuilt above and must see every
 	// table rebuild that could have dropped its triggers.
 	if err := s.ensureProviderEarningsRollup(ctx); err != nil {

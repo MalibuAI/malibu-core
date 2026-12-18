@@ -264,6 +264,31 @@ UPDATE promo_credit_balances
 			}
 		}
 	}
+	// A routed or media settlement with no promo share writes no
+	// promo_credit_charges row: its charge row already holds the gross, every
+	// reader treats a missing row as zero promo, and its USDC is kept in
+	// prepaid_ledger_totals.unlogged_usdc_credits instead (SPEC-005 §2.1d item 2).
+	// An existing row (never expected: each request settles once) still
+	// accumulates, as before.
+	if promoCharge == 0 && (sourceType == "routed" || sourceType == "media") {
+		res, err := conn.ExecContext(ctx, `
+UPDATE promo_credit_charges
+   SET gross_credits = gross_credits + ?,
+       usdc_credits = usdc_credits + ?
+ WHERE account_id = ? AND request_id = ? AND source_type = ?`,
+			totalGross, usdcCharge, accountID, requestID, sourceType)
+		if err != nil {
+			return 0, 0, fmt.Errorf("promo credit charge log: %w", err)
+		}
+		if n, err := res.RowsAffected(); err != nil {
+			return 0, 0, fmt.Errorf("promo credit charge log: %w", err)
+		} else if n == 0 {
+			if err := addUnloggedUSDCTx(ctx, conn, accountID, usdcCharge); err != nil {
+				return 0, 0, err
+			}
+		}
+		return promoCharge, usdcCharge, nil
+	}
 	if _, err := conn.ExecContext(ctx, `
 INSERT INTO promo_credit_charges (account_id, request_id, source_type, gross_credits, promo_credits, usdc_credits, created_at_utc)
 VALUES (?, ?, ?, ?, ?, ?, ?)

@@ -1,7 +1,9 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.143 (2026-12-18, RFC 8628 device authorization)
+**Version:** 0.9.144 (2026-12-18, serving precision on `GET /v1/models`)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.54, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.144 (2026-12-18):** §5.3: each `GET /v1/models` entry whose catalog model has a `[serving]` table (SPEC-010 catalog, `catalog/models/**/*.toml`) carries top-level `quantization`, `quantizations` (only when `quantization` is `mixed`) and `precision_source`, the same values `catalog/dist/verified-models.json` publishes as `serving`. Entries without `[serving]` omit all three. The gateway sets them from a table that `model-verify -write` compiles from the catalog (`gateway/internal/config/serving_precision_gen.go`, drift-checked with the other generated artifacts) and drops any value the coordinator sends. They are upstream-declared, not measured, and name no supplier, checkpoint, endpoint or weights repository. `GET /v1/openrouter/models` is unchanged: its fixed `quantization` covers Mac-pool weights, which never have `[serving]`.
 
 **Change log v0.9.143 (2026-12-18, Related: MalibuAI/malibu-core#300):** Add `SPEC-006-R040` and §6.6a: RFC 8628 device authorization behind `features.device_auth` (default off; enable once every gateway colour runs this binary and the Console connect page is live). A CLI or agent calls `POST /v1/auth/device/start`, the buyer approves the shown code on the Console connect page (`POST /v1/auth/device/lookup` and `/approve`, bearer-authenticated), and the client's next `POST /v1/auth/device/poll` returns a new API key for the buyer's account exactly once. Only the SHA-256 of the device code is stored, and no key is stored: the poll that collects the key inserts it in the same transaction that deletes the authorization. Approving needs an unrestricted key (`SPEC-052-R006`), revoking the approving key withdraws the approval, accounts hold at most `max_active_keys_per_account` active keys, and `GET /v1/keys` labels device keys with their client.
 
@@ -1874,6 +1876,16 @@ The gateway MUST preserve the canonical model ID spelling returned by the coordi
 The `id` field returned by `/v1/models` reflects the model identifier as advertised by the serving provider binary. `/v1/models` may also expose catalog-known hash status and settlement-enforced receipt matching for covered enforce-mode traffic. Buyers SHOULD treat `id` as provider-reported and SHOULD NOT treat catalog or settlement fields as hardware attestation, runtime binary attestation, malicious-output prevention, private inference, or detection of a provider falsifying its own loaded-model hash measurement.
 
 Each model entry MUST include `compute_integrity`. Until live sanitized compute-integrity telemetry backs the buyer models surface, implementations MUST return `status: "unavailable"`, `mode: "unavailable"`, `live_telemetry_available: false`, and `settlement_effect: "not_evaluated"`. Implementations MUST NOT derive observing, warn-only, enforcing, quarantined, blocked, stale, or expired buyer-visible status from static SPEC text, package availability, binary presence, or configured intent alone. When a future live source is wired, labels MUST preserve the distinction between sampled/overt observation, warn-only telemetry, enforcement that can affect covered verified-model settlement and admission gates, quarantined/blocked states, and stale/expired evidence.
+
+(v0.9.144) Serving precision. An entry whose catalog model has a `[serving]` table MUST carry:
+
+| Field | Type | Values |
+| --- | --- | --- |
+| `quantization` | string | `bf16`, `fp16`, `fp8`, `fp4`, `mxfp4`, `int8`, `int4`, `gguf`, `unknown`, or `mixed` when serving upstreams disagree |
+| `quantizations` | string array, only when `quantization` is `mixed` | the distinct values, sorted; may include `unknown` |
+| `precision_source` | string | `declared`, `published_weights`, or `unknown` |
+
+An entry whose model has no `[serving]` table (Mac-pool models, media models, and routed models nobody has declared) MUST omit all three. The values MUST come only from the catalog `[serving]` table, the same source as `serving` in `catalog/dist/verified-models.json`; the gateway MUST drop these fields from coordinator entries. They are upstream-declared, not measured, and MUST NOT name a supplier, base checkpoint, endpoint or weights repository. Clients SHOULD treat an unrecognised value as `unknown`.
 
 Gateways MUST allowlist public model-entry fields and MUST replace upstream per-model `compute_integrity` with the gateway-approved unavailable object until a trusted live status source exists. A coordinator or cached snapshot MUST NOT be able to inject provider identifiers, raw prompt/output material, false live-telemetry flags, enforcement labels, or prohibited proof/attestation/private-inference claims into buyer-visible model entries.
 

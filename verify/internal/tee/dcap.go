@@ -665,7 +665,8 @@ func (m TDXMeasurements) field(pin string) string {
 // codeIdentityPins are the pins that together identify the TD image and app.
 var codeIdentityPins = []string{"expected_mrtd", "expected_rtmr0", "expected_rtmr1", "expected_rtmr2", "expected_rtmr3"}
 
-func checkMeasurementPins(res *Result, opts VerifyOptions, pass, fail func(name, detail string)) {
+// checkMeasurementPins returns the pins that matched the DCAP-verified quote.
+func checkMeasurementPins(res *Result, opts VerifyOptions, pass, fail func(name, detail string)) map[string]bool {
 	matched := map[string]bool{}
 	for _, p := range measurementPins(opts) {
 		if trimASCII(p.want) == "" {
@@ -692,6 +693,7 @@ func checkMeasurementPins(res *Result, opts VerifyOptions, pass, fail func(name,
 	for _, name := range codeIdentityPins {
 		res.CodeIdentityPinned = res.CodeIdentityPinned && matched[name]
 	}
+	return matched
 }
 
 // keyBindingChecks run before the quote is checked; all must pass, and

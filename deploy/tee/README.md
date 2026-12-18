@@ -567,8 +567,11 @@ All four steps are required; each proves one link of the chain.
    `tcb_info.event_log` into RTMR3 and confirm it equals the quoted RTMR3;
    confirm the `compose-hash` event equals the value from step 2; pin MRTD /
    RTMR0-3 with `macprovider-verify tee` (`expected_rtmr3`, …).
-   `macprovider-verify tee` verifies the quote and pins RTMRs. It does not
-   replay the event log itself. Run it with `--url` set to the public
+   `macprovider-verify tee` verifies the quote and pins RTMRs. With
+   `--require-app-identity` it also replays the event log and pins the
+   image registers, app-id and KMS key-provider id
+   (`sdk/reference/APP-IDENTITY.md`); it does not compare or print the
+   `compose-hash`, so the check against step 2 above stays manual. Run it with `--url` set to the public
    gateway: it reads `/.well-known/hpke-keys` and `/v1/ehbp/attestation`
    from that one URL (give the bare origin: the CLI appends the paths, so a
    query string in `--url` does not work), and the gateway passes both
@@ -579,6 +582,39 @@ All four steps are required; each proves one link of the chain.
 
 Recommended repository setting: squash-only merges into `main`, so that the
 first-parent chain is exactly the sequence of reviewed PRs.
+
+## Publishing reference values
+
+`sdk/reference/malibu-tee-reference.json` holds the values buyers pin with
+`MALIBU_TEE_IMAGE_PINS` and `MALIBU_TEE_APP_IDENTITY` (rule:
+`sdk/reference/APP-IDENTITY.md`). An ordinary release (a new `compose_hash`)
+changes none of them. Update them when one of these changes:
+
+- **dstack OS image** (MRTD, RTMR0-2), e.g. a Phala image upgrade;
+- **app-id**: a new app, not an upgrade of the existing CVM;
+- **KMS** (key-provider id): also changes `kms-key-provider-id.txt`.
+
+Steps, before buyers depend on the new values:
+
+1. Read the new values from a CVM already on the new image, app or KMS:
+   `malibu verify --url <origin> --json` prints `measurements` and
+   `eventLog.appId` / `eventLog.keyProviderId`. That is trust on first use:
+   before committing new image values, check MRTD and RTMR0-2 against the
+   measurements dstack / Phala publish for that OS image release (for example
+   computed with `dstack-mr` from the published image), and the key-provider
+   id against `kms-key-provider-id.txt` review.
+2. In one PR, update the reference file, the SDK and verifier constants
+   (`sdk/js/src/attestation.ts`, `sdk/python/src/malibu_sdk/attestation.py`,
+   `verify/internal/tee`) and, for a KMS change, `kms-key-provider-id.txt`.
+   The parity tests in each package fail until all of them agree.
+3. Rebuild the shared corpus from a fresh capture of the new endpoint:
+   `python3 sdk/reference/build_corpus.py <bundle.json> <hpke-keys> <now-ms>`
+   (the public `/v1/ehbp/attestation` body and `/.well-known/hpke-keys`).
+4. Update the reference values on malibu.tech/verify (MalibuAI/malibu,
+   `verify/index.html` and `network/index.html`).
+5. Release the SDKs and `malibu-verify`. Releases with the old values fail
+   `--require-app-identity` / `MALIBU_TEE_APP_IDENTITY` against the new CVM,
+   so announce the change with the release.
 
 ## Known limits
 

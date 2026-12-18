@@ -38,6 +38,7 @@ Verify options:
   --expected-rtmr3 <hex96>           Fail unless quote RTMR3 equals this 96-hex digest
   --expected-mrconfigid <hex96>      Fail unless quote MRCONFIGID equals this 96-hex digest
   --require-image-pins               Fail unless MRTD and RTMR0-2 match MALIBU_TEE_IMAGE_PINS
+  --require-app-identity             Fail unless Malibu's app identity matches (image + app-id + KMS; survives releases)
   -h, --help                         Show this help message
 `;
 
@@ -53,6 +54,7 @@ interface ParsedVerifyArgs {
   readonly expectedRtmr3?: string;
   readonly expectedMrConfigId?: string;
   readonly requireImagePins: boolean;
+  readonly requireAppIdentity: boolean;
 }
 
 function parseVerifyArgs(args: readonly string[]): ParsedVerifyArgs {
@@ -61,6 +63,7 @@ function parseVerifyArgs(args: readonly string[]): ParsedVerifyArgs {
   let noColor = false;
   let noAccount = false;
   let requireImagePins = false;
+  let requireAppIdentity = false;
   let baseURL: string | undefined;
   let timeoutMs: number | undefined;
   let expectedComposeHash: string | undefined;
@@ -111,6 +114,8 @@ function parseVerifyArgs(args: readonly string[]): ParsedVerifyArgs {
       i++;
     } else if (arg === "--require-image-pins") {
       requireImagePins = true;
+    } else if (arg === "--require-app-identity") {
+      requireAppIdentity = true;
     } else {
       throw new Error(`unknown option: ${arg}`);
     }
@@ -122,6 +127,7 @@ function parseVerifyArgs(args: readonly string[]): ParsedVerifyArgs {
     noColor,
     noAccount,
     requireImagePins,
+    requireAppIdentity,
     baseURL,
     timeoutMs,
     expectedComposeHash,
@@ -180,6 +186,7 @@ export async function runMalibuCli(
     expectedComposeHash: parsed.expectedComposeHash,
     expectedMrConfigId: parsed.expectedMrConfigId,
     requireImagePins: parsed.requireImagePins,
+    requireAppIdentity: parsed.requireAppIdentity,
     timeoutMs: parsed.timeoutMs,
     apiKey: parsed.noAccount ? undefined : env.MALIBU_API_KEY,
     fetch: io.fetch,

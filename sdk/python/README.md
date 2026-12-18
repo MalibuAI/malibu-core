@@ -106,6 +106,18 @@ The SDKs accept only these TD attribute bits: SEPT_VE_DISABLE (28), PKS (30), KL
 
 For local unattested development servers on loopback (`http://127.0.0.1:...` or `http://localhost:...`), pass `verify_attestation=False`.
 
+### App identity (`MALIBU_TEE_APP_IDENTITY`)
+
+`MALIBU_TEE_APP_IDENTITY` pins Malibu's app rather than one release: MRTD and RTMR0-2 (the reference dstack image), plus the dstack `app-id` and KMS `key-provider` id that the image writes into RTMR3, with `require_app_identity=True`. The SDK replays the attestation's `event_log` with SHA-384, requires it to reproduce RTMR0-3 of the DCAP-verified quote, and requires exactly one digest-verified `compose-hash`, `app-id` and `key-provider` event. `app_identity_pinned` is `True` only when all of that holds and both ids match; the verified ids are returned as `app_id` and `key_provider_id`. The event log is read only when an app-identity field is set, so other policies behave as before.
+
+```python
+from malibu_sdk import MALIBU_TEE_APP_IDENTITY, create_httpx_client
+
+http_client = create_httpx_client(attestation_policy=MALIBU_TEE_APP_IDENTITY)
+```
+
+It proves the endpoint is a CVM of Malibu's app, on the reference dstack image, configured to take its keys from the pinned KMS (this rests on assumptions about the dstack image and the KMS, listed in APP-IDENTITY.md). It does not prove which release runs: the compose hashes that app's owner has authorized in that KMS decide that, not the client, so `code_identity_pinned` stays `False`. Add an RTMR3 pin for exact code identity. It is opt-in: a dstack OS image upgrade changes MRTD/RTMR0-2. Rule and reference values: `sdk/reference/APP-IDENTITY.md` and `sdk/reference/malibu-tee-reference.json`.
+
 ## Security Properties & Trust Model
 
 - RFC 9180 HPKE (`DHKEM(X25519, HKDF-SHA256)` / `HKDF-SHA256` / `AES-256-GCM`) request encryption and derived `AES-256-GCM` streaming response decryption with authenticated end-of-stream framing.

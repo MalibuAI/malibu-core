@@ -19,6 +19,8 @@ const defaultCoordinatorConfigPath = "coordinator/dist/coordinator.yaml"
 
 const maxCoordinatorConfigBytes = 4 << 20
 
+// routedKeyRe is the coordinator's own rule for routed keys (lowercase,
+// trimmed); parity compares keys lowercased, so a valid key always matches.
 var routedKeyRe = regexp.MustCompile(`^[a-z0-9][a-z0-9._/-]*$`)
 
 // LoadRoutedRateCardKeys returns the row keys of billing.routed_rate_card in a
@@ -67,6 +69,10 @@ func parseRoutedRateCardKeys(raw []byte) ([]string, error) {
 		switch {
 		case indent == 0:
 			inBilling, inRouted = body == "billing:", false
+		case inBilling && !inRouted && indent != 2 && strings.HasPrefix(body, "routed_rate_card:"):
+			// A reindented card would otherwise read as zero rows and show up
+			// later as unpriced models; name the real cause instead.
+			return nil, fmt.Errorf("billing.routed_rate_card: expected at indent 2, found at indent %d", indent)
 		case inBilling && indent == 2:
 			inRouted = false
 			if strings.HasPrefix(body, "routed_rate_card:") {

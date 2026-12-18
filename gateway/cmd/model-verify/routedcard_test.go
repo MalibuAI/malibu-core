@@ -46,6 +46,7 @@ settlement:
 		"flow mapping":  "billing:\n  routed_rate_card: {a/b: {}}\n",
 		"inline entry":  "billing:\n  routed_rate_card:\n    a/b: {}\n",
 		"two cards":     "billing:\n  routed_rate_card: {}\n  routed_rate_card: {}\n",
+		"reindented":    "billing:\n    routed_rate_card:\n      a/b:\n",
 	} {
 		if _, err := parseRoutedRateCardKeys([]byte(doc)); err == nil {
 			t.Fatalf("%s: expected an error", name)

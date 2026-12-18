@@ -16,6 +16,15 @@ import (
 // shipped signed feeds, every routed row that overlaps rewards.rate_card is
 // identical to it, and the effective rate table (RateTableDigest) is the same
 // with and without the routed card, so installing it changes no price.
+//
+// routedOnlyRows are rows priced only in billing.routed_rate_card (no
+// rewards.rate_card row). They add a price instead of handing one off, so
+// they are left out of the digest comparison; every other routed row must
+// still be price neutral.
+var routedOnlyRows = map[string]bool{
+	"deepseek-v4.1-flash-1214-uncensored-tee": true,
+}
+
 func TestDistRoutedRateCardIsPriceNeutralHandoff(t *testing.T) {
 	raw, err := os.ReadFile("../../dist/coordinator.yaml")
 	if err != nil {
@@ -56,12 +65,27 @@ func TestDistRoutedRateCardIsPriceNeutralHandoff(t *testing.T) {
 	if err := ValidateRoutedRateCardAgainstFeeds(feeds, doc.Billing.RoutedRateCard, doc.Rewards.RateCard); err != nil {
 		t.Fatalf("boot/SIGHUP check refuses the tracked routed card: %v", err)
 	}
+	handoff := make(config.RoutedRateCard, len(doc.Billing.RoutedRateCard))
+	for key, routed := range doc.Billing.RoutedRateCard {
+		if routedOnlyRows[key] {
+			if _, ok := doc.Rewards.RateCard[key]; ok {
+				t.Fatalf("routed-only row %s also has a rewards.rate_card row", key)
+			}
+			continue
+		}
+		handoff[key] = routed
+	}
+	for key := range routedOnlyRows {
+		if _, ok := doc.Billing.RoutedRateCard[key]; !ok {
+			t.Fatalf("routed-only row %s is not in billing.routed_rate_card; drop it from routedOnlyRows", key)
+		}
+	}
 	rewards := billing.RewardsConfig{RateCard: doc.Rewards.RateCard}
 	before, err := billing.RateTableDigest(rewards)
 	if err != nil {
 		t.Fatal(err)
 	}
-	after, err := billing.RateTableDigest(billing.EffectiveRewardsConfig(rewards, doc.Billing.RoutedRateCard))
+	after, err := billing.RateTableDigest(billing.EffectiveRewardsConfig(rewards, handoff))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -24,7 +24,7 @@ client = OpenAI(
 )
 
 resp = client.chat.completions.create(
-    model="deepseek-v4.1-flash-uncensored-tee",
+    model="deepseek-v4.1-flash-1214-uncensored-tee",
     messages=[{"role": "user", "content": "Summarize confidential computing in two sentences."}],
 )
 print(resp.choices[0].message.content)
@@ -70,7 +70,7 @@ client = Anthropic(
 )
 
 msg = client.messages.create(
-    model="deepseek-v4.1-flash-uncensored-tee",
+    model="deepseek-v4.1-flash-1214-uncensored-tee",
     max_tokens=256,
     messages=[{"role": "user", "content": "Hello from an encrypted channel."}],
 )

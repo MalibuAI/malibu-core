@@ -341,6 +341,9 @@ func (s *Server) serveMergedRateCard(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	header, body, ok, fetch := s.resolveRateCardBody(r)
+	if !ok && r.Context().Err() != nil {
+		return // the client went away; not a coordinator error
+	}
 	if !ok {
 		s.writeFetchedPublicFeed(w, r, fetch, "coordinator_rate_card_error", "Coordinator rate-card error")
 		return
@@ -490,6 +493,9 @@ func (s *Server) serveDerivedRateCardView(w http.ResponseWriter, r *http.Request
 		return
 	}
 	mergedHeader, rawBody, ok, fetch := s.resolveRateCardBody(r)
+	if !ok && r.Context().Err() != nil {
+		return // the client went away; not a coordinator error
+	}
 	if !ok {
 		s.writeFetchedPublicFeed(w, r, fetch, "coordinator_rate_card_error", "Coordinator rate-card error")
 		return

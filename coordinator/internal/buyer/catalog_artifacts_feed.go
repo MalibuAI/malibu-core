@@ -415,7 +415,9 @@ func ContentRejectedCatalogArtifacts(feeds AutotuneFeeds) []string {
 	}
 	var feed catalogArtifactsFeed
 	if err := decodeStrictJSON(feeds.CatalogArtifactsJSON, &feed); err != nil {
-		return nil
+		// Fail closed: a feed that cannot be checked is reported, never
+		// treated as having no breaches.
+		return []string{fmt.Sprintf("catalog artifacts feed could not be checked: %v", err)}
 	}
 	var out []string
 	for _, key := range sortedKeys(feed.Models) {

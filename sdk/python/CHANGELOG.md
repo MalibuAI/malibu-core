@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- **Behaviour change:** the key manager now sends `keys_query` (for example
+  `model=...`) on the attestation request as well as the key request, so the
+  verified quote belongs to the same route as the key.
+
 ## 0.1.0
 
 First release on PyPI.

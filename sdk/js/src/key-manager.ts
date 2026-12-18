@@ -246,7 +246,10 @@ export class MalibuKeyManager {
     let attestation: AttestationVerificationResult | null = null;
 
     if (this.verifyAttestation) {
-      const attResp = await this.fetchDiscovery(ATTESTATION_PATH, "");
+      // Same query as key discovery: the gateway picks both the keys and the
+      // attestation bundle by ?model=, so a model's key is checked against
+      // that model's own TEE route, never the default route's quote.
+      const attResp = await this.fetchDiscovery(ATTESTATION_PATH, this.keysQuery);
       if (attResp.status !== 200) {
         try {
           await attResp.body?.cancel();

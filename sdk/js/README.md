@@ -71,6 +71,43 @@ const openai = await createOpenAI({ apiKey: process.env.MALIBU_API_KEY });
 const anthropic = await createAnthropic({ apiKey: process.env.MALIBU_API_KEY });
 ```
 
+## Local proxy for coding agents (`malibu proxy`)
+
+Tools that only speak plain OpenAI or Anthropic HTTP (Claude Code, Cline, OpenCode and other OpenAI-compatible agents) can send their requests encrypted to Malibu's attested TEE router through a local proxy:
+
+```bash
+export MALIBU_API_KEY=...   # or put the key in ~/.config/malibu/api_key (chmod 600; honours $XDG_CONFIG_HOME)
+npx @malibu-ai/sdk proxy    # listens on http://127.0.0.1:8473
+```
+
+Claude Code (point every model slot at a TEE model, so no request falls back to a model the proxy refuses):
+
+```bash
+M=deepseek/deepseek-v4.1-flash-uncensored-tee
+ANTHROPIC_BASE_URL=http://127.0.0.1:8473 ANTHROPIC_AUTH_TOKEN=unused \
+ANTHROPIC_MODEL=$M ANTHROPIC_SMALL_FAST_MODEL=$M ANTHROPIC_DEFAULT_HAIKU_MODEL=$M \
+ANTHROPIC_DEFAULT_SONNET_MODEL=$M ANTHROPIC_DEFAULT_OPUS_MODEL=$M claude
+```
+
+OpenAI-compatible tools: base URL `http://127.0.0.1:8473/v1`, any API key when the proxy has one configured, and a TEE model.
+
+What the proxy does:
+
+- Before it uses a model's key, it fetches that model's keys and TDX attestation (`?model=`) and verifies them itself, by default with `MALIBU_TEE_APP_IDENTITY` (`--hardware-only` checks only that the key is held by genuine TDX hardware, not that the machine runs Malibu's code). It refuses to start if the default route does not verify.
+- It seals every `POST /v1/chat/completions` body with RFC 9458 EHBP and decrypts the reply, streaming included. `POST /v1/messages` (Anthropic) is converted to chat completions on your machine, then sealed; the reply is converted back, including streaming events, tool use and thinking. Non-streaming replies are authenticated in full before they are returned; a streaming frame that fails to authenticate drops the connection.
+- It never sends a prompt unsealed. Models without an attested TEE route and unknown paths are refused locally, and `/v1/messages/count_tokens` is answered locally with an estimate. `GET /v1/models` (no prompt) is relayed over TLS.
+- Every response carries `X-Malibu-Proxy`, for example `v=1; ehbp=rfc9458; attestation=client-verified; identity=app; response=sealed`:
+  - `attestation=client-verified` means the proxy itself verified the route's quote; `identity=app` (Malibu's app identity pinned), `hardware` (`--hardware-only`) or `custom` says against what.
+  - `response=sealed` means the reply carried an EHBP response nonce (streams are authenticated frame by frame as they arrive); `plaintext-error` marks a gateway error that was not sealed; `local` marks a reply the proxy wrote itself (refusals, `count_tokens`, `/healthz`), and `/v1/models` is marked `ehbp=none; attestation=none`.
+  - `converted=anthropic-messages` marks a converted Anthropic request.
+  - The gateway's own `X-Malibu-TEE` header is passed through unchanged; ignore keys and values you do not recognise.
+- It binds to `127.0.0.1` or `::1` only, refuses requests that carry `Origin` or `Sec-Fetch-Site` (web pages, including browser-based clients) and requests whose `Host` is not this loopback address (DNS rebinding), and logs one line per request (method, route, model, status, time), never bodies, prompts or keys.
+- With `MALIBU_API_KEY` or the key file set, that key replaces whatever credential the client sends, and any local process or user on the machine that can reach the port can spend it. Without one, only a Malibu key (`mp_...`) sent by the client is forwarded; other credentials are refused locally and never leave the machine.
+
+What it does not prove: the TDX quote covers the TEE router that decrypts the request. The router's onward connection to the model server is TLS and is not measured, and Intel TCB level and revocation are not checked offline (`tcbStatus` is `not_evaluated`).
+
+Cursor reportedly sends custom-base-URL requests from its own servers rather than from your machine, so it would not reach a proxy on `127.0.0.1`.
+
 ## Terminal Proof Card (`malibu verify`)
 
 Run a live cryptographic verification card directly from your terminal (works standalone via `npx` or installed globally/locally):

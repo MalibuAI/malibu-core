@@ -142,6 +142,13 @@ web verifier. Verification is offline: it uses only the quote and a pinned
 Intel SGX Root CA (DER SHA-256
 `44a0196b2b99f889b8e149e95b807a350e7424964399e885a7cbb8ccfab674d3`).
 
+The gateway selects both the served keys (`/.well-known/hpke-keys`) and the
+attestation bundle by the same model selector (`?model=` or `X-Malibu-Model`,
+else the default model), and answers 404 for a model without a TEE route.
+A client that verifies a model's route therefore fetches both with the same
+selector, so the quote it checks binds the key it encrypts to. The SDKs'
+`keysQuery` / `keys_query` and `malibu proxy` do this.
+
 - **SPEC-054-R006**: A verifier MUST report `quote_signature_verified: true`
   (and report the quote's measurements, PCK root and `tcb_status`) only when
   every check below passes, the quote's `report_data` equals the bundle's

@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- **`malibu proxy`**: a local EHBP proxy on 127.0.0.1 for coding agents. It
+  verifies each model's TDX attestation, seals OpenAI chat completions, and
+  converts Anthropic `/v1/messages` (streaming, tools, thinking) to chat
+  completions before sealing, so Claude Code works through it. API:
+  `startMalibuProxy`, `readMalibuApiKeyFile`, `PROXY_STATUS_HEADER`.
+- **Behaviour change:** `MalibuKeyManager` now sends `keysQuery` (for example
+  `model=...`) on the attestation request as well as the key request, so the
+  verified quote belongs to the same route as the key.
+
 ## 0.3.0
 
 - **App identity pin.** New `MALIBU_TEE_APP_IDENTITY` preset and

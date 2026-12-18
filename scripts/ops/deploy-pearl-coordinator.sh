@@ -948,7 +948,10 @@ run_new_coordinator_check() {
 boot_check_rc=0
 boot_check_out="$(run_new_coordinator_check --validate-boot 2>&1)" || boot_check_rc=$?
 if [ "$boot_check_rc" -ne 0 ]; then
-  if grep -q 'flag provided but not defined: -validate-boot' <<<"$boot_check_out"; then
+  # Only Go's flag parser reports an unknown flag this way: the exact line,
+  # with exit status 2, before any boot check has run.
+  if [ "$boot_check_rc" -eq 2 ] &&
+    grep -qx 'flag provided but not defined: -validate-boot' <<<"$boot_check_out"; then
     if [ "$allow_config_only_check" != "1" ]; then
       echo "[deploy-pearl-coordinator] ERROR: $tag predates --validate-boot; re-run with --allow-config-only-check to deploy it with only --validate-config; nothing was stopped" >&2
       exit 1

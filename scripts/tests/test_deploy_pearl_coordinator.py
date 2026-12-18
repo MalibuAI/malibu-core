@@ -1123,8 +1123,31 @@ class RemoteRolloutExecutionTest(unittest.TestCase):
             )
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn("CRITICAL: DB rollback aborted", proc.stderr)
+            self.assertIn("backup verification failed", proc.stderr)
             state = json.loads(pathlib.Path(str(h["state_file"])).read_text(encoding="utf-8"))
             self.assertEqual(state["macprovider-coordinator.service"]["active"], "inactive")
+            # Nothing was renamed into place: the live DB is still the mutated
+            # one, and no staged copy is left behind.
+            conn = sqlite3.connect(str(db_path))
+            val = conn.execute("SELECT val FROM items WHERE id=1").fetchone()[0]
+            conn.close()
+            self.assertEqual(val, "mutated_by_bad_release")
+            self.assertFalse((db_path.parent / (db_path.name + ".restore.tmp")).exists())
+
+    def test_boot_failure_that_quotes_the_flag_error_is_not_treated_as_an_old_binary(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            h = self._prepare_harness(pathlib.Path(tmp), db_journal_mode="WAL", hold_stats_sidecar=False)
+            self._replace_new_coordinator(
+                h,
+                "#!/bin/sh\n"
+                'if [ "$1" = "--validate-boot" ]; then echo "autotune feeds: note flag provided but not defined: -validate-boot" >&2; exit 1; fi\n'
+                'if [ "$1" = "--validate-config" ]; then echo "config: ok"; exit 0; fi\n'
+                "echo 'v1.0.1'\n",
+            )
+            proc = self._run_remote(h, allow_config_only=True)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertNotIn("predates --validate-boot", proc.stderr)
+            self.assertIn("nothing was stopped", proc.stderr)
 
     def _replace_new_coordinator(self, h: dict[str, object], body: str) -> None:
         stage = h["stage"]

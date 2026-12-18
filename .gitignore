@@ -102,3 +102,6 @@ catalog/autotune/release.json.sig
 
 # local gateway build output
 /gateway/gateway
+
+# local go build output
+/gateway/cmd/gateway/gateway

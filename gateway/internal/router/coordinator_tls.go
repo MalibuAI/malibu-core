@@ -3,6 +3,7 @@ package router
 import (
 	"crypto/tls"
 	"fmt"
+	"net/http"
 )
 
 // WithCoordinatorTLSConfig hands New the coordinator TLS client configuration
@@ -12,6 +13,41 @@ import (
 func WithCoordinatorTLSConfig(cfg *tls.Config) Option {
 	return func(s *Server) {
 		s.coordinatorTLS = cfg
+	}
+}
+
+// WithCoordinatorBillingTransportWrapper wraps the transport of the
+// routed-billing client (admit, close, FLOP proofs) and of the longer-timeout
+// billing calls. cmd/gateway uses it to put them behind the same
+// coordinator retry transport as the main coordinator client, so a
+// coordinator restart of a few seconds does not fail routed and TEE
+// requests. The wrapper must only retry what is safe to re-send.
+func WithCoordinatorBillingTransportWrapper(wrap func(http.RoundTripper) http.RoundTripper) Option {
+	return func(s *Server) {
+		s.coordinatorBillingWrap = wrap
+	}
+}
+
+// wrapCoordinatorBillingTransport applies the billing transport wrapper, if
+// any, to the billing transport (the client-certificate transport, else the
+// default transport) and hands the result to the routed-billing client.
+func (s *Server) wrapCoordinatorBillingTransport() {
+	if s.coordinatorBillingWrap == nil {
+		return
+	}
+	base := s.coordinatorBillingTransport
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	wrapped := s.coordinatorBillingWrap(base)
+	if wrapped == nil {
+		return
+	}
+	s.coordinatorBillingTransport = wrapped
+	if s.routerBackend != nil && s.routerBackend.billingClient != nil {
+		cloned := *s.routerBackend.billingClient
+		cloned.Transport = wrapped
+		s.routerBackend.billingClient = &cloned
 	}
 }
 
@@ -49,4 +85,14 @@ func (s *Server) applyCoordinatorClientCert() {
 		cloned.Transport = tr
 		s.routerBackend.billingClient = &cloned
 	}
+}
+
+// CoordinatorBillingTransport returns the transport the routed and media
+// billing clients use for coordinator calls, so wiring tests can check that
+// the billing transport wrapper was applied.
+func (s *Server) CoordinatorBillingTransport() http.RoundTripper {
+	if s.routerBackend != nil && s.routerBackend.billingClient != nil && s.routerBackend.billingClient.Transport != nil {
+		return s.routerBackend.billingClient.Transport
+	}
+	return s.coordinatorBillingTransport
 }

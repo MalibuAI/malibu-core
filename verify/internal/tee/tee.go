@@ -6,7 +6,8 @@
 // PCK certificate chain against a pinned Intel SGX Root CA, and TD policy (see
 // dcap.go and pckcert.go; SPEC-054-R006), checks constant-time `report_data`
 // binding (`SHA256(ohttp-keys) || confinement_hash`), and can pin TD
-// measurements. `Result.QuoteSignatureVerified` is true only when the full DCAP
+// measurements. On request it replays the event log and pins the Malibu app
+// identity (eventlog.go, sdk/reference/APP-IDENTITY.md). `Result.QuoteSignatureVerified` is true only when the full DCAP
 // chain verified. TCB level, QE Identity TCB levels, and PCK CRL collateral
 // from Intel PCS are not evaluated (`tcb_status: not_evaluated`), so a passing
 // result is reported as PARTIAL until that and code-identity pins are in place.
@@ -82,8 +83,19 @@ type VerifyOptions struct {
 	ExpectedMRConfigID    string
 	ExpectedMROwner       string
 	ExpectedMROwnerConfig string
-	RequireAttested       bool
-	RequireRAMOnlyKey     bool
+	// ExpectedAppID (40 lowercase hex) and ExpectedKeyProviderID (lowercase
+	// hex) pin the dstack app-id and KMS key-provider id read from the
+	// replayed RTMR3 event log (sdk/reference/APP-IDENTITY.md). Together with
+	// ExpectedMRTD and ExpectedRTMR[0:3] they give Result.AppIdentityPinned,
+	// which stays valid across Malibu releases. Empty means unset; the event
+	// log is replayed only when one of these or RequireAppIdentity is set.
+	ExpectedAppID         string
+	ExpectedKeyProviderID string
+	// RequireAppIdentity fails closed unless Result.AppIdentityPinned (see
+	// MalibuAppIdentityOptions).
+	RequireAppIdentity bool
+	RequireAttested    bool
+	RequireRAMOnlyKey  bool
 	// AllowUnsignedQuote downgrades a failed Intel DCAP check to an advisory
 	// result. The zero value requires a DCAP-verified quote whenever a quote
 	// is checked.
@@ -141,10 +153,25 @@ type Result struct {
 	TCBStatus              string           `json:"tcb_status,omitempty"`
 	// CodeIdentityPinned is true when MRTD and RTMR0-3 were all pinned and
 	// matched a DCAP-verified quote.
-	CodeIdentityPinned bool          `json:"code_identity_pinned"`
-	Limitations        []string      `json:"limitations,omitempty"`
-	Checks             []CheckResult `json:"checks"`
-	Reasons            []string      `json:"reasons,omitempty"`
+	CodeIdentityPinned bool `json:"code_identity_pinned"`
+	// AppIdentityPinned is true when MRTD, RTMR0-2, the app-id and the KMS
+	// key-provider id were all pinned and matched the DCAP-verified quote and
+	// its replayed event log. It does not pin which release (compose_hash)
+	// runs and never sets CodeIdentityPinned.
+	AppIdentityPinned bool `json:"app_identity_pinned"`
+	// AppID / KeyProviderID come from the replayed event log; empty unless
+	// app identity was requested and the event log verified.
+	AppID         string `json:"app_id,omitempty"`
+	KeyProviderID string `json:"key_provider_id,omitempty"`
+	// AppIdentityCallerPins lists the app-identity pin flags (for example
+	// "--expected-app-id") whose caller-supplied value differs from the Malibu
+	// reference value. Set only by the CLI under --require-app-identity: when
+	// non-empty, app identity was pinned to the caller's values, not Malibu's
+	// reference.
+	AppIdentityCallerPins []string      `json:"app_identity_caller_pins,omitempty"`
+	Limitations           []string      `json:"limitations,omitempty"`
+	Checks                []CheckResult `json:"checks"`
+	Reasons               []string      `json:"reasons,omitempty"`
 }
 
 // ParseTDXQuoteReportData extracts the 64-byte report_data and quote version
@@ -268,7 +295,10 @@ func Verify(ohttpKeys []byte, bundle AttestationBundle, opts VerifyOptions) Resu
 	}
 
 	// 6b. Optional pinned TD measurements (only from a DCAP-verified quote)
-	checkMeasurementPins(&res, opts, pass, fail)
+	matchedPins := checkMeasurementPins(&res, opts, pass, fail)
+
+	// 6c. Optional app identity: image pins + replayed RTMR3 app-id and key-provider
+	checkAppIdentity(&res, bundle, opts, matchedPins, pass, fail)
 
 	// 7. RAM-only HPKE key policy
 	if opts.RequireRAMOnlyKey {

@@ -32,6 +32,8 @@ func runTEEWithClient(args []string, stdout, stderr io.Writer, httpClient *http.
 	var expectedMRTD string
 	var expectedRTMR [4]string
 	var expectedMRConfigID, expectedMROwner, expectedMROwnerConfig string
+	var expectedAppID, expectedKeyProviderID string
+	var requireAppIdentity bool
 	var requireAttested bool
 	var requireQuoteSig bool
 	var requireRAMOnly bool
@@ -51,6 +53,9 @@ func runTEEWithClient(args []string, stdout, stderr io.Writer, httpClient *http.
 	fs.StringVar(&expectedMRConfigID, "expected-mrconfigid", "", "optional 96-hex Intel TDX MRCONFIGID to pin (requires a DCAP-verified quote)")
 	fs.StringVar(&expectedMROwner, "expected-mrowner", "", "optional 96-hex Intel TDX MROWNER to pin (requires a DCAP-verified quote)")
 	fs.StringVar(&expectedMROwnerConfig, "expected-mrownerconfig", "", "optional 96-hex Intel TDX MROWNERCONFIG to pin (requires a DCAP-verified quote)")
+	fs.StringVar(&expectedAppID, "expected-app-id", "", "optional 40-hex (lowercase) dstack app-id to pin, read from the replayed RTMR3 event log (requires a DCAP-verified quote)")
+	fs.StringVar(&expectedKeyProviderID, "expected-key-provider-id", "", "optional lowercase-hex KMS key-provider id to pin, read from the replayed RTMR3 event log (requires a DCAP-verified quote)")
+	fs.BoolVar(&requireAppIdentity, "require-app-identity", false, "require Malibu app identity: replay the event log and pin MRTD, RTMR0-2, app-id and key-provider id. Any of those pins not given defaults to the Malibu production reference value (sdk/reference/malibu-tee-reference.json). Does not pin the release (RTMR3 / compose_hash)")
 	fs.BoolVar(&requireQuoteSig, "require-quote-signature", true, "when a quote is checked (attested bundle, --require-attested, or a quote present), require Intel DCAP verification: quote signature, Intel TD QE identity, PCK chain to the pinned Intel SGX Root CA, TD policy (non-debug, non-migratable, no reserved TD-under-debug attribute bits, Intel-signed TDX module). false records DCAP failures (including TD policy failures) as advisory and the result is at best PARTIAL")
 	fs.BoolVar(&requireAttested, "require-attested", true, "require a valid hardware TDX quote committing to report_data")
 	fs.BoolVar(&requireRAMOnly, "require-ram-only", true, "require ram_only_key=true")
@@ -109,6 +114,44 @@ func runTEEWithClient(args []string, stdout, stderr io.Writer, httpClient *http.
 		}
 	}
 
+	if expectedAppID != "" && !isLowerHexLen(expectedAppID, 40) {
+		fmt.Fprintln(stderr, "usage error: --expected-app-id must be 40 lowercase hex characters")
+		return exitUsage
+	}
+	if expectedKeyProviderID != "" && !isLowerHexLen(expectedKeyProviderID, -1) {
+		fmt.Fprintln(stderr, "usage error: --expected-key-provider-id must be lowercase hex of even length")
+		return exitUsage
+	}
+	var callerPins []string
+	if requireAppIdentity {
+		preset := tee.MalibuAppIdentityOptions()
+		// Pins the caller set to something other than the Malibu reference:
+		// app identity is then pinned to the caller's values, which the output says.
+		for _, p := range []struct{ flagName, val, ref string }{
+			{"--expected-mrtd", expectedMRTD, preset.ExpectedMRTD},
+			{"--expected-rtmr0", expectedRTMR[0], preset.ExpectedRTMR[0]},
+			{"--expected-rtmr1", expectedRTMR[1], preset.ExpectedRTMR[1]},
+			{"--expected-rtmr2", expectedRTMR[2], preset.ExpectedRTMR[2]},
+			{"--expected-app-id", expectedAppID, preset.ExpectedAppID},
+			{"--expected-key-provider-id", expectedKeyProviderID, preset.ExpectedKeyProviderID},
+		} {
+			if v := strings.ToLower(tee.TrimASCII(p.val)); v != "" && v != p.ref {
+				callerPins = append(callerPins, p.flagName)
+			}
+		}
+		fill := func(dst *string, v string) {
+			if tee.TrimASCII(*dst) == "" {
+				*dst = v
+			}
+		}
+		fill(&expectedMRTD, preset.ExpectedMRTD)
+		for i := 0; i < 3; i++ {
+			fill(&expectedRTMR[i], preset.ExpectedRTMR[i])
+		}
+		fill(&expectedAppID, preset.ExpectedAppID)
+		fill(&expectedKeyProviderID, preset.ExpectedKeyProviderID)
+	}
+
 	if httpClient == nil {
 		httpClient = &http.Client{Timeout: timeout}
 	}
@@ -124,10 +167,14 @@ func runTEEWithClient(args []string, stdout, stderr io.Writer, httpClient *http.
 		ExpectedMRConfigID:      expectedMRConfigID,
 		ExpectedMROwner:         expectedMROwner,
 		ExpectedMROwnerConfig:   expectedMROwnerConfig,
+		ExpectedAppID:           expectedAppID,
+		ExpectedKeyProviderID:   expectedKeyProviderID,
+		RequireAppIdentity:      requireAppIdentity,
 		RequireAttested:         requireAttested,
 		AllowUnsignedQuote:      !requireQuoteSig,
 		RequireRAMOnlyKey:       requireRAMOnly,
 		AllowInsecureHTTP:       allowInsecureHTTP,
+		Now:                     teeNow(),
 	})
 	if err != nil {
 		if !quiet {
@@ -147,6 +194,8 @@ func runTEEWithClient(args []string, stdout, stderr io.Writer, httpClient *http.
 		return exitInconclusive
 	}
 
+	res.AppIdentityCallerPins = callerPins
+
 	if !quiet {
 		if asJSON {
 			enc := json.NewEncoder(stdout)
@@ -165,13 +214,25 @@ func runTEEWithClient(args []string, stdout, stderr io.Writer, httpClient *http.
 			if m := res.TDXMeasurements; m != nil {
 				fmt.Fprintf(stdout, "  mrtd:  %s\n  rtmr0: %s\n  rtmr1: %s\n  rtmr2: %s\n  rtmr3: %s\n  td_attributes: %s\n", m.MRTD, m.RTMR0, m.RTMR1, m.RTMR2, m.RTMR3, m.TDAttributes)
 			}
+			if res.AppIdentityPinned {
+				fmt.Fprintf(stdout, "  app_identity: pinned (MRTD, RTMR0-2, app-id and key-provider id match the replayed event log)\n")
+			}
+			if res.AppID != "" {
+				fmt.Fprintf(stdout, "  app_id:          %s\n", res.AppID)
+			}
+			if res.KeyProviderID != "" {
+				fmt.Fprintf(stdout, "  key_provider_id: %s\n", res.KeyProviderID)
+			}
+			if len(res.AppIdentityCallerPins) > 0 {
+				fmt.Fprintf(stdout, "  NOTE: app identity pinned to caller-supplied values, not Malibu's reference (%s)\n", strings.Join(res.AppIdentityCallerPins, ", "))
+			}
 			if res.QuoteSignatureVerified {
 				fmt.Fprintf(stdout, "  note: Intel DCAP quote, TD Quoting Enclave identity, PCK chain to pinned Intel SGX Root CA, and %s verified\n", tdPolicyText)
 			} else if !(len(res.Checks) == 1 && res.Checks[0].Name == "bundle_format") {
 				fmt.Fprintf(stdout, "  note: no Intel DCAP-verified quote is bound to this key\n")
 			}
 			for _, l := range res.Limitations {
-				fmt.Fprintf(stdout, "  LIMITATION: %s\n", limitationText(l))
+				fmt.Fprintf(stdout, "  LIMITATION: %s\n", limitationText(l, res.AppIdentityPinned))
 			}
 			for _, reason := range res.Reasons {
 				fmt.Fprintf(stdout, "  FAIL: %s\n", reason)
@@ -188,12 +249,15 @@ func runTEEWithClient(args []string, stdout, stderr io.Writer, httpClient *http.
 	return exitInvalid
 }
 
-func limitationText(l string) string {
+func limitationText(l string, appIdentityPinned bool) string {
 	switch l {
 	case tee.LimitationNoDCAPQuote:
 		return "no Intel DCAP-verified TDX quote (hardware attestation not established)"
 	case tee.LimitationCodeNotPinned:
-		return "code identity not pinned: pass --expected-mrtd and --expected-rtmr0..3 to prove which image and app run in the TD"
+		if appIdentityPinned {
+			return "exact code identity not pinned: app identity is pinned, but which Malibu release (compose_hash) runs is decided by the app's KMS; add --expected-rtmr3 for exact code identity"
+		}
+		return "code identity not pinned: pass --expected-mrtd and --expected-rtmr0..3 to prove which image and app run in the TD, or --require-app-identity to pin the Malibu image and app"
 	case tee.LimitationTCBNotEvaluated:
 		return "TCB level and PCK revocation not evaluated against Intel PCS collateral"
 	}
@@ -201,3 +265,21 @@ func limitationText(l string) string {
 }
 
 const tdPolicyText = "TD policy (non-debug, non-migratable, no reserved TD-under-debug attribute bits, Intel-signed TDX module)"
+
+// teeNow is the verification time (zero means time.Now()); tests override it
+// to check committed real quotes after their certificates expire.
+var teeNow = func() time.Time { return time.Time{} }
+
+// isLowerHexLen: lowercase hex of exactly n characters, or (n < 0) non-empty
+// lowercase hex of even length.
+func isLowerHexLen(s string, n int) bool {
+	if (n < 0 && (s == "" || len(s)%2 != 0)) || (n >= 0 && len(s) != n) {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; !('0' <= c && c <= '9' || 'a' <= c && c <= 'f') {
+			return false
+		}
+	}
+	return true
+}

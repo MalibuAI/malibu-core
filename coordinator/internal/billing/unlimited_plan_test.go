@@ -110,10 +110,10 @@ func TestUnlimitedFeeIsConsumedNotRetained(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if bal.PaidCredits != 30_000_000 || bal.USDCAvailable() != 5_000_000 {
+	if bal.PaidCredits != 30_000_000 || bal.USDCAvailable() != 30_000_000-UnlimitedPriceCredits {
 		t.Fatalf("fee must be spent: paid=%d available=%d", bal.PaidCredits, bal.USDCAvailable())
 	}
-	// The $25 can no longer pay for other models.
+	// The fee can no longer pay for other models.
 	if _, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
 		AccountID: "acct_u", RequestID: "req_other", Model: "anthropic/claude-opus-5.5", NormalizedModel: "anthropic/claude-opus-5.5",
 		Funding: RoutedFundingPrepaid, MaxPromptTokens: 1_000_000, MaxOutputTokens: 1_000_000,
@@ -252,7 +252,7 @@ func TestUnlimitedRenewalIdempotencyAndSalesControls(t *testing.T) {
 		t.Fatal(err)
 	}
 	bal, _ := store.PrepaidBalanceFor(ctx, "acct_r")
-	if bal.USDCAvailable() != 35_000_000 {
+	if bal.USDCAvailable() != 60_000_000-UnlimitedPriceCredits {
 		t.Fatalf("idempotent retry charged twice: available=%d", bal.USDCAvailable())
 	}
 	// Too early to renew.
@@ -314,7 +314,7 @@ func TestUnlimitedStripeCardPromoAndDisputeRules(t *testing.T) {
 		t.Fatalf("card-funded balance must pay Unlimited fee: st=%+v err=%v", st, err)
 	}
 	bal, err := store.PrepaidBalanceFor(ctx, "acct_card")
-	if err != nil || bal.USDCAvailable() != 5_000_000 {
+	if err != nil || bal.USDCAvailable() != 30_000_000-UnlimitedPriceCredits {
 		t.Fatalf("remaining card balance=%d err=%v", bal.USDCAvailable(), err)
 	}
 	if hold, err := admitUnlimitedTest(t, store, "acct_card", "req_card_1", unlimitedTestModel, now.Add(time.Minute)); err != nil || !hold.UnlimitedApplied {
@@ -412,16 +412,16 @@ func TestUnlimitedRespectsDepositPlanCommitments(t *testing.T) {
 	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
 
 	// Deposit $25 and activate Builder ($19 committed): remaining uncommitted is $6,
-	// so subscribing Unlimited ($25) on the same $25 deposit must fail.
+	// so subscribing Unlimited ($29) on the same $25 deposit must fail.
 	seedAdditionalPrepaidDeposit(t, store, "acct_dbl", "d1", 25_000_000, now)
 	if _, err := store.SubscribePlanWithIdempotency(ctx, "acct_dbl", "builder", false, "b1", now); err != nil {
 		t.Fatalf("builder subscribe: %v", err)
 	}
 	if _, err := store.SubscribeUnlimited(ctx, "acct_dbl", "u1", now); !errors.Is(err, ErrPlanInsufficientDeposit) {
-		t.Fatalf("builder ($19) + unlimited ($25) on $25 deposit must fail, got %v", err)
+		t.Fatalf("builder ($19) + unlimited ($29) on $25 deposit must fail, got %v", err)
 	}
-	// Adding $19 (total $44) makes both committed Builder + Unlimited fee affordable.
-	seedAdditionalPrepaidDeposit(t, store, "acct_dbl", "d2", 19_000_000, now)
+	// Adding $23 (total $48) makes both committed Builder + Unlimited fee affordable.
+	seedAdditionalPrepaidDeposit(t, store, "acct_dbl", "d2", 23_000_000, now)
 	if _, err := store.SubscribeUnlimited(ctx, "acct_dbl", "u2", now); err != nil {
 		t.Fatalf("unlimited after top-up to $44: %v", err)
 	}
@@ -430,7 +430,7 @@ func TestUnlimitedRespectsDepositPlanCommitments(t *testing.T) {
 		t.Fatal(err)
 	}
 	if summary.UncommittedDepositCredits != 0 {
-		t.Fatalf("expected 0 uncommitted after $19 committed + $25 fee on $44, got %d", summary.UncommittedDepositCredits)
+		t.Fatalf("expected 0 uncommitted after $19 committed + $29 fee on $48, got %d", summary.UncommittedDepositCredits)
 	}
 }
 

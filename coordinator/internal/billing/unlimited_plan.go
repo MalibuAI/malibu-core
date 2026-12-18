@@ -154,9 +154,9 @@ const (
 	// UnlimitedModel is the default routed model the plan covers (overridable
 	// via unlimited_plan.model in coordinator config).
 	UnlimitedModel = "deepseek/deepseek-v4.1-flash"
-	// UnlimitedPriceCredits is the per-period fee per seat ($25.00); a
+	// UnlimitedPriceCredits is the per-period fee per seat ($29.00); a
 	// period with n agents costs n times this.
-	UnlimitedPriceCredits int64 = 25_000_000
+	UnlimitedPriceCredits int64 = 29_000_000
 	// UnlimitedMaxAgents is the most seats one subscription can have.
 	UnlimitedMaxAgents = 2
 	// UnlimitedSlotsPerSeat is the number of concurrent streams included per seat.

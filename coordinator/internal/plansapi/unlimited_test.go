@@ -56,7 +56,7 @@ func TestPlansHandlerUnlimitedPlan(t *testing.T) {
 		t.Fatalf("deposit plans must say credit_deposit: %+v", catResp.Plans)
 	}
 	u := catResp.Unlimited
-	if u.Tier != "unlimited" || u.BillingMode != "subscription_fee" || u.PriceCredits != 25_000_000 ||
+	if u.Tier != "unlimited" || u.BillingMode != "subscription_fee" || u.PriceCredits != billing.UnlimitedPriceCredits ||
 		u.MaxConcurrentSlots != 2 || u.MaxAgents != 2 || u.FairUseUnitsPerDay != 15_000_000 ||
 		u.SlowLaneStartUnitsPerHour != 0 || u.SlowLaneFloorUnitsPerHour != 0 || len(u.CoveredModels) != 1 || u.SalesEnabled || u.SoldOut || u.AutoRenew ||
 		u.TrialEnabled || u.AnnualEnabled {

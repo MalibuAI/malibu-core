@@ -10,7 +10,7 @@ Audit history: v0.1.12 (2026-12-18): account-key usage detail ranges start no ea
 {
   "spec_id": "SPEC-040",
   "title": "Wallet-Native Buyer Sessions",
-  "version": "0.1.11",
+  "version": "0.1.12",
   "path": "specs/SPEC-040-wallet-native-buyer-sessions.md",
   "status": "draft",
   "owner": "@Augustas11",

@@ -359,18 +359,19 @@ func TestSalesSummaryCountsUnlimitedSubscriptionInvoices(t *testing.T) {
 	now := time.Now()
 	seedSales(t, db, now)
 	inv := `INSERT INTO unlimited_subscription_invoices (stripe_invoice_id, stripe_subscription_id, account_id,
-		stripe_customer_id, charge_id, payment_intent_id, amount_cents, created_at_utc) VALUES (?, ?, ?, 'cus', 0, ?, ?, ?)`
+		stripe_customer_id, charge_id, payment_intent_id, amount_cents, created_at_utc) VALUES (?, ?, ?, 'cus', ?, ?, ?, ?)`
 	stamp := now.Add(-2 * time.Hour).UTC().Format(time.RFC3339Nano)
 	for _, row := range []struct {
-		id, account string
-		cents       int
+		id, account   string
+		charge, cents int
 	}{
-		{"in_1", "acct_e", 2900},
-		{"in_2", "acct_f", 100},
-		{"in_3", "acct_g", 0},           // $0 trial invoice: not a sale
-		{"in_4", "acct_internal", 2900}, // excluded account
+		{"in_1", "acct_e", 11, 2900},
+		{"in_2", "acct_f", 12, 100},
+		{"in_3", "acct_g", 13, 0},           // $0 trial invoice: not a sale
+		{"in_4", "acct_internal", 14, 2900}, // excluded account
+		{"in_5", "acct_h", 0, 2900},         // paid but not granted (refunded): not a sale
 	} {
-		if _, err := db.ExecContext(context.Background(), inv, row.id, "sub_"+row.id, row.account, "pi_"+row.id, row.cents, stamp); err != nil {
+		if _, err := db.ExecContext(context.Background(), inv, row.id, "sub_"+row.id, row.account, row.charge, "pi_"+row.id, row.cents, stamp); err != nil {
 			t.Fatalf("seed invoice: %v", err)
 		}
 	}
@@ -393,7 +394,7 @@ func TestSalesSummaryCountsUnlimitedSubscriptionInvoices(t *testing.T) {
 	if got := sumField(t, body["new_payers"].([]any), "new_payers", nil); got != 5 {
 		t.Fatalf("new payers=%v want 5", got)
 	}
-	if strings.Contains(resp.Body.String(), "acct_internal") {
-		t.Fatalf("excluded account leaked")
+	if strings.Contains(resp.Body.String(), "acct_internal") || strings.Contains(resp.Body.String(), "acct_h") {
+		t.Fatalf("excluded or refunded account leaked")
 	}
 }

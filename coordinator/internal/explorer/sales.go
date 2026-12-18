@@ -48,16 +48,20 @@ const salesRailSQL = `CASE
 const salesPaidAtSQL = `COALESCE(NULLIF(closed_at_utc, ''), created_at_utc)`
 
 // salesDirectPaidSQL is every Direct payment: credited prepaid deposits plus
-// paid Unlimited subscription invoices. Card payments for a subscription
-// invoice never become prepaid_payments rows (prepaid_stripe.go skips their
-// payment intents), so the two sets do not overlap. Invoice cents become
-// credits at 10,000 credits per cent ($1 = 1,000,000 credits).
+// paid Unlimited subscription invoices. An invoice row is written only when
+// Stripe reports it paid (invoice.paid), so created_at_utc is the paid time;
+// a paid invoice that could not grant (canceled, rejected, refunded) keeps
+// charge_id 0 and is left out. Card payments for a subscription invoice never
+// become prepaid_payments rows (prepaid_stripe.go refuses their payment
+// intents, and the invoice path refuses a payment intent already used as a
+// deposit), so the two sets do not overlap. Invoice cents become credits at
+// 10,000 credits per cent ($1 = 1,000,000 credits).
 const salesDirectPaidSQL = `(
 	SELECT account_id, ` + salesPaidAtSQL + ` AS paid_at, ` + salesRailSQL + ` AS rail, amount_credits
 	FROM prepaid_payments WHERE status = 'credited'
 	UNION ALL
 	SELECT account_id, created_at_utc AS paid_at, 'unlimited_card' AS rail, amount_cents * 10000 AS amount_credits
-	FROM unlimited_subscription_invoices WHERE amount_cents > 0
+	FROM unlimited_subscription_invoices WHERE amount_cents > 0 AND charge_id > 0
 )`
 
 type salesParams struct {

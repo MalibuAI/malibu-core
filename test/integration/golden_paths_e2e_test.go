@@ -792,6 +792,7 @@ func TestGoldenPath_UnlimitedPlan_SeededDB(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// 29000000 = billing.UnlimitedPriceCredits (one seat); keep in step when the price changes.
 	mustExec(`INSERT INTO prepaid_balances (account_id, paid_credits) VALUES (?, 29000000)`, buyer.AccountID)
 	mustExec(`INSERT INTO prepaid_payments (payer, nonce, account_id, pay_to, amount_credits, from_block, valid_before, status, tx_hash, created_at_utc, checked_at_utc) VALUES (?, '0xnu', ?, ?, 29000000, 1, 9999999999, 'credited', ?, ?, ?)`,
 		"0x"+strings.Repeat("b", 40), buyer.AccountID, "0x"+strings.Repeat("9", 40), "0x"+strings.Repeat("d", 64), ts, ts)

@@ -131,10 +131,16 @@ type Row struct {
 // pre-migration state. `MigrationState` is the only supported
 // operation on a read-only store.
 func OpenStoreReadOnly(dbPath string) (*Store, error) {
+	return OpenStoreReadOnlyWithCache(dbPath, sqliteutil.CacheTuning{})
+}
+
+// OpenStoreReadOnlyWithCache is OpenStoreReadOnly with an explicit SQLite
+// page cache and mmap window on every pooled connection (SPEC-002 FR-O5).
+func OpenStoreReadOnlyWithCache(dbPath string, cache sqliteutil.CacheTuning) (*Store, error) {
 	if dbPath == "" {
 		return nil, fmt.Errorf("db path is required")
 	}
-	db, err := sql.Open("sqlite", sqliteutil.ReadOnlyDSN(dbPath))
+	db, err := sql.Open("sqlite", sqliteutil.WithCacheTuning(sqliteutil.ReadOnlyDSN(dbPath), cache))
 	if err != nil {
 		return nil, err
 	}
@@ -144,14 +150,21 @@ func OpenStoreReadOnly(dbPath string) (*Store, error) {
 }
 
 func OpenStore(dbPath string) (*Store, error) {
-	return openStore(dbPath, false)
+	return openStore(dbPath, false, sqliteutil.CacheTuning{})
 }
 
 func OpenStoreWithManualWALCheckpoint(dbPath string) (*Store, error) {
-	return openStore(dbPath, true)
+	return openStore(dbPath, true, sqliteutil.CacheTuning{})
 }
 
-func openStore(dbPath string, manualWALCheckpoint bool) (*Store, error) {
+// OpenStoreWithManualWALCheckpointAndCache is OpenStoreWithManualWALCheckpoint
+// with an explicit SQLite page cache and mmap window on the writer
+// connection (SPEC-002 FR-O5).
+func OpenStoreWithManualWALCheckpointAndCache(dbPath string, cache sqliteutil.CacheTuning) (*Store, error) {
+	return openStore(dbPath, true, cache)
+}
+
+func openStore(dbPath string, manualWALCheckpoint bool, cache sqliteutil.CacheTuning) (*Store, error) {
 	if dbPath == "" {
 		return nil, fmt.Errorf("db path is required")
 	}
@@ -164,6 +177,7 @@ func openStore(dbPath string, manualWALCheckpoint bool) (*Store, error) {
 	if manualWALCheckpoint {
 		dsn = sqliteutil.WithManualWALCheckpointPragmas(dbPath)
 	}
+	dsn = sqliteutil.WithCacheTuning(dsn, cache)
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err

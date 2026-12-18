@@ -1,6 +1,8 @@
 # SPEC-002 — Phase 4 Coordinator: Mac Provider Request Router
 
-**Version:** 1.6.54 (2026-12-17, #40 extended route-trace engine classes)
+**Version:** 1.6.55 (2026-12-18, FR-O5 money-database page cache and mmap)
+
+**Change log v1.6.55 (2026-12-18):** FR-O5 sets SQLite page cache and mmap on the tuned money-database connections: the request-log/billing writer (one connection), the route-snapshot materializer pool (four) and the billing read pool (four). New keys `storage.sqlite_writer_cache_mib` (default 64, range 2-128), `storage.sqlite_reader_cache_mib` (default 4, range 2-16, per pool connection) and `storage.sqlite_mmap_mib` (default 256, range 0-256, 0 disables). Memory arithmetic: `cache_size` is private to each connection and grows only as pages are touched, so the worst case is 1 x 64 + 8 x 4 = 96 MiB, against SQLite's built-in default of about 2 MiB per connection (about 18 MiB for these nine). Config load rejects writer + 8 x reader above 128 MiB, which keeps the private cache at a quarter of the 512 MiB `MemoryMax` of the reference systemd unit; modernc allocates it outside the Go heap, so `GOMEMLIMIT` does not count it. `mmap_size` maps the database file, so its pages are file-backed OS page cache shared by every connection that maps them: the 256 MiB window adds at most 256 MiB of cache, counted once (not 9 x 256 MiB), plus virtual address space per connection. SQLite maps the file read-only, so these pages are never dirty; they are charged to the service's memory cgroup like any read through the page cache, and stay reclaimable. The 256 MiB ceiling keeps the window at half of `MemoryMax`. Readers served through mmap need little private cache, hence the small reader default. With mmap on, a disk I/O error on a mapped page stops the process (SIGBUS) instead of returning an SQLite I/O error; WAL with `synchronous=FULL` recovers on restart, and `sqlite_mmap_mib: 0` turns mmap off. `foreign_keys`, WAL and `synchronous=FULL` are unchanged. No wire, schema or billing-behaviour change.
 
 **Change log v1.6.54 (2026-12-17, Related: MalibuAI/malibu-core#40):** SPEC-002-R007 route trace: `routing.EngineClass` reports `tee_enclave` (admission-verified confidential-compute evidence only), `vllm_cuda`, `sglang_cuda` and `llamacpp_cuda` for the matching loopback runtime only after coordinator-verified NVIDIA loopback admission, `router_upstream` for `openai_compatible_loopback`, and `unknown` for any other loopback, ahead of the native SPEC-001-R006 MLX families. A self-reported `engine_family` never names a TEE, CUDA or router class. The class labels the route only; it never gates routing. Rollout: deploy the gateway (SPEC-006 v0.9.134) before this coordinator; an older gateway drops a route trace whose `engine` is outside its vocabulary (fail closed, header omitted). The coordinator keeps emitting `owned_by: macprovider` on `/v1/models` so gateway colours that predate SPEC-006 v0.9.134 keep accepting it; the gateway normalizes it to `malibu` for buyers.
 
@@ -2817,6 +2819,17 @@ observable for operator resolution. Materialized non-poison rows MUST be
 removed only by an indexed, deadline- and row-bounded retention pass after the
 configured audit retention window; pending and poison rows MUST never be
 selected by that pass.
+
+Page cache and mmap (v1.6.55). The money-database writer connection, the
+four-connection route-snapshot materializer pool and the four-connection
+billing read pool open with two more per-connection pragmas:
+`cache_size = -(storage.sqlite_writer_cache_mib x 1024)` on the writer and
+`-(storage.sqlite_reader_cache_mib x 1024)` on each pool connection, and
+`mmap_size = storage.sqlite_mmap_mib x 2^20` on all nine (0 disables mmap).
+Config load MUST reject writer + 8 x reader above 128 MiB, and the pool sizes
+MUST stay equal to the eight connections that bound assumes. Every other handle
+on the money database keeps SQLite's defaults. These pragmas MUST NOT replace or
+weaken the WAL, `foreign_keys` or `synchronous=FULL` pragmas.
 
 (Scope item in § 2 "SQLite persistence for provider auth, request log,
 pool state" should be read as: auth + log persisted across restarts;

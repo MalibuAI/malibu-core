@@ -2282,3 +2282,43 @@ func TestComputeIntegrityReferenceOperatorsValidate(t *testing.T) {
 		t.Fatalf("reference_operators did not parse: %v", got)
 	}
 }
+
+func TestStorageSQLiteCacheDefaultsAndValidation(t *testing.T) {
+	d := Default().Storage
+	if d.SQLiteWriterCacheMiB != 64 || d.SQLiteReaderCacheMiB != 4 || d.SQLiteMmapMiB != 256 {
+		t.Fatalf("sqlite cache defaults writer=%d reader=%d mmap=%d, want 64/4/256", d.SQLiteWriterCacheMiB, d.SQLiteReaderCacheMiB, d.SQLiteMmapMiB)
+	}
+	if err := validTestConfig().Validate(); err != nil {
+		t.Fatalf("defaults should validate: %v", err)
+	}
+	cases := []struct {
+		name   string
+		mutate func(*Config)
+		want   string
+	}{
+		{"writer too small", func(c *Config) { c.Storage.SQLiteWriterCacheMiB = 1 }, "sqlite_writer_cache_mib"},
+		{"writer too large", func(c *Config) { c.Storage.SQLiteWriterCacheMiB = 129 }, "sqlite_writer_cache_mib"},
+		{"reader too small", func(c *Config) { c.Storage.SQLiteReaderCacheMiB = 0 }, "sqlite_reader_cache_mib"},
+		{"reader too large", func(c *Config) { c.Storage.SQLiteReaderCacheMiB = 17 }, "sqlite_reader_cache_mib"},
+		{"total over budget", func(c *Config) {
+			c.Storage.SQLiteWriterCacheMiB = 64
+			c.Storage.SQLiteReaderCacheMiB = 9
+		}, "must be <= 128"},
+		{"mmap negative", func(c *Config) { c.Storage.SQLiteMmapMiB = -1 }, "sqlite_mmap_mib"},
+		{"mmap too large", func(c *Config) { c.Storage.SQLiteMmapMiB = 257 }, "sqlite_mmap_mib"},
+	}
+	for _, tc := range cases {
+		cfg := validTestConfig()
+		tc.mutate(&cfg)
+		if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("%s: err=%v, want containing %q", tc.name, err, tc.want)
+		}
+	}
+	cfg := validTestConfig()
+	cfg.Storage.SQLiteWriterCacheMiB = 64
+	cfg.Storage.SQLiteReaderCacheMiB = 8
+	cfg.Storage.SQLiteMmapMiB = 0
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("64 + 8*8 = 128 MiB with mmap off should validate: %v", err)
+	}
+}

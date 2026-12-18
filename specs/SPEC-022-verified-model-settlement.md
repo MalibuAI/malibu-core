@@ -1,11 +1,21 @@
 # SPEC-022 - Verified model settlement
 
-Version: v0.4.22
+Version: v0.4.23
 Status: Draft, lock-ready after round-4 closure
 Date drafted: 2026-06-30
 Depends on: SPEC-001, SPEC-002, SPEC-005, SPEC-006, SPEC-008, SPEC-010, SPEC-011, SPEC-015, SPEC-016, SPEC-042, SPEC-046, SPEC-047
 
 ## Change log
+
+### v0.4.23 (2026-12-18)
+
+R-15.10 item 2 states that `mirrored_at_utc` is written once. A repeat
+mirror of an already-mirrored attempt (a receipt retry, or the background
+sweep racing the hot path) still verifies the primary
+`settlement_route_snapshots` row against the journal digest, but its journal
+update matches no row, so it changes nothing and costs no write or fsync. The
+first mirror time, which the prune grace counts from, is unchanged; it was
+already kept by the earlier `COALESCE`. No wire, schema or receipt change.
 
 ### v0.4.22 (2026-12-11)
 
@@ -2636,7 +2646,9 @@ holds:
    `relay_blind_provider_binding_digest`, and that digest is the SHA-256 of
    the primary row's canonical preimage (item 3). An unmirrored row, a row inside the
    grace period, and a row whose primary copy is missing or differs MUST NOT
-   be deleted. The pruner walks the journal by id in bounded batches. Each
+   be deleted. `mirrored_at_utc` is written once, by the first mirror; a
+   repeat mirror of the same attempt still verifies the primary copy but
+   MUST NOT rewrite the journal row (v0.4.23). The pruner walks the journal by id in bounded batches. Each
    batch deletes in one short journal transaction, with a pause between
    batches, and the walk resumes where it stopped, so rows that stay behind
    never block it.

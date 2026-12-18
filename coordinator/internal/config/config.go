@@ -1930,7 +1930,32 @@ type StorageConfig struct {
 	// AuditLogArchiveDir is the absolute directory of the closed period
 	// archives; empty means audit-archive next to the audit database.
 	AuditLogArchiveDir string `yaml:"audit_log_archive_dir"`
+	// SPEC-002 FR-O5 (v1.6.55): SQLite page cache per connection on the
+	// money database. The request-log/billing writer (one connection) gets
+	// SQLiteWriterCacheMiB; each connection of the route-snapshot
+	// materializer pool and the billing read pool (four each) gets
+	// SQLiteReaderCacheMiB. Worst case is writer + 8 x reader (64 + 32 =
+	// 96 MiB by default), capped at 128 MiB by Validate. modernc allocates
+	// this outside the Go heap, so GOMEMLIMIT does not see it.
+	SQLiteWriterCacheMiB int `yaml:"sqlite_writer_cache_mib"`
+	SQLiteReaderCacheMiB int `yaml:"sqlite_reader_cache_mib"`
+	// SQLiteMmapMiB is the mmap_size window on those same connections. The
+	// mapped pages are file-backed OS page cache shared by every connection
+	// (counted once, charged to the service's memory cgroup like any page
+	// cache, clean and reclaimable under pressure); 0 disables mmap. At most
+	// 256 MiB, half the reference unit's MemoryMax.
+	SQLiteMmapMiB int `yaml:"sqlite_mmap_mib"`
 }
+
+// SQLiteMoneyDBTunedPoolConns is the number of money-database pool
+// connections that get SQLiteReaderCacheMiB: the route-snapshot materializer
+// pool (4) plus the billing read pool (4). cmd/coordinator pins its pool sizes
+// to this sum in a test, so the Validate budget cannot undercount.
+const SQLiteMoneyDBTunedPoolConns = 8
+
+// maxSQLiteMoneyDBCacheTotalMiB bounds the summed worst-case private page
+// cache of the tuned money-database connections (SPEC-002 FR-O5).
+const maxSQLiteMoneyDBCacheTotalMiB = 128
 
 // SourceEvidenceConfig gates the coordinator-owned source export endpoint. The
 // endpoint is disabled by default and still fails closed until a reviewed
@@ -2613,6 +2638,9 @@ func Default() Config {
 			SettlementAttemptOutputJournalRetentionDays:       7,
 			RouteSnapshotJournalMirroredGraceMinutes:          60,
 			AuditLogHotDays:                                   7,
+			SQLiteWriterCacheMiB:                              64,
+			SQLiteReaderCacheMiB:                              4,
+			SQLiteMmapMiB:                                     256,
 		},
 		SourceEvidence: SourceEvidenceConfig{
 			Enabled:      false,
@@ -4029,6 +4057,18 @@ func (c Config) Validate() error {
 	}
 	if m := c.Storage.RouteSnapshotJournalMirroredGraceMinutes; m < 1 || m > maxRouteSnapshotJournalMirroredGraceMinutes {
 		return fmt.Errorf("storage.route_snapshot_journal_mirrored_grace_minutes must be between 1 and %d", maxRouteSnapshotJournalMirroredGraceMinutes)
+	}
+	if m := c.Storage.SQLiteWriterCacheMiB; m < 2 || m > 128 {
+		return fmt.Errorf("storage.sqlite_writer_cache_mib must be between 2 and 128")
+	}
+	if m := c.Storage.SQLiteReaderCacheMiB; m < 2 || m > 16 {
+		return fmt.Errorf("storage.sqlite_reader_cache_mib must be between 2 and 16")
+	}
+	if c.Storage.SQLiteWriterCacheMiB+SQLiteMoneyDBTunedPoolConns*c.Storage.SQLiteReaderCacheMiB > maxSQLiteMoneyDBCacheTotalMiB {
+		return fmt.Errorf("storage.sqlite_writer_cache_mib + %d*sqlite_reader_cache_mib must be <= %d", SQLiteMoneyDBTunedPoolConns, maxSQLiteMoneyDBCacheTotalMiB)
+	}
+	if m := c.Storage.SQLiteMmapMiB; m < 0 || m > 256 {
+		return fmt.Errorf("storage.sqlite_mmap_mib must be between 0 and 256")
 	}
 	// SPEC-005 §2.1b (#1793): request_log never leaves before every
 	// reconcile that reads it: the nightly window plus its recovery grace,

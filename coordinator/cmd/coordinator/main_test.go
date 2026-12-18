@@ -3385,3 +3385,12 @@ func TestRouteSnapshotJournalPrunerRunsWithGrace(t *testing.T) {
 		t.Fatal("journal pruner did not run")
 	}
 }
+
+// SPEC-002 FR-O5: config validation bounds the money-database page cache as
+// writer + SQLiteMoneyDBTunedPoolConns x reader. Growing either tuned pool
+// without raising that constant would let real memory exceed the bound.
+func TestMoneyDBTunedPoolSizesMatchCacheBudget(t *testing.T) {
+	if got := routeSnapshotSQLiteMaxOpenConns + billingReadSQLiteMaxOpenConns; got != config.SQLiteMoneyDBTunedPoolConns {
+		t.Fatalf("tuned money-DB pool connections=%d, config budget assumes %d", got, config.SQLiteMoneyDBTunedPoolConns)
+	}
+}

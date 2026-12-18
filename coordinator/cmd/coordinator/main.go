@@ -136,7 +136,7 @@ func runCoordinator() (exitCode int) {
 		if !strings.HasPrefix(arg1, "-") {
 			fmt.Fprintf(os.Stderr, "coordinator: unknown subcommand %q\n", arg1)
 			fmt.Fprintln(os.Stderr, "usage:")
-			fmt.Fprintln(os.Stderr, "  coordinator --config <path> [--config-overlay <path>] [--validate-config]")
+			fmt.Fprintln(os.Stderr, "  coordinator --config <path> [--config-overlay <path>] [--validate-config | --validate-boot]")
 			fmt.Fprintln(os.Stderr, "  coordinator --config <path> [--config-overlay <path>] --validate-autotune-release <dir> [--previous-target <file>] [--expect-base-equivalent <live-base> [--resolve-model-names <json>]]")
 			fmt.Fprintln(os.Stderr, "  coordinator --version           (print build version)")
 			fmt.Fprintln(os.Stderr, "  coordinator partner-keys <issue|revoke|list> [flags]")
@@ -153,6 +153,7 @@ func runCoordinator() (exitCode int) {
 	configPath := flag.String("config", "coordinator.yaml", "path to coordinator YAML config")
 	configOverlay := flag.String("config-overlay", "", "optional YAML overlay merged after --config (overlay keys override)")
 	validateConfig := flag.Bool("validate-config", false, "load config (with overlay if set), validate, and exit")
+	validateBoot := flag.Bool("validate-boot", false, "run every boot check that precedes opening storage (config, autotune feeds and catalogs, artifact identity sets, gateway policy, Tier-2 binding), print \"boot: ok\", and exit; never opens the database or listens")
 	showVersion := flag.Bool("version", false, "print build version and exit")
 	validateAutotuneRelease := flag.String("validate-autotune-release", "", "offline: prove the SIGHUP reload would accept the candidate release in DIR against --config, print one JSON line, and exit")
 	previousTarget := flag.String("previous-target", "", "with --validate-autotune-release: retained-release pointer file (lines releases/<id>, relative to its directory); unset means no retained releases")
@@ -168,6 +169,14 @@ func runCoordinator() (exitCode int) {
 	if *showVersion {
 		fmt.Println(version)
 		return
+	}
+	if *validateConfig && *validateBoot {
+		fmt.Fprintln(os.Stderr, "--validate-config and --validate-boot are mutually exclusive")
+		os.Exit(2)
+	}
+	if *validateBoot && *validateAutotuneRelease != "" {
+		fmt.Fprintln(os.Stderr, "--validate-boot and --validate-autotune-release are mutually exclusive")
+		os.Exit(2)
 	}
 	if *previousTarget != "" && *validateAutotuneRelease == "" {
 		fmt.Fprintln(os.Stderr, "--previous-target requires --validate-autotune-release")
@@ -293,6 +302,15 @@ func runCoordinator() (exitCode int) {
 	if err := catalogbind.RequireActiveReleaseBinding(autotuneCatalog, tier2.Default()); err != nil {
 		fmt.Fprintf(os.Stderr, "catalog binding: %v\n", err)
 		os.Exit(1)
+	}
+	// --validate-boot: every check above runs exactly as a real start would,
+	// against the live feeds, and nothing below (storage, migrations,
+	// listeners) runs. A deploy runs this with the new binary before it stops
+	// the live coordinator, so a release that cannot boot on the live feeds
+	// is refused while the running coordinator keeps serving.
+	if *validateBoot {
+		fmt.Println("boot: ok")
+		return
 	}
 	metricsRegistry := prom.NewRegistry()
 	metricsHandle := statsmetrics.New(metricsRegistry)

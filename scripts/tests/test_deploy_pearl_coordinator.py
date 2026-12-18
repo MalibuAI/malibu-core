@@ -5,6 +5,7 @@ import pathlib
 import shutil
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -1108,6 +1109,127 @@ class RemoteRolloutExecutionTest(unittest.TestCase):
             self.assertIn("CRITICAL: DB rollback aborted", proc.stderr)
             state = json.loads(pathlib.Path(str(h["state_file"])).read_text(encoding="utf-8"))
             self.assertEqual(state["macprovider-coordinator.service"]["active"], "inactive")
+
+    def _replace_new_coordinator(self, h: dict[str, object], body: str) -> None:
+        stage = h["stage"]
+        assert isinstance(stage, pathlib.Path)
+        new_coord = stage / "coordinator-linux-amd64"
+        new_coord.write_text(body, encoding="utf-8")
+        new_coord.chmod(0o750)
+        h["coord_sha"] = hashlib.sha256(new_coord.read_bytes()).hexdigest()
+
+    def test_boot_check_failure_aborts_before_anything_is_stopped(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            h = self._prepare_harness(pathlib.Path(tmp), db_journal_mode="WAL")
+            self._replace_new_coordinator(
+                h,
+                "#!/bin/sh\n"
+                'if [ "$1" = "--validate-boot" ]; then echo "autotune feeds: live feed rejected" >&2; exit 1; fi\n'
+                "echo 'v1.0.1'\n",
+            )
+            proc = self._run_remote(h)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("autotune feeds: live feed rejected", proc.stderr)
+            self.assertIn("nothing was stopped", proc.stderr)
+            log = pathlib.Path(str(h["log_file"]))
+            calls = log.read_text(encoding="utf-8") if log.exists() else ""
+            self.assertNotIn("stop macprovider-coordinator.service", calls)
+            opt_mp, var_db = h["opt_mp"], h["var_db"]
+            assert isinstance(opt_mp, pathlib.Path) and isinstance(var_db, pathlib.Path)
+            self.assertIn("v1.0.0", (opt_mp / "coordinator").read_text(encoding="utf-8"))
+            self.assertEqual(list(var_db.glob("*.bak-pre-*")), [])
+
+    def test_binary_without_validate_boot_falls_back_to_validate_config_with_warning(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            h = self._prepare_harness(pathlib.Path(tmp), db_journal_mode="WAL", hold_stats_sidecar=False)
+            self._replace_new_coordinator(
+                h,
+                "#!/bin/sh\n"
+                'if [ "$1" = "--validate-boot" ]; then echo "flag provided but not defined: -validate-boot" >&2; exit 2; fi\n'
+                'if [ "$1" = "--validate-config" ]; then echo "config: ok"; exit 0; fi\n'
+                "echo 'v1.0.1'\n",
+            )
+            proc = self._run_remote(h)
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            self.assertIn("predates --validate-boot", proc.stderr)
+
+    def test_unchanged_database_rollback_skips_quick_check_and_restore(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            h = self._prepare_harness(pathlib.Path(tmp), db_journal_mode="WAL", healthz_fail=True)
+            db_path = h["db_path"]
+            assert isinstance(db_path, pathlib.Path)
+            # A corrupt backup would abort a restore; the fast path must never read it.
+            proc = self._run_remote(h, extra_env={"FAKE_CORRUPT_BAK_GLOB": f"{db_path}.bak-pre-*"})
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("databases unchanged since backup", proc.stderr)
+            self.assertNotIn("CRITICAL", proc.stderr)
+            state = json.loads(pathlib.Path(str(h["state_file"])).read_text(encoding="utf-8"))
+            self.assertEqual(state["macprovider-coordinator.service"]["active"], "active")
+            opt_mp = h["opt_mp"]
+            assert isinstance(opt_mp, pathlib.Path)
+            self.assertIn("v1.0.0", (opt_mp / "coordinator").read_text(encoding="utf-8"))
+
+    def test_mutated_database_still_restores_from_backup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            h = self._prepare_harness(pathlib.Path(tmp), db_journal_mode="WAL", healthz_fail=True)
+            db_path = h["db_path"]
+            assert isinstance(db_path, pathlib.Path)
+            proc = self._run_remote(h, extra_env={"FAKE_MUTATE_DB_ON_RESTART": str(db_path)})
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertNotIn("databases unchanged since backup", proc.stderr)
+            conn = sqlite3.connect(str(db_path))
+            val = conn.execute("SELECT val FROM items WHERE id=1").fetchone()[0]
+            conn.close()
+            self.assertEqual(val, "before")
+
+    def test_new_db_writer_units_are_quiesced_and_restored(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            h = self._prepare_harness(pathlib.Path(tmp), db_journal_mode="WAL", hold_stats_sidecar=False)
+            state_file = pathlib.Path(str(h["state_file"]))
+            state = json.loads(state_file.read_text(encoding="utf-8"))
+            for unit in ("macprovider-monitor.timer", "malibu-kpi-watchdog.timer"):
+                state[unit] = {"active": "active", "enabled": "enabled"}
+            state_file.write_text(json.dumps(state), encoding="utf-8")
+            proc = self._run_remote(h)
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            calls = pathlib.Path(str(h["log_file"])).read_text(encoding="utf-8")
+            for unit in ("macprovider-monitor.timer", "malibu-kpi-watchdog.timer"):
+                self.assertIn(f"stop {unit}", calls)
+                self.assertIn(f"start {unit}", calls)
+            state = json.loads(state_file.read_text(encoding="utf-8"))
+            self.assertEqual(state["macprovider-monitor.timer"]["active"], "active")
+            self.assertEqual(state["malibu-kpi-watchdog.timer"]["active"], "active")
+
+    def test_writer_holding_the_lock_is_waited_for_and_its_commit_is_in_the_backup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            h = self._prepare_harness(pathlib.Path(tmp), db_journal_mode="WAL", hold_stats_sidecar=False)
+            db_path = h["db_path"]
+            assert isinstance(db_path, pathlib.Path)
+            # A writer outside systemd (for example a cron job) commits while the
+            # deploy is running. The copy must either exclude it or include it
+            # whole, never fail the "modified during offline copy" check.
+            writer = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-c",
+                    "import sqlite3, time\n"
+                    "for i in range(40):\n"
+                    "    c = sqlite3.connect(%r, timeout=10)\n"
+                    "    c.execute(\"INSERT INTO items (val) VALUES ('cron')\")\n"
+                    "    c.commit(); c.close(); time.sleep(0.05)\n" % str(db_path),
+                ]
+            )
+            try:
+                proc = self._run_remote(h)
+            finally:
+                writer.wait(timeout=30)
+            self.assertNotIn("modified during offline copy", proc.stderr)
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            baks = list(db_path.parent.glob("coordinator.db.bak-pre-*"))
+            self.assertEqual(len(baks), 1)
+            conn = sqlite3.connect(f"file:{baks[0]}?mode=ro", uri=True)
+            self.assertEqual(conn.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+            conn.close()
 
 
 if __name__ == "__main__":

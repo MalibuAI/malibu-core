@@ -266,6 +266,10 @@ x-malibu-templates:
       timeout_s: 120
       max_concurrency: 16
       per_model_concurrency: 8
+      # Image jobs per gateway instance (SPEC-006 section 5.12). One account
+      # may hold a quarter: 16 gives 4, so a 4-image batch fits in one account.
+      # Measured here, so ROUTER_BACKEND_MODELS_YAML_B64 must not set it.
+      image_max_concurrency: 16
       breaker_failure_threshold: 5
       breaker_cooldown_s: 30
       video_input_reference_max_total_bytes: 67108864
@@ -462,6 +466,7 @@ services:
         printf '%s' "$$ROUTER_BACKEND_MODELS_YAML_B64" | base64 -d > /tmp/models.yaml
         if grep -q '@@' /tmp/models.yaml; then fail "placeholder token in models fragment"; fi
         if grep -Eq '^[^ ]' /tmp/models.yaml; then fail "models fragment must be indented under router_backend"; fi
+        if grep -Eq '^ *image_max_concurrency *:' /tmp/models.yaml; then fail "models fragment must not set image_max_concurrency (measured in the template)"; fi
         printf '%s\n' "$$GATEWAY_YAML_TEMPLATE" | sed \
           -e "s|@@GATEWAY_PUBLIC_BASE_URL@@|$$GATEWAY_PUBLIC_BASE_URL|g" \
           -e "s|@@COORDINATOR_BUYER_URL@@|$$COORDINATOR_BUYER_URL|g" \

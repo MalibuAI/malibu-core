@@ -227,7 +227,8 @@
         "medium",
         "high"
       ],
-      "tools": true
+      "tools": true,
+      "vision": true
     },
     {
       "context_window": 1000000,

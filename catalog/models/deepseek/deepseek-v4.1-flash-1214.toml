@@ -11,7 +11,7 @@ uncensored = false
 status = "active"
 
 [capabilities]
-vision = false
+vision = true
 tools = true
 custom_tools = false
 reasoning = true

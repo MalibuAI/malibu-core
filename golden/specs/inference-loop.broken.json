@@ -12,5 +12,35 @@
         "terminal_writes": "terminal_writes + 1"
       }
     }
+  ],
+  "additional_defects": [
+    {
+      "bug_description": "Planted defect: recovery sends an offline hold's close before its late admit was accepted (a close answered 404 would then seal it unbilled).",
+      "expected_violation": "OfflineCloseOnlyAfterLateAdmit",
+      "override_actions": [
+        {
+          "name": "SendOfflineCloseAndSeal",
+          "guard": "offline_record == 'journaled' and offline_close == 'journaled'",
+          "updates": {
+            "offline_close": "'sent'",
+            "offline_record": "'sealed'"
+          }
+        }
+      ]
+    },
+    {
+      "bug_description": "Planted defect: recovery seals an offline record whose close the coordinator answered 404 (the request would never be billed).",
+      "expected_violation": "OfflineRejectedCloseNeverSealed",
+      "override_actions": [
+        {
+          "name": "OfflineCloseRejected",
+          "guard": "offline_record == 'journaled' and offline_close == 'journaled' and late_admit == 'accepted'",
+          "updates": {
+            "offline_close": "'rejected'",
+            "offline_record": "'sealed'"
+          }
+        }
+      ]
+    }
   ]
 }

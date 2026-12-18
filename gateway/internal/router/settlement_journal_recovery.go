@@ -111,6 +111,9 @@ func (s *Server) recoverSettlementJournalIn(ctx context.Context, j SettlementJou
 	if limit > maxSettlementJournalRecoveryLimit {
 		limit = maxSettlementJournalRecoveryLimit
 	}
+	scanGen := s.offlineAdmit.generation()
+	// Taken before the scan: see redriveRoutedOfflineAdmits.
+	inFlight := s.routedHoldsInFlightSnapshot()
 	scan, err := j.Scan()
 	if err != nil {
 		return SettlementJournalRecoverySummary{}, err
@@ -126,6 +129,14 @@ func (s *Server) recoverSettlementJournalIn(ctx context.Context, j SettlementJou
 	routedGrace := grace
 	if rbTimeout := time.Duration(s.cfg.RouterBackend.TimeoutSeconds+30) * time.Second; rbTimeout > routedGrace {
 		routedGrace = rbTimeout
+	}
+	// Routed offline admit: count the exposure of every unsealed offline
+	// hold (also after a restart and for an adopted peer journal), and let
+	// the offline record drive its hold's close and dispatch records.
+	offlineByHold, offlinePaired := routedOfflinePaired(scan.Unsealed)
+	s.offlineAdmit.reconcileSource(routedOfflineJournalSource(j, peer), scanGen, s.now(), offlineByHold, scan.RoutedOfflineAdmitKeys)
+	if !peer {
+		s.offlineAdmit.markRebuilt()
 	}
 	hasCloseByHold := make(map[string]bool)
 	hasMediaClose := make(map[journal.Key]bool)
@@ -143,6 +154,18 @@ func (s *Server) recoverSettlementJournalIn(ctx context.Context, j SettlementJou
 		}
 		if ctx.Err() != nil {
 			break
+		}
+		if rec.Effect == journal.EffectRoutedClose || rec.Effect == journal.EffectRoutedDispatch {
+			if o, ok := offlineByHold[rec.RoutedHoldID]; ok && o.AccountID == rec.AccountID && o.RequestID == rec.RequestID {
+				// Sent only after the hold's late admit was accepted.
+				continue
+			}
+		}
+		if rec.Effect == journal.EffectRoutedOfflineAdmit {
+			// Replayed after every other effect, on their own budget below,
+			// so records waiting for the coordinator's late admit never
+			// starve ordinary recovery.
+			continue
 		}
 		// GRACE WINDOW: an effect written moments ago is probably still in
 		// flight on its request goroutine — the arm happens BEFORE the
@@ -191,31 +214,9 @@ func (s *Server) recoverSettlementJournalIn(ctx context.Context, j SettlementJou
 		}
 		summary.Scanned++
 		result, err := s.redriveSettlementEffect(ctx, j, rec)
-		if err != nil {
-			summary.Errors++
-			j.RecordRecovered(journal.RecoveredError)
-			slog.Error("gateway settlement journal re-drive failed; effect stays unsealed for the next pass",
-				"account_id", rec.AccountID,
-				"request_id", rec.RequestID,
-				"effect", rec.Effect,
-				"error", err,
-			)
-			continue
-		}
-		j.RecordRecovered(result)
-		switch result {
-		case journal.RecoveredSettled:
-			summary.Settled++
-			summary.Recovered++
-		case journal.RecoveredUsageEvent:
-			summary.UsageEvents++
-			summary.Recovered++
-		case journal.RecoveredQuarantined:
-			summary.Quarantined++
-		case journal.RecoveredRetry:
-			summary.Retried++
-		}
+		s.tallyRecovery(j, &summary, rec, result, err)
 	}
+	s.redriveRoutedOfflineAdmits(ctx, j, scan.Unsealed, offlinePaired, inFlight, limit, startup, peer, now, routedGrace, &summary)
 	if peer {
 		// Wallet-session recovery is process-wide (database rows, not journal
 		// records) and already runs on this process's own pass.
@@ -261,6 +262,34 @@ func (s *Server) recoverSettlementJournalIn(ctx context.Context, j SettlementJou
 		summary.Pruned = pruned
 	}
 	return summary, nil
+}
+
+// tallyRecovery records one re-drive result in the pass summary.
+func (s *Server) tallyRecovery(j SettlementJournal, summary *SettlementJournalRecoverySummary, rec journal.Record, result string, err error) {
+	if err != nil {
+		summary.Errors++
+		j.RecordRecovered(journal.RecoveredError)
+		slog.Error("gateway settlement journal re-drive failed; effect stays unsealed for the next pass",
+			"account_id", rec.AccountID,
+			"request_id", rec.RequestID,
+			"effect", rec.Effect,
+			"error", err,
+		)
+		return
+	}
+	j.RecordRecovered(result)
+	switch result {
+	case journal.RecoveredSettled:
+		summary.Settled++
+		summary.Recovered++
+	case journal.RecoveredUsageEvent:
+		summary.UsageEvents++
+		summary.Recovered++
+	case journal.RecoveredQuarantined:
+		summary.Quarantined++
+	case journal.RecoveredRetry:
+		summary.Retried++
+	}
 }
 
 // redriveSettlementEffect replays one journaled effect through the SAME
@@ -487,6 +516,13 @@ func (s *Server) redriveRoutedDispatchEffect(ctx context.Context, j SettlementJo
 }
 
 func (s *Server) redriveRoutedCloseEffect(ctx context.Context, j SettlementJournal, rec journal.Record) (string, error) {
+	sealDispatchToo := rec.RoutedSettleReason != "admit_retry_ambiguous" && rec.RoutedSettleReason != "invalid_clamped_admit"
+	return s.redriveRoutedCloseWithRequest(ctx, j, rec, routedCloseRequestFromRecord(rec), sealDispatchToo)
+}
+
+// routedCloseRequestFromRecord rebuilds the close a routed_close record
+// journaled.
+func routedCloseRequestFromRecord(rec journal.Record) routedBillingCloseRequest {
 	reason := rec.RoutedSettleReason
 	if reason == "" {
 		reason = "journal_close_recovery"
@@ -500,8 +536,7 @@ func (s *Server) redriveRoutedCloseEffect(ctx context.Context, j SettlementJourn
 			VisualTokensIncludedInPrompt: rec.RoutedVideoVisualIncluded,
 		}
 	}
-	sealDispatchToo := rec.RoutedSettleReason != "admit_retry_ambiguous" && rec.RoutedSettleReason != "invalid_clamped_admit"
-	return s.redriveRoutedCloseWithRequest(ctx, j, rec, routedBillingCloseRequest{
+	return routedBillingCloseRequest{
 		HoldID:             rec.RoutedHoldID,
 		PromptTokens:       rec.PromptTokens,
 		CachedPromptTokens: routedRedriveCachedTokens(rec.RoutedCachedPromptTokens, rec.RoutedPromptCacheHitRatePerMtok),
@@ -514,7 +549,7 @@ func (s *Server) redriveRoutedCloseEffect(ctx context.Context, j SettlementJourn
 		SellerAccountID:     rec.RoutedSellerAccountID,
 		SellerPayoutAddress: rec.RoutedSellerPayoutAddress,
 		SellerEarnedCredits: rec.RoutedSellerEarnedCredits,
-	}, sealDispatchToo)
+	}
 }
 
 func (s *Server) redriveRoutedCloseWithRequest(ctx context.Context, j SettlementJournal, rec journal.Record, req routedBillingCloseRequest, sealDispatchToo bool) (string, error) {
@@ -566,7 +601,14 @@ func (s *Server) sealSettlementEffect(key journal.Key, result string) {
 }
 
 func (s *Server) sealSettlementEffectIn(j SettlementJournal, key journal.Key, result string) {
-	if err := j.WriteSeal(key, result); err != nil {
+	_ = s.sealSettlementEffectInErr(j, key, result)
+}
+
+// sealSettlementEffectInErr is sealSettlementEffectIn reporting whether the
+// seal write failed.
+func (s *Server) sealSettlementEffectInErr(j SettlementJournal, key journal.Key, result string) error {
+	err := j.WriteSeal(key, result)
+	if err != nil {
 		// A lost seal costs one idempotent re-drive on the next pass, never
 		// a bill — the whole reason seals are not fsynced.
 		slog.Warn("gateway settlement journal seal write failed; the effect will be re-driven idempotently",
@@ -576,6 +618,7 @@ func (s *Server) sealSettlementEffectIn(j SettlementJournal, key journal.Key, re
 			"error", err,
 		)
 	}
+	return err
 }
 
 func (s *Server) quarantineSettlementEffect(key journal.Key, reason string, attempts int) string {
@@ -583,7 +626,15 @@ func (s *Server) quarantineSettlementEffect(key journal.Key, reason string, atte
 }
 
 func (s *Server) quarantineSettlementEffectIn(j SettlementJournal, key journal.Key, reason string, attempts int) string {
-	if err := j.WriteQuarantine(key, reason, attempts); err != nil {
+	out, _ := s.quarantineSettlementEffectInErr(j, key, reason, attempts)
+	return out
+}
+
+// quarantineSettlementEffectInErr is quarantineSettlementEffectIn reporting
+// whether the quarantine write failed.
+func (s *Server) quarantineSettlementEffectInErr(j SettlementJournal, key journal.Key, reason string, attempts int) (string, error) {
+	err := j.WriteQuarantine(key, reason, attempts)
+	if err != nil {
 		slog.Error("gateway settlement journal quarantine write failed",
 			"account_id", key.AccountID,
 			"request_id", key.RequestID,
@@ -599,5 +650,5 @@ func (s *Server) quarantineSettlementEffectIn(j SettlementJournal, key journal.K
 		"reason", reason,
 		"attempts", attempts,
 	)
-	return journal.RecoveredQuarantined
+	return journal.RecoveredQuarantined, err
 }

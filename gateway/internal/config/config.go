@@ -97,6 +97,39 @@ type RouterBackendConfig struct {
 	// must be set together.
 	SlotQueueMaxWaitMs int `yaml:"slot_queue_max_wait_ms,omitempty" json:"slot_queue_max_wait_ms,omitempty"`
 	SlotQueueMaxDepth  int `yaml:"slot_queue_max_depth,omitempty" json:"slot_queue_max_depth,omitempty"`
+	// OfflineAdmit is the routed offline admit (SPEC-006-R030 item 3): admit
+	// a funded routed request locally while the coordinator admit is
+	// unreachable, journal it and replay it later. Off by default; the
+	// coordinator must run with routed_billing.late_admit.enabled first.
+	OfflineAdmit RouterBackendOfflineAdmitConfig `yaml:"offline_admit,omitempty" json:"offline_admit,omitempty"`
+}
+
+// RouterBackendOfflineAdmitConfig bounds the routed offline admit. The cap is
+// per gateway process: each blue/green colour keeps its own.
+type RouterBackendOfflineAdmitConfig struct {
+	Enabled bool `yaml:"enabled" json:"enabled,omitempty"`
+	// MaxCreditsPerAccount is the absolute per-account cap on unreconciled
+	// offline exposure (micro-USD credits; default 1_000_000 = $1).
+	MaxCreditsPerAccount int64 `yaml:"max_credits_per_account" json:"max_credits_per_account,omitempty"`
+	// BalancePercent caps exposure at this share of the last known prepaid
+	// balance (default 10).
+	BalancePercent int64 `yaml:"balance_percent" json:"balance_percent,omitempty"`
+	// SnapshotMaxAgeSeconds is how old the last admit snapshot of an account
+	// may be for an offline admit (default 900).
+	SnapshotMaxAgeSeconds int `yaml:"snapshot_max_age_seconds" json:"snapshot_max_age_seconds,omitempty"`
+	// MaxOpenHoldsPerAccount caps an account's offline holds not yet sealed
+	// (default 50).
+	MaxOpenHoldsPerAccount int `yaml:"max_open_holds_per_account" json:"max_open_holds_per_account,omitempty"`
+	// MaxOpenHoldsTotal caps this process's offline holds not yet sealed
+	// (default 5000).
+	MaxOpenHoldsTotal int `yaml:"max_open_holds_total" json:"max_open_holds_total,omitempty"`
+	// MaxPromptTokensBound refuses an offline admit whose prompt bound is
+	// at or above it (default 128000). The gateway does not know the
+	// coordinator's billing.long_context_prefill_tiers, which apply at
+	// prompt >= min_prompt_tokens: set it at or below the smallest tier's
+	// min_prompt_tokens so an offline bound is never priced below the
+	// coordinator's.
+	MaxPromptTokensBound int64 `yaml:"max_prompt_tokens_bound" json:"max_prompt_tokens_bound,omitempty"`
 }
 
 type RouterBackendDiscoveryConfig struct {
@@ -1057,6 +1090,7 @@ func Default() Config {
 			PerModelConcurrency:     8,
 			BreakerFailureThreshold: 5,
 			BreakerCooldownSeconds:  30,
+			OfflineAdmit:            RouterBackendOfflineAdmitDefaults(),
 		},
 		RuntimePolicy: RuntimePolicyConfig{
 			Enabled:             false,
@@ -1779,9 +1813,52 @@ func validateRouterBackendURL(rawURL, field string) error {
 	return nil
 }
 
+// RouterBackendOfflineAdmitDefaults is router_backend.offline_admit's default:
+// off, $1 per account, 10% of the balance, 15-minute snapshots, 50 open
+// holds per account, 5000 in all, prompt bound 128000 tokens.
+func RouterBackendOfflineAdmitDefaults() RouterBackendOfflineAdmitConfig {
+	return RouterBackendOfflineAdmitConfig{
+		Enabled:                false,
+		MaxCreditsPerAccount:   1_000_000,
+		BalancePercent:         10,
+		SnapshotMaxAgeSeconds:  900,
+		MaxOpenHoldsPerAccount: 50,
+		MaxOpenHoldsTotal:      5000,
+		MaxPromptTokensBound:   128_000,
+	}
+}
+
+func validateRouterBackendOfflineAdmit(oa RouterBackendOfflineAdmitConfig) error {
+	if !oa.Enabled {
+		return nil
+	}
+	if oa.MaxCreditsPerAccount < 1 || oa.MaxCreditsPerAccount > 1_000_000_000 {
+		return fmt.Errorf("router_backend.offline_admit.max_credits_per_account must be in [1, 1000000000]")
+	}
+	if oa.BalancePercent < 1 || oa.BalancePercent > 100 {
+		return fmt.Errorf("router_backend.offline_admit.balance_percent must be in [1, 100]")
+	}
+	if oa.SnapshotMaxAgeSeconds < 1 || oa.SnapshotMaxAgeSeconds > 86400 {
+		return fmt.Errorf("router_backend.offline_admit.snapshot_max_age_seconds must be in [1, 86400]")
+	}
+	if oa.MaxOpenHoldsPerAccount < 1 || oa.MaxOpenHoldsPerAccount > 10_000 {
+		return fmt.Errorf("router_backend.offline_admit.max_open_holds_per_account must be in [1, 10000]")
+	}
+	if oa.MaxOpenHoldsTotal < 1 || oa.MaxOpenHoldsTotal > 1_000_000 {
+		return fmt.Errorf("router_backend.offline_admit.max_open_holds_total must be in [1, 1000000]")
+	}
+	if oa.MaxPromptTokensBound < 1 || oa.MaxPromptTokensBound > 10_000_000 {
+		return fmt.Errorf("router_backend.offline_admit.max_prompt_tokens_bound must be in [1, 10000000]")
+	}
+	return nil
+}
+
 func validateRouterBackendConfig(rb RouterBackendConfig, keyHashSecret string) error {
 	if !rb.Enabled {
 		return nil
+	}
+	if err := validateRouterBackendOfflineAdmit(rb.OfflineAdmit); err != nil {
+		return err
 	}
 	if err := validateRouterBackendURL(rb.BaseURL, "router_backend.base_url"); err != nil {
 		return err

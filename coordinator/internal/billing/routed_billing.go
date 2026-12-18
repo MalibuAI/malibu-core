@@ -121,8 +121,9 @@ var (
 	// ErrRoutedRequestOpenHold reports a late admit whose request_id already
 	// has an open hold (the ambiguous online admit did land, or another
 	// offline hold id was used). The error is a *RoutedOpenHoldError naming
-	// that hold; the gateway closes it with the request's usage instead, on
-	// the terms it was admitted on.
+	// that hold; the gateway seals its offline record without closing it
+	// (SPEC-005 v0.6.58): the hold's owner closes it, or the stale-hold
+	// reaper at its bound.
 	ErrRoutedRequestOpenHold = errors.New("routed billing: request has an open hold")
 	// ErrRoutedLateAdmitNotEligible reports a late admit for a request the
 	// account's Unlimited Plan covers now: the service is free under the
@@ -1374,8 +1375,9 @@ func (s *Store) lateAdmitRoutedHold(ctx context.Context, in RoutedLateAdmission)
 				return ErrRoutedRequestAlreadySettled
 			}
 			// Any open hold of the request, before any re-check or write:
-			// the gateway closes that hold with the request's usage on the
-			// terms it was admitted on (an online hold was balance-checked).
+			// the gateway seals its offline record without closing that hold
+			// (SPEC-005 v0.6.58); the hold's owner closes it, or the reaper at
+			// its bound (an online hold was balance-checked).
 			outcome = RoutedLateAdmitOutcomeOpenHold
 			return &RoutedOpenHoldError{HoldID: other.HoldID}
 		}

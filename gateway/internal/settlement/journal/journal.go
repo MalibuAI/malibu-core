@@ -99,6 +99,13 @@ const (
 	// confirmed; recovery re-sends it identically. It supersedes the job's
 	// EffectMediaAdmit.
 	EffectMediaClose = "media_close"
+	// EffectRoutedOfflineAdmit is written (fsynced) BEFORE a routed request
+	// the gateway admitted offline is dispatched (SPEC-006-R030 item 3). It
+	// carries the whole late-admit body. Recovery replays the late admit
+	// first and only then sends the request's close (its routed_close or
+	// routed_dispatch record, same hold id); the three seal together. A
+	// gateway that does not know this kind leaves it unsealed.
+	EffectRoutedOfflineAdmit = "routed_offline_admit"
 )
 
 // Seal results.
@@ -204,6 +211,10 @@ type Record struct {
 	RoutedSellerAccountID     string `json:"routed_seller_account_id,omitempty"`
 	RoutedSellerPayoutAddress string `json:"routed_seller_payout_address,omitempty"`
 	RoutedSellerEarnedCredits int64  `json:"routed_seller_earned_credits,omitempty"`
+	// RoutedLateAdmitBody is the exact POST /internal/routed-billing/late-admit
+	// body of an EffectRoutedOfflineAdmit record (admit fields plus hold_id,
+	// offline_bound_credits and offline_admitted_at); recovery sends it as is.
+	RoutedLateAdmitBody json.RawMessage `json:"routed_late_admit_body,omitempty"`
 
 	// Media job metadata (SPEC-005 §2.1e, SPEC-006-R032). A media_admit
 	// record carries the admit request; a media_close record carries the
@@ -623,6 +634,10 @@ type ScanResult struct {
 	// newline — the expected shape of a crash mid-append.
 	TornTails int
 	Segments  []SegmentState
+	// RoutedOfflineAdmitKeys lists every EffectRoutedOfflineAdmit key in the
+	// journal, sealed, quarantined or not, so a request id is never admitted
+	// offline twice.
+	RoutedOfflineAdmitKeys []Key
 }
 
 // Scan reads every segment oldest→newest and reduces it to the unsealed set.
@@ -704,6 +719,9 @@ func (j *Journal) Scan() (ScanResult, error) {
 	}
 
 	for _, key := range order {
+		if key.Effect == EffectRoutedOfflineAdmit {
+			result.RoutedOfflineAdmitKeys = append(result.RoutedOfflineAdmitKeys, key)
+		}
 		if sealed[key] || quarantined[key] {
 			continue
 		}

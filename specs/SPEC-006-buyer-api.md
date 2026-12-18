@@ -1,7 +1,9 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.149 (2026-12-18, gateway scale hardening: read-only capacity tier read, outbound connection pools, settlement journal retention, routed slot caps)
+**Version:** 0.9.150 (2026-12-18, routed offline admit)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.54, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.150 (2026-12-18):** `SPEC-006-R030` item 3 and EHBP routed dispatch: routed offline admit, the gateway side of SPEC-005 §2.1d item 6 (v0.6.59). New `router_backend.offline_admit` (`enabled` default `false`; `max_credits_per_account` default `1000000` = $1, `[1, 1000000000]`; `balance_percent` default `10`, `[1, 100]`; `snapshot_max_age_seconds` default `900`, `[1, 86400]`; `max_open_holds_per_account` default `50`, `[1, 10000]`; `max_open_holds_total` default `5000`, `[1, 1000000]`; `max_prompt_tokens_bound` default `128000`, `[1, 10000000]`). Only a request id the gateway generated for the request is admitted offline, and at most once per account. While it is on, every first routed admit carries a gateway-generated `hold_id`, and an admit that fails with a transport error or a coordinator `5xx` (never a `404` or another `4xx`) may be admitted locally for a funded account; the late-admit replay, its dispositions, and the order of close and seal are in item 3. Turn it on only after the coordinator runs with `routed_billing.late_admit.enabled`. `/internal/routed-billing/late-admit` joins `close` as a path the coordinator retry transport re-sends after a broken connection. Operator `/metrics` adds `gateway_routed_offline_admits_total{outcome}`, `gateway_routed_late_admit_replays_total{disposition}`, `gateway_routed_offline_exposure_credits`, `gateway_routed_offline_holds`, `gateway_routed_offline_overdraft_closes_total` and `gateway_routed_offline_overdraft_credits_total`, printed while the flag is on or while this process has seen offline holds or replays (so a drain with the flag off stays visible). With the flag off and no offline records nothing changes (the new metric families are not printed; the config object exists with its defaults). Roll back only after the drain in item 3.
 
 **Change log v0.9.149 (2026-12-18):** Operational gateway changes for a planning load of 300,000 requests/day; no buyer-visible API change. (1) The capacity tier behind the account daily token limit (§7) is read through the gateway's read-only database pool instead of the single writer connection; it reads committed rows, so a tier change applies from the next request. (2) The gateway's outbound HTTP transports (coordinator, coordinator routed/media billing, routed and media upstreams, and the TEE router's upstream) keep up to 64 idle connections per host (256 per transport, 90 s idle timeout) instead of Go's default of 2, so concurrent calls to one host reuse connections instead of opening a new TCP and TLS connection each. (3) Settlement journal (`SPEC-006-R030` item 3): `settlement.journal_retention_hours` defaults to 6 (was 168); `settlement.journal_max_total_bytes` stays 512 MiB and `journal_segment_max_bytes` 16 MiB. Only fully sealed segments with no quarantined effect, other than the active segment, are removed once last written longer ago than the retention; unsealed and quarantined effects are never pruned. New in this version: seals and quarantines usually land in a later segment than their effect, so before a segment is removed, every seal or quarantine record in it for an effect in a kept segment is written again to the active segment and fsynced (not counted against the cap, since the removed segment is larger). Pruning therefore never makes a settled effect look unsealed again or drops a quarantine marker, and a pinned segment does not pin the segments after it. Sizing counts routed records (fleet chat settle effects are smaller; media records are capped at three quarters of the journal), measured by writing records to a journal (`TestJournalDefaultsHoldPlanningLoadWithinRetention`): a routed request in the worst case journals a dispatch effect, a close effect with seller and video fields, and a seal for each, 2,007 bytes in all (the common case, dispatch plus its seal, is about 555 bytes). At 300,000 requests/day that is 574 MiB/day worst case (159 MiB/day common case). The unit is one routed attempt: a request whose earlier `models[]` fallback candidates failed before streaming adds a dispatch effect and seal (about 690 bytes) per failed candidate; even with every request walking four failed candidates (about 3.3 KB per request at the common case) the retained journal stays near 268 MiB, under the cap. Retained bytes are at most the retention window plus two segments (the one the age check has not yet passed and the active one): 574 MiB x 6/24 + 32 MiB = 176 MiB worst case, 2.9x under the cap (common case 72 MiB, 7x). If nothing could be pruned at all (for example every segment pinned by unsealed effects), the cap holds 21 hours of worst-case records (77 hours common case) before the journal refuses records and routed and TEE requests are answered `503` `routed_billing_unavailable`. The cap is deliberately not raised: every recovery pass (every 30 s, twice: recovery and prune) reads the whole journal and holds about 2.5x its size in memory (measured on a developer machine: 387 MiB live heap and about 5 s for a 158 MiB journal), so a larger cap or a long retention would not fit the gateway VM's memory and would take most of its CPU; the 6 h retention keeps the steady-state journal near 72 MiB. `/metrics` adds `gateway_settlement_journal_oldest_segment_age_seconds`: seconds since the least recently written segment other than the active one was last written, as of the last recovery pass (0 with none); well past the retention it means a segment is pinned by an unsealed or quarantined effect. (4) Production routed slots (`SPEC-006-R030` item 5): `router_backend.max_concurrency` 64 (was 32) and `per_model_concurrency` 32 (was 16); the slot queue settings are unchanged. They are not raised further without re-measuring the gateway VM.
 
@@ -6603,7 +6605,9 @@ later phases.
      `POST /internal/routed-billing/admit` with `{request_id, account_id, model,
      funding, day, max_prompt_tokens_bound, max_output_tokens_bound}`. Duplicate
      `request_id` admissions return HTTP 409 `duplicate_request_id` without
-     dispatching upstream; 404 or 5xx fails closed (`503 routed_billing_unavailable`).
+     dispatching upstream; 404 or 5xx fails closed (`503 routed_billing_unavailable`),
+     except that a transport error or `5xx` may be answered by the offline
+     admit below.
      When an initial admit returns `402 insufficient_balance`, `429 allowance_exhausted`,
      or `402 key_budget_exceeded` with `max_output_tokens_bound > 1`, the gateway
      generates a fresh `hold_id` (`rh_` + 32 hex chars) and retries once with
@@ -6620,6 +6624,126 @@ later phases.
      zero credits, journaling `EffectRoutedClose` under a hold-scoped key (gated
      by `max(grace, routedBillingTimeout+10s)` across periodic/startup/peer recovery)
      without sealing `EffectRoutedDispatch`.
+   - **Offline admit (v0.9.150, `router_backend.offline_admit.enabled`,
+     default `false`).** While it is on, the first admit of every routed or
+     EHBP request carries a gateway-generated `hold_id` (`rh_` + 32 lowercase
+     hex), so a replay reuses it. Each prepaid admit answer with
+     `offline_eligible: true` (and neither `unlimited_applied` nor
+     `wholesale_applied`, nor a `-free` model) stores, with the time, the
+     account's `prepaid_available_credits`, the key's
+     `key_remaining_credits` and that the (account, key, model) was seen
+     eligible; any definite `4xx` refusal, an answer without
+     `offline_eligible`, a non-prepaid answer, a `-free` model, or an
+     Unlimited or wholesale answer drops the account's snapshot. Every
+     successful prepaid admit that is neither Unlimited, wholesale nor a
+     `-free` model stores the model's base rates with the time. When admit
+     then fails with a transport error or a `5xx` (a `404`, any other `4xx`,
+     or an unreadable `200` never triggers it), the gateway may admit the
+     request locally. It refuses, with today's `503
+     routed_billing_unavailable`, when: the request id was not generated by
+     this gateway for this request (a client `X-Request-ID`, or any request
+     carrying an `Idempotency-Key`); an offline admit record for the same
+     account and request id is already known (open, sealed or quarantined,
+     in this process's journal or an adopted peer's); the account, key or
+     (account, key, model) has no snapshot, or it or the model's rates are
+     older than `snapshot_max_age_seconds`; the model is a `-free` SKU; the
+     prompt bound is at or above `max_prompt_tokens_bound` (default
+     `128000`; the gateway does not see the coordinator's long-context
+     prefill tiers, which apply at prompt `>= min_prompt_tokens`, so set it at
+     or below the smallest tier's `min_prompt_tokens`); the
+     request is a clamped retry, carries video input, is a spillover
+     attempt or a non-final `models[]` candidate (the final candidate may be
+     admitted offline), or follows an Unlimited slow-lane wait; the account
+     is wholesale or known Unlimited; the journal is unavailable or at or
+     above half its byte cap; the account already has
+     `max_open_holds_per_account` (default `50`, `[1, 10000]`) or the
+     process `max_open_holds_total` (default `5000`, `[1, 1000000]`)
+     offline holds not yet sealed; or this process has not yet scanned its
+     journal since start. The local bound is the gateway's worst-case
+     estimate on the stored base rates (full prompt and output bounds, no
+     cache discount, ceiling rounding); the coordinator prices its own bound
+     at late admit. The outage cap is `min(max_credits_per_account,
+     balance_percent% of prepaid_available_credits)`, further limited by
+     `key_remaining_credits` when present; the sum of the bounds of the
+     account's offline-admitted requests not yet sealed, this one included,
+     must stay within it, or the request is refused (never clamped to fit).
+     The cap is per gateway process: each blue/green colour keeps its own
+     snapshots and exposure, and rebuilds the exposure from its journal
+     before it admits offline. Every recovery pass replaces the exposure it
+     counts for the scanned journal with what the scan found, so a record
+     sealed by anyone stops counting; the holds of an adopted peer journal
+     that no pass has rescanned for an hour stop counting. On accept, the
+     gateway writes an fsynced `EffectRoutedOfflineAdmit` record carrying
+     the exact late-admit body (admit fields, `hold_id`,
+     `offline_bound_credits`, `offline_admitted_at`) BEFORE dispatch; if that
+     write fails the request is refused and nothing is dispatched. The
+     request then runs as an admitted prepaid request with the local bound
+     (the output ceiling and EHBP `X-Malibu-Max-Tokens` are the requested
+     bound), is never served by a seller offer, and its close is never sent
+     inline: the gateway journals it as `EffectRoutedClose` and seals the
+     dispatch record. Recovery replays the record with `POST
+     /internal/routed-billing/late-admit` and follows SPEC-005 §2.1d item 6:
+     on `200` it sends the close (the journaled close, else a bound close
+     `crash_recovery` from the dispatch record, else a zero close
+     `offline_no_close_record` when no unsealed close or dispatch record
+     remains, i.e. the request never reached dispatch or another build
+     sealed its records); before a bound or zero close it re-checks that the
+     request is not in flight; on `409 routed_request_open_hold` naming a hold
+     it seals the offline record and its paired records without sending any
+     close (counted as `open_hold_sealed_unclosed`, the named hold logged;
+     that hold's owner, or the coordinator's stale-hold reaper at its bound,
+     closes it); it seals without a close on `404 account_not_found`, `400
+     invalid_request_body` / `invalid_request`, `409 routed_hold_conflict`,
+     `routed_request_already_settled` and `late_admit_not_eligible`; it keeps
+     the record and retries on `404 late_admit_disabled` or another `404`
+     and on a transport error or `5xx` (not counted), and on `400
+     routed_model_unpriced`, `400 invalid_video_input`, `401`, an open-hold
+     answer without `hold_id`, or any other answer (counted; quarantined with
+     its close at the journal retry limit). A close answered `404` (or another
+     `4xx` other than `409`) is never sealed; it is retried and quarantined
+     at the limit. A close answered `409` means the hold is already closed,
+     and is sealed. The
+     offline record, its close and its dispatch record seal together, the
+     offline record last. A record of a request in flight in this process
+     when the pass began (the in-flight set is read before the journal scan,
+     so a request that finishes during the pass is replayed from a fresh
+     scan), or younger than the routed grace window, waits. Offline records
+     replay after every other unsealed effect of a pass, on their own budget
+     of the pass limit, so they never delay other recovery; on a live or
+     adopted-peer pass a record whose last replay was an uncounted retry
+     (late admit disabled or missing, a transport error or `5xx` on the late
+     admit or the close, or a hold found still in flight just before a bound
+     or zero close) sits out 1, 2,
+     4, ... up to 32 passes (this process's own startup pass replays it at
+     once). Exposure is released only once the
+     offline record's seal or quarantine is written. Journal space: an
+     unsealed or quarantined offline record pins its segment against Prune
+     (as any unsealed effect does), and offline admits stop at half the
+     journal byte cap, so offline records stay within the journal sizing of
+     v0.9.149. The request-id dedupe index covers the records still in the
+     journal (its retention). Rollback (mandatory drain): before rolling a
+     gateway back to a build without offline admit, (1) set
+     `router_backend.offline_admit.enabled: false` (no new offline admits;
+     replay continues and the offline metrics stay printed while records
+     remain), (2) keep the coordinator's `routed_billing.late_admit.enabled`
+     on, (3) wait until `gateway_routed_offline_holds` reads `0` on every
+     colour (a colour that never saw an offline hold prints no such series;
+     treat a missing series as `0`; a client that stops reading with the
+     write-stall deadline disabled can hold a request, and so this gauge,
+     above `0` until TCP gives up), (4) remove the `router_backend.offline_admit` keys (an older
+     build refuses to start with them: strict decode), then roll back. If the
+     drain is skipped, the older build does not know `routed_offline_admit`
+     records. It re-drives their journaled closes as plain closes, gets
+     `404` from the coordinator (no such hold) and seals them, so a later
+     roll-forward finds no close and closes those requests at zero: their
+     usage is lost for good (each account at most its outage cap per
+     process). Because it counts the offline records against its per-pass
+     recovery limit and they sort oldest first, 100 or more of them stop it
+     from re-driving any effect journaled after them, so those failed inline
+     closes are reaped at their full bound. Records also stay unsealed while
+     the coordinator's late admit is off; operators should alert on
+     `gateway_routed_late_admit_replays_total{disposition="disabled"}` and
+     `{disposition="not_found"}`.
    - After `admit` returns `{hold_id, bound_credits}`, the gateway writes a
      durable `EffectRoutedDispatch` journal record (`hold_id`, `bound_credits`,
      `model`, `funding`) before initiating the upstream HTTP request (`0` retries;

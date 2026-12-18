@@ -117,6 +117,7 @@ JSON mode emits one line conforming to the shipped Draft-07 schema:
 | 1.0.x | 0.2.0 through 0.2.4. Deprecated. Default key host is `coordinator.streamvc.live`. |
 | 1.1.0 | Deprecated. Rejects v0.3 tuples that contain `model_hash` (exit 65, `unknown field "model_hash"`) and defaults key lookup to `coordinator.streamvc.live`. |
 | 1.1.1 | 0.2.0 through 0.3.3 (catalog-based model-hash binding per §M). Default key host is `coordinator.malibu.tech`. |
+| 1.2.0 | Same as 1.1.1. Adds `tee --require-app-identity` (see `CHANGELOG.md`). |
 
 A `receipt_version` other than `"3"`, including a SPEC-015 v0.4 settlement receipt (`"4"`), returns `inconclusive` / `unknown_receipt_version`. This binary does not verify settlement receipts.
 

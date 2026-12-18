@@ -578,6 +578,16 @@ func (a *anthropicMessagesAdapter) translateRequest(header http.Header, body []b
 	if len(req.Messages) == 0 {
 		return nil, &anthropicMessagesTranslationError{typ: "invalid_request_error", code: "invalid_request", message: "messages is required"}
 	}
+	normalized, normErr := anthropicNormalizeSystemMessages(req.Messages)
+	if normErr != nil {
+		return nil, &anthropicMessagesTranslationError{typ: "invalid_request_error", code: "unsupported_content_shape", message: normErr.Error()}
+	}
+	req.Messages = normalized
+	strippedSystem, stripErr := anthropicStripToolAdditions(req.System)
+	if stripErr != nil {
+		return nil, &anthropicMessagesTranslationError{typ: "invalid_request_error", code: "unsupported_content_shape", message: "system: " + stripErr.Error()}
+	}
+	req.System = strippedSystem
 	a.guaranteedToolSelection = false
 	a.hasTools = len(req.Tools) > 0
 	a.hasToolResultImages = anthropicMessagesHaveToolResultImages(req.Messages)
@@ -1040,6 +1050,7 @@ func anthropicValidateNestedRequest(raw map[string]json.RawMessage) error {
 				if err != nil {
 					return err
 				}
+				role = strings.TrimSpace(role)
 			}
 			if content, ok := m["content"]; ok {
 				if err := anthropicValidateContentRaw(fmt.Sprintf("messages[%d].content", i), content, role, budget); err != nil {
@@ -1200,6 +1211,23 @@ func anthropicValidateContentRaw(path string, raw json.RawMessage, role string, 
 			if content, ok := m["content"]; ok {
 				if err := anthropicValidateToolResultContentRaw(blockPath+".content", content, budget); err != nil {
 					return err
+				}
+			}
+			if v, ok := m["cache_control"]; ok {
+				if err := anthropicValidateCacheControlRaw(blockPath+".cache_control", v); err != nil {
+					return err
+				}
+			}
+		case "tool_addition":
+			// Claude Code announces an already-listed tool inside system
+			// content; conversion drops the block.
+			if role != "system" {
+				return fmt.Errorf("%s.type %q is not supported", blockPath, typ)
+			}
+			// Other keys are tolerated: the block is dropped before forwarding.
+			if v, ok := m["tool"]; ok {
+				if _, err := anthropicRawObject(v); err != nil {
+					return fmt.Errorf("%s.tool must be an object", blockPath)
 				}
 			}
 			if v, ok := m["cache_control"]; ok {
@@ -1460,7 +1488,7 @@ func anthropicMessagesToChatMessages(messages []anthropicInputMessage, includeTo
 	for i, msg := range messages {
 		role := strings.TrimSpace(msg.Role)
 		if role != "user" && role != "assistant" {
-			return nil, fmt.Errorf("messages[%d].role must be user or assistant", i)
+			return nil, fmt.Errorf("messages[%d].role must be user, assistant or system", i)
 		}
 		converted, err := anthropicMessageToChatMessages(role, msg.Content, includeToolImages)
 		if err != nil {
@@ -1472,6 +1500,157 @@ func anthropicMessagesToChatMessages(messages []anthropicInputMessage, includeTo
 		return nil, fmt.Errorf("messages produced no chat messages")
 	}
 	return out, nil
+}
+
+// anthropicStripToolAdditions drops tool_addition blocks from a system
+// content array. Claude Code sends them inside system messages to announce a
+// tool that is already listed in tools, so they carry nothing to convert.
+// Any other content (a string, null, other blocks) is returned unchanged.
+func anthropicStripToolAdditions(raw json.RawMessage) (json.RawMessage, error) {
+	var blocks []json.RawMessage
+	if len(bytes.TrimSpace(raw)) == 0 || json.Unmarshal(raw, &blocks) != nil || blocks == nil {
+		return raw, nil
+	}
+	kept := make([]json.RawMessage, 0, len(blocks))
+	for _, b := range blocks {
+		var head struct {
+			Type string `json:"type"`
+		}
+		if json.Unmarshal(b, &head) == nil && head.Type == "tool_addition" {
+			continue
+		}
+		kept = append(kept, b)
+	}
+	if len(kept) == len(blocks) {
+		return raw, nil
+	}
+	return json.Marshal(kept)
+}
+
+// anthropicNormalizeSystemMessages accepts the role "system" messages that
+// current Claude Code clients send inside messages. Many open-weight chat
+// templates refuse a system message that is not first, so each one's text
+// (tool_addition blocks dropped) joins the nearest user message: appended to
+// the user message right before it, else merged into the next user message
+// after its tool_result blocks and before its own content. System text after
+// an assistant turn with no user message following is appended to the last
+// user message, so an assistant prefill stays last. Text stays attached to
+// the same user message on later turns. No system role reaches the chat sequence; a
+// user message holding only tool results gains a user text message after
+// its tool replies, a shape every route already handles.
+// Conversion and native-hint extraction both read the normalized list, so
+// their chat message indices stay aligned. A request without system messages
+// is returned as is.
+func anthropicNormalizeSystemMessages(messages []anthropicInputMessage) ([]anthropicInputMessage, error) {
+	hasSystem := false
+	for _, m := range messages {
+		if strings.TrimSpace(m.Role) == "system" {
+			hasSystem = true
+			break
+		}
+	}
+	if !hasSystem {
+		return messages, nil
+	}
+	out := make([]anthropicInputMessage, 0, len(messages))
+	var pending []string
+	lastUser := -1
+	for i, msg := range messages {
+		role := strings.TrimSpace(msg.Role)
+		if role == "system" {
+			content, err := anthropicStripToolAdditions(msg.Content)
+			if err != nil {
+				return nil, fmt.Errorf("messages[%d]: %w", i, err)
+			}
+			text, err := anthropicContentToText(content, true)
+			if err != nil {
+				return nil, fmt.Errorf("messages[%d]: %w", i, err)
+			}
+			if strings.TrimSpace(text) == "" {
+				continue
+			}
+			if n := len(out); n > 0 && strings.TrimSpace(out[n-1].Role) == "user" && len(pending) == 0 {
+				// Right after a user message: keep it there, before the
+				// assistant turn, as the client ordered it.
+				merged, err := anthropicMergeSystemText(out[n-1].Content, []string{text}, false)
+				if err != nil {
+					return nil, fmt.Errorf("messages[%d]: %w", i, err)
+				}
+				out[n-1] = anthropicInputMessage{Role: out[n-1].Role, Content: merged}
+				continue
+			}
+			pending = append(pending, text)
+			continue
+		}
+		if role == "user" && len(pending) > 0 {
+			merged, err := anthropicMergeSystemText(msg.Content, pending, true)
+			if err != nil {
+				return nil, fmt.Errorf("messages[%d]: %w", i, err)
+			}
+			msg = anthropicInputMessage{Role: msg.Role, Content: merged}
+			pending = nil
+		}
+		if role == "user" {
+			lastUser = len(out)
+		}
+		out = append(out, msg)
+	}
+	if len(pending) > 0 {
+		if lastUser < 0 {
+			return nil, fmt.Errorf("messages must include a user message")
+		}
+		merged, err := anthropicMergeSystemText(out[lastUser].Content, pending, false)
+		if err != nil {
+			return nil, fmt.Errorf("messages: %w", err)
+		}
+		out[lastUser] = anthropicInputMessage{Role: out[lastUser].Role, Content: merged}
+	}
+	return out, nil
+}
+
+// anthropicMergeSystemText adds system texts as text blocks to user content:
+// before the user's own blocks (after any tool_result blocks) when before is
+// true, else at the end. String content becomes one text block.
+func anthropicMergeSystemText(raw json.RawMessage, texts []string, before bool) (json.RawMessage, error) {
+	var blocks []json.RawMessage
+	var str string
+	if err := json.Unmarshal(raw, &str); err == nil {
+		b, _ := json.Marshal(map[string]any{"type": "text", "text": str})
+		blocks = []json.RawMessage{b}
+	} else if err := json.Unmarshal(raw, &blocks); err != nil {
+		return nil, fmt.Errorf("content must be a string or content block array")
+	}
+	added := make([]json.RawMessage, 0, len(texts))
+	for _, t := range texts {
+		sep := t + "\n\n"
+		if !before {
+			sep = "\n\n" + t
+		}
+		b, err := json.Marshal(map[string]any{"type": "text", "text": sep})
+		if err != nil {
+			return nil, err
+		}
+		added = append(added, b)
+	}
+	var merged []json.RawMessage
+	if before {
+		var results, rest []json.RawMessage
+		for _, b := range blocks {
+			var head struct {
+				Type string `json:"type"`
+			}
+			_ = json.Unmarshal(b, &head)
+			if head.Type == "tool_result" {
+				results = append(results, b)
+			} else {
+				rest = append(rest, b)
+			}
+		}
+		merged = append(append(append(merged, results...), added...), rest...)
+	} else {
+		merged = append(append(merged, blocks...), added...)
+	}
+	return json.Marshal(merged)
 }
 
 func anthropicMessageToChatMessages(role string, raw json.RawMessage, includeToolImages bool) ([]map[string]any, error) {

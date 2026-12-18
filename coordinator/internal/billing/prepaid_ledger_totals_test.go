@@ -550,6 +550,30 @@ SELECT charge_id, hold_id, request_id, 'offer', 250, ? FROM routed_billing_charg
 	}
 	h.compare("rebuilt after rollback rows")
 
+	// Old binary: zero-promo routed and media settlements still write a
+	// promo row. The triggers count its USDC, and the unlogged derivation
+	// skips the charge because the row exists, before and after a restart.
+	stamp := now.Format(time.RFC3339Nano)
+	h.exec(`INSERT INTO routed_billing_charges (hold_id, request_id, account_id, model, normalized_model, funding, day,
+    prompt_tokens, completion_tokens, prompt_rate_per_mtok, completion_rate_per_mtok, global_multiplier_ppm,
+    provider_share_bps, gross_credits, provider_credits, operator_credits, settle_reason, charged_at)
+VALUES ('h-old-zero-r', 'old-zero-r', 'r1', 'm', 'm', 'prepaid', '2026-12-18', 0, 0, 1, 1, 1000000, 0, 400, 0, 400, 'completed', ?)`, stamp)
+	h.exec(`INSERT INTO media_billing_charges (hold_id, request_id, account_id, model, kind, size, funding, day,
+    held_units, billed_units, unit_credits, bound_credits, gross_credits, refunded_credits, operator_credits, outcome, charged_at)
+VALUES ('h-old-zero-m', 'old-zero-m', 'r1', 'img', 'image', '1024x1024', 'prepaid', '2026-12-18', 300, 300, 1, 300, 300, 0, 300, 'succeeded', ?)`, stamp)
+	for _, row := range []struct {
+		req, source string
+		usdc        int64
+	}{{"old-zero-r", "routed", 400}, {"old-zero-m", "media", 300}} {
+		h.exec(`INSERT INTO promo_credit_charges (account_id, request_id, source_type, gross_credits, promo_credits, usdc_credits, created_at_utc)
+VALUES ('r1', ?, ?, ?, 0, ?, ?)`, row.req, row.source, row.usdc, row.usdc, now.Format(time.RFC3339Nano))
+	}
+	h.compare("old-binary zero-promo rows")
+	if err := store.ensurePrepaidLedgerTotals(h.ctx); err != nil {
+		t.Fatal(err)
+	}
+	h.compare("restart after old-binary zero-promo rows")
+
 	// force_rebuild rebuilds once and clears itself.
 	h.exec(`UPDATE prepaid_ledger_totals SET crypto_paid_credits = crypto_paid_credits + 7 WHERE account_id = 'r1'`)
 	h.exec(`INSERT INTO prepaid_ledger_totals_meta (name, value) VALUES ('force_rebuild', 1)`)

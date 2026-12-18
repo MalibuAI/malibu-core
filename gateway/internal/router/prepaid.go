@@ -638,7 +638,7 @@ func (s *Server) applyPrepaidOutcomeLocked(ctx context.Context, accountID string
 	if !s.recordPrepaidZeroProbeIfUnchanged(accountID, s.now().UTC(), startSeq) {
 		return false
 	}
-	if clearPrepaid && !s.isPrepaidOnlyAccountBestEffort(accountID) {
+	if clearPrepaid && (isInstantSignupAccount(accountID) || !s.isPrepaidOnlyAccountBestEffort(accountID)) {
 		s.notePrepaidMarker(ctx, accountID, false)
 	}
 	return false
@@ -671,6 +671,7 @@ func (s *Server) probePrepaidBalanceStatusOpts(ctx context.Context, accountID st
 		return false, false, false
 	}
 	var fl *syncProbeFlight
+	leaderCancelRetries := 0
 	for {
 		now := s.now().UTC()
 		s.prepaidZeroProbeMu.Lock()
@@ -690,6 +691,16 @@ func (s *Server) probePrepaidBalanceStatusOpts(ctx context.Context, accountID st
 			select {
 			case <-existing.done:
 			case <-ctx.Done():
+				return false, false, false
+			}
+			if existing.leaderCanceled && ctx.Err() == nil {
+				if leaderCancelRetries < 2 {
+					leaderCancelRetries++
+					continue
+				}
+				if isInstantSignupAccount(accountID) {
+					return false, false, true
+				}
 				return false, false, false
 			}
 			if !forceFresh {
@@ -722,6 +733,7 @@ func (s *Server) probePrepaidBalanceStatusOpts(ctx context.Context, accountID st
 			defer func() { <-s.instantFundingProbeSem }()
 		case <-ctx.Done():
 			waitTimer.Stop()
+			fl.leaderCanceled = true
 			return false, false, false
 		case <-waitTimer.C:
 			fl.semSaturated = true
@@ -730,11 +742,13 @@ func (s *Server) probePrepaidBalanceStatusOpts(ctx context.Context, accountID st
 	}
 	if s.syncFundingProbeSem != nil {
 		waitTimer := time.NewTimer(150 * time.Millisecond)
-		defer waitTimer.Stop()
 		select {
 		case s.syncFundingProbeSem <- struct{}{}:
+			waitTimer.Stop()
 			defer func() { <-s.syncFundingProbeSem }()
 		case <-ctx.Done():
+			waitTimer.Stop()
+			fl.leaderCanceled = true
 			return false, false, false
 		case <-waitTimer.C:
 			fl.semSaturated = true

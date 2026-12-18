@@ -178,10 +178,14 @@ func (s *Server) reserveAllowanceOnly(ctx context.Context, subject *usageSubject
 		return storage.QuotaDecision{}, nil, false
 	}
 	if !s.allowanceActive(ctx, subject.AccountID, req.WindowDate) && !s.hasSpendableFunding(subject.AccountID) {
-		if hint := prepaidProbeHintFromContext(ctx); hint != nil && hint.probed && hint.confirmedZero && !hint.funded && !hint.semSaturated {
+		if hint := prepaidProbeHintFromContext(ctx); hint != nil && hint.probed && !hint.funded && ((hint.confirmedZero && !hint.semSaturated) || (hint.semSaturated && isInstantSignupAccount(subject.AccountID))) {
 			return storage.QuotaDecision{}, nil, false
 		}
-		if !s.allowanceActive(ctx, subject.AccountID, prepaidMarker) {
+		// Never let an optimistic prepaidMarker (deposit-intent or unverified
+		// PAYMENT-SIGNATURE) bypass instant-signup probe isolation or saturation
+		// fail-closed; funded acct_inst_* accounts already passed above via
+		// hasSpendableFunding.
+		if isInstantSignupAccount(subject.AccountID) || !s.allowanceActive(ctx, subject.AccountID, prepaidMarker) {
 			if !subject.PrepaidAccount {
 				return storage.QuotaDecision{}, nil, false
 			}
@@ -252,8 +256,6 @@ func (s *Server) noteAllowanceResponse(r *http.Request, subject *usageSubject, r
 			// A 402 can mean "too little for this request" with credit left,
 			// so let a balance read decide whether the account is still funded.
 			s.maybeProbeAccountFundingAsync(subject.AccountID)
-		} else if resp.StatusCode == http.StatusTooManyRequests && subject.AccountID != "" && !s.hasSpendableFunding(subject.AccountID) && !s.allowanceActive(r.Context(), subject.AccountID, prepaidMarker) {
-			s.recordPrepaidZeroProbe(subject.AccountID, s.now().UTC())
 		}
 		subject.AllowanceFunded = false
 		if err := s.markFundingWithRetry(subject.AccountID, requestID(r), storage.FundingSourceQuota); err != nil {

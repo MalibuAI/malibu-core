@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/augstar/macprovider-gateway/internal/auth"
 	"github.com/augstar/macprovider-gateway/internal/config"
@@ -622,17 +623,91 @@ func TestInstantSignupProbeSaturationFailsClosedAndIsolatesPayingProbes(t *testi
 		t.Fatalf("saturated instant probe leaked upstream: chatCalls=%d balanceCalls=%d", chatCalls.Load(), balanceCalls.Load())
 	}
 
+	// Self-minting optimistic prepaidMarker (deposit-intent / unverified
+	// PAYMENT-SIGNATURE) must not bypass instant-signup saturation fail-closed.
+	v := validateKeyForTest(t, store, signup.APIKey)
+	srv.notePrepaid(context.Background(), v.AccountID)
+	out = postChat(t, h, signup.APIKey, chatBody(false), map[string]string{"X-Request-ID": "00000000-0000-4000-8000-00000000c102"})
+	if out.Code != http.StatusTooManyRequests || !strings.Contains(out.Body.String(), "quota_exhausted") {
+		t.Fatalf("prepaidMarker-primed saturated instant chat status=%d body=%s", out.Code, out.Body.String())
+	}
+	if chatCalls.Load() != 0 || balanceCalls.Load() != 0 {
+		t.Fatalf("prepaidMarker-primed saturated instant probe leaked upstream: chatCalls=%d balanceCalls=%d", chatCalls.Load(), balanceCalls.Load())
+	}
+
 	// Paying prepaid_* accounts still have full access to syncFundingProbeSem.
 	funded, _, semSat := srv.probePrepaidBalanceStatus(context.Background(), "prepaid_paying_ok")
 	if !funded || semSat {
 		t.Fatalf("paying probe blocked by instant saturation: funded=%v semSat=%v", funded, semSat)
 	}
 
-	// Context cancellation during semaphore wait returns cleanly without setting semSaturated.
-	cancelledCtx, cancel := context.WithCancel(context.Background())
-	cancel()
-	funded, confirmedZero, semSat := srv.probePrepaidBalanceStatus(cancelledCtx, "acct_inst_cancel_test")
+	// Live context cancelling during semaphore wait returns cleanly in <150ms without setting semSaturated.
+	waitCtx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	funded, confirmedZero, semSat := srv.probePrepaidBalanceStatus(waitCtx, "acct_inst_cancel_test")
 	if funded || confirmedZero || semSat {
 		t.Fatalf("cancelled instant probe = (%v,%v,%v), want (false,false,false)", funded, confirmedZero, semSat)
+	}
+	if elapsed := time.Since(start); elapsed >= 150*time.Millisecond {
+		t.Fatalf("cancelled instant probe waited %s, want <150ms", elapsed)
+	}
+}
+
+func TestProbeLeaderCancelRetriesLiveWaiter(t *testing.T) {
+	var balanceCalls atomic.Int32
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == prepaidUpstreamPrefix+"balance" {
+			balanceCalls.Add(1)
+			return responseWithBody(http.StatusOK, http.Header{"Content-Type": {"application/json"}}, `{"paid":"5.000000","available":"5.000000"}`), nil
+		}
+		return responseWithBody(http.StatusNotFound, nil, `{}`), nil
+	})}
+	_, store, _, cfg := newRetryHarness(t, client, nil)
+	srv := New(cfg, store, nil, WithHTTPClient(client))
+
+	for range cap(srv.instantFundingProbeSem) {
+		srv.instantFundingProbeSem <- struct{}{}
+	}
+	acct := "acct_inst_leader_cancel"
+	leaderCtx, cancelLeader := context.WithCancel(context.Background())
+	leaderDone := make(chan struct{})
+	go func() {
+		defer close(leaderDone)
+		srv.probePrepaidBalanceStatus(leaderCtx, acct)
+	}()
+	// Wait until the leader has registered its flight.
+	for deadline := time.Now().Add(time.Second); time.Now().Before(deadline); time.Sleep(2 * time.Millisecond) {
+		srv.prepaidZeroProbeMu.Lock()
+		_, ok := srv.syncProbeFlights[acct]
+		srv.prepaidZeroProbeMu.Unlock()
+		if ok {
+			break
+		}
+	}
+	waiterDone := make(chan struct {
+		funded, confirmedZero, semSat bool
+	}, 1)
+	go func() {
+		f, z, s := srv.probePrepaidBalanceStatus(context.Background(), acct)
+		waiterDone <- struct{ funded, confirmedZero, semSat bool }{f, z, s}
+	}()
+	// Wait until the waiter joins the flight, then cancel the leader and release a slot.
+	for deadline := time.Now().Add(time.Second); time.Now().Before(deadline); time.Sleep(2 * time.Millisecond) {
+		srv.prepaidZeroProbeMu.Lock()
+		fl := srv.syncProbeFlights[acct]
+		joined := fl != nil && fl.joinedWaiters > 0
+		srv.prepaidZeroProbeMu.Unlock()
+		if joined {
+			break
+		}
+	}
+	cancelLeader()
+	<-leaderDone
+	<-srv.instantFundingProbeSem
+	res := <-waiterDone
+	<-srv.instantFundingProbeSem
+	if !res.funded || res.semSat || balanceCalls.Load() != 1 {
+		t.Fatalf("live waiter after leader cancel = %+v balanceCalls=%d, want funded=true semSat=false balanceCalls=1", res, balanceCalls.Load())
 	}
 }

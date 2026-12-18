@@ -257,11 +257,12 @@ type prepaidObservation struct {
 }
 
 type syncProbeFlight struct {
-	done          chan struct{}
-	joinedWaiters int
-	funded        bool
-	confirmedZero bool
-	semSaturated  bool
+	done           chan struct{}
+	joinedWaiters  int
+	funded         bool
+	confirmedZero  bool
+	semSaturated   bool
+	leaderCanceled bool
 }
 
 type publicModelsFlight struct {

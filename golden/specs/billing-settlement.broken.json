@@ -12,5 +12,37 @@
         "promo_spent": "promo_spent + 1"
       }
     }
+  ],
+  "additional_defects": [
+    {
+      "bug_description": "Planted defect: CloseRoutedOfflineHoldOverdraft charges the offline hold past the account's funded USDC but never records the routed_overdrafts row, so unfunded spend is invisible and spent_units exceeds paid_units with no recorded overdraft.",
+      "expected_violation": "BalanceConservation",
+      "override_actions": [
+        {
+          "name": "CloseRoutedOfflineHoldOverdraft",
+          "guard": "routed_hold_status == 'offline' and (paid_units - spent_units - fleet_usdc_held - routed_usdc_held - media_usdc_held) < 1",
+          "updates": {
+            "routed_hold_status": "'charged'",
+            "spent_units": "spent_units + 1"
+          }
+        }
+      ]
+    },
+    {
+      "bug_description": "Planted defect: CloseRoutedOfflineHold over-records overdraft: a funded offline close (the account's funds cover the charge) still writes a routed_overdrafts row, so an overdraft is recorded with no deficit behind it.",
+      "expected_violation": "RoutedOverdraftBackedByDeficit",
+      "override_actions": [
+        {
+          "name": "CloseRoutedOfflineHold",
+          "guard": "routed_hold_status == 'offline' and (paid_units - spent_units - fleet_usdc_held - routed_usdc_held - media_usdc_held) >= 1",
+          "updates": {
+            "routed_hold_status": "'charged'",
+            "spent_units": "spent_units + 1",
+            "routed_overdraft_units": "routed_overdraft_units + 1",
+            "routed_overdraft_backed": "spent_units + 1 + fleet_usdc_held + routed_usdc_held + media_usdc_held > paid_units"
+          }
+        }
+      ]
+    }
   ]
 }

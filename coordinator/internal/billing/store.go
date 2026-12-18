@@ -58,6 +58,13 @@ type Store struct {
 	// can say whether unpaid USDC has a payout path (SPEC-005 §11.4).
 	payoutsEnabled atomic.Bool
 
+	// routedObserver receives routed late-admit and overdraft events (metrics).
+	routedObserver atomic.Pointer[routedObserverBox]
+	// routedLateAdmitEnabled mirrors routed_billing.late_admit.enabled: while
+	// false, routed admit skips the offline-eligibility read and never
+	// reports offline_eligible (SPEC-005 §2.1d item 6).
+	routedLateAdmitEnabled atomic.Bool
+
 	// routeSnapshotJournalPruneCursor is the journal id the R-15.10 prune
 	// walk resumes after; the mutex serializes prune runs.
 	routeSnapshotJournalPruneMu     sync.Mutex

@@ -5,9 +5,11 @@ import (
 	"crypto/ed25519"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -82,10 +84,15 @@ func snapshotPrepaidBillingDB(t *testing.T, store *Store, payer, nonce, intentID
 	routedHoldStatus := "none"
 	if routedReqID != "" {
 		var rStatus string
-		if err := store.db.QueryRowContext(ctx, `SELECT status FROM routed_holds WHERE account_id = ? AND request_id = ?`, account, routedReqID).Scan(&rStatus); err == nil {
-			if rStatus == "closed" {
+		var rOffline int
+		if err := store.db.QueryRowContext(ctx, `SELECT status, offline FROM routed_holds WHERE account_id = ? AND request_id = ?`, account, routedReqID).Scan(&rStatus, &rOffline); err == nil {
+			switch {
+			case rStatus == "closed":
 				routedHoldStatus = "charged"
-			} else {
+			case rOffline == 1:
+				// SPEC-005 §2.1d item 6: an active late-admitted hold.
+				routedHoldStatus = "offline"
+			default:
 				routedHoldStatus = rStatus
 			}
 		}
@@ -103,7 +110,13 @@ SELECT COALESCE(SUM(MAX(rh.bound_credits - COALESCE(pch.bound_credits, 0), 0)), 
    AND pch.request_id = rh.request_id
    AND pch.source_type = 'routed'
    AND pch.status <> 'charged'
- WHERE rh.account_id = ? AND rh.funding = 'prepaid' AND rh.status = 'active'`, account).Scan(&routedUSDCHeld)
+ WHERE rh.account_id = ? AND rh.funding = 'prepaid' AND rh.status = 'active' AND rh.offline = 0`, account).Scan(&routedUSDCHeld)
+	var routedOverdraftCredits int64
+	_ = store.db.QueryRowContext(ctx, `SELECT COALESCE(SUM(overdraft_credits), 0) FROM routed_overdrafts WHERE account_id = ?`, account).Scan(&routedOverdraftCredits)
+	// routed_overdraft_backed: every overdraft row is the part of its charge
+	// the funds available to it could not cover (a real deficit then).
+	var overdraftUnbacked int
+	_ = store.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM routed_overdrafts WHERE account_id = ? AND overdraft_credits <> gross_credits - available_before_credits)`, account).Scan(&overdraftUnbacked)
 
 	// SPEC-005 §2.1e media lane: the traces run one media job at a time per
 	// account, so the account's media holds give the job's state.
@@ -224,11 +237,13 @@ SELECT COUNT(*)
 		// contract (proven by gateway/internal/router/media_journal_test.go)
 		// every media admit is journaled before it is sent and sealed when
 		// the hold settles, and this side of the trace never delivers.
-		"media_gateway_job":      mediaGatewayJob,
-		"promo_spent":            int(bal.PromoSpent / unitCredits),
-		"affiliate_status":       affStatus,
-		"self_referral_detected": blockedCnt > 0,
-		"loopback_receipt_state": loopbackReceiptState,
+		"media_gateway_job":       mediaGatewayJob,
+		"promo_spent":             int(bal.PromoSpent / unitCredits),
+		"affiliate_status":        affStatus,
+		"self_referral_detected":  blockedCnt > 0,
+		"loopback_receipt_state":  loopbackReceiptState,
+		"routed_overdraft_units":  int((routedOverdraftCredits + unitCredits - 1) / unitCredits),
+		"routed_overdraft_backed": overdraftUnbacked == 0,
 	}
 }
 
@@ -330,6 +345,104 @@ func TestGoldenDBTrace_BillingSettlement(t *testing.T) {
 		}
 		after = snapshotPrepaidBillingDB(t, store, "", "", intentID, account, fleetReq, routedReq, unit)
 		trace = append(trace, goldenBillingTraceStep{Action: "CloseRoutedPrepaidHold", Before: before, After: after})
+
+		verifyBillingGoldenTrace(t, "billing-settlement.spec.json", trace)
+	})
+
+	// Trace 1c (SPEC-005 §2.1d item 6): routed offline admit. A late admit
+	// over an open routed hold is refused without a write (the gateway
+	// closes that hold); a late admit closes funded; a second closes past
+	// the balance and records its overdraft.
+	t.Run("DirectDeposit_RoutedLateAdmit_OpenHold_Overdraft", func(t *testing.T) {
+		_, store := newRequestAndBillingStores(t)
+		account := "acct_golden_late"
+		routedReq := "req_golden_late_routed_1"
+		var trace []goldenBillingTraceStep
+		snap := func(intentID string) map[string]any {
+			return snapshotPrepaidBillingDB(t, store, "", "", intentID, account, "", routedReq, unit)
+		}
+		lateIn := func(holdID, req string) RoutedLateAdmission {
+			return RoutedLateAdmission{
+				RoutedHoldAdmission: RoutedHoldAdmission{
+					HoldID: holdID, AccountID: account, RequestID: req, Model: "deepseek-r1", NormalizedModel: "deepseek-r1",
+					Funding: RoutedFundingPrepaid, MaxPromptTokens: 1_000_000, PromptRatePerMtok: unit, CompletionRateMtok: unit,
+					GlobalMultiplierPPM: 1_000_000, Now: allowanceTestNow,
+				},
+				OfflineBoundCredits: 3 * unit, OfflineAdmittedAt: allowanceTestNow.Add(-time.Minute), CapCredits: unit,
+			}
+		}
+
+		before := snap("")
+		intent, err := store.CreateDepositIntent(ctx, account, "0xpayto", "wallet", "0xsender", 2*unit, 100, allowanceTestNow)
+		if err != nil {
+			t.Fatalf("CreateDepositIntent: %v", err)
+		}
+		after := snap(intent.ID)
+		trace = append(trace, goldenBillingTraceStep{Action: "OpenDepositIntent", Before: before, After: after})
+
+		before = after
+		if _, err := store.CreditDirectDeposit(ctx, account, intent.ID, "0xsender", "0xpayto", "0xtxlate1", 2*unit, 105, allowanceTestNow); err != nil {
+			t.Fatalf("CreditDirectDeposit: %v", err)
+		}
+		after = snap(intent.ID)
+		trace = append(trace, goldenBillingTraceStep{Action: "ClaimDepositIntent", Before: before, After: after})
+
+		before = after
+		online, err := store.AdmitRoutedHold(ctx, lateIn("", routedReq).RoutedHoldAdmission)
+		if err != nil {
+			t.Fatalf("AdmitRoutedHold: %v", err)
+		}
+		after = snap(intent.ID)
+		trace = append(trace, goldenBillingTraceStep{Action: "AdmitRoutedPrepaidHold", Before: before, After: after})
+
+		// The late admit for the same request names the open hold and
+		// writes nothing.
+		var open *RoutedOpenHoldError
+		if _, err := store.LateAdmitRoutedHold(ctx, lateIn("rh_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1", routedReq)); !errors.As(err, &open) || open.HoldID != online.HoldID {
+			t.Fatalf("LateAdmitRoutedHold(open hold): %v", err)
+		}
+		if got := snap(intent.ID); !reflect.DeepEqual(got, after) {
+			t.Fatalf("refused late admit changed state: %v -> %v", after, got)
+		}
+
+		before = after
+		if _, err := store.CloseRoutedHold(ctx, RoutedCloseInput{HoldID: online.HoldID, PromptTokens: 1_000_000, Now: allowanceTestNow}); err != nil {
+			t.Fatalf("CloseRoutedHold(online): %v", err)
+		}
+		after = snap(intent.ID)
+		trace = append(trace, goldenBillingTraceStep{Action: "CloseRoutedPrepaidHold", Before: before, After: after})
+
+		before = after
+		routedReq = "req_golden_late_routed_2"
+		h1, err := store.LateAdmitRoutedHold(ctx, lateIn("rh_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa2", routedReq))
+		if err != nil || h1.BoundCredits != unit {
+			t.Fatalf("LateAdmitRoutedHold: %+v err=%v", h1, err)
+		}
+		after = snap(intent.ID)
+		trace = append(trace, goldenBillingTraceStep{Action: "LateAdmitRouted", Before: before, After: after})
+
+		before = after
+		if c, err := store.CloseRoutedHold(ctx, RoutedCloseInput{HoldID: h1.HoldID, PromptTokens: 1_000_000, Now: allowanceTestNow}); err != nil || c.OverdraftCredits != 0 {
+			t.Fatalf("CloseRoutedHold(funded offline): %+v err=%v", c, err)
+		}
+		after = snap(intent.ID)
+		trace = append(trace, goldenBillingTraceStep{Action: "CloseRoutedOfflineHold", Before: before, After: after})
+
+		before = after
+		routedReq = "req_golden_late_routed_3"
+		h2, err := store.LateAdmitRoutedHold(ctx, lateIn("rh_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa3", routedReq))
+		if err != nil {
+			t.Fatalf("LateAdmitRoutedHold: %v", err)
+		}
+		after = snap(intent.ID)
+		trace = append(trace, goldenBillingTraceStep{Action: "LateAdmitRouted", Before: before, After: after})
+
+		before = after
+		if c, err := store.CloseRoutedHold(ctx, RoutedCloseInput{HoldID: h2.HoldID, PromptTokens: 1_000_000, Now: allowanceTestNow}); err != nil || c.OverdraftCredits != unit {
+			t.Fatalf("CloseRoutedHold(overdraft): %+v err=%v", c, err)
+		}
+		after = snap(intent.ID)
+		trace = append(trace, goldenBillingTraceStep{Action: "CloseRoutedOfflineHoldOverdraft", Before: before, After: after})
 
 		verifyBillingGoldenTrace(t, "billing-settlement.spec.json", trace)
 	})

@@ -354,3 +354,13 @@ seller_ledger:
   # account IDs, env:NAME, or "none". While unset, nothing is seeded and
   # every boot and SIGHUP logs ERROR.
   # partner_seed_accounts: "acct_a,acct_b"   # or "none" (final once applied)
+
+# Routed late admit (SPEC-005 §2.1d item 6). When on, the gateway may replay
+# routed requests it admitted offline while the coordinator was unreachable;
+# each offline hold's bound is capped at max_credits (micro-USD credits,
+# 1000000 = $1). Off by default (the route answers 404 late_admit_disabled,
+# and admit never reports offline_eligible). Read at startup.
+routed_billing:
+  late_admit:
+    enabled: false
+    max_credits: 1000000

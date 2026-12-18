@@ -254,6 +254,7 @@ type Config struct {
 	Affiliate                    AffiliateConfig              `yaml:"affiliate"`
 	UnlimitedPlan                UnlimitedPlanConfig          `yaml:"unlimited_plan"`
 	SellerLedger                 SellerLedgerConfig           `yaml:"seller_ledger"`
+	RoutedBilling                RoutedBillingConfig          `yaml:"routed_billing"`
 	AutotuneFeeds                AutotuneFeedsConfig          `yaml:"autotune"`
 	GatewayPolicy                GatewayPolicyConfig          `yaml:"gateway_policy"`
 	ProofOfWeights               ProofOfWeightsConfig         `yaml:"proof_of_weights"`
@@ -2653,6 +2654,7 @@ func Default() Config {
 		Affiliate:      DefaultAffiliateConfig(),
 		UnlimitedPlan:  DefaultUnlimitedPlanConfig(),
 		SellerLedger:   DefaultSellerLedgerConfig(),
+		RoutedBilling:  DefaultRoutedBillingConfig(),
 		Billing: BillingConfig{
 			Retention: BillingRetentionConfig{
 				Enabled:                     true,
@@ -4063,6 +4065,9 @@ func (c Config) Validate() error {
 		return err
 	}
 	if err := c.validateSellerLedger(); err != nil {
+		return err
+	}
+	if err := c.validateRoutedBilling(); err != nil {
 		return err
 	}
 	if err := c.validateStats(); err != nil {

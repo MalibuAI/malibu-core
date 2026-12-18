@@ -665,6 +665,20 @@ type keyAdmission struct {
 	budget               *int64
 	spentBefore          int64
 	alertEnqueued        bool
+	// budgetAfter and spentAfter are the key's budget and spend once the
+	// admission's hold is counted; set by finishKeyAdmissionTx.
+	budgetAfter *int64
+	spentAfter  int64
+}
+
+// remainingAfter is the key's budget left in this interval after the
+// admission's hold, or nil when the key has no budget.
+func (a keyAdmission) remainingAfter() *int64 {
+	if a.keyID == "" || a.budgetAfter == nil {
+		return nil
+	}
+	rem := max(*a.budgetAfter-a.spentAfter, 0)
+	return &rem
 }
 
 // prepareKeyAdmissionTx attributes the request to callerKey if it is new to
@@ -672,13 +686,27 @@ type keyAdmission struct {
 // depth), performs atomic UTC period rollover if due, and refuses a retry
 // whose attributed key differs from the caller's while either key has a budget.
 func prepareKeyAdmissionTx(ctx context.Context, q allowanceDB, accountID, requestID, callerKey, model string, now time.Time) (keyAdmission, error) {
+	return prepareKeyAdmissionModeTx(ctx, q, accountID, requestID, callerKey, model, now, true)
+}
+
+// prepareKeyAdmissionNoRefuseTx is prepareKeyAdmissionTx for a request that
+// was already served (routed late admit, SPEC-005 §2.1d item 6): it
+// attributes the request exactly as prepareKeyAdmissionTx would, but never
+// refuses for an attribution clash or the key's allowed_models allowlist, so
+// the request's cost still counts toward its key. A request already
+// attributed to another key stays with that key.
+func prepareKeyAdmissionNoRefuseTx(ctx context.Context, q allowanceDB, accountID, requestID, callerKey, model string, now time.Time) (keyAdmission, error) {
+	return prepareKeyAdmissionModeTx(ctx, q, accountID, requestID, callerKey, model, now, false)
+}
+
+func prepareKeyAdmissionModeTx(ctx context.Context, q allowanceDB, accountID, requestID, callerKey, model string, now time.Time, refuse bool) (keyAdmission, error) {
 	a := keyAdmission{accountID: accountID, requestID: requestID}
 	var attributed string
 	err := q.QueryRowContext(ctx, `
 SELECT key_id FROM prepaid_request_keys WHERE account_id = ? AND request_id = ?`, accountID, requestID).Scan(&attributed)
 	switch {
 	case err == nil:
-		if attributed != callerKey {
+		if refuse && attributed != callerKey {
 			for _, k := range []string{attributed, callerKey} {
 				has, err := keyHasBudgetTx(ctx, q, accountID, k)
 				if err != nil {
@@ -710,7 +738,7 @@ SELECT key_id FROM prepaid_request_keys WHERE account_id = ? AND request_id = ?`
 		if err != nil {
 			return a, err
 		}
-		if len(kr.allowedModels) > 0 && !KeyModelAllowed(kr.allowedModels, model) {
+		if refuse && len(kr.allowedModels) > 0 && !KeyModelAllowed(kr.allowedModels, model) {
 			return a, ErrKeyModelNotAllowed
 		}
 		kr, err = rolloverKeyRowTx(ctx, q, accountID, callerKey, kr, now)
@@ -738,7 +766,7 @@ VALUES (?, ?, ?, ?, ?, 0, ?)`, accountID, requestID, callerKey, kr.epoch, base, 
 		return a, err
 	}
 	if ok {
-		if len(kr.allowedModels) > 0 && !KeyModelAllowed(kr.allowedModels, model) {
+		if refuse && len(kr.allowedModels) > 0 && !KeyModelAllowed(kr.allowedModels, model) {
 			return a, ErrKeyModelNotAllowed
 		}
 		kr, err = rolloverKeyRowTx(ctx, q, accountID, a.keyID, kr, now)
@@ -768,6 +796,7 @@ func finishKeyAdmissionTx(ctx context.Context, q allowanceDB, a *keyAdmission, n
 		return errKeyBudgetReached
 	}
 	a.alertEnqueued = enqueued
+	a.budgetAfter, a.spentAfter = kr.budget, kr.spent
 	return nil
 }
 

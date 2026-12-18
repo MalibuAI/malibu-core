@@ -28,6 +28,11 @@ type Store interface {
 	CloseRoutedHold(ctx context.Context, in billing.RoutedCloseInput) (billing.RoutedCharge, error)
 }
 
+// LateAdmitStore is implemented by *billing.Store (SPEC-005 §2.1d item 6).
+type LateAdmitStore interface {
+	LateAdmitRoutedHold(ctx context.Context, in billing.RoutedLateAdmission) (billing.RoutedHold, error)
+}
+
 type videoInputRateCardReader interface {
 	VideoInputRateCard() config.VideoInputRateCard
 }
@@ -38,7 +43,9 @@ type Config struct {
 	SellerTransferVerifier billing.BaseTransferVerifier
 	SellerTreasuryAddress  string
 	SellerPayoutLimits     billing.SellerPayoutLimits
-	Logger                 zerolog.Logger
+	// LateAdmit is routed_billing.late_admit (SPEC-005 §2.1d item 6).
+	LateAdmit config.RoutedLateAdmitConfig
+	Logger    zerolog.Logger
 }
 
 type Service struct {
@@ -106,6 +113,21 @@ type admitResponse struct {
 	VideoBoundCredits           int64  `json:"video_bound_credits,omitempty"`
 	VideoRateCardSHA256         string `json:"video_rate_card_sha256,omitempty"`
 	VideoVisualIncludedInPrompt bool   `json:"video_visual_included_in_prompt,omitempty"`
+	// OfflineEligible, PrepaidAvailableCredits and KeyRemainingCredits are
+	// the gateway's offline-admission snapshot (SPEC-005 §2.1d item 6).
+	OfflineEligible         bool   `json:"offline_eligible,omitempty"`
+	PrepaidAvailableCredits int64  `json:"prepaid_available_credits,omitempty"`
+	KeyRemainingCredits     *int64 `json:"key_remaining_credits,omitempty"`
+	// Offline marks a hold recorded by late admit.
+	Offline bool `json:"offline,omitempty"`
+}
+
+// lateAdmitRequest is the admit request plus the gateway's offline record
+// (SPEC-005 §2.1d item 6). hold_id is required.
+type lateAdmitRequest struct {
+	admitRequest
+	OfflineBoundCredits int64  `json:"offline_bound_credits"`
+	OfflineAdmittedAt   string `json:"offline_admitted_at"`
 }
 
 type closeRequest struct {
@@ -140,6 +162,7 @@ type closeResponse struct {
 	OperatorCredits           int64  `json:"operator_credits"`
 	SupplierOfferID           string `json:"supplier_offer_id,omitempty"`
 	SellerEarnedCredits       int64  `json:"seller_earned_credits,omitempty"`
+	OverdraftCredits          int64  `json:"overdraft_credits,omitempty"`
 	SettleReason              string `json:"settle_reason"`
 }
 
@@ -165,6 +188,8 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.handleAdmit(w, r)
 	case "close":
 		s.handleClose(w, r)
+	case "late-admit":
+		s.handleLateAdmit(w, r)
 	default:
 		writeError(w, http.StatusNotFound, "invalid_request_error", "not_found", "Not found")
 	}
@@ -176,25 +201,44 @@ func (s *Service) handleAdmit(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Invalid JSON request body")
 		return
 	}
+	admission, ok := s.buildAdmission(w, &req)
+	if !ok {
+		return
+	}
+	hold, err := s.store.AdmitRoutedHold(r.Context(), admission)
+	if err != nil {
+		s.writeAdmitError(w, err, req.AccountID, req.RequestID)
+		return
+	}
+	resp := admitResponseFor(hold)
+	// routed_billing.late_admit.enabled is the single switch for offline
+	// admission: with it off no gateway is told an account is eligible.
+	resp.OfflineEligible = resp.OfflineEligible && s.cfg.LateAdmit.Enabled
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// buildAdmission validates an admit request and prices it against the
+// current rate card; on failure it has written the error response.
+func (s *Service) buildAdmission(w http.ResponseWriter, req *admitRequest) (billing.RoutedHoldAdmission, bool) {
 	req.Model = strings.TrimSpace(req.Model)
 	if req.AccountID == "" || req.RequestID == "" || req.Model == "" {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", "account_id, request_id, and model are required")
-		return
+		return billing.RoutedHoldAdmission{}, false
 	}
 	if s.cfg.RewardsConfig == nil {
 		writeError(w, http.StatusServiceUnavailable, "server_error", "routed_billing_unavailable", "Rate card unavailable")
-		return
+		return billing.RoutedHoldAdmission{}, false
 	}
 	rewards := s.cfg.RewardsConfig()
 	matchedKey, entry := billing.RateKeyFor(rewards.RateCard, req.Model)
 	if matchedKey == "" || matchedKey == "default" || entry.PromptCreditsPerMtok <= 0 || entry.CompletionCreditsPerMtok <= 0 {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "routed_model_unpriced", "Routed model has no active positive rate-card row")
-		return
+		return billing.RoutedHoldAdmission{}, false
 	}
 	multiplierPPM := billing.ParseMultiplierPPM(rewards.GlobalMultiplier)
 	if multiplierPPM <= 0 {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "routed_model_unpriced", "Rate multiplier must be positive")
-		return
+		return billing.RoutedHoldAdmission{}, false
 	}
 	admission := billing.RoutedHoldAdmission{
 		HoldID:                    strings.TrimSpace(req.HoldID),
@@ -231,7 +275,7 @@ func (s *Service) handleAdmit(w http.ResponseWriter, r *http.Request) {
 				s.cfg.Logger.Warn().Err(err).Str("account_id", req.AccountID).Str("request_id", req.RequestID).Msg("routed billing invalid video_input")
 				writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_video_input", "Invalid video input parameters")
 			}
-			return
+			return billing.RoutedHoldAdmission{}, false
 		}
 		admission.VideoPricingMode = videoPrice.PricingMode
 		admission.VideoMaxUnits = videoPrice.MaxUnits
@@ -239,52 +283,55 @@ func (s *Service) handleAdmit(w http.ResponseWriter, r *http.Request) {
 		admission.VideoRateCardSHA256 = videoPrice.RateCardSHA256
 		admission.VideoVisualIncludedInPrompt = videoPrice.VisualTokensIncludedInPrompt
 	}
-	hold, err := s.store.AdmitRoutedHold(r.Context(), admission)
-	if err != nil {
-		switch {
-		case errors.Is(err, billing.ErrRoutedInsufficientPrepaid):
-			writeError(w, http.StatusPaymentRequired, "insufficient_balance", "insufficient_balance", "Insufficient prepaid balance")
-		case errors.Is(err, billing.ErrKeyModelNotAllowed):
-			writeError(w, http.StatusForbidden, "permission_error", "model_not_allowed_for_key", billing.KeyModelNotAllowedMessage)
-		case errors.Is(err, billing.ErrKeyBudgetExceeded):
-			writeError(w, http.StatusPaymentRequired, "insufficient_quota", "key_budget_exceeded", billing.KeyBudgetExceededMessage)
-		case errors.Is(err, billing.ErrUnlimitedPaced):
-			// Slow lane: the request is free but must wait. The gateway
-			// holds it for retry_after_ms (bounded) and admits again.
-			wait := time.Second
-			var pe *billing.UnlimitedPaceError
-			if errors.As(err, &pe) && pe.RetryAfter > 0 {
-				wait = pe.RetryAfter
-			}
-			if wait > billing.UnlimitedMaxPaceDebt {
-				wait = billing.UnlimitedMaxPaceDebt
-			}
-			secs := int64((wait + time.Second - 1) / time.Second)
-			w.Header().Set("Retry-After", strconv.FormatInt(secs, 10))
-			writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": map[string]any{
-				"type":           "rate_limit_exceeded",
-				"code":           "plan_slow_lane_paced",
-				"message":        "Unlimited plan daily full-speed allowance used; slow lane is pacing requests",
-				"retry_after_ms": wait.Milliseconds(),
-			}})
-		case errors.Is(err, billing.ErrUnlimitedSlotsBusy):
-			w.Header().Set("Retry-After", "1")
-			writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "plan_slots_busy", "Unlimited plan concurrent slot limit reached")
-		case errors.Is(err, billing.ErrRoutedAllowanceExhausted):
-			writeError(w, http.StatusTooManyRequests, "insufficient_quota", "allowance_exhausted", "Daily stake allowance exhausted")
-		case errors.Is(err, billing.ErrRoutedBillingUnsupported):
-			writeError(w, http.StatusForbidden, "permission_error", "routed_model_billing_unsupported", "Account billing mode is unsupported on routed models")
-		case errors.Is(err, billing.ErrRoutedHoldConflict):
-			writeError(w, http.StatusConflict, "invalid_request_error", "routed_hold_conflict", err.Error())
-		case errors.Is(err, billing.ErrRoutedInvalid):
-			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", err.Error())
-		default:
-			s.cfg.Logger.Warn().Err(err).Str("account_id", req.AccountID).Str("request_id", req.RequestID).Msg("routed billing admit failed")
-			writeError(w, http.StatusServiceUnavailable, "server_error", "routed_billing_unavailable", "Routed billing unavailable")
+	return admission, true
+}
+
+func (s *Service) writeAdmitError(w http.ResponseWriter, err error, accountID, requestID string) {
+	switch {
+	case errors.Is(err, billing.ErrRoutedInsufficientPrepaid):
+		writeError(w, http.StatusPaymentRequired, "insufficient_balance", "insufficient_balance", "Insufficient prepaid balance")
+	case errors.Is(err, billing.ErrKeyModelNotAllowed):
+		writeError(w, http.StatusForbidden, "permission_error", "model_not_allowed_for_key", billing.KeyModelNotAllowedMessage)
+	case errors.Is(err, billing.ErrKeyBudgetExceeded):
+		writeError(w, http.StatusPaymentRequired, "insufficient_quota", "key_budget_exceeded", billing.KeyBudgetExceededMessage)
+	case errors.Is(err, billing.ErrUnlimitedPaced):
+		// Slow lane: the request is free but must wait. The gateway
+		// holds it for retry_after_ms (bounded) and admits again.
+		wait := time.Second
+		var pe *billing.UnlimitedPaceError
+		if errors.As(err, &pe) && pe.RetryAfter > 0 {
+			wait = pe.RetryAfter
 		}
-		return
+		if wait > billing.UnlimitedMaxPaceDebt {
+			wait = billing.UnlimitedMaxPaceDebt
+		}
+		secs := int64((wait + time.Second - 1) / time.Second)
+		w.Header().Set("Retry-After", strconv.FormatInt(secs, 10))
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": map[string]any{
+			"type":           "rate_limit_exceeded",
+			"code":           "plan_slow_lane_paced",
+			"message":        "Unlimited plan daily full-speed allowance used; slow lane is pacing requests",
+			"retry_after_ms": wait.Milliseconds(),
+		}})
+	case errors.Is(err, billing.ErrUnlimitedSlotsBusy):
+		w.Header().Set("Retry-After", "1")
+		writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "plan_slots_busy", "Unlimited plan concurrent slot limit reached")
+	case errors.Is(err, billing.ErrRoutedAllowanceExhausted):
+		writeError(w, http.StatusTooManyRequests, "insufficient_quota", "allowance_exhausted", "Daily stake allowance exhausted")
+	case errors.Is(err, billing.ErrRoutedBillingUnsupported):
+		writeError(w, http.StatusForbidden, "permission_error", "routed_model_billing_unsupported", "Account billing mode is unsupported on routed models")
+	case errors.Is(err, billing.ErrRoutedHoldConflict):
+		writeError(w, http.StatusConflict, "invalid_request_error", "routed_hold_conflict", err.Error())
+	case errors.Is(err, billing.ErrRoutedInvalid):
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", err.Error())
+	default:
+		s.cfg.Logger.Warn().Err(err).Str("account_id", accountID).Str("request_id", requestID).Msg("routed billing admit failed")
+		writeError(w, http.StatusServiceUnavailable, "server_error", "routed_billing_unavailable", "Routed billing unavailable")
 	}
-	writeJSON(w, http.StatusOK, admitResponse{
+}
+
+func admitResponseFor(hold billing.RoutedHold) admitResponse {
+	return admitResponse{
 		HoldID:                      hold.HoldID,
 		AccountID:                   hold.AccountID,
 		RequestID:                   hold.RequestID,
@@ -311,7 +358,86 @@ func (s *Service) handleAdmit(w http.ResponseWriter, r *http.Request) {
 		VideoBoundCredits:           hold.VideoBoundCredits,
 		VideoRateCardSHA256:         hold.VideoRateCardSHA256,
 		VideoVisualIncludedInPrompt: hold.VideoVisualIncludedInPrompt,
+		OfflineEligible:             hold.OfflineEligible,
+		PrepaidAvailableCredits:     hold.PrepaidAvailableCredits,
+		KeyRemainingCredits:         hold.KeyRemainingCredits,
+		Offline:                     hold.Offline,
+	}
+}
+
+// handleLateAdmit records a routed request the gateway admitted offline
+// (SPEC-005 §2.1d item 6). 404 late_admit_disabled while the route is off;
+// the gateway keeps its journal record and retries later.
+func (s *Service) handleLateAdmit(w http.ResponseWriter, r *http.Request) {
+	if !s.cfg.LateAdmit.Enabled {
+		writeError(w, http.StatusNotFound, "invalid_request_error", "late_admit_disabled", "Routed late admit is disabled")
+		return
+	}
+	store, ok := s.store.(LateAdmitStore)
+	if !ok {
+		writeError(w, http.StatusServiceUnavailable, "server_error", "routed_billing_unavailable", "Routed late admit unavailable")
+		return
+	}
+	var req lateAdmitRequest
+	if err := decodeStrictJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Invalid JSON request body")
+		return
+	}
+	if strings.TrimSpace(req.HoldID) == "" || req.OfflineBoundCredits <= 0 || strings.TrimSpace(req.OfflineAdmittedAt) == "" {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", "hold_id, offline_bound_credits, and offline_admitted_at are required")
+		return
+	}
+	admittedAt, err := time.Parse(time.RFC3339, strings.TrimSpace(req.OfflineAdmittedAt))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", "offline_admitted_at must be RFC3339")
+		return
+	}
+	admission, ok := s.buildAdmission(w, &req.admitRequest)
+	if !ok {
+		return
+	}
+	hold, err := store.LateAdmitRoutedHold(r.Context(), billing.RoutedLateAdmission{
+		RoutedHoldAdmission: admission,
+		OfflineBoundCredits: req.OfflineBoundCredits,
+		OfflineAdmittedAt:   admittedAt.UTC(),
+		CapCredits:          s.cfg.LateAdmit.MaxCredits,
 	})
+	if err != nil {
+		switch {
+		case errors.Is(err, billing.ErrRoutedAccountNotFound):
+			writeError(w, http.StatusNotFound, "invalid_request_error", "account_not_found", "Account not found")
+		case errors.Is(err, billing.ErrRoutedRequestAlreadySettled):
+			writeError(w, http.StatusConflict, "invalid_request_error", "routed_request_already_settled", "Routed request already settled under another hold")
+		case errors.Is(err, billing.ErrRoutedRequestOpenHold):
+			var open *billing.RoutedOpenHoldError
+			if !errors.As(err, &open) || strings.TrimSpace(open.HoldID) == "" {
+				// Never send routed_request_open_hold without the hold to close.
+				s.cfg.Logger.Warn().Err(err).Str("request_id", req.RequestID).Msg("routed late admit open hold without id")
+				writeError(w, http.StatusServiceUnavailable, "server_error", "routed_billing_unavailable", "Routed billing unavailable")
+				return
+			}
+			holdID := open.HoldID
+			writeJSON(w, http.StatusConflict, map[string]any{
+				"error": map[string]string{
+					"type":    "invalid_request_error",
+					"code":    "routed_request_open_hold",
+					"message": "Routed request has an open hold; close that hold with the request's usage",
+				},
+				"hold_id": holdID,
+			})
+		case errors.Is(err, billing.ErrRoutedLateAdmitNotEligible):
+			writeError(w, http.StatusConflict, "invalid_request_error", "late_admit_not_eligible", "Routed request is covered by the account's Unlimited Plan; seal it without a charge")
+		case errors.Is(err, billing.ErrRoutedHoldConflict):
+			writeError(w, http.StatusConflict, "invalid_request_error", "routed_hold_conflict", err.Error())
+		case errors.Is(err, billing.ErrRoutedInvalid):
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", err.Error())
+		default:
+			s.cfg.Logger.Warn().Err(err).Str("account_id", req.AccountID).Str("request_id", req.RequestID).Msg("routed billing late admit failed")
+			writeError(w, http.StatusServiceUnavailable, "server_error", "routed_billing_unavailable", "Routed billing unavailable")
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, admitResponseFor(hold))
 }
 
 func (s *Service) handleClose(w http.ResponseWriter, r *http.Request) {
@@ -366,6 +492,7 @@ func (s *Service) handleClose(w http.ResponseWriter, r *http.Request) {
 		OperatorCredits:           charge.OperatorCredits,
 		SupplierOfferID:           charge.SupplierOfferID,
 		SellerEarnedCredits:       charge.SellerEarnedCredits,
+		OverdraftCredits:          charge.OverdraftCredits,
 		SettleReason:              charge.SettleReason,
 	})
 }

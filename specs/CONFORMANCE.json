@@ -7480,13 +7480,21 @@
       "state": "pending",
       "implementation": [
         "gateway/internal/router/public_feeds.go:handlePublicRateCard",
+        "gateway/internal/router/public_feeds.go:func (s *Server) resolveRateCardBody",
+        "gateway/internal/router/public_feeds.go:func (s *Server) mergedRateCardFlight",
         "gateway/internal/router/public_feeds.go:handlePublicStatsOverview"
       ],
       "tests": [
         "gateway/internal/router/public_feeds_test.go:TestPublicFeedsUnauthenticatedExactBytes",
         "gateway/internal/router/public_feeds_test.go:TestPublicFeedsDoNotExposePartnerStatsRoutes",
         "gateway/internal/router/public_feeds_test.go:TestPublicFeedsRateCardAndSigCacheTogether",
-        "gateway/internal/router/public_feeds_test.go:TestPublicRateCardCacheBoundIsFiveMinutes"
+        "gateway/internal/router/public_feeds_test.go:TestPublicRateCardCacheBoundIsFiveMinutes",
+        "gateway/internal/router/public_feeds_test.go:TestPublicRateCardServesRoutedRowsFromMergedView",
+        "gateway/internal/router/public_feeds_test.go:TestPublicRateCardModelViewKeepsSignedVersionAndMarksRoutedRows",
+        "gateway/internal/router/public_feeds_test.go:TestPublicRateCardMergedViewExpiresAt60sAndFallsBackToFreshSignedPair",
+        "gateway/internal/router/public_feeds_test.go:TestPublicRateCardMergedFetchIsSharedAcrossWaiters",
+        "gateway/internal/router/public_feeds_test.go:TestPublicRateCardMergedColdCacheFallsBackToOneSignedFetch",
+        "gateway/internal/router/public_feeds_test.go:TestDiscoveryRateCardColdCachePricesRoutedRowsAndCachesMergedView"
       ],
       "journeys": [],
       "evidence": [],
@@ -15569,6 +15577,7 @@
         "gateway/internal/router/swarm_cost_test.go:func TestSwarmSeatPriceRoundsUpAndSaturates",
         "gateway/internal/router/swarm_cost_test.go:func TestSwarmUsageReportsSeatLatencyPerAccount",
         "gateway/internal/router/swarm_cost_test.go:func TestSwarmDollarCapRefusalsShareOneRateCardRead",
+        "gateway/internal/router/swarm_cost_test.go:func TestSwarmDollarCapConcurrentRequestsShareOneRateCardRead",
         "gateway/internal/router/swarm_cost_test.go:func TestSwarmCouncilFailsWhenACapSkipsJudges",
         "gateway/internal/router/swarm_cost_test.go:func TestSwarmDollarCapDefaultSeatOutputLimit",
         "gateway/internal/router/swarm_cost_test.go:func TestSwarmPanickingSeatStopsTheCap",

@@ -79,18 +79,22 @@ echo "ok: conf.d gets only http-safe stats files; vhosts include location snippe
 
 if ! command -v docker >/dev/null 2>&1; then
   echo "SKIP: docker not available locally; CI runs this test"
+  [ "${CI:-}" = "true" ] && { echo "FAIL: required tool missing in CI" >&2; exit 1; }
   exit 0
 fi
 if ! docker info >/dev/null 2>&1; then
   echo "SKIP: docker daemon not reachable; CI runs this test"
+  [ "${CI:-}" = "true" ] && { echo "FAIL: required tool missing in CI" >&2; exit 1; }
   exit 0
 fi
 if ! command -v python3 >/dev/null 2>&1; then
   echo "SKIP: python3 not available (needed for upstream mock); CI runs this test"
+  [ "${CI:-}" = "true" ] && { echo "FAIL: required tool missing in CI" >&2; exit 1; }
   exit 0
 fi
 if ! command -v curl >/dev/null 2>&1; then
   echo "SKIP: curl not available; CI runs this test"
+  [ "${CI:-}" = "true" ] && { echo "FAIL: required tool missing in CI" >&2; exit 1; }
   exit 0
 fi
 

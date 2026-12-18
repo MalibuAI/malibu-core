@@ -2164,7 +2164,9 @@ snippet still sits in `conf.d/` (before v0.2.10), its `limit_req` is
 inherited by every vhost, so such a service would otherwise share one
 600/min bucket across every call it makes from its address.
 
-A listed address is exempt on every vhost that inherits the limit, so
+A listed address is exempt on every vhost that inherits the limit
+(on a host still loading a pre-v0.2.10 `conf.d/` copy of the partner
+snippet; otherwise only on the stats locations), so
 the list MUST hold only addresses dedicated to the operator's own
 service, never a shared NAT or proxy egress: any client behind a listed
 address also escapes the ceiling. The match uses `$remote_addr`, so no

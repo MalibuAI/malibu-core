@@ -381,8 +381,8 @@ func TestSwarmPanickingSeatStopsTheCap(t *testing.T) {
 	_, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(cfg *config.Config) {
 		cfg.Coordinator.BuyerURL = "http://coordinator.test"
 	})
-	// The panic fires in the seat-pricing step on this goroutine: the
-	// merged rate-card cache lookup reads the clock.
+	// The panic fires on this goroutine once the seat is running (the first
+	// clock read after arming is the seat start time).
 	up := &swarmCostUpstream{card: swarmTestRateCard, cardStatus: http.StatusOK, outcome: "verified", content: "ok"}
 	var armed atomic.Bool
 	srv := New(cfg, store, fakeOAuth{}, WithNow(func() time.Time {

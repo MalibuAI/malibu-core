@@ -241,9 +241,12 @@ func (s *Server) mergedRateCardFlight(r *http.Request) *mergedRateCardFetch {
 		defer func() {
 			if rec := recover(); rec != nil && !published {
 				slog.Error("merged rate-card fetch panicked", "panic", rec)
+				// The lock is never held across a call that can panic, so
+				// taking it here cannot deadlock; time.Now avoids a clock
+				// hook that may itself have panicked.
 				s.rateCardMergedFetchMu.Lock()
 				f.fetched = publicFeedFetch{gatewayErr: true, status: http.StatusBadGateway}
-				f.finished = s.now()
+				f.finished = time.Now()
 				s.rateCardMergedFetchMu.Unlock()
 				close(f.done)
 			}
@@ -262,9 +265,10 @@ func (s *Server) mergedRateCardFlight(r *http.Request) *mergedRateCardFetch {
 			s.fetchAndStoreRateCardPair(signedCtx, req, baseURL, publicRateCardPath, false)
 			signedCancel()
 		}
+		finished := s.now()
 		s.rateCardMergedFetchMu.Lock()
 		f.fetched = fetched
-		f.finished = s.now()
+		f.finished = finished
 		if ok && s.rateCardMergedFetch == f {
 			s.rateCardMergedFetch = nil
 		}

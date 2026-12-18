@@ -2,6 +2,8 @@ package prepaid
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -361,4 +363,35 @@ func (c *stripeAPIClient) CreateBillingPortalSession(ctx context.Context, custom
 		return "", errors.New("stripe billing portal session missing url")
 	}
 	return resp.URL, nil
+}
+
+// stripeEmailKeyHash is a short, stable hash of an email for idempotency
+// keys, so the address itself never appears in a key.
+func stripeEmailKeyHash(email string) string {
+	sum := sha256.Sum256([]byte(strings.ToLower(strings.TrimSpace(email))))
+	return hex.EncodeToString(sum[:8])
+}
+
+// SetCustomerEmailIfEmpty sets email on a Stripe Customer that has none. A
+// customer that already has an email (for example one the buyer changed in
+// the billing portal) or that was deleted is left alone.
+func (c *stripeAPIClient) SetCustomerEmailIfEmpty(ctx context.Context, customerID, email string) error {
+	if customerID == "" || email == "" {
+		return nil
+	}
+	var cust struct {
+		Email   *string `json:"email"`
+		Deleted bool    `json:"deleted"`
+	}
+	path := "/v1/customers/" + url.PathEscape(customerID)
+	if _, err := c.doUnlimited(ctx, http.MethodGet, path, nil, "", &cust); err != nil {
+		return err
+	}
+	if cust.Deleted || (cust.Email != nil && *cust.Email != "") {
+		return nil
+	}
+	form := url.Values{}
+	form.Set("email", email)
+	_, err := c.doUnlimited(ctx, http.MethodPost, path, form, "customer-email:"+customerID+":"+stripeEmailKeyHash(email), nil)
+	return err
 }

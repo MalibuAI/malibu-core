@@ -62,6 +62,10 @@ type UnlimitedCheckoutRequest struct {
 	AccountID, Mode, Src, ReferralCode string
 	Seats                              int
 	SuccessURL, CancelURL              string
+	// BuyerEmail is the buyer's sign-in email from the gateway, or "". It is
+	// set on the Stripe Customer (Checkout gets a pre-created customer, so
+	// customer_email cannot be passed) so Stripe can email receipts.
+	BuyerEmail string
 }
 
 // UnlimitedCheckoutResult is the Stripe Checkout session to redirect to.
@@ -200,8 +204,16 @@ func (s *Service) CreateUnlimitedCheckout(ctx context.Context, req UnlimitedChec
 		return UnlimitedCheckoutResult{}, err
 	}
 	customerID := check.StripeCustomerID
+	if customerID != "" && req.BuyerEmail != "" {
+		// A customer made earlier (a card top-up, or an older checkout) may
+		// have no email. Fill it in, never overwrite one, and never block
+		// checkout on it.
+		if err := s.stripeClient.SetCustomerEmailIfEmpty(ctx, customerID, req.BuyerEmail); err != nil {
+			s.cfg.Logger.Warn().Err(err).Str("account_id", req.AccountID).Msg("unlimited checkout: could not set the stripe customer email")
+		}
+	}
 	if customerID == "" {
-		created, err := s.stripeClient.CreateCustomer(ctx, req.AccountID)
+		created, err := s.stripeClient.CreateCustomer(ctx, req.AccountID, req.BuyerEmail)
 		if err != nil {
 			return UnlimitedCheckoutResult{}, fmt.Errorf("%w: create customer: %v", ErrStripeUpstream, err)
 		}

@@ -181,13 +181,22 @@ func (c *stripeAPIClient) doForm(ctx context.Context, method, path string, form 
 	return nil, nil
 }
 
-func (c *stripeAPIClient) CreateCustomer(ctx context.Context, accountID string) (string, error) {
+// CreateCustomer creates the account's Stripe Customer. email may be "".
+// The idempotency key includes a hash of the email, so a retry with the same
+// email replays and a call with a different email is not refused by Stripe
+// as a reused key with other parameters.
+func (c *stripeAPIClient) CreateCustomer(ctx context.Context, accountID, email string) (string, error) {
 	form := url.Values{}
 	form.Set("metadata[account_id]", accountID)
+	idemKey := "customer:" + accountID
+	if email != "" {
+		form.Set("email", email)
+		idemKey += ":" + stripeEmailKeyHash(email)
+	}
 	var resp struct {
 		ID string `json:"id"`
 	}
-	if _, err := c.doForm(ctx, http.MethodPost, "/v1/customers", form, "customer:"+accountID, &resp); err != nil {
+	if _, err := c.doForm(ctx, http.MethodPost, "/v1/customers", form, idemKey, &resp); err != nil {
 		return "", err
 	}
 	if strings.TrimSpace(resp.ID) == "" {

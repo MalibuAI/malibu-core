@@ -32,6 +32,10 @@ type fakeUnlimitedStripe struct {
 	refunds   []string
 	refundKey []string
 	versions  map[string]bool
+	// customers holds each created customer's email; custKeys the
+	// Idempotency-Key of each customer create.
+	customers map[string]string
+	custKeys  []string
 	// failRefunds makes that many refund calls fail with a 500 first.
 	failRefunds int
 }
@@ -43,10 +47,11 @@ func newFakeUnlimitedStripe() *fakeUnlimitedStripe {
 			"price_year":  {"id": "price_year", "active": true, "currency": "usd", "unit_amount": billing.UnlimitedAnnualCentsPerSeat, "type": "recurring", "recurring": map[string]any{"interval": "year", "interval_count": 1}},
 			"price_trial": {"id": "price_trial", "active": true, "currency": "usd", "unit_amount": billing.UnlimitedTrialFeeCents, "type": "one_time"},
 		},
-		subs:     map[string]map[string]any{},
-		invoices: map[string]map[string]any{},
-		forms:    map[string][]url.Values{},
-		versions: map[string]bool{},
+		subs:      map[string]map[string]any{},
+		invoices:  map[string]map[string]any{},
+		forms:     map[string][]url.Values{},
+		versions:  map[string]bool{},
+		customers: map[string]string{},
 	}
 }
 
@@ -62,7 +67,26 @@ func (f *fakeUnlimitedStripe) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 	parts := strings.Split(strings.Trim(r.URL.Path, "/"), "/")
 	switch {
 	case r.Method == http.MethodPost && r.URL.Path == "/v1/customers":
-		write(map[string]any{"id": "cus_" + form.Get("metadata[account_id]")})
+		id := "cus_" + form.Get("metadata[account_id]")
+		f.customers[id] = form.Get("email")
+		f.custKeys = append(f.custKeys, r.Header.Get("Idempotency-Key"))
+		write(map[string]any{"id": id})
+	case len(parts) == 3 && parts[1] == "customers":
+		email, ok := f.customers[parts[2]]
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
+			write(map[string]any{"error": map[string]any{"code": "resource_missing"}})
+			return
+		}
+		if r.Method == http.MethodPost {
+			email = form.Get("email")
+			f.customers[parts[2]] = email
+		}
+		var e any
+		if email != "" {
+			e = email
+		}
+		write(map[string]any{"id": parts[2], "email": e})
 	case r.Method == http.MethodGet && len(parts) == 3 && parts[1] == "prices":
 		if p, ok := f.prices[parts[2]]; ok {
 			write(p)
@@ -584,4 +608,65 @@ func TestUnlimitedWebhookManualInvoiceMismatchRetries(t *testing.T) {
 	if len(fake.refunds) != 0 || len(fake.deleted) != 0 {
 		t.Fatalf("a running subscription must not be refunded or canceled: %v %v", fake.refunds, fake.deleted)
 	}
+}
+
+func TestUnlimitedCheckoutPutsBuyerEmailOnCustomer(t *testing.T) {
+	svc, store, fake, nowp := newUnlimitedTestService(t)
+	ctx := context.Background()
+	ok := func(acct, email string) {
+		t.Helper()
+		if _, err := svc.CreateUnlimitedCheckout(ctx, UnlimitedCheckoutRequest{AccountID: acct, Mode: "monthly", Seats: 1, SuccessURL: "https://malibu.tech/ok", CancelURL: "https://malibu.tech/no", BuyerEmail: email}); err != nil {
+			t.Fatalf("checkout %s: %v", acct, err)
+		}
+	}
+
+	// New customer: email set on create; the idempotency key carries a
+	// hash, never the address.
+	ok("acct_e", "buyer@example.com")
+	if got := fake.customers["cus_acct_e"]; got != "buyer@example.com" {
+		t.Fatalf("new customer email = %q", got)
+	}
+	if k := fake.custKeys[len(fake.custKeys)-1]; !strings.HasPrefix(k, "customer:acct_e:") || strings.Contains(k, "example.com") {
+		t.Fatalf("customer idempotency key %q", k)
+	}
+
+	// No email: unchanged key and no email field.
+	ok("acct_n", "")
+	if got := fake.customers["cus_acct_n"]; got != "" {
+		t.Fatalf("no-email customer email = %q", got)
+	}
+	if k := fake.custKeys[len(fake.custKeys)-1]; k != "customer:acct_n" {
+		t.Fatalf("no-email idempotency key %q", k)
+	}
+
+	// Existing customer with no email (e.g. from a card top-up): filled in.
+	fake.mu.Lock()
+	fake.customers["cus_old"] = ""
+	fake.mu.Unlock()
+	if _, err := store.BindStripeCustomer(ctx, "acct_old", "cus_old", *nowp); err != nil {
+		t.Fatal(err)
+	}
+	ok("acct_old", "old@example.com")
+	if got := fake.customers["cus_old"]; got != "old@example.com" {
+		t.Fatalf("existing customer email = %q", got)
+	}
+
+	// Existing customer with an email: never overwritten.
+	fake.mu.Lock()
+	fake.customers["cus_kept"] = "kept@example.com"
+	fake.mu.Unlock()
+	if _, err := store.BindStripeCustomer(ctx, "acct_kept", "cus_kept", *nowp); err != nil {
+		t.Fatal(err)
+	}
+	posts := len(fake.forms["POST /v1/customers/cus_kept"])
+	ok("acct_kept", "other@example.com")
+	if got := fake.customers["cus_kept"]; got != "kept@example.com" || len(fake.forms["POST /v1/customers/cus_kept"]) != posts {
+		t.Fatalf("existing email overwritten: %q", got)
+	}
+
+	// A failed email update does not block checkout.
+	if _, err := store.BindStripeCustomer(ctx, "acct_gone", "cus_gone", *nowp); err != nil {
+		t.Fatal(err)
+	}
+	ok("acct_gone", "gone@example.com")
 }

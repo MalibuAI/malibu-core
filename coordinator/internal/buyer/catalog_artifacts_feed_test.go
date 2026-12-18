@@ -635,9 +635,17 @@ func TestLoadAutotuneFeedsEnforcesUncensoredWeightSeparation(t *testing.T) {
 			modelKey: "test-model-uncensored",
 			model:    artifactModelJSON(""),
 			want:     "uncensored/abliterated/heretic model_id requires an uncensored/abliterated/heretic artifact",
-			// The fixture's candidate catalog has no row for this key, and
-			// that binding check (feed integrity) stays fatal.
-			loadErr: "is absent from the candidate catalog",
+			// Its only artifact is the primary, so the breach stays fatal.
+			loadErr: "(primary artifact)",
+		},
+		{
+			name:     "abliterated primary artifact under censored base model stays fatal",
+			modelKey: "test-model",
+			model:    strings.ReplaceAll(artifactModelJSON(""), `"mlx-4bit"`, `"mlx-abliterated-4bit"`),
+			want:     "uncensored/abliterated/heretic artifact may not be attached to a non-uncensored base model_id",
+			// The primary is bound to the candidate row's hash and admitted on
+			// the primary-row path, so a breach there must not load.
+			loadErr: "(primary artifact)",
 		},
 		{
 			name:     "censored artifact with negated uncensored notes accepted",

@@ -292,11 +292,13 @@ func artifactHasUncensoredWeightMarker(artifactID string, entry catalogArtifactE
 // non-uncensored base model_id, and an uncensored/abliterated/heretic model_id
 // may never attach a non-uncensored base artifact.
 //
-// It is a per-artifact content rule, not a feed-integrity rule: a signed feed
+// For a non-primary artifact it is a per-artifact content rule: a signed feed
 // with such an entry still loads, and the entry is denied at admission
-// (BuildArtifactIdentityIndex puts its pair on the blocked list) so a single
-// mislabelled artifact can never be served under the base model_id nor keep
-// the coordinator from starting. The publisher refuses such a release.
+// (BuildArtifactIdentityIndex keeps it out of the expected identities and puts
+// its pair on the blocked list), so one mislabelled extra artifact cannot keep
+// the coordinator from starting. A breach on a model's primary artifact stays
+// fatal at feed load (the primary is bound to the candidate row's hash). The
+// publisher and the pre-activation release check refuse any breach.
 func validateUncensoredWeightSeparation(modelKey, artifactID string, entry catalogArtifactEntry) error {
 	modelUncensored := hasUncensoredWeightMarker(modelKey)
 	artifactUncensored := artifactHasUncensoredWeightMarker(artifactID, entry)
@@ -373,6 +375,15 @@ func validateCatalogArtifactModels(models map[string]catalogArtifactModel) error
 			label := fmt.Sprintf("model %q artifact %q", key, artifactID)
 			if err := validateCatalogArtifactEntry(label, entry); err != nil {
 				return err
+			}
+			// A breaching primary stays fatal: the primary is bound to the
+			// candidate row's model_sha256, and the primary-row admission
+			// path matches on that hash without consulting the deny list.
+			// A breaching non-primary artifact is denied per artifact.
+			if artifactID == model.PrimaryArtifactID {
+				if err := validateUncensoredWeightSeparation(key, artifactID, entry); err != nil {
+					return fmt.Errorf("%w (primary artifact)", err)
+				}
 			}
 			id := identity{entry.HashAlgorithm, entry.Hash}
 			if prior, dup := seen[id]; dup {

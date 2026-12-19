@@ -1,0 +1,208 @@
+package attestedupstream
+
+import (
+	"bytes"
+	"container/list"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"time"
+)
+
+// EnvelopeVersion is the evidence bundle format version.
+const EnvelopeVersion = 1
+
+// MaxBundleBytes bounds one serialized evidence bundle.
+const MaxBundleBytes = 1 << 20
+
+// DigestPrefix prefixes the evidence digest wherever it is written.
+const DigestPrefix = "sha256:"
+
+// Envelope is the evidence for one backend instance verification, in the form
+// returned to clients. Field order is the serialization order.
+type Envelope struct {
+	Version      int    `json:"v"`
+	PolicySHA256 string `json:"policy_sha256"`
+	// InstanceID is the backend's id for the verified instance.
+	InstanceID string `json:"instance_id"`
+	// NonceHex is the fresh 32-byte nonce tee-router chose for this
+	// verification, as 64 lowercase hex characters.
+	NonceHex   string        `json:"nonce"`
+	VerifiedAt time.Time     `json:"verified_at"`
+	ExpiresAt  time.Time     `json:"expires_at"`
+	CPU        CPUEvidence   `json:"cpu"`
+	GPU        []GPUEvidence `json:"gpu"`
+	// Binding is adapter-defined: how the quote's report_data commits to the
+	// nonce and to the key the prompt was encrypted to, with the inputs a
+	// verifier needs to recompute it. A JSON object.
+	Binding json.RawMessage `json:"binding"`
+}
+
+// CPUEvidence is the CPU TEE quote. Type is "intel-tdx".
+type CPUEvidence struct {
+	Type     string `json:"type"`
+	QuoteB64 string `json:"quote"`
+}
+
+// GPUEvidence is one GPU attestation result. Type is "nvidia-eat" for an
+// NVIDIA attestation token (JWT) appraised against the envelope nonce binding.
+type GPUEvidence struct {
+	Type  string `json:"type"`
+	Token string `json:"token"`
+}
+
+// Evidence is a sealed Envelope: its exact bytes and their SHA-256. Clients
+// fetch the bytes by digest and check the hash themselves, so no party that
+// relays them can substitute other evidence.
+type Evidence struct {
+	Bundle []byte
+	Digest [32]byte
+}
+
+// DigestString returns "sha256:<hex>".
+func (e *Evidence) DigestString() string { return DigestPrefix + hex.EncodeToString(e.Digest[:]) }
+
+// Seal validates env and serializes it.
+func Seal(env Envelope) (*Evidence, error) {
+	if env.Version != EnvelopeVersion {
+		return nil, fmt.Errorf("evidence: version must be %d", EnvelopeVersion)
+	}
+	if _, err := ParsePolicySHA256(env.PolicySHA256); err != nil {
+		return nil, errors.New("evidence: policy_sha256 is required")
+	}
+	if strings.TrimSpace(env.InstanceID) == "" {
+		return nil, errors.New("evidence: instance_id is required")
+	}
+	if n, err := hex.DecodeString(env.NonceHex); err != nil || len(n) != 32 || strings.ToLower(env.NonceHex) != env.NonceHex {
+		return nil, errors.New("evidence: nonce must be 32 bytes as lowercase hex")
+	}
+	if env.VerifiedAt.IsZero() || !env.ExpiresAt.After(env.VerifiedAt) {
+		return nil, errors.New("evidence: verified_at and a later expires_at are required")
+	}
+	if env.CPU.Type != "intel-tdx" {
+		return nil, errors.New("evidence: cpu.type must be intel-tdx")
+	}
+	if q, err := base64.StdEncoding.DecodeString(env.CPU.QuoteB64); err != nil || len(q) == 0 {
+		return nil, errors.New("evidence: cpu.quote must be non-empty standard base64")
+	}
+	if len(env.GPU) == 0 {
+		return nil, errors.New("evidence: at least one gpu evidence entry is required")
+	}
+	for i, g := range env.GPU {
+		if g.Type != "nvidia-eat" || strings.TrimSpace(g.Token) == "" {
+			return nil, fmt.Errorf("evidence: gpu[%d] must be a non-empty nvidia-eat token", i)
+		}
+	}
+	b := bytes.TrimSpace(env.Binding)
+	if len(b) == 0 || b[0] != '{' || !json.Valid(b) {
+		return nil, errors.New("evidence: binding must be a JSON object")
+	}
+	env.VerifiedAt = env.VerifiedAt.UTC()
+	env.ExpiresAt = env.ExpiresAt.UTC()
+	raw, err := json.Marshal(env)
+	if err != nil {
+		return nil, fmt.Errorf("evidence: %w", err)
+	}
+	if len(raw) > MaxBundleBytes {
+		return nil, fmt.Errorf("evidence: bundle exceeds %d bytes", MaxBundleBytes)
+	}
+	return &Evidence{Bundle: raw, Digest: sha256.Sum256(raw)}, nil
+}
+
+// ParseDigest parses a digest written as 64 lowercase hex, with or without
+// the "sha256:" prefix.
+func ParseDigest(s string) ([32]byte, bool) {
+	var out [32]byte
+	s = strings.TrimPrefix(s, DigestPrefix)
+	if len(s) != 64 || strings.ToLower(s) != s {
+		return out, false
+	}
+	b, err := hex.DecodeString(s)
+	if err != nil {
+		return out, false
+	}
+	copy(out[:], b)
+	return out, true
+}
+
+// Store keeps recently served evidence bundles so clients can fetch them by
+// digest. It is bounded by entry count, total bytes and age.
+type Store struct {
+	mu       sync.Mutex
+	maxItems int
+	maxBytes int
+	ttl      time.Duration
+	now      func() time.Time
+	bytes    int
+	order    *list.List // front = most recently stored
+	items    map[[32]byte]*list.Element
+}
+
+type storeEntry struct {
+	digest [32]byte
+	bundle []byte
+	stored time.Time
+}
+
+// NewStore returns a Store. now may be nil.
+func NewStore(maxItems, maxBytes int, ttl time.Duration, now func() time.Time) *Store {
+	if now == nil {
+		now = time.Now
+	}
+	return &Store{maxItems: maxItems, maxBytes: maxBytes, ttl: ttl, now: now, order: list.New(), items: map[[32]byte]*list.Element{}}
+}
+
+// Put records ev. Storing the same digest again refreshes its age.
+func (s *Store) Put(ev *Evidence) {
+	if s == nil || ev == nil || len(ev.Bundle) > s.maxBytes {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.now()
+	if el, ok := s.items[ev.Digest]; ok {
+		el.Value.(*storeEntry).stored = now
+		s.order.MoveToFront(el)
+		return
+	}
+	cp := append([]byte(nil), ev.Bundle...)
+	s.items[ev.Digest] = s.order.PushFront(&storeEntry{digest: ev.Digest, bundle: cp, stored: now})
+	s.bytes += len(cp)
+	for s.order.Len() > s.maxItems || s.bytes > s.maxBytes {
+		s.removeLocked(s.order.Back())
+	}
+}
+
+// Get returns a copy of the bundle with digest d, if it is still held.
+func (s *Store) Get(d [32]byte) ([]byte, bool) {
+	if s == nil {
+		return nil, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	el, ok := s.items[d]
+	if !ok {
+		return nil, false
+	}
+	e := el.Value.(*storeEntry)
+	if s.now().Sub(e.stored) > s.ttl {
+		s.removeLocked(el)
+		return nil, false
+	}
+	return append([]byte(nil), e.bundle...), true
+}
+
+func (s *Store) removeLocked(el *list.Element) {
+	if el == nil {
+		return
+	}
+	e := el.Value.(*storeEntry)
+	s.order.Remove(el)
+	delete(s.items, e.digest)
+	s.bytes -= len(e.bundle)
+}

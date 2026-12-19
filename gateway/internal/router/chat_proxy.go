@@ -681,6 +681,13 @@ func (s *Server) dispatchSingleModelChat(
 		p = s.policy()
 	}
 	model := chat.Model
+	// A -tee model is served only sealed to its attested TEE route; this is
+	// the plaintext path, so refuse before any routing decision.
+	if s.modelRequiresSealedTEE(r.Context(), chat.Model) {
+		demand.markGatewayFailure(http.StatusBadRequest, errCodeEHBPRequired)
+		writeEHBPRequired(w)
+		return
+	}
 	// SPEC-006 §5.4: a per-model output limit replaces the gateway-wide cap
 	// for that model. An omitted max_tokens keeps the gateway-wide default
 	// (or the model limit when lower) so the quota reservation and stream

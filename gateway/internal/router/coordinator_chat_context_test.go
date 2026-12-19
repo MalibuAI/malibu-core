@@ -78,6 +78,7 @@ func TestEveryCoordinatorChatBuilderNegotiatesSignedFinality(t *testing.T) {
 		"ehbp.go:fetchEHBPUpstreamKeys":                                   true, // GET TEE /.well-known/hpke-keys
 		"ehbp_attestation.go:fetchEHBPUpstreamAttestation":                true, // GET TEE /v1/ehbp/attestation
 		"ehbp.go:forwardEHBPToTEEWithClient":                              true, // POST TEE enclave /v1/{chat/completions,responses,messages}
+		"tee_sealed_only.go:fetchUpstreamEvidence":                        true, // GET TEE /v1/ehbp/upstream-evidence/{validated digest} (malibu-core#18)
 		"public_feeds.go:fetchPublicFeed":                                 true, // GET public stats and rate-card feeds
 		"media_pricing.go:fetchMediaRateCard":                             true, // GET the coordinator media rate card (unsigned, display prices)
 		"receipts.go:fetchCoordinatorBuyerReceipt":                        true, // GET /internal/settlement/receipts

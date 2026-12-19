@@ -427,30 +427,29 @@ func TestReasoningModelSuffixAliasesEndToEnd(t *testing.T) {
 		t.Fatalf("unsupported coordinator suffix must not strip or inject effort, got %#v", lastCoord)
 	}
 
-	// 9. X-Malibu-Trust: tee/zdr preserves supported aliasEffort and fails closed when -tee sibling lacks effort.
-	teeRec := postChat(t, h, key, `{"model":"deepseek/deepseek-v4.1-flash-uncensored-high","messages":[{"role":"user","content":"hi"}]}`, map[string]string{
-		"X-Malibu-Trust": "tee",
-	})
-	if teeRec.Code != http.StatusOK {
-		t.Fatalf("X-Malibu-Trust: tee with alias failed: %d %s", teeRec.Code, teeRec.Body.String())
-	}
-	mu.Lock()
-	teeUp := upstreamReqs[len(upstreamReqs)-1]
-	mu.Unlock()
-	if teeUp["model"] != "deepseek/deepseek-v4.1-flash-uncensored-tee" || teeUp["reasoning_effort"] != "high" {
-		t.Fatalf("TEE sibling lost alias effort: %#v", teeUp)
-	}
-	zdrRec := postChat(t, h, key, `{"model":"deepseek/deepseek-v4.1-flash-uncensored-high","messages":[{"role":"user","content":"hi"}]}`, map[string]string{
-		"X-Malibu-Trust": "zdr",
-	})
-	if zdrRec.Code != http.StatusOK {
-		t.Fatalf("X-Malibu-Trust: zdr with alias failed: %d %s", zdrRec.Code, zdrRec.Body.String())
-	}
-	mu.Lock()
-	zdrUp := upstreamReqs[len(upstreamReqs)-1]
-	mu.Unlock()
-	if zdrUp["model"] != "deepseek/deepseek-v4.1-flash-uncensored-tee" || zdrUp["reasoning_effort"] != "high" {
-		t.Fatalf("ZDR sibling lost alias effort: %#v", zdrUp)
+	// 9. X-Malibu-Trust: tee/zdr on a reasoning alias still resolves to the
+	// -tee sibling, but plaintext TEE serving was removed for malibu-core#18:
+	// the plain request is refused with 400 ehbp_required before any upstream.
+	// A -tee sibling that lacks the effort still fails closed as before.
+	for _, tier := range []string{"tee", "zdr"} {
+		mu.Lock()
+		upBefore := len(upstreamReqs)
+		mu.Unlock()
+		trustRec := postChat(t, h, key, `{"model":"deepseek/deepseek-v4.1-flash-uncensored-high","messages":[{"role":"user","content":"hi"}]}`, map[string]string{
+			"X-Malibu-Trust": tier,
+		})
+		if trustRec.Code != http.StatusBadRequest || !strings.Contains(trustRec.Body.String(), `"code":"ehbp_required"`) {
+			t.Fatalf("X-Malibu-Trust: %s with alias: want 400 ehbp_required, got %d %s", tier, trustRec.Code, trustRec.Body.String())
+		}
+		if got := trustRec.Header().Get(malibuTEEHeader); got != "" {
+			t.Fatalf("X-Malibu-Trust: %s refusal carries %s = %q", tier, malibuTEEHeader, got)
+		}
+		mu.Lock()
+		upAfter := len(upstreamReqs)
+		mu.Unlock()
+		if upAfter != upBefore {
+			t.Fatalf("X-Malibu-Trust: %s refused plain request reached an upstream (%d new)", tier, upAfter-upBefore)
+		}
 	}
 	teeUnsupportedRec := postChat(t, h, key, `{"model":"deepseek/deepseek-v4.1-flash-uncensored-none","messages":[{"role":"user","content":"hi"}]}`, map[string]string{
 		"X-Malibu-Trust": "tee",

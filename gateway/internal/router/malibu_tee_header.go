@@ -24,11 +24,16 @@ import (
 //	    verified (SPEC-054 §1, A1). none (plain HTTPS): the plaintext crossed
 //	    the gateway, so the route's attestation says nothing about this
 //	    request's path.
-//	upstream=tls-unmeasured
-//	    Inside the enclave the decrypted request is forwarded over TLS to an
-//	    inference host whose code is not measured. This is the only value
-//	    until GPU-TEE attestation (malibu-core#18) is live; the reserved
-//	    value is upstream=gpu-tee-attested.
+//	upstream=tls-unmeasured | upstream=gpu-tee-attested
+//	    tls-unmeasured: inside the enclave the decrypted request is forwarded
+//	    over TLS to an inference host whose code is not measured.
+//	    gpu-tee-attested (sealed only, malibu-core#18): tee-router sent the
+//	    request, encrypted, only to a backend instance whose CPU TEE quote
+//	    and GPU evidence it verified against the measured upstream policy
+//	    with a fresh nonce. The response then also carries
+//	    X-Malibu-Upstream-Evidence: sha256:<hex>, and the same digest inside
+//	    the sealed body; GET /v1/ehbp/upstream-evidence/sha256:<hex> returns
+//	    the evidence so the client can verify the backend hop itself.
 //
 // The header carries no host names, supplier names or other identifiers.
 // Responses from any other route never carry it, and an upstream copy is
@@ -36,13 +41,23 @@ import (
 const malibuTEEHeader = "X-Malibu-TEE"
 
 const (
-	malibuTEESealed   = "v=1; ehbp=rfc9458; attestation=client-verify; upstream=tls-unmeasured"
-	malibuTEEUnsealed = "v=1; ehbp=none; attestation=none; upstream=tls-unmeasured"
+	malibuTEESealed            = "v=1; ehbp=rfc9458; attestation=client-verify; upstream=tls-unmeasured"
+	malibuTEESealedGPUAttested = "v=1; ehbp=rfc9458; attestation=client-verify; upstream=gpu-tee-attested"
+	malibuTEEUnsealed          = "v=1; ehbp=none; attestation=none; upstream=tls-unmeasured"
 )
 
 // malibuTEEHeaderValue returns the X-Malibu-TEE value for a TEE-route
 // response; sealed reports whether the body was EHBP-encrypted.
 func malibuTEEHeaderValue(sealed bool) string {
+	return malibuTEEHeaderValueFor(sealed, false)
+}
+
+// malibuTEEHeaderValueFor is malibuTEEHeaderValue with the upstream hop:
+// upstreamAttested counts only for a sealed response.
+func malibuTEEHeaderValueFor(sealed, upstreamAttested bool) string {
+	if sealed && upstreamAttested {
+		return malibuTEESealedGPUAttested
+	}
 	if sealed {
 		return malibuTEESealed
 	}

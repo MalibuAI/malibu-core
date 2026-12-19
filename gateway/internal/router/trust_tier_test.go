@@ -101,18 +101,16 @@ func trustTEEHarness(t *testing.T, ehbpEnabled bool) (*fallbackBillingHarness, *
 	return fh, &teeHits, &otherHits, &baseHits
 }
 
-func TestMalibuTrustTEEResolvesBaseModelToTEERouteOnly(t *testing.T) {
+// Plaintext TEE serving was removed for malibu-core#18: X-Malibu-Trust: tee
+// on a base model still resolves to its -tee sibling, which now refuses the
+// plain request before any leg or billing hold. (Formerly
+// TestMalibuTrustTEEResolvesBaseModelToTEERouteOnly.)
+func TestMalibuTrustTEEOnBaseModelRefusesPlaintext(t *testing.T) {
 	fh, teeHits, otherHits, baseHits := trustTEEHarness(t, true)
 	rec := fh.send(t, `{"model":"secure","messages":[{"role":"user","content":"secret"}]}`, map[string]string{malibuTrustHeader: "tee"})
-	if rec.Code != http.StatusOK || teeHits.Load() != 1 || otherHits.Load() != 0 || baseHits.Load() != 0 {
-		t.Fatalf("tee: status=%d tee=%d other=%d base=%d body=%s", rec.Code, teeHits.Load(), otherHits.Load(), baseHits.Load(), rec.Body.String())
-	}
-	if got := rec.Header().Get(malibuTrustHeader); got != trustTierTEE {
-		t.Fatalf("response %s = %q, want tee", malibuTrustHeader, got)
-	}
-	admitted, _ := fh.snapshot()
-	if len(admitted) != 1 || admitted[0] != "secure-tee" {
-		t.Fatalf("admitted = %v, want the -tee route billed", admitted)
+	assertEHBPRequired(t, "tee", rec, teeHits, otherHits, baseHits)
+	if admitted, _ := fh.snapshot(); len(admitted) != 0 {
+		t.Fatalf("admitted = %v, want no billing hold for a refused plain request", admitted)
 	}
 	// Without the header the base model is served as before.
 	rec = fh.send(t, `{"model":"secure","messages":[{"role":"user","content":"hi"}]}`, nil)
@@ -121,35 +119,8 @@ func TestMalibuTrustTEEResolvesBaseModelToTEERouteOnly(t *testing.T) {
 	}
 }
 
-func TestMalibuTrustTEENeverFailsOverToNonTEELeg(t *testing.T) {
-	var otherHits atomic.Int64
-	teeFail := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "down"})
-	}))
-	t.Cleanup(teeFail.Close)
-	other := okUpstream(t, "leaked", &otherHits)
-	fh := newFallbackBillingHarness(t, "acct-trust-tee-legs", func(cfg *config.Config) {
-		cfg.Features.EHBP.Enabled = true
-		cfg.RouterBackend.Models = []config.RouterBackendModelConfig{{
-			ID: "secure-tee", UpstreamID: "secure-tee", MaxOutputTokens: 1024, ContextWindow: 32768,
-			EHBPEnabled: true, EHBPUpstreamURL: teeFail.URL,
-			Upstreams: []config.RouterBackendUpstreamConfig{
-				{BaseURL: teeFail.URL},
-				{BaseURL: other.URL, VerifiedEquivalent: ptrBool(true), ZDR: true},
-			},
-		}}
-	})
-	rec := fh.send(t, `{"model":"secure-tee","messages":[{"role":"user","content":"secret"}]}`, map[string]string{malibuTrustHeader: "tee"})
-	if rec.Code == http.StatusOK || otherHits.Load() != 0 {
-		t.Fatalf("tee request reached a non-TEE leg: status=%d hits=%d body=%s", rec.Code, otherHits.Load(), rec.Body.String())
-	}
-	// Backward compatibility: an explicit -tee SKU without the header keeps
-	// its configured failover.
-	rec = fh.send(t, `{"model":"secure-tee","messages":[{"role":"user","content":"hi"}]}`, nil)
-	if rec.Code != http.StatusOK || otherHits.Load() != 1 {
-		t.Fatalf("explicit -tee without header: status=%d hits=%d body=%s", rec.Code, otherHits.Load(), rec.Body.String())
-	}
-}
+// TestMalibuTrustTEENeverFailsOverToNonTEELeg was folded into
+// TestPlaintextTEEOnlyRefusedFormerServingCases (malibu-core#18).
 
 func TestMalibuTrustTEEFailsClosedWithoutAttestedRoute(t *testing.T) {
 	assertUnsatisfied := func(t *testing.T, fh *fallbackBillingHarness, body string, hits ...*atomic.Int64) {
@@ -217,13 +188,9 @@ func TestMalibuTrustZDRUsesOnlyFlaggedLegs(t *testing.T) {
 	}
 }
 
-func TestMalibuTrustZDRAcceptsTEERoute(t *testing.T) {
-	fh, teeHits, otherHits, baseHits := trustTEEHarness(t, true)
-	rec := fh.send(t, `{"model":"secure","messages":[{"role":"user","content":"x"}]}`, map[string]string{malibuTrustHeader: "zdr"})
-	if rec.Code != http.StatusOK || teeHits.Load() != 1 || otherHits.Load() != 0 || baseHits.Load() != 0 {
-		t.Fatalf("zdr via tee: status=%d tee=%d other=%d base=%d body=%s", rec.Code, teeHits.Load(), otherHits.Load(), baseHits.Load(), rec.Body.String())
-	}
-}
+// TestMalibuTrustZDRAcceptsTEERoute was folded into
+// TestPlaintextTEEOnlyRefusedFormerServingCases (malibu-core#18): the zdr
+// rewrite onto the -tee sibling is now refused as plaintext.
 
 func TestMalibuTrustRelayBlindRefusesPlaintext(t *testing.T) {
 	fh, teeHits, otherHits, baseHits := trustTEEHarness(t, true)
@@ -241,7 +208,7 @@ func TestMalibuTrustRelayBlindRefusesPlaintext(t *testing.T) {
 }
 
 func TestMalibuTrustAcrossEndpoints(t *testing.T) {
-	fh, teeHits, otherHits, _ := trustTEEHarness(t, true)
+	fh, teeHits, otherHits, baseHits := trustTEEHarness(t, true)
 	send := func(path, body, tier string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
 		req.Header.Set("Authorization", "Bearer "+fh.key)
@@ -251,14 +218,15 @@ func TestMalibuTrustAcrossEndpoints(t *testing.T) {
 		fh.h.ServeHTTP(rec, req)
 		return rec
 	}
+	// Plaintext TEE serving was removed for malibu-core#18: the tee rewrite
+	// onto the -tee sibling is refused on every endpoint.
 	rec := send("/v1/messages", `{"model":"secure","max_tokens":16,"messages":[{"role":"user","content":"x"}]}`, "tee")
-	if rec.Code != http.StatusOK || teeHits.Load() != 1 {
-		t.Fatalf("/v1/messages tee: status=%d tee=%d body=%s", rec.Code, teeHits.Load(), rec.Body.String())
+	assertEHBPRequired(t, "/v1/messages tee", rec, teeHits, otherHits, baseHits)
+	if !strings.Contains(rec.Body.String(), `"type":"error"`) {
+		t.Fatalf("/v1/messages ehbp_required refusal must be Anthropic-shaped: %s", rec.Body.String())
 	}
 	rec = send("/v1/responses", `{"model":"secure","input":"x"}`, "tee")
-	if rec.Code != http.StatusOK || teeHits.Load() != 2 {
-		t.Fatalf("/v1/responses tee: status=%d tee=%d body=%s", rec.Code, teeHits.Load(), rec.Body.String())
-	}
+	assertEHBPRequired(t, "/v1/responses tee", rec, teeHits, otherHits, baseHits)
 	rec = send("/v1/messages", `{"model":"plain-only","max_tokens":16,"messages":[{"role":"user","content":"x"}]}`, "tee")
 	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), `"type":"error"`) || !strings.Contains(rec.Body.String(), privacyModeUnsatisfied) {
 		t.Fatalf("/v1/messages refusal must be Anthropic-shaped: status=%d body=%s", rec.Code, rec.Body.String())
@@ -338,13 +306,8 @@ func TestMalibuTrustRefusesRelayBlindEnvelope(t *testing.T) {
 	}
 }
 
-func TestMalibuTrustTEEWithSortPrivacyResolvesBaseModel(t *testing.T) {
-	fh, teeHits, otherHits, _ := trustTEEHarness(t, true)
-	rec := fh.send(t, `{"model":"secure","messages":[{"role":"user","content":"x"}]}`, map[string]string{malibuTrustHeader: "tee", malibuSortHeader: "privacy"})
-	if rec.Code != http.StatusOK || teeHits.Load() != 1 || otherHits.Load() != 0 {
-		t.Fatalf("tee+privacy: status=%d tee=%d other=%d body=%s", rec.Code, teeHits.Load(), otherHits.Load(), rec.Body.String())
-	}
-}
+// TestMalibuTrustTEEWithSortPrivacyResolvesBaseModel was folded into
+// TestPlaintextTEEOnlyRefusedFormerServingCases (malibu-core#18).
 
 func TestTrustEquivalentTargets(t *testing.T) {
 	s := &Server{}
@@ -490,24 +453,18 @@ func TestKeyDefaultTrustTierRoutingAndOverride(t *testing.T) {
 		return rec
 	}
 
-	// 1. Absent X-Malibu-Trust applies the key's default_trust_tier (tee) on chat.
+	// 1. Absent X-Malibu-Trust applies the key's default_trust_tier (tee) on
+	// chat: the base model resolves to its -tee sibling, and since plaintext
+	// TEE serving was removed for malibu-core#18 the plain request is refused
+	// with 400 ehbp_required, never falling back to the base model.
 	rec := post("/v1/chat/completions", `{"model":"secure","messages":[{"role":"user","content":"hi"}]}`, nil)
-	if rec.Code != http.StatusOK || teeHits.Load() != 1 || baseHits.Load() != 0 {
-		t.Fatalf("chat default tee: status=%d tee=%d base=%d body=%s", rec.Code, teeHits.Load(), baseHits.Load(), rec.Body.String())
-	}
-	if got := rec.Header().Get(malibuTrustHeader); got != trustTierTEE {
-		t.Fatalf("chat response %s = %q, want tee", malibuTrustHeader, got)
-	}
+	assertEHBPRequired(t, "chat default tee", rec, &teeHits, &baseHits)
 
-	// 2. Absent X-Malibu-Trust applies key default (tee) on /v1/responses and /v1/messages.
+	// 2. The same key default (tee) on /v1/responses and /v1/messages.
 	rec = post("/v1/responses", `{"model":"secure","input":"hi"}`, nil)
-	if rec.Code != http.StatusOK || teeHits.Load() != 2 || baseHits.Load() != 0 || rec.Header().Get(malibuTrustHeader) != trustTierTEE {
-		t.Fatalf("responses default tee: status=%d tee=%d base=%d hdr=%q body=%s", rec.Code, teeHits.Load(), baseHits.Load(), rec.Header().Get(malibuTrustHeader), rec.Body.String())
-	}
+	assertEHBPRequired(t, "responses default tee", rec, &teeHits, &baseHits)
 	rec = post("/v1/messages", `{"model":"secure","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`, map[string]string{"Anthropic-Version": "2023-06-01"})
-	if rec.Code != http.StatusOK || teeHits.Load() != 3 || baseHits.Load() != 0 || rec.Header().Get(malibuTrustHeader) != trustTierTEE {
-		t.Fatalf("messages default tee: status=%d tee=%d base=%d hdr=%q body=%s", rec.Code, teeHits.Load(), baseHits.Load(), rec.Header().Get(malibuTrustHeader), rec.Body.String())
-	}
+	assertEHBPRequired(t, "messages default tee", rec, &teeHits, &baseHits)
 	rec = post("/v1/messages/count_tokens", `{"model":"secure","messages":[{"role":"user","content":"hi"}]}`, map[string]string{"Anthropic-Version": "2023-06-01"})
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"input_tokens"`) {
 		t.Fatalf("count_tokens default tee: status=%d body=%s", rec.Code, rec.Body.String())

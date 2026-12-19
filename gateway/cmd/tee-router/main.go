@@ -28,6 +28,7 @@ import (
 
 	"github.com/augstar/macprovider-ehbp"
 
+	"github.com/augstar/macprovider-gateway/internal/attestedupstream"
 	"github.com/augstar/macprovider-gateway/internal/outbound"
 )
 
@@ -73,6 +74,10 @@ type config struct {
 	RouteSnapshotSigPath        string
 	RouteSnapshotPublicKeysJSON string
 	EnclaveCache                string
+	// UpstreamPolicyB64 and UpstreamPolicySHA256 select attested upstream
+	// mode (attested_upstream.go). Read from the environment only.
+	UpstreamPolicyB64    string
+	UpstreamPolicySHA256 string
 }
 
 type usageCounts struct {
@@ -109,6 +114,9 @@ type teeRouter struct {
 	routeState           atomic.Pointer[teeRouteState]
 	enclaveCache         string
 	enclaveCacheSecret   [32]byte
+	attested             attestedupstream.Upstream
+	attestedPolicy       *attestedupstream.Policy
+	evidence             *attestedupstream.Store
 	client               *http.Client
 	logger               *slog.Logger
 }
@@ -130,12 +138,19 @@ func newTEERouter(id *ehbp.Identity, cfg config, logger *slog.Logger) (*teeRoute
 	if id == nil {
 		return nil, errors.New("ehbp identity is required")
 	}
-	u, err := url.Parse(strings.TrimSpace(cfg.UpstreamBaseURL))
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return nil, fmt.Errorf("invalid upstream url %q", cfg.UpstreamBaseURL)
-	}
-	if u.Scheme == "http" && !cfg.AllowInsecureUpstream && !isLoopbackHost(u.Host) {
-		return nil, fmt.Errorf("non-loopback http upstream %q requires --allow-insecure-upstream", cfg.UpstreamBaseURL)
+	// In attested upstream mode there is no plaintext upstream URL: u stays
+	// nil and every request goes through the adapter.
+	attestedMode := cfg.attestedUpstreamPolicyConfigured()
+	var u *url.URL
+	if !attestedMode {
+		var err error
+		u, err = url.Parse(strings.TrimSpace(cfg.UpstreamBaseURL))
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return nil, fmt.Errorf("invalid upstream url %q", cfg.UpstreamBaseURL)
+		}
+		if u.Scheme == "http" && !cfg.AllowInsecureUpstream && !isLoopbackHost(u.Host) {
+			return nil, fmt.Errorf("non-loopback http upstream %q requires --allow-insecure-upstream", cfg.UpstreamBaseURL)
+		}
 	}
 	if strings.TrimSpace(cfg.InboundAuthToken) == "" && !cfg.AllowUnauthenticatedInbound {
 		return nil, errors.New("inbound-auth-token is required unless --allow-unauthenticated-inbound is set")
@@ -208,7 +223,7 @@ func newTEERouter(id *ehbp.Identity, cfg config, logger *slog.Logger) (*teeRoute
 	if err != nil {
 		return nil, err
 	}
-	if enclaveCache != enclaveCacheOff && !isLoopbackHost(u.Host) {
+	if enclaveCache != enclaveCacheOff && (u == nil || !isLoopbackHost(u.Host)) {
 		return nil, errors.New("enclave-cache requires a loopback upstream inside the enclave")
 	}
 	// Salting lives in the strict-ZDR path; a prefix-caching engine behind a
@@ -251,6 +266,11 @@ func newTEERouter(id *ehbp.Identity, cfg config, logger *slog.Logger) (*teeRoute
 		logger: logger,
 	}
 	tr.routeState.Store(&teeRouteState{upstreamBase: u})
+	if attestedMode {
+		if err := setupAttestedUpstream(cfg, tr, isEnclaveBoundary, quoteProvider != nil); err != nil {
+			return nil, err
+		}
+	}
 	if tr.snapshotPath != "" {
 		if err := tr.reloadRouteSnapshotFromDisk(time.Now().UTC()); err != nil {
 			return nil, fmt.Errorf("initial route snapshot load: %w", err)
@@ -280,6 +300,7 @@ func (tr *teeRouter) handler() http.Handler {
 	mux.HandleFunc("GET /v1/.well-known/hpke-keys", tr.handleWellKnownKeys)
 	mux.HandleFunc("GET /v1/ehbp/keys", tr.handleJSONKeys)
 	mux.HandleFunc("GET /v1/ehbp/attestation", tr.handleAttestation)
+	mux.HandleFunc("GET "+evidencePathPrefix+"{digest}", tr.handleUpstreamEvidence)
 	mux.HandleFunc("GET /healthz", tr.handleHealthz)
 	mux.HandleFunc("POST /v1/chat/completions", tr.handleInference)
 	mux.HandleFunc("POST /v1/responses", tr.handleInference)
@@ -524,6 +545,7 @@ func (tr *teeRouter) handleInference(w http.ResponseWriter, r *http.Request) {
 
 	routeState := tr.currentRouteState()
 	activeUpstreamBase := routeState.upstreamBase
+	attestedMode := tr.attested != nil
 	bodyModel := extractPayloadModel(plainBody)
 	if len(routeState.allowedModels) > 0 {
 		if bodyModel == "" {
@@ -560,7 +582,7 @@ func (tr *teeRouter) handleInference(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	loopbackUpstream := isLoopbackHost(activeUpstreamBase.Hostname())
+	loopbackUpstream := !attestedMode && activeUpstreamBase != nil && isLoopbackHost(activeUpstreamBase.Hostname())
 	saltModel := upstreamModel
 	if saltModel == "" {
 		saltModel = bodyModel
@@ -591,13 +613,41 @@ func (tr *teeRouter) handleInference(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var (
+		upResp   *http.Response
+		evidence *attestedupstream.Evidence
+	)
+	if attestedMode {
+		var ok bool
+		upResp, evidence, ok = tr.doAttested(w, r, preparedBody, isStream)
+		if !ok {
+			return
+		}
+	} else {
+		var sent bool
+		upResp, sent = tr.doPlainUpstream(w, r, activeUpstreamBase, preparedBody, isStream, isEncrypted)
+		if !sent {
+			return
+		}
+	}
+	defer upResp.Body.Close()
+	tr.relayInferenceResponse(w, upResp, evidence, id, respCtx, isEncrypted, isStream, expectedModel)
+}
+
+// doPlainUpstream forwards preparedBody to the configured upstream URL. On
+// failure it has already written the error.
+func (tr *teeRouter) doPlainUpstream(w http.ResponseWriter, r *http.Request, activeUpstreamBase *url.URL, preparedBody []byte, isStream, isEncrypted bool) (*http.Response, bool) {
+	if activeUpstreamBase == nil {
+		writeJSONError(w, http.StatusBadGateway, "api_error", "upstream_unavailable", "Inference enclave backend unavailable")
+		return nil, false
+	}
 	targetURL := activeUpstreamBase.ResolveReference(&url.URL{
 		Path: r.URL.Path,
 	})
 	upReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, targetURL.String(), bytes.NewReader(preparedBody))
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "server_error", "upstream_request_error", "Failed to build upstream request")
-		return
+		return nil, false
 	}
 	upReq.Header.Set("Content-Type", "application/json")
 	if tr.strictZDR || isEncrypted {
@@ -626,10 +676,14 @@ func (tr *teeRouter) handleInference(w http.ResponseWriter, r *http.Request) {
 	upResp, err := tr.client.Do(upReq)
 	if err != nil {
 		writeJSONError(w, http.StatusBadGateway, "api_error", "upstream_unavailable", "Inference enclave backend unavailable")
-		return
+		return nil, false
 	}
-	defer upResp.Body.Close()
+	return upResp, true
+}
 
+// relayInferenceResponse writes upResp to the client, encrypting it for EHBP
+// requests. evidence is non-nil for an attested upstream success.
+func (tr *teeRouter) relayInferenceResponse(w http.ResponseWriter, upResp *http.Response, evidence *attestedupstream.Evidence, id *ehbp.Identity, respCtx *ehbp.ResponseContext, isEncrypted, isStream bool, expectedModel string) {
 	if fp, fpErr := id.KeyFingerprint(); fpErr == nil {
 		w.Header().Set(headerEHBPKeyID, fp)
 	}
@@ -640,6 +694,12 @@ func (tr *teeRouter) handleInference(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set(headerEHBPBoundary, respBoundary)
 
 	if !isEncrypted {
+		if evidence != nil {
+			// Unreachable: attested mode requires EHBP. The evidence must
+			// travel inside an encrypted response, so never relay plaintext.
+			writeJSONError(w, http.StatusBadRequest, "invalid_request_error", "ehbp_required", "Encrypted EHBP request is required")
+			return
+		}
 		relayPlainResponse(w, upResp, tr.strictZDR)
 		return
 	}
@@ -677,6 +737,10 @@ func (tr *teeRouter) handleInference(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		ew.WriteHeader(upResp.StatusCode)
+		if err := writeEvidenceSSEPreamble(ew, evidence); err != nil {
+			tr.logger.Warn("tee-router: evidence preamble write failed; omitting EOF sentinel", "err", err)
+			return
+		}
 		usage, streamErr := streamEncryptedSSE(upResp.Body, ew, expectedModel)
 		if streamErr == nil {
 			_ = ew.Finish()
@@ -708,6 +772,15 @@ func (tr *teeRouter) handleInference(w http.ResponseWriter, r *http.Request) {
 	}
 	scrubbedResp := scrubResponseModel(respBody, expectedModel)
 	defer clear(scrubbedResp)
+	if evidence != nil {
+		withEv, evErr := withEvidenceField(scrubbedResp, evidence)
+		if evErr != nil {
+			writeJSONError(w, http.StatusBadGateway, "api_error", "upstream_invalid_response", "Inference response is not a JSON object")
+			return
+		}
+		defer clear(withEv)
+		scrubbedResp = withEv
+	}
 	ew, err := id.SetupDerivedResponseEncryption(w, respCtx)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "server_error", "ehbp_encrypt_failed", "Failed to setup encrypted response")
@@ -1222,7 +1295,14 @@ func envOrDefault(key, fallback string) string {
 func main() {
 	var cfg config
 	flag.StringVar(&cfg.ListenAddr, "listen", envOrDefault("TEE_ROUTER_LISTEN", "127.0.0.1:18443"), "Listen host:port")
-	flag.StringVar(&cfg.UpstreamBaseURL, "upstream", envOrDefault("TEE_ROUTER_UPSTREAM_URL", "http://127.0.0.1:8000"), "Upstream inference base URL (https:// or loopback)")
+	cfg.UpstreamPolicyB64 = strings.TrimSpace(os.Getenv(envUpstreamPolicyB64))
+	cfg.UpstreamPolicySHA256 = strings.TrimSpace(os.Getenv(envUpstreamPolicySHA256))
+	upstreamDefault := "http://127.0.0.1:8000"
+	if cfg.attestedUpstreamPolicyConfigured() {
+		// Attested mode has no plaintext upstream; an explicit value is refused.
+		upstreamDefault = ""
+	}
+	flag.StringVar(&cfg.UpstreamBaseURL, "upstream", envOrDefault("TEE_ROUTER_UPSTREAM_URL", upstreamDefault), "Upstream inference base URL (https:// or loopback); must be unset in attested upstream mode")
 	flag.StringVar(&cfg.UpstreamAPIKey, "upstream-api-key", strings.TrimSpace(os.Getenv("TEE_ROUTER_UPSTREAM_API_KEY")), "Optional upstream bearer API key")
 	flag.StringVar(&cfg.InboundAuthToken, "inbound-auth-token", strings.TrimSpace(os.Getenv("TEE_ROUTER_INBOUND_TOKEN")), "Inbound bearer token required from gateway")
 	flag.BoolVar(&cfg.AllowUnauthenticatedInbound, "allow-unauthenticated-inbound", strings.EqualFold(os.Getenv("TEE_ROUTER_ALLOW_UNAUTHENTICATED_INBOUND"), "true") || os.Getenv("TEE_ROUTER_ALLOW_UNAUTHENTICATED_INBOUND") == "1", "Allow unauthenticated inbound requests (dev/test only)")
@@ -1290,7 +1370,7 @@ func main() {
 	}
 
 	fp, _ := id.KeyFingerprint()
-	logger.Info("tee-router listening", "addr", cfg.ListenAddr, "key_id", fp, "require_ehbp", cfg.RequireEHBP, "shutdown_drain", shutdownDrain.String())
+	logger.Info("tee-router listening", "addr", cfg.ListenAddr, "key_id", fp, "require_ehbp", cfg.RequireEHBP, "attested_upstream", router.attested != nil, "shutdown_drain", shutdownDrain.String())
 
 	errCh := make(chan error, 1)
 	go func() {

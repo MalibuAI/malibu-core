@@ -152,9 +152,26 @@ func (s *Server) paceMaxWait() time.Duration {
 	return unlimitedPaceMaxWait
 }
 
+// unlimitedClientHeaderBudget is how long after its arrival a held request
+// must have its response headers: agent clients count the wait for headers
+// against a 5 minute idle timeout; 10 s of it is kept as margin.
+const unlimitedClientHeaderBudget = 290 * time.Second
+
+// paceHoldBudget is the slow-lane hold actually used: paceMaxWait, cut so
+// that the hold, the Unlimited slot wait and the upstream first-token budget
+// after it still fit unlimitedClientHeaderBudget (0 = no hold).
+func (s *Server) paceHoldBudget() time.Duration {
+	hold := s.paceMaxWait()
+	if s == nil {
+		return hold
+	}
+	room := unlimitedClientHeaderBudget - max(s.modelSlotWait, 0) - max(s.cfg.FirstTokenTimeout(), 0)
+	return max(min(hold, room), 0)
+}
+
 // waitUnlimitedPace holds a request the coordinator refused with
-// plan_slow_lane_paced and admits again after each wait, for at most the
-// pace hold in total and while the client is connected. A wait longer than
+// plan_slow_lane_paced and admits again after each wait, until the pace hold
+// has passed since the request arrived and while the client is connected. A wait longer than
 // what is left of the hold is still slept up to the hold's end and admitted
 // once more before giving up, so each client attempt covers a whole hold
 // (agent clients retry a bounded number of times). releaseSlot (idempotent)
@@ -169,7 +186,14 @@ func (s *Server) waitUnlimitedPace(r *http.Request, req routedBillingAdmitReques
 		return resp, admitErr, false
 	}
 	defer leave()
-	deadline := time.Now().Add(s.paceMaxWait())
+	// The hold counts from the request's arrival, so time already spent
+	// before the first admit (the routed slot queue, the admit itself) is
+	// not added on top of it under the client's header idle timeout.
+	hold := s.paceHoldBudget()
+	if demand := demandTelemetryFromContext(r.Context()); demand != nil && !demand.startedAt.IsZero() {
+		hold -= min(max(s.now().Sub(demand.startedAt), 0), hold)
+	}
+	deadline := time.Now().Add(hold)
 	released := false
 	for admitErr != nil && admitErr.Code == "plan_slow_lane_paced" {
 		left := time.Until(deadline)

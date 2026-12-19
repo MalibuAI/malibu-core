@@ -49,7 +49,7 @@
     },
     "inference-loop": {
       "spec_file": "golden/specs/inference-loop.spec.json",
-      "spec_sha256": "3688565c0fe6b84862b15820ec5a2f9ea50a9d0cc120d6a8f48f02478134afcb",
+      "spec_sha256": "3efd84be37961e7be59d216093d5fb9288715922e3f225fdbb7d362027537330",
       "broken_config": "golden/specs/inference-loop.broken.json",
       "broken_sha256": "0ba5b48555a47736c33debbe97ed2f4d5442b17fba102ee49ab0c6e1b8cf7ae8",
       "modeled_files": [
@@ -268,7 +268,7 @@
     },
     "unlimited-plan": {
       "spec_file": "golden/specs/unlimited-plan.spec.json",
-      "spec_sha256": "8a8d1de01233307a0b30961522fa1faf2fe13cb1b9eab26cb3c3a8ad2971d10d",
+      "spec_sha256": "a77cdcf4587cc59e7e7f5f00f97a90f8983bdc78edf7cab96ae00447b706b4d0",
       "broken_config": "golden/specs/unlimited-plan.broken.json",
       "broken_sha256": "b42a6c7887774df61a71f750d8264a414e17521a2342649e735744f926bc7eee",
       "modeled_files": [

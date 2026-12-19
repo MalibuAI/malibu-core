@@ -9,7 +9,7 @@ func TestUnlimitedPaceMaxWaitConfigValidation(t *testing.T) {
 	for _, tc := range []struct {
 		secs int
 		ok   bool
-	}{{0, true}, {240, true}, {MaxUnlimitedPaceMaxWaitSeconds, true}, {-1, false}, {MaxUnlimitedPaceMaxWaitSeconds + 1, false}, {300, false}} {
+	}{{0, true}, {210, true}, {MaxUnlimitedPaceMaxWaitSeconds, true}, {-1, false}, {MaxUnlimitedPaceMaxWaitSeconds + 1, false}, {300, false}} {
 		rb := RouterBackendConfig{
 			Enabled: true, BaseURL: "http://127.0.0.1:1", APIKey: "k", CacheKeySecret: "s", TimeoutSeconds: 10,
 			MaxConcurrency: 4, PerModelConcurrency: 2, BreakerFailureThreshold: 3, BreakerCooldownSeconds: 30,

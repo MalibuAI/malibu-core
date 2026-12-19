@@ -21,7 +21,7 @@ import (
 // attempt of the covered model. They pool every traffic class on that model
 // (pay-as-you-go included) and every upstream leg that served it, including
 // legs Unlimited traffic may not use. They exclude Unlimited slot waits, the
-// slow-lane pace hold (up to unlimitedPaceMaxWait) and failed failover
+// slow-lane pace hold (up to paceHoldBudget) and failed failover
 // attempts. They are not an Unlimited-only series.
 //
 // It adds no hot-path work: it reads the bounded in-memory aggregator that

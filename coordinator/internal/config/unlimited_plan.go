@@ -178,8 +178,10 @@ func (c Config) validateUnlimitedPlan() error {
 	if u.SlowLaneMaxReportedWaitS < 1 || u.SlowLaneMaxReportedWaitS > 3_600 {
 		return fmt.Errorf("unlimited_plan.slow_lane_max_reported_wait_s must be in [1, 3600]")
 	}
-	if u.SlowLaneCloseDebitCapS < 0 || u.SlowLaneCloseDebitCapS > 3_600 {
-		return fmt.Errorf("unlimited_plan.slow_lane_close_debit_cap_s must be in [0, 3600]")
+	// Above the gateway's largest slow-lane hold (240 s) the wait it leaves
+	// would always reach the client as a 429.
+	if u.SlowLaneCloseDebitCapS < 0 || u.SlowLaneCloseDebitCapS > 240 {
+		return fmt.Errorf("unlimited_plan.slow_lane_close_debit_cap_s must be in [0, 240]")
 	}
 	if u.SlowLaneCloseDebitCapS > 0 && u.SlowLaneBurstUnits == 0 {
 		return fmt.Errorf("unlimited_plan.slow_lane_close_debit_cap_s above 0 needs slow_lane_burst_units > 0")

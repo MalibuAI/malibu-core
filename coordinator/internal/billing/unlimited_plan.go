@@ -812,15 +812,21 @@ type unlimitedBucket struct {
 	deferred int64
 }
 
-// advance refills elapsedMs at rate, up to burst. While deferred debt is
-// owed, the balance gets half the refill (rounded down) and the rest repays
-// the debt; once it is repaid the rest of the span's refill goes to the
-// balance. Refill past the burst repays deferred debt too, so no refill is
+// advance refills elapsedMs at rate, up to burst. Deferred debt above
+// deferredMax (when nothing is admitted anyway) takes the whole refill
+// first. Then, while deferred debt is owed, the balance gets half the
+// refill (rounded down) and the rest repays the debt; once it is repaid the
+// rest of the span's refill goes to the balance. Refill past the burst repays deferred debt too, so no refill is
 // lost while any debt is owed. Every unit of refill goes somewhere, so the
 // sum of balance and deferred debt moves exactly as a bucket without
 // deferral would.
-func (b unlimitedBucket) advance(elapsedMs, rate, burst int64) unlimitedBucket {
+func (b unlimitedBucket) advance(elapsedMs, rate, burst, deferredMax int64) unlimitedBucket {
 	refill := unlimitedRefillUnits(elapsedMs, rate)
+	if over := b.deferred - max(deferredMax, 0); over > 0 && refill > 0 {
+		x := min(over, refill)
+		b.deferred -= x
+		refill -= x
+	}
 	if b.deferred > 0 && refill > 0 {
 		toBal := refill / 2
 		if toDebt := refill - toBal; toDebt >= b.deferred {
@@ -855,7 +861,7 @@ func (r unlimitedPaceRow) bucketAt(nowMs int64, lim unlimitedLimits, rate int64)
 		b.bal, b.deferred = satAdd(b.bal, -b.deferred), 0
 	}
 	if r.found && r.updatedMs > 0 {
-		b = b.advance(nowMs-r.updatedMs, rate, lim.burst)
+		b = b.advance(nowMs-r.updatedMs, rate, lim.burst, lim.deferredMax)
 	} else if b.bal > lim.burst {
 		b.bal = lim.burst
 	}
@@ -887,7 +893,7 @@ func unlimitedBucketNextAdmitMs(nowMs, bal, rate int64) int64 {
 // (as of nowMs) satisfies ok, advancing at rate up to burst. ok must stay
 // true once true (the balance only grows and the deferred debt only shrinks
 // as time passes). It saturates at math.MaxInt64.
-func unlimitedBucketWhenMs(nowMs int64, b unlimitedBucket, rate, burst int64, ok func(unlimitedBucket) bool) int64 {
+func unlimitedBucketWhenMs(nowMs int64, b unlimitedBucket, rate, burst, deferredMax int64, ok func(unlimitedBucket) bool) int64 {
 	if ok(b) {
 		return nowMs
 	}
@@ -898,13 +904,13 @@ func unlimitedBucketWhenMs(nowMs int64, b unlimitedBucket, rate, burst int64, ok
 	// twice the time a full-rate refill of both would take.
 	owed := satAdd(satAdd(b.deferred, 1), -min(b.bal, 0))
 	hi := satAdd(satMul(unlimitedRefillWaitMs(owed, rate), 2), 1)
-	if !ok(b.advance(hi, rate, burst)) {
+	if !ok(b.advance(hi, rate, burst, deferredMax)) {
 		return math.MaxInt64
 	}
 	lo := int64(0)
 	for hi-lo > 1 {
 		mid := lo + (hi-lo)/2
-		if ok(b.advance(mid, rate, burst)) {
+		if ok(b.advance(mid, rate, burst, deferredMax)) {
 			hi = mid
 		} else {
 			lo = mid
@@ -925,7 +931,7 @@ func (l unlimitedLimits) nextAdmitMs(nowMs int64, b unlimitedBucket, rate int64)
 	if b.deferred == 0 {
 		return unlimitedBucketNextAdmitMs(nowMs, b.bal, rate)
 	}
-	return unlimitedBucketWhenMs(nowMs, b, rate, l.burst, l.admitReady)
+	return unlimitedBucketWhenMs(nowMs, b, rate, l.burst, l.deferredMax, l.admitReady)
 }
 
 // clearMs is when bucket b as of nowMs owes nothing at all: a positive
@@ -936,7 +942,7 @@ func (l unlimitedLimits) clearMs(nowMs int64, b unlimitedBucket, rate int64) int
 	if b.deferred == 0 {
 		return unlimitedBucketNextAdmitMs(nowMs, b.bal, rate)
 	}
-	return unlimitedBucketWhenMs(nowMs, b, rate, l.burst, func(x unlimitedBucket) bool { return x.bal > 0 && x.deferred == 0 })
+	return unlimitedBucketWhenMs(nowMs, b, rate, l.burst, l.deferredMax, func(x unlimitedBucket) bool { return x.bal > 0 && x.deferred == 0 })
 }
 
 // admitUnlimitedCheckTx reports whether a covered request admitted now should
@@ -1235,8 +1241,9 @@ ON CONFLICT(account_id) DO UPDATE SET
 // forgiveness), and fold units into the moving average. With deferral on
 // (deferOn), the balance gives up only what leaves it at -closeCapUnits at
 // the lowest (nothing when it is already there); the rest of the paced
-// units are added to the deferred debt, which the refill repays before the
-// balance gets all of it again. The hold's
+// units, and any balance already below -closeCapUnits, are added to the
+// deferred debt, which the refill repays before the balance gets all of it
+// again. The hold's
 // provisional charge was never taken out of the balance, so closing the hold
 // releases it. Runs inside the close's BEGIN IMMEDIATE transaction, so
 // concurrent closes never lose debt. next_admit_ms mirrors when the balance
@@ -1261,6 +1268,16 @@ func settleUnlimitedBucketTx(ctx context.Context, conn *sql.Conn, lim unlimitedL
 		}
 		b.bal = satAdd(b.bal, -debit)
 		b.deferred = satAdd(b.deferred, paced-debit)
+	}
+	if lim.deferOn() {
+		// A balance already below -C (the pace fell since another close
+		// drew it, or debt folded in from the clock or from S = 0) moves
+		// the excess into the deferred debt too, so the wait stays within
+		// the cap; the sum owed is unchanged.
+		if c := lim.closeCapUnits(rate); b.bal < -c {
+			b.deferred = satAdd(b.deferred, satAdd(-c, -b.bal))
+			b.bal = -c
+		}
 	}
 	ewma := units
 	if row.ewma > 0 {

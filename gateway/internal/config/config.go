@@ -2676,9 +2676,11 @@ func (c Config) CoordinatorHeaderTimeout() time.Duration {
 	return time.Duration(c.Timeouts.CoordinatorHeaderTimeoutSeconds) * time.Second
 }
 
-// MaxUnlimitedPaceMaxWaitSeconds is the largest slow-lane hold: 30 s under
-// the 5 minute response-header idle timeout of agent clients.
-const MaxUnlimitedPaceMaxWaitSeconds = 270
+// MaxUnlimitedPaceMaxWaitSeconds is the largest slow-lane hold: 60 s under
+// the 5 minute response-header idle timeout of agent clients, which also
+// has to cover the last admit, the Unlimited slot wait and the upstream's
+// time to first byte after the hold.
+const MaxUnlimitedPaceMaxWaitSeconds = 240
 
 func (c Config) StreamingIdleTimeout() time.Duration {
 	return time.Duration(c.Timeouts.StreamingIdleMS) * time.Millisecond

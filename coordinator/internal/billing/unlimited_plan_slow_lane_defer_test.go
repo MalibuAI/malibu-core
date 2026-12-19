@@ -200,7 +200,7 @@ func TestUnlimitedBucketAdvanceConservesRefill(t *testing.T) {
 	const rate, burst int64 = 400_000, 100_000
 	for _, b := range []unlimitedBucket{{-50_000, 0}, {-50_000, 10_000}, {-50_000, 300_000}, {0, 1}, {99_000, 500_000}, {burst, 40_000}} {
 		for _, ms := range []int64{0, 1, 999, 60_000, 210_000, 3_600_000, 36_000_000} {
-			got := b.advance(ms, rate, burst)
+			got := b.advance(ms, rate, burst, 200_000)
 			plain := min(b.bal-b.deferred+unlimitedRefillUnits(ms, rate), burst)
 			if got.deferred < 0 || got.bal > burst {
 				t.Fatalf("%+v +%dms = %+v: out of range", b, ms, got)
@@ -208,14 +208,17 @@ func TestUnlimitedBucketAdvanceConservesRefill(t *testing.T) {
 			if got.bal-got.deferred != plain && !(got.bal == burst && got.deferred == 0 && plain == burst) {
 				t.Fatalf("%+v +%dms = %+v: net %d, plain bucket %d", b, ms, got, got.bal-got.deferred, plain)
 			}
+			if got.deferred > 200_000 && got.bal != b.bal {
+				t.Fatalf("%+v +%dms = %+v: balance refilled while debt was over the limit", b, ms, got)
+			}
 			if b.deferred > 0 && got.deferred > 0 && got.bal > b.bal+unlimitedRefillUnits(ms, rate)/2+1 {
 				t.Fatalf("%+v +%dms = %+v: balance got more than half the refill while debt was owed", b, ms, got)
 			}
 		}
 	}
 	// Saturation never panics or overflows.
-	_ = unlimitedBucket{math.MinInt64, math.MaxInt64}.advance(math.MaxInt64, math.MaxInt64, burst)
-	if w := unlimitedBucketWhenMs(0, unlimitedBucket{math.MinInt64, math.MaxInt64}, rate, burst, func(x unlimitedBucket) bool { return x.bal > 0 }); w != math.MaxInt64 {
+	_ = unlimitedBucket{math.MinInt64, math.MaxInt64}.advance(math.MaxInt64, math.MaxInt64, burst, 0)
+	if w := unlimitedBucketWhenMs(0, unlimitedBucket{math.MinInt64, math.MaxInt64}, rate, burst, 0, func(x unlimitedBucket) bool { return x.bal > 0 }); w != math.MaxInt64 {
 		t.Fatalf("saturated wait = %d", w)
 	}
 }
@@ -355,10 +358,42 @@ func TestUnlimitedDeferLimitBlocksUntilRepaid(t *testing.T) {
 	}
 	_, err := admitBucketTest(t, store, "acct_lim", "next", t1)
 	wait := paceWait(t, err)
-	// The debt past the limit is repaid at half the pace.
-	want := time.Duration(unlimitedRefillWaitMs(2*(d-50_000), 400_000)) * time.Millisecond
-	if wait < want-time.Second || wait > want+time.Second {
-		t.Fatalf("wait %s, want about %s", wait, want)
+	// The debt past the limit takes the whole refill (nothing is admitted
+	// meanwhile), then the balance is positive again within the cap.
+	over := time.Duration(unlimitedRefillWaitMs(d-50_000, 400_000)) * time.Millisecond
+	if wait < over || wait > over+time.Duration(deferTestCapS)*time.Second+time.Second {
+		t.Fatalf("wait %s, want between %s and %s + the %ds cap", wait, over, over, deferTestCapS)
 	}
 	mustAdmitBucket(t, store, "acct_lim", "next", t1.Add(wait))
+}
+
+// When the pace halves between two in-flight closes, the second close moves
+// the balance below its (smaller) -C into the deferred debt, so the wait
+// stays within the cap and nothing is lost.
+func TestUnlimitedDeferRateDropBetweenClosesKeepsWaitWithinCap(t *testing.T) {
+	store := openTestBillingStore(t)
+	cfg := deferTestConfig(store, 400_000)
+	cfg.SlowLaneFloorUnitsPerHour = 200_000
+	cfg.SlowLaneDecayStepUnits = 300_000
+	store.SetUnlimitedPlanConfig(cfg)
+	t0 := time.Date(2026, 12, 19, 9, 0, 0, 0, time.UTC)
+	enterBucketSlowLane(t, store, "acct_drop", 1, t0)
+	t1 := t0.Add(time.Minute)
+	a := mustAdmitBucket(t, store, "acct_drop", "a", t1) // full bucket
+	b := mustAdmitBucket(t, store, "acct_drop", "b", t1)
+	closeUnlimitedTest(t, store, a.HoldID, 0, 0, 268_000, t1) // 268k over: 400k/h
+	before := readPaceRow(t, store, "acct_drop").balance - readDeferred(t, store, "acct_drop")
+	closeUnlimitedTest(t, store, b.HoldID, 0, 0, 50_000, t1) // 318k over: 200k/h
+	lim := unlimitedLimitsFor(cfg, 1)
+	r, d := readPaceRow(t, store, "acct_drop"), readDeferred(t, store, "acct_drop")
+	if c := lim.closeCapUnits(200_000); r.balance != -c {
+		t.Fatalf("balance %d, want -C %d at the lower pace", r.balance, -c)
+	}
+	if r.balance-d != before-50_000 {
+		t.Fatalf("sum owed changed: %d, want %d", r.balance-d, before-50_000)
+	}
+	_, err := admitBucketTest(t, store, "acct_drop", "next", t1)
+	if wait := paceWait(t, err); wait > time.Duration(deferTestCapS)*time.Second {
+		t.Fatalf("wait %s past the %ds cap", wait, deferTestCapS)
+	}
 }

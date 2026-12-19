@@ -22,8 +22,8 @@ func TestUnlimitedPaceMaxWaitDefaultAndBound(t *testing.T) {
 	if unlimitedPaceMaxWait != 210*time.Second {
 		t.Fatalf("unlimitedPaceMaxWait = %s, want 210s", unlimitedPaceMaxWait)
 	}
-	if max := time.Duration(config.MaxUnlimitedPaceMaxWaitSeconds) * time.Second; max > 4*time.Minute+30*time.Second || unlimitedPaceMaxWait > max {
-		t.Fatalf("hold bound %s must stay at least 30 s under 5 min and above the default", max)
+	if max := time.Duration(config.MaxUnlimitedPaceMaxWaitSeconds) * time.Second; max > 4*time.Minute || unlimitedPaceMaxWait > max {
+		t.Fatalf("hold bound %s must stay at least 60 s under 5 min and above the default", max)
 	}
 	if unlimitedPacedRetryAfterMax != 60*time.Second {
 		t.Fatalf("unlimitedPacedRetryAfterMax = %s, want 60s", unlimitedPacedRetryAfterMax)
@@ -220,6 +220,78 @@ func TestUnlimitedColdPacedRequestsKeepAgentsRetrying(t *testing.T) {
 					t.Fatalf("%s: %d %v %s", ep.path, rec.Code, rec.Header(), rec.Body.String())
 				}
 			})
+		}
+	}
+}
+
+// X-Wait-For-Slot: false opts out of the hold on every endpoint: the paced
+// 429 comes at once, still with Retry-After <= 60 and X-Should-Retry: true.
+func TestUnlimitedPacedOptOutAnswersAtOnceOnEveryEndpoint(t *testing.T) {
+	for _, ep := range unlimitedEndpointBodies {
+		t.Run(ep.name, func(t *testing.T) {
+			e := newUnlimitedHarness(t, 4)
+			e.mu.Lock()
+			e.paced, e.paceMs = 1000, 1_512_000
+			e.mu.Unlock()
+			start := time.Now()
+			rec := e.doPath(ep.path, ep.body(unlimitedTestModel, "hi"), map[string]string{waitForSlotHeader: "false"})
+			if time.Since(start) > 5*time.Second {
+				t.Fatalf("%s: opt-out must not hold", ep.path)
+			}
+			if rec.Code != http.StatusTooManyRequests || rec.Header().Get("Retry-After") != "60" || rec.Header().Get(shouldRetryHeader) != "true" {
+				t.Fatalf("%s: opt-out: %d %v %s", ep.path, rec.Code, rec.Header(), rec.Body.String())
+			}
+		})
+	}
+}
+
+// A wait past the hold whose last admit at the hold's end succeeds is
+// served (200, no paced headers), and router_backend.unlimited_pace_max_wait_s
+// sets the hold.
+func TestUnlimitedPacedLastAdmitAtHoldEndServedAndConfiguredHold(t *testing.T) {
+	e := newUnlimitedHarness(t, 4)
+	e.srv.cfg.RouterBackend.UnlimitedPaceMaxWaitSeconds = 1
+	e.mu.Lock()
+	e.paced, e.paceMs, e.admits = 1, 1_512_000, 0
+	e.mu.Unlock()
+	start := time.Now()
+	rec := e.do(unlimitedTestModel, "hi", nil)
+	held := time.Since(start)
+	if rec.Code != http.StatusOK || rec.Header().Get(unlimitedNextAdmitHeader) != "" || rec.Header().Get(shouldRetryHeader) != "" {
+		t.Fatalf("last admit at the hold's end must be served: %d %v %s", rec.Code, rec.Header(), rec.Body.String())
+	}
+	if held < 900*time.Millisecond || held > 6*time.Second {
+		t.Fatalf("held %s, want about the configured 1 s", held)
+	}
+	e.mu.Lock()
+	admits := e.admits
+	e.mu.Unlock()
+	if admits != 2 {
+		t.Fatalf("admits = %d, want 2", admits)
+	}
+}
+
+// The hold used is cut so that it, the Unlimited slot wait and the upstream
+// first-token budget fit 290 s after arrival (5 min client idle timeout less
+// a margin).
+func TestUnlimitedPaceHoldBudgetFitsClientHeaderTimeout(t *testing.T) {
+	s := &Server{modelSlotWait: 10 * time.Second}
+	s.cfg.Timeouts.FirstTokenSeconds = 120
+	if got := s.paceHoldBudget(); got != 160*time.Second {
+		t.Fatalf("hold with a 120 s first-token budget = %s, want 160s", got)
+	}
+	s.cfg.Timeouts.FirstTokenSeconds = 30
+	if got := s.paceHoldBudget(); got != unlimitedPaceMaxWait {
+		t.Fatalf("hold with a 30 s first-token budget = %s, want the configured %s", got, unlimitedPaceMaxWait)
+	}
+	s.cfg.Timeouts.FirstTokenSeconds = 300
+	if got := s.paceHoldBudget(); got != 0 {
+		t.Fatalf("hold with a 300 s first-token budget = %s, want 0", got)
+	}
+	for _, ft := range []int{1, 30, 60, 120, 200} {
+		s.cfg.Timeouts.FirstTokenSeconds = ft
+		if total := s.paceHoldBudget() + s.modelSlotWait + s.cfg.FirstTokenTimeout(); total > unlimitedClientHeaderBudget {
+			t.Fatalf("first_token_s %d: hold + slot + first token = %s > %s", ft, total, unlimitedClientHeaderBudget)
 		}
 	}
 }

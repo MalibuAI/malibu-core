@@ -101,6 +101,8 @@ type stripeSubscription struct {
 	Status             string            `json:"status"`
 	Customer           string            `json:"customer"`
 	CancelAtPeriodEnd  bool              `json:"cancel_at_period_end"`
+	CollectionMethod   string            `json:"collection_method"`
+	PauseCollection    json.RawMessage   `json:"pause_collection"`
 	CurrentPeriodStart int64             `json:"current_period_start"`
 	CurrentPeriodEnd   int64             `json:"current_period_end"`
 	TrialEnd           int64             `json:"trial_end"`
@@ -165,19 +167,21 @@ type stripeInvoiceLine struct {
 }
 
 type stripeInvoice struct {
-	ID            string          `json:"id"`
-	Status        string          `json:"status"`
-	Customer      string          `json:"customer"`
-	Subscription  string          `json:"subscription"`
-	PaymentIntent string          `json:"payment_intent"`
-	BillingReason string          `json:"billing_reason"`
-	Currency      string          `json:"currency"`
-	AmountPaid    int64           `json:"amount_paid"`
-	AmountDue     int64           `json:"amount_due"`
-	AttemptCount  int             `json:"attempt_count"`
-	Paid          bool            `json:"paid"`
-	Charge        json.RawMessage `json:"charge"`
-	Lines         struct {
+	ID               string          `json:"id"`
+	Status           string          `json:"status"`
+	Customer         string          `json:"customer"`
+	Subscription     string          `json:"subscription"`
+	PaymentIntent    string          `json:"payment_intent"`
+	BillingReason    string          `json:"billing_reason"`
+	Currency         string          `json:"currency"`
+	AmountPaid       int64           `json:"amount_paid"`
+	AmountDue        int64           `json:"amount_due"`
+	AttemptCount     int             `json:"attempt_count"`
+	AutoAdvance      bool            `json:"auto_advance"`
+	CollectionMethod string          `json:"collection_method"`
+	Paid             bool            `json:"paid"`
+	Charge           json.RawMessage `json:"charge"`
+	Lines            struct {
 		Data    []stripeInvoiceLine `json:"data"`
 		HasMore bool                `json:"has_more"`
 	} `json:"lines"`

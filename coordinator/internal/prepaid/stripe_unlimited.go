@@ -691,33 +691,54 @@ func (s *Service) handleUnlimitedInvoiceFailed(ctx context.Context, eventID, inv
 	return s.handleUnlimitedSubscriptionEvent(ctx, eventID, "invoice.payment_failed", inv.Subscription)
 }
 
-// unlimitedTrialRenewalTimeout bounds the finalize and pay calls one
+// unlimitedRenewalChargeTimeout bounds the finalize and pay calls one
 // invoice.created delivery makes, so the webhook answers well inside Stripe's
 // delivery timeout; a call cut short leaves Stripe's own schedule in place.
 // A variable for tests.
-var unlimitedTrialRenewalTimeout = 6 * time.Second
+var unlimitedRenewalChargeTimeout = 6 * time.Second
 
-// trialRenewalInvoice reports whether inv is the first renewal of an
-// Unlimited trial subscription that Stripe still shows live (active, or
-// trialing if the invoice event is read before the status change): the
-// subscription_cycle invoice whose recurring period starts where the trial
-// ended, in a shape invoice.paid can mint (USD, one page of lines).
-func trialRenewalInvoice(inv stripeInvoice, st stripeSubscription) bool {
-	if inv.BillingReason != "subscription_cycle" || inv.Subscription != st.ID || (st.Status != "active" && st.Status != "trialing") || st.TrialEnd <= 0 ||
-		unlimitedSubscriptionMode(st) != billing.UnlimitedModeTrial || !strings.EqualFold(inv.Currency, "usd") || inv.Lines.HasMore {
+// renewalInvoice reports whether inv is the renewal invoice of the period an
+// Unlimited subscription has just entered, in a shape invoice.paid can mint
+// (USD, one page of lines): billing_reason subscription_cycle, its recurring
+// line starting at the subscription's current period start. The subscription
+// must be active and not set to cancel at period end; a trial conversion read
+// before Stripe moves it off trialing counts when the line starts at the
+// trial end. Stripe must be due to charge the invoice itself: automatic
+// collection on the subscription and the invoice, no paused payment
+// collection, and auto_advance on, so the early charge only moves a charge
+// Stripe would make anyway. Past-due, unpaid, paused, canceled and incomplete
+// subscriptions keep Stripe's schedule, as do first invoices and seat
+// (subscription_update) invoices.
+func renewalInvoice(inv stripeInvoice, st stripeSubscription) bool {
+	if inv.BillingReason != "subscription_cycle" || inv.Subscription != st.ID || st.CancelAtPeriodEnd ||
+		!strings.EqualFold(inv.Currency, "usd") || inv.Lines.HasMore {
+		return false
+	}
+	if st.CollectionMethod != "charge_automatically" || inv.CollectionMethod != "charge_automatically" || !inv.AutoAdvance ||
+		(len(st.PauseCollection) > 0 && string(st.PauseCollection) != "null") {
+		return false
+	}
+	var start int64
+	switch st.Status {
+	case "active":
+		start = st.CurrentPeriodStart
+	case "trialing":
+		start = st.TrialEnd
+	default:
 		return false
 	}
 	line, ok := inv.recurringLine()
-	return ok && line.Period.Start == st.TrialEnd
+	return ok && start > 0 && line.Period.Start == start
 }
 
-// handleUnlimitedInvoiceCreated charges the first renewal of an Unlimited
-// trial when the trial ends. Stripe leaves a renewal invoice in draft for
-// about an hour before it finalizes and charges it; access is granted only by
-// a paid invoice (invoice.paid), so that hour is an hour without Unlimited
-// for a buyer who converts and an hour before a failing card is known. The
-// handler finalizes the draft at once (automatic collection stays on, so
-// Stripe's retries and dunning are unchanged) and attempts payment once.
+// handleUnlimitedInvoiceCreated charges an Unlimited renewal when the period
+// starts. Stripe leaves a renewal invoice in draft for about an hour before
+// it finalizes and charges it; access is granted only by a paid invoice
+// (invoice.paid) and every paid period ends exactly at the renewal, so that
+// hour is an hour without Unlimited for a paying subscriber (and, after a
+// trial, an hour before a failing card is known). The handler finalizes the
+// draft at once (automatic collection stays on, so Stripe's retries and
+// dunning are unchanged) and attempts payment once.
 //
 // It is one best-effort try that always answers 200 for an Unlimited
 // invoice: Stripe holds back automatic finalization of every invoice while
@@ -735,7 +756,7 @@ func (s *Service) handleUnlimitedInvoiceCreated(ctx context.Context, eventID, in
 	if !ok || strings.TrimSpace(invoiceID) == "" {
 		return unlimitedEventResult{}
 	}
-	ctx, cancel := context.WithTimeout(ctx, unlimitedTrialRenewalTimeout)
+	ctx, cancel := context.WithTimeout(ctx, unlimitedRenewalChargeTimeout)
 	defer cancel()
 	done := unlimitedEventResult{handled: true}
 	log := func(msg string, err error) {
@@ -760,7 +781,10 @@ func (s *Service) handleUnlimitedInvoiceCreated(ctx context.Context, eventID, in
 	if !ok {
 		return unlimitedEventResult{}
 	}
-	if !trialRenewalInvoice(inv, st) {
+	if !renewalInvoice(inv, st) {
+		// Left to Stripe's schedule (about an hour later). Logged so a check
+		// that stops matching every renewal is visible.
+		s.cfg.Logger.Info().Str("event_id", eventID).Str("invoice_id", inv.ID).Str("subscription_id", st.ID).Str("status", st.Status).Bool("cancel_at_period_end", st.CancelAtPeriodEnd).Str("invoice_status", inv.Status).Str("sub_collection_method", st.CollectionMethod).Str("invoice_collection_method", inv.CollectionMethod).Bool("auto_advance", inv.AutoAdvance).Bool("pause_collection", len(st.PauseCollection) > 0 && string(st.PauseCollection) != "null").Msg("unlimited webhook: renewal left to Stripe's schedule")
 		return done
 	}
 	row, found, err := us.GetUnlimitedSubscriptionByID(ctx, st.ID)
@@ -771,12 +795,12 @@ func (s *Service) handleUnlimitedInvoiceCreated(ctx context.Context, eventID, in
 	if !found || row.AccountID != accountID || row.Status == "canceled" {
 		// The ledger does not know the subscription on this account, or ended
 		// it: never charge early. The subscription paths cancel it.
-		s.cfg.Logger.Warn().Str("event_id", eventID).Str("invoice_id", inv.ID).Str("subscription_id", st.ID).Bool("found", found).Msg("unlimited webhook: trial renewal not charged early; ledger has no live subscription")
+		s.cfg.Logger.Warn().Str("event_id", eventID).Str("invoice_id", inv.ID).Str("subscription_id", st.ID).Bool("found", found).Msg("unlimited webhook: renewal not charged early; ledger has no live subscription")
 		return done
 	}
 	if inv.Status == "draft" {
 		if inv, err = s.stripeClient.FinalizeInvoice(ctx, inv.ID); err != nil {
-			log("finalize trial renewal failed; Stripe finalizes on its own schedule", err)
+			log("finalize renewal failed; Stripe finalizes on its own schedule", err)
 			return done
 		}
 	}
@@ -790,18 +814,18 @@ func (s *Service) handleUnlimitedInvoiceCreated(ctx context.Context, eventID, in
 			// Declined: the invoice stays open, Stripe sends
 			// invoice.payment_failed and retries on its schedule. No access
 			// is granted until an invoice.paid.
-			s.cfg.Logger.Info().Str("event_id", eventID).Str("invoice_id", inv.ID).Str("subscription_id", st.ID).Str("account_id", accountID).Str("code", apiErr.Code).Str("decline_code", apiErr.DeclineCode).Msg("unlimited webhook: trial renewal declined at trial end")
+			s.cfg.Logger.Info().Str("event_id", eventID).Str("invoice_id", inv.ID).Str("subscription_id", st.ID).Str("account_id", accountID).Str("code", apiErr.Code).Str("decline_code", apiErr.DeclineCode).Msg("unlimited webhook: renewal declined at period start")
 			return done
 		}
 		if cur, rErr := s.stripeClient.RetrieveInvoice(ctx, inv.ID); rErr == nil && (cur.Paid || cur.AttemptCount > 0) {
 			// Stripe's own collection got there first: benign.
-			s.cfg.Logger.Info().Str("event_id", eventID).Str("invoice_id", inv.ID).Str("status", cur.Status).Msg("unlimited webhook: trial renewal already collected by Stripe")
+			s.cfg.Logger.Info().Str("event_id", eventID).Str("invoice_id", inv.ID).Str("status", cur.Status).Msg("unlimited webhook: renewal already collected by Stripe")
 			return done
 		}
-		log("pay trial renewal failed; Stripe retries on its own schedule", err)
+		log("pay renewal failed; Stripe retries on its own schedule", err)
 		return done
 	}
-	s.cfg.Logger.Info().Str("event_id", eventID).Str("invoice_id", inv.ID).Str("subscription_id", st.ID).Str("account_id", accountID).Str("status", paid.Status).Msg("unlimited webhook: trial renewal charged at trial end")
+	s.cfg.Logger.Info().Str("event_id", eventID).Str("invoice_id", inv.ID).Str("subscription_id", st.ID).Str("account_id", accountID).Str("status", paid.Status).Msg("unlimited webhook: renewal charged at period start")
 	return done
 }
 

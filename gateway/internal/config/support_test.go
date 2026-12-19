@@ -96,5 +96,23 @@ func TestSupportConfigValidation(t *testing.T) {
 		if err := c3.validate(); err == nil {
 			t.Fatal("expected error for short resolved agent_token")
 		}
+
+		c4 := DefaultSupportConfig()
+		c4.AgentToken = strings.Repeat(" ", MinSupportAgentTokenBytes)
+		if err := c4.validate(); err == nil {
+			t.Fatal("expected error for whitespace-only agent_token")
+		}
+
+		for _, badConsole := range []string{
+			"https://user:pass@malibu.tech/console/tickets",
+			"https://malibu.tech/console/tickets?x=1",
+			"https://malibu.tech/console/tickets#frag",
+		} {
+			c5 := DefaultSupportConfig()
+			c5.ConsoleBaseURL = badConsole
+			if err := c5.validate(); err == nil {
+				t.Fatalf("expected error for console_base_url %q", badConsole)
+			}
+		}
 	})
 }

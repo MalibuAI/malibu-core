@@ -81,12 +81,13 @@ func (s SupportConfig) validate() error {
 	if strings.HasPrefix(s.AgentToken, "env:") {
 		return fmt.Errorf("support.agent_token contains unresolved env: reference")
 	}
-	if s.AgentToken != "" && len(s.AgentToken) < MinSupportAgentTokenBytes {
+	if s.AgentToken != "" && len(strings.TrimSpace(s.AgentToken)) < MinSupportAgentTokenBytes {
 		return fmt.Errorf("support.agent_token must be at least %d bytes", MinSupportAgentTokenBytes)
 	}
 	if s.ConsoleBaseURL != "" {
-		if err := requireHTTPSURL("support.console_base_url", s.ConsoleBaseURL); err != nil {
-			return err
+		cu, err := url.Parse(s.ConsoleBaseURL)
+		if err != nil || cu.Scheme != "https" || cu.Host == "" || cu.User != nil || cu.Fragment != "" || cu.RawQuery != "" {
+			return fmt.Errorf("support.console_base_url must be an https URL without userinfo, query, or fragment")
 		}
 	}
 	if strings.TrimSpace(s.WebhookURL) == "" {
@@ -109,7 +110,7 @@ func (s SupportConfig) validate() error {
 	if strings.HasPrefix(s.WebhookSecret, "env:") {
 		return fmt.Errorf("support.webhook_secret contains unresolved env: reference")
 	}
-	if len(s.WebhookSecret) < MinSupportWebhookSecretBytes {
+	if len(strings.TrimSpace(s.WebhookSecret)) < MinSupportWebhookSecretBytes {
 		return fmt.Errorf("support.webhook_secret must be at least %d bytes when support.webhook_url is set", MinSupportWebhookSecretBytes)
 	}
 	return nil

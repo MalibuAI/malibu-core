@@ -238,6 +238,12 @@ func TestSupportTicketLifecycleAndIsolation(t *testing.T) {
 	}); !errors.Is(err, storage.ErrSupportTicketClosed) {
 		t.Fatalf("agent reply reopening closed ticket err=%v, want ErrSupportTicketClosed", err)
 	}
+	if _, _, err := s.AdminPatchSupportTicket(ctx, storage.SupportAdminPatchParams{
+		TicketID: "tkt_closed_agent", Priority: "low", RequireOperatorForReopen: true,
+		Now: now.Add(12 * time.Second),
+	}); !errors.Is(err, storage.ErrSupportTicketClosed) {
+		t.Fatalf("agent patch priority on closed ticket err=%v, want ErrSupportTicketClosed", err)
+	}
 	// Operator reply on closed ticket without explicit NextStatus returns ErrSupportTicketClosed.
 	if _, _, err := s.AdminReplySupportTicket(ctx, storage.SupportAdminReplyParams{
 		TicketID: "tkt_a1",

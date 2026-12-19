@@ -175,6 +175,12 @@ func (s *Store) CreateSupportTicket(ctx context.Context, ticket storage.SupportT
 		!validSupportPriorities[ticket.Priority] || !validSupportHandlerModes[ticket.HandlerMode] {
 		return errors.New("invalid support ticket field")
 	}
+	if ticket.Status != "open" && ticket.Status != "waiting_on_user" && ticket.Status != "escalated" {
+		return errors.New("new support ticket must start in an active status")
+	}
+	firstMsg.TicketID = ticket.TicketID
+	firstMsg.SenderRole = "user"
+	firstMsg.IsInternalNote = false
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO support_tickets (`+supportTicketColumns+`)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -776,14 +782,15 @@ func (s *Store) AdminPatchSupportTicket(ctx context.Context, p storage.SupportAd
 		(p.Category != "" && !validSupportCategories[p.Category]) {
 		return storage.SupportTicket{}, nil, errors.New("invalid support ticket patch field")
 	}
+	if p.RequireOperatorForReopen && ticket.Status == "closed" &&
+		(p.Status != "" || p.Priority != "" || p.Category != "" || p.HandlerMode != "") {
+		return storage.SupportTicket{}, nil, storage.ErrSupportTicketClosed
+	}
 	if p.RequireOperatorForReopen && p.Status == "closed" {
 		return storage.SupportTicket{}, nil, storage.ErrSupportHumanTakeover
 	}
 	if p.RequireOperatorForReopen && p.HandlerMode != "" && p.HandlerMode != "human_only" {
 		return storage.SupportTicket{}, nil, storage.ErrSupportHumanTakeover
-	}
-	if p.RequireOperatorForReopen && ticket.Status == "closed" && p.Status != "" && p.Status != "closed" {
-		return storage.SupportTicket{}, nil, storage.ErrSupportTicketClosed
 	}
 	if p.RequireOperatorForReopen && ticket.Status == "escalated" && p.Status != "" && p.Status != "escalated" {
 		return storage.SupportTicket{}, nil, storage.ErrSupportHumanTakeover

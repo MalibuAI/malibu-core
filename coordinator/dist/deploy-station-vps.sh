@@ -4318,7 +4318,8 @@ $SSH "set -e
         cors-429.conf) _fresh=$DEPLOY_TMP/nginx-stats-cors-429.conf ;;
         *) _fresh=$DEPLOY_TMP/nginx-\$_stale ;;
       esac
-      install -o root -g root -m 0644 \"\$_fresh\" /etc/nginx/conf.d/\$_stale
+      install -o root -g root -m 0644 \"\$_fresh\" /etc/nginx/conf.d/\$_stale ||
+        echo \"  WARN: could not put back /etc/nginx/conf.d/\$_stale\" >&2
     done
   fi
   # END retire-stale-confd-snippets

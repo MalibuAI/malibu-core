@@ -2152,6 +2152,12 @@ only stats locations include them. `stats-security-headers.conf` holds
 only `add_header` lines. It stays in `conf.d/`, where it is also the
 host-wide default for those headers.
 
+Transition: the deploy removes the pre-v0.2.10 `conf.d/` copies of the
+location-level snippets unless the loaded config still includes one by
+name or glob. A copy that is still included is kept, refreshed and
+reported with a warning; until that include is repointed to `snippets/`,
+the host keeps the pre-v0.2.10 http-level effects of that copy.
+
 **Operator-trusted clients (v0.2.9).** The key above is computed
 through one more map: an address listed in a host-local file matching
 `/etc/nginx/private/stats-keyed-trusted*.map` (one `<address> 1;`

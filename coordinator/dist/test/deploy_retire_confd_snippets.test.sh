@@ -20,6 +20,12 @@ s = open(src).read()
 b = s.index("# BEGIN retire-stale-confd-snippets")
 e = s.index("# END retire-stale-confd-snippets")
 block = s[b:e]
+# Every remote variable must be escaped (\$); a bare $ other than the
+# staging dir would be expanded on the deploying side instead.
+code = "\n".join(l for l in block.splitlines() if not l.lstrip().startswith("#"))
+bare = [m.group(0) for m in re.finditer(r'(?<!\\)\$[A-Za-z_({]\w*', code) if m.group(0) != "$DEPLOY_TMP"]
+if bare:
+    sys.exit("unescaped remote variable(s) in the retire block: " + " ".join(sorted(set(bare))))
 block = re.sub(r'\\([$"\\`])', r'\1', block)
 block = block.replace("$DEPLOY_TMP", tmp + "/staging")
 block = block.replace("/etc/nginx/conf.d/$", tmp + "/root/etc/nginx/conf.d/$")

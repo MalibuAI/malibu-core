@@ -264,6 +264,7 @@ UPSTREAM_PID=$!
 sleep 1
 if ! curl -sf "http://127.0.0.1:${UPSTREAM_PORT}/v1/stats/health" >/dev/null; then
   echo "SKIP: upstream mock failed to start"
+  [ "${CI:-}" = "true" ] && { echo "FAIL: upstream mock failed to start in CI" >&2; exit 1; }
   exit 0
 fi
 ok "upstream mock running on 127.0.0.1:${UPSTREAM_PORT}"

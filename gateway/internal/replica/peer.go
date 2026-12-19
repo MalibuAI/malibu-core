@@ -184,7 +184,7 @@ func Handler(sources map[string]*Source) http.Handler {
 		}
 		switch {
 		case err == nil:
-		case !sw.started && (errors.Is(err, ErrSourceBusy) || errors.Is(err, ErrEmptySource)):
+		case !sw.started && (errors.Is(err, ErrSourceBusy) || errors.Is(err, ErrEmptySource) || errors.Is(err, ErrCoolingDown)):
 			http.Error(w, err.Error(), http.StatusServiceUnavailable)
 		case !sw.started:
 			slog.Warn("replica sync failed", "db", r.PathValue("name"), "error", err)

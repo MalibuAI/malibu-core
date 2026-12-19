@@ -171,8 +171,30 @@ func validateReplicationRole(o replicationOptions, instanceName string) error {
 	return nil
 }
 
+// peerServer is the primary's peer listener and its sources.
+type peerServer struct {
+	srv     *http.Server
+	sources map[string]*replica.Source
+}
+
+// Close stops the listener, gives running passes a few seconds, then
+// releases the sources' read connections (before the store closes, so the
+// store's close is the last connection and checkpoints the WAL).
+func (p *peerServer) Close() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	err := p.srv.Shutdown(ctx)
+	if err != nil {
+		_ = p.srv.Close()
+	}
+	for _, s := range p.sources {
+		_ = s.Close()
+	}
+	return err
+}
+
 // startPeerServer starts the primary's peer listener. The caller closes it.
-func startPeerServer(o replicationOptions, dbs map[string]string) (*http.Server, error) {
+func startPeerServer(o replicationOptions, dbs map[string]string) (*peerServer, error) {
 	id, err := replica.NewPeerIdentity(o.Seed)
 	if err != nil {
 		return nil, err
@@ -210,7 +232,7 @@ func startPeerServer(o replicationOptions, dbs map[string]string) (*http.Server,
 		}
 	}()
 	slog.Info("replication primary: peer listener up", "address", o.PeerListen, "peer_key", id.Fingerprint(), "databases", len(dbs))
-	return srv, nil
+	return &peerServer{srv: srv, sources: sources}, nil
 }
 
 // runStandby keeps every database's copy in step with the primary until ctx

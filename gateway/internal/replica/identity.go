@@ -136,7 +136,8 @@ func writeFileAtomic(path string, data []byte) error {
 // per start, after the database exists and before serving any pass.
 func StartGeneration(ctx context.Context, dbPath string) (id Identity, renewed bool, err error) {
 	path := dbPath + IdentitySuffix
-	db, err := sql.Open("sqlite", writableDSN(dbPath))
+	// mode=rw: an identity is only made for a database that exists.
+	db, err := sql.Open("sqlite", writableDSN(dbPath)+"&mode=rw")
 	if err != nil {
 		return Identity{}, false, err
 	}

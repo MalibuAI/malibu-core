@@ -13,6 +13,7 @@ import (
 	"io"
 	"net/url"
 	"sync"
+	"time"
 )
 
 // Wire format of one pass (all integers big-endian).
@@ -37,9 +38,10 @@ var wireMagic = [4]byte{'M', 'G', 'P', 'R'}
 // wireHeaderBytes is the fixed part of the response header.
 const wireHeaderBytes = 4 + 2 + 16 + 8 + 4 + 4*4
 
-// MaxRequestBytes bounds a sync request (the hash list of a MaxPageCount
-// database at one-page blocks would not fit; block_pages must be large enough).
-const MaxRequestBytes = 8 << 20
+// MaxRequestBytes bounds a sync request: room for the base64 hash list of a
+// MaxPageCount database at DefaultBlockPages (smaller blocks on a database
+// that large do not fit).
+const MaxRequestBytes = (MaxPageCount/DefaultBlockPages*32)/3*4 + 64<<10
 
 // SyncRequest is what a follower sends.
 type SyncRequest struct {
@@ -97,6 +99,19 @@ func ParseSyncRequest(r io.Reader) (SyncRequest, [][sha256.Size]byte, error) {
 // answers 503 and the follower retries at its next interval.
 var ErrSourceBusy = errors.New("replica: source is serving another pass")
 
+// ErrCoolingDown means the source hashed its whole database recently and
+// rests before hashing it again (see HashRest); the follower retries at its
+// next interval.
+var ErrCoolingDown = errors.New("replica: source is resting between full hashes")
+
+// HashRest bounds the source's hashing load: after hashing the whole
+// database in d, it serves no pass that needs another full hash for
+// HashRest*d, so hashing takes at most 1/(1+HashRest) of the time (10% at
+// the default 9) and the read snapshot a hash holds is short of most of the
+// time. A large, busy database is therefore copied less often than the
+// follower's interval.
+var HashRest = 9
+
 // ErrEmptySource means the source database has no pages yet.
 var ErrEmptySource = errors.New("replica: source database has no pages yet")
 
@@ -119,6 +134,8 @@ type Source struct {
 	cachedVer  int64
 	haveCache  bool
 	fullHashes int // manifests computed (for tests)
+	hashEnd    time.Time
+	hashTook   time.Duration
 }
 
 // NewSource returns a Source for the SQLite database at path, serving it
@@ -141,7 +158,7 @@ func (s *Source) Serve(ctx context.Context, w io.Writer, blockPages int, theirs 
 	}
 	defer s.mu.Unlock()
 	err := s.serve(ctx, w, blockPages, theirs)
-	if err != nil && !errors.Is(err, ErrEmptySource) {
+	if err != nil && !errors.Is(err, ErrEmptySource) && !errors.Is(err, ErrCoolingDown) {
 		s.closeConn() // reopen, and rehash, on the next pass
 	}
 	return err
@@ -196,9 +213,14 @@ func (s *Source) serve(ctx context.Context, w io.Writer, blockPages int, theirs 
 	if s.haveCache && ver == s.cachedVer && s.cached.BlockPages == blockPages && s.cached.PageSize == size && s.cached.PageCount == count {
 		ours = s.cached
 	} else {
+		if s.hashTook > 0 && time.Since(s.hashEnd) < time.Duration(HashRest)*s.hashTook {
+			return ErrCoolingDown
+		}
+		began := time.Now()
 		if ours, err = readManifest(ctx, tx, blockPages); err != nil {
 			return err
 		}
+		s.hashEnd, s.hashTook = time.Now(), time.Since(began)
 		s.fullHashes++
 		s.cached, s.cachedVer, s.haveCache = ours, ver, true
 	}

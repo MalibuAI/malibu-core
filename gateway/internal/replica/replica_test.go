@@ -91,6 +91,11 @@ type harness struct {
 	server           *httptest.Server
 }
 
+func TestMain(m *testing.M) {
+	HashRest = 0 // tests run passes back to back; TestHashRest covers it
+	os.Exit(m.Run())
+}
+
 func newHarness(t *testing.T, blockPages int) *harness {
 	t.Helper()
 	dir := t.TempDir()
@@ -111,7 +116,7 @@ func newHarness(t *testing.T, blockPages int) *harness {
 	h.server.TLS = id.ServerTLS()
 	h.server.StartTLS()
 	t.Cleanup(h.server.Close)
-	h.follower = &Follower{Path: h.dstPath, Name: "gateway", BaseURL: h.server.URL, Client: id.Client(time.Minute), BlockPages: blockPages}
+	h.follower = &Follower{Path: h.dstPath, Name: "gateway", BaseURL: h.server.URL, Client: id.Client(10 * time.Minute), BlockPages: blockPages}
 	return h
 }
 
@@ -660,8 +665,8 @@ func TestUnknownDatabase(t *testing.T) {
 // TestPastTheLockBytePage copies a database larger than 1 GiB, whose lock
 // byte page SQLite refuses to write.
 func TestPastTheLockBytePage(t *testing.T) {
-	if testing.Short() {
-		t.Skip("writes about 2.4 GB")
+	if testing.Short() || raceEnabled {
+		t.Skip("writes about 2.4 GB; too slow under the race detector")
 	}
 	h := newHarness(t, DefaultBlockPages)
 	if _, err := h.src.Exec(`CREATE TABLE big(x BLOB)`); err != nil {
@@ -839,4 +844,67 @@ func TestRejectedStreamOverHTTP(t *testing.T) {
 	if _, err := os.Stat(h.dstPath + UnverifiedSuffix); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("verified copy marked unverified by a rejected pass")
 	}
+}
+
+func TestShrunkCopyFileIsCut(t *testing.T) {
+	h := newHarness(t, 8)
+	fill(t, h.src, 3000, 400)
+	h.sync(t)
+	if _, err := h.src.Exec(`DELETE FROM a WHERE id > 20; VACUUM`); err != nil {
+		t.Fatal(err)
+	}
+	st := h.sync(t)
+	if !st.Truncated || !st.Verified {
+		t.Fatalf("%+v", st)
+	}
+	fi, err := os.Stat(h.dstPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := int64(st.PageCount) * 4096; fi.Size() != want {
+		t.Fatalf("copy file is %d bytes, want %d (%d pages)", fi.Size(), want, st.PageCount)
+	}
+	h.assertEqual(t)
+}
+
+func TestCheckPage1(t *testing.T) {
+	p := make([]byte, 4096)
+	copy(p, "SQLite format 3\x00")
+	binary.BigEndian.PutUint16(p[16:18], 4096)
+	p[18], p[19] = 2, 2
+	if err := checkPage1(p, 4096); err != nil {
+		t.Fatal(err)
+	}
+	for name, mut := range map[string]func([]byte){
+		"magic":     func(b []byte) { b[0] = 'X' },
+		"page size": func(b []byte) { binary.BigEndian.PutUint16(b[16:18], 8192) },
+		"rollback":  func(b []byte) { b[18], b[19] = 1, 1 },
+	} {
+		b := bytes.Clone(p)
+		mut(b)
+		if err := checkPage1(b, 4096); err == nil {
+			t.Errorf("%s accepted", name)
+		}
+	}
+}
+
+func TestHashRest(t *testing.T) {
+	HashRest = 1 << 20
+	t.Cleanup(func() { HashRest = 0 })
+	h := newHarness(t, 8)
+	fill(t, h.src, 100, 300)
+	h.sync(t)
+	h.sync(t) // unchanged: served from the cached hashes
+	if _, err := h.src.Exec(`UPDATE a SET x = randomblob(300) WHERE id = 1`); err != nil {
+		t.Fatal(err)
+	}
+	_, err := h.follower.SyncOnce(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "503") {
+		t.Fatalf("pass inside the rest: %v", err)
+	}
+	h.source.mu.Lock()
+	h.source.hashEnd = time.Time{}
+	h.source.mu.Unlock()
+	h.sync(t)
+	h.assertEqual(t)
 }

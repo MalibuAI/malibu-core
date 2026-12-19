@@ -39,6 +39,8 @@ type Stats struct {
 	Changed      bool
 	Verified     bool
 	Duration     time.Duration
+
+	checkpointed bool // the WAL was fully checkpointed after the commit
 }
 
 // Follower keeps one local copy in step with a source. Name selects the
@@ -86,6 +88,7 @@ type marker struct {
 	rec     record
 	follows Identity
 	known   bool
+	created bool // this pass created the marker (a brand-new copy)
 }
 
 // ensureMarker creates the marker when there is no local copy yet, and
@@ -106,7 +109,7 @@ func (f *Follower) ensureMarker() (marker, error) {
 	if err := touch(f.Path + UnverifiedSuffix); err != nil {
 		return marker{}, err
 	}
-	return marker{}, writeFileAtomic(f.Path+MarkerSuffix, encodeRecord(record{}, Identity{}, false))
+	return marker{created: true}, writeFileAtomic(f.Path+MarkerSuffix, encodeRecord(record{}, Identity{}, false))
 }
 
 // acceptSource checks a pass's source identity against the one the copy
@@ -189,13 +192,22 @@ func (f *Follower) SyncOnce(ctx context.Context) (Stats, error) {
 	// A copy whose database file is gone is not verified, whatever the flag
 	// says. Create it owner-only before SQLite does (SQLite gives -wal and
 	// -shm the database file's mode).
-	if fh, err := os.OpenFile(f.Path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600); err == nil {
-		_ = fh.Close()
+	if _, err := os.Stat(f.Path); errors.Is(err, os.ErrNotExist) {
 		f.prevUnverified = true
 		if err := touch(f.Path + UnverifiedSuffix); err != nil {
 			return st, err
 		}
-	} else if !errors.Is(err, os.ErrExist) {
+		fh, err := os.OpenFile(f.Path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600)
+		if errors.Is(err, os.ErrExist) {
+			// Another process created the database meanwhile: it is not
+			// ours to write.
+			return st, ErrNotReplica
+		}
+		if err != nil {
+			return st, err
+		}
+		_ = fh.Close()
+	} else if err != nil {
 		return st, err
 	}
 	db, err := sql.Open("sqlite", writableDSN(f.Path))
@@ -260,6 +272,15 @@ func (f *Follower) SyncOnce(ctx context.Context) (Stats, error) {
 		st.Verified = true
 		return st, f.markVerified(time.Now())
 	}
+	_ = db.Close()
+	if st.checkpointed {
+		// sqlite_dbpage's size setting is undone by the page-1 write, so a
+		// shrunk copy keeps its old pages past the end. With the WAL empty
+		// and no connection open (the copy lock is held), cut them off.
+		if err := truncateCopy(f.Path, int64(hdr.pageCount)*int64(hdr.pageSize)); err != nil {
+			return st, err
+		}
+	}
 	restrictCopy(f.Path)
 	if err := verifyCommitted(ctx, f.Path, hdr); err != nil {
 		return st, err // the .unverified flag stays until a pass verifies
@@ -308,6 +329,30 @@ func localManifest(ctx context.Context, conn *sql.Conn, blockPages int) (Manifes
 	}
 	defer func() { _ = tx.Rollback() }()
 	return readManifest(ctx, tx, blockPages)
+}
+
+// truncateCopy cuts the copy's file to size when it is longer.
+func truncateCopy(path string, size int64) error {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if fi.Size() <= size {
+		return nil
+	}
+	fh, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		return err
+	}
+	if err := fh.Truncate(size); err != nil {
+		_ = fh.Close()
+		return err
+	}
+	if err := fh.Sync(); err != nil {
+		_ = fh.Close()
+		return err
+	}
+	return fh.Close()
 }
 
 // restrictCopy keeps the copy readable by its owner only, like the marker.
@@ -481,17 +526,43 @@ func apply(ctx context.Context, conn *sql.Conn, local Manifest, accept func(wire
 		return st, h, fmt.Errorf("replica: set size to %d pages: %w", h.pageCount, err)
 	}
 	if page1 != nil {
+		if err := checkPage1(page1, h.pageSize); err != nil {
+			return st, h, err
+		}
 		if _, err := conn.ExecContext(ctx, `INSERT INTO sqlite_dbpage(pgno, data) VALUES(1, ?)`, page1); err != nil {
 			return st, h, fmt.Errorf("replica: write page 1: %w", err)
 		}
 	}
-	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
-		return st, h, fmt.Errorf("replica: commit: %w", err)
-	}
+	// Not cancellable: a cancel racing the commit could report failure for
+	// a commit that happened. A commit error is treated as "may have
+	// committed": the copy stays unverified until a pass verifies it.
 	committed = true
 	st.Changed = true
-	_, _ = conn.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`)
+	if _, err := conn.ExecContext(context.WithoutCancel(ctx), `COMMIT`); err != nil {
+		_, _ = conn.ExecContext(context.WithoutCancel(ctx), `ROLLBACK`)
+		return st, h, fmt.Errorf("replica: commit: %w", err)
+	}
+	var busy, logFrames, done int
+	if err := conn.QueryRowContext(context.WithoutCancel(ctx), `PRAGMA wal_checkpoint(TRUNCATE)`).Scan(&busy, &logFrames, &done); err == nil && busy == 0 && logFrames == done {
+		st.checkpointed = true
+	}
 	return st, h, nil
+}
+
+// checkPage1 requires the database header of page 1 to agree with the pass:
+// the SQLite magic, the page size, and WAL journal mode.
+func checkPage1(p []byte, pageSize int) error {
+	if len(p) < 100 || string(p[:16]) != "SQLite format 3\x00" {
+		return errors.New("replica: source page 1 is not a SQLite header")
+	}
+	size := int(binary.BigEndian.Uint16(p[16:18]))
+	if size == 1 {
+		size = 65536
+	}
+	if size != pageSize || p[18] != 2 || p[19] != 2 {
+		return errors.New("replica: source page 1 disagrees with the pass (page size or WAL mode)")
+	}
+	return nil
 }
 
 // verifyCommitted re-hashes the committed copy through a fresh connection and

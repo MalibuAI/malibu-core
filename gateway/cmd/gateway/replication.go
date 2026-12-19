@@ -290,8 +290,12 @@ func runStandby(ctx context.Context, o replicationOptions, dbs map[string]string
 	}
 	slog.Info("replication standby: following", "peer", o.PeerURL, "peer_key", id.Fingerprint(), "interval", o.Interval.String(), "databases", len(followers))
 	lastVerified := make(map[string]time.Time, len(followers))
+	stopped := make(map[string]bool, len(followers))
 	for {
 		for _, f := range followers {
+			if stopped[f.Name] {
+				continue
+			}
 			passCtx, cancel := context.WithTimeout(ctx, replicaPassTimeout)
 			st, err := f.SyncOnce(passCtx)
 			cancel()
@@ -301,8 +305,14 @@ func runStandby(ctx context.Context, o replicationOptions, dbs map[string]string
 			if errors.Is(err, replica.ErrNotReplica) || errors.Is(err, replica.ErrPageSize) ||
 				errors.Is(err, replica.ErrSourceChanged) || errors.Is(err, replica.ErrSourceStale) ||
 				errors.Is(err, replica.ErrRefused) {
-				slog.Error("replication standby: copy needs an operator", "db", f.Name, "path", f.Path, "error", err)
-				return 1
+				// Only this copy stops; the others keep following. The
+				// process ends once no copy is left to follow.
+				slog.Error("replication standby: copy needs an operator; no longer following it", "db", f.Name, "path", f.Path, "error", err)
+				stopped[f.Name] = true
+				if len(stopped) == len(followers) {
+					return 1
+				}
+				continue
 			}
 			if errors.Is(err, replica.ErrUnknownDatabase) {
 				// The primary does not serve it (its seller market did not

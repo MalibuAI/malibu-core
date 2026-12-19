@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -273,4 +274,102 @@ func TestPrimaryBumpsTheGeneration(t *testing.T) {
 			t.Fatalf("start %d: identity %s", want, raw)
 		}
 	}
+}
+
+// TestSellerCopyDoesNotStopTheGatewayCopy: the primary serves the gateway
+// DB only (its seller market did not start), then the seller copy needs an
+// operator; neither stops the gateway copy from being followed.
+func TestSellerCopyDoesNotStopTheGatewayCopy(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	primaryDB := filepath.Join(dir, "p", "gateway.db")
+	standbyDB := filepath.Join(dir, "s", "gateway.db")
+	sellerCopy := filepath.Join(dir, "s", "seller.db")
+	for _, p := range []string{primaryDB, standbyDB} {
+		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store, err := sqlite.Open(ctx, primaryDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	addr := freePort(t)
+	primary, err := resolveReplicationOptions(envOf(map[string]string{envReplicationRole: "primary", envPeerKeySeed: testSeed, envPeerListen: addr}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := startPeerServer(primary, testSources(t, primaryDB)) // no seller source: 404
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = srv.Close() }()
+	standby, err := resolveReplicationOptions(envOf(map[string]string{envReplicationRole: "standby", envPeerKeySeed: testSeed, envPeerURL: "https://" + addr, envReplicationInterval: "5"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	done := make(chan int, 1)
+	go func() {
+		done <- runStandby(runCtx, standby, map[string]string{"gateway": standbyDB, "seller": sellerCopy})
+	}()
+	waitFor := func(what string, ok func() bool) {
+		t.Helper()
+		for deadline := time.Now().Add(30 * time.Second); !ok(); time.Sleep(100 * time.Millisecond) {
+			select {
+			case code := <-done:
+				t.Fatalf("standby stopped (exit %d) waiting for %s", code, what)
+			default:
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("timed out waiting for %s", what)
+			}
+		}
+	}
+	verified := func() bool {
+		_, err := os.Stat(standbyDB + replica.UnverifiedSuffix)
+		_, mErr := os.Stat(standbyDB + replica.MarkerSuffix)
+		return errors.Is(err, os.ErrNotExist) && mErr == nil
+	}
+	waitFor("the gateway copy", verified)
+	// The seller copy turns into a refused one: a database that was never
+	// a replica now sits where the copy goes.
+	_ = os.Remove(sellerCopy + replica.MarkerSuffix)
+	_ = os.Remove(sellerCopy + replica.UnverifiedSuffix)
+	if err := os.WriteFile(sellerCopy, []byte("not a copy"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// The gateway copy keeps following: a later primary write arrives.
+	raw, err := sql.Open("sqlite", "file:"+primaryDB+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	if _, err := raw.Exec(`INSERT INTO runtime_config(key, value, updated_at) VALUES('replica_test', 'later', '2026-12-19T00:00:00Z')`); err != nil {
+		t.Fatal(err)
+	}
+	waitFor("the later write", func() bool {
+		var got string
+		ro, _ := sql.Open("sqlite", "file:"+standbyDB+"?mode=ro")
+		_ = ro.QueryRow(`SELECT value FROM runtime_config WHERE key = 'replica_test'`).Scan(&got)
+		_ = ro.Close()
+		return got == "later"
+	})
+	if string(must(os.ReadFile(sellerCopy))) != "not a copy" {
+		t.Fatal("the refused seller file was changed")
+	}
+	select {
+	case code := <-done:
+		t.Fatalf("standby stopped (exit %d)", code)
+	default:
+	}
+}
+
+func must(b []byte, err error) []byte {
+	if err != nil {
+		panic(err)
+	}
+	return b
 }

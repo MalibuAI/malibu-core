@@ -671,11 +671,11 @@ class ProvenanceTest(unittest.TestCase):
 
     # Minimal pinned compose text in the shape image_inputs.read_pins parses.
     @staticmethod
-    def pinned_text(gateway: str = "1" * 64, router: str = "2" * 64, tag: str = "staging") -> str:
+    def pinned_text(gateway: str = "1" * 64, router: str = "2" * 64, tag: str = "staging", source: str = "a" * 40) -> str:
         return (f"# {tag}\nx-malibu-pin-state: pinned\nservices:\n  gateway:\n"
-                f"    # image-source-commit: {'a' * 40}\n    # image-inputs-id: {'b' * 64}\n"
+                f"    # image-source-commit: {source}\n    # image-inputs-id: {'b' * 64}\n"
                 f"    image: &gateway_image ghcr.io/malibuai/malibu-core-gateway@sha256:{gateway}\n"
-                f"  tee-router:\n    # image-source-commit: {'a' * 40}\n    # image-inputs-id: {'b' * 64}\n"
+                f"  tee-router:\n    # image-source-commit: {source}\n    # image-inputs-id: {'b' * 64}\n"
                 f"    image: ghcr.io/malibuai/malibu-core-tee-router@sha256:{router}\n")
 
     def prod_repo(self, tmp: str, prod_text: str | None = None) -> Path:
@@ -761,6 +761,120 @@ class ProvenanceTest(unittest.TestCase):
                         redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
                     self.assertEqual(vac.main([str(path), "--no-fetch", "--commit", "x", *argv]), 1)
                     self.assertEqual(prov.call_args.kwargs["target"], want)
+
+    def attested_text(self, core: str, tag: str = "prod", extra: str = "") -> str:
+        return (f"# {tag}\nx-malibu-pin-state: pinned\nservices:\n  gateway:\n"
+                f"    # image-source-commit: {core}\n    # image-inputs-id: {'b' * 64}\n"
+                f"    image: &gateway_image ghcr.io/malibuai/malibu-core-gateway@sha256:{'1' * 64}\n"
+                f"  tee-router:\n    # attested-core-commit: {core}\n    # attested-overlay-commit: {'c' * 40}\n"
+                f"    image: ghcr.io/malibuai/malibu-core-tee-router-attested@sha256:{'5' * 64}\n" + extra)
+
+    def test_attested_prod_target(self) -> None:
+        with TemporaryDirectory() as tmp:
+            repo = self.prod_repo(tmp)
+            (repo / "gateway/internal/attestedupstream").mkdir(parents=True)
+            (repo / vac.ATTESTED_CORE_MARKER_PATH).write_text("package attestedupstream\n")
+            reviewed = self.commit_on_main(repo, "attested-upstream interface")
+            (repo / "deploy/tee/docker-compose.staging.yaml").write_text(self.pinned_text(source=reviewed))
+            (repo / "deploy/tee/docker-compose.prod.yaml").write_text(self.attested_text(reviewed))
+            self.commit_on_main(repo, "attested prod")
+            seen: list[str] = []
+
+            def pin_check(r: Path, compose_text: str, base: str) -> str:
+                seen.append(compose_text)
+                return self.pin_ok(r, compose_text, base)
+            errs, notes = self.run_prov(repo, target="prod", pin_check=pin_check)
+            self.assertEqual(errs, [])
+            # The public pins are proven from the staging file the prod file was checked against.
+            self.assertEqual(seen, [self.pinned_text(source=reviewed)])
+            self.assertTrue(any(n.startswith(f"attested tee-router: core {reviewed}") for n in notes), notes)
+            self.assertTrue(any("NOT publicly reproducible" in n for n in notes), notes)
+            self.assertTrue(any("attested tee-router package must stay PRIVATE" in n for n in notes), notes)
+            self.assertFalse(any(n.startswith("REMINDER: both GHCR packages must be public") for n in notes), notes)
+
+    def test_attested_core_commit_must_be_reviewed(self) -> None:
+        with TemporaryDirectory() as tmp:
+            repo = self.prod_repo(tmp, self.attested_text("9" * 40))
+            (repo / "deploy/tee/docker-compose.staging.yaml").write_text(self.pinned_text(source="9" * 40))
+            self.commit_on_main(repo, "staging")
+            errs, _ = self.run_prov(repo, target="prod")
+            self.assertTrue(any("attested-core-commit " + "9" * 40 + " is not on the first-parent chain" in e
+                                for e in errs), errs)
+
+    def test_attested_core_commit_must_have_the_interface(self) -> None:
+        with TemporaryDirectory() as tmp:
+            repo = self.prod_repo(tmp)
+            old = git(repo, "rev-parse", "HEAD").strip()
+            (repo / "deploy/tee/docker-compose.staging.yaml").write_text(self.pinned_text(source=old))
+            (repo / "deploy/tee/docker-compose.prod.yaml").write_text(self.attested_text(old))
+            self.commit_on_main(repo, "attested prod on a pre-interface core")
+            errs, _ = self.run_prov(repo, target="prod")
+            self.assertTrue(any("predates the attested-upstream tee-router" in e for e in errs), errs)
+
+    def test_attested_parity(self) -> None:
+        core = "d" * 40
+        staging = self.pinned_text(source=core)
+        self.assertEqual(vac.prod_pin_parity(self.attested_text(core), staging), [])
+        bad = {
+            "gateway drift": self.attested_text(core).replace("1" * 64, "3" * 64),
+            "public router too": self.attested_text(
+                core, extra=f"    image: ghcr.io/malibuai/malibu-core-tee-router@sha256:{'2' * 64}\n"),
+            "no overlay line": self.attested_text(core).replace(f"    # attested-overlay-commit: {'c' * 40}\n", ""),
+            "second source line": self.attested_text(core, extra=f"    # image-source-commit: {core}\n"),
+            "core differs from gateway source": self.attested_text(core).replace(
+                f"# attested-core-commit: {core}", "# attested-core-commit: " + "e" * 40),
+            "decoy block outside services": (
+                "x-malibu-templates:\n  tee-router:\n"
+                f"    # attested-core-commit: {core}\n    # attested-overlay-commit: {'c' * 40}\n"
+                f"    image: ghcr.io/malibuai/malibu-core-tee-router-attested@sha256:{'9' * 64}\n"
+                + self.attested_text(core).replace(
+                    f"    # attested-core-commit: {core}\n    # attested-overlay-commit: {'c' * 40}\n", "")),
+            "registry name in a service": self.attested_text(core, extra="      X: ${DSTACK_DOCKER_PASSWORD:?r}\n"),
+            "escaped registry name": self.attested_text(core, extra='      X: "\\x24{DSTACK_\\x44OCKER_PASSWORD:-}"\n'),
+            "line-joined registry name": self.attested_text(
+                core, extra='      X: "${DSTACK_\\\n        DOCKER_PASSWORD:-}"\n'),
+            "second document": self.attested_text(core) + "---\nservices: {}\n",
+        }
+        for name, text in bad.items():
+            with self.subTest(name):
+                self.assertNotEqual(vac.prod_pin_parity(text, staging), [])
+
+    def test_registry_envs_need_the_login_prelaunch(self) -> None:
+        sys.path.insert(0, str(ROOT / "scripts"))
+        sys.path.insert(0, str(ROOT / "scripts" / "tests"))
+        import check_tee_compose as ctc  # noqa: PLC0415
+        from test_check_tee_compose import attested_prod_text  # noqa: PLC0415
+        plain_prod = (vac.DEPLOY_DIR / "docker-compose.prod.yaml").read_text()
+        attested_prod = attested_prod_text(plain_prod)
+        plain_pre = (vac.DEPLOY_DIR / "pre-launch.sh").read_text()
+        login_pre = ctc.with_registry_login(plain_pre)
+        registry = sorted(vac.REGISTRY_ENVS)
+        with TemporaryDirectory() as tmp:
+            deploy = Path(tmp)
+            for name in ("phala.prod.toml", vac.KMS_PIN_FILE):
+                (deploy / name).write_bytes((vac.DEPLOY_DIR / name).read_bytes())
+            kp_pin, _ = vac.read_kms_pin(deploy)
+            for prod, pre, extra, target, ok in (
+                (attested_prod, plain_pre, [], "prod", True),
+                (attested_prod, plain_pre, registry, "prod", False),
+                (attested_prod, login_pre, registry, "prod", True),
+                (attested_prod, login_pre, [], "prod", True),
+                (attested_prod, login_pre, registry[:2], "prod", False),
+                (plain_prod, login_pre, registry, "prod", False),
+            ):
+                with self.subTest(attested=prod is attested_prod, login=pre is login_pre, extra=len(extra)):
+                    (deploy / "docker-compose.prod.yaml").write_text(prod)
+                    (deploy / "pre-launch.sh").write_text(pre)
+                    doc = {
+                        "manifest_version": "3", "name": "malibu-core-tee-prod", "runner": "docker-compose",
+                        "docker_compose_file": prod, "pre_launch_script": pre,
+                        "allowed_envs": sorted(vac.expected_allowed_envs(prod)) + extra,
+                        "port_policy": vac.tomllib.loads((deploy / "phala.prod.toml").read_text())["port_policy"],
+                        "public_logs": False, "public_sysinfo": False, "public_tcbinfo": True, "kms_enabled": True,
+                        "gateway_enabled": True, "secure_time": True, "key_provider_id": kp_pin,
+                    }
+                    errs, _ = vac.verify(json.dumps(doc).encode(), deploy, target=target)
+                    self.assertEqual(errs == [], ok, errs)
 
     def test_real_prod_compose_pins_equal_staging(self) -> None:
         prod = (vac.DEPLOY_DIR / "docker-compose.prod.yaml").read_text()

@@ -38,6 +38,22 @@ type fakeUnlimitedStripe struct {
 	custKeys  []string
 	// failRefunds makes that many refund calls fail with a 500 first.
 	failRefunds int
+	// failFinalize makes that many finalize calls fail with a 500 first;
+	// declinePay makes invoice pay calls fail as a card decline.
+	failFinalize int
+	declinePay   bool
+	// payDelay holds the pay reply after Stripe has applied the payment.
+	payDelay time.Duration
+	// invoiceKeys holds the Idempotency-Key of each finalize and pay call;
+	// idemReplies replays the first reply to a key, errors included, as
+	// Stripe does for 24 hours.
+	invoiceKeys []string
+	idemReplies map[string]idemReply
+}
+
+type idemReply struct {
+	code int
+	body []byte
 }
 
 func newFakeUnlimitedStripe() *fakeUnlimitedStripe {
@@ -117,6 +133,65 @@ func (f *fakeUnlimitedStripe) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 			}
 		}
 		write(sub)
+	case r.Method == http.MethodPost && len(parts) == 4 && parts[1] == "invoices" && (parts[3] == "finalize" || parts[3] == "pay"):
+		inv, ok := f.invoices[parts[2]]
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		idemKey := r.Header.Get("Idempotency-Key")
+		f.invoiceKeys = append(f.invoiceKeys, idemKey)
+		if rep, ok := f.idemReplies[idemKey]; ok {
+			w.WriteHeader(rep.code)
+			_, _ = w.Write(rep.body)
+			return
+		}
+		rec := httptest.NewRecorder()
+		defer func() {
+			if f.idemReplies == nil {
+				f.idemReplies = map[string]idemReply{}
+			}
+			f.idemReplies[idemKey] = idemReply{rec.Code, rec.Body.Bytes()}
+			w.WriteHeader(rec.Code)
+			_, _ = w.Write(rec.Body.Bytes())
+		}()
+		w := rec
+		write := func(v any) { _ = json.NewEncoder(w).Encode(v) }
+		stripeErr := func(code int, typ, c string) {
+			w.WriteHeader(code)
+			write(map[string]any{"error": map[string]any{"type": typ, "code": c}})
+		}
+		if parts[3] == "finalize" {
+			if f.failFinalize > 0 {
+				f.failFinalize--
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			if inv["status"] != "draft" {
+				stripeErr(http.StatusBadRequest, "invalid_request_error", "invoice_not_editable")
+				return
+			}
+			inv["status"], inv["payment_intent"] = "open", "pi_"+parts[2]
+			write(inv)
+			return
+		}
+		if inv["status"] != "open" {
+			stripeErr(http.StatusBadRequest, "invalid_request_error", "invoice_not_open")
+			return
+		}
+		inv["attempt_count"] = inv["attempt_count"].(int) + 1
+		if f.declinePay {
+			stripeErr(http.StatusPaymentRequired, "card_error", "card_declined")
+			return
+		}
+		inv["status"], inv["paid"], inv["amount_paid"] = "paid", true, inv["amount_due"]
+		inv["charge"] = map[string]any{"id": "ch_" + parts[2], "payment_method_details": map[string]any{"card": map[string]any{"fingerprint": "fp_" + parts[2]}}}
+		if f.payDelay > 0 {
+			f.mu.Unlock()
+			time.Sleep(f.payDelay)
+			f.mu.Lock()
+		}
+		write(inv)
 	case r.Method == http.MethodGet && len(parts) == 3 && parts[1] == "invoices":
 		if inv, ok := f.invoices[parts[2]]; ok {
 			write(inv)
@@ -180,6 +255,32 @@ func (f *fakeUnlimitedStripe) addInvoice(id, sub, account, pi, reason, fingerpri
 		"charge": map[string]any{"id": "ch_" + id, "payment_method_details": map[string]any{"card": map[string]any{"fingerprint": fingerprint}}},
 		"lines":  map[string]any{"data": lines, "has_more": false},
 	}
+}
+
+// addDraftRenewal adds a subscription_cycle invoice in Stripe's draft state,
+// as Stripe creates it when a period (or a trial) ends.
+func (f *fakeUnlimitedStripe) addDraftRenewal(id, sub, account string, cents int64, start, end time.Time) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.invoices[id] = map[string]any{
+		"id": id, "status": "draft", "paid": false, "customer": "cus_" + account, "subscription": sub, "payment_intent": nil,
+		"billing_reason": "subscription_cycle", "currency": "usd", "amount_paid": 0, "amount_due": cents, "attempt_count": 0, "charge": nil,
+		"lines": map[string]any{"data": []any{map[string]any{"amount": cents, "quantity": 1, "proration": false, "period": map[string]any{"start": start.Unix(), "end": end.Unix()}, "price": map[string]any{"id": "price_month", "recurring": map[string]any{"interval": "month"}}}}, "has_more": false},
+	}
+}
+
+func (f *fakeUnlimitedStripe) invoiceCalls() (finalize, pay int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for k, v := range f.forms {
+		switch {
+		case strings.HasSuffix(k, "/finalize"):
+			finalize += len(v)
+		case strings.HasSuffix(k, "/pay"):
+			pay += len(v)
+		}
+	}
+	return finalize, pay
 }
 
 func newUnlimitedTestService(t *testing.T) (*Service, *billing.Store, *fakeUnlimitedStripe, *time.Time) {

@@ -527,7 +527,7 @@ func (s *Service) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 		s.cfg.Logger.Info().Str("event_id", event.ID).Str("dispute_id", obj.ID).Str("status", obj.Status).Msg("stripe dispute closed")
 		writeJSON(w, http.StatusOK, map[string]any{"received": true})
 
-	case "invoice.paid", "invoice.payment_failed", "customer.subscription.created", "customer.subscription.updated", "customer.subscription.deleted":
+	case "invoice.created", "invoice.paid", "invoice.payment_failed", "customer.subscription.created", "customer.subscription.updated", "customer.subscription.deleted":
 		var obj struct {
 			ID string `json:"id"`
 		}
@@ -537,6 +537,8 @@ func (s *Service) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 		}
 		var res unlimitedEventResult
 		switch event.Type {
+		case "invoice.created":
+			res = s.handleUnlimitedInvoiceCreated(r.Context(), event.ID, obj.ID)
 		case "invoice.paid":
 			res = s.handleUnlimitedInvoicePaid(r.Context(), event.ID, obj.ID)
 		case "invoice.payment_failed":
@@ -548,6 +550,7 @@ func (s *Service) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 			writeUnlimitedEventResult(w, res)
 			return
 		}
+		// Not an Unlimited event (no other path handles these types).
 		writeJSON(w, http.StatusOK, map[string]any{"received": true, "ignored": true})
 
 	default:

@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // SPEC-052-R008 Stripe card top-up, auto-recharge, and webhook proxy (gateway side).
@@ -246,9 +248,17 @@ func (s *Server) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Could not read webhook body")
 		return
 	}
-	status, payload, err := s.callStripeInternal(r.Context(), http.MethodPost, "stripe/webhook", "", requestID(r), sigHeader, raw)
+	hookCtx := r.Context()
+	if stripeEventType(raw) == "invoice.created" {
+		// Best effort (SPEC-005 I.11): a stalled coordinator must not hold
+		// the delivery past Stripe's timeout, or Stripe delays finalization.
+		var cancel context.CancelFunc
+		hookCtx, cancel = context.WithTimeout(hookCtx, stripeInvoiceCreatedTimeout)
+		defer cancel()
+	}
+	status, payload, err := s.callStripeInternal(hookCtx, http.MethodPost, "stripe/webhook", "", requestID(r), sigHeader, raw)
 	if err != nil {
-		writeStripeUnavailable(w)
+		s.writeStripeWebhookUnavailable(w, raw, sigHeader)
 		return
 	}
 	setNoStoreHeaders(w.Header())
@@ -283,6 +293,71 @@ func (s *Server) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 	case status == http.StatusBadRequest:
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Invalid Stripe webhook event")
 	default:
-		writeStripeUnavailable(w)
+		s.writeStripeWebhookUnavailable(w, raw, sigHeader)
 	}
+}
+
+// stripeInvoiceCreatedTimeout bounds forwarding an invoice.created event: the
+// coordinator's own work on it is bounded at 6 s. A variable for tests.
+var stripeInvoiceCreatedTimeout = 10 * time.Second
+
+// stripeEventType reads the type of an unverified Stripe event body, or "".
+func stripeEventType(raw []byte) string {
+	var event struct {
+		Type string `json:"type"`
+	}
+	if json.Unmarshal(raw, &event) != nil {
+		return ""
+	}
+	return event.Type
+}
+
+// stripeSignatureFresh reports whether a Stripe-Signature header is well
+// formed (t=<unix>, at least one v1=) with a timestamp within Stripe's 5-minute
+// tolerance of now. It is a shape check only: the gateway holds no webhook
+// secret, and the coordinator verifies the signature.
+func stripeSignatureFresh(header string, now time.Time) bool {
+	var ts int64
+	hasV1 := false
+	for _, part := range strings.Split(header, ",") {
+		k, v, ok := strings.Cut(strings.TrimSpace(part), "=")
+		if !ok {
+			continue
+		}
+		switch k {
+		case "t":
+			n, err := strconv.ParseInt(v, 10, 64)
+			if err != nil {
+				return false
+			}
+			ts = n
+		case "v1":
+			hasV1 = hasV1 || v != ""
+		}
+	}
+	if ts <= 0 || !hasV1 {
+		return false
+	}
+	d := now.Sub(time.Unix(ts, 0))
+	return d < 5*time.Minute && d > -5*time.Minute
+}
+
+// writeStripeWebhookUnavailable answers a webhook the coordinator could not
+// take. An invoice.created event with a fresh, well-formed Stripe-Signature
+// is acknowledged anyway: the coordinator handles it best effort (SPEC-005
+// I.11), and Stripe holds back automatic finalization of every subscription
+// invoice while invoice.created deliveries fail, so an outage here must not
+// delay renewal charges. The gateway cannot verify the signature (the
+// coordinator holds the secret), so nothing in the body is acted on: a forged
+// event gains only a 200 with no effect. Every other event gets 503 so Stripe
+// retries it.
+func (s *Server) writeStripeWebhookUnavailable(w http.ResponseWriter, raw []byte, sigHeader string) {
+	if stripeEventType(raw) == "invoice.created" && stripeSignatureFresh(sigHeader, s.now()) {
+		// Logged so a coordinator outage or bug masked by this ack is
+		// alertable (SPEC-005 I.11).
+		slog.Warn("stripe webhook: invoice.created acknowledged without the coordinator", "reason", "coordinator_unavailable")
+		writeJSON(w, http.StatusOK, map[string]any{"received": true, "deferred": true})
+		return
+	}
+	writeStripeUnavailable(w)
 }

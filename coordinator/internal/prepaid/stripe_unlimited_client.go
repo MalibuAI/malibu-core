@@ -173,6 +173,8 @@ type stripeInvoice struct {
 	BillingReason string          `json:"billing_reason"`
 	Currency      string          `json:"currency"`
 	AmountPaid    int64           `json:"amount_paid"`
+	AmountDue     int64           `json:"amount_due"`
+	AttemptCount  int             `json:"attempt_count"`
 	Paid          bool            `json:"paid"`
 	Charge        json.RawMessage `json:"charge"`
 	Lines         struct {
@@ -245,6 +247,25 @@ func (inv stripeInvoice) maxQuantity() int {
 func (c *stripeAPIClient) RetrieveInvoice(ctx context.Context, id string) (stripeInvoice, error) {
 	var inv stripeInvoice
 	_, err := c.doUnlimited(ctx, http.MethodGet, "/v1/invoices/"+url.PathEscape(id)+"?expand%5B%5D=charge", nil, "", &inv)
+	return inv, err
+}
+
+// FinalizeInvoice finalizes a draft invoice now instead of after Stripe's
+// draft period, keeping automatic collection on. The idempotency key is per
+// invoice, so a redelivered webhook replays the same result.
+func (c *stripeAPIClient) FinalizeInvoice(ctx context.Context, id string) (stripeInvoice, error) {
+	form := url.Values{}
+	form.Set("auto_advance", "true")
+	var inv stripeInvoice
+	_, err := c.doUnlimited(ctx, http.MethodPost, "/v1/invoices/"+url.PathEscape(id)+"/finalize", form, "unlim-finalize:"+id, &inv)
+	return inv, err
+}
+
+// PayInvoice attempts payment of an open invoice off-session with the
+// subscription's default payment method. The idempotency key is per invoice.
+func (c *stripeAPIClient) PayInvoice(ctx context.Context, id string) (stripeInvoice, error) {
+	var inv stripeInvoice
+	_, err := c.doUnlimited(ctx, http.MethodPost, "/v1/invoices/"+url.PathEscape(id)+"/pay", url.Values{}, "unlim-pay:"+id, &inv)
 	return inv, err
 }
 

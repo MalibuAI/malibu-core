@@ -119,6 +119,8 @@ func (fakeAttested) Do(_ context.Context, req *attestedupstream.Request) (*attes
 			bad = &attestedupstream.Evidence{Bundle: raw, Digest: sha256.Sum256(raw)}
 		}
 		return &attestedupstream.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"id":"x"}`)), Evidence: bad}, nil
+	case "toolarge":
+		return nil, fmt.Errorf("adapter: %w", attestedupstream.ErrResponseTooLarge)
 	case "refused":
 		return nil, fmt.Errorf("adapter: %w", attestedupstream.ErrRequestRefused)
 	case "relay400", "relay401":
@@ -397,7 +399,7 @@ func TestAttestedUpstreamServesWithEvidence(t *testing.T) {
 
 	// A request-shaped backend refusal stays a 4xx (the gateway relays it
 	// without counting a backend failure); a 401 means our access is broken.
-	for mode, want := range map[string]int{"relay400": http.StatusBadRequest, "relay401": http.StatusBadGateway, "refused": http.StatusBadRequest} {
+	for mode, want := range map[string]int{"relay400": http.StatusBadRequest, "relay401": http.StatusBadGateway, "refused": http.StatusBadRequest, "toolarge": http.StatusRequestEntityTooLarge} {
 		setFakeMode(mode)
 		resp, body = post(`{"model":"backend-model","messages":[]}`)
 		if resp.StatusCode != want || strings.Contains(string(body), "relay says") || resp.Header.Get(headerUpstreamEvidence) != "" {
@@ -587,5 +589,20 @@ func TestPlainModeStripsPlantedEvidenceMarkersEscapedAndCR(t *testing.T) {
 		if resp.StatusCode != http.StatusOK || strings.Contains(string(b), evidenceCommentMarker) {
 			t.Fatalf("planted marker survived (%d) in %q: %q", resp.StatusCode, stream, b)
 		}
+	}
+}
+
+func TestWithModelFieldCanonical(t *testing.T) {
+	out, err := withModelField([]byte(`{"MODEL":"x","model":"Backend-Model","messages":[]}`), "backend-model")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(out, &obj); err != nil || string(obj["model"]) != `"backend-model"` || len(obj) != 2 {
+		t.Fatalf("%s", out)
+	}
+	p := &attestedupstream.Policy{Models: []string{"backend-model"}}
+	if c, ok := p.CanonicalModel(" BACKEND-model "); !ok || c != "backend-model" {
+		t.Fatal("CanonicalModel")
 	}
 }

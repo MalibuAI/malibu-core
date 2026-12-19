@@ -503,6 +503,14 @@ func (s *Server) handleRelayBlindEndpointDisabledBody(w http.ResponseWriter, r *
 		return
 	}
 	present, valid := privacyRequested(r)
+	if s.modelRequiresSealedTEE(r.Context(), env.Model) {
+		if err := s.recordRelayBlindRequiredAudit(r, relayBlindAccountID(authn), walletSessionID, endpointFamily, env, body, errCodeEHBPRequired); err != nil {
+			writeError(w, http.StatusInternalServerError, "server_error", "internal_error", "Could not record relay-blind required-mode audit")
+			return
+		}
+		writeEHBPRequired(w)
+		return
+	}
 	if relayblind.ValidEndpointFamily(env.EndpointFamily) && present && valid {
 		s.dispatchRelayBlindChat(w, r, body, relayBlindAccountID(authn), relayBlindKeyID(authn), authn.WalletSession)
 		return

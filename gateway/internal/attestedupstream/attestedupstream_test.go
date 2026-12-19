@@ -227,3 +227,19 @@ func TestStoreBoundsAndTTL(t *testing.T) {
 		t.Fatal("byte bound not enforced")
 	}
 }
+
+func TestBindingDuplicateKeysRefused(t *testing.T) {
+	for raw, ok := range map[string]bool{
+		`{"a":1,"b":{"a":2,"c":[{"a":1},{"a":2}]}}`: true,
+		`{"a":1,"a":2}`:         false,
+		`{"a":1,"A":2}`:         false,
+		`{"x":{"k":1,"k":2}}`:   false,
+		`{"x":[{"k":1,"K":2}]}`: false,
+	} {
+		env := validEnvelope()
+		env.Binding = json.RawMessage(raw)
+		if _, err := Seal(env); (err == nil) != ok {
+			t.Errorf("%s: sealed=%v", raw, err == nil)
+		}
+	}
+}

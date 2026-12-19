@@ -767,6 +767,12 @@ func (tr *teeRouter) relayInferenceResponse(w http.ResponseWriter, upResp *http.
 		return
 	}
 	if int64(len(respBody)) > defaultMaxNonStreamResp {
+		if evidence != nil {
+			// Attested: the size follows from the request; never a backend
+			// failure against the shared breaker.
+			writeJSONError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "upstream_response_too_large", "Inference response exceeded the size limit; lower max_tokens or logprobs")
+			return
+		}
 		writeJSONError(w, http.StatusBadGateway, "api_error", "upstream_response_too_large", "Inference response exceeded limit")
 		return
 	}

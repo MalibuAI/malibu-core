@@ -762,3 +762,33 @@ func TestRelayBlindEnvelopeForTEEModelRefused(t *testing.T) {
 		t.Fatalf("audit payload %s", payload)
 	}
 }
+
+// The facade-disabled relay-blind entry (/v1/responses with the Responses
+// API off) refuses a -tee model and writes the audit row too.
+func TestRelayBlindDisabledEndpointRefusesTEEModel(t *testing.T) {
+	dispatchCalls := 0
+	h, store, dbPath, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(cfg *config.Config) {
+		cfg.Features.RelayBlindRequests.Enabled = true
+		cfg.Features.ResponsesAPIEnabled = false
+		cfg.Features.EHBP.Enabled = true
+		cfg.Features.EHBP.TEESealedOnly = true
+	}, WithHTTPClient(&http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		dispatchCalls++
+		return responseWithBody(http.StatusOK, nil, `{}`), nil
+	})}))
+	fullKey := createAccountAndKey(t, store, cfg, "acct_relay_blind_tee_responses")
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(validRelayBlindRequestEnvelope(t, map[string]any{"model": "secure-tee", "endpoint_family": "responses"})))
+	req.Header.Set("Authorization", "Bearer "+fullKey)
+	resp := httptest.NewRecorder()
+	h.ServeHTTP(resp, req)
+	if resp.Code != http.StatusBadRequest {
+		t.Fatalf("status=%d body=%s", resp.Code, resp.Body.String())
+	}
+	assertErrorCode(t, resp.Body.String(), errCodeEHBPRequired)
+	if dispatchCalls != 0 {
+		t.Fatalf("dispatch calls=%d", dispatchCalls)
+	}
+	if got := countAuditEvents(t, dbPath, "relay_blind_required_rejected"); got != 1 {
+		t.Fatalf("audit rows=%d want 1", got)
+	}
+}

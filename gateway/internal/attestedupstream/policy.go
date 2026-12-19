@@ -55,16 +55,23 @@ func (p *Policy) SHA256Hex() string { return hex.EncodeToString(p.SHA256[:]) }
 
 // AllowsModel reports whether model is listed in the policy.
 func (p *Policy) AllowsModel(model string) bool {
+	_, ok := p.CanonicalModel(model)
+	return ok
+}
+
+// CanonicalModel returns the policy's own spelling of model (matched
+// case-insensitively), so the backend always receives that spelling.
+func (p *Policy) CanonicalModel(model string) (string, bool) {
 	m := strings.TrimSpace(model)
 	if m == "" {
-		return false
+		return "", false
 	}
 	for _, allowed := range p.Models {
 		if strings.EqualFold(allowed, m) {
-			return true
+			return allowed, true
 		}
 	}
-	return false
+	return "", false
 }
 
 // ParsePolicySHA256 parses a 64-character lowercase hex SHA-256.

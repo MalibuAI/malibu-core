@@ -93,8 +93,17 @@ func setupAttestedUpstream(cfg config, tr *teeRouter, isEnclaveBoundary bool, ha
 	if err != nil {
 		return err
 	}
+	// The adapter talks to an untrusted relay: bound response headers.
+	adapterClient := tr.client
+	if t, ok := tr.client.Transport.(*http.Transport); ok {
+		bounded := t.Clone()
+		bounded.MaxResponseHeaderBytes = maxAdapterResponseHeaderBytes
+		c := *tr.client
+		c.Transport = bounded
+		adapterClient = &c
+	}
 	up, err := attestedupstream.New(policy, attestedupstream.Deps{
-		HTTP:   tr.client,
+		HTTP:   adapterClient,
 		APIKey: strings.TrimSpace(cfg.UpstreamAPIKey),
 		Logger: tr.logger,
 	})
@@ -120,9 +129,19 @@ func (tr *teeRouter) doAttested(w http.ResponseWriter, r *http.Request, prepared
 		return nil, nil, false
 	}
 	model := extractPayloadModel(preparedBody)
-	if !tr.attestedPolicy.AllowsModel(model) {
+	canonical, ok := tr.attestedPolicy.CanonicalModel(model)
+	if !ok {
 		writeJSONError(w, http.StatusBadRequest, "invalid_request_error", "model_not_allowed", "Model is not served by this attested upstream")
 		return nil, nil, false
+	}
+	if canonical != model {
+		rewritten, err := withModelField(preparedBody, canonical)
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", "Request body must be a JSON object")
+			return nil, nil, false
+		}
+		defer clear(rewritten)
+		preparedBody, model = rewritten, canonical
 	}
 	res, err := tr.attested.Do(r.Context(), &attestedupstream.Request{
 		Path:      r.URL.Path,
@@ -137,6 +156,10 @@ func (tr *teeRouter) doAttested(w http.ResponseWriter, r *http.Request, prepared
 			writeJSONError(w, http.StatusBadGateway, "api_error", "upstream_attestation_failed", "No attested inference backend is available")
 			return nil, nil, false
 		}
+		if errors.Is(err, attestedupstream.ErrResponseTooLarge) {
+			writeJSONError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "upstream_response_too_large", "Inference response exceeded the size limit; lower max_tokens or logprobs")
+			return nil, nil, false
+		}
 		if errors.Is(err, attestedupstream.ErrRequestRefused) {
 			writeJSONError(w, http.StatusBadRequest, "invalid_request_error", "upstream_rejected", "Request rejected by the inference backend")
 			return nil, nil, false
@@ -145,7 +168,7 @@ func (tr *teeRouter) doAttested(w http.ResponseWriter, r *http.Request, prepared
 			// The client went away; nothing is billed or relayed.
 			return nil, nil, false
 		}
-		tr.logger.Warn("tee-router: attested upstream failed", "err", err)
+		tr.logger.Warn("tee-router: attested upstream failed", "err", truncateForLog(err.Error()))
 		writeJSONError(w, http.StatusBadGateway, "api_error", "upstream_unavailable", "Inference enclave backend unavailable")
 		return nil, nil, false
 	}
@@ -232,6 +255,47 @@ func (tr *teeRouter) checkEvidence(ev *attestedupstream.Evidence) string {
 		return "platform TCB not acceptable"
 	}
 	return ""
+}
+
+// withModelField returns body with its top-level "model" set to model.
+func withModelField(body []byte, model string) ([]byte, error) {
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(body, &obj); err != nil || obj == nil {
+		return nil, errors.New("not a JSON object")
+	}
+	defer func() {
+		for k, v := range obj {
+			clear(v)
+			delete(obj, k)
+		}
+	}()
+	for k := range obj {
+		if strings.EqualFold(k, "model") {
+			delete(obj, k)
+		}
+	}
+	obj["model"], _ = json.Marshal(model)
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(obj); err != nil {
+		return nil, err
+	}
+	return bytes.TrimRight(buf.Bytes(), "\n"), nil
+}
+
+// maxAdapterResponseHeaderBytes bounds the response headers the adapter's
+// HTTP client accepts from the relay.
+const maxAdapterResponseHeaderBytes = 64 << 10
+
+// truncateForLog bounds an adapter error in a log line: it may carry
+// relay-chosen text.
+func truncateForLog(s string) string {
+	const max = 512
+	if len(s) <= max {
+		return s
+	}
+	return s[:max] + "…(truncated)"
 }
 
 // parseRequireAttested reads TEE_ROUTER_REQUIRE_ATTESTED_UPSTREAM. Any value

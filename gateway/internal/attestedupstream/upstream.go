@@ -24,6 +24,12 @@ var ErrNoAttestedInstance = errors.New("attestedupstream: no backend instance pa
 // equivalent.
 var ErrRequestRefused = errors.New("attestedupstream: request refused by the upstream adapter")
 
+// ErrResponseTooLarge is returned (wrapped) when the backend's response
+// exceeds the adapter's size limit. The size follows from the request
+// (max_tokens, logprobs), so tee-router answers 413 and it never counts as a
+// backend failure.
+var ErrResponseTooLarge = errors.New("attestedupstream: response exceeds the size limit")
+
 // Request is one inference request, already prepared by tee-router.
 type Request struct {
 	// Path is the OpenAI-compatible path, e.g. /v1/chat/completions.

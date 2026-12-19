@@ -198,6 +198,9 @@ func validateEnvelope(env *Envelope) error {
 	if len(b) == 0 || b[0] != '{' || !json.Valid(b) {
 		return errors.New("evidence: binding must be a JSON object")
 	}
+	if err := checkNoDuplicateKeys(b); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -292,4 +295,65 @@ func (s *Store) removeLocked(el *list.Element) {
 	s.order.Remove(el)
 	delete(s.items, e.digest)
 	s.bytes -= len(e.bundle)
+}
+
+// checkNoDuplicateKeys refuses a JSON value in which any object, at any
+// depth, repeats a key, including under Unicode case folding: readers
+// disagree on which duplicate wins.
+func checkNoDuplicateKeys(raw []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	type frame struct {
+		obj  bool
+		keys map[string]struct{}
+		key  bool // next token in an object is a key
+	}
+	var stack []*frame
+	for {
+		tok, err := dec.Token()
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return errors.New("evidence: binding is not valid JSON")
+		}
+		var top *frame
+		if len(stack) > 0 {
+			top = stack[len(stack)-1]
+		}
+		if top != nil && top.obj && top.key {
+			if d, ok := tok.(json.Delim); ok && d == '}' {
+				stack = stack[:len(stack)-1]
+				if len(stack) > 0 && stack[len(stack)-1].obj {
+					stack[len(stack)-1].key = true
+				}
+				continue
+			}
+			k, _ := tok.(string)
+			folded := strings.ToLower(k)
+			if _, dup := top.keys[folded]; dup {
+				return errors.New("evidence: binding repeats a key")
+			}
+			top.keys[folded] = struct{}{}
+			top.key = false
+			continue
+		}
+		switch d := tok.(type) {
+		case json.Delim:
+			switch d {
+			case '{':
+				stack = append(stack, &frame{obj: true, keys: map[string]struct{}{}, key: true})
+				continue
+			case '[':
+				stack = append(stack, &frame{})
+				continue
+			default: // '}' handled above; ']'
+				stack = stack[:len(stack)-1]
+			}
+		}
+		// A value was completed: the enclosing object expects a key next.
+		if len(stack) > 0 && stack[len(stack)-1].obj {
+			stack[len(stack)-1].key = true
+		}
+	}
 }

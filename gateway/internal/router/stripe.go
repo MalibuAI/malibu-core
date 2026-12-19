@@ -257,7 +257,7 @@ func (s *Server) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 	}
 	status, payload, err := s.callStripeInternal(hookCtx, http.MethodPost, "stripe/webhook", "", requestID(r), sigHeader, raw)
 	if err != nil {
-		writeStripeWebhookUnavailable(w, raw)
+		s.writeStripeWebhookUnavailable(w, raw, sigHeader)
 		return
 	}
 	setNoStoreHeaders(w.Header())
@@ -292,7 +292,7 @@ func (s *Server) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 	case status == http.StatusBadRequest:
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Invalid Stripe webhook event")
 	default:
-		writeStripeWebhookUnavailable(w, raw)
+		s.writeStripeWebhookUnavailable(w, raw, sigHeader)
 	}
 }
 
@@ -311,15 +311,47 @@ func stripeEventType(raw []byte) string {
 	return event.Type
 }
 
+// stripeSignatureFresh reports whether a Stripe-Signature header is well
+// formed (t=<unix>, at least one v1=) with a timestamp within Stripe's 5-minute
+// tolerance of now. It is a shape check only: the gateway holds no webhook
+// secret, and the coordinator verifies the signature.
+func stripeSignatureFresh(header string, now time.Time) bool {
+	var ts int64
+	hasV1 := false
+	for _, part := range strings.Split(header, ",") {
+		k, v, ok := strings.Cut(strings.TrimSpace(part), "=")
+		if !ok {
+			continue
+		}
+		switch k {
+		case "t":
+			n, err := strconv.ParseInt(v, 10, 64)
+			if err != nil {
+				return false
+			}
+			ts = n
+		case "v1":
+			hasV1 = hasV1 || v != ""
+		}
+	}
+	if ts <= 0 || !hasV1 {
+		return false
+	}
+	d := now.Sub(time.Unix(ts, 0))
+	return d < 5*time.Minute && d > -5*time.Minute
+}
+
 // writeStripeWebhookUnavailable answers a webhook the coordinator could not
-// take. An invoice.created event is acknowledged anyway: the coordinator
-// handles it best effort (SPEC-005 I.11), and Stripe holds back automatic
-// finalization of every subscription invoice while invoice.created
-// deliveries fail, so an outage here must not delay renewal charges. Nothing
-// is acted on for the unverified body. Every other event gets 503 so Stripe
+// take. An invoice.created event with a fresh, well-formed Stripe-Signature
+// is acknowledged anyway: the coordinator handles it best effort (SPEC-005
+// I.11), and Stripe holds back automatic finalization of every subscription
+// invoice while invoice.created deliveries fail, so an outage here must not
+// delay renewal charges. The gateway cannot verify the signature (the
+// coordinator holds the secret), so nothing in the body is acted on: a forged
+// event gains only a 200 with no effect. Every other event gets 503 so Stripe
 // retries it.
-func writeStripeWebhookUnavailable(w http.ResponseWriter, raw []byte) {
-	if stripeEventType(raw) == "invoice.created" {
+func (s *Server) writeStripeWebhookUnavailable(w http.ResponseWriter, raw []byte, sigHeader string) {
+	if stripeEventType(raw) == "invoice.created" && stripeSignatureFresh(sigHeader, s.now()) {
 		writeJSON(w, http.StatusOK, map[string]any{"received": true, "deferred": true})
 		return
 	}

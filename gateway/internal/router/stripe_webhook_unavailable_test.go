@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -33,9 +34,17 @@ func TestStripeWebhookCoordinatorUnavailable(t *testing.T) {
 		return responseWithBody(http.StatusOK, jsonHeader, `{}`), nil
 	})}
 	h, _, _, _ := newRetryHarness(t, client, func(cfg *config.Config) { cfg.Retry503.Enabled = false })
+	sig := "t=" + strconv.FormatInt(fixedNow().Unix(), 10) + ",v1=abc"
+	postSig := func(body, sig string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/v1/webhooks/stripe", strings.NewReader(body))
+		req.Header.Set("Stripe-Signature", sig)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
 	post := func(body string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(http.MethodPost, "/v1/webhooks/stripe", strings.NewReader(body))
-		req.Header.Set("Stripe-Signature", "t=1,v1=abc")
+		req.Header.Set("Stripe-Signature", sig)
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
 		return rec
@@ -59,6 +68,13 @@ func TestStripeWebhookCoordinatorUnavailable(t *testing.T) {
 		}
 		if rec := post(`not json`); rec.Code != http.StatusServiceUnavailable {
 			t.Fatalf("%s: malformed = %d", m, rec.Code)
+		}
+		// A stale or malformed signature header is not acknowledged.
+		stale := "t=" + strconv.FormatInt(fixedNow().Add(-time.Hour).Unix(), 10) + ",v1=abc"
+		for _, bad := range []string{stale, "t=abc,v1=x", "v1=abc", "t=" + strconv.FormatInt(fixedNow().Unix(), 10)} {
+			if rec := postSig(`{"id":"evt_c","type":"invoice.created"}`, bad); rec.Code != http.StatusServiceUnavailable {
+				t.Fatalf("%s: sig %q = %d", m, bad, rec.Code)
+			}
 		}
 	}
 }

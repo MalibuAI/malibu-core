@@ -1,0 +1,64 @@
+package router
+
+import (
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/augstar/macprovider-gateway/internal/config"
+)
+
+// An invoice.created the coordinator cannot take is acknowledged, so Stripe
+// never holds back renewal finalization during a coordinator outage; every
+// other event still gets 503 so Stripe retries it.
+func TestStripeWebhookCoordinatorUnavailable(t *testing.T) {
+	var mode atomic.Value // "503", "down" or "stall"
+	mode.Store("503")
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		jsonHeader := http.Header{"Content-Type": []string{"application/json"}}
+		if r.URL.Path == "/internal/prepaid/stripe/webhook" {
+			switch mode.Load() {
+			case "down":
+				return nil, errors.New("connection refused")
+			case "stall":
+				<-r.Context().Done()
+				return nil, r.Context().Err()
+			}
+			return responseWithBody(http.StatusServiceUnavailable, jsonHeader, `{"error":{"code":"stripe_unavailable"}}`), nil
+		}
+		return responseWithBody(http.StatusOK, jsonHeader, `{}`), nil
+	})}
+	h, _, _, _ := newRetryHarness(t, client, func(cfg *config.Config) { cfg.Retry503.Enabled = false })
+	post := func(body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/v1/webhooks/stripe", strings.NewReader(body))
+		req.Header.Set("Stripe-Signature", "t=1,v1=abc")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+	old := stripeInvoiceCreatedTimeout
+	stripeInvoiceCreatedTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { stripeInvoiceCreatedTimeout = old })
+	mode.Store("stall")
+	if rec := post(`{"id":"evt_c","type":"invoice.created"}`); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"deferred":true`) {
+		t.Fatalf("stalled coordinator: invoice.created = %d %s", rec.Code, rec.Body)
+	}
+	for _, m := range []string{"503", "down"} {
+		mode.Store(m)
+		if rec := post(`{"id":"evt_c","type":"invoice.created","data":{"object":{"id":"in_1"}}}`); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"deferred":true`) {
+			t.Fatalf("%s: invoice.created = %d %s", m, rec.Code, rec.Body)
+		}
+		for _, typ := range []string{"invoice.paid", "invoice.payment_failed", "charge.refunded", ""} {
+			if rec := post(`{"id":"evt_x","type":"` + typ + `"}`); rec.Code != http.StatusServiceUnavailable {
+				t.Fatalf("%s: %q = %d %s", m, typ, rec.Code, rec.Body)
+			}
+		}
+		if rec := post(`not json`); rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("%s: malformed = %d", m, rec.Code)
+		}
+	}
+}

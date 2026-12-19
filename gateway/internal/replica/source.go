@@ -112,6 +112,10 @@ var ErrCoolingDown = errors.New("replica: source is resting between full hashes"
 // follower's interval.
 var HashRest = 9
 
+// MaxHashRest caps one rest, so a single slow hash (disk contention) cannot
+// stop the copy for long.
+const MaxHashRest = 5 * time.Minute
+
 // ErrEmptySource means the source database has no pages yet.
 var ErrEmptySource = errors.New("replica: source database has no pages yet")
 
@@ -213,7 +217,7 @@ func (s *Source) serve(ctx context.Context, w io.Writer, blockPages int, theirs 
 	if s.haveCache && ver == s.cachedVer && s.cached.BlockPages == blockPages && s.cached.PageSize == size && s.cached.PageCount == count {
 		ours = s.cached
 	} else {
-		if s.hashTook > 0 && time.Since(s.hashEnd) < time.Duration(HashRest)*s.hashTook {
+		if s.hashTook > 0 && time.Since(s.hashEnd) < min(time.Duration(HashRest)*s.hashTook, MaxHashRest) {
 			return ErrCoolingDown
 		}
 		began := time.Now()

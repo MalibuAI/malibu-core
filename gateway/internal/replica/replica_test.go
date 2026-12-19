@@ -908,3 +908,34 @@ func TestHashRest(t *testing.T) {
 	h.sync(t)
 	h.assertEqual(t)
 }
+
+// TestLongCopyIsCutLater: a copy left longer than its database (the cut
+// skipped because a reader kept the checkpoint busy) is cut by a later pass
+// that changes nothing.
+func TestLongCopyIsCutLater(t *testing.T) {
+	h := newHarness(t, 8)
+	fill(t, h.src, 3000, 400)
+	h.sync(t)
+	if _, err := h.src.Exec(`DELETE FROM a WHERE id > 20; VACUUM`); err != nil {
+		t.Fatal(err)
+	}
+	h.sync(t)
+	fi, _ := os.Stat(h.dstPath)
+	want := fi.Size()
+	// Grow the file past the database end, as a skipped cut leaves it.
+	fh, err := os.OpenFile(h.dstPath, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fh.Truncate(want + 64*4096); err != nil {
+		t.Fatal(err)
+	}
+	_ = fh.Close()
+	if st := h.sync(t); st.Changed || !st.Verified {
+		t.Fatalf("%+v", st)
+	}
+	if fi, _ := os.Stat(h.dstPath); fi.Size() != want {
+		t.Fatalf("copy file %d bytes, want %d", fi.Size(), want)
+	}
+	h.assertEqual(t)
+}

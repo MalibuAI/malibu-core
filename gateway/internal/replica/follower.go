@@ -227,6 +227,10 @@ func (f *Follower) SyncOnce(ctx context.Context) (Stats, error) {
 	if err != nil {
 		return st, err
 	}
+	if local.PageCount == 0 {
+		// An empty copy is not a verified snapshot, whatever the flag says.
+		f.prevUnverified = true
+	}
 	body, err := json.Marshal(SyncRequest{Version: ProtocolVersion, BlockPages: bp, Hashes: encodeHashes(local.Hashes)})
 	if err != nil {
 		return st, err
@@ -264,6 +268,15 @@ func (f *Follower) SyncOnce(ctx context.Context) (Stats, error) {
 	}
 	_ = conn.Close()
 	if !st.Changed {
+		// A copy left longer than its database by an earlier pass whose
+		// checkpoint was busy is cut once its WAL is empty.
+		var busy, logFrames, done int
+		if err := db.QueryRowContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`).Scan(&busy, &logFrames, &done); err == nil && busy == 0 && logFrames == done {
+			_ = db.Close()
+			if err := truncateCopy(f.Path, int64(local.PageCount)*int64(local.PageSize)); err != nil {
+				return st, err
+			}
+		}
 		// The local manifest, read through a fresh connection at the start
 		// of this pass, already equals the source snapshot block for block.
 		if err := os.Remove(f.Path + UnverifiedSuffix); err != nil {

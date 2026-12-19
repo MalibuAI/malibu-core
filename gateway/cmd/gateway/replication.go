@@ -268,6 +268,10 @@ func runStandby(ctx context.Context, o replicationOptions, dbs map[string]string
 				slog.Error("replication standby: copy needs an operator", "db", f.Name, "path", f.Path, "error", err)
 				return 1
 			}
+			if err != nil && strings.Contains(err.Error(), "resting between full hashes") {
+				slog.Info("replication pass deferred: source resting between full hashes", "db", f.Name)
+				continue
+			}
 			if err != nil {
 				lag := "never"
 				if t, ok := lastVerified[f.Name]; ok {

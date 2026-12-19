@@ -2453,28 +2453,30 @@ def _artifact_has_uncensored_weight_marker(artifact_id: str, artifact: dict) -> 
 
 
 # Signed artifact feeds published before the uncensored weight-separation rule
-# (#316) that are still live or retained on the coordinator host. Each maps the
-# sha256 of its exact autotune-artifacts.json bytes to the (model key, artifact
-# id) attachments the rule now refuses. They are waived ONLY when the caller
-# judges an already-live release as a rollback target (`verify-directory
-# --rollback-target`); an incoming release is always held to the rule, even one
-# whose feed bytes match an entry here. Remove an entry once its release has
-# left the retained window.
+# (#316) that are still live or retained on the coordinator host. Each release
+# id (a catalog/autotune/release-ledger.json row) maps to the sha256 of its exact
+# autotune-artifacts.json bytes; the attachments the rule now refuses are the
+# same four in each. They are waived ONLY when the caller judges an already-live
+# release (`verify-directory --rollback-target`, or `--allow-expired-tier2`,
+# which is documented for already-live releases only); an incoming release is
+# always held to the rule, even one whose feed bytes match a pin. The pin test
+# fails after ROLLBACK_SEPARATION_GRANDFATHER_EXPIRES: remove the pins once
+# these releases have left the retained window, or renew the date with a reason.
+ROLLBACK_SEPARATION_GRANDFATHER_EXPIRES = "2027-02-15"
+ROLLBACK_SEPARATION_GRANDFATHER_RELEASES: dict[str, str] = {
+    "published-2026-12-16-grok-4-7-reprice-v320": "029b399ef1d15232530b366b638e2fc3349e6ad2a94e24411f64ac1832b51694",
+    "published-2026-12-16-flash-cached-reprice-v319": "2dbb62b984be2a12acd3b43741dad7586cb6fec320d51e5f9d412fe34069d5b7",
+    "published-2026-12-16-deepseek-1214-reprice-v318": "b49d7146bb25b53ceba88a37d6aa612f44497a8a360ea48a979c3e913d6737a0",
+}
+_ROLLBACK_SEPARATION_PINNED_ATTACHMENTS = frozenset({
+    ("google-gemma-4-26b-a4b-it", "gguf-iq4-xs-16gb"),
+    ("google-gemma-4-26b-a4b-it", "gguf-q8-0-32gb"),
+    ("qwen/qwen3.6-35b-a3b", "gguf-q4-k-m-24gb"),
+    ("qwen/qwen3.6-35b-a3b", "gguf-q6-k-32gb"),
+})
 ROLLBACK_SEPARATION_GRANDFATHER: dict[str, frozenset[tuple[str, str]]] = {
-    digest: frozenset({
-        ("google-gemma-4-26b-a4b-it", "gguf-iq4-xs-16gb"),
-        ("google-gemma-4-26b-a4b-it", "gguf-q8-0-32gb"),
-        ("qwen/qwen3.6-35b-a3b", "gguf-q4-k-m-24gb"),
-        ("qwen/qwen3.6-35b-a3b", "gguf-q6-k-32gb"),
-    })
-    for digest in (
-        # published-2026-12-16-grok-4-7-reprice-v320
-        "029b399ef1d15232530b366b638e2fc3349e6ad2a94e24411f64ac1832b51694",
-        # published-2026-12-16-flash-cached-reprice-v319
-        "2dbb62b984be2a12acd3b43741dad7586cb6fec320d51e5f9d412fe34069d5b7",
-        # published-2026-12-16-deepseek-1214-reprice-v318
-        "b49d7146bb25b53ceba88a37d6aa612f44497a8a360ea48a979c3e913d6737a0",
-    )
+    digest: _ROLLBACK_SEPARATION_PINNED_ATTACHMENTS
+    for digest in ROLLBACK_SEPARATION_GRANDFATHER_RELEASES.values()
 }
 
 # The attachments waived for the artifact feed being validated right now; set
@@ -6980,7 +6982,12 @@ def verify_directory(
     signed_feeds = [(candidate_path, candidate), (demand_path, demand), (rate_card_path, rate_card), (cb_policy_path, cb_policy)]
     if artifact_path.exists():
         artifacts = artifact_path.read_bytes()
-        artifact_obj = validate_artifact_feed(artifacts, candidate, candidate_obj, rollback_target=rollback_target)
+        # --allow-expired-tier2 is only ever passed for an already-live release
+        # (the deploy's live check, the pricing-recovery helper), so it judges
+        # the release as a rollback target too.
+        artifact_obj = validate_artifact_feed(
+            artifacts, candidate, candidate_obj, rollback_target=rollback_target or allow_expired_tier2
+        )
         # SPEC-023 v0.17.1: an assembled release is held to the same floor.
         require_feed_consumer_floor(artifact_obj["models"])
         if artifacts != canonical_sorted_bytes(artifact_obj):
@@ -8966,7 +8973,7 @@ def main() -> int:
         action="store_true",
         help=(
             "accept a Tier-2 catalog past expires_at (its signature and every other check still apply). "
-            "Only for judging an ALREADY-LIVE release, never an incoming one"
+            "Only for judging an ALREADY-LIVE release, never an incoming one; implies --rollback-target"
         ),
     )
     directory_parser.add_argument(

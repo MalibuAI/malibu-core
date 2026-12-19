@@ -197,11 +197,24 @@ class RollbackSeparationGrandfatherTests(unittest.TestCase):
         with self.assertRaises(CR.CatalogError):
             CR.validate_artifact_models(self._censored_model_with_heretic_gguf(), "test", allow_unmeasured_size=False)
 
-    def test_pins_are_sha256_digests_of_four_known_attachments(self):
-        self.assertEqual(len(CR.ROLLBACK_SEPARATION_GRANDFATHER), 3)
-        for digest, pins in CR.ROLLBACK_SEPARATION_GRANDFATHER.items():
-            self.assertRegex(digest, r"^[0-9a-f]{64}$")
-            self.assertEqual(len(pins), 4)
+    def test_pins_match_the_release_ledger(self):
+        ledger = json.loads((REPO_ROOT / "catalog/autotune/release-ledger.json").read_text())["releases"]
+        self.assertEqual(len(CR.ROLLBACK_SEPARATION_GRANDFATHER), len(CR.ROLLBACK_SEPARATION_GRANDFATHER_RELEASES))
+        for release_id, digest in CR.ROLLBACK_SEPARATION_GRANDFATHER_RELEASES.items():
+            self.assertIn(release_id, ledger)
+            self.assertEqual(ledger[release_id]["feeds"]["autotune-artifacts.json"]["sha256"], digest, release_id)
+            self.assertEqual(len(CR.ROLLBACK_SEPARATION_GRANDFATHER[digest]), 4)
+
+    def test_pins_have_not_expired(self):
+        import datetime
+
+        expires = datetime.date.fromisoformat(CR.ROLLBACK_SEPARATION_GRANDFATHER_EXPIRES)
+        self.assertLessEqual(
+            datetime.date.today(),
+            expires,
+            "ROLLBACK_SEPARATION_GRANDFATHER has expired: remove the pins if their releases have left "
+            "the retained window on the coordinator host, or renew the date with a reason",
+        )
 
     def test_feed_waiver_needs_rollback_target_and_a_pinned_digest(self):
         """validate_artifact_feed sets the waiver only for rollback_target=True and a pinned digest."""
@@ -238,8 +251,13 @@ class RollbackSeparationGrandfatherTests(unittest.TestCase):
         lane = (REPO_ROOT / "scripts/catalog-content-release.sh").read_text()
         self.assertIn('verify-directory --rollback-target --directory "$LIVE"', lane)
         self.assertIn('verify-directory --directory "$REL"', lane)  # incoming stays strict
+        # The deploy's live check and the pricing-recovery helper judge an
+        # already-live release with --allow-expired-tier2, which implies it.
+        self.assertIn("rollback_target=rollback_target or allow_expired_tier2", source)
+        deploy = (REPO_ROOT / "coordinator/dist/deploy-station-vps.sh").read_text()
+        self.assertIn("--allow-expired-tier2 >&2 || exit 4", deploy)
         recover = (REPO_ROOT / "coordinator/dist/coordinator-pricing-recover").read_text()
-        self.assertIn('"--rollback-target"', recover)
+        self.assertIn('"verify-directory", "--allow-expired-tier2"', recover)
 
 if __name__ == "__main__":
     unittest.main()

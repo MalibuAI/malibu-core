@@ -10,17 +10,23 @@ lockstep: SPEC-005 v0.6.9 (SPEC-005-R011 money-table owner; SPEC-005-R013 price-
 
 - **v0.22.65 (2026-12-19)** — Rollback targets published before the
   v0.22.63 weight-separation rule. `verify-directory --rollback-target` judges
-  an already-live release as the lane's rollback target. A signed artifact
-  feed pinned by the sha256 of its exact bytes in
-  `ROLLBACK_SEPARATION_GRANDFATHER` (`scripts/catalog-release.py`) is then
-  waived from the separation rule for its pinned (model key, artifact id)
-  attachments only, with a warning per waived attachment; every other check,
-  and the rule for every other attachment, still applies. The content lane's
-  `rollback_preconditions` check and the pricing-recovery helper's terminal
-  side check pass the flag. An incoming release is never judged with it, so a
-  release cut from the pinned bytes is still refused. This matches the
-  coordinator, which already denies only those attachments at admission and
-  serves the rest of the release.
+  an already-live release as a rollback target; `--allow-expired-tier2`, which
+  is only ever passed for an already-live release, implies it. A signed
+  artifact feed pinned by the sha256 of its exact bytes in
+  `ROLLBACK_SEPARATION_GRANDFATHER_RELEASES` (`scripts/catalog-release.py`,
+  each pin naming its release-ledger row) is then waived from the separation
+  rule for its pinned (model key, artifact id) attachments only, with a warning
+  per waived attachment; every other check, and the rule for every other
+  attachment, still applies. The callers that judge an already-live release
+  are the content lane's `rollback_preconditions` check (`--rollback-target`),
+  the full deploy's live-release check and the pricing-recovery helper's
+  terminal-side check (both `--allow-expired-tier2`). An incoming release is
+  never judged with either flag, so a release cut from pinned bytes is still
+  refused. This matches the coordinator, which already denies only those
+  attachments at admission and serves the rest of the release. The pins expire
+  on `ROLLBACK_SEPARATION_GRANDFATHER_EXPIRES`, after which a test fails: remove
+  them once their releases have left the retained window, or renew the date
+  with a reason.
 - **v0.22.64 (2026-12-16, Related: MalibuAI/malibu-core#38)** — Catalog v2
   multi-format artifacts, optional non-MLX primary, per-artifact hardware
   capabilities, and engine-scoped CB sidecars. Expands `ARTIFACT_IDENTITY_MATRIX`

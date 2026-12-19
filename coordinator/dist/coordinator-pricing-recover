@@ -651,10 +651,7 @@ def check_state(j: Journal, side: str, verifier: str | None = None,
         raise Mismatch(f"state is not the journal's {side} pair: {', '.join(diffs)} differ")
     if verifier:
         root = trust_root_path(j, trust_root)
-        # A terminal side is an already-live release: judge it as a rollback
-        # target (pinned pre-#316 artifact feeds keep verifying).
         rc = subprocess.run([sys.executable, "-I", verifier, "verify-directory", "--allow-expired-tier2",
-                             "--rollback-target",
                              "--tier2-coordinator-config", root,
                              "--directory", os.path.join(AUTOTUNE, got["current"])],
                             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)

@@ -233,9 +233,9 @@ func TestUnlimitedTrialRenewalOutOfOrderAndTransientFailure(t *testing.T) {
 	})
 	t.Run("pay reply lost after Stripe charged", func(t *testing.T) {
 		svc, store, fake, now, periodEnd := startGrantedTrial(t)
-		old := unlimitedTrialRenewalTimeout
-		unlimitedTrialRenewalTimeout = 300 * time.Millisecond
-		t.Cleanup(func() { unlimitedTrialRenewalTimeout = old })
+		old := unlimitedRenewalChargeTimeout
+		unlimitedRenewalChargeTimeout = 300 * time.Millisecond
+		t.Cleanup(func() { unlimitedRenewalChargeTimeout = old })
 		fake.payDelay = time.Second
 		if rec := postStripeEvent(t, svc, *now, "evt_created", "invoice.created", map[string]any{"id": "in_renew"}); rec.Code != 200 {
 			t.Fatalf("client-side timeout must still answer 200: %d", rec.Code)
@@ -276,39 +276,6 @@ func TestUnlimitedTrialRenewalOutOfOrderAndTransientFailure(t *testing.T) {
 }
 
 func TestUnlimitedInvoiceCreatedLeavesOtherInvoicesAlone(t *testing.T) {
-	t.Run("monthly renewal", func(t *testing.T) {
-		svc, store, fake, now := newUnlimitedTestService(t)
-		end := now.Add(30 * 24 * time.Hour)
-		fake.addSub("sub_m", "acct_m", "monthly", "active", 1, *now, end)
-		fake.addInvoice("in_m1", "sub_m", "acct_m", "pi_m1", "subscription_create", "fp_m", billing.UnlimitedMonthlyCentsPerSeat, 1, *now, end)
-		if rec := postStripeEvent(t, svc, *now, "evt_m1", "invoice.paid", map[string]any{"id": "in_m1"}); rec.Code != 200 {
-			t.Fatalf("invoice.paid %d %s", rec.Code, rec.Body)
-		}
-		next := end.Add(30 * 24 * time.Hour)
-		fake.addDraftRenewal("in_m2", "sub_m", "acct_m", billing.UnlimitedMonthlyCentsPerSeat, end, next)
-		*now = end
-		if rec := postStripeEvent(t, svc, *now, "evt_c", "invoice.created", map[string]any{"id": "in_m2"}); rec.Code != 200 {
-			t.Fatalf("%d", rec.Code)
-		}
-		// The first invoice (subscription_create) is left alone too.
-		if rec := postStripeEvent(t, svc, *now, "evt_c1", "invoice.created", map[string]any{"id": "in_m1"}); rec.Code != 200 {
-			t.Fatalf("%d", rec.Code)
-		}
-		if f, p := fake.invoiceCalls(); f != 0 || p != 0 {
-			t.Fatalf("non-trial renewal touched: finalize=%d pay=%d", f, p)
-		}
-		// Stripe charges it on its own schedule; recording is unchanged.
-		fake.mu.Lock()
-		inv := fake.invoices["in_m2"]
-		inv["status"], inv["paid"], inv["amount_paid"], inv["payment_intent"] = "paid", true, inv["amount_due"], "pi_m2"
-		fake.mu.Unlock()
-		if rec := postStripeEvent(t, svc, *now, "evt_m2", "invoice.paid", map[string]any{"id": "in_m2"}); rec.Code != 200 {
-			t.Fatalf("renewal invoice.paid %d %s", rec.Code, rec.Body)
-		}
-		if st := unlimitedActive(t, store, "acct_m", *now); !st.Active || st.PaidThroughUTC != next.UTC().Format(time.RFC3339) {
-			t.Fatalf("monthly renewal %+v", st)
-		}
-	})
 	t.Run("ledger canceled trial", func(t *testing.T) {
 		svc, _, fake, now, _ := startGrantedTrial(t)
 		// The trial payment was refunded: the ledger ends the subscription.

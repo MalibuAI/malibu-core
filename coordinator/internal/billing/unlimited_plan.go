@@ -868,6 +868,22 @@ func (r unlimitedPaceRow) bucketAt(nowMs int64, lim unlimitedLimits, rate int64)
 	if from := max(r.mirrorMs, nowMs); r.found && r.nextAdmitMs > from {
 		b.bal = satAdd(b.bal, -unlimitedRefillUnits(r.nextAdmitMs-from, rate))
 	}
+	return lim.clampToCap(b, rate)
+}
+
+// clampToCap moves a balance below -closeCapUnits into the deferred debt
+// when deferral is on (the sum owed is unchanged), so no wait drawn from
+// the balance exceeds the cap: debt from before deferral was turned on, a
+// pace that fell since another close drew the balance, or clock debt folded
+// in.
+func (l unlimitedLimits) clampToCap(b unlimitedBucket, rate int64) unlimitedBucket {
+	if !l.deferOn() {
+		return b
+	}
+	if c := l.closeCapUnits(rate); b.bal < -c {
+		b.deferred = satAdd(b.deferred, satAdd(-c, -b.bal))
+		b.bal = -c
+	}
 	return b
 }
 
@@ -1269,16 +1285,7 @@ func settleUnlimitedBucketTx(ctx context.Context, conn *sql.Conn, lim unlimitedL
 		b.bal = satAdd(b.bal, -debit)
 		b.deferred = satAdd(b.deferred, paced-debit)
 	}
-	if lim.deferOn() {
-		// A balance already below -C (the pace fell since another close
-		// drew it, or debt folded in from the clock or from S = 0) moves
-		// the excess into the deferred debt too, so the wait stays within
-		// the cap; the sum owed is unchanged.
-		if c := lim.closeCapUnits(rate); b.bal < -c {
-			b.deferred = satAdd(b.deferred, satAdd(-c, -b.bal))
-			b.bal = -c
-		}
-	}
+	b = lim.clampToCap(b, rate)
 	ewma := units
 	if row.ewma > 0 {
 		v := new(big.Int).Mul(big.NewInt(row.ewma), big.NewInt(3))

@@ -397,3 +397,35 @@ func TestUnlimitedDeferRateDropBetweenClosesKeepsWaitWithinCap(t *testing.T) {
 		t.Fatalf("wait %s past the %ds cap", wait, deferTestCapS)
 	}
 }
+
+// Turning deferral on for an account already deep in I.12 debt moves the
+// excess past -C into deferred debt at read, so its next wait is within the
+// cap, and the sum owed is unchanged.
+func TestUnlimitedDeferTurnedOnWithExistingDebt(t *testing.T) {
+	store := openTestBillingStore(t)
+	cfg := bucketTestConfig(store, 400_000)
+	t0 := time.Date(2026, 12, 19, 9, 0, 0, 0, time.UTC)
+	enterBucketSlowLane(t, store, "acct_on", 1, t0)
+	t1 := t0.Add(time.Minute)
+	drainBucket(t, store, "acct_on", t1)
+	h := mustAdmitBucket(t, store, "acct_on", "big", t1)
+	closeUnlimitedTest(t, store, h.HoldID, 672_000, 0, 0, t1)
+	if r := readPaceRow(t, store, "acct_on"); r.balance != 1-168_000 {
+		t.Fatalf("I.12 balance %d", r.balance)
+	}
+	cfg.SlowLaneCloseDebitCapS = deferTestCapS
+	store.SetUnlimitedPlanConfig(cfg)
+	_, err := admitBucketTest(t, store, "acct_on", "next", t1)
+	if wait := paceWait(t, err); wait > time.Duration(deferTestCapS)*time.Second {
+		t.Fatalf("wait %s past the %ds cap after turning deferral on", wait, deferTestCapS)
+	}
+	lim := unlimitedLimitsFor(cfg, 1)
+	row, err := unlimitedPaceTx(context.Background(), store.db, "acct_on")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := row.bucketAt(t1.UnixMilli(), lim, 400_000)
+	if b.bal-b.deferred != 1-168_000 {
+		t.Fatalf("sum owed %d, want %d", b.bal-b.deferred, 1-168_000)
+	}
+}

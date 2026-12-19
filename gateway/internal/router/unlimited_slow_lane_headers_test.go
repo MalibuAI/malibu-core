@@ -271,27 +271,35 @@ func TestUnlimitedPacedLastAdmitAtHoldEndServedAndConfiguredHold(t *testing.T) {
 	}
 }
 
-// The hold used is cut so that it, the Unlimited slot wait and the upstream
-// first-token budget fit 290 s after arrival (5 min client idle timeout less
-// a margin).
+// The hold used is cut so that it, the Unlimited slot wait and a first-byte
+// allowance (the first-token timeout, at most 60 s) fit 290 s after arrival
+// (5 min client idle timeout less a margin). A long first-token timeout (a
+// give-up bound, 300 s in some deployments) never turns the hold off.
 func TestUnlimitedPaceHoldBudgetFitsClientHeaderTimeout(t *testing.T) {
 	s := &Server{modelSlotWait: 10 * time.Second}
-	s.cfg.Timeouts.FirstTokenSeconds = 120
-	if got := s.paceHoldBudget(); got != 160*time.Second {
-		t.Fatalf("hold with a 120 s first-token budget = %s, want 160s", got)
-	}
-	s.cfg.Timeouts.FirstTokenSeconds = 30
-	if got := s.paceHoldBudget(); got != unlimitedPaceMaxWait {
-		t.Fatalf("hold with a 30 s first-token budget = %s, want the configured %s", got, unlimitedPaceMaxWait)
-	}
-	s.cfg.Timeouts.FirstTokenSeconds = 300
-	if got := s.paceHoldBudget(); got != 0 {
-		t.Fatalf("hold with a 300 s first-token budget = %s, want 0", got)
-	}
-	for _, ft := range []int{1, 30, 60, 120, 200} {
-		s.cfg.Timeouts.FirstTokenSeconds = ft
-		if total := s.paceHoldBudget() + s.modelSlotWait + s.cfg.FirstTokenTimeout(); total > unlimitedClientHeaderBudget {
-			t.Fatalf("first_token_s %d: hold + slot + first token = %s > %s", ft, total, unlimitedClientHeaderBudget)
+	for _, tc := range []struct {
+		firstToken int
+		maxWaitS   int
+		want       time.Duration
+	}{
+		{0, 0, 210 * time.Second},   // derived first-token timeout (120 s)
+		{120, 0, 210 * time.Second}, // default timeouts
+		{300, 0, 210 * time.Second}, // long give-up bound
+		{30, 0, 210 * time.Second},
+		{120, 240, 220 * time.Second}, // 290 - 10 - 60
+		{30, 240, 240 * time.Second},  // 290 - 10 - 30 = 250, capped by config
+	} {
+		s.cfg.Timeouts.FirstTokenSeconds = tc.firstToken
+		s.cfg.RouterBackend.UnlimitedPaceMaxWaitSeconds = tc.maxWaitS
+		got := s.paceHoldBudget()
+		if got != tc.want {
+			t.Fatalf("first_token_s %d, max wait %d: hold %s, want %s", tc.firstToken, tc.maxWaitS, got, tc.want)
+		}
+		if got < 2*time.Minute {
+			t.Fatalf("hold %s below main's 2 min", got)
+		}
+		if total := got + s.modelSlotWait + min(s.policy().FirstTokenTimeout(), unlimitedPaceTTFBAllowance); total > unlimitedClientHeaderBudget {
+			t.Fatalf("hold + slot + first-byte allowance = %s > %s", total, unlimitedClientHeaderBudget)
 		}
 	}
 }

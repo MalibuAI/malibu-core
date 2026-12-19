@@ -157,15 +157,22 @@ func (s *Server) paceMaxWait() time.Duration {
 // against a 5 minute idle timeout; 10 s of it is kept as margin.
 const unlimitedClientHeaderBudget = 290 * time.Second
 
+// unlimitedPaceTTFBAllowance is the time to first byte the hold leaves room
+// for after it (at most the configured first-token timeout). The
+// first-token timeout itself is only the gateway's give-up bound (300 s in
+// some deployments), not an expected time, so it is not subtracted whole.
+const unlimitedPaceTTFBAllowance = 60 * time.Second
+
 // paceHoldBudget is the slow-lane hold actually used: paceMaxWait, cut so
-// that the hold, the Unlimited slot wait and the upstream first-token budget
-// after it still fit unlimitedClientHeaderBudget (0 = no hold).
+// that the hold, the Unlimited slot wait and the first-byte allowance after
+// it fit unlimitedClientHeaderBudget (210 s with the defaults).
 func (s *Server) paceHoldBudget() time.Duration {
 	hold := s.paceMaxWait()
 	if s == nil {
 		return hold
 	}
-	room := unlimitedClientHeaderBudget - max(s.modelSlotWait, 0) - max(s.cfg.FirstTokenTimeout(), 0)
+	ttfb := min(max(s.policy().FirstTokenTimeout(), 0), unlimitedPaceTTFBAllowance)
+	room := unlimitedClientHeaderBudget - max(s.modelSlotWait, 0) - ttfb
 	return max(min(hold, room), 0)
 }
 

@@ -948,3 +948,46 @@ func TestLongCopyIsCutLater(t *testing.T) {
 	}
 	h.assertEqual(t)
 }
+
+// TestFlagClearedOnlyWhenHashesMatch: a copy left unverified (a failed
+// post-commit check) is declared verified by an unchanged pass only when
+// its hashes equal the source's; a copy that differs is rewritten first.
+func TestFlagClearedOnlyWhenHashesMatch(t *testing.T) {
+	h := newHarness(t, 8)
+	fill(t, h.src, 500, 300)
+	h.sync(t)
+	flag := h.dstPath + UnverifiedSuffix
+
+	// Equal copy, flag left by a failed check: cleared without writes.
+	if err := touch(flag); err != nil {
+		t.Fatal(err)
+	}
+	if st := h.sync(t); st.Changed || !st.Verified {
+		t.Fatalf("equal copy: %+v", st)
+	}
+	if _, err := os.Stat(flag); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("flag kept on an equal copy")
+	}
+
+	// Copy changed behind the follower's back, flag present: the pass must
+	// rewrite the differing blocks and verify before clearing it.
+	if err := touch(flag); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", writableDSN(h.dstPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`UPDATE a SET x = randomblob(300) WHERE id = 7`); err != nil {
+		t.Fatal(err)
+	}
+	_ = db.Close()
+	st := h.sync(t)
+	if !st.Changed || st.PagesWritten == 0 || !st.Verified {
+		t.Fatalf("differing copy: %+v", st)
+	}
+	if _, err := os.Stat(flag); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("flag kept after a verified rewrite")
+	}
+	h.assertEqual(t)
+}

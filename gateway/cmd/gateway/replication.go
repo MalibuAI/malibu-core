@@ -194,23 +194,27 @@ func (p *peerServer) Close() error {
 }
 
 // startPeerServer starts the primary's peer listener. The caller closes it.
-func startPeerServer(o replicationOptions, dbs map[string]string) (*peerServer, error) {
+// startSource starts a new generation of a primary database and returns its
+// source. The primary calls it right after the database is open, before any
+// background loop writes to it, so its one header write does not wait on
+// them.
+func startSource(name, path string) (*replica.Source, error) {
+	sid, renewed, err := replica.StartGeneration(context.Background(), path)
+	if err != nil {
+		return nil, fmt.Errorf("%s database identity: %w", name, err)
+	}
+	if renewed {
+		// A standby that followed an earlier identity refuses this one.
+		slog.Warn("replication primary: new database identity (identity file missing or not matching the database)", "db", name, "identity", sid.String())
+	}
+	slog.Info("replication primary: serving", "db", name, "identity", sid.String())
+	return replica.NewSource(path, sid), nil
+}
+
+func startPeerServer(o replicationOptions, sources map[string]*replica.Source) (*peerServer, error) {
 	id, err := replica.NewPeerIdentity(o.Seed)
 	if err != nil {
 		return nil, err
-	}
-	sources := make(map[string]*replica.Source, len(dbs))
-	for name, path := range dbs {
-		sid, renewed, err := replica.StartGeneration(context.Background(), path)
-		if err != nil {
-			return nil, fmt.Errorf("%s database identity: %w", name, err)
-		}
-		sources[name] = replica.NewSource(path, sid)
-		if renewed {
-			// A standby that followed an earlier identity refuses this one.
-			slog.Warn("replication primary: new database identity (identity file missing or not matching the database)", "db", name, "identity", sid.String())
-		}
-		slog.Info("replication primary: serving", "db", name, "identity", sid.String())
 	}
 	// Authenticated work is bounded by the sources (one pass per database
 	// at a time); unauthenticated connections get the handshake timeout.
@@ -236,7 +240,7 @@ func startPeerServer(o replicationOptions, dbs map[string]string) (*peerServer, 
 		// databases: the deployment must keep it off public networks.
 		slog.Warn("replication primary: peer listener binds every interface; publish its port to the standby only", "address", o.PeerListen)
 	}
-	slog.Info("replication primary: peer listener up", "address", o.PeerListen, "peer_key", id.Fingerprint(), "databases", len(dbs))
+	slog.Info("replication primary: peer listener up", "address", o.PeerListen, "peer_key", id.Fingerprint(), "databases", len(sources))
 	return &peerServer{srv: srv, sources: sources}, nil
 }
 

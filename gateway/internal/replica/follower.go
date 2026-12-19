@@ -132,7 +132,9 @@ func (f *Follower) acceptSource(m marker, got Identity) error {
 	if refuse != nil {
 		m.rec.Refused = fmt.Sprintf("%v (source %s, epoch %d)", refuse, got, got.Epoch)
 		if err := writeFileAtomic(f.Path+MarkerSuffix, encodeRecord(m.rec, m.follows, true)); err != nil {
-			return errors.Join(refuse, err)
+			// Still refused (and the standby stops), but the record of it
+			// did not stick: say so.
+			return errors.Join(refuse, fmt.Errorf("replica: the refusal could not be recorded in %s: %w", f.Path+MarkerSuffix, err))
 		}
 		return refuse
 	}

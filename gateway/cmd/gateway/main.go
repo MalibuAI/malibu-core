@@ -222,6 +222,17 @@ func main() {
 	if *checkOnly {
 		return
 	}
+	// Before any background loop writes: StartGeneration writes the database
+	// header once.
+	replSources := map[string]*replica.Source{}
+	if repl.Role == rolePrimary {
+		src, err := startSource("gateway", replDBs["gateway"])
+		if err != nil {
+			slog.Error("replication primary: start failed", "error", err)
+			os.Exit(1)
+		}
+		replSources["gateway"] = src
+	}
 
 	go runReservationReaper(ctx, store, time.Duration(cfg.Quotas.ReaperIntervalHours)*time.Hour)
 	go runOAuthStatePruner(ctx, store, time.Minute)
@@ -249,7 +260,21 @@ func main() {
 		sm, stopSeller, err := openSellerMarket(ctx, cfg, coordinatorClient)
 		if err != nil {
 			slog.Error("CRITICAL seller marketplace startup check failed; seller API and routing stay off", "error", err)
+			if repl.Role == rolePrimary {
+				// The standby asking for it gets 404 and stops: an operator
+				// must look at the seller DB before it is copied.
+				slog.Error("replication primary: seller database not served", "db_path", cfg.SellerMarketplace.DBPath)
+			}
 		} else {
+			if repl.Role == rolePrimary {
+				src, err := startSource("seller", replDBs["seller"])
+				if err != nil {
+					slog.Error("replication primary: start failed", "error", err)
+					stopSeller()
+					os.Exit(1)
+				}
+				replSources["seller"] = src
+			}
 			gatewayRouter.SetSellerMarket(sm)
 			gatewayRouter.StartSellerReportWorker(ctx, sm)
 			defer func() {
@@ -358,7 +383,7 @@ func main() {
 		go gatewayRouter.RunRuntimePolicyPoller(ctx)
 	}
 	if repl.Role == rolePrimary {
-		peerServer, err := startPeerServer(repl, replDBs)
+		peerServer, err := startPeerServer(repl, replSources)
 		if err != nil {
 			slog.Error("replication primary: start peer listener failed", "error", err)
 			os.Exit(1)

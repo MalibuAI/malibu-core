@@ -18,6 +18,15 @@ import (
 
 const testSeed = "0707070707070707070707070707070707070707070707070707070707070707"
 
+func testSources(t *testing.T, gatewayDB string) map[string]*replica.Source {
+	t.Helper()
+	src, err := startSource("gateway", gatewayDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return map[string]*replica.Source{"gateway": src}
+}
+
 func envOf(m map[string]string) func(string) string { return func(k string) string { return m[k] } }
 
 func TestResolveReplicationOptions(t *testing.T) {
@@ -104,7 +113,7 @@ func TestPrimaryToStandby(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv, err := startPeerServer(primary, map[string]string{"gateway": primaryDB})
+	srv, err := startPeerServer(primary, testSources(t, primaryDB))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -227,7 +236,7 @@ func TestPrimaryBumpsTheGeneration(t *testing.T) {
 	}
 	for want := uint64(1); want <= 2; want++ {
 		o.PeerListen = freePort(t)
-		srv, err := startPeerServer(o, map[string]string{"gateway": db})
+		srv, err := startPeerServer(o, testSources(t, db))
 		if err != nil {
 			t.Fatal(err)
 		}

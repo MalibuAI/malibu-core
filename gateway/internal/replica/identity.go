@@ -137,7 +137,9 @@ func writeFileAtomic(path string, data []byte) error {
 func StartGeneration(ctx context.Context, dbPath string) (id Identity, renewed bool, err error) {
 	path := dbPath + IdentitySuffix
 	// mode=rw: an identity is only made for a database that exists.
-	db, err := sql.Open("sqlite", writableDSN(dbPath)+"&mode=rw")
+	// A longer busy timeout than a pass: the primary's own writer may hold
+	// the database briefly at startup.
+	db, err := sql.Open("sqlite", "file:"+dbPath+"?mode=rw&_pragma=busy_timeout%3D30000")
 	if err != nil {
 		return Identity{}, false, err
 	}

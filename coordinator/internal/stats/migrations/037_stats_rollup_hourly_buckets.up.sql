@@ -120,6 +120,10 @@ DECLARE
     v_rows BIGINT;
     v_ts   TIMESTAMPTZ;
 BEGIN
+    -- Assumes one writer at a time per request_id (the billing mirror holds
+    -- its advisory lock for the whole run). Two concurrent transactions each
+    -- adding one row of the same request would both see one row here and
+    -- skip the multi table. Any backfill tool must take the mirror's lock.
     IF p_request_id IS NULL THEN
         RETURN;
     END IF;
@@ -144,8 +148,8 @@ BEGIN
     SELECT p_request_id, MIN(ts_utc), MAX(ts_utc)
       FROM public.ledger_request_credits
      WHERE request_id = p_request_id
-       AND fault_flag = 'none'
-       AND quarantined = FALSE
+       -- Same rule as lrcSource.qualify in rollup/buckets.go (pinned there).
+       AND fault_flag = 'none' AND quarantined = FALSE
     HAVING COUNT(*) > 1;
 END
 $$;
@@ -235,9 +239,9 @@ BEGIN
             ON public.ledger_request_credits (ts_utc);
         CREATE INDEX IF NOT EXISTS idx_lrc_mirror_changed_at
             ON public.ledger_request_credits ((GREATEST(created_at_utc, COALESCE(updated_at_utc, created_at_utc))));
-        -- The request_id lookups in stats_lrc_hourly_sync_request.
-        CREATE INDEX IF NOT EXISTS idx_lrc_mirror_request_id
-            ON public.ledger_request_credits (request_id);
+        -- The request_id lookups in stats_lrc_hourly_sync_request use the
+        -- mirror's idx_lrc_mirror_unique_attempt (request_id, attempt_n,
+        -- provider_id), created with the table.
         DROP TRIGGER IF EXISTS stats_lrc_hourly_dirty_ins_del ON public.ledger_request_credits;
         DROP TRIGGER IF EXISTS stats_lrc_hourly_dirty_upd ON public.ledger_request_credits;
         DROP TRIGGER IF EXISTS stats_lrc_hourly_truncate ON public.ledger_request_credits;
@@ -268,6 +272,7 @@ BEGIN
         INSERT INTO public.stats_lrc_multi_requests (request_id, first_ts, last_ts)
         SELECT request_id, MIN(ts_utc), MAX(ts_utc)
           FROM public.ledger_request_credits
+         -- Same rule as lrcSource.qualify in rollup/buckets.go (pinned there).
          WHERE fault_flag = 'none' AND quarantined = FALSE
          GROUP BY request_id
         HAVING COUNT(*) > 1;

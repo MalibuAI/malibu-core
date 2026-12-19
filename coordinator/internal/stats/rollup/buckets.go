@@ -563,6 +563,11 @@ var bucketStateLog = struct {
 
 const rawFallbackWarnEvery = 15 * time.Minute
 
+// multiRequestsWarnAt is the stats_lrc_multi_requests size above which the
+// exact multi-row part of all-time reads is worth revisiting: it scans the
+// whole list every tick.
+const multiRequestsWarnAt = 50000
+
 // logBucketState reports, after the overview tick's refresh, any source still
 // on the raw path (rate-limited warning: cost grows with history again) and
 // any remaining dirty backlog (info, while the post-install backlog drains).
@@ -590,6 +595,25 @@ func logBucketState(ctx context.Context, db *sql.DB, logger zerolog.Logger, refr
 					Msg("stats rollup reads raw rows for this source; run stats-migrate, or SELECT stats_rollup_install_hourly_buckets() after the mirrored table exists")
 			}
 			continue
+		}
+		if src.multiTable != "" {
+			var est int64
+			if err := db.QueryRowContext(ctx, `SELECT GREATEST(reltuples, 0)::BIGINT FROM pg_class WHERE oid = to_regclass($1)`, "public."+src.multiTable).Scan(&est); err == nil && est > multiRequestsWarnAt {
+				bucketStateLog.Lock()
+				key := src.name + ":multi"
+				warn := now.Sub(bucketStateLog.lastRawWarn[key]) >= rawFallbackWarnEvery
+				if warn {
+					bucketStateLog.lastRawWarn[key] = now
+				}
+				bucketStateLog.Unlock()
+				if warn {
+					logger.Warn().
+						Str("event", "stats_rollup_multi_requests_large").
+						Str("source", src.name).
+						Int64("multi_requests_estimate", est).
+						Msg("stats rollup multi-row request list is large; all-time reads scan it every tick")
+				}
+			}
 		}
 		var backlog int64
 		var oldest sql.NullTime

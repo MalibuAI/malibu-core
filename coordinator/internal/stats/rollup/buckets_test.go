@@ -117,6 +117,16 @@ func migration037(t *testing.T) string {
 // TestTriggersWatchEveryBucketColumn: an update to any column the buckets
 // read must mark the hour dirty, so the UPDATE trigger's WHEN clause must
 // list it. request_id is read by the request count.
+// The SQL keeps its own copies of the lrc qualify rule (multi-request list);
+// they must match the Go predicate.
+func TestMigrationQualifyMatchesGo(t *testing.T) {
+	body := migration037(t)
+	want := strings.ReplaceAll(lrcSource.qualify, lrcSource.alias+".", "")
+	if got := strings.Count(body, want); got < 2 {
+		t.Fatalf("migration 037 has %d copies of the lrc qualify rule %q, want 2 (sync function and install)", got, want)
+	}
+}
+
 func TestTriggersWatchEveryBucketColumn(t *testing.T) {
 	body := migration037(t)
 	for _, src := range []hourlySource{lrcSource, routedSource} {

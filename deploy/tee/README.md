@@ -93,7 +93,12 @@ Limits of the gate:
   there is no drain and no stop order, and in-flight requests are cut when the
   VM goes down. Never use it to take a serving CVM out of rotation.
 - **Stop time.** The worst-case ordered stop is Caddy's 60 s, then the
-  gateway's drain.
+  gateway's drain. Caddy closes a request still running at 60 s. WebSockets
+  (`/ws/provider`) close when Caddy stops, and providers reconnect.
+- **tee-router must start.** The gateway waits for the tee-router container
+  to start, so if compose cannot start tee-router at all, the gateway and
+  Caddy stay down too. A tee-router that starts and later crashes does not
+  block them.
 - **Boot only.** If the gateway crashes after Caddy has started, Caddy keeps
   listening and answers 502 until the gateway is back.
 - **Routes outside the gateway.** `/ws/provider`, `/_relay/*` and

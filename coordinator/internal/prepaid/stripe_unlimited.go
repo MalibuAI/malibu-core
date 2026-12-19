@@ -697,11 +697,12 @@ func (s *Service) handleUnlimitedInvoiceFailed(ctx context.Context, eventID, inv
 const unlimitedTrialRenewalTimeout = 6 * time.Second
 
 // trialRenewalInvoice reports whether inv is the first renewal of an
-// Unlimited trial subscription that Stripe still shows active: the
+// Unlimited trial subscription that Stripe still shows live (active, or
+// trialing if the invoice event is read before the status change): the
 // subscription_cycle invoice whose recurring period starts where the trial
 // ended, in a shape invoice.paid can mint (USD, one page of lines).
 func trialRenewalInvoice(inv stripeInvoice, st stripeSubscription) bool {
-	if inv.BillingReason != "subscription_cycle" || inv.Subscription != st.ID || st.Status != "active" || st.TrialEnd <= 0 ||
+	if inv.BillingReason != "subscription_cycle" || inv.Subscription != st.ID || (st.Status != "active" && st.Status != "trialing") || st.TrialEnd <= 0 ||
 		unlimitedSubscriptionMode(st) != billing.UnlimitedModeTrial || !strings.EqualFold(inv.Currency, "usd") || inv.Lines.HasMore {
 		return false
 	}

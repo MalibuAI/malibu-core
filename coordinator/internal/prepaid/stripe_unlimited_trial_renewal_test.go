@@ -183,6 +183,18 @@ func TestUnlimitedTrialRenewalOutOfOrderAndTransientFailure(t *testing.T) {
 			t.Fatal("no access while the renewal is unpaid")
 		}
 	})
+	t.Run("subscription still trialing when the event is read", func(t *testing.T) {
+		svc, _, fake, now, _ := startGrantedTrial(t)
+		fake.mu.Lock()
+		fake.subs["sub_t"]["status"] = "trialing"
+		fake.mu.Unlock()
+		if rec := postStripeEvent(t, svc, *now, "evt_created", "invoice.created", map[string]any{"id": "in_renew"}); rec.Code != 200 {
+			t.Fatalf("%d", rec.Code)
+		}
+		if f, p := fake.invoiceCalls(); f != 1 || p != 1 {
+			t.Fatalf("finalize=%d pay=%d", f, p)
+		}
+	})
 	t.Run("stripe already shows the subscription canceled", func(t *testing.T) {
 		svc, _, fake, now, _ := startGrantedTrial(t)
 		fake.mu.Lock()
@@ -278,6 +290,25 @@ func TestUnlimitedInvoiceCreatedLeavesOtherInvoicesAlone(t *testing.T) {
 		}
 		if f, p := fake.invoiceCalls(); f != 0 || p != 0 {
 			t.Fatalf("canceled subscription charged early: finalize=%d pay=%d", f, p)
+		}
+	})
+	t.Run("trial first invoice", func(t *testing.T) {
+		svc, store, fake, now := newUnlimitedTestService(t)
+		end := now.Add(24 * time.Hour)
+		fake.addSub("sub_f", "acct_f", "trial", "trialing", 1, *now, end)
+		fake.addInvoice("in_f", "sub_f", "acct_f", "pi_f", "trial", "fp_f", billing.UnlimitedTrialFeeCents, 1, *now, end)
+		rec := postStripeEvent(t, svc, *now, "evt_f", "invoice.created", map[string]any{"id": "in_f"})
+		if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"ignored":true`) {
+			t.Fatalf("%d %s", rec.Code, rec.Body)
+		}
+		if f, p := fake.invoiceCalls(); f != 0 || p != 0 {
+			t.Fatalf("finalize=%d pay=%d", f, p)
+		}
+		if g, err := store.GetUnlimitedInvoiceGrant(context.Background(), "in_f"); err != nil || g.Found {
+			t.Fatalf("invoice.created must record nothing: %+v %v", g, err)
+		}
+		if st := unlimitedActive(t, store, "acct_f", *now); st.Active || st.SubscriptionStatus != "" {
+			t.Fatalf("invoice.created must change no state: %+v", st)
 		}
 	})
 	t.Run("not unlimited", func(t *testing.T) {

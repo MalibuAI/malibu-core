@@ -550,6 +550,7 @@ func (s *Service) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 			writeUnlimitedEventResult(w, res)
 			return
 		}
+		// Not an Unlimited event (no other path handles these types).
 		writeJSON(w, http.StatusOK, map[string]any{"received": true, "ignored": true})
 
 	default:

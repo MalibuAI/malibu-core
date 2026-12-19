@@ -19,6 +19,7 @@ import (
 	"github.com/augstar/macprovider-gateway/internal/dbimport"
 	"github.com/augstar/macprovider-gateway/internal/instance"
 	"github.com/augstar/macprovider-gateway/internal/outbound"
+	"github.com/augstar/macprovider-gateway/internal/replica"
 	"github.com/augstar/macprovider-gateway/internal/router"
 	"github.com/augstar/macprovider-gateway/internal/settlement/journal"
 	"github.com/augstar/macprovider-gateway/internal/storage"
@@ -108,6 +109,44 @@ func main() {
 		slog.Error("invalid runtime options", "error", err)
 		os.Exit(1)
 	}
+	repl, err := resolveReplicationOptions(os.Getenv)
+	if err != nil {
+		slog.Error("invalid replication options", "error", err)
+		os.Exit(1)
+	}
+	// The seed stays in repl only; nothing this process starts inherits it.
+	_ = os.Unsetenv(envPeerKeySeed)
+	_ = os.Unsetenv(envPeerKeySeedPrevious)
+	if err := validateReplicationRole(repl, opts.Instance); err != nil {
+		slog.Error("invalid replication options", "error", err)
+		os.Exit(1)
+	}
+	var replDBs map[string]string
+	if repl.Role != roleOff {
+		if replDBs, err = replicaDatabases(&cfg); err != nil {
+			slog.Error("invalid replication options", "error", err)
+			os.Exit(1)
+		}
+	}
+	if repl.Role == roleStandby {
+		// A standby never opens the store (that would migrate the copy),
+		// takes no instance lock and starts no listener for buyers.
+		if *checkOnly {
+			for name, p := range replDBs {
+				if err := replica.CheckCopy(p); err != nil {
+					slog.Error("replication standby: copy cannot be followed", "db", name, "error", err)
+					os.Exit(1)
+				}
+			}
+			slog.Info("replication standby: options valid", "peer", repl.PeerURL, "databases", len(replDBs))
+			return
+		}
+		os.Exit(runStandby(ctx, repl, replDBs))
+	}
+	if err := refuseStandbyCopies(localDatabases(&cfg)); err != nil {
+		slog.Error("refusing to open a standby copy", "error", err)
+		os.Exit(1)
+	}
 	journalDir := instance.JournalDir(cfg.SettlementJournalDir(), opts.Instance)
 	if !*checkOnly {
 		// Taken first and released last (defer order): holding it is what
@@ -184,6 +223,17 @@ func main() {
 	if *checkOnly {
 		return
 	}
+	// Before any background loop writes: StartGeneration writes the database
+	// header once.
+	replSources := map[string]*replica.Source{}
+	if repl.Role == rolePrimary {
+		src, err := startSource("gateway", replDBs["gateway"])
+		if err != nil {
+			slog.Error("replication primary: start failed", "error", err)
+			os.Exit(1)
+		}
+		replSources["gateway"] = src
+	}
 
 	go runReservationReaper(ctx, store, time.Duration(cfg.Quotas.ReaperIntervalHours)*time.Hour)
 	go runOAuthStatePruner(ctx, store, time.Minute)
@@ -211,7 +261,21 @@ func main() {
 		sm, stopSeller, err := openSellerMarket(ctx, cfg, coordinatorClient)
 		if err != nil {
 			slog.Error("CRITICAL seller marketplace startup check failed; seller API and routing stay off", "error", err)
+			if repl.Role == rolePrimary {
+				// The standby asking for it gets 404 and stops: an operator
+				// must look at the seller DB before it is copied.
+				slog.Error("replication primary: seller database not served", "db_path", cfg.SellerMarketplace.DBPath)
+			}
 		} else {
+			if repl.Role == rolePrimary {
+				src, err := startSource("seller", replDBs["seller"])
+				if err != nil {
+					slog.Error("replication primary: start failed", "error", err)
+					stopSeller()
+					os.Exit(1)
+				}
+				replSources["seller"] = src
+			}
 			gatewayRouter.SetSellerMarket(sm)
 			gatewayRouter.StartSellerReportWorker(ctx, sm)
 			defer func() {
@@ -318,6 +382,16 @@ func main() {
 	}
 	if cfg.RuntimePolicy.Enabled {
 		go gatewayRouter.RunRuntimePolicyPoller(ctx)
+	}
+	if repl.Role == rolePrimary {
+		peerServer, err := startPeerServer(repl, replSources)
+		if err != nil {
+			slog.Error("replication primary: start peer listener failed", "error", err)
+			os.Exit(1)
+		}
+		// Closed after the HTTP drain (defer order): a pass cut by the close
+		// rolls back on the standby, and the next primary serves the next.
+		defer func() { _ = peerServer.Close() }()
 	}
 	httpServer := newHTTPServer(opts.listenAddress(cfg), withWriteStallDeadline(gatewayRouter.Handler(), writeStall))
 	var listenFailed atomic.Bool

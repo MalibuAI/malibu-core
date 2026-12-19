@@ -171,7 +171,7 @@ func (f *fakeUnlimitedStripe) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 				stripeErr(http.StatusBadRequest, "invalid_request_error", "invoice_not_editable")
 				return
 			}
-			inv["status"], inv["payment_intent"] = "open", "pi_"+parts[2]
+			inv["status"], inv["payment_intent"], inv["auto_advance"] = "open", "pi_"+parts[2], form.Get("auto_advance") == "true"
 			write(inv)
 			return
 		}
@@ -223,6 +223,7 @@ func (f *fakeUnlimitedStripe) addSub(id, account, mode, status string, qty int, 
 	defer f.mu.Unlock()
 	f.subs[id] = map[string]any{
 		"id": id, "status": status, "customer": "cus_" + account, "cancel_at_period_end": false,
+		"collection_method": "charge_automatically", "pause_collection": nil,
 		"current_period_start": start.Unix(), "current_period_end": end.Unix(), "trial_end": 0,
 		"metadata": map[string]any{"account_id": account, "malibu_product": "unlimited", "mode": mode},
 		"items":    map[string]any{"data": []any{map[string]any{"id": "si_" + id, "quantity": qty, "price": map[string]any{"id": "price_month"}}}},
@@ -265,6 +266,7 @@ func (f *fakeUnlimitedStripe) addDraftRenewal(id, sub, account string, cents int
 	f.invoices[id] = map[string]any{
 		"id": id, "status": "draft", "paid": false, "customer": "cus_" + account, "subscription": sub, "payment_intent": nil,
 		"billing_reason": "subscription_cycle", "currency": "usd", "amount_paid": 0, "amount_due": cents, "attempt_count": 0, "charge": nil,
+		"auto_advance": true, "collection_method": "charge_automatically",
 		"lines": map[string]any{"data": []any{map[string]any{"amount": cents, "quantity": 1, "proration": false, "period": map[string]any{"start": start.Unix(), "end": end.Unix()}, "price": map[string]any{"id": "price_month", "recurring": map[string]any{"interval": "month"}}}}, "has_more": false},
 	}
 }

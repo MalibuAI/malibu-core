@@ -703,12 +703,19 @@ var unlimitedRenewalChargeTimeout = 6 * time.Second
 // line starting at the subscription's current period start. The subscription
 // must be active and not set to cancel at period end; a trial conversion read
 // before Stripe moves it off trialing counts when the line starts at the
-// trial end. Past-due, unpaid, paused, canceled and incomplete subscriptions
-// keep Stripe's schedule, as do first invoices and seat (subscription_update)
-// invoices.
+// trial end. Stripe must be due to charge the invoice itself: automatic
+// collection on the subscription and the invoice, no paused payment
+// collection, and auto_advance on, so the early charge only moves a charge
+// Stripe would make anyway. Past-due, unpaid, paused, canceled and incomplete
+// subscriptions keep Stripe's schedule, as do first invoices and seat
+// (subscription_update) invoices.
 func renewalInvoice(inv stripeInvoice, st stripeSubscription) bool {
 	if inv.BillingReason != "subscription_cycle" || inv.Subscription != st.ID || st.CancelAtPeriodEnd ||
 		!strings.EqualFold(inv.Currency, "usd") || inv.Lines.HasMore {
+		return false
+	}
+	if st.CollectionMethod != "charge_automatically" || inv.CollectionMethod != "charge_automatically" || !inv.AutoAdvance ||
+		(len(st.PauseCollection) > 0 && string(st.PauseCollection) != "null") {
 		return false
 	}
 	var start int64
@@ -775,6 +782,9 @@ func (s *Service) handleUnlimitedInvoiceCreated(ctx context.Context, eventID, in
 		return unlimitedEventResult{}
 	}
 	if !renewalInvoice(inv, st) {
+		// Left to Stripe's schedule (about an hour later). Logged so a check
+		// that stops matching every renewal is visible.
+		s.cfg.Logger.Info().Str("event_id", eventID).Str("invoice_id", inv.ID).Str("subscription_id", st.ID).Str("status", st.Status).Bool("cancel_at_period_end", st.CancelAtPeriodEnd).Str("invoice_status", inv.Status).Msg("unlimited webhook: renewal left to Stripe's schedule")
 		return done
 	}
 	row, found, err := us.GetUnlimitedSubscriptionByID(ctx, st.ID)

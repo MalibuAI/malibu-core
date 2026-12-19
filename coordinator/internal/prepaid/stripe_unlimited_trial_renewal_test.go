@@ -186,7 +186,8 @@ func TestUnlimitedTrialRenewalOutOfOrderAndTransientFailure(t *testing.T) {
 	t.Run("subscription still trialing when the event is read", func(t *testing.T) {
 		svc, _, fake, now, _ := startGrantedTrial(t)
 		fake.mu.Lock()
-		fake.subs["sub_t"]["status"] = "trialing"
+		// Before the status change Stripe still shows the trial period.
+		fake.subs["sub_t"]["status"], fake.subs["sub_t"]["current_period_start"] = "trialing", now.Add(-24*time.Hour).Unix()
 		fake.mu.Unlock()
 		if rec := postStripeEvent(t, svc, *now, "evt_created", "invoice.created", map[string]any{"id": "in_renew"}); rec.Code != 200 {
 			t.Fatalf("%d", rec.Code)

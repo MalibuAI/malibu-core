@@ -123,7 +123,26 @@ func TestUnlimitedRenewalNotChargedEarly(t *testing.T) {
 		{"incomplete", func(f *fakeUnlimitedStripe) { f.subs["sub_r"]["status"] = "incomplete" }},
 		{"paused", func(f *fakeUnlimitedStripe) { f.subs["sub_r"]["status"] = "paused" }},
 		{"subscription not yet in the new period", func(f *fakeUnlimitedStripe) {
-			f.subs["sub_r"]["current_period_start"] = f.subs["sub_r"]["current_period_start"].(int64) - 1
+			// Stripe still shows the period that just ended.
+			start, end := f.subs["sub_r"]["current_period_start"].(int64), f.subs["sub_r"]["current_period_end"].(int64)
+			f.subs["sub_r"]["current_period_start"], f.subs["sub_r"]["current_period_end"] = start-(end-start), start
+		}},
+		{"draft for an earlier period", func(f *fakeUnlimitedStripe) {
+			line := f.invoices["in_r2"]["lines"].(map[string]any)["data"].([]any)[0].(map[string]any)
+			p := line["period"].(map[string]any)
+			p["start"] = p["start"].(int64) - 30*24*3600
+		}},
+		{"payment collection paused", func(f *fakeUnlimitedStripe) {
+			f.subs["sub_r"]["pause_collection"] = map[string]any{"behavior": "keep_as_draft"}
+		}},
+		{"auto advance off on the draft", func(f *fakeUnlimitedStripe) { f.invoices["in_r2"]["auto_advance"] = false }},
+		{"subscription sends invoices", func(f *fakeUnlimitedStripe) { f.subs["sub_r"]["collection_method"] = "send_invoice" }},
+		{"invoice sent for manual payment", func(f *fakeUnlimitedStripe) { f.invoices["in_r2"]["collection_method"] = "send_invoice" }},
+		{"stripe already attempted the open invoice", func(f *fakeUnlimitedStripe) {
+			f.invoices["in_r2"]["status"], f.invoices["in_r2"]["attempt_count"] = "open", 1
+		}},
+		{"ledger row on another account", func(f *fakeUnlimitedStripe) {
+			f.subs["sub_r"]["metadata"].(map[string]any)["account_id"] = "acct_other"
 		}},
 		{"not unlimited", func(f *fakeUnlimitedStripe) { f.subs["sub_r"]["metadata"] = map[string]any{} }},
 		{"other subscription on the invoice", func(f *fakeUnlimitedStripe) {
@@ -167,4 +186,30 @@ func TestUnlimitedRenewalNotChargedEarly(t *testing.T) {
 			t.Fatalf("ledger-canceled subscription charged early: finalize=%d pay=%d", f, p)
 		}
 	})
+}
+
+// TestUnlimitedRenewalStripeCollectsAfterFailedEarlyCharge: when the early
+// finalize fails, Stripe still finalizes and charges the renewal on its own
+// schedule, and invoice.paid records it as before.
+func TestUnlimitedRenewalStripeCollectsAfterFailedEarlyCharge(t *testing.T) {
+	svc, store, fake, now, next := startPaidRenewal(t, billing.UnlimitedModeMonthly)
+	fake.mu.Lock()
+	fake.failFinalize = 1
+	fake.mu.Unlock()
+	if rec := postStripeEvent(t, svc, *now, "evt_c", "invoice.created", map[string]any{"id": "in_r2"}); rec.Code != 200 {
+		t.Fatalf("invoice.created %d %s", rec.Code, rec.Body)
+	}
+	if f, p := fake.invoiceCalls(); f != 1 || p != 0 {
+		t.Fatalf("finalize=%d pay=%d want 1/0", f, p)
+	}
+	fake.mu.Lock()
+	inv := fake.invoices["in_r2"]
+	inv["status"], inv["paid"], inv["amount_paid"], inv["payment_intent"] = "paid", true, inv["amount_due"], "pi_r2"
+	fake.mu.Unlock()
+	if rec := postStripeEvent(t, svc, *now, "evt_r2", "invoice.paid", map[string]any{"id": "in_r2"}); rec.Code != 200 {
+		t.Fatalf("invoice.paid %d %s", rec.Code, rec.Body)
+	}
+	if st := unlimitedActive(t, store, "acct_r", *now); !st.Active || st.PaidThroughUTC != next.UTC().Format(time.RFC3339) {
+		t.Fatalf("after Stripe collected: %+v", st)
+	}
 }

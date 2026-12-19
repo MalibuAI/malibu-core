@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/augstar/macprovider-gateway/internal/config"
 )
@@ -15,13 +16,17 @@ import (
 // never holds back renewal finalization during a coordinator outage; every
 // other event still gets 503 so Stripe retries it.
 func TestStripeWebhookCoordinatorUnavailable(t *testing.T) {
-	var mode atomic.Value // "503" or "down"
+	var mode atomic.Value // "503", "down" or "stall"
 	mode.Store("503")
 	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		jsonHeader := http.Header{"Content-Type": []string{"application/json"}}
 		if r.URL.Path == "/internal/prepaid/stripe/webhook" {
-			if mode.Load() == "down" {
+			switch mode.Load() {
+			case "down":
 				return nil, errors.New("connection refused")
+			case "stall":
+				<-r.Context().Done()
+				return nil, r.Context().Err()
 			}
 			return responseWithBody(http.StatusServiceUnavailable, jsonHeader, `{"error":{"code":"stripe_unavailable"}}`), nil
 		}
@@ -34,6 +39,13 @@ func TestStripeWebhookCoordinatorUnavailable(t *testing.T) {
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
 		return rec
+	}
+	old := stripeInvoiceCreatedTimeout
+	stripeInvoiceCreatedTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { stripeInvoiceCreatedTimeout = old })
+	mode.Store("stall")
+	if rec := post(`{"id":"evt_c","type":"invoice.created"}`); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"deferred":true`) {
+		t.Fatalf("stalled coordinator: invoice.created = %d %s", rec.Code, rec.Body)
 	}
 	for _, m := range []string{"503", "down"} {
 		mode.Store(m)

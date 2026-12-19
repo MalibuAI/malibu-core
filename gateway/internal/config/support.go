@@ -27,8 +27,12 @@ type SupportConfig struct {
 	ConsoleBaseURL string `yaml:"console_base_url"`
 }
 
-// MinSupportWebhookSecretBytes is the shortest accepted support webhook HMAC secret.
-const MinSupportWebhookSecretBytes = 32
+const (
+	// MinSupportWebhookSecretBytes is the shortest accepted support webhook HMAC secret.
+	MinSupportWebhookSecretBytes = 32
+	// MinSupportAgentTokenBytes is the shortest accepted support agent bearer token.
+	MinSupportAgentTokenBytes = 32
+)
 
 func DefaultSupportConfig() SupportConfig {
 	return SupportConfig{
@@ -77,8 +81,8 @@ func (s SupportConfig) validate() error {
 	if strings.HasPrefix(s.AgentToken, "env:") {
 		return fmt.Errorf("support.agent_token contains unresolved env: reference")
 	}
-	if s.AgentToken != "" && len(s.AgentToken) < MinSupportWebhookSecretBytes {
-		return fmt.Errorf("support.agent_token must be at least %d bytes", MinSupportWebhookSecretBytes)
+	if s.AgentToken != "" && len(s.AgentToken) < MinSupportAgentTokenBytes {
+		return fmt.Errorf("support.agent_token must be at least %d bytes", MinSupportAgentTokenBytes)
 	}
 	if s.ConsoleBaseURL != "" {
 		if err := requireHTTPSURL("support.console_base_url", s.ConsoleBaseURL); err != nil {

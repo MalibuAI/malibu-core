@@ -44,14 +44,18 @@ func TestSupportTicketLifecycleAndIsolation(t *testing.T) {
 		t.Fatalf("cross-account read err=%v, want ErrNotFound", err)
 	}
 
-	// Internal note is hidden from buyer reads, visible on admin reads.
+	// Internal note is hidden from buyer reads, visible on admin reads, and leaves updated_at unchanged.
 	note := storage.SupportTicketMessage{
 		MessageID: "tmsg_note", SenderRole: "agent", SenderLabel: "Agent", Body: "internal triage digest", CreatedAt: now.Add(time.Second),
 	}
-	if _, _, err := s.AdminPatchSupportTicket(ctx, storage.SupportAdminPatchParams{
+	afterNote, _, err := s.AdminPatchSupportTicket(ctx, storage.SupportAdminPatchParams{
 		TicketID: "tkt_a1", InternalNote: &note, Now: now.Add(time.Second),
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatalf("AdminPatchSupportTicket note: %v", err)
+	}
+	if !afterNote.UpdatedAt.Equal(now) {
+		t.Fatalf("note-only patch mutated updated_at: got %v, want %v", afterNote.UpdatedAt, now)
 	}
 	_, buyerMsgs, err := s.GetSupportTicketByAccount(ctx, "tkt_a1", "acct_a")
 	if err != nil {
@@ -169,6 +173,16 @@ func TestSupportTicketLifecycleAndIsolation(t *testing.T) {
 		TicketID: "tkt_esc", Status: "resolved", RequireOperatorForReopen: true, Now: now.Add(10 * time.Second),
 	}); !errors.Is(err, storage.ErrSupportHumanTakeover) {
 		t.Fatalf("agent patch human_only status change err=%v, want ErrSupportHumanTakeover", err)
+	}
+	if _, _, err := s.AdminPatchSupportTicket(ctx, storage.SupportAdminPatchParams{
+		TicketID: "tkt_esc", Priority: "low", RequireOperatorForReopen: true, Now: now.Add(10 * time.Second),
+	}); !errors.Is(err, storage.ErrSupportHumanTakeover) {
+		t.Fatalf("agent patch human_only priority change err=%v, want ErrSupportHumanTakeover", err)
+	}
+	if _, _, err := s.AdminPatchSupportTicket(ctx, storage.SupportAdminPatchParams{
+		TicketID: "tkt_esc", Category: "other", RequireOperatorForReopen: true, Now: now.Add(10 * time.Second),
+	}); !errors.Is(err, storage.ErrSupportHumanTakeover) {
+		t.Fatalf("agent patch human_only category change err=%v, want ErrSupportHumanTakeover", err)
 	}
 
 	// Agent reply cannot set handler_mode away from human_only, close, or override escalation lock.

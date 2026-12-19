@@ -168,6 +168,13 @@ func (s *Store) CreateSupportTicket(ctx context.Context, ticket storage.SupportT
 	if ticket.Status == "" {
 		ticket.Status = "open"
 	}
+	if ticket.Channel != "web_chat" && ticket.Channel != "console_chat" && ticket.Channel != "console_ticket" && ticket.Channel != "email" {
+		return errors.New("invalid support ticket channel")
+	}
+	if !validSupportCategories[ticket.Category] || !validSupportStatuses[ticket.Status] ||
+		!validSupportPriorities[ticket.Priority] || !validSupportHandlerModes[ticket.HandlerMode] {
+		return errors.New("invalid support ticket field")
+	}
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO support_tickets (`+supportTicketColumns+`)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -700,6 +707,8 @@ func (s *Store) AdminReplySupportTicket(ctx context.Context, p storage.SupportAd
 		return storage.SupportTicket{}, storage.SupportTicketMessage{}, err
 	}
 
+	// Note: operator-initiated reopens (explicit NextStatus on a closed ticket)
+	// intentionally bypass maxOpenPerAccount so humans can always follow up.
 	nextStatus := ticket.Status
 	if p.NextStatus != "" {
 		nextStatus = p.NextStatus
@@ -780,7 +789,10 @@ func (s *Store) AdminPatchSupportTicket(ctx context.Context, p storage.SupportAd
 		return storage.SupportTicket{}, nil, storage.ErrSupportHumanTakeover
 	}
 	if p.RequireOperatorForReopen && ticket.HandlerMode == "human_only" &&
-		((p.HandlerMode != "" && p.HandlerMode != "human_only") || (p.Status != "" && p.Status != ticket.Status)) {
+		((p.HandlerMode != "" && p.HandlerMode != "human_only") || (p.Status != "" && p.Status != ticket.Status) || p.Priority != "" || p.Category != "") {
+		return storage.SupportTicket{}, nil, storage.ErrSupportHumanTakeover
+	}
+	if p.RequireOperatorForReopen && ticket.Status == "escalated" && (p.Priority != "" || p.Category != "") {
 		return storage.SupportTicket{}, nil, storage.ErrSupportHumanTakeover
 	}
 	if p.RequireOperatorForReopen && p.Status == "escalated" && p.HandlerMode != "" && p.HandlerMode != "human_only" {

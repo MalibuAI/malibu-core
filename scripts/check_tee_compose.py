@@ -179,13 +179,21 @@ EXPECTED_DEPENDS_ON = {
         "config-init": {"condition": "service_completed_successfully", "restart": True},
         "gateway": {"condition": "service_started"},
     },
+    # tee-router: compose stops the gateway (and caddy before it) first, so
+    # in-flight sealed requests keep their tee-router until the gateway exits.
     "gateway": {
         "config-init": {"condition": "service_completed_successfully", "restart": True},
         "db-import": {"condition": "service_completed_successfully"},
         "netns": {"condition": "service_started"},
+        "tee-router": {"condition": "service_started"},
     },
     "tee-router": {"netns": {"condition": "service_started"}},
     "db-import": {"config-init": {"condition": "service_completed_successfully"}},
+}
+PROD_CADDY_DEPENDS_ON = {
+    "config-init": {"condition": "service_completed_successfully", "restart": True},
+    "gateway": {"condition": "service_started"},
+    "netns": {"condition": "service_started"},
 }
 EXPECTED_SECURITY_OPT = {
     "config-init": [NNP],
@@ -335,7 +343,7 @@ DB_IMPORT_ENV = set(DB_IMPORT_OPTIONAL_ENV)
 # value cannot slip past a check that reads only part of a service. A
 # reviewed prod change updates the hash in the same PR:
 #   python3 scripts/check_tee_compose.py --print-expected prod-hash
-PROD_CANONICAL_SHA256 = "e023f23e39550d97f2d4b8a54e444bbc26f007a1011a2458708307554bdfdb94"
+PROD_CANONICAL_SHA256 = "5e0a3716ad510c9f28d00a86b9f2fc3631539c4e5da8a0c08d237440cbe8f757"
 PROD_SEALED_ONLY_LINES = "features:\n  ehbp:\n    tee_sealed_only: true\n"
 PRELAUNCH_BEGIN = "cat >\"$malibu_tmp\" <<'MALIBU_SECCOMP_PROFILE_EOF' || malibu_fail \"write $malibu_tmp\"\n"
 PRELAUNCH_END = "\nMALIBU_SECCOMP_PROFILE_EOF\n"
@@ -1525,6 +1533,8 @@ services:
         condition: service_completed_successfully
       netns:
         condition: service_started
+      tee-router:
+        condition: service_started
     network_mode: service:netns
     stop_grace_period: 75s
     environment:
@@ -1915,6 +1925,19 @@ def check_compose_escapes(name: str, compose_text: str) -> list[str]:
     return errors
 
 
+def _global_grace_ok(caddyfile: str) -> bool:
+    """The template opens with the global block (`{` ... `}` at column 0): it
+    must hold `grace_period CADDY_GRACE_PERIOD` once, and no other line of the
+    template may set grace_period."""
+    lines = caddyfile.split("\n")
+    if not lines or lines[0] != "{" or "}" not in lines:
+        return False
+    end = lines.index("}")
+    want = f"    grace_period {CADDY_GRACE_PERIOD}"
+    hits = [i for i, line in enumerate(lines) if line.strip().startswith("grace_period")]
+    return len(hits) == 1 and 0 < hits[0] < end and lines[hits[0]] == want
+
+
 def check_prod(
     prod_compose: dict[str, Any] | None,
     prod_compose_text: str,
@@ -1974,10 +1997,14 @@ def check_prod(
             errors.append(f"docker-compose.prod.yaml: {name}: command must be exactly {want}")
     if services["caddy"].get("command") != PROD_CADDY_COMMAND:
         errors.append(f"docker-compose.prod.yaml: caddy: command must be exactly {PROD_CADDY_COMMAND}")
-    if "gateway" not in (services["caddy"].get("depends_on") or {}):
-        errors.append("docker-compose.prod.yaml: caddy: must depend on gateway (compose stops caddy first)")
+    if services["caddy"].get("depends_on") != PROD_CADDY_DEPENDS_ON:
+        errors.append(f"docker-compose.prod.yaml: caddy: depends_on must be exactly {PROD_CADDY_DEPENDS_ON} "
+                      "(compose stops caddy before the gateway)")
+    if services["gateway"].get("depends_on") != EXPECTED_DEPENDS_ON["gateway"]:
+        errors.append(f"docker-compose.prod.yaml: gateway: depends_on must be exactly {EXPECTED_DEPENDS_ON['gateway']} "
+                      "(compose stops the gateway before tee-router)")
     prod_caddyfile = (prod_compose.get("x-malibu-templates") or {}).get("caddyfile") or ""
-    if not re.search(r"^    grace_period " + re.escape(CADDY_GRACE_PERIOD) + r"$", prod_caddyfile, re.M):
+    if not _global_grace_ok(prod_caddyfile):
         errors.append(f"docker-compose.prod.yaml: Caddyfile: `grace_period {CADDY_GRACE_PERIOD}` is required in the global block")
     templates_keys = set(prod_compose.get("x-malibu-templates") or {})
     if templates_keys != {"gateway_yaml", "caddyfile"}:

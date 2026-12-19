@@ -70,8 +70,41 @@ client --TLS--> Phala gateway --PROXY v2 + plain HTTP--> caddy :8080 (published,
      gateway, which is still running.
   3. Then the gateway gets SIGTERM and runs its own drain.
   Each service stays inside its own `stop_grace_period: 75s`.
-- `scripts/check_tee_compose.py` pins the wait command, the dependency and the
-  grace period in both compose files.
+- The gateway depends on tee-router, so tee-router stops last. It keeps
+  serving sealed requests until the gateway has exited.
+- `scripts/check_tee_compose.py` pins the wait command, both dependencies and
+  the grace period in both compose files.
+
+Limits of the gate:
+
+- **Published ports.** Docker publishes the ports as soon as the container
+  starts, even while Caddy is still waiting. This was measured with two
+  replicas of a test app:
+  - the Phala gateway's connect race skipped the replica whose port was
+    published with nothing listening, refusing no requests;
+  - traffic spread across both replicas only once its process listened.
+- **Stop order.** The order holds when the platform stops the app through
+  compose, which is what an in-place update (`phala deploy --cvm-id`) does.
+  Measured:
+  - the front container got SIGTERM first;
+  - the container behind it got SIGTERM only after the front had exited;
+  - the platform waited longer than the 75 s stop grace before killing.
+- **`phala cvms stop` is a power-off.** It sends no SIGTERM to any container:
+  there is no drain and no stop order, and in-flight requests are cut when the
+  VM goes down. Never use it to take a serving CVM out of rotation.
+- **Stop time.** The worst-case ordered stop is Caddy's 60 s, then the
+  gateway's drain.
+- **Boot only.** If the gateway crashes after Caddy has started, Caddy keeps
+  listening and answers 502 until the gateway is back.
+- **Routes outside the gateway.** `/ws/provider`, `/_relay/*` and
+  `/v1/stats/router.json` go straight upstream, but they also wait for the
+  gateway. A gateway that cannot boot keeps them down on that CVM.
+- **tee-router readiness is not checked.** Caddy cannot reach tee-router's
+  loopback listener. Sealed requests can fail for the few seconds tee-router
+  needs to start after the gateway is up.
+- **The wait has no limit and logs nothing** (logging driver `none`). A
+  gateway that never becomes healthy shows up only as a CVM that refuses
+  connections.
 
 ### Shared network namespace (`netns`)
 

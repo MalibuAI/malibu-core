@@ -298,6 +298,8 @@ services:
         condition: service_completed_successfully
       netns:
         condition: service_started
+      tee-router:
+        condition: service_started
     network_mode: service:netns
     stop_grace_period: 75s
     environment:

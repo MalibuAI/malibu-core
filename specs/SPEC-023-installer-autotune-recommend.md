@@ -11,7 +11,8 @@ lockstep: SPEC-005 v0.6.9 (SPEC-005-R011 money-table owner; SPEC-005-R013 price-
 - **v0.22.65 (2026-12-19)** — Rollback targets published before the
   v0.22.63 weight-separation rule. `verify-directory --rollback-target` judges
   an already-live release as a rollback target; `--allow-expired-tier2`, which
-  is only ever passed for an already-live release, implies it. A signed
+  is only passed for a release that is already live or was already strictly
+  verified before going live, implies it. A signed
   artifact feed pinned by the sha256 of its exact bytes in
   `ROLLBACK_SEPARATION_GRANDFATHER_RELEASES` (`scripts/catalog-release.py`,
   each pin naming its release-ledger row) is then waived from the separation

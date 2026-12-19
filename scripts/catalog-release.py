@@ -6982,9 +6982,10 @@ def verify_directory(
     signed_feeds = [(candidate_path, candidate), (demand_path, demand), (rate_card_path, rate_card), (cb_policy_path, cb_policy)]
     if artifact_path.exists():
         artifacts = artifact_path.read_bytes()
-        # --allow-expired-tier2 is only ever passed for an already-live release
-        # (the deploy's live check, the pricing-recovery helper), so it judges
-        # the release as a rollback target too.
+        # --allow-expired-tier2 is only passed for a release that is already live
+        # or already strictly verified before going live (the deploy's live
+        # check; the pricing-recovery helper's terminal side), so it judges the
+        # release as a rollback target too.
         artifact_obj = validate_artifact_feed(
             artifacts, candidate, candidate_obj, rollback_target=rollback_target or allow_expired_tier2
         )

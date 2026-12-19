@@ -57,6 +57,7 @@ func TestEmbeddedMigrationsLoad(t *testing.T) {
 		{34, "app_attest_key_rotation"},
 		{35, "routed_billing_charges"},
 		{36, "flop_partner_campaign"},
+		{37, "stats_rollup_hourly_buckets"},
 	}
 	if len(all) != len(want) {
 		t.Fatalf("got %d migrations, want %d", len(all), len(want))
@@ -1185,4 +1186,46 @@ func TestFlopPartnerCampaignMigrationShape(t *testing.T) {
 	} {
 		mustNotContain(t, body, forbidden, "FLOP tables must stay isolated from stats_reader and rewards_writer")
 	}
+}
+
+func TestStatsRollupHourlyBucketsMigrationShape(t *testing.T) {
+	all, err := All()
+	if err != nil {
+		t.Fatalf("All() error: %v", err)
+	}
+	var body string
+	for _, m := range all {
+		if m.Version == 37 {
+			body = m.SQL
+			break
+		}
+	}
+	if body == "" {
+		t.Fatal("migration 037 missing")
+	}
+	for _, want := range []string{
+		"CREATE TABLE IF NOT EXISTS stats_lrc_hourly",
+		"CREATE TABLE IF NOT EXISTS stats_routed_hourly",
+		"CREATE TABLE IF NOT EXISTS stats_rollup_hourly_dirty",
+		"idx_stats_late_events_source_billing_row",
+		"idx_lrc_mirror_ts",
+		"idx_lrc_mirror_changed_at",
+		// The dirty mark must lock an existing dirty row (refresh handshake).
+		"ON CONFLICT (source, hour_start) DO UPDATE",
+		"CREATE TRIGGER stats_lrc_hourly_dirty_ins_del",
+		"CREATE TRIGGER stats_lrc_hourly_dirty_upd",
+		"CREATE TRIGGER stats_routed_hourly_dirty_ins_del",
+		"CREATE TRIGGER stats_routed_hourly_dirty_upd",
+		"OLD.quarantined IS DISTINCT FROM NEW.quarantined",
+		"OLD.fault_flag IS DISTINCT FROM NEW.fault_flag",
+		"OLD.settle_reason IS DISTINCT FROM NEW.settle_reason",
+		"REVOKE ALL ON FUNCTION stats_rollup_install_hourly_buckets() FROM PUBLIC",
+		"GRANT SELECT, INSERT, DELETE ON stats_lrc_hourly TO stats_rollup",
+		"GRANT SELECT, DELETE ON stats_rollup_hourly_dirty TO stats_rollup",
+		"REVOKE ALL ON stats_lrc_hourly FROM stats_reader",
+		"SELECT stats_rollup_install_hourly_buckets();",
+	} {
+		mustContain(t, body, want, "hourly bucket migration 037")
+	}
+	mustNotContain(t, body, "GRANT SELECT ON stats_lrc_hourly TO stats_reader", "buckets are rollup-internal")
 }

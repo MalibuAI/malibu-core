@@ -28,6 +28,12 @@ func runOverviewTick(ctx context.Context, db *sql.DB, cfg Config, snap SnapshotP
 	now := time.Now().UTC()
 	live := snap.OverviewSnapshot()
 
+	// Move dirty hours into buckets first. Readers stay exact without it
+	// (dirty hours are read raw); this only keeps the raw part small.
+	if _, err := refreshDirtyHours(ctx, db, dirtyHoursPerTick, dirtyRefreshBudget); err != nil {
+		logger.Warn().Err(err).Msg("stats rollup hourly bucket refresh failed; reading dirty hours from raw rows")
+	}
+
 	var tokensIn, tokensOut, requests int64
 	if err := queryOverviewCumulatives(ctx, db, cfg.PartialHistorySinceUnix, &tokensIn, &tokensOut, &requests); err != nil {
 		return fmt.Errorf("overview cumulatives: %w", err)
@@ -214,19 +220,15 @@ func queryOverviewCumulatives(ctx context.Context, db *sql.DB, sinceUnix int64, 
 	// CODE r3 HIGH 1 fix: use SPEC-005 effective-token semantic
 	// so byte_estimated rows (completion_tokens=NULL) don't
 	// silently undercount via the NULL-arithmetic path.
-	q := `
-        SELECT
-            COALESCE(SUM(` + effectivePromptTokensSQL("lrc") + `), 0)::BIGINT,
-            COALESCE(SUM(` + effectiveCompletionTokensSQL("lrc") + `), 0)::BIGINT,
-            COUNT(DISTINCT lrc.request_id)::BIGINT
-          FROM ledger_request_credits lrc
-          JOIN ` + authenticatedProvidersRelation + ` pt ON pt.provider_id = lrc.provider_id
-         WHERE ($1 = 0 OR EXTRACT(EPOCH FROM lrc.ts_utc) >= $1)
-           AND lrc.fault_flag = 'none'
-           AND lrc.quarantined = FALSE
-    `
-	row := db.QueryRowContext(ctx, q, sinceUnix)
-	return row.Scan(tokensIn, tokensOut, requests)
+	// Read through the hourly buckets (buckets.go): same rows, same
+	// filters, cost bounded by the number of hours instead of rows.
+	aggs, err := queryWindow(ctx, db, lrcSource, groupTotal, unixLowerBound(sinceUnix), timeBound{}, "", true)
+	if err != nil {
+		return err
+	}
+	a := aggs[""]
+	*tokensIn, *tokensOut, *requests = a.PromptTokens, a.CompletionTokens, a.Requests
+	return nil
 }
 
 func hasRoutedOverviewColumns(ctx context.Context, db *sql.DB) (bool, error) {
@@ -251,14 +253,12 @@ func queryRoutedCumulatives(ctx context.Context, db *sql.DB, sinceUnix int64) (t
 	if !reg.Valid {
 		return 0, 0, 0, nil
 	}
-	err = db.QueryRowContext(ctx, `
-        SELECT COALESCE(SUM(prompt_tokens), 0)::BIGINT,
-               COALESCE(SUM(completion_tokens), 0)::BIGINT,
-               COUNT(DISTINCT request_id)::BIGINT
-          FROM routed_billing_charges
-         WHERE ($1 = 0 OR EXTRACT(EPOCH FROM charged_at) >= $1)
-           AND settle_reason IN ('completed', 'stream_error_with_usage', 'stream_truncated_with_usage', 'client_disconnect_with_usage')
-    `, sinceUnix).Scan(&tokensIn, &tokensOut, &requests)
+	aggs, err := queryWindow(ctx, db, routedSource, groupTotal, unixLowerBound(sinceUnix), timeBound{}, "", true)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	a := aggs[""]
+	tokensIn, tokensOut, requests = a.PromptTokens, a.CompletionTokens, a.Requests
 	return tokensIn, tokensOut, requests, err
 }
 

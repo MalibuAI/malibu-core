@@ -115,11 +115,12 @@ func TestPrimaryToStandby(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv, err := startPeerServer(primary, testSources(t, primaryDB))
+	sources := testSources(t, primaryDB)
+	srv, err := startPeerServer(primary, sources)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer srv.Close()
+	defer func() { _ = srv.Close() }()
 
 	standby, err := resolveReplicationOptions(envOf(map[string]string{envReplicationRole: "standby", envPeerKeySeed: testSeed, envPeerURL: "https://" + addr, envReplicationInterval: "5"}))
 	if err != nil {
@@ -129,29 +130,53 @@ func TestPrimaryToStandby(t *testing.T) {
 	done := make(chan int, 1)
 	go func() { done <- runStandby(runCtx, standby, map[string]string{"gateway": standbyDB}) }()
 
-	marker := filepath.Join(dir, "written")
 	raw, err := sql.Open("sqlite", "file:"+primaryDB+"?_pragma=busy_timeout(5000)")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer raw.Close()
-	if _, err := raw.Exec(`INSERT INTO runtime_config(key, value, updated_at) VALUES('replica_test', ?, '2026-12-19T00:00:00Z')`, marker); err != nil {
+	writeAndWait := func(marker string) {
+		t.Helper()
+		if _, err := raw.Exec(`INSERT OR REPLACE INTO runtime_config(key, value, updated_at) VALUES('replica_test', ?, '2026-12-19T00:00:00Z')`, marker); err != nil {
+			t.Fatal(err)
+		}
+		deadline := time.Now().Add(30 * time.Second)
+		for {
+			var got string
+			ro, _ := sql.Open("sqlite", "file:"+standbyDB+"?mode=ro")
+			_ = ro.QueryRow(`SELECT value FROM runtime_config WHERE key = 'replica_test'`).Scan(&got)
+			_ = ro.Close()
+			if got == marker {
+				return
+			}
+			select {
+			case code := <-done:
+				t.Fatalf("standby stopped (exit %d) before %s arrived", code, marker)
+			default:
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("standby copy never received %s", marker)
+			}
+			time.Sleep(200 * time.Millisecond)
+		}
+	}
+	writeAndWait("first")
+
+	// A routine primary restart: the listener and sources close (closing a
+	// source twice is harmless), the next start bumps the generation, and
+	// the standby keeps following.
+	if err := srv.Close(); err != nil {
 		t.Fatal(err)
 	}
-	deadline := time.Now().Add(30 * time.Second)
-	for {
-		var got string
-		ro, _ := sql.Open("sqlite", "file:"+standbyDB+"?mode=ro")
-		_ = ro.QueryRow(`SELECT value FROM runtime_config WHERE key = 'replica_test'`).Scan(&got)
-		_ = ro.Close()
-		if got == marker {
-			break
+	for _, s := range sources {
+		if err := s.Close(); err != nil {
+			t.Fatalf("second close: %v", err)
 		}
-		if time.Now().After(deadline) {
-			t.Fatal("standby copy never received the primary's write")
-		}
-		time.Sleep(200 * time.Millisecond)
 	}
+	if srv, err = startPeerServer(primary, testSources(t, primaryDB)); err != nil {
+		t.Fatal(err)
+	}
+	writeAndWait("after restart")
 	cancel()
 	if code := <-done; code != 0 {
 		t.Fatalf("runStandby exit %d", code)

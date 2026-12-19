@@ -743,7 +743,10 @@ func TestProbeLeaderCancelRetriesLiveWaiter(t *testing.T) {
 	}
 	cancelLeader()
 	<-leaderDone
-	if !flight.leaderCanceled {
+	srv.prepaidZeroProbeMu.Lock()
+	canceled := flight.leaderCanceled
+	srv.prepaidZeroProbeMu.Unlock()
+	if !canceled {
 		t.Fatal("expected flight.leaderCanceled=true after leader cancel")
 	}
 	<-srv.instantFundingProbeSem
@@ -825,5 +828,59 @@ func TestProbeExhaustedLeaderCancelsAndNoInstantSlotLeak(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for probePrepaidBalanceStatus after 3 canceled leaders")
+	}
+}
+
+func TestInstantSignupPrepaidMarkerProbesAndClearsWhenNotSaturated(t *testing.T) {
+	var balanceCalls atomic.Int32
+	var chatCalls atomic.Int32
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		jsonHeader := http.Header{"Content-Type": []string{"application/json"}}
+		switch r.URL.Path {
+		case prepaidUpstreamPrefix + "balance":
+			balanceCalls.Add(1)
+			return responseWithBody(http.StatusOK, jsonHeader, `{"paid":"0.000000","available":"0.000000"}`), nil
+		case "/v1/chat/completions":
+			chatCalls.Add(1)
+			return responseWithBody(http.StatusOK, jsonHeader, retryChatSuccessBody), nil
+		default:
+			return responseWithBody(http.StatusNotFound, jsonHeader, `{}`), nil
+		}
+	})}
+	_, store, _, cfg := newRetryHarness(t, client, nil)
+	srv := New(cfg, store, nil, WithHTTPClient(client))
+	h := srv.Handler()
+
+	rec := postInstantSignup(t, h, "203.0.113.99", `{"email":"marker-clear@example-mail.io","agent":"claude-code"}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("signup status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var signup struct {
+		APIKey string `json:"api_key"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &signup); err != nil {
+		t.Fatal(err)
+	}
+	v := validateKeyForTest(t, store, signup.APIKey)
+
+	// Simulate an unpaid deposit-intent / unverified PAYMENT-SIGNATURE setting
+	// prepaidMarker while instantFundingProbeSem is NOT saturated.
+	srv.notePrepaid(context.Background(), v.AccountID)
+	if !srv.allowanceActive(context.Background(), v.AccountID, prepaidMarker) {
+		t.Fatal("precondition: expected prepaidMarker to be set")
+	}
+
+	out := postChat(t, h, signup.APIKey, chatBody(false), map[string]string{"X-Request-ID": "00000000-0000-4000-8000-00000000d101"})
+	if out.Code != http.StatusTooManyRequests || !strings.Contains(out.Body.String(), "quota_exhausted") {
+		t.Fatalf("unconfirmed instant chat status=%d body=%s", out.Code, out.Body.String())
+	}
+	if got := out.Header().Get("X-RateLimit-Limit"); got != "0" {
+		t.Fatalf("X-RateLimit-Limit=%q want 0", got)
+	}
+	if balanceCalls.Load() != 1 || chatCalls.Load() != 0 {
+		t.Fatalf("expected 1 balance probe and 0 chat calls, got balance=%d chat=%d", balanceCalls.Load(), chatCalls.Load())
+	}
+	if srv.allowanceActive(context.Background(), v.AccountID, prepaidMarker) {
+		t.Fatal("expected confirmed $0 balance probe to clear prepaidMarker for instant-signup account")
 	}
 }

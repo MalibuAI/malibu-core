@@ -95,6 +95,14 @@ func TestFreeAccessGateAllowsActivePaidSubscriptionsOnly(t *testing.T) {
 	if _, err := admitFree(t, store, "acct_unl", "req_unl_expired", now.Add(PlanDuration+time.Hour)); !errors.Is(err, ErrFreeAccessNotEntitled) {
 		t.Fatalf("expired Unlimited period must be refused, got %v", err)
 	}
+	// A revoked Unlimited plan (refund, dispute or operator revoke) is
+	// refused at once, before its period would have ended.
+	if _, err := store.RevokeUnlimited(ctx, RevokeUnlimitedInput{AccountID: "acct_unl", Reason: UnlimitedRevokeReasonOperatorAbuse}, now.Add(2*time.Minute)); err != nil {
+		t.Fatalf("RevokeUnlimited: %v", err)
+	}
+	if _, err := admitFree(t, store, "acct_unl", "req_unl_revoked", now.Add(3*time.Minute)); !errors.Is(err, ErrFreeAccessNotEntitled) {
+		t.Fatalf("revoked Unlimited plan must be refused, got %v", err)
+	}
 }
 
 func TestFreeAccessSettlesAtZeroWithoutHoldingBalance(t *testing.T) {
@@ -174,6 +182,31 @@ func TestFreeAccessDailyLimitsAndRelease(t *testing.T) {
 	if acct, global, _ := store.FreeAccessUsage(ctx, "2026-12-19", "acct_a"); acct != 1 || global != 1 {
 		t.Fatalf("zero-token close must release: acct=%d global=%d", acct, global)
 	}
+	// Closing the same hold again (a gateway retry, or the reaper after the
+	// gateway) returns the existing charge and never releases twice.
+	if _, err := store.CloseRoutedHold(ctx, RoutedCloseInput{HoldID: a1.HoldID, SettleReason: "free_access_unavailable", Now: now}); err != nil {
+		t.Fatalf("re-close: %v", err)
+	}
+	if acct, global, _ := store.FreeAccessUsage(ctx, "2026-12-19", "acct_a"); acct != 1 || global != 1 {
+		t.Fatalf("re-close must not release again: acct=%d global=%d", acct, global)
+	}
+	// A stale hold closed by the reaper (use_bound) stays counted.
+	stale, err := admitFree(t, store, "acct_b", "stale", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CloseRoutedHold(ctx, RoutedCloseInput{HoldID: stale.HoldID, UseBound: true, SettleReason: "stale_hold", Now: now}); err != nil {
+		t.Fatal(err)
+	}
+	if b, _, _ := store.FreeAccessUsage(ctx, "2026-12-19", "acct_b"); b != 1 {
+		t.Fatalf("a use_bound close must stay counted, got %d", b)
+	}
+	if _, err := store.CloseRoutedHold(ctx, RoutedCloseInput{HoldID: stale.HoldID, SettleReason: "free_access_unavailable", Now: now}); err != nil {
+		t.Fatalf("re-close after use_bound: %v", err)
+	}
+	if b, _, _ := store.FreeAccessUsage(ctx, "2026-12-19", "acct_b"); b != 1 {
+		t.Fatalf("a zero-token re-close after use_bound must not release, got %d", b)
+	}
 	a4, err := admitFree(t, store, "acct_a", "a4", now)
 	if err != nil {
 		t.Fatalf("released request must be usable again: %v", err)
@@ -185,10 +218,8 @@ func TestFreeAccessDailyLimitsAndRelease(t *testing.T) {
 	if acct, _, _ := store.FreeAccessUsage(ctx, "2026-12-19", "acct_a"); acct != 2 {
 		t.Fatalf("served request must stay counted, got %d", acct)
 	}
-	// The global cap: acct_a holds 2, acct_b gets 1 more, then the cap.
-	if _, err := admitFree(t, store, "acct_b", "b1", now); err != nil {
-		t.Fatal(err)
-	}
+	// The global cap: acct_a holds 2 and acct_b 1 (the stale hold), so the
+	// cap of 3 refuses the next request.
 	if _, err := admitFree(t, store, "acct_b", "b2", now); !errors.Is(err, ErrFreeAccessGlobalLimit) {
 		t.Fatalf("global cap must refuse, got %v", err)
 	}

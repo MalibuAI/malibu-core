@@ -3,11 +3,14 @@ package rollup
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/lib/pq"
+	"github.com/rs/zerolog"
 )
 
 // Hourly buckets (migration 037).
@@ -23,18 +26,27 @@ import (
 //
 //   - buckets for the whole hours inside the window that are not dirty;
 //   - raw rows for the partial hours at either edge;
-//   - raw rows for whole hours that are still dirty.
+//   - raw rows for whole hours that are still dirty;
+//   - for the ledger, an exact COUNT(DISTINCT request_id) over requests with
+//     two or more qualifying rows (stats_lrc_multi_requests).
 //
-// Each source row is therefore counted exactly once, from its bucket or from
-// itself. The authenticated-provider join is applied to bucket rows and raw
-// rows alike, at read time, so it tracks provider_tokens as before.
+// Each source row's tokens and credits are counted exactly once, from its
+// bucket or from itself. Request counts: bucket and raw parts count only
+// requests with a single qualifying row (so each such request is in exactly
+// one part), and the multi-row part counts the rest with a real DISTINCT over
+// the whole window and group. The sum equals the raw COUNT(DISTINCT
+// request_id) for every window and grouping. Routed request_id is UNIQUE, so
+// routed needs no multi-row part.
 //
-// One documented difference from the raw queries: `requests` is
-// COUNT(DISTINCT request_id) per bucket, summed. It equals the raw global
-// COUNT(DISTINCT request_id) unless one request has qualifying rows in two
-// different (hour, provider) buckets. Routed request_id is UNIQUE, and the
-// mirrored ledger currently has no request with two qualifying rows, so the
-// results match.
+// The authenticated-provider join is applied to bucket rows and raw rows
+// alike, at read time, so it tracks provider_tokens as before.
+
+// bucketDefinitionVersion must equal v_version in
+// stats_rollup_install_hourly_buckets() (migration 037). Bump both, in a new
+// migration that re-runs the install, whenever the bucket definition changes:
+// the source qualify predicate, a token/credit expression, or the columns the
+// update triggers watch. TestBucketDefinitionPinned fails until you do.
+const bucketDefinitionVersion = 1
 
 // dirtyHoursPerTick and dirtyRefreshBudget bound the bucket refresh the
 // overview tick does before reading. In steady state only the current hour
@@ -43,7 +55,16 @@ import (
 const (
 	dirtyHoursPerTick  = 1000
 	dirtyRefreshBudget = 10 * time.Second
+	// refreshLockTimeout bounds how long one hour's refresh waits behind a
+	// mirror transaction holding that hour's dirty row. On timeout the hour
+	// stays dirty (readers keep reading it raw) and the refresh moves on.
+	refreshLockTimeout = "5s"
 )
+
+// hourlyRefreshLockKey namespaces the per-(source, hour) transaction
+// advisory lock that serialises concurrent refreshers of the same hour
+// (for example two coordinators overlapping during a deploy).
+const hourlyRefreshLockKey int32 = 17037
 
 // hourlySource describes one mirrored table and its bucket table.
 type hourlySource struct {
@@ -58,6 +79,7 @@ type hourlySource struct {
 	complExpr   string
 	creditsExpr string
 	bucketTable string
+	multiTable  string // requests with >1 qualifying row, or "" when request_id is unique
 	triggers    []string
 }
 
@@ -73,7 +95,8 @@ var lrcSource = hourlySource{
 	complExpr:   effectiveCompletionTokensSQL("lrc"),
 	creditsExpr: "lrc.provider_credits",
 	bucketTable: "stats_lrc_hourly",
-	triggers:    []string{"stats_lrc_hourly_dirty_ins_del", "stats_lrc_hourly_dirty_upd"},
+	multiTable:  "stats_lrc_multi_requests",
+	triggers:    []string{"stats_lrc_hourly_dirty_ins_del", "stats_lrc_hourly_dirty_upd", "stats_lrc_hourly_truncate"},
 }
 
 var routedSource = hourlySource{
@@ -86,7 +109,7 @@ var routedSource = hourlySource{
 	complExpr:   "rbc.completion_tokens",
 	creditsExpr: "0",
 	bucketTable: "stats_routed_hourly",
-	triggers:    []string{"stats_routed_hourly_dirty_ins_del", "stats_routed_hourly_dirty_upd"},
+	triggers:    []string{"stats_routed_hourly_dirty_ins_del", "stats_routed_hourly_dirty_upd", "stats_routed_hourly_truncate"},
 }
 
 // windowAgg is the summed result for one group key.
@@ -143,16 +166,27 @@ func (a *sqlArgs) add(v any) string {
 	return fmt.Sprintf("$%d", len(a.vals))
 }
 
-// bucketsReady reports whether the source's bucket table and both dirty-mark
-// triggers exist and are enabled. Triggers are only created by
-// stats_rollup_install_hourly_buckets(), which also marks every existing hour
-// dirty in the same transaction, so their presence means the buckets plus the
-// dirty set cover every source row.
+type queryer interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
+// bucketsReady reports whether the source's buckets can be read: the bucket
+// and bookkeeping tables exist, every trigger exists and is enabled, and the
+// source was installed with this binary's bucket definition version. Triggers
+// and the version are only written by stats_rollup_install_hourly_buckets(),
+// which also marks every existing hour dirty in the same transaction, so a
+// ready source has buckets plus a dirty set that cover every source row.
 func bucketsReady(ctx context.Context, db queryer, src hourlySource) (bool, error) {
 	var n int
 	err := db.QueryRowContext(ctx, `
         SELECT CASE WHEN to_regclass('public.'||$1) IS NULL
                       OR to_regclass('public.stats_rollup_hourly_dirty') IS NULL
+                      OR to_regclass('public.stats_rollup_hourly_meta') IS NULL
+                      OR ($5 <> '' AND to_regclass('public.'||$5) IS NULL)
+                    THEN 0
+                    WHEN COALESCE((SELECT definition_version FROM stats_rollup_hourly_meta
+                                    WHERE source = $4), -1) <> $6
                     THEN 0
                     ELSE (SELECT COUNT(*)
                             FROM pg_trigger
@@ -161,42 +195,85 @@ func bucketsReady(ctx context.Context, db queryer, src hourlySource) (bool, erro
                              AND tgenabled <> 'D'
                              AND NOT tgisinternal)
                END
-    `, src.bucketTable, src.table, pq.Array(src.triggers)).Scan(&n)
+    `, src.bucketTable, src.table, pq.Array(src.triggers), src.name, src.multiTable, bucketDefinitionVersion).Scan(&n)
 	if err != nil {
 		return false, err
 	}
 	return n == len(src.triggers), nil
 }
 
-type queryer interface {
-	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
-	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
-}
-
-// rawAggSelect returns a SELECT over raw source rows matching `where`,
-// grouped by the requested key, with the bucket column shape.
-func rawAggSelect(src hourlySource, g groupBy, where string) string {
-	key := "''::TEXT"
+func groupKeySQL(src hourlySource, g groupBy, providerCol, tsExpr string) string {
 	switch g {
 	case groupProvider:
 		if src.providerCol != "" {
-			key = src.providerCol
+			return providerCol
 		}
 	case groupDay:
-		key = "((" + src.tsCol + ") AT TIME ZONE 'UTC')::date::TEXT"
+		return "((" + tsExpr + ") AT TIME ZONE 'UTC')::date::TEXT"
 	}
+	return "''::TEXT"
+}
+
+func sourceFrom(src hourlySource, lead string) string {
 	from := src.table + " " + src.alias
+	if lead != "" {
+		from = lead + " JOIN " + from + " ON " + src.alias + ".request_id = " + leadRequestCol
+	}
 	if src.authJoin {
 		from += " JOIN " + authenticatedProvidersRelation + " pt ON pt.provider_id = " + src.providerCol
 	}
-	return `SELECT ` + key + ` AS k,
-               COUNT(DISTINCT ` + src.alias + `.request_id)::BIGINT AS requests,
+	return from
+}
+
+const leadRequestCol = "mr.request_id"
+
+// rawAggSelect returns a SELECT over raw source rows matching `where`,
+// grouped by the requested key, with the bucket column shape. With
+// singleOnly, the request count skips requests listed in the multi-row table
+// (they are counted by multiAggSelect).
+func rawAggSelect(src hourlySource, g groupBy, where string, singleOnly bool) string {
+	requests := "COUNT(DISTINCT " + src.alias + ".request_id)"
+	if singleOnly && src.multiTable != "" {
+		requests = "COUNT(DISTINCT " + src.alias + ".request_id) FILTER (WHERE NOT EXISTS (SELECT 1 FROM " +
+			src.multiTable + " m WHERE m.request_id = " + src.alias + ".request_id))"
+	}
+	return `SELECT ` + groupKeySQL(src, g, src.providerCol, src.tsCol) + ` AS k,
+               ` + requests + `::BIGINT AS requests,
                COALESCE(SUM(` + src.promptExpr + `), 0)::BIGINT AS prompt_tokens,
                COALESCE(SUM(` + src.complExpr + `), 0)::BIGINT AS completion_tokens,
                COALESCE(SUM(` + src.creditsExpr + `), 0)::BIGINT AS credits,
                MIN(` + src.tsCol + `) AS first_ts,
                MAX(` + src.tsCol + `) AS last_ts
-          FROM ` + from + `
+          FROM ` + sourceFrom(src, "") + `
+         WHERE ` + src.qualify + ` AND ` + where + `
+         GROUP BY 1`
+}
+
+// multiAggSelect counts, exactly, the multi-row requests that have a
+// qualifying row in [lo, hi), per group key. Only the request column is
+// non-zero: those rows' tokens and credits are in the other parts.
+func multiAggSelect(src hourlySource, g groupBy, lo, hi timeBound, providerID string, args *sqlArgs) string {
+	mrPred := []string{}
+	if hi.ok {
+		mrPred = append(mrPred, "m.first_ts < "+args.add(hi.t))
+	}
+	if lo.ok {
+		mrPred = append(mrPred, "m.last_ts >= "+args.add(lo.t))
+	}
+	lead := "(SELECT m.request_id FROM " + src.multiTable + " m"
+	if len(mrPred) > 0 {
+		lead += " WHERE " + strings.Join(mrPred, " AND ")
+	}
+	lead += ") mr"
+	where := rangePred(src.tsCol, lo, hi, args) + providerFilter(src, src.providerCol, providerID, args)
+	return `SELECT ` + groupKeySQL(src, g, src.providerCol, src.tsCol) + ` AS k,
+               COUNT(DISTINCT ` + src.alias + `.request_id)::BIGINT AS requests,
+               0::BIGINT AS prompt_tokens,
+               0::BIGINT AS completion_tokens,
+               0::BIGINT AS credits,
+               NULL::TIMESTAMPTZ AS first_ts,
+               NULL::TIMESTAMPTZ AS last_ts
+          FROM ` + sourceFrom(src, lead) + `
          WHERE ` + src.qualify + ` AND ` + where + `
          GROUP BY 1`
 }
@@ -230,7 +307,7 @@ func buildWindowQuery(src hourlySource, g groupBy, lo, hi timeBound, providerID 
 	args := &sqlArgs{}
 	if !useBuckets {
 		where := rangePred(src.tsCol, lo, hi, args) + providerFilter(src, src.providerCol, providerID, args)
-		return rawAggSelect(src, g, where), args.vals
+		return rawAggSelect(src, g, where, false), args.vals
 	}
 
 	// Whole-hour span [fullLo, fullHi) inside [lo, hi).
@@ -244,21 +321,12 @@ func buildWindowQuery(src hourlySource, g groupBy, lo, hi timeBound, providerID 
 	if fullLo.ok && fullHi.ok && !fullLo.t.Before(fullHi.t) {
 		// No whole hour inside the window: raw only.
 		where := rangePred(src.tsCol, lo, hi, args) + providerFilter(src, src.providerCol, providerID, args)
-		return rawAggSelect(src, g, where), args.vals
+		return rawAggSelect(src, g, where, false), args.vals
 	}
 
 	parts := []string{}
 
 	// 1. Clean whole-hour buckets.
-	bKey := "''::TEXT"
-	switch g {
-	case groupProvider:
-		if src.providerCol != "" {
-			bKey = "h.provider_id"
-		}
-	case groupDay:
-		bKey = "(h.hour_start AT TIME ZONE 'UTC')::date::TEXT"
-	}
 	bFrom := src.bucketTable + " h"
 	if src.authJoin {
 		bFrom += " JOIN " + authenticatedProvidersRelation + " pt ON pt.provider_id = h.provider_id"
@@ -270,7 +338,7 @@ func buildWindowQuery(src hourlySource, g groupBy, lo, hi timeBound, providerID 
 		bFirst, bLast = "MIN(h.first_ts)", "MAX(h.last_ts)"
 	}
 	srcName := args.add(src.name)
-	parts = append(parts, `SELECT `+bKey+` AS k,
+	parts = append(parts, `SELECT `+groupKeySQL(src, g, "h.provider_id", "h.hour_start")+` AS k,
                COALESCE(SUM(h.requests), 0)::BIGINT AS requests,
                COALESCE(SUM(h.prompt_tokens), 0)::BIGINT AS prompt_tokens,
                COALESCE(SUM(h.completion_tokens), 0)::BIGINT AS completion_tokens,
@@ -286,11 +354,11 @@ func buildWindowQuery(src hourlySource, g groupBy, lo, hi timeBound, providerID 
 	// 2. Raw rows in the partial hours at each edge.
 	if lo.ok && lo.t.Before(fullLo.t) {
 		where := rangePred(src.tsCol, lo, fullLo, args) + providerFilter(src, src.providerCol, providerID, args)
-		parts = append(parts, rawAggSelect(src, g, where))
+		parts = append(parts, rawAggSelect(src, g, where, true))
 	}
 	if hi.ok && fullHi.t.Before(hi.t) {
 		where := rangePred(src.tsCol, fullHi, hi, args) + providerFilter(src, src.providerCol, providerID, args)
-		parts = append(parts, rawAggSelect(src, g, where))
+		parts = append(parts, rawAggSelect(src, g, where, true))
 	}
 
 	// 3. Raw rows in whole hours that are still dirty, one LATERAL
@@ -302,7 +370,12 @@ func buildWindowQuery(src hourlySource, g groupBy, lo, hi timeBound, providerID 
 		providerFilter(src, src.providerCol, providerID, args)
 	parts = append(parts, `SELECT x.* FROM (SELECT d.hour_start FROM stats_rollup_hourly_dirty d
                             WHERE d.source = `+srcName+` AND `+dirtyRange+`) dh
-          CROSS JOIN LATERAL (`+rawAggSelect(src, g, where)+`) x`)
+          CROSS JOIN LATERAL (`+rawAggSelect(src, g, where, true)+`) x`)
+
+	// 4. Multi-row requests, counted exactly over the whole window.
+	if src.multiTable != "" {
+		parts = append(parts, multiAggSelect(src, g, lo, hi, providerID, args))
+	}
 
 	q := `SELECT k,
                  SUM(requests)::BIGINT,
@@ -346,13 +419,18 @@ func queryWindow(ctx context.Context, db queryer, src hourlySource, g groupBy, l
 }
 
 // refreshDirtyHours recomputes up to maxHours dirty hours across both
-// sources, oldest first, each in its own short transaction. It stops early
-// when the context's deadline is near or budget elapses. Readers stay correct
-// whether or not this runs; it only moves hours from the raw path to buckets.
+// sources, oldest first, each in its own short transaction, and stops once
+// budget has elapsed (checked between hours; each hour's lock wait is bounded
+// by refreshLockTimeout). Readers stay correct whether or not this runs; it
+// only moves hours from the raw path to buckets.
 func refreshDirtyHours(ctx context.Context, db *sql.DB, maxHours int, budget time.Duration) (int, error) {
 	deadline := time.Now().Add(budget)
 	done := 0
+	var firstErr error
 	for _, src := range []hourlySource{lrcSource, routedSource} {
+		if done >= maxHours || time.Now().After(deadline) {
+			break
+		}
 		ok, err := bucketsReady(ctx, db, src)
 		if err != nil {
 			return done, fmt.Errorf("%s buckets check: %w", src.name, err)
@@ -383,28 +461,39 @@ func refreshDirtyHours(ctx context.Context, db *sql.DB, maxHours int, budget tim
 		}
 		for _, h := range hours {
 			if time.Now().After(deadline) {
-				return done, nil
+				return done, firstErr
 			}
 			if err := refreshHour(ctx, db, src, h); err != nil {
-				return done, fmt.Errorf("%s refresh %s: %w", src.name, h.UTC().Format(time.RFC3339), err)
+				if isLockTimeout(err) {
+					// The hour stays dirty and is read raw; retry next tick.
+					continue
+				}
+				if firstErr == nil {
+					firstErr = fmt.Errorf("%s refresh %s: %w", src.name, h.UTC().Format(time.RFC3339), err)
+				}
+				// Move on to the other source rather than stalling both.
+				break
 			}
 			done++
 		}
-		if done >= maxHours {
-			return done, nil
-		}
 	}
-	return done, nil
+	return done, firstErr
 }
 
-// refreshHour recomputes one bucket hour. Deleting the dirty row first takes
-// its row lock: a writer that marked this hour and has not committed holds
-// that lock, so the DELETE waits, and the recompute statement that follows
-// (READ COMMITTED, new snapshot) sees the writer's rows. A writer that marks
-// the hour after the DELETE waits for this transaction and re-inserts the
-// dirty row, so the hour is recomputed again later.
+func isLockTimeout(err error) bool {
+	var pqErr *pq.Error
+	return errors.As(err, &pqErr) && pqErr.Code == "55P03"
+}
+
+// refreshHour recomputes one bucket hour in a READ COMMITTED transaction.
+// Deleting the dirty row first takes its row lock: a writer that marked this
+// hour and has not committed holds that lock, so the DELETE waits, and the
+// recompute statements that follow (new snapshot per statement) see the
+// writer's rows. A writer that marks the hour after the DELETE waits for this
+// transaction and re-inserts the dirty row, so the hour is recomputed again
+// later. The advisory lock serialises two refreshers of the same hour.
 func refreshHour(ctx context.Context, db *sql.DB, src hourlySource, hour time.Time) error {
-	tx, err := db.BeginTx(ctx, nil)
+	tx, err := db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return err
 	}
@@ -416,17 +505,29 @@ func refreshHour(ctx context.Context, db *sql.DB, src hourlySource, hour time.Ti
 	}()
 	hour = hour.UTC()
 	end := hour.Add(time.Hour)
+	if _, err := tx.ExecContext(ctx, `SET LOCAL lock_timeout = '`+refreshLockTimeout+`'`); err != nil {
+		return fmt.Errorf("set lock_timeout: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1, hashtext($2))`,
+		hourlyRefreshLockKey, src.name+"|"+hour.Format(time.RFC3339)); err != nil {
+		return fmt.Errorf("refresh lock: %w", err)
+	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM stats_rollup_hourly_dirty WHERE source = $1 AND hour_start = $2`, src.name, hour); err != nil {
 		return fmt.Errorf("clear dirty: %w", err)
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM `+src.bucketTable+` WHERE hour_start = $1`, hour); err != nil {
 		return fmt.Errorf("clear bucket: %w", err)
 	}
+	requests := "COUNT(DISTINCT " + src.alias + ".request_id)"
+	if src.multiTable != "" {
+		requests = "COUNT(DISTINCT " + src.alias + ".request_id) FILTER (WHERE NOT EXISTS (SELECT 1 FROM " +
+			src.multiTable + " m WHERE m.request_id = " + src.alias + ".request_id))"
+	}
 	var q string
 	if src.providerCol != "" {
 		q = `INSERT INTO ` + src.bucketTable + ` (hour_start, provider_id, requests, prompt_tokens, completion_tokens, provider_credits, first_ts, last_ts)
              SELECT $1::TIMESTAMPTZ, ` + src.providerCol + `,
-                    COUNT(DISTINCT ` + src.alias + `.request_id),
+                    ` + requests + `,
                     COALESCE(SUM(` + src.promptExpr + `), 0),
                     COALESCE(SUM(` + src.complExpr + `), 0),
                     COALESCE(SUM(` + src.creditsExpr + `), 0),
@@ -437,7 +538,7 @@ func refreshHour(ctx context.Context, db *sql.DB, src hourlySource, hour time.Ti
 	} else {
 		q = `INSERT INTO ` + src.bucketTable + ` (hour_start, requests, prompt_tokens, completion_tokens)
              SELECT $1::TIMESTAMPTZ,
-                    COUNT(DISTINCT ` + src.alias + `.request_id),
+                    ` + requests + `,
                     COALESCE(SUM(` + src.promptExpr + `), 0),
                     COALESCE(SUM(` + src.complExpr + `), 0)
                FROM ` + src.table + ` ` + src.alias + `
@@ -452,4 +553,61 @@ func refreshHour(ctx context.Context, db *sql.DB, src hourlySource, hour time.Ti
 	}
 	committed = true
 	return nil
+}
+
+// bucketStateLog rate-limits the "reading raw rows" warning per source.
+var bucketStateLog = struct {
+	sync.Mutex
+	lastRawWarn map[string]time.Time
+}{lastRawWarn: map[string]time.Time{}}
+
+const rawFallbackWarnEvery = 15 * time.Minute
+
+// logBucketState reports, after the overview tick's refresh, any source still
+// on the raw path (rate-limited warning: cost grows with history again) and
+// any remaining dirty backlog (info, while the post-install backlog drains).
+func logBucketState(ctx context.Context, db *sql.DB, logger zerolog.Logger, refreshed int) {
+	now := time.Now()
+	for _, src := range []hourlySource{lrcSource, routedSource} {
+		ok, err := bucketsReady(ctx, db, src)
+		if err != nil {
+			logger.Warn().Err(err).Str("source", src.name).Msg("stats rollup hourly bucket check failed")
+			continue
+		}
+		if !ok {
+			bucketStateLog.Lock()
+			last := bucketStateLog.lastRawWarn[src.name]
+			warn := now.Sub(last) >= rawFallbackWarnEvery
+			if warn {
+				bucketStateLog.lastRawWarn[src.name] = now
+			}
+			bucketStateLog.Unlock()
+			if warn {
+				logger.Warn().
+					Str("event", "stats_rollup_hourly_buckets_unavailable").
+					Str("source", src.name).
+					Int("definition_version", bucketDefinitionVersion).
+					Msg("stats rollup reads raw rows for this source; run stats-migrate, or SELECT stats_rollup_install_hourly_buckets() after the mirrored table exists")
+			}
+			continue
+		}
+		var backlog int64
+		var oldest sql.NullTime
+		if err := db.QueryRowContext(ctx, `SELECT COUNT(*), MIN(hour_start) FROM stats_rollup_hourly_dirty WHERE source = $1`, src.name).Scan(&backlog, &oldest); err != nil {
+			logger.Warn().Err(err).Str("source", src.name).Msg("stats rollup hourly backlog check failed")
+			continue
+		}
+		// The current hour is normally dirty; report only a real backlog.
+		if backlog > 2 {
+			ev := logger.Info().
+				Str("event", "stats_rollup_hourly_backlog").
+				Str("source", src.name).
+				Int64("dirty_hours", backlog).
+				Int("refreshed_this_tick", refreshed)
+			if oldest.Valid {
+				ev = ev.Time("oldest_dirty_hour", oldest.Time)
+			}
+			ev.Msg("stats rollup hourly buckets still draining")
+		}
+	}
 }

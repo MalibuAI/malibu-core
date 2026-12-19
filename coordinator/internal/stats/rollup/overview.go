@@ -30,9 +30,11 @@ func runOverviewTick(ctx context.Context, db *sql.DB, cfg Config, snap SnapshotP
 
 	// Move dirty hours into buckets first. Readers stay exact without it
 	// (dirty hours are read raw); this only keeps the raw part small.
-	if _, err := refreshDirtyHours(ctx, db, dirtyHoursPerTick, dirtyRefreshBudget); err != nil {
+	refreshed, err := refreshDirtyHours(ctx, db, dirtyHoursPerTick, dirtyRefreshBudget)
+	if err != nil {
 		logger.Warn().Err(err).Msg("stats rollup hourly bucket refresh failed; reading dirty hours from raw rows")
 	}
+	logBucketState(ctx, db, logger, refreshed)
 
 	var tokensIn, tokensOut, requests int64
 	if err := queryOverviewCumulatives(ctx, db, cfg.PartialHistorySinceUnix, &tokensIn, &tokensOut, &requests); err != nil {

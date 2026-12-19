@@ -67,6 +67,43 @@ func seedBucketLedger(t *testing.T, db *sql.DB, rng *rand.Rand, base time.Time, 
 	}
 }
 
+// seedDuplicateRequests adds requests with several ledger rows (retries):
+// same provider across an hour boundary, two providers in one hour, two
+// providers across days, one qualifying + one faulted, three attempts, and
+// a multi-row request whose second row is on an unauthenticated provider.
+func seedDuplicateRequests(t *testing.T, db *sql.DB) {
+	t.Helper()
+	rows := []struct {
+		req      string
+		attempt  int
+		provider string
+		ts       string
+		fault    string
+	}{
+		{"dup-hour", 0, "p_a", "2026-11-03 10:59:59.999999+00", "none"},
+		{"dup-hour", 1, "p_a", "2026-11-03 11:00:00+00", "none"},
+		{"dup-prov", 0, "p_a", "2026-11-03 12:10:00+00", "none"},
+		{"dup-prov", 1, "p_b", "2026-11-03 12:20:00+00", "none"},
+		{"dup-day", 0, "p_b", "2026-11-04 23:59:30+00", "none"},
+		{"dup-day", 1, "p_c", "2026-11-05 00:00:30+00", "none"},
+		{"dup-fault", 0, "p_a", "2026-11-06 08:00:00+00", "breaker_qualifying"},
+		{"dup-fault", 1, "p_b", "2026-11-06 09:30:00+00", "none"},
+		{"dup-three", 0, "p_c", "2026-11-07 01:00:00+00", "none"},
+		{"dup-three", 1, "p_a", "2026-11-07 03:00:00+00", "none"},
+		{"dup-three", 2, "p_c", "2026-11-07 05:00:00+00", "none"},
+		{"dup-unauth", 0, "p_unauth", "2026-11-08 02:00:00+00", "none"},
+		{"dup-unauth", 1, "p_b", "2026-11-08 02:30:00+00", "none"},
+	}
+	for _, r := range rows {
+		if _, err := db.ExecContext(context.Background(), `
+            INSERT INTO ledger_request_credits
+                (request_id, attempt_n, provider_id, ts_utc, prompt_tokens, completion_tokens, provider_credits, fault_flag)
+            VALUES ($1, $2, $3, $4, 7, 11, 13, $5)`, r.req, r.attempt, r.provider, r.ts, r.fault); err != nil {
+			t.Fatalf("seed duplicate %s/%d: %v", r.req, r.attempt, err)
+		}
+	}
+}
+
 func seedBucketRouted(t *testing.T, db *sql.DB, rng *rand.Rand, base time.Time, n int) {
 	t.Helper()
 	reasons := []string{"completed", "completed", "stream_error_with_usage", "client_disconnect_with_usage", "upstream_error"}
@@ -158,7 +195,17 @@ func TestHourlyBucketsMatchRaw(t *testing.T) {
 	rng := rand.New(rand.NewSource(17))
 	base := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
 	seedBucketLedger(t, adminDB, rng, base, 1500)
+	seedDuplicateRequests(t, adminDB)
 	seedBucketRouted(t, adminDB, rng, base, 400)
+
+	var multi int
+	if err := adminDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM stats_lrc_multi_requests`).Scan(&multi); err != nil {
+		t.Fatalf("count multi-row requests: %v", err)
+	}
+	// dup-hour, dup-prov, dup-day, dup-three, dup-unauth (dup-fault has one qualifying row).
+	if multi != 5 {
+		t.Fatalf("multi-row requests = %d, want 5", multi)
+	}
 
 	// Every hour dirty: the bucket path reads all of it raw.
 	assertBucketsMatchRaw(t, rdb, base, "all dirty")
@@ -189,6 +236,17 @@ func TestHourlyBucketsMatchRaw(t *testing.T) {
 		`INSERT INTO ledger_request_credits (request_id, attempt_n, provider_id, ts_utc, prompt_tokens, completion_tokens, provider_credits)
          VALUES ('req-late', 0, 'p_c', '2026-11-02 03:00:00.5+00', 10, 20, 30)`,
 		`INSERT INTO provider_tokens (token_hash, provider_id) VALUES ('hash-p_unauth', 'p_unauth')`,
+		// single -> multi (a retry lands later in another hour, another provider)
+		`INSERT INTO ledger_request_credits (request_id, attempt_n, provider_id, ts_utc, prompt_tokens, completion_tokens, provider_credits)
+         SELECT request_id, 1, 'p_b', ts_utc + INTERVAL '3 hours', 1, 1, 1 FROM ledger_request_credits WHERE request_id = 'req-17'`,
+		// multi -> single (one attempt quarantined)
+		`UPDATE ledger_request_credits SET quarantined = TRUE WHERE request_id = 'dup-prov' AND attempt_n = 1`,
+		// single -> multi by fault clearing
+		`UPDATE ledger_request_credits SET fault_flag = 'none' WHERE request_id = 'dup-fault'`,
+		// multi -> single by delete
+		`DELETE FROM ledger_request_credits WHERE request_id = 'dup-three' AND attempt_n = 2`,
+		// request_id change merges two requests
+		`UPDATE ledger_request_credits SET request_id = 'dup-hour' WHERE request_id = 'req-19'`,
 		`UPDATE routed_billing_charges SET settle_reason = 'completed', completion_tokens = 7 WHERE sqlite_charge_id = 3`,
 		`DELETE FROM routed_billing_charges WHERE sqlite_charge_id = 4`,
 	} {
@@ -212,6 +270,41 @@ func TestHourlyBucketsMatchRaw(t *testing.T) {
 	if n := dirtyCount(t, rdb); n != 0 {
 		t.Fatalf("irrelevant update marked %d hours dirty", n)
 	}
+
+	// Concurrent refreshers of the same hours serialise instead of failing.
+	if _, err := adminDB.ExecContext(ctx, `UPDATE ledger_request_credits SET prompt_tokens = prompt_tokens + 1 WHERE request_id LIKE 'req-%'`); err != nil {
+		t.Fatalf("touch all hours: %v", err)
+	}
+	errs := make(chan error, 4)
+	for i := 0; i < 4; i++ {
+		go func() {
+			_, err := statsrollup.RefreshDirtyHoursForTest(ctx, rdb, 100_000)
+			errs <- err
+		}()
+	}
+	for i := 0; i < 4; i++ {
+		if err := <-errs; err != nil {
+			t.Fatalf("concurrent refresh: %v", err)
+		}
+	}
+	assertBucketsMatchRaw(t, rdb, base, "after concurrent refresh")
+
+	// A definition-version mismatch disables buckets (raw path).
+	if _, err := adminDB.ExecContext(ctx, `UPDATE stats_rollup_hourly_meta SET definition_version = 999 WHERE source = 'routed'`); err != nil {
+		t.Fatalf("bump meta: %v", err)
+	}
+	if ok, err := statsrollup.BucketsReadyForTest(ctx, rdb, "routed"); err != nil || ok {
+		t.Fatalf("buckets ready with version mismatch: ok=%v err=%v", ok, err)
+	}
+	if _, err := adminDB.ExecContext(ctx, `UPDATE stats_rollup_hourly_meta SET definition_version = 1 WHERE source = 'routed'`); err != nil {
+		t.Fatalf("restore meta: %v", err)
+	}
+
+	// TRUNCATE clears derived state, so buckets never outlive their rows.
+	if _, err := adminDB.ExecContext(ctx, `TRUNCATE routed_billing_charges`); err != nil {
+		t.Fatalf("truncate routed: %v", err)
+	}
+	assertBucketsMatchRaw(t, rdb, base, "after routed truncate")
 
 	// Without the triggers the rollup must fall back to raw rows.
 	if _, err := adminDB.ExecContext(ctx, `DROP TRIGGER stats_lrc_hourly_dirty_upd ON ledger_request_credits`); err != nil {
@@ -281,5 +374,58 @@ func TestHourlyBucketRefreshWaitsForWriter(t *testing.T) {
 	}
 	if n := dirtyCount(t, adminDB); n != 0 {
 		t.Fatalf("dirty hours after refresh = %d, want 0", n)
+	}
+}
+
+// TestHourlyBucketRefreshWaitsForLockOnlyWriter covers the writer whose
+// dirty mark is a no-op update (its transaction started before the existing
+// dirty row's marked_at): ON CONFLICT DO UPDATE ... WHERE false still locks
+// the row, so the refresh must wait for it too.
+func TestHourlyBucketRefreshWaitsForLockOnlyWriter(t *testing.T) {
+	fx, adminDB := setupRollupFixture(t)
+	rdb := rollupDB(t, fx)
+	ctx := context.Background()
+	seedProviderTokens(t, adminDB, "p_a")
+	hour := time.Date(2026, 11, 3, 10, 0, 0, 0, time.UTC)
+
+	writer, err := adminDB.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("begin writer: %v", err)
+	}
+	defer writer.Rollback()
+	// Pin the writer's now() before the later dirty mark.
+	if _, err := writer.ExecContext(ctx, `SELECT now()`); err != nil {
+		t.Fatalf("writer snapshot: %v", err)
+	}
+	time.Sleep(20 * time.Millisecond)
+	seedLedgerRow(t, adminDB, "p_a", hour.Add(5*time.Minute), 1, 2, 3) // newer marked_at, committed
+	if _, err := writer.ExecContext(ctx, `
+        INSERT INTO ledger_request_credits (request_id, attempt_n, provider_id, ts_utc, prompt_tokens, completion_tokens, provider_credits)
+        VALUES ('req-lock-only', 0, 'p_a', $1, 100, 200, 300)`, hour.Add(30*time.Minute)); err != nil {
+		t.Fatalf("writer insert: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := statsrollup.RefreshDirtyHoursForTest(ctx, rdb, 10)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		t.Fatalf("refresh finished while a lock-only writer held the dirty row (err=%v)", err)
+	case <-time.After(500 * time.Millisecond):
+	}
+	if err := writer.Commit(); err != nil {
+		t.Fatalf("writer commit: %v", err)
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+	var requests, prompt int64
+	if err := adminDB.QueryRowContext(ctx, `
+        SELECT requests, prompt_tokens FROM stats_lrc_hourly WHERE hour_start = $1 AND provider_id = 'p_a'`, hour).Scan(&requests, &prompt); err != nil {
+		t.Fatalf("read bucket: %v", err)
+	}
+	if requests != 2 || prompt != 101 {
+		t.Fatalf("bucket = (%d requests, %d prompt), want (2, 101)", requests, prompt)
 	}
 }

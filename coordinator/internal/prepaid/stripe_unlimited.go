@@ -784,7 +784,7 @@ func (s *Service) handleUnlimitedInvoiceCreated(ctx context.Context, eventID, in
 	if !renewalInvoice(inv, st) {
 		// Left to Stripe's schedule (about an hour later). Logged so a check
 		// that stops matching every renewal is visible.
-		s.cfg.Logger.Info().Str("event_id", eventID).Str("invoice_id", inv.ID).Str("subscription_id", st.ID).Str("status", st.Status).Bool("cancel_at_period_end", st.CancelAtPeriodEnd).Str("invoice_status", inv.Status).Msg("unlimited webhook: renewal left to Stripe's schedule")
+		s.cfg.Logger.Info().Str("event_id", eventID).Str("invoice_id", inv.ID).Str("subscription_id", st.ID).Str("status", st.Status).Bool("cancel_at_period_end", st.CancelAtPeriodEnd).Str("invoice_status", inv.Status).Str("sub_collection_method", st.CollectionMethod).Str("invoice_collection_method", inv.CollectionMethod).Bool("auto_advance", inv.AutoAdvance).Bool("pause_collection", len(st.PauseCollection) > 0 && string(st.PauseCollection) != "null").Msg("unlimited webhook: renewal left to Stripe's schedule")
 		return done
 	}
 	row, found, err := us.GetUnlimitedSubscriptionByID(ctx, st.ID)

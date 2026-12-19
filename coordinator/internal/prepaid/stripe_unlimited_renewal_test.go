@@ -213,3 +213,19 @@ func TestUnlimitedRenewalStripeCollectsAfterFailedEarlyCharge(t *testing.T) {
 		t.Fatalf("after Stripe collected: %+v", st)
 	}
 }
+
+// TestUnlimitedRenewalAfterTrialUsesCurrentPeriod: Stripe keeps trial_end
+// on a subscription after its trial, so a later renewal of a former trial
+// is matched on current_period_start, never on trial_end.
+func TestUnlimitedRenewalAfterTrialUsesCurrentPeriod(t *testing.T) {
+	svc, _, fake, now, _ := startPaidRenewal(t, billing.UnlimitedModeMonthly)
+	fake.mu.Lock()
+	fake.subs["sub_r"]["trial_end"] = now.Add(-60 * 24 * time.Hour).Unix()
+	fake.mu.Unlock()
+	if rec := postStripeEvent(t, svc, *now, "evt_c", "invoice.created", map[string]any{"id": "in_r2"}); rec.Code != 200 {
+		t.Fatalf("invoice.created %d %s", rec.Code, rec.Body)
+	}
+	if f, p := fake.invoiceCalls(); f != 1 || p != 1 {
+		t.Fatalf("finalize=%d pay=%d want 1/1", f, p)
+	}
+}

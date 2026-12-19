@@ -203,6 +203,27 @@ func TestSupportTicketLifecycleAndIsolation(t *testing.T) {
 	}); !errors.Is(err, storage.ErrSupportHumanTakeover) {
 		t.Fatalf("agent reply escalating with agent_auto err=%v, want ErrSupportHumanTakeover", err)
 	}
+	// Agent reply cannot reopen a closed ticket even with explicit NextStatus.
+	tClosedAgent := storage.SupportTicket{
+		TicketID: "tkt_closed_agent", AccountID: "acct_a", Channel: "console_ticket", Category: "api_error",
+		Subject: "Closed agent", Status: "open", Priority: "normal", HandlerMode: "agent_copilot",
+		LastUserActivity: now, CreatedAt: now, UpdatedAt: now,
+	}
+	if err := s.CreateSupportTicket(ctx, tClosedAgent, storage.SupportTicketMessage{
+		MessageID: "tmsg_closed_agent", TicketID: "tkt_closed_agent", SenderRole: "user", SenderLabel: "You", Body: "Help", CreatedAt: now,
+	}, 5); err != nil {
+		t.Fatalf("create closed agent ticket: %v", err)
+	}
+	if _, _, err := s.CloseSupportTicket(ctx, "tkt_closed_agent", "acct_a", "", now.Add(11*time.Second)); err != nil {
+		t.Fatalf("close agent ticket: %v", err)
+	}
+	if _, _, err := s.AdminReplySupportTicket(ctx, storage.SupportAdminReplyParams{
+		TicketID: "tkt_closed_agent", NextStatus: "open",
+		Message: storage.SupportTicketMessage{MessageID: "tmsg_ag_reopen", SenderRole: "agent", Body: "reopening"},
+		Now:     now.Add(12 * time.Second),
+	}); !errors.Is(err, storage.ErrSupportTicketClosed) {
+		t.Fatalf("agent reply reopening closed ticket err=%v, want ErrSupportTicketClosed", err)
+	}
 	// Operator reply on closed ticket without explicit NextStatus returns ErrSupportTicketClosed.
 	if _, _, err := s.AdminReplySupportTicket(ctx, storage.SupportAdminReplyParams{
 		TicketID: "tkt_a1",

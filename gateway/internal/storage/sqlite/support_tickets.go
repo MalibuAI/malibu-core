@@ -663,7 +663,7 @@ func (s *Store) AdminReplySupportTicket(ctx context.Context, p storage.SupportAd
 	if p.Message.SenderRole == "agent" && p.NextStatus == "closed" {
 		return storage.SupportTicket{}, storage.SupportTicketMessage{}, storage.ErrSupportHumanTakeover
 	}
-	if ticket.Status == "closed" && (p.NextStatus == "" || p.NextStatus == "closed") {
+	if ticket.Status == "closed" && (p.Message.SenderRole == "agent" || p.NextStatus == "" || p.NextStatus == "closed") {
 		return storage.SupportTicket{}, storage.SupportTicketMessage{}, storage.ErrSupportTicketClosed
 	}
 
@@ -796,6 +796,9 @@ func (s *Store) AdminPatchSupportTicket(ctx context.Context, p storage.SupportAd
 
 	var insertedNote *storage.SupportTicketMessage
 	if p.InternalNote != nil {
+		if p.InternalNote.SenderRole != "agent" && p.InternalNote.SenderRole != "operator" {
+			return storage.SupportTicket{}, nil, errors.New("invalid support internal note sender role")
+		}
 		var totalMsgs int
 		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM support_ticket_messages WHERE ticket_id = ?`, ticket.TicketID).Scan(&totalMsgs); err != nil {
 			return storage.SupportTicket{}, nil, err

@@ -48,7 +48,9 @@ def routed_yaml(rows: dict) -> bytes:
     return ("\n".join(out) + "\n").encode()
 
 
-ROUTED_KEY = "x-ai/grok-4.7"
+# Any row still in the shipped signed card (catalog v323 moved x-ai/grok-4.7
+# itself to billing.routed_rate_card).
+ROUTED_KEY = "deepseek/deepseek-v4.1-flash"
 
 
 def run_cli(*args: str) -> subprocess.CompletedProcess:
@@ -600,11 +602,11 @@ class RoutedHandoffDiffTests(unittest.TestCase):
         self.live = cr.pricing_credit_rows(json.loads((STATIC / "rate-card.json").read_bytes())["rows"])
         self.candidate = copy.deepcopy(self.live)
         del self.candidate[ROUTED_KEY]
-        self.served = {ROUTED_KEY, "grok-4.7", "X-AI/Grok-4.7"}
+        self.served = {ROUTED_KEY, "deepseek-v4.1-flash", "DeepSeek/DeepSeek-V4.1-Flash"}
 
     def test_identical_routed_row_is_no_move(self) -> None:
         routed = {ROUTED_KEY: self.live[ROUTED_KEY]}
-        diff, new = cr.pricing_effective_diff(self.live, self.candidate, self.served, set(), EMPTY_ACKS, {"x-ai/grok-4.7"}, routed)
+        diff, new = cr.pricing_effective_diff(self.live, self.candidate, self.served, set(), EMPTY_ACKS, {ROUTED_KEY}, routed)
         self.assertEqual(diff["unacknowledged_moves"], [])
         self.assertEqual(diff["models"], [])
         self.assertEqual(new["unacknowledged_moves"], [])

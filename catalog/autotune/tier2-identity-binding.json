@@ -1,6 +1,6 @@
 {
-  "autotune_candidates_sha256": "3616d60ffd0085434b1058cdd72429affa6c08b27f52445230aaae4b737f1e9d",
-  "generated_at": "2026-12-18T03:53:14Z",
+  "autotune_candidates_sha256": "3ccb6f25e930896a2f239cb734f35a4a2e03bc5ab322c154580ae5ffc72a452e",
+  "generated_at": "2026-12-19T11:31:34Z",
   "models": [
     {
       "catalog_key": "deepseek/deepseek-v4-flash-abliterated",
@@ -249,6 +249,6 @@
     }
   ],
   "policy_version": "autotune-policy-v1",
-  "release_id": "published-2026-12-18-grok-4-7-reprice-v322",
+  "release_id": "published-2026-12-19-routed-handoff-v323",
   "schema_version": "macprovider.tier2-identity-binding.v1"
 }

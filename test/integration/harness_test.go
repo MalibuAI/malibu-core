@@ -415,14 +415,18 @@ type coordinatorPrivacyClassOpts struct {
 }
 
 type settlementCatalogFixture struct {
-	path                    string
-	publicKey               string
-	modelHash               string
-	rateCardPath            string
-	rateCardSHA256          string
-	rateCardVersion         string
-	rateCardSigPath         string
-	runtimeRateCard         map[string]any
+	path            string
+	publicKey       string
+	modelHash       string
+	rateCardPath    string
+	rateCardSHA256  string
+	rateCardVersion string
+	rateCardSigPath string
+	runtimeRateCard map[string]any
+	// routedRateCard is billing.routed_rate_card for the coordinator config
+	// (nil = none). newScenario carries the dist routed card; the pricing
+	// lane leaves it nil so its snapshots hold the signed tables only.
+	routedRateCard          map[string]any
 	runtimeProviderShare    float64
 	runtimeGlobalMultiplier float64
 	demandRankPath          string
@@ -548,6 +552,12 @@ func newScenario(t *testing.T, opts scenarioOpts) *scenario {
 			}
 			relayBlindIdentityPublicKeys[slot.ID] = base64.RawURLEncoding.EncodeToString(pub)
 		}
+	}
+	if settlementCatalog.runtimeRateCard != nil {
+		// Routed models priced only in billing.routed_rate_card (catalog v323
+		// moved them out of the signed card the runtime rewards come from):
+		// carry the tracked dist routed card, as production does.
+		settlementCatalog.routedRateCard = distRoutedRateCard(t)
 	}
 	s.writeCoordinatorYAML(buyerPort, provPort, opts.stickyEnabled, coordServiceTok, providerCfgs, settlementCatalog, opts.settlementEnforceMode, opts.pendingDeadlineSeconds, opts.coordinatorRelayBlindEnabled, relayBlindIdentityPublicKeys, opts.coordinatorPrivacyClass)
 
@@ -832,6 +842,9 @@ func (s *scenario) writeCoordinatorYAML(buyerPort, provPort int, stickyEnabled b
 			},
 		},
 	}
+	if settlementCatalog.routedRateCard != nil {
+		cfg["billing"].(map[string]any)["routed_rate_card"] = settlementCatalog.routedRateCard
+	}
 	if settlementCatalog.autotuneCatalogPath != "" {
 		cfg["autotune"] = map[string]any{
 			"rate_card_path":               settlementCatalog.rateCardPath,
@@ -938,6 +951,32 @@ func rewardsConfigForSettlementCatalog(settlementCatalog settlementCatalogFixtur
 		"provider_share":    providerShare,
 		"rate_card":         rateCard,
 	}
+}
+
+// distRoutedRateCard returns billing.routed_rate_card from the tracked
+// coordinator/dist/coordinator.yaml.
+func distRoutedRateCard(t *testing.T) map[string]any {
+	t.Helper()
+	repoRoot, err := findRepoRoot()
+	if err != nil {
+		t.Fatalf("find repo root: %v", err)
+	}
+	raw, err := os.ReadFile(filepath.Join(repoRoot, "coordinator", "dist", "coordinator.yaml"))
+	if err != nil {
+		t.Fatalf("read dist coordinator.yaml: %v", err)
+	}
+	var doc struct {
+		Billing struct {
+			RoutedRateCard map[string]any `yaml:"routed_rate_card"`
+		} `yaml:"billing"`
+	}
+	if err := yaml.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("parse dist coordinator.yaml: %v", err)
+	}
+	if len(doc.Billing.RoutedRateCard) == 0 {
+		t.Fatal("dist coordinator.yaml carries no billing.routed_rate_card")
+	}
+	return doc.Billing.RoutedRateCard
 }
 
 func runtimeRewardsFromRateCardFixture(t *testing.T, rows map[string]struct {

@@ -59,6 +59,9 @@ func ehbpEndpointFamily(ctx context.Context, r *http.Request) (string, bool) {
 const (
 	zdrStatefulUnsupported       = "zdr_stateful_unsupported"
 	enclaveCacheRouteUnsupported = "enclave_cache_route_unsupported"
+	// teeUpstreamResponseTooLarge is tee-router's 413 for an attested
+	// response over its size limit (SPEC-054-R010).
+	teeUpstreamResponseTooLarge = "upstream_response_too_large"
 )
 
 // teeRouterErrorCode returns error.code from a tee-router JSON error body.
@@ -309,6 +312,10 @@ func (s *Server) resolveEHBPKey(r *http.Request, model string, requestedKeyID st
 			Boundary:    boundary,
 		}, 0, "", ""
 	}
+	// A -tee model with no TEE route never gets coordinator (provider) keys.
+	if s.modelRequiresSealedTEE(ctx, model) {
+		return resolvedEHBPKey{}, http.StatusServiceUnavailable, errCodeTEERouteAbsent, "This TEE model has no attested route available"
+	}
 	buyerAccountID := s.optionalEHBPBuyerAccountID(r)
 	excludeKeyID := strings.TrimSpace(r.URL.Query().Get("exclude_key_id"))
 	raw, keyID, resolvedModel, status, code, msg := s.fetchCoordinatorEHBPKeys(r, model, requestedKeyID, excludeKeyID, buyerAccountID)
@@ -529,6 +536,12 @@ func (s *Server) handleEHBPChat(
 		*modelOut = teeModel.ID
 		demand.setFunnelRequestedModel(teeModel.ID)
 		s.handleEHBPTEERequestWithPolicy(w, r, p, authn, subject, maxAllowed, teeModel, family, streamHint, encBody, demand)
+		return
+	}
+	// A -tee model with no TEE route is never sent to the coordinator.
+	if s.modelRequiresSealedTEE(r.Context(), requestedModel) {
+		demand.markGatewayFailure(http.StatusServiceUnavailable, errCodeTEERouteAbsent)
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", errCodeTEERouteAbsent, "This TEE model has no attested route available")
 		return
 	}
 	// The coordinator path serves provider-boundary keys: neither a TEE nor a
@@ -877,6 +890,10 @@ func (s *Server) handleEHBPTEERequestWithPolicy(
 				return
 			}
 		}
+		if resp.StatusCode == http.StatusRequestEntityTooLarge && teeRouterErrorCode(rawErr) == teeUpstreamResponseTooLarge {
+			writeTEEError(http.StatusRequestEntityTooLarge, "invalid_request_error", teeUpstreamResponseTooLarge, "Inference response exceeded the size limit; lower max_tokens or logprobs")
+			return
+		}
 		status, errType, errCode, msg := scrubRoutedUpstreamError(resp.StatusCode)
 		writeTEEError(status, errType, errCode, msg)
 		return
@@ -887,7 +904,11 @@ func (s *Server) handleEHBPTEERequestWithPolicy(
 	// The TEE route is always the proxy boundary: an upstream "provider"
 	// value would contradict X-Malibu-TEE.
 	w.Header().Set(ehbpBoundaryHeader, "proxy")
-	w.Header().Set(malibuTEEHeader, malibuTEEHeaderValue(true))
+	upstreamDigest, upstreamAttested := upstreamAttestedFromTEERouter(resp.Header)
+	w.Header().Set(malibuTEEHeader, malibuTEEHeaderValueFor(true, upstreamAttested))
+	if upstreamAttested {
+		w.Header().Set(teeRouterUpstreamEvidenceHeader, upstreamDigest)
+	}
 	if tier := trustTierFromContext(r.Context()); trustTierRequiresRoutedTier(tier) {
 		w.Header().Set(malibuTrustHeader, tier)
 	}

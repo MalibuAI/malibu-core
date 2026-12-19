@@ -312,6 +312,16 @@ func (s *Server) rejectRelayBlindEnvelopeIfRequired(w http.ResponseWriter, r *ht
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "relay_blind_endpoint_unsupported", "Non-chat encrypted requests require the privacy class")
 		return true
 	}
+	// A -tee or TEE-routed model is served only sealed to its TEE route,
+	// never relay-blind to the provider fleet (malibu-core#18).
+	if s.modelRequiresSealedTEE(r.Context(), env.Model) {
+		if err := s.recordRelayBlindRequiredAudit(r, accountID, walletSessionID, endpointFamily, env, body, errCodeEHBPRequired); err != nil {
+			writeError(w, http.StatusInternalServerError, "server_error", "internal_error", "Could not record relay-blind required-mode audit")
+			return true
+		}
+		writeEHBPRequired(w)
+		return true
+	}
 	if env.BuyerBinding != "" {
 		s.dispatchRelayBlindChat(w, r, body, accountID, keyID, walletSession)
 		return true
@@ -493,6 +503,14 @@ func (s *Server) handleRelayBlindEndpointDisabledBody(w http.ResponseWriter, r *
 		return
 	}
 	present, valid := privacyRequested(r)
+	if s.modelRequiresSealedTEE(r.Context(), env.Model) {
+		if err := s.recordRelayBlindRequiredAudit(r, relayBlindAccountID(authn), walletSessionID, endpointFamily, env, body, errCodeEHBPRequired); err != nil {
+			writeError(w, http.StatusInternalServerError, "server_error", "internal_error", "Could not record relay-blind required-mode audit")
+			return
+		}
+		writeEHBPRequired(w)
+		return
+	}
 	if relayblind.ValidEndpointFamily(env.EndpointFamily) && present && valid {
 		s.dispatchRelayBlindChat(w, r, body, relayBlindAccountID(authn), relayBlindKeyID(authn), authn.WalletSession)
 		return

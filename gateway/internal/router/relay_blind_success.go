@@ -272,6 +272,12 @@ func (s *Server) dispatchRelayBlindChat(w http.ResponseWriter, r *http.Request, 
 		writeError(w, 400, "invalid_request_error", "relay_blind_envelope_invalid", "Invalid relay-blind envelope")
 		return
 	}
+	// A -tee or TEE-routed model is served only sealed to its TEE route,
+	// never relay-blind to the provider fleet (malibu-core#18).
+	if s.modelRequiresSealedTEE(r.Context(), env.Model) {
+		writeEHBPRequired(w)
+		return
+	}
 	// Request conversion already happened inside the provider. Preserve the
 	// outer encrypted frames and suppress all ordinary forwarding adapters.
 	if privacy {

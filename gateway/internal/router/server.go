@@ -546,6 +546,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("/v1/.well-known/hpke-keys", s.withCORS(http.MethodGet, http.HandlerFunc(s.handleEHBPWellKnownKeys)))
 	mux.Handle("/v1/ehbp/keys", s.withCORS(http.MethodGet, http.HandlerFunc(s.handleEHBPKeysJSON)))
 	mux.Handle(ehbpAttestationPath, s.withCORS(http.MethodGet, http.HandlerFunc(s.handleEHBPAttestation)))
+	mux.Handle(upstreamEvidencePathPrefix, s.withCORS(http.MethodGet, http.HandlerFunc(s.handleUpstreamEvidence)))
 	mux.Handle("/v1/openrouter/models", s.withCORS(http.MethodGet, http.HandlerFunc(s.handleOpenRouterModels)))
 	mux.HandleFunc("/v1/usage", s.handleUsage)
 	// SPEC-006 §5.5.2 request inspector (malibu-core#156).
@@ -3203,6 +3204,9 @@ func writeJSON(w http.ResponseWriter, status int, body any) {
 // not silently reintroduce finding H2 by defaulting a transient code to
 // false just because it took the fallback path.
 var gatewayRetryableByCode = map[string]bool{
+	// malibu-core#18 attested upstream: no TEE route or evidence relay
+	// briefly unavailable.
+	"tee_route_unavailable": true, "upstream_evidence_unavailable": true,
 	// SPEC-006-R040 device authorization: store briefly unavailable or at
 	// its live-authorization cap.
 	"device_auth_failed": true, "device_auth_busy": true, "device_code_attempts_exceeded": true,
@@ -3307,6 +3311,8 @@ var gatewayRetryableByCode = map[string]bool{
 // code must be explicitly triaged into one set or the other rather than
 // silently defaulting to false.
 var gatewayPermanentCodes = map[string]bool{
+	// malibu-core#18: a -tee model refuses plain HTTPS; evidence lookups.
+	"ehbp_required": true, "invalid_evidence_digest": true, "upstream_evidence_not_found": true, "upstream_evidence_route_absent": true,
 	// SPEC-006-R040 device authorization refusals.
 	"invalid_client_name": true, "device_code_not_found": true, "invalid_decision": true,
 	"device_approve_restricted_key": true, "too_many_api_keys": true,
@@ -3509,6 +3515,7 @@ var gatewayPermanentCodes = map[string]bool{
 	"conflicting_header_alias":        true, // SPEC-006-R038
 	"zdr_stateful_unsupported":        true,
 	"enclave_cache_route_unsupported": true,
+	"upstream_response_too_large":     true,
 	// The stream reached its stream_ceiling while the provider was still
 	// producing. The same request runs into the same limit, and an automatic
 	// retry re-bills the partial output; the buyer lowers max_tokens instead.

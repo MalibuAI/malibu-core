@@ -77,7 +77,7 @@ func TestReconcileTrustWithPrivacyMode(t *testing.T) {
 	}
 }
 
-func trustTEEHarness(t *testing.T, ehbpEnabled bool) (*fallbackBillingHarness, *atomic.Int64, *atomic.Int64, *atomic.Int64) {
+func trustTEEHarness(t *testing.T, ehbpEnabled bool, extra ...func(*config.Config)) (*fallbackBillingHarness, *atomic.Int64, *atomic.Int64, *atomic.Int64) {
 	t.Helper()
 	var teeHits, otherHits, baseHits atomic.Int64
 	tee := okUpstream(t, "from-tee", &teeHits)
@@ -96,6 +96,9 @@ func trustTEEHarness(t *testing.T, ehbpEnabled bool) (*fallbackBillingHarness, *
 				},
 			},
 			{ID: "plain-only", UpstreamID: "plain-only", MaxOutputTokens: 1024, ContextWindow: 32768, BaseURL: other.URL},
+		}
+		for _, f := range extra {
+			f(cfg)
 		}
 	})
 	return fh, &teeHits, &otherHits, &baseHits

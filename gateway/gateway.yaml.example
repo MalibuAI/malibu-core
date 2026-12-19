@@ -275,6 +275,10 @@ features:
   ehbp:
     enabled: true
     max_request_bytes: 2097152
+    # malibu-core#18: serve -tee / TEE-routed models only sealed to their TEE
+    # route (plaintext refused with ehbp_required). Default false; the TEE CVM
+    # turns it on together with the attested-upstream tee-router.
+    tee_sealed_only: false
 
 cors:
   allowed_origins:

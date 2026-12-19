@@ -1,7 +1,9 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.154 (2026-12-19, routed request-id dedupe without a local write; running daily quota total)
+**Version:** 0.9.155 (2026-12-19, -tee models are sealed-only; attested upstream evidence)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.54, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.155 (2026-12-19, Related: MalibuAI/malibu-core#18):** §5.4.7 and §5.4.8. New gateway setting `features.ehbp.tee_sealed_only` (default `false`; the TEE CVM turns it on together with the attested-upstream tee-router). When it is on, a `-tee` model is served only over EHBP to its attested TEE route: a plaintext request for a model whose requested name, id, `upstream_id` or alias ends in `-tee`, or that is TEE-routed (directly or through a reasoning alias or a trust-tier rewrite), is refused with `400` `invalid_request_error` `ehbp_required` before any routing decision, whatever `X-Malibu-Trust` or `X-Malibu-Sort` says; so `X-Malibu-Trust: tee` on plaintext, and `zdr` landing on a TEE route, answer `ehbp_required`, and no plaintext response carries `X-Malibu-TEE`; a sealed request or key discovery for a `-tee` model with no TEE route is refused with `503` `service_unavailable` `tee_route_unavailable` and never reaches the coordinator. `X-Malibu-TEE` gains `upstream=gpu-tee-attested`, sent on a sealed TEE response when tee-router reports that it served the request through an attested upstream (the backend instance's CPU TEE quote and GPU evidence verified with a fresh nonce); that response also carries `X-Malibu-Upstream-Evidence: sha256:<64 hex>`. New `GET /v1/ehbp/upstream-evidence/sha256:<64 lowercase hex>` (needs a Malibu API key; selected like `/v1/ehbp/attestation` by `X-Malibu-Model` or `?model=`; rate-limited per IP) returns the evidence bundle after checking that it hashes to the digest. Only an upstream `200` is attested content: any other upstream status is answered with a generic error (a request-shaped `400`/`413`/`415`/`422` stays a client error and does not count against the route's breaker) and never carries evidence or `upstream=gpu-tee-attested`. An attested route serves only `/v1/chat/completions` (`400` `enclave_cache_route_unsupported` elsewhere). Framing and envelope: SPEC-054-R010. The evidence's `cpu.tcb_status` says whether the backend platform's TCB was appraised; `not_appraised` means the client must appraise it. New codes: permanent `ehbp_required`, `invalid_evidence_digest`, `upstream_evidence_not_found`, `upstream_evidence_route_absent`; retryable `tee_route_unavailable`, `upstream_evidence_unavailable`.
 
 **Change log v0.9.154 (2026-12-19):** `SPEC-006-R030` item 3 and §14.3b. A direct routed request no longer takes and refunds a zero-token `quota_reservations` claim before routed admission; it writes no local row. Request-id dedupe is kept without a write: a second request with the same account and request id while the first routed dispatch is running is answered `409` `invalid_request_error` `duplicate_request_id` before routed admission, also while admission is down; an id the account already used on a path that holds a local quota reservation is answered the same `409` after one read; every later replay of a routed id is refused by the coordinator's routed hold, as before. A routed spillover keeps its claim. A WS-pool, EHBP or relay-blind request whose id this gateway is dispatching as a direct routed request at that moment is answered the same `409` after its own hold is refunded. The one visible difference: a request id first used on a direct routed request that has already finished is no longer refused when the same account later sends it to a WS-pool, EHBP or relay-blind model; each lane bills its own request. The in-flight check is per gateway process. The paid daily quota's use (§14.3b) is read from a running per-day total instead of being summed over the day's `usage_events` on every reservation; quota decisions are unchanged.
 
@@ -2506,9 +2508,10 @@ empty or unknown value is `400` `invalid_trust_header`.
    equivalence says nothing about where a leg runs. A tier never promotes a
    non-equivalent leg to primary.
 
-The prompt still reaches the gateway in plaintext over TLS unless the client
-uses EHBP; `tee` limits where the gateway sends it, and does not by itself
-hide it from the gateway.
+Since v0.9.155 (malibu-core#18), with `features.ehbp.tee_sealed_only` on, a plaintext request that names or resolves
+to a `-tee` or TEE-routed model is refused with `400` `ehbp_required` before
+any leg is chosen, so `tee` is satisfiable only with EHBP, and `zdr` is
+satisfied on plaintext only by non-TEE legs flagged `zdr: true`.
 
 #### 5.4.8 `X-Malibu-TEE` and the gateway-owned `X-Malibu-*` namespace (`SPEC-006-R039`)
 
@@ -2524,12 +2527,15 @@ and idempotent replays omit it).
 | `v` | `1` | Grammar version. |
 | `ehbp` | `rfc9458`, `none` | Bodies sealed end to end with RFC 9458 EHBP (SPEC-054), or plain HTTPS. |
 | `attestation` | `client-verify`, `none` | `client-verify` (sealed only): the body was encrypted to a key bound to the route's Intel TDX attestation at `/v1/ehbp/attestation`, which a client verifies itself (SPEC-054 §5). The gateway never sends `verified`; SDKs report their own verification result separately and do not rewrite this header. `none` (plain HTTPS): the plaintext crossed the gateway, so the route's attestation says nothing about this request's path. |
-| `upstream` | `tls-unmeasured` | Inside the enclave the decrypted request goes over TLS to an inference host whose code is not measured. `gpu-tee-attested` is reserved for GPU-TEE attestation (malibu-core#18). |
+| `upstream` | `tls-unmeasured`, `gpu-tee-attested` | `tls-unmeasured`: inside the enclave the decrypted request goes over TLS to an inference host whose code is not measured. `gpu-tee-attested` (sealed only, malibu-core#18): tee-router sent the request, encrypted, only to a backend instance whose CPU TEE quote and GPU evidence it verified, with a fresh nonce, against an upstream policy whose SHA-256 the measured compose file carries. The response then carries `X-Malibu-Upstream-Evidence: sha256:<hex>`; the same digest is inside the sealed body (the first SSE event is the comment `: malibu-upstream-evidence sha256:<hex>`, or a JSON response has the top-level string field `malibu_upstream_evidence`), and `GET /v1/ehbp/upstream-evidence/sha256:<hex>` (Malibu API key required; pass the same `X-Malibu-Model`) returns the evidence bundle for the client to verify itself. Only the digest inside the sealed body is protected; a client must use only the first SSE event, parse the JSON field with an exact, case-sensitive key, require the EHBP end-of-stream sentinel, reject a sealed `200` that lacks the in-body digest when it requires an attested upstream (SPEC-054-R010), and appraise the backend TCB itself when the evidence says `tcb_status: not_appraised`. Error responses never carry this value. |
 
-A plaintext request carries it only when the leg that served it is on the
-model's TEE route origin (§5.4.7 item 2); a `-tee` model that fails
-over to another leg, a seller-served response, a provider-boundary EHBP
-response, an error response and every other route carry none. On the TEE
+With `features.ehbp.tee_sealed_only` on (v0.9.155) a plaintext request for a
+`-tee` or TEE-routed model is refused (`ehbp_required`), so only sealed
+responses carry it; with it off, a plaintext request carries it only when the
+leg that served it is on the model's TEE route origin (§5.4.7 item 2), and a
+`-tee` model that fails over to another leg carries none; a
+seller-served response, a provider-boundary EHBP response, an error
+response and every other route carry none. On the TEE
 EHBP path `X-Malibu-EHBP-Boundary` is always `proxy`. The value has no host, supplier or
 account identifier.
 

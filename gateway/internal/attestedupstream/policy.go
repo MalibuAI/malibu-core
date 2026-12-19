@@ -6,6 +6,13 @@
 // built tee-router image; the public image registers none, so a public build
 // configured with an upstream policy refuses to start.
 //
+// Cryptographic verification is the adapter's job: it checks the TDX quote,
+// the GPU attestation tokens and the binding to the instance's keys before it
+// returns an Evidence. tee-router re-checks only what this package can see
+// without the adapter (canonical bytes, policy hash, expiry, the reuse bound
+// and the TCB status vocabulary); it does not re-verify the quote or tokens.
+// A verifier of the served evidence must verify them itself.
+//
 // The backend's identity, address and measurement allowlist live in the
 // upstream policy, a JSON document delivered as an encrypted env value. The
 // measured compose file carries the policy's SHA-256 as a literal value, and

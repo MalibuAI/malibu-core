@@ -240,6 +240,8 @@ func TestPlainRequestForTEEOnlyModelRefused(t *testing.T) {
 		{"upstream_id ends in -tee", "/v1/chat/completions", chat("upstreamed")},
 		{"reasoning alias of -tee slug", "/v1/chat/completions", chat("secure-tee-high")},
 		{"reasoning alias of tee-routed model", "/v1/chat/completions", chat("vault-high")},
+		{"model array with -tee first", "/v1/chat/completions", `{"models":["secure-tee","plain-only"],"messages":[{"role":"user","content":"secret"}]}`},
+		{"model array on messages", "/v1/messages", `{"models":["vault","plain-only"],"max_tokens":16,"messages":[{"role":"user","content":"secret"}]}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rec := post(tc.path, tc.body)

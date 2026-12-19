@@ -9,7 +9,9 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/augstar/macprovider-gateway/internal/auth"
 	"github.com/augstar/macprovider-gateway/internal/config"
@@ -67,14 +69,20 @@ func TestInstantSignupMintsWorkingFreeTierKey(t *testing.T) {
 	if !strings.HasPrefix(resp.APIKey, "mp_") || resp.KeyID == "" {
 		t.Fatalf("api_key=%q key_id=%q", resp.APIKey, resp.KeyID)
 	}
-	if resp.BaseURL != "https://api.malibu.tech/v1" || resp.FreeDailyTokens != 1_000_000 ||
+	if resp.BaseURL != "https://api.malibu.tech/v1" || resp.FreeDailyTokens != 0 ||
 		resp.DefaultModel != "qwen/qwen3.6-27b" || resp.ConsoleURL != "https://malibu.tech/console" || len(resp.NextSteps) == 0 {
 		t.Fatalf("unexpected response %+v", resp)
 	}
+	if !strings.Contains(strings.Join(resp.NextSteps, " "), "0 free daily tokens") {
+		t.Fatalf("next_steps missing zero free daily tokens note: %+v", resp.NextSteps)
+	}
+	if strings.Contains(strings.Join(resp.NextSteps, " "), "Google") {
+		t.Fatalf("next_steps should omit Google when GoogleOAuthEnabled is false: %+v", resp.NextSteps)
+	}
 
-	// The key authenticates, and its account is free tier, instant-signup bounded.
+	// The key authenticates, and its account is prepaid, instant-signup bounded.
 	validation := validateKeyForTest(t, store, resp.APIKey)
-	if validation.QuotaClass != "default" || validation.ConcurrencyClass != instantSignupConcurrency || validation.KeyStatus != "active" {
+	if validation.QuotaClass != "prepaid" || validation.ConcurrencyClass != instantSignupConcurrency || validation.KeyStatus != "active" {
 		t.Fatalf("validation=%+v", validation)
 	}
 	if !isInstantSignupAccount(validation.AccountID) {
@@ -115,19 +123,25 @@ func TestInstantSignupMintsWorkingFreeTierKey(t *testing.T) {
 		t.Fatal("an emptied balance must restore the bounds")
 	}
 
-	// /v1/usage reports the bound in force.
+	// /v1/usage reports prepaid billing class, zero daily quota, and the bound in force.
 	usageReq := httptest.NewRequest(http.MethodGet, "/v1/usage", nil)
 	usageReq.Header.Set("Authorization", "Bearer "+resp.APIKey)
 	usageRec := httptest.NewRecorder()
 	h.ServeHTTP(usageRec, usageReq)
 	var usage struct {
-		Quota struct {
-			ConcurrencyLimit     int `json:"concurrency_limit"`
-			RequestRatePerSecond int `json:"request_rate_per_second"`
+		BillingClass string `json:"billing_class"`
+		Quota        struct {
+			DailyTokensLimit     int64 `json:"daily_tokens_limit"`
+			DailyTokensRemaining int64 `json:"daily_tokens_remaining"`
+			ConcurrencyLimit     int   `json:"concurrency_limit"`
+			RequestRatePerSecond int   `json:"request_rate_per_second"`
 		} `json:"quota"`
 	}
 	if err := json.Unmarshal(usageRec.Body.Bytes(), &usage); err != nil || usageRec.Code != http.StatusOK {
 		t.Fatalf("usage status=%d err=%v body=%s", usageRec.Code, err, usageRec.Body.String())
+	}
+	if usage.BillingClass != "prepaid" || usage.Quota.DailyTokensLimit != 0 || usage.Quota.DailyTokensRemaining != 0 {
+		t.Fatalf("usage billing/quota=%s %+v", usage.BillingClass, usage.Quota)
 	}
 	if usage.Quota.ConcurrencyLimit != q.InstantSignupConcurrency || usage.Quota.RequestRatePerSecond != q.InstantSignupRequestRatePerSecond {
 		t.Fatalf("usage reports %+v", usage.Quota)
@@ -404,5 +418,483 @@ func TestInstantSignupRuntimeKillSwitch(t *testing.T) {
 	out := postInstantSignup(t, h, "203.0.113.81", `{"email":"off@mail-box.io","agent":"codex"}`)
 	if out.Code != http.StatusServiceUnavailable || instantSignupErrCode(t, out) != "instant_signup_disabled" {
 		t.Fatalf("status=%d body=%s", out.Code, out.Body.String())
+	}
+}
+
+func TestInstantSignupZeroFreeQuotaAndPrepaidFunding(t *testing.T) {
+	var balanceBody atomic.Value
+	balanceBody.Store(`{"paid":"0.000000","available":"0.000000"}`)
+	var chatCalls atomic.Int32
+	var sawAllowanceRequired atomic.Bool
+
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		jsonHeader := http.Header{"Content-Type": []string{"application/json"}}
+		switch r.URL.Path {
+		case prepaidUpstreamPrefix + "balance":
+			return responseWithBody(http.StatusOK, jsonHeader, balanceBody.Load().(string)), nil
+		case "/v1/chat/completions":
+			chatCalls.Add(1)
+			if r.Header.Get(allowanceRequiredHeader) == "1" {
+				sawAllowanceRequired.Store(true)
+			}
+			hdr := http.Header{}
+			hdr.Set("Content-Type", "application/json")
+			hdr.Set(allowanceFundingHeader, allowanceFundingAllowance)
+			hdr.Set(allowanceActiveHeader, "0")
+			return responseWithBody(http.StatusOK, hdr, retryChatSuccessBody), nil
+		default:
+			return responseWithBody(http.StatusNotFound, jsonHeader, `{}`), nil
+		}
+	})}
+	h, store, dbPath, cfg := newRetryHarness(t, client, func(c *config.Config) {
+		c.Public.BaseURL = "https://api.malibu.tech"
+		c.Quotas.InstantSignupConcurrency = 2
+		c.Quotas.InstantSignupRequestRatePerSecond = 20
+		c.Quotas.AccountConcurrency = 10
+		c.Quotas.AccountRequestRatePerSecond = 50
+	})
+
+	// 1. Mint a new instant-signup account.
+	rec := postInstantSignup(t, h, "203.0.113.91", `{"email":"prepaid@example-mail.io","agent":"claude-code"}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("signup status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var signup struct {
+		APIKey          string `json:"api_key"`
+		FreeDailyTokens int64  `json:"free_daily_tokens"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &signup); err != nil {
+		t.Fatal(err)
+	}
+	if signup.FreeDailyTokens != 0 {
+		t.Fatalf("free_daily_tokens=%d want 0", signup.FreeDailyTokens)
+	}
+
+	// 2. Unfunded instant-signup call is refused with 429 quota_exhausted and never reaches chat upstream.
+	out := postChat(t, h, signup.APIKey, chatBody(false), map[string]string{"X-Request-ID": "00000000-0000-4000-8000-00000000b101"})
+	if out.Code != http.StatusTooManyRequests || !strings.Contains(out.Body.String(), "quota_exhausted") {
+		t.Fatalf("unfunded chat status=%d body=%s", out.Code, out.Body.String())
+	}
+	if got := out.Header().Get("X-RateLimit-Limit"); got != "0" {
+		t.Fatalf("X-RateLimit-Limit=%q want 0", got)
+	}
+	if chatCalls.Load() != 0 {
+		t.Fatalf("unfunded chat reached upstream %d times", chatCalls.Load())
+	}
+
+	// 3. Once coordinator confirms spendable balance, chat succeeds via allowance-required and bounds lift.
+	balanceBody.Store(`{"paid":"5.000000","available":"5.000000"}`)
+	balReq := httptest.NewRequest(http.MethodGet, "/v1/balance", nil)
+	balReq.Header.Set("Authorization", "Bearer "+signup.APIKey)
+	balRec := httptest.NewRecorder()
+	h.ServeHTTP(balRec, balReq)
+	if balRec.Code != http.StatusOK {
+		t.Fatalf("balance status=%d body=%s", balRec.Code, balRec.Body.String())
+	}
+	v := validateKeyForTest(t, store, signup.APIKey)
+	if active, err := store.AllowanceDayActive(context.Background(), v.AccountID, instantFundedMarker); err != nil || !active {
+		t.Fatalf("after /v1/balance: instant_funded=(%v, %v) balBody=%s", active, err, balRec.Body.String())
+	}
+	out = postChat(t, h, signup.APIKey, chatBody(false), map[string]string{"X-Request-ID": "00000000-0000-4000-8000-00000000b102"})
+	if out.Code != http.StatusOK {
+		t.Fatalf("funded chat status=%d body=%s", out.Code, out.Body.String())
+	}
+	if active, err := store.AllowanceDayActive(context.Background(), v.AccountID, instantFundedMarker); err != nil || !active {
+		t.Fatalf("after funded chat: instant_funded=(%v, %v)", active, err)
+	}
+	if chatCalls.Load() != 1 || !sawAllowanceRequired.Load() {
+		t.Fatalf("chatCalls=%d sawAllowanceRequired=%v", chatCalls.Load(), sawAllowanceRequired.Load())
+	}
+	usageReq := httptest.NewRequest(http.MethodGet, "/v1/usage", nil)
+	usageReq.Header.Set("Authorization", "Bearer "+signup.APIKey)
+	usageRec := httptest.NewRecorder()
+	h.ServeHTTP(usageRec, usageReq)
+	var usage struct {
+		BillingClass string `json:"billing_class"`
+		Quota        struct {
+			DailyTokensLimit     int64 `json:"daily_tokens_limit"`
+			ConcurrencyLimit     int   `json:"concurrency_limit"`
+			RequestRatePerSecond int   `json:"request_rate_per_second"`
+		} `json:"quota"`
+	}
+	if err := json.Unmarshal(usageRec.Body.Bytes(), &usage); err != nil || usageRec.Code != http.StatusOK {
+		t.Fatalf("usage status=%d err=%v body=%s", usageRec.Code, err, usageRec.Body.String())
+	}
+	if usage.BillingClass != "prepaid" || usage.Quota.DailyTokensLimit != 0 ||
+		usage.Quota.ConcurrencyLimit != cfg.Quotas.AccountConcurrency || usage.Quota.RequestRatePerSecond != cfg.Quotas.AccountRequestRatePerSecond {
+		t.Fatalf("funded usage=%+v", usage)
+	}
+
+	// 4. A pre-existing acct_inst_* row migrated from default -> prepaid is refused when unfunded.
+	balanceBody.Store(`{"paid":"0.000000","available":"0.000000"}`)
+	legacyKey := createAccountAndKey(t, store, cfg, "acct_inst_migrated_legacy")
+	// Clear the migration marker and re-run Migrate to simulate upgrading a pre-change DB.
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`DELETE FROM runtime_config WHERE key = 'migration.instant_signup_prepaid_quota.v1'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Migrate(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	out = postChat(t, h, legacyKey, chatBody(false), map[string]string{"X-Request-ID": "00000000-0000-4000-8000-00000000b103"})
+	if out.Code != http.StatusTooManyRequests || !strings.Contains(out.Body.String(), "quota_exhausted") {
+		t.Fatalf("migrated unfunded chat status=%d body=%s", out.Code, out.Body.String())
+	}
+	if got := out.Header().Get("X-RateLimit-Limit"); got != "0" {
+		t.Fatalf("migrated X-RateLimit-Limit=%q want 0", got)
+	}
+	migratedAcct, err := store.LookupAccount(context.Background(), "acct_inst_migrated_legacy")
+	if err != nil || migratedAcct.QuotaClass != "prepaid" {
+		t.Fatalf("migrated account=(%+v, %v), want quota_class=prepaid", migratedAcct, err)
+	}
+	if chatCalls.Load() != 1 {
+		t.Fatalf("migrated unfunded chat reached upstream: chatCalls=%d", chatCalls.Load())
+	}
+}
+
+func TestInstantSignupNextStepsIncludesGoogleWhenEnabled(t *testing.T) {
+	h, _, _, _ := newTestHarnessConfig(t, nil, func(c *config.Config) {
+		c.Auth.GoogleOAuthEnabled = true
+	})
+	rec := postInstantSignup(t, h, "203.0.113.95", `{"email":"g-enabled@example-mail.io","agent":"claude-code"}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "GitHub or Google") {
+		t.Fatalf("expected Google sign-in mention when enabled: %s", rec.Body.String())
+	}
+}
+
+func TestInstantSignupProbeSaturationFailsClosedAndIsolatesPayingProbes(t *testing.T) {
+	var balanceCalls atomic.Int32
+	var chatCalls atomic.Int32
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		jsonHeader := http.Header{"Content-Type": []string{"application/json"}}
+		switch r.URL.Path {
+		case prepaidUpstreamPrefix + "balance":
+			balanceCalls.Add(1)
+			return responseWithBody(http.StatusOK, jsonHeader, `{"paid":"5.000000","available":"5.000000"}`), nil
+		case prepaidUpstreamPrefix + "deposit-tx":
+			return responseWithBody(http.StatusOK, jsonHeader, `{"status":"credited","available":"5.000000"}`), nil
+		case "/v1/chat/completions":
+			chatCalls.Add(1)
+			return responseWithBody(http.StatusOK, jsonHeader, retryChatSuccessBody), nil
+		default:
+			return responseWithBody(http.StatusNotFound, jsonHeader, `{}`), nil
+		}
+	})}
+	_, store, _, cfg := newRetryHarness(t, client, func(c *config.Config) {
+		c.Limits.ModelSharedConcurrency = map[string]config.ModelSharedConcurrency{
+			"llama": {MaxInFlight: 1},
+		}
+	})
+	srv := New(cfg, store, nil, WithHTTPClient(client))
+	h := srv.Handler()
+
+	// Sign up through the real endpoint so quota_class='prepaid'.
+	rec := postInstantSignup(t, h, "203.0.113.97", `{"email":"sat@example-mail.io","agent":"claude-code"}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("signup status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var signup struct {
+		APIKey string `json:"api_key"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &signup); err != nil {
+		t.Fatal(err)
+	}
+
+	// Fill only the instant-signup probe semaphore (cap 2), leaving syncFundingProbeSem open.
+	for range cap(srv.instantFundingProbeSem) {
+		srv.instantFundingProbeSem <- struct{}{}
+	}
+	defer func() {
+		for len(srv.instantFundingProbeSem) > 0 {
+			<-srv.instantFundingProbeSem
+		}
+	}()
+
+	// Unfunded instant-signup chat must fail closed locally without hitting chat or balance upstream.
+	out := postChat(t, h, signup.APIKey, chatBody(false), map[string]string{"X-Request-ID": "00000000-0000-4000-8000-00000000c101"})
+	if out.Code != http.StatusTooManyRequests || !strings.Contains(out.Body.String(), "quota_exhausted") {
+		t.Fatalf("saturated instant chat status=%d body=%s", out.Code, out.Body.String())
+	}
+	if got := out.Header().Get("X-RateLimit-Limit"); got != "0" {
+		t.Fatalf("saturated X-RateLimit-Limit=%q want 0", got)
+	}
+	if chatCalls.Load() != 0 || balanceCalls.Load() != 0 {
+		t.Fatalf("saturated instant probe leaked upstream: chatCalls=%d balanceCalls=%d", chatCalls.Load(), balanceCalls.Load())
+	}
+
+	// Self-minting optimistic prepaidMarker (deposit-intent / unverified
+	// PAYMENT-SIGNATURE) must not bypass instant-signup saturation fail-closed.
+	v := validateKeyForTest(t, store, signup.APIKey)
+	srv.notePrepaid(context.Background(), v.AccountID)
+	out = postChat(t, h, signup.APIKey, chatBody(false), map[string]string{"X-Request-ID": "00000000-0000-4000-8000-00000000c102"})
+	if out.Code != http.StatusTooManyRequests || !strings.Contains(out.Body.String(), "quota_exhausted") {
+		t.Fatalf("prepaidMarker-primed saturated instant chat status=%d body=%s", out.Code, out.Body.String())
+	}
+	if got := out.Header().Get("X-RateLimit-Limit"); got != "0" {
+		t.Fatalf("prepaidMarker-primed X-RateLimit-Limit=%q want 0", got)
+	}
+	if chatCalls.Load() != 0 || balanceCalls.Load() != 0 {
+		t.Fatalf("prepaidMarker-primed saturated instant probe leaked upstream: chatCalls=%d balanceCalls=%d", chatCalls.Load(), balanceCalls.Load())
+	}
+
+	// A credited deposit (/v1/balance/deposit-tx) persists instant_funded, so
+	// the instant-signup account is admitted immediately even while
+	// instantFundingProbeSem is saturated.
+	depReq := httptest.NewRequest(http.MethodPost, "/v1/balance/deposit-tx", strings.NewReader(`{"tx_hash":"0xabc"}`))
+	depReq.Header.Set("Authorization", "Bearer "+signup.APIKey)
+	depReq.Header.Set("Content-Type", "application/json")
+	depRec := httptest.NewRecorder()
+	h.ServeHTTP(depRec, depReq)
+	if depRec.Code != http.StatusOK {
+		t.Fatalf("deposit-tx status=%d body=%s", depRec.Code, depRec.Body.String())
+	}
+	out = postChat(t, h, signup.APIKey, chatBody(false), map[string]string{"X-Request-ID": "00000000-0000-4000-8000-00000000c103"})
+	if out.Code != http.StatusOK || chatCalls.Load() != 1 || balanceCalls.Load() != 0 {
+		t.Fatalf("funded instant chat under saturation: status=%d chatCalls=%d balanceCalls=%d body=%s", out.Code, chatCalls.Load(), balanceCalls.Load(), out.Body.String())
+	}
+	srv.noteAccountFunding(v.AccountID, false)
+
+	// Shared-slot model bypass: an unfunded instant-signup account bypasses the
+	// shared model slot queue immediately when instantFundingProbeSem is saturated.
+	holdSlot, err := srv.acquireModelSlot(context.Background(), "llama", "acct_holder", 1)
+	if err != nil {
+		t.Fatalf("acquireModelSlot holder: %v", err)
+	}
+	defer holdSlot()
+	bypassStart := time.Now()
+	out = postChat(t, h, signup.APIKey, chatBody(false), map[string]string{"X-Request-ID": "00000000-0000-4000-8000-00000000c104"})
+	if out.Code != http.StatusTooManyRequests || !strings.Contains(out.Body.String(), "quota_exhausted") {
+		t.Fatalf("shared-slot saturated instant chat status=%d body=%s", out.Code, out.Body.String())
+	}
+	if elapsed := time.Since(bypassStart); elapsed >= time.Second {
+		t.Fatalf("shared-slot saturated instant chat waited %s in slot queue", elapsed)
+	}
+
+	// Paying prepaid_* accounts still have full access to syncFundingProbeSem.
+	funded, _, semSat := srv.probePrepaidBalanceStatus(context.Background(), "prepaid_paying_ok")
+	if !funded || semSat {
+		t.Fatalf("paying probe blocked by instant saturation: funded=%v semSat=%v", funded, semSat)
+	}
+
+	// Live context cancelling during semaphore wait returns cleanly in <150ms without setting semSaturated.
+	waitCtx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	funded, confirmedZero, semSat := srv.probePrepaidBalanceStatus(waitCtx, "acct_inst_cancel_test")
+	if funded || confirmedZero || semSat {
+		t.Fatalf("cancelled instant probe = (%v,%v,%v), want (false,false,false)", funded, confirmedZero, semSat)
+	}
+	if elapsed := time.Since(start); elapsed >= 150*time.Millisecond {
+		t.Fatalf("cancelled instant probe waited %s, want <150ms", elapsed)
+	}
+}
+
+func TestProbeLeaderCancelRetriesLiveWaiter(t *testing.T) {
+	var balanceCalls atomic.Int32
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == prepaidUpstreamPrefix+"balance" {
+			balanceCalls.Add(1)
+			return responseWithBody(http.StatusOK, http.Header{"Content-Type": {"application/json"}}, `{"paid":"5.000000","available":"5.000000"}`), nil
+		}
+		return responseWithBody(http.StatusNotFound, nil, `{}`), nil
+	})}
+	_, store, _, cfg := newRetryHarness(t, client, nil)
+	srv := New(cfg, store, nil, WithHTTPClient(client))
+
+	for range cap(srv.instantFundingProbeSem) {
+		srv.instantFundingProbeSem <- struct{}{}
+	}
+	acct := "acct_inst_leader_cancel"
+	leaderCtx, cancelLeader := context.WithCancel(context.Background())
+	leaderDone := make(chan struct{})
+	go func() {
+		defer close(leaderDone)
+		srv.probePrepaidBalanceStatus(leaderCtx, acct)
+	}()
+	// Wait until the leader has registered its flight.
+	var flight *syncProbeFlight
+	for deadline := time.Now().Add(time.Second); time.Now().Before(deadline); time.Sleep(2 * time.Millisecond) {
+		srv.prepaidZeroProbeMu.Lock()
+		flight = srv.syncProbeFlights[acct]
+		srv.prepaidZeroProbeMu.Unlock()
+		if flight != nil {
+			break
+		}
+	}
+	if flight == nil {
+		t.Fatal("timed out waiting for probe leader flight registration")
+	}
+	waiterDone := make(chan struct {
+		funded, confirmedZero, semSat bool
+	}, 1)
+	go func() {
+		f, z, s := srv.probePrepaidBalanceStatus(context.Background(), acct)
+		waiterDone <- struct{ funded, confirmedZero, semSat bool }{f, z, s}
+	}()
+	// Wait until the waiter joins the flight, then cancel the leader and release a slot.
+	joined := false
+	for deadline := time.Now().Add(time.Second); time.Now().Before(deadline); time.Sleep(2 * time.Millisecond) {
+		srv.prepaidZeroProbeMu.Lock()
+		joined = flight.joinedWaiters > 0
+		srv.prepaidZeroProbeMu.Unlock()
+		if joined {
+			break
+		}
+	}
+	if !joined {
+		t.Fatal("timed out waiting for live waiter to join probe flight")
+	}
+	cancelLeader()
+	<-leaderDone
+	srv.prepaidZeroProbeMu.Lock()
+	canceled := flight.leaderCanceled
+	_, hasZero := srv.prepaidZeroProbe[acct]
+	srv.prepaidZeroProbeMu.Unlock()
+	if !canceled {
+		t.Fatal("expected flight.leaderCanceled=true after leader cancel")
+	}
+	if hasZero {
+		t.Fatal("canceled leader must not record prepaidZeroProbe cooldown")
+	}
+	<-srv.instantFundingProbeSem
+	res := <-waiterDone
+	<-srv.instantFundingProbeSem
+	if !res.funded || res.semSat || balanceCalls.Load() != 1 {
+		t.Fatalf("live waiter after leader cancel = %+v balanceCalls=%d, want funded=true semSat=false balanceCalls=1", res, balanceCalls.Load())
+	}
+}
+
+func TestProbeExhaustedLeaderCancelsAndNoInstantSlotLeak(t *testing.T) {
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return responseWithBody(http.StatusOK, http.Header{"Content-Type": {"application/json"}}, `{"paid":"5.000000","available":"5.000000"}`), nil
+	})}
+	_, store, _, cfg := newRetryHarness(t, client, nil)
+	srv := New(cfg, store, nil, WithHTTPClient(client))
+
+	// 1. Holding instantFundingProbeSem then timing out on syncFundingProbeSem
+	// must always release the instantFundingProbeSem slot.
+	for range cap(srv.syncFundingProbeSem) {
+		srv.syncFundingProbeSem <- struct{}{}
+	}
+	funded, confirmedZero, semSat := srv.probePrepaidBalanceStatus(context.Background(), "acct_inst_no_leak")
+	for len(srv.syncFundingProbeSem) > 0 {
+		<-srv.syncFundingProbeSem
+	}
+	if funded || confirmedZero || !semSat {
+		t.Fatalf("sync-sem timeout = (%v,%v,%v), want (false,false,true)", funded, confirmedZero, semSat)
+	}
+	if got := len(srv.instantFundingProbeSem); got != 0 {
+		t.Fatalf("instantFundingProbeSem leaked %d slot(s)", got)
+	}
+
+	// 2. A non-instant prepaid_* account whose waiter sees 3 consecutive
+	// leaderCanceled flights returns semSaturated=true (never false zero).
+	acct := "prepaid_exhaust_cancel"
+	flights := make([]*syncProbeFlight, 3)
+	for i := range flights {
+		flights[i] = &syncProbeFlight{done: make(chan struct{}), leaderCanceled: true}
+	}
+	srv.prepaidZeroProbeMu.Lock()
+	if srv.syncProbeFlights == nil {
+		srv.syncProbeFlights = make(map[string]*syncProbeFlight)
+	}
+	srv.syncProbeFlights[acct] = flights[0]
+	srv.prepaidZeroProbeMu.Unlock()
+
+	resCh := make(chan struct{ funded, confirmedZero, semSat bool }, 1)
+	go func() {
+		f, z, s := srv.probePrepaidBalanceStatus(context.Background(), acct)
+		resCh <- struct{ funded, confirmedZero, semSat bool }{f, z, s}
+	}()
+	for i, fl := range flights {
+		joined := false
+		for deadline := time.Now().Add(time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+			srv.prepaidZeroProbeMu.Lock()
+			joined = fl.joinedWaiters > 0
+			srv.prepaidZeroProbeMu.Unlock()
+			if joined {
+				break
+			}
+		}
+		if !joined {
+			t.Fatalf("flight %d: timed out waiting for waiter to join", i)
+		}
+		srv.prepaidZeroProbeMu.Lock()
+		if i+1 < len(flights) {
+			srv.syncProbeFlights[acct] = flights[i+1]
+		} else {
+			delete(srv.syncProbeFlights, acct)
+		}
+		srv.prepaidZeroProbeMu.Unlock()
+		close(fl.done)
+	}
+	select {
+	case res := <-resCh:
+		if res.funded || res.confirmedZero || !res.semSat {
+			t.Fatalf("non-instant exhausted leader cancels = %+v, want funded=false confirmedZero=false semSat=true", res)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for probePrepaidBalanceStatus after 3 canceled leaders")
+	}
+}
+
+func TestInstantSignupPrepaidMarkerProbesAndClearsWhenNotSaturated(t *testing.T) {
+	var balanceCalls atomic.Int32
+	var chatCalls atomic.Int32
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		jsonHeader := http.Header{"Content-Type": []string{"application/json"}}
+		switch r.URL.Path {
+		case prepaidUpstreamPrefix + "balance":
+			balanceCalls.Add(1)
+			return responseWithBody(http.StatusOK, jsonHeader, `{"paid":"0.000000","available":"0.000000"}`), nil
+		case "/v1/chat/completions":
+			chatCalls.Add(1)
+			return responseWithBody(http.StatusOK, jsonHeader, retryChatSuccessBody), nil
+		default:
+			return responseWithBody(http.StatusNotFound, jsonHeader, `{}`), nil
+		}
+	})}
+	_, store, _, cfg := newRetryHarness(t, client, nil)
+	srv := New(cfg, store, nil, WithHTTPClient(client))
+	h := srv.Handler()
+
+	rec := postInstantSignup(t, h, "203.0.113.99", `{"email":"marker-clear@example-mail.io","agent":"claude-code"}`)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("signup status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var signup struct {
+		APIKey string `json:"api_key"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &signup); err != nil {
+		t.Fatal(err)
+	}
+	v := validateKeyForTest(t, store, signup.APIKey)
+
+	// Simulate an unpaid deposit-intent / unverified PAYMENT-SIGNATURE setting
+	// prepaidMarker while instantFundingProbeSem is NOT saturated.
+	srv.notePrepaid(context.Background(), v.AccountID)
+	if !srv.allowanceActive(context.Background(), v.AccountID, prepaidMarker) {
+		t.Fatal("precondition: expected prepaidMarker to be set")
+	}
+
+	out := postChat(t, h, signup.APIKey, chatBody(false), map[string]string{"X-Request-ID": "00000000-0000-4000-8000-00000000d101"})
+	if out.Code != http.StatusTooManyRequests || !strings.Contains(out.Body.String(), "quota_exhausted") {
+		t.Fatalf("unconfirmed instant chat status=%d body=%s", out.Code, out.Body.String())
+	}
+	if got := out.Header().Get("X-RateLimit-Limit"); got != "0" {
+		t.Fatalf("X-RateLimit-Limit=%q want 0", got)
+	}
+	if balanceCalls.Load() != 1 || chatCalls.Load() != 0 {
+		t.Fatalf("expected 1 balance probe and 0 chat calls, got balance=%d chat=%d", balanceCalls.Load(), chatCalls.Load())
+	}
+	if srv.allowanceActive(context.Background(), v.AccountID, prepaidMarker) {
+		t.Fatal("expected confirmed $0 balance probe to clear prepaidMarker for instant-signup account")
 	}
 }

@@ -324,6 +324,9 @@ func (s *Store) Migrate(ctx context.Context) error {
 	if err := s.ensureWalletAuthChallengesTable(ctx); err != nil {
 		return err
 	}
+	if err := s.ensureInstantSignupPrepaidBackfill(ctx); err != nil {
+		return err
+	}
 	if err := s.ensureReservationOwnerInstanceColumns(ctx); err != nil {
 		return err
 	}

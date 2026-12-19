@@ -19,8 +19,9 @@ import (
 	"github.com/augstar/macprovider-gateway/internal/storage"
 )
 
-// SPEC-006-R031: POST /v1/signup/instant creates a free-tier account and its
-// first API key for a coding agent, with no browser step.
+// SPEC-006-R031: POST /v1/signup/instant creates a prepaid account (zero daily
+// free token quota) and its first API key for a coding agent, with no browser
+// step.
 //
 // The email is not verified, so it carries no authority: it is never linked
 // to another sign-in method, and an email any account already carries never
@@ -148,7 +149,7 @@ func (s *Server) handleInstantSignup(w http.ResponseWriter, r *http.Request) {
 			EmailLimit:  q.InstantSignupPerEmailPerDay,
 			ProbeLimit:  q.SignupAccountsPerIPPerDay,
 		},
-		storage.Account{AccountID: accountID, Status: "active", QuotaClass: "default", ConcurrencyClass: instantSignupConcurrency, CreatedAt: now},
+		storage.Account{AccountID: accountID, Status: "active", QuotaClass: "prepaid", ConcurrencyClass: instantSignupConcurrency, CreatedAt: now},
 		storage.AccountIdentity{AccountID: accountID, Provider: instantSignupProvider, ProviderUserID: canonical, Email: email, CreatedAt: now},
 		storage.SignupEvent{EventID: mustID("signup"), AccountID: accountID, ClientIP: ip, Provider: instantSignupProvider, CreatedAt: now},
 		key,
@@ -179,17 +180,23 @@ func (s *Server) handleInstantSignup(w http.ResponseWriter, r *http.Request) {
 	})
 
 	consoleURL := s.instantSignupConsoleURL()
+	freeDailyTokens, _, _ := s.resolveQuotaAndBillingClass(ctx, accountID, "prepaid")
+	signInRails := "GitHub"
+	if s.cfg.Auth.GoogleOAuthEnabled {
+		signInRails = "GitHub or Google"
+	}
 	resp := map[string]any{
 		"api_key":           fullKey,
 		"key_id":            key.KeyID,
 		"key_prefix":        key.KeyHashPrefix,
-		"free_daily_tokens": s.effectiveAccountDailyQuota(ctx),
+		"free_daily_tokens": freeDailyTokens,
 		"console_url":       consoleURL,
 		"next_steps": []string{
 			"Save api_key to a file only you can read and expose it as the MALIBU_API_KEY environment variable. Never print it or put it in a file a repository tracks. It is shown once.",
 			"api_key is this account's only credential: there is no password or email sign-in. Back it up; a lost key cannot be recovered.",
+			"Instant-signup accounts start with 0 free daily tokens. Add prepaid balance at " + consoleURL + "/keys (Paste an API key) to make requests, or sign in with " + signInRails + " at " + consoleURL + " for an account with free daily quota.",
 			"Point the agent's OpenAI-compatible base URL at base_url and list models with GET base_url/models.",
-			"To manage or revoke the key or add balance, open " + consoleURL + "/keys and choose Paste an API key.",
+			"To manage or revoke the key, open " + consoleURL + "/keys and choose Paste an API key.",
 		},
 	}
 	if base := strings.TrimRight(strings.TrimSpace(s.cfg.Public.BaseURL), "/"); base != "" {

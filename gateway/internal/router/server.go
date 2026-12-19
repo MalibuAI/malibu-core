@@ -42,6 +42,8 @@ type Server struct {
 	startedAt     time.Time
 	// buyerHold is the in-memory rollout buyer hold (SPEC-006-R027).
 	buyerHold buyerHoldState
+	// readiness backs GET /readyz (draining after BeginDrain).
+	readiness readinessState
 	// instantFunding caches, per account, the last spendable-credit funding
 	// answer (instantFundingEntry) until it expires.
 	instantFunding       sync.Map
@@ -620,6 +622,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("/v1/network-stats", s.withCORS(http.MethodGet, http.HandlerFunc(s.handlePublicStatsOverview)))
 	mux.Handle("/v1/feedback", s.withCORSWithCredentials(http.MethodPost, http.HandlerFunc(s.handleFeedback)))
 	mux.HandleFunc("/healthz", s.handleHealthz)
+	mux.HandleFunc("/readyz", s.handleReadyz)
 	mux.HandleFunc("/metrics", s.handleMetrics)
 	mux.HandleFunc("/admin/feedback-summary", s.handleFeedbackSummary)
 	mux.HandleFunc("/admin/demand-latency", s.handleDemandLatency)

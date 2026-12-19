@@ -39,6 +39,7 @@ func main() {
 	instanceFlag := flag.String("instance", "", "blue/green instance: blue or green; empty is the legacy single process (env "+envInstance+")")
 	writeStallFlag := flag.String("write-stall-seconds", "", "per-write bound for a client that stops reading, 0-3600, 0 disables (env "+envWriteStall+"; default 120)")
 	drainFlag := flag.String("shutdown-drain-seconds", "", "SIGTERM HTTP drain bound, 1-360 (env "+envShutdownDrain+"; default 40)")
+	preDrainFlag := flag.String("pre-drain-seconds", "", "after SIGTERM, keep serving this long with /readyz answering 503 before the drain closes the listener, 0-60 (env "+envPreDrain+"; default 0)")
 	// One-shot database-transfer modes (deploy/tee/DB-IMPORT.md). Each
 	// exits before the instance lock, storage or journal are opened.
 	exportDB := flag.String("export-db", "", "operator: encrypt an online snapshot of this gateway.db (with -export-out) and exit")
@@ -92,7 +93,7 @@ func main() {
 		slog.Error("load config failed", "path", *configPath, "error", err)
 		os.Exit(1)
 	}
-	opts, err := resolveRuntimeOptions(*listenFlag, *instanceFlag, *drainFlag, os.Getenv)
+	opts, err := resolveRuntimeOptions(*listenFlag, *instanceFlag, *drainFlag, *preDrainFlag, os.Getenv)
 	if err != nil {
 		slog.Error("invalid runtime options", "error", err)
 		os.Exit(1)
@@ -176,6 +177,7 @@ func main() {
 		"db_path", cfg.Storage.DBPath,
 		"settlement_journal_dir", journalDir,
 		"shutdown_drain", opts.ShutdownDrain.String(),
+		"pre_drain", opts.PreDrain.String(),
 		"write_stall", writeStall.String())
 	slog.Info("gateway oauth", "github_oauth", cfg.Auth.GitHubOAuthEnabled, "google_oauth", cfg.Auth.GoogleOAuthEnabled)
 	if *checkOnly {
@@ -330,6 +332,12 @@ func main() {
 	// kill it: the reload loop has stopped, and SIGHUP's default action
 	// would cut every live stream.
 	signal.Ignore(syscall.SIGHUP)
+	// Readiness first: /readyz answers 503 from here on. With a pre-drain
+	// delay the listener stays open and new requests are still served while
+	// a health gate in front moves traffic away; a second SIGTERM/SIGINT
+	// ends the process at once (default handling is restored above).
+	gatewayRouter.BeginDrain()
+	preDrainWait(opts.PreDrain, time.Sleep)
 	gatewayRouter.StopBackgroundLoops()
 	// Image jobs run detached from their connections; end them inside the
 	// drain so no hold is left open by the restart (SPEC-006-R032 item 5).
@@ -351,6 +359,18 @@ func main() {
 // (TestGracefulShutdownFitsTheSystemdStopTimeout). A deploy restart
 // (`systemctl restart`, KillSignal=SIGTERM) takes this path.
 const gracefulShutdownTimeout = 40 * time.Second
+
+// preDrainWait keeps the process serving for the pre-drain delay after
+// readiness has flipped. Background loops have already stopped with the
+// signal context, as they have during the HTTP drain that follows, so this
+// delay must stay short (maxPreDrain).
+func preDrainWait(d time.Duration, sleep func(time.Duration)) {
+	if d <= 0 {
+		return
+	}
+	slog.Info("gateway pre-drain: not ready, still serving", "pre_drain", d.String())
+	sleep(d)
+}
 
 // waitForShutdownSignal blocks until the first SIGINT/SIGTERM and then
 // restores default signal handling, so a second signal during the drain

@@ -46,7 +46,7 @@ func TestResolveWriteStall(t *testing.T) {
 
 func TestResolveRuntimeOptionsRejectsOverflowingDrain(t *testing.T) {
 	for _, raw := range []string{"18446744074", "9223372037"} {
-		if _, err := resolveRuntimeOptions("", "", raw, envMap(nil)); err == nil {
+		if _, err := resolveRuntimeOptions("", "", raw, "", envMap(nil)); err == nil {
 			t.Fatalf("drain %q accepted", raw)
 		}
 	}

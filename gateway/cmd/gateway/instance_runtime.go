@@ -24,7 +24,15 @@ const (
 	envListen        = "MACPROVIDER_GATEWAY_LISTEN"
 	envInstance      = "MACPROVIDER_GATEWAY_INSTANCE"
 	envShutdownDrain = "MACPROVIDER_GATEWAY_SHUTDOWN_DRAIN_SECONDS"
+	envPreDrain      = "MACPROVIDER_GATEWAY_PRE_DRAIN_SECONDS"
 )
+
+// maxPreDrain caps the pre-drain delay: after SIGTERM, /readyz answers 503
+// for this long while the listener stays open and new requests are still
+// served, so a health gate in front of several gateways can stop sending
+// traffic before the listener closes. The stop grace of the unit or
+// container must exceed pre-drain + drain.
+const maxPreDrain = 60 * time.Second
 
 // maxShutdownDrain caps the SIGTERM HTTP drain. The blue/green units give the
 // old color this long to finish streams after traffic has moved; their
@@ -49,9 +57,13 @@ type runtimeOptions struct {
 	Instance string
 	// ShutdownDrain bounds the SIGTERM HTTP drain.
 	ShutdownDrain time.Duration
+	// PreDrain is how long the gateway keeps its listener open and serving
+	// after SIGTERM while /readyz already answers 503 (0 = close at once,
+	// the behaviour before /readyz).
+	PreDrain time.Duration
 }
 
-func resolveRuntimeOptions(listenFlag, instanceFlag, drainFlag string, getenv func(string) string) (runtimeOptions, error) {
+func resolveRuntimeOptions(listenFlag, instanceFlag, drainFlag, preDrainFlag string, getenv func(string) string) (runtimeOptions, error) {
 	pick := func(flagValue, env string) string {
 		if v := strings.TrimSpace(flagValue); v != "" {
 			return v
@@ -88,6 +100,13 @@ func resolveRuntimeOptions(listenFlag, instanceFlag, drainFlag string, getenv fu
 			return runtimeOptions{}, fmt.Errorf("shutdown drain %q: must be 1-%d seconds", raw, int(maxShutdownDrain/time.Second))
 		}
 		opts.ShutdownDrain = time.Duration(secs) * time.Second
+	}
+	if raw := pick(preDrainFlag, envPreDrain); raw != "" {
+		secs, err := strconv.Atoi(raw)
+		if err != nil || secs < 0 || secs > int(maxPreDrain/time.Second) {
+			return runtimeOptions{}, fmt.Errorf("pre-drain %q: must be 0-%d seconds", raw, int(maxPreDrain/time.Second))
+		}
+		opts.PreDrain = time.Duration(secs) * time.Second
 	}
 	return opts, nil
 }

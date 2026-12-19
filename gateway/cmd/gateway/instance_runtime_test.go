@@ -20,7 +20,7 @@ func envMap(m map[string]string) func(string) string {
 }
 
 func TestResolveRuntimeOptions(t *testing.T) {
-	opts, err := resolveRuntimeOptions("", "", "", envMap(nil))
+	opts, err := resolveRuntimeOptions("", "", "", "", envMap(nil))
 	if err != nil {
 		t.Fatalf("defaults: %v", err)
 	}
@@ -33,7 +33,7 @@ func TestResolveRuntimeOptions(t *testing.T) {
 	}
 
 	env := envMap(map[string]string{envListen: "127.0.0.1:19444", envInstance: "green", envShutdownDrain: "360"})
-	opts, err = resolveRuntimeOptions("", "", "", env)
+	opts, err = resolveRuntimeOptions("", "", "", "", env)
 	if err != nil {
 		t.Fatalf("env: %v", err)
 	}
@@ -44,16 +44,16 @@ func TestResolveRuntimeOptions(t *testing.T) {
 		t.Fatalf("listenAddress=%q", opts.listenAddress(cfg))
 	}
 	// Flags win over the environment.
-	opts, err = resolveRuntimeOptions("127.0.0.1:19443", "blue", "120", env)
+	opts, err = resolveRuntimeOptions("127.0.0.1:19443", "blue", "120", "", env)
 	if err != nil || opts.Listen != "127.0.0.1:19443" || opts.Instance != "blue" || opts.ShutdownDrain != 120*time.Second {
 		t.Fatalf("flag precedence opts=%+v err=%v", opts, err)
 	}
 
 	// Legacy mode may bind a non-loopback address (as gateway.yaml may).
-	if _, err := resolveRuntimeOptions("0.0.0.0:9443", "", "", envMap(nil)); err != nil {
+	if _, err := resolveRuntimeOptions("0.0.0.0:9443", "", "", "", envMap(nil)); err != nil {
 		t.Fatalf("legacy 0.0.0.0: %v", err)
 	}
-	if _, err := resolveRuntimeOptions("localhost:19443", "green", "", envMap(nil)); err != nil {
+	if _, err := resolveRuntimeOptions("localhost:19443", "green", "", "", envMap(nil)); err != nil {
 		t.Fatalf("green localhost: %v", err)
 	}
 	for _, bad := range []struct{ listen, inst, drain string }{
@@ -68,7 +68,7 @@ func TestResolveRuntimeOptions(t *testing.T) {
 		{"", "", "361"},
 		{"", "", "abc"},
 	} {
-		if _, err := resolveRuntimeOptions(bad.listen, bad.inst, bad.drain, envMap(nil)); err == nil {
+		if _, err := resolveRuntimeOptions(bad.listen, bad.inst, bad.drain, "", envMap(nil)); err == nil {
 			t.Fatalf("accepted listen=%q instance=%q drain=%q", bad.listen, bad.inst, bad.drain)
 		}
 	}

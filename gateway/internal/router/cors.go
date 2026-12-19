@@ -7,7 +7,7 @@ import (
 
 const corsMaxAge = "3600"
 
-var corsAllowedHeaders = "Accept, Anthropic-Beta, Anthropic-Version, Authorization, Content-Type, Ehbp-Encapsulated-Key, Idempotency-Key, X-Api-Key, X-Demo-Token, X-MacProvider-Pool-Select, X-MacProvider-Privacy-Mode, X-MacProvider-Session-Signature, X-MacProvider-Session-Timestamp, X-Malibu-Conversation, X-Malibu-EHBP-Family, X-Malibu-EHBP-Key-ID, X-Malibu-Engine-Select, X-Malibu-Max-Tokens, X-Malibu-Model, X-Malibu-Pool-Select, X-Malibu-Privacy-Mode, X-Malibu-Retry, X-Malibu-Seller-Bind-Ticket, X-Malibu-Session-Signature, X-Malibu-Session-Timestamp, X-Malibu-Sort, X-Malibu-Stream, X-Malibu-Trust, X-Request-ID, X-Wait-For-Slot"
+var corsAllowedHeaders = "Accept, Anthropic-Beta, Anthropic-Version, Authorization, Content-Type, Ehbp-Encapsulated-Key, Idempotency-Key, X-Api-Key, X-Demo-Token, X-MacProvider-Pool-Select, X-MacProvider-Privacy-Mode, X-MacProvider-Session-Signature, X-MacProvider-Session-Timestamp, X-Malibu-Conversation, X-Malibu-EHBP-Family, X-Malibu-EHBP-Key-ID, X-Malibu-Engine-Select, X-Malibu-Max-Tokens, X-Malibu-Model, X-Malibu-Pool-Select, X-Malibu-Privacy-Mode, X-Malibu-Retry, X-Malibu-Seller-Bind-Ticket, X-Malibu-Session-Signature, X-Malibu-Session-Timestamp, X-Malibu-Sort, X-Malibu-Stream, X-Malibu-Trust, X-Request-ID, X-Support-Visitor-Token, X-Wait-For-Slot"
 
 func (s *Server) withCORS(method string, next http.Handler) http.Handler {
 	return s.withCORSMethods([]string{method}, next)

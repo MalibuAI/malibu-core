@@ -112,7 +112,7 @@ func validEnvelope() Envelope {
 		NonceHex:     strings.Repeat("01", 32),
 		VerifiedAt:   t0,
 		ExpiresAt:    t0.Add(10 * time.Minute),
-		CPU:          CPUEvidence{Type: "intel-tdx", QuoteB64: base64.StdEncoding.EncodeToString([]byte("quote"))},
+		CPU:          CPUEvidence{Type: "intel-tdx", QuoteB64: base64.StdEncoding.EncodeToString([]byte("quote")), TCBStatus: "not_appraised"},
 		GPU:          []GPUEvidence{{Type: "nvidia-eat", Token: "a.b.c"}},
 		Binding:      json.RawMessage(`{"scheme":"x"}`),
 	}
@@ -130,17 +130,29 @@ func TestSealIsDeterministicAndValidated(t *testing.T) {
 	if d, ok := ParseDigest(a.DigestString()); !ok || d != a.Digest {
 		t.Fatal("ParseDigest round trip")
 	}
+	if a.PolicySHA256 != validEnvelope().PolicySHA256 || !a.ExpiresAt.Equal(validEnvelope().ExpiresAt) || !a.VerifiedAt.Equal(validEnvelope().VerifiedAt) {
+		t.Fatal("Seal must copy policy and validity window into Evidence")
+	}
+	withGPU := validEnvelope()
+	withGPU.GPU = append(withGPU.GPU, GPUEvidence{Type: "nvidia-eat-gpu", Token: "g.p.u"})
+	if _, err := Seal(withGPU); err != nil {
+		t.Fatalf("per-GPU token refused: %v", err)
+	}
 	mut := map[string]func(*Envelope){
-		"policy":  func(e *Envelope) { e.PolicySHA256 = "" },
-		"inst":    func(e *Envelope) { e.InstanceID = " " },
-		"nonce":   func(e *Envelope) { e.NonceHex = "01" },
-		"upper":   func(e *Envelope) { e.NonceHex = strings.Repeat("AB", 32) },
-		"expiry":  func(e *Envelope) { e.ExpiresAt = e.VerifiedAt },
-		"cpu":     func(e *Envelope) { e.CPU.Type = "other" },
-		"quote":   func(e *Envelope) { e.CPU.QuoteB64 = "" },
-		"gpu":     func(e *Envelope) { e.GPU = nil },
-		"gputype": func(e *Envelope) { e.GPU[0].Type = "x" },
-		"binding": func(e *Envelope) { e.Binding = json.RawMessage(`[]`) },
+		"policy":   func(e *Envelope) { e.PolicySHA256 = "" },
+		"inst":     func(e *Envelope) { e.InstanceID = " " },
+		"nonce":    func(e *Envelope) { e.NonceHex = "01" },
+		"upper":    func(e *Envelope) { e.NonceHex = strings.Repeat("AB", 32) },
+		"expiry":   func(e *Envelope) { e.ExpiresAt = e.VerifiedAt },
+		"cpu":      func(e *Envelope) { e.CPU.Type = "other" },
+		"tcb":      func(e *Envelope) { e.CPU.TCBStatus = "" },
+		"ttl":      func(e *Envelope) { e.ExpiresAt = e.VerifiedAt.Add(MaxEvidenceTTL + time.Second) },
+		"2overall": func(e *Envelope) { e.GPU = append(e.GPU, GPUEvidence{Type: "nvidia-eat", Token: "x"}) },
+		"0overall": func(e *Envelope) { e.GPU = []GPUEvidence{{Type: "nvidia-eat-gpu", Token: "x"}} },
+		"quote":    func(e *Envelope) { e.CPU.QuoteB64 = "" },
+		"gpu":      func(e *Envelope) { e.GPU = nil },
+		"gputype":  func(e *Envelope) { e.GPU[0].Type = "x" },
+		"binding":  func(e *Envelope) { e.Binding = json.RawMessage(`[]`) },
 	}
 	for name, f := range mut {
 		e := validEnvelope()

@@ -2938,7 +2938,7 @@ func (s *Server) handleRoutedChatForFailoverWithPolicy(
 	modelCfg, _ := s.routerBackend.matchModel(chat.Model)
 	demand.setRoutedPath("routed")
 	// Defense in depth: a TEE-only model never takes a plaintext routed leg.
-	if isTEESlug(chat.Model) || modelConfigIsTEEOnly(modelCfg) {
+	if s.teeSealedOnlyEnabled() && (isTEESlug(chat.Model) || modelConfigIsTEEOnly(modelCfg)) {
 		demand.markGatewayFailure(http.StatusBadRequest, errCodeEHBPRequired)
 		writeEHBPRequired(w)
 		return true

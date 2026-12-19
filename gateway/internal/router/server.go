@@ -3312,7 +3312,7 @@ var gatewayRetryableByCode = map[string]bool{
 // silently defaulting to false.
 var gatewayPermanentCodes = map[string]bool{
 	// malibu-core#18: a -tee model refuses plain HTTPS; evidence lookups.
-	"ehbp_required": true, "invalid_evidence_digest": true, "upstream_evidence_not_found": true,
+	"ehbp_required": true, "invalid_evidence_digest": true, "upstream_evidence_not_found": true, "upstream_evidence_route_absent": true,
 	// SPEC-006-R040 device authorization refusals.
 	"invalid_client_name": true, "device_code_not_found": true, "invalid_decision": true,
 	"device_approve_restricted_key": true, "too_many_api_keys": true,

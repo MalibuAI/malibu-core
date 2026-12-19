@@ -180,9 +180,36 @@ func TestModelsFallbackDisabledForBuyerSuppliedIdentity(t *testing.T) {
 	}
 }
 
-// TestMalibuSortPrivacyNeverUsesNonTEELegs was folded into
-// TestPlaintextTEEOnlyRefusedFormerServingCases (malibu-core#18): a plain
-// -tee request is refused before any leg, with or without sort=privacy.
+// Under X-Malibu-Sort: privacy only the TEE leg of a TEE model may receive
+// the prompt, even when another leg is configured as a failover target.
+func TestMalibuSortPrivacyNeverUsesNonTEELegs(t *testing.T) {
+	var otherHits atomic.Int64
+	teeFail := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "down"})
+	}))
+	t.Cleanup(teeFail.Close)
+	other := okUpstream(t, "leaked", &otherHits)
+	fh := newFallbackBillingHarness(t, "acct-privacy-legs", func(cfg *config.Config) {
+		cfg.Features.EHBP.Enabled = true
+		cfg.RouterBackend.Models = []config.RouterBackendModelConfig{{
+			ID: "secure-tee", UpstreamID: "secure-tee", MaxOutputTokens: 1024, ContextWindow: 32768,
+			EHBPEnabled: true, EHBPUpstreamURL: teeFail.URL,
+			Upstreams: []config.RouterBackendUpstreamConfig{
+				{BaseURL: teeFail.URL},
+				{BaseURL: other.URL, VerifiedEquivalent: ptrBool(true)},
+			},
+		}}
+	})
+	rec := fh.send(t, `{"model":"secure-tee","messages":[{"role":"user","content":"secret"}]}`, map[string]string{malibuSortHeader: "privacy"})
+	if rec.Code == http.StatusOK || otherHits.Load() != 0 {
+		t.Fatalf("privacy request reached a non-TEE leg: status=%d hits=%d body=%s", rec.Code, otherHits.Load(), rec.Body.String())
+	}
+	// Without privacy the failover leg is used as before.
+	rec = fh.send(t, `{"model":"secure-tee","messages":[{"role":"user","content":"hi"}]}`, nil)
+	if rec.Code != http.StatusOK || otherHits.Load() != 1 {
+		t.Fatalf("non-privacy failover: status=%d hits=%d body=%s", rec.Code, otherHits.Load(), rec.Body.String())
+	}
+}
 
 func ptrBool(v bool) *bool { return &v }
 

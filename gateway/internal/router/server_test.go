@@ -7987,7 +7987,7 @@ var gatewayEmittedErrorCodes = []string{
 	"invalid_ehbp_family", "routed_model_demo_unsupported",
 	// malibu-core#18 attested upstream.
 	"ehbp_required", "tee_route_unavailable", "invalid_evidence_digest",
-	"upstream_evidence_unavailable", "upstream_evidence_not_found",
+	"upstream_evidence_unavailable", "upstream_evidence_not_found", "upstream_evidence_route_absent",
 	// SPEC-006-R031 instant signup.
 	"invalid_email", "invalid_agent", "email_not_accepted", "email_sign_in_required", "instant_signup_disabled",
 }

@@ -2,6 +2,7 @@ package router
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -34,6 +35,22 @@ func assertEHBPRequired(t *testing.T, what string, rec *httptest.ResponseRecorde
 		if n := h.Load(); n != 0 {
 			t.Fatalf("%s: upstream %d was reached %d times", what, i, n)
 		}
+	}
+}
+
+// sealedOnlyOn turns on features.ehbp.tee_sealed_only (malibu-core#18).
+func sealedOnlyOn(cfg *config.Config) { cfg.Features.EHBP.TEESealedOnly = true }
+
+// With features.ehbp.tee_sealed_only off (the default) nothing is refused:
+// behaviour is exactly what it was before malibu-core#18.
+func TestTEESealedOnlyFlagOffChangesNothing(t *testing.T) {
+	s := &Server{}
+	if s.modelRequiresSealedTEE(context.Background(), "secure-tee") {
+		t.Fatal("flag off must not refuse")
+	}
+	s.cfg.Features.EHBP.TEESealedOnly = true
+	if !s.modelRequiresSealedTEE(context.Background(), "secure-tee") {
+		t.Fatal("flag on must refuse a -tee slug")
 	}
 }
 
@@ -102,6 +119,7 @@ func teeFailoverHarness(t *testing.T, acct string, zdrOther bool) (*fallbackBill
 	other := okUpstream(t, "leaked", &otherHits)
 	fh := newFallbackBillingHarness(t, acct, func(cfg *config.Config) {
 		cfg.Features.EHBP.Enabled = true
+		cfg.Features.EHBP.TEESealedOnly = true
 		cfg.RouterBackend.Models = []config.RouterBackendModelConfig{{
 			ID: "secure-tee", UpstreamID: "secure-tee", MaxOutputTokens: 1024, ContextWindow: 32768,
 			EHBPEnabled: true, EHBPUpstreamURL: teeFail.URL,
@@ -128,7 +146,7 @@ func TestPlaintextTEEOnlyRefusedFormerServingCases(t *testing.T) {
 		}
 	}
 	trust := func(t *testing.T) (*fallbackBillingHarness, []*atomic.Int64) {
-		fh, tee, other, base := trustTEEHarness(t, true)
+		fh, tee, other, base := trustTEEHarness(t, true, sealedOnlyOn)
 		return fh, []*atomic.Int64{tee, other, base}
 	}
 	const secureTEE = `{"model":"secure-tee","messages":[{"role":"user","content":"secret"}]}`
@@ -168,6 +186,7 @@ func TestPlainRequestForTEEOnlyModelRefused(t *testing.T) {
 	plain := okUpstream(t, "from-plain", &plainHits)
 	fh := newFallbackBillingHarness(t, "acct-plain-tee-only", func(cfg *config.Config) {
 		cfg.Features.EHBP.Enabled = true
+		cfg.Features.EHBP.TEESealedOnly = true
 		cfg.Features.AnthropicMessagesEnabled = true
 		cfg.Features.ResponsesAPIEnabled = true
 		cfg.RouterBackend.Models = []config.RouterBackendModelConfig{
@@ -387,7 +406,7 @@ func newSealedTEEHarness(t *testing.T, ehbpEnabled bool) *sealedTEEHarness {
 		c.Coordinator.BuyerURL = coordSrv.URL
 		c.Coordinator.OperatorURL = coordSrv.URL
 		c.Quotas.IdlessDedupeWindowSeconds = 60
-		c.Features.EHBP = config.EHBPConfig{Enabled: ehbpEnabled, MaxRequestBytes: 4 << 20}
+		c.Features.EHBP = config.EHBPConfig{Enabled: ehbpEnabled, MaxRequestBytes: 4 << 20, TEESealedOnly: ehbpEnabled}
 		c.RouterBackend = config.RouterBackendConfig{
 			Enabled:             true,
 			TimeoutSeconds:      10,
@@ -458,7 +477,9 @@ func (sh *sealedTEEHarness) plainChat(t *testing.T, model string) (*http.Respons
 
 func (sh *sealedTEEHarness) getEvidence(t *testing.T, digest string) (*http.Response, []byte) {
 	t.Helper()
-	resp, err := http.Get(sh.gw.URL + upstreamEvidencePathPrefix + digest)
+	req, _ := http.NewRequest(http.MethodGet, sh.gw.URL+upstreamEvidencePathPrefix+digest, nil)
+	req.Header.Set("Authorization", "Bearer "+sh.apiKey)
+	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatalf("GET evidence: %v", err)
 	}
@@ -627,6 +648,33 @@ func TestUpstreamEvidenceEndpoint(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestUpstreamEvidenceEndpointNeedsAPIKey(t *testing.T) {
+	sh := newSealedTEEHarness(t, true)
+	good := evidenceDigest([]byte(`{}`))
+	sh.mu.Lock()
+	sh.evidence[good] = stubEvidence{status: http.StatusOK, body: []byte(`{}`)}
+	sh.mu.Unlock()
+	for _, auth := range []string{"", "Bearer not-a-key"} {
+		req, _ := http.NewRequest(http.MethodGet, sh.gw.URL+upstreamEvidencePathPrefix+good, nil)
+		if auth != "" {
+			req.Header.Set("Authorization", auth)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("auth %q: status=%d, want 401", auth, resp.StatusCode)
+		}
+	}
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+	if len(sh.evidenceAuth) != 0 {
+		t.Fatal("tee-router was asked for evidence without an API key")
+	}
 }
 
 func TestUpstreamEvidenceEndpointEHBPDisabled(t *testing.T) {

@@ -473,17 +473,19 @@ func TestMalibuSortPrivacyFailsClosedAndRestrictsToAttestedTEERoutes(t *testing.
 		t.Fatalf("leaked request to non-TEE upstream: nonTEE=%d coord=%d", nonTEEHits.Load(), coordChatHits.Load())
 	}
 
-	// 2. Mixed [non-tee, tee] -> the only privacy candidate is a -tee model,
-	// and plaintext TEE serving was removed for malibu-core#18: refused with
-	// 400 ehbp_required, never touching the non-TEE model, the TEE route or
-	// the coordinator.
+	// 2. Mixed [non-tee, tee] -> strictly selects TEE route, never touches non-TEE.
 	req2 := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"models":["non-tee-model","deepseek-v4.1-flash-uncensored-tee"],"messages":[{"role":"user","content":"secret"}]}`))
 	req2.Header.Set("Authorization", "Bearer "+key)
 	req2.Header.Set("Content-Type", "application/json")
 	req2.Header.Set(malibuSortHeader, "privacy")
 	rec2 := httptest.NewRecorder()
 	h.ServeHTTP(rec2, req2)
-	assertEHBPRequired(t, "privacy mixed candidates", rec2, &nonTEEHits, &teeHits, &coordChatHits)
+	if rec2.Code != http.StatusOK || !strings.Contains(rec2.Body.String(), "attested-tee-ok") {
+		t.Fatalf("expected TEE success, got status=%d body=%s", rec2.Code, rec2.Body.String())
+	}
+	if nonTEEHits.Load() != 0 || teeHits.Load() != 1 {
+		t.Fatalf("nonTEEHits=%d (want 0), teeHits=%d (want 1)", nonTEEHits.Load(), teeHits.Load())
+	}
 }
 
 func TestMalibuSortPriceLatencyAndThroughputOrdering(t *testing.T) {

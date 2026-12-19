@@ -78,6 +78,8 @@ type config struct {
 	// mode (attested_upstream.go). Read from the environment only.
 	UpstreamPolicyB64    string
 	UpstreamPolicySHA256 string
+	// RequireAttestedUpstream refuses plain mode (env only).
+	RequireAttestedUpstream bool
 }
 
 type usageCounts struct {
@@ -141,6 +143,9 @@ func newTEERouter(id *ehbp.Identity, cfg config, logger *slog.Logger) (*teeRoute
 	// In attested upstream mode there is no plaintext upstream URL: u stays
 	// nil and every request goes through the adapter.
 	attestedMode := cfg.attestedUpstreamPolicyConfigured()
+	if cfg.RequireAttestedUpstream && !attestedMode {
+		return nil, fmt.Errorf("%s is set but no upstream policy is configured", envRequireAttestedUpstream)
+	}
 	var u *url.URL
 	if !attestedMode {
 		var err error
@@ -772,9 +777,17 @@ func (tr *teeRouter) relayInferenceResponse(w http.ResponseWriter, upResp *http.
 	}
 	scrubbedResp := scrubResponseModel(respBody, expectedModel)
 	defer clear(scrubbedResp)
-	if evidence != nil {
+	if evidence == nil {
+		if stripped, changed := withoutEvidenceField(scrubbedResp); changed {
+			defer clear(stripped)
+			scrubbedResp = stripped
+		}
+	} else {
 		withEv, evErr := withEvidenceField(scrubbedResp, evidence)
 		if evErr != nil {
+			for _, h := range []string{headerUsagePromptTokens, headerUsageCompletionTok, headerUsageCachedPrompt, headerUpstreamAttestation, headerUpstreamEvidence} {
+				w.Header().Del(h)
+			}
 			writeJSONError(w, http.StatusBadGateway, "api_error", "upstream_invalid_response", "Inference response is not a JSON object")
 			return
 		}
@@ -873,6 +886,11 @@ func streamEncryptedSSE(body io.Reader, ew *ehbp.DerivedResponseWriter, expected
 
 	for scanner.Scan() {
 		line := scanner.Text()
+		// Only tee-router writes the evidence comment (as the first event);
+		// an upstream copy is dropped so it can never be mistaken for it.
+		if strings.HasPrefix(line, ":") && strings.Contains(line, evidenceCommentMarker) {
+			continue
+		}
 		if rest, ok := strings.CutPrefix(line, "data:"); ok {
 			trimmed := strings.TrimSpace(rest)
 			dataLines = append(dataLines, trimmed)
@@ -1297,6 +1315,7 @@ func main() {
 	flag.StringVar(&cfg.ListenAddr, "listen", envOrDefault("TEE_ROUTER_LISTEN", "127.0.0.1:18443"), "Listen host:port")
 	cfg.UpstreamPolicyB64 = strings.TrimSpace(os.Getenv(envUpstreamPolicyB64))
 	cfg.UpstreamPolicySHA256 = strings.TrimSpace(os.Getenv(envUpstreamPolicySHA256))
+	cfg.RequireAttestedUpstream = strings.EqualFold(strings.TrimSpace(os.Getenv(envRequireAttestedUpstream)), "true")
 	upstreamDefault := "http://127.0.0.1:8000"
 	if cfg.attestedUpstreamPolicyConfigured() {
 		// Attested mode has no plaintext upstream; an explicit value is refused.

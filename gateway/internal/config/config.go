@@ -874,6 +874,12 @@ type EHBPConfig struct {
 	Enabled         bool   `yaml:"enabled"`
 	DefaultModel    string `yaml:"default_model"`
 	MaxRequestBytes int64  `yaml:"max_request_bytes"`
+	// TEESealedOnly (malibu-core#18, default off) serves a -tee or
+	// TEE-routed model only sealed to its TEE route: plaintext requests are
+	// refused with ehbp_required, and sealed requests or key discovery for a
+	// -tee name with no TEE route get tee_route_unavailable instead of the
+	// coordinator. Turned on in the measured TEE CVM template at cutover.
+	TEESealedOnly bool `yaml:"tee_sealed_only"`
 }
 
 // TrustedPoolsConfig is the SPEC-042 Layer 2 gateway feature. Default-off.

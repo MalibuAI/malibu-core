@@ -20,6 +20,10 @@ const EnvelopeVersion = 1
 // MaxBundleBytes bounds one serialized evidence bundle.
 const MaxBundleBytes = 1 << 20
 
+// MaxEvidenceTTL bounds how long one instance verification may be reused
+// (expires_at - verified_at). tee-router enforces it, whatever the adapter.
+const MaxEvidenceTTL = 30 * time.Minute
+
 // DigestPrefix prefixes the evidence digest wherever it is written.
 const DigestPrefix = "sha256:"
 
@@ -44,13 +48,22 @@ type Envelope struct {
 }
 
 // CPUEvidence is the CPU TEE quote. Type is "intel-tdx".
+//
+// TCBStatus says whether the adapter appraised the platform TCB (PCS TCB
+// info, PCK CRL, advisories): "not_appraised", or the appraised status
+// (e.g. "UpToDate", "OutOfDate"). A verifier must appraise TCB itself when
+// it is "not_appraised". EventLog is the optional event log a verifier
+// replays into the RTMRs (needed when an RTMR carries per-instance events).
 type CPUEvidence struct {
-	Type     string `json:"type"`
-	QuoteB64 string `json:"quote"`
+	Type      string `json:"type"`
+	QuoteB64  string `json:"quote"`
+	TCBStatus string `json:"tcb_status"`
+	EventLog  string `json:"event_log,omitempty"`
 }
 
-// GPUEvidence is one GPU attestation result. Type is "nvidia-eat" for an
-// NVIDIA attestation token (JWT) appraised against the envelope nonce binding.
+// GPUEvidence is one GPU attestation result. Type is "nvidia-eat" for the
+// overall NVIDIA attestation token (JWT) appraised against the envelope nonce
+// binding, or "nvidia-eat-gpu" for one per-GPU detached token.
 type GPUEvidence struct {
 	Type  string `json:"type"`
 	Token string `json:"token"`
@@ -59,9 +72,16 @@ type GPUEvidence struct {
 // Evidence is a sealed Envelope: its exact bytes and their SHA-256. Clients
 // fetch the bytes by digest and check the hash themselves, so no party that
 // relays them can substitute other evidence.
+//
+// PolicySHA256, VerifiedAt and ExpiresAt are copied from the envelope by Seal
+// so tee-router can enforce them without trusting the adapter; an Evidence
+// not produced by Seal has them zero and is refused.
 type Evidence struct {
-	Bundle []byte
-	Digest [32]byte
+	Bundle       []byte
+	Digest       [32]byte
+	PolicySHA256 string
+	VerifiedAt   time.Time
+	ExpiresAt    time.Time
 }
 
 // DigestString returns "sha256:<hex>".
@@ -87,16 +107,29 @@ func Seal(env Envelope) (*Evidence, error) {
 	if env.CPU.Type != "intel-tdx" {
 		return nil, errors.New("evidence: cpu.type must be intel-tdx")
 	}
+	if strings.TrimSpace(env.CPU.TCBStatus) == "" {
+		return nil, errors.New("evidence: cpu.tcb_status is required (\"not_appraised\" if the adapter does not appraise TCB)")
+	}
+	if env.ExpiresAt.Sub(env.VerifiedAt) > MaxEvidenceTTL {
+		return nil, fmt.Errorf("evidence: expires_at - verified_at exceeds %s", MaxEvidenceTTL)
+	}
 	if q, err := base64.StdEncoding.DecodeString(env.CPU.QuoteB64); err != nil || len(q) == 0 {
 		return nil, errors.New("evidence: cpu.quote must be non-empty standard base64")
 	}
 	if len(env.GPU) == 0 {
 		return nil, errors.New("evidence: at least one gpu evidence entry is required")
 	}
+	overall := 0
 	for i, g := range env.GPU {
-		if g.Type != "nvidia-eat" || strings.TrimSpace(g.Token) == "" {
-			return nil, fmt.Errorf("evidence: gpu[%d] must be a non-empty nvidia-eat token", i)
+		if (g.Type != "nvidia-eat" && g.Type != "nvidia-eat-gpu") || strings.TrimSpace(g.Token) == "" {
+			return nil, fmt.Errorf("evidence: gpu[%d] must be a non-empty nvidia-eat or nvidia-eat-gpu token", i)
 		}
+		if g.Type == "nvidia-eat" {
+			overall++
+		}
+	}
+	if overall != 1 {
+		return nil, errors.New("evidence: exactly one overall nvidia-eat token is required")
 	}
 	b := bytes.TrimSpace(env.Binding)
 	if len(b) == 0 || b[0] != '{' || !json.Valid(b) {
@@ -111,7 +144,7 @@ func Seal(env Envelope) (*Evidence, error) {
 	if len(raw) > MaxBundleBytes {
 		return nil, fmt.Errorf("evidence: bundle exceeds %d bytes", MaxBundleBytes)
 	}
-	return &Evidence{Bundle: raw, Digest: sha256.Sum256(raw)}, nil
+	return &Evidence{Bundle: raw, Digest: sha256.Sum256(raw), PolicySHA256: env.PolicySHA256, VerifiedAt: env.VerifiedAt, ExpiresAt: env.ExpiresAt}, nil
 }
 
 // ParseDigest parses a digest written as 64 lowercase hex, with or without

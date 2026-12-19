@@ -2947,12 +2947,8 @@ func TestAnthropicMessagesToolResultImagesMixedFallbackTrustAndCoordinator(t *te
 		}
 	})
 
-	// Plaintext TEE serving was removed for malibu-core#18: the trust tee
-	// rewrite onto the text-only -tee sibling is refused before any upstream
-	// sees the request (formerly trust_tee_rewrite_to_text_only_sibling).
-	t.Run("trust_tee_rewrite_refused_as_plaintext", func(t *testing.T) {
+	t.Run("trust_tee_rewrite_to_text_only_sibling", func(t *testing.T) {
 		seenUpstreams = nil
-		coordChatHits = 0
 		body := `{
 			"model":"anthropic/claude-sonnet-5.5",
 			"max_tokens":32,
@@ -2962,17 +2958,15 @@ func TestAnthropicMessagesToolResultImagesMixedFallbackTrustAndCoordinator(t *te
 			]
 		}`
 		resp := postAnthropicMessages(t, h, key, body, map[string]string{malibuTrustHeader: "tee"})
-		if resp.Code != http.StatusBadRequest || !strings.Contains(resp.Body.String(), `"code":"ehbp_required"`) {
-			t.Fatalf("trust tee rewrite: status=%d body=%s, want 400 ehbp_required", resp.Code, resp.Body.String())
+		if resp.Code != http.StatusOK || len(seenUpstreams) != 1 {
+			t.Fatalf("trust tee rewrite status=%d upstreams=%d body=%s", resp.Code, len(seenUpstreams), resp.Body.String())
 		}
-		if !strings.Contains(resp.Body.String(), `"type":"error"`) {
-			t.Fatalf("refusal must be Anthropic-shaped: %s", resp.Body.String())
+		if seenUpstreams[0]["model"] != "anthropic/claude-sonnet-5.5-tee" {
+			t.Fatalf("expected -tee sibling model, got %v", seenUpstreams[0]["model"])
 		}
-		if len(seenUpstreams) != 0 || coordChatHits != 0 {
-			t.Fatalf("refused plain -tee request reached an upstream: routed=%d coord=%d", len(seenUpstreams), coordChatHits)
-		}
-		if got := resp.Header().Get(malibuTEEHeader); got != "" {
-			t.Fatalf("refusal carries %s = %q", malibuTEEHeader, got)
+		rawUp, _ := json.Marshal(seenUpstreams[0])
+		if strings.Contains(string(rawUp), `"image_url"`) {
+			t.Fatalf("-tee text-only sibling must not receive image_url: %s", rawUp)
 		}
 	})
 

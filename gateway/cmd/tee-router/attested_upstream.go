@@ -3,11 +3,11 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -36,15 +36,19 @@ import (
 const (
 	envUpstreamPolicyB64    = "TEE_ROUTER_UPSTREAM_POLICY_B64"
 	envUpstreamPolicySHA256 = "TEE_ROUTER_UPSTREAM_POLICY_SHA256"
+	// envRequireAttestedUpstream, set literally in a measured compose, makes
+	// tee-router refuse to start in plain (unattested upstream) mode.
+	envRequireAttestedUpstream = "TEE_ROUTER_REQUIRE_ATTESTED_UPSTREAM"
 
 	headerUpstreamAttestation = "X-Malibu-Upstream-Attestation"
 	headerUpstreamEvidence    = "X-Malibu-Upstream-Evidence"
 	headerUpstreamPolicy      = "X-Malibu-Upstream-Policy-SHA256"
 	upstreamAttestedValue     = "gpu-tee-attested"
 
-	evidenceSSEComment = ": malibu-upstream-evidence "
-	evidenceJSONField  = "malibu_upstream_evidence"
-	evidencePathPrefix = "/v1/ehbp/upstream-evidence/"
+	evidenceCommentMarker = "malibu-upstream-evidence"
+	evidenceSSEComment    = ": " + evidenceCommentMarker + " "
+	evidenceJSONField     = "malibu_upstream_evidence"
+	evidencePathPrefix    = "/v1/ehbp/upstream-evidence/"
 
 	// Bundles stay fetchable for an hour after their last use.
 	evidenceStoreItems = 512
@@ -135,9 +139,27 @@ func (tr *teeRouter) doAttested(w http.ResponseWriter, r *http.Request, prepared
 		writeJSONError(w, http.StatusBadGateway, "api_error", "upstream_unavailable", "Inference enclave backend unavailable")
 		return nil, nil, false
 	}
-	if res.StatusCode < 400 && res.Evidence == nil {
+	if res.StatusCode < 100 || res.StatusCode > 599 {
 		_ = res.Body.Close()
-		tr.logger.Error("tee-router: adapter returned a success without evidence; refusing")
+		tr.logger.Error("tee-router: adapter returned an invalid status; refusing")
+		writeJSONError(w, http.StatusBadGateway, "api_error", "upstream_unavailable", "Inference enclave backend unavailable")
+		return nil, nil, false
+	}
+	// Only an exact 200 is attested content. Anything else is an error whose
+	// body did not come out of the attested instance's encrypted channel, so
+	// it is replaced by a generic error and never carries evidence.
+	if res.StatusCode != http.StatusOK {
+		_ = res.Body.Close()
+		status := res.StatusCode
+		if status != http.StatusTooManyRequests && status < 500 {
+			status = http.StatusBadGateway
+		}
+		writeJSONError(w, status, "api_error", "upstream_error", "Inference backend returned an error")
+		return nil, nil, false
+	}
+	if reason := tr.checkEvidence(res.Evidence); reason != "" {
+		_ = res.Body.Close()
+		tr.logger.Error("tee-router: adapter evidence refused", "reason", reason)
 		writeJSONError(w, http.StatusBadGateway, "api_error", "upstream_attestation_failed", "No attested inference backend is available")
 		return nil, nil, false
 	}
@@ -145,12 +167,34 @@ func (tr *teeRouter) doAttested(w http.ResponseWriter, r *http.Request, prepared
 	if hdr == nil {
 		hdr = http.Header{}
 	}
-	if res.Evidence != nil {
-		tr.evidence.Put(res.Evidence)
-		w.Header().Set(headerUpstreamAttestation, upstreamAttestedValue)
-		w.Header().Set(headerUpstreamEvidence, res.Evidence.DigestString())
+	tr.evidence.Put(res.Evidence)
+	w.Header().Set(headerUpstreamAttestation, upstreamAttestedValue)
+	w.Header().Set(headerUpstreamEvidence, res.Evidence.DigestString())
+	return &http.Response{StatusCode: http.StatusOK, Header: hdr, Body: res.Body}, res.Evidence, true
+}
+
+// checkEvidence enforces, in public measured code, the invariants a verifier
+// relies on, whatever the adapter does: the bundle hashes to the digest, it
+// was sealed for the loaded policy, it has not expired, and one verification
+// is reused for at most MaxEvidenceTTL. It returns "" when ev is acceptable.
+func (tr *teeRouter) checkEvidence(ev *attestedupstream.Evidence) string {
+	if ev == nil {
+		return "missing"
 	}
-	return &http.Response{StatusCode: res.StatusCode, Header: hdr, Body: res.Body}, res.Evidence, true
+	if sha256.Sum256(ev.Bundle) != ev.Digest {
+		return "digest mismatch"
+	}
+	if ev.PolicySHA256 != tr.attestedPolicy.SHA256Hex() {
+		return "policy mismatch"
+	}
+	now := time.Now().UTC()
+	if ev.VerifiedAt.IsZero() || ev.ExpiresAt.IsZero() || !now.Before(ev.ExpiresAt) || ev.VerifiedAt.After(now.Add(time.Minute)) {
+		return "outside validity window"
+	}
+	if ev.ExpiresAt.Sub(ev.VerifiedAt) > attestedupstream.MaxEvidenceTTL {
+		return "validity window too long"
+	}
+	return ""
 }
 
 // writeEvidenceSSEPreamble writes the evidence comment as the first event of
@@ -175,23 +219,53 @@ func withEvidenceField(raw []byte, ev *attestedupstream.Evidence) ([]byte, error
 	if ev == nil {
 		return raw, nil
 	}
+	// json.Unmarshal rejects trailing data and avoids a decoder buffer copy
+	// of the plaintext; the encoder writes into a buffer this function owns
+	// and does not HTML-escape model output.
 	var obj map[string]json.RawMessage
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.UseNumber()
-	if err := dec.Decode(&obj); err != nil || obj == nil {
+	if err := json.Unmarshal(raw, &obj); err != nil || obj == nil {
 		return nil, errors.New("attested response is not a JSON object")
-	}
-	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
-		return nil, errors.New("attested response has trailing data")
 	}
 	digest, _ := json.Marshal(ev.DigestString())
 	obj[evidenceJSONField] = digest
-	out, err := json.Marshal(obj)
+	var buf bytes.Buffer
+	buf.Grow(len(raw) + len(digest) + len(evidenceJSONField) + 8)
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	err := enc.Encode(obj)
 	for k, v := range obj {
 		clear(v)
 		delete(obj, k)
 	}
-	return out, err
+	if err != nil {
+		clear(buf.Bytes())
+		return nil, err
+	}
+	return bytes.TrimRight(buf.Bytes(), "\n"), nil
+}
+
+// withoutEvidenceField removes a top-level "malibu_upstream_evidence" field
+// that an upstream planted, so only tee-router can ever write it. changed is
+// false (and raw returned) when it has no such field or is not a JSON object.
+func withoutEvidenceField(raw []byte) ([]byte, bool) {
+	if !bytes.Contains(raw, []byte(evidenceJSONField)) {
+		return raw, false
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &obj); err != nil || obj == nil {
+		return raw, false
+	}
+	if _, ok := obj[evidenceJSONField]; !ok {
+		return raw, false
+	}
+	delete(obj, evidenceJSONField)
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(obj); err != nil {
+		return []byte(`{}`), true
+	}
+	return bytes.TrimRight(buf.Bytes(), "\n"), true
 }
 
 // handleUpstreamEvidence serves GET /v1/ehbp/upstream-evidence/{digest}.

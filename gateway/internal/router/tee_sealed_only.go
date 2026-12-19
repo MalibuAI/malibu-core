@@ -15,7 +15,7 @@ import (
 	"github.com/augstar/macprovider-gateway/internal/config"
 )
 
-// A "-tee" model is served only sealed (EHBP, RFC 9458) to its attested TEE
+// With features.ehbp.tee_sealed_only on, a "-tee" model is served only sealed (EHBP, RFC 9458) to its attested TEE
 // route, never as plain HTTPS and never by any other leg, whatever trust
 // header the client sends. The gateway is measured code, but the models
 // YAML that says which models are TEE-routed is not measured; so the slug
@@ -45,10 +45,18 @@ func modelConfigIsTEEOnly(m config.RouterBackendModelConfig) bool {
 	return false
 }
 
+// teeSealedOnlyEnabled reports whether features.ehbp.tee_sealed_only is on.
+func (s *Server) teeSealedOnlyEnabled() bool {
+	return s != nil && s.cfg.Features.EHBP.TEESealedOnly
+}
+
 // modelRequiresSealedTEE reports whether a plaintext request for model must be
-// refused: the name is a -tee slug, or it resolves (directly or through a
-// reasoning alias) to a TEE-only route.
+// refused: features.ehbp.tee_sealed_only is on and the name is a -tee slug,
+// or it resolves (directly or through a reasoning alias) to a TEE-only route.
 func (s *Server) modelRequiresSealedTEE(ctx context.Context, model string) bool {
+	if !s.teeSealedOnlyEnabled() {
+		return false
+	}
 	if isTEESlug(model) {
 		return true
 	}
@@ -111,6 +119,7 @@ func parseUpstreamEvidenceDigest(s string) ([32]byte, bool) {
 
 // handleUpstreamEvidence passes GET /v1/ehbp/upstream-evidence/sha256:<hex>
 // through to the TEE route's tee-router (selected like /v1/ehbp/attestation).
+// It needs a Malibu API key.
 // The bundle is content-addressed: the gateway checks its hash before
 // relaying it, and the client must check it again.
 func (s *Server) handleUpstreamEvidence(w http.ResponseWriter, r *http.Request) {
@@ -121,6 +130,11 @@ func (s *Server) handleUpstreamEvidence(w http.ResponseWriter, r *http.Request) 
 	}
 	if !s.cfg.Features.EHBP.Enabled {
 		writeError(w, http.StatusNotFound, "not_found", "ehbp_disabled", "EHBP is disabled")
+		return
+	}
+	// The bundle identifies the backend platform; only API-key holders (the
+	// buyers who received a digest) may fetch it.
+	if _, ok := s.requireBearer(w, r); !ok {
 		return
 	}
 	digestStr := strings.TrimPrefix(r.URL.Path, upstreamEvidencePathPrefix)
@@ -147,7 +161,7 @@ func (s *Server) handleUpstreamEvidence(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if !isTEE {
-		writeError(w, http.StatusNotFound, "not_found", "upstream_evidence_unavailable", "No TEE EHBP model is configured")
+		writeError(w, http.StatusNotFound, "not_found", "upstream_evidence_route_absent", "No TEE EHBP model is configured for this model")
 		return
 	}
 	status, body, err := s.fetchUpstreamEvidence(r.Context(), m, digestStr)

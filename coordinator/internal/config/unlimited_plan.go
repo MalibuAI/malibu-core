@@ -36,6 +36,26 @@ type UnlimitedPlanConfig struct {
 	// SlowLaneDecayStepUnits is the rolling 24h usage past the allowance, per
 	// agent, after which the slow-lane pace halves again.
 	SlowLaneDecayStepUnits int64 `yaml:"slow_lane_decay_step_units"`
+	// SlowLaneBurstUnits is the slow-lane token bucket size per agent. The
+	// bucket refills at the current slow-lane pace, each slow-lane close
+	// takes its paced units out of it, and its debt carries over (no
+	// forgiveness), so sustained slow-lane use never exceeds the pace. 0
+	// keeps the legacy pacing clock (one request at a time, debt capped at
+	// 1 h per close).
+	SlowLaneBurstUnits int64 `yaml:"slow_lane_burst_units"`
+	// SlowLaneInflightPerSeat is how many covered requests per agent may be
+	// open at once in the slow lane. Values above 1 need the token bucket
+	// (slow_lane_burst_units > 0): each open request reserves a provisional
+	// charge against the bucket at admit.
+	SlowLaneInflightPerSeat int `yaml:"slow_lane_inflight_per_seat"`
+	// SlowLaneProvisionalMinUnits and SlowLaneProvisionalMaxUnits clamp the
+	// provisional charge one open request reserves against the bucket (a
+	// moving average of the account's recent request sizes).
+	SlowLaneProvisionalMinUnits int64 `yaml:"slow_lane_provisional_min_units"`
+	SlowLaneProvisionalMaxUnits int64 `yaml:"slow_lane_provisional_max_units"`
+	// SlowLaneMaxReportedWaitS caps the Retry-After a paced refusal reports.
+	// It never caps the debt itself.
+	SlowLaneMaxReportedWaitS int64 `yaml:"slow_lane_max_reported_wait_s"`
 	// FairUseInputWeightPPM weights uncached prompt tokens.
 	FairUseInputWeightPPM int64 `yaml:"fair_use_input_weight_ppm"`
 	// FairUseCachedWeightPPM weights cached prompt tokens.
@@ -65,8 +85,15 @@ func DefaultUnlimitedPlanConfig() UnlimitedPlanConfig {
 		SlowLaneStartUnitsPerHour: 0,
 		SlowLaneFloorUnitsPerHour: 18_000,
 		SlowLaneDecayStepUnits:    500_000,
-		FairUseInputWeightPPM:     250_000,
-		FairUseCachedWeightPPM:    25_000,
+		// Token bucket off by default: today's pacing clock until the
+		// operator sets slow_lane_burst_units.
+		SlowLaneBurstUnits:          0,
+		SlowLaneInflightPerSeat:     1,
+		SlowLaneProvisionalMinUnits: 4_000,
+		SlowLaneProvisionalMaxUnits: 150_000,
+		SlowLaneMaxReportedWaitS:    3_600,
+		FairUseInputWeightPPM:       250_000,
+		FairUseCachedWeightPPM:      25_000,
 	}
 }
 
@@ -110,6 +137,23 @@ func (c Config) validateUnlimitedPlan() error {
 		if u.SlowLaneDecayStepUnits <= 0 {
 			return fmt.Errorf("unlimited_plan.slow_lane_decay_step_units must be > 0 when the slow lane is on")
 		}
+	}
+	if u.SlowLaneBurstUnits < 0 || u.SlowLaneBurstUnits > 1_000_000_000_000 {
+		return fmt.Errorf("unlimited_plan.slow_lane_burst_units must be in [0, 1000000000000]")
+	}
+	// The gateway runs at most 2 Unlimited requests per seat at once.
+	if u.SlowLaneInflightPerSeat < 1 || u.SlowLaneInflightPerSeat > 2 {
+		return fmt.Errorf("unlimited_plan.slow_lane_inflight_per_seat must be in [1, 2]")
+	}
+	if u.SlowLaneInflightPerSeat > 1 && u.SlowLaneBurstUnits == 0 {
+		return fmt.Errorf("unlimited_plan.slow_lane_inflight_per_seat above 1 needs slow_lane_burst_units > 0")
+	}
+	if u.SlowLaneProvisionalMinUnits < 1 || u.SlowLaneProvisionalMaxUnits > 1_000_000_000_000 ||
+		u.SlowLaneProvisionalMinUnits > u.SlowLaneProvisionalMaxUnits {
+		return fmt.Errorf("unlimited_plan.slow_lane_provisional_min_units must be in [1, slow_lane_provisional_max_units] and slow_lane_provisional_max_units at most 1000000000000")
+	}
+	if u.SlowLaneMaxReportedWaitS < 1 || u.SlowLaneMaxReportedWaitS > 3_600 {
+		return fmt.Errorf("unlimited_plan.slow_lane_max_reported_wait_s must be in [1, 3600]")
 	}
 	for name, w := range map[string]int64{
 		"fair_use_input_weight_ppm":  u.FairUseInputWeightPPM,

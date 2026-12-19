@@ -28,7 +28,8 @@ type offlineCoordinator struct {
 	srv *httptest.Server
 
 	mu          sync.Mutex
-	admitMode   string // "ok" (default), "503", "404"
+	admitMode   string // "ok" (default), "503", "404", "paced"
+	paceMs      int64  // retry_after_ms of admitMode "paced"
 	prepaid     int64
 	keyRemain   *int64
 	admits      []routedBillingAdmitRequest
@@ -57,6 +58,11 @@ func newOfflineCoordinator(t *testing.T) *offlineCoordinator {
 				return
 			case "404":
 				http.NotFound(w, r)
+				return
+			case "paced":
+				writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": map[string]any{
+					"type": "rate_limit_exceeded", "code": "plan_slow_lane_paced", "message": "paced", "retry_after_ms": c.paceMs,
+				}})
 				return
 			}
 			holdID := req.HoldID

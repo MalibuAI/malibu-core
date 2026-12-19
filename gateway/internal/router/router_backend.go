@@ -3469,11 +3469,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			setConcurrencyRateLimitHeaders(w, unlimitedSlotsPerAccount, 0, concurrencyRetryAfterSeconds, s.now())
 		}
 		if admitErr.Code == "plan_slow_lane_paced" {
-			wait := admitErr.RetryAfter
-			if wait <= 0 {
-				wait = time.Second
-			}
-			w.Header().Set("Retry-After", strconv.FormatInt(int64((wait+time.Second-1)/time.Second), 10))
+			setUnlimitedPacedHeaders(w.Header(), admitErr.RetryAfter, s.now())
 			w.Header().Set(unlimitedPriorityHeader, unlimitedLaneSlow)
 		}
 		demand.markGatewayFailure(admitErr.Status, admitErr.Code)

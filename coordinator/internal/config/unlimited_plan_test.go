@@ -126,3 +126,33 @@ func TestValidateUnlimitedPlanSlowLaneAndModel(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateUnlimitedPlanSlowLaneBucket(t *testing.T) {
+	def := DefaultUnlimitedPlanConfig()
+	if def.SlowLaneBurstUnits != 0 || def.SlowLaneInflightPerSeat != 1 || def.SlowLaneProvisionalMinUnits != 4_000 ||
+		def.SlowLaneProvisionalMaxUnits != 150_000 || def.SlowLaneMaxReportedWaitS != 3_600 {
+		t.Fatalf("bucket defaults must keep the legacy clock: %+v", def)
+	}
+	for _, tc := range []struct {
+		name string
+		mut  func(*UnlimitedPlanConfig)
+		ok   bool
+	}{
+		{"defaults", func(*UnlimitedPlanConfig) {}, true},
+		{"rollout", func(u *UnlimitedPlanConfig) { u.SlowLaneBurstUnits, u.SlowLaneInflightPerSeat = 100_000, 2 }, true},
+		{"negative burst", func(u *UnlimitedPlanConfig) { u.SlowLaneBurstUnits = -1 }, false},
+		{"inflight 0", func(u *UnlimitedPlanConfig) { u.SlowLaneInflightPerSeat = 0 }, false},
+		{"inflight 3", func(u *UnlimitedPlanConfig) { u.SlowLaneBurstUnits, u.SlowLaneInflightPerSeat = 1, 3 }, false},
+		{"inflight 2 without bucket", func(u *UnlimitedPlanConfig) { u.SlowLaneInflightPerSeat = 2 }, false},
+		{"provisional min 0", func(u *UnlimitedPlanConfig) { u.SlowLaneProvisionalMinUnits = 0 }, false},
+		{"provisional min above max", func(u *UnlimitedPlanConfig) { u.SlowLaneProvisionalMinUnits = 200_000 }, false},
+		{"reported wait 0", func(u *UnlimitedPlanConfig) { u.SlowLaneMaxReportedWaitS = 0 }, false},
+		{"reported wait above 1h", func(u *UnlimitedPlanConfig) { u.SlowLaneMaxReportedWaitS = 3_601 }, false},
+	} {
+		c := Config{UnlimitedPlan: DefaultUnlimitedPlanConfig()}
+		tc.mut(&c.UnlimitedPlan)
+		if err := c.validateUnlimitedPlan(); (err == nil) != tc.ok {
+			t.Fatalf("%s: err = %v, want ok=%v", tc.name, err, tc.ok)
+		}
+	}
+}

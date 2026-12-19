@@ -302,8 +302,8 @@ func (s *Service) writeAdmitError(w http.ResponseWriter, err error, accountID, r
 		if errors.As(err, &pe) && pe.RetryAfter > 0 {
 			wait = pe.RetryAfter
 		}
-		if wait > billing.UnlimitedMaxPaceDebt {
-			wait = billing.UnlimitedMaxPaceDebt
+		if wait > billing.UnlimitedMaxReportedWait {
+			wait = billing.UnlimitedMaxReportedWait
 		}
 		secs := int64((wait + time.Second - 1) / time.Second)
 		w.Header().Set("Retry-After", strconv.FormatInt(secs, 10))

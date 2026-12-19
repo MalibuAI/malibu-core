@@ -3,6 +3,7 @@ package router
 import (
 	"context"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -50,8 +51,11 @@ const (
 const (
 	unlimitedPriorityHeader   = "X-Malibu-Priority"
 	unlimitedDailyResetHeader = "X-Malibu-Daily-Reset-At"
-	unlimitedLaneFast         = "fast"
-	unlimitedLaneSlow         = "slow"
+	// unlimitedNextAdmitHeader is when a paced (429 plan_slow_lane_paced)
+	// request would next be admitted, RFC 3339 UTC: now + Retry-After.
+	unlimitedNextAdmitHeader = "X-Malibu-Next-Admit-At"
+	unlimitedLaneFast        = "fast"
+	unlimitedLaneSlow        = "slow"
 )
 
 // setUnlimitedLaneHeaders reports the daily lane of an Unlimited admit on
@@ -73,6 +77,21 @@ func setUnlimitedLaneHeaders(h http.Header, resp routedBillingAdmitResponse) {
 	} else {
 		h.Del(unlimitedDailyResetHeader)
 	}
+}
+
+// setUnlimitedPacedHeaders sets Retry-After (whole seconds, rounded up; 1
+// when the coordinator gave no wait) and X-Malibu-Next-Admit-At (now + wait,
+// rounded up to the second) on a paced 429.
+func setUnlimitedPacedHeaders(h http.Header, wait time.Duration, now time.Time) {
+	if wait <= 0 {
+		wait = time.Second
+	}
+	h.Set("Retry-After", strconv.FormatInt(int64((wait+time.Second-1)/time.Second), 10))
+	at := now.Add(wait)
+	if t := at.Truncate(time.Second); !t.Equal(at) {
+		at = t.Add(time.Second)
+	}
+	h.Set(unlimitedNextAdmitHeader, at.UTC().Format(time.RFC3339))
 }
 
 type unlimitedTrafficClassKey struct{}

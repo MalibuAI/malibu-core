@@ -793,10 +793,9 @@ func (s *Service) handleUnlimitedInvoiceCreated(ctx context.Context, eventID, in
 			s.cfg.Logger.Info().Str("event_id", eventID).Str("invoice_id", inv.ID).Str("subscription_id", st.ID).Str("account_id", accountID).Str("code", apiErr.Code).Str("decline_code", apiErr.DeclineCode).Msg("unlimited webhook: trial renewal declined at trial end")
 			return done
 		}
-		if errors.As(err, &apiErr) && apiErr.HTTPStatus == http.StatusBadRequest {
-			// Most often Stripe's own collection got there first (the invoice
-			// is no longer open): benign.
-			s.cfg.Logger.Info().Str("event_id", eventID).Str("invoice_id", inv.ID).Str("code", apiErr.Code).Msg("unlimited webhook: trial renewal pay refused; Stripe collects on its own schedule")
+		if cur, rErr := s.stripeClient.RetrieveInvoice(ctx, inv.ID); rErr == nil && (cur.Paid || cur.AttemptCount > 0) {
+			// Stripe's own collection got there first: benign.
+			s.cfg.Logger.Info().Str("event_id", eventID).Str("invoice_id", inv.ID).Str("status", cur.Status).Msg("unlimited webhook: trial renewal already collected by Stripe")
 			return done
 		}
 		log("pay trial renewal failed; Stripe retries on its own schedule", err)

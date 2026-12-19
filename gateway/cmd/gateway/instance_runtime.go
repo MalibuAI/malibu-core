@@ -32,7 +32,7 @@ const (
 // served, so a health gate in front of several gateways can stop sending
 // traffic before the listener closes. The stop grace of the unit or
 // container must exceed pre-drain + drain.
-const maxPreDrain = 60 * time.Second
+const maxPreDrain = 30 * time.Second
 
 // maxShutdownDrain caps the SIGTERM HTTP drain. The blue/green units give the
 // old color this long to finish streams after traffic has moved; their

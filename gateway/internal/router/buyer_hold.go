@@ -9,8 +9,6 @@ import (
 	"net/http"
 	"strings"
 	"sync"
-
-	"github.com/augstar/macprovider-gateway/internal/notifications"
 )
 
 // BuyerHoldStartEnv, when "1" in the process environment, starts the gateway
@@ -53,7 +51,7 @@ func (s *Server) buyerHoldActive() bool {
 // keep working while buyers are held.
 func (s *Server) buyerHeld(r *http.Request) bool {
 	path := r.URL.Path
-	if strings.HasPrefix(path, "/admin/") || path == "/v1/status" || path == "/healthz" || path == "/readyz" || path == "/metrics" || path == notifications.UnsubscribePath {
+	if operationalPath(path) {
 		return false
 	}
 	// The upstream fetching a start frame finishes a job that was already

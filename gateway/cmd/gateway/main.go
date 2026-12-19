@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -319,10 +320,12 @@ func main() {
 		go gatewayRouter.RunRuntimePolicyPoller(ctx)
 	}
 	httpServer := newHTTPServer(opts.listenAddress(cfg), withWriteStallDeadline(gatewayRouter.Handler(), writeStall))
+	var listenFailed atomic.Bool
 	go func() {
 		slog.Info("gateway listening", "address", opts.listenAddress(cfg), "instance", instance.Label(opts.Instance))
 		if err := httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			slog.Error("gateway listen failed", "error", err)
+			listenFailed.Store(true)
 			stop()
 		}
 	}()
@@ -336,8 +339,11 @@ func main() {
 	// delay the listener stays open and new requests are still served while
 	// a health gate in front moves traffic away; a second SIGTERM/SIGINT
 	// ends the process at once (default handling is restored above).
-	gatewayRouter.BeginDrain()
-	preDrainWait(opts.PreDrain, time.Sleep)
+	gatewayRouter.MarkNotReady()
+	if !listenFailed.Load() {
+		// Nothing to keep serving when the listener never came up.
+		preDrainWait(opts.PreDrain, time.Sleep)
+	}
 	gatewayRouter.StopBackgroundLoops()
 	// Image jobs run detached from their connections; end them inside the
 	// drain so no hold is left open by the restart (SPEC-006-R032 item 5).
@@ -361,9 +367,10 @@ func main() {
 const gracefulShutdownTimeout = 40 * time.Second
 
 // preDrainWait keeps the process serving for the pre-drain delay after
-// readiness has flipped. Background loops have already stopped with the
-// signal context, as they have during the HTTP drain that follows, so this
-// delay must stay short (maxPreDrain).
+// readiness has flipped. The loops that watch the signal context (journal
+// recovery, reconciler, reaper, video poller, policy, snapshot and
+// discovery pollers) have already stopped, as they have during the HTTP
+// drain that follows, so this delay must stay short (maxPreDrain).
 func preDrainWait(d time.Duration, sleep func(time.Duration)) {
 	if d <= 0 {
 		return

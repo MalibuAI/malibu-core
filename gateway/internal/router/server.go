@@ -42,7 +42,7 @@ type Server struct {
 	startedAt     time.Time
 	// buyerHold is the in-memory rollout buyer hold (SPEC-006-R027).
 	buyerHold buyerHoldState
-	// readiness backs GET /readyz (draining after BeginDrain).
+	// readiness backs GET /readyz (draining after MarkNotReady).
 	readiness readinessState
 	// instantFunding caches, per account, the last spendable-credit funding
 	// answer (instantFundingEntry) until it expires.

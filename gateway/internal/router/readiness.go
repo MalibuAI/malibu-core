@@ -8,28 +8,45 @@ import (
 )
 
 // readinessState is the gateway's "send me new traffic" signal, separate
-// from liveness (/healthz). A load balancer or health gate in front of more
-// than one gateway reads GET /readyz: it answers 503 once a drain has begun,
-// while the process keeps serving the requests that still reach it (see the
-// pre-drain delay in cmd/gateway), so traffic can move away before the
-// listener closes.
+// from liveness (/healthz). A health gate in front of more than one gateway
+// reads GET /readyz: it answers 503 once shutdown has begun, while the
+// process keeps serving the requests that still reach it (see the pre-drain
+// delay in cmd/gateway), so traffic can move away before the listener
+// closes.
 type readinessState struct {
-	draining atomic.Bool
+	notReady atomic.Bool
 }
 
-// BeginDrain marks the gateway as draining: /readyz answers 503 from now on.
-// It is idempotent and never resets; a draining process is on its way out.
-// It changes no request handling; /healthz is unaffected.
-func (s *Server) BeginDrain() {
+// MarkNotReady makes /readyz answer 503 "draining" from now on. It only
+// changes the readiness signal: request handling, the image drain and the
+// routed-slot drain are separate steps of the shutdown sequence. It is
+// idempotent and never resets; the process is on its way out.
+func (s *Server) MarkNotReady() {
 	if s == nil {
 		return
 	}
-	s.readiness.draining.Store(true)
+	s.readiness.notReady.Store(true)
 }
 
-// Draining reports whether BeginDrain has been called.
-func (s *Server) Draining() bool {
-	return s != nil && s.readiness.draining.Load()
+// NotReady reports whether MarkNotReady has been called.
+func (s *Server) NotReady() bool {
+	return s != nil && s.readiness.notReady.Load()
+}
+
+// pinger is the liveness probe a store may offer.
+type pinger interface {
+	Ping(ctx context.Context) error
+}
+
+// readinessPing checks the database through the read-only pool when there
+// is one, so a long write holding the single writer connection (or a flood
+// of /healthz pings, which use it) cannot make a healthy gateway report
+// "unavailable" and move traffic away.
+func (s *Server) readinessPing(ctx context.Context) error {
+	if p, ok := s.readStore().(pinger); ok {
+		return p.Ping(ctx)
+	}
+	return s.store.Ping(ctx)
 }
 
 func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
@@ -39,13 +56,13 @@ func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Cache-Control", "no-store")
-	if s.Draining() {
+	if s.NotReady() {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"status": "draining", "version": s.version})
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), time.Second)
 	defer cancel()
-	if err := s.store.Ping(ctx); err != nil {
+	if err := s.readinessPing(ctx); err != nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"status": "unavailable", "version": s.version})
 		return
 	}

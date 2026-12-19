@@ -1,12 +1,16 @@
 package router
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 
 	"github.com/augstar/macprovider-gateway/internal/config"
+	"github.com/augstar/macprovider-gateway/internal/storage/sqlite"
 )
 
 func newReadinessHarness(t *testing.T, mutate func(*config.Config), opts ...Option) (http.Handler, *Server) {
@@ -52,11 +56,11 @@ func TestReadyzFlipsToDrainingAndStays(t *testing.T) {
 	if code, _ := readyzStatus(t, h, http.MethodPost); code != http.StatusMethodNotAllowed {
 		t.Fatalf("POST: %d, want 405", code)
 	}
-	if srv.Draining() {
-		t.Fatal("draining before BeginDrain")
+	if srv.NotReady() {
+		t.Fatal("not ready before MarkNotReady")
 	}
-	srv.BeginDrain()
-	srv.BeginDrain() // idempotent
+	srv.MarkNotReady()
+	srv.MarkNotReady() // idempotent
 	for i := 0; i < 2; i++ {
 		if code, status := readyzStatus(t, h, http.MethodGet); code != http.StatusServiceUnavailable || status != "draining" {
 			t.Fatalf("after drain: %d %q, want 503 draining", code, status)
@@ -93,10 +97,51 @@ func TestReadyzIgnoresKillSwitchAndBuyerHold(t *testing.T) {
 	}
 }
 
-func TestNilServerDrainIsSafe(t *testing.T) {
+func TestNilServerMarkNotReadyIsSafe(t *testing.T) {
 	var s *Server
-	s.BeginDrain()
-	if s.Draining() {
+	s.MarkNotReady()
+	if s.NotReady() {
 		t.Fatal("nil server reports draining")
+	}
+}
+
+// pingCountingReadStore records readiness pings on the read-only handle and
+// can fail them.
+type pingCountingReadStore struct {
+	*sqlite.Store
+	pings atomic.Int64
+	fail  atomic.Bool
+}
+
+func (p *pingCountingReadStore) Ping(ctx context.Context) error {
+	p.pings.Add(1)
+	if p.fail.Load() {
+		return errors.New("read pool down")
+	}
+	return p.Store.Ping(ctx)
+}
+
+// /readyz pings the read-only pool, not the single writer connection, and
+// reports "unavailable" when that ping fails.
+func TestReadyzPingsReadPool(t *testing.T) {
+	var ro *pingCountingReadStore
+	h, _ := newReadinessHarness(t, nil, func(s *Server) {
+		readOnly, err := sqlite.OpenReadOnly(context.Background(), s.cfg.Storage.DBPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = readOnly.Close() })
+		ro = &pingCountingReadStore{Store: readOnly}
+		s.readOnlyStore = ro
+	})
+	if code, status := readyzStatus(t, h, http.MethodGet); code != http.StatusOK || status != "ready" {
+		t.Fatalf("ready: %d %q", code, status)
+	}
+	if ro.pings.Load() != 1 {
+		t.Fatalf("read pool pings=%d, want 1", ro.pings.Load())
+	}
+	ro.fail.Store(true)
+	if code, status := readyzStatus(t, h, http.MethodGet); code != http.StatusServiceUnavailable || status != "unavailable" {
+		t.Fatalf("read pool down: %d %q, want 503 unavailable", code, status)
 	}
 }

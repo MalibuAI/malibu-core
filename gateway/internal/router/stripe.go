@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // SPEC-052-R008 Stripe card top-up, auto-recharge, and webhook proxy (gateway side).
@@ -246,7 +247,15 @@ func (s *Server) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Could not read webhook body")
 		return
 	}
-	status, payload, err := s.callStripeInternal(r.Context(), http.MethodPost, "stripe/webhook", "", requestID(r), sigHeader, raw)
+	hookCtx := r.Context()
+	if stripeEventType(raw) == "invoice.created" {
+		// Best effort (SPEC-005 I.11): a stalled coordinator must not hold
+		// the delivery past Stripe's timeout, or Stripe delays finalization.
+		var cancel context.CancelFunc
+		hookCtx, cancel = context.WithTimeout(hookCtx, stripeInvoiceCreatedTimeout)
+		defer cancel()
+	}
+	status, payload, err := s.callStripeInternal(hookCtx, http.MethodPost, "stripe/webhook", "", requestID(r), sigHeader, raw)
 	if err != nil {
 		writeStripeWebhookUnavailable(w, raw)
 		return
@@ -287,6 +296,21 @@ func (s *Server) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// stripeInvoiceCreatedTimeout bounds forwarding an invoice.created event: the
+// coordinator's own work on it is bounded at 6 s. A variable for tests.
+var stripeInvoiceCreatedTimeout = 10 * time.Second
+
+// stripeEventType reads the type of an unverified Stripe event body, or "".
+func stripeEventType(raw []byte) string {
+	var event struct {
+		Type string `json:"type"`
+	}
+	if json.Unmarshal(raw, &event) != nil {
+		return ""
+	}
+	return event.Type
+}
+
 // writeStripeWebhookUnavailable answers a webhook the coordinator could not
 // take. An invoice.created event is acknowledged anyway: the coordinator
 // handles it best effort (SPEC-005 I.11), and Stripe holds back automatic
@@ -295,10 +319,7 @@ func (s *Server) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 // is acted on for the unverified body. Every other event gets 503 so Stripe
 // retries it.
 func writeStripeWebhookUnavailable(w http.ResponseWriter, raw []byte) {
-	var event struct {
-		Type string `json:"type"`
-	}
-	if json.Unmarshal(raw, &event) == nil && event.Type == "invoice.created" {
+	if stripeEventType(raw) == "invoice.created" {
 		writeJSON(w, http.StatusOK, map[string]any{"received": true, "deferred": true})
 		return
 	}

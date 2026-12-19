@@ -40,9 +40,8 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 DIST_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 # Static guard (runs without docker): the stats_keyed trusted-client map
-# matches $remote_addr and the partner limit is inherited by every vhost on
-# the host, so no shipped nginx config may derive $remote_addr from a
-# forwarded header (SPEC-017 §5.6 v0.2.9).
+# matches $remote_addr, so no shipped nginx config may derive $remote_addr
+# from a forwarded header (SPEC-017 §5.6 v0.2.9).
 realip_hits=$(grep -rnE '^[[:space:]]*(real_ip_header|set_real_ip_from|real_ip_recursive)[[:space:]]' \
   "$DIST_DIR" --include='*.conf' 2>/dev/null || true)
 if [ -n "$realip_hits" ]; then
@@ -52,20 +51,57 @@ if [ -n "$realip_hits" ]; then
 fi
 echo "ok: no shipped nginx config uses real_ip (stats_keyed trusted-client match is the socket peer)"
 
+# Static guard (runs without docker): nginx includes conf.d/*.conf at
+# http {} level, so whatever the deploy puts there applies to every vhost on
+# the host (SPEC-017 §5.6 v0.2.10). Only the http-context declarations and
+# the pure add_header security-header default may go there.
+DEPLOY_SH="$DIST_DIR/deploy-station-vps.sh"
+# Every conf.d path the deploy names, however it writes it (install, cp,
+# tee, redirect...), outside the rollback snapshots and the block that
+# retires the old location-level copies.
+confd_installs=$(awk '/# BEGIN retire-stale-confd-snippets/{skip=1} /# END retire-stale-confd-snippets/{skip=0; next} !skip' "$DEPLOY_SH" |
+  grep -vE '^[[:space:]]*(#|snapshot_node[[:space:]])' |
+  grep -oE '/etc/nginx/conf[.]d/[^[:space:]"'"'"';|)]*' |
+  sed 's|.*/etc/nginx/conf[.]d/||' | sort -u | tr '\n' ' ')
+if [ "$confd_installs" != "stats-security-headers.conf stats-shared.conf " ]; then
+  echo "FAIL: deploy writes into /etc/nginx/conf.d/ more than the http-safe stats files: $confd_installs" >&2
+  exit 1
+fi
+grep -q '# BEGIN retire-stale-confd-snippets' "$DEPLOY_SH" && grep -q '# END retire-stale-confd-snippets' "$DEPLOY_SH" ||
+  { echo "FAIL: deploy retire-block markers missing" >&2; exit 1; }
+bad_sechdr=$(grep -vE '^[[:space:]]*(#|$)|^[[:space:]]*add_header[[:space:]]' "$DIST_DIR/nginx-snippets/stats-security-headers.conf" || true)
+if [ -n "$bad_sechdr" ]; then
+  echo "FAIL: stats-security-headers.conf is loaded at http level and must hold only add_header lines:" >&2
+  echo "$bad_sechdr" >&2
+  exit 1
+fi
+bad_vhost_inc=$(grep -nE '^[[:space:]]*include[[:space:]]+/etc/nginx/conf[.]d/' "$DIST_DIR"/nginx-*.conf |
+  grep -vE 'conf[.]d/stats-security-headers[.]conf;' || true)
+if [ -n "$bad_vhost_inc" ]; then
+  echo "FAIL: vhost templates must include location-level stats snippets from /etc/nginx/snippets/:" >&2
+  echo "$bad_vhost_inc" >&2
+  exit 1
+fi
+echo "ok: conf.d gets only http-safe stats files; vhosts include location snippets from snippets/"
+
 if ! command -v docker >/dev/null 2>&1; then
   echo "SKIP: docker not available locally; CI runs this test"
+  [ "${CI:-}" = "true" ] && { echo "FAIL: required tool missing in CI" >&2; exit 1; }
   exit 0
 fi
 if ! docker info >/dev/null 2>&1; then
   echo "SKIP: docker daemon not reachable; CI runs this test"
+  [ "${CI:-}" = "true" ] && { echo "FAIL: required tool missing in CI" >&2; exit 1; }
   exit 0
 fi
 if ! command -v python3 >/dev/null 2>&1; then
   echo "SKIP: python3 not available (needed for upstream mock); CI runs this test"
+  [ "${CI:-}" = "true" ] && { echo "FAIL: required tool missing in CI" >&2; exit 1; }
   exit 0
 fi
 if ! command -v curl >/dev/null 2>&1; then
   echo "SKIP: curl not available; CI runs this test"
+  [ "${CI:-}" = "true" ] && { echo "FAIL: required tool missing in CI" >&2; exit 1; }
   exit 0
 fi
 
@@ -85,7 +121,7 @@ FAIL=0
 fail() { echo "FAIL: $*" >&2; FAIL=1; }
 ok()   { echo "ok: $*"; }
 
-mkdir -p "$TMP/conf.d" "$TMP/sites-enabled" "$TMP/cache" "$TMP/log"
+mkdir -p "$TMP/conf.d" "$TMP/snippets" "$TMP/sites-enabled" "$TMP/cache" "$TMP/log"
 # nginx runs as UID 101 inside the container, but the mounted
 # host directories are owned by the script's UID. On Linux Docker
 # (GitHub Actions runners), the UIDs don't map across the bind
@@ -96,9 +132,11 @@ mkdir -p "$TMP/conf.d" "$TMP/sites-enabled" "$TMP/cache" "$TMP/log"
 chmod 0777 "$TMP/cache" "$TMP/log"
 cp "$DIST_DIR/nginx-snippets/stats-shared.conf"           "$TMP/conf.d/stats-shared.conf"
 cp "$DIST_DIR/nginx-snippets/stats-security-headers.conf" "$TMP/conf.d/stats-security-headers.conf"
-cp "$DIST_DIR/nginx-snippets/cors-429.conf"               "$TMP/conf.d/cors-429.conf"
-cp "$DIST_DIR/nginx-snippets/stats-proxy-public.conf"     "$TMP/conf.d/stats-proxy-public.conf"
-cp "$DIST_DIR/nginx-snippets/stats-proxy-partner.conf"    "$TMP/conf.d/stats-proxy-partner.conf"
+# Location-level snippets go where the deploy installs them: snippets/,
+# not conf.d/ (which nginx includes at http {} level).
+cp "$DIST_DIR/nginx-snippets/stats-cors-429.conf"         "$TMP/snippets/stats-cors-429.conf"
+cp "$DIST_DIR/nginx-snippets/stats-proxy-public.conf"     "$TMP/snippets/stats-proxy-public.conf"
+cp "$DIST_DIR/nginx-snippets/stats-proxy-partner.conf"    "$TMP/snippets/stats-proxy-partner.conf"
 
 # Build a test-only stats vhost: strip TLS, rewrite proxy_pass to
 # the host-side upstream mock. Issue #244: dist confs now ship with
@@ -118,11 +156,22 @@ sed \
   -e "s|http://127.0.0.1:8444|http://host.docker.internal:${UPSTREAM_PORT}|g" \
   "$DIST_DIR/nginx-stats.malibu.tech.conf" > "$TMP/sites-enabled/stats"
 
+# A non-stats vhost on the same nginx. Nothing from the stats snippets may
+# reach it: no stats_keyed limit, no Retry-After / X-Stats-Rate-Limit, and
+# the upstream's own CORS headers pass through unchanged.
+cat > "$TMP/sites-enabled/other" <<EOF
+server {
+    listen 18090;
+    location / { proxy_pass http://host.docker.internal:${UPSTREAM_PORT}; }
+}
+EOF
+
+# Same http-level include as the host's stock nginx.conf.
 cat > "$TMP/nginx.conf" <<'EOF'
 worker_processes 1;
 events { worker_connections 64; }
 http {
-    include /etc/nginx/conf.d/stats-shared.conf;
+    include /etc/nginx/conf.d/*.conf;
     include /etc/nginx/sites-enabled/*;
 }
 EOF
@@ -140,6 +189,7 @@ docker run --rm \
   --add-host=host.docker.internal:host-gateway \
   -v "$TMP/nginx.conf:/etc/nginx/nginx.conf:ro" \
   -v "$TMP/conf.d:/etc/nginx/conf.d:ro" \
+  -v "$TMP/snippets:/etc/nginx/snippets:ro" \
   -v "$TMP/sites-enabled:/etc/nginx/sites-enabled:ro" \
   "$NGINX_IMAGE" nginx -t > "$TMP/nginx-t.out" 2>&1
 
@@ -158,6 +208,7 @@ docker run --rm \
   --add-host=host.docker.internal:host-gateway \
   -v "$TMP/nginx.conf:/etc/nginx/nginx.conf:ro" \
   -v "$TMP/conf.d:/etc/nginx/conf.d:ro" \
+  -v "$TMP/snippets:/etc/nginx/snippets:ro" \
   -v "$TMP/sites-enabled:/etc/nginx/sites-enabled:ro" \
   -v "$TMP/private:/etc/nginx/private:ro" \
   "$NGINX_IMAGE" nginx -T > "$TMP/nginx-T-trusted.out" 2>&1
@@ -199,7 +250,8 @@ class H(http.server.BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Cache-Control", "public, max-age=30, s-maxage=30")
-        self.send_header("Access-Control-Allow-Origin", "*")
+        # Distinct from the edge's "*", so a test can tell whose header it sees.
+        self.send_header("Access-Control-Allow-Origin", "https://upstream.example")
         self.end_headers()
         self.wfile.write(b'{"projection":"public"}')
     def log_message(self, fmt, *args): pass
@@ -212,6 +264,7 @@ UPSTREAM_PID=$!
 sleep 1
 if ! curl -sf "http://127.0.0.1:${UPSTREAM_PORT}/v1/stats/health" >/dev/null; then
   echo "SKIP: upstream mock failed to start"
+  [ "${CI:-}" = "true" ] && { echo "FAIL: upstream mock failed to start in CI" >&2; exit 1; }
   exit 0
 fi
 ok "upstream mock running on 127.0.0.1:${UPSTREAM_PORT}"
@@ -220,8 +273,10 @@ ok "upstream mock running on 127.0.0.1:${UPSTREAM_PORT}"
 NGINX_CID=$(docker run -d \
   --add-host=host.docker.internal:host-gateway \
   -p 0:18080 \
+  -p 0:18090 \
   -v "$TMP/nginx.conf:/etc/nginx/nginx.conf:ro" \
   -v "$TMP/conf.d:/etc/nginx/conf.d:ro" \
+  -v "$TMP/snippets:/etc/nginx/snippets:ro" \
   -v "$TMP/sites-enabled:/etc/nginx/sites-enabled:ro" \
   -v "$TMP/log:/var/log/nginx" \
   "$NGINX_IMAGE")
@@ -290,6 +345,7 @@ OVERVIEW_HDRS=$(curl -s -i "${BASE}/v1/stats/overview")
 if ! grep -q '^HTTP/1.1 200' <<<"$OVERVIEW_HDRS"; then fail "CORS dedup: /overview did not return 200: $(head -1 <<<"$OVERVIEW_HDRS")"; fi
 ACAO_COUNT=$(grep -ci '^Access-Control-Allow-Origin:' <<<"$OVERVIEW_HDRS")
 if [ "$ACAO_COUNT" -ne 1 ]; then fail "CORS dedup: /overview must carry exactly one ACAO; got $ACAO_COUNT"; fi
+if ! grep -qiE '^Access-Control-Allow-Origin: \*' <<<"$OVERVIEW_HDRS"; then fail "CORS dedup: /overview must carry the edge's ACAO *, not the upstream's"; fi
 if grep -qi '^X-Stats-Rate-Limit:' <<<"$OVERVIEW_HDRS"; then fail "CORS dedup: /overview 200 must not carry X-Stats-Rate-Limit"; fi
 [ "$FAIL" -eq 0 ] && ok "CORS dedup: /overview 200 carries exactly one Access-Control-Allow-Origin"
 
@@ -457,6 +513,27 @@ else
   if grep -q "token_hash" "$LOG_FILE"; then fail "AC-15: access log contains 'token_hash' literal"; fi
 fi
 [ "$FAIL" -eq 0 ] && ok "AC-15: keyed request log contains no raw token / body / token_hash"
+
+# Step 8 — no leak onto a non-stats vhost (SPEC-017 §5.6 v0.2.10).
+OTHER_PORT=$(docker port "$NGINX_CID" 18090 | head -1 | sed 's/^.*://')
+OTHER="http://127.0.0.1:${OTHER_PORT}"
+curl -s -D "$TMP/other.h" -o /dev/null "${OTHER}/v1/stats/health"
+if grep -qi '^retry-after:' "$TMP/other.h"; then fail "leak: Retry-After on a non-stats vhost"; fi
+if grep -qi '^x-stats-rate-limit:' "$TMP/other.h"; then fail "leak: X-Stats-Rate-Limit on a non-stats vhost"; fi
+ACAO_N=$(grep -ci '^access-control-allow-origin:' "$TMP/other.h")
+if [ "$ACAO_N" -ne 1 ]; then fail "non-stats vhost: expected the upstream's single Access-Control-Allow-Origin, got $ACAO_N"; fi
+if ! grep -qi '^access-control-allow-origin: https://upstream.example' "$TMP/other.h"; then fail "leak: non-stats vhost hid or replaced the upstream's Access-Control-Allow-Origin"; fi
+if ! grep -qi '^x-content-type-options: nosniff' "$TMP/other.h"; then fail "non-stats vhost lost the host-wide nosniff default"; fi
+# 700 Authorization-bearing requests from one client: above the 600-burst
+# stats_keyed ceiling, so a leaked limit would reject some of them (429 or 503).
+OTHER_CODES=$(seq 1 700 | xargs -P 16 -I{} curl -s -o /dev/null -w '%{http_code}\n' \
+  -H 'Authorization: Bearer mpk_leakcheck' "${OTHER}/v1/stats/leaderboard" | sort | uniq -c | tr '\n' ' ')
+if echo "$OTHER_CODES" | grep -qE ' (429|503) '; then fail "leak: stats_keyed limit applied on a non-stats vhost ($OTHER_CODES)"; fi
+# More 200s than the 600 burst, so the ceiling was really crossed (a few
+# local connection resets, curl 000, are not a limit).
+OTHER_OK=$(echo "$OTHER_CODES" | grep -oE '[0-9]+ 200( |$)' | awk '{print $1}')
+[ "${OTHER_OK:-0}" -gt 600 ] || fail "non-stats vhost: expected over 600 x 200, got ($OTHER_CODES)"
+[ "$FAIL" -eq 0 ] && ok "no stats snippet leaks onto a non-stats vhost ($OTHER_CODES)"
 
 if [ "$FAIL" -ne 0 ]; then exit 1; fi
 echo "PASS: SPEC-017 Step 4.B nginx behavior smoke (nginx -t + AC-8 + keyed-bypass + per-endpoint + AC-15)"

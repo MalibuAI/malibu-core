@@ -715,7 +715,7 @@ TCP_BBR_MODULES_LOAD="$PINNED_DIST_DIR/modules-load.d/tcp_bbr.conf"
 # installed below alongside the coordinator vhost.
 NGINX_STATS_SHARED="$PINNED_DIST_DIR/nginx-snippets/stats-shared.conf"
 NGINX_STATS_SECHEADERS="$PINNED_DIST_DIR/nginx-snippets/stats-security-headers.conf"
-NGINX_STATS_CORS_429="$PINNED_DIST_DIR/nginx-snippets/cors-429.conf"
+NGINX_STATS_CORS_429="$PINNED_DIST_DIR/nginx-snippets/stats-cors-429.conf"
 NGINX_STATS_PROXY_PUBLIC="$PINNED_DIST_DIR/nginx-snippets/stats-proxy-public.conf"
 NGINX_STATS_PROXY_PARTNER="$PINNED_DIST_DIR/nginx-snippets/stats-proxy-partner.conf"
 NGINX_STATS_SITE="$PINNED_DIST_DIR/nginx-stats.malibu.tech.conf"
@@ -3405,6 +3405,9 @@ $SSH "set -e
   snapshot_node /etc/nginx/conf.d/cors-429.conf cors-429.conf had-nginx-stats-cors-429
   snapshot_node /etc/nginx/conf.d/stats-proxy-public.conf stats-proxy-public.conf had-nginx-stats-proxy-public
   snapshot_node /etc/nginx/conf.d/stats-proxy-partner.conf stats-proxy-partner.conf had-nginx-stats-proxy-partner
+  snapshot_node /etc/nginx/snippets/stats-cors-429.conf snippets-stats-cors-429.conf had-nginx-snippets-stats-cors-429
+  snapshot_node /etc/nginx/snippets/stats-proxy-public.conf snippets-stats-proxy-public.conf had-nginx-snippets-stats-proxy-public
+  snapshot_node /etc/nginx/snippets/stats-proxy-partner.conf snippets-stats-proxy-partner.conf had-nginx-snippets-stats-proxy-partner
   snapshot_node /etc/nginx/sites-available/$DOMAIN nginx-coordinator.site had-nginx-coordinator-site
   snapshot_node /etc/nginx/sites-available/$STATS_DOMAIN nginx-stats.site had-nginx-stats-site
   snapshot_node /etc/nginx/sites-enabled/$DOMAIN nginx-coordinator.enabled had-nginx-coordinator-enabled
@@ -4232,9 +4235,13 @@ $SSH "set -e
   flock -s 8
   install -o root -g root -m 0644 $DEPLOY_TMP/nginx-stats-shared.conf /etc/nginx/conf.d/stats-shared.conf
   install -o root -g root -m 0644 $DEPLOY_TMP/nginx-stats-security-headers.conf /etc/nginx/conf.d/stats-security-headers.conf
-  install -o root -g root -m 0644 $DEPLOY_TMP/nginx-stats-cors-429.conf /etc/nginx/conf.d/cors-429.conf
-  install -o root -g root -m 0644 $DEPLOY_TMP/nginx-stats-proxy-public.conf /etc/nginx/conf.d/stats-proxy-public.conf
-  install -o root -g root -m 0644 $DEPLOY_TMP/nginx-stats-proxy-partner.conf /etc/nginx/conf.d/stats-proxy-partner.conf
+  # Location-level stats snippets live outside conf.d/: nginx includes
+  # conf.d/*.conf at http {} level, where their limit_req, add_header and
+  # proxy_hide_header lines would reach every vhost on the host.
+  install -d -o root -g root -m 0755 /etc/nginx/snippets
+  install -o root -g root -m 0644 $DEPLOY_TMP/nginx-stats-cors-429.conf /etc/nginx/snippets/stats-cors-429.conf
+  install -o root -g root -m 0644 $DEPLOY_TMP/nginx-stats-proxy-public.conf /etc/nginx/snippets/stats-proxy-public.conf
+  install -o root -g root -m 0644 $DEPLOY_TMP/nginx-stats-proxy-partner.conf /etc/nginx/snippets/stats-proxy-partner.conf
 "
 
 # Install the full TLS vhost ONLY for domains with a valid cert. Domains
@@ -4265,6 +4272,61 @@ $SSH "set -e
   exec 8>/opt/macprovider/.coordinator-deploy-operation.lock
   flock -s 8
   rm -f /etc/nginx/sites-available/$DOMAIN.full
+  # BEGIN retire-stale-confd-snippets
+  # Retire the old conf.d/ copies of the location-level stats snippets once
+  # the loaded config (nginx -T: nginx.conf and every file it includes) has
+  # no include that names or globs them under conf.d/ (quoted or not,
+  # absolute or relative, trailing comment or not), apart from the stock
+  # http-level conf.d/*.conf. A domain that kept its ACME stub this run, or a
+  # host-local vhost, may still include one: that copy stays, refreshed from
+  # this deploy. If nginx -T fails nothing is removed; if nginx -t fails after
+  # the removal, every removed copy is put back before the check runs again.
+  # No reload happens between step 6b and here; a reload from outside in
+  # that window loads the old conf.d copies next to the new vhosts, which is
+  # the previous behaviour and a valid config. nginx -T parses the files on
+  # disk (this deploy's new vhosts included), not the running config. If this
+  # block or the nginx -t below aborts, deploy recovery restores the conf.d
+  # copies from their snapshots and removes the new snippets/ files (see the
+  # retired-copies case in test/coordinator_deploy_recovery.test.sh).
+  _nginx_dump=\$(nginx -T 2>/dev/null) || _nginx_dump=KEEP_ALL
+  _confd_incs=\$(printf '%s\n' \"\$_nginx_dump\" | tr -d \"\\\"'\" |
+    sed -nE 's#^[[:space:]]*include[[:space:]]+(/etc/nginx/)?conf[.]d/([^[:space:];]+).*#\2#p' |
+    grep -vxF '*.conf' || true)
+  _retired=''
+  for _stale in cors-429.conf stats-proxy-public.conf stats-proxy-partner.conf; do
+    _stale_path=/etc/nginx/conf.d/\$_stale
+    [ -e \"\$_stale_path\" ] || continue
+    case \"\$_stale\" in
+      cors-429.conf) _fresh=$DEPLOY_TMP/nginx-stats-cors-429.conf ;;
+      *) _fresh=$DEPLOY_TMP/nginx-\$_stale ;;
+    esac
+    _keep=0
+    [ \"\$_nginx_dump\" = KEEP_ALL ] && _keep=1
+    set -f
+    for _pat in \$_confd_incs; do
+      case \"\$_stale\" in \$_pat) _keep=1 ;; esac
+    done
+    set +f
+    if [ \"\$_keep\" = 1 ]; then
+      echo \"  WARN: keeping \$_stale_path (still included); its http-level effects remain until that include is repointed to /etc/nginx/snippets/\" >&2
+      install -o root -g root -m 0644 \"\$_fresh\" \"\$_stale_path\"
+    else
+      rm -f \"\$_stale_path\"
+      _retired=\"\$_retired \$_stale\"
+    fi
+  done
+  if [ -n \"\$_retired\" ] && ! nginx -t 2>/dev/null; then
+    echo \"  WARN: nginx -t failed after retiring\$_retired from conf.d/; putting them back\" >&2
+    for _stale in \$_retired; do
+      case \"\$_stale\" in
+        cors-429.conf) _fresh=$DEPLOY_TMP/nginx-stats-cors-429.conf ;;
+        *) _fresh=$DEPLOY_TMP/nginx-\$_stale ;;
+      esac
+      install -o root -g root -m 0644 \"\$_fresh\" /etc/nginx/conf.d/\$_stale ||
+        echo \"  WARN: could not put back /etc/nginx/conf.d/\$_stale\" >&2
+    done
+  fi
+  # END retire-stale-confd-snippets
   nginx -t
   systemctl reload nginx
 "

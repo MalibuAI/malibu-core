@@ -144,7 +144,9 @@ done
 
 for marker in had-nginx-stats-shared had-nginx-stats-security-headers \
   had-nginx-stats-cors-429 had-nginx-stats-proxy-public \
-  had-nginx-stats-proxy-partner had-nginx-coordinator-site \
+  had-nginx-stats-proxy-partner had-nginx-snippets-stats-cors-429 \
+  had-nginx-snippets-stats-proxy-public had-nginx-snippets-stats-proxy-partner \
+  had-nginx-coordinator-site \
   had-nginx-stats-site had-nginx-coordinator-enabled had-nginx-stats-enabled; do
   grep -q "$marker" "$DEPLOY_SH" && grep -q "$marker" "$RECOVER_SH" ||
     fail "nginx rollback coverage missing for $marker"

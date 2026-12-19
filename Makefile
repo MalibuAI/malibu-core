@@ -1,7 +1,7 @@
 # Root Makefile — Go core, protocol, verifier, integration, and golden-path gates.
 
 .PHONY: test test-coordinator test-coordinator-race test-coordinator-billing-race test-coordinator-integration \
-        test-gateway test-verify test-relayblind test-ss58 test-integration test-dist test-catalog-lane test-catalog-lane-e2e \
+        test-gateway test-verify test-relayblind test-ss58 test-integration test-dist test-dist-nginx test-catalog-lane test-catalog-lane-e2e \
         vet vet-coordinator vet-gateway vet-verify vet-relayblind vet-ss58 vet-integration vet-network-harness \
         lint-coordinator \
         golden-lint golden-specs golden-drift golden-affected golden-check \
@@ -84,6 +84,17 @@ check: check-exceptions
 test-dist:
 	bash coordinator/dist/test/check_deploy_config_test.sh
 	bash coordinator/dist/test/coordinator_release_tag_guard.test.sh
+	$(MAKE) test-dist-nginx
+
+# Coordinator nginx layout, deploy and rollback guards. check_nginx_stats_test.sh
+# runs its static guards always and its nginx behavior checks when docker is
+# available (CI: the coordinator-dist job).
+test-dist-nginx:
+	bash coordinator/dist/test/check_nginx_stats_test.sh
+	bash coordinator/dist/test/check_nginx_referral_routes_test.sh
+	bash coordinator/dist/test/coordinator_deploy_recovery.test.sh
+	bash coordinator/dist/test/deploy_retire_confd_snippets.test.sh
+	bash coordinator/dist/test/check_deploy_static_feed_access.test.sh
 
 # Catalog-content release lane (scripts/catalog-content-release.sh) and the
 # shared activation/lease and one-writer guard libraries it runs on. Hermetic:

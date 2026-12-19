@@ -1,0 +1,176 @@
+package main
+
+import (
+	"context"
+	"database/sql"
+	"net"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/augstar/macprovider-gateway/internal/config"
+	"github.com/augstar/macprovider-gateway/internal/replica"
+	"github.com/augstar/macprovider-gateway/internal/storage/sqlite"
+)
+
+const testSeed = "0707070707070707070707070707070707070707070707070707070707070707"
+
+func envOf(m map[string]string) func(string) string { return func(k string) string { return m[k] } }
+
+func TestResolveReplicationOptions(t *testing.T) {
+	ok := []map[string]string{
+		{},
+		{envReplicationRole: "primary", envPeerKeySeed: testSeed, envPeerListen: "0.0.0.0:9444"},
+		{envReplicationRole: "standby", envPeerKeySeed: testSeed, envPeerURL: "https://peer.example:9444"},
+		{envReplicationRole: "standby", envPeerKeySeed: testSeed, envPeerURL: "https://peer.example:9444/", envReplicationInterval: "5"},
+	}
+	for i, env := range ok {
+		if _, err := resolveReplicationOptions(envOf(env)); err != nil {
+			t.Errorf("ok[%d]: %v", i, err)
+		}
+	}
+	bad := map[string]map[string]string{
+		"seed without role":     {envPeerKeySeed: testSeed},
+		"unknown role":          {envReplicationRole: "leader", envPeerKeySeed: testSeed},
+		"short seed":            {envReplicationRole: "primary", envPeerKeySeed: testSeed[:62], envPeerListen: "0.0.0.0:9444"},
+		"no seed":               {envReplicationRole: "primary", envPeerListen: "0.0.0.0:9444"},
+		"primary without addr":  {envReplicationRole: "primary", envPeerKeySeed: testSeed},
+		"primary hostname":      {envReplicationRole: "primary", envPeerKeySeed: testSeed, envPeerListen: "peer:9444"},
+		"primary with peer url": {envReplicationRole: "primary", envPeerKeySeed: testSeed, envPeerListen: "0.0.0.0:9444", envPeerURL: "https://x"},
+		"standby http":          {envReplicationRole: "standby", envPeerKeySeed: testSeed, envPeerURL: "http://peer:9444"},
+		"standby path":          {envReplicationRole: "standby", envPeerKeySeed: testSeed, envPeerURL: "https://peer:9444/x"},
+		"standby userinfo":      {envReplicationRole: "standby", envPeerKeySeed: testSeed, envPeerURL: "https://u:p@peer:9444"},
+		"standby with listen":   {envReplicationRole: "standby", envPeerKeySeed: testSeed, envPeerURL: "https://peer:9444", envPeerListen: "0.0.0.0:9444"},
+		"interval too short":    {envReplicationRole: "standby", envPeerKeySeed: testSeed, envPeerURL: "https://peer:9444", envReplicationInterval: "1"},
+	}
+	for name, env := range bad {
+		if _, err := resolveReplicationOptions(envOf(env)); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
+}
+
+func TestReplicaDatabases(t *testing.T) {
+	cfg := config.Config{}
+	cfg.Storage.Driver, cfg.Storage.DBPath = "sqlite", "/d/gateway.db"
+	dbs, err := replicaDatabases(&cfg)
+	if err != nil || len(dbs) != 1 || dbs["gateway"] != "/d/gateway.db" {
+		t.Fatalf("%v %v", dbs, err)
+	}
+	cfg.SellerMarketplace.Enabled, cfg.SellerMarketplace.DBPath = true, "/d/gateway.db"
+	if _, err := replicaDatabases(&cfg); err == nil {
+		t.Fatal("seller DB sharing the gateway path accepted")
+	}
+	cfg.SellerMarketplace.DBPath = "/d/seller.db"
+	if dbs, err = replicaDatabases(&cfg); err != nil || dbs["seller"] != "/d/seller.db" {
+		t.Fatalf("%v %v", dbs, err)
+	}
+}
+
+func freePort(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	return ln.Addr().String()
+}
+
+// TestPrimaryToStandby runs the real wiring: a migrated gateway.db served by
+// startPeerServer, followed by runStandby until the copy holds a row written
+// on the primary after the standby started.
+func TestPrimaryToStandby(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	primaryDB := filepath.Join(dir, "primary", "gateway.db")
+	standbyDB := filepath.Join(dir, "standby", "gateway.db")
+	for _, p := range []string{primaryDB, standbyDB} {
+		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store, err := sqlite.Open(ctx, primaryDB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	addr := freePort(t)
+	primary, err := resolveReplicationOptions(envOf(map[string]string{envReplicationRole: "primary", envPeerKeySeed: testSeed, envPeerListen: addr}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := startPeerServer(primary, map[string]string{"gateway": primaryDB})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	standby, err := resolveReplicationOptions(envOf(map[string]string{envReplicationRole: "standby", envPeerKeySeed: testSeed, envPeerURL: "https://" + addr, envReplicationInterval: "5"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	done := make(chan int, 1)
+	go func() { done <- runStandby(runCtx, standby, map[string]string{"gateway": standbyDB}) }()
+
+	marker := filepath.Join(dir, "written")
+	raw, err := sql.Open("sqlite", "file:"+primaryDB+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	if _, err := raw.Exec(`INSERT INTO runtime_config(key, value, updated_at) VALUES('replica_test', ?, '2026-12-19T00:00:00Z')`, marker); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		var got string
+		ro, _ := sql.Open("sqlite", "file:"+standbyDB+"?mode=ro")
+		_ = ro.QueryRow(`SELECT value FROM runtime_config WHERE key = 'replica_test'`).Scan(&got)
+		_ = ro.Close()
+		if got == marker {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("standby copy never received the primary's write")
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	cancel()
+	if code := <-done; code != 0 {
+		t.Fatalf("runStandby exit %d", code)
+	}
+	if _, err := os.Stat(standbyDB + replica.MarkerSuffix); err != nil {
+		t.Fatal("standby copy has no replica marker")
+	}
+}
+
+// TestStandbyRefusesAPrimaryDatabase: pointing a standby at a database that
+// was not seeded as a replica stops it without touching the file.
+func TestStandbyRefusesAPrimaryDatabase(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "gateway.db")
+	store, err := sqlite.Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = store.Close()
+	before, _ := os.ReadFile(path)
+	o, err := resolveReplicationOptions(envOf(map[string]string{envReplicationRole: "standby", envPeerKeySeed: testSeed, envPeerURL: "https://" + freePort(t)}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code := runStandby(ctx, o, map[string]string{"gateway": path}); code != 1 {
+		t.Fatalf("runStandby exit %d, want 1", code)
+	}
+	after, _ := os.ReadFile(path)
+	if _, err := os.Stat(path + replica.MarkerSuffix); err == nil {
+		t.Fatal("marker created next to a primary database")
+	}
+	if string(before) != string(after) {
+		t.Fatal("primary database changed")
+	}
+}

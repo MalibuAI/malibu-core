@@ -1,0 +1,157 @@
+package replica
+
+import (
+	"bytes"
+	"crypto/ed25519"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"errors"
+	"fmt"
+	"log/slog"
+	"math/big"
+	"net/http"
+	"time"
+)
+
+// PeerServerName is the name both peers put in, and expect from, the peer
+// certificate.
+const PeerServerName = "malibu-gateway-peer"
+
+// SeedBytes is the length of the shared peer key seed.
+const SeedBytes = ed25519.SeedSize
+
+// PeerIdentity is the peer channel's key and certificate. Every replica of the
+// app derives the same identity from the same seed (the seed comes from a key
+// only replicas of the app can obtain), and each side accepts exactly that
+// public key from the other: the channel admits only another holder of the
+// seed.
+type PeerIdentity struct {
+	pub  ed25519.PublicKey
+	cert tls.Certificate
+}
+
+// NewPeerIdentity derives the identity from a 32-byte seed. Ed25519 signing is
+// deterministic and the certificate template is fixed, so every holder of the
+// seed builds byte-identical certificates.
+func NewPeerIdentity(seed []byte) (*PeerIdentity, error) {
+	if len(seed) != SeedBytes {
+		return nil, fmt.Errorf("replica: peer key seed must be %d bytes, got %d", SeedBytes, len(seed))
+	}
+	if bytes.Equal(seed, make([]byte, SeedBytes)) {
+		return nil, errors.New("replica: peer key seed is all zero")
+	}
+	priv := ed25519.NewKeyFromSeed(seed)
+	pub := priv.Public().(ed25519.PublicKey)
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: PeerServerName},
+		DNSNames:              []string{PeerServerName},
+		NotBefore:             time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
+		NotAfter:              time.Date(2126, 1, 1, 0, 0, 0, 0, time.UTC),
+		KeyUsage:              x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+		BasicConstraintsValid: true,
+	}
+	der, err := x509.CreateCertificate(nil, tmpl, tmpl, pub, priv)
+	if err != nil {
+		return nil, fmt.Errorf("replica: build peer certificate: %w", err)
+	}
+	return &PeerIdentity{pub: pub, cert: tls.Certificate{Certificate: [][]byte{der}, PrivateKey: priv}}, nil
+}
+
+// Fingerprint is the SHA-256 of the peer public key, for logs.
+func (p *PeerIdentity) Fingerprint() string {
+	sum := sha256.Sum256(p.pub)
+	return fmt.Sprintf("%x", sum[:8])
+}
+
+// verifyPeer accepts exactly one certificate whose key is our own key.
+func (p *PeerIdentity) verifyPeer(raw [][]byte, _ [][]*x509.Certificate) error {
+	if len(raw) != 1 {
+		return errors.New("replica: peer must present exactly one certificate")
+	}
+	c, err := x509.ParseCertificate(raw[0])
+	if err != nil {
+		return fmt.Errorf("replica: peer certificate: %w", err)
+	}
+	k, ok := c.PublicKey.(ed25519.PublicKey)
+	if !ok || !bytes.Equal(k, p.pub) {
+		return errors.New("replica: peer certificate key is not this app's peer key")
+	}
+	// Self-signed with the pinned key (not a CA, so CheckSignatureFrom does
+	// not apply): the signature proves the presenter holds the private key
+	// only together with the TLS handshake, which TLS 1.3 already checks.
+	if err := c.CheckSignature(c.SignatureAlgorithm, c.RawTBSCertificate, c.Signature); err != nil {
+		return fmt.Errorf("replica: peer certificate signature: %w", err)
+	}
+	return nil
+}
+
+// ServerTLS is the source side: TLS 1.3, a client certificate is required and
+// must carry the peer key.
+func (p *PeerIdentity) ServerTLS() *tls.Config {
+	return &tls.Config{
+		MinVersion:            tls.VersionTLS13,
+		Certificates:          []tls.Certificate{p.cert},
+		ClientAuth:            tls.RequireAnyClientCert,
+		VerifyPeerCertificate: p.verifyPeer,
+	}
+}
+
+// ClientTLS is the follower side. Chain verification is replaced by the key
+// pin in VerifyPeerCertificate (the certificate is self-signed by design).
+func (p *PeerIdentity) ClientTLS() *tls.Config {
+	return &tls.Config{
+		MinVersion:            tls.VersionTLS13,
+		ServerName:            PeerServerName,
+		Certificates:          []tls.Certificate{p.cert},
+		InsecureSkipVerify:    true, //nolint:gosec // replaced by the exact key pin in verifyPeer
+		VerifyPeerCertificate: p.verifyPeer,
+	}
+}
+
+// Client returns an HTTP client for the follower.
+func (p *PeerIdentity) Client(timeout time.Duration) *http.Client {
+	return &http.Client{
+		Timeout: timeout,
+		Transport: &http.Transport{
+			TLSClientConfig:     p.ClientTLS(),
+			ForceAttemptHTTP2:   false,
+			MaxIdleConns:        2,
+			IdleConnTimeout:     90 * time.Second,
+			TLSHandshakeTimeout: 10 * time.Second,
+		},
+	}
+}
+
+// Handler serves POST /peer/v1/sync/{name} for the named sources. It must only
+// be mounted on the peer listener, whose TLS config is ServerTLS.
+func Handler(sources map[string]*Source) http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /peer/v1/sync/{name}", func(w http.ResponseWriter, r *http.Request) {
+		if r.TLS == nil || len(r.TLS.PeerCertificates) == 0 {
+			http.Error(w, "peer certificate required", http.StatusForbidden)
+			return
+		}
+		src, ok := sources[r.PathValue("name")]
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		req, theirs, err := ParseSyncRequest(r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Cache-Control", "no-store")
+		if err := src.Serve(r.Context(), w, req.BlockPages, theirs); err != nil {
+			// Headers are gone once the stream started; the follower sees
+			// a truncated stream and rolls back.
+			slog.Warn("replica sync failed", "db", r.PathValue("name"), "error", err)
+		}
+	})
+	return mux
+}

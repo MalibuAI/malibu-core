@@ -108,6 +108,31 @@ func main() {
 		slog.Error("invalid runtime options", "error", err)
 		os.Exit(1)
 	}
+	repl, err := resolveReplicationOptions(os.Getenv)
+	if err != nil {
+		slog.Error("invalid replication options", "error", err)
+		os.Exit(1)
+	}
+	var replDBs map[string]string
+	if repl.Role != roleOff {
+		if replDBs, err = replicaDatabases(&cfg); err != nil {
+			slog.Error("invalid replication options", "error", err)
+			os.Exit(1)
+		}
+	}
+	if repl.Role == roleStandby {
+		// A standby never opens the store (that would migrate the copy),
+		// takes no instance lock and starts no listener for buyers.
+		if opts.Instance != "" {
+			slog.Error("invalid replication options", "error", "a standby cannot be a blue/green instance")
+			os.Exit(1)
+		}
+		if *checkOnly {
+			slog.Info("replication standby: options valid", "peer", repl.PeerURL, "databases", len(replDBs))
+			return
+		}
+		os.Exit(runStandby(ctx, repl, replDBs))
+	}
 	journalDir := instance.JournalDir(cfg.SettlementJournalDir(), opts.Instance)
 	if !*checkOnly {
 		// Taken first and released last (defer order): holding it is what
@@ -318,6 +343,16 @@ func main() {
 	}
 	if cfg.RuntimePolicy.Enabled {
 		go gatewayRouter.RunRuntimePolicyPoller(ctx)
+	}
+	if repl.Role == rolePrimary {
+		peerServer, err := startPeerServer(repl, replDBs)
+		if err != nil {
+			slog.Error("replication primary: start peer listener failed", "error", err)
+			os.Exit(1)
+		}
+		// Closed after the HTTP drain (defer order): a pass cut by the close
+		// rolls back on the standby, and the next primary serves the next.
+		defer func() { _ = peerServer.Close() }()
 	}
 	httpServer := newHTTPServer(opts.listenAddress(cfg), withWriteStallDeadline(gatewayRouter.Handler(), writeStall))
 	var listenFailed atomic.Bool

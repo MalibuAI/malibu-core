@@ -1,0 +1,415 @@
+package replica
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"time"
+)
+
+// MarkerSuffix names the file that marks a database as a replica this package
+// seeded. The follower writes it before it creates the copy, and refuses to
+// touch a database without it, so a primary's database can never be
+// overwritten by a misconfigured standby.
+const MarkerSuffix = ".replica"
+
+const markerBody = "malibu gateway replica v1\n"
+
+// ErrNotReplica means the local database exists but was not seeded by a
+// follower (no marker file next to it).
+var ErrNotReplica = errors.New("replica: local database exists but is not a replica (no " + MarkerSuffix + " marker); refusing to overwrite it")
+
+// ErrPageSize means the local copy's page size differs from the source's; the
+// copy must be deleted (with its -wal, -shm and marker) and seeded again.
+var ErrPageSize = errors.New("replica: local page size differs from the source; delete the copy and reseed")
+
+// Stats describes one pass.
+type Stats struct {
+	PageCount    int
+	PagesWritten int
+	Truncated    bool
+	Changed      bool
+	Verified     bool
+	Duration     time.Duration
+}
+
+// Follower keeps one local copy in step with a source. Name selects the
+// database on the source (for example "gateway" or "seller").
+type Follower struct {
+	Path       string
+	Name       string
+	BaseURL    string
+	Client     *http.Client
+	BlockPages int
+
+	prevUnverified bool
+}
+
+func (f *Follower) blockPages() int {
+	if f.BlockPages > 0 {
+		return f.BlockPages
+	}
+	return DefaultBlockPages
+}
+
+// ensureMarker creates the marker when there is no local copy yet, and
+// otherwise requires it.
+func (f *Follower) ensureMarker() error {
+	if _, err := os.Stat(f.Path + MarkerSuffix); err == nil {
+		return nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	for _, suffix := range []string{"", "-wal", "-journal"} {
+		if _, err := os.Stat(f.Path + suffix); err == nil {
+			return ErrNotReplica
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	// A new copy starts unverified.
+	if err := touch(f.Path + UnverifiedSuffix); err != nil {
+		return err
+	}
+	m, err := os.OpenFile(f.Path+MarkerSuffix, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := m.WriteString(markerBody); err != nil {
+		_ = m.Close()
+		return err
+	}
+	if err := m.Sync(); err != nil {
+		_ = m.Close()
+		return err
+	}
+	return m.Close()
+}
+
+func writableDSN(path string) string {
+	v := url.Values{}
+	v.Add("_pragma", "busy_timeout=5000")
+	return "file:" + path + "?" + v.Encode()
+}
+
+// SyncOnce runs one pass. On any error the local copy is left as it was
+// before the pass.
+func (f *Follower) SyncOnce(ctx context.Context) (Stats, error) {
+	start := time.Now()
+	var st Stats
+	if err := f.ensureMarker(); err != nil {
+		return st, err
+	}
+	if _, err := os.Stat(f.Path + UnverifiedSuffix); err == nil {
+		f.prevUnverified = true
+	} else if errors.Is(err, os.ErrNotExist) {
+		f.prevUnverified = false
+	} else {
+		return st, err
+	}
+	db, err := sql.Open("sqlite", writableDSN(f.Path))
+	if err != nil {
+		return st, err
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return st, err
+	}
+	defer conn.Close()
+
+	bp := f.blockPages()
+	local, err := localManifest(ctx, conn, bp)
+	if err != nil {
+		return st, err
+	}
+	body, err := json.Marshal(SyncRequest{Version: ProtocolVersion, BlockPages: bp, Hashes: encodeHashes(local.Hashes)})
+	if err != nil {
+		return st, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, f.BaseURL+"/peer/v1/sync/"+url.PathEscape(f.Name), bytes.NewReader(body))
+	if err != nil {
+		return st, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := f.Client.Do(req)
+	if err != nil {
+		return st, fmt.Errorf("replica: sync %s: %w", f.Name, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return st, fmt.Errorf("replica: sync %s: source answered %d: %s", f.Name, resp.StatusCode, bytes.TrimSpace(msg))
+	}
+	if err := touch(f.Path + UnverifiedSuffix); err != nil {
+		return st, err
+	}
+	st, hdr, err := apply(ctx, conn, local, bufio.NewReaderSize(resp.Body, 256<<10))
+	st.Duration = time.Since(start)
+	if err != nil {
+		if !st.Changed {
+			// Nothing was committed: the copy is the verified one from the
+			// previous pass, if that pass verified.
+			return st, errors.Join(err, f.restoreVerifiedFlag(local))
+		}
+		return st, err
+	}
+	_ = conn.Close()
+	if !st.Changed {
+		// The local manifest, read through a fresh connection at the start
+		// of this pass, already equals the source snapshot block for block.
+		if err := os.Remove(f.Path + UnverifiedSuffix); err != nil {
+			return st, err
+		}
+		st.Verified = true
+		return st, nil
+	}
+	if err := verifyCommitted(ctx, f.Path, hdr); err != nil {
+		return st, err // the .unverified flag stays until a pass verifies
+	}
+	if err := os.Remove(f.Path + UnverifiedSuffix); err != nil {
+		return st, err
+	}
+	st.Verified = true
+	st.Duration = time.Since(start)
+	return st, nil
+}
+
+// UnverifiedSuffix names a flag file present while the copy has not been
+// verified against a source snapshot (during a pass, and after a pass whose
+// post-commit check failed). A copy with this flag must not be promoted.
+const UnverifiedSuffix = ".unverified"
+
+func touch(path string) error {
+	fh, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE, 0o600)
+	if err != nil {
+		return err
+	}
+	if err := fh.Sync(); err != nil {
+		_ = fh.Close()
+		return err
+	}
+	return fh.Close()
+}
+
+// restoreVerifiedFlag is called when a pass committed nothing. The flag is
+// cleared only if the previous state was verified, which the caller knew
+// before this pass touched it.
+func (f *Follower) restoreVerifiedFlag(_ Manifest) error {
+	if f.prevUnverified {
+		return nil
+	}
+	return os.Remove(f.Path + UnverifiedSuffix)
+}
+
+// localManifest reads the local copy's manifest in its own read transaction.
+// A copy with no pages yet reports page count 0.
+func localManifest(ctx context.Context, conn *sql.Conn, blockPages int) (Manifest, error) {
+	tx, err := conn.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return Manifest{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	return readManifest(ctx, tx, blockPages)
+}
+
+type wireHeader struct {
+	pageSize, pageCount, blockPages int
+	hashes                          [][sha256.Size]byte
+}
+
+func readHeader(r io.Reader, wantBlockPages int) (wireHeader, error) {
+	var h wireHeader
+	var fixed [22]byte
+	if _, err := io.ReadFull(r, fixed[:]); err != nil {
+		return h, fmt.Errorf("replica: read header: %w", err)
+	}
+	if [4]byte(fixed[0:4]) != wireMagic {
+		return h, errors.New("replica: bad stream magic")
+	}
+	if v := binary.BigEndian.Uint16(fixed[4:6]); v != ProtocolVersion {
+		return h, fmt.Errorf("replica: source speaks protocol %d, this build %d", v, ProtocolVersion)
+	}
+	h.pageSize = int(binary.BigEndian.Uint32(fixed[6:10]))
+	h.pageCount = int(binary.BigEndian.Uint32(fixed[10:14]))
+	h.blockPages = int(binary.BigEndian.Uint32(fixed[14:18]))
+	n := int(binary.BigEndian.Uint32(fixed[18:22]))
+	if h.pageSize < 512 || h.pageSize > MaxPageSize || h.pageSize&(h.pageSize-1) != 0 {
+		return h, fmt.Errorf("replica: source page size %d is invalid", h.pageSize)
+	}
+	if h.pageCount < 1 || h.pageCount > MaxPageCount {
+		return h, fmt.Errorf("replica: source page count %d outside [1, %d]", h.pageCount, MaxPageCount)
+	}
+	if h.blockPages != wantBlockPages || n != blocks(h.pageCount, h.blockPages) {
+		return h, errors.New("replica: source block layout does not match the request")
+	}
+	h.hashes = make([][sha256.Size]byte, n)
+	for i := range h.hashes {
+		if _, err := io.ReadFull(r, h.hashes[i][:]); err != nil {
+			return h, fmt.Errorf("replica: read hashes: %w", err)
+		}
+	}
+	return h, nil
+}
+
+// apply reads one pass from r and applies it to the copy behind conn in one
+// write transaction. Before anything is committed, every changed block must
+// arrive complete and its pages must hash to the source's block hash; blocks
+// the source did not send already hash equal. So a committed copy is exactly
+// the source snapshot, and any bad stream rolls back.
+func apply(ctx context.Context, conn *sql.Conn, local Manifest, r io.Reader) (Stats, wireHeader, error) {
+	st := Stats{}
+	h, err := readHeader(r, local.BlockPages)
+	if err != nil {
+		return st, h, err
+	}
+	st.PageCount = h.pageCount
+	if local.PageCount > 0 && local.PageSize != h.pageSize {
+		return st, h, ErrPageSize
+	}
+	differs := make([]bool, len(h.hashes))
+	for i := range h.hashes {
+		differs[i] = i >= len(local.Hashes) || local.Hashes[i] != h.hashes[i]
+	}
+	st.Truncated = local.PageCount > h.pageCount
+	anyDiffers := false
+	for _, d := range differs {
+		anyDiffers = anyDiffers || d
+	}
+	if !anyDiffers && !st.Truncated {
+		var num [4]byte
+		if _, err := io.ReadFull(r, num[:]); err != nil || binary.BigEndian.Uint32(num[:]) != 0 {
+			return st, h, errors.New("replica: source sent pages for an unchanged copy")
+		}
+		if local.PageCount != h.pageCount {
+			return st, h, errors.New("replica: copy size differs but no block does")
+		}
+		return st, h, nil
+	}
+	if local.PageCount == 0 {
+		if _, err := conn.ExecContext(ctx, fmt.Sprintf(`PRAGMA page_size = %d`, h.pageSize)); err != nil {
+			return st, h, fmt.Errorf("replica: set page_size: %w", err)
+		}
+		if _, err := conn.ExecContext(ctx, `PRAGMA journal_mode = WAL`); err != nil {
+			return st, h, fmt.Errorf("replica: set journal_mode: %w", err)
+		}
+	}
+	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+		return st, h, fmt.Errorf("replica: begin write: %w", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = conn.ExecContext(context.WithoutCancel(ctx), `ROLLBACK`)
+		}
+	}()
+
+	// The stream must be exactly the pages of the changed blocks, in order.
+	block, expect, blockLast := -1, 0, 0
+	hasher := sha256.New()
+	next := func() {
+		for block++; block < len(differs) && !differs[block]; block++ {
+		}
+		if block < len(differs) {
+			expect, blockLast = blockRange(block, h.blockPages, h.pageCount)
+			hasher.Reset()
+		} else {
+			expect = -1
+		}
+	}
+	next()
+	var page1 []byte
+	var num [4]byte
+	for {
+		if _, err := io.ReadFull(r, num[:]); err != nil {
+			return st, h, fmt.Errorf("replica: read frame: %w", err)
+		}
+		pgno := int(binary.BigEndian.Uint32(num[:]))
+		if pgno == 0 {
+			break
+		}
+		if pgno != expect {
+			return st, h, fmt.Errorf("replica: stream sent page %d, expected %d", pgno, expect)
+		}
+		data := make([]byte, h.pageSize)
+		if _, err := io.ReadFull(r, data); err != nil {
+			return st, h, fmt.Errorf("replica: read page %d: %w", pgno, err)
+		}
+		hashPage(hasher, pgno, data)
+		st.PagesWritten++
+		if pgno == 1 {
+			page1 = data // written last: it carries the schema cookie and size
+		} else if _, err := conn.ExecContext(ctx, `INSERT INTO sqlite_dbpage(pgno, data) VALUES(?, ?)`, pgno, data); err != nil {
+			return st, h, fmt.Errorf("replica: write page %d: %w", pgno, err)
+		}
+		if pgno == blockLast {
+			if [sha256.Size]byte(hasher.Sum(nil)) != h.hashes[block] {
+				return st, h, fmt.Errorf("replica: block %d does not match the source hash", block)
+			}
+			next()
+		} else {
+			expect++
+		}
+	}
+	if expect != -1 {
+		return st, h, fmt.Errorf("replica: stream ended before block %d was complete", block)
+	}
+	// Sets the database size to the source's page count: it truncates a
+	// larger copy, and makes SQLite take pages written past the old end as
+	// part of the database.
+	if _, err := conn.ExecContext(ctx, `INSERT INTO sqlite_dbpage(pgno, data) VALUES(?, NULL)`, h.pageCount+1); err != nil {
+		return st, h, fmt.Errorf("replica: set size to %d pages: %w", h.pageCount, err)
+	}
+	if page1 != nil {
+		if _, err := conn.ExecContext(ctx, `INSERT INTO sqlite_dbpage(pgno, data) VALUES(1, ?)`, page1); err != nil {
+			return st, h, fmt.Errorf("replica: write page 1: %w", err)
+		}
+	}
+	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+		return st, h, fmt.Errorf("replica: commit: %w", err)
+	}
+	committed = true
+	st.Changed = true
+	_, _ = conn.ExecContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`)
+	return st, h, nil
+}
+
+// verifyCommitted re-hashes the committed copy through a fresh connection and
+// compares it with the source snapshot of the pass.
+func verifyCommitted(ctx context.Context, path string, h wireHeader) error {
+	db, err := sql.Open("sqlite", readOnlyDSN(path))
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	got, err := localManifest(ctx, conn, h.blockPages)
+	if err != nil {
+		return err
+	}
+	if got.PageSize != h.pageSize || got.PageCount != h.pageCount || len(got.Hashes) != len(h.hashes) {
+		return fmt.Errorf("replica: committed copy has %d pages of %d bytes, source %d of %d", got.PageCount, got.PageSize, h.pageCount, h.pageSize)
+	}
+	for i := range got.Hashes {
+		if got.Hashes[i] != h.hashes[i] {
+			return fmt.Errorf("replica: committed copy block %d differs from the source", i)
+		}
+	}
+	return nil
+}

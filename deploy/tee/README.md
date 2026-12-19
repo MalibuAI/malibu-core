@@ -420,6 +420,15 @@ changes, and step 3 of "Verifying a deployment").
 - *Compose-only changes* (Caddyfile, gateway config, hardening): the merge
   gate re-proves the existing pins by rebuilding their source commit. A new
   compose_hash needs authorization ("Known limits").
+- *Prod file changes*: `docker-compose.prod.yaml` is pinned whole by
+  `PROD_CANONICAL_SHA256` in `scripts/check_tee_compose.py`, over the parsed
+  file with only the repin fields masked (gateway and db-import digests;
+  tee-router image, environment and memory limit, which have their own exact
+  checks). Any other change (a Caddyfile route, the config-init script, a new
+  gateway secret, a mount) fails `tee-compose-check` until the same PR sets
+  the new value from `python3 scripts/check_tee_compose.py --print-expected
+  prod-hash`. A repin does not change it. A new gateway secret also goes into
+  `.env.prod` and `allowed_envs`.
 - *Seccomp profile changes*: `security/confinement/gateway-tee.seccomp.json`
   is embedded in `pre-launch.sh` and hashed into the compose file
   (`TEE_ROUTER_CONFINEMENT_HASH`), so the PR changes the compose file too and
@@ -652,11 +661,11 @@ accept it only for `docker-compose.prod.yaml`, and only in full:
   There is no `TEE_ROUTER_UPSTREAM_URL`. tee-router refuses to start unless
   the delivered policy hashes to the literal. Like staging, the prod services
   may set only the allowed compose keys; tee-router never gets `command`,
-  `entrypoint` or `env_file`. In both modes the prod environments and mounts
-  are exact, references name their own key, double-quoted values carry no
-  backslash escapes, and the config-init script and Caddyfile template match
-  the hashes in `check_tee_compose.py` (a change to either updates its hash in
-  the same PR).
+  `entrypoint` or `env_file`. In both modes the rest of the prod file must
+  match `PROD_CANONICAL_SHA256` (see "Prod file changes"); in attested mode
+  the hash masks only the `ehbp: tee_sealed_only: true` lines of the gateway
+  template. References name their own key, and double-quoted values carry no
+  backslash escapes.
 - **Memory:** `mem_limit` on tee-router, with `GOMEMLIMIT` at most 90 % of it.
 - **Gateway:** `features.ehbp.tee_sealed_only: true` in the gateway template,
   so a `-tee` model is served only sealed. The checker refuses that flag

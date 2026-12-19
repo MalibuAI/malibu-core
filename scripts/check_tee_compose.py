@@ -35,7 +35,9 @@ from __future__ import annotations
 
 import argparse
 import difflib
+import copy
 import hashlib
+import json
 import os
 import re
 import stat
@@ -314,30 +316,15 @@ CADDY_ENV = {"XDG_CONFIG_HOME": "/tmp/caddy-config", "XDG_DATA_HOME": "/tmp/cadd
 # so there is nothing for it to measure.
 DB_IMPORT_OPTIONAL_ENV = {"DB_IMPORT_URL", "DB_IMPORT_KEY", "DB_IMPORT_SHA256"}
 DB_IMPORT_ENV = set(DB_IMPORT_OPTIONAL_ENV)
-# Prod environments, mounts and the two scripts that see secrets are exact, as
-# in staging: a value added to caddy or a line added to the Caddyfile or the
-# config-init script could publish a secret or rewrite the rendered config.
-PROD_CADDY_ENV = {"XDG_DATA_HOME": "/data", "XDG_CONFIG_HOME": "/tmp/caddy-config"}
-PROD_GATEWAY_ENV = GATEWAY_ENV | {
-    "GITHUB_OAUTH_CLIENT_ID", "GITHUB_OAUTH_CLIENT_SECRET", "GOOGLE_OAUTH_CLIENT_ID", "GOOGLE_OAUTH_CLIENT_SECRET",
-    "MALIBU_ROUTER_CACHE_SECRET", "MALIBU_RELAY_API_KEY", "MALIBU_TEE_API_KEY", "RESEND_API_KEY",
-    "MALIBU_EMAIL_UNSUBSCRIBE_SECRET", "MALIBU_MEDIA_IMAGE_API_KEY", "MALIBU_MEDIA_VIDEO_API_KEY",
-    "MALIBU_SELLER_VAULT_KEK", "MALIBU_SELLER_VAULT_FINGERPRINT_KEK", "MALIBU_SELLER_EGRESS_PROXY_URL",
-    "MALIBU_SELLER_PARTNER_ACCOUNTS",
-}
-PROD_EXPECTED_MOUNTS = {
-    "config-init": ["prod-config:/out", "caddy-mtls:/mtls"],
-    "netns": [],
-    "caddy": ["prod-config:/etc/caddy:ro", "caddy-mtls:/etc/caddy-mtls:ro", "caddy-data:/data"],
-    "gateway": ["prod-config:/etc/malibu:ro", "gateway-data:/var/lib/malibu-gateway"],
-    "db-import": ["prod-config:/etc/malibu:ro", "gateway-data:/var/lib/malibu-gateway"],
-    "tee-router": [{"type": "bind", "source": "/var/run/dstack.sock", "target": "/var/run/dstack.sock",
-                    "read_only": True}],
-}
-# sha256 of the prod config-init script and Caddyfile template. A change to
-# either updates the hash here in the same reviewed PR.
-PROD_CONFIG_INIT_SCRIPT_SHA256 = "146a6734a1a18950109bdfef7f371030841ff747b45d4aeb79dbb50893db1ba9"
-PROD_CADDYFILE_SHA256 = "19c6c06db8f85f976cf3b0d1fb300882eb4ef9e669abc8a18fb49ef74cf5bed0"
+# The whole prod document is pinned by one hash, PROD_CANONICAL_SHA256, over
+# the parsed file with only the fields a repin or the attested cutover changes
+# masked (see prod_canonical_doc). Every command, entrypoint, user, mount,
+# security option, environment and both templates are covered, so a changed
+# value cannot slip past a check that reads only part of a service. A
+# reviewed prod change updates the hash in the same PR:
+#   python3 scripts/check_tee_compose.py --print-expected prod-hash
+PROD_CANONICAL_SHA256 = "3d06f866aed20d640304179788247acf45a7076ebafea03beef9e7367a9f51eb"
+PROD_SEALED_ONLY_LINES = "features:\n  ehbp:\n    tee_sealed_only: true\n"
 PRELAUNCH_BEGIN = "cat >\"$malibu_tmp\" <<'MALIBU_SECCOMP_PROFILE_EOF' || malibu_fail \"write $malibu_tmp\"\n"
 PRELAUNCH_END = "\nMALIBU_SECCOMP_PROFILE_EOF\n"
 # The registry-login variant of pre-launch.sh, allowed only while the prod
@@ -1803,6 +1790,42 @@ def check_prod_attested(services: dict[str, Any], prod_compose_text: str, sealed
     return errors
 
 
+def prod_canonical_doc(doc: dict[str, Any], attested: bool) -> dict[str, Any]:
+    """The prod document with the repin and cutover fields masked.
+
+    Masked: the gateway and db-import image digests (equal to staging's,
+    checked by parity); tee-router's image, environment and mem_limit (exact
+    checks per mode in check_prod / check_prod_attested); config-init's copies
+    of the two templates (checked equal to the anchors); the pin state; and in
+    attested mode the exact `ehbp: tee_sealed_only: true` lines of the gateway
+    template."""
+    d = copy.deepcopy(doc)
+    d.pop("x-malibu-pin-state", None)
+    services = d.get("services") if isinstance(d.get("services"), dict) else {}
+    for name in ("gateway", "db-import"):
+        if isinstance(services.get(name), dict) and "image" in services[name]:
+            services[name]["image"] = PIN_TOKEN
+    if isinstance(services.get("tee-router"), dict):
+        for key in ("image", "environment", "mem_limit"):
+            services["tee-router"].pop(key, None)
+    ci_env = (services.get("config-init") or {}).get("environment") if isinstance(services.get("config-init"), dict) else None
+    if isinstance(ci_env, dict):
+        for key in ("GATEWAY_YAML_TEMPLATE", "CADDYFILE_TEMPLATE"):
+            if key in ci_env:
+                ci_env[key] = "<template>"
+    templates = d.get("x-malibu-templates")
+    if attested and isinstance(templates, dict) and isinstance(templates.get("gateway_yaml"), str):
+        gw = templates["gateway_yaml"]
+        if gw.count(PROD_SEALED_ONLY_LINES) == 1:
+            templates["gateway_yaml"] = gw.replace(PROD_SEALED_ONLY_LINES, "features:\n")
+    return d
+
+
+def prod_canonical_sha256(doc: dict[str, Any], attested: bool) -> str:
+    blob = json.dumps(prod_canonical_doc(doc, attested), sort_keys=True, separators=(",", ":"), default=repr)
+    return hashlib.sha256(blob.encode()).hexdigest()
+
+
 class _NoDupSafeLoader(yaml.SafeLoader):
     pass
 
@@ -1918,29 +1941,22 @@ def check_prod(
     for name, svc in services.items():
         if not isinstance(svc, dict):
             continue
-        if (svc.get("volumes") or []) != PROD_EXPECTED_MOUNTS[name]:
-            errors.append(f"docker-compose.prod.yaml: {name}: mounts must be exactly {PROD_EXPECTED_MOUNTS[name]}")
         for key, value in _env(svc).items():
             if "${" not in value:
                 continue
             ref = (OPTIONAL_REF_RE if name == "db-import" else REQUIRED_REF_RE).match(value)
             if not ref or ref.group("name") != key:
                 errors.append(f"docker-compose.prod.yaml: {name}: environment {key} may only reference ${{{key}}}")
-    if _env(services["caddy"]) != PROD_CADDY_ENV:
-        errors.append(f"docker-compose.prod.yaml: caddy: environment must be exactly {PROD_CADDY_ENV}")
-    if set(_env(services["gateway"])) != PROD_GATEWAY_ENV:
-        errors.append(f"docker-compose.prod.yaml: gateway: environment must be exactly {sorted(PROD_GATEWAY_ENV)}")
-    if set(_env(services["db-import"])) != DB_IMPORT_ENV:
-        errors.append(f"docker-compose.prod.yaml: db-import: environment must be exactly {sorted(DB_IMPORT_ENV)}")
-    ci_cmd = services["config-init"].get("command")
-    ci_script = ci_cmd[0] if isinstance(ci_cmd, list) and len(ci_cmd) == 1 and isinstance(ci_cmd[0], str) else ""
-    if hashlib.sha256(ci_script.encode()).hexdigest() != PROD_CONFIG_INIT_SCRIPT_SHA256:
-        errors.append("docker-compose.prod.yaml: config-init script differs from the reviewed one "
-                      "(PROD_CONFIG_INIT_SCRIPT_SHA256); update the hash in the same PR")
-    caddyfile = (prod_compose.get("x-malibu-templates") or {}).get("caddyfile")
-    if not isinstance(caddyfile, str) or hashlib.sha256(caddyfile.encode()).hexdigest() != PROD_CADDYFILE_SHA256:
-        errors.append("docker-compose.prod.yaml: caddyfile template differs from the reviewed one "
-                      "(PROD_CADDYFILE_SHA256); update the hash in the same PR")
+    got = prod_canonical_sha256(prod_compose, attested)
+    if got != PROD_CANONICAL_SHA256:
+        errors.append(f"docker-compose.prod.yaml: differs from the reviewed prod file: canonical sha256 {got}, "
+                      f"PROD_CANONICAL_SHA256 is {PROD_CANONICAL_SHA256}. If the change is intended, set it in "
+                      "scripts/check_tee_compose.py in the same PR (--print-expected prod-hash)")
+    if not attested:
+        tr_env = _env(services["tee-router"])
+        if set(tr_env) != TEE_ROUTER_ENV or any(tr_env.get(k) != v for k, v in TEE_ROUTER_LITERAL_ENV.items()):
+            errors.append(f"docker-compose.prod.yaml: tee-router: environment must be exactly {sorted(TEE_ROUTER_ENV)} "
+                          "with the literal values")
     for svc_name in ("gateway", "tee-router", "caddy", "netns", "config-init", "db-import"):
         if attested and svc_name == "tee-router":
             continue  # the private attested image; checked by check_prod_attested
@@ -2206,15 +2222,19 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--print-expected",
-        choices=("pre-launch", "pre-launch-registry-login", "hash", "canonical-compose"),
+        choices=("pre-launch", "pre-launch-registry-login", "hash", "canonical-compose", "prod-hash"),
         help="print the regenerated pre-launch.sh (redirect it into deploy/tee/pre-launch.sh), its "
-        "registry-login variant (attested-upstream prod only) or the profile hash lines to paste after a "
-        "seccomp profile change, then exit",
+        "registry-login variant (attested-upstream prod only), the profile hash lines to paste after a "
+        "seccomp profile change, or PROD_CANONICAL_SHA256 for the current prod file, then exit",
     )
     args = parser.parse_args(argv)
     if args.print_expected == "canonical-compose":
         # Paste between the r''' quotes of CANONICAL_COMPOSE after a compose-only change.
         sys.stdout.write(canonical_compose_text(read_regular(args.compose).decode(), read_regular(args.profile)))
+        return 0
+    if args.print_expected == "prod-hash":
+        prod_doc = yaml.load(read_regular(args.prod_compose).decode(), Loader=_NoDupSafeLoader)
+        print(prod_canonical_sha256(prod_doc, prod_is_attested(prod_doc.get("services"))))
         return 0
     if args.print_expected == "pre-launch-registry-login":
         # Only for a cutover PR that puts docker-compose.prod.yaml in attested mode.

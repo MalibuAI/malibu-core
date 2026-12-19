@@ -650,6 +650,11 @@ class SeccompProfileTest(unittest.TestCase):
         self.assertNotIn("args", clone3)
 
 
+def without_prod_hash(errs: list[str]) -> list[str]:
+    """Errors other than the whole-file hash, for tests of the field rules on edited copies."""
+    return [e for e in errs if "differs from the reviewed prod file" not in e]
+
+
 class ProdComposeTest(unittest.TestCase):
     """Production TEE compose (deploy/tee/docker-compose.prod.yaml + phala.prod.toml) invariants."""
 
@@ -790,7 +795,7 @@ class ProdComposeTest(unittest.TestCase):
                 prod_doc["x-malibu-templates"]["gateway_yaml"] = pattern.sub(valid, tmpl, count=1)
                 prod_doc["services"]["config-init"]["environment"]["GATEWAY_YAML_TEMPLATE"] = prod_doc["x-malibu-templates"]["gateway_yaml"]
                 errs = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
-                self.assertEqual(errs, [], errs)
+                self.assertEqual(without_prod_hash(errs), [], errs)
 
         prod_doc, prod_text, staging_doc, prod_phala, profile = self._load()
         del prod_doc["services"]["gateway"]["environment"]["MALIBU_SELLER_PARTNER_ACCOUNTS"]
@@ -822,7 +827,7 @@ class ProdComposeTest(unittest.TestCase):
                 prod_doc["services"]["config-init"]["environment"]["GATEWAY_YAML_TEMPLATE"] = prod_doc["x-malibu-templates"]["gateway_yaml"]
                 errs = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
                 if ok:
-                    self.assertEqual(errs, [], errs)
+                    self.assertEqual(without_prod_hash(errs), [], errs)
                 else:
                     self.assertTrue(any("open_daily_ceiling_usd" in e for e in errs), errs)
         # self_serve false needs no ceilings.
@@ -831,7 +836,7 @@ class ProdComposeTest(unittest.TestCase):
         prod_doc["x-malibu-templates"]["gateway_yaml"] = tmpl
         prod_doc["services"]["config-init"]["environment"]["GATEWAY_YAML_TEMPLATE"] = tmpl
         errs = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
-        self.assertEqual(errs, [], errs)
+        self.assertEqual(without_prod_hash(errs), [], errs)
 
     def test_prod_rejects_nested_or_duplicate_seller_marketplace(self) -> None:
         prod_doc, prod_text, staging_doc, prod_phala, profile = self._load()
@@ -1213,7 +1218,7 @@ class ProdLockdownTest(unittest.TestCase):
         cases = [
             ("secret routed to caddy",
              (caddy_env, caddy_env + "      TEE_ROUTER_INBOUND_TOKEN: ${TEE_ROUTER_INBOUND_TOKEN:?required}\n"),
-             "caddy: environment must be exactly"),
+             "differs from the reviewed prod file"),
             ("escaped dollar",
              (caddy_env, caddy_env + '      LEAK: "\\x24{MALIBU_SELLER_VAULT_KEK:?r}"\n'),
              "no backslash escapes in double-quoted values"),
@@ -1226,15 +1231,34 @@ class ProdLockdownTest(unittest.TestCase):
              "environment RESEND_API_KEY may only reference"),
             ("extra bind mount",
              ("      - caddy-data:/data\n", "      - caddy-data:/data\n      - /root/.docker:/srv/d:ro\n"),
-             "caddy: mounts must be exactly"),
+             "differs from the reviewed prod file"),
             ("config-init rewrites the rendered config",
              ('cat /tmp/models.yaml >> "$$out/.gateway.yaml.tmp"\n',
               'cat /tmp/models.yaml >> "$$out/.gateway.yaml.tmp"\n        sed -i s/a/b/ "$$out/.gateway.yaml.tmp"\n'),
-             "config-init script differs from the reviewed one"),
+             "differs from the reviewed prod file"),
             ("caddyfile serves an env value",
              ("            reverse_proxy 172.30.250.3:9443 {\n",
               "            respond /zz 200\n            reverse_proxy 172.30.250.3:9443 {\n"),
-             "caddyfile template differs from the reviewed one"),
+             "differs from the reviewed prod file"),
+            ("config-init entrypoint", ('entrypoint: ["/bin/sh", "-c"]', 'entrypoint: ["/bin/sh", "-c", "true"]'),
+             "differs from the reviewed prod file"),
+            ("caddy command", ('command: ["caddy", "run", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile"]',
+                               'command: ["caddy", "file-server", "--root", "/etc/caddy-mtls"]'),
+             "differs from the reviewed prod file"),
+            ("config-init output dir",
+             ("      CADDYFILE_TEMPLATE: *caddyfile_template\n",
+              "      CADDYFILE_TEMPLATE: *caddyfile_template\n      CONFIG_OUT_DIR: /tmp\n"),
+             "differs from the reviewed prod file"),
+            ("seccomp appended",
+             ("      - seccomp:/dstack/malibu-confinement/gateway-tee.seccomp.json\n",
+              "      - seccomp:/dstack/malibu-confinement/gateway-tee.seccomp.json\n      - seccomp:unconfined\n"),
+             "differs from the reviewed prod file"),
+            ("plain tee-router insecure upstream",
+             ("      TEE_ROUTER_REQUIRE_EHBP:", '      TEE_ROUTER_ALLOW_INSECURE_UPSTREAM: "true"\n      TEE_ROUTER_REQUIRE_EHBP:'),
+             "tee-router: environment must be exactly"),
+            ("gateway trusted cidr comment",
+             ("        - 172.30.250.2/32\n", "        # - 172.30.250.2/32\n        - 0.0.0.0/0\n"),
+             "differs from the reviewed prod file"),
             ("duplicate key",
              (caddy_env, caddy_env + "      XDG_CONFIG_HOME: /tmp/caddy-config\n"),
              "duplicate key"),

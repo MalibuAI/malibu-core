@@ -89,6 +89,7 @@ func TestEveryCoordinatorChatBuilderNegotiatesSignedFinality(t *testing.T) {
 		"media_videos.go:pollUpstreamVideo":                               true, // GET configured video upstream /v1/videos/{validated id}
 		"media_videos.go:deleteUpstreamVideo":                             true, // DELETE configured video upstream /v1/videos/{validated id}
 		"media_videos.go:serveVideoContent":                               true, // GET configured video upstream /v1/videos/{validated id}/content
+		"support_webhook.go:deliver":                                      true, // POST configured support webhook
 		"router_backend.go:runFlopProofWorker":                            true, // POST coordinator /internal/flop/routed-execution
 		"router_discovery.go:fetchDiscoveredModelsFromSource":             true, // GET configured outbound router /v1/models
 		"router_seller.go:newSellerChatRequest":                           true, // POST allowlisted seller base URL /chat/completions

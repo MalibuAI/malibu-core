@@ -76,6 +76,12 @@ func TestSupportRedactSecrets(t *testing.T) {
 			t.Fatalf("secret leaked in %q: %s", out, leak)
 		}
 	}
+	if !strings.Contains(out, "and "+supportRedactedMarker+" and ") {
+		t.Fatalf("expected delimiter preserved around bearer redaction, got %q", out)
+	}
+	if clean, chg := redactSupportSecrets("task-force-long-word-12345678"); chg || clean != "task-force-long-word-12345678" {
+		t.Fatalf("ordinary word falsely redacted: changed=%v out=%q", chg, clean)
+	}
 	if got := cleanSourcePage("/console?token=mp_secret1234567890#hash"); got != "/console" {
 		t.Fatalf("cleanSourcePage=%q, want /console", got)
 	}
@@ -191,9 +197,13 @@ func TestSupportTicketsEndToEndIDORRedactionTakeoverAndWebhook(t *testing.T) {
 		}
 	}
 
-	// Admin unauthorized without operator key or agent token.
+	// Admin unauthorized without operator key or agent token (and empty agent_token fails closed).
 	if resp := doSupportJSON(t, h, http.MethodGet, "/admin/tickets/"+ticketID, keyA, "", nil); resp.Code != http.StatusUnauthorized {
 		t.Fatalf("buyer calling admin got %d, want 401", resp.Code)
+	}
+	emptyAgentH, _, _, _ := newTestHarness(t, fakeOAuth{}, WithHTTPClient(modelsOKClient()))
+	if resp := doSupportJSON(t, emptyAgentH, http.MethodGet, "/admin/tickets", "", "", nil); resp.Code != http.StatusUnauthorized {
+		t.Fatalf("empty bearer with unset agent_token got %d, want 401", resp.Code)
 	}
 
 	// Agent token can read ticket + scoped diagnostics; cross-account request_id is NOT found.

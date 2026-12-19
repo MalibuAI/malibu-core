@@ -374,24 +374,29 @@ type supportThreadResponse struct {
 }
 
 type supportPublicTicket struct {
-	TicketID          string    `json:"ticket_id"`
-	Channel           string    `json:"channel"`
-	Category          string    `json:"category"`
-	Subject           string    `json:"subject"`
-	Status            string    `json:"status"`
-	HumanAssigned     bool      `json:"human_assigned"`
-	HasEmail          bool      `json:"has_email"`
-	AttachedRequestID string    `json:"attached_request_id,omitempty"`
-	CreatedAt         time.Time `json:"created_at"`
-	UpdatedAt         time.Time `json:"updated_at"`
-	ClosedAt          time.Time `json:"closed_at,omitempty"`
+	TicketID          string     `json:"ticket_id"`
+	Channel           string     `json:"channel"`
+	Category          string     `json:"category"`
+	Subject           string     `json:"subject"`
+	Status            string     `json:"status"`
+	HumanAssigned     bool       `json:"human_assigned"`
+	HasEmail          bool       `json:"has_email"`
+	AttachedRequestID string     `json:"attached_request_id,omitempty"`
+	CreatedAt         time.Time  `json:"created_at"`
+	UpdatedAt         time.Time  `json:"updated_at"`
+	ClosedAt          *time.Time `json:"closed_at,omitempty"`
 }
 
 func publicSupportTicket(t storage.SupportTicket) supportPublicTicket {
+	var closedAt *time.Time
+	if !t.ClosedAt.IsZero() {
+		c := t.ClosedAt
+		closedAt = &c
+	}
 	return supportPublicTicket{
 		TicketID: t.TicketID, Channel: t.Channel, Category: t.Category, Subject: t.Subject, Status: t.Status,
 		HumanAssigned: t.HandlerMode == "human_only", HasEmail: t.VisitorEmail != "" || t.AccountID != "",
-		AttachedRequestID: t.AttachedRequestID, CreatedAt: t.CreatedAt, UpdatedAt: t.UpdatedAt, ClosedAt: t.ClosedAt,
+		AttachedRequestID: t.AttachedRequestID, CreatedAt: t.CreatedAt, UpdatedAt: t.UpdatedAt, ClosedAt: closedAt,
 	}
 }
 
@@ -1051,6 +1056,10 @@ func (s *Server) handleAdminTicketPatch(w http.ResponseWriter, r *http.Request, 
 		writeError(w, http.StatusForbidden, "permission_error", "agent_operator_role_forbidden", "Support agent token cannot clear human takeover")
 		return
 	}
+	if !isOperator && req.Status == "closed" {
+		writeError(w, http.StatusForbidden, "permission_error", "agent_operator_role_forbidden", "Support agent token cannot close tickets")
+		return
+	}
 	now := s.now()
 	params := storage.SupportAdminPatchParams{
 		TicketID: id, Status: req.Status, Priority: req.Priority, HandlerMode: req.HandlerMode, Category: req.Category,
@@ -1106,6 +1115,10 @@ func (s *Server) handleAdminTicketReply(w http.ResponseWriter, r *http.Request, 
 	}
 	if !isOperator && req.SetHandlerMode != "" && req.SetHandlerMode != "human_only" {
 		writeError(w, http.StatusForbidden, "permission_error", "agent_operator_role_forbidden", "Support agent token cannot clear human takeover")
+		return
+	}
+	if !isOperator && req.NextStatus == "closed" {
+		writeError(w, http.StatusForbidden, "permission_error", "agent_operator_role_forbidden", "Support agent token cannot close tickets")
 		return
 	}
 	if (req.NextStatus != "" && !supportStatuses[req.NextStatus]) || (req.SetHandlerMode != "" && !supportHandlerModes[req.SetHandlerMode]) {

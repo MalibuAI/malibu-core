@@ -861,6 +861,9 @@ func (r unlimitedPaceRow) bucketAt(nowMs int64, lim unlimitedLimits, rate int64)
 		b.bal, b.deferred = satAdd(b.bal, -b.deferred), 0
 	}
 	if r.found && r.updatedMs > 0 {
+		// Clamp the stored state first, so every read follows the path the
+		// reported wait assumed even before a close writes the clamp.
+		b = lim.clampToCap(b, rate)
 		b = b.advance(nowMs-r.updatedMs, rate, lim.burst, lim.deferredMax)
 	} else if b.bal > lim.burst {
 		b.bal = lim.burst

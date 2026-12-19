@@ -416,9 +416,16 @@ func TestUnlimitedDeferTurnedOnWithExistingDebt(t *testing.T) {
 	cfg.SlowLaneCloseDebitCapS = deferTestCapS
 	store.SetUnlimitedPlanConfig(cfg)
 	_, err := admitBucketTest(t, store, "acct_on", "next", t1)
-	if wait := paceWait(t, err); wait > time.Duration(deferTestCapS)*time.Second {
+	wait := paceWait(t, err)
+	if wait > time.Duration(deferTestCapS)*time.Second {
 		t.Fatalf("wait %s past the %ds cap after turning deferral on", wait, deferTestCapS)
 	}
+	// The reported wait is true: with nothing written in between, an admit
+	// 1 ms early is refused and one at the reported time succeeds.
+	if _, err := admitBucketTest(t, store, "acct_on", "next", t1.Add(wait-time.Millisecond)); !errors.Is(err, ErrUnlimitedPaced) {
+		t.Fatalf("admit 1ms early: %v, want paced", err)
+	}
+	mustAdmitBucket(t, store, "acct_on", "next", t1.Add(wait))
 	lim := unlimitedLimitsFor(cfg, 1)
 	row, err := unlimitedPaceTx(context.Background(), store.db, "acct_on")
 	if err != nil {

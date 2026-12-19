@@ -131,14 +131,22 @@ func (c ResendClient) Send(ctx context.Context, msg Message) (string, error) {
 	if c.DryRun {
 		return DryRunMessageID, nil
 	}
-	client := c.Client
-	if client == nil {
+	var client *http.Client
+	if c.Client == nil {
 		client = &http.Client{
 			Timeout: resendTimeout,
 			CheckRedirect: func(*http.Request, []*http.Request) error {
 				return http.ErrUseLastResponse
 			},
 		}
+	} else {
+		// Copy the injected client and always block redirects so the
+		// Authorization header is never forwarded to another host.
+		cp := *c.Client
+		cp.CheckRedirect = func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}
+		client = &cp
 	}
 	var lastErr error
 	for attempt := 0; attempt < resendMaxAttempts; attempt++ {

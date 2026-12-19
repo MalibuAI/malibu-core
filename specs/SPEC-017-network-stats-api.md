@@ -2166,7 +2166,7 @@ list MUST NOT be committed to this repository or installed by its
 deploy scripts. With no such file, the glob include matches nothing
 and every Authorization-bearing request is counted as above. The list
 exists for the operator's own services. On a host where the partner
-snippet still sits in `conf.d/` (before v0.2.10), its `limit_req` is
+snippet still sits in `conf.d/` (before v0.2.10, or while a still-included copy is kept), its `limit_req` is
 inherited by every vhost, so such a service would otherwise share one
 600/min bucket across every call it makes from its address.
 

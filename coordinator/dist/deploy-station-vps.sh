@@ -4283,7 +4283,11 @@ $SSH "set -e
   # the removal, every removed copy is put back before the check runs again.
   # No reload happens between step 6b and here; a reload from outside in
   # that window loads the old conf.d copies next to the new vhosts, which is
-  # the previous behaviour and a valid config.
+  # the previous behaviour and a valid config. nginx -T parses the files on
+  # disk (this deploy's new vhosts included), not the running config. If this
+  # block or the nginx -t below aborts, deploy recovery restores the conf.d
+  # copies from their snapshots and removes the new snippets/ files (see the
+  # retired-copies case in test/coordinator_deploy_recovery.test.sh).
   _nginx_dump=\$(nginx -T 2>/dev/null) || _nginx_dump=KEEP_ALL
   _confd_incs=\$(printf '%s\n' \"\$_nginx_dump\" | tr -d \"\\\"'\" |
     sed -nE 's#^[[:space:]]*include[[:space:]]+(/etc/nginx/)?conf[.]d/([^[:space:];]+).*#\2#p' |

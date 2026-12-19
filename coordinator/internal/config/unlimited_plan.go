@@ -56,6 +56,22 @@ type UnlimitedPlanConfig struct {
 	// SlowLaneMaxReportedWaitS caps the Retry-After a paced refusal reports.
 	// It never caps the debt itself.
 	SlowLaneMaxReportedWaitS int64 `yaml:"slow_lane_max_reported_wait_s"`
+	// SlowLaneCloseDebitCapS turns on deferred-debt spreading in the token
+	// bucket (needs slow_lane_burst_units > 0; 0 = off, the default). One
+	// slow-lane close then takes out of the balance only what leaves it no
+	// lower than this many seconds of refill below zero; the rest of its
+	// paced units become deferred debt, repaid by giving the balance only
+	// half the refill until it is paid. One cold, very large request then
+	// waits about this long instead of its whole size at the pace, while
+	// sustained throughput stays at the pace (nothing is forgiven). Keep it
+	// at or under the gateway's slow-lane hold
+	// (router_backend.unlimited_pace_max_wait_s, default 210 s).
+	SlowLaneCloseDebitCapS int64 `yaml:"slow_lane_close_debit_cap_s"`
+	// SlowLaneDeferredMaxUnits is the deferred debt per agent past which
+	// the slow lane admits nothing until enough of it is repaid (0 = the
+	// default, 400000). It bounds how far a sustained stream of very large
+	// requests can run ahead of the pace.
+	SlowLaneDeferredMaxUnits int64 `yaml:"slow_lane_deferred_max_units"`
 	// FairUseInputWeightPPM weights uncached prompt tokens.
 	FairUseInputWeightPPM int64 `yaml:"fair_use_input_weight_ppm"`
 	// FairUseCachedWeightPPM weights cached prompt tokens.
@@ -75,6 +91,10 @@ type UnlimitedPlanConfig struct {
 // (all fields are configurable via unlimited_plan.*). Sales start disabled so
 // deploying the coordinator before the gateway and relay gates never exposes
 // unthrottled or uncapped Unlimited Plan subscriptions.
+// DefaultSlowLaneDeferredMaxUnits is slow_lane_deferred_max_units when unset:
+// one hour at a 400k units/hour pace, per agent.
+const DefaultSlowLaneDeferredMaxUnits int64 = 400_000
+
 func DefaultUnlimitedPlanConfig() UnlimitedPlanConfig {
 	return UnlimitedPlanConfig{
 		SalesEnabled:              false,
@@ -92,8 +112,11 @@ func DefaultUnlimitedPlanConfig() UnlimitedPlanConfig {
 		SlowLaneProvisionalMinUnits: 4_000,
 		SlowLaneProvisionalMaxUnits: 150_000,
 		SlowLaneMaxReportedWaitS:    3_600,
-		FairUseInputWeightPPM:       250_000,
-		FairUseCachedWeightPPM:      25_000,
+		// Deferred-debt spreading off by default.
+		SlowLaneCloseDebitCapS:   0,
+		SlowLaneDeferredMaxUnits: DefaultSlowLaneDeferredMaxUnits,
+		FairUseInputWeightPPM:    250_000,
+		FairUseCachedWeightPPM:   25_000,
 	}
 }
 
@@ -154,6 +177,15 @@ func (c Config) validateUnlimitedPlan() error {
 	}
 	if u.SlowLaneMaxReportedWaitS < 1 || u.SlowLaneMaxReportedWaitS > 3_600 {
 		return fmt.Errorf("unlimited_plan.slow_lane_max_reported_wait_s must be in [1, 3600]")
+	}
+	if u.SlowLaneCloseDebitCapS < 0 || u.SlowLaneCloseDebitCapS > 3_600 {
+		return fmt.Errorf("unlimited_plan.slow_lane_close_debit_cap_s must be in [0, 3600]")
+	}
+	if u.SlowLaneCloseDebitCapS > 0 && u.SlowLaneBurstUnits == 0 {
+		return fmt.Errorf("unlimited_plan.slow_lane_close_debit_cap_s above 0 needs slow_lane_burst_units > 0")
+	}
+	if u.SlowLaneDeferredMaxUnits < 0 || u.SlowLaneDeferredMaxUnits > 1_000_000_000_000 {
+		return fmt.Errorf("unlimited_plan.slow_lane_deferred_max_units must be in [0, 1000000000000]")
 	}
 	for name, w := range map[string]int64{
 		"fair_use_input_weight_ppm":  u.FairUseInputWeightPPM,

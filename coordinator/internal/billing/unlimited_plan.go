@@ -99,8 +99,11 @@ CREATE TABLE IF NOT EXISTS unlimited_usage (
 -- burst; negative is carried debt) and ewma_units, the moving average of the
 -- account's request sizes; next_admit_ms then mirrors when the balance is
 -- next positive, and mirror_next_ms records the value the bucket wrote, so
--- clock debt another writer adds past it is counted. The bucket columns are
--- added by ensureUnlimitedPaceColumns.
+-- clock debt another writer adds past it is counted. deferred_units is debt a
+-- close spread out instead of taking from the balance at once
+-- (slow_lane_close_debit_cap_s); while it is owed the balance gets half the
+-- refill and the rest repays it. The bucket columns are added by
+-- ensureUnlimitedPaceColumns.
 CREATE TABLE IF NOT EXISTS unlimited_pace (
     account_id TEXT PRIMARY KEY,
     next_admit_ms INTEGER NOT NULL DEFAULT 0
@@ -442,13 +445,16 @@ func (s *Store) ensureUnlimitedPlanTables(ctx context.Context) error {
 
 // ensureUnlimitedPaceColumns adds the token-bucket columns to unlimited_pace.
 // A binary that predates them keeps reading and writing next_admit_ms, which
-// the bucket mirrors, so the columns record no compat floor.
+// the bucket mirrors, so the columns record no compat floor. A binary that
+// predates deferred_units leaves it untouched: the debt in it waits there,
+// unapplied, until a binary that reads it runs again (never forgiven).
 func (s *Store) ensureUnlimitedPaceColumns(ctx context.Context) error {
 	for _, item := range []struct{ column, sql string }{
 		{"balance_units", `ALTER TABLE unlimited_pace ADD COLUMN balance_units INTEGER NOT NULL DEFAULT 0`},
 		{"updated_ms", `ALTER TABLE unlimited_pace ADD COLUMN updated_ms INTEGER NOT NULL DEFAULT 0`},
 		{"ewma_units", `ALTER TABLE unlimited_pace ADD COLUMN ewma_units INTEGER NOT NULL DEFAULT 0 CHECK(ewma_units >= 0)`},
 		{"mirror_next_ms", `ALTER TABLE unlimited_pace ADD COLUMN mirror_next_ms INTEGER NOT NULL DEFAULT 0`},
+		{"deferred_units", `ALTER TABLE unlimited_pace ADD COLUMN deferred_units INTEGER NOT NULL DEFAULT 0 CHECK(deferred_units >= 0)`},
 	} {
 		exists, err := s.columnExists(ctx, "unlimited_pace", item.column)
 		if err != nil {
@@ -628,6 +634,11 @@ type unlimitedLimits struct {
 	provMax  int64
 	// maxWaitMs caps the reported wait of a paced refusal, never the debt.
 	maxWaitMs int64
+	// Deferred-debt spreading (see deferOn): closeCapMs is how far below
+	// zero, in refill time, one close may take the balance; deferredMax is
+	// the deferred debt past which nothing is admitted.
+	closeCapMs  int64
+	deferredMax int64
 }
 
 func unlimitedLimitsFor(cfg config.UnlimitedPlanConfig, agents int) unlimitedLimits {
@@ -644,7 +655,30 @@ func unlimitedLimitsFor(cfg config.UnlimitedPlanConfig, agents int) unlimitedLim
 		provMin:       max(cfg.SlowLaneProvisionalMinUnits, 1),
 		provMax:       max(cfg.SlowLaneProvisionalMaxUnits, cfg.SlowLaneProvisionalMinUnits, 1),
 		maxWaitMs:     unlimitedMaxReportedWaitMs(cfg),
+		closeCapMs:    satMul(max(cfg.SlowLaneCloseDebitCapS, 0), 1000),
+		deferredMax:   satMul(unlimitedDeferredMaxPerSeat(cfg), n),
 	}
+}
+
+func unlimitedDeferredMaxPerSeat(cfg config.UnlimitedPlanConfig) int64 {
+	if cfg.SlowLaneDeferredMaxUnits > 0 {
+		return cfg.SlowLaneDeferredMaxUnits
+	}
+	return config.DefaultSlowLaneDeferredMaxUnits
+}
+
+// deferOn reports whether slow-lane closes spread debt past the close cap
+// into deferred_units instead of taking it from the balance at once.
+func (l unlimitedLimits) deferOn() bool {
+	return l.slowLaneBucketOn() && l.closeCapMs > 0
+}
+
+// closeCapUnits is how far below zero one close may take the balance at
+// rate: one unit less than closeCapMs of refill at half the rate (the
+// balance's share while deferred debt is owed), so the balance is positive
+// again within closeCapMs and the wait fits a gateway hold of that length.
+func (l unlimitedLimits) closeCapUnits(rate int64) int64 {
+	return max(unlimitedRefillUnits(l.closeCapMs, rate/2)-1, 0)
 }
 
 func unlimitedMaxReportedWaitMs(cfg config.UnlimitedPlanConfig) int64 {
@@ -711,12 +745,14 @@ type unlimitedPaceRow struct {
 	// mirrorMs is the next_admit_ms the bucket last wrote (0 when it never
 	// has).
 	mirrorMs int64
+	// deferred is the deferred debt (deferred_units).
+	deferred int64
 }
 
 func unlimitedPaceTx(ctx context.Context, q allowanceDB, accountID string) (unlimitedPaceRow, error) {
 	var r unlimitedPaceRow
-	err := q.QueryRowContext(ctx, `SELECT next_admit_ms, balance_units, updated_ms, ewma_units, mirror_next_ms FROM unlimited_pace WHERE account_id = ?`, accountID).
-		Scan(&r.nextAdmitMs, &r.balance, &r.updatedMs, &r.ewma, &r.mirrorMs)
+	err := q.QueryRowContext(ctx, `SELECT next_admit_ms, balance_units, updated_ms, ewma_units, mirror_next_ms, deferred_units FROM unlimited_pace WHERE account_id = ?`, accountID).
+		Scan(&r.nextAdmitMs, &r.balance, &r.updatedMs, &r.ewma, &r.mirrorMs, &r.deferred)
 	if errors.Is(err, sql.ErrNoRows) {
 		return unlimitedPaceRow{}, nil
 	}
@@ -768,25 +804,75 @@ func satAdd(a, b int64) int64 {
 	return a + b
 }
 
-// balanceAt is the bucket balance at nowMs, refilled at rate up to burst. An
-// account with no bucket state yet starts full. Clock debt another writer
-// put on next_admit_ms past the bucket's own mirror (the legacy clock before
-// the switch, or a binary or config without the bucket since) and still
-// ahead of now is taken out too, so no mode change forgives it; the next
-// close folds it into the balance.
-func (r unlimitedPaceRow) balanceAt(nowMs, burst, rate int64) int64 {
-	bal := burst
-	if r.found && r.updatedMs > 0 && r.balance < burst {
-		bal = min(satAdd(r.balance, unlimitedRefillUnits(nowMs-r.updatedMs, rate)), burst)
+// unlimitedBucket is the token-bucket state at one instant: the balance
+// (negative = debt that blocks admits) and the deferred debt (never
+// negative).
+type unlimitedBucket struct {
+	bal      int64
+	deferred int64
+}
+
+// advance refills elapsedMs at rate, up to burst. While deferred debt is
+// owed, the balance gets half the refill (rounded down) and the rest repays
+// the debt; once it is repaid the rest of the span's refill goes to the
+// balance. Refill past the burst repays deferred debt too, so no refill is
+// lost while any debt is owed. Every unit of refill goes somewhere, so the
+// sum of balance and deferred debt moves exactly as a bucket without
+// deferral would.
+func (b unlimitedBucket) advance(elapsedMs, rate, burst int64) unlimitedBucket {
+	refill := unlimitedRefillUnits(elapsedMs, rate)
+	if b.deferred > 0 && refill > 0 {
+		toBal := refill / 2
+		if toDebt := refill - toBal; toDebt >= b.deferred {
+			toBal = refill - b.deferred
+			b.deferred = 0
+		} else {
+			b.deferred -= toDebt
+		}
+		refill = toBal
+	}
+	b.bal = satAdd(b.bal, refill)
+	if b.bal > burst {
+		b.deferred -= min(b.bal-burst, b.deferred)
+		b.bal = burst
+	}
+	return b
+}
+
+// bucketAt is the bucket at nowMs, refilled at rate up to burst. An account
+// with no bucket state yet starts full. With deferral off any deferred debt
+// left from when it was on is folded into the balance (never forgiven).
+// Clock debt another writer put on next_admit_ms past the bucket's own
+// mirror (the legacy clock before the switch, or a binary or config without
+// the bucket since) and still ahead of now is taken out of the balance too,
+// so no mode change forgives it; the next close folds it in.
+func (r unlimitedPaceRow) bucketAt(nowMs int64, lim unlimitedLimits, rate int64) unlimitedBucket {
+	b := unlimitedBucket{bal: lim.burst, deferred: max(r.deferred, 0)}
+	if r.found && r.updatedMs > 0 {
+		b.bal = r.balance
+	}
+	if !lim.deferOn() {
+		b.bal, b.deferred = satAdd(b.bal, -b.deferred), 0
+	}
+	if r.found && r.updatedMs > 0 {
+		b = b.advance(nowMs-r.updatedMs, rate, lim.burst)
+	} else if b.bal > lim.burst {
+		b.bal = lim.burst
 	}
 	if from := max(r.mirrorMs, nowMs); r.found && r.nextAdmitMs > from {
-		bal = satAdd(bal, -unlimitedRefillUnits(r.nextAdmitMs-from, rate))
+		b.bal = satAdd(b.bal, -unlimitedRefillUnits(r.nextAdmitMs-from, rate))
 	}
-	return bal
+	return b
+}
+
+// balanceAt is the bucket balance at nowMs with deferral off (the bucket
+// without deferred debt; tests and callers that need only the balance).
+func (r unlimitedPaceRow) balanceAt(nowMs, burst, rate int64) int64 {
+	return r.bucketAt(nowMs, unlimitedLimits{burst: burst}, rate).bal
 }
 
 // unlimitedBucketNextAdmitMs is when a balance of bal at nowMs is next
-// positive at rate (nowMs when it already is).
+// positive at rate (nowMs when it already is), with no deferred debt.
 func unlimitedBucketNextAdmitMs(nowMs, bal, rate int64) int64 {
 	if bal > 0 {
 		return nowMs
@@ -795,6 +881,62 @@ func unlimitedBucketNextAdmitMs(nowMs, bal, rate int64) int64 {
 		return math.MaxInt64
 	}
 	return satAdd(nowMs, unlimitedRefillWaitMs(satAdd(1, -bal), rate))
+}
+
+// unlimitedBucketWhenMs is the first time at or after nowMs when bucket b
+// (as of nowMs) satisfies ok, advancing at rate up to burst. ok must stay
+// true once true (the balance only grows and the deferred debt only shrinks
+// as time passes). It saturates at math.MaxInt64.
+func unlimitedBucketWhenMs(nowMs int64, b unlimitedBucket, rate, burst int64, ok func(unlimitedBucket) bool) int64 {
+	if ok(b) {
+		return nowMs
+	}
+	if rate <= 0 {
+		return math.MaxInt64
+	}
+	// Even at half the refill the balance and the debt are cleared within
+	// twice the time a full-rate refill of both would take.
+	owed := satAdd(satAdd(b.deferred, 1), -min(b.bal, 0))
+	hi := satAdd(satMul(unlimitedRefillWaitMs(owed, rate), 2), 1)
+	if !ok(b.advance(hi, rate, burst)) {
+		return math.MaxInt64
+	}
+	lo := int64(0)
+	for hi-lo > 1 {
+		mid := lo + (hi-lo)/2
+		if ok(b.advance(mid, rate, burst)) {
+			hi = mid
+		} else {
+			lo = mid
+		}
+	}
+	return satAdd(nowMs, hi)
+}
+
+// admitReady reports whether bucket b lets the slow lane admit: a positive
+// balance and deferred debt within the limit.
+func (l unlimitedLimits) admitReady(b unlimitedBucket) bool {
+	return b.bal > 0 && b.deferred <= l.deferredMax
+}
+
+// nextAdmitMs is when the slow lane next admits for bucket b as of nowMs
+// (nowMs when it already does), not counting open requests.
+func (l unlimitedLimits) nextAdmitMs(nowMs int64, b unlimitedBucket, rate int64) int64 {
+	if b.deferred == 0 {
+		return unlimitedBucketNextAdmitMs(nowMs, b.bal, rate)
+	}
+	return unlimitedBucketWhenMs(nowMs, b, rate, l.burst, l.admitReady)
+}
+
+// clearMs is when bucket b as of nowMs owes nothing at all: a positive
+// balance and no deferred debt. The bucket writes it to next_admit_ms, so a
+// binary or config that paces with the legacy clock from next_admit_ms
+// keeps every unit of the debt, deferred included.
+func (l unlimitedLimits) clearMs(nowMs int64, b unlimitedBucket, rate int64) int64 {
+	if b.deferred == 0 {
+		return unlimitedBucketNextAdmitMs(nowMs, b.bal, rate)
+	}
+	return unlimitedBucketWhenMs(nowMs, b, rate, l.burst, func(x unlimitedBucket) bool { return x.bal > 0 && x.deferred == 0 })
 }
 
 // admitUnlimitedCheckTx reports whether a covered request admitted now should
@@ -938,9 +1080,10 @@ SELECT max_prompt_tokens, max_output_tokens, unlimited_provisional_units
 //     what is left of the allowance (else the 2 s busy wait).
 //   - Past it: at most inflight open holds (else the 2 s busy wait); admitted
 //     when the refilled balance less the open provisional charges is
-//     positive. Otherwise an *UnlimitedPaceError with the wait until the
-//     balance is positive (the 2 s busy wait when only open holds block),
-//     capped at the reported-wait limit. The debt itself is never capped.
+//     positive and the deferred debt is within slow_lane_deferred_max_units.
+//     Otherwise an *UnlimitedPaceError with the wait until both hold (the
+//     2 s busy wait when only open holds block), capped at the reported-wait
+//     limit. The debt itself is never capped.
 func admitUnlimitedBucketTx(ctx context.Context, q allowanceDB, lim unlimitedLimits, accountID string, nowMs, dailyUnits int64, openCount int, provisionalOpen int64, fast UnlimitedAdmit) (UnlimitedAdmit, error) {
 	row, err := unlimitedPaceTx(ctx, q, accountID)
 	if err != nil {
@@ -958,16 +1101,16 @@ func admitUnlimitedBucketTx(ctx context.Context, q allowanceDB, lim unlimitedLim
 		return UnlimitedAdmit{}, &UnlimitedPaceError{RetryAfter: unlimitedSlowLaneBusyRetry}
 	}
 	rate := lim.slowLaneRate(dailyUnits - lim.dailyUnits)
-	bal := row.balanceAt(nowMs, lim.burst, rate)
-	if satAdd(bal, -provisionalOpen) > 0 {
-		return UnlimitedAdmit{Applied: true, Agents: fast.Agents, Lane: UnlimitedLaneSlow, DailyResetMs: fast.DailyResetMs, ProvisionalUnits: provisional}, nil
-	}
-	if bal > 0 {
+	b := row.bucketAt(nowMs, lim, rate)
+	if lim.admitReady(b) {
+		if satAdd(b.bal, -provisionalOpen) > 0 {
+			return UnlimitedAdmit{Applied: true, Agents: fast.Agents, Lane: UnlimitedLaneSlow, DailyResetMs: fast.DailyResetMs, ProvisionalUnits: provisional}, nil
+		}
 		// Only the open requests' provisional charges block: their closes
 		// settle the real units, so look again shortly.
 		return UnlimitedAdmit{}, &UnlimitedPaceError{RetryAfter: unlimitedSlowLaneBusyRetry}
 	}
-	waitMs := min(max(unlimitedBucketNextAdmitMs(nowMs, bal, rate)-nowMs, 1), lim.maxWaitMs)
+	waitMs := min(max(satAdd(lim.nextAdmitMs(nowMs, b, rate), -nowMs), 1), lim.maxWaitMs)
 	return UnlimitedAdmit{}, &UnlimitedPaceError{RetryAfter: time.Duration(waitMs) * time.Millisecond}
 }
 
@@ -1089,7 +1232,11 @@ ON CONFLICT(account_id) DO UPDATE SET
 // settleUnlimitedBucketTx settles one covered close on the token bucket:
 // refill to the close time, take out the units past the daily allowance
 // (min(units, over), as the legacy clock's paced units; no floor and no
-// forgiveness), and fold units into the moving average. The hold's
+// forgiveness), and fold units into the moving average. With deferral on
+// (deferOn), the balance gives up only what leaves it at -closeCapUnits at
+// the lowest (nothing when it is already there); the rest of the paced
+// units are added to the deferred debt, which the refill repays before the
+// balance gets all of it again. The hold's
 // provisional charge was never taken out of the balance, so closing the hold
 // releases it. Runs inside the close's BEGIN IMMEDIATE transaction, so
 // concurrent closes never lose debt. next_admit_ms mirrors when the balance
@@ -1105,9 +1252,15 @@ func settleUnlimitedBucketTx(ctx context.Context, conn *sql.Conn, lim unlimitedL
 	over := max(daily-lim.dailyUnits, 0)
 	rate := lim.slowLaneRate(over)
 	nowMs := max(effectiveMs, row.updatedMs)
-	bal := row.balanceAt(nowMs, lim.burst, rate)
+	b := row.bucketAt(nowMs, lim, rate)
 	if over > 0 {
-		bal = satAdd(bal, -min(units, over))
+		paced := min(units, over)
+		debit := paced
+		if lim.deferOn() {
+			debit = min(paced, max(satAdd(b.bal, lim.closeCapUnits(rate)), 0))
+		}
+		b.bal = satAdd(b.bal, -debit)
+		b.deferred = satAdd(b.deferred, paced-debit)
 	}
 	ewma := units
 	if row.ewma > 0 {
@@ -1120,19 +1273,20 @@ func settleUnlimitedBucketTx(ctx context.Context, conn *sql.Conn, lim unlimitedL
 			ewma = math.MaxInt64
 		}
 	}
-	next := unlimitedBucketNextAdmitMs(nowMs, bal, rate)
+	next := lim.clearMs(nowMs, b, rate)
 	if err := recordBillingCompatFloorExec(ctx, conn, billingCompatContractUnlimitedAgents); err != nil {
 		return fmt.Errorf("unlimited plan: record compat floor on pace: %w", err)
 	}
 	if _, err := conn.ExecContext(ctx, `
-INSERT INTO unlimited_pace (account_id, next_admit_ms, balance_units, updated_ms, ewma_units, mirror_next_ms) VALUES (?, ?, ?, ?, ?, ?)
+INSERT INTO unlimited_pace (account_id, next_admit_ms, balance_units, updated_ms, ewma_units, mirror_next_ms, deferred_units) VALUES (?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(account_id) DO UPDATE SET
     next_admit_ms = excluded.next_admit_ms,
     balance_units = excluded.balance_units,
     updated_ms = excluded.updated_ms,
     ewma_units = excluded.ewma_units,
-    mirror_next_ms = excluded.mirror_next_ms`,
-		accountID, next, bal, nowMs, ewma, next); err != nil {
+    mirror_next_ms = excluded.mirror_next_ms,
+    deferred_units = excluded.deferred_units`,
+		accountID, next, b.bal, nowMs, ewma, next, b.deferred); err != nil {
 		return fmt.Errorf("unlimited plan: settle pace bucket: %w", err)
 	}
 	return nil
@@ -1244,7 +1398,7 @@ func unlimitedStatusTx(ctx context.Context, q allowanceDB, cfg config.UnlimitedP
 		}
 		next := row.nextAdmitMs
 		if lim.slowLaneBucketOn() {
-			next = unlimitedBucketNextAdmitMs(nowMs, row.balanceAt(nowMs, lim.burst, st.SlowLaneUnitsPerHour), st.SlowLaneUnitsPerHour)
+			next = lim.nextAdmitMs(nowMs, row.bucketAt(nowMs, lim, st.SlowLaneUnitsPerHour), st.SlowLaneUnitsPerHour)
 		}
 		st.NextAdmitUTC = time.UnixMilli(max(next, nowMs)).UTC().Format(time.RFC3339)
 	}

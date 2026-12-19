@@ -15,17 +15,28 @@ import (
 //     per agent (admit's unlimited_agents * 2, at most unlimitedSlotsPerAccount),
 //     apart from the account's other routed traffic,
 //   - in the slow lane (plan_slow_lane_paced), holds the request for the
-//     coordinator's wait, up to unlimitedPaceMaxWait, and admits again,
+//     coordinator's wait, up to the pace hold (paceMaxWait), and admits
+//     again; a wait past the hold answers 429 with Retry-After capped at
+//     unlimitedPacedRetryAfterMax and X-Should-Retry: true,
 //   - marks the upstream request X-Malibu-Traffic-Class: unlimited so the
 //     control plane only uses legs under the Unlimited cost ceiling,
 //   - never routes it to a seller offer, and
 //   - stops treating a subscriber whose balance the fee used up as a free
 //     account on the covered model.
 //
-// unlimitedPaceMaxWait bounds how long one request is held for the slow
-// lane before the gateway answers 429 with Retry-After instead (agent HTTP
-// clients time out after a few minutes). A var for tests.
-var unlimitedPaceMaxWait = 2 * time.Minute
+// unlimitedPaceMaxWait is the default bound on how long one request is held
+// for the slow lane before the gateway answers 429 instead
+// (router_backend.unlimited_pace_max_wait_s overrides it). Agent clients
+// behind a custom base URL count the wait for response headers against a
+// 5 minute idle timeout, so the hold leaves room under it for the upstream's
+// time to first byte on a large prompt. A var for tests.
+var unlimitedPaceMaxWait = 210 * time.Second
+
+// unlimitedPacedRetryAfterMax caps the Retry-After of a paced 429. Agent
+// clients (Claude Code among them) give up at once on a Retry-After above
+// 60 s, so the header never says more; the true time stays in
+// X-Malibu-Next-Admit-At and the retry is held again on arrival.
+const unlimitedPacedRetryAfterMax = 60 * time.Second
 
 const (
 	// unlimitedSlotsPerSeat is the concurrent slot count per Unlimited seat.
@@ -79,14 +90,17 @@ func setUnlimitedLaneHeaders(h http.Header, resp routedBillingAdmitResponse) {
 	}
 }
 
-// setUnlimitedPacedHeaders sets Retry-After (whole seconds, rounded up; 1
-// when the coordinator gave no wait) and X-Malibu-Next-Admit-At (now + wait,
-// rounded up to the second) on a paced 429.
+// setUnlimitedPacedHeaders sets, on a paced 429: Retry-After (whole
+// seconds, rounded up, 1 when the coordinator gave no wait, at most
+// unlimitedPacedRetryAfterMax), X-Should-Retry: true (the request was never
+// admitted, so a retry is always safe), and X-Malibu-Next-Admit-At (now +
+// the full wait, rounded up to the second).
 func setUnlimitedPacedHeaders(h http.Header, wait time.Duration, now time.Time) {
 	if wait <= 0 {
 		wait = time.Second
 	}
-	h.Set("Retry-After", strconv.FormatInt(int64((wait+time.Second-1)/time.Second), 10))
+	h.Set("Retry-After", strconv.FormatInt(int64((min(wait, unlimitedPacedRetryAfterMax)+time.Second-1)/time.Second), 10))
+	h.Set(shouldRetryHeader, "true")
 	at := now.Add(wait)
 	if t := at.Truncate(time.Second); !t.Equal(at) {
 		at = t.Add(time.Second)
@@ -129,11 +143,23 @@ func unlimitedSlotLimit(agents int) int {
 	return slots
 }
 
+// paceMaxWait is the slow-lane hold: router_backend.unlimited_pace_max_wait_s
+// when set, else unlimitedPaceMaxWait.
+func (s *Server) paceMaxWait() time.Duration {
+	if s != nil && s.cfg.RouterBackend.UnlimitedPaceMaxWaitSeconds > 0 {
+		return time.Duration(s.cfg.RouterBackend.UnlimitedPaceMaxWaitSeconds) * time.Second
+	}
+	return unlimitedPaceMaxWait
+}
+
 // waitUnlimitedPace holds a request the coordinator refused with
-// plan_slow_lane_paced for the wait it gave, then admits again, while the
-// total stays within unlimitedPaceMaxWait and the client is connected.
-// releaseSlot (idempotent) frees the general routed lease before the first
-// wait. It reports whether it released it. X-Wait-For-Slot: false opts out.
+// plan_slow_lane_paced and admits again after each wait, for at most the
+// pace hold in total and while the client is connected. A wait longer than
+// what is left of the hold is still slept up to the hold's end and admitted
+// once more before giving up, so each client attempt covers a whole hold
+// (agent clients retry a bounded number of times). releaseSlot (idempotent)
+// frees the general routed lease before the first wait. It reports whether
+// it released it. X-Wait-For-Slot: false opts out.
 func (s *Server) waitUnlimitedPace(r *http.Request, req routedBillingAdmitRequest, resp routedBillingAdmitResponse, admitErr *routedBillingHTTPError, releaseSlot func()) (routedBillingAdmitResponse, *routedBillingHTTPError, bool) {
 	if !waitForUnlimitedSlot(r) {
 		return resp, admitErr, false
@@ -143,16 +169,18 @@ func (s *Server) waitUnlimitedPace(r *http.Request, req routedBillingAdmitReques
 		return resp, admitErr, false
 	}
 	defer leave()
-	deadline := time.Now().Add(unlimitedPaceMaxWait)
+	deadline := time.Now().Add(s.paceMaxWait())
 	released := false
 	for admitErr != nil && admitErr.Code == "plan_slow_lane_paced" {
+		left := time.Until(deadline)
+		if left <= 0 {
+			break
+		}
 		wait := admitErr.RetryAfter
 		if wait <= 0 {
 			wait = time.Second
 		}
-		if time.Now().Add(wait).After(deadline) {
-			break
-		}
+		wait = min(wait, left)
 		if !released {
 			releaseSlot()
 			released = true

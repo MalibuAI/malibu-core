@@ -459,6 +459,7 @@ func refreshDirtyHours(ctx context.Context, db *sql.DB, maxHours int, budget tim
 		if err := rows.Err(); err != nil {
 			return done, err
 		}
+		failures := 0
 		for _, h := range hours {
 			if time.Now().After(deadline) {
 				return done, firstErr
@@ -471,8 +472,14 @@ func refreshDirtyHours(ctx context.Context, db *sql.DB, maxHours int, budget tim
 				if firstErr == nil {
 					firstErr = fmt.Errorf("%s refresh %s: %w", src.name, h.UTC().Format(time.RFC3339), err)
 				}
-				// Move on to the other source rather than stalling both.
-				break
+				// Skip a failing hour so later hours still drain, but give
+				// up on the source after a few errors (likely systemic, e.g.
+				// a missing grant) and move on to the other source.
+				failures++
+				if failures >= maxRefreshFailuresPerSource {
+					break
+				}
+				continue
 			}
 			done++
 		}
@@ -562,6 +569,9 @@ var bucketStateLog = struct {
 }{lastRawWarn: map[string]time.Time{}}
 
 const rawFallbackWarnEvery = 15 * time.Minute
+
+// maxRefreshFailuresPerSource bounds non-lock errors per source per tick.
+const maxRefreshFailuresPerSource = 3
 
 // multiRequestsWarnAt is the stats_lrc_multi_requests size above which the
 // exact multi-row part of all-time reads is worth revisiting: it scans the

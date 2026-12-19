@@ -158,6 +158,58 @@ func TestResendClientErrorsAndDryRun(t *testing.T) {
 	}
 }
 
+func TestResendClientTransactionalAndRedirectBlock(t *testing.T) {
+	var gotBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(b, &gotBody)
+		_, _ = w.Write([]byte(`{"id":"msg_tx"}`))
+	}))
+	defer srv.Close()
+
+	c := ResendClient{APIURL: srv.URL, APIKey: "k", From: "a@example.com", Client: srv.Client()}
+
+	// Non-transactional message without UnsubscribeURL must fail.
+	nonTx := testMessage()
+	nonTx.UnsubscribeURL = ""
+	if _, _, err := c.BuildResendRequest(nonTx); err == nil {
+		t.Fatal("non-transactional message without UnsubscribeURL accepted")
+	}
+
+	// Transactional message without UnsubscribeURL succeeds and omits headers.
+	tx := testMessage()
+	tx.UnsubscribeURL = ""
+	tx.Transactional = true
+	id, err := c.Send(context.Background(), tx)
+	if err != nil || id != "msg_tx" {
+		t.Fatalf("transactional send id=%q err=%v", id, err)
+	}
+	if _, exists := gotBody["headers"]; exists {
+		t.Fatalf("transactional payload must omit headers, got %v", gotBody["headers"])
+	}
+
+	// Redirect must be blocked even when a custom Client is injected, and treated as error.
+	targetHits := 0
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		targetHits++
+		_, _ = w.Write([]byte(`{"id":"msg_leak"}`))
+	}))
+	defer target.Close()
+
+	redir := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL, http.StatusTemporaryRedirect)
+	}))
+	defer redir.Close()
+
+	rc := ResendClient{APIURL: redir.URL, APIKey: "secret", From: "a@example.com", Client: redir.Client()}
+	if _, err := rc.Send(context.Background(), tx); err == nil {
+		t.Fatal("expected redirect response to fail")
+	}
+	if targetHits != 0 {
+		t.Fatalf("redirect target was hit %d times; Authorization header leaked", targetHits)
+	}
+}
+
 type recordingSender struct {
 	mu    sync.Mutex
 	msgs  []Message

@@ -357,6 +357,9 @@ func (s *Store) Migrate(ctx context.Context) error {
 	if _, err := s.db.ExecContext(ctx, deviceAuthorizationsDDL); err != nil {
 		return err
 	}
+	if _, err := s.db.ExecContext(ctx, supportTicketsDDL); err != nil {
+		return err
+	}
 	// After every usage_events and quota_reservations rebuild above: the
 	// running daily total's triggers read and write both tables.
 	if err := s.ensureQuotaDailyUsage(ctx); err != nil {

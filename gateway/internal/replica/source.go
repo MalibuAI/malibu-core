@@ -168,9 +168,14 @@ func (s *Source) Serve(ctx context.Context, w io.Writer, blockPages int, theirs 
 	return err
 }
 
-// Close releases the source's connection.
+// Close releases the source's connection. It waits at most a few seconds
+// for a running pass (whose connection the caller has already closed).
 func (s *Source) Close() error {
-	s.mu.Lock()
+	for deadline := time.Now().Add(5 * time.Second); !s.mu.TryLock(); time.Sleep(50 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			return ErrSourceBusy
+		}
+	}
 	defer s.mu.Unlock()
 	s.closeConn()
 	return nil

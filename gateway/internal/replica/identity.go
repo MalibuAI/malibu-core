@@ -102,11 +102,12 @@ func encodeIdentity(id Identity, known bool) []byte { return encodeRecord(record
 // writeFileAtomic replaces path with data: temp file, fsync, rename, fsync
 // of the directory.
 func writeFileAtomic(path string, data []byte) error {
-	tmp := path + ".tmp"
-	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	f, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp-*")
 	if err != nil {
 		return err
 	}
+	tmp := f.Name()
+	defer os.Remove(tmp) // a no-op once renamed
 	if _, err := f.Write(data); err != nil {
 		_ = f.Close()
 		return err

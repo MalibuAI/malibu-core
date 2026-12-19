@@ -272,9 +272,15 @@ func runStandby(ctx context.Context, o replicationOptions, dbs map[string]string
 			}
 			if errors.Is(err, replica.ErrNotReplica) || errors.Is(err, replica.ErrPageSize) ||
 				errors.Is(err, replica.ErrSourceChanged) || errors.Is(err, replica.ErrSourceStale) ||
-				errors.Is(err, replica.ErrRefused) || errors.Is(err, replica.ErrUnknownDatabase) {
+				errors.Is(err, replica.ErrRefused) {
 				slog.Error("replication standby: copy needs an operator", "db", f.Name, "path", f.Path, "error", err)
 				return 1
+			}
+			if errors.Is(err, replica.ErrUnknownDatabase) {
+				// The primary does not serve it (its seller market did not
+				// start, or the configs differ); keep the other databases.
+				slog.Error("replication: primary does not serve this database", "db", f.Name)
+				continue
 			}
 			if errors.Is(err, replica.ErrCoolingDown) || errors.Is(err, replica.ErrSourceBusy) {
 				slog.Info("replication pass deferred by the source", "db", f.Name, "reason", err)

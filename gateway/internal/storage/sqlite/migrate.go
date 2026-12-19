@@ -743,3 +743,43 @@ BEGIN
 	SELECT RAISE(ABORT, 'concurrency_reservations cannot be deleted until finished and past the retention floor');
 END;
 `
+
+// supportTicketsDDL holds the unified first-party support chat and ticketing
+// tables. Unversioned and additive so older gateways safely ignore them.
+const supportTicketsDDL = `
+CREATE TABLE IF NOT EXISTS support_tickets (
+	ticket_id TEXT PRIMARY KEY,
+	account_id TEXT NOT NULL DEFAULT '',
+	visitor_token_hash TEXT NOT NULL DEFAULT '',
+	visitor_email TEXT NOT NULL DEFAULT '',
+	channel TEXT NOT NULL CHECK (channel IN ('web_chat', 'console_chat', 'console_ticket', 'email')),
+	category TEXT NOT NULL CHECK (category IN ('billing', 'plans', 'api_error', 'account_keys', 'general', 'other')),
+	subject TEXT NOT NULL,
+	status TEXT NOT NULL CHECK (status IN ('open', 'waiting_on_user', 'escalated', 'resolved', 'closed')),
+	priority TEXT NOT NULL DEFAULT 'normal' CHECK (priority IN ('low', 'normal', 'high', 'urgent')),
+	handler_mode TEXT NOT NULL DEFAULT 'agent_copilot' CHECK (handler_mode IN ('agent_auto', 'agent_copilot', 'human_only')),
+	attached_request_id TEXT NOT NULL DEFAULT '',
+	source_page TEXT NOT NULL DEFAULT '',
+	last_user_activity_at TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL,
+	closed_at TEXT NOT NULL DEFAULT '',
+	CHECK (account_id != '' OR visitor_token_hash != '')
+);
+
+CREATE INDEX IF NOT EXISTS idx_support_tickets_account_updated ON support_tickets(account_id, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_support_tickets_visitor_updated ON support_tickets(visitor_token_hash, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_support_tickets_status_updated ON support_tickets(status, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS support_ticket_messages (
+	message_id TEXT PRIMARY KEY,
+	ticket_id TEXT NOT NULL REFERENCES support_tickets(ticket_id),
+	sender_role TEXT NOT NULL CHECK (sender_role IN ('user', 'agent', 'operator')),
+	sender_label TEXT NOT NULL DEFAULT '',
+	body TEXT NOT NULL,
+	is_internal_note INTEGER NOT NULL DEFAULT 0 CHECK (is_internal_note IN (0, 1)),
+	created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_support_messages_ticket_created ON support_ticket_messages(ticket_id, created_at ASC, message_id ASC);
+`

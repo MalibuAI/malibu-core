@@ -42,6 +42,7 @@ type Config struct {
 	RouterBackend RouterBackendConfig `yaml:"router_backend"`
 	RuntimePolicy RuntimePolicyConfig `yaml:"runtime_policy"`
 	Notifications NotificationsConfig `yaml:"notifications"`
+	Support       SupportConfig       `yaml:"support"`
 	// SellerMarketplace is the SPEC-056 seller marketplace (off by default).
 	SellerMarketplace SellerMarketplaceConfig `yaml:"seller_marketplace"`
 }
@@ -1148,6 +1149,7 @@ func Default() Config {
 			MaxLivePerSubnet:          20,
 		}},
 		Notifications: DefaultNotificationsConfig(),
+		Support:       DefaultSupportConfig(),
 		RouterBackend: RouterBackendConfig{
 			Enabled:                 false,
 			TimeoutSeconds:          120,
@@ -1302,6 +1304,9 @@ func (c *Config) resolveEnv() error {
 	if err := c.Notifications.resolveEnv(); err != nil {
 		return err
 	}
+	if err := c.Support.resolveEnv(); err != nil {
+		return err
+	}
 	if err := c.SellerMarketplace.resolveEnv(); err != nil {
 		return err
 	}
@@ -1385,6 +1390,9 @@ func resolveEnvValue(field, v string) (string, error) {
 
 func (c Config) Validate() error {
 	if err := c.Notifications.validate(); err != nil {
+		return err
+	}
+	if err := c.Support.validate(); err != nil {
 		return err
 	}
 	if err := c.SellerMarketplace.validate(); err != nil {

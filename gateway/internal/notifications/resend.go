@@ -23,6 +23,9 @@ type Message struct {
 	// IdempotencyKey lets the provider drop a duplicate of a send it already
 	// accepted (Resend keeps keys for 24 hours).
 	IdempotencyKey string
+	// Transactional marks one-to-one emails (such as support ticket replies)
+	// that omit RFC 8058 bulk List-Unsubscribe headers.
+	Transactional bool
 }
 
 // Sender delivers a Message and returns the provider's message id.
@@ -69,17 +72,29 @@ type resendRequest struct {
 	HTML    string            `json:"html"`
 	Text    string            `json:"text"`
 	ReplyTo string            `json:"reply_to,omitempty"`
-	Headers map[string]string `json:"headers"`
+	Headers map[string]string `json:"headers,omitempty"`
 }
 
 // BuildResendRequest returns the JSON body and headers of a Resend send.
 // Exported for tests.
 func (c ResendClient) BuildResendRequest(msg Message) ([]byte, http.Header, error) {
-	if msg.To == "" || msg.Subject == "" || msg.HTML == "" || msg.Text == "" || msg.UnsubscribeURL == "" || msg.IdempotencyKey == "" {
+	if msg.To == "" || msg.Subject == "" || msg.HTML == "" || msg.Text == "" || msg.IdempotencyKey == "" {
 		return nil, nil, errors.New("email message incomplete")
 	}
-	if strings.ContainsAny(msg.UnsubscribeURL, "<>\r\n ") {
-		return nil, nil, errors.New("unsubscribe url not header safe")
+	if !msg.Transactional && msg.UnsubscribeURL == "" {
+		return nil, nil, errors.New("email message incomplete")
+	}
+	var headers map[string]string
+	if msg.UnsubscribeURL != "" {
+		if strings.ContainsAny(msg.UnsubscribeURL, "<>\r\n ") {
+			return nil, nil, errors.New("unsubscribe url not header safe")
+		}
+		headers = map[string]string{
+			// RFC 8058 one-click unsubscribe; required by Gmail and Yahoo
+			// for bulk senders.
+			"List-Unsubscribe":      "<" + msg.UnsubscribeURL + ">",
+			"List-Unsubscribe-Post": "List-Unsubscribe=One-Click",
+		}
 	}
 	body, err := json.Marshal(resendRequest{
 		From:    c.From,
@@ -88,12 +103,7 @@ func (c ResendClient) BuildResendRequest(msg Message) ([]byte, http.Header, erro
 		HTML:    msg.HTML,
 		Text:    msg.Text,
 		ReplyTo: c.ReplyTo,
-		Headers: map[string]string{
-			// RFC 8058 one-click unsubscribe; required by Gmail and Yahoo
-			// for bulk senders.
-			"List-Unsubscribe":      "<" + msg.UnsubscribeURL + ">",
-			"List-Unsubscribe-Post": "List-Unsubscribe=One-Click",
-		},
+		Headers: headers,
 	})
 	if err != nil {
 		return nil, nil, err
@@ -123,7 +133,12 @@ func (c ResendClient) Send(ctx context.Context, msg Message) (string, error) {
 	}
 	client := c.Client
 	if client == nil {
-		client = &http.Client{Timeout: resendTimeout}
+		client = &http.Client{
+			Timeout: resendTimeout,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
 	}
 	var lastErr error
 	for attempt := 0; attempt < resendMaxAttempts; attempt++ {

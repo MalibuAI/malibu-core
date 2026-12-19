@@ -58,4 +58,9 @@ var (
 	// ErrEmailAccountExists: SPEC-006-R031 instant signup never mints a key
 	// for an email any account already carries.
 	ErrEmailAccountExists = errors.New("an account already carries this email")
+	// Support ticket & chat errors.
+	ErrSupportOpenLimitReached    = errors.New("open support ticket limit reached")
+	ErrSupportMessageLimitReached = errors.New("support ticket message limit reached")
+	ErrSupportTicketClosed        = errors.New("support ticket is closed")
+	ErrSupportHumanTakeover       = errors.New("support ticket is under human takeover")
 )

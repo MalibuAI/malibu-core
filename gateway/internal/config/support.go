@@ -1,0 +1,103 @@
+package config
+
+import (
+	"fmt"
+	"net/url"
+	"strings"
+)
+
+// SupportConfig configures first-party support chat and ticket webhooks.
+// Webhooks stay off until webhook_url is configured.
+type SupportConfig struct {
+	// WebhookURL receives signed metadata-only events when tickets are
+	// created or updated. Normally set directly or via env:MALIBU_SUPPORT_WEBHOOK_URL.
+	WebhookURL string `yaml:"webhook_url"`
+	// WebhookSecret signs outgoing webhook payloads with HMAC-SHA256.
+	// Required whenever webhook_url is set. Normally env:MALIBU_SUPPORT_WEBHOOK_SECRET.
+	WebhookSecret string `yaml:"webhook_secret"`
+	// AgentToken is a narrowly scoped bearer that authorizes only the
+	// /admin/tickets* routes as sender_role="agent" (it cannot impersonate
+	// operators or clear human_only locks). Normally env:MALIBU_SUPPORT_AGENT_TOKEN.
+	AgentToken string `yaml:"agent_token"`
+	// DefaultHandlerMode controls initial routing for new tickets:
+	// "agent_copilot" (default), "agent_auto", or "human_only".
+	DefaultHandlerMode string `yaml:"default_handler_mode"`
+	// ConsoleBaseURL is used in reply notification emails to link back to
+	// the user's ticket thread.
+	ConsoleBaseURL string `yaml:"console_base_url"`
+}
+
+// MinSupportWebhookSecretBytes is the shortest accepted support webhook HMAC secret.
+const MinSupportWebhookSecretBytes = 32
+
+func DefaultSupportConfig() SupportConfig {
+	return SupportConfig{
+		DefaultHandlerMode: "agent_copilot",
+		ConsoleBaseURL:     "https://malibu.tech/console/tickets",
+	}
+}
+
+func (s *SupportConfig) resolveEnv() error {
+	if s.AgentToken != "" {
+		v, err := resolveEnvValue("support.agent_token", s.AgentToken)
+		if err != nil {
+			return err
+		}
+		s.AgentToken = strings.TrimSpace(v)
+	}
+	if s.WebhookURL != "" {
+		v, err := resolveEnvValue("support.webhook_url", s.WebhookURL)
+		if err != nil {
+			return err
+		}
+		s.WebhookURL = strings.TrimSpace(v)
+	}
+	if s.WebhookURL == "" {
+		if strings.HasPrefix(s.WebhookSecret, "env:") {
+			s.WebhookSecret = ""
+		}
+		return nil
+	}
+	if s.WebhookSecret != "" {
+		v, err := resolveEnvValue("support.webhook_secret", s.WebhookSecret)
+		if err != nil {
+			return err
+		}
+		s.WebhookSecret = strings.TrimSpace(v)
+	}
+	return nil
+}
+
+func (s SupportConfig) validate() error {
+	switch s.DefaultHandlerMode {
+	case "", "agent_copilot", "agent_auto", "human_only":
+	default:
+		return fmt.Errorf("support.default_handler_mode must be agent_copilot, agent_auto, or human_only")
+	}
+	if s.AgentToken != "" && !strings.HasPrefix(s.AgentToken, "env:") && len(s.AgentToken) < MinSupportWebhookSecretBytes {
+		return fmt.Errorf("support.agent_token must be at least %d bytes", MinSupportWebhookSecretBytes)
+	}
+	if s.ConsoleBaseURL != "" {
+		if err := requireHTTPSURL("support.console_base_url", s.ConsoleBaseURL); err != nil {
+			return err
+		}
+	}
+	if strings.TrimSpace(s.WebhookURL) == "" || strings.HasPrefix(s.WebhookURL, "env:") {
+		return nil
+	}
+	parsed, err := url.Parse(s.WebhookURL)
+	if err != nil || parsed.Host == "" {
+		return fmt.Errorf("support.webhook_url must be a valid URL")
+	}
+	if parsed.User != nil || parsed.Fragment != "" {
+		return fmt.Errorf("support.webhook_url must not contain userinfo or fragments")
+	}
+	host := strings.ToLower(parsed.Hostname())
+	if parsed.Scheme != "https" && !(parsed.Scheme == "http" && (host == "127.0.0.1" || host == "::1")) {
+		return fmt.Errorf("support.webhook_url must use https (http allowed only for 127.0.0.1 or ::1)")
+	}
+	if !strings.HasPrefix(s.WebhookSecret, "env:") && len(s.WebhookSecret) < MinSupportWebhookSecretBytes {
+		return fmt.Errorf("support.webhook_secret must be at least %d bytes when support.webhook_url is set", MinSupportWebhookSecretBytes)
+	}
+	return nil
+}

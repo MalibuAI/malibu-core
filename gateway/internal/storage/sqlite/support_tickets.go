@@ -1,0 +1,795 @@
+package sqlite
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"strings"
+	"time"
+
+	"github.com/augstar/macprovider-gateway/internal/storage"
+)
+
+const supportMaxListLimit = 200
+
+const supportTimeLayout = "2006-01-02T15:04:05.000000000Z"
+
+func encodeSupportTime(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return t.UTC().Format(supportTimeLayout)
+}
+
+func decodeSupportTime(raw string) time.Time {
+	if raw == "" {
+		return time.Time{}
+	}
+	t, err := time.Parse(time.RFC3339Nano, raw)
+	if err != nil {
+		return decodeTime(raw)
+	}
+	return t.UTC()
+}
+
+func clampSupportLimit(limit int) int {
+	if limit <= 0 {
+		return 50
+	}
+	if limit > supportMaxListLimit {
+		return supportMaxListLimit
+	}
+	return limit
+}
+
+type supportRowScanner interface {
+	Scan(dest ...any) error
+}
+
+func scanSupportTicket(row supportRowScanner) (storage.SupportTicket, error) {
+	var t storage.SupportTicket
+	var lastUser, createdAt, updatedAt, closedAt string
+	err := row.Scan(
+		&t.TicketID,
+		&t.AccountID,
+		&t.VisitorTokenHash,
+		&t.VisitorEmail,
+		&t.Channel,
+		&t.Category,
+		&t.Subject,
+		&t.Status,
+		&t.Priority,
+		&t.HandlerMode,
+		&t.AttachedRequestID,
+		&t.SourcePage,
+		&lastUser,
+		&createdAt,
+		&updatedAt,
+		&closedAt,
+	)
+	if err != nil {
+		return storage.SupportTicket{}, err
+	}
+	t.LastUserActivity = decodeSupportTime(lastUser)
+	t.CreatedAt = decodeSupportTime(createdAt)
+	t.UpdatedAt = decodeSupportTime(updatedAt)
+	t.ClosedAt = decodeSupportTime(closedAt)
+	return t, nil
+}
+
+func scanSupportTicketSummary(row supportRowScanner) (storage.SupportTicketSummary, error) {
+	var s storage.SupportTicketSummary
+	var createdAt, updatedAt, closedAt string
+	err := row.Scan(
+		&s.TicketID,
+		&s.AccountID,
+		&s.VisitorEmail,
+		&s.Channel,
+		&s.Category,
+		&s.Subject,
+		&s.Status,
+		&s.Priority,
+		&s.HandlerMode,
+		&s.AttachedRequestID,
+		&s.SourcePage,
+		&s.MessageCount,
+		&s.LastSenderRole,
+		&createdAt,
+		&updatedAt,
+		&closedAt,
+	)
+	if err != nil {
+		return storage.SupportTicketSummary{}, err
+	}
+	s.CreatedAt = decodeSupportTime(createdAt)
+	s.UpdatedAt = decodeSupportTime(updatedAt)
+	s.ClosedAt = decodeSupportTime(closedAt)
+	return s, nil
+}
+
+func scanSupportMessages(rows *sql.Rows) ([]storage.SupportTicketMessage, error) {
+	defer rows.Close()
+	out := make([]storage.SupportTicketMessage, 0, 8)
+	for rows.Next() {
+		var m storage.SupportTicketMessage
+		var internalInt int
+		var createdAt string
+		if err := rows.Scan(&m.MessageID, &m.TicketID, &m.SenderRole, &m.SenderLabel, &m.Body, &internalInt, &createdAt); err != nil {
+			return nil, err
+		}
+		m.IsInternalNote = internalInt != 0
+		m.CreatedAt = decodeSupportTime(createdAt)
+		out = append(out, m)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+const supportTicketColumns = `ticket_id, account_id, visitor_token_hash, visitor_email, channel, category, subject, status, priority, handler_mode, attached_request_id, source_page, last_user_activity_at, created_at, updated_at, closed_at`
+
+func (s *Store) CreateSupportTicket(ctx context.Context, ticket storage.SupportTicket, firstMsg storage.SupportTicketMessage, maxOpenPerAccount int) error {
+	tx, err := s.beginImmediate(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	if maxOpenPerAccount > 0 && ticket.AccountID != "" {
+		var openCount int
+		err := tx.QueryRowContext(ctx, `
+			SELECT COUNT(*) FROM support_tickets
+			WHERE account_id = ? AND status IN ('open', 'waiting_on_user', 'escalated')
+		`, ticket.AccountID).Scan(&openCount)
+		if err != nil {
+			return err
+		}
+		if openCount >= maxOpenPerAccount {
+			return storage.ErrSupportOpenLimitReached
+		}
+	}
+
+	if ticket.Priority == "" {
+		ticket.Priority = "normal"
+	}
+	if ticket.HandlerMode == "" {
+		ticket.HandlerMode = "agent_copilot"
+	}
+	if ticket.Status == "" {
+		ticket.Status = "open"
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO support_tickets (`+supportTicketColumns+`)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`,
+		ticket.TicketID,
+		ticket.AccountID,
+		ticket.VisitorTokenHash,
+		ticket.VisitorEmail,
+		ticket.Channel,
+		ticket.Category,
+		ticket.Subject,
+		ticket.Status,
+		ticket.Priority,
+		ticket.HandlerMode,
+		ticket.AttachedRequestID,
+		ticket.SourcePage,
+		encodeSupportTime(ticket.LastUserActivity),
+		encodeSupportTime(ticket.CreatedAt),
+		encodeSupportTime(ticket.UpdatedAt),
+		encodeSupportTime(ticket.ClosedAt),
+	); err != nil {
+		return err
+	}
+
+	internalInt := 0
+	if firstMsg.IsInternalNote {
+		internalInt = 1
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO support_ticket_messages (message_id, ticket_id, sender_role, sender_label, body, is_internal_note, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
+	`,
+		firstMsg.MessageID,
+		ticket.TicketID,
+		firstMsg.SenderRole,
+		firstMsg.SenderLabel,
+		firstMsg.Body,
+		internalInt,
+		encodeSupportTime(firstMsg.CreatedAt),
+	); err != nil {
+		return err
+	}
+
+	return tx.Commit()
+}
+
+func (s *Store) ListSupportTicketsByAccount(ctx context.Context, accountID, statusFilter string, limit int) ([]storage.SupportTicketSummary, error) {
+	if accountID == "" {
+		return []storage.SupportTicketSummary{}, nil
+	}
+	limit = clampSupportLimit(limit)
+	var args []any
+	where := `WHERE t.account_id = ?`
+	args = append(args, accountID)
+	switch statusFilter {
+	case "active":
+		where += ` AND t.status IN ('open', 'waiting_on_user', 'escalated')`
+	case "resolved":
+		where += ` AND t.status IN ('resolved', 'closed')`
+	case "open", "waiting_on_user", "escalated", "closed":
+		where += ` AND t.status = ?`
+		args = append(args, statusFilter)
+	}
+	args = append(args, limit)
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT
+			t.ticket_id, t.account_id, t.visitor_email, t.channel, t.category, t.subject,
+			t.status, t.priority, t.handler_mode, t.attached_request_id, t.source_page,
+			(SELECT COUNT(*) FROM support_ticket_messages m WHERE m.ticket_id = t.ticket_id AND m.is_internal_note = 0) AS message_count,
+			COALESCE((SELECT m2.sender_role FROM support_ticket_messages m2 WHERE m2.ticket_id = t.ticket_id AND m2.is_internal_note = 0 ORDER BY m2.created_at DESC, m2.message_id DESC LIMIT 1), '') AS last_sender_role,
+			t.created_at, t.updated_at, t.closed_at
+		FROM support_tickets t
+		`+where+`
+		ORDER BY t.updated_at DESC, t.ticket_id DESC
+		LIMIT ?
+	`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]storage.SupportTicketSummary, 0, 16)
+	for rows.Next() {
+		item, err := scanSupportTicketSummary(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) GetSupportTicketByAccount(ctx context.Context, ticketID, accountID string) (storage.SupportTicket, []storage.SupportTicketMessage, error) {
+	if ticketID == "" || accountID == "" {
+		return storage.SupportTicket{}, nil, storage.ErrNotFound
+	}
+	ticket, err := scanSupportTicket(s.db.QueryRowContext(ctx, `
+		SELECT `+supportTicketColumns+`
+		FROM support_tickets
+		WHERE ticket_id = ? AND account_id = ?
+	`, ticketID, accountID))
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return storage.SupportTicket{}, nil, storage.ErrNotFound
+		}
+		return storage.SupportTicket{}, nil, err
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT message_id, ticket_id, sender_role, sender_label, body, is_internal_note, created_at
+		FROM support_ticket_messages
+		WHERE ticket_id = ? AND is_internal_note = 0
+		ORDER BY created_at ASC, message_id ASC
+	`, ticketID)
+	if err != nil {
+		return storage.SupportTicket{}, nil, err
+	}
+	msgs, err := scanSupportMessages(rows)
+	if err != nil {
+		return storage.SupportTicket{}, nil, err
+	}
+	return ticket, msgs, nil
+}
+
+func (s *Store) GetSupportTicketByVisitorHash(ctx context.Context, ticketID, visitorTokenHash string) (storage.SupportTicket, []storage.SupportTicketMessage, error) {
+	if ticketID == "" || visitorTokenHash == "" {
+		return storage.SupportTicket{}, nil, storage.ErrNotFound
+	}
+	ticket, err := scanSupportTicket(s.db.QueryRowContext(ctx, `
+		SELECT `+supportTicketColumns+`
+		FROM support_tickets
+		WHERE ticket_id = ? AND visitor_token_hash = ? AND visitor_token_hash != '' AND account_id = ''
+	`, ticketID, visitorTokenHash))
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return storage.SupportTicket{}, nil, storage.ErrNotFound
+		}
+		return storage.SupportTicket{}, nil, err
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT message_id, ticket_id, sender_role, sender_label, body, is_internal_note, created_at
+		FROM support_ticket_messages
+		WHERE ticket_id = ? AND is_internal_note = 0
+		ORDER BY created_at ASC, message_id ASC
+	`, ticketID)
+	if err != nil {
+		return storage.SupportTicket{}, nil, err
+	}
+	msgs, err := scanSupportMessages(rows)
+	if err != nil {
+		return storage.SupportTicket{}, nil, err
+	}
+	return ticket, msgs, nil
+}
+
+func (s *Store) AppendSupportUserMessage(ctx context.Context, p storage.SupportUserMessageParams) (storage.SupportTicket, storage.SupportTicketMessage, error) {
+	if p.TicketID == "" || (p.AccountID == "" && p.VisitorTokenHash == "") {
+		return storage.SupportTicket{}, storage.SupportTicketMessage{}, storage.ErrNotFound
+	}
+	tx, err := s.beginImmediate(ctx)
+	if err != nil {
+		return storage.SupportTicket{}, storage.SupportTicketMessage{}, err
+	}
+	defer tx.Rollback()
+
+	var row *sql.Row
+	if p.AccountID != "" {
+		row = tx.QueryRowContext(ctx, `
+			SELECT `+supportTicketColumns+`
+			FROM support_tickets
+			WHERE ticket_id = ? AND account_id = ?
+		`, p.TicketID, p.AccountID)
+	} else {
+		row = tx.QueryRowContext(ctx, `
+			SELECT `+supportTicketColumns+`
+			FROM support_tickets
+			WHERE ticket_id = ? AND visitor_token_hash = ? AND visitor_token_hash != '' AND account_id = ''
+		`, p.TicketID, p.VisitorTokenHash)
+	}
+	ticket, err := scanSupportTicket(row)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return storage.SupportTicket{}, storage.SupportTicketMessage{}, storage.ErrNotFound
+		}
+		return storage.SupportTicket{}, storage.SupportTicketMessage{}, err
+	}
+	if ticket.Status == "closed" {
+		return storage.SupportTicket{}, storage.SupportTicketMessage{}, storage.ErrSupportTicketClosed
+	}
+
+	if p.MaxUserMessages > 0 {
+		var userCount int
+		if err := tx.QueryRowContext(ctx, `
+			SELECT COUNT(*) FROM support_ticket_messages
+			WHERE ticket_id = ? AND sender_role = 'user' AND is_internal_note = 0
+		`, p.TicketID).Scan(&userCount); err != nil {
+			return storage.SupportTicket{}, storage.SupportTicketMessage{}, err
+		}
+		if userCount >= p.MaxUserMessages {
+			return storage.SupportTicket{}, storage.SupportTicketMessage{}, storage.ErrSupportMessageLimitReached
+		}
+	}
+
+	msg := p.Message
+	msg.TicketID = ticket.TicketID
+	msg.SenderRole = "user"
+	msg.IsInternalNote = false
+	if msg.CreatedAt.IsZero() {
+		msg.CreatedAt = p.Now.UTC()
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO support_ticket_messages (message_id, ticket_id, sender_role, sender_label, body, is_internal_note, created_at)
+		VALUES (?, ?, 'user', ?, ?, 0, ?)
+	`, msg.MessageID, msg.TicketID, msg.SenderLabel, msg.Body, encodeSupportTime(msg.CreatedAt)); err != nil {
+		return storage.SupportTicket{}, storage.SupportTicketMessage{}, err
+	}
+
+	nextStatus := ticket.Status
+	if ticket.Status == "waiting_on_user" || ticket.Status == "resolved" {
+		if ticket.Status == "resolved" && p.MaxOpenPerAccount > 0 && ticket.AccountID != "" {
+			var openCount int
+			if err := tx.QueryRowContext(ctx, `
+				SELECT COUNT(*) FROM support_tickets
+				WHERE account_id = ? AND status IN ('open', 'waiting_on_user', 'escalated')
+			`, ticket.AccountID).Scan(&openCount); err != nil {
+				return storage.SupportTicket{}, storage.SupportTicketMessage{}, err
+			}
+			if openCount >= p.MaxOpenPerAccount {
+				return storage.SupportTicket{}, storage.SupportTicketMessage{}, storage.ErrSupportOpenLimitReached
+			}
+		}
+		nextStatus = "open"
+	}
+	nextEmail := ticket.VisitorEmail
+	if p.VisitorEmail != "" && ticket.AccountID == "" {
+		nextEmail = p.VisitorEmail
+	}
+	nowUTC := p.Now.UTC()
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE support_tickets
+		SET status = ?, visitor_email = ?, last_user_activity_at = ?, updated_at = ?
+		WHERE ticket_id = ?
+	`, nextStatus, nextEmail, encodeSupportTime(nowUTC), encodeSupportTime(nowUTC), ticket.TicketID); err != nil {
+		return storage.SupportTicket{}, storage.SupportTicketMessage{}, err
+	}
+
+	ticket.Status = nextStatus
+	ticket.VisitorEmail = nextEmail
+	ticket.LastUserActivity = nowUTC
+	ticket.UpdatedAt = nowUTC
+
+	if err := tx.Commit(); err != nil {
+		return storage.SupportTicket{}, storage.SupportTicketMessage{}, err
+	}
+	return ticket, msg, nil
+}
+
+func (s *Store) CloseSupportTicket(ctx context.Context, ticketID, accountID, visitorTokenHash string, now time.Time) (storage.SupportTicket, bool, error) {
+	if ticketID == "" || (accountID == "" && visitorTokenHash == "") {
+		return storage.SupportTicket{}, false, storage.ErrNotFound
+	}
+	tx, err := s.beginImmediate(ctx)
+	if err != nil {
+		return storage.SupportTicket{}, false, err
+	}
+	defer tx.Rollback()
+
+	var row *sql.Row
+	if accountID != "" {
+		row = tx.QueryRowContext(ctx, `
+			SELECT `+supportTicketColumns+`
+			FROM support_tickets
+			WHERE ticket_id = ? AND account_id = ?
+		`, ticketID, accountID)
+	} else {
+		row = tx.QueryRowContext(ctx, `
+			SELECT `+supportTicketColumns+`
+			FROM support_tickets
+			WHERE ticket_id = ? AND visitor_token_hash = ? AND visitor_token_hash != '' AND account_id = ''
+		`, ticketID, visitorTokenHash)
+	}
+	ticket, err := scanSupportTicket(row)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return storage.SupportTicket{}, false, storage.ErrNotFound
+		}
+		return storage.SupportTicket{}, false, err
+	}
+	changed := false
+	nowUTC := now.UTC()
+	if ticket.Status != "closed" {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE support_tickets
+			SET status = 'closed', closed_at = ?, updated_at = ?
+			WHERE ticket_id = ?
+		`, encodeSupportTime(nowUTC), encodeSupportTime(nowUTC), ticket.TicketID); err != nil {
+			return storage.SupportTicket{}, false, err
+		}
+		ticket.Status = "closed"
+		ticket.ClosedAt = nowUTC
+		ticket.UpdatedAt = nowUTC
+		changed = true
+	}
+	if err := tx.Commit(); err != nil {
+		return storage.SupportTicket{}, false, err
+	}
+	return ticket, changed, nil
+}
+
+func (s *Store) ClaimVisitorSupportTicket(ctx context.Context, ticketID, visitorTokenHash, accountID string, maxOpenPerAccount int, now time.Time) (storage.SupportTicket, bool, error) {
+	if ticketID == "" || visitorTokenHash == "" || accountID == "" {
+		return storage.SupportTicket{}, false, storage.ErrNotFound
+	}
+	tx, err := s.beginImmediate(ctx)
+	if err != nil {
+		return storage.SupportTicket{}, false, err
+	}
+	defer tx.Rollback()
+
+	ticket, err := scanSupportTicket(tx.QueryRowContext(ctx, `
+		SELECT `+supportTicketColumns+`
+		FROM support_tickets
+		WHERE ticket_id = ? AND visitor_token_hash = ? AND visitor_token_hash != '' AND (account_id = '' OR account_id = ?)
+	`, ticketID, visitorTokenHash, accountID))
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return storage.SupportTicket{}, false, storage.ErrNotFound
+		}
+		return storage.SupportTicket{}, false, err
+	}
+	changed := false
+	if ticket.AccountID == "" {
+		if ticket.Status == "closed" {
+			return storage.SupportTicket{}, false, storage.ErrSupportTicketClosed
+		}
+		isActive := ticket.Status == "open" || ticket.Status == "waiting_on_user" || ticket.Status == "escalated"
+		if isActive && maxOpenPerAccount > 0 {
+			var openCount int
+			if err := tx.QueryRowContext(ctx, `
+				SELECT COUNT(*) FROM support_tickets
+				WHERE account_id = ? AND status IN ('open', 'waiting_on_user', 'escalated')
+			`, accountID).Scan(&openCount); err != nil {
+				return storage.SupportTicket{}, false, err
+			}
+			if openCount >= maxOpenPerAccount {
+				return storage.SupportTicket{}, false, storage.ErrSupportOpenLimitReached
+			}
+		}
+		nowUTC := now.UTC()
+		// Clear unverified visitor_email and revoke visitor_token_hash on claim
+		// so post-claim private replies can never email an attacker-supplied
+		// address and the anonymous token can never be replayed.
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE support_tickets
+			SET account_id = ?, visitor_email = '', visitor_token_hash = '', updated_at = ?
+			WHERE ticket_id = ? AND account_id = ''
+		`, accountID, encodeSupportTime(nowUTC), ticket.TicketID); err != nil {
+			return storage.SupportTicket{}, false, err
+		}
+		ticket.AccountID = accountID
+		ticket.VisitorEmail = ""
+		ticket.VisitorTokenHash = ""
+		ticket.UpdatedAt = nowUTC
+		changed = true
+	}
+	if err := tx.Commit(); err != nil {
+		return storage.SupportTicket{}, false, err
+	}
+	return ticket, changed, nil
+}
+
+func (s *Store) AdminListSupportTickets(ctx context.Context, filter storage.SupportTicketAdminFilter) ([]storage.SupportTicketSummary, error) {
+	limit := clampSupportLimit(filter.Limit)
+	var clauses []string
+	var args []any
+	if filter.Status != "" {
+		clauses = append(clauses, "t.status = ?")
+		args = append(args, filter.Status)
+	}
+	if filter.Category != "" {
+		clauses = append(clauses, "t.category = ?")
+		args = append(args, filter.Category)
+	}
+	if filter.Channel != "" {
+		clauses = append(clauses, "t.channel = ?")
+		args = append(args, filter.Channel)
+	}
+	if filter.HandlerMode != "" {
+		clauses = append(clauses, "t.handler_mode = ?")
+		args = append(args, filter.HandlerMode)
+	}
+	if filter.AccountID != "" {
+		clauses = append(clauses, "t.account_id = ?")
+		args = append(args, filter.AccountID)
+	}
+	where := ""
+	if len(clauses) > 0 {
+		where = "WHERE " + strings.Join(clauses, " AND ")
+	}
+	args = append(args, limit)
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT
+			t.ticket_id, t.account_id, t.visitor_email, t.channel, t.category, t.subject,
+			t.status, t.priority, t.handler_mode, t.attached_request_id, t.source_page,
+			(SELECT COUNT(*) FROM support_ticket_messages m WHERE m.ticket_id = t.ticket_id AND m.is_internal_note = 0) AS message_count,
+			COALESCE((SELECT m2.sender_role FROM support_ticket_messages m2 WHERE m2.ticket_id = t.ticket_id AND m2.is_internal_note = 0 ORDER BY m2.created_at DESC, m2.message_id DESC LIMIT 1), '') AS last_sender_role,
+			t.created_at, t.updated_at, t.closed_at
+		FROM support_tickets t
+		`+where+`
+		ORDER BY t.updated_at DESC, t.ticket_id DESC
+		LIMIT ?
+	`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]storage.SupportTicketSummary, 0, 32)
+	for rows.Next() {
+		item, err := scanSupportTicketSummary(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, item)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) AdminGetSupportTicket(ctx context.Context, ticketID string) (storage.SupportTicket, []storage.SupportTicketMessage, error) {
+	if ticketID == "" {
+		return storage.SupportTicket{}, nil, storage.ErrNotFound
+	}
+	ticket, err := scanSupportTicket(s.db.QueryRowContext(ctx, `
+		SELECT `+supportTicketColumns+`
+		FROM support_tickets
+		WHERE ticket_id = ?
+	`, ticketID))
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return storage.SupportTicket{}, nil, storage.ErrNotFound
+		}
+		return storage.SupportTicket{}, nil, err
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT message_id, ticket_id, sender_role, sender_label, body, is_internal_note, created_at
+		FROM support_ticket_messages
+		WHERE ticket_id = ?
+		ORDER BY created_at ASC, message_id ASC
+	`, ticketID)
+	if err != nil {
+		return storage.SupportTicket{}, nil, err
+	}
+	msgs, err := scanSupportMessages(rows)
+	if err != nil {
+		return storage.SupportTicket{}, nil, err
+	}
+	return ticket, msgs, nil
+}
+
+func (s *Store) AdminReplySupportTicket(ctx context.Context, p storage.SupportAdminReplyParams) (storage.SupportTicket, storage.SupportTicketMessage, error) {
+	if p.TicketID == "" {
+		return storage.SupportTicket{}, storage.SupportTicketMessage{}, storage.ErrNotFound
+	}
+	tx, err := s.beginImmediate(ctx)
+	if err != nil {
+		return storage.SupportTicket{}, storage.SupportTicketMessage{}, err
+	}
+	defer tx.Rollback()
+
+	ticket, err := scanSupportTicket(tx.QueryRowContext(ctx, `
+		SELECT `+supportTicketColumns+`
+		FROM support_tickets
+		WHERE ticket_id = ?
+	`, p.TicketID))
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return storage.SupportTicket{}, storage.SupportTicketMessage{}, storage.ErrNotFound
+		}
+		return storage.SupportTicket{}, storage.SupportTicketMessage{}, err
+	}
+	if p.Message.SenderRole == "agent" && (ticket.HandlerMode == "human_only" || ticket.Status == "escalated") {
+		return storage.SupportTicket{}, storage.SupportTicketMessage{}, storage.ErrSupportHumanTakeover
+	}
+	if p.Message.SenderRole == "agent" && ticket.Status == "closed" {
+		return storage.SupportTicket{}, storage.SupportTicketMessage{}, storage.ErrSupportTicketClosed
+	}
+
+	msg := p.Message
+	msg.TicketID = ticket.TicketID
+	msg.IsInternalNote = false
+	if msg.CreatedAt.IsZero() {
+		msg.CreatedAt = p.Now.UTC()
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO support_ticket_messages (message_id, ticket_id, sender_role, sender_label, body, is_internal_note, created_at)
+		VALUES (?, ?, ?, ?, ?, 0, ?)
+	`, msg.MessageID, msg.TicketID, msg.SenderRole, msg.SenderLabel, msg.Body, encodeSupportTime(msg.CreatedAt)); err != nil {
+		return storage.SupportTicket{}, storage.SupportTicketMessage{}, err
+	}
+
+	nextStatus := ticket.Status
+	if p.NextStatus != "" {
+		nextStatus = p.NextStatus
+	}
+	nextMode := ticket.HandlerMode
+	if p.SetHandlerMode != "" {
+		nextMode = p.SetHandlerMode
+	} else if msg.SenderRole == "operator" || p.NextStatus == "escalated" {
+		nextMode = "human_only"
+	}
+	nowUTC := p.Now.UTC()
+	closedAt := ticket.ClosedAt
+	if nextStatus == "closed" && closedAt.IsZero() {
+		closedAt = nowUTC
+	} else if p.NextStatus != "" && p.NextStatus != "closed" {
+		closedAt = time.Time{}
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE support_tickets
+		SET status = ?, handler_mode = ?, updated_at = ?, closed_at = ?
+		WHERE ticket_id = ?
+	`, nextStatus, nextMode, encodeSupportTime(nowUTC), encodeSupportTime(closedAt), ticket.TicketID); err != nil {
+		return storage.SupportTicket{}, storage.SupportTicketMessage{}, err
+	}
+
+	ticket.Status = nextStatus
+	ticket.HandlerMode = nextMode
+	ticket.UpdatedAt = nowUTC
+	ticket.ClosedAt = closedAt
+
+	if err := tx.Commit(); err != nil {
+		return storage.SupportTicket{}, storage.SupportTicketMessage{}, err
+	}
+	return ticket, msg, nil
+}
+
+func (s *Store) AdminPatchSupportTicket(ctx context.Context, p storage.SupportAdminPatchParams) (storage.SupportTicket, *storage.SupportTicketMessage, error) {
+	if p.TicketID == "" {
+		return storage.SupportTicket{}, nil, storage.ErrNotFound
+	}
+	tx, err := s.beginImmediate(ctx)
+	if err != nil {
+		return storage.SupportTicket{}, nil, err
+	}
+	defer tx.Rollback()
+
+	ticket, err := scanSupportTicket(tx.QueryRowContext(ctx, `
+		SELECT `+supportTicketColumns+`
+		FROM support_tickets
+		WHERE ticket_id = ?
+	`, p.TicketID))
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return storage.SupportTicket{}, nil, storage.ErrNotFound
+		}
+		return storage.SupportTicket{}, nil, err
+	}
+
+	if p.RequireOperatorForReopen && ticket.Status == "closed" && p.Status != "" && p.Status != "closed" {
+		return storage.SupportTicket{}, nil, storage.ErrSupportTicketClosed
+	}
+	if p.RequireOperatorForReopen && ticket.Status == "escalated" && p.Status != "" && p.Status != "escalated" {
+		return storage.SupportTicket{}, nil, storage.ErrSupportHumanTakeover
+	}
+	if p.RequireOperatorForReopen && ticket.HandlerMode == "human_only" &&
+		((p.HandlerMode != "" && p.HandlerMode != "human_only") || (p.Status != "" && p.Status != ticket.Status)) {
+		return storage.SupportTicket{}, nil, storage.ErrSupportHumanTakeover
+	}
+	nextStatus := ticket.Status
+	if p.Status != "" {
+		nextStatus = p.Status
+	}
+	nextPriority := ticket.Priority
+	if p.Priority != "" {
+		nextPriority = p.Priority
+	}
+	nextMode := ticket.HandlerMode
+	if p.HandlerMode != "" {
+		nextMode = p.HandlerMode
+	} else if p.Status == "escalated" {
+		nextMode = "human_only"
+	}
+	nextCategory := ticket.Category
+	if p.Category != "" {
+		nextCategory = p.Category
+	}
+	nowUTC := p.Now.UTC()
+	closedAt := ticket.ClosedAt
+	if nextStatus == "closed" && closedAt.IsZero() {
+		closedAt = nowUTC
+	} else if p.Status != "" && p.Status != "closed" {
+		closedAt = time.Time{}
+	}
+
+	var insertedNote *storage.SupportTicketMessage
+	if p.InternalNote != nil {
+		note := *p.InternalNote
+		note.TicketID = ticket.TicketID
+		note.IsInternalNote = true
+		if note.CreatedAt.IsZero() {
+			note.CreatedAt = nowUTC
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO support_ticket_messages (message_id, ticket_id, sender_role, sender_label, body, is_internal_note, created_at)
+			VALUES (?, ?, ?, ?, ?, 1, ?)
+		`, note.MessageID, note.TicketID, note.SenderRole, note.SenderLabel, note.Body, encodeSupportTime(note.CreatedAt)); err != nil {
+			return storage.SupportTicket{}, nil, err
+		}
+		insertedNote = &note
+	}
+
+	// Only bump buyer-visible updated_at when buyer-visible fields changed.
+	metadataChanged := p.Status != "" || p.Priority != "" || p.HandlerMode != "" || p.Category != ""
+	nextUpdatedAt := ticket.UpdatedAt
+	if metadataChanged {
+		nextUpdatedAt = nowUTC
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE support_tickets
+			SET status = ?, priority = ?, handler_mode = ?, category = ?, updated_at = ?, closed_at = ?
+			WHERE ticket_id = ?
+		`, nextStatus, nextPriority, nextMode, nextCategory, encodeSupportTime(nextUpdatedAt), encodeSupportTime(closedAt), ticket.TicketID); err != nil {
+			return storage.SupportTicket{}, nil, err
+		}
+	}
+
+	ticket.Status = nextStatus
+	ticket.Priority = nextPriority
+	ticket.HandlerMode = nextMode
+	ticket.Category = nextCategory
+	ticket.UpdatedAt = nextUpdatedAt
+	ticket.ClosedAt = closedAt
+
+	if err := tx.Commit(); err != nil {
+		return storage.SupportTicket{}, nil, err
+	}
+	return ticket, insertedNote, nil
+}

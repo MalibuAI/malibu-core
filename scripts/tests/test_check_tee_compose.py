@@ -1197,9 +1197,6 @@ class AttestedProdTest(unittest.TestCase):
         self.assertEqual(out.getvalue(), ctc.with_registry_login(ctc.DEFAULT_PRELAUNCH.read_text()))
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class ProdLockdownTest(unittest.TestCase):
     """Prod environments, mounts, scripts and escapes are exact (both modes)."""
@@ -1304,3 +1301,25 @@ class ProdLockdownTest(unittest.TestCase):
         doc = yaml.safe_load(ctc.DEFAULT_PROD_COMPOSE.read_text())
         doc["x-extra"] = {1: "a"}
         self.assertTrue(ctc.prod_canonical_sha256(doc, False).startswith("unhashable:"))
+
+    def test_registry_login_must_round_trip_exactly(self) -> None:
+        canonical = ctc.expected_prelaunch(ctc.DEFAULT_PROFILE.read_bytes())
+        self.assertEqual(canonical.count(ctc.REGISTRY_LOGIN_ANCHOR), 1)
+        login = ctc.with_registry_login(canonical)
+        variants = {
+            "extra anchor before the block": login.replace(
+                ctc.REGISTRY_LOGIN_ANCHOR, "unset -f malibu_fail\n" + ctc.REGISTRY_LOGIN_ANCHOR, 1),
+            "duplicated block": login + ctc.REGISTRY_LOGIN_BLOCK,
+        }
+        for label, text in variants.items():
+            with self.subTest(label):
+                self.assertNotEqual(text, login)
+                errs = ctc.check(yaml.safe_load(ctc.DEFAULT_COMPOSE.read_text()), ctc.DEFAULT_COMPOSE.read_text(),
+                                 yaml.safe_load(ctc.DEFAULT_OVERLAY.read_text()),
+                                 tomllib.loads(ctc.DEFAULT_PHALA.read_text()), text, ctc.DEFAULT_PROFILE.read_bytes(),
+                                 allow_registry_login=True)
+                self.assertTrue(errs, label)
+
+
+if __name__ == "__main__":
+    unittest.main()

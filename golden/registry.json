@@ -477,6 +477,7 @@
         "coordinator/internal/billing/prepaid_base_hd_test.go",
         "coordinator/internal/prepaid/base_hd_test.go",
         "coordinator/internal/prepaid/service_base_hd_test.go",
+        "gateway/internal/router/stripe_webhook_unavailable_test.go",
         "coordinator/internal/billing/golden_fuzz_test.go",
         "coordinator/internal/billing/golden_priority1_test.go",
         "coordinator/internal/billing/golden_priority3_payout_claim_test.go",
@@ -487,8 +488,7 @@
         "gateway/internal/router/media_videos_content_test.go",
         "gateway/internal/storage/sqlite/video_jobs_test.go",
         "test/integration/golden_media_images_e2e_test.go",
-        "test/integration/golden_media_videos_e2e_test.go",
-        "gateway/internal/router/stripe_webhook_unavailable_test.go"
+        "test/integration/golden_media_videos_e2e_test.go"
       ],
       "adrs": ["ADR-001", "ADR-002", "ADR-003", "ADR-004"],
       "external_owner_files": {

@@ -271,6 +271,20 @@ def attested_commits(compose_text: str) -> dict[str, list[str]]:
     return found
 
 
+def hidden_text_errors(compose_text: str) -> list[str]:
+    """Text forms that make parsed values differ from the lines these checks
+    read: YAML hex escapes, escaped line breaks joining a name, and extra
+    documents (Compose merges a second `---` document)."""
+    errors: list[str] = []
+    if re.search(r"\\[xuU]", compose_text):
+        errors.append("docker-compose.prod.yaml (attested): no \\x, \\u or \\U escapes")
+    if re.search(r"^(---|\.\.\.)", compose_text, re.M):
+        errors.append("docker-compose.prod.yaml (attested): a single YAML document only (no --- or ...)")
+    if "DSTACK_DOCKER_" in re.sub(r"\\\n[ \t]*", "", compose_text):
+        errors.append("docker-compose.prod.yaml (attested): DSTACK_DOCKER_* must not reach any service")
+    return errors
+
+
 def _services_section(compose_text: str) -> str:
     """The text of the top-level `services:` mapping (up to the next top-level key)."""
     m = re.search(r"^services:\n(.*?)(?=^[^\s#]|\Z)", compose_text, re.M | re.S)
@@ -315,8 +329,7 @@ def prod_pin_parity(prod_text: str, staging_text: str) -> list[str]:
     if block and prod["image-source-commit"] != [block[0]]:
         errors.append("docker-compose.prod.yaml (attested): attested-core-commit must equal the gateway "
                       f"image-source-commit, found {block[0]} vs {prod['image-source-commit']}")
-    if "DSTACK_DOCKER_" in prod_text:
-        errors.append("docker-compose.prod.yaml (attested): DSTACK_DOCKER_* must not reach any service")
+    errors += hidden_text_errors(prod_text)
     return errors
 
 
@@ -353,7 +366,7 @@ def verify(raw: bytes, deploy_dir: Path = DEPLOY_DIR, target: str = "staging") -
     envs = doc.get("allowed_envs")
     want_envs = expected_allowed_envs(compose_text)
     if (target == "prod" and is_attested(compose_text) and REGISTRY_LOGIN_MARKER in prelaunch
-            and "DSTACK_DOCKER_" not in compose_text and type(envs) is list
+            and not hidden_text_errors(compose_text) and type(envs) is list
             and REGISTRY_ENVS <= {e for e in envs if type(e) is str}):
         # The registry-login pre-launch script reads exactly these three.
         want_envs = want_envs | REGISTRY_ENVS

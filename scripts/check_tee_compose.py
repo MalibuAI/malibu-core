@@ -314,6 +314,30 @@ CADDY_ENV = {"XDG_CONFIG_HOME": "/tmp/caddy-config", "XDG_DATA_HOME": "/tmp/cadd
 # so there is nothing for it to measure.
 DB_IMPORT_OPTIONAL_ENV = {"DB_IMPORT_URL", "DB_IMPORT_KEY", "DB_IMPORT_SHA256"}
 DB_IMPORT_ENV = set(DB_IMPORT_OPTIONAL_ENV)
+# Prod environments, mounts and the two scripts that see secrets are exact, as
+# in staging: a value added to caddy or a line added to the Caddyfile or the
+# config-init script could publish a secret or rewrite the rendered config.
+PROD_CADDY_ENV = {"XDG_DATA_HOME": "/data", "XDG_CONFIG_HOME": "/tmp/caddy-config"}
+PROD_GATEWAY_ENV = GATEWAY_ENV | {
+    "GITHUB_OAUTH_CLIENT_ID", "GITHUB_OAUTH_CLIENT_SECRET", "GOOGLE_OAUTH_CLIENT_ID", "GOOGLE_OAUTH_CLIENT_SECRET",
+    "MALIBU_ROUTER_CACHE_SECRET", "MALIBU_RELAY_API_KEY", "MALIBU_TEE_API_KEY", "RESEND_API_KEY",
+    "MALIBU_EMAIL_UNSUBSCRIBE_SECRET", "MALIBU_MEDIA_IMAGE_API_KEY", "MALIBU_MEDIA_VIDEO_API_KEY",
+    "MALIBU_SELLER_VAULT_KEK", "MALIBU_SELLER_VAULT_FINGERPRINT_KEK", "MALIBU_SELLER_EGRESS_PROXY_URL",
+    "MALIBU_SELLER_PARTNER_ACCOUNTS",
+}
+PROD_EXPECTED_MOUNTS = {
+    "config-init": ["prod-config:/out", "caddy-mtls:/mtls"],
+    "netns": [],
+    "caddy": ["prod-config:/etc/caddy:ro", "caddy-mtls:/etc/caddy-mtls:ro", "caddy-data:/data"],
+    "gateway": ["prod-config:/etc/malibu:ro", "gateway-data:/var/lib/malibu-gateway"],
+    "db-import": ["prod-config:/etc/malibu:ro", "gateway-data:/var/lib/malibu-gateway"],
+    "tee-router": [{"type": "bind", "source": "/var/run/dstack.sock", "target": "/var/run/dstack.sock",
+                    "read_only": True}],
+}
+# sha256 of the prod config-init script and Caddyfile template. A change to
+# either updates the hash here in the same reviewed PR.
+PROD_CONFIG_INIT_SCRIPT_SHA256 = "146a6734a1a18950109bdfef7f371030841ff747b45d4aeb79dbb50893db1ba9"
+PROD_CADDYFILE_SHA256 = "19c6c06db8f85f976cf3b0d1fb300882eb4ef9e669abc8a18fb49ef74cf5bed0"
 PRELAUNCH_BEGIN = "cat >\"$malibu_tmp\" <<'MALIBU_SECCOMP_PROFILE_EOF' || malibu_fail \"write $malibu_tmp\"\n"
 PRELAUNCH_END = "\nMALIBU_SECCOMP_PROFILE_EOF\n"
 # The registry-login variant of pre-launch.sh, allowed only while the prod
@@ -1721,7 +1745,7 @@ def _gomemlimit_bytes(value: Any) -> int | None:
 
 
 def check_prod_attested(services: dict[str, Any], prod_compose_text: str, sealed_only: Any,
-                        staging_proof: str = "") -> list[str]:
+                        staging_proof: str = "", staging_source: str = "") -> list[str]:
     """Attested-upstream mode of the prod tee-router (SPEC-054-R010)."""
     p = "docker-compose.prod.yaml: tee-router (attested upstream)"
     errors: list[str] = []
@@ -1754,8 +1778,8 @@ def check_prod_attested(services: dict[str, Any], prod_compose_text: str, sealed
         core, _overlay, block_image = blocks[0]
         if block_image != image:
             errors.append(f"{p}: the image under the attested commit lines must be the service's image")
-        sources = set(re.findall(r"^    # image-source-commit: (\S+)$", prod_compose_text, re.M))
-        if sources != {core}:
+        sources = re.findall(r"^    # image-source-commit: (\S+)$", prod_compose_text, re.M)
+        if sources != [core] or (staging_source and core != staging_source):
             errors.append(f"{p}: attested-core-commit must equal the gateway image-source-commit "
                           "(both images from one reviewed commit, which has the sealed-only gateway)")
     for marker in ATTESTED_UNIQUE_STRINGS:
@@ -1779,6 +1803,55 @@ def check_prod_attested(services: dict[str, Any], prod_compose_text: str, sealed
     return errors
 
 
+class _NoDupSafeLoader(yaml.SafeLoader):
+    pass
+
+
+def _construct_no_dup(loader: yaml.SafeLoader, node: yaml.MappingNode, deep: bool = False) -> dict[Any, Any]:
+    seen: set[Any] = set()
+    for key_node, _ in node.value:
+        key = loader.construct_object(key_node, deep=deep)
+        if key in seen:
+            raise yaml.constructor.ConstructorError(
+                "while constructing a mapping", node.start_mark, f"duplicate key {key!r}", key_node.start_mark
+            )
+        seen.add(key)
+    return yaml.SafeLoader.construct_mapping(loader, node, deep=deep)
+
+
+_NoDupSafeLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _construct_no_dup)
+
+
+def _parsed_strings(node: Any) -> list[str]:
+    """Every string (key or value) in a parsed YAML document."""
+    if isinstance(node, str):
+        return [node]
+    if isinstance(node, dict):
+        return [x for k, v in node.items() for x in _parsed_strings(k) + _parsed_strings(v)]
+    if isinstance(node, list):
+        return [x for v in node for x in _parsed_strings(v)]
+    return []
+
+
+def check_compose_escapes(name: str, compose_text: str) -> list[str]:
+    """No double-quoted scalar may use a backslash escape. Escapes (\\x24 for `$`,
+    an escaped line break) would let a value differ from the text the line
+    checks read; the committed files use none."""
+    errors: list[str] = []
+    try:
+        for ev in yaml.parse(compose_text):
+            if isinstance(ev, yaml.ScalarEvent) and ev.style == '"' and \
+                    "\\" in compose_text[ev.start_mark.index:ev.end_mark.index]:
+                errors.append(f"{name}: line {ev.start_mark.line + 1}: no backslash escapes in double-quoted values")
+    except yaml.YAMLError:
+        pass
+    try:
+        yaml.load(compose_text, Loader=_NoDupSafeLoader)
+    except yaml.YAMLError as exc:
+        errors.append(f"{name}: invalid YAML or duplicate key: {str(exc).splitlines()[0]}")
+    return errors
+
+
 def check_prod(
     prod_compose: dict[str, Any] | None,
     prod_compose_text: str,
@@ -1786,9 +1859,12 @@ def check_prod(
     prod_phala: dict[str, Any] | None,
     profile: bytes,
     require_pinned: bool = False,
+    staging_compose_text: str = "",
 ) -> list[str]:
     """Validate deploy/tee/docker-compose.prod.yaml and deploy/tee/phala.prod.toml."""
     errors: list[str] = []
+    staging_sources = set(re.findall(r"^    # image-source-commit: (\S+)$", staging_compose_text, re.M))
+    staging_source = next(iter(staging_sources)) if len(staging_sources) == 1 else ""
     if not isinstance(prod_compose, dict):
         return ["docker-compose.prod.yaml: must parse to a YAML mapping"]
     if not isinstance(staging_compose, dict):
@@ -1836,8 +1912,35 @@ def check_prod(
     templates_keys = set(prod_compose.get("x-malibu-templates") or {})
     if templates_keys != {"gateway_yaml", "caddyfile"}:
         errors.append("docker-compose.prod.yaml: x-malibu-templates must hold exactly gateway_yaml and caddyfile")
-    if "DSTACK_DOCKER_" in prod_compose_text:
+    errors += check_compose_escapes("docker-compose.prod.yaml", prod_compose_text)
+    if "DSTACK_DOCKER_" in prod_compose_text or any("DSTACK_DOCKER_" in x for x in _parsed_strings(prod_compose)):
         errors.append("docker-compose.prod.yaml: DSTACK_DOCKER_* (registry login) must not reach any service")
+    for name, svc in services.items():
+        if not isinstance(svc, dict):
+            continue
+        if (svc.get("volumes") or []) != PROD_EXPECTED_MOUNTS[name]:
+            errors.append(f"docker-compose.prod.yaml: {name}: mounts must be exactly {PROD_EXPECTED_MOUNTS[name]}")
+        for key, value in _env(svc).items():
+            if "${" not in value:
+                continue
+            ref = (OPTIONAL_REF_RE if name == "db-import" else REQUIRED_REF_RE).match(value)
+            if not ref or ref.group("name") != key:
+                errors.append(f"docker-compose.prod.yaml: {name}: environment {key} may only reference ${{{key}}}")
+    if _env(services["caddy"]) != PROD_CADDY_ENV:
+        errors.append(f"docker-compose.prod.yaml: caddy: environment must be exactly {PROD_CADDY_ENV}")
+    if set(_env(services["gateway"])) != PROD_GATEWAY_ENV:
+        errors.append(f"docker-compose.prod.yaml: gateway: environment must be exactly {sorted(PROD_GATEWAY_ENV)}")
+    if set(_env(services["db-import"])) != DB_IMPORT_ENV:
+        errors.append(f"docker-compose.prod.yaml: db-import: environment must be exactly {sorted(DB_IMPORT_ENV)}")
+    ci_cmd = services["config-init"].get("command")
+    ci_script = ci_cmd[0] if isinstance(ci_cmd, list) and len(ci_cmd) == 1 and isinstance(ci_cmd[0], str) else ""
+    if hashlib.sha256(ci_script.encode()).hexdigest() != PROD_CONFIG_INIT_SCRIPT_SHA256:
+        errors.append("docker-compose.prod.yaml: config-init script differs from the reviewed one "
+                      "(PROD_CONFIG_INIT_SCRIPT_SHA256); update the hash in the same PR")
+    caddyfile = (prod_compose.get("x-malibu-templates") or {}).get("caddyfile")
+    if not isinstance(caddyfile, str) or hashlib.sha256(caddyfile.encode()).hexdigest() != PROD_CADDYFILE_SHA256:
+        errors.append("docker-compose.prod.yaml: caddyfile template differs from the reviewed one "
+                      "(PROD_CADDYFILE_SHA256); update the hash in the same PR")
     for svc_name in ("gateway", "tee-router", "caddy", "netns", "config-init", "db-import"):
         if attested and svc_name == "tee-router":
             continue  # the private attested image; checked by check_prod_attested
@@ -1956,22 +2059,6 @@ def check_prod(
 
     # SPEC-056: parse gateway_yaml strictly (rejecting duplicate keys and nested
     # decoys) and enforce enabled seller_marketplace + isolated egress proxy.
-    class _NoDupSafeLoader(yaml.SafeLoader):
-        pass
-
-    def _construct_no_dup(loader: yaml.SafeLoader, node: yaml.MappingNode, deep: bool = False) -> dict[Any, Any]:
-        seen: set[Any] = set()
-        for key_node, _ in node.value:
-            key = loader.construct_object(key_node, deep=deep)
-            if key in seen:
-                raise yaml.constructor.ConstructorError(
-                    "while constructing a mapping", node.start_mark, f"duplicate key {key!r}", key_node.start_mark
-                )
-            seen.add(key)
-        return yaml.SafeLoader.construct_mapping(loader, node, deep=deep)
-
-    _NoDupSafeLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _construct_no_dup)
-
     sanitized_gw = re.sub(r"^[ \t]*@@[A-Z0-9_]+@@[ \t]*$", "", gw_tmpl, flags=re.MULTILINE)
     sanitized_gw = re.sub(r"@@[A-Z0-9_]+@@", "placeholder", sanitized_gw)
     try:
@@ -2072,7 +2159,8 @@ def check_prod(
     sealed_only = _dig(gw_cfg, ("features", "ehbp", "tee_sealed_only")) if isinstance(gw_cfg, dict) else None
     if attested:
         errors += check_prod_attested(services, prod_compose_text, sealed_only,
-                                      _env(staging_services["tee-router"]).get("TEE_ROUTER_BINARY_ZDR_PROOF_SHA256", ""))
+                                      _env(staging_services["tee-router"]).get("TEE_ROUTER_BINARY_ZDR_PROOF_SHA256", ""),
+                                      staging_source)
     elif sealed_only is not None and sealed_only is not False:
         errors.append("docker-compose.prod.yaml: features.ehbp.tee_sealed_only may only be on with the "
                       "attested-upstream tee-router (it is turned on together with it)")
@@ -2136,6 +2224,7 @@ def main(argv: list[str] | None = None) -> int:
         sys.stdout.write(expected_outputs(read_regular(args.profile))[args.print_expected])
         return 0
     compose_text, errors = read_strict(args.compose)
+    errors += check_compose_escapes("docker-compose.staging.yaml", compose_text)
     prelaunch_text, more = read_strict(args.pre_launch)
     phala_text, phala_errors = read_strict(args.phala)
     errors += more + phala_errors
@@ -2169,6 +2258,7 @@ def main(argv: list[str] | None = None) -> int:
             tomllib.loads(prod_phala_text),
             profile_bytes,
             require_pinned=args.require_pinned,
+            staging_compose_text=compose_text,
         )
     if args.readme == DEFAULT_README:
         dockerfiles = [read_regular(TEE_DIR / f"Dockerfile.{n}").decode() for n in ("gateway", "tee-router")]

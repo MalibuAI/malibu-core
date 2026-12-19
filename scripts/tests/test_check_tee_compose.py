@@ -1042,7 +1042,17 @@ class AttestedProdTest(unittest.TestCase):
 
     def _errs(self, text: str) -> list[str]:
         _, staging_doc, prod_phala, profile = self._load(text)
-        return ctc.check_prod(yaml.safe_load(text), text, staging_doc, prod_phala, profile, require_pinned=True)
+        return ctc.check_prod(yaml.safe_load(text), text, staging_doc, prod_phala, profile, require_pinned=True,
+                              staging_compose_text=ctc.DEFAULT_COMPOSE.read_text())
+
+    def test_core_commit_must_equal_staging_source(self) -> None:
+        good = attested_prod_text(ctc.DEFAULT_PROD_COMPOSE.read_text())
+        core = ctc.ATTESTED_BLOCK_RE.search(good).group(1)
+        other = "f" * 40
+        text = good.replace(f"# attested-core-commit: {core}", f"# attested-core-commit: {other}").replace(
+            f"# image-source-commit: {core}", f"# image-source-commit: {other}")
+        errs = self._errs(text)
+        self.assertTrue(any("must equal the gateway image-source-commit" in e for e in errs), errs)
 
     def test_attested_prod_passes(self) -> None:
         text = attested_prod_text(ctc.DEFAULT_PROD_COMPOSE.read_text())
@@ -1182,3 +1192,56 @@ class AttestedProdTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ProdLockdownTest(unittest.TestCase):
+    """Prod environments, mounts, scripts and escapes are exact (both modes)."""
+
+    def _errs(self, text: str) -> list[str]:
+        staging_text = ctc.DEFAULT_COMPOSE.read_text()
+        return ctc.check_prod(yaml.safe_load(text), text, yaml.safe_load(staging_text),
+                              tomllib.loads(ctc.DEFAULT_PROD_PHALA.read_text()), ctc.DEFAULT_PROFILE.read_bytes(),
+                              require_pinned=True, staging_compose_text=staging_text)
+
+    def test_committed_prod_passes(self) -> None:
+        self.assertEqual(self._errs(ctc.DEFAULT_PROD_COMPOSE.read_text()), [])
+
+    def test_mutations_fail(self) -> None:
+        base = ctc.DEFAULT_PROD_COMPOSE.read_text()
+        caddy_env = "      XDG_CONFIG_HOME: /tmp/caddy-config\n"
+        self.assertEqual(base.count(caddy_env), 1)
+        cases = [
+            ("secret routed to caddy",
+             (caddy_env, caddy_env + "      TEE_ROUTER_INBOUND_TOKEN: ${TEE_ROUTER_INBOUND_TOKEN:?required}\n"),
+             "caddy: environment must be exactly"),
+            ("escaped dollar",
+             (caddy_env, caddy_env + '      LEAK: "\\x24{MALIBU_SELLER_VAULT_KEK:?r}"\n'),
+             "no backslash escapes in double-quoted values"),
+            ("escaped registry name",
+             (caddy_env, caddy_env + '      LEAK: "\\x24{DSTACK_\\x44OCKER_PASSWORD:-}"\n'),
+             "DSTACK_DOCKER_* (registry login) must not reach"),
+            ("swapped reference",
+             ("      RESEND_API_KEY: ${RESEND_API_KEY:?required}\n",
+              "      RESEND_API_KEY: ${MALIBU_SELLER_VAULT_KEK:?required}\n"),
+             "environment RESEND_API_KEY may only reference"),
+            ("extra bind mount",
+             ("      - caddy-data:/data\n", "      - caddy-data:/data\n      - /root/.docker:/srv/d:ro\n"),
+             "caddy: mounts must be exactly"),
+            ("config-init rewrites the rendered config",
+             ('cat /tmp/models.yaml >> "$$out/.gateway.yaml.tmp"\n',
+              'cat /tmp/models.yaml >> "$$out/.gateway.yaml.tmp"\n        sed -i s/a/b/ "$$out/.gateway.yaml.tmp"\n'),
+             "config-init script differs from the reviewed one"),
+            ("caddyfile serves an env value",
+             ("            reverse_proxy 172.30.250.3:9443 {\n",
+              "            respond /zz 200\n            reverse_proxy 172.30.250.3:9443 {\n"),
+             "caddyfile template differs from the reviewed one"),
+            ("duplicate key",
+             (caddy_env, caddy_env + "      XDG_CONFIG_HOME: /tmp/caddy-config\n"),
+             "duplicate key"),
+        ]
+        for label, (old, new), want in cases:
+            with self.subTest(label):
+                self.assertEqual(base.count(old), 1, label)
+                text = base.replace(old, new)
+                errs = self._errs(text)
+                self.assertTrue(any(want in e for e in errs), errs)

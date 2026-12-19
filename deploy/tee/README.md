@@ -652,7 +652,11 @@ accept it only for `docker-compose.prod.yaml`, and only in full:
   There is no `TEE_ROUTER_UPSTREAM_URL`. tee-router refuses to start unless
   the delivered policy hashes to the literal. Like staging, the prod services
   may set only the allowed compose keys; tee-router never gets `command`,
-  `entrypoint` or `env_file`.
+  `entrypoint` or `env_file`. In both modes the prod environments and mounts
+  are exact, references name their own key, double-quoted values carry no
+  backslash escapes, and the config-init script and Caddyfile template match
+  the hashes in `check_tee_compose.py` (a change to either updates its hash in
+  the same PR).
 - **Memory:** `mem_limit` on tee-router, with `GOMEMLIMIT` at most 90 % of it.
 - **Gateway:** `features.ehbp.tee_sealed_only: true` in the gateway template,
   so a `-tee` model is served only sealed. The checker refuses that flag
@@ -663,7 +667,10 @@ accept it only for `docker-compose.prod.yaml`, and only in full:
     while the prod file is in this mode.
   - The block logs in to `ghcr.io` with the encrypted
     `DSTACK_DOCKER_REGISTRY`, `DSTACK_DOCKER_USERNAME` and
-    `DSTACK_DOCKER_PASSWORD`, then unsets them. Use a read-only token.
+    `DSTACK_DOCKER_PASSWORD`, then unsets them. Use a token of a dedicated
+    machine account that can read only this package: a classic token with
+    `read:packages` reads every private package its account can see. `docker
+    login` keeps the token in the CVM's Docker credential store.
   - A failed login is only a warning: an image already on the CVM still
     starts, and a missing one fails at pull time.
   - `verify_app_compose.py --target prod` allows those three names in
@@ -701,8 +708,9 @@ Before the cutover:
 4. Pull the private image once with the read-only token.
 
 Cutover, in one PR:
-- build and push the private image from the commit the gateway is repinned
-  to;
+- repin staging and prod to a main commit that has
+  `gateway/internal/attestedupstream` (the current pin predates it), and
+  build and push the private image from that same commit;
 - write the policy and its hash;
 - switch the prod tee-router block and the gateway flag as above;
 - regenerate `pre-launch.sh` with the login block.
@@ -715,10 +723,27 @@ verification fails until then.
 
 Rollback is a new PR, not a toggle: the flag and the policy are measured. Revert
 the prod file and `pre-launch.sh` to the plain form, whose tee-router pins
-must again equal staging's. Restore `TEE_ROUTER_UPSTREAM_URL` and drop the
+must again equal staging's. Reverting `pre-launch.sh` changes staging's
+`compose_hash` again, so staging is authorized and redeployed too. Prepare the
+rollback branch, and authorize its `compose_hash`, before the cutover: a
+rollback goes through the full image CI, and sealed `-tee` requests fail
+until it is live. Restore `TEE_ROUTER_UPSTREAM_URL` and drop the
 policy and registry values from the encrypted env. Otherwise `compose up`
 refuses the missing required reference, or `allowed_envs` no longer
 verifies.
+
+After the cutover:
+- **Every gateway repin**, staging included, needs a new private tee-router
+  image built from the new commit: the attested core commit must equal the
+  gateway's source commit. Someone with access to the adapter repository
+  rebuilds it (rebasing the overlay if tee-router changed), pushes it, and
+  puts the new digest, overlay commit and ZDR proof into the prod block in the
+  same PR. Such PRs always run the full CI: the pin-only fast path does not
+  match the attested layout.
+- **A backend measurement change** (a new TEE build on the backend) needs a
+  new policy: a PR with the new `TEE_ROUTER_UPSTREAM_POLICY_SHA256` and a
+  redeploy with the new `TEE_ROUTER_UPSTREAM_POLICY_B64`. Until then
+  instances on the new build fail verification.
 
 ## Known limits
 

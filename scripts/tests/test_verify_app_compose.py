@@ -830,6 +830,10 @@ class ProvenanceTest(unittest.TestCase):
                 + self.attested_text(core).replace(
                     f"    # attested-core-commit: {core}\n    # attested-overlay-commit: {'c' * 40}\n", "")),
             "registry name in a service": self.attested_text(core, extra="      X: ${DSTACK_DOCKER_PASSWORD:?r}\n"),
+            "escaped registry name": self.attested_text(core, extra='      X: "\\x24{DSTACK_\\x44OCKER_PASSWORD:-}"\n'),
+            "line-joined registry name": self.attested_text(
+                core, extra='      X: "${DSTACK_\\\n        DOCKER_PASSWORD:-}"\n'),
+            "second document": self.attested_text(core) + "---\nservices: {}\n",
         }
         for name, text in bad.items():
             with self.subTest(name):

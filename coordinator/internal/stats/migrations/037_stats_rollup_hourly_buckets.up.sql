@@ -233,6 +233,9 @@ AS $$
 DECLARE
     v_version CONSTANT INTEGER := 1;
 BEGIN
+    -- Fail instead of queueing behind a long writer: a queued SHARE ROW
+    -- EXCLUSIVE request would block every later mirror write. Re-run later.
+    PERFORM set_config('lock_timeout', '30s', true);
     IF to_regclass('public.ledger_request_credits') IS NOT NULL THEN
         LOCK TABLE public.ledger_request_credits IN SHARE ROW EXCLUSIVE MODE;
         CREATE INDEX IF NOT EXISTS idx_lrc_mirror_ts

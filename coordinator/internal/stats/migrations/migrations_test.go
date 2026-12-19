@@ -1214,6 +1214,7 @@ func TestStatsRollupHourlyBucketsMigrationShape(t *testing.T) {
 		"AFTER TRUNCATE ON public.routed_billing_charges",
 		"WHERE p_ts IS NOT NULL",
 		"SET lock_timeout = '10s'",
+		"set_config('lock_timeout', '30s', true)",
 		"idx_stats_late_events_source_billing_row",
 		"idx_lrc_mirror_ts",
 		"idx_lrc_mirror_changed_at",

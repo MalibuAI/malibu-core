@@ -55,7 +55,7 @@ func TestBuildWindowQueryShapes(t *testing.T) {
 	}
 	// Buckets + two partial edges + dirty part + multi-row part.
 	if n := strings.Count(q, "UNION ALL"); n != 4 {
-		t.Fatalf("UNION ALL count = %d, want 3:\n%s", n, q)
+		t.Fatalf("UNION ALL count = %d, want 4:\n%s", n, q)
 	}
 
 	// Window inside one hour: raw only.
@@ -114,9 +114,6 @@ func migration037(t *testing.T) string {
 	return ""
 }
 
-// TestTriggersWatchEveryBucketColumn: an update to any column the buckets
-// read must mark the hour dirty, so the UPDATE trigger's WHEN clause must
-// list it. request_id is read by the request count.
 // The SQL keeps its own copies of the lrc qualify rule (multi-request list);
 // they must match the Go predicate.
 func TestMigrationQualifyMatchesGo(t *testing.T) {
@@ -127,6 +124,9 @@ func TestMigrationQualifyMatchesGo(t *testing.T) {
 	}
 }
 
+// TestTriggersWatchEveryBucketColumn: an update to any column the buckets
+// read must mark the hour dirty, so the UPDATE trigger's WHEN clause must
+// list it. request_id is read by the request count.
 func TestTriggersWatchEveryBucketColumn(t *testing.T) {
 	body := migration037(t)
 	for _, src := range []hourlySource{lrcSource, routedSource} {

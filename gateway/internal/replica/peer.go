@@ -1,0 +1,277 @@
+package replica
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"math/big"
+	"net/http"
+	"time"
+)
+
+// PeerServerName is the name both peers put in, and expect from, the peer
+// certificate.
+const PeerServerName = "malibu-gateway-peer"
+
+// SeedBytes is the length of the shared peer key seed.
+const SeedBytes = ed25519.SeedSize
+
+// PeerIdentity is the peer channel's key and certificate. Every replica of the
+// app derives the same identity from the same seed (the seed comes from a key
+// only replicas of the app can obtain), and each side accepts exactly that
+// public key from the other: the channel admits only another holder of the
+// seed.
+type PeerIdentity struct {
+	pub  ed25519.PublicKey
+	cert tls.Certificate
+	// also are other keys accepted from a peer, for rotating the seed: a
+	// side that already has the new seed accepts the old key until both
+	// sides run the new seed.
+	also []ed25519.PublicKey
+}
+
+// AcceptAlso makes the identity also accept a peer presenting the key of
+// another seed (the previous one, while a seed is rotated). It does not
+// change the key this side presents.
+func (p *PeerIdentity) AcceptAlso(seed []byte) error {
+	other, err := NewPeerIdentity(seed)
+	if err != nil {
+		return err
+	}
+	p.also = append(p.also, other.pub)
+	return nil
+}
+
+func (p *PeerIdentity) accepts(k ed25519.PublicKey) bool {
+	if bytes.Equal(k, p.pub) {
+		return true
+	}
+	for _, a := range p.also {
+		if bytes.Equal(k, a) {
+			return true
+		}
+	}
+	return false
+}
+
+// NewPeerIdentity derives the identity from a 32-byte seed. Ed25519 signing is
+// deterministic and the certificate template is fixed, so every holder of the
+// seed builds byte-identical certificates.
+func NewPeerIdentity(seed []byte) (*PeerIdentity, error) {
+	if len(seed) != SeedBytes {
+		return nil, fmt.Errorf("replica: peer key seed must be %d bytes, got %d", SeedBytes, len(seed))
+	}
+	if bytes.Equal(seed, make([]byte, SeedBytes)) {
+		return nil, errors.New("replica: peer key seed is all zero")
+	}
+	priv := ed25519.NewKeyFromSeed(seed)
+	pub := priv.Public().(ed25519.PublicKey)
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: PeerServerName},
+		DNSNames:              []string{PeerServerName},
+		NotBefore:             time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
+		NotAfter:              time.Date(2126, 1, 1, 0, 0, 0, 0, time.UTC),
+		KeyUsage:              x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+		BasicConstraintsValid: true,
+	}
+	der, err := x509.CreateCertificate(nil, tmpl, tmpl, pub, priv)
+	if err != nil {
+		return nil, fmt.Errorf("replica: build peer certificate: %w", err)
+	}
+	return &PeerIdentity{pub: pub, cert: tls.Certificate{Certificate: [][]byte{der}, PrivateKey: priv}}, nil
+}
+
+// Fingerprint is the SHA-256 of the peer public key, for logs.
+func (p *PeerIdentity) Fingerprint() string {
+	sum := sha256.Sum256(p.pub)
+	return fmt.Sprintf("%x", sum[:8])
+}
+
+// verifyPeer accepts exactly one certificate whose key is our own key.
+func (p *PeerIdentity) verifyPeer(raw [][]byte, _ [][]*x509.Certificate) error {
+	if len(raw) != 1 {
+		return errors.New("replica: peer must present exactly one certificate")
+	}
+	c, err := x509.ParseCertificate(raw[0])
+	if err != nil {
+		return fmt.Errorf("replica: peer certificate: %w", err)
+	}
+	k, ok := c.PublicKey.(ed25519.PublicKey)
+	if !ok || !p.accepts(k) {
+		return errors.New("replica: peer certificate key is not this app's peer key")
+	}
+	// Self-signed with the pinned key (not a CA, so CheckSignatureFrom does
+	// not apply): the signature proves the presenter holds the private key
+	// only together with the TLS handshake, which TLS 1.3 already checks.
+	if err := c.CheckSignature(c.SignatureAlgorithm, c.RawTBSCertificate, c.Signature); err != nil {
+		return fmt.Errorf("replica: peer certificate signature: %w", err)
+	}
+	// The rest of the certificate must be the one NewPeerIdentity makes.
+	if now := time.Now(); now.Before(c.NotBefore) || now.After(c.NotAfter) {
+		return errors.New("replica: peer certificate is outside its validity")
+	}
+	if c.Subject.CommonName != PeerServerName || len(c.DNSNames) != 1 || c.DNSNames[0] != PeerServerName {
+		return errors.New("replica: peer certificate names another service")
+	}
+	var server, client bool
+	for _, u := range c.ExtKeyUsage {
+		server = server || u == x509.ExtKeyUsageServerAuth
+		client = client || u == x509.ExtKeyUsageClientAuth
+	}
+	if !server || !client {
+		return errors.New("replica: peer certificate lacks server and client use")
+	}
+	return nil
+}
+
+// ServerTLS is the source side: TLS 1.3, a client certificate is required and
+// must carry the peer key.
+func (p *PeerIdentity) ServerTLS() *tls.Config {
+	return &tls.Config{
+		MinVersion:            tls.VersionTLS13,
+		Certificates:          []tls.Certificate{p.cert},
+		ClientAuth:            tls.RequireAnyClientCert,
+		VerifyPeerCertificate: p.verifyPeer,
+	}
+}
+
+// ClientTLS is the follower side. Chain verification is replaced by the key
+// pin in VerifyPeerCertificate (the certificate is self-signed by design).
+func (p *PeerIdentity) ClientTLS() *tls.Config {
+	return &tls.Config{
+		MinVersion:            tls.VersionTLS13,
+		ServerName:            PeerServerName,
+		Certificates:          []tls.Certificate{p.cert},
+		InsecureSkipVerify:    true, //nolint:gosec // replaced by the exact key pin in verifyPeer
+		VerifyPeerCertificate: p.verifyPeer,
+	}
+}
+
+// Client returns an HTTP client for the follower.
+func (p *PeerIdentity) Client(timeout time.Duration) *http.Client {
+	return &http.Client{
+		Timeout: timeout,
+		// Never follow a redirect: it could lead off the pinned channel.
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		Transport: &http.Transport{
+			TLSClientConfig:     p.ClientTLS(),
+			ForceAttemptHTTP2:   false,
+			MaxIdleConns:        2,
+			IdleConnTimeout:     90 * time.Second,
+			TLSHandshakeTimeout: 10 * time.Second,
+		},
+	}
+}
+
+// Handler serves POST /peer/v1/sync/{name} for the named sources. It must only
+// be mounted on the peer listener, whose TLS config is ServerTLS.
+// StatusHeader carries the reason of a 503 from the source, so the follower
+// maps it to a typed error instead of reading the message.
+const StatusHeader = "X-Malibu-Replica-Status"
+
+// statusCode names a source-side 503 reason on the wire.
+func statusCode(err error) string {
+	switch {
+	case errors.Is(err, ErrSourceBusy):
+		return "busy"
+	case errors.Is(err, ErrCoolingDown):
+		return "resting"
+	case errors.Is(err, ErrEmptySource):
+		return "empty"
+	}
+	return ""
+}
+
+// StallTimeout bounds one write to a follower. A follower that stops reading
+// ends its pass, so it cannot hold the source's read snapshot (which keeps
+// the primary's WAL from being reset) or its pass lock.
+var StallTimeout = 30 * time.Second
+
+// MaxPassDuration bounds one pass on the source side.
+const MaxPassDuration = 30 * time.Minute
+
+// stallWriter refreshes the connection's write deadline before every write.
+type stallWriter struct {
+	w       io.Writer
+	rc      *http.ResponseController
+	started bool
+	begin   time.Time
+	sent    int64
+}
+
+// MinPassRate is the slowest average rate, in bytes per second, a follower
+// may read a pass at once the pass has run for StallTimeout. A reader that
+// trickles just enough to pass the stall deadline cannot hold the source's
+// pass lock and snapshot for MaxPassDuration.
+var MinPassRate int64 = 512 << 10
+
+var errTooSlow = errors.New("replica: follower reads the pass too slowly")
+
+func (s *stallWriter) Write(p []byte) (int, error) {
+	now := time.Now()
+	if !s.started {
+		s.started, s.begin = true, now
+	} else if el := now.Sub(s.begin); el > StallTimeout && float64(s.sent) < float64(MinPassRate)*el.Seconds() {
+		return 0, errTooSlow
+	}
+	if err := s.rc.SetWriteDeadline(now.Add(StallTimeout)); err != nil {
+		return 0, err
+	}
+	n, err := s.w.Write(p)
+	s.sent += int64(n)
+	return n, err
+}
+
+func Handler(sources map[string]*Source) http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /peer/v1/sync/{name}", func(w http.ResponseWriter, r *http.Request) {
+		if r.TLS == nil || len(r.TLS.PeerCertificates) == 0 {
+			http.Error(w, "peer certificate required", http.StatusForbidden)
+			return
+		}
+		src, ok := sources[r.PathValue("name")]
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		req, theirs, err := ParseSyncRequest(r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Cache-Control", "no-store")
+		ctx, cancel := context.WithTimeout(r.Context(), MaxPassDuration)
+		defer cancel()
+		sw := &stallWriter{w: w, rc: http.NewResponseController(w)}
+		began := time.Now()
+		err = src.Serve(ctx, sw, req.BlockPages, theirs)
+		if d := time.Since(began); d > 10*time.Second {
+			slog.Info("replica slow pass", "db", r.PathValue("name"), "duration_ms", d.Milliseconds(), "error", err)
+		}
+		switch {
+		case err == nil:
+		case !sw.started && (errors.Is(err, ErrSourceBusy) || errors.Is(err, ErrEmptySource) || errors.Is(err, ErrCoolingDown)):
+			w.Header().Set(StatusHeader, statusCode(err))
+			http.Error(w, err.Error(), http.StatusServiceUnavailable)
+		case !sw.started:
+			slog.Warn("replica sync failed", "db", r.PathValue("name"), "error", err)
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+		default:
+			// Headers are gone once the stream started; the follower sees
+			// a truncated stream and rolls back.
+			slog.Warn("replica sync failed", "db", r.PathValue("name"), "error", err)
+		}
+	})
+	return mux
+}

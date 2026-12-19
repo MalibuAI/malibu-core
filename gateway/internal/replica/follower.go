@@ -283,14 +283,19 @@ func (f *Follower) SyncOnce(ctx context.Context) (Stats, error) {
 		// A copy left longer than its database by an earlier pass whose
 		// checkpoint was busy is cut once its WAL is empty.
 		var busy, logFrames, done int
-		if err := db.QueryRowContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`).Scan(&busy, &logFrames, &done); err == nil && busy == 0 && logFrames == done {
-			_ = db.Close()
+		ckErr := db.QueryRowContext(ctx, `PRAGMA wal_checkpoint(TRUNCATE)`).Scan(&busy, &logFrames, &done)
+		_ = db.Close()
+		if ckErr == nil && busy == 0 && logFrames == done {
 			if err := truncateCopy(f.Path, int64(local.PageCount)*int64(local.PageSize)); err != nil {
 				return st, err
 			}
 		}
-		// The local manifest, read through a fresh connection at the start
-		// of this pass, already equals the source snapshot block for block.
+		// The manifest read at the start of the pass equalled the source
+		// snapshot; check the copy again through a fresh connection before
+		// declaring it verified, whatever happened since.
+		if err := verifyCommitted(ctx, f.Path, hdr); err != nil {
+			return st, err
+		}
 		if err := os.Remove(f.Path + UnverifiedSuffix); err != nil {
 			return st, err
 		}

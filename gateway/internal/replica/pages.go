@@ -25,6 +25,13 @@
 // ID or an older generation, so a fresh or restored database on the primary
 // side never silently replaces a good copy.
 //
+// Trust: both peers derive one key from a shared seed and accept only that
+// key (and, while a seed is rotated, the other seed's: AcceptAlso). Any
+// holder of the seed can read the whole database or act as a source, so the
+// seed must be delivered as a secret and the peer port must reach the
+// standby only. A source also bounds what one peer can hold: one pass per
+// database, a stall deadline, a minimum read rate and a pass time limit.
+//
 // A copy being followed must not be open anywhere else: a connection that is
 // already open can keep serving pages it cached before a pass. The follower
 // opens a fresh connection for every pass, holds an exclusive lock on the

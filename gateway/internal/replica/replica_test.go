@@ -1058,3 +1058,69 @@ func TestCacheSeesEveryCommit(t *testing.T) {
 		h.assertEqual(t)
 	}
 }
+
+func TestSeedRotation(t *testing.T) {
+	h := newHarness(t, 8) // source runs seed 7s
+	fill(t, h.src, 50, 100)
+	newSeed := bytes.Repeat([]byte{9}, SeedBytes)
+	nu, err := NewPeerIdentity(newSeed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := *h.follower
+	f.Client = nu.Client(time.Minute)
+	if _, err := f.SyncOnce(context.Background()); err == nil {
+		t.Fatal("new seed served before the source accepts it")
+	}
+	// The follower moved first and accepts the old key from the source;
+	// the source accepts the new one.
+	check(t, nu.AcceptAlso(bytes.Repeat([]byte{7}, SeedBytes)))
+	old, _ := NewPeerIdentity(bytes.Repeat([]byte{7}, SeedBytes))
+	check(t, old.AcceptAlso(newSeed))
+	srv := httptest.NewUnstartedServer(Handler(map[string]*Source{"gateway": h.source}))
+	srv.TLS = old.ServerTLS()
+	srv.StartTLS()
+	defer srv.Close()
+	f.BaseURL, f.Client = srv.URL, nu.Client(time.Minute)
+	if _, err := f.SyncOnce(context.Background()); err != nil {
+		t.Fatalf("rotation overlap: %v", err)
+	}
+}
+
+func TestTooSlowReaderIsCut(t *testing.T) {
+	prevS, prevR := StallTimeout, MinPassRate
+	StallTimeout, MinPassRate = 200*time.Millisecond, 1<<40
+	t.Cleanup(func() { StallTimeout, MinPassRate = prevS, prevR })
+	h := newHarness(t, DefaultBlockPages)
+	fill(t, h.src, 24000, 1000)
+	body, _ := json.Marshal(SyncRequest{Version: ProtocolVersion, BlockPages: DefaultBlockPages, Hashes: ""})
+	resp, err := h.follower.Client.Post(h.server.URL+"/peer/v1/sync/gateway", "application/json", bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	// Read slowly (well below the minimum) until the stream ends; a cut
+	// stream ends without its end marker, so it is shorter than the
+	// database.
+	chunk := make([]byte, 64<<10)
+	var got int64
+	deadline := time.Now().Add(60 * time.Second)
+	for time.Now().Before(deadline) {
+		n, err := resp.Body.Read(chunk)
+		got += int64(n)
+		if err != nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if want := int64(24000 * 1000); got >= want {
+		t.Fatalf("a reader far below the minimum rate got the whole pass (%d bytes)", got)
+	}
+}
+
+func check(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}

@@ -32,6 +32,34 @@ const SeedBytes = ed25519.SeedSize
 type PeerIdentity struct {
 	pub  ed25519.PublicKey
 	cert tls.Certificate
+	// also are other keys accepted from a peer, for rotating the seed: a
+	// side that already has the new seed accepts the old key until both
+	// sides run the new seed.
+	also []ed25519.PublicKey
+}
+
+// AcceptAlso makes the identity also accept a peer presenting the key of
+// another seed (the previous one, while a seed is rotated). It does not
+// change the key this side presents.
+func (p *PeerIdentity) AcceptAlso(seed []byte) error {
+	other, err := NewPeerIdentity(seed)
+	if err != nil {
+		return err
+	}
+	p.also = append(p.also, other.pub)
+	return nil
+}
+
+func (p *PeerIdentity) accepts(k ed25519.PublicKey) bool {
+	if bytes.Equal(k, p.pub) {
+		return true
+	}
+	for _, a := range p.also {
+		if bytes.Equal(k, a) {
+			return true
+		}
+	}
+	return false
 }
 
 // NewPeerIdentity derives the identity from a 32-byte seed. Ed25519 signing is
@@ -79,7 +107,7 @@ func (p *PeerIdentity) verifyPeer(raw [][]byte, _ [][]*x509.Certificate) error {
 		return fmt.Errorf("replica: peer certificate: %w", err)
 	}
 	k, ok := c.PublicKey.(ed25519.PublicKey)
-	if !ok || !bytes.Equal(k, p.pub) {
+	if !ok || !p.accepts(k) {
 		return errors.New("replica: peer certificate key is not this app's peer key")
 	}
 	// Self-signed with the pinned key (not a CA, so CheckSignatureFrom does
@@ -177,14 +205,31 @@ type stallWriter struct {
 	w       io.Writer
 	rc      *http.ResponseController
 	started bool
+	begin   time.Time
+	sent    int64
 }
 
+// MinPassRate is the slowest average rate, in bytes per second, a follower
+// may read a pass at once the pass has run for StallTimeout. A reader that
+// trickles just enough to pass the stall deadline cannot hold the source's
+// pass lock and snapshot for MaxPassDuration.
+var MinPassRate int64 = 512 << 10
+
+var errTooSlow = errors.New("replica: follower reads the pass too slowly")
+
 func (s *stallWriter) Write(p []byte) (int, error) {
-	if err := s.rc.SetWriteDeadline(time.Now().Add(StallTimeout)); err != nil {
+	now := time.Now()
+	if !s.started {
+		s.started, s.begin = true, now
+	} else if el := now.Sub(s.begin); el > StallTimeout && float64(s.sent) < float64(MinPassRate)*el.Seconds() {
+		return 0, errTooSlow
+	}
+	if err := s.rc.SetWriteDeadline(now.Add(StallTimeout)); err != nil {
 		return 0, err
 	}
-	s.started = true
-	return s.w.Write(p)
+	n, err := s.w.Write(p)
+	s.sent += int64(n)
+	return n, err
 }
 
 func Handler(sources map[string]*Source) http.Handler {

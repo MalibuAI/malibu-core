@@ -16,6 +16,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/augstar/macprovider-ehbp"
 	"github.com/augstar/macprovider-gateway/internal/attestedupstream"
@@ -604,5 +605,12 @@ func TestWithModelFieldCanonical(t *testing.T) {
 	p := &attestedupstream.Policy{Models: []string{"backend-model"}}
 	if c, ok := p.CanonicalModel(" BACKEND-model "); !ok || c != "backend-model" {
 		t.Fatal("CanonicalModel")
+	}
+}
+
+func TestTruncateForLogKeepsUTF8(t *testing.T) {
+	s := strings.Repeat("a", 511) + "é" + strings.Repeat("b", 100)
+	if out := truncateForLog(s); !utf8.ValidString(out) || len(out) > 512+len("…(truncated)") {
+		t.Fatalf("%q", out)
 	}
 }

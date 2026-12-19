@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/augstar/macprovider-ehbp"
 	"github.com/augstar/macprovider-gateway/internal/attestedupstream"
@@ -295,7 +296,11 @@ func truncateForLog(s string) string {
 	if len(s) <= max {
 		return s
 	}
-	return s[:max] + "…(truncated)"
+	cut := max
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + "…(truncated)"
 }
 
 // parseRequireAttested reads TEE_ROUTER_REQUIRE_ATTESTED_UPSTREAM. Any value

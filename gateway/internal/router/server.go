@@ -3515,6 +3515,7 @@ var gatewayPermanentCodes = map[string]bool{
 	"conflicting_header_alias":        true, // SPEC-006-R038
 	"zdr_stateful_unsupported":        true,
 	"enclave_cache_route_unsupported": true,
+	"upstream_response_too_large":     true,
 	// The stream reached its stream_ceiling while the provider was still
 	// producing. The same request runs into the same limit, and an automatic
 	// retry re-bills the partial output; the buyer lowers max_tokens instead.

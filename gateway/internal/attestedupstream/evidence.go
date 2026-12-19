@@ -330,7 +330,8 @@ func checkNoDuplicateKeys(raw []byte) error {
 				continue
 			}
 			k, _ := tok.(string)
-			folded := strings.ToLower(k)
+			// Fold as encoding/json matches names case-insensitively.
+			folded := strings.ToUpper(strings.ToLower(k))
 			if _, dup := top.keys[folded]; dup {
 				return errors.New("evidence: binding repeats a key")
 			}

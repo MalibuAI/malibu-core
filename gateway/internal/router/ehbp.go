@@ -59,6 +59,9 @@ func ehbpEndpointFamily(ctx context.Context, r *http.Request) (string, bool) {
 const (
 	zdrStatefulUnsupported       = "zdr_stateful_unsupported"
 	enclaveCacheRouteUnsupported = "enclave_cache_route_unsupported"
+	// teeUpstreamResponseTooLarge is tee-router's 413 for an attested
+	// response over its size limit (SPEC-054-R010).
+	teeUpstreamResponseTooLarge = "upstream_response_too_large"
 )
 
 // teeRouterErrorCode returns error.code from a tee-router JSON error body.
@@ -886,6 +889,10 @@ func (s *Server) handleEHBPTEERequestWithPolicy(
 				writeTEEError(http.StatusBadRequest, "invalid_request_error", enclaveCacheRouteUnsupported, "This endpoint is not available on this TEE route; use /v1/chat/completions")
 				return
 			}
+		}
+		if resp.StatusCode == http.StatusRequestEntityTooLarge && teeRouterErrorCode(rawErr) == teeUpstreamResponseTooLarge {
+			writeTEEError(http.StatusRequestEntityTooLarge, "invalid_request_error", teeUpstreamResponseTooLarge, "Inference response exceeded the size limit; lower max_tokens or logprobs")
+			return
 		}
 		status, errType, errCode, msg := scrubRoutedUpstreamError(resp.StatusCode)
 		writeTEEError(status, errType, errCode, msg)

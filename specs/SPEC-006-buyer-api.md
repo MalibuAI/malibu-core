@@ -2508,7 +2508,7 @@ empty or unknown value is `400` `invalid_trust_header`.
    equivalence says nothing about where a leg runs. A tier never promotes a
    non-equivalent leg to primary.
 
-Since v0.9.153 (malibu-core#18), with `features.ehbp.tee_sealed_only` on, a plaintext request that names or resolves
+Since v0.9.155 (malibu-core#18), with `features.ehbp.tee_sealed_only` on, a plaintext request that names or resolves
 to a `-tee` or TEE-routed model is refused with `400` `ehbp_required` before
 any leg is chosen, so `tee` is satisfiable only with EHBP, and `zdr` is
 satisfied on plaintext only by non-TEE legs flagged `zdr: true`.
@@ -2529,7 +2529,7 @@ and idempotent replays omit it).
 | `attestation` | `client-verify`, `none` | `client-verify` (sealed only): the body was encrypted to a key bound to the route's Intel TDX attestation at `/v1/ehbp/attestation`, which a client verifies itself (SPEC-054 §5). The gateway never sends `verified`; SDKs report their own verification result separately and do not rewrite this header. `none` (plain HTTPS): the plaintext crossed the gateway, so the route's attestation says nothing about this request's path. |
 | `upstream` | `tls-unmeasured`, `gpu-tee-attested` | `tls-unmeasured`: inside the enclave the decrypted request goes over TLS to an inference host whose code is not measured. `gpu-tee-attested` (sealed only, malibu-core#18): tee-router sent the request, encrypted, only to a backend instance whose CPU TEE quote and GPU evidence it verified, with a fresh nonce, against an upstream policy whose SHA-256 the measured compose file carries. The response then carries `X-Malibu-Upstream-Evidence: sha256:<hex>`; the same digest is inside the sealed body (the first SSE event is the comment `: malibu-upstream-evidence sha256:<hex>`, or a JSON response has the top-level string field `malibu_upstream_evidence`), and `GET /v1/ehbp/upstream-evidence/sha256:<hex>` (Malibu API key required; pass the same `X-Malibu-Model`) returns the evidence bundle for the client to verify itself. Only the digest inside the sealed body is protected; a client must use only the first SSE event, parse the JSON field with an exact, case-sensitive key, require the EHBP end-of-stream sentinel, reject a sealed `200` that lacks the in-body digest when it requires an attested upstream (SPEC-054-R010), and appraise the backend TCB itself when the evidence says `tcb_status: not_appraised`. Error responses never carry this value. |
 
-With `features.ehbp.tee_sealed_only` on (v0.9.153) a plaintext request for a
+With `features.ehbp.tee_sealed_only` on (v0.9.155) a plaintext request for a
 `-tee` or TEE-routed model is refused (`ehbp_required`), so only sealed
 responses carry it; with it off, a plaintext request carries it only when the
 leg that served it is on the model's TEE route origin (§5.4.7 item 2), and a

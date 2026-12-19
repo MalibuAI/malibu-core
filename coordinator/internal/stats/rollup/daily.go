@@ -45,35 +45,18 @@ func queryDailySeries(ctx context.Context, db *sql.DB, sinceUnix int64, now time
 	if !start.Before(end) {
 		return nil, nil
 	}
-	q := `
-        SELECT (lrc.ts_utc AT TIME ZONE 'UTC')::date AS day,
-               COUNT(DISTINCT lrc.request_id)::BIGINT,
-               COALESCE(SUM(` + effectivePromptTokensSQL("lrc") + `), 0)::BIGINT,
-               COALESCE(SUM(` + effectiveCompletionTokensSQL("lrc") + `), 0)::BIGINT
-          FROM ledger_request_credits lrc
-          JOIN ` + authenticatedProvidersRelation + ` pt ON pt.provider_id = lrc.provider_id
-         WHERE lrc.ts_utc >= $1 AND lrc.ts_utc < $2
-           AND ($3 = 0 OR EXTRACT(EPOCH FROM lrc.ts_utc) >= $3)
-           AND lrc.fault_flag = 'none'
-           AND lrc.quarantined = FALSE
-         GROUP BY day
-         ORDER BY day
-    `
-	cursor, err := db.QueryContext(ctx, q, start, end, sinceUnix)
+	lo := at(start)
+	if sinceUnix != 0 && time.Unix(sinceUnix, 0).After(start) {
+		lo = at(time.Unix(sinceUnix, 0))
+	}
+	hi := at(end)
+	byDay := map[string]dailyBucket{}
+	lrcDays, err := queryWindow(ctx, db, lrcSource, groupDay, lo, hi, "", true)
 	if err != nil {
 		return nil, fmt.Errorf("daily select: %w", err)
 	}
-	defer cursor.Close()
-	byDay := map[string]dailyBucket{}
-	for cursor.Next() {
-		var row dailyBucket
-		if err := cursor.Scan(&row.Day, &row.Requests, &row.InTok, &row.OutTok); err != nil {
-			return nil, fmt.Errorf("daily scan: %w", err)
-		}
-		byDay[row.Day.UTC().Format("2006-01-02")] = row
-	}
-	if err := cursor.Err(); err != nil {
-		return nil, fmt.Errorf("daily rows: %w", err)
+	for key, a := range lrcDays {
+		byDay[key] = dailyBucket{Requests: a.Requests, InTok: a.PromptTokens, OutTok: a.CompletionTokens}
 	}
 
 	var routedReg sql.NullString
@@ -81,36 +64,16 @@ func queryDailySeries(ctx context.Context, db *sql.DB, sinceUnix int64, now time
 		return nil, fmt.Errorf("daily routed check: %w", err)
 	}
 	if routedReg.Valid {
-		rc, err := db.QueryContext(ctx, `
-            SELECT (charged_at AT TIME ZONE 'UTC')::date AS bucket_day,
-                   COUNT(DISTINCT request_id)::BIGINT,
-                   COALESCE(SUM(prompt_tokens), 0)::BIGINT,
-                   COALESCE(SUM(completion_tokens), 0)::BIGINT
-              FROM routed_billing_charges
-             WHERE charged_at >= $1 AND charged_at < $2
-               AND ($3 = 0 OR EXTRACT(EPOCH FROM charged_at) >= $3)
-               AND settle_reason IN ('completed', 'stream_error_with_usage', 'stream_truncated_with_usage', 'client_disconnect_with_usage')
-             GROUP BY bucket_day
-        `, start, end, sinceUnix)
+		routedDays, err := queryWindow(ctx, db, routedSource, groupDay, lo, hi, "", true)
 		if err != nil {
 			return nil, fmt.Errorf("daily routed select: %w", err)
 		}
-		defer rc.Close()
-		for rc.Next() {
-			var row dailyBucket
-			if err := rc.Scan(&row.Day, &row.Requests, &row.InTok, &row.OutTok); err != nil {
-				return nil, fmt.Errorf("daily routed scan: %w", err)
-			}
-			key := row.Day.UTC().Format("2006-01-02")
+		for key, a := range routedDays {
 			existing := byDay[key]
-			existing.Day = row.Day
-			existing.Requests += row.Requests
-			existing.InTok += row.InTok
-			existing.OutTok += row.OutTok
+			existing.Requests += a.Requests
+			existing.InTok += a.PromptTokens
+			existing.OutTok += a.CompletionTokens
 			byDay[key] = existing
-		}
-		if err := rc.Err(); err != nil {
-			return nil, fmt.Errorf("daily routed rows: %w", err)
 		}
 	}
 

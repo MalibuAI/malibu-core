@@ -127,6 +127,12 @@ func setupRollupFixture(t *testing.T) (*pgFixture, *sql.DB) {
     `); err != nil {
 		t.Fatalf("refresh OLTP grants: %v", err)
 	}
+	// Migration 037 installed the hourly-bucket triggers on the original
+	// stubs; the DROP+CREATE above removed them with the table. Re-install
+	// so every rollup test runs through the bucket read path.
+	if _, err := adminDB.ExecContext(context.Background(), `SELECT stats_rollup_install_hourly_buckets()`); err != nil {
+		t.Fatalf("install hourly buckets: %v", err)
+	}
 	return fx, adminDB
 }
 

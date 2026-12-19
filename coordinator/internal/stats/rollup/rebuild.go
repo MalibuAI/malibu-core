@@ -50,7 +50,7 @@ func runNightlyRebuild(ctx context.Context, db *sql.DB, cfg Config, logger zerol
 			return fmt.Errorf("nightly rebuild %s snapshot: %w", w, err)
 		}
 		pre[w] = preSnap
-		rows, err := computeLeaderboardRows(ctx, db, cfg, w, now)
+		rows, err := computeLeaderboardRows(ctx, db, cfg, w, now, false)
 		if err != nil {
 			return fmt.Errorf("nightly rebuild %s compute: %w", w, err)
 		}

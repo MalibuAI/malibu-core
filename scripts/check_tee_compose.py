@@ -120,11 +120,12 @@ GATEWAY_PINNED_VALUES: dict[tuple[str, ...], Any] = {
     ("auth", "key_hash"): "hmac_sha256",
 }
 CADDY_DIRECTIVES = {
-    "admin", "persist_config", "auto_https", "servers", "listener_wrappers", "proxy_protocol", "timeout",
+    "admin", "persist_config", "auto_https", "grace_period", "servers", "listener_wrappers", "proxy_protocol", "timeout",
     "fallback_policy", "log", "output", "reverse_proxy", "header_up",
 }
 CADDY_DIRECTIVE_COUNTS = {"servers": 1, "listener_wrappers": 1, "proxy_protocol": 1, "fallback_policy": 1,
-                          "reverse_proxy": 1, "header_up": 3, "admin": 1, "log": 1, "output": 1}
+                          "reverse_proxy": 1, "header_up": 3, "admin": 1, "log": 1, "output": 1,
+                          "grace_period": 1}
 
 MALIBU_OWNER = "malibuai"
 CADDY_IMAGE = "caddy:2.11.9-alpine@sha256:fc9cbc100585871d18d4e451cca7021785c90a7006087427ae5ceb3e4efe6424"
@@ -178,13 +179,21 @@ EXPECTED_DEPENDS_ON = {
         "config-init": {"condition": "service_completed_successfully", "restart": True},
         "gateway": {"condition": "service_started"},
     },
+    # tee-router: compose stops the gateway (and caddy before it) first, so
+    # in-flight sealed requests keep their tee-router until the gateway exits.
     "gateway": {
         "config-init": {"condition": "service_completed_successfully", "restart": True},
         "db-import": {"condition": "service_completed_successfully"},
         "netns": {"condition": "service_started"},
+        "tee-router": {"condition": "service_started"},
     },
     "tee-router": {"netns": {"condition": "service_started"}},
     "db-import": {"config-init": {"condition": "service_completed_successfully"}},
+}
+PROD_CADDY_DEPENDS_ON = {
+    "config-init": {"condition": "service_completed_successfully", "restart": True},
+    "gateway": {"condition": "service_started"},
+    "netns": {"condition": "service_started"},
 }
 EXPECTED_SECURITY_OPT = {
     "config-init": [NNP],
@@ -220,10 +229,21 @@ EXPECTED_NETWORK_MODE = {
     "db-import": None,
 }
 EXPECTED_EDGE_IP = {"netns": NETNS_IP, "caddy": CADDY_IP, "db-import": DB_IMPORT_IP}
+# Caddy starts only after the gateway answers /healthz on its internal
+# address, and SIGTERM during the wait exits at once. /healthz, not /readyz:
+# the pinned gateway image may predate /readyz (a 404 there would keep Caddy
+# down for good). CADDY_GRACE_PERIOD bounds Caddy's graceful stop inside
+# STOP_GRACE_PERIOD.
+CADDY_READY_WAIT = (
+    "trap 'exit 0' TERM; until wget -q -T 2 -O /dev/null http://172.30.250.3:9443/healthz; "
+    "do sleep 1; done; exec "
+)
+CADDY_GRACE_PERIOD = "60s"
+PROD_CADDY_COMMAND = ["/bin/sh", "-c", CADDY_READY_WAIT + "caddy run --config /etc/caddy/Caddyfile --adapter caddyfile"]
 EXPECTED_COMMAND = {
     "gateway": ["-config", "/etc/malibu/gateway.yaml"],
     "db-import": ["-config", "/etc/malibu/gateway.yaml", "-import-db"],
-    "caddy": ["caddy", "run", "--adapter", "caddyfile", "--config", "/etc/malibu/Caddyfile"],
+    "caddy": ["/bin/sh", "-c", CADDY_READY_WAIT + "caddy run --adapter caddyfile --config /etc/malibu/Caddyfile"],
 }
 EXPECTED_RESTART = {"config-init": "no", "db-import": "no"}
 # Overlay service -> staging service, and overlay keys a single-file dstack
@@ -323,7 +343,7 @@ DB_IMPORT_ENV = set(DB_IMPORT_OPTIONAL_ENV)
 # value cannot slip past a check that reads only part of a service. A
 # reviewed prod change updates the hash in the same PR:
 #   python3 scripts/check_tee_compose.py --print-expected prod-hash
-PROD_CANONICAL_SHA256 = "3d06f866aed20d640304179788247acf45a7076ebafea03beef9e7367a9f51eb"
+PROD_CANONICAL_SHA256 = "5e0a3716ad510c9f28d00a86b9f2fc3631539c4e5da8a0c08d237440cbe8f757"
 PROD_SEALED_ONLY_LINES = "features:\n  ehbp:\n    tee_sealed_only: true\n"
 PRELAUNCH_BEGIN = "cat >\"$malibu_tmp\" <<'MALIBU_SECCOMP_PROFILE_EOF' || malibu_fail \"write $malibu_tmp\"\n"
 PRELAUNCH_END = "\nMALIBU_SECCOMP_PROFILE_EOF\n"
@@ -481,6 +501,8 @@ def check_caddyfile(text: str) -> list[str]:
             errors.append("Caddyfile: `admin off` is required in the global block")
         if (["auto_https", "off"], None) not in g:
             errors.append("Caddyfile: `auto_https off` is required in the global block")
+        if (["grace_period", CADDY_GRACE_PERIOD], None) not in g:
+            errors.append(f"Caddyfile: `grace_period {CADDY_GRACE_PERIOD}` is required in the global block")
         servers = [c for t, c in g if t and t[0] == "servers"]
         ok = False
         if len(servers) == 1 and [t for t, c in g if t and t[0] == "servers"][0] == ["servers", f":{PUBLISHED_PORT}"]:
@@ -1332,6 +1354,7 @@ x-malibu-templates:
         admin off
         persist_config off
         auto_https off
+        grace_period 60s
         servers :8080 {
             listener_wrappers {
                 proxy_protocol {
@@ -1446,7 +1469,13 @@ services:
 
   caddy:
     image: caddy:2.11.9-alpine@sha256:fc9cbc100585871d18d4e451cca7021785c90a7006087427ae5ceb3e4efe6424
-    command: ["caddy", "run", "--adapter", "caddyfile", "--config", "/etc/malibu/Caddyfile"]
+    # Caddy binds its ports only once the gateway answers /healthz (it
+    # listens and its database answers), so a booting CVM never wins a
+    # connection: the Phala gateway races connects across app replicas.
+    # depends_on gateway also makes compose stop caddy first: its listener
+    # closes at once and grace_period 60s lets in-flight requests finish
+    # through a still-running gateway, inside the 75s grace.
+    command: ["/bin/sh", "-c", "trap 'exit 0' TERM; until wget -q -T 2 -O /dev/null http://172.30.250.3:9443/healthz; do sleep 1; done; exec caddy run --adapter caddyfile --config /etc/malibu/Caddyfile"]
     user: "65532:65532"
     stop_grace_period: 75s
     environment:
@@ -1503,6 +1532,8 @@ services:
       db-import:
         condition: service_completed_successfully
       netns:
+        condition: service_started
+      tee-router:
         condition: service_started
     network_mode: service:netns
     stop_grace_period: 75s
@@ -1894,6 +1925,19 @@ def check_compose_escapes(name: str, compose_text: str) -> list[str]:
     return errors
 
 
+def _global_grace_ok(caddyfile: str) -> bool:
+    """The template opens with the global block (`{` ... `}` at column 0): it
+    must hold `grace_period CADDY_GRACE_PERIOD` once, and no other line of the
+    template may set grace_period."""
+    lines = caddyfile.split("\n")
+    if not lines or lines[0] != "{" or "}" not in lines:
+        return False
+    end = lines.index("}")
+    want = f"    grace_period {CADDY_GRACE_PERIOD}"
+    hits = [i for i, line in enumerate(lines) if line.strip().startswith("grace_period")]
+    return len(hits) == 1 and 0 < hits[0] < end and lines[hits[0]] == want
+
+
 def check_prod(
     prod_compose: dict[str, Any] | None,
     prod_compose_text: str,
@@ -1951,6 +1995,17 @@ def check_prod(
     for name, want in PROD_EXPECTED_COMMAND.items():
         if services[name].get("command") != want:
             errors.append(f"docker-compose.prod.yaml: {name}: command must be exactly {want}")
+    if services["caddy"].get("command") != PROD_CADDY_COMMAND:
+        errors.append(f"docker-compose.prod.yaml: caddy: command must be exactly {PROD_CADDY_COMMAND}")
+    if services["caddy"].get("depends_on") != PROD_CADDY_DEPENDS_ON:
+        errors.append(f"docker-compose.prod.yaml: caddy: depends_on must be exactly {PROD_CADDY_DEPENDS_ON} "
+                      "(compose stops caddy before the gateway)")
+    if services["gateway"].get("depends_on") != EXPECTED_DEPENDS_ON["gateway"]:
+        errors.append(f"docker-compose.prod.yaml: gateway: depends_on must be exactly {EXPECTED_DEPENDS_ON['gateway']} "
+                      "(compose stops the gateway before tee-router)")
+    prod_caddyfile = (prod_compose.get("x-malibu-templates") or {}).get("caddyfile") or ""
+    if not _global_grace_ok(prod_caddyfile):
+        errors.append(f"docker-compose.prod.yaml: Caddyfile: `grace_period {CADDY_GRACE_PERIOD}` is required in the global block")
     templates_keys = set(prod_compose.get("x-malibu-templates") or {})
     if templates_keys != {"gateway_yaml", "caddyfile"}:
         errors.append("docker-compose.prod.yaml: x-malibu-templates must hold exactly gateway_yaml and caddyfile")

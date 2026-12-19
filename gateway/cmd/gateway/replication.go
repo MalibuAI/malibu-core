@@ -231,6 +231,11 @@ func startPeerServer(o replicationOptions, dbs map[string]string) (*peerServer, 
 			slog.Error("peer listener stopped", "error", err)
 		}
 	}()
+	if host, _, _ := net.SplitHostPort(o.PeerListen); net.ParseIP(host).IsUnspecified() {
+		// Anyone who reaches this port and holds the seed can read the
+		// databases: the deployment must keep it off public networks.
+		slog.Warn("replication primary: peer listener binds every interface; publish its port to the standby only", "address", o.PeerListen)
+	}
 	slog.Info("replication primary: peer listener up", "address", o.PeerListen, "peer_key", id.Fingerprint(), "databases", len(dbs))
 	return &peerServer{srv: srv, sources: sources}, nil
 }
@@ -263,15 +268,16 @@ func runStandby(ctx context.Context, o replicationOptions, dbs map[string]string
 			}
 			if errors.Is(err, replica.ErrNotReplica) || errors.Is(err, replica.ErrPageSize) ||
 				errors.Is(err, replica.ErrSourceChanged) || errors.Is(err, replica.ErrSourceStale) ||
-				errors.Is(err, replica.ErrRefused) || errors.Is(err, replica.ErrUnknownDatabase) ||
-				errors.Is(err, replica.ErrBusy) {
+				errors.Is(err, replica.ErrRefused) || errors.Is(err, replica.ErrUnknownDatabase) {
 				slog.Error("replication standby: copy needs an operator", "db", f.Name, "path", f.Path, "error", err)
 				return 1
 			}
-			if err != nil && strings.Contains(err.Error(), "resting between full hashes") {
-				slog.Info("replication pass deferred: source resting between full hashes", "db", f.Name)
+			if errors.Is(err, replica.ErrCoolingDown) || errors.Is(err, replica.ErrSourceBusy) {
+				slog.Info("replication pass deferred by the source", "db", f.Name, "reason", err)
 				continue
 			}
+			// Anything else, including ErrBusy (another process holding this
+			// copy's lock for a pass), is retried at the next interval.
 			if err != nil {
 				lag := "never"
 				if t, ok := lastVerified[f.Name]; ok {

@@ -710,7 +710,7 @@ func TestBusySourceAnswers503(t *testing.T) {
 	h.source.mu.Lock()
 	_, err := h.follower.SyncOnce(context.Background())
 	h.source.mu.Unlock()
-	if err == nil || !strings.Contains(err.Error(), "503") {
+	if !errors.Is(err, ErrSourceBusy) {
 		t.Fatalf("busy source: %v", err)
 	}
 	h.sync(t)
@@ -730,7 +730,16 @@ func TestStalledFollowerEndsItsPass(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer resp.Body.Close()
-	time.Sleep(2 * time.Second) // never read
+	// Never read. The source must end the pass on its own (how soon
+	// depends on the kernel's socket buffers).
+	deadline := time.Now().Add(30 * time.Second)
+	for !h.source.mu.TryLock() {
+		if time.Now().After(deadline) {
+			t.Fatal("stalled follower still holds the source's pass")
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	h.source.mu.Unlock()
 	if _, err := h.src.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
 		t.Fatal(err)
 	}
@@ -899,7 +908,7 @@ func TestHashRest(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, err := h.follower.SyncOnce(context.Background())
-	if err == nil || !strings.Contains(err.Error(), "503") {
+	if !errors.Is(err, ErrCoolingDown) {
 		t.Fatalf("pass inside the rest: %v", err)
 	}
 	h.source.mu.Lock()

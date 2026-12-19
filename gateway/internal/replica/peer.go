@@ -132,6 +132,23 @@ func (p *PeerIdentity) Client(timeout time.Duration) *http.Client {
 
 // Handler serves POST /peer/v1/sync/{name} for the named sources. It must only
 // be mounted on the peer listener, whose TLS config is ServerTLS.
+// StatusHeader carries the reason of a 503 from the source, so the follower
+// maps it to a typed error instead of reading the message.
+const StatusHeader = "X-Malibu-Replica-Status"
+
+// statusCode names a source-side 503 reason on the wire.
+func statusCode(err error) string {
+	switch {
+	case errors.Is(err, ErrSourceBusy):
+		return "busy"
+	case errors.Is(err, ErrCoolingDown):
+		return "resting"
+	case errors.Is(err, ErrEmptySource):
+		return "empty"
+	}
+	return ""
+}
+
 // StallTimeout bounds one write to a follower. A follower that stops reading
 // ends its pass, so it cannot hold the source's read snapshot (which keeps
 // the primary's WAL from being reset) or its pass lock.
@@ -185,6 +202,7 @@ func Handler(sources map[string]*Source) http.Handler {
 		switch {
 		case err == nil:
 		case !sw.started && (errors.Is(err, ErrSourceBusy) || errors.Is(err, ErrEmptySource) || errors.Is(err, ErrCoolingDown)):
+			w.Header().Set(StatusHeader, statusCode(err))
 			http.Error(w, err.Error(), http.StatusServiceUnavailable)
 		case !sw.started:
 			slog.Warn("replica sync failed", "db", r.PathValue("name"), "error", err)

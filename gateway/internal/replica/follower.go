@@ -51,8 +51,6 @@ type Follower struct {
 	BaseURL    string
 	Client     *http.Client
 	BlockPages int
-
-	prevUnverified bool
 }
 
 func (f *Follower) blockPages() int {
@@ -182,10 +180,13 @@ func (f *Follower) SyncOnce(ctx context.Context) (Stats, error) {
 	if m.rec.Refused != "" {
 		return st, fmt.Errorf("%w: %s", ErrRefused, m.rec.Refused)
 	}
+	// Whether the copy was unverified before this pass; a pass that commits
+	// nothing restores exactly that state.
+	var prevUnverified bool
 	if _, err := os.Stat(f.Path + UnverifiedSuffix); err == nil {
-		f.prevUnverified = true
+		prevUnverified = true
 	} else if errors.Is(err, os.ErrNotExist) {
-		f.prevUnverified = false
+		prevUnverified = false
 	} else {
 		return st, err
 	}
@@ -193,7 +194,7 @@ func (f *Follower) SyncOnce(ctx context.Context) (Stats, error) {
 	// says. Create it owner-only before SQLite does (SQLite gives -wal and
 	// -shm the database file's mode).
 	if _, err := os.Stat(f.Path); errors.Is(err, os.ErrNotExist) {
-		f.prevUnverified = true
+		prevUnverified = true
 		if err := touch(f.Path + UnverifiedSuffix); err != nil {
 			return st, err
 		}
@@ -229,7 +230,7 @@ func (f *Follower) SyncOnce(ctx context.Context) (Stats, error) {
 	}
 	if local.PageCount == 0 {
 		// An empty copy is not a verified snapshot, whatever the flag says.
-		f.prevUnverified = true
+		prevUnverified = true
 	}
 	body, err := json.Marshal(SyncRequest{Version: ProtocolVersion, BlockPages: bp, Hashes: encodeHashes(local.Hashes)})
 	if err != nil {
@@ -248,6 +249,15 @@ func (f *Follower) SyncOnce(ctx context.Context) (Stats, error) {
 	if resp.StatusCode == http.StatusNotFound {
 		return st, fmt.Errorf("%w: %s", ErrUnknownDatabase, f.Name)
 	}
+	if resp.StatusCode == http.StatusServiceUnavailable {
+		// The source names why in a header; each reason is a typed error.
+		reason := resp.Header.Get(StatusHeader)
+		for _, e := range []error{ErrSourceBusy, ErrCoolingDown, ErrEmptySource} {
+			if reason == statusCode(e) {
+				return st, fmt.Errorf("replica: sync %s: %w", f.Name, e)
+			}
+		}
+	}
 	if resp.StatusCode != http.StatusOK {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 		return st, fmt.Errorf("replica: sync %s: source answered %d: %s", f.Name, resp.StatusCode, bytes.TrimSpace(msg))
@@ -262,7 +272,7 @@ func (f *Follower) SyncOnce(ctx context.Context) (Stats, error) {
 		if !st.Changed {
 			// Nothing was committed: the copy is the verified one from the
 			// previous pass, if that pass verified.
-			return st, errors.Join(err, f.restoreVerifiedFlag(local))
+			return st, errors.Join(err, f.restoreVerifiedFlag(prevUnverified))
 		}
 		return st, err
 	}
@@ -326,8 +336,8 @@ func touch(path string) error {
 // restoreVerifiedFlag is called when a pass committed nothing. The flag is
 // cleared only if the previous state was verified, which the caller knew
 // before this pass touched it.
-func (f *Follower) restoreVerifiedFlag(_ Manifest) error {
-	if f.prevUnverified {
+func (f *Follower) restoreVerifiedFlag(prevUnverified bool) error {
+	if prevUnverified {
 		return nil
 	}
 	return os.Remove(f.Path + UnverifiedSuffix)

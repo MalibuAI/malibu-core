@@ -250,6 +250,11 @@ type Server struct {
 	coordModelsKnown              map[string]bool
 	coordModelsReasoningAt        time.Time
 	coordModelsReasoningAttemptAt time.Time
+	supportHookOnce               sync.Once
+	supportHook                   *supportWebhookDispatcher
+	supportLimits                 *requestRateLimiter
+	supportEmailSem               chan struct{}
+	supportEmailWG                sync.WaitGroup
 }
 
 type prepaidObservation struct {
@@ -312,6 +317,7 @@ type Store interface {
 	storage.CapacityStore
 	storage.HealthStore
 	storage.ExplorerStore
+	storage.SupportTicketStore
 	// HasImportRecord reports whether the database was seeded by
 	// -import-db (deploy/tee/DB-IMPORT.md); see loadRuntimeKillSwitch.
 	HasImportRecord(ctx context.Context) (bool, error)
@@ -340,6 +346,11 @@ type ReadStore interface {
 	BuyerDemandTimeseries(ctx context.Context, buyerHash string, since, until time.Time, hourly bool) ([]storage.BuyerUsageBucket, error)
 	GetSwarmUsageSummary(ctx context.Context, accountID, swarmID string) (storage.SwarmUsageSummary, error)
 	DemandServedPathLatencyPercentiles(ctx context.Context, since, until time.Time) ([]storage.DemandServedPathLatencyCell, error)
+	ListSupportTicketsByAccount(ctx context.Context, accountID, statusFilter string, limit int) ([]storage.SupportTicketSummary, error)
+	GetSupportTicketByAccount(ctx context.Context, ticketID, accountID string) (storage.SupportTicket, []storage.SupportTicketMessage, error)
+	GetSupportTicketByVisitorHash(ctx context.Context, ticketID, visitorTokenHash string) (storage.SupportTicket, []storage.SupportTicketMessage, error)
+	AdminListSupportTickets(ctx context.Context, filter storage.SupportTicketAdminFilter) ([]storage.SupportTicketSummary, error)
+	AdminGetSupportTicket(ctx context.Context, ticketID string) (storage.SupportTicket, []storage.SupportTicketMessage, error)
 }
 
 type Option func(*Server)
@@ -457,6 +468,8 @@ func New(cfg config.Config, store Store, oauth auth.OAuthProvider, opts ...Optio
 		fundingProbeSem:          make(chan struct{}, 8),
 		instantFundingProbeSem:   make(chan struct{}, 2),
 		syncFundingProbeSem:      make(chan struct{}, 8),
+		supportLimits:            newRequestRateLimiter(),
+		supportEmailSem:          make(chan struct{}, supportEmailMaxInFlight),
 		routerBackend:            newRouterBackendManager(cfg.RouterBackend, cfg.Auth.KeyHashSecret, cfg.NonStreamRequestTimeout()),
 		routedInFlight:           make(map[string]struct{}),
 	}
@@ -621,10 +634,16 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("/v1/flop/", s.withCORSMethods([]string{http.MethodGet, http.MethodPost}, http.HandlerFunc(s.handleFlopProxy)))
 	mux.Handle("/v1/network-stats", s.withCORS(http.MethodGet, http.HandlerFunc(s.handlePublicStatsOverview)))
 	mux.Handle("/v1/feedback", s.withCORSWithCredentials(http.MethodPost, http.HandlerFunc(s.handleFeedback)))
+	mux.Handle("/v1/tickets", s.withCORSMethods([]string{http.MethodGet, http.MethodPost}, http.HandlerFunc(s.handleTickets)))
+	mux.Handle("/v1/tickets/", s.withCORSMethods([]string{http.MethodGet, http.MethodPost}, http.HandlerFunc(s.handleTicketItem)))
+	mux.Handle("/v1/support/chat", s.withCORSMethods([]string{http.MethodPost}, http.HandlerFunc(s.handleSupportChatCreate)))
+	mux.Handle("/v1/support/chat/", s.withCORSMethods([]string{http.MethodGet, http.MethodPost}, http.HandlerFunc(s.handleSupportChatItem)))
 	mux.HandleFunc("/healthz", s.handleHealthz)
 	mux.HandleFunc("/readyz", s.handleReadyz)
 	mux.HandleFunc("/metrics", s.handleMetrics)
 	mux.HandleFunc("/admin/feedback-summary", s.handleFeedbackSummary)
+	mux.HandleFunc("/admin/tickets", s.handleAdminTickets)
+	mux.HandleFunc("/admin/tickets/", s.handleAdminTicketItem)
 	mux.HandleFunc("/admin/demand-latency", s.handleDemandLatency)
 	mux.HandleFunc("/admin/kill-switch", s.handleKillSwitch)
 	mux.HandleFunc("/admin/buyer-hold", s.handleBuyerHold)
@@ -3303,6 +3322,12 @@ var gatewayRetryableByCode = map[string]bool{
 	// Same class as ehbp_keys_unavailable: the TEE attestation route is
 	// unconfigured or its upstream is unusable for now.
 	"ehbp_attestation_unavailable": true,
+	// First-party support chat/ticket transient errors.
+	"support_rate_limited":       true,
+	"support_limit_check_failed": true,
+	"support_store_failed":       true,
+	"support_token_failed":       true,
+	"support_unavailable":        true,
 }
 
 // gatewayPermanentCodes is the explicit "yes, false is correct" allow-list
@@ -3319,6 +3344,14 @@ var gatewayPermanentCodes = map[string]bool{
 	// SPEC-006-R040 device authorization refusals.
 	"invalid_client_name": true, "device_code_not_found": true, "invalid_decision": true,
 	"device_approve_restricted_key": true, "too_many_api_keys": true,
+	// First-party support chat/ticket permanent refusals.
+	"empty_patch": true, "human_takeover_active": true, "agent_operator_role_forbidden": true,
+	"invalid_category": true, "invalid_channel": true, "invalid_filter": true, "invalid_patch": true,
+	"invalid_reply": true, "invalid_sender_role": true, "invalid_status": true,
+	"invalid_support_request": true, "unsupported_media_type": true,
+	"ticket_closed": true, "ticket_message_limit": true, "ticket_not_found": true, "too_many_open_tickets": true,
+	"invalid_text": true, "empty_message": true, "message_too_long": true,
+	"invalid_subject": true, "subject_required": true, "subject_too_long": true,
 	// SPEC-056 seller API refusals.
 	"seller_marketplace_unavailable": true, "invalid_seller_key": true, "seller_console_auth_required": true, "seller_self_serve_closed": true,
 	"credential_reported": true, "invalid_report": true, "invalid_denylist_import": true, "invalid_denylist_remove": true, "denylist_entry_not_found": true,

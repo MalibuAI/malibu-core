@@ -352,6 +352,9 @@ func main() {
 	// Background loops have already stopped (they all watch ctx); only the
 	// HTTP drain remains, so live streams finish and settle.
 	drainHTTPServer(httpServer, opts.ShutdownDrain)
+	supportDrainCtx, supportDrainCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	gatewayRouter.DrainSupportBackground(supportDrainCtx)
+	supportDrainCancel()
 	slog.Info("gateway shutdown complete")
 }
 

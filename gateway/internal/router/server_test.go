@@ -7872,6 +7872,16 @@ var gatewayEmittedErrorCodes = []string{
 	"device_auth_failed", "device_auth_busy",
 	"invalid_client_name", "device_code_not_found", "invalid_decision",
 	"device_approve_restricted_key", "too_many_api_keys", "device_code_attempts_exceeded",
+	// First-party support chat/ticket API.
+	"empty_patch", "human_takeover_active", "agent_operator_role_forbidden",
+	"invalid_category", "invalid_channel", "invalid_filter", "invalid_patch",
+	"invalid_reply", "invalid_sender_role", "invalid_status",
+	"invalid_support_request", "unsupported_media_type",
+	"support_limit_check_failed", "support_rate_limited", "support_store_failed",
+	"support_token_failed", "support_unavailable",
+	"ticket_closed", "ticket_message_limit", "ticket_not_found", "too_many_open_tickets",
+	"invalid_text", "empty_message", "message_too_long",
+	"invalid_subject", "subject_required", "subject_too_long",
 	// SPEC-056 seller marketplace API.
 	"seller_marketplace_unavailable", "invalid_seller_key", "seller_auth_failed", "seller_auth_unavailable",
 	"seller_console_auth_required", "seller_self_serve_closed", "seller_management_key_forbidden", "siwe_verification_failed", "too_many_seller_keys",

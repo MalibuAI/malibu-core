@@ -252,6 +252,10 @@ func openForQuotaDailyUsageTest(t *testing.T, name string) *Store {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = s.Close() })
+	// Stop the backfill goroutine Open started: these tests drive the
+	// backfill themselves, and a goroutine scheduled late would otherwise
+	// finish a range a test set up on purpose (Close stops it again, a no-op).
+	s.stopQuotaDailyUsageBackfill()
 	finishQuotaDailyUsageBackfill(t, s)
 	// Retention deletes are floor-guarded by a trigger; the running total
 	// must follow any delete, so lift the guard for these tests.

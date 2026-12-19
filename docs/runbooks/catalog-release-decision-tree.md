@@ -170,6 +170,15 @@ also adds `pricing_only`, its three canary checks pass as "not required", and
 GO, and it re-runs coverage and config identity under the Pearl lease before
 mutating anything.
 
+`rollback_preconditions` verifies the live release with
+`verify-directory --rollback-target`. A live release published before a newer
+verifier rule may fail that rule. When the coordinator already tolerates it
+(for example, it denies only the affected artifacts at admission), pin the
+release's artifact-feed sha256 and the affected attachments in
+`ROLLBACK_SEPARATION_GRANDFATHER` in `scripts/catalog-release.py` through a
+reviewed PR. Never relax the rule for incoming releases. Remove a pin once its
+release has left the retained window (SPEC-023 v0.22.65).
+
 ### Exit codes
 
 | Code | Meaning | Action |

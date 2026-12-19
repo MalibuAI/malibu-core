@@ -121,7 +121,8 @@ test-catalog-lane:
 		scripts.tests.test_catalog_pricing_lane \
 		scripts.tests.test_renew_served_feed_check \
 		scripts.tests.test_check_bound_release_pins \
-		scripts.tests.test_mlx_admission_gate
+		scripts.tests.test_mlx_admission_gate \
+		scripts.tests.test_uncensored_weight_separation
 	bash scripts/test-autotune-activate.sh
 	bash scripts/test-renew-autotune-static-feed.sh
 

@@ -653,7 +653,10 @@ pf_live() {
     record rollback_preconditions 0 "cannot read the live release $CURRENT_TARGET"; return 1
   fi
   release_identity "$LIVE" LIVE || { record rollback_preconditions 0 "live release identity is malformed"; return 1; }
-  if ! python3 -I "$SCRIPT_DIR/catalog-release.py" verify-directory --directory "$LIVE" \
+  # --rollback-target: the live release is judged as the rollback target, so a
+  # pinned pre-#316 artifact feed keeps verifying (catalog-release.py
+  # ROLLBACK_SEPARATION_GRANDFATHER); every other check is unchanged.
+  if ! python3 -I "$SCRIPT_DIR/catalog-release.py" verify-directory --rollback-target --directory "$LIVE" \
       --tier2-coordinator-config "$WORK/gate/tier2-trust-root.yaml" >"$WORK/verify-live.out" 2>&1; then
     record rollback_preconditions 0 "live release $CURRENT_TARGET does not verify: $(tail -n 3 "$WORK/verify-live.out")"; return 1
   fi

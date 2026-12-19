@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import base64
 import contextlib
+import contextvars
 import copy
 import datetime as _dt
 import hashlib
@@ -2451,6 +2452,40 @@ def _artifact_has_uncensored_weight_marker(artifact_id: str, artifact: dict) -> 
     return False
 
 
+# Signed artifact feeds published before the uncensored weight-separation rule
+# (#316) that are still live or retained on the coordinator host. Each release
+# id (a catalog/autotune/release-ledger.json row) maps to the sha256 of its exact
+# autotune-artifacts.json bytes; the attachments the rule now refuses are the
+# same four in each. They are waived ONLY when the caller judges an already-live
+# release (`verify-directory --rollback-target`, or `--allow-expired-tier2`,
+# which is documented for already-live releases only); an incoming release is
+# always held to the rule, even one whose feed bytes match a pin. The pin test
+# fails after ROLLBACK_SEPARATION_GRANDFATHER_EXPIRES: remove the pins once
+# these releases have left the retained window, or renew the date with a reason.
+ROLLBACK_SEPARATION_GRANDFATHER_EXPIRES = "2027-02-15"
+ROLLBACK_SEPARATION_GRANDFATHER_RELEASES: dict[str, str] = {
+    "published-2026-12-16-grok-4-7-reprice-v320": "029b399ef1d15232530b366b638e2fc3349e6ad2a94e24411f64ac1832b51694",
+    "published-2026-12-16-flash-cached-reprice-v319": "2dbb62b984be2a12acd3b43741dad7586cb6fec320d51e5f9d412fe34069d5b7",
+    "published-2026-12-16-deepseek-1214-reprice-v318": "b49d7146bb25b53ceba88a37d6aa612f44497a8a360ea48a979c3e913d6737a0",
+}
+_ROLLBACK_SEPARATION_PINNED_ATTACHMENTS = frozenset({
+    ("google-gemma-4-26b-a4b-it", "gguf-iq4-xs-16gb"),
+    ("google-gemma-4-26b-a4b-it", "gguf-q8-0-32gb"),
+    ("qwen/qwen3.6-35b-a3b", "gguf-q4-k-m-24gb"),
+    ("qwen/qwen3.6-35b-a3b", "gguf-q6-k-32gb"),
+})
+ROLLBACK_SEPARATION_GRANDFATHER: dict[str, frozenset[tuple[str, str]]] = {
+    digest: _ROLLBACK_SEPARATION_PINNED_ATTACHMENTS
+    for digest in ROLLBACK_SEPARATION_GRANDFATHER_RELEASES.values()
+}
+
+# The attachments waived for the artifact feed being validated right now; set
+# only by validate_artifact_feed(rollback_target=True) for a pinned feed.
+_SEPARATION_WAIVER: contextvars.ContextVar[frozenset[tuple[str, str]]] = contextvars.ContextVar(
+    "_SEPARATION_WAIVER", default=frozenset()
+)
+
+
 def validate_uncensored_weight_separation(
     model_key: str,
     artifact_id: str,
@@ -2459,6 +2494,13 @@ def validate_uncensored_weight_separation(
 ) -> None:
     """Fail closed if uncensored/abliterated/heretic weights are attached under
     a non-uncensored base model_id, or vice versa."""
+    if (model_key, artifact_id) in _SEPARATION_WAIVER.get():
+        print(
+            f"catalog-release: WARNING: {label}: weight-separation rule waived for a pinned "
+            "pre-#316 rollback-target feed",
+            file=sys.stderr,
+        )
+        return
     model_uncensored = _has_uncensored_weight_marker(model_key)
     artifact_uncensored = _artifact_has_uncensored_weight_marker(artifact_id, artifact)
     if not model_uncensored and artifact_uncensored:
@@ -2675,6 +2717,8 @@ def validate_artifact_feed(
     candidate: bytes,
     candidate_obj: dict,
     label: str = "autotune-artifacts",
+    *,
+    rollback_target: bool = False,
 ) -> dict:
     """Validate a published artifact feed against SPEC-023 §3.7.3-§3.7.5.
 
@@ -2708,7 +2752,18 @@ def validate_artifact_feed(
         fail(f"{label}: candidate_catalog_sha256 must be lowercase 64-hex")
     if digest != sha256(candidate):
         fail(f"{label}: candidate_catalog_sha256 does not match the candidate catalog bytes")
-    validate_artifact_models(value["models"], label, allow_unmeasured_size=False)
+    # A pinned pre-#316 feed judged as a rollback target is waived from the
+    # weight-separation rule for its pinned attachments only.
+    waiver = (
+        ROLLBACK_SEPARATION_GRANDFATHER.get(hashlib.sha256(data).hexdigest(), frozenset())
+        if rollback_target
+        else frozenset()
+    )
+    token = _SEPARATION_WAIVER.set(waiver)
+    try:
+        validate_artifact_models(value["models"], label, allow_unmeasured_size=False)
+    finally:
+        _SEPARATION_WAIVER.reset(token)
     require_unique_artifact_hashes(value["models"], label)
     require_primary_artifact_consistency(value["models"], candidate_obj, label)
     return value
@@ -6893,6 +6948,7 @@ def verify_directory(
     tier2_coordinator_config: pathlib.Path | None = None,
     tier2_coordinator_overlay: pathlib.Path | None = None,
     allow_expired_tier2: bool = False,
+    rollback_target: bool = False,
 ) -> None:
     candidate_path = directory / "autotune-candidates.json"
     demand_path = directory / "demand-rank.json"
@@ -6926,7 +6982,13 @@ def verify_directory(
     signed_feeds = [(candidate_path, candidate), (demand_path, demand), (rate_card_path, rate_card), (cb_policy_path, cb_policy)]
     if artifact_path.exists():
         artifacts = artifact_path.read_bytes()
-        artifact_obj = validate_artifact_feed(artifacts, candidate, candidate_obj)
+        # --allow-expired-tier2 is only passed for a release that is already live
+        # or already strictly verified before going live (the deploy's live
+        # check; the pricing-recovery helper's terminal side), so it judges the
+        # release as a rollback target too.
+        artifact_obj = validate_artifact_feed(
+            artifacts, candidate, candidate_obj, rollback_target=rollback_target or allow_expired_tier2
+        )
         # SPEC-023 v0.17.1: an assembled release is held to the same floor.
         require_feed_consumer_floor(artifact_obj["models"])
         if artifacts != canonical_sorted_bytes(artifact_obj):
@@ -8912,7 +8974,16 @@ def main() -> int:
         action="store_true",
         help=(
             "accept a Tier-2 catalog past expires_at (its signature and every other check still apply). "
-            "Only for judging an ALREADY-LIVE release, never an incoming one"
+            "Only for judging an ALREADY-LIVE release, never an incoming one; implies --rollback-target"
+        ),
+    )
+    directory_parser.add_argument(
+        "--rollback-target",
+        action="store_true",
+        help=(
+            "judge an ALREADY-LIVE release as a rollback target: a feed pinned in "
+            "ROLLBACK_SEPARATION_GRANDFATHER is waived from the uncensored weight-separation "
+            "rule for its pinned attachments only. Never for an incoming release"
         ),
     )
     check_parser = sub.add_parser("check-tier2-binding")
@@ -9109,6 +9180,7 @@ def main() -> int:
                 args.tier2_coordinator_config,
                 args.tier2_coordinator_overlay,
                 args.allow_expired_tier2,
+                args.rollback_target,
             )
         elif args.command == "check-tier2-binding":
             cmd_check_tier2_binding(args.candidate, args.tier2, args.require_serving, args.rate_card, args.exclusions)

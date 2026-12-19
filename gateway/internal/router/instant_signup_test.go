@@ -578,6 +578,8 @@ func TestInstantSignupProbeSaturationFailsClosedAndIsolatesPayingProbes(t *testi
 		case prepaidUpstreamPrefix + "balance":
 			balanceCalls.Add(1)
 			return responseWithBody(http.StatusOK, jsonHeader, `{"paid":"5.000000","available":"5.000000"}`), nil
+		case prepaidUpstreamPrefix + "deposit-tx":
+			return responseWithBody(http.StatusOK, jsonHeader, `{"status":"credited","available":"5.000000"}`), nil
 		case "/v1/chat/completions":
 			chatCalls.Add(1)
 			return responseWithBody(http.StatusOK, jsonHeader, retryChatSuccessBody), nil
@@ -642,12 +644,20 @@ func TestInstantSignupProbeSaturationFailsClosedAndIsolatesPayingProbes(t *testi
 		t.Fatalf("prepaidMarker-primed saturated instant probe leaked upstream: chatCalls=%d balanceCalls=%d", chatCalls.Load(), balanceCalls.Load())
 	}
 
-	// A funded instant-signup account (confirmed instant_funded marker) is still
-	// admitted without waiting on instantFundingProbeSem.
-	srv.noteAccountFunding(v.AccountID, true)
+	// A credited deposit (/v1/balance/deposit-tx) persists instant_funded, so
+	// the instant-signup account is admitted immediately even while
+	// instantFundingProbeSem is saturated.
+	depReq := httptest.NewRequest(http.MethodPost, "/v1/balance/deposit-tx", strings.NewReader(`{"tx_hash":"0xabc"}`))
+	depReq.Header.Set("Authorization", "Bearer "+signup.APIKey)
+	depReq.Header.Set("Content-Type", "application/json")
+	depRec := httptest.NewRecorder()
+	h.ServeHTTP(depRec, depReq)
+	if depRec.Code != http.StatusOK {
+		t.Fatalf("deposit-tx status=%d body=%s", depRec.Code, depRec.Body.String())
+	}
 	out = postChat(t, h, signup.APIKey, chatBody(false), map[string]string{"X-Request-ID": "00000000-0000-4000-8000-00000000c103"})
-	if out.Code != http.StatusOK || chatCalls.Load() != 1 {
-		t.Fatalf("funded instant chat under saturation: status=%d chatCalls=%d body=%s", out.Code, chatCalls.Load(), out.Body.String())
+	if out.Code != http.StatusOK || chatCalls.Load() != 1 || balanceCalls.Load() != 0 {
+		t.Fatalf("funded instant chat under saturation: status=%d chatCalls=%d balanceCalls=%d body=%s", out.Code, chatCalls.Load(), balanceCalls.Load(), out.Body.String())
 	}
 	srv.noteAccountFunding(v.AccountID, false)
 
@@ -745,9 +755,13 @@ func TestProbeLeaderCancelRetriesLiveWaiter(t *testing.T) {
 	<-leaderDone
 	srv.prepaidZeroProbeMu.Lock()
 	canceled := flight.leaderCanceled
+	_, hasZero := srv.prepaidZeroProbe[acct]
 	srv.prepaidZeroProbeMu.Unlock()
 	if !canceled {
 		t.Fatal("expected flight.leaderCanceled=true after leader cancel")
+	}
+	if hasZero {
+		t.Fatal("canceled leader must not record prepaidZeroProbe cooldown")
 	}
 	<-srv.instantFundingProbeSem
 	res := <-waiterDone

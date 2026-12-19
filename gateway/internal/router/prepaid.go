@@ -733,10 +733,16 @@ func (s *Server) probePrepaidBalanceStatusOpts(ctx context.Context, accountID st
 			defer func() { <-s.instantFundingProbeSem }()
 		case <-ctx.Done():
 			waitTimer.Stop()
+			// Outer defer removes fl under prepaidZeroProbeMu before close(fl.done);
+			// canceled leaders never call recordPrepaidZeroProbe*.
+			s.prepaidZeroProbeMu.Lock()
 			fl.leaderCanceled = true
+			s.prepaidZeroProbeMu.Unlock()
 			return false, false, false
 		case <-waitTimer.C:
+			s.prepaidZeroProbeMu.Lock()
 			fl.semSaturated = true
+			s.prepaidZeroProbeMu.Unlock()
 			return false, false, true
 		}
 	}
@@ -748,10 +754,16 @@ func (s *Server) probePrepaidBalanceStatusOpts(ctx context.Context, accountID st
 			defer func() { <-s.syncFundingProbeSem }()
 		case <-ctx.Done():
 			waitTimer.Stop()
+			// Outer defer removes fl under prepaidZeroProbeMu before close(fl.done);
+			// canceled leaders never call recordPrepaidZeroProbe*.
+			s.prepaidZeroProbeMu.Lock()
 			fl.leaderCanceled = true
+			s.prepaidZeroProbeMu.Unlock()
 			return false, false, false
 		case <-waitTimer.C:
+			s.prepaidZeroProbeMu.Lock()
 			fl.semSaturated = true
+			s.prepaidZeroProbeMu.Unlock()
 			return false, false, true
 		}
 	}

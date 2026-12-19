@@ -183,8 +183,11 @@ func (s *Server) reserveAllowanceOnly(ctx context.Context, subject *usageSubject
 		}
 		// Never let an optimistic prepaidMarker (deposit-intent or unverified
 		// PAYMENT-SIGNATURE) bypass instant-signup probe isolation or saturation
-		// fail-closed; funded acct_inst_* accounts already passed above via
-		// hasSpendableFunding.
+		// fail-closed. Credited deposits (/v1/balance/deposit-tx), topups
+		// (/v1/balance/topup), and balance reads (/v1/balance) persist
+		// instant_funded, so funded acct_inst_* accounts pass above via
+		// hasSpendableFunding without probing (only unprobed background deposits
+		// face a transient 429 window while both instant probe slots saturate).
 		if isInstantSignupAccount(subject.AccountID) || !s.allowanceActive(ctx, subject.AccountID, prepaidMarker) {
 			if !subject.PrepaidAccount {
 				return storage.QuotaDecision{}, nil, false

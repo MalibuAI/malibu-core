@@ -11,6 +11,7 @@ baked Swift snapshot is written only into an existing Swift tree or on demand.
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -216,6 +217,58 @@ class SwiftSnapshotTests(unittest.TestCase):
         source = SCRIPT.read_text()
         self.assertIn("    if SWIFT_GENERATED.parent.is_dir():\n        SWIFT_GENERATED.write_text(swift_text)\n", source)
         self.assertEqual(source.count("SWIFT_GENERATED.write_text("), 1)
+
+
+class MuseGlimmerCandidateIntakeTests(unittest.TestCase):
+    """Unsigned Muse-Glimmer 1.5 candidate intake passes all release validators."""
+
+    def test_intake_bundle_matches_release_validators(self) -> None:
+        staging = REPO / "catalog" / "intake" / "muse-glimmer-1-5-30b"
+        candidate = cr.validate_candidate((staging / "autotune-candidates.json").read_bytes())
+        artifacts = cr.validate_artifact_source(
+            (staging / "autotune-artifacts-source.json").read_bytes(), candidate
+        )
+        demand = cr.validate_demand((staging / "demand-rank.json").read_bytes())
+        source = cr.validate_rate_card_source((staging / "rate-card-source.json").read_bytes())
+        rates = cr.expand_rate_card(source, cr.artifact_rate_classes(artifacts), candidate)
+        self.assertEqual(rates, (staging / "rate-card.json").read_bytes())
+        cr.validate_release_inputs(candidate, demand, cr.validate_rate_card(rates))
+
+        key = "duckets/muse-glimmer-1.5-30b-mlx-4bit"
+        rate_key = "duckets/muse-glimmer-1.5-30b-mlx"
+        self.assertEqual(cr.normalize_model_key(key), rate_key)
+
+        row = candidate["rows"][key]
+        artifact = artifacts["models"][key]["artifacts"]["mlx-4bit"]
+        manifest = json.loads((staging / "artifact-manifest.json").read_text())
+        files = manifest["files"]
+        self.assertEqual(len(files), 13)
+        self.assertEqual(len({item["path"] for item in files}), 13)
+        payload = "".join(
+            f'{item["path"]}\n{item["size_bytes"]}\n{item["sha256"]}\n'
+            for item in sorted(files, key=lambda item: item["path"])
+        ).encode()
+        digest = hashlib.sha256(payload).hexdigest()
+        self.assertEqual(digest, manifest["sha256"])
+        self.assertEqual(digest, row["model_sha256"])
+        self.assertEqual(digest, artifact["hash"])
+        self.assertEqual(digest, "a16afc2d09ab351f16a70ca61d290ce4c165f6e6de7bfe6889ab513a5fecf2b0")
+        self.assertEqual(sum(item["size_bytes"] for item in files), manifest["size_bytes"])
+        self.assertEqual(manifest["size_bytes"], artifact["size_bytes"])
+        self.assertEqual(manifest["size_bytes"], 19542761391)
+        self.assertEqual(row["model_id"], manifest["model_id"])
+        self.assertEqual(manifest["model_id"], artifact["source_ref"]["repo_id"])
+        self.assertEqual(row["model_revision"], manifest["model_revision"])
+        self.assertEqual(manifest["model_revision"], artifact["source_ref"]["revision"])
+        self.assertEqual(row["min_ram_gb"], artifact["min_ram_gb"])
+        self.assertEqual(row["min_ram_gb"], 32)
+        self.assertEqual(row["runtime_status"], "candidate")
+        self.assertEqual(artifact["allowed_runtime_sources"], ["mlx_cache"])
+        self.assertEqual(artifacts["models"][key]["rate_class"], "class-32b")
+        self.assertEqual(source["rows"][rate_key], source["classes"]["class-32b"])
+        self.assertEqual(demand["rows"][key], {
+            "demand_weight": 0, "min_provider_target": 0, "rank": None, "recommendable": False
+        })
 
 
 if __name__ == "__main__":

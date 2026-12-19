@@ -48,10 +48,6 @@ func TestPreDrainWaitSleepsOnlyWhenSet(t *testing.T) {
 	}
 }
 
-// sellerReportDrain is the deferred seller-report drain that runs after the
-// HTTP drain (main.go, DrainSellerReports).
-const sellerReportDrain = 25 * time.Second
-
 // stopBudgetMargin leaves room for closing the journal and the store.
 const stopBudgetMargin = 2 * time.Second
 
@@ -73,7 +69,9 @@ func checkStopBudget(t *testing.T, where string, grace, drain, preDrain time.Dur
 }
 
 // Every shipped systemd unit and TEE compose file must leave room for the
-// pre-drain, the HTTP drain and the seller drain inside its stop grace.
+// pre-drain, the HTTP drain and the seller drain (sellerReportDrain, the
+// same constant main.go uses) inside its stop grace. Only values written in
+// these files are seen: a host EnvironmentFile or an extra flag is not.
 func TestShutdownSequenceFitsEveryStopGrace(t *testing.T) {
 	for _, unit := range []string{"macprovider-gateway.service", "macprovider-gateway@.service"} {
 		raw, err := os.ReadFile(filepath.Join("..", "..", "dist", unit))

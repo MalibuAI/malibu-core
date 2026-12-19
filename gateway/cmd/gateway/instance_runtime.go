@@ -31,7 +31,9 @@ const (
 // for this long while the listener stays open and new requests are still
 // served, so a health gate in front of several gateways can stop sending
 // traffic before the listener closes. The stop grace of the unit or
-// container must exceed pre-drain + drain.
+// container must cover pre-drain + drain + the seller-report drain + a
+// margin (TestShutdownSequenceFitsEveryStopGrace checks the shipped files;
+// a value set in a host env file is not covered by that test).
 const maxPreDrain = 30 * time.Second
 
 // maxShutdownDrain caps the SIGTERM HTTP drain. The blue/green units give the

@@ -40,7 +40,7 @@ func main() {
 	instanceFlag := flag.String("instance", "", "blue/green instance: blue or green; empty is the legacy single process (env "+envInstance+")")
 	writeStallFlag := flag.String("write-stall-seconds", "", "per-write bound for a client that stops reading, 0-3600, 0 disables (env "+envWriteStall+"; default 120)")
 	drainFlag := flag.String("shutdown-drain-seconds", "", "SIGTERM HTTP drain bound, 1-360 (env "+envShutdownDrain+"; default 40)")
-	preDrainFlag := flag.String("pre-drain-seconds", "", "after SIGTERM, keep serving this long with /readyz answering 503 before the drain closes the listener, 0-60 (env "+envPreDrain+"; default 0)")
+	preDrainFlag := flag.String("pre-drain-seconds", "", fmt.Sprintf("after SIGTERM, keep serving this long with /readyz answering 503 before the drain closes the listener, 0-%d (env %s; default 0)", int(maxPreDrain/time.Second), envPreDrain))
 	// One-shot database-transfer modes (deploy/tee/DB-IMPORT.md). Each
 	// exits before the instance lock, storage or journal are opened.
 	exportDB := flag.String("export-db", "", "operator: encrypt an online snapshot of this gateway.db (with -export-out) and exit")
@@ -216,7 +216,7 @@ func main() {
 			gatewayRouter.StartSellerReportWorker(ctx, sm)
 			defer func() {
 				gatewayRouter.SetSellerMarket(nil) // stop routing writes first
-				gatewayRouter.DrainSellerReports(sm, 25*time.Second)
+				gatewayRouter.DrainSellerReports(sm, sellerReportDrain)
 				stopSeller()
 			}()
 			slog.Info("seller marketplace enabled", "db_path", cfg.SellerMarketplace.DBPath, "egress_proxy", cfg.SellerMarketplace.ProxyURL != "")
@@ -366,10 +366,15 @@ func main() {
 // (`systemctl restart`, KillSignal=SIGTERM) takes this path.
 const gracefulShutdownTimeout = 40 * time.Second
 
+// sellerReportDrain bounds the deferred seller-report drain, which runs after
+// the HTTP drain; stop budgets count it (TestShutdownSequenceFitsEveryStopGrace).
+const sellerReportDrain = 25 * time.Second
+
 // preDrainWait keeps the process serving for the pre-drain delay after
-// readiness has flipped. The loops that watch the signal context (journal
-// recovery, reconciler, reaper, video poller, policy, snapshot and
-// discovery pollers) have already stopped, as they have during the HTTP
+// readiness has flipped. Every loop that watches the signal context (for
+// example journal recovery, the reconciler, the reaper, the peer sweeper,
+// the video poller, the policy, snapshot and discovery pollers and the
+// seller report worker) has already stopped, as they have during the HTTP
 // drain that follows, so this delay must stay short (maxPreDrain).
 func preDrainWait(d time.Duration, sleep func(time.Duration)) {
 	if d <= 0 {

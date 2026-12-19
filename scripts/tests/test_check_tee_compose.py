@@ -14,6 +14,7 @@ import json
 import re
 import sys
 import tomllib
+import contextlib
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import dataclass, field
@@ -992,7 +993,7 @@ class ProdComposeTest(unittest.TestCase):
         self.assertTrue(any("db-import: must not receive GOOGLE_OAUTH_CLIENT_SECRET" in e for e in errs), errs)
 
 
-ATT_PROOF = "5" * 64
+ATT_PROOF = "5a" * 32  # a proof with a letter: an all-digit one parses as an int
 STAGING_PROOF = re.search(r"^      TEE_ROUTER_BINARY_ZDR_PROOF_SHA256: ([0-9a-f]{64})$",
                           ctc.DEFAULT_COMPOSE.read_text(), re.M).group(1)
 ATT_OVERLAY = "2" * 40
@@ -1255,10 +1256,19 @@ class ProdLockdownTest(unittest.TestCase):
              "differs from the reviewed prod file"),
             ("plain tee-router insecure upstream",
              ("      TEE_ROUTER_REQUIRE_EHBP:", '      TEE_ROUTER_ALLOW_INSECURE_UPSTREAM: "true"\n      TEE_ROUTER_REQUIRE_EHBP:'),
-             "tee-router: environment must be exactly"),
+             "tee-router: environment must equal staging's exactly"),
             ("gateway trusted cidr comment",
              ("        - 172.30.250.2/32\n", "        # - 172.30.250.2/32\n        - 0.0.0.0/0\n"),
              "differs from the reviewed prod file"),
+            ("plain tee-router literal upstream",
+             ("      TEE_ROUTER_UPSTREAM_URL: ${TEE_ROUTER_UPSTREAM_URL:?required}\n",
+              "      TEE_ROUTER_UPSTREAM_URL: https://upstream.invalid/v1\n"),
+             "tee-router: environment must equal staging's exactly"),
+            ("decoy proof inside a multi-line quoted value",
+             ("      TEE_ROUTER_INBOUND_TOKEN: ${TEE_ROUTER_INBOUND_TOKEN:?required}\n      TEE_ROUTER_BOUNDARY",
+              '      TEE_ROUTER_INBOUND_TOKEN: "tok\n      TEE_ROUTER_BINARY_ZDR_PROOF_SHA256: ' + "0" * 64
+              + '\n      "\n      TEE_ROUTER_BOUNDARY'),
+             "quoted values must fit on one line"),
             ("duplicate key",
              (caddy_env, caddy_env + "      XDG_CONFIG_HOME: /tmp/caddy-config\n"),
              "duplicate key"),
@@ -1269,3 +1279,27 @@ class ProdLockdownTest(unittest.TestCase):
                 text = base.replace(old, new)
                 errs = self._errs(text)
                 self.assertTrue(any(want in e for e in errs), errs)
+
+    def test_repin_keeps_the_hash(self) -> None:
+        sys.path.insert(0, str(ctc.REPO_ROOT / "scripts" / "ci"))
+        import classify_pr_changes as cpc  # noqa: PLC0415
+        base = ctc.DEFAULT_PROD_COMPOSE.read_text()
+        text = base
+        for pattern, _count in cpc.PIN_PATTERNS:
+            text = pattern.sub(lambda m: m.group(1) + ("unpinned" if "pin-state" in m.group(1) else "<pin>"), text)
+        self.assertNotEqual(text, base)
+        for attested in (False, True):
+            self.assertEqual(ctc.prod_canonical_sha256(yaml.safe_load(text), attested),
+                             ctc.prod_canonical_sha256(yaml.safe_load(base), attested))
+        self.assertEqual(ctc.prod_canonical_sha256(yaml.safe_load(base), False), ctc.PROD_CANONICAL_SHA256)
+
+    def test_print_expected_prod_hash(self) -> None:
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(ctc.main(["--print-expected", "prod-hash"]), 0)
+        self.assertEqual(out.getvalue().strip(), ctc.PROD_CANONICAL_SHA256)
+
+    def test_unhashable_values_fail_cleanly(self) -> None:
+        doc = yaml.safe_load(ctc.DEFAULT_PROD_COMPOSE.read_text())
+        doc["x-extra"] = {1: "a"}
+        self.assertTrue(ctc.prod_canonical_sha256(doc, False).startswith("unhashable:"))

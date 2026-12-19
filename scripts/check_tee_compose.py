@@ -1816,13 +1816,28 @@ def prod_canonical_doc(doc: dict[str, Any], attested: bool) -> dict[str, Any]:
     templates = d.get("x-malibu-templates")
     if attested and isinstance(templates, dict) and isinstance(templates.get("gateway_yaml"), str):
         gw = templates["gateway_yaml"]
-        if gw.count(PROD_SEALED_ONLY_LINES) == 1:
-            templates["gateway_yaml"] = gw.replace(PROD_SEALED_ONLY_LINES, "features:\n")
+        top = re.compile(r"^" + re.escape(PROD_SEALED_ONLY_LINES), re.M)
+        if len(re.findall(r"^features:", gw, re.M)) == 1 and len(top.findall(gw)) == 1:
+            templates["gateway_yaml"] = top.sub("features:\n", gw)
     return d
 
 
 def prod_canonical_sha256(doc: dict[str, Any], attested: bool) -> str:
-    blob = json.dumps(prod_canonical_doc(doc, attested), sort_keys=True, separators=(",", ":"), default=repr)
+    def plain(node: Any) -> Any:
+        if isinstance(node, dict):
+            if not all(isinstance(k, str) for k in node):
+                raise ValueError("non-string mapping key")
+            return {k: plain(v) for k, v in node.items()}
+        if isinstance(node, list):
+            return [plain(v) for v in node]
+        if node is None or isinstance(node, (str, bool, int, float)):
+            return node
+        raise ValueError(f"unsupported YAML value type {type(node).__name__}")
+
+    try:
+        blob = json.dumps(plain(prod_canonical_doc(doc, attested)), sort_keys=True, separators=(",", ":"))
+    except (ValueError, TypeError, RecursionError) as exc:
+        return f"unhashable: {exc}"
     return hashlib.sha256(blob.encode()).hexdigest()
 
 
@@ -1866,6 +1881,8 @@ def check_compose_escapes(name: str, compose_text: str) -> list[str]:
             if isinstance(ev, yaml.ScalarEvent) and ev.style == '"' and \
                     "\\" in compose_text[ev.start_mark.index:ev.end_mark.index]:
                 errors.append(f"{name}: line {ev.start_mark.line + 1}: no backslash escapes in double-quoted values")
+            if isinstance(ev, yaml.ScalarEvent) and ev.style in ("'", '"') and ev.start_mark.line != ev.end_mark.line:
+                errors.append(f"{name}: line {ev.start_mark.line + 1}: quoted values must fit on one line")
     except yaml.YAMLError:
         pass
     try:
@@ -1952,11 +1969,14 @@ def check_prod(
         errors.append(f"docker-compose.prod.yaml: differs from the reviewed prod file: canonical sha256 {got}, "
                       f"PROD_CANONICAL_SHA256 is {PROD_CANONICAL_SHA256}. If the change is intended, set it in "
                       "scripts/check_tee_compose.py in the same PR (--print-expected prod-hash)")
-    if not attested:
-        tr_env = _env(services["tee-router"])
-        if set(tr_env) != TEE_ROUTER_ENV or any(tr_env.get(k) != v for k, v in TEE_ROUTER_LITERAL_ENV.items()):
-            errors.append(f"docker-compose.prod.yaml: tee-router: environment must be exactly {sorted(TEE_ROUTER_ENV)} "
-                          "with the literal values")
+    tr_env_raw = services["tee-router"].get("environment")
+    if not attested and tr_env_raw != staging_services["tee-router"].get("environment"):
+        errors.append("docker-compose.prod.yaml: tee-router: environment must equal staging's exactly")
+    proof = tr_env_raw.get("TEE_ROUTER_BINARY_ZDR_PROOF_SHA256") if isinstance(tr_env_raw, dict) else None
+    proof_lines = re.findall(r"^      TEE_ROUTER_BINARY_ZDR_PROOF_SHA256: \"?([0-9a-f]{64})\"?$", prod_compose_text, re.M)
+    if not isinstance(proof, str) or proof_lines != [proof]:
+        errors.append("docker-compose.prod.yaml: TEE_ROUTER_BINARY_ZDR_PROOF_SHA256 must be one line holding exactly "
+                      "the parsed value")
     for svc_name in ("gateway", "tee-router", "caddy", "netns", "config-init", "db-import"):
         if attested and svc_name == "tee-router":
             continue  # the private attested image; checked by check_prod_attested

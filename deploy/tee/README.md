@@ -422,9 +422,13 @@ changes, and step 3 of "Verifying a deployment").
   compose_hash needs authorization ("Known limits").
 - *Prod file changes*: `docker-compose.prod.yaml` is pinned whole by
   `PROD_CANONICAL_SHA256` in `scripts/check_tee_compose.py`, over the parsed
-  file with only the repin fields masked (gateway and db-import digests;
-  tee-router image, environment and memory limit, which have their own exact
-  checks). Any other change (a Caddyfile route, the config-init script, a new
+  file with only these fields masked: the gateway and db-import digests and
+  the tee-router image (equal to staging's), the tee-router environment
+  (equal to staging's in plain mode, an exact set in attested mode), its
+  memory limit (attested only), config-init's copies of the two templates
+  (equal to the anchors), the pin state, and in attested mode the
+  sealed-only lines of the gateway template. Quoted values must fit on one
+  line, and the ZDR proof line must hold exactly the parsed value. Any other change (a Caddyfile route, the config-init script, a new
   gateway secret, a mount) fails `tee-compose-check` until the same PR sets
   the new value from `python3 scripts/check_tee_compose.py --print-expected
   prod-hash`. A repin does not change it. A new gateway secret also goes into

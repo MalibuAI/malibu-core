@@ -347,6 +347,7 @@ func (s *Store) ensureRoutedBillingTables(ctx context.Context) error {
 		{"routed_billing_charges", "video_credits", `ALTER TABLE routed_billing_charges ADD COLUMN video_credits INTEGER NOT NULL DEFAULT 0 CHECK(video_credits >= 0)`},
 		{"routed_billing_charges", "video_visual_tokens_deducted", `ALTER TABLE routed_billing_charges ADD COLUMN video_visual_tokens_deducted INTEGER NOT NULL DEFAULT 0 CHECK(video_visual_tokens_deducted >= 0)`},
 		{"routed_holds", "unlimited_applied", `ALTER TABLE routed_holds ADD COLUMN unlimited_applied INTEGER NOT NULL DEFAULT 0 CHECK(unlimited_applied IN (0,1))`},
+		{"routed_holds", "unlimited_provisional_units", `ALTER TABLE routed_holds ADD COLUMN unlimited_provisional_units INTEGER NOT NULL DEFAULT 0 CHECK(unlimited_provisional_units >= 0)`},
 		{"routed_billing_charges", "unlimited_applied", `ALTER TABLE routed_billing_charges ADD COLUMN unlimited_applied INTEGER NOT NULL DEFAULT 0 CHECK(unlimited_applied IN (0,1))`},
 		{"routed_holds", "offline", `ALTER TABLE routed_holds ADD COLUMN offline INTEGER NOT NULL DEFAULT 0 CHECK(offline IN (0,1))`},
 		{"routed_holds", "offline_admitted_at", `ALTER TABLE routed_holds ADD COLUMN offline_admitted_at TEXT NOT NULL DEFAULT ''`},
@@ -1038,22 +1039,24 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 			stripeFundedInt = 1
 		}
 		unlimitedAppliedInt := 0
+		var unlimitedProvisional int64
 		if unlimitedApplied {
 			unlimitedAppliedInt = 1
+			unlimitedProvisional = max(unlimited.ProvisionalUnits, 0)
 		}
 		if _, err := conn.ExecContext(ctx, `
 INSERT INTO routed_holds (
     hold_id, account_id, request_id, model, normalized_model, funding, day,
     max_prompt_tokens, max_output_tokens, bound_credits, promo_bound_credits, stripe_funded,
     prompt_rate_per_mtok, prompt_cache_hit_rate_per_mtok, completion_rate_per_mtok, global_multiplier_ppm,
-    wholesale_applied, unlimited_applied,
+    wholesale_applied, unlimited_applied, unlimited_provisional_units,
     video_pricing_mode, video_max_units, video_unit_rate, video_bound_credits, video_rate_card_sha256, video_visual_included_in_prompt,
     status, created_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)`,
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)`,
 			holdID, in.AccountID, in.RequestID, in.Model, in.NormalizedModel, chosenFunding, day,
 			in.MaxPromptTokens, effectiveMaxOutputTokens, effectiveBound, promoBound, stripeFundedInt,
 			effectivePromptRate, effectiveCacheRate, effectiveCompletionRate, effectiveMultiplierPPM,
-			wholesaleAppliedInt, unlimitedAppliedInt,
+			wholesaleAppliedInt, unlimitedAppliedInt, unlimitedProvisional,
 			in.VideoPricingMode, in.VideoMaxUnits, in.VideoUnitRate, videoBoundCredits, in.VideoRateCardSHA256, videoVisualIncludedInt,
 			createdAt); err != nil {
 			return fmt.Errorf("routed billing: insert hold: %w", err)

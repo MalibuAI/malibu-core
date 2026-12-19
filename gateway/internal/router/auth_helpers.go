@@ -180,8 +180,16 @@ func operatorBearerAuthorized(headers http.Header, expected string) bool {
 	return hmac.Equal(tokenHash[:], expectedHash[:])
 }
 
+// operationalPath reports whether a route stays served while the gateway is
+// paused (all-public kill switch) or held (rollout buyer hold): operator,
+// status, health, readiness and metrics routes, and the email unsubscribe
+// link (malibu-core#208).
+func operationalPath(path string) bool {
+	return strings.HasPrefix(path, "/admin/") || path == "/v1/status" || path == "/healthz" || path == "/readyz" || path == "/metrics" || path == notifications.UnsubscribePath
+}
+
 func (s *Server) publicPaused(path string) bool {
-	if strings.HasPrefix(path, "/admin/") || path == "/v1/status" || path == "/healthz" || path == "/metrics" || path == notifications.UnsubscribePath {
+	if operationalPath(path) {
 		return false
 	}
 	s.mu.RLock()

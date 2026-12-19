@@ -10,8 +10,11 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/augstar/macprovider-gateway/internal/config"
@@ -119,7 +122,83 @@ func replicaDatabases(cfg *config.Config) (map[string]string, error) {
 		}
 		dbs["seller"] = cfg.SellerMarketplace.DBPath
 	}
+	for name, p := range dbs {
+		// The path goes into a SQLite URI as is.
+		if !filepath.IsAbs(p) || strings.ContainsAny(p, "?#%") {
+			return nil, fmt.Errorf("replication needs an absolute %s database path without ?, # or %%", name)
+		}
+	}
 	return dbs, nil
+}
+
+// localDatabases lists the databases a gateway opens for the given config.
+func localDatabases(cfg *config.Config) []string {
+	out := []string{}
+	if cfg.Storage.DBPath != "" {
+		out = append(out, cfg.Storage.DBPath)
+	}
+	if cfg.SellerMarketplace.Enabled && cfg.SellerMarketplace.DBPath != "" {
+		out = append(out, cfg.SellerMarketplace.DBPath)
+	}
+	return out
+}
+
+// refuseStandbyCopies stops a gateway that is not a standby from opening a
+// database that is a standby copy: opening it would migrate it and take
+// writes that a later standby pass would overwrite. Promoting a copy (a
+// later phase) clears its marker first.
+func refuseStandbyCopies(paths []string) error {
+	for _, p := range paths {
+		for _, suffix := range []string{replica.MarkerSuffix, replica.UnverifiedSuffix} {
+			if _, err := os.Stat(p + suffix); err == nil {
+				return fmt.Errorf("%s is a standby copy (%s exists); only a standby may open it until it is promoted", p, p+suffix)
+			} else if !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// validateReplicationRole checks a role against the other runtime options.
+func validateReplicationRole(o replicationOptions, instanceName string) error {
+	if o.Role != roleOff && instanceName != "" {
+		// Blue/green colors overlap on one host; one peer listener and one
+		// generation per database cannot be shared between them.
+		return errors.New("a replication primary or standby cannot be a blue/green instance")
+	}
+	return nil
+}
+
+// maxPeerConns caps the primary's open peer connections (one pass per
+// database at a time is all a standby needs).
+const maxPeerConns = 8
+
+type limitListener struct {
+	net.Listener
+	sem chan struct{}
+}
+
+type limitConn struct {
+	net.Conn
+	once    sync.Once
+	release func()
+}
+
+func (c *limitConn) Close() error {
+	err := c.Conn.Close()
+	c.once.Do(c.release)
+	return err
+}
+
+func (l *limitListener) Accept() (net.Conn, error) {
+	l.sem <- struct{}{}
+	c, err := l.Listener.Accept()
+	if err != nil {
+		<-l.sem
+		return nil, err
+	}
+	return &limitConn{Conn: c, release: func() { <-l.sem }}, nil
 }
 
 // startPeerServer starts the primary's peer listener. The caller closes it.
@@ -130,12 +209,18 @@ func startPeerServer(o replicationOptions, dbs map[string]string) (*http.Server,
 	}
 	sources := make(map[string]*replica.Source, len(dbs))
 	for name, path := range dbs {
-		sources[name] = replica.NewSource(path)
+		sid, err := replica.StartGeneration(path)
+		if err != nil {
+			return nil, fmt.Errorf("%s database identity: %w", name, err)
+		}
+		sources[name] = replica.NewSource(path, sid)
+		slog.Info("replication primary: serving", "db", name, "identity", sid.String())
 	}
-	ln, err := net.Listen("tcp", o.PeerListen)
+	tcp, err := net.Listen("tcp", o.PeerListen)
 	if err != nil {
 		return nil, fmt.Errorf("peer listener %s: %w", o.PeerListen, err)
 	}
+	ln := &limitListener{Listener: tcp, sem: make(chan struct{}, maxPeerConns)}
 	srv := &http.Server{
 		Handler:           replica.Handler(sources),
 		ReadHeaderTimeout: 10 * time.Second,
@@ -179,7 +264,8 @@ func runStandby(ctx context.Context, o replicationOptions, dbs map[string]string
 			if ctx.Err() != nil {
 				return 0
 			}
-			if errors.Is(err, replica.ErrNotReplica) || errors.Is(err, replica.ErrPageSize) {
+			if errors.Is(err, replica.ErrNotReplica) || errors.Is(err, replica.ErrPageSize) ||
+				errors.Is(err, replica.ErrSourceChanged) || errors.Is(err, replica.ErrBusy) {
 				slog.Error("replication standby: copy needs an operator", "db", f.Name, "path", f.Path, "error", err)
 				return 1
 			}
@@ -191,9 +277,14 @@ func runStandby(ctx context.Context, o replicationOptions, dbs map[string]string
 				slog.Warn("replication pass failed", "db", f.Name, "error", err, "since_last_verified", lag)
 				continue
 			}
+			prev := "never"
+			if t, ok := lastVerified[f.Name]; ok {
+				prev = time.Since(t).Round(time.Second).String()
+			}
 			lastVerified[f.Name] = time.Now()
 			slog.Info("replication pass", "db", f.Name, "pages", st.PageCount, "pages_written", st.PagesWritten,
-				"truncated", st.Truncated, "verified", st.Verified, "duration_ms", st.Duration.Milliseconds())
+				"truncated", st.Truncated, "verified", st.Verified, "duration_ms", st.Duration.Milliseconds(),
+				"previous_verified_ago", prev)
 		}
 		select {
 		case <-ctx.Done():

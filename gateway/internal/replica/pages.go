@@ -10,14 +10,25 @@
 //     way, then streams its page size, page count and block hashes, followed by
 //     every page of every block whose hash differs.
 //  3. The follower writes those pages through sqlite_dbpage in one write
-//     transaction, truncates to the source's page count, and writes page 1
-//     last. Before it commits, it re-hashes the whole copy inside that
-//     transaction. If any block differs from the source's hashes, it rolls
-//     back, so the copy only ever moves from one source snapshot to another.
+//     transaction, sets the size to the source's page count, and writes page 1
+//     last. Before it commits, every changed block must have arrived whole
+//     and hash to the source's block hash; blocks the source did not send
+//     already hashed equal when the pass began. Any other stream rolls back.
+//  4. After the commit, the follower re-hashes the whole copy through a fresh
+//     connection. A flag file (UnverifiedSuffix) is present from before the
+//     write until a pass verifies, so a copy without the flag is exactly one
+//     source snapshot.
+//
+// Every pass also carries the source's identity (a random ID kept next to
+// the primary's database) and generation (bumped each time a primary
+// starts). The follower records both in its marker and refuses a different
+// ID or an older generation, so a fresh or restored database on the primary
+// side never silently replaces a good copy.
 //
 // A copy being followed must not be open anywhere else: a connection that is
 // already open can keep serving pages it cached before a pass. The follower
-// opens a fresh connection for every pass and closes it afterwards.
+// opens a fresh connection for every pass, holds an exclusive lock on the
+// copy for the pass, and closes both afterwards.
 package replica
 
 import (
@@ -39,9 +50,12 @@ const (
 	MaxBlockPages = 4096
 	// MaxPageSize is SQLite's largest page size.
 	MaxPageSize = 65536
-	// MaxPageCount bounds a database this package will copy (64 GiB at 4 KiB
-	// pages); it caps the hash list and the stream a peer may send.
+	// MaxPageCount bounds the page count of a database this package will
+	// copy; it caps the hash list a peer may send.
 	MaxPageCount = 1 << 24
+	// MaxDatabaseBytes bounds the size of a database this package will copy
+	// (and so the stream a peer may send).
+	MaxDatabaseBytes = 64 << 30
 )
 
 var errBadSnapshot = errors.New("replica: database snapshot is not usable")
@@ -72,21 +86,21 @@ func blockRange(i, blockPages, pageCount int) (int, int) {
 	return first, last
 }
 
-// hashPage adds a page to a block hash. On page 1 the file change counter
-// (header bytes 24-27) and version-valid-for (92-95) are hashed as zero: they
-// are per-file bookkeeping that each copy's own commits advance, not
-// database content.
+// hashPage adds a page to a block hash. On page 1 three header fields are
+// hashed as zero: the file change counter (bytes 24-27), version-valid-for
+// (92-95) and the SQLite version that last wrote the page (96-99). Each
+// copy's own commits rewrite them; they are not database content.
 func hashPage(h hash.Hash, pgno int, data []byte) {
 	if pgno != 1 || len(data) < 100 {
 		h.Write(data)
 		return
 	}
-	var zero [4]byte
+	var zero [8]byte
 	h.Write(data[:24])
-	h.Write(zero[:])
+	h.Write(zero[:4])
 	h.Write(data[28:92])
-	h.Write(zero[:])
-	h.Write(data[96:])
+	h.Write(zero[:8])
+	h.Write(data[100:])
 }
 
 // queryer is the part of *sql.Conn and *sql.Tx this package reads through.
@@ -104,7 +118,7 @@ func pageGeometry(ctx context.Context, q queryer) (int, int, error) {
 	if err := q.QueryRowContext(ctx, `PRAGMA page_count`).Scan(&count); err != nil {
 		return 0, 0, fmt.Errorf("replica: read page_count: %w", err)
 	}
-	if size < 512 || size > MaxPageSize || size&(size-1) != 0 || count < 0 || count > MaxPageCount {
+	if size < 512 || size > MaxPageSize || size&(size-1) != 0 || count < 0 || count > MaxPageCount || int64(count)*int64(size) > MaxDatabaseBytes {
 		return 0, 0, fmt.Errorf("%w: page_size %d, page_count %d", errBadSnapshot, size, count)
 	}
 	return size, count, nil

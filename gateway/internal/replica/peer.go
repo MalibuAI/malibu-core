@@ -2,6 +2,7 @@ package replica
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"crypto/tls"
@@ -9,6 +10,7 @@ import (
 	"crypto/x509/pkix"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"math/big"
 	"net/http"
@@ -128,6 +130,29 @@ func (p *PeerIdentity) Client(timeout time.Duration) *http.Client {
 
 // Handler serves POST /peer/v1/sync/{name} for the named sources. It must only
 // be mounted on the peer listener, whose TLS config is ServerTLS.
+// StallTimeout bounds one write to a follower. A follower that stops reading
+// ends its pass, so it cannot hold the source's read snapshot (which keeps
+// the primary's WAL from being reset) or its pass lock.
+var StallTimeout = 30 * time.Second
+
+// MaxPassDuration bounds one pass on the source side.
+const MaxPassDuration = 30 * time.Minute
+
+// stallWriter refreshes the connection's write deadline before every write.
+type stallWriter struct {
+	w       io.Writer
+	rc      *http.ResponseController
+	started bool
+}
+
+func (s *stallWriter) Write(p []byte) (int, error) {
+	if err := s.rc.SetWriteDeadline(time.Now().Add(StallTimeout)); err != nil {
+		return 0, err
+	}
+	s.started = true
+	return s.w.Write(p)
+}
+
 func Handler(sources map[string]*Source) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /peer/v1/sync/{name}", func(w http.ResponseWriter, r *http.Request) {
@@ -147,7 +172,15 @@ func Handler(sources map[string]*Source) http.Handler {
 		}
 		w.Header().Set("Content-Type", "application/octet-stream")
 		w.Header().Set("Cache-Control", "no-store")
-		if err := src.Serve(r.Context(), w, req.BlockPages, theirs); err != nil {
+		ctx, cancel := context.WithTimeout(r.Context(), MaxPassDuration)
+		defer cancel()
+		sw := &stallWriter{w: w, rc: http.NewResponseController(w)}
+		err = src.Serve(ctx, sw, req.BlockPages, theirs)
+		switch {
+		case err == nil:
+		case !sw.started && (errors.Is(err, ErrSourceBusy) || errors.Is(err, ErrEmptySource)):
+			http.Error(w, err.Error(), http.StatusServiceUnavailable)
+		default:
 			// Headers are gone once the stream started; the follower sees
 			// a truncated stream and rolls back.
 			slog.Warn("replica sync failed", "db", r.PathValue("name"), "error", err)

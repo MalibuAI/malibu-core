@@ -23,6 +23,7 @@ import (
 // Response (binary):
 //
 //	magic "MGPR", uint16 version,
+//	16-byte source database ID, uint64 source generation,
 //	uint32 page_size, uint32 page_count, uint32 block_pages, uint32 n_hashes,
 //	n_hashes x 32-byte block hashes (the source snapshot),
 //	frames: uint32 pgno (> 0) + page_size bytes, in strictly increasing pgno,
@@ -32,6 +33,9 @@ import (
 // follower's, or that the follower does not have.
 
 var wireMagic = [4]byte{'M', 'G', 'P', 'R'}
+
+// wireHeaderBytes is the fixed part of the response header.
+const wireHeaderBytes = 4 + 2 + 16 + 8 + 4*4
 
 // MaxRequestBytes bounds a sync request (the hash list of a MaxPageCount
 // database at one-page blocks would not fit; block_pages must be large enough).
@@ -89,16 +93,26 @@ func ParseSyncRequest(r io.Reader) (SyncRequest, [][sha256.Size]byte, error) {
 	return req, hashes, nil
 }
 
+// ErrSourceBusy means the source is already serving a pass; the caller
+// answers 503 and the follower retries at its next interval.
+var ErrSourceBusy = errors.New("replica: source is serving another pass")
+
+// ErrEmptySource means the source database has no pages yet.
+var ErrEmptySource = errors.New("replica: source database has no pages yet")
+
 // Source serves one database file to followers. It opens its own read-only
 // handle per pass, so it never takes the writer's connection, and serves one
-// pass at a time.
+// pass at a time (a second concurrent request gets ErrSourceBusy instead of
+// waiting).
 type Source struct {
 	path string
+	id   Identity
 	mu   sync.Mutex
 }
 
-// NewSource returns a Source for the SQLite database at path.
-func NewSource(path string) *Source { return &Source{path: path} }
+// NewSource returns a Source for the SQLite database at path, serving it
+// under the given identity (from StartGeneration).
+func NewSource(path string, id Identity) *Source { return &Source{path: path, id: id} }
 
 func readOnlyDSN(path string) string {
 	v := url.Values{}
@@ -108,9 +122,12 @@ func readOnlyDSN(path string) string {
 }
 
 // Serve writes one pass for a follower whose copy has the given block hashes.
-// Everything written comes from one read transaction.
+// Everything written comes from one read transaction. ErrSourceBusy and
+// ErrEmptySource are returned before anything is written.
 func (s *Source) Serve(ctx context.Context, w io.Writer, blockPages int, theirs [][sha256.Size]byte) error {
-	s.mu.Lock()
+	if !s.mu.TryLock() {
+		return ErrSourceBusy
+	}
 	defer s.mu.Unlock()
 	db, err := sql.Open("sqlite", readOnlyDSN(s.path))
 	if err != nil {
@@ -127,10 +144,15 @@ func (s *Source) Serve(ctx context.Context, w io.Writer, blockPages int, theirs 
 	if err != nil {
 		return err
 	}
+	if ours.PageCount == 0 {
+		return ErrEmptySource
+	}
 	bw := bufio.NewWriterSize(w, 256<<10)
-	hdr := make([]byte, 0, 22)
+	hdr := make([]byte, 0, wireHeaderBytes)
 	hdr = append(hdr, wireMagic[:]...)
 	hdr = binary.BigEndian.AppendUint16(hdr, ProtocolVersion)
+	hdr = append(hdr, s.id.ID[:]...)
+	hdr = binary.BigEndian.AppendUint64(hdr, s.id.Generation)
 	hdr = binary.BigEndian.AppendUint32(hdr, uint32(ours.PageSize))
 	hdr = binary.BigEndian.AppendUint32(hdr, uint32(ours.PageCount))
 	hdr = binary.BigEndian.AppendUint32(hdr, uint32(ours.BlockPages))

@@ -3,9 +3,11 @@ package main
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -172,5 +174,106 @@ func TestStandbyRefusesAPrimaryDatabase(t *testing.T) {
 	}
 	if string(before) != string(after) {
 		t.Fatal("primary database changed")
+	}
+}
+
+func TestNonStandbyRefusesACopy(t *testing.T) {
+	dir := t.TempDir()
+	db := filepath.Join(dir, "gateway.db")
+	if err := refuseStandbyCopies([]string{db}); err != nil {
+		t.Fatal(err)
+	}
+	for _, suffix := range []string{replica.MarkerSuffix, replica.UnverifiedSuffix} {
+		if err := os.WriteFile(db+suffix, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := refuseStandbyCopies([]string{filepath.Join(dir, "seller.db"), db}); err == nil {
+			t.Fatalf("database with %s opened", suffix)
+		}
+		_ = os.Remove(db + suffix)
+	}
+}
+
+func TestReplicationRoleChecks(t *testing.T) {
+	if err := validateReplicationRole(replicationOptions{Role: rolePrimary}, "blue"); err == nil {
+		t.Fatal("primary as a blue/green color accepted")
+	}
+	if err := validateReplicationRole(replicationOptions{Role: roleStandby}, "green"); err == nil {
+		t.Fatal("standby as a blue/green color accepted")
+	}
+	if err := validateReplicationRole(replicationOptions{}, "blue"); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Config{}
+	cfg.Storage.Driver = "sqlite"
+	for _, p := range []string{"gateway.db", "/d/a?mode=rw", "/d/a#x", "/d/a%20"} {
+		cfg.Storage.DBPath = p
+		if _, err := replicaDatabases(&cfg); err == nil {
+			t.Errorf("path %q accepted", p)
+		}
+	}
+}
+
+func TestPrimaryBumpsTheGeneration(t *testing.T) {
+	db := filepath.Join(t.TempDir(), "gateway.db")
+	store, err := sqlite.Open(context.Background(), db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	o, err := resolveReplicationOptions(envOf(map[string]string{envReplicationRole: "primary", envPeerKeySeed: testSeed, envPeerListen: freePort(t)}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for want := uint64(1); want <= 2; want++ {
+		o.PeerListen = freePort(t)
+		srv, err := startPeerServer(o, map[string]string{"gateway": db})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = srv.Close()
+		raw, _ := os.ReadFile(db + replica.IdentitySuffix)
+		if !strings.Contains(string(raw), fmt.Sprintf(`"generation":%d`, want)) {
+			t.Fatalf("start %d: identity %s", want, raw)
+		}
+	}
+}
+
+func TestPeerConnectionCap(t *testing.T) {
+	tcp, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ln := &limitListener{Listener: tcp, sem: make(chan struct{}, 2)}
+	defer ln.Close()
+	accepted := make(chan net.Conn, 4)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			accepted <- c
+		}
+	}()
+	for i := 0; i < 3; i++ {
+		c, err := net.Dial("tcp", tcp.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+	}
+	first := <-accepted
+	<-accepted
+	select {
+	case <-accepted:
+		t.Fatal("third connection accepted over the cap")
+	case <-time.After(200 * time.Millisecond):
+	}
+	_ = first.Close()
+	select {
+	case <-accepted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("slot not released on close")
 	}
 }

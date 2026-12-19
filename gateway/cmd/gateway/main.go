@@ -19,6 +19,7 @@ import (
 	"github.com/augstar/macprovider-gateway/internal/dbimport"
 	"github.com/augstar/macprovider-gateway/internal/instance"
 	"github.com/augstar/macprovider-gateway/internal/outbound"
+	"github.com/augstar/macprovider-gateway/internal/replica"
 	"github.com/augstar/macprovider-gateway/internal/router"
 	"github.com/augstar/macprovider-gateway/internal/settlement/journal"
 	"github.com/augstar/macprovider-gateway/internal/storage"
@@ -113,6 +114,12 @@ func main() {
 		slog.Error("invalid replication options", "error", err)
 		os.Exit(1)
 	}
+	// The seed stays in repl only; nothing this process starts inherits it.
+	_ = os.Unsetenv(envPeerKeySeed)
+	if err := validateReplicationRole(repl, opts.Instance); err != nil {
+		slog.Error("invalid replication options", "error", err)
+		os.Exit(1)
+	}
 	var replDBs map[string]string
 	if repl.Role != roleOff {
 		if replDBs, err = replicaDatabases(&cfg); err != nil {
@@ -123,15 +130,21 @@ func main() {
 	if repl.Role == roleStandby {
 		// A standby never opens the store (that would migrate the copy),
 		// takes no instance lock and starts no listener for buyers.
-		if opts.Instance != "" {
-			slog.Error("invalid replication options", "error", "a standby cannot be a blue/green instance")
-			os.Exit(1)
-		}
 		if *checkOnly {
+			for name, p := range replDBs {
+				if err := replica.CheckCopy(p); err != nil {
+					slog.Error("replication standby: copy cannot be followed", "db", name, "error", err)
+					os.Exit(1)
+				}
+			}
 			slog.Info("replication standby: options valid", "peer", repl.PeerURL, "databases", len(replDBs))
 			return
 		}
 		os.Exit(runStandby(ctx, repl, replDBs))
+	}
+	if err := refuseStandbyCopies(localDatabases(&cfg)); err != nil {
+		slog.Error("refusing to open a standby copy", "error", err)
+		os.Exit(1)
 	}
 	journalDir := instance.JournalDir(cfg.SettlementJournalDir(), opts.Instance)
 	if !*checkOnly {

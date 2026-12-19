@@ -23,8 +23,6 @@ import (
 // overwritten by a misconfigured standby.
 const MarkerSuffix = ".replica"
 
-const markerBody = "malibu gateway replica v1\n"
-
 // ErrNotReplica means the local database exists but was not seeded by a
 // follower (no marker file next to it).
 var ErrNotReplica = errors.New("replica: local database exists but is not a replica (no " + MarkerSuffix + " marker); refusing to overwrite it")
@@ -62,38 +60,62 @@ func (f *Follower) blockPages() int {
 	return DefaultBlockPages
 }
 
-// ensureMarker creates the marker when there is no local copy yet, and
-// otherwise requires it.
-func (f *Follower) ensureMarker() error {
-	if _, err := os.Stat(f.Path + MarkerSuffix); err == nil {
-		return nil
-	} else if !errors.Is(err, os.ErrNotExist) {
+// CheckCopy reports whether path can be followed: either no database exists
+// there yet, or it carries a readable replica marker. It changes nothing.
+func CheckCopy(path string) error {
+	raw, err := os.ReadFile(path + MarkerSuffix)
+	if err == nil {
+		_, _, err = parseIdentity(raw)
+		return err
+	}
+	if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	for _, suffix := range []string{"", "-wal", "-journal"} {
-		if _, err := os.Stat(f.Path + suffix); err == nil {
+		if _, err := os.Stat(path + suffix); err == nil {
 			return ErrNotReplica
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 	}
+	return nil
+}
+
+// ensureMarker creates the marker when there is no local copy yet, and
+// otherwise requires it. It returns the source identity the copy follows
+// (known is false until a first pass adopted one).
+func (f *Follower) ensureMarker() (id Identity, known bool, err error) {
+	if err := CheckCopy(f.Path); err != nil {
+		return Identity{}, false, err
+	}
+	raw, err := os.ReadFile(f.Path + MarkerSuffix)
+	if err == nil {
+		return parseIdentity(raw)
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return Identity{}, false, err
+	}
 	// A new copy starts unverified.
 	if err := touch(f.Path + UnverifiedSuffix); err != nil {
-		return err
+		return Identity{}, false, err
 	}
-	m, err := os.OpenFile(f.Path+MarkerSuffix, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if err != nil {
-		return err
+	return Identity{}, false, writeFileAtomic(f.Path+MarkerSuffix, encodeIdentity(Identity{}, false))
+}
+
+// acceptSource checks a pass's source identity against the one the copy
+// follows, and records it in the marker (before anything is written to the
+// copy) when it is new or a later generation.
+func (f *Follower) acceptSource(follows Identity, known bool, got Identity) error {
+	if known && got.ID != follows.ID {
+		return ErrSourceChanged
 	}
-	if _, err := m.WriteString(markerBody); err != nil {
-		_ = m.Close()
-		return err
+	if known && got.Generation < follows.Generation {
+		return ErrSourceStale
 	}
-	if err := m.Sync(); err != nil {
-		_ = m.Close()
-		return err
+	if known && got.Generation == follows.Generation {
+		return nil
 	}
-	return m.Close()
+	return writeFileAtomic(f.Path+MarkerSuffix, encodeIdentity(got, true))
 }
 
 func writableDSN(path string) string {
@@ -107,7 +129,13 @@ func writableDSN(path string) string {
 func (f *Follower) SyncOnce(ctx context.Context) (Stats, error) {
 	start := time.Now()
 	var st Stats
-	if err := f.ensureMarker(); err != nil {
+	unlock, err := lockCopy(f.Path)
+	if err != nil {
+		return st, err
+	}
+	defer unlock()
+	follows, known, err := f.ensureMarker()
+	if err != nil {
 		return st, err
 	}
 	if _, err := os.Stat(f.Path + UnverifiedSuffix); err == nil {
@@ -155,7 +183,8 @@ func (f *Follower) SyncOnce(ctx context.Context) (Stats, error) {
 	if err := touch(f.Path + UnverifiedSuffix); err != nil {
 		return st, err
 	}
-	st, hdr, err := apply(ctx, conn, local, bufio.NewReaderSize(resp.Body, 256<<10))
+	accept := func(h wireHeader) error { return f.acceptSource(follows, known, h.source) }
+	st, hdr, err := apply(ctx, conn, local, accept, bufio.NewReaderSize(resp.Body, 256<<10))
 	st.Duration = time.Since(start)
 	if err != nil {
 		if !st.Changed {
@@ -175,6 +204,7 @@ func (f *Follower) SyncOnce(ctx context.Context) (Stats, error) {
 		st.Verified = true
 		return st, nil
 	}
+	restrictCopy(f.Path)
 	if err := verifyCommitted(ctx, f.Path, hdr); err != nil {
 		return st, err // the .unverified flag stays until a pass verifies
 	}
@@ -224,14 +254,22 @@ func localManifest(ctx context.Context, conn *sql.Conn, blockPages int) (Manifes
 	return readManifest(ctx, tx, blockPages)
 }
 
+// restrictCopy keeps the copy readable by its owner only, like the marker.
+func restrictCopy(path string) {
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		_ = os.Chmod(path+suffix, 0o600)
+	}
+}
+
 type wireHeader struct {
+	source                          Identity
 	pageSize, pageCount, blockPages int
 	hashes                          [][sha256.Size]byte
 }
 
 func readHeader(r io.Reader, wantBlockPages int) (wireHeader, error) {
 	var h wireHeader
-	var fixed [22]byte
+	var fixed [wireHeaderBytes]byte
 	if _, err := io.ReadFull(r, fixed[:]); err != nil {
 		return h, fmt.Errorf("replica: read header: %w", err)
 	}
@@ -241,15 +279,20 @@ func readHeader(r io.Reader, wantBlockPages int) (wireHeader, error) {
 	if v := binary.BigEndian.Uint16(fixed[4:6]); v != ProtocolVersion {
 		return h, fmt.Errorf("replica: source speaks protocol %d, this build %d", v, ProtocolVersion)
 	}
-	h.pageSize = int(binary.BigEndian.Uint32(fixed[6:10]))
-	h.pageCount = int(binary.BigEndian.Uint32(fixed[10:14]))
-	h.blockPages = int(binary.BigEndian.Uint32(fixed[14:18]))
-	n := int(binary.BigEndian.Uint32(fixed[18:22]))
+	copy(h.source.ID[:], fixed[6:22])
+	h.source.Generation = binary.BigEndian.Uint64(fixed[22:30])
+	h.pageSize = int(binary.BigEndian.Uint32(fixed[30:34]))
+	h.pageCount = int(binary.BigEndian.Uint32(fixed[34:38]))
+	h.blockPages = int(binary.BigEndian.Uint32(fixed[38:42]))
+	n := int(binary.BigEndian.Uint32(fixed[42:46]))
+	if h.source.ID == ([16]byte{}) || h.source.Generation == 0 {
+		return h, errors.New("replica: source sent no identity")
+	}
 	if h.pageSize < 512 || h.pageSize > MaxPageSize || h.pageSize&(h.pageSize-1) != 0 {
 		return h, fmt.Errorf("replica: source page size %d is invalid", h.pageSize)
 	}
-	if h.pageCount < 1 || h.pageCount > MaxPageCount {
-		return h, fmt.Errorf("replica: source page count %d outside [1, %d]", h.pageCount, MaxPageCount)
+	if h.pageCount < 1 || h.pageCount > MaxPageCount || int64(h.pageCount)*int64(h.pageSize) > MaxDatabaseBytes {
+		return h, fmt.Errorf("replica: source size %d pages of %d bytes is out of range", h.pageCount, h.pageSize)
 	}
 	if h.blockPages != wantBlockPages || n != blocks(h.pageCount, h.blockPages) {
 		return h, errors.New("replica: source block layout does not match the request")
@@ -264,15 +307,20 @@ func readHeader(r io.Reader, wantBlockPages int) (wireHeader, error) {
 }
 
 // apply reads one pass from r and applies it to the copy behind conn in one
-// write transaction. Before anything is committed, every changed block must
-// arrive complete and its pages must hash to the source's block hash; blocks
-// the source did not send already hash equal. So a committed copy is exactly
-// the source snapshot, and any bad stream rolls back.
-func apply(ctx context.Context, conn *sql.Conn, local Manifest, r io.Reader) (Stats, wireHeader, error) {
+// write transaction. accept (if not nil) vets the header before anything is
+// written. Before anything is committed, every changed block must arrive
+// complete and its pages must hash to the source's block hash; blocks the
+// source did not send already hashed equal. Any bad stream rolls back.
+func apply(ctx context.Context, conn *sql.Conn, local Manifest, accept func(wireHeader) error, r io.Reader) (Stats, wireHeader, error) {
 	st := Stats{}
 	h, err := readHeader(r, local.BlockPages)
 	if err != nil {
 		return st, h, err
+	}
+	if accept != nil {
+		if err := accept(h); err != nil {
+			return st, h, err
+		}
 	}
 	st.PageCount = h.pageCount
 	if local.PageCount > 0 && local.PageSize != h.pageSize {

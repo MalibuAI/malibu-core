@@ -6,13 +6,17 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"database/sql"
+	"encoding/binary"
+	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -80,6 +84,9 @@ func contents(t *testing.T, path string) (int, [32]byte) {
 type harness struct {
 	srcPath, dstPath string
 	src              *sql.DB
+	sid              Identity
+	source           *Source
+	handler          atomic.Pointer[http.Handler]
 	follower         *Follower
 	server           *httptest.Server
 }
@@ -93,13 +100,22 @@ func newHarness(t *testing.T, blockPages int) *harness {
 	if err != nil {
 		t.Fatal(err)
 	}
-	h.server = httptest.NewUnstartedServer(Handler(map[string]*Source{"gateway": NewSource(h.srcPath)}))
+	if h.sid, err = StartGeneration(h.srcPath); err != nil {
+		t.Fatal(err)
+	}
+	h.source = NewSource(h.srcPath, h.sid)
+	h.setHandler(Handler(map[string]*Source{"gateway": h.source}))
+	h.server = httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		(*h.handler.Load()).ServeHTTP(w, r)
+	}))
 	h.server.TLS = id.ServerTLS()
 	h.server.StartTLS()
 	t.Cleanup(h.server.Close)
 	h.follower = &Follower{Path: h.dstPath, Name: "gateway", BaseURL: h.server.URL, Client: id.Client(time.Minute), BlockPages: blockPages}
 	return h
 }
+
+func (h *harness) setHandler(x http.Handler) { h.handler.Store(&x) }
 
 func (h *harness) sync(t *testing.T) Stats {
 	t.Helper()
@@ -179,7 +195,7 @@ func TestRefusesToOverwriteANonReplica(t *testing.T) {
 func stream(t *testing.T, h *harness, local Manifest) []byte {
 	t.Helper()
 	var buf bytes.Buffer
-	if err := NewSource(h.srcPath).Serve(context.Background(), &buf, local.BlockPages, local.Hashes); err != nil {
+	if err := NewSource(h.srcPath, h.sid).Serve(context.Background(), &buf, local.BlockPages, local.Hashes); err != nil {
 		t.Fatal(err)
 	}
 	return buf.Bytes()
@@ -215,7 +231,7 @@ func TestBadStreamsLeaveTheCopyUnchanged(t *testing.T) {
 	defer db.Close()
 	defer conn.Close()
 	good := stream(t, h, local)
-	hdrLen := 22 + 32*blocks(local.PageCount, 8)
+	hdrLen := wireHeaderBytes + 32*blocks(local.PageCount, 8)
 
 	cases := map[string][]byte{
 		"truncated mid-page": good[:hdrLen+4+100],
@@ -226,7 +242,7 @@ func TestBadStreamsLeaveTheCopyUnchanged(t *testing.T) {
 	}
 	for name, b := range cases {
 		t.Run(name, func(t *testing.T) {
-			if _, _, err := apply(context.Background(), conn, local, bytes.NewReader(b)); err == nil {
+			if _, _, err := apply(context.Background(), conn, local, nil, bytes.NewReader(b)); err == nil {
 				t.Fatal("bad stream was applied")
 			}
 			n, d := contents(t, h.dstPath)
@@ -235,7 +251,7 @@ func TestBadStreamsLeaveTheCopyUnchanged(t *testing.T) {
 			}
 		})
 	}
-	if _, _, err := apply(context.Background(), conn, local, bytes.NewReader(good)); err != nil {
+	if _, _, err := apply(context.Background(), conn, local, nil, bytes.NewReader(good)); err != nil {
 		t.Fatalf("good stream: %v", err)
 	}
 	h.assertEqual(t)
@@ -271,7 +287,7 @@ func TestPeerKeyPin(t *testing.T) {
 		t.Fatal("client without a certificate was served")
 	}
 	// A source served under another seed is refused by our follower.
-	srv := httptest.NewUnstartedServer(Handler(map[string]*Source{"gateway": NewSource(h.srcPath)}))
+	srv := httptest.NewUnstartedServer(Handler(map[string]*Source{"gateway": NewSource(h.srcPath, h.sid)}))
 	srv.TLS = other.ServerTLS()
 	srv.StartTLS()
 	defer srv.Close()
@@ -389,5 +405,270 @@ func TestReplicatesTheGatewaySchema(t *testing.T) {
 	}
 	if a, b := tables(h.srcPath), tables(h.dstPath); a != b || !strings.Contains(a, "api_keys") {
 		t.Fatalf("schema differs or is missing:\nsource %s\ncopy   %s", a, b)
+	}
+}
+
+func TestPage1BookkeepingIsNotContent(t *testing.T) {
+	a := make([]byte, 4096)
+	for i := range a {
+		a[i] = byte(i)
+	}
+	b := bytes.Clone(a)
+	for _, i := range []int{24, 27, 92, 95, 96, 99} {
+		b[i] ^= 0xff
+	}
+	sum := func(p []byte, pgno int) [32]byte {
+		h := sha256.New()
+		hashPage(h, pgno, p)
+		return [32]byte(h.Sum(nil))
+	}
+	if sum(a, 1) != sum(b, 1) {
+		t.Fatal("page 1 bookkeeping bytes change the hash")
+	}
+	if sum(a, 2) == sum(b, 2) {
+		t.Fatal("bytes on other pages must count")
+	}
+	b = bytes.Clone(a)
+	b[100] ^= 0xff
+	if sum(a, 1) == sum(b, 1) {
+		t.Fatal("page 1 content bytes must count")
+	}
+
+	// End to end: a source whose page 1 says another SQLite version wrote it.
+	h := newHarness(t, 8)
+	fill(t, h.src, 100, 300)
+	_ = h.src.Close()
+	raw, err := os.ReadFile(h.srcPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	binary.BigEndian.PutUint32(raw[96:100], 3045000)
+	if err := os.WriteFile(h.srcPath, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		if st := h.sync(t); !st.Verified {
+			t.Fatalf("pass %d not verified: %+v", i, st)
+		}
+	}
+	if st := h.sync(t); st.Changed {
+		t.Fatalf("an unchanged source still rewrites the copy: %+v", st)
+	}
+}
+
+func TestSourceIdentityGuards(t *testing.T) {
+	h := newHarness(t, 8)
+	fill(t, h.src, 300, 300)
+	h.sync(t)
+	n0, d0 := contents(t, h.dstPath)
+	serveAs := func(id Identity) {
+		h.setHandler(Handler(map[string]*Source{"gateway": NewSource(h.srcPath, id)}))
+	}
+	if _, err := h.src.Exec(`DELETE FROM a WHERE id > 10`); err != nil {
+		t.Fatal(err)
+	}
+
+	other := h.sid
+	other.ID[0] ^= 1
+	serveAs(other)
+	if _, err := h.follower.SyncOnce(context.Background()); !errors.Is(err, ErrSourceChanged) {
+		t.Fatalf("another database identity: %v", err)
+	}
+	older := h.sid
+	older.Generation--
+	if older.Generation > 0 {
+		t.Fatal("test expects generation 1")
+	}
+	newer := h.sid
+	newer.Generation += 5
+	serveAs(newer)
+	h.sync(t)
+	h.assertEqual(t)
+	back := newer
+	back.Generation--
+	serveAs(back)
+	if _, err := h.follower.SyncOnce(context.Background()); !errors.Is(err, ErrSourceStale) {
+		t.Fatalf("an older generation: %v", err)
+	}
+	if n, d := contents(t, h.dstPath); n == n0 || d == d0 {
+		t.Fatal("expected the newer pass to have applied the delete")
+	}
+	raw, _ := os.ReadFile(h.dstPath + MarkerSuffix)
+	if got, known, err := parseIdentity(raw); err != nil || !known || got != newer {
+		t.Fatalf("marker records %v %v %v, want %v", got, known, err, newer)
+	}
+}
+
+func TestStartGeneration(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "gateway.db")
+	a, err := StartGeneration(path)
+	if err != nil || a.Generation != 1 {
+		t.Fatalf("%v %v", a, err)
+	}
+	b, err := StartGeneration(path)
+	if err != nil || b.ID != a.ID || b.Generation != 2 {
+		t.Fatalf("%v %v", b, err)
+	}
+	if err := os.WriteFile(path+IdentitySuffix, []byte("junk"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := StartGeneration(path); err == nil {
+		t.Fatal("unreadable identity record accepted")
+	}
+}
+
+func TestOnePassPerCopy(t *testing.T) {
+	h := newHarness(t, 8)
+	fill(t, h.src, 50, 100)
+	unlock, err := lockCopy(h.dstPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.follower.SyncOnce(context.Background()); !errors.Is(err, ErrBusy) {
+		t.Fatalf("second pass on a locked copy: %v", err)
+	}
+	unlock()
+	h.sync(t)
+}
+
+func TestBusySourceAnswers503(t *testing.T) {
+	h := newHarness(t, 8)
+	fill(t, h.src, 50, 100)
+	h.source.mu.Lock()
+	_, err := h.follower.SyncOnce(context.Background())
+	h.source.mu.Unlock()
+	if err == nil || !strings.Contains(err.Error(), "503") {
+		t.Fatalf("busy source: %v", err)
+	}
+	h.sync(t)
+}
+
+// TestStalledFollowerEndsItsPass: a follower that stops reading must not
+// hold the source's snapshot or its pass lock.
+func TestStalledFollowerEndsItsPass(t *testing.T) {
+	prev := StallTimeout
+	StallTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { StallTimeout = prev })
+	h := newHarness(t, DefaultBlockPages)
+	fill(t, h.src, 24000, 1000)
+	body, _ := json.Marshal(SyncRequest{Version: ProtocolVersion, BlockPages: DefaultBlockPages, Hashes: ""})
+	resp, err := h.follower.Client.Post(h.server.URL+"/peer/v1/sync/gateway", "application/json", bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	time.Sleep(2 * time.Second) // never read
+	if _, err := h.src.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
+		t.Fatal(err)
+	}
+	var busy, logFrames, done int
+	if err := h.src.QueryRow(`PRAGMA wal_checkpoint(TRUNCATE)`).Scan(&busy, &logFrames, &done); err != nil {
+		t.Fatal(err)
+	}
+	if busy != 0 {
+		t.Fatal("stalled follower still pins the source snapshot")
+	}
+	h.sync(t)
+	h.assertEqual(t)
+}
+
+func TestPageSizeChangeNeedsAnOperator(t *testing.T) {
+	h := newHarness(t, 8)
+	fill(t, h.src, 50, 100)
+	h.sync(t)
+	other := filepath.Join(t.TempDir(), "big.db")
+	db, err := sql.Open("sqlite", "file:"+other)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`PRAGMA page_size = 8192; CREATE TABLE a(id INTEGER PRIMARY KEY, x BLOB)`); err != nil {
+		t.Fatal(err)
+	}
+	_ = db.Close()
+	ldb, conn, local := localState(t, h.dstPath, 8)
+	defer ldb.Close()
+	defer conn.Close()
+	var buf bytes.Buffer
+	if err := NewSource(other, h.sid).Serve(context.Background(), &buf, 8, local.Hashes); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := apply(context.Background(), conn, local, nil, &buf); !errors.Is(err, ErrPageSize) {
+		t.Fatalf("page size change: %v", err)
+	}
+}
+
+// cancelAfter cancels ctx once n bytes have been read.
+type cancelAfter struct {
+	r      io.Reader
+	n      int
+	cancel context.CancelFunc
+}
+
+func (c *cancelAfter) Read(p []byte) (int, error) {
+	if c.n <= 0 {
+		c.cancel()
+	}
+	if len(p) > 4096 {
+		p = p[:4096]
+	}
+	k, err := c.r.Read(p)
+	c.n -= k
+	return k, err
+}
+
+func TestCancelledPassRollsBack(t *testing.T) {
+	h := newHarness(t, 8)
+	fill(t, h.src, 1000, 300)
+	h.sync(t)
+	n0, d0 := contents(t, h.dstPath)
+	if _, err := h.src.Exec(`UPDATE a SET x = randomblob(300)`); err != nil {
+		t.Fatal(err)
+	}
+	db, conn, local := localState(t, h.dstPath, 8)
+	defer db.Close()
+	defer conn.Close()
+	good := stream(t, h, local)
+	ctx, cancel := context.WithCancel(context.Background())
+	if _, _, err := apply(ctx, conn, local, nil, &cancelAfter{r: bytes.NewReader(good), n: len(good) / 2, cancel: cancel}); err == nil {
+		t.Fatal("cancelled pass committed")
+	}
+	if n, d := contents(t, h.dstPath); n != n0 || d != d0 {
+		t.Fatal("copy changed after a cancelled pass")
+	}
+}
+
+// TestRejectedStreamOverHTTP: a corrupt stream through SyncOnce leaves a
+// verified copy verified and unchanged.
+func TestRejectedStreamOverHTTP(t *testing.T) {
+	h := newHarness(t, 8)
+	fill(t, h.src, 1000, 300)
+	h.sync(t)
+	n0, d0 := contents(t, h.dstPath)
+	if _, err := h.src.Exec(`UPDATE a SET x = randomblob(300) WHERE id % 3 = 0`); err != nil {
+		t.Fatal(err)
+	}
+	h.setHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, theirs, err := ParseSyncRequest(r.Body)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		var buf bytes.Buffer
+		if err := h.source.Serve(r.Context(), &buf, 8, theirs); err != nil {
+			t.Error(err)
+			return
+		}
+		b := buf.Bytes()
+		b[len(b)-100] ^= 0xff
+		_, _ = w.Write(b)
+	}))
+	if _, err := h.follower.SyncOnce(context.Background()); err == nil {
+		t.Fatal("corrupt stream applied")
+	}
+	if n, d := contents(t, h.dstPath); n != n0 || d != d0 {
+		t.Fatal("copy changed")
+	}
+	if _, err := os.Stat(h.dstPath + UnverifiedSuffix); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("verified copy marked unverified by a rejected pass")
 	}
 }

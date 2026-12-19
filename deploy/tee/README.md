@@ -428,7 +428,11 @@ changes, and step 3 of "Verifying a deployment").
   memory limit (attested only), config-init's copies of the two templates
   (equal to the anchors), the pin state, and in attested mode the
   sealed-only lines of the gateway template. Quoted values must fit on one
-  line, and the ZDR proof line must hold exactly the parsed value. Any other change (a Caddyfile route, the config-init script, a new
+  line, and the ZDR proof line must hold exactly the parsed value. Comments
+  and YAML-equivalent spellings are not hashed. In attested mode the policy
+  hash, the attested image digest, the proof and the overlay commit are
+  checked for form, not pinned: a reviewer compares them with the private
+  build and the policy. Any other change (a Caddyfile route, the config-init script, a new
   gateway secret, a mount) fails `tee-compose-check` until the same PR sets
   the new value from `python3 scripts/check_tee_compose.py --print-expected
   prod-hash`. A repin does not change it. A new gateway secret also goes into

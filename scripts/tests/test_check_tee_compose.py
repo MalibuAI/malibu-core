@@ -1096,6 +1096,7 @@ class AttestedProdTest(unittest.TestCase):
             ("public zdr proof", (ATT_PROOF, STAGING_PROOF), "must be the attested binary's proof"),
             ("router command",
              ("    mem_limit: 1g\n", '    mem_limit: 1g\n    command: ["-require-ehbp=false"]\n'), "tee-router: keys not allowed"),
+            ("memory limit too large", ("    mem_limit: 1g\n", "    mem_limit: 99g\n"), "mem_limit must be between"),
             ("router entrypoint", ("    mem_limit: 1g\n", "    mem_limit: 1g\n    entrypoint: /bin/sh\n"), "tee-router: keys not allowed"),
             ("registry token to caddy",
              ("      XDG_CONFIG_HOME:", "      DSTACK_DOCKER_PASSWORD: ${DSTACK_DOCKER_PASSWORD:?required}\n      XDG_CONFIG_HOME:"),

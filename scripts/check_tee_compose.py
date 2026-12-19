@@ -1780,6 +1780,8 @@ def check_prod_attested(services: dict[str, Any], prod_compose_text: str, sealed
     gomem = _gomemlimit_bytes(env.get("GOMEMLIMIT"))
     if limit is None:
         errors.append(f"{p}: mem_limit must be set as <n>k, <n>m or <n>g")
+    elif not 256 * 1024 * 1024 <= limit <= 4 * 1024 * 1024 * 1024:
+        errors.append(f"{p}: mem_limit must be between 256m and 4g")
     if gomem is None:
         errors.append(f"{p}: GOMEMLIMIT must be set as <n>MiB or <n>GiB")
     if limit is not None and gomem is not None and gomem * 100 > limit * ATTESTED_GOMEMLIMIT_MAX_PERCENT:

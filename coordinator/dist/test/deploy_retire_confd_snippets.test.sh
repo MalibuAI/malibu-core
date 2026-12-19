@@ -87,6 +87,10 @@ run "single-quoted relative include" "$STOCK
 	include 'conf.d/cors-429.conf' ;" " cors-429.conf"
 run "glob include keeps every copy it matches" "$STOCK
         include conf.d/stats-*.conf;" " stats-proxy-public.conf stats-proxy-partner.conf"
+run "bracket class include keeps the copies it matches" "$STOCK
+        include conf.d/stats-proxy-p[a-u]*.conf;" " stats-proxy-public.conf stats-proxy-partner.conf"
+run "unbalanced bracket in an include neither errors nor keeps" "$STOCK
+        include conf.d/odd[name.conf;" ""
 run "commented-out include does not keep" "$STOCK
         # include /etc/nginx/conf.d/stats-proxy-partner.conf;" ""
 run "nginx -T failure keeps everything" FAIL " $STALE"

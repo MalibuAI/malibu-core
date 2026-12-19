@@ -292,6 +292,10 @@ jobs:
           go-version-file: coordinator/go.mod
           cache-dependency-path: coordinator/go.sum
 
+      - name: Expose Go at a fixed path the catalog verifier trusts
+        if: needs.classify.outputs.pin_only != '1'
+        run: sudo ln -sf "$(command -v go)" /usr/local/bin/go && /usr/local/bin/go version
+
       - name: make test-dist-nginx
         if: needs.classify.outputs.pin_only != '1'
         run: make test-dist-nginx

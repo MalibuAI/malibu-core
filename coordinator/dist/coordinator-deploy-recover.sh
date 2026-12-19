@@ -290,6 +290,9 @@ restore_link_or_file had-nginx-stats-security-headers stats-security-headers.con
 restore_link_or_file had-nginx-stats-cors-429 cors-429.conf "$NGINX_ROOT/conf.d/cors-429.conf"
 restore_link_or_file had-nginx-stats-proxy-public stats-proxy-public.conf "$NGINX_ROOT/conf.d/stats-proxy-public.conf"
 restore_link_or_file had-nginx-stats-proxy-partner stats-proxy-partner.conf "$NGINX_ROOT/conf.d/stats-proxy-partner.conf"
+# Every nginx file (conf.d, snippets, vhosts) is put back before the single
+# validate + reload below: a file whose had-* marker is absent did not exist
+# before the deploy and is removed.
 mkdir -p "$NGINX_ROOT/snippets"
 restore_link_or_file had-nginx-snippets-stats-cors-429 snippets-stats-cors-429.conf "$NGINX_ROOT/snippets/stats-cors-429.conf"
 restore_link_or_file had-nginx-snippets-stats-proxy-public snippets-stats-proxy-public.conf "$NGINX_ROOT/snippets/stats-proxy-public.conf"

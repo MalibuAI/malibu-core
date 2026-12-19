@@ -461,6 +461,13 @@ func (s *Server) RefreshRouterBackendDiscovery(ctx context.Context) (int, error)
 				break
 			}
 			norm := config.NormalizeModelKey(m.ID)
+			// A discovered -free spelling of the free access paid model
+			// normalizes onto the paid key; first-seen must never let it
+			// replace (or enrich) the paid entry. The free route is built
+			// from the paid entry instead (free_access.go).
+			if mgr.isFreeAccessSpelling(m.ID, norm) {
+				continue
+			}
 			if _, exists := discoveredByNorm[norm]; !exists {
 				discoveredByNorm[norm] = m
 				if srcPres != nil {

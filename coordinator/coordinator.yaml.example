@@ -364,3 +364,14 @@ routed_billing:
   late_admit:
     enabled: false
     max_credits: 1000000
+
+# Free tier of one routed model (gateway router_backend.free_access). Only
+# accounts with an active paid plan (any Malibu Plan tier or the Unlimited
+# Plan) are admitted; each request holds nothing and settles at $0. Limits
+# count admitted requests per UTC day; a request that produced no tokens is
+# given back. Reloads on SIGHUP: enabled: false refuses new requests at once.
+free_access:
+  enabled: false
+  model: deepseek-v4.1-flash-1214-free
+  per_account_daily_requests: 200
+  global_daily_requests: 90000

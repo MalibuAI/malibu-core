@@ -103,6 +103,83 @@ type RouterBackendConfig struct {
 	// unreachable, journal it and replay it later. Off by default; the
 	// coordinator must run with routed_billing.late_admit.enabled first.
 	OfflineAdmit RouterBackendOfflineAdmitConfig `yaml:"offline_admit,omitempty" json:"offline_admit,omitempty"`
+	// FreeAccess is the free routed model perk: see RouterBackendFreeAccessConfig.
+	FreeAccess RouterBackendFreeAccessConfig `yaml:"free_access,omitempty" json:"free_access,omitempty"`
+}
+
+// RouterBackendFreeAccessConfig serves ModelID at no charge to accounts with
+// an active paid subscription. The coordinator decides entitlement and the
+// daily limits (free_access.*) and admits a zero-bound hold; the gateway sends
+// the request only to the relay leg of PaidModelID, re-pointed at the relay's
+// free service UpstreamID, with an opaque per-account reference. There is no
+// fallback: when the free service is off, busy, gone or over its limit the
+// gateway answers 429 naming PaidModelID.
+//
+// ModelID, and every "-free" spelling that resolves to PaidModelID, is always
+// claimed by this feature, so a free request is never billed as the paid
+// model even while Enabled is false.
+type RouterBackendFreeAccessConfig struct {
+	// Enabled serves the free model and lists it in /v1/models. Default false.
+	Enabled bool `yaml:"enabled" json:"enabled,omitempty"`
+	// ModelID is the public free model id (default
+	// deepseek-v4.1-flash-1214-free). It must end in "-free".
+	ModelID string `yaml:"model_id,omitempty" json:"model_id,omitempty"`
+	// PaidModelID is the routed paid model the free one shadows and that 429s
+	// point to (default deepseek-v4.1-flash-1214).
+	PaidModelID string `yaml:"paid_model_id,omitempty" json:"paid_model_id,omitempty"`
+	// UpstreamID is the relay's free service slug (default
+	// deepseek-v4.1-flash-1214-free).
+	UpstreamID string `yaml:"upstream_id,omitempty" json:"upstream_id,omitempty"`
+}
+
+// Free access defaults.
+const (
+	DefaultFreeAccessModelID     = "deepseek-v4.1-flash-1214-free"
+	DefaultFreeAccessPaidModelID = "deepseek-v4.1-flash-1214"
+	DefaultFreeAccessUpstreamID  = "deepseek-v4.1-flash-1214-free"
+)
+
+// Effective returns the config with defaults filled in for empty ids.
+func (f RouterBackendFreeAccessConfig) Effective() RouterBackendFreeAccessConfig {
+	f.ModelID = strings.ToLower(strings.TrimSpace(f.ModelID))
+	if f.ModelID == "" {
+		f.ModelID = DefaultFreeAccessModelID
+	}
+	f.PaidModelID = strings.TrimSpace(f.PaidModelID)
+	if f.PaidModelID == "" {
+		f.PaidModelID = DefaultFreeAccessPaidModelID
+	}
+	f.UpstreamID = strings.TrimSpace(f.UpstreamID)
+	if f.UpstreamID == "" {
+		f.UpstreamID = DefaultFreeAccessUpstreamID
+	}
+	return f
+}
+
+func validateRouterBackendFreeAccess(f RouterBackendFreeAccessConfig) error {
+	e := f.Effective()
+	for _, item := range []struct{ name, v string }{
+		{"router_backend.free_access.model_id", e.ModelID},
+		{"router_backend.free_access.paid_model_id", e.PaidModelID},
+		{"router_backend.free_access.upstream_id", e.UpstreamID},
+	} {
+		if len(item.v) > 128 {
+			return fmt.Errorf("%s must be at most 128 characters", item.name)
+		}
+		for i := 0; i < len(item.v); i++ {
+			ch := item.v[i]
+			if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '.' || ch == '_' || ch == '/') {
+				return fmt.Errorf("%s contains invalid character %q", item.name, ch)
+			}
+		}
+	}
+	if !strings.HasSuffix(e.ModelID, "-free") || strings.Contains(e.ModelID, "/") {
+		return fmt.Errorf("router_backend.free_access.model_id must be a bare model id ending in -free")
+	}
+	if strings.HasSuffix(strings.ToLower(e.PaidModelID), "-free") {
+		return fmt.Errorf("router_backend.free_access.paid_model_id must not end in -free")
+	}
+	return nil
 }
 
 // RouterBackendOfflineAdmitConfig bounds the routed offline admit. The cap is
@@ -253,6 +330,9 @@ type RouterBackendModelConfig struct {
 	// ZDR marks the model's own base_url leg (used when Upstreams is empty)
 	// as zero-data-retention for X-Malibu-Trust: zdr.
 	ZDR bool `yaml:"zdr,omitempty" json:"zdr,omitempty"`
+	// FreeAccess marks the gateway-built free access route
+	// (router_backend.free_access). Never read from config or a snapshot.
+	FreeAccess bool `yaml:"-" json:"-"`
 }
 
 // EffectiveDiscoveryEnrich reports whether discovery should overwrite static
@@ -1934,6 +2014,9 @@ func validateRouterBackendConfig(rb RouterBackendConfig, keyHashSecret string) e
 		return nil
 	}
 	if err := validateRouterBackendOfflineAdmit(rb.OfflineAdmit); err != nil {
+		return err
+	}
+	if err := validateRouterBackendFreeAccess(rb.FreeAccess); err != nil {
 		return err
 	}
 	if err := validateRouterBackendURL(rb.BaseURL, "router_backend.base_url"); err != nil {

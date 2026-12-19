@@ -301,6 +301,23 @@ cors:
 #   discovery:
 #     enabled: false
 #     enrich_static_models: false # set true to let discovery refresh static model limits & capabilities
+#   # Free tier of one relay-served model, for accounts with an active paid
+#   # plan. Off by default. The coordinator enforces entitlement and daily
+#   # limits (coordinator free_access); every request settles at $0 and is
+#   # never retried on a paid route. Refusals are 429 naming paid_model_id.
+#   # This build claims every -free spelling of paid_model_id even while
+#   # disabled (answering 429), so it is never billed as paid. Rollout: deploy
+#   # the coordinator, then every gateway colour, with both flags off; enable
+#   # here on all colours (older colours bill -free as paid); then enable the
+#   # coordinator free_access and SIGHUP. Colours must share cache_key_secret
+#   # (the relay account ref is derived from it).
+#   # Before rolling any colour back to a build without free_access, disable
+#   # it on all colours first: an older build bills -free spellings as paid.
+#   free_access:
+#     enabled: false
+#     model_id: deepseek-v4.1-flash-1214-free
+#     paid_model_id: deepseek-v4.1-flash-1214
+#     upstream_id: deepseek-v4.1-flash-1214-free
 #   models:
 #     - id: deepseek/deepseek-v4.1-flash-uncensored
 #       upstream_id: deepseek/deepseek-v4.1-flash-uncensored

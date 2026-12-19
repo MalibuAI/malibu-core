@@ -78,6 +78,9 @@ type admitRequest struct {
 	KeyID string `json:"key_id,omitempty"`
 	// VideoInput carries optional video input bounds for multimodal requests (#64).
 	VideoInput *billing.VideoInputUsage `json:"video_input,omitempty"`
+	// FreeAccess asks for the free access admit (free_access.*); model must
+	// be the configured free model. Refused, never billed, otherwise.
+	FreeAccess bool `json:"free_access,omitempty"`
 }
 
 type admitResponse struct {
@@ -105,8 +108,11 @@ type admitResponse struct {
 	UnlimitedAgents int `json:"unlimited_agents,omitempty"`
 	// UnlimitedLane and UnlimitedDailyResetMs feed the gateway's
 	// X-Malibu-Priority and X-Malibu-Daily-Reset-At headers.
-	UnlimitedLane               string `json:"unlimited_lane,omitempty"`
-	UnlimitedDailyResetMs       int64  `json:"unlimited_daily_reset_ms,omitempty"`
+	UnlimitedLane         string `json:"unlimited_lane,omitempty"`
+	UnlimitedDailyResetMs int64  `json:"unlimited_daily_reset_ms,omitempty"`
+	// FreeAccessApplied confirms a free access admit: bound 0, settled at 0.
+	// The gateway refuses to serve a free request without it.
+	FreeAccessApplied           bool   `json:"free_access_applied,omitempty"`
 	VideoPricingMode            string `json:"video_pricing_mode,omitempty"`
 	VideoMaxUnits               int64  `json:"video_max_units,omitempty"`
 	VideoUnitRate               int64  `json:"video_unit_rate,omitempty"`
@@ -256,6 +262,7 @@ func (s *Service) buildAdmission(w http.ResponseWriter, req *admitRequest) (bill
 		CompletionRateMtok:        entry.CompletionCreditsPerMtok,
 		GlobalMultiplierPPM:       multiplierPPM,
 		KeyID:                     req.KeyID,
+		FreeAccess:                req.FreeAccess,
 		Now:                       s.now(),
 	}
 	if req.VideoInput != nil {
@@ -313,6 +320,21 @@ func (s *Service) writeAdmitError(w http.ResponseWriter, err error, accountID, r
 			"message":        "Unlimited plan daily full-speed allowance used; slow lane is pacing requests",
 			"retry_after_ms": wait.Milliseconds(),
 		}})
+	case errors.Is(err, billing.ErrFreeAccessUnavailable):
+		writeError(w, http.StatusForbidden, "permission_error", "free_access_unavailable", "The free model is not available")
+	case errors.Is(err, billing.ErrFreeAccessNotEntitled):
+		writeError(w, http.StatusForbidden, "permission_error", "free_access_requires_subscription", "The free model requires an active paid subscription")
+	case errors.Is(err, billing.ErrFreeAccessAccountLimit), errors.Is(err, billing.ErrFreeAccessGlobalLimit):
+		code := "free_access_daily_limit"
+		msg := "Daily free request limit reached"
+		if errors.Is(err, billing.ErrFreeAccessGlobalLimit) {
+			code = "free_access_global_limit"
+			msg = "Free capacity for today is used up"
+		}
+		now := s.now().UTC()
+		reset := time.Date(now.Year(), now.Month(), now.Day()+1, 0, 0, 0, 0, time.UTC)
+		w.Header().Set("Retry-After", strconv.FormatInt(int64((reset.Sub(now)+time.Second-1)/time.Second), 10))
+		writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", code, msg)
 	case errors.Is(err, billing.ErrUnlimitedSlotsBusy):
 		w.Header().Set("Retry-After", "1")
 		writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "plan_slots_busy", "Unlimited plan concurrent slot limit reached")
@@ -352,6 +374,7 @@ func admitResponseFor(hold billing.RoutedHold) admitResponse {
 		UnlimitedAgents:             hold.UnlimitedAgents,
 		UnlimitedLane:               hold.UnlimitedLane,
 		UnlimitedDailyResetMs:       hold.UnlimitedDailyResetMs,
+		FreeAccessApplied:           hold.FreeAccessApplied,
 		VideoPricingMode:            hold.VideoPricingMode,
 		VideoMaxUnits:               hold.VideoMaxUnits,
 		VideoUnitRate:               hold.VideoUnitRate,

@@ -525,6 +525,20 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	// The free model is served alone: no models[] fallback ever moves a
+	// free request onto a paid model. A free id listed after another
+	// candidate is dropped, so the buyer's paid choices keep working.
+	if len(resolvedCandidates) > 0 && s.isFreeAccessModelID(resolvedCandidates[0].model) {
+		resolvedCandidates = resolvedCandidates[:1]
+	} else if len(resolvedCandidates) > 1 {
+		kept := resolvedCandidates[:0:0]
+		for _, c := range resolvedCandidates {
+			if !s.isFreeAccessModelID(c.model) {
+				kept = append(kept, c)
+			}
+		}
+		resolvedCandidates = kept
+	}
 	if len(resolvedCandidates) > 1 {
 		resolvedCandidates = s.sortResolvedCandidateModels(upCtx, resolvedCandidates, sortMode)
 	}

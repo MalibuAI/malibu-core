@@ -220,7 +220,6 @@ func (p *peerServer) Close() error {
 	return err
 }
 
-// startPeerServer starts the primary's peer listener. The caller closes it.
 // startSource starts a new generation of a primary database and returns its
 // source. The primary calls it right after the database is open, before any
 // background loop writes to it, so its one header write does not wait on
@@ -238,6 +237,8 @@ func startSource(name, path string) (*replica.Source, error) {
 	return replica.NewSource(path, sid), nil
 }
 
+// startPeerServer starts the primary's peer listener. The caller closes it;
+// closing it also closes the sources.
 func startPeerServer(o replicationOptions, sources map[string]*replica.Source) (*peerServer, error) {
 	id, err := o.peerIdentity()
 	if err != nil {

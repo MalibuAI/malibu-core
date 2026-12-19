@@ -15,14 +15,43 @@ import (
 // billing.routed_rate_card passes the boot and SIGHUP checks against the
 // shipped signed feeds, every routed row that overlaps rewards.rate_card is
 // identical to it, and the effective rate table (RateTableDigest) is the same
-// with and without the routed card, so installing it changes no price.
+// with and without the overlapping routed rows, so they change no price.
 //
-// routedOnlyRows are rows priced only in billing.routed_rate_card (no
-// rewards.rate_card row). They add a price instead of handing one off, so
-// they are left out of the digest comparison; every other routed row must
-// still be price neutral.
+// Rows priced only in billing.routed_rate_card (no rewards.rate_card row:
+// moved out of the signed card, or routed-only from the start) add a price
+// instead of handing one off, so they are left out of the digest comparison.
+//
+// routedOnlyRows pins those rows: they have no signed or rewards row, so
+// deleting one from the routed card would leave the model unpriced (routed
+// admission refuses it; other lookups fall to default).
 var routedOnlyRows = map[string]bool{
-	"deepseek-v4.1-flash-1214-uncensored-tee": true,
+	"anthropic/claude-fable-5.1":                   true,
+	"anthropic/claude-fable-5.2":                   true,
+	"anthropic/claude-opus-5.5":                    true,
+	"anthropic/claude-sonnet-5":                    true,
+	"anthropic/claude-sonnet-5.5":                  true,
+	"deepseek-v4.1-flash-1214-uncensored-tee":      true,
+	"deepseek/deepseek-v4-pro":                     true,
+	"deepseek/deepseek-v4-pro-0813":                true,
+	"deepseek/deepseek-v4.1-flash-1214":            true,
+	"deepseek/deepseek-v4.1-flash-1214-uncensored": true,
+	"gemini-4-argon":                               true,
+	"gemini-4-carbon":                              true,
+	"gemini-4-neon":                                true,
+	"gpt-5.6-sol":                                  true,
+	"gpt-6-astra":                                  true,
+	"gpt-6.1-sol":                                  true,
+	"gpt-6.2-astra":                                true,
+	"gpt-6.2-sol":                                  true,
+	"moonshotai/kimi-k3":                           true,
+	"moonshotai/kimi-k3.1-pro":                     true,
+	"moonshotai/kimi-k3.1-pro-highspeed":           true,
+	"moonshotai/kimi-k3.1-pro-uncensored":          true,
+	"x-ai/grok-4.7":                                true,
+	"xiaomi/mimo-v2.6-pro":                         true,
+	"z-ai/glm-5.2":                                 true,
+	"z-ai/glm-5.3":                                 true,
+	"zai-org/glm-5.3-uncensored":                   true,
 }
 
 func TestDistRoutedRateCardIsPriceNeutralHandoff(t *testing.T) {
@@ -66,18 +95,22 @@ func TestDistRoutedRateCardIsPriceNeutralHandoff(t *testing.T) {
 		t.Fatalf("boot/SIGHUP check refuses the tracked routed card: %v", err)
 	}
 	handoff := make(config.RoutedRateCard, len(doc.Billing.RoutedRateCard))
+	gotRoutedOnly := map[string]bool{}
 	for key, routed := range doc.Billing.RoutedRateCard {
-		if routedOnlyRows[key] {
-			if _, ok := doc.Rewards.RateCard[key]; ok {
-				t.Fatalf("routed-only row %s also has a rewards.rate_card row", key)
-			}
-			continue
+		if _, ok := doc.Rewards.RateCard[key]; ok {
+			handoff[key] = routed
+		} else {
+			gotRoutedOnly[key] = true
 		}
-		handoff[key] = routed
 	}
 	for key := range routedOnlyRows {
-		if _, ok := doc.Billing.RoutedRateCard[key]; !ok {
-			t.Fatalf("routed-only row %s is not in billing.routed_rate_card; drop it from routedOnlyRows", key)
+		if !gotRoutedOnly[key] {
+			t.Fatalf("routed-only row %s is missing from billing.routed_rate_card (or regained a rewards row); its model would be unpriced", key)
+		}
+	}
+	for key := range gotRoutedOnly {
+		if !routedOnlyRows[key] {
+			t.Fatalf("billing.routed_rate_card row %s has no rewards row; add it to routedOnlyRows", key)
 		}
 	}
 	rewards := billing.RewardsConfig{RateCard: doc.Rewards.RateCard}

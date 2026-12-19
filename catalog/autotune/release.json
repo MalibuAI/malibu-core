@@ -1,40 +1,40 @@
 {
   "feeds": {
     "autotune-artifacts.json": {
-      "bytes": 39365,
-      "sha256": "86a4aa0066bc456d878f716e9cf017c6be61d20d3725bd54c738af9ef01578c1",
+      "bytes": 39361,
+      "sha256": "04a2776fc70ac1de89b496db6327099cd5370c8c33406be7db3b96188adf897c",
       "signer_key_id": "streamvc-autotune-static-v4",
-      "version": "published-2026-12-18-grok-4-7-reprice-v322"
+      "version": "published-2026-12-19-routed-handoff-v323"
     },
     "autotune-candidates.json": {
-      "bytes": 43380,
-      "sha256": "3616d60ffd0085434b1058cdd72429affa6c08b27f52445230aaae4b737f1e9d",
+      "bytes": 43378,
+      "sha256": "3ccb6f25e930896a2f239cb734f35a4a2e03bc5ab322c154580ae5ffc72a452e",
       "signer_key_id": "streamvc-autotune-static-v4",
-      "version": "published-2026-12-18-grok-4-7-reprice-v322"
+      "version": "published-2026-12-19-routed-handoff-v323"
     },
     "continuous-batching-policy.json": {
-      "bytes": 9565,
-      "sha256": "7659713416ab00dd55fbd0e642c9020cbeceaff1a8aa4b13c4658a98c9a799f3",
+      "bytes": 9563,
+      "sha256": "6d935af9d73afe829c7e6b8b82e7d2496db3eb03e2aabf32786d464583baea35",
       "signer_key_id": "streamvc-autotune-static-v4",
-      "version": "published-2026-12-18-grok-4-7-reprice-v322"
+      "version": "published-2026-12-19-routed-handoff-v323"
     },
     "demand-rank.json": {
-      "bytes": 4410,
-      "sha256": "7eebf20bed7e99f0aa2f8edcd2f18a42c3411de84c236cf7d75ba323ad99cb66",
+      "bytes": 4408,
+      "sha256": "2ffeebe21e46c9ef75587187c97ce23e7e6c88fed46a31b7e17eab8079204211",
       "signer_key_id": "streamvc-autotune-static-v4",
-      "version": "published-2026-12-18-grok-4-7-reprice-v322"
+      "version": "published-2026-12-19-routed-handoff-v323"
     },
     "native-mtp-admission.json": {
-      "bytes": 94745,
-      "sha256": "38e54a2df8605b3d0551637555374d0143c3a068480c1204010efe101e716e8e",
+      "bytes": 94743,
+      "sha256": "9e5cc8d495ca08a10bb7047414bd6eae69e8cda4bc28e9a47c107785ced68e9d",
       "signer_key_id": "streamvc-autotune-static-v4",
-      "version": "published-2026-12-18-grok-4-7-reprice-v322"
+      "version": "published-2026-12-19-routed-handoff-v323"
     },
     "rate-card.json": {
-      "bytes": 12936,
-      "sha256": "e9c0ede2e99667762aa4bdadc23a971a2937fdeabfd96422ad407205a06196a7",
+      "bytes": 7999,
+      "sha256": "a3122cab0ddf89995eaea1be889ca15ad83882c3c299d9dad73acd945722d3aa",
       "signer_key_id": "streamvc-autotune-static-v4",
-      "version": "d05e8d25a4d97fd063a049a6c79f1f7a2de5615543bc430333be93e03b0e25bf"
+      "version": "d175e4613f113279470236bef579d1b983c193972558fc409aae635e48a62e5d"
     },
     "tier2-catalog.json": {
       "bytes": 15367,
@@ -43,8 +43,8 @@
       "version": "macprovider-tier2-model-catalog-2026-12-04-venice-uncensored-24b-v1"
     }
   },
-  "generated_at": "2026-12-18T03:53:14Z",
+  "generated_at": "2026-12-19T11:31:34Z",
   "policy_version": "autotune-policy-v1",
-  "release_id": "published-2026-12-18-grok-4-7-reprice-v322",
+  "release_id": "published-2026-12-19-routed-handoff-v323",
   "schema_version": "macprovider.autotune-release.v1"
 }

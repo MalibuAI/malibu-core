@@ -50,6 +50,7 @@ type UnlimitedCardStore interface {
 	GetUnlimitedInvoiceGrant(ctx context.Context, invoiceID string) (billing.UnlimitedInvoiceGrant, error)
 	UpsertUnlimitedSubscription(ctx context.Context, in billing.UnlimitedSubscriptionWrite, now time.Time) error
 	SetUnlimitedSubscriptionStatus(ctx context.Context, sub, status string, cancelAtPeriodEnd bool, periodStartMs, periodEndMs, trialEndMs int64, agents int, now time.Time) error
+	BackfillUnlimitedSubscriptionAttribution(ctx context.Context, sub, src, referral string, now time.Time) error
 	MintUnlimitedSubscriptionInvoice(ctx context.Context, in billing.UnlimitedInvoiceInput, now time.Time) (billing.UnlimitedStatus, error)
 	MintUnlimitedSeatInvoice(ctx context.Context, in billing.UnlimitedInvoiceInput, now time.Time) (billing.UnlimitedStatus, error)
 	RecordUnlimitedInvoiceRejected(ctx context.Context, in billing.UnlimitedInvoiceInput, now time.Time) error
@@ -387,7 +388,10 @@ func (s *Service) syncUnlimitedSubscriptionRow(ctx context.Context, us Unlimited
 		if seats < 1 || seats > billing.UnlimitedMaxAgents {
 			seats = 0
 		}
-		return us.SetUnlimitedSubscriptionStatus(ctx, st.ID, st.Status, st.CancelAtPeriodEnd, st.CurrentPeriodStart*1000, st.CurrentPeriodEnd*1000, st.TrialEnd*1000, seats, now)
+		if err := us.SetUnlimitedSubscriptionStatus(ctx, st.ID, st.Status, st.CancelAtPeriodEnd, st.CurrentPeriodStart*1000, st.CurrentPeriodEnd*1000, st.TrialEnd*1000, seats, now); err != nil {
+			return err
+		}
+		return us.BackfillUnlimitedSubscriptionAttribution(ctx, st.ID, st.Metadata["src"], st.Metadata["referral_code"], now)
 	}
 	return us.UpsertUnlimitedSubscription(ctx, billing.UnlimitedSubscriptionWrite{
 		AccountID: accountID, StripeSubscriptionID: st.ID, StripeCustomerID: st.Customer,

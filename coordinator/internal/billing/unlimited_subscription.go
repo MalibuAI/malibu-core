@@ -343,7 +343,7 @@ func upsertUnlimitedSubscriptionTx(ctx context.Context, conn *sql.Conn, in Unlim
 	if preserveCancel {
 		preserve = 1
 	}
-	return txExec(ctx, conn, "upsert sub", `INSERT INTO unlimited_subscriptions AS u (account_id,stripe_subscription_id,stripe_customer_id,mode,agents,status,trial_end_ms,current_period_start_ms,current_period_end_ms,cancel_at_period_end,attribution_src,referral_code,created_at_utc,updated_at_utc) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(stripe_subscription_id) DO UPDATE SET stripe_customer_id=CASE WHEN excluded.stripe_customer_id<>'' THEN excluded.stripe_customer_id ELSE u.stripe_customer_id END,mode=excluded.mode,agents=excluded.agents,status=excluded.status,trial_end_ms=CASE WHEN excluded.trial_end_ms>0 THEN excluded.trial_end_ms ELSE u.trial_end_ms END,current_period_start_ms=CASE WHEN excluded.current_period_start_ms>0 THEN excluded.current_period_start_ms ELSE u.current_period_start_ms END,current_period_end_ms=CASE WHEN excluded.current_period_end_ms>0 THEN excluded.current_period_end_ms ELSE u.current_period_end_ms END,cancel_at_period_end=CASE WHEN ?=1 THEN u.cancel_at_period_end ELSE excluded.cancel_at_period_end END,updated_at_utc=excluded.updated_at_utc`,
+	return txExec(ctx, conn, "upsert sub", `INSERT INTO unlimited_subscriptions AS u (account_id,stripe_subscription_id,stripe_customer_id,mode,agents,status,trial_end_ms,current_period_start_ms,current_period_end_ms,cancel_at_period_end,attribution_src,referral_code,created_at_utc,updated_at_utc) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(stripe_subscription_id) DO UPDATE SET stripe_customer_id=CASE WHEN excluded.stripe_customer_id<>'' THEN excluded.stripe_customer_id ELSE u.stripe_customer_id END,mode=excluded.mode,agents=excluded.agents,status=excluded.status,trial_end_ms=CASE WHEN excluded.trial_end_ms>0 THEN excluded.trial_end_ms ELSE u.trial_end_ms END,current_period_start_ms=CASE WHEN excluded.current_period_start_ms>0 THEN excluded.current_period_start_ms ELSE u.current_period_start_ms END,current_period_end_ms=CASE WHEN excluded.current_period_end_ms>0 THEN excluded.current_period_end_ms ELSE u.current_period_end_ms END,cancel_at_period_end=CASE WHEN ?=1 THEN u.cancel_at_period_end ELSE excluded.cancel_at_period_end END,attribution_src=CASE WHEN u.attribution_src='' THEN excluded.attribution_src ELSE u.attribution_src END,referral_code=CASE WHEN u.referral_code='' THEN excluded.referral_code ELSE u.referral_code END,updated_at_utc=excluded.updated_at_utc`,
 		in.AccountID, in.StripeSubscriptionID, in.StripeCustomerID, in.Mode, in.Agents, in.Status, in.TrialEndMs, in.PeriodStartMs, in.PeriodEndMs, cancel, in.Src, in.ReferralCode, ts, ts, preserve)
 }
 
@@ -553,6 +553,23 @@ func unlimitedInvoiceSlices(kind string, start, end, totalCredits int64) ([]unli
 		cur += dur
 	}
 	return out, nil
+}
+
+// BackfillUnlimitedSubscriptionAttribution sets src and referral_code from
+// the Stripe subscription's checkout metadata on a row created without them
+// (invoice.paid processed before the subscription event). Values already set
+// never change.
+func (s *Store) BackfillUnlimitedSubscriptionAttribution(ctx context.Context, sub, src, referral string, now time.Time) error {
+	sub, src, referral = unlimTrim(sub), unlimTrim(src), unlimTrim(referral)
+	if (src == "" && referral == "") || !validUnlimitedStripeID(sub) || !ValidUnlimitedAttribution(src, referral) {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx, `UPDATE unlimited_subscriptions SET attribution_src=CASE WHEN attribution_src='' THEN ? ELSE attribution_src END, referral_code=CASE WHEN referral_code='' THEN ? ELSE referral_code END, updated_at_utc=? WHERE stripe_subscription_id=? AND ((attribution_src='' AND ?<>'') OR (referral_code='' AND ?<>''))`,
+		src, referral, utcNow(now).Format(unlimTSFmt), sub, src, referral)
+	if err != nil {
+		return uErr("backfill attribution", err)
+	}
+	return nil
 }
 
 func (s *Store) SetUnlimitedSubscriptionStatus(ctx context.Context, sub, status string, cancelAtPeriodEnd bool, periodStartMs, periodEndMs, trialEndMs int64, agents int, now time.Time) error {

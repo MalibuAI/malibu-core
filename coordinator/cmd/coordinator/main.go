@@ -1571,6 +1571,7 @@ func runCoordinator() (exitCode int) {
 		Msg("quarantine force-void route-layer flag initialized")
 	providerMux.Handle("/admin/ledger/", billingHandler)
 	mountPlansAdmin(providerMux, &cfg, billingStore, logger)
+	mountPartnersAdmin(shutdownCtx, providerMux, &cfg, billingStore, logger)
 	if rewardsDB != nil {
 		providerMux.Handle("/admin/trust-promotion/", rewards.TrustPromotionMux(rewards.TrustAdminDeps{
 			DB:            rewardsDB,

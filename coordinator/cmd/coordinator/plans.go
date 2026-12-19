@@ -1,7 +1,9 @@
 package main
 
 import (
+	"context"
 	"net/http"
+	"time"
 
 	"github.com/augstar/macprovider-coordinator/internal/billing"
 	"github.com/augstar/macprovider-coordinator/internal/config"
@@ -43,4 +45,40 @@ func mountPlansAdmin(mux *http.ServeMux, cfg *config.Config, billingStore *billi
 		Store:       billingStore,
 		Logger:      logger.With().Str("subsystem", "plans_admin").Logger(),
 	}))
+}
+
+// mountPartnersAdmin mounts the operator-only resale partner routes and starts
+// the attribution reconcile loop, both only when partners.enabled.
+func mountPartnersAdmin(ctx context.Context, mux *http.ServeMux, cfg *config.Config, billingStore *billing.Store, logger zerolog.Logger) {
+	if mux == nil || billingStore == nil || cfg == nil || !cfg.Partners.Enabled {
+		return
+	}
+	log := logger.With().Str("subsystem", "partners").Logger()
+	h := plansapi.NewPartnersAdminHandler(plansapi.PartnersAdminDeps{
+		OperatorKey:      cfg.Auth.OperatorKey,
+		Store:            billingStore,
+		PayableAfterDays: cfg.Partners.PayableAfterDaysOrDefault(),
+		Logger:           log,
+	})
+	mux.Handle(plansapi.AdminPartnersPath, h)
+	mux.Handle(plansapi.AdminPartnersPath+"/", h)
+	interval := time.Duration(cfg.Partners.ReconcileIntervalOrDefault()) * time.Second
+	go func() {
+		t := time.NewTicker(interval)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				res, err := billingStore.ReconcilePartnerAttributions(ctx, time.Now().UTC())
+				if err != nil {
+					log.Warn().Err(err).Msg("partner attribution reconcile failed")
+				} else if res.Attributed+res.Blocked > 0 {
+					log.Info().Int("attributed", res.Attributed).Int("blocked", res.Blocked).Msg("partner attributions reconciled")
+				}
+			}
+		}
+	}()
+	log.Info().Dur("reconcile_interval", interval).Int("payable_after_days", cfg.Partners.PayableAfterDaysOrDefault()).Msg("partner program enabled")
 }

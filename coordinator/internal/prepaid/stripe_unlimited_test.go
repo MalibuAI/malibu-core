@@ -42,6 +42,8 @@ type fakeUnlimitedStripe struct {
 	// declinePay makes invoice pay calls fail as a card decline.
 	failFinalize int
 	declinePay   bool
+	// payDelay holds the pay reply after Stripe has applied the payment.
+	payDelay time.Duration
 	// invoiceKeys holds the Idempotency-Key of each finalize and pay call;
 	// idemReplies replays the first reply to a key, errors included, as
 	// Stripe does for 24 hours.
@@ -184,6 +186,11 @@ func (f *fakeUnlimitedStripe) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 		}
 		inv["status"], inv["paid"], inv["amount_paid"] = "paid", true, inv["amount_due"]
 		inv["charge"] = map[string]any{"id": "ch_" + parts[2], "payment_method_details": map[string]any{"card": map[string]any{"fingerprint": "fp_" + parts[2]}}}
+		if f.payDelay > 0 {
+			f.mu.Unlock()
+			time.Sleep(f.payDelay)
+			f.mu.Lock()
+		}
 		write(inv)
 	case r.Method == http.MethodGet && len(parts) == 3 && parts[1] == "invoices":
 		if inv, ok := f.invoices[parts[2]]; ok {

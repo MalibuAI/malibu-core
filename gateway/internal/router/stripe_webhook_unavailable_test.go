@@ -25,6 +25,8 @@ func TestStripeWebhookCoordinatorUnavailable(t *testing.T) {
 			switch mode.Load() {
 			case "down":
 				return nil, errors.New("connection refused")
+			case "400":
+				return responseWithBody(http.StatusBadRequest, jsonHeader, `{"error":{"code":"invalid_signature"}}`), nil
 			case "stall":
 				<-r.Context().Done()
 				return nil, r.Context().Err()
@@ -42,19 +44,18 @@ func TestStripeWebhookCoordinatorUnavailable(t *testing.T) {
 		h.ServeHTTP(rec, req)
 		return rec
 	}
-	post := func(body string) *httptest.ResponseRecorder {
-		req := httptest.NewRequest(http.MethodPost, "/v1/webhooks/stripe", strings.NewReader(body))
-		req.Header.Set("Stripe-Signature", sig)
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
-		return rec
-	}
+	post := func(body string) *httptest.ResponseRecorder { return postSig(body, sig) }
 	old := stripeInvoiceCreatedTimeout
 	stripeInvoiceCreatedTimeout = 50 * time.Millisecond
 	t.Cleanup(func() { stripeInvoiceCreatedTimeout = old })
 	mode.Store("stall")
 	if rec := post(`{"id":"evt_c","type":"invoice.created"}`); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"deferred":true`) {
 		t.Fatalf("stalled coordinator: invoice.created = %d %s", rec.Code, rec.Body)
+	}
+	// A signature the coordinator rejects stays a 400, invoice.created too.
+	mode.Store("400")
+	if rec := post(`{"id":"evt_c","type":"invoice.created"}`); rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "invalid_signature") {
+		t.Fatalf("coordinator 400: invoice.created = %d %s", rec.Code, rec.Body)
 	}
 	for _, m := range []string{"503", "down"} {
 		mode.Store(m)

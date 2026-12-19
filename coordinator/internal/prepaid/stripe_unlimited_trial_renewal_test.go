@@ -231,6 +231,39 @@ func TestUnlimitedTrialRenewalOutOfOrderAndTransientFailure(t *testing.T) {
 			t.Fatalf("finalize=%d pay=%d", f, p)
 		}
 	})
+	t.Run("pay reply lost after Stripe charged", func(t *testing.T) {
+		svc, store, fake, now, periodEnd := startGrantedTrial(t)
+		old := unlimitedTrialRenewalTimeout
+		unlimitedTrialRenewalTimeout = 300 * time.Millisecond
+		t.Cleanup(func() { unlimitedTrialRenewalTimeout = old })
+		fake.payDelay = time.Second
+		if rec := postStripeEvent(t, svc, *now, "evt_created", "invoice.created", map[string]any{"id": "in_renew"}); rec.Code != 200 {
+			t.Fatalf("client-side timeout must still answer 200: %d", rec.Code)
+		}
+		time.Sleep(1200 * time.Millisecond) // let the fake finish its reply
+		fake.mu.Lock()
+		fake.payDelay = 0
+		fake.mu.Unlock()
+		// A duplicate delivery sees the charge (paid, attempt_count 1): no
+		// second attempt.
+		if rec := postStripeEvent(t, svc, *now, "evt_created_dup", "invoice.created", map[string]any{"id": "in_renew"}); rec.Code != 200 {
+			t.Fatalf("%d", rec.Code)
+		}
+		if f, p := fake.invoiceCalls(); f != 1 || p != 1 {
+			t.Fatalf("finalize=%d pay=%d want 1/1", f, p)
+		}
+		for i := 0; i < 2; i++ {
+			if rec := postStripeEvent(t, svc, *now, "evt_paid", "invoice.paid", map[string]any{"id": "in_renew"}); rec.Code != 200 {
+				t.Fatalf("invoice.paid %d %s", rec.Code, rec.Body)
+			}
+		}
+		if st := unlimitedActive(t, store, "acct_t", *now); !st.Active || st.PaidThroughUTC != periodEnd.UTC().Format(time.RFC3339) {
+			t.Fatalf("%+v", st)
+		}
+		if g, err := store.GetUnlimitedInvoiceGrant(context.Background(), "in_renew"); err != nil || !g.Granted {
+			t.Fatalf("%+v %v", g, err)
+		}
+	})
 	t.Run("unknown invoice", func(t *testing.T) {
 		svc, _, fake, now, _ := startGrantedTrial(t)
 		if rec := postStripeEvent(t, svc, *now, "evt_missing", "invoice.created", map[string]any{"id": "in_missing"}); rec.Code != 200 {

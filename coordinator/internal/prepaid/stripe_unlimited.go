@@ -694,7 +694,8 @@ func (s *Service) handleUnlimitedInvoiceFailed(ctx context.Context, eventID, inv
 // unlimitedTrialRenewalTimeout bounds the finalize and pay calls one
 // invoice.created delivery makes, so the webhook answers well inside Stripe's
 // delivery timeout; a call cut short leaves Stripe's own schedule in place.
-const unlimitedTrialRenewalTimeout = 6 * time.Second
+// A variable for tests.
+var unlimitedTrialRenewalTimeout = 6 * time.Second
 
 // trialRenewalInvoice reports whether inv is the first renewal of an
 // Unlimited trial subscription that Stripe still shows live (active, or

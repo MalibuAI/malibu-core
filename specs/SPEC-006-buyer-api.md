@@ -1,7 +1,9 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.153 (2026-12-19, instant-signup accounts start in prepaid with zero free daily quota)
+**Version:** 0.9.154 (2026-12-19, routed request-id dedupe without a local write; running daily quota total)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.54, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.154 (2026-12-19):** `SPEC-006-R030` item 3 and §14.3b. A direct routed request no longer takes and refunds a zero-token `quota_reservations` claim before routed admission; it writes no local row. Request-id dedupe is kept without a write: a second request with the same account and request id while the first routed dispatch is running is answered `409` `invalid_request_error` `duplicate_request_id` before routed admission, also while admission is down; an id the account already used on a path that holds a local quota reservation is answered the same `409` after one read; every later replay of a routed id is refused by the coordinator's routed hold, as before. A routed spillover keeps its claim. A WS-pool, EHBP or relay-blind request whose id this gateway is dispatching as a direct routed request at that moment is answered the same `409` after its own hold is refunded. The one visible difference: a request id first used on a direct routed request that has already finished is no longer refused when the same account later sends it to a WS-pool, EHBP or relay-blind model; each lane bills its own request. The in-flight check is per gateway process. The paid daily quota's use (§14.3b) is read from a running per-day total instead of being summed over the day's `usage_events` on every reservation; quota decisions are unchanged.
 
 **Change log v0.9.153 (2026-12-19):** `SPEC-006-R031`: newly created `POST /v1/signup/instant` accounts (`acct_inst_*`) start with `quota_class: "prepaid"`, `free_daily_tokens: 0` (derived via `resolveQuotaAndBillingClass`), and `billing_class: "prepaid"` (zero daily free token quota; inference requires funding a prepaid/promo balance, while OAuth sign-in provisions a `default` free-tier account). `CreateInstantSignupAccountReserved` defaults an empty `quota_class` to `prepaid`. A one-shot startup backfill gated by `runtime_config` (`migration.instant_signup_prepaid_quota.v1`, no schema version bump) moves pre-existing instant-signup accounts (`substr(account_id, 1, 10) = 'acct_inst_'` or `instant_email`-only identities with `LOWER(quota_class) = 'default'`, intentionally covering bare `acct_inst_*` rows without non-`instant_email` identities) from `default` to `prepaid` once while preserving any dual-identity accounts and subsequent manual `quota_class` overrides across restarts. `next_steps` tells callers to add prepaid balance via the Console or sign in with GitHub (or Google when `auth.google_oauth_enabled` is true) for free daily quota. Unfunded `acct_inst_*` accounts continue to run under `quotas.instant_signup_concurrency` and `quotas.instant_signup_request_rate_per_second` until confirmed spendable funding; their synchronous balance probes are capped at 2 of the 8 shared probe slots (`instantFundingProbeSem`) and fail closed locally with `429 quota_exhausted` when saturated (and bypass shared model slot queuing), preventing probe amplification and cross-endpoint media saturation. Optimistic `prepaidMarker` entries do not bypass `instantFundingProbeSem` or saturation fail-closed for `acct_inst_*` accounts, and confirmed zero-balance probes clear `prepaidMarker` for `acct_inst_*` accounts. Live waiters on a `syncProbeFlights` entry whose leader canceled while waiting on a probe semaphore retry instead of inheriting `(false, false, false)`. Rollout: keep `kill_switch.instant_signup_off = true` (or drain instant signups on older colors) across any blue/green overlap or temporary rollback to a pre-v0.9.153 binary, and run a post-cutover SQL sweep if any `acct_inst_*` accounts were created on an older binary after the one-shot marker was written. `scripts/station-schema-compat.py` flags the `ensureInstantSignupPrepaidBackfill` data migration on `accounts` for release review.
 
@@ -4945,6 +4947,10 @@ Decision log Entry 77A (2026-12-18) supersedes Entry 77 for these two tables onl
 
 v0.2 records append-only audit events; v0.3 SHOULD add hash-chain tamper evidence if attack surface grows.
 
+### 14.3b Paid daily quota use
+
+The paid daily quota's use for an account and UTC day is the sum of `total_tokens` over that day's `usage_events`, leaving out events whose `quota_reservations` row is SPEC-050 allowance-funded (SPEC-050-R007). The gateway keeps it as a running total in `quota_daily_usage` (`account_id`, `window_date`, `used_tokens`), read with one primary-key lookup inside the reservation transaction. Triggers on `usage_events` (insert, delete) and on `quota_reservations` (insert, delete, and an update of `account_id`, `request_id` or `funding_source`) keep it equal to that sum after every write, including retention deletes and funding changes. On start the gateway compares the stored trigger text with its own; when a trigger is missing or differs it replaces them and empties the table in one short write transaction, and a background task then recomputes it from `usage_events` in batches of rowids, each in its own short transaction. Until that task finishes the reservation transaction sums `usage_events` as before; triggers apply only to events the task has already read or that were written after the install, so every event is counted once. A recompute left unfinished starts over on the next start. A migration that rebuilds `usage_events` or `quota_reservations` drops these triggers first and, in the same transaction, marks the total pending, so every gateway sums `usage_events` until the end of that migration reinstalls them. No schema version bump: an older gateway leaves the triggers in place, they keep the table current, and it sums `usage_events` as before.
+
 ### 14.4 Hot path writes
 
 Hot path writes MUST be append-only except for bounded reservation acquire/release mechanics.
@@ -6628,6 +6634,15 @@ later phases.
      dispatching upstream; 404 or 5xx fails closed (`503 routed_billing_unavailable`),
      except that a transport error or `5xx` may be answered by the offline
      admit below.
+     Before admission the gateway writes nothing for a direct routed request.
+     It answers `409` `invalid_request_error` `duplicate_request_id` without
+     calling admission when this gateway is already dispatching a routed
+     request with the same account and request id (whatever admission's
+     state), or when the account's `quota_reservations` already hold that id
+     from a local-reservation path (one read, any status). A routed spillover
+     keeps a zero-token `quota_reservations` claim for its id from before
+     admission until admission commits, so a later WS-pool retry with the
+     same id is refused.
      When an initial admit returns `402 insufficient_balance`, `429 allowance_exhausted`,
      or `402 key_budget_exceeded` with `max_output_tokens_bound > 1`, the gateway
      generates a fresh `hold_id` (`rh_` + 32 hex chars) and retries once with

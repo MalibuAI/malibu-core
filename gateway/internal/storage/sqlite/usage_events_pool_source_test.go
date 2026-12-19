@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/augstar/macprovider-gateway/internal/storage"
 )
@@ -75,4 +76,19 @@ func TestUsageEventsMigratesToPoolOperatorAttestedSource(t *testing.T) {
 		t.Fatalf("pre-migration row source=%q, want preserved coordinator_observed", source)
 	}
 	assertSQLFails(t, store, `UPDATE usage_events SET total_tokens = 99 WHERE request_id = 'req_pool'`)
+	// #215: the rebuild ran with the quota_daily_usage triggers in place;
+	// it dropped them first, Migrate recomputed the running total, and
+	// quota_reservations stays writable.
+	if used, _, err := dailyUsageTx(ctx, store.db, "acct_v13", "2026-09-24"); err != nil || used != 12 {
+		t.Fatalf("paid daily use after rebuild=%d err=%v, want 12", used, err)
+	}
+	if current, err := store.quotaDailyUsageTriggersCurrent(ctx, store.db); err != nil || !current {
+		t.Fatalf("quota_daily_usage triggers current=%v err=%v", current, err)
+	}
+	if _, err := store.ReserveQuota(ctx, storage.ReservationRequest{
+		AccountID: "acct_v13", RequestID: "req_after_rebuild", WindowDate: "2026-09-24",
+		RequestedTokens: 1, DailyQuota: 1000, CreatedAt: fixedTime(), ExpiresAt: fixedTime().Add(time.Hour),
+	}); err != nil {
+		t.Fatalf("ReserveQuota after rebuild: %v", err)
+	}
 }

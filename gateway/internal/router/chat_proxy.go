@@ -1101,6 +1101,15 @@ func (s *Server) dispatchSingleModelChat(
 		return
 	}
 	setRateLimitHeaders(w, decision.LimitTokens, decision.RemainingTokens, decision.ResetUnix)
+	if s.routedRequestInFlight(subject.AccountID, requestID(r)) {
+		// A routed dispatch holds this id (#215): the hold just taken is
+		// this request's own, so it is refunded.
+		s.refundWalletAwareReservation(subject, requestID(r))
+		*swarmRecordEligible = false
+		demand.markGatewayFailure(http.StatusConflict, "duplicate_request_id")
+		writeError(w, http.StatusConflict, "invalid_request_error", "duplicate_request_id", "Request ID already has an active quota reservation")
+		return
+	}
 	// M1-8 / PERF-6: demo subjects must also acquire concurrency. Pre-fix,
 	// only paying accounts went through AcquireConcurrency. 3+ parallel demo
 	// requests from a single demo identity (keyed on IP/64 via the demo

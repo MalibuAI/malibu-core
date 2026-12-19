@@ -1117,6 +1117,14 @@ func (s *Server) handleEHBPCoordinatorRequest(
 		return
 	}
 	setRateLimitHeaders(w, decision.LimitTokens, decision.RemainingTokens, decision.ResetUnix)
+	if s.routedRequestInFlight(subject.AccountID, requestID(r)) {
+		// A routed dispatch holds this id (#215): refund this request's
+		// own hold.
+		_ = s.refundWalletAwareReservation(subject, requestID(r))
+		demand.markGatewayFailure(http.StatusConflict, "duplicate_request_id")
+		writeError(w, http.StatusConflict, "invalid_request_error", "duplicate_request_id", "Request ID already has an active quota reservation")
+		return
+	}
 
 	concurrencyDecision, concurrencyErr := s.store.AcquireConcurrency(r.Context(), storage.ConcurrencyRequest{
 		AccountID: subject.AccountID, RequestID: requestID(r), Limit: concurrencyLimit,

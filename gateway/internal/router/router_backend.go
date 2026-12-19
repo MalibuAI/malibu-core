@@ -3299,9 +3299,43 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		return true
 	}
 
+	// Request-id dedupe before admission (#215). Every routed dispatch that
+	// owns its request id refuses a concurrent duplicate through the
+	// in-process in-flight set. The direct routed path writes nothing: it
+	// also refuses an id a local-reservation path already used (one read),
+	// and the coordinator's routed hold refuses every replay of a routed id.
+	// Only a spillover keeps its durable zero-token claim, so a retry that
+	// lands on the WS pool after a routed spillover still meets the id.
+	durableClaim := claimLocalReservation && spillover
+	if claimLocalReservation {
+		inflightKey := routedInflightKey(subject.AccountID, reqID)
+		if !s.routedInflight.claim(inflightKey) {
+			if onCommit != nil {
+				onCommit()
+			}
+			demand.markGatewayFailure(http.StatusConflict, "duplicate_request_id")
+			writeError(w, http.StatusConflict, "invalid_request_error", "duplicate_request_id", "Request ID already has an active quota reservation")
+			return true
+		}
+		defer s.routedInflight.release(inflightKey)
+	}
+	if claimLocalReservation && !spillover {
+		used, probeErr := s.hasLocalRequestIDReservation(r.Context(), subject.AccountID, reqID)
+		if probeErr != nil {
+			demand.markGatewayFailure(http.StatusServiceUnavailable, "quota_reservation_failed")
+			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "quota_reservation_failed", "Could not reserve request identity")
+			return true
+		}
+		if used {
+			demand.markGatewayFailure(http.StatusConflict, "duplicate_request_id")
+			writeError(w, http.StatusConflict, "invalid_request_error", "duplicate_request_id", "Request ID already has an active quota reservation")
+			return true
+		}
+	}
+
 	var claimAt time.Time
 	releaseUncommittedClaim := func() {
-		if !claimLocalReservation {
+		if !durableClaim {
 			return
 		}
 		if deleter, ok := s.store.(uncommittedSpilloverClaimDeleter); ok {
@@ -3313,7 +3347,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		}
 		_ = s.store.RefundReservation(context.Background(), subject.AccountID, reqID, s.now().Unix())
 	}
-	if claimLocalReservation {
+	if durableClaim {
 		claimAt = now
 		maxAge := time.Duration(max(p.Quotas.ReservationMaxAgeHours, 1)) * time.Hour
 		_, claimErr := s.store.ReserveQuota(r.Context(), storage.ReservationRequest{
@@ -3400,7 +3434,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			markFallbackBilled(r)
 		}
 		if admitErr.Status == http.StatusConflict {
-			if claimLocalReservation {
+			if durableClaim {
 				if err := s.store.RefundReservation(context.Background(), subject.AccountID, reqID, s.now().Unix()); err != nil {
 					slog.Warn("failed to finalize local conflict claim after routed_hold_conflict",
 						"account_id", subject.AccountID, "request_id", reqID, "error", err)
@@ -3440,7 +3474,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		writeError(w, admitErr.Status, admitErr.Type, admitErr.Code, admitErr.Message)
 		return true
 	}
-	if claimLocalReservation {
+	if durableClaim {
 		if err := s.store.RefundReservation(context.Background(), subject.AccountID, reqID, s.now().Unix()); err != nil {
 			slog.Warn("failed to close local request-id dedupe claim on routed commit",
 				"account_id", subject.AccountID, "request_id", reqID, "error", err)

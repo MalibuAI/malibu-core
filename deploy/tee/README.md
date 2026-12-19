@@ -53,6 +53,26 @@ client --TLS--> Phala gateway --PROXY v2 + plain HTTP--> caddy :8080 (published,
 - `proxy.trusted_cidrs` is exactly Caddy's fixed address. Caddy runs as uid
   65532.
 
+### Start and stop order (readiness gate)
+
+- **Start.** Caddy waits until the gateway answers `/healthz` on
+  `172.30.250.3:9443`, which it does once it listens and its database answers.
+  Then it execs `caddy run`. Until then nothing listens on the published port.
+  The wait uses `/healthz` because the pinned gateway image may predate
+  `/readyz`.
+  - With two replicas of the app, the Phala gateway races connects across
+    them, so a booting or standby CVM that is not listening never receives a
+    connection.
+- **Stop.** Caddy depends on the gateway, so compose stops Caddy first:
+  1. Caddy's listener closes at once, and new connections go to another
+     replica.
+  2. `grace_period 60s` lets requests already in flight finish through the
+     gateway, which is still running.
+  3. Then the gateway gets SIGTERM and runs its own drain.
+  Each service stays inside its own `stop_grace_period: 75s`.
+- `scripts/check_tee_compose.py` pins the wait command, the dependency and the
+  grace period in both compose files.
+
 ### Shared network namespace (`netns`)
 
 `validateRouterBackendURL` (`gateway/internal/config/config.go`) accepts

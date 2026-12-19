@@ -120,11 +120,12 @@ GATEWAY_PINNED_VALUES: dict[tuple[str, ...], Any] = {
     ("auth", "key_hash"): "hmac_sha256",
 }
 CADDY_DIRECTIVES = {
-    "admin", "persist_config", "auto_https", "servers", "listener_wrappers", "proxy_protocol", "timeout",
+    "admin", "persist_config", "auto_https", "grace_period", "servers", "listener_wrappers", "proxy_protocol", "timeout",
     "fallback_policy", "log", "output", "reverse_proxy", "header_up",
 }
 CADDY_DIRECTIVE_COUNTS = {"servers": 1, "listener_wrappers": 1, "proxy_protocol": 1, "fallback_policy": 1,
-                          "reverse_proxy": 1, "header_up": 3, "admin": 1, "log": 1, "output": 1}
+                          "reverse_proxy": 1, "header_up": 3, "admin": 1, "log": 1, "output": 1,
+                          "grace_period": 1}
 
 MALIBU_OWNER = "malibuai"
 CADDY_IMAGE = "caddy:2.11.9-alpine@sha256:fc9cbc100585871d18d4e451cca7021785c90a7006087427ae5ceb3e4efe6424"
@@ -220,10 +221,21 @@ EXPECTED_NETWORK_MODE = {
     "db-import": None,
 }
 EXPECTED_EDGE_IP = {"netns": NETNS_IP, "caddy": CADDY_IP, "db-import": DB_IMPORT_IP}
+# Caddy starts only after the gateway answers /healthz on its internal
+# address, and SIGTERM during the wait exits at once. /healthz, not /readyz:
+# the pinned gateway image may predate /readyz (a 404 there would keep Caddy
+# down for good). CADDY_GRACE_PERIOD bounds Caddy's graceful stop inside
+# STOP_GRACE_PERIOD.
+CADDY_READY_WAIT = (
+    "trap 'exit 0' TERM; until wget -q -T 2 -O /dev/null http://172.30.250.3:9443/healthz; "
+    "do sleep 1; done; exec "
+)
+CADDY_GRACE_PERIOD = "60s"
+PROD_CADDY_COMMAND = ["/bin/sh", "-c", CADDY_READY_WAIT + "caddy run --config /etc/caddy/Caddyfile --adapter caddyfile"]
 EXPECTED_COMMAND = {
     "gateway": ["-config", "/etc/malibu/gateway.yaml"],
     "db-import": ["-config", "/etc/malibu/gateway.yaml", "-import-db"],
-    "caddy": ["caddy", "run", "--adapter", "caddyfile", "--config", "/etc/malibu/Caddyfile"],
+    "caddy": ["/bin/sh", "-c", CADDY_READY_WAIT + "caddy run --adapter caddyfile --config /etc/malibu/Caddyfile"],
 }
 EXPECTED_RESTART = {"config-init": "no", "db-import": "no"}
 # Overlay service -> staging service, and overlay keys a single-file dstack
@@ -323,7 +335,7 @@ DB_IMPORT_ENV = set(DB_IMPORT_OPTIONAL_ENV)
 # value cannot slip past a check that reads only part of a service. A
 # reviewed prod change updates the hash in the same PR:
 #   python3 scripts/check_tee_compose.py --print-expected prod-hash
-PROD_CANONICAL_SHA256 = "3d06f866aed20d640304179788247acf45a7076ebafea03beef9e7367a9f51eb"
+PROD_CANONICAL_SHA256 = "e023f23e39550d97f2d4b8a54e444bbc26f007a1011a2458708307554bdfdb94"
 PROD_SEALED_ONLY_LINES = "features:\n  ehbp:\n    tee_sealed_only: true\n"
 PRELAUNCH_BEGIN = "cat >\"$malibu_tmp\" <<'MALIBU_SECCOMP_PROFILE_EOF' || malibu_fail \"write $malibu_tmp\"\n"
 PRELAUNCH_END = "\nMALIBU_SECCOMP_PROFILE_EOF\n"
@@ -481,6 +493,8 @@ def check_caddyfile(text: str) -> list[str]:
             errors.append("Caddyfile: `admin off` is required in the global block")
         if (["auto_https", "off"], None) not in g:
             errors.append("Caddyfile: `auto_https off` is required in the global block")
+        if (["grace_period", CADDY_GRACE_PERIOD], None) not in g:
+            errors.append(f"Caddyfile: `grace_period {CADDY_GRACE_PERIOD}` is required in the global block")
         servers = [c for t, c in g if t and t[0] == "servers"]
         ok = False
         if len(servers) == 1 and [t for t, c in g if t and t[0] == "servers"][0] == ["servers", f":{PUBLISHED_PORT}"]:
@@ -1332,6 +1346,7 @@ x-malibu-templates:
         admin off
         persist_config off
         auto_https off
+        grace_period 60s
         servers :8080 {
             listener_wrappers {
                 proxy_protocol {
@@ -1446,7 +1461,13 @@ services:
 
   caddy:
     image: caddy:2.11.9-alpine@sha256:fc9cbc100585871d18d4e451cca7021785c90a7006087427ae5ceb3e4efe6424
-    command: ["caddy", "run", "--adapter", "caddyfile", "--config", "/etc/malibu/Caddyfile"]
+    # Caddy binds its ports only once the gateway answers /healthz (it
+    # listens and its database answers), so a booting CVM never wins a
+    # connection: the Phala gateway races connects across app replicas.
+    # depends_on gateway also makes compose stop caddy first: its listener
+    # closes at once and grace_period 60s lets in-flight requests finish
+    # through a still-running gateway, inside the 75s grace.
+    command: ["/bin/sh", "-c", "trap 'exit 0' TERM; until wget -q -T 2 -O /dev/null http://172.30.250.3:9443/healthz; do sleep 1; done; exec caddy run --adapter caddyfile --config /etc/malibu/Caddyfile"]
     user: "65532:65532"
     stop_grace_period: 75s
     environment:
@@ -1951,6 +1972,13 @@ def check_prod(
     for name, want in PROD_EXPECTED_COMMAND.items():
         if services[name].get("command") != want:
             errors.append(f"docker-compose.prod.yaml: {name}: command must be exactly {want}")
+    if services["caddy"].get("command") != PROD_CADDY_COMMAND:
+        errors.append(f"docker-compose.prod.yaml: caddy: command must be exactly {PROD_CADDY_COMMAND}")
+    if "gateway" not in (services["caddy"].get("depends_on") or {}):
+        errors.append("docker-compose.prod.yaml: caddy: must depend on gateway (compose stops caddy first)")
+    prod_caddyfile = (prod_compose.get("x-malibu-templates") or {}).get("caddyfile") or ""
+    if not re.search(r"^    grace_period " + re.escape(CADDY_GRACE_PERIOD) + r"$", prod_caddyfile, re.M):
+        errors.append(f"docker-compose.prod.yaml: Caddyfile: `grace_period {CADDY_GRACE_PERIOD}` is required in the global block")
     templates_keys = set(prod_compose.get("x-malibu-templates") or {})
     if templates_keys != {"gateway_yaml", "caddyfile"}:
         errors.append("docker-compose.prod.yaml: x-malibu-templates must hold exactly gateway_yaml and caddyfile")

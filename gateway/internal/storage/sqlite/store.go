@@ -105,6 +105,11 @@ func Open(ctx context.Context, path string) (*Store, error) {
 //
 // The caller is responsible for opening the writable Store first and
 // running Migrate(): the read-only DSN cannot create or evolve schema.
+const (
+	readOnlyMaxOpenConns = 8
+	readOnlyMaxIdleConns = 4
+)
+
 func OpenReadOnly(ctx context.Context, path string) (*Store, error) {
 	if path == "" {
 		return nil, fmt.Errorf("sqlite db path must be set")
@@ -113,8 +118,12 @@ func OpenReadOnly(ctx context.Context, path string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	db.SetMaxOpenConns(4)
-	db.SetMaxIdleConns(2)
+	// API key validation reads through this handle on every authenticated
+	// request (SPEC-006 v0.9.147), so it is sized to keep a few slow
+	// explorer or usage reads from queueing key checks behind them. WAL
+	// readers never block each other or the writer.
+	db.SetMaxOpenConns(readOnlyMaxOpenConns)
+	db.SetMaxIdleConns(readOnlyMaxIdleConns)
 	if err := db.PingContext(ctx); err != nil {
 		_ = db.Close()
 		return nil, err

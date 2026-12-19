@@ -253,6 +253,7 @@ type Config struct {
 	Prepaid                      PrepaidConfig                `yaml:"prepaid"`
 	Affiliate                    AffiliateConfig              `yaml:"affiliate"`
 	UnlimitedPlan                UnlimitedPlanConfig          `yaml:"unlimited_plan"`
+	Partners                     PartnersConfig               `yaml:"partners"`
 	SellerLedger                 SellerLedgerConfig           `yaml:"seller_ledger"`
 	RoutedBilling                RoutedBillingConfig          `yaml:"routed_billing"`
 	AutotuneFeeds                AutotuneFeedsConfig          `yaml:"autotune"`

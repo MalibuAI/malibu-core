@@ -394,7 +394,10 @@
         "billing.sqlite:media_holds",
         "billing.sqlite:media_billing_charges",
         "billing.sqlite:ledger_request_credits",
-        "billing.sqlite:ledger_operator_credits"
+        "billing.sqlite:ledger_operator_credits",
+        "billing.sqlite:partners",
+        "billing.sqlite:partner_attributions",
+        "billing.sqlite:partner_payouts"
       ],
       "owner_files": [
         "coordinator/internal/billing/affiliate.go",
@@ -445,7 +448,8 @@
         "gateway/internal/router/stripe.go",
         "gateway/internal/router/key_budgets.go",
         "gateway/internal/router/balance_alerts.go",
-        "gateway/internal/settlement/journal/journal.go"
+        "gateway/internal/settlement/journal/journal.go",
+        "coordinator/internal/billing/partners.go"
       ],
       "formal_spec": "golden/specs/billing-settlement.spec.json",
       "broken_config": "golden/specs/billing-settlement.broken.json",

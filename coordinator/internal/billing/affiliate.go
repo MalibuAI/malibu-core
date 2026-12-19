@@ -820,6 +820,13 @@ func (s *Store) ClaimVanityCode(ctx context.Context, accountID string, githubUse
 		if paying < cfg.PartnerMinPayingReferrals {
 			return ErrAffiliatePartnerRequired
 		}
+		// Partner codes are operator-set: a partner account keeps its code and
+		// no one else can claim a partner code.
+		if held, err := partnerHoldsAffiliateCodeTx(ctx, conn, accountID, slug); err != nil {
+			return err
+		} else if held {
+			return ErrAffiliateCodeTaken
+		}
 		var owner string
 		err = conn.QueryRowContext(ctx, `SELECT account_id FROM affiliate_profiles WHERE code = ?`, slug).Scan(&owner)
 		if err == nil && owner != accountID {

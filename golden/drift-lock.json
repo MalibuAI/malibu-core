@@ -115,7 +115,7 @@
     },
     "billing-settlement": {
       "spec_file": "golden/specs/billing-settlement.spec.json",
-      "spec_sha256": "050efc8c40629cd3aa4a29734dacaf0658ded67146f3878f6a25502bbdd7457d",
+      "spec_sha256": "52a5098f357024e0c453e52926582898c6ee9095d65cc5bf582a9b5807510515",
       "broken_config": "golden/specs/billing-settlement.broken.json",
       "broken_sha256": "20343bcbb7c0b71e5ec8601ac1415518d5c352d2b6ed64f22463cc282287ba10",
       "modeled_files": [
@@ -167,7 +167,8 @@
         "gateway/internal/router/stripe.go",
         "gateway/internal/router/key_budgets.go",
         "gateway/internal/router/balance_alerts.go",
-        "gateway/internal/settlement/journal/journal.go"
+        "gateway/internal/settlement/journal/journal.go",
+        "coordinator/internal/billing/partners.go"
       ]
     },
     "provider-payouts": {
@@ -267,7 +268,7 @@
     },
     "unlimited-plan": {
       "spec_file": "golden/specs/unlimited-plan.spec.json",
-      "spec_sha256": "984e17a7fe1bef06ec290ad3b43bed525a53ea0f0c6b8d815ba69b53ecfb60ce",
+      "spec_sha256": "3f37e3dac1ee1889b159eb8d032367ec3645373bde6a21d1f53208826ad331de",
       "broken_config": "golden/specs/unlimited-plan.broken.json",
       "broken_sha256": "b42a6c7887774df61a71f750d8264a414e17521a2342649e735744f926bc7eee",
       "modeled_files": [

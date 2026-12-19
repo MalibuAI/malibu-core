@@ -392,7 +392,17 @@ func (m *routerBackendManager) currentPolicy() *RuntimePolicy {
 	return nil
 }
 
+// matchModel resolves model to its routed config. A "-free" spelling of the
+// free access paid model resolves to the free access route (never the paid
+// one), whether or not free access is on.
 func (m *routerBackendManager) matchModel(model string) (config.RouterBackendModelConfig, bool) {
+	if cfg, ok, handled := m.matchFreeAccessModel(model); handled {
+		return cfg, ok
+	}
+	return m.matchModelBase(model)
+}
+
+func (m *routerBackendManager) matchModelBase(model string) (config.RouterBackendModelConfig, bool) {
 	st := m.currentState()
 	if st == nil {
 		return config.RouterBackendModelConfig{}, false
@@ -843,6 +853,9 @@ func (s *Server) mergeRouterBackendModels(body map[string]any, poolID string, is
 		seenNorm[normID] = struct{}{}
 		data = append(data, s.buildRoutedModelEntry(m, created, isDemo, seenExactLower))
 	}
+	if entry := s.freeAccessModelEntry(created, isDemo, seenExactLower); entry != nil {
+		data = append(data, entry)
+	}
 	body["data"] = data
 }
 
@@ -1039,6 +1052,10 @@ type routedBillingAdmitRequest struct {
 	KeyID string `json:"key_id,omitempty"`
 	// VideoInput carries optional bounded video-input metering hints (#64).
 	VideoInput *routedVideoInputPayload `json:"video_input,omitempty"`
+	// FreeAccess asks for the free access admit (router_backend.free_access).
+	// A coordinator that does not know the field refuses the body, so a free
+	// request is never admitted as a paid one.
+	FreeAccess bool `json:"free_access,omitempty"`
 }
 
 type routedBillingAdmitResponse struct {
@@ -1064,8 +1081,11 @@ type routedBillingAdmitResponse struct {
 	// UnlimitedLane ("fast" or "slow") and UnlimitedDailyResetMs come with an
 	// Unlimited admit for the X-Malibu-Priority and X-Malibu-Daily-Reset-At
 	// response headers (absent from an older coordinator).
-	UnlimitedLane               string `json:"unlimited_lane,omitempty"`
-	UnlimitedDailyResetMs       int64  `json:"unlimited_daily_reset_ms,omitempty"`
+	UnlimitedLane         string `json:"unlimited_lane,omitempty"`
+	UnlimitedDailyResetMs int64  `json:"unlimited_daily_reset_ms,omitempty"`
+	// FreeAccessApplied is the coordinator's confirmation of a zero-bound
+	// free access hold.
+	FreeAccessApplied           bool   `json:"free_access_applied,omitempty"`
 	PromptRatePerMtok           int64  `json:"prompt_rate_per_mtok"`
 	PromptCacheHitRatePerMtok   int64  `json:"prompt_cache_hit_rate_per_mtok"`
 	CompletionRateMtok          int64  `json:"completion_rate_per_mtok"`
@@ -1689,6 +1709,11 @@ func (s *Server) willDispatchRouted(ctx context.Context, r *http.Request, model 
 	modelCfg, isRouted := s.routerBackend.matchModel(model)
 	if !isRouted {
 		return config.RouterBackendModelConfig{}, false, nil
+	}
+	// The free access route is served only by the gateway's free path; the
+	// fleet never takes it (and never bills it as the paid model).
+	if modelCfg.FreeAccess {
+		return modelCfg, true, nil
 	}
 	// A TEE-routed model is served only by its configured TEE route: provider
 	// pool nodes advertising the same id never take its traffic.
@@ -2960,6 +2985,18 @@ func (s *Server) handleRoutedChatForFailoverWithPolicy(
 		writeError(w, ref.status, ref.typ, ref.code, ref.msg)
 		return true
 	}
+	if modelCfg.FreeAccess {
+		// Free access never falls through to the fleet, and is sent with
+		// the account's opaque reference for the relay's own daily limits.
+		allowWSFailover = false
+		ref := s.routerBackend.freeAccessAccountRef(subject.AccountID)
+		if !s.routerBackend.freeAccessEnabled() || ref == "" {
+			demand.markGatewayFailure(http.StatusTooManyRequests, errCodeFreeModelUnavailable)
+			s.writeFreeAccessRefusal(w, http.StatusTooManyRequests, errCodeFreeModelUnavailable, freeAccessRetryAfterUnavailable)
+			return true
+		}
+		r = r.WithContext(withFreeAccessAccountRef(r.Context(), ref))
+	}
 	origReqID := requestID(r)
 	wsFailoverAllowed := allowWSFailover && s.isUpstreamToWSFailoverEligibleWithPolicy(r, authn, subject, requestedPrivacy, modelCfg, p)
 	routedReq := r
@@ -3022,6 +3059,9 @@ func newRoutedChatRequest(ctx context.Context, target routedUpstreamTarget, body
 	req.Header.Set("Content-Type", "application/json")
 	if isUnlimitedTrafficClass(ctx) {
 		req.Header.Set(trafficClassHeader, trafficClassUnlimited)
+	}
+	if ref := freeAccessAccountRefFrom(ctx); ref != "" {
+		req.Header.Set(freeAccessAccountRefHeader, ref)
 	}
 	if stream {
 		req.Header.Set("Accept", "text/event-stream")
@@ -3100,6 +3140,25 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 	}
 	now := s.now().UTC()
 	rawTargets := s.routerBackend.upstreamsFor(modelCfg)
+	// Free access: only the free route's one relay target, outside the
+	// breaker, cooldown and adaptive state of the paid model's legs.
+	freeAccess := modelCfg.FreeAccess
+	// Free requests share the paid model's per-model slot cap, so free
+	// traffic can never take more routed capacity than the paid model has.
+	slotModelID := modelCfg.ID
+	if freeAccess {
+		slotModelID = s.routerBackend.freeAccessSlotModelID()
+		rawTargets = s.routerBackend.freeAccessTargets(modelCfg)
+		if spillover {
+			return false
+		}
+		// The relay limits free use per account ref: never send without one.
+		if len(rawTargets) == 0 || !s.routerBackend.freeAccessEnabled() || freeAccessAccountRefFrom(r.Context()) == "" {
+			demand.markGatewayFailure(http.StatusTooManyRequests, errCodeFreeModelUnavailable)
+			s.writeFreeAccessRefusal(w, http.StatusTooManyRequests, errCodeFreeModelUnavailable, freeAccessRetryAfterUnavailable)
+			return true
+		}
+	}
 	totalConfiguredTargets := len(rawTargets)
 	if tier := trustTierFromContext(r.Context()); tier != trustTierStandard {
 		var ok bool
@@ -3128,7 +3187,15 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		}
 	}
 	prefixKey := s.routerBackend.prefixAffinityKeyForRequest(subject, modelCfg, r, chat)
-	targets, allBroken, allCooled := s.routerBackend.selectTargetsForAttemptWithOptions(modelCfg, rawTargets, now, sortMode, prefixKey)
+	var (
+		targets              []routedUpstreamTarget
+		allBroken, allCooled bool
+	)
+	if freeAccess {
+		targets = rawTargets
+	} else {
+		targets, allBroken, allCooled = s.routerBackend.selectTargetsForAttemptWithOptions(modelCfg, rawTargets, now, sortMode, prefixKey)
+	}
 	if allCooled {
 		if spillover || allowWSFailover {
 			return false
@@ -3155,8 +3222,8 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 	}
 	var probedPastAcctCap bool
 	slotWait := s.routedSlotWaitFor(r, subject.AccountID, spillover, len(rawBody))
-	releaseSlot, slotCode, acquired, slotWaited := s.routerBackend.acquireSlots(r.Context(), modelCfg.ID, subject.AccountID, accountConc, slotWait)
-	if !acquired && !spillover && slotCode == "account_concurrency_exceeded" &&
+	releaseSlot, slotCode, acquired, slotWaited := s.routerBackend.acquireSlots(r.Context(), slotModelID, subject.AccountID, accountConc, slotWait)
+	if !acquired && !spillover && !freeAccess && slotCode == "account_concurrency_exceeded" &&
 		subject.AccountID != "" && !strings.HasPrefix(subject.AccountID, "demo:") &&
 		!s.unlimitedNegativeCached(subject.AccountID, modelCfg.ID) {
 		if releaseProbe, probeOK := s.unlimitedSlots.tryAcquirePreAdmitProbe(subject.AccountID); probeOK {
@@ -3186,6 +3253,16 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			demand.markTerminalOutcome(0, 0, "client_disconnect", true)
 			return true
 		}
+		if freeAccess {
+			s.routerBackend.setRoutedSlotRetryAfter(w, slotCode)
+			retry := freeAccessRetryAfterUnavailable
+			if ra := w.Header().Get("Retry-After"); ra != "" {
+				retry = 0
+			}
+			demand.markGatewayFailure(http.StatusTooManyRequests, errCodeFreeModelUnavailable)
+			s.writeFreeAccessRefusal(w, http.StatusTooManyRequests, errCodeFreeModelUnavailable, retry)
+			return true
+		}
 		msg := "Routed backend concurrency limit reached"
 		if slotCode == "account_concurrency_exceeded" {
 			msg = "Account concurrency limit exceeded"
@@ -3204,7 +3281,9 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			return true
 		}
 		now = s.now().UTC()
-		targets, allBroken, allCooled = s.routerBackend.selectTargetsForAttemptWithOptions(modelCfg, rawTargets, now, sortMode, prefixKey)
+		if !freeAccess {
+			targets, allBroken, allCooled = s.routerBackend.selectTargetsForAttemptWithOptions(modelCfg, rawTargets, now, sortMode, prefixKey)
+		}
 		if allCooled {
 			if allowWSFailover {
 				return false
@@ -3394,6 +3473,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		MaxOutputTokensBound: effectiveMaxTokens,
 		KeyID:                subject.KeyID,
 		VideoInput:           videoMeter,
+		FreeAccess:           freeAccess,
 	}
 	admitResp, admitErr := s.admitRoutedBillingWithBalanceClamp(context.Background(), admitReq)
 	// paceReleasedLease is set when the slow-lane wait gave the general
@@ -3427,6 +3507,8 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			refusal = "video_input"
 		case paceReleasedLease:
 			refusal = "unlimited"
+		case freeAccess:
+			refusal = "free_access"
 		}
 		if offlineResp, ok := s.tryRoutedOfflineAdmit(admitReq, admitErr, refusal); ok {
 			admitResp, admitErr = offlineResp, nil
@@ -3457,6 +3539,13 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		if spillover {
 			return false
 		}
+		if freeAccess {
+			if st, code, retryAfter, ok := s.freeAccessAdmitRefusal(admitErr); ok {
+				demand.markGatewayFailure(st, code)
+				s.writeFreeAccessRefusal(w, st, code, retryAfter)
+				return true
+			}
+		}
 		if r.Context().Err() != nil && admitErr.Code == "plan_slow_lane_paced" {
 			demand.markTerminalOutcome(0, 0, "client_disconnect", true)
 			return true
@@ -3484,6 +3573,20 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 	}
 	if onCommit != nil {
 		onCommit()
+	}
+	// A free request is served only on the coordinator's confirmation of a
+	// zero-bound free hold (an older coordinator, or any other admit, is
+	// never served as free); a free hold never serves a paid request.
+	if freeAccess != admitResp.FreeAccessApplied || (freeAccess && admitResp.BoundCredits != 0) {
+		s.cancelPreDispatchRoutedHold(admitReq, admitResp.HoldID, "free_access_unconfirmed", admitResp.Funding, admitResp.Day, true)
+		if freeAccess {
+			demand.markGatewayFailure(http.StatusTooManyRequests, errCodeFreeModelUnavailable)
+			s.writeFreeAccessRefusal(w, http.StatusTooManyRequests, errCodeFreeModelUnavailable, freeAccessRetryAfterUnavailable)
+			return true
+		}
+		demand.markGatewayFailure(http.StatusServiceUnavailable, "routed_billing_unavailable")
+		writeError(w, http.StatusServiceUnavailable, "server_error", "routed_billing_unavailable", "Coordinator routed billing returned an unexpected admission")
+		return true
 	}
 	clamped := false
 	if admitResp.MaxOutputTokens > 0 && admitResp.MaxOutputTokens < effectiveMaxTokens {
@@ -3821,6 +3924,8 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		hadAnyAttempt    bool
 		skippedCooled    bool
 		startIdx         = 0
+		// freeRetryAfter is the relay's wait on a free service refusal.
+		freeRetryAfter time.Duration
 	)
 	anthropicSingleChoice := anthropicMessagesAdapterFromContext(r.Context()) != nil
 	// Structured thinking (signatures, redacted/encrypted reasoning) is
@@ -3837,6 +3942,11 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			if !sellerOutcome.sticky && (ok || (upCtx.Err() == nil && r.Context().Err() == nil)) {
 				sellerOutcome = sellerOutcomeState{set: true, ok: ok, status: status}
 			}
+			return
+		}
+		if freeAccess {
+			// The free service shares the paid model's relay base URL: its
+			// answers never move that URL's breaker or adaptive state.
 			return
 		}
 		attemptNow := s.now().UTC()
@@ -4055,10 +4165,10 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			lastErrMsg = "Routed backend request timed out"
 			break
 		}
-		if s.routerBackend.breakerOpen(target.baseURL, s.now().UTC()) {
+		if !freeAccess && s.routerBackend.breakerOpen(target.baseURL, s.now().UTC()) {
 			continue
 		}
-		if s.routerBackend.rateLimitCooldownOpen(target.baseURL, s.now().UTC()) {
+		if !freeAccess && s.routerBackend.rateLimitCooldownOpen(target.baseURL, s.now().UTC()) {
 			skippedCooled = true
 			continue
 		}
@@ -4171,7 +4281,9 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 				keepThinkingFor(target.upstreamID),
 			)
 			if probeErr == nil {
-				s.routerBackend.recordTTFT(modelCfg, target.baseURL, promptBound, probe.ttft, s.now().UTC())
+				if !freeAccess {
+					s.routerBackend.recordTTFT(modelCfg, target.baseURL, promptBound, probe.ttft, s.now().UTC())
+				}
 				resp = attemptResp
 				endpoint = target.baseURL
 				servedUpstreamID = target.upstreamID
@@ -4209,6 +4321,22 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		_ = attemptResp.Body.Close()
 		releaseLeg()
 		elapsed := time.Since(attemptStart)
+
+		if freeAccess {
+			// The free service refused: a request error stays the buyer's
+			// error; anything else (busy, no free offer, over its limit,
+			// stopped) is the 429 that names the paid model. No next leg.
+			hadAnyAttempt = true
+			switch attemptResp.StatusCode {
+			case http.StatusBadRequest, http.StatusRequestEntityTooLarge, http.StatusUnprocessableEntity:
+				lastCloseReason = "upstream_rejected"
+				lastHTTPStatus, lastErrType, lastErrCode, lastErrMsg = scrubRoutedUpstreamError(attemptResp.StatusCode)
+			default:
+				lastCloseReason = "free_access_unavailable"
+				freeRetryAfter = freeAccessUpstreamRetryAfter(retryAfter)
+			}
+			break
+		}
 
 		if len(errBody) > 0 && openAIErrorCode(errBody) == "unlimited_capacity_unavailable" {
 			// Relay refused under the Unlimited cost ceiling: surface 503 directly
@@ -4255,6 +4383,12 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			}
 		}
 		closeHold(0, 0, 0, false, lastCloseReason)
+		if freeAccess && lastCloseReason != "upstream_rejected" {
+			demand.markGatewayFailure(http.StatusTooManyRequests, errCodeFreeModelUnavailable)
+			stripFlopHeaders(w.Header())
+			s.writeFreeAccessRefusal(w, http.StatusTooManyRequests, errCodeFreeModelUnavailable, max(freeRetryAfter, freeAccessRetryAfterUnavailable))
+			return true
+		}
 		if allowWSFailover && confirmedZeroClose && !admitResp.UnlimitedApplied {
 			return false
 		}
@@ -4330,7 +4464,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		}
 		if servedSeller != nil {
 			recordTargetOutcome(routedUpstreamTarget{}, true, http.StatusOK, 0, elapsed, false)
-		} else {
+		} else if !freeAccess {
 			s.routerBackend.recordSuccess(endpoint)
 			s.routerBackend.recordAdaptiveOutcomeWithTPS(modelCfg, endpoint, true, 0, float64(elapsed)/float64(time.Millisecond), tps, s.now().UTC())
 			s.routerBackend.storePrefixAffinity(prefixKey, endpoint, s.now().UTC())
@@ -4395,7 +4529,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 	if adapter := anthropicMessagesAdapterFromContext(r.Context()); adapter != nil {
 		adapter.structuredThinkingAllowed = keepThinkingFor(servedUpstreamID)
 	}
-	if servedSeller == nil {
+	if servedSeller == nil && !freeAccess {
 		s.routerBackend.storePrefixAffinity(prefixKey, endpoint, s.now().UTC())
 	}
 	if admitResp.VideoPricingMode != "" {

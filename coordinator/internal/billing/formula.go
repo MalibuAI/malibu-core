@@ -421,7 +421,9 @@ var wholesaleFreeModels = map[string]struct{}{
 // IsWholesaleFreeSKU reports whether the original buyer model string is a
 // declared D1a / SPEC-006 free SKU: it ends in -free and resolves, through
 // NormalizeModelKey, to a declared free model. Any other id ending in -free
-// bills as its paid model. Callers MUST pass the unmodified
+// bills as its paid model, except the free_access model (free_access.go):
+// the gateway sends its -free spellings only as free access admits, and a
+// paid admit of the configured free_access id is refused. Callers MUST pass the unmodified
 // request_log.model, not NormalizeModelKey output.
 func IsWholesaleFreeSKU(model string) bool {
 	raw := strings.ToLower(strings.TrimSpace(model))

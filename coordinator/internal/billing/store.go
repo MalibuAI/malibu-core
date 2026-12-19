@@ -36,6 +36,11 @@ type Store struct {
 	longContextPrefillTiers atomic.Pointer[[]config.LongContextPrefillTier]
 	// unlimitedCfg is unlimited_plan config; nil means the defaults.
 	unlimitedCfg atomic.Pointer[config.UnlimitedPlanConfig]
+	// freeAccessCfg is free_access config; nil means the defaults (off).
+	freeAccessCfg atomic.Pointer[config.FreeAccessConfig]
+	// freeAccessCapLoggedDay is the UTC day whose global free cap exhaustion
+	// was last logged, so it is logged once per day.
+	freeAccessCapLoggedDay atomic.Pointer[string]
 	// keySpendAlertNotify wakes the async key spend-alert delivery worker after commit.
 	keySpendAlertNotify atomic.Pointer[func()]
 	db                  *sql.DB

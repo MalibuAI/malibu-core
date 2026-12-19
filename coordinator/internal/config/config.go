@@ -254,6 +254,7 @@ type Config struct {
 	Affiliate                    AffiliateConfig              `yaml:"affiliate"`
 	UnlimitedPlan                UnlimitedPlanConfig          `yaml:"unlimited_plan"`
 	Partners                     PartnersConfig               `yaml:"partners"`
+	FreeAccess                   FreeAccessConfig             `yaml:"free_access"`
 	SellerLedger                 SellerLedgerConfig           `yaml:"seller_ledger"`
 	RoutedBilling                RoutedBillingConfig          `yaml:"routed_billing"`
 	AutotuneFeeds                AutotuneFeedsConfig          `yaml:"autotune"`
@@ -2682,6 +2683,7 @@ func Default() Config {
 		StakeAllowance: DefaultStakeAllowanceConfig(),
 		Affiliate:      DefaultAffiliateConfig(),
 		UnlimitedPlan:  DefaultUnlimitedPlanConfig(),
+		FreeAccess:     DefaultFreeAccessConfig(),
 		SellerLedger:   DefaultSellerLedgerConfig(),
 		RoutedBilling:  DefaultRoutedBillingConfig(),
 		Billing: BillingConfig{
@@ -4103,6 +4105,9 @@ func (c Config) Validate() error {
 		return err
 	}
 	if err := c.validateUnlimitedPlan(); err != nil {
+		return err
+	}
+	if err := c.validateFreeAccess(); err != nil {
 		return err
 	}
 	if err := c.validateSellerLedger(); err != nil {

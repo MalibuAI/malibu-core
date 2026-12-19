@@ -175,7 +175,7 @@ func sellerRouteEligible(r *http.Request, modelCfg config.RouterBackendModelConf
 	if len(r.Header.Values(privacyClassHeader)) > 0 || sortMode == sortModePrivacy || trustTierFromContext(r.Context()) != trustTierStandard {
 		return false
 	}
-	if isTEERoutedModel(modelCfg) || wholesale || admit.WholesaleApplied || admit.UnlimitedApplied || hasVideo || nativeHints || admit.VideoPricingMode != "" {
+	if isTEERoutedModel(modelCfg) || modelCfg.FreeAccess || wholesale || admit.WholesaleApplied || admit.UnlimitedApplied || admit.FreeAccessApplied || hasVideo || nativeHints || admit.VideoPricingMode != "" {
 		return false
 	}
 	return admit.Funding == "prepaid" && admit.PromoBoundCredits == 0 && !admit.StripeFunded

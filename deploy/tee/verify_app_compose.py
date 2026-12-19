@@ -233,14 +233,53 @@ def compose_path(target: str) -> str:
 # The image pins a prod compose file must share with the staging compose file
 # of the same commit (image_inputs.read_pins fields).
 PROD_PIN_PARITY_FIELDS = ("state", "image-source-commit", "image-inputs-id", "gateway", "tee-router", "proof")
+# Attested-upstream prod (SPEC-054-R010, deploy/tee/README.md "Attested
+# upstream"): tee-router runs a privately built image, so its digest and ZDR
+# proof are not staging's; the gateway pins still are, and the public build is
+# described by the gateway's single source / inputs line.
+ATTESTED_PIN_PARITY_FIELDS = ("state", "gateway")
+ATTESTED_IMAGE_LINE_RE = re.compile(
+    r"^    image: ghcr\.io/malibuai/malibu-core-tee-router-attested@sha256:([0-9a-f]{64})$", re.M
+)
+ATTESTED_COMMIT_RE = re.compile(r"^    # attested-(core|overlay)-commit: ([0-9a-f]{40})$", re.M)
+# Encrypted env names the registry-login pre-launch script reads; allowed only
+# with that script (check_tee_compose.py allows it only for attested prod).
+REGISTRY_ENVS = frozenset({"DSTACK_DOCKER_REGISTRY", "DSTACK_DOCKER_USERNAME", "DSTACK_DOCKER_PASSWORD"})
+REGISTRY_LOGIN_MARKER = 'docker login --username "$DSTACK_DOCKER_USERNAME" --password-stdin ghcr.io'
+
+
+def is_attested(compose_text: str) -> bool:
+    """Whether a compose file pins the attested tee-router image."""
+    return bool(ATTESTED_IMAGE_LINE_RE.search(compose_text))
+
+
+def attested_commits(compose_text: str) -> dict[str, list[str]]:
+    found: dict[str, list[str]] = {"core": [], "overlay": []}
+    for kind, sha in ATTESTED_COMMIT_RE.findall(compose_text):
+        found[kind].append(sha)
+    return found
 
 
 def prod_pin_parity(prod_text: str, staging_text: str) -> list[str]:
     """Errors unless the prod compose file carries exactly the staging pins (trusted check)."""
     read_pins = _trusted_image_inputs().read_pins
     prod, staging = read_pins(prod_text), read_pins(staging_text)
-    return [f"docker-compose.prod.yaml: {field} pins {prod[field]} differ from docker-compose.staging.yaml {staging[field]}"
-            for field in PROD_PIN_PARITY_FIELDS if prod[field] != staging[field]]
+    if not is_attested(prod_text):
+        return [f"docker-compose.prod.yaml: {field} pins {prod[field]} differ from docker-compose.staging.yaml {staging[field]}"
+                for field in PROD_PIN_PARITY_FIELDS if prod[field] != staging[field]]
+    errors = [f"docker-compose.prod.yaml: {field} pins {prod[field]} differ from docker-compose.staging.yaml {staging[field]}"
+              for field in ATTESTED_PIN_PARITY_FIELDS if prod[field] != staging[field]]
+    for field in ("image-source-commit", "image-inputs-id"):
+        if len(prod[field]) != 1 or set(prod[field]) != set(staging[field]):
+            errors.append(f"docker-compose.prod.yaml (attested): {field} must be one line equal to "
+                          f"docker-compose.staging.yaml's, found {prod[field]} vs {staging[field]}")
+    if prod["tee-router"]:
+        errors.append("docker-compose.prod.yaml (attested): the public tee-router image must not be pinned too")
+    found = attested_commits(prod_text)
+    if len(ATTESTED_IMAGE_LINE_RE.findall(prod_text)) != 1 or len(found["core"]) != 1 or len(found["overlay"]) != 1:
+        errors.append("docker-compose.prod.yaml (attested): needs exactly one attested image line and one "
+                      "`# attested-core-commit:` / `# attested-overlay-commit:` line each")
+    return errors
 
 
 def verify(raw: bytes, deploy_dir: Path = DEPLOY_DIR, target: str = "staging") -> tuple[list[str], dict[str, Any]]:
@@ -275,6 +314,10 @@ def verify(raw: bytes, deploy_dir: Path = DEPLOY_DIR, target: str = "staging") -
             errors.append(f"{key} contains a character other than printable ASCII and newline")
     envs = doc.get("allowed_envs")
     want_envs = expected_allowed_envs(compose_text)
+    if (REGISTRY_LOGIN_MARKER in prelaunch and type(envs) is list
+            and REGISTRY_ENVS <= {e for e in envs if type(e) is str}):
+        # The registry-login pre-launch script reads exactly these three.
+        want_envs = want_envs | REGISTRY_ENVS
     stray = optional_env_refs(compose_text) - OPTIONAL_ENVS
     if stray:
         errors.append(f"{compose_name}: `${{NAME:-}}` is only allowed for {sorted(OPTIONAL_ENVS)}, found {sorted(stray)}")
@@ -583,6 +626,24 @@ def provenance(
             errors += prod_pin_parity(compose_text, (export_dir / COMPOSE_PATH).read_text())
         except OSError as exc:
             errors.append(f"{sha}: {COMPOSE_PATH} is missing or unreadable: {exc.strerror or exc}")
+    attested = target_compose != COMPOSE_PATH and is_attested(compose_text)
+    if attested:
+        # The public pins live in the staging file (checked equal above);
+        # the attested tee-router image is rebuilt from the private adapter.
+        found = attested_commits(compose_text)
+        core = found["core"][0] if len(found["core"]) == 1 else ""
+        if not core or core not in chain:
+            errors.append(f"attested-core-commit {core or '?'} is not on the first-parent chain of {base_ref}: "
+                          "the attested image must be built from reviewed main code")
+        notes.append(
+            f"attested tee-router: core {core or '?'}, overlay {found['overlay'][0] if found['overlay'] else '?'}, "
+            f"image {ATTESTED_IMAGE_LINE_RE.search(compose_text).group(1)}; anyone with read access to the private "
+            "adapter repository can rebuild it with its build.sh and compare the digest"
+        )
+        try:
+            compose_text = (export_dir / COMPOSE_PATH).read_text()
+        except OSError as exc:
+            return errors + [f"{sha}: {COMPOSE_PATH} is missing or unreadable: {exc.strerror or exc}"], notes
     try:
         source = (pin_check or default_pin_check)(repo, compose_text, base_ref)
         ahead = _run(["git", "rev-list", "--count", f"{source}..{base_ref}"], repo).stdout.strip()
@@ -593,8 +654,13 @@ def provenance(
             + (" (it reads the staging compose file, whose pins the prod file was checked to equal)"
                if target_compose != COMPOSE_PATH else "")
         )
-        notes.append(f"REMINDER: both GHCR packages must be public (the CVM pulls without credentials): "
-                     f"`bash deploy/tee/build-images.sh check-public --compose-from {sha}` must pass before deploying")
+        if attested:
+            notes.append(f"REMINDER: the gateway GHCR package must be public "
+                         f"(`bash deploy/tee/build-images.sh check-public --compose-from {sha}`); the attested "
+                         "tee-router package must stay PRIVATE and is pulled with the DSTACK_DOCKER_* credentials")
+        else:
+            notes.append(f"REMINDER: both GHCR packages must be public (the CVM pulls without credentials): "
+                         f"`bash deploy/tee/build-images.sh check-public --compose-from {sha}` must pass before deploying")
     except RuntimeError as exc:
         errors.append(f"pinned image-source-commit check failed: {exc}")
     return errors, notes

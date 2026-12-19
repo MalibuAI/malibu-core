@@ -616,6 +616,54 @@ Steps, before buyers depend on the new values:
    `--require-app-identity` / `MALIBU_TEE_APP_IDENTITY` against the new CVM,
    so announce the change with the release.
 
+## Attested upstream (prod; prepared, not active)
+
+In attested-upstream mode (SPEC-054-R010), tee-router does not forward to an
+unmeasured `TEE_ROUTER_UPSTREAM_URL`. It verifies the inference backend's own
+TEE before every use and encrypts each request to the verified instance. The
+backend adapter is not in this repository: it is compiled into a privately
+built tee-router image. Neither compose file uses this mode yet. The checkers
+accept it only for `docker-compose.prod.yaml`, and only in full:
+
+- **tee-router image:** `ghcr.io/malibuai/malibu-core-tee-router-attested@sha256:<digest>`,
+  directly below `# attested-core-commit: <40 hex>` (the malibu-core commit
+  the image was built from; `verify_app_compose.py` requires it on main's
+  first-parent chain) and `# attested-overlay-commit: <40 hex>` (the private
+  adapter commit). The package stays private. Parity with the staging file
+  covers the gateway pins only; the tee-router digest and its ZDR proof come
+  from the private build.
+- **tee-router environment, exactly:** the usual literals and hashes, plus
+  `TEE_ROUTER_UPSTREAM_POLICY_SHA256: <64 hex>` and
+  `TEE_ROUTER_REQUIRE_ATTESTED_UPSTREAM: "true"` (literals, so measured),
+  `TEE_ROUTER_UPSTREAM_POLICY_B64`, `TEE_ROUTER_UPSTREAM_API_KEY` and
+  `TEE_ROUTER_INBOUND_TOKEN` (required references), and `GOMEMLIMIT`. No
+  `TEE_ROUTER_UPSTREAM_URL`. tee-router refuses to start unless the delivered
+  policy hashes to the literal.
+- **Memory:** `mem_limit` on tee-router, with `GOMEMLIMIT` at most 90 % of it.
+- **Gateway:** `features.ehbp.tee_sealed_only: true` in the gateway template,
+  so a `-tee` model is served only sealed. The checker refuses that flag
+  without the attested tee-router.
+- **Registry login:** `pre-launch.sh` may carry the registry-login block
+  (`check_tee_compose.py --print-expected pre-launch-registry-login`) only
+  while the prod file is in this mode. It logs in to `ghcr.io` with the
+  encrypted `DSTACK_DOCKER_REGISTRY`, `DSTACK_DOCKER_USERNAME` and
+  `DSTACK_DOCKER_PASSWORD` (a read-only token); `verify_app_compose.py`
+  allows those three names in `allowed_envs` only with that block.
+
+Measured: the policy hash, the image digest and both commits. Not measured:
+the policy bytes, the backend credential and the registry token (encrypted
+env). Whoever holds the policy bytes checks them against the hash; whoever has
+read access to the adapter repository can rebuild the image and compare the
+digest.
+
+Cutover, in one PR and one redeploy: build and push the private image, write
+the policy and its hash, switch the prod tee-router block and the gateway flag
+as above, regenerate `pre-launch.sh` with the login block, then deploy with
+the new encrypted values (`TEE_ROUTER_UPSTREAM_POLICY_B64` and the three
+registry values added, `TEE_ROUTER_UPSTREAM_URL` removed). Before that, run
+the adapter's live check against the backend: if no instance passes the
+policy, every sealed request would fail with `upstream_attestation_failed`.
+
 ## Known limits
 
 Upgrades, rollback and data:

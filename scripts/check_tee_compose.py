@@ -239,6 +239,38 @@ TEE_ROUTER_LITERAL_ENV = {
 TEE_ROUTER_REF_ENV = {"TEE_ROUTER_UPSTREAM_URL", "TEE_ROUTER_UPSTREAM_API_KEY", "TEE_ROUTER_INBOUND_TOKEN"}
 TEE_ROUTER_HASH_ENV = {"TEE_ROUTER_CONFINEMENT_HASH", "TEE_ROUTER_BINARY_ZDR_PROOF_SHA256"}
 TEE_ROUTER_ENV = set(TEE_ROUTER_LITERAL_ENV) | TEE_ROUTER_REF_ENV | TEE_ROUTER_HASH_ENV
+
+# Attested-upstream mode (SPEC-054-R010; prod only, deploy/tee/README.md
+# "Attested upstream"): tee-router runs a privately built image with a backend
+# adapter compiled in, and verifies the inference backend before every use. The
+# upstream comes from a policy whose sha256 is a literal here; there is no
+# upstream URL. Any one marker below puts the prod file in this mode, and then
+# every attested rule applies (no half-configured state).
+ATTESTED_IMAGE_REPO = f"ghcr.io/{MALIBU_OWNER}/malibu-core-tee-router-attested"
+ATTESTED_BLOCK_RE = re.compile(
+    r"^  tee-router:\n"
+    r"    # attested-core-commit: [0-9a-f]{40}\n"
+    r"    # attested-overlay-commit: [0-9a-f]{40}\n"
+    r"    image: ghcr\.io/malibuai/malibu-core-tee-router-attested@sha256:[0-9a-f]{64}\n",
+    re.M,
+)
+TEE_ROUTER_ATTESTED_LITERAL_ENV = {**TEE_ROUTER_LITERAL_ENV, "TEE_ROUTER_REQUIRE_ATTESTED_UPSTREAM": "true"}
+TEE_ROUTER_ATTESTED_REF_ENV = {"TEE_ROUTER_UPSTREAM_POLICY_B64", "TEE_ROUTER_UPSTREAM_API_KEY", "TEE_ROUTER_INBOUND_TOKEN"}
+TEE_ROUTER_ATTESTED_ENV = (
+    set(TEE_ROUTER_ATTESTED_LITERAL_ENV)
+    | TEE_ROUTER_ATTESTED_REF_ENV
+    | TEE_ROUTER_HASH_ENV
+    | {"TEE_ROUTER_UPSTREAM_POLICY_SHA256", "GOMEMLIMIT"}
+)
+ATTESTED_MARKER_ENV = {
+    "TEE_ROUTER_UPSTREAM_POLICY_SHA256",
+    "TEE_ROUTER_UPSTREAM_POLICY_B64",
+    "TEE_ROUTER_REQUIRE_ATTESTED_UPSTREAM",
+}
+# GOMEMLIMIT must leave the Go runtime headroom under the container limit.
+ATTESTED_GOMEMLIMIT_MAX_PERCENT = 90
+MEM_LIMIT_RE = re.compile(r"^([1-9][0-9]*)([kmg])$")
+GOMEMLIMIT_RE = re.compile(r"^([1-9][0-9]*)(MiB|GiB)$")
 # Prod image job cap (one account must fit a 4-image batch). Mirrors the gateway's
 # config.MaxImageJobConcurrency and router.imageAccountCap.
 PROD_IMAGE_MAX_CONCURRENCY_MIN = 16
@@ -274,6 +306,48 @@ DB_IMPORT_OPTIONAL_ENV = {"DB_IMPORT_URL", "DB_IMPORT_KEY", "DB_IMPORT_SHA256"}
 DB_IMPORT_ENV = set(DB_IMPORT_OPTIONAL_ENV)
 PRELAUNCH_BEGIN = "cat >\"$malibu_tmp\" <<'MALIBU_SECCOMP_PROFILE_EOF' || malibu_fail \"write $malibu_tmp\"\n"
 PRELAUNCH_END = "\nMALIBU_SECCOMP_PROFILE_EOF\n"
+# The registry-login variant of pre-launch.sh, allowed only while the prod
+# compose file is in attested mode: the attested tee-router image is private,
+# and the pre-launch script that would log in (Phala Cloud's default) is
+# replaced by this one. It logs in only when the three encrypted values are
+# set, and only to ghcr.io.
+REGISTRY_ENVS = ("DSTACK_DOCKER_REGISTRY", "DSTACK_DOCKER_USERNAME", "DSTACK_DOCKER_PASSWORD")
+PRELAUNCH_PUBLIC_HEADER = (
+    "# This replaces the Phala Cloud default pre-launch script (registry login and\n"
+    "# cleanup helpers); the images are public on GHCR, so no login is needed.\n"
+)
+PRELAUNCH_LOGIN_HEADER = (
+    "# This replaces the Phala Cloud default pre-launch script (registry login and\n"
+    "# cleanup helpers). The images are public on GHCR except the prod attested\n"
+    "# tee-router image (deploy/tee/README.md \"Attested upstream\"); the block\n"
+    "# before the final unset logs in to ghcr.io for it.\n"
+)
+REGISTRY_LOGIN_ANCHOR = "unset -f malibu_fail\n"
+REGISTRY_LOGIN_BLOCK = """\
+if [ -n "${DSTACK_DOCKER_REGISTRY:-}${DSTACK_DOCKER_USERNAME:-}${DSTACK_DOCKER_PASSWORD:-}" ]; then
+  if [ "${DSTACK_DOCKER_REGISTRY:-}" != ghcr.io ] || [ -z "${DSTACK_DOCKER_USERNAME:-}" ] || [ -z "${DSTACK_DOCKER_PASSWORD:-}" ]; then
+    malibu_fail "registry login needs DSTACK_DOCKER_REGISTRY=ghcr.io, DSTACK_DOCKER_USERNAME and DSTACK_DOCKER_PASSWORD"
+  fi
+  printf '%s' "$DSTACK_DOCKER_PASSWORD" | docker login --username "$DSTACK_DOCKER_USERNAME" --password-stdin ghcr.io >/dev/null 2>&1 || malibu_fail "docker login ghcr.io"
+  echo "malibu pre-launch: logged in to ghcr.io"
+fi
+"""
+
+
+def with_registry_login(prelaunch: str) -> str:
+    """The registry-login variant of a public-images pre-launch.sh text."""
+    return prelaunch.replace(PRELAUNCH_PUBLIC_HEADER, PRELAUNCH_LOGIN_HEADER, 1).replace(
+        REGISTRY_LOGIN_ANCHOR, REGISTRY_LOGIN_BLOCK + REGISTRY_LOGIN_ANCHOR, 1
+    )
+
+
+def without_registry_login(prelaunch: str) -> str:
+    """Inverse of with_registry_login (unchanged text if it has no login block)."""
+    return prelaunch.replace(PRELAUNCH_LOGIN_HEADER, PRELAUNCH_PUBLIC_HEADER, 1).replace(REGISTRY_LOGIN_BLOCK, "", 1)
+
+
+def has_registry_login(prelaunch: str) -> bool:
+    return "docker login" in prelaunch or PRELAUNCH_LOGIN_HEADER in prelaunch or "DSTACK_DOCKER_" in prelaunch
 
 
 def _env(service: dict[str, Any]) -> dict[str, str]:
@@ -603,9 +677,19 @@ def check(
     canonical_prelaunch: str | None = None,
     canonical_phala: dict[str, Any] | None = None,
     readme: str | None = None,
+    allow_registry_login: bool = False,
 ) -> list[str]:
     errors: list[str] = []
     profile_sha = hashlib.sha256(profile).hexdigest()
+    if has_registry_login(prelaunch):
+        stripped = without_registry_login(prelaunch)
+        if not allow_registry_login:
+            errors.append("pre-launch.sh: registry login is only allowed while docker-compose.prod.yaml is in "
+                          "attested-upstream mode")
+        elif with_registry_login(stripped) != prelaunch or has_registry_login(stripped):
+            errors.append("pre-launch.sh: the registry login must be exactly REGISTRY_LOGIN_BLOCK and "
+                          "PRELAUNCH_LOGIN_HEADER (scripts/check_tee_compose.py)")
+        prelaunch = stripped
     canonical_compose = CANONICAL_COMPOSE if canonical_compose is None else canonical_compose
     canonical_prelaunch = CANONICAL_PRELAUNCH if canonical_prelaunch is None else canonical_prelaunch
     canonical_phala = CANONICAL_PHALA if canonical_phala is None else canonical_phala
@@ -872,9 +956,13 @@ def check(
 # --- pin values ------------------------------------------------------------------
 
 
-def check_pin_values(compose_text: str, services: dict[str, Any], pinned: bool) -> list[str]:
-    """unpinned: every pin field is the literal `<pin>`; pinned: every one is hex."""
+def check_pin_values(compose_text: str, services: dict[str, Any], pinned: bool, attested: bool = False) -> list[str]:
+    """unpinned: every pin field is the literal `<pin>`; pinned: every one is hex.
+
+    attested (prod only): tee-router runs the private attested image, so only
+    the gateway carries the public build's source and inputs lines."""
     errors: list[str] = []
+    builds = 1 if attested else 2
     fields = {
         "gateway image digest": [str(services["gateway"].get("image", "")).partition("@sha256:")[2]],
         "tee-router image digest": [str(services["tee-router"].get("image", "")).partition("@sha256:")[2]],
@@ -882,10 +970,10 @@ def check_pin_values(compose_text: str, services: dict[str, Any], pinned: bool) 
         "image-inputs-id": re.findall(r"^    # image-inputs-id: (\S+)$", compose_text, re.M),
         "image-source-commit": re.findall(r"^    # image-source-commit: (\S+)$", compose_text, re.M),
     }
-    if len(fields["image-inputs-id"]) != 2:
-        errors.append("compose: each Malibu image needs `# image-inputs-id: <pin|64 hex>` above it")
-    if len(fields["image-source-commit"]) != 2:
-        errors.append("compose: each Malibu image needs `# image-source-commit: <pin|40 hex>` above it")
+    if len(fields["image-inputs-id"]) != builds:
+        errors.append("compose: each public Malibu image needs `# image-inputs-id: <pin|64 hex>` above it")
+    if len(fields["image-source-commit"]) != builds:
+        errors.append("compose: each public Malibu image needs `# image-source-commit: <pin|40 hex>` above it")
     for label, values in fields.items():
         hex_re = COMMIT_RE if label == "image-source-commit" else HEX64_RE
         for value in values:
@@ -1599,6 +1687,63 @@ CANONICAL_PROD_PHALA: dict[str, Any] = {
 }
 
 
+def prod_is_attested(services: Any) -> bool:
+    """Whether the prod tee-router carries any attested-upstream marker."""
+    tr = services.get("tee-router") if isinstance(services, dict) else None
+    if not isinstance(tr, dict):
+        return False
+    return bool(ATTESTED_MARKER_ENV & set(_env(tr))) or str(tr.get("image", "")).startswith(ATTESTED_IMAGE_REPO)
+
+
+def _mem_limit_bytes(value: Any) -> int | None:
+    m = MEM_LIMIT_RE.match(value) if isinstance(value, str) else None
+    return int(m.group(1)) * {"k": 1 << 10, "m": 1 << 20, "g": 1 << 30}[m.group(2)] if m else None
+
+
+def _gomemlimit_bytes(value: Any) -> int | None:
+    m = GOMEMLIMIT_RE.match(value) if isinstance(value, str) else None
+    return int(m.group(1)) * {"MiB": 1 << 20, "GiB": 1 << 30}[m.group(2)] if m else None
+
+
+def check_prod_attested(services: dict[str, Any], prod_compose_text: str, sealed_only: Any) -> list[str]:
+    """Attested-upstream mode of the prod tee-router (SPEC-054-R010)."""
+    p = "docker-compose.prod.yaml: tee-router (attested upstream)"
+    errors: list[str] = []
+    tr = services["tee-router"]
+    env = _env(tr)
+    if set(env) != TEE_ROUTER_ATTESTED_ENV:
+        errors.append(f"{p}: environment must be exactly {sorted(TEE_ROUTER_ATTESTED_ENV)} "
+                      "(no TEE_ROUTER_UPSTREAM_URL)")
+    for key, want in TEE_ROUTER_ATTESTED_LITERAL_ENV.items():
+        if env.get(key) != want:
+            errors.append(f"{p}: {key} must be {want!r}")
+    for key in sorted(TEE_ROUTER_ATTESTED_REF_ENV):
+        m = REQUIRED_REF_RE.match(env.get(key, ""))
+        if not m or m.group("name") != key:
+            errors.append(f"{p}: {key} must be a required ${{{key}:?...}} reference")
+    policy_sha = env.get("TEE_ROUTER_UPSTREAM_POLICY_SHA256", "")
+    if not HEX64_RE.match(policy_sha) or policy_sha == "0" * 64:
+        errors.append(f"{p}: TEE_ROUTER_UPSTREAM_POLICY_SHA256 must be the policy's sha256 (64 lowercase hex)")
+    image = str(tr.get("image", ""))
+    if not re.fullmatch(re.escape(ATTESTED_IMAGE_REPO) + r"@sha256:[0-9a-f]{64}", image):
+        errors.append(f"{p}: image must be {ATTESTED_IMAGE_REPO}@sha256:<64 hex>")
+    if len(ATTESTED_BLOCK_RE.findall(prod_compose_text)) != 1:
+        errors.append(f"{p}: the service must start with `# attested-core-commit: <40 hex>`, "
+                      "`# attested-overlay-commit: <40 hex>` and the image line, in that order")
+    limit = _mem_limit_bytes(tr.get("mem_limit"))
+    gomem = _gomemlimit_bytes(env.get("GOMEMLIMIT"))
+    if limit is None:
+        errors.append(f"{p}: mem_limit must be set as <n>k, <n>m or <n>g")
+    if gomem is None:
+        errors.append(f"{p}: GOMEMLIMIT must be set as <n>MiB or <n>GiB")
+    if limit is not None and gomem is not None and gomem * 100 > limit * ATTESTED_GOMEMLIMIT_MAX_PERCENT:
+        errors.append(f"{p}: GOMEMLIMIT must be at most {ATTESTED_GOMEMLIMIT_MAX_PERCENT}% of mem_limit")
+    if sealed_only is not True:
+        errors.append("docker-compose.prod.yaml: features.ehbp.tee_sealed_only must be true with the "
+                      "attested-upstream tee-router (a -tee model is then served only sealed)")
+    return errors
+
+
 def check_prod(
     prod_compose: dict[str, Any] | None,
     prod_compose_text: str,
@@ -1643,8 +1788,11 @@ def check_prod(
         errors.append("docker-compose.staging.yaml: missing required services for prod image parity check")
         return errors
 
-    errors += check_pin_values(prod_compose_text, services, pinned)
+    attested = prod_is_attested(services)
+    errors += check_pin_values(prod_compose_text, services, pinned, attested=attested)
     for svc_name in ("gateway", "tee-router", "caddy", "netns", "config-init", "db-import"):
+        if attested and svc_name == "tee-router":
+            continue  # the private attested image; checked by check_prod_attested
         if services[svc_name].get("image") != staging_services[svc_name].get("image"):
             errors.append(f"docker-compose.prod.yaml: {svc_name}.image must match docker-compose.staging.yaml")
 
@@ -1873,6 +2021,12 @@ def check_prod(
                 "docker-compose.prod.yaml: router_backend.image_max_concurrency must be an int in "
                 f"[{PROD_IMAGE_MAX_CONCURRENCY_MIN}, {IMAGE_MAX_CONCURRENCY_LIMIT}]"
             )
+    sealed_only = _dig(gw_cfg, ("features", "ehbp", "tee_sealed_only")) if isinstance(gw_cfg, dict) else None
+    if attested:
+        errors += check_prod_attested(services, prod_compose_text, sealed_only)
+    elif sealed_only is not None and sealed_only is not False:
+        errors.append("docker-compose.prod.yaml: features.ehbp.tee_sealed_only may only be on with the "
+                      "attested-upstream tee-router (it is turned on together with it)")
     if PROD_FRAGMENT_IMAGE_CAP_GUARD not in ci_cmd:
         errors.append("docker-compose.prod.yaml: config-init must drop image_max_concurrency from the models fragment")
 
@@ -1915,7 +2069,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--print-expected",
-        choices=("pre-launch", "hash", "canonical-compose"),
+        choices=("pre-launch", "pre-launch-registry-login", "hash", "canonical-compose"),
         help="print the regenerated pre-launch.sh (redirect it into deploy/tee/pre-launch.sh) or the "
         "profile hash lines to paste after a seccomp profile change, then exit",
     )
@@ -1923,6 +2077,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.print_expected == "canonical-compose":
         # Paste between the r''' quotes of CANONICAL_COMPOSE after a compose-only change.
         sys.stdout.write(canonical_compose_text(read_regular(args.compose).decode(), read_regular(args.profile)))
+        return 0
+    if args.print_expected == "pre-launch-registry-login":
+        # Only for a cutover PR that puts docker-compose.prod.yaml in attested mode.
+        sys.stdout.write(with_registry_login(expected_prelaunch(read_regular(args.profile))))
         return 0
     if args.print_expected:
         sys.stdout.write(expected_outputs(read_regular(args.profile))[args.print_expected])
@@ -1933,6 +2091,10 @@ def main(argv: list[str] | None = None) -> int:
     errors += more + phala_errors
     staging_doc = yaml.safe_load(compose_text)
     profile_bytes = read_regular(args.profile)
+    prod_attested = False
+    if args.prod_compose.exists():
+        prod_doc = yaml.safe_load(read_regular(args.prod_compose).decode("utf-8", "replace"))
+        prod_attested = isinstance(prod_doc, dict) and prod_is_attested(prod_doc.get("services"))
     errors += check(
         staging_doc,
         compose_text,
@@ -1942,6 +2104,7 @@ def main(argv: list[str] | None = None) -> int:
         profile_bytes,
         require_pinned=args.require_pinned,
         readme=read_regular(args.readme).decode(),
+        allow_registry_login=prod_attested,
     )
     if not args.prod_compose.exists() or not args.prod_phala.exists():
         errors.append(f"missing prod deployment file(s): {args.prod_compose} / {args.prod_phala}")

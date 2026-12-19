@@ -987,5 +987,162 @@ class ProdComposeTest(unittest.TestCase):
         self.assertTrue(any("db-import: must not receive GOOGLE_OAUTH_CLIENT_SECRET" in e for e in errs), errs)
 
 
+ATT_CORE = "1" * 40
+ATT_OVERLAY = "2" * 40
+ATT_DIGEST = "3" * 64
+ATT_POLICY = "4" * 64
+
+
+def attested_prod_text(prod_text: str) -> str:
+    """The committed prod compose file switched to attested-upstream mode."""
+    head = re.search(
+        r"^  tee-router:\n    # image-source-commit: \S+\n    # image-inputs-id: \S+\n"
+        r"    image: ghcr\.io/malibuai/malibu-core-tee-router@sha256:[0-9a-f]{64}\n",
+        prod_text,
+        re.M,
+    )
+    assert head, "prod tee-router block layout changed"
+    text = prod_text.replace(
+        head.group(0),
+        "  tee-router:\n"
+        f"    # attested-core-commit: {ATT_CORE}\n"
+        f"    # attested-overlay-commit: {ATT_OVERLAY}\n"
+        f"    image: ghcr.io/malibuai/malibu-core-tee-router-attested@sha256:{ATT_DIGEST}\n",
+    )
+    old_env = "      TEE_ROUTER_LISTEN: 127.0.0.1:18443\n      TEE_ROUTER_UPSTREAM_URL: ${TEE_ROUTER_UPSTREAM_URL:?required}\n"
+    assert text.count(old_env) == 1
+    text = text.replace(
+        old_env,
+        '      GOMEMLIMIT: "900MiB"\n'
+        "      TEE_ROUTER_LISTEN: 127.0.0.1:18443\n"
+        f"      TEE_ROUTER_UPSTREAM_POLICY_SHA256: {ATT_POLICY}\n"
+        "      TEE_ROUTER_UPSTREAM_POLICY_B64: ${TEE_ROUTER_UPSTREAM_POLICY_B64:?required}\n"
+        '      TEE_ROUTER_REQUIRE_ATTESTED_UPSTREAM: "true"\n',
+    )
+    old_sec = "      - seccomp:/dstack/malibu-confinement/gateway-tee.seccomp.json\n"
+    assert text.count(old_sec) == 1
+    text = text.replace(old_sec, old_sec + "    mem_limit: 1g\n")
+    old_feat = "    features:\n      relay_blind_requests:\n"
+    assert text.count(old_feat) == 1
+    return text.replace(old_feat, "    features:\n      ehbp:\n        tee_sealed_only: true\n      relay_blind_requests:\n")
+
+
+class AttestedProdTest(unittest.TestCase):
+    """docker-compose.prod.yaml in attested-upstream mode (SPEC-054-R010)."""
+
+    def _load(self, text: str | None = None):
+        prod_text = attested_prod_text(ctc.DEFAULT_PROD_COMPOSE.read_text()) if text is None else text
+        staging_doc = yaml.safe_load(ctc.DEFAULT_COMPOSE.read_text())
+        prod_phala = tomllib.loads(ctc.DEFAULT_PROD_PHALA.read_text())
+        return prod_text, staging_doc, prod_phala, ctc.DEFAULT_PROFILE.read_bytes()
+
+    def _errs(self, text: str) -> list[str]:
+        _, staging_doc, prod_phala, profile = self._load(text)
+        return ctc.check_prod(yaml.safe_load(text), text, staging_doc, prod_phala, profile, require_pinned=True)
+
+    def test_attested_prod_passes(self) -> None:
+        text = attested_prod_text(ctc.DEFAULT_PROD_COMPOSE.read_text())
+        self.assertTrue(ctc.prod_is_attested(yaml.safe_load(text)["services"]))
+        self.assertEqual(self._errs(text), [])
+
+    def test_committed_prod_is_not_attested(self) -> None:
+        self.assertFalse(ctc.prod_is_attested(yaml.safe_load(ctc.DEFAULT_PROD_COMPOSE.read_text())["services"]))
+
+    def test_attested_mutations_fail(self) -> None:
+        good = attested_prod_text(ctc.DEFAULT_PROD_COMPOSE.read_text())
+        cases = [
+            ("upstream url kept",
+             ("      TEE_ROUTER_LISTEN: 127.0.0.1:18443\n",
+              "      TEE_ROUTER_LISTEN: 127.0.0.1:18443\n      TEE_ROUTER_UPSTREAM_URL: ${TEE_ROUTER_UPSTREAM_URL:?required}\n"),
+             "environment must be exactly"),
+            ("require attested false", ('TEE_ROUTER_REQUIRE_ATTESTED_UPSTREAM: "true"', 'TEE_ROUTER_REQUIRE_ATTESTED_UPSTREAM: "false"'),
+             "TEE_ROUTER_REQUIRE_ATTESTED_UPSTREAM must be 'true'"),
+            ("policy sha zero", (ATT_POLICY, "0" * 64), "TEE_ROUTER_UPSTREAM_POLICY_SHA256 must be"),
+            ("policy sha upper", (ATT_POLICY, "A" * 64), "TEE_ROUTER_UPSTREAM_POLICY_SHA256 must be"),
+            ("policy b64 literal",
+             ("TEE_ROUTER_UPSTREAM_POLICY_B64: ${TEE_ROUTER_UPSTREAM_POLICY_B64:?required}", "TEE_ROUTER_UPSTREAM_POLICY_B64: e30="),
+             "TEE_ROUTER_UPSTREAM_POLICY_B64 must be a required"),
+            ("public image name",
+             ("malibu-core-tee-router-attested@sha256:", "malibu-core-tee-router@sha256:"),
+             "image must be ghcr.io/malibuai/malibu-core-tee-router-attested"),
+            ("other registry",
+             ("ghcr.io/malibuai/malibu-core-tee-router-attested@", "ghcr.io/someone/malibu-core-tee-router-attested@"),
+             "image must be ghcr.io/malibuai/malibu-core-tee-router-attested"),
+            ("overlay line missing", (f"    # attested-overlay-commit: {ATT_OVERLAY}\n", ""), "attested-core-commit"),
+            ("short core commit", (f"# attested-core-commit: {ATT_CORE}", "# attested-core-commit: 1111"), "attested-core-commit"),
+            ("mem_limit missing", ("    mem_limit: 1g\n", ""), "mem_limit must be set"),
+            ("mem_limit bad unit", ("    mem_limit: 1g\n", "    mem_limit: 1gb\n"), "mem_limit must be set"),
+            ("gomemlimit too high", ('GOMEMLIMIT: "900MiB"', 'GOMEMLIMIT: "1000MiB"'), "at most 90% of mem_limit"),
+            ("gomemlimit missing", ('      GOMEMLIMIT: "900MiB"\n', ""), "GOMEMLIMIT must be set"),
+            ("sealed only off", ("        tee_sealed_only: true\n", "        tee_sealed_only: false\n"),
+             "tee_sealed_only must be true"),
+            ("sealed only absent", ("      ehbp:\n        tee_sealed_only: true\n", ""), "tee_sealed_only must be true"),
+            ("strict zdr off", ('      TEE_ROUTER_STRICT_ZDR: "true"', '      TEE_ROUTER_STRICT_ZDR: "false"'),
+             "TEE_ROUTER_STRICT_ZDR must be 'true'"),
+        ]
+        for name, (old, new), want in cases:
+            with self.subTest(name):
+                self.assertIn(old, good)
+                errs = self._errs(good.replace(old, new, 1))
+                self.assertTrue(any(want in e for e in errs), errs)
+
+    def test_half_configured_is_attested_mode(self) -> None:
+        plain = ctc.DEFAULT_PROD_COMPOSE.read_text()
+        anchor = "      TEE_ROUTER_LISTEN: 127.0.0.1:18443\n"
+        text = plain.replace(anchor, anchor + f"      TEE_ROUTER_UPSTREAM_POLICY_SHA256: {ATT_POLICY}\n")
+        self.assertTrue(ctc.prod_is_attested(yaml.safe_load(text)["services"]))
+        errs = self._errs(text)
+        self.assertTrue(any("environment must be exactly" in e for e in errs), errs)
+        self.assertTrue(any("tee_sealed_only must be true" in e for e in errs), errs)
+
+    def test_sealed_only_needs_attested(self) -> None:
+        plain = ctc.DEFAULT_PROD_COMPOSE.read_text()
+        old = "    features:\n      relay_blind_requests:\n"
+        errs = self._errs(plain.replace(old, "    features:\n      ehbp:\n        tee_sealed_only: true\n      relay_blind_requests:\n"))
+        self.assertTrue(any("tee_sealed_only may only be on with the attested" in e for e in errs), errs)
+
+    def test_registry_login_prelaunch(self) -> None:
+        inputs = copy.deepcopy(BASE)
+        plain_pre = inputs["prelaunch"]
+        login = ctc.with_registry_login(plain_pre)
+        self.assertNotEqual(login, plain_pre)
+        self.assertEqual(ctc.without_registry_login(login), plain_pre)
+        ok = dict(inputs, prelaunch=login)
+        self.assertEqual(ctc.check(**ok, allow_registry_login=True), [])
+        errs = ctc.check(**ok)
+        self.assertTrue(any("registry login is only allowed" in e for e in errs), errs)
+        for name, bad in (
+            ("other registry", login.replace("!= ghcr.io ]", "!= docker.io ]")),
+            ("second login", login.replace('  echo "malibu pre-launch: logged in to ghcr.io"\n',
+                                           '  echo "malibu pre-launch: logged in to ghcr.io"\n  docker login evil.example\n')),
+            ("header only", plain_pre.replace(ctc.PRELAUNCH_PUBLIC_HEADER, ctc.PRELAUNCH_LOGIN_HEADER)),
+        ):
+            with self.subTest(name):
+                self.assertNotEqual(bad, login)
+                self.assertNotEqual(ctc.check(**dict(inputs, prelaunch=bad), allow_registry_login=True), [])
+
+    def test_main_accepts_login_only_with_attested_prod(self) -> None:
+        with TemporaryDirectory() as tmp:
+            prod = Path(tmp) / "docker-compose.prod.yaml"
+            pre = Path(tmp) / "pre-launch.sh"
+            pre.write_text(ctc.with_registry_login(ctc.DEFAULT_PRELAUNCH.read_text()))
+            prod.write_text(ctc.DEFAULT_PROD_COMPOSE.read_text())
+            err = io.StringIO()
+            with redirect_stderr(err), redirect_stdout(io.StringIO()):
+                self.assertEqual(ctc.main(["--prod-compose", str(prod), "--pre-launch", str(pre)]), 1)
+            self.assertIn("registry login is only allowed", err.getvalue())
+            prod.write_text(attested_prod_text(ctc.DEFAULT_PROD_COMPOSE.read_text()))
+            err = io.StringIO()
+            with redirect_stderr(err), redirect_stdout(io.StringIO()):
+                rc = ctc.main(["--prod-compose", str(prod), "--pre-launch", str(pre)])
+            self.assertEqual(rc, 0, err.getvalue())
+
+    def test_print_expected_registry_login(self) -> None:
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(ctc.main(["--print-expected", "pre-launch-registry-login"]), 0)
+        self.assertEqual(out.getvalue(), ctc.with_registry_login(ctc.DEFAULT_PRELAUNCH.read_text()))
+
+
 if __name__ == "__main__":
     unittest.main()

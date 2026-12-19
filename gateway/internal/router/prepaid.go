@@ -701,10 +701,7 @@ func (s *Server) probePrepaidBalanceStatusOpts(ctx context.Context, accountID st
 					leaderCancelRetries++
 					continue
 				}
-				if isInstantSignupAccount(accountID) {
-					return false, false, true
-				}
-				return false, false, false
+				return false, false, true
 			}
 			if !forceFresh {
 				return existing.funded, existing.confirmedZero, existing.semSaturated

@@ -753,3 +753,77 @@ func TestProbeLeaderCancelRetriesLiveWaiter(t *testing.T) {
 		t.Fatalf("live waiter after leader cancel = %+v balanceCalls=%d, want funded=true semSat=false balanceCalls=1", res, balanceCalls.Load())
 	}
 }
+
+func TestProbeExhaustedLeaderCancelsAndNoInstantSlotLeak(t *testing.T) {
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return responseWithBody(http.StatusOK, http.Header{"Content-Type": {"application/json"}}, `{"paid":"5.000000","available":"5.000000"}`), nil
+	})}
+	_, store, _, cfg := newRetryHarness(t, client, nil)
+	srv := New(cfg, store, nil, WithHTTPClient(client))
+
+	// 1. Holding instantFundingProbeSem then timing out on syncFundingProbeSem
+	// must always release the instantFundingProbeSem slot.
+	for range cap(srv.syncFundingProbeSem) {
+		srv.syncFundingProbeSem <- struct{}{}
+	}
+	funded, confirmedZero, semSat := srv.probePrepaidBalanceStatus(context.Background(), "acct_inst_no_leak")
+	for len(srv.syncFundingProbeSem) > 0 {
+		<-srv.syncFundingProbeSem
+	}
+	if funded || confirmedZero || !semSat {
+		t.Fatalf("sync-sem timeout = (%v,%v,%v), want (false,false,true)", funded, confirmedZero, semSat)
+	}
+	if got := len(srv.instantFundingProbeSem); got != 0 {
+		t.Fatalf("instantFundingProbeSem leaked %d slot(s)", got)
+	}
+
+	// 2. A non-instant prepaid_* account whose waiter sees 3 consecutive
+	// leaderCanceled flights returns semSaturated=true (never false zero).
+	acct := "prepaid_exhaust_cancel"
+	flights := make([]*syncProbeFlight, 3)
+	for i := range flights {
+		flights[i] = &syncProbeFlight{done: make(chan struct{}), leaderCanceled: true}
+	}
+	srv.prepaidZeroProbeMu.Lock()
+	if srv.syncProbeFlights == nil {
+		srv.syncProbeFlights = make(map[string]*syncProbeFlight)
+	}
+	srv.syncProbeFlights[acct] = flights[0]
+	srv.prepaidZeroProbeMu.Unlock()
+
+	resCh := make(chan struct{ funded, confirmedZero, semSat bool }, 1)
+	go func() {
+		f, z, s := srv.probePrepaidBalanceStatus(context.Background(), acct)
+		resCh <- struct{ funded, confirmedZero, semSat bool }{f, z, s}
+	}()
+	for i, fl := range flights {
+		joined := false
+		for deadline := time.Now().Add(time.Second); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+			srv.prepaidZeroProbeMu.Lock()
+			joined = fl.joinedWaiters > 0
+			srv.prepaidZeroProbeMu.Unlock()
+			if joined {
+				break
+			}
+		}
+		if !joined {
+			t.Fatalf("flight %d: timed out waiting for waiter to join", i)
+		}
+		srv.prepaidZeroProbeMu.Lock()
+		if i+1 < len(flights) {
+			srv.syncProbeFlights[acct] = flights[i+1]
+		} else {
+			delete(srv.syncProbeFlights, acct)
+		}
+		srv.prepaidZeroProbeMu.Unlock()
+		close(fl.done)
+	}
+	select {
+	case res := <-resCh:
+		if res.funded || res.confirmedZero || !res.semSat {
+			t.Fatalf("non-instant exhausted leader cancels = %+v, want funded=false confirmedZero=false semSat=true", res)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for probePrepaidBalanceStatus after 3 canceled leaders")
+	}
+}

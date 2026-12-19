@@ -11,6 +11,7 @@ func pSetup(t *testing.T) (*Store, context.Context, time.Time) {
 	t.Helper()
 	s, ctx, now := uSetup(t)
 	uCfg(s, true, false, false)
+	ok(t, s.EnsurePartnerIndexes(ctx))
 	return s, ctx, now
 }
 

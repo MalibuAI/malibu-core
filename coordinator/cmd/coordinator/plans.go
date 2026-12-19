@@ -54,6 +54,10 @@ func mountPartnersAdmin(ctx context.Context, mux *http.ServeMux, cfg *config.Con
 		return
 	}
 	log := logger.With().Str("subsystem", "partners").Logger()
+	if err := billingStore.EnsurePartnerIndexes(ctx); err != nil {
+		log.Error().Err(err).Msg("partner program not mounted: indexes failed")
+		return
+	}
 	h := plansapi.NewPartnersAdminHandler(plansapi.PartnersAdminDeps{
 		OperatorKey:      cfg.Auth.OperatorKey,
 		Store:            billingStore,

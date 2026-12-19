@@ -47,9 +47,6 @@ CREATE TABLE IF NOT EXISTS partner_attributions (
     created_at_utc TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_partner_attributions_code ON partner_attributions(partner_code);
-CREATE INDEX IF NOT EXISTS idx_unlimited_sub_invoices_account ON unlimited_subscription_invoices(account_id);
-CREATE INDEX IF NOT EXISTS idx_prepaid_stripe_events_pi ON prepaid_stripe_events(payment_intent_id) WHERE payment_intent_id <> '';
-CREATE INDEX IF NOT EXISTS idx_prepaid_stripe_disputes_pi ON prepaid_stripe_disputes(payment_intent_id);
 CREATE TRIGGER IF NOT EXISTS partner_attributions_no_update
 BEFORE UPDATE ON partner_attributions BEGIN SELECT RAISE(ABORT, 'partner_attributions is append-only'); END;
 CREATE TRIGGER IF NOT EXISTS partner_attributions_no_delete
@@ -117,6 +114,24 @@ type PartnerUpdate struct {
 	AttributionTermDays *int
 	Enabled             *bool
 	Notes               *string
+}
+
+// partnerIndexSchema indexes existing billing tables for the statement. It
+// runs only when the partner program is enabled, so a deploy with the flag off
+// adds nothing to those tables.
+const partnerIndexSchema = `
+CREATE INDEX IF NOT EXISTS idx_unlimited_sub_invoices_account ON unlimited_subscription_invoices(account_id);
+CREATE INDEX IF NOT EXISTS idx_prepaid_stripe_events_pi ON prepaid_stripe_events(payment_intent_id) WHERE payment_intent_id <> '';
+CREATE INDEX IF NOT EXISTS idx_prepaid_stripe_disputes_pi ON prepaid_stripe_disputes(payment_intent_id);
+`
+
+// EnsurePartnerIndexes creates the statement's indexes on existing billing
+// tables; called once at startup when partners.enabled.
+func (s *Store) EnsurePartnerIndexes(ctx context.Context) error {
+	if _, err := s.db.ExecContext(ctx, partnerIndexSchema); err != nil {
+		return fmt.Errorf("partner indexes: %w", err)
+	}
+	return nil
 }
 
 func (s *Store) ensurePartnerTables(ctx context.Context) error {

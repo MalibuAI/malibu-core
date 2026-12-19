@@ -987,7 +987,9 @@ class ProdComposeTest(unittest.TestCase):
         self.assertTrue(any("db-import: must not receive GOOGLE_OAUTH_CLIENT_SECRET" in e for e in errs), errs)
 
 
-ATT_CORE = "1" * 40
+ATT_PROOF = "5" * 64
+STAGING_PROOF = re.search(r"^      TEE_ROUTER_BINARY_ZDR_PROOF_SHA256: ([0-9a-f]{64})$",
+                          ctc.DEFAULT_COMPOSE.read_text(), re.M).group(1)
 ATT_OVERLAY = "2" * 40
 ATT_DIGEST = "3" * 64
 ATT_POLICY = "4" * 64
@@ -1002,10 +1004,11 @@ def attested_prod_text(prod_text: str) -> str:
         re.M,
     )
     assert head, "prod tee-router block layout changed"
+    core = re.search(r"^    # image-source-commit: (\S+)$", prod_text, re.M).group(1)
     text = prod_text.replace(
         head.group(0),
         "  tee-router:\n"
-        f"    # attested-core-commit: {ATT_CORE}\n"
+        f"    # attested-core-commit: {core}\n"
         f"    # attested-overlay-commit: {ATT_OVERLAY}\n"
         f"    image: ghcr.io/malibuai/malibu-core-tee-router-attested@sha256:{ATT_DIGEST}\n",
     )
@@ -1015,10 +1018,11 @@ def attested_prod_text(prod_text: str) -> str:
         old_env,
         '      GOMEMLIMIT: "900MiB"\n'
         "      TEE_ROUTER_LISTEN: 127.0.0.1:18443\n"
-        f"      TEE_ROUTER_UPSTREAM_POLICY_SHA256: {ATT_POLICY}\n"
+        f'      TEE_ROUTER_UPSTREAM_POLICY_SHA256: "{ATT_POLICY}"\n'
         "      TEE_ROUTER_UPSTREAM_POLICY_B64: ${TEE_ROUTER_UPSTREAM_POLICY_B64:?required}\n"
         '      TEE_ROUTER_REQUIRE_ATTESTED_UPSTREAM: "true"\n',
     )
+    text = re.sub(r"^(      TEE_ROUTER_BINARY_ZDR_PROOF_SHA256: )[0-9a-f]{64}$", lambda m: m.group(1) + ATT_PROOF, text, flags=re.M)
     old_sec = "      - seccomp:/dstack/malibu-confinement/gateway-tee.seccomp.json\n"
     assert text.count(old_sec) == 1
     text = text.replace(old_sec, old_sec + "    mem_limit: 1g\n")
@@ -1069,7 +1073,17 @@ class AttestedProdTest(unittest.TestCase):
              ("ghcr.io/malibuai/malibu-core-tee-router-attested@", "ghcr.io/someone/malibu-core-tee-router-attested@"),
              "image must be ghcr.io/malibuai/malibu-core-tee-router-attested"),
             ("overlay line missing", (f"    # attested-overlay-commit: {ATT_OVERLAY}\n", ""), "attested-core-commit"),
-            ("short core commit", (f"# attested-core-commit: {ATT_CORE}", "# attested-core-commit: 1111"), "attested-core-commit"),
+            ("short core commit", ("# attested-core-commit: ", "# attested-core-commit: 1111"), "attested-core-commit"),
+            ("policy sha quoted zero", (f'"{ATT_POLICY}"', '"' + "0" * 64 + '"'), "TEE_ROUTER_UPSTREAM_POLICY_SHA256 must be"),
+            ("policy sha unquoted", (f'"{ATT_POLICY}"', "a" * 64), "TEE_ROUTER_UPSTREAM_POLICY_SHA256 must be"),
+            ("policy sha newline escape", (f'"{ATT_POLICY}"', f'"{ATT_POLICY}\\n"'), "TEE_ROUTER_UPSTREAM_POLICY_SHA256 must be"),
+            ("public zdr proof", (ATT_PROOF, STAGING_PROOF), "must be the attested binary's proof"),
+            ("router command",
+             ("    mem_limit: 1g\n", '    mem_limit: 1g\n    command: ["-require-ehbp=false"]\n'), "tee-router: keys not allowed"),
+            ("router entrypoint", ("    mem_limit: 1g\n", "    mem_limit: 1g\n    entrypoint: /bin/sh\n"), "tee-router: keys not allowed"),
+            ("registry token to caddy",
+             ("      XDG_CONFIG_HOME:", "      DSTACK_DOCKER_PASSWORD: ${DSTACK_DOCKER_PASSWORD:?required}\n      XDG_CONFIG_HOME:"),
+             "DSTACK_DOCKER_* (registry login) must not reach"),
             ("mem_limit missing", ("    mem_limit: 1g\n", ""), "mem_limit must be set"),
             ("mem_limit bad unit", ("    mem_limit: 1g\n", "    mem_limit: 1gb\n"), "mem_limit must be set"),
             ("gomemlimit too high", ('GOMEMLIMIT: "900MiB"', 'GOMEMLIMIT: "1000MiB"'), "at most 90% of mem_limit"),
@@ -1085,6 +1099,28 @@ class AttestedProdTest(unittest.TestCase):
                 self.assertIn(old, good)
                 errs = self._errs(good.replace(old, new, 1))
                 self.assertTrue(any(want in e for e in errs), errs)
+
+    def test_decoy_block_is_refused(self) -> None:
+        good = attested_prod_text(ctc.DEFAULT_PROD_COMPOSE.read_text())
+        block = ctc.ATTESTED_BLOCK_RE.search(good).group(0)
+        real = block.splitlines()[-1].split("image: ")[1]
+        decoy = block.replace(real, real[:-64] + "9" * 64)
+        # The commit lines and a decoy digest move under x-malibu-templates; the
+        # service keeps the real image, quoted, with no commit lines.
+        text = good.replace(block, f'  tee-router:\n    image: "{real}"\n')
+        self.assertEqual(text.count("\nx-malibu-templates:\n"), 1)
+        text = text.replace("\nx-malibu-templates:\n", "\nx-malibu-templates:\n" + decoy, 1)
+        doc = yaml.safe_load(text)
+        self.assertEqual(doc["services"]["tee-router"]["image"], real)
+        errs = self._errs(text)
+        self.assertTrue(any("x-malibu-templates must hold exactly" in e for e in errs), errs)
+        self.assertTrue(any("must be the service's image" in e for e in errs), errs)
+
+    def test_core_commit_must_equal_gateway_source(self) -> None:
+        good = attested_prod_text(ctc.DEFAULT_PROD_COMPOSE.read_text())
+        core = ctc.ATTESTED_BLOCK_RE.search(good).group(1)
+        errs = self._errs(good.replace(f"# attested-core-commit: {core}", "# attested-core-commit: " + "1" * 40))
+        self.assertTrue(any("must equal the gateway image-source-commit" in e for e in errs), errs)
 
     def test_half_configured_is_attested_mode(self) -> None:
         plain = ctc.DEFAULT_PROD_COMPOSE.read_text()

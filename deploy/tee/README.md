@@ -99,7 +99,8 @@ and platform fields.
   These endpoints are configured per deployment through encrypted env vars.
 - **The `tee` boundary.** tee-router decrypts EHBP requests inside the CVM
   and forwards them over TLS to `TEE_ROUTER_UPSTREAM_URL`, an env-configured
-  endpoint outside the CVM. The `tee` boundary covers EHBP decryption inside
+  endpoint outside the CVM. (The prepared attested-upstream mode replaces this
+  with a verified backend; see "Attested upstream" below.) The `tee` boundary covers EHBP decryption inside
   the CVM (pending decision-log entry in `docs/decision-log.md`).
 - The rendered `gateway.yaml` / `Caddyfile`: config-init derives them from
   the measured templates. Endpoint and model values must be a single line and
@@ -626,43 +627,98 @@ built tee-router image. Neither compose file uses this mode yet. The checkers
 accept it only for `docker-compose.prod.yaml`, and only in full:
 
 - **tee-router image:** `ghcr.io/malibuai/malibu-core-tee-router-attested@sha256:<digest>`,
-  directly below `# attested-core-commit: <40 hex>` (the malibu-core commit
-  the image was built from; `verify_app_compose.py` requires it on main's
-  first-parent chain) and `# attested-overlay-commit: <40 hex>` (the private
-  adapter commit). The package stays private. Parity with the staging file
-  covers the gateway pins only; the tee-router digest and its ZDR proof come
-  from the private build.
-- **tee-router environment, exactly:** the usual literals and hashes, plus
-  `TEE_ROUTER_UPSTREAM_POLICY_SHA256: <64 hex>` and
-  `TEE_ROUTER_REQUIRE_ATTESTED_UPSTREAM: "true"` (literals, so measured),
-  `TEE_ROUTER_UPSTREAM_POLICY_B64`, `TEE_ROUTER_UPSTREAM_API_KEY` and
-  `TEE_ROUTER_INBOUND_TOKEN` (required references), and `GOMEMLIMIT`. No
-  `TEE_ROUTER_UPSTREAM_URL`. tee-router refuses to start unless the delivered
-  policy hashes to the literal.
+  as the first lines of the tee-router service, directly below
+  `# attested-core-commit: <40 hex>` and `# attested-overlay-commit: <40 hex>`.
+  Each of these three strings appears exactly once in the file.
+  - The core commit is the malibu-core commit the image was built from. It
+    must equal the gateway's `image-source-commit`: both images come from one
+    reviewed commit, so the gateway that enforces `tee_sealed_only` is the one
+    deployed. `verify_app_compose.py` also requires that commit to contain
+    `gateway/internal/attestedupstream`.
+  - The overlay commit is the private adapter commit.
+  - The package stays private. Parity with the staging file covers the
+    gateway pins only.
+  - `TEE_ROUTER_BINARY_ZDR_PROOF_SHA256` is the proof of the attested binary,
+    from the private build. It must differ from the public tee-router's.
+- **tee-router environment, exactly:**
+  - the usual literals and hashes;
+  - `TEE_ROUTER_UPSTREAM_POLICY_SHA256: "<64 hex>"` (quoted) and
+    `TEE_ROUTER_REQUIRE_ATTESTED_UPSTREAM: "true"`, both literals and so
+    measured;
+  - `TEE_ROUTER_UPSTREAM_POLICY_B64`, `TEE_ROUTER_UPSTREAM_API_KEY` and
+    `TEE_ROUTER_INBOUND_TOKEN`, as required references;
+  - `GOMEMLIMIT`.
+
+  There is no `TEE_ROUTER_UPSTREAM_URL`. tee-router refuses to start unless
+  the delivered policy hashes to the literal. Like staging, the prod services
+  may set only the allowed compose keys; tee-router never gets `command`,
+  `entrypoint` or `env_file`.
 - **Memory:** `mem_limit` on tee-router, with `GOMEMLIMIT` at most 90 % of it.
 - **Gateway:** `features.ehbp.tee_sealed_only: true` in the gateway template,
   so a `-tee` model is served only sealed. The checker refuses that flag
   without the attested tee-router.
-- **Registry login:** `pre-launch.sh` may carry the registry-login block
-  (`check_tee_compose.py --print-expected pre-launch-registry-login`) only
-  while the prod file is in this mode. It logs in to `ghcr.io` with the
-  encrypted `DSTACK_DOCKER_REGISTRY`, `DSTACK_DOCKER_USERNAME` and
-  `DSTACK_DOCKER_PASSWORD` (a read-only token); `verify_app_compose.py`
-  allows those three names in `allowed_envs` only with that block.
+- **Registry login:**
+  - `pre-launch.sh` may carry the registry-login block
+    (`check_tee_compose.py --print-expected pre-launch-registry-login`) only
+    while the prod file is in this mode.
+  - The block logs in to `ghcr.io` with the encrypted
+    `DSTACK_DOCKER_REGISTRY`, `DSTACK_DOCKER_USERNAME` and
+    `DSTACK_DOCKER_PASSWORD`, then unsets them. Use a read-only token.
+  - A failed login is only a warning: an image already on the CVM still
+    starts, and a missing one fails at pull time.
+  - `verify_app_compose.py --target prod` allows those three names in
+    `allowed_envs` only with that block and an attested prod file. No compose
+    service may reference them.
+  - The token's lifetime bounds how long the CVM can pull: note its expiry,
+    and rotate it in the encrypted env before then.
 
 Measured: the policy hash, the image digest and both commits. Not measured:
-the policy bytes, the backend credential and the registry token (encrypted
-env). Whoever holds the policy bytes checks them against the hash; whoever has
-read access to the adapter repository can rebuild the image and compare the
-digest.
+the policy bytes, the backend credential and the registry token, which are
+all encrypted env values. Whoever holds the policy bytes checks them against
+the hash. The tee-router image is not publicly reproducible: anyone with read
+access to the adapter repository can rebuild it with its `build.sh` and
+compare the digest. For an attested prod file, "Verifying a deployment"
+differs:
+- prod's gateway pins, not its tee-router pins, equal staging's;
+- `check-public` covers the gateway only.
 
-Cutover, in one PR and one redeploy: build and push the private image, write
-the policy and its hash, switch the prod tee-router block and the gateway flag
-as above, regenerate `pre-launch.sh` with the login block, then deploy with
-the new encrypted values (`TEE_ROUTER_UPSTREAM_POLICY_B64` and the three
-registry values added, `TEE_ROUTER_UPSTREAM_URL` removed). Before that, run
-the adapter's live check against the backend: if no instance passes the
-policy, every sealed request would fail with `upstream_attestation_failed`.
+Before the cutover:
+
+1. Run the adapter's live check against the backend. If no instance passes
+   the policy, every sealed request would fail with
+   `upstream_attestation_failed`.
+2. List the callers that send plaintext or use `/v1/responses` or
+   `/v1/messages` with a `-tee` model, and move them. After the cutover:
+   - a `-tee` model is served only sealed, and only on `/v1/chat/completions`;
+   - other routes get 400 `enclave_cache_route_unsupported`;
+   - plaintext gets 400 `ehbp_required`;
+   - models outside the policy get `model_not_allowed`.
+3. Rehearse the cutover branch's prod compose on a throwaway CVM with
+   neutralized env values. This first proves the registry login (dstack must
+   pass the encrypted values to the pre-launch script), the private pull,
+   the policy-hash match, the memory limits and the adapter under the
+   seccomp profile.
+4. Pull the private image once with the read-only token.
+
+Cutover, in one PR:
+- build and push the private image from the commit the gateway is repinned
+  to;
+- write the policy and its hash;
+- switch the prod tee-router block and the gateway flag as above;
+- regenerate `pre-launch.sh` with the login block.
+
+Then deploy prod with the new encrypted values: add
+`TEE_ROUTER_UPSTREAM_POLICY_B64` and the three registry values, and remove
+`TEE_ROUTER_UPSTREAM_URL`. `pre-launch.sh` is shared, so staging's
+`compose_hash` changes too: authorize and redeploy staging as well, or its
+verification fails until then.
+
+Rollback is a new PR, not a toggle: the flag and the policy are measured. Revert
+the prod file and `pre-launch.sh` to the plain form, whose tee-router pins
+must again equal staging's. Restore `TEE_ROUTER_UPSTREAM_URL` and drop the
+policy and registry values from the encrypted env. Otherwise `compose up`
+refuses the missing required reference, or `allowed_envs` no longer
+verifies.
 
 ## Known limits
 

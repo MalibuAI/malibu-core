@@ -141,6 +141,13 @@ func Open(bundle []byte) (*Envelope, error) {
 	if err := validateEnvelope(&env); err != nil {
 		return nil, err
 	}
+	// Byte-exact: the bundle must be what Seal writes for these values, so a
+	// case-variant or duplicate key, reordering or extra whitespace cannot
+	// make another JSON reader see different values from the ones checked.
+	canon, err := json.Marshal(env)
+	if err != nil || !bytes.Equal(canon, bundle) {
+		return nil, errors.New("evidence: bundle is not in canonical form")
+	}
 	return &env, nil
 }
 

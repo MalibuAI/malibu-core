@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
@@ -138,7 +137,12 @@ func (tr *teeRouter) doAttested(w http.ResponseWriter, r *http.Request, prepared
 			writeJSONError(w, http.StatusBadGateway, "api_error", "upstream_attestation_failed", "No attested inference backend is available")
 			return nil, nil, false
 		}
-		if errors.Is(err, context.Canceled) {
+		if errors.Is(err, attestedupstream.ErrRequestRefused) {
+			writeJSONError(w, http.StatusBadRequest, "invalid_request_error", "upstream_rejected", "Request rejected by the inference backend")
+			return nil, nil, false
+		}
+		if r.Context().Err() != nil {
+			// The client went away; nothing is billed or relayed.
 			return nil, nil, false
 		}
 		tr.logger.Warn("tee-router: attested upstream failed", "err", err)
@@ -300,6 +304,12 @@ func withoutEvidenceField(raw []byte) ([]byte, bool) {
 	if err := json.Unmarshal(raw, &obj); err != nil || obj == nil {
 		return raw, false
 	}
+	defer func() {
+		for k, v := range obj {
+			clear(v)
+			delete(obj, k)
+		}
+	}()
 	if !dropEvidenceKeys(obj) {
 		return raw, false
 	}

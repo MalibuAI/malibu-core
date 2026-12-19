@@ -315,6 +315,10 @@ func (s *Server) rejectRelayBlindEnvelopeIfRequired(w http.ResponseWriter, r *ht
 	// A -tee or TEE-routed model is served only sealed to its TEE route,
 	// never relay-blind to the provider fleet (malibu-core#18).
 	if s.modelRequiresSealedTEE(r.Context(), env.Model) {
+		if err := s.recordRelayBlindRequiredAudit(r, accountID, walletSessionID, endpointFamily, env, body, errCodeEHBPRequired); err != nil {
+			writeError(w, http.StatusInternalServerError, "server_error", "internal_error", "Could not record relay-blind required-mode audit")
+			return true
+		}
 		writeEHBPRequired(w)
 		return true
 	}

@@ -17,6 +17,13 @@ import (
 // verification. Nothing was sent to the backend.
 var ErrNoAttestedInstance = errors.New("attestedupstream: no backend instance passed attestation")
 
+// ErrRequestRefused is returned (wrapped) when the adapter refuses the
+// request itself as malformed for this upstream. tee-router answers 400, so a
+// buyer-shaped refusal never counts as a backend failure. An adapter SHOULD
+// refuse before discovery or attestation; a Response with a 400 status is
+// equivalent.
+var ErrRequestRefused = errors.New("attestedupstream: request refused by the upstream adapter")
+
 // Request is one inference request, already prepared by tee-router.
 type Request struct {
 	// Path is the OpenAI-compatible path, e.g. /v1/chat/completions.

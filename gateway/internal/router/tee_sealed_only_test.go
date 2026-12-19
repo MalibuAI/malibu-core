@@ -735,7 +735,7 @@ func TestIdlessDedupeNeverSeesTEERequests(t *testing.T) {
 // fleet is reached: it would bypass the TEE route.
 func TestRelayBlindEnvelopeForTEEModelRefused(t *testing.T) {
 	dispatchCalls := 0
-	h, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(cfg *config.Config) {
+	h, store, dbPath, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(cfg *config.Config) {
 		cfg.Features.RelayBlindRequests.Enabled = true
 		cfg.Features.EHBP.Enabled = true
 		cfg.Features.EHBP.TEESealedOnly = true
@@ -754,5 +754,11 @@ func TestRelayBlindEnvelopeForTEEModelRefused(t *testing.T) {
 	assertErrorCode(t, resp.Body.String(), errCodeEHBPRequired)
 	if dispatchCalls != 0 {
 		t.Fatalf("dispatch calls=%d", dispatchCalls)
+	}
+	if got := countAuditEvents(t, dbPath, "relay_blind_required_rejected"); got != 1 {
+		t.Fatalf("audit rows=%d want 1", got)
+	}
+	if payload := relayBlindAuditPayload(t, dbPath, "relay_blind_required_rejected"); !strings.Contains(payload, `"reason_code":"`+errCodeEHBPRequired+`"`) {
+		t.Fatalf("audit payload %s", payload)
 	}
 }

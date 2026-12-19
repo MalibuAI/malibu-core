@@ -138,6 +138,10 @@ func TestSealIsDeterministicAndValidated(t *testing.T) {
 		"trailing": string(a.Bundle) + "{}",
 		"unknown":  strings.Replace(string(a.Bundle), `{"v":1,`, `{"v":1,"extra":1,`, 1),
 		"array":    "[]",
+		"dupkey":   strings.Replace(string(a.Bundle), `{"v":1,`, `{"v":1,"v":1,`, 1),
+		"casekey":  strings.Replace(string(a.Bundle), `"expires_at":`, `"Expires_At":`, 1),
+		"spaced":   string(a.Bundle) + " ",
+		"indented": strings.Replace(string(a.Bundle), `{"v":1,`, `{ "v":1,`, 1),
 		"empty":    "",
 	} {
 		if _, err := Open([]byte(raw)); err == nil {

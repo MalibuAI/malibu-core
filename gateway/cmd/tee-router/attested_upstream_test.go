@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -118,6 +119,8 @@ func (fakeAttested) Do(_ context.Context, req *attestedupstream.Request) (*attes
 			bad = &attestedupstream.Evidence{Bundle: raw, Digest: sha256.Sum256(raw)}
 		}
 		return &attestedupstream.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"id":"x"}`)), Evidence: bad}, nil
+	case "refused":
+		return nil, fmt.Errorf("adapter: %w", attestedupstream.ErrRequestRefused)
 	case "relay400", "relay401":
 		code := 400
 		if fakeAttestedState.mode == "relay401" {
@@ -394,7 +397,7 @@ func TestAttestedUpstreamServesWithEvidence(t *testing.T) {
 
 	// A request-shaped backend refusal stays a 4xx (the gateway relays it
 	// without counting a backend failure); a 401 means our access is broken.
-	for mode, want := range map[string]int{"relay400": http.StatusBadRequest, "relay401": http.StatusBadGateway} {
+	for mode, want := range map[string]int{"relay400": http.StatusBadRequest, "relay401": http.StatusBadGateway, "refused": http.StatusBadRequest} {
 		setFakeMode(mode)
 		resp, body = post(`{"model":"backend-model","messages":[]}`)
 		if resp.StatusCode != want || strings.Contains(string(body), "relay says") || resp.Header.Get(headerUpstreamEvidence) != "" {

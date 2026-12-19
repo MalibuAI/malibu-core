@@ -438,8 +438,9 @@ selector, so the quote it checks binds the key it encrypts to. The SDKs'
      routes get `400` `enclave_cache_route_unsupported` before the backend is
      reached, so they never count against the shared breaker. A model outside
      the policy gets `400` `model_not_allowed`. Only an upstream `200` is
-     attested content. An upstream `400`, `413`, `415` or `422` becomes `400`
-     (same status) `upstream_rejected`; `429` and `5xx` keep their status
+     attested content. An upstream `400`, `413`, `415` or `422` keeps its
+     status with code `upstream_rejected`, as does an adapter's refusal of
+     the request itself (`400`); `429` and `5xx` keep their status
      (`upstream_error`); every other status becomes `502` `upstream_error`.
      Error bodies are generic, never the backend's, and an error never
      carries evidence or the attestation headers.
@@ -453,7 +454,9 @@ selector, so the quote it checks binds the key it encrypts to. The SDKs'
      status; `tee-router` MUST refuse `Revoked` and `OutOfDate*`. Before
      using a bundle `tee-router` MUST re-parse and re-validate the exact
      bytes it will serve and check `policy_sha256` against the loaded
-     policy, the validity window and the 30-minute bound. Clients MUST hash
+     policy, the validity window and the 30-minute bound, and MUST refuse a
+     bundle that is not byte-identical to the canonical encoding of what it
+     parsed (no duplicate or case-variant keys). Clients MUST hash
      the bytes they receive and MUST ignore unknown envelope fields; `v`
      changes only on a semantic break.
   5. **Binding to the response.** `tee-router` MUST write the bundle digest
@@ -461,8 +464,8 @@ selector, so the quote it checks binds the key it encrypts to. The SDKs'
      the first SSE event is the comment line
      `: malibu-upstream-evidence sha256:<hex>`; for JSON, the top-level field
      `malibu_upstream_evidence` (every key equal to it under Unicode case
-     folding is removed first). In every mode, including plain, `tee-router`
-     MUST drop an SSE comment carrying the marker (lines split on LF, CRLF
+     folding is removed first). For every EHBP-sealed response, in attested and
+     plain mode, `tee-router` MUST drop an SSE comment carrying the marker (lines split on LF, CRLF
      or a bare CR; a leading BOM removed) and remove the JSON field from an
      upstream body. A client that requires an attested upstream MUST use
      only the first SSE event, MUST parse the JSON field with an exact,

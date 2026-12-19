@@ -18,7 +18,7 @@ import (
 //	POST  /admin/partners                       create
 //	PATCH /admin/partners/{code}                change terms
 //	GET   /admin/partners/{code}/statement      funnel + monthly share
-//	POST  /admin/partners/{code}/reconcile      attribute new accounts now
+//	POST  /admin/partners/{code}/reconcile      attribute new accounts now (all partners)
 //	POST  /admin/partners/{code}/payouts        record a manual payout
 const AdminPartnersPath = "/admin/partners"
 
@@ -136,7 +136,7 @@ func (h *PartnersAdminHandler) fail(w http.ResponseWriter, err error, op string)
 	case errors.Is(err, billing.ErrPartnerPayoutExists):
 		writeError(w, http.StatusConflict, "invalid_request_error", "payout_exists", "A payout for that month is already recorded")
 	case errors.Is(err, billing.ErrPartnerNotPayable):
-		writeError(w, http.StatusConflict, "invalid_request_error", "not_payable", "That month is not payable yet, or the amount exceeds the balance due")
+		writeError(w, http.StatusConflict, "invalid_request_error", "not_payable", "That month is not payable yet, or the amount is not its net share (capped at the balance due)")
 	default:
 		h.deps.Logger.Warn().Err(err).Str("op", op).Msg("partner admin request failed")
 		writeError(w, http.StatusServiceUnavailable, "server_error", "partners_failed", "Partner request failed")

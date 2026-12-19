@@ -380,3 +380,44 @@ func TestPartnerEnabledSinceAndVanity(t *testing.T) {
 		t.Fatal("enabled_since floor not applied")
 	}
 }
+
+func TestPartnerPayoutSettlesOneMonthExactly(t *testing.T) {
+	s, ctx, now := pSetup(t) // 2026-12-17
+	pCreate(t, s, "botco", "pa", 2000, 365, now)
+	pSubRef(t, s, "u1", "s1", "botco", now)
+	uMint(t, s, uInv("i1", "s1", "u1", "p1", now), uMn(now, 1))
+	uMint(t, s, uInv("i2", "s1", "u1", "p2", uDy(now, 30)), uDy(now, 30))
+	pRec(t, s, uMn(now, 2))
+	late := time.Date(2027, 5, 1, 0, 0, 0, 0, time.UTC) // Dec and Jan both payable
+	if st := pStmt(t, s, "botco", late); st.BalanceDueCents != 1160 {
+		t.Fatal(st.BalanceDueCents)
+	}
+	for _, amt := range []int64{1160, 100} {
+		if _, err := s.RecordPartnerPayout(ctx, "botco", "2026-12", amt, "wire-x", 60, late); !errors.Is(err, ErrPartnerNotPayable) {
+			t.Fatal("combined or partial payout accepted", amt, err)
+		}
+	}
+	_, err := s.RecordPartnerPayout(ctx, "botco", "2026-12", 580, "wire-1", 60, late)
+	ok(t, err)
+	st, err := s.RecordPartnerPayout(ctx, "botco", "2027-01", 580, "wire-2", 60, late)
+	if err != nil || st.BalanceDueCents != 0 || st.PaidCents != 1160 {
+		t.Fatal(st, err)
+	}
+}
+
+func TestUnlimitedUpsertKeepsAttribution(t *testing.T) {
+	s, ctx, now := pSetup(t)
+	w := UnlimitedSubscriptionWrite{AccountID: "u1", StripeSubscriptionID: "s1", StripeCustomerID: "cus_u1", Mode: "monthly", Agents: 1, Status: "active", Src: "hero", ReferralCode: "first"}
+	ok(t, s.UpsertUnlimitedSubscription(ctx, w, now))
+	w.Src, w.ReferralCode = "other", "second"
+	ok(t, s.UpsertUnlimitedSubscription(ctx, w, uMn(now, 1)))
+	if uQ(t, s, `SELECT COUNT(*) FROM unlimited_subscriptions WHERE stripe_subscription_id='s1' AND attribution_src='hero' AND referral_code='first'`) != 1 {
+		t.Fatal("non-empty attribution overwritten")
+	}
+	// A row created empty (invoice.paid first) is filled by the later upsert.
+	uMint(t, s, uInv("i2", "s2", "u2", "p2", now), now)
+	ok(t, s.UpsertUnlimitedSubscription(ctx, UnlimitedSubscriptionWrite{AccountID: "u2", StripeSubscriptionID: "s2", StripeCustomerID: "cus_u2", Mode: "monthly", Agents: 1, Status: "active", ReferralCode: "botco"}, uMn(now, 1)))
+	if uQ(t, s, `SELECT COUNT(*) FROM unlimited_subscriptions WHERE stripe_subscription_id='s2' AND referral_code='botco'`) != 1 {
+		t.Fatal("empty attribution not filled")
+	}
+}

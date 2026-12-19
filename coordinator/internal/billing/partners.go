@@ -842,8 +842,9 @@ SELECT
 		Scan(&f.Attributed, &f.Blocked, &f.Trials, &f.PaidAccounts, &f.ActiveAccounts)
 }
 
-// RecordPartnerPayout records a manual payout for one payable month. The
-// amount may not exceed the balance due, and each month is paid once.
+// RecordPartnerPayout records a manual payout settling one payable month. The
+// amount must equal the month's net share, or the balance due if lower; each
+// month is paid once.
 func (s *Store) RecordPartnerPayout(ctx context.Context, code, month string, amountCents int64, reference string, payableAfterDays int, now time.Time) (PartnerStatement, error) {
 	now = utcNow(now)
 	month, reference = strings.TrimSpace(month), strings.TrimSpace(reference)
@@ -858,16 +859,21 @@ func (s *Store) RecordPartnerPayout(ctx context.Context, code, month string, amo
 		if !st.Partner.Enabled {
 			return ErrPartnerDisabled
 		}
-		payable := false
+		// A payout settles one payable month in full: its net share, or the
+		// balance due if that is lower (clawbacks owed back). No partial or
+		// combined payouts, so per-month status stays exact.
+		var due int64 = -1
 		for _, m := range st.Months {
 			if m.Month == month {
 				if m.Status == "paid" {
 					return ErrPartnerPayoutExists
 				}
-				payable = m.Status == "payable"
+				if m.Status == "payable" {
+					due = min(m.NetShareCents, st.BalanceDueCents)
+				}
 			}
 		}
-		if !payable || amountCents > st.BalanceDueCents {
+		if due <= 0 || amountCents != due {
 			return ErrPartnerNotPayable
 		}
 		if _, err := conn.ExecContext(ctx, `INSERT INTO partner_payouts (partner_code, month, amount_cents, reference, created_at_utc) VALUES (?,?,?,?,?)`,

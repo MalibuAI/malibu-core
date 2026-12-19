@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
@@ -352,6 +353,9 @@ func stripeSignatureFresh(header string, now time.Time) bool {
 // retries it.
 func (s *Server) writeStripeWebhookUnavailable(w http.ResponseWriter, raw []byte, sigHeader string) {
 	if stripeEventType(raw) == "invoice.created" && stripeSignatureFresh(sigHeader, s.now()) {
+		// Logged so a coordinator outage or bug masked by this ack is
+		// alertable (SPEC-005 I.11).
+		slog.Warn("stripe webhook: invoice.created acknowledged without the coordinator", "reason", "coordinator_unavailable")
 		writeJSON(w, http.StatusOK, map[string]any{"received": true, "deferred": true})
 		return
 	}

@@ -103,6 +103,9 @@ func hashPage(h hash.Hash, pgno int, data []byte) {
 	h.Write(data[100:])
 }
 
+// lockBytePage is the page that holds SQLite's lock bytes (offset 1 GiB).
+func lockBytePage(pageSize int) int { return (1 << 30 / pageSize) + 1 }
+
 // queryer is the part of *sql.Conn and *sql.Tx this package reads through.
 type queryer interface {
 	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)

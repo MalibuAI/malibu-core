@@ -1,7 +1,10 @@
 package replica
 
 import (
+	"context"
 	"crypto/rand"
+	"database/sql"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -12,9 +15,13 @@ import (
 )
 
 // IdentitySuffix names the file next to a primary's database that holds the
-// database's replication identity: a random ID, made once, and a generation
-// the primary bumps every time it starts serving. A promotion (a later
-// phase) must write it from the copy's marker, with a higher generation.
+// database's replication identity: a random ID, a generation the primary
+// bumps every time it starts serving, and the epoch of that start. The epoch
+// is also written into the database header (PRAGMA application_id), which
+// ties the file to the database: when the two disagree (the database was
+// replaced, reset, imported or restored without the file), the primary makes
+// a new ID, and every standby refuses it. A promotion (a later phase) must
+// write this file from the copy's marker, with a higher generation.
 const IdentitySuffix = ".replica-source"
 
 // ErrSourceChanged means the source serves a database with another identity
@@ -30,48 +37,67 @@ var ErrSourceStale = errors.New("replica: source generation is older than the co
 // ErrBusy means another pass already holds the copy's lock.
 var ErrBusy = errors.New("replica: another pass is running on this copy")
 
+// ErrRefused means this copy refused a source earlier (ErrSourceChanged or
+// ErrSourceStale) and stays refused until an operator deletes the copy and
+// its marker files to reseed it.
+var ErrRefused = errors.New("replica: this copy refused its source earlier; an operator must reseed it")
+
 // Identity is a database's replication identity.
 type Identity struct {
 	ID         [16]byte
 	Generation uint64
+	Epoch      uint32
 }
 
-type identityFile struct {
+// record is the identity file of a primary and the marker of a copy.
+type record struct {
 	Version    int    `json:"v"`
 	ID         string `json:"id"`
 	Generation uint64 `json:"generation"`
+	Epoch      uint32 `json:"epoch"`
+	// Copy only.
+	Refused    string `json:"refused,omitempty"`
+	VerifiedAt string `json:"verified_at,omitempty"`
 }
 
 func (i Identity) String() string {
 	return fmt.Sprintf("%s/%d", hex.EncodeToString(i.ID[:])[:12], i.Generation)
 }
 
-func parseIdentity(raw []byte) (Identity, bool, error) {
-	var f identityFile
-	if err := json.Unmarshal(raw, &f); err != nil || f.Version != 1 {
-		return Identity{}, false, errors.New("replica: unreadable identity record")
+func parseRecord(raw []byte) (record, Identity, bool, error) {
+	var r record
+	if err := json.Unmarshal(raw, &r); err != nil || r.Version != 1 {
+		return r, Identity{}, false, errors.New("replica: unreadable identity record")
 	}
-	if f.ID == "" {
-		return Identity{}, false, nil
+	if r.ID == "" {
+		return r, Identity{}, false, nil
 	}
-	b, err := hex.DecodeString(f.ID)
-	if err != nil || len(b) != 16 {
-		return Identity{}, false, errors.New("replica: unreadable identity record")
+	b, err := hex.DecodeString(r.ID)
+	if err != nil || len(b) != 16 || r.Generation == 0 || r.Epoch == 0 {
+		return r, Identity{}, false, errors.New("replica: unreadable identity record")
 	}
 	var id Identity
 	copy(id.ID[:], b)
-	id.Generation = f.Generation
-	return id, true, nil
+	id.Generation, id.Epoch = r.Generation, r.Epoch
+	return r, id, true, nil
 }
 
-func encodeIdentity(id Identity, known bool) []byte {
-	f := identityFile{Version: 1}
+func parseIdentity(raw []byte) (Identity, bool, error) {
+	_, id, known, err := parseRecord(raw)
+	return id, known, err
+}
+
+func encodeRecord(r record, id Identity, known bool) []byte {
+	r.Version = 1
+	r.ID, r.Generation, r.Epoch = "", 0, 0
 	if known {
-		f.ID, f.Generation = hex.EncodeToString(id.ID[:]), id.Generation
+		r.ID, r.Generation, r.Epoch = hex.EncodeToString(id.ID[:]), id.Generation, id.Epoch
 	}
-	b, _ := json.Marshal(f)
+	b, _ := json.Marshal(r)
 	return append(b, '\n')
 }
+
+func encodeIdentity(id Identity, known bool) []byte { return encodeRecord(record{}, id, known) }
 
 // writeFileAtomic replaces path with data: temp file, fsync, rename, fsync
 // of the directory.
@@ -103,31 +129,61 @@ func writeFileAtomic(path string, data []byte) error {
 	return d.Sync()
 }
 
-// StartGeneration loads the identity of the primary database at dbPath
-// (making one on first use) and bumps its generation. A primary calls it
-// once per start, before serving any pass.
-func StartGeneration(dbPath string) (Identity, error) {
+// StartGeneration loads the identity of the primary database at dbPath and
+// starts a new generation: a new random epoch is written into the database
+// header, then the file. renewed reports that a new ID was made because the
+// file was missing or did not match the database. A primary calls it once
+// per start, after the database exists and before serving any pass.
+func StartGeneration(ctx context.Context, dbPath string) (id Identity, renewed bool, err error) {
 	path := dbPath + IdentitySuffix
-	var id Identity
+	db, err := sql.Open("sqlite", writableDSN(dbPath))
+	if err != nil {
+		return Identity{}, false, err
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	var header int64
+	if err := db.QueryRowContext(ctx, `PRAGMA application_id`).Scan(&header); err != nil {
+		return Identity{}, false, fmt.Errorf("replica: read database epoch: %w", err)
+	}
 	raw, err := os.ReadFile(path)
 	switch {
 	case err == nil:
 		var known bool
 		if id, known, err = parseIdentity(raw); err != nil || !known {
-			return Identity{}, fmt.Errorf("%s: unreadable identity record", path)
+			return Identity{}, false, fmt.Errorf("%s: unreadable identity record", path)
+		}
+		if uint32(header) != id.Epoch {
+			renewed = true
 		}
 	case errors.Is(err, os.ErrNotExist):
-		if _, err := rand.Read(id.ID[:]); err != nil {
-			return Identity{}, err
-		}
+		renewed = true
 	default:
-		return Identity{}, err
+		return Identity{}, false, err
+	}
+	if renewed {
+		if _, err := rand.Read(id.ID[:]); err != nil {
+			return Identity{}, false, err
+		}
+	}
+	for id.Epoch == 0 || id.Epoch == uint32(header) {
+		var b [4]byte
+		if _, err := rand.Read(b[:]); err != nil {
+			return Identity{}, false, err
+		}
+		// application_id is a signed 32-bit header field; keep it positive.
+		id.Epoch = binary.BigEndian.Uint32(b[:]) & 0x7fffffff
 	}
 	id.Generation++
-	if err := writeFileAtomic(path, encodeIdentity(id, true)); err != nil {
-		return Identity{}, err
+	// Database first: if the file write then fails, the two disagree and
+	// the next start makes a new ID (refused by standbys), never a reuse.
+	if _, err := db.ExecContext(ctx, fmt.Sprintf(`PRAGMA application_id = %d`, id.Epoch)); err != nil {
+		return Identity{}, false, fmt.Errorf("replica: write database epoch: %w", err)
 	}
-	return id, nil
+	if err := writeFileAtomic(path, encodeIdentity(id, true)); err != nil {
+		return Identity{}, false, err
+	}
+	return id, renewed, nil
 }
 
 // lockCopy takes the exclusive lock of the copy at path, without waiting.

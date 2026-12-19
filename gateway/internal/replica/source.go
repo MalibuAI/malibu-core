@@ -23,7 +23,7 @@ import (
 // Response (binary):
 //
 //	magic "MGPR", uint16 version,
-//	16-byte source database ID, uint64 source generation,
+//	16-byte source database ID, uint64 source generation, uint32 epoch,
 //	uint32 page_size, uint32 page_count, uint32 block_pages, uint32 n_hashes,
 //	n_hashes x 32-byte block hashes (the source snapshot),
 //	frames: uint32 pgno (> 0) + page_size bytes, in strictly increasing pgno,
@@ -35,7 +35,7 @@ import (
 var wireMagic = [4]byte{'M', 'G', 'P', 'R'}
 
 // wireHeaderBytes is the fixed part of the response header.
-const wireHeaderBytes = 4 + 2 + 16 + 8 + 4*4
+const wireHeaderBytes = 4 + 2 + 16 + 8 + 4 + 4*4
 
 // MaxRequestBytes bounds a sync request (the hash list of a MaxPageCount
 // database at one-page blocks would not fit; block_pages must be large enough).
@@ -108,6 +108,17 @@ type Source struct {
 	path string
 	id   Identity
 	mu   sync.Mutex
+
+	// A read-only connection kept across passes (it holds no lock between
+	// them) and the manifest of the last pass: PRAGMA data_version on the
+	// same connection changes whenever another connection has committed,
+	// so an unchanged database is not hashed again.
+	db         *sql.DB
+	conn       *sql.Conn
+	cached     Manifest
+	cachedVer  int64
+	haveCache  bool
+	fullHashes int // manifests computed (for tests)
 }
 
 // NewSource returns a Source for the SQLite database at path, serving it
@@ -129,20 +140,67 @@ func (s *Source) Serve(ctx context.Context, w io.Writer, blockPages int, theirs 
 		return ErrSourceBusy
 	}
 	defer s.mu.Unlock()
-	db, err := sql.Open("sqlite", readOnlyDSN(s.path))
-	if err != nil {
-		return err
+	err := s.serve(ctx, w, blockPages, theirs)
+	if err != nil && !errors.Is(err, ErrEmptySource) {
+		s.closeConn() // reopen, and rehash, on the next pass
 	}
-	defer db.Close()
-	db.SetMaxOpenConns(1)
-	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	return err
+}
+
+// Close releases the source's connection.
+func (s *Source) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.closeConn()
+	return nil
+}
+
+func (s *Source) closeConn() {
+	if s.conn != nil {
+		_ = s.conn.Close()
+	}
+	if s.db != nil {
+		_ = s.db.Close()
+	}
+	s.db, s.conn, s.haveCache = nil, nil, false
+}
+
+func (s *Source) serve(ctx context.Context, w io.Writer, blockPages int, theirs [][sha256.Size]byte) error {
+	if s.conn == nil {
+		db, err := sql.Open("sqlite", readOnlyDSN(s.path))
+		if err != nil {
+			return err
+		}
+		db.SetMaxOpenConns(1)
+		conn, err := db.Conn(ctx)
+		if err != nil {
+			_ = db.Close()
+			return err
+		}
+		s.db, s.conn, s.haveCache = db, conn, false
+	}
+	tx, err := s.conn.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return fmt.Errorf("replica: begin snapshot: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
-	ours, err := readManifest(ctx, tx, blockPages)
+	size, count, err := pageGeometry(ctx, tx) // starts the snapshot
 	if err != nil {
 		return err
+	}
+	var ver int64
+	if err := tx.QueryRowContext(ctx, `PRAGMA data_version`).Scan(&ver); err != nil {
+		return fmt.Errorf("replica: read data_version: %w", err)
+	}
+	var ours Manifest
+	if s.haveCache && ver == s.cachedVer && s.cached.BlockPages == blockPages && s.cached.PageSize == size && s.cached.PageCount == count {
+		ours = s.cached
+	} else {
+		if ours, err = readManifest(ctx, tx, blockPages); err != nil {
+			return err
+		}
+		s.fullHashes++
+		s.cached, s.cachedVer, s.haveCache = ours, ver, true
 	}
 	if ours.PageCount == 0 {
 		return ErrEmptySource
@@ -153,6 +211,7 @@ func (s *Source) Serve(ctx context.Context, w io.Writer, blockPages int, theirs 
 	hdr = binary.BigEndian.AppendUint16(hdr, ProtocolVersion)
 	hdr = append(hdr, s.id.ID[:]...)
 	hdr = binary.BigEndian.AppendUint64(hdr, s.id.Generation)
+	hdr = binary.BigEndian.AppendUint32(hdr, s.id.Epoch)
 	hdr = binary.BigEndian.AppendUint32(hdr, uint32(ours.PageSize))
 	hdr = binary.BigEndian.AppendUint32(hdr, uint32(ours.PageCount))
 	hdr = binary.BigEndian.AppendUint32(hdr, uint32(ours.BlockPages))

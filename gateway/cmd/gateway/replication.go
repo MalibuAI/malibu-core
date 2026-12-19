@@ -14,7 +14,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/augstar/macprovider-gateway/internal/config"
@@ -44,7 +43,9 @@ const (
 	minReplicationInterval     = 5 * time.Second
 	maxReplicationInterval     = time.Hour
 	// replicaPassTimeout bounds one pass (a first seed of a large database
-	// included); a pass that runs out rolls back and the next one resumes.
+	// included). A pass is one write transaction: one that runs out rolls
+	// back entirely, and the next pass starts over. A first seed must
+	// therefore fit in this time.
 	replicaPassTimeout = 30 * time.Minute
 )
 
@@ -170,37 +171,6 @@ func validateReplicationRole(o replicationOptions, instanceName string) error {
 	return nil
 }
 
-// maxPeerConns caps the primary's open peer connections (one pass per
-// database at a time is all a standby needs).
-const maxPeerConns = 8
-
-type limitListener struct {
-	net.Listener
-	sem chan struct{}
-}
-
-type limitConn struct {
-	net.Conn
-	once    sync.Once
-	release func()
-}
-
-func (c *limitConn) Close() error {
-	err := c.Conn.Close()
-	c.once.Do(c.release)
-	return err
-}
-
-func (l *limitListener) Accept() (net.Conn, error) {
-	l.sem <- struct{}{}
-	c, err := l.Listener.Accept()
-	if err != nil {
-		<-l.sem
-		return nil, err
-	}
-	return &limitConn{Conn: c, release: func() { <-l.sem }}, nil
-}
-
 // startPeerServer starts the primary's peer listener. The caller closes it.
 func startPeerServer(o replicationOptions, dbs map[string]string) (*http.Server, error) {
 	id, err := replica.NewPeerIdentity(o.Seed)
@@ -209,21 +179,26 @@ func startPeerServer(o replicationOptions, dbs map[string]string) (*http.Server,
 	}
 	sources := make(map[string]*replica.Source, len(dbs))
 	for name, path := range dbs {
-		sid, err := replica.StartGeneration(path)
+		sid, renewed, err := replica.StartGeneration(context.Background(), path)
 		if err != nil {
 			return nil, fmt.Errorf("%s database identity: %w", name, err)
 		}
 		sources[name] = replica.NewSource(path, sid)
+		if renewed {
+			// A standby that followed an earlier identity refuses this one.
+			slog.Warn("replication primary: new database identity (identity file missing or not matching the database)", "db", name, "identity", sid.String())
+		}
 		slog.Info("replication primary: serving", "db", name, "identity", sid.String())
 	}
-	tcp, err := net.Listen("tcp", o.PeerListen)
+	// Authenticated work is bounded by the sources (one pass per database
+	// at a time); unauthenticated connections get the handshake timeout.
+	ln, err := net.Listen("tcp", o.PeerListen)
 	if err != nil {
 		return nil, fmt.Errorf("peer listener %s: %w", o.PeerListen, err)
 	}
-	ln := &limitListener{Listener: tcp, sem: make(chan struct{}, maxPeerConns)}
 	srv := &http.Server{
 		Handler:           replica.Handler(sources),
-		ReadHeaderTimeout: 10 * time.Second,
+		ReadHeaderTimeout: 5 * time.Second, // also bounds the TLS handshake
 		ReadTimeout:       time.Minute,
 		IdleTimeout:       2 * time.Minute,
 		MaxHeaderBytes:    16 << 10,
@@ -265,7 +240,9 @@ func runStandby(ctx context.Context, o replicationOptions, dbs map[string]string
 				return 0
 			}
 			if errors.Is(err, replica.ErrNotReplica) || errors.Is(err, replica.ErrPageSize) ||
-				errors.Is(err, replica.ErrSourceChanged) || errors.Is(err, replica.ErrBusy) {
+				errors.Is(err, replica.ErrSourceChanged) || errors.Is(err, replica.ErrSourceStale) ||
+				errors.Is(err, replica.ErrRefused) || errors.Is(err, replica.ErrUnknownDatabase) ||
+				errors.Is(err, replica.ErrBusy) {
 				slog.Error("replication standby: copy needs an operator", "db", f.Name, "path", f.Path, "error", err)
 				return 1
 			}

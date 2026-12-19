@@ -100,7 +100,7 @@ func newHarness(t *testing.T, blockPages int) *harness {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if h.sid, err = StartGeneration(h.srcPath); err != nil {
+	if h.sid, _, err = StartGeneration(context.Background(), h.srcPath); err != nil {
 		t.Fatal(err)
 	}
 	h.source = NewSource(h.srcPath, h.sid)
@@ -457,64 +457,232 @@ func TestPage1BookkeepingIsNotContent(t *testing.T) {
 }
 
 func TestSourceIdentityGuards(t *testing.T) {
+	setup := func(t *testing.T) (*harness, int, [32]byte) {
+		h := newHarness(t, 8)
+		fill(t, h.src, 300, 300)
+		h.sync(t)
+		if _, err := h.src.Exec(`DELETE FROM a WHERE id > 10`); err != nil {
+			t.Fatal(err)
+		}
+		n, d := contents(t, h.dstPath)
+		return h, n, d
+	}
+	serveAs := func(h *harness, id Identity) {
+		h.setHandler(Handler(map[string]*Source{"gateway": NewSource(h.srcPath, id)}))
+	}
+	refused := func(t *testing.T, h *harness, want error, n0 int, d0 [32]byte) {
+		t.Helper()
+		if _, err := h.follower.SyncOnce(context.Background()); !errors.Is(err, want) {
+			t.Fatalf("got %v, want %v", err, want)
+		}
+		if n, d := contents(t, h.dstPath); n != n0 || d != d0 {
+			t.Fatal("copy changed")
+		}
+		// The refusal holds, even for the source the copy followed.
+		serveAs(h, h.sid)
+		if _, err := h.follower.SyncOnce(context.Background()); !errors.Is(err, ErrRefused) {
+			t.Fatalf("after a refusal: %v", err)
+		}
+	}
+	t.Run("another ID", func(t *testing.T) {
+		h, n0, d0 := setup(t)
+		other := h.sid
+		other.ID[0] ^= 1
+		serveAs(h, other)
+		refused(t, h, ErrSourceChanged, n0, d0)
+	})
+	t.Run("same generation, another epoch", func(t *testing.T) {
+		h, n0, d0 := setup(t)
+		other := h.sid
+		other.Epoch ^= 1
+		serveAs(h, other)
+		refused(t, h, ErrSourceStale, n0, d0)
+	})
+	t.Run("older generation", func(t *testing.T) {
+		h, _, _ := setup(t)
+		newer := h.sid
+		newer.Generation, newer.Epoch = newer.Generation+5, newer.Epoch^1
+		serveAs(h, newer)
+		h.sync(t)
+		h.assertEqual(t)
+		raw, _ := os.ReadFile(h.dstPath + MarkerSuffix)
+		if got, known, err := parseIdentity(raw); err != nil || !known || got != newer {
+			t.Fatalf("marker records %v %v %v, want %v", got, known, err, newer)
+		}
+		n0, d0 := contents(t, h.dstPath)
+		back := newer
+		back.Generation--
+		serveAs(h, back)
+		refused(t, h, ErrSourceStale, n0, d0)
+	})
+}
+
+// TestReplacedPrimaryDatabase: a database replaced, reset or restored next
+// to a kept identity file gets a new ID at the next primary start, which
+// the standby refuses.
+func TestReplacedPrimaryDatabase(t *testing.T) {
+	ctx := context.Background()
 	h := newHarness(t, 8)
 	fill(t, h.src, 300, 300)
 	h.sync(t)
 	n0, d0 := contents(t, h.dstPath)
-	serveAs := func(id Identity) {
-		h.setHandler(Handler(map[string]*Source{"gateway": NewSource(h.srcPath, id)}))
+	_ = h.src.Close()
+	for _, s := range []string{"", "-wal", "-shm"} {
+		_ = os.Remove(h.srcPath + s)
 	}
-	if _, err := h.src.Exec(`DELETE FROM a WHERE id > 10`); err != nil {
-		t.Fatal(err)
+	h.src = openSource(t, h.srcPath)
+	fill(t, h.src, 1, 10)
+	id, renewed, err := StartGeneration(ctx, h.srcPath)
+	if err != nil || !renewed || id.ID == h.sid.ID {
+		t.Fatalf("replaced database kept its identity: %v %v %v", id, renewed, err)
 	}
+	h.setHandler(Handler(map[string]*Source{"gateway": NewSource(h.srcPath, id)}))
+	if _, err := h.follower.SyncOnce(ctx); !errors.Is(err, ErrSourceChanged) {
+		t.Fatalf("replaced database: %v", err)
+	}
+	if n, d := contents(t, h.dstPath); n != n0 || d != d0 {
+		t.Fatal("copy changed")
+	}
+}
 
-	other := h.sid
-	other.ID[0] ^= 1
-	serveAs(other)
-	if _, err := h.follower.SyncOnce(context.Background()); !errors.Is(err, ErrSourceChanged) {
-		t.Fatalf("another database identity: %v", err)
+// TestRestoredPrimary: a database and identity file restored together from
+// an earlier start reach a generation the copy already followed, with
+// another epoch.
+func TestRestoredPrimary(t *testing.T) {
+	ctx := context.Background()
+	h := newHarness(t, 8)
+	fill(t, h.src, 100, 300)
+	_ = h.src.Close()
+	backup := t.TempDir()
+	cp := func(from, to string) {
+		for _, s := range []string{"", IdentitySuffix} {
+			raw, err := os.ReadFile(from + s)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(to+s, raw, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
 	}
-	older := h.sid
-	older.Generation--
-	if older.Generation > 0 {
-		t.Fatal("test expects generation 1")
+	cp(h.srcPath, filepath.Join(backup, "b.db")) // generation 1
+	id2, renewed, err := StartGeneration(ctx, h.srcPath)
+	if err != nil || renewed || id2.Generation != 2 {
+		t.Fatalf("%v %v %v", id2, renewed, err)
 	}
-	newer := h.sid
-	newer.Generation += 5
-	serveAs(newer)
+	h.setHandler(Handler(map[string]*Source{"gateway": NewSource(h.srcPath, id2)}))
 	h.sync(t)
-	h.assertEqual(t)
-	back := newer
-	back.Generation--
-	serveAs(back)
-	if _, err := h.follower.SyncOnce(context.Background()); !errors.Is(err, ErrSourceStale) {
-		t.Fatalf("an older generation: %v", err)
+	n0, d0 := contents(t, h.dstPath)
+	cp(filepath.Join(backup, "b.db"), h.srcPath)
+	id3, renewed, err := StartGeneration(ctx, h.srcPath)
+	if err != nil || renewed || id3.Generation != 2 || id3.ID != id2.ID {
+		t.Fatalf("%v %v %v", id3, renewed, err)
 	}
-	if n, d := contents(t, h.dstPath); n == n0 || d == d0 {
-		t.Fatal("expected the newer pass to have applied the delete")
+	h.setHandler(Handler(map[string]*Source{"gateway": NewSource(h.srcPath, id3)}))
+	if _, err := h.follower.SyncOnce(ctx); !errors.Is(err, ErrSourceStale) {
+		t.Fatalf("restored primary: %v", err)
 	}
-	raw, _ := os.ReadFile(h.dstPath + MarkerSuffix)
-	if got, known, err := parseIdentity(raw); err != nil || !known || got != newer {
-		t.Fatalf("marker records %v %v %v, want %v", got, known, err, newer)
+	if n, d := contents(t, h.dstPath); n != n0 || d != d0 {
+		t.Fatal("copy changed")
 	}
 }
 
 func TestStartGeneration(t *testing.T) {
+	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "gateway.db")
-	a, err := StartGeneration(path)
-	if err != nil || a.Generation != 1 {
-		t.Fatalf("%v %v", a, err)
+	_ = openSource(t, path).Close()
+	a, renewed, err := StartGeneration(ctx, path)
+	if err != nil || !renewed || a.Generation != 1 || a.Epoch == 0 {
+		t.Fatalf("%v %v %v", a, renewed, err)
 	}
-	b, err := StartGeneration(path)
-	if err != nil || b.ID != a.ID || b.Generation != 2 {
-		t.Fatalf("%v %v", b, err)
+	b, renewed, err := StartGeneration(ctx, path)
+	if err != nil || renewed || b.ID != a.ID || b.Generation != 2 || b.Epoch == a.Epoch {
+		t.Fatalf("%v %v %v", b, renewed, err)
 	}
 	if err := os.WriteFile(path+IdentitySuffix, []byte("junk"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := StartGeneration(path); err == nil {
+	if _, _, err := StartGeneration(ctx, path); err == nil {
 		t.Fatal("unreadable identity record accepted")
 	}
+}
+
+func TestUnchangedSourceIsNotRehashed(t *testing.T) {
+	h := newHarness(t, 8)
+	fill(t, h.src, 300, 300)
+	h.sync(t)
+	h.sync(t)
+	h.sync(t)
+	if h.source.fullHashes != 1 {
+		t.Fatalf("unchanged source hashed %d times", h.source.fullHashes)
+	}
+	if _, err := h.src.Exec(`UPDATE a SET x = randomblob(300) WHERE id = 5`); err != nil {
+		t.Fatal(err)
+	}
+	if st := h.sync(t); st.PagesWritten == 0 {
+		t.Fatal("a write was not served")
+	}
+	h.assertEqual(t)
+	if h.source.fullHashes != 2 {
+		t.Fatalf("changed source hashed %d times", h.source.fullHashes)
+	}
+}
+
+func TestMissingCopyFileIsUnverified(t *testing.T) {
+	h := newHarness(t, 8)
+	fill(t, h.src, 100, 300)
+	h.sync(t)
+	for _, s := range []string{"", "-wal", "-shm"} {
+		_ = os.Remove(h.dstPath + s)
+	}
+	h.server.Close()
+	if _, err := h.follower.SyncOnce(context.Background()); err == nil {
+		t.Fatal("pass against a closed source succeeded")
+	}
+	if _, err := os.Stat(h.dstPath + UnverifiedSuffix); err != nil {
+		t.Fatal("a copy whose file is gone reads as verified")
+	}
+	if fi, err := os.Stat(h.dstPath); err != nil || fi.Mode().Perm() != 0o600 {
+		t.Fatalf("copy file mode: %v %v", fi, err)
+	}
+}
+
+func TestUnknownDatabase(t *testing.T) {
+	h := newHarness(t, 8)
+	fill(t, h.src, 10, 10)
+	f := *h.follower
+	f.Name = "seller"
+	if _, err := f.SyncOnce(context.Background()); !errors.Is(err, ErrUnknownDatabase) {
+		t.Fatalf("unknown database: %v", err)
+	}
+}
+
+// TestPastTheLockBytePage copies a database larger than 1 GiB, whose lock
+// byte page SQLite refuses to write.
+func TestPastTheLockBytePage(t *testing.T) {
+	if testing.Short() {
+		t.Skip("writes about 2.4 GB")
+	}
+	h := newHarness(t, DefaultBlockPages)
+	if _, err := h.src.Exec(`CREATE TABLE big(x BLOB)`); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 18; i++ {
+		if _, err := h.src.Exec(`INSERT INTO big(x) VALUES(zeroblob(64*1024*1024))`); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fill(t, h.src, 50, 100)
+	if st := h.sync(t); !st.Verified || st.PageCount <= lockBytePage(4096) {
+		t.Fatalf("%+v", st)
+	}
+	if _, err := h.src.Exec(`UPDATE a SET x = randomblob(100)`); err != nil {
+		t.Fatal(err)
+	}
+	if st := h.sync(t); !st.Verified {
+		t.Fatalf("%+v", st)
+	}
+	h.assertEqual(t)
 }
 
 func TestOnePassPerCopy(t *testing.T) {

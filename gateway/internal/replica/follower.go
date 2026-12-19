@@ -81,42 +81,80 @@ func CheckCopy(path string) error {
 	return nil
 }
 
+// marker is a copy's marker file as read at the start of a pass.
+type marker struct {
+	rec     record
+	follows Identity
+	known   bool
+}
+
 // ensureMarker creates the marker when there is no local copy yet, and
-// otherwise requires it. It returns the source identity the copy follows
-// (known is false until a first pass adopted one).
-func (f *Follower) ensureMarker() (id Identity, known bool, err error) {
+// otherwise requires it.
+func (f *Follower) ensureMarker() (marker, error) {
 	if err := CheckCopy(f.Path); err != nil {
-		return Identity{}, false, err
+		return marker{}, err
 	}
 	raw, err := os.ReadFile(f.Path + MarkerSuffix)
 	if err == nil {
-		return parseIdentity(raw)
+		rec, id, known, err := parseRecord(raw)
+		return marker{rec: rec, follows: id, known: known}, err
 	}
 	if !errors.Is(err, os.ErrNotExist) {
-		return Identity{}, false, err
+		return marker{}, err
 	}
 	// A new copy starts unverified.
 	if err := touch(f.Path + UnverifiedSuffix); err != nil {
-		return Identity{}, false, err
+		return marker{}, err
 	}
-	return Identity{}, false, writeFileAtomic(f.Path+MarkerSuffix, encodeIdentity(Identity{}, false))
+	return marker{}, writeFileAtomic(f.Path+MarkerSuffix, encodeRecord(record{}, Identity{}, false))
 }
 
 // acceptSource checks a pass's source identity against the one the copy
-// follows, and records it in the marker (before anything is written to the
-// copy) when it is new or a later generation.
-func (f *Follower) acceptSource(follows Identity, known bool, got Identity) error {
-	if known && got.ID != follows.ID {
-		return ErrSourceChanged
-	}
-	if known && got.Generation < follows.Generation {
-		return ErrSourceStale
-	}
-	if known && got.Generation == follows.Generation {
+// follows, before anything is written to the copy. A new identity or a
+// later generation is recorded in the marker. A refusal is recorded too and
+// holds for every later pass, so a source that keeps restarting cannot
+// outgrow it.
+func (f *Follower) acceptSource(m marker, got Identity) error {
+	var refuse error
+	switch {
+	case !m.known:
+	case got.ID != m.follows.ID:
+		refuse = ErrSourceChanged
+	case got.Generation < m.follows.Generation:
+		refuse = ErrSourceStale
+	case got.Generation == m.follows.Generation && got.Epoch != m.follows.Epoch:
+		// The same generation started twice: a restored primary.
+		refuse = ErrSourceStale
+	case got.Generation == m.follows.Generation:
 		return nil
 	}
-	return writeFileAtomic(f.Path+MarkerSuffix, encodeIdentity(got, true))
+	if refuse != nil {
+		m.rec.Refused = fmt.Sprintf("%v (source %s, epoch %d)", refuse, got, got.Epoch)
+		if err := writeFileAtomic(f.Path+MarkerSuffix, encodeRecord(m.rec, m.follows, true)); err != nil {
+			return errors.Join(refuse, err)
+		}
+		return refuse
+	}
+	return writeFileAtomic(f.Path+MarkerSuffix, encodeRecord(m.rec, got, true))
 }
+
+// markVerified records when the copy last verified.
+func (f *Follower) markVerified(now time.Time) error {
+	raw, err := os.ReadFile(f.Path + MarkerSuffix)
+	if err != nil {
+		return err
+	}
+	rec, id, known, err := parseRecord(raw)
+	if err != nil {
+		return err
+	}
+	rec.VerifiedAt = now.UTC().Format(time.RFC3339)
+	return writeFileAtomic(f.Path+MarkerSuffix, encodeRecord(rec, id, known))
+}
+
+// ErrUnknownDatabase means the source does not serve the database this
+// follower asks for (the two gateways are configured differently).
+var ErrUnknownDatabase = errors.New("replica: the source does not serve this database")
 
 func writableDSN(path string) string {
 	v := url.Values{}
@@ -134,15 +172,30 @@ func (f *Follower) SyncOnce(ctx context.Context) (Stats, error) {
 		return st, err
 	}
 	defer unlock()
-	follows, known, err := f.ensureMarker()
+	m, err := f.ensureMarker()
 	if err != nil {
 		return st, err
+	}
+	if m.rec.Refused != "" {
+		return st, fmt.Errorf("%w: %s", ErrRefused, m.rec.Refused)
 	}
 	if _, err := os.Stat(f.Path + UnverifiedSuffix); err == nil {
 		f.prevUnverified = true
 	} else if errors.Is(err, os.ErrNotExist) {
 		f.prevUnverified = false
 	} else {
+		return st, err
+	}
+	// A copy whose database file is gone is not verified, whatever the flag
+	// says. Create it owner-only before SQLite does (SQLite gives -wal and
+	// -shm the database file's mode).
+	if fh, err := os.OpenFile(f.Path, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0o600); err == nil {
+		_ = fh.Close()
+		f.prevUnverified = true
+		if err := touch(f.Path + UnverifiedSuffix); err != nil {
+			return st, err
+		}
+	} else if !errors.Is(err, os.ErrExist) {
 		return st, err
 	}
 	db, err := sql.Open("sqlite", writableDSN(f.Path))
@@ -176,6 +229,9 @@ func (f *Follower) SyncOnce(ctx context.Context) (Stats, error) {
 		return st, fmt.Errorf("replica: sync %s: %w", f.Name, err)
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return st, fmt.Errorf("%w: %s", ErrUnknownDatabase, f.Name)
+	}
 	if resp.StatusCode != http.StatusOK {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 		return st, fmt.Errorf("replica: sync %s: source answered %d: %s", f.Name, resp.StatusCode, bytes.TrimSpace(msg))
@@ -183,7 +239,7 @@ func (f *Follower) SyncOnce(ctx context.Context) (Stats, error) {
 	if err := touch(f.Path + UnverifiedSuffix); err != nil {
 		return st, err
 	}
-	accept := func(h wireHeader) error { return f.acceptSource(follows, known, h.source) }
+	accept := func(h wireHeader) error { return f.acceptSource(m, h.source) }
 	st, hdr, err := apply(ctx, conn, local, accept, bufio.NewReaderSize(resp.Body, 256<<10))
 	st.Duration = time.Since(start)
 	if err != nil {
@@ -202,7 +258,7 @@ func (f *Follower) SyncOnce(ctx context.Context) (Stats, error) {
 			return st, err
 		}
 		st.Verified = true
-		return st, nil
+		return st, f.markVerified(time.Now())
 	}
 	restrictCopy(f.Path)
 	if err := verifyCommitted(ctx, f.Path, hdr); err != nil {
@@ -213,7 +269,7 @@ func (f *Follower) SyncOnce(ctx context.Context) (Stats, error) {
 	}
 	st.Verified = true
 	st.Duration = time.Since(start)
-	return st, nil
+	return st, f.markVerified(time.Now())
 }
 
 // UnverifiedSuffix names a flag file present while the copy has not been
@@ -281,11 +337,12 @@ func readHeader(r io.Reader, wantBlockPages int) (wireHeader, error) {
 	}
 	copy(h.source.ID[:], fixed[6:22])
 	h.source.Generation = binary.BigEndian.Uint64(fixed[22:30])
-	h.pageSize = int(binary.BigEndian.Uint32(fixed[30:34]))
-	h.pageCount = int(binary.BigEndian.Uint32(fixed[34:38]))
-	h.blockPages = int(binary.BigEndian.Uint32(fixed[38:42]))
-	n := int(binary.BigEndian.Uint32(fixed[42:46]))
-	if h.source.ID == ([16]byte{}) || h.source.Generation == 0 {
+	h.source.Epoch = binary.BigEndian.Uint32(fixed[30:34])
+	h.pageSize = int(binary.BigEndian.Uint32(fixed[34:38]))
+	h.pageCount = int(binary.BigEndian.Uint32(fixed[38:42]))
+	h.blockPages = int(binary.BigEndian.Uint32(fixed[42:46]))
+	n := int(binary.BigEndian.Uint32(fixed[46:50]))
+	if h.source.ID == ([16]byte{}) || h.source.Generation == 0 || h.source.Epoch == 0 {
 		return h, errors.New("replica: source sent no identity")
 	}
 	if h.pageSize < 512 || h.pageSize > MaxPageSize || h.pageSize&(h.pageSize-1) != 0 {
@@ -398,6 +455,10 @@ func apply(ctx context.Context, conn *sql.Conn, local Manifest, accept func(wire
 		st.PagesWritten++
 		if pgno == 1 {
 			page1 = data // written last: it carries the schema cookie and size
+		} else if pgno == lockBytePage(h.pageSize) {
+			// SQLite never stores data in the page holding the lock bytes
+			// (byte offset 1 GiB) and refuses writes to it; it reads as
+			// zeros on both sides.
 		} else if _, err := conn.ExecContext(ctx, `INSERT INTO sqlite_dbpage(pgno, data) VALUES(?, ?)`, pgno, data); err != nil {
 			return st, h, fmt.Errorf("replica: write page %d: %w", pgno, err)
 		}

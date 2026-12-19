@@ -118,6 +118,8 @@ func (p *PeerIdentity) ClientTLS() *tls.Config {
 func (p *PeerIdentity) Client(timeout time.Duration) *http.Client {
 	return &http.Client{
 		Timeout: timeout,
+		// Never follow a redirect: it could lead off the pinned channel.
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		Transport: &http.Transport{
 			TLSClientConfig:     p.ClientTLS(),
 			ForceAttemptHTTP2:   false,
@@ -175,11 +177,18 @@ func Handler(sources map[string]*Source) http.Handler {
 		ctx, cancel := context.WithTimeout(r.Context(), MaxPassDuration)
 		defer cancel()
 		sw := &stallWriter{w: w, rc: http.NewResponseController(w)}
+		began := time.Now()
 		err = src.Serve(ctx, sw, req.BlockPages, theirs)
+		if d := time.Since(began); d > 10*time.Second {
+			slog.Info("replica slow pass", "db", r.PathValue("name"), "duration_ms", d.Milliseconds(), "error", err)
+		}
 		switch {
 		case err == nil:
 		case !sw.started && (errors.Is(err, ErrSourceBusy) || errors.Is(err, ErrEmptySource)):
 			http.Error(w, err.Error(), http.StatusServiceUnavailable)
+		case !sw.started:
+			slog.Warn("replica sync failed", "db", r.PathValue("name"), "error", err)
+			http.Error(w, err.Error(), http.StatusInternalServerError)
 		default:
 			// Headers are gone once the stream started; the follower sees
 			// a truncated stream and rolls back.

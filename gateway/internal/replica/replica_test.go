@@ -5,11 +5,14 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"database/sql"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"io"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -990,4 +993,68 @@ func TestFlagClearedOnlyWhenHashesMatch(t *testing.T) {
 		t.Fatal("flag kept after a verified rewrite")
 	}
 	h.assertEqual(t)
+}
+
+func TestPeerCertificateMustBeOurs(t *testing.T) {
+	p, err := NewPeerIdentity(bytes.Repeat([]byte{7}, SeedBytes))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.verifyPeer(p.cert.Certificate, nil); err != nil {
+		t.Fatalf("own certificate refused: %v", err)
+	}
+	base := x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: PeerServerName},
+		DNSNames:     []string{PeerServerName},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+	}
+	for name, mut := range map[string]func(*x509.Certificate){
+		"other name": func(c *x509.Certificate) { c.Subject.CommonName, c.DNSNames = "other", []string{"other"} },
+		"no client":  func(c *x509.Certificate) { c.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth} },
+		"expired":    func(c *x509.Certificate) { c.NotAfter = time.Now().Add(-time.Minute) },
+	} {
+		tmpl := base
+		mut(&tmpl)
+		der, err := x509.CreateCertificate(nil, &tmpl, &tmpl, p.pub, p.cert.PrivateKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := p.verifyPeer([][]byte{der}, nil); err == nil {
+			t.Errorf("%s: certificate with our key accepted", name)
+		}
+	}
+}
+
+// TestCacheSeesEveryCommit: after a cached pass, a change that keeps the
+// page count (an update, or a VACUUM from another connection) is hashed
+// and served, never answered from the cache.
+func TestCacheSeesEveryCommit(t *testing.T) {
+	h := newHarness(t, 8)
+	fill(t, h.src, 400, 300)
+	h.sync(t)
+	base := h.sync(t)
+	for name, q := range map[string]string{
+		"update": `UPDATE a SET x = randomblob(300) WHERE id = 3`,
+		"vacuum": `UPDATE a SET x = randomblob(300) WHERE id = 4; VACUUM`,
+	} {
+		other, err := sql.Open("sqlite", writableDSN(h.srcPath))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := other.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+		_ = other.Close()
+		st := h.sync(t)
+		if st.PageCount != base.PageCount && name == "update" {
+			t.Fatalf("%s: page count changed (%d -> %d); the test needs it unchanged", name, base.PageCount, st.PageCount)
+		}
+		if st.PagesWritten == 0 || !st.Verified {
+			t.Fatalf("%s: change not served after a cached pass: %+v", name, st)
+		}
+		h.assertEqual(t)
+	}
 }

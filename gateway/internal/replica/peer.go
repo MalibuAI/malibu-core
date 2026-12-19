@@ -88,6 +88,21 @@ func (p *PeerIdentity) verifyPeer(raw [][]byte, _ [][]*x509.Certificate) error {
 	if err := c.CheckSignature(c.SignatureAlgorithm, c.RawTBSCertificate, c.Signature); err != nil {
 		return fmt.Errorf("replica: peer certificate signature: %w", err)
 	}
+	// The rest of the certificate must be the one NewPeerIdentity makes.
+	if now := time.Now(); now.Before(c.NotBefore) || now.After(c.NotAfter) {
+		return errors.New("replica: peer certificate is outside its validity")
+	}
+	if c.Subject.CommonName != PeerServerName || len(c.DNSNames) != 1 || c.DNSNames[0] != PeerServerName {
+		return errors.New("replica: peer certificate names another service")
+	}
+	var server, client bool
+	for _, u := range c.ExtKeyUsage {
+		server = server || u == x509.ExtKeyUsageServerAuth
+		client = client || u == x509.ExtKeyUsageClientAuth
+	}
+	if !server || !client {
+		return errors.New("replica: peer certificate lacks server and client use")
+	}
 	return nil
 }
 

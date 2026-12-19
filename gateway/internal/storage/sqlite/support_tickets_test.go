@@ -232,6 +232,17 @@ func TestSupportTicketLifecycleAndIsolation(t *testing.T) {
 	}); !errors.Is(err, storage.ErrSupportTicketClosed) {
 		t.Fatalf("operator reply on closed without NextStatus err=%v, want ErrSupportTicketClosed", err)
 	}
+	// Agent PATCH cannot close a ticket or switch handler_mode away from human_only even when open.
+	if _, _, err := s.AdminPatchSupportTicket(ctx, storage.SupportAdminPatchParams{
+		TicketID: "tkt_open_guard", Status: "closed", RequireOperatorForReopen: true, Now: now.Add(12 * time.Second),
+	}); !errors.Is(err, storage.ErrSupportHumanTakeover) {
+		t.Fatalf("agent patch closing open ticket err=%v, want ErrSupportHumanTakeover", err)
+	}
+	if _, _, err := s.AdminPatchSupportTicket(ctx, storage.SupportAdminPatchParams{
+		TicketID: "tkt_open_guard", HandlerMode: "agent_auto", RequireOperatorForReopen: true, Now: now.Add(12 * time.Second),
+	}); !errors.Is(err, storage.ErrSupportHumanTakeover) {
+		t.Fatalf("agent patch setting agent_auto on open ticket err=%v, want ErrSupportHumanTakeover", err)
+	}
 	// Invalid enum rejected in Go before SQLite CHECK error.
 	if _, _, err := s.AdminPatchSupportTicket(ctx, storage.SupportAdminPatchParams{
 		TicketID: "tkt_open_guard", Status: "not_a_status", Now: now.Add(12 * time.Second),

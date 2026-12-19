@@ -356,6 +356,15 @@ func (s *Store) AppendSupportUserMessage(ctx context.Context, p storage.SupportU
 		return storage.SupportTicket{}, storage.SupportTicketMessage{}, storage.ErrSupportTicketClosed
 	}
 
+	// Always enforce the hard per-thread total-message cap even if a caller
+	// leaves MaxUserMessages unset.
+	var totalMsgs int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM support_ticket_messages WHERE ticket_id = ?`, ticket.TicketID).Scan(&totalMsgs); err != nil {
+		return storage.SupportTicket{}, storage.SupportTicketMessage{}, err
+	}
+	if totalMsgs >= supportMaxThreadMessages {
+		return storage.SupportTicket{}, storage.SupportTicketMessage{}, storage.ErrSupportMessageLimitReached
+	}
 	if p.MaxUserMessages > 0 {
 		var userCount int
 		if err := tx.QueryRowContext(ctx, `
@@ -367,6 +376,26 @@ func (s *Store) AppendSupportUserMessage(ctx context.Context, p storage.SupportU
 		if userCount >= p.MaxUserMessages {
 			return storage.SupportTicket{}, storage.SupportTicketMessage{}, storage.ErrSupportMessageLimitReached
 		}
+	}
+
+	nextStatus := ticket.Status
+	if ticket.Status == "waiting_on_user" || ticket.Status == "resolved" {
+		// Account open-ticket cap runs before inserting the new message row.
+		// Anonymous visitor creation/reopen rate limits are enforced at the
+		// router layer via per-IP/subnet durable caps and MaxUserMessages.
+		if ticket.Status == "resolved" && p.MaxOpenPerAccount > 0 && ticket.AccountID != "" {
+			var openCount int
+			if err := tx.QueryRowContext(ctx, `
+				SELECT COUNT(*) FROM support_tickets
+				WHERE account_id = ? AND status IN ('open', 'waiting_on_user', 'escalated')
+			`, ticket.AccountID).Scan(&openCount); err != nil {
+				return storage.SupportTicket{}, storage.SupportTicketMessage{}, err
+			}
+			if openCount >= p.MaxOpenPerAccount {
+				return storage.SupportTicket{}, storage.SupportTicketMessage{}, storage.ErrSupportOpenLimitReached
+			}
+		}
+		nextStatus = "open"
 	}
 
 	msg := p.Message
@@ -381,23 +410,6 @@ func (s *Store) AppendSupportUserMessage(ctx context.Context, p storage.SupportU
 		VALUES (?, ?, 'user', ?, ?, 0, ?)
 	`, msg.MessageID, msg.TicketID, msg.SenderLabel, msg.Body, encodeSupportTime(msg.CreatedAt)); err != nil {
 		return storage.SupportTicket{}, storage.SupportTicketMessage{}, err
-	}
-
-	nextStatus := ticket.Status
-	if ticket.Status == "waiting_on_user" || ticket.Status == "resolved" {
-		if ticket.Status == "resolved" && p.MaxOpenPerAccount > 0 && ticket.AccountID != "" {
-			var openCount int
-			if err := tx.QueryRowContext(ctx, `
-				SELECT COUNT(*) FROM support_tickets
-				WHERE account_id = ? AND status IN ('open', 'waiting_on_user', 'escalated')
-			`, ticket.AccountID).Scan(&openCount); err != nil {
-				return storage.SupportTicket{}, storage.SupportTicketMessage{}, err
-			}
-			if openCount >= p.MaxOpenPerAccount {
-				return storage.SupportTicket{}, storage.SupportTicketMessage{}, storage.ErrSupportOpenLimitReached
-			}
-		}
-		nextStatus = "open"
 	}
 	nextEmail := ticket.VisitorEmail
 	if p.VisitorEmail != "" && ticket.AccountID == "" {
@@ -754,6 +766,12 @@ func (s *Store) AdminPatchSupportTicket(ctx context.Context, p storage.SupportAd
 		(p.HandlerMode != "" && !validSupportHandlerModes[p.HandlerMode]) ||
 		(p.Category != "" && !validSupportCategories[p.Category]) {
 		return storage.SupportTicket{}, nil, errors.New("invalid support ticket patch field")
+	}
+	if p.RequireOperatorForReopen && p.Status == "closed" {
+		return storage.SupportTicket{}, nil, storage.ErrSupportHumanTakeover
+	}
+	if p.RequireOperatorForReopen && p.HandlerMode != "" && p.HandlerMode != "human_only" {
+		return storage.SupportTicket{}, nil, storage.ErrSupportHumanTakeover
 	}
 	if p.RequireOperatorForReopen && ticket.Status == "closed" && p.Status != "" && p.Status != "closed" {
 		return storage.SupportTicket{}, nil, storage.ErrSupportTicketClosed

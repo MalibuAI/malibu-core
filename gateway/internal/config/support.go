@@ -53,9 +53,9 @@ func (s *SupportConfig) resolveEnv() error {
 		s.WebhookURL = strings.TrimSpace(v)
 	}
 	if s.WebhookURL == "" {
-		if strings.HasPrefix(s.WebhookSecret, "env:") {
-			s.WebhookSecret = ""
-		}
+		// Discard unused webhook secrets while webhooks are disabled so no
+		// unvalidated secret stays in memory.
+		s.WebhookSecret = ""
 		return nil
 	}
 	if s.WebhookSecret != "" {

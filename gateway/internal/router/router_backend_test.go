@@ -846,6 +846,53 @@ func TestRouterBackendAuditRemediationSuite(t *testing.T) {
 	}
 	assertErrorCode(t, recReplay.Body.String(), "duplicate_request_id")
 
+	// #215: a routed request writes no quota_reservations row (the
+	// zero-token claim and its refund are gone), so the settled replay
+	// above was refused by the coordinator's routed hold for the id.
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rawDB.Close()
+	countQuotaRows := func(requestID, where string) int {
+		t.Helper()
+		var n int
+		if err := rawDB.QueryRow(`SELECT COUNT(*) FROM quota_reservations WHERE account_id = 'acct-suite' AND request_id = ? `+where, requestID).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	if n := countQuotaRows(reqUUID, ""); n != 0 {
+		t.Fatalf("routed request wrote %d quota_reservations rows, want 0", n)
+	}
+
+	// Idempotency-Key replay after the local terminal quota rows are
+	// pruned: the deterministic routed id never had a local row, and the
+	// coordinator's permanent routed hold for that request id refuses
+	// admission (routed_hold_conflict). The replay must answer 409
+	// duplicate_request_id before any upstream call and leave no local row.
+	idemBody := `{"model":"deepseek/deepseek-v4.1-flash-uncensored","messages":[{"role":"user","content":"hi"}]}`
+	idemHeaders := map[string]string{"Idempotency-Key": "idem-replay-after-prune"}
+	if rec := postChat(key, "", idemHeaders, idemBody); rec.Code != http.StatusOK {
+		t.Fatalf("first Idempotency-Key routed request status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	idemReqID := deterministicRoutedIdempotencyRequestID("acct-suite", "idem-replay-after-prune")
+	if n := countQuotaRows(idemReqID, ""); n != 0 {
+		t.Fatalf("Idempotency-Key routed request wrote %d quota_reservations rows, want 0", n)
+	}
+	if _, err := store.DeleteTerminalQuotaReservations(context.Background(), fixedNow().Add(30*24*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	hitsBeforeIdemReplay := upstreamHits.Load()
+	recIdemReplay := postChat(key, "", idemHeaders, idemBody)
+	if recIdemReplay.Code != http.StatusConflict || upstreamHits.Load() != hitsBeforeIdemReplay {
+		t.Fatalf("pruned Idempotency-Key replay expected 409 & 0 hits, got status=%d hits=%d->%d body=%s", recIdemReplay.Code, hitsBeforeIdemReplay, upstreamHits.Load(), recIdemReplay.Body.String())
+	}
+	assertErrorCode(t, recIdemReplay.Body.String(), "duplicate_request_id")
+	if n := countQuotaRows(idemReqID, ""); n != 0 {
+		t.Fatalf("pruned Idempotency-Key replay left %d local quota rows", n)
+	}
+
 	// C2: missing usage and negative usage settle with UseBound:true ("completed_without_usage"); empty choices rejected as 502.
 	for _, modeName := range []string{"missing_usage", "neg_usage"} {
 		upstreamMode.Store(modeName)
@@ -1562,6 +1609,7 @@ func TestRouterBackendPhaseBPerModelAndSpillover(t *testing.T) {
 	var admitMode atomic.Value
 	admitMode.Store("ok")
 	var closedMu sync.Mutex
+	admittedReqIDs := map[string]bool{}
 	var closed []routedBillingCloseRequest
 	slotHoldCh := make(chan struct{})
 	slotEnteredCh := make(chan struct{}, 2)
@@ -1595,6 +1643,16 @@ func TestRouterBackendPhaseBPerModelAndSpillover(t *testing.T) {
 			_ = json.NewDecoder(r.Body).Decode(&req)
 			if admitMode.Load().(string) == "unsupported" {
 				writeJSON(w, http.StatusForbidden, map[string]any{"error": map[string]string{"type": "permission_error", "code": "routed_model_billing_unsupported", "message": "unsupported"}})
+				return
+			}
+			// As the coordinator: routed_holds.request_id is unique, so a
+			// reused request id is refused (routed_hold_conflict).
+			closedMu.Lock()
+			reused := admittedReqIDs[req.RequestID]
+			admittedReqIDs[req.RequestID] = true
+			closedMu.Unlock()
+			if reused {
+				writeJSON(w, http.StatusConflict, map[string]any{"error": map[string]string{"type": "invalid_request_error", "code": "routed_hold_conflict", "message": "request_id already admitted"}})
 				return
 			}
 			writeJSON(w, http.StatusOK, routedBillingAdmitResponse{

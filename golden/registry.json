@@ -224,6 +224,7 @@
         "gateway/internal/router/router_backend.go",
         "gateway/internal/router/router_backend_adaptive.go",
         "gateway/internal/router/routed_offline_admit.go",
+        "gateway/internal/router/routed_request_dedupe.go",
         "gateway/internal/router/settlement_journal_recovery.go",
         "gateway/internal/router/router_seller.go",
         "gateway/internal/router/router_fallback_sort.go",

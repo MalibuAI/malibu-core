@@ -394,6 +394,13 @@ func (s *Server) dispatchRelayBlindChat(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	setRateLimitHeaders(w, decision.LimitTokens, decision.RemainingTokens, decision.ResetUnix)
+	if s.routedRequestInFlight(account, requestID(r)) {
+		// A routed dispatch holds this id (#215): refund this request's
+		// own hold.
+		_ = s.refundWalletAwareReservation(subject, requestID(r))
+		writeError(w, http.StatusConflict, "invalid_request_error", "duplicate_request_id", "Request ID already has an active quota reservation")
+		return
+	}
 	deadlines := newRequestDeadlines(r.Context())
 	defer deadlines.Stop()
 	bound := p.NonStreamRequestTimeout()

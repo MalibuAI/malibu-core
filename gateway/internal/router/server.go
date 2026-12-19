@@ -140,7 +140,10 @@ type Server struct {
 	journalAttempts *settlementJournalAttempts
 	// offlineAdmit is the routed offline admit state: funding snapshots,
 	// rates and unsealed offline exposure (routed_offline_admit.go).
-	offlineAdmit    routedOfflineAdmitState
+	offlineAdmit routedOfflineAdmitState
+	// routedInflight refuses a concurrent duplicate routed request id
+	// without a database write (#215).
+	routedInflight  routedInflightRequests
 	publicFeedCache map[string]publicFeedCacheEntry
 	// inputRefs holds image-to-video start frames in memory only
 	// (video_input_reference.go).

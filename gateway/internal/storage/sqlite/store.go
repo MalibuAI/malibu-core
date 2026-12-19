@@ -33,8 +33,12 @@ import (
 var terminalReservationDeleteBatch int64 = 1000
 
 type Store struct {
-	db            *sql.DB
-	demandPruneMu sync.Mutex
+	db *sql.DB
+	// backfillCancel/backfillDone stop the quota_daily_usage backfill
+	// that Open starts (quota_daily_usage.go).
+	backfillCancel context.CancelFunc
+	backfillDone   chan struct{}
+	demandPruneMu  sync.Mutex
 	// ownerInstance is stamped on every reservation this store admits; see
 	// instance_ownership.go. "" is the legacy single-process gateway.
 	ownerInstance string
@@ -91,6 +95,7 @@ func Open(ctx context.Context, path string) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	store.startQuotaDailyUsageBackfill()
 	return store, nil
 }
 
@@ -132,6 +137,7 @@ func OpenReadOnly(ctx context.Context, path string) (*Store, error) {
 }
 
 func (s *Store) Close() error {
+	s.stopQuotaDailyUsageBackfill()
 	return s.db.Close()
 }
 
@@ -349,6 +355,11 @@ func (s *Store) Migrate(ctx context.Context) error {
 		return err
 	}
 	if _, err := s.db.ExecContext(ctx, deviceAuthorizationsDDL); err != nil {
+		return err
+	}
+	// After every usage_events and quota_reservations rebuild above: the
+	// running daily total's triggers read and write both tables.
+	if err := s.ensureQuotaDailyUsage(ctx); err != nil {
 		return err
 	}
 	// Stamp the schema version. We always insert v1 (preserves
@@ -630,6 +641,9 @@ func (s *Store) ensureUsageEventsPoolOperatorAttestedSource(ctx context.Context)
 			 relay_blind_envelope_digest, relay_blind_key_record_digest, relay_blind_kid,
 			 relay_blind_provider_binding_digest, input_token_upper_bound, max_output_tokens,
 			 created_at`
+	if err := dropQuotaDailyUsageTriggersTx(ctx, tx); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `ALTER TABLE usage_events RENAME TO usage_events_legacy`); err != nil {
 		return fmt.Errorf("rename usage_events for pool_operator_attested migration: %w", err)
 	}
@@ -1011,6 +1025,9 @@ func (s *Store) ensureUsageEventsCompositePK(ctx context.Context) error {
 	// byte-equal between fresh installs and migrated DBs (an
 	// ALTER...RENAME would store `CREATE TABLE "usage_events"` with
 	// quotes — caught by ISS-196 R2 architect MEDIUM).
+	if err := dropQuotaDailyUsageTriggersTx(ctx, tx); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `ALTER TABLE usage_events RENAME TO usage_events_legacy`); err != nil {
 		return fmt.Errorf("rename legacy usage_events aside: %w", err)
 	}
@@ -1171,6 +1188,9 @@ func (s *Store) ensureUsageEventsCoordinatorObservedSource(ctx context.Context) 
 		return err
 	}
 	defer tx.Rollback()
+	if err := dropQuotaDailyUsageTriggersTx(ctx, tx); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `ALTER TABLE usage_events RENAME TO usage_events_legacy`); err != nil {
 		return fmt.Errorf("rename usage_events for coordinator_observed migration: %w", err)
 	}
@@ -1356,6 +1376,9 @@ func (s *Store) ensureQuotaReservationStaleHeldStatus(ctx context.Context) error
 		return err
 	}
 	defer tx.Rollback()
+	if err := dropQuotaDailyUsageTriggersTx(ctx, tx); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `ALTER TABLE quota_reservations RENAME TO quota_reservations_legacy`); err != nil {
 		return fmt.Errorf("rename quota_reservations for stale_held migration: %w", err)
 	}
@@ -2466,6 +2489,20 @@ func (s *Store) settleDemoReservation(ctx context.Context, settlement storage.Re
 		return err
 	}
 	return tx.Commit()
+}
+
+// HasQuotaReservation reports whether the account has a quota_reservations
+// row for requestID, whatever its status. One primary-key read, no write
+// transaction: routed dispatch uses it to keep refusing a request id that a
+// local-reservation path already used (#215).
+func (s *Store) HasQuotaReservation(ctx context.Context, accountID, requestID string) (bool, error) {
+	var one int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT 1 FROM quota_reservations WHERE account_id = ? AND request_id = ?`, accountID, requestID).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 func (s *Store) RefundReservation(ctx context.Context, accountID, requestID string, refundedAt int64) error {
@@ -5432,18 +5469,27 @@ func reapExpiredReservationsScopedTx(ctx context.Context, q execer, now time.Tim
 }
 
 // dailyUsageTx is the paid daily quota's use and holds. Usage and holds of
-// SPEC-050 allowance-funded requests are excluded (SPEC-050-R007).
+// SPEC-050 allowance-funded requests are excluded (SPEC-050-R007). The use
+// is one primary-key read of quota_daily_usage, the running total its
+// triggers keep equal to the sum over the day's usage_events (#215), so a
+// reservation's cost no longer grows with the account's requests that day.
+// Until its backfill has added the existing events (quota_daily_usage.go)
+// the sum is computed as before.
 func dailyUsageTx(ctx context.Context, q queryer, accountID, windowDate string) (int64, int64, error) {
 	var used sql.NullInt64
 	if err := q.QueryRowContext(ctx, `
-		SELECT COALESCE(SUM(total_tokens), 0)
-		FROM usage_events
-		WHERE account_id = ? AND window_date = ?
-		  AND NOT EXISTS (
-		      SELECT 1 FROM quota_reservations qr
-		       WHERE qr.account_id = usage_events.account_id
-		         AND qr.request_id = usage_events.request_id
-		         AND qr.funding_source = 'allowance')`, accountID, windowDate).Scan(&used); err != nil {
+		SELECT CASE WHEN EXISTS (SELECT 1 FROM quota_daily_usage_backfill)
+		THEN (SELECT COALESCE(SUM(total_tokens), 0)
+		        FROM usage_events
+		       WHERE account_id = ?1 AND window_date = ?2
+		         AND NOT EXISTS (
+		             SELECT 1 FROM quota_reservations qr
+		              WHERE qr.account_id = usage_events.account_id
+		                AND qr.request_id = usage_events.request_id
+		                AND qr.funding_source = 'allowance'))
+		ELSE COALESCE((SELECT used_tokens FROM quota_daily_usage
+		                WHERE account_id = ?1 AND window_date = ?2), 0)
+		END`, accountID, windowDate).Scan(&used); err != nil {
 		return 0, 0, err
 	}
 	var reserved sql.NullInt64

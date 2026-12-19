@@ -69,4 +69,32 @@ func TestSupportConfigValidation(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("rejects unresolved env references and short resolved env secrets", func(t *testing.T) {
+		c := DefaultSupportConfig()
+		c.AgentToken = "env:TEST_UNRESOLVED_SUPPORT_TOKEN"
+		if err := c.validate(); err == nil {
+			t.Fatal("expected error for unresolved agent_token env ref")
+		}
+
+		t.Setenv("TEST_SHORT_SUPPORT_SECRET", "too-short")
+		c2 := DefaultSupportConfig()
+		c2.WebhookURL = "https://example.com/support-webhook"
+		c2.WebhookSecret = "env:TEST_SHORT_SUPPORT_SECRET"
+		if err := c2.resolveEnv(); err != nil {
+			t.Fatalf("resolveEnv: %v", err)
+		}
+		if err := c2.validate(); err == nil {
+			t.Fatal("expected error for short resolved webhook_secret")
+		}
+
+		c3 := DefaultSupportConfig()
+		c3.AgentToken = "env:TEST_SHORT_SUPPORT_SECRET"
+		if err := c3.resolveEnv(); err != nil {
+			t.Fatalf("resolveEnv agent_token: %v", err)
+		}
+		if err := c3.validate(); err == nil {
+			t.Fatal("expected error for short resolved agent_token")
+		}
+	})
 }

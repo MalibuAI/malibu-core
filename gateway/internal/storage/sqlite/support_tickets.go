@@ -10,9 +10,18 @@ import (
 	"github.com/augstar/macprovider-gateway/internal/storage"
 )
 
-const supportMaxListLimit = 200
+const (
+	supportMaxListLimit      = 200
+	supportMaxThreadMessages = 1000
+	supportTimeLayout        = "2006-01-02T15:04:05.000000000Z"
+)
 
-const supportTimeLayout = "2006-01-02T15:04:05.000000000Z"
+var (
+	validSupportStatuses     = map[string]bool{"open": true, "waiting_on_user": true, "escalated": true, "resolved": true, "closed": true}
+	validSupportPriorities   = map[string]bool{"low": true, "normal": true, "high": true, "urgent": true}
+	validSupportHandlerModes = map[string]bool{"agent_auto": true, "agent_copilot": true, "human_only": true}
+	validSupportCategories   = map[string]bool{"billing": true, "plans": true, "api_error": true, "account_keys": true, "general": true, "other": true}
+)
 
 func encodeSupportTime(t time.Time) string {
 	if t.IsZero() {
@@ -636,11 +645,34 @@ func (s *Store) AdminReplySupportTicket(ctx context.Context, p storage.SupportAd
 		}
 		return storage.SupportTicket{}, storage.SupportTicketMessage{}, err
 	}
+	if p.NextStatus != "" && !validSupportStatuses[p.NextStatus] {
+		return storage.SupportTicket{}, storage.SupportTicketMessage{}, errors.New("invalid support ticket status")
+	}
+	if p.SetHandlerMode != "" && !validSupportHandlerModes[p.SetHandlerMode] {
+		return storage.SupportTicket{}, storage.SupportTicketMessage{}, errors.New("invalid support handler mode")
+	}
+	if p.Message.SenderRole != "agent" && p.Message.SenderRole != "operator" {
+		return storage.SupportTicket{}, storage.SupportTicketMessage{}, errors.New("invalid support sender role")
+	}
 	if p.Message.SenderRole == "agent" && (ticket.HandlerMode == "human_only" || ticket.Status == "escalated") {
 		return storage.SupportTicket{}, storage.SupportTicketMessage{}, storage.ErrSupportHumanTakeover
 	}
-	if p.Message.SenderRole == "agent" && ticket.Status == "closed" {
+	if p.Message.SenderRole == "agent" && p.SetHandlerMode != "" && p.SetHandlerMode != "human_only" {
+		return storage.SupportTicket{}, storage.SupportTicketMessage{}, storage.ErrSupportHumanTakeover
+	}
+	if p.Message.SenderRole == "agent" && p.NextStatus == "closed" {
+		return storage.SupportTicket{}, storage.SupportTicketMessage{}, storage.ErrSupportHumanTakeover
+	}
+	if ticket.Status == "closed" && (p.NextStatus == "" || p.NextStatus == "closed") {
 		return storage.SupportTicket{}, storage.SupportTicketMessage{}, storage.ErrSupportTicketClosed
+	}
+
+	var totalMsgs int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM support_ticket_messages WHERE ticket_id = ?`, ticket.TicketID).Scan(&totalMsgs); err != nil {
+		return storage.SupportTicket{}, storage.SupportTicketMessage{}, err
+	}
+	if totalMsgs >= supportMaxThreadMessages {
+		return storage.SupportTicket{}, storage.SupportTicketMessage{}, storage.ErrSupportMessageLimitReached
 	}
 
 	msg := p.Message
@@ -661,9 +693,12 @@ func (s *Store) AdminReplySupportTicket(ctx context.Context, p storage.SupportAd
 		nextStatus = p.NextStatus
 	}
 	nextMode := ticket.HandlerMode
-	if p.SetHandlerMode != "" {
+	if p.NextStatus == "escalated" {
+		// Escalating always locks the thread for human handling.
+		nextMode = "human_only"
+	} else if p.SetHandlerMode != "" {
 		nextMode = p.SetHandlerMode
-	} else if msg.SenderRole == "operator" || p.NextStatus == "escalated" {
+	} else if msg.SenderRole == "operator" {
 		nextMode = "human_only"
 	}
 	nowUTC := p.Now.UTC()
@@ -714,6 +749,12 @@ func (s *Store) AdminPatchSupportTicket(ctx context.Context, p storage.SupportAd
 		return storage.SupportTicket{}, nil, err
 	}
 
+	if (p.Status != "" && !validSupportStatuses[p.Status]) ||
+		(p.Priority != "" && !validSupportPriorities[p.Priority]) ||
+		(p.HandlerMode != "" && !validSupportHandlerModes[p.HandlerMode]) ||
+		(p.Category != "" && !validSupportCategories[p.Category]) {
+		return storage.SupportTicket{}, nil, errors.New("invalid support ticket patch field")
+	}
 	if p.RequireOperatorForReopen && ticket.Status == "closed" && p.Status != "" && p.Status != "closed" {
 		return storage.SupportTicket{}, nil, storage.ErrSupportTicketClosed
 	}
@@ -722,6 +763,9 @@ func (s *Store) AdminPatchSupportTicket(ctx context.Context, p storage.SupportAd
 	}
 	if p.RequireOperatorForReopen && ticket.HandlerMode == "human_only" &&
 		((p.HandlerMode != "" && p.HandlerMode != "human_only") || (p.Status != "" && p.Status != ticket.Status)) {
+		return storage.SupportTicket{}, nil, storage.ErrSupportHumanTakeover
+	}
+	if p.RequireOperatorForReopen && p.Status == "escalated" && p.HandlerMode != "" && p.HandlerMode != "human_only" {
 		return storage.SupportTicket{}, nil, storage.ErrSupportHumanTakeover
 	}
 	nextStatus := ticket.Status
@@ -733,10 +777,10 @@ func (s *Store) AdminPatchSupportTicket(ctx context.Context, p storage.SupportAd
 		nextPriority = p.Priority
 	}
 	nextMode := ticket.HandlerMode
-	if p.HandlerMode != "" {
-		nextMode = p.HandlerMode
-	} else if p.Status == "escalated" {
+	if p.Status == "escalated" {
 		nextMode = "human_only"
+	} else if p.HandlerMode != "" {
+		nextMode = p.HandlerMode
 	}
 	nextCategory := ticket.Category
 	if p.Category != "" {
@@ -752,6 +796,13 @@ func (s *Store) AdminPatchSupportTicket(ctx context.Context, p storage.SupportAd
 
 	var insertedNote *storage.SupportTicketMessage
 	if p.InternalNote != nil {
+		var totalMsgs int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM support_ticket_messages WHERE ticket_id = ?`, ticket.TicketID).Scan(&totalMsgs); err != nil {
+			return storage.SupportTicket{}, nil, err
+		}
+		if totalMsgs >= supportMaxThreadMessages {
+			return storage.SupportTicket{}, nil, storage.ErrSupportMessageLimitReached
+		}
 		note := *p.InternalNote
 		note.TicketID = ticket.TicketID
 		note.IsInternalNote = true

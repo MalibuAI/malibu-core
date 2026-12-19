@@ -74,7 +74,10 @@ func (s SupportConfig) validate() error {
 	default:
 		return fmt.Errorf("support.default_handler_mode must be agent_copilot, agent_auto, or human_only")
 	}
-	if s.AgentToken != "" && !strings.HasPrefix(s.AgentToken, "env:") && len(s.AgentToken) < MinSupportWebhookSecretBytes {
+	if strings.HasPrefix(s.AgentToken, "env:") {
+		return fmt.Errorf("support.agent_token contains unresolved env: reference")
+	}
+	if s.AgentToken != "" && len(s.AgentToken) < MinSupportWebhookSecretBytes {
 		return fmt.Errorf("support.agent_token must be at least %d bytes", MinSupportWebhookSecretBytes)
 	}
 	if s.ConsoleBaseURL != "" {
@@ -82,8 +85,11 @@ func (s SupportConfig) validate() error {
 			return err
 		}
 	}
-	if strings.TrimSpace(s.WebhookURL) == "" || strings.HasPrefix(s.WebhookURL, "env:") {
+	if strings.TrimSpace(s.WebhookURL) == "" {
 		return nil
+	}
+	if strings.HasPrefix(s.WebhookURL, "env:") {
+		return fmt.Errorf("support.webhook_url contains unresolved env: reference")
 	}
 	parsed, err := url.Parse(s.WebhookURL)
 	if err != nil || parsed.Host == "" {
@@ -96,7 +102,10 @@ func (s SupportConfig) validate() error {
 	if parsed.Scheme != "https" && !(parsed.Scheme == "http" && (host == "127.0.0.1" || host == "::1")) {
 		return fmt.Errorf("support.webhook_url must use https (http allowed only for 127.0.0.1 or ::1)")
 	}
-	if !strings.HasPrefix(s.WebhookSecret, "env:") && len(s.WebhookSecret) < MinSupportWebhookSecretBytes {
+	if strings.HasPrefix(s.WebhookSecret, "env:") {
+		return fmt.Errorf("support.webhook_secret contains unresolved env: reference")
+	}
+	if len(s.WebhookSecret) < MinSupportWebhookSecretBytes {
 		return fmt.Errorf("support.webhook_secret must be at least %d bytes when support.webhook_url is set", MinSupportWebhookSecretBytes)
 	}
 	return nil

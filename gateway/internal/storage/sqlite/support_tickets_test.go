@@ -170,6 +170,53 @@ func TestSupportTicketLifecycleAndIsolation(t *testing.T) {
 	}); !errors.Is(err, storage.ErrSupportHumanTakeover) {
 		t.Fatalf("agent patch human_only status change err=%v, want ErrSupportHumanTakeover", err)
 	}
+
+	// Agent reply cannot set handler_mode away from human_only, close, or override escalation lock.
+	tOpen := storage.SupportTicket{
+		TicketID: "tkt_open_guard", AccountID: "acct_a", Channel: "console_ticket", Category: "api_error",
+		Subject: "Open guard", Status: "open", Priority: "normal", HandlerMode: "agent_copilot",
+		LastUserActivity: now, CreatedAt: now, UpdatedAt: now,
+	}
+	if err := s.CreateSupportTicket(ctx, tOpen, storage.SupportTicketMessage{
+		MessageID: "tmsg_open_guard", TicketID: "tkt_open_guard", SenderRole: "user", SenderLabel: "You", Body: "Help", CreatedAt: now,
+	}, 5); err != nil {
+		t.Fatalf("create open guard ticket: %v", err)
+	}
+	if _, _, err := s.AdminReplySupportTicket(ctx, storage.SupportAdminReplyParams{
+		TicketID: "tkt_open_guard", SetHandlerMode: "agent_auto",
+		Message: storage.SupportTicketMessage{MessageID: "tmsg_ag_mode", SenderRole: "agent", Body: "hi"},
+		Now:     now.Add(11 * time.Second),
+	}); !errors.Is(err, storage.ErrSupportHumanTakeover) {
+		t.Fatalf("agent reply setting agent_auto err=%v, want ErrSupportHumanTakeover", err)
+	}
+	if _, _, err := s.AdminReplySupportTicket(ctx, storage.SupportAdminReplyParams{
+		TicketID: "tkt_open_guard", NextStatus: "closed",
+		Message: storage.SupportTicketMessage{MessageID: "tmsg_ag_close", SenderRole: "agent", Body: "bye"},
+		Now:     now.Add(11 * time.Second),
+	}); !errors.Is(err, storage.ErrSupportHumanTakeover) {
+		t.Fatalf("agent reply closing ticket err=%v, want ErrSupportHumanTakeover", err)
+	}
+	if _, _, err := s.AdminReplySupportTicket(ctx, storage.SupportAdminReplyParams{
+		TicketID: "tkt_open_guard", NextStatus: "escalated", SetHandlerMode: "agent_auto",
+		Message: storage.SupportTicketMessage{MessageID: "tmsg_ag_esc", SenderRole: "agent", Body: "escalate"},
+		Now:     now.Add(11 * time.Second),
+	}); !errors.Is(err, storage.ErrSupportHumanTakeover) {
+		t.Fatalf("agent reply escalating with agent_auto err=%v, want ErrSupportHumanTakeover", err)
+	}
+	// Operator reply on closed ticket without explicit NextStatus returns ErrSupportTicketClosed.
+	if _, _, err := s.AdminReplySupportTicket(ctx, storage.SupportAdminReplyParams{
+		TicketID: "tkt_a1",
+		Message:  storage.SupportTicketMessage{MessageID: "tmsg_op_closed", SenderRole: "operator", Body: "late"},
+		Now:      now.Add(12 * time.Second),
+	}); !errors.Is(err, storage.ErrSupportTicketClosed) {
+		t.Fatalf("operator reply on closed without NextStatus err=%v, want ErrSupportTicketClosed", err)
+	}
+	// Invalid enum rejected in Go before SQLite CHECK error.
+	if _, _, err := s.AdminPatchSupportTicket(ctx, storage.SupportAdminPatchParams{
+		TicketID: "tkt_open_guard", Status: "not_a_status", Now: now.Add(12 * time.Second),
+	}); err == nil {
+		t.Fatal("expected error for invalid status enum")
+	}
 }
 
 func TestSupportOpenLimitAndVisitorClaim(t *testing.T) {

@@ -162,23 +162,49 @@ func TestUnlimitedTrialRenewalOutOfOrderAndTransientFailure(t *testing.T) {
 			t.Fatalf("%+v", st)
 		}
 	})
-	t.Run("finalize fails then redelivery", func(t *testing.T) {
-		svc, _, fake, now, _ := startGrantedTrial(t)
+	t.Run("finalize fails: one try, Stripe's schedule takes over", func(t *testing.T) {
+		svc, store, fake, now, _ := startGrantedTrial(t)
 		fake.failFinalize = 1
 		if rec := postStripeEvent(t, svc, *now, "evt_created", "invoice.created", map[string]any{"id": "in_renew"}); rec.Code != 200 {
 			t.Fatalf("a Stripe error must not fail invoice.created (it delays Stripe's own finalization): %d", rec.Code)
 		}
-		if f, p := fake.invoiceCalls(); f != 1 || p != 0 {
-			t.Fatalf("finalize=%d pay=%d", f, p)
-		}
+		// A duplicate delivery reuses the key and gets the stored error back:
+		// no pay attempt, no second finalize.
 		if rec := postStripeEvent(t, svc, *now, "evt_created", "invoice.created", map[string]any{"id": "in_renew"}); rec.Code != 200 {
 			t.Fatalf("redelivery %d", rec.Code)
 		}
-		if f, p := fake.invoiceCalls(); f != 2 || p != 1 {
+		fake.mu.Lock()
+		status := fake.invoices["in_renew"]["status"]
+		fake.mu.Unlock()
+		if f, p := fake.invoiceCalls(); f != 2 || p != 0 || status != "draft" || fake.invoiceKeys[0] != fake.invoiceKeys[1] {
+			t.Fatalf("finalize=%d pay=%d status=%v keys=%v", f, p, status, fake.invoiceKeys)
+		}
+		if st := unlimitedActive(t, store, "acct_t", *now); st.Active {
+			t.Fatal("no access while the renewal is unpaid")
+		}
+	})
+	t.Run("stripe already shows the subscription canceled", func(t *testing.T) {
+		svc, _, fake, now, _ := startGrantedTrial(t)
+		fake.mu.Lock()
+		fake.subs["sub_t"]["status"] = "canceled"
+		fake.mu.Unlock()
+		if rec := postStripeEvent(t, svc, *now, "evt_created", "invoice.created", map[string]any{"id": "in_renew"}); rec.Code != 200 {
+			t.Fatalf("%d", rec.Code)
+		}
+		if f, p := fake.invoiceCalls(); f != 0 || p != 0 {
 			t.Fatalf("finalize=%d pay=%d", f, p)
 		}
-		if fake.invoiceKeys[0] != fake.invoiceKeys[1] {
-			t.Fatalf("finalize keys differ: %v", fake.invoiceKeys)
+	})
+	t.Run("invoice that invoice.paid cannot mint", func(t *testing.T) {
+		svc, _, fake, now, _ := startGrantedTrial(t)
+		fake.mu.Lock()
+		fake.invoices["in_renew"]["lines"].(map[string]any)["has_more"] = true
+		fake.mu.Unlock()
+		if rec := postStripeEvent(t, svc, *now, "evt_created", "invoice.created", map[string]any{"id": "in_renew"}); rec.Code != 200 {
+			t.Fatalf("%d", rec.Code)
+		}
+		if f, p := fake.invoiceCalls(); f != 0 || p != 0 {
+			t.Fatalf("finalize=%d pay=%d", f, p)
 		}
 	})
 	t.Run("finalized but pay not attempted", func(t *testing.T) {

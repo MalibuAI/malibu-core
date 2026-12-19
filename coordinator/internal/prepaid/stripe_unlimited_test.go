@@ -42,8 +42,16 @@ type fakeUnlimitedStripe struct {
 	// declinePay makes invoice pay calls fail as a card decline.
 	failFinalize int
 	declinePay   bool
-	// invoiceKeys holds the Idempotency-Key of each finalize and pay call.
+	// invoiceKeys holds the Idempotency-Key of each finalize and pay call;
+	// idemReplies replays the first reply to a key, errors included, as
+	// Stripe does for 24 hours.
 	invoiceKeys []string
+	idemReplies map[string]idemReply
+}
+
+type idemReply struct {
+	code int
+	body []byte
 }
 
 func newFakeUnlimitedStripe() *fakeUnlimitedStripe {
@@ -129,7 +137,24 @@ func (f *fakeUnlimitedStripe) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
-		f.invoiceKeys = append(f.invoiceKeys, r.Header.Get("Idempotency-Key"))
+		idemKey := r.Header.Get("Idempotency-Key")
+		f.invoiceKeys = append(f.invoiceKeys, idemKey)
+		if rep, ok := f.idemReplies[idemKey]; ok {
+			w.WriteHeader(rep.code)
+			_, _ = w.Write(rep.body)
+			return
+		}
+		rec := httptest.NewRecorder()
+		defer func() {
+			if f.idemReplies == nil {
+				f.idemReplies = map[string]idemReply{}
+			}
+			f.idemReplies[idemKey] = idemReply{rec.Code, rec.Body.Bytes()}
+			w.WriteHeader(rec.Code)
+			_, _ = w.Write(rec.Body.Bytes())
+		}()
+		w := rec
+		write := func(v any) { _ = json.NewEncoder(w).Encode(v) }
 		stripeErr := func(code int, typ, c string) {
 			w.WriteHeader(code)
 			write(map[string]any{"error": map[string]any{"type": typ, "code": c}})

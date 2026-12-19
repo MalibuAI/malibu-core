@@ -248,7 +248,7 @@ func (s *Server) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 	}
 	status, payload, err := s.callStripeInternal(r.Context(), http.MethodPost, "stripe/webhook", "", requestID(r), sigHeader, raw)
 	if err != nil {
-		writeStripeUnavailable(w)
+		writeStripeWebhookUnavailable(w, raw)
 		return
 	}
 	setNoStoreHeaders(w.Header())
@@ -283,6 +283,24 @@ func (s *Server) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 	case status == http.StatusBadRequest:
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Invalid Stripe webhook event")
 	default:
-		writeStripeUnavailable(w)
+		writeStripeWebhookUnavailable(w, raw)
 	}
+}
+
+// writeStripeWebhookUnavailable answers a webhook the coordinator could not
+// take. An invoice.created event is acknowledged anyway: the coordinator
+// handles it best effort (SPEC-005 I.11), and Stripe holds back automatic
+// finalization of every subscription invoice while invoice.created
+// deliveries fail, so an outage here must not delay renewal charges. Nothing
+// is acted on for the unverified body. Every other event gets 503 so Stripe
+// retries it.
+func writeStripeWebhookUnavailable(w http.ResponseWriter, raw []byte) {
+	var event struct {
+		Type string `json:"type"`
+	}
+	if json.Unmarshal(raw, &event) == nil && event.Type == "invoice.created" {
+		writeJSON(w, http.StatusOK, map[string]any{"received": true, "deferred": true})
+		return
+	}
+	writeStripeUnavailable(w)
 }

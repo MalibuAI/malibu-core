@@ -19,6 +19,7 @@ import (
 	"github.com/augstar/macprovider-gateway/internal/dbimport"
 	"github.com/augstar/macprovider-gateway/internal/instance"
 	"github.com/augstar/macprovider-gateway/internal/outbound"
+	"github.com/augstar/macprovider-gateway/internal/replica"
 	"github.com/augstar/macprovider-gateway/internal/router"
 	"github.com/augstar/macprovider-gateway/internal/settlement/journal"
 	"github.com/augstar/macprovider-gateway/internal/storage"
@@ -108,14 +109,68 @@ func main() {
 		slog.Error("invalid runtime options", "error", err)
 		os.Exit(1)
 	}
+	repl, err := resolveReplicationOptions(os.Getenv)
+	if err != nil {
+		slog.Error("invalid replication options", "error", err)
+		os.Exit(1)
+	}
+	// The seed stays in repl only; nothing this process starts inherits it.
+	_ = os.Unsetenv(envPeerKeySeed)
+	_ = os.Unsetenv(envPeerKeySeedPrevious)
+	if err := validateReplicationRole(repl, opts.Instance); err != nil {
+		slog.Error("invalid replication options", "error", err)
+		os.Exit(1)
+	}
+	var replDBs map[string]string
+	if repl.Role != roleOff {
+		if replDBs, err = replicaDatabases(&cfg); err != nil {
+			slog.Error("invalid replication options", "error", err)
+			os.Exit(1)
+		}
+	}
+	if repl.Role != roleOff {
+		if _, err := repl.peerIdentity(); err != nil {
+			slog.Error("invalid replication options", "error", err)
+			os.Exit(1)
+		}
+	}
+	if repl.Role == roleStandby {
+		// A standby never opens the store (that would migrate the copy),
+		// takes no instance lock and starts no listener for buyers.
+		if *checkOnly {
+			for name, p := range replDBs {
+				if err := replica.CheckCopy(p); err != nil {
+					slog.Error("replication standby: copy cannot be followed", "db", name, "error", err)
+					os.Exit(1)
+				}
+			}
+			slog.Info("replication standby: options valid", "peer", repl.PeerURL, "databases", len(replDBs))
+			return
+		}
+		os.Exit(runStandby(ctx, repl, replDBs))
+	}
+	if err := refuseStandbyCopies(localDatabases(&cfg)); err != nil {
+		slog.Error("refusing to open a standby copy", "error", err)
+		os.Exit(1)
+	}
 	journalDir := instance.JournalDir(cfg.SettlementJournalDir(), opts.Instance)
+	// From here a startup failure sets exitCode and returns, so the deferred
+	// closes (sources, storage, journal, instance lock) run first; this
+	// defer, registered before them, exits last.
+	exitCode := 0
+	defer func() {
+		if exitCode != 0 {
+			os.Exit(exitCode)
+		}
+	}()
 	if !*checkOnly {
 		// Taken first and released last (defer order): holding it is what
 		// tells a peer instance this one is alive.
 		lock, dir, err := acquireInstance(cfg, opts.Instance)
 		if err != nil {
 			slog.Error("acquire gateway instance failed", "instance", instance.Label(opts.Instance), "error", err)
-			os.Exit(1)
+			exitCode = 1
+			return
 		}
 		journalDir = dir
 		defer func() { _ = lock.Unlock() }()
@@ -128,16 +183,36 @@ func main() {
 	store, err := sqlite.Open(ctx, cfg.Storage.DBPath)
 	if err != nil {
 		slog.Error("open storage failed", "driver", cfg.Storage.Driver, "path", cfg.Storage.DBPath, "error", err)
-		os.Exit(1)
+		exitCode = 1
+		return
 	}
 	defer func() {
 		if err := store.Close(); err != nil {
 			slog.Warn("close storage failed", "error", err)
 		}
 	}()
+	// Right after the store opens (migrations done, nothing else running):
+	// StartGeneration writes the database header once. Sources are closed
+	// after the peer listener and before the store.
+	replSources := map[string]*replica.Source{}
+	defer func() {
+		for _, s := range replSources {
+			_ = s.Close()
+		}
+	}()
+	if repl.Role == rolePrimary && !*checkOnly {
+		src, err := startSource("gateway", replDBs["gateway"])
+		if err != nil {
+			slog.Error("replication primary: start failed", "error", err)
+			exitCode = 1
+			return
+		}
+		replSources["gateway"] = src
+	}
 	if err := store.SetOwnerInstance(opts.Instance); err != nil {
 		slog.Error("set gateway instance failed", "error", err)
-		os.Exit(1)
+		exitCode = 1
+		return
 	}
 
 	// #763: open the durable settlement journal next to the database it
@@ -147,7 +222,8 @@ func main() {
 	settlementJournal, err := openSettlementJournalAt(cfg, journalDir)
 	if err != nil {
 		slog.Error("open settlement journal failed", "dir", journalDir, "error", err)
-		os.Exit(1)
+		exitCode = 1
+		return
 	}
 	defer func() {
 		if err := settlementJournal.Close(); err != nil {
@@ -164,7 +240,8 @@ func main() {
 	readStore, err := sqlite.OpenReadOnly(ctx, cfg.Storage.DBPath)
 	if err != nil {
 		slog.Error("open read-only storage failed", "path", cfg.Storage.DBPath, "error", err)
-		os.Exit(1)
+		exitCode = 1
+		return
 	}
 	defer func() {
 		if err := readStore.Close(); err != nil {
@@ -184,7 +261,6 @@ func main() {
 	if *checkOnly {
 		return
 	}
-
 	go runReservationReaper(ctx, store, time.Duration(cfg.Quotas.ReaperIntervalHours)*time.Hour)
 	go runOAuthStatePruner(ctx, store, time.Minute)
 	go runTableRetention(ctx, store, cfg.Storage.Retention)
@@ -194,7 +270,8 @@ func main() {
 	coordinatorTLS, err := cfg.Coordinator.TLSClientConfig()
 	if err != nil {
 		slog.Error("coordinator client configuration invalid", "error", err)
-		os.Exit(1)
+		exitCode = 1
+		return
 	}
 	coordinatorClient := newCoordinatorClientTLS(cfg, coordinatorTLS)
 	oauthClient := &http.Client{Timeout: 30 * time.Second}
@@ -211,7 +288,22 @@ func main() {
 		sm, stopSeller, err := openSellerMarket(ctx, cfg, coordinatorClient)
 		if err != nil {
 			slog.Error("CRITICAL seller marketplace startup check failed; seller API and routing stay off", "error", err)
+			if repl.Role == rolePrimary {
+				// The standby asking for it gets 404 and keeps copying the
+				// gateway DB; the seller DB is copied again once it starts.
+				slog.Error("replication primary: seller database not served", "db_path", cfg.SellerMarketplace.DBPath)
+			}
 		} else {
+			if repl.Role == rolePrimary {
+				src, err := startSource("seller", replDBs["seller"])
+				if err != nil {
+					slog.Error("replication primary: start failed", "error", err)
+					stopSeller()
+					exitCode = 1
+					return
+				}
+				replSources["seller"] = src
+			}
 			gatewayRouter.SetSellerMarket(sm)
 			gatewayRouter.StartSellerReportWorker(ctx, sm)
 			defer func() {
@@ -293,7 +385,8 @@ func main() {
 		st, err := gatewayRouter.ReloadRouterBackendSnapshot(false)
 		if err != nil {
 			slog.Error("initial router_backend snapshot verification failed", "path", cfg.RouterBackend.SnapshotPath, "error", err)
-			os.Exit(1)
+			exitCode = 1
+			return
 		}
 		slog.Info("router_backend signed snapshot loaded", "version", st.SnapshotVersion, "sha256", st.SnapshotSHA256, "models", st.ModelsCount)
 		go runRouterSnapshotSIGHUP(ctx, gatewayRouter)
@@ -318,6 +411,17 @@ func main() {
 	}
 	if cfg.RuntimePolicy.Enabled {
 		go gatewayRouter.RunRuntimePolicyPoller(ctx)
+	}
+	if repl.Role == rolePrimary {
+		peerServer, err := startPeerServer(repl, replSources)
+		if err != nil {
+			slog.Error("replication primary: start peer listener failed", "error", err)
+			exitCode = 1
+			return
+		}
+		// Closed after the HTTP drain (defer order): a pass cut by the close
+		// rolls back on the standby, and the next primary serves the next.
+		defer func() { _ = peerServer.Close() }()
 	}
 	httpServer := newHTTPServer(opts.listenAddress(cfg), withWriteStallDeadline(gatewayRouter.Handler(), writeStall))
 	var listenFailed atomic.Bool

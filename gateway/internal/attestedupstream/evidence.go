@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"sync"
 	"time"
@@ -73,15 +74,32 @@ type GPUEvidence struct {
 // fetch the bytes by digest and check the hash themselves, so no party that
 // relays them can substitute other evidence.
 //
-// PolicySHA256, VerifiedAt and ExpiresAt are copied from the envelope by Seal
-// so tee-router can enforce them without trusting the adapter; an Evidence
-// not produced by Seal has them zero and is refused.
+// tee-router never trusts how an adapter built an Evidence: it re-parses and
+// re-validates Bundle with Open before using it.
 type Evidence struct {
-	Bundle       []byte
-	Digest       [32]byte
-	PolicySHA256 string
-	VerifiedAt   time.Time
-	ExpiresAt    time.Time
+	Bundle []byte
+	Digest [32]byte
+}
+
+// TCBNotAppraised is the cpu.tcb_status of an adapter that does not appraise
+// the platform TCB. Any other value is an Intel PCS TCB status.
+const TCBNotAppraised = "not_appraised"
+
+var tcbStatuses = map[string]bool{
+	TCBNotAppraised:                     true,
+	"UpToDate":                          true,
+	"SWHardeningNeeded":                 true,
+	"ConfigurationNeeded":               true,
+	"ConfigurationAndSWHardeningNeeded": true,
+	"OutOfDate":                         true,
+	"OutOfDateConfigurationNeeded":      true,
+	"Revoked":                           true,
+}
+
+// TCBAcceptable reports whether a platform with this status may be served:
+// anything known except a revoked or out-of-date platform.
+func TCBAcceptable(status string) bool {
+	return tcbStatuses[status] && status != "Revoked" && !strings.HasPrefix(status, "OutOfDate")
 }
 
 // DigestString returns "sha256:<hex>".
@@ -89,54 +107,11 @@ func (e *Evidence) DigestString() string { return DigestPrefix + hex.EncodeToStr
 
 // Seal validates env and serializes it.
 func Seal(env Envelope) (*Evidence, error) {
-	if env.Version != EnvelopeVersion {
-		return nil, fmt.Errorf("evidence: version must be %d", EnvelopeVersion)
-	}
-	if _, err := ParsePolicySHA256(env.PolicySHA256); err != nil {
-		return nil, errors.New("evidence: policy_sha256 is required")
-	}
-	if strings.TrimSpace(env.InstanceID) == "" {
-		return nil, errors.New("evidence: instance_id is required")
-	}
-	if n, err := hex.DecodeString(env.NonceHex); err != nil || len(n) != 32 || strings.ToLower(env.NonceHex) != env.NonceHex {
-		return nil, errors.New("evidence: nonce must be 32 bytes as lowercase hex")
-	}
-	if env.VerifiedAt.IsZero() || !env.ExpiresAt.After(env.VerifiedAt) {
-		return nil, errors.New("evidence: verified_at and a later expires_at are required")
-	}
-	if env.CPU.Type != "intel-tdx" {
-		return nil, errors.New("evidence: cpu.type must be intel-tdx")
-	}
-	if strings.TrimSpace(env.CPU.TCBStatus) == "" {
-		return nil, errors.New("evidence: cpu.tcb_status is required (\"not_appraised\" if the adapter does not appraise TCB)")
-	}
-	if env.ExpiresAt.Sub(env.VerifiedAt) > MaxEvidenceTTL {
-		return nil, fmt.Errorf("evidence: expires_at - verified_at exceeds %s", MaxEvidenceTTL)
-	}
-	if q, err := base64.StdEncoding.DecodeString(env.CPU.QuoteB64); err != nil || len(q) == 0 {
-		return nil, errors.New("evidence: cpu.quote must be non-empty standard base64")
-	}
-	if len(env.GPU) == 0 {
-		return nil, errors.New("evidence: at least one gpu evidence entry is required")
-	}
-	overall := 0
-	for i, g := range env.GPU {
-		if (g.Type != "nvidia-eat" && g.Type != "nvidia-eat-gpu") || strings.TrimSpace(g.Token) == "" {
-			return nil, fmt.Errorf("evidence: gpu[%d] must be a non-empty nvidia-eat or nvidia-eat-gpu token", i)
-		}
-		if g.Type == "nvidia-eat" {
-			overall++
-		}
-	}
-	if overall != 1 {
-		return nil, errors.New("evidence: exactly one overall nvidia-eat token is required")
-	}
-	b := bytes.TrimSpace(env.Binding)
-	if len(b) == 0 || b[0] != '{' || !json.Valid(b) {
-		return nil, errors.New("evidence: binding must be a JSON object")
-	}
 	env.VerifiedAt = env.VerifiedAt.UTC()
 	env.ExpiresAt = env.ExpiresAt.UTC()
+	if err := validateEnvelope(&env); err != nil {
+		return nil, err
+	}
 	raw, err := json.Marshal(env)
 	if err != nil {
 		return nil, fmt.Errorf("evidence: %w", err)
@@ -144,7 +119,79 @@ func Seal(env Envelope) (*Evidence, error) {
 	if len(raw) > MaxBundleBytes {
 		return nil, fmt.Errorf("evidence: bundle exceeds %d bytes", MaxBundleBytes)
 	}
-	return &Evidence{Bundle: raw, Digest: sha256.Sum256(raw), PolicySHA256: env.PolicySHA256, VerifiedAt: env.VerifiedAt, ExpiresAt: env.ExpiresAt}, nil
+	return &Evidence{Bundle: raw, Digest: sha256.Sum256(raw)}, nil
+}
+
+// Open strictly parses and validates a bundle: one JSON object, no unknown
+// fields, no trailing data, every Seal rule. tee-router uses it so what it
+// enforces comes from the bytes it serves, not from how the adapter built them.
+func Open(bundle []byte) (*Envelope, error) {
+	if len(bundle) == 0 || len(bundle) > MaxBundleBytes {
+		return nil, errors.New("evidence: bundle empty or too large")
+	}
+	dec := json.NewDecoder(bytes.NewReader(bundle))
+	dec.DisallowUnknownFields()
+	var env Envelope
+	if err := dec.Decode(&env); err != nil {
+		return nil, fmt.Errorf("evidence: %w", err)
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, errors.New("evidence: trailing data after bundle")
+	}
+	if err := validateEnvelope(&env); err != nil {
+		return nil, err
+	}
+	return &env, nil
+}
+
+func validateEnvelope(env *Envelope) error {
+	if env.Version != EnvelopeVersion {
+		return fmt.Errorf("evidence: version must be %d", EnvelopeVersion)
+	}
+	if _, err := ParsePolicySHA256(env.PolicySHA256); err != nil {
+		return errors.New("evidence: policy_sha256 is required")
+	}
+	if strings.TrimSpace(env.InstanceID) == "" {
+		return errors.New("evidence: instance_id is required")
+	}
+	if n, err := hex.DecodeString(env.NonceHex); err != nil || len(n) != 32 || strings.ToLower(env.NonceHex) != env.NonceHex {
+		return errors.New("evidence: nonce must be 32 bytes as lowercase hex")
+	}
+	if env.VerifiedAt.IsZero() || !env.ExpiresAt.After(env.VerifiedAt) {
+		return errors.New("evidence: verified_at and a later expires_at are required")
+	}
+	if env.CPU.Type != "intel-tdx" {
+		return errors.New("evidence: cpu.type must be intel-tdx")
+	}
+	if !tcbStatuses[env.CPU.TCBStatus] {
+		return errors.New("evidence: cpu.tcb_status must be \"not_appraised\" or an Intel PCS TCB status")
+	}
+	if env.ExpiresAt.Sub(env.VerifiedAt) > MaxEvidenceTTL {
+		return fmt.Errorf("evidence: expires_at - verified_at exceeds %s", MaxEvidenceTTL)
+	}
+	if q, err := base64.StdEncoding.DecodeString(env.CPU.QuoteB64); err != nil || len(q) == 0 {
+		return errors.New("evidence: cpu.quote must be non-empty standard base64")
+	}
+	if len(env.GPU) == 0 {
+		return errors.New("evidence: at least one gpu evidence entry is required")
+	}
+	overall := 0
+	for i, g := range env.GPU {
+		if (g.Type != "nvidia-eat" && g.Type != "nvidia-eat-gpu") || strings.TrimSpace(g.Token) == "" {
+			return fmt.Errorf("evidence: gpu[%d] must be a non-empty nvidia-eat or nvidia-eat-gpu token", i)
+		}
+		if g.Type == "nvidia-eat" {
+			overall++
+		}
+	}
+	if overall != 1 {
+		return errors.New("evidence: exactly one overall nvidia-eat token is required")
+	}
+	b := bytes.TrimSpace(env.Binding)
+	if len(b) == 0 || b[0] != '{' || !json.Valid(b) {
+		return errors.New("evidence: binding must be a JSON object")
+	}
+	return nil
 }
 
 // ParseDigest parses a digest written as 64 lowercase hex, with or without

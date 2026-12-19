@@ -730,3 +730,29 @@ func TestIdlessDedupeNeverSeesTEERequests(t *testing.T) {
 		t.Fatalf("fleet-control left %d id-less dedupe entries, want 1", n)
 	}
 }
+
+// A relay-blind envelope for a -tee model is refused before the provider
+// fleet is reached: it would bypass the TEE route.
+func TestRelayBlindEnvelopeForTEEModelRefused(t *testing.T) {
+	dispatchCalls := 0
+	h, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(cfg *config.Config) {
+		cfg.Features.RelayBlindRequests.Enabled = true
+		cfg.Features.EHBP.Enabled = true
+		cfg.Features.EHBP.TEESealedOnly = true
+	}, WithHTTPClient(&http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		dispatchCalls++
+		return responseWithBody(http.StatusOK, nil, `{}`), nil
+	})}))
+	fullKey := createAccountAndKey(t, store, cfg, "acct_relay_blind_tee")
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(validRelayBlindRequestEnvelope(t, map[string]any{"model": "secure-tee"})))
+	req.Header.Set("Authorization", "Bearer "+fullKey)
+	resp := httptest.NewRecorder()
+	h.ServeHTTP(resp, req)
+	if resp.Code != http.StatusBadRequest {
+		t.Fatalf("status=%d body=%s", resp.Code, resp.Body.String())
+	}
+	assertErrorCode(t, resp.Body.String(), errCodeEHBPRequired)
+	if dispatchCalls != 0 {
+		t.Fatalf("dispatch calls=%d", dispatchCalls)
+	}
+}

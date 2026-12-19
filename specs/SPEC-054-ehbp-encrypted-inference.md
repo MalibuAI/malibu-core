@@ -1,12 +1,26 @@
 # SPEC-054 - EHBP Encrypted Inference Transport
 
-**Version:** 0.4.0
+**Version:** 0.5.0
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/Augustas11/macprovider/issues/2696
 
 - **Authority Domain**: `ehbp-encrypted-inference`
 - **Depends On**: `SPEC-001`, `SPEC-002`, `SPEC-005`, `SPEC-006`
+
+**Change log v0.5.0 (2026-12-19, Related: MalibuAI/malibu-core#18):** Adds §8
+(`SPEC-054-R010`): an attested-upstream mode for `tee-router`. The upstream is
+fixed by a policy document whose SHA-256 is a literal in the measured compose;
+`tee-router` verifies a GPU-TEE backend instance before it encrypts a request
+to it, serves only `/v1/chat/completions`, treats only an upstream `200` as
+attested content, and returns a content-addressed evidence bundle whose digest
+is written inside the sealed response body (first SSE comment, or the
+top-level JSON field `malibu_upstream_evidence`). In every mode `tee-router`
+strips an evidence marker that an upstream planted. New `tee-router` endpoint
+`GET /v1/ehbp/upstream-evidence/sha256:<hex>` (inbound token) and gateway
+pass-through (Malibu API key). Evidence envelope v1. The gateway setting
+`features.ehbp.tee_sealed_only` (SPEC-006 §5.4.7) refuses plaintext for
+`-tee` and TEE-routed models.
 
 **Change log v0.4.0 (2026-12-13, Related: MalibuAI/malibu-core#40):** Adds §7
 (`SPEC-054-R009`): EHBP TEE requests on `/v1/responses` and `/v1/messages`.
@@ -396,3 +410,69 @@ selector, so the quote it checks binds the key it encrypts to. The SDKs'
      the prompt count and pass it as `cached_prompt_tokens` on the routed
      billing close only when the admit priced a cache hit; the journal records
      the same count as the close.
+
+## 8. Attested Upstream (v0.5.0)
+
+- **SPEC-054-R010**: `tee-router` MAY run in attested-upstream mode, in which
+  the hop from `tee-router` to the inference backend is itself verified.
+  1. **Configuration.** The upstream is described by a policy document
+     (JSON, strict: unknown fields refused) delivered as
+     `TEE_ROUTER_UPSTREAM_POLICY_B64`. `TEE_ROUTER_UPSTREAM_POLICY_SHA256` MUST
+     be a literal in the measured compose; `tee-router` MUST compare it with
+     the SHA-256 of the delivered bytes before parsing them and MUST refuse
+     to start on a mismatch. In this mode `tee-router` MUST refuse to start
+     with an upstream URL, a route snapshot, the enclave cache, without the
+     `tee`/`enclave` boundary and a quote source, without `--require-ehbp`
+     and `--strict-zdr`, or without an inbound token. A measured compose
+     SHOULD set `TEE_ROUTER_REQUIRE_ATTESTED_UPSTREAM: "true"`, which makes
+     `tee-router` refuse to start without a policy; any value other than
+     true/false/1/0/empty is refused. R003's HTTPS-or-loopback rule applies
+     to the backend's endpoints as named in the policy.
+  2. **Verification before encryption.** `tee-router` MUST encrypt a request
+     only to a backend instance whose CPU TEE quote and GPU attestation it
+     verified against the policy, with a fresh nonce bound into the quote's
+     report data. One verification MAY be reused until its `expires_at`, at
+     most 30 minutes after `verified_at`. No verified instance:
+     `502` `upstream_attestation_failed`; nothing is sent.
+  3. **Routes and errors.** Only `/v1/chat/completions` is served; other
+     routes get `400` `enclave_cache_route_unsupported` before the backend is
+     reached, so they never count against the shared breaker. A model outside
+     the policy gets `400` `model_not_allowed`. Only an upstream `200` is
+     attested content. An upstream `400`, `413`, `415` or `422` becomes `400`
+     (same status) `upstream_rejected`; `429` and `5xx` keep their status
+     (`upstream_error`); every other status becomes `502` `upstream_error`.
+     Error bodies are generic, never the backend's, and an error never
+     carries evidence or the attestation headers.
+  4. **Evidence.** Every attested response carries an evidence bundle: the
+     envelope v1 of `gateway/internal/attestedupstream` (`v`,
+     `policy_sha256`, relay-asserted `instance_id`, `nonce`, `verified_at`,
+     `expires_at`, `cpu` with `type` `intel-tdx`, `quote`, `tcb_status` and
+     optional `event_log`, `gpu` with exactly one overall `nvidia-eat` token
+     and optional per-GPU `nvidia-eat-gpu` tokens, and an adapter-defined
+     `binding` object). `tcb_status` is `not_appraised` or an Intel PCS TCB
+     status; `tee-router` MUST refuse `Revoked` and `OutOfDate*`. Before
+     using a bundle `tee-router` MUST re-parse and re-validate the exact
+     bytes it will serve and check `policy_sha256` against the loaded
+     policy, the validity window and the 30-minute bound. Clients MUST hash
+     the bytes they receive and MUST ignore unknown envelope fields; `v`
+     changes only on a semantic break.
+  5. **Binding to the response.** `tee-router` MUST write the bundle digest
+     `sha256:<64 lowercase hex>` inside the EHBP-sealed body: for a stream,
+     the first SSE event is the comment line
+     `: malibu-upstream-evidence sha256:<hex>`; for JSON, the top-level field
+     `malibu_upstream_evidence` (every key equal to it under Unicode case
+     folding is removed first). In every mode, including plain, `tee-router`
+     MUST drop an SSE comment carrying the marker (lines split on LF, CRLF
+     or a bare CR; a leading BOM removed) and remove the JSON field from an
+     upstream body. A client that requires an attested upstream MUST use
+     only the first SSE event, MUST parse the JSON field with an exact,
+     case-sensitive key, MUST reject a sealed `200` without the digest, and
+     MUST require the EHBP end-of-stream sentinel. The response headers
+     `X-Malibu-Upstream-Attestation: gpu-tee-attested` and
+     `X-Malibu-Upstream-Evidence` are informative only.
+  6. **Fetching evidence.** `tee-router` serves
+     `GET /v1/ehbp/upstream-evidence/sha256:<hex>` (inbound token) from a
+     bounded store that keeps a bundle for 1 hour after its last use; the
+     gateway passes it through for a TEE route (SPEC-006 §5.4.8) after
+     checking the body hashes to the digest. Plain mode answers `404`.
+

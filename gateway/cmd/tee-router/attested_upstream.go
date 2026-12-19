@@ -70,6 +70,9 @@ func setupAttestedUpstream(cfg config, tr *teeRouter, isEnclaveBoundary bool, ha
 	if strings.TrimSpace(cfg.UpstreamBaseURL) != "" {
 		return errors.New("attested upstream mode has no plaintext upstream: TEE_ROUTER_UPSTREAM_URL / --upstream must be unset")
 	}
+	if cfg.AllowUnauthenticatedInbound || strings.TrimSpace(cfg.InboundAuthToken) == "" {
+		return errors.New("attested upstream mode requires an inbound token (no --allow-unauthenticated-inbound)")
+	}
 	if !isEnclaveBoundary || !hasQuote {
 		return errors.New("attested upstream mode requires the tee or enclave boundary with a TDX quote source")
 	}
@@ -110,6 +113,13 @@ func setupAttestedUpstream(cfg config, tr *teeRouter, isEnclaveBoundary bool, ha
 // non-nil whenever the status is below 400. On failure it has already written
 // the error.
 func (tr *teeRouter) doAttested(w http.ResponseWriter, r *http.Request, preparedBody []byte, isStream bool) (*http.Response, *attestedupstream.Evidence, bool) {
+	// The attested upstream serves chat completions only. Refuse other
+	// routes here, as a client error the gateway relays without counting it
+	// against the route's breaker (same code as the enclave cache uses).
+	if r.URL.Path != "/v1/chat/completions" {
+		writeJSONError(w, http.StatusBadRequest, "invalid_request_error", "enclave_cache_route_unsupported", "This endpoint is not available on this TEE route; use /v1/chat/completions")
+		return nil, nil, false
+	}
 	model := extractPayloadModel(preparedBody)
 	if !tr.attestedPolicy.AllowsModel(model) {
 		writeJSONError(w, http.StatusBadRequest, "invalid_request_error", "model_not_allowed", "Model is not served by this attested upstream")
@@ -150,11 +160,8 @@ func (tr *teeRouter) doAttested(w http.ResponseWriter, r *http.Request, prepared
 	// it is replaced by a generic error and never carries evidence.
 	if res.StatusCode != http.StatusOK {
 		_ = res.Body.Close()
-		status := res.StatusCode
-		if status != http.StatusTooManyRequests && status < 500 {
-			status = http.StatusBadGateway
-		}
-		writeJSONError(w, status, "api_error", "upstream_error", "Inference backend returned an error")
+		status, errType, code, msg := attestedErrorStatus(res.StatusCode)
+		writeJSONError(w, status, errType, code, msg)
 		return nil, nil, false
 	}
 	if reason := tr.checkEvidence(res.Evidence); reason != "" {
@@ -173,10 +180,29 @@ func (tr *teeRouter) doAttested(w http.ResponseWriter, r *http.Request, prepared
 	return &http.Response{StatusCode: http.StatusOK, Header: hdr, Body: res.Body}, res.Evidence, true
 }
 
+// attestedErrorStatus maps a non-200 adapter status to what the client gets.
+// The body is always generic (never the relay's) and carries no evidence.
+// Request-shaped refusals stay 4xx, so the gateway relays them without
+// counting a backend failure; 429 and 5xx are kept; anything else (a 1xx-3xx
+// that is not 200, or a 401/402/403/404 that means our backend access is
+// broken) is a 502 backend failure.
+func attestedErrorStatus(status int) (int, string, string, string) {
+	switch status {
+	case http.StatusBadRequest, http.StatusRequestEntityTooLarge, http.StatusUnsupportedMediaType, http.StatusUnprocessableEntity:
+		return status, "invalid_request_error", "upstream_rejected", "Request rejected by the inference backend"
+	}
+	if status == http.StatusTooManyRequests || (status >= 500 && status <= 599) {
+		return status, "api_error", "upstream_error", "Inference backend returned an error"
+	}
+	return http.StatusBadGateway, "api_error", "upstream_error", "Inference backend returned an error"
+}
+
 // checkEvidence enforces, in public measured code, the invariants a verifier
-// relies on, whatever the adapter does: the bundle hashes to the digest, it
-// was sealed for the loaded policy, it has not expired, and one verification
-// is reused for at most MaxEvidenceTTL. It returns "" when ev is acceptable.
+// relies on, whatever the adapter does. It re-parses the bundle bytes it will
+// serve (attestedupstream.Open: strict, every Seal rule) and checks the bytes
+// hash to the digest, were sealed for the loaded policy, are unexpired, reuse
+// one verification for at most MaxEvidenceTTL, and do not report a revoked or
+// out-of-date platform. It returns "" when ev is acceptable.
 func (tr *teeRouter) checkEvidence(ev *attestedupstream.Evidence) string {
 	if ev == nil {
 		return "missing"
@@ -184,17 +210,36 @@ func (tr *teeRouter) checkEvidence(ev *attestedupstream.Evidence) string {
 	if sha256.Sum256(ev.Bundle) != ev.Digest {
 		return "digest mismatch"
 	}
-	if ev.PolicySHA256 != tr.attestedPolicy.SHA256Hex() {
+	env, err := attestedupstream.Open(ev.Bundle)
+	if err != nil {
+		return "malformed bundle"
+	}
+	if env.PolicySHA256 != tr.attestedPolicy.SHA256Hex() {
 		return "policy mismatch"
 	}
 	now := time.Now().UTC()
-	if ev.VerifiedAt.IsZero() || ev.ExpiresAt.IsZero() || !now.Before(ev.ExpiresAt) || ev.VerifiedAt.After(now.Add(time.Minute)) {
+	if !now.Before(env.ExpiresAt) || env.VerifiedAt.After(now.Add(time.Minute)) {
 		return "outside validity window"
 	}
-	if ev.ExpiresAt.Sub(ev.VerifiedAt) > attestedupstream.MaxEvidenceTTL {
+	if env.ExpiresAt.Sub(env.VerifiedAt) > attestedupstream.MaxEvidenceTTL {
 		return "validity window too long"
 	}
+	if !attestedupstream.TCBAcceptable(env.CPU.TCBStatus) {
+		return "platform TCB not acceptable"
+	}
 	return ""
+}
+
+// parseRequireAttested reads TEE_ROUTER_REQUIRE_ATTESTED_UPSTREAM. Any value
+// it does not recognise is an error, so a typo can never start plain mode.
+func parseRequireAttested(v string) (bool, error) {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "", "false", "0":
+		return false, nil
+	case "true", "1":
+		return true, nil
+	}
+	return false, fmt.Errorf("%s must be true or false", envRequireAttestedUpstream)
 }
 
 // writeEvidenceSSEPreamble writes the evidence comment as the first event of
@@ -227,6 +272,7 @@ func withEvidenceField(raw []byte, ev *attestedupstream.Evidence) ([]byte, error
 		return nil, errors.New("attested response is not a JSON object")
 	}
 	digest, _ := json.Marshal(ev.DigestString())
+	dropEvidenceKeys(obj)
 	obj[evidenceJSONField] = digest
 	var buf bytes.Buffer
 	buf.Grow(len(raw) + len(digest) + len(evidenceJSONField) + 8)
@@ -248,17 +294,15 @@ func withEvidenceField(raw []byte, ev *attestedupstream.Evidence) ([]byte, error
 // that an upstream planted, so only tee-router can ever write it. changed is
 // false (and raw returned) when it has no such field or is not a JSON object.
 func withoutEvidenceField(raw []byte) ([]byte, bool) {
-	if !bytes.Contains(raw, []byte(evidenceJSONField)) {
-		return raw, false
-	}
+	// No byte precheck: a JSON escape or a Unicode case-fold variant can spell
+	// the key without its plain bytes, so every body is parsed.
 	var obj map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &obj); err != nil || obj == nil {
 		return raw, false
 	}
-	if _, ok := obj[evidenceJSONField]; !ok {
+	if !dropEvidenceKeys(obj) {
 		return raw, false
 	}
-	delete(obj, evidenceJSONField)
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)
@@ -266,6 +310,20 @@ func withoutEvidenceField(raw []byte) ([]byte, bool) {
 		return []byte(`{}`), true
 	}
 	return bytes.TrimRight(buf.Bytes(), "\n"), true
+}
+
+// dropEvidenceKeys deletes every key equal to the evidence field under
+// Unicode case folding (a case-insensitive decoder would read any of them),
+// and reports whether it deleted one.
+func dropEvidenceKeys(obj map[string]json.RawMessage) bool {
+	dropped := false
+	for k := range obj {
+		if strings.EqualFold(k, evidenceJSONField) {
+			delete(obj, k)
+			dropped = true
+		}
+	}
+	return dropped
 }
 
 // handleUpstreamEvidence serves GET /v1/ehbp/upstream-evidence/{digest}.

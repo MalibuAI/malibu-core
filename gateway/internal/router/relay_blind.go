@@ -312,6 +312,12 @@ func (s *Server) rejectRelayBlindEnvelopeIfRequired(w http.ResponseWriter, r *ht
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "relay_blind_endpoint_unsupported", "Non-chat encrypted requests require the privacy class")
 		return true
 	}
+	// A -tee or TEE-routed model is served only sealed to its TEE route,
+	// never relay-blind to the provider fleet (malibu-core#18).
+	if s.modelRequiresSealedTEE(r.Context(), env.Model) {
+		writeEHBPRequired(w)
+		return true
+	}
 	if env.BuyerBinding != "" {
 		s.dispatchRelayBlindChat(w, r, body, accountID, keyID, walletSession)
 		return true

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -56,8 +57,21 @@ func testEvidence(t *testing.T, policySHA string) *attestedupstream.Evidence {
 
 // sealTestEvidence is safe to call from a server goroutine (no t.Fatal).
 func sealTestEvidence(policySHA string) (*attestedupstream.Evidence, error) {
+	return attestedupstream.Seal(testEnvelope(policySHA))
+}
+
+// rawTestEvidence builds an Evidence without Seal, as a misbehaving adapter
+// could: the bytes are whatever mut leaves, hashed to a matching digest.
+func rawTestEvidence(policySHA string, mut func(*attestedupstream.Envelope)) *attestedupstream.Evidence {
+	env := testEnvelope(policySHA)
+	mut(&env)
+	raw, _ := json.Marshal(env)
+	return &attestedupstream.Evidence{Bundle: raw, Digest: sha256.Sum256(raw)}
+}
+
+func testEnvelope(policySHA string) attestedupstream.Envelope {
 	t0 := time.Now().UTC()
-	return attestedupstream.Seal(attestedupstream.Envelope{
+	return attestedupstream.Envelope{
 		Version:      attestedupstream.EnvelopeVersion,
 		PolicySHA256: policySHA,
 		InstanceID:   "instance-1",
@@ -67,7 +81,7 @@ func sealTestEvidence(policySHA string) (*attestedupstream.Evidence, error) {
 		CPU:          attestedupstream.CPUEvidence{Type: "intel-tdx", QuoteB64: base64.StdEncoding.EncodeToString([]byte("q")), TCBStatus: "not_appraised"},
 		GPU:          []attestedupstream.GPUEvidence{{Type: "nvidia-eat", Token: "h.p.s"}},
 		Binding:      json.RawMessage(`{"scheme":"test"}`),
-	})
+	}
 }
 
 func (fakeAttested) Do(_ context.Context, req *attestedupstream.Request) (*attestedupstream.Response, error) {
@@ -86,12 +100,30 @@ func (fakeAttested) Do(_ context.Context, req *attestedupstream.Request) (*attes
 	case "wrongpolicy":
 		bad, _ := sealTestEvidence(strings.Repeat("cd", 32))
 		return &attestedupstream.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"id":"x"}`)), Evidence: bad}, nil
-	case "expired":
-		ev.ExpiresAt = time.Now().Add(-time.Second)
-		return &attestedupstream.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"id":"x"}`)), Evidence: ev}, nil
-	case "unsealed":
-		raw := append([]byte(nil), ev.Bundle...)
-		return &attestedupstream.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"id":"x"}`)), Evidence: &attestedupstream.Evidence{Bundle: raw, Digest: sha256.Sum256(raw)}}, nil
+	case "expired", "longttl", "revoked", "garbage":
+		pol := fakeAttestedState.deps.PolicySHA256
+		var bad *attestedupstream.Evidence
+		switch fakeAttestedState.mode {
+		case "expired":
+			bad = rawTestEvidence(pol, func(e *attestedupstream.Envelope) {
+				e.VerifiedAt = time.Now().UTC().Add(-20 * time.Minute)
+				e.ExpiresAt = time.Now().UTC().Add(-time.Second)
+			})
+		case "longttl":
+			bad = rawTestEvidence(pol, func(e *attestedupstream.Envelope) { e.ExpiresAt = e.VerifiedAt.Add(24 * time.Hour) })
+		case "revoked":
+			bad = rawTestEvidence(pol, func(e *attestedupstream.Envelope) { e.CPU.TCBStatus = "Revoked" })
+		case "garbage":
+			raw := []byte(`{"v":1,"policy_sha256":"` + pol + `"}`)
+			bad = &attestedupstream.Evidence{Bundle: raw, Digest: sha256.Sum256(raw)}
+		}
+		return &attestedupstream.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"id":"x"}`)), Evidence: bad}, nil
+	case "relay400", "relay401":
+		code := 400
+		if fakeAttestedState.mode == "relay401" {
+			code = 401
+		}
+		return &attestedupstream.Response{StatusCode: code, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"error":"relay says"}`))}, nil
 	case "badstatus":
 		return &attestedupstream.Response{StatusCode: 0, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(`{}`)), Evidence: ev}, nil
 	case "baddigest":
@@ -122,17 +154,29 @@ func testPolicy() (b64, sum string) {
 	return base64.StdEncoding.EncodeToString([]byte(doc)), hex.EncodeToString(s[:])
 }
 
+const testInboundToken = "inbound"
+
+// withInbound adds the inbound token, as the gateway does.
+func withInbound(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") == "" {
+			r.Header.Set("Authorization", "Bearer "+testInboundToken)
+		}
+		h.ServeHTTP(w, r)
+	})
+}
+
 func attestedConfig() config {
 	b64, sum := testPolicy()
 	return config{
-		UpstreamAPIKey:              "backend-key",
-		AllowUnauthenticatedInbound: true,
-		Boundary:                    "tee",
-		RequireEHBP:                 true,
-		StrictZDR:                   true,
-		QuoteProvider:               &stubTDXQuoteProvider{},
-		UpstreamPolicyB64:           b64,
-		UpstreamPolicySHA256:        sum,
+		UpstreamAPIKey:       "backend-key",
+		InboundAuthToken:     testInboundToken,
+		Boundary:             "tee",
+		RequireEHBP:          true,
+		StrictZDR:            true,
+		QuoteProvider:        &stubTDXQuoteProvider{},
+		UpstreamPolicyB64:    b64,
+		UpstreamPolicySHA256: sum,
 	}
 }
 
@@ -167,6 +211,8 @@ func TestAttestedUpstreamStartupRefusals(t *testing.T) {
 			c.RouteSnapshotPublicKeysJSON = `{"k":"` + base64.StdEncoding.EncodeToString(make([]byte, 32)) + `"}`
 		},
 		"enclave cache":      func(c *config) { c.EnclaveCache = "vllm-salt" },
+		"unauthenticated":    func(c *config) { c.AllowUnauthenticatedInbound = true },
+		"no inbound token":   func(c *config) { c.InboundAuthToken = "" },
 		"adapter not linked": func(c *config) { setPolicy(c, `{"version":1,"adapter":"absent","models":["m"],"config":{}}`) },
 	}
 	for name, mut := range cases {
@@ -206,7 +252,7 @@ func TestAttestedUpstreamServesWithEvidence(t *testing.T) {
 		t.Fatalf("adapter inputs: cfg=%q deps=%+v", fakeAttestedState.cfg, fakeAttestedState.deps)
 	}
 	fakeAttestedState.Unlock()
-	srv := httptest.NewServer(tr.handler())
+	srv := httptest.NewServer(withInbound(tr.handler()))
 	defer srv.Close()
 
 	// Plaintext is refused before the adapter is reached.
@@ -346,6 +392,39 @@ func TestAttestedUpstreamServesWithEvidence(t *testing.T) {
 		t.Fatalf("error-status: %d %s", resp.StatusCode, body)
 	}
 
+	// A request-shaped backend refusal stays a 4xx (the gateway relays it
+	// without counting a backend failure); a 401 means our access is broken.
+	for mode, want := range map[string]int{"relay400": http.StatusBadRequest, "relay401": http.StatusBadGateway} {
+		setFakeMode(mode)
+		resp, body = post(`{"model":"backend-model","messages":[]}`)
+		if resp.StatusCode != want || strings.Contains(string(body), "relay says") || resp.Header.Get(headerUpstreamEvidence) != "" {
+			t.Fatalf("%s: %d %s", mode, resp.StatusCode, body)
+		}
+	}
+
+	// Routes the attested upstream does not serve are a relayed client error,
+	// refused before the adapter.
+	setFakeMode("ok")
+	fakeAttestedState.Lock()
+	before := fakeAttestedState.calls
+	fakeAttestedState.Unlock()
+	for _, path := range []string{"/v1/responses", "/v1/messages"} {
+		r2, err := client.Post(srv.URL+path, "application/json", strings.NewReader(`{"model":"backend-model","input":"hi"}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		b2, _ := io.ReadAll(r2.Body)
+		r2.Body.Close()
+		if r2.StatusCode != http.StatusBadRequest || !strings.Contains(string(b2), "enclave_cache_route_unsupported") {
+			t.Fatalf("%s: %d %s", path, r2.StatusCode, b2)
+		}
+	}
+	fakeAttestedState.Lock()
+	if fakeAttestedState.calls != before {
+		t.Fatal("adapter called for an unsupported route")
+	}
+	fakeAttestedState.Unlock()
+
 	// A non-200 "success" from the relay (forged content) is refused.
 	setFakeMode("forged201")
 	resp, body = post(`{"model":"backend-model","messages":[]}`)
@@ -354,7 +433,7 @@ func TestAttestedUpstreamServesWithEvidence(t *testing.T) {
 	}
 
 	// tee-router enforces policy, expiry and Seal-produced evidence itself.
-	for _, mode := range []string{"wrongpolicy", "expired", "unsealed"} {
+	for _, mode := range []string{"wrongpolicy", "expired", "longttl", "revoked", "garbage"} {
 		setFakeMode(mode)
 		resp, body = post(`{"model":"backend-model","messages":[]}`)
 		if resp.StatusCode != http.StatusBadGateway || !strings.Contains(string(body), "upstream_attestation_failed") {
@@ -389,10 +468,7 @@ func TestPlainModeStripsPlantedEvidenceMarkers(t *testing.T) {
 }
 
 func TestAttestedUpstreamEvidenceNeedsInboundToken(t *testing.T) {
-	cfg := attestedConfig()
-	cfg.AllowUnauthenticatedInbound = false
-	cfg.InboundAuthToken = "inbound"
-	tr := newAttestedTestRouter(t, cfg)
+	tr := newAttestedTestRouter(t, attestedConfig())
 	srv := httptest.NewServer(tr.handler())
 	defer srv.Close()
 	r, _ := http.Get(srv.URL + evidencePathPrefix + "sha256:" + strings.Repeat("0", 64))
@@ -427,5 +503,86 @@ func TestWithEvidenceFieldRefusesNonObjects(t *testing.T) {
 	out, err := withEvidenceField([]byte(`{"n":12345678901234567890,"t":"<b>&</b>"}`), ev)
 	if err != nil || !strings.Contains(string(out), "12345678901234567890") || !strings.Contains(string(out), `"<b>&</b>"`) || strings.HasSuffix(string(out), "\n") {
 		t.Fatalf("number precision or escaping changed: %s %v", out, err)
+	}
+}
+
+func TestParseRequireAttested(t *testing.T) {
+	for v, want := range map[string]bool{"": false, "false": false, "0": false, "true": true, "TRUE": true, "1": true} {
+		if got, err := parseRequireAttested(v); err != nil || got != want {
+			t.Fatalf("%q: %v %v", v, got, err)
+		}
+	}
+	for _, v := range []string{"yes", "on", "ture"} {
+		if _, err := parseRequireAttested(v); err == nil {
+			t.Fatalf("%q accepted", v)
+		}
+	}
+}
+
+func TestAttestedErrorStatus(t *testing.T) {
+	for in, want := range map[int]int{400: 400, 413: 413, 415: 415, 422: 422, 429: 429, 500: 500, 503: 503, 401: 502, 403: 502, 404: 502, 201: 502, 302: 502, 600: 502} {
+		if got, _, _, _ := attestedErrorStatus(in); got != want {
+			t.Fatalf("%d -> %d, want %d", in, got, want)
+		}
+	}
+}
+
+func TestScanSSELinesMatchesSSEParsers(t *testing.T) {
+	sc := bufio.NewScanner(strings.NewReader("a\r: x\r\nb\nc\r"))
+	sc.Split(scanSSELines)
+	var got []string
+	for sc.Scan() {
+		got = append(got, sc.Text())
+	}
+	if strings.Join(got, "|") != "a|: x|b|c" {
+		t.Fatalf("lines %q", got)
+	}
+}
+
+func TestPlainModeStripsPlantedEvidenceMarkersEscapedAndCR(t *testing.T) {
+	for _, key := range []string{"MALIBU_UPSTREAM_EVIDENCE", "malibu_up\u017ftream_evidence"} {
+		body := []byte(`{"id":"x","` + key + `":"sha256:` + strings.Repeat("a", 64) + `"}`)
+		if out, changed := withoutEvidenceField(body); !changed || strings.Contains(strings.ToLower(string(out)), "evidence") {
+			t.Fatalf("fold variant %q kept: %s", key, out)
+		}
+		ev, _ := sealTestEvidence(strings.Repeat("ab", 32))
+		out, err := withEvidenceField(body, ev)
+		if err != nil || strings.Count(strings.ToLower(string(out)), "evidence") != 1 {
+			t.Fatalf("fold variant %q survived set: %s", key, out)
+		}
+	}
+	if out, changed := withoutEvidenceField([]byte(`{"id":"x","malibu_upstream_evid\u0065nce":"sha256:` + strings.Repeat("a", 64) + `"}`)); !changed || strings.Contains(string(out), "evid") {
+		t.Fatalf("escaped key kept: %s", out)
+	}
+	for _, stream := range []string{
+		"\r: malibu-upstream-evidence sha256:" + strings.Repeat("1", 64) + "\ndata: [DONE]\n\n",
+		"\ufeff: malibu-upstream-evidence sha256:" + strings.Repeat("1", 64) + "\ndata: [DONE]\n\n",
+		"data: {}\r: malibu-upstream-evidence sha256:" + strings.Repeat("1", 64) + "\ndata: [DONE]\n\n",
+	} {
+		up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, stream)
+		}))
+		id, _ := ehbp.NewIdentity()
+		tr, err := newTEERouter(id, config{UpstreamBaseURL: up.URL, AllowUnauthenticatedInbound: true}, slog.New(slog.NewJSONHandler(io.Discard, nil)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv := httptest.NewServer(tr.handler())
+		transport, err := ehbp.NewTransport(srv.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := (&http.Client{Transport: transport}).Post(srv.URL+"/v1/chat/completions", "application/json", strings.NewReader(`{"model":"m","stream":true,"messages":[]}`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		b, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		srv.Close()
+		up.Close()
+		if resp.StatusCode != http.StatusOK || strings.Contains(string(b), evidenceCommentMarker) {
+			t.Fatalf("planted marker survived (%d) in %q: %q", resp.StatusCode, stream, b)
+		}
 	}
 }

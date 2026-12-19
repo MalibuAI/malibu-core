@@ -130,8 +130,29 @@ func TestSealIsDeterministicAndValidated(t *testing.T) {
 	if d, ok := ParseDigest(a.DigestString()); !ok || d != a.Digest {
 		t.Fatal("ParseDigest round trip")
 	}
-	if a.PolicySHA256 != validEnvelope().PolicySHA256 || !a.ExpiresAt.Equal(validEnvelope().ExpiresAt) || !a.VerifiedAt.Equal(validEnvelope().VerifiedAt) {
-		t.Fatal("Seal must copy policy and validity window into Evidence")
+	opened, err := Open(a.Bundle)
+	if err != nil || opened.PolicySHA256 != validEnvelope().PolicySHA256 || !opened.ExpiresAt.Equal(validEnvelope().ExpiresAt.UTC()) {
+		t.Fatalf("Open of a sealed bundle: %v", err)
+	}
+	for name, raw := range map[string]string{
+		"trailing": string(a.Bundle) + "{}",
+		"unknown":  strings.Replace(string(a.Bundle), `{"v":1,`, `{"v":1,"extra":1,`, 1),
+		"array":    "[]",
+		"empty":    "",
+	} {
+		if _, err := Open([]byte(raw)); err == nil {
+			t.Errorf("Open accepted %s bundle", name)
+		}
+	}
+	revoked := validEnvelope()
+	revoked.CPU.TCBStatus = "Revoked"
+	if _, err := Seal(revoked); err != nil || TCBAcceptable("Revoked") || TCBAcceptable("OutOfDate") || !TCBAcceptable(TCBNotAppraised) || !TCBAcceptable("UpToDate") {
+		t.Fatal("TCB vocabulary")
+	}
+	unknownTCB := validEnvelope()
+	unknownTCB.CPU.TCBStatus = "fine"
+	if _, err := Seal(unknownTCB); err == nil {
+		t.Fatal("unknown tcb_status sealed")
 	}
 	withGPU := validEnvelope()
 	withGPU.GPU = append(withGPU.GPU, GPUEvidence{Type: "nvidia-eat-gpu", Token: "g.p.u"})

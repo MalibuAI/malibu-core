@@ -842,6 +842,9 @@ func streamEncryptedSSE(body io.Reader, ew *ehbp.DerivedResponseWriter, expected
 	scanBuf := make([]byte, 0, 64*1024)
 	defer clear(scanBuf[:cap(scanBuf)])
 	scanner.Buffer(scanBuf, maxSSELineBytes)
+	// Split lines exactly as an SSE parser does (LF, CRLF or a bare CR) and
+	// drop a leading BOM, so the filter below sees the lines the client will.
+	scanner.Split(scanSSELines)
 
 	var eventBuf bytes.Buffer
 	defer func() {
@@ -884,8 +887,13 @@ func streamEncryptedSSE(body io.Reader, ew *ehbp.DerivedResponseWriter, expected
 		return nil
 	}
 
+	firstLine := true
 	for scanner.Scan() {
 		line := scanner.Text()
+		if firstLine {
+			line = strings.TrimPrefix(line, "\ufeff")
+			firstLine = false
+		}
 		// Only tee-router writes the evidence comment (as the first event);
 		// an upstream copy is dropped so it can never be mistaken for it.
 		if strings.HasPrefix(line, ":") && strings.Contains(line, evidenceCommentMarker) {
@@ -1292,6 +1300,9 @@ func numberField(m map[string]any, key string) (int64, bool) {
 }
 
 func writeJSONError(w http.ResponseWriter, status int, errType, code, msg string) {
+	// An error is never attested content.
+	w.Header().Del(headerUpstreamAttestation)
+	w.Header().Del(headerUpstreamEvidence)
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(map[string]any{
@@ -1315,7 +1326,12 @@ func main() {
 	flag.StringVar(&cfg.ListenAddr, "listen", envOrDefault("TEE_ROUTER_LISTEN", "127.0.0.1:18443"), "Listen host:port")
 	cfg.UpstreamPolicyB64 = strings.TrimSpace(os.Getenv(envUpstreamPolicyB64))
 	cfg.UpstreamPolicySHA256 = strings.TrimSpace(os.Getenv(envUpstreamPolicySHA256))
-	cfg.RequireAttestedUpstream = strings.EqualFold(strings.TrimSpace(os.Getenv(envRequireAttestedUpstream)), "true")
+	requireAttested, err := parseRequireAttested(os.Getenv(envRequireAttestedUpstream))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "tee-router:", err)
+		os.Exit(1)
+	}
+	cfg.RequireAttestedUpstream = requireAttested
 	upstreamDefault := "http://127.0.0.1:8000"
 	if cfg.attestedUpstreamPolicyConfigured() {
 		// Attested mode has no plaintext upstream; an explicit value is refused.
@@ -1503,4 +1519,33 @@ func isStrictLocalOrNullEnvironment(raw json.RawMessage) bool {
 		return false
 	}
 	return typ == "local"
+}
+
+// scanSSELines is a bufio.SplitFunc for SSE: a line ends at LF, CRLF or a
+// bare CR, and a UTF-8 BOM at the very start of the stream is dropped.
+func scanSSELines(data []byte, atEOF bool) (advance int, token []byte, err error) {
+	if atEOF && len(data) == 0 {
+		return 0, nil, nil
+	}
+	for i, b := range data {
+		switch b {
+		case '\n':
+			return i + 1, data[:i], nil
+		case '\r':
+			if i+1 < len(data) {
+				if data[i+1] == '\n' {
+					return i + 2, data[:i], nil
+				}
+				return i + 1, data[:i], nil
+			}
+			if atEOF {
+				return i + 1, data[:i], nil
+			}
+			return 0, nil, nil // need one more byte to tell CR from CRLF
+		}
+	}
+	if atEOF {
+		return len(data), data, nil
+	}
+	return 0, nil, nil
 }

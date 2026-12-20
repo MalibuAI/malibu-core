@@ -1448,7 +1448,14 @@ func runCoordinator() (exitCode int) {
 	providerMux.Handle("/v1/pool/check", buyerServer.Handler())
 	sellerRuntime := resolveSellerPayoutRuntime(&cfg, logger.With().Str("subsystem", "routed_billing").Logger(), loadSellerTreasurySigner)
 	sellerWorkerDone := startSellerPayoutWorker(shutdownCtx, &cfg, billingStore, &sellerRuntime, logger)
-	routedBillingHandler := newRoutedBillingHandler(&cfg, billingStore, buyerServer, sellerRuntime, logger)
+	routedBillingHandler, drainPacedRefusals := newRoutedBillingHandler(shutdownCtx, &cfg, billingStore, buyerServer, sellerRuntime, logger)
+	if drainPacedRefusals != nil {
+		defer func() {
+			drainCtx, drainCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			drainPacedRefusals(drainCtx)
+			drainCancel()
+		}()
+	}
 	if routedBillingHandler != nil {
 		providerMux.Handle(routedbilling.Prefix, withMoneySQLiteActivity(routedBillingHandler, moneySQLiteActivity))
 		providerMux.Handle(routedbilling.SellerLedgerPrefix, withMoneySQLiteActivity(routedBillingHandler, moneySQLiteActivity))
@@ -2007,6 +2014,9 @@ func runCoordinator() (exitCode int) {
 			}
 			if err := shutdownHTTPServer(ctx, providerHTTP, "provider", logger); err != nil {
 				exitCode = 1
+			}
+			if drainPacedRefusals != nil {
+				drainPacedRefusals(ctx)
 			}
 			wsServer.CloseAllProviderSessions("coordinator shutdown")
 			wsServer.WaitProviderConnections(2 * time.Second)

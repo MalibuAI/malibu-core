@@ -699,7 +699,8 @@ func (s *Server) handleEHBPTEERequestWithPolicy(
 			setConcurrencyRateLimitHeaders(w, unlimitedSlotsPerAccount, 0, concurrencyRetryAfterSeconds, s.now())
 		}
 		if admitErr.Code == "plan_slow_lane_paced" {
-			setUnlimitedPacedHeaders(w.Header(), admitErr.RetryAfter, s.now())
+			reportedS := setUnlimitedPacedHeaders(w.Header(), admitErr.RetryAfter, s.now())
+			s.logUnlimitedPacedRefusal(r, subject.AccountID, reqID, modelCfg.ID, "ehbp", "http_429", admitErr.RetryAfter, reportedS, unlimitedPaceTrace{})
 		}
 		demand.markGatewayFailure(admitErr.Status, admitErr.Code)
 		writeError(w, admitErr.Status, admitErr.Type, admitErr.Code, admitErr.Message)

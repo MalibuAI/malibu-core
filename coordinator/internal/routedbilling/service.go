@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/augstar/macprovider-coordinator/internal/auth"
@@ -48,10 +49,25 @@ type Config struct {
 	Logger    zerolog.Logger
 }
 
+const (
+	maxPacedBufferKeys         = 4096
+	pacedHourMs          int64 = 3_600_000
+	pacedLongThresholdMs int64 = 210_000
+)
+
+type pacedBucketKey struct {
+	accountID    string
+	hourBucketMs int64
+}
+
 type Service struct {
 	cfg   Config
 	store Store
 	now   func() time.Time
+
+	pacedMu      sync.Mutex
+	pacedBuf     map[pacedBucketKey]*billing.UnlimitedPacedBatchEntry
+	pacedDropped int64
 }
 
 func New(cfg Config, store Store) *Service {
@@ -60,6 +76,155 @@ func New(cfg Config, store Store) *Service {
 		store: store,
 		now:   func() time.Time { return time.Now().UTC() },
 	}
+}
+
+func pacedHourBucketMs(tsMs int64) int64 {
+	if tsMs >= 0 {
+		return (tsMs / pacedHourMs) * pacedHourMs
+	}
+	return ((tsMs - pacedHourMs + 1) / pacedHourMs) * pacedHourMs
+}
+
+func (s *Service) enqueuePacedRefusal(accountID string, retryAfterMs int64, now time.Time) {
+	if accountID == "" {
+		return
+	}
+	if retryAfterMs < 0 {
+		retryAfterMs = 0
+	}
+	nowMs := now.UTC().UnixMilli()
+	key := pacedBucketKey{accountID: accountID, hourBucketMs: pacedHourBucketMs(nowMs)}
+	var longWait int64
+	if retryAfterMs > pacedLongThresholdMs {
+		longWait = 1
+	}
+	s.pacedMu.Lock()
+	defer s.pacedMu.Unlock()
+	if s.pacedBuf == nil {
+		s.pacedBuf = make(map[pacedBucketKey]*billing.UnlimitedPacedBatchEntry)
+	}
+	entry, exists := s.pacedBuf[key]
+	if !exists {
+		if len(s.pacedBuf) >= maxPacedBufferKeys {
+			s.pacedDropped++
+			return
+		}
+		s.pacedBuf[key] = &billing.UnlimitedPacedBatchEntry{
+			AccountID:       accountID,
+			HourBucketMs:    key.hourBucketMs,
+			PacedCount:      1,
+			LongWaitCount:   longWait,
+			MaxRetryAfterMs: retryAfterMs,
+			LastPacedAtMs:   nowMs,
+		}
+		return
+	}
+	entry.PacedCount++
+	entry.LongWaitCount += longWait
+	if retryAfterMs > entry.MaxRetryAfterMs {
+		entry.MaxRetryAfterMs = retryAfterMs
+	}
+	if nowMs > entry.LastPacedAtMs {
+		entry.LastPacedAtMs = nowMs
+	}
+}
+
+// FlushPacedRefusals swaps the in-memory paced refusal buffer and persists it
+// in a single batch transaction if the store implements unlimitedPacedFlusher.
+// On a transient flush error, entries are re-merged into the buffer (bounded by
+// maxPacedBufferKeys) so the next tick retries them.
+func (s *Service) FlushPacedRefusals(ctx context.Context) error {
+	s.pacedMu.Lock()
+	buf := s.pacedBuf
+	dropped := s.pacedDropped
+	s.pacedBuf = nil
+	s.pacedDropped = 0
+	s.pacedMu.Unlock()
+	if dropped > 0 {
+		s.cfg.Logger.Warn().Int64("dropped_keys", dropped).Msg("unlimited paced refusal buffer saturated; dropped new bucket keys")
+	}
+	if len(buf) == 0 || s.store == nil {
+		return nil
+	}
+	flusher, ok := s.store.(unlimitedPacedFlusher)
+	if !ok {
+		return nil
+	}
+	entries := make([]billing.UnlimitedPacedBatchEntry, 0, len(buf))
+	for _, e := range buf {
+		entries = append(entries, *e)
+	}
+	now := time.Now().UTC()
+	if s.now != nil {
+		now = s.now()
+	}
+	if err := flusher.FlushUnlimitedPacedRefusals(ctx, entries, now); err != nil {
+		s.remergePacedRefusals(buf)
+		s.cfg.Logger.Warn().Err(err).Int("buckets", len(entries)).Msg("flush unlimited paced refusals failed; re-queued")
+		return err
+	}
+	return nil
+}
+
+func (s *Service) remergePacedRefusals(buf map[pacedBucketKey]*billing.UnlimitedPacedBatchEntry) {
+	s.pacedMu.Lock()
+	defer s.pacedMu.Unlock()
+	if s.pacedBuf == nil {
+		s.pacedBuf = make(map[pacedBucketKey]*billing.UnlimitedPacedBatchEntry, min(len(buf), maxPacedBufferKeys))
+	}
+	for k, old := range buf {
+		if cur, ok := s.pacedBuf[k]; ok {
+			cur.PacedCount += old.PacedCount
+			cur.LongWaitCount += old.LongWaitCount
+			if old.MaxRetryAfterMs > cur.MaxRetryAfterMs {
+				cur.MaxRetryAfterMs = old.MaxRetryAfterMs
+			}
+			if old.LastPacedAtMs > cur.LastPacedAtMs {
+				cur.LastPacedAtMs = old.LastPacedAtMs
+			}
+			continue
+		}
+		if len(s.pacedBuf) >= maxPacedBufferKeys {
+			s.pacedDropped++
+			continue
+		}
+		s.pacedBuf[k] = old
+	}
+}
+
+// StartPacedRefusalFlusher periodically flushes buffered paced refusals until
+// ctx is canceled, then performs one bounded final flush before closing done.
+func (s *Service) StartPacedRefusalFlusher(ctx context.Context, interval time.Duration) <-chan struct{} {
+	done := make(chan struct{})
+	if interval <= 0 {
+		interval = 10 * time.Second
+	}
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		finalFlush := func() {
+			fCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_ = s.FlushPacedRefusals(fCtx)
+			cancel()
+		}
+		for {
+			select {
+			case <-ticker.C:
+				if ctx.Err() != nil {
+					finalFlush()
+					return
+				}
+				fCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+				_ = s.FlushPacedRefusals(fCtx)
+				cancel()
+			case <-ctx.Done():
+				finalFlush()
+				return
+			}
+		}
+	}()
+	return done
 }
 
 type admitRequest struct {
@@ -293,6 +458,10 @@ func (s *Service) buildAdmission(w http.ResponseWriter, req *admitRequest) (bill
 	return admission, true
 }
 
+type unlimitedPacedFlusher interface {
+	FlushUnlimitedPacedRefusals(ctx context.Context, entries []billing.UnlimitedPacedBatchEntry, now time.Time) error
+}
+
 func (s *Service) writeAdmitError(w http.ResponseWriter, err error, accountID, requestID string) {
 	switch {
 	case errors.Is(err, billing.ErrRoutedInsufficientPrepaid):
@@ -312,13 +481,24 @@ func (s *Service) writeAdmitError(w http.ResponseWriter, err error, accountID, r
 		if wait > billing.UnlimitedMaxReportedWait {
 			wait = billing.UnlimitedMaxReportedWait
 		}
+		waitMs := wait.Milliseconds()
+		s.cfg.Logger.Info().
+			Str("account_id", accountID).
+			Str("request_id", requestID).
+			Int64("retry_after_ms", waitMs).
+			Msg("unlimited slow lane paced refusal")
+		now := time.Now().UTC()
+		if s.now != nil {
+			now = s.now()
+		}
+		s.enqueuePacedRefusal(accountID, waitMs, now)
 		secs := int64((wait + time.Second - 1) / time.Second)
 		w.Header().Set("Retry-After", strconv.FormatInt(secs, 10))
 		writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": map[string]any{
 			"type":           "rate_limit_exceeded",
 			"code":           "plan_slow_lane_paced",
 			"message":        "Unlimited plan daily full-speed allowance used; slow lane is pacing requests",
-			"retry_after_ms": wait.Milliseconds(),
+			"retry_after_ms": waitMs,
 		}})
 	case errors.Is(err, billing.ErrFreeAccessUnavailable):
 		writeError(w, http.StatusForbidden, "permission_error", "free_access_unavailable", "The free model is not available")

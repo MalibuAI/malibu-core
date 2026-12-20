@@ -3480,6 +3480,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 	// routed lease back; a request that is then admitted as a normal billed
 	// request must win it again before dispatch (non-Unlimited branch below).
 	var paceReleasedLease bool
+	var paceTrace unlimitedPaceTrace
 	if !spillover && fallbackAttemptLedgerFrom(r) == nil && admitErr != nil && admitErr.Code == "plan_slow_lane_paced" {
 		// Unlimited slow lane: the coordinator refused with no hold and
 		// said when the next request is admitted. Hold the request that
@@ -3488,7 +3489,8 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		// a paced account never pins global, model or account slots.
 		// Skipped on spillover and non-final models fallback candidates so
 		// fallback runs immediately while upCtx is still fresh.
-		admitResp, admitErr, paceReleasedLease = s.waitUnlimitedPace(r, admitReq, admitResp, admitErr, releaseSlot)
+		admitResp, admitErr, paceTrace = s.waitUnlimitedPace(r, admitReq, admitResp, admitErr, releaseSlot)
+		paceReleasedLease = paceTrace.releasedLease
 	}
 	if admitErr != nil && routedOfflineTrigger(admitErr) {
 		// Coordinator admit outage: a funded request may be admitted
@@ -3547,6 +3549,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			}
 		}
 		if r.Context().Err() != nil && admitErr.Code == "plan_slow_lane_paced" {
+			s.logUnlimitedPacedRefusal(r, subject.AccountID, reqID, modelCfg.ID, "plaintext", "client_disconnect", admitErr.RetryAfter, 0, paceTrace)
 			demand.markTerminalOutcome(0, 0, "client_disconnect", true)
 			return true
 		}
@@ -3558,8 +3561,9 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			setConcurrencyRateLimitHeaders(w, unlimitedSlotsPerAccount, 0, concurrencyRetryAfterSeconds, s.now())
 		}
 		if admitErr.Code == "plan_slow_lane_paced" {
-			setUnlimitedPacedHeaders(w.Header(), admitErr.RetryAfter, s.now())
+			reportedS := setUnlimitedPacedHeaders(w.Header(), admitErr.RetryAfter, s.now())
 			w.Header().Set(unlimitedPriorityHeader, unlimitedLaneSlow)
+			s.logUnlimitedPacedRefusal(r, subject.AccountID, reqID, modelCfg.ID, "plaintext", "http_429", admitErr.RetryAfter, reportedS, paceTrace)
 		}
 		demand.markGatewayFailure(admitErr.Status, admitErr.Code)
 		writeError(w, admitErr.Status, admitErr.Type, admitErr.Code, admitErr.Message)

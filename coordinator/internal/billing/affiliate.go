@@ -669,9 +669,30 @@ SELECT referred_account_id, referrer_account_id, referral_code, source,
 			return fmt.Errorf("affiliate: lookup code owner: %w", err)
 		}
 
-		// Block retroactive attribution of already-funded buyer accounts (M4).
+		// Block retroactive attribution of already-funded buyer accounts (M4),
+		// including Stripe Unlimited subscribers (paid_credits == 0) and prior
+		// deposited/refunded accounts. Each table below only records realized
+		// money (never checkout creation or failed payment intents):
+		//   - plan_fee_charges: inserted only by PurchaseUnlimited (after
+		//     verifying eligible >= price), MintUnlimitedStripeInvoice, and
+		//     MintUnlimitedSeatInvoice (paid Stripe invoices only).
+		//   - prepaid_stripe_payments: inserted only by CreditStripeDeposit
+		//     with CHECK(credited_credits > 0) for settled card deposits.
+		//   - prepaid_payments: filtered to status = 'credited', so 'pending'
+		//     and 'expired' deposits do not block attribution.
+		// All three tables are created unconditionally at store startup
+		// (ensureAllowanceTables -> ensurePrepaidTables/ensurePrepaidStripeTables
+		// and ensurePlanTables -> ensureUnlimitedPlanTables) and carry leading
+		// account_id indexes (idx_plan_fee_charges_account_end,
+		// idx_prepaid_stripe_payments_account, idx_prepaid_payments_account).
+		// The block is intentionally permanent after spend-down or refund /
+		// revocation so prior paying accounts cannot be retroactively poached.
 		var alreadyFunded int
-		if err := conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM prepaid_balances WHERE account_id = ? AND paid_credits > 0)`, referredAccountID).Scan(&alreadyFunded); err != nil {
+		if err := conn.QueryRowContext(ctx, `
+SELECT EXISTS(SELECT 1 FROM prepaid_balances WHERE account_id = ?1 AND paid_credits > 0)
+    OR EXISTS(SELECT 1 FROM plan_fee_charges WHERE account_id = ?1)
+    OR EXISTS(SELECT 1 FROM prepaid_stripe_payments WHERE account_id = ?1)
+    OR EXISTS(SELECT 1 FROM prepaid_payments WHERE account_id = ?1 AND status = 'credited')`, referredAccountID).Scan(&alreadyFunded); err != nil {
 			return fmt.Errorf("affiliate: check prior funding: %w", err)
 		}
 		if alreadyFunded == 1 {

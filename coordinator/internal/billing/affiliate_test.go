@@ -315,3 +315,73 @@ func TestAffiliate_SelfReferralBlockedAndVoided(t *testing.T) {
 		t.Fatalf("expected 20-hop ring to fail with ErrAffiliateSelfReferral, got created=%v err=%v", created, err)
 	}
 }
+
+func TestAttributeReferralBlocksExistingPlanFeeAccount(t *testing.T) {
+	store, ctx, now := pSetup(t)
+	dash, err := store.GetAffiliateDashboard(ctx, "acct_ref_pf", 5001, 10, now)
+	if err != nil {
+		t.Fatalf("referrer dashboard: %v", err)
+	}
+	// Existing Stripe Unlimited subscriber: paid_credits is 0, but plan_fee_charges has a row.
+	if _, err := store.db.ExecContext(ctx, `
+INSERT INTO plan_fee_charges (account_id, tier, event_type, model, price_credits, agents, period_start_ms, period_end_ms, idempotency_key, created_at_utc, funding)
+VALUES ('acct_stripe_sub', 'unlimited', 'subscribe', 'deepseek/deepseek-v4.1-flash', 29000000, 1, ?, ?, 'stripe:in_existing', ?, 'stripe_subscription')`,
+		now.UnixMilli(), now.Add(30*24*time.Hour).UnixMilli(), now.Format(time.RFC3339Nano)); err != nil {
+		t.Fatalf("insert plan_fee_charges: %v", err)
+	}
+	if _, created, err := store.AttributeReferral(ctx, "acct_stripe_sub", 5002, dash.Code, now, "link", now); err != ErrAffiliateAlreadyActive || created {
+		t.Fatalf("expected existing plan_fee_charges account to fail with ErrAffiliateAlreadyActive, got created=%v err=%v", created, err)
+	}
+}
+
+func TestAttributeReferralAntiPoachingPaymentTables(t *testing.T) {
+	store, ctx, now := pSetup(t)
+	dash, err := store.GetAffiliateDashboard(ctx, "acct_ref_ap", 5101, 10, now)
+	if err != nil {
+		t.Fatalf("referrer dashboard: %v", err)
+	}
+	ts := now.Format(time.RFC3339Nano)
+
+	// 1. Settled Stripe deposit (spent/refunded down to paid_credits == 0) blocks attribution.
+	if _, err := store.db.ExecContext(ctx, `
+INSERT INTO prepaid_stripe_payments (payment_intent_id, account_id, source, credited_credits, created_at_utc, updated_at_utc)
+VALUES ('pi_settled_1', 'acct_stripe_paid', 'checkout', 10000000, ?, ?)`, ts, ts); err != nil {
+		t.Fatalf("insert prepaid_stripe_payments: %v", err)
+	}
+	if _, created, err := store.AttributeReferral(ctx, "acct_stripe_paid", 5102, dash.Code, now, "link", now); err != ErrAffiliateAlreadyActive || created {
+		t.Fatalf("expected prepaid_stripe_payments account to fail with ErrAffiliateAlreadyActive, got created=%v err=%v", created, err)
+	}
+
+	// 2. Credited prepaid_payments row (paid_credits == 0) blocks attribution.
+	if _, err := store.db.ExecContext(ctx, `
+INSERT INTO prepaid_payments (payer, nonce, account_id, pay_to, amount_credits, from_block, valid_before, status, tx_hash, created_at_utc, checked_at_utc, closed_at_utc)
+VALUES ('0x1', 'n_credited', 'acct_pp_credited', '0xpay', 5000000, 1, ?, 'credited', '0xtx1', ?, ?, ?)`,
+		now.Unix()+3600, ts, ts, ts); err != nil {
+		t.Fatalf("insert credited prepaid_payments: %v", err)
+	}
+	if _, created, err := store.AttributeReferral(ctx, "acct_pp_credited", 5103, dash.Code, now, "link", now); err != ErrAffiliateAlreadyActive || created {
+		t.Fatalf("expected credited prepaid_payments account to fail with ErrAffiliateAlreadyActive, got created=%v err=%v", created, err)
+	}
+
+	// 3. Pending (unsettled) prepaid_payments row must NOT block attribution.
+	if _, err := store.db.ExecContext(ctx, `
+INSERT INTO prepaid_payments (payer, nonce, account_id, pay_to, amount_credits, from_block, valid_before, status, tx_hash, created_at_utc, checked_at_utc)
+VALUES ('0x2', 'n_pending', 'acct_pp_pending', '0xpay', 5000000, 1, ?, 'pending', '', ?, ?)`,
+		now.Unix()+3600, ts, ts); err != nil {
+		t.Fatalf("insert pending prepaid_payments: %v", err)
+	}
+	if _, created, err := store.AttributeReferral(ctx, "acct_pp_pending", 5104, dash.Code, now, "link", now); err != nil || !created {
+		t.Fatalf("expected pending prepaid_payments account to succeed, got created=%v err=%v", created, err)
+	}
+
+	// 4. Expired prepaid_payments row must NOT block attribution.
+	if _, err := store.db.ExecContext(ctx, `
+INSERT INTO prepaid_payments (payer, nonce, account_id, pay_to, amount_credits, from_block, valid_before, status, tx_hash, created_at_utc, checked_at_utc, closed_at_utc)
+VALUES ('0x3', 'n_expired', 'acct_pp_expired', '0xpay', 5000000, 1, ?, 'expired', '', ?, ?, ?)`,
+		now.Unix()-3600, ts, ts, ts); err != nil {
+		t.Fatalf("insert expired prepaid_payments: %v", err)
+	}
+	if _, created, err := store.AttributeReferral(ctx, "acct_pp_expired", 5105, dash.Code, now, "link", now); err != nil || !created {
+		t.Fatalf("expected expired prepaid_payments account to succeed, got created=%v err=%v", created, err)
+	}
+}

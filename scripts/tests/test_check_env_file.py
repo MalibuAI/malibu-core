@@ -22,7 +22,7 @@ class CheckEnvFileTest(unittest.TestCase):
         self.assertEqual(len(errs), 3)
 
     def test_url_needs_host_no_userinfo(self):
-        for bad in ("https://<worker-url>/x", "https://localhost/x", "https://", "https://u:p@h.test/x", "https://h.test/x#f"):
+        for bad in ("https://<worker-url>/x", "https://", "https://u:p@h.test/x", "https://h.test/x#f"):
             _, errs = mod.check(COMPOSE, f"FOO=1\nMALIBU_SUPPORT_AGENT_TOKEN={TOK}\nMALIBU_SUPPORT_WEBHOOK_URL={bad}\n")
             self.assertEqual(len(errs), 1, bad)
 

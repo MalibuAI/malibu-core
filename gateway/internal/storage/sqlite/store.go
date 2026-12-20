@@ -218,10 +218,13 @@ func (s *Store) Ping(ctx context.Context) error {
 // legacy `WHERE request_id = ?` lookup returning a wrong-identity
 // row once cross-identity collisions exist).
 //
+//	v20 — support_ticket_messages.sender_role accepts 'approver' for the
+//	     ticket-scoped support approver credential.
+//
 // Operators rolling back the gateway binary on a DB at a higher
 // version must restore /var/lib/macprovider/gateway.db from the
 // pre-deploy snapshot (deploy-station-vps.sh step 5b writes one).
-const maxKnownSchemaVersion = 19
+const maxKnownSchemaVersion = 20
 
 func (s *Store) Migrate(ctx context.Context) error {
 	if err := s.checkSchemaVersionGate(ctx); err != nil {
@@ -360,6 +363,9 @@ func (s *Store) Migrate(ctx context.Context) error {
 	if _, err := s.db.ExecContext(ctx, supportTicketsDDL); err != nil {
 		return err
 	}
+	if err := s.ensureSupportTicketMessagesApproverRole(ctx); err != nil {
+		return err
+	}
 	// After every usage_events and quota_reservations rebuild above: the
 	// running daily total's triggers read and write both tables.
 	if err := s.ensureQuotaDailyUsage(ctx); err != nil {
@@ -431,6 +437,9 @@ func (s *Store) Migrate(ctx context.Context) error {
 		return err
 	}
 	if _, err := s.db.ExecContext(ctx, "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(19, ?)", now); err != nil {
+		return err
+	}
+	if _, err := s.db.ExecContext(ctx, "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(20, ?)", now); err != nil {
 		return err
 	}
 	// Last, so the indexes also land on a table the stale_held rebuild

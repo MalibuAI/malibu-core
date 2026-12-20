@@ -3,6 +3,7 @@ package router
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -605,4 +606,315 @@ func TestSupportVisitorCapRejectsBeforeChargingDailyBudget(t *testing.T) {
 	if resp := doSupportJSON(t, h, http.MethodPost, "/v1/support/chat/"+c.Ticket.TicketID+"/messages", "", c.VisitorToken, map[string]any{"message": "two"}); resp.Code != http.StatusCreated {
 		t.Fatalf("reply after refused creates status=%d body=%s", resp.Code, resp.Body.String())
 	}
+}
+
+const hardeningApproverTok = "support-approver-token-0123456789abcdef0123456789"
+
+// TestSupportRoleAuthMatrix exercises all four callers (operator, approver,
+// agent, none) against every /admin/tickets* action plus a non-ticket admin route.
+func TestSupportRoleAuthMatrix(t *testing.T) {
+	h, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(c *config.Config) {
+		c.Support.AgentToken = hardeningAgentTok
+		c.Support.ApproverToken = hardeningApproverTok
+	}, WithHTTPClient(modelsOKClient()))
+
+	type caller struct {
+		name  string
+		token string
+	}
+	callers := []caller{
+		{"operator", cfg.Coordinator.OperatorKey},
+		{"approver", hardeningApproverTok},
+		{"agent", hardeningAgentTok},
+		{"none", ""},
+	}
+	acctSeq := 0
+	newTicket := func(t *testing.T, subject string) string {
+		t.Helper()
+		acctSeq++
+		k := seedSupportAccountAndKey(t, store, cfg, fmt.Sprintf("acct_matrix_%d", acctSeq))
+		return createBuyerTicket(t, h, k, subject)
+	}
+
+	// 1. Non-ticket admin route (/admin/metrics): only operator gets 200; all others get 401.
+	t.Run("non_ticket_admin_metrics", func(t *testing.T) {
+		for _, c := range callers {
+			rr := doSupportJSON(t, h, http.MethodGet, "/admin/metrics", c.token, "", nil)
+			want := http.StatusUnauthorized
+			if c.name == "operator" {
+				want = http.StatusOK
+			}
+			if rr.Code != want {
+				t.Fatalf("%s /admin/metrics = %d, want %d", c.name, rr.Code, want)
+			}
+		}
+	})
+
+	// 2. List tickets & account_id filter + redaction/scope.
+	t.Run("list_and_read_scope_redaction", func(t *testing.T) {
+		key := seedSupportAccountAndKey(t, store, cfg, "acct_matrix")
+		openID := createBuyerTicket(t, h, key, "open copilot ticket")
+		humanID := createBuyerTicket(t, h, key, "human owned ticket")
+		if rr := doSupportJSON(t, h, http.MethodPatch, "/admin/tickets/"+humanID, cfg.Coordinator.OperatorKey, "", map[string]any{"handler_mode": "human_only"}); rr.Code != http.StatusOK {
+			t.Fatalf("setup human_only status=%d", rr.Code)
+		}
+
+		for _, c := range callers {
+			rr := doSupportJSON(t, h, http.MethodGet, "/admin/tickets", c.token, "", nil)
+			if c.name == "none" {
+				if rr.Code != http.StatusUnauthorized {
+					t.Fatalf("none list = %d, want 401", rr.Code)
+				}
+				continue
+			}
+			if rr.Code != http.StatusOK {
+				t.Fatalf("%s list = %d, want 200", c.name, rr.Code)
+			}
+			body := rr.Body.String()
+			if c.name == "operator" {
+				if !strings.Contains(body, humanID) || !strings.Contains(body, "acct_matrix") {
+					t.Fatalf("operator list missing human ticket or account_id: %s", body)
+				}
+			} else {
+				if strings.Contains(body, humanID) {
+					t.Fatalf("%s list leaked human_only ticket: %s", c.name, body)
+				}
+				if strings.Contains(body, "acct_matrix") {
+					t.Fatalf("%s list leaked account_id: %s", c.name, body)
+				}
+			}
+
+			// Filter by account_id: operator 200, approver/agent 403.
+			rf := doSupportJSON(t, h, http.MethodGet, "/admin/tickets?account_id=acct_matrix", c.token, "", nil)
+			wantFilter := http.StatusForbidden
+			if c.name == "operator" {
+				wantFilter = http.StatusOK
+			}
+			if rf.Code != wantFilter {
+				t.Fatalf("%s list?account_id = %d, want %d", c.name, rf.Code, wantFilter)
+			}
+
+			// Read open ticket: approver/agent get redacted account_id and redacted key prefix.
+			ro := doSupportJSON(t, h, http.MethodGet, "/admin/tickets/"+openID, c.token, "", nil)
+			if ro.Code != http.StatusOK {
+				t.Fatalf("%s get open = %d, want 200", c.name, ro.Code)
+			}
+			var gotOpen supportAdminThread
+			_ = json.Unmarshal(ro.Body.Bytes(), &gotOpen)
+			if c.name == "operator" {
+				if gotOpen.Ticket.AccountID != "acct_matrix" {
+					t.Fatalf("operator get open account_id=%q", gotOpen.Ticket.AccountID)
+				}
+				if gotOpen.Diagnostics == nil || len(gotOpen.Diagnostics.APIKeys) == 0 || gotOpen.Diagnostics.APIKeys[0].Prefix == "" {
+					t.Fatalf("operator diagnostics missing key prefix: %+v", gotOpen.Diagnostics)
+				}
+			} else {
+				if gotOpen.Ticket.AccountID != "" {
+					t.Fatalf("%s get open leaked account_id=%q", c.name, gotOpen.Ticket.AccountID)
+				}
+				if gotOpen.Diagnostics == nil || len(gotOpen.Diagnostics.APIKeys) == 0 || gotOpen.Diagnostics.APIKeys[0].Prefix != "" {
+					t.Fatalf("%s diagnostics leaked key prefix: %+v", c.name, gotOpen.Diagnostics)
+				}
+			}
+
+			// Read human_only ticket: operator sees thread; approver/agent get state-only.
+			rh := doSupportJSON(t, h, http.MethodGet, "/admin/tickets/"+humanID, c.token, "", nil)
+			if rh.Code != http.StatusOK {
+				t.Fatalf("%s get human_only = %d, want 200", c.name, rh.Code)
+			}
+			var gotHuman supportAdminThread
+			_ = json.Unmarshal(rh.Body.Bytes(), &gotHuman)
+			if c.name == "operator" {
+				if len(gotHuman.Messages) == 0 || gotHuman.Diagnostics == nil {
+					t.Fatalf("operator get human_only missing thread/diagnostics")
+				}
+			} else {
+				if len(gotHuman.Messages) != 0 || gotHuman.Diagnostics != nil || gotHuman.Ticket.AccountID != "" {
+					t.Fatalf("%s get human_only leaked thread/diagnostics: %+v", c.name, gotHuman)
+				}
+			}
+		}
+	})
+
+	// 3. Reply on agent_copilot ticket: operator & approver send directly (201), agent creates draft (202), none 401.
+	t.Run("reply_copilot", func(t *testing.T) {
+		for _, tc := range []struct {
+			caller     caller
+			senderRole string
+			wantCode   int
+			wantObj    string
+		}{
+			{callers[0], "operator", http.StatusCreated, "admin.support.message"},
+			{callers[1], "approver", http.StatusCreated, "admin.support.message"},
+			{callers[1], "agent", http.StatusCreated, "admin.support.message"},
+			{callers[1], "operator", http.StatusForbidden, ""},
+			{callers[2], "agent", http.StatusAccepted, "admin.support.draft"},
+			{callers[2], "approver", http.StatusForbidden, ""},
+			{callers[2], "operator", http.StatusForbidden, ""},
+			{callers[3], "agent", http.StatusUnauthorized, ""},
+		} {
+			id := newTicket(t, "reply-"+tc.caller.name+"-"+tc.senderRole)
+			rr := doSupportJSON(t, h, http.MethodPost, "/admin/tickets/"+id+"/reply", tc.caller.token, "", map[string]any{
+				"sender_role": tc.senderRole, "message": "hello from " + tc.caller.name,
+			})
+			if rr.Code != tc.wantCode {
+				t.Fatalf("%s reply(sender_role=%s) = %d, want %d; body=%s", tc.caller.name, tc.senderRole, rr.Code, tc.wantCode, rr.Body.String())
+			}
+			if tc.wantObj != "" {
+				m := decodeSupportMap(t, rr)
+				if m["object"] != tc.wantObj {
+					t.Fatalf("%s reply object=%v, want %s", tc.caller.name, m["object"], tc.wantObj)
+				}
+				if tc.wantObj == "admin.support.message" {
+					msg := m["message"].(map[string]any)
+					if msg["sender_role"] != tc.senderRole {
+						t.Fatalf("%s reply recorded sender_role=%v, want %s", tc.caller.name, msg["sender_role"], tc.senderRole)
+					}
+				}
+				if tc.caller.name != "operator" {
+					tkt := m["ticket"].(map[string]any)
+					if tkt["account_id"] != nil && tkt["account_id"] != "" {
+						t.Fatalf("%s reply leaked account_id=%v", tc.caller.name, tkt["account_id"])
+					}
+				}
+			}
+		}
+	})
+
+	// 4. Draft approve & discard: operator & approver 200, agent 403, none 401.
+	for _, decision := range []string{"approve", "discard"} {
+		t.Run("draft_"+decision, func(t *testing.T) {
+			for _, c := range callers {
+				id := newTicket(t, "draft-"+decision+"-"+c.name)
+				dr := doSupportJSON(t, h, http.MethodPost, "/admin/tickets/"+id+"/reply", hardeningAgentTok, "", map[string]any{
+					"sender_role": "agent", "message": "draft body",
+				})
+				if dr.Code != http.StatusAccepted {
+					t.Fatalf("seed draft = %d", dr.Code)
+				}
+				draftID := decodeSupportMap(t, dr)["draft"].(map[string]any)["draft_id"].(string)
+				rr := doSupportJSON(t, h, http.MethodPost, "/admin/tickets/"+id+"/drafts/"+draftID+"/"+decision, c.token, "", nil)
+				want := http.StatusOK
+				switch c.name {
+				case "agent":
+					want = http.StatusForbidden
+				case "none":
+					want = http.StatusUnauthorized
+				}
+				if rr.Code != want {
+					t.Fatalf("%s draft %s = %d, want %d; body=%s", c.name, decision, rr.Code, want, rr.Body.String())
+				}
+				if rr.Code == http.StatusOK && c.name == "approver" {
+					tkt := decodeSupportMap(t, rr)["ticket"].(map[string]any)
+					if tkt["account_id"] != nil && tkt["account_id"] != "" {
+						t.Fatalf("approver draft %s leaked account_id=%v", decision, tkt["account_id"])
+					}
+				}
+			}
+		})
+	}
+
+	// 5. PATCH close ticket: operator & approver 200, agent 403, none 401.
+	t.Run("patch_close", func(t *testing.T) {
+		for _, c := range callers {
+			id := newTicket(t, "close-"+c.name)
+			rr := doSupportJSON(t, h, http.MethodPatch, "/admin/tickets/"+id, c.token, "", map[string]any{"status": "closed"})
+			want := http.StatusOK
+			switch c.name {
+			case "agent":
+				want = http.StatusForbidden
+			case "none":
+				want = http.StatusUnauthorized
+			}
+			if rr.Code != want {
+				t.Fatalf("%s close = %d, want %d; body=%s", c.name, rr.Code, want, rr.Body.String())
+			}
+		}
+	})
+
+	// 6. PATCH clear human takeover: operator & approver 200, agent 403, none 401.
+	t.Run("patch_clear_human_takeover", func(t *testing.T) {
+		for _, c := range callers {
+			id := newTicket(t, "handback-"+c.name)
+			if rr := doSupportJSON(t, h, http.MethodPatch, "/admin/tickets/"+id, cfg.Coordinator.OperatorKey, "", map[string]any{"handler_mode": "human_only"}); rr.Code != http.StatusOK {
+				t.Fatalf("setup human_only = %d", rr.Code)
+			}
+			rr := doSupportJSON(t, h, http.MethodPatch, "/admin/tickets/"+id, c.token, "", map[string]any{"handler_mode": "agent_copilot"})
+			want := http.StatusOK
+			switch c.name {
+			case "agent":
+				want = http.StatusForbidden
+			case "none":
+				want = http.StatusUnauthorized
+			}
+			if rr.Code != want {
+				t.Fatalf("%s clear takeover = %d, want %d; body=%s", c.name, rr.Code, want, rr.Body.String())
+			}
+		}
+	})
+
+	// 7. PATCH internal note records the acting role (operator / approver / agent).
+	t.Run("patch_internal_note_records_role", func(t *testing.T) {
+		id := newTicket(t, "notes-roles")
+		for _, c := range callers {
+			rr := doSupportJSON(t, h, http.MethodPatch, "/admin/tickets/"+id, c.token, "", map[string]any{"internal_note": "note by " + c.name})
+			if c.name == "none" {
+				if rr.Code != http.StatusUnauthorized {
+					t.Fatalf("none note = %d, want 401", rr.Code)
+				}
+				continue
+			}
+			if rr.Code != http.StatusOK {
+				t.Fatalf("%s note = %d, want 200; body=%s", c.name, rr.Code, rr.Body.String())
+			}
+			note := decodeSupportMap(t, rr)["internal_note"].(map[string]any)
+			if note["sender_role"] != c.name {
+				t.Fatalf("%s note recorded sender_role=%v, want %s", c.name, note["sender_role"], c.name)
+			}
+		}
+	})
+
+	// 8. Reopen closed ticket (via PATCH and via reply): operator-only!
+	t.Run("reopen_operator_only", func(t *testing.T) {
+		for _, c := range callers {
+			id := newTicket(t, "reopen-patch-"+c.name)
+			if rr := doSupportJSON(t, h, http.MethodPatch, "/admin/tickets/"+id, cfg.Coordinator.OperatorKey, "", map[string]any{"status": "closed"}); rr.Code != http.StatusOK {
+				t.Fatalf("setup close = %d", rr.Code)
+			}
+			rr := doSupportJSON(t, h, http.MethodPatch, "/admin/tickets/"+id, c.token, "", map[string]any{"status": "open"})
+			want := http.StatusConflict
+			switch c.name {
+			case "operator":
+				want = http.StatusOK
+			case "none":
+				want = http.StatusUnauthorized
+			}
+			if rr.Code != want {
+				t.Fatalf("%s reopen patch = %d, want %d; body=%s", c.name, rr.Code, want, rr.Body.String())
+			}
+
+			// Also verify reopen via reply on a closed ticket.
+			id2 := newTicket(t, "reopen-reply-"+c.name)
+			if rr := doSupportJSON(t, h, http.MethodPatch, "/admin/tickets/"+id2, cfg.Coordinator.OperatorKey, "", map[string]any{"status": "closed"}); rr.Code != http.StatusOK {
+				t.Fatalf("setup close2 = %d", rr.Code)
+			}
+			replyRole := c.name
+			if replyRole == "none" {
+				replyRole = "agent"
+			}
+			rr2 := doSupportJSON(t, h, http.MethodPost, "/admin/tickets/"+id2+"/reply", c.token, "", map[string]any{
+				"sender_role": replyRole, "message": "try reopen", "next_status": "open",
+			})
+			wantReply := http.StatusConflict
+			switch c.name {
+			case "operator":
+				wantReply = http.StatusCreated
+			case "none":
+				wantReply = http.StatusUnauthorized
+			}
+			if rr2.Code != wantReply {
+				t.Fatalf("%s reopen reply = %d, want %d; body=%s", c.name, rr2.Code, wantReply, rr2.Body.String())
+			}
+		}
+	})
 }

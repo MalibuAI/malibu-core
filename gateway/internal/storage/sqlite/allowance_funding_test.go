@@ -121,8 +121,8 @@ func TestAllowanceActiveDaysPersistAndSchemaV19Gates(t *testing.T) {
 		t.Fatal("cleared day still active")
 	}
 	var version int64
-	if err := store.db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 19 {
-		t.Fatalf("schema version=%d err=%v, want 19", version, err)
+	if err := store.db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version < 19 {
+		t.Fatalf("schema version=%d err=%v, want >= 19", version, err)
 	}
 	if err := store.checkSchemaVersionGateAt(ctx, 18); err == nil {
 		t.Fatal("a v18 gateway accepted a database carrying SPEC-050 funding sources")

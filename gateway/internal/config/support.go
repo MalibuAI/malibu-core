@@ -19,6 +19,11 @@ type SupportConfig struct {
 	// /admin/tickets* routes as sender_role="agent" (it cannot impersonate
 	// operators or clear human_only locks). Normally env:MALIBU_SUPPORT_AGENT_TOKEN.
 	AgentToken string `yaml:"agent_token"`
+	// ApproverToken is a ticket-scoped bearer for human support actions on
+	// /admin/tickets* only (approve/discard drafts, direct replies, close,
+	// clear human_only). It cannot reopen closed tickets or access any other
+	// /admin/* route. Normally env:MALIBU_SUPPORT_APPROVER_TOKEN.
+	ApproverToken string `yaml:"approver_token"`
 	// DefaultHandlerMode controls initial routing for new tickets:
 	// "agent_copilot" (default), "agent_auto", or "human_only".
 	DefaultHandlerMode string `yaml:"default_handler_mode"`
@@ -42,6 +47,8 @@ const (
 	MinSupportWebhookSecretBytes = 32
 	// MinSupportAgentTokenBytes is the shortest accepted support agent bearer token.
 	MinSupportAgentTokenBytes = 32
+	// MinSupportApproverTokenBytes is the shortest accepted support approver bearer token.
+	MinSupportApproverTokenBytes = 32
 
 	DefaultSupportMaxOpenVisitorTickets = 500
 	DefaultSupportVisitorMessagesPerDay = 5000
@@ -67,6 +74,13 @@ func (s *SupportConfig) resolveEnv() error {
 			return err
 		}
 		s.AgentToken = strings.TrimSpace(v)
+	}
+	if s.ApproverToken != "" {
+		v, err := resolveEnvValue("support.approver_token", s.ApproverToken)
+		if err != nil {
+			return err
+		}
+		s.ApproverToken = strings.TrimSpace(v)
 	}
 	if s.WebhookURL != "" {
 		v, err := resolveEnvValue("support.webhook_url", s.WebhookURL)
@@ -111,6 +125,16 @@ func (s SupportConfig) validate() error {
 	}
 	if s.AgentToken != "" && len(strings.TrimSpace(s.AgentToken)) < MinSupportAgentTokenBytes {
 		return fmt.Errorf("support.agent_token must be at least %d bytes", MinSupportAgentTokenBytes)
+	}
+	if strings.HasPrefix(s.ApproverToken, "env:") {
+		return fmt.Errorf("support.approver_token contains unresolved env: reference")
+	}
+	if s.ApproverToken != "" && len(strings.TrimSpace(s.ApproverToken)) < MinSupportApproverTokenBytes {
+		return fmt.Errorf("support.approver_token must be at least %d bytes", MinSupportApproverTokenBytes)
+	}
+	if s.ApproverToken != "" && s.AgentToken != "" &&
+		strings.TrimSpace(s.ApproverToken) == strings.TrimSpace(s.AgentToken) {
+		return fmt.Errorf("support.approver_token must differ from support.agent_token")
 	}
 	if s.ConsoleBaseURL != "" {
 		cu, err := url.Parse(s.ConsoleBaseURL)

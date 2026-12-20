@@ -29,6 +29,78 @@ func TestSupportConfigValidation(t *testing.T) {
 		}
 	})
 
+	t.Run("approver token validation and distinctness", func(t *testing.T) {
+		c := DefaultSupportConfig()
+		c.ApproverToken = "short"
+		if err := c.validate(); err == nil {
+			t.Fatal("expected error for short approver_token")
+		}
+
+		c2 := DefaultSupportConfig()
+		c2.ApproverToken = "env:TEST_UNRESOLVED_APPROVER_TOKEN"
+		if err := c2.validate(); err == nil {
+			t.Fatal("expected error for unresolved approver_token env ref")
+		}
+
+		c3 := DefaultSupportConfig()
+		c3.ApproverToken = strings.Repeat(" ", MinSupportApproverTokenBytes)
+		if err := c3.validate(); err == nil {
+			t.Fatal("expected error for whitespace-only approver_token")
+		}
+
+		t.Setenv("TEST_SHORT_APPROVER_TOKEN", "too-short")
+		c4 := DefaultSupportConfig()
+		c4.ApproverToken = "env:TEST_SHORT_APPROVER_TOKEN"
+		if err := c4.resolveEnv(); err != nil {
+			t.Fatalf("resolveEnv approver_token: %v", err)
+		}
+		if err := c4.validate(); err == nil {
+			t.Fatal("expected error for short resolved approver_token")
+		}
+
+		tok := strings.Repeat("a", MinSupportApproverTokenBytes)
+		t.Setenv("TEST_VALID_APPROVER_TOKEN", "  "+tok+"  ")
+		c5 := DefaultSupportConfig()
+		c5.ApproverToken = "env:TEST_VALID_APPROVER_TOKEN"
+		if err := c5.resolveEnv(); err != nil {
+			t.Fatalf("resolveEnv valid approver_token: %v", err)
+		}
+		if c5.ApproverToken != tok {
+			t.Fatalf("expected trimmed approver_token, got %q", c5.ApproverToken)
+		}
+		if err := c5.validate(); err != nil {
+			t.Fatalf("unexpected error for valid approver_token: %v", err)
+		}
+
+		// Equal to agent_token (including whitespace-equivalent) must fail.
+		c6 := DefaultSupportConfig()
+		c6.AgentToken = tok
+		c6.ApproverToken = " " + tok + " "
+		if err := c6.validate(); err == nil {
+			t.Fatal("expected error when approver_token equals agent_token")
+		}
+
+		// Distinct from agent_token succeeds.
+		c7 := DefaultSupportConfig()
+		c7.AgentToken = tok
+		c7.ApproverToken = strings.Repeat("b", MinSupportApproverTokenBytes)
+		if err := c7.validate(); err != nil {
+			t.Fatalf("unexpected error for distinct tokens: %v", err)
+		}
+
+		// Full Config.Validate rejects approver_token == coordinator.operator_key.
+		full := validTestConfig()
+		full.Coordinator.OperatorKey = tok
+		full.Support.ApproverToken = " " + tok + " "
+		if err := full.Validate(); err == nil {
+			t.Fatal("expected Config.Validate error when approver_token equals coordinator.operator_key")
+		}
+		full.Support.ApproverToken = strings.Repeat("b", MinSupportApproverTokenBytes)
+		if err := full.Validate(); err != nil {
+			t.Fatalf("unexpected Config.Validate error for distinct approver_token: %v", err)
+		}
+	})
+
 	t.Run("rejects webhook url without secret", func(t *testing.T) {
 		c := DefaultSupportConfig()
 		c.WebhookURL = "https://example.com/support-webhook"

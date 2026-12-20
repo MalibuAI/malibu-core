@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -743,7 +744,7 @@ func (s *Store) AdminReplySupportTicket(ctx context.Context, p storage.SupportAd
 	if p.SetHandlerMode != "" && !validSupportHandlerModes[p.SetHandlerMode] {
 		return none, errors.New("invalid support handler mode")
 	}
-	if p.Message.SenderRole != "agent" && p.Message.SenderRole != "operator" {
+	if p.Message.SenderRole != "agent" && p.Message.SenderRole != "approver" && p.Message.SenderRole != "operator" {
 		return none, errors.New("invalid support sender role")
 	}
 	if p.AgentToken && p.Message.SenderRole != "agent" {
@@ -758,7 +759,7 @@ func (s *Store) AdminReplySupportTicket(ctx context.Context, p storage.SupportAd
 	if p.Message.SenderRole == "agent" && p.NextStatus == "closed" {
 		return none, storage.ErrSupportHumanTakeover
 	}
-	if ticket.Status == "closed" && (p.Message.SenderRole == "agent" || p.NextStatus == "" || p.NextStatus == "closed") {
+	if ticket.Status == "closed" && (p.RequireOperatorForReopen || p.Message.SenderRole == "agent" || p.NextStatus == "" || p.NextStatus == "closed") {
 		return none, storage.ErrSupportTicketClosed
 	}
 
@@ -800,7 +801,7 @@ func (s *Store) AdminReplySupportTicket(ctx context.Context, p storage.SupportAd
 		nextMode = "human_only"
 	} else if p.SetHandlerMode != "" {
 		nextMode = p.SetHandlerMode
-	} else if msg.SenderRole == "operator" {
+	} else if msg.SenderRole == "operator" || msg.SenderRole == "approver" {
 		nextMode = "human_only"
 	}
 	closedAt := ticket.ClosedAt
@@ -1148,29 +1149,30 @@ func (s *Store) AdminPatchSupportTicket(ctx context.Context, p storage.SupportAd
 		(p.Status != "" || p.Priority != "" || p.Category != "" || p.HandlerMode != "") {
 		return storage.SupportTicket{}, nil, storage.ErrSupportTicketClosed
 	}
-	if p.RequireOperatorForReopen && p.Status == "closed" {
+	agentOnly := p.RequireOperatorForReopen && !p.ApproverToken
+	if agentOnly && p.Status == "closed" {
 		return storage.SupportTicket{}, nil, storage.ErrSupportHumanTakeover
 	}
-	if p.RequireOperatorForReopen && p.HandlerMode != "" && p.HandlerMode != "human_only" {
+	if agentOnly && p.HandlerMode != "" && p.HandlerMode != "human_only" {
 		return storage.SupportTicket{}, nil, storage.ErrSupportHumanTakeover
 	}
-	if p.RequireOperatorForReopen && ticket.Status == "escalated" && p.Status != "" && p.Status != "escalated" {
+	if agentOnly && ticket.Status == "escalated" && p.Status != "" && p.Status != "escalated" {
 		return storage.SupportTicket{}, nil, storage.ErrSupportHumanTakeover
 	}
-	if p.RequireOperatorForReopen && ticket.HandlerMode == "human_only" &&
+	if agentOnly && ticket.HandlerMode == "human_only" &&
 		((p.HandlerMode != "" && p.HandlerMode != "human_only") || (p.Status != "" && p.Status != ticket.Status) || p.Priority != "" || p.Category != "") {
 		return storage.SupportTicket{}, nil, storage.ErrSupportHumanTakeover
 	}
-	if p.RequireOperatorForReopen && ticket.Status == "escalated" && (p.Priority != "" || p.Category != "") {
+	if agentOnly && ticket.Status == "escalated" && (p.Priority != "" || p.Category != "") {
 		return storage.SupportTicket{}, nil, storage.ErrSupportHumanTakeover
 	}
-	if p.RequireOperatorForReopen && p.Status == "escalated" && p.HandlerMode != "" && p.HandlerMode != "human_only" {
+	if agentOnly && p.Status == "escalated" && p.HandlerMode != "" && p.HandlerMode != "human_only" {
 		return storage.SupportTicket{}, nil, storage.ErrSupportHumanTakeover
 	}
 	// On agent_copilot the agent changes nothing the customer sees (status,
 	// category, or updated_at via priority) without an operator: it may only
 	// hand the ticket to a human or add internal notes.
-	if p.RequireOperatorForReopen && ticket.HandlerMode == "agent_copilot" &&
+	if agentOnly && ticket.HandlerMode == "agent_copilot" &&
 		((p.Status != "" && p.Status != "escalated") || p.Priority != "" || p.Category != "") {
 		return storage.SupportTicket{}, nil, storage.ErrSupportHumanTakeover
 	}
@@ -1202,7 +1204,7 @@ func (s *Store) AdminPatchSupportTicket(ctx context.Context, p storage.SupportAd
 
 	var insertedNote *storage.SupportTicketMessage
 	if p.InternalNote != nil {
-		if p.InternalNote.SenderRole != "agent" && p.InternalNote.SenderRole != "operator" {
+		if p.InternalNote.SenderRole != "agent" && p.InternalNote.SenderRole != "approver" && p.InternalNote.SenderRole != "operator" {
 			return storage.SupportTicket{}, nil, errors.New("invalid support internal note sender role")
 		}
 		var totalMsgs int
@@ -1264,4 +1266,62 @@ func (s *Store) AdminPatchSupportTicket(ctx context.Context, p storage.SupportAd
 		return storage.SupportTicket{}, nil, err
 	}
 	return ticket, insertedNote, nil
+}
+
+// ensureSupportTicketMessagesApproverRole widens the sender_role CHECK
+// constraint on existing databases to accept 'approver' and stamps schema
+// migration v20 atomically.
+func (s *Store) ensureSupportTicketMessagesApproverRole(ctx context.Context) error {
+	var sqlText string
+	err := s.db.QueryRowContext(ctx, `
+		SELECT sql FROM sqlite_master
+		WHERE type = 'table' AND name = 'support_ticket_messages'`).Scan(&sqlText)
+	if err != nil {
+		return err
+	}
+	if strings.Contains(sqlText, "'approver'") {
+		return nil
+	}
+	if _, err := s.db.ExecContext(ctx, `PRAGMA foreign_keys = OFF`); err != nil {
+		return err
+	}
+	defer func() {
+		_, _ = s.db.ExecContext(ctx, `PRAGMA foreign_keys = ON`)
+	}()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `ALTER TABLE support_ticket_messages RENAME TO support_ticket_messages_legacy`); err != nil {
+		return fmt.Errorf("rename support_ticket_messages for approver role migration: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+CREATE TABLE support_ticket_messages (
+	message_id TEXT PRIMARY KEY,
+	ticket_id TEXT NOT NULL REFERENCES support_tickets(ticket_id),
+	sender_role TEXT NOT NULL CHECK (sender_role IN ('user', 'agent', 'approver', 'operator')),
+	sender_label TEXT NOT NULL DEFAULT '',
+	body TEXT NOT NULL,
+	is_internal_note INTEGER NOT NULL DEFAULT 0 CHECK (is_internal_note IN (0, 1)),
+	created_at TEXT NOT NULL
+)`); err != nil {
+		return fmt.Errorf("create support_ticket_messages with approver role: %w", err)
+	}
+	const cols = `message_id, ticket_id, sender_role, sender_label, body, is_internal_note, created_at`
+	if _, err := tx.ExecContext(ctx, `INSERT INTO support_ticket_messages (`+cols+`) SELECT `+cols+` FROM support_ticket_messages_legacy`); err != nil {
+		return fmt.Errorf("copy support_ticket_messages rows for approver role migration: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `DROP TABLE support_ticket_messages_legacy`); err != nil {
+		return fmt.Errorf("drop legacy support_ticket_messages: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_support_messages_ticket_created ON support_ticket_messages(ticket_id, created_at ASC, message_id ASC)`); err != nil {
+		return fmt.Errorf("recreate support_ticket_messages index: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx,
+		`INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(20, ?)`,
+		encodeTime(time.Now().UTC())); err != nil {
+		return fmt.Errorf("stamp schema_migrations v20 inside support_ticket_messages approver migration tx: %w", err)
+	}
+	return tx.Commit()
 }

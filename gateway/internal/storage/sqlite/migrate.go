@@ -774,7 +774,7 @@ CREATE INDEX IF NOT EXISTS idx_support_tickets_status_updated ON support_tickets
 CREATE TABLE IF NOT EXISTS support_ticket_messages (
 	message_id TEXT PRIMARY KEY,
 	ticket_id TEXT NOT NULL REFERENCES support_tickets(ticket_id),
-	sender_role TEXT NOT NULL CHECK (sender_role IN ('user', 'agent', 'operator')),
+	sender_role TEXT NOT NULL CHECK (sender_role IN ('user', 'agent', 'approver', 'operator')),
 	sender_label TEXT NOT NULL DEFAULT '',
 	body TEXT NOT NULL,
 	is_internal_note INTEGER NOT NULL DEFAULT 0 CHECK (is_internal_note IN (0, 1)),

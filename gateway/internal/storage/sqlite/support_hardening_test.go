@@ -326,3 +326,56 @@ func TestSupportAgentInternalNoteCap(t *testing.T) {
 		t.Fatalf("operator note blocked by agent cap: %v", err)
 	}
 }
+
+func TestSupportTicketMessagesApproverRoleMigration(t *testing.T) {
+	ctx := context.Background()
+	s := openSupportTestStore(t)
+	now := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+	if err := seedSupportTicket(t, s, "tkt_mig", "acct_m", "", "agent_copilot", now, storage.SupportVisitorLimits{}); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a pre-v20 database whose support_ticket_messages CHECK excludes 'approver'.
+	for _, stmt := range []string{
+		`PRAGMA foreign_keys = OFF`,
+		`ALTER TABLE support_ticket_messages RENAME TO support_ticket_messages_v20`,
+		`CREATE TABLE support_ticket_messages (
+			message_id TEXT PRIMARY KEY,
+			ticket_id TEXT NOT NULL REFERENCES support_tickets(ticket_id),
+			sender_role TEXT NOT NULL CHECK (sender_role IN ('user', 'agent', 'operator')),
+			sender_label TEXT NOT NULL DEFAULT '',
+			body TEXT NOT NULL,
+			is_internal_note INTEGER NOT NULL DEFAULT 0 CHECK (is_internal_note IN (0, 1)),
+			created_at TEXT NOT NULL
+		)`,
+		`INSERT INTO support_ticket_messages SELECT message_id, ticket_id, sender_role, sender_label, body, is_internal_note, created_at FROM support_ticket_messages_v20`,
+		`DROP TABLE support_ticket_messages_v20`,
+		`DELETE FROM schema_migrations WHERE version >= 20`,
+		`PRAGMA foreign_keys = ON`,
+	} {
+		if _, err := s.db.ExecContext(ctx, stmt); err != nil {
+			t.Fatalf("downgrade stmt %q: %v", stmt, err)
+		}
+	}
+	if err := s.Migrate(ctx); err != nil {
+		t.Fatalf("Migrate v19->v20: %v", err)
+	}
+	var version int64
+	if err := s.db.QueryRowContext(ctx, `SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != maxKnownSchemaVersion {
+		t.Fatalf("schema version=%d err=%v, want %d", version, err, maxKnownSchemaVersion)
+	}
+	if err := s.checkSchemaVersionGateAt(ctx, 19); err == nil {
+		t.Fatal("v19 gateway accepted v20 database")
+	}
+	// Existing message survived and approver reply now succeeds.
+	_, msgs, err := s.AdminGetSupportTicket(ctx, "tkt_mig")
+	if err != nil || len(msgs) != 1 {
+		t.Fatalf("existing messages after migration: len=%d err=%v", len(msgs), err)
+	}
+	res, err := s.AdminReplySupportTicket(ctx, storage.SupportAdminReplyParams{
+		TicketID: "tkt_mig", RequireOperatorForReopen: true, Now: now.Add(time.Second),
+		Message: storage.SupportTicketMessage{MessageID: "tmsg_app", SenderRole: "approver", SenderLabel: "Malibu Support", Body: "approved"},
+	})
+	if err != nil || res.Message == nil || res.Message.SenderRole != "approver" {
+		t.Fatalf("approver reply after migration: res=%+v err=%v", res, err)
+	}
+}

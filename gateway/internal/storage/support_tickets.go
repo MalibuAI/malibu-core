@@ -99,11 +99,14 @@ type SupportAdminReplyParams struct {
 	NextStatus     string
 	SetHandlerMode string
 	// AgentToken marks a reply from the scoped support agent token. On an
-	// agent_copilot ticket it is stored as a draft for operator approval
-	// instead of a visible message. DraftID names that draft.
+	// agent_copilot ticket it is stored as a draft for operator/approver
+	// approval instead of a visible message. DraftID names that draft.
 	AgentToken bool
-	DraftID    string
-	Now        time.Time
+	// RequireOperatorForReopen prevents non-operator callers (agent and
+	// approver) from replying to or reopening a closed ticket.
+	RequireOperatorForReopen bool
+	DraftID                  string
+	Now                      time.Time
 }
 
 // SupportAdminPatchParams updates ticket metadata and/or appends an internal note.
@@ -115,7 +118,11 @@ type SupportAdminPatchParams struct {
 	Category                 string
 	InternalNote             *SupportTicketMessage
 	RequireOperatorForReopen bool
-	Now                      time.Time
+	// ApproverToken allows ticket-scoped approver actions (closing tickets,
+	// clearing human takeover, mutating escalated/human_only/agent_copilot
+	// tickets) while still enforcing RequireOperatorForReopen on closed tickets.
+	ApproverToken bool
+	Now           time.Time
 }
 
 // SupportTicketDraft is an agent reply held for operator approval on an

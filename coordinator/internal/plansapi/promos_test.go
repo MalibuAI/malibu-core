@@ -291,7 +291,7 @@ func TestPromosPaygAdminValidateClaimActiveCancel(t *testing.T) {
 	req.Header.Set(AccountIDHeader, "acct_p1")
 	rec = httptest.NewRecorder()
 	intH.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK || !bytes.Contains(rec.Body.Bytes(), []byte(claimed.ClaimID)) {
+	if rec.Code != http.StatusOK || !bytes.Contains(rec.Body.Bytes(), []byte(claimed.ClaimID)) || !bytes.Contains(rec.Body.Bytes(), []byte(`"pending_grants":`)) {
 		t.Fatalf("active status=%d body=%s", rec.Code, rec.Body.String())
 	}
 

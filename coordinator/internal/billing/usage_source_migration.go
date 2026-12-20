@@ -104,7 +104,14 @@ func (s *Store) ensureSettlementAttemptOutputUsageSourceVocabulary(ctx context.C
 // A contract-15 binary does not recognize 'promo_code' promo_credit_events rows
 // (promo_crypto_claims is unreferenced by contract 15). Recorded lazily on the
 // first PAYG promo credit grant, not when empty tables or widened CHECKs are applied.
-const billingCompatContract = billingCompatContractPaygPromos
+// 17 = Promo Codes Phase 2B: opt-in Stripe PAYG Spend-to-Unlock promos record
+// pending_promo_grants and append-only promo_credit_clawbacks rows (reversing
+// unspent promo_credit_balances.granted_credits on refunds/disputes). Recorded
+// lazily on the first pending_promo_grants or promo_credit_clawbacks insert.
+const billingCompatContract = billingCompatContractStripePaygPromos
+
+// billingCompatContractStripePaygPromos is contract 17 (Stripe PAYG Spend-to-Unlock & clawbacks).
+const billingCompatContractStripePaygPromos = 17
 
 // billingCompatContractPaygPromos is contract 16 (PAYG crypto promo bonus credits).
 const billingCompatContractPaygPromos = 16

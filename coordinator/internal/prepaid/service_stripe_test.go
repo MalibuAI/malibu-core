@@ -447,3 +447,93 @@ func TestDefaultStripePresetCreditsMatchPlanCatalog(t *testing.T) {
 		}
 	}
 }
+
+func TestStripePaygPromoCheckoutAndDualWebhook(t *testing.T) {
+	var lastIdemKey, lastPromoMeta, lastPIPromoMeta string
+	var failPM atomic.Bool
+	mockStripe := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/customers":
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "cus_p2b"})
+		case r.Method == http.MethodPost && r.URL.Path == "/v1/checkout/sessions":
+			lastIdemKey = r.Header.Get("Idempotency-Key")
+			_ = r.ParseForm()
+			lastPromoMeta = r.Form.Get("metadata[promo_code]")
+			lastPIPromoMeta = r.Form.Get("payment_intent_data[metadata][promo_code]")
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "cs_p2b", "url": "https://checkout.stripe.com/pay/cs_p2b"})
+		case r.Method == http.MethodGet && r.URL.Path == "/v1/payment_methods/pm_fp_card":
+			if failPM.Load() {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"card": map[string]any{"brand": "visa", "last4": "4242", "fingerprint": "fp_payg_abc"}})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer mockStripe.Close()
+
+	svc, store, now := newTestStripeService(t, mockStripe.URL)
+	if _, err := store.CreatePromoCode(context.Background(), billing.CreatePromoCodeInput{
+		Code:              "PAYG20",
+		Kind:              billing.PromoKindBonusPercent,
+		AppliesTo:         billing.PromoAppliesToPaygTopUp,
+		AllowedRails:      "stripe_card",
+		BonusBps:          2000,
+		MinDepositCredits: 20_000_000,
+		MaxBonusCredits:   10_000_000,
+	}, *now); err != nil {
+		t.Fatalf("CreatePromoCode: %v", err)
+	}
+
+	// Below minimum deposit rejects cleanly with 400 promo_min_deposit_not_met.
+	req := httptest.NewRequest(http.MethodPost, Prefix+"stripe/checkout", bytes.NewBufferString(`{"amount_usd":10,"promo_code":"payg20"}`))
+	req.Header.Set("Authorization", "Bearer gw-secret")
+	req.Header.Set(AccountIDHeader, "acct_p2b")
+	rec := httptest.NewRecorder()
+	svc.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest || !bytes.Contains(rec.Body.Bytes(), []byte("promo_min_deposit_not_met")) {
+		t.Fatalf("below min checkout status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Valid promo checkout forwards scoped Idempotency-Key and stamps promo_code metadata.
+	req = httptest.NewRequest(http.MethodPost, Prefix+"stripe/checkout", bytes.NewBufferString(`{"amount_usd":25,"promo_code":"payg20"}`))
+	req.Header.Set("Authorization", "Bearer gw-secret")
+	req.Header.Set(AccountIDHeader, "acct_p2b")
+	req.Header.Set("Idempotency-Key", "idem_p2b_1")
+	rec = httptest.NewRecorder()
+	svc.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated || !bytes.Contains(rec.Body.Bytes(), []byte(`"pending_bonus_credits":5000000`)) {
+		t.Fatalf("valid promo checkout status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if lastIdemKey != "payg_checkout:acct_p2b:idem_p2b_1" || lastPromoMeta != "PAYG20" || lastPIPromoMeta != "PAYG20" {
+		t.Fatalf("unexpected stripe checkout form: idem=%q meta=%q piMeta=%q", lastIdemKey, lastPromoMeta, lastPIPromoMeta)
+	}
+
+	// payment_intent.succeeded returns 503 when card.fingerprint lookup fails on a promo checkout.
+	failPM.Store(true)
+	piPayload := []byte(`{"id":"evt_p2b_pi1","type":"payment_intent.succeeded","livemode":false,"created":1797000000,"data":{"object":{"id":"pi_p2b_1","customer":"cus_p2b","payment_method":"pm_fp_card","currency":"usd","amount_received":2500,"metadata":{"account_id":"acct_p2b","source":"checkout","promo_code":"PAYG20"}}}}`)
+	req = httptest.NewRequest(http.MethodPost, Prefix+"stripe/webhook", bytes.NewReader(piPayload))
+	req.Header.Set("Authorization", "Bearer gw-secret")
+	req.Header.Set("Stripe-Signature", signStripePayload(t, piPayload, "whsec_test_secret_123", *now))
+	rec = httptest.NewRecorder()
+	svc.ServeHTTP(rec, req)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("pm lookup failure with promo status=%d want 503 body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Once PM lookup succeeds, webhook credits deposit and records pending grant with card fingerprint.
+	failPM.Store(false)
+	req = httptest.NewRequest(http.MethodPost, Prefix+"stripe/webhook", bytes.NewReader(piPayload))
+	req.Header.Set("Authorization", "Bearer gw-secret")
+	req.Header.Set("Stripe-Signature", signStripePayload(t, piPayload, "whsec_test_secret_123", *now))
+	rec = httptest.NewRecorder()
+	svc.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("pi webhook status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	pending, err := store.ListPendingStripePromoGrants(context.Background(), "acct_p2b")
+	if err != nil || len(pending) != 1 || pending[0].BonusCredits != 5_000_000 {
+		t.Fatalf("expected 1 pending grant for acct_p2b, got %+v err=%v", pending, err)
+	}
+}

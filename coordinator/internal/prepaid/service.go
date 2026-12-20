@@ -358,6 +358,15 @@ func (s *Service) tick(ctx context.Context) {
 	if ss, ok := s.store.(StripeStore); ok && s.stripeOpen() {
 		s.reconcileAutoRecharges(ctx, ss)
 	}
+	if us, ok := s.store.(interface {
+		UnlockPendingStripePromoGrants(ctx context.Context, limit int, now time.Time) (int, error)
+	}); ok {
+		if n, err := us.UnlockPendingStripePromoGrants(ctx, 50, s.now().UTC()); err != nil && ctx.Err() == nil {
+			s.cfg.Logger.Warn().Err(err).Msg("stripe payg promo unlock tick failed")
+		} else if n > 0 {
+			s.cfg.Logger.Info().Int("unlocked", n).Msg("stripe payg promo grants unlocked")
+		}
+	}
 	pending, err := s.store.PendingPrepaidPayments(ctx, pendingPerTick, s.now())
 	if err != nil {
 		if ctx.Err() == nil {

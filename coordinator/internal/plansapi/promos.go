@@ -359,7 +359,16 @@ func (h *PromosInternalHandler) active(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "promos_unavailable", "Could not list active promo claims")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"claims": claims})
+	pendingGrants, err := h.deps.Store.ListPendingStripePromoGrants(r.Context(), accountID)
+	if err != nil {
+		h.deps.Logger.Warn().Err(err).Str("account_id", accountID).Msg("promo pending grants list failed")
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "promos_unavailable", "Could not list pending promo grants")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"claims":         claims,
+		"pending_grants": pendingGrants,
+	})
 }
 
 func (h *PromosInternalHandler) cancelClaim(w http.ResponseWriter, r *http.Request, claimID string) {

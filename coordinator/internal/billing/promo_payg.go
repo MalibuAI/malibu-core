@@ -156,11 +156,18 @@ func (s *Store) ensurePaygPromoSchema(ctx context.Context) error {
 	if _, err := s.db.ExecContext(ctx, promoCryptoClaimsDDL); err != nil {
 		return fmt.Errorf("promo payg: ensure crypto claims: %w", err)
 	}
+	if _, err := s.db.ExecContext(ctx, promoStripePaygDDL); err != nil {
+		return fmt.Errorf("promo payg: ensure stripe payg tables: %w", err)
+	}
 	return nil
 }
 
 func isCryptoPromoRail(rail string) bool {
 	return rail == PromoRailBaseUSDC || rail == PromoRailTronTRC20
+}
+
+func isPaygPromoRail(rail string) bool {
+	return isCryptoPromoRail(rail) || rail == PromoRailStripeCard
 }
 
 func normalizeAllowedRailsStrict(raw string, appliesTo string) (string, error) {
@@ -169,6 +176,7 @@ func normalizeAllowedRailsStrict(raw string, appliesTo string) (string, error) {
 		if appliesTo == PromoAppliesToUnlimited {
 			return PromoRailStripeCard, nil
 		}
+		// stripe_card is opt-in only for PAYG top-up promos (default crypto rails only).
 		return PromoRailBaseUSDC + "," + PromoRailTronTRC20, nil
 	}
 	seen := map[string]bool{}
@@ -184,7 +192,7 @@ func normalizeAllowedRailsStrict(raw string, appliesTo string) (string, error) {
 				return "", ErrPromoIneligible
 			}
 		case PromoAppliesToPaygTopUp:
-			if !isCryptoPromoRail(tok) {
+			if !isPaygPromoRail(tok) {
 				return "", ErrPromoIneligible
 			}
 		default:
@@ -202,10 +210,10 @@ func normalizeAllowedRailsStrict(raw string, appliesTo string) (string, error) {
 }
 
 // ComputePaygPromoBonus returns the bonus credits granted for a qualifying deposit
-// on a crypto rail, enforcing min_deposit_credits and max_bonus_credits caps.
+// on a PAYG rail, enforcing min_deposit_credits and max_bonus_credits caps.
 func ComputePaygPromoBonus(p PromoCode, rail string, depositCredits int64) (int64, error) {
 	rail = strings.ToLower(strings.TrimSpace(rail))
-	if p.AppliesTo != PromoAppliesToPaygTopUp || !isCryptoPromoRail(rail) || !promoRailAllowed(p.AllowedRails, rail) {
+	if p.AppliesTo != PromoAppliesToPaygTopUp || !isPaygPromoRail(rail) || !promoRailAllowed(p.AllowedRails, rail) {
 		return 0, ErrPromoIneligible
 	}
 	if depositCredits <= 0 {
@@ -240,7 +248,7 @@ func ComputePaygPromoBonus(p PromoCode, rail string, depositCredits int64) (int6
 
 func checkPaygPromoEligibilityTx(ctx context.Context, q allowanceDB, accountID, rawCode, rail string, depositCredits int64, now time.Time) (PromoCode, int64, error) {
 	rail = strings.ToLower(strings.TrimSpace(rail))
-	if !isCryptoPromoRail(rail) {
+	if !isPaygPromoRail(rail) {
 		return PromoCode{}, 0, ErrPromoIneligible
 	}
 	p, found, err := getPromoCodeTx(ctx, q, rawCode)

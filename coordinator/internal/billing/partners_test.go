@@ -199,10 +199,49 @@ func TestPartnerAnnualRefundAfterFirstSliceClawsBack(t *testing.T) {
 	pSubRef(t, s, "u1", "s1", "botco", now)
 	uMint(t, s, uYInv("iy", "s1", "u1", "py", now), uMn(now, 1))
 	pRec(t, s, uMn(now, 2))
+	// Day 1: no slice has completed yet, so 0 accrues upfront.
+	if st := pStmt(t, s, "botco", uDy(now, 1)); len(st.Months) != 0 {
+		t.Fatalf("expected zero accrued upfront for annual invoice, got %+v", st.Months)
+	}
+	// Day 75: 2 monthly slices have completed (total ~2/12 of $290).
+	stBefore := pStmt(t, s, "botco", uDy(now, 75))
+	var shareBefore, grossBefore int64
+	var slicesBefore int
+	for _, m := range stBefore.Months {
+		shareBefore += m.ShareCents
+		grossBefore += m.GrossCents
+		slicesBefore += m.PaidInvoices
+	}
+	if shareBefore <= 0 || shareBefore >= partnerShare(UnlimitedAnnualCentsPerSeat, 2000) || grossBefore <= 0 || slicesBefore != 2 {
+		t.Fatalf("expected amortized 2-slice share before refund, got slices=%d gross=%d share=%d months=%+v", slicesBefore, grossBefore, shareBefore, stBefore.Months)
+	}
+	// Refund at Day 75 voids every accrued slice and MUST NOT emit ghost future slices at Day 150 or Day 400.
 	uRev(t, s, "evy", "py", uDy(now, 75))
-	st := pStmt(t, s, "botco", uDy(now, 80))
-	if len(st.Months) != 1 || st.Months[0].ShareCents != partnerShare(UnlimitedAnnualCentsPerSeat, 2000) || st.Months[0].NetShareCents != 0 {
-		t.Fatal(st.Months)
+	for _, day := range []int{80, 150, 400} {
+		st := pStmt(t, s, "botco", uDy(now, day))
+		var invoices, revocs int
+		for _, m := range st.Months {
+			if m.NetShareCents != 0 {
+				t.Fatalf("day %d expected net 0 after refund, got %+v", day, st.Months)
+			}
+			invoices += m.PaidInvoices
+			revocs += m.Revocations
+		}
+		if invoices != 2 || revocs != 2 {
+			t.Fatalf("day %d ghost future slices detected: invoices=%d revocs=%d months=%+v", day, invoices, revocs, st.Months)
+		}
+	}
+
+	// Day-5 refund on a separate annual invoice (before slice 0 ends) produces zero months/lines even at Day 40.
+	s2, _, now2 := pSetup(t)
+	uCfg(s2, true, false, true)
+	pCreate(t, s2, "botco", "pa", 2000, 365, now2)
+	pSubRef(t, s2, "u2", "s2", "botco", now2)
+	uMint(t, s2, uYInv("iy2", "s2", "u2", "py2", now2), uMn(now2, 1))
+	pRec(t, s2, uMn(now2, 2))
+	uRev(t, s2, "evy2", "py2", uDy(now2, 5))
+	if st := pStmt(t, s2, "botco", uDy(now2, 40)); len(st.Months) != 0 {
+		t.Fatalf("day-5 annual refund should produce zero months at day 40, got %+v", st.Months)
 	}
 }
 
@@ -419,5 +458,254 @@ func TestUnlimitedUpsertKeepsAttribution(t *testing.T) {
 	ok(t, s.UpsertUnlimitedSubscription(ctx, UnlimitedSubscriptionWrite{AccountID: "u2", StripeSubscriptionID: "s2", StripeCustomerID: "cus_u2", Mode: "monthly", Agents: 1, Status: "active", ReferralCode: "botco"}, uMn(now, 1)))
 	if uQ(t, s, `SELECT COUNT(*) FROM unlimited_subscriptions WHERE stripe_subscription_id='s2' AND referral_code='botco'`) != 1 {
 		t.Fatal("empty attribution not filled")
+	}
+}
+
+func TestPartnerFunnelExcludesLateSelfReferral(t *testing.T) {
+	s, ctx, now := pSetup(t)
+	pCreate(t, s, "botco", "pa", 2000, 365, now)
+	pSubRef(t, s, "u1", "s1", "botco", now)
+	uMint(t, s, uInv("i1", "s1", "u1", "p1", now), uMn(now, 1))
+	pRec(t, s, uMn(now, 2))
+
+	st := pStmt(t, s, "botco", uMn(now, 3))
+	if st.Funnel.Attributed != 1 || st.Funnel.PaidAccounts != 1 || st.Funnel.Blocked != 0 {
+		t.Fatalf("before self-ref link: %+v", st.Funnel)
+	}
+	// Link the same GitHub identity after attribution.
+	ok(t, s.SyncAccountGitHub(ctx, "pa", 7777, uMn(now, 4)))
+	ok(t, s.SyncAccountGitHub(ctx, "u1", 7777, uMn(now, 4)))
+
+	st = pStmt(t, s, "botco", uMn(now, 5))
+	if st.Funnel.Attributed != 0 || st.Funnel.PaidAccounts != 0 || st.Funnel.Blocked != 1 {
+		t.Fatalf("after self-ref link expected blocked=1 attributed=0 paid=0, got %+v", st.Funnel)
+	}
+}
+
+func TestPartnerSeatUpgradeAndOperatorPartialRevokeAndTermCutoff(t *testing.T) {
+	// 1. Single-slice monthly seat upgrade accrues in inv.at's month and voids on stripe_webhook revocation.
+	s, ctx, now := pSetup(t) // 2026-12-17
+	pCreate(t, s, "botco", "pa", 2000, 365, now)
+	pSubRef(t, s, "u1", "s1", "botco", now)
+	pRec(t, s, uMn(now, 1))
+	res, err := s.db.ExecContext(ctx, `
+INSERT INTO plan_fee_charges (account_id, tier, event_type, model, price_credits, agents, period_start_ms, period_end_ms, idempotency_key, created_at_utc, funding)
+VALUES ('u1', 'unlimited', 'renew', 'deepseek/deepseek-v4.1-flash', 29000000, 1, ?, ?, 'stripe:in_seat:seat:0', ?, 'stripe_subscription')`,
+		now.UnixMilli(), uDy(now, 30).UnixMilli(), now.Format(time.RFC3339Nano))
+	ok(t, err)
+	seatChargeID, _ := res.LastInsertId()
+	if _, err := s.db.ExecContext(ctx, `
+INSERT INTO unlimited_subscription_invoices (stripe_invoice_id, stripe_subscription_id, account_id, stripe_customer_id, charge_id, payment_intent_id, amount_cents, created_at_utc)
+VALUES ('in_seat', 's1', 'u1', 'cus_u1', ?, 'pi_seat', 2900, ?)`, seatChargeID, now.Format(time.RFC3339Nano)); err != nil {
+		t.Fatal(err)
+	}
+	st := pStmt(t, s, "botco", uDy(now, 1))
+	if len(st.Months) != 1 || st.Months[0].Month != "2026-12" || st.Months[0].ShareCents != 580 || st.Months[0].NetShareCents != 580 {
+		t.Fatalf("monthly seat upgrade should accrue immediately in 2026-12, got %+v", st.Months)
+	}
+	// Base refund revokes seat-sibling charge with actor='stripe_webhook'.
+	if _, err := s.db.ExecContext(ctx, `
+INSERT INTO plan_fee_revocations (charge_id, account_id, actor, reason, restore_credits, created_at_utc)
+VALUES (?, 'u1', 'stripe_webhook', 'stripe_refund', 0, ?)`, seatChargeID, uDy(now, 2).Format(time.RFC3339Nano)); err != nil {
+		t.Fatal(err)
+	}
+	st = pStmt(t, s, "botco", uDy(now, 3))
+	if len(st.Months) != 1 || st.Months[0].NetShareCents != 0 || st.Months[0].Revocations != 1 {
+		t.Fatalf("stripe_webhook revocation should void seat upgrade, got %+v", st.Months)
+	}
+
+	// 2. Operator partial-slice revocation on annual invoice voids only the revoked slices, leaving completed slices paid.
+	s2, ctx2, now2 := pSetup(t)
+	uCfg(s2, true, false, true)
+	pCreate(t, s2, "botco", "pa", 2000, 365, now2)
+	pSubRef(t, s2, "u1", "s1", "botco", now2)
+	uMint(t, s2, uYInv("iy", "s1", "u1", "py", now2), uMn(now2, 1))
+	pRec(t, s2, uMn(now2, 2))
+	if _, err := s2.db.ExecContext(ctx2, `
+INSERT INTO plan_fee_revocations (charge_id, account_id, actor, reason, restore_credits, created_at_utc)
+SELECT id, account_id, 'operator', 'operator_other', 0, ?
+  FROM plan_fee_charges
+ WHERE idempotency_key LIKE 'stripe:iy:%' AND idempotency_key NOT IN ('stripe:iy:0', 'stripe:iy:1')`, uDy(now2, 75).Format(time.RFC3339Nano)); err != nil {
+		t.Fatal(err)
+	}
+	st2 := pStmt(t, s2, "botco", uDy(now2, 200))
+	var totInv, totRev int
+	for _, m := range st2.Months {
+		totInv += m.PaidInvoices
+		totRev += m.Revocations
+	}
+	if totInv != 2 || totRev != 0 {
+		t.Fatalf("partial operator cancel of slices 2..11 should preserve slices 0..1 unrevoked, got inv=%d rev=%d months=%+v", totInv, totRev, st2.Months)
+	}
+
+	// 3. Annual slices starting on/after expires_at_utc (e.g., 30-day term) do not accrue past the term.
+	s3, _, now3 := pSetup(t)
+	uCfg(s3, true, false, true)
+	pCreate(t, s3, "botco", "pa", 2000, 30, now3)
+	pSubRef(t, s3, "u1", "s1", "botco", now3)
+	uMint(t, s3, uYInv("iy3", "s1", "u1", "py3", now3), uMn(now3, 1))
+	pRec(t, s3, uMn(now3, 2))
+	st3 := pStmt(t, s3, "botco", uDy(now3, 400))
+	var termSlices int
+	for _, m := range st3.Months {
+		termSlices += m.PaidInvoices
+	}
+	if termSlices != 1 {
+		t.Fatalf("30-day term should accrue only slice 0 (periodStart < expiresAt), got %d slices: %+v", termSlices, st3.Months)
+	}
+}
+
+func TestPartnerMovedClawbackDoesNotStrandBalance(t *testing.T) {
+	s, ctx, now := pSetup(t) // 2026-12-17
+	pCreate(t, s, "botco", "pa", 2000, 365, now)
+	pSubRef(t, s, "u1", "s1", "botco", now)
+	pSubRef(t, s, "u2", "s2", "botco", now)
+	// Dec: u1 pays $29 (580c).
+	uMint(t, s, uInv("i_dec", "s1", "u1", "p_dec", now), uMn(now, 1))
+	// Apr 2027: u2 pays $29 (580c).
+	apr := time.Date(2027, 4, 10, 0, 0, 0, 0, time.UTC)
+	uMint(t, s, uInv("i_apr", "s2", "u2", "p_apr", apr), uMn(apr, 1))
+	// Jun 2027: u2 pays 2x $29 (1160c) while Jun is still open.
+	jun := time.Date(2027, 6, 5, 0, 0, 0, 0, time.UTC)
+	uMint(t, s, uInv("i_jun1", "s2", "u2", "p_jun1", jun), uMn(jun, 1))
+	uMint(t, s, uInv("i_jun2", "s2", "u2", "p_jun2", jun), uMn(jun, 2))
+	pRec(t, s, uMn(now, 2))
+
+	// Pay Dec (580c) in Mar 2027 (payableAfterDays=60).
+	mar := time.Date(2027, 3, 15, 0, 0, 0, 0, time.UTC)
+	_, err := s.RecordPartnerPayout(ctx, "botco", "2026-12", 580, "wire-dec", 60, mar)
+	ok(t, err)
+
+	// Dispute Dec in Jun 2027 -> clawback of 580c moves into Jun (Jun net = 1160 - 580 = 580).
+	uDisp(t, s, "ev_d", "dp_d", "p_dec", UnlimitedPriceCredits, jun.Add(24*time.Hour))
+
+	// In Jul 2027, Apr (580c) is payable, owedBack = 580, BalanceDue = 0; wait until Aug with another Apr invoice so Apr is positive.
+	// Add a second Apr invoice so Apr net = 1160, BalanceDue = 580 -> pay Apr 580.
+	uMint(t, s, uInv("i_apr2", "s2", "u2", "p_apr2", apr), uMn(apr, 2))
+	jul := time.Date(2027, 7, 15, 0, 0, 0, 0, time.UTC)
+	_, err = s.RecordPartnerPayout(ctx, "botco", "2027-04", 580, "wire-apr", 60, jul)
+	ok(t, err)
+
+	// In Sep 2027, Jun is payable. Because Apr already absorbed the 580c clawback, Jun MUST pay the full 1160c balance due (not strand 580c!).
+	sep := time.Date(2027, 9, 15, 0, 0, 0, 0, time.UTC)
+	stBefore := pStmt(t, s, "botco", sep)
+	if stBefore.BalanceDueCents != 1160 {
+		t.Fatalf("expected balance due 1160 in Sep, got %d (%+v)", stBefore.BalanceDueCents, stBefore.Months)
+	}
+	stAfter, err := s.RecordPartnerPayout(ctx, "botco", "2027-06", 1160, "wire-jun", 60, sep)
+	ok(t, err)
+	if stAfter.BalanceDueCents != 0 {
+		t.Fatalf("expected balance due 0 after settling Jun, got %d (%+v)", stAfter.BalanceDueCents, stAfter.Months)
+	}
+
+	// Subsequent concurrently payable months (Oct & Nov, 580c each) must settle individually with zero carryover snowball.
+	oct := time.Date(2027, 10, 10, 0, 0, 0, 0, time.UTC)
+	nov := time.Date(2027, 11, 10, 0, 0, 0, 0, time.UTC)
+	uMint(t, s, uInv("i_oct", "s2", "u2", "p_oct", oct), uMn(oct, 1))
+	uMint(t, s, uInv("i_nov", "s2", "u2", "p_nov", nov), uMn(nov, 1))
+	feb := time.Date(2028, 2, 15, 0, 0, 0, 0, time.UTC)
+	if _, err := s.RecordPartnerPayout(ctx, "botco", "2027-10", 1160, "wire-bad", 60, feb); !errors.Is(err, ErrPartnerNotPayable) {
+		t.Fatalf("expected combined payout 1160 rejected for Oct, got %v", err)
+	}
+	_, err = s.RecordPartnerPayout(ctx, "botco", "2027-10", 580, "wire-oct", 60, feb)
+	ok(t, err)
+	stFinal, err := s.RecordPartnerPayout(ctx, "botco", "2027-11", 580, "wire-nov", 60, feb)
+	ok(t, err)
+	if stFinal.BalanceDueCents != 0 {
+		t.Fatalf("expected balance due 0 after settling Oct+Nov, got %d", stFinal.BalanceDueCents)
+	}
+
+	// Sub-case 2: negative-net payable month (0 share, -580 moved clawback) already absorbed by an earlier shortpay.
+	s2, ctx2, now2 := pSetup(t)
+	pCreate(t, s2, "botco", "pa", 2000, 365, now2)
+	pSubRef(t, s2, "u1", "s1", "botco", now2)
+	pSubRef(t, s2, "u2", "s2", "botco", now2)
+	uMint(t, s2, uInv("j_dec", "s1", "u1", "jp_dec", now2), uMn(now2, 1))
+	uMint(t, s2, uInv("j_feb1", "s2", "u2", "jp_feb1", time.Date(2027, 2, 10, 0, 0, 0, 0, time.UTC)), time.Date(2027, 2, 10, 1, 0, 0, 0, time.UTC))
+	uMint(t, s2, uInv("j_feb2", "s2", "u2", "jp_feb2", time.Date(2027, 2, 10, 0, 0, 0, 0, time.UTC)), time.Date(2027, 2, 10, 2, 0, 0, 0, time.UTC))
+	pRec(t, s2, uMn(now2, 2))
+	_, err = s2.RecordPartnerPayout(ctx2, "botco", "2026-12", 580, "j-dec", 60, mar)
+	ok(t, err)
+	// Dispute Dec in Apr 2027 (0 new shares in Apr -> Apr net = -580, stays payable forever).
+	uDisp(t, s2, "jev_d", "jdp_d", "jp_dec", UnlimitedPriceCredits, apr)
+	// May 2027: Feb is payable (1160) with owedBack = 580 -> pay Feb 580.
+	may := time.Date(2027, 5, 15, 0, 0, 0, 0, time.UTC)
+	_, err = s2.RecordPartnerPayout(ctx2, "botco", "2027-02", 580, "j-feb", 60, may)
+	ok(t, err)
+	// May & Jun invoices (580c each) both payable in Sep 2027 -> each MUST settle individually for 580c.
+	uMint(t, s2, uInv("j_may", "s2", "u2", "jp_may", time.Date(2027, 5, 10, 0, 0, 0, 0, time.UTC)), time.Date(2027, 5, 10, 1, 0, 0, 0, time.UTC))
+	uMint(t, s2, uInv("j_jun", "s2", "u2", "jp_jun", jun), uMn(jun, 1))
+	_, err = s2.RecordPartnerPayout(ctx2, "botco", "2027-05", 580, "j-may", 60, sep)
+	ok(t, err)
+	stNeg, err := s2.RecordPartnerPayout(ctx2, "botco", "2027-06", 580, "j-jun", 60, sep)
+	ok(t, err)
+	if stNeg.BalanceDueCents != 0 {
+		t.Fatalf("negative-net payable month subcase left balance due %d", stNeg.BalanceDueCents)
+	}
+}
+
+func TestPartnerRecordPayoutRejectsRepeatSameMonth(t *testing.T) {
+	s, ctx, now := pSetup(t) // 2026-12-17
+	pCreate(t, s, "botco", "pa", 2000, 365, now)
+	pSubRef(t, s, "u1", "s1", "botco", now)
+	uMint(t, s, uInv("i_rep", "s1", "u1", "p_rep", now), uMn(now, 1))
+	pRec(t, s, uMn(now, 2))
+	late := time.Date(2027, 5, 1, 0, 0, 0, 0, time.UTC)
+
+	st, err := s.RecordPartnerPayout(ctx, "botco", "2026-12", 580, "wire-rep-1", 60, late)
+	if err != nil || st.PaidCents != 580 || st.BalanceDueCents != 0 {
+		t.Fatalf("first payout failed: st=%+v err=%v", st, err)
+	}
+	if _, err := s.RecordPartnerPayout(ctx, "botco", "2026-12", 580, "wire-rep-2", 60, late); !errors.Is(err, ErrPartnerPayoutExists) {
+		t.Fatalf("repeat payout expected ErrPartnerPayoutExists, got %v", err)
+	}
+	after := pStmt(t, s, "botco", late)
+	if after.PaidCents != 580 || after.BalanceDueCents != 0 {
+		t.Fatalf("repeat payout mutated ledger: %+v", after)
+	}
+}
+
+func TestPartnerAnnualMultiSliceSeatUpgradeAmortization(t *testing.T) {
+	// Multi-month annual seat-upgrade invoice (stripe:in_aseat:seat:0..2) splits
+	// evenly across 3 consecutive 30-day slices. Evaluating after slice 1 ends
+	// (while slice 2 is still in progress) must accrue only slices 0 and 1.
+	s, ctx, now := pSetup(t) // 2026-12-17
+	pCreate(t, s, "botco", "pa", 2000, 365, now)
+	pSubRef(t, s, "u1", "s1", "botco", now)
+	pRec(t, s, uMn(now, 1))
+
+	const invCents = int64(9000) // $90 total -> $30/slice -> $6 (600c) share per completed slice
+	const sliceCredits = int64(30_000_000)
+	var firstChargeID int64
+	for i := 0; i < 3; i++ {
+		pStart := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC).AddDate(0, i, 0)
+		pEnd := pStart.AddDate(0, 1, 0)
+		res, err := s.db.ExecContext(ctx, `
+INSERT INTO plan_fee_charges (account_id, tier, event_type, model, price_credits, agents, period_start_ms, period_end_ms, idempotency_key, created_at_utc, funding)
+VALUES ('u1', 'unlimited', 'renew', 'deepseek/deepseek-v4.1-flash', ?, 2, ?, ?, ?, ?, 'stripe_subscription')`,
+			sliceCredits, pStart.UnixMilli(), pEnd.UnixMilli(), "stripe:in_aseat:seat:"+string(rune('0'+i)), now.Format(time.RFC3339Nano))
+		ok(t, err)
+		if i == 0 {
+			firstChargeID, _ = res.LastInsertId()
+		}
+	}
+	if _, err := s.db.ExecContext(ctx, `
+INSERT INTO unlimited_subscription_invoices (stripe_invoice_id, stripe_subscription_id, account_id, stripe_customer_id, charge_id, payment_intent_id, amount_cents, created_at_utc)
+VALUES ('in_aseat', 's1', 'u1', 'cus_u1', ?, 'pi_aseat', ?, ?)`, firstChargeID, invCents, now.Format(time.RFC3339Nano)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Evaluate on 2027-02-15: slice 0 ended 2027-01-01 (2027-01) and slice 1 ended 2027-02-01 (2027-02);
+	// slice 2 ends 2027-03-01 so must be skipped.
+	evalAt := time.Date(2027, 2, 15, 0, 0, 0, 0, time.UTC)
+	st := pStmt(t, s, "botco", evalAt)
+	if len(st.Months) != 2 {
+		t.Fatalf("expected 2 completed slices (2027-01, 2027-02), got %d: %+v", len(st.Months), st.Months)
+	}
+	if st.Months[0].Month != "2027-01" || st.Months[0].ShareCents != 600 || st.Months[0].NetShareCents != 600 {
+		t.Fatalf("unexpected slice 0 month: %+v", st.Months[0])
+	}
+	if st.Months[1].Month != "2027-02" || st.Months[1].ShareCents != 600 || st.Months[1].NetShareCents != 600 {
+		t.Fatalf("unexpected slice 1 month: %+v", st.Months[1])
 	}
 }

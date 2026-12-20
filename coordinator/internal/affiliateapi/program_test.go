@@ -113,7 +113,6 @@ func TestAffiliateProgramRoutes(t *testing.T) {
 
 func TestAffiliateGoogleIdentityHeaderSyncAndValidation(t *testing.T) {
 	store := openTestBillingStore(t)
-	ctx := context.Background()
 	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
 	affCfg := config.DefaultAffiliateConfig()
 	affCfg.Enabled = true
@@ -177,5 +176,4 @@ func TestAffiliateGoogleIdentityHeaderSyncAndValidation(t *testing.T) {
 	if dupRec.Code != http.StatusBadRequest || !strings.Contains(dupRec.Body.String(), "invalid_google_user_id") {
 		t.Fatalf("expected duplicate invalid_google_user_id 400, got %d %s", dupRec.Code, dupRec.Body.String())
 	}
-	_ = ctx
 }

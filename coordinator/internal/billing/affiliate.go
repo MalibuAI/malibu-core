@@ -126,9 +126,10 @@ CREATE TABLE IF NOT EXISTS account_wallet_links (
 CREATE INDEX IF NOT EXISTS idx_awl_wallet ON account_wallet_links(chain, wallet_key);
 
 CREATE TABLE IF NOT EXISTS account_google_links (
-    account_id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL,
     google_user_id TEXT NOT NULL,
-    updated_at_utc TEXT NOT NULL
+    updated_at_utc TEXT NOT NULL,
+    PRIMARY KEY (account_id, google_user_id)
 );
 CREATE INDEX IF NOT EXISTS idx_agl_google ON account_google_links(google_user_id);
 
@@ -404,20 +405,22 @@ func syncAccountGoogleTx(ctx context.Context, conn *sql.Conn, accountID, googleU
 		return fmt.Errorf("affiliate: invalid google user id")
 	}
 	stamp := now.UTC().Format(time.RFC3339Nano)
-	if _, err := conn.ExecContext(ctx, `
-INSERT INTO account_google_links (account_id, google_user_id, updated_at_utc)
-VALUES (?, ?, ?)
-ON CONFLICT(account_id) DO UPDATE SET
-    google_user_id = excluded.google_user_id,
-    updated_at_utc = excluded.updated_at_utc`,
-		accountID, googleUserID, stamp); err != nil {
+	res, err := conn.ExecContext(ctx, `
+INSERT OR IGNORE INTO account_google_links (account_id, google_user_id, updated_at_utc)
+VALUES (?, ?, ?)`,
+		accountID, googleUserID, stamp)
+	if err != nil {
 		return fmt.Errorf("affiliate: sync google link: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		return reconcileAccountSelfReferralsTx(ctx, conn, accountID)
 	}
 	return nil
 }
 
 // SyncAccountGoogle links a gateway buyer account to its verified Google OAuth
-// subject ID so self-referral checks catch alt accounts signed in with Google.
+// subject ID (append-only so switching/unlinking never erases prior evidence)
+// and retroactively reconciles self-referrals when a new link is inserted.
 func (s *Store) SyncAccountGoogle(ctx context.Context, accountID, googleUserID string, now time.Time) error {
 	accountID = strings.TrimSpace(accountID)
 	googleUserID = strings.TrimSpace(googleUserID)
@@ -430,14 +433,24 @@ func (s *Store) SyncAccountGoogle(ctx context.Context, accountID, googleUserID s
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
+	// Fast-path repeat requests once this (account_id, google_user_id) row exists
+	// so steady-state reads avoid acquiring a SQLite write lock.
+	var existing int
+	if qErr := s.db.QueryRowContext(ctx, `
+SELECT EXISTS(SELECT 1 FROM account_google_links WHERE account_id = ? AND google_user_id = ?)`,
+		accountID, googleUserID).Scan(&existing); qErr == nil && existing == 1 {
+		return nil
+	}
 	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		return syncAccountGoogleTx(ctx, conn, accountID, googleUserID, now)
 	})
 }
 
 // recordAccountCardFingerprintTx stores a Stripe card fingerprint captured on a
-// paid Unlimited invoice or seat upgrade. Missing or malformed fingerprints are
-// ignored so paid invoice settlement never fails on non-card payment methods.
+// paid Unlimited invoice or seat upgrade (append-only). Missing or malformed
+// fingerprints are ignored so paid invoice settlement never fails on non-card
+// payment methods. New (account_id, card_fingerprint) pairs trigger
+// retroactive self-referral reconciliation.
 func recordAccountCardFingerprintTx(ctx context.Context, conn *sql.Conn, accountID, rawFingerprint, source string, now time.Time) error {
 	accountID = strings.TrimSpace(accountID)
 	fp := strings.TrimSpace(rawFingerprint)
@@ -452,14 +465,15 @@ func recordAccountCardFingerprintTx(ctx context.Context, conn *sql.Conn, account
 		now = time.Now().UTC()
 	}
 	stamp := now.UTC().Format(time.RFC3339Nano)
-	if _, err := conn.ExecContext(ctx, `
-INSERT INTO account_card_fingerprints (account_id, card_fingerprint, source, updated_at_utc)
-VALUES (?, ?, ?, ?)
-ON CONFLICT(account_id, card_fingerprint) DO UPDATE SET
-    source = excluded.source,
-    updated_at_utc = excluded.updated_at_utc`,
-		accountID, fp, source, stamp); err != nil {
+	res, err := conn.ExecContext(ctx, `
+INSERT OR IGNORE INTO account_card_fingerprints (account_id, card_fingerprint, source, updated_at_utc)
+VALUES (?, ?, ?, ?)`,
+		accountID, fp, source, stamp)
+	if err != nil {
 		return fmt.Errorf("affiliate: record card fingerprint: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		return reconcileAccountSelfReferralsTx(ctx, conn, accountID)
 	}
 	return nil
 }
@@ -695,14 +709,16 @@ func checkSelfReferralTx(ctx context.Context, q allowanceDB, referrerAccountID, 
 		return "shared_github_identity", nil
 	}
 
-	var refGG, buyerGG sql.NullString
-	if err := q.QueryRowContext(ctx, `SELECT google_user_id FROM account_google_links WHERE account_id = ?`, referrerAccountID).Scan(&refGG); err != nil && !errors.Is(err, sql.ErrNoRows) {
+	var sharedGG int
+	if err := q.QueryRowContext(ctx, `
+SELECT EXISTS(
+    SELECT 1 FROM account_google_links a
+      JOIN account_google_links b ON b.google_user_id = a.google_user_id
+     WHERE a.account_id = ?1 AND b.account_id = ?2 AND a.google_user_id <> ''
+)`, referrerAccountID, referredAccountID).Scan(&sharedGG); err != nil {
 		return "", err
 	}
-	if err := q.QueryRowContext(ctx, `SELECT google_user_id FROM account_google_links WHERE account_id = ?`, referredAccountID).Scan(&buyerGG); err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return "", err
-	}
-	if refGG.Valid && buyerGG.Valid && refGG.String != "" && refGG.String == buyerGG.String {
+	if sharedGG == 1 {
 		return "shared_google_identity", nil
 	}
 

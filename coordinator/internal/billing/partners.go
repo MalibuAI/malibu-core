@@ -698,14 +698,12 @@ func loadPartnerSelfRefSetTx(ctx context.Context, q allowanceDB, partnerAccount 
 		}
 	}
 
-	var refGG sql.NullString
-	if err := q.QueryRowContext(ctx, `SELECT google_user_id FROM account_google_links WHERE account_id = ?`, partnerAccount).Scan(&refGG); err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return nil, err
-	}
-	if refGG.Valid && refGG.String != "" {
-		if err := scanAccounts(`SELECT account_id FROM account_google_links WHERE google_user_id = ?`, refGG.String); err != nil {
-			return nil, fmt.Errorf("partner: self-ref google: %w", err)
-		}
+	if err := scanAccounts(`
+SELECT DISTINCT b.account_id
+  FROM account_google_links a
+  JOIN account_google_links b ON b.google_user_id = a.google_user_id
+ WHERE a.account_id = ? AND a.google_user_id <> ''`, partnerAccount); err != nil {
+		return nil, fmt.Errorf("partner: self-ref google: %w", err)
 	}
 
 	refCards, err := accountCardFingerprintsTx(ctx, q, partnerAccount)
@@ -725,7 +723,7 @@ func loadPartnerSelfRefSetTx(ctx context.Context, q allowanceDB, partnerAccount 
 			if err := scanAccounts(`
 SELECT DISTINCT account_id FROM account_card_fingerprints WHERE card_fingerprint IN (`+ph+`)
 UNION
-SELECT DISTINCT account_id FROM unlimited_trial_fingerprints WHERE card_fingerprint IN (`+ph+`)`, both...); err != nil {
+SELECT DISTINCT account_id FROM unlimited_trial_fingerprints WHERE card_fingerprint IN (`+ph+`) AND card_fingerprint <> ''`, both...); err != nil {
 				return nil, fmt.Errorf("partner: self-ref card fingerprints: %w", err)
 			}
 		}

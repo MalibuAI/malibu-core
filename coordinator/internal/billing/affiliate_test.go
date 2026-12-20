@@ -447,4 +447,94 @@ func TestAttributeReferralBlocksSharedGoogleAndCardFingerprint(t *testing.T) {
 	noFP := uInv("in_no_fp", "sub_no_fp", "acct_no_fp", "pi_no_fp", now)
 	noFP.CardFingerprint = ""
 	uMint(t, store, noFP, now)
+
+	// 4. Append-only Google ID switch: linking a new Google ID must never erase the prior link.
+	if err := store.SyncAccountGoogle(ctx, "acct_ref_f", "google-old", now); err != nil {
+		t.Fatalf("sync google-old: %v", err)
+	}
+	// Verify read-only fast-path does not mutate updated_at_utc on repeat sync.
+	var tsBefore, tsAfter string
+	if err := store.db.QueryRowContext(ctx, `SELECT updated_at_utc FROM account_google_links WHERE account_id = 'acct_ref_f' AND google_user_id = 'google-old'`).Scan(&tsBefore); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SyncAccountGoogle(ctx, "acct_ref_f", "google-old", now.Add(time.Hour)); err != nil {
+		t.Fatalf("repeat sync google-old: %v", err)
+	}
+	if err := store.db.QueryRowContext(ctx, `SELECT updated_at_utc FROM account_google_links WHERE account_id = 'acct_ref_f' AND google_user_id = 'google-old'`).Scan(&tsAfter); err != nil {
+		t.Fatal(err)
+	}
+	if tsBefore != tsAfter {
+		t.Fatalf("repeat SyncAccountGoogle mutated updated_at_utc: %q -> %q", tsBefore, tsAfter)
+	}
+	// Switch partner to google-new; buyer on google-old must STILL be flagged.
+	if err := store.SyncAccountGoogle(ctx, "acct_ref_f", "google-new", now.Add(2*time.Hour)); err != nil {
+		t.Fatalf("sync google-new: %v", err)
+	}
+	if err := store.SyncAccountGoogle(ctx, "acct_buyer_oldgg", "google-old", now.Add(2*time.Hour)); err != nil {
+		t.Fatalf("sync buyer google-old: %v", err)
+	}
+	if reason, err := checkSelfReferralTx(ctx, store.db, "acct_ref_f", "acct_buyer_oldgg"); err != nil || reason != "shared_google_identity" {
+		t.Fatalf("expected google-old retained after switch, got reason=%q err=%v", reason, err)
+	}
+	batchSet, err := loadPartnerSelfRefSetTx(ctx, store.db, "acct_ref_f")
+	if err != nil || !batchSet["acct_buyer_oldgg"] {
+		t.Fatalf("expected batchSet to retain acct_buyer_oldgg after switch: err=%v set=%+v", err, batchSet)
+	}
+
+	// 5. Late Google link retroactively blocks affiliate_attributions and voids pending affiliate_ledger.
+	refLate, err := store.GetAffiliateDashboard(ctx, "acct_late_ref", 5301, 10, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, created, err := store.AttributeReferral(ctx, "acct_late_b1", 0, refLate.Code, now, "link", now); err != nil || !created {
+		t.Fatalf("attribute late_b1: created=%v err=%v", created, err)
+	}
+	if _, err := store.db.ExecContext(ctx, `
+INSERT INTO affiliate_ledger (referrer_account_id, referred_account_id, source_type, source_ref_id, model, paid_spend_credits, net_margin_credits, rate_bps, commission_credits, settled_credits, tier_at_accrual, status, accrued_at_utc, mature_at_utc)
+VALUES ('acct_late_ref', 'acct_late_b1', 'routed', 'routed:late:1', 'm', 1000000, 200000, 500, 50000, 0, 'starter', 'pending', ?, ?)`,
+		now.Format(time.RFC3339Nano), now.Add(7*24*time.Hour).Format(time.RFC3339Nano)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SyncAccountGoogle(ctx, "acct_late_ref", "gg-late-shared", uMn(now, 1)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SyncAccountGoogle(ctx, "acct_late_b1", "gg-late-shared", uMn(now, 1)); err != nil {
+		t.Fatal(err)
+	}
+	var blockedReason, ledgerStatus string
+	if err := store.db.QueryRowContext(ctx, `SELECT blocked_reason FROM affiliate_attributions WHERE referred_account_id = 'acct_late_b1'`).Scan(&blockedReason); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.db.QueryRowContext(ctx, `SELECT status FROM affiliate_ledger WHERE source_ref_id = 'routed:late:1'`).Scan(&ledgerStatus); err != nil {
+		t.Fatal(err)
+	}
+	if blockedReason != "shared_google_identity" || ledgerStatus != "void" {
+		t.Fatalf("late Google reconcile expected (shared_google_identity, void), got (%q, %q)", blockedReason, ledgerStatus)
+	}
+
+	// 6. Late paid Unlimited card fingerprint retroactively blocks attribution and voids pending ledger.
+	if _, created, err := store.AttributeReferral(ctx, "acct_late_b2", 0, refLate.Code, now, "link", now); err != nil || !created {
+		t.Fatalf("attribute late_b2: created=%v err=%v", created, err)
+	}
+	if _, err := store.db.ExecContext(ctx, `
+INSERT INTO affiliate_ledger (referrer_account_id, referred_account_id, source_type, source_ref_id, model, paid_spend_credits, net_margin_credits, rate_bps, commission_credits, settled_credits, tier_at_accrual, status, accrued_at_utc, mature_at_utc)
+VALUES ('acct_late_ref', 'acct_late_b2', 'routed', 'routed:late:2', 'm', 1000000, 200000, 500, 50000, 0, 'starter', 'pending', ?, ?)`,
+		now.Format(time.RFC3339Nano), now.Add(7*24*time.Hour).Format(time.RFC3339Nano)); err != nil {
+		t.Fatal(err)
+	}
+	lateRefInv := uInv("in_late_r", "sub_late_r", "acct_late_ref", "pi_late_r", now)
+	lateRefInv.CardFingerprint = "fp_late_paid"
+	uMint(t, store, lateRefInv, uMn(now, 2))
+	lateBuyInv := uInv("in_late_b", "sub_late_b", "acct_late_b2", "pi_late_b", now)
+	lateBuyInv.CardFingerprint = "fp_late_paid"
+	uMint(t, store, lateBuyInv, uMn(now, 2))
+	if err := store.db.QueryRowContext(ctx, `SELECT blocked_reason FROM affiliate_attributions WHERE referred_account_id = 'acct_late_b2'`).Scan(&blockedReason); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.db.QueryRowContext(ctx, `SELECT status FROM affiliate_ledger WHERE source_ref_id = 'routed:late:2'`).Scan(&ledgerStatus); err != nil {
+		t.Fatal(err)
+	}
+	if blockedReason != "shared_card_fingerprint" || ledgerStatus != "void" {
+		t.Fatalf("late card-fp reconcile expected (shared_card_fingerprint, void), got (%q, %q)", blockedReason, ledgerStatus)
+	}
 }

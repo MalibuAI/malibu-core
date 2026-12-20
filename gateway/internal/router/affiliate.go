@@ -111,7 +111,6 @@ func (s *Server) handleAffiliateProxy(w http.ResponseWriter, r *http.Request) {
 	rawQuery := ""
 	maxResultBytes := int64(stakeProxyMaxResult)
 	if strings.HasPrefix(route, "program/") {
-		setNoStoreHeaders(w.Header())
 		decision := s.programRateLimiter().allowPerMinute(validation.AccountID+"|affiliate_program", programRateLimitRPM, s.now())
 		if !decision.Admitted {
 			w.Header().Set("Retry-After", strconv.Itoa(max(decision.RetryAfterSeconds, 1)))

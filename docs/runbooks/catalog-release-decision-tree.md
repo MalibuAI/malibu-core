@@ -645,6 +645,11 @@ Before step 2, never move:
 - a model in a fixed gateway listing that requires a signed row;
 - `default`.
 
+Plans and the Unlimited default resolve from the merged signed+routed rate card
+(`billing.EffectiveRewardsConfig`, `buyer.Server.CurrentRewardsConfig`,
+`billing.RateForArtifactWithRouted`, and `ledger_config_snapshots` populated
+from the merged table), so they do not require a signed row once step 1 is live.
+
 Rollback:
 - Before step 2: delete the routed rows and SIGHUP.
 - A step-2 transaction that fails before verification recovers in-lane

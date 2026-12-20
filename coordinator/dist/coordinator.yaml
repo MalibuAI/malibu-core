@@ -522,8 +522,10 @@ rewards:
       prompt_cache_hit_credits_per_mtok: 24000 # $0.024/M prefix-cache hit
       completion_credits_per_mtok: 320000     # $0.32/M
     # #2688 router backend Phase A rows (prompt_cache_hit_* and provider share 0 bps do not apply to routed rows)
-    # These routed rows stay signed: Plans and the Unlimited default price them
-    # from rewards.rate_card (catalog v323 moved the other routed rows out).
+    # Step 1 routed handoff: identical rows live in billing.routed_rate_card below.
+    # Plans and the Unlimited default resolve from the merged card
+    # (EffectiveRewardsConfig / CurrentRewardsConfig / RateForArtifactWithRouted),
+    # so step 2 may remove these four rows from rewards.rate_card.
     deepseek/deepseek-v4.1-flash-uncensored: # v319 routed catalog parity 2026-12-16
       prompt_credits_per_mtok: 150000        # $0.15/M
       prompt_cache_hit_credits_per_mtok: 30000 # $0.03/M prefix-cache hit

@@ -648,7 +648,9 @@ Before step 2, never move:
 Plans and the Unlimited default resolve from the merged signed+routed rate card
 (`billing.EffectiveRewardsConfig`, `buyer.Server.CurrentRewardsConfig`,
 `billing.RateForArtifactWithRouted`, and `ledger_config_snapshots` populated
-from the merged table), so they do not require a signed row once step 1 is live.
+from the merged table). They may leave `rewards.rate_card` in step 2 once step 1
+is live; rollback before step 2 leaves their signed rows intact, and rollback
+after step 2 uses the forward-pricing-release path below.
 
 Rollback:
 - Before step 2: delete the routed rows and SIGHUP.

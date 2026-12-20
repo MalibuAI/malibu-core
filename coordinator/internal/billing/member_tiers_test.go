@@ -3,6 +3,7 @@ package billing
 import (
 	"context"
 	"math/rand"
+	"strings"
 	"testing"
 	"time"
 
@@ -471,5 +472,28 @@ VALUES ('0xp', ?, 'acct_many', '0xr', 1000000, 1, 0, 'credited', ?, ?, ?, ?)`, "
 	// The newest deposits are the ones kept.
 	if last := deposits[0].at; !last.Equal(now.Add(time.Duration(memberTierMaxDeposits+4) * time.Second)) {
 		t.Fatalf("newest kept deposit at %v", last)
+	}
+}
+
+func TestMemberDepositsLookupUsesCreditedIndex(t *testing.T) {
+	// The lookup runs on the billing hot path: it must never walk pending or
+	// expired rows, which an account can create for free.
+	store := openTestBillingStore(t)
+	rows, err := store.db.QueryContext(context.Background(), "EXPLAIN QUERY PLAN "+memberDepositsQuery, "a", "2027-01-01", 10)
+	if err != nil {
+		t.Fatalf("explain: %v", err)
+	}
+	defer rows.Close()
+	var plan string
+	for rows.Next() {
+		var id, parent, notused int
+		var detail string
+		if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+			t.Fatalf("scan: %v", err)
+		}
+		plan += detail + "\n"
+	}
+	if !strings.Contains(plan, "idx_prepaid_payments_account_credited") {
+		t.Fatalf("deposit lookup does not use the credited index:\n%s", plan)
 	}
 }

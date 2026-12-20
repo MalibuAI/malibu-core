@@ -157,11 +157,10 @@ type memberDeposit struct {
 	credits int64
 }
 
-// memberDepositsTx loads the account's paid deposits credited within the
-// look-back window, net of card refunds, leaving out disputed card deposits.
-func memberDepositsTx(ctx context.Context, q allowanceDB, accountID string, now time.Time) ([]memberDeposit, error) {
-	since := now.UTC().Add(-memberTierLookback).Format(time.RFC3339Nano)
-	rows, err := q.QueryContext(ctx, `
+// memberDepositsQuery reads credited deposits through the partial index
+// idx_prepaid_payments_account_credited, so pending and expired rows are never
+// visited.
+const memberDepositsQuery = `
 SELECT p.closed_at_utc,
        p.amount_credits,
        COALESCE(sp.refunded_credits, 0),
@@ -179,7 +178,13 @@ SELECT p.closed_at_utc,
    AND p.status = 'credited'
    AND p.created_at_utc >= ?
  ORDER BY p.created_at_utc DESC
- LIMIT ?`, accountID, since, memberTierMaxDeposits)
+ LIMIT ?`
+
+// memberDepositsTx loads the account's paid deposits credited within the
+// look-back window, net of card refunds, leaving out disputed card deposits.
+func memberDepositsTx(ctx context.Context, q allowanceDB, accountID string, now time.Time) ([]memberDeposit, error) {
+	since := now.UTC().Add(-memberTierLookback).Format(time.RFC3339Nano)
+	rows, err := q.QueryContext(ctx, memberDepositsQuery, accountID, since, memberTierMaxDeposits)
 	if err != nil {
 		return nil, fmt.Errorf("member tiers: deposit lookup: %w", err)
 	}

@@ -4152,13 +4152,19 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 				hadAnyAttempt = true
 				var rejectedOutcome *hedgedStreamOutcome
 				for _, failed := range []*hedgedStreamOutcome{failP, failS} {
-					if failed != nil && failed.httpStatus != 0 && !isRoutedFailoverStatus(failed.httpStatus, multiUpstream) {
+					if failed == nil || failed.httpStatus == 0 || isRoutedFailoverStatus(failed.httpStatus, multiUpstream) {
+						continue
+					}
+					status, errType, errCode, errMsg := scrubRoutedUpstreamErrorWithBody(failed.httpStatus, failed.errBody)
+					if rejectedOutcome == nil || errCode == "context_length_exceeded" {
 						rejectedOutcome = failed
 						lastCloseReason = "upstream_rejected"
-						lastHTTPStatus, lastErrType, lastErrCode, lastErrMsg = scrubRoutedUpstreamErrorWithBody(failed.httpStatus, failed.errBody)
+						lastHTTPStatus, lastErrType, lastErrCode, lastErrMsg = status, errType, errCode, errMsg
 						nonFailoverClientRejected = lastHTTPStatus >= 400 && lastHTTPStatus < 500
 						startIdx = len(targets)
-						break
+						if errCode == "context_length_exceeded" {
+							break
+						}
 					}
 				}
 				for _, failed := range []*hedgedStreamOutcome{failP, failS} {
@@ -4399,6 +4405,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 
 		retryAfter := parseRetryAfterDuration(attemptResp.Header.Get("Retry-After"), s.now().UTC())
 		var errBody []byte
+		// Only 400/413 carry context_length_exceeded payloads; other non-failover 4xx (such as 422) pass nil errBody.
 		if (attemptResp.StatusCode == http.StatusServiceUnavailable && isUnlimitedTrafficClass(r.Context())) ||
 			attemptResp.StatusCode == http.StatusBadRequest ||
 			attemptResp.StatusCode == http.StatusRequestEntityTooLarge {

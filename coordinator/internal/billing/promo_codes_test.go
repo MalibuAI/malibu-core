@@ -591,4 +591,41 @@ func TestPromoRound3Hardening(t *testing.T) {
 	if pSub.StartsAtUTC == pSub.ExpiresAtUTC {
 		t.Fatalf("sub-second window was truncated: start=%q end=%q", pSub.StartsAtUTC, pSub.ExpiresAtUTC)
 	}
+
+	// 7. Disputed delayed invoice (>35m, reservation already released) still transitions to clawed_back with fingerprint.
+	rRel, err := st.ReserveUnlimitedPromo(ctx, "acct_r3_rel", "R3B", "monthly", 1, "idem-rel", 35*time.Minute, now)
+	if err != nil {
+		t.Fatalf("reserve R3B rel: %v", err)
+	}
+	if err := st.ReleasePromoReservation(ctx, rRel.ID, now); err != nil {
+		t.Fatalf("release R3B rel: %v", err)
+	}
+	if err := st.RecordUnlimitedInvoiceRejected(ctx, UnlimitedInvoiceInput{
+		InvoiceID: "in_r3_rel_disp", SubscriptionID: "sub_r3_rd", AccountID: "acct_r3_rel", CustomerID: "cus_r3_rd",
+		PaymentIntentID: "pi_r3_rd", CardFingerprint: "fp_r3_rel_disp",
+		AmountCents: 2320, SubtotalCents: 2900, DiscountCents: 580,
+		PromoCode: "R3B", PromoReservationID: rRel.ID, ChargeDisputed: true,
+	}, now); err != nil {
+		t.Fatalf("record delayed disputed rejected: %v", err)
+	}
+	if err := st.db.QueryRow(`SELECT status, card_fingerprint FROM promo_redemptions WHERE id = ?`, rRel.ID).Scan(&dStatus, &dFP); err != nil {
+		t.Fatalf("query delayed disputed row: %v", err)
+	}
+	if dStatus != "clawed_back" || dFP != "fp_r3_rel_disp" {
+		t.Fatalf("delayed disputed row=(%q,%q) want (clawed_back, fp_r3_rel_disp)", dStatus, dFP)
+	}
+
+	// 8. Disputed untagged invoice (PromoReservationID=0) inserts a clawed_back row blocking card reuse.
+	if err := st.RecordUnlimitedInvoiceRejected(ctx, UnlimitedInvoiceInput{
+		InvoiceID: "in_r3_untag_disp", SubscriptionID: "sub_r3_ud", AccountID: "acct_r3_ud", CustomerID: "cus_r3_ud",
+		PaymentIntentID: "pi_r3_ud", CardFingerprint: "fp_r3_untag_disp",
+		AmountCents: 2320, SubtotalCents: 2900, DiscountCents: 580,
+		PromoCode: "R3B", PromoReservationID: 0, ChargeDisputed: true,
+	}, now); err != nil {
+		t.Fatalf("record untagged disputed rejected: %v", err)
+	}
+	var cnt int
+	if err := st.db.QueryRow(`SELECT COUNT(*) FROM promo_redemptions WHERE source_ref = 'in_r3_untag_disp' AND status = 'clawed_back' AND card_fingerprint = 'fp_r3_untag_disp'`).Scan(&cnt); err != nil || cnt != 1 {
+		t.Fatalf("expected 1 clawed_back row for untagged disputed invoice, got %d err=%v", cnt, err)
+	}
 }

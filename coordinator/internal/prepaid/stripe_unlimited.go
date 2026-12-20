@@ -269,7 +269,17 @@ func isDefinitiveStripeRejection(err error) bool {
 	if !errors.As(err, &apiErr) || apiErr == nil {
 		return false
 	}
-	return apiErr.HTTPStatus >= 400 && apiErr.HTTPStatus < 500
+	if apiErr.HTTPStatus < 400 || apiErr.HTTPStatus >= 500 {
+		return false
+	}
+	switch apiErr.HTTPStatus {
+	case http.StatusRequestTimeout, http.StatusConflict, http.StatusTooManyRequests:
+		return false
+	}
+	if apiErr.Type == "idempotency_error" || apiErr.Code == "idempotency_error" || apiErr.Code == "idempotency_key_in_use" {
+		return false
+	}
+	return true
 }
 
 // CreateUnlimitedCheckout opens a Stripe Checkout session for an Unlimited
@@ -321,7 +331,9 @@ func (s *Service) CreateUnlimitedCheckout(ctx context.Context, req UnlimitedChec
 			DiscountBps:    r.DiscountBps,
 			DiscountCents:  r.DiscountCents,
 		}); err != nil {
-			releaseResv()
+			if !errors.Is(err, ErrStripeUpstream) && !errors.Is(err, ErrUnlimitedCardUnavailable) {
+				releaseResv()
+			}
 			return UnlimitedCheckoutResult{}, err
 		}
 	}
@@ -329,12 +341,16 @@ func (s *Service) CreateUnlimitedCheckout(ctx context.Context, req UnlimitedChec
 	if customerID == "" {
 		created, err := s.stripeClient.CreateCustomer(ctx, req.AccountID)
 		if err != nil {
-			releaseResv()
+			if isDefinitiveStripeRejection(err) {
+				releaseResv()
+			}
 			return UnlimitedCheckoutResult{}, fmt.Errorf("%w: create customer: %v", ErrStripeUpstream, err)
 		}
 		bound, err := ss.BindStripeCustomer(ctx, req.AccountID, created, s.now().UTC())
 		if err != nil {
-			releaseResv()
+			if errors.Is(err, billing.ErrStripeCustomerMismatch) {
+				releaseResv()
+			}
 			return UnlimitedCheckoutResult{}, err
 		}
 		customerID = bound.StripeCustomerID

@@ -695,19 +695,18 @@ func redeemUnlimitedPromoTx(ctx context.Context, conn *sql.Conn, in UnlimitedInv
 		}
 		return "", false, err
 	}
-	// Match reservation strictly by PromoReservationID when tagged so one session
-	// can never steal or consume another session's reservation.
+	// Match reservation strictly by PromoReservationID when tagged so an invoice
+	// can never steal another session's reservation (bound, in-flight, or unswept expired).
 	nowStr := now.Format(promoTSFmt)
 	var resID int64
-	var rErr error
+	hasRes := false
 	if in.PromoReservationID > 0 {
-		rErr = conn.QueryRowContext(ctx, `SELECT id FROM promo_redemptions WHERE id = ? AND promo_code = ? AND account_id = ? AND status = 'reserved'`, in.PromoReservationID, p.Code, in.AccountID).Scan(&resID)
-	} else {
-		rErr = conn.QueryRowContext(ctx, `SELECT id FROM promo_redemptions WHERE promo_code = ? AND account_id = ? AND status = 'reserved' AND checkout_session_id = '' ORDER BY id DESC LIMIT 1`, p.Code, in.AccountID).Scan(&resID)
-	}
-	hasRes := rErr == nil
-	if rErr != nil && !errors.Is(rErr, sql.ErrNoRows) {
-		return "", false, fmt.Errorf("promo: reservation lookup: %w", rErr)
+		rErr := conn.QueryRowContext(ctx, `SELECT id FROM promo_redemptions WHERE id = ? AND promo_code = ? AND account_id = ? AND status = 'reserved'`, in.PromoReservationID, p.Code, in.AccountID).Scan(&resID)
+		if rErr == nil {
+			hasRes = true
+		} else if !errors.Is(rErr, sql.ErrNoRows) {
+			return "", false, fmt.Errorf("promo: reservation lookup: %w", rErr)
+		}
 	}
 	// When no active reservation covers this checkout, enforce the promo start/expiry window strictly.
 	if !hasRes {

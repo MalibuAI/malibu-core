@@ -243,13 +243,13 @@ func (s *Store) MintUnlimitedSeatInvoice(ctx context.Context, in UnlimitedInvoic
 		return UnlimitedStatus{}, ErrPlanInvalidInput
 	}
 	now = utcNow(now)
-	if in.AmountCents == 0 {
-		return s.GetUnlimitedStatus(ctx, in.AccountID, now)
-	}
 	if in.DiscountCents > 0 {
 		// Phase 1 promo coupons are duration=once on initial subscription_create only.
-		// Discounted seat invoices fail closed for operator review.
+		// Discounted seat invoices are rejected and refunded without granting seats.
 		return UnlimitedStatus{}, ErrUnlimitedInvoiceAmount
+	}
+	if in.AmountCents == 0 {
+		return s.GetUnlimitedStatus(ctx, in.AccountID, now)
 	}
 	in.InvoiceKind = "seat"
 	if in.SubtotalCents <= 0 {
@@ -387,23 +387,44 @@ func (s *Store) RecordUnlimitedInvoiceRejected(ctx context.Context, in Unlimited
 		if err := insertSubInvoiceTx(ctx, conn, "rejected inv", in, 0, now); err != nil {
 			return err
 		}
-		if in.PromoReservationID > 0 {
-			promoNorm := NormalizePromoCode(in.PromoCode)
-			disputed := in.ChargeDisputed
-			if !disputed && in.PaymentIntentID != "" {
-				var err error
-				disputed, err = hasRow(ctx, conn, "chk disputed pi", `SELECT EXISTS(SELECT 1 FROM prepaid_stripe_disputes WHERE payment_intent_id = ?)`, in.PaymentIntentID)
-				if err != nil {
-					return err
-				}
+		promoNorm := NormalizePromoCode(in.PromoCode)
+		disputed := in.ChargeDisputed
+		if !disputed && in.PaymentIntentID != "" && (in.PromoReservationID > 0 || promoNorm != "") {
+			var err error
+			disputed, err = hasRow(ctx, conn, "chk disputed pi", `SELECT EXISTS(SELECT 1 FROM prepaid_stripe_disputes WHERE payment_intent_id = ?)`, in.PaymentIntentID)
+			if err != nil {
+				return err
 			}
-			if disputed {
-				if _, err := conn.ExecContext(ctx, `UPDATE promo_redemptions SET status = 'clawed_back', source_ref = CASE WHEN source_ref = '' THEN ? ELSE source_ref END, card_fingerprint = CASE WHEN card_fingerprint = '' THEN ? ELSE card_fingerprint END, updated_at_utc = ? WHERE id = ? AND account_id = ? AND (? = '' OR promo_code = ?) AND status = 'reserved'`,
-					in.InvoiceID, unlimTrim(in.CardFingerprint), now.Format(promoTSFmt), in.PromoReservationID, in.AccountID, promoNorm, promoNorm); err != nil {
+		}
+		fp := unlimTrim(in.CardFingerprint)
+		nowStr := now.Format(promoTSFmt)
+		if disputed {
+			var updated int64
+			if in.PromoReservationID > 0 {
+				res, err := conn.ExecContext(ctx, `UPDATE promo_redemptions SET status = 'clawed_back', source_ref = CASE WHEN source_ref = '' THEN ? ELSE source_ref END, card_fingerprint = CASE WHEN card_fingerprint = '' THEN ? ELSE card_fingerprint END, updated_at_utc = ? WHERE id = ? AND account_id = ? AND (? = '' OR promo_code = ?) AND status IN ('reserved','released')`,
+					in.InvoiceID, fp, nowStr, in.PromoReservationID, in.AccountID, promoNorm, promoNorm)
+				if err != nil {
 					return uErr("claw back rejected promo", err)
 				}
-			} else if _, err := conn.ExecContext(ctx, `UPDATE promo_redemptions SET status = 'released', updated_at_utc = ? WHERE id = ? AND account_id = ? AND (? = '' OR promo_code = ?) AND status = 'reserved'`,
-				now.Format(promoTSFmt), in.PromoReservationID, in.AccountID, promoNorm, promoNorm); err != nil {
+				updated, _ = res.RowsAffected()
+			}
+			// If the reservation was swept/missing or untagged (PromoReservationID == 0),
+			// still record a clawed_back entry so the disputed card fingerprint stays blocked.
+			if updated == 0 && promoNorm != "" && fp != "" {
+				if p, found, err := getPromoCodeTx(ctx, conn, promoNorm); err != nil {
+					if !errors.Is(err, ErrPromoInvalid) {
+						return err
+					}
+				} else if found {
+					if _, err := conn.ExecContext(ctx, `INSERT OR IGNORE INTO promo_redemptions (promo_code, account_id, rail, applies_to, status, source_ref, card_fingerprint, subtotal_cents, discount_cents, net_cents, created_at_utc, updated_at_utc) VALUES (?,?,?,?, 'clawed_back', ?,?,?,?,?,?,?)`,
+						p.Code, in.AccountID, PromoRailStripeCard, PromoAppliesToUnlimited, in.InvoiceID, fp, max(in.SubtotalCents, 0), max(in.DiscountCents, 0), in.AmountCents, nowStr, nowStr); err != nil {
+						return uErr("insert clawed back promo", err)
+					}
+				}
+			}
+		} else if in.PromoReservationID > 0 {
+			if _, err := conn.ExecContext(ctx, `UPDATE promo_redemptions SET status = 'released', updated_at_utc = ? WHERE id = ? AND account_id = ? AND (? = '' OR promo_code = ?) AND status = 'reserved'`,
+				nowStr, in.PromoReservationID, in.AccountID, promoNorm, promoNorm); err != nil {
 				return uErr("release rejected promo", err)
 			}
 		}

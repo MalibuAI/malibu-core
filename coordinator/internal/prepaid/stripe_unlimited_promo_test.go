@@ -371,4 +371,22 @@ func TestUnlimitedCheckoutIdempotencyRetryAndBindFailureFailsClosed(t *testing.T
 	}); err == nil {
 		t.Fatal("expected BindPromoReservationSession error to fail closed")
 	}
+
+	// isDefinitiveStripeRejection excludes transient/ambiguous 4xx statuses and idempotency errors.
+	for _, tc := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"400_invalid", &stripeAPIError{HTTPStatus: http.StatusBadRequest, Type: "invalid_request_error"}, true},
+		{"400_idempotency", &stripeAPIError{HTTPStatus: http.StatusBadRequest, Type: "idempotency_error"}, false},
+		{"408_timeout", &stripeAPIError{HTTPStatus: http.StatusRequestTimeout}, false},
+		{"409_conflict", &stripeAPIError{HTTPStatus: http.StatusConflict, Code: "idempotency_key_in_use"}, false},
+		{"429_rate_limit", &stripeAPIError{HTTPStatus: http.StatusTooManyRequests}, false},
+		{"500_server", &stripeAPIError{HTTPStatus: http.StatusInternalServerError}, false},
+	} {
+		if got := isDefinitiveStripeRejection(tc.err); got != tc.want {
+			t.Fatalf("isDefinitiveStripeRejection(%s)=%v want %v", tc.name, got, tc.want)
+		}
+	}
 }

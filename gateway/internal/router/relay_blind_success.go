@@ -576,7 +576,7 @@ func (s *Server) dispatchRelayBlindChat(w http.ResponseWriter, r *http.Request, 
 	if env.Stream {
 		s.forwardStreamingChatWithPolicy(w, r, resp, subject, validatedInput, env.ReservationTokenCap, env.MaxOutputTokens, env.Model, "", false, true, deadlines, false, window, timing, p)
 	} else {
-		s.forwardNonStreamingChatWithPolicy(w, r, resp, subject, validatedInput, env.ReservationTokenCap, env.MaxOutputTokens, env.Model, "", false, true, window, p)
+		s.forwardNonStreamingChatWithPolicy(w, r, resp, subject, validatedInput, env.ReservationTokenCap, env.MaxOutputTokens, env.Model, "", false, true, window, timing, p)
 	}
 }
 

@@ -112,6 +112,10 @@ type Server struct {
 	deviceAuthLimits         *requestRateLimiter
 	devicePollCodeLimits     *requestRateLimiter
 	deviceAuthFailures       *deviceFailureLimiter
+	programInflightMu        sync.Mutex
+	programInflight          map[string]int
+	programFallbackLimitOnce sync.Once
+	programFallbackLimits    *requestRateLimiter
 	publicStatsLimits        *publicStatsRateLimiter
 	modelStats               *modelStatsAggregator
 	plansCatalogMu           sync.RWMutex
@@ -173,9 +177,10 @@ type Server struct {
 	policyStateMu     sync.Mutex // guards policyState in-memory telemetry only (never held across I/O)
 	policyState       runtimePolicyPollState
 	sellerMarket      atomic.Pointer[SellerMarket] // SPEC-056 /v1/seller/* API; nil = off
-	// unlimitedSlots and unlimitedEntitled serve the Unlimited Plan
-	// (unlimited_plan.go).
+	// unlimitedSlots, unlimitedPacedLog, and unlimitedEntitled serve the
+	// Unlimited Plan (unlimited_plan.go).
 	unlimitedSlots      unlimitedSlots
+	unlimitedPacedLog   unlimitedPacedLogLimiter
 	unlimitedEntitledMu sync.Mutex
 	unlimitedEntitled   map[unlimitedEntitledKey]unlimitedEntitlementEntry
 	createdAt           int64
@@ -3354,6 +3359,8 @@ var gatewayPermanentCodes = map[string]bool{
 	// SPEC-006-R040 device authorization refusals.
 	"invalid_client_name": true, "device_code_not_found": true, "invalid_decision": true,
 	"device_approve_restricted_key": true, "too_many_api_keys": true,
+	// Affiliate program read refusals.
+	"program_restricted_key": true,
 	// First-party support chat/ticket permanent refusals.
 	"empty_patch": true, "human_takeover_active": true, "agent_operator_role_forbidden": true,
 	"invalid_category": true, "invalid_channel": true, "invalid_filter": true, "invalid_patch": true,
@@ -3818,6 +3825,9 @@ func copyCleanHeadersFiltered(dst, src http.Header, allowReceipt bool, allowPool
 		// headers that SDKs may parse inconsistently (comma-joined
 		// repeats in some HTTP libraries).
 		if isGatewayOwnedRateLimitHeader(key) {
+			continue
+		}
+		if strings.EqualFold(key, "Server-Timing") {
 			continue
 		}
 		if isGatewayOwnedCorrelationHeader(key) {

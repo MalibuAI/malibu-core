@@ -41,5 +41,6 @@ func NewTransport() *http.Transport {
 	tr.MaxIdleConns = MaxIdleConns
 	tr.MaxIdleConnsPerHost = MaxIdleConnsPerHost
 	tr.IdleConnTimeout = IdleConnTimeout
+	tr.ForceAttemptHTTP2 = true
 	return tr
 }

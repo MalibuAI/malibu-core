@@ -5,9 +5,14 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -813,5 +818,454 @@ func TestDeviceAuthPollsPerCodeAnsweredFromMemory(t *testing.T) {
 	wantDeviceError(t, code, body, http.StatusBadRequest, "slow_down")
 	if after := lastPolled(); after != before {
 		t.Fatalf("over-limit poll wrote the row: last_polled_at %s -> %s", before, after)
+	}
+}
+
+func TestDeviceAuthRefIntentAndAccountStatus(t *testing.T) {
+	var plansStatus atomic.Int32
+	var plansBody atomic.Value
+	plansStatus.Store(http.StatusOK)
+	plansBody.Store(`{"active":false,"paid_credits":0,"unlimited":{"active":false}}`)
+
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		jsonHeader := http.Header{"Content-Type": []string{"application/json"}}
+		switch {
+		case r.URL.Path == "/internal/prepaid/key-budgets" && r.Method == http.MethodGet:
+			return responseWithBody(http.StatusOK, jsonHeader, `{"data":[]}`), nil
+		case r.URL.Path == "/internal/plans/me" && r.Method == http.MethodGet:
+			if got := r.Header.Get(affiliateAccountHeader); got != "acct_dev_status" {
+				t.Errorf("/internal/plans/me %s = %q, want %q", affiliateAccountHeader, got, "acct_dev_status")
+			}
+			if got := r.Header.Get("Authorization"); got == "" {
+				t.Errorf("/internal/plans/me missing Authorization header")
+			}
+			return responseWithBody(int(plansStatus.Load()), jsonHeader, plansBody.Load().(string)), nil
+		default:
+			return responseWithBody(http.StatusNotFound, jsonHeader, `{}`), nil
+		}
+	})}
+	clock := newDeviceTestClock()
+	h, store, _, cfg := newTestHarnessConfig(t, nil, func(c *config.Config) {
+		c.Features.DeviceAuth.Enabled = true
+	}, WithNow(clock.now), WithHTTPClient(client))
+	d := &deviceHarness{t: t, h: h, store: store, cfg: cfg, clock: clock}
+
+	// Valid ref + intent appear in verification_uri_complete while verification_uri stays unchanged.
+	rec := d.do("/v1/auth/device/start", "", "198.51.100.1", "", `{"client_name":"bot","ref":"Bot_Co","intent":"UNLIMITED"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("start valid ref/intent = %d %s", rec.Code, rec.Body.String())
+	}
+	var st deviceStartResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &st); err != nil {
+		t.Fatal(err)
+	}
+	u, err := url.Parse(st.VerificationURIComplete)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(st.VerificationURI, "ref=") || strings.Contains(st.VerificationURI, "intent=") {
+		t.Fatalf("verification_uri must stay unchanged: %q", st.VerificationURI)
+	}
+	if u.Query().Get("ref") != "bot_co" || u.Query().Get("intent") != "unlimited" {
+		t.Fatalf("unexpected complete URI query: %s", st.VerificationURIComplete)
+	}
+
+	// Reserved/malformed ref and invalid intent are silently omitted without failing /start.
+	for _, tc := range []struct {
+		ref, intent string
+	}{
+		{"admin", "bad"},
+		{"a", "payg"},
+		{"bad--slug", "plans"},
+		{"ok-slug", "enterprise"},
+	} {
+		r := d.do("/v1/auth/device/start", "", "198.51.100.2", "", `{"client_name":"bot","ref":`+jsonString(tc.ref)+`,"intent":`+jsonString(tc.intent)+`}`)
+		if r.Code != http.StatusOK {
+			t.Fatalf("start(%q,%q) = %d %s", tc.ref, tc.intent, r.Code, r.Body.String())
+		}
+		var out deviceStartResponse
+		if err := json.Unmarshal(r.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		parsed, err := url.Parse(out.VerificationURIComplete)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tc.ref == "ok-slug" && parsed.Query().Get("ref") != "ok-slug" {
+			t.Fatalf("expected valid ref kept: %s", out.VerificationURIComplete)
+		}
+		if tc.ref != "ok-slug" && parsed.Query().Has("ref") {
+			t.Fatalf("expected invalid/reserved ref omitted: %s", out.VerificationURIComplete)
+		}
+		if tc.intent == "payg" || tc.intent == "plans" {
+			if parsed.Query().Get("intent") != tc.intent {
+				t.Fatalf("expected valid intent %q kept: %s", tc.intent, out.VerificationURIComplete)
+			}
+		} else if parsed.Query().Has("intent") {
+			t.Fatalf("expected invalid intent omitted: %s", out.VerificationURIComplete)
+		}
+	}
+
+	// Poll returns non-PII account_status for zero-available (even with lifetime paid_credits), funded, and omits on upstream failure.
+	buyerKey := createAccountAndKey(t, store, cfg, "acct_dev_status")
+	// 1. Spent-to-zero state (lifetime paid_credits > 0 but available_credits == 0).
+	plansBody.Store(`{"active":false,"paid_credits":9000000,"available_credits":0,"uncommitted_deposit_credits":0,"unlimited":{"active":false}}`)
+	rec = d.decide(buyerKey, st.UserCode, "approve")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("approve = %d %s", rec.Code, rec.Body.String())
+	}
+	code, body := d.poll(st.DeviceCode)
+	if code != http.StatusOK {
+		t.Fatalf("poll zero = %d %v", code, body)
+	}
+	as, ok := body["account_status"].(map[string]any)
+	if !ok || as["funded"] != false || as["plan_tier"] != "" || as["unlimited_active"] != false {
+		t.Fatalf("unexpected zero account_status: %#v", body["account_status"])
+	}
+
+	// 2. Funded plan + unlimited state.
+	plansBody.Store(`{"active":true,"paid_credits":9000000,"available_credits":500000,"uncommitted_deposit_credits":0,"subscription":{"tier":"starter"},"unlimited":{"active":true}}`)
+	st2 := d.start("bot2")
+	if rec := d.decide(buyerKey, st2.UserCode, "approve"); rec.Code != http.StatusOK {
+		t.Fatalf("approve 2 = %d %s", rec.Code, rec.Body.String())
+	}
+	code, body = d.poll(st2.DeviceCode)
+	if code != http.StatusOK {
+		t.Fatalf("poll funded = %d %v", code, body)
+	}
+	as, ok = body["account_status"].(map[string]any)
+	if !ok || as["funded"] != true || as["plan_tier"] != "starter" || as["unlimited_active"] != true {
+		t.Fatalf("unexpected funded account_status: %#v", body["account_status"])
+	}
+
+	// 3. Coordinator failure must never block key delivery.
+	plansStatus.Store(http.StatusInternalServerError)
+	st3 := d.start("bot3")
+	if rec := d.decide(buyerKey, st3.UserCode, "approve"); rec.Code != http.StatusOK {
+		t.Fatalf("approve 3 = %d %s", rec.Code, rec.Body.String())
+	}
+	code, body = d.poll(st3.DeviceCode)
+	if code != http.StatusOK || body["api_key"] == "" {
+		t.Fatalf("poll on coordinator error failed: %d %v", code, body)
+	}
+	if _, present := body["account_status"]; present {
+		t.Fatalf("expected account_status omitted on upstream error, got %#v", body["account_status"])
+	}
+}
+
+func TestDeviceRefGrammarMatchesCoordinatorAuthority(t *testing.T) {
+	// Parse coordinator/internal/billing/affiliate.go directly across the
+	// monorepo module boundary so ADR-002 single-owner parity is enforced
+	// without duplicating a fixture or skipping the check.
+	const affiliatePath = "../../../coordinator/internal/billing/affiliate.go"
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, affiliatePath, nil, 0)
+	if err != nil {
+		t.Fatalf("parse %s: %v", affiliatePath, err)
+	}
+
+	var coordPattern string
+	coordReserved := map[string]bool{}
+	var foundPattern, foundReserved, foundNormFunc bool
+	var foundDoubleDash, foundDoubleUnderscore bool
+
+	for _, decl := range file.Decls {
+		switch d := decl.(type) {
+		case *ast.GenDecl:
+			if d.Tok != token.VAR {
+				continue
+			}
+			for _, spec := range d.Specs {
+				vs, ok := spec.(*ast.ValueSpec)
+				if !ok || len(vs.Names) != 1 || len(vs.Values) != 1 {
+					continue
+				}
+				switch vs.Names[0].Name {
+				case "referralCodePattern":
+					call, ok := vs.Values[0].(*ast.CallExpr)
+					if !ok || len(call.Args) != 1 {
+						t.Fatalf("referralCodePattern must be regexp.MustCompile(literal)")
+					}
+					lit, ok := call.Args[0].(*ast.BasicLit)
+					if !ok || lit.Kind != token.STRING {
+						t.Fatalf("referralCodePattern argument must be a string literal")
+					}
+					val, err := strconv.Unquote(lit.Value)
+					if err != nil {
+						t.Fatalf("unquote referralCodePattern: %v", err)
+					}
+					coordPattern = val
+					foundPattern = true
+				case "reservedReferralSlugs":
+					cl, ok := vs.Values[0].(*ast.CompositeLit)
+					if !ok {
+						t.Fatalf("reservedReferralSlugs must be a composite map literal")
+					}
+					for _, elt := range cl.Elts {
+						kv, ok := elt.(*ast.KeyValueExpr)
+						if !ok {
+							t.Fatalf("reservedReferralSlugs element must be key:value")
+						}
+						kLit, ok := kv.Key.(*ast.BasicLit)
+						if !ok || kLit.Kind != token.STRING {
+							t.Fatalf("reservedReferralSlugs key must be a string literal")
+						}
+						key, err := strconv.Unquote(kLit.Value)
+						if err != nil {
+							t.Fatalf("unquote reservedReferralSlugs key: %v", err)
+						}
+						id, ok := kv.Value.(*ast.Ident)
+						if !ok || id.Name != "true" {
+							t.Fatalf("reservedReferralSlugs[%q] must be true", key)
+						}
+						coordReserved[key] = true
+					}
+					foundReserved = true
+				}
+			}
+		case *ast.FuncDecl:
+			if d.Name.Name != "NormalizeReferralCode" {
+				continue
+			}
+			foundNormFunc = true
+			ast.Inspect(d.Body, func(n ast.Node) bool {
+				lit, ok := n.(*ast.BasicLit)
+				if !ok || lit.Kind != token.STRING {
+					return true
+				}
+				val, err := strconv.Unquote(lit.Value)
+				if err != nil {
+					return true
+				}
+				if val == "--" {
+					foundDoubleDash = true
+				}
+				if val == "__" {
+					foundDoubleUnderscore = true
+				}
+				return true
+			})
+		}
+	}
+
+	if !foundPattern {
+		t.Fatalf("referralCodePattern not found in %s", affiliatePath)
+	}
+	if deviceRefPattern.String() != coordPattern {
+		t.Fatalf("deviceRefPattern %q != coordinator referralCodePattern %q", deviceRefPattern.String(), coordPattern)
+	}
+	if !foundReserved {
+		t.Fatalf("reservedReferralSlugs not found in %s", affiliatePath)
+	}
+	var missing, extra []string
+	for slug := range coordReserved {
+		if !deviceReservedRefSlugs[slug] {
+			missing = append(missing, slug)
+		}
+	}
+	for slug := range deviceReservedRefSlugs {
+		if !coordReserved[slug] {
+			extra = append(extra, slug)
+		}
+	}
+	sort.Strings(missing)
+	sort.Strings(extra)
+	if len(missing) > 0 || len(extra) > 0 {
+		t.Fatalf("deviceReservedRefSlugs drift vs coordinator: missing=%v extra=%v", missing, extra)
+	}
+	if !foundNormFunc || !foundDoubleDash || !foundDoubleUnderscore {
+		t.Fatalf("NormalizeReferralCode separator check mismatch: func=%v dash=%v underscore=%v", foundNormFunc, foundDoubleDash, foundDoubleUnderscore)
+	}
+}
+
+func TestDeviceAuthConcurrentPollsCallPlansMeAtMostOnce(t *testing.T) {
+	var plansCalls atomic.Int32
+	var budgetMu sync.Mutex
+	budgets := map[string]int64{}
+
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		jsonHeader := http.Header{"Content-Type": []string{"application/json"}}
+		switch {
+		case r.URL.Path == "/internal/prepaid/key-budgets" && r.Method == http.MethodGet:
+			budgetMu.Lock()
+			data := make([]map[string]any, 0, len(budgets))
+			for id, capCredits := range budgets {
+				data = append(data, map[string]any{"key_id": id, "budget_credits": capCredits, "spent_credits": 0})
+			}
+			budgetMu.Unlock()
+			raw, _ := json.Marshal(map[string]any{"data": data})
+			return responseWithBody(http.StatusOK, jsonHeader, string(raw)), nil
+		case r.URL.Path == "/internal/plans/me" && r.Method == http.MethodGet:
+			plansCalls.Add(1)
+			time.Sleep(10 * time.Millisecond)
+			return responseWithBody(http.StatusOK, jsonHeader, `{"active":true,"paid_credits":9000000,"available_credits":500000,"uncommitted_deposit_credits":0,"subscription":{"tier":"starter"},"unlimited":{"active":true}}`), nil
+		default:
+			return responseWithBody(http.StatusNotFound, jsonHeader, `{}`), nil
+		}
+	})}
+	clock := newDeviceTestClock()
+	h, store, _, cfg := newTestHarnessConfig(t, nil, func(c *config.Config) {
+		c.Features.DeviceAuth.Enabled = true
+	}, WithNow(clock.now), WithHTTPClient(client))
+	d := &deviceHarness{t: t, h: h, store: store, cfg: cfg, clock: clock}
+
+	buyerKey, buyer := issueKeyForNewAccount(t, d, "acct_dev_conc")
+	st := d.start("bot-conc")
+	if rec := d.decide(buyerKey, st.UserCode, "approve"); rec.Code != http.StatusOK {
+		t.Fatalf("approve = %d %s", rec.Code, rec.Body.String())
+	}
+
+	const workers = 8
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	var wins atomic.Int32
+	var gotStatus atomic.Bool
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			code, body := d.poll(st.DeviceCode)
+			if code == http.StatusOK {
+				wins.Add(1)
+				if body["api_key"] != "" && body["account_status"] != nil {
+					gotStatus.Store(true)
+				}
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	if wins.Load() != 1 {
+		t.Fatalf("wins = %d, want 1", wins.Load())
+	}
+	if !gotStatus.Load() {
+		t.Fatalf("winning poll missing api_key or account_status")
+	}
+	if calls := plansCalls.Load(); calls != 1 {
+		t.Fatalf("plans/me calls = %d, want 1", calls)
+	}
+
+	// A withdrawn approval must issue zero /internal/plans/me calls.
+	st2 := d.start("bot-withdrawn")
+	if rec := d.decide(buyerKey, st2.UserCode, "approve"); rec.Code != http.StatusOK {
+		t.Fatalf("approve 2 = %d %s", rec.Code, rec.Body.String())
+	}
+	budgetMu.Lock()
+	budgets[buyer.KeyID] = 500
+	budgetMu.Unlock()
+	code, body := d.poll(st2.DeviceCode)
+	wantDeviceError(t, code, body, http.StatusBadRequest, "access_denied")
+	if calls := plansCalls.Load(); calls != 1 {
+		t.Fatalf("plans/me calls after withdrawn approval = %d, want 1", calls)
+	}
+}
+
+func TestDeviceAccountStatusMatchesCoordinatorPlansMeContract(t *testing.T) {
+	// Parse coordinator's authoritative /internal/plans/me handler and response
+	// structs directly across the monorepo module boundary so field names,
+	// route prefix, and account identity header cannot drift silently.
+	parseConstStrings := func(path string) map[string]string {
+		t.Helper()
+		fset := token.NewFileSet()
+		file, err := parser.ParseFile(fset, path, nil, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", path, err)
+		}
+		out := map[string]string{}
+		for _, decl := range file.Decls {
+			gd, ok := decl.(*ast.GenDecl)
+			if !ok || gd.Tok != token.CONST {
+				continue
+			}
+			for _, spec := range gd.Specs {
+				vs, ok := spec.(*ast.ValueSpec)
+				if !ok || len(vs.Names) != 1 || len(vs.Values) != 1 {
+					continue
+				}
+				lit, ok := vs.Values[0].(*ast.BasicLit)
+				if !ok || lit.Kind != token.STRING {
+					continue
+				}
+				val, err := strconv.Unquote(lit.Value)
+				if err != nil {
+					t.Fatalf("unquote const %s in %s: %v", vs.Names[0].Name, path, err)
+				}
+				out[vs.Names[0].Name] = val
+			}
+		}
+		return out
+	}
+
+	parseStructJSONTags := func(path, structName string) map[string]bool {
+		t.Helper()
+		fset := token.NewFileSet()
+		file, err := parser.ParseFile(fset, path, nil, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", path, err)
+		}
+		for _, decl := range file.Decls {
+			gd, ok := decl.(*ast.GenDecl)
+			if !ok || gd.Tok != token.TYPE {
+				continue
+			}
+			for _, spec := range gd.Specs {
+				ts, ok := spec.(*ast.TypeSpec)
+				if !ok || ts.Name.Name != structName {
+					continue
+				}
+				st, ok := ts.Type.(*ast.StructType)
+				if !ok {
+					t.Fatalf("%s in %s is not a struct", structName, path)
+				}
+				tags := map[string]bool{}
+				for _, field := range st.Fields.List {
+					if field.Tag == nil {
+						continue
+					}
+					rawTag, err := strconv.Unquote(field.Tag.Value)
+					if err != nil {
+						t.Fatalf("unquote tag in %s.%s: %v", structName, path, err)
+					}
+					jsonTag := reflect.StructTag(rawTag).Get("json")
+					if jsonTag == "" || jsonTag == "-" {
+						continue
+					}
+					name, _, _ := strings.Cut(jsonTag, ",")
+					if name != "" {
+						tags[name] = true
+					}
+				}
+				return tags
+			}
+		}
+		t.Fatalf("struct %s not found in %s", structName, path)
+		return nil
+	}
+
+	consts := parseConstStrings("../../../coordinator/internal/plansapi/handler.go")
+	if got := consts["PlansPrefix"]; got != plansUpstreamPrefix {
+		t.Fatalf("coordinator PlansPrefix %q != gateway plansUpstreamPrefix %q", got, plansUpstreamPrefix)
+	}
+	if got := consts["AccountIDHeader"]; got != affiliateAccountHeader {
+		t.Fatalf("coordinator AccountIDHeader %q != gateway affiliateAccountHeader %q", got, affiliateAccountHeader)
+	}
+
+	summaryTags := parseStructJSONTags("../../../coordinator/internal/billing/plans.go", "PlanAccountSummary")
+	for _, want := range []string{"active", "available_credits", "uncommitted_deposit_credits", "subscription", "unlimited"} {
+		if !summaryTags[want] {
+			t.Fatalf("PlanAccountSummary missing json tag %q", want)
+		}
+	}
+
+	subTags := parseStructJSONTags("../../../coordinator/internal/billing/plans.go", "PlanSubscription")
+	if !subTags["tier"] {
+		t.Fatalf("PlanSubscription missing json tag %q", "tier")
+	}
+
+	unlimTags := parseStructJSONTags("../../../coordinator/internal/billing/unlimited_plan.go", "UnlimitedStatus")
+	if !unlimTags["active"] {
+		t.Fatalf("UnlimitedStatus missing json tag %q", "active")
 	}
 }

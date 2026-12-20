@@ -1,8 +1,10 @@
 package router
 
 import (
+	"bytes"
 	"context"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -301,5 +303,191 @@ func TestUnlimitedPaceHoldBudgetFitsClientHeaderTimeout(t *testing.T) {
 		if total := got + s.modelSlotWait + min(s.policy().FirstTokenTimeout(), unlimitedPaceTTFBAllowance); total > unlimitedClientHeaderBudget {
 			t.Fatalf("hold + slot + first-byte allowance = %s > %s", total, unlimitedClientHeaderBudget)
 		}
+	}
+}
+
+func captureSlogJSON(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelInfo})))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+	return &buf
+}
+
+func TestUnlimitedPacedRefusalLogsPlaintextDisconnectAndEHBP(t *testing.T) {
+	// Plaintext 429 with opt-out and control characters in User-Agent.
+	t.Run("plaintext_429", func(t *testing.T) {
+		buf := captureSlogJSON(t)
+		e := newUnlimitedHarness(t, 4)
+		e.mu.Lock()
+		e.paced, e.paceMs = 10, 120_500
+		e.mu.Unlock()
+		rec := e.doPath("/v1/chat/completions", unlimitedEndpointBodies[0].body(unlimitedTestModel, "hi"), map[string]string{
+			waitForSlotHeader: "false",
+			"User-Agent":      "claude-cli/1.2\r\n" + strings.Repeat("x", 150),
+		})
+		if rec.Code != http.StatusTooManyRequests {
+			t.Fatalf("status = %d, want 429: %s", rec.Code, rec.Body.String())
+		}
+		out := buf.String()
+		for _, want := range []string{
+			`"msg":"unlimited_paced_refusal"`,
+			`"lane":"plaintext"`,
+			`"outcome":"http_429"`,
+			`"reported_retry_after_s":60`,
+			`"retry_after_ms":120500`,
+			`"wait_for_slot":false`,
+			`"admit_attempts":0`,
+			`"account_id":"`,
+		} {
+			if !strings.Contains(out, want) {
+				t.Fatalf("log missing %s: %s", want, out)
+			}
+		}
+		if strings.Contains(out, `"user_agent"`) {
+			t.Fatalf("user_agent must not be logged: %s", out)
+		}
+	})
+
+	// Plaintext client disconnect mid-hold logs outcome=client_disconnect.
+	t.Run("plaintext_disconnect", func(t *testing.T) {
+		buf := captureSlogJSON(t)
+		e := newUnlimitedHarness(t, 4)
+		e.mu.Lock()
+		e.paced, e.paceMs = 10, 5_000
+		e.mu.Unlock()
+		ctx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
+		defer cancel()
+		_ = e.doCtx(ctx, unlimitedTestModel, "hi", map[string]string{"User-Agent": "opencode/0.9"})
+		out := buf.String()
+		for _, want := range []string{
+			`"msg":"unlimited_paced_refusal"`,
+			`"lane":"plaintext"`,
+			`"outcome":"client_disconnect"`,
+			`"reported_retry_after_s":0`,
+		} {
+			if !strings.Contains(out, want) {
+				t.Fatalf("disconnect log missing %s: %s", want, out)
+			}
+		}
+		if strings.Contains(out, `"user_agent"`) {
+			t.Fatalf("disconnect log must not include user_agent: %s", out)
+		}
+	})
+
+	// EHBP 429 logs lane=ehbp and outcome=http_429.
+	t.Run("ehbp_429", func(t *testing.T) {
+		buf := captureSlogJSON(t)
+		teeIdentity, err := ehbp.NewIdentity()
+		if err != nil {
+			t.Fatal(err)
+		}
+		teeConfig, err := teeIdentity.MarshalConfig()
+		if err != nil {
+			t.Fatal(err)
+		}
+		teeFP := ehbp.ConfigFingerprint(teeConfig)
+		teeSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == ehbp.KeysPath {
+				w.Header().Set("Content-Type", ehbp.KeysMediaType)
+				w.Header().Set(ehbpKeyIDHeader, teeFP)
+				_, _ = w.Write(teeConfig)
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		defer teeSrv.Close()
+		coord := newOfflineCoordinator(t)
+		coord.set(func(c *offlineCoordinator) { c.admitMode, c.paceMs = "paced", 396_009 })
+		var srv *Server
+		h, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(c *config.Config) {
+			c.Coordinator.BuyerURL = coord.srv.URL
+			c.Coordinator.OperatorURL = coord.srv.URL
+			c.Features.EHBP = config.EHBPConfig{Enabled: true, MaxRequestBytes: 4 << 20}
+			c.RouterBackend = config.RouterBackendConfig{
+				Enabled: true, BaseURL: teeSrv.URL, APIKey: "tee-secret", TimeoutSeconds: 10,
+				MaxConcurrency: 4, PerModelConcurrency: 2,
+				Models: []config.RouterBackendModelConfig{{
+					ID: "deepseek-v4.1-flash-uncensored-tee", UpstreamID: "deepseek-v4.1",
+					MaxOutputTokens: 65536, ContextWindow: 131072,
+					EHBPEnabled: true, EHBPUpstreamURL: teeSrv.URL,
+				}},
+			}
+		}, func(s *Server) { srv = s })
+		srv.now = func() time.Time { return time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC) }
+		if err := store.CreateAccount(context.Background(), storage.Account{
+			AccountID: "acct-ehbp-log", Status: "active", QuotaClass: "default", ConcurrencyClass: "default", CreatedAt: fixedNow(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		apiKey, _ := issueKey(t, store, cfg, "acct-ehbp-log")
+		gwSrv := httptest.NewServer(h)
+		defer gwSrv.Close()
+		teeTransport, err := ehbp.NewTransport(gwSrv.URL, ehbp.WithKeysQuery("model=deepseek-v4.1-flash-uncensored-tee"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req, _ := http.NewRequest(http.MethodPost, gwSrv.URL+"/v1/chat/completions", strings.NewReader(`{"model":"deepseek-v4.1-flash-uncensored-tee","messages":[{"role":"user","content":"hi"}]}`))
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(ehbpModelHeader, "deepseek-v4.1-flash-uncensored-tee")
+		req.Header.Set(ehbpMaxTokensHeader, "1000")
+		resp, err := (&http.Client{Transport: teeTransport}).Do(req)
+		if err != nil {
+			t.Fatalf("teeClient.Do: %v", err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusTooManyRequests {
+			t.Fatalf("EHBP status = %d, want 429", resp.StatusCode)
+		}
+		out := buf.String()
+		for _, want := range []string{
+			`"msg":"unlimited_paced_refusal"`,
+			`"account_id":"acct-ehbp-log"`,
+			`"lane":"ehbp"`,
+			`"outcome":"http_429"`,
+			`"reported_retry_after_s":60`,
+			`"retry_after_ms":396009`,
+		} {
+			if !strings.Contains(out, want) {
+				t.Fatalf("EHBP log missing %s: %s", want, out)
+			}
+		}
+		if strings.Contains(out, `"user_agent"`) {
+			t.Fatalf("EHBP log must not include user_agent: %s", out)
+		}
+	})
+}
+
+func TestUnlimitedPacedLogRateLimiter(t *testing.T) {
+	var lim unlimitedPacedLogLimiter
+	t0 := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	for i := 0; i < pacedLogBurst; i++ {
+		ok, sup := lim.allow("acct_rl", t0)
+		if !ok || sup != 0 {
+			t.Fatalf("burst call %d: got (%v, %d), want (true, 0)", i, ok, sup)
+		}
+	}
+	for i := 0; i < 3; i++ {
+		ok, sup := lim.allow("acct_rl", t0.Add(time.Second))
+		if ok || sup != 0 {
+			t.Fatalf("suppressed call %d: got (%v, %d), want (false, 0)", i, ok, sup)
+		}
+	}
+	ok, sup := lim.allow("acct_rl", t0.Add(pacedLogRefillPeriod+time.Millisecond))
+	if !ok || sup != 3 {
+		t.Fatalf("after refill: got (%v, %d), want (true, 3)", ok, sup)
+	}
+	// Verify map stays bounded at pacedLogMaxAccounts.
+	for i := 0; i < pacedLogMaxAccounts+25; i++ {
+		lim.allow("acct_"+strconv.Itoa(i), t0.Add(time.Duration(i)*time.Millisecond))
+	}
+	lim.mu.Lock()
+	n := len(lim.entries)
+	lim.mu.Unlock()
+	if n > pacedLogMaxAccounts {
+		t.Fatalf("limiter map exceeded cap: got %d, max %d", n, pacedLogMaxAccounts)
 	}
 }

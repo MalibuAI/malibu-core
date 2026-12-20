@@ -71,6 +71,9 @@ type Store struct {
 	// false, routed admit skips the offline-eligibility read and never
 	// reports offline_eligible (SPEC-005 §2.1d item 6).
 	routedLateAdmitEnabled atomic.Bool
+	// lastPacedPruneMs throttles unlimited_paced_hourly retention deletes to
+	// at most once per hour.
+	lastPacedPruneMs atomic.Int64
 
 	// routeSnapshotJournalPruneCursor is the journal id the R-15.10 prune
 	// walk resumes after; the mutex serializes prune runs.

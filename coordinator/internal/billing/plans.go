@@ -135,6 +135,7 @@ type PlanAccountSummary struct {
 	Subscription              *PlanSubscription    `json:"subscription,omitempty"`
 	WholesaleRates            []WholesaleModelRate `json:"wholesale_rates,omitempty"`
 	PaidCredits               int64                `json:"paid_credits"`
+	AvailableCredits          int64                `json:"available_credits"`
 	CommittedCredits          int64                `json:"committed_credits"`
 	UncommittedDepositCredits int64                `json:"uncommitted_deposit_credits"`
 	DailyBonusTokens          int64                `json:"daily_bonus_tokens,omitempty"`
@@ -480,6 +481,7 @@ func (s *Store) GetPlanAccountSummary(ctx context.Context, accountID string, now
 	summary := PlanAccountSummary{
 		AccountID:                 accountID,
 		PaidCredits:               bal.PaidCredits,
+		AvailableCredits:          bal.Available(),
 		CommittedCredits:          committedCredits,
 		UncommittedDepositCredits: eligible,
 	}

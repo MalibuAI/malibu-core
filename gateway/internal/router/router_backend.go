@@ -629,13 +629,19 @@ func (m *routerBackendManager) recordFailure(endpoint string, now time.Time) {
 // ctx ending gives up the place. Refusals hold nothing. The returned release
 // is idempotent; waited reports whether the request queued.
 func (m *routerBackendManager) acquireSlots(ctx context.Context, modelID, accountID string, accountLimit int, wait routedSlotWait) (release func(), code string, ok, waited bool) {
+	release, _, code, ok, waited = m.acquireSlotsWithRemaining(ctx, modelID, accountID, accountLimit, wait)
+	return release, code, ok, waited
+}
+
+func (m *routerBackendManager) acquireSlotsWithRemaining(ctx context.Context, modelID, accountID string, accountLimit int, wait routedSlotWait) (release func(), remaining int, code string, ok, waited bool) {
 	if accountID != "" && accountLimit > 0 {
 		m.acctMu.Lock()
 		if m.acctInFlight[accountID] >= accountLimit {
 			m.acctMu.Unlock()
-			return nil, "account_concurrency_exceeded", false, false
+			return nil, 0, "account_concurrency_exceeded", false, false
 		}
 		m.acctInFlight[accountID]++
+		remaining = max(0, accountLimit-m.acctInFlight[accountID])
 		m.acctMu.Unlock()
 	}
 	var acctOnce sync.Once
@@ -661,7 +667,7 @@ func (m *routerBackendManager) acquireSlots(ctx context.Context, modelID, accoun
 	releaseSlots, ok, waited := m.slots.acquire(ctx, ms, wait)
 	if !ok {
 		releaseAcct()
-		return nil, "routed_backend_busy", false, waited
+		return nil, 0, "routed_backend_busy", false, waited
 	}
 	var once sync.Once
 	return func() {
@@ -669,7 +675,7 @@ func (m *routerBackendManager) acquireSlots(ctx context.Context, modelID, accoun
 			releaseSlots()
 			releaseAcct()
 		})
-	}, "", true, waited
+	}, remaining, "", true, waited
 }
 
 // acquireGlobalAndModelSlots acquires global and per-model routed slots without
@@ -2600,6 +2606,9 @@ func clearSpilloverHeaders(h http.Header) {
 	h.Del("X-RateLimit-Limit")
 	h.Del("X-RateLimit-Remaining")
 	h.Del("X-RateLimit-Reset")
+	h.Del("X-RateLimit-Limit-Requests")
+	h.Del("X-RateLimit-Remaining-Requests")
+	h.Del("X-RateLimit-Reset-Requests")
 	h.Del(privacyModeHeader)
 	h.Del(privacyModeDisclosureHeader)
 }
@@ -3053,7 +3062,8 @@ func newRoutedChatRequest(ctx context.Context, target routedUpstreamTarget, body
 	if err != nil {
 		return nil, err
 	}
-	// Only send Authorization, Content-Type, Accept upstream, plus the
+	// Only send Authorization, Content-Type, Accept (plus Accept-Encoding:
+	// identity for SSE streams to avoid upstream gzip buffering), and the
 	// gateway-owned traffic class of an Unlimited Plan request.
 	req.Header.Set("Authorization", "Bearer "+target.apiKey)
 	req.Header.Set("Content-Type", "application/json")
@@ -3065,6 +3075,7 @@ func newRoutedChatRequest(ctx context.Context, target routedUpstreamTarget, body
 	}
 	if stream {
 		req.Header.Set("Accept", "text/event-stream")
+		req.Header.Set("Accept-Encoding", "identity")
 	} else {
 		req.Header.Set("Accept", "application/json")
 	}
@@ -3101,6 +3112,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 	p *RuntimePolicy,
 ) bool {
 	reqID := requestID(r)
+	reqWallStart := time.Now()
 	gatewayRespID := "chatcmpl-" + reqID
 	if p == nil {
 		p = s.policy()
@@ -3222,7 +3234,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 	}
 	var probedPastAcctCap bool
 	slotWait := s.routedSlotWaitFor(r, subject.AccountID, spillover, len(rawBody))
-	releaseSlot, slotCode, acquired, slotWaited := s.routerBackend.acquireSlots(r.Context(), slotModelID, subject.AccountID, accountConc, slotWait)
+	releaseSlot, acctRemaining, slotCode, acquired, slotWaited := s.routerBackend.acquireSlotsWithRemaining(r.Context(), slotModelID, subject.AccountID, accountConc, slotWait)
 	if !acquired && !spillover && !freeAccess && slotCode == "account_concurrency_exceeded" &&
 		subject.AccountID != "" && !strings.HasPrefix(subject.AccountID, "demo:") &&
 		!s.unlimitedNegativeCached(subject.AccountID, modelCfg.ID) {
@@ -3265,6 +3277,9 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		}
 		msg := "Routed backend concurrency limit reached"
 		if slotCode == "account_concurrency_exceeded" {
+			if accountConc > 0 {
+				setConcurrencyRateLimitHeaders(w, accountConc, 0, concurrencyRetryAfterSeconds, s.now())
+			}
 			msg = "Account concurrency limit exceeded"
 		}
 		s.routerBackend.setRoutedSlotRetryAfter(w, slotCode)
@@ -3480,6 +3495,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 	// routed lease back; a request that is then admitted as a normal billed
 	// request must win it again before dispatch (non-Unlimited branch below).
 	var paceReleasedLease bool
+	var paceTrace unlimitedPaceTrace
 	if !spillover && fallbackAttemptLedgerFrom(r) == nil && admitErr != nil && admitErr.Code == "plan_slow_lane_paced" {
 		// Unlimited slow lane: the coordinator refused with no hold and
 		// said when the next request is admitted. Hold the request that
@@ -3488,7 +3504,8 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		// a paced account never pins global, model or account slots.
 		// Skipped on spillover and non-final models fallback candidates so
 		// fallback runs immediately while upCtx is still fresh.
-		admitResp, admitErr, paceReleasedLease = s.waitUnlimitedPace(r, admitReq, admitResp, admitErr, releaseSlot)
+		admitResp, admitErr, paceTrace = s.waitUnlimitedPace(r, admitReq, admitResp, admitErr, releaseSlot)
+		paceReleasedLease = paceTrace.releasedLease
 	}
 	if admitErr != nil && routedOfflineTrigger(admitErr) {
 		// Coordinator admit outage: a funded request may be admitted
@@ -3547,6 +3564,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			}
 		}
 		if r.Context().Err() != nil && admitErr.Code == "plan_slow_lane_paced" {
+			s.logUnlimitedPacedRefusal(r, subject.AccountID, reqID, modelCfg.ID, "plaintext", "client_disconnect", admitErr.RetryAfter, 0, paceTrace)
 			demand.markTerminalOutcome(0, 0, "client_disconnect", true)
 			return true
 		}
@@ -3558,8 +3576,9 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			setConcurrencyRateLimitHeaders(w, unlimitedSlotsPerAccount, 0, concurrencyRetryAfterSeconds, s.now())
 		}
 		if admitErr.Code == "plan_slow_lane_paced" {
-			setUnlimitedPacedHeaders(w.Header(), admitErr.RetryAfter, s.now())
+			reportedS := setUnlimitedPacedHeaders(w.Header(), admitErr.RetryAfter, s.now())
 			w.Header().Set(unlimitedPriorityHeader, unlimitedLaneSlow)
+			s.logUnlimitedPacedRefusal(r, subject.AccountID, reqID, modelCfg.ID, "plaintext", "http_429", admitErr.RetryAfter, reportedS, paceTrace)
 		}
 		demand.markGatewayFailure(admitErr.Status, admitErr.Code)
 		writeError(w, admitErr.Status, admitErr.Type, admitErr.Code, admitErr.Message)
@@ -3751,6 +3770,10 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		}
 	}
 
+	rlLimit, rlRemaining := 0, 0
+	if !probedPastAcctCap && accountConc > 0 && subject.AccountID != "" {
+		rlLimit, rlRemaining = accountConc, acctRemaining
+	}
 	setUnlimitedLaneHeaders(w.Header(), admitResp)
 	// Unlimited Plan: release the general routed concurrency lease BEFORE
 	// waiting for an Unlimited slot so waiting never pins globalSem/modelSem
@@ -3767,7 +3790,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			return true
 		}
 		unlimitedLimit := unlimitedSlotLimit(admitResp.UnlimitedAgents)
-		releaseUnlimited, ok := s.unlimitedSlots.acquire(r.Context(), subject.AccountID, unlimitedLimit, waitForUnlimitedSlot(r), s.modelSlotWait)
+		releaseUnlimited, unlimitedRemaining, ok := s.unlimitedSlots.acquireWithRemaining(r.Context(), subject.AccountID, unlimitedLimit, waitForUnlimitedSlot(r), s.modelSlotWait)
 		if !ok {
 			closeHold(0, 0, 0, false, "unlimited_slots_busy")
 			if r.Context().Err() != nil {
@@ -3780,6 +3803,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			return true
 		}
 		defer releaseUnlimited()
+		rlLimit, rlRemaining = unlimitedLimit, unlimitedRemaining
 		s.noteUnlimitedAdmit(subject.AccountID, modelCfg.ID, true)
 		resumeWait := slotWait
 		resumeWait.resume = true
@@ -3817,7 +3841,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			// again or refuse; never dispatch a billed request without one.
 			paceWait := slotWait
 			paceWait.resume = true
-			rel, code, ok, _ := s.routerBackend.acquireSlots(r.Context(), modelCfg.ID, subject.AccountID, accountConc, paceWait)
+			rel, reacqRemaining, code, ok, _ := s.routerBackend.acquireSlotsWithRemaining(r.Context(), modelCfg.ID, subject.AccountID, accountConc, paceWait)
 			if !ok {
 				closeHold(0, 0, 0, false, code)
 				if r.Context().Err() != nil {
@@ -3835,6 +3859,9 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 				return true
 			}
 			defer rel()
+			if accountConc > 0 {
+				rlLimit, rlRemaining = accountConc, reacqRemaining
+			}
 		}
 	}
 
@@ -3875,6 +3902,8 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		return true
 	}
 
+	admitWallMS := max(int64(0), time.Since(reqWallStart).Milliseconds())
+
 	if p == nil {
 		p = s.policy()
 	}
@@ -3909,21 +3938,23 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 	maxPreTokenChunks, maxPreTokenBytes := s.routerBackend.effectivePreTokenLimits()
 
 	var (
-		resp             *http.Response
-		cancelWin        func()
-		endpoint         string
-		servedUpstreamID string
-		preTokenRes      *routedPreTokenProbeResult
-		attemptWallStart = time.Now()
-		lastCloseReason  = "upstream_error"
-		lastHTTPStatus   = http.StatusServiceUnavailable
-		lastErrType      = "service_unavailable"
-		lastErrCode      = "routed_backend_unavailable"
-		lastErrMsg       = "Routed backend temporarily unavailable"
-		multiUpstream    = len(targets) > 1
-		hadAnyAttempt    bool
-		skippedCooled    bool
-		startIdx         = 0
+		resp                *http.Response
+		cancelWin           func()
+		endpoint            string
+		servedUpstreamID    string
+		preTokenRes         *routedPreTokenProbeResult
+		attemptWallStart    = time.Now()
+		attemptHeaderDur    time.Duration
+		hasAttemptHeaderDur bool
+		lastCloseReason     = "upstream_error"
+		lastHTTPStatus      = http.StatusServiceUnavailable
+		lastErrType         = "service_unavailable"
+		lastErrCode         = "routed_backend_unavailable"
+		lastErrMsg          = "Routed backend temporarily unavailable"
+		multiUpstream       = len(targets) > 1
+		hadAnyAttempt       bool
+		skippedCooled       bool
+		startIdx            = 0
 		// freeRetryAfter is the relay's wait on a free service refusal.
 		freeRetryAfter time.Duration
 	)
@@ -4256,11 +4287,14 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		}
 
 		if attemptResp.StatusCode == http.StatusOK {
+			hdrDur := time.Since(attemptStart)
 			if !chat.Stream {
 				resp = attemptResp
 				endpoint = target.baseURL
 				servedUpstreamID = target.upstreamID
 				attemptWallStart = attemptStart
+				attemptHeaderDur = hdrDur
+				hasAttemptHeaderDur = true
 				defer releaseLeg()
 				break
 			}
@@ -4289,6 +4323,8 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 				servedUpstreamID = target.upstreamID
 				preTokenRes = &probe
 				attemptWallStart = attemptStart
+				attemptHeaderDur = hdrDur
+				hasAttemptHeaderDur = true
 				defer releaseLeg()
 				break
 			}
@@ -4496,6 +4532,12 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			w.Header().Set(videoPricingModeHeader, admitResp.VideoPricingMode)
 		}
 		s.stampRoutedMalibuTEEHeader(w.Header(), modelCfg, endpoint, servedSeller != nil)
+		if rlLimit > 0 {
+			setConcurrencyRateLimitHeaders(w, rlLimit, rlRemaining, 0, s.now())
+		}
+		if shouldEmitServerTiming(r) {
+			setRoutedServerTiming(w.Header(), resp.Header, admitWallMS, attemptHeaderDur.Milliseconds(), elapsed.Milliseconds(), time.Since(reqWallStart).Milliseconds(), hasAttemptHeaderDur)
+		}
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
 		w.WriteHeader(http.StatusOK)
@@ -4536,6 +4578,12 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		w.Header().Set(videoPricingModeHeader, admitResp.VideoPricingMode)
 	}
 	s.stampRoutedMalibuTEEHeader(w.Header(), modelCfg, endpoint, servedSeller != nil)
+	if rlLimit > 0 {
+		setConcurrencyRateLimitHeaders(w, rlLimit, rlRemaining, 0, s.now())
+	}
+	if shouldEmitServerTiming(r) {
+		setRoutedServerTiming(w.Header(), resp.Header, admitWallMS, attemptHeaderDur.Milliseconds(), preTokenRes.ttft.Milliseconds(), time.Since(reqWallStart).Milliseconds(), hasAttemptHeaderDur)
+	}
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)

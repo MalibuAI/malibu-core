@@ -327,3 +327,25 @@ shared-`PayTo` `wallet`-mode intents (`POST /v1/balance/deposit-intent` with
     `below_min_deposit` rows in `prepaid_base_hd_rejected_txs` when
     `min_deposit_credits` is lowered (`ReevaluableBaseHDRejectedTxHashes`), pruning
     settled rows inside `CreditBaseHDDeposit`.
+
+### Read-Only Partner Program Stats API
+
+When `partners.enabled` is true, authenticated enrolled partners can query
+read-only aggregate stats under `/v1/affiliate/program/{me,summary,statements,timeseries}`:
+
+- **Authorization & gateway controls:** Requires an unrestricted account API key
+  (restricted keys receive `403 program_restricted_key`; ephemeral tokens are
+  rejected). Enforces `15` RPM per account (using a non-nil fallback limiter if
+  `plansLimits` is unset), max `2` concurrent in-flight requests per account,
+  allowlisted query parameters capped at `32` bytes (`400 invalid_request` when
+  exceeded), a `256 KiB` upstream response cap, and `Cache-Control: no-store` on
+  every response including errors.
+- **Privacy invariant:** Responses contain only aggregate counts, cent/credit
+  rollups, terms, and ready-to-use `?ref=<code>` links. End-user account IDs,
+  emails, API keys, Stripe invoice IDs, and per-invoice line items are never
+  returned.
+- **Timeseries vs statements semantics:** `/v1/affiliate/program/timeseries`
+  reports net-non-voided retroactive invoice activity bucketed by UTC date (for
+  trend charts; later refunds/disputes/revocations remove the affected slice from
+  its historical bucket), whereas `/v1/affiliate/program/statements` is the
+  authoritative append-only clawback and payout ledger.

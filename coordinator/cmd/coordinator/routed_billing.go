@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/augstar/macprovider-coordinator/internal/billing"
@@ -145,26 +146,73 @@ func resolveSellerPayoutRuntime(cfg *config.Config, sub zerolog.Logger, load sel
 	return rt
 }
 
-func newRoutedBillingHandler(cfg *config.Config, store *billing.Store, buyerServer *buyer.Server, rt sellerPayoutRuntime, logger zerolog.Logger) http.Handler {
+func newRoutedBillingHandler(ctx context.Context, cfg *config.Config, store *billing.Store, buyerServer *buyer.Server, rt sellerPayoutRuntime, logger zerolog.Logger) (http.Handler, func(context.Context)) {
 	if store == nil || buyerServer == nil || cfg == nil {
-		return nil
+		return nil, nil
 	}
 	subLogger := logger.With().Str("subsystem", "routed_billing").Logger()
 	verifier, treasuryAddr := rt.verifier, rt.treasury
-	return routedbilling.WithSellerAccounts(routedbilling.New(routedbilling.Config{
+	svc := routedbilling.New(routedbilling.Config{
 		GatewayServiceToken:    cfg.Auth.GatewayServiceToken,
 		RewardsConfig:          buyerServer.CurrentRewardsConfig,
 		SellerTransferVerifier: verifier,
 		SellerTreasuryAddress:  treasuryAddr,
 		LateAdmit:              cfg.RoutedBilling.LateAdmit,
 		Logger:                 subLogger,
-	}, sellerLedgerForRoutes(cfg, store)), cfg.Auth.OperatorKey)
+	}, sellerLedgerForRoutes(cfg, store))
+	var flusherDone <-chan struct{}
+	var stopFlusher context.CancelFunc
+	if ctx != nil {
+		var flusherCtx context.Context
+		flusherCtx, stopFlusher = context.WithCancel(ctx)
+		flusherDone = svc.StartPacedRefusalFlusher(flusherCtx, 10*time.Second)
+	}
+	var drainOnce sync.Once
+	drain := func(drainCtx context.Context) {
+		drainOnce.Do(func() {
+			if stopFlusher != nil {
+				stopFlusher()
+			}
+			waitCtx := drainCtx
+			if waitCtx == nil || waitCtx.Err() != nil {
+				var cancel context.CancelFunc
+				waitCtx, cancel = context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
+			}
+			if flusherDone != nil {
+				select {
+				case <-flusherDone:
+				default:
+					select {
+					case <-flusherDone:
+					case <-waitCtx.Done():
+						subLogger.Warn().Msg("unlimited paced refusal flusher timed out at shutdown")
+					}
+				}
+			}
+			flushCtx, cancelFlush := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancelFlush()
+			_ = svc.FlushPacedRefusals(flushCtx)
+		})
+	}
+	return routedbilling.WithSellerAccounts(svc, cfg.Auth.OperatorKey), drain
 }
 
 // sellerLedgerForRoutes makes the sponsored worker the only writer of
 // treasury nonces whenever it is configured: the S2S submit/fail routes and
 // self_submit withdrawals are refused so no caller-supplied nonce or hash can
 // gate or wedge the treasury.
+// Compile-time check that both production routedbilling stores satisfy the
+// async paced-refusal flusher interface (so telemetry can never silently no-op).
+var (
+	_ interface {
+		FlushUnlimitedPacedRefusals(context.Context, []billing.UnlimitedPacedBatchEntry, time.Time) error
+	} = (*billing.Store)(nil)
+	_ interface {
+		FlushUnlimitedPacedRefusals(context.Context, []billing.UnlimitedPacedBatchEntry, time.Time) error
+	} = workerOwnedSellerLedger{}
+)
+
 func sellerLedgerForRoutes(cfg *config.Config, store *billing.Store) routedbilling.Store {
 	if cfg.Payout.SellerWorker.Enabled {
 		return workerOwnedSellerLedger{store}

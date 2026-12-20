@@ -248,18 +248,26 @@ x-malibu-templates:
       max_sends_per_run: 0
       dry_run: false
 
-    # Support chat and tickets (malibu-core#407/#408). The agent token, the
-    # webhook URL and its HMAC secret come from the encrypted env (required on
-    # the gateway service below). The agent token is the narrow support-bot
-    # credential: it cannot act as operator, close or reopen tickets, clear
-    # human_only, or send reply emails. New tickets start in agent_copilot:
-    # the gateway stores agent replies as drafts until an operator approves
-    # them. Rolling back to an image without that draft gate must also drop
+    # Support chat and tickets (malibu-core#407/#408). The agent token,
+    # approver token, webhook URL and HMAC secret come from the encrypted env
+    # (required on the gateway service below). The agent token is the narrow
+    # support-bot credential: it cannot act as operator, close or reopen
+    # tickets, clear human_only, or send reply emails. The approver token is
+    # scoped to /admin/tickets* only: it may approve/discard drafts, reply
+    # directly, close tickets, and clear human_only, with agent read scope and
+    # redaction, while reopen and all other /admin/* routes stay operator-only.
+    # New tickets start in agent_copilot: the gateway stores agent replies as
+    # drafts until an operator or approver approves them. An older gateway
+    # image ignores the unknown support.approver_token YAML key (yaml.Unmarshal
+    # does not enforce KnownFields on support), though once schema v20 has run
+    # rolling back to an older image requires restoring the pre-deploy DB
+    # snapshot; rolling back to an image without the draft gate must also drop
     # MALIBU_SUPPORT_AGENT_TOKEN.
     support:
       webhook_url: env:MALIBU_SUPPORT_WEBHOOK_URL
       webhook_secret: env:MALIBU_SUPPORT_WEBHOOK_SECRET
       agent_token: env:MALIBU_SUPPORT_AGENT_TOKEN
+      approver_token: env:MALIBU_SUPPORT_APPROVER_TOKEN
       default_handler_mode: agent_copilot
       console_base_url: https://malibu.tech/console/tickets
 
@@ -685,6 +693,7 @@ services:
       MALIBU_SUPPORT_WEBHOOK_URL: ${MALIBU_SUPPORT_WEBHOOK_URL:?required}
       MALIBU_SUPPORT_WEBHOOK_SECRET: ${MALIBU_SUPPORT_WEBHOOK_SECRET:?required}
       MALIBU_SUPPORT_AGENT_TOKEN: ${MALIBU_SUPPORT_AGENT_TOKEN:?required}
+      MALIBU_SUPPORT_APPROVER_TOKEN: ${MALIBU_SUPPORT_APPROVER_TOKEN:?required}
       TEE_ROUTER_INBOUND_TOKEN: ${TEE_ROUTER_INBOUND_TOKEN:?required}
     volumes:
       - prod-config:/etc/malibu:ro

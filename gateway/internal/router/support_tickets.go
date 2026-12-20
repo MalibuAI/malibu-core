@@ -983,24 +983,37 @@ func (s *Server) handleSupportChatItem(w http.ResponseWriter, r *http.Request) {
 // ---------------------------------------------------------------------------
 // Admin / support agent routes: /admin/tickets, /admin/tickets/{id}[/reply]
 
-// supportAdminAuthorized distinguishes full operator credentials from the
-// narrowly scoped support agent token.
-func (s *Server) supportAdminAuthorized(w http.ResponseWriter, r *http.Request) (isOperator bool, ok bool) {
+// supportAdminRole identifies which credential authenticated an /admin/tickets* call.
+type supportAdminRole string
+
+const (
+	supportRoleOperator supportAdminRole = "operator"
+	supportRoleApprover supportAdminRole = "approver"
+	supportRoleAgent    supportAdminRole = "agent"
+)
+
+// supportAdminAuthorized distinguishes full operator credentials, the
+// ticket-scoped support approver token, and the narrowly scoped support agent token.
+func (s *Server) supportAdminAuthorized(w http.ResponseWriter, r *http.Request) (supportAdminRole, bool) {
 	if operatorBearerAuthorized(r.Header, s.cfg.Coordinator.OperatorKey) {
-		return true, true
+		return supportRoleOperator, true
+	}
+	if operatorBearerAuthorized(r.Header, s.cfg.Support.ApproverToken) {
+		return supportRoleApprover, true
 	}
 	if operatorBearerAuthorized(r.Header, s.cfg.Support.AgentToken) {
-		return false, true
+		return supportRoleAgent, true
 	}
 	writeError(w, http.StatusUnauthorized, "authentication_error", "invalid_operator_token", "Invalid operator token")
-	return false, false
+	return "", false
 }
 
 func (s *Server) handleAdminTickets(w http.ResponseWriter, r *http.Request) {
-	isOperator, ok := s.supportAdminAuthorized(w, r)
+	role, ok := s.supportAdminAuthorized(w, r)
 	if !ok {
 		return
 	}
+	isOperator := role == supportRoleOperator
 	if r.Method != http.MethodGet {
 		writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
 		return
@@ -1241,20 +1254,21 @@ func supportAdminDraftPath(rest string) (ticketID, draftID, decision string, ok 
 }
 
 func (s *Server) handleAdminTicketItem(w http.ResponseWriter, r *http.Request) {
-	isOperator, ok := s.supportAdminAuthorized(w, r)
+	role, ok := s.supportAdminAuthorized(w, r)
 	if !ok {
 		return
 	}
+	isOperator := role == supportRoleOperator
 	if ticketID, draftID, decision, ok := supportAdminDraftPath(strings.TrimPrefix(r.URL.Path, "/admin/tickets/")); ok {
 		if r.Method != http.MethodPost {
 			writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
 			return
 		}
-		if !isOperator {
+		if role == supportRoleAgent {
 			writeError(w, http.StatusForbidden, "permission_error", "agent_operator_role_forbidden", "Support agent token cannot approve or discard drafts")
 			return
 		}
-		s.handleAdminDraftDecision(w, r, ticketID, draftID, decision == "approve")
+		s.handleAdminDraftDecision(w, r, ticketID, draftID, decision == "approve", role)
 		return
 	}
 	id, action, ok := supportTicketPath(r.URL.Path, "/admin/tickets/")
@@ -1270,7 +1284,7 @@ func (s *Server) handleAdminTicketItem(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if !isOperator && !supportAgentMayWork(t) {
-			// Out of the agent's scope (closed or owned by a human): state
+			// Out of the agent/approver read scope (closed or owned by a human): state
 			// only, no thread, notes, drafts or account snapshot.
 			writeSupportJSON(w, http.StatusOK, supportAdminThread{Object: "admin.support.ticket", Ticket: supportTicketForAgent(t),
 				Messages: []storage.SupportTicketMessage{}, Drafts: []storage.SupportTicketDraft{}})
@@ -1287,15 +1301,17 @@ func (s *Server) handleAdminTicketItem(w http.ResponseWriter, r *http.Request) {
 		}
 		writeSupportJSON(w, http.StatusOK, supportAdminThread{Object: "admin.support.ticket", Ticket: t, Messages: msgs, Drafts: drafts, Diagnostics: diag})
 	case action == "" && r.Method == http.MethodPatch:
-		s.handleAdminTicketPatch(w, r, id, isOperator)
+		s.handleAdminTicketPatch(w, r, id, role)
 	case action == "reply" && r.Method == http.MethodPost:
-		s.handleAdminTicketReply(w, r, id, isOperator)
+		s.handleAdminTicketReply(w, r, id, role)
 	default:
 		writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
 	}
 }
 
-func (s *Server) handleAdminTicketPatch(w http.ResponseWriter, r *http.Request, id string, isOperator bool) {
+func (s *Server) handleAdminTicketPatch(w http.ResponseWriter, r *http.Request, id string, role supportAdminRole) {
+	isOperator := role == supportRoleOperator
+	isAgent := role == supportRoleAgent
 	var req struct {
 		Status       string `json:"status"`
 		Priority     string `json:"priority"`
@@ -1314,18 +1330,18 @@ func (s *Server) handleAdminTicketPatch(w http.ResponseWriter, r *http.Request, 
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_patch", "patch field is invalid")
 		return
 	}
-	if !isOperator && req.HandlerMode != "" && req.HandlerMode != "human_only" {
+	if isAgent && req.HandlerMode != "" && req.HandlerMode != "human_only" {
 		writeError(w, http.StatusForbidden, "permission_error", "agent_operator_role_forbidden", "Support agent token cannot clear human takeover")
 		return
 	}
-	if !isOperator && req.Status == "closed" {
+	if isAgent && req.Status == "closed" {
 		writeError(w, http.StatusForbidden, "permission_error", "agent_operator_role_forbidden", "Support agent token cannot close tickets")
 		return
 	}
 	now := s.now()
 	params := storage.SupportAdminPatchParams{
 		TicketID: id, Status: req.Status, Priority: req.Priority, HandlerMode: req.HandlerMode, Category: req.Category,
-		RequireOperatorForReopen: !isOperator, Now: now,
+		RequireOperatorForReopen: !isOperator, ApproverToken: role == supportRoleApprover, Now: now,
 	}
 	if strings.TrimSpace(req.InternalNote) != "" {
 		body, _, code := cleanSupportText(req.InternalNote, supportNoteBodyMaxBytes)
@@ -1334,14 +1350,10 @@ func (s *Server) handleAdminTicketPatch(w http.ResponseWriter, r *http.Request, 
 			return
 		}
 		label := supportAgentLabelDefault
-		if isOperator {
+		if !isAgent {
 			label = cleanSupportLabel(req.NoteLabel, supportOperatorLabelDefault)
 		}
-		role := "agent"
-		if isOperator {
-			role = "operator"
-		}
-		params.InternalNote = &storage.SupportTicketMessage{MessageID: mustID("tmsg"), SenderRole: role, SenderLabel: label, Body: body, CreatedAt: now}
+		params.InternalNote = &storage.SupportTicketMessage{MessageID: mustID("tmsg"), SenderRole: string(role), SenderLabel: label, Body: body, CreatedAt: now}
 	}
 	if params.Status == "" && params.Priority == "" && params.HandlerMode == "" && params.Category == "" && params.InternalNote == nil {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "empty_patch", "nothing to update")
@@ -1358,7 +1370,9 @@ func (s *Server) handleAdminTicketPatch(w http.ResponseWriter, r *http.Request, 
 	writeSupportJSON(w, http.StatusOK, map[string]any{"object": "admin.support.ticket", "ticket": t, "internal_note": note})
 }
 
-func (s *Server) handleAdminTicketReply(w http.ResponseWriter, r *http.Request, id string, isOperator bool) {
+func (s *Server) handleAdminTicketReply(w http.ResponseWriter, r *http.Request, id string, role supportAdminRole) {
+	isOperator := role == supportRoleOperator
+	isAgent := role == supportRoleAgent
 	var req struct {
 		SenderRole     string `json:"sender_role"`
 		SenderLabel    string `json:"sender_label"`
@@ -1370,19 +1384,23 @@ func (s *Server) handleAdminTicketReply(w http.ResponseWriter, r *http.Request, 
 	if !decodeSupportBody(w, r, &req) {
 		return
 	}
-	if req.SenderRole != "agent" && req.SenderRole != "operator" {
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_sender_role", "sender_role must be agent or operator")
+	if req.SenderRole != "agent" && req.SenderRole != "approver" && req.SenderRole != "operator" {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_sender_role", "sender_role must be agent, approver, or operator")
 		return
 	}
-	if !isOperator && req.SenderRole == "operator" {
-		writeError(w, http.StatusForbidden, "permission_error", "agent_operator_role_forbidden", "Support agent token cannot reply as operator")
+	if isAgent && req.SenderRole != "agent" {
+		writeError(w, http.StatusForbidden, "permission_error", "agent_operator_role_forbidden", "Support agent token cannot reply as operator or approver")
 		return
 	}
-	if !isOperator && req.SetHandlerMode != "" && req.SetHandlerMode != "human_only" {
+	if role == supportRoleApprover && req.SenderRole == "operator" {
+		writeError(w, http.StatusForbidden, "permission_error", "agent_operator_role_forbidden", "Support approver token cannot reply as operator")
+		return
+	}
+	if isAgent && req.SetHandlerMode != "" && req.SetHandlerMode != "human_only" {
 		writeError(w, http.StatusForbidden, "permission_error", "agent_operator_role_forbidden", "Support agent token cannot clear human takeover")
 		return
 	}
-	if !isOperator && req.NextStatus == "closed" {
+	if isAgent && req.NextStatus == "closed" {
 		writeError(w, http.StatusForbidden, "permission_error", "agent_operator_role_forbidden", "Support agent token cannot close tickets")
 		return
 	}
@@ -1396,13 +1414,13 @@ func (s *Server) handleAdminTicketReply(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	label := supportAgentLabelDefault
-	if req.SenderRole == "operator" {
+	if req.SenderRole != "agent" {
 		label = cleanSupportLabel(req.SenderLabel, supportOperatorLabelDefault)
 	}
 	now := s.now()
 	res, err := s.store.AdminReplySupportTicket(r.Context(), storage.SupportAdminReplyParams{
 		TicketID: id, NextStatus: req.NextStatus, SetHandlerMode: req.SetHandlerMode, Now: now,
-		AgentToken: !isOperator, DraftID: mustID("tdft"),
+		AgentToken: isAgent, RequireOperatorForReopen: !isOperator, DraftID: mustID("tdft"),
 		Message: storage.SupportTicketMessage{MessageID: mustID("tmsg"), SenderRole: req.SenderRole, SenderLabel: label, Body: body, CreatedAt: now},
 	})
 	if err != nil {
@@ -1414,23 +1432,23 @@ func (s *Server) handleAdminTicketReply(w http.ResponseWriter, r *http.Request, 
 		res.Ticket = supportTicketForAgent(res.Ticket)
 	}
 	if res.Draft != nil {
-		// agent_copilot: held for operator approval, nothing sent to the customer.
+		// agent_copilot: held for operator/approver approval, nothing sent to the customer.
 		s.supportDrafts.created.Add(1)
-		slog.Info("support draft pending operator approval", "ticket_id", res.Ticket.TicketID, "draft_id", res.Draft.DraftID)
+		slog.Info("support draft pending operator approval", "ticket_id", res.Ticket.TicketID, "draft_id", res.Draft.DraftID, "role", string(role))
 		s.supportWebhook().enqueue(supportEventFor("ticket.draft_pending", hookTicket, "", now))
 		writeSupportJSON(w, http.StatusAccepted, map[string]any{"object": "admin.support.draft", "ticket": res.Ticket, "draft": res.Draft, "email_queued": false})
 		return
 	}
 	emailQueued := false
-	if req.NotifyEmail && isOperator && res.Message.SenderRole == "operator" {
-		emailQueued = s.sendSupportReplyEmail(r.Context(), res.Ticket, *res.Message)
+	if req.NotifyEmail && ((role == supportRoleOperator && res.Message.SenderRole == "operator") || (role == supportRoleApprover && res.Message.SenderRole == "approver")) {
+		emailQueued = s.sendSupportReplyEmail(r.Context(), hookTicket, *res.Message)
 	}
 	writeSupportJSON(w, http.StatusCreated, map[string]any{"object": "admin.support.message", "ticket": res.Ticket, "message": res.Message, "email_queued": emailQueued})
 }
 
-// handleAdminDraftDecision lets an operator approve (optionally edited) or
-// discard an agent draft held on an agent_copilot ticket.
-func (s *Server) handleAdminDraftDecision(w http.ResponseWriter, r *http.Request, ticketID, draftID string, approve bool) {
+// handleAdminDraftDecision lets an operator or approver approve (optionally
+// edited) or discard an agent draft held on an agent_copilot ticket.
+func (s *Server) handleAdminDraftDecision(w http.ResponseWriter, r *http.Request, ticketID, draftID string, approve bool, role supportAdminRole) {
 	var req struct {
 		Message     string `json:"message"`
 		NextStatus  string `json:"next_status"`
@@ -1469,23 +1487,29 @@ func (s *Server) handleAdminDraftDecision(w http.ResponseWriter, r *http.Request
 		writeSupportStoreError(w, err)
 		return
 	}
+	decisionName := "discard"
 	if approve {
+		decisionName = "approve"
 		s.supportDrafts.approved.Add(1)
 	} else {
 		s.supportDrafts.discarded.Add(1)
 	}
+	slog.Info("support draft decided", "ticket_id", ticketID, "draft_id", draftID, "decision", decisionName, "role", string(role))
 	emailQueued := false
 	if msg != nil && req.NotifyEmail {
-		// An operator read and approved this text, so it may be emailed.
+		// An operator or approver read and approved this text, so it may be emailed.
 		emailQueued = s.sendSupportReplyEmailApproved(r.Context(), t, *msg)
+	}
+	if role != supportRoleOperator {
+		t = supportTicketForAgent(t)
 	}
 	writeSupportJSON(w, http.StatusOK, map[string]any{"object": "admin.support.draft", "ticket": t, "draft": draft, "message": msg, "email_queued": emailQueued})
 }
 
 func (s *Server) resolveSupportRecipientEmail(ctx context.Context, t storage.SupportTicket, msg storage.SupportTicketMessage, operatorApproved bool) string {
-	// Only human operators may trigger outbound reply emails: their own
-	// replies, or agent drafts they approved.
-	if msg.SenderRole != "operator" && !operatorApproved {
+	// Only human operators or approvers may trigger outbound reply emails:
+	// their own replies, or agent drafts they approved.
+	if msg.SenderRole != "operator" && msg.SenderRole != "approver" && !operatorApproved {
 		return ""
 	}
 	if t.AccountID != "" {

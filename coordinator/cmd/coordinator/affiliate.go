@@ -37,12 +37,14 @@ func withAffiliateAndPayoutAccount(base http.Handler, cfg *config.Config, coordi
 	}
 
 	handler := affiliateapi.NewHandler(affiliateapi.Deps{
-		GatewayServiceToken: cfg.Auth.GatewayServiceToken,
-		VerifyingContract:   cfg.Payout.Security.HotWalletAddress,
-		Store:               billingStore,
-		OwnedProviderIDs:    stakeallowance.OwnedProviderLookup(coordinatorDB),
-		ProviderHardware:    hardwareLookup,
-		Logger:              logger.With().Str("subsystem", "affiliate").Logger(),
+		GatewayServiceToken:      cfg.Auth.GatewayServiceToken,
+		VerifyingContract:        cfg.Payout.Security.HotWalletAddress,
+		Store:                    billingStore,
+		OwnedProviderIDs:         stakeallowance.OwnedProviderLookup(coordinatorDB),
+		ProviderHardware:         hardwareLookup,
+		PartnersEnabled:          cfg.Partners.Enabled,
+		PartnersPayableAfterDays: cfg.Partners.PayableAfterDaysOrDefault(),
+		Logger:                   logger.With().Str("subsystem", "affiliate").Logger(),
 	})
 
 	mux := http.NewServeMux()

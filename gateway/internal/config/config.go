@@ -1543,6 +1543,10 @@ func (c Config) Validate() error {
 	if serviceToken == strings.TrimSpace(c.Coordinator.OperatorKey) {
 		return fmt.Errorf("coordinator.service_token must differ from coordinator.operator_key (rotation discipline: equal values — including whitespace-equivalent — would let the operator credential authenticate /internal/* by value)")
 	}
+	if approverToken := strings.TrimSpace(c.Support.ApproverToken); approverToken != "" &&
+		approverToken == strings.TrimSpace(c.Coordinator.OperatorKey) {
+		return fmt.Errorf("support.approver_token must differ from coordinator.operator_key")
+	}
 	if c.Coordinator.PoolzPollInterval <= 0 {
 		return fmt.Errorf("coordinator.poolz_poll_interval_s must be > 0")
 	}

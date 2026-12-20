@@ -161,8 +161,8 @@ func TestRetentionMigrateTwiceIsANoOp(t *testing.T) {
 			t.Fatalf("%s has %d delete triggers, want 1", table, n)
 		}
 	}
-	if n := countRows(t, store, `SELECT MAX(version) FROM schema_migrations`); n != maxKnownSchemaVersion || maxKnownSchemaVersion != 19 {
-		t.Fatalf("schema version = %d (max %d), want unchanged 19", n, maxKnownSchemaVersion)
+	if n := countRows(t, store, `SELECT MAX(version) FROM schema_migrations`); n != maxKnownSchemaVersion {
+		t.Fatalf("schema version = %d, want %d", n, maxKnownSchemaVersion)
 	}
 }
 

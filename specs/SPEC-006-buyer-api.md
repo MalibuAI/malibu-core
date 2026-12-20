@@ -1,7 +1,14 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.157 (2026-12-19, standby database replication)
+**Version:** 0.9.158 (2026-12-20, coarse Server-Timing, routed concurrency headers, SSE identity encoding)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.54, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.158 (2026-12-20):** Adds coarse latency observability, routed concurrency rate-limit headers, and explicit SSE identity encoding:
+
+- **`Server-Timing`:** Plaintext routed and fleet chat responses (suppressed on relay-blind/privacy paths and never emitted on EHBP) carry a coarse W3C `Server-Timing` header containing only clamped integer millisecond durations (`[0, 3600000]`) and no upstream/provider identifiers: `admit` (gateway pre-dispatch), optional `hop` (routed gateway-to-relay header-arrival overhead when the internal relay timing header is present), `upstream` (coordinator/provider call duration or remaining routed call/TTFT duration), and `total`. Upstream-supplied `Server-Timing` and `X-Malibu-Relay-Timing` headers are stripped in `copyCleanHeadersFiltered`. On routed responses, `X-Malibu-Relay-Timing` is parsed strictly for the first valid non-negative integer `upstream=<ms>` token (across bounded header values) and never forwarded raw; `hop` uses header-arrival timing so pre-token thinking/prefill and post-body settlement RPCs are not misattributed to `hop`. On fleet responses, `admit` (pre-coordinator gateway time) and `upstream` (coordinator + provider time including coordinator queue wait) are disjoint so `coordAdmissionMS` is never double-counted.
+- **Routed & Unlimited `X-RateLimit-*-Requests`:** Admitted routed and Unlimited Plan 200 responses now emit `X-RateLimit-Limit-Requests` and `X-RateLimit-Remaining-Requests` (matching the fleet path), and initial `account_concurrency_exceeded` 429 refusals emit `Remaining=0`, `X-RateLimit-Reset-Requests`, and `Retry-After`. `clearSpilloverHeaders` clears `X-RateLimit-*-Requests` alongside unsuffixed quota headers so stale fleet headers never survive spillover.
+- **CORS exposure:** `Access-Control-Expose-Headers` now includes `Retry-After`, `Server-Timing`, `X-RateLimit-Limit`, `X-RateLimit-Remaining`, `X-RateLimit-Reset`, `X-RateLimit-Limit-Requests`, `X-RateLimit-Remaining-Requests`, and `X-RateLimit-Reset-Requests`.
+- **Streaming & HTTP/2:** Routed streaming requests send `Accept-Encoding: identity` to prevent upstream gzip buffering, and `outbound.NewTransport()` sets `ForceAttemptHTTP2 = true` explicitly.
 
 **Change log v0.9.157 (2026-12-19):** Standby database replication, off by default; nothing changes for buyers. `MACPROVIDER_GATEWAY_REPLICATION_ROLE`: empty (off), `primary` or `standby`; neither can be a blue/green instance.
 
@@ -3901,14 +3908,23 @@ in Console, and the client's next poll receives the key. The flow is behind
 `features.device_auth.enabled` (default off); while it is off all four routes
 answer 404. Every response carries `Cache-Control: no-store`.
 
-1. `POST /v1/auth/device/start` (no auth). Body `{"client_name"}` (optional,
-   1-64 characters of `a-z 0-9 . _ -` starting with a letter or digit,
-   case-folded; default `cli`). Response 200:
+1. `POST /v1/auth/device/start` (no auth). Body `{"client_name", "ref", "intent"}`
+   (all optional). `client_name` is 1-64 characters of `a-z 0-9 . _ -` starting
+   with a letter or digit, case-folded; default `cli`. `ref` is an optional
+   referral slug validated strictly by syntax (no database or coordinator lookup,
+   so start cannot enumerate codes): 3-32 characters matching
+   `^[a-z0-9][a-z0-9_-]{1,30}[a-z0-9]$` after trimming and ASCII lowercasing,
+   with no doubled separators (`--` or `__`) and excluding the canonical
+   reserved slug set defined by coordinator `NormalizeReferralCode` (`SPEC-053`);
+   invalid or reserved slugs are silently omitted. `intent` is optional
+   (`payg`, `plans`, or `unlimited`); invalid values are silently omitted.
+   Response 200:
    `device_code` (`mdc_` + 32 random bytes, base64url), `user_code`
    (`XXXX-XXXX`, eight characters drawn uniformly from
    `BCDFGHJKLMNPQRSTVWXZ`), `verification_uri`
    (`features.device_auth.verification_uri`, absolute https, no query),
-   `verification_uri_complete` (the same with `?code=<user_code>`),
+   `verification_uri_complete` (the same with `?code=<user_code>`, plus
+   `&ref=<ref>` and `&intent=<intent>` when valid),
    `expires_in` 600 and `interval` 5. Refusals: 400 `invalid_client_name`;
    429 `rate_limited` with `Retry-After` over `start_per_ip_per_minute` per
    client IP; 503 `device_auth_busy` with `Retry-After: 60` when `max_live`
@@ -3967,7 +3983,16 @@ answer 404. Every response carries `Cache-Control: no-store`.
    when it cannot be read it answers `authorization_pending` and mints
    nothing. A key is generated only for an approved authorization. On approval it answers 200
    with `access_token` and `api_key` (the same new key), `token_type:
-   Bearer`, `key_id`, `key_prefix` and `client_name`.
+   Bearer`, `key_id`, `key_prefix` and `client_name`. When coordinator
+   `/internal/plans/me` answers within 300 ms (fetched only by the single
+   winning poll after releasing the key-management lock and consuming the
+   one-time device code, so concurrent polls issue at most one lookup and
+   withdrawn approvals issue zero), it also
+   includes a best-effort non-PII `account_status` object (`funded`,
+   `plan_tier`, `unlimited_active`); `funded` reflects current spendable
+   balance (`available_credits > 0`), uncommitted plan deposit credits, or an
+   active plan or Unlimited period. Upstream failures omit `account_status` and
+   never block key delivery.
 
 Secrets: only the SHA-256 of the device code is stored, and the key is never
 stored. The approved poll generates the key and, in one `BEGIN IMMEDIATE`

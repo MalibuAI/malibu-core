@@ -2,6 +2,7 @@ package router
 
 import (
 	"context"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
@@ -94,18 +95,120 @@ func setUnlimitedLaneHeaders(h http.Header, resp routedBillingAdmitResponse) {
 // seconds, rounded up, 1 when the coordinator gave no wait, at most
 // unlimitedPacedRetryAfterMax), X-Should-Retry: true (the request was never
 // admitted, so a retry is always safe), and X-Malibu-Next-Admit-At (now +
-// the full wait, rounded up to the second).
-func setUnlimitedPacedHeaders(h http.Header, wait time.Duration, now time.Time) {
+// the full wait, rounded up to the second). It returns the Retry-After value
+// in seconds sent to the client.
+func setUnlimitedPacedHeaders(h http.Header, wait time.Duration, now time.Time) int64 {
 	if wait <= 0 {
 		wait = time.Second
 	}
-	h.Set("Retry-After", strconv.FormatInt(int64((min(wait, unlimitedPacedRetryAfterMax)+time.Second-1)/time.Second), 10))
+	reportedS := int64((min(wait, unlimitedPacedRetryAfterMax) + time.Second - 1) / time.Second)
+	h.Set("Retry-After", strconv.FormatInt(reportedS, 10))
 	h.Set(shouldRetryHeader, "true")
 	at := now.Add(wait)
 	if t := at.Truncate(time.Second); !t.Equal(at) {
 		at = t.Add(time.Second)
 	}
 	h.Set(unlimitedNextAdmitHeader, at.UTC().Format(time.RFC3339))
+	return reportedS
+}
+
+const (
+	pacedLogMaxAccounts  = 4096
+	pacedLogBurst        = 4
+	pacedLogRefillPeriod = 10 * time.Second
+)
+
+type pacedLogEntry struct {
+	tokens     float64
+	lastRefill time.Time
+	suppressed int64
+}
+
+// unlimitedPacedLogLimiter rate-limits unlimited_paced_refusal logs per
+// account so a paced client retrying aggressively cannot flood gateway logs.
+// Zero value is ready to use.
+type unlimitedPacedLogLimiter struct {
+	mu      sync.Mutex
+	entries map[string]*pacedLogEntry
+}
+
+func (l *unlimitedPacedLogLimiter) allow(accountID string, now time.Time) (bool, int64) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.entries == nil {
+		l.entries = make(map[string]*pacedLogEntry)
+	}
+	e, ok := l.entries[accountID]
+	if !ok {
+		if len(l.entries) >= pacedLogMaxAccounts {
+			var oldestKey string
+			var oldestTime time.Time
+			for k, v := range l.entries {
+				if oldestKey == "" || v.lastRefill.Before(oldestTime) {
+					oldestKey, oldestTime = k, v.lastRefill
+				}
+			}
+			if oldestKey != "" {
+				delete(l.entries, oldestKey)
+			}
+		}
+		e = &pacedLogEntry{tokens: pacedLogBurst - 1, lastRefill: now}
+		l.entries[accountID] = e
+		return true, 0
+	}
+	if elapsed := now.Sub(e.lastRefill); elapsed > 0 {
+		e.tokens = min(float64(pacedLogBurst), e.tokens+elapsed.Seconds()/pacedLogRefillPeriod.Seconds())
+		e.lastRefill = now
+	}
+	if e.tokens < 1 {
+		e.suppressed++
+		return false, 0
+	}
+	e.tokens--
+	sup := e.suppressed
+	e.suppressed = 0
+	return true, sup
+}
+
+type unlimitedPaceTrace struct {
+	releasedLease bool
+	waited        time.Duration
+	attempts      int
+	waiterCapped  bool
+}
+
+func (s *Server) logUnlimitedPacedRefusal(r *http.Request, accountID, reqID, model, lane, outcome string, retryAfter time.Duration, reportedRetryAfterS int64, trace unlimitedPaceTrace) {
+	now := time.Now()
+	if s != nil && s.now != nil {
+		now = s.now()
+	}
+	var allowed bool
+	var suppressed int64
+	if s != nil {
+		allowed, suppressed = s.unlimitedPacedLog.allow(accountID, now)
+	} else {
+		allowed = true
+	}
+	if !allowed {
+		return
+	}
+	attrs := []any{
+		"account_id", accountID,
+		"request_id", reqID,
+		"model", model,
+		"lane", lane,
+		"outcome", outcome,
+		"retry_after_ms", retryAfter.Milliseconds(),
+		"reported_retry_after_s", reportedRetryAfterS,
+		"waited_ms", trace.waited.Milliseconds(),
+		"admit_attempts", trace.attempts,
+		"wait_for_slot", waitForUnlimitedSlot(r),
+		"pace_waiter_capped", trace.waiterCapped,
+	}
+	if suppressed > 0 {
+		attrs = append(attrs, "suppressed_logs", suppressed)
+	}
+	slog.Info("unlimited_paced_refusal", attrs...)
 }
 
 type unlimitedTrafficClassKey struct{}
@@ -182,17 +285,21 @@ func (s *Server) paceHoldBudget() time.Duration {
 // what is left of the hold is still slept up to the hold's end and admitted
 // once more before giving up, so each client attempt covers a whole hold
 // (agent clients retry a bounded number of times). releaseSlot (idempotent)
-// frees the general routed lease before the first wait. It reports whether
-// it released it. X-Wait-For-Slot: false opts out.
-func (s *Server) waitUnlimitedPace(r *http.Request, req routedBillingAdmitRequest, resp routedBillingAdmitResponse, admitErr *routedBillingHTTPError, releaseSlot func()) (routedBillingAdmitResponse, *routedBillingHTTPError, bool) {
+// frees the general routed lease before the first wait. It returns a trace
+// describing whether the lease was released, how long it waited, and how many
+// re-admits ran. X-Wait-For-Slot: false opts out.
+func (s *Server) waitUnlimitedPace(r *http.Request, req routedBillingAdmitRequest, resp routedBillingAdmitResponse, admitErr *routedBillingHTTPError, releaseSlot func()) (routedBillingAdmitResponse, *routedBillingHTTPError, unlimitedPaceTrace) {
+	var trace unlimitedPaceTrace
 	if !waitForUnlimitedSlot(r) {
-		return resp, admitErr, false
+		return resp, admitErr, trace
 	}
 	leave, ok := s.unlimitedSlots.enterPaceWait(req.AccountID)
 	if !ok {
-		return resp, admitErr, false
+		trace.waiterCapped = true
+		return resp, admitErr, trace
 	}
 	defer leave()
+	start := time.Now()
 	// The hold counts from the request's arrival, so time already spent
 	// before the first admit (the routed slot queue, the admit itself) is
 	// not added on top of it under the client's header idle timeout.
@@ -200,8 +307,7 @@ func (s *Server) waitUnlimitedPace(r *http.Request, req routedBillingAdmitReques
 	if demand := demandTelemetryFromContext(r.Context()); demand != nil && !demand.startedAt.IsZero() {
 		hold -= min(max(s.now().Sub(demand.startedAt), 0), hold)
 	}
-	deadline := time.Now().Add(hold)
-	released := false
+	deadline := start.Add(hold)
 	for admitErr != nil && admitErr.Code == "plan_slow_lane_paced" {
 		left := time.Until(deadline)
 		if left <= 0 {
@@ -212,20 +318,23 @@ func (s *Server) waitUnlimitedPace(r *http.Request, req routedBillingAdmitReques
 			wait = time.Second
 		}
 		wait = min(wait, left)
-		if !released {
+		if !trace.releasedLease {
 			releaseSlot()
-			released = true
+			trace.releasedLease = true
 		}
 		timer := time.NewTimer(wait)
 		select {
 		case <-timer.C:
 		case <-r.Context().Done():
 			timer.Stop()
-			return resp, admitErr, released
+			trace.waited = time.Since(start)
+			return resp, admitErr, trace
 		}
+		trace.attempts++
 		resp, admitErr = s.admitRoutedBillingWithBalanceClamp(context.Background(), req)
 	}
-	return resp, admitErr, released
+	trace.waited = time.Since(start)
+	return resp, admitErr, trace
 }
 
 // unlimitedSlots is the per-account Unlimited Plan concurrency pool. Its zero
@@ -322,6 +431,11 @@ func (u *unlimitedSlots) enterPaceWait(accountID string) (func(), bool) {
 // to maxWait or until ctx ends (up to unlimitedMaxWaitersPerAccount waiters);
 // otherwise it fails at once.
 func (u *unlimitedSlots) acquire(ctx context.Context, accountID string, limit int, wait bool, maxWait time.Duration) (func(), bool) {
+	release, _, ok := u.acquireWithRemaining(ctx, accountID, limit, wait, maxWait)
+	return release, ok
+}
+
+func (u *unlimitedSlots) acquireWithRemaining(ctx context.Context, accountID string, limit int, wait bool, maxWait time.Duration) (func(), int, bool) {
 	if limit < 1 {
 		limit = unlimitedSlotsPerSeat
 	} else if limit > unlimitedSlotsPerAccount {
@@ -344,13 +458,14 @@ func (u *unlimitedSlots) acquire(ctx context.Context, accountID string, limit in
 	u.mu.Lock()
 	if a.inUse < limit {
 		a.inUse++
+		rem := max(0, limit-a.inUse)
 		u.mu.Unlock()
-		return release, true
+		return release, rem, true
 	}
 	if !wait || maxWait <= 0 || a.waiters >= unlimitedMaxWaitersPerAccount {
 		u.mu.Unlock()
 		u.unref(accountID, a)
-		return nil, false
+		return nil, 0, false
 	}
 	a.waiters++
 	u.mu.Unlock()
@@ -360,9 +475,10 @@ func (u *unlimitedSlots) acquire(ctx context.Context, accountID string, limit in
 		u.mu.Lock()
 		if a.inUse < limit {
 			a.inUse++
+			rem := max(0, limit-a.inUse)
 			a.waiters--
 			u.mu.Unlock()
-			return release, true
+			return release, rem, true
 		}
 		if a.wake == nil {
 			a.wake = make(chan struct{})
@@ -381,7 +497,7 @@ func (u *unlimitedSlots) acquire(ctx context.Context, accountID string, limit in
 	a.waiters--
 	u.mu.Unlock()
 	u.unref(accountID, a)
-	return nil, false
+	return nil, 0, false
 }
 
 // inFlight reports the account's occupied Unlimited slots (tests).

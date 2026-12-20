@@ -2,6 +2,7 @@ package billing
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"testing"
 	"time"
@@ -357,4 +358,348 @@ func TestSubscriptionPIMissesPAYGAndMixedReplayConflicts(t *testing.T) {
 	}
 	uRev(t, s, "eok", "pevc", uMn(now, 2))
 	uRev(t, s, "eok", "pevc", uMn(now, 3))
+}
+
+func TestUnlimitedSubscriptionCancelTimestampsAndEvents(t *testing.T) {
+	s, ctx, now := uSetup(t)
+	const a, sub = "act", "sub_ct"
+	t1 := now
+	t2 := uMn(now, 15)
+	t3 := uMn(now, 30)
+	t4 := uMn(now, 45)
+	t5 := uMn(now, 60)
+	t6 := uMn(now, 75)
+	canceledAt := uMn(now, 70)
+
+	// Start active with cancel_at_period_end = false.
+	ok(t, s.UpsertUnlimitedSubscription(ctx, UnlimitedSubscriptionWrite{
+		AccountID: a, StripeSubscriptionID: sub, StripeCustomerID: "cus_" + a,
+		Mode: "monthly", Agents: 1, Status: "active", EventTimeMs: t1.UnixMilli(),
+	}, t1))
+	if got := uQ(t, s, `SELECT cancel_requested_at_ms FROM unlimited_subscriptions WHERE stripe_subscription_id=?`, sub); got != 0 {
+		t.Fatalf("initial cancel_requested_at_ms = %d, want 0", got)
+	}
+	if got := uQ(t, s, `SELECT canceled_at_ms FROM unlimited_subscriptions WHERE stripe_subscription_id=?`, sub); got != 0 {
+		t.Fatalf("initial canceled_at_ms = %d, want 0", got)
+	}
+
+	// Cancel requested at t2 with Stripe canceled_at populated while still active:
+	// cancel_requested_at_ms = t2, canceled_at_ms MUST remain 0.
+	ok(t, s.SetUnlimitedSubscriptionStatusAt(ctx, sub, "active", true, 0, 0, 0, 1, t2.UnixMilli(), t2.UnixMilli(), t2))
+	if got := uQ(t, s, `SELECT cancel_requested_at_ms FROM unlimited_subscriptions WHERE stripe_subscription_id=?`, sub); got != t2.UnixMilli() {
+		t.Fatalf("cancel_requested_at_ms after cancel = %d, want %d", got, t2.UnixMilli())
+	}
+	if got := uQ(t, s, `SELECT canceled_at_ms FROM unlimited_subscriptions WHERE stripe_subscription_id=?`, sub); got != 0 {
+		t.Fatalf("canceled_at_ms must stay 0 while still active, got %d", got)
+	}
+
+	// Stale/earlier transition at t1 or non-transition sync (eventTimeMs=0) preserves t2;
+	// a later explicit cancel transition at t3 advances cancel_requested_at_ms to MAX(t2, t3) = t3.
+	ok(t, s.SetUnlimitedSubscriptionStatusAt(ctx, sub, "active", true, 0, 0, 0, 1, 0, t1.UnixMilli(), t3))
+	if got := uQ(t, s, `SELECT cancel_requested_at_ms FROM unlimited_subscriptions WHERE stripe_subscription_id=?`, sub); got != t2.UnixMilli() {
+		t.Fatalf("stale update must not backdate cancel_requested_at_ms: got %d, want %d", got, t2.UnixMilli())
+	}
+	ok(t, s.SetUnlimitedSubscriptionStatusAt(ctx, sub, "active", true, 0, 0, 0, 1, 0, 0, t3))
+	if got := uQ(t, s, `SELECT cancel_requested_at_ms FROM unlimited_subscriptions WHERE stripe_subscription_id=?`, sub); got != t2.UnixMilli() {
+		t.Fatalf("non-transition sync must preserve cancel_requested_at_ms: got %d, want %d", got, t2.UnixMilli())
+	}
+	ok(t, s.SetUnlimitedSubscriptionStatusAt(ctx, sub, "active", true, 0, 0, 0, 1, 0, t3.UnixMilli(), t3))
+	if got := uQ(t, s, `SELECT cancel_requested_at_ms FROM unlimited_subscriptions WHERE stripe_subscription_id=?`, sub); got != t3.UnixMilli() {
+		t.Fatalf("cancel_requested_at_ms after later explicit transition = %d, want %d", got, t3.UnixMilli())
+	}
+
+	// Live subscription reactivated (cancel_at_period_end = false) at t4 -> clears cancel_requested_at_ms and keeps canceled_at_ms=0.
+	ok(t, s.SetUnlimitedSubscriptionStatusAt(ctx, sub, "active", false, 0, 0, 0, 1, 0, t4.UnixMilli(), t4))
+	if got := uQ(t, s, `SELECT cancel_requested_at_ms FROM unlimited_subscriptions WHERE stripe_subscription_id=?`, sub); got != 0 {
+		t.Fatalf("cancel_requested_at_ms after reactivate = %d, want 0", got)
+	}
+	if got := uQ(t, s, `SELECT canceled_at_ms FROM unlimited_subscriptions WHERE stripe_subscription_id=?`, sub); got != 0 {
+		t.Fatalf("canceled_at_ms after reactivate = %d, want 0", got)
+	}
+
+	// Cancel requested again at t5, then canceled with cancel_at_period_end=false at t6 (canceledAt).
+	ok(t, s.SetUnlimitedSubscriptionStatusAt(ctx, sub, "active", true, 0, 0, 0, 1, 0, t5.UnixMilli(), t5))
+	ok(t, s.SetUnlimitedSubscriptionStatusAt(ctx, sub, "canceled", false, 0, 0, 0, 1, canceledAt.UnixMilli(), t6.UnixMilli(), t6))
+	if got := uQ(t, s, `SELECT cancel_requested_at_ms FROM unlimited_subscriptions WHERE stripe_subscription_id=?`, sub); got != t5.UnixMilli() {
+		t.Fatalf("cancel_requested_at_ms must be preserved on canceled: got %d, want %d", got, t5.UnixMilli())
+	}
+	if got := uQ(t, s, `SELECT canceled_at_ms FROM unlimited_subscriptions WHERE stripe_subscription_id=?`, sub); got != canceledAt.UnixMilli() {
+		t.Fatalf("canceled_at_ms = %d, want %d", got, canceledAt.UnixMilli())
+	}
+
+	// Later sync with a different canceledAt must not overwrite the original canceled_at_ms.
+	ok(t, s.SetUnlimitedSubscriptionStatusAt(ctx, sub, "canceled", false, 0, 0, 0, 1, t6.Add(time.Hour).UnixMilli(), t6.Add(time.Hour).UnixMilli(), t6.Add(time.Hour)))
+	if got := uQ(t, s, `SELECT canceled_at_ms FROM unlimited_subscriptions WHERE stripe_subscription_id=?`, sub); got != canceledAt.UnixMilli() {
+		t.Fatalf("canceled_at_ms overwritten: got %d, want %d", got, canceledAt.UnixMilli())
+	}
+
+	// RecordUnlimitedSubscriptionEvent persists row and ignores duplicate event_id.
+	ev := UnlimitedSubscriptionEvent{
+		EventID:              "evt_sub_1",
+		StripeSubscriptionID: sub,
+		AccountID:            a,
+		EventType:            "customer.subscription.updated",
+		Status:               "active",
+		CancelAtPeriodEnd:    true,
+		Agents:               1,
+		CanceledAtMs:         canceledAt.UnixMilli(),
+		CancelAtMs:           t6.UnixMilli(),
+		EventCreatedMs:       t5.UnixMilli(),
+	}
+	ok(t, s.RecordUnlimitedSubscriptionEvent(ctx, ev, t5))
+	ok(t, s.RecordUnlimitedSubscriptionEvent(ctx, ev, t6))
+	if got := uQ(t, s, `SELECT COUNT(*) FROM unlimited_subscription_events WHERE event_id='evt_sub_1'`); got != 1 {
+		t.Fatalf("event count = %d, want 1", got)
+	}
+	var gotCancelAt, gotCanceledAt, gotEvCreated int64
+	ok(t, s.db.QueryRowContext(ctx, `SELECT cancel_at_ms, canceled_at_ms, event_created_ms FROM unlimited_subscription_events WHERE event_id='evt_sub_1'`).Scan(&gotCancelAt, &gotCanceledAt, &gotEvCreated))
+	if gotCancelAt != t6.UnixMilli() || gotCanceledAt != canceledAt.UnixMilli() || gotEvCreated != t5.UnixMilli() {
+		t.Fatalf("event timestamps = (%d, %d, %d), want (%d, %d, %d)", gotCancelAt, gotCanceledAt, gotEvCreated, t6.UnixMilli(), canceledAt.UnixMilli(), t5.UnixMilli())
+	}
+
+	// Refund revocation also sets canceled_at_ms and appends ledger event.
+	revAt := uMn(now, 90)
+	uMint(t, s, uInv("irev_ts", "srev_ts", "arev_ts", "prev_ts", now), now)
+	uRev(t, s, "erev_ts", "prev_ts", revAt)
+	if got := uQ(t, s, `SELECT canceled_at_ms FROM unlimited_subscriptions WHERE stripe_subscription_id='srev_ts'`); got != revAt.UnixMilli() {
+		t.Fatalf("refund canceled_at_ms = %d, want %d", got, revAt.UnixMilli())
+	}
+	if got := uQ(t, s, `SELECT COUNT(*) FROM unlimited_subscription_events WHERE event_id='ledger:cancel:erev_ts' AND status='canceled' AND canceled_at_ms=?`, revAt.UnixMilli()); got != 1 {
+		t.Fatalf("refund ledger event count = %d, want 1", got)
+	}
+
+	// Operator RevokeUnlimited sets canceled_at_ms and appends ledger.operator_revoked event (replayed key writes once).
+	opAt := uMn(now, 100)
+	uMint(t, s, uInv("iop_ts", "sop_ts", "aop_ts", "pop_ts", now), now)
+	ok(t, uOpRev(s, "aop_ts", "oprev_ts_key", 0, false, opAt))
+	ok(t, uOpRev(s, "aop_ts", "oprev_ts_key", 0, false, opAt.Add(time.Minute)))
+	if got := uQ(t, s, `SELECT canceled_at_ms FROM unlimited_subscriptions WHERE stripe_subscription_id='sop_ts'`); got != opAt.UnixMilli() {
+		t.Fatalf("operator revoke canceled_at_ms = %d, want %d", got, opAt.UnixMilli())
+	}
+	if got := uQ(t, s, `SELECT COUNT(*) FROM unlimited_subscription_events WHERE stripe_subscription_id='sop_ts' AND event_type='ledger.operator_revoked' AND canceled_at_ms=?`, opAt.UnixMilli()); got != 1 {
+		t.Fatalf("operator revoke event count = %d, want 1", got)
+	}
+
+	// noGrant invoice cancel sets canceled_at_ms and appends ledger.nongrant_canceled event.
+	ngAt := uMn(now, 110)
+	ok(t, uSub(s, "ang_ts", "sng_ts", "cus_ang_ts", "monthly", "incomplete", 0, now))
+	uCfg(s, true, true, true)
+	c := s.unlimitedPlanConfig()
+	c.SalesEnabled = false
+	s.SetUnlimitedPlanConfig(c)
+	_, err := s.MintUnlimitedSubscriptionInvoice(ctx, uInv("ing_ts", "sng_ts", "ang_ts", "png_ts", ngAt), ngAt)
+	ok(t, err)
+	if got := uQ(t, s, `SELECT canceled_at_ms FROM unlimited_subscriptions WHERE stripe_subscription_id='sng_ts'`); got != ngAt.UnixMilli() {
+		t.Fatalf("nongrant canceled_at_ms = %d, want %d", got, ngAt.UnixMilli())
+	}
+	if got := uQ(t, s, `SELECT COUNT(*) FROM unlimited_subscription_events WHERE event_id='ledger:nongrant:ing_ts' AND event_type='ledger.nongrant_canceled' AND canceled_at_ms=?`, ngAt.UnixMilli()); got != 1 {
+		t.Fatalf("nongrant event count = %d, want 1", got)
+	}
+
+	// Upgrade migration: older table without cancel_requested_at_ms/canceled_at_ms migrates without bumping compat floor.
+	sMig := openTestBillingStore(t)
+	floorBefore := compatFloorForTest(t, sMig)
+	ok(t, e2(sMig.db.ExecContext(ctx, `DROP TABLE unlimited_subscriptions`)))
+	ok(t, e2(sMig.db.ExecContext(ctx, `CREATE TABLE unlimited_subscriptions (
+		id INTEGER PRIMARY KEY AUTOINCREMENT,
+		account_id TEXT NOT NULL,
+		stripe_subscription_id TEXT NOT NULL UNIQUE,
+		stripe_customer_id TEXT NOT NULL DEFAULT '',
+		mode TEXT NOT NULL CHECK(mode IN ('trial','monthly','annual')),
+		agents INTEGER NOT NULL CHECK(agents IN (1,2)),
+		status TEXT NOT NULL CHECK(status IN ('incomplete','trialing','active','past_due','canceled','unpaid','paused')),
+		trial_end_ms INTEGER NOT NULL DEFAULT 0,
+		current_period_start_ms INTEGER NOT NULL DEFAULT 0,
+		current_period_end_ms INTEGER NOT NULL DEFAULT 0,
+		cancel_at_period_end INTEGER NOT NULL DEFAULT 0 CHECK(cancel_at_period_end IN (0,1)),
+		attribution_src TEXT NOT NULL DEFAULT '',
+		referral_code TEXT NOT NULL DEFAULT '',
+		created_at_utc TEXT NOT NULL,
+		updated_at_utc TEXT NOT NULL
+	)`)))
+	ok(t, sMig.ensureUnlimitedPlanTables(ctx))
+	for _, col := range []string{"cancel_requested_at_ms", "canceled_at_ms"} {
+		exists, err := sMig.columnExists(ctx, "unlimited_subscriptions", col)
+		if err != nil || !exists {
+			t.Fatalf("column %s missing after migration: exists=%v err=%v", col, exists, err)
+		}
+	}
+	if floorAfter := compatFloorForTest(t, sMig); floorAfter != floorBefore {
+		t.Fatalf("compat floor bumped by additive telemetry migration: before=%d after=%d", floorBefore, floorAfter)
+	}
+
+	// upsertUnlimitedSubscriptionTx conflict + preserveCancel semantics, and non-fatal validation in recordSubEventsBestEffort.
+	const upSub, upAcct = "sub_up_pres", "aup_pres"
+	ok(t, s.UpsertUnlimitedSubscription(ctx, UnlimitedSubscriptionWrite{
+		AccountID: upAcct, StripeSubscriptionID: upSub, StripeCustomerID: "cus_" + upAcct,
+		Mode: "monthly", Agents: 1, Status: "active", CancelAtPeriodEnd: true, EventTimeMs: t2.UnixMilli(),
+	}, t2))
+	ok(t, s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		return upsertUnlimitedSubscriptionTx(ctx, conn, UnlimitedSubscriptionWrite{
+			AccountID: upAcct, StripeSubscriptionID: upSub, StripeCustomerID: "cus_" + upAcct,
+			Mode: "monthly", Agents: 1, Status: "active", CancelAtPeriodEnd: false, EventTimeMs: t3.UnixMilli(),
+		}, true, t3)
+	}))
+	if got := uQ(t, s, `SELECT cancel_requested_at_ms FROM unlimited_subscriptions WHERE stripe_subscription_id=?`, upSub); got != t2.UnixMilli() {
+		t.Fatalf("preserveCancel upsert changed cancel_requested_at_ms: got %d, want %d", got, t2.UnixMilli())
+	}
+	// Non-transition sync (eventTimeMs=0) reading live cancel_at_period_end=false intentionally clears cancel_requested_at_ms (reactivation).
+	ok(t, s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		return upsertUnlimitedSubscriptionTx(ctx, conn, UnlimitedSubscriptionWrite{
+			AccountID: upAcct, StripeSubscriptionID: upSub, StripeCustomerID: "cus_" + upAcct,
+			Mode: "monthly", Agents: 1, Status: "active", CancelAtPeriodEnd: false, EventTimeMs: 0,
+		}, false, t4)
+	}))
+	if got := uQ(t, s, `SELECT cancel_requested_at_ms FROM unlimited_subscriptions WHERE stripe_subscription_id=?`, upSub); got != 0 {
+		t.Fatalf("non-preserve upsert cancel=false must clear cancel_requested_at_ms: got %d, want 0", got)
+	}
+	// Invalid event payload must be skipped non-fatally by recordSubEventsBestEffort.
+	s.recordSubEventsBestEffort(ctx, []UnlimitedSubscriptionEvent{{EventID: "", Status: "bogus"}}, now)
+}
+
+func TestUnlimitedSubEventInsertFailureDoesNotAbortMoneyPaths(t *testing.T) {
+	s, ctx, now := uSetup(t)
+	uCfg(s, true, true, true)
+	end := now.Add(30 * 24 * time.Hour)
+
+	// Force every insert into unlimited_subscription_events to fail via SQL trigger.
+	ok(t, e2(s.db.ExecContext(ctx, `CREATE TRIGGER fail_sub_event_insert BEFORE INSERT ON unlimited_subscription_events BEGIN SELECT RAISE(ABORT, 'simulated telemetry failure'); END`)))
+
+	// 1. RevokeUnlimited commits even when event insert fails.
+	ok(t, s.UpsertUnlimitedSubscription(ctx, UnlimitedSubscriptionWrite{
+		AccountID: "acct_sf_rev", StripeSubscriptionID: "sub_sf_rev", StripeCustomerID: "cus_sf_rev",
+		Mode: "monthly", Agents: 1, Status: "active", PeriodStartMs: now.UnixMilli(), PeriodEndMs: end.UnixMilli(),
+	}, now))
+	if _, err := s.MintUnlimitedSubscriptionInvoice(ctx, UnlimitedInvoiceInput{
+		InvoiceID: "in_sf_rev", SubscriptionID: "sub_sf_rev", AccountID: "acct_sf_rev", CustomerID: "cus_sf_rev",
+		PaymentIntentID: "pi_sf_rev", AmountCents: UnlimitedMonthlyCentsPerSeat, Agents: 1, SubStatus: "active",
+		PeriodStartMs: now.UnixMilli(), PeriodEndMs: end.UnixMilli(),
+	}, now); err != nil {
+		t.Fatalf("mint rev sub: %v", err)
+	}
+	if _, err := s.RevokeUnlimited(ctx, RevokeUnlimitedInput{
+		AccountID: "acct_sf_rev", Reason: UnlimitedRevokeReasonOperatorAbuse, IdempotencyKey: "rev_sf_1",
+	}, now.Add(time.Minute)); err != nil {
+		t.Fatalf("RevokeUnlimited aborted by telemetry failure: %v", err)
+	}
+	var status string
+	ok(t, s.db.QueryRowContext(ctx, `SELECT status FROM unlimited_subscriptions WHERE stripe_subscription_id='sub_sf_rev'`).Scan(&status))
+	if status != "canceled" {
+		t.Fatalf("RevokeUnlimited status = %q, want canceled", status)
+	}
+
+	// 2. Non-grant MintUnlimitedSubscriptionInvoice commits even when event insert fails.
+	ok(t, s.UpsertUnlimitedSubscription(ctx, UnlimitedSubscriptionWrite{
+		AccountID: "acct_sf_ng", StripeSubscriptionID: "sub_sf_ng", StripeCustomerID: "cus_sf_ng",
+		Mode: "monthly", Agents: 1, Status: "active", PeriodStartMs: now.UnixMilli(), PeriodEndMs: end.UnixMilli(),
+	}, now))
+	cfgClosed := s.unlimitedPlanConfig()
+	cfgClosed.SalesEnabled = false
+	s.SetUnlimitedPlanConfig(cfgClosed)
+	if _, err := s.MintUnlimitedSubscriptionInvoice(ctx, UnlimitedInvoiceInput{
+		InvoiceID: "in_sf_ng", SubscriptionID: "sub_sf_ng", AccountID: "acct_sf_ng", CustomerID: "cus_sf_ng",
+		PaymentIntentID: "pi_sf_ng", AmountCents: UnlimitedMonthlyCentsPerSeat, Agents: 1, SubStatus: "active",
+		PeriodStartMs: now.UnixMilli(), PeriodEndMs: end.UnixMilli(),
+	}, now); err != nil {
+		t.Fatalf("non-grant MintUnlimitedSubscriptionInvoice aborted by telemetry failure: %v", err)
+	}
+	ok(t, s.db.QueryRowContext(ctx, `SELECT status FROM unlimited_subscriptions WHERE stripe_subscription_id='sub_sf_ng'`).Scan(&status))
+	if status != "canceled" {
+		t.Fatalf("non-grant status = %q, want canceled", status)
+	}
+
+	// 3. RevokeUnlimitedSubscriptionPayment commits even when event insert fails.
+	enableUnlimitedSalesForTest(t, s)
+	uCfg(s, true, true, true)
+	if _, err := s.MintUnlimitedSubscriptionInvoice(ctx, UnlimitedInvoiceInput{
+		InvoiceID: "in_sf_pay", SubscriptionID: "sub_sf_pay", AccountID: "acct_sf_pay", CustomerID: "cus_sf_pay",
+		PaymentIntentID: "pi_sf_pay", AmountCents: UnlimitedMonthlyCentsPerSeat, Agents: 1, SubStatus: "active",
+		PeriodStartMs: now.UnixMilli(), PeriodEndMs: end.UnixMilli(),
+	}, now); err != nil {
+		t.Fatalf("mint pay sub: %v", err)
+	}
+	res, err := s.RevokeUnlimitedSubscriptionPayment(ctx, "evt_sf_ref", "charge.refunded", "pi_sf_pay", UnlimitedRevokeReasonStripeRefund, now.Add(2*time.Minute))
+	if err != nil || !res.Handled {
+		t.Fatalf("RevokeUnlimitedSubscriptionPayment aborted by telemetry failure: res=%+v err=%v", res, err)
+	}
+	ok(t, s.db.QueryRowContext(ctx, `SELECT status FROM unlimited_subscriptions WHERE stripe_subscription_id='sub_sf_pay'`).Scan(&status))
+	if status != "canceled" {
+		t.Fatalf("refunded sub status = %q, want canceled", status)
+	}
+	if got := uQ(t, s, `SELECT COUNT(*) FROM unlimited_subscription_events`); got != 0 {
+		t.Fatalf("expected 0 event rows when trigger aborts inserts, got %d", got)
+	}
+}
+
+func TestUnlimitedCancelReactivateRecancelOutOfOrder(t *testing.T) {
+	ctx := context.Background()
+	s := openTestBillingStore(t)
+	t0 := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+	t1 := t0.Add(10 * time.Minute) // first cancel
+	t2 := t0.Add(20 * time.Minute) // reactivate
+	t3 := t0.Add(30 * time.Minute) // re-cancel
+
+	const sub, acct = "sub_ooo_1", "acct_ooo_1"
+	ok(t, s.UpsertUnlimitedSubscription(ctx, UnlimitedSubscriptionWrite{
+		AccountID: acct, StripeSubscriptionID: sub, StripeCustomerID: "cus_ooo_1",
+		Mode: "monthly", Agents: 1, Status: "active",
+	}, t0))
+
+	// Order A: cancel(t1) -> reactivate(t2) -> recancel(t3) -> stale cancel(t1) -> non-transition sync(0)
+	ok(t, s.SetUnlimitedSubscriptionStatusAt(ctx, sub, "active", true, 0, 0, 0, 1, 0, t1.UnixMilli(), t1))
+	if got := uQ(t, s, `SELECT cancel_requested_at_ms FROM unlimited_subscriptions WHERE stripe_subscription_id=?`, sub); got != t1.UnixMilli() {
+		t.Fatalf("after t1: got %d, want %d", got, t1.UnixMilli())
+	}
+	ok(t, s.SetUnlimitedSubscriptionStatusAt(ctx, sub, "active", false, 0, 0, 0, 1, 0, t2.UnixMilli(), t2))
+	if got := uQ(t, s, `SELECT cancel_requested_at_ms FROM unlimited_subscriptions WHERE stripe_subscription_id=?`, sub); got != 0 {
+		t.Fatalf("after reactivate t2: got %d, want 0", got)
+	}
+	ok(t, s.SetUnlimitedSubscriptionStatusAt(ctx, sub, "active", true, 0, 0, 0, 1, 0, t3.UnixMilli(), t3))
+	ok(t, s.SetUnlimitedSubscriptionStatusAt(ctx, sub, "active", true, 0, 0, 0, 1, 0, t1.UnixMilli(), t3.Add(time.Minute)))
+	if got := uQ(t, s, `SELECT cancel_requested_at_ms FROM unlimited_subscriptions WHERE stripe_subscription_id=?`, sub); got != t3.UnixMilli() {
+		t.Fatalf("stale t1 overwrote t3: got %d, want %d", got, t3.UnixMilli())
+	}
+	// Non-transition sync (eventTimeMs=0) must preserve t3.
+	ok(t, s.SetUnlimitedSubscriptionStatusAt(ctx, sub, "active", true, 0, 0, 0, 2, 0, 0, t3.Add(2*time.Minute)))
+	if got := uQ(t, s, `SELECT cancel_requested_at_ms FROM unlimited_subscriptions WHERE stripe_subscription_id=?`, sub); got != t3.UnixMilli() {
+		t.Fatalf("non-transition sync overwrote t3: got %d, want %d", got, t3.UnixMilli())
+	}
+	// Transition to canceled with cancel_at_period_end=true at a later time must preserve t3 (not overwrite with deletion time).
+	ok(t, s.SetUnlimitedSubscriptionStatusAt(ctx, sub, "canceled", true, 0, 0, 0, 1, t3.Add(10*time.Minute).UnixMilli(), t3.Add(10*time.Minute).UnixMilli(), t3.Add(10*time.Minute)))
+	if got := uQ(t, s, `SELECT cancel_requested_at_ms FROM unlimited_subscriptions WHERE stripe_subscription_id=?`, sub); got != t3.UnixMilli() {
+		t.Fatalf("canceled row with cancel_at_period_end=true overwrote cancel_requested_at_ms: got %d, want %d", got, t3.UnixMilli())
+	}
+
+	// Non-transition sync (eventTimeMs=0) on a row with cancel_requested_at_ms=0 must leave it 0 (never pin wall-clock now).
+	const sub3, acct3 = "sub_ooo_3", "acct_ooo_3"
+	ok(t, s.UpsertUnlimitedSubscription(ctx, UnlimitedSubscriptionWrite{
+		AccountID: acct3, StripeSubscriptionID: sub3, StripeCustomerID: "cus_ooo_3",
+		Mode: "monthly", Agents: 1, Status: "active", CancelAtPeriodEnd: true, EventTimeMs: 0,
+	}, t3))
+	if got := uQ(t, s, `SELECT cancel_requested_at_ms FROM unlimited_subscriptions WHERE stripe_subscription_id=?`, sub3); got != 0 {
+		t.Fatalf("non-transition upsert pinned wall-clock cancel_requested_at_ms: got %d, want 0", got)
+	}
+	ok(t, s.SetUnlimitedSubscriptionStatusAt(ctx, sub3, "active", true, 0, 0, 0, 1, 0, 0, t3.Add(time.Minute)))
+	if got := uQ(t, s, `SELECT cancel_requested_at_ms FROM unlimited_subscriptions WHERE stripe_subscription_id=?`, sub3); got != 0 {
+		t.Fatalf("non-transition status update pinned wall-clock cancel_requested_at_ms: got %d, want 0", got)
+	}
+	// Delayed explicit event with eventTimeMs=t1 (< t3) can now converge cleanly.
+	ok(t, s.SetUnlimitedSubscriptionStatusAt(ctx, sub3, "active", true, 0, 0, 0, 1, 0, t1.UnixMilli(), t3.Add(2*time.Minute)))
+	if got := uQ(t, s, `SELECT cancel_requested_at_ms FROM unlimited_subscriptions WHERE stripe_subscription_id=?`, sub3); got != t1.UnixMilli() {
+		t.Fatalf("delayed explicit event failed to set cancel_requested_at_ms: got %d, want %d", got, t1.UnixMilli())
+	}
+
+	// Order B: stale cancel(t1) arrives first, then recancel(t3) arrives later -> converges to t3.
+	const sub2, acct2 = "sub_ooo_2", "acct_ooo_2"
+	ok(t, s.UpsertUnlimitedSubscription(ctx, UnlimitedSubscriptionWrite{
+		AccountID: acct2, StripeSubscriptionID: sub2, StripeCustomerID: "cus_ooo_2",
+		Mode: "monthly", Agents: 1, Status: "active", CancelAtPeriodEnd: true, EventTimeMs: t1.UnixMilli(),
+	}, t3))
+	ok(t, s.UpsertUnlimitedSubscription(ctx, UnlimitedSubscriptionWrite{
+		AccountID: acct2, StripeSubscriptionID: sub2, StripeCustomerID: "cus_ooo_2",
+		Mode: "monthly", Agents: 1, Status: "active", CancelAtPeriodEnd: true, EventTimeMs: t3.UnixMilli(),
+	}, t3.Add(time.Minute)))
+	if got := uQ(t, s, `SELECT cancel_requested_at_ms FROM unlimited_subscriptions WHERE stripe_subscription_id=?`, sub2); got != t3.UnixMilli() {
+		t.Fatalf("upsert out-of-order failed to converge to t3: got %d, want %d", got, t3.UnixMilli())
+	}
 }

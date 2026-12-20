@@ -13,7 +13,11 @@ import re
 import sys
 from urllib.parse import urlsplit
 
-MIN_BYTES = {"MALIBU_SUPPORT_WEBHOOK_SECRET": 32, "MALIBU_SUPPORT_AGENT_TOKEN": 32}
+MIN_BYTES = {
+    "MALIBU_SUPPORT_WEBHOOK_SECRET": 32,
+    "MALIBU_SUPPORT_AGENT_TOKEN": 32,
+    "MALIBU_SUPPORT_APPROVER_TOKEN": 32,
+}
 HTTPS_ONLY = ("MALIBU_SUPPORT_WEBHOOK_URL",)
 
 
@@ -52,6 +56,9 @@ def check(compose_text, env_text):
             u = urlsplit(val.strip())
             if u.scheme != "https" or not u.hostname or u.username or u.password or u.fragment:
                 errors.append(f"{name}: must be an https URL with a host and no userinfo or fragment")
+            elif not re.fullmatch(r"[a-z0-9.\-:]+", u.hostname):
+                # Catches template placeholders such as <worker-url>; DNS names, IP literals still pass.
+                errors.append(f"{name}: host has characters outside DNS/IP form (placeholder left in?)")
     return required, errors
 
 

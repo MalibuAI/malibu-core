@@ -287,6 +287,26 @@ func getPartnerQ(ctx context.Context, q allowanceDB, code string) (Partner, erro
 	return p, nil
 }
 
+// GetPartnerByAccountID returns the partner record owned by accountID.
+func (s *Store) GetPartnerByAccountID(ctx context.Context, accountID string) (Partner, error) {
+	return getPartnerByAccountQ(ctx, s.db, accountID)
+}
+
+func getPartnerByAccountQ(ctx context.Context, q allowanceDB, accountID string) (Partner, error) {
+	accountID = strings.TrimSpace(accountID)
+	if accountID == "" {
+		return Partner{}, ErrPartnerNotFound
+	}
+	p, err := scanPartner(q.QueryRowContext(ctx, `SELECT `+partnerCols+` FROM partners WHERE account_id=?`, accountID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return Partner{}, ErrPartnerNotFound
+	}
+	if err != nil {
+		return Partner{}, fmt.Errorf("partner: get by account: %w", err)
+	}
+	return p, nil
+}
+
 // ListPartners returns every partner, oldest first.
 func (s *Store) ListPartners(ctx context.Context) ([]Partner, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT `+partnerCols+` FROM partners ORDER BY created_at_utc, code`)
@@ -579,8 +599,14 @@ type partnerInvoice struct {
 	amount          int64
 	bps             int
 	at              time.Time
+	expiresAtMs     int64
 	voidAt          time.Time
 	voidReason      string
+}
+
+type partnerVoidInfo struct {
+	at     time.Time
+	reason string
 }
 
 func (inv *partnerInvoice) void(t time.Time, reason string) {
@@ -592,22 +618,196 @@ func (inv *partnerInvoice) void(t time.Time, reason string) {
 	}
 }
 
+type partnerChargeRow struct {
+	id             int64
+	accountID      string
+	idempotencyKey string
+	periodStartMs  int64
+	periodEndMs    int64
+	revokedAt      time.Time
+	revokedReason  string
+}
+
+type partnerAccrualEntry struct {
+	invoiceID  string
+	amount     int64
+	at         time.Time
+	voidAt     time.Time
+	voidReason string
+}
+
+const partnerInChunkSize = 200
+
+func inPlaceholders(n int) string {
+	if n <= 0 {
+		return ""
+	}
+	return strings.TrimSuffix(strings.Repeat("?,", n), ",")
+}
+
+func toAnySlice(ss []string) []any {
+	out := make([]any, len(ss))
+	for i, s := range ss {
+		out[i] = s
+	}
+	return out
+}
+
+func collectMapKeys(m map[string]bool) []string {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(m))
+	for k := range m {
+		if k != "" {
+			out = append(out, k)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// loadPartnerSelfRefSetTx builds the exact set of account IDs that share an
+// account, GitHub identity, or wallet with partnerAccount in O(1) batched
+// queries (independent of attributed account count).
+func loadPartnerSelfRefSetTx(ctx context.Context, q allowanceDB, partnerAccount string) (map[string]bool, error) {
+	out := map[string]bool{partnerAccount: true}
+	var refGH sql.NullInt64
+	if err := q.QueryRowContext(ctx, `SELECT github_user_id FROM account_github_links WHERE account_id = ?`, partnerAccount).Scan(&refGH); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+	if refGH.Valid && refGH.Int64 > 0 {
+		rows, err := q.QueryContext(ctx, `SELECT account_id FROM account_github_links WHERE github_user_id = ?`, refGH.Int64)
+		if err != nil {
+			return nil, fmt.Errorf("partner: self-ref github: %w", err)
+		}
+		for rows.Next() {
+			var acct string
+			if err := rows.Scan(&acct); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			out[acct] = true
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+	}
+	refVerified, err := accountVerifiedWalletsTx(ctx, q, partnerAccount)
+	if err != nil {
+		return nil, err
+	}
+	refBaseHD, err := accountBaseHDPayersTx(ctx, q, partnerAccount)
+	if err != nil {
+		return nil, err
+	}
+	if len(refVerified) == 0 && len(refBaseHD) == 0 {
+		return out, nil
+	}
+	allMap := map[string]bool{}
+	for w := range refVerified {
+		allMap[w] = true
+	}
+	for w := range refBaseHD {
+		allMap[w] = true
+	}
+	allWallets := collectMapKeys(allMap)
+	verifiedWallets := collectMapKeys(refVerified)
+
+	scanAccounts := func(query string, args ...any) error {
+		rows, err := q.QueryContext(ctx, query, args...)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var acct string
+			if err := rows.Scan(&acct); err != nil {
+				return err
+			}
+			out[acct] = true
+		}
+		return rows.Err()
+	}
+
+	hasOwnership, err := tableExistsTx(ctx, q, "provider_ownership")
+	if err != nil {
+		return nil, err
+	}
+	hasPayoutAddrs, err := tableExistsTx(ctx, q, "provider_payout_addresses")
+	if err != nil {
+		return nil, err
+	}
+
+	for i := 0; i < len(allWallets); i += partnerInChunkSize {
+		end := min(i+partnerInChunkSize, len(allWallets))
+		chunk := allWallets[i:end]
+		ph := inPlaceholders(len(chunk))
+		args := toAnySlice(chunk)
+		if err := scanAccounts(`SELECT DISTINCT account_id FROM account_payout_wallets WHERE lower(wallet_address) IN (`+ph+`)`, args...); err != nil {
+			return nil, fmt.Errorf("partner: self-ref payout wallets: %w", err)
+		}
+		if err := scanAccounts(`SELECT DISTINCT account_id FROM account_wallet_links WHERE wallet_key IN (`+ph+`)`, args...); err != nil {
+			return nil, fmt.Errorf("partner: self-ref wallet links: %w", err)
+		}
+		if err := scanAccounts(`
+SELECT DISTINCT account_id FROM prepaid_payments
+ WHERE lower(payer) IN (`+ph+`)
+   AND COALESCE(payer, '') != ''
+   AND lower(payer) <> 'stripe'
+   AND COALESCE(nonce, '') NOT LIKE 'tx:base_hd:%'
+   AND COALESCE(nonce, '') NOT LIKE 'stripe:%'
+   AND COALESCE(nonce, '') NOT LIKE 'tx:stripe:%'`, args...); err != nil {
+			return nil, fmt.Errorf("partner: self-ref deposits: %w", err)
+		}
+		if hasOwnership && hasPayoutAddrs {
+			if err := scanAccounts(`
+SELECT DISTINCT agl.account_id
+  FROM account_github_links agl
+  JOIN provider_ownership po ON po.github_user_id = agl.github_user_id
+  JOIN provider_payout_addresses ppa ON ppa.provider_id = po.provider_id
+ WHERE lower(ppa.address) IN (`+ph+`)`, args...); err != nil {
+				return nil, fmt.Errorf("partner: self-ref provider wallets: %w", err)
+			}
+		}
+	}
+	for i := 0; i < len(verifiedWallets); i += partnerInChunkSize {
+		end := min(i+partnerInChunkSize, len(verifiedWallets))
+		chunk := verifiedWallets[i:end]
+		ph := inPlaceholders(len(chunk))
+		args := toAnySlice(chunk)
+		if err := scanAccounts(`
+SELECT DISTINCT account_id FROM prepaid_payments
+ WHERE lower(payer) IN (`+ph+`)
+   AND COALESCE(nonce, '') LIKE 'tx:base_hd:%'
+   AND COALESCE(payer, '') != ''`, args...); err != nil {
+			return nil, fmt.Errorf("partner: self-ref base hd: %w", err)
+		}
+	}
+	return out, nil
+}
+
 // PartnerStatementFor computes the partner's statement from paid Unlimited
 // invoices. A share is earned on each paid invoice (charge recorded, not the
 // trial fee) of an unblocked attributed account dated inside its attribution
-// term. The share is voided when the invoice's own payment is refunded or
-// disputed (prepaid_stripe_events / prepaid_stripe_disputes by
-// payment_intent_id, whenever it arrives) or an operator revokes the invoice's
-// charge. A void books a clawback in the invoice's month while that month is
-// unpaid, so a refunded share never becomes payable, and in the void's month
-// once it has been paid. Accounts that now fail the self-referral check earn
-// nothing. A month is payable payableAfterDays after it ends; months still
-// open or pending with a negative net reduce the balance due at once.
+// term. Annual multi-slice invoices amortize across completed monthly slices
+// within the attribution term. The share is voided when the invoice's own
+// payment is refunded or disputed, or when a matching fee charge row is revoked
+// (by an operator or stripe_webhook). A void books a clawback in the invoice or
+// slice month while that month is unpaid, and in the void's month once it has
+// been paid. Accounts that now fail the self-referral check earn nothing.
 func (s *Store) PartnerStatementFor(ctx context.Context, code string, payableAfterDays int, now time.Time) (PartnerStatement, error) {
-	return partnerStatementQ(ctx, s.db, code, payableAfterDays, utcNow(now))
+	now = utcNow(now)
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return PartnerStatement{}, fmt.Errorf("partner: begin statement tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	return partnerStatementQ(ctx, tx, code, payableAfterDays, now, true, nil)
 }
 
-func partnerStatementQ(ctx context.Context, q allowanceDB, code string, payableAfterDays int, now time.Time) (PartnerStatement, error) {
+func partnerStatementQ(ctx context.Context, q allowanceDB, code string, payableAfterDays int, now time.Time, includeFunnel bool, selfRef map[string]bool) (PartnerStatement, error) {
 	if payableAfterDays < 0 {
 		payableAfterDays = 0
 	}
@@ -615,9 +815,17 @@ func partnerStatementQ(ctx context.Context, q allowanceDB, code string, payableA
 	if err != nil {
 		return PartnerStatement{}, err
 	}
+	if selfRef == nil {
+		selfRef, err = loadPartnerSelfRefSetTx(ctx, q, p.AccountID)
+		if err != nil {
+			return PartnerStatement{}, err
+		}
+	}
 	st := PartnerStatement{Partner: p, GeneratedAtUTC: now.Format(time.RFC3339Nano), PayableAfterDays: payableAfterDays, Months: []PartnerStatementMonth{}}
-	if err := partnerFunnelQ(ctx, q, p.Code, now, &st.Funnel); err != nil {
-		return PartnerStatement{}, err
+	if includeFunnel {
+		if err := partnerFunnelQ(ctx, q, p.Code, selfRef, now, &st.Funnel); err != nil {
+			return PartnerStatement{}, err
+		}
 	}
 	months := map[string]*PartnerStatementMonth{}
 	month := func(t time.Time) *PartnerStatementMonth {
@@ -669,14 +877,17 @@ SELECT i.stripe_invoice_id, i.account_id, i.payment_intent_id, i.charge_id, i.am
 		return PartnerStatement{}, fmt.Errorf("partner: statement invoices: %w", err)
 	}
 	invs := []*partnerInvoice{}
-	// moved holds, per month, clawbacks of invoices from months already paid.
-	moved := map[string]int64{}
+	invAcctSet := map[string]bool{}
+	piSet := map[string]bool{}
 	for rows.Next() {
 		inv := &partnerInvoice{}
 		var at, from, to string
 		if err := rows.Scan(&inv.id, &inv.account, &inv.pi, &inv.charge, &inv.amount, &at, &inv.bps, &from, &to); err != nil {
 			rows.Close()
 			return PartnerStatement{}, err
+		}
+		if selfRef[inv.account] {
+			continue
 		}
 		t, ok1 := parseStamp(at)
 		f, ok2 := parseStamp(from)
@@ -685,56 +896,136 @@ SELECT i.stripe_invoice_id, i.account_id, i.payment_intent_id, i.charge_id, i.am
 			continue
 		}
 		inv.at = t
+		inv.expiresAtMs = e.UnixMilli()
 		invs = append(invs, inv)
+		invAcctSet[inv.account] = true
+		if inv.pi != "" {
+			piSet[inv.pi] = true
+		}
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
 		return PartnerStatement{}, err
 	}
-	// Accounts that now share a GitHub identity or wallet with the partner
-	// (a link or deposit added after attribution) earn nothing.
-	selfRef := map[string]bool{}
-	for _, inv := range invs {
-		if _, seen := selfRef[inv.account]; seen {
-			continue
-		}
-		reason, err := checkSelfReferralTx(ctx, q, p.AccountID, inv.account)
-		if err != nil {
-			return PartnerStatement{}, err
-		}
-		selfRef[inv.account] = reason != ""
+
+	paymentVoids, err := batchPartnerPaymentVoidsQ(ctx, q, collectMapKeys(piSet))
+	if err != nil {
+		return PartnerStatement{}, err
 	}
+	chargesByAcct, err := batchPartnerChargesAndRevocationsQ(ctx, q, collectMapKeys(invAcctSet))
+	if err != nil {
+		return PartnerStatement{}, err
+	}
+
+	// moved holds, per month, clawbacks of invoices from months already paid.
+	moved := map[string]int64{}
+	nowMs := now.UnixMilli()
 	for _, inv := range invs {
-		if selfRef[inv.account] {
-			continue
+		if pv, ok := paymentVoids[inv.pi]; ok {
+			inv.void(pv.at, pv.reason)
 		}
-		if inv.pi != "" {
-			if err := partnerVoidsByPaymentQ(ctx, q, inv); err != nil {
-				return PartnerStatement{}, err
+		baseKey := "stripe:" + inv.id
+		prefixKey := baseKey + ":"
+		var directRows, prefixedRows []partnerChargeRow
+		for _, cr := range chargesByAcct[inv.account] {
+			if strings.HasPrefix(cr.idempotencyKey, prefixKey) {
+				prefixedRows = append(prefixedRows, cr)
+			} else if cr.id == inv.charge || cr.idempotencyKey == baseKey {
+				directRows = append(directRows, cr)
 			}
 		}
-		if err := partnerVoidsByOperatorQ(ctx, q, inv); err != nil {
-			return PartnerStatement{}, err
-		}
-		share := partnerShare(inv.amount, inv.bps)
-		m := month(inv.at)
-		m.PaidInvoices++
-		m.GrossCents += inv.amount
-		m.ShareCents += share
-		m.Lines = append(m.Lines, PartnerStatementLine{Kind: "invoice", AccountID: inv.account, InvoiceID: inv.id, AmountCents: inv.amount, ShareBps: inv.bps, ShareCents: share, At: inv.at.Format(time.RFC3339Nano)})
-		if inv.voidAt.IsZero() {
-			continue
-		}
-		cm := m
-		if pt, paid := paidAt[m.Month]; paid && !inv.voidAt.Before(pt) {
-			cm = month(inv.voidAt)
-			if cm != m {
-				moved[cm.Month] += share
+
+		entries := []partnerAccrualEntry{}
+		if len(prefixedRows) > 1 {
+			// Multi-slice annual invoice (or multi-month annual seat upgrade):
+			// amortize across completed monthly slices inside the attribution
+			// term. Never emit phantom future slices after a void/refund.
+			n := len(prefixedRows)
+			base := inv.amount / int64(n)
+			rem := inv.amount % int64(n)
+			for i, sl := range prefixedRows {
+				if sl.periodStartMs >= inv.expiresAtMs {
+					continue
+				}
+				if sl.periodEndMs > nowMs {
+					continue
+				}
+				if !inv.voidAt.IsZero() && sl.periodEndMs > inv.voidAt.UnixMilli() {
+					continue
+				}
+				if !sl.revokedAt.IsZero() && sl.periodEndMs > sl.revokedAt.UnixMilli() {
+					continue
+				}
+				amt := base
+				if i >= n-int(rem) {
+					amt++
+				}
+				ent := partnerAccrualEntry{
+					invoiceID: fmt.Sprintf("%s:%d", inv.id, i),
+					amount:    amt,
+					at:        time.UnixMilli(sl.periodEndMs).UTC(),
+				}
+				if !inv.voidAt.IsZero() {
+					ent.voidAt, ent.voidReason = inv.voidAt, inv.voidReason
+				}
+				if !sl.revokedAt.IsZero() && (ent.voidAt.IsZero() || sl.revokedAt.Before(ent.voidAt)) {
+					ent.voidAt, ent.voidReason = sl.revokedAt, sl.revokedReason
+				}
+				entries = append(entries, ent)
 			}
+		} else {
+			// Regular monthly invoice or single-slice monthly seat upgrade
+			// (stripe:<inv>:seat:0): accrue at invoice time and honor any
+			// operator or stripe_webhook revocation on its charge row(s).
+			ent := partnerAccrualEntry{
+				invoiceID:  inv.id,
+				amount:     inv.amount,
+				at:         inv.at,
+				voidAt:     inv.voidAt,
+				voidReason: inv.voidReason,
+			}
+			check := func(cr partnerChargeRow) {
+				if cr.revokedAt.IsZero() {
+					return
+				}
+				t := cr.revokedAt
+				if t.Before(inv.at) {
+					t = inv.at
+				}
+				if ent.voidAt.IsZero() || t.Before(ent.voidAt) {
+					ent.voidAt, ent.voidReason = t, cr.revokedReason
+				}
+			}
+			for _, cr := range directRows {
+				check(cr)
+			}
+			for _, cr := range prefixedRows {
+				check(cr)
+			}
+			entries = append(entries, ent)
 		}
-		cm.Revocations++
-		cm.ClawbackCents += share
-		cm.Lines = append(cm.Lines, PartnerStatementLine{Kind: "revocation", AccountID: inv.account, InvoiceID: inv.id, AmountCents: inv.amount, ShareBps: inv.bps, ShareCents: -share, At: inv.voidAt.Format(time.RFC3339Nano), Reason: inv.voidReason})
+
+		for _, ent := range entries {
+			share := partnerShare(ent.amount, inv.bps)
+			m := month(ent.at)
+			m.PaidInvoices++
+			m.GrossCents += ent.amount
+			m.ShareCents += share
+			m.Lines = append(m.Lines, PartnerStatementLine{Kind: "invoice", AccountID: inv.account, InvoiceID: ent.invoiceID, AmountCents: ent.amount, ShareBps: inv.bps, ShareCents: share, At: ent.at.Format(time.RFC3339Nano)})
+			if ent.voidAt.IsZero() {
+				continue
+			}
+			cm := m
+			if pt, paid := paidAt[m.Month]; paid && !ent.voidAt.Before(pt) {
+				cm = month(ent.voidAt)
+				if cm != m {
+					moved[cm.Month] += share
+				}
+			}
+			cm.Revocations++
+			cm.ClawbackCents += share
+			cm.Lines = append(cm.Lines, PartnerStatementLine{Kind: "revocation", AccountID: inv.account, InvoiceID: ent.invoiceID, AmountCents: ent.amount, ShareBps: inv.bps, ShareCents: -share, At: ent.voidAt.Format(time.RFC3339Nano), Reason: ent.voidReason})
+		}
 	}
 	keys := make([]string, 0, len(months))
 	for k := range months {
@@ -771,80 +1062,149 @@ SELECT i.stripe_invoice_id, i.account_id, i.payment_intent_id, i.charge_id, i.am
 	return st, nil
 }
 
-// partnerVoidsByOperatorQ voids inv when an operator revoked any fee row of
-// the invoice (an annual invoice has twelve; its charge_id is the first).
-func partnerVoidsByOperatorQ(ctx context.Context, q allowanceDB, inv *partnerInvoice) error {
-	rows, err := q.QueryContext(ctx, `
-SELECT r.created_at_utc, r.reason
-  FROM plan_fee_revocations r
-  JOIN plan_fee_charges c ON c.id = r.charge_id
- WHERE r.actor = 'operator' AND c.account_id = ?1
-   AND (c.id = ?2 OR c.idempotency_key = 'stripe:' || ?3 OR substr(c.idempotency_key, 1, length('stripe:' || ?3 || ':')) = 'stripe:' || ?3 || ':')`,
-		inv.account, inv.charge, inv.id)
-	if err != nil {
-		return fmt.Errorf("partner: statement revocations: %w", err)
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var at, reason string
-		if err := rows.Scan(&at, &reason); err != nil {
-			return err
-		}
-		if t, ok := parseStamp(at); ok {
-			inv.void(t, reason)
-		} else {
-			inv.void(inv.at, reason)
-		}
-	}
-	return rows.Err()
-}
-
-// partnerVoidsByPaymentQ voids inv when its own Stripe payment was refunded
-// or disputed, however long after the paid period.
-func partnerVoidsByPaymentQ(ctx context.Context, q allowanceDB, inv *partnerInvoice) error {
-	rows, err := q.QueryContext(ctx, `
-SELECT event_type, processed_at_utc FROM prepaid_stripe_events
- WHERE payment_intent_id = ?1 AND payment_intent_id <> '' AND event_type IN ('charge.refunded','charge.dispute.created')
-UNION ALL
-SELECT 'charge.dispute.created', created_at_utc FROM prepaid_stripe_disputes WHERE payment_intent_id = ?1`, inv.pi)
-	if err != nil {
-		return fmt.Errorf("partner: statement payment voids: %w", err)
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var typ, at string
-		if err := rows.Scan(&typ, &at); err != nil {
-			return err
-		}
+func batchPartnerPaymentVoidsQ(ctx context.Context, q allowanceDB, pis []string) (map[string]partnerVoidInfo, error) {
+	out := map[string]partnerVoidInfo{}
+	record := func(pi, typ, atStr string) {
 		reason := UnlimitedRevokeReasonStripeRefund
 		if typ == "charge.dispute.created" {
 			reason = "stripe_dispute"
 		}
-		if t, ok := parseStamp(at); ok {
-			inv.void(t, reason)
-		} else {
-			inv.void(inv.at, reason)
+		t, ok := parseStamp(atStr)
+		if !ok {
+			// Fail closed: inv.void clamps timestamps earlier than inv.at to inv.at.
+			t = time.Unix(0, 0).UTC()
+		}
+		if cur, exists := out[pi]; !exists || t.Before(cur.at) {
+			out[pi] = partnerVoidInfo{at: t, reason: reason}
+		}
+	}
+	for i := 0; i < len(pis); i += partnerInChunkSize {
+		end := min(i+partnerInChunkSize, len(pis))
+		chunk := pis[i:end]
+		ph := inPlaceholders(len(chunk))
+		args := toAnySlice(chunk)
+		rows, err := q.QueryContext(ctx, `
+SELECT payment_intent_id, event_type, processed_at_utc FROM prepaid_stripe_events
+ WHERE payment_intent_id IN (`+ph+`) AND event_type IN ('charge.refunded','charge.dispute.created')
+UNION ALL
+SELECT payment_intent_id, 'charge.dispute.created', created_at_utc FROM prepaid_stripe_disputes
+ WHERE payment_intent_id IN (`+ph+`)`, append(args, args...)...)
+		if err != nil {
+			return nil, fmt.Errorf("partner: batch payment voids: %w", err)
+		}
+		for rows.Next() {
+			var pi, typ, at string
+			if err := rows.Scan(&pi, &typ, &at); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			record(pi, typ, at)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+func batchPartnerChargesAndRevocationsQ(ctx context.Context, q allowanceDB, accounts []string) (map[string][]partnerChargeRow, error) {
+	out := map[string][]partnerChargeRow{}
+	for i := 0; i < len(accounts); i += partnerInChunkSize {
+		end := min(i+partnerInChunkSize, len(accounts))
+		chunk := accounts[i:end]
+		ph := inPlaceholders(len(chunk))
+		rows, err := q.QueryContext(ctx, `
+SELECT c.id, c.account_id, c.idempotency_key, c.period_start_ms, c.period_end_ms,
+       COALESCE(r.created_at_utc, ''), COALESCE(r.reason, '')
+  FROM plan_fee_charges c
+  LEFT JOIN plan_fee_revocations r
+    ON r.charge_id = c.id AND r.actor IN ('operator', 'stripe_webhook')
+ WHERE c.account_id IN (`+ph+`)
+ ORDER BY c.period_start_ms, c.id`, toAnySlice(chunk)...)
+		if err != nil {
+			return nil, fmt.Errorf("partner: batch charges/revocations: %w", err)
+		}
+		idxByID := map[int64]int{}
+		for rows.Next() {
+			var cr partnerChargeRow
+			var revAt, revReason string
+			if err := rows.Scan(&cr.id, &cr.accountID, &cr.idempotencyKey, &cr.periodStartMs, &cr.periodEndMs, &revAt, &revReason); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			var rt time.Time
+			if revAt != "" {
+				if parsed, ok := parseStamp(revAt); ok {
+					rt = parsed
+				} else {
+					rt = time.UnixMilli(cr.periodStartMs).UTC()
+				}
+			}
+			if pos, seen := idxByID[cr.id]; seen {
+				existing := &out[cr.accountID][pos]
+				if !rt.IsZero() && (existing.revokedAt.IsZero() || rt.Before(existing.revokedAt)) {
+					existing.revokedAt, existing.revokedReason = rt, revReason
+				}
+				continue
+			}
+			if !rt.IsZero() {
+				cr.revokedAt, cr.revokedReason = rt, revReason
+			}
+			idxByID[cr.id] = len(out[cr.accountID])
+			out[cr.accountID] = append(out[cr.accountID], cr)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+func partnerFunnelQ(ctx context.Context, q allowanceDB, code string, selfRef map[string]bool, now time.Time, f *PartnerFunnel) error {
+	rows, err := q.QueryContext(ctx, `
+SELECT
+  a.account_id,
+  a.blocked_reason,
+  EXISTS(SELECT 1 FROM unlimited_subscriptions u WHERE u.account_id = a.account_id AND u.mode = 'trial'),
+  EXISTS(SELECT 1 FROM unlimited_subscription_invoices i WHERE i.account_id = a.account_id AND i.charge_id > 0 AND i.amount_cents > ?2),
+  EXISTS(SELECT 1 FROM plan_fee_charges c WHERE c.account_id = a.account_id AND c.period_start_ms <= ?3 AND c.period_end_ms > ?3
+         AND NOT EXISTS(SELECT 1 FROM plan_fee_revocations r WHERE r.charge_id = c.id))
+  FROM partner_attributions a
+ WHERE a.partner_code = ?1`, code, UnlimitedTrialFeeCents, now.UnixMilli())
+	if err != nil {
+		return fmt.Errorf("partner: funnel query: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var acct, blocked string
+		var isTrial, isPaid, isActive bool
+		if err := rows.Scan(&acct, &blocked, &isTrial, &isPaid, &isActive); err != nil {
+			return err
+		}
+		if blocked != "" || selfRef[acct] {
+			f.Blocked++
+			continue
+		}
+		f.Attributed++
+		if isTrial {
+			f.Trials++
+		}
+		if isPaid {
+			f.PaidAccounts++
+		}
+		if isActive {
+			f.ActiveAccounts++
 		}
 	}
 	return rows.Err()
 }
 
-func partnerFunnelQ(ctx context.Context, q allowanceDB, code string, now time.Time, f *PartnerFunnel) error {
-	return q.QueryRowContext(ctx, `
-SELECT
-  COALESCE(SUM(a.blocked_reason = ''), 0),
-  COALESCE(SUM(a.blocked_reason <> ''), 0),
-  COALESCE(SUM(a.blocked_reason = '' AND EXISTS(SELECT 1 FROM unlimited_subscriptions u WHERE u.account_id = a.account_id AND u.mode = 'trial')), 0),
-  COALESCE(SUM(a.blocked_reason = '' AND EXISTS(SELECT 1 FROM unlimited_subscription_invoices i WHERE i.account_id = a.account_id AND i.charge_id > 0 AND i.amount_cents > ?2)), 0),
-  COALESCE(SUM(a.blocked_reason = '' AND EXISTS(SELECT 1 FROM plan_fee_charges c WHERE c.account_id = a.account_id AND c.period_start_ms <= ?3 AND c.period_end_ms > ?3
-       AND NOT EXISTS(SELECT 1 FROM plan_fee_revocations r WHERE r.charge_id = c.id))), 0)
-  FROM partner_attributions a WHERE a.partner_code = ?1`, code, UnlimitedTrialFeeCents, now.UnixMilli()).
-		Scan(&f.Attributed, &f.Blocked, &f.Trials, &f.PaidAccounts, &f.ActiveAccounts)
-}
-
 // RecordPartnerPayout records a manual payout settling one payable month. The
-// amount must equal the month's net share, or the balance due if lower; each
-// month is paid once.
+// amount must equal the month's net share (plus any prior shortfall absorbed by
+// earlier reduced payouts), capped at the current balance due; each month is
+// paid once.
 func (s *Store) RecordPartnerPayout(ctx context.Context, code, month string, amountCents int64, reference string, payableAfterDays int, now time.Time) (PartnerStatement, error) {
 	now = utcNow(now)
 	month, reference = strings.TrimSpace(month), strings.TrimSpace(reference)
@@ -852,16 +1212,36 @@ func (s *Store) RecordPartnerPayout(ctx context.Context, code, month string, amo
 		return PartnerStatement{}, ErrPartnerInvalid
 	}
 	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
-		st, err := partnerStatementQ(ctx, conn, code, payableAfterDays, now)
+		st, err := partnerStatementQ(ctx, conn, code, payableAfterDays, now, false, nil)
 		if err != nil {
 			return err
 		}
 		if !st.Partner.Enabled {
 			return ErrPartnerDisabled
 		}
-		// A payout settles one payable month in full: its net share, or the
-		// balance due if that is lower (clawbacks owed back). No partial or
-		// combined payouts, so per-month status stays exact.
+		// A payout settles one payable month in full: its net share plus any
+		// net signed carryover from other paid months and negative-net payable
+		// months (floored at 0), capped at the current balance due so a moved
+		// clawback is never deducted twice and never snowballs after recovery.
+		// Overpay proof: BalanceDueCents = PayableCents - owedBack - PaidCents
+		// (sum_{paid,payable}(NetShareCents) - owedBack - sum_all(PaidCents),
+		// excluding unmatured open/pending positive net shares). Capping due at
+		// min(m.NetShareCents + max(carryover, 0), st.BalanceDueCents) guarantees
+		// (PaidCents_after = PaidCents_before + due) <= PayableCents - owedBack,
+		// so cumulative payouts never exceed matured net accrued share minus all
+		// clawbacks/owed-back adjustments.
+		var carryover int64
+		for _, m := range st.Months {
+			if m.Month == month {
+				continue
+			}
+			switch {
+			case m.Status == "paid":
+				carryover += m.NetShareCents - m.PaidCents
+			case m.Status == "payable" && m.NetShareCents < 0:
+				carryover += m.NetShareCents
+			}
+		}
 		var due int64 = -1
 		for _, m := range st.Months {
 			if m.Month == month {
@@ -869,7 +1249,7 @@ func (s *Store) RecordPartnerPayout(ctx context.Context, code, month string, amo
 					return ErrPartnerPayoutExists
 				}
 				if m.Status == "payable" {
-					due = min(m.NetShareCents, st.BalanceDueCents)
+					due = min(m.NetShareCents+max(carryover, 0), st.BalanceDueCents)
 				}
 			}
 		}

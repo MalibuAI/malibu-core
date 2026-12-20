@@ -22,7 +22,7 @@ class CheckEnvFileTest(unittest.TestCase):
         self.assertEqual(len(errs), 3)
 
     def test_url_needs_host_no_userinfo(self):
-        for bad in ("https://", "https://u:p@h.test/x", "https://h.test/x#f"):
+        for bad in ("https://<worker-url>/x", "https://", "https://u:p@h.test/x", "https://h.test/x#f"):
             _, errs = mod.check(COMPOSE, f"FOO=1\nMALIBU_SUPPORT_AGENT_TOKEN={TOK}\nMALIBU_SUPPORT_WEBHOOK_URL={bad}\n")
             self.assertEqual(len(errs), 1, bad)
 
@@ -38,8 +38,20 @@ class CheckEnvFileTest(unittest.TestCase):
 
     def test_prod_compose_names_include_support(self):
         req, _ = mod.check((ROOT / "deploy/tee/docker-compose.prod.yaml").read_text(), "")
-        for n in ("MALIBU_SUPPORT_WEBHOOK_URL", "MALIBU_SUPPORT_WEBHOOK_SECRET", "MALIBU_SUPPORT_AGENT_TOKEN"):
+        for n in (
+            "MALIBU_SUPPORT_WEBHOOK_URL",
+            "MALIBU_SUPPORT_WEBHOOK_SECRET",
+            "MALIBU_SUPPORT_AGENT_TOKEN",
+            "MALIBU_SUPPORT_APPROVER_TOKEN",
+        ):
             self.assertIn(n, req)
+
+    def test_approver_token_min_bytes(self):
+        compose = "a: ${MALIBU_SUPPORT_APPROVER_TOKEN:?required}\n"
+        _, errs = mod.check(compose, "MALIBU_SUPPORT_APPROVER_TOKEN=short\n")
+        self.assertEqual(len(errs), 1)
+        _, errs = mod.check(compose, f"MALIBU_SUPPORT_APPROVER_TOKEN={TOK}\n")
+        self.assertEqual(errs, [])
 
 
 if __name__ == "__main__":

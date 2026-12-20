@@ -421,6 +421,7 @@
         "coordinator/internal/billing/settlement_finality.go",
         "coordinator/internal/billing/usdc.go",
         "coordinator/internal/affiliateapi/handler.go",
+        "coordinator/internal/affiliateapi/program.go",
         "coordinator/internal/payout/account_eip712.go",
         "coordinator/internal/payout/transfer_receipt.go",
         "coordinator/internal/prepaid/chain.go",
@@ -449,7 +450,8 @@
         "gateway/internal/router/key_budgets.go",
         "gateway/internal/router/balance_alerts.go",
         "gateway/internal/settlement/journal/journal.go",
-        "coordinator/internal/billing/partners.go"
+        "coordinator/internal/billing/partners.go",
+        "coordinator/internal/billing/partners_program.go"
       ],
       "formal_spec": "golden/specs/billing-settlement.spec.json",
       "broken_config": "golden/specs/billing-settlement.broken.json",

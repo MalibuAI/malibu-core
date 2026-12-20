@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/augstar/macprovider-coordinator/internal/billing"
 	"github.com/augstar/macprovider-coordinator/internal/config"
+	"github.com/augstar/macprovider-coordinator/internal/requestlog"
 	"github.com/rs/zerolog"
 )
 
@@ -779,4 +781,211 @@ func TestUnlimitedCheckoutPutsBuyerEmailOnCustomer(t *testing.T) {
 		t.Fatal(err)
 	}
 	ok("acct_gone", "gone@example.com")
+}
+
+func TestUnlimitedWebhookAndCancelPersistSubscriptionTimestamps(t *testing.T) {
+	fake := newFakeUnlimitedStripe()
+	srv := httptest.NewServer(fake)
+	t.Cleanup(srv.Close)
+	rl, err := requestlog.OpenStore(filepath.Join(t.TempDir(), "billing.sqlite"))
+	if err != nil {
+		t.Fatalf("requestlog.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = rl.Close() })
+	db := rl.DB()
+	store, err := billing.NewStore(db)
+	if err != nil {
+		t.Fatalf("billing.NewStore: %v", err)
+	}
+	cfg := config.DefaultUnlimitedPlanConfig()
+	cfg.SalesEnabled, cfg.RevocationEnabled, cfg.TrialEnabled, cfg.AnnualEnabled = true, true, true, true
+	store.SetUnlimitedPlanConfig(cfg)
+	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+	nowp := &now
+	svc := New(Config{
+		GatewayServiceToken: "gw-secret",
+		Stripe: StripeConfig{
+			SecretKey: "sk_test_123456", WebhookSecret: "whsec_test_secret_123", APIBaseURL: srv.URL,
+			MinTopUpCredits: 9_000_000, MaxTopUpCredits: 500_000_000, AutoRechargeMaxMonthlyCapCredits: 10_000_000_000,
+			WebhookTolerance:        300 * time.Second,
+			UnlimitedMonthlyPriceID: "price_month", UnlimitedAnnualPriceID: "price_year", UnlimitedTrialFeePriceID: "price_trial", UnlimitedPortalConfigurationID: "bpc_test",
+		},
+		Logger: zerolog.Nop(),
+	}, store)
+	svc.now = func() time.Time { return now }
+	ctx := context.Background()
+	end := now.Add(30 * 24 * time.Hour)
+	evCreated := now.Add(2 * time.Hour)
+	canceledAt := now.Add(90 * time.Minute)
+	cancelAt := end
+
+	fake.addSub("sub_ts", "acct_ts", "monthly", "active", 1, now, end)
+	fake.addInvoice("in_ts", "sub_ts", "acct_ts", "pi_ts", "subscription_create", "fp_ts", billing.UnlimitedMonthlyCentsPerSeat, 1, now, end)
+	if rec := postStripeEvent(t, svc, now, "evt_ts_paid", "invoice.paid", map[string]any{"id": "in_ts"}); rec.Code != 200 {
+		t.Fatalf("invoice.paid %d %s", rec.Code, rec.Body)
+	}
+
+	// Console cancel records cancel_requested_at_ms and console.cancel_requested event.
+	cancelReqAt := now.Add(15 * time.Minute)
+	*nowp = cancelReqAt
+	if err := svc.CancelUnlimited(ctx, "acct_ts"); err != nil {
+		t.Fatalf("CancelUnlimited: %v", err)
+	}
+	// Repeating CancelUnlimited when cancel_at_period_end is already true must not append a duplicate event.
+	*nowp = cancelReqAt.Add(time.Minute)
+	if err := svc.CancelUnlimited(ctx, "acct_ts"); err != nil {
+		t.Fatalf("second CancelUnlimited: %v", err)
+	}
+	*nowp = cancelReqAt
+	var cancelReqMs int64
+	if err := db.QueryRowContext(ctx, `SELECT cancel_requested_at_ms FROM unlimited_subscriptions WHERE stripe_subscription_id='sub_ts'`).Scan(&cancelReqMs); err != nil {
+		t.Fatalf("query cancel_requested_at_ms: %v", err)
+	}
+	if cancelReqMs != cancelReqAt.UnixMilli() {
+		t.Fatalf("cancel_requested_at_ms = %d, want %d", cancelReqMs, cancelReqAt.UnixMilli())
+	}
+	var consoleEvID string
+	var consoleEvCount int64
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*), COALESCE(MAX(event_id), '') FROM unlimited_subscription_events WHERE stripe_subscription_id='sub_ts' AND event_type='console.cancel_requested' AND cancel_at_period_end=1`).Scan(&consoleEvCount, &consoleEvID); err != nil || consoleEvCount != 1 {
+		t.Fatalf("console.cancel_requested count = %d, err=%v", consoleEvCount, err)
+	}
+	wantConsoleEvID := fmt.Sprintf("console:cancel:sub_ts:%d", end.Unix())
+	if consoleEvID != wantConsoleEvID {
+		t.Fatalf("console.cancel_requested event_id = %q, want %q", consoleEvID, wantConsoleEvID)
+	}
+
+	// Delayed customer.subscription.created with an earlier created timestamp must not backdate cancel_requested_at_ms.
+	staleBody, _ := json.Marshal(map[string]any{
+		"id": "evt_ts_stale_created", "type": "customer.subscription.created", "created": now.Unix(), "livemode": false,
+		"data": map[string]any{"object": map[string]any{"id": "sub_ts"}},
+	})
+	staleReq := httptest.NewRequest(http.MethodPost, Prefix+"stripe/webhook", bytes.NewReader(staleBody))
+	staleReq.Header.Set("Authorization", "Bearer gw-secret")
+	staleReq.Header.Set("Stripe-Signature", signStripePayload(t, staleBody, "whsec_test_secret_123", now))
+	staleRec := httptest.NewRecorder()
+	svc.ServeHTTP(staleRec, staleReq)
+	if staleRec.Code != 200 {
+		t.Fatalf("stale created webhook %d %s", staleRec.Code, staleRec.Body)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT cancel_requested_at_ms FROM unlimited_subscriptions WHERE stripe_subscription_id='sub_ts'`).Scan(&cancelReqMs); err != nil {
+		t.Fatalf("re-query cancel_requested_at_ms: %v", err)
+	}
+	if cancelReqMs != cancelReqAt.UnixMilli() {
+		t.Fatalf("stale created backdated cancel_requested_at_ms: got %d, want %d", cancelReqMs, cancelReqAt.UnixMilli())
+	}
+
+	// eventSignalsCancelTransition only accepts live cancel_at_period_end false->true transitions.
+	if eventSignalsCancelTransition("customer.subscription.updated", json.RawMessage(`{"status":"active","cancel_at_period_end":true}`), json.RawMessage(`{"trial_end":123}`)) {
+		t.Fatal("unrelated updated event without cancel_at_period_end transition must not signal cancel")
+	}
+	if !eventSignalsCancelTransition("customer.subscription.updated", json.RawMessage(`{"status":"active","cancel_at_period_end":true}`), json.RawMessage(`{"cancel_at_period_end":false}`)) {
+		t.Fatal("updated event transitioning cancel_at_period_end false->true must signal cancel")
+	}
+	if eventSignalsCancelTransition("customer.subscription.deleted", json.RawMessage(`{"status":"canceled"}`), nil) {
+		t.Fatal("deleted event must not overwrite cancel_requested_at_ms")
+	}
+	if eventSignalsCancelTransition("customer.subscription.updated", json.RawMessage(`{"status":"canceled","cancel_at_period_end":true}`), json.RawMessage(`{"cancel_at_period_end":false}`)) {
+		t.Fatal("updated event with status=canceled must not overwrite cancel_requested_at_ms")
+	}
+
+	// Stripe customer.subscription.updated with created + canceled_at + cancel_at.
+	fake.mu.Lock()
+	fake.subs["sub_ts"]["status"] = "canceled"
+	fake.subs["sub_ts"]["cancel_at_period_end"] = false
+	fake.subs["sub_ts"]["canceled_at"] = canceledAt.Unix()
+	fake.subs["sub_ts"]["cancel_at"] = cancelAt.Unix()
+	fake.mu.Unlock()
+	*nowp = evCreated
+	postEv := func(id string) {
+		t.Helper()
+		body, _ := json.Marshal(map[string]any{
+			"id": id, "type": "customer.subscription.updated", "created": evCreated.Unix(), "livemode": false,
+			"data": map[string]any{"object": map[string]any{"id": "sub_ts"}},
+		})
+		req := httptest.NewRequest(http.MethodPost, Prefix+"stripe/webhook", bytes.NewReader(body))
+		req.Header.Set("Authorization", "Bearer gw-secret")
+		req.Header.Set("Stripe-Signature", signStripePayload(t, body, "whsec_test_secret_123", *nowp))
+		rec := httptest.NewRecorder()
+		svc.ServeHTTP(rec, req)
+		if rec.Code != 200 {
+			t.Fatalf("subscription.updated %d %s", rec.Code, rec.Body)
+		}
+	}
+	postEv("evt_ts_upd")
+	postEv("evt_ts_upd") // redelivery is idempotent
+
+	var gotCancelReq, gotCanceledAt int64
+	if err := db.QueryRowContext(ctx, `SELECT cancel_requested_at_ms, canceled_at_ms FROM unlimited_subscriptions WHERE stripe_subscription_id='sub_ts'`).Scan(&gotCancelReq, &gotCanceledAt); err != nil {
+		t.Fatalf("query sub timestamps: %v", err)
+	}
+	if gotCancelReq != cancelReqMs || gotCanceledAt != canceledAt.Unix()*1000 {
+		t.Fatalf("sub timestamps = (%d, %d), want (%d, %d)", gotCancelReq, gotCanceledAt, cancelReqMs, canceledAt.Unix()*1000)
+	}
+	var evCount, evCreatedMs, evCanceledAtMs, evCancelAtMs int64
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*), MAX(event_created_ms), MAX(canceled_at_ms), MAX(cancel_at_ms) FROM unlimited_subscription_events WHERE event_id='evt_ts_upd'`).Scan(&evCount, &evCreatedMs, &evCanceledAtMs, &evCancelAtMs); err != nil {
+		t.Fatalf("query event row: %v", err)
+	}
+	if evCount != 1 || evCreatedMs != evCreated.Unix()*1000 || evCanceledAtMs != canceledAt.Unix()*1000 || evCancelAtMs != cancelAt.Unix()*1000 {
+		t.Fatalf("event row = (count=%d, created=%d, canceled=%d, cancel_at=%d)", evCount, evCreatedMs, evCanceledAtMs, evCancelAtMs)
+	}
+
+	// Event snapshot recorded from webhook data.object, not later re-read live Stripe state.
+	snapBody, _ := json.Marshal(map[string]any{
+		"id": "evt_ts_snap", "type": "customer.subscription.updated", "created": now.Add(20 * time.Minute).Unix(), "livemode": false,
+		"data": map[string]any{
+			"object": map[string]any{
+				"id": "sub_ts", "status": "active", "cancel_at_period_end": true,
+				"canceled_at": 0, "cancel_at": cancelAt.Unix(),
+				"items": map[string]any{"data": []map[string]any{{"id": "si_snap", "quantity": 2}}},
+			},
+			"previous_attributes": map[string]any{"cancel_at_period_end": false},
+		},
+	})
+	snapReq := httptest.NewRequest(http.MethodPost, Prefix+"stripe/webhook", bytes.NewReader(snapBody))
+	snapReq.Header.Set("Authorization", "Bearer gw-secret")
+	snapReq.Header.Set("Stripe-Signature", signStripePayload(t, snapBody, "whsec_test_secret_123", *nowp))
+	snapRec := httptest.NewRecorder()
+	svc.ServeHTTP(snapRec, snapReq)
+	if snapRec.Code != 200 {
+		t.Fatalf("snap webhook %d %s", snapRec.Code, snapRec.Body)
+	}
+	var snapStatus string
+	var snapCancelEnd, snapAgents, snapCanceledAt int64
+	if err := db.QueryRowContext(ctx, `SELECT status, cancel_at_period_end, agents, canceled_at_ms FROM unlimited_subscription_events WHERE event_id='evt_ts_snap'`).Scan(&snapStatus, &snapCancelEnd, &snapAgents, &snapCanceledAt); err != nil {
+		t.Fatalf("query snap event: %v", err)
+	}
+	if snapStatus != "active" || snapCancelEnd != 1 || snapAgents != 2 || snapCanceledAt != 0 {
+		t.Fatalf("snap event = (status=%q, cancel_at_period_end=%d, agents=%d, canceled_at=%d), want (active, 1, 2, 0)", snapStatus, snapCancelEnd, snapAgents, snapCanceledAt)
+	}
+
+	// Duplicate non-live subscription must not call CancelSubscriptionNow and must record its actual status.
+	fake.addSub("sub_ts_dup_dead", "acct_ts", "monthly", "incomplete_expired", 1, now, end)
+	fake.mu.Lock()
+	deleteCallsBefore := len(fake.deleted)
+	fake.mu.Unlock()
+	dupBody, _ := json.Marshal(map[string]any{
+		"id": "evt_ts_dup_dead", "type": "customer.subscription.updated", "created": evCreated.Unix(), "livemode": false,
+		"data": map[string]any{"object": map[string]any{"id": "sub_ts_dup_dead", "status": "incomplete_expired"}},
+	})
+	dupReq := httptest.NewRequest(http.MethodPost, Prefix+"stripe/webhook", bytes.NewReader(dupBody))
+	dupReq.Header.Set("Authorization", "Bearer gw-secret")
+	dupReq.Header.Set("Stripe-Signature", signStripePayload(t, dupBody, "whsec_test_secret_123", *nowp))
+	dupRec := httptest.NewRecorder()
+	svc.ServeHTTP(dupRec, dupReq)
+	if dupRec.Code != 200 {
+		t.Fatalf("dup dead webhook %d %s", dupRec.Code, dupRec.Body)
+	}
+	fake.mu.Lock()
+	deleteCallsAfter := len(fake.deleted)
+	fake.mu.Unlock()
+	if deleteCallsAfter != deleteCallsBefore {
+		t.Fatalf("duplicate non-live subscription called CancelSubscriptionNow (%d -> %d)", deleteCallsBefore, deleteCallsAfter)
+	}
+	var dupStatus string
+	if err := db.QueryRowContext(ctx, `SELECT status FROM unlimited_subscription_events WHERE event_id='evt_ts_dup_dead'`).Scan(&dupStatus); err != nil {
+		t.Fatalf("query dup dead event: %v", err)
+	}
+	if dupStatus != "canceled" {
+		t.Fatalf("dup dead event status = %q, want normalized canceled", dupStatus)
+	}
 }

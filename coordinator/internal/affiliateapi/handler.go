@@ -47,13 +47,15 @@ type ProviderHardwareInfo struct {
 
 // Deps injects coordinator dependencies into the affiliate & payout-account handlers.
 type Deps struct {
-	GatewayServiceToken string
-	VerifyingContract   string
-	Store               *billing.Store
-	OwnedProviderIDs    func(ctx context.Context, githubUserID int64) ([]string, error)
-	ProviderHardware    func(providerID string) (hardwareClass string, known bool)
-	Logger              zerolog.Logger
-	Now                 func() time.Time
+	GatewayServiceToken      string
+	VerifyingContract        string
+	Store                    *billing.Store
+	OwnedProviderIDs         func(ctx context.Context, githubUserID int64) ([]string, error)
+	ProviderHardware         func(providerID string) (hardwareClass string, known bool)
+	PartnersEnabled          bool
+	PartnersPayableAfterDays int
+	Logger                   zerolog.Logger
+	Now                      func() time.Time
 }
 
 // Handler serves /internal/affiliate/* and /internal/payout-account/*.
@@ -110,6 +112,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case r.URL.Path == AffiliatePrefix+"click" && r.Method == http.MethodPost:
 		h.handleClick(w, r)
 	case strings.HasPrefix(r.URL.Path, AffiliatePrefix):
+		route := strings.TrimPrefix(r.URL.Path, AffiliatePrefix)
+		if strings.HasPrefix(route, "program/") && !h.deps.PartnersEnabled {
+			writeError(w, http.StatusNotFound, "invalid_request_error", "not_found", "Not found")
+			return
+		}
 		accountID, ghID, ok := parseIdentityHeaders(w, r)
 		if !ok {
 			return
@@ -117,7 +124,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if !h.syncWalletIdentityHeader(w, r, accountID) {
 			return
 		}
-		switch route := strings.TrimPrefix(r.URL.Path, AffiliatePrefix); {
+		switch {
 		case route == "attribute" && r.Method == http.MethodPost:
 			h.handleAttribute(w, r, accountID, ghID)
 		case route == "me" && r.Method == http.MethodGet:
@@ -126,6 +133,14 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			h.handleClaimCode(w, r, accountID, ghID)
 		case route == "convert-to-credit" && r.Method == http.MethodPost:
 			h.handleConvertToCredit(w, r, accountID)
+		case route == "program/me" && r.Method == http.MethodGet:
+			h.handleProgramMe(w, r, accountID)
+		case route == "program/summary" && r.Method == http.MethodGet:
+			h.handleProgramSummary(w, r, accountID)
+		case route == "program/statements" && r.Method == http.MethodGet:
+			h.handleProgramStatements(w, r, accountID)
+		case route == "program/timeseries" && r.Method == http.MethodGet:
+			h.handleProgramTimeseries(w, r, accountID)
 		default:
 			writeError(w, http.StatusNotFound, "invalid_request_error", "not_found", "Not found")
 		}

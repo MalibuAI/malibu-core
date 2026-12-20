@@ -1129,17 +1129,28 @@ func TestUnlimitedTrialCarryoverReset(t *testing.T) {
 
 	t.Run("large_inflight_trial_hold_above_daily_limit_after_1seat_conversion", func(t *testing.T) {
 		s, ctx, t0 := setupStore(t)
+		// Production Gateway/model max_output_tokens (e.g. <= 128k, 2 trial slots,
+		// 1 trial per card/customer) bounds any single pre-conversion hold. Lower the
+		// subtest-local daily allowance to 200k so a realistic 250k-token hold exceeds
+		// it and verifies Day 1 of the 1-seat paid period stays clean.
+		c := s.unlimitedPlanConfig()
+		c.FairUseUnitsPerDay = 200_000
+		c.SlowLaneStartUnitsPerHour = 100_000
+		c.SlowLaneFloorUnitsPerHour = 50_000
+		c.SlowLaneDecayStepUnits = 100_000
+		s.SetUnlimitedPlanConfig(c)
+
 		acct := "acct_tc_large1s"
 		newTrial(t, s, acct, "sub_tc_l1s", "inv_tcl1s_1", "pi_tcl1s_1", "fp_tcl1s", t0)
 
 		hInflight, err := s.AdmitRoutedHold(ctx, RoutedHoldAdmission{
 			AccountID:           acct,
 			RequestID:           "req_tcl1s_inflight",
-			Model:               s.unlimitedPlanConfig().Model,
-			NormalizedModel:     s.unlimitedPlanConfig().Model,
+			Model:               c.Model,
+			NormalizedModel:     c.Model,
 			Funding:             RoutedFundingAuto,
 			MaxPromptTokens:     1000,
-			MaxOutputTokens:     9_000_000,
+			MaxOutputTokens:     250_000,
 			PromptRatePerMtok:   100_000,
 			CompletionRateMtok:  400_000,
 			GlobalMultiplierPPM: 1_000_000,
@@ -1150,11 +1161,11 @@ func TestUnlimitedTrialCarryoverReset(t *testing.T) {
 		paidStart := uDy(t0, 1)
 		uMint(t, s, uInv("inv_tcl1s_2", "sub_tc_l1s", acct, "pi_tcl1s_2", paidStart), paidStart)
 
-		// Close the in-flight trial hold after paidStart with usage exceeding the 1-seat daily limit (8,000,000).
+		// Close the in-flight trial hold after paidStart with usage exceeding the subtest's 200k daily limit.
 		_, err = s.CloseRoutedHold(ctx, RoutedCloseInput{
 			HoldID:           hInflight.HoldID,
 			PromptTokens:     1000,
-			CompletionTokens: 9_000_000,
+			CompletionTokens: 250_000,
 			Now:              paidStart.Add(2 * time.Minute),
 		})
 		ok(t, err)
@@ -1162,8 +1173,8 @@ func TestUnlimitedTrialCarryoverReset(t *testing.T) {
 		if got := uQ(t, s, `SELECT requests FROM unlimited_usage WHERE account_id=? AND period_start_ms=?`, acct, t0.UnixMilli()); got != 1 {
 			t.Fatalf("expected trial unlimited_usage requests=1, got %d", got)
 		}
-		if got := uQ(t, s, `SELECT fair_use_units FROM unlimited_usage WHERE account_id=? AND period_start_ms=?`, acct, t0.UnixMilli()); got < 9_000_000 {
-			t.Fatalf("expected trial unlimited_usage fair_use_units>=9000000, got %d", got)
+		if got := uQ(t, s, `SELECT fair_use_units FROM unlimited_usage WHERE account_id=? AND period_start_ms=?`, acct, t0.UnixMilli()); got < 250_000 {
+			t.Fatalf("expected trial unlimited_usage fair_use_units>=250000, got %d", got)
 		}
 		if got := uQ(t, s, `SELECT COALESCE(SUM(fair_use_units),0) FROM unlimited_usage_hourly WHERE account_id=?`, acct); got != 0 {
 			t.Fatalf("expected unlimited_usage_hourly=0 after post-conversion large trial close, got %d", got)
@@ -1470,6 +1481,71 @@ SELECT EXISTS(
 		}
 		if got := uQ(t, s, `SELECT COUNT(*) FROM unlimited_pace WHERE account_id=?`, acct); got != 0 {
 			t.Fatalf("expected unlimited_pace cleared on committed admit, got %d", got)
+		}
+	})
+
+	t.Run("concurrent_overlapping_paid_admits_before_first_close", func(t *testing.T) {
+		s, ctx, t0 := setupStore(t)
+		acct := "acct_tc_overlap"
+		newTrial(t, s, acct, "sub_tc_ov", "inv_tcov_1", "pi_tcov_1", "fp_tcov", t0)
+		paidStart := uDy(t0, 1)
+		seedSlowLane(t, s, acct, paidStart.Add(-45*time.Minute), 9_000_000)
+
+		// Early webhook leaves lazy reset pending once paidStart arrives.
+		uMint(t, s, uInv("inv_tcov_2", "sub_tc_ov", acct, "pi_tcov_2", paidStart), paidStart.Add(-2*time.Hour))
+
+		// First covered paid admit clears the trial-era pace row (updated_ms < paidStart).
+		h1, err := admitCovered(t, s, acct, "req_overlap_1", paidStart.Add(time.Minute))
+		ok(t, err)
+		if !h1.UnlimitedApplied || h1.UnlimitedLane != UnlimitedLaneFast {
+			t.Fatalf("expected first overlapping paid admit in fast lane, got %+v", h1)
+		}
+		if got := uQ(t, s, `SELECT COUNT(*) FROM unlimited_pace WHERE account_id=?`, acct); got != 0 {
+			t.Fatalf("expected trial-era pace row cleared, got %d", got)
+		}
+
+		// Legacy-clock trial pace row (updated_ms = 0) must also be cleared lazily.
+		ok(t, e2(s.db.ExecContext(ctx, `INSERT INTO unlimited_pace (account_id, next_admit_ms, balance_units, updated_ms, ewma_units, mirror_next_ms, deferred_units) VALUES (?, ?, 0, 0, 0, 0, 0)`, acct, paidStart.Add(30*time.Minute).UnixMilli())))
+		h2, err := admitCovered(t, s, acct, "req_overlap_2", paidStart.Add(2*time.Minute))
+		ok(t, err)
+		if !h2.UnlimitedApplied || h2.UnlimitedLane != UnlimitedLaneFast {
+			t.Fatalf("expected second overlapping paid admit in fast lane, got %+v", h2)
+		}
+		if got := uQ(t, s, `SELECT COUNT(*) FROM unlimited_pace WHERE account_id=?`, acct); got != 0 {
+			t.Fatalf("expected legacy updated_ms=0 pace row cleared, got %d", got)
+		}
+
+		// Any pace row updated at or after paidStart must survive a lazy admit while requests == 0.
+		ok(t, e2(s.db.ExecContext(ctx, `INSERT INTO unlimited_pace (account_id, next_admit_ms, balance_units, updated_ms, ewma_units, mirror_next_ms, deferred_units) VALUES (?, ?, -1000, ?, 1000, ?, 0)`, acct, paidStart.Add(10*time.Minute).UnixMilli(), paidStart.UnixMilli(), paidStart.Add(10*time.Minute).UnixMilli())))
+		h3, err := admitCovered(t, s, acct, "req_overlap_3", paidStart.Add(3*time.Minute))
+		ok(t, err)
+		if !h3.UnlimitedApplied || h3.UnlimitedLane != UnlimitedLaneFast {
+			t.Fatalf("expected third overlapping paid admit in fast lane, got %+v", h3)
+		}
+		if got := uQ(t, s, `SELECT COUNT(*) FROM unlimited_pace WHERE account_id=?`, acct); got != 1 {
+			t.Fatalf("expected post-paidStart pace row preserved during lazy admit, got %d", got)
+		}
+
+		// Closing the first two overlapping paid holds preserves both in unlimited_usage and hourly.
+		_, err = s.CloseRoutedHold(ctx, RoutedCloseInput{
+			HoldID:           h1.HoldID,
+			PromptTokens:     400,
+			CompletionTokens: 50,
+			Now:              paidStart.Add(4 * time.Minute),
+		})
+		ok(t, err)
+		_, err = s.CloseRoutedHold(ctx, RoutedCloseInput{
+			HoldID:           h2.HoldID,
+			PromptTokens:     800,
+			CompletionTokens: 100,
+			Now:              paidStart.Add(5 * time.Minute),
+		})
+		ok(t, err)
+		if got := uQ(t, s, `SELECT requests FROM unlimited_usage WHERE account_id=? AND period_start_ms=?`, acct, paidStart.UnixMilli()); got != 2 {
+			t.Fatalf("expected unlimited_usage requests=2 after closing both holds, got %d", got)
+		}
+		if got := uQ(t, s, `SELECT COALESCE(SUM(fair_use_units),0) FROM unlimited_usage_hourly WHERE account_id=?`, acct); got != 450 {
+			t.Fatalf("expected unlimited_usage_hourly=450 preserving both closes (150+300), got %d", got)
 		}
 	})
 }

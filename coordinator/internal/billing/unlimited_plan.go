@@ -915,12 +915,18 @@ SELECT EXISTS(
 	return priorPaid == 0, nil
 }
 
-func clearUnlimitedTrialCarryoverTx(ctx context.Context, conn *sql.Conn, accountID string, periodStartMs int64) error {
+func clearUnlimitedTrialCarryoverTx(ctx context.Context, conn *sql.Conn, accountID string, periodStartMs int64, lazy bool) error {
 	cutBucket := unlimitedHourBucketMs(periodStartMs)
 	if _, err := conn.ExecContext(ctx, `
 DELETE FROM unlimited_usage_hourly WHERE account_id = ? AND hour_bucket_ms <= ?`,
 		accountID, cutBucket); err != nil {
 		return fmt.Errorf("unlimited plan: clear trial hourly usage: %w", err)
+	}
+	if lazy {
+		if _, err := conn.ExecContext(ctx, `DELETE FROM unlimited_pace WHERE account_id = ? AND updated_ms < ?`, accountID, periodStartMs); err != nil {
+			return fmt.Errorf("unlimited plan: clear trial pace: %w", err)
+		}
+		return nil
 	}
 	if _, err := conn.ExecContext(ctx, `DELETE FROM unlimited_pace WHERE account_id = ?`, accountID); err != nil {
 		return fmt.Errorf("unlimited plan: clear trial pace: %w", err)
@@ -944,7 +950,7 @@ func resetUnlimitedTrialCarryoverTx(ctx context.Context, conn *sql.Conn, account
 	if err != nil || !ok {
 		return err
 	}
-	return clearUnlimitedTrialCarryoverTx(ctx, conn, accountID, periodStartMs)
+	return clearUnlimitedTrialCarryoverTx(ctx, conn, accountID, periodStartMs, false)
 }
 
 func pendingTrialCarryoverResetTx(ctx context.Context, q allowanceDB, accountID string, cur unlimitedPeriod, nowMs, periodRequests int64) (bool, error) {
@@ -1374,7 +1380,7 @@ func admitUnlimitedCheckTx(ctx context.Context, conn *sql.Conn, cfg config.Unlim
 		return UnlimitedAdmit{}, err
 	}
 	if pendingReset {
-		if err := clearUnlimitedTrialCarryoverTx(ctx, conn, accountID, cur.startMs); err != nil {
+		if err := clearUnlimitedTrialCarryoverTx(ctx, conn, accountID, cur.startMs, true); err != nil {
 			return UnlimitedAdmit{}, err
 		}
 	}

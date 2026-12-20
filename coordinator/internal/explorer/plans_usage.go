@@ -49,8 +49,10 @@ import (
 //     only unlimited_applied = 1.
 //   - Credit plans count rows with unlimited_applied = 0 only, so a request an
 //     Unlimited plan covered is never also counted for a credit plan.
-//   - gross_credits sums prepaid-funded rows only (before promo): the daily
-//     allowance is free, so its rows add tokens but no revenue.
+//   - gross_credits sums prepaid-funded rows only (before promo);
+//     net_cash_credits subtracts promo_credit_charges per charge so promo-funded
+//     usage is not counted as cash revenue. The daily allowance is free, so its
+//     rows add tokens but no revenue.
 //
 // Only purchases whose window ends inside the last plansUsageWindowDays are
 // exported, at most plansUsageMaxPurchases of them (newest first), and the
@@ -82,8 +84,11 @@ const plansUsageSQL = `
 	       COALESCE(SUM(c.prompt_tokens), 0) AS prompt_tokens,
 	       COALESCE(SUM(c.cached_prompt_tokens), 0) AS cached_prompt_tokens,
 	       COALESCE(SUM(c.completion_tokens), 0) AS completion_tokens,
-	       COALESCE(SUM(CASE WHEN c.funding = 'prepaid' THEN c.gross_credits ELSE 0 END), 0) AS gross_credits
+	       COALESCE(SUM(CASE WHEN c.funding = 'prepaid' THEN c.gross_credits ELSE 0 END), 0) AS gross_credits,
+	       COALESCE(SUM(CASE WHEN c.funding = 'prepaid' THEN MAX(c.gross_credits - COALESCE(p.promo_credits, 0), 0) ELSE 0 END), 0) AS net_cash_credits
 	FROM w CROSS JOIN routed_billing_charges c
+	LEFT JOIN promo_credit_charges p
+	  ON p.account_id = c.account_id AND p.request_id = c.request_id AND p.source_type = 'routed'
 	WHERE c.account_id = w.account_id AND c.funding IN ('prepaid', 'allowance')
 	  AND c.day >= w.lo_day AND c.day <= w.hi_day
 	  AND substr(c.charged_at, 1, 19) >= w.lo AND substr(c.charged_at, 1, 19) < w.hi

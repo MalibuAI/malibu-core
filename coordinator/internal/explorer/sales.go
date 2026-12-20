@@ -201,16 +201,34 @@ func (Store) Sales(ctx context.Context, q ReadDB, p salesParams) (map[string]any
 	if err != nil {
 		return nil, err
 	}
-	// refunded_credits is the cumulative refund per payment intent, and the
-	// refund handler is the only writer of updated_at_utc on this table, so a
-	// payment's total refund is dated to its latest refund. Several partial
-	// refunds on one payment all land on the last one's day; per-refund dating
-	// would need a refund event table in billing.
+	// refunded_credits combines PAYG Stripe refunds (cumulative per payment
+	// intent, dated to updated_at_utc) and refunded Unlimited card subscription
+	// periods (plan_fee_revocations joined to stripe_subscription plan_fee_charges).
+	// Each annual invoice splits its total across 12 slices whose price_credits
+	// sum to amount_cents * 10000 and plan_fee_revocations has UNIQUE(charge_id),
+	// so SUM(c.price_credits) counts each revoked slice once with zero double-counting.
+	// Disputes (reason = 'stripe_dispute') are excluded because they are reported
+	// separately in prepaid_stripe_disputes.
+	var refundArgs []any
+	refundArgs = append(refundArgs, sinceDay)
+	refundArgs = append(refundArgs, exArgs...)
+	refundArgs = append(refundArgs, sinceDay)
+	refundArgs = append(refundArgs, exArgs...)
 	refunds, err := queryMaps(ctx, q, `
-		SELECT substr(updated_at_utc, 1, 10) AS day, SUM(refunded_credits) AS refunded_credits
-		FROM prepaid_stripe_payments
-		WHERE refunded_credits > 0 AND updated_at_utc >= ?`+ex+`
-		GROUP BY 1 ORDER BY 1`, withArgs([]any{sinceDay}, exArgs...)...)
+		SELECT day, SUM(refunded_credits) AS refunded_credits
+		FROM (
+			SELECT substr(updated_at_utc, 1, 10) AS day, refunded_credits
+			FROM prepaid_stripe_payments
+			WHERE refunded_credits > 0 AND updated_at_utc >= ?`+ex+`
+			UNION ALL
+			SELECT substr(r.created_at_utc, 1, 10) AS day, c.price_credits AS refunded_credits
+			FROM plan_fee_revocations r
+			JOIN plan_fee_charges c ON c.id = r.charge_id
+			WHERE c.funding = 'stripe_subscription'
+			  AND r.reason IN ('stripe_refund', 'operator_refund')
+			  AND r.created_at_utc >= ?`+exR+`
+		)
+		GROUP BY 1 ORDER BY 1`, refundArgs...)
 	if err != nil {
 		return nil, err
 	}
@@ -292,6 +310,47 @@ func (Store) Sales(ctx context.Context, q ReadDB, p salesParams) (map[string]any
 	if err != nil {
 		return nil, err
 	}
+	// Bounded daily spend (net of promo credits) over the days window using the
+	// same three disjoint billing paths as hourly_spend: prepaid_holds is
+	// rowid-bounded, routed_billing_charges uses idx_routed_charges_charged_at,
+	// and promo_credit_charges joins via UNIQUE(account_id, request_id, source_type).
+	var dailySpendArgs []any
+	dailySpendArgs = append(dailySpendArgs, salesHoldsRowWindow, sinceDay)
+	dailySpendArgs = append(dailySpendArgs, exArgs...)
+	dailySpendArgs = append(dailySpendArgs, sinceDay)
+	dailySpendArgs = append(dailySpendArgs, exArgs...)
+	dailySpendArgs = append(dailySpendArgs, sinceDay)
+	dailySpendArgs = append(dailySpendArgs, exArgs...)
+	dailySpend, err := queryMaps(ctx, q, `
+		SELECT day, COUNT(*) AS requests, SUM(credits) AS credits, COUNT(DISTINCT account_id) AS accounts
+		FROM (
+			SELECT substr(created_at_utc, 1, 10) AS day, charged_credits AS credits, account_id
+			FROM prepaid_holds
+			WHERE rowid > (SELECT COALESCE(MAX(rowid), 0) FROM prepaid_holds) - ?
+			  AND status = 'charged' AND charged_credits > 0 AND created_at_utc >= ?`+ex+`
+			UNION ALL
+			SELECT substr(r.charged_at, 1, 10) AS day,
+			       MAX(r.gross_credits - COALESCE(p.promo_credits, 0), 0) AS credits,
+			       r.account_id
+			FROM routed_billing_charges r
+			LEFT JOIN promo_credit_charges p
+			  ON p.account_id = r.account_id AND p.request_id = r.request_id AND p.source_type = 'routed'
+			WHERE r.funding = 'prepaid' AND r.charged_at >= ?`+exR+`
+			  AND MAX(r.gross_credits - COALESCE(p.promo_credits, 0), 0) > 0
+			UNION ALL
+			SELECT substr(m.charged_at, 1, 10) AS day,
+			       MAX(m.gross_credits - COALESCE(p.promo_credits, 0), 0) AS credits,
+			       m.account_id
+			FROM media_billing_charges m
+			LEFT JOIN promo_credit_charges p
+			  ON p.account_id = m.account_id AND p.request_id = m.request_id AND p.source_type = 'media'
+			WHERE m.funding = 'prepaid' AND m.outcome = 'succeeded' AND m.charged_at >= ?`+exM+`
+			  AND MAX(m.gross_credits - COALESCE(p.promo_credits, 0), 0) > 0
+		)
+		GROUP BY 1 ORDER BY 1`, dailySpendArgs...)
+	if err != nil {
+		return nil, err
+	}
 	// The scan is truncated when the newest row it skipped (the boundary row)
 	// is still inside the spend window: older in-window holds were not read.
 	// The boundary lookup is a rowid seek.
@@ -324,6 +383,7 @@ func (Store) Sales(ctx context.Context, q ReadDB, p salesParams) (map[string]any
 		"balances":          firstOrNil(balances),
 		"daily_payments":    daily,
 		"daily_refunds":     refunds,
+		"daily_spend":       dailySpend,
 		"new_payers":        newPayers,
 		"recent_payments":   recent,
 		"top_accounts":      top,

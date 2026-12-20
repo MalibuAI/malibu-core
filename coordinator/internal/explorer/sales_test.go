@@ -280,7 +280,7 @@ func TestSalesEmptyDatabase(t *testing.T) {
 		t.Fatalf("status=%d body=%s", resp.Code, resp.Body.String())
 	}
 	body := decodeObject(t, resp)
-	for _, k := range []string{"daily_payments", "daily_refunds", "new_payers", "recent_payments", "top_accounts", "disputes", "plans", "hourly_spend"} {
+	for _, k := range []string{"daily_payments", "daily_refunds", "daily_spend", "new_payers", "recent_payments", "top_accounts", "disputes", "plans", "hourly_spend"} {
 		if rows, ok := body[k].([]any); !ok || len(rows) != 0 {
 			t.Fatalf("%s=%v", k, body[k])
 		}
@@ -396,5 +396,253 @@ func TestSalesSummaryCountsUnlimitedSubscriptionInvoices(t *testing.T) {
 	}
 	if strings.Contains(resp.Body.String(), "acct_internal") || strings.Contains(resp.Body.String(), "acct_h") {
 		t.Fatalf("excluded or refunded account leaked")
+	}
+}
+
+func TestSalesDailyRefundsIncludesUnlimitedMonthlyAndAnnualWithoutDoubleCounting(t *testing.T) {
+	h, db := newTestExplorer(t, nil)
+	bStore, err := billing.NewStore(db)
+	if err != nil {
+		t.Fatalf("billing.NewStore: %v", err)
+	}
+	bStore.SetUnlimitedPlanConfig(config.UnlimitedPlanConfig{
+		SalesEnabled:         true,
+		RevocationEnabled:    true,
+		MaxActiveSubscribers: 100,
+	})
+
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	tPay := now.Add(-2 * time.Hour)
+	tRefund := now.Add(-time.Hour)
+	refundDay := tRefund.Format("2006-01-02")
+
+	monthlyCents := billing.UnlimitedMonthlyCentsPerSeat
+	annualCents := billing.UnlimitedAnnualCentsPerSeat
+	monthlyCredits := monthlyCents * 10_000
+	annualCredits := annualCents * 10_000
+
+	// 1. Monthly Unlimited Stripe invoice -> refunded via Stripe webhook.
+	if _, err := bStore.MintUnlimitedSubscriptionInvoice(ctx, billing.UnlimitedInvoiceInput{
+		InvoiceID:       "in_monthly_1",
+		SubscriptionID:  "sub_monthly_1",
+		AccountID:       "acct_m1",
+		CustomerID:      "cus_m1",
+		PaymentIntentID: "pi_monthly_1",
+		AmountCents:     monthlyCents,
+		Agents:          1,
+		SubStatus:       "active",
+		CheckoutMode:    billing.UnlimitedModeMonthly,
+		PeriodStartMs:   tPay.UnixMilli(),
+		PeriodEndMs:     tPay.Add(30 * 24 * time.Hour).UnixMilli(),
+	}, tPay); err != nil {
+		t.Fatalf("mint monthly: %v", err)
+	}
+	if _, err := bStore.RevokeUnlimitedSubscriptionPayment(ctx, "evt_ref_m1", "charge.refunded", "pi_monthly_1", billing.UnlimitedRevokeReasonStripeRefund, tRefund); err != nil {
+		t.Fatalf("revoke monthly: %v", err)
+	}
+
+	// 2. Annual Unlimited Stripe invoice (12 slices) -> refunded via Stripe webhook.
+	if _, err := bStore.MintUnlimitedSubscriptionInvoice(ctx, billing.UnlimitedInvoiceInput{
+		InvoiceID:       "in_annual_1",
+		SubscriptionID:  "sub_annual_1",
+		AccountID:       "acct_a1",
+		CustomerID:      "cus_a1",
+		PaymentIntentID: "pi_annual_1",
+		AmountCents:     annualCents,
+		Agents:          1,
+		SubStatus:       "active",
+		CheckoutMode:    billing.UnlimitedModeAnnual,
+		PeriodStartMs:   tPay.UnixMilli(),
+		PeriodEndMs:     tPay.Add(365 * 24 * time.Hour).UnixMilli(),
+	}, tPay); err != nil {
+		t.Fatalf("mint annual: %v", err)
+	}
+	if _, err := bStore.RevokeUnlimitedSubscriptionPayment(ctx, "evt_ref_a1", "charge.refunded", "pi_annual_1", billing.UnlimitedRevokeReasonStripeRefund, tRefund); err != nil {
+		t.Fatalf("revoke annual: %v", err)
+	}
+	// Verify all 12 slices were actually revoked (proving the query aggregates 12 rows without 12x overcount).
+	var annualRevoked int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM plan_fee_revocations WHERE account_id = 'acct_a1'`).Scan(&annualRevoked); err != nil || annualRevoked != billing.UnlimitedAnnualSlices {
+		t.Fatalf("expected %d annual revocation slices, got %d err=%v", billing.UnlimitedAnnualSlices, annualRevoked, err)
+	}
+
+	// 3. Disputed Unlimited Stripe invoice -> must NOT appear in daily_refunds (tracked in disputes).
+	if _, err := bStore.MintUnlimitedSubscriptionInvoice(ctx, billing.UnlimitedInvoiceInput{
+		InvoiceID:       "in_disp_1",
+		SubscriptionID:  "sub_disp_1",
+		AccountID:       "acct_disp",
+		CustomerID:      "cus_disp",
+		PaymentIntentID: "pi_disp_1",
+		AmountCents:     monthlyCents,
+		Agents:          1,
+		SubStatus:       "active",
+		CheckoutMode:    billing.UnlimitedModeMonthly,
+		PeriodStartMs:   tPay.UnixMilli(),
+		PeriodEndMs:     tPay.Add(30 * 24 * time.Hour).UnixMilli(),
+	}, tPay); err != nil {
+		t.Fatalf("mint disputed: %v", err)
+	}
+	if _, err := bStore.RecordUnlimitedSubscriptionDispute(ctx, "evt_disp_1", "dp_u1", "pi_disp_1", monthlyCredits, tRefund); err != nil {
+		t.Fatalf("dispute unlimited: %v", err)
+	}
+
+	// 4. Excluded account Unlimited Stripe refund -> must be excluded.
+	if _, err := bStore.MintUnlimitedSubscriptionInvoice(ctx, billing.UnlimitedInvoiceInput{
+		InvoiceID:       "in_excl_1",
+		SubscriptionID:  "sub_excl_1",
+		AccountID:       "acct_internal",
+		CustomerID:      "cus_excl",
+		PaymentIntentID: "pi_excl_1",
+		AmountCents:     monthlyCents,
+		Agents:          1,
+		SubStatus:       "active",
+		CheckoutMode:    billing.UnlimitedModeMonthly,
+		PeriodStartMs:   tPay.UnixMilli(),
+		PeriodEndMs:     tPay.Add(30 * 24 * time.Hour).UnixMilli(),
+	}, tPay); err != nil {
+		t.Fatalf("mint excluded: %v", err)
+	}
+	if _, err := bStore.RevokeUnlimitedSubscriptionPayment(ctx, "evt_ref_excl", "charge.refunded", "pi_excl_1", billing.UnlimitedRevokeReasonStripeRefund, tRefund); err != nil {
+		t.Fatalf("revoke excluded: %v", err)
+	}
+
+	// 5. PAYG Stripe refund ($4) on the same day + balance-funded operator_refund (must NOT be in daily_refunds)
+	// + stripe_subscription operator_abuse (must NOT be in daily_refunds).
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := db.ExecContext(ctx, q, args...); err != nil {
+			t.Fatalf("exec: %v\n%s", err, q)
+		}
+	}
+	exec(`INSERT INTO prepaid_stripe_payments (payment_intent_id, account_id, source, credited_credits,
+		refunded_credits, created_at_utc, updated_at_utc) VALUES ('pi_payg_1', 'acct_payg', 'checkout', ?, ?, ?, ?)`,
+		20*usd, 4*usd, tPay.Format(time.RFC3339Nano), tRefund.Format(time.RFC3339Nano))
+	exec(`INSERT INTO plan_fee_charges (id, account_id, tier, event_type, model, price_credits, funding, period_start_ms, period_end_ms, created_at_utc)
+		VALUES (8001, 'acct_bal', 'unlimited', 'subscribe', 'deepseek/deepseek-v4.1-flash', ?, 'balance', ?, ?, ?)`,
+		29*usd, tPay.UnixMilli(), tPay.Add(30*24*time.Hour).UnixMilli(), tPay.Format(time.RFC3339Nano))
+	exec(`INSERT INTO plan_fee_revocations (charge_id, account_id, reason, restore_credits, actor, created_at_utc)
+		VALUES (8001, 'acct_bal', 'operator_refund', 0, 'operator', ?)`, tRefund.Format(time.RFC3339Nano))
+	exec(`INSERT INTO plan_fee_charges (id, account_id, tier, event_type, model, price_credits, funding, period_start_ms, period_end_ms, created_at_utc)
+		VALUES (8002, 'acct_abuse', 'unlimited', 'subscribe', 'deepseek/deepseek-v4.1-flash', ?, 'stripe_subscription', ?, ?, ?)`,
+		29*usd, tPay.UnixMilli(), tPay.Add(30*24*time.Hour).UnixMilli(), tPay.Format(time.RFC3339Nano))
+	exec(`INSERT INTO plan_fee_revocations (charge_id, account_id, reason, restore_credits, actor, created_at_utc)
+		VALUES (8002, 'acct_abuse', 'operator_abuse', 0, 'operator', ?)`, tRefund.Format(time.RFC3339Nano))
+
+	resp := requestExplorer(t, h, http.MethodGet, "/admin/explorer/sales?days=30&spend_hours=24&exclude_account=acct_internal", "operator-key")
+	if resp.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", resp.Code, resp.Body.String())
+	}
+	body := decodeObject(t, resp)
+	refunds := body["daily_refunds"].([]any)
+	// Expected on refundDay: $4 PAYG + monthly + annual (zero double-counting of 12 slices).
+	wantRefund := float64(4*usd + monthlyCredits + annualCredits)
+	if len(refunds) != 1 {
+		t.Fatalf("daily_refunds=%v want 1 row for %s", refunds, refundDay)
+	}
+	row := refunds[0].(map[string]any)
+	if row["day"] != refundDay || row["refunded_credits"] != wantRefund {
+		t.Fatalf("daily_refunds[0]=%v want day=%s refunded_credits=%v", row, refundDay, wantRefund)
+	}
+}
+
+func TestSalesDailySpendNetOfPromoAcrossMultiDayWindow(t *testing.T) {
+	h, db := newTestExplorer(t, nil)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := db.ExecContext(ctx, q, args...); err != nil {
+			t.Fatalf("exec: %v\n%s", err, q)
+		}
+	}
+	routed := `INSERT INTO routed_billing_charges (hold_id, request_id, account_id, model, normalized_model, funding, day,
+		prompt_tokens, completion_tokens, cached_prompt_tokens, prompt_rate_per_mtok, prompt_cache_hit_rate_per_mtok,
+		completion_rate_per_mtok, global_multiplier_ppm, gross_credits, operator_credits, settle_reason, charged_at)
+		VALUES (?, ?, ?, 'm', 'deepseek/deepseek-v4.1-flash', ?, ?, 1000, 500, 0, 1000000, 0, 2000000, 1000000, ?, ?, 'ok', ?)`
+	media := `INSERT INTO media_billing_charges (hold_id, request_id, account_id, model, kind, size, quality, funding, day,
+		held_units, billed_units, unit_credits, bound_credits, gross_credits, refunded_credits,
+		provider_share_bps, provider_credits, operator_credits, outcome, charged_at)
+		VALUES (?, ?, ?, 'gpt-image-2', 'image', '1024x1024', 'standard', 'prepaid', ?, 1, 1, ?, ?, ?, 0, 0, 0, ?, 'succeeded', ?)`
+	promo := `INSERT INTO promo_credit_charges (account_id, request_id, source_type, gross_credits, promo_credits, usdc_credits, created_at_utc)
+		VALUES (?, ?, ?, ?, ?, ?, ?)`
+
+	t0 := now.Add(-2 * time.Hour)
+	t5 := now.AddDate(0, 0, -5)
+	t10 := now.AddDate(0, 0, -10)
+	t40 := now.AddDate(0, 0, -40) // outside 30d window
+
+	d0, d5, d10, d40 := t0.Format("2006-01-02"), t5.Format("2006-01-02"), t10.Format("2006-01-02"), t40.Format("2006-01-02")
+
+	// T-0: $5 routed - $2 promo = $3 net
+	exec(routed, "h0", "r0", "acct_a", "prepaid", d0, 5*usd, 5*usd, t0.Format(time.RFC3339Nano))
+	exec(promo, "acct_a", "r0", "routed", 5*usd, 2*usd, 3*usd, t0.Format(time.RFC3339Nano))
+
+	// T-5: $10 routed - $4 promo = $6 net; $3 media - $1 promo = $2 net; total $8 net
+	// Plus $7 routed 100% promo-funded -> $0 net; plus $9 excluded account -> excluded; plus $6 allowance -> excluded.
+	exec(routed, "h5a", "r5a", "acct_a", "prepaid", d5, 10*usd, 10*usd, t5.Format(time.RFC3339Nano))
+	exec(promo, "acct_a", "r5a", "routed", 10*usd, 4*usd, 6*usd, t5.Format(time.RFC3339Nano))
+	exec(media, "m5", "mr5", "acct_b", d5, 3*usd, 3*usd, 3*usd, 3*usd, t5.Format(time.RFC3339Nano))
+	exec(promo, "acct_b", "mr5", "media", 3*usd, usd, 2*usd, t5.Format(time.RFC3339Nano))
+	exec(routed, "h5b", "r5b", "acct_a", "prepaid", d5, 7*usd, 7*usd, t5.Format(time.RFC3339Nano))
+	exec(promo, "acct_a", "r5b", "routed", 7*usd, 7*usd, 0, t5.Format(time.RFC3339Nano))
+	exec(routed, "h5x", "r5x", "acct_internal", "prepaid", d5, 9*usd, 9*usd, t5.Format(time.RFC3339Nano))
+	exec(routed, "h5f", "r5f", "acct_a", "allowance", d5, 6*usd, 6*usd, t5.Format(time.RFC3339Nano))
+
+	// T-10: $4 routed (no promo) = $4 net
+	exec(routed, "h10", "r10", "acct_b", "prepaid", d10, 4*usd, 4*usd, t10.Format(time.RFC3339Nano))
+
+	// T-40: outside days=30 window
+	exec(routed, "h40", "r40", "acct_b", "prepaid", d40, 20*usd, 20*usd, t40.Format(time.RFC3339Nano))
+
+	resp := requestExplorer(t, h, http.MethodGet, "/admin/explorer/sales?days=30&spend_hours=24&exclude_account=acct_internal", "operator-key")
+	if resp.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", resp.Code, resp.Body.String())
+	}
+	body := decodeObject(t, resp)
+	byDay := map[string]float64{}
+	for _, raw := range body["daily_spend"].([]any) {
+		m := raw.(map[string]any)
+		byDay[m["day"].(string)] = m["credits"].(float64)
+	}
+	want := map[string]float64{
+		d10: float64(4 * usd),
+		d5:  float64(8 * usd),
+		d0:  float64(3 * usd),
+	}
+	if len(byDay) != len(want) {
+		t.Fatalf("daily_spend=%v want %v", byDay, want)
+	}
+	for d, w := range want {
+		if byDay[d] != w {
+			t.Fatalf("daily_spend[%s]=%v want %v (all=%v)", d, byDay[d], w, byDay)
+		}
+	}
+
+	// Verify routed_billing_charges uses idx_routed_charges_charged_at (no full table scan).
+	rows, err := db.QueryContext(ctx, `EXPLAIN QUERY PLAN
+		SELECT substr(r.charged_at, 1, 10) AS day,
+		       MAX(r.gross_credits - COALESCE(p.promo_credits, 0), 0) AS credits,
+		       r.account_id
+		FROM routed_billing_charges r
+		LEFT JOIN promo_credit_charges p
+		  ON p.account_id = r.account_id AND p.request_id = r.request_id AND p.source_type = 'routed'
+		WHERE r.funding = 'prepaid' AND r.charged_at >= ?`, d10)
+	if err != nil {
+		t.Fatalf("explain: %v", err)
+	}
+	defer rows.Close()
+	var planLines []string
+	for rows.Next() {
+		var id, parent, notused int
+		var detail string
+		if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+			t.Fatal(err)
+		}
+		planLines = append(planLines, detail)
+	}
+	plan := strings.Join(planLines, "\n")
+	if !strings.Contains(plan, "idx_routed_charges_charged_at") {
+		t.Fatalf("daily_spend routed branch did not use idx_routed_charges_charged_at:\n%s", plan)
 	}
 }

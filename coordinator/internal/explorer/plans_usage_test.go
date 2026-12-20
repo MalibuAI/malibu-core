@@ -113,7 +113,7 @@ func TestPlansUsageExport(t *testing.T) {
 		if got[k] == nil {
 			got[k] = map[string]float64{}
 		}
-		for _, f := range []string{"requests", "prompt_tokens", "cached_prompt_tokens", "completion_tokens", "gross_credits"} {
+		for _, f := range []string{"requests", "prompt_tokens", "cached_prompt_tokens", "completion_tokens", "gross_credits", "net_cash_credits"} {
 			got[k][f] += m[f].(float64)
 		}
 	}
@@ -126,9 +126,9 @@ func TestPlansUsageExport(t *testing.T) {
 		}
 	}
 	check(key{2, 1}, map[string]float64{"requests": 2, "prompt_tokens": 1500, "cached_prompt_tokens": 400, "completion_tokens": 150})
-	check(key{2, 0}, map[string]float64{"requests": 1, "gross_credits": float64(3 * usd)})
-	check(key{1, 0}, map[string]float64{"requests": 2, "prompt_tokens": 2300, "gross_credits": float64(4 * usd)})
-	check(key{3, 0}, map[string]float64{"requests": 1, "prompt_tokens": 100, "gross_credits": float64(usd)})
+	check(key{2, 0}, map[string]float64{"requests": 1, "gross_credits": float64(3 * usd), "net_cash_credits": float64(3 * usd)})
+	check(key{1, 0}, map[string]float64{"requests": 2, "prompt_tokens": 2300, "gross_credits": float64(4 * usd), "net_cash_credits": float64(4 * usd)})
+	check(key{3, 0}, map[string]float64{"requests": 1, "prompt_tokens": 100, "gross_credits": float64(usd), "net_cash_credits": float64(usd)})
 	if _, ok := got[key{3, 1}]; ok {
 		t.Fatalf("credit plan exported an Unlimited-covered row: %v", got)
 	}
@@ -355,5 +355,61 @@ func TestPlansUsageDropsAccountWithUnparseableEvent(t *testing.T) {
 	}
 	if body["skipped_events"] != float64(2) {
 		t.Fatalf("skipped_events=%v want 2", body["skipped_events"])
+	}
+}
+
+func TestPlansUsageNetsPromoCreditsOutOfCashRevenue(t *testing.T) {
+	h, db := newTestExplorer(t, nil)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := db.ExecContext(ctx, q, args...); err != nil {
+			t.Fatalf("exec: %v\n%s", err, q)
+		}
+	}
+	subAt := now.Add(-3 * 24 * time.Hour)
+	useAt := now.Add(-24 * time.Hour)
+	useDay := useAt.Format("2006-01-02")
+
+	exec(`INSERT INTO plan_events (account_id, event_type, tier, price_credits, committed_credits, created_at_utc)
+		VALUES ('acct_promo', 'subscribe', 'builder', ?, ?, ?)`, 19*usd, 19*usd, subAt.Format(time.RFC3339Nano))
+
+	ch := `INSERT INTO routed_billing_charges (hold_id, request_id, account_id, model, normalized_model, funding, day,
+		prompt_tokens, completion_tokens, cached_prompt_tokens, prompt_rate_per_mtok, prompt_cache_hit_rate_per_mtok,
+		completion_rate_per_mtok, global_multiplier_ppm, gross_credits, operator_credits, settle_reason, charged_at, unlimited_applied)
+		VALUES (?, ?, 'acct_promo', 'm', 'zai/glm-x', ?, ?, 1000, 500, 0, 1000000, 0, 2000000, 1000000, ?, ?, 'ok', ?, 0)`
+	promo := `INSERT INTO promo_credit_charges (account_id, request_id, source_type, gross_credits, promo_credits, usdc_credits, created_at_utc)
+		VALUES ('acct_promo', ?, 'routed', ?, ?, ?, ?)`
+
+	// 1. Partially promo-funded: $4 gross, $1.50 promo -> $2.50 net cash
+	exec(ch, "hp1", "rp1", "prepaid", useDay, 4*usd, 4*usd, useAt.Format(time.RFC3339Nano))
+	exec(promo, "rp1", 4*usd, usd+usd/2, 2*usd+usd/2, useAt.Format(time.RFC3339Nano))
+	// 2. 100% promo-funded: $2 gross, $2 promo -> $0 net cash
+	exec(ch, "hp2", "rp2", "prepaid", useDay, 2*usd, 2*usd, useAt.Format(time.RFC3339Nano))
+	exec(promo, "rp2", 2*usd, 2*usd, 0, useAt.Format(time.RFC3339Nano))
+	// 3. 100% cash-funded: $3 gross, no promo -> $3 net cash
+	exec(ch, "hp3", "rp3", "prepaid", useDay, 3*usd, 3*usd, useAt.Format(time.RFC3339Nano))
+	// 4. Allowance-funded: $5 gross -> $0 gross_credits, $0 net_cash_credits
+	exec(ch, "hp4", "rp4", "allowance", useDay, 5*usd, 5*usd, useAt.Format(time.RFC3339Nano))
+
+	resp := requestExplorer(t, h, http.MethodGet, "/admin/explorer/plans-usage", "operator-key")
+	if resp.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", resp.Code, resp.Body.String())
+	}
+	body := decodeObject(t, resp)
+	usage := body["usage"].([]any)
+	if len(usage) != 1 {
+		t.Fatalf("usage=%v want 1 grouped row", usage)
+	}
+	row := usage[0].(map[string]any)
+	if row["gross_credits"] != float64(9*usd) {
+		t.Fatalf("gross_credits=%v want %v", row["gross_credits"], float64(9*usd))
+	}
+	if row["net_cash_credits"] != float64(5*usd+usd/2) {
+		t.Fatalf("net_cash_credits=%v want %v", row["net_cash_credits"], float64(5*usd+usd/2))
+	}
+	if row["requests"] != float64(4) {
+		t.Fatalf("requests=%v want 4", row["requests"])
 	}
 }

@@ -252,8 +252,9 @@ x-malibu-templates:
     # webhook URL and its HMAC secret come from the encrypted env (required on
     # the gateway service below). The agent token is the narrow support-bot
     # credential: it cannot act as operator, close or reopen tickets, clear
-    # human_only, or send reply emails. New tickets start in agent_copilot
-    # (the bot drafts, a human approves).
+    # human_only, or send reply emails. New tickets start in agent_copilot;
+    # the gateway only blocks agent replies on human_only or escalated
+    # tickets, so draft-then-approve is enforced by the support bot's mode.
     support:
       webhook_url: env:MALIBU_SUPPORT_WEBHOOK_URL
       webhook_secret: env:MALIBU_SUPPORT_WEBHOOK_SECRET

@@ -1451,7 +1451,7 @@ func (s *Server) dispatchSingleModelChat(
 		s.forwardStreamingChatWithPolicy(w, r, resp, subject, promptEstimate, maxUsageTokens, maxTokens, model, poolID, retryExhausted, priorProviderDispatch, deadlines, structuredStreaming, window, timing, p)
 		return
 	}
-	s.forwardNonStreamingChatWithPolicy(w, r, resp, subject, promptEstimate, maxUsageTokens, maxTokens, model, poolID, retryExhausted, priorProviderDispatch, window, p)
+	s.forwardNonStreamingChatWithPolicy(w, r, resp, subject, promptEstimate, maxUsageTokens, maxTokens, model, poolID, retryExhausted, priorProviderDispatch, window, timing, p)
 }
 
 func (s *Server) doCoordinatorChatWithRetry(upCtx context.Context, r *http.Request, accountID string, buildUpReq func() (*http.Request, error)) (*http.Response, bool, bool, error) {
@@ -1655,10 +1655,10 @@ func (b *coord503PrefixErrBody) Read(p []byte) (int, error) {
 func (b *coord503PrefixErrBody) Close() error { return nil }
 
 func (s *Server) forwardNonStreamingChat(w http.ResponseWriter, r *http.Request, resp *http.Response, subject usageSubject, promptEstimate, maxUsageTokens, maxTokens int64, model, poolID string, retryExhausted, priorProviderDispatch bool, window string) {
-	s.forwardNonStreamingChatWithPolicy(w, r, resp, subject, promptEstimate, maxUsageTokens, maxTokens, model, poolID, retryExhausted, priorProviderDispatch, window, s.policy())
+	s.forwardNonStreamingChatWithPolicy(w, r, resp, subject, promptEstimate, maxUsageTokens, maxTokens, model, poolID, retryExhausted, priorProviderDispatch, window, nil, s.policy())
 }
 
-func (s *Server) forwardNonStreamingChatWithPolicy(w http.ResponseWriter, r *http.Request, resp *http.Response, subject usageSubject, promptEstimate, maxUsageTokens, maxTokens int64, model, poolID string, retryExhausted, priorProviderDispatch bool, window string, p *RuntimePolicy) {
+func (s *Server) forwardNonStreamingChatWithPolicy(w http.ResponseWriter, r *http.Request, resp *http.Response, subject usageSubject, promptEstimate, maxUsageTokens, maxTokens int64, model, poolID string, retryExhausted, priorProviderDispatch bool, window string, timing *gatewayPhaseTiming, p *RuntimePolicy) {
 	if p == nil {
 		p = s.policy()
 	}
@@ -1852,6 +1852,9 @@ func (s *Server) forwardNonStreamingChatWithPolicy(w http.ResponseWriter, r *htt
 	}
 	w.Header().Set("Content-Type", contentTypeOrJSON(resp.Header))
 	maybeSetPrivacySuccessHeaders(w, r)
+	if shouldEmitServerTiming(r) {
+		setFleetServerTiming(w.Header(), timing, s.now())
+	}
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(body)
 }
@@ -1951,6 +1954,9 @@ func (s *Server) forwardStreamingChatWithPolicy(w http.ResponseWriter, r *http.R
 	w.Header().Set("Cache-Control", "no-store, no-cache, no-transform")
 	w.Header().Set("X-Accel-Buffering", "no")
 	maybeSetPrivacySuccessHeaders(w, r)
+	if shouldEmitServerTiming(r) {
+		setFleetServerTiming(w.Header(), timing, s.now())
+	}
 	w.WriteHeader(http.StatusOK)
 	flusher, _ := w.(http.Flusher)
 	wholesale := s.isWholesaleAccountWithPolicy(subject.AccountID, p)

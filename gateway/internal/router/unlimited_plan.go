@@ -431,6 +431,11 @@ func (u *unlimitedSlots) enterPaceWait(accountID string) (func(), bool) {
 // to maxWait or until ctx ends (up to unlimitedMaxWaitersPerAccount waiters);
 // otherwise it fails at once.
 func (u *unlimitedSlots) acquire(ctx context.Context, accountID string, limit int, wait bool, maxWait time.Duration) (func(), bool) {
+	release, _, ok := u.acquireWithRemaining(ctx, accountID, limit, wait, maxWait)
+	return release, ok
+}
+
+func (u *unlimitedSlots) acquireWithRemaining(ctx context.Context, accountID string, limit int, wait bool, maxWait time.Duration) (func(), int, bool) {
 	if limit < 1 {
 		limit = unlimitedSlotsPerSeat
 	} else if limit > unlimitedSlotsPerAccount {
@@ -453,13 +458,14 @@ func (u *unlimitedSlots) acquire(ctx context.Context, accountID string, limit in
 	u.mu.Lock()
 	if a.inUse < limit {
 		a.inUse++
+		rem := max(0, limit-a.inUse)
 		u.mu.Unlock()
-		return release, true
+		return release, rem, true
 	}
 	if !wait || maxWait <= 0 || a.waiters >= unlimitedMaxWaitersPerAccount {
 		u.mu.Unlock()
 		u.unref(accountID, a)
-		return nil, false
+		return nil, 0, false
 	}
 	a.waiters++
 	u.mu.Unlock()
@@ -469,9 +475,10 @@ func (u *unlimitedSlots) acquire(ctx context.Context, accountID string, limit in
 		u.mu.Lock()
 		if a.inUse < limit {
 			a.inUse++
+			rem := max(0, limit-a.inUse)
 			a.waiters--
 			u.mu.Unlock()
-			return release, true
+			return release, rem, true
 		}
 		if a.wake == nil {
 			a.wake = make(chan struct{})
@@ -490,7 +497,7 @@ func (u *unlimitedSlots) acquire(ctx context.Context, accountID string, limit in
 	a.waiters--
 	u.mu.Unlock()
 	u.unref(accountID, a)
-	return nil, false
+	return nil, 0, false
 }
 
 // inFlight reports the account's occupied Unlimited slots (tests).

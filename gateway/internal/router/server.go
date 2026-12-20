@@ -3821,6 +3821,9 @@ func copyCleanHeadersFiltered(dst, src http.Header, allowReceipt bool, allowPool
 		if isGatewayOwnedRateLimitHeader(key) {
 			continue
 		}
+		if strings.EqualFold(key, "Server-Timing") {
+			continue
+		}
 		if isGatewayOwnedCorrelationHeader(key) {
 			continue
 		}

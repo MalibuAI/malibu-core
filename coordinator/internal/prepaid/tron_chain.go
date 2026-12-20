@@ -63,6 +63,7 @@ type tronTransactionInfo struct {
 // TRC-20 deposit verification and optional candidate discovery.
 type tronChain interface {
 	GetNowBlock(ctx context.Context) (uint64, error)
+	GetNowBlockTimestampMs(ctx context.Context) (int64, error)
 	GetTransactionByID(ctx context.Context, txid string) (*tronTransaction, error)
 	GetTransactionInfoByID(ctx context.Context, txid string) (*tronTransactionInfo, error)
 	ListRecentTRC20To(ctx context.Context, tronAddress, usdtContract string, limit int) ([]string, error)
@@ -155,6 +156,24 @@ func (c *httpTronRPCClient) GetNowBlock(ctx context.Context) (uint64, error) {
 	return resp.BlockHeader.RawData.Number, nil
 }
 
+func (c *httpTronRPCClient) GetNowBlockTimestampMs(ctx context.Context) (int64, error) {
+	var resp struct {
+		BlockHeader struct {
+			RawData struct {
+				Number    uint64 `json:"number"`
+				Timestamp int64  `json:"timestamp"`
+			} `json:"raw_data"`
+		} `json:"block_header"`
+	}
+	if _, err := c.doJSON(ctx, http.MethodPost, "/wallet/getnowblock", map[string]any{}, &resp); err != nil {
+		return 0, err
+	}
+	if resp.BlockHeader.RawData.Number == 0 || resp.BlockHeader.RawData.Timestamp <= 0 {
+		return 0, errors.New("tron rpc returned empty block header timestamp")
+	}
+	return resp.BlockHeader.RawData.Timestamp, nil
+}
+
 func (c *httpTronRPCClient) GetTransactionByID(ctx context.Context, txid string) (*tronTransaction, error) {
 	var resp tronTransaction
 	if _, err := c.doJSON(ctx, http.MethodPost, "/wallet/gettransactionbyid", map[string]string{"value": txid}, &resp); err != nil {
@@ -219,13 +238,14 @@ func (c *httpTronRPCClient) ListRecentTRC20To(ctx context.Context, tronAddress, 
 }
 
 type tronTransferVerification struct {
-	fromTronAddr  string
-	amountCredits int64
-	blockNumber   uint64
-	confirmations uint64
-	final         bool
-	retryable     bool
-	err           error
+	fromTronAddr     string
+	amountCredits    int64
+	blockNumber      uint64
+	blockTimestampMs int64
+	confirmations    uint64
+	final            bool
+	retryable        bool
+	err              error
 }
 
 // verifyTronTRC20Tx verifies txid across ALL configured Tron RPC endpoints
@@ -262,11 +282,12 @@ func verifyTronTRC20Tx(
 	}
 
 	var (
-		firstOK       bool
-		fromHex20     string
-		amountCredits int64
-		blockNumber   uint64
-		minConfs      uint64
+		firstOK          bool
+		fromHex20        string
+		amountCredits    int64
+		blockNumber      uint64
+		blockTimestampMs int64
+		minConfs         uint64
 	)
 
 	for i, rpc := range rpcs {
@@ -282,7 +303,7 @@ func verifyTronTRC20Tx(
 		if err != nil {
 			return tronTransferVerification{retryable: true, err: err}
 		}
-		if tx == nil || info == nil || info.BlockNumber == 0 {
+		if tx == nil || info == nil || info.BlockNumber == 0 || info.BlockTimeStamp <= 0 {
 			return tronTransferVerification{final: false, retryable: true}
 		}
 		if !strings.EqualFold(tx.TxID, txid) || !strings.EqualFold(info.ID, txid) {
@@ -297,13 +318,13 @@ func verifyTronTRC20Tx(
 		}
 		senderHex20, amt, ok := parseTronTRC20Transfer(tx, info, usdtHex20, targetHex20)
 		if i == 0 {
-			firstOK, fromHex20, amountCredits, blockNumber, minConfs = ok, senderHex20, amt, info.BlockNumber, confs
+			firstOK, fromHex20, amountCredits, blockNumber, blockTimestampMs, minConfs = ok, senderHex20, amt, info.BlockNumber, info.BlockTimeStamp, confs
 			continue
 		}
 		if confs < minConfs {
 			minConfs = confs
 		}
-		if ok != firstOK || info.BlockNumber != blockNumber || (ok && (senderHex20 != fromHex20 || amt != amountCredits)) {
+		if ok != firstOK || info.BlockNumber != blockNumber || info.BlockTimeStamp != blockTimestampMs || (ok && (senderHex20 != fromHex20 || amt != amountCredits)) {
 			return tronTransferVerification{
 				blockNumber: blockNumber,
 				final:       false,
@@ -343,12 +364,13 @@ func verifyTronTRC20Tx(
 		}
 	}
 	return tronTransferVerification{
-		fromTronAddr:  fromBase58,
-		amountCredits: amountCredits,
-		blockNumber:   blockNumber,
-		confirmations: minConfs,
-		final:         true,
-		retryable:     false,
+		fromTronAddr:     fromBase58,
+		amountCredits:    amountCredits,
+		blockNumber:      blockNumber,
+		blockTimestampMs: blockTimestampMs,
+		confirmations:    minConfs,
+		final:            true,
+		retryable:        false,
 	}
 }
 

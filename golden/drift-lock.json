@@ -49,7 +49,7 @@
     },
     "inference-loop": {
       "spec_file": "golden/specs/inference-loop.spec.json",
-      "spec_sha256": "edcce495d4d195b2d216c6b8fcc7cba1f482a47313ddde72dc1eddb735b20819",
+      "spec_sha256": "5568e21db18cef01221033d6efa3955f8bfb9ba0c3dd74be7442a7a0fe8d21b1",
       "broken_config": "golden/specs/inference-loop.broken.json",
       "broken_sha256": "0ba5b48555a47736c33debbe97ed2f4d5442b17fba102ee49ab0c6e1b8cf7ae8",
       "modeled_files": [
@@ -115,9 +115,9 @@
     },
     "billing-settlement": {
       "spec_file": "golden/specs/billing-settlement.spec.json",
-      "spec_sha256": "3ed44cfeeb6f283646b6d292ad7dc497ba3a91dc344d10eba701afaff71c1856",
+      "spec_sha256": "8e08731cd1114dc767762cff355b55b5d39a8b6723b918cec17942f1403390b1",
       "broken_config": "golden/specs/billing-settlement.broken.json",
-      "broken_sha256": "20343bcbb7c0b71e5ec8601ac1415518d5c352d2b6ed64f22463cc282287ba10",
+      "broken_sha256": "9fd1a2f9ee997b814623b01f27944daa775034cda1680f59fc45eebf231c306a",
       "modeled_files": [
         "coordinator/internal/billing/affiliate.go",
         "coordinator/internal/billing/affiliate_wallet.go",
@@ -245,7 +245,7 @@
     },
     "seller-ledger": {
       "spec_file": "golden/specs/seller-ledger.spec.json",
-      "spec_sha256": "6e316b5c0be463ae316f7bb3e99465db817cbac918dc461414807f1d57230b1a",
+      "spec_sha256": "ad1d1438f51dc98d8f3a82d582358f02253b20fa38566b16dc5cc9921f3e88c3",
       "broken_config": "golden/specs/seller-ledger.broken.json",
       "broken_sha256": "42f0069d07e611d4c4266ff2ec68bfaa4493566e4d002047f9eae6ecd8a90c78",
       "modeled_files": [
@@ -270,7 +270,7 @@
     },
     "unlimited-plan": {
       "spec_file": "golden/specs/unlimited-plan.spec.json",
-      "spec_sha256": "e36a2009942f08bc19b818678ac525d5626f013e7198f6baefb167bde780995b",
+      "spec_sha256": "37165bbb7f938beeaae6e02fa04b0ab4ad49122346d2f40df052f7c159ab8ad3",
       "broken_config": "golden/specs/unlimited-plan.broken.json",
       "broken_sha256": "b42a6c7887774df61a71f750d8264a414e17521a2342649e735744f926bc7eee",
       "modeled_files": [

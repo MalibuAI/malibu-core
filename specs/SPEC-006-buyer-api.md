@@ -1,7 +1,9 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.159 (2026-12-20, Unlimited Plan promo validation route and checkout promo_code)
+**Version:** 0.9.160 (2026-12-20, Multi-rail PAYG crypto promo claim routes)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.54, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.160 (2026-12-20):** Adds `POST /v1/promos/claim`, `GET /v1/promos/active`, and `DELETE /v1/promos/claim/{claim_id}` proxying to coordinator `/internal/promos/{claim,active,claim/{claim_id}}` through the shared `proxyPromoRequest` path (`no-store`, `rejectEphemeralTokensForBilling`, `verifiedSignInGate` returning `403 promo_signin_required` for keyless/instant-signup accounts, 4 KiB body cap on POST, safe `[A-Za-z0-9_-]{1,64}` `claim_id` check on DELETE, and per-IP 20 RPM + per-account 10 RPM rate limits via `programRateLimiter()`). `POST /v1/promos/validate` now forwards `applies_to: "payg_topup"` payloads (`rail`, `amount_credits`/`amount_usd`). Deploy coordinator before gateway.
 
 **Change log v0.9.159 (2026-12-20):** Adds `POST /v1/promos/validate` (proxying to coordinator `/internal/promos/validate` with `no-store`, `rejectEphemeralTokensForBilling`, generalized `verifiedSignInGate` returning `403 promo_signin_required` for keyless/instant-signup accounts lacking a recoverable GitHub/Google/wallet identity, 4 KiB body cap, and per-IP 20 RPM + per-account 10 RPM rate limits via `programRateLimiter()`). `POST /v1/plans/unlimited/checkout` passes optional `promo_code` and `Idempotency-Key` through to the coordinator and returns structured `promo_*` errors directly. Deploy coordinator before gateway.
 

@@ -137,3 +137,179 @@ func TestPromosAdminAndInternalValidate(t *testing.T) {
 		t.Fatalf("nil verifier create status=%d body=%s want 503", rec.Code, rec.Body.String())
 	}
 }
+
+type stubCryptoAnchor struct {
+	block     uint64
+	tronTSMs  int64
+	baseCalls int
+	tronCalls int
+	err       error
+}
+
+func (s *stubCryptoAnchor) CurrentBaseBlockNumber(context.Context) (uint64, error) {
+	s.baseCalls++
+	return s.block, s.err
+}
+
+func (s *stubCryptoAnchor) CurrentTronBlockTimestampMs(context.Context) (int64, error) {
+	s.tronCalls++
+	return s.tronTSMs, s.err
+}
+
+func TestPromosPaygAdminValidateClaimActiveCancel(t *testing.T) {
+	store := openTestBillingStore(t)
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+
+	// PAYG crypto promo creates cleanly WITHOUT a Stripe CouponVerifier.
+	adminH := NewPromosAdminHandler(PromosAdminDeps{
+		OperatorKey: "op-secret", Store: store,
+		Logger: zerolog.Nop(), Now: func() time.Time { return now },
+	})
+	req := httptest.NewRequest(http.MethodPost, "/admin/promos", bytes.NewBufferString(`{
+		"code":"crypto20",
+		"kind":"bonus_percent",
+		"applies_to":"payg_topup",
+		"allowed_rails":"base_usdc,tron_trc20",
+		"bonus_bps":2000,
+		"min_deposit_credits":10000000,
+		"max_bonus_credits":25000000
+	}`))
+	req.Header.Set("Authorization", "Bearer op-secret")
+	rec := httptest.NewRecorder()
+	adminH.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("payg admin create status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	anchor := &stubCryptoAnchor{block: 123456, tronTSMs: now.Add(5 * time.Second).UnixMilli()}
+	intH := NewPromosInternalHandler(PromosInternalDeps{
+		GatewayServiceToken: "gw-token", Store: store,
+		CryptoAnchor: anchor,
+		Logger:       zerolog.Nop(), Now: func() time.Time { return now },
+	})
+
+	// Validate with amount_usd.
+	req = httptest.NewRequest(http.MethodPost, "/internal/promos/validate", bytes.NewBufferString(`{"code":"crypto20","applies_to":"payg_topup","rail":"base_usdc","amount_usd":"20"}`))
+	req.Header.Set("Authorization", "Bearer gw-token")
+	req.Header.Set(AccountIDHeader, "acct_p1")
+	rec = httptest.NewRecorder()
+	intH.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !bytes.Contains(rec.Body.Bytes(), []byte(`"bonus_credits":4000000`)) {
+		t.Fatalf("payg validate amount_usd status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Below minimum deposit returns 400 promo_min_deposit_not_met.
+	req = httptest.NewRequest(http.MethodPost, "/internal/promos/validate", bytes.NewBufferString(`{"code":"crypto20","applies_to":"payg_topup","rail":"base_usdc","amount_credits":5000000}`))
+	req.Header.Set("Authorization", "Bearer gw-token")
+	req.Header.Set(AccountIDHeader, "acct_p1")
+	rec = httptest.NewRecorder()
+	intH.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest || !bytes.Contains(rec.Body.Bytes(), []byte("promo_min_deposit_not_met")) {
+		t.Fatalf("below min status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Claim on base_usdc fails closed (503) when CryptoAnchor is nil.
+	noAnchorH := NewPromosInternalHandler(PromosInternalDeps{
+		GatewayServiceToken: "gw-token", Store: store,
+		Logger: zerolog.Nop(), Now: func() time.Time { return now },
+	})
+	req = httptest.NewRequest(http.MethodPost, "/internal/promos/claim", bytes.NewBufferString(`{"code":"crypto20","rail":"base_usdc"}`))
+	req.Header.Set("Authorization", "Bearer gw-token")
+	req.Header.Set(AccountIDHeader, "acct_p1")
+	rec = httptest.NewRecorder()
+	noAnchorH.ServeHTTP(rec, req)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("nil anchor base claim status=%d body=%s want 503", rec.Code, rec.Body.String())
+	}
+
+	// Claim on base_usdc with anchor returns 201 and base_from_block.
+	req = httptest.NewRequest(http.MethodPost, "/internal/promos/claim", bytes.NewBufferString(`{"code":"crypto20","rail":"base_usdc"}`))
+	req.Header.Set("Authorization", "Bearer gw-token")
+	req.Header.Set(AccountIDHeader, "acct_p1")
+	rec = httptest.NewRecorder()
+	intH.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated || !bytes.Contains(rec.Body.Bytes(), []byte(`"base_from_block":123456`)) {
+		t.Fatalf("base claim status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var claimed struct {
+		ClaimID string `json:"claim_id"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &claimed); err != nil || claimed.ClaimID == "" {
+		t.Fatalf("decode claim: %v body=%s", err, rec.Body.String())
+	}
+
+	// Invalid promo code fails in DB pre-check WITHOUT calling Base/Tron RPC anchors.
+	beforeBaseCalls := anchor.baseCalls
+	req = httptest.NewRequest(http.MethodPost, "/internal/promos/claim", bytes.NewBufferString(`{"code":"NOPE99","rail":"base_usdc"}`))
+	req.Header.Set("Authorization", "Bearer gw-token")
+	req.Header.Set(AccountIDHeader, "acct_p1")
+	rec = httptest.NewRecorder()
+	intH.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest || anchor.baseCalls != beforeBaseCalls {
+		t.Fatalf("invalid claim status=%d baseCalls=%d (before=%d) body=%s", rec.Code, anchor.baseCalls, beforeBaseCalls, rec.Body.String())
+	}
+
+	// Claim on tron_trc20 fails closed (503) when CryptoAnchor is nil.
+	req = httptest.NewRequest(http.MethodPost, "/internal/promos/claim", bytes.NewBufferString(`{"code":"crypto20","rail":"tron_trc20"}`))
+	req.Header.Set("Authorization", "Bearer gw-token")
+	req.Header.Set(AccountIDHeader, "acct_p1")
+	rec = httptest.NewRecorder()
+	noAnchorH.ServeHTTP(rec, req)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("nil anchor tron claim status=%d body=%s want 503", rec.Code, rec.Body.String())
+	}
+
+	// Claim on tron_trc20 anchors to max(now.UnixMilli(), CurrentTronBlockTimestampMs).
+	req = httptest.NewRequest(http.MethodPost, "/internal/promos/claim", bytes.NewBufferString(`{"code":"crypto20","rail":"tron_trc20"}`))
+	req.Header.Set("Authorization", "Bearer gw-token")
+	req.Header.Set(AccountIDHeader, "acct_p1")
+	rec = httptest.NewRecorder()
+	intH.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated || anchor.tronCalls != 1 {
+		t.Fatalf("tron claim status=%d tronCalls=%d body=%s", rec.Code, anchor.tronCalls, rec.Body.String())
+	}
+	var tronClaim struct {
+		TronCreatedAtMs int64 `json:"tron_created_at_ms"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &tronClaim); err != nil || tronClaim.TronCreatedAtMs != anchor.tronTSMs {
+		t.Fatalf("tron anchor=%d want %d (err=%v)", tronClaim.TronCreatedAtMs, anchor.tronTSMs, err)
+	}
+
+	// Malformed claim_id rejected with 400 at coordinator internal API.
+	req = httptest.NewRequest(http.MethodDelete, "/internal/promos/claim/bad!id", nil)
+	req.Header.Set("Authorization", "Bearer gw-token")
+	req.Header.Set(AccountIDHeader, "acct_p1")
+	rec = httptest.NewRecorder()
+	intH.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("malformed internal claim_id status=%d want 400 body=%s", rec.Code, rec.Body.String())
+	}
+
+	// GET active returns both claims.
+	req = httptest.NewRequest(http.MethodGet, "/internal/promos/active", nil)
+	req.Header.Set("Authorization", "Bearer gw-token")
+	req.Header.Set(AccountIDHeader, "acct_p1")
+	rec = httptest.NewRecorder()
+	intH.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !bytes.Contains(rec.Body.Bytes(), []byte(claimed.ClaimID)) {
+		t.Fatalf("active status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// DELETE claim cancels it; repeat returns 404 promo_claim_not_found.
+	req = httptest.NewRequest(http.MethodDelete, "/internal/promos/claim/"+claimed.ClaimID, nil)
+	req.Header.Set("Authorization", "Bearer gw-token")
+	req.Header.Set(AccountIDHeader, "acct_p1")
+	rec = httptest.NewRecorder()
+	intH.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !bytes.Contains(rec.Body.Bytes(), []byte(`"cancelled":true`)) {
+		t.Fatalf("delete claim status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	req = httptest.NewRequest(http.MethodDelete, "/internal/promos/claim/"+claimed.ClaimID, nil)
+	req.Header.Set("Authorization", "Bearer gw-token")
+	req.Header.Set(AccountIDHeader, "acct_p1")
+	rec = httptest.NewRecorder()
+	intH.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotFound || !bytes.Contains(rec.Body.Bytes(), []byte("promo_claim_not_found")) {
+		t.Fatalf("repeat delete claim status=%d body=%s", rec.Code, rec.Body.String())
+	}
+}

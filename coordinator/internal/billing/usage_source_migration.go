@@ -99,7 +99,15 @@ func (s *Store) ensureSettlementAttemptOutputUsageSourceVocabulary(ctx context.C
 // promo_redemptions rows. A contract-14 binary classifies invoices strictly by
 // amount_cents == list price and does not enforce promo redemptions. Recorded
 // lazily on the first discounted invoice, not when the empty tables are created.
-const billingCompatContract = billingCompatContractPromoCodes
+// 16 = Promo Codes Phase 2A: PAYG crypto promo codes grant promo_credit_events
+// with source = 'promo_code' and record promo_crypto_claims / bonus_credits.
+// A contract-15 binary does not recognize 'promo_code' promo_credit_events rows
+// (promo_crypto_claims is unreferenced by contract 15). Recorded lazily on the
+// first PAYG promo credit grant, not when empty tables or widened CHECKs are applied.
+const billingCompatContract = billingCompatContractPaygPromos
+
+// billingCompatContractPaygPromos is contract 16 (PAYG crypto promo bonus credits).
+const billingCompatContractPaygPromos = 16
 
 // billingCompatContractPromoCodes is contract 15 (Unlimited promo codes).
 const billingCompatContractPromoCodes = 15

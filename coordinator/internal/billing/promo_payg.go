@@ -283,7 +283,7 @@ func checkPaygPromoEligibilityTx(ctx context.Context, q allowanceDB, accountID, 
 	if err := checkPromoPartnerSelfRedeemTx(ctx, q, p, accountID, ""); err != nil {
 		return PromoCode{}, 0, err
 	}
-	totalUsed, acctUsed, err := countPromoUsageTx(ctx, q, p.Code, accountID, now, rail == PromoRailStripeCard)
+	totalUsed, acctUsed, err := countPromoUsageTx(ctx, q, p.Code, accountID, now, true)
 	if err != nil {
 		return PromoCode{}, 0, err
 	}
@@ -617,7 +617,7 @@ func settleCryptoDepositBonusesTx(
 				}
 			}
 			if eligible {
-				totalUsed, acctUsed, err := countPromoUsageTx(ctx, conn, p.Code, accountID, now, false)
+				totalUsed, acctUsed, err := countPromoUsageTx(ctx, conn, p.Code, accountID, now, true)
 				if err != nil {
 					return 0, err
 				}

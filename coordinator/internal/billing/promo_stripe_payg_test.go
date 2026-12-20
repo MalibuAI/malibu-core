@@ -581,3 +581,99 @@ VALUES ('acct_first_1', 'unlimited', 'subscribe', 'deepseek/deepseek-v4.1-flash'
 		t.Fatalf("unlimited plan fee must not unlock PAYG promo: n=%d err=%v", n, err)
 	}
 }
+
+func TestStripePaygPromo_ThreeDepositOverlapAndCrossRailD5Deferral(t *testing.T) {
+	_, store := newRequestAndBillingStores(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	cap5 := int64(5)
+	if _, err := store.CreatePromoCode(ctx, CreatePromoCodeInput{
+		Code: "MULTI20", Kind: PromoKindBonusPercent, AppliesTo: PromoAppliesToPaygTopUp,
+		AllowedRails: "stripe_card", BonusBps: 2000, MinDepositCredits: 20_000_000,
+		MaxBonusCredits: 10_000_000, MaxRedemptionsPerAccount: &cap5,
+	}, now); err != nil {
+		t.Fatalf("CreatePromoCode MULTI20: %v", err)
+	}
+	// Architect/Code/Security/Adversarial R2 counterexample:
+	// A($20, b=0) + B($20, b=0) -> spend $20 -> C($20, b=20) -> spend $20 (total $40).
+	// A and B unlock; C MUST stay pending until total spend reaches $60!
+	for _, pi := range []string{"pi_3d_a", "pi_3d_b"} {
+		if _, err := store.CreditStripeDeposit(ctx, StripeDepositInput{
+			EventID: "evt_" + pi, EventType: "payment_intent.succeeded", PaymentIntentID: pi,
+			AccountID: "acct_3d", StripeCustomerID: "cus_3d", Source: "checkout",
+			AmountCredits: 20_000_000, CardFingerprint: "fp_3d", PromoCode: "MULTI20",
+		}, now); err != nil {
+			t.Fatalf("deposit %s: %v", pi, err)
+		}
+	}
+	if _, err := store.db.ExecContext(ctx, `UPDATE prepaid_balances SET spent_credits = 20000000 WHERE account_id = 'acct_3d'`); err != nil {
+		t.Fatalf("spend 20M: %v", err)
+	}
+	if _, err := store.CreditStripeDeposit(ctx, StripeDepositInput{
+		EventID: "evt_pi_3d_c", EventType: "payment_intent.succeeded", PaymentIntentID: "pi_3d_c",
+		AccountID: "acct_3d", StripeCustomerID: "cus_3d", Source: "checkout",
+		AmountCredits: 20_000_000, CardFingerprint: "fp_3d", PromoCode: "MULTI20",
+	}, now.Add(time.Minute)); err != nil {
+		t.Fatalf("deposit C: %v", err)
+	}
+	if _, err := store.db.ExecContext(ctx, `UPDATE prepaid_balances SET spent_credits = 40000000 WHERE account_id = 'acct_3d'`); err != nil {
+		t.Fatalf("spend 40M: %v", err)
+	}
+	if n, err := store.UnlockPendingStripePromoGrants(ctx, 10, now.Add(25*time.Hour)); err != nil || n != 2 {
+		t.Fatalf("expected exactly 2 grants (A,B) to unlock on $40 spend, got n=%d err=%v", n, err)
+	}
+	var stC string
+	_ = store.db.QueryRowContext(ctx, `SELECT status FROM pending_promo_grants WHERE payment_intent_id = 'pi_3d_c'`).Scan(&stC)
+	if stC != "pending" {
+		t.Fatalf("grant C must stay pending on $40 spend (needs $60), got %q", stC)
+	}
+	if _, err := store.db.ExecContext(ctx, `UPDATE prepaid_balances SET spent_credits = 60000000 WHERE account_id = 'acct_3d'`); err != nil {
+		t.Fatalf("spend 60M: %v", err)
+	}
+	if n, err := store.UnlockPendingStripePromoGrants(ctx, 10, now.Add(25*time.Hour+11*time.Minute)); err != nil || n != 1 {
+		t.Fatalf("grant C must unlock once cumulative spend hits $60, got n=%d err=%v", n, err)
+	}
+
+	// Cross-rail D5: referral_first_deposit already granted caps Stripe unlock to max(promo, ref).
+	if _, err := store.CreditStripeDeposit(ctx, StripeDepositInput{
+		EventID: "evt_d5_cap", EventType: "payment_intent.succeeded", PaymentIntentID: "pi_d5_cap",
+		AccountID: "acct_d5_cap", StripeCustomerID: "cus_d5_cap", Source: "checkout",
+		AmountCredits: 25_000_000, CardFingerprint: "fp_d5_cap", PromoCode: "MULTI20",
+	}, now); err != nil {
+		t.Fatalf("deposit d5_cap: %v", err)
+	}
+	if err := store.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		_, err := grantPromoCreditsTx(ctx, conn, "acct_d5_cap", "referral_first_deposit", 2_000_000, "ref_bonus_d5", "{}", now.Add(time.Hour))
+		return err
+	}); err != nil {
+		t.Fatalf("seed ref bonus: %v", err)
+	}
+	if _, err := store.db.ExecContext(ctx, `UPDATE prepaid_balances SET spent_credits = 25000000 WHERE account_id = 'acct_d5_cap'`); err != nil {
+		t.Fatalf("spend d5_cap: %v", err)
+	}
+	if n, err := store.UnlockPendingStripePromoGrants(ctx, 10, now.Add(25*time.Hour)); err != nil || n != 1 {
+		t.Fatalf("unlock d5_cap: n=%d err=%v", n, err)
+	}
+	pBalD5, _ := store.PromoBalanceFor(ctx, "acct_d5_cap")
+	if pBalD5.GrantedCredits != 5_000_000 { // 2M ref + 3M net promo = 5M = max(5M, 2M)
+		t.Fatalf("expected total 5M (2M ref + 3M net promo), got %d", pBalD5.GrantedCredits)
+	}
+	// Cross-rail reserved check: multi-rail promo with pending Stripe grant blocks crypto validate.
+	if _, err := store.CreatePromoCode(ctx, CreatePromoCodeInput{
+		Code: "BOTH20", Kind: PromoKindBonusPercent, AppliesTo: PromoAppliesToPaygTopUp,
+		AllowedRails: "base_usdc,stripe_card", BonusBps: 2000, MinDepositCredits: 20_000_000,
+		MaxBonusCredits: 10_000_000,
+	}, now); err != nil {
+		t.Fatalf("CreatePromoCode BOTH20: %v", err)
+	}
+	if _, err := store.CreditStripeDeposit(ctx, StripeDepositInput{
+		EventID: "evt_both_s", EventType: "payment_intent.succeeded", PaymentIntentID: "pi_both_s",
+		AccountID: "acct_both", StripeCustomerID: "cus_both", Source: "checkout",
+		AmountCredits: 25_000_000, CardFingerprint: "fp_both", PromoCode: "BOTH20",
+	}, now); err != nil {
+		t.Fatalf("deposit BOTH20: %v", err)
+	}
+	if _, err := store.ValidatePaygPromo(ctx, "acct_both", "BOTH20", PromoRailBaseUSDC, 25_000_000, now.Add(time.Minute)); err != ErrPromoUsedUp {
+		t.Fatalf("crypto validate during Stripe pending hold: err=%v, want ErrPromoUsedUp", err)
+	}
+}

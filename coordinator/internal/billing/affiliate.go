@@ -1048,6 +1048,19 @@ SELECT referrer_account_id, blocked_reason, first_deposit_bonus_granted
 	if blockedReason != "" || granted == 1 {
 		return 0, false, nil
 	}
+	// D5 cross-rail non-stacking: defer referral first-deposit bonus while a
+	// first-purchase Stripe PAYG promo grant is inside its 24h Spend-to-Unlock hold.
+	var pendingFirstPromo int
+	if err := conn.QueryRowContext(ctx, `
+SELECT EXISTS(
+    SELECT 1 FROM pending_promo_grants
+     WHERE account_id = ? AND status = 'pending' AND is_first_purchase = 1
+)`, accountID).Scan(&pendingFirstPromo); err != nil {
+		return 0, false, fmt.Errorf("affiliate: check pending stripe promo: %w", err)
+	}
+	if pendingFirstPromo != 0 {
+		return 0, false, nil
+	}
 
 	// Re-check self-referral now that the buyer has funded from a real wallet.
 	reason, err := checkSelfReferralTx(ctx, conn, referrerID, accountID)

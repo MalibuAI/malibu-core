@@ -388,7 +388,9 @@ SELECT account_id FROM prepaid_payments WHERE tx_hash = ? LIMIT 1`, txHashKey).S
 			}
 			if in.Source == "checkout" && strings.TrimSpace(in.PromoCode) != "" {
 				var hasExistingGrant int
-				_ = conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pending_promo_grants WHERE payment_intent_id = ?)`, in.PaymentIntentID).Scan(&hasExistingGrant)
+				if gErr := conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pending_promo_grants WHERE payment_intent_id = ?)`, in.PaymentIntentID).Scan(&hasExistingGrant); gErr != nil {
+					return fmt.Errorf("prepaid stripe: check existing grant: %w", gErr)
+				}
 				priorPurchase := true
 				var baselineSpend int64
 				if hasExistingGrant == 0 {

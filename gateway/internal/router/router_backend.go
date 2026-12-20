@@ -3963,23 +3963,24 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 	maxPreTokenChunks, maxPreTokenBytes := s.routerBackend.effectivePreTokenLimits()
 
 	var (
-		resp                *http.Response
-		cancelWin           func()
-		endpoint            string
-		servedUpstreamID    string
-		preTokenRes         *routedPreTokenProbeResult
-		attemptWallStart    = time.Now()
-		attemptHeaderDur    time.Duration
-		hasAttemptHeaderDur bool
-		lastCloseReason     = "upstream_error"
-		lastHTTPStatus      = http.StatusServiceUnavailable
-		lastErrType         = "service_unavailable"
-		lastErrCode         = "routed_backend_unavailable"
-		lastErrMsg          = "Routed backend temporarily unavailable"
-		multiUpstream       = len(targets) > 1
-		hadAnyAttempt       bool
-		skippedCooled       bool
-		startIdx            = 0
+		resp                      *http.Response
+		cancelWin                 func()
+		endpoint                  string
+		servedUpstreamID          string
+		preTokenRes               *routedPreTokenProbeResult
+		attemptWallStart          = time.Now()
+		attemptHeaderDur          time.Duration
+		hasAttemptHeaderDur       bool
+		lastCloseReason           = "upstream_error"
+		lastHTTPStatus            = http.StatusServiceUnavailable
+		lastErrType               = "service_unavailable"
+		lastErrCode               = "routed_backend_unavailable"
+		lastErrMsg                = "Routed backend temporarily unavailable"
+		multiUpstream             = len(targets) > 1
+		hadAnyAttempt             bool
+		nonFailoverClientRejected bool
+		skippedCooled             bool
+		startIdx                  = 0
 		// freeRetryAfter is the relay's wait on a free service refusal.
 		freeRetryAfter time.Duration
 	)
@@ -4149,24 +4150,39 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 					return true
 				}
 				hadAnyAttempt = true
-				nonFailoverRejected := false
+				var rejectedOutcome *hedgedStreamOutcome
 				for _, failed := range []*hedgedStreamOutcome{failP, failS} {
 					if failed != nil && failed.httpStatus != 0 && !isRoutedFailoverStatus(failed.httpStatus, multiUpstream) {
+						rejectedOutcome = failed
 						lastCloseReason = "upstream_rejected"
 						lastHTTPStatus, lastErrType, lastErrCode, lastErrMsg = scrubRoutedUpstreamErrorWithBody(failed.httpStatus, failed.errBody)
+						nonFailoverClientRejected = lastHTTPStatus >= 400 && lastHTTPStatus < 500
 						startIdx = len(targets)
-						nonFailoverRejected = true
 						break
 					}
 				}
 				for _, failed := range []*hedgedStreamOutcome{failP, failS} {
-					if nonFailoverRejected || failed == nil {
+					if failed == nil || failed == rejectedOutcome {
 						continue
 					}
 					// If a hedged sibling short-circuited on non-failover 4xx and canceled this attempt
 					// while upCtx stayed live, skip recording a spurious failure or breaker strike.
 					if upCtx.Err() == nil && failed.httpStatus == 0 &&
 						(errors.Is(failed.reqErr, context.Canceled) || errors.Is(failed.probeErr, context.Canceled)) {
+						continue
+					}
+					if rejectedOutcome != nil {
+						// Preserve genuine failure/breaker/rate-limit accounting for the sibling leg
+						// without overwriting the deterministic 4xx rejection response.
+						if failed.httpStatus != 0 && isRoutedFailoverStatus(failed.httpStatus, multiUpstream) {
+							recordTargetOutcome(failed.target, false, failed.httpStatus, failed.retryAfter, failed.elapsed, true)
+						} else if failed.probeErr != nil {
+							recordProbeFailure(failed.target, failed.probe, failed.elapsed)
+						} else if isTimeoutError(failed.reqErr) {
+							recordTargetOutcome(failed.target, false, http.StatusGatewayTimeout, 0, failed.elapsed, upCtx.Err() == nil)
+						} else if failed.reqErr != nil {
+							recordTargetOutcome(failed.target, false, http.StatusBadGateway, 0, failed.elapsed, upCtx.Err() == nil)
+						}
 						continue
 					}
 					if upCtx.Err() != nil && (failed.reqErr != nil || (failed.probeErr != nil && !failed.probe.isTTFTTimeout)) {
@@ -4398,6 +4414,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			case http.StatusBadRequest, http.StatusRequestEntityTooLarge, http.StatusUnprocessableEntity:
 				lastCloseReason = "upstream_rejected"
 				lastHTTPStatus, lastErrType, lastErrCode, lastErrMsg = scrubRoutedUpstreamErrorWithBody(attemptResp.StatusCode, errBody)
+				nonFailoverClientRejected = lastHTTPStatus >= 400 && lastHTTPStatus < 500
 			default:
 				lastCloseReason = "free_access_unavailable"
 				freeRetryAfter = freeAccessUpstreamRetryAfter(retryAfter)
@@ -4434,6 +4451,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		hadAnyAttempt = true
 		lastCloseReason = "upstream_rejected"
 		lastHTTPStatus, lastErrType, lastErrCode, lastErrMsg = scrubRoutedUpstreamErrorWithBody(attemptResp.StatusCode, errBody)
+		nonFailoverClientRejected = lastHTTPStatus >= 400 && lastHTTPStatus < 500
 		break
 	}
 
@@ -4460,8 +4478,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			s.writeFreeAccessRefusal(w, http.StatusTooManyRequests, errCodeFreeModelUnavailable, max(freeRetryAfter, freeAccessRetryAfterUnavailable))
 			return true
 		}
-		if allowWSFailover && confirmedZeroClose && !admitResp.UnlimitedApplied &&
-			!(lastCloseReason == "upstream_rejected" && lastHTTPStatus >= 400 && lastHTTPStatus < 500) {
+		if allowWSFailover && confirmedZeroClose && !admitResp.UnlimitedApplied && !nonFailoverClientRejected {
 			return false
 		}
 		demand.markGatewayFailure(lastHTTPStatus, lastErrCode)

@@ -423,6 +423,109 @@ func TestHedgedStream400ContextLengthExceededPreserved(t *testing.T) {
 	}
 }
 
+func TestHedgedStream502And400ContextLengthRecords502AndReturns400(t *testing.T) {
+	bothArrived := make(chan struct{})
+	var arrivals atomic.Int32
+	signalArrival := func() {
+		if arrivals.Add(1) == 2 {
+			close(bothArrived)
+		}
+		select {
+		case <-bothArrived:
+		case <-time.After(2 * time.Second):
+		}
+	}
+
+	pSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		signalArrival()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = io.WriteString(w, `{"error":{"message":"bad gateway"}}`)
+	}))
+	defer pSrv.Close()
+
+	sSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		signalArrival()
+		time.Sleep(15 * time.Millisecond)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, `{"error":{"message":"This model's maximum context length is 262144 tokens. Too long.","code":"context_length_exceeded"}}`)
+	}))
+	defer sSrv.Close()
+
+	coordSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/poolz":
+			writeJSON(w, http.StatusOK, map[string]any{"pool": []any{}})
+		case routedBillingAdmitPath:
+			var req routedBillingAdmitRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			writeJSON(w, http.StatusOK, routedBillingAdmitResponse{
+				HoldID: "hold-" + req.RequestID, AccountID: req.AccountID, RequestID: req.RequestID,
+				Model: req.Model, Funding: "prepaid", Day: req.Day, BoundCredits: 1000,
+			})
+		case routedBillingClosePath:
+			writeJSON(w, http.StatusOK, map[string]any{"settled": true, "charged_credits": 0})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer coordSrv.Close()
+
+	var srv *Server
+	h, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(c *config.Config) {
+		c.Coordinator.BuyerURL = coordSrv.URL
+		c.Coordinator.OperatorURL = coordSrv.URL
+		c.Coordinator.ServiceToken = "svc-tok"
+		c.Settlement.JournalRecoveryGraceSeconds = 10
+		c.Quotas.AccountConcurrency = 8
+		c.RouterBackend = config.RouterBackendConfig{
+			Enabled: true, TimeoutSeconds: 10, HedgedRacingDelayMs: 5,
+			MaxConcurrency: 16, PerModelConcurrency: 8,
+			BreakerFailureThreshold: 1, BreakerCooldownSeconds: 60,
+			CacheKeySecret: "hedged-502-400-secret",
+			Models: []config.RouterBackendModelConfig{
+				{
+					ID: paygTestModel, UpstreamID: paygTestModel, ContextWindow: 262144, MaxOutputTokens: 4096,
+					Upstreams: []config.RouterBackendUpstreamConfig{
+						{BaseURL: pSrv.URL, APIKey: "sk-p", UpstreamID: paygTestModel},
+						{BaseURL: sSrv.URL, APIKey: "sk-s", UpstreamID: paygTestModel},
+					},
+				},
+			},
+		}
+	}, func(s *Server) { srv = s })
+	key := createAccountAndKey(t, store, cfg, "acct_hedged_502_400")
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"`+paygTestModel+`","stream":true,"max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Authorization", "Bearer "+key)
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "context_length_exceeded") {
+		t.Fatalf("got status=%d body=%s, want 400 context_length_exceeded", rec.Code, rec.Body.String())
+	}
+	var env struct {
+		Error struct {
+			Retryable *bool `json:"retryable"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+		t.Fatalf("unmarshal error body: %v (%s)", err, rec.Body.String())
+	}
+	if env.Error.Retryable == nil || *env.Error.Retryable {
+		t.Fatalf("expected retryable=false, got %+v", env.Error.Retryable)
+	}
+	now := srv.now().UTC()
+	if !srv.routerBackend.breakerOpen(pSrv.URL, now) {
+		t.Fatal("expected primary 502 sibling failure to trip primary breaker")
+	}
+	if srv.routerBackend.breakerOpen(sSrv.URL, now) {
+		t.Fatal("secondary 400 context_length_exceeded must not trip secondary breaker")
+	}
+}
+
 func TestRouted400WithUnlimitedCapacityCodeStays400(t *testing.T) {
 	for _, unlimited := range []bool{false, true} {
 		name := "standard"

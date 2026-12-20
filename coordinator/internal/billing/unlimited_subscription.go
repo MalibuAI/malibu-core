@@ -81,6 +81,7 @@ type UnlimitedInvoiceInput struct {
 	PromoCode, StripeCouponID, InvoiceKind           string
 	PromoReservationID                               int64
 	ReferralCode                                     string
+	ChargeDisputed                                   bool
 	Agents                                           int
 	SubStatus, CheckoutMode, BillingReason           string
 	PeriodStartMs, PeriodEndMs, TrialEndMs           int64
@@ -210,8 +211,8 @@ func (s *Store) ensureUnlimitedInvoicePromoColumns(ctx context.Context) error {
 			if col.name == "invoice_kind" {
 				return txExec(ctx, conn, "backfill invoice_kind", `UPDATE unlimited_subscription_invoices
 SET invoice_kind = CASE
-    WHEN amount_cents = ? THEN 'trial'
     WHEN EXISTS(SELECT 1 FROM plan_fee_charges c WHERE c.id = unlimited_subscription_invoices.charge_id AND instr(c.idempotency_key, ':seat:') > 0) THEN 'seat'
+    WHEN amount_cents = ? THEN 'trial'
     WHEN EXISTS(SELECT 1 FROM plan_fee_charges c WHERE c.id = unlimited_subscription_invoices.charge_id AND substr(c.idempotency_key, -2) = ':0')
          OR amount_cents IN (?, ?) THEN 'annual'
     ELSE 'monthly'

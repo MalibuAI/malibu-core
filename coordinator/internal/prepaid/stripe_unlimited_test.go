@@ -45,6 +45,9 @@ type fakeUnlimitedStripe struct {
 	// failFinalize makes that many finalize calls fail with a 500 first;
 	// declinePay makes invoice pay calls fail as a card decline.
 	failFinalize int
+	// failCheckout makes checkout session creation return this HTTP status.
+	failCheckout     int
+	checkoutSessions map[string]string
 	declinePay   bool
 	// payDelay holds the pay reply after Stripe has applied the payment.
 	payDelay time.Duration
@@ -122,8 +125,27 @@ func (f *fakeUnlimitedStripe) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 		w.WriteHeader(http.StatusNotFound)
 		write(map[string]any{"error": map[string]any{"code": "resource_missing"}})
 	case r.Method == http.MethodPost && r.URL.Path == "/v1/checkout/sessions":
-		f.checkoutKeys = append(f.checkoutKeys, r.Header.Get("Idempotency-Key"))
-		write(map[string]any{"id": "cs_1", "url": "https://checkout.stripe.com/c/pay/cs_1"})
+		idem := r.Header.Get("Idempotency-Key")
+		f.checkoutKeys = append(f.checkoutKeys, idem)
+		if f.failCheckout > 0 {
+			w.WriteHeader(f.failCheckout)
+			write(map[string]any{"error": map[string]any{"type": "api_error", "code": "upstream_error"}})
+			return
+		}
+		if f.checkoutSessions == nil {
+			f.checkoutSessions = map[string]string{}
+		}
+		sessID := ""
+		if idem != "" {
+			sessID = f.checkoutSessions[idem]
+		}
+		if sessID == "" {
+			sessID = fmt.Sprintf("cs_%d", len(f.checkoutSessions)+1)
+			if idem != "" {
+				f.checkoutSessions[idem] = sessID
+			}
+		}
+		write(map[string]any{"id": sessID, "url": "https://checkout.stripe.com/c/pay/" + sessID})
 	case len(parts) == 3 && parts[1] == "subscriptions":
 		sub, ok := f.subs[parts[2]]
 		if !ok {

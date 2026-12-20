@@ -497,3 +497,98 @@ func TestPromoRefundAndDisputeLifecycleAndCaps(t *testing.T) {
 		t.Fatalf("disputed report row=%+v err=%v want voided=0 clawed_back=1", rep, err)
 	}
 }
+
+func TestPromoRound3Hardening(t *testing.T) {
+	ctx := context.Background()
+	st := newPromoTestStore(t)
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+
+	maxPerAcct := int64(2)
+	for _, code := range []string{"R3A", "R3B"} {
+		if _, err := st.CreatePromoCode(ctx, CreatePromoCodeInput{
+			Code: code, Kind: PromoKindStripePercentOff, DiscountBps: 2000,
+			MaxRedemptionsPerAccount: &maxPerAcct, StripeCouponID: "cpn_" + code,
+		}, now); err != nil {
+			t.Fatalf("create %s: %v", code, err)
+		}
+	}
+
+	// 1. Cross-code Idempotency-Key reuse returns ErrPlanIdempotencyConflict.
+	rA, err := st.ReserveUnlimitedPromo(ctx, "acct_r3", "R3A", "monthly", 1, "idem-cross", 35*time.Minute, now)
+	if err != nil {
+		t.Fatalf("reserve R3A: %v", err)
+	}
+	if _, err := st.ReserveUnlimitedPromo(ctx, "acct_r3", "R3B", "monthly", 1, "idem-cross", 35*time.Minute, now); !errors.Is(err, ErrPlanIdempotencyConflict) {
+		t.Fatalf("cross-code idem err=%v want ErrPlanIdempotencyConflict", err)
+	}
+
+	// 2. ReleasePromoReservation refuses to release a bound reservation.
+	if err := st.BindPromoReservationSession(ctx, rA.ID, "cs_r3_bound", now); err != nil {
+		t.Fatalf("bind R3A: %v", err)
+	}
+	if err := st.ReleasePromoReservation(ctx, rA.ID, now); err != nil {
+		t.Fatalf("release bound call err: %v", err)
+	}
+	var stA string
+	if err := st.db.QueryRow(`SELECT status FROM promo_redemptions WHERE id = ?`, rA.ID).Scan(&stA); err != nil || stA != "reserved" {
+		t.Fatalf("bound reservation must stay reserved, got %q err=%v", stA, err)
+	}
+
+	// 3. Untagged redeem (PromoReservationID == 0) must NOT steal bound reservation rA.
+	start, end := now, now.Add(30*24*time.Hour)
+	if _, err := st.MintUnlimitedSubscriptionInvoice(ctx, UnlimitedInvoiceInput{
+		InvoiceID: "in_r3_untagged", SubscriptionID: "sub_r3_u", AccountID: "acct_r3", CustomerID: "cus_r3",
+		PaymentIntentID: "pi_r3_u", CardFingerprint: "fp_r3_u",
+		AmountCents: 2320, SubtotalCents: 2900, DiscountCents: 580,
+		PromoCode: "R3A", StripeCouponID: "cpn_R3A", PromoReservationID: 0,
+		Agents: 1, SubStatus: "active", CheckoutMode: "monthly", BillingReason: "subscription_create",
+		PeriodStartMs: start.UnixMilli(), PeriodEndMs: end.UnixMilli(),
+	}, start); err != nil {
+		t.Fatalf("mint untagged: %v", err)
+	}
+	if err := st.db.QueryRow(`SELECT status FROM promo_redemptions WHERE id = ?`, rA.ID).Scan(&stA); err != nil || stA != "reserved" {
+		t.Fatalf("untagged redeem stole bound reservation rA: status=%q err=%v", stA, err)
+	}
+
+	// 4. Dispute-before-invoice.paid (ChargeDisputed=true) marks reservation 'clawed_back' with card_fingerprint.
+	rB, err := st.ReserveUnlimitedPromo(ctx, "acct_r3_disp", "R3B", "monthly", 1, "idem-disp", 35*time.Minute, now)
+	if err != nil {
+		t.Fatalf("reserve R3B: %v", err)
+	}
+	if err := st.RecordUnlimitedInvoiceRejected(ctx, UnlimitedInvoiceInput{
+		InvoiceID: "in_r3_disp", SubscriptionID: "sub_r3_d", AccountID: "acct_r3_disp", CustomerID: "cus_r3_d",
+		PaymentIntentID: "pi_r3_d", CardFingerprint: "fp_r3_disputed",
+		AmountCents: 2320, SubtotalCents: 2900, DiscountCents: 580,
+		PromoCode: "R3B", PromoReservationID: rB.ID, ChargeDisputed: true,
+	}, now); err != nil {
+		t.Fatalf("record disputed rejected: %v", err)
+	}
+	var dStatus, dFP string
+	if err := st.db.QueryRow(`SELECT status, card_fingerprint FROM promo_redemptions WHERE id = ?`, rB.ID).Scan(&dStatus, &dFP); err != nil {
+		t.Fatalf("query disputed row: %v", err)
+	}
+	if dStatus != "clawed_back" || dFP != "fp_r3_disputed" {
+		t.Fatalf("disputed rejected row=(%q,%q) want (clawed_back, fp_r3_disputed)", dStatus, dFP)
+	}
+
+	// 5. MintUnlimitedSeatInvoice rejects DiscountCents > 0.
+	if _, err := st.MintUnlimitedSeatInvoice(ctx, UnlimitedInvoiceInput{
+		InvoiceID: "in_r3_seat_disc", SubscriptionID: "sub_r3_u", AccountID: "acct_r3", CustomerID: "cus_r3",
+		PaymentIntentID: "pi_r3_sd", AmountCents: 2320, SubtotalCents: 2900, DiscountCents: 580, Agents: 2,
+	}, now); !errors.Is(err, ErrUnlimitedInvoiceAmount) {
+		t.Fatalf("discounted seat invoice err=%v want ErrUnlimitedInvoiceAmount", err)
+	}
+
+	// 6. Sub-second promo window preserved via promoTSFmt.
+	pSub, err := st.CreatePromoCode(ctx, CreatePromoCodeInput{
+		Code: "SUBSEC", Kind: PromoKindStripePercentOff, DiscountBps: 1000, StripeCouponID: "cpn_sub",
+		StartsAtUTC:  "2026-12-20T12:00:00.100Z",
+		ExpiresAtUTC: "2026-12-20T12:00:00.900Z",
+	}, now)
+	if err != nil {
+		t.Fatalf("create subsec promo: %v", err)
+	}
+	if pSub.StartsAtUTC == pSub.ExpiresAtUTC {
+		t.Fatalf("sub-second window was truncated: start=%q end=%q", pSub.StartsAtUTC, pSub.ExpiresAtUTC)
+	}
+}

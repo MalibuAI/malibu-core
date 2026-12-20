@@ -104,7 +104,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_promo_redemptions_source ON promo_redempti
 CREATE INDEX IF NOT EXISTS idx_promo_redemptions_code_status ON promo_redemptions(promo_code, status);
 CREATE INDEX IF NOT EXISTS idx_promo_redemptions_acct_code ON promo_redemptions(account_id, promo_code, status);
 CREATE INDEX IF NOT EXISTS idx_promo_redemptions_fp_code ON promo_redemptions(promo_code, card_fingerprint) WHERE card_fingerprint <> '' AND status IN ('redeemed','voided','clawed_back');
-CREATE INDEX IF NOT EXISTS idx_promo_redemptions_idem ON promo_redemptions(account_id, promo_code, idempotency_key) WHERE status = 'reserved' AND idempotency_key <> '';
+CREATE INDEX IF NOT EXISTS idx_promo_redemptions_idem ON promo_redemptions(account_id, idempotency_key) WHERE status = 'reserved' AND idempotency_key <> '';
+CREATE INDEX IF NOT EXISTS idx_unlimited_sub_invoices_account ON unlimited_subscription_invoices(account_id);
 `
 
 // PromoCode is a persisted promo code definition.
@@ -174,6 +175,7 @@ type PromoReservation struct {
 	NetCents          int64
 	CheckoutSessionID string
 	ExpiresAtUTC      string
+	Reused            bool
 }
 
 // PromoCodeReportRow summarizes redemptions and revenue impact for one promo code.
@@ -230,7 +232,7 @@ func ComputeUnlimitedPromoDiscount(p PromoCode, mode string, seats int) (subtota
 		// Whole-percent off matches Stripe integer percent_off with half-up rounding.
 		discountCents = (subtotalCents*p.DiscountBps + 5000) / 10000
 	case PromoKindStripeAmountOff:
-		if p.DiscountCents <= 0 {
+		if p.DiscountCents <= 0 || p.DiscountCents >= subtotalCents {
 			return 0, 0, 0, ErrPromoDiscountOutOfBounds
 		}
 		discountCents = p.DiscountCents
@@ -504,13 +506,16 @@ func (s *Store) ReserveUnlimitedPromo(ctx context.Context, accountID, code, mode
 		// Reuse an active unexpired reservation created under the exact same Idempotency-Key.
 		if idempotencyKey != "" {
 			var existingID, existingSub, existingDisc, existingNet int64
-			var existingMode, existingSession, existingExp string
+			var existingCode, existingMode, existingSession, existingExp string
 			var existingSeats int
-			qErr := conn.QueryRowContext(ctx, `SELECT id, plan_mode, plan_seats, checkout_session_id, subtotal_cents, discount_cents, net_cents, expires_at_utc
+			qErr := conn.QueryRowContext(ctx, `SELECT id, promo_code, plan_mode, plan_seats, checkout_session_id, subtotal_cents, discount_cents, net_cents, expires_at_utc
 				FROM promo_redemptions
-				WHERE promo_code = ? AND account_id = ? AND idempotency_key = ? AND status = 'reserved' AND expires_at_utc > ?
-				ORDER BY id DESC LIMIT 1`, norm, accountID, idempotencyKey, nowStr).Scan(&existingID, &existingMode, &existingSeats, &existingSession, &existingSub, &existingDisc, &existingNet, &existingExp)
+				WHERE account_id = ? AND idempotency_key = ? AND status = 'reserved' AND expires_at_utc > ?
+				ORDER BY id DESC LIMIT 1`, accountID, idempotencyKey, nowStr).Scan(&existingID, &existingCode, &existingMode, &existingSeats, &existingSession, &existingSub, &existingDisc, &existingNet, &existingExp)
 			if qErr == nil {
+				if existingCode != norm {
+					return ErrPlanIdempotencyConflict
+				}
 				p, found, err := getPromoCodeTx(ctx, conn, norm)
 				if err != nil {
 					return err
@@ -541,6 +546,7 @@ func (s *Store) ReserveUnlimitedPromo(ctx context.Context, accountID, code, mode
 					NetCents:          existingNet,
 					CheckoutSessionID: existingSession,
 					ExpiresAtUTC:      existingExp,
+					Reused:            true,
 				}
 				return nil
 			}
@@ -616,7 +622,7 @@ func (s *Store) ReleasePromoReservation(ctx context.Context, reservationID int64
 	}
 	nowStr := utcNow(now).Format(promoTSFmt)
 	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
-		_, err := conn.ExecContext(ctx, `UPDATE promo_redemptions SET status = 'released', updated_at_utc = ? WHERE id = ? AND status = 'reserved'`, nowStr, reservationID)
+		_, err := conn.ExecContext(ctx, `UPDATE promo_redemptions SET status = 'released', updated_at_utc = ? WHERE id = ? AND status = 'reserved' AND checkout_session_id = ''`, nowStr, reservationID)
 		if err != nil {
 			return fmt.Errorf("promo: release reservation: %w", err)
 		}
@@ -697,7 +703,7 @@ func redeemUnlimitedPromoTx(ctx context.Context, conn *sql.Conn, in UnlimitedInv
 	if in.PromoReservationID > 0 {
 		rErr = conn.QueryRowContext(ctx, `SELECT id FROM promo_redemptions WHERE id = ? AND promo_code = ? AND account_id = ? AND status = 'reserved'`, in.PromoReservationID, p.Code, in.AccountID).Scan(&resID)
 	} else {
-		rErr = conn.QueryRowContext(ctx, `SELECT id FROM promo_redemptions WHERE promo_code = ? AND account_id = ? AND status = 'reserved' ORDER BY id DESC LIMIT 1`, p.Code, in.AccountID).Scan(&resID)
+		rErr = conn.QueryRowContext(ctx, `SELECT id FROM promo_redemptions WHERE promo_code = ? AND account_id = ? AND status = 'reserved' AND checkout_session_id = '' ORDER BY id DESC LIMIT 1`, p.Code, in.AccountID).Scan(&resID)
 	}
 	hasRes := rErr == nil
 	if rErr != nil && !errors.Is(rErr, sql.ErrNoRows) {
@@ -854,14 +860,14 @@ func ValidateCreatePromoCodeInput(in CreatePromoCodeInput) (PromoCode, error) {
 		if err != nil {
 			return PromoCode{}, ErrPlanInvalidInput
 		}
-		startsAt = stTime.UTC().Format(time.RFC3339)
+		startsAt = stTime.UTC().Format(promoTSFmt)
 	}
 	if expiresAt != "" {
 		exTime, err = time.Parse(time.RFC3339, expiresAt)
 		if err != nil {
 			return PromoCode{}, ErrPlanInvalidInput
 		}
-		expiresAt = exTime.UTC().Format(time.RFC3339)
+		expiresAt = exTime.UTC().Format(promoTSFmt)
 	}
 	if startsAt != "" && expiresAt != "" && !exTime.After(stTime) {
 		return PromoCode{}, ErrPlanInvalidInput
@@ -924,7 +930,7 @@ func (s *Store) CreatePromoCode(ctx context.Context, in CreatePromoCodeInput, no
 	if v.MaxRedemptionsTotal != nil {
 		maxTotalArg = *v.MaxRedemptionsTotal
 	}
-	nowStr := utcNow(now).Format(unlimTSFmt)
+	nowStr := utcNow(now).Format(promoTSFmt)
 	var out PromoCode
 	err = s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		_, err := conn.ExecContext(ctx, `INSERT INTO promo_codes (code, kind, applies_to, allowed_rails, discount_bps, discount_cents, max_redemptions_total, max_redemptions_per_account, starts_at_utc, expires_at_utc, first_purchase_only, stripe_coupon_id, partner_code, block_partner_self_redeem, active, created_at_utc, updated_at_utc) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
@@ -955,7 +961,7 @@ func (s *Store) SetPromoCodeActive(ctx context.Context, code string, active bool
 	if active {
 		act = 1
 	}
-	nowStr := utcNow(now).Format(unlimTSFmt)
+	nowStr := utcNow(now).Format(promoTSFmt)
 	var out PromoCode
 	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		res, err := conn.ExecContext(ctx, `UPDATE promo_codes SET active = ?, updated_at_utc = ? WHERE code = ?`, act, nowStr, norm)

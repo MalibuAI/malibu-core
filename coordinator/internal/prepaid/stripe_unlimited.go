@@ -264,6 +264,14 @@ func scopedUnlimitedCheckoutIdemKey(accountID, rawKey string) string {
 	return "unlim-checkout:" + hex.EncodeToString(sum[:16])
 }
 
+func isDefinitiveStripeRejection(err error) bool {
+	var apiErr *stripeAPIError
+	if !errors.As(err, &apiErr) || apiErr == nil {
+		return false
+	}
+	return apiErr.HTTPStatus >= 400 && apiErr.HTTPStatus < 500
+}
+
 // CreateUnlimitedCheckout opens a Stripe Checkout session for an Unlimited
 // card subscription. Ledger refusals come back as billing errors.
 func (s *Service) CreateUnlimitedCheckout(ctx context.Context, req UnlimitedCheckoutRequest) (UnlimitedCheckoutResult, error) {
@@ -296,7 +304,7 @@ func (s *Service) CreateUnlimitedCheckout(ctx context.Context, req UnlimitedChec
 	idemKey := scopedUnlimitedCheckoutIdemKey(req.AccountID, req.IdempotencyKey)
 	var resv *billing.PromoReservation
 	releaseResv := func() {
-		if resv != nil && resv.CheckoutSessionID == "" {
+		if resv != nil && !resv.Reused && resv.CheckoutSessionID == "" {
 			_ = us.ReleasePromoReservation(context.Background(), resv.ID, s.now().UTC())
 		}
 	}
@@ -332,12 +340,18 @@ func (s *Service) CreateUnlimitedCheckout(ctx context.Context, req UnlimitedChec
 		customerID = bound.StripeCustomerID
 	}
 	s.fillUnlimitedCustomerEmail(ctx, req.AccountID, customerID, req.BuyerEmail)
+	expiresAtUnix := s.now().UTC().Add(unlimitedCheckoutSessionTTL).Unix()
+	if resv != nil && resv.ExpiresAtUTC != "" {
+		if exp, parseErr := time.Parse(time.RFC3339Nano, resv.ExpiresAtUTC); parseErr == nil {
+			expiresAtUnix = exp.Unix()
+		}
+	}
 	checkoutReq := stripeUnlimitedCheckoutReq{
 		AccountID: req.AccountID, CustomerID: customerID, Mode: req.Mode, Src: req.Src, ReferralCode: req.ReferralCode,
 		IdempotencyKey:   idemKey,
 		RecurringPriceID: recurring, TrialFeePriceID: trialFee, Seats: req.Seats,
 		SuccessURL: req.SuccessURL, CancelURL: req.CancelURL, RenewalText: unlimitedRenewalText(req.Mode, req.Seats, 0, 0),
-		ExpiresAtUnix: s.now().UTC().Add(unlimitedCheckoutSessionTTL).Unix(),
+		ExpiresAtUnix: expiresAtUnix,
 	}
 	if resv != nil {
 		checkoutReq.PromoCode = resv.Code
@@ -347,7 +361,9 @@ func (s *Service) CreateUnlimitedCheckout(ctx context.Context, req UnlimitedChec
 	}
 	sess, err := s.stripeClient.CreateUnlimitedCheckoutSession(ctx, checkoutReq)
 	if err != nil {
-		releaseResv()
+		if isDefinitiveStripeRejection(err) {
+			releaseResv()
+		}
 		return UnlimitedCheckoutResult{}, fmt.Errorf("%w: checkout session: %v", ErrStripeUpstream, err)
 	}
 	if resv != nil {
@@ -884,8 +900,8 @@ func (s *Service) handleUnlimitedInvoicePaid(ctx context.Context, eventID, invoi
 		PaymentIntentID: inv.PaymentIntent, CardFingerprint: inv.cardFingerprint(), AmountCents: inv.AmountPaid,
 		SubtotalCents: inv.Subtotal, DiscountCents: inv.discountCents(),
 		PromoCode: promoCode, StripeCouponID: stripeCouponID, PromoReservationID: promoReservationID,
-		ReferralCode: referralCode,
-		SubStatus:    st.Status, CheckoutMode: st.Metadata["mode"], BillingReason: inv.BillingReason, TrialEndMs: st.TrialEnd * 1000,
+		ReferralCode: referralCode, ChargeDisputed: inv.chargeDisputed(),
+		SubStatus: st.Status, CheckoutMode: st.Metadata["mode"], BillingReason: inv.BillingReason, TrialEndMs: st.TrialEnd * 1000,
 	}
 	now := s.now().UTC()
 	if inv.chargeReversed() {
@@ -901,6 +917,8 @@ func (s *Service) handleUnlimitedInvoicePaid(ctx context.Context, eventID, invoi
 	switch {
 	case !strings.EqualFold(inv.Currency, "usd") || inv.Lines.HasMore:
 		reject = "invoice not usable"
+	case seatInvoice && inv.AmountPaid == 0 && inv.discountCents() > 0:
+		reject = "zero-amount discounted invoice forbidden"
 	case seatInvoice:
 		in.Agents = inv.maxQuantity()
 		_, err = us.MintUnlimitedSeatInvoice(ctx, in, now)

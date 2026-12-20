@@ -244,6 +244,17 @@ func (inv stripeInvoice) chargeReversed() bool {
 	return ch.Refunded || ch.AmountRefunded > 0 || ch.Disputed
 }
 
+// chargeDisputed reports whether the expanded charge is currently disputed.
+func (inv stripeInvoice) chargeDisputed() bool {
+	var ch struct {
+		Disputed bool `json:"disputed"`
+	}
+	if len(inv.Charge) == 0 || inv.Charge[0] != '{' || json.Unmarshal(inv.Charge, &ch) != nil {
+		return false
+	}
+	return ch.Disputed
+}
+
 // cardFingerprint reads the expanded charge's card fingerprint.
 func (inv stripeInvoice) cardFingerprint() string {
 	var ch struct {

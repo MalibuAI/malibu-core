@@ -306,7 +306,7 @@ func TestUnlimitedCheckoutIdempotencyRetryAndBindFailureFailsClosed(t *testing.T
 	}, now); err != nil {
 		t.Fatalf("create promo: %v", err)
 	}
-	// Same Idempotency-Key retries reuse the exact same reservation ID.
+	// Same Idempotency-Key retries reuse the exact same reservation ID AND expires_at even when clock advances.
 	r1, err := svc.CreateUnlimitedCheckout(ctx, UnlimitedCheckoutRequest{
 		AccountID: "acct_retry", Mode: billing.UnlimitedModeMonthly, Seats: 1,
 		PromoCode: "SAVE20", IdempotencyKey: "same-key",
@@ -315,6 +315,7 @@ func TestUnlimitedCheckoutIdempotencyRetryAndBindFailureFailsClosed(t *testing.T
 	if err != nil {
 		t.Fatalf("first checkout: %v", err)
 	}
+	*nowPtr = now.Add(10 * time.Second)
 	r2, err := svc.CreateUnlimitedCheckout(ctx, UnlimitedCheckoutRequest{
 		AccountID: "acct_retry", Mode: billing.UnlimitedModeMonthly, Seats: 1,
 		PromoCode: "SAVE20", IdempotencyKey: "same-key",
@@ -331,6 +332,35 @@ func TestUnlimitedCheckoutIdempotencyRetryAndBindFailureFailsClosed(t *testing.T
 		t.Fatalf("retry changed promo_reservation_id: %q vs %q",
 			forms[0].Get("subscription_data[metadata][promo_reservation_id]"),
 			forms[1].Get("subscription_data[metadata][promo_reservation_id]"))
+	}
+	if forms[0].Get("expires_at") != forms[1].Get("expires_at") {
+		t.Fatalf("retry changed expires_at: %q vs %q", forms[0].Get("expires_at"), forms[1].Get("expires_at"))
+	}
+	// Transient Stripe 5xx/network error must NOT release the reservation, so retry reuses it.
+	fake.failCheckout = http.StatusServiceUnavailable
+	if _, err := svc.CreateUnlimitedCheckout(ctx, UnlimitedCheckoutRequest{
+		AccountID: "acct_5xx", Mode: billing.UnlimitedModeMonthly, Seats: 1,
+		PromoCode: "SAVE20", IdempotencyKey: "key-5xx",
+		SuccessURL: "https://malibu.tech/ok", CancelURL: "https://malibu.tech/cancel",
+	}); err == nil {
+		t.Fatal("expected 503 checkout error")
+	}
+	fake.failCheckout = 0
+	if _, err := svc.CreateUnlimitedCheckout(ctx, UnlimitedCheckoutRequest{
+		AccountID: "acct_5xx", Mode: billing.UnlimitedModeMonthly, Seats: 1,
+		PromoCode: "SAVE20", IdempotencyKey: "key-5xx",
+		SuccessURL: "https://malibu.tech/ok", CancelURL: "https://malibu.tech/cancel",
+	}); err != nil {
+		t.Fatalf("retry after 503 failed: %v", err)
+	}
+	forms = fake.forms["POST /v1/checkout/sessions"]
+	if len(forms) != 4 {
+		t.Fatalf("expected 4 checkout calls, got %d", len(forms))
+	}
+	if forms[2].Get("subscription_data[metadata][promo_reservation_id]") != forms[3].Get("subscription_data[metadata][promo_reservation_id]") {
+		t.Fatalf("5xx retry must reuse reservation ID: %q vs %q",
+			forms[2].Get("subscription_data[metadata][promo_reservation_id]"),
+			forms[3].Get("subscription_data[metadata][promo_reservation_id]"))
 	}
 	// BindPromoReservationSession failure fails closed (never returns 200 OK with untracked URL).
 	svc.store = failingBindPromoStore{Store: store, bindErr: errors.New("db busy")}

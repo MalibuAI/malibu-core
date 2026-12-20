@@ -2267,6 +2267,9 @@ def check_prod(
         "MALIBU_SELLER_PARTNER_ACCOUNTS",
         "GOOGLE_OAUTH_CLIENT_ID",
         "GOOGLE_OAUTH_CLIENT_SECRET",
+        "MALIBU_SUPPORT_WEBHOOK_URL",
+        "MALIBU_SUPPORT_WEBHOOK_SECRET",
+        "MALIBU_SUPPORT_AGENT_TOKEN",
     )
     for env_name in gateway_only_env_names:
         want_ref = f"${{{env_name}:?required}}"

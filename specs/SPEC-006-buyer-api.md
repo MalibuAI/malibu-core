@@ -1,7 +1,14 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.157 (2026-12-19, standby database replication)
+**Version:** 0.9.158 (2026-12-20, coarse Server-Timing, routed concurrency headers, SSE identity encoding)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.54, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.158 (2026-12-20):** Adds coarse latency observability, routed concurrency rate-limit headers, and explicit SSE identity encoding:
+
+- **`Server-Timing`:** Plaintext routed and fleet chat responses (suppressed on relay-blind/privacy paths and never emitted on EHBP) carry a coarse W3C `Server-Timing` header containing only clamped integer millisecond durations (`[0, 3600000]`) and no upstream/provider identifiers: `admit` (gateway pre-dispatch), optional `hop` (routed gateway-to-relay header-arrival overhead when the internal relay timing header is present), `upstream` (coordinator/provider call duration or remaining routed call/TTFT duration), and `total`. Upstream-supplied `Server-Timing` and `X-Malibu-Relay-Timing` headers are stripped in `copyCleanHeadersFiltered`. On routed responses, `X-Malibu-Relay-Timing` is parsed strictly for the first valid non-negative integer `upstream=<ms>` token (across bounded header values) and never forwarded raw; `hop` uses header-arrival timing so pre-token thinking/prefill and post-body settlement RPCs are not misattributed to `hop`. On fleet responses, `admit` (pre-coordinator gateway time) and `upstream` (coordinator + provider time including coordinator queue wait) are disjoint so `coordAdmissionMS` is never double-counted.
+- **Routed & Unlimited `X-RateLimit-*-Requests`:** Admitted routed and Unlimited Plan 200 responses now emit `X-RateLimit-Limit-Requests` and `X-RateLimit-Remaining-Requests` (matching the fleet path), and initial `account_concurrency_exceeded` 429 refusals emit `Remaining=0`, `X-RateLimit-Reset-Requests`, and `Retry-After`. `clearSpilloverHeaders` clears `X-RateLimit-*-Requests` alongside unsuffixed quota headers so stale fleet headers never survive spillover.
+- **CORS exposure:** `Access-Control-Expose-Headers` now includes `Retry-After`, `Server-Timing`, `X-RateLimit-Limit`, `X-RateLimit-Remaining`, `X-RateLimit-Reset`, `X-RateLimit-Limit-Requests`, `X-RateLimit-Remaining-Requests`, and `X-RateLimit-Reset-Requests`.
+- **Streaming & HTTP/2:** Routed streaming requests send `Accept-Encoding: identity` to prevent upstream gzip buffering, and `outbound.NewTransport()` sets `ForceAttemptHTTP2 = true` explicitly.
 
 **Change log v0.9.157 (2026-12-19):** Standby database replication, off by default; nothing changes for buyers. `MACPROVIDER_GATEWAY_REPLICATION_ROLE`: empty (off), `primary` or `standby`; neither can be a blue/green instance.
 

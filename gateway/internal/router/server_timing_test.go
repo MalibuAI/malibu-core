@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
@@ -13,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/augstar/macprovider-gateway/internal/config"
 	"github.com/augstar/macprovider-gateway/internal/outbound"
 )
 
@@ -31,35 +33,47 @@ func TestOutboundTransportEnforcesHTTP2AndPoolCaps(t *testing.T) {
 
 func TestParseRelayTimingHeader(t *testing.T) {
 	cases := []struct {
-		name string
-		raw  string
-		want relayTiming
+		name   string
+		values []string
+		want   relayTiming
 	}{
 		{
-			name: "valid",
-			raw:  "relay=4,upstream=128",
-			want: relayTiming{relayMS: 4, upstreamMS: 128, hasRelay: true, hasUpstream: true},
+			name:   "valid",
+			values: []string{"relay=4,upstream=128"},
+			want:   relayTiming{upstreamMS: 128, hasUpstream: true},
 		},
 		{
-			name: "ignores_unknown_and_vendor_fields",
-			raw:  "vendor=secret,relay=7,upstream=45,seller=hidden",
-			want: relayTiming{relayMS: 7, upstreamMS: 45, hasRelay: true, hasUpstream: true},
+			name:   "ignores_unknown_and_vendor_fields",
+			values: []string{"vendor=secret,relay=7,upstream=45,seller=hidden"},
+			want:   relayTiming{upstreamMS: 45, hasUpstream: true},
 		},
 		{
-			name: "ignores_negative_and_malformed",
-			raw:  "relay=-5,upstream=abc",
-			want: relayTiming{},
+			name:   "multi_header_and_first_valid_wins",
+			values: []string{"relay=2", "upstream=42", "upstream=999999"},
+			want:   relayTiming{upstreamMS: 42, hasUpstream: true},
 		},
 		{
-			name: "clamps_huge",
-			raw:  "relay=9999999,upstream=5000000",
-			want: relayTiming{relayMS: maxServerTimingMS, upstreamMS: maxServerTimingMS, hasRelay: true, hasUpstream: true},
+			name:   "ignores_negative_and_malformed",
+			values: []string{"relay=-5,upstream=abc"},
+			want:   relayTiming{},
+		},
+		{
+			name:   "clamps_huge",
+			values: []string{"upstream=5000000"},
+			want:   relayTiming{upstreamMS: maxServerTimingMS, hasUpstream: true},
+		},
+		{
+			name:   "respects_token_cap",
+			values: []string{"a=1,b=2,c=3,d=4,e=5,f=6,g=7,h=8,upstream=99"},
+			want:   relayTiming{},
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			h := http.Header{}
-			h.Set(relayTimingHeader, tc.raw)
+			for _, v := range tc.values {
+				h.Add(relayTimingHeader, v)
+			}
 			got := parseRelayTimingHeader(h)
 			if got != tc.want {
 				t.Fatalf("got %+v, want %+v", got, tc.want)
@@ -69,39 +83,60 @@ func TestParseRelayTimingHeader(t *testing.T) {
 }
 
 func TestSetRoutedAndFleetServerTiming(t *testing.T) {
+	// Streaming: header arrived in 150ms (relay measured upstream=120ms), first content token at 2000ms.
+	// hop must stay 30ms (header overhead only); upstream absorbs the 1850ms pre-token thinking/prefill.
 	h := http.Header{}
 	respH := http.Header{}
 	respH.Set(relayTimingHeader, "relay=3,upstream=120,vendor=spoof")
-	setRoutedServerTiming(h, respH, 15, 200, 215)
-	if got := h.Get("Server-Timing"); got != "admit;dur=15, hop;dur=80, upstream;dur=120, total;dur=215" {
-		t.Fatalf("routed Server-Timing=%q", got)
+	setRoutedServerTiming(h, respH, 15, 150, 2000, 2015, true)
+	if got := h.Get("Server-Timing"); got != "admit;dur=15, hop;dur=30, upstream;dur=1970, total;dur=2015" {
+		t.Fatalf("streaming routed Server-Timing=%q", got)
 	}
 
+	// Relay-reported upstream > gateway header arrival clamps hop to 0.
 	h2 := http.Header{}
 	respH2 := http.Header{}
 	respH2.Set(relayTimingHeader, "upstream=999")
-	setRoutedServerTiming(h2, respH2, 10, 100, 110)
-	if got := h2.Get("Server-Timing"); got != "admit;dur=10, hop;dur=0, upstream;dur=100, total;dur=110" {
+	setRoutedServerTiming(h2, respH2, 10, 100, 180, 190, true)
+	if got := h2.Get("Server-Timing"); got != "admit;dur=10, hop;dur=0, upstream;dur=180, total;dur=190" {
 		t.Fatalf("clamped routed Server-Timing=%q", got)
 	}
 
+	// Missing header duration (e.g., hedged winner) skips hop split instead of inventing one.
 	h3 := http.Header{}
-	setRoutedServerTiming(h3, http.Header{}, 10, 100, 110)
+	setRoutedServerTiming(h3, respH, 10, 0, 100, 110, false)
 	if got := h3.Get("Server-Timing"); got != "admit;dur=10, upstream;dur=100, total;dur=110" {
+		t.Fatalf("no-header-dur routed Server-Timing=%q", got)
+	}
+
+	// Missing relay header skips hop split.
+	h4 := http.Header{}
+	setRoutedServerTiming(h4, http.Header{}, 10, 50, 100, 110, true)
+	if got := h4.Get("Server-Timing"); got != "admit;dur=10, upstream;dur=100, total;dur=110" {
 		t.Fatalf("fallback routed Server-Timing=%q", got)
 	}
 
+	// Fleet: admit (pre-coordinator) and upstream (coordinator + provider incl. queue wait) are disjoint;
+	// coordAdmissionMS is never double-counted or allowed to overflow int64.
 	base := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
 	ft := &gatewayPhaseTiming{
 		startedAt:             base,
 		coordinatorStartAt:    base.Add(20 * time.Millisecond),
 		coordinatorResponseAt: base.Add(150 * time.Millisecond),
-		coordAdmissionMS:      5,
+		coordAdmissionMS:      math.MaxInt64,
 	}
-	h4 := http.Header{}
-	setFleetServerTiming(h4, ft, base.Add(160*time.Millisecond))
-	if got := h4.Get("Server-Timing"); got != "admit;dur=25, upstream;dur=130, total;dur=160" {
+	h5 := http.Header{}
+	setFleetServerTiming(h5, ft, base.Add(160*time.Millisecond))
+	if got := h5.Get("Server-Timing"); got != "admit;dur=20, upstream;dur=130, total;dur=160" {
 		t.Fatalf("fleet Server-Timing=%q", got)
+	}
+
+	// nil or zero startedAt is a no-op.
+	h6 := http.Header{}
+	setFleetServerTiming(h6, nil, base)
+	setFleetServerTiming(h6, &gatewayPhaseTiming{}, base)
+	if got := h6.Get("Server-Timing"); got != "" {
+		t.Fatalf("expected empty Server-Timing for nil/zero timing, got %q", got)
 	}
 }
 
@@ -120,6 +155,25 @@ func TestCopyCleanHeadersDropsUpstreamServerTimingAndRelayTiming(t *testing.T) {
 	}
 	if got := dst.Get("Content-Type"); got != "application/json" {
 		t.Fatalf("Content-Type=%q, want application/json", got)
+	}
+}
+
+func TestClearSpilloverHeadersRemovesConcurrencyHeaders(t *testing.T) {
+	h := http.Header{}
+	h.Set("X-RateLimit-Limit", "100")
+	h.Set("X-RateLimit-Remaining", "50")
+	h.Set("X-RateLimit-Reset", "123")
+	h.Set("X-RateLimit-Limit-Requests", "4")
+	h.Set("X-RateLimit-Remaining-Requests", "3")
+	h.Set("X-RateLimit-Reset-Requests", "456")
+	clearSpilloverHeaders(h)
+	for _, k := range []string{
+		"X-RateLimit-Limit", "X-RateLimit-Remaining", "X-RateLimit-Reset",
+		"X-RateLimit-Limit-Requests", "X-RateLimit-Remaining-Requests", "X-RateLimit-Reset-Requests",
+	} {
+		if got := h.Get(k); got != "" {
+			t.Fatalf("expected %s cleared, got %q", k, got)
+		}
 	}
 }
 
@@ -162,6 +216,8 @@ func TestUnlimitedSlotsAcquireWithRemaining(t *testing.T) {
 func TestRoutedServerTimingAndRateLimitHeadersEndToEnd(t *testing.T) {
 	var mu sync.Mutex
 	var sawStreamAcceptEncoding string
+	streamRelease := make(chan struct{})
+	streamStarted := make(chan struct{})
 
 	upstreamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body strings.Builder
@@ -174,6 +230,14 @@ func TestRoutedServerTimingAndRateLimitHeadersEndToEnd(t *testing.T) {
 			if err != nil {
 				break
 			}
+		}
+		if strings.Contains(body.String(), `"hold_for_429"`) {
+			select {
+			case <-streamStarted:
+			default:
+				close(streamStarted)
+			}
+			<-streamRelease
 		}
 		if strings.Contains(body.String(), `"stream":true`) {
 			mu.Lock()
@@ -194,15 +258,22 @@ func TestRoutedServerTimingAndRateLimitHeadersEndToEnd(t *testing.T) {
 	}))
 	defer upstreamSrv.Close()
 
+	var unlimitedMode sync.Map
 	coordSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/internal/routed-billing/admit":
-			writeJSON(w, http.StatusOK, routedBillingAdmitResponse{
-				HoldID: "rh_obs_1", AccountID: "acct-obs", RequestID: "r-obs",
+			_, isUnl := unlimitedMode.Load("on")
+			resp := routedBillingAdmitResponse{
+				HoldID: "rh_obs_" + strconv.FormatInt(time.Now().UnixNano(), 10), AccountID: "acct-obs", RequestID: "r-obs",
 				Model: "deepseek/deepseek-v4.1-flash-uncensored", NormalizedModel: "deepseek/deepseek-v4.1-flash-uncensored",
 				Funding: "prepaid", Day: "2026-12-20", BoundCredits: 300,
 				PromptRatePerMtok: 100, PromptCacheHitRatePerMtok: 25,
-			})
+			}
+			if isUnl {
+				resp.UnlimitedApplied = true
+				resp.UnlimitedAgents = 1
+			}
+			writeJSON(w, http.StatusOK, resp)
 		case "/internal/routed-billing/close":
 			writeJSON(w, http.StatusOK, map[string]any{"gross_credits": 10})
 		default:
@@ -256,13 +327,68 @@ func TestRoutedServerTimingAndRateLimitHeadersEndToEnd(t *testing.T) {
 	if rec2.Header().Get(relayTimingHeader) != "" {
 		t.Fatalf("stream leaked %s=%q", relayTimingHeader, rec2.Header().Get(relayTimingHeader))
 	}
-	if rec2.Header().Get("X-RateLimit-Limit-Requests") == "" || rec2.Header().Get("X-RateLimit-Remaining-Requests") == "" {
-		t.Fatalf("stream missing concurrency headers: limit=%q rem=%q", rec2.Header().Get("X-RateLimit-Limit-Requests"), rec2.Header().Get("X-RateLimit-Remaining-Requests"))
-	}
 	mu.Lock()
 	gotAE := sawStreamAcceptEncoding
 	mu.Unlock()
 	if gotAE != "identity" {
 		t.Fatalf("stream upstream Accept-Encoding=%q, want identity", gotAE)
+	}
+
+	// Unlimited 200 emits Unlimited concurrency slot headers (1 agent = 2 slots -> remaining 1).
+	unlimitedMode.Store("on", true)
+	reqU := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(`{"model":"deepseek/deepseek-v4.1-flash-uncensored","messages":[{"role":"user","content":"hi"}],"stream":false}`))
+	reqU.Header.Set("Authorization", "Bearer "+key)
+	reqU.Header.Set("Content-Type", "application/json")
+	recU := httptest.NewRecorder()
+	h.ServeHTTP(recU, reqU)
+	if recU.Code != http.StatusOK {
+		t.Fatalf("unlimited status=%d body=%s", recU.Code, recU.Body.String())
+	}
+	if got := recU.Header().Get("X-RateLimit-Limit-Requests"); got != strconv.Itoa(unlimitedSlotsPerSeat) {
+		t.Fatalf("unlimited limit=%q want %d", got, unlimitedSlotsPerSeat)
+	}
+	if got := recU.Header().Get("X-RateLimit-Remaining-Requests"); got != strconv.Itoa(unlimitedSlotsPerSeat-1) {
+		t.Fatalf("unlimited remaining=%q want %d", got, unlimitedSlotsPerSeat-1)
+	}
+	unlimitedMode.Delete("on")
+
+	// Initial account_concurrency_exceeded 429 emits Limit, Remaining=0, Reset-Requests, and Retry-After.
+	// Note: test harness defaults AccountConcurrency via policy; use a fresh routerBackendManager check below
+	// and hold all active slots via a blocked request.
+	h429, store429, _, cfg429 := newTestHarnessConfig(t, fakeOAuth{}, func(c *config.Config) {
+		testRouterBackendConfig(coordSrv.URL, upstreamSrv.URL)(c)
+		c.Quotas.AccountConcurrency = 1
+		c.Quotas.FreeAccountConcurrency = 1
+	})
+	key429 := createAccountAndKey(t, store429, cfg429, "acct-obs")
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		rHold := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(`{"model":"deepseek/deepseek-v4.1-flash-uncensored","messages":[{"role":"user","content":"hold_for_429"}],"stream":false}`))
+		rHold.Header.Set("Authorization", "Bearer "+key429)
+		rHold.Header.Set("Content-Type", "application/json")
+		h429.ServeHTTP(httptest.NewRecorder(), rHold)
+	}()
+	select {
+	case <-streamStarted:
+	case <-time.After(3 * time.Second):
+		close(streamRelease)
+		t.Fatal("timed out waiting for holding request")
+	}
+	rReject := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(`{"model":"deepseek/deepseek-v4.1-flash-uncensored","messages":[{"role":"user","content":"hi"}],"stream":false}`))
+	rReject.Header.Set("Authorization", "Bearer "+key429)
+	rReject.Header.Set("Content-Type", "application/json")
+	recReject := httptest.NewRecorder()
+	h429.ServeHTTP(recReject, rReject)
+	close(streamRelease)
+	<-done
+	if recReject.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429, got %d body=%s", recReject.Code, recReject.Body.String())
+	}
+	if recReject.Header().Get("X-RateLimit-Remaining-Requests") != "0" {
+		t.Fatalf("429 remaining=%q want 0", recReject.Header().Get("X-RateLimit-Remaining-Requests"))
+	}
+	if recReject.Header().Get("Retry-After") == "" || recReject.Header().Get("X-RateLimit-Reset-Requests") == "" {
+		t.Fatalf("429 missing backoff headers: Retry-After=%q Reset=%q", recReject.Header().Get("Retry-After"), recReject.Header().Get("X-RateLimit-Reset-Requests"))
 	}
 }

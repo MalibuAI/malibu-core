@@ -2606,6 +2606,9 @@ func clearSpilloverHeaders(h http.Header) {
 	h.Del("X-RateLimit-Limit")
 	h.Del("X-RateLimit-Remaining")
 	h.Del("X-RateLimit-Reset")
+	h.Del("X-RateLimit-Limit-Requests")
+	h.Del("X-RateLimit-Remaining-Requests")
+	h.Del("X-RateLimit-Reset-Requests")
 	h.Del(privacyModeHeader)
 	h.Del(privacyModeDisclosureHeader)
 }
@@ -3768,7 +3771,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 	}
 
 	rlLimit, rlRemaining := 0, 0
-	if !probedPastAcctCap && accountConc > 0 {
+	if !probedPastAcctCap && accountConc > 0 && subject.AccountID != "" {
 		rlLimit, rlRemaining = accountConc, acctRemaining
 	}
 	setUnlimitedLaneHeaders(w.Header(), admitResp)
@@ -3939,9 +3942,11 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		cancelWin        func()
 		endpoint         string
 		servedUpstreamID string
-		preTokenRes      *routedPreTokenProbeResult
-		attemptWallStart = time.Now()
-		lastCloseReason  = "upstream_error"
+		preTokenRes         *routedPreTokenProbeResult
+		attemptWallStart    = time.Now()
+		attemptHeaderDur    time.Duration
+		hasAttemptHeaderDur bool
+		lastCloseReason     = "upstream_error"
 		lastHTTPStatus   = http.StatusServiceUnavailable
 		lastErrType      = "service_unavailable"
 		lastErrCode      = "routed_backend_unavailable"
@@ -4282,11 +4287,14 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		}
 
 		if attemptResp.StatusCode == http.StatusOK {
+			hdrDur := time.Since(attemptStart)
 			if !chat.Stream {
 				resp = attemptResp
 				endpoint = target.baseURL
 				servedUpstreamID = target.upstreamID
 				attemptWallStart = attemptStart
+				attemptHeaderDur = hdrDur
+				hasAttemptHeaderDur = true
 				defer releaseLeg()
 				break
 			}
@@ -4315,6 +4323,8 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 				servedUpstreamID = target.upstreamID
 				preTokenRes = &probe
 				attemptWallStart = attemptStart
+				attemptHeaderDur = hdrDur
+				hasAttemptHeaderDur = true
 				defer releaseLeg()
 				break
 			}
@@ -4526,7 +4536,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			setConcurrencyRateLimitHeaders(w, rlLimit, rlRemaining, 0, s.now())
 		}
 		if relayBlindExecutionFor(r) == nil {
-			setRoutedServerTiming(w.Header(), resp.Header, admitWallMS, time.Since(attemptWallStart).Milliseconds(), time.Since(reqWallStart).Milliseconds())
+			setRoutedServerTiming(w.Header(), resp.Header, admitWallMS, attemptHeaderDur.Milliseconds(), elapsed.Milliseconds(), time.Since(reqWallStart).Milliseconds(), hasAttemptHeaderDur)
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
@@ -4572,7 +4582,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		setConcurrencyRateLimitHeaders(w, rlLimit, rlRemaining, 0, s.now())
 	}
 	if relayBlindExecutionFor(r) == nil {
-		setRoutedServerTiming(w.Header(), resp.Header, admitWallMS, preTokenRes.ttft.Milliseconds(), time.Since(reqWallStart).Milliseconds())
+		setRoutedServerTiming(w.Header(), resp.Header, admitWallMS, attemptHeaderDur.Milliseconds(), preTokenRes.ttft.Milliseconds(), time.Since(reqWallStart).Milliseconds(), hasAttemptHeaderDur)
 	}
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-store")

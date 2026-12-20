@@ -9,14 +9,13 @@ import (
 )
 
 const (
-	relayTimingHeader = "X-Malibu-Relay-Timing"
-	maxServerTimingMS = int64(3_600_000)
+	relayTimingHeader        = "X-Malibu-Relay-Timing"
+	maxServerTimingMS        = int64(3_600_000)
+	maxRelayTimingTokens     = 8
 )
 
 type relayTiming struct {
-	relayMS     int64
 	upstreamMS  int64
-	hasRelay    bool
 	hasUpstream bool
 }
 
@@ -30,35 +29,35 @@ func clampServerTimingMS(ms int64) int64 {
 	return ms
 }
 
-// parseRelayTimingHeader strictly parses coarse numeric timing tokens from the
-// internal relay response header (e.g. "relay=3,upstream=412"). Unknown keys,
-// malformed tokens, negatives, and out-of-range values are ignored so raw
-// upstream header text can never reach a buyer response.
+// parseRelayTimingHeader strictly parses the coarse numeric upstream duration
+// token from the internal relay response header (e.g. "relay=3,upstream=412").
+// It reads all header lines (bounded token count), keeps the first valid
+// "upstream" integer, and ignores unknown keys, duplicates, negatives, and
+// malformed values so raw upstream header text can never reach a buyer response.
 func parseRelayTimingHeader(h http.Header) relayTiming {
 	var rt relayTiming
 	if h == nil {
 		return rt
 	}
-	raw := strings.TrimSpace(h.Get(relayTimingHeader))
-	if raw == "" {
-		return rt
-	}
-	for _, part := range strings.Split(raw, ",") {
-		k, v, ok := strings.Cut(strings.TrimSpace(part), "=")
-		if !ok {
-			continue
-		}
-		ms, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
-		if err != nil || ms < 0 {
-			continue
-		}
-		ms = clampServerTimingMS(ms)
-		switch strings.ToLower(strings.TrimSpace(k)) {
-		case "relay":
-			rt.relayMS = ms
-			rt.hasRelay = true
-		case "upstream":
-			rt.upstreamMS = ms
+	seen := 0
+	for _, line := range h.Values(relayTimingHeader) {
+		for _, part := range strings.Split(line, ",") {
+			if seen >= maxRelayTimingTokens {
+				return rt
+			}
+			seen++
+			k, v, ok := strings.Cut(strings.TrimSpace(part), "=")
+			if !ok {
+				continue
+			}
+			if !strings.EqualFold(strings.TrimSpace(k), "upstream") || rt.hasUpstream {
+				continue
+			}
+			ms, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+			if err != nil || ms < 0 {
+				continue
+			}
+			rt.upstreamMS = clampServerTimingMS(ms)
 			rt.hasUpstream = true
 		}
 	}
@@ -85,32 +84,48 @@ func setServerTimingHeader(h http.Header, admitMS, hopMS, upstreamMS, totalMS in
 	h.Set("Server-Timing", strings.Join(parts, ", "))
 }
 
-func setRoutedServerTiming(h http.Header, respHeader http.Header, admitMS, gwCallMS, totalMS int64) {
+// setRoutedServerTiming splits gwCallMS into hop (gateway<->relay + relay setup
+// up to HTTP response headers) and upstream (remaining call/TTFT time) using
+// header-arrival durations so pre-token thinking/prefill and post-body close
+// RPCs are never misattributed to hop.
+func setRoutedServerTiming(h http.Header, respHeader http.Header, admitMS, gwHeaderMS, gwCallMS, totalMS int64, hasHeaderDur bool) {
 	gwCallMS = clampServerTimingMS(gwCallMS)
+	if !hasHeaderDur {
+		setServerTimingHeader(h, admitMS, 0, gwCallMS, totalMS, true, false, true)
+		return
+	}
+	gwHeaderMS = clampServerTimingMS(gwHeaderMS)
 	rt := parseRelayTimingHeader(respHeader)
 	if rt.hasUpstream {
-		upMS := rt.upstreamMS
-		if upMS > gwCallMS {
-			upMS = gwCallMS
+		upHdr := rt.upstreamMS
+		if upHdr > gwHeaderMS {
+			upHdr = gwHeaderMS
 		}
-		hopMS := gwCallMS - upMS
-		setServerTimingHeader(h, admitMS, hopMS, upMS, totalMS, true, true, true)
+		hopMS := gwHeaderMS - upHdr
+		upstreamMS := gwCallMS - hopMS
+		if upstreamMS < 0 {
+			upstreamMS = 0
+		}
+		setServerTimingHeader(h, admitMS, hopMS, upstreamMS, totalMS, true, true, true)
 		return
 	}
 	setServerTimingHeader(h, admitMS, 0, gwCallMS, totalMS, true, false, true)
 }
 
+// setFleetServerTiming emits disjoint gateway phases (admit = pre-coordinator
+// gateway work, upstream = coordinator + provider call including coordinator
+// admission queue wait, total = request start to response headers commit).
 func setFleetServerTiming(h http.Header, timing *gatewayPhaseTiming, now time.Time) {
 	if timing == nil || timing.startedAt.IsZero() {
 		return
 	}
-	admitMS := millisBetween(timing.startedAt, timing.coordinatorStartAt) + timing.coordAdmissionMS
+	hasUpstream := !timing.coordinatorStartAt.IsZero()
+	admitMS := clampServerTimingMS(millisBetween(timing.startedAt, timing.coordinatorStartAt))
 	upEnd := timing.coordinatorResponseAt
 	if upEnd.IsZero() {
 		upEnd = now
 	}
-	hasUpstream := !timing.coordinatorStartAt.IsZero()
-	upstreamMS := millisBetween(timing.coordinatorStartAt, upEnd)
-	totalMS := millisBetween(timing.startedAt, now)
+	upstreamMS := clampServerTimingMS(millisBetween(timing.coordinatorStartAt, upEnd))
+	totalMS := clampServerTimingMS(millisBetween(timing.startedAt, now))
 	setServerTimingHeader(h, admitMS, 0, upstreamMS, totalMS, true, false, hasUpstream)
 }

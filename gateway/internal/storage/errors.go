@@ -63,4 +63,7 @@ var (
 	ErrSupportMessageLimitReached = errors.New("support ticket message limit reached")
 	ErrSupportTicketClosed        = errors.New("support ticket is closed")
 	ErrSupportHumanTakeover       = errors.New("support ticket is under human takeover")
+	ErrSupportVisitorCapacity     = errors.New("anonymous support chat is at capacity")
+	ErrSupportDraftNotPending     = errors.New("support draft is not pending")
+	ErrSupportDraftLimitReached   = errors.New("support ticket pending draft limit reached")
 )

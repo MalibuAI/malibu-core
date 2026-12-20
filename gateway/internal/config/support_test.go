@@ -116,3 +116,22 @@ func TestSupportConfigValidation(t *testing.T) {
 		}
 	})
 }
+
+func TestSupportVisitorLimitDefaultsAndBounds(t *testing.T) {
+	c := DefaultSupportConfig()
+	if c.MaxOpenVisitorTickets != DefaultSupportMaxOpenVisitorTickets || c.VisitorMessagesPerDay != DefaultSupportVisitorMessagesPerDay || c.VisitorRetentionDays != DefaultSupportVisitorRetentionDays {
+		t.Fatalf("defaults=%+v", c)
+	}
+	for name, mut := range map[string]func(*SupportConfig){
+		"zero open cap":      func(c *SupportConfig) { c.MaxOpenVisitorTickets = 0 },
+		"negative daily":     func(c *SupportConfig) { c.VisitorMessagesPerDay = -1 },
+		"zero retention":     func(c *SupportConfig) { c.VisitorRetentionDays = 0 },
+		"too long retention": func(c *SupportConfig) { c.VisitorRetentionDays = 366 },
+	} {
+		c := DefaultSupportConfig()
+		mut(&c)
+		if err := c.validate(); err == nil {
+			t.Fatalf("%s: expected validation error", name)
+		}
+	}
+}

@@ -255,6 +255,7 @@ type Server struct {
 	supportLimits                 *requestRateLimiter
 	supportEmailSem               chan struct{}
 	supportEmailWG                sync.WaitGroup
+	supportDrafts                 supportDraftCounters
 }
 
 type prepaidObservation struct {
@@ -351,6 +352,8 @@ type ReadStore interface {
 	GetSupportTicketByVisitorHash(ctx context.Context, ticketID, visitorTokenHash string) (storage.SupportTicket, []storage.SupportTicketMessage, error)
 	AdminListSupportTickets(ctx context.Context, filter storage.SupportTicketAdminFilter) ([]storage.SupportTicketSummary, error)
 	AdminGetSupportTicket(ctx context.Context, ticketID string) (storage.SupportTicket, []storage.SupportTicketMessage, error)
+	AdminListSupportDrafts(ctx context.Context, ticketID string) ([]storage.SupportTicketDraft, error)
+	CountActiveVisitorSupportTickets(ctx context.Context, since time.Time) (int, error)
 }
 
 type Option func(*Server)
@@ -709,6 +712,10 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(s.inflight.prometheus()))
 		_, _ = w.Write([]byte(s.routedSlotsPrometheus()))
 		_, _ = w.Write([]byte(s.routedOfflinePrometheus()))
+	}
+	if s.privacyMetricsAllowed(r) { // support queue health is internal
+		_, _ = w.Write([]byte(s.supportWebhook().prometheus()))
+		_, _ = w.Write([]byte(s.supportDrafts.prometheus()))
 	}
 	if s.routerBackend != nil && s.privacyMetricsAllowed(r) { // routed load is internal
 		_, _ = w.Write([]byte(s.routerBackend.slots.prometheus()))
@@ -3328,6 +3335,9 @@ var gatewayRetryableByCode = map[string]bool{
 	"support_store_failed":       true,
 	"support_token_failed":       true,
 	"support_unavailable":        true,
+	// Visitor chat at its global cap or daily ceiling: clears as tickets
+	// close or the rolling window moves.
+	"support_chat_busy": true,
 }
 
 // gatewayPermanentCodes is the explicit "yes, false is correct" allow-list
@@ -3352,6 +3362,7 @@ var gatewayPermanentCodes = map[string]bool{
 	"ticket_closed": true, "ticket_message_limit": true, "ticket_not_found": true, "too_many_open_tickets": true,
 	"invalid_text": true, "empty_message": true, "message_too_long": true,
 	"invalid_subject": true, "subject_required": true, "subject_too_long": true,
+	"draft_not_pending": true, "draft_limit": true, "invalid_draft_decision": true,
 	// SPEC-056 seller API refusals.
 	"seller_marketplace_unavailable": true, "invalid_seller_key": true, "seller_console_auth_required": true, "seller_self_serve_closed": true,
 	"credential_reported": true, "invalid_report": true, "invalid_denylist_import": true, "invalid_denylist_remove": true, "denylist_entry_not_found": true,

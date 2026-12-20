@@ -11,9 +11,13 @@ import (
 )
 
 const (
-	supportMaxListLimit      = 200
+	// supportMaxListLimit leaves room for the admin list's one-row lookahead.
+	supportMaxListLimit      = 500
 	supportMaxThreadMessages = 1000
 	supportTimeLayout        = "2006-01-02T15:04:05.000000000Z"
+	supportMaxPendingDrafts  = 20
+	supportMaxListedDrafts   = 100
+	supportMaxAgentNotes     = 100
 )
 
 var (
@@ -138,12 +142,18 @@ func scanSupportMessages(rows *sql.Rows) ([]storage.SupportTicketMessage, error)
 
 const supportTicketColumns = `ticket_id, account_id, visitor_token_hash, visitor_email, channel, category, subject, status, priority, handler_mode, attached_request_id, source_page, last_user_activity_at, created_at, updated_at, closed_at`
 
-func (s *Store) CreateSupportTicket(ctx context.Context, ticket storage.SupportTicket, firstMsg storage.SupportTicketMessage, maxOpenPerAccount int) error {
+func (s *Store) CreateSupportTicket(ctx context.Context, ticket storage.SupportTicket, firstMsg storage.SupportTicketMessage, maxOpenPerAccount int, visitor storage.SupportVisitorLimits) error {
 	tx, err := s.beginImmediate(ctx)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
+
+	if ticket.AccountID == "" {
+		if err := checkVisitorCapacityTx(ctx, tx, visitor); err != nil {
+			return err
+		}
+	}
 
 	if maxOpenPerAccount > 0 && ticket.AccountID != "" {
 		var openCount int
@@ -225,6 +235,36 @@ func (s *Store) CreateSupportTicket(ctx context.Context, ticket storage.SupportT
 	}
 
 	return tx.Commit()
+}
+
+// checkVisitorCapacityTx enforces the global cap on active unclaimed visitor
+// tickets inside the caller's write transaction.
+func checkVisitorCapacityTx(ctx context.Context, tx *immediateTx, visitor storage.SupportVisitorLimits) error {
+	if visitor.MaxOpenVisitorTickets <= 0 {
+		return nil
+	}
+	var n int
+	if err := tx.QueryRowContext(ctx, activeVisitorCountSQL, encodeSupportTime(visitor.ActiveSince)).Scan(&n); err != nil {
+		return err
+	}
+	if n >= visitor.MaxOpenVisitorTickets {
+		return storage.ErrSupportVisitorCapacity
+	}
+	return nil
+}
+
+// activeVisitorCountSQL counts active unclaimed visitor tickets updated at
+// or after ? (the empty string counts all of them).
+const activeVisitorCountSQL = `
+	SELECT COUNT(*) FROM support_tickets
+	WHERE account_id = '' AND status IN ('open', 'waiting_on_user', 'escalated') AND updated_at >= ?`
+
+// CountActiveVisitorSupportTickets is the read-side pre-check for the
+// visitor cap; the write transaction re-checks it.
+func (s *Store) CountActiveVisitorSupportTickets(ctx context.Context, since time.Time) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, activeVisitorCountSQL, encodeSupportTime(since)).Scan(&n)
+	return n, err
 }
 
 func (s *Store) ListSupportTicketsByAccount(ctx context.Context, accountID, statusFilter string, limit int) ([]storage.SupportTicketSummary, error) {
@@ -408,6 +448,11 @@ func (s *Store) AppendSupportUserMessage(ctx context.Context, p storage.SupportU
 				return storage.SupportTicket{}, storage.SupportTicketMessage{}, storage.ErrSupportOpenLimitReached
 			}
 		}
+		if ticket.Status == "resolved" && ticket.AccountID == "" {
+			if err := checkVisitorCapacityTx(ctx, tx, p.VisitorLimits); err != nil {
+				return storage.SupportTicket{}, storage.SupportTicketMessage{}, err
+			}
+		}
 		nextStatus = "open"
 	}
 
@@ -586,6 +631,27 @@ func (s *Store) AdminListSupportTickets(ctx context.Context, filter storage.Supp
 		clauses = append(clauses, "t.account_id = ?")
 		args = append(args, filter.AccountID)
 	}
+	switch filter.HasAccount {
+	case "true":
+		clauses = append(clauses, "t.account_id != ''")
+	case "false":
+		clauses = append(clauses, "t.account_id = ''")
+	}
+	if filter.AgentScope {
+		clauses = append(clauses, "t.status IN ('open', 'waiting_on_user', 'resolved') AND t.handler_mode != 'human_only'")
+	}
+	if filter.PendingDraft {
+		clauses = append(clauses, "EXISTS (SELECT 1 FROM support_ticket_drafts d WHERE d.ticket_id = t.ticket_id AND d.state = 'pending')")
+	}
+	if filter.AwaitingReply {
+		clauses = append(clauses, "COALESCE((SELECT m3.sender_role FROM support_ticket_messages m3 WHERE m3.ticket_id = t.ticket_id AND m3.is_internal_note = 0 ORDER BY m3.created_at DESC, m3.message_id DESC LIMIT 1), '') = 'user'")
+	}
+	if !filter.BeforeUpdatedAt.IsZero() {
+		// Keyset pagination in (updated_at DESC, ticket_id DESC) order.
+		clauses = append(clauses, "(t.updated_at < ? OR (t.updated_at = ? AND t.ticket_id < ?))")
+		enc := encodeSupportTime(filter.BeforeUpdatedAt)
+		args = append(args, enc, enc, filter.BeforeTicketID)
+	}
 	where := ""
 	if len(clauses) > 0 {
 		where = "WHERE " + strings.Join(clauses, " AND ")
@@ -649,13 +715,14 @@ func (s *Store) AdminGetSupportTicket(ctx context.Context, ticketID string) (sto
 	return ticket, msgs, nil
 }
 
-func (s *Store) AdminReplySupportTicket(ctx context.Context, p storage.SupportAdminReplyParams) (storage.SupportTicket, storage.SupportTicketMessage, error) {
+func (s *Store) AdminReplySupportTicket(ctx context.Context, p storage.SupportAdminReplyParams) (storage.SupportAdminReplyResult, error) {
+	var none storage.SupportAdminReplyResult
 	if p.TicketID == "" {
-		return storage.SupportTicket{}, storage.SupportTicketMessage{}, storage.ErrNotFound
+		return none, storage.ErrNotFound
 	}
 	tx, err := s.beginImmediate(ctx)
 	if err != nil {
-		return storage.SupportTicket{}, storage.SupportTicketMessage{}, err
+		return none, err
 	}
 	defer tx.Rollback()
 
@@ -666,51 +733,59 @@ func (s *Store) AdminReplySupportTicket(ctx context.Context, p storage.SupportAd
 	`, p.TicketID))
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return storage.SupportTicket{}, storage.SupportTicketMessage{}, storage.ErrNotFound
+			return none, storage.ErrNotFound
 		}
-		return storage.SupportTicket{}, storage.SupportTicketMessage{}, err
+		return none, err
 	}
 	if p.NextStatus != "" && !validSupportStatuses[p.NextStatus] {
-		return storage.SupportTicket{}, storage.SupportTicketMessage{}, errors.New("invalid support ticket status")
+		return none, errors.New("invalid support ticket status")
 	}
 	if p.SetHandlerMode != "" && !validSupportHandlerModes[p.SetHandlerMode] {
-		return storage.SupportTicket{}, storage.SupportTicketMessage{}, errors.New("invalid support handler mode")
+		return none, errors.New("invalid support handler mode")
 	}
 	if p.Message.SenderRole != "agent" && p.Message.SenderRole != "operator" {
-		return storage.SupportTicket{}, storage.SupportTicketMessage{}, errors.New("invalid support sender role")
+		return none, errors.New("invalid support sender role")
+	}
+	if p.AgentToken && p.Message.SenderRole != "agent" {
+		return none, errors.New("support agent token may only reply as agent")
 	}
 	if p.Message.SenderRole == "agent" && (ticket.HandlerMode == "human_only" || ticket.Status == "escalated") {
-		return storage.SupportTicket{}, storage.SupportTicketMessage{}, storage.ErrSupportHumanTakeover
+		return none, storage.ErrSupportHumanTakeover
 	}
 	if p.Message.SenderRole == "agent" && p.SetHandlerMode != "" && p.SetHandlerMode != "human_only" {
-		return storage.SupportTicket{}, storage.SupportTicketMessage{}, storage.ErrSupportHumanTakeover
+		return none, storage.ErrSupportHumanTakeover
 	}
 	if p.Message.SenderRole == "agent" && p.NextStatus == "closed" {
-		return storage.SupportTicket{}, storage.SupportTicketMessage{}, storage.ErrSupportHumanTakeover
+		return none, storage.ErrSupportHumanTakeover
 	}
 	if ticket.Status == "closed" && (p.Message.SenderRole == "agent" || p.NextStatus == "" || p.NextStatus == "closed") {
-		return storage.SupportTicket{}, storage.SupportTicketMessage{}, storage.ErrSupportTicketClosed
+		return none, storage.ErrSupportTicketClosed
 	}
 
 	var totalMsgs int
 	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM support_ticket_messages WHERE ticket_id = ?`, ticket.TicketID).Scan(&totalMsgs); err != nil {
-		return storage.SupportTicket{}, storage.SupportTicketMessage{}, err
+		return none, err
 	}
 	if totalMsgs >= supportMaxThreadMessages {
-		return storage.SupportTicket{}, storage.SupportTicketMessage{}, storage.ErrSupportMessageLimitReached
+		return none, storage.ErrSupportMessageLimitReached
+	}
+
+	nowUTC := p.Now.UTC()
+	if p.AgentToken && ticket.HandlerMode == "agent_copilot" {
+		return s.storeAgentDraftTx(ctx, tx, ticket, p, nowUTC)
 	}
 
 	msg := p.Message
 	msg.TicketID = ticket.TicketID
 	msg.IsInternalNote = false
 	if msg.CreatedAt.IsZero() {
-		msg.CreatedAt = p.Now.UTC()
+		msg.CreatedAt = nowUTC
 	}
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO support_ticket_messages (message_id, ticket_id, sender_role, sender_label, body, is_internal_note, created_at)
 		VALUES (?, ?, ?, ?, ?, 0, ?)
 	`, msg.MessageID, msg.TicketID, msg.SenderRole, msg.SenderLabel, msg.Body, encodeSupportTime(msg.CreatedAt)); err != nil {
-		return storage.SupportTicket{}, storage.SupportTicketMessage{}, err
+		return none, err
 	}
 
 	// Note: operator-initiated reopens (explicit NextStatus on a closed ticket)
@@ -728,7 +803,6 @@ func (s *Store) AdminReplySupportTicket(ctx context.Context, p storage.SupportAd
 	} else if msg.SenderRole == "operator" {
 		nextMode = "human_only"
 	}
-	nowUTC := p.Now.UTC()
 	closedAt := ticket.ClosedAt
 	if nextStatus == "closed" && closedAt.IsZero() {
 		closedAt = nowUTC
@@ -740,7 +814,7 @@ func (s *Store) AdminReplySupportTicket(ctx context.Context, p storage.SupportAd
 		SET status = ?, handler_mode = ?, updated_at = ?, closed_at = ?
 		WHERE ticket_id = ?
 	`, nextStatus, nextMode, encodeSupportTime(nowUTC), encodeSupportTime(closedAt), ticket.TicketID); err != nil {
-		return storage.SupportTicket{}, storage.SupportTicketMessage{}, err
+		return none, err
 	}
 
 	ticket.Status = nextStatus
@@ -749,9 +823,295 @@ func (s *Store) AdminReplySupportTicket(ctx context.Context, p storage.SupportAd
 	ticket.ClosedAt = closedAt
 
 	if err := tx.Commit(); err != nil {
-		return storage.SupportTicket{}, storage.SupportTicketMessage{}, err
+		return none, err
 	}
-	return ticket, msg, nil
+	return storage.SupportAdminReplyResult{Ticket: ticket, Message: &msg}, nil
+}
+
+// storeAgentDraftTx holds an agent-token reply on an agent_copilot ticket as
+// a pending draft. Nothing becomes customer-visible until an operator
+// approves it. A hand-off to a human (escalated / human_only) still applies
+// at once, because it only takes the agent out of the loop.
+func (s *Store) storeAgentDraftTx(ctx context.Context, tx *immediateTx, ticket storage.SupportTicket, p storage.SupportAdminReplyParams, nowUTC time.Time) (storage.SupportAdminReplyResult, error) {
+	var none storage.SupportAdminReplyResult
+	if p.DraftID == "" {
+		return none, errors.New("support draft id required")
+	}
+	var pending int
+	if err := tx.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM support_ticket_drafts WHERE ticket_id = ? AND state = 'pending'
+	`, ticket.TicketID).Scan(&pending); err != nil {
+		return none, err
+	}
+	if pending >= supportMaxPendingDrafts {
+		return none, storage.ErrSupportDraftLimitReached
+	}
+	handOff := p.NextStatus == "escalated" || p.SetHandlerMode == "human_only"
+	proposed := ""
+	if !handOff {
+		switch p.NextStatus {
+		case "", "open", "waiting_on_user", "resolved":
+			proposed = p.NextStatus
+		default:
+			return none, storage.ErrSupportHumanTakeover
+		}
+	}
+	draft := storage.SupportTicketDraft{
+		DraftID: p.DraftID, TicketID: ticket.TicketID, SenderLabel: p.Message.SenderLabel, Body: p.Message.Body,
+		ProposedNextStatus: proposed, State: "pending", CreatedAt: nowUTC,
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO support_ticket_drafts (draft_id, ticket_id, sender_label, body, proposed_next_status, state, created_at)
+		VALUES (?, ?, ?, ?, ?, 'pending', ?)
+	`, draft.DraftID, draft.TicketID, draft.SenderLabel, draft.Body, draft.ProposedNextStatus, encodeSupportTime(nowUTC)); err != nil {
+		return none, err
+	}
+	if handOff {
+		nextStatus := ticket.Status
+		if p.NextStatus == "escalated" {
+			nextStatus = "escalated"
+		}
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE support_tickets SET status = ?, handler_mode = 'human_only', updated_at = ? WHERE ticket_id = ?
+		`, nextStatus, encodeSupportTime(nowUTC), ticket.TicketID); err != nil {
+			return none, err
+		}
+		ticket.Status = nextStatus
+		ticket.HandlerMode = "human_only"
+		ticket.UpdatedAt = nowUTC
+	}
+	if err := tx.Commit(); err != nil {
+		return none, err
+	}
+	return storage.SupportAdminReplyResult{Ticket: ticket, Draft: &draft}, nil
+}
+
+func scanSupportDrafts(rows *sql.Rows) ([]storage.SupportTicketDraft, error) {
+	defer rows.Close()
+	out := make([]storage.SupportTicketDraft, 0, 4)
+	for rows.Next() {
+		var d storage.SupportTicketDraft
+		var createdAt, decidedAt string
+		if err := rows.Scan(&d.DraftID, &d.TicketID, &d.SenderLabel, &d.Body, &d.ProposedNextStatus, &d.State, &d.MessageID, &createdAt, &decidedAt); err != nil {
+			return nil, err
+		}
+		d.CreatedAt = decodeSupportTime(createdAt)
+		d.DecidedAt = decodeSupportTime(decidedAt)
+		out = append(out, d)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+const supportDraftColumns = `draft_id, ticket_id, sender_label, body, proposed_next_status, state, message_id, created_at, decided_at`
+
+// AdminListSupportDrafts returns a ticket's drafts, pending first, newest
+// decided last. Admin surfaces only.
+func (s *Store) AdminListSupportDrafts(ctx context.Context, ticketID string) ([]storage.SupportTicketDraft, error) {
+	if ticketID == "" {
+		return []storage.SupportTicketDraft{}, nil
+	}
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT `+supportDraftColumns+`
+		FROM support_ticket_drafts
+		WHERE ticket_id = ?
+		ORDER BY CASE state WHEN 'pending' THEN 0 ELSE 1 END, created_at ASC, draft_id ASC
+		LIMIT ?
+	`, ticketID, supportMaxListedDrafts)
+	if err != nil {
+		return nil, err
+	}
+	return scanSupportDrafts(rows)
+}
+
+// AdminDecideSupportDraft approves or discards a pending draft. Approval
+// publishes the (optionally edited) body as a visible agent message and
+// applies the proposed or overriding status. Handler mode is unchanged:
+// approving a draft is not a human takeover.
+func (s *Store) AdminDecideSupportDraft(ctx context.Context, p storage.SupportDraftDecisionParams) (storage.SupportTicket, storage.SupportTicketDraft, *storage.SupportTicketMessage, error) {
+	var noT storage.SupportTicket
+	var noD storage.SupportTicketDraft
+	if p.TicketID == "" || p.DraftID == "" {
+		return noT, noD, nil, storage.ErrNotFound
+	}
+	tx, err := s.beginImmediate(ctx)
+	if err != nil {
+		return noT, noD, nil, err
+	}
+	defer tx.Rollback()
+
+	ticket, err := scanSupportTicket(tx.QueryRowContext(ctx, `
+		SELECT `+supportTicketColumns+` FROM support_tickets WHERE ticket_id = ?
+	`, p.TicketID))
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return noT, noD, nil, storage.ErrNotFound
+		}
+		return noT, noD, nil, err
+	}
+	rows, err := tx.QueryContext(ctx, `
+		SELECT `+supportDraftColumns+` FROM support_ticket_drafts WHERE draft_id = ? AND ticket_id = ?
+	`, p.DraftID, p.TicketID)
+	if err != nil {
+		return noT, noD, nil, err
+	}
+	drafts, err := scanSupportDrafts(rows)
+	if err != nil {
+		return noT, noD, nil, err
+	}
+	if len(drafts) == 0 {
+		return noT, noD, nil, storage.ErrNotFound
+	}
+	draft := drafts[0]
+	if draft.State != "pending" {
+		return noT, noD, nil, storage.ErrSupportDraftNotPending
+	}
+	nowUTC := p.Now.UTC()
+
+	if !p.Approve {
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE support_ticket_drafts SET state = 'discarded', decided_at = ? WHERE draft_id = ? AND state = 'pending'
+		`, encodeSupportTime(nowUTC), draft.DraftID); err != nil {
+			return noT, noD, nil, err
+		}
+		draft.State = "discarded"
+		draft.DecidedAt = nowUTC
+		if err := tx.Commit(); err != nil {
+			return noT, noD, nil, err
+		}
+		return ticket, draft, nil, nil
+	}
+
+	if ticket.Status == "closed" {
+		return noT, noD, nil, storage.ErrSupportTicketClosed
+	}
+	if p.MessageID == "" {
+		return noT, noD, nil, errors.New("support message id required")
+	}
+	nextStatus := draft.ProposedNextStatus
+	if p.NextStatus != "" {
+		nextStatus = p.NextStatus
+	}
+	switch nextStatus {
+	case "", "open", "waiting_on_user", "resolved", "escalated":
+	default:
+		return noT, noD, nil, errors.New("invalid support draft status")
+	}
+	var totalMsgs int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM support_ticket_messages WHERE ticket_id = ?`, ticket.TicketID).Scan(&totalMsgs); err != nil {
+		return noT, noD, nil, err
+	}
+	if totalMsgs >= supportMaxThreadMessages {
+		return noT, noD, nil, storage.ErrSupportMessageLimitReached
+	}
+	body := draft.Body
+	if p.EditedBody != "" {
+		body = p.EditedBody
+	}
+	msg := storage.SupportTicketMessage{
+		MessageID: p.MessageID, TicketID: ticket.TicketID, SenderRole: "agent", SenderLabel: draft.SenderLabel,
+		Body: body, CreatedAt: nowUTC,
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO support_ticket_messages (message_id, ticket_id, sender_role, sender_label, body, is_internal_note, created_at)
+		VALUES (?, ?, 'agent', ?, ?, 0, ?)
+	`, msg.MessageID, msg.TicketID, msg.SenderLabel, msg.Body, encodeSupportTime(nowUTC)); err != nil {
+		return noT, noD, nil, err
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE support_ticket_drafts SET state = 'approved', message_id = ?, decided_at = ? WHERE draft_id = ? AND state = 'pending'
+	`, msg.MessageID, encodeSupportTime(nowUTC), draft.DraftID); err != nil {
+		return noT, noD, nil, err
+	}
+	if nextStatus == "" {
+		nextStatus = ticket.Status
+	}
+	nextMode := ticket.HandlerMode
+	if nextStatus == "escalated" {
+		nextMode = "human_only"
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE support_tickets SET status = ?, handler_mode = ?, updated_at = ? WHERE ticket_id = ?
+	`, nextStatus, nextMode, encodeSupportTime(nowUTC), ticket.TicketID); err != nil {
+		return noT, noD, nil, err
+	}
+	ticket.Status = nextStatus
+	ticket.HandlerMode = nextMode
+	ticket.UpdatedAt = nowUTC
+	draft.State = "approved"
+	draft.MessageID = msg.MessageID
+	draft.DecidedAt = nowUTC
+	if err := tx.Commit(); err != nil {
+		return noT, noD, nil, err
+	}
+	return ticket, draft, &msg, nil
+}
+
+// PruneVisitorSupportTickets deletes anonymous (never claimed) visitor
+// threads whose last update is older than idleBefore, closed or not, with
+// their messages and drafts. Threads a human still owns (human_only or
+// escalated, not resolved/closed) are kept until humanIdleBefore, which
+// should be earlier. Account-bound tickets are never pruned here. It deletes
+// at most batch tickets per call and returns how many it deleted.
+func (s *Store) PruneVisitorSupportTickets(ctx context.Context, idleBefore, humanIdleBefore time.Time, batch int) (int64, error) {
+	if idleBefore.IsZero() {
+		return 0, nil
+	}
+	if humanIdleBefore.IsZero() || humanIdleBefore.After(idleBefore) {
+		humanIdleBefore = idleBefore
+	}
+	if batch <= 0 || batch > 1000 {
+		batch = 200
+	}
+	tx, err := s.beginImmediate(ctx)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	rows, err := tx.QueryContext(ctx, `
+		SELECT ticket_id FROM support_tickets
+		WHERE account_id = ''
+		  AND status IN ('open', 'waiting_on_user', 'escalated', 'resolved', 'closed')
+		  AND updated_at < ?
+		  AND (updated_at < ? OR NOT (status = 'escalated' OR (handler_mode = 'human_only' AND status IN ('open', 'waiting_on_user'))))
+		LIMIT ?
+	`, encodeSupportTime(idleBefore), encodeSupportTime(humanIdleBefore), batch)
+	if err != nil {
+		return 0, err
+	}
+	var ids []any
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return 0, err
+	}
+	rows.Close()
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	in := placeholders(len(ids))
+	for _, stmt := range []string{
+		`DELETE FROM support_ticket_drafts WHERE ticket_id IN (` + in + `)`,
+		`DELETE FROM support_ticket_messages WHERE ticket_id IN (` + in + `)`,
+		`DELETE FROM support_tickets WHERE account_id = '' AND ticket_id IN (` + in + `)`,
+	} {
+		if _, err := tx.ExecContext(ctx, stmt, ids...); err != nil {
+			return 0, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return int64(len(ids)), nil
 }
 
 func (s *Store) AdminPatchSupportTicket(ctx context.Context, p storage.SupportAdminPatchParams) (storage.SupportTicket, *storage.SupportTicketMessage, error) {
@@ -805,6 +1165,13 @@ func (s *Store) AdminPatchSupportTicket(ctx context.Context, p storage.SupportAd
 	if p.RequireOperatorForReopen && p.Status == "escalated" && p.HandlerMode != "" && p.HandlerMode != "human_only" {
 		return storage.SupportTicket{}, nil, storage.ErrSupportHumanTakeover
 	}
+	// On agent_copilot the agent changes nothing the customer sees (status,
+	// category, or updated_at via priority) without an operator: it may only
+	// hand the ticket to a human or add internal notes.
+	if p.RequireOperatorForReopen && ticket.HandlerMode == "agent_copilot" &&
+		((p.Status != "" && p.Status != "escalated") || p.Priority != "" || p.Category != "") {
+		return storage.SupportTicket{}, nil, storage.ErrSupportHumanTakeover
+	}
 	nextStatus := ticket.Status
 	if p.Status != "" {
 		nextStatus = p.Status
@@ -842,6 +1209,18 @@ func (s *Store) AdminPatchSupportTicket(ctx context.Context, p storage.SupportAd
 		}
 		if totalMsgs >= supportMaxThreadMessages {
 			return storage.SupportTicket{}, nil, storage.ErrSupportMessageLimitReached
+		}
+		if p.InternalNote.SenderRole == "agent" {
+			// Keep a runaway agent from using up the thread for the customer.
+			var agentNotes int
+			if err := tx.QueryRowContext(ctx, `
+				SELECT COUNT(*) FROM support_ticket_messages WHERE ticket_id = ? AND sender_role = 'agent' AND is_internal_note = 1
+			`, ticket.TicketID).Scan(&agentNotes); err != nil {
+				return storage.SupportTicket{}, nil, err
+			}
+			if agentNotes >= supportMaxAgentNotes {
+				return storage.SupportTicket{}, nil, storage.ErrSupportMessageLimitReached
+			}
 		}
 		note := *p.InternalNote
 		note.TicketID = ticket.TicketID

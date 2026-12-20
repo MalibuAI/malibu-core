@@ -35,7 +35,7 @@ func TestSupportTicketLifecycleAndIsolation(t *testing.T) {
 		MessageID: "tmsg_1", TicketID: "tkt_a1", SenderRole: "user", SenderLabel: "You",
 		Body: "Getting 400 on chat completions", CreatedAt: now,
 	}
-	if err := s.CreateSupportTicket(ctx, t1, m1, 5); err != nil {
+	if err := s.CreateSupportTicket(ctx, t1, m1, 5, storage.SupportVisitorLimits{}); err != nil {
 		t.Fatalf("CreateSupportTicket: %v", err)
 	}
 
@@ -73,7 +73,7 @@ func TestSupportTicketLifecycleAndIsolation(t *testing.T) {
 	}
 
 	// Operator reply sets human_only; subsequent agent reply fails with ErrSupportHumanTakeover.
-	updated, _, err := s.AdminReplySupportTicket(ctx, storage.SupportAdminReplyParams{
+	updatedRes, err := s.AdminReplySupportTicket(ctx, storage.SupportAdminReplyParams{
 		TicketID:   "tkt_a1",
 		NextStatus: "waiting_on_user",
 		Message: storage.SupportTicketMessage{
@@ -84,10 +84,11 @@ func TestSupportTicketLifecycleAndIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("operator reply: %v", err)
 	}
+	updated := updatedRes.Ticket
 	if updated.HandlerMode != "human_only" {
 		t.Fatalf("handler_mode=%q, want human_only", updated.HandlerMode)
 	}
-	if _, _, err := s.AdminReplySupportTicket(ctx, storage.SupportAdminReplyParams{
+	if _, err := s.AdminReplySupportTicket(ctx, storage.SupportAdminReplyParams{
 		TicketID: "tkt_a1",
 		Message: storage.SupportTicketMessage{
 			MessageID: "tmsg_agent", SenderRole: "agent", SenderLabel: "Agent", Body: "Should be blocked", CreatedAt: now.Add(3 * time.Second),
@@ -117,7 +118,7 @@ func TestSupportTicketLifecycleAndIsolation(t *testing.T) {
 		t.Fatalf("second CloseSupportTicket: changed=%v err=%v, want false, nil", changed, err)
 	}
 	// Reopening via admin reply clears closed_at.
-	reopenedAdmin, _, err := s.AdminReplySupportTicket(ctx, storage.SupportAdminReplyParams{
+	reopenedRes, err := s.AdminReplySupportTicket(ctx, storage.SupportAdminReplyParams{
 		TicketID:   "tkt_a1",
 		NextStatus: "waiting_on_user",
 		Message: storage.SupportTicketMessage{
@@ -128,6 +129,7 @@ func TestSupportTicketLifecycleAndIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reopen via AdminReplySupportTicket: %v", err)
 	}
+	reopenedAdmin := reopenedRes.Ticket
 	if !reopenedAdmin.ClosedAt.IsZero() {
 		t.Fatalf("expected closed_at cleared on reopen, got %v", reopenedAdmin.ClosedAt)
 	}
@@ -151,7 +153,7 @@ func TestSupportTicketLifecycleAndIsolation(t *testing.T) {
 	}
 	if err := s.CreateSupportTicket(ctx, tEsc, storage.SupportTicketMessage{
 		MessageID: "tmsg_esc", TicketID: "tkt_esc", SenderRole: "user", SenderLabel: "You", Body: "Help", CreatedAt: now,
-	}, 5); err != nil {
+	}, 5, storage.SupportVisitorLimits{}); err != nil {
 		t.Fatalf("create escalated ticket: %v", err)
 	}
 	if _, _, err := s.AdminPatchSupportTicket(ctx, storage.SupportAdminPatchParams{
@@ -193,24 +195,24 @@ func TestSupportTicketLifecycleAndIsolation(t *testing.T) {
 	}
 	if err := s.CreateSupportTicket(ctx, tOpen, storage.SupportTicketMessage{
 		MessageID: "tmsg_open_guard", TicketID: "tkt_open_guard", SenderRole: "user", SenderLabel: "You", Body: "Help", CreatedAt: now,
-	}, 5); err != nil {
+	}, 5, storage.SupportVisitorLimits{}); err != nil {
 		t.Fatalf("create open guard ticket: %v", err)
 	}
-	if _, _, err := s.AdminReplySupportTicket(ctx, storage.SupportAdminReplyParams{
+	if _, err := s.AdminReplySupportTicket(ctx, storage.SupportAdminReplyParams{
 		TicketID: "tkt_open_guard", SetHandlerMode: "agent_auto",
 		Message: storage.SupportTicketMessage{MessageID: "tmsg_ag_mode", SenderRole: "agent", Body: "hi"},
 		Now:     now.Add(11 * time.Second),
 	}); !errors.Is(err, storage.ErrSupportHumanTakeover) {
 		t.Fatalf("agent reply setting agent_auto err=%v, want ErrSupportHumanTakeover", err)
 	}
-	if _, _, err := s.AdminReplySupportTicket(ctx, storage.SupportAdminReplyParams{
+	if _, err := s.AdminReplySupportTicket(ctx, storage.SupportAdminReplyParams{
 		TicketID: "tkt_open_guard", NextStatus: "closed",
 		Message: storage.SupportTicketMessage{MessageID: "tmsg_ag_close", SenderRole: "agent", Body: "bye"},
 		Now:     now.Add(11 * time.Second),
 	}); !errors.Is(err, storage.ErrSupportHumanTakeover) {
 		t.Fatalf("agent reply closing ticket err=%v, want ErrSupportHumanTakeover", err)
 	}
-	if _, _, err := s.AdminReplySupportTicket(ctx, storage.SupportAdminReplyParams{
+	if _, err := s.AdminReplySupportTicket(ctx, storage.SupportAdminReplyParams{
 		TicketID: "tkt_open_guard", NextStatus: "escalated", SetHandlerMode: "agent_auto",
 		Message: storage.SupportTicketMessage{MessageID: "tmsg_ag_esc", SenderRole: "agent", Body: "escalate"},
 		Now:     now.Add(11 * time.Second),
@@ -225,13 +227,13 @@ func TestSupportTicketLifecycleAndIsolation(t *testing.T) {
 	}
 	if err := s.CreateSupportTicket(ctx, tClosedAgent, storage.SupportTicketMessage{
 		MessageID: "tmsg_closed_agent", TicketID: "tkt_closed_agent", SenderRole: "user", SenderLabel: "You", Body: "Help", CreatedAt: now,
-	}, 5); err != nil {
+	}, 5, storage.SupportVisitorLimits{}); err != nil {
 		t.Fatalf("create closed agent ticket: %v", err)
 	}
 	if _, _, err := s.CloseSupportTicket(ctx, "tkt_closed_agent", "acct_a", "", now.Add(11*time.Second)); err != nil {
 		t.Fatalf("close agent ticket: %v", err)
 	}
-	if _, _, err := s.AdminReplySupportTicket(ctx, storage.SupportAdminReplyParams{
+	if _, err := s.AdminReplySupportTicket(ctx, storage.SupportAdminReplyParams{
 		TicketID: "tkt_closed_agent", NextStatus: "open",
 		Message: storage.SupportTicketMessage{MessageID: "tmsg_ag_reopen", SenderRole: "agent", Body: "reopening"},
 		Now:     now.Add(12 * time.Second),
@@ -245,7 +247,7 @@ func TestSupportTicketLifecycleAndIsolation(t *testing.T) {
 		t.Fatalf("agent patch priority on closed ticket err=%v, want ErrSupportTicketClosed", err)
 	}
 	// Operator reply on closed ticket without explicit NextStatus returns ErrSupportTicketClosed.
-	if _, _, err := s.AdminReplySupportTicket(ctx, storage.SupportAdminReplyParams{
+	if _, err := s.AdminReplySupportTicket(ctx, storage.SupportAdminReplyParams{
 		TicketID: "tkt_a1",
 		Message:  storage.SupportTicketMessage{MessageID: "tmsg_op_closed", SenderRole: "operator", Body: "late"},
 		Now:      now.Add(12 * time.Second),
@@ -284,7 +286,7 @@ func TestSupportOpenLimitAndVisitorClaim(t *testing.T) {
 			CreatedAt: now, UpdatedAt: now,
 		}, storage.SupportTicketMessage{
 			MessageID: fmt.Sprintf("tmsg_lim_%d", i), TicketID: id, SenderRole: "user", Body: "hi", CreatedAt: now,
-		}, 5)
+		}, 5, storage.SupportVisitorLimits{})
 		if err != nil {
 			t.Fatalf("create %d: %v", i, err)
 		}
@@ -295,7 +297,7 @@ func TestSupportOpenLimitAndVisitorClaim(t *testing.T) {
 		CreatedAt: now, UpdatedAt: now,
 	}, storage.SupportTicketMessage{
 		MessageID: "tmsg_lim_6", TicketID: "tkt_lim_6", SenderRole: "user", Body: "hi", CreatedAt: now,
-	}, 5)
+	}, 5, storage.SupportVisitorLimits{})
 	if !errors.Is(err, storage.ErrSupportOpenLimitReached) {
 		t.Fatalf("6th open ticket err=%v, want ErrSupportOpenLimitReached", err)
 	}
@@ -308,7 +310,7 @@ func TestSupportOpenLimitAndVisitorClaim(t *testing.T) {
 	}
 	if err := s.CreateSupportTicket(ctx, vt, storage.SupportTicketMessage{
 		MessageID: "tmsg_vis_1", TicketID: "tkt_vis_1", SenderRole: "user", Body: "Hello", CreatedAt: now,
-	}, 0); err != nil {
+	}, 0, storage.SupportVisitorLimits{}); err != nil {
 		t.Fatalf("create visitor ticket: %v", err)
 	}
 	if _, _, err := s.GetSupportTicketByVisitorHash(ctx, "tkt_vis_1", "wrong"); !errors.Is(err, storage.ErrNotFound) {
@@ -341,7 +343,7 @@ func TestSupportOpenLimitAndVisitorClaim(t *testing.T) {
 	}
 	if err := s.CreateSupportTicket(ctx, vtClosed, storage.SupportTicketMessage{
 		MessageID: "tmsg_vis_closed", TicketID: "tkt_vis_closed", SenderRole: "user", Body: "Done", CreatedAt: now,
-	}, 0); err != nil {
+	}, 0, storage.SupportVisitorLimits{}); err != nil {
 		t.Fatalf("create closed visitor ticket: %v", err)
 	}
 	if _, _, err := s.CloseSupportTicket(ctx, "tkt_vis_closed", "", "hash_closed", now.Add(time.Second)); err != nil {
@@ -366,7 +368,7 @@ func TestSupportOpenLimitAndVisitorClaim(t *testing.T) {
 	}
 	if err := s.CreateSupportTicket(ctx, tOrd, storage.SupportTicketMessage{
 		MessageID: "tmsg_ord_1", TicketID: "tkt_ord", SenderRole: "user", Body: "first", CreatedAt: now,
-	}, 5); err != nil {
+	}, 5, storage.SupportVisitorLimits{}); err != nil {
 		t.Fatalf("create ord: %v", err)
 	}
 	if _, _, err := s.AppendSupportUserMessage(ctx, storage.SupportUserMessageParams{

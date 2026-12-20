@@ -11,6 +11,7 @@ Prints only variable NAMES, never values. Exit 0 = OK, 1 = problems.
 """
 import re
 import sys
+from urllib.parse import urlsplit
 
 MIN_BYTES = {"MALIBU_SUPPORT_WEBHOOK_SECRET": 32, "MALIBU_SUPPORT_AGENT_TOKEN": 32}
 HTTPS_ONLY = ("MALIBU_SUPPORT_WEBHOOK_URL",)
@@ -44,8 +45,10 @@ def check(compose_text, env_text):
             continue
         if name in MIN_BYTES and len(val.strip().encode()) < MIN_BYTES[name]:
             errors.append(f"{name}: shorter than {MIN_BYTES[name]} bytes")
-        if name in HTTPS_ONLY and not val.strip().startswith("https://"):
-            errors.append(f"{name}: must be an https URL")
+        if name in HTTPS_ONLY:
+            u = urlsplit(val.strip())
+            if u.scheme != "https" or not u.hostname or u.username or u.password or u.fragment:
+                errors.append(f"{name}: must be an https URL with a host and no userinfo or fragment")
     return required, errors
 
 

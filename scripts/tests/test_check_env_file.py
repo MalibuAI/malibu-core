@@ -21,6 +21,11 @@ class CheckEnvFileTest(unittest.TestCase):
         _, errs = mod.check(COMPOSE, 'FOO=""\nMALIBU_SUPPORT_AGENT_TOKEN=short\nMALIBU_SUPPORT_WEBHOOK_URL=http://h.test\n')
         self.assertEqual(len(errs), 3)
 
+    def test_url_needs_host_no_userinfo(self):
+        for bad in ("https://", "https://u:p@h.test/x", "https://h.test/x#f"):
+            _, errs = mod.check(COMPOSE, f"FOO=1\nMALIBU_SUPPORT_AGENT_TOKEN={TOK}\nMALIBU_SUPPORT_WEBHOOK_URL={bad}\n")
+            self.assertEqual(len(errs), 1, bad)
+
     def test_values_never_printed(self):
         _, errs = mod.check(COMPOSE, "MALIBU_SUPPORT_AGENT_TOKEN=secretvalue\n")
         self.assertFalse(any("secretvalue" in e for e in errs))

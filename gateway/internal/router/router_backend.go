@@ -4176,11 +4176,16 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 						// without overwriting the deterministic 4xx rejection response.
 						if failed.httpStatus != 0 && isRoutedFailoverStatus(failed.httpStatus, multiUpstream) {
 							recordTargetOutcome(failed.target, false, failed.httpStatus, failed.retryAfter, failed.elapsed, true)
-						} else if failed.probeErr != nil {
-							recordProbeFailure(failed.target, failed.probe, failed.elapsed)
+						} else if failed.probeErr != nil && !errors.Is(failed.probeErr, context.Canceled) {
+							strike := upCtx.Err() == nil || failed.probe.isTTFTTimeout
+							if failed.probe.isRateLimitError {
+								recordTargetOutcome(failed.target, false, http.StatusTooManyRequests, 0, failed.elapsed, strike)
+							} else {
+								recordTargetOutcome(failed.target, false, http.StatusBadGateway, 0, failed.elapsed, strike)
+							}
 						} else if isTimeoutError(failed.reqErr) {
 							recordTargetOutcome(failed.target, false, http.StatusGatewayTimeout, 0, failed.elapsed, upCtx.Err() == nil)
-						} else if failed.reqErr != nil {
+						} else if failed.reqErr != nil && !errors.Is(failed.reqErr, context.Canceled) {
 							recordTargetOutcome(failed.target, false, http.StatusBadGateway, 0, failed.elapsed, upCtx.Err() == nil)
 						}
 						continue

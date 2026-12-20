@@ -815,6 +815,81 @@ SELECT hour_bucket_ms, fair_use_units
 	return total, buckets[len(buckets)-1].hour + expireAfter, nil
 }
 
+// resetUnlimitedTrialCarryoverTx clears rolling 24-hour usage buckets and
+// slow-lane pace debt left behind by an unrevoked $1 trial when the account
+// enters its first paid Unlimited period immediately following that trial.
+// Must run inside the caller's BEGIN IMMEDIATE transaction before inserting
+// the newly granted paid plan_fee_charges row(s).
+func resetUnlimitedTrialCarryoverTx(ctx context.Context, conn *sql.Conn, accountID string, periodStartMs, nowMs int64) error {
+	if periodStartMs <= 0 || nowMs < periodStartMs-unlimitedHourMs {
+		return nil
+	}
+	var trialStartMs, trialEndMs int64
+	err := conn.QueryRowContext(ctx, `
+SELECT p.period_start_ms, p.period_end_ms
+  FROM plan_fee_charges p
+  JOIN unlimited_subscription_invoices i ON i.charge_id = p.id
+ WHERE p.account_id = ?
+   AND p.tier = 'unlimited'
+   AND (i.invoice_kind = 'trial' OR (i.invoice_kind = '' AND i.amount_cents = ?))
+   AND NOT EXISTS (SELECT 1 FROM plan_fee_revocations r WHERE r.charge_id = p.id)
+ ORDER BY p.period_end_ms DESC, p.id DESC
+ LIMIT 1`, accountID, UnlimitedTrialFeeCents).Scan(&trialStartMs, &trialEndMs)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("unlimited plan: trial carryover lookup: %w", err)
+	}
+	if trialStartMs >= periodStartMs || trialEndMs <= periodStartMs-(unlimitedRollingDayMs+unlimitedHourMs) {
+		return nil
+	}
+	var priorPaid int
+	if err := conn.QueryRowContext(ctx, `
+SELECT EXISTS(
+  SELECT 1
+    FROM plan_fee_charges p
+   WHERE p.account_id = ?
+     AND p.tier = 'unlimited'
+     AND p.period_start_ms >= ?
+     AND NOT EXISTS (
+       SELECT 1 FROM unlimited_subscription_invoices i
+        WHERE i.charge_id = p.id
+          AND (i.invoice_kind = 'trial' OR (i.invoice_kind = '' AND i.amount_cents = ?))
+     )
+)`, accountID, trialStartMs, UnlimitedTrialFeeCents).Scan(&priorPaid); err != nil {
+		return fmt.Errorf("unlimited plan: trial carryover prior paid check: %w", err)
+	}
+	if priorPaid == 1 {
+		return nil
+	}
+	var settledPaid int64
+	err = conn.QueryRowContext(ctx, `
+SELECT COALESCE(fair_use_units, 0) FROM unlimited_usage WHERE account_id = ? AND period_start_ms = ?`,
+		accountID, periodStartMs).Scan(&settledPaid)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("unlimited plan: trial carryover paid usage check: %w", err)
+	}
+	cutBucket := unlimitedHourBucketMs(periodStartMs)
+	if errors.Is(err, sql.ErrNoRows) || settledPaid == 0 {
+		if _, err := conn.ExecContext(ctx, `
+DELETE FROM unlimited_usage_hourly WHERE account_id = ? AND hour_bucket_ms <= ?`,
+			accountID, cutBucket); err != nil {
+			return fmt.Errorf("unlimited plan: clear trial hourly usage: %w", err)
+		}
+	} else {
+		if _, err := conn.ExecContext(ctx, `
+DELETE FROM unlimited_usage_hourly WHERE account_id = ? AND hour_bucket_ms < ?`,
+			accountID, cutBucket); err != nil {
+			return fmt.Errorf("unlimited plan: clear prior trial hourly usage: %w", err)
+		}
+	}
+	if _, err := conn.ExecContext(ctx, `DELETE FROM unlimited_pace WHERE account_id = ?`, accountID); err != nil {
+		return fmt.Errorf("unlimited plan: clear trial pace: %w", err)
+	}
+	return nil
+}
+
 // unlimitedLimits are the account's Unlimited Plan limits for one period,
 // already multiplied by its agent count. Zero disables a limit.
 type unlimitedLimits struct {
@@ -1775,6 +1850,9 @@ SELECT agents FROM plan_fee_charges
 			if err := recordBillingCompatFloorExec(ctx, conn, billingCompatContractUnlimitedAgents); err != nil {
 				return fmt.Errorf("unlimited plan: record billing compat floor: %w", err)
 			}
+		}
+		if err := resetUnlimitedTrialCarryoverTx(ctx, conn, accountID, startMs, nowMs); err != nil {
+			return err
 		}
 		if _, err := conn.ExecContext(ctx, `
 INSERT INTO plan_fee_charges (account_id, tier, event_type, model, price_credits, agents, period_start_ms, period_end_ms, idempotency_key, created_at_utc)

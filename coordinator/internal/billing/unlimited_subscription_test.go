@@ -703,3 +703,257 @@ func TestUnlimitedCancelReactivateRecancelOutOfOrder(t *testing.T) {
 		t.Fatalf("upsert out-of-order failed to converge to t3: got %d, want %d", got, t3.UnixMilli())
 	}
 }
+
+func TestUnlimitedTrialCarryoverReset(t *testing.T) {
+	newTrial := func(t *testing.T, s *Store, acct, sub, inv, pi, fp string, start time.Time) {
+		t.Helper()
+		tr := uInv(inv, sub, acct, pi, start)
+		tr.AmountCents = UnlimitedTrialFeeCents
+		tr.SubStatus = "trialing"
+		tr.CheckoutMode = "trial"
+		tr.PeriodEndMs = start.Add(UnlimitedTrialDuration).UnixMilli()
+		tr.TrialEndMs = tr.PeriodEndMs
+		tr.CardFingerprint = fp
+		st := uMint(t, s, tr, start)
+		if !st.Active || !st.TrialActive {
+			t.Fatalf("expected active trial for %s, got %+v", acct, st)
+		}
+	}
+
+	seedSlowLane := func(t *testing.T, s *Store, acct string, at time.Time, units int64) {
+		t.Helper()
+		ctx := context.Background()
+		bucket := unlimitedHourBucketMs(at.UnixMilli())
+		ok(t, e2(s.db.ExecContext(ctx, `INSERT INTO unlimited_usage_hourly (account_id, hour_bucket_ms, fair_use_units) VALUES (?, ?, ?) ON CONFLICT(account_id, hour_bucket_ms) DO UPDATE SET fair_use_units = fair_use_units + excluded.fair_use_units`, acct, bucket, units)))
+		ok(t, e2(s.db.ExecContext(ctx, `INSERT INTO unlimited_pace (account_id, next_admit_ms, balance_units, updated_ms, ewma_units, mirror_next_ms, deferred_units) VALUES (?, ?, -300000, ?, 90000, ?, 150000) ON CONFLICT(account_id) DO UPDATE SET next_admit_ms=excluded.next_admit_ms, balance_units=excluded.balance_units, updated_ms=excluded.updated_ms, ewma_units=excluded.ewma_units, mirror_next_ms=excluded.mirror_next_ms, deferred_units=excluded.deferred_units`, acct, at.Add(time.Hour).UnixMilli(), at.UnixMilli(), at.Add(time.Hour).UnixMilli())))
+	}
+
+	setupStore := func(t *testing.T) (*Store, context.Context, time.Time) {
+		t.Helper()
+		s, ctx, now := uSetup(t)
+		c := s.unlimitedPlanConfig()
+		c.RevocationEnabled, c.TrialEnabled, c.AnnualEnabled = true, true, true
+		c.FairUseUnitsPerPeriod = 0
+		c.FairUseUnitsPerDay = 8_000_000
+		c.SlowLaneStartUnitsPerHour = 400_000
+		c.SlowLaneFloorUnitsPerHour = 200_000
+		c.SlowLaneDecayStepUnits = 2_000_000
+		c.SlowLaneBurstUnits = 100_000
+		c.SlowLaneInflightPerSeat = 2
+		c.SlowLaneCloseDebitCapS = 120
+		s.SetUnlimitedPlanConfig(c)
+		return s, ctx, now
+	}
+
+	t.Run("trial_to_monthly_clears_24h_and_pace", func(t *testing.T) {
+		s, ctx, t0 := setupStore(t)
+		acct := "acct_tc_m"
+		newTrial(t, s, acct, "sub_tc_m", "inv_tcm_1", "pi_tcm_1", "fp_tcm", t0)
+		seedSlowLane(t, s, acct, t0.Add(2*time.Hour), 9_000_000)
+
+		conv := uDy(t0, 1)
+		st := uMint(t, s, uInv("inv_tcm_2", "sub_tc_m", acct, "pi_tcm_2", conv), conv)
+		if st.FairUseUnits24h != 0 || st.SlowLane {
+			t.Fatalf("expected clean 24h & fast lane after monthly conversion, got %+v", st)
+		}
+		if got := uQ(t, s, `SELECT COUNT(*) FROM unlimited_pace WHERE account_id=?`, acct); got != 0 {
+			t.Fatalf("expected unlimited_pace cleared, got %d rows", got)
+		}
+		h, err := s.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+			AccountID:           acct,
+			RequestID:           "req_tcm_fast",
+			Model:               s.unlimitedPlanConfig().Model,
+			NormalizedModel:     s.unlimitedPlanConfig().Model,
+			Funding:             RoutedFundingAuto,
+			MaxPromptTokens:     1000,
+			MaxOutputTokens:     100,
+			PromptRatePerMtok:   100_000,
+			CompletionRateMtok:  400_000,
+			GlobalMultiplierPPM: 1_000_000,
+			Now:                 conv.Add(time.Minute),
+		})
+		ok(t, err)
+		if !h.UnlimitedApplied || h.UnlimitedLane != UnlimitedLaneFast {
+			t.Fatalf("expected fast-lane admit, got %+v", h)
+		}
+	})
+
+	t.Run("trial_to_annual_clears_24h_and_pace", func(t *testing.T) {
+		s, _, t0 := setupStore(t)
+		acct := "acct_tc_a"
+		newTrial(t, s, acct, "sub_tc_a", "inv_tca_1", "pi_tca_1", "fp_tca", t0)
+		seedSlowLane(t, s, acct, t0.Add(3*time.Hour), 9_500_000)
+
+		conv := uDy(t0, 1)
+		st := uMint(t, s, uYInv("inv_tca_2", "sub_tc_a", acct, "pi_tca_2", conv), conv)
+		if st.FairUseUnits24h != 0 || st.SlowLane {
+			t.Fatalf("expected clean 24h & fast lane after annual conversion, got %+v", st)
+		}
+		if got := uQ(t, s, `SELECT COUNT(*) FROM unlimited_pace WHERE account_id=?`, acct); got != 0 {
+			t.Fatalf("expected unlimited_pace cleared, got %d rows", got)
+		}
+	})
+
+	t.Run("early_trial_conversion_clears_carryover", func(t *testing.T) {
+		s, _, t0 := setupStore(t)
+		acct := "acct_tc_early"
+		newTrial(t, s, acct, "sub_tc_e", "inv_tce_1", "pi_tce_1", "fp_tce", t0)
+		seedSlowLane(t, s, acct, t0.Add(time.Hour), 8_500_000)
+
+		conv := t0.Add(6 * time.Hour)
+		st := uMint(t, s, uInv("inv_tce_2", "sub_tc_e", acct, "pi_tce_2", conv), conv)
+		if st.FairUseUnits24h != 0 || st.SlowLane {
+			t.Fatalf("expected clean 24h & fast lane on early conversion, got %+v", st)
+		}
+	})
+
+	t.Run("balance_funded_after_trial_clears_carryover", func(t *testing.T) {
+		s, ctx, t0 := setupStore(t)
+		acct := "acct_tc_bal"
+		newTrial(t, s, acct, "sub_tc_b", "inv_tcb_1", "pi_tcb_1", "fp_tcb", t0)
+		seedSlowLane(t, s, acct, t0.Add(22*time.Hour), 9_000_000)
+
+		end := uDy(t0, 1).Add(time.Minute)
+		ok(t, uSet(s, "sub_tc_b", "canceled", false, 1, end))
+		ok(t, uDep(s, "ev_tcb_dep", "pi_tcb_dep", acct, "cus_"+acct, UnlimitedPriceCredits, end))
+		st, err := s.SubscribeUnlimitedAgents(ctx, acct, 1, "bal_tcb_1", end.Add(time.Minute))
+		ok(t, err)
+		if st.FairUseUnits24h != 0 || st.SlowLane {
+			t.Fatalf("expected clean 24h & fast lane on balance subscribe after trial, got %+v", st)
+		}
+		if got := uQ(t, s, `SELECT COUNT(*) FROM unlimited_pace WHERE account_id=?`, acct); got != 0 {
+			t.Fatalf("expected unlimited_pace cleared, got %d rows", got)
+		}
+	})
+
+	t.Run("paid_renewal_does_not_reset", func(t *testing.T) {
+		s, _, t0 := setupStore(t)
+		acct := "acct_tc_ren"
+		newTrial(t, s, acct, "sub_tc_r", "inv_tcr_1", "pi_tcr_1", "fp_tcr", t0)
+		m1 := uDy(t0, 1)
+		uMint(t, s, uInv("inv_tcr_2", "sub_tc_r", acct, "pi_tcr_2", m1), m1)
+		m2 := uDy(m1, 30)
+		seedSlowLane(t, s, acct, m2.Add(-time.Hour), 9_000_000)
+
+		st := uMint(t, s, uInv("inv_tcr_3", "sub_tc_r", acct, "pi_tcr_3", m2), m2)
+		if st.FairUseUnits24h != 9_000_000 || !st.SlowLane {
+			t.Fatalf("renewal must not clear 24h usage or pace, got %+v", st)
+		}
+		if got := uQ(t, s, `SELECT COUNT(*) FROM unlimited_pace WHERE account_id=?`, acct); got != 1 {
+			t.Fatalf("expected unlimited_pace kept on renewal, got %d rows", got)
+		}
+	})
+
+	t.Run("seat_upgrade_does_not_reset", func(t *testing.T) {
+		s, ctx, t0 := setupStore(t)
+		acct := "acct_tc_seat"
+		newTrial(t, s, acct, "sub_tc_s", "inv_tcs_1", "pi_tcs_1", "fp_tcs", t0)
+		m1 := uDy(t0, 1)
+		uMint(t, s, uInv("inv_tcs_2", "sub_tc_s", acct, "pi_tcs_2", m1), m1)
+		seedSlowLane(t, s, acct, m1.Add(time.Hour), 9_000_000)
+
+		seatInv := UnlimitedInvoiceInput{
+			InvoiceID: "inv_tcs_seat", SubscriptionID: "sub_tc_s", AccountID: acct,
+			CustomerID: "cus_" + acct, PaymentIntentID: "pi_tcs_seat",
+			AmountCents: UnlimitedMonthlyCentsPerSeat, Agents: 2, BillingReason: "subscription_update",
+		}
+		st, err := s.MintUnlimitedSeatInvoice(ctx, seatInv, m1.Add(2*time.Hour))
+		ok(t, err)
+		if st.FairUseUnits24h != 9_000_000 {
+			t.Fatalf("seat upgrade must not clear 24h usage, got %+v", st)
+		}
+		if got := uQ(t, s, `SELECT COUNT(*) FROM unlimited_pace WHERE account_id=?`, acct); got != 1 {
+			t.Fatalf("expected unlimited_pace kept on seat upgrade, got %d rows", got)
+		}
+	})
+
+	t.Run("replayed_invoice_does_not_reset_paid_usage", func(t *testing.T) {
+		s, _, t0 := setupStore(t)
+		acct := "acct_tc_rep"
+		newTrial(t, s, acct, "sub_tc_rep", "inv_tcrep_1", "pi_tcrep_1", "fp_tcrep", t0)
+		conv := uDy(t0, 1)
+		mInv := uInv("inv_tcrep_2", "sub_tc_rep", acct, "pi_tcrep_2", conv)
+		uMint(t, s, mInv, conv)
+		seedSlowLane(t, s, acct, conv.Add(2*time.Hour), 8_500_000)
+
+		st := uMint(t, s, mInv, conv.Add(3*time.Hour))
+		if st.FairUseUnits24h != 8_500_000 || !st.SlowLane {
+			t.Fatalf("invoice replay must not clear paid usage or pace, got %+v", st)
+		}
+		if got := uQ(t, s, `SELECT COUNT(*) FROM unlimited_pace WHERE account_id=?`, acct); got != 1 {
+			t.Fatalf("expected unlimited_pace kept on replay, got %d rows", got)
+		}
+	})
+
+	t.Run("nongrant_invoice_does_not_reset", func(t *testing.T) {
+		s, _, t0 := setupStore(t)
+		acct := "acct_tc_ng"
+		newTrial(t, s, acct, "sub_tc_ng", "inv_tcng_1", "pi_tcng_1", "fp_tcng", t0)
+		seedSlowLane(t, s, acct, t0.Add(time.Hour), 9_000_000)
+
+		conv := uDy(t0, 1)
+		ng := uInv("inv_tcng_2", "sub_tc_ng", acct, "pi_tcng_2", conv)
+		ng.SubStatus = "canceled"
+		uMint(t, s, ng, conv)
+		if got := uQ(t, s, `SELECT COALESCE(SUM(fair_use_units),0) FROM unlimited_usage_hourly WHERE account_id=?`, acct); got != 9_000_000 {
+			t.Fatalf("no-grant invoice must not clear hourly usage, got %d", got)
+		}
+		if got := uQ(t, s, `SELECT COUNT(*) FROM unlimited_pace WHERE account_id=?`, acct); got != 1 {
+			t.Fatalf("no-grant invoice must not clear unlimited_pace, got %d rows", got)
+		}
+	})
+
+	t.Run("revoked_trial_does_not_reset", func(t *testing.T) {
+		s, ctx, t0 := setupStore(t)
+		acct := "acct_tc_rev"
+		newTrial(t, s, acct, "sub_tc_rev", "inv_tcrev_1", "pi_tcrev_1", "fp_tcrev", t0)
+		seedSlowLane(t, s, acct, t0.Add(time.Hour), 9_000_000)
+		uRev(t, s, "ev_tcrev_ref", "pi_tcrev_1", t0.Add(2*time.Hour))
+
+		at := t0.Add(3 * time.Hour)
+		ok(t, uDep(s, "ev_tcrev_dep", "pi_tcrev_dep", acct, "cus_"+acct, UnlimitedPriceCredits, at))
+		st, err := s.SubscribeUnlimitedAgents(ctx, acct, 1, "bal_tcrev_1", at)
+		ok(t, err)
+		if st.FairUseUnits24h != 9_000_000 || !st.SlowLane {
+			t.Fatalf("revoked trial must not trigger reset, got %+v", st)
+		}
+		if got := uQ(t, s, `SELECT COUNT(*) FROM unlimited_pace WHERE account_id=?`, acct); got != 1 {
+			t.Fatalf("expected unlimited_pace kept after revoked trial, got %d rows", got)
+		}
+	})
+
+	t.Run("far_future_period_does_not_reset_active_trial", func(t *testing.T) {
+		s, _, t0 := setupStore(t)
+		acct := "acct_tc_fut"
+		newTrial(t, s, acct, "sub_tc_fut", "inv_tcfut_1", "pi_tcfut_1", "fp_tcfut", t0)
+		seedSlowLane(t, s, acct, t0.Add(time.Hour), 9_000_000)
+
+		fut := t0.Add(3 * time.Hour)
+		uMint(t, s, uInv("inv_tcfut_2", "sub_tc_fut", acct, "pi_tcfut_2", fut), t0.Add(90*time.Minute))
+		if got := uQ(t, s, `SELECT COALESCE(SUM(fair_use_units),0) FROM unlimited_usage_hourly WHERE account_id=?`, acct); got != 9_000_000 {
+			t.Fatalf("far-future period must not wipe active trial usage, got %d", got)
+		}
+		if got := uQ(t, s, `SELECT COUNT(*) FROM unlimited_pace WHERE account_id=?`, acct); got != 1 {
+			t.Fatalf("far-future period must not wipe active trial pace, got %d rows", got)
+		}
+	})
+
+	t.Run("delayed_webhook_preserves_later_hour_buckets", func(t *testing.T) {
+		s, ctx, t0 := setupStore(t)
+		acct := "acct_tc_del"
+		newTrial(t, s, acct, "sub_tc_del", "inv_tcdel_1", "pi_tcdel_1", "fp_tcdel", t0)
+		seedSlowLane(t, s, acct, t0.Add(22*time.Hour), 9_000_000)
+
+		conv := uDy(t0, 1) // 12:00 UTC next day
+		laterBucket := unlimitedHourBucketMs(conv.Add(time.Hour).UnixMilli())
+		ok(t, e2(s.db.ExecContext(ctx, `INSERT INTO unlimited_usage_hourly (account_id, hour_bucket_ms, fair_use_units) VALUES (?, ?, ?)`, acct, laterBucket, 250_000)))
+
+		st := uMint(t, s, uInv("inv_tcdel_2", "sub_tc_del", acct, "pi_tcdel_2", conv), conv.Add(2*time.Hour))
+		if st.FairUseUnits24h != 250_000 {
+			t.Fatalf("expected only later-hour bucket (250000) preserved, got %+v", st)
+		}
+		if got := uQ(t, s, `SELECT COUNT(*) FROM unlimited_pace WHERE account_id=?`, acct); got != 0 {
+			t.Fatalf("expected unlimited_pace cleared, got %d rows", got)
+		}
+	})
+}

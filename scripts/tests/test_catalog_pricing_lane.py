@@ -48,9 +48,9 @@ def routed_yaml(rows: dict) -> bytes:
     return ("\n".join(out) + "\n").encode()
 
 
-# Any row still in the shipped signed card (catalog v323 moved x-ai/grok-4.7
-# itself to billing.routed_rate_card).
-ROUTED_KEY = "deepseek/deepseek-v4.1-flash"
+# Any row still in the shipped signed card (catalog v323/v324 moved routed
+# models to billing.routed_rate_card).
+ROUTED_KEY = "zai-org/glm-5.3-flash"
 
 
 def run_cli(*args: str) -> subprocess.CompletedProcess:
@@ -602,7 +602,7 @@ class RoutedHandoffDiffTests(unittest.TestCase):
         self.live = cr.pricing_credit_rows(json.loads((STATIC / "rate-card.json").read_bytes())["rows"])
         self.candidate = copy.deepcopy(self.live)
         del self.candidate[ROUTED_KEY]
-        self.served = {ROUTED_KEY, "deepseek-v4.1-flash", "DeepSeek/DeepSeek-V4.1-Flash"}
+        self.served = {ROUTED_KEY, "glm-5.3-flash", "ZAI-ORG/GLM-5.3-FLASH"}
 
     def test_identical_routed_row_is_no_move(self) -> None:
         routed = {ROUTED_KEY: self.live[ROUTED_KEY]}

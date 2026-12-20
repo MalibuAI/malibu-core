@@ -11,6 +11,7 @@ import (
 
 	"github.com/augstar/macprovider-coordinator/internal/config"
 	"github.com/augstar/macprovider-coordinator/internal/requestlog"
+	"gopkg.in/yaml.v3"
 )
 
 func seedAdditionalPrepaidDeposit(t *testing.T, store *Store, accountID, nonce string, amountCredits int64, now time.Time) {
@@ -791,8 +792,9 @@ func TestWholesaleFlashUncensoredClampsToPAYGAndActivatesAfterCardUpdate(t *test
 	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
 	day := "2026-12-14"
 
-	// Load the actual signed rate-card.json row for deepseek/deepseek-v4.1-flash-uncensored
-	// so this test proves member charges never exceed the committed signed card on any funding path.
+	// Load the committed rate-card row for deepseek/deepseek-v4.1-flash-uncensored
+	// from the merged signed rate-card.json + billing.routed_rate_card table so this
+	// test proves member charges never exceed the committed card on any funding path.
 	rawCard, err := os.ReadFile(filepath.Join("..", "..", "..", "catalog", "static", "rate-card.json"))
 	if err != nil {
 		t.Fatalf("read catalog/static/rate-card.json: %v", err)
@@ -806,18 +808,38 @@ func TestWholesaleFlashUncensoredClampsToPAYGAndActivatesAfterCardUpdate(t *test
 	if err := json.Unmarshal(rawCard, &signedCard); err != nil {
 		t.Fatalf("parse catalog/static/rate-card.json: %v", err)
 	}
-	signedRow, ok := signedCard.Rows["deepseek/deepseek-v4.1-flash-uncensored"]
+	const modelKey = "deepseek/deepseek-v4.1-flash-uncensored"
+	signedRow, ok := signedCard.Rows[modelKey]
+	if !ok {
+		rawDist, err := os.ReadFile(filepath.Join("..", "..", "dist", "coordinator.yaml"))
+		if err != nil {
+			t.Fatalf("read coordinator/dist/coordinator.yaml: %v", err)
+		}
+		var dist struct {
+			Billing struct {
+				RoutedRateCard config.RoutedRateCard `yaml:"routed_rate_card"`
+			} `yaml:"billing"`
+		}
+		if err := yaml.Unmarshal(rawDist, &dist); err != nil {
+			t.Fatalf("parse coordinator/dist/coordinator.yaml: %v", err)
+		}
+		if routedRow, rok := dist.Billing.RoutedRateCard[modelKey]; rok {
+			signedRow.PromptRatePerMtok = routedRow.PromptCreditsPerMtok
+			signedRow.CompletionRatePerMtok = routedRow.CompletionCreditsPerMtok
+			ok = true
+		}
+	}
 	if !ok || signedRow.PromptRatePerMtok <= 0 || signedRow.CompletionRatePerMtok <= 0 {
-		t.Fatalf("missing or invalid signed rate-card row for deepseek/deepseek-v4.1-flash-uncensored: %+v", signedRow)
+		t.Fatalf("missing or invalid committed rate-card row for %s: %+v", modelKey, signedRow)
 	}
 
-	// Verify the committed signed rate-card.json row sits strictly at or above Starter (T1)
+	// Verify the committed rate-card row sits strictly at or above Starter (T1)
 	// and Builder (T2) Malibu Plans rates so member discounts remain active and fail loudly on drift.
 	if signedRow.PromptRatePerMtok < 135_000 || signedRow.CompletionRatePerMtok < 510_000 {
-		t.Fatalf("signed rate-card row %d/%d is below Starter Plan T1 rates 135000/510000", signedRow.PromptRatePerMtok, signedRow.CompletionRatePerMtok)
+		t.Fatalf("rate-card row %d/%d is below Starter Plan T1 rates 135000/510000", signedRow.PromptRatePerMtok, signedRow.CompletionRatePerMtok)
 	}
 	if signedRow.PromptRatePerMtok < 128_000 || signedRow.CompletionRatePerMtok < 485_000 {
-		t.Fatalf("signed rate-card row %d/%d is below Builder Plan T2 rates 128000/485000", signedRow.PromptRatePerMtok, signedRow.CompletionRatePerMtok)
+		t.Fatalf("rate-card row %d/%d is below Builder Plan T2 rates 128000/485000", signedRow.PromptRatePerMtok, signedRow.CompletionRatePerMtok)
 	}
 
 	seedAdditionalPrepaidDeposit(t, store, "acct_t1", "dep_t1", 50_000_000, now)

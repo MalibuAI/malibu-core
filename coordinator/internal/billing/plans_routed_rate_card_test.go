@@ -38,46 +38,40 @@ func TestPlansRoutedOnlyFleetHotPathAndDigestParity(t *testing.T) {
 		"qwen-4-35b-a3b-uncensored",
 	}
 
-	// Confirm every handoff row in billing.routed_rate_card is byte-identical
-	// to its rewards.rate_card counterpart in the tracked dist config.
+	// Post-step-2 shape: all four routed models live only in
+	// billing.routed_rate_card and are absent from rewards.rate_card.
 	for _, key := range movedKeys {
-		signed, ok := doc.Rewards.RateCard[key]
-		if !ok {
-			t.Fatalf("dist/coordinator.yaml rewards.rate_card missing %q", key)
+		if _, inRewards := doc.Rewards.RateCard[key]; inRewards {
+			t.Fatalf("dist/coordinator.yaml rewards.rate_card still contains %q after step 2", key)
 		}
-		routed, ok := doc.Billing.RoutedRateCard[key]
-		if !ok {
+		if _, inRouted := doc.Billing.RoutedRateCard[key]; !inRouted {
 			t.Fatalf("dist/coordinator.yaml billing.routed_rate_card missing %q", key)
-		}
-		if !config.RoutedRateCardEntryIdentical(routed, signed) {
-			t.Fatalf("routed row %q differs from rewards.rate_card: %+v vs %+v", key, routed, signed)
 		}
 	}
 
-	// Before step 2: real dist rewards.rate_card merged with billing.routed_rate_card.
+	// Compare the post-step-2 merged table digest against the hypothetical
+	// pre-step-2 table where those four rows sat in rewards.rate_card.
+	preMoveCard := make(map[string]RateCardEntry, len(doc.Rewards.RateCard)+len(movedKeys))
+	for k, v := range doc.Rewards.RateCard {
+		preMoveCard[k] = v
+	}
+	for _, key := range movedKeys {
+		preMoveCard[key] = doc.Billing.RoutedRateCard[key]
+	}
 	beforeRewards := RewardsConfig{
 		GlobalMultiplier: doc.Rewards.GlobalMultiplier,
 		ProviderShare:    doc.Rewards.ProviderShare,
-		RateCard:         doc.Rewards.RateCard,
+		RateCard:         preMoveCard,
 	}
 	beforeDigest, err := RateTableDigest(EffectiveRewardsConfig(beforeRewards, doc.Billing.RoutedRateCard))
 	if err != nil {
 		t.Fatalf("RateTableDigest(before): %v", err)
 	}
 
-	// Simulated step 2: drop the four rows from rewards.rate_card while keeping
-	// them in billing.routed_rate_card. The effective merged table digest must stay identical.
-	afterCard := make(map[string]RateCardEntry, len(doc.Rewards.RateCard))
-	for k, v := range doc.Rewards.RateCard {
-		afterCard[k] = v
-	}
-	for _, key := range movedKeys {
-		delete(afterCard, key)
-	}
 	afterRewards := RewardsConfig{
 		GlobalMultiplier: doc.Rewards.GlobalMultiplier,
 		ProviderShare:    doc.Rewards.ProviderShare,
-		RateCard:         afterCard,
+		RateCard:         doc.Rewards.RateCard,
 	}
 	mergedAfter := EffectiveRewardsConfig(afterRewards, doc.Billing.RoutedRateCard)
 	afterDigest, err := RateTableDigest(mergedAfter)

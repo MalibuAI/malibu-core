@@ -642,9 +642,14 @@ only when both say it is none.
 Before step 2, never move:
 
 - a model in `autotune-candidates.json` (native), or an alias of one;
-- a model compiled into Plans or Unlimited;
 - a model in a fixed gateway listing that requires a signed row;
 - `default`.
+
+Plans and the Unlimited default resolve from the merged signed+routed rate card
+(`billing.EffectiveRewardsConfig`, `buyer.Server.CurrentRewardsConfig`,
+`billing.RateForArtifactWithRouted`, and `ledger_config_snapshots` populated
+from the merged table), so catalog v324 moved those routed rows to
+`billing.routed_rate_card`.
 
 Rollback:
 - Before step 2: delete the routed rows and SIGHUP.

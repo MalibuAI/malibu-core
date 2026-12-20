@@ -1,6 +1,6 @@
 {
-  "autotune_candidates_sha256": "3ccb6f25e930896a2f239cb734f35a4a2e03bc5ab322c154580ae5ffc72a452e",
-  "generated_at": "2026-12-19T11:31:34Z",
+  "autotune_candidates_sha256": "4f3f9681a46471b66a9535e27d279d87941d37d190baa57c8c4bc5dcdf11db11",
+  "generated_at": "2026-12-20T03:06:22Z",
   "models": [
     {
       "catalog_key": "deepseek/deepseek-v4-flash-abliterated",
@@ -249,6 +249,6 @@
     }
   ],
   "policy_version": "autotune-policy-v1",
-  "release_id": "published-2026-12-19-routed-handoff-v323",
+  "release_id": "published-2026-12-20-routed-handoff-v324",
   "schema_version": "macprovider.tier2-identity-binding.v1"
 }

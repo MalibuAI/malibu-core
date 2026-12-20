@@ -73,7 +73,7 @@ type UnlimitedCardStore interface {
 	RecordUnlimitedInvoiceRejected(ctx context.Context, in billing.UnlimitedInvoiceInput, now time.Time) error
 	RevokeUnlimitedSubscriptionPayment(ctx context.Context, eventID, eventType, paymentIntentID, reason string, now time.Time) (billing.UnlimitedRevokeResult, error)
 	RecordUnlimitedSubscriptionDispute(ctx context.Context, eventID, disputeID, paymentIntentID string, amountCredits int64, now time.Time) (billing.UnlimitedRevokeResult, error)
-	ReserveUnlimitedPromo(ctx context.Context, accountID, code, mode string, seats int, ttl time.Duration, now time.Time) (billing.PromoReservation, error)
+	ReserveUnlimitedPromo(ctx context.Context, accountID, code, mode string, seats int, idempotencyKey string, ttl time.Duration, now time.Time) (billing.PromoReservation, error)
 	BindPromoReservationSession(ctx context.Context, reservationID int64, sessionID string, now time.Time) error
 	ReleasePromoReservation(ctx context.Context, reservationID int64, now time.Time) error
 	ReleasePromoReservationBySession(ctx context.Context, sessionID string, now time.Time) error
@@ -222,7 +222,7 @@ func (s *Service) VerifyUnlimitedPromoCoupon(ctx context.Context, p billing.Prom
 	}
 	switch p.Kind {
 	case billing.PromoKindStripePercentOff:
-		wantPct := float64(p.DiscountBps / 100)
+		wantPct := float64(p.DiscountBps) / 100
 		if cp.AmountOff != 0 || math.Abs(cp.PercentOff-wantPct) > 1e-6 {
 			return billing.ErrPromoDiscountOutOfBounds
 		}
@@ -293,14 +293,15 @@ func (s *Service) CreateUnlimitedCheckout(ctx context.Context, req UnlimitedChec
 	if err := s.checkUnlimitedPrice(ctx, recurring, kind); err != nil {
 		return UnlimitedCheckoutResult{}, err
 	}
+	idemKey := scopedUnlimitedCheckoutIdemKey(req.AccountID, req.IdempotencyKey)
 	var resv *billing.PromoReservation
 	releaseResv := func() {
-		if resv != nil {
+		if resv != nil && resv.CheckoutSessionID == "" {
 			_ = us.ReleasePromoReservation(context.Background(), resv.ID, s.now().UTC())
 		}
 	}
 	if promoCode != "" {
-		r, err := us.ReserveUnlimitedPromo(ctx, req.AccountID, promoCode, req.Mode, req.Seats, unlimitedCheckoutSessionTTL, s.now().UTC())
+		r, err := us.ReserveUnlimitedPromo(ctx, req.AccountID, promoCode, req.Mode, req.Seats, idemKey, unlimitedCheckoutSessionTTL, s.now().UTC())
 		if err != nil {
 			return UnlimitedCheckoutResult{}, err
 		}
@@ -333,7 +334,7 @@ func (s *Service) CreateUnlimitedCheckout(ctx context.Context, req UnlimitedChec
 	s.fillUnlimitedCustomerEmail(ctx, req.AccountID, customerID, req.BuyerEmail)
 	checkoutReq := stripeUnlimitedCheckoutReq{
 		AccountID: req.AccountID, CustomerID: customerID, Mode: req.Mode, Src: req.Src, ReferralCode: req.ReferralCode,
-		IdempotencyKey:   scopedUnlimitedCheckoutIdemKey(req.AccountID, req.IdempotencyKey),
+		IdempotencyKey:   idemKey,
 		RecurringPriceID: recurring, TrialFeePriceID: trialFee, Seats: req.Seats,
 		SuccessURL: req.SuccessURL, CancelURL: req.CancelURL, RenewalText: unlimitedRenewalText(req.Mode, req.Seats, 0, 0),
 		ExpiresAtUnix: s.now().UTC().Add(unlimitedCheckoutSessionTTL).Unix(),
@@ -351,7 +352,8 @@ func (s *Service) CreateUnlimitedCheckout(ctx context.Context, req UnlimitedChec
 	}
 	if resv != nil {
 		if err := us.BindPromoReservationSession(ctx, resv.ID, sess.ID, s.now().UTC()); err != nil {
-			s.cfg.Logger.Warn().Err(err).Int64("reservation_id", resv.ID).Str("session_id", sess.ID).Msg("unlimited checkout: failed to bind promo reservation to session")
+			s.cfg.Logger.Error().Err(err).Int64("reservation_id", resv.ID).Str("session_id", sess.ID).Msg("unlimited checkout: failed to bind promo reservation to session")
+			return UnlimitedCheckoutResult{}, err
 		}
 	}
 	return UnlimitedCheckoutResult{SessionID: sess.ID, URL: sess.URL}, nil
@@ -859,15 +861,33 @@ func (s *Service) handleUnlimitedInvoicePaid(ctx context.Context, eventID, invoi
 		s.cfg.Logger.Warn().Str("event_id", eventID).Str("invoice_id", inv.ID).Str("status", inv.Status).Msg("unlimited webhook: invoice not paid yet; retry")
 		return unlimitedFail(errors.New("invoice not paid"))
 	}
+	seatInvoice := inv.BillingReason == "subscription_update"
+	isInitialSub := !seatInvoice && inv.BillingReason == "subscription_create"
+	hasPromoScope := !seatInvoice && (isInitialSub || inv.discountCents() > 0)
+	var promoCode, stripeCouponID string
+	var promoReservationID int64
+	if hasPromoScope {
+		promoCode = strings.TrimSpace(st.Metadata["promo_code"])
+		stripeCouponID = inv.discountCouponID()
+		if rawResID := strings.TrimSpace(st.Metadata["promo_reservation_id"]); rawResID != "" {
+			if parsed, parseErr := strconv.ParseInt(rawResID, 10, 64); parseErr == nil && parsed > 0 {
+				promoReservationID = parsed
+			}
+		}
+	}
+	var referralCode string
+	if isInitialSub {
+		referralCode = strings.TrimSpace(st.Metadata["referral_code"])
+	}
 	in := billing.UnlimitedInvoiceInput{
 		InvoiceID: inv.ID, SubscriptionID: st.ID, AccountID: accountID, CustomerID: inv.Customer,
 		PaymentIntentID: inv.PaymentIntent, CardFingerprint: inv.cardFingerprint(), AmountCents: inv.AmountPaid,
 		SubtotalCents: inv.Subtotal, DiscountCents: inv.discountCents(),
-		PromoCode: strings.TrimSpace(st.Metadata["promo_code"]), StripeCouponID: inv.discountCouponID(),
-		SubStatus: st.Status, CheckoutMode: st.Metadata["mode"], BillingReason: inv.BillingReason, TrialEndMs: st.TrialEnd * 1000,
+		PromoCode: promoCode, StripeCouponID: stripeCouponID, PromoReservationID: promoReservationID,
+		ReferralCode: referralCode,
+		SubStatus:    st.Status, CheckoutMode: st.Metadata["mode"], BillingReason: inv.BillingReason, TrialEndMs: st.TrialEnd * 1000,
 	}
 	now := s.now().UTC()
-	seatInvoice := inv.BillingReason == "subscription_update"
 	if inv.chargeReversed() {
 		// The payment was refunded or disputed before the ledger saw the
 		// invoice (a dropped or retried event): it never grants, and the
@@ -884,7 +904,7 @@ func (s *Service) handleUnlimitedInvoicePaid(ctx context.Context, eventID, invoi
 	case seatInvoice:
 		in.Agents = inv.maxQuantity()
 		_, err = us.MintUnlimitedSeatInvoice(ctx, in, now)
-	case inv.AmountPaid == 0 && (inv.discountCents() > 0 || strings.TrimSpace(st.Metadata["promo_code"]) != ""):
+	case inv.AmountPaid == 0 && !seatInvoice && (inv.discountCents() > 0 || (isInitialSub && promoCode != "")):
 		reject = "zero-amount discounted invoice forbidden"
 	case inv.AmountPaid > 0:
 		line, ok := inv.recurringLine()

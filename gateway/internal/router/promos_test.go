@@ -69,4 +69,21 @@ func TestPromoValidateSignInGateAndRateLimits(t *testing.T) {
 	if !hit429 {
 		t.Fatal("expected /v1/promos/validate to enforce per-account rate limit (429)")
 	}
+
+	// Instant-signup account also hits 429 before identity lookups exhaust DB.
+	instHit429 := false
+	for i := 0; i < 15; i++ {
+		r := httptest.NewRequest(http.MethodPost, "/v1/promos/validate", strings.NewReader(`{"code":"SAVE20","mode":"monthly"}`))
+		r.Header.Set("Authorization", "Bearer "+instKey)
+		r.RemoteAddr = "203.0.113.77:1234"
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, r)
+		if w.Code == http.StatusTooManyRequests {
+			instHit429 = true
+			break
+		}
+	}
+	if !instHit429 {
+		t.Fatal("expected instant-signup spam to hit 429 rate limit before identity gate")
+	}
 }

@@ -686,4 +686,18 @@ func TestSalesSummaryReportsUnlimitedDiscounts(t *testing.T) {
 	if len(daily) == 0 {
 		t.Fatalf("expected non-empty unlimited_discounts_daily")
 	}
+	// Regression: ?exclude_account= must bind after sinceDay so filtering works cleanly.
+	respEx := requestExplorer(t, h, http.MethodGet, "/admin/explorer/sales?days=7&exclude_account=acct_leg", "operator-key")
+	if respEx.Code != http.StatusOK {
+		t.Fatalf("sales excluded status=%d body=%s", respEx.Code, respEx.Body.String())
+	}
+	bodyEx := decodeObject(t, respEx)
+	sumEx := bodyEx["unlimited_discounts_summary"].(map[string]any)
+	if sumEx["gross_before_discount_credits"] != float64(29000000) || sumEx["discount_credits"] != float64(5800000) || sumEx["net_cash_credits"] != float64(23200000) {
+		t.Fatalf("excluded summary=%+v want gross=29000000 disc=5800000 net=23200000", sumEx)
+	}
+	dailyEx := bodyEx["unlimited_discounts_daily"].([]any)
+	if len(dailyEx) != 1 {
+		t.Fatalf("expected 1 daily row after exclude_account, got %d (%v)", len(dailyEx), dailyEx)
+	}
 }

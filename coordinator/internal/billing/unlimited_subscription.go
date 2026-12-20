@@ -79,6 +79,8 @@ type UnlimitedInvoiceInput struct {
 	AmountCents                                      int64
 	SubtotalCents, DiscountCents                     int64
 	PromoCode, StripeCouponID, InvoiceKind           string
+	PromoReservationID                               int64
+	ReferralCode                                     string
 	Agents                                           int
 	SubStatus, CheckoutMode, BillingReason           string
 	PeriodStartMs, PeriodEndMs, TrialEndMs           int64
@@ -189,7 +191,6 @@ func (s *Store) ensureUnlimitedInvoicePromoColumns(ctx context.Context) error {
 		{"discount_cents", `ALTER TABLE unlimited_subscription_invoices ADD COLUMN discount_cents INTEGER NOT NULL DEFAULT 0`},
 		{"promo_code", `ALTER TABLE unlimited_subscription_invoices ADD COLUMN promo_code TEXT NOT NULL DEFAULT ''`},
 	}
-	addedKind := false
 	for _, col := range cols {
 		exists, err := s.columnExists(ctx, "unlimited_subscription_invoices", col.name)
 		if err != nil {
@@ -207,16 +208,7 @@ func (s *Store) ensureUnlimitedInvoicePromoColumns(ctx context.Context) error {
 				return err
 			}
 			if col.name == "invoice_kind" {
-				addedKind = true
-			}
-			return nil
-		}); err != nil {
-			return err
-		}
-	}
-	if addedKind {
-		return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
-			return txExec(ctx, conn, "backfill invoice_kind", `UPDATE unlimited_subscription_invoices
+				return txExec(ctx, conn, "backfill invoice_kind", `UPDATE unlimited_subscription_invoices
 SET invoice_kind = CASE
     WHEN amount_cents = ? THEN 'trial'
     WHEN EXISTS(SELECT 1 FROM plan_fee_charges c WHERE c.id = unlimited_subscription_invoices.charge_id AND instr(c.idempotency_key, ':seat:') > 0) THEN 'seat'
@@ -225,7 +217,11 @@ SET invoice_kind = CASE
     ELSE 'monthly'
 END
 WHERE invoice_kind = ''`, UnlimitedTrialFeeCents, UnlimitedAnnualCentsPerSeat, 2*UnlimitedAnnualCentsPerSeat)
-		})
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -628,8 +624,8 @@ func (s *Store) MintUnlimitedSubscriptionInvoice(ctx context.Context, in Unlimit
 			return uErr("stripe compat", err)
 		}
 		if noGrant {
-			if isDiscounted && in.PromoCode != "" {
-				if _, err := conn.ExecContext(ctx, `UPDATE promo_redemptions SET status = 'released', updated_at_utc = ? WHERE promo_code = ? AND account_id = ? AND status = 'reserved'`, now.Format(unlimTSFmt), in.PromoCode, in.AccountID); err != nil {
+			if isDiscounted && in.PromoCode != "" && in.PromoReservationID > 0 {
+				if _, err := conn.ExecContext(ctx, `UPDATE promo_redemptions SET status = 'released', updated_at_utc = ? WHERE id = ? AND promo_code = ? AND account_id = ? AND status = 'reserved'`, now.Format(promoTSFmt), in.PromoReservationID, in.PromoCode, in.AccountID); err != nil {
 					return uErr("release refused promo", err)
 				}
 			}
@@ -656,11 +652,18 @@ func (s *Store) MintUnlimitedSubscriptionInvoice(ctx context.Context, in Unlimit
 			out, err = unlimitedStatusTx(ctx, conn, cfg, in.AccountID, now)
 			return err
 		}
+		refCode := unlimTrim(in.ReferralCode)
+		if refCode != "" && !unlimitedReferralPattern.MatchString(refCode) {
+			refCode = ""
+		}
+		if refCode == "" {
+			refCode = partnerCodeToAttribute
+		}
 		if err := upsertUnlimitedSubscriptionTx(ctx, conn, UnlimitedSubscriptionWrite{
 			AccountID: in.AccountID, StripeSubscriptionID: in.SubscriptionID, StripeCustomerID: in.CustomerID,
 			Mode: kind, Agents: in.Agents, Status: subStatus, TrialEndMs: in.TrialEndMs,
 			PeriodStartMs: in.PeriodStartMs, PeriodEndMs: in.PeriodEndMs,
-			ReferralCode: partnerCodeToAttribute,
+			ReferralCode: refCode,
 		}, true, now); err != nil {
 			return err
 		}
@@ -951,6 +954,17 @@ func applyUnlimitedPaymentTx(ctx context.Context, conn *sql.Conn, cfg config.Unl
 			if err := revokeStripeFundedUnlimitedTx(ctx, conn, a, sub, scopeSQL, scopeArg, reason, eventID, now); err != nil {
 				return err
 			}
+		}
+		promoTarget := "voided"
+		promoWhere := "status = 'redeemed'"
+		if reason == UnlimitedRevokeReasonStripeDispute {
+			promoTarget = "clawed_back"
+			promoWhere = "status IN ('redeemed','voided')"
+		}
+		if err := txExec(ctx, conn, "update promo status",
+			`UPDATE promo_redemptions SET status = ?, updated_at_utc = ? WHERE source_ref IN (SELECT stripe_invoice_id FROM unlimited_subscription_invoices WHERE payment_intent_id = ? AND charge_id > 0) AND `+promoWhere,
+			promoTarget, now.Format(promoTSFmt), pi); err != nil {
+			return err
 		}
 		cancel := freeze
 		if !cancel {

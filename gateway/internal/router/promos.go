@@ -35,9 +35,6 @@ func (s *Server) handlePromoValidate(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if !s.verifiedSignInGate(r.Context(), w, validation.AccountID, writePromoSignInRequired) {
-		return
-	}
 	now := s.now()
 	limiter := s.programRateLimiter()
 	ip := s.clientIP(r)
@@ -52,6 +49,9 @@ func (s *Server) handlePromoValidate(w http.ResponseWriter, r *http.Request) {
 	if d := limiter.allowPerMinute("acct|"+validation.AccountID+"|promo_validate", promoValidateAccountRPM, now); !d.Admitted {
 		w.Header().Set("Retry-After", strconv.Itoa(d.RetryAfterSeconds))
 		writeError(w, http.StatusTooManyRequests, "rate_limit_error", "rate_limited", "Too many promo validation requests")
+		return
+	}
+	if !s.verifiedSignInGate(r.Context(), w, validation.AccountID, writePromoSignInRequired) {
 		return
 	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, promoValidateMaxBody))

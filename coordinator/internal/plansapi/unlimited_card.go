@@ -142,6 +142,8 @@ func (h *Handler) writeCardError(w http.ResponseWriter, accountID, op string, er
 	switch {
 	case errors.Is(err, billing.ErrPlanInvalidInput):
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", "Invalid request")
+	case errors.Is(err, billing.ErrPlanIdempotencyConflict):
+		writeError(w, http.StatusConflict, "invalid_request_error", "idempotency_conflict", "Idempotency key was already used with different request parameters")
 	case errors.Is(err, billing.ErrUnlimitedSalesClosed):
 		writeError(w, http.StatusServiceUnavailable, "server_error", "plan_sales_closed", "Unlimited plan sales are paused")
 	case errors.Is(err, billing.ErrUnlimitedModeUnavailable):

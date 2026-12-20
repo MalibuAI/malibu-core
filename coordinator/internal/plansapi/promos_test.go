@@ -14,9 +14,13 @@ import (
 	"github.com/rs/zerolog"
 )
 
-type stubCouponVerifier struct{ err error }
+type stubCouponVerifier struct {
+	err   error
+	calls int
+}
 
-func (s stubCouponVerifier) VerifyUnlimitedPromoCoupon(context.Context, billing.PromoCode) error {
+func (s *stubCouponVerifier) VerifyUnlimitedPromoCoupon(context.Context, billing.PromoCode) error {
+	s.calls++
 	return s.err
 }
 
@@ -27,8 +31,9 @@ func TestPromosAdminAndInternalValidate(t *testing.T) {
 	store.SetUnlimitedPlanConfig(cfg)
 	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
 
+	verifier := &stubCouponVerifier{}
 	adminH := NewPromosAdminHandler(PromosAdminDeps{
-		OperatorKey: "op-secret", Store: store, CouponVerifier: stubCouponVerifier{},
+		OperatorKey: "op-secret", Store: store, CouponVerifier: verifier,
 		Logger: zerolog.Nop(), Now: func() time.Time { return now },
 	})
 	// Unauthorized without operator key.
@@ -38,6 +43,17 @@ func TestPromosAdminAndInternalValidate(t *testing.T) {
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("unauth status=%d want 401", rec.Code)
 	}
+	// Invalid local fields (fractional discount_bps) fail BEFORE calling Stripe CouponVerifier.
+	req = httptest.NewRequest(http.MethodPost, "/admin/promos", bytes.NewBufferString(`{"code":"badfrac","kind":"stripe_percent_off","discount_bps":1550,"stripe_coupon_id":"cpn_bad"}`))
+	req.Header.Set("Authorization", "Bearer op-secret")
+	rec = httptest.NewRecorder()
+	adminH.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid fractional promo status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if verifier.calls != 0 {
+		t.Fatalf("CouponVerifier must not be called for invalid local fields, calls=%d", verifier.calls)
+	}
 	// Create promo.
 	req = httptest.NewRequest(http.MethodPost, "/admin/promos", bytes.NewBufferString(`{"code":"launch20","kind":"stripe_percent_off","discount_bps":2000,"stripe_coupon_id":"cpn_launch20"}`))
 	req.Header.Set("Authorization", "Bearer op-secret")
@@ -45,6 +61,9 @@ func TestPromosAdminAndInternalValidate(t *testing.T) {
 	adminH.ServeHTTP(rec, req)
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("create status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if verifier.calls != 1 {
+		t.Fatalf("expected CouponVerifier called once, got %d", verifier.calls)
 	}
 	// Validate via internal handler.
 	intH := NewPromosInternalHandler(PromosInternalDeps{

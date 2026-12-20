@@ -116,37 +116,48 @@ func TestPromoCreateValidateReserveAndMintLifecycle(t *testing.T) {
 		t.Fatalf("validate got (%+v, %v)", v, err)
 	}
 	// Reserve slot for buyer1 and bind session.
-	r1, err := st.ReserveUnlimitedPromo(ctx, "acct_buyer1", "SAVE20", "monthly", 1, 35*time.Minute, now)
+	r1, err := st.ReserveUnlimitedPromo(ctx, "acct_buyer1", "SAVE20", "monthly", 1, "idem-b1", 35*time.Minute, now)
 	if err != nil {
 		t.Fatalf("reserve buyer1: %v", err)
 	}
 	if err := st.BindPromoReservationSession(ctx, r1.ID, "cs_buyer1", now); err != nil {
 		t.Fatalf("bind session: %v", err)
 	}
-	// Second concurrent tab by same buyer rejected.
-	if _, err := st.ReserveUnlimitedPromo(ctx, "acct_buyer1", "SAVE20", "monthly", 1, 35*time.Minute, now); !errors.Is(err, ErrPromoUsedUp) {
+	// Idempotent re-bind with same sessionID succeeds; different sessionID fails.
+	if err := st.BindPromoReservationSession(ctx, r1.ID, "cs_buyer1", now); err != nil {
+		t.Fatalf("idempotent rebind failed: %v", err)
+	}
+	if err := st.BindPromoReservationSession(ctx, r1.ID, "cs_other", now); err == nil {
+		t.Fatal("binding a different sessionID to an already-bound reservation must fail")
+	}
+	// Second concurrent tab by same buyer with different key rejected.
+	if _, err := st.ReserveUnlimitedPromo(ctx, "acct_buyer1", "SAVE20", "monthly", 1, "idem-b1-tab2", 35*time.Minute, now); !errors.Is(err, ErrPromoUsedUp) {
 		t.Fatalf("second tab err=%v want ErrPromoUsedUp", err)
 	}
 	// Another buyer blocked while total=1 is reserved.
-	if _, err := st.ReserveUnlimitedPromo(ctx, "acct_buyer2", "SAVE20", "monthly", 1, 35*time.Minute, now); !errors.Is(err, ErrPromoUsedUp) {
+	if _, err := st.ReserveUnlimitedPromo(ctx, "acct_buyer2", "SAVE20", "monthly", 1, "idem-b2", 35*time.Minute, now); !errors.Is(err, ErrPromoUsedUp) {
 		t.Fatalf("buyer2 while reserved err=%v want ErrPromoUsedUp", err)
 	}
 	// Releasing expired session frees total=1 slot.
 	if err := st.ReleasePromoReservationBySession(ctx, "cs_buyer1", now.Add(time.Minute)); err != nil {
 		t.Fatalf("release session: %v", err)
 	}
-	r2, err := st.ReserveUnlimitedPromo(ctx, "acct_buyer2", "SAVE20", "monthly", 1, 35*time.Minute, now.Add(2*time.Minute))
+	// Binding a released reservation fails.
+	if err := st.BindPromoReservationSession(ctx, r1.ID, "cs_buyer1", now.Add(time.Minute)); err == nil {
+		t.Fatal("binding a released reservation must fail")
+	}
+	r2, err := st.ReserveUnlimitedPromo(ctx, "acct_buyer2", "SAVE20", "monthly", 1, "idem-b2", 35*time.Minute, now.Add(2*time.Minute))
 	if err != nil {
 		t.Fatalf("buyer2 after release: %v", err)
 	}
-	// Mint discounted invoice with matching coupon & fingerprint.
+	// Mint discounted invoice with matching coupon, reservation ID & fingerprint.
 	start := now.Add(2 * time.Minute)
 	end := start.Add(30 * 24 * time.Hour)
 	_, err = st.MintUnlimitedSubscriptionInvoice(ctx, UnlimitedInvoiceInput{
 		InvoiceID: "in_disc1", SubscriptionID: "sub_disc1", AccountID: "acct_buyer2", CustomerID: "cus_buyer2",
 		PaymentIntentID: "pi_disc1", CardFingerprint: "fp_shared",
 		AmountCents: 2320, SubtotalCents: 2900, DiscountCents: 580,
-		PromoCode: "SAVE20", StripeCouponID: "cpn_save20",
+		PromoCode: "SAVE20", StripeCouponID: "cpn_save20", PromoReservationID: r2.ID,
 		Agents: 1, SubStatus: "active", CheckoutMode: "monthly", BillingReason: "subscription_create",
 		PeriodStartMs: start.UnixMilli(), PeriodEndMs: end.UnixMilli(),
 	}, start)
@@ -308,5 +319,181 @@ func TestPromoVanityPartnerAttributionFirstTouch(t *testing.T) {
 	}
 	if refACode != "" {
 		t.Fatalf("existing first-touch refa must not be overridden by partnerb, got %q", refACode)
+	}
+	// Checkout referral_code beats vanity partner_code when invoice.paid arrives before subscription.created.
+	if _, err := st.MintUnlimitedSubscriptionInvoice(ctx, UnlimitedInvoiceInput{
+		InvoiceID: "in_ref_order1", SubscriptionID: "sub_ref_order1", AccountID: "acct_ro1", CustomerID: "cus_ro1",
+		PaymentIntentID: "pi_ro1", CardFingerprint: "fp_ro1",
+		AmountCents: 2320, SubtotalCents: 2900, DiscountCents: 580,
+		PromoCode: "PARTNERB20", StripeCouponID: "cpn_pb20", ReferralCode: "ref_checkout",
+		Agents: 1, SubStatus: "active", CheckoutMode: "monthly", BillingReason: "subscription_create",
+		PeriodStartMs: start.UnixMilli(), PeriodEndMs: end.UnixMilli(),
+	}, start); err != nil {
+		t.Fatalf("mint ro1: %v", err)
+	}
+	var ro1Ref string
+	if err := st.db.QueryRow(`SELECT referral_code FROM unlimited_subscriptions WHERE stripe_subscription_id='sub_ref_order1'`).Scan(&ro1Ref); err != nil {
+		t.Fatalf("read ro1 referral_code: %v", err)
+	}
+	if ro1Ref != "ref_checkout" {
+		t.Fatalf("expected checkout referral_code ref_checkout, got %q", ro1Ref)
+	}
+	// Pre-existing unlimited_subscriptions.referral_code also blocks vanity partner_code when invoice.paid arrives second.
+	if err := st.UpsertUnlimitedSubscription(ctx, UnlimitedSubscriptionWrite{
+		AccountID: "acct_ro2", StripeSubscriptionID: "sub_ro2", StripeCustomerID: "cus_ro2",
+		Mode: "monthly", Agents: 1, Status: "incomplete", ReferralCode: "ref_sub_first",
+	}, start); err != nil {
+		t.Fatalf("upsert ro2: %v", err)
+	}
+	if _, err := st.MintUnlimitedSubscriptionInvoice(ctx, UnlimitedInvoiceInput{
+		InvoiceID: "in_ref_order2", SubscriptionID: "sub_ro2", AccountID: "acct_ro2", CustomerID: "cus_ro2",
+		PaymentIntentID: "pi_ro2", CardFingerprint: "fp_ro2",
+		AmountCents: 2320, SubtotalCents: 2900, DiscountCents: 580,
+		PromoCode: "PARTNERB20", StripeCouponID: "cpn_pb20",
+		Agents: 1, SubStatus: "active", CheckoutMode: "monthly", BillingReason: "subscription_create",
+		PeriodStartMs: start.UnixMilli(), PeriodEndMs: end.UnixMilli(),
+	}, start); err != nil {
+		t.Fatalf("mint ro2: %v", err)
+	}
+	var ro2Ref string
+	if err := st.db.QueryRow(`SELECT referral_code FROM unlimited_subscriptions WHERE stripe_subscription_id='sub_ro2'`).Scan(&ro2Ref); err != nil {
+		t.Fatalf("read ro2 referral_code: %v", err)
+	}
+	if ro2Ref != "ref_sub_first" {
+		t.Fatalf("expected pre-existing ref_sub_first, got %q", ro2Ref)
+	}
+}
+
+func TestPromoUnboundLeaseAndIdempotencyKeyReuse(t *testing.T) {
+	ctx := context.Background()
+	st := newPromoTestStore(t)
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+
+	if _, err := st.CreatePromoCode(ctx, CreatePromoCodeInput{
+		Code: "LEASE20", Kind: PromoKindStripePercentOff, DiscountBps: 2000, StripeCouponID: "cpn_l20",
+	}, now); err != nil {
+		t.Fatalf("create promo: %v", err)
+	}
+	// Fresh unbound reservation blocks a concurrent request with a DIFFERENT key.
+	r1, err := st.ReserveUnlimitedPromo(ctx, "acct_lease", "LEASE20", "monthly", 1, "idem-1", 35*time.Minute, now)
+	if err != nil {
+		t.Fatalf("first reserve: %v", err)
+	}
+	if _, err := st.ReserveUnlimitedPromo(ctx, "acct_lease", "LEASE20", "monthly", 1, "idem-2", 35*time.Minute, now.Add(10*time.Second)); !errors.Is(err, ErrPromoUsedUp) {
+		t.Fatalf("concurrent different key err=%v want ErrPromoUsedUp", err)
+	}
+	// Retry with the SAME Idempotency-Key & matching (mode, seats) reuses r1.ID.
+	rRetry, err := st.ReserveUnlimitedPromo(ctx, "acct_lease", "LEASE20", "monthly", 1, "idem-1", 35*time.Minute, now.Add(10*time.Second))
+	if err != nil || rRetry.ID != r1.ID {
+		t.Fatalf("same idem retry got (%+v, %v) want ID %d", rRetry, err, r1.ID)
+	}
+	// Retry with the SAME Idempotency-Key & DIFFERENT (mode, seats) returns ErrPlanIdempotencyConflict.
+	if _, err := st.ReserveUnlimitedPromo(ctx, "acct_lease", "LEASE20", "annual", 1, "idem-1", 35*time.Minute, now.Add(10*time.Second)); !errors.Is(err, ErrPlanIdempotencyConflict) {
+		t.Fatalf("mismatched retry err=%v want ErrPlanIdempotencyConflict", err)
+	}
+	// After 2m lease expires, stale unbound row is auto-released and a new key succeeds.
+	r2, err := st.ReserveUnlimitedPromo(ctx, "acct_lease", "LEASE20", "monthly", 1, "idem-3", 35*time.Minute, now.Add(promoUnboundReservationLease+time.Second))
+	if err != nil || r2.ID == r1.ID {
+		t.Fatalf("post-lease reserve got (%+v, %v) want new ID != %d", r2, err, r1.ID)
+	}
+}
+
+func TestPromoReservationIsolationAndRejectedRelease(t *testing.T) {
+	ctx := context.Background()
+	st := newPromoTestStore(t)
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	maxPerAcct := int64(2)
+	if _, err := st.CreatePromoCode(ctx, CreatePromoCodeInput{
+		Code: "ISO20", Kind: PromoKindStripePercentOff, DiscountBps: 2000,
+		MaxRedemptionsPerAccount: &maxPerAcct, StripeCouponID: "cpn_iso20",
+	}, now); err != nil {
+		t.Fatalf("create promo: %v", err)
+	}
+	rA, err := st.ReserveUnlimitedPromo(ctx, "acct_iso", "ISO20", "monthly", 1, "idem-a", 35*time.Minute, now)
+	if err != nil {
+		t.Fatalf("reserve A: %v", err)
+	}
+	if err := st.BindPromoReservationSession(ctx, rA.ID, "cs_iso_a", now); err != nil {
+		t.Fatalf("bind A: %v", err)
+	}
+	// Rejected invoice tagged with another reservation ID (or stale ID) leaves A untouched.
+	if err := st.RecordUnlimitedInvoiceRejected(ctx, UnlimitedInvoiceInput{
+		InvoiceID: "in_iso_other", SubscriptionID: "sub_iso_other", AccountID: "acct_iso", CustomerID: "cus_iso",
+		PaymentIntentID: "pi_iso_other", AmountCents: 2320, SubtotalCents: 2900, DiscountCents: 580,
+		PromoCode: "ISO20", PromoReservationID: 99999,
+	}, now); err != nil {
+		t.Fatalf("record rejected other: %v", err)
+	}
+	var statusA string
+	if err := st.db.QueryRow(`SELECT status FROM promo_redemptions WHERE id = ?`, rA.ID).Scan(&statusA); err != nil || statusA != "reserved" {
+		t.Fatalf("reservation A must remain reserved, got %q err=%v", statusA, err)
+	}
+	// Rejected invoice matching rA.ID releases rA inside the same tx.
+	if err := st.RecordUnlimitedInvoiceRejected(ctx, UnlimitedInvoiceInput{
+		InvoiceID: "in_iso_a", SubscriptionID: "sub_iso_a", AccountID: "acct_iso", CustomerID: "cus_iso",
+		PaymentIntentID: "pi_iso_a", AmountCents: 2320, SubtotalCents: 2900, DiscountCents: 580,
+		PromoCode: "ISO20", PromoReservationID: rA.ID,
+	}, now); err != nil {
+		t.Fatalf("record rejected A: %v", err)
+	}
+	if err := st.db.QueryRow(`SELECT status FROM promo_redemptions WHERE id = ?`, rA.ID).Scan(&statusA); err != nil || statusA != "released" {
+		t.Fatalf("reservation A must be released after reject, got %q err=%v", statusA, err)
+	}
+}
+
+func TestPromoRefundAndDisputeLifecycleAndCaps(t *testing.T) {
+	ctx := context.Background()
+	st := newPromoTestStore(t)
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	if _, err := st.CreatePromoCode(ctx, CreatePromoCodeInput{
+		Code: "REFUND20", Kind: PromoKindStripePercentOff, DiscountBps: 2000,
+		FirstPurchaseOnly: true, StripeCouponID: "cpn_r20",
+	}, now); err != nil {
+		t.Fatalf("create promo: %v", err)
+	}
+	// Rejected invoice (charge_id=0) does NOT block first_purchase_only.
+	if err := st.RecordUnlimitedInvoiceRejected(ctx, UnlimitedInvoiceInput{
+		InvoiceID: "in_fp_zero", SubscriptionID: "sub_fp_zero", AccountID: "acct_ref", CustomerID: "cus_ref",
+		PaymentIntentID: "pi_fp_zero", AmountCents: 2320, SubtotalCents: 2900, DiscountCents: 580,
+		PromoCode: "REFUND20",
+	}, now); err != nil {
+		t.Fatalf("record rejected: %v", err)
+	}
+	if _, err := st.ValidateUnlimitedPromo(ctx, "acct_ref", "REFUND20", "monthly", 1, now); err != nil {
+		t.Fatalf("rejected charge_id=0 invoice must not block first_purchase_only: %v", err)
+	}
+	// Mint discounted invoice, then refund it -> status becomes 'voided'.
+	start, end := now, now.Add(30*24*time.Hour)
+	if _, err := st.MintUnlimitedSubscriptionInvoice(ctx, UnlimitedInvoiceInput{
+		InvoiceID: "in_rv1", SubscriptionID: "sub_rv1", AccountID: "acct_ref", CustomerID: "cus_ref",
+		PaymentIntentID: "pi_rv1", CardFingerprint: "fp_rv1",
+		AmountCents: 2320, SubtotalCents: 2900, DiscountCents: 580,
+		PromoCode: "REFUND20", StripeCouponID: "cpn_r20",
+		Agents: 1, SubStatus: "active", CheckoutMode: "monthly", BillingReason: "subscription_create",
+		PeriodStartMs: start.UnixMilli(), PeriodEndMs: end.UnixMilli(),
+	}, start); err != nil {
+		t.Fatalf("mint rv1: %v", err)
+	}
+	if _, err := st.RevokeUnlimitedSubscriptionPayment(ctx, "evt_rf1", "charge.refunded", "pi_rv1", UnlimitedRevokeReasonStripeRefund, now.Add(time.Minute)); err != nil {
+		t.Fatalf("revoke refund: %v", err)
+	}
+	rep, err := st.GetPromoCodeReport(ctx, now.Add(time.Minute))
+	if err != nil || len(rep) != 1 {
+		t.Fatalf("report=(%+v, %v)", rep, err)
+	}
+	if rep[0].Redemptions != 0 || rep[0].Voided != 1 || rep[0].GrossCents != 0 || rep[0].DiscountCents != 0 || rep[0].NetCashCents != 0 {
+		t.Fatalf("refunded report row=%+v want redemptions=0 voided=1 revenue=0", rep[0])
+	}
+	// Voided row still blocks reuse on the same account AND same card fingerprint.
+	if _, err := st.ValidateUnlimitedPromo(ctx, "acct_ref", "REFUND20", "monthly", 1, now.Add(2*time.Minute)); err == nil {
+		t.Fatal("refunded buyer must not be able to reuse promo")
+	}
+	// Dispute after refund transitions 'voided' -> 'clawed_back'.
+	if _, err := st.RecordUnlimitedSubscriptionDispute(ctx, "evt_dp1", "dp_1", "pi_rv1", 23200000, now.Add(3*time.Minute)); err != nil {
+		t.Fatalf("record dispute: %v", err)
+	}
+	rep, err = st.GetPromoCodeReport(ctx, now.Add(3*time.Minute))
+	if err != nil || len(rep) != 1 || rep[0].Voided != 0 || rep[0].ClawedBack != 1 {
+		t.Fatalf("disputed report row=%+v err=%v want voided=0 clawed_back=1", rep, err)
 	}
 }

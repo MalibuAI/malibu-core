@@ -379,6 +379,15 @@ func (s *Store) RecordUnlimitedInvoiceRejected(ctx context.Context, in Unlimited
 		if replay, err := checkUnlimitedInvoiceReplayTx(ctx, conn, cfg, in, now, &st); err != nil || replay {
 			return err
 		}
-		return insertSubInvoiceTx(ctx, conn, "rejected inv", in, 0, now)
+		if err := insertSubInvoiceTx(ctx, conn, "rejected inv", in, 0, now); err != nil {
+			return err
+		}
+		if in.PromoReservationID > 0 {
+			if _, err := conn.ExecContext(ctx, `UPDATE promo_redemptions SET status = 'released', updated_at_utc = ? WHERE id = ? AND account_id = ? AND status = 'reserved'`,
+				now.Format(promoTSFmt), in.PromoReservationID, in.AccountID); err != nil {
+				return uErr("release rejected promo", err)
+			}
+		}
+		return nil
 	})
 }

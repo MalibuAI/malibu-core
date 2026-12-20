@@ -265,19 +265,25 @@ func (h *PromosAdminHandler) create(w http.ResponseWriter, r *http.Request) {
 		BlockPartnerSelfRedeem:   req.BlockPartnerSelfRedeem,
 		Active:                   req.Active,
 	}
-	if h.deps.CouponVerifier != nil {
-		probe := billing.PromoCode{
-			Code:           billing.NormalizePromoCode(in.Code),
-			Kind:           strings.ToLower(strings.TrimSpace(in.Kind)),
-			DiscountBps:    in.DiscountBps,
-			DiscountCents:  in.DiscountCents,
-			StripeCouponID: strings.TrimSpace(in.StripeCouponID),
+	validated, err := billing.ValidateCreatePromoCodeInput(in)
+	if err != nil {
+		if writePromoError(w, err) {
+			return
 		}
-		if err := h.deps.CouponVerifier.VerifyUnlimitedPromoCoupon(r.Context(), probe); err != nil {
+		if errors.Is(err, billing.ErrPlanInvalidInput) {
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", "Invalid promo code fields")
+			return
+		}
+		h.deps.Logger.Warn().Err(err).Msg("admin promo validation failed")
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", "Invalid promo code fields")
+		return
+	}
+	if h.deps.CouponVerifier != nil {
+		if err := h.deps.CouponVerifier.VerifyUnlimitedPromoCoupon(r.Context(), validated); err != nil {
 			if writePromoError(w, err) {
 				return
 			}
-			h.deps.Logger.Warn().Err(err).Str("code", probe.Code).Msg("admin promo coupon verification failed")
+			h.deps.Logger.Warn().Err(err).Str("code", validated.Code).Msg("admin promo coupon verification failed")
 			writeError(w, http.StatusBadGateway, "api_error", "stripe_upstream_error", "Could not verify Stripe coupon")
 			return
 		}

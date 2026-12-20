@@ -4,11 +4,16 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/augstar/macprovider-coordinator/internal/billing"
+	"github.com/augstar/macprovider-coordinator/internal/config"
+	"github.com/augstar/macprovider-coordinator/internal/requestlog"
+	"github.com/rs/zerolog"
 )
 
 func TestUnlimitedCheckoutWithPromoAndExpiredRelease(t *testing.T) {
@@ -165,5 +170,175 @@ func TestUnlimitedInvoicePaidWithAuthorizedAndUnauthorizedCoupon(t *testing.T) {
 	gZero, err := store.GetUnlimitedInvoiceGrant(ctx, "in_zero")
 	if err != nil || !gZero.Found || gZero.Granted {
 		t.Fatalf("expected zero discounted invoice recorded without grant, got %+v err=%v", gZero, err)
+	}
+}
+
+func TestUnlimitedRenewalAndSeatInvoiceIgnorePermanentPromoMetadata(t *testing.T) {
+	ctx := context.Background()
+	fake := newFakeUnlimitedStripe()
+	srv := httptest.NewServer(fake)
+	t.Cleanup(srv.Close)
+	rl, err := requestlog.OpenStore(filepath.Join(t.TempDir(), "billing.sqlite"))
+	if err != nil {
+		t.Fatalf("requestlog.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = rl.Close() })
+	db := rl.DB()
+	store, err := billing.NewStore(db)
+	if err != nil {
+		t.Fatalf("billing.NewStore: %v", err)
+	}
+	cfg := config.DefaultUnlimitedPlanConfig()
+	cfg.SalesEnabled, cfg.RevocationEnabled, cfg.TrialEnabled, cfg.AnnualEnabled = true, true, true, true
+	store.SetUnlimitedPlanConfig(cfg)
+	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+	svc := New(Config{
+		GatewayServiceToken: "gw-secret",
+		Stripe: StripeConfig{
+			SecretKey: "sk_test_123456", WebhookSecret: "whsec_test_secret_123", APIBaseURL: srv.URL,
+			MinTopUpCredits: 9_000_000, MaxTopUpCredits: 500_000_000, AutoRechargeMaxMonthlyCapCredits: 10_000_000_000,
+			WebhookTolerance:        300 * time.Second,
+			UnlimitedMonthlyPriceID: "price_month", UnlimitedAnnualPriceID: "price_year", UnlimitedTrialFeePriceID: "price_trial", UnlimitedPortalConfigurationID: "bpc_test",
+		},
+		Logger: zerolog.Nop(),
+	}, store)
+	svc.now = func() time.Time { return now }
+	if _, err := store.CreatePromoCode(ctx, billing.CreatePromoCodeInput{
+		Code: "SAVE20", Kind: billing.PromoKindStripePercentOff, DiscountBps: 2000,
+		StripeCouponID: "cpn_save20",
+	}, now); err != nil {
+		t.Fatalf("create promo: %v", err)
+	}
+	start := now.Unix()
+	end := now.Add(30 * 24 * time.Hour).Unix()
+	renStart := end
+	renEnd := now.Add(60 * 24 * time.Hour).Unix()
+	// Subscription carries permanent promo_code & promo_reservation_id in metadata.
+	fake.subs["sub_perm"] = map[string]any{
+		"id": "sub_perm", "status": "active", "customer": "cus_perm",
+		"current_period_start": start, "current_period_end": end,
+		"metadata": map[string]any{
+			"account_id": "acct_perm", "malibu_product": stripeUnlimitedProduct,
+			"mode": "monthly", "promo_code": "SAVE20", "promo_reservation_id": "999",
+		},
+		"items": map[string]any{"data": []map[string]any{{"id": "si_perm", "quantity": 1, "price": map[string]any{"id": "price_month"}}}},
+	}
+	// Initial discounted subscription_create invoice grants.
+	fake.invoices["in_perm_1"] = map[string]any{
+		"id": "in_perm_1", "status": "paid", "paid": true, "currency": "usd",
+		"customer": "cus_perm", "subscription": "sub_perm", "payment_intent": "pi_perm_1",
+		"billing_reason": "subscription_create",
+		"subtotal":       2900, "amount_paid": 2320, "amount_due": 2320,
+		"total_discount_amounts": []map[string]any{{"amount": 580}},
+		"discount":               map[string]any{"coupon": map[string]any{"id": "cpn_save20"}},
+		"charge":                 map[string]any{"payment_method_details": map[string]any{"card": map[string]any{"fingerprint": "fp_perm"}}},
+		"lines":                  map[string]any{"data": []map[string]any{{"amount": 2900, "quantity": 1, "proration": false, "period": map[string]any{"start": start, "end": end}, "price": map[string]any{"id": "price_month", "recurring": map[string]any{"interval": "month"}}}}},
+	}
+	if rec := postStripeEvent(t, svc, now, "evt_perm_1", "invoice.paid", map[string]any{"id": "in_perm_1"}); rec.Code != http.StatusOK {
+		t.Fatalf("initial discounted invoice failed: %d %s", rec.Code, rec.Body.String())
+	}
+	// Full-price renewal (subscription_cycle, discount=0) MUST succeed despite st.Metadata["promo_code"].
+	fake.subs["sub_perm"]["current_period_start"] = renStart
+	fake.subs["sub_perm"]["current_period_end"] = renEnd
+	fake.invoices["in_perm_ren"] = map[string]any{
+		"id": "in_perm_ren", "status": "paid", "paid": true, "currency": "usd",
+		"customer": "cus_perm", "subscription": "sub_perm", "payment_intent": "pi_perm_ren",
+		"billing_reason": "subscription_cycle",
+		"subtotal":       2900, "amount_paid": 2900, "amount_due": 2900,
+		"charge": map[string]any{"payment_method_details": map[string]any{"card": map[string]any{"fingerprint": "fp_perm"}}},
+		"lines":  map[string]any{"data": []map[string]any{{"amount": 2900, "quantity": 1, "proration": false, "period": map[string]any{"start": renStart, "end": renEnd}, "price": map[string]any{"id": "price_month", "recurring": map[string]any{"interval": "month"}}}}},
+	}
+	if rec := postStripeEvent(t, svc, now, "evt_perm_ren", "invoice.paid", map[string]any{"id": "in_perm_ren"}); rec.Code != http.StatusOK {
+		t.Fatalf("full-price renewal failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if g, err := store.GetUnlimitedInvoiceGrant(ctx, "in_perm_ren"); err != nil || !g.Granted {
+		t.Fatalf("expected renewal granted, got %+v err=%v", g, err)
+	}
+	var renPromo string
+	if err := db.QueryRow(`SELECT promo_code FROM unlimited_subscription_invoices WHERE stripe_invoice_id='in_perm_ren'`).Scan(&renPromo); err != nil {
+		t.Fatalf("read renewal promo_code: %v", err)
+	}
+	if renPromo != "" {
+		t.Fatalf("renewal invoice must not inherit promo_code, got %q", renPromo)
+	}
+	// Seat upgrade invoice (subscription_update) must also clear promo_code.
+	fake.invoices["in_perm_seat"] = map[string]any{
+		"id": "in_perm_seat", "status": "paid", "paid": true, "currency": "usd",
+		"customer": "cus_perm", "subscription": "sub_perm", "payment_intent": "pi_perm_seat",
+		"billing_reason": "subscription_update",
+		"subtotal":       2900, "amount_paid": 2900, "amount_due": 2900,
+		"charge": map[string]any{"payment_method_details": map[string]any{"card": map[string]any{"fingerprint": "fp_perm"}}},
+		"lines": map[string]any{"data": []map[string]any{
+			{"amount": 2900, "quantity": 2, "proration": true, "period": map[string]any{"start": renStart, "end": renEnd}, "price": map[string]any{"id": "price_month", "recurring": map[string]any{"interval": "month"}}},
+		}},
+	}
+	if rec := postStripeEvent(t, svc, now, "evt_perm_seat", "invoice.paid", map[string]any{"id": "in_perm_seat"}); rec.Code != http.StatusOK {
+		t.Fatalf("seat invoice failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var seatPromo string
+	if err := db.QueryRow(`SELECT promo_code FROM unlimited_subscription_invoices WHERE stripe_invoice_id='in_perm_seat'`).Scan(&seatPromo); err != nil {
+		t.Fatalf("read seat promo_code: %v", err)
+	}
+	if seatPromo != "" {
+		t.Fatalf("seat invoice must not inherit promo_code, got %q", seatPromo)
+	}
+}
+
+type failingBindPromoStore struct {
+	*billing.Store
+	bindErr error
+}
+
+func (f failingBindPromoStore) BindPromoReservationSession(context.Context, int64, string, time.Time) error {
+	return f.bindErr
+}
+
+func TestUnlimitedCheckoutIdempotencyRetryAndBindFailureFailsClosed(t *testing.T) {
+	ctx := context.Background()
+	svc, store, fake, nowPtr := newUnlimitedTestService(t)
+	now := *nowPtr
+	fake.coupons["cpn_save20"] = map[string]any{
+		"id": "cpn_save20", "valid": true, "duration": "once", "percent_off": 20,
+	}
+	if _, err := store.CreatePromoCode(ctx, billing.CreatePromoCodeInput{
+		Code: "SAVE20", Kind: billing.PromoKindStripePercentOff, DiscountBps: 2000,
+		StripeCouponID: "cpn_save20",
+	}, now); err != nil {
+		t.Fatalf("create promo: %v", err)
+	}
+	// Same Idempotency-Key retries reuse the exact same reservation ID.
+	r1, err := svc.CreateUnlimitedCheckout(ctx, UnlimitedCheckoutRequest{
+		AccountID: "acct_retry", Mode: billing.UnlimitedModeMonthly, Seats: 1,
+		PromoCode: "SAVE20", IdempotencyKey: "same-key",
+		SuccessURL: "https://malibu.tech/ok", CancelURL: "https://malibu.tech/cancel",
+	})
+	if err != nil {
+		t.Fatalf("first checkout: %v", err)
+	}
+	r2, err := svc.CreateUnlimitedCheckout(ctx, UnlimitedCheckoutRequest{
+		AccountID: "acct_retry", Mode: billing.UnlimitedModeMonthly, Seats: 1,
+		PromoCode: "SAVE20", IdempotencyKey: "same-key",
+		SuccessURL: "https://malibu.tech/ok", CancelURL: "https://malibu.tech/cancel",
+	})
+	if err != nil || r2.SessionID != r1.SessionID {
+		t.Fatalf("retry checkout got (%+v, %v) want session %q", r2, err, r1.SessionID)
+	}
+	forms := fake.forms["POST /v1/checkout/sessions"]
+	if len(forms) != 2 {
+		t.Fatalf("expected 2 checkout calls, got %d", len(forms))
+	}
+	if forms[0].Get("subscription_data[metadata][promo_reservation_id]") != forms[1].Get("subscription_data[metadata][promo_reservation_id]") {
+		t.Fatalf("retry changed promo_reservation_id: %q vs %q",
+			forms[0].Get("subscription_data[metadata][promo_reservation_id]"),
+			forms[1].Get("subscription_data[metadata][promo_reservation_id]"))
+	}
+	// BindPromoReservationSession failure fails closed (never returns 200 OK with untracked URL).
+	svc.store = failingBindPromoStore{Store: store, bindErr: errors.New("db busy")}
+	if _, err := svc.CreateUnlimitedCheckout(ctx, UnlimitedCheckoutRequest{
+		AccountID: "acct_bindfail", Mode: billing.UnlimitedModeMonthly, Seats: 1,
+		PromoCode: "SAVE20", IdempotencyKey: "bind-fail-key",
+		SuccessURL: "https://malibu.tech/ok", CancelURL: "https://malibu.tech/cancel",
+	}); err == nil {
+		t.Fatal("expected BindPromoReservationSession error to fail closed")
 	}
 }

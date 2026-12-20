@@ -218,3 +218,61 @@ func TestUnlimitedSlowLaneDecayCapAndBurst(t *testing.T) {
 		t.Fatalf("compat floor leaked after aborted pace tx: got %d, want %d", f, preCloseFloor)
 	}
 }
+
+func TestUnlimitedRecordPacedRefusalHourlyRollup(t *testing.T) {
+	store := openTestBillingStore(t)
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 20, 10, 5, 0, 0, time.UTC)
+	t1 := time.Date(2026, 12, 20, 10, 30, 0, 0, time.UTC)
+	t2 := time.Date(2026, 12, 20, 11, 5, 0, 0, time.UTC)
+
+	if err := store.RecordUnlimitedPacedRefusal(ctx, "acct_pace_log", 45_000, t0); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RecordUnlimitedPacedRefusal(ctx, "acct_pace_log", 210_000, t0.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RecordUnlimitedPacedRefusal(ctx, "acct_pace_log", 240_000, t1); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RecordUnlimitedPacedRefusal(ctx, "acct_pace_log", 12_000, t2); err != nil {
+		t.Fatal(err)
+	}
+
+	var paced, longWait, maxWait, lastAt int64
+	if err := store.db.QueryRowContext(ctx, `SELECT paced_count, long_wait_count, max_retry_after_ms, last_paced_at_ms FROM unlimited_paced_hourly WHERE account_id='acct_pace_log' AND hour_bucket_ms=?`,
+		unlimitedHourBucketMs(t0.UnixMilli())).Scan(&paced, &longWait, &maxWait, &lastAt); err != nil {
+		t.Fatal(err)
+	}
+	if paced != 3 || longWait != 1 || maxWait != 240_000 || lastAt != t1.UnixMilli() {
+		t.Fatalf("hour 10 rollup = (paced=%d, long=%d, max=%d, last=%d), want (3, 1, 240000, %d)", paced, longWait, maxWait, lastAt, t1.UnixMilli())
+	}
+
+	if err := store.db.QueryRowContext(ctx, `SELECT paced_count, long_wait_count, max_retry_after_ms, last_paced_at_ms FROM unlimited_paced_hourly WHERE account_id='acct_pace_log' AND hour_bucket_ms=?`,
+		unlimitedHourBucketMs(t2.UnixMilli())).Scan(&paced, &longWait, &maxWait, &lastAt); err != nil {
+		t.Fatal(err)
+	}
+	if paced != 1 || longWait != 0 || maxWait != 12_000 || lastAt != t2.UnixMilli() {
+		t.Fatalf("hour 11 rollup = (paced=%d, long=%d, max=%d, last=%d), want (1, 0, 12000, %d)", paced, longWait, maxWait, lastAt, t2.UnixMilli())
+	}
+
+	// Batch flush coalesces across calls and prunes buckets older than 90 days.
+	stale := t2.Add(-95 * 24 * time.Hour)
+	if err := store.FlushUnlimitedPacedRefusals(ctx, []UnlimitedPacedBatchEntry{
+		{AccountID: "acct_pace_log", HourBucketMs: unlimitedHourBucketMs(stale.UnixMilli()), PacedCount: 2, LongWaitCount: 1, MaxRetryAfterMs: 300_000, LastPacedAtMs: stale.UnixMilli()},
+		{AccountID: "acct_pace_log", HourBucketMs: unlimitedHourBucketMs(t2.UnixMilli()), PacedCount: 4, LongWaitCount: 2, MaxRetryAfterMs: 250_000, LastPacedAtMs: t2.Add(time.Minute).UnixMilli()},
+	}, t2.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	var staleCount int
+	if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM unlimited_paced_hourly WHERE account_id='acct_pace_log' AND hour_bucket_ms=?`, unlimitedHourBucketMs(stale.UnixMilli())).Scan(&staleCount); err != nil || staleCount != 0 {
+		t.Fatalf("stale bucket count = %d, err=%v; want pruned to 0", staleCount, err)
+	}
+	if err := store.db.QueryRowContext(ctx, `SELECT paced_count, long_wait_count, max_retry_after_ms, last_paced_at_ms FROM unlimited_paced_hourly WHERE account_id='acct_pace_log' AND hour_bucket_ms=?`,
+		unlimitedHourBucketMs(t2.UnixMilli())).Scan(&paced, &longWait, &maxWait, &lastAt); err != nil {
+		t.Fatal(err)
+	}
+	if paced != 5 || longWait != 2 || maxWait != 250_000 || lastAt != t2.Add(time.Minute).UnixMilli() {
+		t.Fatalf("hour 11 after batch = (paced=%d, long=%d, max=%d, last=%d), want (5, 2, 250000, %d)", paced, longWait, maxWait, lastAt, t2.Add(time.Minute).UnixMilli())
+	}
+}

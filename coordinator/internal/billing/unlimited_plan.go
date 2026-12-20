@@ -135,6 +135,16 @@ CREATE TABLE IF NOT EXISTS unlimited_subscriptions (
     updated_at_utc TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_unlimited_subscriptions_account ON unlimited_subscriptions(account_id);
+CREATE TABLE IF NOT EXISTS unlimited_paced_hourly (
+    account_id TEXT NOT NULL,
+    hour_bucket_ms INTEGER NOT NULL,
+    paced_count INTEGER NOT NULL DEFAULT 0 CHECK(paced_count >= 0),
+    long_wait_count INTEGER NOT NULL DEFAULT 0 CHECK(long_wait_count >= 0),
+    max_retry_after_ms INTEGER NOT NULL DEFAULT 0 CHECK(max_retry_after_ms >= 0),
+    last_paced_at_ms INTEGER NOT NULL DEFAULT 0 CHECK(last_paced_at_ms >= 0),
+    PRIMARY KEY(account_id, hour_bucket_ms)
+);
+CREATE INDEX IF NOT EXISTS idx_unlimited_paced_hourly_bucket ON unlimited_paced_hourly(hour_bucket_ms);
 CREATE TABLE IF NOT EXISTS unlimited_trial_fingerprints (
     account_id TEXT NOT NULL UNIQUE,
     stripe_customer_id TEXT NOT NULL DEFAULT '',
@@ -441,6 +451,115 @@ func (s *Store) ensureUnlimitedPlanTables(ctx context.Context) error {
 		return err
 	}
 	return s.ensureUnlimitedPlanFunding(ctx)
+}
+
+const (
+	unlimitedLongPaceWaitThresholdMs int64 = 210_000
+	unlimitedPacedRetentionMs        int64 = 90 * 24 * unlimitedHourMs
+	unlimitedPacedFlushChunkSize           = 256
+	unlimitedPacedPruneBatchLimit          = 1000
+)
+
+// UnlimitedPacedBatchEntry holds coalesced slow-lane paced refusal counts for
+// one (account_id, hour_bucket_ms) bucket.
+type UnlimitedPacedBatchEntry struct {
+	AccountID       string
+	HourBucketMs    int64
+	PacedCount      int64
+	LongWaitCount   int64
+	MaxRetryAfterMs int64
+	LastPacedAtMs   int64
+}
+
+// FlushUnlimitedPacedRefusals writes a batch of coalesced slow-lane refusal
+// buckets in chunked transactions and separately prunes a bounded batch of
+// buckets older than 90 days (at most once per hour).
+func (s *Store) FlushUnlimitedPacedRefusals(ctx context.Context, entries []UnlimitedPacedBatchEntry, now time.Time) error {
+	if len(entries) == 0 {
+		return nil
+	}
+	valid := make([]UnlimitedPacedBatchEntry, 0, len(entries))
+	for _, e := range entries {
+		accountID := unlimTrim(e.AccountID)
+		if !unlimitedAccountIDPattern.MatchString(accountID) || e.PacedCount <= 0 || e.HourBucketMs < 0 {
+			continue
+		}
+		valid = append(valid, UnlimitedPacedBatchEntry{
+			AccountID:       accountID,
+			HourBucketMs:    unlimitedHourBucketMs(e.HourBucketMs),
+			PacedCount:      e.PacedCount,
+			LongWaitCount:   min(max(e.LongWaitCount, 0), e.PacedCount),
+			MaxRetryAfterMs: max(e.MaxRetryAfterMs, 0),
+			LastPacedAtMs:   max(e.LastPacedAtMs, 0),
+		})
+	}
+	if len(valid) == 0 {
+		return nil
+	}
+	for start := 0; start < len(valid); start += unlimitedPacedFlushChunkSize {
+		chunk := valid[start:min(start+unlimitedPacedFlushChunkSize, len(valid))]
+		if err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+			for _, e := range chunk {
+				if _, err := conn.ExecContext(ctx, `
+INSERT INTO unlimited_paced_hourly (account_id, hour_bucket_ms, paced_count, long_wait_count, max_retry_after_ms, last_paced_at_ms)
+VALUES (?, ?, ?, ?, ?, ?)
+ON CONFLICT(account_id, hour_bucket_ms) DO UPDATE SET
+    paced_count = unlimited_paced_hourly.paced_count + excluded.paced_count,
+    long_wait_count = unlimited_paced_hourly.long_wait_count + excluded.long_wait_count,
+    max_retry_after_ms = MAX(unlimited_paced_hourly.max_retry_after_ms, excluded.max_retry_after_ms),
+    last_paced_at_ms = MAX(unlimited_paced_hourly.last_paced_at_ms, excluded.last_paced_at_ms)`,
+					e.AccountID, e.HourBucketMs, e.PacedCount, e.LongWaitCount, e.MaxRetryAfterMs, e.LastPacedAtMs); err != nil {
+					return uErr("flush paced refusals", err)
+				}
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+	nowMs := utcNow(now).UnixMilli()
+	cutoffMs := unlimitedHourBucketMs(nowMs - unlimitedPacedRetentionMs)
+	prevPrune := s.lastPacedPruneMs.Load()
+	if prevPrune == 0 || nowMs-prevPrune >= unlimitedHourMs || prevPrune-nowMs >= unlimitedHourMs {
+		if s.lastPacedPruneMs.CompareAndSwap(prevPrune, nowMs) {
+			if pruneErr := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+				if _, err := conn.ExecContext(ctx, `DELETE FROM unlimited_paced_hourly WHERE rowid IN (SELECT rowid FROM unlimited_paced_hourly WHERE hour_bucket_ms < ? LIMIT ?)`, cutoffMs, unlimitedPacedPruneBatchLimit); err != nil {
+					return uErr("prune paced refusals", err)
+				}
+				return nil
+			}); pruneErr != nil {
+				s.lastPacedPruneMs.CompareAndSwap(nowMs, prevPrune)
+			}
+		}
+	}
+	return nil
+}
+
+// RecordUnlimitedPacedRefusal records one slow-lane paced refusal for
+// accountID in the hourly unlimited_paced_hourly rollup. Waits strictly above
+// unlimitedLongPaceWaitThresholdMs (the gateway's default hold) also increment
+// long_wait_count.
+func (s *Store) RecordUnlimitedPacedRefusal(ctx context.Context, accountID string, retryAfterMs int64, now time.Time) error {
+	accountID = unlimTrim(accountID)
+	if !unlimitedAccountIDPattern.MatchString(accountID) {
+		return ErrPlanInvalidInput
+	}
+	if retryAfterMs < 0 {
+		retryAfterMs = 0
+	}
+	nowMs := utcNow(now).UnixMilli()
+	var longWait int64
+	if retryAfterMs > unlimitedLongPaceWaitThresholdMs {
+		longWait = 1
+	}
+	return s.FlushUnlimitedPacedRefusals(ctx, []UnlimitedPacedBatchEntry{{
+		AccountID:       accountID,
+		HourBucketMs:    unlimitedHourBucketMs(nowMs),
+		PacedCount:      1,
+		LongWaitCount:   longWait,
+		MaxRetryAfterMs: retryAfterMs,
+		LastPacedAtMs:   nowMs,
+	}}, now)
 }
 
 // ensureUnlimitedPaceColumns adds the token-bucket columns to unlimited_pace.

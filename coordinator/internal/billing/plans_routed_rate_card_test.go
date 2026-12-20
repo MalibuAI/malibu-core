@@ -2,61 +2,84 @@ package billing
 
 import (
 	"context"
+	"os"
 	"testing"
 	"time"
+
+	"gopkg.in/yaml.v3"
 
 	"github.com/augstar/macprovider-coordinator/internal/config"
 	"github.com/augstar/macprovider-coordinator/internal/requestlog"
 )
 
 func TestPlansRoutedOnlyFleetHotPathAndDigestParity(t *testing.T) {
-	ctx := context.Background()
-	reqLog, store := newRequestAndBillingStores(t)
-	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	raw, err := os.ReadFile("../../dist/coordinator.yaml")
+	if err != nil {
+		t.Fatalf("read dist/coordinator.yaml: %v", err)
+	}
+	var doc struct {
+		Rewards struct {
+			GlobalMultiplier float64                 `yaml:"global_multiplier"`
+			ProviderShare    float64                 `yaml:"provider_share"`
+			RateCard         map[string]RateCardEntry `yaml:"rate_card"`
+		} `yaml:"rewards"`
+		Billing struct {
+			RoutedRateCard config.RoutedRateCard `yaml:"routed_rate_card"`
+		} `yaml:"billing"`
+	}
+	if err := yaml.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("parse dist/coordinator.yaml: %v", err)
+	}
 
-	makeEntry := func(prompt, cacheHit, completion int64) RateCardEntry {
-		e := RateCardEntry{
-			PromptCreditsPerMtok:     prompt,
-			CompletionCreditsPerMtok: completion,
+	movedKeys := []string{
+		"deepseek/deepseek-v4.1-flash",
+		"deepseek/deepseek-v4.1-flash-uncensored",
+		"deepseek/deepseek-v4.1-flash-uncensored-tee",
+		"qwen-4-35b-a3b-uncensored",
+	}
+
+	// Confirm every handoff row in billing.routed_rate_card is byte-identical
+	// to its rewards.rate_card counterpart in the tracked dist config.
+	for _, key := range movedKeys {
+		signed, ok := doc.Rewards.RateCard[key]
+		if !ok {
+			t.Fatalf("dist/coordinator.yaml rewards.rate_card missing %q", key)
 		}
-		e.SetPromptCacheHitCreditsPerMtok(cacheHit)
-		return e
+		routed, ok := doc.Billing.RoutedRateCard[key]
+		if !ok {
+			t.Fatalf("dist/coordinator.yaml billing.routed_rate_card missing %q", key)
+		}
+		if !config.RoutedRateCardEntryIdentical(routed, signed) {
+			t.Fatalf("routed row %q differs from rewards.rate_card: %+v vs %+v", key, routed, signed)
+		}
 	}
 
-	fourRows := map[string]RateCardEntry{
-		"deepseek/deepseek-v4.1-flash":                makeEntry(42_000, 2_500, 175_000),
-		"deepseek/deepseek-v4.1-flash-uncensored":     makeEntry(150_000, 30_000, 560_000),
-		"deepseek/deepseek-v4.1-flash-uncensored-tee": makeEntry(450_000, 60_000, 1_790_000),
-		"qwen-4-35b-a3b-uncensored":                   makeEntry(120_000, 30_000, 720_000),
-	}
-
-	defaultRow := makeEntry(13_500, 3_375, 27_000)
-
-	// Before move: all four rows in rewards.rate_card.
+	// Before step 2: real dist rewards.rate_card merged with billing.routed_rate_card.
 	beforeRewards := RewardsConfig{
-		GlobalMultiplier: 1.0,
-		ProviderShare:    0.90,
-		RateCard:         map[string]RateCardEntry{"default": defaultRow},
+		GlobalMultiplier: doc.Rewards.GlobalMultiplier,
+		ProviderShare:    doc.Rewards.ProviderShare,
+		RateCard:         doc.Rewards.RateCard,
 	}
-	for k, v := range fourRows {
-		beforeRewards.RateCard[k] = v
-	}
-	// After move: none of the four rows in rewards.rate_card; all four in billing.routed_rate_card.
-	afterRewards := RewardsConfig{
-		GlobalMultiplier: 1.0,
-		ProviderShare:    0.90,
-		RateCard:         map[string]RateCardEntry{"default": defaultRow},
-	}
-	routed := make(config.RoutedRateCard, len(fourRows))
-	for k, v := range fourRows {
-		routed[k] = v
-	}
-
-	beforeDigest, err := RateTableDigest(beforeRewards)
+	beforeDigest, err := RateTableDigest(EffectiveRewardsConfig(beforeRewards, doc.Billing.RoutedRateCard))
 	if err != nil {
 		t.Fatalf("RateTableDigest(before): %v", err)
 	}
-	mergedAfter := EffectiveRewardsConfig(afterRewards, routed)
+
+	// Simulated step 2: drop the four rows from rewards.rate_card while keeping
+	// them in billing.routed_rate_card. The effective merged table digest must stay identical.
+	afterCard := make(map[string]RateCardEntry, len(doc.Rewards.RateCard))
+	for k, v := range doc.Rewards.RateCard {
+		afterCard[k] = v
+	}
+	for _, key := range movedKeys {
+		delete(afterCard, key)
+	}
+	afterRewards := RewardsConfig{
+		GlobalMultiplier: doc.Rewards.GlobalMultiplier,
+		ProviderShare:    doc.Rewards.ProviderShare,
+		RateCard:         afterCard,
+	}
+	mergedAfter := EffectiveRewardsConfig(afterRewards, doc.Billing.RoutedRateCard)
 	afterDigest, err := RateTableDigest(mergedAfter)
 	if err != nil {
 		t.Fatalf("RateTableDigest(after): %v", err)
@@ -65,15 +88,19 @@ func TestPlansRoutedOnlyFleetHotPathAndDigestParity(t *testing.T) {
 		t.Fatalf("moving four rows to billing.routed_rate_card changed RateTableDigest: %s -> %s", beforeDigest, afterDigest)
 	}
 
+	ctx := context.Background()
+	reqLog, store := newRequestAndBillingStores(t)
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+
 	snapID, err := store.InsertConfigSnapshot(ctx, mergedAfter, now)
 	if err != nil {
 		t.Fatalf("InsertConfigSnapshot: %v", err)
 	}
 
 	const model = "deepseek/deepseek-v4.1-flash"
-	resolvedRate := RateForArtifactWithRouted(afterRewards.RateCard, routed, "", model)
-	if resolvedRate != fourRows[model] {
-		t.Fatalf("RateForArtifactWithRouted(%q) = %+v, want %+v", model, resolvedRate, fourRows[model])
+	resolvedRate := RateForArtifactWithRouted(afterRewards.RateCard, doc.Billing.RoutedRateCard, "", model)
+	if !config.RoutedRateCardEntryIdentical(resolvedRate, doc.Billing.RoutedRateCard[model]) {
+		t.Fatalf("RateForArtifactWithRouted(%q) = %+v, want %+v", model, resolvedRate, doc.Billing.RoutedRateCard[model])
 	}
 
 	seedAdditionalPrepaidDeposit(t, store, "acct_routed_fleet_t2", "nonce_rf_t2", 30_000_000, now)

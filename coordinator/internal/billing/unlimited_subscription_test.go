@@ -1403,4 +1403,73 @@ SELECT EXISTS(
 			t.Fatalf("expected unlimited_pace cleared, got %d rows", got)
 		}
 	})
+
+	t.Run("lazy_reset_tx_rollback_on_late_admit_and_admit_refusal", func(t *testing.T) {
+		s, ctx, t0 := setupStore(t)
+		acct := "acct_tc_rb"
+		newTrial(t, s, acct, "sub_tc_rb", "inv_tcrb_1", "pi_tcrb_1", "fp_tcrb", t0)
+		paidStart := uDy(t0, 1)
+		ok(t, uDep(s, "ev_tcrb_dep", "pi_tcrb_dep", acct, "cus_"+acct, 1_000_000, t0.Add(time.Hour)))
+		seedSlowLane(t, s, acct, paidStart.Add(-45*time.Minute), 9_000_000)
+
+		// Early webhook leaves lazy reset pending once paidStart arrives.
+		uMint(t, s, uInv("inv_tcrb_2", "sub_tc_rb", acct, "pi_tcrb_2", paidStart), paidStart.Add(-2*time.Hour))
+
+		// LateAdmitRoutedHold refuses covered Unlimited requests inside BEGIN IMMEDIATE,
+		// rolling back clearUnlimitedTrialCarryoverTx.
+		_, err := s.LateAdmitRoutedHold(ctx, RoutedLateAdmission{
+			RoutedHoldAdmission: RoutedHoldAdmission{
+				HoldID:              "rh_0123456789abcdef0123456789abcdef",
+				AccountID:           acct,
+				RequestID:           "req_tc_late_rb",
+				Model:               s.unlimitedPlanConfig().Model,
+				NormalizedModel:     s.unlimitedPlanConfig().Model,
+				Funding:             RoutedFundingAuto,
+				MaxPromptTokens:     1000,
+				MaxOutputTokens:     100,
+				PromptRatePerMtok:   100_000,
+				CompletionRateMtok:  400_000,
+				GlobalMultiplierPPM: 1_000_000,
+				Now:                 paidStart.Add(time.Minute),
+			},
+			OfflineBoundCredits: 10_000,
+			CapCredits:          1_000_000,
+			OfflineAdmittedAt:   paidStart.Add(time.Minute),
+		})
+		if !errors.Is(err, ErrRoutedLateAdmitNotEligible) {
+			t.Fatalf("expected ErrRoutedLateAdmitNotEligible, got %v", err)
+		}
+		if got := uQ(t, s, `SELECT COALESCE(SUM(fair_use_units),0) FROM unlimited_usage_hourly WHERE account_id=?`, acct); got != 9_000_000 {
+			t.Fatalf("LateAdmitRoutedHold refusal must roll back hourly delete, got %d", got)
+		}
+		if got := uQ(t, s, `SELECT COUNT(*) FROM unlimited_pace WHERE account_id=?`, acct); got != 1 {
+			t.Fatalf("LateAdmitRoutedHold refusal must roll back pace delete, got %d", got)
+		}
+
+		// AdmitRoutedHold refusal after admitUnlimitedCheckTx also rolls back the lazy delete.
+		ok(t, e2(s.db.ExecContext(ctx, `UPDATE prepaid_stripe_customers SET dispute_frozen = 1 WHERE account_id = ?`, acct)))
+		if _, err := admitCovered(t, s, acct, "req_tc_admit_rb", paidStart.Add(2*time.Minute)); err == nil {
+			t.Fatalf("expected AdmitRoutedHold refusal when dispute_frozen=1")
+		}
+		if got := uQ(t, s, `SELECT COALESCE(SUM(fair_use_units),0) FROM unlimited_usage_hourly WHERE account_id=?`, acct); got != 9_000_000 {
+			t.Fatalf("AdmitRoutedHold refusal must roll back hourly delete, got %d", got)
+		}
+		if got := uQ(t, s, `SELECT COUNT(*) FROM unlimited_pace WHERE account_id=?`, acct); got != 1 {
+			t.Fatalf("AdmitRoutedHold refusal must roll back pace delete, got %d", got)
+		}
+
+		// Once unfrozen, AdmitRoutedHold commits the lazy reset atomically with the hold.
+		ok(t, e2(s.db.ExecContext(ctx, `UPDATE prepaid_stripe_customers SET dispute_frozen = 0 WHERE account_id = ?`, acct)))
+		h, err := admitCovered(t, s, acct, "req_tc_admit_ok", paidStart.Add(3*time.Minute))
+		ok(t, err)
+		if !h.UnlimitedApplied || h.UnlimitedLane != UnlimitedLaneFast {
+			t.Fatalf("expected fast-lane admit after unfreeze, got %+v", h)
+		}
+		if got := uQ(t, s, `SELECT COALESCE(SUM(fair_use_units),0) FROM unlimited_usage_hourly WHERE account_id=?`, acct); got != 0 {
+			t.Fatalf("expected hourly usage cleared on committed admit, got %d", got)
+		}
+		if got := uQ(t, s, `SELECT COUNT(*) FROM unlimited_pace WHERE account_id=?`, acct); got != 0 {
+			t.Fatalf("expected unlimited_pace cleared on committed admit, got %d", got)
+		}
+	})
 }

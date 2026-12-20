@@ -364,10 +364,10 @@ func (s *Store) writeHotPath(ctx context.Context, reqLogStore *requestlog.Store,
 		}
 		effectiveShareBps := ResolveProviderShareBps(in.ProviderShareBps, shareOverrides, hwClass)
 		if reqRow.AccountID != "" && !in.PoolManifestRoute && !poolmanifest.IsPoolModelID(in.Model) {
-			if wsPrompt, wsCompletion, wsCacheHit, ok, err := wholesaleRateOverrideTx(ctx, conn, reqRow.AccountID, NormalizeModelKey(in.Model), in.TSUtc); err != nil {
+			if mp, ok, err := s.memberPricingTx(ctx, conn, reqRow.AccountID, NormalizeModelKey(in.Model), in.TSUtc); err != nil {
 				return err
 			} else if ok {
-				if chosenRate, chosenMult, applied := applyWholesaleRateOverride(rateEntry, effectiveMultiplierPPM, wsPrompt, wsCompletion, wsCacheHit); applied {
+				if chosenRate, chosenMult, applied := applyMemberPricing(rateEntry, effectiveMultiplierPPM, mp); applied {
 					rateEntry = chosenRate
 					effectiveMultiplierPPM = chosenMult
 				}

@@ -142,10 +142,14 @@ func (h *Handler) handleCatalog(w http.ResponseWriter, r *http.Request) {
 		unlimited = billing.UnlimitedPlanStaticEntry()
 		unlimited.SoldOut = true
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
+	body := map[string]any{
 		"plans":     billing.PlanCatalog(),
 		"unlimited": unlimited,
-	})
+	}
+	if member := h.deps.Store.MemberTiersCatalog(); member != nil {
+		body["member_tiers"] = member
+	}
+	writeJSON(w, http.StatusOK, body)
 }
 
 func (h *Handler) handleMe(w http.ResponseWriter, r *http.Request, accountID string) {
@@ -196,6 +200,13 @@ func (h *Handler) handleSubscribe(w http.ResponseWriter, r *http.Request, accoun
 	}
 	if req.Agents != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_agents", "agents applies only to the Unlimited plan")
+		return
+	}
+	if h.deps.Store.MemberTiersEnabled() {
+		// Member tiers replace the deposit plans: a tier follows from paid
+		// deposits, with nothing to buy. Plans bought before the switch keep
+		// their rates until they end.
+		writeError(w, http.StatusGone, "invalid_request_error", "plans_replaced_by_member_tiers", "Malibu Plans are now member tiers: deposit at https://malibu.tech/console/balance/ and your tier follows from your deposits in the last 30 days")
 		return
 	}
 	if _, err := h.deps.Store.SubscribePlanWithIdempotency(r.Context(), accountID, req.Tier, autoRenew, idempotencyKey, now); err != nil {

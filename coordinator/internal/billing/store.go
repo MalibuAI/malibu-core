@@ -34,6 +34,8 @@ type Store struct {
 	hardwareClassProviderShares atomic.Pointer[map[string]float64]
 	// longContextPrefillTiers is billing.long_context_prefill_tiers in force (SPEC-005 §5.6.2).
 	longContextPrefillTiers atomic.Pointer[[]config.LongContextPrefillTier]
+	// memberTiersPolicy is member_tiers in force (SPEC-005 §5.6.3); nil when disabled.
+	memberTiersPolicy atomic.Pointer[memberTiersPolicy]
 	// unlimitedCfg is unlimited_plan config; nil means the defaults.
 	unlimitedCfg atomic.Pointer[config.UnlimitedPlanConfig]
 	// freeAccessCfg is free_access config; nil means the defaults (off).

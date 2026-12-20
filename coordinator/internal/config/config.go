@@ -253,6 +253,7 @@ type Config struct {
 	Prepaid                      PrepaidConfig                `yaml:"prepaid"`
 	Affiliate                    AffiliateConfig              `yaml:"affiliate"`
 	UnlimitedPlan                UnlimitedPlanConfig          `yaml:"unlimited_plan"`
+	MemberTiers                  MemberTiersConfig            `yaml:"member_tiers"`
 	Partners                     PartnersConfig               `yaml:"partners"`
 	FreeAccess                   FreeAccessConfig             `yaml:"free_access"`
 	SellerLedger                 SellerLedgerConfig           `yaml:"seller_ledger"`
@@ -4150,6 +4151,9 @@ func (c Config) Validate() error {
 		return err
 	}
 	if err := ValidateLongContextPrefillTiers(c.Billing.LongContextPrefillTiers); err != nil {
+		return err
+	}
+	if err := c.MemberTiers.Validate(); err != nil {
 		return err
 	}
 	if len(c.Billing.RoutedRateCard) > 0 {

@@ -1,0 +1,372 @@
+package billing
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/augstar/macprovider-coordinator/internal/config"
+)
+
+var memberTestDay0 = time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)
+
+func memberDay(n int) time.Time { return memberTestDay0.Add(time.Duration(n-1) * 24 * time.Hour) }
+
+func memberTestConfig() config.MemberTiersConfig {
+	return config.MemberTiersConfig{
+		Enabled:     true,
+		DiscountBps: map[string]int{"starter": 500, "builder": 800, "pro": 1000, "max": 1200},
+		Models:      []string{"deepseek/deepseek-v4.1-flash-1214", "qwen-4-35b-a3b-uncensored"},
+	}
+}
+
+func TestMemberStatusReachAndKeep(t *testing.T) {
+	deposits := []memberDeposit{
+		{at: memberDay(1), credits: 9_000_000},
+		{at: memberDay(25), credits: 10_000_000},
+		{at: memberDay(40), credits: 40_000_000},
+	}
+	cases := []struct {
+		day   int
+		tier  string
+		until int
+		total int64
+	}{
+		{1, "starter", 31, 9_000_000},
+		{24, "starter", 31, 9_000_000},
+		{25, "builder", 55, 19_000_000},
+		// Day 1's deposit ages out of the total, but Builder is kept.
+		{31, "builder", 55, 10_000_000},
+		{40, "pro", 70, 50_000_000},
+		{69, "pro", 70, 40_000_000},
+		{70, "", 0, 0},
+	}
+	for _, c := range cases {
+		st := memberStatusAt(deposits, memberDay(c.day))
+		if st.Tier != c.tier {
+			t.Fatalf("day %d: tier %q, want %q", c.day, st.Tier, c.tier)
+		}
+		if st.Deposits30dCredits != c.total {
+			t.Fatalf("day %d: 30-day total %d, want %d", c.day, st.Deposits30dCredits, c.total)
+		}
+		if c.tier != "" {
+			if want := memberDay(c.until).Format(time.RFC3339Nano); st.ActiveUntilUTC != want {
+				t.Fatalf("day %d: until %s, want %s", c.day, st.ActiveUntilUTC, want)
+			}
+		} else if st.ActiveUntilUTC != "" {
+			t.Fatalf("day %d: expected no tier end, got %s", c.day, st.ActiveUntilUTC)
+		}
+	}
+}
+
+func TestMemberStatusSmallTopUpsAddUpAndNextTier(t *testing.T) {
+	deposits := []memberDeposit{
+		{at: memberDay(1), credits: 5_000_000},
+		{at: memberDay(2), credits: 5_000_000},
+	}
+	st := memberStatusAt(deposits, memberDay(2))
+	if st.Tier != "starter" || st.NextTier != "builder" || st.NextTierShortfallCredits != 9_000_000 {
+		t.Fatalf("after $5+$5: %+v", st)
+	}
+	deposits = append(deposits, memberDeposit{at: memberDay(3), credits: 10_000_000})
+	st = memberStatusAt(deposits, memberDay(3))
+	if st.Tier != "builder" || st.NextTier != "pro" || st.NextTierShortfallCredits != 29_000_000 {
+		t.Fatalf("after $5+$5+$10: %+v", st)
+	}
+	// Under $9 in total is no tier.
+	st = memberStatusAt([]memberDeposit{{at: memberDay(1), credits: 8_999_999}}, memberDay(1))
+	if st.Tier != "" || st.NextTier != "starter" || st.NextTierShortfallCredits != 1 {
+		t.Fatalf("under threshold: %+v", st)
+	}
+	// Max has no next tier.
+	st = memberStatusAt([]memberDeposit{{at: memberDay(1), credits: 149_000_000}}, memberDay(1))
+	if st.Tier != "max" || st.NextTier != "" || st.NextTierShortfallCredits != 0 {
+		t.Fatalf("max: %+v", st)
+	}
+}
+
+func TestMemberStatusLowerTierOutlastsExpiredHigherTier(t *testing.T) {
+	deposits := []memberDeposit{
+		{at: memberDay(1), credits: 49_000_000}, // Pro until day 31
+		{at: memberDay(20), credits: 1_000_000}, // total 50M: Pro again, until day 50
+	}
+	if st := memberStatusAt(deposits, memberDay(45)); st.Tier != "pro" {
+		t.Fatalf("day 45: %+v", st)
+	}
+	deposits = []memberDeposit{
+		{at: memberDay(1), credits: 49_000_000},  // Pro until day 31
+		{at: memberDay(35), credits: 19_000_000}, // Builder until day 65
+	}
+	st := memberStatusAt(deposits, memberDay(32))
+	if st.Tier != "" {
+		t.Fatalf("day 32 between tiers: %+v", st)
+	}
+	st = memberStatusAt(deposits, memberDay(36))
+	if st.Tier != "builder" {
+		t.Fatalf("day 36: %+v", st)
+	}
+}
+
+func TestMemberStatusIgnoresFutureDeposits(t *testing.T) {
+	st := memberStatusAt([]memberDeposit{{at: memberDay(5), credits: 149_000_000}}, memberDay(4))
+	if st.Tier != "" || st.Deposits30dCredits != 0 {
+		t.Fatalf("future deposit counted: %+v", st)
+	}
+}
+
+func TestApplyMemberPricing(t *testing.T) {
+	base := RateCardEntry{PromptCreditsPerMtok: 100_000, CompletionCreditsPerMtok: 400_000}
+	base.SetPromptCacheHitCreditsPerMtok(20_000)
+
+	// 10% off every token class.
+	got, mult, ok := applyMemberPricing(base, 1_000_000, memberPricing{discountBps: 1000})
+	if !ok || mult != globalMultiplierDenom {
+		t.Fatalf("discount not applied: ok=%v mult=%d", ok, mult)
+	}
+	if got.PromptCreditsPerMtok != 90_000 || got.CompletionCreditsPerMtok != 360_000 || got.EffectivePromptCacheHitCreditsPerMtok() != 18_000 {
+		t.Fatalf("10%% off: %+v cache=%d", got, got.EffectivePromptCacheHitCreditsPerMtok())
+	}
+
+	// The global multiplier scales before the discount.
+	got, _, ok = applyMemberPricing(base, 2_000_000, memberPricing{discountBps: 500})
+	if !ok || got.PromptCreditsPerMtok != 190_000 || got.CompletionCreditsPerMtok != 760_000 {
+		t.Fatalf("multiplier then 5%% off: %+v", got)
+	}
+
+	// Nothing to apply.
+	if _, _, ok := applyMemberPricing(base, 1_000_000, memberPricing{}); ok {
+		t.Fatalf("empty pricing applied")
+	}
+
+	// Legacy plan rate alone matches the legacy path.
+	legacy := memberPricing{legacy: true, legacyPrompt: 40_000, legacyCompletion: 300_000}
+	got, _, ok = applyMemberPricing(base, 1_000_000, legacy)
+	want, _, wantOK := applyWholesaleRateOverride(base, 1_000_000, 40_000, 300_000, 0)
+	if !ok || !wantOK || got != want {
+		t.Fatalf("legacy only: got %+v, want %+v", got, want)
+	}
+
+	// Both: the lower rate per token class.
+	both := legacy
+	both.discountBps = 1200 // 88_000 / 352_000 / 17_600
+	got, _, ok = applyMemberPricing(base, 1_000_000, both)
+	if !ok || got.PromptCreditsPerMtok != 40_000 || got.CompletionCreditsPerMtok != 300_000 {
+		t.Fatalf("both: %+v", got)
+	}
+	if got.EffectivePromptCacheHitCreditsPerMtok() > 17_600 {
+		t.Fatalf("both: cache %d above the discounted cache rate", got.EffectivePromptCacheHitCreditsPerMtok())
+	}
+
+	// Never above pay-as-you-go, even with a legacy rate above it.
+	high := memberPricing{legacy: true, legacyPrompt: 500_000, legacyCompletion: 900_000, discountBps: 500}
+	got, _, ok = applyMemberPricing(base, 1_000_000, high)
+	if !ok || got.PromptCreditsPerMtok > 100_000 || got.CompletionCreditsPerMtok > 400_000 {
+		t.Fatalf("above PAYG: %+v", got)
+	}
+
+	// A free model stays free and untouched.
+	free := RateCardEntry{}
+	if _, _, ok := applyMemberPricing(free, 1_000_000, memberPricing{discountBps: 1000}); ok {
+		t.Fatalf("free model discounted")
+	}
+}
+
+func TestMemberTiersConfigValidate(t *testing.T) {
+	ok := memberTestConfig()
+	if err := ok.Validate(); err != nil {
+		t.Fatalf("valid config rejected: %v", err)
+	}
+	if err := (config.MemberTiersConfig{}).Validate(); err != nil {
+		t.Fatalf("disabled config rejected: %v", err)
+	}
+	bad := []func(c *config.MemberTiersConfig){
+		func(c *config.MemberTiersConfig) { delete(c.DiscountBps, "pro") },
+		func(c *config.MemberTiersConfig) { c.DiscountBps["max"] = 0 },
+		func(c *config.MemberTiersConfig) { c.DiscountBps["max"] = config.MaxMemberDiscountBps + 1 },
+		func(c *config.MemberTiersConfig) { c.DiscountBps["pro"] = 100 },
+		func(c *config.MemberTiersConfig) { c.DiscountBps["vip"] = 2000 },
+		func(c *config.MemberTiersConfig) { c.Models = nil },
+		func(c *config.MemberTiersConfig) { c.Models = append(c.Models, " ") },
+		func(c *config.MemberTiersConfig) { c.Models = append(c.Models, "Qwen-4-35b-a3b-uncensored") },
+	}
+	for i, mutate := range bad {
+		c := memberTestConfig()
+		c.DiscountBps = map[string]int{"starter": 500, "builder": 800, "pro": 1000, "max": 1200}
+		mutate(&c)
+		if err := c.Validate(); err == nil {
+			t.Fatalf("case %d: invalid config accepted: %+v", i, c)
+		}
+	}
+}
+
+func TestMemberTiersRoutedBillingEndToEnd(t *testing.T) {
+	store := openTestBillingStore(t)
+	ctx := context.Background()
+	now := memberDay(1)
+	model := "deepseek/deepseek-v4.1-flash-1214"
+	admit := func(account, req string, at time.Time) RoutedHold {
+		t.Helper()
+		hold, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+			AccountID:           account,
+			RequestID:           req,
+			Model:               model,
+			NormalizedModel:     model,
+			Funding:             RoutedFundingPrepaid,
+			MaxPromptTokens:     1_000_000,
+			MaxOutputTokens:     1_000_000,
+			PromptRatePerMtok:   100_000,
+			CompletionRateMtok:  400_000,
+			GlobalMultiplierPPM: 1_000_000,
+			Now:                 at,
+		})
+		if err != nil {
+			t.Fatalf("AdmitRoutedHold(%s): %v", req, err)
+		}
+		return hold
+	}
+
+	seedAdditionalPrepaidDeposit(t, store, "acct_m", "n1", 19_000_000, now)
+
+	// Disabled: pay-as-you-go, no member block in the summary, no catalog.
+	if h := admit("acct_m", "r0", now.Add(time.Minute)); h.PromptRatePerMtok != 100_000 || h.WholesaleApplied {
+		t.Fatalf("disabled: member rate applied: %+v", h)
+	}
+	if store.MemberTiersCatalog() != nil {
+		t.Fatalf("disabled: catalog present")
+	}
+	sum, err := store.GetPlanAccountSummary(ctx, "acct_m", now.Add(time.Minute))
+	if err != nil || sum.Member != nil {
+		t.Fatalf("disabled: summary member block %+v err=%v", sum.Member, err)
+	}
+
+	store.SetMemberTiersConfig(memberTestConfig())
+
+	// Builder: 8% off the member model, charged at close.
+	h := admit("acct_m", "r1", now.Add(2*time.Minute))
+	if h.PromptRatePerMtok != 92_000 || h.CompletionRateMtok != 368_000 || !h.WholesaleApplied {
+		t.Fatalf("builder hold: %+v", h)
+	}
+	charge, err := store.CloseRoutedHold(ctx, RoutedCloseInput{
+		HoldID: h.HoldID, PromptTokens: 1_000_000, CompletionTokens: 1_000_000,
+		SettleReason: "completed", Now: now.Add(3 * time.Minute),
+	})
+	if err != nil || charge.GrossCredits != 460_000 {
+		t.Fatalf("builder charge %d err=%v, want 460000", charge.GrossCredits, err)
+	}
+
+	// A model outside the member list stays at pay-as-you-go.
+	other, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+		AccountID: "acct_m", RequestID: "r2", Model: "other/model-x", NormalizedModel: "other/model-x",
+		Funding: RoutedFundingPrepaid, MaxPromptTokens: 1000, MaxOutputTokens: 1000,
+		PromptRatePerMtok: 100_000, CompletionRateMtok: 400_000, GlobalMultiplierPPM: 1_000_000,
+		Now: now.Add(4 * time.Minute),
+	})
+	if err != nil || other.PromptRatePerMtok != 100_000 || other.WholesaleApplied {
+		t.Fatalf("non-member model: %+v err=%v", other, err)
+	}
+
+	// Summary and catalog.
+	sum, err = store.GetPlanAccountSummary(ctx, "acct_m", now.Add(5*time.Minute))
+	if err != nil || sum.Member == nil || sum.Member.Tier != "builder" || sum.Member.DiscountBps != 800 ||
+		sum.Member.NextTier != "pro" || sum.Member.NextTierShortfallCredits != 30_000_000 || len(sum.Member.Models) != 2 {
+		t.Fatalf("summary: %+v err=%v", sum.Member, err)
+	}
+	cat := store.MemberTiersCatalog()
+	if cat == nil || cat.WindowDays != 30 || len(cat.Tiers) != 4 || cat.Tiers[3].DiscountBps != 1200 || cat.Tiers[3].MinDepositCredits != 149_000_000 {
+		t.Fatalf("catalog: %+v", cat)
+	}
+
+	// After 30 days without new deposits the discount stops.
+	if h := admit("acct_m", "r3", memberDay(31).Add(time.Minute)); h.PromptRatePerMtok != 100_000 || h.WholesaleApplied {
+		t.Fatalf("expired: %+v", h)
+	}
+
+	// An account with no deposits gets nothing.
+	seedAdditionalPrepaidDeposit(t, store, "acct_small", "n2", 5_000_000, now)
+	if h := admit("acct_small", "r4", now.Add(time.Minute)); h.PromptRatePerMtok != 100_000 || h.WholesaleApplied {
+		t.Fatalf("under threshold: %+v", h)
+	}
+}
+
+func TestMemberDepositsNetCardRefundsAndDisputes(t *testing.T) {
+	store := openTestBillingStore(t)
+	ctx := context.Background()
+	now := memberDay(1)
+	stamp := now.Format(time.RFC3339Nano)
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := store.db.ExecContext(ctx, q, args...); err != nil {
+			t.Fatalf("exec: %v", err)
+		}
+	}
+	card := func(pi string, amount, refunded int64) {
+		exec(`INSERT INTO prepaid_payments (payer, nonce, account_id, pay_to, amount_credits, from_block, valid_before, status, tx_hash, created_at_utc, checked_at_utc, closed_at_utc)
+VALUES ('stripe', ?, 'acct_c', 'stripe_card', ?, 0, 0, 'credited', ?, ?, ?, ?)`, stripeTxNonceKey(pi), amount, stripeTxHashKey(pi), stamp, stamp, stamp)
+		exec(`INSERT INTO prepaid_stripe_payments (payment_intent_id, account_id, source, credited_credits, clawback_offset_credits, refunded_credits, created_at_utc, updated_at_utc)
+VALUES (?, 'acct_c', 'checkout', ?, 0, ?, ?, ?)`, pi, amount, refunded, stamp, stamp)
+	}
+	card("pi_full", 49_000_000, 0)
+	card("pi_partial", 30_000_000, 20_000_000)
+	card("pi_refunded", 100_000_000, 100_000_000)
+	card("pi_disputed", 149_000_000, 0)
+	exec(`INSERT INTO prepaid_stripe_disputes (dispute_id, payment_intent_id, account_id, amount_credits, status, created_at_utc, updated_at_utc)
+VALUES ('dp_1', 'pi_disputed', 'acct_c', 149000000, 'open', ?, ?)`, stamp, stamp)
+
+	deposits, err := memberDepositsTx(ctx, store.db, "acct_c", now.Add(time.Minute))
+	if err != nil {
+		t.Fatalf("memberDepositsTx: %v", err)
+	}
+	var total int64
+	for _, d := range deposits {
+		total += d.credits
+	}
+	if total != 59_000_000 {
+		t.Fatalf("net deposits %d, want 59000000 (49M + 30M-20M)", total)
+	}
+	st, err := store.MemberStatus(ctx, "acct_c", now.Add(time.Minute))
+	if err != nil || st.Tier != "pro" {
+		t.Fatalf("status %+v err=%v", st, err)
+	}
+
+	// Losing the dispute keeps it out; winning it brings it back.
+	exec(`UPDATE prepaid_stripe_disputes SET status = 'won' WHERE dispute_id = 'dp_1'`)
+	st, err = store.MemberStatus(ctx, "acct_c", now.Add(time.Minute))
+	if err != nil || st.Tier != "max" {
+		t.Fatalf("after won dispute: %+v err=%v", st, err)
+	}
+
+	// A refund that removes the deposit takes the tier it reached away.
+	exec(`UPDATE prepaid_stripe_payments SET refunded_credits = credited_credits WHERE payment_intent_id IN ('pi_full', 'pi_disputed')`)
+	st, err = store.MemberStatus(ctx, "acct_c", now.Add(time.Minute))
+	// Only pi_partial's net 10M is left: Starter.
+	if err != nil || st.Tier != "starter" || st.Deposits30dCredits != 10_000_000 {
+		t.Fatalf("after refunds: %+v err=%v", st, err)
+	}
+}
+
+func TestMemberTiersKeepLegacyPlanRateWhenBetter(t *testing.T) {
+	store := openTestBillingStore(t)
+	ctx := context.Background()
+	now := memberDay(1)
+	seedAdditionalPrepaidDeposit(t, store, "acct_old", "n1", 9_000_000, now)
+	if _, err := store.SubscribePlan(ctx, "acct_old", "starter", false, now); err != nil {
+		t.Fatalf("SubscribePlan: %v", err)
+	}
+	cfg := memberTestConfig()
+	cfg.Models = append(cfg.Models, "deepseek/deepseek-v4.1-flash")
+	store.SetMemberTiersConfig(cfg)
+
+	hold, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+		AccountID: "acct_old", RequestID: "r1", Model: "deepseek/deepseek-v4.1-flash", NormalizedModel: "deepseek/deepseek-v4.1-flash",
+		Funding: RoutedFundingPrepaid, MaxPromptTokens: 1000, MaxOutputTokens: 1000,
+		PromptRatePerMtok: 42_000, CompletionRateMtok: 175_000, GlobalMultiplierPPM: 1_000_000,
+		Now: now.Add(time.Minute),
+	})
+	if err != nil {
+		t.Fatalf("AdmitRoutedHold: %v", err)
+	}
+	// Legacy Starter T1 (16_000 / 110_000) beats 5% off (39_900 / 166_250).
+	if hold.PromptRatePerMtok != 16_000 || hold.CompletionRateMtok != 110_000 {
+		t.Fatalf("legacy rate not kept: %+v", hold)
+	}
+}

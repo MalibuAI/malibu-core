@@ -141,6 +141,18 @@ type PlanAccountSummary struct {
 	// Unlimited is the account's Unlimited Plan state, held apart
 	// from the deposit plan above.
 	Unlimited *UnlimitedStatus `json:"unlimited,omitempty"`
+	// Member is the account's member tier (SPEC-005 §5.6.3), present only
+	// while member_tiers is enabled.
+	Member *MemberSummary `json:"member,omitempty"`
+}
+
+// MemberSummary is the member tier an account holds and what it earns.
+type MemberSummary struct {
+	MemberStatus
+	// DiscountBps is the active tier's discount (0 without a tier).
+	DiscountBps int64 `json:"discount_bps"`
+	// Models are the models the discount applies to.
+	Models []string `json:"models"`
 }
 
 var wholesaleRatesT1 = []WholesaleModelRate{
@@ -487,7 +499,54 @@ func (s *Store) GetPlanAccountSummary(ctx context.Context, accountID string, now
 		return PlanAccountSummary{}, err
 	}
 	summary.Unlimited = &unlimited
+	if policy := s.memberTiers(); policy != nil {
+		deposits, err := memberDepositsTx(ctx, tx, accountID, now)
+		if err != nil {
+			return PlanAccountSummary{}, err
+		}
+		st := memberStatusAt(deposits, now)
+		summary.Member = &MemberSummary{
+			MemberStatus: st,
+			DiscountBps:  policy.discountBps[st.Tier],
+			Models:       append([]string(nil), policy.modelsList...),
+		}
+	}
 	return summary, nil
+}
+
+// MemberTierCatalogEntry is one member tier as the public catalog shows it.
+type MemberTierCatalogEntry struct {
+	Tier              string `json:"tier"`
+	MinDepositCredits int64  `json:"min_deposit_credits"`
+	DiscountBps       int64  `json:"discount_bps"`
+}
+
+// MemberTiersCatalog is the public member-tier catalog.
+type MemberTiersCatalog struct {
+	WindowDays int                      `json:"window_days"`
+	Tiers      []MemberTierCatalogEntry `json:"tiers"`
+	Models     []string                 `json:"models"`
+}
+
+// MemberTiersCatalog returns the member-tier catalog, or nil while
+// member_tiers is disabled.
+func (s *Store) MemberTiersCatalog() *MemberTiersCatalog {
+	policy := s.memberTiers()
+	if policy == nil {
+		return nil
+	}
+	out := &MemberTiersCatalog{
+		WindowDays: int(MemberTierWindow / (24 * time.Hour)),
+		Models:     append([]string(nil), policy.modelsList...),
+	}
+	for _, t := range memberTierThresholds {
+		out.Tiers = append(out.Tiers, MemberTierCatalogEntry{
+			Tier:              t.Tier,
+			MinDepositCredits: t.MinDepositCredits,
+			DiscountBps:       policy.discountBps[t.Tier],
+		})
+	}
+	return out
 }
 
 // SubscribePlan activates, upgrades, or renews a 30-day Malibu Plans tier against

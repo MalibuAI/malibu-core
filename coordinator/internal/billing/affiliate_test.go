@@ -315,3 +315,21 @@ func TestAffiliate_SelfReferralBlockedAndVoided(t *testing.T) {
 		t.Fatalf("expected 20-hop ring to fail with ErrAffiliateSelfReferral, got created=%v err=%v", created, err)
 	}
 }
+
+func TestAttributeReferralBlocksExistingPlanFeeAccount(t *testing.T) {
+	store, ctx, now := pSetup(t)
+	dash, err := store.GetAffiliateDashboard(ctx, "acct_ref_pf", 5001, 10, now)
+	if err != nil {
+		t.Fatalf("referrer dashboard: %v", err)
+	}
+	// Existing Stripe Unlimited subscriber: paid_credits is 0, but plan_fee_charges has a row.
+	if _, err := store.db.ExecContext(ctx, `
+INSERT INTO plan_fee_charges (account_id, tier, event_type, model, price_credits, agents, period_start_ms, period_end_ms, idempotency_key, created_at_utc, funding)
+VALUES ('acct_stripe_sub', 'unlimited', 'subscribe', 'deepseek/deepseek-v4.1-flash', 29000000, 1, ?, ?, 'stripe:in_existing', ?, 'stripe_subscription')`,
+		now.UnixMilli(), now.Add(30*24*time.Hour).UnixMilli(), now.Format(time.RFC3339Nano)); err != nil {
+		t.Fatalf("insert plan_fee_charges: %v", err)
+	}
+	if _, created, err := store.AttributeReferral(ctx, "acct_stripe_sub", 5002, dash.Code, now, "link", now); err != ErrAffiliateAlreadyActive || created {
+		t.Fatalf("expected existing plan_fee_charges account to fail with ErrAffiliateAlreadyActive, got created=%v err=%v", created, err)
+	}
+}

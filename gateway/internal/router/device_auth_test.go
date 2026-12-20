@@ -815,3 +815,129 @@ func TestDeviceAuthPollsPerCodeAnsweredFromMemory(t *testing.T) {
 		t.Fatalf("over-limit poll wrote the row: last_polled_at %s -> %s", before, after)
 	}
 }
+
+func TestDeviceAuthRefIntentAndAccountStatus(t *testing.T) {
+	var plansStatus atomic.Int32
+	var plansBody atomic.Value
+	plansStatus.Store(http.StatusOK)
+	plansBody.Store(`{"active":false,"paid_credits":0,"unlimited":{"active":false}}`)
+
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		jsonHeader := http.Header{"Content-Type": []string{"application/json"}}
+		switch {
+		case r.URL.Path == "/internal/prepaid/key-budgets" && r.Method == http.MethodGet:
+			return responseWithBody(http.StatusOK, jsonHeader, `{"data":[]}`), nil
+		case r.URL.Path == "/internal/plans/me" && r.Method == http.MethodGet:
+			return responseWithBody(int(plansStatus.Load()), jsonHeader, plansBody.Load().(string)), nil
+		default:
+			return responseWithBody(http.StatusNotFound, jsonHeader, `{}`), nil
+		}
+	})}
+	clock := newDeviceTestClock()
+	h, store, _, cfg := newTestHarnessConfig(t, nil, func(c *config.Config) {
+		c.Features.DeviceAuth.Enabled = true
+	}, WithNow(clock.now), WithHTTPClient(client))
+	d := &deviceHarness{t: t, h: h, store: store, cfg: cfg, clock: clock}
+
+	// Valid ref + intent appear in verification_uri_complete while verification_uri stays unchanged.
+	rec := d.do("/v1/auth/device/start", "", "198.51.100.1", "", `{"client_name":"bot","ref":"Bot_Co","intent":"UNLIMITED"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("start valid ref/intent = %d %s", rec.Code, rec.Body.String())
+	}
+	var st deviceStartResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &st); err != nil {
+		t.Fatal(err)
+	}
+	u, err := url.Parse(st.VerificationURIComplete)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(st.VerificationURI, "ref=") || strings.Contains(st.VerificationURI, "intent=") {
+		t.Fatalf("verification_uri must stay unchanged: %q", st.VerificationURI)
+	}
+	if u.Query().Get("ref") != "bot_co" || u.Query().Get("intent") != "unlimited" {
+		t.Fatalf("unexpected complete URI query: %s", st.VerificationURIComplete)
+	}
+
+	// Reserved/malformed ref and invalid intent are silently omitted without failing /start.
+	for _, tc := range []struct {
+		ref, intent string
+	}{
+		{"admin", "bad"},
+		{"a", "payg"},
+		{"bad--slug", "plans"},
+		{"ok-slug", "enterprise"},
+	} {
+		r := d.do("/v1/auth/device/start", "", "198.51.100.2", "", `{"client_name":"bot","ref":`+jsonString(tc.ref)+`,"intent":`+jsonString(tc.intent)+`}`)
+		if r.Code != http.StatusOK {
+			t.Fatalf("start(%q,%q) = %d %s", tc.ref, tc.intent, r.Code, r.Body.String())
+		}
+		var out deviceStartResponse
+		if err := json.Unmarshal(r.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		parsed, err := url.Parse(out.VerificationURIComplete)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tc.ref == "ok-slug" && parsed.Query().Get("ref") != "ok-slug" {
+			t.Fatalf("expected valid ref kept: %s", out.VerificationURIComplete)
+		}
+		if tc.ref != "ok-slug" && parsed.Query().Has("ref") {
+			t.Fatalf("expected invalid/reserved ref omitted: %s", out.VerificationURIComplete)
+		}
+		if tc.intent == "payg" || tc.intent == "plans" {
+			if parsed.Query().Get("intent") != tc.intent {
+				t.Fatalf("expected valid intent %q kept: %s", tc.intent, out.VerificationURIComplete)
+			}
+		} else if parsed.Query().Has("intent") {
+			t.Fatalf("expected invalid intent omitted: %s", out.VerificationURIComplete)
+		}
+	}
+
+	// Poll returns non-PII account_status for zero-available (even with lifetime paid_credits), funded, and omits on upstream failure.
+	buyerKey := createAccountAndKey(t, store, cfg, "acct_dev_status")
+	// 1. Spent-to-zero state (lifetime paid_credits > 0 but available_credits == 0).
+	plansBody.Store(`{"active":false,"paid_credits":9000000,"available_credits":0,"uncommitted_deposit_credits":0,"unlimited":{"active":false}}`)
+	rec = d.decide(buyerKey, st.UserCode, "approve")
+	if rec.Code != http.StatusOK {
+		t.Fatalf("approve = %d %s", rec.Code, rec.Body.String())
+	}
+	code, body := d.poll(st.DeviceCode)
+	if code != http.StatusOK {
+		t.Fatalf("poll zero = %d %v", code, body)
+	}
+	as, ok := body["account_status"].(map[string]any)
+	if !ok || as["funded"] != false || as["plan_tier"] != "" || as["unlimited_active"] != false {
+		t.Fatalf("unexpected zero account_status: %#v", body["account_status"])
+	}
+
+	// 2. Funded plan + unlimited state.
+	plansBody.Store(`{"active":true,"paid_credits":9000000,"available_credits":500000,"uncommitted_deposit_credits":0,"subscription":{"tier":"starter"},"unlimited":{"active":true}}`)
+	st2 := d.start("bot2")
+	if rec := d.decide(buyerKey, st2.UserCode, "approve"); rec.Code != http.StatusOK {
+		t.Fatalf("approve 2 = %d %s", rec.Code, rec.Body.String())
+	}
+	code, body = d.poll(st2.DeviceCode)
+	if code != http.StatusOK {
+		t.Fatalf("poll funded = %d %v", code, body)
+	}
+	as, ok = body["account_status"].(map[string]any)
+	if !ok || as["funded"] != true || as["plan_tier"] != "starter" || as["unlimited_active"] != true {
+		t.Fatalf("unexpected funded account_status: %#v", body["account_status"])
+	}
+
+	// 3. Coordinator failure must never block key delivery.
+	plansStatus.Store(http.StatusInternalServerError)
+	st3 := d.start("bot3")
+	if rec := d.decide(buyerKey, st3.UserCode, "approve"); rec.Code != http.StatusOK {
+		t.Fatalf("approve 3 = %d %s", rec.Code, rec.Body.String())
+	}
+	code, body = d.poll(st3.DeviceCode)
+	if code != http.StatusOK || body["api_key"] == "" {
+		t.Fatalf("poll on coordinator error failed: %d %v", code, body)
+	}
+	if _, present := body["account_status"]; present {
+		t.Fatalf("expected account_status omitted on upstream error, got %#v", body["account_status"])
+	}
+}

@@ -669,9 +669,15 @@ SELECT referred_account_id, referrer_account_id, referral_code, source,
 			return fmt.Errorf("affiliate: lookup code owner: %w", err)
 		}
 
-		// Block retroactive attribution of already-funded buyer accounts (M4).
+		// Block retroactive attribution of already-funded buyer accounts (M4),
+		// including Stripe Unlimited subscribers (paid_credits == 0) and prior
+		// deposited/refunded accounts.
 		var alreadyFunded int
-		if err := conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM prepaid_balances WHERE account_id = ? AND paid_credits > 0)`, referredAccountID).Scan(&alreadyFunded); err != nil {
+		if err := conn.QueryRowContext(ctx, `
+SELECT EXISTS(SELECT 1 FROM prepaid_balances WHERE account_id = ?1 AND paid_credits > 0)
+    OR EXISTS(SELECT 1 FROM plan_fee_charges WHERE account_id = ?1)
+    OR EXISTS(SELECT 1 FROM prepaid_stripe_payments WHERE account_id = ?1)
+    OR EXISTS(SELECT 1 FROM prepaid_payments WHERE account_id = ?1 AND status = 'credited')`, referredAccountID).Scan(&alreadyFunded); err != nil {
 			return fmt.Errorf("affiliate: check prior funding: %w", err)
 		}
 		if alreadyFunded == 1 {

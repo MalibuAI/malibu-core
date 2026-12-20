@@ -1,6 +1,7 @@
 package router
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
@@ -11,6 +12,7 @@ import (
 	"mime"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -51,11 +53,131 @@ const (
 	// IPv6 /64, higher because many buyers can share one address) lock
 	// lookup and approve for the rest of deviceFailedCodeWindow, so codes
 	// cannot be guessed.
-	deviceFailedCodeLimit   = 10
-	deviceFailedCodeIPLimit = 50
-	deviceFailedCodeWindow  = time.Hour
-	deviceFailureMaxKeys    = 8192
+	deviceFailedCodeLimit     = 10
+	deviceFailedCodeIPLimit   = 50
+	deviceFailedCodeWindow    = time.Hour
+	deviceFailureMaxKeys      = 8192
+	deviceStatusLookupTimeout = 750 * time.Millisecond
+	deviceStatusMaxBody       = 64 << 10
 )
+
+var deviceRefPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{1,30}[a-z0-9]$`)
+
+// deviceReservedRefSlugs mirrors coordinator/internal/billing reservedReferralSlugs.
+var deviceReservedRefSlugs = map[string]bool{
+	"admin": true, "api": true, "app": true, "affiliate": true, "affiliates": true,
+	"auth": true, "balance": true, "billing": true, "blog": true, "cdn": true,
+	"console": true, "dashboard": true, "docs": true, "ehbp": true, "help": true,
+	"host": true, "keys": true, "login": true, "logout": true, "mail": true,
+	"malibu": true, "models": true, "network": true, "null": true, "oauth": true,
+	"pricing": true, "privacy": true, "root": true, "settings": true, "signup": true,
+	"status": true, "support": true, "team": true, "terms": true, "undefined": true,
+	"v1": true, "wallet": true, "www": true,
+}
+
+// normalizeDeviceRef validates an optional referral code strictly by syntax
+// (no DB/coordinator lookup, so unauthenticated /device/start cannot be used as
+// an existence oracle). Unknown codes are silently ignored later at
+// authenticated /v1/affiliate/attribute.
+func normalizeDeviceRef(raw string) string {
+	code := strings.ToLower(strings.TrimSpace(raw))
+	if !deviceRefPattern.MatchString(code) {
+		return ""
+	}
+	if strings.Contains(code, "--") || strings.Contains(code, "__") || deviceReservedRefSlugs[code] {
+		return ""
+	}
+	return code
+}
+
+func normalizeDeviceIntent(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "payg", "plans", "unlimited":
+		return strings.ToLower(strings.TrimSpace(raw))
+	default:
+		return ""
+	}
+}
+
+type deviceAccountStatus struct {
+	Funded          bool   `json:"funded"`
+	PlanTier        string `json:"plan_tier"`
+	UnlimitedActive bool   `json:"unlimited_active"`
+}
+
+// checkKeyRestricted reports whether validation carries a model allowlist,
+// non-standard default trust tier, budget, or spend-alert control
+// (SPEC-052-R006). Callers own locking and emit their own literal error code
+// so the gateway AST error-code completeness guard inspects every emitted code.
+func (s *Server) checkKeyRestricted(ctx context.Context, validation storage.KeyValidation, reqID string) (bool, error) {
+	if len(validation.AllowedModels) > 0 || (validation.DefaultTrustTier != "" && validation.DefaultTrustTier != trustTierStandard) {
+		return true, nil
+	}
+	return s.keyRotationBlocked(ctx, validation.AccountID, validation.KeyID, reqID)
+}
+
+// fetchDeviceAccountStatus performs a bounded, best-effort read of coordinator
+// /internal/plans/me for non-PII readiness flags. Returns nil on any failure so
+// key delivery is never blocked.
+func (s *Server) fetchDeviceAccountStatus(ctx context.Context, accountID, reqID string) *deviceAccountStatus {
+	baseURL := strings.TrimRight(s.coordinatorBuyerURL(), "/")
+	bearer := strings.TrimSpace(s.cfg.Coordinator.UpstreamCoordinatorBearer())
+	if accountID == "" || baseURL == "" || bearer == "" || s.client == nil {
+		return nil
+	}
+	timeout := s.policy().CoordinatorTimeout()
+	if timeout <= 0 || timeout > deviceStatusLookupTimeout {
+		timeout = deviceStatusLookupTimeout
+	}
+	cctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	upReq, err := newInternalUpstreamRequest(cctx, http.MethodGet, baseURL+plansUpstreamPrefix+"me", plansUpstreamPrefix, nil)
+	if err != nil {
+		return nil
+	}
+	upReq.Header.Set("Authorization", "Bearer "+bearer)
+	upReq.Header.Set(affiliateAccountHeader, accountID)
+	if reqID != "" {
+		upReq.Header.Set("X-Request-ID", reqID)
+	}
+	resp, err := s.client.Do(upReq)
+	if err != nil {
+		return nil
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+		return nil
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, deviceStatusMaxBody+1))
+	if err != nil || len(raw) > deviceStatusMaxBody {
+		return nil
+	}
+	var parsed struct {
+		Active                    bool  `json:"active"`
+		AvailableCredits          int64 `json:"available_credits"`
+		UncommittedDepositCredits int64 `json:"uncommitted_deposit_credits"`
+		Subscription              *struct {
+			Tier string `json:"tier"`
+		} `json:"subscription"`
+		Unlimited *struct {
+			Active bool `json:"active"`
+		} `json:"unlimited"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return nil
+	}
+	unlimitedActive := parsed.Unlimited != nil && parsed.Unlimited.Active
+	planTier := ""
+	if parsed.Active && parsed.Subscription != nil {
+		planTier = strings.TrimSpace(parsed.Subscription.Tier)
+	}
+	return &deviceAccountStatus{
+		Funded:          parsed.AvailableCredits > 0 || parsed.UncommittedDepositCredits > 0 || parsed.Active || unlimitedActive,
+		PlanTier:        planTier,
+		UnlimitedActive: unlimitedActive,
+	}
+}
 
 // deviceFailureLimiter counts failed user codes per key in fixed windows.
 type deviceFailureLimiter struct {
@@ -260,9 +382,16 @@ func readDeviceJSON(w http.ResponseWriter, r *http.Request, v any) bool {
 	return json.Unmarshal(raw, v) == nil
 }
 
-func (s *Server) deviceVerificationURIs(userCode string) (string, string) {
+func (s *Server) deviceVerificationURIs(userCode, ref, intent string) (string, string) {
 	base := strings.TrimSpace(s.cfg.Features.DeviceAuth.VerificationURI)
-	return base, base + "?code=" + url.QueryEscape(formatDeviceUserCode(userCode))
+	complete := base + "?code=" + url.QueryEscape(formatDeviceUserCode(userCode))
+	if ref != "" {
+		complete += "&ref=" + url.QueryEscape(ref)
+	}
+	if intent != "" {
+		complete += "&intent=" + url.QueryEscape(intent)
+	}
+	return base, complete
 }
 
 // POST /v1/auth/device/start (RFC 8628 section 3.1-3.2). Unauthenticated.
@@ -280,6 +409,8 @@ func (s *Server) handleDeviceAuthStart(w http.ResponseWriter, r *http.Request) {
 	}
 	var req struct {
 		ClientName string `json:"client_name"`
+		Ref        string `json:"ref"`
+		Intent     string `json:"intent"`
 	}
 	if !readDeviceJSON(w, r, &req) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", "Request body must be a JSON object")
@@ -290,6 +421,8 @@ func (s *Server) handleDeviceAuthStart(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_client_name", "client_name must be 1-64 characters of a-z, 0-9, '.', '_' or '-', starting with a letter or digit")
 		return
 	}
+	ref := normalizeDeviceRef(req.Ref)
+	intent := normalizeDeviceIntent(req.Intent)
 	deviceCode, deviceHash, err := newDeviceCode()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "server_error", "device_auth_failed", "Could not start device sign-in")
@@ -313,7 +446,7 @@ func (s *Server) handleDeviceAuthStart(w http.ResponseWriter, r *http.Request) {
 		}, storage.DeviceStartCaps{MaxLive: cfg.MaxLive, MaxLivePerSubnet: cfg.MaxLivePerSubnet}, now)
 		switch {
 		case err == nil:
-			uri, complete := s.deviceVerificationURIs(userCode)
+			uri, complete := s.deviceVerificationURIs(userCode, ref, intent)
 			writeJSON(w, http.StatusOK, map[string]any{
 				"device_code":               deviceCode,
 				"user_code":                 formatDeviceUserCode(userCode),
@@ -413,10 +546,6 @@ func publicDeviceNetwork(subnet string) string {
 	return ""
 }
 
-func writeDeviceRestrictedKey(w http.ResponseWriter) {
-	writeError(w, http.StatusForbidden, "permission_error", "device_approve_restricted_key", "A key with spending, model or trust-tier restrictions cannot approve a new device; use an unrestricted key, or sign in for one")
-}
-
 func writeDeviceCodeNotFound(w http.ResponseWriter) {
 	writeError(w, http.StatusNotFound, "invalid_request_error", "device_code_not_found", "This code is invalid, expired or already used; start again on your device")
 }
@@ -474,15 +603,14 @@ func (s *Server) handleDeviceAuthApprove(w http.ResponseWriter, r *http.Request)
 			return
 		}
 		defer unlock()
-		if len(validation.AllowedModels) > 0 || (validation.DefaultTrustTier != "" && validation.DefaultTrustTier != trustTierStandard) {
-			writeDeviceRestrictedKey(w)
-			return
-		}
-		if blocked, err := s.keyRotationBlocked(r.Context(), validation.AccountID, validation.KeyID, requestID(r)); err != nil {
+		restricted, err := s.checkKeyRestricted(r.Context(), validation, requestID(r))
+		if err != nil {
 			writeKeyBudgetsUnavailable(w)
 			return
-		} else if blocked {
-			writeDeviceRestrictedKey(w)
+		}
+		if restricted {
+			writeError(w, http.StatusForbidden, "permission_error", "device_approve_restricted_key",
+				"A key with spending, model or trust-tier restrictions cannot approve a new device; use an unrestricted key, or sign in for one")
 			return
 		}
 	}
@@ -581,8 +709,16 @@ func (s *Server) handleDeviceAuthPoll(w http.ResponseWriter, r *http.Request) {
 	policy := storage.DevicePollPolicy{MaxActiveKeys: s.cfg.Features.DeviceAuth.MaxActiveKeysPerAccount}
 	var fullKey string
 	var key storage.APIKey
+	var accountStatus *deviceAccountStatus
 	release := func() {}
 	if peek.Status == "approved" && s.now().Before(peek.ExpiresAt) {
+		// Both per-IP (PollPerIPPerMinute) and per-code (devicePollCodeLimits,
+		// 12/min) rate limits have already admitted this poll, and the approved
+		// authorization row is deleted on collection or withdrawal, so
+		// /internal/plans/me cannot be amplified. Fetch non-PII readiness flags
+		// BEFORE acquiring the lock or deleting the one-time device code, so a
+		// slow coordinator lookup never strands a minted key on client timeout.
+		accountStatus = s.fetchDeviceAccountStatus(r.Context(), peek.AccountID, requestID(r))
 		// SPEC-052-R006 at collection: under the key-management lock that
 		// budget changes take, the approving key must still have no budget
 		// or other control, or the approval is withdrawn. When that cannot
@@ -626,14 +762,18 @@ func (s *Server) handleDeviceAuthPoll(w http.ResponseWriter, r *http.Request) {
 			Type:    "api_key_minted_via_device",
 			Payload: deviceAuditPayload(map[string]string{"key_id": key.KeyID, "key_prefix": key.KeyHashPrefix, "client_name": result.ClientName}),
 		})
-		writeJSON(w, http.StatusOK, map[string]any{
+		resp := map[string]any{
 			"access_token": fullKey,
 			"token_type":   "Bearer",
 			"api_key":      fullKey,
 			"key_id":       key.KeyID,
 			"key_prefix":   key.KeyHashPrefix,
 			"client_name":  result.ClientName,
-		})
+		}
+		if accountStatus != nil {
+			resp["account_status"] = accountStatus
+		}
+		writeJSON(w, http.StatusOK, resp)
 	case storage.DevicePollPending, storage.DevicePollSlowDown:
 		writeDeviceTokenError(w, http.StatusBadRequest, result.Outcome, result.IntervalSeconds)
 	default: // expired_token, access_denied

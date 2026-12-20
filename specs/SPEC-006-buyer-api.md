@@ -3901,14 +3901,19 @@ in Console, and the client's next poll receives the key. The flow is behind
 `features.device_auth.enabled` (default off); while it is off all four routes
 answer 404. Every response carries `Cache-Control: no-store`.
 
-1. `POST /v1/auth/device/start` (no auth). Body `{"client_name"}` (optional,
-   1-64 characters of `a-z 0-9 . _ -` starting with a letter or digit,
-   case-folded; default `cli`). Response 200:
+1. `POST /v1/auth/device/start` (no auth). Body `{"client_name", "ref", "intent"}`
+   (all optional). `client_name` is 1-64 characters of `a-z 0-9 . _ -` starting
+   with a letter or digit, case-folded; default `cli`. `ref` is an optional
+   referral slug validated strictly by syntax (no database or coordinator lookup,
+   so start cannot enumerate codes); invalid or reserved slugs are silently
+   omitted. `intent` is optional (`payg`, `plans`, or `unlimited`); invalid
+   values are silently omitted. Response 200:
    `device_code` (`mdc_` + 32 random bytes, base64url), `user_code`
    (`XXXX-XXXX`, eight characters drawn uniformly from
    `BCDFGHJKLMNPQRSTVWXZ`), `verification_uri`
    (`features.device_auth.verification_uri`, absolute https, no query),
-   `verification_uri_complete` (the same with `?code=<user_code>`),
+   `verification_uri_complete` (the same with `?code=<user_code>`, plus
+   `&ref=<ref>` and `&intent=<intent>` when valid),
    `expires_in` 600 and `interval` 5. Refusals: 400 `invalid_client_name`;
    429 `rate_limited` with `Retry-After` over `start_per_ip_per_minute` per
    client IP; 503 `device_auth_busy` with `Retry-After: 60` when `max_live`
@@ -3967,7 +3972,14 @@ answer 404. Every response carries `Cache-Control: no-store`.
    when it cannot be read it answers `authorization_pending` and mints
    nothing. A key is generated only for an approved authorization. On approval it answers 200
    with `access_token` and `api_key` (the same new key), `token_type:
-   Bearer`, `key_id`, `key_prefix` and `client_name`.
+   Bearer`, `key_id`, `key_prefix` and `client_name`. When coordinator
+   `/internal/plans/me` answers within 750 ms (fetched after per-IP and
+   per-code rate limits and before consuming the one-time device code), it also
+   includes a best-effort non-PII `account_status` object (`funded`,
+   `plan_tier`, `unlimited_active`); `funded` reflects current spendable
+   balance (`available_credits > 0`), uncommitted plan deposit credits, or an
+   active plan or Unlimited period. Upstream failures omit `account_status` and
+   never block key delivery.
 
 Secrets: only the SHA-256 of the device code is stored, and the key is never
 stored. The approved poll generates the key and, in one `BEGIN IMMEDIATE`

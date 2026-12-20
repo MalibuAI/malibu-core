@@ -497,6 +497,13 @@ SELECT account_id FROM prepaid_payments
 			return fmt.Errorf("prepaid: check base tx hash: %w", err)
 		}
 
+		// Snapshot prior purchase BEFORE inserting this deposit so first_purchase_only
+		// crypto promo claims evaluate accurately inside the same transaction.
+		priorPurchase, err := hasPriorPurchaseTx(ctx, conn, accountID)
+		if err != nil {
+			return err
+		}
+
 		if _, err := conn.ExecContext(ctx, `
 INSERT INTO prepaid_payments (
     payer, nonce, account_id, pay_to, amount_credits, from_block, valid_before,
@@ -525,10 +532,9 @@ DELETE FROM prepaid_base_hd_rejected_txs WHERE account_id = ? AND tx_hash = ?`,
 			return fmt.Errorf("prepaid: clear rejected base hd row: %w", err)
 		}
 
-		// Pass payerLower: maybeGrantReferralFirstDepositBonusTx and reconcileAccountSelfReferralsTx
-		// match Base HD payers asymmetrically against verified wallets so shared exchange omnibus
-		// wallets do not penalize unrelated buyers while referrer-funded Base HD wallets still block.
-		bonus, err := maybeGrantReferralFirstDepositBonusTx(ctx, conn, s.AffiliateConfig(), accountID, payerLower, amountCredits, now)
+		// D5: evaluate anchored crypto promo claim vs referral first-deposit bonus
+		// (max(promoBonus, refBonus), never stacked).
+		bonus, err := settleCryptoDepositBonusesTx(ctx, conn, s.AffiliateConfig(), accountID, PromoRailBaseUSDC, payerLower, txHashKey, amountCredits, blockNumber, 0, priorPurchase, now)
 		if err != nil {
 			return err
 		}

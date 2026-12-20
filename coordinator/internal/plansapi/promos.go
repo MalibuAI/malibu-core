@@ -30,10 +30,17 @@ type PromoCouponVerifier interface {
 	VerifyUnlimitedPromoCoupon(ctx context.Context, p billing.PromoCode) error
 }
 
+// CryptoAnchorProvider supplies the current chain head block for anchoring
+// Base USDC crypto promo claims so retroactive transfers cannot claim them.
+type CryptoAnchorProvider interface {
+	CurrentBaseBlockNumber(ctx context.Context) (uint64, error)
+}
+
 // PromosInternalDeps injects dependencies for /internal/promos/*.
 type PromosInternalDeps struct {
 	GatewayServiceToken string
 	Store               *billing.Store
+	CryptoAnchor        CryptoAnchorProvider
 	Logger              zerolog.Logger
 	Now                 func() time.Time
 }
@@ -73,6 +80,10 @@ func writePromoError(w http.ResponseWriter, err error) bool {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "promo_discount_out_of_bounds", "Promo discount exceeds allowed bounds")
 	case errors.Is(err, billing.ErrPromoDuplicate):
 		writeError(w, http.StatusConflict, "invalid_request_error", "promo_duplicate", "Promo code already exists")
+	case errors.Is(err, billing.ErrPromoMinDepositNotMet):
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "promo_min_deposit_not_met", "Deposit is below the minimum required for this promo code")
+	case errors.Is(err, billing.ErrPromoClaimNotFound):
+		writeError(w, http.StatusNotFound, "invalid_request_error", "promo_claim_not_found", "Pending promo claim not found")
 	default:
 		return false
 	}
@@ -89,10 +100,26 @@ func (h *PromosInternalHandler) ServeHTTP(w http.ResponseWriter, r *http.Request
 		return
 	}
 	route := strings.TrimPrefix(r.URL.Path, PromosInternalPrefix)
-	if route != "validate" {
+	switch {
+	case route == "validate":
+		h.validate(w, r)
+	case route == "claim":
+		h.claim(w, r)
+	case route == "active":
+		h.active(w, r)
+	case strings.HasPrefix(route, "claim/"):
+		claimID := strings.TrimPrefix(route, "claim/")
+		if claimID == "" || strings.Contains(claimID, "/") {
+			writeError(w, http.StatusNotFound, "invalid_request_error", "not_found", "Not found")
+			return
+		}
+		h.cancelClaim(w, r, claimID)
+	default:
 		writeError(w, http.StatusNotFound, "invalid_request_error", "not_found", "Not found")
-		return
 	}
+}
+
+func (h *PromosInternalHandler) validate(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
 		writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
@@ -103,10 +130,13 @@ func (h *PromosInternalHandler) ServeHTTP(w http.ResponseWriter, r *http.Request
 		return
 	}
 	var req struct {
-		Code      string `json:"code"`
-		AppliesTo string `json:"applies_to,omitempty"`
-		Mode      string `json:"mode"`
-		Seats     *int   `json:"seats,omitempty"`
+		Code          string `json:"code"`
+		AppliesTo     string `json:"applies_to,omitempty"`
+		Mode          string `json:"mode,omitempty"`
+		Seats         *int   `json:"seats,omitempty"`
+		Rail          string `json:"rail,omitempty"`
+		AmountCredits *int64 `json:"amount_credits,omitempty"`
+		AmountUSD     string `json:"amount_usd,omitempty"`
 	}
 	if !decodeUnlimitedBody(w, r, &req) {
 		return
@@ -115,15 +145,141 @@ func (h *PromosInternalHandler) ServeHTTP(w http.ResponseWriter, r *http.Request
 	if appliesTo == "" {
 		appliesTo = billing.PromoAppliesToUnlimited
 	}
-	if appliesTo != billing.PromoAppliesToUnlimited {
+	switch appliesTo {
+	case billing.PromoAppliesToUnlimited:
+		seats := 1
+		if req.Seats != nil {
+			seats = *req.Seats
+		}
+		res, err := h.deps.Store.ValidateUnlimitedPromo(r.Context(), accountID, req.Code, req.Mode, seats, h.deps.Now())
+		if err != nil {
+			if writePromoError(w, err) {
+				return
+			}
+			if errors.Is(err, billing.ErrPlanInvalidInput) {
+				writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", "Invalid request")
+				return
+			}
+			h.deps.Logger.Warn().Err(err).Str("account_id", accountID).Msg("promo validate failed")
+			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "promos_unavailable", "Could not validate promo code")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"valid":          true,
+			"code":           res.Code,
+			"kind":           res.Kind,
+			"applies_to":     res.AppliesTo,
+			"mode":           res.Mode,
+			"seats":          res.Seats,
+			"subtotal_cents": res.SubtotalCents,
+			"discount_cents": res.DiscountCents,
+			"net_cents":      res.NetCents,
+		})
+	case billing.PromoAppliesToPaygTopUp:
+		depositCredits, err := parsePromoDepositCredits(req.AmountCredits, req.AmountUSD)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", "Invalid deposit amount")
+			return
+		}
+		res, err := h.deps.Store.ValidatePaygPromo(r.Context(), accountID, req.Code, req.Rail, depositCredits, h.deps.Now())
+		if err != nil {
+			if writePromoError(w, err) {
+				return
+			}
+			if errors.Is(err, billing.ErrPlanInvalidInput) {
+				writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", "Invalid request")
+				return
+			}
+			h.deps.Logger.Warn().Err(err).Str("account_id", accountID).Msg("promo payg validate failed")
+			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "promos_unavailable", "Could not validate promo code")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"valid":               true,
+			"code":                res.Code,
+			"kind":                res.Kind,
+			"applies_to":          res.AppliesTo,
+			"rail":                res.Rail,
+			"deposit_credits":     res.DepositCredits,
+			"bonus_credits":       res.BonusCredits,
+			"bonus_bps":           res.BonusBps,
+			"min_deposit_credits": res.MinDepositCredits,
+			"max_bonus_credits":   res.MaxBonusCredits,
+		})
+	default:
+		writePromoError(w, billing.ErrPromoIneligible)
+	}
+}
+
+func parsePromoDepositCredits(amountCredits *int64, amountUSD string) (int64, error) {
+	usd := strings.TrimSpace(amountUSD)
+	if amountCredits != nil && *amountCredits < 0 {
+		return 0, billing.ErrPlanInvalidInput
+	}
+	var parsedUSD int64
+	if usd != "" {
+		var err error
+		parsedUSD, err = billing.ParseUSDC(usd)
+		if err != nil || parsedUSD < 0 {
+			return 0, billing.ErrPlanInvalidInput
+		}
+	}
+	if amountCredits != nil && usd != "" {
+		if *amountCredits != parsedUSD {
+			return 0, billing.ErrPlanInvalidInput
+		}
+		return *amountCredits, nil
+	}
+	if amountCredits != nil {
+		return *amountCredits, nil
+	}
+	if usd != "" {
+		return parsedUSD, nil
+	}
+	return 0, nil
+}
+
+func (h *PromosInternalHandler) claim(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
+		return
+	}
+	accountID, ok := parseAccountIDHeader(w, r)
+	if !ok {
+		return
+	}
+	var req struct {
+		Code string `json:"code"`
+		Rail string `json:"rail"`
+	}
+	if !decodeUnlimitedBody(w, r, &req) {
+		return
+	}
+	rail := strings.ToLower(strings.TrimSpace(req.Rail))
+	now := h.deps.Now().UTC()
+	var baseFromBlock uint64
+	var tronCreatedAtMs int64
+	switch rail {
+	case billing.PromoRailBaseUSDC:
+		if h.deps.CryptoAnchor == nil {
+			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "promos_unavailable", "Base block anchor unavailable")
+			return
+		}
+		blk, err := h.deps.CryptoAnchor.CurrentBaseBlockNumber(r.Context())
+		if err != nil || blk == 0 {
+			h.deps.Logger.Warn().Err(err).Str("account_id", accountID).Msg("promo claim base anchor failed")
+			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "promos_unavailable", "Could not anchor promo claim to Base chain")
+			return
+		}
+		baseFromBlock = blk
+	case billing.PromoRailTronTRC20:
+		tronCreatedAtMs = now.UnixMilli()
+	default:
 		writePromoError(w, billing.ErrPromoIneligible)
 		return
 	}
-	seats := 1
-	if req.Seats != nil {
-		seats = *req.Seats
-	}
-	res, err := h.deps.Store.ValidateUnlimitedPromo(r.Context(), accountID, req.Code, req.Mode, seats, h.deps.Now())
+	claim, err := h.deps.Store.CreateCryptoPromoClaim(r.Context(), accountID, req.Code, rail, baseFromBlock, tronCreatedAtMs, billing.DefaultCryptoPromoClaimTTL, now)
 	if err != nil {
 		if writePromoError(w, err) {
 			return
@@ -132,21 +288,59 @@ func (h *PromosInternalHandler) ServeHTTP(w http.ResponseWriter, r *http.Request
 			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", "Invalid request")
 			return
 		}
-		h.deps.Logger.Warn().Err(err).Str("account_id", accountID).Msg("promo validate failed")
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "promos_unavailable", "Could not validate promo code")
+		h.deps.Logger.Warn().Err(err).Str("account_id", accountID).Msg("promo claim create failed")
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "promos_unavailable", "Could not create promo claim")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"valid":          true,
-		"code":           res.Code,
-		"kind":           res.Kind,
-		"applies_to":     res.AppliesTo,
-		"mode":           res.Mode,
-		"seats":          res.Seats,
-		"subtotal_cents": res.SubtotalCents,
-		"discount_cents": res.DiscountCents,
-		"net_cents":      res.NetCents,
-	})
+	writeJSON(w, http.StatusCreated, claim)
+}
+
+func (h *PromosInternalHandler) active(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
+		return
+	}
+	accountID, ok := parseAccountIDHeader(w, r)
+	if !ok {
+		return
+	}
+	claims, err := h.deps.Store.ListActiveCryptoPromoClaims(r.Context(), accountID, h.deps.Now().UTC())
+	if err != nil {
+		if errors.Is(err, billing.ErrPlanInvalidInput) {
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", "Invalid request")
+			return
+		}
+		h.deps.Logger.Warn().Err(err).Str("account_id", accountID).Msg("promo active list failed")
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "promos_unavailable", "Could not list active promo claims")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"claims": claims})
+}
+
+func (h *PromosInternalHandler) cancelClaim(w http.ResponseWriter, r *http.Request, claimID string) {
+	if r.Method != http.MethodDelete {
+		w.Header().Set("Allow", http.MethodDelete)
+		writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
+		return
+	}
+	accountID, ok := parseAccountIDHeader(w, r)
+	if !ok {
+		return
+	}
+	if err := h.deps.Store.CancelCryptoPromoClaim(r.Context(), accountID, claimID, h.deps.Now().UTC()); err != nil {
+		if writePromoError(w, err) {
+			return
+		}
+		if errors.Is(err, billing.ErrPlanInvalidInput) {
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", "Invalid request")
+			return
+		}
+		h.deps.Logger.Warn().Err(err).Str("account_id", accountID).Str("claim_id", claimID).Msg("promo claim cancel failed")
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "promos_unavailable", "Could not cancel promo claim")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"cancelled": true, "claim_id": claimID})
 }
 
 // PromosAdminDeps injects dependencies for /admin/promos*.
@@ -235,12 +429,16 @@ func (h *PromosAdminHandler) create(w http.ResponseWriter, r *http.Request) {
 		AllowedRails             string `json:"allowed_rails,omitempty"`
 		DiscountBps              int64  `json:"discount_bps,omitempty"`
 		DiscountCents            int64  `json:"discount_cents,omitempty"`
+		BonusBps                 int64  `json:"bonus_bps,omitempty"`
+		BonusCredits             int64  `json:"bonus_credits,omitempty"`
+		MinDepositCredits        int64  `json:"min_deposit_credits,omitempty"`
+		MaxBonusCredits          int64  `json:"max_bonus_credits,omitempty"`
 		MaxRedemptionsTotal      *int64 `json:"max_redemptions_total,omitempty"`
 		MaxRedemptionsPerAccount *int64 `json:"max_redemptions_per_account,omitempty"`
 		StartsAtUTC              string `json:"starts_at_utc,omitempty"`
 		ExpiresAtUTC             string `json:"expires_at_utc,omitempty"`
 		FirstPurchaseOnly        bool   `json:"first_purchase_only,omitempty"`
-		StripeCouponID           string `json:"stripe_coupon_id"`
+		StripeCouponID           string `json:"stripe_coupon_id,omitempty"`
 		PartnerCode              string `json:"partner_code,omitempty"`
 		BlockPartnerSelfRedeem   *bool  `json:"block_partner_self_redeem,omitempty"`
 		Active                   *bool  `json:"active,omitempty"`
@@ -255,6 +453,10 @@ func (h *PromosAdminHandler) create(w http.ResponseWriter, r *http.Request) {
 		AllowedRails:             req.AllowedRails,
 		DiscountBps:              req.DiscountBps,
 		DiscountCents:            req.DiscountCents,
+		BonusBps:                 req.BonusBps,
+		BonusCredits:             req.BonusCredits,
+		MinDepositCredits:        req.MinDepositCredits,
+		MaxBonusCredits:          req.MaxBonusCredits,
 		MaxRedemptionsTotal:      req.MaxRedemptionsTotal,
 		MaxRedemptionsPerAccount: req.MaxRedemptionsPerAccount,
 		StartsAtUTC:              req.StartsAtUTC,
@@ -278,17 +480,19 @@ func (h *PromosAdminHandler) create(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", "Invalid promo code fields")
 		return
 	}
-	if h.deps.CouponVerifier == nil {
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "promos_unavailable", "Stripe coupon verifier unavailable")
-		return
-	}
-	if err := h.deps.CouponVerifier.VerifyUnlimitedPromoCoupon(r.Context(), validated); err != nil {
-		if writePromoError(w, err) {
+	if validated.Kind == billing.PromoKindStripePercentOff || validated.Kind == billing.PromoKindStripeAmountOff {
+		if h.deps.CouponVerifier == nil {
+			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "promos_unavailable", "Stripe coupon verifier unavailable")
 			return
 		}
-		h.deps.Logger.Warn().Err(err).Str("code", validated.Code).Msg("admin promo coupon verification failed")
-		writeError(w, http.StatusBadGateway, "api_error", "stripe_upstream_error", "Could not verify Stripe coupon")
-		return
+		if err := h.deps.CouponVerifier.VerifyUnlimitedPromoCoupon(r.Context(), validated); err != nil {
+			if writePromoError(w, err) {
+				return
+			}
+			h.deps.Logger.Warn().Err(err).Str("code", validated.Code).Msg("admin promo coupon verification failed")
+			writeError(w, http.StatusBadGateway, "api_error", "stripe_upstream_error", "Could not verify Stripe coupon")
+			return
+		}
 	}
 	created, err := h.deps.Store.CreatePromoCode(r.Context(), in, h.deps.Now())
 	if err != nil {

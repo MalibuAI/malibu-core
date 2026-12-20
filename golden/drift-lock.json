@@ -115,9 +115,9 @@
     },
     "billing-settlement": {
       "spec_file": "golden/specs/billing-settlement.spec.json",
-      "spec_sha256": "3ed44cfeeb6f283646b6d292ad7dc497ba3a91dc344d10eba701afaff71c1856",
+      "spec_sha256": "8e08731cd1114dc767762cff355b55b5d39a8b6723b918cec17942f1403390b1",
       "broken_config": "golden/specs/billing-settlement.broken.json",
-      "broken_sha256": "20343bcbb7c0b71e5ec8601ac1415518d5c352d2b6ed64f22463cc282287ba10",
+      "broken_sha256": "6c207415747ea105495ece77f5d8cb55bfabd3d7b6b31087433b68f2705a7ca7",
       "modeled_files": [
         "coordinator/internal/billing/affiliate.go",
         "coordinator/internal/billing/affiliate_wallet.go",

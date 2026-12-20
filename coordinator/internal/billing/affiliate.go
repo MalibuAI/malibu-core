@@ -1028,35 +1028,35 @@ UPDATE affiliate_profiles
 	return prof, err
 }
 
-func maybeGrantReferralFirstDepositBonusTx(ctx context.Context, conn *sql.Conn, cfg config.AffiliateConfig, accountID, payer string, depositCredits int64, now time.Time) (int64, error) {
+func previewReferralFirstDepositBonusTx(ctx context.Context, conn *sql.Conn, cfg config.AffiliateConfig, accountID, payer string, depositCredits int64) (bonus int64, hasEligibleAttr bool, err error) {
 	if !cfg.Enabled || cfg.FirstDepositBonusBps <= 0 || cfg.FirstDepositBonusCap <= 0 || depositCredits <= 0 {
-		return 0, nil
+		return 0, false, nil
 	}
-	var referrerID, code, blockedReason string
+	var referrerID, blockedReason string
 	var granted int
-	err := conn.QueryRowContext(ctx, `
-SELECT referrer_account_id, referral_code, blocked_reason, first_deposit_bonus_granted
+	err = conn.QueryRowContext(ctx, `
+SELECT referrer_account_id, blocked_reason, first_deposit_bonus_granted
   FROM affiliate_attributions
- WHERE referred_account_id = ?`, accountID).Scan(&referrerID, &code, &blockedReason, &granted)
+ WHERE referred_account_id = ?`, accountID).Scan(&referrerID, &blockedReason, &granted)
 	if errors.Is(err, sql.ErrNoRows) {
-		return 0, nil
+		return 0, false, nil
 	}
 	if err != nil {
-		return 0, fmt.Errorf("affiliate: deposit bonus lookup: %w", err)
+		return 0, false, fmt.Errorf("affiliate: deposit bonus lookup: %w", err)
 	}
 	if blockedReason != "" || granted == 1 {
-		return 0, nil
+		return 0, false, nil
 	}
 
-	// Re-check self-referral now that the buyer has funded from a real Base wallet.
+	// Re-check self-referral now that the buyer has funded from a real wallet.
 	reason, err := checkSelfReferralTx(ctx, conn, referrerID, accountID)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	if reason == "" && payer != "" {
 		refWallets, err := accountVerifiedWalletsTx(ctx, conn, referrerID)
 		if err != nil {
-			return 0, err
+			return 0, false, err
 		}
 		if refWallets[strings.ToLower(strings.TrimSpace(payer))] {
 			reason = "shared_deposit_wallet"
@@ -1064,17 +1064,29 @@ SELECT referrer_account_id, referral_code, blocked_reason, first_deposit_bonus_g
 	}
 	if reason != "" {
 		if err := blockAttributionTx(ctx, conn, accountID, reason); err != nil {
-			return 0, err
+			return 0, false, err
 		}
-		return 0, nil
+		return 0, false, nil
 	}
 
-	bonus := mulDivInt64(depositCredits, cfg.FirstDepositBonusBps, 10_000)
+	bonus = mulDivInt64(depositCredits, cfg.FirstDepositBonusBps, 10_000)
 	if bonus > cfg.FirstDepositBonusCap {
 		bonus = cfg.FirstDepositBonusCap
 	}
 	if bonus <= 0 {
-		return 0, nil
+		return 0, false, nil
+	}
+	return bonus, true, nil
+}
+
+func maybeGrantReferralFirstDepositBonusTx(ctx context.Context, conn *sql.Conn, cfg config.AffiliateConfig, accountID, payer string, depositCredits int64, now time.Time) (int64, error) {
+	bonus, eligible, err := previewReferralFirstDepositBonusTx(ctx, conn, cfg, accountID, payer, depositCredits)
+	if err != nil || !eligible || bonus <= 0 {
+		return 0, err
+	}
+	var code string
+	if err := conn.QueryRowContext(ctx, `SELECT referral_code FROM affiliate_attributions WHERE referred_account_id = ?`, accountID).Scan(&code); err != nil {
+		return 0, fmt.Errorf("affiliate: deposit bonus code lookup: %w", err)
 	}
 	metaBytes, _ := json.Marshal(map[string]any{
 		"referral_code":   code,

@@ -297,27 +297,27 @@ func TestGoldenDBTrace_BillingSettlement(t *testing.T) {
 		after = snapshotPrepaidBillingDB(t, store, "", "", intentID, account, fleetReq, routedReq, unit)
 		trace = append(trace, goldenBillingTraceStep{Action: "ClaimDepositIntent", Before: before, After: after})
 
-		// Fleet split hold: 2*unit = 1*unit promo + 1*unit USDC.
+		// Fleet prepaid hold: 1*unit USDC (promo credits are ineligible on Fleet).
 		before = after
-		dec, err := store.AdmitPrepaid(ctx, account, fleetReq, "model-a", 2*unit, true, allowanceTestNow)
+		dec, err := store.AdmitPrepaid(ctx, account, fleetReq, "model-a", unit, true, allowanceTestNow)
 		if err != nil || !dec.Held {
-			t.Fatalf("AdmitPrepaid(split): dec=%+v err=%v", dec, err)
+			t.Fatalf("AdmitPrepaid(usdc): dec=%+v err=%v", dec, err)
 		}
 		after = snapshotPrepaidBillingDB(t, store, "", "", intentID, account, fleetReq, routedReq, unit)
-		trace = append(trace, goldenBillingTraceStep{Action: "AdmitFleetSplitHold", Before: before, After: after})
+		trace = append(trace, goldenBillingTraceStep{Action: "AdmitFleetPrepaidHold", Before: before, After: after})
 
-		// Concurrent routed prepaid hold: 1*unit USDC (remaining promo is 0, remaining USDC is 1*unit).
+		// Concurrent routed split hold: 2*unit = 1*unit promo + 1*unit USDC.
 		before = after
 		rHold, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
 			AccountID: account, RequestID: routedReq, Model: "deepseek-r1", NormalizedModel: "deepseek-r1",
-			Funding: RoutedFundingPrepaid, MaxPromptTokens: 1_000_000, MaxOutputTokens: 0,
+			Funding: RoutedFundingPrepaid, MaxPromptTokens: 1_000_000, MaxOutputTokens: 1_000_000,
 			PromptRatePerMtok: unit, CompletionRateMtok: unit, GlobalMultiplierPPM: 1_000_000, Now: allowanceTestNow,
 		})
 		if err != nil {
 			t.Fatalf("AdmitRoutedHold: %v", err)
 		}
 		after = snapshotPrepaidBillingDB(t, store, "", "", intentID, account, fleetReq, routedReq, unit)
-		trace = append(trace, goldenBillingTraceStep{Action: "AdmitRoutedPrepaidHold", Before: before, After: after})
+		trace = append(trace, goldenBillingTraceStep{Action: "AdmitRoutedSplitHold", Before: before, After: after})
 
 		// Close fleet hold.
 		before = after
@@ -327,16 +327,16 @@ func TestGoldenDBTrace_BillingSettlement(t *testing.T) {
 		after = snapshotPrepaidBillingDB(t, store, "", "", intentID, account, fleetReq, routedReq, unit)
 		trace = append(trace, goldenBillingTraceStep{Action: "CloseFleetHold", Before: before, After: after})
 
-		// Charge fleet split hold with 1*unit gross -> covered completely by promo, releasing 1*unit USDC!
+		// Charge fleet hold -> debits 1*unit USDC.
 		before = after
 		writeAllowanceAttempt(t, reqStore, store, account, fleetReq, "coord_golden_1", 0, "provider-a")
 		if _, err := store.ChargePrepaidHolds(ctx, allowanceTestNow.Add(2*time.Minute), time.Hour); err != nil {
 			t.Fatalf("ChargePrepaidHolds: %v", err)
 		}
 		after = snapshotPrepaidBillingDB(t, store, "", "", intentID, account, fleetReq, routedReq, unit)
-		trace = append(trace, goldenBillingTraceStep{Action: "ChargeFleetSplitHoldPromoOnly", Before: before, After: after})
+		trace = append(trace, goldenBillingTraceStep{Action: "ChargeFleetPrepaidHold", Before: before, After: after})
 
-		// Close routed prepaid hold -> debits 1*unit USDC.
+		// Close routed split hold with 1*unit gross -> covered completely by promo, releasing 1*unit USDC!
 		before = after
 		if _, err := store.CloseRoutedHold(ctx, RoutedCloseInput{
 			HoldID: rHold.HoldID, PromptTokens: 1_000_000, CompletionTokens: 0, Now: allowanceTestNow.Add(2 * time.Minute),
@@ -344,7 +344,7 @@ func TestGoldenDBTrace_BillingSettlement(t *testing.T) {
 			t.Fatalf("CloseRoutedHold: %v", err)
 		}
 		after = snapshotPrepaidBillingDB(t, store, "", "", intentID, account, fleetReq, routedReq, unit)
-		trace = append(trace, goldenBillingTraceStep{Action: "CloseRoutedPrepaidHold", Before: before, After: after})
+		trace = append(trace, goldenBillingTraceStep{Action: "CloseRoutedSplitHoldPromoOnly", Before: before, After: after})
 
 		verifyBillingGoldenTrace(t, "billing-settlement.spec.json", trace)
 	})
@@ -512,23 +512,24 @@ func TestGoldenDBTrace_BillingSettlement(t *testing.T) {
 		verifyBillingGoldenTrace(t, "billing-settlement.spec.json", trace)
 	})
 
-	// Trace 2: x402 payment + full fleet split charge (both promo and USDC debited).
+	// Trace 2: x402 payment + full routed split charge (both promo and USDC debited; Fleet is USDC-only).
 	t.Run("X402Payment_FullSplitCharge", func(t *testing.T) {
-		reqStore, store := newRequestAndBillingStores(t)
+		_, store := newRequestAndBillingStores(t)
 		payer := "0xgoldenpayer"
 		nonce := "golden-nonce-1"
 		account := "acct_golden_x402"
 		fleetReq := "req_golden_x402_1"
+		routedReq := "req_golden_x402_r1"
 		var trace []goldenBillingTraceStep
 
-		before := snapshotPrepaidBillingDB(t, store, payer, nonce, "", account, fleetReq, "", unit)
+		before := snapshotPrepaidBillingDB(t, store, payer, nonce, "", account, fleetReq, routedReq, unit)
 		if err := store.withImmediateTx(ctx, func(conn *sql.Conn) error {
 			_, err := grantPromoCreditsTx(ctx, conn, account, "admin_grant", unit, "golden-promo-2", "{}", allowanceTestNow)
 			return err
 		}); err != nil {
 			t.Fatalf("grantPromoCreditsTx: %v", err)
 		}
-		after := snapshotPrepaidBillingDB(t, store, payer, nonce, "", account, fleetReq, "", unit)
+		after := snapshotPrepaidBillingDB(t, store, payer, nonce, "", account, fleetReq, routedReq, unit)
 		trace = append(trace, goldenBillingTraceStep{Action: "GrantPromoCredit", Before: before, After: after})
 
 		before = after
@@ -536,40 +537,37 @@ func TestGoldenDBTrace_BillingSettlement(t *testing.T) {
 		if _, err := store.BeginPrepaidPayment(ctx, p, allowanceTestNow); err != nil {
 			t.Fatalf("BeginPrepaidPayment: %v", err)
 		}
-		after = snapshotPrepaidBillingDB(t, store, payer, nonce, "", account, fleetReq, "", unit)
+		after = snapshotPrepaidBillingDB(t, store, payer, nonce, "", account, fleetReq, routedReq, unit)
 		trace = append(trace, goldenBillingTraceStep{Action: "BeginPrepaidPayment", Before: before, After: after})
 
 		before = after
 		if err := store.CreditPrepaidPayment(ctx, payer, nonce, "0xgoldentx", allowanceTestNow); err != nil {
 			t.Fatalf("CreditPrepaidPayment: %v", err)
 		}
-		after = snapshotPrepaidBillingDB(t, store, payer, nonce, "", account, fleetReq, "", unit)
+		after = snapshotPrepaidBillingDB(t, store, payer, nonce, "", account, fleetReq, routedReq, unit)
 		trace = append(trace, goldenBillingTraceStep{Action: "CreditPrepaidPayment", Before: before, After: after})
 
 		before = after
-		dec, err := store.AdmitPrepaid(ctx, account, fleetReq, "model-a", 2*unit, true, allowanceTestNow)
-		if err != nil || !dec.Held {
-			t.Fatalf("AdmitPrepaid(split): dec=%+v err=%v", dec, err)
+		rHold, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+			AccountID: account, RequestID: routedReq, Model: "deepseek-r1", NormalizedModel: "deepseek-r1",
+			Funding: RoutedFundingPrepaid, MaxPromptTokens: 1_000_000, MaxOutputTokens: 1_000_000,
+			PromptRatePerMtok: unit, CompletionRateMtok: unit, GlobalMultiplierPPM: 1_000_000, Now: allowanceTestNow,
+		})
+		if err != nil {
+			t.Fatalf("AdmitRoutedHold(split): %v", err)
 		}
-		after = snapshotPrepaidBillingDB(t, store, payer, nonce, "", account, fleetReq, "", unit)
-		trace = append(trace, goldenBillingTraceStep{Action: "AdmitFleetSplitHold", Before: before, After: after})
+		after = snapshotPrepaidBillingDB(t, store, payer, nonce, "", account, fleetReq, routedReq, unit)
+		trace = append(trace, goldenBillingTraceStep{Action: "AdmitRoutedSplitHold", Before: before, After: after})
 
+		// 2*unit gross -> debits 1*unit promo + 1*unit USDC!
 		before = after
-		if err := store.ClosePrepaidHold(ctx, account, fleetReq, allowanceTestNow.Add(time.Second)); err != nil {
-			t.Fatalf("ClosePrepaidHold: %v", err)
+		if _, err := store.CloseRoutedHold(ctx, RoutedCloseInput{
+			HoldID: rHold.HoldID, PromptTokens: 1_000_000, CompletionTokens: 1_000_000, Now: allowanceTestNow.Add(2 * time.Minute),
+		}); err != nil {
+			t.Fatalf("CloseRoutedHold: %v", err)
 		}
-		after = snapshotPrepaidBillingDB(t, store, payer, nonce, "", account, fleetReq, "", unit)
-		trace = append(trace, goldenBillingTraceStep{Action: "CloseFleetHold", Before: before, After: after})
-
-		// 2 attempts -> 2*unit gross -> debits 1*unit promo + 1*unit USDC!
-		before = after
-		writeAllowanceAttempt(t, reqStore, store, account, fleetReq, "coord_x402_1", 0, "provider-a")
-		writeAllowanceAttempt(t, reqStore, store, account, fleetReq, "coord_x402_2", 0, "provider-a")
-		if _, err := store.ChargePrepaidHolds(ctx, allowanceTestNow.Add(2*time.Minute), time.Hour); err != nil {
-			t.Fatalf("ChargePrepaidHolds: %v", err)
-		}
-		after = snapshotPrepaidBillingDB(t, store, payer, nonce, "", account, fleetReq, "", unit)
-		trace = append(trace, goldenBillingTraceStep{Action: "ChargeFleetSplitHold", Before: before, After: after})
+		after = snapshotPrepaidBillingDB(t, store, payer, nonce, "", account, fleetReq, routedReq, unit)
+		trace = append(trace, goldenBillingTraceStep{Action: "CloseRoutedSplitHold", Before: before, After: after})
 
 		verifyBillingGoldenTrace(t, "billing-settlement.spec.json", trace)
 	})
@@ -902,7 +900,7 @@ func TestGoldenDBTrace_BillingSettlement(t *testing.T) {
 		// 2. CreditTronDeposit (first deposit: paid_units 0 -> 1, payment_status none -> credited)
 		before = after
 		tx1 := "1111111111111111111111111111111111111111111111111111111111111111"
-		if _, err := store.CreditTronDeposit(ctx, account, "TSender111111111111111111111111111", addr.TronAddress, tx1, unit, 68_000_100, allowanceTestNow); err != nil {
+		if _, err := store.CreditTronDeposit(ctx, account, "TSender111111111111111111111111111", addr.TronAddress, tx1, unit, 68_000_100, allowanceTestNow.UnixMilli(), allowanceTestNow); err != nil {
 			t.Fatalf("CreditTronDeposit(first): %v", err)
 		}
 		after = snapshotPrepaidBillingDB(t, store, "", "", "", account, fleetReq, routedReq, unit)
@@ -911,7 +909,7 @@ func TestGoldenDBTrace_BillingSettlement(t *testing.T) {
 		// 3. CreditTronDeposit (repeat top-up: paid_units 1 -> 2, payment_status credited -> credited)
 		before = after
 		tx2 := "2222222222222222222222222222222222222222222222222222222222222222"
-		if _, err := store.CreditTronDeposit(ctx, account, "TSender111111111111111111111111111", addr.TronAddress, tx2, unit, 68_000_120, allowanceTestNow.Add(time.Minute)); err != nil {
+		if _, err := store.CreditTronDeposit(ctx, account, "TSender111111111111111111111111111", addr.TronAddress, tx2, unit, 68_000_120, allowanceTestNow.Add(time.Minute).UnixMilli(), allowanceTestNow.Add(time.Minute)); err != nil {
 			t.Fatalf("CreditTronDeposit(repeat): %v", err)
 		}
 		after = snapshotPrepaidBillingDB(t, store, "", "", "", account, fleetReq, routedReq, unit)

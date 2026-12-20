@@ -99,7 +99,7 @@ type TronDepositStore interface {
 	CreditedTronDepositTxIDs(ctx context.Context, txids []string) (map[string]bool, error)
 	RejectedTronDepositTxIDs(ctx context.Context, accountID string, txids []string, currentMinDepositCredits int64) (map[string]bool, error)
 	RecordRejectedTronDepositTx(ctx context.Context, accountID, txidLower, reason string, minDepositCredits int64, now time.Time) error
-	CreditTronDeposit(ctx context.Context, accountID, payerAddr, payToTronAddr, txidLower string, amountCredits int64, blockNumber uint64, now time.Time) (int64, error)
+	CreditTronDeposit(ctx context.Context, accountID, payerAddr, payToTronAddr, txidLower string, amountCredits int64, blockNumber uint64, blockTimestampMs int64, now time.Time) (int64, error)
 }
 
 // BaseHDDepositStore is optionally implemented by billing.Store to manage
@@ -1132,7 +1132,7 @@ func (s *Service) reconcileTronDeposits(ctx context.Context, ts TronDepositStore
 				if !v.final {
 					continue
 				}
-				bonus, crErr := ts.CreditTronDeposit(tronCtx, addr.AccountID, v.fromTronAddr, addr.TronAddress, txid, v.amountCredits, v.blockNumber, s.now().UTC())
+				bonus, crErr := ts.CreditTronDeposit(tronCtx, addr.AccountID, v.fromTronAddr, addr.TronAddress, txid, v.amountCredits, v.blockNumber, v.blockTimestampMs, s.now().UTC())
 				if crErr != nil {
 					if !errors.Is(crErr, billing.ErrDepositTxAlreadyUsed) && ctx.Err() == nil {
 						s.cfg.Logger.Warn().Err(crErr).Str("account_id", addr.AccountID).Str("txid", txid).Msg("tron deposit auto-credit failed; retrying")
@@ -1231,7 +1231,7 @@ func (s *Service) submitTronDepositTx(w http.ResponseWriter, r *http.Request, ac
 		})
 		return
 	}
-	bonus, err := ts.CreditTronDeposit(r.Context(), accountID, v.fromTronAddr, addr.TronAddress, txid, v.amountCredits, v.blockNumber, s.now().UTC())
+	bonus, err := ts.CreditTronDeposit(r.Context(), accountID, v.fromTronAddr, addr.TronAddress, txid, v.amountCredits, v.blockNumber, v.blockTimestampMs, s.now().UTC())
 	if errors.Is(err, billing.ErrDepositTxAlreadyUsed) {
 		writeError(w, http.StatusConflict, "invalid_request_error", "tx_already_credited", "This deposit transaction has already been credited")
 		return
@@ -1662,6 +1662,15 @@ func (s *Service) facilitator(ctx context.Context, action string, body, out any)
 		return fmt.Errorf("facilitator %s: HTTP %d", action, resp.StatusCode)
 	}
 	return nil
+}
+
+// CurrentBaseBlockNumber returns the highest verified Base head block across
+// configured RPC endpoints for anchoring crypto promo claims.
+func (s *Service) CurrentBaseBlockNumber(ctx context.Context) (uint64, error) {
+	if len(s.rpcs) == 0 {
+		return 0, errors.New("no Base RPC endpoint configured")
+	}
+	return paymentStartBlock(ctx, s.rpcs)
 }
 
 func writeJSON(w http.ResponseWriter, status int, body any) {

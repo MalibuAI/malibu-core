@@ -509,9 +509,11 @@ SELECT bound_credits FROM promo_credit_holds
 			balance.PromoHeld -= existingPromoBound
 			bound = 0
 		}
-		fits := boundCredits <= balance.Available() && balance.Available() > 0
-		promoBound := min(boundCredits, balance.PromoAvailable())
-		usdcBound := boundCredits - promoBound
+		// Fleet requests draw strictly from real USDC (promo credits are
+		// ineligible on Fleet so provider payouts can never cash out bonuses).
+		fits := boundCredits <= balance.USDCAvailable() && balance.USDCAvailable() > 0
+		promoBound := int64(0)
+		usdcBound := boundCredits
 		switch {
 		case known && !fits:
 			d.Short = true
@@ -523,8 +525,11 @@ SELECT bound_credits FROM promo_credit_holds
 			}
 			// A charge is never undone: a charged hold opens again for new
 			// ledger rows only and adds their charge to the earlier one.
-			if err := upsertPromoHoldTx(ctx, conn, accountID, requestID, "fleet", promoBound, resetUnbilledClosed, now); err != nil {
-				return err
+			// Only clean up any legacy pre-deploy fleet promo hold on reset.
+			if resetUnbilledClosed && existingPromoBound > 0 {
+				if err := upsertPromoHoldTx(ctx, conn, accountID, requestID, "fleet", 0, true, now); err != nil {
+					return err
+				}
 			}
 			d.Held = true
 			_, err = conn.ExecContext(ctx, `
@@ -555,8 +560,10 @@ UPDATE prepaid_holds SET bound_credits = ?1, created_at_utc = ?2, closed_at_utc 
 		if err != nil {
 			return err
 		}
-		if err := upsertPromoHoldTx(ctx, conn, accountID, requestID, "fleet", promoBound, false, now); err != nil {
-			return err
+		if promoBound > 0 {
+			if err := upsertPromoHoldTx(ctx, conn, accountID, requestID, "fleet", promoBound, false, now); err != nil {
+				return err
+			}
 		}
 		if _, err := conn.ExecContext(ctx, `
 INSERT INTO prepaid_holds (account_id, request_id, model, bound_credits, after_credit_id, status, created_at_utc, process_epoch)

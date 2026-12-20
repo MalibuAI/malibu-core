@@ -219,13 +219,14 @@ func (c *httpTronRPCClient) ListRecentTRC20To(ctx context.Context, tronAddress, 
 }
 
 type tronTransferVerification struct {
-	fromTronAddr  string
-	amountCredits int64
-	blockNumber   uint64
-	confirmations uint64
-	final         bool
-	retryable     bool
-	err           error
+	fromTronAddr     string
+	amountCredits    int64
+	blockNumber      uint64
+	blockTimestampMs int64
+	confirmations    uint64
+	final            bool
+	retryable        bool
+	err              error
 }
 
 // verifyTronTRC20Tx verifies txid across ALL configured Tron RPC endpoints
@@ -262,11 +263,12 @@ func verifyTronTRC20Tx(
 	}
 
 	var (
-		firstOK       bool
-		fromHex20     string
-		amountCredits int64
-		blockNumber   uint64
-		minConfs      uint64
+		firstOK          bool
+		fromHex20        string
+		amountCredits    int64
+		blockNumber      uint64
+		blockTimestampMs int64
+		minConfs         uint64
 	)
 
 	for i, rpc := range rpcs {
@@ -297,13 +299,13 @@ func verifyTronTRC20Tx(
 		}
 		senderHex20, amt, ok := parseTronTRC20Transfer(tx, info, usdtHex20, targetHex20)
 		if i == 0 {
-			firstOK, fromHex20, amountCredits, blockNumber, minConfs = ok, senderHex20, amt, info.BlockNumber, confs
+			firstOK, fromHex20, amountCredits, blockNumber, blockTimestampMs, minConfs = ok, senderHex20, amt, info.BlockNumber, info.BlockTimeStamp, confs
 			continue
 		}
 		if confs < minConfs {
 			minConfs = confs
 		}
-		if ok != firstOK || info.BlockNumber != blockNumber || (ok && (senderHex20 != fromHex20 || amt != amountCredits)) {
+		if ok != firstOK || info.BlockNumber != blockNumber || info.BlockTimeStamp != blockTimestampMs || (ok && (senderHex20 != fromHex20 || amt != amountCredits)) {
 			return tronTransferVerification{
 				blockNumber: blockNumber,
 				final:       false,
@@ -343,12 +345,13 @@ func verifyTronTRC20Tx(
 		}
 	}
 	return tronTransferVerification{
-		fromTronAddr:  fromBase58,
-		amountCredits: amountCredits,
-		blockNumber:   blockNumber,
-		confirmations: minConfs,
-		final:         true,
-		retryable:     false,
+		fromTronAddr:     fromBase58,
+		amountCredits:    amountCredits,
+		blockNumber:      blockNumber,
+		blockTimestampMs: blockTimestampMs,
+		confirmations:    minConfs,
+		final:            true,
+		retryable:        false,
 	}
 }
 

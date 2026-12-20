@@ -147,10 +147,11 @@ func TestAffiliate_PromoSpendOrderMarginCapAndMaturation(t *testing.T) {
 	if refBal.PromoAvailable() != 550_000 || refBal.Available() != 550_000 {
 		t.Fatalf("referrer should hold $0.55 spendable promo credit without ever depositing: %+v", refBal)
 	}
-	// Referrer with $0 paid USDC and $0.55 converted credit can immediately pass AdmitPrepaid!
+	// C5: Fleet admits USDC only; promo-only referrer balance cannot admit Fleet requests
+	// (preventing promo-to-Fleet seller USDC cash-out).
 	dec, err := store.AdmitPrepaid(ctx, "acct_ref", "req_ref_promo", "llama-8b", 300_000, true, now.Add(8*24*time.Hour))
-	if err != nil || !dec.Held || dec.Short {
-		t.Fatalf("referrer promo balance should admit fleet request: dec=%+v err=%v", dec, err)
+	if err != nil || dec.Held || !dec.Short {
+		t.Fatalf("referrer promo-only balance must not admit fleet request (C5): dec=%+v err=%v", dec, err)
 	}
 
 	// 7. Partner vanity claim blocked until 5 active paying referrals.

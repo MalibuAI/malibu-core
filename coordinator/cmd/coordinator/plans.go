@@ -30,9 +30,14 @@ func withPlans(base http.Handler, cfg *config.Config, billingStore *billing.Stor
 
 	mux := http.NewServeMux()
 	mux.Handle(plansapi.PlansPrefix, handler)
+	var cryptoAnchor plansapi.CryptoAnchorProvider
+	if card != nil {
+		cryptoAnchor = card
+	}
 	mux.Handle(plansapi.PromosInternalPrefix, plansapi.NewPromosInternalHandler(plansapi.PromosInternalDeps{
 		GatewayServiceToken: cfg.Auth.GatewayServiceToken,
 		Store:               billingStore,
+		CryptoAnchor:        cryptoAnchor,
 		Logger:              logger.With().Str("subsystem", "promos").Logger(),
 	}))
 	mux.Handle("/", base)

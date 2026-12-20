@@ -1,14 +1,14 @@
 {
   "base_spec": "golden/specs/billing-settlement.spec.json",
-  "bug_description": "Planted defect: ChargeFleetPromoHold forgets to guard fleet_hold_status == 'closed' and fleet_promo_held == 1, allowing a promo hold to be charged twice and overdrawing promo_spent > promo_granted.",
+  "bug_description": "Planted defect: CloseRoutedPromoHold forgets to guard routed_hold_status == 'active' and routed_promo_held == 1, allowing a promo hold to be charged twice and overdrawing promo_spent > promo_granted.",
   "expected_violation": "PromoConservation",
   "override_actions": [
     {
-      "name": "ChargeFleetPromoHold",
-      "guard": "fleet_hold_status in ['closed', 'charged'] and promo_spent < 2",
+      "name": "CloseRoutedPromoHold",
+      "guard": "routed_hold_status in ['active', 'charged'] and promo_spent < 2",
       "updates": {
-        "fleet_hold_status": "'charged'",
-        "fleet_promo_held": "0",
+        "routed_hold_status": "'charged'",
+        "routed_promo_held": "0",
         "promo_spent": "promo_spent + 1"
       }
     }

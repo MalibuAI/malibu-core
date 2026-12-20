@@ -581,7 +581,7 @@ func TestDirectAndTronDepositsPreserveCryptoHeadroom(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetOrCreateTronDepositAddress: %v", err)
 	}
-	if _, err := store.CreditTronDeposit(ctx, "acct_tron_ch", "TSender111111111111111111111111111", addr.TronAddress, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 5_000, 68_000_200, now); err != nil {
+	if _, err := store.CreditTronDeposit(ctx, "acct_tron_ch", "TSender111111111111111111111111111", addr.TronAddress, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 5_000, 68_000_200, now.UnixMilli(), now); err != nil {
 		t.Fatalf("CreditTronDeposit: %v", err)
 	}
 

@@ -107,11 +107,19 @@ func TestRoutedAdmitOfflineSnapshotByLane(t *testing.T) {
 		t.Fatalf("allowance snapshot: %+v err=%v", ah, err)
 	}
 
-	// Promo-only account: prepaid lane but no real deposit, not eligible.
+	// Promo-only account: prepaid lane but no real deposit, not eligible,
+	// and PrepaidAvailableCredits excludes PromoAvailable().
 	grantPromo(t, store, "acct-promo", 2_000_000)
 	ph := admitPrepaidOneToOne(t, store, "acct-promo", "snap-promo", "", 1_000)
-	if ph.OfflineEligible || ph.PrepaidAvailableCredits != 1_999_000 {
+	if ph.OfflineEligible || ph.PrepaidAvailableCredits != 0 {
 		t.Fatalf("promo-only snapshot: %+v", ph)
+	}
+	// Mixed USDC + promo account: PrepaidAvailableCredits reports USDC only.
+	seedPrepaidAccount(t, store, "acct-mix", 5_000_000)
+	grantPromo(t, store, "acct-mix", 2_000_000)
+	mh := admitPrepaidOneToOne(t, store, "acct-mix", "snap-mix", "", 1_000_000)
+	if !mh.OfflineEligible || mh.PrepaidAvailableCredits != 5_000_000 {
+		t.Fatalf("mixed snapshot must exclude promo from PrepaidAvailableCredits: %+v", mh)
 	}
 }
 

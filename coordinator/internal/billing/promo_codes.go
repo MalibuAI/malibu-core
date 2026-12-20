@@ -60,11 +60,15 @@ var (
 const promoCodeTablesDDL = `
 CREATE TABLE IF NOT EXISTS promo_codes (
     code TEXT PRIMARY KEY,
-    kind TEXT NOT NULL CHECK(kind IN ('stripe_percent_off','stripe_amount_off')),
-    applies_to TEXT NOT NULL DEFAULT 'unlimited' CHECK(applies_to IN ('unlimited')),
+    kind TEXT NOT NULL CHECK(kind IN ('stripe_percent_off','stripe_amount_off','bonus_percent','bonus_fixed')),
+    applies_to TEXT NOT NULL DEFAULT 'unlimited' CHECK(applies_to IN ('unlimited','payg_topup')),
     allowed_rails TEXT NOT NULL DEFAULT 'stripe_card',
     discount_bps INTEGER NOT NULL DEFAULT 0 CHECK(discount_bps >= 0 AND discount_bps <= 9000),
     discount_cents INTEGER NOT NULL DEFAULT 0 CHECK(discount_cents >= 0),
+    bonus_bps INTEGER NOT NULL DEFAULT 0,
+    bonus_credits INTEGER NOT NULL DEFAULT 0,
+    min_deposit_credits INTEGER NOT NULL DEFAULT 0,
+    max_bonus_credits INTEGER NOT NULL DEFAULT 0,
     max_redemptions_total INTEGER CHECK(max_redemptions_total IS NULL OR max_redemptions_total > 0),
     max_redemptions_per_account INTEGER NOT NULL DEFAULT 1 CHECK(max_redemptions_per_account >= 1),
     starts_at_utc TEXT NOT NULL DEFAULT '',
@@ -84,7 +88,7 @@ CREATE TABLE IF NOT EXISTS promo_redemptions (
     account_id TEXT NOT NULL,
     rail TEXT NOT NULL DEFAULT 'stripe_card',
     applies_to TEXT NOT NULL DEFAULT 'unlimited',
-    status TEXT NOT NULL CHECK(status IN ('reserved','redeemed','released','voided','clawed_back')),
+    status TEXT NOT NULL CHECK(status IN ('reserved','redeemed','released','voided','clawed_back','superseded_by_referral')),
     idempotency_key TEXT NOT NULL DEFAULT '',
     plan_mode TEXT NOT NULL DEFAULT '',
     plan_seats INTEGER NOT NULL DEFAULT 0,
@@ -94,6 +98,7 @@ CREATE TABLE IF NOT EXISTS promo_redemptions (
     subtotal_cents INTEGER NOT NULL DEFAULT 0,
     discount_cents INTEGER NOT NULL DEFAULT 0,
     net_cents INTEGER NOT NULL DEFAULT 0,
+    bonus_credits INTEGER NOT NULL DEFAULT 0,
     expires_at_utc TEXT NOT NULL DEFAULT '',
     created_at_utc TEXT NOT NULL,
     updated_at_utc TEXT NOT NULL
@@ -116,12 +121,16 @@ type PromoCode struct {
 	AllowedRails             string `json:"allowed_rails"`
 	DiscountBps              int64  `json:"discount_bps"`
 	DiscountCents            int64  `json:"discount_cents"`
+	BonusBps                 int64  `json:"bonus_bps,omitempty"`
+	BonusCredits             int64  `json:"bonus_credits,omitempty"`
+	MinDepositCredits        int64  `json:"min_deposit_credits,omitempty"`
+	MaxBonusCredits          int64  `json:"max_bonus_credits,omitempty"`
 	MaxRedemptionsTotal      *int64 `json:"max_redemptions_total,omitempty"`
 	MaxRedemptionsPerAccount int64  `json:"max_redemptions_per_account"`
 	StartsAtUTC              string `json:"starts_at_utc,omitempty"`
 	ExpiresAtUTC             string `json:"expires_at_utc,omitempty"`
 	FirstPurchaseOnly        bool   `json:"first_purchase_only"`
-	StripeCouponID           string `json:"stripe_coupon_id"`
+	StripeCouponID           string `json:"stripe_coupon_id,omitempty"`
 	PartnerCode              string `json:"partner_code,omitempty"`
 	BlockPartnerSelfRedeem   bool   `json:"block_partner_self_redeem"`
 	Active                   bool   `json:"active"`
@@ -137,6 +146,10 @@ type CreatePromoCodeInput struct {
 	AllowedRails             string
 	DiscountBps              int64
 	DiscountCents            int64
+	BonusBps                 int64
+	BonusCredits             int64
+	MinDepositCredits        int64
+	MaxBonusCredits          int64
 	MaxRedemptionsTotal      *int64
 	MaxRedemptionsPerAccount *int64
 	StartsAtUTC              string
@@ -190,6 +203,7 @@ type PromoCodeReportRow struct {
 	GrossCents    int64  `json:"gross_cents"`
 	DiscountCents int64  `json:"discount_cents"`
 	NetCashCents  int64  `json:"net_cash_cents"`
+	BonusCredits  int64  `json:"bonus_credits"`
 }
 
 // NormalizePromoCode trims and uppercases a raw promo code.
@@ -201,7 +215,7 @@ func (s *Store) ensurePromoCodeTables(ctx context.Context) error {
 	if _, err := s.db.ExecContext(ctx, promoCodeTablesDDL); err != nil {
 		return fmt.Errorf("promo: ensure tables: %w", err)
 	}
-	return nil
+	return s.ensurePaygPromoSchema(ctx)
 }
 
 // ComputeUnlimitedPromoDiscount computes (subtotal, discount, net) in USD cents
@@ -265,7 +279,9 @@ func scanPromoCode(row interface{ Scan(dest ...any) error }) (PromoCode, error) 
 	var firstPurchase, blockSelf, active int
 	err := row.Scan(
 		&p.Code, &p.Kind, &p.AppliesTo, &p.AllowedRails,
-		&p.DiscountBps, &p.DiscountCents, &maxTotal, &p.MaxRedemptionsPerAccount,
+		&p.DiscountBps, &p.DiscountCents,
+		&p.BonusBps, &p.BonusCredits, &p.MinDepositCredits, &p.MaxBonusCredits,
+		&maxTotal, &p.MaxRedemptionsPerAccount,
 		&p.StartsAtUTC, &p.ExpiresAtUTC, &firstPurchase, &p.StripeCouponID,
 		&p.PartnerCode, &blockSelf, &active, &p.CreatedAtUTC, &p.UpdatedAtUTC,
 	)
@@ -282,7 +298,7 @@ func scanPromoCode(row interface{ Scan(dest ...any) error }) (PromoCode, error) 
 	return p, nil
 }
 
-const promoCodeSelectCols = `code, kind, applies_to, allowed_rails, discount_bps, discount_cents, max_redemptions_total, max_redemptions_per_account, starts_at_utc, expires_at_utc, first_purchase_only, stripe_coupon_id, partner_code, block_partner_self_redeem, active, created_at_utc, updated_at_utc`
+const promoCodeSelectCols = `code, kind, applies_to, allowed_rails, discount_bps, discount_cents, bonus_bps, bonus_credits, min_deposit_credits, max_bonus_credits, max_redemptions_total, max_redemptions_per_account, starts_at_utc, expires_at_utc, first_purchase_only, stripe_coupon_id, partner_code, block_partner_self_redeem, active, created_at_utc, updated_at_utc`
 
 func getPromoCodeTx(ctx context.Context, q allowanceDB, code string) (PromoCode, bool, error) {
 	norm := NormalizePromoCode(code)
@@ -803,42 +819,79 @@ func ValidateCreatePromoCodeInput(in CreatePromoCodeInput) (PromoCode, error) {
 	if appliesTo == "" {
 		appliesTo = PromoAppliesToUnlimited
 	}
-	if appliesTo != PromoAppliesToUnlimited {
+	if appliesTo != PromoAppliesToUnlimited && appliesTo != PromoAppliesToPaygTopUp {
 		return PromoCode{}, ErrPromoIneligible
 	}
-	allowedRails := strings.ToLower(strings.TrimSpace(in.AllowedRails))
-	if allowedRails == "" {
-		allowedRails = PromoRailStripeCard
+	allowedRails, err := normalizeAllowedRailsStrict(in.AllowedRails, appliesTo)
+	if err != nil {
+		return PromoCode{}, err
 	}
-	if !promoRailAllowed(allowedRails, PromoRailStripeCard) {
-		return PromoCode{}, ErrPromoIneligible
-	}
-	couponID := strings.TrimSpace(in.StripeCouponID)
-	if couponID == "" || !validUnlimitedStripeID(couponID) {
-		return PromoCode{}, ErrPlanInvalidInput
-	}
-	if kind == PromoKindStripePercentOff {
-		if in.DiscountCents != 0 || in.DiscountBps < 100 || in.DiscountBps > UnlimitedPromoMaxDiscountBps || in.DiscountBps%100 != 0 {
-			return PromoCode{}, ErrPromoDiscountOutOfBounds
+	var (
+		couponID                                     string
+		discountBps, discountCents                   int64
+		bonusBps, bonusCredits, minDeposit, maxBonus int64
+	)
+	switch appliesTo {
+	case PromoAppliesToUnlimited:
+		couponID = strings.TrimSpace(in.StripeCouponID)
+		if couponID == "" || !validUnlimitedStripeID(couponID) {
+			return PromoCode{}, ErrPlanInvalidInput
 		}
-		// Ensure even 1-seat monthly stays >= $2.00.
-		probe := PromoCode{Kind: kind, AppliesTo: appliesTo, AllowedRails: allowedRails, DiscountBps: in.DiscountBps}
-		if _, _, _, err := ComputeUnlimitedPromoDiscount(probe, UnlimitedModeMonthly, 1); err != nil {
-			return PromoCode{}, err
+		if in.BonusBps != 0 || in.BonusCredits != 0 || in.MinDepositCredits != 0 || in.MaxBonusCredits != 0 {
+			return PromoCode{}, ErrPlanInvalidInput
 		}
-	} else if kind == PromoKindStripeAmountOff {
-		if in.DiscountBps != 0 || in.DiscountCents <= 0 {
-			return PromoCode{}, ErrPromoDiscountOutOfBounds
+		discountBps, discountCents = in.DiscountBps, in.DiscountCents
+		if kind == PromoKindStripePercentOff {
+			if discountCents != 0 || discountBps < 100 || discountBps > UnlimitedPromoMaxDiscountBps || discountBps%100 != 0 {
+				return PromoCode{}, ErrPromoDiscountOutOfBounds
+			}
+			// Ensure even 1-seat monthly stays >= $2.00.
+			probe := PromoCode{Kind: kind, AppliesTo: appliesTo, AllowedRails: allowedRails, DiscountBps: discountBps}
+			if _, _, _, err := ComputeUnlimitedPromoDiscount(probe, UnlimitedModeMonthly, 1); err != nil {
+				return PromoCode{}, err
+			}
+		} else if kind == PromoKindStripeAmountOff {
+			if discountBps != 0 || discountCents <= 0 {
+				return PromoCode{}, ErrPromoDiscountOutOfBounds
+			}
+			// Ensure 1-seat monthly stays <= 90% off and >= $2.00 net.
+			probe := PromoCode{Kind: kind, AppliesTo: appliesTo, AllowedRails: allowedRails, DiscountCents: discountCents}
+			if _, _, _, err := ComputeUnlimitedPromoDiscount(probe, UnlimitedModeMonthly, 1); err != nil {
+				return PromoCode{}, err
+			}
+		} else {
+			return PromoCode{}, ErrPromoIneligible
 		}
-		// Ensure 1-seat monthly stays <= 90% off and >= $2.00 net.
-		// Phase 1 applies_to='unlimited' spans both monthly ($29) and annual ($290),
-		// so fixed amount_off coupons are bounded against the 1-seat monthly price.
-		probe := PromoCode{Kind: kind, AppliesTo: appliesTo, AllowedRails: allowedRails, DiscountCents: in.DiscountCents}
-		if _, _, _, err := ComputeUnlimitedPromoDiscount(probe, UnlimitedModeMonthly, 1); err != nil {
-			return PromoCode{}, err
+	case PromoAppliesToPaygTopUp:
+		if strings.TrimSpace(in.StripeCouponID) != "" || in.DiscountBps != 0 || in.DiscountCents != 0 {
+			return PromoCode{}, ErrPlanInvalidInput
 		}
-	} else {
-		return PromoCode{}, ErrPromoIneligible
+		if in.MinDepositCredits < 0 || in.MaxBonusCredits < 0 {
+			return PromoCode{}, ErrPlanInvalidInput
+		}
+		minDeposit = in.MinDepositCredits
+		switch kind {
+		case PromoKindBonusPercent:
+			if in.BonusCredits != 0 || in.BonusBps <= 0 || in.BonusBps > PaygPromoMaxBonusBps || in.MaxBonusCredits <= 0 {
+				return PromoCode{}, ErrPromoDiscountOutOfBounds
+			}
+			bonusBps = in.BonusBps
+			maxBonus = in.MaxBonusCredits
+		case PromoKindBonusFixed:
+			if in.BonusBps != 0 || in.BonusCredits <= 0 || minDeposit <= 0 || in.BonusCredits > minDeposit {
+				return PromoCode{}, ErrPromoDiscountOutOfBounds
+			}
+			bonusCredits = in.BonusCredits
+			maxBonus = in.MaxBonusCredits
+			if maxBonus == 0 {
+				maxBonus = bonusCredits
+			}
+			if maxBonus < bonusCredits {
+				return PromoCode{}, ErrPromoDiscountOutOfBounds
+			}
+		default:
+			return PromoCode{}, ErrPromoIneligible
+		}
 	}
 	if in.MaxRedemptionsTotal != nil && *in.MaxRedemptionsTotal <= 0 {
 		return PromoCode{}, ErrPlanInvalidInput
@@ -853,7 +906,6 @@ func ValidateCreatePromoCodeInput(in CreatePromoCodeInput) (PromoCode, error) {
 	startsAt := strings.TrimSpace(in.StartsAtUTC)
 	expiresAt := strings.TrimSpace(in.ExpiresAtUTC)
 	var stTime, exTime time.Time
-	var err error
 	if startsAt != "" {
 		stTime, err = time.Parse(time.RFC3339, startsAt)
 		if err != nil {
@@ -893,8 +945,12 @@ func ValidateCreatePromoCodeInput(in CreatePromoCodeInput) (PromoCode, error) {
 		Kind:                     kind,
 		AppliesTo:                appliesTo,
 		AllowedRails:             allowedRails,
-		DiscountBps:              in.DiscountBps,
-		DiscountCents:            in.DiscountCents,
+		DiscountBps:              discountBps,
+		DiscountCents:            discountCents,
+		BonusBps:                 bonusBps,
+		BonusCredits:             bonusCredits,
+		MinDepositCredits:        minDeposit,
+		MaxBonusCredits:          maxBonus,
 		MaxRedemptionsTotal:      maxTotalCopy,
 		MaxRedemptionsPerAccount: maxPerAcct,
 		StartsAtUTC:              startsAt,
@@ -907,7 +963,7 @@ func ValidateCreatePromoCodeInput(in CreatePromoCodeInput) (PromoCode, error) {
 	}, nil
 }
 
-// CreatePromoCode creates a new Unlimited Stripe promo code definition.
+// CreatePromoCode creates a new Unlimited Stripe or PAYG crypto promo code definition.
 func (s *Store) CreatePromoCode(ctx context.Context, in CreatePromoCodeInput, now time.Time) (PromoCode, error) {
 	v, err := ValidateCreatePromoCodeInput(in)
 	if err != nil {
@@ -932,8 +988,8 @@ func (s *Store) CreatePromoCode(ctx context.Context, in CreatePromoCodeInput, no
 	nowStr := utcNow(now).Format(promoTSFmt)
 	var out PromoCode
 	err = s.withImmediateTx(ctx, func(conn *sql.Conn) error {
-		_, err := conn.ExecContext(ctx, `INSERT INTO promo_codes (code, kind, applies_to, allowed_rails, discount_bps, discount_cents, max_redemptions_total, max_redemptions_per_account, starts_at_utc, expires_at_utc, first_purchase_only, stripe_coupon_id, partner_code, block_partner_self_redeem, active, created_at_utc, updated_at_utc) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-			v.Code, v.Kind, v.AppliesTo, v.AllowedRails, v.DiscountBps, v.DiscountCents, maxTotalArg, v.MaxRedemptionsPerAccount, v.StartsAtUTC, v.ExpiresAtUTC, firstOnly, v.StripeCouponID, v.PartnerCode, blockSelf, active, nowStr, nowStr)
+		_, err := conn.ExecContext(ctx, `INSERT INTO promo_codes (code, kind, applies_to, allowed_rails, discount_bps, discount_cents, bonus_bps, bonus_credits, min_deposit_credits, max_bonus_credits, max_redemptions_total, max_redemptions_per_account, starts_at_utc, expires_at_utc, first_purchase_only, stripe_coupon_id, partner_code, block_partner_self_redeem, active, created_at_utc, updated_at_utc) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			v.Code, v.Kind, v.AppliesTo, v.AllowedRails, v.DiscountBps, v.DiscountCents, v.BonusBps, v.BonusCredits, v.MinDepositCredits, v.MaxBonusCredits, maxTotalArg, v.MaxRedemptionsPerAccount, v.StartsAtUTC, v.ExpiresAtUTC, firstOnly, v.StripeCouponID, v.PartnerCode, blockSelf, active, nowStr, nowStr)
 		if err != nil {
 			if isSQLiteUniqueConstraint(err) {
 				return ErrPromoDuplicate
@@ -1015,7 +1071,8 @@ SELECT
     COALESCE(SUM(CASE WHEN r.status = 'clawed_back' THEN 1 ELSE 0 END), 0) AS clawed_back,
     COALESCE(SUM(CASE WHEN r.status = 'redeemed' THEN r.subtotal_cents ELSE 0 END), 0) AS gross_cents,
     COALESCE(SUM(CASE WHEN r.status = 'redeemed' THEN r.discount_cents ELSE 0 END), 0) AS discount_cents,
-    COALESCE(SUM(CASE WHEN r.status = 'redeemed' THEN r.net_cents ELSE 0 END), 0) AS net_cash_cents
+    COALESCE(SUM(CASE WHEN r.status = 'redeemed' THEN r.net_cents ELSE 0 END), 0) AS net_cash_cents,
+    COALESCE(SUM(CASE WHEN r.status = 'redeemed' THEN r.bonus_credits ELSE 0 END), 0) AS bonus_credits
 FROM promo_codes p
 LEFT JOIN promo_redemptions r ON r.promo_code = p.code
 GROUP BY p.code, p.kind, p.active
@@ -1028,7 +1085,7 @@ ORDER BY p.created_at_utc DESC, p.code ASC`, nowStr)
 	for rows.Next() {
 		var row PromoCodeReportRow
 		var active int
-		if err := rows.Scan(&row.Code, &row.Kind, &active, &row.Redemptions, &row.Reserved, &row.Voided, &row.ClawedBack, &row.GrossCents, &row.DiscountCents, &row.NetCashCents); err != nil {
+		if err := rows.Scan(&row.Code, &row.Kind, &active, &row.Redemptions, &row.Reserved, &row.Voided, &row.ClawedBack, &row.GrossCents, &row.DiscountCents, &row.NetCashCents, &row.BonusCredits); err != nil {
 			return nil, fmt.Errorf("promo: report scan: %w", err)
 		}
 		row.Active = active != 0

@@ -384,21 +384,23 @@ func (Store) Sales(ctx context.Context, q ReadDB, p salesParams) (map[string]any
 			// salesTopAccountsDays, recent payments are the latest N of all time.
 			"top_accounts_days":     salesTopAccountsDays,
 			"recent_payments_limit": salesRecentLimit,
-			"refunds_dated_by":      "latest_refund",
+			// PAYG Stripe refunds are dated to updated_at_utc (latest refund);
+			// Unlimited subscription refunds are dated to revocation created_at_utc.
+			"refunds_dated_by": "latest_refund",
 		},
 		"spend_truncated":       spendTruncated,
 		"daily_spend_truncated": dailySpendTruncated,
-		"excluded_accounts": len(p.exclude),
-		"balances":          firstOrNil(balances),
-		"daily_payments":    daily,
-		"daily_refunds":     refunds,
-		"daily_spend":       dailySpend,
-		"new_payers":        newPayers,
-		"recent_payments":   recent,
-		"top_accounts":      top,
-		"disputes":          disputes,
-		"plans":             plans,
-		"hourly_spend":      spend,
+		"excluded_accounts":     len(p.exclude),
+		"balances":              firstOrNil(balances),
+		"daily_payments":        daily,
+		"daily_refunds":         refunds,
+		"daily_spend":           dailySpend,
+		"new_payers":            newPayers,
+		"recent_payments":       recent,
+		"top_accounts":          top,
+		"disputes":              disputes,
+		"plans":                 plans,
+		"hourly_spend":          spend,
 	}, nil
 }
 

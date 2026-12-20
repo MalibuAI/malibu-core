@@ -38,8 +38,20 @@ class CheckEnvFileTest(unittest.TestCase):
 
     def test_prod_compose_names_include_support(self):
         req, _ = mod.check((ROOT / "deploy/tee/docker-compose.prod.yaml").read_text(), "")
-        for n in ("MALIBU_SUPPORT_WEBHOOK_URL", "MALIBU_SUPPORT_WEBHOOK_SECRET", "MALIBU_SUPPORT_AGENT_TOKEN"):
+        for n in (
+            "MALIBU_SUPPORT_WEBHOOK_URL",
+            "MALIBU_SUPPORT_WEBHOOK_SECRET",
+            "MALIBU_SUPPORT_AGENT_TOKEN",
+            "MALIBU_SUPPORT_APPROVER_TOKEN",
+        ):
             self.assertIn(n, req)
+
+    def test_approver_token_min_bytes(self):
+        compose = "a: ${MALIBU_SUPPORT_APPROVER_TOKEN:?required}\n"
+        _, errs = mod.check(compose, "MALIBU_SUPPORT_APPROVER_TOKEN=short\n")
+        self.assertEqual(len(errs), 1)
+        _, errs = mod.check(compose, f"MALIBU_SUPPORT_APPROVER_TOKEN={TOK}\n")
+        self.assertEqual(errs, [])
 
 
 if __name__ == "__main__":

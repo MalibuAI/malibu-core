@@ -530,6 +530,23 @@ func (s *Service) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 		s.cfg.Logger.Info().Str("event_id", event.ID).Str("dispute_id", obj.ID).Str("status", obj.Status).Msg("stripe dispute closed")
 		writeJSON(w, http.StatusOK, map[string]any{"received": true})
 
+	case "checkout.session.expired":
+		var obj struct {
+			ID   string `json:"id"`
+			Mode string `json:"mode"`
+		}
+		if err := json.Unmarshal(event.Data.Object, &obj); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Malformed checkout.session object")
+			return
+		}
+		if obj.Mode == "subscription" {
+			if res := s.handleUnlimitedCheckoutExpired(r.Context(), event.ID, obj.ID); res.handled {
+				writeUnlimitedEventResult(w, res)
+				return
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"received": true, "ignored": true})
+
 	case "invoice.created", "invoice.paid", "invoice.payment_failed", "customer.subscription.created", "customer.subscription.updated", "customer.subscription.deleted":
 		var obj struct {
 			ID string `json:"id"`

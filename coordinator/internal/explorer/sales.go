@@ -375,6 +375,35 @@ func (Store) Sales(ctx context.Context, q ReadDB, p salesParams) (map[string]any
 			}
 		}
 	}
+	unlimitedDiscountsDaily, err := queryMaps(ctx, q, `
+		SELECT substr(created_at_utc, 1, 10) AS day,
+		       COUNT(*) AS payments,
+		       COALESCE(SUM(CASE WHEN subtotal_cents > 0 THEN subtotal_cents ELSE amount_cents END * 10000), 0) AS gross_before_discount_credits,
+		       COALESCE(SUM(discount_cents * 10000), 0) AS discount_credits,
+		       COALESCE(SUM(amount_cents * 10000), 0) AS net_cash_credits
+		FROM unlimited_subscription_invoices
+		WHERE amount_cents > 0 AND charge_id > 0 AND created_at_utc >= ?`+ex+`
+		GROUP BY 1 ORDER BY 1`, withArgs([]any{sinceDay}, exArgs...)...)
+	if err != nil {
+		return nil, err
+	}
+	var sumGross, sumDiscount, sumNet int64
+	for _, row := range unlimitedDiscountsDaily {
+		if v, ok := row["gross_before_discount_credits"].(int64); ok {
+			sumGross += v
+		}
+		if v, ok := row["discount_credits"].(int64); ok {
+			sumDiscount += v
+		}
+		if v, ok := row["net_cash_credits"].(int64); ok {
+			sumNet += v
+		}
+	}
+	unlimitedDiscountsSummary := map[string]any{
+		"gross_before_discount_credits": sumGross,
+		"discount_credits":              sumDiscount,
+		"net_cash_credits":              sumNet,
+	}
 	return map[string]any{
 		"window": map[string]any{
 			"days": p.days, "since_day_utc": sinceDay,
@@ -388,19 +417,21 @@ func (Store) Sales(ctx context.Context, q ReadDB, p salesParams) (map[string]any
 			// Unlimited subscription refunds are dated to revocation created_at_utc.
 			"refunds_dated_by": "latest_refund",
 		},
-		"spend_truncated":       spendTruncated,
-		"daily_spend_truncated": dailySpendTruncated,
-		"excluded_accounts":     len(p.exclude),
-		"balances":              firstOrNil(balances),
-		"daily_payments":        daily,
-		"daily_refunds":         refunds,
-		"daily_spend":           dailySpend,
-		"new_payers":            newPayers,
-		"recent_payments":       recent,
-		"top_accounts":          top,
-		"disputes":              disputes,
-		"plans":                 plans,
-		"hourly_spend":          spend,
+		"spend_truncated":             spendTruncated,
+		"daily_spend_truncated":       dailySpendTruncated,
+		"excluded_accounts":           len(p.exclude),
+		"balances":                    firstOrNil(balances),
+		"daily_payments":              daily,
+		"daily_refunds":               refunds,
+		"daily_spend":                 dailySpend,
+		"unlimited_discounts_daily":   unlimitedDiscountsDaily,
+		"unlimited_discounts_summary": unlimitedDiscountsSummary,
+		"new_payers":                  newPayers,
+		"recent_payments":             recent,
+		"top_accounts":                top,
+		"disputes":                    disputes,
+		"plans":                       plans,
+		"hourly_spend":                spend,
 	}, nil
 }
 

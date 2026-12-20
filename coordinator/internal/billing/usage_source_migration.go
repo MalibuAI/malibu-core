@@ -94,7 +94,15 @@ func (s *Store) ensureSettlementAttemptOutputUsageSourceVocabulary(ctx context.C
 // contract-13 binary would close them as ordinary prepaid holds (accruing
 // affiliate commission and seller share on unfunded spend, recording no
 // overdraft). Recorded on the first offline hold insert.
-const billingCompatContract = billingCompatContractRoutedOffline
+// 15 = Promo Codes Phase 1: discounted Unlimited subscription invoices store
+// invoice_kind, subtotal_cents, discount_cents and promo_code, and redeem
+// promo_redemptions rows. A contract-14 binary classifies invoices strictly by
+// amount_cents == list price and does not enforce promo redemptions. Recorded
+// lazily on the first discounted invoice, not when the empty tables are created.
+const billingCompatContract = billingCompatContractPromoCodes
+
+// billingCompatContractPromoCodes is contract 15 (Unlimited promo codes).
+const billingCompatContractPromoCodes = 15
 
 // billingCompatContractRoutedOffline is contract 14 (SPEC-005 §2.1d item 6).
 const billingCompatContractRoutedOffline = 14

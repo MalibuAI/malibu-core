@@ -1,7 +1,9 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.158 (2026-12-20, coarse Server-Timing, routed concurrency headers, SSE identity encoding)
+**Version:** 0.9.159 (2026-12-20, Unlimited Plan promo validation route and checkout promo_code)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.54, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.159 (2026-12-20):** Adds `POST /v1/promos/validate` (proxying to coordinator `/internal/promos/validate` with `no-store`, `rejectEphemeralTokensForBilling`, generalized `verifiedSignInGate` returning `403 promo_signin_required` for keyless/instant-signup accounts lacking a recoverable GitHub/Google/wallet identity, 4 KiB body cap, and per-IP 20 RPM + per-account 10 RPM rate limits via `programRateLimiter()`). `POST /v1/plans/unlimited/checkout` passes optional `promo_code` and `Idempotency-Key` through to the coordinator and returns structured `promo_*` errors directly. Deploy coordinator before gateway.
 
 **Change log v0.9.158 (2026-12-20):** Adds coarse latency observability, routed concurrency rate-limit headers, and explicit SSE identity encoding:
 

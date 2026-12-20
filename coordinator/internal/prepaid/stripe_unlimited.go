@@ -3,11 +3,13 @@ package prepaid
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -71,11 +73,16 @@ type UnlimitedCardStore interface {
 	RecordUnlimitedInvoiceRejected(ctx context.Context, in billing.UnlimitedInvoiceInput, now time.Time) error
 	RevokeUnlimitedSubscriptionPayment(ctx context.Context, eventID, eventType, paymentIntentID, reason string, now time.Time) (billing.UnlimitedRevokeResult, error)
 	RecordUnlimitedSubscriptionDispute(ctx context.Context, eventID, disputeID, paymentIntentID string, amountCredits int64, now time.Time) (billing.UnlimitedRevokeResult, error)
+	ReserveUnlimitedPromo(ctx context.Context, accountID, code, mode string, seats int, idempotencyKey string, ttl time.Duration, now time.Time) (billing.PromoReservation, error)
+	BindPromoReservationSession(ctx context.Context, reservationID int64, sessionID string, now time.Time) error
+	ReleasePromoReservation(ctx context.Context, reservationID int64, now time.Time) error
+	ReleasePromoReservationBySession(ctx context.Context, sessionID string, now time.Time) error
 }
 
 // UnlimitedCheckoutRequest is a validated checkout request.
 type UnlimitedCheckoutRequest struct {
 	AccountID, Mode, Src, ReferralCode string
+	PromoCode, IdempotencyKey          string
 	Seats                              int
 	SuccessURL, CancelURL              string
 	// BuyerEmail is the buyer's sign-in email from the gateway, or "". It is
@@ -183,15 +190,50 @@ func formatCentsUSD(c int64) string { return fmt.Sprintf("$%d.%02d", c/100, c%10
 
 // unlimitedRenewalText is the renewal disclosure shown on the Stripe
 // Checkout submit button.
-func unlimitedRenewalText(mode string, seats int) string {
+func unlimitedRenewalText(mode string, seats int, netCents, subtotalCents int64) string {
 	switch mode {
 	case billing.UnlimitedModeTrial:
 		return fmt.Sprintf("You pay %s today for a 24-hour trial. Unless you cancel before it ends, your card is then charged %s every month until you cancel. Cancel any time in Malibu Console.",
 			formatCentsUSD(billing.UnlimitedTrialFeeCents), formatCentsUSD(billing.UnlimitedCardPriceCents(billing.UnlimitedModeMonthly, 1)))
 	case billing.UnlimitedModeAnnual:
+		if netCents > 0 && netCents < subtotalCents {
+			return fmt.Sprintf("Your card is charged %s today, then %s every year until you cancel. Cancel any time in Malibu Console.", formatCentsUSD(netCents), formatCentsUSD(subtotalCents))
+		}
 		return fmt.Sprintf("Your card is charged %s now and every year until you cancel. Cancel any time in Malibu Console.", formatCentsUSD(billing.UnlimitedCardPriceCents(mode, seats)))
 	}
+	if netCents > 0 && netCents < subtotalCents {
+		return fmt.Sprintf("Your card is charged %s today, then %s every month until you cancel. Cancel any time in Malibu Console.", formatCentsUSD(netCents), formatCentsUSD(subtotalCents))
+	}
 	return fmt.Sprintf("Your card is charged %s now and every month until you cancel. Cancel any time in Malibu Console.", formatCentsUSD(billing.UnlimitedCardPriceCents(mode, seats)))
+}
+
+// VerifyUnlimitedPromoCoupon checks that the referenced Stripe coupon exists,
+// is valid, uses duration=once, and matches the promo code's exact discount.
+func (s *Service) VerifyUnlimitedPromoCoupon(ctx context.Context, p billing.PromoCode) error {
+	if s.stripeClient == nil {
+		return ErrUnlimitedCardUnavailable
+	}
+	cp, err := s.stripeClient.RetrieveCoupon(ctx, p.StripeCouponID)
+	if err != nil {
+		return fmt.Errorf("%w: retrieve coupon: %v", ErrStripeUpstream, err)
+	}
+	if !cp.Valid || !strings.EqualFold(cp.Duration, "once") {
+		return billing.ErrPromoInvalid
+	}
+	switch p.Kind {
+	case billing.PromoKindStripePercentOff:
+		wantPct := float64(p.DiscountBps) / 100
+		if cp.AmountOff != 0 || math.Abs(cp.PercentOff-wantPct) > 1e-6 {
+			return billing.ErrPromoDiscountOutOfBounds
+		}
+	case billing.PromoKindStripeAmountOff:
+		if !strings.EqualFold(cp.Currency, "usd") || cp.AmountOff != p.DiscountCents || cp.PercentOff != 0 {
+			return billing.ErrPromoDiscountOutOfBounds
+		}
+	default:
+		return billing.ErrPromoIneligible
+	}
+	return nil
 }
 
 // unlimitedCustomerEmailTimeout bounds the best-effort email fill so a slow
@@ -213,6 +255,33 @@ func (s *Service) fillUnlimitedCustomerEmail(ctx context.Context, accountID, cus
 	}
 }
 
+func scopedUnlimitedCheckoutIdemKey(accountID, rawKey string) string {
+	rawKey = strings.TrimSpace(rawKey)
+	if rawKey == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(accountID + "|" + rawKey))
+	return "unlim-checkout:" + hex.EncodeToString(sum[:16])
+}
+
+func isDefinitiveStripeRejection(err error) bool {
+	var apiErr *stripeAPIError
+	if !errors.As(err, &apiErr) || apiErr == nil {
+		return false
+	}
+	if apiErr.HTTPStatus < 400 || apiErr.HTTPStatus >= 500 {
+		return false
+	}
+	switch apiErr.HTTPStatus {
+	case http.StatusRequestTimeout, http.StatusConflict, http.StatusTooManyRequests:
+		return false
+	}
+	if apiErr.Type == "idempotency_error" || apiErr.Code == "idempotency_error" || apiErr.Code == "idempotency_key_in_use" {
+		return false
+	}
+	return true
+}
+
 // CreateUnlimitedCheckout opens a Stripe Checkout session for an Unlimited
 // card subscription. Ledger refusals come back as billing errors.
 func (s *Service) CreateUnlimitedCheckout(ctx context.Context, req UnlimitedCheckoutRequest) (UnlimitedCheckoutResult, error) {
@@ -223,6 +292,10 @@ func (s *Service) CreateUnlimitedCheckout(ctx context.Context, req UnlimitedChec
 	recurring, trialFee, ok := s.unlimitedPriceIDs(req.Mode)
 	if !ok {
 		return UnlimitedCheckoutResult{}, ErrUnlimitedCardUnavailable
+	}
+	promoCode := billing.NormalizePromoCode(req.PromoCode)
+	if promoCode != "" && req.Mode == billing.UnlimitedModeTrial {
+		return UnlimitedCheckoutResult{}, billing.ErrPromoTrialUnsupported
 	}
 	check, err := us.UnlimitedCheckoutPrecheck(ctx, req.AccountID, req.Mode, req.Seats, s.now().UTC())
 	if err != nil {
@@ -238,29 +311,98 @@ func (s *Service) CreateUnlimitedCheckout(ctx context.Context, req UnlimitedChec
 	if err := s.checkUnlimitedPrice(ctx, recurring, kind); err != nil {
 		return UnlimitedCheckoutResult{}, err
 	}
+	idemKey := scopedUnlimitedCheckoutIdemKey(req.AccountID, req.IdempotencyKey)
+	var resv *billing.PromoReservation
+	releaseResv := func() {
+		if resv != nil && !resv.Reused && resv.CheckoutSessionID == "" {
+			_ = us.ReleasePromoReservation(context.Background(), resv.ID, s.now().UTC())
+		}
+	}
+	if promoCode != "" {
+		r, err := us.ReserveUnlimitedPromo(ctx, req.AccountID, promoCode, req.Mode, req.Seats, idemKey, unlimitedCheckoutSessionTTL, s.now().UTC())
+		if err != nil {
+			return UnlimitedCheckoutResult{}, err
+		}
+		resv = &r
+		if err := s.VerifyUnlimitedPromoCoupon(ctx, billing.PromoCode{
+			Code:           r.Code,
+			Kind:           r.Kind,
+			StripeCouponID: r.StripeCoupon,
+			DiscountBps:    r.DiscountBps,
+			DiscountCents:  r.DiscountCents,
+		}); err != nil {
+			if !errors.Is(err, ErrStripeUpstream) && !errors.Is(err, ErrUnlimitedCardUnavailable) {
+				releaseResv()
+			}
+			return UnlimitedCheckoutResult{}, err
+		}
+	}
 	customerID := check.StripeCustomerID
 	if customerID == "" {
 		created, err := s.stripeClient.CreateCustomer(ctx, req.AccountID)
 		if err != nil {
+			if isDefinitiveStripeRejection(err) {
+				releaseResv()
+			}
 			return UnlimitedCheckoutResult{}, fmt.Errorf("%w: create customer: %v", ErrStripeUpstream, err)
 		}
 		bound, err := ss.BindStripeCustomer(ctx, req.AccountID, created, s.now().UTC())
 		if err != nil {
+			if errors.Is(err, billing.ErrStripeCustomerMismatch) {
+				releaseResv()
+			}
 			return UnlimitedCheckoutResult{}, err
 		}
 		customerID = bound.StripeCustomerID
 	}
 	s.fillUnlimitedCustomerEmail(ctx, req.AccountID, customerID, req.BuyerEmail)
-	sess, err := s.stripeClient.CreateUnlimitedCheckoutSession(ctx, stripeUnlimitedCheckoutReq{
+	expiresAtUnix := s.now().UTC().Add(unlimitedCheckoutSessionTTL).Unix()
+	if resv != nil && resv.ExpiresAtUTC != "" {
+		if exp, parseErr := time.Parse(time.RFC3339Nano, resv.ExpiresAtUTC); parseErr == nil {
+			expiresAtUnix = exp.Unix()
+		}
+	}
+	checkoutReq := stripeUnlimitedCheckoutReq{
 		AccountID: req.AccountID, CustomerID: customerID, Mode: req.Mode, Src: req.Src, ReferralCode: req.ReferralCode,
+		IdempotencyKey:   idemKey,
 		RecurringPriceID: recurring, TrialFeePriceID: trialFee, Seats: req.Seats,
-		SuccessURL: req.SuccessURL, CancelURL: req.CancelURL, RenewalText: unlimitedRenewalText(req.Mode, req.Seats),
-		ExpiresAtUnix: s.now().UTC().Add(unlimitedCheckoutSessionTTL).Unix(),
-	})
+		SuccessURL: req.SuccessURL, CancelURL: req.CancelURL, RenewalText: unlimitedRenewalText(req.Mode, req.Seats, 0, 0),
+		ExpiresAtUnix: expiresAtUnix,
+	}
+	if resv != nil {
+		checkoutReq.PromoCode = resv.Code
+		checkoutReq.StripeCouponID = resv.StripeCoupon
+		checkoutReq.PromoReservationID = strconv.FormatInt(resv.ID, 10)
+		checkoutReq.RenewalText = unlimitedRenewalText(req.Mode, req.Seats, resv.NetCents, resv.SubtotalCents)
+	}
+	sess, err := s.stripeClient.CreateUnlimitedCheckoutSession(ctx, checkoutReq)
 	if err != nil {
+		if isDefinitiveStripeRejection(err) {
+			releaseResv()
+		}
 		return UnlimitedCheckoutResult{}, fmt.Errorf("%w: checkout session: %v", ErrStripeUpstream, err)
 	}
+	if resv != nil {
+		if err := us.BindPromoReservationSession(ctx, resv.ID, sess.ID, s.now().UTC()); err != nil {
+			s.cfg.Logger.Error().Err(err).Int64("reservation_id", resv.ID).Str("session_id", sess.ID).Msg("unlimited checkout: failed to bind promo reservation to session")
+			return UnlimitedCheckoutResult{}, err
+		}
+	}
 	return UnlimitedCheckoutResult{SessionID: sess.ID, URL: sess.URL}, nil
+}
+
+// handleUnlimitedCheckoutExpired releases any promo reservation tied to an
+// expired Stripe Checkout session so abandoned tabs do not consume caps.
+func (s *Service) handleUnlimitedCheckoutExpired(ctx context.Context, eventID, sessionID string) unlimitedEventResult {
+	us, _, ok := s.unlimitedCard()
+	if !ok || strings.TrimSpace(sessionID) == "" {
+		return unlimitedEventResult{}
+	}
+	if err := us.ReleasePromoReservationBySession(ctx, sessionID, s.now().UTC()); err != nil {
+		s.cfg.Logger.Warn().Err(err).Str("event_id", eventID).Str("session_id", sessionID).Msg("unlimited webhook: release promo reservation failed")
+		return unlimitedFail(err)
+	}
+	return unlimitedEventResult{handled: true}
 }
 
 func (s *Service) liveUnlimitedSubscription(ctx context.Context, accountID string) (UnlimitedCardStore, billing.UnlimitedCardSubscription, error) {
@@ -751,13 +893,33 @@ func (s *Service) handleUnlimitedInvoicePaid(ctx context.Context, eventID, invoi
 		s.cfg.Logger.Warn().Str("event_id", eventID).Str("invoice_id", inv.ID).Str("status", inv.Status).Msg("unlimited webhook: invoice not paid yet; retry")
 		return unlimitedFail(errors.New("invoice not paid"))
 	}
+	seatInvoice := inv.BillingReason == "subscription_update"
+	isInitialSub := !seatInvoice && inv.BillingReason == "subscription_create"
+	hasPromoScope := !seatInvoice && (isInitialSub || inv.discountCents() > 0)
+	var promoCode, stripeCouponID string
+	var promoReservationID int64
+	if hasPromoScope {
+		promoCode = strings.TrimSpace(st.Metadata["promo_code"])
+		stripeCouponID = inv.discountCouponID()
+		if rawResID := strings.TrimSpace(st.Metadata["promo_reservation_id"]); rawResID != "" {
+			if parsed, parseErr := strconv.ParseInt(rawResID, 10, 64); parseErr == nil && parsed > 0 {
+				promoReservationID = parsed
+			}
+		}
+	}
+	var referralCode string
+	if isInitialSub {
+		referralCode = strings.TrimSpace(st.Metadata["referral_code"])
+	}
 	in := billing.UnlimitedInvoiceInput{
 		InvoiceID: inv.ID, SubscriptionID: st.ID, AccountID: accountID, CustomerID: inv.Customer,
 		PaymentIntentID: inv.PaymentIntent, CardFingerprint: inv.cardFingerprint(), AmountCents: inv.AmountPaid,
+		SubtotalCents: inv.Subtotal, DiscountCents: inv.discountCents(),
+		PromoCode: promoCode, StripeCouponID: stripeCouponID, PromoReservationID: promoReservationID,
+		ReferralCode: referralCode, ChargeDisputed: inv.chargeDisputed(),
 		SubStatus: st.Status, CheckoutMode: st.Metadata["mode"], BillingReason: inv.BillingReason, TrialEndMs: st.TrialEnd * 1000,
 	}
 	now := s.now().UTC()
-	seatInvoice := inv.BillingReason == "subscription_update"
 	if inv.chargeReversed() {
 		// The payment was refunded or disputed before the ledger saw the
 		// invoice (a dropped or retried event): it never grants, and the
@@ -771,9 +933,13 @@ func (s *Service) handleUnlimitedInvoicePaid(ctx context.Context, eventID, invoi
 	switch {
 	case !strings.EqualFold(inv.Currency, "usd") || inv.Lines.HasMore:
 		reject = "invoice not usable"
+	case seatInvoice && inv.AmountPaid == 0 && inv.discountCents() > 0:
+		reject = "zero-amount discounted invoice forbidden"
 	case seatInvoice:
 		in.Agents = inv.maxQuantity()
 		_, err = us.MintUnlimitedSeatInvoice(ctx, in, now)
+	case inv.AmountPaid == 0 && !seatInvoice && (inv.discountCents() > 0 || (isInitialSub && promoCode != "")):
+		reject = "zero-amount discounted invoice forbidden"
 	case inv.AmountPaid > 0:
 		line, ok := inv.recurringLine()
 		if !ok {

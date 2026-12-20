@@ -21,6 +21,7 @@ import (
 	"net/http/httptrace"
 	"net/netip"
 	"net/url"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -4154,7 +4155,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 					}
 					if failed.httpStatus != 0 && !isRoutedFailoverStatus(failed.httpStatus, multiUpstream) {
 						lastCloseReason = "upstream_rejected"
-						lastHTTPStatus, lastErrType, lastErrCode, lastErrMsg = scrubRoutedUpstreamError(failed.httpStatus)
+						lastHTTPStatus, lastErrType, lastErrCode, lastErrMsg = scrubRoutedUpstreamErrorWithBody(failed.httpStatus, failed.errBody)
 						startIdx = len(targets)
 						break
 					}
@@ -4373,7 +4374,9 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 
 		retryAfter := parseRetryAfterDuration(attemptResp.Header.Get("Retry-After"), s.now().UTC())
 		var errBody []byte
-		if attemptResp.StatusCode == http.StatusServiceUnavailable && isUnlimitedTrafficClass(r.Context()) {
+		if (attemptResp.StatusCode == http.StatusServiceUnavailable && isUnlimitedTrafficClass(r.Context())) ||
+			attemptResp.StatusCode == http.StatusBadRequest ||
+			attemptResp.StatusCode == http.StatusRequestEntityTooLarge {
 			errBody, _ = io.ReadAll(io.LimitReader(attemptResp.Body, 64<<10))
 		} else {
 			_, _ = io.Copy(io.Discard, io.LimitReader(attemptResp.Body, 64<<10))
@@ -4390,7 +4393,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			switch attemptResp.StatusCode {
 			case http.StatusBadRequest, http.StatusRequestEntityTooLarge, http.StatusUnprocessableEntity:
 				lastCloseReason = "upstream_rejected"
-				lastHTTPStatus, lastErrType, lastErrCode, lastErrMsg = scrubRoutedUpstreamError(attemptResp.StatusCode)
+				lastHTTPStatus, lastErrType, lastErrCode, lastErrMsg = scrubRoutedUpstreamErrorWithBody(attemptResp.StatusCode, errBody)
 			default:
 				lastCloseReason = "free_access_unavailable"
 				freeRetryAfter = freeAccessUpstreamRetryAfter(retryAfter)
@@ -4421,8 +4424,9 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			continue
 		}
 
+		hadAnyAttempt = true
 		lastCloseReason = "upstream_rejected"
-		lastHTTPStatus, lastErrType, lastErrCode, lastErrMsg = scrubRoutedUpstreamError(attemptResp.StatusCode)
+		lastHTTPStatus, lastErrType, lastErrCode, lastErrMsg = scrubRoutedUpstreamErrorWithBody(attemptResp.StatusCode, errBody)
 		break
 	}
 
@@ -4829,7 +4833,34 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 	return true
 }
 
+var routedContextCapacityPrefix = regexp.MustCompile(`^This model's maximum context length is ([1-9][0-9]{0,18}) tokens\.`)
+
 func scrubRoutedUpstreamError(statusCode int) (int, string, string, string) {
+	return scrubRoutedUpstreamErrorWithBody(statusCode, nil)
+}
+
+func scrubRoutedUpstreamErrorWithBody(statusCode int, body []byte) (int, string, string, string) {
+	if (statusCode == http.StatusBadRequest || statusCode == http.StatusRequestEntityTooLarge) && len(body) > 0 {
+		var envelope struct {
+			Error map[string]json.RawMessage `json:"error"`
+		}
+		if json.Unmarshal(body, &envelope) == nil {
+			var code string
+			if json.Unmarshal(envelope.Error["code"], &code) == nil &&
+				(code == "context_length_exceeded" || code == "context_exceeds_capacity") {
+				msg := "Request exceeds the model's maximum context length."
+				var raw string
+				if json.Unmarshal(envelope.Error["message"], &raw) == nil {
+					if match := routedContextCapacityPrefix.FindStringSubmatch(raw); match != nil {
+						if n, err := strconv.ParseInt(match[1], 10, 64); err == nil && n > 0 {
+							msg = fmt.Sprintf("This model's maximum context length is %d tokens.", n)
+						}
+					}
+				}
+				return http.StatusBadRequest, "invalid_request_error", "context_length_exceeded", msg
+			}
+		}
+	}
 	if statusCode == http.StatusNotFound {
 		return http.StatusBadGateway, "api_error", "routed_backend_unavailable", "Routed backend endpoint unavailable"
 	}

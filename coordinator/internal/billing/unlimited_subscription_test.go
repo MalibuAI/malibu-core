@@ -1127,6 +1127,62 @@ func TestUnlimitedTrialCarryoverReset(t *testing.T) {
 		}
 	})
 
+	t.Run("large_inflight_trial_hold_above_daily_limit_after_1seat_conversion", func(t *testing.T) {
+		s, ctx, t0 := setupStore(t)
+		acct := "acct_tc_large1s"
+		newTrial(t, s, acct, "sub_tc_l1s", "inv_tcl1s_1", "pi_tcl1s_1", "fp_tcl1s", t0)
+
+		hInflight, err := s.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+			AccountID:           acct,
+			RequestID:           "req_tcl1s_inflight",
+			Model:               s.unlimitedPlanConfig().Model,
+			NormalizedModel:     s.unlimitedPlanConfig().Model,
+			Funding:             RoutedFundingAuto,
+			MaxPromptTokens:     1000,
+			MaxOutputTokens:     9_000_000,
+			PromptRatePerMtok:   100_000,
+			CompletionRateMtok:  400_000,
+			GlobalMultiplierPPM: 1_000_000,
+			Now:                 t0.Add(23 * time.Hour),
+		})
+		ok(t, err)
+
+		paidStart := uDy(t0, 1)
+		uMint(t, s, uInv("inv_tcl1s_2", "sub_tc_l1s", acct, "pi_tcl1s_2", paidStart), paidStart)
+
+		// Close the in-flight trial hold after paidStart with usage exceeding the 1-seat daily limit (8,000,000).
+		_, err = s.CloseRoutedHold(ctx, RoutedCloseInput{
+			HoldID:           hInflight.HoldID,
+			PromptTokens:     1000,
+			CompletionTokens: 9_000_000,
+			Now:              paidStart.Add(2 * time.Minute),
+		})
+		ok(t, err)
+
+		if got := uQ(t, s, `SELECT requests FROM unlimited_usage WHERE account_id=? AND period_start_ms=?`, acct, t0.UnixMilli()); got != 1 {
+			t.Fatalf("expected trial unlimited_usage requests=1, got %d", got)
+		}
+		if got := uQ(t, s, `SELECT fair_use_units FROM unlimited_usage WHERE account_id=? AND period_start_ms=?`, acct, t0.UnixMilli()); got < 9_000_000 {
+			t.Fatalf("expected trial unlimited_usage fair_use_units>=9000000, got %d", got)
+		}
+		if got := uQ(t, s, `SELECT COALESCE(SUM(fair_use_units),0) FROM unlimited_usage_hourly WHERE account_id=?`, acct); got != 0 {
+			t.Fatalf("expected unlimited_usage_hourly=0 after post-conversion large trial close, got %d", got)
+		}
+		if got := uQ(t, s, `SELECT COUNT(*) FROM unlimited_pace WHERE account_id=?`, acct); got != 0 {
+			t.Fatalf("expected unlimited_pace=0 after post-conversion large trial close, got %d", got)
+		}
+		st, err := s.GetUnlimitedStatus(ctx, acct, paidStart.Add(3*time.Minute))
+		ok(t, err)
+		if st.Agents != 1 || st.Lane != UnlimitedLaneFast || st.SlowLane || st.FairUseUnits24h != 0 {
+			t.Fatalf("expected 1-seat paid period in clean fast lane, got %+v", st)
+		}
+		hPaid, err := admitCovered(t, s, acct, "req_tcl1s_paid", paidStart.Add(3*time.Minute))
+		ok(t, err)
+		if !hPaid.UnlimitedApplied || hPaid.UnlimitedLane != UnlimitedLaneFast {
+			t.Fatalf("expected fast-lane 1-seat paid admit, got %+v", hPaid)
+		}
+	})
+
 	t.Run("pre_trial_revoked_future_slice_does_not_block_reset", func(t *testing.T) {
 		s, ctx, t0 := setupStore(t)
 		acct := "acct_tc_pre"
@@ -1269,6 +1325,43 @@ SELECT EXISTS(
      )
 )`,
 				args: []any{"acct_eqp", t0.UnixMilli(), 1, UnlimitedTrialFeeCents},
+			},
+			{
+				name: "prior_paid_lazy",
+				sql: `EXPLAIN QUERY PLAN
+SELECT EXISTS(
+  SELECT 1
+    FROM plan_fee_charges p
+   WHERE p.account_id = ?
+     AND p.tier = 'unlimited'
+     AND p.id <> ?
+     AND p.period_start_ms >= ?
+     AND (p.period_start_ms < ? OR (p.period_start_ms = ? AND EXISTS (SELECT 1 FROM plan_fee_revocations r WHERE r.charge_id = p.id)))
+     AND (p.id > ? OR NOT EXISTS (SELECT 1 FROM plan_fee_revocations r WHERE r.charge_id = p.id))
+     AND NOT EXISTS (
+       SELECT 1 FROM unlimited_subscription_invoices i
+        WHERE ` + unlimitedTrialInvoiceMatchSQL + `
+     )
+)`,
+				args: []any{"acct_eqp", 2, t0.UnixMilli(), uDy(t0, 1).UnixMilli(), uDy(t0, 1).UnixMilli(), 1, UnlimitedTrialFeeCents},
+			},
+			{
+				name: "trial_superseded",
+				sql: `EXPLAIN QUERY PLAN
+SELECT EXISTS(
+  SELECT 1
+    FROM plan_fee_charges p
+   WHERE p.account_id = ?
+     AND p.tier = 'unlimited'
+     AND p.period_start_ms > ?
+     AND p.period_start_ms <= ?
+     AND NOT EXISTS (SELECT 1 FROM plan_fee_revocations r WHERE r.charge_id = p.id)
+     AND NOT EXISTS (
+       SELECT 1 FROM unlimited_subscription_invoices i
+        WHERE ` + unlimitedTrialInvoiceMatchSQL + `
+     )
+)`,
+				args: []any{"acct_eqp", t0.UnixMilli(), uDy(t0, 1).UnixMilli(), UnlimitedTrialFeeCents},
 			},
 		}
 		for _, tc := range queries {

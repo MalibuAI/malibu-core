@@ -150,19 +150,53 @@ func (s *Service) FlushPacedRefusals(ctx context.Context) error {
 	if !ok {
 		return nil
 	}
+	const flushChunkSize = 256
 	entries := make([]billing.UnlimitedPacedBatchEntry, 0, len(buf))
-	for _, e := range buf {
+	keys := make([]pacedBucketKey, 0, len(buf))
+	var totalRefusals int64
+	for k, e := range buf {
+		keys = append(keys, k)
 		entries = append(entries, *e)
+		totalRefusals += e.PacedCount
 	}
 	now := time.Now().UTC()
 	if s.now != nil {
 		now = s.now()
 	}
-	if err := flusher.FlushUnlimitedPacedRefusals(ctx, entries, now); err != nil {
-		s.remergePacedRefusals(buf)
-		s.cfg.Logger.Warn().Err(err).Int("buckets", len(entries)).Msg("flush unlimited paced refusals failed; re-queued")
-		return err
+	var firstErr error
+	var failed map[pacedBucketKey]*billing.UnlimitedPacedBatchEntry
+	for start := 0; start < len(entries); start += flushChunkSize {
+		end := min(start+flushChunkSize, len(entries))
+		if ctx.Err() != nil {
+			if firstErr == nil {
+				firstErr = ctx.Err()
+			}
+			if failed == nil {
+				failed = make(map[pacedBucketKey]*billing.UnlimitedPacedBatchEntry, len(entries)-start)
+			}
+			for _, k := range keys[start:] {
+				failed[k] = buf[k]
+			}
+			break
+		}
+		if err := flusher.FlushUnlimitedPacedRefusals(ctx, entries[start:end], now); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			if failed == nil {
+				failed = make(map[pacedBucketKey]*billing.UnlimitedPacedBatchEntry, len(entries)-start)
+			}
+			for _, k := range keys[start:end] {
+				failed[k] = buf[k]
+			}
+		}
 	}
+	if firstErr != nil {
+		s.remergePacedRefusals(failed)
+		s.cfg.Logger.Warn().Err(firstErr).Int("buckets", len(failed)).Msg("flush unlimited paced refusals failed; re-queued")
+		return firstErr
+	}
+	s.cfg.Logger.Info().Int("buckets", len(entries)).Int64("total_refusals", totalRefusals).Msg("flushed unlimited paced refusals")
 	return nil
 }
 
@@ -482,7 +516,7 @@ func (s *Service) writeAdmitError(w http.ResponseWriter, err error, accountID, r
 			wait = billing.UnlimitedMaxReportedWait
 		}
 		waitMs := wait.Milliseconds()
-		s.cfg.Logger.Info().
+		s.cfg.Logger.Debug().
 			Str("account_id", accountID).
 			Str("request_id", requestID).
 			Int64("retry_after_ms", waitMs).

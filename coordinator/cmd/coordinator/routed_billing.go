@@ -173,14 +173,26 @@ func newRoutedBillingHandler(ctx context.Context, cfg *config.Config, store *bil
 			if stopFlusher != nil {
 				stopFlusher()
 			}
+			waitCtx := drainCtx
+			if waitCtx == nil || waitCtx.Err() != nil {
+				var cancel context.CancelFunc
+				waitCtx, cancel = context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
+			}
 			if flusherDone != nil {
 				select {
 				case <-flusherDone:
-				case <-drainCtx.Done():
-					subLogger.Warn().Msg("unlimited paced refusal flusher timed out at shutdown")
+				default:
+					select {
+					case <-flusherDone:
+					case <-waitCtx.Done():
+						subLogger.Warn().Msg("unlimited paced refusal flusher timed out at shutdown")
+					}
 				}
 			}
-			_ = svc.FlushPacedRefusals(drainCtx)
+			flushCtx, cancelFlush := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancelFlush()
+			_ = svc.FlushPacedRefusals(flushCtx)
 		})
 	}
 	return routedbilling.WithSellerAccounts(svc, cfg.Auth.OperatorKey), drain

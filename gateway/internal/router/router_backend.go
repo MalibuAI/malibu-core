@@ -3938,23 +3938,23 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 	maxPreTokenChunks, maxPreTokenBytes := s.routerBackend.effectivePreTokenLimits()
 
 	var (
-		resp             *http.Response
-		cancelWin        func()
-		endpoint         string
-		servedUpstreamID string
+		resp                *http.Response
+		cancelWin           func()
+		endpoint            string
+		servedUpstreamID    string
 		preTokenRes         *routedPreTokenProbeResult
 		attemptWallStart    = time.Now()
 		attemptHeaderDur    time.Duration
 		hasAttemptHeaderDur bool
 		lastCloseReason     = "upstream_error"
-		lastHTTPStatus   = http.StatusServiceUnavailable
-		lastErrType      = "service_unavailable"
-		lastErrCode      = "routed_backend_unavailable"
-		lastErrMsg       = "Routed backend temporarily unavailable"
-		multiUpstream    = len(targets) > 1
-		hadAnyAttempt    bool
-		skippedCooled    bool
-		startIdx         = 0
+		lastHTTPStatus      = http.StatusServiceUnavailable
+		lastErrType         = "service_unavailable"
+		lastErrCode         = "routed_backend_unavailable"
+		lastErrMsg          = "Routed backend temporarily unavailable"
+		multiUpstream       = len(targets) > 1
+		hadAnyAttempt       bool
+		skippedCooled       bool
+		startIdx            = 0
 		// freeRetryAfter is the relay's wait on a free service refusal.
 		freeRetryAfter time.Duration
 	)
@@ -4535,7 +4535,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		if rlLimit > 0 {
 			setConcurrencyRateLimitHeaders(w, rlLimit, rlRemaining, 0, s.now())
 		}
-		if relayBlindExecutionFor(r) == nil {
+		if shouldEmitServerTiming(r) {
 			setRoutedServerTiming(w.Header(), resp.Header, admitWallMS, attemptHeaderDur.Milliseconds(), elapsed.Milliseconds(), time.Since(reqWallStart).Milliseconds(), hasAttemptHeaderDur)
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -4581,7 +4581,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 	if rlLimit > 0 {
 		setConcurrencyRateLimitHeaders(w, rlLimit, rlRemaining, 0, s.now())
 	}
-	if relayBlindExecutionFor(r) == nil {
+	if shouldEmitServerTiming(r) {
 		setRoutedServerTiming(w.Header(), resp.Header, admitWallMS, attemptHeaderDur.Milliseconds(), preTokenRes.ttft.Milliseconds(), time.Since(reqWallStart).Milliseconds(), hasAttemptHeaderDur)
 	}
 	w.Header().Set("Content-Type", "text/event-stream")

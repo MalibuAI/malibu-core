@@ -3,7 +3,7 @@
   "paths": {
     "buyer-auth": {
       "spec_file": "golden/specs/buyer-auth.spec.json",
-      "spec_sha256": "39f3ac95166bdadc3510f1e4475f9256975ad907da9b7e97fe400f5eae6d3703",
+      "spec_sha256": "f7604bbd766f47b99624ada7c884b625f36a4a8cdffb204202b124b8cdc92f28",
       "broken_config": "golden/specs/buyer-auth.broken.json",
       "broken_sha256": "ef255780de884b7700458cba5be4fe0e70b0db9f7b2d85d03c98223b916e05f8",
       "modeled_files": [
@@ -49,7 +49,7 @@
     },
     "inference-loop": {
       "spec_file": "golden/specs/inference-loop.spec.json",
-      "spec_sha256": "a1545c1aa51001bf0ab7b1e7f5cf03a0ed97165a86e70183b86dffd324b52322",
+      "spec_sha256": "865b77a7a3e0523ed606e29a3978fe1faf097b680fa04ede48ac524c9553c66f",
       "broken_config": "golden/specs/inference-loop.broken.json",
       "broken_sha256": "0ba5b48555a47736c33debbe97ed2f4d5442b17fba102ee49ab0c6e1b8cf7ae8",
       "modeled_files": [
@@ -227,7 +227,7 @@
     },
     "zdr-confinement": {
       "spec_file": "golden/specs/zdr-confinement.spec.json",
-      "spec_sha256": "80683c35ee3f06bf047d065a252f6266b858290ff780c69568dc9673c9bd80b2",
+      "spec_sha256": "fcbbf7aefcd3903e909935b222ab750816b53f2daf062f68e21645dd00825648",
       "broken_config": "golden/specs/zdr-confinement.broken.json",
       "broken_sha256": "d08ebea4787ef04cbca8ed9c0ef500554164781ded750064b913888f4dfcde95",
       "modeled_files": [

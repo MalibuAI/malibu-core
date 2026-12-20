@@ -14,9 +14,45 @@ import (
 	"testing"
 	"time"
 
+	"github.com/augstar/macprovider-ehbp"
 	"github.com/augstar/macprovider-gateway/internal/config"
 	"github.com/augstar/macprovider-gateway/internal/outbound"
 )
+
+func TestShouldEmitServerTimingSuppressesPrivacyEHBPAndRelayBlind(t *testing.T) {
+	if shouldEmitServerTiming(nil) {
+		t.Fatal("nil request must not emit Server-Timing")
+	}
+	plain := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	if !shouldEmitServerTiming(plain) {
+		t.Fatal("plain request should emit Server-Timing")
+	}
+	stdMode := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	stdMode.Header.Set(privacyModeHeader, "standard")
+	if !shouldEmitServerTiming(stdMode) {
+		t.Fatal("standard privacy mode should emit Server-Timing")
+	}
+	privMode := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	privMode.Header.Set(privacyModeHeader, "relay_blind")
+	if shouldEmitServerTiming(privMode) {
+		t.Fatal("non-standard privacy mode request must not emit Server-Timing")
+	}
+	privClass := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	privClass.Header.Set(privacyClassHeader, privacyClassV1)
+	if shouldEmitServerTiming(privClass) {
+		t.Fatal("privacy-class request must not emit Server-Timing")
+	}
+	sealed := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	sealed.Header.Set(ehbp.EncapsulatedKeyHeader, "abc")
+	if shouldEmitServerTiming(sealed) {
+		t.Fatal("EHBP request must not emit Server-Timing")
+	}
+	blind := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	blind = blind.WithContext(context.WithValue(blind.Context(), relayBlindContextKey{}, &relayBlindExecution{}))
+	if shouldEmitServerTiming(blind) {
+		t.Fatal("relay-blind request must not emit Server-Timing")
+	}
+}
 
 func TestOutboundTransportEnforcesHTTP2AndPoolCaps(t *testing.T) {
 	tr := outbound.NewTransport()

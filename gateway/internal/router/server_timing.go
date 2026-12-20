@@ -6,13 +6,36 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/augstar/macprovider-ehbp"
 )
 
 const (
-	relayTimingHeader        = "X-Malibu-Relay-Timing"
-	maxServerTimingMS        = int64(3_600_000)
-	maxRelayTimingTokens     = 8
+	relayTimingHeader    = "X-Malibu-Relay-Timing"
+	maxServerTimingMS    = int64(3_600_000)
+	maxRelayTimingTokens = 8
 )
+
+// shouldEmitServerTiming suppresses Server-Timing on relay-blind, privacy-mode,
+// and EHBP-sealed requests so timing metadata is only attached to plaintext responses.
+func shouldEmitServerTiming(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	if relayBlindExecutionFor(r) != nil {
+		return false
+	}
+	if present, _ := privacyRequested(r); present {
+		return false
+	}
+	if mode := strings.ToLower(strings.TrimSpace(r.Header.Get(privacyModeHeader))); mode != "" && mode != "standard" {
+		return false
+	}
+	if strings.TrimSpace(r.Header.Get(ehbp.EncapsulatedKeyHeader)) != "" {
+		return false
+	}
+	return true
+}
 
 type relayTiming struct {
 	upstreamMS  int64

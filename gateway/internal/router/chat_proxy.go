@@ -1852,7 +1852,7 @@ func (s *Server) forwardNonStreamingChatWithPolicy(w http.ResponseWriter, r *htt
 	}
 	w.Header().Set("Content-Type", contentTypeOrJSON(resp.Header))
 	maybeSetPrivacySuccessHeaders(w, r)
-	if relayBlindExecutionFor(r) == nil {
+	if shouldEmitServerTiming(r) {
 		setFleetServerTiming(w.Header(), timing, s.now())
 	}
 	w.WriteHeader(http.StatusOK)
@@ -1954,7 +1954,7 @@ func (s *Server) forwardStreamingChatWithPolicy(w http.ResponseWriter, r *http.R
 	w.Header().Set("Cache-Control", "no-store, no-cache, no-transform")
 	w.Header().Set("X-Accel-Buffering", "no")
 	maybeSetPrivacySuccessHeaders(w, r)
-	if relayBlindExecutionFor(r) == nil {
+	if shouldEmitServerTiming(r) {
 		setFleetServerTiming(w.Header(), timing, s.now())
 	}
 	w.WriteHeader(http.StatusOK)

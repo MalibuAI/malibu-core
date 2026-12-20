@@ -680,6 +680,11 @@ func (s *Store) MintUnlimitedSubscriptionInvoice(ctx context.Context, in Unlimit
 		if prior {
 			evType = "renew"
 		}
+		if kind != "trial" {
+			if err := resetUnlimitedTrialCarryoverTx(ctx, conn, in.AccountID, in.PeriodStartMs, now.UnixMilli()); err != nil {
+				return err
+			}
+		}
 		for i, sl := range slices {
 			key := "stripe:" + in.InvoiceID
 			if kind == "annual" {

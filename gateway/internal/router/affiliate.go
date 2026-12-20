@@ -25,6 +25,7 @@ const (
 
 	affiliateAccountHeader      = "X-MacProvider-Affiliate-Account-ID"
 	affiliateGitHubHeader       = "X-MacProvider-GitHub-User-ID"
+	affiliateGoogleHeader       = "X-MacProvider-Google-User-ID"
 	internalWalletChainHeader   = "X-MacProvider-Internal-Wallet-Chain"
 	internalWalletAddressHeader = "X-MacProvider-Internal-Wallet-Address"
 
@@ -63,11 +64,30 @@ func (s *Server) lookupGitHubUserIDHeader(ctx context.Context, accountID string)
 	}
 }
 
+func (s *Server) lookupGoogleUserIDHeader(ctx context.Context, accountID string) (string, error) {
+	lookup, ok := s.store.(accountIdentityLookup)
+	if !ok {
+		return "", nil
+	}
+	identity, err := lookup.LookupAccountIdentityByProvider(ctx, accountID, "google")
+	switch {
+	case err == nil:
+		return strings.TrimSpace(identity.ProviderUserID), nil
+	case errors.Is(err, storage.ErrNotFound):
+		return "", nil
+	default:
+		return "", err
+	}
+}
+
 func (s *Server) handleAffiliateProxy(w http.ResponseWriter, r *http.Request) {
 	route := strings.TrimPrefix(r.URL.Path, affiliateProxyPrefix)
 	if route == "click" {
 		s.handlePublicAffiliateClick(w, r)
 		return
+	}
+	if strings.HasPrefix(route, "program/") {
+		setNoStoreHeaders(w.Header())
 	}
 	method := ""
 	switch route {
@@ -91,7 +111,6 @@ func (s *Server) handleAffiliateProxy(w http.ResponseWriter, r *http.Request) {
 	rawQuery := ""
 	maxResultBytes := int64(stakeProxyMaxResult)
 	if strings.HasPrefix(route, "program/") {
-		setNoStoreHeaders(w.Header())
 		decision := s.programRateLimiter().allowPerMinute(validation.AccountID+"|affiliate_program", programRateLimitRPM, s.now())
 		if !decision.Admitted {
 			w.Header().Set("Retry-After", strconv.Itoa(max(decision.RetryAfterSeconds, 1)))
@@ -331,6 +350,10 @@ func (s *Server) buildCoordinatorAccountRequestWithQuery(ctx context.Context, me
 	if err != nil {
 		return nil, fmt.Errorf("%w: github: %v", errAccountIdentityLookup, err)
 	}
+	googleID, err := s.lookupGoogleUserIDHeader(ctx, accountID)
+	if err != nil {
+		return nil, fmt.Errorf("%w: google: %v", errAccountIdentityLookup, err)
+	}
 	walletChain, walletAddress := overrideChain, overrideAddr
 	if walletChain == "" && walletAddress == "" {
 		walletChain, walletAddress, err = s.lookupWalletIdentityHeaders(ctx, accountID)
@@ -350,6 +373,9 @@ func (s *Server) buildCoordinatorAccountRequestWithQuery(ctx context.Context, me
 	upReq.Header.Set(affiliateAccountHeader, accountID)
 	if ghID != "" {
 		upReq.Header.Set(affiliateGitHubHeader, ghID)
+	}
+	if googleID != "" {
+		upReq.Header.Set(affiliateGoogleHeader, googleID)
 	}
 	if walletChain != "" && walletAddress != "" {
 		upReq.Header.Set(internalWalletChainHeader, walletChain)

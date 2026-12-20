@@ -110,3 +110,70 @@ func TestAffiliateProgramRoutes(t *testing.T) {
 		}
 	}
 }
+
+func TestAffiliateGoogleIdentityHeaderSyncAndValidation(t *testing.T) {
+	store := openTestBillingStore(t)
+	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+	affCfg := config.DefaultAffiliateConfig()
+	affCfg.Enabled = true
+	store.SetAffiliateConfig(affCfg)
+
+	h := NewHandler(Deps{
+		GatewayServiceToken: "gw-secret",
+		Store:               store,
+		PartnersEnabled:     true,
+		Now:                 func() time.Time { return now },
+	})
+
+	// Referrer requests dashboard with X-MacProvider-Google-User-ID -> synced.
+	req := httptest.NewRequest(http.MethodGet, "/internal/affiliate/me", nil)
+	req.Header.Set("Authorization", "Bearer gw-secret")
+	req.Header.Set(AccountIDHeader, "acct_gg_ref")
+	req.Header.Set(GoogleUserIDHeader, "google-sub-777")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("referrer /me = %d %s", rec.Code, rec.Body.String())
+	}
+	var me struct {
+		Code string `json:"code"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &me); err != nil || me.Code == "" {
+		t.Fatalf("parse /me: %v %s", err, rec.Body.String())
+	}
+
+	// Buyer with same Google ID tries to attribute -> blocked as self-referral.
+	attrReq := httptest.NewRequest(http.MethodPost, "/internal/affiliate/attribute", strings.NewReader(`{"code":"`+me.Code+`","source":"link"}`))
+	attrReq.Header.Set("Authorization", "Bearer gw-secret")
+	attrReq.Header.Set("Content-Type", "application/json")
+	attrReq.Header.Set(AccountIDHeader, "acct_gg_buyer")
+	attrReq.Header.Set(GoogleUserIDHeader, "google-sub-777")
+	attrRec := httptest.NewRecorder()
+	h.ServeHTTP(attrRec, attrReq)
+	if attrRec.Code != http.StatusForbidden || !strings.Contains(attrRec.Body.String(), "self_referral_blocked") {
+		t.Fatalf("expected self_referral_blocked 403, got %d %s", attrRec.Code, attrRec.Body.String())
+	}
+
+	// Invalid Google ID header returns 400 invalid_google_user_id.
+	badReq := httptest.NewRequest(http.MethodGet, "/internal/affiliate/me", nil)
+	badReq.Header.Set("Authorization", "Bearer gw-secret")
+	badReq.Header.Set(AccountIDHeader, "acct_gg_bad")
+	badReq.Header.Set(GoogleUserIDHeader, "invalid id!")
+	badRec := httptest.NewRecorder()
+	h.ServeHTTP(badRec, badReq)
+	if badRec.Code != http.StatusBadRequest || !strings.Contains(badRec.Body.String(), "invalid_google_user_id") {
+		t.Fatalf("expected invalid_google_user_id 400, got %d %s", badRec.Code, badRec.Body.String())
+	}
+
+	// Duplicate Google ID header returns 400 invalid_google_user_id.
+	dupReq := httptest.NewRequest(http.MethodGet, "/internal/affiliate/me", nil)
+	dupReq.Header.Set("Authorization", "Bearer gw-secret")
+	dupReq.Header.Set(AccountIDHeader, "acct_gg_dup")
+	dupReq.Header.Add(GoogleUserIDHeader, "google-a")
+	dupReq.Header.Add(GoogleUserIDHeader, "google-b")
+	dupRec := httptest.NewRecorder()
+	h.ServeHTTP(dupRec, dupReq)
+	if dupRec.Code != http.StatusBadRequest || !strings.Contains(dupRec.Body.String(), "invalid_google_user_id") {
+		t.Fatalf("expected duplicate invalid_google_user_id 400, got %d %s", dupRec.Code, dupRec.Body.String())
+	}
+}

@@ -28,6 +28,7 @@ const (
 
 	AccountIDHeader     = "X-MacProvider-Affiliate-Account-ID"
 	GitHubUserIDHeader  = "X-MacProvider-GitHub-User-ID"
+	GoogleUserIDHeader  = "X-MacProvider-Google-User-ID"
 	WalletChainHeader   = "X-MacProvider-Internal-Wallet-Chain"
 	WalletAddressHeader = "X-MacProvider-Internal-Wallet-Address"
 )
@@ -124,6 +125,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if !h.syncWalletIdentityHeader(w, r, accountID) {
 			return
 		}
+		if !h.syncGoogleIdentityHeader(w, r, accountID) {
+			return
+		}
 		switch {
 		case route == "attribute" && r.Method == http.MethodPost:
 			h.handleAttribute(w, r, accountID, ghID)
@@ -150,6 +154,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if !h.syncWalletIdentityHeader(w, r, accountID) {
+			return
+		}
+		if !h.syncGoogleIdentityHeader(w, r, accountID) {
 			return
 		}
 		switch route := strings.TrimPrefix(r.URL.Path, PayoutAccountPrefix); {
@@ -203,6 +210,30 @@ func (h *Handler) syncWalletIdentityHeader(w http.ResponseWriter, r *http.Reques
 	}
 	if err := h.deps.Store.SyncAccountWallet(r.Context(), accountID, chain, canonicalAddr, h.deps.Now()); err != nil {
 		writeError(w, http.StatusInternalServerError, "server_error", "wallet_sync_failed", "Could not sync wallet identity")
+		return false
+	}
+	return true
+}
+
+func (h *Handler) syncGoogleIdentityHeader(w http.ResponseWriter, r *http.Request, accountID string) bool {
+	vals := r.Header.Values(GoogleUserIDHeader)
+	if len(vals) == 0 {
+		return true
+	}
+	if len(vals) > 1 {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_google_user_id", "Invalid Google user id")
+		return false
+	}
+	googleID := strings.TrimSpace(vals[0])
+	if googleID == "" {
+		return true
+	}
+	if !accountIDPattern.MatchString(googleID) {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_google_user_id", "Invalid Google user id")
+		return false
+	}
+	if err := h.deps.Store.SyncAccountGoogle(r.Context(), accountID, googleID, h.deps.Now()); err != nil {
+		writeError(w, http.StatusInternalServerError, "server_error", "google_sync_failed", "Could not sync Google identity")
 		return false
 	}
 	return true

@@ -158,9 +158,31 @@ INSERT INTO account_wallet_links (account_id, chain, wallet_address, wallet_key,
 VALUES ('b_prov', 'evm', '0xbbbb', '0xbbbb', ?)`, ts); err != nil {
 		t.Fatal(err)
 	}
+	// Buyer 7: shared Google OAuth ID (MUST flag).
+	ok(t, s.SyncAccountGoogle(ctx, "pa", "google-par-1", now))
+	ok(t, s.SyncAccountGoogle(ctx, "b_google", "google-par-1", now))
+	// Buyer 8: shared paid Unlimited card fingerprint (MUST flag).
+	paPaid := uInv("in_pa_fp", "sub_pa_fp", "pa", "pi_pa_fp", now)
+	paPaid.CardFingerprint = "fp_par_paid"
+	uMint(t, s, paPaid, now)
+	bPaid := uInv("in_b_fp", "sub_b_fp", "b_card_paid", "pi_b_fp", now)
+	bPaid.CardFingerprint = "fp_par_paid"
+	uMint(t, s, bPaid, now)
+	// Buyer 9: partner used card on $1 trial; buyer skipped trial and paid full price with same card (MUST flag).
+	if _, err := s.db.ExecContext(ctx, `
+INSERT INTO unlimited_trial_fingerprints (account_id, stripe_customer_id, card_fingerprint, created_at_utc)
+VALUES ('pa', 'cus_pa_t', 'fp_par_trial', ?)`, ts); err != nil {
+		t.Fatal(err)
+	}
+	bTrialCard := uInv("in_bt_fp", "sub_bt_fp", "b_card_trial", "pi_bt_fp", now)
+	bTrialCard.CardFingerprint = "fp_par_trial"
+	uMint(t, s, bTrialCard, now)
 
-	buyers := []string{"b_clean", "b_gh", "b_wallet", "b_hd_only", "b_hd_verified", "b_prov"}
+	buyers := []string{"b_clean", "b_gh", "b_wallet", "b_hd_only", "b_hd_verified", "b_prov", "b_google", "b_card_paid", "b_card_trial"}
 	for _, b := range buyers {
+		if b == "b_card_paid" || b == "b_card_trial" {
+			continue
+		}
 		pSubRef(t, s, b, "sub_"+b, "botco", now)
 	}
 	pRec(t, s, uMn(now, 1))
@@ -186,9 +208,34 @@ VALUES (?, 'pa', 'botco', 'link', ?, ?, '')`, b, ts, now.Add(30*24*time.Hour).Fo
 	if batchSet["b_clean"] || batchSet["b_hd_only"] {
 		t.Fatalf("clean and Base-HD-omnibus buyers must not be flagged: %+v", batchSet)
 	}
-	for _, flagged := range []string{"b_gh", "b_wallet", "b_hd_verified", "b_prov"} {
+	for _, flagged := range []string{"b_gh", "b_wallet", "b_hd_verified", "b_prov", "b_google", "b_card_paid", "b_card_trial"} {
 		if !batchSet[flagged] {
 			t.Fatalf("expected %s flagged in batchSet: %+v", flagged, batchSet)
 		}
+	}
+
+	// Sub-case: Stripe-only partner with ZERO crypto wallets must still catch
+	// shared Google OAuth ID and shared paid Unlimited card fingerprint (no
+	// wallet short-circuit).
+	pCreate(t, s, "cardco", "pa_card_only", 2000, 365, now)
+	ok(t, s.SyncAccountGoogle(ctx, "pa_card_only", "gg-card-only", now))
+	ok(t, s.SyncAccountGoogle(ctx, "b_co_gg", "gg-card-only", now))
+	pInv := uInv("in_co_pa", "sub_co_pa", "pa_card_only", "pi_co_pa", now)
+	pInv.CardFingerprint = "fp_co_shared"
+	uMint(t, s, pInv, now)
+	bInv := uInv("in_co_b", "sub_co_b", "b_co_fp", "pi_co_b", now)
+	bInv.CardFingerprint = "fp_co_shared"
+	uMint(t, s, bInv, now)
+	coBatch, err := loadPartnerSelfRefSetTx(ctx, s.db, "pa_card_only")
+	ok(t, err)
+	for _, b := range []string{"b_co_gg", "b_co_fp", "b_clean"} {
+		reason, err := checkSelfReferralTx(ctx, s.db, "pa_card_only", b)
+		ok(t, err)
+		if coBatch[b] != (reason != "") {
+			t.Fatalf("card-only parity mismatch for %s: batch=%v single=%v (%q)", b, coBatch[b], reason != "", reason)
+		}
+	}
+	if !coBatch["b_co_gg"] || !coBatch["b_co_fp"] || coBatch["b_clean"] {
+		t.Fatalf("card-only partner self-ref set unexpected: %+v", coBatch)
 	}
 }

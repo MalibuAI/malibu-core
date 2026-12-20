@@ -355,11 +355,10 @@ type PartnerReconcileResult struct {
 // wins, by time) from an unblocked affiliate attribution to the partner
 // account (link) or the referral_code of one of its Unlimited subscriptions
 // (checkout). It is recorded blocked, earning nothing, when it is the partner
-// itself or shares its GitHub identity or a wallet, or when it paid an
+// itself or shares its GitHub identity, Google identity, an Unlimited card
+// fingerprint (trial or paid invoice), or a wallet, or when it paid an
 // Unlimited fee before the attribution time. Rows never change afterwards.
-// Paid Unlimited checkouts record no card fingerprint (only trials do), so a
-// partner paying for its own alt accounts with one card is not caught here;
-// the operator reviews every payout by hand. A code typed at checkout also
+// A code typed at checkout also
 // cannot claim an account that already deposited or has another referrer.
 // Accounts whose first touch belongs to a disabled partner stay unattributed
 // until it is enabled, and an attribution never starts before the partner was
@@ -668,32 +667,68 @@ func collectMapKeys(m map[string]bool) []string {
 }
 
 // loadPartnerSelfRefSetTx builds the exact set of account IDs that share an
-// account, GitHub identity, or wallet with partnerAccount in O(1) batched
-// queries (independent of attributed account count).
+// account, GitHub identity, Google identity, Unlimited card fingerprint (trial
+// or paid invoice), or wallet with partnerAccount in O(1) batched queries
+// (independent of attributed account count).
 func loadPartnerSelfRefSetTx(ctx context.Context, q allowanceDB, partnerAccount string) (map[string]bool, error) {
 	out := map[string]bool{partnerAccount: true}
+	scanAccounts := func(query string, args ...any) error {
+		rows, err := q.QueryContext(ctx, query, args...)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var acct string
+			if err := rows.Scan(&acct); err != nil {
+				return err
+			}
+			out[acct] = true
+		}
+		return rows.Err()
+	}
+
 	var refGH sql.NullInt64
 	if err := q.QueryRowContext(ctx, `SELECT github_user_id FROM account_github_links WHERE account_id = ?`, partnerAccount).Scan(&refGH); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
 	}
 	if refGH.Valid && refGH.Int64 > 0 {
-		rows, err := q.QueryContext(ctx, `SELECT account_id FROM account_github_links WHERE github_user_id = ?`, refGH.Int64)
-		if err != nil {
+		if err := scanAccounts(`SELECT account_id FROM account_github_links WHERE github_user_id = ?`, refGH.Int64); err != nil {
 			return nil, fmt.Errorf("partner: self-ref github: %w", err)
 		}
-		for rows.Next() {
-			var acct string
-			if err := rows.Scan(&acct); err != nil {
-				rows.Close()
-				return nil, err
+	}
+
+	if err := scanAccounts(`
+SELECT DISTINCT b.account_id
+  FROM account_google_links a
+  JOIN account_google_links b ON b.google_user_id = a.google_user_id
+ WHERE a.account_id = ? AND a.google_user_id <> ''`, partnerAccount); err != nil {
+		return nil, fmt.Errorf("partner: self-ref google: %w", err)
+	}
+
+	refCards, err := accountCardFingerprintsTx(ctx, q, partnerAccount)
+	if err != nil {
+		return nil, err
+	}
+	if len(refCards) > 0 {
+		cards := collectMapKeys(refCards)
+		for i := 0; i < len(cards); i += partnerInChunkSize {
+			end := min(i+partnerInChunkSize, len(cards))
+			chunk := cards[i:end]
+			ph := inPlaceholders(len(chunk))
+			args := toAnySlice(chunk)
+			both := make([]any, 0, len(args)*2)
+			both = append(both, args...)
+			both = append(both, args...)
+			if err := scanAccounts(`
+SELECT DISTINCT account_id FROM account_card_fingerprints WHERE card_fingerprint IN (`+ph+`)
+UNION
+SELECT DISTINCT account_id FROM unlimited_trial_fingerprints WHERE card_fingerprint IN (`+ph+`) AND card_fingerprint <> ''`, both...); err != nil {
+				return nil, fmt.Errorf("partner: self-ref card fingerprints: %w", err)
 			}
-			out[acct] = true
-		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
-			return nil, err
 		}
 	}
+
 	refVerified, err := accountVerifiedWalletsTx(ctx, q, partnerAccount)
 	if err != nil {
 		return nil, err
@@ -714,22 +749,6 @@ func loadPartnerSelfRefSetTx(ctx context.Context, q allowanceDB, partnerAccount 
 	}
 	allWallets := collectMapKeys(allMap)
 	verifiedWallets := collectMapKeys(refVerified)
-
-	scanAccounts := func(query string, args ...any) error {
-		rows, err := q.QueryContext(ctx, query, args...)
-		if err != nil {
-			return err
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var acct string
-			if err := rows.Scan(&acct); err != nil {
-				return err
-			}
-			out[acct] = true
-		}
-		return rows.Err()
-	}
 
 	hasOwnership, err := tableExistsTx(ctx, q, "provider_ownership")
 	if err != nil {

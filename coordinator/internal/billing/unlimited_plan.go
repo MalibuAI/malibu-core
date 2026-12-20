@@ -695,6 +695,8 @@ func IsUnlimitedCoveredModel(model, normalizedModel string) bool {
 }
 
 type unlimitedPeriod struct {
+	chargeID       int64
+	idempotencyKey string
 	model          string
 	startMs, endMs int64
 	agents         int
@@ -713,12 +715,12 @@ SELECT COALESCE(MAX(period_end_ms), 0) FROM plan_fee_charges WHERE account_id = 
 		return unlimitedPeriod{}, false, paidThroughMs, nil
 	}
 	err = q.QueryRowContext(ctx, `
-SELECT model, period_start_ms, period_end_ms, agents
+SELECT id, idempotency_key, model, period_start_ms, period_end_ms, agents
   FROM plan_fee_charges
  WHERE account_id = ? AND tier = 'unlimited' AND period_start_ms <= ? AND period_end_ms > ?
    AND `+unrevokedFeeSQL+`
  ORDER BY period_start_ms DESC, id DESC
- LIMIT 1`, accountID, nowMs, nowMs).Scan(&cur.model, &cur.startMs, &cur.endMs, &cur.agents)
+ LIMIT 1`, accountID, nowMs, nowMs).Scan(&cur.chargeID, &cur.idempotencyKey, &cur.model, &cur.startMs, &cur.endMs, &cur.agents)
 	if errors.Is(err, sql.ErrNoRows) {
 		return unlimitedPeriod{}, false, paidThroughMs, nil
 	}
@@ -767,12 +769,25 @@ func unlimitedDailyUsageTx(ctx context.Context, q allowanceDB, accountID string,
 // nothing more is used; otherwise when the oldest counted bucket leaves the
 // window (0 with no usage). An hour bucket b is counted while now < b + 25h.
 func unlimitedDailyWindowTx(ctx context.Context, q allowanceDB, accountID string, nowMs, limit int64) (total, resetMs int64, err error) {
+	return unlimitedDailyWindowAfterTx(ctx, q, accountID, nowMs, limit, -1)
+}
+
+func unlimitedDailyWindowAfterTx(ctx context.Context, q allowanceDB, accountID string, nowMs, limit, afterBucketMs int64) (total, resetMs int64, err error) {
 	cutoffBucketMs := unlimitedHourBucketMs(nowMs - unlimitedRollingDayMs)
-	rows, err := q.QueryContext(ctx, `
+	var rows *sql.Rows
+	if afterBucketMs >= 0 && afterBucketMs >= cutoffBucketMs {
+		rows, err = q.QueryContext(ctx, `
+SELECT hour_bucket_ms, fair_use_units
+  FROM unlimited_usage_hourly
+ WHERE account_id = ? AND hour_bucket_ms > ?
+ ORDER BY hour_bucket_ms`, accountID, afterBucketMs)
+	} else {
+		rows, err = q.QueryContext(ctx, `
 SELECT hour_bucket_ms, fair_use_units
   FROM unlimited_usage_hourly
  WHERE account_id = ? AND hour_bucket_ms >= ?
  ORDER BY hour_bucket_ms`, accountID, cutoffBucketMs)
+	}
 	if err != nil {
 		return 0, 0, fmt.Errorf("unlimited plan: daily usage lookup: %w", err)
 	}
@@ -815,79 +830,171 @@ SELECT hour_bucket_ms, fair_use_units
 	return total, buckets[len(buckets)-1].hour + expireAfter, nil
 }
 
-// resetUnlimitedTrialCarryoverTx clears rolling 24-hour usage buckets and
-// slow-lane pace debt left behind by an unrevoked $1 trial when the account
-// enters its first paid Unlimited period immediately following that trial.
-// Must run inside the caller's BEGIN IMMEDIATE transaction before inserting
-// the newly granted paid plan_fee_charges row(s).
-func resetUnlimitedTrialCarryoverTx(ctx context.Context, conn *sql.Conn, accountID string, periodStartMs, nowMs int64) error {
-	if periodStartMs <= 0 || nowMs < periodStartMs-unlimitedHourMs {
-		return nil
+// unlimitedTrialInvoiceMatchSQL matches a plan_fee_charges alias p against
+// unlimited_subscription_invoices alias i for a $1 trial invoice. Filtering on
+// i.account_id = p.account_id ensures SQLite resolves i through
+// idx_unlimited_sub_invoices_account rather than scanning the invoices table.
+const unlimitedTrialInvoiceMatchSQL = `i.account_id = p.account_id AND i.charge_id = p.id AND (i.invoice_kind = 'trial' OR (i.invoice_kind = '' AND i.amount_cents = ? AND instr(p.idempotency_key, ':seat:') = 0))`
+
+func isUnlimitedTrialChargeTx(ctx context.Context, q allowanceDB, accountID string, chargeID int64, idempotencyKey string) (bool, error) {
+	if chargeID <= 0 {
+		return false, nil
 	}
-	var trialStartMs, trialEndMs int64
-	err := conn.QueryRowContext(ctx, `
-SELECT p.period_start_ms, p.period_end_ms
+	var isTrial int
+	if err := q.QueryRowContext(ctx, `
+SELECT EXISTS(
+  SELECT 1
+    FROM unlimited_subscription_invoices i
+   WHERE i.account_id = ?
+     AND i.charge_id = ?
+     AND (i.invoice_kind = 'trial' OR (i.invoice_kind = '' AND i.amount_cents = ? AND instr(?, ':seat:') = 0))
+)`, accountID, chargeID, UnlimitedTrialFeeCents, idempotencyKey).Scan(&isTrial); err != nil {
+		return false, fmt.Errorf("unlimited plan: trial charge lookup: %w", err)
+	}
+	return isTrial == 1, nil
+}
+
+func eligibleTrialCarryoverResetTx(ctx context.Context, q allowanceDB, accountID string, excludeChargeID, periodStartMs int64) (bool, error) {
+	if periodStartMs <= 0 {
+		return false, nil
+	}
+	var trialChargeID, trialStartMs, trialEndMs int64
+	err := q.QueryRowContext(ctx, `
+SELECT p.id, p.period_start_ms, p.period_end_ms
   FROM plan_fee_charges p
-  JOIN unlimited_subscription_invoices i ON i.charge_id = p.id
+  JOIN unlimited_subscription_invoices i ON `+unlimitedTrialInvoiceMatchSQL+`
  WHERE p.account_id = ?
    AND p.tier = 'unlimited'
-   AND (i.invoice_kind = 'trial' OR (i.invoice_kind = '' AND i.amount_cents = ?))
    AND NOT EXISTS (SELECT 1 FROM plan_fee_revocations r WHERE r.charge_id = p.id)
  ORDER BY p.period_end_ms DESC, p.id DESC
- LIMIT 1`, accountID, UnlimitedTrialFeeCents).Scan(&trialStartMs, &trialEndMs)
+ LIMIT 1`, UnlimitedTrialFeeCents, accountID).Scan(&trialChargeID, &trialStartMs, &trialEndMs)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil
+		return false, nil
 	}
 	if err != nil {
-		return fmt.Errorf("unlimited plan: trial carryover lookup: %w", err)
+		return false, fmt.Errorf("unlimited plan: trial carryover lookup: %w", err)
 	}
 	if trialStartMs >= periodStartMs || trialEndMs <= periodStartMs-(unlimitedRollingDayMs+unlimitedHourMs) {
-		return nil
+		return false, nil
 	}
 	var priorPaid int
-	if err := conn.QueryRowContext(ctx, `
+	if excludeChargeID <= 0 {
+		err = q.QueryRowContext(ctx, `
 SELECT EXISTS(
   SELECT 1
     FROM plan_fee_charges p
    WHERE p.account_id = ?
      AND p.tier = 'unlimited'
      AND p.period_start_ms >= ?
+     AND (p.id > ? OR NOT EXISTS (SELECT 1 FROM plan_fee_revocations r WHERE r.charge_id = p.id))
      AND NOT EXISTS (
        SELECT 1 FROM unlimited_subscription_invoices i
-        WHERE i.charge_id = p.id
-          AND (i.invoice_kind = 'trial' OR (i.invoice_kind = '' AND i.amount_cents = ?))
+        WHERE `+unlimitedTrialInvoiceMatchSQL+`
      )
-)`, accountID, trialStartMs, UnlimitedTrialFeeCents).Scan(&priorPaid); err != nil {
-		return fmt.Errorf("unlimited plan: trial carryover prior paid check: %w", err)
-	}
-	if priorPaid == 1 {
-		return nil
-	}
-	var settledPaid int64
-	err = conn.QueryRowContext(ctx, `
-SELECT COALESCE(fair_use_units, 0) FROM unlimited_usage WHERE account_id = ? AND period_start_ms = ?`,
-		accountID, periodStartMs).Scan(&settledPaid)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return fmt.Errorf("unlimited plan: trial carryover paid usage check: %w", err)
-	}
-	cutBucket := unlimitedHourBucketMs(periodStartMs)
-	if errors.Is(err, sql.ErrNoRows) || settledPaid == 0 {
-		if _, err := conn.ExecContext(ctx, `
-DELETE FROM unlimited_usage_hourly WHERE account_id = ? AND hour_bucket_ms <= ?`,
-			accountID, cutBucket); err != nil {
-			return fmt.Errorf("unlimited plan: clear trial hourly usage: %w", err)
-		}
+)`, accountID, trialStartMs, trialChargeID, UnlimitedTrialFeeCents).Scan(&priorPaid)
 	} else {
-		if _, err := conn.ExecContext(ctx, `
-DELETE FROM unlimited_usage_hourly WHERE account_id = ? AND hour_bucket_ms < ?`,
-			accountID, cutBucket); err != nil {
-			return fmt.Errorf("unlimited plan: clear prior trial hourly usage: %w", err)
-		}
+		err = q.QueryRowContext(ctx, `
+SELECT EXISTS(
+  SELECT 1
+    FROM plan_fee_charges p
+   WHERE p.account_id = ?
+     AND p.tier = 'unlimited'
+     AND p.id <> ?
+     AND p.period_start_ms >= ?
+     AND (p.period_start_ms < ? OR (p.period_start_ms = ? AND EXISTS (SELECT 1 FROM plan_fee_revocations r WHERE r.charge_id = p.id)))
+     AND (p.id > ? OR NOT EXISTS (SELECT 1 FROM plan_fee_revocations r WHERE r.charge_id = p.id))
+     AND NOT EXISTS (
+       SELECT 1 FROM unlimited_subscription_invoices i
+        WHERE `+unlimitedTrialInvoiceMatchSQL+`
+     )
+)`, accountID, excludeChargeID, trialStartMs, periodStartMs, periodStartMs, trialChargeID, UnlimitedTrialFeeCents).Scan(&priorPaid)
+	}
+	if err != nil {
+		return false, fmt.Errorf("unlimited plan: trial carryover prior paid check: %w", err)
+	}
+	return priorPaid == 0, nil
+}
+
+func clearUnlimitedTrialCarryoverTx(ctx context.Context, conn *sql.Conn, accountID string, periodStartMs int64) error {
+	cutBucket := unlimitedHourBucketMs(periodStartMs)
+	if _, err := conn.ExecContext(ctx, `
+DELETE FROM unlimited_usage_hourly WHERE account_id = ? AND hour_bucket_ms <= ?`,
+		accountID, cutBucket); err != nil {
+		return fmt.Errorf("unlimited plan: clear trial hourly usage: %w", err)
 	}
 	if _, err := conn.ExecContext(ctx, `DELETE FROM unlimited_pace WHERE account_id = ?`, accountID); err != nil {
 		return fmt.Errorf("unlimited plan: clear trial pace: %w", err)
 	}
 	return nil
+}
+
+// resetUnlimitedTrialCarryoverTx clears rolling 24-hour usage buckets and
+// slow-lane pace debt left behind by an unrevoked $1 trial when the account
+// enters its first paid Unlimited period immediately following that trial.
+// Runs eagerly only when nowMs >= periodStartMs so an active trial is never
+// reset early; early webhooks are cleared lazily on the first covered paid
+// admission once periodStartMs arrives. Must run inside the caller's
+// BEGIN IMMEDIATE transaction before inserting the newly granted paid
+// plan_fee_charges row(s).
+func resetUnlimitedTrialCarryoverTx(ctx context.Context, conn *sql.Conn, accountID string, periodStartMs, nowMs int64) error {
+	if periodStartMs <= 0 || nowMs < periodStartMs {
+		return nil
+	}
+	ok, err := eligibleTrialCarryoverResetTx(ctx, conn, accountID, 0, periodStartMs)
+	if err != nil || !ok {
+		return err
+	}
+	return clearUnlimitedTrialCarryoverTx(ctx, conn, accountID, periodStartMs)
+}
+
+func pendingTrialCarryoverResetTx(ctx context.Context, q allowanceDB, accountID string, cur unlimitedPeriod, nowMs, periodRequests int64) (bool, error) {
+	if cur.startMs <= 0 || nowMs < cur.startMs || periodRequests > 0 {
+		return false, nil
+	}
+	if periodRequests < 0 {
+		var hasUsage int
+		if err := q.QueryRowContext(ctx, `
+SELECT EXISTS(
+  SELECT 1
+    FROM unlimited_usage
+   WHERE account_id = ? AND period_start_ms = ? AND requests > 0
+)`, accountID, cur.startMs).Scan(&hasUsage); err != nil {
+			return false, fmt.Errorf("unlimited plan: trial carryover usage check: %w", err)
+		}
+		if hasUsage == 1 {
+			return false, nil
+		}
+	}
+	isTrial, err := isUnlimitedTrialChargeTx(ctx, q, accountID, cur.chargeID, cur.idempotencyKey)
+	if err != nil || isTrial {
+		return false, err
+	}
+	return eligibleTrialCarryoverResetTx(ctx, q, accountID, cur.chargeID, cur.startMs)
+}
+
+func trialSupersededByPaidTx(ctx context.Context, q allowanceDB, accountID string, cur unlimitedPeriod, effectiveMs int64) (bool, error) {
+	isTrial, err := isUnlimitedTrialChargeTx(ctx, q, accountID, cur.chargeID, cur.idempotencyKey)
+	if err != nil || !isTrial {
+		return false, err
+	}
+	var superseded int
+	if err := q.QueryRowContext(ctx, `
+SELECT EXISTS(
+  SELECT 1
+    FROM plan_fee_charges p
+   WHERE p.account_id = ?
+     AND p.tier = 'unlimited'
+     AND p.period_start_ms > ?
+     AND p.period_start_ms <= ?
+     AND NOT EXISTS (SELECT 1 FROM plan_fee_revocations r WHERE r.charge_id = p.id)
+     AND NOT EXISTS (
+       SELECT 1 FROM unlimited_subscription_invoices i
+        WHERE `+unlimitedTrialInvoiceMatchSQL+`
+     )
+)`, accountID, cur.startMs, effectiveMs, UnlimitedTrialFeeCents).Scan(&superseded); err != nil {
+		return false, fmt.Errorf("unlimited plan: trial superseded check: %w", err)
+	}
+	return superseded == 1, nil
 }
 
 // unlimitedLimits are the account's Unlimited Plan limits for one period,
@@ -1249,9 +1356,9 @@ func (l unlimitedLimits) clearMs(nowMs int64, b unlimitedBucket, rate int64) int
 //     request may finish past the allowance; that overshoot is paced).
 //   - Otherwise, with the slow lane on: applied once the pacing clock allows,
 //     else an *UnlimitedPaceError with the wait.
-func admitUnlimitedCheckTx(ctx context.Context, q allowanceDB, cfg config.UnlimitedPlanConfig, accountID, model, normalizedModel string, maxPrompt, maxOutput int64, now time.Time) (UnlimitedAdmit, error) {
+func admitUnlimitedCheckTx(ctx context.Context, conn *sql.Conn, cfg config.UnlimitedPlanConfig, accountID, model, normalizedModel string, maxPrompt, maxOutput int64, now time.Time) (UnlimitedAdmit, error) {
 	nowMs := now.UnixMilli()
-	cur, active, _, err := currentUnlimitedPeriodTx(ctx, q, accountID, nowMs)
+	cur, active, _, err := currentUnlimitedPeriodTx(ctx, conn, accountID, nowMs)
 	if err != nil || !active {
 		return UnlimitedAdmit{}, err
 	}
@@ -1262,11 +1369,20 @@ func admitUnlimitedCheckTx(ctx context.Context, q allowanceDB, cfg config.Unlimi
 	if !IsUnlimitedCoveredModelFor(periodModel, model, normalizedModel) {
 		return UnlimitedAdmit{}, nil
 	}
+	pendingReset, err := pendingTrialCarryoverResetTx(ctx, conn, accountID, cur, nowMs, -1)
+	if err != nil {
+		return UnlimitedAdmit{}, err
+	}
+	if pendingReset {
+		if err := clearUnlimitedTrialCarryoverTx(ctx, conn, accountID, cur.startMs); err != nil {
+			return UnlimitedAdmit{}, err
+		}
+	}
 	lim := unlimitedLimitsFor(cfg, cur.agents)
 	incomingUnits := unlimitedFairUseUnits(cfg, maxPrompt, 0, maxOutput)
 	var remPeriod int64
 	if lim.periodUnits > 0 {
-		_, _, _, _, settledUnits, err := unlimitedUsageTx(ctx, q, accountID, cur.startMs)
+		_, _, _, _, settledUnits, err := unlimitedUsageTx(ctx, conn, accountID, cur.startMs)
 		if err != nil {
 			return UnlimitedAdmit{}, err
 		}
@@ -1277,7 +1393,7 @@ func admitUnlimitedCheckTx(ctx context.Context, q allowanceDB, cfg config.Unlimi
 	}
 	var dailyUnits, resetMs int64
 	if lim.dailyUnits > 0 {
-		dailyUnits, resetMs, err = unlimitedDailyWindowTx(ctx, q, accountID, nowMs, lim.dailyUnits)
+		dailyUnits, resetMs, err = unlimitedDailyWindowTx(ctx, conn, accountID, nowMs, lim.dailyUnits)
 		if err != nil {
 			return UnlimitedAdmit{}, err
 		}
@@ -1286,7 +1402,7 @@ func admitUnlimitedCheckTx(ctx context.Context, q allowanceDB, cfg config.Unlimi
 		}
 	}
 
-	rows, err := q.QueryContext(ctx, `
+	rows, err := conn.QueryContext(ctx, `
 SELECT max_prompt_tokens, max_output_tokens, unlimited_provisional_units
   FROM routed_holds
  WHERE account_id = ? AND unlimited_applied = 1 AND status = 'active'`, accountID)
@@ -1338,7 +1454,7 @@ SELECT max_prompt_tokens, max_output_tokens, unlimited_provisional_units
 		return fast, nil
 	}
 	if lim.slowLaneBucketOn() {
-		return admitUnlimitedBucketTx(ctx, q, lim, accountID, nowMs, dailyUnits, openCount, provisionalOpen, fast)
+		return admitUnlimitedBucketTx(ctx, conn, lim, accountID, nowMs, dailyUnits, openCount, provisionalOpen, fast)
 	}
 	if dailyUnits < lim.dailyUnits {
 		// Wait for existing holds to settle if combined reserved + incoming
@@ -1355,7 +1471,7 @@ SELECT max_prompt_tokens, max_output_tokens, unlimited_provisional_units
 	if openCount > 0 {
 		return UnlimitedAdmit{}, &UnlimitedPaceError{RetryAfter: unlimitedSlowLaneBusyRetry}
 	}
-	next, err := unlimitedNextAdmitTx(ctx, q, accountID)
+	next, err := unlimitedNextAdmitTx(ctx, conn, accountID)
 	if err != nil {
 		return UnlimitedAdmit{}, err
 	}
@@ -1460,6 +1576,13 @@ ON CONFLICT(account_id, period_start_ms) DO UPDATE SET
 	effectiveAt := closedAt
 	if effectiveAt.IsZero() || effectiveAt.Before(admittedAt) {
 		effectiveAt = admittedAt
+	}
+	superseded, err := trialSupersededByPaidTx(ctx, conn, accountID, cur, effectiveAt.UnixMilli())
+	if err != nil {
+		return err
+	}
+	if superseded {
+		return nil
 	}
 	hourBucketMs := unlimitedHourBucketMs(effectiveAt.UnixMilli())
 	if _, err := conn.ExecContext(ctx, `
@@ -1678,8 +1801,16 @@ func unlimitedStatusTx(ctx context.Context, q allowanceDB, cfg config.UnlimitedP
 	if err != nil {
 		return UnlimitedStatus{}, err
 	}
+	pendingReset, err := pendingTrialCarryoverResetTx(ctx, q, accountID, cur, nowMs, st.Requests)
+	if err != nil {
+		return UnlimitedStatus{}, err
+	}
+	afterBucket := int64(-1)
+	if pendingReset {
+		afterBucket = unlimitedHourBucketMs(cur.startMs)
+	}
 	var resetMs int64
-	st.FairUseUnits24h, resetMs, err = unlimitedDailyWindowTx(ctx, q, accountID, nowMs, lim.dailyUnits)
+	st.FairUseUnits24h, resetMs, err = unlimitedDailyWindowAfterTx(ctx, q, accountID, nowMs, lim.dailyUnits, afterBucket)
 	if err != nil {
 		return UnlimitedStatus{}, err
 	}

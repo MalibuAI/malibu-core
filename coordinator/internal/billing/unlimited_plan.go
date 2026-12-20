@@ -129,6 +129,8 @@ CREATE TABLE IF NOT EXISTS unlimited_subscriptions (
     current_period_start_ms INTEGER NOT NULL DEFAULT 0,
     current_period_end_ms INTEGER NOT NULL DEFAULT 0,
     cancel_at_period_end INTEGER NOT NULL DEFAULT 0 CHECK(cancel_at_period_end IN (0,1)),
+    cancel_requested_at_ms INTEGER NOT NULL DEFAULT 0,
+    canceled_at_ms INTEGER NOT NULL DEFAULT 0,
     attribution_src TEXT NOT NULL DEFAULT '',
     referral_code TEXT NOT NULL DEFAULT '',
     created_at_utc TEXT NOT NULL,
@@ -145,6 +147,21 @@ CREATE TABLE IF NOT EXISTS unlimited_paced_hourly (
     PRIMARY KEY(account_id, hour_bucket_ms)
 );
 CREATE INDEX IF NOT EXISTS idx_unlimited_paced_hourly_bucket ON unlimited_paced_hourly(hour_bucket_ms);
+CREATE TABLE IF NOT EXISTS unlimited_subscription_events (
+    event_id TEXT PRIMARY KEY,
+    stripe_subscription_id TEXT NOT NULL,
+    account_id TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    status TEXT NOT NULL,
+    cancel_at_period_end INTEGER NOT NULL DEFAULT 0 CHECK(cancel_at_period_end IN (0, 1)),
+    agents INTEGER NOT NULL DEFAULT 1,
+    canceled_at_ms INTEGER NOT NULL DEFAULT 0,
+    cancel_at_ms INTEGER NOT NULL DEFAULT 0,
+    event_created_ms INTEGER NOT NULL DEFAULT 0,
+    recorded_at_utc TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_unlimited_sub_events_sub ON unlimited_subscription_events(stripe_subscription_id, event_created_ms);
+CREATE INDEX IF NOT EXISTS idx_unlimited_sub_events_account ON unlimited_subscription_events(account_id, event_created_ms);
 CREATE TABLE IF NOT EXISTS unlimited_trial_fingerprints (
     account_id TEXT NOT NULL UNIQUE,
     stripe_customer_id TEXT NOT NULL DEFAULT '',
@@ -450,7 +467,62 @@ func (s *Store) ensureUnlimitedPlanTables(ctx context.Context) error {
 	if err := s.ensureUnlimitedPaceColumns(ctx); err != nil {
 		return err
 	}
+	if err := s.ensureUnlimitedSubscriptionTelemetryColumns(ctx); err != nil {
+		return err
+	}
 	return s.ensureUnlimitedPlanFunding(ctx)
+}
+
+// ensureUnlimitedSubscriptionTelemetryColumns adds cancel timestamp columns
+// to unlimited_subscriptions without bumping billing_compat_floor, so older
+// binaries remain safe to read and update existing rows.
+func (s *Store) ensureUnlimitedSubscriptionTelemetryColumns(ctx context.Context) error {
+	for _, item := range []struct{ column, sql string }{
+		{"cancel_requested_at_ms", `ALTER TABLE unlimited_subscriptions ADD COLUMN cancel_requested_at_ms INTEGER NOT NULL DEFAULT 0`},
+		{"canceled_at_ms", `ALTER TABLE unlimited_subscriptions ADD COLUMN canceled_at_ms INTEGER NOT NULL DEFAULT 0`},
+	} {
+		exists, err := s.columnExists(ctx, "unlimited_subscriptions", item.column)
+		if err != nil {
+			return fmt.Errorf("unlimited plan: check unlimited_subscriptions.%s: %w", item.column, err)
+		}
+		if exists {
+			continue
+		}
+		if err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+			inTxExists, err := tableHasColumn(ctx, conn, "unlimited_subscriptions", item.column)
+			if err != nil {
+				return fmt.Errorf("unlimited plan: recheck unlimited_subscriptions.%s: %w", item.column, err)
+			}
+			if inTxExists {
+				return nil
+			}
+			if _, err := conn.ExecContext(ctx, item.sql); err != nil {
+				return fmt.Errorf("unlimited plan: migrate unlimited_subscriptions.%s: %w", item.column, err)
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func tableHasColumn(ctx context.Context, q allowanceDB, table, column string) (bool, error) {
+	rows, err := q.QueryContext(ctx, `SELECT name FROM pragma_table_info(?)`, table)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return false, err
+		}
+		if name == column {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
 }
 
 const (
@@ -1773,6 +1845,7 @@ func (s *Store) RevokeUnlimited(ctx context.Context, in RevokeUnlimitedInput, no
 	nowUTC := now.UTC()
 	cfg := s.unlimitedPlanConfig()
 	out := RevokeUnlimitedResult{AccountID: in.AccountID}
+	var pendingEvents []UnlimitedSubscriptionEvent
 	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		if in.IdempotencyKey != "" {
 			var n, restored, otherReason, balanceRows, minRestore, sameCharge, askedRestore int64
@@ -1823,9 +1896,59 @@ SELECT EXISTS(SELECT 1 FROM plan_fee_charges
 		if n == 0 {
 			return ErrUnlimitedNotActive
 		}
-		if _, err := conn.ExecContext(ctx, `UPDATE unlimited_subscriptions SET status='canceled',updated_at_utc=? WHERE account_id=? AND status IN (`+unlimitedLiveStatusSQL+`) AND NOT EXISTS (SELECT 1 FROM plan_fee_charges WHERE account_id=? AND tier='unlimited' AND funding=? AND period_end_ms>? AND `+unrevokedFeeSQL+`)`,
-			nowUTC.Format(time.RFC3339Nano), in.AccountID, in.AccountID, UnlimitedFundingStripe, nowUTC.UnixMilli()); err != nil {
-			return fmt.Errorf("unlimited plan: cancel sub: %w", err)
+		nowMs := nowUTC.UnixMilli()
+		type revokedSub struct {
+			id                string
+			agents            int
+			cancelAtPeriodEnd int
+			canceledAtMs      int64
+		}
+		var revokedSubs []revokedSub
+		rows, err := conn.QueryContext(ctx, `SELECT stripe_subscription_id, agents, cancel_at_period_end, canceled_at_ms FROM unlimited_subscriptions WHERE account_id=? AND status IN (`+unlimitedLiveStatusSQL+`) AND NOT EXISTS (SELECT 1 FROM plan_fee_charges WHERE account_id=? AND tier='unlimited' AND funding=? AND period_end_ms>? AND `+unrevokedFeeSQL+`)`,
+			in.AccountID, in.AccountID, UnlimitedFundingStripe, nowMs)
+		if err != nil {
+			return fmt.Errorf("unlimited plan: list canceled subs: %w", err)
+		}
+		for rows.Next() {
+			var rs revokedSub
+			if err := rows.Scan(&rs.id, &rs.agents, &rs.cancelAtPeriodEnd, &rs.canceledAtMs); err != nil {
+				_ = rows.Close()
+				return fmt.Errorf("unlimited plan: scan canceled sub: %w", err)
+			}
+			revokedSubs = append(revokedSubs, rs)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("unlimited plan: iter canceled subs: %w", err)
+		}
+		_ = rows.Close()
+		if len(revokedSubs) > 0 {
+			if _, err := conn.ExecContext(ctx, `UPDATE unlimited_subscriptions SET status='canceled',canceled_at_ms=CASE WHEN canceled_at_ms>0 THEN canceled_at_ms ELSE ? END,updated_at_utc=? WHERE account_id=? AND status IN (`+unlimitedLiveStatusSQL+`) AND NOT EXISTS (SELECT 1 FROM plan_fee_charges WHERE account_id=? AND tier='unlimited' AND funding=? AND period_end_ms>? AND `+unrevokedFeeSQL+`)`,
+				nowMs, nowUTC.Format(time.RFC3339Nano), in.AccountID, in.AccountID, UnlimitedFundingStripe, nowMs); err != nil {
+				return fmt.Errorf("unlimited plan: cancel sub: %w", err)
+			}
+			for _, rs := range revokedSubs {
+				evKey := in.IdempotencyKey
+				if evKey == "" {
+					evKey = fmt.Sprintf("unkeyed:%d", nowUTC.UnixNano())
+				}
+				evCanceledMs := rs.canceledAtMs
+				if evCanceledMs <= 0 {
+					evCanceledMs = nowMs
+				}
+				evID := ledgerSubEventID("ledger:revoke:", evKey+":"+rs.id)
+				pendingEvents = append(pendingEvents, UnlimitedSubscriptionEvent{
+					EventID:              evID,
+					StripeSubscriptionID: rs.id,
+					AccountID:            in.AccountID,
+					EventType:            "ledger.operator_revoked",
+					Status:               "canceled",
+					CancelAtPeriodEnd:    rs.cancelAtPeriodEnd != 0,
+					Agents:               rs.agents,
+					CanceledAtMs:         evCanceledMs,
+					EventCreatedMs:       nowMs,
+				})
+			}
 		}
 		out.RevokedCount, out.RestoredCredits = n, restored
 		st, err := unlimitedStatusTx(ctx, conn, cfg, in.AccountID, nowUTC)
@@ -1835,6 +1958,7 @@ SELECT EXISTS(SELECT 1 FROM plan_fee_charges
 	if err != nil {
 		return RevokeUnlimitedResult{}, err
 	}
+	s.recordSubEventsBestEffort(ctx, pendingEvents, nowUTC)
 	return out, nil
 }
 

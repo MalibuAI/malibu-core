@@ -101,6 +101,8 @@ type stripeSubscription struct {
 	Status             string            `json:"status"`
 	Customer           string            `json:"customer"`
 	CancelAtPeriodEnd  bool              `json:"cancel_at_period_end"`
+	CanceledAt         int64             `json:"canceled_at"`
+	CancelAt           int64             `json:"cancel_at"`
 	CollectionMethod   string            `json:"collection_method"`
 	PauseCollection    json.RawMessage   `json:"pause_collection"`
 	CurrentPeriodStart int64             `json:"current_period_start"`

@@ -2,8 +2,11 @@ package prepaid
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"strings"
 	"sync"
@@ -11,6 +14,13 @@ import (
 
 	"github.com/augstar/macprovider-coordinator/internal/billing"
 )
+
+func stripeSecToMs(sec int64) int64 {
+	if sec <= 0 || sec > math.MaxInt64/1000 {
+		return 0
+	}
+	return sec * 1000
+}
 
 // Unlimited Plan card subscriptions (SPEC-005 I.10): Stripe Checkout in
 // subscription mode, cancel / seats / Billing Portal, and the webhook side
@@ -43,6 +53,9 @@ var (
 
 // UnlimitedCardStore is the ledger side of card subscriptions
 // (implemented by billing.Store).
+// UnlimitedCardStore is the billing.Store surface for card subscriptions.
+var _ UnlimitedCardStore = (*billing.Store)(nil)
+
 type UnlimitedCardStore interface {
 	UnlimitedCheckoutPrecheck(ctx context.Context, accountID, mode string, seats int, now time.Time) (billing.UnlimitedCheckoutCheck, error)
 	GetUnlimitedCardSubscription(ctx context.Context, accountID string) (billing.UnlimitedCardSubscription, bool, error)
@@ -50,6 +63,8 @@ type UnlimitedCardStore interface {
 	GetUnlimitedInvoiceGrant(ctx context.Context, invoiceID string) (billing.UnlimitedInvoiceGrant, error)
 	UpsertUnlimitedSubscription(ctx context.Context, in billing.UnlimitedSubscriptionWrite, now time.Time) error
 	SetUnlimitedSubscriptionStatus(ctx context.Context, sub, status string, cancelAtPeriodEnd bool, periodStartMs, periodEndMs, trialEndMs int64, agents int, now time.Time) error
+	SetUnlimitedSubscriptionStatusAt(ctx context.Context, sub, status string, cancelAtPeriodEnd bool, periodStartMs, periodEndMs, trialEndMs int64, agents int, canceledAtMs, eventTimeMs int64, now time.Time) error
+	RecordUnlimitedSubscriptionEvent(ctx context.Context, ev billing.UnlimitedSubscriptionEvent, now time.Time) error
 	BackfillUnlimitedSubscriptionAttribution(ctx context.Context, sub, src, referral string, now time.Time) error
 	MintUnlimitedSubscriptionInvoice(ctx context.Context, in billing.UnlimitedInvoiceInput, now time.Time) (billing.UnlimitedStatus, error)
 	MintUnlimitedSeatInvoice(ctx context.Context, in billing.UnlimitedInvoiceInput, now time.Time) (billing.UnlimitedStatus, error)
@@ -275,7 +290,45 @@ func (s *Service) CancelUnlimited(ctx context.Context, accountID string) error {
 	if err != nil {
 		return fmt.Errorf("%w: cancel subscription: %v", ErrStripeUpstream, err)
 	}
-	return s.syncUnlimitedSubscriptionRow(ctx, us, st, accountID)
+	now := s.now().UTC()
+	nowMs := now.UnixMilli()
+	syncEventTimeMs := int64(0)
+	if !sub.CancelAtPeriodEnd {
+		syncEventTimeMs = nowMs
+	}
+	if err := s.syncUnlimitedSubscriptionRow(ctx, us, st, accountID, syncEventTimeMs); err != nil {
+		return err
+	}
+	if !sub.CancelAtPeriodEnd && st.CancelAtPeriodEnd {
+		seats := 0
+		if item, ok := st.item(); ok {
+			seats = item.Quantity
+		}
+		evKey := fmt.Sprintf("%s:%d", st.ID, st.CurrentPeriodEnd)
+		if st.CurrentPeriodEnd == 0 {
+			evKey = fmt.Sprintf("%s:%d", st.ID, nowMs)
+		}
+		evID := "console:cancel:" + evKey
+		if len(evID) > 255 {
+			sum := sha256.Sum256([]byte(evKey))
+			evID = fmt.Sprintf("console:cancel:%x", sum)
+		}
+		if err := us.RecordUnlimitedSubscriptionEvent(ctx, billing.UnlimitedSubscriptionEvent{
+			EventID:              evID,
+			StripeSubscriptionID: st.ID,
+			AccountID:            accountID,
+			EventType:            "console.cancel_requested",
+			Status:               st.Status,
+			CancelAtPeriodEnd:    st.CancelAtPeriodEnd,
+			Agents:               seats,
+			CanceledAtMs:         stripeSecToMs(st.CanceledAt),
+			CancelAtMs:           stripeSecToMs(st.CancelAt),
+			EventCreatedMs:       nowMs,
+		}, now); err != nil {
+			s.cfg.Logger.Warn().Err(err).Str("subscription_id", st.ID).Str("account_id", accountID).Msg("unlimited cancel: record subscription event failed")
+		}
+	}
+	return nil
 }
 
 // ChangeUnlimitedSeats changes the seat count of the account's live card
@@ -307,7 +360,7 @@ func (s *Service) ChangeUnlimitedSeats(ctx context.Context, accountID string, se
 	if err != nil {
 		return "", fmt.Errorf("%w: update seats: %v", ErrStripeUpstream, err)
 	}
-	if err := s.syncUnlimitedSubscriptionRow(ctx, us, updated, accountID); err != nil {
+	if err := s.syncUnlimitedSubscriptionRow(ctx, us, updated, accountID, 0); err != nil {
 		return "", err
 	}
 	switch {
@@ -371,12 +424,13 @@ func unlimitedSubscriptionMode(st stripeSubscription) string {
 
 // syncUnlimitedSubscriptionRow writes the Stripe subscription's state to
 // the ledger row, creating the row on first sight.
-func (s *Service) syncUnlimitedSubscriptionRow(ctx context.Context, us UnlimitedCardStore, st stripeSubscription, accountID string) error {
+func (s *Service) syncUnlimitedSubscriptionRow(ctx context.Context, us UnlimitedCardStore, st stripeSubscription, accountID string, eventTimeMs int64) error {
 	seats := 0
 	if item, ok := st.item(); ok {
 		seats = item.Quantity
 	}
 	now := s.now().UTC()
+	canceledAtMs := stripeSecToMs(st.CanceledAt)
 	row, found, err := us.GetUnlimitedSubscriptionByID(ctx, st.ID)
 	if err != nil {
 		return err
@@ -388,7 +442,7 @@ func (s *Service) syncUnlimitedSubscriptionRow(ctx context.Context, us Unlimited
 		if seats < 1 || seats > billing.UnlimitedMaxAgents {
 			seats = 0
 		}
-		if err := us.SetUnlimitedSubscriptionStatus(ctx, st.ID, st.Status, st.CancelAtPeriodEnd, st.CurrentPeriodStart*1000, st.CurrentPeriodEnd*1000, st.TrialEnd*1000, seats, now); err != nil {
+		if err := us.SetUnlimitedSubscriptionStatusAt(ctx, st.ID, st.Status, st.CancelAtPeriodEnd, st.CurrentPeriodStart*1000, st.CurrentPeriodEnd*1000, st.TrialEnd*1000, seats, canceledAtMs, eventTimeMs, now); err != nil {
 			return err
 		}
 		return us.BackfillUnlimitedSubscriptionAttribution(ctx, st.ID, st.Metadata["src"], st.Metadata["referral_code"], now)
@@ -397,7 +451,8 @@ func (s *Service) syncUnlimitedSubscriptionRow(ctx context.Context, us Unlimited
 		AccountID: accountID, StripeSubscriptionID: st.ID, StripeCustomerID: st.Customer,
 		Mode: unlimitedSubscriptionMode(st), Status: st.Status, Agents: seats,
 		TrialEndMs: st.TrialEnd * 1000, PeriodStartMs: st.CurrentPeriodStart * 1000, PeriodEndMs: st.CurrentPeriodEnd * 1000,
-		CancelAtPeriodEnd: st.CancelAtPeriodEnd, Src: st.Metadata["src"], ReferralCode: st.Metadata["referral_code"],
+		CancelAtPeriodEnd: st.CancelAtPeriodEnd, CanceledAtMs: canceledAtMs, EventTimeMs: eventTimeMs,
+		Src: st.Metadata["src"], ReferralCode: st.Metadata["referral_code"],
 	}, now)
 }
 
@@ -458,7 +513,61 @@ func unlimitedFail(err error) unlimitedEventResult {
 // checkout.session.completed, invoice.payment_failed or
 // customer.subscription.*; handled is false for subscriptions that are not
 // Unlimited ones.
-func (s *Service) handleUnlimitedSubscriptionEvent(ctx context.Context, eventID, eventType, subID string) unlimitedEventResult {
+func eventSignalsCancelTransition(eventType string, objRaw, prevRaw json.RawMessage) bool {
+	if eventType != "customer.subscription.updated" {
+		return false
+	}
+	var obj struct {
+		Status            string `json:"status"`
+		CancelAtPeriodEnd bool   `json:"cancel_at_period_end"`
+	}
+	if err := json.Unmarshal(objRaw, &obj); err != nil {
+		return false
+	}
+	if obj.Status == "canceled" || !obj.CancelAtPeriodEnd || len(prevRaw) == 0 {
+		return false
+	}
+	var prev struct {
+		CancelAtPeriodEnd *bool `json:"cancel_at_period_end"`
+	}
+	if err := json.Unmarshal(prevRaw, &prev); err != nil {
+		return false
+	}
+	return prev.CancelAtPeriodEnd != nil && !*prev.CancelAtPeriodEnd
+}
+
+type unlimitedSubEventSnapshot struct {
+	Status            string
+	CancelAtPeriodEnd bool
+	CanceledAtMs      int64
+	CancelAtMs        int64
+	Agents            int
+	Valid             bool
+}
+
+func parseUnlimitedSubEventSnapshot(objRaw json.RawMessage) unlimitedSubEventSnapshot {
+	if len(objRaw) == 0 {
+		return unlimitedSubEventSnapshot{}
+	}
+	var obj stripeSubscription
+	if err := json.Unmarshal(objRaw, &obj); err != nil || strings.TrimSpace(obj.Status) == "" {
+		return unlimitedSubEventSnapshot{}
+	}
+	agents := 0
+	if item, ok := obj.item(); ok {
+		agents = item.Quantity
+	}
+	return unlimitedSubEventSnapshot{
+		Status:            obj.Status,
+		CancelAtPeriodEnd: obj.CancelAtPeriodEnd,
+		CanceledAtMs:      stripeSecToMs(obj.CanceledAt),
+		CancelAtMs:        stripeSecToMs(obj.CancelAt),
+		Agents:            agents,
+		Valid:             true,
+	}
+}
+
+func (s *Service) handleUnlimitedSubscriptionEvent(ctx context.Context, eventID, eventType, subID string, eventCreatedMs int64, isCancelTransition bool, snap unlimitedSubEventSnapshot) unlimitedEventResult {
 	us, _, ok := s.unlimitedCard()
 	if !ok || strings.TrimSpace(subID) == "" {
 		return unlimitedEventResult{}
@@ -472,13 +581,82 @@ func (s *Service) handleUnlimitedSubscriptionEvent(ctx context.Context, eventID,
 	if !ok {
 		return unlimitedEventResult{}
 	}
-	if err := s.syncUnlimitedSubscriptionRow(ctx, us, st, accountID); err != nil {
+	recordEv := func(statusOverride string, canceledAtOverrideMs int64) {
+		evStatus := st.Status
+		evCancelAtPeriodEnd := st.CancelAtPeriodEnd
+		evCanceledAtMs := stripeSecToMs(st.CanceledAt)
+		evCancelAtMs := stripeSecToMs(st.CancelAt)
+		evAgents := 0
+		if item, ok := st.item(); ok {
+			evAgents = item.Quantity
+		}
+		if snap.Valid {
+			evStatus = snap.Status
+			evCancelAtPeriodEnd = snap.CancelAtPeriodEnd
+			evCanceledAtMs = snap.CanceledAtMs
+			evCancelAtMs = snap.CancelAtMs
+			if snap.Agents > 0 {
+				evAgents = snap.Agents
+			}
+		}
+		if statusOverride != "" {
+			evStatus = statusOverride
+		}
+		if canceledAtOverrideMs > 0 {
+			evCanceledAtMs = canceledAtOverrideMs
+		}
+		if err := us.RecordUnlimitedSubscriptionEvent(ctx, billing.UnlimitedSubscriptionEvent{
+			EventID:              eventID,
+			StripeSubscriptionID: st.ID,
+			AccountID:            accountID,
+			EventType:            eventType,
+			Status:               evStatus,
+			CancelAtPeriodEnd:    evCancelAtPeriodEnd,
+			Agents:               evAgents,
+			CanceledAtMs:         evCanceledAtMs,
+			CancelAtMs:           evCancelAtMs,
+			EventCreatedMs:       eventCreatedMs,
+		}, s.now().UTC()); err != nil {
+			s.cfg.Logger.Warn().Err(err).Str("event_id", eventID).Str("event_type", eventType).Str("subscription_id", st.ID).Msg("unlimited webhook: record subscription event failed")
+		}
+		s.cfg.Logger.Info().
+			Str("event_id", eventID).
+			Str("event_type", eventType).
+			Str("subscription_id", st.ID).
+			Str("account_id", accountID).
+			Str("status", evStatus).
+			Bool("cancel_at_period_end", evCancelAtPeriodEnd).
+			Int64("canceled_at_ms", evCanceledAtMs).
+			Int64("event_created_ms", eventCreatedMs).
+			Msg("unlimited subscription event synced")
+	}
+	// Only events whose payload signals a cancel transition may stamp
+	// cancel_requested_at_ms from event.created; delayed or unrelated events
+	// re-read live Stripe state and must not backdate a later cancel request.
+	syncEventTimeMs := int64(0)
+	if isCancelTransition {
+		syncEventTimeMs = eventCreatedMs
+	}
+	if err := s.syncUnlimitedSubscriptionRow(ctx, us, st, accountID, syncEventTimeMs); err != nil {
 		if errors.Is(err, billing.ErrUnlimitedStripeSubscriptionActive) {
-			// A second subscription while one is live never grants: end it.
-			if _, cErr := s.stripeClient.CancelSubscriptionNow(ctx, st.ID); cErr != nil && stripeSubscriptionLive(st.Status) {
+			// A second subscription while one is live never grants: end it if still live.
+			if !stripeSubscriptionLive(st.Status) {
+				recordEv("", 0)
+				return unlimitedEventResult{handled: true}
+			}
+			canceledSub, cErr := s.stripeClient.CancelSubscriptionNow(ctx, st.ID)
+			if cErr != nil {
 				s.cfg.Logger.Warn().Err(cErr).Str("event_id", eventID).Str("subscription_id", st.ID).Msg("unlimited webhook: cancel duplicate subscription failed")
 				return unlimitedFail(cErr)
 			}
+			canceledMs := stripeSecToMs(canceledSub.CanceledAt)
+			if canceledMs <= 0 {
+				canceledMs = stripeSecToMs(st.CanceledAt)
+			}
+			if canceledMs <= 0 {
+				canceledMs = s.now().UTC().UnixMilli()
+			}
+			recordEv("canceled", canceledMs)
 			s.cfg.Logger.Warn().Str("event_id", eventID).Str("subscription_id", st.ID).Str("account_id", accountID).Msg("unlimited webhook: duplicate live subscription canceled")
 			return unlimitedEventResult{handled: true}
 		}
@@ -489,6 +667,17 @@ func (s *Service) handleUnlimitedSubscriptionEvent(ctx context.Context, eventID,
 		s.cfg.Logger.Warn().Err(err).Str("event_id", eventID).Str("subscription_id", st.ID).Msg("unlimited webhook: enforce cancel failed")
 		return unlimitedFail(err)
 	}
+	evStatus := ""
+	evCanceledMs := int64(0)
+	if !snap.Valid {
+		if row, found, rErr := us.GetUnlimitedSubscriptionByID(ctx, st.ID); rErr == nil && found && row.Status == "canceled" {
+			evStatus = "canceled"
+			if stripeSecToMs(st.CanceledAt) == 0 {
+				evCanceledMs = s.now().UTC().UnixMilli()
+			}
+		}
+	}
+	recordEv(evStatus, evCanceledMs)
 	return s.healUnlimitedLatestInvoice(ctx, us, eventID, st)
 }
 
@@ -629,7 +818,7 @@ func (s *Service) handleUnlimitedInvoicePaid(ctx context.Context, eventID, invoi
 			s.cfg.Logger.Warn().Str("event_id", eventID).Str("invoice_id", inv.ID).Str("account_id", accountID).Msg("unlimited webhook: invoice granted nothing; refunded")
 		}
 	}
-	if err := s.syncUnlimitedSubscriptionRow(ctx, us, st, accountID); err != nil && !errors.Is(err, billing.ErrUnlimitedStripeSubscriptionActive) {
+	if err := s.syncUnlimitedSubscriptionRow(ctx, us, st, accountID, 0); err != nil && !errors.Is(err, billing.ErrUnlimitedStripeSubscriptionActive) {
 		s.cfg.Logger.Warn().Err(err).Str("event_id", eventID).Str("subscription_id", st.ID).Msg("unlimited webhook: subscription sync after invoice failed")
 		return unlimitedFail(err)
 	}
@@ -669,7 +858,7 @@ func (s *Service) rejectUnlimitedInvoice(ctx context.Context, us UnlimitedCardSt
 		}
 		st.Status = "canceled"
 	}
-	if err := s.syncUnlimitedSubscriptionRow(ctx, us, st, in.AccountID); err != nil && !errors.Is(err, billing.ErrUnlimitedStripeSubscriptionActive) {
+	if err := s.syncUnlimitedSubscriptionRow(ctx, us, st, in.AccountID, 0); err != nil && !errors.Is(err, billing.ErrUnlimitedStripeSubscriptionActive) {
 		return unlimitedFail(err)
 	}
 	return unlimitedEventResult{handled: true}
@@ -677,7 +866,7 @@ func (s *Service) rejectUnlimitedInvoice(ctx context.Context, us UnlimitedCardSt
 
 // handleUnlimitedInvoiceFailed syncs the subscription after a failed
 // renewal (Stripe moves it to past_due or unpaid; nothing is granted).
-func (s *Service) handleUnlimitedInvoiceFailed(ctx context.Context, eventID, invoiceID string) unlimitedEventResult {
+func (s *Service) handleUnlimitedInvoiceFailed(ctx context.Context, eventID, invoiceID string, eventCreatedMs int64) unlimitedEventResult {
 	if _, _, ok := s.unlimitedCard(); !ok || strings.TrimSpace(invoiceID) == "" {
 		return unlimitedEventResult{}
 	}
@@ -688,7 +877,7 @@ func (s *Service) handleUnlimitedInvoiceFailed(ctx context.Context, eventID, inv
 	if inv.Subscription == "" {
 		return unlimitedEventResult{}
 	}
-	return s.handleUnlimitedSubscriptionEvent(ctx, eventID, "invoice.payment_failed", inv.Subscription)
+	return s.handleUnlimitedSubscriptionEvent(ctx, eventID, "invoice.payment_failed", inv.Subscription, eventCreatedMs, false, unlimitedSubEventSnapshot{})
 }
 
 // unlimitedRenewalChargeTimeout bounds the finalize and pay calls one

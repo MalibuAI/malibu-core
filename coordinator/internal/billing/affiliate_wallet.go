@@ -2,7 +2,9 @@ package billing
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"math/big"
@@ -54,6 +56,63 @@ func decodeBase58SolanaPubkey(addr string) ([32]byte, bool) {
 		}
 	}
 	return out, false
+}
+
+// decodeTronBase58Hex20 decodes a canonical Base58Check Tron T... address into
+// its lowercase 20-byte hex body (without 0x). Returns ("", false) for any
+// non-Tron or invalid-checksum string.
+func decodeTronBase58Hex20(addr string) (string, bool) {
+	if !strings.HasPrefix(addr, "T") || len(addr) < 26 || len(addr) > 36 {
+		return "", false
+	}
+	zeros := 0
+	for zeros < len(addr) && addr[zeros] == '1' {
+		zeros++
+	}
+	val := new(big.Int)
+	radix := big.NewInt(58)
+	for i := 0; i < len(addr); i++ {
+		idx := strings.IndexByte(base58Alphabet, addr[i])
+		if idx < 0 {
+			return "", false
+		}
+		val.Mul(val, radix)
+		val.Add(val, big.NewInt(int64(idx)))
+	}
+	raw := val.Bytes()
+	decoded := make([]byte, zeros+len(raw))
+	copy(decoded[zeros:], raw)
+	if len(decoded) != 25 || decoded[0] != 0x41 {
+		return "", false
+	}
+	h1 := sha256.Sum256(decoded[:21])
+	h2 := sha256.Sum256(h1[:])
+	for i := 0; i < 4; i++ {
+		if decoded[21+i] != h2[i] {
+			return "", false
+		}
+	}
+	return hex.EncodeToString(decoded[1:21]), true
+}
+
+// walletMatchesSet reports whether addr matches any entry in wallets, checking
+// exact and lowercased forms as well as the shared 20-byte EVM hex form for
+// Base58Check Tron addresses.
+func walletMatchesSet(wallets map[string]bool, addr string) bool {
+	trimmed := strings.TrimSpace(addr)
+	if trimmed == "" || len(wallets) == 0 {
+		return false
+	}
+	if wallets[trimmed] || wallets[strings.ToLower(trimmed)] {
+		return true
+	}
+	if hex20, ok := decodeTronBase58Hex20(trimmed); ok {
+		evm := "0x" + hex20
+		if wallets[evm] || wallets["tron:"+evm] {
+			return true
+		}
+	}
+	return false
 }
 
 // CanonicalizeWalletLink validates and returns the canonical wallet address plus the storage/comparison key.

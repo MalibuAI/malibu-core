@@ -30,10 +30,24 @@ type PromoCouponVerifier interface {
 	VerifyUnlimitedPromoCoupon(ctx context.Context, p billing.PromoCode) error
 }
 
-// CryptoAnchorProvider supplies the current chain head block for anchoring
-// Base USDC crypto promo claims so retroactive transfers cannot claim them.
+// CryptoAnchorProvider supplies verified chain anchors for crypto promo claims
+// so retroactive transfers cannot claim bonuses.
 type CryptoAnchorProvider interface {
 	CurrentBaseBlockNumber(ctx context.Context) (uint64, error)
+	CurrentTronBlockTimestampMs(ctx context.Context) (int64, error)
+}
+
+func isSafePromoClaimID(id string) bool {
+	if len(id) == 0 || len(id) > 64 {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-') {
+			return false
+		}
+	}
+	return true
 }
 
 // PromosInternalDeps injects dependencies for /internal/promos/*.
@@ -109,8 +123,8 @@ func (h *PromosInternalHandler) ServeHTTP(w http.ResponseWriter, r *http.Request
 		h.active(w, r)
 	case strings.HasPrefix(route, "claim/"):
 		claimID := strings.TrimPrefix(route, "claim/")
-		if claimID == "" || strings.Contains(claimID, "/") {
-			writeError(w, http.StatusNotFound, "invalid_request_error", "not_found", "Not found")
+		if !isSafePromoClaimID(claimID) {
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", "Invalid promo claim ID")
 			return
 		}
 		h.cancelClaim(w, r, claimID)
@@ -257,15 +271,42 @@ func (h *PromosInternalHandler) claim(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rail := strings.ToLower(strings.TrimSpace(req.Rail))
+	if rail != billing.PromoRailBaseUSDC && rail != billing.PromoRailTronTRC20 {
+		writePromoError(w, billing.ErrPromoIneligible)
+		return
+	}
 	now := h.deps.Now().UTC()
+	// Pre-validate eligibility and check idempotent claim reuse in SQLite before
+	// fanning out to external Base/Tron RPCs.
+	validated, err := h.deps.Store.ValidatePaygPromo(r.Context(), accountID, req.Code, rail, 0, now)
+	if err != nil {
+		if writePromoError(w, err) {
+			return
+		}
+		if errors.Is(err, billing.ErrPlanInvalidInput) {
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", "Invalid request")
+			return
+		}
+		h.deps.Logger.Warn().Err(err).Str("account_id", accountID).Msg("promo claim pre-check failed")
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "promos_unavailable", "Could not validate promo code")
+		return
+	}
+	if active, aErr := h.deps.Store.ListActiveCryptoPromoClaims(r.Context(), accountID, now); aErr == nil {
+		for _, c := range active {
+			if c.Rail == rail && c.PromoCode == validated.Code {
+				writeJSON(w, http.StatusCreated, c)
+				return
+			}
+		}
+	}
+	if h.deps.CryptoAnchor == nil {
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "promos_unavailable", "Crypto chain anchor unavailable")
+		return
+	}
 	var baseFromBlock uint64
 	var tronCreatedAtMs int64
 	switch rail {
 	case billing.PromoRailBaseUSDC:
-		if h.deps.CryptoAnchor == nil {
-			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "promos_unavailable", "Base block anchor unavailable")
-			return
-		}
 		blk, err := h.deps.CryptoAnchor.CurrentBaseBlockNumber(r.Context())
 		if err != nil || blk == 0 {
 			h.deps.Logger.Warn().Err(err).Str("account_id", accountID).Msg("promo claim base anchor failed")
@@ -274,12 +315,15 @@ func (h *PromosInternalHandler) claim(w http.ResponseWriter, r *http.Request) {
 		}
 		baseFromBlock = blk
 	case billing.PromoRailTronTRC20:
-		tronCreatedAtMs = now.UnixMilli()
-	default:
-		writePromoError(w, billing.ErrPromoIneligible)
-		return
+		headTS, err := h.deps.CryptoAnchor.CurrentTronBlockTimestampMs(r.Context())
+		if err != nil || headTS <= 0 {
+			h.deps.Logger.Warn().Err(err).Str("account_id", accountID).Msg("promo claim tron anchor failed")
+			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "promos_unavailable", "Could not anchor promo claim to Tron chain")
+			return
+		}
+		tronCreatedAtMs = max(now.UnixMilli(), headTS)
 	}
-	claim, err := h.deps.Store.CreateCryptoPromoClaim(r.Context(), accountID, req.Code, rail, baseFromBlock, tronCreatedAtMs, billing.DefaultCryptoPromoClaimTTL, now)
+	claim, err := h.deps.Store.CreateCryptoPromoClaim(r.Context(), accountID, validated.Code, rail, baseFromBlock, tronCreatedAtMs, billing.DefaultCryptoPromoClaimTTL, now)
 	if err != nil {
 		if writePromoError(w, err) {
 			return

@@ -507,3 +507,127 @@ func TestPromoPayg_D5NonStackingAndVanityPartnerAndExcludedRails(t *testing.T) {
 		t.Fatalf("legacy direct deposit must ignore crypto promo claim: bonus=%d err=%v", bonusDir, err)
 	}
 }
+
+func TestPromoPayg_Round2Hardening(t *testing.T) {
+	_, store := newRequestAndBillingStores(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+
+	// 1. Cross-chain EVM <-> Tron partner self-redeem block:
+	// TUEZSdKsoDHQMeZwihtdoBiN46zxhGWYdH shares 20-byte body c8398e3900b695932631b319c30a0a629880f27c.
+	const tronPartnerAddr = "TUEZSdKsoDHQMeZwihtdoBiN46zxhGWYdH"
+	hex20, ok := decodeTronBase58Hex20(tronPartnerAddr)
+	if !ok {
+		t.Fatalf("decodeTronBase58Hex20(%s) failed", tronPartnerAddr)
+	}
+	evmPartnerAddr := "0x" + hex20
+	if _, err := store.CreatePartner(ctx, Partner{
+		Code:                "p_xchain",
+		AccountID:           "acct_p_xchain",
+		UnlimitedShareBps:   2000,
+		AttributionTermDays: 365,
+		Enabled:             true,
+	}, now); err != nil {
+		t.Fatalf("CreatePartner: %v", err)
+	}
+	if _, err := store.db.ExecContext(ctx, `INSERT INTO account_wallet_links (account_id, chain, wallet_address, wallet_key, updated_at_utc) VALUES ('acct_p_xchain', 'evm', ?, ?, ?)`, evmPartnerAddr, evmPartnerAddr, now.Format(time.RFC3339)); err != nil {
+		t.Fatalf("seed evm wallet: %v", err)
+	}
+	if _, err := store.CreatePromoCode(ctx, CreatePromoCodeInput{
+		Code:              "FIXED5",
+		Kind:              PromoKindBonusFixed,
+		AppliesTo:         PromoAppliesToPaygTopUp,
+		BonusCredits:      5_000_000,
+		MinDepositCredits: 10_000_000,
+		ExpiresAtUTC:      now.Add(1 * time.Hour).Format(time.RFC3339),
+		PartnerCode:       "p_xchain",
+	}, now); err != nil {
+		t.Fatalf("CreatePromoCode FIXED5: %v", err)
+	}
+	tAddr, err := store.GetOrCreateTronDepositAddress(ctx, "acct_xc_buyer", func(uint32) (string, string, error) {
+		return "TLa2f6VPqDgRE67v1736s7bJ8Ray5wYjU7", "4174472e7d35395a6b5add427eecbb7f4b62ad2b0f", nil
+	}, now)
+	if err != nil {
+		t.Fatalf("tron addr: %v", err)
+	}
+	if _, err := store.CreateCryptoPromoClaim(ctx, "acct_xc_buyer", "FIXED5", PromoRailTronTRC20, 0, now.UnixMilli(), DefaultCryptoPromoClaimTTL, now); err != nil {
+		t.Fatalf("claim xc: %v", err)
+	}
+	// Funding on Tron from the partner's matching EVM key must be blocked (0 bonus).
+	bonus, err := store.CreditTronDeposit(ctx, "acct_xc_buyer", tronPartnerAddr, tAddr.TronAddress, strings.Repeat("d", 64), 10_000_000, 68_000_010, now.Add(time.Minute).UnixMilli(), now.Add(time.Minute))
+	if err != nil || bonus != 0 {
+		t.Fatalf("cross-chain partner self-redeem bonus=%d err=%v, want 0", bonus, err)
+	}
+
+	// 2. Tron omnibus hot wallet (`tx:tron_trc20:%`) is excluded from accountVerifiedWalletsTx.
+	if _, err := store.db.ExecContext(ctx, `INSERT INTO prepaid_payments (payer, nonce, account_id, pay_to, amount_credits, from_block, valid_before, status, tx_hash, created_at_utc, checked_at_utc, closed_at_utc) VALUES ('tomnibuswallet12345678901234567890', 'tx:tron_trc20:deadbeef', 'acct_p_xchain', 'TDest', 10000000, 1, 9999999999, 'credited', 'tron_trc20:deadbeef', '2026-12-20T12:00:00Z', '2026-12-20T12:00:00Z', '2026-12-20T12:00:00Z')`); err != nil {
+		t.Fatalf("seed tron omnibus: %v", err)
+	}
+	wallets, err := accountVerifiedWalletsTx(ctx, store.db, "acct_p_xchain")
+	if err != nil {
+		t.Fatalf("accountVerifiedWalletsTx: %v", err)
+	}
+	if wallets["tomnibuswallet12345678901234567890"] {
+		t.Fatalf("expected tx:tron_trc20: omnibus wallet to be excluded from verified wallets")
+	}
+
+	// 3. Pending unlimited_subscriptions.referral_code prevents vanity partner hijack.
+	if _, err := store.db.ExecContext(ctx, `INSERT INTO unlimited_subscriptions (stripe_subscription_id, account_id, stripe_customer_id, mode, agents, referral_code, status, created_at_utc, updated_at_utc) VALUES ('sub_pending_1', 'acct_sub_ref', 'cus_1', 'monthly', 1, 'partner_a', 'incomplete', '2026-12-20T12:00:00Z', '2026-12-20T12:00:00Z')`); err != nil {
+		t.Fatalf("seed pending sub: %v", err)
+	}
+	bAddr, err := store.GetOrCreateBaseDepositAddress(ctx, "acct_sub_ref", func(uint32) (string, string, error) {
+		return "0x8888888888888888888888888888888888888889", "0x8888888888888888888888888888888888888889", nil
+	}, 100, now)
+	if err != nil {
+		t.Fatalf("base addr sub_ref: %v", err)
+	}
+	if _, err := store.CreateCryptoPromoClaim(ctx, "acct_sub_ref", "FIXED5", PromoRailBaseUSDC, 100, 0, DefaultCryptoPromoClaimTTL, now); err != nil {
+		t.Fatalf("claim sub_ref: %v", err)
+	}
+	bonus, err = store.CreditBaseHDDeposit(ctx, "acct_sub_ref", "0x3333333333333333333333333333333333333339", bAddr.DepositAddressLow, "0x"+strings.Repeat("e", 64), 10_000_000, 110, now.Add(time.Minute))
+	if err != nil || bonus != 5_000_000 {
+		t.Fatalf("sub_ref FIXED5 bonus=%d err=%v, want 5000000", bonus, err)
+	}
+	var hijacked int
+	if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM partner_attributions WHERE account_id = 'acct_sub_ref'`).Scan(&hijacked); err != nil || hijacked != 0 {
+		t.Fatalf("vanity partner hijacked pending unlimited subscription referral: count=%d err=%v", hijacked, err)
+	}
+
+	// 4. Corrupt promo_crypto_claims.expires_at_utc fails closed immediately as expired.
+	bAddr2, err := store.GetOrCreateBaseDepositAddress(ctx, "acct_bad_exp", func(uint32) (string, string, error) {
+		return "0x7777777777777777777777777777777777777779", "0x7777777777777777777777777777777777777779", nil
+	}, 100, now)
+	if err != nil {
+		t.Fatalf("base addr bad_exp: %v", err)
+	}
+	badClaim, err := store.CreateCryptoPromoClaim(ctx, "acct_bad_exp", "FIXED5", PromoRailBaseUSDC, 100, 0, DefaultCryptoPromoClaimTTL, now)
+	if err != nil {
+		t.Fatalf("claim bad_exp: %v", err)
+	}
+	if _, err := store.db.ExecContext(ctx, `UPDATE promo_crypto_claims SET expires_at_utc = 'not-a-timestamp' WHERE claim_id = ?`, badClaim.ClaimID); err != nil {
+		t.Fatalf("corrupt expires_at_utc: %v", err)
+	}
+	bonus, err = store.CreditBaseHDDeposit(ctx, "acct_bad_exp", "0x2222222222222222222222222222222222222229", bAddr2.DepositAddressLow, "0x"+strings.Repeat("f", 64), 10_000_000, 110, now.Add(time.Minute))
+	if err != nil || bonus != 0 {
+		t.Fatalf("corrupt expires_at_utc bonus=%d err=%v, want 0", bonus, err)
+	}
+	var stBad string
+	if err := store.db.QueryRowContext(ctx, `SELECT status FROM promo_crypto_claims WHERE claim_id = ?`, badClaim.ClaimID).Scan(&stBad); err != nil || stBad != "expired" {
+		t.Fatalf("corrupt claim status=%q err=%v, want expired", stBad, err)
+	}
+
+	// 5. Tron tx mined inside campaign grace window (+5m past 1h expiry) settles even if reconciled late (+2h).
+	tAddr2, err := store.GetOrCreateTronDepositAddress(ctx, "acct_tron_late", func(uint32) (string, string, error) {
+		return "TNPeeaaFB7K9cmo4uQpcU32zGK8G1NYqeL", "418840e6c55b9ada326d211d818c34a994aeced808", nil
+	}, now)
+	if err != nil {
+		t.Fatalf("tron addr late: %v", err)
+	}
+	if _, err := store.CreateCryptoPromoClaim(ctx, "acct_tron_late", "FIXED5", PromoRailTronTRC20, 0, now.UnixMilli(), DefaultCryptoPromoClaimTTL, now); err != nil {
+		t.Fatalf("claim tron_late: %v", err)
+	}
+	bonus, err = store.CreditTronDeposit(ctx, "acct_tron_late", "TOtherSender1111111111111111111111", tAddr2.TronAddress, strings.Repeat("9", 64), 10_000_000, 68_000_099, now.Add(65*time.Minute).UnixMilli(), now.Add(2*time.Hour))
+	if err != nil || bonus != 5_000_000 {
+		t.Fatalf("tron mined-in-grace late-reconciled bonus=%d err=%v, want 5000000", bonus, err)
+	}
+}

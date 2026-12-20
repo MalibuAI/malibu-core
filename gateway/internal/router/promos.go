@@ -70,6 +70,10 @@ func (s *Server) proxyPromoRequest(w http.ResponseWriter, r *http.Request, metho
 	if !s.verifiedSignInGate(r.Context(), w, validation.AccountID, writePromoSignInRequired) {
 		return
 	}
+	s.forwardPromoUpstream(w, r, method, upstreamPath, validation.AccountID, readBody)
+}
+
+func (s *Server) forwardPromoUpstream(w http.ResponseWriter, r *http.Request, method, upstreamPath, accountID string, readBody bool) {
 	var body []byte
 	if readBody {
 		var err error
@@ -89,7 +93,7 @@ func (s *Server) proxyPromoRequest(w http.ResponseWriter, r *http.Request, metho
 		return
 	}
 	upReq.Header.Set("Authorization", "Bearer "+s.cfg.Coordinator.UpstreamCoordinatorBearer())
-	upReq.Header.Set(affiliateAccountHeader, validation.AccountID)
+	upReq.Header.Set(affiliateAccountHeader, accountID)
 	upReq.Header.Set("X-Request-ID", requestID(r))
 	if readBody {
 		upReq.Header.Set("Content-Type", "application/json")
@@ -118,12 +122,12 @@ func (s *Server) proxyPromoRequest(w http.ResponseWriter, r *http.Request, metho
 // handlePromoValidate validates a buyer promo code against the coordinator
 // after enforcing verified sign-in and per-IP/per-account rate limits.
 func (s *Server) handlePromoValidate(w http.ResponseWriter, r *http.Request) {
-	s.proxyPromoRequest(w, r, http.MethodPost, "promo_validate", promoUpstreamValidateURL, true)
+	s.proxyPromoRequest(w, r, http.MethodPost, "promo_code_check", promoUpstreamValidateURL, true)
 }
 
 // handlePromoClaim creates an anchored pending crypto promo claim for the buyer.
 func (s *Server) handlePromoClaim(w http.ResponseWriter, r *http.Request) {
-	s.proxyPromoRequest(w, r, http.MethodPost, "promo_claim", promoUpstreamClaimURL, true)
+	s.proxyPromoRequest(w, r, http.MethodPost, "promo_code_check", promoUpstreamClaimURL, true)
 }
 
 // handlePromoActive lists unexpired pending crypto promo claims for the buyer.
@@ -139,10 +143,33 @@ func (s *Server) handlePromoClaimDelete(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
 		return
 	}
+	validation, ok := s.rejectEphemeralTokensForBilling(w, r)
+	if !ok {
+		return
+	}
+	now := s.now()
+	limiter := s.programRateLimiter()
+	ip := s.clientIP(r)
+	if ip == "" {
+		ip = "unknown"
+	}
+	if d := limiter.allowPerMinute("ip|"+ip+"|promo_claim_delete", promoValidateIPRPM, now); !d.Admitted {
+		w.Header().Set("Retry-After", strconv.Itoa(d.RetryAfterSeconds))
+		writeError(w, http.StatusTooManyRequests, "rate_limit_error", "rate_limited", "Too many promo requests")
+		return
+	}
+	if d := limiter.allowPerMinute("acct|"+validation.AccountID+"|promo_claim_delete", promoValidateAccountRPM, now); !d.Admitted {
+		w.Header().Set("Retry-After", strconv.Itoa(d.RetryAfterSeconds))
+		writeError(w, http.StatusTooManyRequests, "rate_limit_error", "rate_limited", "Too many promo requests")
+		return
+	}
+	if !s.verifiedSignInGate(r.Context(), w, validation.AccountID, writePromoSignInRequired) {
+		return
+	}
 	claimID := strings.TrimPrefix(r.URL.Path, promoClaimPrefixPath)
 	if !isSafePromoClaimID(claimID) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", "Invalid promo claim ID")
 		return
 	}
-	s.proxyPromoRequest(w, r, http.MethodDelete, "promo_claim_delete", promoUpstreamClaimURL+"/"+claimID, false)
+	s.forwardPromoUpstream(w, r, http.MethodDelete, promoUpstreamClaimURL+"/"+claimID, validation.AccountID, false)
 }

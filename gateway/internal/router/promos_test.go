@@ -133,10 +133,18 @@ func TestPromoClaimActiveDeleteProxyAndGuards(t *testing.T) {
 		}
 	}
 
-	// Bad claim_id rejected with 400 before proxying.
+	// Unauthenticated malformed claim_id gets 401 before claim_id validation.
 	req := httptest.NewRequest(http.MethodDelete, "/v1/promos/claim/bad%2Fid", nil)
-	req.Header.Set("Authorization", "Bearer "+verifiedKey)
 	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauth bad claim_id status=%d body=%s want 401", rec.Code, rec.Body.String())
+	}
+
+	// Bad claim_id rejected with 400 before proxying for authenticated verified caller.
+	req = httptest.NewRequest(http.MethodDelete, "/v1/promos/claim/bad%2Fid", nil)
+	req.Header.Set("Authorization", "Bearer "+verifiedKey)
+	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("bad claim_id status=%d body=%s want 400", rec.Code, rec.Body.String())

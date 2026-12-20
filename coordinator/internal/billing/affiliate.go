@@ -584,9 +584,9 @@ func tableExistsTx(ctx context.Context, q allowanceDB, name string) (bool, error
 }
 
 // accountVerifiedWalletsTx collects wallet addresses verified as controlled by accountID
-// (explicit links, payout wallets, provider payout wallets, and non-Base-HD deposit payers).
-// Dedicated Base HD payers (`tx:base_hd:%`) are intentionally kept separate so shared
-// exchange omnibus hot wallets do not falsely link unrelated buyers.
+// (explicit links, payout wallets, provider payout wallets, and non-HD deposit payers).
+// Dedicated Base HD (`tx:base_hd:%`) and Tron (`tx:tron_trc20:%`) payers are intentionally
+// kept separate so shared exchange omnibus hot wallets do not falsely link unrelated buyers.
 func accountVerifiedWalletsTx(ctx context.Context, q allowanceDB, accountID string) (map[string]bool, error) {
 	wallets := map[string]bool{}
 	rows, err := q.QueryContext(ctx, `
@@ -595,6 +595,7 @@ SELECT DISTINCT lower(payer) FROM prepaid_payments
    AND COALESCE(payer, '') != ''
    AND lower(payer) <> 'stripe'
    AND COALESCE(nonce, '') NOT LIKE 'tx:base_hd:%'
+   AND COALESCE(nonce, '') NOT LIKE 'tx:tron_trc20:%'
    AND COALESCE(nonce, '') NOT LIKE 'stripe:%'
    AND COALESCE(nonce, '') NOT LIKE 'tx:stripe:%'
 UNION
@@ -1058,7 +1059,7 @@ SELECT referrer_account_id, blocked_reason, first_deposit_bonus_granted
 		if err != nil {
 			return 0, false, err
 		}
-		if refWallets[strings.ToLower(strings.TrimSpace(payer))] {
+		if walletMatchesSet(refWallets, payer) {
 			reason = "shared_deposit_wallet"
 		}
 	}

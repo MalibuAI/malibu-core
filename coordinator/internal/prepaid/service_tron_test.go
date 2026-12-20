@@ -55,7 +55,7 @@ func newMockTronRPCServer(t *testing.T, state *mockTronRPCState) *httptest.Serve
 			state.mu.RUnlock()
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"block_header": map[string]any{
-					"raw_data": map[string]any{"number": head},
+					"raw_data": map[string]any{"number": head, "timestamp": int64(1797768000000)},
 				},
 			})
 		case r.Method == http.MethodPost && r.URL.Path == "/wallet/gettransactionbyid":
@@ -127,9 +127,10 @@ func makeTronTransferFixture(txid, contractHex20, fromHex20, toHex20 string, amo
 		receipt = &tronReceipt{Result: receiptResult}
 	}
 	info := &tronTransactionInfo{
-		ID:          txid,
-		BlockNumber: blockNum,
-		Receipt:     receipt,
+		ID:             txid,
+		BlockNumber:    blockNum,
+		BlockTimeStamp: 1797767900000,
+		Receipt:        receipt,
 		Log: []tronEventLog{
 			{
 				Address: contractHex20,

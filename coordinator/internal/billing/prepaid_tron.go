@@ -390,7 +390,7 @@ ON CONFLICT(account_id) DO UPDATE SET paid_credits = paid_credits + excluded.pai
 			return err
 		}
 
-		bonus, err := settleCryptoDepositBonusesTx(ctx, conn, s.AffiliateConfig(), accountID, PromoRailTronTRC20, payerKey, txHashKey, amountCredits, blockNumber, blockTimestampMs, priorPurchase, now)
+		bonus, err := settleCryptoDepositBonusesTx(ctx, conn, s.AffiliateConfig(), accountID, PromoRailTronTRC20, payerAddr, txHashKey, amountCredits, blockNumber, blockTimestampMs, priorPurchase, now)
 		if err != nil {
 			return err
 		}

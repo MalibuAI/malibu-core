@@ -497,7 +497,7 @@ func checkPromoPartnerWalletSelfRedeemTx(ctx context.Context, conn *sql.Conn, p 
 	if err != nil {
 		return err
 	}
-	if refWallets[strings.ToLower(strings.TrimSpace(payerAddr))] {
+	if walletMatchesSet(refWallets, payerAddr) {
 		return ErrPromoSelfRedeem
 	}
 	return nil
@@ -540,28 +540,29 @@ func settleCryptoDepositBonusesTx(
 	var promoBonus int64
 	if hasClaim {
 		expTime, parseErr := time.Parse(time.RFC3339, claimExpStr)
-		if parseErr != nil {
-			expTime = now.Add(-time.Second)
-		}
-		graceEnd := expTime.Add(CryptoPromoClaimGraceWindow)
 		expired := false
 		anchorOK := false
-		switch rail {
-		case PromoRailBaseUSDC:
-			if now.After(graceEnd) {
-				expired = true
-			} else if blockNumber > uint64(max(claimBase, 0)) {
-				anchorOK = true
-			}
-		case PromoRailTronTRC20:
-			if blockTimestampMs > 0 {
-				if blockTimestampMs > graceEnd.UnixMilli() {
+		if parseErr != nil {
+			expired = true
+		} else {
+			graceEnd := expTime.Add(CryptoPromoClaimGraceWindow)
+			switch rail {
+			case PromoRailBaseUSDC:
+				if now.After(graceEnd) {
 					expired = true
-				} else if blockTimestampMs > claimTronMs {
+				} else if blockNumber > uint64(max(claimBase, 0)) {
 					anchorOK = true
 				}
-			} else if now.After(graceEnd) {
-				expired = true
+			case PromoRailTronTRC20:
+				if blockTimestampMs > 0 {
+					if blockTimestampMs > graceEnd.UnixMilli() {
+						expired = true
+					} else if blockTimestampMs > claimTronMs {
+						anchorOK = true
+					}
+				} else if now.After(graceEnd) {
+					expired = true
+				}
 			}
 		}
 		if expired {
@@ -576,13 +577,24 @@ func settleCryptoDepositBonusesTx(
 			}
 			eligible := found && p.Active && p.AppliesTo == PromoAppliesToPaygTopUp && promoRailAllowed(p.AllowedRails, rail)
 			if eligible && p.StartsAtUTC != "" {
-				if st, parseErr := time.Parse(time.RFC3339, p.StartsAtUTC); parseErr == nil && now.Before(st) {
+				st, parseErr := time.Parse(time.RFC3339, p.StartsAtUTC)
+				if parseErr != nil || now.Before(st) {
 					eligible = false
 				}
 			}
 			if eligible && p.ExpiresAtUTC != "" {
-				if ex, parseErr := time.Parse(time.RFC3339, p.ExpiresAtUTC); parseErr == nil && now.After(ex.Add(CryptoPromoClaimGraceWindow)) {
+				ex, parseErr := time.Parse(time.RFC3339, p.ExpiresAtUTC)
+				if parseErr != nil {
 					eligible = false
+				} else {
+					exGrace := ex.Add(CryptoPromoClaimGraceWindow)
+					if rail == PromoRailTronTRC20 && blockTimestampMs > 0 {
+						if blockTimestampMs > exGrace.UnixMilli() {
+							eligible = false
+						}
+					} else if now.After(exGrace) {
+						eligible = false
+					}
 				}
 			}
 			if eligible && p.FirstPurchaseOnly && priorPurchase {
@@ -616,9 +628,6 @@ func settleCryptoDepositBonusesTx(
 
 	// D5: award strictly max(promoBonus, refBonus), never stacked.
 	if promoBonus > 0 && promoBonus >= refBonus {
-		if err := recordBillingCompatFloorExec(ctx, conn, billingCompatContractPaygPromos); err != nil {
-			return 0, fmt.Errorf("promo payg: compat floor: %w", err)
-		}
 		metaBytes, _ := json.Marshal(map[string]any{
 			"promo_code":      promo.Code,
 			"rail":            rail,
@@ -632,6 +641,9 @@ func settleCryptoDepositBonusesTx(
 		}
 		if !added {
 			return 0, nil
+		}
+		if err := recordBillingCompatFloorExec(ctx, conn, billingCompatContractPaygPromos); err != nil {
+			return 0, fmt.Errorf("promo payg: compat floor: %w", err)
 		}
 		if _, err := conn.ExecContext(ctx, `UPDATE promo_crypto_claims SET status = 'redeemed', tx_hash = ?, bonus_credits = ?, updated_at_utc = ? WHERE claim_id = ? AND status = 'pending'`,
 			txHashKey, promoBonus, nowStr, claimID); err != nil {
@@ -685,6 +697,10 @@ func maybeAttributeVanityPartnerCryptoTx(ctx context.Context, conn *sql.Conn, pa
 	if err != nil || hasPart {
 		return err
 	}
+	hasSubRef, err := hasRow(ctx, conn, "vanity sub referral", `SELECT EXISTS(SELECT 1 FROM unlimited_subscriptions WHERE account_id = ? AND referral_code <> '')`, buyerAcct)
+	if err != nil || hasSubRef {
+		return err
+	}
 	if reason, err := checkSelfReferralTx(ctx, conn, partnerAcct, buyerAcct); err != nil || reason != "" {
 		return err
 	}
@@ -693,7 +709,7 @@ func maybeAttributeVanityPartnerCryptoTx(ctx context.Context, conn *sql.Conn, pa
 		if err != nil {
 			return err
 		}
-		if refWallets[strings.ToLower(strings.TrimSpace(payerAddr))] {
+		if walletMatchesSet(refWallets, payerAddr) {
 			return nil
 		}
 	}

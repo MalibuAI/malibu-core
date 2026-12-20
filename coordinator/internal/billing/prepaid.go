@@ -469,6 +469,7 @@ func (s *Store) AdmitPrepaidForKey(ctx context.Context, accountID, requestID, mo
 		return PrepaidDecision{}, ErrPrepaidInvalid
 	}
 	// Read-only fast path: an account with neither prepaid USDC nor promo credits takes no write lock.
+	// Promo-only accounts still return Short=true (not "unknown") because Fleet is USDC-only (C5).
 	var known int
 	if err := s.db.QueryRowContext(ctx, `
 SELECT EXISTS(SELECT 1 FROM prepaid_balances WHERE account_id = ?1)
@@ -512,7 +513,6 @@ SELECT bound_credits FROM promo_credit_holds
 		// Fleet requests draw strictly from real USDC (promo credits are
 		// ineligible on Fleet so provider payouts can never cash out bonuses).
 		fits := boundCredits <= balance.USDCAvailable() && balance.USDCAvailable() > 0
-		promoBound := int64(0)
 		usdcBound := boundCredits
 		switch {
 		case known && !fits:
@@ -559,11 +559,6 @@ UPDATE prepaid_holds SET bound_credits = ?1, created_at_utc = ?2, closed_at_utc 
 		ka, err := prepareKeyAdmissionTx(ctx, conn, accountID, requestID, keyID, model, now)
 		if err != nil {
 			return err
-		}
-		if promoBound > 0 {
-			if err := upsertPromoHoldTx(ctx, conn, accountID, requestID, "fleet", promoBound, false, now); err != nil {
-				return err
-			}
 		}
 		if _, err := conn.ExecContext(ctx, `
 INSERT INTO prepaid_holds (account_id, request_id, model, bound_credits, after_credit_id, status, created_at_utc, process_epoch)

@@ -43,6 +43,21 @@
           }
         }
       ]
+    },
+    {
+      "bug_description": "Planted defect: AdmitFleetPrepaidHold accepts promo credits on Fleet (reintroducing the C5 promo-to-USDC cash-out path).",
+      "expected_violation": "NoFleetPromoHold",
+      "override_actions": [
+        {
+          "name": "AdmitFleetPrepaidHold",
+          "guard": "fleet_hold_status in ['none', 'charged'] and (promo_granted - promo_spent - fleet_promo_held - routed_promo_held - media_promo_held) >= 1",
+          "updates": {
+            "fleet_hold_status": "'active'",
+            "fleet_promo_held": "1",
+            "loopback_receipt_state": "'none'"
+          }
+        }
+      ]
     }
   ]
 }

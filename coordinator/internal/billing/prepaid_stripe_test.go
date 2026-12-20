@@ -298,8 +298,9 @@ func TestPriorCryptoSpendExhaustionBlocksStripeFleetAffiliate(t *testing.T) {
 		t.Fatalf("AttributeReferral: %v", err)
 	}
 
-	// Deposit 10*unit crypto USDC (referral grants 10% = 1*unit promo -> 11*unit total)
-	// and consume 100% of both promo and crypto via one real fleet hold + settlement.
+	// Deposit 10*unit crypto USDC (referral grants 10% = 1*unit promo)
+	// and consume 100% of crypto USDC via one real fleet hold + settlement.
+	// Fleet is USDC-only under C5, so the 1*unit promo bonus stays untouched.
 	if _, err := store.BeginPrepaidPayment(ctx, PrepaidPayment{
 		Payer: "0xcryptobuyer2", Nonce: "0xnonce-crypto2", AccountID: "acct_buyer2",
 		PayTo: "0xpayto", AmountCredits: 10 * unit, FromBlock: 1, ValidBefore: now.Add(time.Hour).Unix(),
@@ -309,14 +310,14 @@ func TestPriorCryptoSpendExhaustionBlocksStripeFleetAffiliate(t *testing.T) {
 	if err := store.CreditPrepaidPayment(ctx, "0xcryptobuyer2", "0xnonce-crypto2", "0xhashcrypto2", now); err != nil {
 		t.Fatalf("CreditPrepaidPayment: %v", err)
 	}
-	dec1, err := store.AdmitPrepaid(ctx, "acct_buyer2", "req_fleet_1", "model-a", 11*unit, true, now)
+	dec1, err := store.AdmitPrepaid(ctx, "acct_buyer2", "req_fleet_1", "model-a", 10*unit, true, now)
 	if err != nil || !dec1.Held {
 		t.Fatalf("AdmitPrepaid #1: dec=%+v err=%v", dec1, err)
 	}
 	if err := store.ClosePrepaidHold(ctx, "acct_buyer2", "req_fleet_1", now.Add(time.Second)); err != nil {
 		t.Fatalf("ClosePrepaidHold #1: %v", err)
 	}
-	for i := range 11 {
+	for i := range 10 {
 		writeAllowanceAttempt(t, reqStore, store, "acct_buyer2", "req_fleet_1", fmt.Sprintf("coord_fleet_1_%d", i), 0, "provider-a")
 	}
 	if _, err := store.ChargePrepaidHolds(ctx, now.Add(2*time.Minute), time.Hour); err != nil {
@@ -326,8 +327,8 @@ func TestPriorCryptoSpendExhaustionBlocksStripeFleetAffiliate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PrepaidBalanceFor: %v", err)
 	}
-	if balAfterCrypto.USDCAvailable() != 0 || balAfterCrypto.PromoAvailable() != 0 {
-		t.Fatalf("expected crypto + promo completely exhausted before Stripe deposit, got %+v", balAfterCrypto)
+	if balAfterCrypto.USDCAvailable() != 0 || balAfterCrypto.PromoAvailable() != unit {
+		t.Fatalf("expected crypto exhausted and promo untouched on Fleet under C5, got %+v", balAfterCrypto)
 	}
 
 	// Now deposit 5*unit via reversible Stripe card and settle a second real fleet request req_fleet_2.

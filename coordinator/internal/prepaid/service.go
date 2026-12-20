@@ -1667,10 +1667,33 @@ func (s *Service) facilitator(ctx context.Context, action string, body, out any)
 // CurrentBaseBlockNumber returns the highest verified Base head block across
 // configured RPC endpoints for anchoring crypto promo claims.
 func (s *Service) CurrentBaseBlockNumber(ctx context.Context) (uint64, error) {
-	if len(s.rpcs) == 0 {
-		return 0, errors.New("no Base RPC endpoint configured")
+	if len(s.rpcs) < 2 {
+		return 0, errors.New("at least two Base RPC endpoints are required")
 	}
 	return paymentStartBlock(ctx, s.rpcs)
+}
+
+// CurrentTronBlockTimestampMs returns the highest verified Tron head block
+// timestamp (Unix ms) across configured Tron RPC endpoints for anchoring
+// tron_trc20 promo claims so clock lag cannot admit retroactive deposits.
+func (s *Service) CurrentTronBlockTimestampMs(ctx context.Context) (int64, error) {
+	if len(s.tronRPCs) < 2 {
+		return 0, errors.New("at least two Tron RPC endpoints are required")
+	}
+	var maxTS int64
+	for _, rpc := range s.tronRPCs {
+		ts, err := rpc.GetNowBlockTimestampMs(ctx)
+		if err != nil {
+			return 0, err
+		}
+		if ts <= 0 {
+			return 0, errors.New("tron rpc returned invalid block timestamp")
+		}
+		if ts > maxTS {
+			maxTS = ts
+		}
+	}
+	return maxTS, nil
 }
 
 func writeJSON(w http.ResponseWriter, status int, body any) {

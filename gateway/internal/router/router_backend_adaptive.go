@@ -1167,22 +1167,25 @@ func (m *routerBackendManager) prefixAffinityKeyForRequest(subject usageSubject,
 }
 
 type routedPreTokenProbeResult struct {
-	bufferedChunks   [][]byte
-	firstChunk       []byte
-	promptTok        int64
-	cachedPromptTok  int64
-	cacheCreationTok int64
-	visualTok        int64
-	compTok          int64
-	sawUsage         bool
-	overOutputCap    bool
-	hasContent       bool
-	scanner          *bufio.Scanner
-	lr               *io.LimitedReader
-	ttft             time.Duration
-	isRateLimitError bool
-	isSSEError       bool
-	isTTFTTimeout    bool
+	bufferedChunks    [][]byte
+	firstChunk        []byte
+	promptTok         int64
+	cachedPromptTok   int64
+	cacheCreationTok  int64
+	visualTok         int64
+	compTok           int64
+	sawUsage          bool
+	overOutputCap     bool
+	hasContent        bool
+	sawReasoningDelta bool
+	sawVisibleDelta   bool
+	sawFinishReason   bool
+	scanner           *bufio.Scanner
+	lr                *io.LimitedReader
+	ttft              time.Duration
+	isRateLimitError  bool
+	isSSEError        bool
+	isTTFTTimeout     bool
 }
 
 func probeRoutedSSEPreToken(
@@ -1282,9 +1285,18 @@ func probeRoutedSSEPreToken(
 			res.scanner = nil
 			return false, errRoutedPreTokenEOF
 		}
-		meta, parseErr := normalizeRoutedSSEChunkDetailed([]byte(payload), canonicalModel, gatewayRespID, keepStructuredThinking)
+		meta, parseErr := normalizeRoutedSSEChunkWithState([]byte(payload), canonicalModel, gatewayRespID, keepStructuredThinking, res.sawReasoningDelta, res.sawVisibleDelta, res.sawFinishReason)
 		if parseErr != nil {
 			return false, parseErr
+		}
+		if meta.hasReasoningDelta {
+			res.sawReasoningDelta = true
+		}
+		if meta.hasVisibleDelta {
+			res.sawVisibleDelta = true
+		}
+		if meta.finishReason != "" {
+			res.sawFinishReason = true
 		}
 		if meta.errStatus != 0 {
 			res.isSSEError = true

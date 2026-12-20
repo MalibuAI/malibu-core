@@ -3,6 +3,8 @@ package prepaid
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -237,7 +239,8 @@ func (s *Service) createStripeCheckout(w http.ResponseWriter, r *http.Request, a
 	}
 	scopedIdemKey := ""
 	if idemKey != "" {
-		scopedIdemKey = "payg_checkout:" + accountID + ":" + idemKey
+		sum := sha256.Sum256([]byte(accountID + "\x00" + idemKey))
+		scopedIdemKey = "payg_checkout:" + hex.EncodeToString(sum[:16])
 	}
 	cents, credits, validAmt := parseWholeCentUSDToCredits(req.AmountUSD)
 	if !validAmt || credits < s.stripeMinTopUpCredits || credits > s.stripeMaxTopUpCredits {

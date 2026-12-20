@@ -387,7 +387,22 @@ SELECT account_id FROM prepaid_payments WHERE tx_hash = ? LIMIT 1`, txHashKey).S
 				}
 			}
 			if in.Source == "checkout" && strings.TrimSpace(in.PromoCode) != "" {
-				if err := bookStripePaygPromoTx(ctx, conn, in.AccountID, in.PaymentIntentID, in.CheckoutSessionID, in.PromoCode, in.CardFingerprint, in.AmountCredits, true, 0, now); err != nil {
+				var hasExistingGrant int
+				_ = conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pending_promo_grants WHERE payment_intent_id = ?)`, in.PaymentIntentID).Scan(&hasExistingGrant)
+				priorPurchase := true
+				var baselineSpend int64
+				if hasExistingGrant == 0 {
+					var pErr error
+					priorPurchase, pErr = hasPriorPurchaseExcludingStripePITx(ctx, conn, in.AccountID, in.PaymentIntentID)
+					if pErr != nil {
+						return pErr
+					}
+					baselineSpend, pErr = stripePromoPaidSpendCreditsTx(ctx, conn, in.AccountID)
+					if pErr != nil {
+						return pErr
+					}
+				}
+				if err := bookStripePaygPromoTx(ctx, conn, in.AccountID, in.PaymentIntentID, in.CheckoutSessionID, in.PromoCode, in.CardFingerprint, in.AmountCredits, priorPurchase, baselineSpend, now); err != nil {
 					return err
 				}
 			}
@@ -397,12 +412,12 @@ SELECT account_id FROM prepaid_payments WHERE tx_hash = ? LIMIT 1`, txHashKey).S
 			return fmt.Errorf("prepaid stripe: check payment intent: %w", err)
 		}
 
-		// Snapshot prior purchase and baseline paid spend BEFORE inserting this deposit.
+		// Snapshot prior purchase and baseline metered paid spend BEFORE inserting this deposit.
 		priorPurchase, err := hasPriorPurchaseTx(ctx, conn, in.AccountID)
 		if err != nil {
 			return err
 		}
-		baselineBal, err := prepaidBalance(ctx, conn, in.AccountID)
+		baselinePaidSpend, err := stripePromoPaidSpendCreditsTx(ctx, conn, in.AccountID)
 		if err != nil {
 			return err
 		}
@@ -481,7 +496,7 @@ UPDATE prepaid_stripe_auto_recharge
 			}
 		}
 		if in.Source == "checkout" && strings.TrimSpace(in.PromoCode) != "" {
-			if err := bookStripePaygPromoTx(ctx, conn, in.AccountID, in.PaymentIntentID, in.CheckoutSessionID, in.PromoCode, in.CardFingerprint, in.AmountCredits, priorPurchase, baselineBal.SpentCredits, now); err != nil {
+			if err := bookStripePaygPromoTx(ctx, conn, in.AccountID, in.PaymentIntentID, in.CheckoutSessionID, in.PromoCode, in.CardFingerprint, in.AmountCredits, priorPurchase, baselinePaidSpend, now); err != nil {
 				return err
 			}
 		}

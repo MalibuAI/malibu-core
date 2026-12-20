@@ -283,7 +283,7 @@ func checkPaygPromoEligibilityTx(ctx context.Context, q allowanceDB, accountID, 
 	if err := checkPromoPartnerSelfRedeemTx(ctx, q, p, accountID, ""); err != nil {
 		return PromoCode{}, 0, err
 	}
-	totalUsed, acctUsed, err := countPromoUsageTx(ctx, q, p.Code, accountID, now, false)
+	totalUsed, acctUsed, err := countPromoUsageTx(ctx, q, p.Code, accountID, now, rail == PromoRailStripeCard)
 	if err != nil {
 		return PromoCode{}, 0, err
 	}

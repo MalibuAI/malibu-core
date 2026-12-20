@@ -166,9 +166,22 @@ func (s *Server) handleStripeCheckout(w http.ResponseWriter, r *http.Request) {
 	case status == http.StatusBadRequest && code == "invalid_request_body":
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", `Body must be {"amount_usd": number, "save_payment_method": bool, "promo_code"?: string}`)
 	case (status == http.StatusBadRequest || status == http.StatusForbidden || status == http.StatusConflict) && strings.HasPrefix(code, "promo_"):
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(status)
-		_, _ = w.Write(payload)
+		var env struct {
+			Error struct {
+				Type    string `json:"type"`
+				Code    string `json:"code"`
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal(payload, &env); err == nil && env.Error.Code != "" {
+			errType := env.Error.Type
+			if errType == "" {
+				errType = "invalid_request_error"
+			}
+			writeError(w, status, errType, env.Error.Code, env.Error.Message)
+		} else {
+			writeError(w, status, "invalid_request_error", code, "Promo code could not be applied")
+		}
 	case status == http.StatusForbidden && code == "stripe_account_frozen":
 		writeError(w, http.StatusForbidden, "permission_error", "stripe_account_frozen", "Card top-ups are suspended while a payment dispute is open")
 	case status == http.StatusBadGateway && code == "stripe_upstream_error":

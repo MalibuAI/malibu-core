@@ -1076,7 +1076,7 @@ SELECT
     COALESCE(SUM(CASE WHEN r.status = 'redeemed' THEN r.net_cents ELSE 0 END), 0) AS net_cash_cents,
     COALESCE(SUM(CASE WHEN r.status = 'redeemed' THEN r.bonus_credits ELSE 0 END), 0) AS bonus_credits,
     COALESCE((SELECT SUM(g.bonus_credits) FROM pending_promo_grants g WHERE g.promo_code = p.code AND g.status = 'pending'), 0) AS pending_unlock_credits,
-    COALESCE((SELECT SUM(c.clawed_back_promo_credits + c.charged_to_owed_credits) FROM promo_credit_clawbacks c WHERE c.promo_code = p.code), 0) AS clawed_back_credits
+    MAX(COALESCE((SELECT SUM(c.clawed_back_promo_credits + c.charged_to_owed_credits) FROM promo_credit_clawbacks c WHERE c.promo_code = p.code), 0) - COALESCE((SELECT SUM(rv.restored_promo_credits + rv.restored_owed_credits) FROM promo_credit_clawback_reversals rv WHERE rv.promo_code = p.code), 0), 0) AS clawed_back_credits
 FROM promo_codes p
 LEFT JOIN promo_redemptions r ON r.promo_code = p.code
 GROUP BY p.code, p.kind, p.active

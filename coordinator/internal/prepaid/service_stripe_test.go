@@ -506,8 +506,10 @@ func TestStripePaygPromoCheckoutAndDualWebhook(t *testing.T) {
 	if rec.Code != http.StatusCreated || !bytes.Contains(rec.Body.Bytes(), []byte(`"pending_bonus_credits":5000000`)) {
 		t.Fatalf("valid promo checkout status=%d body=%s", rec.Code, rec.Body.String())
 	}
-	if lastIdemKey != "payg_checkout:acct_p2b:idem_p2b_1" || lastPromoMeta != "PAYG20" || lastPIPromoMeta != "PAYG20" {
-		t.Fatalf("unexpected stripe checkout form: idem=%q meta=%q piMeta=%q", lastIdemKey, lastPromoMeta, lastPIPromoMeta)
+	wantSum := sha256.Sum256([]byte("acct_p2b\x00idem_p2b_1"))
+	wantIdem := "payg_checkout:" + hex.EncodeToString(wantSum[:16])
+	if lastIdemKey != wantIdem || lastPromoMeta != "PAYG20" || lastPIPromoMeta != "PAYG20" {
+		t.Fatalf("unexpected stripe checkout form: idem=%q (want %q) meta=%q piMeta=%q", lastIdemKey, wantIdem, lastPromoMeta, lastPIPromoMeta)
 	}
 
 	// payment_intent.succeeded returns 503 when card.fingerprint lookup fails on a promo checkout.

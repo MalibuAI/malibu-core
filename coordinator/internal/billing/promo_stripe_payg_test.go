@@ -163,11 +163,11 @@ func TestStripePaygPromo_SpendToUnlockDualWebhookAndVanityPartner(t *testing.T) 
 		t.Fatalf("auto_recharge must not book promo grant")
 	}
 
-	// 7. Full cumulative spend + 24h -> unlocks bonus and applies vanity partner attribution.
+	// 7. Full cumulative spend + 24h (past 10m recheck backoff) -> unlocks bonus and applies vanity partner attribution.
 	if _, err := store.db.ExecContext(ctx, `UPDATE prepaid_balances SET spent_credits = 25000000 WHERE account_id = 'acct_s1'`); err != nil {
 		t.Fatalf("simulate full spend: %v", err)
 	}
-	if n, err := store.UnlockPendingStripePromoGrants(ctx, 10, now.Add(25*time.Hour)); err != nil || n != 1 {
+	if n, err := store.UnlockPendingStripePromoGrants(ctx, 10, now.Add(25*time.Hour+11*time.Minute)); err != nil || n != 1 {
 		t.Fatalf("unlock due grant: n=%d err=%v", n, err)
 	}
 	bal, _ = store.PrepaidBalanceFor(ctx, "acct_s1")
@@ -284,12 +284,300 @@ func TestStripePaygPromo_RefundDisputeClawbackAndWonRestore(t *testing.T) {
 	for _, row := range report {
 		if row.Code == "CLAW20" {
 			found = true
-			if row.ClawedBackCredits != 10_000_000 { // 5M on B + 5M logged on C
-				t.Fatalf("CLAW20 clawed_back_credits=%d, want 10000000", row.ClawedBackCredits)
+			if row.ClawedBackCredits != 5_000_000 { // 5M net on B; C's 5M was reversed on dispute.won
+				t.Fatalf("CLAW20 clawed_back_credits=%d, want 5000000", row.ClawedBackCredits)
 			}
 		}
 	}
 	if !found {
 		t.Fatalf("CLAW20 missing from report: %+v", report)
+	}
+}
+
+func TestStripePaygPromo_DisputeWonThenRefundMultiDisputeAndPartialRefund(t *testing.T) {
+	_, store := newRequestAndBillingStores(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	seedStripePaygPromo(t, store, "REV20", now)
+
+	// 1. Dispute won -> subsequent refund MUST claw back the restored 5M bonus.
+	if _, err := store.CreditStripeDeposit(ctx, StripeDepositInput{
+		EventID: "evt_r1", EventType: "payment_intent.succeeded", PaymentIntentID: "pi_rev_1",
+		AccountID: "acct_rev_1", StripeCustomerID: "cus_rev_1", Source: "checkout",
+		AmountCredits: 25_000_000, CardFingerprint: "fp_rev_1", PromoCode: "REV20",
+	}, now); err != nil {
+		t.Fatalf("deposit rev1: %v", err)
+	}
+	if _, err := store.db.ExecContext(ctx, `UPDATE prepaid_balances SET spent_credits = 25000000 WHERE account_id = 'acct_rev_1'`); err != nil {
+		t.Fatalf("spend rev1: %v", err)
+	}
+	if n, err := store.UnlockPendingStripePromoGrants(ctx, 10, now.Add(25*time.Hour)); err != nil || n != 1 {
+		t.Fatalf("unlock rev1: n=%d err=%v", n, err)
+	}
+	if _, err := store.ApplyStripeDisputeCreated(ctx, "evt_rd1", "dp_rev_1", "pi_rev_1", 25_000_000, now.Add(26*time.Hour)); err != nil {
+		t.Fatalf("dispute created rev1: %v", err)
+	}
+	if _, err := store.ApplyStripeDisputeClosed(ctx, "evt_rw1", "dp_rev_1", "won", now.Add(27*time.Hour)); err != nil {
+		t.Fatalf("dispute won rev1: %v", err)
+	}
+	if _, err := store.ApplyStripeRefund(ctx, "evt_rr1", "pi_rev_1", 25_000_000, now.Add(28*time.Hour)); err != nil {
+		t.Fatalf("refund after win rev1: %v", err)
+	}
+	pBal1, _ := store.PromoBalanceFor(ctx, "acct_rev_1")
+	var st1 string
+	_ = store.db.QueryRowContext(ctx, `SELECT status FROM pending_promo_grants WHERE payment_intent_id = 'pi_rev_1'`).Scan(&st1)
+	if pBal1.GrantedCredits != 0 || st1 != "clawed_back" {
+		t.Fatalf("refund after dispute-won should claw back restored 5M: granted=%d status=%q", pBal1.GrantedCredits, st1)
+	}
+
+	// 2. Multiple disputes on same PI: dp_m1 + dp_m2 both won -> bonus restored.
+	if _, err := store.CreditStripeDeposit(ctx, StripeDepositInput{
+		EventID: "evt_m1", EventType: "payment_intent.succeeded", PaymentIntentID: "pi_md_1",
+		AccountID: "acct_md_1", StripeCustomerID: "cus_md_1", Source: "checkout",
+		AmountCredits: 25_000_000, CardFingerprint: "fp_md_1", PromoCode: "REV20",
+	}, now); err != nil {
+		t.Fatalf("deposit md1: %v", err)
+	}
+	if _, err := store.db.ExecContext(ctx, `UPDATE prepaid_balances SET spent_credits = 25000000 WHERE account_id = 'acct_md_1'`); err != nil {
+		t.Fatalf("spend md1: %v", err)
+	}
+	if n, err := store.UnlockPendingStripePromoGrants(ctx, 10, now.Add(25*time.Hour)); err != nil || n != 1 {
+		t.Fatalf("unlock md1: n=%d err=%v", n, err)
+	}
+	if _, err := store.ApplyStripeDisputeCreated(ctx, "evt_mdc1", "dp_m1", "pi_md_1", 25_000_000, now.Add(26*time.Hour)); err != nil {
+		t.Fatalf("dispute m1: %v", err)
+	}
+	if _, err := store.ApplyStripeDisputeCreated(ctx, "evt_mdc2", "dp_m2", "pi_md_1", 25_000_000, now.Add(26*time.Hour+time.Minute)); err != nil {
+		t.Fatalf("dispute m2: %v", err)
+	}
+	if _, err := store.ApplyStripeDisputeClosed(ctx, "evt_mdw1", "dp_m1", "won", now.Add(27*time.Hour)); err != nil {
+		t.Fatalf("win m1: %v", err)
+	}
+	if pBalMid, _ := store.PromoBalanceFor(ctx, "acct_md_1"); pBalMid.GrantedCredits != 0 {
+		t.Fatalf("must not restore while dp_m2 open: granted=%d", pBalMid.GrantedCredits)
+	}
+	if _, err := store.ApplyStripeDisputeClosed(ctx, "evt_mdw2", "dp_m2", "won", now.Add(28*time.Hour)); err != nil {
+		t.Fatalf("win m2: %v", err)
+	}
+	if pBalM, _ := store.PromoBalanceFor(ctx, "acct_md_1"); pBalM.GrantedCredits != 5_000_000 {
+		t.Fatalf("winning both disputes must restore 5M: got %d", pBalM.GrantedCredits)
+	}
+
+	// 3. Partial refund ($5 on $25, net $20 >= min) + dispute ($20) + dispute won -> restores 4M, leaves 1M net clawed.
+	if _, err := store.CreditStripeDeposit(ctx, StripeDepositInput{
+		EventID: "evt_p1", EventType: "payment_intent.succeeded", PaymentIntentID: "pi_pd_1",
+		AccountID: "acct_pd_1", StripeCustomerID: "cus_pd_1", Source: "checkout",
+		AmountCredits: 25_000_000, CardFingerprint: "fp_pd_1", PromoCode: "REV20",
+	}, now); err != nil {
+		t.Fatalf("deposit pd1: %v", err)
+	}
+	if _, err := store.db.ExecContext(ctx, `UPDATE prepaid_balances SET spent_credits = 25000000 WHERE account_id = 'acct_pd_1'`); err != nil {
+		t.Fatalf("spend pd1: %v", err)
+	}
+	if n, err := store.UnlockPendingStripePromoGrants(ctx, 10, now.Add(25*time.Hour)); err != nil || n != 1 {
+		t.Fatalf("unlock pd1: n=%d err=%v", n, err)
+	}
+	if _, err := store.ApplyStripeRefund(ctx, "evt_pdr1", "pi_pd_1", 5_000_000, now.Add(26*time.Hour)); err != nil {
+		t.Fatalf("partial refund pd1: %v", err)
+	}
+	if _, err := store.ApplyStripeDisputeCreated(ctx, "evt_pdc1", "dp_pd1", "pi_pd_1", 20_000_000, now.Add(27*time.Hour)); err != nil {
+		t.Fatalf("dispute pd1: %v", err)
+	}
+	if _, err := store.ApplyStripeDisputeClosed(ctx, "evt_pdw1", "dp_pd1", "won", now.Add(28*time.Hour)); err != nil {
+		t.Fatalf("win pd1: %v", err)
+	}
+	pBalPD, _ := store.PromoBalanceFor(ctx, "acct_pd_1")
+	var stPD string
+	_ = store.db.QueryRowContext(ctx, `SELECT status FROM pending_promo_grants WHERE payment_intent_id = 'pi_pd_1'`).Scan(&stPD)
+	if pBalPD.GrantedCredits != 4_000_000 || stPD != "granted" {
+		t.Fatalf("partial refund + dispute won should restore 4M (granted=4M, status=granted), got granted=%d status=%q", pBalPD.GrantedCredits, stPD)
+	}
+}
+
+func TestStripePaygPromo_QueueRotationNoStarvation(t *testing.T) {
+	_, store := newRequestAndBillingStores(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	cap100 := int64(100)
+	if _, err := store.CreatePromoCode(ctx, CreatePromoCodeInput{
+		Code: "QUEUE20", Kind: PromoKindBonusPercent, AppliesTo: PromoAppliesToPaygTopUp,
+		AllowedRails: "stripe_card", BonusBps: 2000, MinDepositCredits: 20_000_000,
+		MaxBonusCredits: 10_000_000, MaxRedemptionsPerAccount: &cap100,
+	}, now); err != nil {
+		t.Fatalf("CreatePromoCode: %v", err)
+	}
+	// Seed 55 older due grants with zero spend.
+	for i := 0; i < 55; i++ {
+		pi := "pi_idle_" + string(rune('a'+i/26)) + string(rune('a'+i%26))
+		acct := "acct_idle_" + string(rune('a'+i/26)) + string(rune('a'+i%26))
+		fp := "fp_idle_" + string(rune('a'+i/26)) + string(rune('a'+i%26))
+		if _, err := store.CreditStripeDeposit(ctx, StripeDepositInput{
+			EventID: "evt_" + pi, EventType: "payment_intent.succeeded", PaymentIntentID: pi,
+			AccountID: acct, StripeCustomerID: "cus_" + acct, Source: "checkout",
+			AmountCredits: 25_000_000, CardFingerprint: fp, PromoCode: "QUEUE20",
+		}, now.Add(time.Duration(i)*time.Second)); err != nil {
+			t.Fatalf("seed idle %d: %v", i, err)
+		}
+	}
+	// Seed grant #56 with full spend.
+	if _, err := store.CreditStripeDeposit(ctx, StripeDepositInput{
+		EventID: "evt_ready", EventType: "payment_intent.succeeded", PaymentIntentID: "pi_ready_56",
+		AccountID: "acct_ready_56", StripeCustomerID: "cus_ready_56", Source: "checkout",
+		AmountCredits: 25_000_000, CardFingerprint: "fp_ready_56", PromoCode: "QUEUE20",
+	}, now.Add(time.Minute)); err != nil {
+		t.Fatalf("seed ready: %v", err)
+	}
+	if _, err := store.db.ExecContext(ctx, `UPDATE prepaid_balances SET spent_credits = 25000000 WHERE account_id = 'acct_ready_56'`); err != nil {
+		t.Fatalf("spend ready: %v", err)
+	}
+	// Tick 1 rotates first 50 idle rows; Tick 2 (1s later) reaches grant #56 and unlocks it!
+	n1, err := store.UnlockPendingStripePromoGrants(ctx, 50, now.Add(25*time.Hour))
+	if err != nil || n1 != 0 {
+		t.Fatalf("tick1: n=%d err=%v", n1, err)
+	}
+	n2, err := store.UnlockPendingStripePromoGrants(ctx, 50, now.Add(25*time.Hour+time.Second))
+	if err != nil || n2 != 1 {
+		t.Fatalf("tick2 should unlock grant #56 without starvation: n=%d err=%v", n2, err)
+	}
+}
+
+func TestStripePaygPromo_ConcurrentSpendOverlapAndNoSelfPoisonAndD5(t *testing.T) {
+	_, store := newRequestAndBillingStores(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	cap2 := int64(2)
+	if _, err := store.CreatePromoCode(ctx, CreatePromoCodeInput{
+		Code: "REP20", Kind: PromoKindBonusPercent, AppliesTo: PromoAppliesToPaygTopUp,
+		AllowedRails: "stripe_card", BonusBps: 2000, MinDepositCredits: 20_000_000,
+		MaxBonusCredits: 10_000_000, MaxRedemptionsPerAccount: &cap2,
+	}, now); err != nil {
+		t.Fatalf("CreatePromoCode REP20: %v", err)
+	}
+	// 1. Two concurrent $25 deposits before spending anything.
+	for _, pi := range []string{"pi_ov_1", "pi_ov_2"} {
+		if _, err := store.CreditStripeDeposit(ctx, StripeDepositInput{
+			EventID: "evt_" + pi, EventType: "payment_intent.succeeded", PaymentIntentID: pi,
+			AccountID: "acct_ov", StripeCustomerID: "cus_ov", Source: "checkout",
+			AmountCredits: 25_000_000, CardFingerprint: "fp_ov_1", PromoCode: "REP20",
+		}, now); err != nil {
+			t.Fatalf("deposit %s: %v", pi, err)
+		}
+	}
+	// Spending only $25 unlocks ONLY 1 grant, not both.
+	if _, err := store.db.ExecContext(ctx, `UPDATE prepaid_balances SET spent_credits = 25000000 WHERE account_id = 'acct_ov'`); err != nil {
+		t.Fatalf("spend 25M: %v", err)
+	}
+	if n, err := store.UnlockPendingStripePromoGrants(ctx, 10, now.Add(25*time.Hour)); err != nil || n != 1 {
+		t.Fatalf("expected exactly 1 unlock for $25 spend across 2 concurrent $25 grants, got n=%d err=%v", n, err)
+	}
+	// Spending another $25 ($50 total) unlocks the 2nd grant.
+	if _, err := store.db.ExecContext(ctx, `UPDATE prepaid_balances SET spent_credits = 50000000 WHERE account_id = 'acct_ov'`); err != nil {
+		t.Fatalf("spend 50M: %v", err)
+	}
+	if n, err := store.UnlockPendingStripePromoGrants(ctx, 10, now.Add(25*time.Hour+11*time.Minute)); err != nil || n != 1 {
+		t.Fatalf("expected 2nd unlock after $50 cumulative spend, got n=%d err=%v", n, err)
+	}
+
+	// 2. Simultaneous checkout.session.completed for acct_A & acct_B, then backfill same cardFP.
+	cap1 := int64(1)
+	if _, err := store.CreatePromoCode(ctx, CreatePromoCodeInput{
+		Code: "ONCE20", Kind: PromoKindBonusPercent, AppliesTo: PromoAppliesToPaygTopUp,
+		AllowedRails: "stripe_card", BonusBps: 2000, MinDepositCredits: 20_000_000,
+		MaxBonusCredits: 10_000_000, MaxRedemptionsPerAccount: &cap1,
+	}, now); err != nil {
+		t.Fatalf("CreatePromoCode ONCE20: %v", err)
+	}
+	if _, err := store.CreditStripeDeposit(ctx, StripeDepositInput{
+		EventID: "evt_race_a_cs", EventType: "checkout.session.completed", PaymentIntentID: "pi_race_a",
+		AccountID: "acct_race_a", StripeCustomerID: "cus_race_a", CheckoutSessionID: "cs_race_a",
+		Source: "checkout", AmountCredits: 25_000_000, PromoCode: "ONCE20",
+	}, now); err != nil {
+		t.Fatalf("race a cs: %v", err)
+	}
+	// ValidatePaygPromo MUST see the pending reserved row and reject a 2nd checkout on acct_race_a.
+	if _, err := store.ValidatePaygPromo(ctx, "acct_race_a", "ONCE20", PromoRailStripeCard, 25_000_000, now.Add(time.Second)); err != ErrPromoUsedUp {
+		t.Fatalf("ValidatePaygPromo with pending grant: err=%v, want ErrPromoUsedUp", err)
+	}
+	if _, err := store.CreditStripeDeposit(ctx, StripeDepositInput{
+		EventID: "evt_race_b_cs", EventType: "checkout.session.completed", PaymentIntentID: "pi_race_b",
+		AccountID: "acct_race_b", StripeCustomerID: "cus_race_b", CheckoutSessionID: "cs_race_b",
+		Source: "checkout", AmountCredits: 25_000_000, PromoCode: "ONCE20",
+	}, now.Add(time.Second)); err != nil {
+		t.Fatalf("race b cs: %v", err)
+	}
+	// Backfill B first (voided), then A (MUST NOT be self-poisoned by B's card_fingerprint_limit void!).
+	if _, err := store.CreditStripeDeposit(ctx, StripeDepositInput{
+		EventID: "evt_race_b_pi", EventType: "payment_intent.succeeded", PaymentIntentID: "pi_race_b",
+		AccountID: "acct_race_b", StripeCustomerID: "cus_race_b", Source: "checkout",
+		AmountCredits: 25_000_000, CardFingerprint: "fp_shared_race", PromoCode: "ONCE20",
+	}, now.Add(2*time.Second)); err != nil {
+		t.Fatalf("race b pi: %v", err)
+	}
+	if _, err := store.CreditStripeDeposit(ctx, StripeDepositInput{
+		EventID: "evt_race_a_pi", EventType: "payment_intent.succeeded", PaymentIntentID: "pi_race_a",
+		AccountID: "acct_race_a", StripeCustomerID: "cus_race_a", Source: "checkout",
+		AmountCredits: 25_000_000, CardFingerprint: "fp_shared_race", PromoCode: "ONCE20",
+	}, now.Add(3*time.Second)); err != nil {
+		t.Fatalf("race a pi: %v", err)
+	}
+	// Insert affiliate attribution for acct_race_a to verify D5 cross-rail consumption on unlock.
+	if _, err := store.db.ExecContext(ctx, `INSERT INTO affiliate_attributions (referred_account_id, referrer_account_id, referral_code, source, attributed_at_utc, expires_at_utc, blocked_reason, first_deposit_bonus_granted) VALUES ('acct_race_a', 'acct_ref_x', 'REFX', 'link', ?, ?, '', 0)`, now.Format(promoTSFmt), now.Add(30*24*time.Hour).Format(promoTSFmt)); err != nil {
+		t.Fatalf("seed affiliate attr: %v", err)
+	}
+	if _, err := store.db.ExecContext(ctx, `UPDATE prepaid_balances SET spent_credits = 25000000 WHERE account_id IN ('acct_race_a','acct_race_b')`); err != nil {
+		t.Fatalf("spend race: %v", err)
+	}
+	if n, err := store.UnlockPendingStripePromoGrants(ctx, 10, now.Add(25*time.Hour)); err != nil || n != 1 {
+		t.Fatalf("expected acct_race_a to unlock and acct_race_b voided, got n=%d err=%v", n, err)
+	}
+	var stA, stB string
+	var refGranted int
+	_ = store.db.QueryRowContext(ctx, `SELECT status FROM pending_promo_grants WHERE payment_intent_id = 'pi_race_a'`).Scan(&stA)
+	_ = store.db.QueryRowContext(ctx, `SELECT status FROM pending_promo_grants WHERE payment_intent_id = 'pi_race_b'`).Scan(&stB)
+	_ = store.db.QueryRowContext(ctx, `SELECT first_deposit_bonus_granted FROM affiliate_attributions WHERE referred_account_id = 'acct_race_a'`).Scan(&refGranted)
+	if stA != "granted" || stB != "voided" || refGranted != 1 {
+		t.Fatalf("race/D5 result: stA=%q stB=%q refGranted=%d, want granted/voided/1", stA, stB, refGranted)
+	}
+}
+
+func TestStripePaygPromo_AlreadyCreditedBaselineAndExcludesUnlimitedFees(t *testing.T) {
+	_, store := newRequestAndBillingStores(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	if _, err := store.CreatePromoCode(ctx, CreatePromoCodeInput{
+		Code: "FIRST20", Kind: PromoKindBonusPercent, AppliesTo: PromoAppliesToPaygTopUp,
+		AllowedRails: "stripe_card", BonusBps: 2000, MinDepositCredits: 20_000_000,
+		MaxBonusCredits: 10_000_000, FirstPurchaseOnly: true,
+	}, now); err != nil {
+		t.Fatalf("CreatePromoCode FIRST20: %v", err)
+	}
+	// payment_intent.succeeded arrives FIRST without promo_code; checkout.session.completed SECOND with promo_code.
+	if _, err := store.CreditStripeDeposit(ctx, StripeDepositInput{
+		EventID: "evt_first_pi", EventType: "payment_intent.succeeded", PaymentIntentID: "pi_first_1",
+		AccountID: "acct_first_1", StripeCustomerID: "cus_first_1", Source: "checkout",
+		AmountCredits: 25_000_000, CardFingerprint: "fp_first_1",
+	}, now); err != nil {
+		t.Fatalf("first pi: %v", err)
+	}
+	if _, err := store.CreditStripeDeposit(ctx, StripeDepositInput{
+		EventID: "evt_first_cs", EventType: "checkout.session.completed", PaymentIntentID: "pi_first_1",
+		AccountID: "acct_first_1", StripeCustomerID: "cus_first_1", CheckoutSessionID: "cs_first_1",
+		Source: "checkout", AmountCredits: 25_000_000, PromoCode: "FIRST20",
+	}, now.Add(time.Second)); err != nil {
+		t.Fatalf("second cs: %v", err)
+	}
+	var isFirst int
+	if err := store.db.QueryRowContext(ctx, `SELECT is_first_purchase FROM pending_promo_grants WHERE payment_intent_id = 'pi_first_1'`).Scan(&isFirst); err != nil || isFirst != 1 {
+		t.Fatalf("expected is_first_purchase=1 on AlreadyCredited booking, got %d err=%v", isFirst, err)
+	}
+	// Buying a balance-funded Unlimited Plan fee does NOT satisfy metered PAYG Spend-to-Unlock.
+	if _, err := store.db.ExecContext(ctx, `
+INSERT INTO plan_fee_charges (account_id, tier, event_type, model, funding, price_credits, period_start_ms, period_end_ms, created_at_utc)
+VALUES ('acct_first_1', 'unlimited', 'subscribe', 'deepseek/deepseek-v4.1-flash', 'balance', 29000000, ?, ?, ?)`,
+		now.UnixMilli(), now.Add(30*24*time.Hour).UnixMilli(), now.Format(promoTSFmt)); err != nil {
+		t.Fatalf("insert plan_fee_charges: %v", err)
+	}
+	if n, err := store.UnlockPendingStripePromoGrants(ctx, 10, now.Add(25*time.Hour)); err != nil || n != 0 {
+		t.Fatalf("unlimited plan fee must not unlock PAYG promo: n=%d err=%v", n, err)
 	}
 }

@@ -15,6 +15,10 @@ const (
 	// so immediate refunds or stolen-card chargebacks void the grant before spend (D3/C4).
 	DefaultStripePaygPromoHoldWindow = 24 * time.Hour
 
+	// stripePaygRecheckBackoff rotates deferred (unspent / blocked) due grants to
+	// the back of the unlock queue so they never starve newer eligible grants.
+	stripePaygRecheckBackoff = 10 * time.Minute
+
 	// stripePaygReservationSentinel keeps reserved PAYG redemptions active until
 	// unlock or void (never auto-expired by the 35m Unlimited checkout TTL sweep).
 	stripePaygReservationSentinel = "9999-12-31T23:59:59Z"
@@ -30,16 +34,21 @@ CREATE TABLE IF NOT EXISTS pending_promo_grants (
     min_deposit_credits INTEGER NOT NULL DEFAULT 0 CHECK(min_deposit_credits >= 0),
     required_paid_spend_credits INTEGER NOT NULL CHECK(required_paid_spend_credits > 0),
     baseline_paid_spend_credits INTEGER NOT NULL DEFAULT 0 CHECK(baseline_paid_spend_credits >= 0),
+    promo_kind TEXT NOT NULL DEFAULT '',
+    promo_bonus_bps INTEGER NOT NULL DEFAULT 0 CHECK(promo_bonus_bps >= 0),
+    promo_bonus_credits INTEGER NOT NULL DEFAULT 0 CHECK(promo_bonus_credits >= 0),
+    promo_max_bonus_credits INTEGER NOT NULL DEFAULT 0 CHECK(promo_max_bonus_credits >= 0),
     is_first_purchase INTEGER NOT NULL DEFAULT 0 CHECK(is_first_purchase IN (0,1)),
     card_fingerprint TEXT NOT NULL DEFAULT '',
     unlock_after_utc TEXT NOT NULL,
+    next_check_at_utc TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL CHECK(status IN ('pending','granted','voided','clawed_back')),
     granted_at_utc TEXT NOT NULL DEFAULT '',
     voided_reason TEXT NOT NULL DEFAULT '',
     created_at_utc TEXT NOT NULL,
     updated_at_utc TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_pending_promo_grants_due ON pending_promo_grants(status, unlock_after_utc) WHERE status = 'pending';
+CREATE INDEX IF NOT EXISTS idx_pending_promo_grants_due ON pending_promo_grants(status, next_check_at_utc, unlock_after_utc) WHERE status = 'pending';
 CREATE INDEX IF NOT EXISTS idx_pending_promo_grants_acct ON pending_promo_grants(account_id, created_at_utc);
 CREATE INDEX IF NOT EXISTS idx_pending_promo_grants_code ON pending_promo_grants(promo_code, status);
 
@@ -56,10 +65,33 @@ CREATE TABLE IF NOT EXISTS promo_credit_clawbacks (
 );
 CREATE INDEX IF NOT EXISTS idx_promo_credit_clawbacks_pi ON promo_credit_clawbacks(payment_intent_id, id);
 CREATE INDEX IF NOT EXISTS idx_promo_credit_clawbacks_acct ON promo_credit_clawbacks(account_id, id);
+CREATE INDEX IF NOT EXISTS idx_promo_credit_clawbacks_code ON promo_credit_clawbacks(promo_code);
 CREATE TRIGGER IF NOT EXISTS promo_credit_clawbacks_no_update
 BEFORE UPDATE ON promo_credit_clawbacks BEGIN SELECT RAISE(ABORT, 'promo_credit_clawbacks is append-only'); END;
 CREATE TRIGGER IF NOT EXISTS promo_credit_clawbacks_no_delete
 BEFORE DELETE ON promo_credit_clawbacks BEGIN SELECT RAISE(ABORT, 'promo_credit_clawbacks is append-only'); END;
+
+CREATE TABLE IF NOT EXISTS promo_credit_clawback_reversals (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    clawback_id INTEGER NOT NULL REFERENCES promo_credit_clawbacks(id),
+    account_id TEXT NOT NULL,
+    payment_intent_id TEXT NOT NULL,
+    promo_code TEXT NOT NULL,
+    source_event_ref TEXT NOT NULL,
+    restored_promo_credits INTEGER NOT NULL CHECK(restored_promo_credits >= 0),
+    restored_owed_credits INTEGER NOT NULL CHECK(restored_owed_credits >= 0),
+    created_at_utc TEXT NOT NULL,
+    UNIQUE(clawback_id, source_event_ref)
+);
+CREATE INDEX IF NOT EXISTS idx_promo_cb_reversals_pi ON promo_credit_clawback_reversals(payment_intent_id, id);
+CREATE INDEX IF NOT EXISTS idx_promo_cb_reversals_cb ON promo_credit_clawback_reversals(clawback_id);
+CREATE INDEX IF NOT EXISTS idx_promo_cb_reversals_code ON promo_credit_clawback_reversals(promo_code);
+CREATE TRIGGER IF NOT EXISTS promo_credit_clawback_reversals_no_update
+BEFORE UPDATE ON promo_credit_clawback_reversals BEGIN SELECT RAISE(ABORT, 'promo_credit_clawback_reversals is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS promo_credit_clawback_reversals_no_delete
+BEFORE DELETE ON promo_credit_clawback_reversals BEGIN SELECT RAISE(ABORT, 'promo_credit_clawback_reversals is append-only'); END;
+
+CREATE INDEX IF NOT EXISTS idx_promo_redemptions_fp_code_all ON promo_redemptions(promo_code, card_fingerprint) WHERE card_fingerprint <> '' AND status IN ('reserved','redeemed','voided','clawed_back');
 `
 
 // PendingPromoGrant represents a Stripe PAYG Spend-to-Unlock bonus awaiting
@@ -79,6 +111,40 @@ type PendingPromoGrant struct {
 	VoidedReason             string `json:"voided_reason,omitempty"`
 	CreatedAtUTC             string `json:"created_at_utc"`
 	UpdatedAtUTC             string `json:"updated_at_utc"`
+}
+
+// stripePromoPaidSpendCreditsTx returns cumulative metered paid spend (excluding
+// promo credits and balance-funded Unlimited Plan fees) for Spend-to-Unlock checks.
+func stripePromoPaidSpendCreditsTx(ctx context.Context, q allowanceDB, accountID string) (int64, error) {
+	var spent int64
+	if err := q.QueryRowContext(ctx, `
+SELECT COALESCE((SELECT spent_credits FROM prepaid_balances WHERE account_id = ?1), 0)
+     + MAX(COALESCE((SELECT routed_prepaid_gross_credits - routed_promo_credits FROM prepaid_ledger_totals WHERE account_id = ?1), 0), 0)
+     + MAX(COALESCE((SELECT media_prepaid_gross_credits - media_promo_credits FROM prepaid_ledger_totals WHERE account_id = ?1), 0), 0)`,
+		accountID).Scan(&spent); err != nil {
+		return 0, fmt.Errorf("promo stripe payg: metered spend: %w", err)
+	}
+	return max(spent, 0), nil
+}
+
+// hasPriorPurchaseExcludingStripePITx checks whether accountID had any purchase
+// prior to the already-recorded Stripe payment intent piID (used only when a
+// second webhook arrives on AlreadyCredited without an existing grant row).
+func hasPriorPurchaseExcludingStripePITx(ctx context.Context, conn *sql.Conn, accountID, piID string) (bool, error) {
+	txHashKey := "stripe:" + piID
+	var thisNetPaid int64
+	if err := conn.QueryRowContext(ctx, `
+SELECT COALESCE((SELECT credited_credits - clawback_offset_credits FROM prepaid_stripe_payments WHERE payment_intent_id = ?1), 0)`,
+		piID).Scan(&thisNetPaid); err != nil {
+		return true, fmt.Errorf("promo stripe payg: lookup this pi net paid: %w", err)
+	}
+	return hasRow(ctx, conn, "prior purchase excl pi", `SELECT
+		EXISTS(SELECT 1 FROM prepaid_balances WHERE account_id = ?1 AND paid_credits > ?4)
+		OR EXISTS(SELECT 1 FROM prepaid_payments WHERE account_id = ?1 AND status = 'credited' AND tx_hash <> ?2)
+		OR EXISTS(SELECT 1 FROM prepaid_stripe_payments WHERE account_id = ?1 AND payment_intent_id <> ?3)
+		OR EXISTS(SELECT 1 FROM plan_fee_charges WHERE account_id = ?1)
+		OR EXISTS(SELECT 1 FROM unlimited_subscription_invoices WHERE account_id = ?1 AND charge_id > 0)`,
+		accountID, txHashKey, piID, max(thisNetPaid, 0))
 }
 
 // ListPendingStripePromoGrants returns pending Spend-to-Unlock grants for accountID.
@@ -113,16 +179,28 @@ SELECT payment_intent_id, account_id, promo_code, deposit_credits, bonus_credits
 	return out, rows.Err()
 }
 
-func cardFingerprintExceedsPromoCapTx(ctx context.Context, conn *sql.Conn, p PromoCode, cardFP, excludePI string) (bool, error) {
+// cardFingerprintExceedsPromoCapTx enforces per-card redemption caps across
+// accounts without allowing card_fingerprint_limit rejections to self-poison
+// earlier legitimate grants. When beforeCreatedAt is non-empty, only earlier
+// grants (by created_at_utc, payment_intent_id) or already-finalized redemptions
+// count, deterministically tie-breaking simultaneous dual-account races.
+func cardFingerprintExceedsPromoCapTx(ctx context.Context, conn *sql.Conn, p PromoCode, cardFP, excludePI, beforeCreatedAt string) (bool, error) {
 	if cardFP == "" {
 		return false, nil
 	}
 	var used int64
 	if err := conn.QueryRowContext(ctx, `
-SELECT COUNT(*) FROM promo_redemptions
- WHERE promo_code = ? AND card_fingerprint = ? AND source_ref <> ?
-   AND status IN ('reserved','redeemed','voided','clawed_back')`,
-		p.Code, cardFP, excludePI).Scan(&used); err != nil {
+SELECT COUNT(*)
+  FROM promo_redemptions r
+  LEFT JOIN pending_promo_grants g ON g.payment_intent_id = r.source_ref
+ WHERE r.promo_code = ?1
+   AND r.card_fingerprint = ?2
+   AND r.source_ref <> ?3
+   AND r.status IN ('reserved','redeemed','voided','clawed_back')
+   AND COALESCE(g.voided_reason, '') <> 'card_fingerprint_limit'
+   AND (?4 = '' OR g.payment_intent_id IS NULL OR r.status IN ('redeemed','clawed_back')
+        OR g.created_at_utc < ?4 OR (g.created_at_utc = ?4 AND r.source_ref < ?3))`,
+		p.Code, cardFP, excludePI, beforeCreatedAt).Scan(&used); err != nil {
 		return false, fmt.Errorf("promo stripe payg: fp cap: %w", err)
 	}
 	return used >= p.MaxRedemptionsPerAccount, nil
@@ -144,9 +222,72 @@ UPDATE promo_redemptions
 	return nil
 }
 
-// bookStripePaygPromoTx idempotently books (or backfills card_fingerprint on) a
-// Spend-to-Unlock pending_promo_grants row inside CreditStripeDeposit's transaction.
-// Ineligible promos are silently skipped so cash deposits always succeed.
+func deferPendingStripePromoTx(ctx context.Context, conn *sql.Conn, piID string, now time.Time) error {
+	nextCheck := now.UTC().Add(stripePaygRecheckBackoff).Format(promoTSFmt)
+	nowStr := now.UTC().Format(promoTSFmt)
+	if _, err := conn.ExecContext(ctx, `
+UPDATE pending_promo_grants
+   SET next_check_at_utc = ?, updated_at_utc = ?
+ WHERE payment_intent_id = ? AND status = 'pending'`, nextCheck, nowStr, piID); err != nil {
+		return fmt.Errorf("promo stripe payg: defer grant: %w", err)
+	}
+	return nil
+}
+
+func netClawedByPITx(ctx context.Context, conn *sql.Conn, piID string) (int64, error) {
+	var netClawed int64
+	if err := conn.QueryRowContext(ctx, `
+SELECT MAX(
+    COALESCE((SELECT SUM(clawed_back_promo_credits + charged_to_owed_credits) FROM promo_credit_clawbacks WHERE payment_intent_id = ?1), 0)
+  - COALESCE((SELECT SUM(restored_promo_credits + restored_owed_credits) FROM promo_credit_clawback_reversals WHERE payment_intent_id = ?1), 0),
+    0
+)`, piID).Scan(&netClawed); err != nil {
+		return 0, fmt.Errorf("promo stripe payg: net clawed: %w", err)
+	}
+	return netClawed, nil
+}
+
+func computeSnapshottedStripePaygBonusTx(
+	ctx context.Context,
+	conn *sql.Conn,
+	promoCode, promoKind string,
+	bonusBps, fixedBonus, maxBonus, minDeposit, netDeposit int64,
+) (int64, bool, error) {
+	if promoKind != "" {
+		snap := PromoCode{
+			Code:              promoCode,
+			Kind:              promoKind,
+			AppliesTo:         PromoAppliesToPaygTopUp,
+			AllowedRails:      PromoRailStripeCard,
+			BonusBps:          bonusBps,
+			BonusCredits:      fixedBonus,
+			MinDepositCredits: minDeposit,
+			MaxBonusCredits:   maxBonus,
+		}
+		bonus, err := ComputePaygPromoBonus(snap, PromoRailStripeCard, netDeposit)
+		if err != nil {
+			return 0, false, nil
+		}
+		return bonus, true, nil
+	}
+	p, found, err := getPromoCodeTx(ctx, conn, promoCode)
+	if err != nil {
+		return 0, false, err
+	}
+	if !found {
+		return 0, false, nil
+	}
+	bonus, err := ComputePaygPromoBonus(p, PromoRailStripeCard, netDeposit)
+	if err != nil {
+		return 0, false, nil
+	}
+	return bonus, true, nil
+}
+
+// bookStripePaygPromoTx idempotently books (or backfills card_fingerprint and
+// checkout_session_id on) a Spend-to-Unlock pending_promo_grants row inside
+// CreditStripeDeposit's transaction. Ineligible promos are silently skipped so
+// cash deposits always succeed.
 func bookStripePaygPromoTx(
 	ctx context.Context,
 	conn *sql.Conn,
@@ -166,13 +307,22 @@ func bookStripePaygPromoTx(
 	}
 	nowStr := now.UTC().Format(promoTSFmt)
 
-	// 1. Existing row: backfill card_fingerprint from payment_intent.succeeded
-	// (whichever webhook arrived second) and enforce card anti-farming / self-redeem.
-	var existingCode, existingStatus, existingFP string
+	// 1. Existing row: backfill checkout_session_id and/or card_fingerprint from
+	// whichever webhook arrived second, and enforce card anti-farming / self-redeem.
+	var existingCode, existingStatus, existingFP, existingCreatedAt string
 	err := conn.QueryRowContext(ctx, `
-SELECT promo_code, status, card_fingerprint FROM pending_promo_grants WHERE payment_intent_id = ?`, piID).
-		Scan(&existingCode, &existingStatus, &existingFP)
+SELECT promo_code, status, card_fingerprint, created_at_utc FROM pending_promo_grants WHERE payment_intent_id = ?`, piID).
+		Scan(&existingCode, &existingStatus, &existingFP, &existingCreatedAt)
 	if err == nil {
+		if checkoutSessionID != "" {
+			if _, err := conn.ExecContext(ctx, `
+UPDATE promo_redemptions
+   SET checkout_session_id = ?, updated_at_utc = ?
+ WHERE source_ref = ? AND rail = 'stripe_card' AND applies_to = 'payg_topup' AND checkout_session_id = ''`,
+				checkoutSessionID, nowStr, piID); err != nil {
+				return fmt.Errorf("promo stripe payg: backfill session id: %w", err)
+			}
+		}
 		if existingStatus != "pending" || cardFP == "" || existingFP != "" {
 			return nil
 		}
@@ -195,7 +345,7 @@ SELECT promo_code, status, card_fingerprint FROM pending_promo_grants WHERE paym
 			}
 			return err
 		}
-		exceeded, err := cardFingerprintExceedsPromoCapTx(ctx, conn, p, cardFP, piID)
+		exceeded, err := cardFingerprintExceedsPromoCapTx(ctx, conn, p, cardFP, piID, existingCreatedAt)
 		if err != nil {
 			return err
 		}
@@ -250,7 +400,7 @@ SELECT promo_code, status, card_fingerprint FROM pending_promo_grants WHERE paym
 		return err
 	}
 	if cardFP != "" {
-		exceeded, err := cardFingerprintExceedsPromoCapTx(ctx, conn, p, cardFP, piID)
+		exceeded, err := cardFingerprintExceedsPromoCapTx(ctx, conn, p, cardFP, piID, "")
 		if err != nil {
 			return err
 		}
@@ -278,11 +428,14 @@ SELECT promo_code, status, card_fingerprint FROM pending_promo_grants WHERE paym
 INSERT INTO pending_promo_grants (
     payment_intent_id, account_id, promo_code, deposit_credits, bonus_credits,
     min_deposit_credits, required_paid_spend_credits, baseline_paid_spend_credits,
-    is_first_purchase, card_fingerprint, unlock_after_utc, status, created_at_utc, updated_at_utc
-) VALUES (?,?,?,?,?,?,?,?,?,?,?, 'pending', ?,?)`,
+    promo_kind, promo_bonus_bps, promo_bonus_credits, promo_max_bonus_credits,
+    is_first_purchase, card_fingerprint, unlock_after_utc, next_check_at_utc,
+    status, created_at_utc, updated_at_utc
+) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?, 'pending', ?,?)`,
 		piID, accountID, p.Code, depositCredits, bonus,
 		p.MinDepositCredits, depositCredits, max(baselinePaidSpend, 0),
-		firstInt, cardFP, unlockAfter, nowStr, nowStr); err != nil {
+		p.Kind, p.BonusBps, p.BonusCredits, p.MaxBonusCredits,
+		firstInt, cardFP, unlockAfter, "", nowStr, nowStr); err != nil {
 		return fmt.Errorf("promo stripe payg: insert pending grant: %w", err)
 	}
 	if _, err := conn.ExecContext(ctx, `
@@ -299,8 +452,10 @@ INSERT INTO promo_redemptions (
 }
 
 // UnlockPendingStripePromoGrants promotes due pending Stripe PAYG promo grants
-// whose cumulative paid spend meets required_paid_spend_credits, whose 24h hold
-// has elapsed, and which remain free of refunds, disputes, and card-farming violations.
+// whose unallocated metered paid spend meets required_paid_spend_credits, whose
+// 24h hold has elapsed, and which remain free of refunds, disputes, and
+// card-farming violations. Deferred rows rotate behind next_check_at_utc so they
+// never starve newer eligible grants; single-row errors do not abort the batch.
 func (s *Store) UnlockPendingStripePromoGrants(ctx context.Context, limit int, now time.Time) (int, error) {
 	if limit <= 0 {
 		limit = 50
@@ -310,8 +465,10 @@ func (s *Store) UnlockPendingStripePromoGrants(ctx context.Context, limit int, n
 
 	rows, err := s.db.QueryContext(ctx, `
 SELECT payment_intent_id FROM pending_promo_grants
- WHERE status = 'pending' AND unlock_after_utc <= ?
- ORDER BY unlock_after_utc ASC LIMIT ?`, nowStr, limit)
+ WHERE status = 'pending' AND unlock_after_utc <= ?1
+   AND (next_check_at_utc = '' OR next_check_at_utc <= ?1)
+ ORDER BY next_check_at_utc ASC, unlock_after_utc ASC, payment_intent_id ASC
+ LIMIT ?2`, nowStr, limit)
 	if err != nil {
 		return 0, fmt.Errorf("promo stripe payg: list due grants: %w", err)
 	}
@@ -330,16 +487,25 @@ SELECT payment_intent_id FROM pending_promo_grants
 	}
 
 	unlocked := 0
+	var firstErr error
 	for _, piID := range piIDs {
 		didUnlock, err := s.tryUnlockOneStripePromoGrant(ctx, piID, now)
 		if err != nil {
-			return unlocked, err
+			if firstErr == nil {
+				firstErr = err
+			}
+			// Best-effort backoff so a poison row cannot stall the head of the queue.
+			nextCheck := now.UTC().Add(stripePaygRecheckBackoff).Format(promoTSFmt)
+			_, _ = s.db.ExecContext(ctx, `
+UPDATE pending_promo_grants SET next_check_at_utc = ?, updated_at_utc = ?
+ WHERE payment_intent_id = ? AND status = 'pending'`, nextCheck, nowStr, piID)
+			continue
 		}
 		if didUnlock {
 			unlocked++
 		}
 	}
-	return unlocked, nil
+	return unlocked, firstErr
 }
 
 func (s *Store) tryUnlockOneStripePromoGrant(ctx context.Context, piID string, now time.Time) (bool, error) {
@@ -347,19 +513,19 @@ func (s *Store) tryUnlockOneStripePromoGrant(ctx context.Context, piID string, n
 	var unlocked bool
 	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		var (
-			accountID, promoCode, cardFP, unlockAfterStr, status       string
-			depositCredits, bonusCredits, requiredSpend, baselineSpend int64
-			isFirstInt                                                 int
+			accountID, promoCode, cardFP, unlockAfterStr, status, createdAt string
+			depositCredits, bonusCredits, requiredSpend, baselineSpend      int64
+			isFirstInt                                                      int
 		)
 		err := conn.QueryRowContext(ctx, `
 SELECT account_id, promo_code, deposit_credits, bonus_credits,
        required_paid_spend_credits, baseline_paid_spend_credits,
-       is_first_purchase, card_fingerprint, unlock_after_utc, status
+       is_first_purchase, card_fingerprint, unlock_after_utc, status, created_at_utc
   FROM pending_promo_grants
  WHERE payment_intent_id = ?`, piID).Scan(
 			&accountID, &promoCode, &depositCredits, &bonusCredits,
 			&requiredSpend, &baselineSpend,
-			&isFirstInt, &cardFP, &unlockAfterStr, &status,
+			&isFirstInt, &cardFP, &unlockAfterStr, &status, &createdAt,
 		)
 		if errors.Is(err, sql.ErrNoRows) || status != "pending" {
 			return nil
@@ -383,12 +549,16 @@ SELECT account_id, promo_code, deposit_credits, bonus_credits,
 		if refunded > 0 {
 			return voidPendingStripePromoTx(ctx, conn, piID, "stripe_refund", nowStr)
 		}
-		var disputed int
-		if err := conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM prepaid_stripe_disputes WHERE payment_intent_id = ? AND status IN ('open','lost'))`, piID).Scan(&disputed); err != nil {
-			return fmt.Errorf("promo stripe payg: check disputes: %w", err)
+		var disputeID string
+		dispErr := conn.QueryRowContext(ctx, `
+SELECT dispute_id FROM prepaid_stripe_disputes
+ WHERE payment_intent_id = ? AND status IN ('open','lost')
+ ORDER BY created_at_utc ASC LIMIT 1`, piID).Scan(&disputeID)
+		if dispErr == nil {
+			return voidPendingStripePromoTx(ctx, conn, piID, "stripe_dispute:"+disputeID, nowStr)
 		}
-		if disputed != 0 {
-			return voidPendingStripePromoTx(ctx, conn, piID, "stripe_dispute", nowStr)
+		if !errors.Is(dispErr, sql.ErrNoRows) {
+			return fmt.Errorf("promo stripe payg: check disputes: %w", dispErr)
 		}
 
 		bal, err := prepaidBalance(ctx, conn, accountID)
@@ -396,11 +566,25 @@ SELECT account_id, promo_code, deposit_credits, bonus_credits,
 			return err
 		}
 		if bal.StripeBlocked() {
-			return nil
+			return deferPendingStripePromoTx(ctx, conn, piID, now)
 		}
-		// Cumulative paid spend check (works cleanly with auto-recharge).
-		if bal.SpentCredits-baselineSpend < requiredSpend {
-			return nil
+		// Metered paid spend only (excludes promo and Unlimited Plan fees),
+		// subtracting spend already allocated to other granted deposits above baselineSpend.
+		paidSpend, err := stripePromoPaidSpendCreditsTx(ctx, conn, accountID)
+		if err != nil {
+			return err
+		}
+		var overlappingSpend int64
+		if err := conn.QueryRowContext(ctx, `
+SELECT COALESCE(SUM(MIN(required_paid_spend_credits, baseline_paid_spend_credits + required_paid_spend_credits - ?1)), 0)
+  FROM pending_promo_grants
+ WHERE account_id = ?2 AND status = 'granted'
+   AND baseline_paid_spend_credits + required_paid_spend_credits > ?1`,
+			baselineSpend, accountID).Scan(&overlappingSpend); err != nil {
+			return fmt.Errorf("promo stripe payg: overlapping spend: %w", err)
+		}
+		if paidSpend-baselineSpend-overlappingSpend < requiredSpend {
+			return deferPendingStripePromoTx(ctx, conn, piID, now)
 		}
 
 		// Require verified card fingerprint before unlocking Stripe PAYG promos.
@@ -420,7 +604,7 @@ SELECT account_id, promo_code, deposit_credits, bonus_credits,
 			}
 			return err
 		}
-		exceeded, err := cardFingerprintExceedsPromoCapTx(ctx, conn, p, cardFP, piID)
+		exceeded, err := cardFingerprintExceedsPromoCapTx(ctx, conn, p, cardFP, piID, createdAt)
 		if err != nil {
 			return err
 		}
@@ -455,6 +639,16 @@ UPDATE promo_redemptions
    SET status = 'redeemed', updated_at_utc = ?
  WHERE source_ref = ? AND rail = 'stripe_card' AND applies_to = 'payg_topup'`, nowStr, piID); err != nil {
 			return fmt.Errorf("promo stripe payg: mark redeemed: %w", err)
+		}
+		// D5 non-stacking across rails: mark affiliate first-deposit bonus consumed
+		// so a later crypto deposit cannot stack a referral bonus onto this promo.
+		if isFirstInt == 1 {
+			if _, err := conn.ExecContext(ctx, `
+UPDATE affiliate_attributions
+   SET first_deposit_bonus_granted = 1
+ WHERE referred_account_id = ? AND first_deposit_bonus_granted = 0`, accountID); err != nil {
+				return fmt.Errorf("promo stripe payg: mark ref bonus consumed: %w", err)
+			}
 		}
 		if isFirstInt == 1 && strings.TrimSpace(p.PartnerCode) != "" {
 			if err := maybeAttributeVanityPartnerStripePaygTx(ctx, conn, p.PartnerCode, accountID, cardFP, now); err != nil {
@@ -533,10 +727,14 @@ func clawbackGrantedPromoTx(ctx context.Context, conn *sql.Conn, accountID, piID
 		return 0, 0, fmt.Errorf("promo clawback: compat floor: %w", err)
 	}
 	if deductPromo > 0 {
-		if _, err := conn.ExecContext(ctx, `
+		res, err := conn.ExecContext(ctx, `
 UPDATE promo_credit_balances SET granted_credits = granted_credits - ? WHERE account_id = ? AND granted_credits - spent_credits >= ?`,
-			deductPromo, accountID, deductPromo); err != nil {
+			deductPromo, accountID, deductPromo)
+		if err != nil {
 			return 0, 0, fmt.Errorf("promo clawback: deduct promo balance: %w", err)
+		}
+		if n, rErr := res.RowsAffected(); rErr != nil || n != 1 {
+			return 0, 0, fmt.Errorf("promo clawback: deduct promo balance rows=%d err=%w", n, rErr)
 		}
 	}
 	if _, err := conn.ExecContext(ctx, `
@@ -568,12 +766,13 @@ func reconcileStripePromoOnRefundTx(ctx context.Context, conn *sql.Conn, eventID
 	if cumulativeRefunded <= 0 {
 		return nil
 	}
-	var promoCode, status string
-	var bonusCredits, minDeposit int64
+	var promoCode, status, promoKind string
+	var bonusCredits, minDeposit, promoBps, promoFixed, promoMax int64
 	err := conn.QueryRowContext(ctx, `
-SELECT promo_code, status, bonus_credits, min_deposit_credits
+SELECT promo_code, status, bonus_credits, min_deposit_credits,
+       promo_kind, promo_bonus_bps, promo_bonus_credits, promo_max_bonus_credits
   FROM pending_promo_grants
- WHERE payment_intent_id = ?`, piID).Scan(&promoCode, &status, &bonusCredits, &minDeposit)
+ WHERE payment_intent_id = ?`, piID).Scan(&promoCode, &status, &bonusCredits, &minDeposit, &promoKind, &promoBps, &promoFixed, &promoMax)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
@@ -588,23 +787,18 @@ SELECT promo_code, status, bonus_credits, min_deposit_credits
 		return nil
 	}
 	netDeposit := max(credited-cumulativeRefunded, 0)
-	var alreadyClawed int64
-	if err := conn.QueryRowContext(ctx, `
-SELECT COALESCE(SUM(clawed_back_promo_credits + charged_to_owed_credits), 0)
-  FROM promo_credit_clawbacks
- WHERE payment_intent_id = ?`, piID).Scan(&alreadyClawed); err != nil {
-		return fmt.Errorf("promo refund: sum clawbacks: %w", err)
+	alreadyClawed, err := netClawedByPITx(ctx, conn, piID)
+	if err != nil {
+		return err
 	}
 	targetTotal := bonusCredits
 	if netDeposit > 0 && netDeposit >= minDeposit {
-		p, found, pErr := getPromoCodeTx(ctx, conn, promoCode)
-		if pErr != nil {
-			return pErr
+		newBonus, ok, bErr := computeSnapshottedStripePaygBonusTx(ctx, conn, promoCode, promoKind, promoBps, promoFixed, promoMax, minDeposit, netDeposit)
+		if bErr != nil {
+			return bErr
 		}
-		if found {
-			if newBonus, bErr := ComputePaygPromoBonus(p, PromoRailStripeCard, netDeposit); bErr == nil {
-				targetTotal = max(bonusCredits-newBonus, 0)
-			}
+		if ok {
+			targetTotal = max(bonusCredits-newBonus, 0)
 		}
 	}
 	delta := max(targetTotal-alreadyClawed, 0)
@@ -644,12 +838,9 @@ SELECT promo_code, status, bonus_credits
 	if status != "granted" {
 		return nil
 	}
-	var alreadyClawed int64
-	if err := conn.QueryRowContext(ctx, `
-SELECT COALESCE(SUM(clawed_back_promo_credits + charged_to_owed_credits), 0)
-  FROM promo_credit_clawbacks
- WHERE payment_intent_id = ?`, piID).Scan(&alreadyClawed); err != nil {
-		return fmt.Errorf("promo dispute: sum clawbacks: %w", err)
+	alreadyClawed, err := netClawedByPITx(ctx, conn, piID)
+	if err != nil {
+		return err
 	}
 	delta := max(bonusCredits-alreadyClawed, 0)
 	if delta > 0 {
@@ -667,9 +858,6 @@ SELECT COALESCE(SUM(clawed_back_promo_credits + charged_to_owed_credits), 0)
 }
 
 func restoreStripePromoOnDisputeWonTx(ctx context.Context, conn *sql.Conn, disputeID, piID, accountID string, credited, refunded int64, now time.Time) error {
-	if refunded > 0 {
-		return nil
-	}
 	var otherDisputes int
 	if err := conn.QueryRowContext(ctx, `
 SELECT COUNT(*) FROM prepaid_stripe_disputes
@@ -679,58 +867,138 @@ SELECT COUNT(*) FROM prepaid_stripe_disputes
 	if otherDisputes > 0 {
 		return nil
 	}
-	var promoCode, status, voidedReason string
-	var minDeposit int64
+	var promoCode, status, voidedReason, promoKind string
+	var bonusCredits, minDeposit, promoBps, promoFixed, promoMax int64
 	err := conn.QueryRowContext(ctx, `
-SELECT promo_code, status, voided_reason, min_deposit_credits
+SELECT promo_code, status, voided_reason, bonus_credits, min_deposit_credits,
+       promo_kind, promo_bonus_bps, promo_bonus_credits, promo_max_bonus_credits
   FROM pending_promo_grants
- WHERE payment_intent_id = ?`, piID).Scan(&promoCode, &status, &voidedReason, &minDeposit)
+ WHERE payment_intent_id = ?`, piID).Scan(&promoCode, &status, &voidedReason, &bonusCredits, &minDeposit, &promoKind, &promoBps, &promoFixed, &promoMax)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
 	if err != nil {
 		return fmt.Errorf("promo dispute won: lookup grant: %w", err)
 	}
-	if credited < minDeposit {
+	netDeposit := max(credited-refunded, 0)
+	if netDeposit < minDeposit || netDeposit == 0 {
 		return nil
 	}
 	nowStr := now.UTC().Format(promoTSFmt)
+	stamp := now.UTC().Format(time.RFC3339Nano)
 	switch {
-	case status == "voided" && voidedReason == "stripe_dispute:"+disputeID:
-		if _, err := conn.ExecContext(ctx, `UPDATE pending_promo_grants SET status = 'pending', voided_reason = '', updated_at_utc = ? WHERE payment_intent_id = ?`, nowStr, piID); err != nil {
+	case status == "voided" && strings.HasPrefix(voidedReason, "stripe_dispute:"):
+		if refunded > 0 {
+			return nil
+		}
+		if _, err := conn.ExecContext(ctx, `UPDATE pending_promo_grants SET status = 'pending', voided_reason = '', next_check_at_utc = '', updated_at_utc = ? WHERE payment_intent_id = ?`, nowStr, piID); err != nil {
 			return fmt.Errorf("promo dispute won: restore pending: %w", err)
 		}
 		if _, err := conn.ExecContext(ctx, `UPDATE promo_redemptions SET status = 'reserved', updated_at_utc = ? WHERE source_ref = ? AND rail = 'stripe_card' AND applies_to = 'payg_topup'`, nowStr, piID); err != nil {
 			return fmt.Errorf("promo dispute won: restore reserved redemption: %w", err)
 		}
 	case status == "clawed_back":
-		var cbPromo, cbOwed int64
-		cbErr := conn.QueryRowContext(ctx, `
-SELECT clawed_back_promo_credits, charged_to_owed_credits
-  FROM promo_credit_clawbacks
- WHERE source_event_ref = ?`, "dispute:"+disputeID).Scan(&cbPromo, &cbOwed)
-		if errors.Is(cbErr, sql.ErrNoRows) {
+		entitledBonus, ok, bErr := computeSnapshottedStripePaygBonusTx(ctx, conn, promoCode, promoKind, promoBps, promoFixed, promoMax, minDeposit, netDeposit)
+		if bErr != nil {
+			return bErr
+		}
+		if !ok || entitledBonus <= 0 {
 			return nil
 		}
-		if cbErr != nil {
-			return fmt.Errorf("promo dispute won: lookup clawback: %w", cbErr)
+		targetClawedAfterWin := max(bonusCredits-entitledBonus, 0)
+		netClawed, err := netClawedByPITx(ctx, conn, piID)
+		if err != nil {
+			return err
 		}
-		if cbPromo > 0 {
+		maxRestore := max(netClawed-targetClawedAfterWin, 0)
+		if maxRestore == 0 {
+			return nil
+		}
+
+		// Load all un-reversed stripe_dispute clawbacks for this PI (handles multiple disputes won in any order).
+		type cbRow struct {
+			id      int64
+			remProm int64
+			remOwed int64
+		}
+		rows, err := conn.QueryContext(ctx, `
+SELECT c.id,
+       MAX(c.clawed_back_promo_credits - COALESCE(SUM(r.restored_promo_credits), 0), 0),
+       MAX(c.charged_to_owed_credits - COALESCE(SUM(r.restored_owed_credits), 0), 0)
+  FROM promo_credit_clawbacks c
+  LEFT JOIN promo_credit_clawback_reversals r ON r.clawback_id = c.id
+ WHERE c.payment_intent_id = ? AND c.reason = 'stripe_dispute'
+ GROUP BY c.id
+HAVING MAX(c.clawed_back_promo_credits - COALESCE(SUM(r.restored_promo_credits), 0), 0) > 0
+    OR MAX(c.charged_to_owed_credits - COALESCE(SUM(r.restored_owed_credits), 0), 0) > 0
+ ORDER BY c.id DESC`, piID)
+		if err != nil {
+			return fmt.Errorf("promo dispute won: list dispute clawbacks: %w", err)
+		}
+		var cbs []cbRow
+		for rows.Next() {
+			var r cbRow
+			if err := rows.Scan(&r.id, &r.remProm, &r.remOwed); err != nil {
+				rows.Close()
+				return fmt.Errorf("promo dispute won: scan clawback: %w", err)
+			}
+			cbs = append(cbs, r)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		if len(cbs) == 0 {
+			return nil
+		}
+
+		revRef := "dispute_won:" + disputeID
+		var totalRestorePromo, totalRestoreOwed int64
+		remaining := maxRestore
+		for _, cb := range cbs {
+			if remaining <= 0 {
+				break
+			}
+			rp := min(cb.remProm, remaining)
+			remaining -= rp
+			ro := min(cb.remOwed, remaining)
+			remaining -= ro
+			if rp == 0 && ro == 0 {
+				continue
+			}
+			res, err := conn.ExecContext(ctx, `
+INSERT OR IGNORE INTO promo_credit_clawback_reversals (
+    clawback_id, account_id, payment_intent_id, promo_code,
+    source_event_ref, restored_promo_credits, restored_owed_credits, created_at_utc
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+				cb.id, accountID, piID, promoCode, revRef, rp, ro, stamp)
+			if err != nil {
+				return fmt.Errorf("promo dispute won: insert reversal: %w", err)
+			}
+			if n, rErr := res.RowsAffected(); rErr == nil && n == 1 {
+				totalRestorePromo += rp
+				totalRestoreOwed += ro
+			}
+		}
+		if totalRestorePromo+totalRestoreOwed == 0 {
+			return nil
+		}
+		if totalRestorePromo > 0 {
 			metaBytes, _ := json.Marshal(map[string]any{
 				"promo_code":        promoCode,
 				"payment_intent_id": piID,
 				"dispute_id":        disputeID,
 				"restored":          true,
 			})
-			if _, err := grantPromoCreditsTx(ctx, conn, accountID, promoCreditSourcePromoCode, cbPromo, "promo_dispute_won:"+disputeID, string(metaBytes), now); err != nil {
+			if _, err := grantPromoCreditsTx(ctx, conn, accountID, promoCreditSourcePromoCode, totalRestorePromo, "promo_dispute_won:"+disputeID, string(metaBytes), now); err != nil {
 				return err
 			}
 		}
-		if cbOwed > 0 {
+		if totalRestoreOwed > 0 {
 			if _, err := conn.ExecContext(ctx, `
 UPDATE prepaid_stripe_customers
    SET clawback_owed_credits = MAX(clawback_owed_credits - ?, 0), updated_at_utc = ?
- WHERE account_id = ?`, cbOwed, nowStr, accountID); err != nil {
+ WHERE account_id = ?`, totalRestoreOwed, nowStr, accountID); err != nil {
 				return fmt.Errorf("promo dispute won: restore owed: %w", err)
 			}
 		}

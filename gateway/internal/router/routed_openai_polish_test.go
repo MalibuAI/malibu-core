@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/augstar/macprovider-gateway/internal/config"
 )
@@ -76,6 +77,36 @@ func TestRoutedOpenAIPolish_LogprobsValidation(t *testing.T) {
 			name:     "top_logprobs boolean",
 			body:     `{"model":"deepseek-v4.1-flash-1214-uncensored","messages":[{"role":"user","content":"hi"}],"logprobs":true,"top_logprobs":true}`,
 			wantCode: "invalid_request",
+		},
+		{
+			name:     "top_logprobs scientific notation",
+			body:     `{"model":"deepseek-v4.1-flash-1214-uncensored","messages":[{"role":"user","content":"hi"}],"logprobs":true,"top_logprobs":1e1}`,
+			wantCode: "invalid_request",
+		},
+		{
+			name:     "top_logprobs negative zero",
+			body:     `{"model":"deepseek-v4.1-flash-1214-uncensored","messages":[{"role":"user","content":"hi"}],"logprobs":true,"top_logprobs":-0}`,
+			wantCode: "invalid_request",
+		},
+		{
+			name:     "top_logprobs overflow",
+			body:     `{"model":"deepseek-v4.1-flash-1214-uncensored","messages":[{"role":"user","content":"hi"}],"logprobs":true,"top_logprobs":18446744073709551616}`,
+			wantCode: "invalid_request",
+		},
+		{
+			name:     "logprobs true with null top_logprobs",
+			body:     `{"model":"deepseek-v4.1-flash-1214-uncensored","messages":[{"role":"user","content":"hi"}],"logprobs":true,"top_logprobs":null}`,
+			wantCode: "unsupported_parameter",
+		},
+		{
+			name:     "logprobs true with valid top_logprobs 0",
+			body:     `{"model":"deepseek-v4.1-flash-1214-uncensored","messages":[{"role":"user","content":"hi"}],"logprobs":true,"top_logprobs":0}`,
+			wantCode: "unsupported_parameter",
+		},
+		{
+			name:     "logprobs true with valid top_logprobs 20",
+			body:     `{"model":"deepseek-v4.1-flash-1214-uncensored","messages":[{"role":"user","content":"hi"}],"logprobs":true,"top_logprobs":20}`,
+			wantCode: "unsupported_parameter",
 		},
 	}
 
@@ -214,6 +245,141 @@ func TestRoutedOpenAIPolish_ReasoningTokensPassthroughAndFallback(t *testing.T) 
 	}
 	if strings.Contains(rec2.Body.String(), "completion_tokens_details") {
 		t.Fatalf("must not fabricate reasoning_tokens on mixed SSE stream: %s", rec2.Body.String())
+	}
+
+	// 6. Negative & clamped output_tokens_details.reasoning_tokens.
+	negClean, _, _, _, _, negOk := scrubRoutedUsageDetailed(json.RawMessage(`{"prompt_tokens":5,"completion_tokens":20,"output_tokens_details":{"reasoning_tokens":-3}}`))
+	if !negOk {
+		t.Fatalf("neg scrub failed")
+	}
+	if _, has := negClean["completion_tokens_details"]; has {
+		t.Fatalf("negative reasoning_tokens must be ignored: %#v", negClean)
+	}
+	clampClean, _, _, _, _, clampOk := scrubRoutedUsageDetailed(json.RawMessage(`{"prompt_tokens":5,"completion_tokens":20,"output_tokens_details":{"reasoning_tokens":999}}`))
+	if !clampOk || clampClean["completion_tokens_details"].(map[string]any)["reasoning_tokens"] != int64(20) {
+		t.Fatalf("oversized reasoning_tokens must clamp to completion_tokens: %#v", clampClean)
+	}
+
+	// 7. Non-stream multi-choice: choice 0 reasoning-only + choice 1 visible content MUST NOT fabricate.
+	rawMulti := `{"id":"u3","object":"chat.completion","created":1,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"","reasoning_content":"r"},"finish_reason":"length"},{"index":1,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":30,"total_tokens":35}}`
+	multiBytes, _, _, _, _, _, _, err := normalizeRoutedCompletionJSONWithCustomTools([]byte(rawMulti), "deepseek-v4.1-flash-1214-uncensored", "gw5", false, nil)
+	if err != nil {
+		t.Fatalf("normalize multi: %v", err)
+	}
+	if bytes.Contains(multiBytes, []byte("completion_tokens_details")) {
+		t.Fatalf("must not fabricate reasoning_tokens on mixed multi-choice response: %s", multiBytes)
+	}
+
+	// 8. Intermediate usage chunk before finish_reason followed by visible content MUST NOT fabricate.
+	sseEarlyUsage := strings.Join([]string{
+		`data: {"id":"s3","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"thinking"}}]}`,
+		``,
+		`data: {"id":"s3","object":"chat.completion.chunk","created":1,"model":"m","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":50,"total_tokens":60}}`,
+		``,
+		`data: {"id":"s3","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"content":"answer"},"finish_reason":"stop"}]}`,
+		``,
+		`data: [DONE]`,
+		``,
+	}, "\n")
+	recEarly := httptest.NewRecorder()
+	lrEarly := &io.LimitedReader{R: strings.NewReader(sseEarlyUsage), N: 1 << 20}
+	if _, _, _, _, _, _, _, err := relayRoutedSSEScannerWithFilter(
+		context.Background(), recEarly, recEarly, bufio.NewScanner(lrEarly), lrEarly,
+		"deepseek-v4.1-flash-1214-uncensored", "gw6", 1024,
+		0, 0, 0, 0, false, false, false, nil,
+	); err != nil {
+		t.Fatalf("sse early usage failed: %v", err)
+	}
+	if strings.Contains(recEarly.Body.String(), "completion_tokens_details") {
+		t.Fatalf("must not fabricate reasoning_tokens on non-terminal usage chunk: %s", recEarly.Body.String())
+	}
+
+	// 9. End-to-end probeRoutedSSEPreToken -> relayRoutedSSEScannerWithVisibility:
+	//    (a) reasoning in firstChunk + terminal usage in relay -> MUST emit reasoning_tokens.
+	ssePreAllReasoning := strings.Join([]string{
+		`data: {"id":"p1","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"deep"}}]}`,
+		``,
+		`data: {"id":"p1","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{},"finish_reason":"length"}],"usage":{"prompt_tokens":10,"completion_tokens":400,"total_tokens":410}}`,
+		``,
+		`data: [DONE]`,
+		``,
+	}, "\n")
+	preRes, err := probeRoutedSSEPreToken(
+		context.Background(), io.NopCloser(strings.NewReader(ssePreAllReasoning)),
+		5*time.Second, time.Now(), "deepseek-v4.1-flash-1214-uncensored", "gp1",
+		1024, 1<<20, 16, 65536, false, false,
+	)
+	if err != nil {
+		t.Fatalf("probe all-reasoning: %v", err)
+	}
+	if !preRes.sawReasoningDelta || preRes.sawVisibleDelta {
+		t.Fatalf("unexpected pre-token visibility flags: reasoning=%v visible=%v", preRes.sawReasoningDelta, preRes.sawVisibleDelta)
+	}
+	recP1 := httptest.NewRecorder()
+	if _, _, _, _, _, _, _, err := relayRoutedSSEScannerWithVisibility(
+		context.Background(), recP1, recP1, preRes.scanner, preRes.lr,
+		"deepseek-v4.1-flash-1214-uncensored", "gp1", 1024,
+		preRes.promptTok, preRes.cachedPromptTok, preRes.visualTok, preRes.compTok,
+		preRes.sawUsage, preRes.hasContent, false,
+		preRes.sawReasoningDelta, preRes.sawVisibleDelta, preRes.sawFinishReason, nil,
+	); err != nil {
+		t.Fatalf("relay after probe: %v", err)
+	}
+	if !strings.Contains(recP1.Body.String(), `"completion_tokens_details":{"reasoning_tokens":400}`) {
+		t.Fatalf("expected reasoning_tokens=400 across pre-token handoff, got %s", recP1.Body.String())
+	}
+
+	//    (b) visible content in firstChunk + reasoning later + usage -> MUST NOT fabricate.
+	ssePreMixed := strings.Join([]string{
+		`data: {"id":"p2","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":"hi"}}]}`,
+		``,
+		`data: {"id":"p2","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"reasoning_content":"note"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":40,"total_tokens":50}}`,
+		``,
+		`data: [DONE]`,
+		``,
+	}, "\n")
+	preRes2, err := probeRoutedSSEPreToken(
+		context.Background(), io.NopCloser(strings.NewReader(ssePreMixed)),
+		5*time.Second, time.Now(), "deepseek-v4.1-flash-1214-uncensored", "gp2",
+		1024, 1<<20, 16, 65536, false, false,
+	)
+	if err != nil {
+		t.Fatalf("probe mixed: %v", err)
+	}
+	if !preRes2.sawVisibleDelta {
+		t.Fatalf("expected sawVisibleDelta=true from firstChunk")
+	}
+	recP2 := httptest.NewRecorder()
+	if _, _, _, _, _, _, _, err := relayRoutedSSEScannerWithVisibility(
+		context.Background(), recP2, recP2, preRes2.scanner, preRes2.lr,
+		"deepseek-v4.1-flash-1214-uncensored", "gp2", 1024,
+		preRes2.promptTok, preRes2.cachedPromptTok, preRes2.visualTok, preRes2.compTok,
+		preRes2.sawUsage, preRes2.hasContent, false,
+		preRes2.sawReasoningDelta, preRes2.sawVisibleDelta, preRes2.sawFinishReason, nil,
+	); err != nil {
+		t.Fatalf("relay mixed after probe: %v", err)
+	}
+	if strings.Contains(recP2.Body.String(), "completion_tokens_details") {
+		t.Fatalf("must not fabricate reasoning_tokens when visible delta arrived in firstChunk: %s", recP2.Body.String())
+	}
+
+	//    (c) single-chunk reasoning + finish_reason + usage inside pre-token firstChunk -> MUST emit reasoning_tokens.
+	ssePreSingle := strings.Join([]string{
+		`data: {"id":"p3","object":"chat.completion.chunk","created":1,"model":"m","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"only"},"finish_reason":"length"}],"usage":{"prompt_tokens":8,"completion_tokens":120,"total_tokens":128}}`,
+		``,
+		`data: [DONE]`,
+		``,
+	}, "\n")
+	preRes3, err := probeRoutedSSEPreToken(
+		context.Background(), io.NopCloser(strings.NewReader(ssePreSingle)),
+		5*time.Second, time.Now(), "deepseek-v4.1-flash-1214-uncensored", "gp3",
+		1024, 1<<20, 16, 65536, false, false,
+	)
+	if err != nil {
+		t.Fatalf("probe single: %v", err)
+	}
+	if !bytes.Contains(preRes3.firstChunk, []byte(`"completion_tokens_details":{"reasoning_tokens":120}`)) {
+		t.Fatalf("expected reasoning_tokens=120 inside single pre-token firstChunk, got %s", preRes3.firstChunk)
 	}
 }
 

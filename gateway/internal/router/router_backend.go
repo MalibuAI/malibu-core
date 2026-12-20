@@ -1582,22 +1582,9 @@ func buildRoutedRequestPayloadDetailed(
 	var hasTopLogprobs bool
 	if rawTLP, ok := rawMap["top_logprobs"]; ok && !bytes.Equal(bytes.TrimSpace(rawTLP), []byte("null")) {
 		trimmed := bytes.TrimSpace(rawTLP)
-		dec := json.NewDecoder(bytes.NewReader(trimmed))
-		dec.UseNumber()
-		var v any
-		if err := dec.Decode(&v); err != nil {
-			return nil, nil, &routedClientRequestError{code: "invalid_request", message: "top_logprobs must be an integer between 0 and 20"}
-		}
-		num, isNum := v.(json.Number)
-		if !isNum {
-			return nil, nil, &routedClientRequestError{code: "invalid_request", message: "top_logprobs must be an integer between 0 and 20"}
-		}
-		s := num.String()
-		if strings.ContainsAny(s, ".eE") {
-			return nil, nil, &routedClientRequestError{code: "invalid_request", message: "top_logprobs must be an integer between 0 and 20"}
-		}
-		n, err := num.Int64()
-		if err != nil || n < 0 || n > 20 {
+		s := string(trimmed)
+		var n int64
+		if strings.HasPrefix(s, "-") || strings.ContainsAny(s, ".eE") || json.Unmarshal(trimmed, &n) != nil || n < 0 || n > 20 {
 			return nil, nil, &routedClientRequestError{code: "invalid_request", message: "top_logprobs must be an integer between 0 and 20"}
 		}
 		hasTopLogprobs = true
@@ -4700,11 +4687,12 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			}
 			return pTok, cachedTok, visualTok, cTok, sawUsage, relayedContent, true, nil
 		}
-		return relayRoutedSSEScannerWithFilter(
+		return relayRoutedSSEScannerWithVisibility(
 			r.Context(), streamWriter, keepalive, preTokenRes.scanner, preTokenRes.lr,
 			chat.Model, gatewayRespID, effectiveMaxTokens,
 			pTok, cachedTok, visualTok, cTok, sawUsage, relayedContent,
 			keepThinkingFor(servedUpstreamID),
+			preTokenRes.sawReasoningDelta, preTokenRes.sawVisibleDelta, preTokenRes.sawFinishReason,
 			streamFilter,
 		)
 	}
@@ -4973,6 +4961,30 @@ func relayRoutedSSEScannerWithFilter(
 	keepStructuredThinking bool,
 	streamFilter *routedCustomToolStreamFilter,
 ) (outPromptTok, outCachedPromptTok, outVisualTok, outCompTok int64, outSawUsage, outRelayedContent, cleanEOF bool, err error) {
+	return relayRoutedSSEScannerWithVisibility(
+		ctx, w, flusher, scanner, lr,
+		canonicalModel, gatewayRespID, maxOutputTokens,
+		promptTok, cachedPromptTok, visualTok, compTok,
+		sawUsage, relayedContent, keepStructuredThinking,
+		false, false, false,
+		streamFilter,
+	)
+}
+
+func relayRoutedSSEScannerWithVisibility(
+	ctx context.Context,
+	w http.ResponseWriter,
+	flusher http.Flusher,
+	scanner *bufio.Scanner,
+	lr *io.LimitedReader,
+	canonicalModel, gatewayRespID string,
+	maxOutputTokens int64,
+	promptTok, cachedPromptTok, visualTok, compTok int64,
+	sawUsage, relayedContent bool,
+	keepStructuredThinking bool,
+	sawReasoningDelta, sawVisibleDelta, sawFinishReason bool,
+	streamFilter *routedCustomToolStreamFilter,
+) (outPromptTok, outCachedPromptTok, outVisualTok, outCompTok int64, outSawUsage, outRelayedContent, cleanEOF bool, err error) {
 	if scanner == nil || lr == nil {
 		return promptTok, cachedPromptTok, visualTok, compTok, sawUsage, relayedContent, false, errRoutedPreTokenEOF
 	}
@@ -5006,7 +5018,6 @@ func relayRoutedSSEScannerWithFilter(
 		}
 		return nil
 	}
-	var sawReasoningDelta, sawVisibleDelta bool
 	var dataLines []string
 	flushEvent := func() (done bool, flushErr error) {
 		if len(dataLines) == 0 {
@@ -5024,7 +5035,7 @@ func relayRoutedSSEScannerWithFilter(
 			cleanEOF = true
 			return true, nil
 		}
-		meta, parseErr := normalizeRoutedSSEChunkDetailed([]byte(payload), canonicalModel, gatewayRespID, keepStructuredThinking)
+		meta, parseErr := normalizeRoutedSSEChunkWithState([]byte(payload), canonicalModel, gatewayRespID, keepStructuredThinking, sawReasoningDelta, sawVisibleDelta, sawFinishReason)
 		if parseErr != nil {
 			return false, parseErr
 		}
@@ -5037,11 +5048,11 @@ func relayRoutedSSEScannerWithFilter(
 		if meta.hasVisibleDelta {
 			sawVisibleDelta = true
 		}
+		if meta.finishReason != "" {
+			sawFinishReason = true
+		}
 		if meta.hasContent {
 			relayedContent = true
-		}
-		if meta.hasUsage && meta.compTok > 0 && !meta.hasReasoningTokens && sawReasoningDelta && !sawVisibleDelta {
-			meta.cleanChunk = patchSSEChunkAllReasoningTokens(meta.cleanChunk, meta.compTok)
 		}
 		if meta.hasUsage && (meta.promptTok > 0 || meta.compTok > 0) {
 			if meta.promptTok > promptTok {
@@ -5138,6 +5149,10 @@ type routedSSEChunkMeta struct {
 }
 
 func normalizeRoutedSSEChunkDetailed(raw []byte, canonicalModel, gatewayRespID string, keepStructuredThinking bool) (routedSSEChunkMeta, error) {
+	return normalizeRoutedSSEChunkWithState(raw, canonicalModel, gatewayRespID, keepStructuredThinking, false, false, false)
+}
+
+func normalizeRoutedSSEChunkWithState(raw []byte, canonicalModel, gatewayRespID string, keepStructuredThinking, priorReasoning, priorVisible, priorFinish bool) (routedSSEChunkMeta, error) {
 	var meta routedSSEChunkMeta
 	var src map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &src); err != nil {
@@ -5166,6 +5181,18 @@ func normalizeRoutedSSEChunkDetailed(raw []byte, canonicalModel, gatewayRespID s
 	if hasNonNullJSON(src, "usage") {
 		cleanUsage, p, cached, visual, c, ok := scrubRoutedUsageDetailed(src["usage"])
 		if ok && (p > 0 || c > 0) {
+			if c > 0 {
+				if _, hasCompDetails := cleanUsage["completion_tokens_details"]; !hasCompDetails {
+					effReasoning := priorReasoning || meta.hasReasoningDelta
+					effVisible := priorVisible || meta.hasVisibleDelta
+					effFinish := priorFinish || meta.finishReason != ""
+					if effReasoning && !effVisible && effFinish {
+						cleanUsage["completion_tokens_details"] = map[string]any{
+							"reasoning_tokens": c,
+						}
+					}
+				}
+			}
 			out["usage"] = cleanUsage
 			meta.promptTok, meta.cachedPromptTok, meta.visualTok, meta.compTok, meta.hasUsage = p, cached, visual, c, true
 			if _, hasCompDetails := cleanUsage["completion_tokens_details"]; hasCompDetails {
@@ -5209,28 +5236,6 @@ func choicesReasoningVisibility(choices []map[string]any, msgKey string) (hasRea
 		}
 	}
 	return hasReasoning, hasVisible
-}
-
-func patchSSEChunkAllReasoningTokens(cleanChunk []byte, compTok int64) []byte {
-	var chunk map[string]any
-	if err := json.Unmarshal(cleanChunk, &chunk); err != nil {
-		return cleanChunk
-	}
-	usage, ok := chunk["usage"].(map[string]any)
-	if !ok {
-		return cleanChunk
-	}
-	if _, exists := usage["completion_tokens_details"]; exists {
-		return cleanChunk
-	}
-	usage["completion_tokens_details"] = map[string]any{
-		"reasoning_tokens": compTok,
-	}
-	encoded, err := json.Marshal(chunk)
-	if err != nil {
-		return cleanChunk
-	}
-	return encoded
 }
 
 func rebuildAllowlistedChoices(raw json.RawMessage, streaming bool) ([]map[string]any, bool, error) {

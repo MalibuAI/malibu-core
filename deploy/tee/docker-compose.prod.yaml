@@ -184,6 +184,12 @@ x-malibu-templates:
         coordinator_authorizes: true
       responses_api_enabled: true
       anthropic_messages_enabled: true
+      # Device sign-in (RFC 8628, malibu-core#300): a CLI or agent gets an API
+      # key after the buyer approves it on the Console connect page. Rate and
+      # live-authorization limits stay at the gateway defaults.
+      device_auth:
+        enabled: true
+        verification_uri: https://malibu.tech/console/connect
 
     settlement:
       reconcile_enabled: true
@@ -241,6 +247,21 @@ x-malibu-templates:
       rate_limit_per_sec: 2
       max_sends_per_run: 0
       dry_run: false
+
+    # Support chat and tickets (malibu-core#407/#408). The agent token, the
+    # webhook URL and its HMAC secret come from the encrypted env (required on
+    # the gateway service below). The agent token is the narrow support-bot
+    # credential: it cannot act as operator, close or reopen tickets, clear
+    # human_only, or send reply emails. New tickets start in agent_copilot:
+    # the gateway stores agent replies as drafts until an operator approves
+    # them. Rolling back to an image without that draft gate must also drop
+    # MALIBU_SUPPORT_AGENT_TOKEN.
+    support:
+      webhook_url: env:MALIBU_SUPPORT_WEBHOOK_URL
+      webhook_secret: env:MALIBU_SUPPORT_WEBHOOK_SECRET
+      agent_token: env:MALIBU_SUPPORT_AGENT_TOKEN
+      default_handler_mode: agent_copilot
+      console_base_url: https://malibu.tech/console/tickets
 
     retry_503:
       enabled: true
@@ -661,6 +682,9 @@ services:
       MALIBU_SELLER_VAULT_FINGERPRINT_KEK: ${MALIBU_SELLER_VAULT_FINGERPRINT_KEK:?required}
       MALIBU_SELLER_EGRESS_PROXY_URL: ${MALIBU_SELLER_EGRESS_PROXY_URL:?required}
       MALIBU_SELLER_PARTNER_ACCOUNTS: ${MALIBU_SELLER_PARTNER_ACCOUNTS:?required}
+      MALIBU_SUPPORT_WEBHOOK_URL: ${MALIBU_SUPPORT_WEBHOOK_URL:?required}
+      MALIBU_SUPPORT_WEBHOOK_SECRET: ${MALIBU_SUPPORT_WEBHOOK_SECRET:?required}
+      MALIBU_SUPPORT_AGENT_TOKEN: ${MALIBU_SUPPORT_AGENT_TOKEN:?required}
       TEE_ROUTER_INBOUND_TOKEN: ${TEE_ROUTER_INBOUND_TOKEN:?required}
     volumes:
       - prod-config:/etc/malibu:ro

@@ -305,6 +305,7 @@ The policy is stored in `app-compose.json`, so it is measured. Deploy from
 `deploy/tee`:
 
 ```bash
+python3 check_env_file.py docker-compose.prod.yaml <env-file>   # first: every required name set
 phala deploy --pre-launch-script pre-launch.sh       # new CVM
 phala deploy --pre-launch-script pre-launch.sh --cvm-id <vm-uuid>   # update
 ```

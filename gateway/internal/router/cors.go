@@ -75,6 +75,6 @@ func setCORSHeadersCredentials(h http.Header, origin string, allowCredentials bo
 	} else {
 		h.Set("Access-Control-Allow-Credentials", "false")
 	}
-	h.Set("Access-Control-Expose-Headers", "X-Request-ID, X-MacProvider-Privacy-Mode, X-MacProvider-Privacy-Mode-Disclosure, X-MacProvider-Route-Trace, X-Malibu-Privacy-Mode, X-Malibu-Privacy-Mode-Disclosure, X-Malibu-Route-Trace, X-Malibu-Engine, Ehbp-Response-Nonce, X-Malibu-EHBP-Key-ID, X-Malibu-EHBP-Boundary, X-Malibu-TEE, X-Malibu-Trust, X-Malibu-Priority, X-Malibu-Daily-Reset-At, X-Malibu-Stale, Age")
+	h.Set("Access-Control-Expose-Headers", "X-Request-ID, X-MacProvider-Privacy-Mode, X-MacProvider-Privacy-Mode-Disclosure, X-MacProvider-Route-Trace, X-Malibu-Privacy-Mode, X-Malibu-Privacy-Mode-Disclosure, X-Malibu-Route-Trace, X-Malibu-Engine, Ehbp-Response-Nonce, X-Malibu-EHBP-Key-ID, X-Malibu-EHBP-Boundary, X-Malibu-TEE, X-Malibu-Trust, X-Malibu-Priority, X-Malibu-Daily-Reset-At, X-Malibu-Stale, Age, Retry-After, Server-Timing, X-RateLimit-Limit, X-RateLimit-Remaining, X-RateLimit-Reset, X-RateLimit-Limit-Requests, X-RateLimit-Remaining-Requests, X-RateLimit-Reset-Requests")
 	h.Add("Vary", "Origin")
 }

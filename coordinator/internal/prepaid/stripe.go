@@ -469,12 +469,14 @@ func (s *Service) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 		if strings.TrimSpace(obj.PaymentMethod) != "" {
 			b, l4, fp, pmErr := s.stripeClient.RetrievePaymentMethodCard(r.Context(), obj.PaymentMethod)
 			if pmErr != nil {
-				if promoCode != "" {
+				var apiErr *stripeAPIError
+				isPermanent4xx := errors.As(pmErr, &apiErr) && apiErr.HTTPStatus >= 400 && apiErr.HTTPStatus < 500 && apiErr.HTTPStatus != http.StatusTooManyRequests
+				if promoCode != "" && !isPermanent4xx {
 					s.cfg.Logger.Warn().Err(pmErr).Str("event_id", event.ID).Str("account_id", accountID).Msg("stripe payment_method lookup failed for promo checkout; requesting retry")
 					writeError(w, http.StatusServiceUnavailable, "service_unavailable", "stripe_unavailable", "Could not verify payment method fingerprint; retry shortly")
 					return
 				}
-				s.cfg.Logger.Warn().Err(pmErr).Str("event_id", event.ID).Str("account_id", accountID).Msg("stripe payment_method lookup failed")
+				s.cfg.Logger.Warn().Err(pmErr).Bool("permanent_4xx", isPermanent4xx).Str("event_id", event.ID).Str("account_id", accountID).Msg("stripe payment_method lookup failed")
 			} else {
 				brand, last4, fingerprint = b, l4, fp
 			}

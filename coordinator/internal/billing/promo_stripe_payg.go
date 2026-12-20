@@ -562,11 +562,14 @@ SELECT account_id, promo_code, deposit_credits, bonus_credits,
 			&requiredSpend, &baselineSpend,
 			&isFirstInt, &cardFP, &unlockAfterStr, &status, &createdAt,
 		)
-		if errors.Is(err, sql.ErrNoRows) || status != "pending" {
+		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
 		if err != nil {
 			return fmt.Errorf("promo stripe payg: load due grant: %w", err)
+		}
+		if status != "pending" {
+			return nil
 		}
 		unlockAfter, parseErr := time.Parse(time.RFC3339, unlockAfterStr)
 		if parseErr != nil {

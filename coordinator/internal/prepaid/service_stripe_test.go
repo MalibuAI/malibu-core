@@ -538,4 +538,19 @@ func TestStripePaygPromoCheckoutAndDualWebhook(t *testing.T) {
 	if err != nil || len(pending) != 1 || pending[0].BonusCredits != 5_000_000 {
 		t.Fatalf("expected 1 pending grant for acct_p2b, got %+v err=%v", pending, err)
 	}
+
+	// Permanent 404 PM lookup still credits cash (200) without stranding the deposit.
+	pi404 := []byte(`{"id":"evt_p2b_pi404","type":"payment_intent.succeeded","livemode":false,"created":1797000000,"data":{"object":{"id":"pi_p2b_404","customer":"cus_p2b","payment_method":"pm_missing_404","currency":"usd","amount_received":2500,"metadata":{"account_id":"acct_p2b","source":"checkout","promo_code":"PAYG20"}}}}`)
+	req = httptest.NewRequest(http.MethodPost, Prefix+"stripe/webhook", bytes.NewReader(pi404))
+	req.Header.Set("Authorization", "Bearer gw-secret")
+	req.Header.Set("Stripe-Signature", signStripePayload(t, pi404, "whsec_test_secret_123", *now))
+	rec = httptest.NewRecorder()
+	svc.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("permanent 404 pm lookup should still credit deposit (200), got %d body=%s", rec.Code, rec.Body.String())
+	}
+	bal, err := store.PrepaidBalanceFor(context.Background(), "acct_p2b")
+	if err != nil || bal.PaidCredits != 50_000_000 {
+		t.Fatalf("expected 50M paid credits after 404 pm lookup deposit, got %+v err=%v", bal, err)
+	}
 }

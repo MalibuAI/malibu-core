@@ -1052,8 +1052,9 @@ func (s *Store) AdminDecideSupportDraft(ctx context.Context, p storage.SupportDr
 // PruneVisitorSupportTickets deletes anonymous (never claimed) visitor
 // threads whose last update is older than idleBefore, closed or not, with
 // their messages and drafts. Threads a human still owns (human_only or
-// escalated, not resolved/closed) are kept until humanIdleBefore, which
-// should be earlier. Account-bound tickets are never pruned here. It deletes
+// escalated, not resolved/closed) or that hold a pending draft are kept
+// until humanIdleBefore, which should be earlier. Past that, the thread and
+// any draft nobody reviewed are deleted together; that is intended. Account-bound tickets are never pruned here. It deletes
 // at most batch tickets per call and returns how many it deleted.
 func (s *Store) PruneVisitorSupportTickets(ctx context.Context, idleBefore, humanIdleBefore time.Time, batch int) (int64, error) {
 	if idleBefore.IsZero() {

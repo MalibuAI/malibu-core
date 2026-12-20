@@ -52,6 +52,9 @@ def check(compose_text, env_text):
             u = urlsplit(val.strip())
             if u.scheme != "https" or not u.hostname or u.username or u.password or u.fragment:
                 errors.append(f"{name}: must be an https URL with a host and no userinfo or fragment")
+            elif not re.fullmatch(r"[a-z0-9.\-:]+", u.hostname):
+                # Catches template placeholders such as <worker-url>; DNS names, IP literals still pass.
+                errors.append(f"{name}: host has characters outside DNS/IP form (placeholder left in?)")
     return required, errors
 
 

@@ -14,11 +14,14 @@ import (
 	"mime"
 	"net/http"
 	"net/mail"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
 	"github.com/augstar/macprovider-gateway/internal/auth"
+	"github.com/augstar/macprovider-gateway/internal/config"
 	"github.com/augstar/macprovider-gateway/internal/notifications"
 	"github.com/augstar/macprovider-gateway/internal/storage"
 )
@@ -43,18 +46,31 @@ const (
 	supportPublicCreatePerSubPerHour  = 15
 	supportPublicMessagePerIPPerHour  = 30
 	supportPublicMessagePerSubPerHour = 90
-	supportBuyerCreatePerHour         = 10
-	supportBuyerMessagePerHour        = 60
-	supportBuyerActionPerHour         = 30
-	supportVisitorTokenHeader         = "X-Support-Visitor-Token"
-	supportVisitorTokenBytes          = 32
-	supportSourcePageMaxBytes         = 200
-	supportEmailIdleBeforeSend        = 2 * time.Minute
-	supportEmailMaxInFlight           = 8
-	supportDiagnosticsTimeout         = 3 * time.Second
-	supportEmailTimeout               = 20 * time.Second
-	supportOperatorLabelDefault       = "Malibu Support"
-	supportAgentLabelDefault          = "Malibu Support Agent"
+	// Per-subnet rolling-24h budgets keep a few networks from filling the
+	// global visitor cap or ceiling on their own.
+	supportPublicCreatePerSubPerDay  = 20
+	supportPublicMessagePerSubPerDay = 200
+	// supportVisitorActiveWindow: only active visitor tickets created this
+	// recently hold a slot under the global open-visitor cap.
+	supportVisitorActiveWindow  = 24 * time.Hour
+	supportBuyerCreatePerHour   = 10
+	supportBuyerMessagePerHour  = 60
+	supportBuyerActionPerHour   = 30
+	supportVisitorTokenHeader   = "X-Support-Visitor-Token"
+	supportVisitorTokenBytes    = 32
+	supportSourcePageMaxBytes   = 200
+	supportEmailIdleBeforeSend  = 2 * time.Minute
+	supportEmailMaxInFlight     = 8
+	supportDiagnosticsTimeout   = 3 * time.Second
+	supportEmailTimeout         = 20 * time.Second
+	supportOperatorLabelDefault = "Malibu Support"
+	supportAgentLabelDefault    = "Malibu Support Agent"
+	// supportVisitorDailySurface is the global rolling-24h visitor message
+	// ceiling's durable counter (one key for all visitors).
+	supportVisitorDailySurface = "support_public_chat_daily"
+	supportVisitorDailyKey     = "global"
+	supportAdminListDefault    = 100
+	supportAdminListMax        = 200
 )
 
 var supportCategories = map[string]bool{
@@ -99,6 +115,28 @@ func (s *Server) DrainSupportBackground(ctx context.Context) {
 	case <-ctx.Done():
 		slog.Warn("support email drain timed out")
 	}
+}
+
+// supportVisitorBusyTotal counts visitor chat requests refused by the global
+// open-visitor cap or daily ceiling, so operators can see the chat is full.
+var supportVisitorBusyTotal atomic.Int64
+
+// supportDraftCounters counts agent drafts by outcome for /metrics, so a
+// backlog of drafts waiting for an operator is visible (created minus
+// approved minus discarded).
+type supportDraftCounters struct {
+	created, approved, discarded atomic.Int64
+}
+
+func (c *supportDraftCounters) prometheus() string {
+	return "# HELP gateway_support_drafts_total Agent reply drafts on agent_copilot tickets by outcome.\n" +
+		"# TYPE gateway_support_drafts_total counter\n" +
+		"gateway_support_drafts_total{state=\"created\"} " + strconv.FormatInt(c.created.Load(), 10) + "\n" +
+		"gateway_support_drafts_total{state=\"approved\"} " + strconv.FormatInt(c.approved.Load(), 10) + "\n" +
+		"gateway_support_drafts_total{state=\"discarded\"} " + strconv.FormatInt(c.discarded.Load(), 10) + "\n" +
+		"# HELP gateway_support_visitor_busy_total Visitor chat requests refused by the global visitor cap or daily ceiling.\n" +
+		"# TYPE gateway_support_visitor_busy_total counter\n" +
+		"gateway_support_visitor_busy_total " + strconv.FormatInt(supportVisitorBusyTotal.Load(), 10) + "\n"
 }
 
 func (s *Server) supportDefaultHandlerMode() string {
@@ -298,6 +336,73 @@ func (s *Server) supportDurableRateLimit(w http.ResponseWriter, r *http.Request,
 	return true
 }
 
+func (s *Server) supportVisitorLimits() storage.SupportVisitorLimits {
+	n := s.cfg.Support.MaxOpenVisitorTickets
+	if n <= 0 {
+		n = config.DefaultSupportMaxOpenVisitorTickets
+	}
+	return storage.SupportVisitorLimits{MaxOpenVisitorTickets: n, ActiveSince: s.now().Add(-supportVisitorActiveWindow)}
+}
+
+// supportVisitorCapacityPrecheck refuses a new visitor chat when the open
+// visitor cap is already full, before any shared budget is charged. The
+// create transaction re-checks the cap atomically.
+func (s *Server) supportVisitorCapacityPrecheck(w http.ResponseWriter, r *http.Request) bool {
+	lim := s.supportVisitorLimits()
+	n, err := s.readStore().CountActiveVisitorSupportTickets(r.Context(), lim.ActiveSince)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "server_error", "support_limit_check_failed", "Could not check support rate limit")
+		return false
+	}
+	if n >= lim.MaxOpenVisitorTickets {
+		writeSupportStoreError(w, storage.ErrSupportVisitorCapacity)
+		return false
+	}
+	return true
+}
+
+// supportSubnetDailyAllow charges a per-subnet rolling-24h budget.
+func (s *Server) supportSubnetDailyAllow(w http.ResponseWriter, r *http.Request, surface, ip string, limit int) bool {
+	now := s.now()
+	err := s.store.ReservePublicIssuance(r.Context(), storage.PublicIssuanceReservation{
+		Surface: surface, ClientIP: signupSubnetKey(ip), WindowStart: now.Add(-24 * time.Hour), Limit: limit, CreatedAt: now,
+	})
+	if errors.Is(err, storage.ErrRateLimit) {
+		writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "support_rate_limited", "Too many support messages. Please wait a little and try again.")
+		return false
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "server_error", "support_limit_check_failed", "Could not check support rate limit")
+		return false
+	}
+	return true
+}
+
+// supportVisitorDailyAllow charges one anonymous visitor message against the
+// global rolling-24h ceiling. Run it after the per-IP and per-subnet limits
+// so a single client is throttled before it can drain the shared budget.
+func (s *Server) supportVisitorDailyAllow(w http.ResponseWriter, r *http.Request) bool {
+	limit := s.cfg.Support.VisitorMessagesPerDay
+	if limit <= 0 {
+		limit = config.DefaultSupportVisitorMessagesPerDay
+	}
+	now := s.now()
+	err := s.store.ReservePublicIssuance(r.Context(), storage.PublicIssuanceReservation{
+		Surface: supportVisitorDailySurface, ClientIP: supportVisitorDailyKey,
+		WindowStart: now.Add(-24 * time.Hour), Limit: limit, CreatedAt: now,
+	})
+	if errors.Is(err, storage.ErrRateLimit) {
+		slog.Warn("support visitor daily ceiling reached", "limit", limit)
+		writeSupportStoreError(w, storage.ErrSupportVisitorCapacity)
+		return false
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "server_error", "support_limit_check_failed", "Could not check support rate limit")
+		return false
+	}
+	return true
+}
+
 func (s *Server) supportRateLimit(w http.ResponseWriter, r *http.Request, surface, key string, limit int) bool {
 	if !s.supportMemoryAllow(surface+":"+key, limit) {
 		writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "support_rate_limited", "Too many support messages. Please wait a little and try again.")
@@ -343,6 +448,14 @@ func writeSupportStoreError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusConflict, "invalid_request_error", "ticket_closed", "This ticket is closed. Please open a new one.")
 	case errors.Is(err, storage.ErrSupportHumanTakeover):
 		writeError(w, http.StatusConflict, "invalid_request_error", "human_takeover_active", "A human has taken over this ticket")
+	case errors.Is(err, storage.ErrSupportVisitorCapacity):
+		supportVisitorBusyTotal.Add(1)
+		slog.Warn("support visitor chat refused: global visitor limit reached")
+		writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "support_chat_busy", "Support chat is busy right now. Please try again later, or sign in to the Console to open a ticket.")
+	case errors.Is(err, storage.ErrSupportDraftNotPending):
+		writeError(w, http.StatusConflict, "invalid_request_error", "draft_not_pending", "This draft was already approved or discarded")
+	case errors.Is(err, storage.ErrSupportDraftLimitReached):
+		writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "draft_limit", "This ticket has too many drafts waiting for review")
 	default:
 		writeError(w, http.StatusInternalServerError, "server_error", "support_store_failed", "Could not process support request")
 	}
@@ -546,7 +659,7 @@ func (s *Server) handleTicketsCreate(w http.ResponseWriter, r *http.Request) {
 	msg := storage.SupportTicketMessage{
 		MessageID: mustID("tmsg"), TicketID: ticket.TicketID, SenderRole: "user", SenderLabel: "You", Body: body, CreatedAt: now,
 	}
-	if err := s.store.CreateSupportTicket(r.Context(), ticket, msg, supportMaxOpenPerAccount); err != nil {
+	if err := s.store.CreateSupportTicket(r.Context(), ticket, msg, supportMaxOpenPerAccount, storage.SupportVisitorLimits{}); err != nil {
 		writeSupportStoreError(w, err)
 		return
 	}
@@ -728,7 +841,10 @@ func (s *Server) handleSupportChatCreate(w http.ResponseWriter, r *http.Request)
 	}
 	subject, _, _ := cleanSupportSubject("", body)
 	if !s.supportPublicMemoryAllow(w, "support_public_chat_create", s.clientIP(r), supportPublicCreatePerIPPerHour, supportPublicCreatePerSubPerHour) ||
-		!s.supportPublicDurableRateLimit(w, r, "support_public_chat_create", s.clientIP(r), supportPublicCreatePerIPPerHour, supportPublicCreatePerSubPerHour) {
+		!s.supportPublicDurableRateLimit(w, r, "support_public_chat_create", s.clientIP(r), supportPublicCreatePerIPPerHour, supportPublicCreatePerSubPerHour) ||
+		!s.supportVisitorCapacityPrecheck(w, r) ||
+		!s.supportSubnetDailyAllow(w, r, "support_public_chat_create_day", s.clientIP(r), supportPublicCreatePerSubPerDay) ||
+		!s.supportVisitorDailyAllow(w, r) {
 		return
 	}
 	token, err := newVisitorToken()
@@ -746,7 +862,7 @@ func (s *Server) handleSupportChatCreate(w http.ResponseWriter, r *http.Request)
 	msg := storage.SupportTicketMessage{
 		MessageID: mustID("tmsg"), TicketID: ticket.TicketID, SenderRole: "user", SenderLabel: "You", Body: body, CreatedAt: now,
 	}
-	if err := s.store.CreateSupportTicket(r.Context(), ticket, msg, 0); err != nil {
+	if err := s.store.CreateSupportTicket(r.Context(), ticket, msg, 0, s.supportVisitorLimits()); err != nil {
 		writeSupportStoreError(w, err)
 		return
 	}
@@ -829,12 +945,15 @@ func (s *Server) handleSupportChatItem(w http.ResponseWriter, r *http.Request) {
 			writeSupportStoreError(w, storage.ErrSupportMessageLimitReached)
 			return
 		}
-		if !s.supportPublicDurableRateLimit(w, r, "support_public_chat_message", ip, supportPublicMessagePerIPPerHour, supportPublicMessagePerSubPerHour) {
+		if !s.supportPublicDurableRateLimit(w, r, "support_public_chat_message", ip, supportPublicMessagePerIPPerHour, supportPublicMessagePerSubPerHour) ||
+			!s.supportSubnetDailyAllow(w, r, "support_public_chat_message_day", ip, supportPublicMessagePerSubPerDay) ||
+			!s.supportVisitorDailyAllow(w, r) {
 			return
 		}
 		now := s.now()
 		t, msg, err := s.store.AppendSupportUserMessage(r.Context(), storage.SupportUserMessageParams{
-			TicketID: id, VisitorTokenHash: hash, VisitorEmail: email, MaxUserMessages: supportMaxVisitorMessages, Now: now,
+			TicketID: id, VisitorTokenHash: hash, VisitorEmail: email, MaxUserMessages: supportMaxVisitorMessages,
+			VisitorLimits: s.supportVisitorLimits(), Now: now,
 			Message: storage.SupportTicketMessage{MessageID: mustID("tmsg"), SenderLabel: "You", Body: body, CreatedAt: now},
 		})
 		if err != nil {
@@ -878,7 +997,8 @@ func (s *Server) supportAdminAuthorized(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) handleAdminTickets(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.supportAdminAuthorized(w, r); !ok {
+	isOperator, ok := s.supportAdminAuthorized(w, r)
+	if !ok {
 		return
 	}
 	if r.Method != http.MethodGet {
@@ -888,22 +1008,109 @@ func (s *Server) handleAdminTickets(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	filter := storage.SupportTicketAdminFilter{
 		Status: q.Get("status"), Category: q.Get("category"), Channel: q.Get("channel"),
-		HandlerMode: q.Get("handler_mode"), AccountID: q.Get("account_id"), Limit: 100,
+		HandlerMode: q.Get("handler_mode"), AccountID: q.Get("account_id"), HasAccount: q.Get("has_account"),
+		AgentScope: !isOperator, Limit: supportAdminListDefault,
 	}
 	if (filter.Status != "" && !supportStatuses[filter.Status]) ||
 		(filter.Category != "" && !supportCategories[filter.Category]) ||
 		(filter.Channel != "" && !supportChannels[filter.Channel]) ||
 		(filter.HandlerMode != "" && !supportHandlerModes[filter.HandlerMode]) ||
-		(filter.AccountID != "" && !safeID(filter.AccountID)) {
+		(filter.AccountID != "" && !safeID(filter.AccountID)) ||
+		(filter.HasAccount != "" && filter.HasAccount != "true" && filter.HasAccount != "false") {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_filter", "filter is invalid")
 		return
 	}
+	if !isOperator && filter.AccountID != "" {
+		// The agent works ticket by ticket; it may not enumerate an
+		// account's whole support history.
+		writeError(w, http.StatusForbidden, "permission_error", "agent_operator_role_forbidden", "Support agent token cannot filter by account")
+		return
+	}
+	var bad bool
+	if filter.PendingDraft, bad = parseSupportBoolParam(q.Get("pending_draft")); bad {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_filter", "pending_draft must be true or false")
+		return
+	}
+	if filter.AwaitingReply, bad = parseSupportBoolParam(q.Get("awaiting_reply")); bad {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_filter", "awaiting_reply must be true or false")
+		return
+	}
+	if raw := q.Get("limit"); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 1 || n > supportAdminListMax {
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_limit", fmt.Sprintf("limit must be 1 to %d", supportAdminListMax))
+			return
+		}
+		filter.Limit = n
+	}
+	if raw := q.Get("cursor"); raw != "" {
+		at, id, ok := parseSupportAdminCursor(raw)
+		if !ok {
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_cursor", "cursor is invalid")
+			return
+		}
+		filter.BeforeUpdatedAt, filter.BeforeTicketID = at, id
+	}
+	// Ask for one more row than the page to know whether another page exists.
+	want := filter.Limit
+	filter.Limit = want + 1
 	items, err := s.readStore().AdminListSupportTickets(r.Context(), filter)
 	if err != nil {
 		writeSupportStoreError(w, err)
 		return
 	}
-	writeSupportJSON(w, http.StatusOK, map[string]any{"object": "list", "data": items})
+	nextCursor := ""
+	if len(items) > want {
+		items = items[:want]
+		last := items[len(items)-1]
+		nextCursor = formatSupportAdminCursor(last.UpdatedAt, last.TicketID)
+	}
+	if !isOperator {
+		for i := range items {
+			items[i].VisitorEmail = ""
+			items[i].AccountID = ""
+		}
+	}
+	resp := map[string]any{"object": "list", "data": items, "has_more": nextCursor != ""}
+	if nextCursor != "" {
+		resp["next_cursor"] = nextCursor
+	}
+	writeSupportJSON(w, http.StatusOK, resp)
+}
+
+// parseSupportBoolParam reads an optional "true"/"false" query value; the
+// second result reports an invalid value.
+func parseSupportBoolParam(raw string) (bool, bool) {
+	switch raw {
+	case "":
+		return false, false
+	case "true":
+		return true, false
+	case "false":
+		return false, false
+	default:
+		return false, true
+	}
+}
+
+// formatSupportAdminCursor encodes a keyset position as "<unix_nanos>.<ticket_id>".
+func formatSupportAdminCursor(at time.Time, ticketID string) string {
+	return strconv.FormatInt(at.UTC().UnixNano(), 10) + "." + ticketID
+}
+
+func parseSupportAdminCursor(raw string) (time.Time, string, bool) {
+	if len(raw) > 128 {
+		return time.Time{}, "", false
+	}
+	nanos, id, ok := strings.Cut(raw, ".")
+	if !ok || id == "" || !safeID(id) {
+		return time.Time{}, "", false
+	}
+	n, err := strconv.ParseInt(nanos, 10, 64)
+	if err != nil || n <= 0 {
+		return time.Time{}, "", false
+	}
+	return time.Unix(0, n).UTC(), id, true
 }
 
 type supportDiagnostics struct {
@@ -1003,12 +1210,51 @@ type supportAdminThread struct {
 	Object      string                         `json:"object"`
 	Ticket      storage.SupportTicket          `json:"ticket"`
 	Messages    []storage.SupportTicketMessage `json:"messages"`
+	Drafts      []storage.SupportTicketDraft   `json:"drafts"`
 	Diagnostics *supportDiagnostics            `json:"diagnostics,omitempty"`
+}
+
+// supportAgentMayWork reports whether the agent token may act on t, and so
+// whether it may see the account snapshot for it. Tickets a human owns or
+// that are closed are out of the agent's scope.
+func supportAgentMayWork(t storage.SupportTicket) bool {
+	return t.HandlerMode != "human_only" && t.Status != "escalated" && t.Status != "closed"
+}
+
+// supportTicketForAgent drops contact details and the account id from
+// ticket metadata returned to the agent token, so its views cannot be
+// grouped by account.
+func supportTicketForAgent(t storage.SupportTicket) storage.SupportTicket {
+	t.VisitorEmail = ""
+	t.AccountID = ""
+	return t
+}
+
+// supportAdminDraftPath splits "<ticket_id>/drafts/<draft_id>/<approve|discard>".
+func supportAdminDraftPath(rest string) (ticketID, draftID, decision string, ok bool) {
+	parts := strings.Split(rest, "/")
+	if len(parts) != 4 || parts[1] != "drafts" || parts[0] == "" || parts[2] == "" ||
+		!safeID(parts[0]) || !safeID(parts[2]) || (parts[3] != "approve" && parts[3] != "discard") {
+		return "", "", "", false
+	}
+	return parts[0], parts[2], parts[3], true
 }
 
 func (s *Server) handleAdminTicketItem(w http.ResponseWriter, r *http.Request) {
 	isOperator, ok := s.supportAdminAuthorized(w, r)
 	if !ok {
+		return
+	}
+	if ticketID, draftID, decision, ok := supportAdminDraftPath(strings.TrimPrefix(r.URL.Path, "/admin/tickets/")); ok {
+		if r.Method != http.MethodPost {
+			writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
+			return
+		}
+		if !isOperator {
+			writeError(w, http.StatusForbidden, "permission_error", "agent_operator_role_forbidden", "Support agent token cannot approve or discard drafts")
+			return
+		}
+		s.handleAdminDraftDecision(w, r, ticketID, draftID, decision == "approve")
 		return
 	}
 	id, action, ok := supportTicketPath(r.URL.Path, "/admin/tickets/")
@@ -1023,7 +1269,23 @@ func (s *Server) handleAdminTicketItem(w http.ResponseWriter, r *http.Request) {
 			writeSupportStoreError(w, err)
 			return
 		}
-		writeSupportJSON(w, http.StatusOK, supportAdminThread{Object: "admin.support.ticket", Ticket: t, Messages: msgs, Diagnostics: s.buildSupportDiagnostics(r.Context(), t, isOperator)})
+		if !isOperator && !supportAgentMayWork(t) {
+			// Out of the agent's scope (closed or owned by a human): state
+			// only, no thread, notes, drafts or account snapshot.
+			writeSupportJSON(w, http.StatusOK, supportAdminThread{Object: "admin.support.ticket", Ticket: supportTicketForAgent(t),
+				Messages: []storage.SupportTicketMessage{}, Drafts: []storage.SupportTicketDraft{}})
+			return
+		}
+		drafts, err := s.readStore().AdminListSupportDrafts(r.Context(), id)
+		if err != nil {
+			writeSupportStoreError(w, err)
+			return
+		}
+		diag := s.buildSupportDiagnostics(r.Context(), t, isOperator)
+		if !isOperator {
+			t = supportTicketForAgent(t)
+		}
+		writeSupportJSON(w, http.StatusOK, supportAdminThread{Object: "admin.support.ticket", Ticket: t, Messages: msgs, Drafts: drafts, Diagnostics: diag})
 	case action == "" && r.Method == http.MethodPatch:
 		s.handleAdminTicketPatch(w, r, id, isOperator)
 	case action == "reply" && r.Method == http.MethodPost:
@@ -1090,6 +1352,9 @@ func (s *Server) handleAdminTicketPatch(w http.ResponseWriter, r *http.Request, 
 		writeSupportStoreError(w, err)
 		return
 	}
+	if !isOperator {
+		t = supportTicketForAgent(t)
+	}
 	writeSupportJSON(w, http.StatusOK, map[string]any{"object": "admin.support.ticket", "ticket": t, "internal_note": note})
 }
 
@@ -1135,24 +1400,92 @@ func (s *Server) handleAdminTicketReply(w http.ResponseWriter, r *http.Request, 
 		label = cleanSupportLabel(req.SenderLabel, supportOperatorLabelDefault)
 	}
 	now := s.now()
-	t, msg, err := s.store.AdminReplySupportTicket(r.Context(), storage.SupportAdminReplyParams{
+	res, err := s.store.AdminReplySupportTicket(r.Context(), storage.SupportAdminReplyParams{
 		TicketID: id, NextStatus: req.NextStatus, SetHandlerMode: req.SetHandlerMode, Now: now,
+		AgentToken: !isOperator, DraftID: mustID("tdft"),
 		Message: storage.SupportTicketMessage{MessageID: mustID("tmsg"), SenderRole: req.SenderRole, SenderLabel: label, Body: body, CreatedAt: now},
 	})
 	if err != nil {
 		writeSupportStoreError(w, err)
 		return
 	}
-	emailQueued := false
-	if req.NotifyEmail && isOperator {
-		emailQueued = s.sendSupportReplyEmail(r.Context(), t, msg)
+	hookTicket := res.Ticket
+	if !isOperator {
+		res.Ticket = supportTicketForAgent(res.Ticket)
 	}
-	writeSupportJSON(w, http.StatusCreated, map[string]any{"object": "admin.support.message", "ticket": t, "message": msg, "email_queued": emailQueued})
+	if res.Draft != nil {
+		// agent_copilot: held for operator approval, nothing sent to the customer.
+		s.supportDrafts.created.Add(1)
+		slog.Info("support draft pending operator approval", "ticket_id", res.Ticket.TicketID, "draft_id", res.Draft.DraftID)
+		s.supportWebhook().enqueue(supportEventFor("ticket.draft_pending", hookTicket, "", now))
+		writeSupportJSON(w, http.StatusAccepted, map[string]any{"object": "admin.support.draft", "ticket": res.Ticket, "draft": res.Draft, "email_queued": false})
+		return
+	}
+	emailQueued := false
+	if req.NotifyEmail && isOperator && res.Message.SenderRole == "operator" {
+		emailQueued = s.sendSupportReplyEmail(r.Context(), res.Ticket, *res.Message)
+	}
+	writeSupportJSON(w, http.StatusCreated, map[string]any{"object": "admin.support.message", "ticket": res.Ticket, "message": res.Message, "email_queued": emailQueued})
 }
 
-func (s *Server) resolveSupportRecipientEmail(ctx context.Context, t storage.SupportTicket, msg storage.SupportTicketMessage) string {
-	// Only human operators may trigger outbound reply emails.
-	if msg.SenderRole != "operator" {
+// handleAdminDraftDecision lets an operator approve (optionally edited) or
+// discard an agent draft held on an agent_copilot ticket.
+func (s *Server) handleAdminDraftDecision(w http.ResponseWriter, r *http.Request, ticketID, draftID string, approve bool) {
+	var req struct {
+		Message     string `json:"message"`
+		NextStatus  string `json:"next_status"`
+		NotifyEmail bool   `json:"notify_email"`
+	}
+	if r.ContentLength != 0 || r.Header.Get("Content-Type") != "" {
+		if !decodeSupportBody(w, r, &req) {
+			return
+		}
+	}
+	if !approve && (req.Message != "" || req.NextStatus != "" || req.NotifyEmail) {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_draft_decision", "discard takes no fields")
+		return
+	}
+	switch req.NextStatus {
+	case "", "open", "waiting_on_user", "resolved", "escalated":
+	default:
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_draft_decision", "next_status must be open, waiting_on_user, resolved or escalated")
+		return
+	}
+	edited := ""
+	if strings.TrimSpace(req.Message) != "" {
+		var code string
+		edited, _, code = cleanSupportText(req.Message, supportTicketBodyMaxBytes)
+		if code != "" {
+			writeError(w, http.StatusBadRequest, "invalid_request_error", code, "message must be at most 8 KB")
+			return
+		}
+	}
+	now := s.now()
+	t, draft, msg, err := s.store.AdminDecideSupportDraft(r.Context(), storage.SupportDraftDecisionParams{
+		TicketID: ticketID, DraftID: draftID, Approve: approve, EditedBody: edited, NextStatus: req.NextStatus,
+		MessageID: mustID("tmsg"), Now: now,
+	})
+	if err != nil {
+		writeSupportStoreError(w, err)
+		return
+	}
+	if approve {
+		s.supportDrafts.approved.Add(1)
+	} else {
+		s.supportDrafts.discarded.Add(1)
+	}
+	emailQueued := false
+	if msg != nil && req.NotifyEmail {
+		// An operator read and approved this text, so it may be emailed.
+		emailQueued = s.sendSupportReplyEmailApproved(r.Context(), t, *msg)
+	}
+	writeSupportJSON(w, http.StatusOK, map[string]any{"object": "admin.support.draft", "ticket": t, "draft": draft, "message": msg, "email_queued": emailQueued})
+}
+
+func (s *Server) resolveSupportRecipientEmail(ctx context.Context, t storage.SupportTicket, msg storage.SupportTicketMessage, operatorApproved bool) string {
+	// Only human operators may trigger outbound reply emails: their own
+	// replies, or agent drafts they approved.
+	if msg.SenderRole != "operator" && !operatorApproved {
 		return ""
 	}
 	if t.AccountID != "" {
@@ -1173,6 +1506,15 @@ func (s *Server) resolveSupportRecipientEmail(ctx context.Context, t storage.Sup
 // sendSupportReplyEmail resolves the recipient synchronously via readStore and
 // dispatches through a bounded, drainable goroutine pool.
 func (s *Server) sendSupportReplyEmail(ctx context.Context, t storage.SupportTicket, msg storage.SupportTicketMessage) bool {
+	return s.sendSupportReplyEmailVetted(ctx, t, msg, false)
+}
+
+// sendSupportReplyEmailApproved emails an agent message an operator approved.
+func (s *Server) sendSupportReplyEmailApproved(ctx context.Context, t storage.SupportTicket, msg storage.SupportTicketMessage) bool {
+	return s.sendSupportReplyEmailVetted(ctx, t, msg, true)
+}
+
+func (s *Server) sendSupportReplyEmailVetted(ctx context.Context, t storage.SupportTicket, msg storage.SupportTicketMessage, operatorApproved bool) bool {
 	cfg := s.cfg.Notifications
 	if !cfg.Enabled || (cfg.APIKey == "" && !cfg.DryRun) {
 		return false
@@ -1180,7 +1522,7 @@ func (s *Server) sendSupportReplyEmail(ctx context.Context, t storage.SupportTic
 	if !t.LastUserActivity.IsZero() && s.now().Sub(t.LastUserActivity) < supportEmailIdleBeforeSend {
 		return false
 	}
-	to := s.resolveSupportRecipientEmail(ctx, t, msg)
+	to := s.resolveSupportRecipientEmail(ctx, t, msg, operatorApproved)
 	if to == "" {
 		return false
 	}

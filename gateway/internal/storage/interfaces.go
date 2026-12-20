@@ -282,7 +282,7 @@ type DeviceAuthStore interface {
 
 // SupportTicketStore persists unified support chat and ticket threads.
 type SupportTicketStore interface {
-	CreateSupportTicket(ctx context.Context, ticket SupportTicket, firstMsg SupportTicketMessage, maxOpenPerAccount int) error
+	CreateSupportTicket(ctx context.Context, ticket SupportTicket, firstMsg SupportTicketMessage, maxOpenPerAccount int, visitor SupportVisitorLimits) error
 	ListSupportTicketsByAccount(ctx context.Context, accountID, statusFilter string, limit int) ([]SupportTicketSummary, error)
 	GetSupportTicketByAccount(ctx context.Context, ticketID, accountID string) (SupportTicket, []SupportTicketMessage, error)
 	GetSupportTicketByVisitorHash(ctx context.Context, ticketID, visitorTokenHash string) (SupportTicket, []SupportTicketMessage, error)
@@ -291,6 +291,10 @@ type SupportTicketStore interface {
 	ClaimVisitorSupportTicket(ctx context.Context, ticketID, visitorTokenHash, accountID string, maxOpenPerAccount int, now time.Time) (SupportTicket, bool, error)
 	AdminListSupportTickets(ctx context.Context, filter SupportTicketAdminFilter) ([]SupportTicketSummary, error)
 	AdminGetSupportTicket(ctx context.Context, ticketID string) (SupportTicket, []SupportTicketMessage, error)
-	AdminReplySupportTicket(ctx context.Context, params SupportAdminReplyParams) (SupportTicket, SupportTicketMessage, error)
+	AdminListSupportDrafts(ctx context.Context, ticketID string) ([]SupportTicketDraft, error)
+	CountActiveVisitorSupportTickets(ctx context.Context, since time.Time) (int, error)
+	AdminReplySupportTicket(ctx context.Context, params SupportAdminReplyParams) (SupportAdminReplyResult, error)
+	AdminDecideSupportDraft(ctx context.Context, params SupportDraftDecisionParams) (SupportTicket, SupportTicketDraft, *SupportTicketMessage, error)
+	PruneVisitorSupportTickets(ctx context.Context, idleBefore, humanIdleBefore time.Time, batch int) (int64, error)
 	AdminPatchSupportTicket(ctx context.Context, params SupportAdminPatchParams) (SupportTicket, *SupportTicketMessage, error)
 }

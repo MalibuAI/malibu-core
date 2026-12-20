@@ -782,4 +782,22 @@ CREATE TABLE IF NOT EXISTS support_ticket_messages (
 );
 
 CREATE INDEX IF NOT EXISTS idx_support_messages_ticket_created ON support_ticket_messages(ticket_id, created_at ASC, message_id ASC);
+
+-- Agent replies on agent_copilot tickets wait here for operator approval.
+-- A separate table (not a column) so gateways without draft support can
+-- never show a draft to a customer.
+CREATE TABLE IF NOT EXISTS support_ticket_drafts (
+	draft_id TEXT PRIMARY KEY,
+	ticket_id TEXT NOT NULL REFERENCES support_tickets(ticket_id),
+	sender_label TEXT NOT NULL DEFAULT '',
+	body TEXT NOT NULL,
+	proposed_next_status TEXT NOT NULL DEFAULT '' CHECK (proposed_next_status IN ('', 'open', 'waiting_on_user', 'resolved')),
+	state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'approved', 'discarded')),
+	message_id TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL,
+	decided_at TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_support_drafts_ticket_state ON support_ticket_drafts(ticket_id, state, created_at ASC);
+CREATE INDEX IF NOT EXISTS idx_support_tickets_visitor_created ON support_tickets(created_at) WHERE account_id = '';
 `

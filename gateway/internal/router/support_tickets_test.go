@@ -259,14 +259,18 @@ func TestSupportTicketsEndToEndIDORRedactionTakeoverAndWebhook(t *testing.T) {
 		t.Fatalf("invalid channel filter status=%d, want 400", resp.Code)
 	}
 
-	// Agent reply with notify_email=true returns email_queued=false (operator-only email).
+	// Agent reply on the default agent_copilot ticket is held as a draft:
+	// 202, no email, and invisible to the buyer.
 	agMail := doSupportJSON(t, h, http.MethodPost, "/admin/tickets/"+ticketID+"/reply", agentTok, "", map[string]any{
 		"sender_role":  "agent",
 		"message":      "First triage reply.",
 		"notify_email": true,
 	})
-	if agMail.Code != http.StatusCreated || strings.Contains(agMail.Body.String(), `"email_queued":true`) {
-		t.Fatalf("agent reply notify_email status=%d body=%s, want 201 and email_queued=false", agMail.Code, agMail.Body.String())
+	if agMail.Code != http.StatusAccepted || strings.Contains(agMail.Body.String(), `"email_queued":true`) || !strings.Contains(agMail.Body.String(), `"admin.support.draft"`) {
+		t.Fatalf("agent reply notify_email status=%d body=%s, want 202 draft and email_queued=false", agMail.Code, agMail.Body.String())
+	}
+	if got := doSupportJSON(t, h, http.MethodGet, "/v1/tickets/"+ticketID, keyA, "", nil); strings.Contains(got.Body.String(), "First triage reply.") {
+		t.Fatalf("copilot draft leaked to buyer: %s", got.Body.String())
 	}
 
 	// Operator reply locks human_only; subsequent agent reply gets 409.

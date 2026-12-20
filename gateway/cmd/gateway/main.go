@@ -263,6 +263,7 @@ func main() {
 	}
 	go runReservationReaper(ctx, store, time.Duration(cfg.Quotas.ReaperIntervalHours)*time.Hour)
 	go runOAuthStatePruner(ctx, store, time.Minute)
+	go runSupportVisitorPruner(ctx, store, cfg.Support, time.Hour)
 	go runTableRetention(ctx, store, cfg.Storage.Retention)
 
 	// Parsed once; the coordinator client and the router's routed-billing

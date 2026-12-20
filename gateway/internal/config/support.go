@@ -25,6 +25,16 @@ type SupportConfig struct {
 	// ConsoleBaseURL is used in reply notification emails to link back to
 	// the user's ticket thread.
 	ConsoleBaseURL string `yaml:"console_base_url"`
+	// MaxOpenVisitorTickets caps active anonymous (unclaimed) web chat
+	// tickets across all visitors. New visitor chats get 429 at the cap;
+	// signed-in Console tickets are unaffected.
+	MaxOpenVisitorTickets int `yaml:"max_open_visitor_tickets"`
+	// VisitorMessagesPerDay is a global rolling-24h ceiling on anonymous
+	// visitor messages (new chats and replies together).
+	VisitorMessagesPerDay int `yaml:"visitor_messages_per_day"`
+	// VisitorRetentionDays deletes unclaimed visitor threads (closed or
+	// idle) that have not been updated for this many days.
+	VisitorRetentionDays int `yaml:"visitor_retention_days"`
 }
 
 const (
@@ -32,12 +42,21 @@ const (
 	MinSupportWebhookSecretBytes = 32
 	// MinSupportAgentTokenBytes is the shortest accepted support agent bearer token.
 	MinSupportAgentTokenBytes = 32
+
+	DefaultSupportMaxOpenVisitorTickets = 500
+	DefaultSupportVisitorMessagesPerDay = 5000
+	DefaultSupportVisitorRetentionDays  = 30
+	maxSupportVisitorRetentionDays      = 365
+	maxSupportVisitorLimit              = 1_000_000
 )
 
 func DefaultSupportConfig() SupportConfig {
 	return SupportConfig{
-		DefaultHandlerMode: "agent_copilot",
-		ConsoleBaseURL:     "https://malibu.tech/console/tickets",
+		DefaultHandlerMode:    "agent_copilot",
+		ConsoleBaseURL:        "https://malibu.tech/console/tickets",
+		MaxOpenVisitorTickets: DefaultSupportMaxOpenVisitorTickets,
+		VisitorMessagesPerDay: DefaultSupportVisitorMessagesPerDay,
+		VisitorRetentionDays:  DefaultSupportVisitorRetentionDays,
 	}
 }
 
@@ -77,6 +96,15 @@ func (s SupportConfig) validate() error {
 	case "", "agent_copilot", "agent_auto", "human_only":
 	default:
 		return fmt.Errorf("support.default_handler_mode must be agent_copilot, agent_auto, or human_only")
+	}
+	if s.MaxOpenVisitorTickets < 1 || s.MaxOpenVisitorTickets > maxSupportVisitorLimit {
+		return fmt.Errorf("support.max_open_visitor_tickets must be between 1 and %d", maxSupportVisitorLimit)
+	}
+	if s.VisitorMessagesPerDay < 1 || s.VisitorMessagesPerDay > maxSupportVisitorLimit {
+		return fmt.Errorf("support.visitor_messages_per_day must be between 1 and %d", maxSupportVisitorLimit)
+	}
+	if s.VisitorRetentionDays < 1 || s.VisitorRetentionDays > maxSupportVisitorRetentionDays {
+		return fmt.Errorf("support.visitor_retention_days must be between 1 and %d", maxSupportVisitorRetentionDays)
 	}
 	if strings.HasPrefix(s.AgentToken, "env:") {
 		return fmt.Errorf("support.agent_token contains unresolved env: reference")

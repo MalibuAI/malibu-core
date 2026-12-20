@@ -46,19 +46,39 @@ type supportWebhookEvent struct {
 	CreatedAt          string `json:"created_at"`
 }
 
+// supportWebhookBackoff is the wait before each retry. A delivery is tried
+// at most len(supportWebhookBackoff)+1 times, then logged as lost.
+var supportWebhookBackoff = []time.Duration{time.Second, 4 * time.Second, 15 * time.Second}
+
+// supportWebhookJob is one queued event: the signed body plus the metadata
+// logged if the event is lost, so an operator can reconcile it.
+type supportWebhookJob struct {
+	body     []byte
+	event    string
+	eventID  string
+	ticketID string
+}
+
 type supportWebhookDispatcher struct {
 	url     string
 	secret  []byte
 	client  *http.Client
-	queues  [supportWebhookWorkers]chan []byte
+	queues  [supportWebhookWorkers]chan supportWebhookJob
 	mu      sync.RWMutex
 	started bool
 	closed  bool
-	wg      sync.WaitGroup
-	dropped atomic.Int64
-	sent    atomic.Int64
-	failed  atomic.Int64
-	now     func() time.Time
+	stop    chan struct{}
+	// abandonCtx is cancelled when the shutdown drain runs out of time:
+	// in-flight attempts stop and still-queued jobs are logged as lost.
+	abandonCtx    context.Context
+	abandonCancel context.CancelFunc
+	wg            sync.WaitGroup
+	backoff       []time.Duration
+	dropped       atomic.Int64
+	sent          atomic.Int64
+	failed        atomic.Int64
+	retried       atomic.Int64
+	now           func() time.Time
 }
 
 func newSupportWebhookDispatcher(url, secret string, now func() time.Time) *supportWebhookDispatcher {
@@ -76,11 +96,14 @@ func newSupportWebhookDispatcher(url, secret string, now func() time.Time) *supp
 				return http.ErrUseLastResponse
 			},
 		},
-		now: now,
+		now:     now,
+		stop:    make(chan struct{}),
+		backoff: supportWebhookBackoff,
 	}
+	d.abandonCtx, d.abandonCancel = context.WithCancel(context.Background())
 	perWorker := supportWebhookQueueSize / supportWebhookWorkers
 	for i := range d.queues {
-		d.queues[i] = make(chan []byte, perWorker)
+		d.queues[i] = make(chan supportWebhookJob, perWorker)
 	}
 	return d
 }
@@ -95,8 +118,12 @@ func (d *supportWebhookDispatcher) startLocked() {
 		d.wg.Add(1)
 		go func() {
 			defer d.wg.Done()
-			for body := range ch {
-				d.deliver(body)
+			for job := range ch {
+				if d.abandonCtx.Err() != nil {
+					d.lose(job, "shutdown", 0, 0)
+					continue
+				}
+				d.deliverWithRetry(job)
 			}
 		}()
 	}
@@ -109,6 +136,8 @@ func (d *supportWebhookDispatcher) close(ctx context.Context) {
 	d.mu.Lock()
 	if !d.closed {
 		d.closed = true
+		// Cut retry waits short; queued events still get one attempt each.
+		close(d.stop)
 		if d.started {
 			for _, ch := range d.queues {
 				close(ch)
@@ -127,9 +156,24 @@ func (d *supportWebhookDispatcher) close(ctx context.Context) {
 	}()
 	select {
 	case <-done:
+		return
 	case <-ctx.Done():
-		slog.Warn("support webhook drain timed out", "dropped", d.dropped.Load(), "failed", d.failed.Load())
 	}
+	// Out of time: stop in-flight attempts and log every queued event as
+	// lost (with its ticket id) instead of leaving them untried and unseen.
+	d.abandonCancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+	}
+	slog.Warn("support webhook drain timed out", "dropped", d.dropped.Load(), "failed", d.failed.Load())
+}
+
+// lose counts and logs one event that will not be delivered.
+func (d *supportWebhookDispatcher) lose(job supportWebhookJob, reason string, attempts, lastStatus int) {
+	d.failed.Add(1)
+	slog.Error("support webhook event lost", "reason", reason, "event", job.event, "event_id", job.eventID,
+		"ticket_id", job.ticketID, "attempts", attempts, "last_status", lastStatus)
 }
 
 // signSupportWebhook returns the signature header value for body at ts.
@@ -141,14 +185,40 @@ func signSupportWebhook(secret []byte, ts string, body []byte) string {
 	return "sha256=" + hex.EncodeToString(mac.Sum(nil))
 }
 
-func (d *supportWebhookDispatcher) deliver(body []byte) {
-	ctx, cancel := context.WithTimeout(context.Background(), supportWebhookTimeout)
+// deliverWithRetry tries a job with bounded backoff. Transport errors, 408,
+// 429 and 5xx are retried; other statuses are final. Every attempt is signed
+// with a fresh timestamp. A lost event is logged with its ticket id so it can
+// be reconciled from GET /admin/tickets?awaiting_reply=true.
+func (d *supportWebhookDispatcher) deliverWithRetry(job supportWebhookJob) {
+	for attempt := 0; ; attempt++ {
+		status, retryable := d.deliver(job.body)
+		if status >= 200 && status <= 299 {
+			d.sent.Add(1)
+			return
+		}
+		if !retryable || attempt >= len(d.backoff) {
+			d.lose(job, "delivery_failed", attempt+1, status)
+			return
+		}
+		select {
+		case <-time.After(d.backoff[attempt]):
+			d.retried.Add(1)
+		case <-d.stop:
+			d.lose(job, "shutdown", attempt+1, status)
+			return
+		}
+	}
+}
+
+// deliver makes one signed attempt and returns the HTTP status (0 on a
+// transport error) and whether a retry may succeed.
+func (d *supportWebhookDispatcher) deliver(body []byte) (int, bool) {
+	ctx, cancel := context.WithTimeout(d.abandonCtx, supportWebhookTimeout)
 	defer cancel()
 	ts := strconv.FormatInt(d.now().Unix(), 10)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, d.url, bytes.NewReader(body))
 	if err != nil {
-		d.failed.Add(1)
-		return
+		return 0, false
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", "malibu-gateway-support")
@@ -156,18 +226,31 @@ func (d *supportWebhookDispatcher) deliver(body []byte) {
 	req.Header.Set(SupportWebhookSignatureHeader, signSupportWebhook(d.secret, ts, body))
 	resp, err := d.client.Do(req)
 	if err != nil {
-		d.failed.Add(1)
-		slog.Warn("support webhook delivery failed")
-		return
+		slog.Warn("support webhook delivery attempt failed")
+		return 0, true
 	}
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
 	_ = resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		d.failed.Add(1)
 		slog.Warn("support webhook non-2xx", "status", resp.StatusCode)
-		return
 	}
-	d.sent.Add(1)
+	retryable := resp.StatusCode == http.StatusRequestTimeout || resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500
+	return resp.StatusCode, retryable
+}
+
+// prometheus renders the dispatcher counters for /metrics.
+func (d *supportWebhookDispatcher) prometheus() string {
+	if d == nil {
+		return ""
+	}
+	return "# HELP gateway_support_webhook_events_total Support webhook events by final outcome (dropped = queue full).\n" +
+		"# TYPE gateway_support_webhook_events_total counter\n" +
+		"gateway_support_webhook_events_total{outcome=\"sent\"} " + strconv.FormatInt(d.sent.Load(), 10) + "\n" +
+		"gateway_support_webhook_events_total{outcome=\"failed\"} " + strconv.FormatInt(d.failed.Load(), 10) + "\n" +
+		"gateway_support_webhook_events_total{outcome=\"dropped\"} " + strconv.FormatInt(d.dropped.Load(), 10) + "\n" +
+		"# HELP gateway_support_webhook_retries_total Support webhook delivery retries.\n" +
+		"# TYPE gateway_support_webhook_retries_total counter\n" +
+		"gateway_support_webhook_retries_total " + strconv.FormatInt(d.retried.Load(), 10) + "\n"
 }
 
 func webhookShard(ticketID string) int {
@@ -186,18 +269,21 @@ func (d *supportWebhookDispatcher) enqueue(ev supportWebhookEvent) {
 	if err != nil {
 		return
 	}
+	job := supportWebhookJob{body: body, event: ev.Event, eventID: ev.EventID, ticketID: ev.TicketID}
 	d.mu.Lock()
 	if d.closed {
 		d.mu.Unlock()
+		d.dropped.Add(1)
+		slog.Error("support webhook closed; event lost", "event", ev.Event, "event_id", ev.EventID, "ticket_id", ev.TicketID)
 		return
 	}
 	d.startLocked()
 	ch := d.queues[webhookShard(ev.TicketID)]
 	select {
-	case ch <- body:
+	case ch <- job:
 	default:
 		d.dropped.Add(1)
-		slog.Warn("support webhook queue full; event dropped", "event", ev.Event)
+		slog.Error("support webhook queue full; event lost", "event", ev.Event, "event_id", ev.EventID, "ticket_id", ev.TicketID)
 	}
 	d.mu.Unlock()
 }

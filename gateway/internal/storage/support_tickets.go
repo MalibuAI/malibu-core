@@ -64,7 +64,9 @@ type SupportUserMessageParams struct {
 	Message           SupportTicketMessage
 	MaxUserMessages   int
 	MaxOpenPerAccount int
-	Now               time.Time
+	// VisitorLimits applies to anonymous visitor tickets reopening.
+	VisitorLimits SupportVisitorLimits
+	Now           time.Time
 }
 
 // SupportTicketAdminFilter narrows GET /admin/tickets.
@@ -74,7 +76,20 @@ type SupportTicketAdminFilter struct {
 	Channel     string
 	HandlerMode string
 	AccountID   string
-	Limit       int
+	// HasAccount filters by account binding: "true" (account tickets) or
+	// "false" (anonymous visitor tickets); empty means both.
+	HasAccount string
+	// PendingDraft keeps only tickets with an agent draft awaiting approval.
+	PendingDraft bool
+	// AwaitingReply keeps only tickets whose last visible message is the user's.
+	AwaitingReply bool
+	// AgentScope keeps only tickets the support agent may work on: not
+	// closed, escalated or human_only.
+	AgentScope bool
+	// Before is a keyset cursor: only rows ordered after (UpdatedAt, TicketID).
+	BeforeUpdatedAt time.Time
+	BeforeTicketID  string
+	Limit           int
 }
 
 // SupportAdminReplyParams posts an agent or operator reply atomically.
@@ -83,7 +98,12 @@ type SupportAdminReplyParams struct {
 	Message        SupportTicketMessage
 	NextStatus     string
 	SetHandlerMode string
-	Now            time.Time
+	// AgentToken marks a reply from the scoped support agent token. On an
+	// agent_copilot ticket it is stored as a draft for operator approval
+	// instead of a visible message. DraftID names that draft.
+	AgentToken bool
+	DraftID    string
+	Now        time.Time
 }
 
 // SupportAdminPatchParams updates ticket metadata and/or appends an internal note.
@@ -96,4 +116,50 @@ type SupportAdminPatchParams struct {
 	InternalNote             *SupportTicketMessage
 	RequireOperatorForReopen bool
 	Now                      time.Time
+}
+
+// SupportTicketDraft is an agent reply held for operator approval on an
+// agent_copilot ticket. Drafts live in their own table and never leave
+// storage on buyer or visitor reads.
+type SupportTicketDraft struct {
+	DraftID            string    `json:"draft_id"`
+	TicketID           string    `json:"ticket_id"`
+	SenderLabel        string    `json:"sender_label"`
+	Body               string    `json:"body"`
+	ProposedNextStatus string    `json:"proposed_next_status,omitempty"`
+	State              string    `json:"state"`
+	MessageID          string    `json:"message_id,omitempty"`
+	CreatedAt          time.Time `json:"created_at"`
+	DecidedAt          time.Time `json:"decided_at,omitempty"`
+}
+
+// SupportAdminReplyResult is the outcome of an admin reply: either a visible
+// message, or (for the agent token on an agent_copilot ticket) a held draft.
+type SupportAdminReplyResult struct {
+	Ticket  SupportTicket
+	Message *SupportTicketMessage
+	Draft   *SupportTicketDraft
+}
+
+// SupportDraftDecisionParams approves (optionally with an edited body) or
+// discards a pending agent draft. Only operators decide drafts.
+type SupportDraftDecisionParams struct {
+	TicketID   string
+	DraftID    string
+	Approve    bool
+	EditedBody string
+	// NextStatus overrides the draft's proposed status when set.
+	NextStatus string
+	MessageID  string
+	Now        time.Time
+}
+
+// SupportVisitorLimits bounds anonymous web chat across all visitors.
+type SupportVisitorLimits struct {
+	// MaxOpenVisitorTickets caps active unclaimed visitor tickets (0 = no cap).
+	MaxOpenVisitorTickets int
+	// ActiveSince limits the cap to active tickets created at or after this
+	// time. Counting by creation (not last update) means replies cannot keep
+	// a chat holding a slot: the cap is a rolling budget of new open chats.
+	ActiveSince time.Time
 }

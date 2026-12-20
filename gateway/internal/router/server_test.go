@@ -7880,6 +7880,7 @@ var gatewayEmittedErrorCodes = []string{
 	"support_limit_check_failed", "support_rate_limited", "support_store_failed",
 	"support_token_failed", "support_unavailable",
 	"ticket_closed", "ticket_message_limit", "ticket_not_found", "too_many_open_tickets",
+	"support_chat_busy", "draft_not_pending", "draft_limit", "invalid_draft_decision",
 	"invalid_text", "empty_message", "message_too_long",
 	"invalid_subject", "subject_required", "subject_too_long",
 	// SPEC-056 seller marketplace API.

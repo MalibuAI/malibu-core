@@ -184,6 +184,29 @@ func TestSupportCopilotAgentRepliesAreDraftsUntilOperatorApproves(t *testing.T) 
 		t.Fatalf("agent PATCH escalate code=%d body=%s", resp.Code, resp.Body.String())
 	}
 
+	// The agent cannot switch a copilot ticket to agent_auto to skip review,
+	// and its next reply is still held as a draft.
+	key2 := seedSupportAccountAndKey(t, store, cfg, "acct_copilot_two")
+	modeT := createBuyerTicket(t, h, key2, "Sixth question")
+	for _, mode := range []string{"agent_auto", "agent_copilot"} {
+		if resp := doSupportJSON(t, h, http.MethodPatch, "/admin/tickets/"+modeT, hardeningAgentTok, "", map[string]any{"handler_mode": mode}); resp.Code != http.StatusForbidden {
+			t.Fatalf("agent PATCH handler_mode=%s code=%d, want 403", mode, resp.Code)
+		}
+	}
+	if resp := doSupportJSON(t, h, http.MethodPost, "/admin/tickets/"+modeT+"/reply", hardeningAgentTok, "", map[string]any{
+		"sender_role": "agent", "message": "STILL-DRAFT", "set_handler_mode": "agent_auto",
+	}); resp.Code != http.StatusForbidden {
+		t.Fatalf("agent reply set_handler_mode=agent_auto code=%d, want 403", resp.Code)
+	}
+	if resp := doSupportJSON(t, h, http.MethodPost, "/admin/tickets/"+modeT+"/reply", hardeningAgentTok, "", map[string]any{
+		"sender_role": "agent", "message": "STILL-DRAFT",
+	}); resp.Code != http.StatusAccepted {
+		t.Fatalf("agent reply after refused mode change code=%d, want 202", resp.Code)
+	}
+	if buyer := doSupportJSON(t, h, http.MethodGet, "/v1/tickets/"+modeT, key2, "", nil); buyer.Code != http.StatusOK || strings.Contains(buyer.Body.String(), "STILL-DRAFT") {
+		t.Fatalf("draft visible after refused mode change: %s", buyer.Body.String())
+	}
+
 	// The operator posting as "agent" is a human and is never drafted.
 	opAgent := createBuyerTicket(t, h, key, "Fourth question")
 	if resp := doSupportJSON(t, h, http.MethodPost, "/admin/tickets/"+opAgent+"/reply", op, "", map[string]any{

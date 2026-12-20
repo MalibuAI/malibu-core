@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -832,6 +833,12 @@ func TestDeviceAuthRefIntentAndAccountStatus(t *testing.T) {
 		case r.URL.Path == "/internal/prepaid/key-budgets" && r.Method == http.MethodGet:
 			return responseWithBody(http.StatusOK, jsonHeader, `{"data":[]}`), nil
 		case r.URL.Path == "/internal/plans/me" && r.Method == http.MethodGet:
+			if got := r.Header.Get(affiliateAccountHeader); got != "acct_dev_status" {
+				t.Errorf("/internal/plans/me %s = %q, want %q", affiliateAccountHeader, got, "acct_dev_status")
+			}
+			if got := r.Header.Get("Authorization"); got == "" {
+				t.Errorf("/internal/plans/me missing Authorization header")
+			}
 			return responseWithBody(int(plansStatus.Load()), jsonHeader, plansBody.Load().(string)), nil
 		default:
 			return responseWithBody(http.StatusNotFound, jsonHeader, `{}`), nil
@@ -1152,5 +1159,113 @@ func TestDeviceAuthConcurrentPollsCallPlansMeAtMostOnce(t *testing.T) {
 	wantDeviceError(t, code, body, http.StatusBadRequest, "access_denied")
 	if calls := plansCalls.Load(); calls != 1 {
 		t.Fatalf("plans/me calls after withdrawn approval = %d, want 1", calls)
+	}
+}
+
+func TestDeviceAccountStatusMatchesCoordinatorPlansMeContract(t *testing.T) {
+	// Parse coordinator's authoritative /internal/plans/me handler and response
+	// structs directly across the monorepo module boundary so field names,
+	// route prefix, and account identity header cannot drift silently.
+	parseConstStrings := func(path string) map[string]string {
+		t.Helper()
+		fset := token.NewFileSet()
+		file, err := parser.ParseFile(fset, path, nil, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", path, err)
+		}
+		out := map[string]string{}
+		for _, decl := range file.Decls {
+			gd, ok := decl.(*ast.GenDecl)
+			if !ok || gd.Tok != token.CONST {
+				continue
+			}
+			for _, spec := range gd.Specs {
+				vs, ok := spec.(*ast.ValueSpec)
+				if !ok || len(vs.Names) != 1 || len(vs.Values) != 1 {
+					continue
+				}
+				lit, ok := vs.Values[0].(*ast.BasicLit)
+				if !ok || lit.Kind != token.STRING {
+					continue
+				}
+				val, err := strconv.Unquote(lit.Value)
+				if err != nil {
+					t.Fatalf("unquote const %s in %s: %v", vs.Names[0].Name, path, err)
+				}
+				out[vs.Names[0].Name] = val
+			}
+		}
+		return out
+	}
+
+	parseStructJSONTags := func(path, structName string) map[string]bool {
+		t.Helper()
+		fset := token.NewFileSet()
+		file, err := parser.ParseFile(fset, path, nil, 0)
+		if err != nil {
+			t.Fatalf("parse %s: %v", path, err)
+		}
+		for _, decl := range file.Decls {
+			gd, ok := decl.(*ast.GenDecl)
+			if !ok || gd.Tok != token.TYPE {
+				continue
+			}
+			for _, spec := range gd.Specs {
+				ts, ok := spec.(*ast.TypeSpec)
+				if !ok || ts.Name.Name != structName {
+					continue
+				}
+				st, ok := ts.Type.(*ast.StructType)
+				if !ok {
+					t.Fatalf("%s in %s is not a struct", structName, path)
+				}
+				tags := map[string]bool{}
+				for _, field := range st.Fields.List {
+					if field.Tag == nil {
+						continue
+					}
+					rawTag, err := strconv.Unquote(field.Tag.Value)
+					if err != nil {
+						t.Fatalf("unquote tag in %s.%s: %v", structName, path, err)
+					}
+					jsonTag := reflect.StructTag(rawTag).Get("json")
+					if jsonTag == "" || jsonTag == "-" {
+						continue
+					}
+					name, _, _ := strings.Cut(jsonTag, ",")
+					if name != "" {
+						tags[name] = true
+					}
+				}
+				return tags
+			}
+		}
+		t.Fatalf("struct %s not found in %s", structName, path)
+		return nil
+	}
+
+	consts := parseConstStrings("../../../coordinator/internal/plansapi/handler.go")
+	if got := consts["PlansPrefix"]; got != plansUpstreamPrefix {
+		t.Fatalf("coordinator PlansPrefix %q != gateway plansUpstreamPrefix %q", got, plansUpstreamPrefix)
+	}
+	if got := consts["AccountIDHeader"]; got != affiliateAccountHeader {
+		t.Fatalf("coordinator AccountIDHeader %q != gateway affiliateAccountHeader %q", got, affiliateAccountHeader)
+	}
+
+	summaryTags := parseStructJSONTags("../../../coordinator/internal/billing/plans.go", "PlanAccountSummary")
+	for _, want := range []string{"active", "available_credits", "uncommitted_deposit_credits", "subscription", "unlimited"} {
+		if !summaryTags[want] {
+			t.Fatalf("PlanAccountSummary missing json tag %q", want)
+		}
+	}
+
+	subTags := parseStructJSONTags("../../../coordinator/internal/billing/plans.go", "PlanSubscription")
+	if !subTags["tier"] {
+		t.Fatalf("PlanSubscription missing json tag %q", "tier")
+	}
+
+	unlimTags := parseStructJSONTags("../../../coordinator/internal/billing/unlimited_plan.go", "UnlimitedStatus")
+	if !unlimTags["active"] {
+		t.Fatalf("UnlimitedStatus missing json tag %q", "active")
 	}
 }

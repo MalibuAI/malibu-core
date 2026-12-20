@@ -2,15 +2,27 @@ package billing
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
+	"log"
 	"regexp"
 	"strings"
 	"time"
 
 	"github.com/augstar/macprovider-coordinator/internal/config"
 )
+
+func ledgerSubEventID(prefix, key string) string {
+	id := prefix + key
+	if len(id) <= 255 {
+		return id
+	}
+	sum := sha256.Sum256([]byte(id))
+	return prefix + "sha256:" + hex.EncodeToString(sum[:])
+}
 
 const (
 	UnlimitedFundingBalance       = "balance"
@@ -42,7 +54,23 @@ type UnlimitedSubscriptionWrite struct {
 	Agents                                                          int
 	TrialEndMs, PeriodStartMs, PeriodEndMs                          int64
 	CancelAtPeriodEnd                                               bool
+	CanceledAtMs, EventTimeMs                                       int64
 	Src, ReferralCode                                               string
+}
+
+// UnlimitedSubscriptionEvent records a single Stripe or console subscription
+// lifecycle event in the append-only unlimited_subscription_events log.
+type UnlimitedSubscriptionEvent struct {
+	EventID              string
+	StripeSubscriptionID string
+	AccountID            string
+	EventType            string
+	Status               string
+	CancelAtPeriodEnd    bool
+	Agents               int
+	CanceledAtMs         int64
+	CancelAtMs           int64
+	EventCreatedMs       int64
 }
 
 type UnlimitedInvoiceInput struct {
@@ -343,8 +371,24 @@ func upsertUnlimitedSubscriptionTx(ctx context.Context, conn *sql.Conn, in Unlim
 	if preserveCancel {
 		preserve = 1
 	}
-	return txExec(ctx, conn, "upsert sub", `INSERT INTO unlimited_subscriptions AS u (account_id,stripe_subscription_id,stripe_customer_id,mode,agents,status,trial_end_ms,current_period_start_ms,current_period_end_ms,cancel_at_period_end,attribution_src,referral_code,created_at_utc,updated_at_utc) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(stripe_subscription_id) DO UPDATE SET stripe_customer_id=CASE WHEN excluded.stripe_customer_id<>'' THEN excluded.stripe_customer_id ELSE u.stripe_customer_id END,mode=excluded.mode,agents=excluded.agents,status=excluded.status,trial_end_ms=CASE WHEN excluded.trial_end_ms>0 THEN excluded.trial_end_ms ELSE u.trial_end_ms END,current_period_start_ms=CASE WHEN excluded.current_period_start_ms>0 THEN excluded.current_period_start_ms ELSE u.current_period_start_ms END,current_period_end_ms=CASE WHEN excluded.current_period_end_ms>0 THEN excluded.current_period_end_ms ELSE u.current_period_end_ms END,cancel_at_period_end=CASE WHEN ?=1 THEN u.cancel_at_period_end ELSE excluded.cancel_at_period_end END,attribution_src=CASE WHEN u.attribution_src='' THEN excluded.attribution_src ELSE u.attribution_src END,referral_code=CASE WHEN u.referral_code='' THEN excluded.referral_code ELSE u.referral_code END,updated_at_utc=excluded.updated_at_utc`,
-		in.AccountID, in.StripeSubscriptionID, in.StripeCustomerID, in.Mode, in.Agents, in.Status, in.TrialEndMs, in.PeriodStartMs, in.PeriodEndMs, cancel, in.Src, in.ReferralCode, ts, ts, preserve)
+	explicitEv := in.EventTimeMs > 0
+	evMs := in.EventTimeMs
+	if !explicitEv {
+		evMs = now.UnixMilli()
+	}
+	cancelReqMs := int64(0)
+	if cancel == 1 && explicitEv && in.Status != "canceled" {
+		cancelReqMs = in.EventTimeMs
+	}
+	canceledMs := int64(0)
+	if in.Status == "canceled" {
+		canceledMs = in.CanceledAtMs
+		if canceledMs <= 0 {
+			canceledMs = evMs
+		}
+	}
+	return txExec(ctx, conn, "upsert sub", `INSERT INTO unlimited_subscriptions AS u (account_id,stripe_subscription_id,stripe_customer_id,mode,agents,status,trial_end_ms,current_period_start_ms,current_period_end_ms,cancel_at_period_end,cancel_requested_at_ms,canceled_at_ms,attribution_src,referral_code,created_at_utc,updated_at_utc) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(stripe_subscription_id) DO UPDATE SET stripe_customer_id=CASE WHEN excluded.stripe_customer_id<>'' THEN excluded.stripe_customer_id ELSE u.stripe_customer_id END,mode=excluded.mode,agents=excluded.agents,status=excluded.status,trial_end_ms=CASE WHEN excluded.trial_end_ms>0 THEN excluded.trial_end_ms ELSE u.trial_end_ms END,current_period_start_ms=CASE WHEN excluded.current_period_start_ms>0 THEN excluded.current_period_start_ms ELSE u.current_period_start_ms END,current_period_end_ms=CASE WHEN excluded.current_period_end_ms>0 THEN excluded.current_period_end_ms ELSE u.current_period_end_ms END,cancel_at_period_end=CASE WHEN ?=1 THEN u.cancel_at_period_end ELSE excluded.cancel_at_period_end END,cancel_requested_at_ms=CASE WHEN ?=1 THEN u.cancel_requested_at_ms WHEN excluded.status='canceled' THEN u.cancel_requested_at_ms WHEN excluded.cancel_at_period_end=1 THEN CASE WHEN excluded.cancel_requested_at_ms>u.cancel_requested_at_ms THEN excluded.cancel_requested_at_ms ELSE u.cancel_requested_at_ms END ELSE 0 END,canceled_at_ms=CASE WHEN u.canceled_at_ms>0 THEN u.canceled_at_ms WHEN excluded.canceled_at_ms>0 THEN excluded.canceled_at_ms ELSE 0 END,attribution_src=CASE WHEN u.attribution_src='' THEN excluded.attribution_src ELSE u.attribution_src END,referral_code=CASE WHEN u.referral_code='' THEN excluded.referral_code ELSE u.referral_code END,updated_at_utc=excluded.updated_at_utc`,
+		in.AccountID, in.StripeSubscriptionID, in.StripeCustomerID, in.Mode, in.Agents, in.Status, in.TrialEndMs, in.PeriodStartMs, in.PeriodEndMs, cancel, cancelReqMs, canceledMs, in.Src, in.ReferralCode, ts, ts, preserve, preserve)
 }
 
 func checkUnlimitedInvoiceReplayTx(ctx context.Context, conn *sql.Conn, cfg config.UnlimitedPlanConfig, in UnlimitedInvoiceInput, now time.Time, out *UnlimitedStatus) (bool, error) {
@@ -409,6 +453,7 @@ func (s *Store) MintUnlimitedSubscriptionInvoice(ctx context.Context, in Unlimit
 	}
 	cfg := s.unlimitedPlanConfig()
 	var out UnlimitedStatus
+	var pendingEvents []UnlimitedSubscriptionEvent
 	if err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		if handled, err := checkUnlimitedInvoiceReplayTx(ctx, conn, cfg, in, now, &out); err != nil || handled {
 			return err
@@ -478,8 +523,22 @@ func (s *Store) MintUnlimitedSubscriptionInvoice(ctx context.Context, in Unlimit
 			if err := insertSubInvoiceTx(ctx, conn, "record canceled inv", in, 0, now); err != nil {
 				return err
 			}
-			if err := txExec(ctx, conn, "cancel nongrant sub", `UPDATE unlimited_subscriptions SET status='canceled',updated_at_utc=? WHERE stripe_subscription_id=? AND status IN (`+unlimitedLiveStatusSQL+`) AND NOT EXISTS(SELECT 1 FROM unlimited_subscription_invoices WHERE stripe_subscription_id=? AND charge_id>0)`, now.Format(unlimTSFmt), in.SubscriptionID, in.SubscriptionID); err != nil {
-				return err
+			nowMs := now.UnixMilli()
+			res, err := conn.ExecContext(ctx, `UPDATE unlimited_subscriptions SET status='canceled',canceled_at_ms=CASE WHEN canceled_at_ms>0 THEN canceled_at_ms ELSE ? END,updated_at_utc=? WHERE stripe_subscription_id=? AND status IN (`+unlimitedLiveStatusSQL+`) AND NOT EXISTS(SELECT 1 FROM unlimited_subscription_invoices WHERE stripe_subscription_id=? AND charge_id>0)`, nowMs, now.Format(unlimTSFmt), in.SubscriptionID, in.SubscriptionID)
+			if err != nil {
+				return uErr("cancel nongrant sub", err)
+			}
+			if n, _ := res.RowsAffected(); n > 0 {
+				pendingEvents = append(pendingEvents, UnlimitedSubscriptionEvent{
+					EventID:              ledgerSubEventID("ledger:nongrant:", in.InvoiceID),
+					StripeSubscriptionID: in.SubscriptionID,
+					AccountID:            in.AccountID,
+					EventType:            "ledger.nongrant_canceled",
+					Status:               "canceled",
+					Agents:               in.Agents,
+					CanceledAtMs:         nowMs,
+					EventCreatedMs:       nowMs,
+				})
 			}
 			out, err = unlimitedStatusTx(ctx, conn, cfg, in.AccountID, now)
 			return err
@@ -526,6 +585,7 @@ func (s *Store) MintUnlimitedSubscriptionInvoice(ctx context.Context, in Unlimit
 	}); err != nil {
 		return UnlimitedStatus{}, err
 	}
+	s.recordSubEventsBestEffort(ctx, pendingEvents, now)
 	return out, nil
 }
 
@@ -572,7 +632,64 @@ func (s *Store) BackfillUnlimitedSubscriptionAttribution(ctx context.Context, su
 	return nil
 }
 
+// RecordUnlimitedSubscriptionEvent appends a subscription lifecycle event to
+// unlimited_subscription_events. Duplicate event_ids are ignored.
+func (s *Store) RecordUnlimitedSubscriptionEvent(ctx context.Context, ev UnlimitedSubscriptionEvent, now time.Time) error {
+	return insertSubEventTx(ctx, s.db, ev, now)
+}
+
+// recordSubEventsBestEffort appends telemetry events after the outer money-path
+// transaction commits, ignoring any error so validation, trigger, or transient
+// SQLite failures can never roll back or violate raw-transaction lint gates.
+func (s *Store) recordSubEventsBestEffort(ctx context.Context, events []UnlimitedSubscriptionEvent, now time.Time) {
+	for _, ev := range events {
+		if err := s.RecordUnlimitedSubscriptionEvent(ctx, ev, now); err != nil {
+			log.Printf("unlimited subscription event telemetry skipped: event_id=%s err=%v", ev.EventID, err)
+		}
+	}
+}
+
+func insertSubEventTx(ctx context.Context, db allowanceDB, ev UnlimitedSubscriptionEvent, now time.Time) error {
+	ev.EventID = unlimTrim(ev.EventID)
+	ev.StripeSubscriptionID = unlimTrim(ev.StripeSubscriptionID)
+	ev.AccountID = unlimTrim(ev.AccountID)
+	ev.EventType = unlimTrim(ev.EventType)
+	status, stOK := normalizeUnlimitedSubStatus(ev.Status, "")
+	if ev.EventID == "" || len(ev.EventID) > 255 ||
+		!validUnlimitedStripeID(ev.StripeSubscriptionID) ||
+		!unlimitedAccountIDPattern.MatchString(ev.AccountID) ||
+		ev.EventType == "" || len(ev.EventType) > 64 || !stOK {
+		return ErrPlanInvalidInput
+	}
+	agents := ev.Agents
+	if agents <= 0 {
+		agents = 1
+	} else if agents > UnlimitedMaxAgents {
+		agents = UnlimitedMaxAgents
+	}
+	canceledAtMs := max(ev.CanceledAtMs, 0)
+	cancelAtMs := max(ev.CancelAtMs, 0)
+	eventCreatedMs := max(ev.EventCreatedMs, 0)
+	cancel := 0
+	if ev.CancelAtPeriodEnd {
+		cancel = 1
+	}
+	return txExecSingle(ctx, db, "record sub event", `INSERT OR IGNORE INTO unlimited_subscription_events (event_id,stripe_subscription_id,account_id,event_type,status,cancel_at_period_end,agents,canceled_at_ms,cancel_at_ms,event_created_ms,recorded_at_utc) VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+		ev.EventID, ev.StripeSubscriptionID, ev.AccountID, ev.EventType, status, cancel, agents, canceledAtMs, cancelAtMs, eventCreatedMs, utcNow(now).Format(unlimTSFmt))
+}
+
+func txExecSingle(ctx context.Context, db allowanceDB, op, stmt string, args ...any) error {
+	if _, err := db.ExecContext(ctx, stmt, args...); err != nil {
+		return uErr(op, err)
+	}
+	return nil
+}
+
 func (s *Store) SetUnlimitedSubscriptionStatus(ctx context.Context, sub, status string, cancelAtPeriodEnd bool, periodStartMs, periodEndMs, trialEndMs int64, agents int, now time.Time) error {
+	return s.SetUnlimitedSubscriptionStatusAt(ctx, sub, status, cancelAtPeriodEnd, periodStartMs, periodEndMs, trialEndMs, agents, 0, 0, now)
+}
+
+func (s *Store) SetUnlimitedSubscriptionStatusAt(ctx context.Context, sub, status string, cancelAtPeriodEnd bool, periodStartMs, periodEndMs, trialEndMs int64, agents int, canceledAtMs, eventTimeMs int64, now time.Time) error {
 	sub = unlimTrim(sub)
 	status, stOK := normalizeUnlimitedSubStatus(status, "")
 	if !stOK || !validUnlimitedStripeID(sub) || agents < 0 || agents > UnlimitedMaxAgents {
@@ -581,6 +698,15 @@ func (s *Store) SetUnlimitedSubscriptionStatus(ctx context.Context, sub, status 
 	now, cancel := utcNow(now), 0
 	if cancelAtPeriodEnd {
 		cancel = 1
+	}
+	explicitEv := eventTimeMs > 0
+	evMs := eventTimeMs
+	if !explicitEv {
+		evMs = now.UnixMilli()
+	}
+	cancelReqMs := int64(0)
+	if cancel == 1 && explicitEv {
+		cancelReqMs = eventTimeMs
 	}
 	var rows int64
 	if err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
@@ -600,8 +726,15 @@ func (s *Store) SetUnlimitedSubscriptionStatus(ctx context.Context, sub, status 
 		if err := refuseOtherLiveUnlimitedSubscriptionTx(ctx, conn, a, sub, status); err != nil {
 			return err
 		}
-		res, err := conn.ExecContext(ctx, `UPDATE unlimited_subscriptions SET status=?,cancel_at_period_end=?,trial_end_ms=CASE WHEN ?>0 THEN ? ELSE trial_end_ms END,current_period_start_ms=CASE WHEN ?>0 THEN ? ELSE current_period_start_ms END,current_period_end_ms=CASE WHEN ?>0 THEN ? ELSE current_period_end_ms END,agents=CASE WHEN ? BETWEEN 1 AND 2 THEN ? ELSE agents END,updated_at_utc=? WHERE stripe_subscription_id=?`,
-			status, cancel, trialEndMs, trialEndMs, periodStartMs, periodStartMs, periodEndMs, periodEndMs, agents, agents, now.Format(unlimTSFmt), sub)
+		canceledMs := int64(0)
+		if status == "canceled" {
+			canceledMs = canceledAtMs
+			if canceledMs <= 0 {
+				canceledMs = evMs
+			}
+		}
+		res, err := conn.ExecContext(ctx, `UPDATE unlimited_subscriptions SET status=?,cancel_at_period_end=?,cancel_requested_at_ms=CASE WHEN ?='canceled' THEN cancel_requested_at_ms WHEN ?=1 THEN CASE WHEN ?>cancel_requested_at_ms THEN ? ELSE cancel_requested_at_ms END ELSE 0 END,canceled_at_ms=CASE WHEN canceled_at_ms>0 THEN canceled_at_ms WHEN ?>0 THEN ? ELSE 0 END,trial_end_ms=CASE WHEN ?>0 THEN ? ELSE trial_end_ms END,current_period_start_ms=CASE WHEN ?>0 THEN ? ELSE current_period_start_ms END,current_period_end_ms=CASE WHEN ?>0 THEN ? ELSE current_period_end_ms END,agents=CASE WHEN ? BETWEEN 1 AND 2 THEN ? ELSE agents END,updated_at_utc=? WHERE stripe_subscription_id=?`,
+			status, cancel, status, cancel, cancelReqMs, cancelReqMs, canceledMs, canceledMs, trialEndMs, trialEndMs, periodStartMs, periodStartMs, periodEndMs, periodEndMs, agents, agents, now.Format(unlimTSFmt), sub)
 		if err != nil {
 			return uErr("update sub status", err)
 		}
@@ -641,11 +774,13 @@ func (s *Store) finishUnlimitedPayment(ctx context.Context, eventID, eventType, 
 	if err != nil {
 		return UnlimitedRevokeResult{}, uErr("inv payment lookup", err)
 	}
+	var pendingEvents []UnlimitedSubscriptionEvent
 	if err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
-		return applyUnlimitedPaymentTx(ctx, conn, s.unlimitedPlanConfig(), eventID, eventType, pi, a, sub, cus, reason, disputeID, amountCredits, freeze, now)
+		return applyUnlimitedPaymentTx(ctx, conn, s.unlimitedPlanConfig(), eventID, eventType, pi, a, sub, cus, reason, disputeID, amountCredits, freeze, now, &pendingEvents)
 	}); err != nil {
 		return UnlimitedRevokeResult{}, err
 	}
+	s.recordSubEventsBestEffort(ctx, pendingEvents, now)
 	return UnlimitedRevokeResult{AccountID: a, SubscriptionID: sub, Handled: true}, nil
 }
 
@@ -655,7 +790,7 @@ func countLiveStripeFeesTx(ctx context.Context, conn *sql.Conn, a, scopeSQL, sco
 	return n, err
 }
 
-func applyUnlimitedPaymentTx(ctx context.Context, conn *sql.Conn, cfg config.UnlimitedPlanConfig, eventID, eventType, pi, a, sub, cus, reason, disputeID string, amountCredits int64, freeze bool, now time.Time) error {
+func applyUnlimitedPaymentTx(ctx context.Context, conn *sql.Conn, cfg config.UnlimitedPlanConfig, eventID, eventType, pi, a, sub, cus, reason, disputeID string, amountCredits int64, freeze bool, now time.Time, pendingEvents *[]UnlimitedSubscriptionEvent) error {
 	if reason != UnlimitedRevokeReasonStripeRefund && reason != UnlimitedRevokeReasonStripeDispute {
 		return ErrPlanInvalidInput
 	}
@@ -709,8 +844,33 @@ func applyUnlimitedPaymentTx(ctx context.Context, conn *sql.Conn, cfg config.Unl
 			cancel = rem == 0
 		}
 		if cancel {
-			if err := txExec(ctx, conn, "cancel sub", `UPDATE unlimited_subscriptions SET status='canceled',updated_at_utc=? WHERE stripe_subscription_id=?`, ts, sub); err != nil {
+			nowMs := now.UnixMilli()
+			if err := txExec(ctx, conn, "cancel sub", `UPDATE unlimited_subscriptions SET status='canceled',canceled_at_ms=CASE WHEN canceled_at_ms>0 THEN canceled_at_ms ELSE ? END,updated_at_utc=? WHERE stripe_subscription_id=?`, nowMs, ts, sub); err != nil {
 				return err
+			}
+			evID := ledgerSubEventID("ledger:cancel:", eventID)
+			evType := "ledger." + eventType
+			if len(evType) > 64 {
+				evType = evType[:64]
+			}
+			var subAgents, subCancelAtEnd int
+			var subCanceledAtMs int64
+			if err := conn.QueryRowContext(ctx, `SELECT agents, cancel_at_period_end, canceled_at_ms FROM unlimited_subscriptions WHERE stripe_subscription_id=?`, sub).Scan(&subAgents, &subCancelAtEnd, &subCanceledAtMs); err == nil {
+				evCanceledMs := subCanceledAtMs
+				if evCanceledMs <= 0 {
+					evCanceledMs = nowMs
+				}
+				*pendingEvents = append(*pendingEvents, UnlimitedSubscriptionEvent{
+					EventID:              evID,
+					StripeSubscriptionID: sub,
+					AccountID:            a,
+					EventType:            evType,
+					Status:               "canceled",
+					CancelAtPeriodEnd:    subCancelAtEnd != 0,
+					Agents:               subAgents,
+					CanceledAtMs:         evCanceledMs,
+					EventCreatedMs:       nowMs,
+				})
 			}
 		}
 	}

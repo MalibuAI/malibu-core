@@ -245,6 +245,7 @@
       "reasoning_field": "reasoning_content",
       "response_format": true,
       "supported_reasoning_efforts": [
+        "none",
         "low",
         "medium",
         "high"
@@ -264,6 +265,7 @@
       "reasoning_field": "reasoning_content",
       "response_format": true,
       "supported_reasoning_efforts": [
+        "none",
         "low",
         "medium",
         "high"

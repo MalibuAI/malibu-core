@@ -63,7 +63,7 @@ func validateRequestFieldNames(body []byte, names ...string) (map[string]json.Ra
 
 func validateChatRequestFieldNames(body []byte) error {
 	fields, err := validateRequestFieldNames(body,
-		"model", "models", "messages", "max_tokens", "max_completion_tokens", "n", "stream", "stream_options", "response_format", "tools", "prompt_cache_key")
+		"model", "models", "messages", "max_tokens", "max_completion_tokens", "n", "stream", "stream_options", "response_format", "tools", "prompt_cache_key", "logprobs", "top_logprobs")
 	if err != nil {
 		return err
 	}

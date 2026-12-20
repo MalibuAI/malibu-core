@@ -1571,6 +1571,43 @@ func buildRoutedRequestPayloadDetailed(
 	} else if _, ok := rawMap["stream"]; ok {
 		out["stream"] = false
 	}
+	var logprobsTrue bool
+	if rawLP, ok := rawMap["logprobs"]; ok && !bytes.Equal(bytes.TrimSpace(rawLP), []byte("null")) {
+		var lp bool
+		if err := json.Unmarshal(rawLP, &lp); err != nil {
+			return nil, nil, &routedClientRequestError{code: "invalid_request", message: "logprobs must be a boolean"}
+		}
+		logprobsTrue = lp
+	}
+	var hasTopLogprobs bool
+	if rawTLP, ok := rawMap["top_logprobs"]; ok && !bytes.Equal(bytes.TrimSpace(rawTLP), []byte("null")) {
+		trimmed := bytes.TrimSpace(rawTLP)
+		dec := json.NewDecoder(bytes.NewReader(trimmed))
+		dec.UseNumber()
+		var v any
+		if err := dec.Decode(&v); err != nil {
+			return nil, nil, &routedClientRequestError{code: "invalid_request", message: "top_logprobs must be an integer between 0 and 20"}
+		}
+		num, isNum := v.(json.Number)
+		if !isNum {
+			return nil, nil, &routedClientRequestError{code: "invalid_request", message: "top_logprobs must be an integer between 0 and 20"}
+		}
+		s := num.String()
+		if strings.ContainsAny(s, ".eE") {
+			return nil, nil, &routedClientRequestError{code: "invalid_request", message: "top_logprobs must be an integer between 0 and 20"}
+		}
+		n, err := num.Int64()
+		if err != nil || n < 0 || n > 20 {
+			return nil, nil, &routedClientRequestError{code: "invalid_request", message: "top_logprobs must be an integer between 0 and 20"}
+		}
+		hasTopLogprobs = true
+	}
+	if hasTopLogprobs && !logprobsTrue {
+		return nil, nil, &routedClientRequestError{code: "invalid_request", message: "top_logprobs requires logprobs: true"}
+	}
+	if logprobsTrue {
+		return nil, nil, &routedClientRequestError{code: "unsupported_parameter", message: "logprobs is not supported on this model"}
+	}
 	nativeCustomAllowed := modelCfg.Tools && modelCfg.EffectiveCustomTools()
 	emulateCustomTools := modelCfg.Tools && !nativeCustomAllowed
 	var emulatedCustomTools map[string]bool
@@ -4868,6 +4905,16 @@ func normalizeRoutedCompletionJSONWithCustomTools(raw []byte, canonicalModel, ga
 	if hasNonNullJSON(src, "usage") {
 		cleanUsage, p, cached, visual, c, ok := scrubRoutedUsageDetailed(src["usage"])
 		if ok {
+			if c > 0 {
+				if _, hasCompDetails := cleanUsage["completion_tokens_details"]; !hasCompDetails {
+					hasReasoning, hasVisible := choicesReasoningVisibility(choices, "message")
+					if hasReasoning && !hasVisible {
+						cleanUsage["completion_tokens_details"] = map[string]any{
+							"reasoning_tokens": c,
+						}
+					}
+				}
+			}
 			out["usage"] = cleanUsage
 			pTok, cachedTok, visualTok, cTok, hasUsage = p, cached, visual, c, true
 		}
@@ -4959,6 +5006,7 @@ func relayRoutedSSEScannerWithFilter(
 		}
 		return nil
 	}
+	var sawReasoningDelta, sawVisibleDelta bool
 	var dataLines []string
 	flushEvent := func() (done bool, flushErr error) {
 		if len(dataLines) == 0 {
@@ -4983,8 +5031,17 @@ func relayRoutedSSEScannerWithFilter(
 		if meta.errStatus != 0 {
 			return false, errRoutedUpstreamErrorPayload
 		}
+		if meta.hasReasoningDelta {
+			sawReasoningDelta = true
+		}
+		if meta.hasVisibleDelta {
+			sawVisibleDelta = true
+		}
 		if meta.hasContent {
 			relayedContent = true
+		}
+		if meta.hasUsage && meta.compTok > 0 && !meta.hasReasoningTokens && sawReasoningDelta && !sawVisibleDelta {
+			meta.cleanChunk = patchSSEChunkAllReasoningTokens(meta.cleanChunk, meta.compTok)
 		}
 		if meta.hasUsage && (meta.promptTok > 0 || meta.compTok > 0) {
 			if meta.promptTok > promptTok {
@@ -5063,18 +5120,21 @@ func relayRoutedSSEScannerWithFilter(
 }
 
 type routedSSEChunkMeta struct {
-	cleanChunk       []byte
-	promptTok        int64
-	cachedPromptTok  int64
-	cacheCreationTok int64
-	visualTok        int64
-	compTok          int64
-	hasUsage         bool
-	errStatus        int
-	hasContent       bool
-	finishReason     string
-	hasToolCalls     bool
-	choiceCount      int
+	cleanChunk         []byte
+	promptTok          int64
+	cachedPromptTok    int64
+	cacheCreationTok   int64
+	visualTok          int64
+	compTok            int64
+	hasUsage           bool
+	hasReasoningTokens bool
+	hasReasoningDelta  bool
+	hasVisibleDelta    bool
+	errStatus          int
+	hasContent         bool
+	finishReason       string
+	hasToolCalls       bool
+	choiceCount        int
 }
 
 func normalizeRoutedSSEChunkDetailed(raw []byte, canonicalModel, gatewayRespID string, keepStructuredThinking bool) (routedSSEChunkMeta, error) {
@@ -5092,6 +5152,7 @@ func normalizeRoutedSSEChunkDetailed(raw []byte, canonicalModel, gatewayRespID s
 		return meta, err
 	}
 	meta.hasContent = hasContent
+	meta.hasReasoningDelta, meta.hasVisibleDelta = choicesReasoningVisibility(choices, "delta")
 	meta.finishReason = finishReason
 	meta.hasToolCalls = hasToolCalls
 	meta.choiceCount = len(choices)
@@ -5107,6 +5168,9 @@ func normalizeRoutedSSEChunkDetailed(raw []byte, canonicalModel, gatewayRespID s
 		if ok && (p > 0 || c > 0) {
 			out["usage"] = cleanUsage
 			meta.promptTok, meta.cachedPromptTok, meta.visualTok, meta.compTok, meta.hasUsage = p, cached, visual, c, true
+			if _, hasCompDetails := cleanUsage["completion_tokens_details"]; hasCompDetails {
+				meta.hasReasoningTokens = true
+			}
 			if pd, ok := cleanUsage["prompt_tokens_details"].(map[string]any); ok {
 				if cw, ok := pd["cache_write_tokens"].(int64); ok && cw > 0 {
 					meta.cacheCreationTok = cw
@@ -5117,6 +5181,56 @@ func normalizeRoutedSSEChunkDetailed(raw []byte, canonicalModel, gatewayRespID s
 	encoded, err := json.Marshal(out)
 	meta.cleanChunk = encoded
 	return meta, err
+}
+
+func choicesReasoningVisibility(choices []map[string]any, msgKey string) (hasReasoning, hasVisible bool) {
+	for _, choice := range choices {
+		m, ok := choice[msgKey].(map[string]any)
+		if !ok {
+			continue
+		}
+		if s, ok := m["reasoning_content"].(string); ok && s != "" {
+			hasReasoning = true
+		}
+		if blocks, ok := m["thinking_blocks"].([]map[string]any); ok && len(blocks) > 0 {
+			hasReasoning = true
+		}
+		if details, ok := m["reasoning_details"].([]map[string]any); ok && len(details) > 0 {
+			hasReasoning = true
+		}
+		if s, ok := m["content"].(string); ok && s != "" {
+			hasVisible = true
+		}
+		if s, ok := m["refusal"].(string); ok && s != "" {
+			hasVisible = true
+		}
+		if tcs, ok := m["tool_calls"].([]map[string]any); ok && len(tcs) > 0 {
+			hasVisible = true
+		}
+	}
+	return hasReasoning, hasVisible
+}
+
+func patchSSEChunkAllReasoningTokens(cleanChunk []byte, compTok int64) []byte {
+	var chunk map[string]any
+	if err := json.Unmarshal(cleanChunk, &chunk); err != nil {
+		return cleanChunk
+	}
+	usage, ok := chunk["usage"].(map[string]any)
+	if !ok {
+		return cleanChunk
+	}
+	if _, exists := usage["completion_tokens_details"]; exists {
+		return cleanChunk
+	}
+	usage["completion_tokens_details"] = map[string]any{
+		"reasoning_tokens": compTok,
+	}
+	encoded, err := json.Marshal(chunk)
+	if err != nil {
+		return cleanChunk
+	}
+	return encoded
 }
 
 func rebuildAllowlistedChoices(raw json.RawMessage, streaming bool) ([]map[string]any, bool, error) {
@@ -5284,6 +5398,9 @@ func scrubRoutedUsageDetailed(raw json.RawMessage) (map[string]any, int64, int64
 		CompletionTokensDetails *struct {
 			ReasoningTokens *int64 `json:"reasoning_tokens"`
 		} `json:"completion_tokens_details"`
+		OutputTokensDetails *struct {
+			ReasoningTokens *int64 `json:"reasoning_tokens"`
+		} `json:"output_tokens_details"`
 	}
 	if err := json.Unmarshal(raw, &u); err != nil {
 		return nil, 0, 0, 0, 0, false
@@ -5371,6 +5488,9 @@ func scrubRoutedUsageDetailed(raw json.RawMessage) (map[string]any, int64, int64
 	}
 	if u.CompletionTokensDetails != nil && u.CompletionTokensDetails.ReasoningTokens != nil && *u.CompletionTokensDetails.ReasoningTokens > reasoning {
 		reasoning = *u.CompletionTokensDetails.ReasoningTokens
+	}
+	if u.OutputTokensDetails != nil && u.OutputTokensDetails.ReasoningTokens != nil && *u.OutputTokensDetails.ReasoningTokens > reasoning {
+		reasoning = *u.OutputTokensDetails.ReasoningTokens
 	}
 	if reasoning > c {
 		reasoning = c

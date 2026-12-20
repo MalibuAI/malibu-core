@@ -31,6 +31,7 @@ CREATE TABLE IF NOT EXISTS pending_promo_grants (
     promo_code TEXT NOT NULL REFERENCES promo_codes(code),
     deposit_credits INTEGER NOT NULL CHECK(deposit_credits > 0),
     bonus_credits INTEGER NOT NULL CHECK(bonus_credits > 0),
+    superseded_referral_credits INTEGER NOT NULL DEFAULT 0 CHECK(superseded_referral_credits >= 0),
     min_deposit_credits INTEGER NOT NULL DEFAULT 0 CHECK(min_deposit_credits >= 0),
     required_paid_spend_credits INTEGER NOT NULL CHECK(required_paid_spend_credits > 0),
     baseline_paid_spend_credits INTEGER NOT NULL DEFAULT 0 CHECK(baseline_paid_spend_credits >= 0),
@@ -572,6 +573,13 @@ SELECT account_id, promo_code, deposit_credits, bonus_credits,
 			return deferPendingStripePromoTx(ctx, conn, piID, now)
 		}
 		if now.Before(unlockAfter) {
+			if _, err := conn.ExecContext(ctx, `
+UPDATE pending_promo_grants
+   SET next_check_at_utc = unlock_after_utc, updated_at_utc = ?
+ WHERE payment_intent_id = ? AND status = 'pending' AND next_check_at_utc < unlock_after_utc`,
+				nowStr, piID); err != nil {
+				return fmt.Errorf("promo stripe payg: align next_check_at_utc: %w", err)
+			}
 			return nil
 		}
 
@@ -695,8 +703,8 @@ UPDATE promo_redemptions
 		}
 		if _, err := conn.ExecContext(ctx, `
 UPDATE pending_promo_grants
-   SET status = 'granted', bonus_credits = ?, granted_at_utc = ?, updated_at_utc = ?
- WHERE payment_intent_id = ? AND status = 'pending'`, grantAmount, nowStr, nowStr, piID); err != nil {
+   SET status = 'granted', bonus_credits = ?, superseded_referral_credits = ?, granted_at_utc = ?, updated_at_utc = ?
+ WHERE payment_intent_id = ? AND status = 'pending'`, grantAmount, max(supersededRefCredits, 0), nowStr, nowStr, piID); err != nil {
 			return fmt.Errorf("promo stripe payg: mark granted: %w", err)
 		}
 		if _, err := conn.ExecContext(ctx, `
@@ -832,12 +840,12 @@ func reconcileStripePromoOnRefundTx(ctx context.Context, conn *sql.Conn, eventID
 		return nil
 	}
 	var promoCode, status, promoKind string
-	var bonusCredits, minDeposit, promoBps, promoFixed, promoMax int64
+	var bonusCredits, supersededRefCredits, minDeposit, promoBps, promoFixed, promoMax int64
 	err := conn.QueryRowContext(ctx, `
-SELECT promo_code, status, bonus_credits, min_deposit_credits,
+SELECT promo_code, status, bonus_credits, superseded_referral_credits, min_deposit_credits,
        promo_kind, promo_bonus_bps, promo_bonus_credits, promo_max_bonus_credits
   FROM pending_promo_grants
- WHERE payment_intent_id = ?`, piID).Scan(&promoCode, &status, &bonusCredits, &minDeposit, &promoKind, &promoBps, &promoFixed, &promoMax)
+ WHERE payment_intent_id = ?`, piID).Scan(&promoCode, &status, &bonusCredits, &supersededRefCredits, &minDeposit, &promoKind, &promoBps, &promoFixed, &promoMax)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
@@ -863,7 +871,8 @@ SELECT promo_code, status, bonus_credits, min_deposit_credits,
 			return bErr
 		}
 		if ok {
-			targetTotal = max(bonusCredits-newBonus, 0)
+			nettedNewBonus := max(newBonus-supersededRefCredits, 0)
+			targetTotal = max(bonusCredits-nettedNewBonus, 0)
 		}
 	}
 	delta := max(targetTotal-alreadyClawed, 0)
@@ -933,12 +942,12 @@ SELECT COUNT(*) FROM prepaid_stripe_disputes
 		return nil
 	}
 	var promoCode, status, voidedReason, promoKind string
-	var bonusCredits, minDeposit, promoBps, promoFixed, promoMax int64
+	var bonusCredits, supersededRefCredits, minDeposit, promoBps, promoFixed, promoMax int64
 	err := conn.QueryRowContext(ctx, `
-SELECT promo_code, status, voided_reason, bonus_credits, min_deposit_credits,
+SELECT promo_code, status, voided_reason, bonus_credits, superseded_referral_credits, min_deposit_credits,
        promo_kind, promo_bonus_bps, promo_bonus_credits, promo_max_bonus_credits
   FROM pending_promo_grants
- WHERE payment_intent_id = ?`, piID).Scan(&promoCode, &status, &voidedReason, &bonusCredits, &minDeposit, &promoKind, &promoBps, &promoFixed, &promoMax)
+ WHERE payment_intent_id = ?`, piID).Scan(&promoCode, &status, &voidedReason, &bonusCredits, &supersededRefCredits, &minDeposit, &promoKind, &promoBps, &promoFixed, &promoMax)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
@@ -967,6 +976,7 @@ SELECT promo_code, status, voided_reason, bonus_credits, min_deposit_credits,
 		if bErr != nil {
 			return bErr
 		}
+		entitledBonus = max(entitledBonus-supersededRefCredits, 0)
 		if !ok || entitledBonus <= 0 {
 			return nil
 		}

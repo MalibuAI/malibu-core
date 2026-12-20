@@ -676,4 +676,23 @@ func TestStripePaygPromo_ThreeDepositOverlapAndCrossRailD5Deferral(t *testing.T)
 	if _, err := store.ValidatePaygPromo(ctx, "acct_both", "BOTH20", PromoRailBaseUSDC, 25_000_000, now.Add(time.Minute)); err != ErrPromoUsedUp {
 		t.Fatalf("crypto validate during Stripe pending hold: err=%v, want ErrPromoUsedUp", err)
 	}
+	// Partial refund + dispute-won on netted D5 grant MUST subtract superseded_referral_credits:
+	// acct_d5_cap deposited $25 (gross $5, ref $2, netted promo $3); refund $5 (net $20 -> gross $4 - $2 ref = $2 entitled promo -> claw back $1).
+	if _, err := store.ApplyStripeRefund(ctx, "evt_d5_ref", "pi_d5_cap", 5_000_000, now.Add(26*time.Hour)); err != nil {
+		t.Fatalf("partial refund d5_cap: %v", err)
+	}
+	pBalD5Ref, _ := store.PromoBalanceFor(ctx, "acct_d5_cap")
+	if pBalD5Ref.GrantedCredits != 4_000_000 { // 2M ref + 2M net promo = 4M (exact 20% of $20 net deposit)
+		t.Fatalf("netted partial refund d5_cap: granted=%d, want 4000000", pBalD5Ref.GrantedCredits)
+	}
+	if _, err := store.ApplyStripeDisputeCreated(ctx, "evt_d5_dc", "dp_d5_1", "pi_d5_cap", 20_000_000, now.Add(27*time.Hour)); err != nil {
+		t.Fatalf("dispute d5_cap: %v", err)
+	}
+	if _, err := store.ApplyStripeDisputeClosed(ctx, "evt_d5_dw", "dp_d5_1", "won", now.Add(28*time.Hour)); err != nil {
+		t.Fatalf("dispute won d5_cap: %v", err)
+	}
+	pBalD5Won, _ := store.PromoBalanceFor(ctx, "acct_d5_cap")
+	if pBalD5Won.GrantedCredits != 4_000_000 {
+		t.Fatalf("netted dispute won d5_cap must restore only 2M (total 4M), got %d", pBalD5Won.GrantedCredits)
+	}
 }

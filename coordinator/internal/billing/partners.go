@@ -1223,12 +1223,13 @@ func (s *Store) RecordPartnerPayout(ctx context.Context, code, month string, amo
 		// net signed carryover from other paid months and negative-net payable
 		// months (floored at 0), capped at the current balance due so a moved
 		// clawback is never deducted twice and never snowballs after recovery.
-		// Overpay proof: BalanceDueCents = sum_all(NetShareCents) - sum_all(PaidCents).
-		// Capping due at min(m.NetShareCents + max(carryover, 0), st.BalanceDueCents)
-		// guarantees (PaidCents_after = PaidCents_before + due) <= sum_all(NetShareCents),
-		// i.e., cumulative payouts never exceed cumulative net accrued share minus
-		// all clawbacks/owed-back adjustments, and for month m specifically
-		// m.PaidCents + due <= m.NetShareCents - owedBack when carryover <= 0.
+		// Overpay proof: BalanceDueCents = PayableCents - owedBack - PaidCents
+		// (sum_{paid,payable}(NetShareCents) - owedBack - sum_all(PaidCents),
+		// excluding unmatured open/pending positive net shares). Capping due at
+		// min(m.NetShareCents + max(carryover, 0), st.BalanceDueCents) guarantees
+		// (PaidCents_after = PaidCents_before + due) <= PayableCents - owedBack,
+		// so cumulative payouts never exceed matured net accrued share minus all
+		// clawbacks/owed-back adjustments.
 		var carryover int64
 		for _, m := range st.Months {
 			if m.Month == month {

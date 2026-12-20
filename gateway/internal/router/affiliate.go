@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 
@@ -27,7 +28,11 @@ const (
 	internalWalletChainHeader   = "X-MacProvider-Internal-Wallet-Chain"
 	internalWalletAddressHeader = "X-MacProvider-Internal-Wallet-Address"
 
-	affiliateProxyMaxBody = 16 << 10
+	affiliateProxyMaxBody        = 16 << 10
+	programRateLimitRPM          = 15
+	programMaxInflightPerAccount = 2
+	programProxyMaxResult        = 256 << 10
+	programMaxQueryParamLen      = 32
 )
 
 func (s *Server) rejectEphemeralTokensForBilling(w http.ResponseWriter, r *http.Request) (storage.KeyValidation, bool) {
@@ -66,7 +71,7 @@ func (s *Server) handleAffiliateProxy(w http.ResponseWriter, r *http.Request) {
 	}
 	method := ""
 	switch route {
-	case "me":
+	case "me", "program/me", "program/summary", "program/statements", "program/timeseries":
 		method = http.MethodGet
 	case "attribute", "claim-code", "convert-to-credit":
 		method = http.MethodPost
@@ -83,11 +88,101 @@ func (s *Server) handleAffiliateProxy(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	s.proxyInternalAccountRoute(w, r, validation.AccountID, method, affiliateUpstreamPrefix, route, func(payload []byte) {
+	rawQuery := ""
+	maxResultBytes := int64(stakeProxyMaxResult)
+	if strings.HasPrefix(route, "program/") {
+		setNoStoreHeaders(w.Header())
+		decision := s.programRateLimiter().allowPerMinute(validation.AccountID+"|affiliate_program", programRateLimitRPM, s.now())
+		if !decision.Admitted {
+			w.Header().Set("Retry-After", strconv.Itoa(max(decision.RetryAfterSeconds, 1)))
+			writeError(w, http.StatusTooManyRequests, "rate_limit_error", "rate_limited", "Too many program requests")
+			return
+		}
+		release, ok := s.acquireProgramInflight(validation.AccountID)
+		if !ok {
+			w.Header().Set("Retry-After", "1")
+			writeError(w, http.StatusTooManyRequests, "rate_limit_error", "rate_limited", "Too many concurrent program requests")
+			return
+		}
+		defer release()
+		restricted, err := s.checkKeyRestricted(r.Context(), validation, requestID(r))
+		if err != nil {
+			writeKeyBudgetsUnavailable(w)
+			return
+		}
+		if restricted {
+			writeError(w, http.StatusForbidden, "permission_error", "program_restricted_key",
+				"A key with spending, model or trust-tier restrictions cannot read program stats; use an unrestricted key")
+			return
+		}
+		var okQuery bool
+		rawQuery, okQuery = sanitizeAffiliateProgramQuery(route, r.URL.Query())
+		if !okQuery {
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", "Query parameter value too long")
+			return
+		}
+		maxResultBytes = programProxyMaxResult
+	}
+	s.proxyInternalAccountRouteWithOpts(w, r, validation.AccountID, method, affiliateUpstreamPrefix, route, rawQuery, maxResultBytes, func(payload []byte) {
 		if route == "convert-to-credit" {
 			s.notePrepaid(r.Context(), validation.AccountID)
 		}
 	})
+}
+
+func (s *Server) programRateLimiter() *requestRateLimiter {
+	if s.plansLimits != nil {
+		return s.plansLimits
+	}
+	s.programFallbackLimitOnce.Do(func() {
+		s.programFallbackLimits = newRequestRateLimiter()
+	})
+	return s.programFallbackLimits
+}
+
+func (s *Server) acquireProgramInflight(accountID string) (func(), bool) {
+	s.programInflightMu.Lock()
+	if s.programInflight == nil {
+		s.programInflight = map[string]int{}
+	}
+	if s.programInflight[accountID] >= programMaxInflightPerAccount {
+		s.programInflightMu.Unlock()
+		return nil, false
+	}
+	s.programInflight[accountID]++
+	s.programInflightMu.Unlock()
+	return func() {
+		s.programInflightMu.Lock()
+		if n := s.programInflight[accountID] - 1; n <= 0 {
+			delete(s.programInflight, accountID)
+		} else {
+			s.programInflight[accountID] = n
+		}
+		s.programInflightMu.Unlock()
+	}, true
+}
+
+func sanitizeAffiliateProgramQuery(route string, src url.Values) (string, bool) {
+	var allowed []string
+	switch route {
+	case "program/statements":
+		allowed = []string{"month"}
+	case "program/timeseries":
+		allowed = []string{"granularity", "days"}
+	default:
+		return "", true
+	}
+	out := url.Values{}
+	for _, key := range allowed {
+		v := strings.TrimSpace(src.Get(key))
+		if len(v) > programMaxQueryParamLen {
+			return "", false
+		}
+		if v != "" {
+			out.Set(key, v)
+		}
+	}
+	return out.Encode(), true
 }
 
 func (s *Server) handlePublicAffiliateClick(w http.ResponseWriter, r *http.Request) {
@@ -172,6 +267,10 @@ func (s *Server) handlePayoutAccountProxy(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) proxyInternalAccountRoute(w http.ResponseWriter, r *http.Request, accountID, method, upstreamPrefix, route string, onSuccess func([]byte)) {
+	s.proxyInternalAccountRouteWithOpts(w, r, accountID, method, upstreamPrefix, route, "", stakeProxyMaxResult, onSuccess)
+}
+
+func (s *Server) proxyInternalAccountRouteWithOpts(w http.ResponseWriter, r *http.Request, accountID, method, upstreamPrefix, route, rawQuery string, maxResultBytes int64, onSuccess func([]byte)) {
 	var body []byte
 	if method == http.MethodPost {
 		raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, affiliateProxyMaxBody))
@@ -184,7 +283,7 @@ func (s *Server) proxyInternalAccountRoute(w http.ResponseWriter, r *http.Reques
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), s.policy().CoordinatorTimeout())
 	defer cancel()
-	upReq, err := s.buildCoordinatorAccountRequest(ctx, method, upstreamPrefix, route, body, accountID, "", "")
+	upReq, err := s.buildCoordinatorAccountRequestWithQuery(ctx, method, upstreamPrefix, route, rawQuery, body, accountID, "", "")
 	if err != nil {
 		if errors.Is(err, errAccountIdentityLookup) {
 			writeError(w, http.StatusInternalServerError, "server_error", "identity_lookup_failed", "Could not load account identity")
@@ -207,8 +306,8 @@ func (s *Server) proxyInternalAccountRoute(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusBadGateway, "api_error", "upstream_error", "Could not reach coordinator account service")
 		return
 	}
-	payload, err := io.ReadAll(io.LimitReader(resp.Body, stakeProxyMaxResult+1))
-	if err != nil || len(payload) > stakeProxyMaxResult {
+	payload, err := io.ReadAll(io.LimitReader(resp.Body, maxResultBytes+1))
+	if err != nil || int64(len(payload)) > maxResultBytes {
 		writeError(w, http.StatusBadGateway, "api_error", "upstream_error", "Could not reach coordinator account service")
 		return
 	}
@@ -224,6 +323,10 @@ func (s *Server) proxyInternalAccountRoute(w http.ResponseWriter, r *http.Reques
 var errAccountIdentityLookup = errors.New("account identity lookup failed")
 
 func (s *Server) buildCoordinatorAccountRequest(ctx context.Context, method, upstreamPrefix, route string, body []byte, accountID, overrideChain, overrideAddr string) (*http.Request, error) {
+	return s.buildCoordinatorAccountRequestWithQuery(ctx, method, upstreamPrefix, route, "", body, accountID, overrideChain, overrideAddr)
+}
+
+func (s *Server) buildCoordinatorAccountRequestWithQuery(ctx context.Context, method, upstreamPrefix, route, rawQuery string, body []byte, accountID, overrideChain, overrideAddr string) (*http.Request, error) {
 	ghID, err := s.lookupGitHubUserIDHeader(ctx, accountID)
 	if err != nil {
 		return nil, fmt.Errorf("%w: github: %v", errAccountIdentityLookup, err)
@@ -236,6 +339,9 @@ func (s *Server) buildCoordinatorAccountRequest(ctx context.Context, method, ups
 		}
 	}
 	target := strings.TrimRight(s.coordinatorBuyerURL(), "/") + upstreamPrefix + route
+	if rawQuery != "" {
+		target += "?" + rawQuery
+	}
 	upReq, err := newInternalUpstreamRequest(ctx, method, target, upstreamPrefix, body)
 	if err != nil {
 		return nil, err

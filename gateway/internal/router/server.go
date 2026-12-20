@@ -112,6 +112,10 @@ type Server struct {
 	deviceAuthLimits         *requestRateLimiter
 	devicePollCodeLimits     *requestRateLimiter
 	deviceAuthFailures       *deviceFailureLimiter
+	programInflightMu        sync.Mutex
+	programInflight          map[string]int
+	programFallbackLimitOnce sync.Once
+	programFallbackLimits    *requestRateLimiter
 	publicStatsLimits        *publicStatsRateLimiter
 	modelStats               *modelStatsAggregator
 	plansCatalogMu           sync.RWMutex
@@ -3355,6 +3359,8 @@ var gatewayPermanentCodes = map[string]bool{
 	// SPEC-006-R040 device authorization refusals.
 	"invalid_client_name": true, "device_code_not_found": true, "invalid_decision": true,
 	"device_approve_restricted_key": true, "too_many_api_keys": true,
+	// Affiliate program read refusals.
+	"program_restricted_key": true,
 	// First-party support chat/ticket permanent refusals.
 	"empty_patch": true, "human_takeover_active": true, "agent_operator_role_forbidden": true,
 	"invalid_category": true, "invalid_channel": true, "invalid_filter": true, "invalid_patch": true,

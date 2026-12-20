@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -503,13 +504,13 @@ func TestAllowWSFailoverDoesNotSpill400ContextLengthExceeded(t *testing.T) {
 	}))
 	defer upstreamSrv.Close()
 
-	var wsDispatched int
+	var wsDispatched atomic.Int32
 	coordSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/poolz":
 			writeJSON(w, http.StatusOK, map[string]any{"pool": []any{}})
-		case "/internal/dispatch":
-			wsDispatched++
+		case "/v1/chat/completions":
+			wsDispatched.Add(1)
 			w.WriteHeader(http.StatusServiceUnavailable)
 		case routedBillingAdmitPath:
 			var req routedBillingAdmitRequest
@@ -548,10 +549,69 @@ func TestAllowWSFailoverDoesNotSpill400ContextLengthExceeded(t *testing.T) {
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 
-	if wsDispatched != 0 {
-		t.Fatalf("expected 0 WS dispatches on deterministic 400, got %d", wsDispatched)
+	if got := wsDispatched.Load(); got != 0 {
+		t.Fatalf("expected 0 WS dispatches on deterministic 400, got %d", got)
 	}
 	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "context_length_exceeded") {
 		t.Fatalf("got status=%d body=%s, want 400 context_length_exceeded", rec.Code, rec.Body.String())
+	}
+}
+
+func TestUnlimited503CapacityUnavailableStillReturns503(t *testing.T) {
+	upstreamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = io.WriteString(w, `{"error":{"code":"unlimited_capacity_unavailable","message":"Unlimited plan capacity is temporarily unavailable"}}`)
+	}))
+	defer upstreamSrv.Close()
+
+	coordSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/poolz":
+			writeJSON(w, http.StatusOK, map[string]any{"pool": []any{}})
+		case routedBillingAdmitPath:
+			var req routedBillingAdmitRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			writeJSON(w, http.StatusOK, routedBillingAdmitResponse{
+				HoldID: "hold-" + req.RequestID, AccountID: req.AccountID, RequestID: req.RequestID,
+				Model: req.Model, Funding: "prepaid", Day: req.Day, BoundCredits: 0, UnlimitedApplied: true,
+			})
+		case routedBillingClosePath:
+			writeJSON(w, http.StatusOK, map[string]any{"settled": true, "charged_credits": 0})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer coordSrv.Close()
+
+	var srv *Server
+	h, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(c *config.Config) {
+		c.Coordinator.BuyerURL = coordSrv.URL
+		c.Coordinator.OperatorURL = coordSrv.URL
+		c.Coordinator.ServiceToken = "svc-tok"
+		c.Settlement.JournalRecoveryGraceSeconds = 10
+		c.Quotas.AccountConcurrency = 8
+		c.RouterBackend = config.RouterBackendConfig{
+			Enabled: true, BaseURL: upstreamSrv.URL, APIKey: "sk-up", TimeoutSeconds: 10,
+			MaxConcurrency: 16, PerModelConcurrency: 8, BreakerFailureThreshold: 1, BreakerCooldownSeconds: 60,
+			CacheKeySecret: "unlimited-503-secret",
+			Models: []config.RouterBackendModelConfig{
+				{ID: unlimitedTestModel, UpstreamID: unlimitedTestModel, ContextWindow: 128000, MaxOutputTokens: 4096, BaseURL: upstreamSrv.URL, APIKey: "sk-up"},
+			},
+		}
+	}, func(s *Server) { srv = s })
+	key := createAccountAndKey(t, store, cfg, "acct_unlimited_503")
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"`+unlimitedTestModel+`","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Authorization", "Bearer "+key)
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "unlimited_capacity_unavailable") {
+		t.Fatalf("got status=%d body=%s, want 503 unlimited_capacity_unavailable", rec.Code, rec.Body.String())
+	}
+	if srv.routerBackend.breakerOpen(upstreamSrv.URL, srv.now().UTC()) {
+		t.Fatal("genuine unlimited_capacity_unavailable 503 must not trip target breaker")
 	}
 }

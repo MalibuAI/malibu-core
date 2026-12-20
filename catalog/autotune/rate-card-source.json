@@ -26,7 +26,7 @@
       "prompt_rate_per_mtok": 13500
     }
   },
-  "generated_at": "2026-12-19T11:31:34Z",
+  "generated_at": "2026-12-20T03:06:22Z",
   "global_multiplier_ppm": 1000000,
   "policy_version": "autotune-policy-v1",
   "provider_share_bps": 9000,
@@ -45,21 +45,6 @@
       "completion_rate_per_mtok": 480000,
       "prompt_cache_hit_rate_per_mtok": 24000,
       "prompt_rate_per_mtok": 120000
-    },
-    "deepseek/deepseek-v4.1-flash": {
-      "completion_rate_per_mtok": 175000,
-      "prompt_cache_hit_rate_per_mtok": 2500,
-      "prompt_rate_per_mtok": 42000
-    },
-    "deepseek/deepseek-v4.1-flash-uncensored": {
-      "completion_rate_per_mtok": 560000,
-      "prompt_cache_hit_rate_per_mtok": 30000,
-      "prompt_rate_per_mtok": 150000
-    },
-    "deepseek/deepseek-v4.1-flash-uncensored-tee": {
-      "completion_rate_per_mtok": 1790000,
-      "prompt_cache_hit_rate_per_mtok": 60000,
-      "prompt_rate_per_mtok": 450000
     },
     "default": {
       "completion_rate_per_mtok": 27000,
@@ -120,11 +105,6 @@
       "completion_rate_per_mtok": 420000,
       "prompt_cache_hit_rate_per_mtok": 15000,
       "prompt_rate_per_mtok": 90000
-    },
-    "qwen-4-35b-a3b-uncensored": {
-      "completion_rate_per_mtok": 720000,
-      "prompt_cache_hit_rate_per_mtok": 30000,
-      "prompt_rate_per_mtok": 120000
     },
     "qwen2-vl-2b-instruct": {
       "completion_rate_per_mtok": 27000,

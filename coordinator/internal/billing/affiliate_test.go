@@ -385,3 +385,66 @@ VALUES ('0x3', 'n_expired', 'acct_pp_expired', '0xpay', 5000000, 1, ?, 'expired'
 		t.Fatalf("expected expired prepaid_payments account to succeed, got created=%v err=%v", created, err)
 	}
 }
+
+func TestAttributeReferralBlocksSharedGoogleAndCardFingerprint(t *testing.T) {
+	store, ctx, now := pSetup(t)
+	dash, err := store.GetAffiliateDashboard(ctx, "acct_ref_f", 5201, 10, now)
+	if err != nil {
+		t.Fatalf("referrer dashboard: %v", err)
+	}
+
+	// 1. Shared Google OAuth subject ID blocks attribution as self-referral.
+	if err := store.SyncAccountGoogle(ctx, "acct_ref_f", "google-sub-999", now); err != nil {
+		t.Fatalf("sync referrer google: %v", err)
+	}
+	if err := store.SyncAccountGoogle(ctx, "acct_buyer_gg", "google-sub-999", now); err != nil {
+		t.Fatalf("sync buyer google: %v", err)
+	}
+	if reason, err := checkSelfReferralTx(ctx, store.db, "acct_ref_f", "acct_buyer_gg"); err != nil || reason != "shared_google_identity" {
+		t.Fatalf("expected shared_google_identity, got reason=%q err=%v", reason, err)
+	}
+	if _, created, err := store.AttributeReferral(ctx, "acct_buyer_gg", 0, dash.Code, now, "link", now); err != ErrAffiliateSelfReferral || created {
+		t.Fatalf("expected shared Google account blocked with ErrAffiliateSelfReferral, got created=%v err=%v", created, err)
+	}
+	// Invalid Google ID is rejected.
+	if err := store.SyncAccountGoogle(ctx, "acct_buyer_bad", "bad id with spaces", now); err == nil {
+		t.Fatalf("expected invalid google user id rejected")
+	}
+
+	// 2. Shared paid Unlimited card fingerprint blocks attribution as self-referral.
+	refInv := uInv("in_ref_fp", "sub_ref_fp", "acct_ref_f", "pi_ref_fp", now)
+	refInv.CardFingerprint = "fp_paid_shared"
+	uMint(t, store, refInv, now)
+
+	buyerInv := uInv("in_buy_fp", "sub_buy_fp", "acct_buyer_fp", "pi_buy_fp", now)
+	buyerInv.CardFingerprint = "fp_paid_shared"
+	uMint(t, store, buyerInv, now)
+
+	if reason, err := checkSelfReferralTx(ctx, store.db, "acct_ref_f", "acct_buyer_fp"); err != nil || reason != "shared_card_fingerprint" {
+		t.Fatalf("expected shared_card_fingerprint, got reason=%q err=%v", reason, err)
+	}
+	// AttributeReferral runs prior-funding check after profile lookup; use a fresh buyer
+	// with a captured card fingerprint from a seat upgrade to prove ErrAffiliateSelfReferral
+	// triggers directly during Attribution as well.
+	seatInv := uInv("in_ref_seat", "sub_ref_fp", "acct_ref_f", "pi_ref_seat", uMn(now, 1))
+	seatInv.Agents = 2
+	seatInv.AmountCents = UnlimitedMonthlyCentsPerSeat / 2
+	seatInv.CardFingerprint = "fp_seat_shared"
+	seatInv.BillingReason = "subscription_update"
+	if _, err := store.MintUnlimitedSeatInvoice(ctx, seatInv, uMn(now, 2)); err != nil {
+		t.Fatalf("MintUnlimitedSeatInvoice: %v", err)
+	}
+	if err := store.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		return recordAccountCardFingerprintTx(ctx, conn, "acct_buyer_seat_fp", "fp_seat_shared", "test", now)
+	}); err != nil {
+		t.Fatalf("record buyer seat fp: %v", err)
+	}
+	if _, created, err := store.AttributeReferral(ctx, "acct_buyer_seat_fp", 0, dash.Code, now, "link", now); err != ErrAffiliateSelfReferral || created {
+		t.Fatalf("expected shared paid seat card fp blocked with ErrAffiliateSelfReferral, got created=%v err=%v", created, err)
+	}
+
+	// 3. Empty card fingerprint on a paid Unlimited invoice still mints cleanly.
+	noFP := uInv("in_no_fp", "sub_no_fp", "acct_no_fp", "pi_no_fp", now)
+	noFP.CardFingerprint = ""
+	uMint(t, store, noFP, now)
+}

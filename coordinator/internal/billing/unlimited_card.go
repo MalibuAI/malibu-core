@@ -343,6 +343,9 @@ func (s *Store) MintUnlimitedSeatInvoice(ctx context.Context, in UnlimitedInvoic
 		if err := insertSubInvoiceTx(ctx, conn, "insert seat inv", in, first, now); err != nil {
 			return err
 		}
+		if err := recordAccountCardFingerprintTx(ctx, conn, in.AccountID, in.CardFingerprint, "unlimited_seat", now); err != nil {
+			return err
+		}
 		if err := txExec(ctx, conn, "seat sub agents", `UPDATE unlimited_subscriptions SET agents=?,updated_at_utc=? WHERE stripe_subscription_id=?`, in.Agents, ts, in.SubscriptionID); err != nil {
 			return err
 		}

@@ -580,6 +580,9 @@ func (s *Store) MintUnlimitedSubscriptionInvoice(ctx context.Context, in Unlimit
 		if err := insertSubInvoiceTx(ctx, conn, "insert sub inv", in, firstCharge, now); err != nil {
 			return err
 		}
+		if err := recordAccountCardFingerprintTx(ctx, conn, in.AccountID, in.CardFingerprint, "unlimited_"+kind, now); err != nil {
+			return err
+		}
 		out, err = unlimitedStatusTx(ctx, conn, cfg, in.AccountID, now)
 		return err
 	}); err != nil {

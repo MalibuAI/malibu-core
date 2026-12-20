@@ -3,9 +3,13 @@ package router
 import (
 	"context"
 	"encoding/json"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -369,5 +373,78 @@ func TestAffiliateProgramProxyAndUnrestrictedKeyGate(t *testing.T) {
 	}
 	if lim.allowPerMinute("acct_fb|affiliate_program", programRateLimitRPM, now).Admitted {
 		t.Fatalf("fallback limiter admitted request past RPM")
+	}
+
+	// 9. Pre-auth/method/ephemeral rejections on /v1/affiliate/program/* include Cache-Control: no-store.
+	nsPostReq := httptest.NewRequest(http.MethodPost, "/v1/affiliate/program/me", nil)
+	nsPostRec := httptest.NewRecorder()
+	h.ServeHTTP(nsPostRec, nsPostReq)
+	if nsPostRec.Code != http.StatusMethodNotAllowed || nsPostRec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("POST program/me = %d cc=%q, want 405 + no-store", nsPostRec.Code, nsPostRec.Header().Get("Cache-Control"))
+	}
+	nsDemoReq := httptest.NewRequest(http.MethodGet, "/v1/affiliate/program/me", nil)
+	nsDemoReq.Header.Set("X-Demo-Token", "demo_tok")
+	nsDemoRec := httptest.NewRecorder()
+	h.ServeHTTP(nsDemoRec, nsDemoReq)
+	if nsDemoRec.Code != http.StatusForbidden || nsDemoRec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("demo GET program/me = %d cc=%q, want 403 + no-store", nsDemoRec.Code, nsDemoRec.Header().Get("Cache-Control"))
+	}
+}
+
+func TestGatewayAffiliateGoogleHeaderForwardingAndParity(t *testing.T) {
+	var gotGoogle string
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		gotGoogle = r.Header.Get(affiliateGoogleHeader)
+		return responseWithBody(http.StatusOK, http.Header{"Content-Type": []string{"application/json"}}, `{"code":"gg"}`), nil
+	})}
+	h, store, _, cfg := newRetryHarness(t, client, nil)
+	key := createAccountAndKey(t, store, cfg, "acct_gw_gg")
+	if err := store.AddAccountIdentity(context.Background(), storage.AccountIdentity{
+		AccountID:      "acct_gw_gg",
+		Provider:       "google",
+		ProviderUserID: "google-sub-12345",
+		CreatedAt:      fixedNow(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/v1/affiliate/me", nil)
+	req.Header.Set("Authorization", "Bearer "+key)
+	req.Header.Set(affiliateGoogleHeader, "spoofed-google-id")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || gotGoogle != "google-sub-12345" {
+		t.Fatalf("status=%d gotGoogle=%q, want 200 + google-sub-12345", rec.Code, gotGoogle)
+	}
+
+	// Enforce ADR-002 header constant parity directly against coordinator affiliateapi/handler.go.
+	const handlerPath = "../../../coordinator/internal/affiliateapi/handler.go"
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, handlerPath, nil, 0)
+	if err != nil {
+		t.Fatalf("parse %s: %v", handlerPath, err)
+	}
+	var coordHeader string
+	for _, decl := range file.Decls {
+		gd, ok := decl.(*ast.GenDecl)
+		if !ok || gd.Tok != token.CONST {
+			continue
+		}
+		for _, spec := range gd.Specs {
+			vs, ok := spec.(*ast.ValueSpec)
+			if !ok || len(vs.Names) != 1 || len(vs.Values) != 1 || vs.Names[0].Name != "GoogleUserIDHeader" {
+				continue
+			}
+			lit, ok := vs.Values[0].(*ast.BasicLit)
+			if !ok || lit.Kind != token.STRING {
+				t.Fatalf("GoogleUserIDHeader must be a string literal")
+			}
+			coordHeader, err = strconv.Unquote(lit.Value)
+			if err != nil {
+				t.Fatalf("unquote GoogleUserIDHeader: %v", err)
+			}
+		}
+	}
+	if coordHeader != affiliateGoogleHeader {
+		t.Fatalf("gateway affiliateGoogleHeader %q != coordinator GoogleUserIDHeader %q", affiliateGoogleHeader, coordHeader)
 	}
 }

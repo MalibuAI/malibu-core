@@ -349,3 +349,12 @@ read-only aggregate stats under `/v1/affiliate/program/{me,summary,statements,ti
   trend charts; later refunds/disputes/revocations remove the affected slice from
   its historical bucket), whereas `/v1/affiliate/program/statements` is the
   authoritative append-only clawback and payout ledger.
+- **Self-referral identity & card-fingerprint parity:** In addition to
+  `account_id`, GitHub user ID (`account_github_links`), and asymmetric wallet
+  matching, self-referral detection (`checkSelfReferralTx` and batched
+  `loadPartnerSelfRefSetTx`) checks verified Google OAuth subject IDs
+  (`account_google_links`, synced from gateway-verified
+  `X-MacProvider-Google-User-ID`) and Stripe card fingerprints captured on paid
+  Unlimited invoices and seat upgrades (`account_card_fingerprints`, unioned
+  with `unlimited_trial_fingerprints`). Missing or non-card fingerprints never
+  block paid invoice settlement.

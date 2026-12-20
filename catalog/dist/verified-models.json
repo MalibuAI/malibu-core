@@ -454,14 +454,16 @@
       "display_name": "DeepSeek V4.1 Flash 1214 Uncensored",
       "owned_by": "deepseek",
       "created": 1797299297,
-      "aliases": [],
+      "aliases": [
+        "deepseek-v4.1-flash-abliterated"
+      ],
       "status": "active",
       "trust_tier": "routed",
       "uncensored": true,
-      "context_window": 1000000,
-      "max_output_tokens": 65536,
+      "context_window": 1048576,
+      "max_output_tokens": 131072,
       "capabilities": {
-        "vision": false,
+        "vision": true,
         "tools": true,
         "custom_tools": false,
         "reasoning": true,

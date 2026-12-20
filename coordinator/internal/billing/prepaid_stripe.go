@@ -147,6 +147,8 @@ type StripeDepositInput struct {
 	PaymentMethodID   string
 	CardBrand         string
 	CardLast4         string
+	CardFingerprint   string
+	PromoCode         string
 }
 
 // StripeDepositResult reports the outcome of CreditStripeDeposit.
@@ -367,7 +369,8 @@ VALUES (?, ?, ?, ?, ?)`, in.EventID, in.EventType, in.PaymentIntentID, in.Accoun
 		}
 
 		// 3. PaymentIntent-level idempotency (checkout.session.completed + payment_intent.succeeded
-		// both fire for one checkout; credit at most once).
+		// both fire for one checkout; credit at most once, but ALWAYS record card fingerprint
+		// and book/backfill any checkout promo grant regardless of webhook arrival order).
 		var existingAcct string
 		err = conn.QueryRowContext(ctx, `
 SELECT account_id FROM prepaid_payments WHERE tx_hash = ? LIMIT 1`, txHashKey).Scan(&existingAcct)
@@ -378,10 +381,47 @@ SELECT account_id FROM prepaid_payments WHERE tx_hash = ? LIMIT 1`, txHashKey).S
 					return err
 				}
 			}
+			if in.CardFingerprint != "" {
+				if err := recordAccountCardFingerprintTx(ctx, conn, in.AccountID, in.CardFingerprint, "stripe_payg", now); err != nil {
+					return err
+				}
+			}
+			if in.Source == "checkout" && strings.TrimSpace(in.PromoCode) != "" {
+				var hasExistingGrant int
+				if gErr := conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM pending_promo_grants WHERE payment_intent_id = ?)`, in.PaymentIntentID).Scan(&hasExistingGrant); gErr != nil {
+					return fmt.Errorf("prepaid stripe: check existing grant: %w", gErr)
+				}
+				priorPurchase := true
+				var baselineSpend int64
+				if hasExistingGrant == 0 {
+					var pErr error
+					priorPurchase, pErr = hasPriorPurchaseExcludingStripePITx(ctx, conn, in.AccountID, in.PaymentIntentID)
+					if pErr != nil {
+						return pErr
+					}
+					baselineSpend, pErr = stripePromoPaidSpendCreditsTx(ctx, conn, in.AccountID)
+					if pErr != nil {
+						return pErr
+					}
+				}
+				if err := bookStripePaygPromoTx(ctx, conn, in.AccountID, in.PaymentIntentID, in.CheckoutSessionID, in.PromoCode, in.CardFingerprint, in.AmountCredits, priorPurchase, baselineSpend, now); err != nil {
+					return err
+				}
+			}
 			return nil
 		}
 		if !errors.Is(err, sql.ErrNoRows) {
 			return fmt.Errorf("prepaid stripe: check payment intent: %w", err)
+		}
+
+		// Snapshot prior purchase and baseline metered paid spend BEFORE inserting this deposit.
+		priorPurchase, err := hasPriorPurchaseTx(ctx, conn, in.AccountID)
+		if err != nil {
+			return err
+		}
+		baselinePaidSpend, err := stripePromoPaidSpendCreditsTx(ctx, conn, in.AccountID)
+		if err != nil {
+			return err
 		}
 
 		// 4. Offset any outstanding clawback_owed_credits first.
@@ -447,6 +487,18 @@ UPDATE prepaid_stripe_auto_recharge
 		// 7. Save payment method if requested and reset auto-recharge circuit breaker.
 		if in.SavePaymentMethod && in.PaymentMethodID != "" {
 			if err := saveStripePaymentMethodTx(ctx, conn, in.AccountID, in.PaymentMethodID, in.CardBrand, in.CardLast4, stamp); err != nil {
+				return err
+			}
+		}
+		// 8. Record card fingerprint on ALL Stripe PAYG payments (anti-farming)
+		// and book opt-in Spend-to-Unlock promo grants (checkout only, never auto_recharge).
+		if in.CardFingerprint != "" {
+			if err := recordAccountCardFingerprintTx(ctx, conn, in.AccountID, in.CardFingerprint, "stripe_payg", now); err != nil {
+				return err
+			}
+		}
+		if in.Source == "checkout" && strings.TrimSpace(in.PromoCode) != "" {
+			if err := bookStripePaygPromoTx(ctx, conn, in.AccountID, in.PaymentIntentID, in.CheckoutSessionID, in.PromoCode, in.CardFingerprint, in.AmountCredits, priorPurchase, baselinePaidSpend, now); err != nil {
 				return err
 			}
 		}
@@ -533,7 +585,14 @@ SELECT COALESCE(SUM(clawed_back_credits + shortfall_credits), 0)
 		alreadyClawedBack := prevRefunded + disputedTotal
 		delta := capped - alreadyClawedBack
 		if delta <= 0 {
-			return nil
+			if capped > prevRefunded {
+				if _, err := conn.ExecContext(ctx, `
+UPDATE prepaid_stripe_payments SET refunded_credits = ?, updated_at_utc = ? WHERE payment_intent_id = ?`,
+					capped, stamp, paymentIntentID); err != nil {
+					return fmt.Errorf("prepaid stripe: update refunded_credits: %w", err)
+				}
+			}
+			return reconcileStripePromoOnRefundTx(ctx, conn, eventID, paymentIntentID, accountID, credited, capped, now)
 		}
 
 		bal, err := prepaidBalance(ctx, conn, accountID)
@@ -571,6 +630,9 @@ UPDATE prepaid_balances SET paid_credits = paid_credits - ? WHERE account_id = ?
 UPDATE prepaid_stripe_payments SET refunded_credits = ?, updated_at_utc = ? WHERE payment_intent_id = ?`,
 			capped, stamp, paymentIntentID); err != nil {
 			return fmt.Errorf("prepaid stripe: update refunded_credits: %w", err)
+		}
+		if err := reconcileStripePromoOnRefundTx(ctx, conn, eventID, paymentIntentID, accountID, credited, capped, now); err != nil {
+			return err
 		}
 		if shortfall > 0 {
 			if _, err := conn.ExecContext(ctx, `
@@ -676,7 +738,7 @@ UPDATE prepaid_stripe_auto_recharge
  WHERE account_id = ?`, stamp, accountID); err != nil {
 			return fmt.Errorf("prepaid stripe: disable auto-recharge on dispute: %w", err)
 		}
-		return nil
+		return reconcileStripePromoOnDisputeTx(ctx, conn, disputeID, paymentIntentID, accountID, now)
 	})
 	return alreadyProcessed, err
 }
@@ -779,6 +841,9 @@ UPDATE prepaid_stripe_customers
        updated_at_utc = ?
  WHERE account_id = ?`, newFrozen, shortfall, stamp, accountID); err != nil {
 				return fmt.Errorf("prepaid stripe: unfreeze customer on won dispute: %w", err)
+			}
+			if err := restoreStripePromoOnDisputeWonTx(ctx, conn, disputeID, paymentIntentID, accountID, credited, refunded, now); err != nil {
+				return err
 			}
 		}
 		return nil

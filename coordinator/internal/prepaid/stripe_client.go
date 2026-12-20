@@ -202,6 +202,8 @@ type stripeCheckoutReq struct {
 	AmountCents       int64
 	Credits           int64
 	SavePaymentMethod bool
+	PromoCode         string
+	IdempotencyKey    string
 	SuccessURL        string
 	CancelURL         string
 }
@@ -228,13 +230,18 @@ func (c *stripeAPIClient) CreateCheckoutSession(ctx context.Context, r stripeChe
 	form.Set("payment_intent_data[metadata][account_id]", r.AccountID)
 	form.Set("payment_intent_data[metadata][credits]", strconv.FormatInt(r.Credits, 10))
 	form.Set("payment_intent_data[metadata][source]", "checkout")
+	if promo := strings.TrimSpace(r.PromoCode); promo != "" {
+		// PAYG promos grant Spend-to-Unlock bonus credits (never Stripe Checkout coupons).
+		form.Set("metadata[promo_code]", promo)
+		form.Set("payment_intent_data[metadata][promo_code]", promo)
+	}
 	if r.SavePaymentMethod {
 		form.Set("payment_intent_data[setup_future_usage]", "off_session")
 		form.Set("metadata[save_payment_method]", "true")
 		form.Set("payment_intent_data[metadata][save_payment_method]", "true")
 	}
 	var resp stripeCheckoutResp
-	if _, err := c.doForm(ctx, http.MethodPost, "/v1/checkout/sessions", form, "", &resp); err != nil {
+	if _, err := c.doForm(ctx, http.MethodPost, "/v1/checkout/sessions", form, r.IdempotencyKey, &resp); err != nil {
 		return stripeCheckoutResp{}, err
 	}
 	if resp.ID == "" || resp.URL == "" {
@@ -276,19 +283,20 @@ func (c *stripeAPIClient) CreateOffSessionPaymentIntent(ctx context.Context, r s
 	return resp, apiErr, err
 }
 
-func (c *stripeAPIClient) RetrievePaymentMethodCard(ctx context.Context, pmID string) (brand, last4 string, err error) {
+func (c *stripeAPIClient) RetrievePaymentMethodCard(ctx context.Context, pmID string) (brand, last4, fingerprint string, err error) {
 	pmID = strings.TrimSpace(pmID)
 	if pmID == "" {
-		return "", "", nil
+		return "", "", "", nil
 	}
 	var resp struct {
 		Card struct {
-			Brand string `json:"brand"`
-			Last4 string `json:"last4"`
+			Brand       string `json:"brand"`
+			Last4       string `json:"last4"`
+			Fingerprint string `json:"fingerprint"`
 		} `json:"card"`
 	}
 	if _, err := c.doForm(ctx, http.MethodGet, "/v1/payment_methods/"+url.PathEscape(pmID), nil, "", &resp); err != nil {
-		return "", "", err
+		return "", "", "", err
 	}
-	return resp.Card.Brand, resp.Card.Last4, nil
+	return resp.Card.Brand, resp.Card.Last4, strings.TrimSpace(resp.Card.Fingerprint), nil
 }

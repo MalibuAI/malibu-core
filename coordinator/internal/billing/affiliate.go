@@ -1070,6 +1070,21 @@ SELECT referrer_account_id, blocked_reason, first_deposit_bonus_granted
 		return 0, false, nil
 	}
 
+	// D5 cross-rail non-stacking: defer referral first-deposit bonus while a
+	// first-purchase Stripe PAYG promo grant is inside its 24h Spend-to-Unlock hold
+	// (after self-referral checks so shared deposit wallets are still blocked).
+	var pendingFirstPromo int
+	if err := conn.QueryRowContext(ctx, `
+SELECT EXISTS(
+    SELECT 1 FROM pending_promo_grants
+     WHERE account_id = ? AND status = 'pending' AND is_first_purchase = 1
+)`, accountID).Scan(&pendingFirstPromo); err != nil {
+		return 0, false, fmt.Errorf("affiliate: check pending stripe promo: %w", err)
+	}
+	if pendingFirstPromo != 0 {
+		return 0, false, nil
+	}
+
 	bonus = mulDivInt64(depositCredits, cfg.FirstDepositBonusBps, 10_000)
 	if bonus > cfg.FirstDepositBonusCap {
 		bonus = cfg.FirstDepositBonusCap

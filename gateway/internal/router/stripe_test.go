@@ -122,3 +122,60 @@ func TestStripeCheckoutAndAutoRechargeGateway(t *testing.T) {
 	}
 	mu.Unlock()
 }
+
+func TestStripeCheckoutPromoGuardsAndPassthrough(t *testing.T) {
+	var gotIdem string
+	var returnErr bool
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		jsonHeader := http.Header{"Content-Type": []string{"application/json"}}
+		if r.URL.Path == "/internal/prepaid/key-budgets" {
+			return responseWithBody(http.StatusOK, jsonHeader, `{"data":[]}`), nil
+		}
+		gotIdem = r.Header.Get("Idempotency-Key")
+		if returnErr {
+			return responseWithBody(http.StatusBadRequest, jsonHeader, `{"error":{"type":"invalid_request_error","code":"promo_min_deposit_not_met","message":"Deposit below min"}}`), nil
+		}
+		return responseWithBody(http.StatusCreated, jsonHeader, `{"session_id":"cs_p","checkout_url":"https://checkout.stripe.com/pay/cs_p","amount_usd":"25.000000","credits":25000000,"save_payment_method":false,"promo_code":"PAYG20","pending_bonus_credits":5000000,"pending_bonus_usd":"5.000000","secret":"drop"}`), nil
+	})}
+
+	h, store, _, cfg := newRetryHarness(t, client, nil)
+	verifiedKey := createAccountAndKey(t, store, cfg, "acct_sp_ok")
+	if err := store.AddAccountIdentity(context.Background(), storage.AccountIdentity{
+		AccountID:      "acct_sp_ok",
+		Provider:       "github",
+		ProviderUserID: "737373",
+		CreatedAt:      fixedNow(),
+	}); err != nil {
+		t.Fatalf("AddAccountIdentity: %v", err)
+	}
+	instKey := createAccountAndKey(t, store, cfg, "acct_inst_sp")
+
+	// Unverified instant-signup account blocked when promo_code is provided.
+	req := httptest.NewRequest(http.MethodPost, "/v1/balance/stripe/checkout", strings.NewReader(`{"amount_usd":25,"promo_code":"PAYG20"}`))
+	req.Header.Set("Authorization", "Bearer "+instKey)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "promo_signin_required") {
+		t.Fatalf("instant signup promo checkout status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Verified account receives promo fields and forwards Idempotency-Key.
+	req = httptest.NewRequest(http.MethodPost, "/v1/balance/stripe/checkout", strings.NewReader(`{"amount_usd":25,"promo_code":"PAYG20"}`))
+	req.Header.Set("Authorization", "Bearer "+verifiedKey)
+	req.Header.Set("Idempotency-Key", "idem_gw_1")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated || gotIdem != "idem_gw_1" || strings.Contains(rec.Body.String(), "secret") || !strings.Contains(rec.Body.String(), `"pending_bonus_credits":5000000`) {
+		t.Fatalf("promo checkout status=%d idem=%q body=%s", rec.Code, gotIdem, rec.Body.String())
+	}
+
+	// Coordinator promo_* error passes through directly with no-store.
+	returnErr = true
+	req = httptest.NewRequest(http.MethodPost, "/v1/balance/stripe/checkout", strings.NewReader(`{"amount_usd":10,"promo_code":"PAYG20"}`))
+	req.Header.Set("Authorization", "Bearer "+verifiedKey)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "promo_min_deposit_not_met") || !strings.Contains(rec.Header().Get("Cache-Control"), "no-store") {
+		t.Fatalf("promo error passthrough status=%d cc=%q body=%s", rec.Code, rec.Header().Get("Cache-Control"), rec.Body.String())
+	}
+}

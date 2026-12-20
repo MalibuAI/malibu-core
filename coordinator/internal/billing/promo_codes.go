@@ -193,17 +193,19 @@ type PromoReservation struct {
 
 // PromoCodeReportRow summarizes redemptions and revenue impact for one promo code.
 type PromoCodeReportRow struct {
-	Code          string `json:"code"`
-	Kind          string `json:"kind"`
-	Active        bool   `json:"active"`
-	Redemptions   int64  `json:"redemptions"`
-	Reserved      int64  `json:"reserved"`
-	Voided        int64  `json:"voided"`
-	ClawedBack    int64  `json:"clawed_back"`
-	GrossCents    int64  `json:"gross_cents"`
-	DiscountCents int64  `json:"discount_cents"`
-	NetCashCents  int64  `json:"net_cash_cents"`
-	BonusCredits  int64  `json:"bonus_credits"`
+	Code                 string `json:"code"`
+	Kind                 string `json:"kind"`
+	Active               bool   `json:"active"`
+	Redemptions          int64  `json:"redemptions"`
+	Reserved             int64  `json:"reserved"`
+	Voided               int64  `json:"voided"`
+	ClawedBack           int64  `json:"clawed_back"`
+	GrossCents           int64  `json:"gross_cents"`
+	DiscountCents        int64  `json:"discount_cents"`
+	NetCashCents         int64  `json:"net_cash_cents"`
+	BonusCredits         int64  `json:"bonus_credits"`
+	PendingUnlockCredits int64  `json:"pending_unlock_credits"`
+	ClawedBackCredits    int64  `json:"clawed_back_credits"`
 }
 
 // NormalizePromoCode trims and uppercases a raw promo code.
@@ -1072,7 +1074,9 @@ SELECT
     COALESCE(SUM(CASE WHEN r.status = 'redeemed' THEN r.subtotal_cents ELSE 0 END), 0) AS gross_cents,
     COALESCE(SUM(CASE WHEN r.status = 'redeemed' THEN r.discount_cents ELSE 0 END), 0) AS discount_cents,
     COALESCE(SUM(CASE WHEN r.status = 'redeemed' THEN r.net_cents ELSE 0 END), 0) AS net_cash_cents,
-    COALESCE(SUM(CASE WHEN r.status = 'redeemed' THEN r.bonus_credits ELSE 0 END), 0) AS bonus_credits
+    COALESCE(SUM(CASE WHEN r.status = 'redeemed' THEN r.bonus_credits ELSE 0 END), 0) AS bonus_credits,
+    COALESCE((SELECT SUM(g.bonus_credits) FROM pending_promo_grants g WHERE g.promo_code = p.code AND g.status = 'pending'), 0) AS pending_unlock_credits,
+    MAX(COALESCE((SELECT SUM(c.clawed_back_promo_credits + c.charged_to_owed_credits) FROM promo_credit_clawbacks c WHERE c.promo_code = p.code), 0) - COALESCE((SELECT SUM(rv.restored_promo_credits + rv.restored_owed_credits) FROM promo_credit_clawback_reversals rv WHERE rv.promo_code = p.code), 0), 0) AS clawed_back_credits
 FROM promo_codes p
 LEFT JOIN promo_redemptions r ON r.promo_code = p.code
 GROUP BY p.code, p.kind, p.active
@@ -1085,7 +1089,7 @@ ORDER BY p.created_at_utc DESC, p.code ASC`, nowStr)
 	for rows.Next() {
 		var row PromoCodeReportRow
 		var active int
-		if err := rows.Scan(&row.Code, &row.Kind, &active, &row.Redemptions, &row.Reserved, &row.Voided, &row.ClawedBack, &row.GrossCents, &row.DiscountCents, &row.NetCashCents, &row.BonusCredits); err != nil {
+		if err := rows.Scan(&row.Code, &row.Kind, &active, &row.Redemptions, &row.Reserved, &row.Voided, &row.ClawedBack, &row.GrossCents, &row.DiscountCents, &row.NetCashCents, &row.BonusCredits, &row.PendingUnlockCredits, &row.ClawedBackCredits); err != nil {
 			return nil, fmt.Errorf("promo: report scan: %w", err)
 		}
 		row.Active = active != 0

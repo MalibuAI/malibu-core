@@ -103,7 +103,7 @@ func TestValidateCreatePromoCodeInput_PaygBounds(t *testing.T) {
 		{"fixed zero min deposit", CreatePromoCodeInput{Code: "BAD2", Kind: PromoKindBonusFixed, AppliesTo: PromoAppliesToPaygTopUp, BonusCredits: 5_000_000}, ErrPromoDiscountOutOfBounds},
 		{"percent missing max bonus", CreatePromoCodeInput{Code: "BAD3", Kind: PromoKindBonusPercent, AppliesTo: PromoAppliesToPaygTopUp, BonusBps: 1000}, ErrPromoDiscountOutOfBounds},
 		{"percent over 100pct", CreatePromoCodeInput{Code: "BAD4", Kind: PromoKindBonusPercent, AppliesTo: PromoAppliesToPaygTopUp, BonusBps: 10001, MaxBonusCredits: 5_000_000}, ErrPromoDiscountOutOfBounds},
-		{"invalid rail", CreatePromoCodeInput{Code: "BAD5", Kind: PromoKindBonusPercent, AppliesTo: PromoAppliesToPaygTopUp, AllowedRails: "stripe_card", BonusBps: 1000, MaxBonusCredits: 5_000_000}, ErrPromoIneligible},
+		{"invalid rail", CreatePromoCodeInput{Code: "BAD5", Kind: PromoKindBonusPercent, AppliesTo: PromoAppliesToPaygTopUp, AllowedRails: "wire_transfer", BonusBps: 1000, MaxBonusCredits: 5_000_000}, ErrPromoIneligible},
 		{"trailing comma rail", CreatePromoCodeInput{Code: "BAD6", Kind: PromoKindBonusPercent, AppliesTo: PromoAppliesToPaygTopUp, AllowedRails: "base_usdc,", BonusBps: 1000, MaxBonusCredits: 5_000_000}, ErrPromoIneligible},
 		{"stripe coupon on payg", CreatePromoCodeInput{Code: "BAD7", Kind: PromoKindBonusPercent, AppliesTo: PromoAppliesToPaygTopUp, StripeCouponID: "cpn_123", BonusBps: 1000, MaxBonusCredits: 5_000_000}, ErrPlanInvalidInput},
 		{"payg field on unlimited", CreatePromoCodeInput{Code: "BAD8", Kind: PromoKindStripePercentOff, AppliesTo: PromoAppliesToUnlimited, StripeCouponID: "cpn_123", DiscountBps: 1000, BonusBps: 500}, ErrPlanInvalidInput},

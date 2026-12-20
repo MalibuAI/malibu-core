@@ -30,12 +30,15 @@ def parse_env(text):
         v = v.strip()
         if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
             v = v[1:-1]
+        else:
+            # Compose env files: an unquoted " #" starts a comment.
+            v = re.split(r"\s+#", v, maxsplit=1)[0].strip()
         env[k] = v
     return env
 
 
 def check(compose_text, env_text):
-    required = sorted(set(re.findall(r"\$\{([A-Z][A-Z0-9_]*):\?required\}", compose_text)))
+    required = sorted(set(re.findall(r"\$\{([A-Z][A-Z0-9_]*):?\?[^}]*\}", compose_text)))
     env = parse_env(env_text)
     errors = []
     for name in required:

@@ -26,6 +26,12 @@ class CheckEnvFileTest(unittest.TestCase):
             _, errs = mod.check(COMPOSE, f"FOO=1\nMALIBU_SUPPORT_AGENT_TOKEN={TOK}\nMALIBU_SUPPORT_WEBHOOK_URL={bad}\n")
             self.assertEqual(len(errs), 1, bad)
 
+    def test_inline_comment_and_other_required_forms(self):
+        compose = "a: ${FOO:?}\nb: ${BAR?must set}\nc: ${MALIBU_SUPPORT_AGENT_TOKEN:?required}\n"
+        req, errs = mod.check(compose, "FOO=1\nBAR=2\nMALIBU_SUPPORT_AGENT_TOKEN=short # " + "x" * 40 + "\n")
+        self.assertEqual(sorted(req), ["BAR", "FOO", "MALIBU_SUPPORT_AGENT_TOKEN"])
+        self.assertEqual(len(errs), 1)
+
     def test_values_never_printed(self):
         _, errs = mod.check(COMPOSE, "MALIBU_SUPPORT_AGENT_TOKEN=secretvalue\n")
         self.assertFalse(any("secretvalue" in e for e in errs))

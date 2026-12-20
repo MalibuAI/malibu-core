@@ -312,8 +312,10 @@ func (Store) Sales(ctx context.Context, q ReadDB, p salesParams) (map[string]any
 	}
 	// Bounded daily spend (net of promo credits) over the days window using the
 	// same three disjoint billing paths as hourly_spend: prepaid_holds is
-	// rowid-bounded, routed_billing_charges uses idx_routed_charges_charged_at,
-	// and promo_credit_charges joins via UNIQUE(account_id, request_id, source_type).
+	// rowid-bounded (truncation reported via daily_spend_truncated),
+	// routed_billing_charges uses idx_routed_charges_charged_at, and
+	// promo_credit_charges enforces UNIQUE(account_id, request_id, source_type)
+	// so the LEFT JOIN is at most 1:1 and cannot fan out rows.
 	var dailySpendArgs []any
 	dailySpendArgs = append(dailySpendArgs, salesHoldsRowWindow, sinceDay)
 	dailySpendArgs = append(dailySpendArgs, exArgs...)
@@ -362,9 +364,15 @@ func (Store) Sales(ctx context.Context, q ReadDB, p salesParams) (map[string]any
 		return nil, err
 	}
 	spendTruncated := false
+	dailySpendTruncated := false
 	if len(boundary) == 1 {
-		if ts, ok := boundary[0]["created_at_utc"].(string); ok && ts >= sinceHour {
-			spendTruncated = true
+		if ts, ok := boundary[0]["created_at_utc"].(string); ok {
+			if ts >= sinceHour {
+				spendTruncated = true
+			}
+			if ts >= sinceDay {
+				dailySpendTruncated = true
+			}
 		}
 	}
 	return map[string]any{
@@ -378,7 +386,8 @@ func (Store) Sales(ctx context.Context, q ReadDB, p salesParams) (map[string]any
 			"recent_payments_limit": salesRecentLimit,
 			"refunds_dated_by":      "latest_refund",
 		},
-		"spend_truncated":   spendTruncated,
+		"spend_truncated":       spendTruncated,
+		"daily_spend_truncated": dailySpendTruncated,
 		"excluded_accounts": len(p.exclude),
 		"balances":          firstOrNil(balances),
 		"daily_payments":    daily,

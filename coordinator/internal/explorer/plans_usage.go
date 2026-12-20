@@ -68,6 +68,8 @@ const (
 // plansUsageSQL reads every window's usage in one query: CROSS JOIN keeps the
 // window list as the outer loop, so each window is one
 // idx_routed_charges_account (account_id, funding, day) range scan.
+// promo_credit_charges enforces UNIQUE(account_id, request_id, source_type),
+// so the LEFT JOIN is at most 1:1 and cannot fan out routed_billing_charges rows.
 const plansUsageSQL = `
 	WITH w AS (
 		SELECT json_extract(value, '$.s') AS sub, json_extract(value, '$.a') AS account_id,

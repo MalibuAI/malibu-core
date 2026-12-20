@@ -347,10 +347,19 @@ func TestSalesFlagsTruncatedSpendScan(t *testing.T) {
 		time.Now().Add(-100*time.Hour).UTC().Format(time.RFC3339Nano)); err != nil {
 		t.Fatal(err)
 	}
-	// Window of 1 reads r6 only; boundary r5 is now 100h old, outside 24h.
+	// Window of 1 reads r6 only; boundary r5 is now 100h old, outside 24h (spend_hours)
+	// but still inside 35d (days), so spend_truncated is false while daily_spend_truncated is true.
 	body = decodeObject(t, requestExplorer(t, h, http.MethodGet, "/admin/explorer/sales?spend_hours=24", "operator-key"))
 	if body["spend_truncated"] != false {
-		t.Fatalf("boundary outside window flagged truncated")
+		t.Fatalf("boundary outside spend_hours flagged spend_truncated")
+	}
+	if body["daily_spend_truncated"] != true {
+		t.Fatalf("boundary inside days window not flagged daily_spend_truncated: %v", body["daily_spend_truncated"])
+	}
+	// With days=2, a 100h-old boundary is outside both windows.
+	body = decodeObject(t, requestExplorer(t, h, http.MethodGet, "/admin/explorer/sales?days=2&spend_hours=24", "operator-key"))
+	if body["daily_spend_truncated"] != false {
+		t.Fatalf("boundary outside days window flagged daily_spend_truncated")
 	}
 }
 

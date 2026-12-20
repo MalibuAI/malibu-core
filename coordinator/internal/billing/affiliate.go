@@ -671,7 +671,17 @@ SELECT referred_account_id, referrer_account_id, referral_code, source,
 
 		// Block retroactive attribution of already-funded buyer accounts (M4),
 		// including Stripe Unlimited subscribers (paid_credits == 0) and prior
-		// deposited/refunded accounts.
+		// deposited/refunded accounts. Each table below only records realized
+		// money (never checkout creation or failed payment intents):
+		//   - plan_fee_charges: inserted only by PurchaseUnlimited (after
+		//     verifying eligible >= price), MintUnlimitedStripeInvoice, and
+		//     MintUnlimitedSeatInvoice (paid Stripe invoices only).
+		//   - prepaid_stripe_payments: inserted only by CreditStripeDeposit
+		//     with CHECK(credited_credits > 0) for settled card deposits.
+		//   - prepaid_payments: filtered to status = 'credited', so 'pending'
+		//     and 'expired' deposits do not block attribution.
+		// The block is intentionally permanent after spend-down or refund /
+		// revocation so prior paying accounts cannot be retroactively poached.
 		var alreadyFunded int
 		if err := conn.QueryRowContext(ctx, `
 SELECT EXISTS(SELECT 1 FROM prepaid_balances WHERE account_id = ?1 AND paid_credits > 0)

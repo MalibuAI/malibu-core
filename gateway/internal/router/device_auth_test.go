@@ -5,9 +5,13 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -939,5 +943,130 @@ func TestDeviceAuthRefIntentAndAccountStatus(t *testing.T) {
 	}
 	if _, present := body["account_status"]; present {
 		t.Fatalf("expected account_status omitted on upstream error, got %#v", body["account_status"])
+	}
+}
+
+func TestDeviceRefGrammarMatchesCoordinatorAuthority(t *testing.T) {
+	// Parse coordinator/internal/billing/affiliate.go directly across the
+	// monorepo module boundary so ADR-002 single-owner parity is enforced
+	// without duplicating a fixture or skipping the check.
+	const affiliatePath = "../../../coordinator/internal/billing/affiliate.go"
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, affiliatePath, nil, 0)
+	if err != nil {
+		t.Fatalf("parse %s: %v", affiliatePath, err)
+	}
+
+	var coordPattern string
+	coordReserved := map[string]bool{}
+	var foundPattern, foundReserved, foundNormFunc bool
+	var foundDoubleDash, foundDoubleUnderscore bool
+
+	for _, decl := range file.Decls {
+		switch d := decl.(type) {
+		case *ast.GenDecl:
+			if d.Tok != token.VAR {
+				continue
+			}
+			for _, spec := range d.Specs {
+				vs, ok := spec.(*ast.ValueSpec)
+				if !ok || len(vs.Names) != 1 || len(vs.Values) != 1 {
+					continue
+				}
+				switch vs.Names[0].Name {
+				case "referralCodePattern":
+					call, ok := vs.Values[0].(*ast.CallExpr)
+					if !ok || len(call.Args) != 1 {
+						t.Fatalf("referralCodePattern must be regexp.MustCompile(literal)")
+					}
+					lit, ok := call.Args[0].(*ast.BasicLit)
+					if !ok || lit.Kind != token.STRING {
+						t.Fatalf("referralCodePattern argument must be a string literal")
+					}
+					val, err := strconv.Unquote(lit.Value)
+					if err != nil {
+						t.Fatalf("unquote referralCodePattern: %v", err)
+					}
+					coordPattern = val
+					foundPattern = true
+				case "reservedReferralSlugs":
+					cl, ok := vs.Values[0].(*ast.CompositeLit)
+					if !ok {
+						t.Fatalf("reservedReferralSlugs must be a composite map literal")
+					}
+					for _, elt := range cl.Elts {
+						kv, ok := elt.(*ast.KeyValueExpr)
+						if !ok {
+							t.Fatalf("reservedReferralSlugs element must be key:value")
+						}
+						kLit, ok := kv.Key.(*ast.BasicLit)
+						if !ok || kLit.Kind != token.STRING {
+							t.Fatalf("reservedReferralSlugs key must be a string literal")
+						}
+						key, err := strconv.Unquote(kLit.Value)
+						if err != nil {
+							t.Fatalf("unquote reservedReferralSlugs key: %v", err)
+						}
+						id, ok := kv.Value.(*ast.Ident)
+						if !ok || id.Name != "true" {
+							t.Fatalf("reservedReferralSlugs[%q] must be true", key)
+						}
+						coordReserved[key] = true
+					}
+					foundReserved = true
+				}
+			}
+		case *ast.FuncDecl:
+			if d.Name.Name != "NormalizeReferralCode" {
+				continue
+			}
+			foundNormFunc = true
+			ast.Inspect(d.Body, func(n ast.Node) bool {
+				lit, ok := n.(*ast.BasicLit)
+				if !ok || lit.Kind != token.STRING {
+					return true
+				}
+				val, err := strconv.Unquote(lit.Value)
+				if err != nil {
+					return true
+				}
+				if val == "--" {
+					foundDoubleDash = true
+				}
+				if val == "__" {
+					foundDoubleUnderscore = true
+				}
+				return true
+			})
+		}
+	}
+
+	if !foundPattern {
+		t.Fatalf("referralCodePattern not found in %s", affiliatePath)
+	}
+	if deviceRefPattern.String() != coordPattern {
+		t.Fatalf("deviceRefPattern %q != coordinator referralCodePattern %q", deviceRefPattern.String(), coordPattern)
+	}
+	if !foundReserved {
+		t.Fatalf("reservedReferralSlugs not found in %s", affiliatePath)
+	}
+	var missing, extra []string
+	for slug := range coordReserved {
+		if !deviceReservedRefSlugs[slug] {
+			missing = append(missing, slug)
+		}
+	}
+	for slug := range deviceReservedRefSlugs {
+		if !coordReserved[slug] {
+			extra = append(extra, slug)
+		}
+	}
+	sort.Strings(missing)
+	sort.Strings(extra)
+	if len(missing) > 0 || len(extra) > 0 {
+		t.Fatalf("deviceReservedRefSlugs drift vs coordinator: missing=%v extra=%v", missing, extra)
+	}
+	if !foundNormFunc || !foundDoubleDash || !foundDoubleUnderscore {
+		t.Fatalf("NormalizeReferralCode separator check mismatch: func=%v dash=%v underscore=%v", foundNormFunc, foundDoubleDash, foundDoubleUnderscore)
 	}
 }

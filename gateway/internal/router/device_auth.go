@@ -61,9 +61,15 @@ const (
 	deviceStatusMaxBody       = 64 << 10
 )
 
+// Canonical owner (ADR-002): coordinator/internal/billing/affiliate.go
+// (`referralCodePattern`, `reservedReferralSlugs`, `NormalizeReferralCode`).
+// Gateway and coordinator are separate Go modules, so parity for the regex
+// (including 3-32 char bounds), doubled-separator rejection (`--`, `__`), and
+// reserved slug set is enforced by TestDeviceRefGrammarMatchesCoordinatorAuthority.
 var deviceRefPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{1,30}[a-z0-9]$`)
 
-// deviceReservedRefSlugs mirrors coordinator/internal/billing reservedReferralSlugs.
+// deviceReservedRefSlugs mirrors coordinator/internal/billing reservedReferralSlugs
+// (parity enforced by TestDeviceRefGrammarMatchesCoordinatorAuthority).
 var deviceReservedRefSlugs = map[string]bool{
 	"admin": true, "api": true, "app": true, "affiliate": true, "affiliates": true,
 	"auth": true, "balance": true, "billing": true, "blog": true, "cdn": true,

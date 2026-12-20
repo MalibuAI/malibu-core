@@ -3905,9 +3905,13 @@ answer 404. Every response carries `Cache-Control: no-store`.
    (all optional). `client_name` is 1-64 characters of `a-z 0-9 . _ -` starting
    with a letter or digit, case-folded; default `cli`. `ref` is an optional
    referral slug validated strictly by syntax (no database or coordinator lookup,
-   so start cannot enumerate codes); invalid or reserved slugs are silently
-   omitted. `intent` is optional (`payg`, `plans`, or `unlimited`); invalid
-   values are silently omitted. Response 200:
+   so start cannot enumerate codes): 3-32 characters matching
+   `^[a-z0-9][a-z0-9_-]{1,30}[a-z0-9]$` after trimming and ASCII lowercasing,
+   with no doubled separators (`--` or `__`) and excluding the canonical
+   reserved slug set defined by coordinator `NormalizeReferralCode` (`SPEC-053`);
+   invalid or reserved slugs are silently omitted. `intent` is optional
+   (`payg`, `plans`, or `unlimited`); invalid values are silently omitted.
+   Response 200:
    `device_code` (`mdc_` + 32 random bytes, base64url), `user_code`
    (`XXXX-XXXX`, eight characters drawn uniformly from
    `BCDFGHJKLMNPQRSTVWXZ`), `verification_uri`

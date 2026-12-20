@@ -27,6 +27,7 @@ import (
 type fakeUnlimitedStripe struct {
 	mu        sync.Mutex
 	prices    map[string]map[string]any
+	coupons   map[string]map[string]any
 	subs      map[string]map[string]any
 	invoices  map[string]map[string]any
 	forms     map[string][]url.Values
@@ -36,8 +37,9 @@ type fakeUnlimitedStripe struct {
 	versions  map[string]bool
 	// customers holds each created customer's email; custKeys the
 	// Idempotency-Key of each customer create.
-	customers map[string]string
-	custKeys  []string
+	customers    map[string]string
+	custKeys     []string
+	checkoutKeys []string
 	// failRefunds makes that many refund calls fail with a 500 first.
 	failRefunds int
 	// failFinalize makes that many finalize calls fail with a 500 first;
@@ -65,6 +67,7 @@ func newFakeUnlimitedStripe() *fakeUnlimitedStripe {
 			"price_year":  {"id": "price_year", "active": true, "currency": "usd", "unit_amount": billing.UnlimitedAnnualCentsPerSeat, "type": "recurring", "recurring": map[string]any{"interval": "year", "interval_count": 1}},
 			"price_trial": {"id": "price_trial", "active": true, "currency": "usd", "unit_amount": billing.UnlimitedTrialFeeCents, "type": "one_time"},
 		},
+		coupons:   map[string]map[string]any{},
 		subs:      map[string]map[string]any{},
 		invoices:  map[string]map[string]any{},
 		forms:     map[string][]url.Values{},
@@ -111,7 +114,15 @@ func (f *fakeUnlimitedStripe) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 		w.WriteHeader(http.StatusNotFound)
+	case r.Method == http.MethodGet && len(parts) == 3 && parts[1] == "coupons":
+		if cp, ok := f.coupons[parts[2]]; ok {
+			write(cp)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+		write(map[string]any{"error": map[string]any{"code": "resource_missing"}})
 	case r.Method == http.MethodPost && r.URL.Path == "/v1/checkout/sessions":
+		f.checkoutKeys = append(f.checkoutKeys, r.Header.Get("Idempotency-Key"))
 		write(map[string]any{"id": "cs_1", "url": "https://checkout.stripe.com/c/pay/cs_1"})
 	case len(parts) == 3 && parts[1] == "subscriptions":
 		sub, ok := f.subs[parts[2]]

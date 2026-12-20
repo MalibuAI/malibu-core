@@ -470,7 +470,13 @@ func (s *Store) ensureUnlimitedPlanTables(ctx context.Context) error {
 	if err := s.ensureUnlimitedSubscriptionTelemetryColumns(ctx); err != nil {
 		return err
 	}
-	return s.ensureUnlimitedPlanFunding(ctx)
+	if err := s.ensureUnlimitedPlanFunding(ctx); err != nil {
+		return err
+	}
+	if err := s.ensureUnlimitedInvoicePromoColumns(ctx); err != nil {
+		return err
+	}
+	return s.ensurePromoCodeTables(ctx)
 }
 
 // ensureUnlimitedSubscriptionTelemetryColumns adds cancel timestamp columns

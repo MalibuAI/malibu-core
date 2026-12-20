@@ -655,3 +655,35 @@ func TestSalesDailySpendNetOfPromoAcrossMultiDayWindow(t *testing.T) {
 		t.Fatalf("daily_spend routed branch did not use idx_routed_charges_charged_at:\n%s", plan)
 	}
 }
+
+func TestSalesSummaryReportsUnlimitedDiscounts(t *testing.T) {
+	h, db := newTestExplorer(t, nil)
+	now := time.Now().UTC()
+	seedSales(t, db, now)
+	stamp := now.Add(-2 * time.Hour).Format(time.RFC3339Nano)
+	// Legacy invoice with subtotal_cents=0 falls back to amount_cents.
+	if _, err := db.Exec(`INSERT INTO unlimited_subscription_invoices (stripe_invoice_id, stripe_subscription_id, account_id, stripe_customer_id, charge_id, payment_intent_id, amount_cents, invoice_kind, subtotal_cents, discount_cents, promo_code, created_at_utc) VALUES ('in_leg', 'sub_leg', 'acct_leg', 'cus_leg', 101, 'pi_leg', 2900, 'monthly', 0, 0, '', ?)`, stamp); err != nil {
+		t.Fatalf("seed legacy invoice: %v", err)
+	}
+	// Discounted invoice ($29 subtotal, $5.80 discount, $23.20 paid).
+	if _, err := db.Exec(`INSERT INTO unlimited_subscription_invoices (stripe_invoice_id, stripe_subscription_id, account_id, stripe_customer_id, charge_id, payment_intent_id, amount_cents, invoice_kind, subtotal_cents, discount_cents, promo_code, created_at_utc) VALUES ('in_d', 'sub_d', 'acct_d', 'cus_d', 102, 'pi_d', 2320, 'monthly', 2900, 580, 'SAVE20', ?)`, stamp); err != nil {
+		t.Fatalf("seed discounted invoice: %v", err)
+	}
+	// Rejected invoice (charge_id=0) must be excluded.
+	if _, err := db.Exec(`INSERT INTO unlimited_subscription_invoices (stripe_invoice_id, stripe_subscription_id, account_id, stripe_customer_id, charge_id, payment_intent_id, amount_cents, invoice_kind, subtotal_cents, discount_cents, promo_code, created_at_utc) VALUES ('in_rej', 'sub_rej', 'acct_rej', 'cus_rej', 0, 'pi_rej', 2320, 'monthly', 2900, 580, 'SAVE20', ?)`, stamp); err != nil {
+		t.Fatalf("seed rejected invoice: %v", err)
+	}
+	resp := requestExplorer(t, h, http.MethodGet, "/admin/explorer/sales?days=7", "operator-key")
+	if resp.Code != http.StatusOK {
+		t.Fatalf("sales status=%d body=%s", resp.Code, resp.Body.String())
+	}
+	body := decodeObject(t, resp)
+	sum := body["unlimited_discounts_summary"].(map[string]any)
+	if sum["gross_before_discount_credits"] != float64(58000000) || sum["discount_credits"] != float64(5800000) || sum["net_cash_credits"] != float64(52200000) {
+		t.Fatalf("summary=%+v want gross=58000000 disc=5800000 net=52200000", sum)
+	}
+	daily := body["unlimited_discounts_daily"].([]any)
+	if len(daily) == 0 {
+		t.Fatalf("expected non-empty unlimited_discounts_daily")
+	}
+}

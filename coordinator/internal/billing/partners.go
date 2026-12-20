@@ -891,7 +891,7 @@ func partnerStatementQ(ctx context.Context, q allowanceDB, code string, payableA
 SELECT i.stripe_invoice_id, i.account_id, i.payment_intent_id, i.charge_id, i.amount_cents, i.created_at_utc, a.share_bps, a.attributed_at_utc, a.expires_at_utc
   FROM partner_attributions a
   JOIN unlimited_subscription_invoices i ON i.account_id = a.account_id
- WHERE a.partner_code = ? AND a.blocked_reason = '' AND i.charge_id > 0 AND i.amount_cents > ?`, p.Code, UnlimitedTrialFeeCents)
+ WHERE a.partner_code = ? AND a.blocked_reason = '' AND i.charge_id > 0 AND i.invoice_kind <> 'trial' AND NOT (i.invoice_kind = '' AND i.amount_cents <= ?)`, p.Code, UnlimitedTrialFeeCents)
 	if err != nil {
 		return PartnerStatement{}, fmt.Errorf("partner: statement invoices: %w", err)
 	}
@@ -1187,7 +1187,7 @@ SELECT
   a.account_id,
   a.blocked_reason,
   EXISTS(SELECT 1 FROM unlimited_subscriptions u WHERE u.account_id = a.account_id AND u.mode = 'trial'),
-  EXISTS(SELECT 1 FROM unlimited_subscription_invoices i WHERE i.account_id = a.account_id AND i.charge_id > 0 AND i.amount_cents > ?2),
+  EXISTS(SELECT 1 FROM unlimited_subscription_invoices i WHERE i.account_id = a.account_id AND i.charge_id > 0 AND i.invoice_kind <> 'trial' AND NOT (i.invoice_kind = '' AND i.amount_cents <= ?2)),
   EXISTS(SELECT 1 FROM plan_fee_charges c WHERE c.account_id = a.account_id AND c.period_start_ms <= ?3 AND c.period_end_ms > ?3
          AND NOT EXISTS(SELECT 1 FROM plan_fee_revocations r WHERE r.charge_id = c.id))
   FROM partner_attributions a

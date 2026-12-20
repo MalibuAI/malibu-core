@@ -613,6 +613,7 @@ func (s *Server) Handler() http.Handler {
 	// Malibu Plans surface.
 	mux.Handle("/v1/plans", s.withCORSMethods([]string{http.MethodGet}, http.HandlerFunc(s.handlePlansProxy)))
 	mux.Handle("/v1/plans/", s.withCORSMethods([]string{http.MethodGet, http.MethodPost}, http.HandlerFunc(s.handlePlansProxy)))
+	mux.Handle(promoValidatePath, s.withCORS(http.MethodPost, http.HandlerFunc(s.handlePromoValidate)))
 	mux.Handle("/v1/relay-blind/route-reservations", s.withCORS(http.MethodPost, http.HandlerFunc(s.handleRelayBlindRouteReservations)))
 	mux.Handle(privacyDirectoryRoute, s.withCORS(http.MethodGet, http.HandlerFunc(s.handlePrivacyDirectory)))
 	mux.Handle(privacyDirectoryLogRoute, s.withCORS(http.MethodGet, http.HandlerFunc(s.handlePrivacyDirectoryLog)))

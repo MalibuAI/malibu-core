@@ -1879,6 +1879,7 @@ func runCoordinator() (exitCode int) {
 	buyerHandler = withStakeAllowance(buyerHandler, setupStakeAllowance(shutdownCtx, &cfg, reqLogStore.DB(), rewardsDB, billingStore, logger))
 	var prepaidService *prepaid.Service
 	buyerHandler, prepaidService = withPrepaid(shutdownCtx, buyerHandler, &cfg, billingStore, logger)
+	mountPromosAdmin(providerMux, &cfg, billingStore, prepaidService, logger)
 	buyerHandler = withActivity(buyerHandler, &cfg, billingReadDB, logger)
 	buyerHandler = withRoutedBilling(buyerHandler, routedBillingHandler)
 	buyerHandler = withMediaBilling(buyerHandler, mediaBillingHandler)

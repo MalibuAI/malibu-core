@@ -140,7 +140,7 @@ func (s *Store) UnlimitedCheckoutPrecheck(ctx context.Context, accountID, mode s
 // invoice is paid (claimUnlimitedTrialTx), since checkout does not know it.
 func unlimitedTrialUsedTx(ctx context.Context, q allowanceDB, accountID, customerID string) (bool, error) {
 	if used, err := hasRow(ctx, q, "trial used", `SELECT EXISTS(SELECT 1 FROM unlimited_trial_fingerprints WHERE account_id=?1)
- OR EXISTS(SELECT 1 FROM unlimited_subscription_invoices WHERE account_id=?1 AND amount_cents=?2 AND charge_id>0)
+ OR EXISTS(SELECT 1 FROM unlimited_subscription_invoices WHERE account_id=?1 AND charge_id>0 AND (invoice_kind='trial' OR (invoice_kind='' AND amount_cents=?2)))
  OR EXISTS(SELECT 1 FROM unlimited_subscriptions WHERE account_id=?1 AND mode='trial' AND status IN (`+unlimitedLiveStatusSQL+`))`, accountID, UnlimitedTrialFeeCents); err != nil || used {
 		return used, err
 	}
@@ -245,6 +245,10 @@ func (s *Store) MintUnlimitedSeatInvoice(ctx context.Context, in UnlimitedInvoic
 	now = utcNow(now)
 	if in.AmountCents == 0 {
 		return s.GetUnlimitedStatus(ctx, in.AccountID, now)
+	}
+	in.InvoiceKind = "seat"
+	if in.SubtotalCents <= 0 {
+		in.SubtotalCents = in.AmountCents
 	}
 	cfg := s.unlimitedPlanConfig()
 	nowMs := now.UnixMilli()

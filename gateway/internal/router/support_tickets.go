@@ -50,8 +50,8 @@ const (
 	// global visitor cap or ceiling on their own.
 	supportPublicCreatePerSubPerDay  = 20
 	supportPublicMessagePerSubPerDay = 200
-	// supportVisitorActiveWindow: only visitor tickets updated this recently
-	// hold a slot under the global open-visitor cap.
+	// supportVisitorActiveWindow: only active visitor tickets created this
+	// recently hold a slot under the global open-visitor cap.
 	supportVisitorActiveWindow  = 24 * time.Hour
 	supportBuyerCreatePerHour   = 10
 	supportBuyerMessagePerHour  = 60
@@ -117,6 +117,10 @@ func (s *Server) DrainSupportBackground(ctx context.Context) {
 	}
 }
 
+// supportVisitorBusyTotal counts visitor chat requests refused by the global
+// open-visitor cap or daily ceiling, so operators can see the chat is full.
+var supportVisitorBusyTotal atomic.Int64
+
 // supportDraftCounters counts agent drafts by outcome for /metrics, so a
 // backlog of drafts waiting for an operator is visible (created minus
 // approved minus discarded).
@@ -129,7 +133,10 @@ func (c *supportDraftCounters) prometheus() string {
 		"# TYPE gateway_support_drafts_total counter\n" +
 		"gateway_support_drafts_total{state=\"created\"} " + strconv.FormatInt(c.created.Load(), 10) + "\n" +
 		"gateway_support_drafts_total{state=\"approved\"} " + strconv.FormatInt(c.approved.Load(), 10) + "\n" +
-		"gateway_support_drafts_total{state=\"discarded\"} " + strconv.FormatInt(c.discarded.Load(), 10) + "\n"
+		"gateway_support_drafts_total{state=\"discarded\"} " + strconv.FormatInt(c.discarded.Load(), 10) + "\n" +
+		"# HELP gateway_support_visitor_busy_total Visitor chat requests refused by the global visitor cap or daily ceiling.\n" +
+		"# TYPE gateway_support_visitor_busy_total counter\n" +
+		"gateway_support_visitor_busy_total " + strconv.FormatInt(supportVisitorBusyTotal.Load(), 10) + "\n"
 }
 
 func (s *Server) supportDefaultHandlerMode() string {
@@ -442,6 +449,8 @@ func writeSupportStoreError(w http.ResponseWriter, err error) {
 	case errors.Is(err, storage.ErrSupportHumanTakeover):
 		writeError(w, http.StatusConflict, "invalid_request_error", "human_takeover_active", "A human has taken over this ticket")
 	case errors.Is(err, storage.ErrSupportVisitorCapacity):
+		supportVisitorBusyTotal.Add(1)
+		slog.Warn("support visitor chat refused: global visitor limit reached")
 		writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "support_chat_busy", "Support chat is busy right now. Please try again later, or sign in to the Console to open a ticket.")
 	case errors.Is(err, storage.ErrSupportDraftNotPending):
 		writeError(w, http.StatusConflict, "invalid_request_error", "draft_not_pending", "This draft was already approved or discarded")

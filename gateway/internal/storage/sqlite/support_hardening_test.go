@@ -260,6 +260,46 @@ func TestSupportVisitorCapCountsOnlyRecentlyActive(t *testing.T) {
 	}
 }
 
+func TestSupportVisitorCapIgnoresRepliesOnOldChats(t *testing.T) {
+	s := openSupportTestStore(t)
+	ctx := context.Background()
+	old := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	now := time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC)
+	if err := seedSupportTicket(t, s, "kept_alive", "", "hash_ka", "agent_copilot", old, storage.SupportVisitorLimits{}); err != nil {
+		t.Fatal(err)
+	}
+	// A fresh reply moves updated_at but must not make the chat hold a slot.
+	if _, _, err := s.AppendSupportUserMessage(ctx, storage.SupportUserMessageParams{
+		TicketID: "kept_alive", VisitorTokenHash: "hash_ka", Now: now,
+		Message: storage.SupportTicketMessage{MessageID: "m_ka", Body: "still here"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := s.CountActiveVisitorSupportTickets(ctx, now.Add(-24*time.Hour)); err != nil || n != 0 {
+		t.Fatalf("kept-alive old chat counted=%d err=%v, want 0", n, err)
+	}
+}
+
+func TestPruneVisitorKeepsThreadsWithPendingDraftsLonger(t *testing.T) {
+	ctx := context.Background()
+	s := openSupportTestStore(t)
+	old := time.Date(2026, 10, 1, 0, 0, 0, 0, time.UTC)
+	if err := seedSupportTicket(t, s, "draft_visitor", "", "hash_dv", "agent_copilot", old, storage.SupportVisitorLimits{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.AdminReplySupportTicket(ctx, storage.SupportAdminReplyParams{
+		TicketID: "draft_visitor", AgentToken: true, DraftID: "tdft_dv", Now: old,
+		Message: storage.SupportTicketMessage{MessageID: "m", SenderRole: "agent", Body: "x"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cutoff := time.Date(2026, 11, 20, 0, 0, 0, 0, time.UTC)
+	humanCutoff := time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC)
+	if n, _ := s.PruneVisitorSupportTickets(ctx, cutoff, humanCutoff, 100); n != 0 {
+		t.Fatalf("thread with pending draft pruned early n=%d", n)
+	}
+}
+
 func TestSupportAgentInternalNoteCap(t *testing.T) {
 	ctx := context.Background()
 	s := openSupportTestStore(t)

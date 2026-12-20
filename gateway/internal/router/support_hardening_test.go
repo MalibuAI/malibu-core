@@ -39,12 +39,16 @@ func createBuyerTicket(t *testing.T, h http.Handler, key, msg string) string {
 }
 
 func TestSupportCopilotAgentRepliesAreDraftsUntilOperatorApproves(t *testing.T) {
+	var clockNanos atomic.Int64
+	clockNanos.Store(fixedNow().UnixNano())
 	h, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(c *config.Config) {
 		c.Support.AgentToken = hardeningAgentTok
-	}, WithHTTPClient(modelsOKClient()))
+	}, WithHTTPClient(modelsOKClient()), WithNow(func() time.Time { return time.Unix(0, clockNanos.Load()).UTC() }))
 	key := seedSupportAccountAndKey(t, store, cfg, "acct_copilot")
 	op := cfg.Coordinator.OperatorKey
 	id := createBuyerTicket(t, h, key, "My key stopped working")
+	createdTicket, _, _ := store.AdminGetSupportTicket(context.Background(), id)
+	clockNanos.Add(int64(time.Hour)) // agent acts later; buyer-visible updated_at must not move
 
 	// Agent reply on agent_copilot -> 202 draft; buyer sees nothing new.
 	rr := doSupportJSON(t, h, http.MethodPost, "/admin/tickets/"+id+"/reply", hardeningAgentTok, "", map[string]any{
@@ -61,6 +65,9 @@ func TestSupportCopilotAgentRepliesAreDraftsUntilOperatorApproves(t *testing.T) 
 	buyer := doSupportJSON(t, h, http.MethodGet, "/v1/tickets/"+id, key, "", nil)
 	if strings.Contains(buyer.Body.String(), "DRAFT-ONE") || !strings.Contains(buyer.Body.String(), `"status":"open"`) {
 		t.Fatalf("draft leaked or status changed before approval: %s", buyer.Body.String())
+	}
+	if afterDraft, _, _ := store.AdminGetSupportTicket(context.Background(), id); !afterDraft.UpdatedAt.Equal(createdTicket.UpdatedAt) {
+		t.Fatalf("draft moved buyer-visible updated_at: %v -> %v", createdTicket.UpdatedAt, afterDraft.UpdatedAt)
 	}
 	if list := doSupportJSON(t, h, http.MethodGet, "/v1/tickets", key, "", nil); strings.Contains(list.Body.String(), `"last_sender_role":"agent"`) {
 		t.Fatalf("draft visible in buyer list: %s", list.Body.String())

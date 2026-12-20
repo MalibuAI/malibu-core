@@ -799,5 +799,5 @@ CREATE TABLE IF NOT EXISTS support_ticket_drafts (
 );
 
 CREATE INDEX IF NOT EXISTS idx_support_drafts_ticket_state ON support_ticket_drafts(ticket_id, state, created_at ASC);
-CREATE INDEX IF NOT EXISTS idx_support_tickets_visitor_active ON support_tickets(status, updated_at) WHERE account_id = '';
+CREATE INDEX IF NOT EXISTS idx_support_tickets_visitor_created ON support_tickets(created_at) WHERE account_id = '';
 `

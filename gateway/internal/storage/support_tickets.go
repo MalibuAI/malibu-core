@@ -158,7 +158,8 @@ type SupportDraftDecisionParams struct {
 type SupportVisitorLimits struct {
 	// MaxOpenVisitorTickets caps active unclaimed visitor tickets (0 = no cap).
 	MaxOpenVisitorTickets int
-	// ActiveSince limits the cap to tickets updated at or after this time,
-	// so abandoned chats stop holding slots once they go quiet.
+	// ActiveSince limits the cap to active tickets created at or after this
+	// time. Counting by creation (not last update) means replies cannot keep
+	// a chat holding a slot: the cap is a rolling budget of new open chats.
 	ActiveSince time.Time
 }

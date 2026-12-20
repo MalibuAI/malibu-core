@@ -253,11 +253,11 @@ func checkVisitorCapacityTx(ctx context.Context, tx *immediateTx, visitor storag
 	return nil
 }
 
-// activeVisitorCountSQL counts active unclaimed visitor tickets updated at
+// activeVisitorCountSQL counts active unclaimed visitor tickets created at
 // or after ? (the empty string counts all of them).
 const activeVisitorCountSQL = `
 	SELECT COUNT(*) FROM support_tickets
-	WHERE account_id = '' AND status IN ('open', 'waiting_on_user', 'escalated') AND updated_at >= ?`
+	WHERE account_id = '' AND status IN ('open', 'waiting_on_user', 'escalated') AND created_at >= ?`
 
 // CountActiveVisitorSupportTickets is the read-side pre-check for the
 // visitor cap; the write transaction re-checks it.
@@ -1075,7 +1075,8 @@ func (s *Store) PruneVisitorSupportTickets(ctx context.Context, idleBefore, huma
 		WHERE account_id = ''
 		  AND status IN ('open', 'waiting_on_user', 'escalated', 'resolved', 'closed')
 		  AND updated_at < ?
-		  AND (updated_at < ? OR NOT (status = 'escalated' OR (handler_mode = 'human_only' AND status IN ('open', 'waiting_on_user'))))
+		  AND (updated_at < ? OR NOT (status = 'escalated' OR (handler_mode = 'human_only' AND status IN ('open', 'waiting_on_user'))
+		       OR EXISTS (SELECT 1 FROM support_ticket_drafts d WHERE d.ticket_id = support_tickets.ticket_id AND d.state = 'pending')))
 		LIMIT ?
 	`, encodeSupportTime(idleBefore), encodeSupportTime(humanIdleBefore), batch)
 	if err != nil {

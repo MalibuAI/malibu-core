@@ -2,6 +2,7 @@ package billing
 
 import (
 	"context"
+	"math/rand"
 	"testing"
 	"time"
 
@@ -368,5 +369,107 @@ func TestMemberTiersKeepLegacyPlanRateWhenBetter(t *testing.T) {
 	// Legacy Starter T1 (16_000 / 110_000) beats 5% off (39_900 / 166_250).
 	if hold.PromptRatePerMtok != 16_000 || hold.CompletionRateMtok != 110_000 {
 		t.Fatalf("legacy rate not kept: %+v", hold)
+	}
+}
+
+func TestMemberStatusDepositAtOrAboveThresholdRestartsTheWindow(t *testing.T) {
+	// $149 on day 1, $1 on day 29: the window ending at day 29 holds $150,
+	// so Max is reached again there and runs to day 59 (SPEC-005 §5.6.3).
+	deposits := []memberDeposit{
+		{at: memberDay(1), credits: 149_000_000},
+		{at: memberDay(29), credits: 1_000_000},
+	}
+	st := memberStatusAt(deposits, memberDay(58))
+	if st.Tier != "max" || st.ActiveUntilUTC != memberDay(59).Format(time.RFC3339Nano) {
+		t.Fatalf("day 58: %+v", st)
+	}
+	if st := memberStatusAt(deposits, memberDay(59)); st.Tier != "" {
+		t.Fatalf("day 59: %+v", st)
+	}
+}
+
+func TestMemberStatusSameInstantDepositsCountTogether(t *testing.T) {
+	deposits := []memberDeposit{
+		{at: memberDay(1), credits: 10_000_000},
+		{at: memberDay(1), credits: 9_000_000},
+	}
+	if st := memberStatusAt(deposits, memberDay(1)); st.Tier != "builder" {
+		t.Fatalf("same-instant deposits: %+v", st)
+	}
+}
+
+// memberStatusReference is the direct quadratic definition memberStatusAt implements.
+func memberStatusReference(deposits []memberDeposit, now time.Time) (string, time.Time, int64) {
+	windowStart := now.Add(-MemberTierWindow)
+	bestRank, bestTier := 0, ""
+	var bestUntil time.Time
+	var total30 int64
+	for _, d := range deposits {
+		if d.at.After(now) {
+			continue
+		}
+		if d.at.After(windowStart) {
+			total30 += d.credits
+		} else {
+			continue
+		}
+		var total int64
+		for _, e := range deposits {
+			if e.at.After(d.at.Add(-MemberTierWindow)) && !e.at.After(d.at) {
+				total += e.credits
+			}
+		}
+		tier := memberTierForTotal(total)
+		rank := memberTierRank(tier)
+		until := d.at.Add(MemberTierWindow)
+		if rank > 0 && (rank > bestRank || (rank == bestRank && until.After(bestUntil))) {
+			bestRank, bestTier, bestUntil = rank, tier, until
+		}
+	}
+	return bestTier, bestUntil, total30
+}
+
+func TestMemberStatusMatchesReferenceOnRandomDeposits(t *testing.T) {
+	rng := rand.New(rand.NewSource(7))
+	amounts := []int64{1_000_000, 5_000_000, 9_000_000, 10_000_000, 30_000_000, 100_000_000}
+	for round := 0; round < 300; round++ {
+		n := rng.Intn(25)
+		deposits := make([]memberDeposit, n)
+		for i := range deposits {
+			// Whole hours, so ties and exact 30-day boundaries happen.
+			deposits[i] = memberDeposit{at: memberTestDay0.Add(time.Duration(rng.Intn(90*24)) * time.Hour), credits: amounts[rng.Intn(len(amounts))]}
+		}
+		now := memberTestDay0.Add(time.Duration(rng.Intn(100*24)) * time.Hour)
+		tier, until, total := memberStatusReference(deposits, now)
+		st := memberStatusAt(deposits, now)
+		wantUntil := ""
+		if tier != "" {
+			wantUntil = until.Format(time.RFC3339Nano)
+		}
+		if st.Tier != tier || st.ActiveUntilUTC != wantUntil || st.Deposits30dCredits != total {
+			t.Fatalf("round %d: got %+v, want tier=%q until=%q total=%d; deposits=%v now=%v", round, st, tier, wantUntil, total, deposits, now)
+		}
+	}
+}
+
+func TestMemberDepositsLookupIsCapped(t *testing.T) {
+	store := openTestBillingStore(t)
+	ctx := context.Background()
+	now := memberDay(1)
+	for i := 0; i < memberTierMaxDeposits+5; i++ {
+		at := now.Add(time.Duration(i) * time.Second)
+		stamp := at.Format(time.RFC3339Nano)
+		if _, err := store.db.ExecContext(ctx, `INSERT INTO prepaid_payments (payer, nonce, account_id, pay_to, amount_credits, from_block, valid_before, status, tx_hash, created_at_utc, checked_at_utc, closed_at_utc)
+VALUES ('0xp', ?, 'acct_many', '0xr', 1000000, 1, 0, 'credited', ?, ?, ?, ?)`, "n"+stamp, "0xtx"+stamp, stamp, stamp, stamp); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+	}
+	deposits, err := memberDepositsTx(ctx, store.db, "acct_many", now.Add(time.Hour))
+	if err != nil || len(deposits) != memberTierMaxDeposits {
+		t.Fatalf("deposits read %d err=%v, want %d", len(deposits), err, memberTierMaxDeposits)
+	}
+	// The newest deposits are the ones kept.
+	if last := deposits[0].at; !last.Equal(now.Add(time.Duration(memberTierMaxDeposits+4) * time.Second)) {
+		t.Fatalf("newest kept deposit at %v", last)
 	}
 }

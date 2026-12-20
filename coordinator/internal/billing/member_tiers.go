@@ -3,6 +3,7 @@ package billing
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -19,10 +20,12 @@ import (
 //     or lost dispute does not count. Promo, affiliate and free credits are not
 //     deposits. Unlimited purchases are ignored: a deposit counts even when it
 //     is later spent on an Unlimited fee.
-//   - A tier is reached the moment the 30-day total crosses its threshold and
-//     stays active for 30 days from that moment. A higher tier takes over at
-//     once. A tier never ends early because older deposits age out of the
-//     total; only a refund or dispute that removes the deposit can take it away.
+//   - A tier is reached at a deposit when the 30-day total ending at that
+//     deposit is at or above its threshold, and stays active for 30 days from
+//     that deposit; each such deposit restarts the 30 days. A higher tier takes
+//     over at once. A tier never ends early because older deposits age out of
+//     the total; only a refund or dispute that removes the deposit can take it
+//     away.
 //   - While a tier is active, the configured member models bill at the live
 //     pay-as-you-go rate less the tier's discount. Members never pay more than
 //     pay-as-you-go.
@@ -34,6 +37,12 @@ const MemberTierWindow = 30 * 24 * time.Hour
 // within the last window by a total over the window before that. A day of
 // slack covers pending payments credited after they were created.
 const memberTierLookback = 2*MemberTierWindow + 24*time.Hour
+
+// memberTierMaxDeposits caps the deposits read per lookup. The lookup runs on
+// the billing hot path, so an account splitting its money into many tiny
+// deposits must not make every request slower. Past the cap the oldest
+// deposits in the look-back are left out, which can only lower a tier.
+const memberTierMaxDeposits = 1000
 
 // MemberTierThreshold is the 30-day deposit total that reaches a tier.
 type MemberTierThreshold struct {
@@ -168,7 +177,9 @@ SELECT p.closed_at_utc,
         AND sp.payment_intent_id = substr(p.tx_hash, 8)
  WHERE p.account_id = ?
    AND p.status = 'credited'
-   AND p.created_at_utc >= ?`, accountID, since)
+   AND p.created_at_utc >= ?
+ ORDER BY p.created_at_utc DESC
+ LIMIT ?`, accountID, since, memberTierMaxDeposits)
 	if err != nil {
 		return nil, fmt.Errorf("member tiers: deposit lookup: %w", err)
 	}
@@ -194,7 +205,10 @@ SELECT p.closed_at_utc,
 		}
 		out = append(out, memberDeposit{at: at, credits: net})
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // MemberStatus is an account's member tier as of a moment.
@@ -211,32 +225,44 @@ type MemberStatus struct {
 }
 
 // memberStatusAt derives the member status from deposits. A tier is reached
-// at a deposit when the total over the window ending at that deposit crosses
-// its threshold; it stays active for MemberTierWindow from then. The active
-// tier is the highest one reached within the last window, until its latest
-// reach plus the window.
+// at a deposit when the total over the window ending at that deposit is at
+// or above its threshold; it stays active for MemberTierWindow from then. The
+// active tier is the highest one reached within the last window, until its
+// latest reach plus the window. Runs in O(n log n): deposits are sorted once
+// and the window total slides over them.
 func memberStatusAt(deposits []memberDeposit, now time.Time) MemberStatus {
 	now = now.UTC()
 	windowStart := now.Add(-MemberTierWindow)
 	var st MemberStatus
+	sorted := make([]memberDeposit, 0, len(deposits))
+	for _, d := range deposits {
+		if !d.at.After(now) {
+			sorted = append(sorted, d)
+			if d.at.After(windowStart) {
+				st.Deposits30dCredits += d.credits
+			}
+		}
+	}
+	sort.SliceStable(sorted, func(i, j int) bool { return sorted[i].at.Before(sorted[j].at) })
 	bestRank := 0
 	var bestUntil time.Time
-	for _, d := range deposits {
-		if d.at.After(now) {
-			continue
+	var total int64
+	lo := 0
+	for i := 0; i < len(sorted); i++ {
+		d := sorted[i]
+		total += d.credits
+		// Deposits at the same instant all count toward each other.
+		for i+1 < len(sorted) && sorted[i+1].at.Equal(d.at) {
+			i++
+			total += sorted[i].credits
 		}
-		if d.at.After(windowStart) {
-			st.Deposits30dCredits += d.credits
+		reachStart := d.at.Add(-MemberTierWindow)
+		for lo <= i && !sorted[lo].at.After(reachStart) {
+			total -= sorted[lo].credits
+			lo++
 		}
 		if !d.at.After(windowStart) {
 			continue
-		}
-		var total int64
-		reachStart := d.at.Add(-MemberTierWindow)
-		for _, e := range deposits {
-			if e.at.After(reachStart) && !e.at.After(d.at) {
-				total += e.credits
-			}
 		}
 		tier := memberTierForTotal(total)
 		rank := memberTierRank(tier)

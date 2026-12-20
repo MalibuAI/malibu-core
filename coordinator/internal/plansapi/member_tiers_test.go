@@ -65,6 +65,14 @@ func TestPlansHandlerMemberTiers(t *testing.T) {
 	if rec.Code != http.StatusGone || !bytes.Contains(rec.Body.Bytes(), []byte("plans_replaced_by_member_tiers")) {
 		t.Fatalf("subscribe while member tiers on: %d %s", rec.Code, rec.Body.String())
 	}
+	rec = do(http.MethodPost, "subscribe", "acct_mt", `{"tier":"bogus"}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("unknown tier while member tiers on: %d %s", rec.Code, rec.Body.String())
+	}
+	rec = do(http.MethodPost, "subscribe", "acct_mt", `{"tier":" Builder "}`)
+	if rec.Code != http.StatusGone {
+		t.Fatalf("mixed-case deposit tier: %d %s", rec.Code, rec.Body.String())
+	}
 	rec = do(http.MethodPost, "subscribe", "acct_mt", `{"tier":"unlimited"}`)
 	if rec.Code == http.StatusGone {
 		t.Fatalf("unlimited subscribe refused as a deposit plan: %s", rec.Body.String())

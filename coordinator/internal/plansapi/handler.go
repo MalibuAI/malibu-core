@@ -202,7 +202,7 @@ func (h *Handler) handleSubscribe(w http.ResponseWriter, r *http.Request, accoun
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_agents", "agents applies only to the Unlimited plan")
 		return
 	}
-	if h.deps.Store.MemberTiersEnabled() {
+	if h.deps.Store.MemberTiersEnabled() && isDepositPlanTier(req.Tier) {
 		// Member tiers replace the deposit plans: a tier follows from paid
 		// deposits, with nothing to buy. Plans bought before the switch keep
 		// their rates until they end.
@@ -234,6 +234,18 @@ func (h *Handler) handleSubscribe(w http.ResponseWriter, r *http.Request, accoun
 		return
 	}
 	writeJSON(w, http.StatusOK, summary)
+}
+
+// isDepositPlanTier reports whether tier names one of the Malibu Plans
+// deposit tiers, so an unknown tier still gets 400 invalid_plan_tier.
+func isDepositPlanTier(tier string) bool {
+	t := strings.ToLower(strings.TrimSpace(tier))
+	for _, p := range billing.PlanCatalog() {
+		if p.Tier == t {
+			return true
+		}
+	}
+	return false
 }
 
 // handleSubscribeUnlimited charges one Unlimited Plan period. V1 has

@@ -6,7 +6,7 @@ import (
 )
 
 // MemberTierIDs are the member tiers in ascending rank order. Their deposit
-// thresholds live in billing (MemberTierThresholdCredits); the discount each
+// thresholds live in billing (memberTierThresholds); the discount each
 // tier earns and the models it applies to are operator config.
 var MemberTierIDs = []string{"starter", "builder", "pro", "max"}
 

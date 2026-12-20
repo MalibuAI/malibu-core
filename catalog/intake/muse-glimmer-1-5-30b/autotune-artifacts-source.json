@@ -1,0 +1,31 @@
+{
+  "models": {
+    "duckets/muse-glimmer-1.5-30b-mlx-4bit": {
+      "artifacts": {
+        "mlx-4bit": {
+          "allowed_runtime_sources": [
+            "mlx_cache"
+          ],
+          "hash": "a16afc2d09ab351f16a70ca61d290ce4c165f6e6de7bfe6889ab513a5fecf2b0",
+          "hash_algorithm": "macprovider.snapshot-manifest.v1",
+          "min_ram_gb": 32,
+          "notes": "Official MLX 4-bit snapshot (13 files, SHA-256 over sorted path/size/hash entries in artifact-manifest.json). Size-based provisional min_ram_gb; no hardware fit measurement yet. Text-only serving; vision deferred; paged KV/CB disabled. Apache-2.0.",
+          "quantization": "4bit",
+          "runtime_format": "mlx_safetensors",
+          "size_bytes": 19542761391,
+          "source_ref": {
+            "kind": "huggingface_revision",
+            "repo_id": "Duckets/Muse-Glimmer-1.5-30B-MLX-4bit",
+            "revision": "abc57252e3b888a9ee9cf89c2658cc9d66e3e551"
+          },
+          "verification_status": "verified",
+          "verified_at": "2026-12-19"
+        }
+      },
+      "primary_artifact_id": "mlx-4bit",
+      "rate_class": "class-32b"
+    }
+  },
+  "schema_version": "macprovider.autotune-artifacts-source.v1",
+  "source": "operator_curated_autotune_artifact_catalog"
+}

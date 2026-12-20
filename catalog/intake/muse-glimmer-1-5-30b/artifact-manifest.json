@@ -1,0 +1,74 @@
+{
+  "files": [
+    {
+      "path": ".gitattributes",
+      "sha256": "34448b82c17d60fec9b65b1f093c115ddbaadc04beb1b0140b6bfed2e012a930",
+      "size_bytes": 1570
+    },
+    {
+      "path": "README.md",
+      "sha256": "862a49abe8b754e764a965aac63b5fb7053631fafd31bee77bd1edbe67e66069",
+      "size_bytes": 1659
+    },
+    {
+      "path": "chat_template.jinja",
+      "sha256": "cd1a5ca322549a73c40b453afa3434a200224594a39532c568b5b5766ff975d4",
+      "size_bytes": 17237
+    },
+    {
+      "path": "config.json",
+      "sha256": "25c18bf0a958977dc807c4ece2b493df37b337e94ffc1eded52a090d8780c732",
+      "size_bytes": 6974
+    },
+    {
+      "path": "generation_config.json",
+      "sha256": "2d4f50d0d337945659503d0f6398e624cb38b7d43f9efb61272dac9851c6cff9",
+      "size_bytes": 178
+    },
+    {
+      "path": "model-00001-of-00004.safetensors",
+      "sha256": "5430fe6128ca9b1fda39fc728874648a569507dcf91661240582101a039886d0",
+      "size_bytes": 5310085288
+    },
+    {
+      "path": "model-00002-of-00004.safetensors",
+      "sha256": "9e424dea88297d775772315f3ea4251e43b0c425dac3fcbdc13c9edc8d7aea8c",
+      "size_bytes": 5366299872
+    },
+    {
+      "path": "model-00003-of-00004.safetensors",
+      "sha256": "8a4dba0f0a11afb668d05442c2b3625932b6791a172b28b3095d2affc53fd5cc",
+      "size_bytes": 5343216792
+    },
+    {
+      "path": "model-00004-of-00004.safetensors",
+      "sha256": "9273e4b3b9dd099e71cdd218f31f9dcd1fef5ba8b5f2eb3dd99302ff5ddbc38a",
+      "size_bytes": 3494686040
+    },
+    {
+      "path": "model.safetensors.index.json",
+      "sha256": "21a0231e74054ae028009bc33ce03930eb419bce130dd58d4193f69fc69697b9",
+      "size_bytes": 217755
+    },
+    {
+      "path": "processor_config.json",
+      "sha256": "cfa67148d85e40281b4a126253a1476a63b11137e21cb2422b7ccff46a11c1af",
+      "size_bytes": 395
+    },
+    {
+      "path": "tokenizer.json",
+      "sha256": "c9dbee66967b58f31a7c27f723c3760da3526ccd0427578e8905b0abb0031c4d",
+      "size_bytes": 28129897
+    },
+    {
+      "path": "tokenizer_config.json",
+      "sha256": "65105e3b61c9c81930264921ed2be4d9e25dd592d4d757f8dea8823c6b47eaaf",
+      "size_bytes": 97734
+    }
+  ],
+  "hash_algorithm": "macprovider.snapshot-manifest.v1",
+  "model_id": "Duckets/Muse-Glimmer-1.5-30B-MLX-4bit",
+  "model_revision": "abc57252e3b888a9ee9cf89c2658cc9d66e3e551",
+  "sha256": "a16afc2d09ab351f16a70ca61d290ce4c165f6e6de7bfe6889ab513a5fecf2b0",
+  "size_bytes": 19542761391
+}

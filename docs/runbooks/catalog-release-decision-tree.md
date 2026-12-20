@@ -642,7 +642,6 @@ only when both say it is none.
 Before step 2, never move:
 
 - a model in `autotune-candidates.json` (native), or an alias of one;
-- a model compiled into Plans or Unlimited;
 - a model in a fixed gateway listing that requires a signed row;
 - `default`.
 

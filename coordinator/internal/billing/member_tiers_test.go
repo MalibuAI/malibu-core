@@ -479,7 +479,24 @@ func TestMemberDepositsLookupUsesCreditedIndex(t *testing.T) {
 	// The lookup runs on the billing hot path: it must never walk pending or
 	// expired rows, which an account can create for free.
 	store := openTestBillingStore(t)
-	rows, err := store.db.QueryContext(context.Background(), "EXPLAIN QUERY PLAN "+memberDepositsQuery, "a", "2027-01-01", 10)
+	ctx := context.Background()
+	// Mostly expired rows, then ANALYZE: the statistics that make SQLite
+	// prefer the full account index.
+	for i := 0; i < 300; i++ {
+		status, closed := "expired", "2027-01-01T00:00:00Z"
+		if i%50 == 0 {
+			status = "credited"
+		}
+		stamp := memberTestDay0.Add(time.Duration(i) * time.Minute).Format(time.RFC3339Nano)
+		if _, err := store.db.ExecContext(ctx, `INSERT INTO prepaid_payments (payer, nonce, account_id, pay_to, amount_credits, from_block, valid_before, status, tx_hash, created_at_utc, checked_at_utc, closed_at_utc)
+VALUES ('0xp', ?, 'a', '0xr', 1000000, 1, 0, ?, '', ?, ?, ?)`, "n"+stamp, status, stamp, stamp, closed); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+	}
+	if _, err := store.db.ExecContext(ctx, "ANALYZE"); err != nil {
+		t.Fatalf("analyze: %v", err)
+	}
+	rows, err := store.db.QueryContext(ctx, "EXPLAIN QUERY PLAN "+memberDepositsQuery, "a", "2027-01-01", 10)
 	if err != nil {
 		t.Fatalf("explain: %v", err)
 	}

@@ -159,7 +159,8 @@ type memberDeposit struct {
 
 // memberDepositsQuery reads credited deposits through the partial index
 // idx_prepaid_payments_account_credited, so pending and expired rows are never
-// visited.
+// visited. INDEXED BY pins it: with sqlite_stat1 present the planner would
+// otherwise pick the full account index, which has the same columns.
 const memberDepositsQuery = `
 SELECT p.closed_at_utc,
        p.amount_credits,
@@ -170,7 +171,7 @@ SELECT p.closed_at_utc,
               AND d.payment_intent_id = sp.payment_intent_id
               AND d.status IN ('open', 'lost'))
        THEN 1 ELSE 0 END
-  FROM prepaid_payments p
+  FROM prepaid_payments p INDEXED BY idx_prepaid_payments_account_credited
   LEFT JOIN prepaid_stripe_payments sp
          ON p.tx_hash LIKE 'stripe:%'
         AND sp.payment_intent_id = substr(p.tx_hash, 8)

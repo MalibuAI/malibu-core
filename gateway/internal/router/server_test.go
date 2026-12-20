@@ -7872,6 +7872,8 @@ var gatewayEmittedErrorCodes = []string{
 	"device_auth_failed", "device_auth_busy",
 	"invalid_client_name", "device_code_not_found", "invalid_decision",
 	"device_approve_restricted_key", "too_many_api_keys", "device_code_attempts_exceeded",
+	// Affiliate program read API.
+	"program_restricted_key",
 	// First-party support chat/ticket API.
 	"empty_patch", "human_takeover_active", "agent_operator_role_forbidden",
 	"invalid_category", "invalid_channel", "invalid_filter", "invalid_patch",

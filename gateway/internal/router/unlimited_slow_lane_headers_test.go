@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -14,10 +15,26 @@ import (
 	"github.com/augstar/macprovider-gateway/internal/storage"
 )
 
-// The gateway holds a paced request for at most two minutes.
-func TestUnlimitedPaceMaxWaitIsTwoMinutes(t *testing.T) {
-	if unlimitedPaceMaxWait != 2*time.Minute {
-		t.Fatalf("unlimitedPaceMaxWait = %s, want 2m", unlimitedPaceMaxWait)
+// The gateway holds a paced request for 210 s by default, and any
+// configured hold stays under the 5 minute response-header idle timeout of
+// agent clients; Retry-After never exceeds the 60 s agent clients accept.
+func TestUnlimitedPaceMaxWaitDefaultAndBound(t *testing.T) {
+	if unlimitedPaceMaxWait != 210*time.Second {
+		t.Fatalf("unlimitedPaceMaxWait = %s, want 210s", unlimitedPaceMaxWait)
+	}
+	if max := time.Duration(config.MaxUnlimitedPaceMaxWaitSeconds) * time.Second; max > 4*time.Minute || unlimitedPaceMaxWait > max {
+		t.Fatalf("hold bound %s must stay at least 60 s under 5 min and above the default", max)
+	}
+	if unlimitedPacedRetryAfterMax != 60*time.Second {
+		t.Fatalf("unlimitedPacedRetryAfterMax = %s, want 60s", unlimitedPacedRetryAfterMax)
+	}
+	s := &Server{}
+	if s.paceMaxWait() != unlimitedPaceMaxWait {
+		t.Fatalf("unset config must use the default hold, got %s", s.paceMaxWait())
+	}
+	s.cfg.RouterBackend.UnlimitedPaceMaxWaitSeconds = 240
+	if s.paceMaxWait() != 4*time.Minute {
+		t.Fatalf("configured hold = %s, want 4m", s.paceMaxWait())
 	}
 }
 
@@ -30,21 +47,31 @@ func TestSetUnlimitedPacedHeaders(t *testing.T) {
 	}{
 		{0, "1", "2026-12-19T09:00:02Z"},
 		{1500 * time.Millisecond, "2", "2026-12-19T09:00:03Z"},
-		{120_500 * time.Millisecond, "121", "2026-12-19T09:02:02Z"},
-		{time.Hour, "3600", "2026-12-19T10:00:01Z"},
+		{59_200 * time.Millisecond, "60", "2026-12-19T09:01:00Z"},
+		{60 * time.Second, "60", "2026-12-19T09:01:01Z"},
+		{60_001 * time.Millisecond, "60", "2026-12-19T09:01:01Z"},
+		{120_500 * time.Millisecond, "60", "2026-12-19T09:02:02Z"},
+		{time.Hour, "60", "2026-12-19T10:00:01Z"},
 	} {
 		h := http.Header{}
 		setUnlimitedPacedHeaders(h, tc.wait, now)
+		if h.Get(shouldRetryHeader) != "true" {
+			t.Fatalf("wait %s: %s = %q, want true", tc.wait, shouldRetryHeader, h.Get(shouldRetryHeader))
+		}
 		if h.Get("Retry-After") != tc.retryAfter || h.Get(unlimitedNextAdmitHeader) != tc.nextAdmit {
 			t.Fatalf("wait %s: Retry-After %q %s %q, want %q %q", tc.wait, h.Get("Retry-After"), unlimitedNextAdmitHeader, h.Get(unlimitedNextAdmitHeader), tc.retryAfter, tc.nextAdmit)
 		}
 	}
 }
 
-// A paced wait within the hold is served with no 429; a wait past it is a
-// 429 at once with Retry-After = ceil(seconds) and X-Malibu-Next-Admit-At,
+// A paced wait within the hold is served with no 429; a wait past it is
+// held to the hold's end, admitted once more, then a 429 with Retry-After
+// capped at 60, X-Should-Retry: true and the true X-Malibu-Next-Admit-At,
 // on /v1/chat/completions, /v1/messages and /v1/responses.
 func TestUnlimitedPacedHeldOrRetryAfterOnEveryEndpoint(t *testing.T) {
+	old := unlimitedPaceMaxWait
+	unlimitedPaceMaxWait = 300 * time.Millisecond
+	t.Cleanup(func() { unlimitedPaceMaxWait = old })
 	now := time.Date(2026, 12, 19, 9, 0, 0, 0, time.UTC)
 	for _, ep := range unlimitedEndpointBodies {
 		t.Run(ep.name, func(t *testing.T) {
@@ -59,15 +86,22 @@ func TestUnlimitedPacedHeldOrRetryAfterOnEveryEndpoint(t *testing.T) {
 			}
 
 			e.mu.Lock()
-			e.paced, e.paceMs = 1, 120_500 // past the 2 minute hold
+			e.paced, e.paceMs, e.admits = 2, 120_500, 0 // past the hold
 			e.mu.Unlock()
 			start := time.Now()
 			rec = e.doPath(ep.path, ep.body(unlimitedTestModel, "hi"), nil)
-			if time.Since(start) > 30*time.Second {
-				t.Fatalf("%s: a wait past the hold must answer at once", ep.path)
+			if held := time.Since(start); held < unlimitedPaceMaxWait || held > unlimitedPaceMaxWait+10*time.Second {
+				t.Fatalf("%s: a wait past the hold must be held for the whole hold, held %s", ep.path, held)
+			}
+			e.mu.Lock()
+			admits := e.admits
+			e.mu.Unlock()
+			if admits != 2 {
+				t.Fatalf("%s: admits = %d, want the first and one more at the hold's end", ep.path, admits)
 			}
 			if rec.Code != http.StatusTooManyRequests || !strings.Contains(rec.Body.String(), "plan_slow_lane_paced") ||
-				rec.Header().Get("Retry-After") != "121" || rec.Header().Get(unlimitedNextAdmitHeader) != "2026-12-19T09:02:01Z" ||
+				rec.Header().Get("Retry-After") != "60" || rec.Header().Get(shouldRetryHeader) != "true" ||
+				rec.Header().Get(unlimitedNextAdmitHeader) != "2026-12-19T09:02:01Z" ||
 				rec.Header().Get(unlimitedPriorityHeader) != unlimitedLaneSlow {
 				t.Fatalf("%s: wait past the hold: %d %v %s", ep.path, rec.Code, rec.Header(), rec.Body.String())
 			}
@@ -76,7 +110,8 @@ func TestUnlimitedPacedHeldOrRetryAfterOnEveryEndpoint(t *testing.T) {
 }
 
 // The encrypted (EHBP) lane never holds: a paced admit is a 429 with the
-// same Retry-After and X-Malibu-Next-Admit-At.
+// same capped Retry-After, X-Should-Retry: true and the true
+// X-Malibu-Next-Admit-At.
 func TestUnlimitedPacedEHBPRetryAfter(t *testing.T) {
 	teeIdentity, err := ehbp.NewIdentity()
 	if err != nil {
@@ -142,7 +177,129 @@ func TestUnlimitedPacedEHBPRetryAfter(t *testing.T) {
 	body, _ := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusTooManyRequests || !strings.Contains(string(body), "plan_slow_lane_paced") ||
-		resp.Header.Get("Retry-After") != "397" || resp.Header.Get(unlimitedNextAdmitHeader) != "2026-12-19T09:06:37Z" {
+		resp.Header.Get("Retry-After") != "60" || resp.Header.Get(shouldRetryHeader) != "true" ||
+		resp.Header.Get(unlimitedNextAdmitHeader) != "2026-12-19T09:06:37Z" {
 		t.Fatalf("EHBP paced: %d %v %s", resp.StatusCode, resp.Header, body)
+	}
+}
+
+// Cold slow-lane requests of 31.6k and 168k fair-use units at the 400k/h
+// pace (coordinator waits of 284.4 s and 25.2 min with no debt spreading)
+// keep an agent retrying: every paced 429 carries Retry-After <= 60 and
+// X-Should-Retry: true, and no request is held past the hold (210 s by
+// default, scaled down here).
+func TestUnlimitedColdPacedRequestsKeepAgentsRetrying(t *testing.T) {
+	old := unlimitedPaceMaxWait
+	unlimitedPaceMaxWait = 200 * time.Millisecond
+	t.Cleanup(func() { unlimitedPaceMaxWait = old })
+	if old > 4*time.Minute {
+		t.Fatalf("default hold %s is over 4 min", old)
+	}
+	for _, tc := range []struct {
+		name   string
+		waitMs int64
+	}{
+		{"31.6k units", 31_600 * 3_600_000 / 400_000},
+		{"168k units", 168_000 * 3_600_000 / 400_000},
+	} {
+		for _, ep := range unlimitedEndpointBodies {
+			t.Run(tc.name+" "+ep.name, func(t *testing.T) {
+				e := newUnlimitedHarness(t, 4)
+				e.mu.Lock()
+				e.paced, e.paceMs = 1000, tc.waitMs
+				e.mu.Unlock()
+				start := time.Now()
+				rec := e.doPath(ep.path, ep.body(unlimitedTestModel, "hi"), nil)
+				held := time.Since(start)
+				if held > unlimitedPaceMaxWait+5*time.Second {
+					t.Fatalf("held %s, past the %s hold", held, unlimitedPaceMaxWait)
+				}
+				ra, err := strconv.Atoi(rec.Header().Get("Retry-After"))
+				if rec.Code != http.StatusTooManyRequests || err != nil || ra < 1 || ra > 60 ||
+					rec.Header().Get(shouldRetryHeader) != "true" || rec.Header().Get(unlimitedNextAdmitHeader) == "" {
+					t.Fatalf("%s: %d %v %s", ep.path, rec.Code, rec.Header(), rec.Body.String())
+				}
+			})
+		}
+	}
+}
+
+// X-Wait-For-Slot: false opts out of the hold on every endpoint: the paced
+// 429 comes at once, still with Retry-After <= 60 and X-Should-Retry: true.
+func TestUnlimitedPacedOptOutAnswersAtOnceOnEveryEndpoint(t *testing.T) {
+	for _, ep := range unlimitedEndpointBodies {
+		t.Run(ep.name, func(t *testing.T) {
+			e := newUnlimitedHarness(t, 4)
+			e.mu.Lock()
+			e.paced, e.paceMs = 1000, 1_512_000
+			e.mu.Unlock()
+			start := time.Now()
+			rec := e.doPath(ep.path, ep.body(unlimitedTestModel, "hi"), map[string]string{waitForSlotHeader: "false"})
+			if time.Since(start) > 5*time.Second {
+				t.Fatalf("%s: opt-out must not hold", ep.path)
+			}
+			if rec.Code != http.StatusTooManyRequests || rec.Header().Get("Retry-After") != "60" || rec.Header().Get(shouldRetryHeader) != "true" {
+				t.Fatalf("%s: opt-out: %d %v %s", ep.path, rec.Code, rec.Header(), rec.Body.String())
+			}
+		})
+	}
+}
+
+// A wait past the hold whose last admit at the hold's end succeeds is
+// served (200, no paced headers), and router_backend.unlimited_pace_max_wait_s
+// sets the hold.
+func TestUnlimitedPacedLastAdmitAtHoldEndServedAndConfiguredHold(t *testing.T) {
+	e := newUnlimitedHarness(t, 4)
+	e.srv.cfg.RouterBackend.UnlimitedPaceMaxWaitSeconds = 1
+	e.mu.Lock()
+	e.paced, e.paceMs, e.admits = 1, 1_512_000, 0
+	e.mu.Unlock()
+	start := time.Now()
+	rec := e.do(unlimitedTestModel, "hi", nil)
+	held := time.Since(start)
+	if rec.Code != http.StatusOK || rec.Header().Get(unlimitedNextAdmitHeader) != "" || rec.Header().Get(shouldRetryHeader) != "" {
+		t.Fatalf("last admit at the hold's end must be served: %d %v %s", rec.Code, rec.Header(), rec.Body.String())
+	}
+	if held < 900*time.Millisecond || held > 6*time.Second {
+		t.Fatalf("held %s, want about the configured 1 s", held)
+	}
+	e.mu.Lock()
+	admits := e.admits
+	e.mu.Unlock()
+	if admits != 2 {
+		t.Fatalf("admits = %d, want 2", admits)
+	}
+}
+
+// The hold used is cut so that it, the Unlimited slot wait and a first-byte
+// allowance (the first-token timeout, at most 60 s) fit 290 s after arrival
+// (5 min client idle timeout less a margin). A long first-token timeout (a
+// give-up bound, 300 s in some deployments) never turns the hold off.
+func TestUnlimitedPaceHoldBudgetFitsClientHeaderTimeout(t *testing.T) {
+	s := &Server{modelSlotWait: 10 * time.Second}
+	for _, tc := range []struct {
+		firstToken int
+		maxWaitS   int
+		want       time.Duration
+	}{
+		{0, 0, 210 * time.Second},   // derived first-token timeout (120 s)
+		{120, 0, 210 * time.Second}, // default timeouts
+		{300, 0, 210 * time.Second}, // long give-up bound
+		{30, 0, 210 * time.Second},
+		{120, 240, 220 * time.Second}, // 290 - 10 - 60
+		{30, 240, 240 * time.Second},  // 290 - 10 - 30 = 250, capped by config
+	} {
+		s.cfg.Timeouts.FirstTokenSeconds = tc.firstToken
+		s.cfg.RouterBackend.UnlimitedPaceMaxWaitSeconds = tc.maxWaitS
+		got := s.paceHoldBudget()
+		if got != tc.want {
+			t.Fatalf("first_token_s %d, max wait %d: hold %s, want %s", tc.firstToken, tc.maxWaitS, got, tc.want)
+		}
+		if got < 2*time.Minute {
+			t.Fatalf("hold %s below main's 2 min", got)
+		}
+		if total := got + s.modelSlotWait + min(s.policy().FirstTokenTimeout(), unlimitedPaceTTFBAllowance); total > unlimitedClientHeaderBudget {
+			t.Fatalf("hold + slot + first-byte allowance = %s > %s", total, unlimitedClientHeaderBudget)
+		}
 	}
 }

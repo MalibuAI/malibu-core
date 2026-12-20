@@ -1084,7 +1084,7 @@ func TestUnlimitedSlowLaneTooLongOrOptOutReturns429(t *testing.T) {
 	e.mu.Unlock()
 	rec := e.do(unlimitedTestModel, "hi", nil)
 	if rec.Code != http.StatusTooManyRequests || !strings.Contains(rec.Body.String(), "plan_slow_lane_paced") ||
-		rec.Header().Get("Retry-After") != "91" {
+		rec.Header().Get("Retry-After") != "60" || rec.Header().Get(shouldRetryHeader) != "true" {
 		t.Fatalf("over the max wait: %d %s %v", rec.Code, rec.Body.String(), rec.Header())
 	}
 	e.mu.Lock()

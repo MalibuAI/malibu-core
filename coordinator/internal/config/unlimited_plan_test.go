@@ -129,6 +129,9 @@ func TestValidateUnlimitedPlanSlowLaneAndModel(t *testing.T) {
 
 func TestValidateUnlimitedPlanSlowLaneBucket(t *testing.T) {
 	def := DefaultUnlimitedPlanConfig()
+	if def.SlowLaneCloseDebitCapS != 0 || def.SlowLaneDeferredMaxUnits != DefaultSlowLaneDeferredMaxUnits {
+		t.Fatalf("deferral defaults: cap %d deferred max %d", def.SlowLaneCloseDebitCapS, def.SlowLaneDeferredMaxUnits)
+	}
 	if def.SlowLaneBurstUnits != 0 || def.SlowLaneInflightPerSeat != 1 || def.SlowLaneProvisionalMinUnits != 4_000 ||
 		def.SlowLaneProvisionalMaxUnits != 150_000 || def.SlowLaneMaxReportedWaitS != 3_600 {
 		t.Fatalf("bucket defaults must keep the legacy clock: %+v", def)
@@ -148,6 +151,16 @@ func TestValidateUnlimitedPlanSlowLaneBucket(t *testing.T) {
 		{"provisional min above max", func(u *UnlimitedPlanConfig) { u.SlowLaneProvisionalMinUnits = 200_000 }, false},
 		{"reported wait 0", func(u *UnlimitedPlanConfig) { u.SlowLaneMaxReportedWaitS = 0 }, false},
 		{"reported wait above 1h", func(u *UnlimitedPlanConfig) { u.SlowLaneMaxReportedWaitS = 3_601 }, false},
+		{"debit cap with bucket", func(u *UnlimitedPlanConfig) {
+			u.SlowLaneBurstUnits, u.SlowLaneInflightPerSeat, u.SlowLaneCloseDebitCapS = 100_000, 2, 210
+		}, true},
+		{"debit cap without bucket", func(u *UnlimitedPlanConfig) { u.SlowLaneCloseDebitCapS = 210 }, false},
+		{"negative debit cap", func(u *UnlimitedPlanConfig) { u.SlowLaneBurstUnits, u.SlowLaneCloseDebitCapS = 1, -1 }, false},
+		{"debit cap at the largest hold", func(u *UnlimitedPlanConfig) { u.SlowLaneBurstUnits, u.SlowLaneCloseDebitCapS = 1, 240 }, true},
+		{"debit cap above the largest hold", func(u *UnlimitedPlanConfig) { u.SlowLaneBurstUnits, u.SlowLaneCloseDebitCapS = 1, 241 }, false},
+		{"deferred max 0 means default", func(u *UnlimitedPlanConfig) { u.SlowLaneDeferredMaxUnits = 0 }, true},
+		{"negative deferred max", func(u *UnlimitedPlanConfig) { u.SlowLaneDeferredMaxUnits = -1 }, false},
+		{"deferred max too large", func(u *UnlimitedPlanConfig) { u.SlowLaneDeferredMaxUnits = 1_000_000_000_001 }, false},
 	} {
 		c := Config{UnlimitedPlan: DefaultUnlimitedPlanConfig()}
 		tc.mut(&c.UnlimitedPlan)

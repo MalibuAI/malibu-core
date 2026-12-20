@@ -75,6 +75,12 @@ type RouterBackendConfig struct {
 	SnapshotPollSeconds      int                          `yaml:"snapshot_poll_s,omitempty" json:"snapshot_poll_s,omitempty"`
 	Discovery                RouterBackendDiscoveryConfig `yaml:"discovery,omitempty" json:"discovery,omitempty"`
 	Models                   []RouterBackendModelConfig   `yaml:"models" json:"models"`
+
+	// UnlimitedPaceMaxWaitSeconds bounds how long the gateway holds one
+	// Unlimited slow-lane request before answering 429 (0 = default 210 s).
+	// At most MaxUnlimitedPaceMaxWaitSeconds: agent clients count the wait
+	// for response headers against a 5 minute idle timeout.
+	UnlimitedPaceMaxWaitSeconds int `yaml:"unlimited_pace_max_wait_s,omitempty" json:"unlimited_pace_max_wait_s,omitempty"`
 	// ImageModels are routed image-generation models (SPEC-006 §5.12).
 	ImageModels []RouterBackendImageModelConfig `yaml:"image_models,omitempty" json:"image_models,omitempty"`
 	// ImageMaxConcurrency caps image jobs in flight per gateway instance,
@@ -2052,6 +2058,9 @@ func validateRouterBackendConfig(rb RouterBackendConfig, keyHashSecret string) e
 	if rb.RateLimitCooldownSeconds < 0 {
 		return fmt.Errorf("router_backend.rate_limit_cooldown_s must be >= 0")
 	}
+	if rb.UnlimitedPaceMaxWaitSeconds < 0 || rb.UnlimitedPaceMaxWaitSeconds > MaxUnlimitedPaceMaxWaitSeconds {
+		return fmt.Errorf("router_backend.unlimited_pace_max_wait_s must be in [0, %d] (0 = default)", MaxUnlimitedPaceMaxWaitSeconds)
+	}
 	if math.IsNaN(rb.AdaptiveHysteresisMargin) || math.IsInf(rb.AdaptiveHysteresisMargin, 0) || rb.AdaptiveHysteresisMargin < 0 || rb.AdaptiveHysteresisMargin >= 1 {
 		return fmt.Errorf("router_backend.adaptive_hysteresis_margin must be in [0, 1)")
 	}
@@ -2666,6 +2675,12 @@ func (c Config) CoordinatorTimeout() time.Duration {
 func (c Config) CoordinatorHeaderTimeout() time.Duration {
 	return time.Duration(c.Timeouts.CoordinatorHeaderTimeoutSeconds) * time.Second
 }
+
+// MaxUnlimitedPaceMaxWaitSeconds is the largest slow-lane hold: 60 s under
+// the 5 minute response-header idle timeout of agent clients, which also
+// has to cover the last admit, the Unlimited slot wait and the upstream's
+// time to first byte after the hold.
+const MaxUnlimitedPaceMaxWaitSeconds = 240
 
 func (c Config) StreamingIdleTimeout() time.Duration {
 	return time.Duration(c.Timeouts.StreamingIdleMS) * time.Millisecond

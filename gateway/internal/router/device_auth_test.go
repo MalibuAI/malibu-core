@@ -1070,3 +1070,87 @@ func TestDeviceRefGrammarMatchesCoordinatorAuthority(t *testing.T) {
 		t.Fatalf("NormalizeReferralCode separator check mismatch: func=%v dash=%v underscore=%v", foundNormFunc, foundDoubleDash, foundDoubleUnderscore)
 	}
 }
+
+func TestDeviceAuthConcurrentPollsCallPlansMeAtMostOnce(t *testing.T) {
+	var plansCalls atomic.Int32
+	var budgetMu sync.Mutex
+	budgets := map[string]int64{}
+
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		jsonHeader := http.Header{"Content-Type": []string{"application/json"}}
+		switch {
+		case r.URL.Path == "/internal/prepaid/key-budgets" && r.Method == http.MethodGet:
+			budgetMu.Lock()
+			data := make([]map[string]any, 0, len(budgets))
+			for id, capCredits := range budgets {
+				data = append(data, map[string]any{"key_id": id, "budget_credits": capCredits, "spent_credits": 0})
+			}
+			budgetMu.Unlock()
+			raw, _ := json.Marshal(map[string]any{"data": data})
+			return responseWithBody(http.StatusOK, jsonHeader, string(raw)), nil
+		case r.URL.Path == "/internal/plans/me" && r.Method == http.MethodGet:
+			plansCalls.Add(1)
+			time.Sleep(10 * time.Millisecond)
+			return responseWithBody(http.StatusOK, jsonHeader, `{"active":true,"paid_credits":9000000,"available_credits":500000,"uncommitted_deposit_credits":0,"subscription":{"tier":"starter"},"unlimited":{"active":true}}`), nil
+		default:
+			return responseWithBody(http.StatusNotFound, jsonHeader, `{}`), nil
+		}
+	})}
+	clock := newDeviceTestClock()
+	h, store, _, cfg := newTestHarnessConfig(t, nil, func(c *config.Config) {
+		c.Features.DeviceAuth.Enabled = true
+	}, WithNow(clock.now), WithHTTPClient(client))
+	d := &deviceHarness{t: t, h: h, store: store, cfg: cfg, clock: clock}
+
+	buyerKey, buyer := issueKeyForNewAccount(t, d, "acct_dev_conc")
+	st := d.start("bot-conc")
+	if rec := d.decide(buyerKey, st.UserCode, "approve"); rec.Code != http.StatusOK {
+		t.Fatalf("approve = %d %s", rec.Code, rec.Body.String())
+	}
+
+	const workers = 8
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	var wins atomic.Int32
+	var gotStatus atomic.Bool
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			code, body := d.poll(st.DeviceCode)
+			if code == http.StatusOK {
+				wins.Add(1)
+				if body["api_key"] != "" && body["account_status"] != nil {
+					gotStatus.Store(true)
+				}
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	if wins.Load() != 1 {
+		t.Fatalf("wins = %d, want 1", wins.Load())
+	}
+	if !gotStatus.Load() {
+		t.Fatalf("winning poll missing api_key or account_status")
+	}
+	if calls := plansCalls.Load(); calls != 1 {
+		t.Fatalf("plans/me calls = %d, want 1", calls)
+	}
+
+	// A withdrawn approval must issue zero /internal/plans/me calls.
+	st2 := d.start("bot-withdrawn")
+	if rec := d.decide(buyerKey, st2.UserCode, "approve"); rec.Code != http.StatusOK {
+		t.Fatalf("approve 2 = %d %s", rec.Code, rec.Body.String())
+	}
+	budgetMu.Lock()
+	budgets[buyer.KeyID] = 500
+	budgetMu.Unlock()
+	code, body := d.poll(st2.DeviceCode)
+	wantDeviceError(t, code, body, http.StatusBadRequest, "access_denied")
+	if calls := plansCalls.Load(); calls != 1 {
+		t.Fatalf("plans/me calls after withdrawn approval = %d, want 1", calls)
+	}
+}

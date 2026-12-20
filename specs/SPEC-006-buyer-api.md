@@ -3977,8 +3977,10 @@ answer 404. Every response carries `Cache-Control: no-store`.
    nothing. A key is generated only for an approved authorization. On approval it answers 200
    with `access_token` and `api_key` (the same new key), `token_type:
    Bearer`, `key_id`, `key_prefix` and `client_name`. When coordinator
-   `/internal/plans/me` answers within 750 ms (fetched after per-IP and
-   per-code rate limits and before consuming the one-time device code), it also
+   `/internal/plans/me` answers within 300 ms (fetched only by the single
+   winning poll after releasing the key-management lock and consuming the
+   one-time device code, so concurrent polls issue at most one lookup and
+   withdrawn approvals issue zero), it also
    includes a best-effort non-PII `account_status` object (`funded`,
    `plan_tier`, `unlimited_active`); `funded` reflects current spendable
    balance (`available_credits > 0`), uncommitted plan deposit credits, or an

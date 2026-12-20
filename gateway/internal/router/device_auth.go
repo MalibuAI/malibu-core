@@ -57,7 +57,7 @@ const (
 	deviceFailedCodeIPLimit   = 50
 	deviceFailedCodeWindow    = time.Hour
 	deviceFailureMaxKeys      = 8192
-	deviceStatusLookupTimeout = 750 * time.Millisecond
+	deviceStatusLookupTimeout = 300 * time.Millisecond
 	deviceStatusMaxBody       = 64 << 10
 )
 
@@ -715,16 +715,8 @@ func (s *Server) handleDeviceAuthPoll(w http.ResponseWriter, r *http.Request) {
 	policy := storage.DevicePollPolicy{MaxActiveKeys: s.cfg.Features.DeviceAuth.MaxActiveKeysPerAccount}
 	var fullKey string
 	var key storage.APIKey
-	var accountStatus *deviceAccountStatus
 	release := func() {}
 	if peek.Status == "approved" && s.now().Before(peek.ExpiresAt) {
-		// Both per-IP (PollPerIPPerMinute) and per-code (devicePollCodeLimits,
-		// 12/min) rate limits have already admitted this poll, and the approved
-		// authorization row is deleted on collection or withdrawal, so
-		// /internal/plans/me cannot be amplified. Fetch non-PII readiness flags
-		// BEFORE acquiring the lock or deleting the one-time device code, so a
-		// slow coordinator lookup never strands a minted key on client timeout.
-		accountStatus = s.fetchDeviceAccountStatus(r.Context(), peek.AccountID, requestID(r))
 		// SPEC-052-R006 at collection: under the key-management lock that
 		// budget changes take, the approving key must still have no budget
 		// or other control, or the approval is withdrawn. When that cannot
@@ -763,6 +755,11 @@ func (s *Server) handleDeviceAuthPoll(w http.ResponseWriter, r *http.Request) {
 	}
 	switch result.Outcome {
 	case storage.DevicePollApproved:
+		// Fetch non-PII readiness flags only in the single winning poll goroutine,
+		// after releasing lockKeyManagement and consuming the one-time device code,
+		// so concurrent polls issue at most one /internal/plans/me call and
+		// withdrawn approvals issue zero. Bounded to 300ms and fail-open.
+		accountStatus := s.fetchDeviceAccountStatus(r.Context(), result.AccountID, requestID(r))
 		s.deviceAudit(r, storage.AuditEvent{
 			EventID: mustID("audit"), RequestID: requestID(r), AccountID: result.AccountID, Actor: result.AccountID,
 			Type:    "api_key_minted_via_device",

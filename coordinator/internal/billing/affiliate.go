@@ -680,6 +680,11 @@ SELECT referred_account_id, referrer_account_id, referral_code, source,
 		//     with CHECK(credited_credits > 0) for settled card deposits.
 		//   - prepaid_payments: filtered to status = 'credited', so 'pending'
 		//     and 'expired' deposits do not block attribution.
+		// All three tables are created unconditionally at store startup
+		// (ensureAllowanceTables -> ensurePrepaidTables/ensurePrepaidStripeTables
+		// and ensurePlanTables -> ensureUnlimitedPlanTables) and carry leading
+		// account_id indexes (idx_plan_fee_charges_account_end,
+		// idx_prepaid_stripe_payments_account, idx_prepaid_payments_account).
 		// The block is intentionally permanent after spend-down or refund /
 		// revocation so prior paying accounts cannot be retroactively poached.
 		var alreadyFunded int

@@ -278,15 +278,17 @@ func (h *PromosAdminHandler) create(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", "Invalid promo code fields")
 		return
 	}
-	if h.deps.CouponVerifier != nil {
-		if err := h.deps.CouponVerifier.VerifyUnlimitedPromoCoupon(r.Context(), validated); err != nil {
-			if writePromoError(w, err) {
-				return
-			}
-			h.deps.Logger.Warn().Err(err).Str("code", validated.Code).Msg("admin promo coupon verification failed")
-			writeError(w, http.StatusBadGateway, "api_error", "stripe_upstream_error", "Could not verify Stripe coupon")
+	if h.deps.CouponVerifier == nil {
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "promos_unavailable", "Stripe coupon verifier unavailable")
+		return
+	}
+	if err := h.deps.CouponVerifier.VerifyUnlimitedPromoCoupon(r.Context(), validated); err != nil {
+		if writePromoError(w, err) {
 			return
 		}
+		h.deps.Logger.Warn().Err(err).Str("code", validated.Code).Msg("admin promo coupon verification failed")
+		writeError(w, http.StatusBadGateway, "api_error", "stripe_upstream_error", "Could not verify Stripe coupon")
+		return
 	}
 	created, err := h.deps.Store.CreatePromoCode(r.Context(), in, h.deps.Now())
 	if err != nil {

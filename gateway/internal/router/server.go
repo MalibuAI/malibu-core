@@ -3422,7 +3422,8 @@ var gatewayPermanentCodes = map[string]bool{
 	"oauth_scope_forbidden": true, "invalid_handoff": true, "api_key_not_found": true,
 	// SPEC-006-R031 instant signup refusals.
 	"invalid_email": true, "invalid_agent": true, "email_not_accepted": true, "email_sign_in_required": true, "instant_signup_disabled": true,
-	"invalid_request_body": true, "request_too_large": true, "invalid_request": true, "invalid_tools": true,
+	"promo_signin_required": true,
+	"invalid_request_body":  true, "request_too_large": true, "invalid_request": true, "invalid_tools": true,
 	"ehbp_disabled": true, "invalid_ehbp_encapsulated_key": true, "invalid_ehbp_family": true,
 	"privacy_mode_ehbp_unsupported": true, "ehbp_pool_unsupported": true,
 	"routed_model_demo_unsupported": true,

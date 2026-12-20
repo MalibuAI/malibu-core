@@ -48,7 +48,7 @@ type fakeUnlimitedStripe struct {
 	// failCheckout makes checkout session creation return this HTTP status.
 	failCheckout     int
 	checkoutSessions map[string]string
-	declinePay   bool
+	declinePay       bool
 	// payDelay holds the pay reply after Stripe has applied the payment.
 	payDelay time.Duration
 	// invoiceKeys holds the Idempotency-Key of each finalize and pay call;

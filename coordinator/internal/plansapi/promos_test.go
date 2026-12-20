@@ -124,4 +124,16 @@ func TestPromosAdminAndInternalValidate(t *testing.T) {
 	if rec.Code != http.StatusOK || !bytes.Contains(rec.Body.Bytes(), []byte("LAUNCH20")) {
 		t.Fatalf("report status=%d body=%s", rec.Code, rec.Body.String())
 	}
+	// Create fails closed when CouponVerifier is absent.
+	noVerifierH := NewPromosAdminHandler(PromosAdminDeps{
+		OperatorKey: "op-secret", Store: store,
+		Logger: zerolog.Nop(), Now: func() time.Time { return now },
+	})
+	req = httptest.NewRequest(http.MethodPost, "/admin/promos", bytes.NewBufferString(`{"code":"unverified20","kind":"stripe_percent_off","discount_bps":2000,"stripe_coupon_id":"cpn_unv"}`))
+	req.Header.Set("Authorization", "Bearer op-secret")
+	rec = httptest.NewRecorder()
+	noVerifierH.ServeHTTP(rec, req)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("nil verifier create status=%d body=%s want 503", rec.Code, rec.Body.String())
+	}
 }

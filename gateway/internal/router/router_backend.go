@@ -4149,15 +4149,19 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 					return true
 				}
 				hadAnyAttempt = true
+				nonFailoverRejected := false
 				for _, failed := range []*hedgedStreamOutcome{failP, failS} {
-					if failed == nil {
-						continue
-					}
-					if failed.httpStatus != 0 && !isRoutedFailoverStatus(failed.httpStatus, multiUpstream) {
+					if failed != nil && failed.httpStatus != 0 && !isRoutedFailoverStatus(failed.httpStatus, multiUpstream) {
 						lastCloseReason = "upstream_rejected"
 						lastHTTPStatus, lastErrType, lastErrCode, lastErrMsg = scrubRoutedUpstreamErrorWithBody(failed.httpStatus, failed.errBody)
 						startIdx = len(targets)
+						nonFailoverRejected = true
 						break
+					}
+				}
+				for _, failed := range []*hedgedStreamOutcome{failP, failS} {
+					if nonFailoverRejected || failed == nil {
+						continue
 					}
 					// If a hedged sibling short-circuited on non-failover 4xx and canceled this attempt
 					// while upCtx stayed live, skip recording a spurious failure or breaker strike.
@@ -4401,7 +4405,10 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			break
 		}
 
-		if len(errBody) > 0 && openAIErrorCode(errBody) == "unlimited_capacity_unavailable" {
+		if attemptResp.StatusCode == http.StatusServiceUnavailable &&
+			isUnlimitedTrafficClass(r.Context()) &&
+			len(errBody) > 0 &&
+			openAIErrorCode(errBody) == "unlimited_capacity_unavailable" {
 			// Relay refused under the Unlimited cost ceiling: surface 503 directly
 			// without failing over or penalizing the circuit breaker for standard traffic.
 			hadAnyAttempt = true
@@ -4453,7 +4460,8 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			s.writeFreeAccessRefusal(w, http.StatusTooManyRequests, errCodeFreeModelUnavailable, max(freeRetryAfter, freeAccessRetryAfterUnavailable))
 			return true
 		}
-		if allowWSFailover && confirmedZeroClose && !admitResp.UnlimitedApplied {
+		if allowWSFailover && confirmedZeroClose && !admitResp.UnlimitedApplied &&
+			!(lastCloseReason == "upstream_rejected" && lastHTTPStatus >= 400 && lastHTTPStatus < 500) {
 			return false
 		}
 		demand.markGatewayFailure(lastHTTPStatus, lastErrCode)

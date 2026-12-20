@@ -191,19 +191,19 @@ func TestUnlimitedRoutedContextLengthExceededNotMaskedAs503(t *testing.T) {
 			Type      string `json:"type"`
 			Code      string `json:"code"`
 			Message   string `json:"message"`
-			Retryable bool   `json:"retryable"`
+			Retryable *bool  `json:"retryable"`
 		} `json:"error"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
 		t.Fatalf("unmarshal error body: %v (%s)", err, rec.Body.String())
 	}
-	if env.Error.Type != "invalid_request_error" || env.Error.Code != "context_length_exceeded" || env.Error.Retryable {
+	if env.Error.Type != "invalid_request_error" || env.Error.Code != "context_length_exceeded" || env.Error.Retryable == nil || *env.Error.Retryable {
 		t.Fatalf("unexpected error envelope: %+v", env.Error)
 	}
 	if env.Error.Message != "This model's maximum context length is 1000000 tokens." {
 		t.Fatalf("unexpected error message: %q", env.Error.Message)
 	}
-	if srv.routerBackend.breakerOpen(upstreamSrv.URL, time.Now().UTC()) {
+	if srv.routerBackend.breakerOpen(upstreamSrv.URL, srv.now().UTC()) {
 		t.Fatal("400 context_length_exceeded must not trip target breaker")
 	}
 	mu.Lock()
@@ -419,5 +419,139 @@ func TestHedgedStream400ContextLengthExceededPreserved(t *testing.T) {
 	}
 	if !strings.Contains(rec.Body.String(), "This model's maximum context length is 262144 tokens.") {
 		t.Fatalf("expected canonical token limit message, got %s", rec.Body.String())
+	}
+}
+
+func TestRouted400WithUnlimitedCapacityCodeStays400(t *testing.T) {
+	for _, unlimited := range []bool{false, true} {
+		name := "standard"
+		if unlimited {
+			name = "unlimited"
+		}
+		t.Run(name, func(t *testing.T) {
+			upstreamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = io.WriteString(w, `{"error":{"code":"unlimited_capacity_unavailable","message":"spoofed"}}`)
+			}))
+			defer upstreamSrv.Close()
+
+			coordSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/poolz":
+					writeJSON(w, http.StatusOK, map[string]any{"pool": []any{}})
+				case routedBillingAdmitPath:
+					var req routedBillingAdmitRequest
+					_ = json.NewDecoder(r.Body).Decode(&req)
+					bound := int64(1000)
+					if unlimited {
+						bound = 0
+					}
+					writeJSON(w, http.StatusOK, routedBillingAdmitResponse{
+						HoldID: "hold-" + req.RequestID, AccountID: req.AccountID, RequestID: req.RequestID,
+						Model: req.Model, Funding: "prepaid", Day: req.Day, BoundCredits: bound, UnlimitedApplied: unlimited,
+					})
+				case routedBillingClosePath:
+					writeJSON(w, http.StatusOK, map[string]any{"settled": true, "charged_credits": 0})
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer coordSrv.Close()
+
+			model := paygTestModel
+			if unlimited {
+				model = unlimitedTestModel
+			}
+			h, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(c *config.Config) {
+				c.Coordinator.BuyerURL = coordSrv.URL
+				c.Coordinator.OperatorURL = coordSrv.URL
+				c.Coordinator.ServiceToken = "svc-tok"
+				c.Settlement.JournalRecoveryGraceSeconds = 10
+				c.Quotas.AccountConcurrency = 8
+				c.RouterBackend = config.RouterBackendConfig{
+					Enabled: true, BaseURL: upstreamSrv.URL, APIKey: "sk-up", TimeoutSeconds: 10,
+					MaxConcurrency: 16, PerModelConcurrency: 8, CacheKeySecret: "spoofed-400-secret",
+					Models: []config.RouterBackendModelConfig{
+						{ID: model, UpstreamID: model, ContextWindow: 128000, MaxOutputTokens: 4096, BaseURL: upstreamSrv.URL, APIKey: "sk-up"},
+					},
+				}
+			}, func(*Server) {})
+			key := createAccountAndKey(t, store, cfg, "acct_spoofed_400_"+name)
+
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"`+model+`","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`))
+			req.Header.Set("Authorization", "Bearer "+key)
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+
+			if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "routed_backend_error") {
+				t.Fatalf("got status=%d body=%s, want 400 routed_backend_error", rec.Code, rec.Body.String())
+			}
+			if strings.Contains(rec.Body.String(), "unlimited_capacity_unavailable") {
+				t.Fatalf("must not treat 400 as unlimited_capacity_unavailable: %s", rec.Body.String())
+			}
+		})
+	}
+}
+
+func TestAllowWSFailoverDoesNotSpill400ContextLengthExceeded(t *testing.T) {
+	upstreamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = io.WriteString(w, `{"error":{"message":"This model's maximum context length is 128000 tokens. Too long.","code":"context_length_exceeded"}}`)
+	}))
+	defer upstreamSrv.Close()
+
+	var wsDispatched int
+	coordSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/poolz":
+			writeJSON(w, http.StatusOK, map[string]any{"pool": []any{}})
+		case "/internal/dispatch":
+			wsDispatched++
+			w.WriteHeader(http.StatusServiceUnavailable)
+		case routedBillingAdmitPath:
+			var req routedBillingAdmitRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			writeJSON(w, http.StatusOK, routedBillingAdmitResponse{
+				HoldID: "hold-" + req.RequestID, AccountID: req.AccountID, RequestID: req.RequestID,
+				Model: req.Model, Funding: "prepaid", Day: req.Day, BoundCredits: 1000,
+			})
+		case routedBillingClosePath:
+			writeJSON(w, http.StatusOK, map[string]any{"settled": true, "charged_credits": 0})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer coordSrv.Close()
+
+	h, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(c *config.Config) {
+		c.Coordinator.BuyerURL = coordSrv.URL
+		c.Coordinator.OperatorURL = coordSrv.URL
+		c.Coordinator.ServiceToken = "svc-tok"
+		c.Settlement.JournalRecoveryGraceSeconds = 10
+		c.Quotas.AccountConcurrency = 8
+		c.RouterBackend = config.RouterBackendConfig{
+			Enabled: true, BaseURL: upstreamSrv.URL, APIKey: "sk-up", TimeoutSeconds: 10,
+			MaxConcurrency: 16, PerModelConcurrency: 8, CacheKeySecret: "spillover-400-secret",
+			Models: []config.RouterBackendModelConfig{
+				{ID: paygTestModel, UpstreamID: paygTestModel, ContextWindow: 128000, MaxOutputTokens: 4096, AllowSpillover: true, BaseURL: upstreamSrv.URL, APIKey: "sk-up"},
+			},
+		}
+	}, func(*Server) {})
+	key := createAccountAndKey(t, store, cfg, "acct_spill_400")
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"`+paygTestModel+`","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Authorization", "Bearer "+key)
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	if wsDispatched != 0 {
+		t.Fatalf("expected 0 WS dispatches on deterministic 400, got %d", wsDispatched)
+	}
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "context_length_exceeded") {
+		t.Fatalf("got status=%d body=%s, want 400 context_length_exceeded", rec.Code, rec.Body.String())
 	}
 }

@@ -202,6 +202,17 @@ func newRoutedBillingHandler(ctx context.Context, cfg *config.Config, store *bil
 // treasury nonces whenever it is configured: the S2S submit/fail routes and
 // self_submit withdrawals are refused so no caller-supplied nonce or hash can
 // gate or wedge the treasury.
+// Compile-time check that both production routedbilling stores satisfy the
+// async paced-refusal flusher interface (so telemetry can never silently no-op).
+var (
+	_ interface {
+		FlushUnlimitedPacedRefusals(context.Context, []billing.UnlimitedPacedBatchEntry, time.Time) error
+	} = (*billing.Store)(nil)
+	_ interface {
+		FlushUnlimitedPacedRefusals(context.Context, []billing.UnlimitedPacedBatchEntry, time.Time) error
+	} = workerOwnedSellerLedger{}
+)
+
 func sellerLedgerForRoutes(cfg *config.Config, store *billing.Store) routedbilling.Store {
 	if cfg.Payout.SellerWorker.Enabled {
 		return workerOwnedSellerLedger{store}

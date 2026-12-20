@@ -148,6 +148,7 @@ func (s *Service) FlushPacedRefusals(ctx context.Context) error {
 	}
 	flusher, ok := s.store.(unlimitedPacedFlusher)
 	if !ok {
+		s.cfg.Logger.Warn().Int("buckets", len(buf)).Msg("unlimited paced refusal store does not implement FlushUnlimitedPacedRefusals; telemetry dropped")
 		return nil
 	}
 	const flushChunkSize = 256

@@ -19,8 +19,8 @@ func TestPlansRoutedOnlyFleetHotPathAndDigestParity(t *testing.T) {
 	}
 	var doc struct {
 		Rewards struct {
-			GlobalMultiplier float64                 `yaml:"global_multiplier"`
-			ProviderShare    float64                 `yaml:"provider_share"`
+			GlobalMultiplier float64                  `yaml:"global_multiplier"`
+			ProviderShare    float64                  `yaml:"provider_share"`
 			RateCard         map[string]RateCardEntry `yaml:"rate_card"`
 		} `yaml:"rewards"`
 		Billing struct {

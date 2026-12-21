@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -178,6 +179,9 @@ func StartGeneration(ctx context.Context, dbPath string) (id Identity, renewed b
 		// application_id is a signed 32-bit header field; keep it positive.
 		id.Epoch = binary.BigEndian.Uint32(b[:]) & 0x7fffffff
 	}
+	if id.Generation == math.MaxUint64 {
+		return Identity{}, false, errors.New("replica: source generation overflow")
+	}
 	id.Generation++
 	// Database first: if the file write then fails, the two disagree and
 	// the next start makes a new ID (refused by standbys), never a reuse.
@@ -192,9 +196,19 @@ func StartGeneration(ctx context.Context, dbPath string) (id Identity, renewed b
 
 // lockCopy takes the exclusive lock of the copy at path, without waiting.
 func lockCopy(path string) (func(), error) {
-	f, err := os.OpenFile(path+MarkerSuffix+".lock", os.O_RDWR|os.O_CREATE, 0o600)
+	lockPath := path + MarkerSuffix + ".lock"
+	f, err := os.OpenFile(lockPath, os.O_RDWR|os.O_CREATE|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0o600)
 	if err != nil {
 		return nil, err
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, fmt.Errorf("replica: lock file %s must be a regular file", lockPath)
 	}
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		_ = f.Close()

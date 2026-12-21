@@ -112,6 +112,55 @@ func (sr *sellerRouting) enqueue(op func()) {
 	sr.mu.Unlock()
 }
 
+// flush waits until all operations enqueued before this call have completed
+// (or ctx expires). Safe to call on a nil receiver.
+func (sr *sellerRouting) flush(ctx context.Context) error {
+	if sr == nil {
+		return nil
+	}
+	sr.mu.Lock()
+	if sr.stopped || sr.ops == nil {
+		done := sr.done
+		sr.mu.Unlock()
+		if done != nil {
+			select {
+			case <-done:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		// Wait for any inline late write started after sr.stopped was set.
+		sr.lateMu.Lock()
+		sr.lateMu.Unlock()
+		return nil
+	}
+	done := make(chan struct{})
+	barrier := func() { close(done) }
+	select {
+	case sr.ops <- barrier:
+		sr.mu.Unlock()
+	case <-ctx.Done():
+		sr.mu.Unlock()
+		return ctx.Err()
+	}
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// FlushSellerRouting waits for any queued seller order-book writes on the
+// currently configured seller routing instance to drain (even when the
+// seller_marketplace_off kill switch is active).
+func (s *Server) FlushSellerRouting(ctx context.Context) error {
+	if s == nil || s.routerBackend == nil {
+		return nil
+	}
+	return s.routerBackend.sellerMarketplace().flush(ctx)
+}
+
 // noteNonStreamTimeout reports whether the offer hit the strike limit.
 func (sr *sellerRouting) noteNonStreamTimeout(offerID string, timedOut bool) bool {
 	sr.mu.Lock()

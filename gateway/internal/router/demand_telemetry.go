@@ -596,16 +596,18 @@ func (s *Server) startDemandTelemetryWriter() {
 		return
 	}
 	ch := make(chan storage.DemandEvent, demandQueueCapacity)
+	flushCh := make(chan chan struct{}, 1)
 	done := make(chan struct{})
 	s.demandQueue = ch
+	s.demandFlushCh = flushCh
 	s.demandQueueDone = done
 	s.demandQueueClosed = false
 	s.demandQueueMu.Unlock()
 
-	go s.runDemandTelemetryWriter(ch, done)
+	go s.runDemandTelemetryWriter(ch, flushCh, done)
 }
 
-func (s *Server) runDemandTelemetryWriter(ch <-chan storage.DemandEvent, done chan struct{}) {
+func (s *Server) runDemandTelemetryWriter(ch <-chan storage.DemandEvent, flushCh <-chan chan struct{}, done chan struct{}) {
 	defer close(done)
 	batch := make([]storage.DemandEvent, 0, demandBatchMaxSize)
 	timer := time.NewTimer(demandBatchFlushInterval)
@@ -639,6 +641,25 @@ func (s *Server) runDemandTelemetryWriter(ch <-chan storage.DemandEvent, done ch
 		stopTimer()
 	}
 
+	drainAndFlush := func() {
+		for {
+			select {
+			case ev, ok := <-ch:
+				if !ok {
+					flush()
+					return
+				}
+				batch = append(batch, ev)
+				if len(batch) >= demandBatchMaxSize {
+					flush()
+				}
+			default:
+				flush()
+				return
+			}
+		}
+	}
+
 	for {
 		var timerCh <-chan time.Time
 		if timerActive {
@@ -657,10 +678,53 @@ func (s *Server) runDemandTelemetryWriter(ch <-chan storage.DemandEvent, done ch
 				timer.Reset(demandBatchFlushInterval)
 				timerActive = true
 			}
+		case reply := <-flushCh:
+			drainAndFlush()
+			close(reply)
 		case <-timerCh:
 			timerActive = false
 			flush()
 		}
+	}
+}
+
+// FlushDemandTelemetry forces all currently buffered demand telemetry events
+// to flush to SQLite and waits until the flush finishes or ctx expires.
+func (s *Server) FlushDemandTelemetry(ctx context.Context) error {
+	if s == nil {
+		return nil
+	}
+	s.demandQueueMu.RLock()
+	flushCh := s.demandFlushCh
+	done := s.demandQueueDone
+	closed := s.demandQueueClosed
+	s.demandQueueMu.RUnlock()
+	if flushCh == nil || done == nil {
+		return nil
+	}
+	if closed {
+		select {
+		case <-done:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	reply := make(chan struct{})
+	select {
+	case flushCh <- reply:
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	select {
+	case <-reply:
+		return nil
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 
@@ -718,6 +782,11 @@ func (s *Server) DrainDemandTelemetry(ctx context.Context) {
 }
 
 func (s *Server) pruneDemandTelemetryRetention(ctx context.Context, budget time.Duration) {
+	leave, ok := s.EnterBackgroundWriter()
+	if !ok {
+		return
+	}
+	defer leave()
 	retention := s.demandRetentionWindow()
 	now := s.now()
 	cutoff := now.Add(-retention)

@@ -359,6 +359,10 @@ func startSource(name, path string) (*replica.Source, error) {
 // enabled in the primary's config (even if one failed to open at startup) so
 // standbys can detect config mismatches via GET /peer/v1/databases.
 func startPeerServer(o replicationOptions, sources map[string]*replica.Source, configuredDBs ...string) (*peerServer, error) {
+	return startPeerServerWithStatus(o, sources, nil, configuredDBs...)
+}
+
+func startPeerServerWithStatus(o replicationOptions, sources map[string]*replica.Source, statusFunc func() replica.PeerStatus, configuredDBs ...string) (*peerServer, error) {
 	id, err := o.peerIdentity()
 	if err != nil {
 		return nil, err
@@ -380,6 +384,7 @@ func startPeerServer(o replicationOptions, sources map[string]*replica.Source, c
 		Handler: replica.Handler(sources, replica.HandlerOptions{
 			Configured:   configured,
 			CaddyDataDir: o.CaddyDataDir,
+			StatusFunc:   statusFunc,
 		}),
 		ReadHeaderTimeout: 5 * time.Second, // also bounds the TLS handshake
 		ReadTimeout:       time.Minute,

@@ -54,12 +54,12 @@ func (s *Server) backfillIdentityEmail(ctx context.Context, provider string, ide
 }
 
 // notificationsPaused reports whether buyers are shut out (all-public kill
-// switch or buyer hold), when no refill email should go out.
+// switch, buyer hold, or replication fence), when no refill email should go out.
 func (s *Server) notificationsPaused() bool {
 	s.mu.RLock()
 	allPublic := s.cfg.KillSwitch.AllPublicAPI
 	s.mu.RUnlock()
-	return allPublic || s.buyerHoldActive()
+	return allPublic || s.buyerHoldActive() || s.ReplicationFenced()
 }
 
 // accountHasPaidFunding asks the coordinator whether the account ever paid
@@ -133,6 +133,7 @@ func (s *Server) RunQuotaRefillNotifier(ctx context.Context) {
 	if rs, ok := s.readStore().(notifications.CandidateStore); ok {
 		sched.SetCandidateStore(rs)
 	}
+	sched.SetWriteGuard(s.EnterBackgroundWriter)
 	slog.Info("quota refill email scheduler started", "dry_run", cfg.DryRun,
 		"send_hour_utc", cfg.SendHourUTC, "send_minute_utc", cfg.SendMinuteUTC)
 	sched.Run(ctx)
@@ -192,6 +193,7 @@ func (s *Server) RunUnlimitedTrialNudgeNotifier(ctx context.Context) {
 	runner.SetPrimaryLookup(func(ctx context.Context, accountID string) (notifications.TrialRecipient, error) {
 		return s.lookupUnlimitedTrialRecipient(ctx, accountID, true)
 	})
+	runner.SetWriteGuard(s.EnterBackgroundWriter)
 	slog.Info("unlimited trial nudge poller started",
 		"dry_run", cfg.DryRun,
 		"min_age_minutes", cfg.UnlimitedTrialNudgeMinAgeOrDefault(),

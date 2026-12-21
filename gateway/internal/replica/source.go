@@ -14,6 +14,7 @@ import (
 	"io"
 	"net/url"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -221,11 +222,29 @@ type Source struct {
 	statIncrEnd    time.Time
 	statIncrPasses int
 	inFlight       atomic.Bool
+	fenced         atomic.Bool
 }
 
 // IsBusy reports whether this source is currently serving a pass.
 func (s *Source) IsBusy() bool {
 	return s.inFlight.Load()
+}
+
+// SetFenced marks the source as fenced for a planned handoff. While fenced,
+// serve bypasses HashRest cooldown so the final catch-up pass completes
+// immediately even after heavy write churn.
+func (s *Source) SetFenced(fenced bool) {
+	s.fenced.Store(fenced)
+}
+
+// IsFenced reports whether this source is currently fenced for handoff.
+func (s *Source) IsFenced() bool {
+	return s.fenced.Load()
+}
+
+// Identity returns the source's replication identity.
+func (s *Source) Identity() Identity {
+	return s.id
 }
 
 // HashStats returns the most recent full-hash duration, completion time, and
@@ -248,11 +267,14 @@ func (s *Source) IncrementalStats() (lastDuration time.Duration, lastEnd time.Ti
 // under the given identity (from StartGeneration).
 func NewSource(path string, id Identity) *Source { return &Source{path: path, id: id} }
 
+var readOnlyDSNPathEscaper = strings.NewReplacer("%", "%25", "?", "%3f", "#", "%23")
+
 func readOnlyDSN(path string) string {
 	v := url.Values{}
 	v.Add("mode", "ro")
+	v.Add("_pragma", "query_only(1)")
 	v.Add("_pragma", "busy_timeout=5000")
-	return "file:" + path + "?" + v.Encode()
+	return "file:" + readOnlyDSNPathEscaper.Replace(path) + "?" + v.Encode()
 }
 
 // Serve writes one v1 pass for a follower whose copy has the given block hashes.
@@ -493,7 +515,7 @@ func (s *Source) serve(ctx context.Context, w io.Writer, req SyncRequest, theirs
 	if s.haveCache {
 		wantPageSize = s.cached.PageSize
 	}
-	resting := s.hashTook > 0 && time.Since(s.hashEnd) < min(time.Duration(HashRest)*s.hashTook, MaxHashRest)
+	resting := !s.fenced.Load() && s.hashTook > 0 && time.Since(s.hashEnd) < min(time.Duration(HashRest)*s.hashTook, MaxHashRest)
 	walPath := s.path + "-wal"
 	// Sample WAL anchor strictly BEFORE BeginTx (lagging one commit so any
 	// in-flight fdatasync before walIndexWriteHdr is never skipped).

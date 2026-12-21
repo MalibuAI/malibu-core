@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	"github.com/augstar/macprovider-coordinator/internal/config"
@@ -48,6 +49,7 @@ type HotPathInput struct {
 	HardwareClass                string
 	HardwareClassProviderShares  map[string]float64
 	LongContextPrefillTiers      []config.LongContextPrefillTier
+	MemberPricingApplied         bool
 	SettlementAccountScopeHash   string
 	SettlementPolicyMode         string
 	SettlementPolicyVersion      string
@@ -363,13 +365,14 @@ func (s *Store) writeHotPath(ctx context.Context, reqLogStore *requestlog.Store,
 			}
 		}
 		effectiveShareBps := ResolveProviderShareBps(in.ProviderShareBps, shareOverrides, hwClass)
-		if reqRow.AccountID != "" && !in.PoolManifestRoute && !poolmanifest.IsPoolModelID(in.Model) {
-			if mp, ok, err := s.memberPricingTx(ctx, conn, reqRow.AccountID, NormalizeModelKey(in.Model), in.TSUtc); err != nil {
+		if acctID := strings.TrimSpace(reqRow.AccountID); acctID != "" && !in.PoolManifestRoute && !poolmanifest.IsPoolModelID(in.Model) {
+			if mp, ok, err := s.memberPricingTx(ctx, conn, acctID, NormalizeModelKey(in.Model), in.TSUtc); err != nil {
 				return err
 			} else if ok {
 				if chosenRate, chosenMult, applied := applyMemberPricing(rateEntry, effectiveMultiplierPPM, mp); applied {
 					rateEntry = chosenRate
 					effectiveMultiplierPPM = chosenMult
+					in.MemberPricingApplied = true
 				}
 			}
 		}
@@ -707,6 +710,10 @@ type sqlExecutor interface {
 }
 
 func insertRequestCreditTx(ctx context.Context, db sqlExecutor, in HotPathInput, result BilledRow, source, now string, quarantined bool, quarantineReason string) (int64, error) {
+	var cacheHitRate any
+	if in.MemberPricingApplied {
+		cacheHitRate = result.PromptCacheHitRatePerMtok
+	}
 	res, err := db.ExecContext(ctx, `
 INSERT INTO ledger_request_credits (
     request_id, attempt_n, provider_id, provider_assigned_id, ts_utc, model,
@@ -717,8 +724,9 @@ INSERT INTO ledger_request_credits (
     fault_flag, settlement_account_scope_hash, settlement_policy_mode,
     settlement_policy_version, recovery_source, created_at_utc, quarantined,
     quarantine_reason, requested_privacy_mode, effective_privacy_outcome,
-    positive_verification_excluded, rewards_excluded
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    positive_verification_excluded, rewards_excluded,
+    member_pricing_applied, prompt_cache_hit_rate_per_mtok
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		in.RequestID,
 		in.AttemptN,
 		in.ProviderID,
@@ -752,6 +760,8 @@ INSERT INTO ledger_request_credits (
 		privacyOutcomeOrPlaintext(in.EffectivePrivacyOutcome),
 		boolInt(in.PositiveVerificationExcluded),
 		boolInt(in.RewardsExcluded),
+		boolInt(in.MemberPricingApplied),
+		cacheHitRate,
 	)
 	if err != nil {
 		return 0, err

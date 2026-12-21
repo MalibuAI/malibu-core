@@ -3,6 +3,7 @@ package billing
 import (
 	"context"
 	"fmt"
+	"math/big"
 	"sort"
 	"strings"
 	"time"
@@ -180,14 +181,20 @@ SELECT p.closed_at_utc,
    AND p.status = 'credited'
    AND p.closed_at_utc IS NOT NULL
    AND p.closed_at_utc >= ?
+   AND p.closed_at_utc <= ?
  ORDER BY p.closed_at_utc DESC
  LIMIT ?`
 
 // memberDepositsTx loads the account's paid deposits credited within the
 // look-back window, net of card refunds, leaving out disputed card deposits.
 func memberDepositsTx(ctx context.Context, q allowanceDB, accountID string, now time.Time) ([]memberDeposit, error) {
+	accountID = strings.TrimSpace(accountID)
+	// Add 1s slack on the upper bound so RFC3339Nano whole-second vs sub-second
+	// string ordering never drops a deposit at the exact boundary; memberStatusAt
+	// still enforces !d.at.After(now).
 	since := now.UTC().Add(-memberTierLookback).Format(time.RFC3339Nano)
-	rows, err := q.QueryContext(ctx, memberDepositsQuery, accountID, since, memberTierMaxDeposits)
+	until := now.UTC().Add(time.Second).Format(time.RFC3339Nano)
+	rows, err := q.QueryContext(ctx, memberDepositsQuery, accountID, since, until, memberTierMaxDeposits)
 	if err != nil {
 		return nil, fmt.Errorf("member tiers: deposit lookup: %w", err)
 	}
@@ -374,10 +381,16 @@ func applyMemberPricing(base RateCardEntry, multiplierPPM int64, mp memberPricin
 }
 
 // discountRate keeps keepBps/10000 of rate, rounding down (the member's way),
-// and never below 1 credit for a non-zero rate.
+// and never below 1 credit for a non-zero rate. Uses math/big so large rates
+// never overflow int64.
 func discountRate(rate, keepBps int64) int64 {
 	if rate <= 0 {
 		return rate
 	}
-	return max(rate*keepBps/10_000, 1)
+	v := new(big.Int).Mul(big.NewInt(rate), big.NewInt(keepBps))
+	v.Quo(v, big.NewInt(10_000))
+	if !v.IsInt64() {
+		return rate
+	}
+	return max(v.Int64(), 1)
 }

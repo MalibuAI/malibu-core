@@ -318,6 +318,8 @@ CREATE TABLE IF NOT EXISTS ledger_request_credits (
     effective_privacy_outcome TEXT NOT NULL DEFAULT 'plaintext',
     positive_verification_excluded INTEGER NOT NULL DEFAULT 0 CHECK(positive_verification_excluded IN (0,1)),
     rewards_excluded INTEGER NOT NULL DEFAULT 0 CHECK(rewards_excluded IN (0,1)),
+    member_pricing_applied INTEGER NOT NULL DEFAULT 0 CHECK(member_pricing_applied IN (0,1)),
+    prompt_cache_hit_rate_per_mtok INTEGER NULL CHECK(prompt_cache_hit_rate_per_mtok IS NULL OR prompt_cache_hit_rate_per_mtok >= 0),
     UNIQUE(request_id, attempt_n, provider_id),
     CHECK(usage_source != 'null_error' OR gross_credits = 0)
 );
@@ -1033,6 +1035,8 @@ func (s *Store) ensureLedgerRequestCreditSettlementColumns(ctx context.Context) 
 		{"effective_privacy_outcome", `ALTER TABLE ledger_request_credits ADD COLUMN effective_privacy_outcome TEXT NOT NULL DEFAULT 'plaintext'`},
 		{"positive_verification_excluded", `ALTER TABLE ledger_request_credits ADD COLUMN positive_verification_excluded INTEGER NOT NULL DEFAULT 0 CHECK(positive_verification_excluded IN (0,1))`},
 		{"rewards_excluded", `ALTER TABLE ledger_request_credits ADD COLUMN rewards_excluded INTEGER NOT NULL DEFAULT 0 CHECK(rewards_excluded IN (0,1))`},
+		{"member_pricing_applied", `ALTER TABLE ledger_request_credits ADD COLUMN member_pricing_applied INTEGER NOT NULL DEFAULT 0 CHECK(member_pricing_applied IN (0,1))`},
+		{"prompt_cache_hit_rate_per_mtok", `ALTER TABLE ledger_request_credits ADD COLUMN prompt_cache_hit_rate_per_mtok INTEGER NULL CHECK(prompt_cache_hit_rate_per_mtok IS NULL OR prompt_cache_hit_rate_per_mtok >= 0)`},
 	}
 	for _, col := range add {
 		if cols[col.name] {

@@ -559,8 +559,8 @@ func TestUnlimitedUseBoundCloseReasonsAndEstimates(t *testing.T) {
 		if seenObserved == 0 || seenFault == 0 || seenDynamicFault < 2 {
 			t.Fatalf("AST scan found too few calls: observed=%d fault=%d dynamicFault=%d", seenObserved, seenFault, seenDynamicFault)
 		}
-		if seenDirectVisualObserved != 4 {
-			t.Fatalf("expected closeHoldWithVisualObserved to be called only by the 4 local wrappers, got %d calls", seenDirectVisualObserved)
+		if seenDirectVisualObserved != 3 {
+			t.Fatalf("expected closeHoldWithVisualObserved to be called only by the 3 local wrappers, got %d calls", seenDirectVisualObserved)
 		}
 	})
 }

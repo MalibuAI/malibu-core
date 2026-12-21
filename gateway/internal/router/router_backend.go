@@ -3877,11 +3877,19 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 	closeHold := func(promptTok, cachedTok, compTok int64, useBound bool, reason string) {
 		closeHoldWithVisualObserved(promptTok, cachedTok, compTok, 0, useBound, false, reason)
 	}
-	closeHoldObserved := func(promptTok, cachedTok, compTok int64, reason string) {
-		closeHoldWithVisualObserved(promptTok, cachedTok, compTok, 0, true, true, reason)
-	}
 	closeHoldObservedWithVisual := func(promptTok, cachedTok, compTok, visualTok int64, reason string) {
-		closeHoldWithVisualObserved(promptTok, cachedTok, compTok, visualTok, true, true, reason)
+		observed := admitResp.UnlimitedApplied
+		if !observed {
+			if reason == "completed_without_usage" || reason == "stream_output_exceeded" {
+				promptTok, cachedTok, compTok = promptBound, 0, effectiveMaxTokens
+			} else {
+				promptTok, cachedTok, compTok = 0, 0, 0
+			}
+		}
+		closeHoldWithVisualObserved(promptTok, cachedTok, compTok, visualTok, true, observed, reason)
+	}
+	closeHoldObserved := func(promptTok, cachedTok, compTok int64, reason string) {
+		closeHoldObservedWithVisual(promptTok, cachedTok, compTok, 0, reason)
 	}
 	if clamped {
 		rebuiltBody, rebuiltCustomTools, rebuildErr := buildRoutedRequestPayloadDetailed(rawBody, chat, modelCfg, primaryUpstreamID, effectiveMaxTokens, cacheKey, nativeHints, anthropicCacheSaltFor(subject.CacheScope, cacheKey))

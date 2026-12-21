@@ -859,6 +859,11 @@ UPDATE prepaid_stripe_disputes SET status = ?, updated_at_utc = ? WHERE dispute_
 				return err
 			}
 		}
+		if outcome == "lost" {
+			if err := markStripeDisputePromoClawbacksSettledTx(ctx, conn, paymentIntentID, disputeID, stamp, false); err != nil {
+				return err
+			}
+		}
 		if outcome == "won" {
 			// Absorb any deferred refund slice first (from clawed_back, then
 			// shortfall) so a refund that arrived while the dispute/inquiry was
@@ -894,6 +899,9 @@ UPDATE prepaid_stripe_payments
 			if err := restoreStripePromoOnDisputeWonTx(ctx, conn, disputeID, paymentIntentID, accountID, credited, refunded, now); err != nil {
 				return err
 			}
+			if err := markStripeDisputePromoClawbacksSettledTx(ctx, conn, paymentIntentID, disputeID, stamp, true); err != nil {
+				return err
+			}
 			releaseShortfall := shortfall - keepShortfall
 			// Net restore against already-settled clawback_owed_credits (excluding
 			// remaining open disputes' tentative shortfalls and promo clawbacks) so
@@ -914,12 +922,12 @@ SELECT COALESCE(clawback_owed_credits, 0) FROM prepaid_stripe_customers WHERE ac
 			settledOwed -= offsetFromRestore
 			totalOwedReduction := releaseShortfall + offsetFromRestore
 			var deductFromBalance int64
-			if keepShortfall > 0 && settledOwed > 0 {
+			if restore == 0 && settledOwed > 0 {
 				bal, err := prepaidBalance(ctx, conn, accountID)
 				if err != nil {
-					return fmt.Errorf("prepaid stripe: lookup balance for deferred refund settlement: %w", err)
+					return fmt.Errorf("prepaid stripe: lookup balance for settled clawback netting: %w", err)
 				}
-				deductFromBalance = min(keepShortfall, min(settledOwed, bal.RawUSDCAvailable()))
+				deductFromBalance = min(settledOwed, bal.RawUSDCAvailable())
 				totalOwedReduction += deductFromBalance
 			}
 			if restore > 0 {
@@ -981,6 +989,10 @@ SELECT COALESCE(SUM(rem_owed), 0)
         LEFT JOIN promo_credit_clawback_reversals r ON r.clawback_id = c.id
        WHERE c.account_id = ?
          AND c.reason = 'stripe_dispute'
+         AND NOT EXISTS (
+             SELECT 1 FROM promo_dispute_clawback_settlements s
+              WHERE s.clawback_id = c.id
+         )
          AND EXISTS (
              SELECT 1 FROM prepaid_stripe_disputes d
               WHERE d.account_id = c.account_id

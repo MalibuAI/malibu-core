@@ -1284,9 +1284,6 @@ func TestMemberVerifiedReceiptPrefillTierSurvivesPromptDropAndSIGHUPRemoval(t *t
 	// Hot path starts above 100k tier; receipt billable input is below 100k tier.
 	pp := int64(150_000)
 	cached := int64(1)
-	if svInput.ExpectedUsage.BillableInputTokens > 1 {
-		cached = 1
-	}
 	cp := svInput.ExpectedUsage.BillableOutputTokens
 	row := requestlog.Row{
 		TSUtc: ts, RequestID: svInput.RequestID, AccountID: svInput.AccountScope, Model: model,
@@ -1483,6 +1480,199 @@ func TestStripeInterveningDepositDuringOpenShortfallBothOrders(t *testing.T) {
 				t.Fatalf("%s final balance: %+v, want avail=50M owed=0 frozen=false unblocked", tc.name, bal)
 			}
 		})
+	}
+}
+
+func TestStripeDisputeWonSettlesCrystallizedPromoDebt(t *testing.T) {
+	ctx := context.Background()
+	now := memberDay(1)
+
+	seedGranted := func(t *testing.T, store *Store, acct, cus, pi string, depCredits, minDep, bps, maxBonus, bonusCredits int64) {
+		t.Helper()
+		if _, err := store.CreatePromoCode(ctx, CreatePromoCodeInput{
+			Code: "PRW5", Kind: PromoKindBonusPercent, AppliesTo: PromoAppliesToPaygTopUp,
+			AllowedRails: "stripe_card", BonusBps: bps, MinDepositCredits: minDep, MaxBonusCredits: maxBonus,
+		}, now); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.CreditStripeDeposit(ctx, StripeDepositInput{
+			EventID: "evt_dep_" + pi, EventType: "payment_intent.succeeded", PaymentIntentID: pi,
+			AccountID: acct, StripeCustomerID: cus, Source: "checkout",
+			AmountCredits: depCredits, CardFingerprint: "fp_" + pi, PromoCode: "PRW5",
+		}, now); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.withImmediateTx(ctx, func(conn *sql.Conn) error {
+			if _, err := grantPromoCreditsTx(ctx, conn, acct, promoCreditSourcePromoCode, bonusCredits, "test_grant:"+pi, `{}`, now); err != nil {
+				return err
+			}
+			if _, err := conn.ExecContext(ctx, `UPDATE pending_promo_grants SET status = 'granted' WHERE payment_intent_id = ?`, pi); err != nil {
+				return err
+			}
+			if _, err := conn.ExecContext(ctx, `UPDATE promo_redemptions SET status = 'redeemed' WHERE source_ref = ? AND rail = 'stripe_card'`, pi); err != nil {
+				return err
+			}
+			if _, err := conn.ExecContext(ctx, `UPDATE promo_credit_balances SET spent_credits = ? WHERE account_id = ?`, bonusCredits, acct); err != nil {
+				return err
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("keepShortfall_zero_netDeposit_below_min", func(t *testing.T) {
+		store := newTestStripeBillingStore(t)
+		seedGranted(t, store, "acct_c5a", "cus_c5a", "pi_c5a_1", 20_000_000, 20_000_000, 5000, 10_000_000, 10_000_000)
+
+		if _, err := store.ApplyStripeDisputeCreated(ctx, "evt_c5a_d1", "dp_c5a_1", "pi_c5a_1", 10_000_000, now.Add(time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.ApplyStripeRefund(ctx, "evt_c5a_r1", "pi_c5a_1", 10_000_000, now.Add(2*time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.CreditStripeDeposit(ctx, StripeDepositInput{
+			EventID: "evt_c5a_dep2", EventType: "payment_intent.succeeded", PaymentIntentID: "pi_c5a_2",
+			AccountID: "acct_c5a", StripeCustomerID: "cus_c5a", Source: "checkout", AmountCredits: 20_000_000,
+		}, now.Add(3*time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.ApplyStripeDisputeClosed(ctx, "evt_c5a_c1", "dp_c5a_1", "won", now.Add(4*time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		bal, err := store.PrepaidBalanceFor(ctx, "acct_c5a")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bal.PaidCredits != 20_000_000 || bal.StripeClawbackOwed != 0 || bal.StripeDisputeFrozen || bal.StripeBlocked() {
+			t.Fatalf("case 1 final balance: %+v, want paid=20M owed=0 frozen=false unblocked", bal)
+		}
+	})
+
+	t.Run("keepShortfall_positive_partial_promo_reversal", func(t *testing.T) {
+		store := newTestStripeBillingStore(t)
+		seedGranted(t, store, "acct_c5b", "cus_c5b", "pi_c5b_1", 100_000_000, 10_000_000, 5000, 50_000_000, 50_000_000)
+		if _, err := store.db.ExecContext(ctx, `UPDATE prepaid_balances SET spent_credits = 100000000 WHERE account_id = 'acct_c5b'`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.ApplyStripeDisputeCreated(ctx, "evt_c5b_d1", "dp_c5b_1", "pi_c5b_1", 100_000_000, now.Add(time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.ApplyStripeRefund(ctx, "evt_c5b_r1", "pi_c5b_1", 40_000_000, now.Add(2*time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.CreditStripeDeposit(ctx, StripeDepositInput{
+			EventID: "evt_c5b_dep2", EventType: "payment_intent.succeeded", PaymentIntentID: "pi_c5b_2",
+			AccountID: "acct_c5b", StripeCustomerID: "cus_c5b", Source: "checkout", AmountCredits: 100_000_000,
+		}, now.Add(3*time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.ApplyStripeDisputeClosed(ctx, "evt_c5b_c1", "dp_c5b_1", "won", now.Add(4*time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		bal, err := store.PrepaidBalanceFor(ctx, "acct_c5b")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bal.RawUSDCAvailable() != 40_000_000 || bal.StripeClawbackOwed != 0 || bal.StripeDisputeFrozen || bal.StripeBlocked() {
+			t.Fatalf("case 2 final balance: %+v, want avail=40M owed=0 frozen=false unblocked", bal)
+		}
+	})
+}
+
+func TestStripeSecondDisputeDoesNotRecountSettledPromoClawback(t *testing.T) {
+	ctx := context.Background()
+	now := memberDay(1)
+	store := newTestStripeBillingStore(t)
+
+	if _, err := store.CreatePromoCode(ctx, CreatePromoCodeInput{
+		Code: "PRW5S", Kind: PromoKindBonusPercent, AppliesTo: PromoAppliesToPaygTopUp,
+		AllowedRails: "stripe_card", BonusBps: 5000, MinDepositCredits: 10_000_000, MaxBonusCredits: 50_000_000,
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CreditStripeDeposit(ctx, StripeDepositInput{
+		EventID: "evt_s5_dep1", EventType: "payment_intent.succeeded", PaymentIntentID: "pi_s5_1",
+		AccountID: "acct_s5", StripeCustomerID: "cus_s5", Source: "checkout",
+		AmountCredits: 100_000_000, CardFingerprint: "fp_s5_1", PromoCode: "PRW5S",
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		if _, err := grantPromoCreditsTx(ctx, conn, "acct_s5", promoCreditSourcePromoCode, 50_000_000, "test_grant:pi_s5_1", `{}`, now); err != nil {
+			return err
+		}
+		if _, err := conn.ExecContext(ctx, `UPDATE pending_promo_grants SET status = 'granted' WHERE payment_intent_id = 'pi_s5_1'`); err != nil {
+			return err
+		}
+		if _, err := conn.ExecContext(ctx, `UPDATE promo_redemptions SET status = 'redeemed' WHERE source_ref = 'pi_s5_1' AND rail = 'stripe_card'`); err != nil {
+			return err
+		}
+		if _, err := conn.ExecContext(ctx, `UPDATE promo_credit_balances SET spent_credits = 50000000 WHERE account_id = 'acct_s5'`); err != nil {
+			return err
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(ctx, `UPDATE prepaid_balances SET spent_credits = 100000000 WHERE account_id = 'acct_s5'`); err != nil {
+		t.Fatal(err)
+	}
+	// First dispute + partial refund + win: leaves 20M settled promo + 40M refund = 60M settled owed.
+	if _, err := store.ApplyStripeDisputeCreated(ctx, "evt_s5_d1", "dp_s5_1", "pi_s5_1", 50_000_000, now.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ApplyStripeRefund(ctx, "evt_s5_r1", "pi_s5_1", 40_000_000, now.Add(2*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ApplyStripeDisputeClosed(ctx, "evt_s5_c1", "dp_s5_1", "won", now.Add(3*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	// Deposit pi_2 pays off the 60M settled debt (owed becomes 0).
+	if res, err := store.CreditStripeDeposit(ctx, StripeDepositInput{
+		EventID: "evt_s5_dep2", EventType: "payment_intent.succeeded", PaymentIntentID: "pi_s5_2",
+		AccountID: "acct_s5", StripeCustomerID: "cus_s5", Source: "checkout", AmountCredits: 60_000_000,
+	}, now.Add(4*time.Minute)); err != nil || res.ClawbackOffset != 60_000_000 {
+		t.Fatalf("pi_2 offset=%d err=%v, want 60M", res.ClawbackOffset, err)
+	}
+	// Second dispute opens on pi_1 (30M tentative promo + 10M tentative shortfall = 40M tentative).
+	if _, err := store.ApplyStripeDisputeCreated(ctx, "evt_s5_d2", "dp_s5_2", "pi_s5_1", 10_000_000, now.Add(5*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	// Separate pi_3 (20M) is spent and refunded -> 20M settled debt (total owed=60M: 40M tentative + 20M settled).
+	if _, err := store.CreditStripeDeposit(ctx, StripeDepositInput{
+		EventID: "evt_s5_dep3", EventType: "payment_intent.succeeded", PaymentIntentID: "pi_s5_3",
+		AccountID: "acct_s5", StripeCustomerID: "cus_s5", Source: "checkout", AmountCredits: 20_000_000,
+	}, now.Add(6*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(ctx, `UPDATE prepaid_balances SET spent_credits = spent_credits + 20000000 WHERE account_id = 'acct_s5'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ApplyStripeRefund(ctx, "evt_s5_r3", "pi_s5_3", 20_000_000, now.Add(7*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	// Deposit pi_4 (20M) must offset pi_3's 20M settled debt, NOT be blocked by pi_1's settled c1.rem_owed.
+	res4, err := store.CreditStripeDeposit(ctx, StripeDepositInput{
+		EventID: "evt_s5_dep4", EventType: "payment_intent.succeeded", PaymentIntentID: "pi_s5_4",
+		AccountID: "acct_s5", StripeCustomerID: "cus_s5", Source: "checkout", AmountCredits: 20_000_000,
+	}, now.Add(8*time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res4.ClawbackOffset != 20_000_000 || res4.NetPaidCredits != 0 {
+		t.Fatalf("pi_4 offset=%d net=%d, want 20M/0", res4.ClawbackOffset, res4.NetPaidCredits)
+	}
+	// Winning dp_2 clears the remaining 40M tentative debt cleanly.
+	if _, err := store.ApplyStripeDisputeClosed(ctx, "evt_s5_c2", "dp_s5_2", "won", now.Add(9*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	bal, err := store.PrepaidBalanceFor(ctx, "acct_s5")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bal.RawUSDCAvailable() != 0 || bal.StripeClawbackOwed != 0 || bal.StripeDisputeFrozen || bal.StripeBlocked() {
+		t.Fatalf("final balance: %+v, want avail=0 owed=0 frozen=false unblocked", bal)
 	}
 }
 

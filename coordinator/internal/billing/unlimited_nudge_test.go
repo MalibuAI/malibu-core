@@ -11,7 +11,7 @@ func TestListZeroUsageUnlimitedTrials(t *testing.T) {
 	futureEnd := now.Add(20 * time.Hour).UnixMilli()
 	pastEnd := now.Add(-1 * time.Minute).UnixMilli()
 
-	// Eligible trials (oldest first).
+	// Eligible trials (inserted in order; pagination uses monotonic u.id ASC).
 	ok(t, uSub(s, "acct_old_ok", "sub_old_ok", "cus_1", "trial", "trialing", futureEnd, now.Add(-10*time.Hour)))
 	ok(t, uSub(s, "acct_mid_ok", "sub_mid_ok", "cus_2", "trial", "trialing", futureEnd, now.Add(-3*time.Hour)))
 	// Exact boundary at 2h should be included.
@@ -45,37 +45,84 @@ func TestListZeroUsageUnlimitedTrials(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	got, err := s.ListZeroUsageUnlimitedTrials(ctx, 2*time.Hour, 18*time.Hour, 100, now)
+	got, err := s.ListZeroUsageUnlimitedTrials(ctx, 2*time.Hour, 18*time.Hour, 0, 100, now)
 	ok(t, err)
-	want := []string{"acct_old_ok", "acct_zero_row", "acct_mid_ok", "acct_boundary"}
+	want := []string{"acct_old_ok", "acct_mid_ok", "acct_boundary", "acct_zero_row"}
 	if len(got) != len(want) {
 		t.Fatalf("got %d trials (%+v), want %d (%v)", len(got), got, len(want), want)
 	}
 	for i, w := range want {
-		if got[i].AccountID != w {
-			t.Fatalf("trial[%d] = %q, want %q", i, got[i].AccountID, w)
+		if got[i].AccountID != w || got[i].ID <= 0 {
+			t.Fatalf("trial[%d] = %+v, want %q with id>0", i, got[i], w)
 		}
 	}
 
-	// Limit enforcement.
-	limited, err := s.ListZeroUsageUnlimitedTrials(ctx, 2*time.Hour, 18*time.Hour, 2, now)
+	// Keyset pagination with limit=2 walks all 4 eligible rows with no gaps or duplicates.
+	page1, err := s.ListZeroUsageUnlimitedTrials(ctx, 2*time.Hour, 18*time.Hour, 0, 2, now)
 	ok(t, err)
-	if len(limited) != 2 || limited[0].AccountID != "acct_old_ok" || limited[1].AccountID != "acct_zero_row" {
-		t.Fatalf("limited = %+v, want first 2", limited)
+	if len(page1) != 2 || page1[0].AccountID != "acct_old_ok" || page1[1].AccountID != "acct_mid_ok" {
+		t.Fatalf("page1 = %+v", page1)
+	}
+	page2, err := s.ListZeroUsageUnlimitedTrials(ctx, 2*time.Hour, 18*time.Hour, page1[1].ID, 2, now)
+	ok(t, err)
+	if len(page2) != 2 || page2[0].AccountID != "acct_boundary" || page2[1].AccountID != "acct_zero_row" {
+		t.Fatalf("page2 = %+v", page2)
+	}
+	page3, err := s.ListZeroUsageUnlimitedTrials(ctx, 2*time.Hour, 18*time.Hour, page2[1].ID, 2, now)
+	ok(t, err)
+	if page3 == nil || len(page3) != 0 {
+		t.Fatalf("page3 = %#v, want empty non-nil slice", page3)
 	}
 
 	// Empty slice (non-nil) when window matches nothing.
-	empty, err := s.ListZeroUsageUnlimitedTrials(ctx, 12*time.Hour, 18*time.Hour, 10, now)
+	empty, err := s.ListZeroUsageUnlimitedTrials(ctx, 12*time.Hour, 18*time.Hour, 0, 10, now)
 	ok(t, err)
 	if empty == nil || len(empty) != 0 {
 		t.Fatalf("empty = %#v, want non-nil empty slice", empty)
 	}
 
-	// Invalid window rejected.
-	if _, err := s.ListZeroUsageUnlimitedTrials(ctx, 6*time.Hour, 6*time.Hour, 10, now); !errors.Is(err, ErrPlanInvalidInput) {
-		t.Fatalf("equal window err = %v, want ErrPlanInvalidInput", err)
+	// High minAge (>24h, <=47h59m) is honored instead of silently clamped.
+	ok(t, uSub(s, "acct_25h", "sub_25h", "cus_12", "trial", "trialing", futureEnd, now.Add(-25*time.Hour)))
+	ok(t, uSub(s, "acct_27h", "sub_27h", "cus_13", "trial", "trialing", futureEnd, now.Add(-27*time.Hour)))
+	high, err := s.ListZeroUsageUnlimitedTrials(ctx, 26*time.Hour, 30*time.Hour, 0, 10, now)
+	ok(t, err)
+	if len(high) != 1 || high[0].AccountID != "acct_27h" {
+		t.Fatalf("high window = %+v, want only acct_27h", high)
 	}
-	if _, err := s.ListZeroUsageUnlimitedTrials(ctx, 8*time.Hour, 4*time.Hour, 10, now); !errors.Is(err, ErrPlanInvalidInput) {
-		t.Fatalf("inverted window err = %v, want ErrPlanInvalidInput", err)
+
+	// Invalid inputs rejected (never silently clamped).
+	for name, fn := range map[string]func() error{
+		"negative afterID": func() error {
+			_, e := s.ListZeroUsageUnlimitedTrials(ctx, 2*time.Hour, 18*time.Hour, -1, 10, now)
+			return e
+		},
+		"negative minAge": func() error {
+			_, e := s.ListZeroUsageUnlimitedTrials(ctx, -time.Hour, 18*time.Hour, 0, 10, now)
+			return e
+		},
+		"minAge too low": func() error {
+			_, e := s.ListZeroUsageUnlimitedTrials(ctx, 4*time.Minute, 18*time.Hour, 0, 10, now)
+			return e
+		},
+		"minAge too high": func() error {
+			_, e := s.ListZeroUsageUnlimitedTrials(ctx, 48*time.Hour, 48*time.Hour, 0, 10, now)
+			return e
+		},
+		"maxAge too high": func() error {
+			_, e := s.ListZeroUsageUnlimitedTrials(ctx, 2*time.Hour, 49*time.Hour, 0, 10, now)
+			return e
+		},
+		"equal window": func() error {
+			_, e := s.ListZeroUsageUnlimitedTrials(ctx, 6*time.Hour, 6*time.Hour, 0, 10, now)
+			return e
+		},
+		"inverted window": func() error {
+			_, e := s.ListZeroUsageUnlimitedTrials(ctx, 8*time.Hour, 4*time.Hour, 0, 10, now)
+			return e
+		},
+	} {
+		if err := fn(); !errors.Is(err, ErrPlanInvalidInput) {
+			t.Errorf("%s: got %v, want ErrPlanInvalidInput", name, err)
+		}
 	}
 }

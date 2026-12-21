@@ -43,7 +43,7 @@ func TestNotificationsUnsubscribeGetConfirmsAndPostUnsubscribes(t *testing.T) {
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/notifications/unsubscribe?token="+token, nil))
 	body := rec.Body.String()
-	if rec.Code != http.StatusOK || !strings.Contains(body, "Stop daily free-quota emails?") || !strings.Contains(body, `<form method="post" action="/v1/notifications/unsubscribe?token=`) {
+	if rec.Code != http.StatusOK || !strings.Contains(body, "Stop Malibu email reminders?") || !strings.Contains(body, `<form method="post" action="/v1/notifications/unsubscribe?token=`) {
 		t.Fatalf("GET status=%d body=%s", rec.Code, body)
 	}
 	if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/html") {
@@ -274,5 +274,63 @@ func TestNotificationsUnsubscribeWorksDuringPause(t *testing.T) {
 				t.Fatalf("settings route during pause status=%d", other.Code)
 			}
 		})
+	}
+}
+
+func TestFetchZeroUsageUnlimitedTrialsAndRecipientLookup(t *testing.T) {
+	var gotPath, gotQuery, gotAuth string
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		gotPath = r.URL.Path
+		gotQuery = r.URL.RawQuery
+		gotAuth = r.Header.Get("Authorization")
+		return responseWithBody(http.StatusOK, http.Header{"Content-Type": []string{"application/json"}}, `{"object":"list","trials":[{"id":42,"account_id":"acct_1","stripe_subscription_id":"sub_1","created_at_utc":"2026-12-21T10:00:00Z","trial_end_ms":1799000000000}]}`), nil
+	})}
+	_, store, _, cfg := newTestHarness(t, fakeOAuth{})
+	s := New(cfg, store, fakeOAuth{}, WithNow(fixedNow), WithHTTPClient(client))
+
+	trials, err := s.fetchZeroUsageUnlimitedTrials(context.Background(), 120, 1080, 10, 100)
+	if err != nil {
+		t.Fatalf("fetch err=%v", err)
+	}
+	if gotPath != "/internal/plans/unlimited/zero-usage-trials" || !strings.Contains(gotQuery, "after_id=10") || !strings.HasPrefix(gotAuth, "Bearer ") {
+		t.Fatalf("unexpected request: path=%q query=%q auth=%q", gotPath, gotQuery, gotAuth)
+	}
+	if len(trials) != 1 || trials[0].ID != 42 || trials[0].AccountID != "acct_1" {
+		t.Fatalf("trials = %+v", trials)
+	}
+
+	// Non-200 status returns error cleanly.
+	errClient := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return responseWithBody(http.StatusBadGateway, http.Header{}, `boom`), nil
+	})}
+	sErr := New(cfg, store, fakeOAuth{}, WithNow(fixedNow), WithHTTPClient(errClient))
+	if _, err := sErr.fetchZeroUsageUnlimitedTrials(context.Background(), 120, 1080, 0, 100); err == nil {
+		t.Fatal("expected error on 502")
+	}
+
+	// Missing account -> ineligible, no error.
+	ctx := context.Background()
+	if rec, err := s.lookupUnlimitedTrialRecipient(ctx, "acct_missing", true); err != nil || rec.Eligible {
+		t.Fatalf("missing=%+v err=%v", rec, err)
+	}
+
+	// Active account with GitHub deliverable email -> eligible.
+	if err := store.CreateAccount(ctx, storage.Account{AccountID: "acct_nudge_ok", Status: "active", QuotaClass: "default", ConcurrencyClass: "default", CreatedAt: fixedNow()}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.AddAccountIdentity(ctx, storage.AccountIdentity{AccountID: "acct_nudge_ok", Provider: "github", ProviderUserID: "u1", Email: "dev@example.com", CreatedAt: fixedNow()}); err != nil {
+		t.Fatal(err)
+	}
+	rec, err := s.lookupUnlimitedTrialRecipient(ctx, "acct_nudge_ok", true)
+	if err != nil || !rec.Eligible || rec.Email != "dev@example.com" {
+		t.Fatalf("eligible=%+v err=%v", rec, err)
+	}
+
+	// Unsubscribed -> ineligible.
+	if err := store.SetQuotaRefillEnabled(ctx, "acct_nudge_ok", false, fixedNow()); err != nil {
+		t.Fatal(err)
+	}
+	if rec, err := s.lookupUnlimitedTrialRecipient(ctx, "acct_nudge_ok", true); err != nil || rec.Eligible {
+		t.Fatalf("unsubscribed=%+v err=%v", rec, err)
 	}
 }

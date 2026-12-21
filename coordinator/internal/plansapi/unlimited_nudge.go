@@ -69,11 +69,17 @@ func NewUnlimitedNudgeHandler(deps UnlimitedNudgeDeps) http.Handler {
 			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_limit", "limit must be an integer between 1 and 500")
 			return
 		}
+		afterID, ok := parseInt64QueryParam(q.Get("after_id"), 0)
+		if !ok || afterID < 0 {
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_after_id", "after_id must be a non-negative integer")
+			return
+		}
 
 		trials, err := deps.Store.ListZeroUsageUnlimitedTrials(
 			r.Context(),
 			time.Duration(minAgeMin)*time.Minute,
 			time.Duration(maxAgeMin)*time.Minute,
+			afterID,
 			limit,
 			deps.Now().UTC(),
 		)
@@ -94,6 +100,17 @@ func parseIntQueryParam(raw string, def int) (int, bool) {
 		return def, true
 	}
 	v, err := strconv.Atoi(raw)
+	if err != nil {
+		return 0, false
+	}
+	return v, true
+}
+
+func parseInt64QueryParam(raw string, def int64) (int64, bool) {
+	if raw == "" {
+		return def, true
+	}
+	v, err := strconv.ParseInt(raw, 10, 64)
 	if err != nil {
 		return 0, false
 	}

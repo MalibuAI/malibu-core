@@ -58,6 +58,8 @@ func TestUnlimitedNudgeHandler(t *testing.T) {
 		"?limit=0",
 		"?limit=501",
 		"?limit=nope",
+		"?after_id=-1",
+		"?after_id=abc",
 	} {
 		if rec := do(http.MethodGet, UnlimitedZeroUsageTrialsPath+bad, token); rec.Code != http.StatusBadRequest {
 			t.Fatalf("%s: got %d, want 400", bad, rec.Code)
@@ -101,7 +103,26 @@ func TestUnlimitedNudgeHandler(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
 		t.Fatal(err)
 	}
-	if len(out.Trials) != 1 || out.Trials[0].AccountID != "acct_nudge_1" || out.Trials[0].StripeSubscriptionID != "sub_nudge_1" {
+	if len(out.Trials) != 1 || out.Trials[0].ID <= 0 || out.Trials[0].AccountID != "acct_nudge_1" || out.Trials[0].StripeSubscriptionID != "sub_nudge_1" {
 		t.Fatalf("populated response = %+v", out)
 	}
+	// Cursor past the row returns empty slice.
+	rec = do(http.MethodGet, UnlimitedZeroUsageTrialsPath+"?after_id="+jsonNumber(out.Trials[0].ID), token)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("after_id GET: got %d body=%s", rec.Code, rec.Body.String())
+	}
+	var afterOut struct {
+		Trials []billing.UnlimitedZeroUsageTrial `json:"trials"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &afterOut); err != nil {
+		t.Fatal(err)
+	}
+	if afterOut.Trials == nil || len(afterOut.Trials) != 0 {
+		t.Fatalf("after_id response = %#v, want empty non-nil slice", afterOut.Trials)
+	}
+}
+
+func jsonNumber(v int64) string {
+	b, _ := json.Marshal(v)
+	return string(b)
 }

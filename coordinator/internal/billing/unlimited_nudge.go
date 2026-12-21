@@ -10,8 +10,8 @@ const (
 	defaultUnlimitedNudgeMinAge = 2 * time.Hour
 	defaultUnlimitedNudgeMaxAge = 18 * time.Hour
 	minUnlimitedNudgeMinAge     = 5 * time.Minute
-	maxUnlimitedNudgeMinAge     = 24 * time.Hour
 	maxUnlimitedNudgeMaxAge     = 48 * time.Hour
+	maxUnlimitedNudgeMinAge     = maxUnlimitedNudgeMaxAge - time.Minute
 	defaultUnlimitedNudgeLimit  = 100
 	maxUnlimitedNudgeLimit      = 500
 )
@@ -19,6 +19,7 @@ const (
 // UnlimitedZeroUsageTrial is an active, non-canceled Unlimited Plan trial
 // with zero recorded Unlimited API requests inside the nudge age window.
 type UnlimitedZeroUsageTrial struct {
+	ID                   int64  `json:"id"`
 	AccountID            string `json:"account_id"`
 	StripeSubscriptionID string `json:"stripe_subscription_id"`
 	CreatedAtUTC         string `json:"created_at_utc"`
@@ -26,27 +27,26 @@ type UnlimitedZeroUsageTrial struct {
 }
 
 // ListZeroUsageUnlimitedTrials returns active, non-canceled Unlimited Plan
-// trials aged [minAge, maxAge] relative to now that have zero rows in
-// unlimited_usage with requests > 0. Queries the read-only handle when present
+// trials with u.id > afterID aged [minAge, maxAge] relative to now that have
+// zero rows in unlimited_usage with requests > 0. Rows are ordered
+// monotonically by u.id ASC for stable keyset pagination (avoiding RFC3339Nano
+// sub-second string sort inversion). Queries the read-only handle when present
 // so it stays off the writer lock.
-func (s *Store) ListZeroUsageUnlimitedTrials(ctx context.Context, minAge, maxAge time.Duration, limit int, now time.Time) ([]UnlimitedZeroUsageTrial, error) {
-	if minAge <= 0 {
+func (s *Store) ListZeroUsageUnlimitedTrials(ctx context.Context, minAge, maxAge time.Duration, afterID int64, limit int, now time.Time) ([]UnlimitedZeroUsageTrial, error) {
+	if afterID < 0 {
+		return nil, fmt.Errorf("%w: afterID must be non-negative", ErrPlanInvalidInput)
+	}
+	if minAge == 0 {
 		minAge = defaultUnlimitedNudgeMinAge
 	}
-	if minAge < minUnlimitedNudgeMinAge {
-		minAge = minUnlimitedNudgeMinAge
+	if minAge < minUnlimitedNudgeMinAge || minAge > maxUnlimitedNudgeMinAge {
+		return nil, fmt.Errorf("%w: minAge must be between %s and %s", ErrPlanInvalidInput, minUnlimitedNudgeMinAge, maxUnlimitedNudgeMinAge)
 	}
-	if minAge > maxUnlimitedNudgeMinAge {
-		minAge = maxUnlimitedNudgeMinAge
-	}
-	if maxAge <= 0 {
+	if maxAge == 0 {
 		maxAge = defaultUnlimitedNudgeMaxAge
 	}
-	if maxAge > maxUnlimitedNudgeMaxAge {
-		maxAge = maxUnlimitedNudgeMaxAge
-	}
-	if maxAge <= minAge {
-		return nil, fmt.Errorf("%w: maxAge must exceed minAge", ErrPlanInvalidInput)
+	if maxAge <= minAge || maxAge > maxUnlimitedNudgeMaxAge {
+		return nil, fmt.Errorf("%w: maxAge must exceed minAge and be at most %s", ErrPlanInvalidInput, maxUnlimitedNudgeMaxAge)
 	}
 	if limit <= 0 {
 		limit = defaultUnlimitedNudgeLimit
@@ -57,9 +57,10 @@ func (s *Store) ListZeroUsageUnlimitedTrials(ctx context.Context, minAge, maxAge
 
 	nowUTC := now.UTC()
 	rows, err := s.reader().QueryContext(ctx, `
-		SELECT u.account_id, u.stripe_subscription_id, u.created_at_utc, u.trial_end_ms
+		SELECT u.id, u.account_id, u.stripe_subscription_id, u.created_at_utc, u.trial_end_ms
 		  FROM unlimited_subscriptions u
-		 WHERE u.mode = 'trial'
+		 WHERE u.id > ?
+		   AND u.mode = 'trial'
 		   AND u.status = 'trialing'
 		   AND u.cancel_at_period_end = 0
 		   AND u.trial_end_ms > ?
@@ -67,7 +68,8 @@ func (s *Store) ListZeroUsageUnlimitedTrials(ctx context.Context, minAge, maxAge
 		       SELECT 1 FROM unlimited_usage uu
 		        WHERE uu.account_id = u.account_id AND uu.requests > 0
 		   )
-		 ORDER BY u.created_at_utc ASC`,
+		 ORDER BY u.id ASC`,
+		afterID,
 		nowUTC.UnixMilli(),
 	)
 	if err != nil {
@@ -78,7 +80,7 @@ func (s *Store) ListZeroUsageUnlimitedTrials(ctx context.Context, minAge, maxAge
 	out := []UnlimitedZeroUsageTrial{}
 	for rows.Next() {
 		var row UnlimitedZeroUsageTrial
-		if err := rows.Scan(&row.AccountID, &row.StripeSubscriptionID, &row.CreatedAtUTC, &row.TrialEndMs); err != nil {
+		if err := rows.Scan(&row.ID, &row.AccountID, &row.StripeSubscriptionID, &row.CreatedAtUTC, &row.TrialEndMs); err != nil {
 			return nil, fmt.Errorf("unlimited nudge: scan zero-usage trial: %w", err)
 		}
 		createdAt, err := time.Parse(unlimTSFmt, row.CreatedAtUTC)

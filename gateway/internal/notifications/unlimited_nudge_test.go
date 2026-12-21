@@ -13,8 +13,11 @@ import (
 )
 
 type fakeNudgeStore struct {
-	claimed map[string]bool
-	results []string
+	claimed    map[string]bool
+	results    []string
+	attempts   int
+	finishErr  error
+	finishCtxC bool
 }
 
 func newFakeNudgeStore() *fakeNudgeStore {
@@ -30,9 +33,20 @@ func (f *fakeNudgeStore) ClaimEmailNotification(_ context.Context, accountID, te
 	return true, nil
 }
 
-func (f *fakeNudgeStore) FinishEmailNotification(_ context.Context, accountID, template, dayUTC, status, msgID string, _ time.Time) error {
+func (f *fakeNudgeStore) FinishEmailNotification(ctx context.Context, accountID, template, dayUTC, status, msgID string, _ time.Time) error {
+	if ctx.Err() != nil {
+		f.finishCtxC = true
+		return ctx.Err()
+	}
+	if status == storage.EmailStatusSent || status == storage.EmailStatusFailed {
+		f.attempts++
+	}
 	f.results = append(f.results, fmt.Sprintf("%s|%s|%s|%s|%s", accountID, template, dayUTC, status, msgID))
-	return nil
+	return f.finishErr
+}
+
+func (f *fakeNudgeStore) CountEmailNotificationAttempts(_ context.Context, _, _ string) (int, error) {
+	return f.attempts, nil
 }
 
 type fakeNudgeSender struct {
@@ -99,14 +113,14 @@ func TestUnlimitedNudgeRunnerSendAndMidnightRollover(t *testing.T) {
 		t.Fatal(err)
 	}
 	trials := []ZeroUsageTrial{
-		{AccountID: "acct_1", StripeSubscriptionID: "sub_1", CreatedAtUTC: created, TrialEndMs: now.Add(22 * time.Hour).UnixMilli()},
+		{ID: 1, AccountID: "acct_1", StripeSubscriptionID: "sub_1", CreatedAtUTC: created, TrialEndMs: now.Add(22 * time.Hour).UnixMilli()},
 	}
 	runner, err := NewUnlimitedNudgeRunner(
 		testNudgeConfig(false),
 		store,
 		sender,
 		signer,
-		func(context.Context, int, int, int) ([]ZeroUsageTrial, error) { return trials, nil },
+		func(context.Context, int, int, int64, int) ([]ZeroUsageTrial, error) { return trials, nil },
 		func(_ context.Context, acct string) (TrialRecipient, error) {
 			return TrialRecipient{Email: acct + "@example.com", Eligible: true}, nil
 		},
@@ -117,7 +131,6 @@ func TestUnlimitedNudgeRunnerSendAndMidnightRollover(t *testing.T) {
 	}
 	runner.SetClock(func() time.Time { return now }, func(context.Context, time.Duration) error { return nil })
 
-	// First pass sends and logs under the trial creation UTC day (2026-12-21).
 	res1, err := runner.RunOnce(context.Background())
 	if err != nil || res1.Sent != 1 || res1.AlreadyClaimed != 0 {
 		t.Fatalf("pass1 res=%+v err=%v", res1, err)
@@ -129,7 +142,6 @@ func TestUnlimitedNudgeRunnerSendAndMidnightRollover(t *testing.T) {
 		t.Fatalf("results = %+v", store.results)
 	}
 
-	// Second pass after advancing clock keeps the same dayUTC (2026-12-21) -> no duplicate.
 	now = now.Add(1 * time.Hour)
 	res2, err := runner.RunOnce(context.Background())
 	if err != nil || res2.Sent != 0 || res2.AlreadyClaimed != 1 {
@@ -140,7 +152,64 @@ func TestUnlimitedNudgeRunnerSendAndMidnightRollover(t *testing.T) {
 	}
 }
 
-func TestUnlimitedNudgeRunnerFiltersDryRunPausedAndStop(t *testing.T) {
+func TestUnlimitedNudgeRunnerPaginationNoStarvation(t *testing.T) {
+	now := time.Date(2026, 12, 21, 15, 0, 0, 0, time.UTC)
+	created := now.Add(-3 * time.Hour).Format(time.RFC3339Nano)
+	signer, err := NewTokenSigner(strings.Repeat("s", 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 101 zero-usage trials: the first 100 are already claimed, #101 is new.
+	all := make([]ZeroUsageTrial, 101)
+	store := newFakeNudgeStore()
+	for i := 0; i < 101; i++ {
+		id := int64(i + 1)
+		acct := fmt.Sprintf("acct_%d", id)
+		all[i] = ZeroUsageTrial{ID: id, AccountID: acct, StripeSubscriptionID: fmt.Sprintf("sub_%d", id), CreatedAtUTC: created}
+		if i < 100 {
+			store.claimed[acct+"|"+storage.EmailTemplateUnlimitedTrialNudge+"|2026-12-21"] = true
+		}
+	}
+	var seenAfter []int64
+	fetcher := func(_ context.Context, _, _ int, afterID int64, limit int) ([]ZeroUsageTrial, error) {
+		seenAfter = append(seenAfter, afterID)
+		var page []ZeroUsageTrial
+		for _, tr := range all {
+			if tr.ID > afterID {
+				page = append(page, tr)
+				if len(page) == limit {
+					break
+				}
+			}
+		}
+		return page, nil
+	}
+	sender := &fakeNudgeSender{}
+	runner, err := NewUnlimitedNudgeRunner(testNudgeConfig(false), store, sender, signer, fetcher,
+		func(_ context.Context, acct string) (TrialRecipient, error) {
+			return TrialRecipient{Email: acct + "@example.com", Eligible: true}, nil
+		}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runner.SetClock(func() time.Time { return now }, func(context.Context, time.Duration) error { return nil })
+
+	res, err := runner.RunOnce(context.Background())
+	if err != nil {
+		t.Fatalf("unexpected err: %v", err)
+	}
+	if res.Trials != 101 || res.AlreadyClaimed != 100 || res.Sent != 1 {
+		t.Fatalf("res = %+v, want 101 trials, 100 already claimed, 1 sent", res)
+	}
+	if len(seenAfter) != 2 || seenAfter[0] != 0 || seenAfter[1] != 100 {
+		t.Fatalf("seenAfter = %v, want [0 100]", seenAfter)
+	}
+	if len(sender.sent) != 1 || sender.sent[0].To != "acct_101@example.com" {
+		t.Fatalf("sent = %+v, want acct_101", sender.sent)
+	}
+}
+
+func TestUnlimitedNudgeRunnerFiltersDryRunPausedCapRecheckAndStop(t *testing.T) {
 	now := time.Date(2026, 12, 21, 15, 0, 0, 0, time.UTC)
 	created := now.Add(-3 * time.Hour).Format(time.RFC3339Nano)
 	signer, err := NewTokenSigner(strings.Repeat("s", 32))
@@ -148,9 +217,9 @@ func TestUnlimitedNudgeRunnerFiltersDryRunPausedAndStop(t *testing.T) {
 		t.Fatal(err)
 	}
 	trials := []ZeroUsageTrial{
-		{AccountID: "acct_unsub", StripeSubscriptionID: "sub_u", CreatedAtUTC: created},
-		{AccountID: "acct_noreply", StripeSubscriptionID: "sub_n", CreatedAtUTC: created},
-		{AccountID: "acct_ok", StripeSubscriptionID: "sub_o", CreatedAtUTC: created},
+		{ID: 1, AccountID: "acct_unsub", StripeSubscriptionID: "sub_u", CreatedAtUTC: created},
+		{ID: 2, AccountID: "acct_noreply", StripeSubscriptionID: "sub_n", CreatedAtUTC: created},
+		{ID: 3, AccountID: "acct_ok", StripeSubscriptionID: "sub_o", CreatedAtUTC: created},
 	}
 	lookup := func(_ context.Context, acct string) (TrialRecipient, error) {
 		switch acct {
@@ -167,7 +236,7 @@ func TestUnlimitedNudgeRunnerFiltersDryRunPausedAndStop(t *testing.T) {
 	dryStore := newFakeNudgeStore()
 	drySender := &fakeNudgeSender{}
 	dryRunner, err := NewUnlimitedNudgeRunner(testNudgeConfig(true), dryStore, drySender, signer,
-		func(context.Context, int, int, int) ([]ZeroUsageTrial, error) { return trials, nil }, lookup, nil)
+		func(context.Context, int, int, int64, int) ([]ZeroUsageTrial, error) { return trials, nil }, lookup, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -177,10 +246,100 @@ func TestUnlimitedNudgeRunnerFiltersDryRunPausedAndStop(t *testing.T) {
 		t.Fatalf("dry run res=%+v err=%v sent=%d claimed=%d", res, err, len(drySender.sent), len(dryStore.claimed))
 	}
 
+	// MaxSendsPerRun stops after the configured cap.
+	capCfg := testNudgeConfig(false)
+	capCfg.MaxSendsPerRun = 1
+	capStore := newFakeNudgeStore()
+	capSender := &fakeNudgeSender{}
+	twoTrials := []ZeroUsageTrial{
+		{ID: 1, AccountID: "acct_1", StripeSubscriptionID: "sub_1", CreatedAtUTC: created},
+		{ID: 2, AccountID: "acct_2", StripeSubscriptionID: "sub_2", CreatedAtUTC: created},
+	}
+	capRunner, err := NewUnlimitedNudgeRunner(capCfg, capStore, capSender, signer,
+		func(context.Context, int, int, int64, int) ([]ZeroUsageTrial, error) { return twoTrials, nil },
+		func(context.Context, string) (TrialRecipient, error) {
+			return TrialRecipient{Email: "ok@example.com", Eligible: true}, nil
+		}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	capRunner.SetClock(func() time.Time { return now }, func(context.Context, time.Duration) error { return nil })
+	capRes, err := capRunner.RunOnce(context.Background())
+	if err != nil || !capRes.CapReached || capRes.Sent != 1 || len(capSender.sent) != 1 {
+		t.Fatalf("cap res=%+v err=%v sent=%d", capRes, err, len(capSender.sent))
+	}
+
+	// Primary re-check skips if account became ineligible before send.
+	recheckStore := newFakeNudgeStore()
+	recheckSender := &fakeNudgeSender{}
+	recheckRunner, err := NewUnlimitedNudgeRunner(testNudgeConfig(false), recheckStore, recheckSender, signer,
+		func(context.Context, int, int, int64, int) ([]ZeroUsageTrial, error) { return twoTrials[:1], nil },
+		func(context.Context, string) (TrialRecipient, error) {
+			return TrialRecipient{Email: "ok@example.com", Eligible: true}, nil
+		}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recheckRunner.SetPrimaryLookup(func(context.Context, string) (TrialRecipient, error) {
+		return TrialRecipient{Eligible: false}, nil
+	})
+	recheckRunner.SetClock(func() time.Time { return now }, func(context.Context, time.Duration) error { return nil })
+	rcRes, err := recheckRunner.RunOnce(context.Background())
+	if err != nil || rcRes.NoLongerEligible != 1 || rcRes.Sent != 0 || len(recheckSender.sent) != 0 {
+		t.Fatalf("recheck res=%+v err=%v", rcRes, err)
+	}
+	if len(recheckStore.results) != 1 || !strings.Contains(recheckStore.results[0], "|skipped|") {
+		t.Fatalf("recheck results=%+v, want skipped", recheckStore.results)
+	}
+
+	// finish() uses WithoutCancel(ctx) even when caller ctx is canceled.
+	finStore := newFakeNudgeStore()
+	finRunner, err := NewUnlimitedNudgeRunner(testNudgeConfig(false), finStore, &fakeNudgeSender{}, signer,
+		func(context.Context, int, int, int64, int) ([]ZeroUsageTrial, error) { return nil, nil }, lookup, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	finRunner.finish(canceledCtx, "acct_1", "2026-12-21", storage.EmailStatusSent, "msg_1")
+	if finStore.finishCtxC || len(finStore.results) != 1 {
+		t.Fatalf("finish did not detach cancel: canceled=%v results=%+v", finStore.finishCtxC, finStore.results)
+	}
+
+	// ErrProviderStop pauses tick() until next UTC day (does not burn acct_2).
+	stopStore := newFakeNudgeStore()
+	stopSender := &fakeNudgeSender{err: fmt.Errorf("403: %w", ErrProviderStop)}
+	stopRunner, err := NewUnlimitedNudgeRunner(testNudgeConfig(false), stopStore, stopSender, signer,
+		func(context.Context, int, int, int64, int) ([]ZeroUsageTrial, error) { return twoTrials, nil },
+		func(context.Context, string) (TrialRecipient, error) {
+			return TrialRecipient{Email: "ok@example.com", Eligible: true}, nil
+		}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stopRunner.SetClock(func() time.Time { return now }, func(context.Context, time.Duration) error { return nil })
+	stopRunner.tick(context.Background())
+	if len(stopStore.claimed) != 1 {
+		t.Fatalf("first tick claimed %d, want 1", len(stopStore.claimed))
+	}
+	// Same UTC day: tick() must skip without claiming acct_2.
+	now = now.Add(30 * time.Minute)
+	stopRunner.tick(context.Background())
+	if len(stopStore.claimed) != 1 {
+		t.Fatalf("second tick on same UTC day claimed %d, want still 1", len(stopStore.claimed))
+	}
+	// Next UTC day: tick() retries.
+	stopSender.err = nil
+	now = time.Date(2026, 12, 22, 0, 5, 0, 0, time.UTC)
+	stopRunner.tick(context.Background())
+	if len(stopSender.sent) != 1 {
+		t.Fatalf("next day tick sent %d, want 1", len(stopSender.sent))
+	}
+
 	// Paused skips fetch entirely.
 	fetched := false
 	pausedRunner, err := NewUnlimitedNudgeRunner(testNudgeConfig(false), newFakeNudgeStore(), &fakeNudgeSender{}, signer,
-		func(context.Context, int, int, int) ([]ZeroUsageTrial, error) {
+		func(context.Context, int, int, int64, int) ([]ZeroUsageTrial, error) {
 			fetched = true
 			return trials, nil
 		}, lookup, func() bool { return true })
@@ -191,30 +350,9 @@ func TestUnlimitedNudgeRunnerFiltersDryRunPausedAndStop(t *testing.T) {
 		t.Fatalf("paused err=%v fetched=%v", err, fetched)
 	}
 
-	// ErrProviderStop halts the pass immediately.
-	stopStore := newFakeNudgeStore()
-	stopSender := &fakeNudgeSender{err: fmt.Errorf("403: %w", ErrProviderStop)}
-	twoTrials := []ZeroUsageTrial{
-		{AccountID: "acct_1", StripeSubscriptionID: "sub_1", CreatedAtUTC: created},
-		{AccountID: "acct_2", StripeSubscriptionID: "sub_2", CreatedAtUTC: created},
-	}
-	stopRunner, err := NewUnlimitedNudgeRunner(testNudgeConfig(false), stopStore, stopSender, signer,
-		func(context.Context, int, int, int) ([]ZeroUsageTrial, error) { return twoTrials, nil },
-		func(context.Context, string) (TrialRecipient, error) {
-			return TrialRecipient{Email: "ok@example.com", Eligible: true}, nil
-		}, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	stopRunner.SetClock(func() time.Time { return now }, func(context.Context, time.Duration) error { return nil })
-	resStop, err := stopRunner.RunOnce(context.Background())
-	if !errors.Is(err, ErrProviderStop) || resStop.Failed != 1 || len(stopStore.claimed) != 1 {
-		t.Fatalf("stop res=%+v err=%v claimed=%d", resStop, err, len(stopStore.claimed))
-	}
-
 	// Fetch error is returned cleanly.
 	errRunner, err := NewUnlimitedNudgeRunner(testNudgeConfig(false), newFakeNudgeStore(), &fakeNudgeSender{}, signer,
-		func(context.Context, int, int, int) ([]ZeroUsageTrial, error) { return nil, errors.New("boom") }, lookup, nil)
+		func(context.Context, int, int, int64, int) ([]ZeroUsageTrial, error) { return nil, errors.New("boom") }, lookup, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

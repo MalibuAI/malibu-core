@@ -448,6 +448,7 @@ x-malibu-templates:
         tls {
             issuer acme {
                 disable_http_challenge
+                alt_tlsalpn_port 8443
             }
         }
         import malibu_routes
@@ -774,6 +775,9 @@ services:
     logging:
       driver: none
 
+  # Derives the shared Ed25519 peer seed from dstack getKey into tmpfs
+  # peer-key (pinned alive by netns). After a full CVM reboot or simultaneous
+  # netns+gateway stop, re-run `docker compose up` to repopulate the tmpfs seed.
   peer-key-init:
     image: *gateway_image
     command: ["-peer-key-init"]

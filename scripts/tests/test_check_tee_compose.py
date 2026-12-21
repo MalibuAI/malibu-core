@@ -1561,6 +1561,47 @@ class StandbyComposeTest(unittest.TestCase):
                 base.replace('chmod 0444 "$$mtls/.client.crt.tmp" "$$mtls/.client.key.tmp"', 'chmod 0400 "$$mtls/.client.crt.tmp" "$$mtls/.client.key.tmp"'),
                 "config-init must write caddy-mtls creds with mode 0444",
             ),
+            "config-init trailing mtls chmod": (
+                base.replace(
+                    'chmod 0444 "$$mtls/.client.crt.tmp" "$$mtls/.client.key.tmp"\n',
+                    'chmod 0444 "$$mtls/.client.crt.tmp" "$$mtls/.client.key.tmp"\n        chmod 0666 "$$mtls/.client.key.tmp"\n',
+                ),
+                "config-init must write caddy-mtls creds with mode 0444",
+            ),
+            "caddy missing alt_tlsalpn_port": (
+                base.replace("                alt_tlsalpn_port 8443\n", ""),
+                "caddyfile template missing 'alt_tlsalpn_port 8443'",
+            ),
+            "caddy missing https_port": (
+                base.replace("        https_port 8443\n", ""),
+                "caddyfile template missing 'https_port 8443'",
+            ),
+            "caddy servers :443": (
+                base.replace("        servers :8443 {\n", "        servers :443 {\n"),
+                "caddyfile template missing 'servers :8443 {'",
+            ),
+            "caddy site :443": (
+                base.replace("    @@TLS_DOMAIN@@:8443 {\n", "    @@TLS_DOMAIN@@:443 {\n"),
+                "caddyfile template missing '@@TLS_DOMAIN@@:8443 {'",
+            ),
+            "gateway wrong peer listen": (
+                base.replace('MACPROVIDER_GATEWAY_PEER_LISTEN: "0.0.0.0:9444"', 'MACPROVIDER_GATEWAY_PEER_LISTEN: "127.0.0.1:9444"'),
+                "MACPROVIDER_GATEWAY_PEER_LISTEN='0.0.0.0:9444'",
+            ),
+            "peer-key leaked to caddy": (
+                base.replace(
+                    "      - caddy-data:/var/lib/malibu-caddy-data\n    read_only: true\n    cap_drop:\n      - ALL\n    cap_add:",
+                    "      - caddy-data:/var/lib/malibu-caddy-data\n      - peer-key:/run/malibu-peer:ro\n    read_only: true\n    cap_drop:\n      - ALL\n    cap_add:",
+                ),
+                "caddy must not mount peer-key",
+            ),
+            "dict-form gateway volume does not crash": (
+                base.replace(
+                    "      - caddy-data:/var/lib/malibu-caddy-data\n    read_only: true\n    cap_drop:\n      - ALL\n    ipc: private\n    pids_limit: 512",
+                    "      - {type: volume, source: caddy-mtls, target: /tmp/x, read_only: true}\n      - caddy-data:/var/lib/malibu-caddy-data\n    read_only: true\n    cap_drop:\n      - ALL\n    ipc: private\n    pids_limit: 512",
+                ),
+                "gateway must not mount caddy-mtls",
+            ),
         }
         for label, (mutated, needle) in cases.items():
             with self.subTest(label):
@@ -1577,11 +1618,16 @@ class StandbyComposeTest(unittest.TestCase):
 
     def test_standby_volume_mismatch_with_prod_fails(self) -> None:
         base = ctc.DEFAULT_STANDBY_COMPOSE.read_text()
-        mutated = base.replace("name: malibu-tee-prod_gateway-data", "name: malibu-tee-standby_gateway-data")
-        self.assertNotEqual(mutated, base)
-        errs = self._errs(mutated)
-        self.assertTrue(any("volumes.gateway-data must be exactly" in e for e in errs), errs)
-        self.assertTrue(any("volumes.gateway-data must match docker-compose.prod.yaml" in e for e in errs), errs)
+        for old, new, vol in (
+            ("name: malibu-tee-prod_gateway-data", "name: malibu-tee-standby_gateway-data", "gateway-data"),
+            ("name: malibu-tee-prod_caddy-data-v2", "name: malibu-tee-standby_caddy-data", "caddy-data"),
+        ):
+            with self.subTest(vol):
+                mutated = base.replace(old, new)
+                self.assertNotEqual(mutated, base)
+                errs = self._errs(mutated)
+                self.assertTrue(any(f"volumes.{vol} must be exactly" in e for e in errs), errs)
+                self.assertTrue(any(f"volumes.{vol} must match docker-compose.prod.yaml" in e for e in errs), errs)
 
 
 if __name__ == "__main__":

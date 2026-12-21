@@ -831,37 +831,75 @@ databases and C1 TLS storage directly under the production compose file.
 - **Non-root Caddy and C1 ownership:** Both prod and standby run Caddy as
   `65532:65532` with `XDG_DATA_HOME: /var/lib/malibu-caddy-data` seeded from
   `Dockerfile.gateway` (`0700` dirs, `0600` cert/key files). In prod, Caddy
-  binds internal `https_port 8443` and `:8080` while Docker publishes
-  `"443:8443"` and `"8080:8080"`, keeping external TLS-ALPN-01 and
-  `phala.prod.toml` unchanged. `config-init` writes the `caddy-mtls` client
-  cert/key with mode `0444` so non-root Caddy (its sole runtime consumer,
-  mounted read-only) can read them without adding `CAP_CHOWN`.
+  binds internal `https_port 8443` (with explicit `alt_tlsalpn_port 8443` in
+  `issuer acme`) and `:8080` while Docker publishes `"443:8443"` and
+  `"8080:8080"`, keeping external TLS-ALPN-01 and `phala.prod.toml` unchanged.
+  `config-init` writes the `caddy-mtls` client cert/key with mode `0444` so
+  non-root Caddy (its sole runtime consumer, mounted read-only) can read them
+  without adding `CAP_CHOWN`. Note: on the first deploy of this compose to an
+  existing single-CVM prod deployment, `malibu-tee-prod_caddy-data-v2` starts
+  empty (replacing the old root-owned `malibu-tee-prod_caddy-data` volume), so
+  Caddy issues a fresh ACME certificate once on boot (brief `:443` gap; counts
+  toward Let's Encrypt rate limits), and `gateway` logs a one-time
+  `new database identity` message as it initializes `.replica-source`.
 - **In-enclave peer key:** Both prod and standby derive the peer mTLS Ed25519
   seed from the dstack guest agent via the one-shot `peer-key-init` service
   into a `tmpfs` volume (`peer-key:/run/malibu-peer:ro`, pinned alive by
-  `netns`). Env-supplied peer seeds are refused across all TEE checkers.
+  `netns`). Env-supplied peer seeds are refused across all TEE checkers. After
+  a full CVM reboot or simultaneous `netns` + `gateway` stop, re-run `docker
+  compose up` to repopulate the `tmpfs` seed (`docker-compose` restart policies
+  alone do not re-run one-shot `peer-key-init`).
+- **Shared volume caveats:** Both compose files omit `external: true` so fresh
+  CVMs create their volumes automatically. When switching a CVM between
+  `malibu-tee-standby` and `malibu-tee-prod`, Docker Compose emits a harmless
+  `com.docker.compose.project` mismatch warning and reuses the existing volumes.
+  Never run `docker compose down -v` on either stack.
 - **Standby promotion sequence (planned handoff):**
-  1. Fence and drain the primary via `POST /admin/replication/fence` (wait
-     until `GET /admin/replication/status` reports `drained: true` and
-     `journal_pending == 0`).
-  2. Run a final verified sync pass on the standby (`gateway -config
-     /etc/malibu/gateway.yaml -sync-final`) so all configured databases and C1
-     certificates match the fenced primary.
-  3. Stop the standby replication container cleanly (never use `phala cvms
-     stop`, which powers off the VM without container drain).
-  4. Run `gateway -config /etc/malibu/gateway.yaml -promote-dry-run` and then
-     `-promote` (with `-promote-min-generation` as needed) to verify copy
-     integrity, check schema versions, write `<db>.replica-source` with a
-     bumped generation, remove `<db>.replica`, and recover any interrupted C1
-     cert swap.
-  5. Deploy `docker-compose.prod.yaml` onto the promoted CVM, verify `/readyz`,
-     `/healthz`, and `:443` TLS, then transition the former primary back to
-     standby (or recreate it cleanly as a standby).
+  1. Fence and drain the primary via `POST /admin/replication/fence` and wait
+     until `GET /admin/replication/status` reports `drained: true` and all four
+     settlement-journal counters (`journal_pending`, `journal_quarantined`,
+     `journal_malformed`, `journal_torn_tails`) equal `0`.
+  2. Stop the standby `gateway` container cleanly so its periodic sync loop
+     cannot race `-sync-final` or `-promote` for copy/cert locks (never use
+     `phala cvms stop`, which powers off the VM without container drain).
+     Keep `netns` running so the `peer-key` `tmpfs` seed stays populated.
+  3. Run a final verified sync pass as a one-shot container under the standby
+     compose config and env (the image entrypoint is
+     `/usr/local/bin/malibu-gateway`, not `gateway`):
+     `docker compose -f docker-compose.standby.yaml run --rm --no-deps gateway -config /etc/malibu/gateway.yaml -sync-final`
+     (requires `MACPROVIDER_GATEWAY_REPLICATION_ROLE=standby`,
+     `MACPROVIDER_GATEWAY_PEER_URL`, `MACPROVIDER_GATEWAY_PEER_KEY_SEED_FILE`,
+     and `MACPROVIDER_GATEWAY_CADDY_DATA_DIR=/var/lib/malibu-caddy-data`).
+  4. Verify and promote the standby copies under the same standby compose
+     context (so `MACPROVIDER_GATEWAY_REPLICATION_ROLE` is not `primary` and
+     `MACPROVIDER_GATEWAY_CADDY_DATA_DIR=/var/lib/malibu-caddy-data` is set so
+     `RecoverCertsSwap` / `CheckCertsSwapClean` run):
+     `docker compose -f docker-compose.standby.yaml run --rm --no-deps gateway -config /etc/malibu/gateway.yaml -promote-dry-run`
+     followed by `-promote` (with `-promote-min-generation` as needed).
+  5. Deploy `docker-compose.prod.yaml` (with `phala.prod.toml` and `.env.prod`)
+     onto the promoted CVM. Compared to `.env.standby`, `.env.prod` adds
+     `CAPACITY_MONTHLY_BUDGET_USD`, `CAPACITY_TIER1_PERCENT`,
+     `GATEWAY_CONCURRENCY_EXEMPT_IDS`, `TEE_ROUTER_UPSTREAM_API_KEY`,
+     `TEE_ROUTER_UPSTREAM_URL`, `TLS_DOMAIN`, `UPSTREAM_ORIGIN_URL`, and the
+     three **empty** `DB_IMPORT_URL=`, `DB_IMPORT_KEY=`, `DB_IMPORT_SHA256=`
+     entries (required for `allowed_envs` and so `db-import` leaves the
+     promoted DB untouched), and drops `MACPROVIDER_GATEWAY_PEER_URL`.
+     Verify `/healthz` and `:443` TLS externally, and verify `/readyz`
+     internally on `172.30.250.3:9443/readyz` (Caddy does not expose `/readyz`
+     externally).
+  6. Only after the promoted CVM is healthy and serving traffic, transition the
+     former primary back to standby: remove its old `<db>`, `<db>-wal`,
+     `<db>-shm`, `<db>-journal`, and `<db>.replica-source` files (or recreate
+     its volumes cleanly) before starting `docker-compose.standby.yaml` so it
+     reseeds over peer mTLS instead of refusing with `ErrNotReplica`.
+     Note: `caddy/acme/` (ACME account key) is not replicated and is recreated
+     on the promoted primary's next renewal.
 - **Upgrading a replicated primary:**
   - *Rollback-safe releases (no one-way schema migration):* update the standby
     image first (a standby never opens or migrates SQLite until promoted),
-    confirm replication parity and lag, promote and cut over to the standby,
-    then update the former primary to standby on the new image.
+    confirm replication parity and lag, follow the promotion sequence above to
+    cut over to the standby, then clear the former primary's DB/marker files
+    and bring it back up as standby on the new image.
   - *One-way schema migrations (where an older binary cannot reopen the
     migrated database):* take a pre-upgrade encrypted database backup
     (`-export-db`, see [DB-IMPORT.md](DB-IMPORT.md)), run the upgrade inside a

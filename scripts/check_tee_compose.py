@@ -402,7 +402,7 @@ DB_IMPORT_ENV = set(DB_IMPORT_OPTIONAL_ENV)
 # value cannot slip past a check that reads only part of a service. A
 # reviewed prod change updates the hash in the same PR:
 #   python3 scripts/check_tee_compose.py --print-expected prod-hash
-PROD_CANONICAL_SHA256 = "0b93b2f5ee95d831a9c70fa3cff5cef81ecce43a118ba0fc2135bfc87ce693ca"
+PROD_CANONICAL_SHA256 = "782f7788ad86c2ded13411859c8343d8ea63f01b69244626ad361ec29f91f77c"
 PROD_SEALED_ONLY_LINES = "features:\n  ehbp:\n    tee_sealed_only: true\n"
 PRELAUNCH_BEGIN = "cat >\"$malibu_tmp\" <<'MALIBU_SECCOMP_PROFILE_EOF' || malibu_fail \"write $malibu_tmp\"\n"
 PRELAUNCH_END = "\nMALIBU_SECCOMP_PROFILE_EOF\n"
@@ -2205,6 +2205,14 @@ def check_prod(
             errors.append(f"docker-compose.prod.yaml: {svc_name} must not mount caddy-mtls")
         if svc_name not in ("tee-router", "peer-key-init") and any("dstack.sock" in str(v) for v in svols):
             errors.append(f"docker-compose.prod.yaml: {svc_name} must not mount dstack.sock")
+        if svc_name not in ("netns", "peer-key-init", "gateway") and any("peer-key" in str(v) for v in svols):
+            errors.append(f"docker-compose.prod.yaml: {svc_name} must not mount peer-key")
+        if svc_name not in ("gateway", "db-import") and any("gateway-data" in str(v) for v in svols):
+            errors.append(f"docker-compose.prod.yaml: {svc_name} must not mount gateway-data")
+        if svc_name == "peer-key-init":
+            continue
+        if any(isinstance(v, dict) and str(v.get("source", "")).rstrip("/") in ("/var/run", "/run", "/") for v in svols):
+            errors.append(f"docker-compose.prod.yaml: {svc_name} must not bind-mount a parent directory of dstack.sock")
 
     tr_vols = services["tee-router"].get("volumes") or []
     if tr_vols != [{"type": "bind", "source": DSTACK_SOCKET, "target": DSTACK_SOCKET, "read_only": True}]:
@@ -2228,15 +2236,16 @@ def check_prod(
     ci_env = _env(ci_svc)
     if ci_env.get("GATEWAY_YAML_TEMPLATE") != gw_tmpl or ci_env.get("CADDYFILE_TEMPLATE") != cf_tmpl:
         errors.append("docker-compose.prod.yaml: config-init templates must equal x-malibu-templates anchors")
-    ci_vols = set(ci_svc.get("volumes") or [])
+    ci_vols = ci_svc.get("volumes") or []
     if "prod-config:/out" not in ci_vols:
         errors.append("docker-compose.prod.yaml: config-init must mount prod-config:/out")
     ci_cmd = " ".join(str(x) for x in (ci_svc.get("command") or [])) if isinstance(ci_svc.get("command"), list) else str(ci_svc.get("command") or "")
     if "$$GATEWAY_YAML_TEMPLATE" not in ci_cmd or "/gateway.yaml" not in ci_cmd:
         errors.append("docker-compose.prod.yaml: config-init must render GATEWAY_YAML_TEMPLATE to gateway.yaml")
-    if 'chmod 0444 "$$mtls/.client.crt.tmp" "$$mtls/.client.key.tmp"' not in ci_cmd:
+    mtls_chmods = re.findall(r'chmod\s+([0-7]{3,4})\s+"?\$\$mtls/', ci_cmd)
+    if mtls_chmods != ["0444"] or 'chmod 0444 "$$mtls/.client.crt.tmp" "$$mtls/.client.key.tmp"' not in ci_cmd:
         errors.append("docker-compose.prod.yaml: config-init must write caddy-mtls creds with mode 0444 for nonroot caddy")
-    gw_vols = set(services["gateway"].get("volumes") or [])
+    gw_vols = services["gateway"].get("volumes") or []
     if "prod-config:/etc/malibu:ro" not in gw_vols:
         errors.append("docker-compose.prod.yaml: gateway must mount prod-config:/etc/malibu:ro")
     if "gateway-data:/var/lib/malibu-gateway" not in gw_vols:
@@ -2259,6 +2268,7 @@ def check_prod(
         f"https_port {PROD_HTTPS_INTERNAL_PORT}",
         f"servers :{PROD_HTTPS_INTERNAL_PORT} {{",
         f"@@TLS_DOMAIN@@:{PROD_HTTPS_INTERNAL_PORT} {{",
+        f"alt_tlsalpn_port {PROD_HTTPS_INTERNAL_PORT}",
         "disable_http_challenge",
         "fallback_policy require",
         "output discard",
@@ -2668,6 +2678,18 @@ def check_standby(
         errors.append("docker-compose.standby.yaml: gateway must mount caddy-data:/var/lib/malibu-caddy-data rw for C1 certs")
     if "peer-key:/run/malibu-peer:ro" not in (services["gateway"].get("volumes") or []):
         errors.append("docker-compose.standby.yaml: gateway must mount peer-key:/run/malibu-peer:ro")
+    for svc_name, svc in services.items():
+        svols = svc.get("volumes") or []
+        if any("caddy-mtls" in str(v) for v in svols):
+            errors.append(f"docker-compose.standby.yaml: {svc_name} must not mount caddy-mtls")
+        if svc_name != "peer-key-init" and any("dstack.sock" in str(v) for v in svols):
+            errors.append(f"docker-compose.standby.yaml: {svc_name} must not mount dstack.sock")
+        if svc_name not in ("netns", "peer-key-init", "gateway") and any("peer-key" in str(v) for v in svols):
+            errors.append(f"docker-compose.standby.yaml: {svc_name} must not mount peer-key")
+        if svc_name != "gateway" and any("gateway-data" in str(v) for v in svols):
+            errors.append(f"docker-compose.standby.yaml: {svc_name} must not mount gateway-data")
+        if svc_name != "peer-key-init" and any(isinstance(v, dict) and str(v.get("source", "")).rstrip("/") in ("/var/run", "/run", "/") for v in svols):
+            errors.append(f"docker-compose.standby.yaml: {svc_name} must not bind-mount a parent directory of dstack.sock")
     st_cf = (standby_compose.get("x-malibu-templates") or {}).get("caddyfile") or ""
     if "auto_https off" not in st_cf or "issuer acme" in st_cf:
         errors.append("docker-compose.standby.yaml: caddyfile must set 'auto_https off' and must not run ACME issuance")

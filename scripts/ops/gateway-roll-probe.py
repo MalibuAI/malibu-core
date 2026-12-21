@@ -229,14 +229,12 @@ def _probe_completion(base_url: str, api_key: str, model: str, req_id: str, time
         return False, 0, ms, _safe_error_detail(e), req_id
 
 
-def _set_resp_socket_timeout(resp, timeout_s: float) -> None:
+def _get_resp_socket(resp):
     try:
         raw = getattr(getattr(resp, "fp", None), "raw", None)
-        sock = getattr(raw, "_sock", None)
-        if sock is not None and hasattr(sock, "settimeout"):
-            sock.settimeout(max(0.05, timeout_s))
+        return getattr(raw, "_sock", None)
     except Exception:
-        pass
+        return None
 
 
 def _probe_stream(
@@ -269,39 +267,70 @@ def _probe_stream(
     stream_deadline = time.monotonic() + timeout
     resp_id = req_id
     line_buf = bytearray()
+    done_event = threading.Event()
+    aborted_reason: list[str] = []
     try:
         with _OPENER.open(req, timeout=timeout) as resp:
             resp_id = (resp.headers.get("X-Request-ID") or "").strip() or req_id
             if resp.status != 200:
                 return False, resp.status, f"HTTP {resp.status}", resp_id
-            while True:
-                if stop_event.is_set():
-                    return False, resp.status, "stream interrupted before data: [DONE]", resp_id
-                remaining = stream_deadline - time.monotonic()
-                if remaining <= 0:
-                    return False, resp.status, f"stream exceeded total timeout ({timeout}s)", resp_id
-                _set_resp_socket_timeout(resp, min(0.5, remaining))
-                try:
-                    chunk = resp.read1(4096) if hasattr(resp, "read1") else resp.read(4096)
-                except (socket.timeout, TimeoutError):
-                    continue
-                if not chunk:
-                    break
-                line_buf.extend(chunk)
-                if len(line_buf) > 512 * 1024:
-                    return False, resp.status, "SSE line exceeded 512 KiB limit", resp_id
-                while b"\n" in line_buf:
-                    raw_line, _, rest = line_buf.partition(b"\n")
-                    line_buf = bytearray(rest)
-                    line = raw_line.decode("utf-8", errors="replace").strip()
-                    if line == "data: [DONE]":
-                        saw_done = True
+            sock = _get_resp_socket(resp)
+
+            # Enforce total wall-clock deadline and stop_event by shutting down
+            # the socket from a watcher thread, avoiding short socket timeouts
+            # that permanently poison Python's SocketIO._timeout_occurred.
+            def _deadline_watcher() -> None:
+                while not done_event.is_set():
+                    if stop_event.is_set():
+                        aborted_reason.append("stream interrupted before data: [DONE]")
                         break
-                if saw_done:
-                    break
-            if not saw_done:
-                if line_buf.decode("utf-8", errors="replace").strip() == "data: [DONE]":
-                    saw_done = True
+                    remaining = stream_deadline - time.monotonic()
+                    if remaining <= 0:
+                        aborted_reason.append(f"stream exceeded total timeout ({timeout}s)")
+                        break
+                    done_event.wait(min(0.2, remaining))
+                if aborted_reason and sock is not None:
+                    try:
+                        sock.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+
+            watcher = threading.Thread(target=_deadline_watcher, daemon=True)
+            watcher.start()
+            try:
+                while True:
+                    if aborted_reason:
+                        return False, resp.status, aborted_reason[0], resp_id
+                    if stop_event.is_set():
+                        return False, resp.status, "stream interrupted before data: [DONE]", resp_id
+                    if time.monotonic() >= stream_deadline:
+                        return False, resp.status, f"stream exceeded total timeout ({timeout}s)", resp_id
+                    chunk = resp.read1(4096) if hasattr(resp, "read1") else resp.read(4096)
+                    if not chunk:
+                        break
+                    line_buf.extend(chunk)
+                    if len(line_buf) > 512 * 1024:
+                        return False, resp.status, "SSE line exceeded 512 KiB limit", resp_id
+                    while b"\n" in line_buf:
+                        raw_line, _, rest = line_buf.partition(b"\n")
+                        line_buf = bytearray(rest)
+                        line = raw_line.decode("utf-8", errors="replace").strip()
+                        if line == "data: [DONE]":
+                            saw_done = True
+                            break
+                    if saw_done:
+                        break
+            except Exception as e:
+                if aborted_reason:
+                    return False, resp.status, aborted_reason[0], resp_id
+                return False, 0, _safe_error_detail(e), resp_id
+            finally:
+                done_event.set()
+                watcher.join(timeout=1.0)
+            if aborted_reason:
+                return False, resp.status, aborted_reason[0], resp_id
+            if not saw_done and line_buf.decode("utf-8", errors="replace").strip() == "data: [DONE]":
+                saw_done = True
             if not saw_done:
                 return False, resp.status, "stream ended before data: [DONE]", resp_id
             return True, resp.status, "", resp_id

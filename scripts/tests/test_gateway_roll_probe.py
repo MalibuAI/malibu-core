@@ -68,6 +68,9 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(b'data: {"choices":[{"delta":{"content":"1 "}}]}\n\n')
             self.wfile.flush()
+            if getattr(self.server, "stream_pause_s", 0.0) > 0:
+                import time
+                time.sleep(self.server.stream_pause_s)
             if self.server.stream_done:
                 self.wfile.write(b"data: [DONE]\n\n")
                 self.wfile.flush()
@@ -218,6 +221,28 @@ class GatewayRollProbeTest(unittest.TestCase):
             self.assertEqual(r.returncode, 2)
             self.assertNotIn("secret-line-1", r.stdout + r.stderr)
             self.assertNotIn("secret-line-2", r.stdout + r.stderr)
+
+    def test_sse_stream_survives_pause_over_500ms(self) -> None:
+        srv, url = self._start_server(healthz_status=200, stream_done=True)
+        srv.stream_pause_s = 0.8
+        env = {**os.environ, "MALIBU_PROBE_API_KEY": "test-probe-secret"}
+        proc = subprocess.run(
+            [
+                "python3", str(SCRIPT),
+                "--url", url,
+                "--duration", "1.2",
+                "--healthz-interval", "0.2",
+                "--stream-model", "test-model",
+                "--stream-timeout", "5.0",
+            ],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        rep = json.loads(proc.stdout)
+        self.assertTrue(rep["pass"])
+        self.assertEqual(rep["streams"]["completed_done"], 1)
 
 
 if __name__ == "__main__":

@@ -252,6 +252,56 @@ const p = "PRAGMA main.user_version = 100"
             self.assertEqual(pres2["classification"], "non_additive")
             self.assertFalse(pres2["schema_rollback_safe"])
 
+            # 6. Multiline fmt.Sprintf PRAGMA user_version edit fails closed.
+            seller_p.write_text(
+                """package sellermarket
+
+import "fmt"
+var storeMigrations = []string{
+    `CREATE TABLE IF NOT EXISTS offers (id TEXT PRIMARY KEY);`,
+    `CREATE TABLE IF NOT EXISTS tickets (id TEXT PRIMARY KEY);`,
+}
+var q = fmt.Sprintf(
+    `PRAGMA user_version = %d`,
+    len(storeMigrations),
+)
+""",
+                encoding="utf-8",
+            )
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "pragma-ml1")
+            ml1 = _git(repo, "rev-parse", "HEAD")
+            seller_p.write_text(seller_p.read_text(encoding="utf-8").replace("len(storeMigrations),", "len(storeMigrations)+1,"), encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "pragma-ml2")
+            ml2 = _git(repo, "rev-parse", "HEAD")
+            pres3 = MOD.classify_gateway_schema_diff(repo, ml1, ml2)
+            self.assertEqual(pres3["classification"], "non_additive")
+            self.assertFalse(pres3["schema_rollback_safe"])
+
+            # 7. Escaped double-quoted PRAGMA user_version edit fails closed.
+            seller_p.write_text(
+                """package sellermarket
+
+var storeMigrations = []string{
+    `CREATE TABLE IF NOT EXISTS offers (id TEXT PRIMARY KEY);`,
+    `CREATE TABLE IF NOT EXISTS tickets (id TEXT PRIMARY KEY);`,
+}
+const q = "PRAGMA \\"user_version\\" = 1"
+""",
+                encoding="utf-8",
+            )
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "pragma-esc1")
+            esc1 = _git(repo, "rev-parse", "HEAD")
+            seller_p.write_text(seller_p.read_text(encoding="utf-8").replace("= 1", "= 99"), encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "pragma-esc2")
+            esc2 = _git(repo, "rev-parse", "HEAD")
+            pres4 = MOD.classify_gateway_schema_diff(repo, esc1, esc2)
+            self.assertEqual(pres4["classification"], "non_additive")
+            self.assertFalse(pres4["schema_rollback_safe"])
+
 
 if __name__ == "__main__":
     unittest.main()

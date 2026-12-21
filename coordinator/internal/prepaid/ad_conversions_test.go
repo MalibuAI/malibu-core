@@ -2,6 +2,9 @@ package prepaid
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -173,5 +176,88 @@ func TestEnqueueUnlimitedPaidConversionsConsentAndDedupe(t *testing.T) {
 	}
 	if len(consentStore.enqueued) != 0 {
 		t.Fatalf("expected 0 events when row unbound, got %+v", consentStore.enqueued)
+	}
+}
+
+type fakeBoundGrantStore struct {
+	UnlimitedCardStore
+	grant billing.UnlimitedInvoiceGrant
+}
+
+func (f *fakeBoundGrantStore) GetUnlimitedInvoiceGrant(_ context.Context, _ string) (billing.UnlimitedInvoiceGrant, error) {
+	return f.grant, nil
+}
+
+func TestEnqueueBoundLatestInvoiceConversionsSkipsCanceledAndReversed(t *testing.T) {
+	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	convCfg := conversions.Config{
+		MetaPixelID:     "px1",
+		MetaAccessToken: "mtok",
+	}
+	var stripeHits int
+	var invoiceBody string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		stripeHits++
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(invoiceBody))
+	}))
+	defer srv.Close()
+
+	store := &fakeAdConvStore{
+		found: true,
+		attr: billing.AdCheckoutAttribution{
+			CheckoutSessionID:    "cs_1",
+			AccountID:            "acct_1",
+			StripeSubscriptionID: "sub_1",
+			MarketingConsent:     true,
+		},
+	}
+	svc := &Service{
+		cfg:          Config{Conversions: convCfg, Logger: zerolog.Nop()},
+		store:        store,
+		stripeClient: newStripeAPIClient(srv.URL, "sk_test"),
+		now:          func() time.Time { return now },
+	}
+	st := stripeSubscription{
+		ID:            "sub_1",
+		Status:        "active",
+		LatestInvoice: json.RawMessage(`"in_1"`),
+		Metadata:      map[string]string{"mode": "trial"},
+	}
+
+	// 1. Canceled grant status skips backfill without even calling Stripe.
+	res := svc.enqueueBoundLatestInvoiceConversions(context.Background(), &fakeBoundGrantStore{
+		grant: billing.UnlimitedInvoiceGrant{Found: true, Granted: true, Status: "canceled"},
+	}, "evt_1", st, "acct_1")
+	if res.status != 0 || stripeHits != 0 || len(store.enqueued) != 0 {
+		t.Fatalf("expected canceled grant skipped, res=%+v stripeHits=%d enqueued=%d", res, stripeHits, len(store.enqueued))
+	}
+
+	// 2. Canceled Stripe subscription status skips backfill without calling Stripe.
+	stCanceled := st
+	stCanceled.Status = "canceled"
+	res = svc.enqueueBoundLatestInvoiceConversions(context.Background(), &fakeBoundGrantStore{
+		grant: billing.UnlimitedInvoiceGrant{Found: true, Granted: true, Status: "active"},
+	}, "evt_2", stCanceled, "acct_1")
+	if res.status != 0 || stripeHits != 0 || len(store.enqueued) != 0 {
+		t.Fatalf("expected canceled subscription skipped, res=%+v stripeHits=%d enqueued=%d", res, stripeHits, len(store.enqueued))
+	}
+
+	// 3. Refunded charge on a still-paid Stripe invoice skips backfill.
+	invoiceBody = `{"id":"in_1","paid":true,"status":"paid","amount_paid":100,"currency":"usd","billing_reason":"subscription_create","charge":{"refunded":true,"amount_refunded":100,"disputed":false}}`
+	res = svc.enqueueBoundLatestInvoiceConversions(context.Background(), &fakeBoundGrantStore{
+		grant: billing.UnlimitedInvoiceGrant{Found: true, Granted: true, Status: "active"},
+	}, "evt_3", st, "acct_1")
+	if res.status != 0 || stripeHits != 1 || len(store.enqueued) != 0 {
+		t.Fatalf("expected refunded invoice skipped, res=%+v stripeHits=%d enqueued=%d", res, stripeHits, len(store.enqueued))
+	}
+
+	// 4. Disputed charge skips backfill.
+	invoiceBody = `{"id":"in_1","paid":true,"status":"paid","amount_paid":100,"currency":"usd","billing_reason":"subscription_create","charge":{"refunded":false,"amount_refunded":0,"disputed":true}}`
+	res = svc.enqueueBoundLatestInvoiceConversions(context.Background(), &fakeBoundGrantStore{
+		grant: billing.UnlimitedInvoiceGrant{Found: true, Granted: true, Status: "active"},
+	}, "evt_4", st, "acct_1")
+	if res.status != 0 || stripeHits != 2 || len(store.enqueued) != 0 {
+		t.Fatalf("expected disputed invoice skipped, res=%+v stripeHits=%d enqueued=%d", res, stripeHits, len(store.enqueued))
 	}
 }

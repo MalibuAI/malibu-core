@@ -853,14 +853,14 @@ func (s *Service) enqueueBoundLatestInvoiceConversions(ctx context.Context, us U
 		}
 		return unlimitedFail(err)
 	}
-	if !g.Found || !g.Granted {
+	if !g.Found || !g.Granted || g.Status == "canceled" || st.Status == "canceled" {
 		return unlimitedEventResult{}
 	}
 	inv, err := s.stripeClient.RetrieveInvoice(ctx, invID)
 	if err != nil {
 		return unlimitedFail(err)
 	}
-	if !inv.Paid || inv.Status != "paid" || inv.AmountPaid <= 0 {
+	if !inv.Paid || inv.Status != "paid" || inv.AmountPaid <= 0 || inv.chargeReversed() {
 		return unlimitedEventResult{}
 	}
 	if err := s.enqueueUnlimitedPaidConversions(ctx, inv, st, accountID, s.now().UTC()); err != nil {

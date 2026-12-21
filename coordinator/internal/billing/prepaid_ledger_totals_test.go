@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math/rand"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -609,5 +610,385 @@ VALUES ('h-ovf', 'ovf', 'r1', 'm', 'm', 'prepaid', '2026-12-18', 0, 0, 1, 1, 100
 	})
 	if err == nil || !strings.Contains(err.Error(), "CHECK") {
 		t.Fatalf("overflowing total must fail the write, got %v", err)
+	}
+}
+
+// referenceCheckPrepaidLedgerTotals runs the original single-snapshot
+// full-table drift query as a differential oracle for the chunked checker.
+func referenceCheckPrepaidLedgerTotals(t *testing.T, store *Store) PrepaidLedgerDrift {
+	t.Helper()
+	ctx := context.Background()
+	out := PrepaidLedgerDrift{Columns: map[string]int64{}}
+	routedWM, mediaWM, err := prepaidLedgerWatermarksTx(ctx, store.db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	diffs := make([]string, 0, len(prepaidLedgerTotalsColumns))
+	expCols := make([]string, 0, len(prepaidLedgerTotalsColumns))
+	for i, c := range prepaidLedgerTotalsColumns {
+		diffs = append(diffs, fmt.Sprintf("(COALESCE(t.%s, 0) <> COALESCE(e.c%d, 0))", c, i))
+		expCols = append(expCols, fmt.Sprintf("c%d", i))
+	}
+	query := `
+WITH e(account_id, ` + strings.Join(expCols, ", ") + `) AS (` + prepaidLedgerExpectedSQL + `),
+ids(account_id) AS (SELECT account_id FROM e UNION SELECT account_id FROM prepaid_ledger_totals)
+SELECT ` + strings.Join(diffs, ", ") + `
+  FROM ids
+  LEFT JOIN e ON e.account_id = ids.account_id
+  LEFT JOIN prepaid_ledger_totals t ON t.account_id = ids.account_id`
+	rows, err := store.db.QueryContext(ctx, query, routedWM, mediaWM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rows.Close() }()
+	flags := make([]bool, len(prepaidLedgerTotalsColumns))
+	dest := make([]any, len(flags))
+	for i := range flags {
+		dest[i] = &flags[i]
+	}
+	for rows.Next() {
+		if err := rows.Scan(dest...); err != nil {
+			t.Fatal(err)
+		}
+		out.Accounts++
+		drifted := false
+		for i, f := range flags {
+			if f {
+				drifted = true
+				out.Columns[prepaidLedgerTotalsColumns[i]]++
+			}
+		}
+		if drifted {
+			out.Drifted++
+		}
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
+func assertDriftEqual(t *testing.T, got, want PrepaidLedgerDrift) {
+	t.Helper()
+	if got.Accounts != want.Accounts || got.Drifted != want.Drifted || got.MissingTriggers != want.MissingTriggers {
+		t.Fatalf("drift mismatch: got %+v, want %+v", got, want)
+	}
+	for _, col := range prepaidLedgerTotalsColumns {
+		if got.Columns[col] != want.Columns[col] {
+			t.Fatalf("drift column %s: got %d, want %d (got=%+v want=%+v)", col, got.Columns[col], want.Columns[col], got, want)
+		}
+	}
+}
+
+func TestPrepaidLedgerTotalsCheckChunkedParity(t *testing.T) {
+	prevChunk := prepaidLedgerCheckChunkAccounts
+	prevYield := prepaidLedgerCheckYield
+	prepaidLedgerCheckChunkAccounts = 2
+	prepaidLedgerCheckYield = 0
+	t.Cleanup(func() {
+		prepaidLedgerCheckChunkAccounts = prevChunk
+		prepaidLedgerCheckYield = prevYield
+	})
+
+	store := openTestBillingStore(t)
+	h := &ledgerTotalsHarness{t: t, store: store, ctx: context.Background()}
+	now := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
+
+	// Empty store.
+	got, err := store.CheckPrepaidLedgerTotals(h.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertDriftEqual(t, got, referenceCheckPrepaidLedgerTotals(t, store))
+
+	// Populate distinct accounts across every source table, including empty
+	// string, totals-only row, simultaneous routed+media unlogged charges,
+	// routed/media promo rows, supplier attribution, and exact chunk boundaries (chunkSize = 2).
+	h.exec(`INSERT INTO prepaid_ledger_totals (account_id) VALUES ('only-totals')`)
+	h.settleDirect("routed_billing_charges", "routed", "", "r-empty", RoutedFundingPrepaid, 100, 0, now)
+	h.settleDirect("routed_billing_charges", "routed", "a-routed", "r-1", RoutedFundingPrepaid, 200, 0, now)
+	h.exec(`INSERT INTO routed_charge_suppliers (charge_id, hold_id, request_id, supplier_offer_id, eligible_usdc_credits, created_at)
+SELECT charge_id, hold_id, request_id, 'offer-a', 80, ? FROM routed_billing_charges WHERE request_id = 'r-1'`, now.Format(time.RFC3339Nano))
+	if err := store.withImmediateTx(h.ctx, func(conn *sql.Conn) error {
+		var chargeID int64
+		if err := conn.QueryRowContext(h.ctx, `SELECT charge_id FROM routed_billing_charges WHERE request_id = 'r-1'`).Scan(&chargeID); err != nil {
+			return err
+		}
+		return addSupplierAttributedTx(h.ctx, conn, "a-routed", chargeID, 80)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	h.exec(`INSERT INTO promo_credit_balances (account_id, granted_credits, spent_credits) VALUES ('a-routed', 50, 0)`)
+	h.settleDirect("routed_billing_charges", "routed", "a-routed", "r-promo", RoutedFundingPrepaid, 120, 50, now)
+	h.settleDirect("media_billing_charges", "media", "a-routed", "m-both", RoutedFundingPrepaid, 90, 0, now)
+	h.settleDirect("media_billing_charges", "media", "b-media", "m-1", RoutedFundingPrepaid, 300, 0, now)
+	h.exec(`INSERT INTO promo_credit_charges (account_id, request_id, source_type, gross_credits, promo_credits, usdc_credits, created_at_utc)
+VALUES ('c-promo', 'f-1', 'fleet', 50, 20, 30, ?)`, now.Format(time.RFC3339Nano))
+	h.exec(`INSERT INTO prepaid_payments (payer, nonce, account_id, pay_to, amount_credits, from_block, valid_before, status, created_at_utc)
+VALUES ('0xp1', 'n1', 'd-crypto', '0xr', 400, 1, 0, 'credited', ?)`, now.Format(time.RFC3339Nano))
+	h.exec(`INSERT INTO affiliate_ledger (referrer_account_id, referred_account_id, source_type, source_ref_id, paid_spend_credits,
+    net_margin_credits, rate_bps, commission_credits, tier_at_accrual, status, accrued_at_utc, mature_at_utc)
+VALUES ('ref', 'e-aff', 'routed', 'ref-1', 75, 0, 0, 0, 'starter', 'pending', ?, ?)`, now.Format(time.RFC3339Nano), now.Format(time.RFC3339Nano))
+	h.exec(`INSERT INTO prepaid_ledger_totals (account_id) VALUES ('z-zero-only')`)
+
+	got, err = store.CheckPrepaidLedgerTotals(h.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := referenceCheckPrepaidLedgerTotals(t, store)
+	if got.Accounts != 8 || got.Drifted != 0 {
+		t.Fatalf("clean chunked check = %+v, want 8 accounts and 0 drift", got)
+	}
+	assertDriftEqual(t, got, want)
+
+	// Introduce drift on totals-only account, missing totals row, and regular account.
+	h.exec(`UPDATE prepaid_ledger_totals SET crypto_paid_credits = 9 WHERE account_id = 'only-totals'`)
+	h.exec(`DELETE FROM prepaid_ledger_totals WHERE account_id = 'b-media'`)
+	h.exec(`UPDATE prepaid_ledger_totals SET affiliate_attributed_credits = 1 WHERE account_id = 'e-aff'`)
+	h.exec(`UPDATE prepaid_ledger_totals SET unlogged_usdc_credits = 999 WHERE account_id = ''`)
+	h.exec(`DROP TRIGGER plt1_pp_ins`)
+
+	got, err = store.CheckPrepaidLedgerTotals(h.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want = referenceCheckPrepaidLedgerTotals(t, store)
+	want.MissingTriggers = 1
+	if got.Drifted != 4 || got.MissingTriggers != 1 {
+		t.Fatalf("drifted = %+v, want 4 drifted and 1 missing trigger", got)
+	}
+	assertDriftEqual(t, got, want)
+}
+
+func TestPrepaidLedgerTotalsCheckConcurrentWritesNoFalsePositive(t *testing.T) {
+	prevChunk := prepaidLedgerCheckChunkAccounts
+	prevYield := prepaidLedgerCheckYield
+	prepaidLedgerCheckChunkAccounts = 1
+	prepaidLedgerCheckYield = 2 * time.Millisecond
+	t.Cleanup(func() {
+		prepaidLedgerCheckChunkAccounts = prevChunk
+		prepaidLedgerCheckYield = prevYield
+	})
+
+	store := openTestBillingStore(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	now := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
+	accounts := []string{"cw-1", "cw-2", "cw-3", "cw-4", "cw-5"}
+	for _, acct := range accounts {
+		seedPrepaidAccount(t, store, acct, 10_000_000)
+	}
+
+	var wg sync.WaitGroup
+	errCh := make(chan error, 1)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		seq := 0
+		for ctx.Err() == nil {
+			seq++
+			acct := accounts[seq%len(accounts)]
+			req := fmt.Sprintf("cw-%d", seq)
+			hold, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+				AccountID: acct, RequestID: req, Model: "m", NormalizedModel: "m", Funding: RoutedFundingPrepaid,
+				MaxPromptTokens: 1000, MaxOutputTokens: 500, PromptRatePerMtok: 1000, CompletionRateMtok: 2000,
+				GlobalMultiplierPPM: 1_000_000, Now: now.Add(time.Duration(seq) * time.Millisecond),
+			})
+			if err != nil {
+				if ctx.Err() != nil {
+					return
+				}
+				select {
+				case errCh <- fmt.Errorf("admit: %w", err):
+				default:
+				}
+				return
+			}
+			if _, err := store.CloseRoutedHold(ctx, RoutedCloseInput{
+				HoldID: hold.HoldID, PromptTokens: 100, CompletionTokens: 50,
+				Now: now.Add(time.Duration(seq) * time.Millisecond),
+			}); err != nil {
+				if ctx.Err() != nil {
+					return
+				}
+				select {
+				case errCh <- fmt.Errorf("close: %w", err):
+				default:
+				}
+				return
+			}
+		}
+	}()
+
+	for i := 0; i < 6; i++ {
+		drift, err := store.CheckPrepaidLedgerTotals(ctx)
+		if err != nil {
+			cancel()
+			wg.Wait()
+			t.Fatalf("check %d: %v", i, err)
+		}
+		if drift.Drifted != 0 || drift.MissingTriggers != 0 {
+			cancel()
+			wg.Wait()
+			t.Fatalf("check %d: unexpected false-positive drift %+v", i, drift)
+		}
+	}
+	cancel()
+	wg.Wait()
+	select {
+	case err := <-errCh:
+		t.Fatal(err)
+	default:
+	}
+}
+
+func TestPrepaidLedgerTotalsCheckContextCancelDuringYield(t *testing.T) {
+	prevChunk := prepaidLedgerCheckChunkAccounts
+	prevYield := prepaidLedgerCheckYield
+	prepaidLedgerCheckChunkAccounts = 1
+	prepaidLedgerCheckYield = 5 * time.Second
+	t.Cleanup(func() {
+		prepaidLedgerCheckChunkAccounts = prevChunk
+		prepaidLedgerCheckYield = prevYield
+	})
+
+	store := openTestBillingStore(t)
+	for _, acct := range []string{"c1", "c2", "c3"} {
+		seedPrepaidAccount(t, store, acct, 1000)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(40 * time.Millisecond)
+		cancel()
+	}()
+	start := time.Now()
+	_, err := store.CheckPrepaidLedgerTotals(ctx)
+	elapsed := time.Since(start)
+	if err != context.Canceled {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	if elapsed > time.Second {
+		t.Fatalf("cancel took %s, want < 1s", elapsed)
+	}
+}
+
+func TestPrepaidLedgerTotalsCheckReleasesSnapshotAndUsesIndexes(t *testing.T) {
+	prevChunk := prepaidLedgerCheckChunkAccounts
+	prevYield := prepaidLedgerCheckYield
+	prevHook := prepaidLedgerCheckBeforeYield
+	prepaidLedgerCheckChunkAccounts = 1
+	prepaidLedgerCheckYield = 0
+	t.Cleanup(func() {
+		prepaidLedgerCheckChunkAccounts = prevChunk
+		prepaidLedgerCheckYield = prevYield
+		prepaidLedgerCheckBeforeYield = prevHook
+	})
+
+	store := openTestBillingStore(t)
+	for _, acct := range []string{"w1", "w2", "w3"} {
+		seedPrepaidAccount(t, store, acct, 1000)
+	}
+
+	// Verify loose index scan uses each source table's leading account index
+	// for both hasCursor = false and hasCursor = true, with no full-table SCAN.
+	for _, src := range prepaidLedgerAccountSources {
+		for _, tc := range []struct {
+			name string
+			q    string
+			args []any
+		}{
+			{
+				name: "initial",
+				q: `EXPLAIN QUERY PLAN WITH RECURSIVE next_acct(acct) AS (
+    SELECT (SELECT MIN(` + src.col + `) FROM ` + src.table + `)
+    UNION ALL
+    SELECT (SELECT MIN(` + src.col + `) FROM ` + src.table + ` WHERE ` + src.col + ` > acct)
+      FROM next_acct
+     WHERE acct IS NOT NULL
+     LIMIT ?1
+)
+SELECT acct FROM next_acct WHERE acct IS NOT NULL`,
+				args: []any{10},
+			},
+			{
+				name: "cursor",
+				q: `EXPLAIN QUERY PLAN WITH RECURSIVE next_acct(acct) AS (
+    SELECT (SELECT MIN(` + src.col + `) FROM ` + src.table + ` WHERE ` + src.col + ` > ?1)
+    UNION ALL
+    SELECT (SELECT MIN(` + src.col + `) FROM ` + src.table + ` WHERE ` + src.col + ` > acct)
+      FROM next_acct
+     WHERE acct IS NOT NULL
+     LIMIT ?2
+)
+SELECT acct FROM next_acct WHERE acct IS NOT NULL`,
+				args: []any{"a", 10},
+			},
+		} {
+			rows, err := store.db.Query(tc.q, tc.args...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var plan []string
+			for rows.Next() {
+				var id, parent, unused int
+				var detail string
+				if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
+					_ = rows.Close()
+					t.Fatal(err)
+				}
+				plan = append(plan, detail)
+			}
+			rowErr := rows.Err()
+			_ = rows.Close()
+			if rowErr != nil {
+				t.Fatal(rowErr)
+			}
+			joined := strings.Join(plan, "\n")
+			if strings.Contains(joined, "SCAN "+src.table+" ") || strings.Contains(joined, "SCAN TABLE "+src.table) {
+				t.Fatalf("%s (%s) loose scan plan performs full table scan:\n%s", src.table, tc.name, joined)
+			}
+			if !strings.Contains(joined, "SEARCH "+src.table) {
+				t.Fatalf("%s (%s) loose scan plan does not seek %s via index:\n%s", src.table, tc.name, src.table, joined)
+			}
+		}
+	}
+
+	// Synchronize deterministically right after chunk 1 releases its snapshot
+	// and verify a WAL TRUNCATE checkpoint succeeds with busy == 0.
+	enteredYield := make(chan struct{})
+	releaseYield := make(chan struct{})
+	var once sync.Once
+	prepaidLedgerCheckBeforeYield = func() {
+		once.Do(func() {
+			close(enteredYield)
+			<-releaseYield
+		})
+	}
+	done := make(chan error, 1)
+	go func() {
+		drift, err := store.CheckPrepaidLedgerTotals(context.Background())
+		if err != nil {
+			done <- err
+			return
+		}
+		if drift.Accounts != 3 || drift.Drifted != 0 {
+			done <- fmt.Errorf("unexpected drift: %+v", drift)
+			return
+		}
+		done <- nil
+	}()
+	<-enteredYield
+	var busy, logFrames, checkpointed int
+	err := store.db.QueryRow(`PRAGMA wal_checkpoint(TRUNCATE)`).Scan(&busy, &logFrames, &checkpointed)
+	close(releaseYield)
+	if err != nil {
+		<-done
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if busy != 0 {
+		t.Fatalf("wal_checkpoint(TRUNCATE) busy=%d log=%d checkpointed=%d, want busy=0 during yield", busy, logFrames, checkpointed)
 	}
 }

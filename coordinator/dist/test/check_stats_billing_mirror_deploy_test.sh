@@ -168,16 +168,43 @@ for name in ("BOOTSTRAP_SQL", "MIGRATION_SQL", "MIRROR_GO"):
     signature(os.environ[name])
 
 go = open(os.environ["MIRROR_GO"], encoding="utf-8").read()
-call = re.search(
-    r"SELECT stats_billing_mirror_upsert_request_credit\((.*?)\)`,",
+fn_match = re.search(
+    r"func upsertRequestCredits\b.*?const query = `([^`]*)`",
     go,
     flags=re.S,
 )
-if not call:
-    raise AssertionError("missing mirror upsert call")
-placeholders = [int(value) for value in re.findall(r"\$(\d+)", call.group(1))]
-if placeholders != list(range(1, 21)):
-    raise AssertionError(f"mirror call placeholders {placeholders!r}")
+if not fn_match:
+    raise AssertionError("missing upsertRequestCredits query")
+query = fn_match.group(1)
+expected_c_cols = [f"c{i}" for i in range(1, 21)]
+expected_v_args = [f"v.c{i}" for i in range(1, 21)]
+expected_unnest = [
+    "$1::bigint[]", "$2::text[]", "$3::integer[]", "$4::text[]",
+    "$5::timestamptz[]", "$6::timestamptz[]", "$7::timestamptz[]",
+    "$8::bigint[]", "$9::bigint[]", "$10::bigint[]", "$11::text[]",
+    "$12::bigint[]", "$13::text[]", "$14::boolean[]", "$15::text[]",
+    "$16::boolean[]", "$17::text[]", "$18::text[]", "$19::boolean[]",
+    "$20::boolean[]",
+]
+q_match = re.search(
+    r"SELECT stats_billing_mirror_upsert_request_credit\((.*?)\)\s*"
+    r"FROM\s*\(\s*SELECT\s+(.*?)\s*FROM\s+UNNEST\((.*?)\)\s*"
+    r"WITH ORDINALITY AS u\((.*?)\)\s*ORDER BY ord\s*\)\s*AS v\s*$",
+    query,
+    flags=re.S,
+)
+if not q_match:
+    raise AssertionError(f"unexpected batched mirror upsert query shape: {query!r}")
+def csv_tokens(raw):
+    return [tok.strip() for tok in raw.split(",") if tok.strip()]
+if csv_tokens(q_match.group(1)) != expected_v_args:
+    raise AssertionError(f"mirror call args {csv_tokens(q_match.group(1))!r}")
+if csv_tokens(q_match.group(2)) != expected_c_cols + ["ord"]:
+    raise AssertionError(f"mirror inner select cols {csv_tokens(q_match.group(2))!r}")
+if csv_tokens(q_match.group(3)) != expected_unnest:
+    raise AssertionError(f"mirror unnest casts {csv_tokens(q_match.group(3))!r}")
+if csv_tokens(q_match.group(4)) != expected_c_cols + ["ord"]:
+    raise AssertionError(f"mirror alias cols {csv_tokens(q_match.group(4))!r}")
 PY
 then
   fail "binary, bootstrap, and migration mirror signatures diverge"

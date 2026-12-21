@@ -8,25 +8,31 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/augstar/macprovider-coordinator/internal/sqliteutil"
-	_ "github.com/lib/pq"
+	"github.com/lib/pq"
 	_ "modernc.org/sqlite"
 )
 
 const (
-	DefaultSQLitePath  = "/var/lib/macprovider/coordinator.db"
-	DefaultBatchSize   = 5000
-	DefaultOverlapRows = 1000
-	DefaultRunTimeout  = 25 * time.Second
+	DefaultSQLitePath      = "/var/lib/macprovider/coordinator.db"
+	DefaultBatchSize       = 5000
+	DefaultUpsertBatchSize = 500
+	DefaultOverlapRows     = 1000
+	DefaultRunTimeout      = 25 * time.Second
 
 	StateSource       = "sqlite-ledger-request-credits"
 	RoutedStateSource = "sqlite-routed-billing-charges"
 )
+
+// upsertBatchSize bounds how many rows are sent per UNNEST round trip to
+// PostgreSQL. Overridable in tests.
+var upsertBatchSize = DefaultUpsertBatchSize
 
 type Options struct {
 	SQLitePath   string
@@ -693,23 +699,17 @@ func ApplyWithRouted(ctx context.Context, db *sql.DB, rows []RequestCredit, prov
 	if !locked {
 		return errors.New("another stats billing mirror run is active")
 	}
-	for _, p := range providers {
-		if err := ensureProvider(ctx, tx, p); err != nil {
-			return err
-		}
+	if err := ensureProviders(ctx, tx, providers); err != nil {
+		return err
 	}
-	for _, row := range rows {
-		if err := upsertRequestCredit(ctx, tx, row); err != nil {
-			return err
-		}
+	if err := upsertRequestCredits(ctx, tx, rows); err != nil {
+		return err
 	}
 	if err := SaveState(ctx, tx, state); err != nil {
 		return err
 	}
-	for _, rc := range routedRows {
-		if err := upsertRoutedCharge(ctx, tx, rc); err != nil {
-			return err
-		}
+	if err := upsertRoutedCharges(ctx, tx, routedRows); err != nil {
+		return err
 	}
 	if len(routedRows) > 0 || lastRoutedID > 0 {
 		if err := SaveStateSource(ctx, tx, RoutedStateSource, State{LastRequestID: lastRoutedID}); err != nil {
@@ -756,41 +756,207 @@ func SaveStateSource(ctx context.Context, tx *sql.Tx, source string, state State
 	return nil
 }
 
-func upsertRoutedCharge(ctx context.Context, tx *sql.Tx, row RoutedCharge) error {
-	if _, err := tx.ExecContext(ctx, `SELECT stats_billing_mirror_upsert_routed_charge(
-    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12
-)`,
-		row.SQLiteChargeID, row.HoldID, row.RequestID, row.Model, row.NormalizedModel,
-		row.Funding, row.Day, row.PromptTokens, row.CompletionTokens,
-		row.GrossCredits, row.SettleReason, row.ChargedAt); err != nil {
-		return fmt.Errorf("upsert routed charge %q: %w", row.RequestID, err)
+func effectiveUpsertBatchSize() int {
+	if upsertBatchSize <= 0 {
+		return DefaultUpsertBatchSize
+	}
+	return upsertBatchSize
+}
+
+func upsertRoutedCharges(ctx context.Context, tx *sql.Tx, rows []RoutedCharge) error {
+	if len(rows) == 0 {
+		return nil
+	}
+	const query = `
+SELECT stats_billing_mirror_upsert_routed_charge(
+    v.c1, v.c2, v.c3, v.c4, v.c5, v.c6, v.c7, v.c8, v.c9, v.c10, v.c11, v.c12
+)
+  FROM (
+    SELECT c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12, ord
+      FROM UNNEST(
+        $1::bigint[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[],
+        $7::text[], $8::bigint[], $9::bigint[], $10::bigint[], $11::text[], $12::timestamptz[]
+      ) WITH ORDINALITY AS u(
+        c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12, ord
+      )
+     ORDER BY ord
+  ) AS v`
+	batchSize := effectiveUpsertBatchSize()
+	for start := 0; start < len(rows); start += batchSize {
+		end := minInt(start+batchSize, len(rows))
+		chunk := rows[start:end]
+		n := len(chunk)
+		chargeIDs := make([]int64, n)
+		holdIDs := make([]string, n)
+		requestIDs := make([]string, n)
+		models := make([]string, n)
+		normalizedModels := make([]string, n)
+		fundings := make([]string, n)
+		days := make([]string, n)
+		promptTokens := make([]int64, n)
+		completionTokens := make([]int64, n)
+		grossCredits := make([]int64, n)
+		settleReasons := make([]string, n)
+		chargedAts := make([]string, n)
+		for i, row := range chunk {
+			chargeIDs[i] = row.SQLiteChargeID
+			holdIDs[i] = row.HoldID
+			requestIDs[i] = row.RequestID
+			models[i] = row.Model
+			normalizedModels[i] = row.NormalizedModel
+			fundings[i] = row.Funding
+			days[i] = row.Day
+			promptTokens[i] = row.PromptTokens
+			completionTokens[i] = row.CompletionTokens
+			grossCredits[i] = row.GrossCredits
+			settleReasons[i] = row.SettleReason
+			chargedAts[i] = row.ChargedAt.UTC().Format(time.RFC3339Nano)
+		}
+		if _, err := tx.ExecContext(ctx, query,
+			pq.Array(chargeIDs), pq.Array(holdIDs), pq.Array(requestIDs),
+			pq.Array(models), pq.Array(normalizedModels), pq.Array(fundings),
+			pq.Array(days), pq.Array(promptTokens), pq.Array(completionTokens),
+			pq.Array(grossCredits), pq.Array(settleReasons), pq.Array(chargedAts),
+		); err != nil {
+			return fmt.Errorf("upsert routed charges batch [%d:%d]: %w", start, end, err)
+		}
 	}
 	return nil
 }
 
-func ensureProvider(ctx context.Context, tx *sql.Tx, p ProviderIdentity) error {
-	tokenHash := syntheticTokenHash(p.ProviderID)
-	if _, err := tx.ExecContext(ctx, `SELECT stats_billing_mirror_ensure_provider($1, $2, $3, $4, $5)`,
-		tokenHash, p.ProviderID, p.ProviderName, p.CreatedAt, nullTimeArg(p.LastUsedAt)); err != nil {
-		return fmt.Errorf("ensure provider %q: %w", p.ProviderID, err)
+func ensureProviders(ctx context.Context, tx *sql.Tx, providers []ProviderIdentity) error {
+	if len(providers) == 0 {
+		return nil
+	}
+	const query = `
+SELECT stats_billing_mirror_ensure_provider(v.c1, v.c2, v.c3, v.c4, v.c5)
+  FROM (
+    SELECT c1, c2, c3, c4, c5, ord
+      FROM UNNEST(
+        $1::text[], $2::text[], $3::text[], $4::timestamptz[], $5::timestamptz[]
+      ) WITH ORDINALITY AS u(c1, c2, c3, c4, c5, ord)
+     ORDER BY ord
+  ) AS v`
+	batchSize := effectiveUpsertBatchSize()
+	for start := 0; start < len(providers); start += batchSize {
+		end := minInt(start+batchSize, len(providers))
+		chunk := providers[start:end]
+		n := len(chunk)
+		tokenHashes := make([]string, n)
+		providerIDs := make([]string, n)
+		providerNames := make([]string, n)
+		createdAts := make([]string, n)
+		lastUsedAts := make([]sql.NullString, n)
+		for i, p := range chunk {
+			tokenHashes[i] = syntheticTokenHash(p.ProviderID)
+			providerIDs[i] = p.ProviderID
+			providerNames[i] = p.ProviderName
+			createdAts[i] = p.CreatedAt.UTC().Format(time.RFC3339Nano)
+			lastUsedAts[i] = nullTimeStringArg(p.LastUsedAt)
+		}
+		if _, err := tx.ExecContext(ctx, query,
+			pq.Array(tokenHashes), pq.Array(providerIDs), pq.Array(providerNames),
+			pq.Array(createdAts), pq.Array(lastUsedAts),
+		); err != nil {
+			return fmt.Errorf("ensure providers batch [%d:%d]: %w", start, end, err)
+		}
 	}
 	return nil
 }
 
-func upsertRequestCredit(ctx context.Context, tx *sql.Tx, row RequestCredit) error {
-	if _, err := tx.ExecContext(ctx, `SELECT stats_billing_mirror_upsert_request_credit(
-    $1, $2, $3, $4, $5, $6, $7,
-    $8, $9, $10, $11,
-    $12, $13, $14, $15, $16,
-    $17, $18, $19, $20
-)`,
-		row.SQLiteID, row.RequestID, row.AttemptN, row.ProviderID, row.TSUTC, row.CreatedAtUTC, nullTimeArg(row.UpdatedAtUTC),
-		nullInt64Arg(row.PromptTokens), nullInt64Arg(row.CompletionTokens), nullInt64Arg(row.EstimatedCompletionTokens),
-		row.UsageSource, row.ProviderCredits, row.FaultFlag, row.Quarantined, row.SettlementPolicyMode, row.Spec022Verified,
-		row.RequestedPrivacyMode, row.EffectivePrivacyOutcome, row.PositiveVerificationExcluded, row.RewardsExcluded); err != nil {
-		return fmt.Errorf("upsert request credit %q/%d/%q: %w", row.RequestID, row.AttemptN, row.ProviderID, err)
+func upsertRequestCredits(ctx context.Context, tx *sql.Tx, rows []RequestCredit) error {
+	if len(rows) == 0 {
+		return nil
+	}
+	const query = `
+SELECT stats_billing_mirror_upsert_request_credit(
+    v.c1, v.c2, v.c3, v.c4, v.c5, v.c6, v.c7,
+    v.c8, v.c9, v.c10, v.c11,
+    v.c12, v.c13, v.c14, v.c15, v.c16,
+    v.c17, v.c18, v.c19, v.c20
+)
+  FROM (
+    SELECT c1, c2, c3, c4, c5, c6, c7, c8, c9, c10,
+           c11, c12, c13, c14, c15, c16, c17, c18, c19, c20, ord
+      FROM UNNEST(
+        $1::bigint[], $2::text[], $3::integer[], $4::text[], $5::timestamptz[], $6::timestamptz[], $7::timestamptz[],
+        $8::bigint[], $9::bigint[], $10::bigint[], $11::text[],
+        $12::bigint[], $13::text[], $14::boolean[], $15::text[], $16::boolean[],
+        $17::text[], $18::text[], $19::boolean[], $20::boolean[]
+      ) WITH ORDINALITY AS u(
+        c1, c2, c3, c4, c5, c6, c7, c8, c9, c10,
+        c11, c12, c13, c14, c15, c16, c17, c18, c19, c20, ord
+      )
+     ORDER BY ord
+  ) AS v`
+	batchSize := effectiveUpsertBatchSize()
+	for start := 0; start < len(rows); start += batchSize {
+		end := minInt(start+batchSize, len(rows))
+		chunk := rows[start:end]
+		n := len(chunk)
+		sqliteIDs := make([]int64, n)
+		requestIDs := make([]string, n)
+		attemptNs := make([]int32, n)
+		providerIDs := make([]string, n)
+		tsUTCs := make([]string, n)
+		createdAtUTCs := make([]string, n)
+		updatedAtUTCs := make([]sql.NullString, n)
+		promptTokens := make([]sql.NullInt64, n)
+		completionTokens := make([]sql.NullInt64, n)
+		estimatedCompletionTokens := make([]sql.NullInt64, n)
+		usageSources := make([]string, n)
+		providerCredits := make([]int64, n)
+		faultFlags := make([]string, n)
+		quarantined := make([]bool, n)
+		settlementPolicyModes := make([]string, n)
+		spec022Verified := make([]bool, n)
+		requestedPrivacyModes := make([]string, n)
+		effectivePrivacyOutcomes := make([]string, n)
+		positiveVerificationExcluded := make([]bool, n)
+		rewardsExcluded := make([]bool, n)
+		for i, row := range chunk {
+			if row.AttemptN < math.MinInt32 || row.AttemptN > math.MaxInt32 {
+				return fmt.Errorf("upsert request credit %q/%d/%q: attempt_n out of int32 range", row.RequestID, row.AttemptN, row.ProviderID)
+			}
+			sqliteIDs[i] = row.SQLiteID
+			requestIDs[i] = row.RequestID
+			attemptNs[i] = int32(row.AttemptN)
+			providerIDs[i] = row.ProviderID
+			tsUTCs[i] = row.TSUTC.UTC().Format(time.RFC3339Nano)
+			createdAtUTCs[i] = row.CreatedAtUTC.UTC().Format(time.RFC3339Nano)
+			updatedAtUTCs[i] = nullTimeStringArg(row.UpdatedAtUTC)
+			promptTokens[i] = row.PromptTokens
+			completionTokens[i] = row.CompletionTokens
+			estimatedCompletionTokens[i] = row.EstimatedCompletionTokens
+			usageSources[i] = row.UsageSource
+			providerCredits[i] = row.ProviderCredits
+			faultFlags[i] = row.FaultFlag
+			quarantined[i] = row.Quarantined
+			settlementPolicyModes[i] = row.SettlementPolicyMode
+			spec022Verified[i] = row.Spec022Verified
+			requestedPrivacyModes[i] = row.RequestedPrivacyMode
+			effectivePrivacyOutcomes[i] = row.EffectivePrivacyOutcome
+			positiveVerificationExcluded[i] = row.PositiveVerificationExcluded
+			rewardsExcluded[i] = row.RewardsExcluded
+		}
+		if _, err := tx.ExecContext(ctx, query,
+			pq.Array(sqliteIDs), pq.Array(requestIDs), pq.Array(attemptNs), pq.Array(providerIDs),
+			pq.Array(tsUTCs), pq.Array(createdAtUTCs), pq.Array(updatedAtUTCs),
+			pq.Array(promptTokens), pq.Array(completionTokens), pq.Array(estimatedCompletionTokens), pq.Array(usageSources),
+			pq.Array(providerCredits), pq.Array(faultFlags), pq.Array(quarantined), pq.Array(settlementPolicyModes), pq.Array(spec022Verified),
+			pq.Array(requestedPrivacyModes), pq.Array(effectivePrivacyOutcomes), pq.Array(positiveVerificationExcluded), pq.Array(rewardsExcluded),
+		); err != nil {
+			return fmt.Errorf("upsert request credits batch [%d:%d]: %w", start, end, err)
+		}
 	}
 	return nil
+}
+
+func nullTimeStringArg(v sql.NullTime) sql.NullString {
+	if !v.Valid {
+		return sql.NullString{}
+	}
+	return sql.NullString{String: v.Time.UTC().Format(time.RFC3339Nano), Valid: true}
 }
 
 func mergeRequestCredits(a, b []RequestCredit) []RequestCredit {
@@ -873,20 +1039,6 @@ func parseTimeText(raw string) (time.Time, error) {
 		}
 	}
 	return time.Time{}, fmt.Errorf("invalid timestamp %q", raw)
-}
-
-func nullTimeArg(v sql.NullTime) any {
-	if !v.Valid {
-		return nil
-	}
-	return v.Time.UTC()
-}
-
-func nullInt64Arg(v sql.NullInt64) any {
-	if !v.Valid {
-		return nil
-	}
-	return v.Int64
 }
 
 var schemaStatements = []string{

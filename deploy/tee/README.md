@@ -905,6 +905,19 @@ databases and C1 TLS storage directly under the production compose file.
     (`-export-db`, see [DB-IMPORT.md](DB-IMPORT.md)), run the upgrade inside a
     planned maintenance window, do not rely on old-image failback, and restore
     the pre-upgrade backup if rollback is required.
+- **Rolling deploy tooling:**
+  - `scripts/ops/gateway_schema_check.py --from <ref> --to <ref> --json`
+    classifies changes across both `gateway.db` (`maxKnownSchemaVersion`) and
+    `seller-market.db` (`storeMigrations`) and emits `schema_rollback_safe`.
+  - `scripts/ops/gateway-roll.sh` enforces `check_tee_compose.py
+    --require-pinned`, `check_env_file.py`, `schema_rollback_safe` (hard
+    refusal on `--mode rollback`), stages deploys in a private temp directory
+    (never inside `deploy/tee`, never `--confirm-data-wipe`), checks all four
+    settlement-journal counters during fence, passes `--env-file .env.standby`
+    for standby one-shots, and unconditionally refuses `cvms stop`.
+  - `scripts/ops/gateway-roll-probe.py` probes `/healthz`, optional
+    non-streaming completions (recording `X-Malibu-Request-Id` for post-roll
+    reconciliation), and optional SSE streams ending with `data: [DONE]`.
 
 ## Known limits
 

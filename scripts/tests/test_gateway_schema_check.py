@@ -1,0 +1,173 @@
+#!/usr/bin/env python3
+"""Tests for scripts/ops/gateway_schema_check.py."""
+from __future__ import annotations
+
+import importlib.util
+import json
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+SCRIPT = REPO_ROOT / "scripts" / "ops" / "gateway_schema_check.py"
+
+spec = importlib.util.spec_from_file_location("gateway_schema_check", SCRIPT)
+assert spec and spec.loader
+MOD = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(MOD)
+
+
+def _git(repo: Path, *args: str) -> str:
+    r = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, check=True)
+    return r.stdout.strip()
+
+
+def _init_repo(tmp: Path) -> Path:
+    repo = tmp / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.email", "test@example.com")
+    _git(repo, "config", "user.name", "Test")
+    sqlite_dir = repo / "gateway" / "internal" / "storage" / "sqlite"
+    sqlite_dir.mkdir(parents=True)
+    (sqlite_dir / "store.go").write_text(
+        """package sqlite
+
+const maxKnownSchemaVersion = 20
+
+func migrate() string {
+    return `CREATE TABLE IF NOT EXISTS items (id TEXT PRIMARY KEY, name TEXT);`
+}
+""",
+        encoding="utf-8",
+    )
+    seller_dir = repo / "gateway" / "internal" / "sellermarket"
+    seller_dir.mkdir(parents=True)
+    (seller_dir / "store.go").write_text(
+        """package sellermarket
+
+var storeMigrations = []string{
+    `CREATE TABLE IF NOT EXISTS offers (id TEXT PRIMARY KEY);`,
+    `CREATE TABLE IF NOT EXISTS tickets (id TEXT PRIMARY KEY);`,
+}
+""",
+        encoding="utf-8",
+    )
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "base")
+    return repo
+
+
+class GatewaySchemaCheckTest(unittest.TestCase):
+    def test_unchanged_schema_is_rollback_safe(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_repo(Path(tmp))
+            base = _git(repo, "rev-parse", "HEAD")
+            (repo / "gateway" / "internal" / "storage" / "sqlite" / "helper.go").write_text(
+                "package sqlite\nfunc ok() int { return 1 }\n", encoding="utf-8"
+            )
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "no schema change")
+            head = _git(repo, "rev-parse", "HEAD")
+            res = MOD.classify_gateway_schema_diff(repo, base, head)
+            self.assertEqual(res["classification"], "unchanged")
+            self.assertTrue(res["schema_rollback_safe"])
+            self.assertEqual(res["gateway_schema_version"], {"from": 20, "to": 20})
+            self.assertEqual(res["seller_schema_version"], {"from": 2, "to": 2})
+
+    def test_additive_new_table_is_rollback_safe(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_repo(Path(tmp))
+            base = _git(repo, "rev-parse", "HEAD")
+            (repo / "gateway" / "internal" / "storage" / "sqlite" / "extra.go").write_text(
+                """package sqlite
+func extraDDL() string {
+    return `CREATE TABLE IF NOT EXISTS extra_notes (id TEXT PRIMARY KEY, body TEXT);`
+}
+""",
+                encoding="utf-8",
+            )
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "additive table")
+            head = _git(repo, "rev-parse", "HEAD")
+            res = MOD.classify_gateway_schema_diff(repo, base, head)
+            self.assertEqual(res["classification"], "additive", res)
+            self.assertTrue(res["schema_rollback_safe"])
+
+    def test_max_known_schema_version_bump_is_non_additive(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_repo(Path(tmp))
+            base = _git(repo, "rev-parse", "HEAD")
+            p = repo / "gateway" / "internal" / "storage" / "sqlite" / "store.go"
+            p.write_text(p.read_text(encoding="utf-8").replace("= 20", "= 21"), encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "bump schema v21")
+            head = _git(repo, "rev-parse", "HEAD")
+            res = MOD.classify_gateway_schema_diff(repo, base, head)
+            self.assertEqual(res["classification"], "non_additive")
+            self.assertFalse(res["schema_rollback_safe"])
+            self.assertTrue(any("maxKnownSchemaVersion increases 20 -> 21" in r for r in res["reasons"]), res["reasons"])
+
+    def test_seller_store_migrations_bump_is_non_additive(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_repo(Path(tmp))
+            base = _git(repo, "rev-parse", "HEAD")
+            p = repo / "gateway" / "internal" / "sellermarket" / "store.go"
+            p.write_text(
+                p.read_text(encoding="utf-8").replace(
+                    "}\n",
+                    "    `CREATE TABLE IF NOT EXISTS seller_notes (id TEXT PRIMARY KEY);`,\n}\n",
+                ),
+                encoding="utf-8",
+            )
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "add seller migration")
+            head = _git(repo, "rev-parse", "HEAD")
+            res = MOD.classify_gateway_schema_diff(repo, base, head)
+            self.assertEqual(res["classification"], "non_additive")
+            self.assertFalse(res["schema_rollback_safe"])
+            self.assertTrue(any("storeMigrations increases 2 -> 3" in r for r in res["reasons"]), res["reasons"])
+
+    def test_drop_column_is_non_additive(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_repo(Path(tmp))
+            base = _git(repo, "rev-parse", "HEAD")
+            (repo / "gateway" / "internal" / "storage" / "sqlite" / "drop.go").write_text(
+                """package sqlite
+func drop() string {
+    return `ALTER TABLE items DROP COLUMN name;`
+}
+""",
+                encoding="utf-8",
+            )
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "drop col")
+            head = _git(repo, "rev-parse", "HEAD")
+            res = MOD.classify_gateway_schema_diff(repo, base, head)
+            self.assertEqual(res["classification"], "non_additive")
+            self.assertFalse(res["schema_rollback_safe"])
+
+    def test_invalid_ref_returns_exit_2(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_repo(Path(tmp))
+            proc = subprocess.run(
+                ["python3", str(SCRIPT), "--repo", str(repo), "--from", "does-not-exist", "--to", "HEAD", "--json"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 2)
+            payload = json.loads(proc.stdout)
+            self.assertEqual(payload["classification"], "unknown")
+            self.assertFalse(payload["schema_rollback_safe"])
+
+    def test_real_repo_head_parses_both_schema_versions(self) -> None:
+        res = MOD.classify_gateway_schema_diff(REPO_ROOT, "HEAD", "HEAD")
+        self.assertEqual(res["classification"], "unchanged")
+        self.assertTrue(res["schema_rollback_safe"])
+        self.assertGreaterEqual(res["gateway_schema_version"]["from"], 20)
+        self.assertGreaterEqual(res["seller_schema_version"]["from"], 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

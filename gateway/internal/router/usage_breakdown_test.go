@@ -82,6 +82,12 @@ func TestUsageReportsLimitsModelsAndRecentRequestsForTheCallerOnly(t *testing.T)
 
 	resp := assertStatus(t, h, http.MethodGet, "/v1/usage", key, "", "1.2.3.4", http.StatusOK)
 	body := decodeUsageBreakdown(t, resp.Body.Bytes())
+	deadline := time.Now().Add(2 * time.Second)
+	for len(body.Models) == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+		resp = assertStatus(t, h, http.MethodGet, "/v1/usage", key, "", "1.2.3.4", http.StatusOK)
+		body = decodeUsageBreakdown(t, resp.Body.Bytes())
+	}
 	if body.Window != "today" || body.WindowStart != "2026-05-29T00:00:00Z" {
 		t.Fatalf("window = %q from %q, want today from the UTC day", body.Window, body.WindowStart)
 	}

@@ -498,10 +498,9 @@ func (j *Journal) waitForSyncBatch(batch *syncBatch) error {
 		if !j.syncInFlight {
 			lead := j.pendingSync
 			if lead == nil {
-				// Defensive: batch.done must already be closed when pendingSync is nil.
-				err := batch.err
+				// Defensive fail-closed: batch.done must already be closed when pendingSync is nil.
 				j.mu.Unlock()
-				return err
+				return errors.New("settlement journal: missing pending sync batch")
 			}
 			j.pendingSync = nil
 			j.syncInFlight = true

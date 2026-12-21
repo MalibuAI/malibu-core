@@ -465,6 +465,18 @@ func readDemandEvent(t *testing.T, dbPath, accountID string) demandEventSnapshot
 	}
 }
 
+func waitForDemandEventCount(t *testing.T, dbPath, accountID string, want int) int {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		got := demandEventCount(t, dbPath, accountID)
+		if got == want || time.Now().After(deadline) {
+			return got
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 func demandEventCount(t *testing.T, dbPath, accountID string) int {
 	t.Helper()
 	db, err := sql.Open("sqlite", dbPath)

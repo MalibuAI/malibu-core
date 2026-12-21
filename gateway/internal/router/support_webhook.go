@@ -180,7 +180,7 @@ func (d *supportWebhookDispatcher) close(ctx context.Context) {
 	// lost (with its ticket id) instead of leaving them untried and unseen.
 	d.abandonCancel()
 	if hasDeadline {
-		abandonWait = time.Until(deadline)
+		abandonWait = min(abandonWait, time.Until(deadline))
 	}
 	if abandonWait > 0 {
 		timer := time.NewTimer(abandonWait)

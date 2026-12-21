@@ -13,6 +13,7 @@ import (
 	"errors"
 	"io"
 	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1025,6 +1026,65 @@ func TestPeerCertificateMustBeOurs(t *testing.T) {
 		if err := p.verifyPeer([][]byte{der}, nil); err == nil {
 			t.Errorf("%s: certificate with our key accepted", name)
 		}
+	}
+}
+
+func TestClientTLSSendsURLHostAsSNI(t *testing.T) {
+	p, err := NewPeerIdentity(bytes.Repeat([]byte{9}, SeedBytes))
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := NewPeerIdentity(bytes.Repeat([]byte{8}, SeedBytes))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := p.ClientTLS().ServerName; got != "" {
+		t.Fatalf("ClientTLS().ServerName = %q, want empty so URL host is sent as SNI", got)
+	}
+	const wantSNI = "instance-9444s.example.test"
+	var gotSNI atomic.Value
+	srvCfg := p.ServerTLS()
+	srvCfg.GetConfigForClient = func(chi *tls.ClientHelloInfo) (*tls.Config, error) {
+		gotSNI.Store(chi.ServerName)
+		return srvCfg, nil
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})}
+	go func() { _ = srv.Serve(tls.NewListener(ln, srvCfg)) }()
+	defer srv.Close()
+
+	_, port, err := net.SplitHostPort(ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dialer := &net.Dialer{Timeout: 5 * time.Second}
+	client := p.Client(5 * time.Second)
+	client.Transport.(*http.Transport).DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return dialer.DialContext(ctx, network, net.JoinHostPort("127.0.0.1", port))
+	}
+	resp, err := client.Get("https://" + wantSNI + "/ok")
+	if err != nil {
+		t.Fatalf("peer mTLS request failed: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusOK)
+	}
+	if sni, _ := gotSNI.Load().(string); sni != wantSNI {
+		t.Fatalf("TLS ClientHello SNI = %q, want %q", sni, wantSNI)
+	}
+	badClient := other.Client(5 * time.Second)
+	badClient.Transport.(*http.Transport).DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return dialer.DialContext(ctx, network, net.JoinHostPort("127.0.0.1", port))
+	}
+	if resp, err := badClient.Get("https://" + wantSNI + "/ok"); err == nil {
+		_ = resp.Body.Close()
+		t.Fatal("peer with wrong key unexpectedly accepted")
 	}
 }
 

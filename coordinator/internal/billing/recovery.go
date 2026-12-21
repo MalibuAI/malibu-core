@@ -126,7 +126,10 @@ func (s *Store) RecoverLedger(ctx context.Context, in RecoverInput) (retErr erro
 					return err
 				}
 			}
-			writeCtx, cancelWrite := newRecoveryWriteContext(ctx, run.leaseExpiresAt)
+			writeCtx, cancelWrite, err := newRecoveryWriteContext(ctx, run.leaseExpiresAt)
+			if err != nil {
+				return err
+			}
 			affected, leaseExpiresAt, err := s.recoverOrphanBatch(writeCtx, in, run, candidates, next, hasMore)
 			cancelWrite()
 			if err != nil {
@@ -170,7 +173,10 @@ func (s *Store) RecoverLedger(ctx context.Context, in RecoverInput) (retErr erro
 		}
 		batchPending := pendingStats.add(cleanStats)
 		if len(dirtyIDs) > 0 {
-			writeCtx, cancelWrite := newRecoveryWriteContext(ctx, run.leaseExpiresAt)
+			writeCtx, cancelWrite, err := newRecoveryWriteContext(ctx, run.leaseExpiresAt)
+			if err != nil {
+				return err
+			}
 			poolAttested, err := s.recoveryPoolAttestedRoutes(writeCtx, dirtyIDs)
 			if err != nil {
 				cancelWrite()
@@ -199,7 +205,10 @@ func (s *Store) RecoverLedger(ctx context.Context, in RecoverInput) (retErr erro
 						return err
 					}
 				}
-				writeCtx, cancelWrite := newRecoveryWriteContext(ctx, run.leaseExpiresAt)
+				writeCtx, cancelWrite, err := newRecoveryWriteContext(ctx, run.leaseExpiresAt)
+				if err != nil {
+					return err
+				}
 				leaseExpiresAt, err := s.checkpointRecoveryRequestTx(writeCtx, run, batchPending, next, hasMore)
 				cancelWrite()
 				if err != nil {
@@ -237,14 +246,19 @@ func (s *Store) RecoverLedger(ctx context.Context, in RecoverInput) (retErr erro
 	return nil
 }
 
-func newRecoveryWriteContext(parent context.Context, leaseExpiresAt time.Time) (context.Context, context.CancelFunc) {
+func newRecoveryWriteContext(parent context.Context, leaseExpiresAt time.Time) (context.Context, context.CancelFunc, error) {
 	budget := recoverLedgerBatchBudget
 	if !leaseExpiresAt.IsZero() {
-		if remaining := time.Until(leaseExpiresAt) - time.Second; remaining > 0 && remaining < budget {
+		remaining := time.Until(leaseExpiresAt) - time.Second
+		if remaining <= 0 {
+			return nil, nil, ErrRecoveryInProgress
+		}
+		if remaining < budget {
 			budget = remaining
 		}
 	}
-	return context.WithTimeout(parent, budget)
+	ctx, cancel := context.WithTimeout(parent, budget)
+	return ctx, cancel, nil
 }
 
 func recoveryLeaseNeedsRenew(leaseExpiresAt time.Time) bool {

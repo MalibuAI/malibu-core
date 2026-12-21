@@ -106,60 +106,82 @@ func TestRecoverLedgerCleanBatchesUseReadDBForPreFilter(t *testing.T) {
 
 	in := seedCleanRecoveryFixture(t, reqStore, store, recoverLedgerBatchRows+2)
 
-	// Open a separate writer handle to hold BEGIN IMMEDIATE across clean
-	// pre-filter batches; if nextRecoveryIDs or either pre-filter touched the
-	// writer lock or s.db's busy path, they would block until timeout.
-	lockDB, err := sql.Open("sqlite", dbPath+"?_pragma=journal_mode(WAL)&_pragma=busy_timeout=0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = lockDB.Close() })
+	// Pin store.db's sole writer connection with BEGIN IMMEDIATE across clean
+	// pre-filter batches; if nextRecoveryIDs or either pre-filter touched s.db
+	// instead of s.reader(), they would block until batch budget expiry.
+	store.db.SetMaxOpenConns(1)
 
 	origYield := recoverLedgerBatchYield
 	origBudget := recoverLedgerBatchBudget
 	recoverLedgerBatchYield = 0
 	recoverLedgerBatchBudget = 500 * time.Millisecond
-	t.Cleanup(func() {
-		recoverLedgerBatchYield = origYield
-		recoverLedgerBatchBudget = origBudget
-		recoverLedgerAfterClaimForTest = nil
-		recoverLedgerBeforeWriteTxForTest = nil
-	})
 	var lockConn *sql.Conn
-	lockHeld := false
-	lockReleased := false
-	recoverLedgerAfterClaimForTest = func() {
-		c, err := lockDB.Conn(ctx)
+	orphanPinned, requestPinned := false, false
+	orphanReleased, requestReleased := false, false
+	pinWriter := func(phase string) {
+		if lockConn != nil {
+			return
+		}
+		c, err := store.db.Conn(ctx)
 		if err != nil {
-			t.Errorf("lock conn: %v", err)
+			t.Errorf("pin store.db conn (%s): %v", phase, err)
 			return
 		}
 		if _, err := c.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
 			_ = c.Close()
-			t.Errorf("lock BEGIN IMMEDIATE: %v", err)
+			t.Errorf("pin store.db BEGIN IMMEDIATE (%s): %v", phase, err)
 			return
 		}
 		lockConn = c
-		lockHeld = true
+		if phase == "orphan" {
+			orphanPinned = true
+		} else {
+			requestPinned = true
+		}
+	}
+	releaseWriter := func(phase string) {
+		if lockConn == nil {
+			return
+		}
+		_, _ = lockConn.ExecContext(context.Background(), `ROLLBACK`)
+		_ = lockConn.Close()
+		lockConn = nil
+		if phase == "orphan" {
+			orphanReleased = true
+		} else if phase == "request" {
+			requestReleased = true
+		}
+	}
+	t.Cleanup(func() {
+		releaseWriter("cleanup")
+		recoverLedgerBatchYield = origYield
+		recoverLedgerBatchBudget = origBudget
+		recoverLedgerAfterClaimForTest = nil
+		recoverLedgerAfterBatchForTest = nil
+		recoverLedgerBeforeWriteTxForTest = nil
+	})
+	recoverLedgerAfterClaimForTest = func() {
+		pinWriter("orphan")
+	}
+	recoverLedgerAfterBatchForTest = func(phase string, _ int, _ int64) error {
+		if phase == "orphan" {
+			pinWriter("request")
+		}
+		return nil
 	}
 	mutating := 0
-	recoverLedgerBeforeWriteTxForTest = func(_ string, checkpointOnly bool) error {
+	recoverLedgerBeforeWriteTxForTest = func(phase string, checkpointOnly bool) error {
 		if !checkpointOnly {
 			mutating++
 		}
-		if lockConn != nil {
-			_, _ = lockConn.ExecContext(context.Background(), `ROLLBACK`)
-			_ = lockConn.Close()
-			lockConn = nil
-			lockReleased = true
-		}
+		releaseWriter(phase)
 		return nil
 	}
 	if err := store.RecoverLedger(ctx, in); err != nil {
 		t.Fatalf("RecoverLedger with readDB: %v", err)
 	}
-	if !lockHeld || !lockReleased {
-		t.Fatalf("expected exclusive writer lock held=%v released=%v during pre-filter", lockHeld, lockReleased)
+	if !orphanPinned || !orphanReleased || !requestPinned || !requestReleased {
+		t.Fatalf("expected writer pinned/released in both phases: orphan=(%v,%v) request=(%v,%v)", orphanPinned, orphanReleased, requestPinned, requestReleased)
 	}
 	if mutating != 0 {
 		t.Fatalf("mutating write txs=%d want 0", mutating)
@@ -550,8 +572,8 @@ func TestPrefilterLedgerRequestBatchQuarantineReasonParity(t *testing.T) {
 					t.Fatalf("prefilterLedgerRequestBatch: %v", err)
 				}
 				if settled {
-					if len(dirtyIDs) != 0 || stats.scanned != 1 {
-						t.Fatalf("settled row: dirtyIDs=%v scanned=%d want []/1", dirtyIDs, stats.scanned)
+					if len(dirtyIDs) != 0 || stats.scanned != 1 || stats.buyerEquivalent != 0 || stats.providerGross != 0 {
+						t.Fatalf("settled row: dirtyIDs=%v stats=%+v want []/scanned=1 zeros", dirtyIDs, stats)
 					}
 					return
 				}
@@ -576,6 +598,9 @@ func TestPrefilterLedgerRequestBatchPoolModelExistingCreditParity(t *testing.T) 
 	input.ProviderAssignedID = row.ProviderAssignedID
 	input.Model = row.Model
 	input.TSUtc = stamp
+	// Seed the existing credit at the rate card's "default" entry so deleting
+	// the poolmanifest.IsPoolModelID rate-zeroing branch turns this test red.
+	input.RateEntry = RateFor(testRewards().RateCard, "default")
 	if err := store.WriteRequestLogWithIdentity(ctx, reqStore, row, input); err != nil {
 		t.Fatal(err)
 	}
@@ -610,6 +635,23 @@ func TestPrefilterLedgerRequestBatchPoolModelExistingCreditParity(t *testing.T) 
 	}
 	if len(dirtyIDs) != 0 || stats.scanned != 1 || stats.buyerEquivalent != 0 || stats.providerGross != 0 {
 		t.Fatalf("quarantined pool credit stats=%+v dirtyIDs=%v want scanned=1 zeros []", stats, dirtyIDs)
+	}
+}
+
+func TestNewRecoveryWriteContextFailsFastNearExpiry(t *testing.T) {
+	if _, _, err := newRecoveryWriteContext(context.Background(), time.Now().UTC().Add(500*time.Millisecond)); !errors.Is(err, ErrRecoveryInProgress) {
+		t.Fatalf("expected ErrRecoveryInProgress when <=1s remaining, got %v", err)
+	}
+	if _, _, err := newRecoveryWriteContext(context.Background(), time.Now().UTC().Add(-time.Second)); !errors.Is(err, ErrRecoveryInProgress) {
+		t.Fatalf("expected ErrRecoveryInProgress when lease expired, got %v", err)
+	}
+	ctx, cancel, err := newRecoveryWriteContext(context.Background(), time.Now().UTC().Add(3*time.Second))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	defer cancel()
+	if _, ok := ctx.Deadline(); !ok {
+		t.Fatal("expected deadline on recovery write context")
 	}
 }
 

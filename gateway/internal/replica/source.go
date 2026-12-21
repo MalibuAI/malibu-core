@@ -13,6 +13,7 @@ import (
 	"io"
 	"net/url"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -140,6 +141,25 @@ type Source struct {
 	fullHashes int // manifests computed (for tests)
 	hashEnd    time.Time
 	hashTook   time.Duration
+
+	statsMu      sync.RWMutex
+	statHashTook time.Duration
+	statHashEnd  time.Time
+	statHashes   int
+	inFlight     atomic.Bool
+}
+
+// IsBusy reports whether this source is currently serving a pass.
+func (s *Source) IsBusy() bool {
+	return s.inFlight.Load()
+}
+
+// HashStats returns the most recent full-hash duration, completion time, and
+// total number of full hashes computed since this Source was created.
+func (s *Source) HashStats() (lastDuration time.Duration, lastEnd time.Time, fullHashes int) {
+	s.statsMu.RLock()
+	defer s.statsMu.RUnlock()
+	return s.statHashTook, s.statHashEnd, s.statHashes
 }
 
 // NewSource returns a Source for the SQLite database at path, serving it
@@ -160,7 +180,11 @@ func (s *Source) Serve(ctx context.Context, w io.Writer, blockPages int, theirs 
 	if !s.mu.TryLock() {
 		return ErrSourceBusy
 	}
-	defer s.mu.Unlock()
+	s.inFlight.Store(true)
+	defer func() {
+		s.inFlight.Store(false)
+		s.mu.Unlock()
+	}()
 	err := s.serve(ctx, w, blockPages, theirs)
 	if err != nil && !errors.Is(err, ErrEmptySource) && !errors.Is(err, ErrCoolingDown) {
 		s.closeConn() // reopen, and rehash, on the next pass
@@ -231,6 +255,9 @@ func (s *Source) serve(ctx context.Context, w io.Writer, blockPages int, theirs 
 		}
 		s.hashEnd, s.hashTook = time.Now(), time.Since(began)
 		s.fullHashes++
+		s.statsMu.Lock()
+		s.statHashEnd, s.statHashTook, s.statHashes = s.hashEnd, s.hashTook, s.fullHashes
+		s.statsMu.Unlock()
 		s.cached, s.cachedVer, s.haveCache = ours, ver, true
 	}
 	if ours.PageCount == 0 {

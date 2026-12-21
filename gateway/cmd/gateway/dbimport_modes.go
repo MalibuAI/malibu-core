@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"strings"
 	"time"
 
 	"github.com/augstar/macprovider-gateway/internal/config"
@@ -53,6 +54,11 @@ func runExportDB(ctx context.Context, src, out, tmpDir string, stdout, stderr io
 // (config.LoadStoragePath, which resolves no env: secrets, so the step
 // needs none of them) and the DB_IMPORT_* environment.
 func runImportDB(ctx context.Context, configPath string, getenv func(string) string, maxBytes int64, timeout time.Duration, stdout, stderr io.Writer) int {
+	role := strings.TrimSpace(getenv(envReplicationRole))
+	if (role != "" && role != rolePrimary) || strings.TrimSpace(getenv(envPeerURL)) != "" || strings.TrimSpace(getenv(envStandbyListen)) != "" {
+		fmt.Fprintln(stderr, "import-db: refused when standby/non-primary replication settings are present")
+		return exitFailed
+	}
 	dbPath, err := config.LoadStoragePath(configPath)
 	if err != nil {
 		fmt.Fprintf(stderr, "import-db: load config: %v\n", err)

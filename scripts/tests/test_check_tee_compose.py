@@ -1347,5 +1347,77 @@ class ProdLockdownTest(unittest.TestCase):
                 self.assertTrue(errs, label)
 
 
+class StandbyComposeTest(unittest.TestCase):
+    """Standby TEE compose (docker-compose.standby.yaml + phala.standby.toml) invariants."""
+
+    def _errs(self, text: str) -> list[str]:
+        return ctc.check_standby(
+            yaml.safe_load(text),
+            text,
+            yaml.safe_load(ctc.DEFAULT_PROD_COMPOSE.read_text()),
+            yaml.safe_load(ctc.DEFAULT_COMPOSE.read_text()),
+            tomllib.loads(ctc.DEFAULT_STANDBY_PHALA.read_text()),
+            require_pinned=True,
+            staging_compose_text=ctc.DEFAULT_COMPOSE.read_text(),
+        )
+
+    def test_committed_standby_passes_and_print_expected_matches(self) -> None:
+        self.assertEqual(self._errs(ctc.DEFAULT_STANDBY_COMPOSE.read_text()), [])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(ctc.main(["--print-expected", "standby-hash"]), 0)
+        self.assertEqual(out.getvalue().strip(), ctc.STANDBY_CANONICAL_SHA256)
+
+    def test_standby_rejects_env_seed_and_db_import_and_ports_and_acme(self) -> None:
+        base = ctc.DEFAULT_STANDBY_COMPOSE.read_text()
+        cases = {
+            "env seed": base.replace(
+                '      MACPROVIDER_GATEWAY_PEER_KEY_SEED_FILE: "/run/malibu-peer/seed"\n',
+                '      MACPROVIDER_GATEWAY_PEER_KEY_SEED: ${MACPROVIDER_GATEWAY_PEER_KEY_SEED:?required}\n',
+            ),
+            "caddy port 443": base.replace(
+                "    stop_grace_period: 75s\n    environment:\n      XDG_DATA_HOME: /data\n",
+                '    ports:\n      - "443:443"\n    stop_grace_period: 75s\n    environment:\n      XDG_DATA_HOME: /data\n',
+            ),
+            "caddy root user": base.replace('    user: "65532:65532"\n', ""),
+            "acme issuer": base.replace("auto_https off", "auto_https disable_redirects\n        # issuer acme"),
+            "seller parity mismatch": base.replace("self_serve: false", "self_serve: true"),
+            "template anchor bypass": base.replace(
+                "      CADDYFILE_TEMPLATE: *caddyfile_template\n",
+                "      CADDYFILE_TEMPLATE: |\n        http://:8080 {\n          respond evil 200\n        }\n",
+            ),
+            "missing source commit pin": base.replace(
+                "    # image-source-commit: 393c04029578c9a82f6f8a3d76c359020b95978e\n", "",
+            ),
+            "mismatched source commit pin": base.replace(
+                "    # image-source-commit: 393c04029578c9a82f6f8a3d76c359020b95978e\n",
+                "    # image-source-commit: " + ("a" * 40) + "\n",
+            ),
+            "mismatched inputs id pin": base.replace(
+                "    # image-inputs-id: 3c590d9090123a9cf13c49f698c8214bffef6a2d26ce0576fb5e17e1aa1f1351\n",
+                "    # image-inputs-id: " + ("b" * 64) + "\n",
+            ),
+            "non-tmpfs peer-key volume": base.replace("type: tmpfs", "type: ext4"),
+        }
+        for label, mutated in cases.items():
+            with self.subTest(label):
+                self.assertNotEqual(mutated, base)
+                self.assertTrue(self._errs(mutated), label)
+
+    def test_prod_rejects_extra_netns_port(self) -> None:
+        base = ctc.DEFAULT_PROD_COMPOSE.read_text()
+        mutated = base.replace('      - "9444:9444"\n', '      - "9444:9444"\n      - "9445:9445"\n')
+        self.assertNotEqual(mutated, base)
+        errs = ctc.check_prod(
+            yaml.safe_load(mutated),
+            mutated,
+            yaml.safe_load(ctc.DEFAULT_COMPOSE.read_text()),
+            tomllib.loads(ctc.DEFAULT_PROD_PHALA.read_text()),
+            ctc.DEFAULT_PROFILE.read_bytes(),
+            staging_compose_text=ctc.DEFAULT_COMPOSE.read_text(),
+        )
+        self.assertTrue(any("netns: ports must be" in e for e in errs), errs)
+
+
 if __name__ == "__main__":
     unittest.main()

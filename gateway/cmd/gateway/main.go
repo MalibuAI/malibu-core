@@ -50,6 +50,7 @@ func main() {
 	exportTmp := flag.String("export-tmp", "", "operator: private directory for -export-db's temporary plaintext snapshot (default: the source database's directory; shared temp dirs are refused)")
 	journalStatus := flag.String("journal-status", "", "read-only: print unsealed/quarantined settlement-journal counts for a journal dir; exit 0 only when both are 0, else 3")
 	importDB := flag.Bool("import-db", false, "TEE one-shot: import an encrypted gateway.db into storage.db_path from DB_IMPORT_* env, then exit")
+	peerKeyInit := flag.Bool("peer-key-init", false, "TEE one-shot: derive the peer replication key seed from the dstack socket into MACPROVIDER_PEER_KEY_OUT, then exit")
 	importMaxBytes := flag.Int64("import-max-bytes", dbimport.DefaultMaxCiphertextBytes, "maximum ciphertext size for -import-db")
 	importTimeout := flag.Duration("import-timeout", dbimport.DefaultDownloadTimeout, "overall download timeout for -import-db")
 	flag.Parse()
@@ -62,15 +63,15 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	if *journalStatus != "" || *exportDB != "" || *exportOut != "" || *exportTmp != "" || *importDB {
+	if *journalStatus != "" || *exportDB != "" || *exportOut != "" || *exportTmp != "" || *importDB || *peerKeyInit {
 		modes := 0
-		for _, on := range []bool{*journalStatus != "", *exportDB != "" || *exportOut != "" || *exportTmp != "", *importDB} {
+		for _, on := range []bool{*journalStatus != "", *exportDB != "" || *exportOut != "" || *exportTmp != "", *importDB, *peerKeyInit} {
 			if on {
 				modes++
 			}
 		}
 		if modes != 1 {
-			fmt.Fprintln(os.Stderr, "-journal-status, -export-db/-export-out and -import-db are mutually exclusive")
+			fmt.Fprintln(os.Stderr, "-journal-status, -export-db/-export-out, -import-db and -peer-key-init are mutually exclusive")
 			stop()
 			os.Exit(exitFailed)
 		}
@@ -80,6 +81,8 @@ func main() {
 			code = runJournalStatus(*journalStatus, os.Stdout, os.Stderr)
 		case *importDB:
 			code = runImportDB(ctx, *configPath, os.Getenv, *importMaxBytes, *importTimeout, os.Stdout, os.Stderr)
+		case *peerKeyInit:
+			code = runPeerKeyInit(ctx, os.Getenv, nil, os.Stdout, os.Stderr)
 		default:
 			// SIGHUP too (a dropped operator session): the deferred
 			// removal of the plaintext snapshot must still run.
@@ -279,10 +282,16 @@ func main() {
 	oauthClient := &http.Client{Timeout: 30 * time.Second}
 	oauth := auth.NewGitHubProvider(cfg.Auth.OAuth.GitHub, oauthClient)
 	googleOAuth := auth.NewGoogleProvider(cfg.Auth.OAuth.Google, oauthClient)
-	gatewayRouter := newGatewayRouter(cfg, store, readStore, oauth, coordinatorClient, settlementJournal,
+	routerOpts := []router.Option{
 		router.WithCoordinatorTLSConfig(coordinatorTLS),
 		router.WithGoogleOAuthProvider(googleOAuth),
-	)
+	}
+	if repl.Role == rolePrimary {
+		routerOpts = append(routerOpts, router.WithReplicationMetrics(func() string {
+			return primaryReplicationMetrics(replSources)
+		}))
+	}
+	gatewayRouter := newGatewayRouter(cfg, store, readStore, oauth, coordinatorClient, settlementJournal, routerOpts...)
 	// SPEC-056: the seller marketplace starts only when enabled and its
 	// startup checks pass; a failed check leaves it off (fail closed) and
 	// the rest of the gateway serves.
@@ -415,7 +424,7 @@ func main() {
 		go gatewayRouter.RunRuntimePolicyPoller(ctx)
 	}
 	if repl.Role == rolePrimary {
-		peerServer, err := startPeerServer(repl, replSources)
+		peerServer, err := startPeerServer(repl, replSources, sortedMapKeys(replDBs)...)
 		if err != nil {
 			slog.Error("replication primary: start peer listener failed", "error", err)
 			exitCode = 1

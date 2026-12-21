@@ -19,32 +19,53 @@ MIN_BYTES = {
     "MALIBU_SUPPORT_APPROVER_TOKEN": 32,
 }
 HTTPS_ONLY = ("MALIBU_SUPPORT_WEBHOOK_URL",)
+# In TEE deployments, the peer replication seed is derived in-enclave by
+# peer-key-init from dstack getKey("malibu-gateway-peer/v1") and written to a
+# tmpfs file. Env-supplied seeds are refused because os.Unsetenv does not hide
+# them from /proc or compose env.
+FORBIDDEN_TEE_ENVS = (
+    "MACPROVIDER_GATEWAY_PEER_KEY_SEED",
+    "MACPROVIDER_GATEWAY_PEER_KEY_SEED_PREVIOUS",
+)
 
 
-def parse_env(text):
-    env = {}
+def parse_env_entries(text):
+    entries = []
     for line in text.splitlines():
         line = line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
         k, v = line.split("=", 1)
-        k = k.strip()
-        if k.startswith("export "):
-            k = k[len("export "):].strip()
+        k = re.sub(r"^export\s+", "", k.strip()).strip()
         v = v.strip()
         if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
             v = v[1:-1]
         else:
             # Compose env files: an unquoted " #" starts a comment.
             v = re.split(r"\s+#", v, maxsplit=1)[0].strip()
-        env[k] = v
-    return env
+        entries.append((k, v))
+    return entries
+
+
+def parse_env(text):
+    return dict(parse_env_entries(text))
 
 
 def check(compose_text, env_text):
     required = sorted(set(re.findall(r"\$\{([A-Z][A-Z0-9_]*):?\?[^}]*\}", compose_text)))
-    env = parse_env(env_text)
+    entries = parse_env_entries(env_text)
+    env = {}
     errors = []
+    forbidden_seen = set()
+    dup_seen = set()
+    for k, v in entries:
+        if k in FORBIDDEN_TEE_ENVS and k not in forbidden_seen:
+            forbidden_seen.add(k)
+            errors.append(f"{k}: forbidden in TEE env files (use peer-key-init and MACPROVIDER_GATEWAY_PEER_KEY_SEED_FILE)")
+        if k in env and k not in dup_seen:
+            dup_seen.add(k)
+            errors.append(f"{k}: duplicate key in env file")
+        env[k] = v
     for name in required:
         val = env.get(name, "")
         if not val.strip():

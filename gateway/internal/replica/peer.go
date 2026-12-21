@@ -8,12 +8,16 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"math/big"
 	"net/http"
+	"sort"
+	"strings"
+	"sync"
 	"time"
 )
 
@@ -232,8 +236,119 @@ func (s *stallWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
-func Handler(sources map[string]*Source) http.Handler {
+// DatabasesManifest is returned by GET /peer/v1/databases so a standby can
+// distinguish a config mismatch from a database the primary failed to open.
+type DatabasesManifest struct {
+	Version      int      `json:"v"`
+	Databases    []string `json:"databases"`
+	Configured   []string `json:"configured"`
+	CertsEnabled bool     `json:"certs_enabled"`
+}
+
+// HandlerOptions configures optional peer endpoints served alongside sync.
+type HandlerOptions struct {
+	// Configured is the list of database names the primary is configured to
+	// replicate (e.g. ["gateway", "seller"]). Defaults to the keys of sources.
+	Configured []string
+	// CaddyDataDir, when non-empty, enables GET /peer/v1/certs for C1
+	// in-TEE ACME certificate replication.
+	CaddyDataDir string
+}
+
+// FetchDatabasesManifest queries GET /peer/v1/databases over the peer client.
+func FetchDatabasesManifest(ctx context.Context, client *http.Client, baseURL string) (DatabasesManifest, error) {
+	var m DatabasesManifest
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(baseURL, "/")+"/peer/v1/databases", nil)
+	if err != nil {
+		return m, err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return m, fmt.Errorf("replica: fetch databases manifest: %w", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return m, fmt.Errorf("replica: fetch databases manifest: source answered %d: %s", resp.StatusCode, bytes.TrimSpace(msg))
+	}
+	dec := json.NewDecoder(io.LimitReader(resp.Body, 64<<10))
+	if err := dec.Decode(&m); err != nil {
+		return m, fmt.Errorf("replica: decode databases manifest: %w", err)
+	}
+	if m.Version != ProtocolVersion {
+		return m, fmt.Errorf("replica: source manifest protocol %d not supported (this build speaks %d)", m.Version, ProtocolVersion)
+	}
+	sort.Strings(m.Databases)
+	sort.Strings(m.Configured)
+	return m, nil
+}
+
+// Handler serves POST /peer/v1/sync/{name} (and GET /peer/v1/databases and,
+// when configured, GET /peer/v1/certs) for the named sources.
+func Handler(sources map[string]*Source, opts ...HandlerOptions) http.Handler {
+	var opt HandlerOptions
+	if len(opts) > 0 {
+		opt = opts[0]
+	}
+	serving := make([]string, 0, len(sources))
+	for name := range sources {
+		serving = append(serving, name)
+	}
+	sort.Strings(serving)
+	configured := append([]string(nil), opt.Configured...)
+	if len(configured) == 0 {
+		configured = append([]string(nil), serving...)
+	}
+	sort.Strings(configured)
+	certsDir := strings.TrimSpace(opt.CaddyDataDir)
+	var certsMu sync.Mutex
+
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /peer/v1/databases", func(w http.ResponseWriter, r *http.Request) {
+		if r.TLS == nil || len(r.TLS.PeerCertificates) == 0 {
+			http.Error(w, "peer certificate required", http.StatusForbidden)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		_ = json.NewEncoder(w).Encode(DatabasesManifest{
+			Version:      ProtocolVersion,
+			Databases:    serving,
+			Configured:   configured,
+			CertsEnabled: certsDir != "",
+		})
+	})
+	mux.HandleFunc("GET /peer/v1/certs", func(w http.ResponseWriter, r *http.Request) {
+		if r.TLS == nil || len(r.TLS.PeerCertificates) == 0 {
+			http.Error(w, "peer certificate required", http.StatusForbidden)
+			return
+		}
+		if certsDir == "" {
+			http.NotFound(w, r)
+			return
+		}
+		if !certsMu.TryLock() {
+			w.Header().Set(StatusHeader, "busy")
+			http.Error(w, ErrSourceBusy.Error(), http.StatusServiceUnavailable)
+			return
+		}
+		defer certsMu.Unlock()
+		bundle, err := ReadCertBundle(certsDir)
+		if errors.Is(err, ErrEmptyCerts) {
+			w.Header().Set(StatusHeader, "empty")
+			http.Error(w, err.Error(), http.StatusServiceUnavailable)
+			return
+		}
+		if err != nil {
+			slog.Warn("replica cert bundle read failed", "error", err)
+			http.Error(w, "certificate bundle unavailable", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Cache-Control", "no-store")
+		sw := &stallWriter{w: w, rc: http.NewResponseController(w)}
+		_ = json.NewEncoder(sw).Encode(bundle)
+	})
 	mux.HandleFunc("POST /peer/v1/sync/{name}", func(w http.ResponseWriter, r *http.Request) {
 		if r.TLS == nil || len(r.TLS.PeerCertificates) == 0 {
 			http.Error(w, "peer certificate required", http.StatusForbidden)
@@ -242,6 +357,11 @@ func Handler(sources map[string]*Source) http.Handler {
 		src, ok := sources[r.PathValue("name")]
 		if !ok {
 			http.NotFound(w, r)
+			return
+		}
+		if src.IsBusy() {
+			w.Header().Set(StatusHeader, statusCode(ErrSourceBusy))
+			http.Error(w, ErrSourceBusy.Error(), http.StatusServiceUnavailable)
 			return
 		}
 		req, theirs, err := ParseSyncRequest(r.Body)

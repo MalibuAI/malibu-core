@@ -53,6 +53,11 @@ func TestStartupOnlyConfigDrift(t *testing.T) {
 	reloadable.Routing.MinProviderThroughputTPS = 12
 	reloadable.UnlimitedPlan.SalesEnabled = !startup.UnlimitedPlan.SalesEnabled
 	reloadable.UnlimitedPlan.FairUseUnitsPerDay = 10_000_000
+	reloadable.MemberTiers = config.MemberTiersConfig{
+		Enabled:     true,
+		DiscountBps: map[string]int{"starter": 500, "builder": 800, "pro": 1000, "max": 1200},
+		Models:      []string{"deepseek/deepseek-v4.1-flash-1214"},
+	}
 	reloadable.Billing.CeilingRestatementEnabled = !startup.Billing.CeilingRestatementEnabled
 	reloadable.Billing.RoutedRateCard = config.RoutedRateCard{
 		"grok-4.7": {PromptCreditsPerMtok: 120000, CompletionCreditsPerMtok: 600000},

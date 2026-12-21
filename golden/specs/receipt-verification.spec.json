@@ -85,5 +85,6 @@
   ],
   "terminal_states": [
     "verdict in ['verified', 'zero_settled', 'quarantined']"
-  ]
+  ],
+  "latest_change_note": "SPEC-005 v0.6.70 §5.6.3: settlement_receipts.go loads member_pricing_applied, prompt_cache_hit_rate_per_mtok, and prefill_multiplier_ppm from ledger_request_credits and validates non-pool member-priced cached rows against the snapshot's scaled base PAYG bounds and persisted prefill_multiplier_ppm via memberRateBoundsMatch instead of live SIGHUP config or mutable prompt_tokens. Verification verdicts, signatures, and settlement transitions are unchanged."
 }

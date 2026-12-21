@@ -547,6 +547,11 @@ rewards:
 settlement:
   verified_model_settlement_mode: enforce
 
+# Member tiers for pay-as-you-go (SPEC-005 §5.6.3). Off here; the operator
+# overlay sets the tier discounts and the member models. SIGHUP-reloadable.
+member_tiers:
+  enabled: false
+
 billing:
   # Routed models priced only here, outside the signed card
   # (docs/runbooks/catalog-release-decision-tree.md, "Moving a routed model

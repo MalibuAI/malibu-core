@@ -1550,6 +1550,67 @@ func unlimitedFairUseUnits(cfg config.UnlimitedPlanConfig, prompt, cached, compl
 	return total.Int64()
 }
 
+const (
+	// unlimitedUseBoundMaxPromptTokens and unlimitedUseBoundMaxCompletionTokens
+	// bound fair-use accounting when an Unlimited hold closes with UseBound=true
+	// (no provider-reported usage, e.g. completed_without_usage or client
+	// disconnect). Conservative hold bounds (multi-x prompt upper bound, cached=0,
+	// and default max_output_tokens up to 131,072) would otherwise charge
+	// 200k-400k phantom fair-use units on a single close. Capping at 64,000
+	// prompt + 8,192 completion (24,192 units at 0.25x input weight) keeps
+	// early disconnects more expensive than normal completed turns while
+	// preventing phantom multi-hundred-thousand-unit slow-lane lockouts.
+	unlimitedUseBoundMaxPromptTokens     int64 = 64_000
+	unlimitedUseBoundMaxCompletionTokens int64 = 8_192
+)
+
+// isUnlimitedUpstreamFaultSettleReason reports whether a UseBound close was
+// caused by an upstream response/stream failure rather than buyer completion
+// or disconnect. Those closes return an error to the buyer and must not burn
+// Unlimited fair-use allowance or slow-lane pace debt.
+func isUnlimitedUpstreamFaultSettleReason(reason string) bool {
+	switch strings.ToLower(strings.TrimSpace(reason)) {
+	case "invalid_provider_response",
+		"stream_incomplete",
+		"stream_truncated",
+		"stream_malformed",
+		"upstream_read_failed",
+		"upstream_parse_failed":
+		return true
+	default:
+		return false
+	}
+}
+
+// unlimitedFairUseTokensForClose returns the (prompt, cached, completion) token
+// counts to pass to recordUnlimitedUsageTx for a closed Unlimited hold.
+//
+// Measured closes (useBound == false) pass through unchanged.
+// For UseBound closes:
+//   - Upstream-fault closes return (0, 0, 0), skipping fair-use and slow-lane
+//     pacing just like upstream_error / upstream_sse_error.
+//   - stream_output_exceeded keeps completion at hold.MaxOutputTokens while
+//     capping the uncached prompt bound.
+//   - All other UseBound closes (completed_without_usage, client_disconnect_*,
+//     stale_hold_reaped, crash_recovery, etc.) cap prompt and completion at
+//     unlimitedUseBoundMaxPromptTokens and unlimitedUseBoundMaxCompletionTokens,
+//     never exceeding the hold's own bounds.
+func unlimitedFairUseTokensForClose(useBound bool, settleReason string, promptTok, cachedTok, compTok int64) (int64, int64, int64) {
+	if !useBound {
+		return promptTok, cachedTok, compTok
+	}
+	reason := strings.ToLower(strings.TrimSpace(settleReason))
+	if isUnlimitedUpstreamFaultSettleReason(reason) {
+		return 0, 0, 0
+	}
+	uPrompt := min(max(promptTok, 0), unlimitedUseBoundMaxPromptTokens)
+	uComp := max(compTok, 0)
+	if reason != "stream_output_exceeded" {
+		uComp = min(uComp, unlimitedUseBoundMaxCompletionTokens)
+	}
+	return uPrompt, 0, uComp
+}
+
 // recordUnlimitedUsageTx adds a closed request's tokens to the fair-use
 // counter of the period that covered its admission and records the hourly rolling
 // bucket at close time (max(admittedAt, closedAt)), pruning expired buckets

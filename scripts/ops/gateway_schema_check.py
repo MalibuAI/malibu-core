@@ -481,13 +481,50 @@ def classify_gateway_schema_diff(repo: Path, from_ref: str, to_ref: str) -> dict
     user_version_re = re.compile(r"user_version", re.IGNORECASE)
     ident_strip_re = re.compile(r"""[\\"'`\[\]]""")
 
+    def _strip_sql_comments(sql: str) -> str:
+        """Strip SQL -- and /* */ comments while preserving quoted literals."""
+        out: list[str] = []
+        i = 0
+        n = len(sql)
+        while i < n:
+            ch = sql[i]
+            nxt = sql[i + 1] if i + 1 < n else ""
+            if ch in ("'", '"'):
+                quote = ch
+                j = i + 1
+                while j < n:
+                    if sql[j] == quote:
+                        if j + 1 < n and sql[j + 1] == quote:
+                            j += 2
+                            continue
+                        j += 1
+                        break
+                    j += 1
+                out.append(sql[i:j])
+                i = j
+            elif ch == "-" and nxt == "-":
+                end = sql.find("\n", i + 2)
+                if end < 0:
+                    break
+                out.append("\n")
+                i = end + 1
+            elif ch == "/" and nxt == "*":
+                end = sql.find("*/", i + 2)
+                if end < 0:
+                    break
+                out.append(" ")
+                i = end + 2
+            else:
+                out.append(ch)
+                i += 1
+        return "".join(out)
+
     def _pragma_uv_windows(path: str, raw: bytes) -> list[str]:
         txt = raw.decode("utf-8", errors="replace")
         if path.endswith(".go"):
             txt = _strip_go_comments(txt)
         else:
-            txt = re.sub(r"/\*.*?\*/", " ", txt, flags=re.DOTALL)
-        txt = re.sub(r"--[^\n]*", " ", txt)
+            txt = _strip_sql_comments(txt)
         lines = txt.splitlines()
         windows: list[str] = []
         for idx, line in enumerate(lines):

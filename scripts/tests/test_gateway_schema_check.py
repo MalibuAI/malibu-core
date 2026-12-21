@@ -302,6 +302,32 @@ const q = "PRAGMA \\"user_version\\" = 1"
             self.assertEqual(pres4["classification"], "non_additive")
             self.assertFalse(pres4["schema_rollback_safe"])
 
+            # 8. Go `--` operator / escaped `\n` and SQL quoted `'/*'`/`'--'` do not hide PRAGMA user_version.
+            go_dash = repo / "gateway" / "internal" / "storage" / "sqlite" / "dash.go"
+            go_dash.write_text(
+                'package sqlite\nfunc f(i int) string { i--; return "PRAGMA -- c\\nuser_version = 1" }\n',
+                encoding="utf-8",
+            )
+            sql_q = repo / "gateway" / "internal" / "storage" / "sqlite" / "q.sql"
+            sql_q.write_text("SELECT '/*';\nPRAGMA user_version = 1;\nSELECT '*/';\n", encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "dash-sql-1")
+            ds1 = _git(repo, "rev-parse", "HEAD")
+            go_dash.write_text(go_dash.read_text(encoding="utf-8").replace("= 1", "= 99"), encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "dash-sql-2")
+            ds2 = _git(repo, "rev-parse", "HEAD")
+            pres5 = MOD.classify_gateway_schema_diff(repo, ds1, ds2)
+            self.assertEqual(pres5["classification"], "non_additive")
+            self.assertFalse(pres5["schema_rollback_safe"])
+            sql_q.write_text("SELECT '/*';\nPRAGMA user_version = 99;\nSELECT '*/';\n", encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "dash-sql-3")
+            ds3 = _git(repo, "rev-parse", "HEAD")
+            pres6 = MOD.classify_gateway_schema_diff(repo, ds2, ds3)
+            self.assertEqual(pres6["classification"], "non_additive")
+            self.assertFalse(pres6["schema_rollback_safe"])
+
 
 if __name__ == "__main__":
     unittest.main()

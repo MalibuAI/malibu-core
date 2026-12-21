@@ -98,4 +98,7 @@ func TestAdminNotificationStats(t *testing.T) {
 	if got := out.Days[3].Templates[storage.EmailTemplateQuotaRefill]; got["sent"] != 0 || got["failed"] != 0 || got["skipped"] != 0 {
 		t.Fatalf("empty day = %+v", got)
 	}
+	if got := out.Days[0].Templates[storage.EmailTemplateUnlimitedTrialNudge]; got == nil || got["sent"] != 0 || got["failed"] != 0 || got["skipped"] != 0 {
+		t.Fatalf("unlimited nudge stats = %+v", got)
+	}
 }

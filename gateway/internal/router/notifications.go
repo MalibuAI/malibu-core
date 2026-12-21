@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -135,6 +136,133 @@ func (s *Server) RunQuotaRefillNotifier(ctx context.Context) {
 	slog.Info("quota refill email scheduler started", "dry_run", cfg.DryRun,
 		"send_hour_utc", cfg.SendHourUTC, "send_minute_utc", cfg.SendMinuteUTC)
 	sched.Run(ctx)
+}
+
+const (
+	unlimitedZeroUsageTrialsPath = "/internal/plans/unlimited/zero-usage-trials"
+	unlimitedNudgeMaxRespBytes   = 1 << 20
+)
+
+type unlimitedTrialAccountStore interface {
+	LookupAccount(ctx context.Context, accountID string) (storage.Account, error)
+}
+
+// RunUnlimitedTrialNudgeNotifier runs the 2-hour zero-usage Unlimited Plan
+// trial setup email poller until ctx ends. Returns at once when notifications
+// are disabled or unlimited_trial_nudge_disabled is true.
+func (s *Server) RunUnlimitedTrialNudgeNotifier(ctx context.Context) {
+	cfg := s.cfg.Notifications
+	if !cfg.Enabled || cfg.UnlimitedTrialNudgeDisabled {
+		return
+	}
+	store, ok := s.store.(notifications.UnlimitedNudgeStore)
+	if !ok {
+		slog.Error("unlimited trial nudge disabled: store does not support notifications")
+		return
+	}
+	signer, err := notifications.NewTokenSigner(cfg.UnsubscribeHMACSecret)
+	if err != nil {
+		slog.Error("unlimited trial nudge disabled", "error", err)
+		return
+	}
+	sender := notifications.ResendClient{
+		APIURL: cfg.APIURL, APIKey: cfg.APIKey, From: cfg.From, ReplyTo: cfg.ReplyTo, DryRun: cfg.DryRun,
+	}
+	runner, err := notifications.NewUnlimitedNudgeRunner(
+		cfg,
+		store,
+		sender,
+		signer,
+		s.fetchZeroUsageUnlimitedTrials,
+		s.lookupUnlimitedTrialRecipient,
+		s.notificationsPaused,
+	)
+	if err != nil {
+		slog.Error("unlimited trial nudge disabled", "error", err)
+		return
+	}
+	slog.Info("unlimited trial nudge poller started",
+		"dry_run", cfg.DryRun,
+		"min_age_minutes", cfg.UnlimitedTrialNudgeMinAgeOrDefault(),
+		"max_age_minutes", cfg.UnlimitedTrialNudgeMaxAgeOrDefault(),
+		"poll_minutes", cfg.UnlimitedTrialNudgePollOrDefault(),
+	)
+	runner.Run(ctx)
+}
+
+func (s *Server) fetchZeroUsageUnlimitedTrials(ctx context.Context, minAgeMinutes, maxAgeMinutes, limit int) ([]notifications.ZeroUsageTrial, error) {
+	reqCtx, cancel := context.WithTimeout(ctx, s.policy().CoordinatorTimeout())
+	defer cancel()
+	q := url.Values{}
+	q.Set("min_age_minutes", strconv.Itoa(minAgeMinutes))
+	q.Set("max_age_minutes", strconv.Itoa(maxAgeMinutes))
+	q.Set("limit", strconv.Itoa(limit))
+	target := strings.TrimRight(s.coordinatorBuyerURL(), "/") + unlimitedZeroUsageTrialsPath + "?" + q.Encode()
+	upReq, err := newInternalUpstreamRequest(reqCtx, http.MethodGet, target, unlimitedZeroUsageTrialsPath, nil)
+	if err != nil {
+		return nil, err
+	}
+	upReq.Header.Set("Authorization", "Bearer "+s.cfg.Coordinator.UpstreamCoordinatorBearer())
+	resp, err := s.client.Do(upReq)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return nil, errors.New("coordinator zero-usage trials status " + strconv.Itoa(resp.StatusCode))
+	}
+	payload, err := io.ReadAll(io.LimitReader(resp.Body, unlimitedNudgeMaxRespBytes+1))
+	if err != nil || len(payload) > unlimitedNudgeMaxRespBytes {
+		return nil, errors.New("coordinator zero-usage trials response unreadable")
+	}
+	var out struct {
+		Trials []notifications.ZeroUsageTrial `json:"trials"`
+	}
+	if err := json.Unmarshal(payload, &out); err != nil {
+		return nil, err
+	}
+	return out.Trials, nil
+}
+
+func (s *Server) lookupUnlimitedTrialRecipient(ctx context.Context, accountID string) (notifications.TrialRecipient, error) {
+	acctStore, ok := s.readStore().(unlimitedTrialAccountStore)
+	if !ok {
+		acctStore, ok = s.store.(unlimitedTrialAccountStore)
+	}
+	if !ok {
+		return notifications.TrialRecipient{}, errors.New("account lookup unavailable")
+	}
+	acct, err := acctStore.LookupAccount(ctx, accountID)
+	if errors.Is(err, storage.ErrNotFound) {
+		return notifications.TrialRecipient{Eligible: false}, nil
+	}
+	if err != nil {
+		return notifications.TrialRecipient{}, err
+	}
+	if acct.Status != "active" {
+		return notifications.TrialRecipient{Eligible: false}, nil
+	}
+
+	prefsStore, ok := s.readStore().(notificationPrefsStore)
+	if !ok {
+		prefsStore, ok = s.store.(notificationPrefsStore)
+	}
+	if !ok {
+		return notifications.TrialRecipient{}, errors.New("notification prefs lookup unavailable")
+	}
+	prefs, err := prefsStore.GetEmailNotificationPrefs(ctx, accountID)
+	if err != nil {
+		return notifications.TrialRecipient{}, err
+	}
+	if !prefs.QuotaRefillEnabled {
+		return notifications.TrialRecipient{Eligible: false}, nil
+	}
+
+	email := s.unlimitedBuyerEmail(ctx, accountID)
+	if !auth.DeliverableEmail(email) {
+		return notifications.TrialRecipient{Eligible: false}, nil
+	}
+	return notifications.TrialRecipient{Email: email, Eligible: true}, nil
 }
 
 // unsubscribeBodyLimit bounds the RFC 8058 POST body

@@ -29,6 +29,11 @@ func withPlans(base http.Handler, cfg *config.Config, billingStore *billing.Stor
 	})
 
 	mux := http.NewServeMux()
+	mux.Handle(plansapi.UnlimitedZeroUsageTrialsPath, plansapi.NewUnlimitedNudgeHandler(plansapi.UnlimitedNudgeDeps{
+		GatewayServiceToken: cfg.Auth.GatewayServiceToken,
+		Store:               billingStore,
+		Logger:              logger.With().Str("subsystem", "plans_nudge").Logger(),
+	}))
 	mux.Handle(plansapi.PlansPrefix, handler)
 	var cryptoAnchor plansapi.CryptoAnchorProvider
 	if card != nil {

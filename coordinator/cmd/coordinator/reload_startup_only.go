@@ -46,6 +46,7 @@ func withoutReloadedConfig(c config.Config) config.Config {
 	c.ShardGroups = config.ShardGroupsConfig{}
 	c.UnlimitedPlan = config.UnlimitedPlanConfig{}
 	c.FreeAccess = config.FreeAccessConfig{}
+	c.MemberTiers = config.MemberTiersConfig{}
 	c.Routing.BuyerUXConformancePath = ""
 	c.Routing.DefaultObjective = ""
 	c.Routing.MinProviderThroughputTPS = 0

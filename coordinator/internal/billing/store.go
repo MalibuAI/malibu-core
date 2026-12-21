@@ -34,6 +34,8 @@ type Store struct {
 	hardwareClassProviderShares atomic.Pointer[map[string]float64]
 	// longContextPrefillTiers is billing.long_context_prefill_tiers in force (SPEC-005 §5.6.2).
 	longContextPrefillTiers atomic.Pointer[[]config.LongContextPrefillTier]
+	// memberTiersPolicy is member_tiers in force (SPEC-005 §5.6.3); nil when disabled.
+	memberTiersPolicy atomic.Pointer[memberTiersPolicy]
 	// unlimitedCfg is unlimited_plan config; nil means the defaults.
 	unlimitedCfg atomic.Pointer[config.UnlimitedPlanConfig]
 	// freeAccessCfg is free_access config; nil means the defaults (off).
@@ -316,6 +318,9 @@ CREATE TABLE IF NOT EXISTS ledger_request_credits (
     effective_privacy_outcome TEXT NOT NULL DEFAULT 'plaintext',
     positive_verification_excluded INTEGER NOT NULL DEFAULT 0 CHECK(positive_verification_excluded IN (0,1)),
     rewards_excluded INTEGER NOT NULL DEFAULT 0 CHECK(rewards_excluded IN (0,1)),
+    member_pricing_applied INTEGER NOT NULL DEFAULT 0 CHECK(member_pricing_applied IN (0,1)),
+    prompt_cache_hit_rate_per_mtok INTEGER NULL CHECK(prompt_cache_hit_rate_per_mtok IS NULL OR prompt_cache_hit_rate_per_mtok >= 0),
+    prefill_multiplier_ppm INTEGER NOT NULL DEFAULT 1000000 CHECK(prefill_multiplier_ppm >= 1000000),
     UNIQUE(request_id, attempt_n, provider_id),
     CHECK(usage_source != 'null_error' OR gross_credits = 0)
 );
@@ -1031,6 +1036,9 @@ func (s *Store) ensureLedgerRequestCreditSettlementColumns(ctx context.Context) 
 		{"effective_privacy_outcome", `ALTER TABLE ledger_request_credits ADD COLUMN effective_privacy_outcome TEXT NOT NULL DEFAULT 'plaintext'`},
 		{"positive_verification_excluded", `ALTER TABLE ledger_request_credits ADD COLUMN positive_verification_excluded INTEGER NOT NULL DEFAULT 0 CHECK(positive_verification_excluded IN (0,1))`},
 		{"rewards_excluded", `ALTER TABLE ledger_request_credits ADD COLUMN rewards_excluded INTEGER NOT NULL DEFAULT 0 CHECK(rewards_excluded IN (0,1))`},
+		{"member_pricing_applied", `ALTER TABLE ledger_request_credits ADD COLUMN member_pricing_applied INTEGER NOT NULL DEFAULT 0 CHECK(member_pricing_applied IN (0,1))`},
+		{"prompt_cache_hit_rate_per_mtok", `ALTER TABLE ledger_request_credits ADD COLUMN prompt_cache_hit_rate_per_mtok INTEGER NULL CHECK(prompt_cache_hit_rate_per_mtok IS NULL OR prompt_cache_hit_rate_per_mtok >= 0)`},
+		{"prefill_multiplier_ppm", `ALTER TABLE ledger_request_credits ADD COLUMN prefill_multiplier_ppm INTEGER NOT NULL DEFAULT 1000000 CHECK(prefill_multiplier_ppm >= 1000000)`},
 	}
 	for _, col := range add {
 		if cols[col.name] {

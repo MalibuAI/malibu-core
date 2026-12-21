@@ -112,11 +112,14 @@ func (s *Server) handlePlansProxy(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// subscribesUnlimited reports a subscribe body for the Unlimited tier,
-// matched the way the coordinator matches it (trimmed, case-insensitive).
-// A body that does not parse is left for the coordinator to refuse.
+// truncateUTF8Bytes strips invalid UTF-8 sequences and truncates s to at most
+// maxBytes on a valid UTF-8 rune boundary.
 func truncateUTF8Bytes(s string, maxBytes int) string {
-	if maxBytes <= 0 || len(s) <= maxBytes {
+	if maxBytes <= 0 {
+		return ""
+	}
+	s = strings.ToValidUTF8(s, "")
+	if len(s) <= maxBytes {
 		return s
 	}
 	end := maxBytes
@@ -126,6 +129,9 @@ func truncateUTF8Bytes(s string, maxBytes int) string {
 	return s[:end]
 }
 
+// subscribesUnlimited reports a subscribe body for the Unlimited tier,
+// matched the way the coordinator matches it (trimmed, case-insensitive).
+// A body that does not parse is left for the coordinator to refuse.
 func subscribesUnlimited(body []byte) bool {
 	var req struct {
 		Tier string `json:"tier"`

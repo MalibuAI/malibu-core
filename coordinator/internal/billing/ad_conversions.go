@@ -292,12 +292,12 @@ func SanitizeAdAttribution(in AdCheckoutAttribution) AdCheckoutAttribution {
 	return out
 }
 
-func newLeaseToken() string {
+func newLeaseToken() (string, error) {
 	var buf [16]byte
 	if _, err := rand.Read(buf[:]); err != nil {
-		return fmt.Sprintf("lt_%d", time.Now().UnixNano())
+		return "", fmt.Errorf("ad conversion lease token rng: %w", err)
 	}
-	return hex.EncodeToString(buf[:])
+	return hex.EncodeToString(buf[:]), nil
 }
 
 func (s *Store) ensureAdConversionTables(ctx context.Context) error {
@@ -348,6 +348,8 @@ func (s *Store) ensureAdConversionColumns(ctx context.Context) error {
 // keyed by Stripe Checkout session ID. Never retains tracking identifiers or
 // email hashes without marketing consent, and never clobbers an existing
 // consented row on an Idempotency-Key retry that omits marketing_consent.
+// Consented (marketing_consent=true) upserts intentionally no-op on
+// already-bound rows so delayed retries never re-enable consent post-binding.
 func (s *Store) SaveAdCheckoutAttribution(ctx context.Context, rec AdCheckoutAttribution, now time.Time) error {
 	if now.IsZero() {
 		now = s.now()
@@ -613,7 +615,10 @@ func (s *Store) ClaimDueAdConversionOutbox(ctx context.Context, now time.Time, l
 	}
 	nowStr := formatAdConversionTime(now)
 	leaseUntilStr := formatAdConversionTime(now.Add(leaseDuration))
-	leaseToken := newLeaseToken()
+	leaseToken, err := newLeaseToken()
+	if err != nil {
+		return nil, "", err
+	}
 
 	placeholders := make([]string, len(providers))
 	provArgs := make([]any, len(providers))
@@ -624,7 +629,7 @@ func (s *Store) ClaimDueAdConversionOutbox(ctx context.Context, now time.Time, l
 	inClause := strings.Join(placeholders, ",")
 
 	var out []AdConversionEvent
-	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+	err = s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		// Dead-letter any due rows that already exhausted maxAttempts (e.g.
 		// after a crash mid-delivery) so they are never retried indefinitely.
 		deadArgs := append([]any{AdConversionStatusDead, nowStr, maxAttempts}, provArgs...)
@@ -767,7 +772,8 @@ UPDATE ad_conversion_outbox
 // CancelAdConversionsBySubscription dead-letters unsent outbox rows tied to a
 // refunded or disputed subscription and scrubs payload_json so reversed
 // purchases never report. Under SPEC-005 I.10/I.11, any Unlimited refund or
-// dispute revokes the entire subscription.
+// dispute revokes the entire subscription. An HTTP request already in flight
+// to a provider cannot be recalled, though late status updates are fenced out.
 func (s *Store) CancelAdConversionsBySubscription(ctx context.Context, stripeSubscriptionID, reason string, now time.Time) (int64, error) {
 	stripeSubscriptionID = sanitizeClickID(stripeSubscriptionID, adAttrMaxParamLen)
 	if stripeSubscriptionID == "" {

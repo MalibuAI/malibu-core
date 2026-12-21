@@ -3,7 +3,7 @@
 **Version:** 0.9.165 (2026-12-21, OAuth `is_new_account` and Unlimited checkout attribution passthrough)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.54, SPEC-003 v0.7, SPEC-004 v0.3.2
 
-**Change log v0.9.165 (2026-12-21):** `POST /auth/handoff/exchange` returns additive boolean `is_new_account` (persisted on `oauth_handoffs`, matching wallet verify). `POST /v1/plans/unlimited/checkout` passes optional `attribution` through to coordinator `/internal/plans/unlimited/checkout` and forwards the buyer's trimmed `User-Agent` header (truncated UTF-8-safely to 512 bytes) only on that route; see SPEC-005 v0.6.71.
+**Change log v0.9.165 (2026-12-21):** `POST /auth/handoff/exchange` returns additive boolean `is_new_account` (persisted on `oauth_handoffs`, matching wallet verify). `POST /v1/plans/unlimited/checkout` forwards the buyer's trimmed `User-Agent` header (invalid UTF-8 stripped, truncated on a rune boundary to 512 bytes) only on that route; attribution persistence and webhook dispatch follow in Parts 2–3.
 
 **Change log v0.9.164 (2026-12-21):** TEE standby compose wiring and peer-channel hardening (`#188` item 2, phase 3b). Production compose keeps `MACPROVIDER_GATEWAY_REPLICATION_ROLE` unset (replication off by default) and defers `peer-key-init` until the gateway image is repinned; buyer behavior is unchanged.
 

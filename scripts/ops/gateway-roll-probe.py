@@ -90,8 +90,14 @@ def _safe_error_detail(exc: BaseException) -> str:
 
 
 def _validate_origin_url(raw_url: str) -> str:
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 or ch == "\\" for ch in raw_url):
+        raise ValueError("--url must not contain whitespace, control characters, or backslashes")
     base_url = raw_url.rstrip("/")
     parsed = urllib.parse.urlsplit(base_url)
+    try:
+        _ = parsed.port
+    except ValueError as e:
+        raise ValueError("--url contains an invalid port") from e
     if (
         parsed.scheme not in ("http", "https")
         or not parsed.hostname
@@ -117,13 +123,23 @@ def _read_api_key(key_file: str | None) -> str:
         try:
             st = os.fstat(fd)
             if not stat.S_ISREG(st.st_mode):
+                os.close(fd)
                 raise ValueError("--api-key-file must be a regular file")
             if st.st_size > 16384:
+                os.close(fd)
                 raise ValueError("--api-key-file is unexpectedly large")
-            with os.fdopen(fd, "r", encoding="utf-8") as f:
-                raw = f.read()
+            f = os.fdopen(fd, "r", encoding="utf-8")
         except ValueError:
             raise
+        except Exception as e:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise ValueError(f"cannot read --api-key-file: {type(e).__name__}") from e
+        try:
+            with f:
+                raw = f.read()
         except Exception as e:
             raise ValueError(f"cannot read --api-key-file: {type(e).__name__}") from e
         # Allow a single trailing LF or CRLF only.
@@ -213,6 +229,16 @@ def _probe_completion(base_url: str, api_key: str, model: str, req_id: str, time
         return False, 0, ms, _safe_error_detail(e), req_id
 
 
+def _set_resp_socket_timeout(resp, timeout_s: float) -> None:
+    try:
+        raw = getattr(getattr(resp, "fp", None), "raw", None)
+        sock = getattr(raw, "_sock", None)
+        if sock is not None and hasattr(sock, "settimeout"):
+            sock.settimeout(max(0.05, timeout_s))
+    except Exception:
+        pass
+
+
 def _probe_stream(
     base_url: str,
     api_key: str,
@@ -242,6 +268,7 @@ def _probe_stream(
     saw_done = False
     stream_deadline = time.monotonic() + timeout
     resp_id = req_id
+    line_buf = bytearray()
     try:
         with _OPENER.open(req, timeout=timeout) as resp:
             resp_id = (resp.headers.get("X-Request-ID") or "").strip() or req_id
@@ -253,13 +280,28 @@ def _probe_stream(
                 remaining = stream_deadline - time.monotonic()
                 if remaining <= 0:
                     return False, resp.status, f"stream exceeded total timeout ({timeout}s)", resp_id
-                raw_line = resp.readline(256 * 1024)
-                if not raw_line:
+                _set_resp_socket_timeout(resp, min(0.5, remaining))
+                try:
+                    chunk = resp.read1(4096) if hasattr(resp, "read1") else resp.read(4096)
+                except (socket.timeout, TimeoutError):
+                    continue
+                if not chunk:
                     break
-                line = raw_line.decode("utf-8", errors="replace").strip()
-                if line == "data: [DONE]":
+                line_buf.extend(chunk)
+                if len(line_buf) > 512 * 1024:
+                    return False, resp.status, "SSE line exceeded 512 KiB limit", resp_id
+                while b"\n" in line_buf:
+                    raw_line, _, rest = line_buf.partition(b"\n")
+                    line_buf = bytearray(rest)
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if line == "data: [DONE]":
+                        saw_done = True
+                        break
+                if saw_done:
+                    break
+            if not saw_done:
+                if line_buf.decode("utf-8", errors="replace").strip() == "data: [DONE]":
                     saw_done = True
-                    break
             if not saw_done:
                 return False, resp.status, "stream ended before data: [DONE]", resp_id
             return True, resp.status, "", resp_id
@@ -463,7 +505,8 @@ def run_probe(args: argparse.Namespace) -> dict[str, object]:
             signal.signal(signal.SIGINT, prev_int)
             signal.signal(signal.SIGTERM, prev_term)
 
-    # Account for any stream thread that did not finish before stop grace / second signal.
+    # Account for any stream thread that did not finish before stop grace / second signal
+    # and snapshot mutable collections under lock before returning.
     with lock:
         unfinished_streams = max(0, streams["started"] - (streams["completed_done"] + streams["failed"]))
         if unfinished_streams > 0:
@@ -475,19 +518,27 @@ def run_probe(args: argparse.Namespace) -> dict[str, object]:
                     "status": 0,
                     "detail": "stream did not finish before shutdown grace deadline",
                 })
+        hz_snap = dict(healthz)
+        hz_lat_snap = list(healthz_latencies)
+        hz_fail_snap = list(healthz_failures)
+        comp_snap = {**completions, "request_ids": list(completions["request_ids"])}
+        comp_fail_snap = list(completion_failures)
+        stream_snap = {**streams, "request_ids": list(streams["request_ids"])}
+        stream_fail_snap = list(stream_failures)
 
     ended_at = _now_iso()
     passed = (
-        healthz["total"] > 0
-        and healthz["refused"] == 0
-        and healthz["tls_errors"] == 0
-        and healthz["timeouts"] == 0
-        and healthz["http_5xx"] == 0
-        and healthz["non_2xx"] == 0
-        and completions["failed"] == 0
-        and (not completions["enabled"] or completions["total"] > 0)
-        and streams["failed"] == 0
-        and streams["completed_done"] == streams["started"]
+        hz_snap["total"] > 0
+        and hz_snap["refused"] == 0
+        and hz_snap["tls_errors"] == 0
+        and hz_snap["timeouts"] == 0
+        and hz_snap["http_5xx"] == 0
+        and hz_snap["non_2xx"] == 0
+        and comp_snap["failed"] == 0
+        and (not comp_snap["enabled"] or comp_snap["total"] > 0)
+        and stream_snap["failed"] == 0
+        and stream_snap["completed_done"] == stream_snap["started"]
+        and (not stream_snap["enabled"] or stream_snap["completed_done"] >= 1)
     )
     return {
         "run_id": run_id,
@@ -496,19 +547,19 @@ def run_probe(args: argparse.Namespace) -> dict[str, object]:
         "ended_at": ended_at,
         "pass": passed,
         "healthz": {
-            **healthz,
-            "p50_ms": _percentile(healthz_latencies, 0.5),
-            "p95_ms": _percentile(healthz_latencies, 0.95),
-            "max_ms": round(max(healthz_latencies), 2) if healthz_latencies else None,
-            "failures": healthz_failures,
+            **hz_snap,
+            "p50_ms": _percentile(hz_lat_snap, 0.5),
+            "p95_ms": _percentile(hz_lat_snap, 0.95),
+            "max_ms": round(max(hz_lat_snap), 2) if hz_lat_snap else None,
+            "failures": hz_fail_snap,
         },
         "completions": {
-            **completions,
-            "failures": completion_failures,
+            **comp_snap,
+            "failures": comp_fail_snap,
         },
         "streams": {
-            **streams,
-            "failures": stream_failures,
+            **stream_snap,
+            "failures": stream_fail_snap,
         },
     }
 
@@ -538,12 +589,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             parser.error(f"{name} must be a finite number")
     if not args.until_signal and not (0.2 <= args.duration <= 7200.0):
         parser.error("--duration must be between 0.2 and 7200 seconds")
-    if args.healthz_interval < 0.05:
-        parser.error("--healthz-interval must be >= 0.05")
-    if args.completion_interval < 0.2:
-        parser.error("--completion-interval must be >= 0.2")
-    if args.request_timeout <= 0 or args.stream_timeout <= 0:
-        parser.error("timeouts must be > 0")
+    if not (0.05 <= args.healthz_interval <= 3600.0):
+        parser.error("--healthz-interval must be between 0.05 and 3600 seconds")
+    if not (0.2 <= args.completion_interval <= 3600.0):
+        parser.error("--completion-interval must be between 0.2 and 3600 seconds")
+    if not (0.0 < args.request_timeout <= 3600.0) or not (0.0 < args.stream_timeout <= 86400.0):
+        parser.error("timeouts must be > 0 and bounded (request <= 3600s, stream <= 86400s)")
     return args
 
 
@@ -551,9 +602,14 @@ def main(argv: list[str] | None = None) -> int:
     try:
         args = parse_args(argv)
         if args.report:
-            parent = Path(args.report).parent
+            report_path = Path(args.report)
+            if report_path.exists() and report_path.is_dir():
+                raise ValueError(f"--report path is a directory: {report_path}")
+            parent = report_path.parent
             if not parent.exists() or not parent.is_dir():
                 raise ValueError(f"--report parent directory does not exist: {parent}")
+            if not os.access(parent, os.W_OK):
+                raise ValueError(f"--report parent directory is not writable: {parent}")
         report = run_probe(args)
     except ValueError as e:
         print(f"gateway-roll-probe: {e}", file=sys.stderr)

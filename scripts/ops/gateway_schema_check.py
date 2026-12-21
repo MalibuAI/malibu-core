@@ -253,7 +253,7 @@ def _extract_go_string_slice_elements(body: str) -> tuple[list[str] | None, str 
             i += 1
         elif ch == "," and depth == 0:
             if elem_start is not None:
-                elems.append(re.sub(r"\s+", " ", body[elem_start:i]).strip())
+                elems.append(body[elem_start:i].strip())
                 elem_start = None
             i += 1
         elif ch.isspace():
@@ -265,7 +265,7 @@ def _extract_go_string_slice_elements(body: str) -> tuple[list[str] | None, str 
     if depth != 0:
         return None, "unbalanced delimiter in storeMigrations"
     if elem_start is not None:
-        elems.append(re.sub(r"\s+", " ", body[elem_start:n]).strip())
+        elems.append(body[elem_start:n].strip())
     return elems, None
 
 
@@ -474,14 +474,22 @@ def classify_gateway_schema_diff(repo: Path, from_ref: str, to_ref: str) -> dict
             reasons.extend(str(d) for d in details)
         else:
             reasons.append(str(gate.get("statement", "version_gate change")))
-    # Also catch raw PRAGMA user_version = ... assignments in changed Go/SQL files.
-    pragma_re = re.compile(r"\bpragma\s+user_version\s*=", re.IGNORECASE)
-    for path, raw_bytes in sorted(to_files.items()):
-        if from_files.get(path) != raw_bytes:
-            from_txt = from_files.get(path, b"").decode("utf-8", errors="replace")
-            to_txt = raw_bytes.decode("utf-8", errors="replace")
-            if len(pragma_re.findall(to_txt)) != len(pragma_re.findall(from_txt)):
-                reasons.append(f"changed file modifies PRAGMA user_version assignment: {path}")
+    # Also catch any added, removed, or modified PRAGMA user_version assignment
+    # (including schema-qualified, quoted, SQL-commented, and call-syntax forms).
+    pragma_re = re.compile(
+        r'\bpragma\s+(?:[a-z_][a-z0-9_]*\.)?"?user_version"?\s*(?:=|\()[^\n;]*',
+        re.IGNORECASE,
+    )
+    sql_block_comment_re = re.compile(r"/\*.*?\*/", re.DOTALL)
+    for path in sorted(set(from_files) | set(to_files)):
+        if from_files.get(path) == to_files.get(path):
+            continue
+        from_txt = sql_block_comment_re.sub(" ", from_files.get(path, b"").decode("utf-8", errors="replace"))
+        to_txt = sql_block_comment_re.sub(" ", to_files.get(path, b"").decode("utf-8", errors="replace"))
+        from_hits = [re.sub(r"\s+", " ", m).strip().lower() for m in pragma_re.findall(from_txt)]
+        to_hits = [re.sub(r"\s+", " ", m).strip().lower() for m in pragma_re.findall(to_txt)]
+        if from_hits != to_hits:
+            reasons.append(f"changed file modifies PRAGMA user_version assignment: {path}")
 
     # 3. Case-insensitive writable_schema in any changed/added .go or .sql file.
     for path, raw_bytes in sorted(to_files.items()):

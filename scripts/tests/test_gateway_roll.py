@@ -130,6 +130,7 @@ class GatewayRollScriptTest(unittest.TestCase):
             ("--standby-exec-cmd", "phala cvms --yes stop abc-123"),
             ("--standby-exec-cmd", "phala deploy --confirm-data-wipe"),
             ("--standby-exec-cmd", "docker compose down -v"),
+            ("--standby-exec-cmd", "docker compose down --remove-orphans -v"),
             ("--phala-bin", "phala cvms stop"),
         ):
             with self.subTest(flag=flag, val=val):
@@ -158,6 +159,7 @@ class GatewayRollScriptTest(unittest.TestCase):
             )
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn("journal_quarantined=2", proc.stderr)
+            self.assertIn("primary remains FENCED", proc.stderr)
             self.assertNotIn("op-secret-token", proc.stdout + proc.stderr)
 
             srv.journal_quarantined = 0

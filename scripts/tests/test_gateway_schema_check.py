@@ -233,6 +233,25 @@ const p = "PRAGMA user_version = 99"
             self.assertEqual(pres["classification"], "non_additive")
             self.assertFalse(pres["schema_rollback_safe"])
 
+            # 5. In-place PRAGMA user_version RHS edit fails closed (not just count change).
+            seller_p.write_text(
+                """package sellermarket
+
+var storeMigrations = []string{
+    `CREATE TABLE IF NOT EXISTS offers (id TEXT PRIMARY KEY);`,
+    `CREATE TABLE IF NOT EXISTS tickets (id TEXT PRIMARY KEY);`,
+}
+const p = "PRAGMA main.user_version = 100"
+""",
+                encoding="utf-8",
+            )
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "pragma-edit")
+            pragma2 = _git(repo, "rev-parse", "HEAD")
+            pres2 = MOD.classify_gateway_schema_diff(repo, pragma, pragma2)
+            self.assertEqual(pres2["classification"], "non_additive")
+            self.assertFalse(pres2["schema_rollback_safe"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -70,7 +70,7 @@ refuse_destructive_cmd() {
   if [[ "$norm" == *"--confirm-data-wipe"* ]]; then
     die "$label contains '--confirm-data-wipe'; refused"
   fi
-  if [[ "$norm" =~ (^|[^A-Za-z0-9_])down[[:space:]]+(-[A-Za-z]*v|--volumes)([^A-Za-z0-9_]|$) ]]; then
+  if [[ "$norm" =~ (^|[^A-Za-z0-9_])down[[:space:]]+([^|;&]+[[:space:]]+)?(-[A-Za-z]*v|--volumes)([^A-Za-z0-9_]|$) ]]; then
     die "$label contains destructive volume removal ('down -v'); refused"
   fi
 }
@@ -88,7 +88,13 @@ validate_origin_url() {
   python3 -B - "$label" "$raw" <<'PY'
 import sys, urllib.parse
 label, raw = sys.argv[1], sys.argv[2]
+if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 or ch == "\\" for ch in raw):
+    raise SystemExit(f"{label} must not contain whitespace, control characters, or backslashes")
 p = urllib.parse.urlsplit(raw)
+try:
+    _ = p.port
+except ValueError:
+    raise SystemExit(f"{label} contains an invalid port")
 if (
     p.scheme not in ("http", "https")
     or not p.hostname
@@ -287,7 +293,8 @@ write_roll_marker() {
     printf '[gateway-roll] DRY-RUN write roll marker %s (target=%s, mode=%s, ttl=%ss)\n' "$roll_marker" "$target_label" "$mode" "$roll_marker_ttl"
     return 0
   fi
-  python3 -B - "$roll_marker" "$target_label" "$mode" "$roll_marker_ttl" <<'PY'
+  marker_written=true
+  if ! python3 -B - "$roll_marker" "$target_label" "$mode" "$roll_marker_ttl" <<'PY'
 import datetime as dt, json, os, sys, tempfile
 path, target, mode, ttl = sys.argv[1], sys.argv[2], sys.argv[3], min(int(sys.argv[4]), 1200)
 parent = os.path.dirname(os.path.abspath(path))
@@ -327,7 +334,10 @@ except Exception:
             pass
     raise
 PY
-  marker_written=true
+  then
+    marker_written=false
+    die "failed to write roll marker $roll_marker"
+  fi
   printf '[gateway-roll] wrote roll marker %s (target=%s, ttl=%ss)\n' "$roll_marker" "$target_label" "$roll_marker_ttl"
 }
 
@@ -416,10 +426,10 @@ if d.get("ok") is not True:
     raise SystemExit("replication status ok != true")
 if d.get("role") != "primary":
     raise SystemExit(f"expected role=primary, got {d.get('role')!r}")
-if d.get("fenced") is True:
-    raise SystemExit("primary is already fenced")
-if d.get("draining") is True:
-    raise SystemExit("primary is draining")
+if d.get("fenced") is not False:
+    raise SystemExit(f"primary is not unfenced (fenced={d.get('fenced')!r})")
+if d.get("draining") is not False:
+    raise SystemExit(f"primary is draining or unknown (draining={d.get('draining')!r})")
 for k in ("journal_pending", "journal_quarantined", "journal_malformed", "journal_torn_tails"):
     v = d.get(k)
     if v is not None and (type(v) is not int or v != 0):
@@ -437,6 +447,7 @@ do_fence() {
   fi
   local resp_file="$tmp_root/fence.json"
   local code
+  fenced_this_run=true
   code="$(curl_with_auth POST "$primary_url/admin/replication/fence" "{\"drain_timeout_seconds\":$drain_timeout}" "$resp_file")"
   if [[ "$code" != "200" ]]; then
     python3 -B - "$resp_file" "$code" <<'PY' >&2 || true
@@ -468,7 +479,6 @@ for k in counters:
         raise SystemExit(f"fence journal not clean: {k}={v!r} (expected int 0)")
 print("[gateway-roll] primary fenced and drained (all 4 journal counters == 0)")
 PY
-  fenced_this_run=true
 }
 
 do_unfence() {
@@ -534,7 +544,20 @@ run_preflight() {
   fi
   check_schema_gate
   if [[ "$skip_public_check" != "true" ]]; then
-    env -u GATEWAY_OPERATOR_KEY python3 -B -P "$tee_dir/image_inputs.py" check-public --compose "$tee_dir/docker-compose.standby.yaml"
+    env -u GATEWAY_OPERATOR_KEY python3 -B - "$tee_dir" <<'PY'
+import pathlib, sys
+tee_dir = pathlib.Path(sys.argv[1])
+sys.path.insert(0, str(tee_dir))
+import image_inputs
+standby_text = (tee_dir / "docker-compose.standby.yaml").read_text(encoding="utf-8")
+pins = image_inputs.read_pins(standby_text)
+if len(pins.get("gateway", [])) != 1:
+    raise SystemExit(f"standby compose needs exactly one pinned gateway image line, found {len(pins.get('gateway', []))}")
+errs = image_inputs.check_public([("malibuai/malibu-core-gateway", pins["gateway"][0])])
+if errs:
+    raise SystemExit("\n".join(errs))
+print("[gateway-roll] standby gateway image is publicly pullable")
+PY
     env -u GATEWAY_OPERATOR_KEY python3 -B -P "$tee_dir/image_inputs.py" check-public --compose "$tee_dir/docker-compose.prod.yaml"
   fi
   if [[ -n "$primary_url" ]]; then
@@ -553,8 +576,9 @@ run_preflight() {
 verify_post_roll() {
   local attempt hz_code
   for attempt in 1 2 3 4 5 6; do
-    hz_code="$(curl -q -sS -o /dev/null -w '%{http_code}' --max-time 15 "$primary_url/healthz" || echo "000")"
-    if [[ "$hz_code" == "200" ]] && check_primary_status; then
+    hz_code="$(curl -q -sS -o /dev/null -w '%{http_code}' --max-time 15 "$primary_url/healthz" || true)"
+    [[ -n "$hz_code" ]] || hz_code="000"
+    if [[ "$hz_code" == "200" ]] && ( check_primary_status ); then
       printf '[gateway-roll] post-roll %s/healthz OK (200) and primary unfenced\n' "$primary_url"
       return 0
     fi
@@ -584,8 +608,12 @@ case "$mode" in
   deploy-prod)
     stage_and_deploy prod "$prod_cvm_id" "$prod_env"
     if [[ -n "$roll_marker" && -f "$roll_marker" && ! -L "$roll_marker" ]]; then
-      rm -f "$roll_marker"
-      printf '[gateway-roll] removed roll marker %s\n' "$roll_marker"
+      if [[ "$dry_run" == "true" ]]; then
+        printf '[gateway-roll] DRY-RUN remove roll marker %s\n' "$roll_marker"
+      else
+        rm -f "$roll_marker"
+        printf '[gateway-roll] removed roll marker %s\n' "$roll_marker"
+      fi
     fi
     ;;
   roll|rollback)
@@ -594,7 +622,7 @@ case "$mode" in
     validate_cvm_id "--standby-cvm-id" "$standby_cvm_id"
     if [[ -n "$prod_cvm_id" ]]; then
       validate_cvm_id "--prod-cvm-id" "$prod_cvm_id"
-      if [[ "$prod_cvm_id" == "$standby_cvm_id" ]]; then
+      if [[ "$(printf '%s' "$prod_cvm_id" | tr '[:upper:]' '[:lower:]')" == "$(printf '%s' "$standby_cvm_id" | tr '[:upper:]' '[:lower:]')" ]]; then
         die "--standby-cvm-id must differ from --prod-cvm-id during --mode $mode"
       fi
     fi

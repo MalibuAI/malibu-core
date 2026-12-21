@@ -780,3 +780,46 @@ func TestRoutedChatProbePathNeverWaits(t *testing.T) {
 	<-first
 	assertPoolIdle(t, e.srv.routerBackend.slots)
 }
+
+func TestRoutedSlotQueuePerKeyMaxBytes(t *testing.T) {
+	p := newRoutedSlotPool(1, 2*time.Second, 32)
+	hold, ok, _ := p.acquire(context.Background(), nil, routedSlotWait{})
+	if !ok {
+		t.Fatal("expected initial slot")
+	}
+	defer hold()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	const bodySize = routedSlotQueueMaxWaiterBytes // 4 MiB
+	allowed := int(routedSlotQueuePerKeyMaxBytes / bodySize)
+	var wg sync.WaitGroup
+	for i := 0; i < allowed; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _, _ = p.acquire(ctx, nil, routedSlotWait{allow: true, key: "acct-heavy", bytes: bodySize})
+		}()
+	}
+	waitForDepth(t, p, allowed)
+
+	// Next max-size waiter from the same account must be refused with bytes_full,
+	// while a different account still fits.
+	if _, gotOK, _ := p.acquire(ctx, nil, routedSlotWait{allow: true, key: "acct-heavy", bytes: bodySize}); gotOK {
+		t.Fatal("expected per-key byte cap refusal")
+	}
+	if snap := p.snapshot(); snap.outcomes[routedSlotQueueOutcomeBytesFull] != 1 {
+		t.Fatalf("bytes_full=%d want 1", snap.outcomes[routedSlotQueueOutcomeBytesFull])
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, _, _ = p.acquire(ctx, nil, routedSlotWait{allow: true, key: "acct-other", bytes: bodySize})
+	}()
+	waitForDepth(t, p, allowed+1)
+	cancel()
+	wg.Wait()
+	if snap := p.snapshot(); snap.depth != 0 {
+		t.Fatalf("depth=%d want 0 after cancel", snap.depth)
+	}
+}

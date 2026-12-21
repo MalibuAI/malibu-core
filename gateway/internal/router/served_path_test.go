@@ -2,6 +2,7 @@ package router
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -197,8 +198,16 @@ func TestServedPathStrippedFromBuyerAndStored(t *testing.T) {
 				defer db.Close()
 				var path sql.NullString
 				var rows sql.NullInt64
-				if err := db.QueryRow(`SELECT served_path, served_rows FROM demand_events WHERE buyer_hash = ? ORDER BY event_id DESC LIMIT 1`,
-					demandBuyerHash("test-key-hash-secret", account)).Scan(&path, &rows); err != nil {
+				deadline := time.Now().Add(2 * time.Second)
+				for {
+					err = db.QueryRow(`SELECT served_path, served_rows FROM demand_events WHERE buyer_hash = ? ORDER BY event_id DESC LIMIT 1`,
+						demandBuyerHash("test-key-hash-secret", account)).Scan(&path, &rows)
+					if err == nil || !errors.Is(err, sql.ErrNoRows) || time.Now().After(deadline) {
+						break
+					}
+					time.Sleep(10 * time.Millisecond)
+				}
+				if err != nil {
 					t.Fatalf("demand row (status %d): %v", resp.Code, err)
 				}
 				if path.String != tc.wantPath || rows.Int64 != tc.wantRows || path.Valid != (tc.wantPath != "") {
@@ -289,9 +298,18 @@ func TestServedPathUndeclaredTrailerOverRealTransport(t *testing.T) {
 			}
 			var path sql.NullString
 			var rows sql.NullInt64
-			if err := db.QueryRow(`SELECT served_path, served_rows FROM demand_events WHERE buyer_hash = ? ORDER BY event_id DESC LIMIT 1`,
-				demandBuyerHash("test-key-hash-secret", account)).Scan(&path, &rows); err != nil {
-				t.Fatalf("demand row: %v", err)
+			var qErr error
+			deadline := time.Now().Add(2 * time.Second)
+			for {
+				qErr = db.QueryRow(`SELECT served_path, served_rows FROM demand_events WHERE buyer_hash = ? ORDER BY event_id DESC LIMIT 1`,
+					demandBuyerHash("test-key-hash-secret", account)).Scan(&path, &rows)
+				if qErr == nil || !errors.Is(qErr, sql.ErrNoRows) || time.Now().After(deadline) {
+					break
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			if qErr != nil {
+				t.Fatalf("demand row: %v", qErr)
 			}
 			if path.String != tc.wantPath || path.Valid != (tc.wantPath != "") || (tc.wantPath != "" && rows.Int64 != 2) {
 				t.Fatalf("stored %v %v, want %q", path, rows, tc.wantPath)

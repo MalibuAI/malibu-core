@@ -1,7 +1,6 @@
 package router
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"crypto/hmac"
@@ -5000,7 +4999,7 @@ func relayRoutedSSEScanner(
 	ctx context.Context,
 	w http.ResponseWriter,
 	flusher http.Flusher,
-	scanner *bufio.Scanner,
+	scanner *streamLineReader,
 	lr *io.LimitedReader,
 	canonicalModel, gatewayRespID string,
 	maxOutputTokens int64,
@@ -5020,7 +5019,7 @@ func relayRoutedSSEScannerWithFilter(
 	ctx context.Context,
 	w http.ResponseWriter,
 	flusher http.Flusher,
-	scanner *bufio.Scanner,
+	scanner *streamLineReader,
 	lr *io.LimitedReader,
 	canonicalModel, gatewayRespID string,
 	maxOutputTokens int64,
@@ -5043,7 +5042,7 @@ func relayRoutedSSEScannerWithVisibility(
 	ctx context.Context,
 	w http.ResponseWriter,
 	flusher http.Flusher,
-	scanner *bufio.Scanner,
+	scanner *streamLineReader,
 	lr *io.LimitedReader,
 	canonicalModel, gatewayRespID string,
 	maxOutputTokens int64,
@@ -5156,14 +5155,23 @@ func relayRoutedSSEScannerWithVisibility(
 		return false, nil
 	}
 
-	for scanner.Scan() {
+	var scanErr error
+	for {
+		rawLine, readErr := scanner.ReadLine()
+		if readErr != nil && readErr != io.EOF {
+			scanErr = readErr
+			break
+		}
+		if readErr == io.EOF && len(rawLine) == 0 {
+			break
+		}
 		if ctx.Err() != nil {
 			return promptTok, cachedPromptTok, visualTok, compTok, sawUsage, relayedContent, false, ctx.Err()
 		}
 		if lr.N <= 0 {
 			return promptTok, cachedPromptTok, visualTok, compTok, sawUsage, relayedContent, false, errRoutedStreamByteCap
 		}
-		line := strings.TrimRight(scanner.Text(), "\r")
+		line := strings.TrimRight(string(rawLine), "\r\n")
 		if line == "" {
 			done, fErr := flushEvent()
 			if fErr != nil {
@@ -5172,9 +5180,15 @@ func relayRoutedSSEScannerWithVisibility(
 			if done {
 				return promptTok, cachedPromptTok, visualTok, compTok, sawUsage, relayedContent, true, nil
 			}
+			if readErr == io.EOF {
+				break
+			}
 			continue
 		}
 		if strings.HasPrefix(line, ":") {
+			if readErr == io.EOF {
+				break
+			}
 			continue
 		}
 		if strings.HasPrefix(line, "data:") {
@@ -5182,8 +5196,11 @@ func relayRoutedSSEScannerWithVisibility(
 			val = strings.TrimPrefix(val, " ")
 			dataLines = append(dataLines, val)
 		}
+		if readErr == io.EOF {
+			break
+		}
 	}
-	if scanErr := scanner.Err(); scanErr != nil {
+	if scanErr != nil {
 		return promptTok, cachedPromptTok, visualTok, compTok, sawUsage, relayedContent, false, scanErr
 	}
 	if lr.N <= 0 {

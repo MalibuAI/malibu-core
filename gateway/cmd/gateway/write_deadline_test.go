@@ -277,3 +277,48 @@ func TestWriteStallLeavesHijackedConnectionsAlone(t *testing.T) {
 		t.Fatalf("body %q", body)
 	}
 }
+
+type countingDeadlineWriter struct {
+	header http.Header
+	calls  int
+}
+
+func (w *countingDeadlineWriter) Header() http.Header         { return w.header }
+func (w *countingDeadlineWriter) WriteHeader(int)             {}
+func (w *countingDeadlineWriter) Write(p []byte) (int, error) { return len(p), nil }
+func (w *countingDeadlineWriter) Flush()                      {}
+func (w *countingDeadlineWriter) SetWriteDeadline(time.Time) error {
+	w.calls++
+	return nil
+}
+
+func TestWriteStallArmThrottled(t *testing.T) {
+	base := &countingDeadlineWriter{header: make(http.Header)}
+	sw := &stallDeadlineWriter{
+		ResponseWriter: base,
+		rc:             http.NewResponseController(base),
+		stall:          120 * time.Second,
+		armInterval:    writeDeadlineArmInterval(120 * time.Second),
+		startedAt:      time.Now(),
+	}
+	if sw.armInterval != time.Second {
+		t.Fatalf("armInterval = %s, want 1s", sw.armInterval)
+	}
+	for i := 0; i < 200; i++ {
+		if _, err := sw.Write([]byte("data: hi\n\n")); err != nil {
+			t.Fatal(err)
+		}
+		sw.Flush()
+	}
+	if base.calls != 1 {
+		t.Fatalf("SetWriteDeadline calls = %d for 200 rapid token writes+flushes, want 1", base.calls)
+	}
+	// Simulate armInterval having elapsed; next write must re-arm once.
+	sw.startedAt = sw.startedAt.Add(-2 * time.Second)
+	if _, err := sw.Write([]byte("data: next\n\n")); err != nil {
+		t.Fatal(err)
+	}
+	if base.calls != 2 {
+		t.Fatalf("SetWriteDeadline calls = %d after interval elapsed, want 2", base.calls)
+	}
+}

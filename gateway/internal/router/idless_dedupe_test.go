@@ -213,7 +213,7 @@ func TestIdlessDedupe_ConcurrentIdenticalRequestsBillOnce(t *testing.T) {
 	if state.settledRows != 1 || state.activeRows != 0 {
 		t.Fatalf("reservations %+v; want exactly one settled row and no active hold", state)
 	}
-	if got := demandEventCount(t, dbPath, accountID); got != 1 {
+	if got := waitForDemandEventCount(t, dbPath, accountID, 1); got != 1 {
 		t.Fatalf("demand events=%d want 1 (adopted replay attempt must not count as new demand)", got)
 	}
 }
@@ -325,7 +325,7 @@ func TestIdlessDedupe_ReplayEmitsNoSettlementHeaders(t *testing.T) {
 	if got := hits.Load(); got != 1 {
 		t.Fatalf("upstream dispatches=%d want 1", got)
 	}
-	if got := demandEventCount(t, dbPath, accountID); got != 1 {
+	if got := waitForDemandEventCount(t, dbPath, accountID, 1); got != 1 {
 		t.Fatalf("demand events=%d want 1 (replayed duplicate must be telemetry-suppressed)", got)
 	}
 }
@@ -452,7 +452,7 @@ func TestIdlessDedupe_OverWaiterCapFallsThroughToDurable409(t *testing.T) {
 	if state.settledRows != 1 || state.activeRows != 0 {
 		t.Fatalf("reservations %+v; want exactly one settled row", state)
 	}
-	if got := demandEventCount(t, dbPath, accountID); got != 1 {
+	if got := waitForDemandEventCount(t, dbPath, accountID, 1); got != 1 {
 		t.Fatalf("demand events=%d want 1 (adopted durable-conflict attempt must not count as new demand)", got)
 	}
 }

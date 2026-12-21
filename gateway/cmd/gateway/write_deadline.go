@@ -22,7 +22,22 @@ const (
 	// deadline: a slow but steady reader is not cut, while one that stops
 	// reading is cut within one stall window.
 	writeDeadlineChunk = 64 << 10
+	// maxWriteDeadlineArmInterval throttles SetWriteDeadline netpoll timer
+	// updates on busy SSE streams while keeping stall detection accurate
+	// within 1s (or stall/4 for shorter stall windows in tests).
+	maxWriteDeadlineArmInterval = time.Second
 )
+
+func writeDeadlineArmInterval(stall time.Duration) time.Duration {
+	if stall <= 0 {
+		return 0
+	}
+	interval := stall / 4
+	if interval > maxWriteDeadlineArmInterval {
+		interval = maxWriteDeadlineArmInterval
+	}
+	return interval
+}
 
 // resolveWriteStall reads the per-write stall bound from the flag (preferred)
 // or the environment. Empty means the default; "0" turns the protection off.
@@ -60,7 +75,13 @@ func withWriteStallDeadline(next http.Handler, stall time.Duration) http.Handler
 		return next
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		sw := &stallDeadlineWriter{ResponseWriter: w, rc: http.NewResponseController(w), stall: stall}
+		sw := &stallDeadlineWriter{
+			ResponseWriter: w,
+			rc:             http.NewResponseController(w),
+			stall:          stall,
+			armInterval:    writeDeadlineArmInterval(stall),
+			startedAt:      time.Now(),
+		}
 		// The connection may carry a stale deadline from an earlier request
 		// on the same keep-alive connection.
 		sw.arm()
@@ -77,10 +98,13 @@ func withWriteStallDeadline(next http.Handler, stall time.Duration) http.Handler
 
 type stallDeadlineWriter struct {
 	http.ResponseWriter
-	rc       *http.ResponseController
-	stall    time.Duration
-	owned    atomic.Bool
-	hijacked atomic.Bool
+	rc          *http.ResponseController
+	stall       time.Duration
+	armInterval time.Duration
+	startedAt   time.Time
+	lastArmedNS atomic.Int64 // monotonic offset from startedAt + 1 (0 = never armed)
+	owned       atomic.Bool
+	hijacked    atomic.Bool
 }
 
 // Hijack is exposed so the wrapper knows to stop touching the connection.
@@ -92,14 +116,25 @@ func (w *stallDeadlineWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	return conn, rw, err
 }
 
-// arm is a no-op once the handler owns the deadline. The owned check and the
-// set are not atomic together; no handler sets its own deadline while another
-// goroutine writes, which is the only way the two could interleave.
+// arm is a no-op once the handler owns the deadline. Calls inside armInterval
+// are skipped to avoid resetting netpoll timers twice per SSE token while
+// keeping stall enforcement accurate within armInterval.
 func (w *stallDeadlineWriter) arm() {
 	if w.owned.Load() || w.hijacked.Load() {
 		return
 	}
-	_ = w.rc.SetWriteDeadline(time.Now().Add(w.stall))
+	now := time.Now()
+	if w.startedAt.IsZero() {
+		w.startedAt = now
+	}
+	nowOff := int64(now.Sub(w.startedAt)) + 1
+	if w.armInterval > 0 {
+		if last := w.lastArmedNS.Load(); last != 0 && nowOff-last < int64(w.armInterval) {
+			return
+		}
+	}
+	w.lastArmedNS.Store(nowOff)
+	_ = w.rc.SetWriteDeadline(now.Add(w.stall))
 }
 
 func (w *stallDeadlineWriter) Write(p []byte) (int, error) {
@@ -137,7 +172,9 @@ func (w *stallDeadlineWriter) FlushError() error {
 func (w *stallDeadlineWriter) SetWriteDeadline(deadline time.Time) error {
 	w.owned.Store(!deadline.IsZero())
 	if deadline.IsZero() {
-		deadline = time.Now().Add(w.stall)
+		now := time.Now()
+		deadline = now.Add(w.stall)
+		w.lastArmedNS.Store(int64(now.Sub(w.startedAt)) + 1)
 	}
 	return w.rc.SetWriteDeadline(deadline)
 }

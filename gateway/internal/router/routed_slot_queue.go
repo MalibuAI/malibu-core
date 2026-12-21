@@ -39,6 +39,7 @@ type routedSlotPool struct {
 	maxDepth    int
 	waiters     list.List // of *routedSlotWaiter, oldest first
 	keyWaiters  map[string]int
+	keyBytes    map[string]int64
 	queuedBytes int64
 	// drainCh closes on SIGTERM: waiters give up and nothing new queues, so
 	// clients retry against the next colour instead of starting work here.
@@ -92,10 +93,14 @@ const (
 	routedSlotQueueMaxDepthCap = 512
 	// routedSlotQueuePerKeyWaiters bounds one account's waiters, so no single
 	// account can fill the queue.
-	routedSlotQueuePerKeyWaiters = 2
+	routedSlotQueuePerKeyWaiters = 8
 	// routedSlotQueueMaxBytes bounds the request bodies queued requests keep
 	// in memory while they wait.
 	routedSlotQueueMaxBytes = 256 << 20
+	// routedSlotQueuePerKeyMaxBytes bounds one account's queued body bytes,
+	// preventing a small number of accounts sending max-size bodies from
+	// exhausting the global byte budget after raising per-key waiter count.
+	routedSlotQueuePerKeyMaxBytes = 8 << 20
 	// routedSlotQueueMaxWaiterBytes: larger request bodies never queue, so a
 	// few huge requests cannot take the whole byte budget.
 	routedSlotQueueMaxWaiterBytes = 4 << 20
@@ -147,6 +152,7 @@ func newRoutedSlotPool(globalCap int, maxWait time.Duration, maxDepth int) *rout
 		},
 		drainCh:     make(chan struct{}),
 		keyWaiters:  make(map[string]int),
+		keyBytes:    make(map[string]int64),
 		waitBuckets: make([]int64, len(routedSlotQueueWaitBucketsMS)+1),
 	}
 	p.waiters.Init()
@@ -256,7 +262,8 @@ func (p *routedSlotPool) acquire(ctx context.Context, ms *routedModelSlots, wait
 		return nil, false, false
 	}
 	bytes := max(wait.bytes, 0)
-	if bytes > routedSlotQueueMaxWaiterBytes || p.queuedBytes+bytes > routedSlotQueueMaxBytes {
+	if bytes > routedSlotQueueMaxWaiterBytes || p.queuedBytes+bytes > routedSlotQueueMaxBytes ||
+		(wait.key != "" && p.keyBytes[wait.key]+bytes > routedSlotQueuePerKeyMaxBytes) {
 		p.outcomes[routedSlotQueueOutcomeBytesFull]++
 		p.mu.Unlock()
 		return nil, false, false
@@ -270,6 +277,7 @@ func (p *routedSlotPool) acquire(ctx context.Context, ms *routedModelSlots, wait
 	w.elem = p.enqueueLocked(w)
 	if w.key != "" {
 		p.keyWaiters[w.key]++
+		p.keyBytes[w.key] += bytes
 	}
 	p.queuedBytes += bytes
 	if n := p.waiters.Len(); n > p.maxDepthSeen {
@@ -331,8 +339,13 @@ func (p *routedSlotPool) unlinkLocked(w *routedSlotWaiter) {
 	if w.key != "" {
 		if n := p.keyWaiters[w.key]; n <= 1 {
 			delete(p.keyWaiters, w.key)
+			delete(p.keyBytes, w.key)
 		} else {
 			p.keyWaiters[w.key] = n - 1
+			p.keyBytes[w.key] -= w.bytes
+			if p.keyBytes[w.key] < 0 {
+				p.keyBytes[w.key] = 0
+			}
 		}
 	}
 	p.queuedBytes -= w.bytes

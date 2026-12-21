@@ -470,6 +470,9 @@ type CoordinatorConfig struct {
 type StorageConfig struct {
 	Driver string `yaml:"driver"`
 	DBPath string `yaml:"db_path"`
+	// DemandRetentionHours bounds how long raw demand_events rows are kept
+	// (default 72h / 3 days; allowed range 1..336 hours).
+	DemandRetentionHours int `yaml:"demand_retention_hours"`
 	// Retention runs the background pruner of usage_events and
 	// concurrency_reservations (decision log Entry 77A, SPEC-006 §14.3).
 	// The retention periods are fixed in code and in the database
@@ -1042,7 +1045,7 @@ func Default() Config {
 		Coordinator: CoordinatorConfig{
 			BuyerURL: "http://127.0.0.1:8443", OperatorURL: "http://127.0.0.1:8444", PoolzPollInterval: 10,
 		},
-		Storage: StorageConfig{Driver: "sqlite", DBPath: "gateway.db", Retention: StorageRetentionConfig{
+		Storage: StorageConfig{Driver: "sqlite", DBPath: "gateway.db", DemandRetentionHours: 72, Retention: StorageRetentionConfig{
 			ConcurrencyReservations: "off",
 			UsageEvents:             "off",
 			IntervalMinutes:         60,
@@ -1509,6 +1512,9 @@ func (c Config) Validate() error {
 	}
 	if c.Storage.DBPath == "" {
 		return fmt.Errorf("storage.db_path must be set")
+	}
+	if c.Storage.DemandRetentionHours < 1 || c.Storage.DemandRetentionHours > 336 {
+		return fmt.Errorf("storage.demand_retention_hours must be between 1 and 336")
 	}
 	if err := c.Storage.Retention.validate(); err != nil {
 		return err

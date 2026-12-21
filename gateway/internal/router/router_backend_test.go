@@ -939,6 +939,15 @@ func TestRouterBackendAuditRemediationSuite(t *testing.T) {
 	}
 	defer sqlDB.Close()
 	var succCount, failCount int
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		_ = sqlDB.QueryRow(`SELECT COUNT(*) FROM demand_events WHERE terminal_result = 'success'`).Scan(&succCount)
+		_ = sqlDB.QueryRow(`SELECT COUNT(*) FROM demand_events WHERE terminal_result = 'failure' AND failure_reason = 'upstream_provider_failure'`).Scan(&failCount)
+		if (succCount > 0 && failCount > 0) || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	if err := sqlDB.QueryRow(`SELECT COUNT(*) FROM demand_events WHERE terminal_result = 'success'`).Scan(&succCount); err != nil || succCount == 0 {
 		t.Fatalf("expected >=1 demand_events success rows, got %d err=%v", succCount, err)
 	}
@@ -1904,7 +1913,14 @@ func TestRouterBackendPhaseBPerModelAndSpillover(t *testing.T) {
 			<-holderDone
 			t.Fatalf("open sqlite: %v", err)
 		}
-		err = rawDB.QueryRow(`SELECT requested_model, served_path FROM demand_events WHERE request_id = ?`, spillReqID).Scan(&gotModel, &gotServedPath)
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			err = rawDB.QueryRow(`SELECT requested_model, served_path FROM demand_events WHERE request_id = ?`, spillReqID).Scan(&gotModel, &gotServedPath)
+			if err == nil || !errors.Is(err, sql.ErrNoRows) || time.Now().After(deadline) {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
 		_ = rawDB.Close()
 		if err != nil || gotModel != "zai-org/glm-5.3-flash-uncensored" || gotServedPath != "routed" {
 			close(slotHoldCh)
@@ -1931,7 +1947,14 @@ func TestRouterBackendPhaseBPerModelAndSpillover(t *testing.T) {
 		t.Fatalf("open sqlite: %v", err)
 	}
 	var pbModel, pbPath, pbFailure string
-	err = rawDB.QueryRow(`SELECT requested_model, served_path, failure_reason FROM demand_events WHERE request_id = ?`, pointBRec.Header().Get("X-Request-ID")).Scan(&pbModel, &pbPath, &pbFailure)
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		err = rawDB.QueryRow(`SELECT requested_model, served_path, failure_reason FROM demand_events WHERE request_id = ?`, pointBRec.Header().Get("X-Request-ID")).Scan(&pbModel, &pbPath, &pbFailure)
+		if err == nil || !errors.Is(err, sql.ErrNoRows) || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	_ = rawDB.Close()
 	if err != nil || pbModel != "zai-org/glm-5.3-flash-uncensored" || pbPath != "routed" || pbFailure != "" {
 		t.Fatalf("Point B demand_events=(%q, %q, %q, err=%v), want (zai-org/glm-5.3-flash-uncensored, routed, empty failure)", pbModel, pbPath, pbFailure, err)

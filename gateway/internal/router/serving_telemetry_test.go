@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -92,17 +93,23 @@ func readServingRow(t *testing.T, dbPath, accountID string) servingRow {
 		t.Fatalf("sql.Open: %v", err)
 	}
 	defer db.Close()
-	var row servingRow
-	err = db.QueryRow(`
-		SELECT gw_first_reasoning_ms, gw_first_answer_ms, gw_output_tps_millitokens,
-			streaming_mode, serving_engine, completion_tokens, provider_reported_first_answer_ms
-		FROM demand_events WHERE buyer_hash = ? ORDER BY event_id DESC LIMIT 1`,
-		demandBuyerHash("test-key-hash-secret", accountID)).Scan(&row.firstReasoning, &row.firstAnswer, &row.outputTPS,
-		&row.streamingMode, &row.servingEngine, &row.completionTokens, &row.providerFirstAnswer)
-	if err != nil {
-		t.Fatalf("serving row for %s: %v", accountID, err)
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		var row servingRow
+		err = db.QueryRow(`
+			SELECT gw_first_reasoning_ms, gw_first_answer_ms, gw_output_tps_millitokens,
+				streaming_mode, serving_engine, completion_tokens, provider_reported_first_answer_ms
+			FROM demand_events WHERE buyer_hash = ? ORDER BY event_id DESC LIMIT 1`,
+			demandBuyerHash("test-key-hash-secret", accountID)).Scan(&row.firstReasoning, &row.firstAnswer, &row.outputTPS,
+			&row.streamingMode, &row.servingEngine, &row.completionTokens, &row.providerFirstAnswer)
+		if err == nil {
+			return row
+		}
+		if !errors.Is(err, sql.ErrNoRows) || time.Now().After(deadline) {
+			t.Fatalf("serving row for %s: %v", accountID, err)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
-	return row
 }
 
 func servingTestHarness(t *testing.T, mode string, frames []timedFrame) (http.Handler, func(string) string, string) {

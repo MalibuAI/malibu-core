@@ -2,10 +2,13 @@ package journal
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -670,5 +673,188 @@ func TestSettlementJournal_PruneCarryRotatesActiveSegment(t *testing.T) {
 	}
 	if scan.Seals != 20 || len(scan.Unsealed) != 1 || scan.Unsealed[0].RequestID != "pin" {
 		t.Fatalf("seals=%d unsealed=%v, want 20 carried seals and only pin unsealed", scan.Seals, scan.Unsealed)
+	}
+}
+
+type gatedSyncFile struct {
+	inner     fileHandle
+	syncCalls atomic.Int32
+	onSync    func(call int32) error
+}
+
+func (f *gatedSyncFile) Write(p []byte) (int, error) { return f.inner.Write(p) }
+func (f *gatedSyncFile) Sync() error {
+	call := f.syncCalls.Add(1)
+	if f.onSync != nil {
+		return f.onSync(call)
+	}
+	return f.inner.Sync()
+}
+func (f *gatedSyncFile) Close() error { return f.inner.Close() }
+
+func TestSettlementJournal_GroupCommitCoalescesConcurrentWriters(t *testing.T) {
+	j := testJournal(t, nil)
+	firstEntered := make(chan struct{}, 1)
+	releaseFirst := make(chan struct{})
+	var wrapper *gatedSyncFile
+	j.wrapFile = func(f fileHandle) fileHandle {
+		wrapper = &gatedSyncFile{
+			inner: f,
+			onSync: func(call int32) error {
+				if call == 1 {
+					firstEntered <- struct{}{}
+					<-releaseFirst
+				}
+				return f.Sync()
+			},
+		}
+		return wrapper
+	}
+
+	const total = 16
+	errs := make(chan error, total)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		errs <- j.WriteEffect(effect("gc-0"))
+	}()
+	<-firstEntered
+
+	// While the first Sync() is in flight, enqueue 15 more concurrent writers.
+	for i := 1; i < total; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			errs <- j.WriteEffect(effect(fmt.Sprintf("gc-%d", idx)))
+		}(i)
+	}
+	// Give the concurrent writers time to append and join pendingSync.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		j.mu.Lock()
+		bytes := j.segmentBytes
+		j.mu.Unlock()
+		if bytes >= int64(total*150) {
+			break
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	close(releaseFirst)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("WriteEffect failed: %v", err)
+		}
+	}
+	if calls := wrapper.syncCalls.Load(); calls >= total {
+		t.Fatalf("Sync() calls = %d for %d concurrent writers; expected group-commit coalescing", calls, total)
+	}
+	scan, err := j.Scan()
+	if err != nil {
+		t.Fatalf("Scan: %v", err)
+	}
+	if len(scan.Unsealed) != total {
+		t.Fatalf("Unsealed=%d want %d", len(scan.Unsealed), total)
+	}
+}
+
+func TestSettlementJournal_GroupCommitErrorFanOut(t *testing.T) {
+	j := testJournal(t, nil)
+	boom := errors.New("injected fsync failure")
+	firstEntered := make(chan struct{}, 1)
+	releaseFirst := make(chan struct{})
+	j.wrapFile = func(f fileHandle) fileHandle {
+		return &gatedSyncFile{
+			inner: f,
+			onSync: func(call int32) error {
+				if call == 1 {
+					firstEntered <- struct{}{}
+					<-releaseFirst
+					return f.Sync()
+				}
+				return boom
+			},
+		}
+	}
+
+	const waiters = 8
+	errs := make([]error, waiters+1)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		errs[0] = j.WriteEffect(effect("err-leader"))
+	}()
+	<-firstEntered
+
+	for i := 1; i <= waiters; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			errs[idx] = j.WriteEffect(effect(fmt.Sprintf("err-waiter-%d", idx)))
+		}(i)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		j.mu.Lock()
+		bytes := j.segmentBytes
+		j.mu.Unlock()
+		if bytes >= int64((waiters+1)*150) {
+			break
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	close(releaseFirst)
+	wg.Wait()
+	if errs[0] != nil {
+		t.Fatalf("leader WriteEffect=%v want nil", errs[0])
+	}
+	for i := 1; i <= waiters; i++ {
+		if !errors.Is(errs[i], boom) {
+			t.Fatalf("waiter %d WriteEffect=%v want errors.Is(..., boom)", i, errs[i])
+		}
+	}
+}
+
+func TestSettlementJournal_ScanStreamsLongLinesAndTornTail(t *testing.T) {
+	j := testJournal(t, nil)
+	bigPayload := `{"hold_id":"` + strings.Repeat("x", 96<<10) + `"}`
+	rec := effect("req-long")
+	rec.Effect = EffectRoutedOfflineAdmit
+	rec.RoutedLateAdmitBody = json.RawMessage(bigPayload)
+	if err := j.WriteEffect(rec); err != nil {
+		t.Fatalf("WriteEffect long: %v", err)
+	}
+	scan, err := j.Scan()
+	if err != nil {
+		t.Fatalf("Scan long: %v", err)
+	}
+	if scan.Malformed != 0 || scan.TornTails != 0 || len(scan.Unsealed) != 1 {
+		t.Fatalf("long scan malformed=%d torn=%d unsealed=%d", scan.Malformed, scan.TornTails, len(scan.Unsealed))
+	}
+	if string(scan.Unsealed[0].RoutedLateAdmitBody) != bigPayload {
+		t.Fatalf("long body round-trip mismatch: got len %d want %d", len(scan.Unsealed[0].RoutedLateAdmitBody), len(bigPayload))
+	}
+
+	// Append a >64 KiB torn tail (no trailing newline).
+	names, _ := segmentNames(j.Dir())
+	path := filepath.Join(j.Dir(), names[0])
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(`{"v":1,"pad":"` + strings.Repeat("t", 80<<10)); err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+
+	scan, err = j.Scan()
+	if err != nil {
+		t.Fatalf("Scan long torn tail: %v", err)
+	}
+	if scan.TornTails != 1 || scan.Malformed != 0 || len(scan.Unsealed) != 1 {
+		t.Fatalf("long torn scan torn=%d malformed=%d unsealed=%d", scan.TornTails, scan.Malformed, len(scan.Unsealed))
 	}
 }

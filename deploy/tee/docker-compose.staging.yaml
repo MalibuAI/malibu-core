@@ -274,6 +274,9 @@ services:
       core:
         soft: 0
         hard: 0
+      nofile:
+        soft: 65536
+        hard: 65536
     security_opt:
       - no-new-privileges:true
     tmpfs:
@@ -325,6 +328,9 @@ services:
       core:
         soft: 0
         hard: 0
+      nofile:
+        soft: 65536
+        hard: 65536
     # Docker's default seccomp profile. gateway-tee.seccomp.json is the
     # tee-router profile; it omits syscalls that SQLite and the settlement
     # journal use (README "Hardening").
@@ -392,6 +398,7 @@ services:
     network_mode: service:netns
     stop_grace_period: 75s
     environment:
+      GOMEMLIMIT: "900MiB"
       TEE_ROUTER_LISTEN: 127.0.0.1:18443
       TEE_ROUTER_UPSTREAM_URL: ${TEE_ROUTER_UPSTREAM_URL:?required}
       TEE_ROUTER_UPSTREAM_API_KEY: ${TEE_ROUTER_UPSTREAM_API_KEY:?required}
@@ -421,6 +428,9 @@ services:
       core:
         soft: 0
         hard: 0
+      nofile:
+        soft: 65536
+        hard: 65536
     security_opt:
       - no-new-privileges:true
       - seccomp:/dstack/malibu-confinement/gateway-tee.seccomp.json

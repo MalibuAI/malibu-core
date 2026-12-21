@@ -59,11 +59,11 @@ func TestOutboundTransportEnforcesHTTP2AndPoolCaps(t *testing.T) {
 	if !tr.ForceAttemptHTTP2 {
 		t.Fatalf("ForceAttemptHTTP2=%v, want true", tr.ForceAttemptHTTP2)
 	}
-	if tr.MaxIdleConnsPerHost != 64 {
-		t.Fatalf("MaxIdleConnsPerHost=%d, want 64", tr.MaxIdleConnsPerHost)
+	if tr.MaxIdleConnsPerHost != 512 {
+		t.Fatalf("MaxIdleConnsPerHost=%d, want 512", tr.MaxIdleConnsPerHost)
 	}
-	if tr.MaxIdleConns != 256 {
-		t.Fatalf("MaxIdleConns=%d, want 256", tr.MaxIdleConns)
+	if tr.MaxIdleConns != 1024 {
+		t.Fatalf("MaxIdleConns=%d, want 1024", tr.MaxIdleConns)
 	}
 }
 

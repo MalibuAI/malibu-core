@@ -1,7 +1,6 @@
 package router
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -214,7 +213,7 @@ func TestRoutedOpenAIPolish_ReasoningTokensPassthroughAndFallback(t *testing.T) 
 	rec := httptest.NewRecorder()
 	lr := &io.LimitedReader{R: strings.NewReader(sseAllReasoning), N: 1 << 20}
 	_, _, _, gotComp, sawUsage, _, cleanEOF, err := relayRoutedSSEScannerWithFilter(
-		context.Background(), rec, rec, bufio.NewScanner(lr), lr,
+		context.Background(), rec, rec, newStreamLineReader(lr, routedMaxSSELineBytes), lr,
 		"deepseek-v4.1-flash-1214-uncensored", "gw3", 1024,
 		0, 0, 0, 0, false, false, false, nil,
 	)
@@ -237,7 +236,7 @@ func TestRoutedOpenAIPolish_ReasoningTokensPassthroughAndFallback(t *testing.T) 
 	rec2 := httptest.NewRecorder()
 	lr2 := &io.LimitedReader{R: strings.NewReader(sseMixed), N: 1 << 20}
 	if _, _, _, _, _, _, _, err := relayRoutedSSEScannerWithFilter(
-		context.Background(), rec2, rec2, bufio.NewScanner(lr2), lr2,
+		context.Background(), rec2, rec2, newStreamLineReader(lr2, routedMaxSSELineBytes), lr2,
 		"deepseek-v4.1-flash-1214-uncensored", "gw4", 1024,
 		0, 0, 0, 0, false, false, false, nil,
 	); err != nil {
@@ -284,7 +283,7 @@ func TestRoutedOpenAIPolish_ReasoningTokensPassthroughAndFallback(t *testing.T) 
 	recEarly := httptest.NewRecorder()
 	lrEarly := &io.LimitedReader{R: strings.NewReader(sseEarlyUsage), N: 1 << 20}
 	if _, _, _, _, _, _, _, err := relayRoutedSSEScannerWithFilter(
-		context.Background(), recEarly, recEarly, bufio.NewScanner(lrEarly), lrEarly,
+		context.Background(), recEarly, recEarly, newStreamLineReader(lrEarly, routedMaxSSELineBytes), lrEarly,
 		"deepseek-v4.1-flash-1214-uncensored", "gw6", 1024,
 		0, 0, 0, 0, false, false, false, nil,
 	); err != nil {

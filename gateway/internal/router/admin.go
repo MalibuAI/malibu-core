@@ -90,6 +90,9 @@ func (s *Server) handleDemandLatency(w http.ResponseWriter, r *http.Request) {
 	}
 	until := s.now().UTC()
 	since := until.Add(-span)
+	if kept := until.Add(-s.demandRetentionWindow()); since.Before(kept) {
+		since = kept
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 	defer cancel()
 	cells, err := s.readStore().DemandLatencyPercentiles(ctx, since, until)

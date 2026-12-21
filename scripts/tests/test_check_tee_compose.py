@@ -1024,7 +1024,7 @@ def attested_prod_text(prod_text: str) -> str:
         f"    # attested-overlay-commit: {ATT_OVERLAY}\n"
         f"    image: ghcr.io/malibuai/malibu-core-tee-router-attested@sha256:{ATT_DIGEST}\n",
     )
-    old_env = "      TEE_ROUTER_LISTEN: 127.0.0.1:18443\n      TEE_ROUTER_UPSTREAM_URL: ${TEE_ROUTER_UPSTREAM_URL:?required}\n"
+    old_env = "      GOMEMLIMIT: \"900MiB\"\n      TEE_ROUTER_LISTEN: 127.0.0.1:18443\n      TEE_ROUTER_UPSTREAM_URL: ${TEE_ROUTER_UPSTREAM_URL:?required}\n"
     assert text.count(old_env) == 1
     text = text.replace(
         old_env,

@@ -168,6 +168,12 @@ type Server struct {
 	settlementReconcileCatchupRunning     bool
 	demandRetentionMu                     sync.Mutex
 	demandRetentionStop                   chan struct{}
+	demandRetention                       time.Duration
+	demandQueueMu                         sync.RWMutex
+	demandQueue                           chan storage.DemandEvent
+	demandQueueDone                       chan struct{}
+	demandQueueClosed                     bool
+	demandDroppedTotal                    atomic.Uint64
 	// modelSlots holds the limits.model_shared_concurrency slots, keyed by
 	// normalized model id.
 	modelSlotsMu      sync.Mutex
@@ -499,6 +505,8 @@ func New(cfg config.Config, store Store, oauth auth.OAuthProvider, opts ...Optio
 		s.routerBackend.policyFn = s.policy
 	}
 	s.createdAt = s.now().Unix()
+	s.demandRetention = resolveDemandTelemetryRetention(s.demandRetention, cfg.Storage.DemandRetentionHours)
+	s.startDemandTelemetryWriter()
 	s.pruneDemandTelemetryRetention(context.Background(), demandTelemetryStartupPruneBudget)
 	s.startDemandTelemetryRetentionPruner()
 	s.loadRuntimeKillSwitch(context.Background())
@@ -715,6 +723,7 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	if s.privacyMetricsAllowed(r) {
 		_, _ = w.Write([]byte(s.privacyRejectMetrics.prometheus()))
 		_, _ = w.Write([]byte(s.funnelMetrics.prometheus()))
+		_, _ = w.Write([]byte(s.demandTelemetryPrometheus()))
 	}
 	_, _ = w.Write([]byte(s.idlessDedupe.prometheus()))
 	_, _ = w.Write([]byte(s.journal.MetricsSnapshot().Prometheus()))
@@ -2210,7 +2219,7 @@ func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := s.now().UTC()
-	usageWindow, since, ok := usageWindowStart(r.URL.Query().Get("window"), now)
+	usageWindow, since, ok := usageWindowStartWithRetention(r.URL.Query().Get("window"), now, s.demandRetentionWindow())
 	if !ok {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_window", "window must be today, 7d, or 30d")
 		return
@@ -2235,7 +2244,7 @@ func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request) {
 	// telemetry: a slow or failed read leaves it empty and keeps the quota.
 	demandCtx, cancelDemand := context.WithTimeout(r.Context(), usageDemandReadTimeout)
 	buyerHash := demandBuyerHash(s.cfg.Auth.KeyHashSecret, validation.AccountID)
-	models, recent, err := s.readStore().BuyerDemandUsage(demandCtx, buyerHash, since, now.Add(-demandTelemetryRetention), usageRecentRequestsLimit)
+	models, recent, err := s.readStore().BuyerDemandUsage(demandCtx, buyerHash, since, now.Add(-s.demandRetentionWindow()), usageRecentRequestsLimit)
 	cancelDemand()
 	if err != nil {
 		slog.Warn("gateway usage demand read failed", "error", err)
@@ -2297,6 +2306,10 @@ const (
 // today (the default), else 7 or 30 days back, never earlier than the demand
 // rows the gateway keeps.
 func usageWindowStart(raw string, now time.Time) (string, time.Time, bool) {
+	return usageWindowStartWithRetention(raw, now, demandTelemetryRetention)
+}
+
+func usageWindowStartWithRetention(raw string, now time.Time, retention time.Duration) (string, time.Time, bool) {
 	var window string
 	var since time.Time
 	switch strings.TrimSpace(raw) {
@@ -2310,7 +2323,7 @@ func usageWindowStart(raw string, now time.Time) (string, time.Time, bool) {
 	default:
 		return "", time.Time{}, false
 	}
-	if kept := now.Add(-demandTelemetryRetention); since.Before(kept) {
+	if kept := now.Add(-retention); since.Before(kept) {
 		since = kept
 	}
 	return window, since, true

@@ -321,25 +321,47 @@ func TestUnlimitedUseBoundZeroEstimatesFallbackToBoundsAndIdempotent(t *testing.
 }
 
 func TestUnlimitedUseBoundTokensForCloseEdgeCases(t *testing.T) {
-	// Negative estimates fall back to bounds (never negative).
-	p, c, o := unlimitedUseBoundTokensForClose("completed_without_usage", -10, -5, 1000, 500)
+	// Negative estimates with observed=false fall back to bounds (never negative).
+	p, c, o := unlimitedUseBoundTokensForClose("completed_without_usage", -10, -5, 1000, 500, false)
 	if p != 1000 || c != 0 || o != 500 {
 		t.Fatalf("negative fallback got %d/%d/%d, want 1000/0/500", p, c, o)
 	}
+	// Observed=true with (0, 0) records (0, 0, 0) instead of falling back to 131k bounds.
+	p, c, o = unlimitedUseBoundTokensForClose("client_disconnect_without_usage", 0, 0, 900_000, 131_072, true)
+	if p != 0 || c != 0 || o != 0 {
+		t.Fatalf("observed zero got %d/%d/%d, want 0/0/0", p, c, o)
+	}
+	// Observed=true with negative values clamps to 0.
+	p, c, o = unlimitedUseBoundTokensForClose("completed_without_usage", -10, -5, 1000, 500, true)
+	if p != 0 || c != 0 || o != 0 {
+		t.Fatalf("observed negative got %d/%d/%d, want 0/0/0", p, c, o)
+	}
 	// Observed estimates clamp to hold bounds.
-	p, c, o = unlimitedUseBoundTokensForClose("client_disconnect_without_usage", 5000, 2000, 1000, 500)
+	p, c, o = unlimitedUseBoundTokensForClose("client_disconnect_without_usage", 5000, 2000, 1000, 500, true)
 	if p != 1000 || c != 0 || o != 500 {
 		t.Fatalf("clamp got %d/%d/%d, want 1000/0/500", p, c, o)
 	}
 	// Zero bounds clamp to zero.
-	p, c, o = unlimitedUseBoundTokensForClose("client_disconnect_without_usage", 50, 10, 0, 0)
+	p, c, o = unlimitedUseBoundTokensForClose("client_disconnect_without_usage", 50, 10, 0, 0, true)
 	if p != 0 || c != 0 || o != 0 {
 		t.Fatalf("zero bounds got %d/%d/%d, want 0/0/0", p, c, o)
 	}
 	// Only observed prompt supplied keeps completion at 0 (no 131k phantom).
-	p, c, o = unlimitedUseBoundTokensForClose("client_disconnect_after_dispatch", 12_345, 0, 900_000, 131_072)
+	p, c, o = unlimitedUseBoundTokensForClose("client_disconnect_after_dispatch", 12_345, 0, 900_000, 131_072, false)
 	if p != 12_345 || c != 0 || o != 0 {
 		t.Fatalf("prompt-only got %d/%d/%d, want 12345/0/0", p, c, o)
+	}
+	// Observed=false with omitted prompt and non-zero completion falls back prompt to maxPrompt.
+	p, c, o = unlimitedUseBoundTokensForClose("completed_without_usage", 0, 500, 900_000, 131_072, false)
+	if p != 900_000 || c != 0 || o != 500 {
+		t.Fatalf("omitted prompt fallback got %d/%d/%d, want 900000/0/500", p, c, o)
+	}
+	// Observed=false with (0, 0) preserves full-bound fallback for reaper/recovery/legacy closes.
+	for _, reason := range []string{"stale_hold_reaped", "crash_recovery", "completed_without_usage"} {
+		p, c, o = unlimitedUseBoundTokensForClose(reason, 0, 0, 900_000, 131_072, false)
+		if p != 900_000 || c != 0 || o != 131_072 {
+			t.Fatalf("%q unobserved zero fallback got %d/%d/%d, want 900000/0/131072", reason, p, c, o)
+		}
 	}
 }
 

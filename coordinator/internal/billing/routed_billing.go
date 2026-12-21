@@ -264,6 +264,7 @@ type RoutedCloseInput struct {
 	CompletionTokens    int64
 	VideoInput          *VideoInputUsage
 	UseBound            bool
+	UseBoundObserved    bool
 	SettleReason        string
 	SupplierOfferID     string
 	SellerAccountID     string
@@ -1641,7 +1642,7 @@ func (s *Store) CloseRoutedHold(ctx context.Context, in RoutedCloseInput) (Route
 		if in.UseBound {
 			obsPrompt, obsComp := promptTok, compTok
 			if hold.UnlimitedApplied {
-				promptTok, cachedTok, compTok = unlimitedUseBoundTokensForClose(in.SettleReason, obsPrompt, obsComp, hold.MaxPromptTokens, hold.MaxOutputTokens)
+				promptTok, cachedTok, compTok = unlimitedUseBoundTokensForClose(in.SettleReason, obsPrompt, obsComp, hold.MaxPromptTokens, hold.MaxOutputTokens, in.UseBoundObserved)
 			} else {
 				promptTok = hold.MaxPromptTokens
 				cachedTok = 0

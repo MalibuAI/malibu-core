@@ -4,9 +4,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -115,8 +119,8 @@ func TestUnlimitedUseBoundCloseReasonsAndEstimates(t *testing.T) {
 			t.Fatalf("expected 2 closes, got %d", len(closed))
 		}
 		for i, cl := range closed {
-			if !cl.UseBound || cl.SettleReason != "client_disconnect_without_usage" {
-				t.Fatalf("close %d got reason=%q use_bound=%v, want client_disconnect_without_usage/true", i, cl.SettleReason, cl.UseBound)
+			if !cl.UseBound || !cl.UseBoundObserved || cl.SettleReason != "client_disconnect_without_usage" {
+				t.Fatalf("close %d got reason=%q use_bound=%v observed=%v, want client_disconnect_without_usage/true/true", i, cl.SettleReason, cl.UseBound, cl.UseBoundObserved)
 			}
 			// "hello world" = 11 bytes -> ceil(11/3) = 4 est completion tokens (never 65536).
 			if cl.PromptTokens <= 0 || cl.CompletionTokens != 4 {
@@ -153,8 +157,8 @@ func TestUnlimitedUseBoundCloseReasonsAndEstimates(t *testing.T) {
 			t.Fatalf("expected 1 close, got %d (hits=%d)", len(closed), hits.Load())
 		}
 		cl := closed[0]
-		if !cl.UseBound || cl.SettleReason != "stream_byte_cap_exceeded" {
-			t.Fatalf("got reason=%q use_bound=%v, want stream_byte_cap_exceeded/true", cl.SettleReason, cl.UseBound)
+		if !cl.UseBound || !cl.UseBoundObserved || cl.SettleReason != "stream_byte_cap_exceeded" {
+			t.Fatalf("got reason=%q use_bound=%v observed=%v, want stream_byte_cap_exceeded/true/true", cl.SettleReason, cl.UseBound, cl.UseBoundObserved)
 		}
 		if cl.PromptTokens <= 0 || cl.CompletionTokens != 4096 {
 			t.Fatalf("expected prompt>0 and comp clamped to max_tokens=4096, got prompt=%d comp=%d", cl.PromptTokens, cl.CompletionTokens)
@@ -181,8 +185,8 @@ func TestUnlimitedUseBoundCloseReasonsAndEstimates(t *testing.T) {
 			t.Fatalf("expected 1 close, got %d", len(closed))
 		}
 		cl := closed[0]
-		if !cl.UseBound || cl.SettleReason != "response_byte_cap_exceeded" {
-			t.Fatalf("got reason=%q use_bound=%v, want response_byte_cap_exceeded/true", cl.SettleReason, cl.UseBound)
+		if !cl.UseBound || !cl.UseBoundObserved || cl.SettleReason != "response_byte_cap_exceeded" {
+			t.Fatalf("got reason=%q use_bound=%v observed=%v, want response_byte_cap_exceeded/true/true", cl.SettleReason, cl.UseBound, cl.UseBoundObserved)
 		}
 		if cl.PromptTokens <= 0 || cl.CompletionTokens != 131072 {
 			t.Fatalf("unexpected estimates prompt=%d comp=%d, want >0 and clamped 131072", cl.PromptTokens, cl.CompletionTokens)
@@ -217,11 +221,11 @@ func TestUnlimitedUseBoundCloseReasonsAndEstimates(t *testing.T) {
 		if len(closed) != 2 {
 			t.Fatalf("expected 2 closes, got %d", len(closed))
 		}
-		if !closed[0].UseBound || closed[0].SettleReason != "completed_without_usage" || closed[0].PromptTokens <= 0 || closed[0].CompletionTokens != 2 {
-			t.Fatalf("stream completed_without_usage got %+v, want comp=2 prompt>0", closed[0])
+		if !closed[0].UseBound || !closed[0].UseBoundObserved || closed[0].SettleReason != "completed_without_usage" || closed[0].PromptTokens <= 0 || closed[0].CompletionTokens != 2 {
+			t.Fatalf("stream completed_without_usage got %+v, want comp=2 prompt>0 observed=true", closed[0])
 		}
-		if !closed[1].UseBound || closed[1].SettleReason != "completed_without_usage" || closed[1].PromptTokens <= 0 || closed[1].CompletionTokens != 3 {
-			t.Fatalf("non-stream completed_without_usage got %+v, want comp=3 prompt>0", closed[1])
+		if !closed[1].UseBound || !closed[1].UseBoundObserved || closed[1].SettleReason != "completed_without_usage" || closed[1].PromptTokens <= 0 || closed[1].CompletionTokens != 3 {
+			t.Fatalf("non-stream completed_without_usage got %+v, want comp=3 prompt>0 observed=true", closed[1])
 		}
 	})
 
@@ -244,16 +248,20 @@ func TestUnlimitedUseBoundCloseReasonsAndEstimates(t *testing.T) {
 			t.Fatalf("expected 1 close, got %d", len(closed))
 		}
 		cl := closed[0]
-		if !cl.UseBound || cl.SettleReason != "client_disconnect_without_usage" || cl.PromptTokens <= 0 || cl.CompletionTokens <= 0 || cl.CompletionTokens >= 131072 {
+		if !cl.UseBound || !cl.UseBoundObserved || cl.SettleReason != "client_disconnect_without_usage" || cl.PromptTokens <= 0 || cl.CompletionTokens <= 0 || cl.CompletionTokens >= 131072 {
 			t.Fatalf("mid-stream disconnect got %+v", cl)
+		}
+		// "123456789012" is 12 digits: calibrated estimator gives >= 10 tokens (0.9x), not 4 (12/3).
+		if cl.CompletionTokens < 10 {
+			t.Fatalf("expected calibrated digit estimate >=10, got %d", cl.CompletionTokens)
 		}
 	})
 
-	t.Run("helper_clamps", func(t *testing.T) {
-		if got := routedEstimatedCompTokens(0, 100); got != 0 {
+	t.Run("helper_clamps_and_dense_token_calibration", func(t *testing.T) {
+		if got := routedEstimatedCompTokens(0, 0, 100); got != 0 {
 			t.Fatalf("got %d, want 0", got)
 		}
-		if got := routedEstimatedCompTokens(3000, 100); got != 100 {
+		if got := routedEstimatedCompTokens(3000, 0, 100); got != 100 {
 			t.Fatalf("got %d, want 100", got)
 		}
 		if got := routedPromptEstimateForClose([]byte(`{"messages":[{"role":"user","content":"hello world"}]}`), 5, config.RouterBackendModelConfig{}); got != 5 {
@@ -261,6 +269,149 @@ func TestUnlimitedUseBoundCloseReasonsAndEstimates(t *testing.T) {
 		}
 		if got := routedPromptEstimateForClose(nil, 100, config.RouterBackendModelConfig{}); got != 0 {
 			t.Fatalf("got %d, want 0", got)
+		}
+		// Dense digits: 300 digits should estimate >= 270 tokens (0.9x), never ~100 (bytes/3).
+		digits := strings.Repeat("1234567890", 30)
+		denseBody := []byte(`{"messages":[{"role":"user","content":"` + digits + `"}]}`)
+		classEst, ok := promptTokenClassEstimate(denseBody, promptTokenCentralWeights)
+		if !ok {
+			t.Fatal("expected valid JSON for denseBody")
+		}
+		if got := routedPromptEstimateForClose(denseBody, 10000, config.RouterBackendModelConfig{}); got < classEst || got < 270 {
+			t.Fatalf("dense digit prompt estimate got %d, want >= max(%d, 270)", got, classEst)
+		}
+		// Dense hex/JSON output.
+		hexOut := strings.Repeat("0123456789abcdef", 20)
+		hexChunk := []byte(`data: {"choices":[{"delta":{"content":"` + hexOut + `"}}]}`)
+		hb, hm := routedTextMetrics(hexChunk)
+		if hb != int64(len(hexOut)) {
+			t.Fatalf("hex bytes got %d, want %d", hb, len(hexOut))
+		}
+		if got := routedEstimatedCompTokens(hb, hm, 10000); got < (hm+999)/1000 || got <= hb/3+10 {
+			t.Fatalf("dense hex output estimate got %d (milli=%d, bytes=%d)", got, hm, hb)
+		}
+		// Structured thinking_blocks and reasoning_details must be counted.
+		thinkChunk := []byte(`data: {"choices":[{"delta":{"thinking_blocks":[{"type":"thinking","thinking":"` + strings.Repeat("9", 120) + `"}],"reasoning_details":[{"type":"reasoning.text","text":"` + strings.Repeat("8", 120) + `"}]}}]}`)
+		tb, tm := routedTextMetrics(thinkChunk)
+		if tb < 240 || tm < 200_000 {
+			t.Fatalf("structured thinking metrics too low: bytes=%d milli=%d", tb, tm)
+		}
+		if est := routedEstimatedCompTokens(tb, tm, 10000); est < 200 {
+			t.Fatalf("structured thinking est tokens got %d, want >=200", est)
+		}
+	})
+
+	t.Run("responses_adapter_preserves_stream_output_exceeded_on_trailing_data", func(t *testing.T) {
+		a := &responsesAdapter{stream: true, streamTerminal: true, streamOutcome: "stream_output_exceeded"}
+		a.handleChatStreamLine(`data: {"choices":[{"delta":{"content":"late"}}]}`)
+		if a.streamOutcome != "stream_output_exceeded" {
+			t.Fatalf("streamOutcome clobbered to %q, want stream_output_exceeded", a.streamOutcome)
+		}
+		if a.writeErr == nil {
+			t.Fatal("expected writeErr for trailing data after terminal")
+		}
+
+		b := &responsesAdapter{stream: true, streamTerminal: true}
+		b.handleChatStreamLine(`data: {"choices":[{"delta":{"content":"late"}}]}`)
+		if b.streamOutcome != "invalid_provider_response" {
+			t.Fatalf("empty streamOutcome got %q, want invalid_provider_response", b.streamOutcome)
+		}
+	})
+
+	t.Run("anthropic_adapter_error_with_write_err_is_not_client_disconnect", func(t *testing.T) {
+		// Direct check: when an adapter records an upstream error alongside writeErr,
+		// sseErr != nil must classify it as invalid_provider_response (not client_disconnect).
+		for _, code := range []string{"malformed", "stream_truncated", "stream_output_exceeded", "response_byte_cap_exceeded"} {
+			out := anthropicStreamOutcomeFromTerminalErrorCode(code)
+			switch out {
+			case "invalid_provider_response", "stream_truncated", "stream_output_exceeded":
+			default:
+				t.Fatalf("unexpected anthropicStreamOutcomeFromTerminalErrorCode(%q) = %q", code, out)
+			}
+		}
+		if out := gatewayCleanLengthTruncationSettlementOutcome("response_byte_cap_exceeded"); out != "stream_output_exceeded" {
+			t.Fatalf("unexpected length truncation outcome %q", out)
+		}
+		if out := gatewayCleanLengthTruncationSettlementOutcome("stream_output_exceeded"); out != "stream_output_exceeded" {
+			t.Fatalf("unexpected length truncation outcome %q", out)
+		}
+	})
+
+	t.Run("router_backend_close_reasons_match_coordinator_contract", func(t *testing.T) {
+		// Keep in sync with coordinator/internal/billing/unlimited_plan.go.
+		upstreamFaultReasons := map[string]bool{
+			"invalid_provider_response": true,
+			"stream_incomplete":         true,
+			"stream_truncated":          true,
+			"stream_malformed":          true,
+			"upstream_read_failed":      true,
+			"upstream_parse_failed":     true,
+		}
+		billableObservedReasons := map[string]bool{
+			"client_disconnect_after_dispatch": true,
+			"client_disconnect_without_usage":  true,
+			"response_byte_cap_exceeded":       true,
+			"stream_byte_cap_exceeded":         true,
+			"stream_output_exceeded":           true,
+			"completed_without_usage":          true,
+		}
+		fset := token.NewFileSet()
+		file, err := parser.ParseFile(fset, "router_backend.go", nil, 0)
+		if err != nil {
+			t.Fatalf("parse router_backend.go: %v", err)
+		}
+		seenObserved := 0
+		seenFault := 0
+		ast.Inspect(file, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			id, ok := call.Fun.(*ast.Ident)
+			if !ok {
+				return true
+			}
+			switch id.Name {
+			case "closeHoldObserved", "closeHoldObservedWithVisual":
+				if len(call.Args) < 4 {
+					return true
+				}
+				reasonArg := call.Args[len(call.Args)-1]
+				if lit, ok := reasonArg.(*ast.BasicLit); ok && lit.Kind == token.STRING {
+					reason, _ := strconv.Unquote(lit.Value)
+					if !billableObservedReasons[reason] {
+						t.Errorf("%s:%d: unexpected billable observed reason %q", id.Name, fset.Position(call.Pos()).Line, reason)
+					}
+					if upstreamFaultReasons[reason] {
+						t.Errorf("%s:%d: upstream-fault reason %q must not set use_bound_observed=true", id.Name, fset.Position(call.Pos()).Line, reason)
+					}
+					seenObserved++
+				}
+			case "closeHold", "closeHoldWithVisual":
+				useBoundIdx := 3
+				if id.Name == "closeHoldWithVisual" {
+					useBoundIdx = 4
+				}
+				if len(call.Args) <= useBoundIdx+1 {
+					return true
+				}
+				ub, ok := call.Args[useBoundIdx].(*ast.Ident)
+				if !ok || ub.Name != "true" {
+					return true
+				}
+				reasonArg := call.Args[useBoundIdx+1]
+				if lit, ok := reasonArg.(*ast.BasicLit); ok && lit.Kind == token.STRING {
+					reason, _ := strconv.Unquote(lit.Value)
+					if !upstreamFaultReasons[reason] {
+						t.Errorf("%s:%d: non-observed use_bound=true reason %q is not in coordinator upstream-fault allowlist", id.Name, fset.Position(call.Pos()).Line, reason)
+					}
+					seenFault++
+				}
+			}
+			return true
+		})
+		if seenObserved == 0 || seenFault == 0 {
+			t.Fatalf("AST scan found too few calls: observed=%d fault=%d", seenObserved, seenFault)
 		}
 	})
 }

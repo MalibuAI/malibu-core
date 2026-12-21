@@ -1562,7 +1562,9 @@ func (a *responsesAdapter) translateNonStreamingResponse(body []byte) ([]byte, e
 func (a *responsesAdapter) handleChatStreamLine(line string) {
 	if a.streamTerminal {
 		if data, ok := sseDataValue(strings.TrimSpace(line)); ok && data != "[DONE]" {
-			a.streamOutcome = "invalid_provider_response"
+			if a.streamOutcome == "" || a.streamOutcome == "ok" {
+				a.streamOutcome = "invalid_provider_response"
+			}
 			a.writeErr = fmt.Errorf("provider data after Responses terminal")
 		}
 		return

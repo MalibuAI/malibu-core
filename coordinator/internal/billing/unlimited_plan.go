@@ -1573,16 +1573,16 @@ func isUnlimitedUpstreamFaultSettleReason(reason string) bool {
 //
 //   - Upstream-fault closes return (0, 0, 0) so provider failures never burn
 //     Unlimited fair-use allowance or slow-lane pace debt.
-//   - When the gateway supplies observed prompt/completion estimates alongside
-//     UseBound == true (e.g. completed_without_usage, client_disconnect_*,
-//     byte-cap closes), those estimates are clamped to [0, maxPrompt] and
-//     [0, maxOutput] with cached = 0 so disconnects and missing-usage closes
-//     reflect actual request/delivered size without billing 131k phantom
-//     output tokens or allowing a disconnect discount.
-//   - When no observed estimate is supplied (0, 0) — e.g. stale_hold_reaped,
-//     crash_recovery, or an older gateway — fall back to full hold bounds
-//     (maxPrompt, 0, maxOutput).
-func unlimitedUseBoundTokensForClose(settleReason string, observedPrompt, observedComp, maxPrompt, maxOutput int64) (int64, int64, int64) {
+//   - When observed is true (gateway explicitly supplied observed estimates via
+//     use_bound_observed), those estimates are clamped to [0, maxPrompt] and
+//     [0, maxOutput] with cached = 0 and never fall back to full hold bounds,
+//     even when both observed values are 0.
+//   - When observed is false (older gateway, stale_hold_reaped, or
+//     crash_recovery): if both are non-zero, clamp both; if only prompt is
+//     non-zero, clamp prompt and keep completion at 0; if only completion is
+//     non-zero, fall back prompt to maxPrompt and clamp completion; if both are
+//     0, fall back to full hold bounds (maxPrompt, 0, maxOutput).
+func unlimitedUseBoundTokensForClose(settleReason string, observedPrompt, observedComp, maxPrompt, maxOutput int64, observed bool) (int64, int64, int64) {
 	if isUnlimitedUpstreamFaultSettleReason(settleReason) {
 		return 0, 0, 0
 	}
@@ -1590,8 +1590,17 @@ func unlimitedUseBoundTokensForClose(settleReason string, observedPrompt, observ
 	maxC := max(maxOutput, 0)
 	obsP := max(observedPrompt, 0)
 	obsC := max(observedComp, 0)
-	if obsP > 0 || obsC > 0 {
+	if observed {
 		return min(obsP, maxP), 0, min(obsC, maxC)
+	}
+	if obsP > 0 && obsC > 0 {
+		return min(obsP, maxP), 0, min(obsC, maxC)
+	}
+	if obsP > 0 {
+		return min(obsP, maxP), 0, 0
+	}
+	if obsC > 0 {
+		return maxP, 0, min(obsC, maxC)
 	}
 	return maxP, 0, maxC
 }

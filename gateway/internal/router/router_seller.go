@@ -269,8 +269,10 @@ type sellerServed struct {
 	text   int64 // delivered text bytes; caps seller-reported completion
 }
 
-// sellerTextBytes sums the text of normalized chat JSON (message or delta).
-func sellerTextBytes(raw []byte) (n int64) {
+// routedTextMetrics sums the text bytes and class-weighted milli-tokens of
+// normalized chat JSON (message or delta), including structured tool calls,
+// thinking_blocks, and reasoning_details.
+func routedTextMetrics(raw []byte) (textBytes int64, tokenMilli int64) {
 	var v struct {
 		Choices []struct{ Message, Delta map[string]any }
 	}
@@ -279,14 +281,29 @@ func sellerTextBytes(raw []byte) (n int64) {
 		for _, m := range []map[string]any{c.Message, c.Delta} {
 			for k, x := range m {
 				if s, ok := x.(string); ok && k != "role" {
-					n += int64(len(s))
-				} else if k == "tool_calls" {
-					b, _ := json.Marshal(x)
-					n += int64(len(b))
+					textBytes += int64(len(s))
+					tokenMilli += promptTokenClassTextMilli(s, promptTokenCentralWeights)
+				} else if k == "tool_calls" || k == "thinking_blocks" || k == "reasoning_details" {
+					b, err := json.Marshal(x)
+					if err != nil || len(b) == 0 || bytes.Equal(b, []byte("null")) || bytes.Equal(b, []byte("[]")) {
+						continue
+					}
+					textBytes += int64(len(b))
+					if m, ok := promptTokenClassJSONMilli(b, promptTokenCentralWeights); ok {
+						tokenMilli += m
+					} else {
+						tokenMilli += promptTokenClassTextMilli(string(b), promptTokenCentralWeights)
+					}
 				}
 			}
 		}
 	}
+	return textBytes, tokenMilli
+}
+
+// sellerTextBytes sums the text of normalized chat JSON (message or delta).
+func sellerTextBytes(raw []byte) int64 {
+	n, _ := routedTextMetrics(raw)
 	return n
 }
 

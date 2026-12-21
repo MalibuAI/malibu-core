@@ -20,7 +20,6 @@ import (
 
 	"github.com/augstar/macprovider-coordinator/internal/auth"
 	"github.com/augstar/macprovider-coordinator/internal/billing"
-	"github.com/augstar/macprovider-coordinator/internal/conversions"
 	"github.com/augstar/macprovider-coordinator/internal/payout"
 	"github.com/augstar/macprovider-coordinator/internal/webhook"
 	"github.com/rs/zerolog"
@@ -147,7 +146,6 @@ type Config struct {
 	BaseHD              BaseHDConfig
 	Tron                TronConfig
 	Stripe              StripeConfig
-	Conversions         conversions.Config
 	LeaseTTL            time.Duration
 	Logger              zerolog.Logger
 }

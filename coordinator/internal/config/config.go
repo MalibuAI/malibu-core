@@ -3403,32 +3403,6 @@ func (c *Config) resolveEnv() error {
 			c.Prepaid.Stripe.WebhookSecret = strings.TrimSpace(v)
 		}
 	}
-	for _, field := range []struct {
-		name string
-		ptr  *string
-	}{
-		{"prepaid.conversions.meta_pixel_id", &c.Prepaid.Conversions.MetaPixelID},
-		{"prepaid.conversions.meta_access_token", &c.Prepaid.Conversions.MetaAccessToken},
-		{"prepaid.conversions.meta_test_event_code", &c.Prepaid.Conversions.MetaTestEventCode},
-		{"prepaid.conversions.reddit_pixel_id", &c.Prepaid.Conversions.RedditPixelID},
-		{"prepaid.conversions.reddit_access_token", &c.Prepaid.Conversions.RedditAccessToken},
-		{"prepaid.conversions.google_customer_id", &c.Prepaid.Conversions.GoogleCustomerID},
-		{"prepaid.conversions.google_developer_token", &c.Prepaid.Conversions.GoogleDeveloperToken},
-		{"prepaid.conversions.google_access_token", &c.Prepaid.Conversions.GoogleAccessToken},
-		{"prepaid.conversions.google_refresh_token", &c.Prepaid.Conversions.GoogleRefreshToken},
-		{"prepaid.conversions.google_client_id", &c.Prepaid.Conversions.GoogleClientID},
-		{"prepaid.conversions.google_client_secret", &c.Prepaid.Conversions.GoogleClientSecret},
-		{"prepaid.conversions.google_trial_action_id", &c.Prepaid.Conversions.GoogleTrialActionID},
-		{"prepaid.conversions.google_paid_action_id", &c.Prepaid.Conversions.GooglePaidActionID},
-	} {
-		if strings.TrimSpace(*field.ptr) != "" {
-			v, err := resolveEnvValue(field.name, *field.ptr)
-			if err != nil {
-				return err
-			}
-			*field.ptr = strings.TrimSpace(v)
-		}
-	}
 	return nil
 }
 

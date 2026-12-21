@@ -173,77 +173,15 @@ func (h *Handler) writeCardError(w http.ResponseWriter, accountID, op string, er
 	}
 }
 
-type unlimitedAdAttributionInput struct {
-	UTMSource        string `json:"utm_source,omitempty"`
-	UTMMedium        string `json:"utm_medium,omitempty"`
-	UTMCampaign      string `json:"utm_campaign,omitempty"`
-	UTMContent       string `json:"utm_content,omitempty"`
-	UTMTerm          string `json:"utm_term,omitempty"`
-	GCLID            string `json:"gclid,omitempty"`
-	WBRAID           string `json:"wbraid,omitempty"`
-	GBRAID           string `json:"gbraid,omitempty"`
-	FBCLID           string `json:"fbclid,omitempty"`
-	RdtCID           string `json:"rdt_cid,omitempty"`
-	TwCLID           string `json:"twclid,omitempty"`
-	FBP              string `json:"fbp,omitempty"`
-	UnderscoreFBP    string `json:"_fbp,omitempty"`
-	FBC              string `json:"fbc,omitempty"`
-	UnderscoreFBC    string `json:"_fbc,omitempty"`
-	LandingPath      string `json:"landing_path,omitempty"`
-	ClickedAtMs      int64  `json:"clicked_at_ms,omitempty"`
-	MarketingConsent *bool  `json:"marketing_consent,omitempty"`
-}
-
-func (a *unlimitedAdAttributionInput) toBilling(userAgent string) *billing.AdCheckoutAttribution {
-	if a == nil {
-		return nil
-	}
-	fbp := a.FBP
-	if strings.TrimSpace(fbp) == "" {
-		fbp = a.UnderscoreFBP
-	}
-	fbc := a.FBC
-	if strings.TrimSpace(fbc) == "" {
-		fbc = a.UnderscoreFBC
-	}
-	consentExplicit := a.MarketingConsent != nil
-	consent := false
-	if consentExplicit {
-		consent = *a.MarketingConsent
-	}
-	rec := billing.SanitizeAdAttribution(billing.AdCheckoutAttribution{
-		UTMSource:        a.UTMSource,
-		UTMMedium:        a.UTMMedium,
-		UTMCampaign:      a.UTMCampaign,
-		UTMContent:       a.UTMContent,
-		UTMTerm:          a.UTMTerm,
-		GCLID:            a.GCLID,
-		WBRAID:           a.WBRAID,
-		GBRAID:           a.GBRAID,
-		FBCLID:           a.FBCLID,
-		RdtCID:           a.RdtCID,
-		TwCLID:           a.TwCLID,
-		FBP:              fbp,
-		FBC:              fbc,
-		LandingPath:      a.LandingPath,
-		ClickedAtMs:      a.ClickedAtMs,
-		MarketingConsent: consent,
-		ConsentExplicit:  consentExplicit,
-		UserAgent:        userAgent,
-	})
-	return &rec
-}
-
 func (h *Handler) handleUnlimitedCheckout(w http.ResponseWriter, r *http.Request, accountID string) {
 	var req struct {
-		Mode         string                       `json:"mode"`
-		Seats        *int                         `json:"seats,omitempty"`
-		Src          string                       `json:"src,omitempty"`
-		ReferralCode string                       `json:"referral_code,omitempty"`
-		PromoCode    string                       `json:"promo_code,omitempty"`
-		SuccessURL   string                       `json:"success_url,omitempty"`
-		CancelURL    string                       `json:"cancel_url,omitempty"`
-		Attribution  *unlimitedAdAttributionInput `json:"attribution,omitempty"`
+		Mode         string `json:"mode"`
+		Seats        *int   `json:"seats,omitempty"`
+		Src          string `json:"src,omitempty"`
+		ReferralCode string `json:"referral_code,omitempty"`
+		PromoCode    string `json:"promo_code,omitempty"`
+		SuccessURL   string `json:"success_url,omitempty"`
+		CancelURL    string `json:"cancel_url,omitempty"`
 	}
 	if !decodeUnlimitedBody(w, r, &req) {
 		return
@@ -293,8 +231,7 @@ func (h *Handler) handleUnlimitedCheckout(w http.ResponseWriter, r *http.Request
 		AccountID: accountID, Mode: mode, Seats: seats, Src: src, ReferralCode: ref,
 		PromoCode: promoCode, IdempotencyKey: strings.TrimSpace(r.Header.Get("Idempotency-Key")),
 		SuccessURL: success, CancelURL: cancel,
-		BuyerEmail:  buyerEmailFromHeader(r),
-		Attribution: req.Attribution.toBilling(r.UserAgent()),
+		BuyerEmail: buyerEmailFromHeader(r),
 	})
 	if err != nil {
 		h.writeCardError(w, accountID, "checkout", err)

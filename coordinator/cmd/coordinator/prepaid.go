@@ -7,38 +7,9 @@ import (
 
 	"github.com/augstar/macprovider-coordinator/internal/billing"
 	"github.com/augstar/macprovider-coordinator/internal/config"
-	"github.com/augstar/macprovider-coordinator/internal/conversions"
 	"github.com/augstar/macprovider-coordinator/internal/prepaid"
 	"github.com/rs/zerolog"
 )
-
-func conversionsRuntimeConfig(c config.PrepaidConversionsConfig) conversions.Config {
-	return conversions.Config{
-		PollInterval:         time.Duration(c.PollIntervalSeconds) * time.Second,
-		HTTPTimeout:          time.Duration(c.HTTPTimeoutSeconds) * time.Second,
-		LeaseTTL:             time.Duration(c.LeaseTTLSeconds) * time.Second,
-		BatchSize:            c.BatchSize,
-		MaxAttempts:          c.MaxAttempts,
-		MetaAPIBaseURL:       c.MetaAPIBaseURL,
-		MetaPixelID:          c.MetaPixelID,
-		MetaAccessToken:      c.MetaAccessToken,
-		MetaTestEventCode:    c.MetaTestEventCode,
-		RedditAPIBaseURL:     c.RedditAPIBaseURL,
-		RedditPixelID:        c.RedditPixelID,
-		RedditAccessToken:    c.RedditAccessToken,
-		RedditTestMode:       c.RedditTestMode,
-		GoogleAPIBaseURL:     c.GoogleAPIBaseURL,
-		GoogleTokenURL:       c.GoogleTokenURL,
-		GoogleCustomerID:     c.GoogleCustomerID,
-		GoogleDeveloperToken: c.GoogleDeveloperToken,
-		GoogleAccessToken:    c.GoogleAccessToken,
-		GoogleRefreshToken:   c.GoogleRefreshToken,
-		GoogleClientID:       c.GoogleClientID,
-		GoogleClientSecret:   c.GoogleClientSecret,
-		GoogleTrialActionID:  c.GoogleTrialActionID,
-		GooglePaidActionID:   c.GooglePaidActionID,
-	}
-}
 
 // withPrepaid mounts the SPEC-052 balance surface and starts its charge and
 // payment checks.
@@ -54,7 +25,6 @@ func withPrepaid(ctx context.Context, base http.Handler, cfg *config.Config, sto
 			APIKeyHeader: ep.APIKeyHeader,
 		})
 	}
-	convCfg := conversionsRuntimeConfig(cfg.Prepaid.Conversions)
 	service := prepaid.New(prepaid.Config{
 		GatewayServiceToken: cfg.Auth.GatewayServiceToken,
 		PayTo:               cfg.Prepaid.PayTo,
@@ -89,14 +59,10 @@ func withPrepaid(ctx context.Context, base http.Handler, cfg *config.Config, sto
 			UnlimitedPortalConfigurationID:   cfg.Prepaid.Stripe.UnlimitedPortalConfigurationID,
 		},
 		// The allowance refresher renews the process lease at this interval.
-		Conversions: convCfg,
-		LeaseTTL:    3 * time.Duration(cfg.StakeAllowance.RefreshCheckIntervalSeconds) * time.Second,
-		Logger:      logger.With().Str("subsystem", "prepaid").Logger(),
+		LeaseTTL: 3 * time.Duration(cfg.StakeAllowance.RefreshCheckIntervalSeconds) * time.Second,
+		Logger:   logger.With().Str("subsystem", "prepaid").Logger(),
 	}, store)
 	go service.Run(ctx)
-	if convCfg.AnyEnabled() {
-		go conversions.NewDispatcher(convCfg, store, logger.With().Str("subsystem", "conversions").Logger()).Run(ctx)
-	}
 	mux := http.NewServeMux()
 	mux.Handle(prepaid.Prefix, service)
 	mux.Handle("/", base)

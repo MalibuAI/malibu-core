@@ -172,8 +172,8 @@ func TestAdConversionStoreAttributionAndOutboxLifecycle(t *testing.T) {
 	}
 
 	claimed, tok1, err := store.ClaimDueAdConversionOutbox(ctx, now, 2*time.Minute, 10, 2, []string{"meta"})
-	if err != nil || len(claimed) != 1 || claimed[0].Attempts != 1 || tok1 == "" {
-		t.Fatalf("ClaimDueAdConversionOutbox len=%d tok=%q err=%v", len(claimed), tok1, err)
+	if err != nil || len(claimed) != 1 || claimed[0].Attempts != 0 || tok1 == "" {
+		t.Fatalf("ClaimDueAdConversionOutbox len=%d attempts=%v tok=%q err=%v", len(claimed), claimed, tok1, err)
 	}
 
 	// Stale lease token cannot mark sent.
@@ -185,31 +185,51 @@ func TestAdConversionStoreAttributionAndOutboxLifecycle(t *testing.T) {
 		t.Fatalf("wrong lease token mutated status=%q err=%v", status, err)
 	}
 
-	// Clean-shutdown release restores attempts to 0.
-	if err := store.ReleaseAdConversionClaim(ctx, claimed[0].ID, tok1, now); err != nil {
+	// Crash recovery (lease expires with no release/mark) must NOT burn attempts.
+	claimedAfterCrash, tokCrash, err := store.ClaimDueAdConversionOutbox(ctx, now.Add(3*time.Minute), 2*time.Minute, 10, 2, []string{"meta"})
+	if err != nil || len(claimedAfterCrash) != 1 || claimedAfterCrash[0].Attempts != 0 || tokCrash == tok1 {
+		t.Fatalf("expected crash-expired row re-claimed at attempts=0 with fresh token, got %+v tok1=%q tokCrash=%q err=%v", claimedAfterCrash, tok1, tokCrash, err)
+	}
+
+	// Clean-shutdown release restores immediate availability at attempts=0.
+	if err := store.ReleaseAdConversionClaim(ctx, claimedAfterCrash[0].ID, tokCrash, now.Add(3*time.Minute)); err != nil {
 		t.Fatal(err)
 	}
-	claimed2, tok2, err := store.ClaimDueAdConversionOutbox(ctx, now, 2*time.Minute, 10, 2, []string{"meta"})
-	if err != nil || len(claimed2) != 1 || claimed2[0].Attempts != 1 || tok2 == tok1 {
-		t.Fatalf("expected released row re-claimed at attempts=1 with fresh token, got %+v tok1=%q tok2=%q err=%v", claimed2, tok1, tok2, err)
+	claimed2, tok2, err := store.ClaimDueAdConversionOutbox(ctx, now.Add(3*time.Minute), 2*time.Minute, 10, 2, []string{"meta"})
+	if err != nil || len(claimed2) != 1 || claimed2[0].Attempts != 0 || tok2 == tokCrash {
+		t.Fatalf("expected released row re-claimed at attempts=0 with fresh token, got %+v tokCrash=%q tok2=%q err=%v", claimed2, tokCrash, tok2, err)
 	}
 	// Earlier lease token cannot mark the re-claimed row sent or failed.
-	if err := store.MarkAdConversionSent(ctx, claimed2[0].ID, tok1, now); err != nil {
+	if err := store.MarkAdConversionSent(ctx, claimed2[0].ID, tok1, now.Add(3*time.Minute)); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.MarkAdConversionRetryOrDead(ctx, claimed2[0].ID, tok1, "stale_fail", true, now, 2, now); err != nil {
+	if err := store.MarkAdConversionRetryOrDead(ctx, claimed2[0].ID, tok1, "stale_fail", true, now.Add(3*time.Minute), 2, now.Add(3*time.Minute)); err != nil {
 		t.Fatal(err)
 	}
 	if err := store.db.QueryRow(`SELECT status FROM ad_conversion_outbox WHERE id = ?`, claimed2[0].ID).Scan(&status); err != nil || status != AdConversionStatusPending {
 		t.Fatalf("stale token tok1 mutated re-claimed row status=%q err=%v", status, err)
 	}
 
+	// One retryable failure increments attempts from 0 -> 1 while keeping status='failed'.
+	if err := store.MarkAdConversionRetryOrDead(ctx, claimed2[0].ID, tok2, "transient_err", false, now.Add(4*time.Minute), 2, now.Add(3*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	var attempts int
+	if err := store.db.QueryRow(`SELECT status, attempts FROM ad_conversion_outbox WHERE id = ?`, claimed2[0].ID).Scan(&status, &attempts); err != nil || status != AdConversionStatusFailed || attempts != 1 {
+		t.Fatalf("expected failed at attempts=1, status=%q attempts=%d err=%v", status, attempts, err)
+	}
+	// Re-claim after backoff still shows attempts=1.
+	claimed3, tok3, err := store.ClaimDueAdConversionOutbox(ctx, now.Add(4*time.Minute), 2*time.Minute, 10, 2, []string{"meta"})
+	if err != nil || len(claimed3) != 1 || claimed3[0].Attempts != 1 || tok3 == tok2 {
+		t.Fatalf("expected re-claim at attempts=1, got %+v err=%v", claimed3, err)
+	}
+
 	// Refund cancels unsent rows.
-	cancelled, err := store.CancelAdConversionsBySubscription(ctx, "sub_1", "revoked_before_send", now)
+	cancelled, err := store.CancelAdConversionsBySubscription(ctx, "sub_1", "revoked_before_send", now.Add(4*time.Minute))
 	if err != nil || cancelled != 1 {
 		t.Fatalf("CancelAdConversionsBySubscription cancelled=%d err=%v", cancelled, err)
 	}
-	if err := store.MarkAdConversionRetryOrDead(ctx, claimed2[0].ID, tok2, "late", false, now.Add(time.Minute), 2, now); err != nil {
+	if err := store.MarkAdConversionRetryOrDead(ctx, claimed3[0].ID, tok3, "late", false, now.Add(5*time.Minute), 2, now.Add(4*time.Minute)); err != nil {
 		t.Fatal(err)
 	}
 	var payloadJSON string

@@ -589,9 +589,9 @@ INSERT OR IGNORE INTO ad_conversion_outbox (
 
 // ClaimDueAdConversionOutbox atomically leases up to limit due pending/failed
 // conversion rows for the enabled providers, fencing updates with leaseToken
-// and capping attempts at maxAttempts. Incrementing attempts at claim time
-// bounds crash-looping poison payloads, while clean shutdown calls
-// ReleaseAdConversionClaim to restore attempts on unattempted rows.
+// and capping attempts at maxAttempts. Attempts are incremented only when a
+// send actually fails (in MarkAdConversionRetryOrDead), so a process crash or
+// lease expiry never burns attempts on never-attempted rows.
 func (s *Store) ClaimDueAdConversionOutbox(ctx context.Context, now time.Time, leaseDuration time.Duration, limit, maxAttempts int, providers []string) ([]AdConversionEvent, string, error) {
 	if len(providers) == 0 {
 		return nil, "", nil
@@ -678,13 +678,12 @@ SELECT id, event_key, provider, event_name, event_id, account_id,
 		for i := range out {
 			if _, err := conn.ExecContext(ctx, `
 UPDATE ad_conversion_outbox
-   SET attempts = attempts + 1, next_attempt_at_utc = ?, lease_token = ?
+   SET next_attempt_at_utc = ?, lease_token = ?
  WHERE id = ?`,
 				leaseUntilStr, leaseToken, out[i].ID,
 			); err != nil {
 				return err
 			}
-			out[i].Attempts++
 			out[i].LeaseToken = leaseToken
 			out[i].NextAttemptAtUTC = leaseUntilStr
 		}
@@ -711,8 +710,9 @@ UPDATE ad_conversion_outbox
 	return err
 }
 
-// MarkAdConversionRetryOrDead updates a failed delivery attempt for a leased
-// row, transitioning it to dead when permanent is true or attempts >= maxAttempts.
+// MarkAdConversionRetryOrDead records a failed delivery attempt for a leased
+// row, incrementing attempts and transitioning it to dead when permanent is
+// true or attempts + 1 >= maxAttempts.
 func (s *Store) MarkAdConversionRetryOrDead(ctx context.Context, id int64, leaseToken, errMsg string, permanent bool, nextAttemptAt time.Time, maxAttempts int, now time.Time) error {
 	if now.IsZero() {
 		now = s.now()
@@ -728,7 +728,7 @@ func (s *Store) MarkAdConversionRetryOrDead(ctx context.Context, id int64, lease
 	if permanent {
 		_, err := s.db.ExecContext(ctx, `
 UPDATE ad_conversion_outbox
-   SET status = ?, last_error = ?, next_attempt_at_utc = ?, lease_token = ''
+   SET attempts = attempts + 1, status = ?, last_error = ?, next_attempt_at_utc = ?, lease_token = ''
  WHERE id = ? AND status <> 'sent' AND lease_token = ?`,
 			AdConversionStatusDead, errMsg, nextStr, id, leaseToken,
 		)
@@ -736,7 +736,8 @@ UPDATE ad_conversion_outbox
 	}
 	_, err := s.db.ExecContext(ctx, `
 UPDATE ad_conversion_outbox
-   SET status = CASE WHEN attempts >= ? THEN ? ELSE ? END,
+   SET attempts = attempts + 1,
+       status = CASE WHEN attempts + 1 >= ? THEN ? ELSE ? END,
        last_error = ?,
        next_attempt_at_utc = ?,
        lease_token = ''
@@ -746,8 +747,8 @@ UPDATE ad_conversion_outbox
 	return err
 }
 
-// ReleaseAdConversionClaim releases a lease on clean shutdown without burning
-// an attempt so the row is retried immediately after restart.
+// ReleaseAdConversionClaim releases a lease on clean shutdown so the row is
+// retried immediately after restart without burning an attempt.
 func (s *Store) ReleaseAdConversionClaim(ctx context.Context, id int64, leaseToken string, now time.Time) error {
 	if now.IsZero() {
 		now = s.now()
@@ -755,8 +756,7 @@ func (s *Store) ReleaseAdConversionClaim(ctx context.Context, id int64, leaseTok
 	ts := formatAdConversionTime(now)
 	_, err := s.db.ExecContext(ctx, `
 UPDATE ad_conversion_outbox
-   SET attempts = CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END,
-       next_attempt_at_utc = ?,
+   SET next_attempt_at_utc = ?,
        lease_token = ''
  WHERE id = ? AND status <> 'sent' AND lease_token = ?`,
 		ts, id, leaseToken,
@@ -765,7 +765,9 @@ UPDATE ad_conversion_outbox
 }
 
 // CancelAdConversionsBySubscription dead-letters unsent outbox rows tied to a
-// refunded or disputed subscription so reversed purchases never report.
+// refunded or disputed subscription and scrubs payload_json so reversed
+// purchases never report. Under SPEC-005 I.10/I.11, any Unlimited refund or
+// dispute revokes the entire subscription.
 func (s *Store) CancelAdConversionsBySubscription(ctx context.Context, stripeSubscriptionID, reason string, now time.Time) (int64, error) {
 	stripeSubscriptionID = sanitizeClickID(stripeSubscriptionID, adAttrMaxParamLen)
 	if stripeSubscriptionID == "" {

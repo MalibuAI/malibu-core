@@ -129,6 +129,22 @@ func readWALAnchor(walPath string, wantPageSize int) walAnchor {
 // readWALAnchorFrom advances an existing anchor incrementally when the WAL
 // header and anchor frame still match; otherwise it scans from frame 0.
 func readWALAnchorFrom(walPath string, prev walAnchor, wantPageSize int) walAnchor {
+	return readWALAnchorFromOpts(walPath, prev, wantPageSize, false)
+}
+
+// readSafeWALAnchorFrom returns an anchor that lags the latest committed frame
+// in walPath by one transaction. In SQLite WAL mode (wal.c: sqlite3WalFrames),
+// the writer executes sqlite3OsWrite -> sqlite3OsSync (fdatasync) ->
+// walIndexWriteHdr (publishing mxFrame in -shm) while holding WAL_WRITE_LOCK.
+// Because at most one transaction (the latest commit in -wal) can be inside
+// fdatasync before walIndexWriteHdr completes, lagging by one commit guarantees
+// every frame up to the returned anchor is already visible to a subsequent
+// BeginTx snapshot without opening -shm directly.
+func readSafeWALAnchorFrom(walPath string, prev walAnchor, wantPageSize int) walAnchor {
+	return readWALAnchorFromOpts(walPath, prev, wantPageSize, true)
+}
+
+func readWALAnchorFromOpts(walPath string, prev walAnchor, wantPageSize int, lagOneCommit bool) walAnchor {
 	f, fileSize, ok := openWALRegular(walPath)
 	if !ok {
 		return walAnchor{}
@@ -159,6 +175,8 @@ func readWALAnchorFrom(walPath string, prev walAnchor, wantPageSize int) walAnch
 	s0, s1 := h.cksum0, h.cksum1
 	lastCommitCount := 0
 	lastCommit0, lastCommit1 := h.cksum0, h.cksum1
+	prevCommitCount := 0
+	prevCommit0, prevCommit1 := h.cksum0, h.cksum1
 	var fhdr [walFrameHeaderSize]byte
 
 	if prev.valid && prev.rawHeader == raw && prev.bigEndian == h.bigEndian &&
@@ -179,6 +197,8 @@ func readWALAnchorFrom(walPath string, prev walAnchor, wantPageSize int) walAnch
 			s0, s1 = prev.cksum0, prev.cksum1
 			lastCommitCount = prev.frameCount
 			lastCommit0, lastCommit1 = prev.cksum0, prev.cksum1
+			prevCommitCount = prev.frameCount
+			prevCommit0, prevCommit1 = prev.cksum0, prev.cksum1
 		}
 	}
 	if int64(totalFrames-startIdx)*frameSize > maxWALScanBytes {
@@ -214,6 +234,7 @@ func readWALAnchorFrom(walPath string, prev walAnchor, wantPageSize int) walAnch
 			break
 		}
 		if dbSize := binary.BigEndian.Uint32(fhdr[4:8]); dbSize > 0 {
+			prevCommitCount, prevCommit0, prevCommit1 = lastCommitCount, lastCommit0, lastCommit1
 			lastCommitCount = idx + 1
 			lastCommit0, lastCommit1 = s0, s1
 		}
@@ -223,6 +244,10 @@ func readWALAnchorFrom(walPath string, prev walAnchor, wantPageSize int) walAnch
 	if !ok || rawAfter != raw {
 		return walAnchor{}
 	}
+	outCount, out0, out1 := lastCommitCount, lastCommit0, lastCommit1
+	if lagOneCommit {
+		outCount, out0, out1 = prevCommitCount, prevCommit0, prevCommit1
+	}
 	return walAnchor{
 		valid:         true,
 		bigEndian:     h.bigEndian,
@@ -230,9 +255,9 @@ func readWALAnchorFrom(walPath string, prev walAnchor, wantPageSize int) walAnch
 		checkpointSeq: h.checkpointSeq,
 		salt1:         h.salt1,
 		salt2:         h.salt2,
-		frameCount:    lastCommitCount,
-		cksum0:        lastCommit0,
-		cksum1:        lastCommit1,
+		frameCount:    outCount,
+		cksum0:        out0,
+		cksum1:        out1,
 		rawHeader:     raw,
 	}
 }

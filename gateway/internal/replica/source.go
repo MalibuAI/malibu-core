@@ -402,6 +402,9 @@ func (s *Source) tryIncremental(ctx context.Context, tx *sql.Tx, walPath string,
 		if count-s.cached.PageCount > maxWALScanFrames {
 			return Manifest{}, nil, false, nil
 		}
+		// Page 1 carries dbSize (bytes 28..31); mark it dirty defensively on growth.
+		dirtyPageSet[1] = struct{}{}
+		dirtyBlockSet[0] = struct{}{}
 		// Re-hash the old last block (its trailing page count may have grown)
 		// and mark every newly added page dirty.
 		if s.cached.PageCount > 0 {
@@ -430,8 +433,18 @@ func (s *Source) tryIncremental(ctx context.Context, tx *sql.Tx, walPath string,
 		}
 		nextHashes[bi] = h
 	}
+	oldLastBlock := -1
+	if count > s.cached.PageCount && s.cached.PageCount > 0 {
+		oldLastBlock = (s.cached.PageCount - 1) / blockPages
+	}
 	dirtyPages := make([]int, 0, len(dirtyPageSet))
 	for pg := range dirtyPageSet {
+		bi := (pg - 1) / blockPages
+		// Skip pages from unchanged blocks so the 1-commit anchor lag does not
+		// emit redundant wire pages for commits already reflected in s.cached.
+		if pg <= s.cached.PageCount && bi < len(s.cached.Hashes) && bi != oldLastBlock && nextHashes[bi] == s.cached.Hashes[bi] {
+			continue
+		}
 		dirtyPages = append(dirtyPages, pg)
 	}
 	sort.Ints(dirtyPages)
@@ -482,11 +495,12 @@ func (s *Source) serve(ctx context.Context, w io.Writer, req SyncRequest, theirs
 	}
 	resting := s.hashTook > 0 && time.Since(s.hashEnd) < min(time.Duration(HashRest)*s.hashTook, MaxHashRest)
 	walPath := s.path + "-wal"
-	// Sample WAL anchor strictly BEFORE BeginTx so walBefore <= tx snapshot.
-	// Skip scanning while resting or when cold-cache cannot use incremental.
+	// Sample WAL anchor strictly BEFORE BeginTx (lagging one commit so any
+	// in-flight fdatasync before walIndexWriteHdr is never skipped).
+	// Skip scanning while resting.
 	var walBefore walAnchor
 	if !resting {
-		walBefore = readWALAnchorFrom(walPath, s.walAnchor, wantPageSize)
+		walBefore = readSafeWALAnchorFrom(walPath, s.walAnchor, wantPageSize)
 	}
 
 	tx, err := s.conn.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})

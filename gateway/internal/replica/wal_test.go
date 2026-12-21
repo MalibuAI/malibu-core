@@ -190,3 +190,56 @@ func TestWALRejectsCorruptTruncatedAndSymlink(t *testing.T) {
 		t.Fatal("readWALAnchor accepted mismatched page size")
 	}
 }
+
+func TestReadSafeWALAnchorLagsOneCommit(t *testing.T) {
+	db, p := openWALTestDB(t)
+	walPath := p + "-wal"
+	base := readWALAnchor(walPath, 4096)
+	if !base.valid {
+		t.Fatal("expected valid base anchor")
+	}
+	// Commit T1 and T2.
+	if _, err := db.Exec(`UPDATE t SET v = randomblob(500) WHERE id = 50`); err != nil {
+		t.Fatal(err)
+	}
+	afterT1 := readWALAnchor(walPath, 4096)
+	if !afterT1.valid || afterT1.frameCount <= base.frameCount {
+		t.Fatalf("expected frameCount advance after T1 (%d -> %d)", base.frameCount, afterT1.frameCount)
+	}
+	if _, err := db.Exec(`UPDATE t SET v = randomblob(500) WHERE id = 150`); err != nil {
+		t.Fatal(err)
+	}
+	afterT2 := readWALAnchor(walPath, 4096)
+	if !afterT2.valid || afterT2.frameCount <= afterT1.frameCount {
+		t.Fatalf("expected frameCount advance after T2 (%d -> %d)", afterT1.frameCount, afterT2.frameCount)
+	}
+
+	// Safe anchor must lag one commit (end of T1, strictly before end of T2).
+	safe := readSafeWALAnchorFrom(walPath, walAnchor{}, 4096)
+	if !safe.valid || safe.frameCount != afterT1.frameCount || safe.frameCount >= afterT2.frameCount {
+		t.Fatalf("expected safe anchor at T1 (%d), got %+v (T2=%d)", afterT1.frameCount, safe, afterT2.frameCount)
+	}
+	dirty, _, ok := scanWALDelta(walPath, safe)
+	if !ok || len(dirty) == 0 {
+		t.Fatalf("expected scanWALDelta from safe anchor to return T2 dirty pages: ok=%v dirty=%v", ok, dirty)
+	}
+
+	// Re-reading with no new commit must hold at safe.frameCount.
+	safeSame := readSafeWALAnchorFrom(walPath, safe, 4096)
+	if !safeSame.valid || safeSame.frameCount != safe.frameCount {
+		t.Fatalf("expected safe anchor to stay at %d without new commit, got %+v", safe.frameCount, safeSame)
+	}
+
+	// Commit T3; safe2 advances strictly to end of T2.
+	if _, err := db.Exec(`UPDATE t SET v = randomblob(500) WHERE id = 199`); err != nil {
+		t.Fatal(err)
+	}
+	afterT3 := readWALAnchor(walPath, 4096)
+	if !afterT3.valid || afterT3.frameCount <= afterT2.frameCount {
+		t.Fatalf("expected frameCount advance after T3 (%d -> %d)", afterT2.frameCount, afterT3.frameCount)
+	}
+	safe2 := readSafeWALAnchorFrom(walPath, safe, 4096)
+	if !safe2.valid || safe2.frameCount != afterT2.frameCount || safe2.frameCount >= afterT3.frameCount {
+		t.Fatalf("expected safe2 at T2 (%d), got %+v (T1=%d, T3=%d)", afterT2.frameCount, safe2, safe.frameCount, afterT3.frameCount)
+	}
+}

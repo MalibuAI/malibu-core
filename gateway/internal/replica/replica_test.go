@@ -1717,6 +1717,46 @@ func TestDeltaGenerationBumpRefreshesMarkerAndRejectsSeqRegression(t *testing.T)
 	}
 }
 
+func TestConcurrentWritesIncrementalAndFullSync(t *testing.T) {
+	h := newHarness(t, 16)
+	// Keep WAL frames retained across passes so tryIncremental runs under concurrent writes.
+	_, err := h.src.Exec(`PRAGMA wal_autocheckpoint = 10000`)
+	check(t, err)
+	fill(t, h.src, 2000, 600)
+	st0 := h.sync(t)
+	if !st0.Verified {
+		t.Fatalf("initial sync failed: %+v", st0)
+	}
+	var stop atomic.Bool
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; !stop.Load(); i++ {
+			_, _ = h.src.Exec(`INSERT INTO a(x) VALUES(randomblob(300))`)
+			if i%5 == 0 {
+				_, _ = h.src.Exec(`DELETE FROM a WHERE id = (SELECT min(id) FROM a)`)
+			}
+		}
+	}()
+	for i := 0; i < 25; i++ {
+		if i%4 == 3 {
+			// Exercise full block-diff apply() against a warm incremental source.
+			h.follower.invalidateCache()
+		}
+		h.sync(t)
+		contents(t, h.dstPath)
+	}
+	stop.Store(true)
+	wg.Wait()
+	_, _, incr := h.source.IncrementalStats()
+	if incr == 0 {
+		t.Fatal("expected incremental passes to run under concurrent writes")
+	}
+	h.sync(t)
+	h.assertEqual(t)
+}
+
 func check(t *testing.T, err error) {
 	t.Helper()
 	if err != nil {

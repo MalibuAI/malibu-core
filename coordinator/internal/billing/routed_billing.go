@@ -1639,9 +1639,14 @@ func (s *Store) CloseRoutedHold(ctx context.Context, in RoutedCloseInput) (Route
 			return fmt.Errorf("%w: negative video_input dimension", ErrRoutedInvalid)
 		}
 		if in.UseBound {
-			promptTok = hold.MaxPromptTokens
-			cachedTok = 0
-			compTok = hold.MaxOutputTokens
+			obsPrompt, obsComp := promptTok, compTok
+			if hold.UnlimitedApplied {
+				promptTok, cachedTok, compTok = unlimitedUseBoundTokensForClose(in.SettleReason, obsPrompt, obsComp, hold.MaxPromptTokens, hold.MaxOutputTokens)
+			} else {
+				promptTok = hold.MaxPromptTokens
+				cachedTok = 0
+				compTok = hold.MaxOutputTokens
+			}
 			videoUnits = hold.VideoMaxUnits
 			videoCredits = hold.VideoBoundCredits
 			grossCredits = hold.BoundCredits
@@ -1792,9 +1797,8 @@ INSERT INTO routed_billing_charges (
 			if perr != nil {
 				admittedAt = in.Now
 			}
-			uPrompt, uCached, uComp := unlimitedFairUseTokensForClose(in.UseBound, in.SettleReason, promptTok, cachedTok, compTok)
 			// Runs inside CloseRoutedHold's BEGIN IMMEDIATE tx, shared with ReapStaleRoutedHolds.
-			if err := recordUnlimitedUsageTx(ctx, conn, s.unlimitedPlanConfig(), hold.AccountID, admittedAt, in.Now, uPrompt, uCached, uComp); err != nil {
+			if err := recordUnlimitedUsageWithOptionsTx(ctx, conn, s.unlimitedPlanConfig(), hold.AccountID, admittedAt, in.Now, promptTok, cachedTok, compTok, !in.UseBound); err != nil {
 				return err
 			}
 		}

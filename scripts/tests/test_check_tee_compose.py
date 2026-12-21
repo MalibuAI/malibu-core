@@ -1398,6 +1398,16 @@ class StandbyComposeTest(unittest.TestCase):
                 "    # image-inputs-id: " + ("b" * 64) + "\n",
             ),
             "non-tmpfs peer-key volume": base.replace("type: tmpfs", "type: ext4"),
+            "missing netns peer-key pin": base.replace(
+                "    volumes:\n      - peer-key:/run/malibu-peer:ro\n    read_only: true\n    cap_drop:\n      - ALL\n    ipc: private\n    pids_limit: 8",
+                "    read_only: true\n    cap_drop:\n      - ALL\n    ipc: private\n    pids_limit: 8",
+            ),
+            "missing peer-key-init depends_on netns": base.replace(
+                "    command: [\"-peer-key-init\"]\n    depends_on:\n      netns:\n        condition: service_started\n    network_mode: none",
+                "    command: [\"-peer-key-init\"]\n    network_mode: none",
+            ),
+            "prod subnet overlap": base.replace("172.30.251.0/29", "172.30.250.0/29"),
+            "prod netns ip": base.replace("ipv4_address: 172.30.251.3", "ipv4_address: 172.30.250.3"),
         }
         for label, mutated in cases.items():
             with self.subTest(label):

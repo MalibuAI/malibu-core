@@ -68,6 +68,9 @@ EDGE = "edge"
 CADDY_IP = "172.30.250.2"
 NETNS_IP = "172.30.250.3"
 DB_IMPORT_IP = "172.30.250.4"
+STANDBY_SUBNET = "172.30.251.0/29"
+STANDBY_CADDY_IP = "172.30.251.2"
+STANDBY_NETNS_IP = "172.30.251.3"
 GATEWAY_PORT = 9443
 PEER_PORT = 9444
 PUBLISHED_PORT = 8080
@@ -242,6 +245,11 @@ CADDY_READY_WAIT = (
 )
 CADDY_GRACE_PERIOD = "60s"
 PROD_CADDY_COMMAND = ["/bin/sh", "-c", CADDY_READY_WAIT + "caddy run --config /etc/caddy/Caddyfile --adapter caddyfile"]
+STANDBY_CADDY_READY_WAIT = (
+    f"trap 'exit 0' TERM; until wget -q -T 2 -O /dev/null http://{STANDBY_NETNS_IP}:{GATEWAY_PORT}/readyz; "
+    "do sleep 1; done; exec "
+)
+STANDBY_CADDY_COMMAND = ["/bin/sh", "-c", STANDBY_CADDY_READY_WAIT + "caddy run --config /etc/caddy/Caddyfile --adapter caddyfile"]
 EXPECTED_COMMAND = {
     "gateway": ["-config", "/etc/malibu/gateway.yaml"],
     "db-import": ["-config", "/etc/malibu/gateway.yaml", "-import-db"],
@@ -321,8 +329,8 @@ PROD_ALLOWED_KEYS = {
 }
 STANDBY_ALLOWED_KEYS = {
     "config-init": PROD_ALLOWED_KEYS["config-init"],
-    "peer-key-init": HARDENING | {"image", "command", "network_mode", "environment", "volumes", "tmpfs"},
-    "netns": ALLOWED_KEYS["netns"],
+    "peer-key-init": HARDENING | {"image", "command", "depends_on", "network_mode", "environment", "volumes", "tmpfs"},
+    "netns": ALLOWED_KEYS["netns"] | {"volumes"},
     "caddy": ALLOWED_KEYS["caddy"] - {"ports"},
     "gateway": ALLOWED_KEYS["gateway"],
 }
@@ -1803,7 +1811,7 @@ CANONICAL_STANDBY_PHALA: dict[str, Any] = {
 
 # Pinned canonical hash of deploy/tee/docker-compose.standby.yaml.
 # Update with: python3 scripts/check_tee_compose.py --print-expected standby-hash
-STANDBY_CANONICAL_SHA256 = "9085d820c998c501528cbb00149589d498b17ac57469b59a236938446f902e3c"
+STANDBY_CANONICAL_SHA256 = "4a2449565127908e5ecf601db14c54afcb714764a9bcb5dd70d37e13bd8e4c0c"
 
 
 def prod_is_attested(services: Any) -> bool:
@@ -2517,8 +2525,19 @@ def check_standby(
         errors.append("docker-compose.standby.yaml: peer-key-init.image must match gateway.image")
     if pki.get("command") != ["-peer-key-init"] or pki.get("network_mode") != "none" or pki.get("restart") != "no":
         errors.append("docker-compose.standby.yaml: peer-key-init must run -peer-key-init with network_mode none and restart no")
+    if pki.get("depends_on") != {"netns": {"condition": "service_started"}}:
+        errors.append("docker-compose.standby.yaml: peer-key-init must depend on netns (service_started) so peer-key tmpfs stays mounted")
     if _env(pki) != PROD_PEER_KEY_INIT_ENV or (pki.get("volumes") or []) != PROD_PEER_KEY_INIT_VOLUMES:
         errors.append("docker-compose.standby.yaml: peer-key-init env/volumes mismatch")
+    if (services["netns"].get("volumes") or []) != ["peer-key:/run/malibu-peer:ro"]:
+        errors.append("docker-compose.standby.yaml: netns must mount peer-key:/run/malibu-peer:ro to keep tmpfs alive after peer-key-init exits")
+    edge_cfg = (((standby_compose.get("networks") or {}).get(EDGE) or {}).get("ipam") or {}).get("config")
+    if edge_cfg != [{"subnet": STANDBY_SUBNET}]:
+        errors.append(f"docker-compose.standby.yaml: networks.{EDGE}.ipam.config must be [{{subnet: {STANDBY_SUBNET}}}] (distinct from prod)")
+    if (((services["netns"].get("networks") or {}).get(EDGE) or {}).get("ipv4_address")) != STANDBY_NETNS_IP:
+        errors.append(f"docker-compose.standby.yaml: netns must use ipv4_address {STANDBY_NETNS_IP}")
+    if (((services["caddy"].get("networks") or {}).get(EDGE) or {}).get("ipv4_address")) != STANDBY_CADDY_IP:
+        errors.append(f"docker-compose.standby.yaml: caddy must use ipv4_address {STANDBY_CADDY_IP}")
     peer_vol = (standby_compose.get("volumes") or {}).get("peer-key")
     peer_opts = peer_vol.get("driver_opts") if isinstance(peer_vol, dict) else None
     opts_str = str((peer_opts or {}).get("o", ""))
@@ -2535,8 +2554,8 @@ def check_standby(
         errors.append("docker-compose.standby.yaml: gateway must set MACPROVIDER_GATEWAY_REPLICATION_ROLE='standby'")
     if gw_env.get("MACPROVIDER_GATEWAY_PEER_KEY_SEED_FILE") != "/run/malibu-peer/seed":
         errors.append("docker-compose.standby.yaml: gateway must read peer seed from /run/malibu-peer/seed")
-    if gw_env.get("MACPROVIDER_GATEWAY_STANDBY_LISTEN") != f"{NETNS_IP}:{GATEWAY_PORT}":
-        errors.append(f"docker-compose.standby.yaml: gateway must set MACPROVIDER_GATEWAY_STANDBY_LISTEN={NETNS_IP}:{GATEWAY_PORT}")
+    if gw_env.get("MACPROVIDER_GATEWAY_STANDBY_LISTEN") != f"{STANDBY_NETNS_IP}:{GATEWAY_PORT}":
+        errors.append(f"docker-compose.standby.yaml: gateway must set MACPROVIDER_GATEWAY_STANDBY_LISTEN={STANDBY_NETNS_IP}:{GATEWAY_PORT}")
     if gw_env.get("MACPROVIDER_GATEWAY_CADDY_DATA_DIR") != "/var/lib/malibu-caddy-data":
         errors.append("docker-compose.standby.yaml: gateway must set MACPROVIDER_GATEWAY_CADDY_DATA_DIR=/var/lib/malibu-caddy-data")
     if services["gateway"].get("depends_on") != {
@@ -2545,8 +2564,8 @@ def check_standby(
         "netns": {"condition": "service_started"},
     }:
         errors.append("docker-compose.standby.yaml: gateway must depend on config-init, peer-key-init, and netns (no db-import)")
-    if services["caddy"].get("command") != PROD_CADDY_COMMAND:
-        errors.append("docker-compose.standby.yaml: caddy must wait on /readyz before starting")
+    if services["caddy"].get("command") != STANDBY_CADDY_COMMAND:
+        errors.append("docker-compose.standby.yaml: caddy must wait on standby /readyz before starting")
     if services["caddy"].get("user") != "65532:65532":
         errors.append("docker-compose.standby.yaml: caddy must run as user '65532:65532' (matching nonroot gateway caddy-data ownership)")
     if "caddy-data:/data:ro" not in (services["caddy"].get("volumes") or []):

@@ -151,10 +151,12 @@ func (p *PeerIdentity) ServerTLS() *tls.Config {
 
 // ClientTLS is the follower side. Chain verification is replaced by the key
 // pin in VerifyPeerCertificate (the certificate is self-signed by design).
+// ServerName is intentionally left empty so Go's http.Transport sends the
+// target URL hostname as TLS SNI for L4 SNI passthrough proxies; verifyPeer
+// still enforces the pinned Ed25519 key and PeerServerName inside the cert.
 func (p *PeerIdentity) ClientTLS() *tls.Config {
 	return &tls.Config{
 		MinVersion:            tls.VersionTLS13,
-		ServerName:            PeerServerName,
 		Certificates:          []tls.Certificate{p.cert},
 		InsecureSkipVerify:    true, //nolint:gosec // replaced by the exact key pin in verifyPeer
 		VerifyPeerCertificate: p.verifyPeer,

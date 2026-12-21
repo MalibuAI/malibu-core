@@ -18,7 +18,7 @@ type notificationStatsStore interface {
 }
 
 var (
-	notificationStatsTemplates = []string{storage.EmailTemplateQuotaRefill}
+	notificationStatsTemplates = []string{storage.EmailTemplateQuotaRefill, storage.EmailTemplateUnlimitedTrialNudge}
 	notificationStatsStatuses  = []string{storage.EmailStatusSent, storage.EmailStatusFailed, storage.EmailStatusSkipped}
 )
 

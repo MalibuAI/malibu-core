@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -137,6 +138,175 @@ func (s *Server) RunQuotaRefillNotifier(ctx context.Context) {
 	sched.Run(ctx)
 }
 
+const (
+	unlimitedZeroUsageTrialsPath = "/internal/plans/unlimited/zero-usage-trials"
+	unlimitedNudgeMaxRespBytes   = 1 << 20
+)
+
+// notificationPrefsReader is the read-only preference interface safe for
+// s.readStore().
+type notificationPrefsReader interface {
+	GetEmailNotificationPrefs(ctx context.Context, accountID string) (storage.EmailNotificationPrefs, error)
+}
+
+type unlimitedTrialAccountStore interface {
+	LookupAccount(ctx context.Context, accountID string) (storage.Account, error)
+}
+
+// RunUnlimitedTrialNudgeNotifier runs the 2-hour zero-usage Unlimited Plan
+// trial setup email poller until ctx ends. Returns at once when notifications
+// are disabled or unlimited_trial_nudge_disabled is true.
+func (s *Server) RunUnlimitedTrialNudgeNotifier(ctx context.Context) {
+	cfg := s.cfg.Notifications
+	if !cfg.Enabled || cfg.UnlimitedTrialNudgeDisabled {
+		return
+	}
+	store, ok := s.store.(notifications.UnlimitedNudgeStore)
+	if !ok {
+		slog.Error("unlimited trial nudge disabled: store does not support notifications")
+		return
+	}
+	signer, err := notifications.NewTokenSigner(cfg.UnsubscribeHMACSecret)
+	if err != nil {
+		slog.Error("unlimited trial nudge disabled", "error", err)
+		return
+	}
+	sender := notifications.ResendClient{
+		APIURL: cfg.APIURL, APIKey: cfg.APIKey, From: cfg.From, ReplyTo: cfg.ReplyTo, DryRun: cfg.DryRun,
+	}
+	runner, err := notifications.NewUnlimitedNudgeRunner(
+		cfg,
+		store,
+		sender,
+		signer,
+		s.fetchZeroUsageUnlimitedTrials,
+		func(ctx context.Context, accountID string) (notifications.TrialRecipient, error) {
+			return s.lookupUnlimitedTrialRecipient(ctx, accountID, false)
+		},
+		s.notificationsPaused,
+	)
+	if err != nil {
+		slog.Error("unlimited trial nudge disabled", "error", err)
+		return
+	}
+	runner.SetPrimaryLookup(func(ctx context.Context, accountID string) (notifications.TrialRecipient, error) {
+		return s.lookupUnlimitedTrialRecipient(ctx, accountID, true)
+	})
+	slog.Info("unlimited trial nudge poller started",
+		"dry_run", cfg.DryRun,
+		"min_age_minutes", cfg.UnlimitedTrialNudgeMinAgeOrDefault(),
+		"max_age_minutes", cfg.UnlimitedTrialNudgeMaxAgeOrDefault(),
+		"poll_minutes", cfg.UnlimitedTrialNudgePollOrDefault(),
+	)
+	runner.Run(ctx)
+}
+
+func (s *Server) fetchZeroUsageUnlimitedTrials(ctx context.Context, minAgeMinutes, maxAgeMinutes int, afterID int64, limit int) ([]notifications.ZeroUsageTrial, error) {
+	// Uses the same buyer base URL and internal bearer secret as proxyInternalPlansRoute
+	// (plans.go); coordinator mounts UnlimitedZeroUsageTrialsPath on the same mux and
+	// validates against cfg.Auth.GatewayServiceToken.
+	base := strings.TrimRight(s.coordinatorBuyerURL(), "/")
+	token := s.cfg.Coordinator.UpstreamCoordinatorBearer()
+	if s.client == nil || base == "" || token == "" {
+		return nil, errors.New("coordinator zero-usage trials unavailable")
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, s.policy().CoordinatorTimeout())
+	defer cancel()
+	q := url.Values{}
+	q.Set("min_age_minutes", strconv.Itoa(minAgeMinutes))
+	q.Set("max_age_minutes", strconv.Itoa(maxAgeMinutes))
+	q.Set("limit", strconv.Itoa(limit))
+	if afterID > 0 {
+		q.Set("after_id", strconv.FormatInt(afterID, 10))
+	}
+	target := base + unlimitedZeroUsageTrialsPath + "?" + q.Encode()
+	upReq, err := newInternalUpstreamRequest(reqCtx, http.MethodGet, target, unlimitedZeroUsageTrialsPath, nil)
+	if err != nil {
+		return nil, err
+	}
+	upReq.Header.Set("Authorization", "Bearer "+token)
+	resp, err := s.client.Do(upReq)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+		return nil, errors.New("coordinator zero-usage trials status " + strconv.Itoa(resp.StatusCode))
+	}
+	payload, err := io.ReadAll(io.LimitReader(resp.Body, unlimitedNudgeMaxRespBytes+1))
+	if err != nil || len(payload) > unlimitedNudgeMaxRespBytes {
+		return nil, errors.New("coordinator zero-usage trials response unreadable")
+	}
+	var out struct {
+		Trials []notifications.ZeroUsageTrial `json:"trials"`
+	}
+	if err := json.Unmarshal(payload, &out); err != nil {
+		return nil, err
+	}
+	return out.Trials, nil
+}
+
+func (s *Server) lookupUnlimitedTrialRecipient(ctx context.Context, accountID string, usePrimary bool) (notifications.TrialRecipient, error) {
+	src := s.readStore()
+	if usePrimary || src == nil {
+		src = s.store
+	}
+	acctStore, ok := src.(unlimitedTrialAccountStore)
+	if !ok && !usePrimary {
+		acctStore, ok = s.store.(unlimitedTrialAccountStore)
+	}
+	if !ok {
+		return notifications.TrialRecipient{}, errors.New("account lookup unavailable")
+	}
+	acct, err := acctStore.LookupAccount(ctx, accountID)
+	if errors.Is(err, storage.ErrNotFound) {
+		return notifications.TrialRecipient{Eligible: false}, nil
+	}
+	if err != nil {
+		return notifications.TrialRecipient{}, err
+	}
+	if acct.Status != "active" {
+		return notifications.TrialRecipient{Eligible: false}, nil
+	}
+
+	prefsStore, ok := src.(notificationPrefsReader)
+	if !ok && !usePrimary {
+		prefsStore, ok = s.store.(notificationPrefsReader)
+	}
+	if !ok {
+		return notifications.TrialRecipient{}, errors.New("notification prefs lookup unavailable")
+	}
+	prefs, err := prefsStore.GetEmailNotificationPrefs(ctx, accountID)
+	if err != nil {
+		return notifications.TrialRecipient{}, err
+	}
+	if !prefs.QuotaRefillEnabled {
+		return notifications.TrialRecipient{Eligible: false}, nil
+	}
+
+	idStore, ok := src.(identityByProviderStore)
+	if !ok && !usePrimary {
+		idStore, ok = s.store.(identityByProviderStore)
+	}
+	if !ok {
+		return notifications.TrialRecipient{}, errors.New("identity lookup unavailable")
+	}
+	for _, provider := range buyerEmailProviders {
+		identity, err := idStore.LookupAccountIdentityByProvider(ctx, accountID, provider)
+		if errors.Is(err, storage.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return notifications.TrialRecipient{}, err
+		}
+		if auth.DeliverableEmail(identity.Email) {
+			return notifications.TrialRecipient{Email: identity.Email, Eligible: true}, nil
+		}
+	}
+	return notifications.TrialRecipient{Eligible: false}, nil
+}
+
 // unsubscribeBodyLimit bounds the RFC 8058 POST body
 // ("List-Unsubscribe=One-Click").
 const unsubscribeBodyLimit = 1 << 10
@@ -213,10 +383,10 @@ func (s *Server) writeUnsubscribeResult(w http.ResponseWriter, r *http.Request, 
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("X-Frame-Options", "DENY")
 	w.WriteHeader(status)
-	title, body, form := "You're unsubscribed", "You will no longer get daily free-quota emails from Malibu. Your account and API keys are unchanged.", ""
+	title, body, form := "You're unsubscribed", "You will no longer get reminder or daily free-quota emails from Malibu. Your account and API keys are unchanged.", ""
 	switch {
 	case status == http.StatusOK && confirmToken != "":
-		title, body = "Stop daily free-quota emails?", "You will no longer get the email that tells you your daily free tokens are back. Your account and API keys are unchanged."
+		title, body = "Stop Malibu email reminders?", "You will no longer get setup reminders or daily free-quota emails from Malibu. Your account and API keys are unchanged."
 		form = `<form method="post" action="` + html.EscapeString(notifications.UnsubscribePath+"?token="+url.QueryEscape(confirmToken)) + `" style="margin:24px 0 0 0;">` +
 			`<button type="submit" style="background-color:#F76B57;color:#FAFBFF;border:0;border-radius:10px;padding:13px 22px;font-size:14px;font-weight:700;font-family:inherit;cursor:pointer;">Unsubscribe</button></form>`
 	case status == http.StatusOK:

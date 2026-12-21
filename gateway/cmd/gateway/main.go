@@ -387,6 +387,9 @@ func main() {
 	// Daily quota-refill email (malibu-core#208); returns at once unless
 	// notifications.enabled is true.
 	go gatewayRouter.RunQuotaRefillNotifier(ctx)
+	// 2-hour zero-usage Unlimited Plan trial setup email; returns at once
+	// unless notifications.enabled is true and not disabled.
+	go gatewayRouter.RunUnlimitedTrialNudgeNotifier(ctx)
 	// SPEC-022 R-8.7: the stale-hold age-out starts only after startup
 	// journal recovery and the dead-peer sweep, so a journaled settlement
 	// lands before its hold can be aged out.

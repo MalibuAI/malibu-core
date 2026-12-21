@@ -217,6 +217,19 @@ func (s *Store) FinishEmailNotification(ctx context.Context, accountID, template
 	return tx.Commit()
 }
 
+// ReleaseEmailNotificationClaim deletes an un-sent claim row (status='failed'
+// and empty provider_message_id) so a transient pre-send failure such as a
+// primary eligibility read error or pre-send sleep cancellation can be retried
+// on the next poll. Never deletes a 'sent' row or any row carrying a provider id.
+func (s *Store) ReleaseEmailNotificationClaim(ctx context.Context, accountID, template, dayUTC string) error {
+	_, err := s.db.ExecContext(ctx, `
+		DELETE FROM email_notification_log
+		 WHERE account_id = ? AND template = ? AND day_utc = ?
+		   AND status = 'failed' AND provider_message_id = ''`,
+		accountID, template, dayUTC)
+	return err
+}
+
 // CountEmailNotificationAttempts counts the send attempts for template on
 // dayUTC: log rows with status sent or failed. A row claimed for a send still
 // in flight reads as failed, so it counts too; rows skipped before any send
@@ -227,6 +240,19 @@ func (s *Store) CountEmailNotificationAttempts(ctx context.Context, template, da
 		SELECT COUNT(*) FROM email_notification_log
 		 WHERE day_utc = ? AND template = ? AND status IN ('sent', 'failed')`,
 		dayUTC, template).Scan(&n)
+	return n, err
+}
+
+// CountEmailNotificationAttemptsCreatedOnDay counts send attempts for
+// template whose claim/send timestamp (created_at, UTC RFC3339Nano) falls
+// on sendDayUTC (YYYY-MM-DD), regardless of the idempotency day_utc bucket.
+func (s *Store) CountEmailNotificationAttemptsCreatedOnDay(ctx context.Context, template, sendDayUTC string) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM email_notification_log
+		 WHERE template = ? AND status IN ('sent', 'failed')
+		   AND substr(created_at, 1, 10) = ?`,
+		template, sendDayUTC).Scan(&n)
 	return n, err
 }
 

@@ -37,6 +37,46 @@ type NotificationsConfig struct {
 	// (account id only), but never calls the provider and takes no daily
 	// send lock, so a later live run the same day still sends.
 	DryRun bool `yaml:"dry_run"`
+	// UnlimitedTrialNudgeDisabled turns off the 2-hour zero-usage Unlimited
+	// Plan trial setup email. Ships enabled whenever notifications.enabled is true.
+	UnlimitedTrialNudgeDisabled      bool `yaml:"unlimited_trial_nudge_disabled"`
+	UnlimitedTrialNudgeMinAgeMinutes int  `yaml:"unlimited_trial_nudge_min_age_minutes"`
+	UnlimitedTrialNudgeMaxAgeMinutes int  `yaml:"unlimited_trial_nudge_max_age_minutes"`
+	UnlimitedTrialNudgePollMinutes   int  `yaml:"unlimited_trial_nudge_poll_minutes"`
+}
+
+// Defaults for the Unlimited Plan trial setup nudge email.
+const (
+	DefaultUnlimitedTrialNudgeMinAgeMinutes = 120
+	DefaultUnlimitedTrialNudgeMaxAgeMinutes = 1080
+	DefaultUnlimitedTrialNudgePollMinutes   = 15
+)
+
+// UnlimitedTrialNudgeMinAgeOrDefault returns the configured minimum age in
+// minutes, or DefaultUnlimitedTrialNudgeMinAgeMinutes when unset (0).
+func (n NotificationsConfig) UnlimitedTrialNudgeMinAgeOrDefault() int {
+	if n.UnlimitedTrialNudgeMinAgeMinutes == 0 {
+		return DefaultUnlimitedTrialNudgeMinAgeMinutes
+	}
+	return n.UnlimitedTrialNudgeMinAgeMinutes
+}
+
+// UnlimitedTrialNudgeMaxAgeOrDefault returns the configured maximum age in
+// minutes, or DefaultUnlimitedTrialNudgeMaxAgeMinutes when unset (0).
+func (n NotificationsConfig) UnlimitedTrialNudgeMaxAgeOrDefault() int {
+	if n.UnlimitedTrialNudgeMaxAgeMinutes == 0 {
+		return DefaultUnlimitedTrialNudgeMaxAgeMinutes
+	}
+	return n.UnlimitedTrialNudgeMaxAgeMinutes
+}
+
+// UnlimitedTrialNudgePollOrDefault returns the configured poll interval in
+// minutes, or DefaultUnlimitedTrialNudgePollMinutes when unset (0).
+func (n NotificationsConfig) UnlimitedTrialNudgePollOrDefault() int {
+	if n.UnlimitedTrialNudgePollMinutes == 0 {
+		return DefaultUnlimitedTrialNudgePollMinutes
+	}
+	return n.UnlimitedTrialNudgePollMinutes
 }
 
 // MinUnsubscribeSecretBytes is the shortest accepted unsubscribe HMAC secret.
@@ -44,17 +84,20 @@ const MinUnsubscribeSecretBytes = 32
 
 func DefaultNotificationsConfig() NotificationsConfig {
 	return NotificationsConfig{
-		Enabled:                 false,
-		Provider:                "resend",
-		APIURL:                  "https://api.resend.com/emails",
-		From:                    "Malibu <hello@mail.malibu.tech>",
-		ReplyTo:                 "hello@malibu.tech",
-		PublicAPIBaseURL:        "https://api.malibu.tech",
-		SendHourUTC:             0,
-		SendMinuteUTC:           5,
-		MinTokensUsedYesterday:  500_000,
-		MaxConsecutiveUnengaged: 3,
-		RateLimitPerSec:         2,
+		Enabled:                          false,
+		Provider:                         "resend",
+		APIURL:                           "https://api.resend.com/emails",
+		From:                             "Malibu <hello@mail.malibu.tech>",
+		ReplyTo:                          "hello@malibu.tech",
+		PublicAPIBaseURL:                 "https://api.malibu.tech",
+		SendHourUTC:                      0,
+		SendMinuteUTC:                    5,
+		MinTokensUsedYesterday:           500_000,
+		MaxConsecutiveUnengaged:          3,
+		RateLimitPerSec:                  2,
+		UnlimitedTrialNudgeMinAgeMinutes: DefaultUnlimitedTrialNudgeMinAgeMinutes,
+		UnlimitedTrialNudgeMaxAgeMinutes: DefaultUnlimitedTrialNudgeMaxAgeMinutes,
+		UnlimitedTrialNudgePollMinutes:   DefaultUnlimitedTrialNudgePollMinutes,
 	}
 }
 
@@ -143,6 +186,20 @@ func (n NotificationsConfig) validate() error {
 	}
 	if n.MaxSendsPerRun < 0 {
 		return fmt.Errorf("notifications.max_sends_per_run must be 0 (no cap) or positive")
+	}
+	if !n.UnlimitedTrialNudgeDisabled {
+		minAge := n.UnlimitedTrialNudgeMinAgeOrDefault()
+		maxAge := n.UnlimitedTrialNudgeMaxAgeOrDefault()
+		poll := n.UnlimitedTrialNudgePollOrDefault()
+		if minAge < 5 || minAge >= 2880 {
+			return fmt.Errorf("notifications.unlimited_trial_nudge_min_age_minutes must be 5-2879")
+		}
+		if maxAge <= minAge || maxAge > 2880 {
+			return fmt.Errorf("notifications.unlimited_trial_nudge_max_age_minutes must exceed min_age and be at most 2880")
+		}
+		if poll < 1 || poll > 120 {
+			return fmt.Errorf("notifications.unlimited_trial_nudge_poll_minutes must be 1-120")
+		}
 	}
 	return nil
 }

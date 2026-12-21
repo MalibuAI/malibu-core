@@ -75,7 +75,7 @@ func (s *Server) SetReplicationFenced(fenced bool) {
 		s.replicationFence.drainCancel = nil
 	}
 	s.replicationFence.fenced.Store(fenced)
-	s.replicationFence.drained.Store(fenced)
+	s.replicationFence.drained.Store(false)
 	if s.replicationFence.hooks.SetFenced != nil {
 		s.replicationFence.hooks.SetFenced(fenced)
 	}
@@ -385,6 +385,10 @@ func (s *Server) handleAdminReplicationFence(w http.ResponseWriter, r *http.Requ
 			return
 		}
 		unsealed, quarantined, malformed, tornTails, err := s.JournalStatus()
+		if s.fenceEpoch() != myEpoch {
+			writeError(w, http.StatusConflict, "invalid_request_error", "replication_fence_aborted", "Replication fence was superseded or cleared while draining")
+			return
+		}
 		if err != nil {
 			slog.Warn("replication fence journal scan failed", "error", err)
 			s.writeFenceConflict(w, "journal_scan_failed", -1, 0, 0, 0)
@@ -404,7 +408,15 @@ func (s *Server) handleAdminReplicationFence(w http.ResponseWriter, r *http.Requ
 		if _, err := s.RecoverSettlementJournalFenced(drainCtx, 0); err != nil {
 			slog.Warn("replication fence journal recovery pass failed", "error", err)
 		}
+		if s.fenceEpoch() != myEpoch {
+			writeError(w, http.StatusConflict, "invalid_request_error", "replication_fence_aborted", "Replication fence was superseded or cleared while draining")
+			return
+		}
 		unsealed, quarantined, malformed, tornTails, err = s.JournalStatus()
+		if s.fenceEpoch() != myEpoch {
+			writeError(w, http.StatusConflict, "invalid_request_error", "replication_fence_aborted", "Replication fence was superseded or cleared while draining")
+			return
+		}
 		if err != nil {
 			slog.Warn("replication fence journal scan failed", "error", err)
 			s.writeFenceConflict(w, "journal_scan_failed", -1, 0, 0, 0)

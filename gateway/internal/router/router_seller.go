@@ -122,15 +122,17 @@ func (sr *sellerRouting) flush(ctx context.Context) error {
 	if sr.stopped || sr.ops == nil {
 		done := sr.done
 		sr.mu.Unlock()
-		if done == nil {
-			return nil
+		if done != nil {
+			select {
+			case <-done:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
 		}
-		select {
-		case <-done:
-			return nil
-		case <-ctx.Done():
-			return ctx.Err()
-		}
+		// Wait for any inline late write started after sr.stopped was set.
+		sr.lateMu.Lock()
+		sr.lateMu.Unlock()
+		return nil
 	}
 	done := make(chan struct{})
 	barrier := func() { close(done) }
@@ -150,12 +152,13 @@ func (sr *sellerRouting) flush(ctx context.Context) error {
 }
 
 // FlushSellerRouting waits for any queued seller order-book writes on the
-// currently active seller routing instance to drain.
+// currently configured seller routing instance to drain (even when the
+// seller_marketplace_off kill switch is active).
 func (s *Server) FlushSellerRouting(ctx context.Context) error {
-	if s == nil {
+	if s == nil || s.routerBackend == nil {
 		return nil
 	}
-	return s.activeSellerRouting().flush(ctx)
+	return s.routerBackend.sellerMarketplace().flush(ctx)
 }
 
 // noteNonStreamTimeout reports whether the offer hit the strike limit.

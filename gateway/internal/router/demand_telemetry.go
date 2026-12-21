@@ -782,6 +782,11 @@ func (s *Server) DrainDemandTelemetry(ctx context.Context) {
 }
 
 func (s *Server) pruneDemandTelemetryRetention(ctx context.Context, budget time.Duration) {
+	leave, ok := s.EnterBackgroundWriter()
+	if !ok {
+		return
+	}
+	defer leave()
 	retention := s.demandRetentionWindow()
 	now := s.now()
 	cutoff := now.Add(-retention)

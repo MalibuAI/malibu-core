@@ -364,9 +364,18 @@ func (s *Server) drainSettlementReconcileNudges() {
 		<-timer.C
 		timer.Stop()
 
+		leave, ok := s.EnterBackgroundWriter()
+		if !ok {
+			key := settlementReconcileNudgeKey(nudge.reservation)
+			s.settlementReconcileNudgeMu.Lock()
+			delete(s.settlementReconcileNudgeKeys, key)
+			s.settlementReconcileNudgeMu.Unlock()
+			continue
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		result, err := s.reconcileSettlementReservation(ctx, nudge.reservation)
 		cancel()
+		leave()
 		key := settlementReconcileNudgeKey(nudge.reservation)
 		retryableResult := err == nil && retryableSettlementReconcileNudgeResult(result)
 		if ((err != nil && retryableSettlementReconcileNudgeError(err)) || retryableResult) && nudge.attempt < maxSettlementReconcileNudgeAttempts {
@@ -458,43 +467,50 @@ func (s *Server) runSettlementReconcileCatchup() {
 		timeout = 10 * time.Second
 	}
 	for pass := 0; pass < maxSettlementReconcileOverflowCatchupPasses; pass++ {
-		listCtx, cancel := context.WithTimeout(context.Background(), timeout)
-		reservations, err := s.store.ListDueSettlementHeldReservations(listCtx, maxSettlementReconcileLimit, s.now())
-		cancel()
-		if err != nil {
-			slog.Warn("SPEC-022 settlement reconciler catch-up load failed", "error", err, "pass", pass+1)
-			return
-		}
-		if len(reservations) == 0 {
-			return
-		}
-		summary := SettlementReconcileSummary{Scanned: len(reservations)}
-		for _, reservation := range reservations {
-			ctx, cancel := context.WithTimeout(context.Background(), timeout)
-			result, err := s.reconcileSettlementReservation(ctx, reservation)
+		if !func() bool {
+			leave, ok := s.EnterBackgroundWriter()
+			if !ok {
+				return false
+			}
+			defer leave()
+			listCtx, cancel := context.WithTimeout(context.Background(), timeout)
+			reservations, err := s.store.ListDueSettlementHeldReservations(listCtx, maxSettlementReconcileLimit, s.now())
 			cancel()
 			if err != nil {
-				summary.Errors++
-				slog.Warn("SPEC-022 settlement reconciler catch-up reservation failed",
-					"request_id", reservation.RequestID,
-					"account_id", reservation.AccountID,
-					"error", err,
-				)
-				continue
+				slog.Warn("SPEC-022 settlement reconciler catch-up load failed", "error", err, "pass", pass+1)
+				return false
 			}
-			summary.applyResult(result)
-		}
-		slog.Info("SPEC-022 settlement reconciler catch-up completed",
-			"pass", pass+1,
-			"scanned", summary.Scanned,
-			"verified", summary.Verified,
-			"refunded", summary.Refunded,
-			"held", summary.Held,
-			"skipped", summary.Skipped,
-			"errors", summary.Errors,
-			"coordinator_404", summary.Coordinator404,
-		)
-		if len(reservations) < maxSettlementReconcileLimit {
+			if len(reservations) == 0 {
+				return false
+			}
+			summary := SettlementReconcileSummary{Scanned: len(reservations)}
+			for _, reservation := range reservations {
+				ctx, cancel := context.WithTimeout(context.Background(), timeout)
+				result, err := s.reconcileSettlementReservation(ctx, reservation)
+				cancel()
+				if err != nil {
+					summary.Errors++
+					slog.Warn("SPEC-022 settlement reconciler catch-up reservation failed",
+						"request_id", reservation.RequestID,
+						"account_id", reservation.AccountID,
+						"error", err,
+					)
+					continue
+				}
+				summary.applyResult(result)
+			}
+			slog.Info("SPEC-022 settlement reconciler catch-up completed",
+				"pass", pass+1,
+				"scanned", summary.Scanned,
+				"verified", summary.Verified,
+				"refunded", summary.Refunded,
+				"held", summary.Held,
+				"skipped", summary.Skipped,
+				"errors", summary.Errors,
+				"coordinator_404", summary.Coordinator404,
+			)
+			return len(reservations) >= maxSettlementReconcileLimit
+		}() {
 			return
 		}
 	}

@@ -90,14 +90,24 @@ func PromoteBatch(ctx context.Context, targets []PromoteTarget, dryRun bool) ([]
 			unlocks[i]()
 		}
 	}()
-	for _, t := range sorted {
+	for i, t := range sorted {
 		if t.DBPath == "" {
 			report.Failed = t.Name
+			for j, rem := range sorted {
+				if j != i {
+					report.Untouched = append(report.Untouched, rem.Name)
+				}
+			}
 			return nil, report, fmt.Errorf("replica: database path is required for %s", t.Name)
 		}
 		unlock, err := lockCopy(t.DBPath)
 		if err != nil {
 			report.Failed = t.Name
+			for j, rem := range sorted {
+				if j != i {
+					report.Untouched = append(report.Untouched, rem.Name)
+				}
+			}
 			return nil, report, fmt.Errorf("replica: lock %s (%s): %w", t.Name, t.DBPath, err)
 		}
 		unlocks = append(unlocks, unlock)
@@ -219,7 +229,7 @@ func promoteUnlocked(ctx context.Context, dbPath string, opts PromoteOptions) (P
 	recoveringDualMarker := false
 	var existingSource Identity
 	if _, err := os.Lstat(sourcePath); err == nil {
-		srcRaw, rerr := openAndReadRegular(sourcePath, maxMarkerFileBytes, 0)
+		srcRaw, rerr := openAndReadRegular(sourcePath, maxMarkerFileBytes, 0o600)
 		if rerr != nil {
 			return res, fmt.Errorf("replica: existing source identity %s unreadable: %w", sourcePath, rerr)
 		}
@@ -294,6 +304,16 @@ func promoteUnlocked(ctx context.Context, dbPath string, opts PromoteOptions) (P
 		return res, fmt.Errorf("replica: fsync database dir: %w", err)
 	}
 	return res, nil
+}
+
+// ReadCopyIdentity reads the source identity recorded in dbPath+".replica"
+// without following symlinks.
+func ReadCopyIdentity(dbPath string) (Identity, bool, error) {
+	raw, err := openAndReadRegular(dbPath+MarkerSuffix, maxMarkerFileBytes, 0)
+	if err != nil {
+		return Identity{}, false, err
+	}
+	return parseIdentity(raw)
 }
 
 func requireRegularFile(path string) error {

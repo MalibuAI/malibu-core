@@ -103,6 +103,19 @@ func runPromoteDBsWithCerts(ctx context.Context, dbs map[string]string, caddyDat
 			},
 		})
 	}
+	if caddyDataDir != "" {
+		if dryRun {
+			if err := replica.CheckCertsSwapClean(caddyDataDir); err != nil {
+				fmt.Fprintf(stderr, "promote preflight: certs dir check failed: %v\n", err)
+				return exitFailed
+			}
+		} else {
+			if err := replica.RecoverCertsSwap(caddyDataDir); err != nil {
+				fmt.Fprintf(stderr, "promote: recover certs swap dirs failed before DB commit: %v\n", err)
+				return exitFailed
+			}
+		}
+	}
 	results, report, err := replica.PromoteBatch(ctx, targets, dryRun)
 	outMap := make(map[string]replica.PromoteResult, len(results))
 	for i, r := range results {
@@ -124,12 +137,6 @@ func runPromoteDBsWithCerts(ctx context.Context, dbs map[string]string, caddyDat
 			}
 		}
 		return exitFailed
-	}
-	if !dryRun && caddyDataDir != "" {
-		if err := replica.RecoverCertsSwap(caddyDataDir); err != nil {
-			fmt.Fprintf(stderr, "promote: recover certs swap dirs failed: %v\n", err)
-			return exitFailed
-		}
 	}
 	if err := json.NewEncoder(stdout).Encode(promoteSummary{
 		OK:        true,
@@ -217,13 +224,16 @@ func fetchAndVerifyFencedManifest(
 		fmt.Fprintf(stderr, "sync-final refused (%s): certs parity mismatch (primary=%v standby=%v)\n", phase, manifest.CertsEnabled, wantCerts)
 		return manifest, false
 	}
-	if initialGens != nil {
-		for _, name := range names {
-			if manifest.Generations[name] != initialGens[name] {
-				fmt.Fprintf(stderr, "sync-final refused (%s): primary generation changed for %q (%q -> %q)\n",
-					phase, name, initialGens[name], manifest.Generations[name])
-				return manifest, false
-			}
+	for _, name := range names {
+		gen := strings.TrimSpace(manifest.Generations[name])
+		if gen == "" {
+			fmt.Fprintf(stderr, "sync-final refused (%s): primary omitted generation identity for %q\n", phase, name)
+			return manifest, false
+		}
+		if initialGens != nil && gen != initialGens[name] {
+			fmt.Fprintf(stderr, "sync-final refused (%s): primary generation changed for %q (%q -> %q)\n",
+				phase, name, initialGens[name], gen)
+			return manifest, false
 		}
 	}
 	return manifest, true
@@ -275,6 +285,12 @@ func runSyncFinalWithOpts(ctx context.Context, repl replicationOptions, dbs map[
 			return exitFailed
 		} else if !errors.Is(err, os.ErrNotExist) {
 			fmt.Fprintf(stderr, "sync-final: stat unverified flag for %s: %v\n", name, err)
+			return exitFailed
+		}
+		copyID, known, err := replica.ReadCopyIdentity(dbs[name])
+		if err != nil || !known || copyID.String() != initialGens[name] {
+			fmt.Fprintf(stderr, "sync-final: local copy identity for %s (%q, known=%v, err=%v) does not match pre-sync primary generation %q\n",
+				name, copyID.String(), known, err, initialGens[name])
 			return exitFailed
 		}
 		if _, ok := fetchAndVerifyFencedManifest(ctx, client, repl.PeerURL, names, wantCerts, initialGens, "post-"+name, stderr); !ok {

@@ -301,6 +301,13 @@ func TestPromoteBatchHoldsLocksAndReportsFailure(t *testing.T) {
 	if !errors.Is(err, ErrBusy) || report.Failed != "seller" || len(report.Promoted) != 0 {
 		t.Fatalf("unexpected PromoteBatch failure: err=%v report=%+v", err, report)
 	}
+	if len(report.Untouched) != 1 || report.Untouched[0] != "gateway" {
+		t.Fatalf("expected gateway in Untouched, got %+v", report)
+	}
+	id, known, err := ReadCopyIdentity(h1.dstPath)
+	if err != nil || !known || id != h1.sid {
+		t.Fatalf("ReadCopyIdentity mismatch: id=%+v known=%v err=%v want=%+v", id, known, err, h1.sid)
+	}
 }
 
 func TestFencedSourceBypassesHashRest(t *testing.T) {
@@ -421,5 +428,12 @@ func TestInstallCertBundlePairAtomicSwapLockAndRecovery(t *testing.T) {
 	}
 	if _, err := os.Lstat(olderPrev); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected older prev removed, got err=%v", err)
+	}
+
+	// RecoverCertsSwap rejects symlinked cleanRoot.
+	linkRoot := filepath.Join(t.TempDir(), "link-root")
+	check(t, os.Symlink(root, linkRoot))
+	if err := RecoverCertsSwap(linkRoot); err == nil {
+		t.Fatal("expected symlink rejection on RecoverCertsSwap root")
 	}
 }

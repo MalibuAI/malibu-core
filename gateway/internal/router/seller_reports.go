@@ -179,10 +179,17 @@ func (s *Server) handleSellerStolenKeyReport(w http.ResponseWriter, r *http.Requ
 		busy()
 		return
 	}
+	leaveBG, ok := s.EnterBackgroundWriter()
+	if !ok {
+		sm.reportWork.inFlight.Add(-1)
+		s.writeReplicationFenced(w, r)
+		return
+	}
 	sellerReportMetrics.received.Add(1)
 	writeJSON(w, http.StatusAccepted, map[string]any{"received": true})
 	sm.reportWork.wg.Add(1)
 	go func() {
+		defer leaveBG()
 		defer sm.reportWork.wg.Done()
 		defer sm.reportWork.inFlight.Add(-1)
 		defer recoverSellerReport("report")

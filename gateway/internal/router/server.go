@@ -181,6 +181,7 @@ type Server struct {
 	demandQueueDone                       chan struct{}
 	demandQueueClosed                     bool
 	demandDroppedTotal                    atomic.Uint64
+	journalRecoveryMu                     sync.Mutex
 	// modelSlots holds the limits.model_shared_concurrency slots, keyed by
 	// normalized model id.
 	modelSlotsMu      sync.Mutex
@@ -809,11 +810,16 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 		}
 		if stripped := stripInternalMacProviderHeaders(r.Header); len(stripped) > 0 {
 			slog.Warn("internal header injection stripped", "request_id", requestID, "headers", stripped)
-			if s.shouldPersistInternalHeaderAudit(r) {
-				_ = s.store.InsertAuditEvent(context.Background(), storage.AuditEvent{
-					EventID: mustID("audit"), RequestID: requestID, Actor: "public_ingress", Type: "internal_header_injection_stripped",
-					Payload: fmt.Sprintf(`{"headers":%q}`, strings.Join(stripped, ",")), CreatedAt: s.now(),
-				})
+			if leave, ok := s.EnterBackgroundWriter(); ok {
+				if s.shouldPersistInternalHeaderAudit(r) {
+					_ = s.store.InsertAuditEvent(context.Background(), storage.AuditEvent{
+						EventID: mustID("audit"), RequestID: requestID, Actor: "public_ingress", Type: "internal_header_injection_stripped",
+						Payload: fmt.Sprintf(`{"headers":%q}`, strings.Join(stripped, ",")), CreatedAt: s.now(),
+					})
+				} else {
+					unauthenticatedInternalProbes.Add(1)
+				}
+				leave()
 			} else {
 				unauthenticatedInternalProbes.Add(1)
 			}

@@ -226,4 +226,9 @@ func TestRunSyncFinalRequiresFencedAndDrained(t *testing.T) {
 	if ok {
 		t.Fatal("expected refusal when primary generation changed mid-sync")
 	}
+	// 7. Empty generation identity must be refused even on pre-sync.
+	genOverride.Store("")
+	if _, ok := fetchAndVerifyFencedManifest(context.Background(), peerID.Client(0), srv.URL, []string{"gateway"}, true, nil, "pre-sync", &errBuf); ok {
+		t.Fatal("expected refusal when primary omits generation identity")
+	}
 }

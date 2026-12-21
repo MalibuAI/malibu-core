@@ -481,6 +481,9 @@ func RecoverCertsSwap(caddyDataDir string) error {
 	if !filepath.IsAbs(cleanRoot) {
 		return fmt.Errorf("replica: cert root %q must be absolute", caddyDataDir)
 	}
+	if err := checkNoSymlinks(cleanRoot, ""); err != nil {
+		return err
+	}
 	certsRoot := filepath.Join(cleanRoot, filepath.FromSlash(CertsSubdir))
 	caddyDir := filepath.Dir(certsRoot)
 	if fi, err := os.Lstat(caddyDir); err != nil {
@@ -499,11 +502,76 @@ func RecoverCertsSwap(caddyDataDir string) error {
 	return recoverCertsSwapDirs(caddyDir, certsRoot)
 }
 
+// CheckCertsSwapClean checks (without modifying any files) that caddyDataDir
+// has no symlinked root/caddy directories or lock contention before promotion.
+func CheckCertsSwapClean(caddyDataDir string) error {
+	if strings.TrimSpace(caddyDataDir) == "" {
+		return nil
+	}
+	cleanRoot := filepath.Clean(caddyDataDir)
+	if !filepath.IsAbs(cleanRoot) {
+		return fmt.Errorf("replica: cert root %q must be absolute", caddyDataDir)
+	}
+	if err := checkNoSymlinks(cleanRoot, ""); err != nil {
+		return err
+	}
+	certsRoot := filepath.Join(cleanRoot, filepath.FromSlash(CertsSubdir))
+	caddyDir := filepath.Dir(certsRoot)
+	if fi, err := os.Lstat(caddyDir); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	} else if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+		return fmt.Errorf("replica: %s must be a real directory", caddyDir)
+	}
+	unlock, err := lockCerts(caddyDir, filepath.Base(certsRoot))
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	base := filepath.Base(certsRoot)
+	entries, err := os.ReadDir(caddyDir)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		name := e.Name()
+		if !strings.HasPrefix(name, base+".staging-") && !strings.HasPrefix(name, base+".prev-") {
+			continue
+		}
+		full := filepath.Join(caddyDir, name)
+		fi, lerr := os.Lstat(full)
+		if errors.Is(lerr, os.ErrNotExist) {
+			continue
+		}
+		if lerr != nil {
+			return lerr
+		}
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("replica: symlink refused at %s", full)
+		}
+		if strings.HasPrefix(name, base+".prev-") && !fi.IsDir() {
+			return fmt.Errorf("replica: %s must be a real directory", full)
+		}
+	}
+	return nil
+}
+
 func lockCerts(caddyDir, certsBase string) (func(), error) {
 	lockPath := filepath.Join(caddyDir, certsBase+".lock")
-	f, err := os.OpenFile(lockPath, os.O_RDWR|os.O_CREATE|syscall.O_NOFOLLOW, 0o600)
+	f, err := os.OpenFile(lockPath, os.O_RDWR|os.O_CREATE|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0o600)
 	if err != nil {
 		return nil, err
+	}
+	fi, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		_ = f.Close()
+		return nil, fmt.Errorf("replica: lock file %s must be a regular file", lockPath)
 	}
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		_ = f.Close()

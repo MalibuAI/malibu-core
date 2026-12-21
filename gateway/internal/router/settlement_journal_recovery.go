@@ -117,6 +117,10 @@ func (s *Server) recoverSettlementJournal(ctx context.Context, limit int, startu
 }
 
 func (s *Server) recoverSettlementJournalIn(ctx context.Context, j SettlementJournal, limit int, startup, peer, fenced bool) (SettlementJournalRecoverySummary, error) {
+	if !peer {
+		s.journalRecoveryMu.Lock()
+		defer s.journalRecoveryMu.Unlock()
+	}
 	if limit <= 0 {
 		limit = defaultSettlementJournalRecoveryLimit
 	}

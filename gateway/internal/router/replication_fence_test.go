@@ -298,4 +298,17 @@ func TestReplicationUnfenceAbortsActiveDrainImmediately(t *testing.T) {
 	if err := srv.FlushSellerRouting(context.Background()); err != nil {
 		t.Fatalf("FlushSellerRouting failed: %v", err)
 	}
+
+	// FlushSellerRouting still drains even when kill_switch.seller_marketplace_off is true.
+	srv.mu.Lock()
+	srv.cfg.KillSwitch.SellerMarketplaceOff = true
+	srv.mu.Unlock()
+	if err := srv.FlushSellerRouting(context.Background()); err != nil {
+		t.Fatalf("FlushSellerRouting with kill switch failed: %v", err)
+	}
+
+	// pruneDemandTelemetryRetention is skipped cleanly while fenced.
+	srv.SetReplicationFenced(true)
+	srv.pruneDemandTelemetryRetention(context.Background(), time.Second)
+	srv.SetReplicationFenced(false)
 }

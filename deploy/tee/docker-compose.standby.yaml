@@ -17,7 +17,10 @@
 #   - Uses subnet 172.30.251.0/29 (distinct from prod's 172.30.250.0/29) so
 #     switching a replicated CVM from prod to standby never hits pool overlap.
 #   - netns mounts peer-key:/run/malibu-peer:ro so the tmpfs seed stays pinned
-#     after one-shot peer-key-init exits.
+#     after one-shot peer-key-init exits (restart: true propagates netns
+#     recreates through peer-key-init -> gateway; after a full CVM reboot or
+#     simultaneous netns+gateway stop, re-run `docker compose up` to repopulate
+#     the tmpfs seed).
 #   - Replicates gateway.db, seller-market.db, and C1 Caddy TLS storage from
 #     the primary over peer mTLS.
 
@@ -329,8 +332,10 @@ services:
         restart: true
       peer-key-init:
         condition: service_completed_successfully
+        restart: true
       netns:
         condition: service_started
+        restart: true
     network_mode: service:netns
     stop_grace_period: 75s
     environment:
@@ -400,6 +405,7 @@ services:
     depends_on:
       netns:
         condition: service_started
+        restart: true
     network_mode: none
     environment:
       MACPROVIDER_DSTACK_SOCKET: /var/run/dstack.sock

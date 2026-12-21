@@ -1403,7 +1403,7 @@ class StandbyComposeTest(unittest.TestCase):
                 "    read_only: true\n    cap_drop:\n      - ALL\n    ipc: private\n    pids_limit: 8",
             ),
             "missing peer-key-init depends_on netns": base.replace(
-                "    command: [\"-peer-key-init\"]\n    depends_on:\n      netns:\n        condition: service_started\n    network_mode: none",
+                "    command: [\"-peer-key-init\"]\n    depends_on:\n      netns:\n        condition: service_started\n        restart: true\n    network_mode: none",
                 "    command: [\"-peer-key-init\"]\n    network_mode: none",
             ),
             "prod subnet overlap": base.replace("172.30.251.0/29", "172.30.250.0/29"),
@@ -1413,6 +1413,61 @@ class StandbyComposeTest(unittest.TestCase):
             with self.subTest(label):
                 self.assertNotEqual(mutated, base)
                 self.assertTrue(self._errs(mutated), label)
+
+    def test_standby_semantic_errors_not_masked_by_hash(self) -> None:
+        base = ctc.DEFAULT_STANDBY_COMPOSE.read_text()
+        cases = {
+            "netns peer-key pin": (
+                base.replace(
+                    "    volumes:\n      - peer-key:/run/malibu-peer:ro\n    read_only: true\n    cap_drop:\n      - ALL\n    ipc: private\n    pids_limit: 8",
+                    "    read_only: true\n    cap_drop:\n      - ALL\n    ipc: private\n    pids_limit: 8",
+                ),
+                "netns must mount peer-key:/run/malibu-peer:ro",
+            ),
+            "peer-key-init depends_on restart": (
+                base.replace(
+                    "    command: [\"-peer-key-init\"]\n    depends_on:\n      netns:\n        condition: service_started\n        restart: true\n",
+                    "    command: [\"-peer-key-init\"]\n    depends_on:\n      netns:\n        condition: service_started\n",
+                ),
+                "peer-key-init must depend on netns (service_started, restart: true)",
+            ),
+            "gateway depends_on restart": (
+                base.replace(
+                    "      peer-key-init:\n        condition: service_completed_successfully\n        restart: true\n",
+                    "      peer-key-init:\n        condition: service_completed_successfully\n",
+                ),
+                "gateway must depend on config-init, peer-key-init, and netns with restart: true",
+            ),
+            "standby subnet overlap": (
+                base.replace("172.30.251.0/29", "172.30.250.0/29"),
+                "networks must be exactly",
+            ),
+            "standby listen ip": (
+                base.replace('MACPROVIDER_GATEWAY_STANDBY_LISTEN: "172.30.251.3:9443"', 'MACPROVIDER_GATEWAY_STANDBY_LISTEN: "172.30.250.3:9443"'),
+                "MACPROVIDER_GATEWAY_STANDBY_LISTEN=172.30.251.3:9443",
+            ),
+            "standby caddy readyz ip": (
+                base.replace("http://172.30.251.3:9443/readyz", "http://172.30.250.3:9443/readyz"),
+                "caddy must wait on standby /readyz",
+            ),
+            "standby gw template listen": (
+                base.replace("      bind_address: 172.30.251.3\n", "      bind_address: 172.30.250.3\n"),
+                "gateway_yaml.listen must be",
+            ),
+            "standby gw template proxy": (
+                base.replace("        - 172.30.251.2/32\n", "        - 172.30.250.2/32\n"),
+                "gateway_yaml.proxy.trusted_cidrs must be",
+            ),
+            "peer-key trailing override": (
+                base.replace("o: \"size=1m,mode=0700,uid=65532,gid=65532\"", "o: \"size=1m,mode=0700,uid=65532,gid=65532,mode=0777\""),
+                "exact driver_opts.o",
+            ),
+        }
+        for label, (mutated, needle) in cases.items():
+            with self.subTest(label):
+                self.assertNotEqual(mutated, base)
+                errs = self._errs(mutated)
+                self.assertTrue(any(needle in e for e in errs), f"{label}: expected {needle!r} in {errs}")
 
     def test_prod_rejects_extra_netns_port(self) -> None:
         base = ctc.DEFAULT_PROD_COMPOSE.read_text()

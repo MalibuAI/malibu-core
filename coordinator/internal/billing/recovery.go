@@ -22,29 +22,45 @@ type RecoverInput struct {
 }
 
 const (
-	recoverLedgerBatchRows = 128
-	recoverLedgerLeaseTTL  = 15 * time.Second
+	recoverLedgerBatchRows          = 128
+	recoverLedgerLeaseTTL           = 15 * time.Second
+	recoverLedgerFailUpdateAttempts = 3
 )
 
 var (
 	ErrRecoveryInProgress = errors.New("ledger recovery already in progress")
 
 	// recoverLedgerBatchBudget bounds the run claim, each recovery batch and
-	// the failure write. It is a var only so -race test builds can widen it
-	// (recovery_race_test.go); production never writes it.
+	// each failure-marking attempt. It is a var only so -race test builds can
+	// widen it (recovery_race_test.go); production never writes it.
 	recoverLedgerBatchBudget = 2 * time.Second
 
-	recoverLedgerAfterClaimForTest func()
-	recoverLedgerAfterBatchForTest func(phase string, rows int, cursor int64) error
+	// recoverLedgerCheckpointBatches bounds how many consecutive clean batches
+	// may skip a write transaction before a durable cursor/lease checkpoint is
+	// forced.
+	recoverLedgerCheckpointBatches = 8
+
+	// recoverLedgerBatchYield pauses cooperatively between recovery batches so
+	// background scans do not starve live SQLite writers.
+	recoverLedgerBatchYield = 25 * time.Millisecond
+
+	// recoverLedgerFailRetryBackoff spaces bounded retries of the deferred
+	// status='failed' update when SQLite is transiently contended.
+	recoverLedgerFailRetryBackoff = 100 * time.Millisecond
+
+	recoverLedgerAfterClaimForTest    func()
+	recoverLedgerAfterBatchForTest    func(phase string, rows int, cursor int64) error
+	recoverLedgerBeforeWriteTxForTest func(phase string, checkpointOnly bool) error
 )
 
 type recoveryRun struct {
-	id            int64
-	owner         string
-	phase         string
-	orphanCursor  recoveryCursor
-	requestCursor recoveryCursor
-	stats         recoveryStats
+	id             int64
+	owner          string
+	phase          string
+	orphanCursor   recoveryCursor
+	requestCursor  recoveryCursor
+	stats          recoveryStats
+	leaseExpiresAt time.Time
 }
 
 type recoveryCursor struct {
@@ -84,23 +100,13 @@ func (s *Store) RecoverLedger(ctx context.Context, in RecoverInput) (retErr erro
 		if retErr == nil {
 			return
 		}
-		failCtx, cancelFail := context.WithTimeout(context.Background(), recoverLedgerBatchBudget)
-		defer cancelFail()
-		_, _ = s.db.ExecContext(failCtx, `
-UPDATE ledger_reconciliation_runs
-   SET status = 'failed', error = ?, finished_at_utc = ?,
-       recovery_lease_owner = NULL, recovery_lease_expires_at_utc = NULL
- WHERE id = ? AND recovery_lease_owner = ? AND status = 'running'`,
-			retErr.Error(),
-			time.Now().UTC().Format(time.RFC3339Nano),
-			run.id,
-			run.owner,
-		)
+		s.markRecoveryRunFailed(run, retErr)
 	}()
 	if recoverLedgerAfterClaimForTest != nil {
 		recoverLedgerAfterClaimForTest()
 	}
 
+	orphanUncheckpointed := 0
 	for run.phase == "orphan" {
 		batchCtx, cancel := context.WithTimeout(ctx, recoverLedgerBatchBudget)
 		ids, next, hasMore, err := s.nextRecoveryIDs(batchCtx, "ledger_request_credits", "ts_utc", run.orphanCursor, in)
@@ -108,13 +114,32 @@ UPDATE ledger_reconciliation_runs
 			cancel()
 			return err
 		}
-		affected, err := s.recoverOrphanBatch(batchCtx, in, run, ids, next, hasMore)
-		cancel()
+		candidates, err := s.findOrphanCandidatesReadOnly(batchCtx, ids)
 		if err != nil {
+			cancel()
 			return err
 		}
+		checkpointDue := len(candidates) > 0 || !hasMore || orphanUncheckpointed+1 >= recoverLedgerCheckpointBatches || recoveryLeaseNeedsRenew(run.leaseExpiresAt)
+		if checkpointDue {
+			if recoverLedgerBeforeWriteTxForTest != nil {
+				if err := recoverLedgerBeforeWriteTxForTest("orphan", len(candidates) == 0); err != nil {
+					cancel()
+					return err
+				}
+			}
+			affected, leaseExpiresAt, err := s.recoverOrphanBatch(batchCtx, in, run, candidates, next, hasMore)
+			cancel()
+			if err != nil {
+				return err
+			}
+			run.stats.quarantined += affected
+			run.leaseExpiresAt = leaseExpiresAt
+			orphanUncheckpointed = 0
+		} else {
+			cancel()
+			orphanUncheckpointed++
+		}
 		run.orphanCursor = next
-		run.stats.quarantined += affected
 		if !hasMore {
 			run.phase = "request"
 		}
@@ -123,8 +148,15 @@ UPDATE ledger_reconciliation_runs
 				return err
 			}
 		}
+		if hasMore || run.phase == "request" {
+			if err := waitRecoveryBatchYield(ctx); err != nil {
+				return err
+			}
+		}
 	}
 
+	var pendingStats recoveryStats
+	requestUncheckpointed := 0
 	for run.phase == "request" {
 		batchCtx, cancel := context.WithTimeout(ctx, recoverLedgerBatchBudget)
 		ids, next, hasMore, err := s.nextRecoveryIDs(batchCtx, "request_log", "ts_utc", run.requestCursor, in)
@@ -132,17 +164,56 @@ UPDATE ledger_reconciliation_runs
 			cancel()
 			return err
 		}
-		poolAttested, err := s.recoveryPoolAttestedRoutes(batchCtx, ids)
-		if err == nil {
-			var stats recoveryStats
-			stats, err = s.recoverLedgerRequestBatch(batchCtx, in, ids, next, poolAttested, run, hasMore)
-			if err == nil {
-				run.stats = run.stats.add(stats)
-			}
-		}
-		cancel()
+		prefilterStats, needsWrite, err := s.prefilterLedgerRequestBatch(batchCtx, in, ids)
 		if err != nil {
+			cancel()
 			return err
+		}
+		if needsWrite {
+			poolAttested, err := s.recoveryPoolAttestedRoutes(batchCtx, ids)
+			if err != nil {
+				cancel()
+				return err
+			}
+			if recoverLedgerBeforeWriteTxForTest != nil {
+				if err := recoverLedgerBeforeWriteTxForTest("request", false); err != nil {
+					cancel()
+					return err
+				}
+			}
+			stats, leaseExpiresAt, err := s.recoverLedgerRequestBatch(batchCtx, in, ids, next, poolAttested, run, pendingStats, hasMore)
+			cancel()
+			if err != nil {
+				return err
+			}
+			run.stats = run.stats.add(pendingStats).add(stats)
+			run.leaseExpiresAt = leaseExpiresAt
+			pendingStats = recoveryStats{}
+			requestUncheckpointed = 0
+		} else {
+			batchPending := pendingStats.add(prefilterStats)
+			checkpointDue := !hasMore || requestUncheckpointed+1 >= recoverLedgerCheckpointBatches || recoveryLeaseNeedsRenew(run.leaseExpiresAt)
+			if checkpointDue {
+				if recoverLedgerBeforeWriteTxForTest != nil {
+					if err := recoverLedgerBeforeWriteTxForTest("request", true); err != nil {
+						cancel()
+						return err
+					}
+				}
+				leaseExpiresAt, err := s.checkpointRecoveryRequestTx(batchCtx, run, batchPending, next, hasMore)
+				cancel()
+				if err != nil {
+					return err
+				}
+				run.stats = run.stats.add(batchPending)
+				run.leaseExpiresAt = leaseExpiresAt
+				pendingStats = recoveryStats{}
+				requestUncheckpointed = 0
+			} else {
+				cancel()
+				pendingStats = batchPending
+				requestUncheckpointed++
+			}
 		}
 		run.requestCursor = next
 		if !hasMore {
@@ -150,6 +221,11 @@ UPDATE ledger_reconciliation_runs
 		}
 		if recoverLedgerAfterBatchForTest != nil {
 			if err := recoverLedgerAfterBatchForTest("request", len(ids), run.requestCursor.id); err != nil {
+				return err
+			}
+		}
+		if hasMore {
+			if err := waitRecoveryBatchYield(ctx); err != nil {
 				return err
 			}
 		}
@@ -162,6 +238,61 @@ UPDATE ledger_reconciliation_runs
 	return nil
 }
 
+func recoveryLeaseNeedsRenew(leaseExpiresAt time.Time) bool {
+	if leaseExpiresAt.IsZero() {
+		return true
+	}
+	margin := recoverLedgerLeaseTTL / 2
+	if recoverLedgerBatchBudget > margin {
+		margin = recoverLedgerBatchBudget
+	}
+	return time.Until(leaseExpiresAt) <= margin
+}
+
+func waitRecoveryBatchYield(ctx context.Context) error {
+	if recoverLedgerBatchYield <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(recoverLedgerBatchYield)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func (s *Store) markRecoveryRunFailed(run recoveryRun, cause error) {
+	if cause == nil {
+		return
+	}
+	errMsg := cause.Error()
+	for attempt := 0; attempt < recoverLedgerFailUpdateAttempts; attempt++ {
+		if attempt > 0 && recoverLedgerFailRetryBackoff > 0 {
+			backoff := recoverLedgerFailRetryBackoff * time.Duration(attempt)
+			timer := time.NewTimer(backoff)
+			<-timer.C
+			timer.Stop()
+		}
+		failCtx, cancelFail := context.WithTimeout(context.Background(), recoverLedgerBatchBudget)
+		_, err := s.db.ExecContext(failCtx, `
+UPDATE ledger_reconciliation_runs
+   SET status = 'failed', error = ?, finished_at_utc = ?,
+       recovery_lease_owner = NULL, recovery_lease_expires_at_utc = NULL
+ WHERE id = ? AND recovery_lease_owner = ? AND status = 'running'`,
+			errMsg,
+			time.Now().UTC().Format(time.RFC3339Nano),
+			run.id,
+			run.owner,
+		)
+		cancelFail()
+		if err == nil {
+			return
+		}
+	}
+}
+
 func (s *Store) acquireRecoveryRun(ctx context.Context, in RecoverInput) (recoveryRun, RecoverInput, error) {
 	ownerBytes := make([]byte, 16)
 	if _, err := rand.Read(ownerBytes); err != nil {
@@ -169,7 +300,8 @@ func (s *Store) acquireRecoveryRun(ctx context.Context, in RecoverInput) (recove
 	}
 	owner := hex.EncodeToString(ownerBytes)
 	now := time.Now().UTC()
-	leaseExpires := now.Add(recoverLedgerLeaseTTL).Format(time.RFC3339Nano)
+	leaseExpiresAt := now.Add(recoverLedgerLeaseTTL)
+	leaseExpires := leaseExpiresAt.Format(time.RFC3339Nano)
 	var run recoveryRun
 	err := sqliteutil.Transact(ctx, s.db, func(ctx context.Context, conn *sql.Conn) error {
 		var activeID int64
@@ -238,6 +370,7 @@ UPDATE ledger_reconciliation_runs
 				return ErrRecoveryInProgress
 			}
 			run.owner = owner
+			run.leaseExpiresAt = leaseExpiresAt
 			return nil
 		}
 
@@ -266,6 +399,7 @@ INSERT INTO ledger_reconciliation_runs (
 		run.phase = "orphan"
 		run.orphanCursor.tsUTC = fromUTC
 		run.requestCursor.tsUTC = fromUTC
+		run.leaseExpiresAt = leaseExpiresAt
 		return nil
 	})
 	return run, in, err
@@ -296,7 +430,7 @@ func (s *Store) nextRecoveryIDs(ctx context.Context, table, timeColumn string, c
 	}
 	query := `SELECT id, ` + timeColumn + ` FROM ` + table + ` INDEXED BY ` + index +
 		` WHERE ` + sqliteTimeRange(timeColumn) + ` AND (` + timeColumn + `, id) > (?, ?) ORDER BY ` + timeColumn + `, id LIMIT ?`
-	rows, err := s.db.QueryContext(ctx, query, sqliteTimeText(in.ScanFrom), sqliteTimeText(in.ScanTo), cursor.tsUTC, cursor.id, recoverLedgerBatchRows+1)
+	rows, err := s.reader().QueryContext(ctx, query, sqliteTimeText(in.ScanFrom), sqliteTimeText(in.ScanTo), cursor.tsUTC, cursor.id, recoverLedgerBatchRows+1)
 	if err != nil {
 		return nil, cursor, false, err
 	}
@@ -338,29 +472,13 @@ func recoveryIDClause(ids []int64) (string, []any) {
 	return strings.Join(placeholders, ","), args
 }
 
-func (s *Store) recoverOrphanBatch(ctx context.Context, in RecoverInput, run recoveryRun, ids []int64, next recoveryCursor, hasMore bool) (int64, error) {
-	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: false})
-	if err != nil {
-		return 0, err
-	}
-	defer func() { _ = tx.Rollback() }()
-	if err := verifyRecoveryLeaseTx(ctx, tx, run); err != nil {
-		return 0, err
-	}
-	now := time.Now().UTC()
-	clause, args := recoveryIDClause(ids)
-	updateArgs := []any{now.Format(time.RFC3339Nano)}
-	updateArgs = append(updateArgs, args...)
-	orphanRes, err := tx.ExecContext(ctx, `
-UPDATE ledger_request_credits
-   SET quarantined = 1,
-       quarantine_reason = COALESCE(quarantine_reason, 'missing_request_log'),
-       updated_at_utc = ?
+func orphanCandidatePredicateSQL(clause string) string {
+	return `
  WHERE quarantined = 0
    AND settled = 0
    AND settlement_id IS NULL
-   AND id IN (`+clause+`)
-	AND NOT EXISTS (
+   AND id IN (` + clause + `)
+   AND NOT EXISTS (
        SELECT 1
          FROM request_log rl
          JOIN ledger_provider_identity_snapshots lpis
@@ -369,14 +487,67 @@ UPDATE ledger_request_credits
           AND lpis.attempt_n = ledger_request_credits.attempt_n
           AND lpis.provider_id = ledger_request_credits.provider_id
         WHERE rl.request_id = ledger_request_credits.request_id
-          AND `+requestLogAttemptOrdinalSQL("rl")+` = ledger_request_credits.attempt_n
-	)`, updateArgs...)
-	if err != nil {
-		return 0, err
+          AND ` + requestLogAttemptOrdinalSQL("rl") + ` = ledger_request_credits.attempt_n
+   )`
+}
+
+func (s *Store) findOrphanCandidatesReadOnly(ctx context.Context, ids []int64) ([]int64, error) {
+	if len(ids) == 0 {
+		return nil, nil
 	}
-	affected, err := orphanRes.RowsAffected()
+	tx, err := s.reader().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
-		return 0, err
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	clause, args := recoveryIDClause(ids)
+	rows, err := tx.QueryContext(ctx, `SELECT id FROM ledger_request_credits`+orphanCandidatePredicateSQL(clause), args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var candidates []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		candidates = append(candidates, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return candidates, nil
+}
+
+func (s *Store) recoverOrphanBatch(ctx context.Context, in RecoverInput, run recoveryRun, candidates []int64, next recoveryCursor, hasMore bool) (int64, time.Time, error) {
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: false})
+	if err != nil {
+		return 0, time.Time{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := verifyRecoveryLeaseTx(ctx, tx, run); err != nil {
+		return 0, time.Time{}, err
+	}
+	now := time.Now().UTC()
+	leaseExpiresAt := now.Add(recoverLedgerLeaseTTL)
+	var affected int64
+	if len(candidates) > 0 {
+		clause, args := recoveryIDClause(candidates)
+		updateArgs := []any{now.Format(time.RFC3339Nano)}
+		updateArgs = append(updateArgs, args...)
+		orphanRes, err := tx.ExecContext(ctx, `
+UPDATE ledger_request_credits
+   SET quarantined = 1,
+       quarantine_reason = COALESCE(quarantine_reason, 'missing_request_log'),
+       updated_at_utc = ?`+orphanCandidatePredicateSQL(clause), updateArgs...)
+		if err != nil {
+			return 0, time.Time{}, err
+		}
+		affected, err = orphanRes.RowsAffected()
+		if err != nil {
+			return 0, time.Time{}, err
+		}
 	}
 	phase := "orphan"
 	if !hasMore {
@@ -388,50 +559,58 @@ UPDATE ledger_reconciliation_runs
        orphan_credit_rows_quarantined=?, recovery_lease_expires_at_utc=?
  WHERE id=? AND recovery_lease_owner=? AND status='running'`,
 		phase, next.tsUTC, next.id, run.stats.quarantined+affected,
-		now.Add(recoverLedgerLeaseTTL).Format(time.RFC3339Nano), run.id, run.owner)
+		leaseExpiresAt.Format(time.RFC3339Nano), run.id, run.owner)
 	if err != nil {
-		return 0, err
+		return 0, time.Time{}, err
 	}
 	if err := requireRecoveryLeaseUpdate(res); err != nil {
-		return 0, err
+		return 0, time.Time{}, err
 	}
 	if err := tx.Commit(); err != nil {
-		return 0, err
+		return 0, time.Time{}, err
 	}
-	return affected, nil
+	return affected, leaseExpiresAt, nil
 }
 
-func (s *Store) recoverLedgerRequestBatch(ctx context.Context, in RecoverInput, ids []int64, next recoveryCursor, poolAttested map[SettlementReceiptIdentity]recoveryPoolAttestation, run recoveryRun, hasMore bool) (recoveryStats, error) {
-	// SPEC-022-R012.3 and the R006 label are decided before the transaction
-	// opens: the durable pool authority reads this same database.
-	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: false})
-	if err != nil {
-		return recoveryStats{}, err
+type recoveryRequestRow struct {
+	rlID                         int64
+	tsText                       string
+	requestID                    string
+	accountID                    sql.NullString
+	model                        string
+	assignedID                   string
+	prompt                       sql.NullInt64
+	cached                       sql.NullInt64
+	completion                   sql.NullInt64
+	estimated                    sql.NullInt64
+	status                       int
+	stream                       int
+	errorCode                    sql.NullString
+	cacheQuarantineReason        sql.NullString
+	retried                      int
+	privacyMode                  string
+	privacyOutcome               string
+	positiveVerificationExcluded int
+	rewardsExcluded              int
+	attemptN                     int
+}
+
+// SPEC-002 v1.5.0 / issue #211 money-path defense-in-depth: the
+// orphan-detection subquery and the `prior` / `same` counts scope by
+// (account_id, request_id) using SQLite `IS` semantics so all three
+// reconciliation sites (hotpath.go, this file, endpoints.go admin
+// reconcile) compute the same attempt ordinal. Note that rl.request_id is
+// coordinator-internal (server-minted UUID v4); the buyer-supplied collision
+// class lives on external_request_id and is addressed by the composite
+// (account_id, external_request_id) reconciliation key. NULL-account_id
+// legacy rows cluster with NULL-account_id rows only — backwards-compatible
+// with pre-v1.5.0 single-account behavior.
+func queryRecoveryRequestRows(ctx context.Context, q settlementReceiptCreditSyncDB, ids []int64) ([]recoveryRequestRow, error) {
+	if len(ids) == 0 {
+		return nil, nil
 	}
-	defer func() { _ = tx.Rollback() }()
-	if err := verifyRecoveryLeaseTx(ctx, tx, run); err != nil {
-		return recoveryStats{}, err
-	}
-	nowTime := time.Now().UTC()
-	now := nowTime.Format(time.RFC3339Nano)
-	// SPEC-002 v1.5.0 / issue #211 money-path defense-in-depth: the
-	// orphan-detection subquery and the `prior` / `same` counts below
-	// scope by (account_id, request_id) using SQLite `IS` semantics
-	// so all three reconciliation sites (hotpath.go, this file,
-	// endpoints.go admin reconcile) compute the same attempt ordinal.
-	// Note that rl.request_id is coordinator-internal (server-minted
-	// UUID v4); the buyer-supplied collision class lives on
-	// external_request_id and is addressed by the composite
-	// (account_id, external_request_id) reconciliation key. This
-	// scoping is defense-in-depth: should the same internal
-	// request_id ever recur across accounts (UUID collision,
-	// retry-loop bug, future schema change), each account's
-	// attempts are derived within its own scope rather than
-	// misclassified as cross-account retries. NULL-account_id
-	// legacy rows cluster with NULL-account_id rows only —
-	// backwards-compatible with pre-v1.5.0 single-account behavior.
 	clause, queryArgs := recoveryIDClause(ids)
-	rows, err := tx.QueryContext(ctx, `
+	rows, err := q.QueryContext(ctx, `
 SELECT rl.id, rl.ts_utc, rl.request_id, rl.account_id, rl.model, rl.provider_assigned_id,
        rl.prompt_tokens, rl.cached_prompt_tokens, rl.completion_tokens, rl.estimated_completion_tokens,
        rl.status, rl.stream, rl.error_code, rl.cache_quarantine_reason,
@@ -448,326 +627,233 @@ SELECT rl.id, rl.ts_utc, rl.request_id, rl.account_id, rl.model, rl.provider_ass
 	   AND rl.status != 503
 	 ORDER BY rl.ts_utc, rl.id`, queryArgs...)
 	if err != nil {
-		return recoveryStats{}, err
+		return nil, err
 	}
 	defer rows.Close()
-	scanned, created, quarantined := int64(0), int64(0), int64(0)
-	buyerEquivalent, providerGross := int64(0), int64(0)
+	out := make([]recoveryRequestRow, 0, len(ids))
 	for rows.Next() {
-		var rlID int64
-		var tsText, requestID, model, assignedID string
-		var accountID, errorCode, cacheQuarantineReason sql.NullString
-		var prompt, cached, completion, estimated sql.NullInt64
-		var privacyMode, privacyOutcome string
-		var status, stream, retried, positiveVerificationExcluded, rewardsExcluded, attemptN int
-		if err := rows.Scan(&rlID, &tsText, &requestID, &accountID, &model, &assignedID, &prompt, &cached, &completion, &estimated, &status, &stream, &errorCode, &cacheQuarantineReason, &retried, &privacyMode, &privacyOutcome, &positiveVerificationExcluded, &rewardsExcluded, &attemptN); err != nil {
-			return recoveryStats{}, err
+		var r recoveryRequestRow
+		if err := rows.Scan(
+			&r.rlID, &r.tsText, &r.requestID, &r.accountID, &r.model, &r.assignedID,
+			&r.prompt, &r.cached, &r.completion, &r.estimated,
+			&r.status, &r.stream, &r.errorCode, &r.cacheQuarantineReason,
+			&r.retried, &r.privacyMode, &r.privacyOutcome,
+			&r.positiveVerificationExcluded, &r.rewardsExcluded, &r.attemptN,
+		); err != nil {
+			return nil, err
 		}
-		scanned++
-		ts, err := time.Parse(time.RFC3339Nano, tsText)
-		if err != nil {
-			// Unparseable ts_utc must not select a rate-card snapshot from
-			// wall-clock now — that is nondeterministic across recovery runs.
-			affected, qErr := quarantineExistingLedgerForRequestAttemptTx(ctx, tx, requestID, attemptN, assignedID, "unparseable_ts_utc", now)
-			if qErr != nil {
-				return recoveryStats{}, qErr
-			}
-			if affected == 0 {
-				exists, existsErr := ledgerRowExistsForRequestAttemptTx(ctx, tx, requestID, attemptN, assignedID)
-				if existsErr != nil {
-					return recoveryStats{}, existsErr
-				}
-				if !exists {
-					if insErr := insertQuarantineTx(ctx, tx, requestID, attemptN, unresolvedProviderID(assignedID), assignedID, time.Unix(0, 0).UTC(), model, status, stream == 1, nil, nil, nil, errorCode.String, in.Source, "unparseable_ts_utc", now); insErr != nil {
-						return recoveryStats{}, insErr
-					}
-					quarantined++
-				}
-			}
-			quarantined += affected
-			continue
-		}
-		invalidReason := ""
-		if invalidRecoveryToken(prompt) || invalidRecoveryEstimate(estimated) || invalidRecoveryCompletion(completion, estimated) {
-			invalidReason = "invalid_usage_tokens"
-		} else if invalidRecoveryCached(prompt, cached) {
-			invalidReason = "invalid_cached_prompt_tokens"
-		}
-		if invalidReason != "" {
-			affected, err := quarantineExistingLedgerForRequestAttemptTx(ctx, tx, requestID, attemptN, assignedID, invalidReason, now)
-			if err != nil {
-				return recoveryStats{}, err
-			}
-			if affected == 0 {
-				exists, err := ledgerRowExistsForRequestAttemptTx(ctx, tx, requestID, attemptN, assignedID)
-				if err != nil {
-					return recoveryStats{}, err
-				}
-				if !exists {
-					if err := insertQuarantineTx(ctx, tx, requestID, attemptN, unresolvedProviderID(assignedID), assignedID, ts, model, status, stream == 1, nil, nil, nil, errorCode.String, in.Source, invalidReason, now); err != nil {
-						return recoveryStats{}, err
-					}
-					quarantined++
-				}
-			}
-			quarantined += affected
-			continue
-		}
-		// SPEC-005 v0.3.3 / SPEC-002 v1.5.2 (issue #168) quarantine
-		// rule: with persisted monotonic attempt_n (or its byte-
-		// identical id-ASC fallback for legacy NULL rows), row 3+
-		// receives a stable distinct ordinal and is credited normally.
-		// The v0.3.1 "attemptN > 1 || sameRequestCount > 2" trigger is
-		// removed. The only remaining quarantine class is
-		// attempt_n == 1 with retried == 0 — legitimate-retry-
-		// without-explicit-marker that cannot be safely
-		// distinguished from a buggy duplicate INSERT.
-		ambiguousAttempt := attemptN == 1 && retried == 0
-		var providerID string
-		var identityConfigSnapshotID, providerReportedPrompt sql.NullInt64
-		var identityRuntimeSource sql.NullString
-		err = tx.QueryRowContext(ctx, `
+		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func recoveryInvalidUsageReason(row recoveryRequestRow) string {
+	if invalidRecoveryToken(row.prompt) || invalidRecoveryEstimate(row.estimated) || invalidRecoveryCompletion(row.completion, row.estimated) {
+		return "invalid_usage_tokens"
+	}
+	if invalidRecoveryCached(row.prompt, row.cached) {
+		return "invalid_cached_prompt_tokens"
+	}
+	return ""
+}
+
+func lookupRecoveryProviderIdentityQueryer(ctx context.Context, q snapshotQueryer, row recoveryRequestRow) (string, sql.NullInt64, sql.NullInt64, sql.NullString, error) {
+	var providerID string
+	var identityConfigSnapshotID, providerReportedPrompt sql.NullInt64
+	var identityRuntimeSource sql.NullString
+	err := q.QueryRowContext(ctx, `
 	SELECT provider_id, config_snapshot_id, provider_reported_prompt_tokens, runtime_source FROM ledger_provider_identity_snapshots
 	 WHERE request_id = ? AND attempt_n = ? AND provider_assigned_id = ?
-		 ORDER BY id DESC LIMIT 1`, requestID, attemptN, assignedID).Scan(&providerID, &identityConfigSnapshotID, &providerReportedPrompt, &identityRuntimeSource)
-		if err != nil {
-			reason := "missing_provider_identity"
-			if ambiguousAttempt {
-				reason = "ambiguous_attempt_n"
+		 ORDER BY id DESC LIMIT 1`, row.requestID, row.attemptN, row.assignedID).Scan(&providerID, &identityConfigSnapshotID, &providerReportedPrompt, &identityRuntimeSource)
+	return providerID, identityConfigSnapshotID, providerReportedPrompt, identityRuntimeSource, err
+}
+
+func resolveRecoverySnapshotQueryer(ctx context.Context, q snapshotQueryer, row recoveryRequestRow, ts time.Time, identityConfigSnapshotID sql.NullInt64) (int64, RewardsConfig, int64, int64, bool, error) {
+	cacheProvenanceRequired := row.cached.Valid && row.cached.Int64 > 0 && row.attemptN == 0
+	if identityConfigSnapshotID.Valid {
+		snapshotID := identityConfigSnapshotID.Int64
+		rewards, multiplier, share, err := snapshotByIDQueryer(ctx, q, snapshotID)
+		return snapshotID, rewards, multiplier, share, cacheProvenanceRequired, err
+	}
+	if cacheProvenanceRequired {
+		return 0, RewardsConfig{}, 0, 0, true, ErrNoSnapshot
+	}
+	// Use the caller's queryer — at MaxOpenConns(1), calling s.snapshotAt
+	// (which uses s.db) while a tx pins the only connection would deadlock.
+	// Issue #21 / ARCH-3.
+	snapshotID, rewards, multiplier, share, err := snapshotAtQueryer(ctx, q, ts)
+	return snapshotID, rewards, multiplier, share, false, err
+}
+
+func buildRecoveryHotPathInput(row recoveryRequestRow, ts time.Time, providerID string, providerReportedPrompt sql.NullInt64, snapshotID int64, rewards RewardsConfig, rateEntry RateCardEntry, multiplier, share int64, settlementHash, settlementMode, settlementVersion string) (HotPathInput, BilledRow) {
+	var pp, cachedP, cp, ep *int64
+	if row.prompt.Valid {
+		v := row.prompt.Int64
+		pp = &v
+	}
+	reportedPP := pp
+	if providerReportedPrompt.Valid {
+		v := providerReportedPrompt.Int64
+		reportedPP = &v
+	}
+	if row.cached.Valid && row.attemptN == 0 {
+		v := row.cached.Int64
+		cachedP = &v
+	}
+	if row.completion.Valid {
+		v := row.completion.Int64
+		cp = &v
+	}
+	if row.estimated.Valid {
+		v := row.estimated.Int64
+		ep = &v
+	}
+	input := HotPathInput{
+		RequestID:                    row.requestID,
+		AttemptN:                     row.attemptN,
+		ProviderAssignedID:           row.assignedID,
+		ProviderID:                   providerID,
+		Model:                        row.model,
+		Status:                       row.status,
+		Stream:                       row.stream == 1,
+		TSUtc:                        ts,
+		PromptTokens:                 pp,
+		ProviderReportedPromptTokens: reportedPP,
+		CachedPromptTokens:           cachedP,
+		CompletionTokens:             cp,
+		EstimatedCompTokens:          ep,
+		ErrorCode:                    row.errorCode.String,
+		FaultFlag:                    FaultNone,
+		ConfigSnapshotID:             snapshotID,
+		RateEntry:                    rateEntry,
+		RateCard:                     rewards.RateCard,
+		MultiplierPPM:                multiplier,
+		ProviderShareBps:             share,
+		SettlementAccountScopeHash:   settlementHash,
+		SettlementPolicyMode:         settlementMode,
+		SettlementPolicyVersion:      settlementVersion,
+		RequestedPrivacyMode:         row.privacyMode,
+		EffectivePrivacyOutcome:      row.privacyOutcome,
+		PositiveVerificationExcluded: row.positiveVerificationExcluded == 1,
+		RewardsExcluded:              row.rewardsExcluded == 1,
+	}
+	result := ComputeCreditsWithCache(pp, cachedP, cp, ep, usageFor(row.errorCode.String, ep), FaultNone, input.RateEntry, multiplier, share)
+	return input, result
+}
+
+func (s *Store) prefilterLedgerRequestBatch(ctx context.Context, in RecoverInput, ids []int64) (recoveryStats, bool, error) {
+	if len(ids) == 0 {
+		return recoveryStats{}, false, nil
+	}
+	tx, err := s.reader().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return recoveryStats{}, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	rows, err := queryRecoveryRequestRows(ctx, tx, ids)
+	if err != nil {
+		return recoveryStats{}, false, err
+	}
+	var stats recoveryStats
+	for _, row := range rows {
+		stats.scanned++
+		quarantineNoop := func() (bool, error) {
+			mutable, err := hasMutableLedgerRowForRequestAttemptQueryer(ctx, tx, row.requestID, row.attemptN, row.assignedID)
+			if err != nil || mutable {
+				return false, err
 			}
-			if err := insertQuarantineTx(ctx, tx, requestID, attemptN, unresolvedProviderID(assignedID), assignedID, ts, model, status, stream == 1, ppFromNull(prompt), cpFromNull(completion), intPtrFromNull(estimated), errorCode.String, in.Source, reason, now); err != nil {
-				return recoveryStats{}, err
-			}
-			quarantined++
-			continue
-		}
-		if cacheQuarantineReason.Valid && cacheQuarantineReason.String != "" {
-			affected, err := quarantineExistingLedgerForRequestAttemptTx(ctx, tx, requestID, attemptN, assignedID, cacheQuarantineReason.String, now)
+			exists, err := ledgerRowExistsForRequestAttemptQueryer(ctx, tx, row.requestID, row.attemptN, row.assignedID)
 			if err != nil {
-				return recoveryStats{}, err
+				return false, err
 			}
-			if affected == 0 {
-				exists, err := ledgerRowExistsForRequestAttemptTx(ctx, tx, requestID, attemptN, assignedID)
-				if err != nil {
-					return recoveryStats{}, err
-				}
-				if !exists {
-					if err := insertQuarantineTx(ctx, tx, requestID, attemptN, providerID, assignedID, ts, model, status, stream == 1, ppFromNull(prompt), cpFromNull(completion), intPtrFromNull(estimated), errorCode.String, in.Source, cacheQuarantineReason.String, now); err != nil {
-						return recoveryStats{}, err
-					}
-					quarantined++
-				}
+			return exists, nil
+		}
+		ts, err := time.Parse(time.RFC3339Nano, row.tsText)
+		if err != nil {
+			noop, qErr := quarantineNoop()
+			if qErr != nil || !noop {
+				return recoveryStats{}, true, qErr
 			}
-			quarantined += affected
 			continue
 		}
-		var snapshotID int64
-		var rewards RewardsConfig
-		var multiplier, share int64
-		cacheProvenanceRequired := cached.Valid && cached.Int64 > 0 && attemptN == 0
-		if identityConfigSnapshotID.Valid {
-			snapshotID = identityConfigSnapshotID.Int64
-			rewards, multiplier, share, err = snapshotByIDQueryer(ctx, tx, snapshotID)
-		} else if cacheProvenanceRequired {
-			err = ErrNoSnapshot
-		} else {
-			// Use the tx-bound queryer — at MaxOpenConns(1), calling
-			// s.snapshotAt (which uses s.db) here would deadlock waiting for a
-			// second connection that cannot be obtained while this tx pins the
-			// only one. Issue #21 / ARCH-3.
-			snapshotID, rewards, multiplier, share, err = snapshotAtTx(ctx, tx, ts)
-		}
-		if err != nil {
-			reason := "missing_config_snapshot"
-			if cacheProvenanceRequired {
-				reason = "missing_cache_config_snapshot"
+		if recoveryInvalidUsageReason(row) != "" {
+			noop, qErr := quarantineNoop()
+			if qErr != nil || !noop {
+				return recoveryStats{}, true, qErr
 			}
-			affected, quarantineErr := quarantineExistingLedgerForRequestAttemptTx(ctx, tx, requestID, attemptN, assignedID, reason, now)
-			if quarantineErr != nil {
-				return recoveryStats{}, quarantineErr
-			}
-			if affected == 0 {
-				exists, existsErr := ledgerRowExistsForRequestAttemptTx(ctx, tx, requestID, attemptN, assignedID)
-				if existsErr != nil {
-					return recoveryStats{}, existsErr
-				}
-				if !exists {
-					if err := insertQuarantineTx(ctx, tx, requestID, attemptN, providerID, assignedID, ts, model, status, stream == 1, ppFromNull(prompt), cpFromNull(completion), intPtrFromNull(estimated), errorCode.String, in.Source, reason, now); err != nil {
-						return recoveryStats{}, err
-					}
-					quarantined++
-				}
-			}
-			quarantined += affected
 			continue
 		}
-		var pp, cachedP, cp *int64
-		var ep *int64
-		if prompt.Valid {
-			v := prompt.Int64
-			pp = &v
-		}
-		reportedPP := pp
-		if providerReportedPrompt.Valid {
-			v := providerReportedPrompt.Int64
-			reportedPP = &v
-		}
-		if cached.Valid && attemptN == 0 {
-			v := cached.Int64
-			cachedP = &v
-		}
-		if completion.Valid {
-			v := completion.Int64
-			cp = &v
-		}
-		if estimated.Valid {
-			v := estimated.Int64
-			ep = &v
-		}
-		settlementHash, settlementMode, settlementVersion, err := recoveredSettlementPolicyTx(ctx, tx, requestID, attemptN, providerID, accountID.String)
+		providerID, identityConfigSnapshotID, providerReportedPrompt, _, err := lookupRecoveryProviderIdentityQueryer(ctx, tx, row)
 		if err != nil {
-			return recoveryStats{}, err
+			// Preserve existing insertQuarantineTx + quarantined++ semantics on
+			// missing provider identity by deferring to the write path.
+			return recoveryStats{}, true, nil
 		}
-		// SPEC-005-R015 / SPEC-022-R013: a pool-model attempt is priced only
-		// from its route snapshot's signed entry rates (never RateFor or the
-		// default row) and is billable only behind the pre-read pool_manifest
-		// decision whose fence still holds in this transaction.
+		if row.cacheQuarantineReason.Valid && row.cacheQuarantineReason.String != "" {
+			noop, qErr := quarantineNoop()
+			if qErr != nil || !noop {
+				return recoveryStats{}, true, qErr
+			}
+			continue
+		}
+		snapshotID, rewards, multiplier, share, _, err := resolveRecoverySnapshotQueryer(ctx, tx, row, ts, identityConfigSnapshotID)
+		if err != nil {
+			noop, qErr := quarantineNoop()
+			if qErr != nil || !noop {
+				return recoveryStats{}, true, qErr
+			}
+			continue
+		}
+		settlementHash, settlementMode, settlementVersion, err := recoveredSettlementPolicyQueryer(ctx, tx, row.requestID, row.attemptN, providerID, row.accountID.String)
+		if err != nil {
+			return recoveryStats{}, false, err
+		}
 		attemptID := SettlementReceiptIdentity{
-			AccountScope: AccountScopeForSettlement(accountID.String),
-			RequestID:    requestID,
-			AttemptN:     int64(attemptN),
+			AccountScope: AccountScopeForSettlement(row.accountID.String),
+			RequestID:    row.requestID,
+			AttemptN:     int64(row.attemptN),
 			ProviderID:   providerID,
 		}
-		rateEntry := RateFor(rewards.RateCard, model)
-		poolManifestBillable := true
-		// fenceHeld records that this transaction already read the pool
-		// fence for the attempt, so the loopback rule below does not read it
-		// again (one fence read per attempt in the writer transaction).
-		fenceHeld := false
-		if poolRoute, poolRouteHash, isPoolRoute := recoveredPoolManifestRouteTx(ctx, tx, attemptID); isPoolRoute || poolmanifest.IsPoolModelID(model) {
-			poolManifestBillable = false
+		rateEntry := RateFor(rewards.RateCard, row.model)
+		if poolRoute, _, isPoolRoute := recoveredPoolManifestRouteQueryer(ctx, tx, attemptID); isPoolRoute || poolmanifest.IsPoolModelID(row.model) {
 			rateEntry = RateCardEntry{}
 			if isPoolRoute {
 				rateEntry, _ = poolRoute.PoolModelRateEntry()
-				// SPEC-005-R015: the multiplier, share, and config
-				// generation frozen at dispatch, never a later snapshot.
 				multiplier, share, snapshotID, _ = poolRoute.PoolModelEconomics()
-				if verified, ok := poolAttested[attemptID]; ok && verified.routeHash == poolRouteHash && verified.poolManifest {
-					poolManifestBillable = s.poolAttestationFenceHolds(ctx, tx, &verified.fence)
-					fenceHeld = poolManifestBillable
-				}
 			}
 		}
-		input := HotPathInput{
-			RequestID:                    requestID,
-			AttemptN:                     attemptN,
-			ProviderAssignedID:           assignedID,
-			ProviderID:                   providerID,
-			Model:                        model,
-			Status:                       status,
-			Stream:                       stream == 1,
-			TSUtc:                        ts,
-			PromptTokens:                 pp,
-			ProviderReportedPromptTokens: reportedPP,
-			CachedPromptTokens:           cachedP,
-			CompletionTokens:             cp,
-			EstimatedCompTokens:          ep,
-			ErrorCode:                    errorCode.String,
-			FaultFlag:                    FaultNone,
-			ConfigSnapshotID:             snapshotID,
-			RateEntry:                    rateEntry,
-			RateCard:                     rewards.RateCard,
-			MultiplierPPM:                multiplier,
-			ProviderShareBps:             share,
-			SettlementAccountScopeHash:   settlementHash,
-			SettlementPolicyMode:         settlementMode,
-			SettlementPolicyVersion:      settlementVersion,
-			RequestedPrivacyMode:         privacyMode,
-			EffectivePrivacyOutcome:      privacyOutcome,
-			PositiveVerificationExcluded: positiveVerificationExcluded == 1,
-			RewardsExcluded:              rewardsExcluded == 1,
-		}
-		result := ComputeCreditsWithCache(pp, cachedP, cp, ep, usageFor(errorCode.String, ep), FaultNone, input.RateEntry, multiplier, share)
-		// SPEC-005 v0.3.3 / SPEC-002 v1.5.2 (issue #168): the v0.3.1
-		// "attemptN > 1 unconditionally quarantines" branch is removed.
-		// With persisted monotonic attempt_n (or its byte-identical
-		// id-ASC fallback for legacy NULL rows), row 3+ has a stable
-		// distinct ordinal and is credited normally. The ambiguousAttempt
-		// flag above already captures the remaining quarantine class
-		// (attempt_n==1 with retried==0) and was applied earlier in the
-		// branch that resolved provider identity.
-		actualGross, expectedGross, exists, mismatch, err := reconcileExistingCreditTx(ctx, tx, input, result, now)
+		input, result := buildRecoveryHotPathInput(row, ts, providerID, providerReportedPrompt, snapshotID, rewards, rateEntry, multiplier, share, settlementHash, settlementMode, settlementVersion)
+		_, actualGross, expectedGross, exists, mismatch, settledMismatchErr, err := inspectExistingCreditQueryer(ctx, tx, input, result)
 		if err != nil {
-			return recoveryStats{}, err
+			return recoveryStats{}, false, err
 		}
-		if exists {
-			buyerEquivalent += expectedGross
-			providerGross += actualGross
-			if mismatch {
-				quarantined++
-			}
-			continue
+		if !exists || mismatch || settledMismatchErr != nil {
+			return recoveryStats{}, true, nil
 		}
-		if ambiguousAttempt {
-			if err := insertQuarantineTx(ctx, tx, requestID, attemptN, providerID, assignedID, ts, model, status, stream == 1, pp, cp, ep, errorCode.String, in.Source, "ambiguous_attempt_n", now); err != nil {
-				return recoveryStats{}, err
-			}
-			quarantined++
-			continue
-		}
-		if !poolManifestBillable {
-			if _, err := insertRequestCreditTx(ctx, tx, input, zeroCredits(result), in.Source, now, true, PoolManifestRouteNotSettlementEligible); err != nil {
-				return recoveryStats{}, err
-			}
-			quarantined++
-			continue
-		}
-		// The hot path's SPEC-047-R003(iv) / SPEC-022-R012 loopback rule
-		// holds for a re-created row too: never a byte-estimated credit.
-		if !s.recoveredLoopbackAttemptBillable(ctx, tx, identityRuntimeSource, SettlementReceiptIdentity{
-			AccountScope: AccountScopeForSettlement(accountID.String),
-			RequestID:    requestID,
-			AttemptN:     int64(attemptN),
-			ProviderID:   providerID,
-		}, pp, reportedPP, cp, poolAttested, fenceHeld) {
-			if _, err := insertRequestCreditTx(ctx, tx, input, zeroCredits(result), in.Source, now, true, LoopbackRuntimeNotSettlementEligible); err != nil {
-				return recoveryStats{}, err
-			}
-			quarantined++
-			continue
-		}
-		id, err := insertRequestCreditTx(ctx, tx, input, result, in.Source, now, false, "")
-		if err != nil {
-			return recoveryStats{}, err
-		}
-		if err := insertOperatorCreditTx(ctx, tx, id, input, result, now); err != nil {
-			return recoveryStats{}, err
-		}
-		reason, err := s.syncVerifiedReceiptLedgerCreditForAttemptTx(ctx, tx, requestID, int64(attemptN), providerID)
-		if err != nil {
-			return recoveryStats{}, err
-		}
-		created++
-		if reason == "" {
-			buyerEquivalent += result.GrossCredits
-			providerGross += result.GrossCredits
-		} else {
-			quarantined++
-		}
+		stats.buyerEquivalent += expectedGross
+		stats.providerGross += actualGross
 	}
-	if err := rows.Err(); err != nil {
-		return recoveryStats{}, err
+	return stats, false, nil
+}
+
+func (s *Store) checkpointRecoveryRequestTx(ctx context.Context, run recoveryRun, pending recoveryStats, next recoveryCursor, hasMore bool) (time.Time, error) {
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: false})
+	if err != nil {
+		return time.Time{}, err
 	}
-	stats := recoveryStats{
-		scanned:         scanned,
-		created:         created,
-		quarantined:     quarantined,
-		buyerEquivalent: buyerEquivalent,
-		providerGross:   providerGross,
+	defer func() { _ = tx.Rollback() }()
+	if err := verifyRecoveryLeaseTx(ctx, tx, run); err != nil {
+		return time.Time{}, err
 	}
-	cumulative := run.stats.add(stats)
+	nowTime := time.Now().UTC()
+	now := nowTime.Format(time.RFC3339Nano)
+	cumulative := run.stats.add(pending)
+	leaseExpiresAt := nowTime.Add(recoverLedgerLeaseTTL)
 	phase, status := "request", "running"
-	var finishedAt, leaseOwner, leaseExpires any = nil, run.owner, nowTime.Add(recoverLedgerLeaseTTL).Format(time.RFC3339Nano)
+	var finishedAt, leaseOwner, leaseExpires any = nil, run.owner, leaseExpiresAt.Format(time.RFC3339Nano)
 	if !hasMore {
 		phase, status = "complete", "complete"
 		finishedAt = now
@@ -794,15 +880,292 @@ UPDATE ledger_reconciliation_runs
 		next.tsUTC, next.id, phase, status, finishedAt, leaseOwner, leaseExpires, run.id, run.owner,
 	)
 	if err != nil {
-		return recoveryStats{}, err
+		return time.Time{}, err
 	}
 	if err := requireRecoveryLeaseUpdate(res); err != nil {
-		return recoveryStats{}, err
+		return time.Time{}, err
 	}
 	if err := tx.Commit(); err != nil {
-		return recoveryStats{}, err
+		return time.Time{}, err
 	}
-	return stats, nil
+	return leaseExpiresAt, nil
+}
+
+func (s *Store) recoverLedgerRequestBatch(ctx context.Context, in RecoverInput, ids []int64, next recoveryCursor, poolAttested map[SettlementReceiptIdentity]recoveryPoolAttestation, run recoveryRun, pending recoveryStats, hasMore bool) (recoveryStats, time.Time, error) {
+	// SPEC-022-R012.3 and the R006 label are decided before the transaction
+	// opens: the durable pool authority reads this same database.
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: false})
+	if err != nil {
+		return recoveryStats{}, time.Time{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := verifyRecoveryLeaseTx(ctx, tx, run); err != nil {
+		return recoveryStats{}, time.Time{}, err
+	}
+	nowTime := time.Now().UTC()
+	now := nowTime.Format(time.RFC3339Nano)
+	requestRows, err := queryRecoveryRequestRows(ctx, tx, ids)
+	if err != nil {
+		return recoveryStats{}, time.Time{}, err
+	}
+	scanned, created, quarantined := int64(0), int64(0), int64(0)
+	buyerEquivalent, providerGross := int64(0), int64(0)
+	for _, row := range requestRows {
+		scanned++
+		ts, err := time.Parse(time.RFC3339Nano, row.tsText)
+		if err != nil {
+			// Unparseable ts_utc must not select a rate-card snapshot from
+			// wall-clock now — that is nondeterministic across recovery runs.
+			affected, qErr := quarantineExistingLedgerForRequestAttemptTx(ctx, tx, row.requestID, row.attemptN, row.assignedID, "unparseable_ts_utc", now)
+			if qErr != nil {
+				return recoveryStats{}, time.Time{}, qErr
+			}
+			if affected == 0 {
+				exists, existsErr := ledgerRowExistsForRequestAttemptQueryer(ctx, tx, row.requestID, row.attemptN, row.assignedID)
+				if existsErr != nil {
+					return recoveryStats{}, time.Time{}, existsErr
+				}
+				if !exists {
+					if insErr := insertQuarantineTx(ctx, tx, row.requestID, row.attemptN, unresolvedProviderID(row.assignedID), row.assignedID, time.Unix(0, 0).UTC(), row.model, row.status, row.stream == 1, nil, nil, nil, row.errorCode.String, in.Source, "unparseable_ts_utc", now); insErr != nil {
+						return recoveryStats{}, time.Time{}, insErr
+					}
+					quarantined++
+				}
+			}
+			quarantined += affected
+			continue
+		}
+		invalidReason := recoveryInvalidUsageReason(row)
+		if invalidReason != "" {
+			affected, err := quarantineExistingLedgerForRequestAttemptTx(ctx, tx, row.requestID, row.attemptN, row.assignedID, invalidReason, now)
+			if err != nil {
+				return recoveryStats{}, time.Time{}, err
+			}
+			if affected == 0 {
+				exists, err := ledgerRowExistsForRequestAttemptQueryer(ctx, tx, row.requestID, row.attemptN, row.assignedID)
+				if err != nil {
+					return recoveryStats{}, time.Time{}, err
+				}
+				if !exists {
+					if err := insertQuarantineTx(ctx, tx, row.requestID, row.attemptN, unresolvedProviderID(row.assignedID), row.assignedID, ts, row.model, row.status, row.stream == 1, nil, nil, nil, row.errorCode.String, in.Source, invalidReason, now); err != nil {
+						return recoveryStats{}, time.Time{}, err
+					}
+					quarantined++
+				}
+			}
+			quarantined += affected
+			continue
+		}
+		// SPEC-005 v0.3.3 / SPEC-002 v1.5.2 (issue #168) quarantine
+		// rule: with persisted monotonic attempt_n (or its byte-
+		// identical id-ASC fallback for legacy NULL rows), row 3+
+		// receives a stable distinct ordinal and is credited normally.
+		// The v0.3.1 "attemptN > 1 || sameRequestCount > 2" trigger is
+		// removed. The only remaining quarantine class is
+		// attempt_n == 1 with retried == 0 — legitimate-retry-
+		// without-explicit-marker that cannot be safely
+		// distinguished from a buggy duplicate INSERT.
+		ambiguousAttempt := row.attemptN == 1 && row.retried == 0
+		providerID, identityConfigSnapshotID, providerReportedPrompt, identityRuntimeSource, err := lookupRecoveryProviderIdentityQueryer(ctx, tx, row)
+		if err != nil {
+			reason := "missing_provider_identity"
+			if ambiguousAttempt {
+				reason = "ambiguous_attempt_n"
+			}
+			if err := insertQuarantineTx(ctx, tx, row.requestID, row.attemptN, unresolvedProviderID(row.assignedID), row.assignedID, ts, row.model, row.status, row.stream == 1, ppFromNull(row.prompt), cpFromNull(row.completion), intPtrFromNull(row.estimated), row.errorCode.String, in.Source, reason, now); err != nil {
+				return recoveryStats{}, time.Time{}, err
+			}
+			quarantined++
+			continue
+		}
+		if row.cacheQuarantineReason.Valid && row.cacheQuarantineReason.String != "" {
+			affected, err := quarantineExistingLedgerForRequestAttemptTx(ctx, tx, row.requestID, row.attemptN, row.assignedID, row.cacheQuarantineReason.String, now)
+			if err != nil {
+				return recoveryStats{}, time.Time{}, err
+			}
+			if affected == 0 {
+				exists, err := ledgerRowExistsForRequestAttemptQueryer(ctx, tx, row.requestID, row.attemptN, row.assignedID)
+				if err != nil {
+					return recoveryStats{}, time.Time{}, err
+				}
+				if !exists {
+					if err := insertQuarantineTx(ctx, tx, row.requestID, row.attemptN, providerID, row.assignedID, ts, row.model, row.status, row.stream == 1, ppFromNull(row.prompt), cpFromNull(row.completion), intPtrFromNull(row.estimated), row.errorCode.String, in.Source, row.cacheQuarantineReason.String, now); err != nil {
+						return recoveryStats{}, time.Time{}, err
+					}
+					quarantined++
+				}
+			}
+			quarantined += affected
+			continue
+		}
+		snapshotID, rewards, multiplier, share, cacheProvenanceRequired, err := resolveRecoverySnapshotQueryer(ctx, tx, row, ts, identityConfigSnapshotID)
+		if err != nil {
+			reason := "missing_config_snapshot"
+			if cacheProvenanceRequired {
+				reason = "missing_cache_config_snapshot"
+			}
+			affected, quarantineErr := quarantineExistingLedgerForRequestAttemptTx(ctx, tx, row.requestID, row.attemptN, row.assignedID, reason, now)
+			if quarantineErr != nil {
+				return recoveryStats{}, time.Time{}, quarantineErr
+			}
+			if affected == 0 {
+				exists, existsErr := ledgerRowExistsForRequestAttemptQueryer(ctx, tx, row.requestID, row.attemptN, row.assignedID)
+				if existsErr != nil {
+					return recoveryStats{}, time.Time{}, existsErr
+				}
+				if !exists {
+					if err := insertQuarantineTx(ctx, tx, row.requestID, row.attemptN, providerID, row.assignedID, ts, row.model, row.status, row.stream == 1, ppFromNull(row.prompt), cpFromNull(row.completion), intPtrFromNull(row.estimated), row.errorCode.String, in.Source, reason, now); err != nil {
+						return recoveryStats{}, time.Time{}, err
+					}
+					quarantined++
+				}
+			}
+			quarantined += affected
+			continue
+		}
+		settlementHash, settlementMode, settlementVersion, err := recoveredSettlementPolicyQueryer(ctx, tx, row.requestID, row.attemptN, providerID, row.accountID.String)
+		if err != nil {
+			return recoveryStats{}, time.Time{}, err
+		}
+		// SPEC-005-R015 / SPEC-022-R013: a pool-model attempt is priced only
+		// from its route snapshot's signed entry rates (never RateFor or the
+		// default row) and is billable only behind the pre-read pool_manifest
+		// decision whose fence still holds in this transaction.
+		attemptID := SettlementReceiptIdentity{
+			AccountScope: AccountScopeForSettlement(row.accountID.String),
+			RequestID:    row.requestID,
+			AttemptN:     int64(row.attemptN),
+			ProviderID:   providerID,
+		}
+		rateEntry := RateFor(rewards.RateCard, row.model)
+		poolManifestBillable := true
+		// fenceHeld records that this transaction already read the pool
+		// fence for the attempt, so the loopback rule below does not read it
+		// again (one fence read per attempt in the writer transaction).
+		fenceHeld := false
+		if poolRoute, poolRouteHash, isPoolRoute := recoveredPoolManifestRouteQueryer(ctx, tx, attemptID); isPoolRoute || poolmanifest.IsPoolModelID(row.model) {
+			poolManifestBillable = false
+			rateEntry = RateCardEntry{}
+			if isPoolRoute {
+				rateEntry, _ = poolRoute.PoolModelRateEntry()
+				// SPEC-005-R015: the multiplier, share, and config
+				// generation frozen at dispatch, never a later snapshot.
+				multiplier, share, snapshotID, _ = poolRoute.PoolModelEconomics()
+				if verified, ok := poolAttested[attemptID]; ok && verified.routeHash == poolRouteHash && verified.poolManifest {
+					poolManifestBillable = s.poolAttestationFenceHolds(ctx, tx, &verified.fence)
+					fenceHeld = poolManifestBillable
+				}
+			}
+		}
+		input, result := buildRecoveryHotPathInput(row, ts, providerID, providerReportedPrompt, snapshotID, rewards, rateEntry, multiplier, share, settlementHash, settlementMode, settlementVersion)
+		// SPEC-005 v0.3.3 / SPEC-002 v1.5.2 (issue #168): the v0.3.1
+		// "attemptN > 1 unconditionally quarantines" branch is removed.
+		// With persisted monotonic attempt_n (or its byte-identical
+		// id-ASC fallback for legacy NULL rows), row 3+ has a stable
+		// distinct ordinal and is credited normally. The ambiguousAttempt
+		// flag above already captures the remaining quarantine class
+		// (attempt_n==1 with retried==0) and was applied earlier in the
+		// branch that resolved provider identity.
+		actualGross, expectedGross, exists, mismatch, err := reconcileExistingCreditTx(ctx, tx, input, result, now)
+		if err != nil {
+			return recoveryStats{}, time.Time{}, err
+		}
+		if exists {
+			buyerEquivalent += expectedGross
+			providerGross += actualGross
+			if mismatch {
+				quarantined++
+			}
+			continue
+		}
+		if ambiguousAttempt {
+			if err := insertQuarantineTx(ctx, tx, row.requestID, row.attemptN, providerID, row.assignedID, ts, row.model, row.status, row.stream == 1, input.PromptTokens, input.CompletionTokens, input.EstimatedCompTokens, row.errorCode.String, in.Source, "ambiguous_attempt_n", now); err != nil {
+				return recoveryStats{}, time.Time{}, err
+			}
+			quarantined++
+			continue
+		}
+		if !poolManifestBillable {
+			if _, err := insertRequestCreditTx(ctx, tx, input, zeroCredits(result), in.Source, now, true, PoolManifestRouteNotSettlementEligible); err != nil {
+				return recoveryStats{}, time.Time{}, err
+			}
+			quarantined++
+			continue
+		}
+		// The hot path's SPEC-047-R003(iv) / SPEC-022-R012 loopback rule
+		// holds for a re-created row too: never a byte-estimated credit.
+		if !s.recoveredLoopbackAttemptBillable(ctx, tx, identityRuntimeSource, attemptID, input.PromptTokens, input.ProviderReportedPromptTokens, input.CompletionTokens, poolAttested, fenceHeld) {
+			if _, err := insertRequestCreditTx(ctx, tx, input, zeroCredits(result), in.Source, now, true, LoopbackRuntimeNotSettlementEligible); err != nil {
+				return recoveryStats{}, time.Time{}, err
+			}
+			quarantined++
+			continue
+		}
+		id, err := insertRequestCreditTx(ctx, tx, input, result, in.Source, now, false, "")
+		if err != nil {
+			return recoveryStats{}, time.Time{}, err
+		}
+		if err := insertOperatorCreditTx(ctx, tx, id, input, result, now); err != nil {
+			return recoveryStats{}, time.Time{}, err
+		}
+		reason, err := s.syncVerifiedReceiptLedgerCreditForAttemptTx(ctx, tx, row.requestID, int64(row.attemptN), providerID)
+		if err != nil {
+			return recoveryStats{}, time.Time{}, err
+		}
+		created++
+		if reason == "" {
+			buyerEquivalent += result.GrossCredits
+			providerGross += result.GrossCredits
+		} else {
+			quarantined++
+		}
+	}
+	stats := recoveryStats{
+		scanned:         scanned,
+		created:         created,
+		quarantined:     quarantined,
+		buyerEquivalent: buyerEquivalent,
+		providerGross:   providerGross,
+	}
+	cumulative := run.stats.add(pending).add(stats)
+	leaseExpiresAt := nowTime.Add(recoverLedgerLeaseTTL)
+	phase, status := "request", "running"
+	var finishedAt, leaseOwner, leaseExpires any = nil, run.owner, leaseExpiresAt.Format(time.RFC3339Nano)
+	if !hasMore {
+		phase, status = "complete", "complete"
+		finishedAt = now
+		leaseOwner, leaseExpires = nil, nil
+	}
+	res, err := tx.ExecContext(ctx, `
+UPDATE ledger_reconciliation_runs
+   SET request_log_rows_scanned = ?,
+       missing_credit_rows_created = ?,
+       orphan_credit_rows_quarantined = ?,
+       buyer_equivalent_credits = ?,
+       provider_gross_credits = ?,
+       reconciliation_delta_credits = ?,
+       recovery_request_cursor_ts_utc = ?, recovery_request_cursor_id = ?,
+       recovery_phase = ?, status = ?,
+       finished_at_utc = ?, recovery_lease_owner = ?, recovery_lease_expires_at_utc = ?
+ WHERE id = ? AND recovery_lease_owner = ? AND status = 'running'`,
+		cumulative.scanned,
+		cumulative.created,
+		cumulative.quarantined,
+		cumulative.buyerEquivalent,
+		cumulative.providerGross,
+		cumulative.providerGross-cumulative.buyerEquivalent,
+		next.tsUTC, next.id, phase, status, finishedAt, leaseOwner, leaseExpires, run.id, run.owner,
+	)
+	if err != nil {
+		return recoveryStats{}, time.Time{}, err
+	}
+	if err := requireRecoveryLeaseUpdate(res); err != nil {
+		return recoveryStats{}, time.Time{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return recoveryStats{}, time.Time{}, err
+	}
+	return stats, leaseExpiresAt, nil
 }
 
 func verifyRecoveryLeaseTx(ctx context.Context, tx *sql.Tx, run recoveryRun) error {
@@ -944,11 +1307,11 @@ type recoveryPoolAttestation struct {
 	poolManifest bool
 }
 
-// recoveredPoolManifestRouteTx loads an attempt's route snapshot through tx
+// recoveredPoolManifestRouteQueryer loads an attempt's route snapshot through q
 // and reports whether it is a pool_manifest route. A missing or unreadable
 // snapshot is not one (the pool/ model-id rule still fails it closed).
-func recoveredPoolManifestRouteTx(ctx context.Context, tx *sql.Tx, id SettlementReceiptIdentity) (RouteSnapshot, string, bool) {
-	route, routeHash, err := loadSettlementRouteSnapshotConn(ctx, tx, id)
+func recoveredPoolManifestRouteQueryer(ctx context.Context, q settlementReceiptCreditSyncDB, id SettlementReceiptIdentity) (RouteSnapshot, string, bool) {
+	route, routeHash, err := loadSettlementRouteSnapshotConn(ctx, q, id)
 	if err != nil || !route.PoolManifestSourced() {
 		return RouteSnapshot{}, "", false
 	}
@@ -1115,9 +1478,9 @@ func (s *Store) StartStartupScan(ctx context.Context, cfg SettlementConfig, now 
 	return s.RecoverLedger(ctx, RecoverInput{ScanFrom: from, ScanTo: to, Source: "startup_scan"})
 }
 
-func recoveredSettlementPolicyTx(ctx context.Context, tx *sql.Tx, requestID string, attemptN int, providerID, accountID string) (string, string, string, error) {
+func recoveredSettlementPolicyQueryer(ctx context.Context, q snapshotQueryer, requestID string, attemptN int, providerID, accountID string) (string, string, string, error) {
 	var accountScope, mode, version string
-	err := tx.QueryRowContext(ctx, `
+	err := q.QueryRowContext(ctx, `
 SELECT account_scope, route_snapshot_mode, route_snapshot_policy_version
   FROM settlement_route_snapshots
  WHERE account_scope = ?
@@ -1194,12 +1557,33 @@ INSERT OR IGNORE INTO ledger_request_credits (
 }
 
 func reconcileExistingCreditTx(ctx context.Context, tx *sql.Tx, input HotPathInput, expected BilledRow, now string) (int64, int64, bool, bool, error) {
+	id, gross, expectedGross, exists, mismatch, settledMismatchErr, err := inspectExistingCreditQueryer(ctx, tx, input, expected)
+	if err != nil {
+		return 0, 0, exists, false, err
+	}
+	if settledMismatchErr != nil {
+		return gross, expectedGross, true, false, settledMismatchErr
+	}
+	if mismatch {
+		if _, err := tx.ExecContext(ctx, `
+UPDATE ledger_request_credits
+   SET quarantined = 1,
+       quarantine_reason = COALESCE(quarantine_reason, 'reconciliation_mismatch'),
+       updated_at_utc = ?
+ WHERE id = ?`, now, id); err != nil {
+			return 0, 0, true, false, err
+		}
+	}
+	return gross, expectedGross, exists, mismatch, nil
+}
+
+func inspectExistingCreditQueryer(ctx context.Context, q snapshotQueryer, input HotPathInput, expected BilledRow) (int64, int64, int64, bool, bool, error, error) {
 	var id, gross, providerCredits, promptRate, completionRate, multiplier, share int64
 	var usageSource, faultFlag, policyMode string
 	var cached, estimated sql.NullInt64
 	var quarantined, settled int
 	var settlementID sql.NullInt64
-	err := tx.QueryRowContext(ctx, `
+	err := q.QueryRowContext(ctx, `
 SELECT id, gross_credits, provider_credits, usage_source, cached_prompt_tokens, estimated_completion_tokens,
        prompt_rate_per_mtok, completion_rate_per_mtok, global_multiplier_ppm,
        provider_share_bps, fault_flag, quarantined, settled, settlement_id,
@@ -1208,13 +1592,13 @@ SELECT id, gross_credits, provider_credits, usage_source, cached_prompt_tokens, 
  WHERE request_id = ? AND attempt_n = ? AND provider_id = ?
  LIMIT 1`, input.RequestID, input.AttemptN, input.ProviderID).Scan(&id, &gross, &providerCredits, &usageSource, &cached, &estimated, &promptRate, &completionRate, &multiplier, &share, &faultFlag, &quarantined, &settled, &settlementID, &policyMode)
 	if err == sql.ErrNoRows {
-		return 0, 0, false, false, nil
+		return 0, 0, 0, false, false, nil, nil
 	}
 	if err != nil {
-		return 0, 0, false, false, err
+		return 0, 0, 0, false, false, nil, err
 	}
 	if quarantined == 1 {
-		return 0, 0, true, false, nil
+		return id, 0, 0, true, false, nil, nil
 	}
 	summaryExpected := expected
 	rowRecomputed := expected
@@ -1235,8 +1619,8 @@ SELECT id, gross_credits, provider_credits, usage_source, cached_prompt_tokens, 
 	}
 	var operatorCredits sql.NullInt64
 	var operatorRows int64
-	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(SUM(operator_credits), 0), COUNT(*) FROM ledger_operator_credits WHERE request_credit_id = ?`, id).Scan(&operatorCredits, &operatorRows); err != nil {
-		return 0, 0, true, false, err
+	if err := q.QueryRowContext(ctx, `SELECT COALESCE(SUM(operator_credits), 0), COUNT(*) FROM ledger_operator_credits WHERE request_credit_id = ?`, id).Scan(&operatorCredits, &operatorRows); err != nil {
+		return id, 0, 0, true, false, nil, err
 	}
 	contractMismatch := multiplier != input.MultiplierPPM || share != input.ProviderShareBps
 	if usesCachedDiscount {
@@ -1246,14 +1630,14 @@ SELECT id, gross_credits, provider_credits, usage_source, cached_prompt_tokens, 
 	} else {
 		contractMismatch = contractMismatch || !recoveryRateContractMatches(input, promptRate, completionRate)
 	}
-	receiptExpected, hasVerifiedReceipt, err := verifiedReceiptExpectedCreditTx(ctx, tx, id, input, cached, estimated, promptRate, completionRate, multiplier, share, faultFlag)
+	receiptExpected, hasVerifiedReceipt, err := verifiedReceiptExpectedCreditQueryer(ctx, q, id, input, cached, estimated, promptRate, completionRate, multiplier, share, faultFlag)
 	if err != nil {
-		return 0, 0, true, false, err
+		return id, 0, 0, true, false, nil, err
 	}
 	if !hasVerifiedReceipt && (settled == 1 || settlementID.Valid || policyMode == RouteSnapshotModeEnforce) {
-		archived, err := creditEvidenceArchivedTx(ctx, tx, id)
+		archived, err := creditEvidenceArchivedQueryer(ctx, q, id)
 		if err != nil {
-			return 0, 0, true, false, err
+			return id, 0, 0, true, false, nil, err
 		}
 		if archived {
 			// SPEC-022 R-15.6: retention archived this credit's
@@ -1262,7 +1646,7 @@ SELECT id, gross_credits, provider_credits, usage_source, cached_prompt_tokens, 
 			// for an unsettled enforce credit too, whose money columns are
 			// immutable once tombstoned. Other unsettled credits never
 			// depended on evidence and reconcile from request_log as before.
-			return gross, gross, true, false, nil
+			return id, gross, gross, true, false, nil, nil
 		}
 	}
 	if hasVerifiedReceipt {
@@ -1296,35 +1680,29 @@ SELECT id, gross_credits, provider_credits, usage_source, cached_prompt_tokens, 
 		contractMismatch ||
 		operatorRows != 1 ||
 		providerCredits+operatorCredits.Int64 != gross
-	if mismatch {
-		if settled == 1 || settlementID.Valid {
-			return gross, summaryExpected.GrossCredits, true, false, fmt.Errorf("ledger mismatch on settled credit request_id=%s attempt_n=%d provider_id=%s", input.RequestID, input.AttemptN, input.ProviderID)
-		}
-		if _, err := tx.ExecContext(ctx, `
-UPDATE ledger_request_credits
-   SET quarantined = 1,
-       quarantine_reason = COALESCE(quarantine_reason, 'reconciliation_mismatch'),
-       updated_at_utc = ?
- WHERE id = ?`, now, id); err != nil {
-			return 0, 0, true, false, err
-		}
+	if mismatch && (settled == 1 || settlementID.Valid) {
+		return id, gross, summaryExpected.GrossCredits, true, false, fmt.Errorf("ledger mismatch on settled credit request_id=%s attempt_n=%d provider_id=%s", input.RequestID, input.AttemptN, input.ProviderID), nil
 	}
-	return gross, summaryExpected.GrossCredits, true, mismatch, nil
+	return id, gross, summaryExpected.GrossCredits, true, mismatch, nil, nil
 }
 
-func creditEvidenceArchivedTx(ctx context.Context, tx *sql.Tx, requestCreditID int64) (bool, error) {
+func creditEvidenceArchivedQueryer(ctx context.Context, q snapshotQueryer, requestCreditID int64) (bool, error) {
 	var n int
-	err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM settlement_evidence_archived_credits WHERE request_credit_id = ?`, requestCreditID).Scan(&n)
+	err := q.QueryRowContext(ctx, `SELECT COUNT(*) FROM settlement_evidence_archived_credits WHERE request_credit_id = ?`, requestCreditID).Scan(&n)
 	return n > 0, err
 }
 
-// verifiedReceiptExpectedCreditTx is the credit the verified-receipt sync
+func verifiedReceiptExpectedCreditTx(ctx context.Context, tx *sql.Tx, requestCreditID int64, input HotPathInput, cached, ceiling sql.NullInt64, promptRate, completionRate, multiplier, share int64, faultFlag string) (BilledRow, bool, error) {
+	return verifiedReceiptExpectedCreditQueryer(ctx, tx, requestCreditID, input, cached, ceiling, promptRate, completionRate, multiplier, share, faultFlag)
+}
+
+// verifiedReceiptExpectedCreditQueryer is the credit the verified-receipt sync
 // produced for a row. ceiling is the row's stored completion estimate: the
 // sync (and a SPEC-005 §7.5b ceiling restatement) keeps it only when it
 // clamped or the row is a zero-credit breaker fault, so re-pricing against it reproduces the stored credit.
-func verifiedReceiptExpectedCreditTx(ctx context.Context, tx *sql.Tx, requestCreditID int64, input HotPathInput, cached, ceiling sql.NullInt64, promptRate, completionRate, multiplier, share int64, faultFlag string) (BilledRow, bool, error) {
+func verifiedReceiptExpectedCreditQueryer(ctx context.Context, q snapshotQueryer, requestCreditID int64, input HotPathInput, cached, ceiling sql.NullInt64, promptRate, completionRate, multiplier, share int64, faultFlag string) (BilledRow, bool, error) {
 	var usageJSON string
-	err := tx.QueryRowContext(ctx, `
+	err := q.QueryRowContext(ctx, `
 SELECT sao.usage_canonical_json
   FROM ledger_request_credits lrc
   JOIN settlement_receipt_verdicts srv
@@ -1449,14 +1827,42 @@ func rateEntryMatches(entry RateCardEntry, promptRate, completionRate int64) boo
 		entry.CompletionCreditsPerMtok == completionRate
 }
 
-func ledgerRowExistsForRequestAttemptTx(ctx context.Context, tx *sql.Tx, requestID string, attemptN int, assignedID string) (bool, error) {
+func ledgerRowExistsForRequestAttemptQueryer(ctx context.Context, q snapshotQueryer, requestID string, attemptN int, assignedID string) (bool, error) {
 	var exists int
-	err := tx.QueryRowContext(ctx, `
+	err := q.QueryRowContext(ctx, `
 SELECT EXISTS(
     SELECT 1
       FROM ledger_request_credits
      WHERE request_id = ?
        AND attempt_n = ?
+       AND (
+           provider_assigned_id = ?
+           OR provider_id IN (
+               SELECT provider_id
+                 FROM ledger_provider_identity_snapshots
+                WHERE request_id = ?
+                  AND attempt_n = ?
+                  AND provider_assigned_id = ?
+           )
+       )
+)`, requestID, attemptN, assignedID, requestID, attemptN, assignedID).Scan(&exists)
+	if err != nil {
+		return false, err
+	}
+	return exists == 1, nil
+}
+
+func hasMutableLedgerRowForRequestAttemptQueryer(ctx context.Context, q snapshotQueryer, requestID string, attemptN int, assignedID string) (bool, error) {
+	var exists int
+	err := q.QueryRowContext(ctx, `
+SELECT EXISTS(
+    SELECT 1
+      FROM ledger_request_credits
+     WHERE request_id = ?
+       AND attempt_n = ?
+       AND quarantined = 0
+       AND settled = 0
+       AND settlement_id IS NULL
        AND (
            provider_assigned_id = ?
            OR provider_id IN (

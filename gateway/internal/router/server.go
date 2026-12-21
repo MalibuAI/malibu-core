@@ -442,19 +442,19 @@ func WithGoogleOAuthProvider(provider auth.OAuthProvider) Option {
 // write-free interface) so callers can pass any read-only
 // implementation; a *sqlite.Store opened via OpenReadOnly satisfies
 // it. See Server.readOnlyStore doc for the why (M2-4 / PERF-4).
-// WithReplicationMetrics registers a callback emitting Prometheus-format
-// replication gauges on operator-authorized /metrics and /admin/metrics scrapes.
-func WithReplicationMetrics(fn func() string) Option {
-	return func(s *Server) {
-		s.replicationMetrics = fn
-	}
-}
-
 func WithReadStore(store ReadStore) Option {
 	return func(s *Server) {
 		if store != nil {
 			s.readOnlyStore = store
 		}
+	}
+}
+
+// WithReplicationMetrics registers a callback emitting Prometheus-format
+// replication gauges on operator-authorized /metrics and /admin/metrics scrapes.
+func WithReplicationMetrics(fn func() string) Option {
+	return func(s *Server) {
+		s.replicationMetrics = fn
 	}
 }
 

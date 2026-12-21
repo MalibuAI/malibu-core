@@ -158,4 +158,46 @@ func TestCertReplicationRoundTripAndSecurity(t *testing.T) {
 	if _, err := ReadCertBundle(t.TempDir()); !errors.Is(err, ErrEmptyCerts) {
 		t.Fatalf("empty dir err = %v, want ErrEmptyCerts", err)
 	}
+
+	// Stale cert files removed on primary are pruned on standby.
+	stalePath := filepath.Join(dstDir, "caddy", "certificates", "acme", "api.example.com", "old.crt")
+	if err := os.WriteFile(stalePath, []byte("stale"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st3, err := SyncCertsOnce(context.Background(), client, baseURL, dstDir)
+	if err != nil {
+		t.Fatalf("third SyncCertsOnce failed: %v", err)
+	}
+	if st3.Pruned != 1 {
+		t.Fatalf("expected 1 pruned stale file, got %+v", st3)
+	}
+	if _, err := os.Stat(stalePath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stale file was not pruned: %v", err)
+	}
+
+	// Pre-decode size cap rejects oversized base64 without allocating huge slice.
+	oversize := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte("a"), MaxCertFileBytes+1))
+	osSum := sha256.Sum256(bytes.Repeat([]byte("a"), MaxCertFileBytes+1))
+	if _, err := InstallCertBundle(t.TempDir(), CertBundle{
+		Version: ProtocolVersion,
+		Files:   []CertFile{{Path: "caddy/certificates/acme/big.crt", SHA256: hex.EncodeToString(osSum[:]), ContentB64: oversize}},
+	}); err == nil {
+		t.Fatal("oversized cert file accepted")
+	}
+
+	// Empty certs and disabled certs map to typed errors.
+	emptySrv := &http.Server{Handler: Handler(map[string]*Source{}, HandlerOptions{Configured: []string{"gateway"}, CaddyDataDir: t.TempDir()})}
+	eln, _ := net.Listen("tcp", "127.0.0.1:0")
+	go func() { _ = emptySrv.Serve(tls.NewListener(eln, id.ServerTLS())) }()
+	defer emptySrv.Close()
+	if _, err := SyncCertsOnce(context.Background(), client, "https://"+eln.Addr().String(), t.TempDir()); !errors.Is(err, ErrEmptyCerts) {
+		t.Fatalf("empty source err = %v, want ErrEmptyCerts", err)
+	}
+	disabledSrv := &http.Server{Handler: Handler(map[string]*Source{}, HandlerOptions{Configured: []string{"gateway"}})}
+	dln, _ := net.Listen("tcp", "127.0.0.1:0")
+	go func() { _ = disabledSrv.Serve(tls.NewListener(dln, id.ServerTLS())) }()
+	defer disabledSrv.Close()
+	if _, err := SyncCertsOnce(context.Background(), client, "https://"+dln.Addr().String(), t.TempDir()); !errors.Is(err, ErrCertsDisabled) {
+		t.Fatalf("disabled source err = %v, want ErrCertsDisabled", err)
+	}
 }

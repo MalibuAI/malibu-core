@@ -18,6 +18,8 @@ const (
 	maxDstackKeyResponseBytes = 64 << 10
 	// DstackEd25519SeedBytes is the length of a derived Ed25519 seed.
 	DstackEd25519SeedBytes = 32
+	// DstackKeyAPIVersion identifies the pinned KDF/API family used by GetKey.
+	DstackKeyAPIVersion = "v0"
 )
 
 // DstackKeyResponse holds the response from dstack GetKey.
@@ -35,11 +37,12 @@ type DstackSocketKeyProvider struct {
 }
 
 // GetKey requests a deterministic key for path/purpose/algorithm from the
-// dstack guest agent. It prefers /v1/GetKey (dstack 0.6) and falls back to
-// /GetKey and /prpc/Dstack.GetKey only on 404.
+// dstack guest agent using a single pinned API/KDF family (v0: /GetKey,
+// /v0/GetKey, /prpc/Dstack.GetKey). It never mixes /v1/GetKey (different KDF)
+// with v0 endpoints, and falls back to alternate v0 paths ONLY on HTTP 404.
 //
 // The returned slice contains the raw key bytes (for algorithm="ed25519",
-// exactly 32 non-zero bytes). Callers must never log the returned bytes.
+// exactly 32 non-zero bytes). Callers must zero and never log the bytes.
 func (p *DstackSocketKeyProvider) GetKey(ctx context.Context, path, purpose, algorithm string) ([]byte, error) {
 	if p == nil || strings.TrimSpace(p.SocketPath) == "" {
 		return nil, Errorf(InvalidInput, "dstack socket path is required")
@@ -66,6 +69,8 @@ func (p *DstackSocketKeyProvider) GetKey(ctx context.Context, path, purpose, alg
 	client := &http.Client{
 		Timeout:   timeout,
 		Transport: transport,
+		// Never follow redirects off the Unix socket.
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 
 	reqBody := map[string]string{
@@ -80,49 +85,46 @@ func (p *DstackSocketKeyProvider) GetKey(ctx context.Context, path, purpose, alg
 		return nil, err
 	}
 
+	// Pinned to v0 API/KDF family across all replicas (never mix v1 and v0).
 	endpoints := []string{
-		"http://dstack/v1/GetKey",
 		"http://dstack/GetKey",
+		"http://dstack/v0/GetKey",
 		"http://dstack/prpc/Dstack.GetKey",
 	}
-	var firstErr, lastErr error
-	fail := func(err error) {
-		lastErr = err
-		if firstErr == nil {
-			firstErr = err
-		}
-	}
+	var lastErr error
 	for _, ep := range endpoints {
 		req, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, ep, bytes.NewReader(payload))
 		if reqErr != nil {
-			fail(reqErr)
-			continue
+			return nil, fmt.Errorf("dstack get_key build request: %w", reqErr)
 		}
 		req.Header.Set("Content-Type", "application/json")
 		resp, doErr := client.Do(req)
 		if doErr != nil {
-			fail(doErr)
-			continue
+			return nil, fmt.Errorf("dstack get_key request failed on %s: %w", ep, doErr)
 		}
 		body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxDstackKeyResponseBytes+1))
 		_ = resp.Body.Close()
 		if readErr != nil {
-			fail(readErr)
-			continue
+			clear(body)
+			return nil, fmt.Errorf("dstack get_key read failed on %s: %w", ep, readErr)
 		}
 		if len(body) > maxDstackKeyResponseBytes {
+			clear(body)
 			return nil, fmt.Errorf("dstack get_key response exceeds %d bytes", maxDstackKeyResponseBytes)
 		}
 		if resp.StatusCode == http.StatusNotFound {
+			clear(body)
 			lastErr = fmt.Errorf("%s returned 404", ep)
 			continue
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			fail(fmt.Errorf("%s returned HTTP %d", ep, resp.StatusCode))
-			continue
+			clear(body)
+			return nil, fmt.Errorf("dstack get_key %s returned HTTP %d", ep, resp.StatusCode)
 		}
 		var out DstackKeyResponse
-		if unmarshalErr := json.Unmarshal(body, &out); unmarshalErr != nil {
+		unmarshalErr := json.Unmarshal(body, &out)
+		clear(body)
+		if unmarshalErr != nil {
 			return nil, fmt.Errorf("decode dstack get_key response: %w", unmarshalErr)
 		}
 		rawHex := strings.TrimPrefix(strings.TrimSpace(out.Key), "0x")
@@ -133,16 +135,15 @@ func (p *DstackSocketKeyProvider) GetKey(ctx context.Context, path, purpose, alg
 		if decErr != nil {
 			return nil, fmt.Errorf("decode dstack get_key hex: %w", decErr)
 		}
-		if algorithm == "ed25519" && len(keyBytes) != DstackEd25519SeedBytes {
+		if strings.EqualFold(algorithm, "ed25519") && len(keyBytes) != DstackEd25519SeedBytes {
+			clear(keyBytes)
 			return nil, fmt.Errorf("dstack get_key returned %d bytes for ed25519, want %d", len(keyBytes), DstackEd25519SeedBytes)
 		}
 		if isAllZero(keyBytes) {
+			clear(keyBytes)
 			return nil, fmt.Errorf("dstack get_key returned all-zero key")
 		}
 		return keyBytes, nil
-	}
-	if firstErr != nil {
-		return nil, fmt.Errorf("dstack get_key request failed: %w", firstErr)
 	}
 	return nil, fmt.Errorf("dstack get_key request failed: %w", lastErr)
 }

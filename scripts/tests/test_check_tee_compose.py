@@ -1378,8 +1378,17 @@ class StandbyComposeTest(unittest.TestCase):
                 "    stop_grace_period: 75s\n    environment:\n      XDG_DATA_HOME: /data\n",
                 '    ports:\n      - "443:443"\n    stop_grace_period: 75s\n    environment:\n      XDG_DATA_HOME: /data\n',
             ),
+            "caddy root user": base.replace('    user: "65532:65532"\n', ""),
             "acme issuer": base.replace("auto_https off", "auto_https disable_redirects\n        # issuer acme"),
             "seller parity mismatch": base.replace("self_serve: false", "self_serve: true"),
+            "template anchor bypass": base.replace(
+                "      CADDYFILE_TEMPLATE: *caddyfile_template\n",
+                "      CADDYFILE_TEMPLATE: |\n        http://:8080 {\n          respond evil 200\n        }\n",
+            ),
+            "missing source commit pin": base.replace(
+                "    # image-source-commit: 393c04029578c9a82f6f8a3d76c359020b95978e\n", "",
+            ),
+            "non-tmpfs peer-key volume": base.replace("type: tmpfs", "type: ext4"),
         }
         for label, mutated in cases.items():
             with self.subTest(label):

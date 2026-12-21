@@ -44,8 +44,8 @@ func TestDstackSocketKeyProvider(t *testing.T) {
 		wantPath string
 		respKey  string
 	}{
-		{"v1", "/v1/GetKey", wantHex},
-		{"legacy fallback", "/GetKey", "0x" + wantHex},
+		{"v0 default", "/GetKey", wantHex},
+		{"v0 explicit fallback", "/v0/GetKey", "0x" + wantHex},
 		{"prpc fallback", "/prpc/Dstack.GetKey", wantHex},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -62,14 +62,14 @@ func TestDstackSocketKeyProvider(t *testing.T) {
 				_ = json.NewEncoder(w).Encode(DstackKeyResponse{Key: tc.respKey})
 			})
 			p := &DstackSocketKeyProvider{SocketPath: sock}
-			got, err := p.GetKey(context.Background(), "malibu-gateway-peer/v1", "peer-mtls", "ed25519")
+			got, err := p.GetKey(context.Background(), "malibu-gateway-peer/v1", "peer-mtls", "ED25519")
 			if err != nil {
 				t.Fatalf("GetKey failed: %v", err)
 			}
 			if !bytes.Equal(got, want) {
 				t.Fatalf("got %x, want %x", got, want)
 			}
-			if gotReq["path"] != "malibu-gateway-peer/v1" || gotReq["purpose"] != "peer-mtls" || gotReq["algorithm"] != "ed25519" {
+			if gotReq["path"] != "malibu-gateway-peer/v1" || gotReq["purpose"] != "peer-mtls" || gotReq["algorithm"] != "ED25519" {
 				t.Fatalf("unexpected request body: %v", gotReq)
 			}
 		})
@@ -99,18 +99,50 @@ func TestDstackSocketKeyProviderRejectsBadResponses(t *testing.T) {
 		})
 	}
 
-	t.Run("keeps first real error over later 404", func(t *testing.T) {
+	t.Run("stops fallback on HTTP 500 even if next endpoint returns 200", func(t *testing.T) {
+		var calls int
 		sock := startFakeDstackKeyServer(t, func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path == "/v1/GetKey" {
+			calls++
+			if r.URL.Path == "/GetKey" {
 				http.Error(w, "boom", http.StatusInternalServerError)
 				return
 			}
-			http.NotFound(w, r)
+			_ = json.NewEncoder(w).Encode(DstackKeyResponse{Key: strings.Repeat("42", 32)})
 		})
 		p := &DstackSocketKeyProvider{SocketPath: sock}
 		_, err := p.GetKey(context.Background(), "malibu-gateway-peer/v1", "peer-mtls", "ed25519")
 		if err == nil || !strings.Contains(err.Error(), "HTTP 500") {
 			t.Fatalf("expected HTTP 500 error, got %v", err)
+		}
+		if calls != 1 {
+			t.Fatalf("expected no fallback after non-404, got %d calls", calls)
+		}
+	})
+
+	t.Run("never calls v1 endpoint", func(t *testing.T) {
+		var v1Called bool
+		sock := startFakeDstackKeyServer(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/v1/GetKey" {
+				v1Called = true
+			}
+			http.NotFound(w, r)
+		})
+		p := &DstackSocketKeyProvider{SocketPath: sock}
+		if _, err := p.GetKey(context.Background(), "malibu-gateway-peer/v1", "peer-mtls", "ed25519"); err == nil {
+			t.Fatal("expected error when all v0 endpoints return 404")
+		}
+		if v1Called {
+			t.Fatal("must not mix v1 endpoint with v0 KDF")
+		}
+	})
+
+	t.Run("disables redirects", func(t *testing.T) {
+		sock := startFakeDstackKeyServer(t, func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, "http://dstack/v0/GetKey", http.StatusFound)
+		})
+		p := &DstackSocketKeyProvider{SocketPath: sock}
+		if _, err := p.GetKey(context.Background(), "malibu-gateway-peer/v1", "peer-mtls", "ed25519"); err == nil {
+			t.Fatal("expected redirect to fail closed")
 		}
 	})
 }

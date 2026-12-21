@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -271,7 +272,6 @@ func FetchDatabasesManifest(ctx context.Context, client *http.Client, baseURL st
 		return m, fmt.Errorf("replica: fetch databases manifest: source answered %d: %s", resp.StatusCode, bytes.TrimSpace(msg))
 	}
 	dec := json.NewDecoder(io.LimitReader(resp.Body, 64<<10))
-	dec.DisallowUnknownFields()
 	if err := dec.Decode(&m); err != nil {
 		return m, fmt.Errorf("replica: decode databases manifest: %w", err)
 	}
@@ -301,6 +301,7 @@ func Handler(sources map[string]*Source, opts ...HandlerOptions) http.Handler {
 	}
 	sort.Strings(configured)
 	certsDir := strings.TrimSpace(opt.CaddyDataDir)
+	var certsMu sync.Mutex
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /peer/v1/databases", func(w http.ResponseWriter, r *http.Request) {
@@ -326,6 +327,12 @@ func Handler(sources map[string]*Source, opts ...HandlerOptions) http.Handler {
 			http.NotFound(w, r)
 			return
 		}
+		if !certsMu.TryLock() {
+			w.Header().Set(StatusHeader, "busy")
+			http.Error(w, ErrSourceBusy.Error(), http.StatusServiceUnavailable)
+			return
+		}
+		defer certsMu.Unlock()
 		bundle, err := ReadCertBundle(certsDir)
 		if errors.Is(err, ErrEmptyCerts) {
 			w.Header().Set(StatusHeader, "empty")
@@ -334,12 +341,13 @@ func Handler(sources map[string]*Source, opts ...HandlerOptions) http.Handler {
 		}
 		if err != nil {
 			slog.Warn("replica cert bundle read failed", "error", err)
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+			http.Error(w, "certificate bundle unavailable", http.StatusInternalServerError)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
-		_ = json.NewEncoder(w).Encode(bundle)
+		sw := &stallWriter{w: w, rc: http.NewResponseController(w)}
+		_ = json.NewEncoder(sw).Encode(bundle)
 	})
 	mux.HandleFunc("POST /peer/v1/sync/{name}", func(w http.ResponseWriter, r *http.Request) {
 		if r.TLS == nil || len(r.TLS.PeerCertificates) == 0 {
@@ -349,6 +357,11 @@ func Handler(sources map[string]*Source, opts ...HandlerOptions) http.Handler {
 		src, ok := sources[r.PathValue("name")]
 		if !ok {
 			http.NotFound(w, r)
+			return
+		}
+		if src.IsBusy() {
+			w.Header().Set(StatusHeader, statusCode(ErrSourceBusy))
+			http.Error(w, ErrSourceBusy.Error(), http.StatusServiceUnavailable)
 			return
 		}
 		req, theirs, err := ParseSyncRequest(r.Body)

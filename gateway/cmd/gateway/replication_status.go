@@ -13,11 +13,11 @@ import (
 )
 
 type dbReplicaStatus struct {
-	Verified               bool
-	VerifiedAt             time.Time
-	LastPassDuration       time.Duration
-	Stopped                bool
-	LastError              string
+	Verified         bool
+	VerifiedAt       time.Time
+	LastPassDuration time.Duration
+	Stopped          bool
+	LastError        string
 }
 
 type certReplicaStatus struct {
@@ -35,6 +35,8 @@ type standbyStatus struct {
 	dbs            map[string]*dbReplicaStatus
 	certs          certReplicaStatus
 	manifestParity bool
+	servingParity  bool
+	certsParity    bool
 	manifestError  string
 	manifestSeen   bool
 }
@@ -51,7 +53,7 @@ func newStandbyStatus(dbNames []string, certsEnabled bool, ver string) *standbyS
 	}
 }
 
-func (s *standbyStatus) recordDBPass(name string, verified bool, dur time.Duration, stopped bool, err error) {
+func (s *standbyStatus) recordDBPass(name string, verified bool, dur time.Duration, stopped bool, errCode string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	st, ok := s.dbs[name]
@@ -61,39 +63,33 @@ func (s *standbyStatus) recordDBPass(name string, verified bool, dur time.Durati
 	}
 	st.LastPassDuration = dur
 	st.Stopped = stopped
-	if err != nil {
-		st.LastError = err.Error()
-		return
-	}
-	st.LastError = ""
-	if verified {
+	st.LastError = errCode
+	if errCode == "" && verified {
 		st.Verified = true
 		st.VerifiedAt = time.Now().UTC()
 	}
 }
 
-func (s *standbyStatus) recordCertPass(files int, verified bool, dur time.Duration, err error) {
+func (s *standbyStatus) recordCertPass(files int, verified bool, dur time.Duration, errCode string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.certs.LastPassDuration = dur
-	if err != nil {
-		s.certs.LastError = err.Error()
-		return
-	}
-	s.certs.LastError = ""
-	if verified {
+	s.certs.LastError = errCode
+	if errCode == "" && verified {
 		s.certs.Verified = true
 		s.certs.VerifiedAt = time.Now().UTC()
 		s.certs.Files = files
 	}
 }
 
-func (s *standbyStatus) recordManifest(parity bool, errMsg string) {
+func (s *standbyStatus) recordManifest(configParity, servingParity, certsParity bool, errCode string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.manifestSeen = true
-	s.manifestParity = parity
-	s.manifestError = errMsg
+	s.manifestParity = configParity
+	s.servingParity = servingParity
+	s.certsParity = certsParity
+	s.manifestError = errCode
 }
 
 func (s *standbyStatus) sortedDBNamesLocked() []string {
@@ -106,12 +102,12 @@ func (s *standbyStatus) sortedDBNamesLocked() []string {
 }
 
 type readyzDBPayload struct {
-	Verified               bool     `json:"verified"`
-	VerifiedAt             string   `json:"verified_at,omitempty"`
-	LagSeconds             *float64 `json:"lag_seconds"`
-	LastPassDurationSecs   float64  `json:"last_pass_duration_seconds"`
-	Stopped                bool     `json:"stopped"`
-	LastError              string   `json:"last_error,omitempty"`
+	Verified             bool     `json:"verified"`
+	VerifiedAt           string   `json:"verified_at,omitempty"`
+	LagSeconds           *float64 `json:"lag_seconds"`
+	LastPassDurationSecs float64  `json:"last_pass_duration_seconds"`
+	Stopped              bool     `json:"stopped"`
+	LastError            string   `json:"last_error,omitempty"`
 }
 
 type readyzCertsPayload struct {
@@ -129,6 +125,8 @@ type standbyReadyzResponse struct {
 	Role           string                     `json:"role"`
 	Version        string                     `json:"version"`
 	ManifestParity *bool                      `json:"manifest_parity"`
+	ServingParity  *bool                      `json:"serving_parity"`
+	CertsParity    *bool                      `json:"certs_parity"`
 	ManifestError  string                     `json:"manifest_error,omitempty"`
 	Databases      map[string]readyzDBPayload `json:"databases"`
 	Certs          readyzCertsPayload         `json:"certs"`
@@ -144,8 +142,10 @@ func (s *standbyStatus) readyzPayload(now time.Time) standbyReadyzResponse {
 		Databases: make(map[string]readyzDBPayload, len(s.dbs)),
 	}
 	if s.manifestSeen {
-		p := s.manifestParity
-		resp.ManifestParity = &p
+		mp, sp, cp := s.manifestParity, s.servingParity, s.certsParity
+		resp.ManifestParity = &mp
+		resp.ServingParity = &sp
+		resp.CertsParity = &cp
 		resp.ManifestError = s.manifestError
 	}
 	for name, st := range s.dbs {
@@ -183,6 +183,13 @@ func (s *standbyStatus) readyzPayload(now time.Time) standbyReadyzResponse {
 	return resp
 }
 
+func boolGauge(v bool) int {
+	if v {
+		return 1
+	}
+	return 0
+}
+
 func (s *standbyStatus) prometheus(now time.Time) string {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -193,12 +200,14 @@ func (s *standbyStatus) prometheus(now time.Time) string {
 
 	b.WriteString("# HELP gateway_replication_manifest_parity Whether standby and primary configured database lists match (1 = match, 0 = mismatch).\n")
 	b.WriteString("# TYPE gateway_replication_manifest_parity gauge\n")
+	b.WriteString("# HELP gateway_replication_serving_parity Whether all standby-configured databases are currently served by primary (1 = yes, 0 = no).\n")
+	b.WriteString("# TYPE gateway_replication_serving_parity gauge\n")
+	b.WriteString("# HELP gateway_replication_certs_parity Whether primary and standby cert replication settings match (1 = match, 0 = mismatch).\n")
+	b.WriteString("# TYPE gateway_replication_certs_parity gauge\n")
 	if s.manifestSeen {
-		v := 0
-		if s.manifestParity {
-			v = 1
-		}
-		fmt.Fprintf(&b, "gateway_replication_manifest_parity %d\n", v)
+		fmt.Fprintf(&b, "gateway_replication_manifest_parity %d\n", boolGauge(s.manifestParity))
+		fmt.Fprintf(&b, "gateway_replication_serving_parity %d\n", boolGauge(s.servingParity))
+		fmt.Fprintf(&b, "gateway_replication_certs_parity %d\n", boolGauge(s.certsParity))
 	}
 
 	b.WriteString("# HELP gateway_replication_verified Whether the standby copy has verified against a primary snapshot (1 = yes, 0 = no).\n")
@@ -211,15 +220,7 @@ func (s *standbyStatus) prometheus(now time.Time) string {
 	b.WriteString("# TYPE gateway_replication_stopped gauge\n")
 	for _, name := range s.sortedDBNamesLocked() {
 		st := s.dbs[name]
-		verified := 0
-		if st.Verified {
-			verified = 1
-		}
-		stopped := 0
-		if st.Stopped {
-			stopped = 1
-		}
-		fmt.Fprintf(&b, "gateway_replication_verified{db=%q} %d\n", name, verified)
+		fmt.Fprintf(&b, "gateway_replication_verified{db=%q} %d\n", name, boolGauge(st.Verified))
 		if !st.VerifiedAt.IsZero() {
 			lag := now.Sub(st.VerifiedAt).Seconds()
 			if lag < 0 {
@@ -228,16 +229,12 @@ func (s *standbyStatus) prometheus(now time.Time) string {
 			fmt.Fprintf(&b, "gateway_replication_lag_seconds{db=%q} %.3f\n", name, lag)
 		}
 		fmt.Fprintf(&b, "gateway_replication_last_pass_duration_seconds{db=%q} %.3f\n", name, st.LastPassDuration.Seconds())
-		fmt.Fprintf(&b, "gateway_replication_stopped{db=%q} %d\n", name, stopped)
+		fmt.Fprintf(&b, "gateway_replication_stopped{db=%q} %d\n", name, boolGauge(st.Stopped))
 	}
 	if s.certs.Enabled {
-		cver := 0
-		if s.certs.Verified {
-			cver = 1
-		}
 		b.WriteString("# HELP gateway_replication_certs_verified Whether replicated TLS certificates verified against the primary bundle (1 = yes, 0 = no).\n")
 		b.WriteString("# TYPE gateway_replication_certs_verified gauge\n")
-		fmt.Fprintf(&b, "gateway_replication_certs_verified %d\n", cver)
+		fmt.Fprintf(&b, "gateway_replication_certs_verified %d\n", boolGauge(s.certs.Verified))
 		b.WriteString("# HELP gateway_replication_certs_files Number of verified replicated TLS certificate files.\n")
 		b.WriteString("# TYPE gateway_replication_certs_files gauge\n")
 		fmt.Fprintf(&b, "gateway_replication_certs_files %d\n", s.certs.Files)

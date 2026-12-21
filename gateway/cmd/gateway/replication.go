@@ -80,7 +80,7 @@ func readPeerSeedFile(path string) ([]byte, error) {
 	if !filepath.IsAbs(path) {
 		return nil, fmt.Errorf("must be an absolute path")
 	}
-	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -447,14 +447,30 @@ func runStandby(ctx context.Context, o replicationOptions, dbs map[string]string
 			return 0
 		}
 		if mErr == nil {
-			if !slices.Equal(manifest.Configured, wantDBs) {
-				msg := fmt.Sprintf("database config mismatch: primary=%v standby=%v", manifest.Configured, wantDBs)
-				status.recordManifest(false, msg)
-				slog.Error("replication standby: "+msg)
-			} else {
-				status.recordManifest(true, "")
+			configMatch := slices.Equal(manifest.Configured, wantDBs)
+			certsMatch := manifest.CertsEnabled == (o.CaddyDataDir != "")
+			var servingMissing []string
+			for _, name := range wantDBs {
+				if !slices.Contains(manifest.Databases, name) {
+					servingMissing = append(servingMissing, name)
+				}
+			}
+			servingMatch := len(servingMissing) == 0
+			switch {
+			case !configMatch:
+				status.recordManifest(false, false, false, "config_mismatch")
+				slog.Error("replication standby: database config mismatch", "primary", manifest.Configured, "standby", wantDBs)
+			case !certsMatch:
+				status.recordManifest(false, servingMatch, false, "certs_parity_mismatch")
+				slog.Error("replication standby: cert replication config mismatch", "primary_certs_enabled", manifest.CertsEnabled, "standby_certs_enabled", o.CaddyDataDir != "")
+			case !servingMatch:
+				status.recordManifest(true, false, true, "source_database_unavailable")
+				slog.Warn("replication standby: primary is missing configured database(s)", "missing", servingMissing)
+			default:
+				status.recordManifest(true, true, true, "")
 			}
 		} else {
+			status.recordManifest(false, false, false, "manifest_fetch_failed")
 			slog.Warn("replication standby: manifest check failed", "error", mErr)
 		}
 
@@ -478,7 +494,7 @@ func runStandby(ctx context.Context, o replicationOptions, dbs map[string]string
 				errors.Is(err, replica.ErrRefused) {
 				// Only this copy stops; the others keep following. The
 				// process ends once no copy is left to follow.
-				status.recordDBPass(f.Name, false, dur, true, err)
+				status.recordDBPass(f.Name, false, dur, true, "operator_action_required")
 				slog.Error("replication standby: copy needs an operator; no longer following it", "db", f.Name, "path", f.Path, "error", err)
 				stopped[f.Name] = true
 				if len(stopped) == len(followers) {
@@ -489,19 +505,19 @@ func runStandby(ctx context.Context, o replicationOptions, dbs map[string]string
 			if errors.Is(err, replica.ErrUnknownDatabase) {
 				// The primary does not serve it (its seller market did not
 				// start, or the configs differ); keep the other databases.
-				status.recordDBPass(f.Name, false, dur, false, err)
+				status.recordDBPass(f.Name, false, dur, false, "unknown_database")
 				slog.Error("replication: primary does not serve this database", "db", f.Name)
 				continue
 			}
 			if errors.Is(err, replica.ErrCoolingDown) || errors.Is(err, replica.ErrSourceBusy) {
-				status.recordDBPass(f.Name, false, dur, false, err)
+				status.recordDBPass(f.Name, false, dur, false, "source_deferred")
 				slog.Info("replication pass deferred by the source", "db", f.Name, "reason", err)
 				continue
 			}
 			// Anything else, including ErrBusy (another process holding this
 			// copy's lock for a pass), is retried at the next interval.
 			if err != nil {
-				status.recordDBPass(f.Name, false, dur, false, err)
+				status.recordDBPass(f.Name, false, dur, false, "sync_failed")
 				lag := "never"
 				if t, ok := lastVerified[f.Name]; ok {
 					lag = time.Since(t).Round(time.Second).String()
@@ -514,7 +530,7 @@ func runStandby(ctx context.Context, o replicationOptions, dbs map[string]string
 				prev = time.Since(t).Round(time.Second).String()
 			}
 			lastVerified[f.Name] = time.Now()
-			status.recordDBPass(f.Name, st.Verified, dur, false, nil)
+			status.recordDBPass(f.Name, st.Verified, dur, false, "")
 			slog.Info("replication pass", "db", f.Name, "pages", st.PageCount, "pages_written", st.PagesWritten,
 				"truncated", st.Truncated, "verified", st.Verified, "duration_ms", st.Duration.Milliseconds(),
 				"previous_verified_ago", prev)
@@ -534,15 +550,21 @@ func runStandby(ctx context.Context, o replicationOptions, dbs map[string]string
 				cDur = cst.Duration
 			}
 			if cerr != nil {
-				status.recordCertPass(0, false, cDur, cerr)
+				code := "cert_sync_failed"
+				if errors.Is(cerr, replica.ErrEmptyCerts) {
+					code = "certs_empty"
+				} else if errors.Is(cerr, replica.ErrCertsDisabled) {
+					code = "certs_disabled"
+				}
+				status.recordCertPass(0, false, cDur, code)
 				if errors.Is(cerr, replica.ErrEmptyCerts) || errors.Is(cerr, replica.ErrCertsDisabled) {
 					slog.Info("replication standby: certs not yet available", "reason", cerr)
 				} else {
 					slog.Warn("replication standby: cert sync failed", "error", cerr)
 				}
 			} else {
-				status.recordCertPass(cst.Files, cst.Verified, cDur, nil)
-				slog.Info("replication standby: certs synced", "files", cst.Files, "updated", cst.Updated, "duration_ms", cDur.Milliseconds())
+				status.recordCertPass(cst.Files, cst.Verified, cDur, "")
+				slog.Info("replication standby: certs synced", "files", cst.Files, "updated", cst.Updated, "pruned", cst.Pruned, "duration_ms", cDur.Milliseconds())
 			}
 		}
 		select {

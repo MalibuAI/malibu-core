@@ -57,6 +57,9 @@ class CheckEnvFileTest(unittest.TestCase):
         for bad in ("MACPROVIDER_GATEWAY_PEER_KEY_SEED", "MACPROVIDER_GATEWAY_PEER_KEY_SEED_PREVIOUS"):
             _, errs = mod.check("a: ${FOO:?required}\n", f"FOO=1\n{bad}=" + "07" * 32 + "\n")
             self.assertTrue(any(bad in e and "forbidden" in e for e in errs), errs)
+            # Duplicate-key overwrite and export\t bypass attempts must fail.
+            _, errs2 = mod.check("a: ${FOO:?required}\n", f"FOO=1\nexport\t{bad}=" + "07" * 32 + f"\n{bad}=\n")
+            self.assertTrue(any(bad in e and "forbidden" in e for e in errs2), errs2)
 
 
 if __name__ == "__main__":

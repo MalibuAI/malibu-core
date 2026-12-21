@@ -318,11 +318,10 @@ PROD_ALLOWED_KEYS = {
     **ALLOWED_KEYS,
     "config-init": ALLOWED_KEYS["config-init"] | {"tmpfs"},
     "netns": ALLOWED_KEYS["netns"] | {"ports"},
-    "peer-key-init": HARDENING | {"image", "command", "network_mode", "environment", "volumes", "tmpfs"},
 }
 STANDBY_ALLOWED_KEYS = {
     "config-init": PROD_ALLOWED_KEYS["config-init"],
-    "peer-key-init": PROD_ALLOWED_KEYS["peer-key-init"],
+    "peer-key-init": HARDENING | {"image", "command", "network_mode", "environment", "volumes", "tmpfs"},
     "netns": ALLOWED_KEYS["netns"],
     "caddy": ALLOWED_KEYS["caddy"] - {"ports"},
     "gateway": ALLOWED_KEYS["gateway"],
@@ -341,7 +340,6 @@ FORBIDDEN_PEER_SEED_ENVS = (
     "MACPROVIDER_GATEWAY_PEER_KEY_SEED_PREVIOUS",
 )
 PROD_EXPECTED_COMMAND = {k: EXPECTED_COMMAND[k] for k in ("gateway", "db-import")}
-PROD_EXPECTED_COMMAND["peer-key-init"] = ["-peer-key-init"]
 # Prod image job cap (one account must fit a 4-image batch). Mirrors the gateway's
 # config.MaxImageJobConcurrency and router.imageAccountCap.
 PROD_IMAGE_MAX_CONCURRENCY_MIN = 16
@@ -383,7 +381,7 @@ DB_IMPORT_ENV = set(DB_IMPORT_OPTIONAL_ENV)
 # value cannot slip past a check that reads only part of a service. A
 # reviewed prod change updates the hash in the same PR:
 #   python3 scripts/check_tee_compose.py --print-expected prod-hash
-PROD_CANONICAL_SHA256 = "ed3def113af25ed4dd5ce54088d061e1bc775872f35934c91e16935320b0cbb0"
+PROD_CANONICAL_SHA256 = "db53e92d64a78b8b63e86b7f620f43c4a334647d67f24372a5c6e1fdf22c58ae"
 PROD_SEALED_ONLY_LINES = "features:\n  ehbp:\n    tee_sealed_only: true\n"
 PRELAUNCH_BEGIN = "cat >\"$malibu_tmp\" <<'MALIBU_SECCOMP_PROFILE_EOF' || malibu_fail \"write $malibu_tmp\"\n"
 PRELAUNCH_END = "\nMALIBU_SECCOMP_PROFILE_EOF\n"
@@ -1805,7 +1803,7 @@ CANONICAL_STANDBY_PHALA: dict[str, Any] = {
 
 # Pinned canonical hash of deploy/tee/docker-compose.standby.yaml.
 # Update with: python3 scripts/check_tee_compose.py --print-expected standby-hash
-STANDBY_CANONICAL_SHA256 = "34257d5d0316f5f4b57adf6de57907fc790885e62312774c2eaf95098f4f5392"
+STANDBY_CANONICAL_SHA256 = "9085d820c998c501528cbb00149589d498b17ac57469b59a236938446f902e3c"
 
 
 def prod_is_attested(services: Any) -> bool:
@@ -2137,22 +2135,6 @@ def check_prod(
         errors.append("docker-compose.prod.yaml: caddy: ports must be ['443:443', '8080:8080']")
     if services["netns"].get("ports") != [f"{PEER_PORT}:{PEER_PORT}"]:
         errors.append(f"docker-compose.prod.yaml: netns: ports must be ['{PEER_PORT}:{PEER_PORT}']")
-    pki = services["peer-key-init"]
-    if pki.get("network_mode") != "none":
-        errors.append("docker-compose.prod.yaml: peer-key-init: network_mode must be 'none'")
-    if _env(pki) != PROD_PEER_KEY_INIT_ENV:
-        errors.append(f"docker-compose.prod.yaml: peer-key-init: environment must be {PROD_PEER_KEY_INIT_ENV}")
-    if (pki.get("volumes") or []) != PROD_PEER_KEY_INIT_VOLUMES:
-        errors.append("docker-compose.prod.yaml: peer-key-init: must mount only dstack.sock:ro and peer-key:/run/malibu-peer")
-    if pki.get("image") != services["gateway"].get("image"):
-        errors.append("docker-compose.prod.yaml: peer-key-init.image must match gateway.image")
-    if pki.get("restart") != "no":
-        errors.append("docker-compose.prod.yaml: peer-key-init: restart must be 'no'")
-    if pki.get("ulimits") != {"core": {"soft": 0, "hard": 0}}:
-        errors.append("docker-compose.prod.yaml: peer-key-init: ulimits must disable core dumps")
-    peer_vol = (prod_compose.get("volumes") or {}).get("peer-key")
-    if not (isinstance(peer_vol, dict) and (peer_vol.get("driver_opts") or {}).get("type") == "tmpfs"):
-        errors.append("docker-compose.prod.yaml: volumes.peer-key must be a tmpfs-backed volume")
     if services["gateway"].get("network_mode") != "service:netns":
         errors.append("docker-compose.prod.yaml: gateway: network_mode must be 'service:netns'")
     prod_gw_env = _env(services["gateway"])
@@ -2456,8 +2438,6 @@ def check_standby(
     if not isinstance(services, dict) or set(services) != set(STANDBY_ALLOWED_KEYS):
         errors.append(f"docker-compose.standby.yaml: services must be exactly {sorted(STANDBY_ALLOWED_KEYS)}")
         return errors
-    if "db-import" in services:
-        errors.append("docker-compose.standby.yaml: db-import must not exist on standby")
     if "DSTACK_DOCKER_" in standby_compose_text or any("DSTACK_DOCKER_" in x for x in _parsed_strings(standby_compose)):
         errors.append("docker-compose.standby.yaml: DSTACK_DOCKER_* must not reach any service")
     for bad_seed in FORBIDDEN_PEER_SEED_ENVS:
@@ -2465,7 +2445,10 @@ def check_standby(
         if pat.search(standby_compose_text) or any(pat.search(x) for x in _parsed_strings(standby_compose)):
             errors.append(f"docker-compose.standby.yaml: {bad_seed} is forbidden in TEE compose (use peer-key-init and _FILE)")
     for name, svc in services.items():
-        unknown = set(svc) - STANDBY_ALLOWED_KEYS[name] if isinstance(svc, dict) else set()
+        if not isinstance(svc, dict):
+            errors.append(f"docker-compose.standby.yaml: {name}: service must be a mapping")
+            continue
+        unknown = set(svc) - STANDBY_ALLOWED_KEYS[name]
         if unknown:
             errors.append(f"docker-compose.standby.yaml: {name}: keys not allowed: {sorted(unknown)}")
         if svc.get("read_only") is not True:
@@ -2495,11 +2478,26 @@ def check_standby(
             f"docker-compose.standby.yaml: canonical sha256 {got_hash}, STANDBY_CANONICAL_SHA256 is "
             f"{STANDBY_CANONICAL_SHA256}. Update with --print-expected standby-hash"
         )
+    # Validate single # image-source-commit and # image-inputs-id lines match staging.
+    st_sources = re.findall(r"^    # image-source-commit: (\S+)$", standby_compose_text, re.M)
+    st_inputs = re.findall(r"^    # image-inputs-id: (\S+)$", standby_compose_text, re.M)
+    pinned = pin_state == "pinned" or require_pinned
+    if len(st_sources) != 1 or (pinned and not COMMIT_RE.match(st_sources[0])) or (not pinned and st_sources[0] != "<pin>"):
+        errors.append(f"docker-compose.standby.yaml: must have exactly one valid # image-source-commit line, got {st_sources}")
+    if len(st_inputs) != 1 or (pinned and not HEX64_RE.match(st_inputs[0])) or (not pinned and st_inputs[0] != "<pin>"):
+        errors.append(f"docker-compose.standby.yaml: must have exactly one valid # image-inputs-id line, got {st_inputs}")
     if isinstance(staging_compose, dict) and isinstance(staging_compose.get("services"), dict):
         st_svcs = staging_compose["services"]
         for svc_name in ("gateway", "caddy", "netns", "config-init"):
-            if services[svc_name].get("image") != st_svcs[svc_name].get("image"):
+            if services[svc_name].get("image") != (st_svcs.get(svc_name) or {}).get("image"):
                 errors.append(f"docker-compose.standby.yaml: {svc_name}.image must match docker-compose.staging.yaml")
+    # Ensure config-init template env vars match x-malibu-templates anchors exactly.
+    templates = standby_compose.get("x-malibu-templates") or {}
+    if set(templates) != {"gateway_yaml", "caddyfile"}:
+        errors.append("docker-compose.standby.yaml: x-malibu-templates must hold exactly gateway_yaml and caddyfile")
+    ci_env = _env(services["config-init"])
+    if ci_env.get("GATEWAY_YAML_TEMPLATE") != templates.get("gateway_yaml") or ci_env.get("CADDYFILE_TEMPLATE") != templates.get("caddyfile"):
+        errors.append("docker-compose.standby.yaml: config-init templates must equal x-malibu-templates anchors")
     pki = services["peer-key-init"]
     if pki.get("image") != services["gateway"].get("image"):
         errors.append("docker-compose.standby.yaml: peer-key-init.image must match gateway.image")
@@ -2508,8 +2506,16 @@ def check_standby(
     if _env(pki) != PROD_PEER_KEY_INIT_ENV or (pki.get("volumes") or []) != PROD_PEER_KEY_INIT_VOLUMES:
         errors.append("docker-compose.standby.yaml: peer-key-init env/volumes mismatch")
     peer_vol = (standby_compose.get("volumes") or {}).get("peer-key")
-    if not (isinstance(peer_vol, dict) and (peer_vol.get("driver_opts") or {}).get("type") == "tmpfs"):
-        errors.append("docker-compose.standby.yaml: volumes.peer-key must be a tmpfs-backed volume")
+    peer_opts = peer_vol.get("driver_opts") if isinstance(peer_vol, dict) else None
+    opts_str = str((peer_opts or {}).get("o", ""))
+    if not (
+        isinstance(peer_vol, dict)
+        and peer_vol.get("driver") == "local"
+        and (peer_opts or {}).get("type") == "tmpfs"
+        and (peer_opts or {}).get("device") == "tmpfs"
+        and all(tok in opts_str.split(",") for tok in ("mode=0700", "uid=65532", "gid=65532"))
+    ):
+        errors.append("docker-compose.standby.yaml: volumes.peer-key must be a tmpfs volume with mode=0700,uid=65532,gid=65532")
     gw_env = _env(services["gateway"])
     if gw_env.get("MACPROVIDER_GATEWAY_REPLICATION_ROLE") != "standby":
         errors.append("docker-compose.standby.yaml: gateway must set MACPROVIDER_GATEWAY_REPLICATION_ROLE='standby'")
@@ -2527,6 +2533,8 @@ def check_standby(
         errors.append("docker-compose.standby.yaml: gateway must depend on config-init, peer-key-init, and netns (no db-import)")
     if services["caddy"].get("command") != PROD_CADDY_COMMAND:
         errors.append("docker-compose.standby.yaml: caddy must wait on /readyz before starting")
+    if services["caddy"].get("user") != "65532:65532":
+        errors.append("docker-compose.standby.yaml: caddy must run as user '65532:65532' (matching nonroot gateway caddy-data ownership)")
     if "caddy-data:/data:ro" not in (services["caddy"].get("volumes") or []):
         errors.append("docker-compose.standby.yaml: caddy must mount caddy-data:/data:ro")
     if "caddy-data:/var/lib/malibu-caddy-data" not in (services["gateway"].get("volumes") or []):

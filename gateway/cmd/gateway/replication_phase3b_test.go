@@ -28,11 +28,16 @@ func (f fakeKeyGetter) GetKey(_ context.Context, path, purpose, algorithm string
 	if path != "malibu-gateway-peer/v1" || purpose != "peer-mtls" || algorithm != "ed25519" {
 		return nil, errors.New("unexpected key params")
 	}
-	return f.key, nil
+	out := make([]byte, len(f.key))
+	copy(out, f.key)
+	return out, nil
 }
 
 func TestPeerKeyInitAndSeedFileLoading(t *testing.T) {
-	dir := t.TempDir()
+	dir := filepath.Join(t.TempDir(), "peer-dir")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
 	seedPath := filepath.Join(dir, "seed")
 	rawSeed := bytes.Repeat([]byte{0x07}, replica.SeedBytes)
 
@@ -46,6 +51,9 @@ func TestPeerKeyInitAndSeedFileLoading(t *testing.T) {
 	if strings.Contains(stdout.String(), testSeed) {
 		t.Fatal("stdout leaked raw seed hex")
 	}
+	if !strings.Contains(stdout.String(), "kdf=v0") {
+		t.Fatalf("stdout missing kdf version: %q", stdout.String())
+	}
 	fi, err := os.Stat(seedPath)
 	if err != nil {
 		t.Fatal(err)
@@ -54,19 +62,49 @@ func TestPeerKeyInitAndSeedFileLoading(t *testing.T) {
 		t.Fatalf("seed mode = %o, want 0400", fi.Mode().Perm())
 	}
 
-	// Load via MACPROVIDER_GATEWAY_PEER_KEY_SEED_FILE.
+	// Reject non-clean / relative / symlink / wrong-length / permissive-dir paths.
+	for _, tc := range []struct {
+		name string
+		out  string
+		key  []byte
+	}{
+		{"relative", "seed", rawSeed},
+		{"unclean", dir + "/./seed", rawSeed},
+		{"short key", seedPath, []byte{1, 2, 3}},
+	} {
+		var o, e bytes.Buffer
+		if c := runPeerKeyInit(context.Background(), envOf(map[string]string{envPeerKeyOut: tc.out}), fakeKeyGetter{key: tc.key}, &o, &e); c == exitOK {
+			t.Errorf("%s: expected failure", tc.name)
+		}
+	}
+	worldDir := filepath.Join(t.TempDir(), "open-dir")
+	if err := os.Mkdir(worldDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var o2, e2 bytes.Buffer
+	if c := runPeerKeyInit(context.Background(), envOf(map[string]string{envPeerKeyOut: filepath.Join(worldDir, "seed")}), fakeKeyGetter{key: rawSeed}, &o2, &e2); c == exitOK {
+		t.Fatal("accepted non-0700 output directory")
+	}
+
+	// Load via MACPROVIDER_GATEWAY_PEER_KEY_SEED_FILE and _PREVIOUS_FILE.
+	prevSeed := bytes.Repeat([]byte{0x08}, replica.SeedBytes)
+	prevPath := filepath.Join(dir, "seed-prev")
+	if err := os.WriteFile(prevPath, []byte(strings.Repeat("08", 32)+"\n"), 0o400); err != nil {
+		t.Fatal(err)
+	}
 	opts, err := resolveReplicationOptions(envOf(map[string]string{
-		envReplicationRole: roleStandby,
-		envPeerKeySeedFile: seedPath,
-		envPeerURL:         "https://peer.example:9444",
-		envStandbyListen:   "127.0.0.1:9443",
-		envCaddyDataDir:    filepath.Join(dir, "caddy-data"),
+		envReplicationRole:         roleStandby,
+		envPeerKeySeedFile:         seedPath,
+		envPeerKeySeedPreviousFile: prevPath,
+		envPeerURL:                 "https://peer.example:9444",
+		envStandbyListen:           "127.0.0.1:9443",
+		envCaddyDataDir:            filepath.Join(t.TempDir(), "caddy-data"),
 	}))
 	if err != nil {
 		t.Fatalf("resolveReplicationOptions with seed file failed: %v", err)
 	}
-	if !bytes.Equal(opts.Seed, rawSeed) {
-		t.Fatalf("loaded seed mismatch")
+	if !bytes.Equal(opts.Seed, rawSeed) || !bytes.Equal(opts.PrevSeed, prevSeed) {
+		t.Fatalf("loaded seed/prev mismatch")
 	}
 
 	// Reject both env seed and seed file set together.
@@ -77,6 +115,15 @@ func TestPeerKeyInitAndSeedFileLoading(t *testing.T) {
 		envPeerURL:         "https://peer.example:9444",
 	})); err == nil {
 		t.Fatal("accepted both seed env and seed file")
+	}
+	if _, err := resolveReplicationOptions(envOf(map[string]string{
+		envReplicationRole:         roleStandby,
+		envPeerKeySeedFile:         seedPath,
+		envPeerKeySeedPrevious:     strings.Repeat("08", 32),
+		envPeerKeySeedPreviousFile: prevPath,
+		envPeerURL:                 "https://peer.example:9444",
+	})); err == nil {
+		t.Fatal("accepted both previous seed env and previous seed file")
 	}
 
 	// Reject seed file when role is off.
@@ -126,15 +173,17 @@ func TestPeerKeyInitAndSeedFileLoading(t *testing.T) {
 }
 
 func TestImportDBRefusedForStandby(t *testing.T) {
-	var stdout, stderr bytes.Buffer
-	code := runImportDB(context.Background(), "/nonexistent", envOf(map[string]string{
-		envReplicationRole: roleStandby,
-	}), 1024, time.Second, &stdout, &stderr)
-	if code != exitFailed {
-		t.Fatalf("expected import-db failure on standby, got exit %d", code)
-	}
-	if !strings.Contains(stderr.String(), "standby") {
-		t.Fatalf("expected standby refusal message, got %q", stderr.String())
+	for _, env := range []map[string]string{
+		{envReplicationRole: roleStandby},
+		{envReplicationRole: "stanby"},
+		{envPeerURL: "https://peer.example:9444"},
+		{envStandbyListen: "127.0.0.1:9443"},
+	} {
+		var stdout, stderr bytes.Buffer
+		code := runImportDB(context.Background(), "/nonexistent", envOf(env), 1024, time.Second, &stdout, &stderr)
+		if code != exitFailed {
+			t.Fatalf("expected import-db refusal for %v, got exit %d", env, code)
+		}
 	}
 }
 
@@ -221,8 +270,8 @@ func TestStandbyReadyzMetricsAndManifestParityMismatch(t *testing.T) {
 	if *readyz.ManifestParity {
 		t.Fatalf("expected manifest_parity=false for mismatched seller config, got %+v", readyz)
 	}
-	if !strings.Contains(readyz.ManifestError, "seller") {
-		t.Fatalf("expected manifest error naming seller, got %q", readyz.ManifestError)
+	if readyz.ManifestError != "config_mismatch" {
+		t.Fatalf("expected sanitized manifest_error=config_mismatch, got %q", readyz.ManifestError)
 	}
 	if readyz.Databases["gateway"].LagSeconds == nil {
 		t.Fatal("expected non-nil lag_seconds after verification")
@@ -239,6 +288,8 @@ func TestStandbyReadyzMetricsAndManifestParityMismatch(t *testing.T) {
 	for _, want := range []string{
 		`gateway_replication_role{role="standby"} 1`,
 		`gateway_replication_manifest_parity 0`,
+		`gateway_replication_serving_parity 0`,
+		`gateway_replication_certs_parity 0`,
 		`gateway_replication_verified{db="gateway"} 1`,
 		`gateway_replication_lag_seconds{db="gateway"} `,
 		`gateway_replication_certs_verified 1`,

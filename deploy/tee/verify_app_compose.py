@@ -400,12 +400,14 @@ def verify(raw: bytes, deploy_dir: Path = DEPLOY_DIR, target: str = "staging") -
     stray = optional_env_refs(compose_text) - OPTIONAL_ENVS
     if stray:
         errors.append(f"{compose_name}: `${{NAME:-}}` is only allowed for {sorted(OPTIONAL_ENVS)}, found {sorted(stray)}")
-    if target in ("prod", "standby"):
-        for bad in sorted(FORBIDDEN_PEER_SEED_ENVS):
-            if re.search(rf"\b{re.escape(bad)}\b", compose_text):
-                errors.append(f"{compose_name}: {bad} is forbidden in TEE compose (use peer-key-init and _FILE)")
-            if type(envs) is list and bad in envs:
-                errors.append(f"allowed_envs: {bad} is forbidden in TEE deployments (use peer-key-init and _FILE)")
+    # Refuse escapes, line-continuation joins, and multi-document YAML across all targets.
+    for h_err in hidden_text_errors(compose_text):
+        errors.append(h_err.replace("docker-compose.prod.yaml (attested)", compose_name))
+    for bad in sorted(FORBIDDEN_PEER_SEED_ENVS):
+        if re.search(rf"\b{re.escape(bad)}\b", compose_text):
+            errors.append(f"{compose_name}: {bad} is forbidden in TEE compose (use peer-key-init and _FILE)")
+        if type(envs) is list and bad in envs:
+            errors.append(f"allowed_envs: {bad} is forbidden in TEE deployments (use peer-key-init and _FILE)")
     if (
         type(envs) is not list
         or any(type(e) is not str for e in envs)
@@ -744,7 +746,7 @@ def provenance(
             f"pinned image-source-commit: {source} ({base_ref} is {ahead or '?'} commit(s) ahead of it); "
             f"reproduce the pinned images from this trusted checkout with `DETERMINISM=1 bash "
             f"deploy/tee/build-images.sh pins --base {base_ref} --compose-from {sha}` (README step 3)"
-            + (" (it reads the staging compose file, whose pins the prod file was checked to equal)"
+            + (f" (it reads the staging compose file, whose pins the {target} file was checked to equal)"
                if target_compose != COMPOSE_PATH else "")
         )
         if attested:

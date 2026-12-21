@@ -4,6 +4,10 @@
 # deploy/tee/phala.standby.toml.
 #
 # Role: standby (#188 item 2, phase 3b).
+#   - PRECONDITION: do NOT deploy until *gateway_image is repinned to a build
+#     that includes -peer-key-init, MACPROVIDER_GATEWAY_PEER_KEY_SEED_FILE,
+#     MACPROVIDER_GATEWAY_STANDBY_LISTEN and MACPROVIDER_GATEWAY_CADDY_DATA_DIR
+#     (and /var/lib/malibu-caddy-data owned by 65532:65532 in Dockerfile.gateway).
 #   - Does NOT run db-import (seeds fresh volumes over peer mTLS).
 #   - Does NOT publish :443 or :9444 (never accepts buyer TLS or inbound peer).
 #   - Derives the shared Ed25519 peer seed from dstack getKey via peer-key-init
@@ -265,7 +269,9 @@ services:
     image: caddy:2.11.9-alpine@sha256:fc9cbc100585871d18d4e451cca7021785c90a7006087427ae5ceb3e4efe6424
     # Standby Caddy waits on /readyz (which always answers 503 on standby) and
     # publishes no ports, so it never binds :443 and never runs ACME issuance.
+    # Runs as 65532:65532 to match nonroot gateway ownership on caddy-data.
     command: ["/bin/sh", "-c", "trap 'exit 0' TERM; until wget -q -T 2 -O /dev/null http://172.30.250.3:9443/readyz; do sleep 1; done; exec caddy run --config /etc/caddy/Caddyfile --adapter caddyfile"]
+    user: "65532:65532"
     depends_on:
       config-init:
         condition: service_completed_successfully
@@ -342,8 +348,12 @@ services:
       GOOGLE_OAUTH_CLIENT_SECRET: ${GOOGLE_OAUTH_CLIENT_SECRET:?required}
       MALIBU_ROUTER_API_KEY: ${MALIBU_ROUTER_API_KEY:?required}
       MALIBU_ROUTER_CACHE_SECRET: ${MALIBU_ROUTER_CACHE_SECRET:?required}
+      MALIBU_RELAY_API_KEY: ${MALIBU_RELAY_API_KEY:?required}
+      MALIBU_TEE_API_KEY: ${MALIBU_TEE_API_KEY:?required}
       RESEND_API_KEY: ${RESEND_API_KEY:?required}
       MALIBU_EMAIL_UNSUBSCRIBE_SECRET: ${MALIBU_EMAIL_UNSUBSCRIBE_SECRET:?required}
+      MALIBU_MEDIA_IMAGE_API_KEY: ${MALIBU_MEDIA_IMAGE_API_KEY:?required}
+      MALIBU_MEDIA_VIDEO_API_KEY: ${MALIBU_MEDIA_VIDEO_API_KEY:?required}
       MALIBU_SELLER_VAULT_KEK: ${MALIBU_SELLER_VAULT_KEK:?required}
       MALIBU_SELLER_VAULT_FINGERPRINT_KEK: ${MALIBU_SELLER_VAULT_FINGERPRINT_KEK:?required}
       MALIBU_SELLER_EGRESS_PROXY_URL: ${MALIBU_SELLER_EGRESS_PROXY_URL:?required}

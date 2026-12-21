@@ -758,40 +758,6 @@ services:
     logging:
       driver: none
 
-  # One-shot: derives the shared Ed25519 peer seed from dstack
-  # getKey("malibu-gateway-peer/v1") into the tmpfs peer-key volume (mode 0400).
-  # Never placed in process environment variables.
-  peer-key-init:
-    image: *gateway_image
-    command: ["-peer-key-init"]
-    network_mode: none
-    environment:
-      MACPROVIDER_DSTACK_SOCKET: /var/run/dstack.sock
-      MACPROVIDER_PEER_KEY_PATH: malibu-gateway-peer/v1
-      MACPROVIDER_PEER_KEY_OUT: /run/malibu-peer/seed
-    volumes:
-      - type: bind
-        source: /var/run/dstack.sock
-        target: /var/run/dstack.sock
-        read_only: true
-      - peer-key:/run/malibu-peer
-    read_only: true
-    cap_drop:
-      - ALL
-    ipc: private
-    pids_limit: 32
-    ulimits:
-      core:
-        soft: 0
-        hard: 0
-    security_opt:
-      - no-new-privileges:true
-    tmpfs:
-      - /tmp:rw,noexec,nosuid,nodev,size=4m
-    restart: "no"
-    logging:
-      driver: none
-
   tee-router:
     # image-source-commit: 393c04029578c9a82f6f8a3d76c359020b95978e
     # image-inputs-id: 3c590d9090123a9cf13c49f698c8214bffef6a2d26ce0576fb5e17e1aa1f1351
@@ -851,9 +817,3 @@ volumes:
   caddy-mtls:
   caddy-data:
   gateway-data:
-  peer-key:
-    driver: local
-    driver_opts:
-      type: tmpfs
-      device: tmpfs
-      o: "size=1m,mode=0700,uid=65532,gid=65532"

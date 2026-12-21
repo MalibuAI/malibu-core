@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -25,7 +26,8 @@ import (
 // The primary is the sole ACME issuer and serves its Caddy storage subtree
 // (<caddy-data>/caddy/certificates) over the mutual-TLS peer channel. The
 // standby pulls and atomically installs those files into its own Caddy storage
-// volume with owner-only permissions (0600 files, 0700 dirs).
+// volume with owner-only permissions (0600 files, 0700 dirs) and prunes stale
+// files not present in the verified bundle.
 const (
 	// CertsSubdir is the subtree inside XDG_DATA_HOME/caddy that holds ACME
 	// certificates, private keys, and metadata JSON.
@@ -41,6 +43,8 @@ const (
 	MaxCertPathLen = 256
 	// MaxCertPathDepth bounds the number of slash-separated segments.
 	MaxCertPathDepth = 6
+	// maxCertWalkEntries bounds directory entries traversed in ReadCertBundle.
+	maxCertWalkEntries = 512
 )
 
 // CertBundle is the JSON payload returned by GET /peer/v1/certs.
@@ -60,6 +64,7 @@ type CertFile struct {
 type CertSyncStats struct {
 	Files    int
 	Updated  int
+	Pruned   int
 	Duration time.Duration
 	Verified bool
 }
@@ -123,6 +128,9 @@ func checkNoSymlinks(root string, rel string) error {
 	if fi.Mode()&os.ModeSymlink != 0 {
 		return fmt.Errorf("replica: symlink refused at %s", root)
 	}
+	if rel == "" {
+		return nil
+	}
 	cur := root
 	for _, seg := range strings.Split(rel, "/") {
 		cur = filepath.Join(cur, seg)
@@ -140,9 +148,44 @@ func checkNoSymlinks(root string, rel string) error {
 	return nil
 }
 
+// openAndReadRegular opens path with O_NOFOLLOW|O_NONBLOCK, verifies it is a
+// regular file, enforces maxBytes during the read, and optionally applies mode
+// via f.Chmod on the verified descriptor.
+func openAndReadRegular(filePath string, maxBytes int64, enforceMode os.FileMode) ([]byte, error) {
+	flags := os.O_RDONLY | syscall.O_NOFOLLOW | syscall.O_NONBLOCK
+	f, err := os.OpenFile(filePath, flags, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("replica: %s is not a regular file", filePath)
+	}
+	if info.Size() > maxBytes {
+		return nil, fmt.Errorf("replica: cert file %s exceeds %d bytes", filepath.Base(filePath), maxBytes)
+	}
+	if enforceMode != 0 && info.Mode().Perm() != enforceMode {
+		if err := f.Chmod(enforceMode); err != nil {
+			return nil, fmt.Errorf("replica: chmod %s: %w", filepath.Base(filePath), err)
+		}
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(raw)) > maxBytes {
+		return nil, fmt.Errorf("replica: cert file %s exceeds %d bytes", filepath.Base(filePath), maxBytes)
+	}
+	return raw, nil
+}
+
 // ReadCertBundle reads the certificate files under <caddyDataDir>/caddy/certificates
-// into a deterministic, SHA-256-tagged CertBundle. Symlinks and oversized files
-// are refused.
+// into a deterministic, SHA-256-tagged CertBundle. Symlinks, FIFOs, excessive
+// directory depth/entries, and oversized files are refused.
 func ReadCertBundle(caddyDataDir string) (CertBundle, error) {
 	if strings.TrimSpace(caddyDataDir) == "" {
 		return CertBundle{}, ErrEmptyCerts
@@ -177,12 +220,25 @@ func ReadCertBundle(caddyDataDir string) (CertBundle, error) {
 
 	var files []CertFile
 	var totalBytes int64
+	visited := 0
 	err = filepath.WalkDir(certsRoot, func(full string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
+		visited++
+		if visited > maxCertWalkEntries {
+			return fmt.Errorf("replica: cert directory exceeds %d entries", maxCertWalkEntries)
+		}
 		if d.Type()&os.ModeSymlink != 0 {
 			return fmt.Errorf("replica: symlink refused at %s", full)
+		}
+		relFS, err := filepath.Rel(cleanRoot, full)
+		if err != nil {
+			return err
+		}
+		rel := filepath.ToSlash(relFS)
+		if len(strings.Split(rel, "/")) > MaxCertPathDepth {
+			return fmt.Errorf("replica: cert directory exceeds depth %d", MaxCertPathDepth)
 		}
 		if d.IsDir() {
 			return nil
@@ -190,11 +246,6 @@ func ReadCertBundle(caddyDataDir string) (CertBundle, error) {
 		if !d.Type().IsRegular() {
 			return nil
 		}
-		relFS, err := filepath.Rel(cleanRoot, full)
-		if err != nil {
-			return err
-		}
-		rel := filepath.ToSlash(relFS)
 		if err := ValidateCertRelPath(rel); err != nil {
 			// Ignore non-cert sidecar files that Caddy may drop in its dir.
 			ext := strings.ToLower(path.Ext(rel))
@@ -206,22 +257,9 @@ func ReadCertBundle(caddyDataDir string) (CertBundle, error) {
 		if len(files) >= MaxCertFiles {
 			return fmt.Errorf("replica: cert bundle exceeds %d files", MaxCertFiles)
 		}
-		info, err := os.Lstat(full)
+		raw, err := openAndReadRegular(full, MaxCertFileBytes, 0)
 		if err != nil {
 			return err
-		}
-		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-			return fmt.Errorf("replica: %s is not a regular file", full)
-		}
-		if info.Size() > MaxCertFileBytes {
-			return fmt.Errorf("replica: cert file %s exceeds %d bytes", rel, MaxCertFileBytes)
-		}
-		raw, err := os.ReadFile(full)
-		if err != nil {
-			return err
-		}
-		if int64(len(raw)) > MaxCertFileBytes {
-			return fmt.Errorf("replica: cert file %s exceeds %d bytes", rel, MaxCertFileBytes)
 		}
 		totalBytes += int64(len(raw))
 		if totalBytes > MaxCertBundleBytes {
@@ -247,7 +285,8 @@ func ReadCertBundle(caddyDataDir string) (CertBundle, error) {
 
 // InstallCertBundle validates and atomically writes every file in bundle under
 // caddyDataDir with 0700 directories and 0600 files, rejecting symlinks, path
-// traversal, duplicate paths, size overruns, and hash mismatches.
+// traversal, duplicate paths, size overruns, and hash mismatches, and prunes
+// obsolete files under caddy/certificates/.
 func InstallCertBundle(caddyDataDir string, bundle CertBundle) (CertSyncStats, error) {
 	start := time.Now()
 	var st CertSyncStats
@@ -287,6 +326,9 @@ func InstallCertBundle(caddyDataDir string, bundle CertBundle) (CertSyncStats, e
 			return st, fmt.Errorf("replica: duplicate cert path %q", f.Path)
 		}
 		seen[f.Path] = struct{}{}
+		if base64.StdEncoding.DecodedLen(len(f.ContentB64)) > MaxCertFileBytes {
+			return st, fmt.Errorf("replica: cert file %q exceeds %d bytes", f.Path, MaxCertFileBytes)
+		}
 		raw, err := base64.StdEncoding.DecodeString(f.ContentB64)
 		if err != nil {
 			return st, fmt.Errorf("replica: decode cert file %q: %w", f.Path, err)
@@ -319,9 +361,10 @@ func InstallCertBundle(caddyDataDir string, bundle CertBundle) (CertSyncStats, e
 		if err := checkNoSymlinks(cleanRoot, df.rel); err != nil {
 			return st, err
 		}
-		if existing, err := os.ReadFile(target); err == nil && sha256.Sum256(existing) == df.sum {
-			_ = os.Chmod(target, 0o600)
+		if existing, err := openAndReadRegular(target, MaxCertFileBytes, 0o600); err == nil && sha256.Sum256(existing) == df.sum {
 			continue
+		} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return st, err
 		}
 		if err := writeFileAtomicMode(target, df.data, 0o600); err != nil {
 			return st, err
@@ -329,10 +372,10 @@ func InstallCertBundle(caddyDataDir string, bundle CertBundle) (CertSyncStats, e
 		st.Updated++
 	}
 
-	// Re-verify every installed file on disk matches its expected SHA-256.
+	// Re-verify every installed file on disk using O_NOFOLLOW|O_NONBLOCK.
 	for _, df := range decoded {
 		target := filepath.Join(cleanRoot, filepath.FromSlash(df.rel))
-		got, err := os.ReadFile(target)
+		got, err := openAndReadRegular(target, MaxCertFileBytes, 0o600)
 		if err != nil {
 			return st, fmt.Errorf("replica: verify installed cert %q: %w", df.rel, err)
 		}
@@ -340,10 +383,67 @@ func InstallCertBundle(caddyDataDir string, bundle CertBundle) (CertSyncStats, e
 			return st, fmt.Errorf("replica: installed cert %q failed sha256 verify", df.rel)
 		}
 	}
+
+	// Prune obsolete cert/key/json files no longer present in the verified bundle
+	// so disk usage stays bounded by MaxCertBundleBytes.
+	certsRoot := filepath.Join(cleanRoot, filepath.FromSlash(CertsSubdir))
+	if pruned, err := pruneStaleCerts(cleanRoot, certsRoot, seen); err != nil {
+		return st, err
+	} else {
+		st.Pruned = pruned
+	}
+
 	st.Files = len(decoded)
 	st.Verified = true
 	st.Duration = time.Since(start)
 	return st, nil
+}
+
+func pruneStaleCerts(cleanRoot, certsRoot string, keep map[string]struct{}) (int, error) {
+	pruned := 0
+	var dirs []string
+	err := filepath.WalkDir(certsRoot, func(full string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			return fmt.Errorf("replica: symlink refused at %s", full)
+		}
+		if d.IsDir() {
+			if full != certsRoot {
+				dirs = append(dirs, full)
+			}
+			return nil
+		}
+		if !d.Type().IsRegular() {
+			return nil
+		}
+		relFS, err := filepath.Rel(cleanRoot, full)
+		if err != nil {
+			return err
+		}
+		rel := filepath.ToSlash(relFS)
+		ext := strings.ToLower(path.Ext(rel))
+		if ext != ".crt" && ext != ".key" && ext != ".json" {
+			return nil
+		}
+		if _, ok := keep[rel]; ok {
+			return nil
+		}
+		if err := os.Remove(full); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		pruned++
+		return nil
+	})
+	if err != nil {
+		return pruned, err
+	}
+	// Remove empty subdirectories deepest-first.
+	for i := len(dirs) - 1; i >= 0; i-- {
+		_ = os.Remove(dirs[i])
+	}
+	return pruned, nil
 }
 
 func mkdirAllSecure(dir string) error {
@@ -372,6 +472,11 @@ func mkdirAllSecureBelow(root, target string) error {
 		if fi, err := os.Lstat(cur); err == nil {
 			if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
 				return fmt.Errorf("replica: %s must be a real directory", cur)
+			}
+			if fi.Mode().Perm() != 0o700 {
+				if err := os.Chmod(cur, 0o700); err != nil {
+					return err
+				}
 			}
 		} else if errors.Is(err, os.ErrNotExist) {
 			if err := os.Mkdir(cur, 0o700); err != nil {
@@ -410,7 +515,7 @@ func writeFileAtomicMode(path string, data []byte, mode os.FileMode) error {
 	if err := os.Rename(tmp, path); err != nil {
 		return err
 	}
-	d, err := os.Open(dir)
+	d, err := os.OpenFile(dir, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
 		return err
 	}
@@ -434,8 +539,14 @@ func SyncCertsOnce(ctx context.Context, client *http.Client, baseURL, caddyDataD
 	if resp.StatusCode == http.StatusNotFound {
 		return st, ErrCertsDisabled
 	}
-	if resp.StatusCode == http.StatusServiceUnavailable && resp.Header.Get(StatusHeader) == "empty" {
-		return st, ErrEmptyCerts
+	if resp.StatusCode == http.StatusServiceUnavailable {
+		reason := resp.Header.Get(StatusHeader)
+		if reason == "empty" {
+			return st, ErrEmptyCerts
+		}
+		if reason == "busy" {
+			return st, ErrSourceBusy
+		}
 	}
 	if resp.StatusCode != http.StatusOK {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
@@ -452,9 +563,11 @@ func SyncCertsOnce(ctx context.Context, client *http.Client, baseURL, caddyDataD
 	}
 	var bundle CertBundle
 	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
 	if err := dec.Decode(&bundle); err != nil {
 		return st, fmt.Errorf("replica: decode cert bundle: %w", err)
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return st, errors.New("replica: cert bundle response has trailing data")
 	}
 	return InstallCertBundle(caddyDataDir, bundle)
 }

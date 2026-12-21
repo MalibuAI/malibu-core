@@ -941,6 +941,16 @@ class ProvenanceTest(unittest.TestCase):
         bad_doc = dict(doc, allowed_envs=sorted(set(doc["allowed_envs"]) | {"MACPROVIDER_GATEWAY_PEER_KEY_SEED"}))
         bad_errs, _ = vac.verify(json.dumps(bad_doc).encode("utf-8"), vac.DEPLOY_DIR, target="standby")
         self.assertTrue(any("MACPROVIDER_GATEWAY_PEER_KEY_SEED" in e and "forbidden" in e for e in bad_errs), bad_errs)
+        # Multi-document YAML injection rejected even on non-attested/standby targets.
+        with TemporaryDirectory() as tmp:
+            deploy = Path(tmp)
+            for name in ("pre-launch.sh", "phala.standby.toml", vac.KMS_PIN_FILE):
+                (deploy / name).write_text((vac.DEPLOY_DIR / name).read_text())
+            bad_yaml = st_compose + "\n---\n"
+            (deploy / "docker-compose.standby.yaml").write_text(bad_yaml)
+            multi_doc = dict(doc, docker_compose_file=bad_yaml)
+            m_errs, _ = vac.verify(json.dumps(multi_doc).encode("utf-8"), deploy, target="standby")
+            self.assertTrue(any("single YAML document" in e for e in m_errs), m_errs)
 
 
 if __name__ == "__main__":

@@ -124,6 +124,9 @@ func (w *stallDeadlineWriter) arm() {
 		return
 	}
 	now := time.Now()
+	if w.startedAt.IsZero() {
+		w.startedAt = now
+	}
 	nowOff := int64(now.Sub(w.startedAt)) + 1
 	if w.armInterval > 0 {
 		if last := w.lastArmedNS.Load(); last != 0 && nowOff-last < int64(w.armInterval) {

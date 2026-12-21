@@ -4306,6 +4306,21 @@ func buildDemandEventArgs(event storage.DemandEvent) ([]any, error) {
 	if event.TrafficClass == "" {
 		event.TrafficClass = "unknown"
 	}
+	switch event.TrafficClass {
+	case "paid", "free", "promotional", "test", "unknown":
+	default:
+		return nil, fmt.Errorf("demand traffic_class is not recognized")
+	}
+	for _, v := range []*int64{
+		event.ProviderReportedQueueMs,
+		event.ProviderReportedFirstTokenMs,
+		event.ProviderReportedFirstAnswerMs,
+		event.ProviderReportedDecodeMs,
+	} {
+		if v != nil && (*v < 0 || *v > 3_600_000) {
+			return nil, fmt.Errorf("demand provider_reported timing out of range")
+		}
+	}
 	if event.TerminalResult == "" {
 		event.TerminalResult = "failure"
 	}
@@ -4369,12 +4384,14 @@ func (s *Store) InsertDemandEvent(ctx context.Context, event storage.DemandEvent
 
 // BatchInsertDemandEvents inserts a batch of demand telemetry events in a single
 // SQLite transaction. Invalid events are skipped so one malformed row cannot
-// drop the rest of the batch; validation errors are returned joined after the
-// valid rows commit.
+// drop the rest of the batch; if a statement execution fails for a non-context
+// error, it rolls back and falls back to per-row inserts so one bad row cannot
+// drop valid siblings.
 func (s *Store) BatchInsertDemandEvents(ctx context.Context, events []storage.DemandEvent) error {
 	if len(events) == 0 {
 		return nil
 	}
+	validEvents := make([]storage.DemandEvent, 0, len(events))
 	validArgs := make([][]any, 0, len(events))
 	var valErrs []error
 	for _, ev := range events {
@@ -4383,6 +4400,7 @@ func (s *Store) BatchInsertDemandEvents(ctx context.Context, events []storage.De
 			valErrs = append(valErrs, err)
 			continue
 		}
+		validEvents = append(validEvents, ev)
 		validArgs = append(validArgs, args)
 	}
 	if len(validArgs) == 0 {
@@ -4390,21 +4408,35 @@ func (s *Store) BatchInsertDemandEvents(ctx context.Context, events []storage.De
 	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return errors.Join(append(valErrs, err)...)
 	}
 	defer func() { _ = tx.Rollback() }()
 	stmt, err := tx.PrepareContext(ctx, insertDemandEventSQL)
 	if err != nil {
-		return err
+		return errors.Join(append(valErrs, err)...)
 	}
-	defer func() { _ = stmt.Close() }()
 	for _, args := range validArgs {
-		if _, err := stmt.ExecContext(ctx, args...); err != nil {
-			return err
+		if _, execErr := stmt.ExecContext(ctx, args...); execErr != nil {
+			_ = stmt.Close()
+			_ = tx.Rollback()
+			if ctx.Err() != nil {
+				return errors.Join(append(valErrs, execErr)...)
+			}
+			// Isolate row-level failures so one bad row never drops the batch.
+			rowErrs := append([]error(nil), valErrs...)
+			for _, ev := range validEvents {
+				if rErr := s.InsertDemandEvent(ctx, ev); rErr != nil {
+					rowErrs = append(rowErrs, rErr)
+				}
+			}
+			return errors.Join(rowErrs...)
 		}
 	}
+	if err := stmt.Close(); err != nil {
+		return errors.Join(append(valErrs, err)...)
+	}
 	if err := tx.Commit(); err != nil {
-		return err
+		return errors.Join(append(valErrs, err)...)
 	}
 	return errors.Join(valErrs...)
 }

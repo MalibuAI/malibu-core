@@ -7,10 +7,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net/http"
-	"os"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -20,12 +19,10 @@ import (
 )
 
 const (
-	envDemandTelemetryRetentionHours = "MACPROVIDER_GATEWAY_DEMAND_RETENTION_HOURS"
-	demandTelemetryRetention         = 3 * 24 * time.Hour
-	demandTelemetryMinRetentionHours = 1
-	demandTelemetryMaxRetentionHours = 14 * 24
-	demandUnknownModelID             = "unknown_model_id"
-	demandInvalidModelID             = "invalid_model_id"
+	demandTelemetryRetention = 3 * 24 * time.Hour
+	swarmUsageRetention      = 14 * 24 * time.Hour
+	demandUnknownModelID     = "unknown_model_id"
+	demandInvalidModelID     = "invalid_model_id"
 
 	// Bounded async demand telemetry queue and batch flusher parameters.
 	// When full, events are dropped with a counter rather than stalling
@@ -52,7 +49,7 @@ type demandEventBatchInserter interface {
 }
 
 // WithDemandTelemetryRetention overrides how long raw demand_events rows are
-// kept (defaults to 3 days, or MACPROVIDER_GATEWAY_DEMAND_RETENTION_HOURS).
+// kept (defaults to cfg.Storage.DemandRetentionHours, 72h / 3 days).
 func WithDemandTelemetryRetention(d time.Duration) Option {
 	return func(s *Server) {
 		if d > 0 {
@@ -61,18 +58,12 @@ func WithDemandTelemetryRetention(d time.Duration) Option {
 	}
 }
 
-func resolveDemandTelemetryRetention(configured time.Duration) time.Duration {
+func resolveDemandTelemetryRetention(configured time.Duration, cfgHours int) time.Duration {
 	if configured > 0 {
 		return configured
 	}
-	if raw := strings.TrimSpace(os.Getenv(envDemandTelemetryRetentionHours)); raw != "" {
-		if hours, err := strconv.Atoi(raw); err == nil && hours >= demandTelemetryMinRetentionHours && hours <= demandTelemetryMaxRetentionHours {
-			return time.Duration(hours) * time.Hour
-		}
-		slog.Warn("ignoring invalid demand telemetry retention hours env; using default",
-			"env", envDemandTelemetryRetentionHours,
-			"value", raw,
-			"default_hours", int(demandTelemetryRetention.Hours()))
+	if cfgHours > 0 {
+		return time.Duration(cfgHours) * time.Hour
 	}
 	return demandTelemetryRetention
 }
@@ -91,6 +82,10 @@ func (s *Server) DemandTelemetryDropped() uint64 {
 		return 0
 	}
 	return s.demandDroppedTotal.Load()
+}
+
+func (s *Server) demandTelemetryPrometheus() string {
+	return fmt.Sprintf("# HELP gateway_demand_telemetry_dropped_total Demand telemetry events dropped because the async queue was full or closed.\n# TYPE gateway_demand_telemetry_dropped_total counter\ngateway_demand_telemetry_dropped_total %d\n", s.DemandTelemetryDropped())
 }
 
 type demandTelemetryContextKey struct{}
@@ -601,16 +596,17 @@ func (s *Server) startDemandTelemetryWriter() {
 		return
 	}
 	ch := make(chan storage.DemandEvent, demandQueueCapacity)
+	done := make(chan struct{})
 	s.demandQueue = ch
+	s.demandQueueDone = done
 	s.demandQueueClosed = false
-	s.demandQueueWG.Add(1)
 	s.demandQueueMu.Unlock()
 
-	go s.runDemandTelemetryWriter(ch)
+	go s.runDemandTelemetryWriter(ch, done)
 }
 
-func (s *Server) runDemandTelemetryWriter(ch <-chan storage.DemandEvent) {
-	defer s.demandQueueWG.Done()
+func (s *Server) runDemandTelemetryWriter(ch <-chan storage.DemandEvent, done chan struct{}) {
+	defer close(done)
 	batch := make([]storage.DemandEvent, 0, demandBatchMaxSize)
 	timer := time.NewTimer(demandBatchFlushInterval)
 	if !timer.Stop() {
@@ -700,28 +696,31 @@ func (s *Server) DrainDemandTelemetry(ctx context.Context) {
 		return
 	}
 	s.demandQueueMu.Lock()
-	if s.demandQueue == nil || s.demandQueueClosed {
+	if s.demandQueue == nil {
 		s.demandQueueMu.Unlock()
 		return
 	}
-	s.demandQueueClosed = true
-	close(s.demandQueue)
+	done := s.demandQueueDone
+	if !s.demandQueueClosed {
+		s.demandQueueClosed = true
+		close(s.demandQueue)
+	}
 	s.demandQueueMu.Unlock()
 
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		s.demandQueueWG.Wait()
-	}()
+	if done == nil {
+		return
+	}
 	select {
 	case <-done:
 	case <-ctx.Done():
+		slog.Warn("gateway demand telemetry drain timed out before queue emptied", "error", ctx.Err())
 	}
 }
 
 func (s *Server) pruneDemandTelemetryRetention(ctx context.Context, budget time.Duration) {
 	retention := s.demandRetentionWindow()
-	cutoff := s.now().Add(-retention)
+	now := s.now()
+	cutoff := now.Add(-retention)
 	pruneCtx, cancel := context.WithTimeout(ctx, budget)
 	deleted, err := s.store.PruneDemandEvents(pruneCtx, cutoff)
 	truncated := pruneCtx.Err() != nil
@@ -736,14 +735,15 @@ func (s *Server) pruneDemandTelemetryRetention(ctx context.Context, budget time.
 			"budget_exhausted", truncated,
 			"retention_hours", int(retention.Hours()))
 	}
+	swarmCutoff := now.Add(-swarmUsageRetention)
 	var swarmDeletedTotal int64
 	for batch := 0; batch < 4; batch++ {
 		swarmCtx, swarmCancel := context.WithTimeout(ctx, 2*time.Second)
-		n, swarmErr := s.store.PruneSwarmUsageEvents(swarmCtx, cutoff)
+		n, swarmErr := s.store.PruneSwarmUsageEvents(swarmCtx, swarmCutoff)
 		swarmCancel()
 		if swarmErr != nil {
 			slog.Warn("gateway swarm usage retention prune failed",
-				"retention_hours", int(retention.Hours()),
+				"retention_hours", int(swarmUsageRetention.Hours()),
 				"error", swarmErr)
 			break
 		}
@@ -755,7 +755,7 @@ func (s *Server) pruneDemandTelemetryRetention(ctx context.Context, budget time.
 	if swarmDeletedTotal > 0 {
 		slog.Info("gateway swarm usage retention pruned",
 			"rows_deleted", swarmDeletedTotal,
-			"retention_hours", int(retention.Hours()))
+			"retention_hours", int(swarmUsageRetention.Hours()))
 	}
 }
 

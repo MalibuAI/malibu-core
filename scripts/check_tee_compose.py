@@ -297,7 +297,7 @@ TEE_ROUTER_ATTESTED_ENV = (
     set(TEE_ROUTER_ATTESTED_LITERAL_ENV)
     | TEE_ROUTER_ATTESTED_REF_ENV
     | TEE_ROUTER_HASH_ENV
-    | {"TEE_ROUTER_UPSTREAM_POLICY_SHA256", "GOMEMLIMIT"}
+    | {"TEE_ROUTER_UPSTREAM_POLICY_SHA256"}
 )
 ATTESTED_MARKER_ENV = {
     "TEE_ROUTER_UPSTREAM_POLICY_SHA256",
@@ -319,8 +319,9 @@ PROD_IMAGE_MAX_CONCURRENCY_MIN = 16
 IMAGE_MAX_CONCURRENCY_LIMIT = 64
 PROD_FRAGMENT_IMAGE_CAP_GUARD = "sed -i '/^ *image_max_concurrency *:/d' /tmp/models.yaml"
 # The gateway drains in-flight HTTP for SHUTDOWN_DRAIN_SECONDS after SIGTERM,
-# then waits up to 25s for seller reports (gateway/cmd/gateway/main.go). The
-# stop grace period must outlast both (45s + 25s + margin), and the services in
+# then runs the concurrent demand+support drain (3s), then waits up to 25s for
+# seller reports (gateway/cmd/gateway/main.go). The stop grace period must
+# outlast all three (45s + 3s + 25s + 2s margin = 75s), and the services in
 # front of it (caddy) and beside it (tee-router, 15s drain) get the same grace
 # so Docker's 10s default does not cut proxied requests first.
 GATEWAY_LITERAL_ENV = {"GOMEMLIMIT": "1024MiB", "MACPROVIDER_GATEWAY_SHUTDOWN_DRAIN_SECONDS": "45"}
@@ -2079,7 +2080,7 @@ def check_prod(
             errors.append(f"docker-compose.prod.yaml: {name}: ipc must be 'private'")
         if svc.get("logging") != {"driver": "none"}:
             errors.append(f"docker-compose.prod.yaml: {name}: logging must be {{driver: none}}")
-        if svc.get("ulimits") != EXPECTED_ULIMITS[name]:
+        if name in EXPECTED_ULIMITS and svc.get("ulimits") != EXPECTED_ULIMITS[name]:
             errors.append(f"docker-compose.prod.yaml: {name}: ulimits must be exactly {EXPECTED_ULIMITS[name]}")
         sec = svc.get("security_opt") or []
         if NNP not in sec:

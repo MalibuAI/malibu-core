@@ -73,7 +73,10 @@ func TestDemandTelemetryTenantQuotaDoesNotInflateCapacity(t *testing.T) {
 		err: errors.New("quota exhausted"),
 	}
 	srv := New(cfg, fakeStore, fakeOAuth{}, WithNow(fixedNow), WithHTTPClient(noopClient()))
-	t.Cleanup(func() { srv.DrainDemandTelemetry(context.Background()) })
+	t.Cleanup(func() {
+		srv.StopBackgroundLoops()
+		srv.DrainDemandTelemetry(context.Background())
+	})
 	h := srv.Handler()
 
 	resp := postChat(t, h, key, `{"model":"llama","max_tokens":20,"messages":[{"role":"user","content":"hi"}]}`, nil)

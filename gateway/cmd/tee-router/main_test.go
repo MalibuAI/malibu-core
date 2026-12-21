@@ -712,18 +712,46 @@ func TestTEEStreamLineReader(t *testing.T) {
 		}
 	}
 
-	// Oversized line returns bufio.ErrTooLong and stays sticky.
+	// Oversized line returns bufio.ErrTooLong, clears buffers immediately, and stays sticky.
 	over := newTEEStreamLineReader(strings.NewReader(strings.Repeat("x", 128)+"\n"), 64)
 	if _, _, err := over.ReadLine(); !errors.Is(err, bufio.ErrTooLong) {
 		t.Fatalf("oversize err = %v, want ErrTooLong", err)
 	}
+	for i, b := range over.buf {
+		if b != 0 {
+			t.Fatalf("overflow did not clear buf at %d", i)
+		}
+	}
 	if _, _, err := over.ReadLine(); !errors.Is(err, bufio.ErrTooLong) {
 		t.Fatalf("sticky oversize err = %v, want ErrTooLong", err)
 	}
-	over.Clear()
-	for i, b := range over.buf {
+	// appendAcc caps capacity at maxLine and zeroes replaced backing arrays.
+	accTest := newTEEStreamLineReader(strings.NewReader(""), 40000)
+	accTest.appendAcc([]byte(strings.Repeat("p", 17000)))
+	oldSlice := accTest.acc[:cap(accTest.acc)]
+	accTest.appendAcc([]byte(strings.Repeat("q", 3000)))
+	for i, b := range oldSlice {
 		if b != 0 {
-			t.Fatalf("Clear() left non-zero byte at %d", i)
+			t.Fatalf("appendAcc left non-zero byte in replaced backing array at %d", i)
 		}
 	}
+	oldSlice2 := accTest.acc[:cap(accTest.acc)]
+	accTest.appendAcc([]byte(strings.Repeat("r", 20000)))
+	if cap(accTest.acc) > 40000 {
+		t.Fatalf("appendAcc cap=%d exceeded maxLine=40000", cap(accTest.acc))
+	}
+	for i, b := range oldSlice2 {
+		if b != 0 {
+			t.Fatalf("appendAcc left non-zero byte in second replaced backing array at %d", i)
+		}
+	}
+	// Reader returning (0, nil) forever yields io.ErrNoProgress.
+	stuck := newTEEStreamLineReader(zeroReader{}, 64)
+	if _, _, err := stuck.ReadLine(); !errors.Is(err, io.ErrNoProgress) {
+		t.Fatalf("stuck reader err=%v want io.ErrNoProgress", err)
+	}
 }
+
+type zeroReader struct{}
+
+func (zeroReader) Read([]byte) (int, error) { return 0, nil }

@@ -845,6 +845,7 @@ func relayPlainResponse(w http.ResponseWriter, upResp *http.Response, strictZDR 
 const (
 	teeStreamReaderInitialBytes = 16 << 10
 	teeStreamLineKeepBytes      = 64 << 10
+	teeStreamMaxEmptyReads      = 100
 )
 
 // teeStreamLineReader reads SSE lines separated by LF, CRLF, or bare CR with
@@ -876,9 +877,35 @@ func newTEEStreamLineReader(src io.Reader, maxLine int) *teeStreamLineReader {
 
 func (r *teeStreamLineReader) Clear() {
 	clear(r.buf)
-	clear(r.acc[:cap(r.acc)])
+	if r.acc != nil {
+		clear(r.acc[:cap(r.acc)])
+		r.acc = nil
+	}
 	r.start, r.end = 0, 0
-	r.acc = nil
+}
+
+// appendAcc appends src to r.acc, clamping growth to maxLine and zeroing any
+// replaced backing array so plaintext bytes are never left unzeroed on the heap.
+func (r *teeStreamLineReader) appendAcc(src []byte) {
+	if need := len(r.acc) + len(src); need > cap(r.acc) {
+		newCap := cap(r.acc) * 2
+		if newCap < teeStreamReaderInitialBytes {
+			newCap = teeStreamReaderInitialBytes
+		}
+		if newCap < need {
+			newCap = need
+		}
+		if r.maxLine > 0 && newCap > r.maxLine {
+			newCap = r.maxLine
+		}
+		next := make([]byte, len(r.acc), newCap)
+		copy(next, r.acc)
+		if r.acc != nil {
+			clear(r.acc[:cap(r.acc)])
+		}
+		r.acc = next
+	}
+	r.acc = append(r.acc, src...)
 }
 
 func (r *teeStreamLineReader) fill() error {
@@ -891,13 +918,21 @@ func (r *teeStreamLineReader) fill() error {
 		r.start = 0
 		r.end = remaining
 	}
-	n, err := r.src.Read(r.buf[r.end:])
-	r.end += n
-	if err == io.EOF {
-		r.eof = true
-		return nil
+	for i := 0; i < teeStreamMaxEmptyReads; i++ {
+		n, err := r.src.Read(r.buf[r.end:])
+		r.end += n
+		if err == io.EOF {
+			r.eof = true
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if n > 0 {
+			return nil
+		}
 	}
-	return err
+	return io.ErrNoProgress
 }
 
 func (r *teeStreamLineReader) ReadLine() (string, bool, error) {
@@ -961,15 +996,17 @@ func (r *teeStreamLineReader) ReadLine() (string, bool, error) {
 				if !accumulating {
 					if len(lineBytes) > r.maxLine {
 						r.overflowed = true
+						r.Clear()
 						return "", false, bufio.ErrTooLong
 					}
 					return string(lineBytes), true, nil
 				}
 				if len(r.acc)+len(lineBytes) > r.maxLine {
 					r.overflowed = true
+					r.Clear()
 					return "", false, bufio.ErrTooLong
 				}
-				r.acc = append(r.acc, lineBytes...)
+				r.appendAcc(lineBytes)
 				s := string(r.acc)
 				clear(r.acc)
 				r.acc = r.acc[:0]
@@ -979,10 +1016,11 @@ func (r *teeStreamLineReader) ReadLine() (string, bool, error) {
 
 		if len(r.acc)+len(avail) > r.maxLine {
 			r.overflowed = true
+			r.Clear()
 			return "", false, bufio.ErrTooLong
 		}
 		accumulating = true
-		r.acc = append(r.acc, avail...)
+		r.appendAcc(avail)
 		r.start = r.end
 		if r.eof {
 			s := string(r.acc)

@@ -62,9 +62,9 @@ func secondsValue(t *testing.T, where, raw string) time.Duration {
 
 func checkStopBudget(t *testing.T, where string, grace, drain, preDrain time.Duration) {
 	t.Helper()
-	if need := preDrain + drain + sellerReportDrain + stopBudgetMargin; need > grace {
-		t.Fatalf("%s: pre-drain %s + drain %s + seller drain %s + margin %s = %s exceeds stop grace %s; the gateway would be killed mid-drain",
-			where, preDrain, drain, sellerReportDrain, stopBudgetMargin, need, grace)
+	if need := preDrain + drain + postHTTPDrain + sellerReportDrain + stopBudgetMargin; need > grace {
+		t.Fatalf("%s: pre-drain %s + drain %s + post-http drain %s + seller drain %s + margin %s = %s exceeds stop grace %s; the gateway would be killed mid-drain",
+			where, preDrain, drain, postHTTPDrain, sellerReportDrain, stopBudgetMargin, need, grace)
 	}
 }
 

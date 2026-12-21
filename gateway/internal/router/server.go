@@ -171,8 +171,8 @@ type Server struct {
 	demandRetention                       time.Duration
 	demandQueueMu                         sync.RWMutex
 	demandQueue                           chan storage.DemandEvent
+	demandQueueDone                       chan struct{}
 	demandQueueClosed                     bool
-	demandQueueWG                         sync.WaitGroup
 	demandDroppedTotal                    atomic.Uint64
 	// modelSlots holds the limits.model_shared_concurrency slots, keyed by
 	// normalized model id.
@@ -505,7 +505,7 @@ func New(cfg config.Config, store Store, oauth auth.OAuthProvider, opts ...Optio
 		s.routerBackend.policyFn = s.policy
 	}
 	s.createdAt = s.now().Unix()
-	s.demandRetention = resolveDemandTelemetryRetention(s.demandRetention)
+	s.demandRetention = resolveDemandTelemetryRetention(s.demandRetention, cfg.Storage.DemandRetentionHours)
 	s.startDemandTelemetryWriter()
 	s.pruneDemandTelemetryRetention(context.Background(), demandTelemetryStartupPruneBudget)
 	s.startDemandTelemetryRetentionPruner()
@@ -723,6 +723,7 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	if s.privacyMetricsAllowed(r) {
 		_, _ = w.Write([]byte(s.privacyRejectMetrics.prometheus()))
 		_, _ = w.Write([]byte(s.funnelMetrics.prometheus()))
+		_, _ = w.Write([]byte(s.demandTelemetryPrometheus()))
 	}
 	_, _ = w.Write([]byte(s.idlessDedupe.prometheus()))
 	_, _ = w.Write([]byte(s.journal.MetricsSnapshot().Prometheus()))

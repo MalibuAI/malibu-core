@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -457,12 +458,19 @@ func main() {
 	// Background loops have already stopped (they all watch ctx); only the
 	// HTTP drain remains, so live streams finish and settle.
 	drainHTTPServer(httpServer, opts.ShutdownDrain)
-	demandDrainCtx, demandDrainCancel := context.WithTimeout(context.Background(), 5*time.Second)
-	gatewayRouter.DrainDemandTelemetry(demandDrainCtx)
-	demandDrainCancel()
-	supportDrainCtx, supportDrainCancel := context.WithTimeout(context.Background(), 5*time.Second)
-	gatewayRouter.DrainSupportBackground(supportDrainCtx)
-	supportDrainCancel()
+	postDrainCtx, postDrainCancel := context.WithTimeout(context.Background(), postHTTPDrain)
+	var postDrainWG sync.WaitGroup
+	postDrainWG.Add(2)
+	go func() {
+		defer postDrainWG.Done()
+		gatewayRouter.DrainDemandTelemetry(postDrainCtx)
+	}()
+	go func() {
+		defer postDrainWG.Done()
+		gatewayRouter.DrainSupportBackground(postDrainCtx)
+	}()
+	postDrainWG.Wait()
+	postDrainCancel()
 	slog.Info("gateway shutdown complete")
 }
 
@@ -476,6 +484,10 @@ func main() {
 // (TestGracefulShutdownFitsTheSystemdStopTimeout). A deploy restart
 // (`systemctl restart`, KillSignal=SIGTERM) takes this path.
 const gracefulShutdownTimeout = 40 * time.Second
+
+// postHTTPDrain bounds the concurrent demand-telemetry and support-background
+// drain run right after the HTTP drain (stop budgets count it).
+const postHTTPDrain = 3 * time.Second
 
 // sellerReportDrain bounds the deferred seller-report drain, which runs after
 // the HTTP drain; stop budgets count it (TestShutdownSequenceFitsEveryStopGrace).
@@ -675,6 +687,7 @@ func newGatewayRouter(
 		router.WithVersion(version),
 		router.WithReadStore(readStore),
 		router.WithSettlementJournal(settlementJournal),
+		router.WithDemandTelemetryRetention(time.Duration(cfg.Storage.DemandRetentionHours) * time.Hour),
 		router.WithBuyerHoldAtStart(os.Getenv(router.BuyerHoldStartEnv) == "1"),
 		// Routed and media billing calls to the coordinator get the same
 		// dial-failure retry budget as the main coordinator client.

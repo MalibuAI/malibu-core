@@ -335,9 +335,10 @@ type Journal struct {
 	// writers that appended while the previous Sync() was in flight (or
 	// before any leader started). Rotation and Close wait for !syncInFlight
 	// before closing file, and flush pendingSync so no waiter hangs.
-	syncInFlight bool
-	syncCond     *sync.Cond
-	pendingSync  *syncBatch
+	syncInFlight  bool
+	rotateWaiting int
+	syncCond      *sync.Cond
+	pendingSync   *syncBatch
 
 	// wrapFile decorates a freshly opened segment file. Identity in
 	// production; tests substitute a recorder.
@@ -545,15 +546,30 @@ func (j *Journal) appendRecord(rec Record, sync, capped bool) error {
 	line = append(line, '\n')
 
 	j.mu.Lock()
-	// Wait for any in-flight Sync() to finish before rotating the segment file
-	// so we never close a file descriptor underneath an active fsync.
-	for !j.closed && j.syncInFlight && j.file != nil && j.segmentBytes+int64(len(line)) > j.segmentMaxBytes {
-		j.syncCond.Wait()
-	}
-	if j.closed {
-		j.mu.Unlock()
-		j.metrics.incWriteFailures()
-		return ErrClosed
+	// Wait for any in-flight Sync() before rotating the segment file so we
+	// never close a file descriptor underneath an active fsync. Track
+	// rotateWaiting so smaller appends cannot indefinitely starve rotation.
+	for {
+		if j.closed {
+			j.mu.Unlock()
+			j.metrics.incWriteFailures()
+			return ErrClosed
+		}
+		needRotate := j.file != nil && j.segmentBytes+int64(len(line)) > j.segmentMaxBytes
+		if needRotate && j.syncInFlight {
+			j.rotateWaiting++
+			j.syncCond.Wait()
+			j.rotateWaiting--
+			if j.rotateWaiting == 0 {
+				j.syncCond.Broadcast()
+			}
+			continue
+		}
+		if !needRotate && j.rotateWaiting > 0 {
+			j.syncCond.Wait()
+			continue
+		}
+		break
 	}
 	if capped && j.totalBytes+int64(len(line)) > j.maxTotalBytes {
 		j.mu.Unlock()
@@ -687,10 +703,7 @@ func (j *Journal) Close() error {
 	j.file = nil
 	j.segmentName = ""
 	j.segmentBytes = 0
-	if err != nil {
-		return err
-	}
-	return syncErr
+	return errors.Join(syncErr, err)
 }
 
 // SegmentState is one segment's recovery-relevant shape.

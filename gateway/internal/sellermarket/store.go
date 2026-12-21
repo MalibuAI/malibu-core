@@ -406,6 +406,19 @@ func OpenStore(ctx context.Context, path string) (*Store, error) {
 	return s, nil
 }
 
+// CheckSchemaVersionReadOnly verifies that db's PRAGMA user_version does not
+// exceed this binary's len(storeMigrations) without modifying db.
+func CheckSchemaVersionReadOnly(ctx context.Context, db *sql.DB) error {
+	var v int
+	if err := db.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&v); err != nil {
+		return fmt.Errorf("read seller marketplace schema version: %w", err)
+	}
+	if v > len(storeMigrations) {
+		return fmt.Errorf("seller marketplace db schema version %d is newer than this build (%d)", v, len(storeMigrations))
+	}
+	return nil
+}
+
 func (s *Store) migrate(ctx context.Context) error {
 	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		var v int

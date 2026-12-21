@@ -42,6 +42,9 @@ type Server struct {
 	startedAt     time.Time
 	// buyerHold is the in-memory rollout buyer hold (SPEC-006-R027).
 	buyerHold buyerHoldState
+	// replicationFence is the in-memory primary handoff fence (separate from
+	// buyerHold so fencing never clobbers a rollout hold).
+	replicationFence replicationFenceState
 	// readiness backs GET /readyz (draining after MarkNotReady).
 	readiness readinessState
 	// replicationMetrics, when set on a replication primary, appends
@@ -682,6 +685,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/admin/demand-latency", s.handleDemandLatency)
 	mux.HandleFunc("/admin/kill-switch", s.handleKillSwitch)
 	mux.HandleFunc("/admin/buyer-hold", s.handleBuyerHold)
+	mux.HandleFunc("/admin/replication/status", s.handleAdminReplicationStatus)
+	mux.HandleFunc("/admin/replication/fence", s.handleAdminReplicationFence)
+	mux.HandleFunc("/admin/replication/unfence", s.handleAdminReplicationUnfence)
 	mux.HandleFunc("/admin/capacity-signal", s.handleCapacitySignal)
 	mux.HandleFunc("/admin/signup-metrics", s.handleSignupMetrics)
 	mux.HandleFunc("/admin/signups/summary", s.handleSignupsSummary)
@@ -835,6 +841,12 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 			s.writeBuyerHeld(w, r)
 			return
 		}
+		leaveFence, fenced := s.enterReplicationFence(r)
+		if fenced {
+			s.writeReplicationFenced(w, r)
+			return
+		}
+		defer leaveFence()
 		ctx := context.WithValue(r.Context(), requestIDKey{}, requestID)
 		ctx = context.WithValue(ctx, requestIDClassKey{}, requestIDClass)
 		defer func() {

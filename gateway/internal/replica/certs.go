@@ -3,6 +3,7 @@ package replica
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -287,6 +288,12 @@ func ReadCertBundle(caddyDataDir string) (CertBundle, error) {
 // caddyDataDir with 0700 directories and 0600 files, rejecting symlinks, path
 // traversal, duplicate paths, size overruns, and hash mismatches, and prunes
 // obsolete files under caddy/certificates/.
+type decodedCertFile struct {
+	rel  string
+	data []byte
+	sum  [sha256.Size]byte
+}
+
 func InstallCertBundle(caddyDataDir string, bundle CertBundle) (CertSyncStats, error) {
 	start := time.Now()
 	var st CertSyncStats
@@ -310,13 +317,8 @@ func InstallCertBundle(caddyDataDir string, bundle CertBundle) (CertSyncStats, e
 		return st, err
 	}
 
-	type decodedFile struct {
-		rel  string
-		data []byte
-		sum  [sha256.Size]byte
-	}
 	seen := make(map[string]struct{}, len(bundle.Files))
-	decoded := make([]decodedFile, 0, len(bundle.Files))
+	decoded := make([]decodedCertFile, 0, len(bundle.Files))
 	var totalBytes int64
 	for _, f := range bundle.Files {
 		if err := ValidateCertRelPath(f.Path); err != nil {
@@ -348,102 +350,233 @@ func InstallCertBundle(caddyDataDir string, bundle CertBundle) (CertSyncStats, e
 		if err := checkNoSymlinks(cleanRoot, f.Path); err != nil {
 			return st, err
 		}
-		decoded = append(decoded, decodedFile{rel: f.Path, data: raw, sum: sum})
+		decoded = append(decoded, decodedCertFile{rel: f.Path, data: raw, sum: sum})
 	}
 
-	// Write changed files atomically with owner-only permissions.
+	certsRoot := filepath.Join(cleanRoot, filepath.FromSlash(CertsSubdir))
+	caddyDir := filepath.Dir(certsRoot)
+	if err := mkdirAllSecureBelow(cleanRoot, caddyDir); err != nil {
+		return st, err
+	}
+	if err := recoverCertsSwapDirs(caddyDir, certsRoot); err != nil {
+		return st, err
+	}
+
+	// Fast path: if every bundle file already matches on disk with mode 0600
+	// and no obsolete managed files exist under certsRoot, skip the swap.
+	updated, pruned, needSwap, err := diffCertBundleOnDisk(cleanRoot, certsRoot, decoded, seen)
+	if err != nil {
+		return st, err
+	}
+	if !needSwap {
+		st.Files = len(decoded)
+		st.Verified = true
+		st.Duration = time.Since(start)
+		return st, nil
+	}
+
+	// Stage the complete new certificates tree into a sibling temp directory
+	// under caddy/ (0700 dirs, 0600 files, fsynced & re-verified) and swap it
+	// into place so a reader never observes a mismatched .crt/.key pair.
+	nonce := make([]byte, 8)
+	if _, err := rand.Read(nonce); err != nil {
+		return st, fmt.Errorf("replica: generate cert staging nonce: %w", err)
+	}
+	tag := hex.EncodeToString(nonce)
+	stageDir := filepath.Join(caddyDir, filepath.Base(certsRoot)+".staging-"+tag)
+	backupDir := filepath.Join(caddyDir, filepath.Base(certsRoot)+".prev-"+tag)
+	if err := os.Mkdir(stageDir, 0o700); err != nil {
+		return st, fmt.Errorf("replica: create cert staging dir: %w", err)
+	}
+	defer os.RemoveAll(stageDir)
+
+	stageRelPrefix := CertsSubdir + "/"
 	for _, df := range decoded {
-		target := filepath.Join(cleanRoot, filepath.FromSlash(df.rel))
-		parent := filepath.Dir(target)
-		if err := mkdirAllSecureBelow(cleanRoot, parent); err != nil {
-			return st, err
+		if !strings.HasPrefix(df.rel, stageRelPrefix) {
+			return st, fmt.Errorf("replica: cert path %q outside %s", df.rel, CertsSubdir)
 		}
-		if err := checkNoSymlinks(cleanRoot, df.rel); err != nil {
-			return st, err
-		}
-		if existing, err := openAndReadRegular(target, MaxCertFileBytes, 0o600); err == nil && sha256.Sum256(existing) == df.sum {
-			continue
-		} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+		inner := strings.TrimPrefix(df.rel, stageRelPrefix)
+		target := filepath.Join(stageDir, filepath.FromSlash(inner))
+		if err := mkdirAllSecureBelow(stageDir, filepath.Dir(target)); err != nil {
 			return st, err
 		}
 		if err := writeFileAtomicMode(target, df.data, 0o600); err != nil {
 			return st, err
 		}
-		st.Updated++
 	}
-
-	// Re-verify every installed file on disk using O_NOFOLLOW|O_NONBLOCK.
+	// Re-verify every staged file on disk using O_NOFOLLOW|O_NONBLOCK before swap.
 	for _, df := range decoded {
-		target := filepath.Join(cleanRoot, filepath.FromSlash(df.rel))
+		inner := strings.TrimPrefix(df.rel, stageRelPrefix)
+		target := filepath.Join(stageDir, filepath.FromSlash(inner))
 		got, err := openAndReadRegular(target, MaxCertFileBytes, 0o600)
 		if err != nil {
-			return st, fmt.Errorf("replica: verify installed cert %q: %w", df.rel, err)
+			return st, fmt.Errorf("replica: verify staged cert %q: %w", df.rel, err)
 		}
 		if sha256.Sum256(got) != df.sum {
-			return st, fmt.Errorf("replica: installed cert %q failed sha256 verify", df.rel)
+			return st, fmt.Errorf("replica: staged cert %q failed sha256 verify", df.rel)
+		}
+	}
+	if err := syncDirNoFollow(stageDir); err != nil {
+		return st, err
+	}
+
+	hadExisting := false
+	if fi, err := os.Lstat(certsRoot); err == nil {
+		if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+			return st, fmt.Errorf("replica: %s must be a real directory", certsRoot)
+		}
+		hadExisting = true
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return st, err
+	}
+	if hadExisting {
+		if err := os.Rename(certsRoot, backupDir); err != nil {
+			return st, fmt.Errorf("replica: move existing cert dir aside: %w", err)
+		}
+		if err := os.Rename(stageDir, certsRoot); err != nil {
+			if rbErr := os.Rename(backupDir, certsRoot); rbErr != nil {
+				return st, fmt.Errorf("replica: swap cert dir: %w (rollback failed: %v)", err, rbErr)
+			}
+			return st, fmt.Errorf("replica: swap cert dir: %w", err)
+		}
+		if err := syncDirNoFollow(caddyDir); err != nil {
+			return st, err
+		}
+		_ = os.RemoveAll(backupDir)
+	} else {
+		if err := os.Rename(stageDir, certsRoot); err != nil {
+			return st, fmt.Errorf("replica: install cert dir: %w", err)
+		}
+		if err := syncDirNoFollow(caddyDir); err != nil {
+			return st, err
 		}
 	}
 
-	// Prune obsolete cert/key/json files no longer present in the verified bundle
-	// so disk usage stays bounded by MaxCertBundleBytes.
-	certsRoot := filepath.Join(cleanRoot, filepath.FromSlash(CertsSubdir))
-	if pruned, err := pruneStaleCerts(cleanRoot, certsRoot, seen); err != nil {
-		return st, err
-	} else {
-		st.Pruned = pruned
-	}
-
+	st.Updated = updated
+	st.Pruned = pruned
 	st.Files = len(decoded)
 	st.Verified = true
 	st.Duration = time.Since(start)
 	return st, nil
 }
 
-func pruneStaleCerts(cleanRoot, certsRoot string, keep map[string]struct{}) (int, error) {
-	pruned := 0
-	var dirs []string
-	err := filepath.WalkDir(certsRoot, func(full string, d fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
+// recoverCertsSwapDirs removes leftover staging directories and restores a
+// backup directory if a prior swap crashed after moving certsRoot aside.
+func recoverCertsSwapDirs(caddyDir, certsRoot string) error {
+	base := filepath.Base(certsRoot)
+	entries, err := os.ReadDir(caddyDir)
+	if err != nil {
+		return err
+	}
+	_, rootErr := os.Lstat(certsRoot)
+	rootMissing := errors.Is(rootErr, os.ErrNotExist)
+	if rootErr != nil && !rootMissing {
+		return rootErr
+	}
+	var prevDirs []string
+	for _, e := range entries {
+		name := e.Name()
+		full := filepath.Join(caddyDir, name)
+		switch {
+		case strings.HasPrefix(name, base+".staging-"):
+			if e.Type()&os.ModeSymlink != 0 {
+				return fmt.Errorf("replica: symlink refused at %s", full)
+			}
+			_ = os.RemoveAll(full)
+		case strings.HasPrefix(name, base+".prev-"):
+			if e.Type()&os.ModeSymlink != 0 {
+				return fmt.Errorf("replica: symlink refused at %s", full)
+			}
+			if !e.IsDir() {
+				return fmt.Errorf("replica: %s must be a real directory", full)
+			}
+			prevDirs = append(prevDirs, full)
 		}
-		if d.Type()&os.ModeSymlink != 0 {
-			return fmt.Errorf("replica: symlink refused at %s", full)
+	}
+	if rootMissing && len(prevDirs) > 0 {
+		latest := prevDirs[len(prevDirs)-1]
+		if err := os.Rename(latest, certsRoot); err != nil {
+			return fmt.Errorf("replica: recover previous cert dir: %w", err)
 		}
-		if d.IsDir() {
-			if full != certsRoot {
-				dirs = append(dirs, full)
+		if err := syncDirNoFollow(caddyDir); err != nil {
+			return err
+		}
+		for _, old := range prevDirs[:len(prevDirs)-1] {
+			_ = os.RemoveAll(old)
+		}
+	} else {
+		for _, old := range prevDirs {
+			_ = os.RemoveAll(old)
+		}
+	}
+	return nil
+}
+
+func diffCertBundleOnDisk(cleanRoot, certsRoot string, decoded []decodedCertFile, keep map[string]struct{}) (updated, pruned int, needSwap bool, err error) {
+	for _, df := range decoded {
+		target := filepath.Join(cleanRoot, filepath.FromSlash(df.rel))
+		existing, rerr := openAndReadRegular(target, MaxCertFileBytes, 0o600)
+		if errors.Is(rerr, os.ErrNotExist) {
+			updated++
+			needSwap = true
+			continue
+		}
+		if rerr != nil {
+			// Mode mismatch or non-regular entry will be replaced by swap (symlinks already rejected).
+			updated++
+			needSwap = true
+			continue
+		}
+		if sha256.Sum256(existing) != df.sum {
+			updated++
+			needSwap = true
+		}
+	}
+	if fi, serr := os.Lstat(certsRoot); serr == nil {
+		if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+			return 0, 0, false, fmt.Errorf("replica: %s must be a real directory", certsRoot)
+		}
+		werr := filepath.WalkDir(certsRoot, func(full string, d fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			if d.Type()&os.ModeSymlink != 0 {
+				return fmt.Errorf("replica: symlink refused at %s", full)
+			}
+			if d.IsDir() || !d.Type().IsRegular() {
+				return nil
+			}
+			relFS, rerr := filepath.Rel(cleanRoot, full)
+			if rerr != nil {
+				return rerr
+			}
+			rel := filepath.ToSlash(relFS)
+			ext := strings.ToLower(path.Ext(rel))
+			if ext != ".crt" && ext != ".key" && ext != ".json" {
+				return nil
+			}
+			if _, ok := keep[rel]; !ok {
+				pruned++
+				needSwap = true
 			}
 			return nil
+		})
+		if werr != nil {
+			return 0, 0, false, werr
 		}
-		if !d.Type().IsRegular() {
-			return nil
-		}
-		relFS, err := filepath.Rel(cleanRoot, full)
-		if err != nil {
-			return err
-		}
-		rel := filepath.ToSlash(relFS)
-		ext := strings.ToLower(path.Ext(rel))
-		if ext != ".crt" && ext != ".key" && ext != ".json" {
-			return nil
-		}
-		if _, ok := keep[rel]; ok {
-			return nil
-		}
-		if err := os.Remove(full); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-		pruned++
-		return nil
-	})
+	} else if !errors.Is(serr, os.ErrNotExist) {
+		return 0, 0, false, serr
+	}
+	return updated, pruned, needSwap, nil
+}
+
+func syncDirNoFollow(dir string) error {
+	d, err := os.OpenFile(dir, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
 	if err != nil {
-		return pruned, err
+		return err
 	}
-	// Remove empty subdirectories deepest-first.
-	for i := len(dirs) - 1; i >= 0; i-- {
-		_ = os.Remove(dirs[i])
-	}
-	return pruned, nil
+	defer d.Close()
+	return d.Sync()
 }
 
 func mkdirAllSecure(dir string) error {

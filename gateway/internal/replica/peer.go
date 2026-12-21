@@ -240,13 +240,24 @@ func (s *stallWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
+// PeerStatus reports the primary's live handoff/fence state over the peer
+// channel so a standby running -sync-final can verify the primary is quiet.
+type PeerStatus struct {
+	Fenced         bool  `json:"fenced,omitempty"`
+	InFlight       int   `json:"in_flight,omitempty"`
+	JournalPending int64 `json:"journal_pending,omitempty"`
+}
+
 // DatabasesManifest is returned by GET /peer/v1/databases so a standby can
 // distinguish a config mismatch from a database the primary failed to open.
 type DatabasesManifest struct {
-	Version      int      `json:"v"`
-	Databases    []string `json:"databases"`
-	Configured   []string `json:"configured"`
-	CertsEnabled bool     `json:"certs_enabled"`
+	Version        int      `json:"v"`
+	Databases      []string `json:"databases"`
+	Configured     []string `json:"configured"`
+	CertsEnabled   bool     `json:"certs_enabled"`
+	Fenced         bool     `json:"fenced,omitempty"`
+	InFlight       int      `json:"in_flight,omitempty"`
+	JournalPending int64    `json:"journal_pending,omitempty"`
 }
 
 // HandlerOptions configures optional peer endpoints served alongside sync.
@@ -257,6 +268,9 @@ type HandlerOptions struct {
 	// CaddyDataDir, when non-empty, enables GET /peer/v1/certs for C1
 	// in-TEE ACME certificate replication.
 	CaddyDataDir string
+	// StatusFunc, when non-nil, populates live fence/drain status fields on
+	// GET /peer/v1/databases.
+	StatusFunc func() PeerStatus
 }
 
 // FetchDatabasesManifest queries GET /peer/v1/databases over the peer client.
@@ -315,12 +329,19 @@ func Handler(sources map[string]*Source, opts ...HandlerOptions) http.Handler {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
-		_ = json.NewEncoder(w).Encode(DatabasesManifest{
+		m := DatabasesManifest{
 			Version:      ProtocolVersion,
 			Databases:    serving,
 			Configured:   configured,
 			CertsEnabled: certsDir != "",
-		})
+		}
+		if opt.StatusFunc != nil {
+			st := opt.StatusFunc()
+			m.Fenced = st.Fenced
+			m.InFlight = st.InFlight
+			m.JournalPending = st.JournalPending
+		}
+		_ = json.NewEncoder(w).Encode(m)
 	})
 	mux.HandleFunc("GET /peer/v1/certs", func(w http.ResponseWriter, r *http.Request) {
 		if r.TLS == nil || len(r.TLS.PeerCertificates) == 0 {

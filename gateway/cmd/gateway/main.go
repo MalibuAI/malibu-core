@@ -51,6 +51,10 @@ func main() {
 	journalStatus := flag.String("journal-status", "", "read-only: print unsealed/quarantined settlement-journal counts for a journal dir; exit 0 only when both are 0, else 3")
 	importDB := flag.Bool("import-db", false, "TEE one-shot: import an encrypted gateway.db into storage.db_path from DB_IMPORT_* env, then exit")
 	peerKeyInit := flag.Bool("peer-key-init", false, "TEE one-shot: derive the peer replication key seed from the dstack socket into MACPROVIDER_PEER_KEY_OUT, then exit")
+	promoteMode := flag.Bool("promote", false, "operator: promote verified standby replica database copies to primary identities and exit")
+	promoteDryRun := flag.Bool("promote-dry-run", false, "operator: run all -promote checks without modifying any files and exit")
+	promoteMinGen := flag.Uint64("promote-min-generation", 0, "optional minimum replication generation for -promote")
+	syncFinal := flag.Bool("sync-final", false, "standby one-shot: require fenced+drained primary, run one final verified sync pass for all DBs and certs, then exit")
 	importMaxBytes := flag.Int64("import-max-bytes", dbimport.DefaultMaxCiphertextBytes, "maximum ciphertext size for -import-db")
 	importTimeout := flag.Duration("import-timeout", dbimport.DefaultDownloadTimeout, "overall download timeout for -import-db")
 	flag.Parse()
@@ -63,15 +67,15 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	if *journalStatus != "" || *exportDB != "" || *exportOut != "" || *exportTmp != "" || *importDB || *peerKeyInit {
+	if *journalStatus != "" || *exportDB != "" || *exportOut != "" || *exportTmp != "" || *importDB || *peerKeyInit || *promoteMode || *promoteDryRun || *syncFinal {
 		modes := 0
-		for _, on := range []bool{*journalStatus != "", *exportDB != "" || *exportOut != "" || *exportTmp != "", *importDB, *peerKeyInit} {
+		for _, on := range []bool{*journalStatus != "", *exportDB != "" || *exportOut != "" || *exportTmp != "", *importDB, *peerKeyInit, *promoteMode || *promoteDryRun, *syncFinal} {
 			if on {
 				modes++
 			}
 		}
 		if modes != 1 {
-			fmt.Fprintln(os.Stderr, "-journal-status, -export-db/-export-out, -import-db and -peer-key-init are mutually exclusive")
+			fmt.Fprintln(os.Stderr, "-journal-status, -export-db/-export-out, -import-db, -peer-key-init, -promote/-promote-dry-run and -sync-final are mutually exclusive")
 			stop()
 			os.Exit(exitFailed)
 		}
@@ -83,6 +87,10 @@ func main() {
 			code = runImportDB(ctx, *configPath, os.Getenv, *importMaxBytes, *importTimeout, os.Stdout, os.Stderr)
 		case *peerKeyInit:
 			code = runPeerKeyInit(ctx, os.Getenv, nil, os.Stdout, os.Stderr)
+		case *promoteMode || *promoteDryRun:
+			code = runPromote(ctx, *configPath, os.Getenv, *promoteDryRun, *promoteMinGen, os.Stdout, os.Stderr)
+		case *syncFinal:
+			code = runSyncFinal(ctx, *configPath, os.Getenv, os.Stdout, os.Stderr)
 		default:
 			// SIGHUP too (a dropped operator session): the deferred
 			// removal of the plaintext snapshot must still run.
@@ -290,9 +298,26 @@ func main() {
 		router.WithGoogleOAuthProvider(googleOAuth),
 	}
 	if repl.Role == rolePrimary {
-		routerOpts = append(routerOpts, router.WithReplicationMetrics(func() string {
-			return primaryReplicationMetrics(replSources)
-		}))
+		routerOpts = append(routerOpts,
+			router.WithReplicationMetrics(func() string {
+				return primaryReplicationMetrics(replSources)
+			}),
+			router.WithReplicationFence(router.ReplicationFenceHooks{
+				Role: rolePrimary,
+				SetFenced: func(fenced bool) {
+					for _, src := range replSources {
+						src.SetFenced(fenced)
+					}
+				},
+				Generations: func() map[string]string {
+					out := make(map[string]string, len(replSources))
+					for name, src := range replSources {
+						out[name] = src.Identity().String()
+					}
+					return out
+				},
+			}),
+		)
 	}
 	gatewayRouter := newGatewayRouter(cfg, store, readStore, oauth, coordinatorClient, settlementJournal, routerOpts...)
 	// SPEC-056: the seller marketplace starts only when enabled and its
@@ -430,7 +455,18 @@ func main() {
 		go gatewayRouter.RunRuntimePolicyPoller(ctx)
 	}
 	if repl.Role == rolePrimary {
-		peerServer, err := startPeerServer(repl, replSources, sortedMapKeys(replDBs)...)
+		statusFn := func() replica.PeerStatus {
+			pending, err := gatewayRouter.JournalPendingCount()
+			if err != nil {
+				pending = -1
+			}
+			return replica.PeerStatus{
+				Fenced:         gatewayRouter.ReplicationFenced(),
+				InFlight:       gatewayRouter.InFlightBuyerRequests(),
+				JournalPending: pending,
+			}
+		}
+		peerServer, err := startPeerServerWithStatus(repl, replSources, statusFn, sortedMapKeys(replDBs)...)
 		if err != nil {
 			slog.Error("replication primary: start peer listener failed", "error", err)
 			exitCode = 1

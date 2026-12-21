@@ -842,6 +842,12 @@ func (s *Store) ensureOAuthStateExpiresAtColumn(ctx context.Context) error {
 	return err
 }
 
+// CheckSchemaVersionReadOnly verifies that db's schema_migrations version does
+// not exceed this binary's maxKnownSchemaVersion without modifying db.
+func CheckSchemaVersionReadOnly(ctx context.Context, db *sql.DB) error {
+	return (&Store{db: db}).checkSchemaVersionGate(ctx)
+}
+
 // checkSchemaVersionGate refuses to run Migrate when the DB carries
 // a schema version higher than this binary knows about. Protects
 // against the silent-corruption rollback scenario flagged in the

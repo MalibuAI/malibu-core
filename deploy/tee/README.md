@@ -821,6 +821,53 @@ After the cutover:
   redeploy with the new `TEE_ROUTER_UPSTREAM_POLICY_B64`. Until then
   instances on the new build fail verification.
 
+## Replicated primary, standby promotion and upgrades
+
+Production (`docker-compose.prod.yaml`) and standby (`docker-compose.standby.yaml`)
+share the same explicit Docker volume names (`malibu-tee-prod_gateway-data` and
+`malibu-tee-prod_caddy-data-v2`) so a promoted standby reuses its replicated
+databases and C1 TLS storage directly under the production compose file.
+
+- **Non-root Caddy and C1 ownership:** Both prod and standby run Caddy as
+  `65532:65532` with `XDG_DATA_HOME: /var/lib/malibu-caddy-data` seeded from
+  `Dockerfile.gateway` (`0700` dirs, `0600` cert/key files). In prod, Caddy
+  binds internal `https_port 8443` and `:8080` while Docker publishes
+  `"443:8443"` and `"8080:8080"`, keeping external TLS-ALPN-01 and
+  `phala.prod.toml` unchanged. `config-init` writes the `caddy-mtls` client
+  cert/key with mode `0444` so non-root Caddy (its sole runtime consumer,
+  mounted read-only) can read them without adding `CAP_CHOWN`.
+- **In-enclave peer key:** Both prod and standby derive the peer mTLS Ed25519
+  seed from the dstack guest agent via the one-shot `peer-key-init` service
+  into a `tmpfs` volume (`peer-key:/run/malibu-peer:ro`, pinned alive by
+  `netns`). Env-supplied peer seeds are refused across all TEE checkers.
+- **Standby promotion sequence (planned handoff):**
+  1. Fence and drain the primary via `POST /admin/replication/fence` (wait
+     until `GET /admin/replication/status` reports `drained: true` and
+     `journal_pending == 0`).
+  2. Run a final verified sync pass on the standby (`gateway -config
+     /etc/malibu/gateway.yaml -sync-final`) so all configured databases and C1
+     certificates match the fenced primary.
+  3. Stop the standby replication container cleanly (never use `phala cvms
+     stop`, which powers off the VM without container drain).
+  4. Run `gateway -config /etc/malibu/gateway.yaml -promote-dry-run` and then
+     `-promote` (with `-promote-min-generation` as needed) to verify copy
+     integrity, check schema versions, write `<db>.replica-source` with a
+     bumped generation, remove `<db>.replica`, and recover any interrupted C1
+     cert swap.
+  5. Deploy `docker-compose.prod.yaml` onto the promoted CVM, verify `/readyz`,
+     `/healthz`, and `:443` TLS, then transition the former primary back to
+     standby (or recreate it cleanly as a standby).
+- **Upgrading a replicated primary:**
+  - *Rollback-safe releases (no one-way schema migration):* update the standby
+    image first (a standby never opens or migrates SQLite until promoted),
+    confirm replication parity and lag, promote and cut over to the standby,
+    then update the former primary to standby on the new image.
+  - *One-way schema migrations (where an older binary cannot reopen the
+    migrated database):* take a pre-upgrade encrypted database backup
+    (`-export-db`, see [DB-IMPORT.md](DB-IMPORT.md)), run the upgrade inside a
+    planned maintenance window, do not rely on old-image failback, and restore
+    the pre-upgrade backup if rollback is required.
+
 ## Known limits
 
 Upgrades, rollback and data:

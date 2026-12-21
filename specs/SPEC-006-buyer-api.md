@@ -1,7 +1,13 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.166 (2026-12-21, Phase 4a replication promote, primary fence, -sync-final, and pair-atomic C1 cert swap)
+**Version:** 0.9.167 (2026-12-22, Phase 4b TEE prod/standby volume and C1 alignment, primary replication compose wiring, and image repin)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.54, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.167 (2026-12-22):** TEE production and standby compose alignment for primary/standby promotion (`#188` item 2, phase 4b); no Go code or non-replicated buyer API changes.
+
+- **Shared volume naming:** `deploy/tee/docker-compose.prod.yaml` and `deploy/tee/docker-compose.standby.yaml` both declare explicit volume names `malibu-tee-prod_gateway-data` (for `gateway-data`) and `malibu-tee-prod_caddy-data-v2` (for `caddy-data`) so promoting a standby CVM onto the prod compose file reuses the replicated database and C1 certificate volumes directly.
+- **Non-root prod Caddy & C1 ownership:** Prod `caddy` runs as `65532:65532` with `XDG_DATA_HOME: /var/lib/malibu-caddy-data`, binds internal `https_port 8443` (`servers :8443`, `@@TLS_DOMAIN@@:8443`) with Docker port mapping `"443:8443"` (preserving external TLS-ALPN-01 and `phala.prod.toml`), and mounts `caddy-data:/var/lib/malibu-caddy-data` alongside prod `gateway` (which seeds `malibu-tee-prod_caddy-data-v2` with `65532:65532` `0700` dirs from `Dockerfile.gateway`). `config-init` writes `caddy-mtls` client credentials with mode `0444` for non-root Caddy (its sole runtime consumer, mounted read-only).
+- **Primary replication compose & image repin:** `docker-compose.prod.yaml` wires `peer-key-init`, tmpfs `peer-key` pinned on `netns`, and literal primary env vars (`MACPROVIDER_GATEWAY_REPLICATION_ROLE=primary`, `MACPROVIDER_GATEWAY_PEER_LISTEN=0.0.0.0:9444`, `MACPROVIDER_GATEWAY_PEER_KEY_SEED_FILE=/run/malibu-peer/seed`, `MACPROVIDER_GATEWAY_CADDY_DATA_DIR=/var/lib/malibu-caddy-data`). All three TEE compose files (`staging`, `prod`, `standby`) are repinned to the published `0bd86eeabe1bfb2c92469d632afcb6ddc87fdd0e` build (`image-inputs-id: 64691fa7c89421620f27d898513a3fd3434cb9f0bdb2b3be55436b64ad93e39d`). `scripts/check_tee_compose.py` enforces shared volume names, `peer-key-init`/`peer-key` invariants, `caddy-mtls` and `dstack.sock` mount isolation, and refreshed `PROD_CANONICAL_SHA256` / `STANDBY_CANONICAL_SHA256`. `deploy/tee/README.md` records the standby promotion sequence and replicated-primary upgrade rules (rollback-safe rolling cutover vs planned window with `-export-db` backup for one-way schema migrations).
 
 **Change log v0.9.166 (2026-12-21):** Standby-to-primary promotion engine, primary fenced final-pass mode, `-sync-final`, and pair-atomic C1 certificate directory swap (`#188` item 2, phase 4a). Replication remains off by default; non-replicated buyer behavior is unchanged.
 

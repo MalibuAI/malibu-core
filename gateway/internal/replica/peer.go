@@ -194,6 +194,8 @@ func statusCode(err error) string {
 		return "resting"
 	case errors.Is(err, ErrEmptySource):
 		return "empty"
+	case errors.Is(err, ErrNeedFullSync):
+		return "need-full-sync"
 	}
 	return ""
 }
@@ -377,12 +379,15 @@ func Handler(sources map[string]*Source, opts ...HandlerOptions) http.Handler {
 		defer cancel()
 		sw := &stallWriter{w: w, rc: http.NewResponseController(w)}
 		began := time.Now()
-		err = src.Serve(ctx, sw, req.BlockPages, theirs)
+		err = src.ServeWithRequest(ctx, sw, req, theirs)
 		if d := time.Since(began); d > 10*time.Second {
 			slog.Info("replica slow pass", "db", r.PathValue("name"), "duration_ms", d.Milliseconds(), "error", err)
 		}
 		switch {
 		case err == nil:
+		case !sw.started && errors.Is(err, ErrNeedFullSync):
+			w.Header().Set(StatusHeader, statusCode(err))
+			http.Error(w, err.Error(), http.StatusConflict)
 		case !sw.started && (errors.Is(err, ErrSourceBusy) || errors.Is(err, ErrEmptySource) || errors.Is(err, ErrCoolingDown)):
 			w.Header().Set(StatusHeader, statusCode(err))
 			http.Error(w, err.Error(), http.StatusServiceUnavailable)

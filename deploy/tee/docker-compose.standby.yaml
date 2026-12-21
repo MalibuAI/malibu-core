@@ -294,11 +294,11 @@ services:
         ipv4_address: 172.30.251.2
     stop_grace_period: 75s
     environment:
-      XDG_DATA_HOME: /data
+      XDG_DATA_HOME: /var/lib/malibu-caddy-data
       XDG_CONFIG_HOME: /tmp/caddy-config
     volumes:
       - standby-config:/etc/caddy:ro
-      - caddy-data:/data:ro
+      - caddy-data:/var/lib/malibu-caddy-data:ro
     read_only: true
     cap_drop:
       - ALL

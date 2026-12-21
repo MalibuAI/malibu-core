@@ -317,18 +317,25 @@ func primaryReplicationMetrics(sources map[string]*replica.Source) string {
 	b.WriteString("# TYPE gateway_replication_source_full_hashes_total counter\n")
 	b.WriteString("# HELP gateway_replication_source_last_hash_timestamp_seconds Unix timestamp when the most recent full-database hash finished.\n")
 	b.WriteString("# TYPE gateway_replication_source_last_hash_timestamp_seconds gauge\n")
+	b.WriteString("# HELP gateway_replication_source_incremental_passes_total Total WAL-tracked incremental hash passes computed by the primary since start.\n")
+	b.WriteString("# TYPE gateway_replication_source_incremental_passes_total counter\n")
+	b.WriteString("# HELP gateway_replication_source_incremental_duration_seconds Duration of the most recent WAL-tracked incremental hash pass on the primary.\n")
+	b.WriteString("# TYPE gateway_replication_source_incremental_duration_seconds gauge\n")
 	for _, name := range names {
 		src := sources[name]
 		if src == nil {
 			continue
 		}
 		dur, end, count := src.HashStats()
+		incrDur, _, incrCount := src.IncrementalStats()
 		fmt.Fprintf(&b, "gateway_replication_source_serving{db=%q} 1\n", name)
 		fmt.Fprintf(&b, "gateway_replication_source_hash_duration_seconds{db=%q} %.3f\n", name, dur.Seconds())
 		fmt.Fprintf(&b, "gateway_replication_source_full_hashes_total{db=%q} %d\n", name, count)
 		if !end.IsZero() {
 			fmt.Fprintf(&b, "gateway_replication_source_last_hash_timestamp_seconds{db=%q} %.3f\n", name, float64(end.UnixNano())/1e9)
 		}
+		fmt.Fprintf(&b, "gateway_replication_source_incremental_passes_total{db=%q} %d\n", name, incrCount)
+		fmt.Fprintf(&b, "gateway_replication_source_incremental_duration_seconds{db=%q} %.3f\n", name, incrDur.Seconds())
 	}
 	return b.String()
 }

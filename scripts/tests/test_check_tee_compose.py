@@ -1376,8 +1376,8 @@ class StandbyComposeTest(unittest.TestCase):
                 '      MACPROVIDER_GATEWAY_PEER_KEY_SEED: ${MACPROVIDER_GATEWAY_PEER_KEY_SEED:?required}\n',
             ),
             "caddy port 443": base.replace(
-                "    stop_grace_period: 75s\n    environment:\n      XDG_DATA_HOME: /data\n",
-                '    ports:\n      - "443:443"\n    stop_grace_period: 75s\n    environment:\n      XDG_DATA_HOME: /data\n',
+                "    stop_grace_period: 75s\n    environment:\n      XDG_DATA_HOME: /var/lib/malibu-caddy-data\n",
+                '    ports:\n      - "443:443"\n    stop_grace_period: 75s\n    environment:\n      XDG_DATA_HOME: /var/lib/malibu-caddy-data\n',
             ),
             "caddy root user": base.replace('    user: "65532:65532"\n', ""),
             "acme issuer": base.replace("auto_https off", "auto_https disable_redirects\n        # issuer acme"),
@@ -1461,6 +1461,14 @@ class StandbyComposeTest(unittest.TestCase):
             "peer-key trailing override": (
                 base.replace("o: \"size=1m,mode=0700,uid=65532,gid=65532\"", "o: \"size=1m,mode=0700,uid=65532,gid=65532,mode=0777\""),
                 "exact driver_opts.o",
+            ),
+            "caddy mounts root-owned /data": (
+                base.replace("      - caddy-data:/var/lib/malibu-caddy-data:ro\n", "      - caddy-data:/data:ro\n"),
+                "caddy must mount caddy-data:/var/lib/malibu-caddy-data:ro",
+            ),
+            "caddy XDG_DATA_HOME /data": (
+                base.replace("      XDG_DATA_HOME: /var/lib/malibu-caddy-data\n", "      XDG_DATA_HOME: /data\n"),
+                "caddy must set XDG_DATA_HOME=/var/lib/malibu-caddy-data",
             ),
         }
         for label, (mutated, needle) in cases.items():

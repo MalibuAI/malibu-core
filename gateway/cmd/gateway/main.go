@@ -205,6 +205,9 @@ func main() {
 		}
 	}()
 	if repl.Role == rolePrimary && !*checkOnly {
+		if err := store.SetWALAutoCheckpoint(ctx, primaryWALAutoCheckpointPages); err != nil {
+			slog.Warn("replication primary: set wal_autocheckpoint failed; continuing with default", "error", err)
+		}
 		src, err := startSource("gateway", replDBs["gateway"])
 		if err != nil {
 			slog.Error("replication primary: start failed", "error", err)

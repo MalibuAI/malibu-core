@@ -54,6 +54,8 @@ DEFAULT_COMPOSE = TEE_DIR / "docker-compose.staging.yaml"
 DEFAULT_PHALA = TEE_DIR / "phala.toml"
 DEFAULT_PROD_COMPOSE = TEE_DIR / "docker-compose.prod.yaml"
 DEFAULT_PROD_PHALA = TEE_DIR / "phala.prod.toml"
+DEFAULT_STANDBY_COMPOSE = TEE_DIR / "docker-compose.standby.yaml"
+DEFAULT_STANDBY_PHALA = TEE_DIR / "phala.standby.toml"
 DEFAULT_PRELAUNCH = TEE_DIR / "pre-launch.sh"
 DEFAULT_OVERLAY = REPO_ROOT / "security" / "confinement" / "malibu-core-tee.compose.confinement.yaml"
 DEFAULT_PROFILE = REPO_ROOT / "security" / "confinement" / "gateway-tee.seccomp.json"
@@ -67,6 +69,7 @@ CADDY_IP = "172.30.250.2"
 NETNS_IP = "172.30.250.3"
 DB_IMPORT_IP = "172.30.250.4"
 GATEWAY_PORT = 9443
+PEER_PORT = 9444
 PUBLISHED_PORT = 8080
 TEE_ROUTER_LISTEN = "127.0.0.1:18443"
 URL_RE_LINE = "url_re='^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$$'"
@@ -229,13 +232,12 @@ EXPECTED_NETWORK_MODE = {
     "db-import": None,
 }
 EXPECTED_EDGE_IP = {"netns": NETNS_IP, "caddy": CADDY_IP, "db-import": DB_IMPORT_IP}
-# Caddy starts only after the gateway answers /healthz on its internal
-# address, and SIGTERM during the wait exits at once. /healthz, not /readyz:
-# the pinned gateway image may predate /readyz (a 404 there would keep Caddy
-# down for good). CADDY_GRACE_PERIOD bounds Caddy's graceful stop inside
+# Caddy starts only after the gateway answers /readyz on its internal
+# address (accepting new work and DB answering), and SIGTERM during the wait
+# exits at once. CADDY_GRACE_PERIOD bounds Caddy's graceful stop inside
 # STOP_GRACE_PERIOD.
 CADDY_READY_WAIT = (
-    "trap 'exit 0' TERM; until wget -q -T 2 -O /dev/null http://172.30.250.3:9443/healthz; "
+    "trap 'exit 0' TERM; until wget -q -T 2 -O /dev/null http://172.30.250.3:9443/readyz; "
     "do sleep 1; done; exec "
 )
 CADDY_GRACE_PERIOD = "60s"
@@ -309,10 +311,37 @@ ATTESTED_GOMEMLIMIT_MAX_PERCENT = 90
 MEM_LIMIT_RE = re.compile(r"([1-9][0-9]*)([kmg])")
 GOMEMLIMIT_RE = re.compile(r"([1-9][0-9]*)(MiB|GiB)")
 # Compose keys a prod service may set (staging's set; prod config-init also
-# mounts a tmpfs; the attested tee-router adds mem_limit). tee-router never
-# gets command, entrypoint or env_file: flags would override its env literals.
-PROD_ALLOWED_KEYS = {**ALLOWED_KEYS, "config-init": ALLOWED_KEYS["config-init"] | {"tmpfs"}}
+# mounts a tmpfs; netns publishes only the measured peer mTLS port; the attested
+# tee-router adds mem_limit). tee-router never gets command, entrypoint or
+# env_file: flags would override its env literals.
+PROD_ALLOWED_KEYS = {
+    **ALLOWED_KEYS,
+    "config-init": ALLOWED_KEYS["config-init"] | {"tmpfs"},
+    "netns": ALLOWED_KEYS["netns"] | {"ports"},
+    "peer-key-init": HARDENING | {"image", "command", "network_mode", "environment", "volumes", "tmpfs"},
+}
+STANDBY_ALLOWED_KEYS = {
+    "config-init": PROD_ALLOWED_KEYS["config-init"],
+    "peer-key-init": PROD_ALLOWED_KEYS["peer-key-init"],
+    "netns": ALLOWED_KEYS["netns"],
+    "caddy": ALLOWED_KEYS["caddy"] - {"ports"},
+    "gateway": ALLOWED_KEYS["gateway"],
+}
+PROD_PEER_KEY_INIT_ENV = {
+    "MACPROVIDER_DSTACK_SOCKET": DSTACK_SOCKET,
+    "MACPROVIDER_PEER_KEY_PATH": "malibu-gateway-peer/v1",
+    "MACPROVIDER_PEER_KEY_OUT": "/run/malibu-peer/seed",
+}
+PROD_PEER_KEY_INIT_VOLUMES = [
+    {"type": "bind", "source": DSTACK_SOCKET, "target": DSTACK_SOCKET, "read_only": True},
+    "peer-key:/run/malibu-peer",
+]
+FORBIDDEN_PEER_SEED_ENVS = (
+    "MACPROVIDER_GATEWAY_PEER_KEY_SEED",
+    "MACPROVIDER_GATEWAY_PEER_KEY_SEED_PREVIOUS",
+)
 PROD_EXPECTED_COMMAND = {k: EXPECTED_COMMAND[k] for k in ("gateway", "db-import")}
+PROD_EXPECTED_COMMAND["peer-key-init"] = ["-peer-key-init"]
 # Prod image job cap (one account must fit a 4-image batch). Mirrors the gateway's
 # config.MaxImageJobConcurrency and router.imageAccountCap.
 PROD_IMAGE_MAX_CONCURRENCY_MIN = 16
@@ -354,7 +383,7 @@ DB_IMPORT_ENV = set(DB_IMPORT_OPTIONAL_ENV)
 # value cannot slip past a check that reads only part of a service. A
 # reviewed prod change updates the hash in the same PR:
 #   python3 scripts/check_tee_compose.py --print-expected prod-hash
-PROD_CANONICAL_SHA256 = "f1fa717f1b9ece3c2c836444a03e792308966a26f89cd922059d06d516032e6f"
+PROD_CANONICAL_SHA256 = "ed3def113af25ed4dd5ce54088d061e1bc775872f35934c91e16935320b0cbb0"
 PROD_SEALED_ONLY_LINES = "features:\n  ehbp:\n    tee_sealed_only: true\n"
 PRELAUNCH_BEGIN = "cat >\"$malibu_tmp\" <<'MALIBU_SECCOMP_PROFILE_EOF' || malibu_fail \"write $malibu_tmp\"\n"
 PRELAUNCH_END = "\nMALIBU_SECCOMP_PROFILE_EOF\n"
@@ -1480,13 +1509,13 @@ services:
 
   caddy:
     image: caddy:2.11.9-alpine@sha256:fc9cbc100585871d18d4e451cca7021785c90a7006087427ae5ceb3e4efe6424
-    # Caddy binds its ports only once the gateway answers /healthz (it
-    # listens and its database answers), so a booting CVM never wins a
+    # Caddy binds its ports only once the gateway answers /readyz (it
+    # accepts new work and its database answers), so a booting CVM never wins a
     # connection: the Phala gateway races connects across app replicas.
     # depends_on gateway also makes compose stop caddy first: its listener
     # closes at once and grace_period 60s lets in-flight requests finish
     # through a still-running gateway, inside the 75s grace.
-    command: ["/bin/sh", "-c", "trap 'exit 0' TERM; until wget -q -T 2 -O /dev/null http://172.30.250.3:9443/healthz; do sleep 1; done; exec caddy run --adapter caddyfile --config /etc/malibu/Caddyfile"]
+    command: ["/bin/sh", "-c", "trap 'exit 0' TERM; until wget -q -T 2 -O /dev/null http://172.30.250.3:9443/readyz; do sleep 1; done; exec caddy run --adapter caddyfile --config /etc/malibu/Caddyfile"]
     user: "65532:65532"
     stop_grace_period: 75s
     environment:
@@ -1761,8 +1790,22 @@ CANONICAL_PROD_PHALA: dict[str, Any] = {
     "public_sysinfo": False,
     "public_tcbinfo": True,
     "secure_time": True,
-    "port_policy": {"restrict_mode": True, "ports": [{"port": 443, "pp": True}, {"port": 8080, "pp": True}, {"port": 8090}]},
+    "port_policy": {"restrict_mode": True, "ports": [{"port": 443, "pp": True}, {"port": 8080, "pp": True}, {"port": 8090}, {"port": PEER_PORT}]},
 }
+
+CANONICAL_STANDBY_PHALA: dict[str, Any] = {
+    "compose_file": "docker-compose.standby.yaml",
+    "env_file": ".env.standby",
+    "public_logs": False,
+    "public_sysinfo": False,
+    "public_tcbinfo": True,
+    "secure_time": True,
+    "port_policy": {"restrict_mode": True, "ports": [{"port": 443, "pp": True}, {"port": 8080, "pp": True}, {"port": 8090}, {"port": PEER_PORT}]},
+}
+
+# Pinned canonical hash of deploy/tee/docker-compose.standby.yaml.
+# Update with: python3 scripts/check_tee_compose.py --print-expected standby-hash
+STANDBY_CANONICAL_SHA256 = "34257d5d0316f5f4b57adf6de57907fc790885e62312774c2eaf95098f4f5392"
 
 
 def prod_is_attested(services: Any) -> bool:
@@ -1856,7 +1899,7 @@ def prod_canonical_doc(doc: dict[str, Any], attested: bool) -> dict[str, Any]:
     d = copy.deepcopy(doc)
     d.pop("x-malibu-pin-state", None)
     services = d.get("services") if isinstance(d.get("services"), dict) else {}
-    for name in ("gateway", "db-import"):
+    for name in ("gateway", "db-import", "peer-key-init"):
         if isinstance(services.get(name), dict) and "image" in services[name]:
             services[name]["image"] = PIN_TOKEN
     if isinstance(services.get("tee-router"), dict):
@@ -1999,8 +2042,8 @@ def check_prod(
 
     services = prod_compose.get("services")
     staging_services = staging_compose.get("services")
-    if not isinstance(services, dict) or set(services) != set(ALLOWED_KEYS):
-        errors.append(f"docker-compose.prod.yaml: services must be exactly {sorted(ALLOWED_KEYS)}")
+    if not isinstance(services, dict) or set(services) != set(PROD_ALLOWED_KEYS):
+        errors.append(f"docker-compose.prod.yaml: services must be exactly {sorted(PROD_ALLOWED_KEYS)}")
         return errors
     if not isinstance(staging_services, dict) or set(staging_services) != set(ALLOWED_KEYS):
         errors.append("docker-compose.staging.yaml: missing required services for prod image parity check")
@@ -2033,6 +2076,10 @@ def check_prod(
     errors += check_compose_escapes("docker-compose.prod.yaml", prod_compose_text)
     if "DSTACK_DOCKER_" in prod_compose_text or any("DSTACK_DOCKER_" in x for x in _parsed_strings(prod_compose)):
         errors.append("docker-compose.prod.yaml: DSTACK_DOCKER_* (registry login) must not reach any service")
+    for bad_seed in FORBIDDEN_PEER_SEED_ENVS:
+        pat = re.compile(rf"\b{re.escape(bad_seed)}\b")
+        if pat.search(prod_compose_text) or any(pat.search(x) for x in _parsed_strings(prod_compose)):
+            errors.append(f"docker-compose.prod.yaml: {bad_seed} is forbidden in TEE compose (use peer-key-init and _FILE)")
     for name, svc in services.items():
         if not isinstance(svc, dict):
             continue
@@ -2074,8 +2121,8 @@ def check_prod(
                 errors.append("docker-compose.prod.yaml: caddy: cap_add must be ['NET_BIND_SERVICE']")
         elif cap_add is not None:
             errors.append(f"docker-compose.prod.yaml: {name}: cap_add is only allowed on caddy")
-        if name != "caddy" and svc.get("ports") is not None:
-            errors.append(f"docker-compose.prod.yaml: {name}: only caddy may publish ports")
+        if name not in ("caddy", "netns") and svc.get("ports") is not None:
+            errors.append(f"docker-compose.prod.yaml: {name}: only caddy and netns (peer port) may publish ports")
         if svc.get("ipc") != "private":
             errors.append(f"docker-compose.prod.yaml: {name}: ipc must be 'private'")
         if svc.get("logging") != {"driver": "none"}:
@@ -2088,6 +2135,24 @@ def check_prod(
 
     if services["caddy"].get("ports") != ["443:443", "8080:8080"]:
         errors.append("docker-compose.prod.yaml: caddy: ports must be ['443:443', '8080:8080']")
+    if services["netns"].get("ports") != [f"{PEER_PORT}:{PEER_PORT}"]:
+        errors.append(f"docker-compose.prod.yaml: netns: ports must be ['{PEER_PORT}:{PEER_PORT}']")
+    pki = services["peer-key-init"]
+    if pki.get("network_mode") != "none":
+        errors.append("docker-compose.prod.yaml: peer-key-init: network_mode must be 'none'")
+    if _env(pki) != PROD_PEER_KEY_INIT_ENV:
+        errors.append(f"docker-compose.prod.yaml: peer-key-init: environment must be {PROD_PEER_KEY_INIT_ENV}")
+    if (pki.get("volumes") or []) != PROD_PEER_KEY_INIT_VOLUMES:
+        errors.append("docker-compose.prod.yaml: peer-key-init: must mount only dstack.sock:ro and peer-key:/run/malibu-peer")
+    if pki.get("image") != services["gateway"].get("image"):
+        errors.append("docker-compose.prod.yaml: peer-key-init.image must match gateway.image")
+    if pki.get("restart") != "no":
+        errors.append("docker-compose.prod.yaml: peer-key-init: restart must be 'no'")
+    if pki.get("ulimits") != {"core": {"soft": 0, "hard": 0}}:
+        errors.append("docker-compose.prod.yaml: peer-key-init: ulimits must disable core dumps")
+    peer_vol = (prod_compose.get("volumes") or {}).get("peer-key")
+    if not (isinstance(peer_vol, dict) and (peer_vol.get("driver_opts") or {}).get("type") == "tmpfs"):
+        errors.append("docker-compose.prod.yaml: volumes.peer-key must be a tmpfs-backed volume")
     if services["gateway"].get("network_mode") != "service:netns":
         errors.append("docker-compose.prod.yaml: gateway: network_mode must be 'service:netns'")
     prod_gw_env = _env(services["gateway"])
@@ -2309,12 +2374,214 @@ def check_prod(
     return errors
 
 
+def _extract_gw_template_cfg(tmpl: str, label: str) -> tuple[dict[str, Any] | None, list[str]]:
+    sanitized = re.sub(r"^[ \t]*@@[A-Z0-9_]+@@[ \t]*$", "", tmpl, flags=re.MULTILINE)
+    sanitized = re.sub(r"@@[A-Z0-9_]+@@", "placeholder", sanitized)
+    try:
+        parsed = yaml.load(sanitized, Loader=_NoDupSafeLoader)
+    except yaml.YAMLError as exc:
+        return None, [f"{label}: gateway_yaml template invalid YAML: {exc}"]
+    if not isinstance(parsed, dict):
+        return None, [f"{label}: gateway_yaml template must parse to a YAML mapping"]
+    return parsed, []
+
+
+def standby_canonical_doc(doc: dict[str, Any]) -> dict[str, Any]:
+    """The standby document with repin fields and template copies masked."""
+    d = copy.deepcopy(doc)
+    d.pop("x-malibu-pin-state", None)
+    services = d.get("services") if isinstance(d.get("services"), dict) else {}
+    for name in ("gateway", "peer-key-init"):
+        if isinstance(services.get(name), dict) and "image" in services[name]:
+            services[name]["image"] = PIN_TOKEN
+    ci_env = (services.get("config-init") or {}).get("environment") if isinstance(services.get("config-init"), dict) else None
+    if isinstance(ci_env, dict):
+        for key in ("GATEWAY_YAML_TEMPLATE", "CADDYFILE_TEMPLATE"):
+            if key in ci_env:
+                ci_env[key] = "<template>"
+    return d
+
+
+def standby_canonical_sha256(doc: dict[str, Any]) -> str:
+    def plain(node: Any) -> Any:
+        if isinstance(node, dict):
+            if not all(isinstance(k, str) for k in node):
+                raise ValueError("non-string mapping key")
+            return {k: plain(v) for k, v in node.items()}
+        if isinstance(node, list):
+            return [plain(v) for v in node]
+        if node is None or isinstance(node, (str, bool, int, float)):
+            return node
+        raise ValueError(f"unsupported YAML value type {type(node).__name__}")
+
+    try:
+        blob = json.dumps(plain(standby_canonical_doc(doc)), sort_keys=True, separators=(",", ":"))
+    except (ValueError, TypeError, RecursionError) as exc:
+        return f"unhashable: {exc}"
+    return hashlib.sha256(blob.encode()).hexdigest()
+
+
+def check_standby(
+    standby_compose: dict[str, Any] | None,
+    standby_compose_text: str,
+    prod_compose: dict[str, Any] | None,
+    staging_compose: dict[str, Any] | None,
+    standby_phala: dict[str, Any] | None,
+    require_pinned: bool = False,
+) -> list[str]:
+    """Validate deploy/tee/docker-compose.standby.yaml and deploy/tee/phala.standby.toml."""
+    errors: list[str] = []
+    if not isinstance(standby_compose, dict):
+        return ["docker-compose.standby.yaml: must parse to a YAML mapping"]
+    if not isinstance(standby_phala, dict):
+        return ["phala.standby.toml: must parse to a TOML table"]
+    if "\r" in standby_compose_text:
+        errors.append("docker-compose.standby.yaml: carriage return (\\r) is not allowed")
+    errors += check_ascii("docker-compose.standby.yaml", standby_compose_text)
+    errors += check_dollars(standby_compose_text)
+    errors += check_compose_escapes("docker-compose.standby.yaml", standby_compose_text)
+    if _typed(standby_phala) != _typed(CANONICAL_STANDBY_PHALA):
+        errors.append("phala.standby.toml: differs from CANONICAL_STANDBY_PHALA (values or TOML types)")
+    if standby_compose.get("name") != "malibu-tee-standby":
+        errors.append("docker-compose.standby.yaml: top-level name must be 'malibu-tee-standby'")
+    extra_top = set(standby_compose) - TOP_LEVEL_KEYS
+    if extra_top:
+        errors.append(f"docker-compose.standby.yaml: top-level keys not allowed: {sorted(extra_top)}")
+    pin_state = standby_compose.get("x-malibu-pin-state")
+    if pin_state not in ("pinned", "unpinned"):
+        errors.append("docker-compose.standby.yaml: x-malibu-pin-state must be 'pinned' or 'unpinned'")
+    if require_pinned and pin_state != "pinned":
+        errors.append("docker-compose.standby.yaml: x-malibu-pin-state must be 'pinned' (--require-pinned)")
+    services = standby_compose.get("services")
+    if not isinstance(services, dict) or set(services) != set(STANDBY_ALLOWED_KEYS):
+        errors.append(f"docker-compose.standby.yaml: services must be exactly {sorted(STANDBY_ALLOWED_KEYS)}")
+        return errors
+    if "db-import" in services:
+        errors.append("docker-compose.standby.yaml: db-import must not exist on standby")
+    if "DSTACK_DOCKER_" in standby_compose_text or any("DSTACK_DOCKER_" in x for x in _parsed_strings(standby_compose)):
+        errors.append("docker-compose.standby.yaml: DSTACK_DOCKER_* must not reach any service")
+    for bad_seed in FORBIDDEN_PEER_SEED_ENVS:
+        pat = re.compile(rf"\b{re.escape(bad_seed)}\b")
+        if pat.search(standby_compose_text) or any(pat.search(x) for x in _parsed_strings(standby_compose)):
+            errors.append(f"docker-compose.standby.yaml: {bad_seed} is forbidden in TEE compose (use peer-key-init and _FILE)")
+    for name, svc in services.items():
+        unknown = set(svc) - STANDBY_ALLOWED_KEYS[name] if isinstance(svc, dict) else set()
+        if unknown:
+            errors.append(f"docker-compose.standby.yaml: {name}: keys not allowed: {sorted(unknown)}")
+        if svc.get("read_only") is not True:
+            errors.append(f"docker-compose.standby.yaml: {name}: read_only must be true")
+        if svc.get("privileged"):
+            errors.append(f"docker-compose.standby.yaml: {name}: privileged must not be set")
+        if svc.get("cap_drop") != ["ALL"]:
+            errors.append(f"docker-compose.standby.yaml: {name}: cap_drop must be ['ALL']")
+        if svc.get("ports") is not None:
+            errors.append(f"docker-compose.standby.yaml: {name}: standby must not publish any ports")
+        if svc.get("ipc") != "private":
+            errors.append(f"docker-compose.standby.yaml: {name}: ipc must be 'private'")
+        if svc.get("logging") != {"driver": "none"}:
+            errors.append(f"docker-compose.standby.yaml: {name}: logging must be {{driver: none}}")
+        if NNP not in (svc.get("security_opt") or []):
+            errors.append(f"docker-compose.standby.yaml: {name}: security_opt must include {NNP}")
+        for key, value in _env(svc).items():
+            if "${" not in value:
+                continue
+            ref = REQUIRED_REF_RE.match(value)
+            if not ref or ref.group("name") != key:
+                errors.append(f"docker-compose.standby.yaml: {name}: environment {key} may only reference ${{{key}:?required}}")
+
+    got_hash = standby_canonical_sha256(standby_compose)
+    if got_hash != STANDBY_CANONICAL_SHA256:
+        errors.append(
+            f"docker-compose.standby.yaml: canonical sha256 {got_hash}, STANDBY_CANONICAL_SHA256 is "
+            f"{STANDBY_CANONICAL_SHA256}. Update with --print-expected standby-hash"
+        )
+    if isinstance(staging_compose, dict) and isinstance(staging_compose.get("services"), dict):
+        st_svcs = staging_compose["services"]
+        for svc_name in ("gateway", "caddy", "netns", "config-init"):
+            if services[svc_name].get("image") != st_svcs[svc_name].get("image"):
+                errors.append(f"docker-compose.standby.yaml: {svc_name}.image must match docker-compose.staging.yaml")
+    pki = services["peer-key-init"]
+    if pki.get("image") != services["gateway"].get("image"):
+        errors.append("docker-compose.standby.yaml: peer-key-init.image must match gateway.image")
+    if pki.get("command") != ["-peer-key-init"] or pki.get("network_mode") != "none" or pki.get("restart") != "no":
+        errors.append("docker-compose.standby.yaml: peer-key-init must run -peer-key-init with network_mode none and restart no")
+    if _env(pki) != PROD_PEER_KEY_INIT_ENV or (pki.get("volumes") or []) != PROD_PEER_KEY_INIT_VOLUMES:
+        errors.append("docker-compose.standby.yaml: peer-key-init env/volumes mismatch")
+    peer_vol = (standby_compose.get("volumes") or {}).get("peer-key")
+    if not (isinstance(peer_vol, dict) and (peer_vol.get("driver_opts") or {}).get("type") == "tmpfs"):
+        errors.append("docker-compose.standby.yaml: volumes.peer-key must be a tmpfs-backed volume")
+    gw_env = _env(services["gateway"])
+    if gw_env.get("MACPROVIDER_GATEWAY_REPLICATION_ROLE") != "standby":
+        errors.append("docker-compose.standby.yaml: gateway must set MACPROVIDER_GATEWAY_REPLICATION_ROLE='standby'")
+    if gw_env.get("MACPROVIDER_GATEWAY_PEER_KEY_SEED_FILE") != "/run/malibu-peer/seed":
+        errors.append("docker-compose.standby.yaml: gateway must read peer seed from /run/malibu-peer/seed")
+    if gw_env.get("MACPROVIDER_GATEWAY_STANDBY_LISTEN") != f"{NETNS_IP}:{GATEWAY_PORT}":
+        errors.append(f"docker-compose.standby.yaml: gateway must set MACPROVIDER_GATEWAY_STANDBY_LISTEN={NETNS_IP}:{GATEWAY_PORT}")
+    if gw_env.get("MACPROVIDER_GATEWAY_CADDY_DATA_DIR") != "/var/lib/malibu-caddy-data":
+        errors.append("docker-compose.standby.yaml: gateway must set MACPROVIDER_GATEWAY_CADDY_DATA_DIR=/var/lib/malibu-caddy-data")
+    if services["gateway"].get("depends_on") != {
+        "config-init": {"condition": "service_completed_successfully", "restart": True},
+        "peer-key-init": {"condition": "service_completed_successfully"},
+        "netns": {"condition": "service_started"},
+    }:
+        errors.append("docker-compose.standby.yaml: gateway must depend on config-init, peer-key-init, and netns (no db-import)")
+    if services["caddy"].get("command") != PROD_CADDY_COMMAND:
+        errors.append("docker-compose.standby.yaml: caddy must wait on /readyz before starting")
+    if "caddy-data:/data:ro" not in (services["caddy"].get("volumes") or []):
+        errors.append("docker-compose.standby.yaml: caddy must mount caddy-data:/data:ro")
+    if "caddy-data:/var/lib/malibu-caddy-data" not in (services["gateway"].get("volumes") or []):
+        errors.append("docker-compose.standby.yaml: gateway must mount caddy-data:/var/lib/malibu-caddy-data rw for C1 certs")
+    if "peer-key:/run/malibu-peer:ro" not in (services["gateway"].get("volumes") or []):
+        errors.append("docker-compose.standby.yaml: gateway must mount peer-key:/run/malibu-peer:ro")
+    st_cf = (standby_compose.get("x-malibu-templates") or {}).get("caddyfile") or ""
+    if "auto_https off" not in st_cf or "issuer acme" in st_cf:
+        errors.append("docker-compose.standby.yaml: caddyfile must set 'auto_https off' and must not run ACME issuance")
+    gateway_only_env_names = (
+        "MALIBU_SELLER_VAULT_KEK",
+        "MALIBU_SELLER_VAULT_FINGERPRINT_KEK",
+        "MALIBU_SELLER_EGRESS_PROXY_URL",
+        "MALIBU_SELLER_PARTNER_ACCOUNTS",
+        "GOOGLE_OAUTH_CLIENT_ID",
+        "GOOGLE_OAUTH_CLIENT_SECRET",
+        "MALIBU_SUPPORT_WEBHOOK_URL",
+        "MALIBU_SUPPORT_WEBHOOK_SECRET",
+        "MALIBU_SUPPORT_AGENT_TOKEN",
+        "MALIBU_SUPPORT_APPROVER_TOKEN",
+    )
+    for env_name in gateway_only_env_names:
+        want_ref = f"${{{env_name}:?required}}"
+        if gw_env.get(env_name) != want_ref:
+            errors.append(f"docker-compose.standby.yaml: gateway: {env_name} must be {want_ref!r}")
+    for other_name, other_svc in services.items():
+        if other_name == "gateway":
+            continue
+        other_env = _env(other_svc)
+        for env_name in gateway_only_env_names:
+            if env_name in other_env:
+                errors.append(f"docker-compose.standby.yaml: {other_name}: must not receive {env_name}")
+    # Seller-config and storage parity with prod so standby cannot silently skip seller DB.
+    if isinstance(prod_compose, dict):
+        prod_tmpl = (prod_compose.get("x-malibu-templates") or {}).get("gateway_yaml") or ""
+        st_tmpl = (standby_compose.get("x-malibu-templates") or {}).get("gateway_yaml") or ""
+        prod_cfg, p_errs = _extract_gw_template_cfg(prod_tmpl, "docker-compose.prod.yaml")
+        st_cfg, s_errs = _extract_gw_template_cfg(st_tmpl, "docker-compose.standby.yaml")
+        errors += p_errs + s_errs
+        if prod_cfg and st_cfg:
+            if prod_cfg.get("storage") != st_cfg.get("storage"):
+                errors.append("docker-compose.standby.yaml: gateway_yaml.storage must match docker-compose.prod.yaml")
+            if prod_cfg.get("seller_marketplace") != st_cfg.get("seller_marketplace"):
+                errors.append("docker-compose.standby.yaml: gateway_yaml.seller_marketplace must match docker-compose.prod.yaml")
+    return errors
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--compose", type=Path, default=DEFAULT_COMPOSE)
     parser.add_argument("--phala", type=Path, default=DEFAULT_PHALA)
     parser.add_argument("--prod-compose", type=Path, default=DEFAULT_PROD_COMPOSE)
     parser.add_argument("--prod-phala", type=Path, default=DEFAULT_PROD_PHALA)
+    parser.add_argument("--standby-compose", type=Path, default=DEFAULT_STANDBY_COMPOSE)
+    parser.add_argument("--standby-phala", type=Path, default=DEFAULT_STANDBY_PHALA)
     parser.add_argument("--pre-launch", type=Path, default=DEFAULT_PRELAUNCH)
     parser.add_argument("--overlay", type=Path, default=DEFAULT_OVERLAY)
     parser.add_argument("--profile", type=Path, default=DEFAULT_PROFILE)
@@ -2326,7 +2593,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--print-expected",
-        choices=("pre-launch", "pre-launch-registry-login", "hash", "canonical-compose", "prod-hash"),
+        choices=("pre-launch", "pre-launch-registry-login", "hash", "canonical-compose", "prod-hash", "standby-hash"),
         help="print the regenerated pre-launch.sh (redirect it into deploy/tee/pre-launch.sh), its "
         "registry-login variant (attested-upstream prod only), the profile hash lines to paste after a "
         "seccomp profile change, or PROD_CANONICAL_SHA256 for the current prod file, then exit",
@@ -2339,6 +2606,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.print_expected == "prod-hash":
         prod_doc = yaml.load(read_regular(args.prod_compose).decode(), Loader=_NoDupSafeLoader)
         print(prod_canonical_sha256(prod_doc, prod_is_attested(prod_doc.get("services"))))
+        return 0
+    if args.print_expected == "standby-hash":
+        standby_doc = yaml.load(read_regular(args.standby_compose).decode(), Loader=_NoDupSafeLoader)
+        print(standby_canonical_sha256(standby_doc))
         return 0
     if args.print_expected == "pre-launch-registry-login":
         # Only for a cutover PR that puts docker-compose.prod.yaml in attested mode.
@@ -2371,18 +2642,34 @@ def main(argv: list[str] | None = None) -> int:
     )
     if not args.prod_compose.exists() or not args.prod_phala.exists():
         errors.append(f"missing prod deployment file(s): {args.prod_compose} / {args.prod_phala}")
+        prod_doc_loaded = None
     else:
         prod_compose_text, prod_err = read_strict(args.prod_compose)
         prod_phala_text, prod_phala_err = read_strict(args.prod_phala)
         errors += prod_err + prod_phala_err
+        prod_doc_loaded = yaml.safe_load(prod_compose_text)
         errors += check_prod(
-            yaml.safe_load(prod_compose_text),
+            prod_doc_loaded,
             prod_compose_text,
             staging_doc,
             tomllib.loads(prod_phala_text),
             profile_bytes,
             require_pinned=args.require_pinned,
             staging_compose_text=compose_text,
+        )
+    if not args.standby_compose.exists() or not args.standby_phala.exists():
+        errors.append(f"missing standby deployment file(s): {args.standby_compose} / {args.standby_phala}")
+    else:
+        standby_compose_text, standby_err = read_strict(args.standby_compose)
+        standby_phala_text, standby_phala_err = read_strict(args.standby_phala)
+        errors += standby_err + standby_phala_err
+        errors += check_standby(
+            yaml.safe_load(standby_compose_text),
+            standby_compose_text,
+            prod_doc_loaded,
+            staging_doc,
+            tomllib.loads(standby_phala_text),
+            require_pinned=args.require_pinned,
         )
     if args.readme == DEFAULT_README:
         dockerfiles = [read_regular(TEE_DIR / f"Dockerfile.{n}").decode() for n in ("gateway", "tee-router")]

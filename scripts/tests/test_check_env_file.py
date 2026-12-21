@@ -53,6 +53,11 @@ class CheckEnvFileTest(unittest.TestCase):
         _, errs = mod.check(compose, f"MALIBU_SUPPORT_APPROVER_TOKEN={TOK}\n")
         self.assertEqual(errs, [])
 
+    def test_rejects_forbidden_peer_seed_envs(self):
+        for bad in ("MACPROVIDER_GATEWAY_PEER_KEY_SEED", "MACPROVIDER_GATEWAY_PEER_KEY_SEED_PREVIOUS"):
+            _, errs = mod.check("a: ${FOO:?required}\n", f"FOO=1\n{bad}=" + "07" * 32 + "\n")
+            self.assertTrue(any(bad in e and "forbidden" in e for e in errs), errs)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -911,6 +911,37 @@ class ProvenanceTest(unittest.TestCase):
         staging_errs, _ = vac.verify(raw, vac.DEPLOY_DIR, target="staging")
         self.assertNotEqual(staging_errs, [])
 
+    def test_verify_standby_target_and_rejects_env_seed(self) -> None:
+        st_compose = (vac.DEPLOY_DIR / "docker-compose.standby.yaml").read_text()
+        st_phala = vac.tomllib.loads((vac.DEPLOY_DIR / "phala.standby.toml").read_text())
+        prelaunch = (vac.DEPLOY_DIR / "pre-launch.sh").read_text()
+        kp_pin, err = vac.read_kms_pin(vac.DEPLOY_DIR)
+        self.assertEqual(err, "")
+        doc = {
+            "manifest_version": "3",
+            "name": "malibu-core-tee-standby",
+            "runner": "docker-compose",
+            "docker_compose_file": st_compose,
+            "pre_launch_script": prelaunch,
+            "allowed_envs": sorted(vac.expected_allowed_envs(st_compose)),
+            "port_policy": st_phala["port_policy"],
+            "public_logs": False,
+            "public_sysinfo": False,
+            "public_tcbinfo": True,
+            "kms_enabled": True,
+            "gateway_enabled": True,
+            "secure_time": True,
+            "key_provider_id": kp_pin,
+        }
+        errs, info = vac.verify(json.dumps(doc).encode("utf-8"), vac.DEPLOY_DIR, target="standby")
+        self.assertEqual(errs, [])
+        self.assertEqual(info["key_provider_id"], kp_pin)
+        self.assertEqual(vac.standby_pin_parity(st_compose, COMPOSE), [])
+        # Env-supplied peer seed is forbidden in allowed_envs.
+        bad_doc = dict(doc, allowed_envs=sorted(set(doc["allowed_envs"]) | {"MACPROVIDER_GATEWAY_PEER_KEY_SEED"}))
+        bad_errs, _ = vac.verify(json.dumps(bad_doc).encode("utf-8"), vac.DEPLOY_DIR, target="standby")
+        self.assertTrue(any("MACPROVIDER_GATEWAY_PEER_KEY_SEED" in e and "forbidden" in e for e in bad_errs), bad_errs)
+
 
 if __name__ == "__main__":
     unittest.main()

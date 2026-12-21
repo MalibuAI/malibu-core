@@ -220,9 +220,11 @@ def _target_files(target: str) -> tuple[str, str]:
     """(compose file, phala file) names under deploy/tee/ for a deployment target."""
     if target == "prod":
         return "docker-compose.prod.yaml", "phala.prod.toml"
+    if target == "standby":
+        return "docker-compose.standby.yaml", "phala.standby.toml"
     if target == "staging":
         return "docker-compose.staging.yaml", "phala.toml"
-    raise ValueError(f"unknown target {target!r} (expected one of staging, prod)")
+    raise ValueError(f"unknown target {target!r} (expected one of staging, prod, standby)")
 
 
 def compose_path(target: str) -> str:
@@ -257,6 +259,13 @@ ATTESTED_CORE_MARKER_PATH = "gateway/internal/attestedupstream/policy.go"
 # with that script (check_tee_compose.py allows it only for attested prod).
 REGISTRY_ENVS = frozenset({"DSTACK_DOCKER_REGISTRY", "DSTACK_DOCKER_USERNAME", "DSTACK_DOCKER_PASSWORD"})
 REGISTRY_LOGIN_MARKER = 'docker login --username "$DSTACK_DOCKER_USERNAME" --password-stdin ghcr.io'
+# Peer replication seeds must be derived via peer-key-init into a tmpfs file,
+# never passed through TEE env vars or allowed_envs.
+FORBIDDEN_PEER_SEED_ENVS = frozenset({
+    "MACPROVIDER_GATEWAY_PEER_KEY_SEED",
+    "MACPROVIDER_GATEWAY_PEER_KEY_SEED_PREVIOUS",
+})
+STANDBY_PIN_PARITY_FIELDS = ("state", "gateway")
 
 
 def is_attested(compose_text: str) -> bool:
@@ -333,6 +342,24 @@ def prod_pin_parity(prod_text: str, staging_text: str) -> list[str]:
     return errors
 
 
+def standby_pin_parity(standby_text: str, staging_text: str) -> list[str]:
+    """Errors unless the standby compose file carries the staging gateway pins (trusted check)."""
+    read_pins = _trusted_image_inputs().read_pins
+    standby, staging = read_pins(standby_text), read_pins(staging_text)
+    errors = [
+        f"docker-compose.standby.yaml: {field} pins {standby[field]} differ from docker-compose.staging.yaml {staging[field]}"
+        for field in STANDBY_PIN_PARITY_FIELDS
+        if standby[field] != staging[field]
+    ]
+    for field in ("image-source-commit", "image-inputs-id"):
+        if len(standby[field]) != 1 or set(standby[field]) != set(staging[field]):
+            errors.append(
+                f"docker-compose.standby.yaml: {field} must be one line equal to "
+                f"docker-compose.staging.yaml's, found {standby[field]} vs {staging[field]}"
+            )
+    return errors
+
+
 def verify(raw: bytes, deploy_dir: Path = DEPLOY_DIR, target: str = "staging") -> tuple[list[str], dict[str, Any]]:
     """Return (errors, metadata values). Pure: no git, no subprocess."""
     if b"\r" in raw:
@@ -373,6 +400,12 @@ def verify(raw: bytes, deploy_dir: Path = DEPLOY_DIR, target: str = "staging") -
     stray = optional_env_refs(compose_text) - OPTIONAL_ENVS
     if stray:
         errors.append(f"{compose_name}: `${{NAME:-}}` is only allowed for {sorted(OPTIONAL_ENVS)}, found {sorted(stray)}")
+    if target in ("prod", "standby"):
+        for bad in sorted(FORBIDDEN_PEER_SEED_ENVS):
+            if re.search(rf"\b{re.escape(bad)}\b", compose_text):
+                errors.append(f"{compose_name}: {bad} is forbidden in TEE compose (use peer-key-init and _FILE)")
+            if type(envs) is list and bad in envs:
+                errors.append(f"allowed_envs: {bad} is forbidden in TEE deployments (use peer-key-init and _FILE)")
     if (
         type(envs) is not list
         or any(type(e) is not str for e in envs)
@@ -458,7 +491,7 @@ def verify(raw: bytes, deploy_dir: Path = DEPLOY_DIR, target: str = "staging") -
 GhApi = Callable[[str], Any]
 DEFAULT_REPO = "MalibuAI/malibu-core"
 COMPOSE_PATH = "deploy/tee/docker-compose.staging.yaml"
-TARGETS = ("staging", "prod")
+TARGETS = ("staging", "prod", "standby")
 PRELAUNCH_PATH = "deploy/tee/pre-launch.sh"
 
 
@@ -675,10 +708,14 @@ def provenance(
         return errors + [f"{sha}: {target_compose} is missing or unreadable: {exc.strerror or exc}"], notes
     if target_compose != COMPOSE_PATH:
         try:
-            errors += prod_pin_parity(compose_text, (export_dir / COMPOSE_PATH).read_text())
+            staging_text = (export_dir / COMPOSE_PATH).read_text()
+            if target == "standby":
+                errors += standby_pin_parity(compose_text, staging_text)
+            else:
+                errors += prod_pin_parity(compose_text, staging_text)
         except OSError as exc:
             errors.append(f"{sha}: {COMPOSE_PATH} is missing or unreadable: {exc.strerror or exc}")
-    attested = target_compose != COMPOSE_PATH and is_attested(compose_text)
+    attested = target == "prod" and is_attested(compose_text)
     if attested:
         # The public pins live in the staging file (checked equal above);
         # the attested tee-router image is rebuilt from the private adapter.

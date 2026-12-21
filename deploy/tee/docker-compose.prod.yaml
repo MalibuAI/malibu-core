@@ -583,6 +583,10 @@ services:
     networks:
       edge:
         ipv4_address: 172.30.250.3
+    ports:
+      # Peer mTLS replication listener only (<instance-id>-9444s passthrough).
+      # Never exposed through public Caddy :443.
+      - "9444:9444"
     read_only: true
     cap_drop:
       - ALL
@@ -600,13 +604,13 @@ services:
 
   caddy:
     image: caddy:2.11.9-alpine@sha256:fc9cbc100585871d18d4e451cca7021785c90a7006087427ae5ceb3e4efe6424
-    # Caddy binds its ports only once the gateway answers /healthz (it
-    # listens and its database answers), so a booting CVM never wins a
+    # Caddy binds its ports only once the gateway answers /readyz (it
+    # accepts new work and its database answers), so a booting CVM never wins a
     # connection: the Phala gateway races connects across app replicas.
     # depends_on gateway also makes compose stop caddy first: its listener
     # closes at once and grace_period 60s lets in-flight requests finish
     # through a still-running gateway, inside the 75s grace.
-    command: ["/bin/sh", "-c", "trap 'exit 0' TERM; until wget -q -T 2 -O /dev/null http://172.30.250.3:9443/healthz; do sleep 1; done; exec caddy run --config /etc/caddy/Caddyfile --adapter caddyfile"]
+    command: ["/bin/sh", "-c", "trap 'exit 0' TERM; until wget -q -T 2 -O /dev/null http://172.30.250.3:9443/readyz; do sleep 1; done; exec caddy run --config /etc/caddy/Caddyfile --adapter caddyfile"]
     depends_on:
       config-init:
         condition: service_completed_successfully
@@ -754,6 +758,40 @@ services:
     logging:
       driver: none
 
+  # One-shot: derives the shared Ed25519 peer seed from dstack
+  # getKey("malibu-gateway-peer/v1") into the tmpfs peer-key volume (mode 0400).
+  # Never placed in process environment variables.
+  peer-key-init:
+    image: *gateway_image
+    command: ["-peer-key-init"]
+    network_mode: none
+    environment:
+      MACPROVIDER_DSTACK_SOCKET: /var/run/dstack.sock
+      MACPROVIDER_PEER_KEY_PATH: malibu-gateway-peer/v1
+      MACPROVIDER_PEER_KEY_OUT: /run/malibu-peer/seed
+    volumes:
+      - type: bind
+        source: /var/run/dstack.sock
+        target: /var/run/dstack.sock
+        read_only: true
+      - peer-key:/run/malibu-peer
+    read_only: true
+    cap_drop:
+      - ALL
+    ipc: private
+    pids_limit: 32
+    ulimits:
+      core:
+        soft: 0
+        hard: 0
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=4m
+    restart: "no"
+    logging:
+      driver: none
+
   tee-router:
     # image-source-commit: 393c04029578c9a82f6f8a3d76c359020b95978e
     # image-inputs-id: 3c590d9090123a9cf13c49f698c8214bffef6a2d26ce0576fb5e17e1aa1f1351
@@ -813,3 +851,9 @@ volumes:
   caddy-mtls:
   caddy-data:
   gateway-data:
+  peer-key:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=1m,mode=0700,uid=65532,gid=65532"

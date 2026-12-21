@@ -44,6 +44,9 @@ type Server struct {
 	buyerHold buyerHoldState
 	// readiness backs GET /readyz (draining after MarkNotReady).
 	readiness readinessState
+	// replicationMetrics, when set on a replication primary, appends
+	// gateway_replication_* gauges to operator-visible /metrics output.
+	replicationMetrics func() string
 	// instantFunding caches, per account, the last spendable-credit funding
 	// answer (instantFundingEntry) until it expires.
 	instantFunding       sync.Map
@@ -439,6 +442,14 @@ func WithGoogleOAuthProvider(provider auth.OAuthProvider) Option {
 // write-free interface) so callers can pass any read-only
 // implementation; a *sqlite.Store opened via OpenReadOnly satisfies
 // it. See Server.readOnlyStore doc for the why (M2-4 / PERF-4).
+// WithReplicationMetrics registers a callback emitting Prometheus-format
+// replication gauges on operator-authorized /metrics and /admin/metrics scrapes.
+func WithReplicationMetrics(fn func() string) Option {
+	return func(s *Server) {
+		s.replicationMetrics = fn
+	}
+}
+
 func WithReadStore(store ReadStore) Option {
 	return func(s *Server) {
 		if store != nil {
@@ -750,6 +761,9 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	// last retention pass's numbers without querying.
 	if rm, ok := s.store.(retentionMetricsSource); ok && s.privacyMetricsAllowed(r) {
 		_, _ = w.Write([]byte(rm.RetentionMetricsPrometheus()))
+	}
+	if s.replicationMetrics != nil && s.privacyMetricsAllowed(r) {
+		_, _ = w.Write([]byte(s.replicationMetrics()))
 	}
 }
 

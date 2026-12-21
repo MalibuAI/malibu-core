@@ -19,6 +19,14 @@ MIN_BYTES = {
     "MALIBU_SUPPORT_APPROVER_TOKEN": 32,
 }
 HTTPS_ONLY = ("MALIBU_SUPPORT_WEBHOOK_URL",)
+# In TEE deployments, the peer replication seed is derived in-enclave by
+# peer-key-init from dstack getKey("malibu-gateway-peer/v1") and written to a
+# tmpfs file. Env-supplied seeds are refused because os.Unsetenv does not hide
+# them from /proc or compose env.
+FORBIDDEN_TEE_ENVS = (
+    "MACPROVIDER_GATEWAY_PEER_KEY_SEED",
+    "MACPROVIDER_GATEWAY_PEER_KEY_SEED_PREVIOUS",
+)
 
 
 def parse_env(text):
@@ -45,6 +53,9 @@ def check(compose_text, env_text):
     required = sorted(set(re.findall(r"\$\{([A-Z][A-Z0-9_]*):?\?[^}]*\}", compose_text)))
     env = parse_env(env_text)
     errors = []
+    for bad in FORBIDDEN_TEE_ENVS:
+        if bad in env and env[bad].strip():
+            errors.append(f"{bad}: forbidden in TEE env files (use peer-key-init and MACPROVIDER_GATEWAY_PEER_KEY_SEED_FILE)")
     for name in required:
         val = env.get(name, "")
         if not val.strip():

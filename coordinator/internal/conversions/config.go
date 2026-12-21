@@ -20,8 +20,8 @@ const (
 
 	DefaultPollInterval = 30 * time.Second
 	DefaultHTTPTimeout  = 10 * time.Second
-	DefaultLeaseTTL     = 2 * time.Minute
-	DefaultBatchSize    = 20
+	DefaultLeaseTTL     = 5 * time.Minute
+	DefaultBatchSize    = 10
 	DefaultMaxAttempts  = 8
 )
 
@@ -78,6 +78,20 @@ func (c Config) GoogleEnabled() bool {
 	return strings.TrimSpace(c.GoogleTrialActionID) != "" || strings.TrimSpace(c.GooglePaidActionID) != ""
 }
 
+func (c Config) EnabledProviders() []string {
+	var out []string
+	if c.MetaEnabled() {
+		out = append(out, ProviderMeta)
+	}
+	if c.RedditEnabled() {
+		out = append(out, ProviderReddit)
+	}
+	if c.GoogleEnabled() {
+		out = append(out, ProviderGoogle)
+	}
+	return out
+}
+
 func (c Config) AnyEnabled() bool {
 	return c.MetaEnabled() || c.RedditEnabled() || c.GoogleEnabled()
 }
@@ -131,18 +145,25 @@ func (c Config) httpTimeout() time.Duration {
 	return DefaultHTTPTimeout
 }
 
-func (c Config) leaseTTL() time.Duration {
-	if c.LeaseTTL > 0 {
-		return c.LeaseTTL
-	}
-	return DefaultLeaseTTL
-}
-
 func (c Config) batchSize() int {
 	if c.BatchSize > 0 {
 		return c.BatchSize
 	}
 	return DefaultBatchSize
+}
+
+// leaseTTL guarantees the lease covers worst-case sequential batch runtime
+// (2*HTTPTimeout + DB write margin per row) so concurrent deployments never
+// double-claim live rows mid-batch.
+func (c Config) leaseTTL() time.Duration {
+	minTTL := time.Duration(c.batchSize()) * (2*c.httpTimeout() + 5*time.Second)
+	if minTTL < DefaultLeaseTTL {
+		minTTL = DefaultLeaseTTL
+	}
+	if c.LeaseTTL >= minTTL {
+		return c.LeaseTTL
+	}
+	return minTTL
 }
 
 func (c Config) maxAttempts() int {

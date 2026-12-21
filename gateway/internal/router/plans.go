@@ -94,8 +94,15 @@ func (s *Server) handlePlansProxy(w http.ResponseWriter, r *http.Request) {
 	}
 	var extraHeaders map[string]string
 	if route == "unlimited/checkout" {
+		extraHeaders = map[string]string{}
 		if email := s.unlimitedBuyerEmail(r.Context(), validation.AccountID); email != "" {
-			extraHeaders = map[string]string{plansBuyerEmailHeader: email}
+			extraHeaders[plansBuyerEmailHeader] = email
+		}
+		if ua := strings.TrimSpace(r.UserAgent()); ua != "" {
+			if len(ua) > 512 {
+				ua = ua[:512]
+			}
+			extraHeaders["User-Agent"] = ua
 		}
 	}
 	s.proxyInternalPlansRoute(w, r, validation.AccountID, method, route, body, extraHeaders, func(_ []byte) {

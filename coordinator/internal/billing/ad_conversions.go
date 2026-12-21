@@ -2,13 +2,16 @@ package billing
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 )
 
 const adConversionsSchemaSQL = `
@@ -37,8 +40,8 @@ CREATE TABLE IF NOT EXISTS ad_checkout_attributions (
     created_at_utc TEXT NOT NULL,
     updated_at_utc TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_ad_checkout_attr_sub ON ad_checkout_attributions(stripe_subscription_id) WHERE stripe_subscription_id <> '';
-CREATE INDEX IF NOT EXISTS idx_ad_checkout_attr_acct ON ad_checkout_attributions(account_id, updated_at_utc DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_ad_checkout_attr_sub_uniq ON ad_checkout_attributions(stripe_subscription_id) WHERE stripe_subscription_id <> '';
+CREATE INDEX IF NOT EXISTS idx_ad_checkout_attr_acct ON ad_checkout_attributions(account_id, created_at_utc DESC);
 
 CREATE TABLE IF NOT EXISTS ad_conversion_outbox (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -56,12 +59,15 @@ CREATE TABLE IF NOT EXISTS ad_conversion_outbox (
     payload_json TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending', 'sent', 'failed', 'dead')),
     attempts INTEGER NOT NULL DEFAULT 0 CHECK(attempts >= 0),
+    lease_token TEXT NOT NULL DEFAULT '',
     next_attempt_at_utc TEXT NOT NULL,
     last_error TEXT NOT NULL DEFAULT '',
     created_at_utc TEXT NOT NULL,
     sent_at_utc TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_ad_conv_outbox_due ON ad_conversion_outbox(status, next_attempt_at_utc, id);
+CREATE INDEX IF NOT EXISTS idx_ad_conv_outbox_sub ON ad_conversion_outbox(stripe_subscription_id) WHERE stripe_subscription_id <> '';
+CREATE INDEX IF NOT EXISTS idx_ad_conv_outbox_inv ON ad_conversion_outbox(stripe_invoice_id) WHERE stripe_invoice_id <> '';
 `
 
 const (
@@ -69,8 +75,8 @@ const (
 	// ordering matches chronological order exactly.
 	AdConversionTimeFormat = "2006-01-02T15:04:05.000Z"
 
-	// AdAttributionWindow is the maximum age for falling back from a
-	// subscription-bound attribution row to the account's latest checkout row.
+	// AdAttributionWindow is the maximum age for matching an unbound checkout
+	// attribution row before checkout.session.completed binds the subscription.
 	AdAttributionWindow = 90 * 24 * time.Hour
 
 	adAttrMaxParamLen = 256
@@ -107,10 +113,13 @@ type AdCheckoutAttribution struct {
 	LandingPath          string
 	ClickedAtMs          int64
 	MarketingConsent     bool
-	EmailSHA256          string
-	UserAgent            string
-	CreatedAtUTC         string
-	UpdatedAtUTC         string
+	// ConsentExplicit distinguishes an explicit marketing_consent boolean from
+	// an omitted attribution object (e.g. an Idempotency-Key retry).
+	ConsentExplicit bool
+	EmailSHA256     string
+	UserAgent       string
+	CreatedAtUTC    string
+	UpdatedAtUTC    string
 }
 
 // AdConversionEvent is one idempotent server-side conversion delivery row
@@ -131,6 +140,7 @@ type AdConversionEvent struct {
 	PayloadJSON          string
 	Status               string
 	Attempts             int
+	LeaseToken           string
 	NextAttemptAtUTC     string
 	LastError            string
 	CreatedAtUTC         string
@@ -145,22 +155,75 @@ func sanitizeAdString(raw string, maxLen int) string {
 	if raw == "" || maxLen <= 0 {
 		return ""
 	}
+	trimmed := strings.TrimSpace(raw)
+	if len(trimmed) > maxLen*4 {
+		trimmed = trimmed[:maxLen*4]
+	}
 	var b strings.Builder
-	b.Grow(min(len(raw), maxLen))
-	for _, r := range raw {
-		if unicode.IsControl(r) || r == '<' || r == '>' || r == '"' || r == '\'' || r == ';' {
+	b.Grow(min(len(trimmed), maxLen))
+	for _, r := range trimmed {
+		if r == utf8.RuneError || unicode.IsControl(r) || r == '<' || r == '>' || r == '"' || r == '\'' || r == ';' {
 			continue
 		}
-		if b.Len() >= maxLen {
+		rw := utf8.RuneLen(r)
+		if rw <= 0 || b.Len()+rw > maxLen {
 			break
 		}
 		b.WriteRune(r)
 	}
-	out := strings.TrimSpace(b.String())
-	if len(out) > maxLen {
-		out = out[:maxLen]
+	return strings.TrimSpace(b.String())
+}
+
+// sanitizeUserAgent preserves ';' delimiters while stripping control chars and
+// quotes and enforcing a UTF-8 rune-safe byte limit.
+func sanitizeUserAgent(raw string, maxLen int) string {
+	if raw == "" || maxLen <= 0 {
+		return ""
 	}
-	return out
+	trimmed := strings.TrimSpace(raw)
+	if len(trimmed) > maxLen*4 {
+		trimmed = trimmed[:maxLen*4]
+	}
+	var b strings.Builder
+	b.Grow(min(len(trimmed), maxLen))
+	for _, r := range trimmed {
+		if r == utf8.RuneError || unicode.IsControl(r) || r == '<' || r == '>' || r == '"' || r == '\'' {
+			continue
+		}
+		rw := utf8.RuneLen(r)
+		if rw <= 0 || b.Len()+rw > maxLen {
+			break
+		}
+		b.WriteRune(r)
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func sanitizeClickID(raw string, maxLen int) string {
+	if raw == "" || maxLen <= 0 {
+		return ""
+	}
+	trimmed := strings.TrimSpace(raw)
+	var b strings.Builder
+	b.Grow(min(len(trimmed), maxLen))
+	for i := 0; i < len(trimmed) && b.Len() < maxLen; i++ {
+		c := trimmed[i]
+		if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-' {
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
+}
+
+func sanitizeLandingPath(raw string, maxLen int) string {
+	p := strings.TrimSpace(raw)
+	if !strings.HasPrefix(p, "/") {
+		return ""
+	}
+	if idx := strings.IndexAny(p, "?#"); idx >= 0 {
+		p = p[:idx]
+	}
+	return sanitizeAdString(p, maxLen)
 }
 
 // NormalizeAndHashEmail trims, lowercases, and SHA-256 hex-hashes an email
@@ -174,67 +237,161 @@ func NormalizeAndHashEmail(raw string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// SanitizeAdAttribution strips control characters and HTML/quote delimiters and
-// enforces column length limits without rejecting checkout requests.
+// SanitizeAdAttribution strips control characters and HTML/quote delimiters,
+// strips query/fragment strings from landing_path, preserves ';' in User-Agent,
+// and enforces UTF-8 rune-safe length limits without rejecting checkout.
 func SanitizeAdAttribution(in AdCheckoutAttribution) AdCheckoutAttribution {
 	out := in
-	out.CheckoutSessionID = sanitizeAdString(in.CheckoutSessionID, adAttrMaxParamLen)
+	out.CheckoutSessionID = sanitizeClickID(in.CheckoutSessionID, adAttrMaxParamLen)
 	out.AccountID = sanitizeAdString(in.AccountID, adAttrMaxParamLen)
-	out.StripeSubscriptionID = sanitizeAdString(in.StripeSubscriptionID, adAttrMaxParamLen)
+	out.StripeSubscriptionID = sanitizeClickID(in.StripeSubscriptionID, adAttrMaxParamLen)
 	out.UTMSource = sanitizeAdString(in.UTMSource, adAttrMaxParamLen)
 	out.UTMMedium = sanitizeAdString(in.UTMMedium, adAttrMaxParamLen)
 	out.UTMCampaign = sanitizeAdString(in.UTMCampaign, adAttrMaxParamLen)
 	out.UTMContent = sanitizeAdString(in.UTMContent, adAttrMaxParamLen)
 	out.UTMTerm = sanitizeAdString(in.UTMTerm, adAttrMaxParamLen)
-	out.GCLID = sanitizeAdString(in.GCLID, adAttrMaxParamLen)
-	out.WBRAID = sanitizeAdString(in.WBRAID, adAttrMaxParamLen)
-	out.GBRAID = sanitizeAdString(in.GBRAID, adAttrMaxParamLen)
-	out.FBCLID = sanitizeAdString(in.FBCLID, adAttrMaxParamLen)
-	out.RdtCID = sanitizeAdString(in.RdtCID, adAttrMaxParamLen)
-	out.TwCLID = sanitizeAdString(in.TwCLID, adAttrMaxParamLen)
-	out.FBP = sanitizeAdString(in.FBP, adAttrMaxParamLen)
-	out.FBC = sanitizeAdString(in.FBC, adAttrMaxParamLen)
-	out.LandingPath = sanitizeAdString(in.LandingPath, adAttrMaxPathLen)
-	out.UserAgent = sanitizeAdString(in.UserAgent, adAttrMaxUALen)
+	out.GCLID = sanitizeClickID(in.GCLID, adAttrMaxParamLen)
+	out.WBRAID = sanitizeClickID(in.WBRAID, adAttrMaxParamLen)
+	out.GBRAID = sanitizeClickID(in.GBRAID, adAttrMaxParamLen)
+	out.FBCLID = sanitizeClickID(in.FBCLID, adAttrMaxParamLen)
+	out.RdtCID = sanitizeClickID(in.RdtCID, adAttrMaxParamLen)
+	out.TwCLID = sanitizeClickID(in.TwCLID, adAttrMaxParamLen)
+	out.FBP = sanitizeClickID(in.FBP, adAttrMaxParamLen)
+	out.FBC = sanitizeClickID(in.FBC, adAttrMaxParamLen)
+	out.LandingPath = sanitizeLandingPath(in.LandingPath, adAttrMaxPathLen)
+	out.UserAgent = sanitizeUserAgent(in.UserAgent, adAttrMaxUALen)
 	out.EmailSHA256 = strings.ToLower(strings.TrimSpace(in.EmailSHA256))
-	if len(out.EmailSHA256) != 64 || !isLowerHex(out.EmailSHA256) {
+	if !isLowerHex64(out.EmailSHA256) {
 		out.EmailSHA256 = ""
 	}
 	if out.ClickedAtMs < 0 {
 		out.ClickedAtMs = 0
 	}
+	// Privacy minimization: never retain tracking IDs or pseudonymous PII
+	// without explicit marketing consent.
+	if !out.MarketingConsent {
+		out.UTMSource = ""
+		out.UTMMedium = ""
+		out.UTMCampaign = ""
+		out.UTMContent = ""
+		out.UTMTerm = ""
+		out.GCLID = ""
+		out.WBRAID = ""
+		out.GBRAID = ""
+		out.FBCLID = ""
+		out.RdtCID = ""
+		out.TwCLID = ""
+		out.FBP = ""
+		out.FBC = ""
+		out.LandingPath = ""
+		out.ClickedAtMs = 0
+		out.EmailSHA256 = ""
+		out.UserAgent = ""
+	}
 	return out
 }
 
-func isLowerHex(s string) bool {
+func isLowerHex64(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
 	for i := 0; i < len(s); i++ {
 		c := s[i]
 		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
 			return false
 		}
 	}
-	return len(s) > 0
+	return true
+}
+
+func newLeaseToken() string {
+	var buf [16]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return fmt.Sprintf("lt_%d", time.Now().UnixNano())
+	}
+	return hex.EncodeToString(buf[:])
 }
 
 func (s *Store) ensureAdConversionTables(ctx context.Context) error {
-	_, err := s.db.ExecContext(ctx, adConversionsSchemaSQL)
+	if _, err := s.db.ExecContext(ctx, adConversionsSchemaSQL); err != nil {
+		return err
+	}
+	return s.ensureAdConversionColumns(ctx)
+}
+
+func (s *Store) ensureAdConversionColumns(ctx context.Context) error {
+	exists, err := s.columnExists(ctx, "ad_conversion_outbox", "lease_token")
+	if err != nil {
+		return err
+	}
+	if exists {
+		return nil
+	}
+	_, err = s.db.ExecContext(ctx, `ALTER TABLE ad_conversion_outbox ADD COLUMN lease_token TEXT NOT NULL DEFAULT ''`)
 	return err
 }
 
 // SaveAdCheckoutAttribution inserts or updates sanitized attribution metadata
-// keyed by Stripe Checkout session ID.
+// keyed by Stripe Checkout session ID. Never retains tracking identifiers or
+// email hashes without marketing consent, and never clobbers an existing
+// consented row on an Idempotency-Key retry that omits marketing_consent.
 func (s *Store) SaveAdCheckoutAttribution(ctx context.Context, rec AdCheckoutAttribution, now time.Time) error {
+	if now.IsZero() {
+		now = s.now()
+	}
 	rec = SanitizeAdAttribution(rec)
 	if rec.CheckoutSessionID == "" || rec.AccountID == "" {
 		return nil
 	}
-	if now.IsZero() {
-		now = s.now()
+	maxClickMs := now.UTC().Add(5 * time.Minute).UnixMilli()
+	if rec.ClickedAtMs > maxClickMs {
+		rec.ClickedAtMs = maxClickMs
 	}
 	ts := formatAdConversionTime(now)
 	consent := 0
 	if rec.MarketingConsent {
 		consent = 1
+	}
+	if !rec.ConsentExplicit {
+		// Retry without an explicit marketing_consent field: insert a minimal
+		// non-consented row if missing, and never overwrite an existing row.
+		_, err := s.db.ExecContext(ctx, `
+INSERT OR IGNORE INTO ad_checkout_attributions (
+    checkout_session_id, account_id, stripe_subscription_id,
+    utm_source, utm_medium, utm_campaign, utm_content, utm_term,
+    gclid, wbraid, gbraid, fbclid, rdt_cid, twclid, fbp, fbc,
+    landing_path, clicked_at_ms, marketing_consent, email_sha256, user_agent,
+    created_at_utc, updated_at_utc
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			rec.CheckoutSessionID, rec.AccountID, rec.StripeSubscriptionID,
+			rec.UTMSource, rec.UTMMedium, rec.UTMCampaign, rec.UTMContent, rec.UTMTerm,
+			rec.GCLID, rec.WBRAID, rec.GBRAID, rec.FBCLID, rec.RdtCID, rec.TwCLID, rec.FBP, rec.FBC,
+			rec.LandingPath, rec.ClickedAtMs, consent, rec.EmailSHA256, rec.UserAgent,
+			ts, ts,
+		)
+		return err
+	}
+	if !rec.MarketingConsent {
+		// Explicit consent withdrawal/denial: write consent=0 and clear all
+		// tracking IDs and pseudonymous PII on conflict.
+		_, err := s.db.ExecContext(ctx, `
+INSERT INTO ad_checkout_attributions (
+    checkout_session_id, account_id, stripe_subscription_id,
+    utm_source, utm_medium, utm_campaign, utm_content, utm_term,
+    gclid, wbraid, gbraid, fbclid, rdt_cid, twclid, fbp, fbc,
+    landing_path, clicked_at_ms, marketing_consent, email_sha256, user_agent,
+    created_at_utc, updated_at_utc
+) VALUES (?, ?, ?, '', '', '', '', '', '', '', '', '', '', '', '', '', '', 0, 0, '', '', ?, ?)
+ON CONFLICT(checkout_session_id) DO UPDATE SET
+    utm_source = '', utm_medium = '', utm_campaign = '', utm_content = '', utm_term = '',
+    gclid = '', wbraid = '', gbraid = '', fbclid = '', rdt_cid = '', twclid = '', fbp = '', fbc = '',
+    landing_path = '', clicked_at_ms = 0, marketing_consent = 0, email_sha256 = '', user_agent = '',
+    updated_at_utc = excluded.updated_at_utc
+WHERE ad_checkout_attributions.account_id = excluded.account_id
+  AND excluded.updated_at_utc >= ad_checkout_attributions.updated_at_utc`,
+			rec.CheckoutSessionID, rec.AccountID, rec.StripeSubscriptionID, ts, ts,
+		)
+		return err
 	}
 	_, err := s.db.ExecContext(ctx, `
 INSERT INTO ad_checkout_attributions (
@@ -243,9 +400,9 @@ INSERT INTO ad_checkout_attributions (
     gclid, wbraid, gbraid, fbclid, rdt_cid, twclid, fbp, fbc,
     landing_path, clicked_at_ms, marketing_consent, email_sha256, user_agent,
     created_at_utc, updated_at_utc
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
 ON CONFLICT(checkout_session_id) DO UPDATE SET
-    stripe_subscription_id = CASE WHEN excluded.stripe_subscription_id <> '' THEN excluded.stripe_subscription_id ELSE ad_checkout_attributions.stripe_subscription_id END,
+    stripe_subscription_id = CASE WHEN ad_checkout_attributions.stripe_subscription_id = '' AND excluded.stripe_subscription_id <> '' THEN excluded.stripe_subscription_id ELSE ad_checkout_attributions.stripe_subscription_id END,
     utm_source = CASE WHEN excluded.utm_source <> '' THEN excluded.utm_source ELSE ad_checkout_attributions.utm_source END,
     utm_medium = CASE WHEN excluded.utm_medium <> '' THEN excluded.utm_medium ELSE ad_checkout_attributions.utm_medium END,
     utm_campaign = CASE WHEN excluded.utm_campaign <> '' THEN excluded.utm_campaign ELSE ad_checkout_attributions.utm_campaign END,
@@ -261,27 +418,28 @@ ON CONFLICT(checkout_session_id) DO UPDATE SET
     fbc = CASE WHEN excluded.fbc <> '' THEN excluded.fbc ELSE ad_checkout_attributions.fbc END,
     landing_path = CASE WHEN excluded.landing_path <> '' THEN excluded.landing_path ELSE ad_checkout_attributions.landing_path END,
     clicked_at_ms = CASE WHEN excluded.clicked_at_ms > 0 THEN excluded.clicked_at_ms ELSE ad_checkout_attributions.clicked_at_ms END,
-    marketing_consent = excluded.marketing_consent,
+    marketing_consent = 1,
     email_sha256 = CASE WHEN excluded.email_sha256 <> '' THEN excluded.email_sha256 ELSE ad_checkout_attributions.email_sha256 END,
     user_agent = CASE WHEN excluded.user_agent <> '' THEN excluded.user_agent ELSE ad_checkout_attributions.user_agent END,
     updated_at_utc = excluded.updated_at_utc
-`,
+WHERE ad_checkout_attributions.account_id = excluded.account_id
+  AND excluded.updated_at_utc >= ad_checkout_attributions.updated_at_utc`,
 		rec.CheckoutSessionID, rec.AccountID, rec.StripeSubscriptionID,
 		rec.UTMSource, rec.UTMMedium, rec.UTMCampaign, rec.UTMContent, rec.UTMTerm,
 		rec.GCLID, rec.WBRAID, rec.GBRAID, rec.FBCLID, rec.RdtCID, rec.TwCLID, rec.FBP, rec.FBC,
-		rec.LandingPath, rec.ClickedAtMs, consent, rec.EmailSHA256, rec.UserAgent,
+		rec.LandingPath, rec.ClickedAtMs, rec.EmailSHA256, rec.UserAgent,
 		ts, ts,
 	)
 	return err
 }
 
-// BindAdAttributionSubscription links a Stripe subscription ID to its checkout
-// attribution row (matching checkoutSessionID when provided, else the account's
-// most recent unbound attribution row).
+// BindAdAttributionSubscription links a Stripe subscription ID to its exact
+// checkout attribution row idempotently. Each subscription may bind to at most
+// one checkout session row.
 func (s *Store) BindAdAttributionSubscription(ctx context.Context, accountID, checkoutSessionID, stripeSubscriptionID string, now time.Time) error {
 	accountID = sanitizeAdString(accountID, adAttrMaxParamLen)
-	checkoutSessionID = sanitizeAdString(checkoutSessionID, adAttrMaxParamLen)
-	stripeSubscriptionID = sanitizeAdString(stripeSubscriptionID, adAttrMaxParamLen)
+	checkoutSessionID = sanitizeClickID(checkoutSessionID, adAttrMaxParamLen)
+	stripeSubscriptionID = sanitizeClickID(stripeSubscriptionID, adAttrMaxParamLen)
 	if accountID == "" || stripeSubscriptionID == "" {
 		return nil
 	}
@@ -289,28 +447,44 @@ func (s *Store) BindAdAttributionSubscription(ctx context.Context, accountID, ch
 		now = s.now()
 	}
 	ts := formatAdConversionTime(now)
-	if checkoutSessionID != "" {
-		_, err := s.db.ExecContext(ctx, `
+	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		var existing string
+		err := conn.QueryRowContext(ctx,
+			`SELECT checkout_session_id FROM ad_checkout_attributions WHERE stripe_subscription_id = ? LIMIT 1`,
+			stripeSubscriptionID,
+		).Scan(&existing)
+		if err == nil {
+			// Already bound to a session; keep binding immutable and do not
+			// bump updated_at_utc on webhook replay.
+			return nil
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if checkoutSessionID != "" {
+			_, err = conn.ExecContext(ctx, `
 UPDATE ad_checkout_attributions
    SET stripe_subscription_id = ?, updated_at_utc = ?
- WHERE checkout_session_id = ? AND account_id = ?`,
-			stripeSubscriptionID, ts, checkoutSessionID, accountID,
-		)
-		return err
-	}
-	_, err := s.db.ExecContext(ctx, `
+ WHERE checkout_session_id = ? AND account_id = ? AND stripe_subscription_id = ''`,
+				stripeSubscriptionID, ts, checkoutSessionID, accountID,
+			)
+			return err
+		}
+		cutoff := formatAdConversionTime(now.Add(-AdAttributionWindow))
+		_, err = conn.ExecContext(ctx, `
 UPDATE ad_checkout_attributions
    SET stripe_subscription_id = ?, updated_at_utc = ?
  WHERE checkout_session_id = (
      SELECT checkout_session_id
        FROM ad_checkout_attributions
-      WHERE account_id = ? AND stripe_subscription_id = ''
-      ORDER BY updated_at_utc DESC, rowid DESC
+      WHERE account_id = ? AND stripe_subscription_id = '' AND created_at_utc >= ?
+      ORDER BY created_at_utc DESC, rowid DESC
       LIMIT 1
  )`,
-		stripeSubscriptionID, ts, accountID,
-	)
-	return err
+			stripeSubscriptionID, ts, accountID, cutoff,
+		)
+		return err
+	})
 }
 
 const adAttrSelectCols = `
@@ -338,9 +512,10 @@ func scanAdCheckoutAttribution(row interface{ Scan(...any) error }) (AdCheckoutA
 }
 
 // LookupAdAttributionForConversion returns the subscription-bound attribution
-// row if present, or falls back to the account's latest row within 90 days.
+// row if present, or falls back only to an UNBOUND row for the account created
+// within AdAttributionWindow (never stealing a prior subscription's row).
 func (s *Store) LookupAdAttributionForConversion(ctx context.Context, stripeSubscriptionID, accountID string, now time.Time) (AdCheckoutAttribution, bool, error) {
-	stripeSubscriptionID = sanitizeAdString(stripeSubscriptionID, adAttrMaxParamLen)
+	stripeSubscriptionID = sanitizeClickID(stripeSubscriptionID, adAttrMaxParamLen)
 	accountID = sanitizeAdString(accountID, adAttrMaxParamLen)
 	if now.IsZero() {
 		now = s.now()
@@ -348,7 +523,7 @@ func (s *Store) LookupAdAttributionForConversion(ctx context.Context, stripeSubs
 	db := s.reader()
 	if stripeSubscriptionID != "" {
 		rec, err := scanAdCheckoutAttribution(db.QueryRowContext(ctx,
-			`SELECT `+adAttrSelectCols+` FROM ad_checkout_attributions WHERE stripe_subscription_id = ? ORDER BY updated_at_utc DESC, rowid DESC LIMIT 1`,
+			`SELECT `+adAttrSelectCols+` FROM ad_checkout_attributions WHERE stripe_subscription_id = ? LIMIT 1`,
 			stripeSubscriptionID,
 		))
 		if err == nil {
@@ -363,7 +538,7 @@ func (s *Store) LookupAdAttributionForConversion(ctx context.Context, stripeSubs
 	}
 	cutoff := formatAdConversionTime(now.Add(-AdAttributionWindow))
 	rec, err := scanAdCheckoutAttribution(db.QueryRowContext(ctx,
-		`SELECT `+adAttrSelectCols+` FROM ad_checkout_attributions WHERE account_id = ? AND updated_at_utc >= ? ORDER BY updated_at_utc DESC, rowid DESC LIMIT 1`,
+		`SELECT `+adAttrSelectCols+` FROM ad_checkout_attributions WHERE account_id = ? AND stripe_subscription_id = '' AND created_at_utc >= ? ORDER BY created_at_utc DESC, rowid DESC LIMIT 1`,
 		accountID, cutoff,
 	))
 	if err == nil {
@@ -400,8 +575,8 @@ INSERT OR IGNORE INTO ad_conversion_outbox (
     event_key, provider, event_name, event_id, account_id,
     stripe_subscription_id, stripe_invoice_id, checkout_session_id,
     amount_cents, currency, event_time_sec, payload_json,
-    status, attempts, next_attempt_at_utc, last_error, created_at_utc, sent_at_utc
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, '', ?, '')`,
+    status, attempts, lease_token, next_attempt_at_utc, last_error, created_at_utc, sent_at_utc
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, '', ?, '', ?, '')`,
 				ev.EventKey, ev.Provider, ev.EventName, ev.EventID, ev.AccountID,
 				ev.StripeSubscriptionID, ev.StripeInvoiceID, ev.CheckoutSessionID,
 				ev.AmountCents, currency, ev.EventTimeSec, ev.PayloadJSON,
@@ -419,36 +594,68 @@ INSERT OR IGNORE INTO ad_conversion_outbox (
 }
 
 // ClaimDueAdConversionOutbox atomically leases up to limit due pending/failed
-// conversion rows and increments their attempt counters.
-func (s *Store) ClaimDueAdConversionOutbox(ctx context.Context, now time.Time, leaseDuration time.Duration, limit int) ([]AdConversionEvent, error) {
-	if limit <= 0 {
-		limit = 20
+// conversion rows for the enabled providers, fencing updates with leaseToken
+// and capping attempts at maxAttempts.
+func (s *Store) ClaimDueAdConversionOutbox(ctx context.Context, now time.Time, leaseDuration time.Duration, limit, maxAttempts int, providers []string) ([]AdConversionEvent, string, error) {
+	if len(providers) == 0 {
+		return nil, "", nil
 	}
-	if limit > 200 {
-		limit = 200
+	if limit <= 0 {
+		limit = 10
+	}
+	if limit > 50 {
+		limit = 50
+	}
+	if maxAttempts <= 0 {
+		maxAttempts = 8
 	}
 	if leaseDuration <= 0 {
-		leaseDuration = 2 * time.Minute
+		leaseDuration = 5 * time.Minute
 	}
 	if now.IsZero() {
 		now = s.now()
 	}
 	nowStr := formatAdConversionTime(now)
 	leaseUntilStr := formatAdConversionTime(now.Add(leaseDuration))
+	leaseToken := newLeaseToken()
+
+	placeholders := make([]string, len(providers))
+	provArgs := make([]any, len(providers))
+	for i, p := range providers {
+		placeholders[i] = "?"
+		provArgs[i] = p
+	}
+	inClause := strings.Join(placeholders, ",")
 
 	var out []AdConversionEvent
 	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		// Dead-letter any due rows that already exhausted maxAttempts (e.g.
+		// after a crash mid-delivery) so they are never retried indefinitely.
+		deadArgs := append([]any{AdConversionStatusDead, nowStr, maxAttempts}, provArgs...)
+		if _, err := conn.ExecContext(ctx, `
+UPDATE ad_conversion_outbox
+   SET status = ?, last_error = 'max_attempts_exceeded', lease_token = ''
+ WHERE status IN ('pending', 'failed')
+   AND next_attempt_at_utc <= ?
+   AND attempts >= ?
+   AND provider IN (`+inClause+`)`, deadArgs...); err != nil {
+			return err
+		}
+
+		selArgs := append([]any{nowStr, maxAttempts}, provArgs...)
+		selArgs = append(selArgs, limit)
 		rows, err := conn.QueryContext(ctx, `
 SELECT id, event_key, provider, event_name, event_id, account_id,
        stripe_subscription_id, stripe_invoice_id, checkout_session_id,
        amount_cents, currency, event_time_sec, payload_json,
-       status, attempts, next_attempt_at_utc, last_error, created_at_utc, sent_at_utc
+       status, attempts, lease_token, next_attempt_at_utc, last_error, created_at_utc, sent_at_utc
   FROM ad_conversion_outbox
- WHERE status IN ('pending', 'failed') AND next_attempt_at_utc <= ?
+ WHERE status IN ('pending', 'failed')
+   AND next_attempt_at_utc <= ?
+   AND attempts < ?
+   AND provider IN (`+inClause+`)
  ORDER BY next_attempt_at_utc ASC, id ASC
- LIMIT ?`,
-			nowStr, limit,
-		)
+ LIMIT ?`, selArgs...)
 		if err != nil {
 			return err
 		}
@@ -458,7 +665,7 @@ SELECT id, event_key, provider, event_name, event_id, account_id,
 				&ev.ID, &ev.EventKey, &ev.Provider, &ev.EventName, &ev.EventID, &ev.AccountID,
 				&ev.StripeSubscriptionID, &ev.StripeInvoiceID, &ev.CheckoutSessionID,
 				&ev.AmountCents, &ev.Currency, &ev.EventTimeSec, &ev.PayloadJSON,
-				&ev.Status, &ev.Attempts, &ev.NextAttemptAtUTC, &ev.LastError, &ev.CreatedAtUTC, &ev.SentAtUTC,
+				&ev.Status, &ev.Attempts, &ev.LeaseToken, &ev.NextAttemptAtUTC, &ev.LastError, &ev.CreatedAtUTC, &ev.SentAtUTC,
 			); err != nil {
 				_ = rows.Close()
 				return err
@@ -469,45 +676,48 @@ SELECT id, event_key, provider, event_name, event_id, account_id,
 			_ = rows.Close()
 			return err
 		}
-		_ = rows.Close()
+		if err := rows.Close(); err != nil {
+			return err
+		}
 		for i := range out {
 			if _, err := conn.ExecContext(ctx, `
 UPDATE ad_conversion_outbox
-   SET attempts = attempts + 1, next_attempt_at_utc = ?
+   SET attempts = attempts + 1, next_attempt_at_utc = ?, lease_token = ?
  WHERE id = ?`,
-				leaseUntilStr, out[i].ID,
+				leaseUntilStr, leaseToken, out[i].ID,
 			); err != nil {
 				return err
 			}
 			out[i].Attempts++
+			out[i].LeaseToken = leaseToken
 			out[i].NextAttemptAtUTC = leaseUntilStr
 		}
 		return nil
 	})
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	return out, nil
+	return out, leaseToken, nil
 }
 
-// MarkAdConversionSent records successful delivery of an outbox row.
-func (s *Store) MarkAdConversionSent(ctx context.Context, id int64, now time.Time) error {
+// MarkAdConversionSent records successful delivery of a leased outbox row.
+func (s *Store) MarkAdConversionSent(ctx context.Context, id int64, leaseToken string, now time.Time) error {
 	if now.IsZero() {
 		now = s.now()
 	}
 	ts := formatAdConversionTime(now)
 	_, err := s.db.ExecContext(ctx, `
 UPDATE ad_conversion_outbox
-   SET status = ?, sent_at_utc = ?, last_error = ''
- WHERE id = ?`,
-		AdConversionStatusSent, ts, id,
+   SET status = ?, sent_at_utc = ?, last_error = '', lease_token = ''
+ WHERE id = ? AND status <> 'sent' AND lease_token = ?`,
+		AdConversionStatusSent, ts, id, leaseToken,
 	)
 	return err
 }
 
-// MarkAdConversionRetryOrDead updates a failed delivery attempt, transitioning
-// the row to dead when permanent is true or attempts reaches maxAttempts.
-func (s *Store) MarkAdConversionRetryOrDead(ctx context.Context, id int64, errMsg string, permanent bool, nextAttemptAt time.Time, maxAttempts int, now time.Time) error {
+// MarkAdConversionRetryOrDead updates a failed delivery attempt for a leased
+// row, transitioning it to dead when permanent is true or attempts >= maxAttempts.
+func (s *Store) MarkAdConversionRetryOrDead(ctx context.Context, id int64, leaseToken, errMsg string, permanent bool, nextAttemptAt time.Time, maxAttempts int, now time.Time) error {
 	if now.IsZero() {
 		now = s.now()
 	}
@@ -522,9 +732,9 @@ func (s *Store) MarkAdConversionRetryOrDead(ctx context.Context, id int64, errMs
 	if permanent {
 		_, err := s.db.ExecContext(ctx, `
 UPDATE ad_conversion_outbox
-   SET status = ?, last_error = ?, next_attempt_at_utc = ?
- WHERE id = ? AND status <> 'sent'`,
-			AdConversionStatusDead, errMsg, nextStr, id,
+   SET status = ?, last_error = ?, next_attempt_at_utc = ?, lease_token = ''
+ WHERE id = ? AND status <> 'sent' AND lease_token = ?`,
+			AdConversionStatusDead, errMsg, nextStr, id, leaseToken,
 		)
 		return err
 	}
@@ -532,9 +742,54 @@ UPDATE ad_conversion_outbox
 UPDATE ad_conversion_outbox
    SET status = CASE WHEN attempts >= ? THEN ? ELSE ? END,
        last_error = ?,
-       next_attempt_at_utc = ?
- WHERE id = ? AND status <> 'sent'`,
-		maxAttempts, AdConversionStatusDead, AdConversionStatusFailed, errMsg, nextStr, id,
+       next_attempt_at_utc = ?,
+       lease_token = ''
+ WHERE id = ? AND status <> 'sent' AND lease_token = ?`,
+		maxAttempts, AdConversionStatusDead, AdConversionStatusFailed, errMsg, nextStr, id, leaseToken,
 	)
 	return err
+}
+
+// ReleaseAdConversionClaim releases a lease on clean shutdown without burning
+// an attempt so the row is retried immediately after restart.
+func (s *Store) ReleaseAdConversionClaim(ctx context.Context, id int64, leaseToken string, now time.Time) error {
+	if now.IsZero() {
+		now = s.now()
+	}
+	ts := formatAdConversionTime(now)
+	_, err := s.db.ExecContext(ctx, `
+UPDATE ad_conversion_outbox
+   SET attempts = CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END,
+       next_attempt_at_utc = ?,
+       lease_token = ''
+ WHERE id = ? AND status <> 'sent' AND lease_token = ?`,
+		ts, id, leaseToken,
+	)
+	return err
+}
+
+// CancelAdConversionsBySubscription dead-letters unsent outbox rows tied to a
+// refunded or disputed subscription so reversed purchases never report.
+func (s *Store) CancelAdConversionsBySubscription(ctx context.Context, stripeSubscriptionID, reason string, now time.Time) (int64, error) {
+	stripeSubscriptionID = sanitizeClickID(stripeSubscriptionID, adAttrMaxParamLen)
+	if stripeSubscriptionID == "" {
+		return 0, nil
+	}
+	if now.IsZero() {
+		now = s.now()
+	}
+	reason = sanitizeAdString(reason, adAttrMaxErrLen)
+	if reason == "" {
+		reason = "revoked_before_send"
+	}
+	res, err := s.db.ExecContext(ctx, `
+UPDATE ad_conversion_outbox
+   SET status = ?, last_error = ?, lease_token = ''
+ WHERE stripe_subscription_id = ? AND status IN ('pending', 'failed')`,
+		AdConversionStatusDead, reason, stripeSubscriptionID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
 }

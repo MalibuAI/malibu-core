@@ -2,6 +2,7 @@ package conversions
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"sync"
@@ -13,13 +14,14 @@ import (
 
 // OutboxStore is the billing.Store surface used by Dispatcher.
 type OutboxStore interface {
-	ClaimDueAdConversionOutbox(ctx context.Context, now time.Time, leaseDuration time.Duration, limit int) ([]billing.AdConversionEvent, error)
-	MarkAdConversionSent(ctx context.Context, id int64, now time.Time) error
-	MarkAdConversionRetryOrDead(ctx context.Context, id int64, errMsg string, permanent bool, nextAttemptAt time.Time, maxAttempts int, now time.Time) error
+	ClaimDueAdConversionOutbox(ctx context.Context, now time.Time, leaseDuration time.Duration, limit, maxAttempts int, providers []string) ([]billing.AdConversionEvent, string, error)
+	MarkAdConversionSent(ctx context.Context, id int64, leaseToken string, now time.Time) error
+	MarkAdConversionRetryOrDead(ctx context.Context, id int64, leaseToken, errMsg string, permanent bool, nextAttemptAt time.Time, maxAttempts int, now time.Time) error
+	ReleaseAdConversionClaim(ctx context.Context, id int64, leaseToken string, now time.Time) error
 }
 
 // Dispatcher asynchronously delivers queued server-side ad conversions with
-// lease claiming, bounded retries, and exponential backoff.
+// lease fencing, bounded retries, and exponential backoff.
 type Dispatcher struct {
 	cfg        Config
 	store      OutboxStore
@@ -27,6 +29,7 @@ type Dispatcher struct {
 	httpClient *http.Client
 	now        func() time.Time
 
+	tokenMu            sync.Mutex
 	mu                 sync.Mutex
 	cachedGoogleToken  string
 	cachedGoogleExpiry time.Time
@@ -34,16 +37,21 @@ type Dispatcher struct {
 
 func NewDispatcher(cfg Config, store OutboxStore, logger zerolog.Logger) *Dispatcher {
 	return &Dispatcher{
-		cfg:        cfg,
-		store:      store,
-		logger:     logger,
-		httpClient: &http.Client{Timeout: cfg.httpTimeout()},
-		now:        time.Now,
+		cfg:    cfg,
+		store:  store,
+		logger: logger,
+		httpClient: &http.Client{
+			Timeout: cfg.httpTimeout(),
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
+		now: time.Now,
 	}
 }
 
 func (d *Dispatcher) Run(ctx context.Context) {
-	if !d.cfg.AnyEnabled() || d.store == nil {
+	if !d.cfg.AnyEnabled() || d.store == nil || ctx.Err() != nil {
 		return
 	}
 	ticker := time.NewTicker(d.cfg.pollInterval())
@@ -75,17 +83,19 @@ func backoffDelay(attempts int) time.Duration {
 }
 
 func (d *Dispatcher) DispatchOnce(ctx context.Context) {
-	if !d.cfg.AnyEnabled() || d.store == nil {
+	providers := d.cfg.EnabledProviders()
+	if len(providers) == 0 || d.store == nil || ctx.Err() != nil {
 		return
 	}
 	now := d.now().UTC()
-	rows, err := d.store.ClaimDueAdConversionOutbox(ctx, now, d.cfg.leaseTTL(), d.cfg.batchSize())
+	rows, leaseToken, err := d.store.ClaimDueAdConversionOutbox(ctx, now, d.cfg.leaseTTL(), d.cfg.batchSize(), d.cfg.maxAttempts(), providers)
 	if err != nil {
 		d.logger.Warn().Err(err).Msg("ad conversions: claim due outbox failed")
 		return
 	}
-	for _, ev := range rows {
+	for i, ev := range rows {
 		if ctx.Err() != nil {
+			d.releaseRemaining(ctx, rows[i:], leaseToken)
 			return
 		}
 		var (
@@ -94,24 +104,30 @@ func (d *Dispatcher) DispatchOnce(ctx context.Context) {
 		)
 		switch ev.Provider {
 		case ProviderMeta:
-			permanent, sendErr = d.sendMeta(ctx, []byte(ev.PayloadJSON))
+			_, permanent, sendErr = d.sendMeta(ctx, []byte(ev.PayloadJSON))
 		case ProviderReddit:
-			permanent, sendErr = d.sendReddit(ctx, []byte(ev.PayloadJSON))
+			_, permanent, sendErr = d.sendReddit(ctx, []byte(ev.PayloadJSON))
 		case ProviderGoogle:
-			permanent, sendErr = d.sendGoogle(ctx, []byte(ev.PayloadJSON))
+			_, permanent, sendErr = d.sendGoogle(ctx, []byte(ev.PayloadJSON))
 		default:
-			permanent, sendErr = true, fmt.Errorf("unknown provider %q", ev.Provider)
+			permanent, sendErr = true, fmt.Errorf("unknown_provider")
 		}
 
 		writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		finNow := d.now().UTC()
+		if sendErr != nil && ctx.Err() != nil && errors.Is(sendErr, context.Canceled) {
+			_ = d.store.ReleaseAdConversionClaim(writeCtx, ev.ID, leaseToken, finNow)
+			cancel()
+			d.releaseRemaining(ctx, rows[i+1:], leaseToken)
+			return
+		}
 		if sendErr == nil {
-			if err := d.store.MarkAdConversionSent(writeCtx, ev.ID, finNow); err != nil {
+			if err := d.store.MarkAdConversionSent(writeCtx, ev.ID, leaseToken, finNow); err != nil {
 				d.logger.Warn().Err(err).Int64("outbox_id", ev.ID).Str("provider", ev.Provider).Msg("ad conversions: mark sent failed")
 			}
 		} else {
 			nextAt := finNow.Add(backoffDelay(ev.Attempts))
-			if err := d.store.MarkAdConversionRetryOrDead(writeCtx, ev.ID, sendErr.Error(), permanent, nextAt, d.cfg.maxAttempts(), finNow); err != nil {
+			if err := d.store.MarkAdConversionRetryOrDead(writeCtx, ev.ID, leaseToken, sendErr.Error(), permanent, nextAt, d.cfg.maxAttempts(), finNow); err != nil {
 				d.logger.Warn().Err(err).Int64("outbox_id", ev.ID).Str("provider", ev.Provider).Msg("ad conversions: mark retry/dead failed")
 			} else {
 				d.logger.Warn().
@@ -120,9 +136,22 @@ func (d *Dispatcher) DispatchOnce(ctx context.Context) {
 					Str("event_name", ev.EventName).
 					Int("attempts", ev.Attempts).
 					Bool("permanent", permanent).
+					Str("reason", sendErr.Error()).
 					Msg("ad conversions: delivery failed")
 			}
 		}
 		cancel()
+	}
+}
+
+func (d *Dispatcher) releaseRemaining(ctx context.Context, remaining []billing.AdConversionEvent, leaseToken string) {
+	if len(remaining) == 0 {
+		return
+	}
+	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	finNow := d.now().UTC()
+	for _, ev := range remaining {
+		_ = d.store.ReleaseAdConversionClaim(writeCtx, ev.ID, leaseToken, finNow)
 	}
 }

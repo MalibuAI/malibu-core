@@ -16,6 +16,7 @@ type AdConversionStore interface {
 	BindAdAttributionSubscription(ctx context.Context, accountID, checkoutSessionID, stripeSubscriptionID string, now time.Time) error
 	LookupAdAttributionForConversion(ctx context.Context, stripeSubscriptionID, accountID string, now time.Time) (billing.AdCheckoutAttribution, bool, error)
 	EnqueueAdConversionEvents(ctx context.Context, events []billing.AdConversionEvent, now time.Time) (int, error)
+	CancelAdConversionsBySubscription(ctx context.Context, stripeSubscriptionID, reason string, now time.Time) (int64, error)
 }
 
 func (s *Service) adConversionStore() (AdConversionStore, bool) {
@@ -23,12 +24,12 @@ func (s *Service) adConversionStore() (AdConversionStore, bool) {
 	return st, ok
 }
 
+// saveUnlimitedCheckoutAttribution always writes a session row (defaulting
+// marketing_consent=0 when req.Attribution is nil) so a later unconsented
+// checkout can never inherit consent from an older abandoned checkout row.
 func (s *Service) saveUnlimitedCheckoutAttribution(ctx context.Context, req UnlimitedCheckoutRequest, sessionID string) {
 	store, ok := s.adConversionStore()
 	if !ok || strings.TrimSpace(sessionID) == "" {
-		return
-	}
-	if req.Attribution == nil && strings.TrimSpace(req.BuyerEmail) == "" {
 		return
 	}
 	var rec billing.AdCheckoutAttribution
@@ -37,37 +38,58 @@ func (s *Service) saveUnlimitedCheckoutAttribution(ctx context.Context, req Unli
 	}
 	rec.CheckoutSessionID = sessionID
 	rec.AccountID = req.AccountID
-	rec.EmailSHA256 = billing.NormalizeAndHashEmail(req.BuyerEmail)
+	if rec.MarketingConsent {
+		rec.EmailSHA256 = billing.NormalizeAndHashEmail(req.BuyerEmail)
+	} else {
+		rec.EmailSHA256 = ""
+	}
 	if err := store.SaveAdCheckoutAttribution(ctx, rec, s.now().UTC()); err != nil {
 		s.cfg.Logger.Warn().Err(err).Str("account_id", req.AccountID).Str("session_id", sessionID).Msg("unlimited checkout: save ad attribution failed")
 	}
 }
 
-func (s *Service) bindUnlimitedAttributionSubscription(ctx context.Context, accountID, subID string) {
+func (s *Service) bindUnlimitedAttributionSubscription(ctx context.Context, accountID, checkoutSessionID, subID string) {
 	store, ok := s.adConversionStore()
 	if !ok || accountID == "" || subID == "" {
 		return
 	}
-	if err := store.BindAdAttributionSubscription(ctx, accountID, "", subID, s.now().UTC()); err != nil {
+	if err := store.BindAdAttributionSubscription(ctx, accountID, checkoutSessionID, subID, s.now().UTC()); err != nil {
 		s.cfg.Logger.Warn().Err(err).Str("account_id", accountID).Str("subscription_id", subID).Msg("unlimited webhook: bind ad attribution subscription failed")
 	}
 }
 
-func (s *Service) enqueueUnlimitedPaidConversions(ctx context.Context, inv stripeInvoice, st stripeSubscription, accountID string, now time.Time) {
-	if !s.cfg.Conversions.AnyEnabled() || inv.AmountPaid <= 0 {
+func (s *Service) cancelUnlimitedSubscriptionConversions(ctx context.Context, subID, reason string) {
+	store, ok := s.adConversionStore()
+	if !ok || strings.TrimSpace(subID) == "" {
 		return
+	}
+	if _, err := store.CancelAdConversionsBySubscription(ctx, subID, reason, s.now().UTC()); err != nil {
+		s.cfg.Logger.Warn().Err(err).Str("subscription_id", subID).Msg("unlimited webhook: cancel unsent ad conversions failed")
+	}
+}
+
+// enqueueUnlimitedPaidConversions queues consent-gated server-side conversions
+// for paid Unlimited invoices. Malibu Unlimited trials charge $1.00
+// (billing.UnlimitedTrialFeeCents), so AmountPaid > 0 covers both trials and
+// paid renewals; seat-upgrade prorations (subscription_update) are skipped.
+func (s *Service) enqueueUnlimitedPaidConversions(ctx context.Context, inv stripeInvoice, st stripeSubscription, accountID string, now time.Time) error {
+	if !s.cfg.Conversions.AnyEnabled() || inv.AmountPaid <= 0 {
+		return nil
+	}
+	if inv.BillingReason == "subscription_update" {
+		return nil
 	}
 	store, ok := s.adConversionStore()
 	if !ok {
-		return
+		return nil
 	}
 	attr, found, err := store.LookupAdAttributionForConversion(ctx, st.ID, accountID, now)
 	if err != nil {
 		s.cfg.Logger.Warn().Err(err).Str("account_id", accountID).Str("invoice_id", inv.ID).Msg("unlimited webhook: ad attribution lookup failed")
-		return
+		return err
 	}
 	if !found || !attr.MarketingConsent {
-		return
+		return nil
 	}
 
 	isInitialCreate := inv.BillingReason == "subscription_create"
@@ -81,18 +103,22 @@ func (s *Service) enqueueUnlimitedPaidConversions(ctx context.Context, inv strip
 		eventName = conversions.EventTrialStarted
 		contentID = "unlimited_trial"
 	}
+	// Only use checkout_session_id for deduplication when the row is bound
+	// directly to this subscription; otherwise fall back to invoice_id so a
+	// fallback row can never collide across sessions.
 	eventID := inv.ID
-	if isInitialCreate && strings.TrimSpace(attr.CheckoutSessionID) != "" {
+	if isInitialCreate && attr.StripeSubscriptionID == st.ID && strings.TrimSpace(attr.CheckoutSessionID) != "" {
 		eventID = strings.TrimSpace(attr.CheckoutSessionID)
 	}
 	currency := strings.ToUpper(strings.TrimSpace(inv.Currency))
 	if currency == "" {
 		currency = "USD"
 	}
+	eventTime := inv.paidAtTime(now)
 	in := conversions.ConversionInput{
 		EventName:   eventName,
 		EventID:     eventID,
-		EventTime:   now.UTC(),
+		EventTime:   eventTime,
 		AmountCents: inv.AmountPaid,
 		Currency:    currency,
 		ContentID:   contentID,
@@ -101,7 +127,10 @@ func (s *Service) enqueueUnlimitedPaidConversions(ctx context.Context, inv strip
 
 	var rows []billing.AdConversionEvent
 	if s.cfg.Conversions.MetaEnabled() {
-		if body, err := conversions.BuildMetaPayload(in, s.cfg.Conversions.MetaTestEventCode); err == nil {
+		body, err := conversions.BuildMetaPayload(in, s.cfg.Conversions.MetaTestEventCode)
+		if err != nil {
+			s.cfg.Logger.Warn().Err(err).Str("invoice_id", inv.ID).Msg("unlimited webhook: meta payload marshal failed")
+		} else {
 			rows = append(rows, billing.AdConversionEvent{
 				EventKey:             conversions.ProviderMeta + ":" + eventID,
 				Provider:             conversions.ProviderMeta,
@@ -113,13 +142,16 @@ func (s *Service) enqueueUnlimitedPaidConversions(ctx context.Context, inv strip
 				CheckoutSessionID:    attr.CheckoutSessionID,
 				AmountCents:          inv.AmountPaid,
 				Currency:             currency,
-				EventTimeSec:         now.UTC().Unix(),
+				EventTimeSec:         eventTime.Unix(),
 				PayloadJSON:          string(body),
 			})
 		}
 	}
 	if s.cfg.Conversions.RedditEnabled() {
-		if body, err := conversions.BuildRedditPayload(in, s.cfg.Conversions.RedditTestMode); err == nil {
+		body, err := conversions.BuildRedditPayload(in, s.cfg.Conversions.RedditTestMode)
+		if err != nil {
+			s.cfg.Logger.Warn().Err(err).Str("invoice_id", inv.ID).Msg("unlimited webhook: reddit payload marshal failed")
+		} else {
 			rows = append(rows, billing.AdConversionEvent{
 				EventKey:             conversions.ProviderReddit + ":" + eventID,
 				Provider:             conversions.ProviderReddit,
@@ -131,7 +163,7 @@ func (s *Service) enqueueUnlimitedPaidConversions(ctx context.Context, inv strip
 				CheckoutSessionID:    attr.CheckoutSessionID,
 				AmountCents:          inv.AmountPaid,
 				Currency:             currency,
-				EventTimeSec:         now.UTC().Unix(),
+				EventTimeSec:         eventTime.Unix(),
 				PayloadJSON:          string(body),
 			})
 		}
@@ -141,7 +173,10 @@ func (s *Service) enqueueUnlimitedPaidConversions(ctx context.Context, inv strip
 	if s.cfg.Conversions.GoogleEnabled() && hasGoogleClickID && googleActionID != "" {
 		gIn := in
 		gIn.ActionID = googleActionID
-		if body, err := conversions.BuildGooglePayload(s.cfg.Conversions.GoogleCustomerID, gIn); err == nil {
+		body, err := conversions.BuildGooglePayload(s.cfg.Conversions.GoogleCustomerID, gIn)
+		if err != nil {
+			s.cfg.Logger.Warn().Err(err).Str("invoice_id", inv.ID).Msg("unlimited webhook: google payload marshal failed")
+		} else {
 			rows = append(rows, billing.AdConversionEvent{
 				EventKey:             conversions.ProviderGoogle + ":" + eventID,
 				Provider:             conversions.ProviderGoogle,
@@ -153,15 +188,17 @@ func (s *Service) enqueueUnlimitedPaidConversions(ctx context.Context, inv strip
 				CheckoutSessionID:    attr.CheckoutSessionID,
 				AmountCents:          inv.AmountPaid,
 				Currency:             currency,
-				EventTimeSec:         now.UTC().Unix(),
+				EventTimeSec:         eventTime.Unix(),
 				PayloadJSON:          string(body),
 			})
 		}
 	}
 	if len(rows) == 0 {
-		return
+		return nil
 	}
 	if _, err := store.EnqueueAdConversionEvents(ctx, rows, now); err != nil {
 		s.cfg.Logger.Warn().Err(err).Str("account_id", accountID).Str("invoice_id", inv.ID).Msg("unlimited webhook: enqueue ad conversions failed")
+		return err
 	}
+	return nil
 }

@@ -16,6 +16,7 @@ func conversionsRuntimeConfig(c config.PrepaidConversionsConfig) conversions.Con
 	return conversions.Config{
 		PollInterval:         time.Duration(c.PollIntervalSeconds) * time.Second,
 		HTTPTimeout:          time.Duration(c.HTTPTimeoutSeconds) * time.Second,
+		LeaseTTL:             time.Duration(c.LeaseTTLSeconds) * time.Second,
 		BatchSize:            c.BatchSize,
 		MaxAttempts:          c.MaxAttempts,
 		MetaAPIBaseURL:       c.MetaAPIBaseURL,

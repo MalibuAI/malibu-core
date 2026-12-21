@@ -15,7 +15,10 @@ import (
 	"github.com/augstar/macprovider-coordinator/internal/billing"
 )
 
-const maxProviderRespBytes = 4096
+const (
+	maxProviderRespBytes = 256 << 10
+	drainProviderBytes   = 64 << 10
+)
 
 // ConversionInput holds the non-PII (hashed email only) fields needed to build
 // provider conversion payloads for Meta CAPI, Reddit CAPI, and Google Ads.
@@ -46,7 +49,9 @@ func googleConversionActionResource(customerID, actionID string) string {
 	return fmt.Sprintf("customers/%s/conversionActions/%s", normalizeCustomerID(customerID), a)
 }
 
-// BuildMetaPayload builds a Meta Conversions API JSON body.
+// BuildMetaPayload builds a Meta Conversions API JSON body. Maps trial starts
+// to StartTrial and paid renewals/subscriptions to Purchase so ad platforms
+// never conflate $1 trial starts with $29 paid conversions.
 func BuildMetaPayload(in ConversionInput, testEventCode string) ([]byte, error) {
 	userData := map[string]any{}
 	if in.Attribution.EmailSHA256 != "" {
@@ -55,8 +60,16 @@ func BuildMetaPayload(in ConversionInput, testEventCode string) ([]byte, error) 
 	if in.Attribution.FBP != "" {
 		userData["fbp"] = in.Attribution.FBP
 	}
-	if in.Attribution.FBC != "" {
-		userData["fbc"] = in.Attribution.FBC
+	fbc := in.Attribution.FBC
+	if fbc == "" && in.Attribution.FBCLID != "" {
+		tsMs := in.Attribution.ClickedAtMs
+		if tsMs <= 0 {
+			tsMs = in.EventTime.UTC().UnixMilli()
+		}
+		fbc = fmt.Sprintf("fb.1.%d.%s", tsMs, in.Attribution.FBCLID)
+	}
+	if fbc != "" {
+		userData["fbc"] = fbc
 	}
 	if in.Attribution.UserAgent != "" {
 		userData["client_user_agent"] = in.Attribution.UserAgent
@@ -69,8 +82,12 @@ func BuildMetaPayload(in ConversionInput, testEventCode string) ([]byte, error) 
 	if currency == "" {
 		currency = "USD"
 	}
+	metaEventName := "Purchase"
+	if in.EventName == EventTrialStarted {
+		metaEventName = "StartTrial"
+	}
 	event := map[string]any{
-		"event_name":    "Purchase",
+		"event_name":    metaEventName,
 		"event_time":    in.EventTime.UTC().Unix(),
 		"event_id":      in.EventID,
 		"action_source": "website",
@@ -89,7 +106,8 @@ func BuildMetaPayload(in ConversionInput, testEventCode string) ([]byte, error) 
 	return json.Marshal(body)
 }
 
-// BuildRedditPayload builds a Reddit Conversions API JSON body.
+// BuildRedditPayload builds a Reddit Conversions API JSON body. Maps trial
+// starts to SignUp and paid renewals/subscriptions to Purchase.
 func BuildRedditPayload(in ConversionInput, testMode bool) ([]byte, error) {
 	user := map[string]any{}
 	if in.Attribution.EmailSHA256 != "" {
@@ -105,10 +123,14 @@ func BuildRedditPayload(in ConversionInput, testMode bool) ([]byte, error) {
 	if currency == "" {
 		currency = "USD"
 	}
+	trackingType := "Purchase"
+	if in.EventName == EventTrialStarted {
+		trackingType = "SignUp"
+	}
 	event := map[string]any{
 		"event_at": in.EventTime.UTC().Format(time.RFC3339),
 		"event_type": map[string]any{
-			"tracking_type": "Purchase",
+			"tracking_type": trackingType,
 		},
 		"event_metadata": map[string]any{
 			"conversion_id": in.EventID,
@@ -124,11 +146,16 @@ func BuildRedditPayload(in ConversionInput, testMode bool) ([]byte, error) {
 	return json.Marshal(body)
 }
 
-// BuildGooglePayload builds a Google Ads uploadClickConversions JSON body.
+// BuildGooglePayload builds a Google Ads uploadClickConversions JSON body with
+// explicit DMA consent signals (only consented conversions are ever enqueued).
 func BuildGooglePayload(customerID string, in ConversionInput) ([]byte, error) {
 	currency := strings.ToUpper(strings.TrimSpace(in.Currency))
 	if currency == "" {
 		currency = "USD"
+	}
+	consentVal := "DENIED"
+	if in.Attribution.MarketingConsent {
+		consentVal = "GRANTED"
 	}
 	conv := map[string]any{
 		"conversionAction":   googleConversionActionResource(customerID, in.ActionID),
@@ -136,6 +163,10 @@ func BuildGooglePayload(customerID string, in ConversionInput) ([]byte, error) {
 		"conversionValue":    centsToUSD(in.AmountCents),
 		"currencyCode":       currency,
 		"orderId":            in.EventID,
+		"consent": map[string]string{
+			"adUserData":        consentVal,
+			"adPersonalization": consentVal,
+		},
 	}
 	if in.Attribution.GCLID != "" {
 		conv["gclid"] = in.Attribution.GCLID
@@ -151,18 +182,25 @@ func BuildGooglePayload(customerID string, in ConversionInput) ([]byte, error) {
 	return json.Marshal(body)
 }
 
+// Only definitive client-payload errors (400, 404) are permanent on attempt 1.
+// 401/403 may stem from temporary credential rotation and are retried up to
+// maxAttempts so operator fixes recover queued rows automatically.
 func isPermanentStatus(code int) bool {
-	switch code {
-	case http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound:
-		return true
-	default:
-		return false
-	}
+	return code == http.StatusBadRequest || code == http.StatusNotFound
 }
 
-func (d *Dispatcher) sendMeta(ctx context.Context, payload []byte) (permanent bool, err error) {
+func isRetryableGooglePartialFailure(code int, msg string) bool {
+	switch code {
+	case 4, 8, 10, 13, 14: // DEADLINE_EXCEEDED, RESOURCE_EXHAUSTED, ABORTED, INTERNAL, UNAVAILABLE
+		return true
+	}
+	upper := strings.ToUpper(msg)
+	return strings.Contains(upper, "TOO_RECENT_CLICK") || strings.Contains(upper, "CLICK_NOT_FOUND")
+}
+
+func (d *Dispatcher) sendMeta(ctx context.Context, payload []byte) (statusCode int, permanent bool, err error) {
 	if !d.cfg.MetaEnabled() {
-		return true, fmt.Errorf("meta conversions disabled")
+		return 0, false, fmt.Errorf("meta_disabled")
 	}
 	endpoint := fmt.Sprintf("%s/%s/events", d.cfg.metaBaseURL(), url.PathEscape(strings.TrimSpace(d.cfg.MetaPixelID)))
 	return d.doJSONPost(ctx, endpoint, payload, map[string]string{
@@ -170,9 +208,9 @@ func (d *Dispatcher) sendMeta(ctx context.Context, payload []byte) (permanent bo
 	}, false)
 }
 
-func (d *Dispatcher) sendReddit(ctx context.Context, payload []byte) (permanent bool, err error) {
+func (d *Dispatcher) sendReddit(ctx context.Context, payload []byte) (statusCode int, permanent bool, err error) {
 	if !d.cfg.RedditEnabled() {
-		return true, fmt.Errorf("reddit conversions disabled")
+		return 0, false, fmt.Errorf("reddit_disabled")
 	}
 	endpoint := fmt.Sprintf("%s/conversions/events/%s", d.cfg.redditBaseURL(), url.PathEscape(strings.TrimSpace(d.cfg.RedditPixelID)))
 	return d.doJSONPost(ctx, endpoint, payload, map[string]string{
@@ -180,26 +218,36 @@ func (d *Dispatcher) sendReddit(ctx context.Context, payload []byte) (permanent 
 	}, false)
 }
 
-func (d *Dispatcher) sendGoogle(ctx context.Context, payload []byte) (permanent bool, err error) {
+func (d *Dispatcher) sendGoogle(ctx context.Context, payload []byte) (statusCode int, permanent bool, err error) {
 	if !d.cfg.GoogleEnabled() {
-		return true, fmt.Errorf("google conversions disabled")
+		return 0, false, fmt.Errorf("google_disabled")
 	}
-	accessToken, perm, err := d.googleAccessToken(ctx)
-	if err != nil {
-		return perm, err
-	}
+	usingOAuth := strings.TrimSpace(d.cfg.GoogleAccessToken) == ""
 	cid := normalizeCustomerID(d.cfg.GoogleCustomerID)
 	endpoint := fmt.Sprintf("%s/customers/%s:uploadClickConversions", d.cfg.googleBaseURL(), url.PathEscape(cid))
-	return d.doJSONPost(ctx, endpoint, payload, map[string]string{
-		"Authorization":   "Bearer " + accessToken,
-		"developer-token": strings.TrimSpace(d.cfg.GoogleDeveloperToken),
-	}, true)
+
+	for attempt := 0; attempt < 2; attempt++ {
+		accessToken, perm, err := d.googleAccessToken(ctx)
+		if err != nil {
+			return 0, perm, err
+		}
+		code, perm, err := d.doJSONPost(ctx, endpoint, payload, map[string]string{
+			"Authorization":   "Bearer " + accessToken,
+			"developer-token": strings.TrimSpace(d.cfg.GoogleDeveloperToken),
+		}, true)
+		if code == http.StatusUnauthorized && usingOAuth && attempt == 0 {
+			d.invalidateGoogleToken(accessToken)
+			continue
+		}
+		return code, perm, err
+	}
+	return http.StatusUnauthorized, false, fmt.Errorf("google_oauth_unauthorized")
 }
 
-func (d *Dispatcher) doJSONPost(ctx context.Context, endpoint string, payload []byte, headers map[string]string, checkPartialFailure bool) (permanent bool, err error) {
+func (d *Dispatcher) doJSONPost(ctx context.Context, endpoint string, payload []byte, headers map[string]string, checkPartialFailure bool) (statusCode int, permanent bool, err error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
 	if err != nil {
-		return true, err
+		return 0, true, fmt.Errorf("invalid_request")
 	}
 	req.Header.Set("Content-Type", "application/json")
 	for k, v := range headers {
@@ -207,42 +255,75 @@ func (d *Dispatcher) doJSONPost(ctx context.Context, endpoint string, payload []
 	}
 	resp, err := d.httpClient.Do(req)
 	if err != nil {
-		return false, fmt.Errorf("http post failed: %w", err)
+		// Never leak full request URLs via *url.Error into outbox last_error.
+		if ctx.Err() != nil {
+			return 0, false, ctx.Err()
+		}
+		return 0, false, fmt.Errorf("http_transport_error")
 	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, maxProviderRespBytes))
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, drainProviderBytes))
+		_ = resp.Body.Close()
+	}()
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxProviderRespBytes+1))
+	if readErr != nil {
+		return resp.StatusCode, false, fmt.Errorf("http_read_error_%d", resp.StatusCode)
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		msg := strings.TrimSpace(string(body))
-		if msg == "" {
-			msg = resp.Status
-		}
-		return isPermanentStatus(resp.StatusCode), fmt.Errorf("provider status %d: %s", resp.StatusCode, msg)
+		// Do not persist raw provider response bodies (may echo fields/hints).
+		return resp.StatusCode, isPermanentStatus(resp.StatusCode), fmt.Errorf("provider_http_%d", resp.StatusCode)
 	}
-	if checkPartialFailure && len(body) > 0 {
-		var parsed struct {
-			PartialFailureError *struct {
-				Code    int    `json:"code"`
-				Message string `json:"message"`
-			} `json:"partialFailureError"`
+	if checkPartialFailure {
+		if len(body) > maxProviderRespBytes {
+			return resp.StatusCode, false, fmt.Errorf("google_response_truncated")
 		}
-		if json.Unmarshal(body, &parsed) == nil && parsed.PartialFailureError != nil {
-			msg := strings.TrimSpace(parsed.PartialFailureError.Message)
-			if msg == "" {
-				msg = fmt.Sprintf("code %d", parsed.PartialFailureError.Code)
+		if len(bytes.TrimSpace(body)) > 0 {
+			var parsed struct {
+				PartialFailureError *struct {
+					Code    int    `json:"code"`
+					Message string `json:"message"`
+				} `json:"partialFailureError"`
 			}
-			return true, fmt.Errorf("google partialFailureError: %s", msg)
+			if err := json.Unmarshal(body, &parsed); err != nil {
+				return resp.StatusCode, false, fmt.Errorf("google_response_unparseable")
+			}
+			if parsed.PartialFailureError != nil {
+				code := parsed.PartialFailureError.Code
+				retryable := isRetryableGooglePartialFailure(code, parsed.PartialFailureError.Message)
+				return resp.StatusCode, !retryable, fmt.Errorf("google_partial_failure_code_%d", code)
+			}
 		}
 	}
-	return false, nil
+	return resp.StatusCode, false, nil
+}
+
+func (d *Dispatcher) invalidateGoogleToken(badToken string) {
+	d.mu.Lock()
+	if d.cachedGoogleToken == badToken {
+		d.cachedGoogleToken = ""
+		d.cachedGoogleExpiry = time.Time{}
+	}
+	d.mu.Unlock()
 }
 
 func (d *Dispatcher) googleAccessToken(ctx context.Context) (token string, permanent bool, err error) {
 	if static := strings.TrimSpace(d.cfg.GoogleAccessToken); static != "" {
 		return static, false, nil
 	}
-	now := d.now().UTC()
 	d.mu.Lock()
-	if d.cachedGoogleToken != "" && now.Before(d.cachedGoogleExpiry.Add(-60*time.Second)) {
+	if d.cachedGoogleToken != "" && d.now().UTC().Before(d.cachedGoogleExpiry.Add(-60*time.Second)) {
+		tok := d.cachedGoogleToken
+		d.mu.Unlock()
+		return tok, false, nil
+	}
+	d.mu.Unlock()
+
+	d.tokenMu.Lock()
+	defer d.tokenMu.Unlock()
+
+	// Double-check after acquiring token refresh mutex.
+	d.mu.Lock()
+	if d.cachedGoogleToken != "" && d.now().UTC().Before(d.cachedGoogleExpiry.Add(-60*time.Second)) {
 		tok := d.cachedGoogleToken
 		d.mu.Unlock()
 		return tok, false, nil
@@ -257,32 +338,44 @@ func (d *Dispatcher) googleAccessToken(ctx context.Context) (token string, perma
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, d.cfg.googleTokenURL(), strings.NewReader(form.Encode()))
 	if err != nil {
-		return "", true, err
+		return "", false, fmt.Errorf("google_oauth_invalid_request")
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	resp, err := d.httpClient.Do(req)
 	if err != nil {
-		return "", false, fmt.Errorf("google oauth refresh failed: %w", err)
+		if ctx.Err() != nil {
+			return "", false, ctx.Err()
+		}
+		return "", false, fmt.Errorf("google_oauth_transport_error")
 	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, maxProviderRespBytes))
+	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, drainProviderBytes))
+		_ = resp.Body.Close()
+	}()
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxProviderRespBytes))
+	if readErr != nil {
+		return "", false, fmt.Errorf("google_oauth_read_error")
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", isPermanentStatus(resp.StatusCode), fmt.Errorf("google oauth status %d", resp.StatusCode)
+		// Always retryable so temporary credential rotations never dead-letter
+		// the entire Google outbox queue.
+		return "", false, fmt.Errorf("google_oauth_http_%d", resp.StatusCode)
 	}
 	var parsed struct {
 		AccessToken string `json:"access_token"`
 		ExpiresIn   int64  `json:"expires_in"`
 	}
 	if err := json.Unmarshal(body, &parsed); err != nil || strings.TrimSpace(parsed.AccessToken) == "" {
-		return "", false, fmt.Errorf("google oauth response missing access_token")
+		return "", false, fmt.Errorf("google_oauth_missing_token")
 	}
 	ttl := time.Duration(parsed.ExpiresIn) * time.Second
 	if ttl <= 0 {
 		ttl = 55 * time.Minute
 	}
+	finishedAt := d.now().UTC()
 	d.mu.Lock()
 	d.cachedGoogleToken = parsed.AccessToken
-	d.cachedGoogleExpiry = now.Add(ttl)
+	d.cachedGoogleExpiry = finishedAt.Add(ttl)
 	d.mu.Unlock()
 	return parsed.AccessToken, false, nil
 }

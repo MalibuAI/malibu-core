@@ -713,7 +713,7 @@ func parseUnlimitedSubEventSnapshot(objRaw json.RawMessage) unlimitedSubEventSna
 	}
 }
 
-func (s *Service) handleUnlimitedSubscriptionEvent(ctx context.Context, eventID, eventType, subID string, eventCreatedMs int64, isCancelTransition bool, snap unlimitedSubEventSnapshot) unlimitedEventResult {
+func (s *Service) handleUnlimitedSubscriptionEvent(ctx context.Context, eventID, eventType, subID, checkoutSessionID string, eventCreatedMs int64, isCancelTransition bool, snap unlimitedSubEventSnapshot) unlimitedEventResult {
 	us, _, ok := s.unlimitedCard()
 	if !ok || strings.TrimSpace(subID) == "" {
 		return unlimitedEventResult{}
@@ -825,7 +825,7 @@ func (s *Service) handleUnlimitedSubscriptionEvent(ctx context.Context, eventID,
 	}
 	recordEv(evStatus, evCanceledMs)
 	if eventType == "checkout.session.completed" {
-		s.bindUnlimitedAttributionSubscription(ctx, accountID, st.ID)
+		s.bindUnlimitedAttributionSubscription(ctx, accountID, checkoutSessionID, st.ID)
 	}
 	return s.healUnlimitedLatestInvoice(ctx, us, eventID, st)
 }
@@ -990,7 +990,9 @@ func (s *Service) handleUnlimitedInvoicePaid(ctx context.Context, eventID, invoi
 			}
 			s.cfg.Logger.Warn().Str("event_id", eventID).Str("invoice_id", inv.ID).Str("account_id", accountID).Msg("unlimited webhook: invoice granted nothing; refunded")
 		} else if grant.Found && grant.Granted {
-			s.enqueueUnlimitedPaidConversions(ctx, inv, st, accountID, now)
+			if err := s.enqueueUnlimitedPaidConversions(ctx, inv, st, accountID, now); err != nil {
+				return unlimitedFail(err)
+			}
 		}
 	}
 	if err := s.syncUnlimitedSubscriptionRow(ctx, us, st, accountID, 0); err != nil && !errors.Is(err, billing.ErrUnlimitedStripeSubscriptionActive) {
@@ -1052,7 +1054,7 @@ func (s *Service) handleUnlimitedInvoiceFailed(ctx context.Context, eventID, inv
 	if inv.Subscription == "" {
 		return unlimitedEventResult{}
 	}
-	return s.handleUnlimitedSubscriptionEvent(ctx, eventID, "invoice.payment_failed", inv.Subscription, eventCreatedMs, false, unlimitedSubEventSnapshot{})
+	return s.handleUnlimitedSubscriptionEvent(ctx, eventID, "invoice.payment_failed", inv.Subscription, "", eventCreatedMs, false, unlimitedSubEventSnapshot{})
 }
 
 // unlimitedRenewalChargeTimeout bounds the finalize and pay calls one
@@ -1220,6 +1222,7 @@ func (s *Service) handleUnlimitedRefundOrDispute(ctx context.Context, eventID, e
 	if !res.Handled {
 		return unlimitedEventResult{}
 	}
+	s.cancelUnlimitedSubscriptionConversions(ctx, res.SubscriptionID, "revoked_before_send")
 	if err := s.enforceUnlimitedCancel(ctx, us, res.SubscriptionID, nil); err != nil {
 		s.cfg.Logger.Warn().Err(err).Str("event_id", eventID).Str("subscription_id", res.SubscriptionID).Msg("unlimited webhook: enforce cancel after refund/dispute failed")
 		return unlimitedFail(err)

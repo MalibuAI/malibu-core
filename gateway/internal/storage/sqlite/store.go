@@ -963,11 +963,15 @@ func (s *Store) ensureOAuthHandoffsTable(ctx context.Context) error {
 }
 
 func (s *Store) ensureOAuthHandoffsIsNewAccountColumn(ctx context.Context) error {
-	rows, err := s.db.QueryContext(ctx, `PRAGMA table_info('oauth_handoffs')`)
+	tx, err := s.beginImmediate(ctx)
 	if err != nil {
 		return err
 	}
-	defer rows.Close()
+	defer tx.Rollback()
+	rows, err := tx.QueryContext(ctx, `PRAGMA table_info('oauth_handoffs')`)
+	if err != nil {
+		return err
+	}
 	hasCol := false
 	for rows.Next() {
 		var cid int
@@ -976,6 +980,7 @@ func (s *Store) ensureOAuthHandoffsIsNewAccountColumn(ctx context.Context) error
 		var dflt sql.NullString
 		var pk int
 		if err := rows.Scan(&cid, &name, &ctype, &notNull, &dflt, &pk); err != nil {
+			_ = rows.Close()
 			return err
 		}
 		if name == "is_new_account" {
@@ -983,13 +988,19 @@ func (s *Store) ensureOAuthHandoffsIsNewAccountColumn(ctx context.Context) error
 		}
 	}
 	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
 		return err
 	}
 	if hasCol {
-		return nil
+		return tx.Commit()
 	}
-	_, err = s.db.ExecContext(ctx, `ALTER TABLE oauth_handoffs ADD COLUMN is_new_account INTEGER NOT NULL DEFAULT 0 CHECK (is_new_account IN (0, 1))`)
-	return err
+	if _, err := tx.ExecContext(ctx, `ALTER TABLE oauth_handoffs ADD COLUMN is_new_account INTEGER NOT NULL DEFAULT 0 CHECK (is_new_account IN (0, 1))`); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // ensureUsageEventsCompositePK upgrades pre-issue-#196 gateway.db files

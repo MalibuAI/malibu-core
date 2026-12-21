@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math/big"
+	"net/netip"
 	"net/url"
 	"regexp"
 	"strings"
@@ -227,6 +228,7 @@ type PrepaidConfig struct {
 type PrepaidConversionsConfig struct {
 	PollIntervalSeconds int `yaml:"poll_interval_seconds"`
 	HTTPTimeoutSeconds  int `yaml:"http_timeout_seconds"`
+	LeaseTTLSeconds     int `yaml:"lease_ttl_seconds"`
 	BatchSize           int `yaml:"batch_size"`
 	MaxAttempts         int `yaml:"max_attempts"`
 
@@ -289,7 +291,117 @@ func (c Config) validatePrepaid() error {
 	if err := c.validatePrepaidTron(); err != nil {
 		return err
 	}
-	return c.validatePrepaidStripe()
+	if err := c.validatePrepaidStripe(); err != nil {
+		return err
+	}
+	return c.validatePrepaidConversions()
+}
+
+var conversionIDPattern = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
+
+func validateConversionEndpointURL(fieldName, raw string) error {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return nil
+	}
+	u, err := url.Parse(v)
+	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return fmt.Errorf("%s must be an https URL without credentials, query, or fragment", fieldName)
+	}
+	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+	if host == "" || host == "localhost" {
+		return fmt.Errorf("%s host must not be loopback", fieldName)
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		a := addr.Unmap()
+		if !a.IsValid() || !a.IsGlobalUnicast() || a.IsPrivate() || a.IsLoopback() || a.IsLinkLocalUnicast() || a.IsMulticast() || a.IsUnspecified() {
+			return fmt.Errorf("%s host IP must be globally routable", fieldName)
+		}
+	}
+	return nil
+}
+
+func validateConversionID(fieldName, raw string) error {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return nil
+	}
+	if v == "." || v == ".." || !conversionIDPattern.MatchString(v) {
+		return fmt.Errorf("%s has invalid characters", fieldName)
+	}
+	return nil
+}
+
+func (c Config) validatePrepaidConversions() error {
+	cv := c.Prepaid.Conversions
+	if cv.PollIntervalSeconds != 0 && (cv.PollIntervalSeconds < 5 || cv.PollIntervalSeconds > 3600) {
+		return fmt.Errorf("prepaid.conversions.poll_interval_seconds must be between 5 and 3600")
+	}
+	if cv.HTTPTimeoutSeconds != 0 && (cv.HTTPTimeoutSeconds < 1 || cv.HTTPTimeoutSeconds > 30) {
+		return fmt.Errorf("prepaid.conversions.http_timeout_seconds must be between 1 and 30")
+	}
+	if cv.LeaseTTLSeconds != 0 && (cv.LeaseTTLSeconds < 30 || cv.LeaseTTLSeconds > 3600) {
+		return fmt.Errorf("prepaid.conversions.lease_ttl_seconds must be between 30 and 3600")
+	}
+	if cv.BatchSize != 0 && (cv.BatchSize < 1 || cv.BatchSize > 50) {
+		return fmt.Errorf("prepaid.conversions.batch_size must be between 1 and 50")
+	}
+	if cv.MaxAttempts != 0 && (cv.MaxAttempts < 1 || cv.MaxAttempts > 20) {
+		return fmt.Errorf("prepaid.conversions.max_attempts must be between 1 and 20")
+	}
+	for _, pair := range []struct{ name, val string }{
+		{"prepaid.conversions.meta_api_base_url", cv.MetaAPIBaseURL},
+		{"prepaid.conversions.reddit_api_base_url", cv.RedditAPIBaseURL},
+		{"prepaid.conversions.google_api_base_url", cv.GoogleAPIBaseURL},
+		{"prepaid.conversions.google_token_url", cv.GoogleTokenURL},
+	} {
+		if err := validateConversionEndpointURL(pair.name, pair.val); err != nil {
+			return err
+		}
+	}
+	for _, pair := range []struct{ name, val string }{
+		{"prepaid.conversions.meta_pixel_id", cv.MetaPixelID},
+		{"prepaid.conversions.reddit_pixel_id", cv.RedditPixelID},
+		{"prepaid.conversions.google_customer_id", cv.GoogleCustomerID},
+		{"prepaid.conversions.google_trial_action_id", cv.GoogleTrialActionID},
+		{"prepaid.conversions.google_paid_action_id", cv.GooglePaidActionID},
+	} {
+		if err := validateConversionID(pair.name, pair.val); err != nil {
+			return err
+		}
+	}
+	hasMeta := strings.TrimSpace(cv.MetaPixelID) != "" || strings.TrimSpace(cv.MetaAccessToken) != ""
+	if hasMeta && (strings.TrimSpace(cv.MetaPixelID) == "" || strings.TrimSpace(cv.MetaAccessToken) == "") {
+		return fmt.Errorf("prepaid.conversions: meta_pixel_id and meta_access_token must both be set")
+	}
+	hasReddit := strings.TrimSpace(cv.RedditPixelID) != "" || strings.TrimSpace(cv.RedditAccessToken) != ""
+	if hasReddit && (strings.TrimSpace(cv.RedditPixelID) == "" || strings.TrimSpace(cv.RedditAccessToken) == "") {
+		return fmt.Errorf("prepaid.conversions: reddit_pixel_id and reddit_access_token must both be set")
+	}
+	hasGoogleAny := strings.TrimSpace(cv.GoogleCustomerID) != "" ||
+		strings.TrimSpace(cv.GoogleDeveloperToken) != "" ||
+		strings.TrimSpace(cv.GoogleAccessToken) != "" ||
+		strings.TrimSpace(cv.GoogleRefreshToken) != "" ||
+		strings.TrimSpace(cv.GoogleClientID) != "" ||
+		strings.TrimSpace(cv.GoogleClientSecret) != "" ||
+		strings.TrimSpace(cv.GoogleTrialActionID) != "" ||
+		strings.TrimSpace(cv.GooglePaidActionID) != ""
+	if hasGoogleAny {
+		if strings.TrimSpace(cv.GoogleCustomerID) == "" || strings.TrimSpace(cv.GoogleDeveloperToken) == "" {
+			return fmt.Errorf("prepaid.conversions: google_customer_id and google_developer_token are required when Google conversions are configured")
+		}
+		hasStatic := strings.TrimSpace(cv.GoogleAccessToken) != ""
+		hasOAuth := strings.TrimSpace(cv.GoogleRefreshToken) != "" &&
+			strings.TrimSpace(cv.GoogleClientID) != "" &&
+			strings.TrimSpace(cv.GoogleClientSecret) != ""
+		if !hasStatic && !hasOAuth {
+			return fmt.Errorf("prepaid.conversions: Google conversions require google_access_token or all of google_refresh_token, google_client_id, google_client_secret")
+		}
+		if strings.TrimSpace(cv.GoogleTrialActionID) == "" && strings.TrimSpace(cv.GooglePaidActionID) == "" {
+			return fmt.Errorf("prepaid.conversions: at least one of google_trial_action_id or google_paid_action_id is required when Google conversions are configured")
+		}
+	}
+	return nil
 }
 
 func sameXPubKeyMaterial(a, b string) bool {

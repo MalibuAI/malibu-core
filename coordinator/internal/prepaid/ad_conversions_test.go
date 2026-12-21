@@ -15,6 +15,7 @@ type fakeAdConvStore struct {
 	attr     billing.AdCheckoutAttribution
 	found    bool
 	enqueued []billing.AdConversionEvent
+	canceled []string
 }
 
 func (f *fakeAdConvStore) SaveAdCheckoutAttribution(_ context.Context, rec billing.AdCheckoutAttribution, _ time.Time) error {
@@ -37,6 +38,11 @@ func (f *fakeAdConvStore) EnqueueAdConversionEvents(_ context.Context, events []
 	return len(events), nil
 }
 
+func (f *fakeAdConvStore) CancelAdConversionsBySubscription(_ context.Context, subID, _ string, _ time.Time) (int64, error) {
+	f.canceled = append(f.canceled, subID)
+	return 1, nil
+}
+
 func TestEnqueueUnlimitedPaidConversionsConsentAndDedupe(t *testing.T) {
 	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
 	convCfg := conversions.Config{
@@ -55,10 +61,11 @@ func TestEnqueueUnlimitedPaidConversionsConsentAndDedupe(t *testing.T) {
 	noConsentStore := &fakeAdConvStore{
 		found: true,
 		attr: billing.AdCheckoutAttribution{
-			CheckoutSessionID: "cs_1",
-			AccountID:         "acct_1",
-			GCLID:             "g1",
-			MarketingConsent:  false,
+			CheckoutSessionID:    "cs_1",
+			AccountID:            "acct_1",
+			StripeSubscriptionID: "sub_1",
+			GCLID:                "g1",
+			MarketingConsent:     false,
 		},
 	}
 	svcNo := &Service{
@@ -66,26 +73,29 @@ func TestEnqueueUnlimitedPaidConversionsConsentAndDedupe(t *testing.T) {
 		store: noConsentStore,
 		now:   func() time.Time { return now },
 	}
-	svcNo.enqueueUnlimitedPaidConversions(
+	if err := svcNo.enqueueUnlimitedPaidConversions(
 		context.Background(),
 		stripeInvoice{ID: "in_1", Currency: "usd", AmountPaid: 100, BillingReason: "subscription_create"},
 		stripeSubscription{ID: "sub_1", Metadata: map[string]string{"mode": "trial"}},
 		"acct_1",
 		now,
-	)
+	); err != nil {
+		t.Fatal(err)
+	}
 	if len(noConsentStore.enqueued) != 0 {
 		t.Fatalf("expected 0 events without consent, got %d", len(noConsentStore.enqueued))
 	}
 
-	// 2. Initial trial with consent + GCLID -> all 3 providers keyed by checkout_session_id.
+	// 2. Initial trial with consent + bound subscription + GCLID -> all 3 keyed by checkout_session_id.
 	consentStore := &fakeAdConvStore{
 		found: true,
 		attr: billing.AdCheckoutAttribution{
-			CheckoutSessionID: "cs_trial_1",
-			AccountID:         "acct_1",
-			GCLID:             "gclid_1",
-			RdtCID:            "rdt_1",
-			MarketingConsent:  true,
+			CheckoutSessionID:    "cs_trial_1",
+			AccountID:            "acct_1",
+			StripeSubscriptionID: "sub_1",
+			GCLID:                "gclid_1",
+			RdtCID:               "rdt_1",
+			MarketingConsent:     true,
 		},
 	}
 	svc := &Service{
@@ -93,32 +103,53 @@ func TestEnqueueUnlimitedPaidConversionsConsentAndDedupe(t *testing.T) {
 		store: consentStore,
 		now:   func() time.Time { return now },
 	}
-	svc.enqueueUnlimitedPaidConversions(
+	paidAt := now.Add(-10 * time.Minute).Unix()
+	inv := stripeInvoice{ID: "in_trial_1", Currency: "usd", AmountPaid: 100, BillingReason: "subscription_create"}
+	inv.StatusTransitions.PaidAt = paidAt
+	if err := svc.enqueueUnlimitedPaidConversions(
 		context.Background(),
-		stripeInvoice{ID: "in_trial_1", Currency: "usd", AmountPaid: 100, BillingReason: "subscription_create"},
+		inv,
 		stripeSubscription{ID: "sub_1", Metadata: map[string]string{"mode": "trial"}},
 		"acct_1",
 		now,
-	)
+	); err != nil {
+		t.Fatal(err)
+	}
 	if len(consentStore.enqueued) != 3 {
 		t.Fatalf("expected 3 events (meta, reddit, google), got %d", len(consentStore.enqueued))
 	}
 	for _, ev := range consentStore.enqueued {
-		if ev.EventID != "cs_trial_1" || ev.EventName != conversions.EventTrialStarted {
+		if ev.EventID != "cs_trial_1" || ev.EventName != conversions.EventTrialStarted || ev.EventTimeSec != paidAt {
 			t.Fatalf("unexpected initial trial event: %+v", ev)
 		}
 	}
 
-	// 3. Day-2 renewal without GCLID -> meta + reddit only, keyed by invoice_id.
+	// 3. Seat-upgrade proration (subscription_update) is skipped.
 	consentStore.enqueued = nil
+	if err := svc.enqueueUnlimitedPaidConversions(
+		context.Background(),
+		stripeInvoice{ID: "in_seat_1", Currency: "usd", AmountPaid: 1500, BillingReason: "subscription_update"},
+		stripeSubscription{ID: "sub_1", Metadata: map[string]string{"mode": "monthly"}},
+		"acct_1",
+		now,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if len(consentStore.enqueued) != 0 {
+		t.Fatalf("expected seat proration skipped, got %d", len(consentStore.enqueued))
+	}
+
+	// 4. Day-2 renewal without GCLID -> meta + reddit only, keyed by invoice_id.
 	consentStore.attr.GCLID = ""
-	svc.enqueueUnlimitedPaidConversions(
+	if err := svc.enqueueUnlimitedPaidConversions(
 		context.Background(),
 		stripeInvoice{ID: "in_day2_29", Currency: "usd", AmountPaid: 2900, BillingReason: "subscription_cycle"},
 		stripeSubscription{ID: "sub_1", Metadata: map[string]string{"mode": "trial"}},
 		"acct_1",
 		now.Add(24*time.Hour),
-	)
+	); err != nil {
+		t.Fatal(err)
+	}
 	if len(consentStore.enqueued) != 2 {
 		t.Fatalf("expected 2 events (meta, reddit) without google click id, got %d", len(consentStore.enqueued))
 	}
@@ -126,5 +157,21 @@ func TestEnqueueUnlimitedPaidConversionsConsentAndDedupe(t *testing.T) {
 		if ev.EventID != "in_day2_29" || ev.EventName != conversions.EventPaid {
 			t.Fatalf("unexpected renewal event: %+v", ev)
 		}
+	}
+
+	// 5. Unbound session fallback uses invoice_id instead of risking cs_ collision.
+	consentStore.enqueued = nil
+	consentStore.attr.StripeSubscriptionID = ""
+	if err := svc.enqueueUnlimitedPaidConversions(
+		context.Background(),
+		stripeInvoice{ID: "in_unbound_1", Currency: "usd", AmountPaid: 100, BillingReason: "subscription_create"},
+		stripeSubscription{ID: "sub_1", Metadata: map[string]string{"mode": "trial"}},
+		"acct_1",
+		now,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if len(consentStore.enqueued) != 2 || consentStore.enqueued[0].EventID != "in_unbound_1" {
+		t.Fatalf("expected invoice_id fallback when row unbound, got %+v", consentStore.enqueued)
 	}
 }

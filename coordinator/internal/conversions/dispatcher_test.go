@@ -15,27 +15,28 @@ import (
 )
 
 type fakeOutboxStore struct {
-	rows   []billing.AdConversionEvent
-	sent   []int64
-	failed []struct {
+	rows     []billing.AdConversionEvent
+	sent     []int64
+	released []int64
+	failed   []struct {
 		id        int64
 		errMsg    string
 		permanent bool
 	}
 }
 
-func (f *fakeOutboxStore) ClaimDueAdConversionOutbox(_ context.Context, _ time.Time, _ time.Duration, _ int) ([]billing.AdConversionEvent, error) {
+func (f *fakeOutboxStore) ClaimDueAdConversionOutbox(_ context.Context, _ time.Time, _ time.Duration, _, _ int, _ []string) ([]billing.AdConversionEvent, string, error) {
 	out := f.rows
 	f.rows = nil
-	return out, nil
+	return out, "lease_tok_1", nil
 }
 
-func (f *fakeOutboxStore) MarkAdConversionSent(_ context.Context, id int64, _ time.Time) error {
+func (f *fakeOutboxStore) MarkAdConversionSent(_ context.Context, id int64, _ string, _ time.Time) error {
 	f.sent = append(f.sent, id)
 	return nil
 }
 
-func (f *fakeOutboxStore) MarkAdConversionRetryOrDead(_ context.Context, id int64, errMsg string, permanent bool, _ time.Time, _ int, _ time.Time) error {
+func (f *fakeOutboxStore) MarkAdConversionRetryOrDead(_ context.Context, id int64, _, errMsg string, permanent bool, _ time.Time, _ int, _ time.Time) error {
 	f.failed = append(f.failed, struct {
 		id        int64
 		errMsg    string
@@ -44,9 +45,15 @@ func (f *fakeOutboxStore) MarkAdConversionRetryOrDead(_ context.Context, id int6
 	return nil
 }
 
+func (f *fakeOutboxStore) ReleaseAdConversionClaim(_ context.Context, id int64, _ string, _ time.Time) error {
+	f.released = append(f.released, id)
+	return nil
+}
+
 func TestDispatcherMetaRedditAndGooglePartialFailure(t *testing.T) {
 	var metaAuth, redditAuth, googleDevToken string
 	var tokenCalls atomic.Int32
+	var googleCalls atomic.Int32
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
@@ -59,13 +66,24 @@ func TestDispatcherMetaRedditAndGooglePartialFailure(t *testing.T) {
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(`{}`))
 		case r.URL.Path == "/token":
-			tokenCalls.Add(1)
+			n := tokenCalls.Add(1)
 			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte(`{"access_token":"gtok_fresh","expires_in":3600}`))
+			if n == 1 {
+				_, _ = w.Write([]byte(`{"access_token":"gtok_stale","expires_in":3600}`))
+			} else {
+				_, _ = w.Write([]byte(`{"access_token":"gtok_fresh","expires_in":3600}`))
+			}
 		case r.URL.Path == "/v18/customers/1234567890:uploadClickConversions":
 			googleDevToken = r.Header.Get("developer-token")
+			g := googleCalls.Add(1)
+			if g == 1 {
+				// Simulate revoked cached token -> should invalidate & retry once.
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
 			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte(`{"partialFailureError":{"code":3,"message":"INVALID_CONVERSION_ACTION"}}`))
+			// Oversized/transient partialFailureError (UNAVAILABLE=14) must be retryable.
+			_, _ = w.Write([]byte(`{"partialFailureError":{"code":14,"message":"UNAVAILABLE"}}`))
 		default:
 			http.NotFound(w, r)
 		}
@@ -74,12 +92,14 @@ func TestDispatcherMetaRedditAndGooglePartialFailure(t *testing.T) {
 
 	now := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
 	attr := billing.AdCheckoutAttribution{
-		GCLID:       "gclid_1",
-		RdtCID:      "rdt_1",
-		FBP:         "fb.1.1.2",
-		FBC:         "fb.1.1.fb1",
-		EmailSHA256: billing.NormalizeAndHashEmail("dev@example.com"),
-		UserAgent:   "TestUA/1.0",
+		GCLID:            "gclid_1",
+		FBCLID:           "fbclick_1",
+		RdtCID:           "rdt_1",
+		FBP:              "fb.1.1.2",
+		MarketingConsent: true,
+		ClickedAtMs:      now.Add(-time.Minute).UnixMilli(),
+		EmailSHA256:      billing.NormalizeAndHashEmail("dev@example.com"),
+		UserAgent:        "Mozilla/5.0 (Macintosh; Intel Mac OS X)",
 	}
 	in := ConversionInput{
 		EventName:   EventTrialStarted,
@@ -95,9 +115,15 @@ func TestDispatcherMetaRedditAndGooglePartialFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if !strings.Contains(string(metaBody), `"event_name":"StartTrial"`) || !strings.Contains(string(metaBody), `fb.1.`) {
+		t.Fatalf("expected StartTrial and derived fbc in meta payload: %s", metaBody)
+	}
 	redditBody, err := BuildRedditPayload(in, false)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if !strings.Contains(string(redditBody), `"tracking_type":"SignUp"`) {
+		t.Fatalf("expected SignUp for trial in reddit payload: %s", redditBody)
 	}
 	googleBody, err := BuildGooglePayload("123-456-7890", in)
 	if err != nil {
@@ -106,6 +132,9 @@ func TestDispatcherMetaRedditAndGooglePartialFailure(t *testing.T) {
 	var gp map[string]any
 	if err := json.Unmarshal(googleBody, &gp); err != nil || gp["partialFailure"] != true {
 		t.Fatalf("expected partialFailure=true in google payload: %s err=%v", googleBody, err)
+	}
+	if !strings.Contains(string(googleBody), `"adUserData":"GRANTED"`) {
+		t.Fatalf("expected DMA consent in google payload: %s", googleBody)
 	}
 
 	store := &fakeOutboxStore{
@@ -137,13 +166,39 @@ func TestDispatcherMetaRedditAndGooglePartialFailure(t *testing.T) {
 	if metaAuth != "Bearer mtok" || redditAuth != "Bearer rtok" || googleDevToken != "gdev" {
 		t.Fatalf("unexpected headers: meta=%q reddit=%q gdev=%q", metaAuth, redditAuth, googleDevToken)
 	}
-	if tokenCalls.Load() != 1 {
-		t.Fatalf("expected 1 oauth refresh call, got %d", tokenCalls.Load())
+	if tokenCalls.Load() != 2 || googleCalls.Load() != 2 {
+		t.Fatalf("expected 401 refresh retry (tokens=%d google=%d)", tokenCalls.Load(), googleCalls.Load())
 	}
 	if len(store.sent) != 2 || store.sent[0] != 1 || store.sent[1] != 2 {
 		t.Fatalf("expected meta(1) and reddit(2) sent, got %v", store.sent)
 	}
-	if len(store.failed) != 1 || store.failed[0].id != 3 || !store.failed[0].permanent || !strings.Contains(store.failed[0].errMsg, "partialFailureError") {
-		t.Fatalf("expected google partialFailureError marked permanent failure, got %+v", store.failed)
+	if len(store.failed) != 1 || store.failed[0].id != 3 || store.failed[0].permanent || store.failed[0].errMsg != "google_partial_failure_code_14" {
+		t.Fatalf("expected google code 14 retryable failure, got %+v", store.failed)
+	}
+}
+
+func TestDispatcherTruncatedGoogleResponseIsRetryable(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"pad":"` + strings.Repeat("x", maxProviderRespBytes+128) + `"}`))
+	}))
+	defer srv.Close()
+
+	store := &fakeOutboxStore{
+		rows: []billing.AdConversionEvent{
+			{ID: 10, Provider: ProviderGoogle, EventName: EventPaid, PayloadJSON: `{}`, Attempts: 1},
+		},
+	}
+	d := NewDispatcher(Config{
+		GoogleAPIBaseURL:     srv.URL,
+		GoogleCustomerID:     "123",
+		GoogleDeveloperToken: "dev",
+		GoogleAccessToken:    "tok",
+		GooglePaidActionID:   "1",
+	}, store, zerolog.Nop())
+
+	d.DispatchOnce(context.Background())
+	if len(store.sent) != 0 || len(store.failed) != 1 || store.failed[0].permanent || store.failed[0].errMsg != "google_response_truncated" {
+		t.Fatalf("expected truncated google response marked retryable, sent=%v failed=%+v", store.sent, store.failed)
 	}
 }

@@ -206,8 +206,9 @@ func (a *unlimitedAdAttributionInput) toBilling(userAgent string) *billing.AdChe
 	if strings.TrimSpace(fbc) == "" {
 		fbc = a.UnderscoreFBC
 	}
+	consentExplicit := a.MarketingConsent != nil
 	consent := false
-	if a.MarketingConsent != nil {
+	if consentExplicit {
 		consent = *a.MarketingConsent
 	}
 	rec := billing.SanitizeAdAttribution(billing.AdCheckoutAttribution{
@@ -227,6 +228,7 @@ func (a *unlimitedAdAttributionInput) toBilling(userAgent string) *billing.AdChe
 		LandingPath:      a.LandingPath,
 		ClickedAtMs:      a.ClickedAtMs,
 		MarketingConsent: consent,
+		ConsentExplicit:  consentExplicit,
 		UserAgent:        userAgent,
 	})
 	return &rec

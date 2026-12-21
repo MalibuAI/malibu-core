@@ -391,7 +391,7 @@ func (s *Service) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 		if obj.Mode == "subscription" {
 			// Unlimited card subscriptions (SPEC-005 I.10); invoice.paid
 			// grants the period, this only records the subscription.
-			if res := s.handleUnlimitedSubscriptionEvent(r.Context(), event.ID, event.Type, obj.Subscription, eventCreatedMs, false, unlimitedSubEventSnapshot{}); res.handled {
+			if res := s.handleUnlimitedSubscriptionEvent(r.Context(), event.ID, event.Type, obj.Subscription, obj.ID, eventCreatedMs, false, unlimitedSubEventSnapshot{}); res.handled {
 				writeUnlimitedEventResult(w, res)
 				return
 			}
@@ -653,7 +653,7 @@ func (s *Service) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 		default:
 			isCancelTransition := eventSignalsCancelTransition(event.Type, event.Data.Object, event.Data.PreviousAttributes)
 			snap := parseUnlimitedSubEventSnapshot(event.Data.Object)
-			res = s.handleUnlimitedSubscriptionEvent(r.Context(), event.ID, event.Type, obj.ID, eventCreatedMs, isCancelTransition, snap)
+			res = s.handleUnlimitedSubscriptionEvent(r.Context(), event.ID, event.Type, obj.ID, "", eventCreatedMs, isCancelTransition, snap)
 		}
 		if res.handled {
 			writeUnlimitedEventResult(w, res)

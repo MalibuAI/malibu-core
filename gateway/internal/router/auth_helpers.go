@@ -489,9 +489,17 @@ func (s *Server) maybeProbeAccountFundingAsync(accountID string) {
 			delete(s.fundingProbeCooldown, oldestKey)
 		}
 	}
+	leaveBG, ok := s.EnterBackgroundWriter()
+	if !ok {
+		<-s.fundingProbeSem
+		s.fundingProbeInFlight.Delete(accountID)
+		s.fundingProbeCooldownMu.Unlock()
+		return
+	}
 	s.fundingProbeCooldown[accountID] = now
 	s.fundingProbeCooldownMu.Unlock()
 	go func() {
+		defer leaveBG()
 		defer func() {
 			<-s.fundingProbeSem
 			s.fundingProbeInFlight.Delete(accountID)

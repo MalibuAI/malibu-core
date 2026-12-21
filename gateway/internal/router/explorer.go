@@ -172,7 +172,12 @@ func (s *Server) handleExplorerSessionDetail(w http.ResponseWriter, r *http.Requ
 				// not C0-safe).
 				payloadJSON, jerr := json.Marshal(payload)
 				if jerr == nil {
-					if leave, ok := s.EnterBackgroundWriter(); ok {
+					func() {
+						leave, ok := s.EnterBackgroundWriter()
+						if !ok {
+							return
+						}
+						defer leave()
 						_ = s.store.InsertAuditEvent(r.Context(), storage.AuditEvent{
 							EventID:   mustID("audit"),
 							RequestID: requestID,
@@ -181,8 +186,7 @@ func (s *Server) handleExplorerSessionDetail(w http.ResponseWriter, r *http.Requ
 							Payload:   string(payloadJSON),
 							CreatedAt: s.now(),
 						})
-						leave()
-					}
+					}()
 				}
 			}
 			writeJSON(w, http.StatusConflict, body)

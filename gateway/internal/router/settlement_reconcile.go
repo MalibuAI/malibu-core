@@ -364,18 +364,24 @@ func (s *Server) drainSettlementReconcileNudges() {
 		<-timer.C
 		timer.Stop()
 
-		leave, ok := s.EnterBackgroundWriter()
-		if !ok {
+		result, err, skipped := func() (string, error, bool) {
+			leave, ok := s.EnterBackgroundWriter()
+			if !ok {
+				return "", nil, true
+			}
+			defer leave()
+			ctx, cancel := context.WithTimeout(context.Background(), timeout)
+			defer cancel()
+			r, e := s.reconcileSettlementReservation(ctx, nudge.reservation)
+			return r, e, false
+		}()
+		if skipped {
 			key := settlementReconcileNudgeKey(nudge.reservation)
 			s.settlementReconcileNudgeMu.Lock()
 			delete(s.settlementReconcileNudgeKeys, key)
 			s.settlementReconcileNudgeMu.Unlock()
 			continue
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), timeout)
-		result, err := s.reconcileSettlementReservation(ctx, nudge.reservation)
-		cancel()
-		leave()
 		key := settlementReconcileNudgeKey(nudge.reservation)
 		retryableResult := err == nil && retryableSettlementReconcileNudgeResult(result)
 		if ((err != nil && retryableSettlementReconcileNudgeError(err)) || retryableResult) && nudge.attempt < maxSettlementReconcileNudgeAttempts {

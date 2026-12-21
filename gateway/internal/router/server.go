@@ -810,7 +810,13 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 		}
 		if stripped := stripInternalMacProviderHeaders(r.Header); len(stripped) > 0 {
 			slog.Warn("internal header injection stripped", "request_id", requestID, "headers", stripped)
-			if leave, ok := s.EnterBackgroundWriter(); ok {
+			func() {
+				leave, ok := s.EnterBackgroundWriter()
+				if !ok {
+					unauthenticatedInternalProbes.Add(1)
+					return
+				}
+				defer leave()
 				if s.shouldPersistInternalHeaderAudit(r) {
 					_ = s.store.InsertAuditEvent(context.Background(), storage.AuditEvent{
 						EventID: mustID("audit"), RequestID: requestID, Actor: "public_ingress", Type: "internal_header_injection_stripped",
@@ -819,10 +825,7 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 				} else {
 					unauthenticatedInternalProbes.Add(1)
 				}
-				leave()
-			} else {
-				unauthenticatedInternalProbes.Add(1)
-			}
+			}()
 		}
 		w.Header().Set("X-Request-ID", requestID)
 		if malibuAliasRoute(r.URL.Path) {

@@ -154,17 +154,41 @@ func (d *supportWebhookDispatcher) close(ctx context.Context) {
 		d.wg.Wait()
 		close(done)
 	}()
+	// Reserve abandonWait inside ctx's deadline so the entire close (normal
+	// drain plus abandon wait) stays within the caller's shutdown budget.
+	var (
+		attemptCtx            = ctx
+		attemptCancel         context.CancelFunc
+		deadline, hasDeadline = ctx.Deadline()
+		abandonWait           = 2 * time.Second
+	)
+	if hasDeadline {
+		if remaining := time.Until(deadline); remaining > 0 {
+			abandonWait = min(abandonWait, remaining/2)
+			attemptCtx, attemptCancel = context.WithDeadline(ctx, deadline.Add(-abandonWait))
+			defer attemptCancel()
+		} else {
+			abandonWait = 0
+		}
+	}
 	select {
 	case <-done:
 		return
-	case <-ctx.Done():
+	case <-attemptCtx.Done():
 	}
 	// Out of time: stop in-flight attempts and log every queued event as
 	// lost (with its ticket id) instead of leaving them untried and unseen.
 	d.abandonCancel()
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
+	if hasDeadline {
+		abandonWait = time.Until(deadline)
+	}
+	if abandonWait > 0 {
+		timer := time.NewTimer(abandonWait)
+		select {
+		case <-done:
+		case <-timer.C:
+		}
+		timer.Stop()
 	}
 	slog.Warn("support webhook drain timed out", "dropped", d.dropped.Load(), "failed", d.failed.Load())
 }

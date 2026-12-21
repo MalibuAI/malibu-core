@@ -4425,6 +4425,10 @@ func (s *Store) BatchInsertDemandEvents(ctx context.Context, events []storage.De
 			// Isolate row-level failures so one bad row never drops the batch.
 			rowErrs := append([]error(nil), valErrs...)
 			for _, ev := range validEvents {
+				if err := ctx.Err(); err != nil {
+					rowErrs = append(rowErrs, err)
+					break
+				}
 				if rErr := s.InsertDemandEvent(ctx, ev); rErr != nil {
 					rowErrs = append(rowErrs, rErr)
 				}

@@ -606,6 +606,10 @@ billing:
       prompt_credits_per_mtok: 450000
       prompt_cache_hit_credits_per_mtok: 60000
       completion_credits_per_mtok: 1790000
+    deepseek-v4.1-flash-1214-uncensored-fast:
+      prompt_credits_per_mtok: 590000
+      prompt_cache_hit_credits_per_mtok: 60000
+      completion_credits_per_mtok: 2350000
     deepseek-v4.1-flash-1214-uncensored-tee:
       prompt_credits_per_mtok: 580000
       prompt_cache_hit_credits_per_mtok: 82000

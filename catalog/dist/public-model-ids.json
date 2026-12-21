@@ -94,6 +94,13 @@
       "retired": false
     },
     {
+      "public_id": "deepseek-v4.1-flash-1214-uncensored-fast",
+      "catalog_key": "deepseek-v4.1-flash-1214-uncensored-fast",
+      "registry_id": "deepseek-v4.1-flash-1214-uncensored-fast",
+      "resolves_without_table": true,
+      "retired": false
+    },
+    {
       "public_id": "deepseek-v4.1-flash-1214-uncensored-tee",
       "catalog_key": "deepseek-v4.1-flash-1214-uncensored-tee",
       "registry_id": "deepseek-v4.1-flash-1214-uncensored-tee",

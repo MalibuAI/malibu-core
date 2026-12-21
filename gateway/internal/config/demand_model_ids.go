@@ -146,6 +146,7 @@ var knownDemandModelSpellings = []string{
 	"deepseek/deepseek-v4.1-flash",
 	"deepseek/deepseek-v4.1-flash-1214",
 	"deepseek/deepseek-v4.1-flash-uncensored-tee",
+	"deepseek-v4.1-flash-1214-uncensored-fast",
 	"deepseek-v4.1-flash-1214-uncensored-tee",
 	"google/gemini-4-neon",
 	"gemini-4-neon",

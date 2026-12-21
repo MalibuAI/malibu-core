@@ -30,6 +30,7 @@ var routedOnlyRows = map[string]bool{
 	"anthropic/claude-opus-5.5":                    true,
 	"anthropic/claude-sonnet-5":                    true,
 	"anthropic/claude-sonnet-5.5":                  true,
+	"deepseek-v4.1-flash-1214-uncensored-fast":     true,
 	"deepseek-v4.1-flash-1214-uncensored-tee":      true,
 	"deepseek/deepseek-v4-pro":                     true,
 	"deepseek/deepseek-v4-pro-0813":                true,

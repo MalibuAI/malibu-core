@@ -5,6 +5,7 @@ package config
 // servingPrecisions maps each catalog key whose model TOML has a [serving]
 // table onto its declared serving precision, for GET /v1/models.
 var servingPrecisions = map[string]ServingPrecision{
+	"deepseek-v4.1-flash-1214-uncensored-fast":     {Quantization: "unknown", PrecisionSource: "unknown"},
 	"deepseek/deepseek-v4-pro":                     {Quantization: "fp8", PrecisionSource: "declared"},
 	"deepseek/deepseek-v4.1-flash-1214-uncensored": {Quantization: "unknown", PrecisionSource: "unknown"},
 	"moonshotai/kimi-k3.1-pro-uncensored":          {Quantization: "unknown", PrecisionSource: "unknown"},

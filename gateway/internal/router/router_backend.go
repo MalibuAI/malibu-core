@@ -4630,6 +4630,9 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			}
 			recordTargetOutcome(routedUpstreamTarget{baseURL: endpoint}, false, http.StatusBadGateway, 0, time.Since(attemptWallStart), true)
 			if err == nil && int64(len(respBytes)) > routedMaxResponseBytes {
+				// Intentionally billable (anti-abuse): upstream already generated >8 MiB of
+				// billed output tokens triggered by the buyer's prompt/max_tokens; exempting
+				// it would allow unbounded free upstream-burn retries.
 				var respMilli int64
 				if int64(math.Ceil(float64(len(respBytes))/3.0)) < effectiveMaxTokens {
 					var ok bool

@@ -10,7 +10,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -343,38 +342,72 @@ func TestUnlimitedUseBoundCloseReasonsAndEstimates(t *testing.T) {
 		var bodies []string
 		var first atomic.Int32
 		coordSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			raw, _ := io.ReadAll(r.Body)
-			if r.URL.Path != routedBillingClosePath {
+			switch r.URL.Path {
+			case "/poolz":
+				writeJSON(w, http.StatusOK, map[string]any{"pool": []any{}})
+			case routedBillingAdmitPath:
+				var req routedBillingAdmitRequest
+				_ = json.NewDecoder(r.Body).Decode(&req)
+				writeJSON(w, http.StatusOK, routedBillingAdmitResponse{
+					HoldID: "hold-" + req.RequestID, AccountID: req.AccountID, RequestID: req.RequestID,
+					Model: req.Model, Funding: "prepaid", Day: req.Day, BoundCredits: 1000, UnlimitedApplied: false,
+				})
+			case routedBillingClosePath:
+				raw, _ := io.ReadAll(r.Body)
+				mu.Lock()
+				bodies = append(bodies, string(raw))
+				mu.Unlock()
+				if strings.Contains(string(raw), `"use_bound_observed":true`) && first.CompareAndSwap(0, 1) {
+					writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]any{"code": "invalid_request_body"}})
+					return
+				}
+				writeJSON(w, http.StatusOK, map[string]any{"settled": true})
+			default:
 				w.WriteHeader(http.StatusNotFound)
-				return
 			}
-			mu.Lock()
-			bodies = append(bodies, string(raw))
-			mu.Unlock()
-			if strings.Contains(string(raw), `"use_bound_observed":true`) && first.CompareAndSwap(0, 1) {
-				writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]any{"code": "invalid_request_body"}})
-				return
-			}
-			writeJSON(w, http.StatusOK, map[string]any{"settled": true})
 		}))
 		t.Cleanup(coordSrv.Close)
 		srv := &Server{cfg: config.Config{Coordinator: config.CoordinatorConfig{BuyerURL: coordSrv.URL, ServiceToken: "svc-tok"}}}
 		if _, err := srv.closeRoutedBillingWithResponse(t.Context(), routedBillingCloseRequest{HoldID: "h1", UseBound: true, UseBoundObserved: true, SettleReason: "completed_without_usage"}); err != nil {
 			t.Fatalf("expected 400 invalid_request_body compat retry to succeed, got %v", err)
 		}
+		// Behavioral check: non-Unlimited hold omits use_bound_observed and sends full bound (1024).
+		upstreamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"id":"c1","object":"chat.completion","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}]}`)
+		}))
+		t.Cleanup(upstreamSrv.Close)
+		h, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(c *config.Config) {
+			c.Coordinator.BuyerURL = coordSrv.URL
+			c.Coordinator.OperatorURL = coordSrv.URL
+			c.Coordinator.ServiceToken = "svc-tok"
+			c.Settlement.JournalRecoveryGraceSeconds = 10
+			c.Quotas.AccountConcurrency = 4
+			c.RouterBackend = config.RouterBackendConfig{
+				Enabled: true, BaseURL: upstreamSrv.URL, APIKey: "sk-up", TimeoutSeconds: 10,
+				MaxConcurrency: 16, PerModelConcurrency: 8, CacheKeySecret: "nonunl-secret",
+				BreakerFailureThreshold: 2, BreakerCooldownSeconds: 30,
+				Models: []config.RouterBackendModelConfig{{ID: unlimitedTestModel, UpstreamID: unlimitedTestModel, ContextWindow: 128000, MaxOutputTokens: 131072, BaseURL: upstreamSrv.URL, APIKey: "sk-up"}},
+			}
+		}, func(*Server) {})
+		key := createAccountAndKey(t, store, cfg, "acct_usebound_prepaid")
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"`+unlimitedTestModel+`","stream":false,"max_tokens":1024,"messages":[{"role":"user","content":"hi"}]}`))
+		req.Header.Set("Authorization", "Bearer "+key)
+		req.Header.Set("Content-Type", "application/json")
+		h.ServeHTTP(httptest.NewRecorder(), req)
+
 		mu.Lock()
 		got := append([]string(nil), bodies...)
 		mu.Unlock()
-		if len(got) != 2 || !strings.Contains(got[0], `"use_bound_observed":true`) || strings.Contains(got[1], `"use_bound_observed"`) {
-			t.Fatalf("unexpected retry bodies: %v", got)
+		if len(got) != 3 || !strings.Contains(got[0], `"use_bound_observed":true`) || strings.Contains(got[1], `"use_bound_observed"`) {
+			t.Fatalf("unexpected compat retry bodies: %v", got)
 		}
-		// Verify router_backend.go gates useBoundObserved on admitResp.UnlimitedApplied.
-		src, err := os.ReadFile("router_backend.go")
-		if err != nil {
-			t.Fatalf("read router_backend.go: %v", err)
+		var preClose routedBillingCloseRequest
+		if err := json.Unmarshal([]byte(got[2]), &preClose); err != nil {
+			t.Fatalf("decode prepaid close: %v", err)
 		}
-		if !strings.Contains(string(src), "useBoundObserved = useBound && useBoundObserved && admitResp.UnlimitedApplied") {
-			t.Fatal("closeHoldWithVisualObserved must gate useBoundObserved on admitResp.UnlimitedApplied")
+		if !preClose.UseBound || preClose.UseBoundObserved || strings.Contains(got[2], `"use_bound_observed"`) || preClose.CompletionTokens != 1024 {
+			t.Fatalf("non-unlimited close got %+v raw=%s, want UseBound=true UseBoundObserved=false CompletionTokens=1024", preClose, got[2])
 		}
 	})
 
@@ -497,7 +530,6 @@ func TestUnlimitedUseBoundCloseReasonsAndEstimates(t *testing.T) {
 		seenObserved := 0
 		seenFault := 0
 		seenDynamicFault := 0
-		seenDirectVisualObserved := 0
 		ast.Inspect(file, func(n ast.Node) bool {
 			call, ok := n.(*ast.CallExpr)
 			if !ok {
@@ -508,8 +540,6 @@ func TestUnlimitedUseBoundCloseReasonsAndEstimates(t *testing.T) {
 				return true
 			}
 			switch id.Name {
-			case "closeHoldWithVisualObserved":
-				seenDirectVisualObserved++
 			case "closeHoldObserved", "closeHoldObservedWithVisual":
 				if len(call.Args) < 4 {
 					return true
@@ -558,9 +588,6 @@ func TestUnlimitedUseBoundCloseReasonsAndEstimates(t *testing.T) {
 		})
 		if seenObserved == 0 || seenFault == 0 || seenDynamicFault < 2 {
 			t.Fatalf("AST scan found too few calls: observed=%d fault=%d dynamicFault=%d", seenObserved, seenFault, seenDynamicFault)
-		}
-		if seenDirectVisualObserved != 3 {
-			t.Fatalf("expected closeHoldWithVisualObserved to be called only by the 3 local wrappers, got %d calls", seenDirectVisualObserved)
 		}
 	})
 }

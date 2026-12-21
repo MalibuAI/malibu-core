@@ -269,6 +269,57 @@ type sellerServed struct {
 	text   int64 // delivered text bytes; caps seller-reported completion
 }
 
+// promptTokenUseBoundCloseWeights is used only for Unlimited UseBound close
+// estimates (leaving prompt_token_estimate.go byte-for-byte synced with the
+// coordinator copy): digits and mixed alnum runs price at 1.0 tok/char with
+// higher ASCII/multi-byte weights.
+var promptTokenUseBoundCloseWeights = promptTokenClassWeights{
+	letterDivisorMilli:     4000,
+	longLetterRun:          16,
+	longLetterDivisorMilli: 2500,
+	mixedAlnumChar:         1000,
+	digit:                  1000,
+	space:                  150,
+	lineBreak:              750,
+	otherASCII:             900,
+	twoByteRune:            500,
+	threeByteRune:          1000,
+	fourByteRune:           2000,
+}
+
+// promptTokenClassJSONMilli returns the class-weighted token estimate in
+// milli-tokens for the JSON body's decoded text, and false when the body is
+// not valid JSON.
+func promptTokenClassJSONMilli(raw []byte, w promptTokenClassWeights) (int64, bool) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var milli int64
+	for {
+		tok, err := dec.Token()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return 0, false
+		}
+		switch v := tok.(type) {
+		case string:
+			milli += promptTokenClassTextMilli(v, w)
+		case json.Number:
+			milli += promptTokenClassTextMilli(string(v), w)
+		case bool:
+			if v {
+				milli += promptTokenClassTextMilli("true", w)
+			} else {
+				milli += promptTokenClassTextMilli("false", w)
+			}
+		case nil:
+			milli += promptTokenClassTextMilli("null", w)
+		}
+	}
+	return milli, true
+}
+
 // routedTextMetrics sums the text bytes and class-weighted milli-tokens of
 // normalized chat JSON (message or delta), including structured tool calls,
 // thinking_blocks, and reasoning_details.

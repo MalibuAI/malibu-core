@@ -108,15 +108,19 @@ func TestAdConversionStoreAttributionAndOutboxLifecycle(t *testing.T) {
 		t.Fatalf("expected tracking fields cleared after withdrawal: %+v", afterWithdraw)
 	}
 
-	// Fallback lookup must NEVER steal a bound subscription's row.
-	_, foundForSub2, err := store.LookupAdAttributionForConversion(ctx, "sub_2", "acct_1", now.Add(4*time.Minute))
-	if err != nil {
+	// LookupAdAttributionForConversion must NEVER fall back to unbound rows or
+	// steal another subscription's row.
+	if _, foundForSub2, err := store.LookupAdAttributionForConversion(ctx, "sub_2", "acct_1", now.Add(4*time.Minute)); err != nil || foundForSub2 {
+		t.Fatalf("expected no fallback to unbound cs_tab_b row, found=%v err=%v", foundForSub2, err)
+	}
+	// Empty checkoutSessionID must not bind an unbound row.
+	if err := store.BindAdAttributionSubscription(ctx, "acct_1", "", "sub_2", now.Add(4*time.Minute)); err != nil {
 		t.Fatal(err)
 	}
-	if !foundForSub2 {
-		t.Fatalf("expected unbound cs_tab_b row as fallback, got found=false")
+	if _, foundForSub2, err := store.LookupAdAttributionForConversion(ctx, "sub_2", "acct_1", now.Add(4*time.Minute)); err != nil || foundForSub2 {
+		t.Fatalf("expected empty checkoutSessionID not to bind, found=%v err=%v", foundForSub2, err)
 	}
-	// Once cs_tab_b is bound to sub_2, sub_3 must see nothing.
+	// Once cs_tab_b is bound explicitly to sub_2, sub_3 still sees nothing.
 	if err := store.BindAdAttributionSubscription(ctx, "acct_1", "cs_tab_b", "sub_2", now.Add(4*time.Minute)); err != nil {
 		t.Fatal(err)
 	}
@@ -124,7 +128,8 @@ func TestAdConversionStoreAttributionAndOutboxLifecycle(t *testing.T) {
 		t.Fatalf("expected no fallback across bound subscriptions, found=%v err=%v", foundForSub3, err)
 	}
 
-	// Outbox idempotency, provider filtering, lease fencing, release, and refund cancel.
+	// Outbox idempotency (both event_key and provider+stripe_invoice_id),
+	// provider filtering, lease fencing, release, and refund cancel.
 	evs := []AdConversionEvent{
 		{
 			EventKey:             "meta:cs_tab_a",
@@ -141,10 +146,10 @@ func TestAdConversionStoreAttributionAndOutboxLifecycle(t *testing.T) {
 			PayloadJSON:          `{"event_id":"cs_tab_a"}`,
 		},
 		{
-			EventKey:             "meta:cs_tab_a",
+			EventKey:             "meta:in_1",
 			Provider:             "meta",
 			EventName:            "unlimited_trial_started",
-			EventID:              "cs_tab_a",
+			EventID:              "in_1",
 			AccountID:            "acct_1",
 			StripeSubscriptionID: "sub_1",
 			StripeInvoiceID:      "in_1",
@@ -152,7 +157,7 @@ func TestAdConversionStoreAttributionAndOutboxLifecycle(t *testing.T) {
 			AmountCents:          100,
 			Currency:             "USD",
 			EventTimeSec:         now.Unix(),
-			PayloadJSON:          `{"event_id":"cs_tab_a"}`,
+			PayloadJSON:          `{"event_id":"in_1"}`,
 		},
 	}
 	n, err := store.EnqueueAdConversionEvents(ctx, evs, now)
@@ -185,8 +190,18 @@ func TestAdConversionStoreAttributionAndOutboxLifecycle(t *testing.T) {
 		t.Fatal(err)
 	}
 	claimed2, tok2, err := store.ClaimDueAdConversionOutbox(ctx, now, 2*time.Minute, 10, 2, []string{"meta"})
-	if err != nil || len(claimed2) != 1 || claimed2[0].Attempts != 1 {
-		t.Fatalf("expected released row re-claimed at attempts=1, got %+v err=%v", claimed2, err)
+	if err != nil || len(claimed2) != 1 || claimed2[0].Attempts != 1 || tok2 == tok1 {
+		t.Fatalf("expected released row re-claimed at attempts=1 with fresh token, got %+v tok1=%q tok2=%q err=%v", claimed2, tok1, tok2, err)
+	}
+	// Earlier lease token cannot mark the re-claimed row sent or failed.
+	if err := store.MarkAdConversionSent(ctx, claimed2[0].ID, tok1, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.MarkAdConversionRetryOrDead(ctx, claimed2[0].ID, tok1, "stale_fail", true, now, 2, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.db.QueryRow(`SELECT status FROM ad_conversion_outbox WHERE id = ?`, claimed2[0].ID).Scan(&status); err != nil || status != AdConversionStatusPending {
+		t.Fatalf("stale token tok1 mutated re-claimed row status=%q err=%v", status, err)
 	}
 
 	// Refund cancels unsent rows.
@@ -197,7 +212,8 @@ func TestAdConversionStoreAttributionAndOutboxLifecycle(t *testing.T) {
 	if err := store.MarkAdConversionRetryOrDead(ctx, claimed2[0].ID, tok2, "late", false, now.Add(time.Minute), 2, now); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.db.QueryRow(`SELECT status FROM ad_conversion_outbox WHERE id = ?`, claimed[0].ID).Scan(&status); err != nil || status != AdConversionStatusDead {
-		t.Fatalf("expected dead after cancel, got %q err=%v", status, err)
+	var payloadJSON string
+	if err := store.db.QueryRow(`SELECT status, payload_json FROM ad_conversion_outbox WHERE id = ?`, claimed[0].ID).Scan(&status, &payloadJSON); err != nil || status != AdConversionStatusDead || payloadJSON != "{}" {
+		t.Fatalf("expected dead with scrubbed payload after cancel, status=%q payload=%q err=%v", status, payloadJSON, err)
 	}
 }

@@ -189,13 +189,28 @@ func isPermanentStatus(code int) bool {
 	return code == http.StatusBadRequest || code == http.StatusNotFound
 }
 
-func isRetryableGooglePartialFailure(code int, msg string) bool {
+func isRetryableGooglePartialFailure(code int, msg string, details json.RawMessage) bool {
 	switch code {
 	case 4, 8, 10, 13, 14: // DEADLINE_EXCEEDED, RESOURCE_EXHAUSTED, ABORTED, INTERNAL, UNAVAILABLE
 		return true
 	}
 	upper := strings.ToUpper(msg)
-	return strings.Contains(upper, "TOO_RECENT_CLICK") || strings.Contains(upper, "CLICK_NOT_FOUND")
+	if strings.Contains(upper, "TOO_RECENT_CLICK") || strings.Contains(upper, "CLICK_NOT_FOUND") {
+		return true
+	}
+	if len(details) > 0 {
+		upperDetails := strings.ToUpper(string(details))
+		if strings.Contains(upperDetails, "TOO_RECENT_CLICK") ||
+			strings.Contains(upperDetails, "CLICK_NOT_FOUND") ||
+			strings.Contains(upperDetails, "INTERNAL_ERROR") ||
+			strings.Contains(upperDetails, "TRANSIENT_ERROR") ||
+			strings.Contains(upperDetails, "RESOURCE_EXHAUSTED") ||
+			strings.Contains(upperDetails, "UNAVAILABLE") ||
+			strings.Contains(upperDetails, "DEADLINE_EXCEEDED") {
+			return true
+		}
+	}
+	return false
 }
 
 func (d *Dispatcher) sendMeta(ctx context.Context, payload []byte) (statusCode int, permanent bool, err error) {
@@ -280,8 +295,9 @@ func (d *Dispatcher) doJSONPost(ctx context.Context, endpoint string, payload []
 		if len(bytes.TrimSpace(body)) > 0 {
 			var parsed struct {
 				PartialFailureError *struct {
-					Code    int    `json:"code"`
-					Message string `json:"message"`
+					Code    int             `json:"code"`
+					Message string          `json:"message"`
+					Details json.RawMessage `json:"details"`
 				} `json:"partialFailureError"`
 			}
 			if err := json.Unmarshal(body, &parsed); err != nil {
@@ -289,7 +305,7 @@ func (d *Dispatcher) doJSONPost(ctx context.Context, endpoint string, payload []
 			}
 			if parsed.PartialFailureError != nil {
 				code := parsed.PartialFailureError.Code
-				retryable := isRetryableGooglePartialFailure(code, parsed.PartialFailureError.Message)
+				retryable := isRetryableGooglePartialFailure(code, parsed.PartialFailureError.Message, parsed.PartialFailureError.Details)
 				return resp.StatusCode, !retryable, fmt.Errorf("google_partial_failure_code_%d", code)
 			}
 		}

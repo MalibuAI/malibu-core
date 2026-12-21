@@ -68,6 +68,7 @@ CREATE TABLE IF NOT EXISTS ad_conversion_outbox (
 CREATE INDEX IF NOT EXISTS idx_ad_conv_outbox_due ON ad_conversion_outbox(status, next_attempt_at_utc, id);
 CREATE INDEX IF NOT EXISTS idx_ad_conv_outbox_sub ON ad_conversion_outbox(stripe_subscription_id) WHERE stripe_subscription_id <> '';
 CREATE INDEX IF NOT EXISTS idx_ad_conv_outbox_inv ON ad_conversion_outbox(stripe_invoice_id) WHERE stripe_invoice_id <> '';
+CREATE UNIQUE INDEX IF NOT EXISTS idx_ad_conv_outbox_prov_inv_uniq ON ad_conversion_outbox(provider, stripe_invoice_id) WHERE stripe_invoice_id <> '';
 `
 
 const (
@@ -261,7 +262,7 @@ func SanitizeAdAttribution(in AdCheckoutAttribution) AdCheckoutAttribution {
 	out.LandingPath = sanitizeLandingPath(in.LandingPath, adAttrMaxPathLen)
 	out.UserAgent = sanitizeUserAgent(in.UserAgent, adAttrMaxUALen)
 	out.EmailSHA256 = strings.ToLower(strings.TrimSpace(in.EmailSHA256))
-	if !isLowerHex64(out.EmailSHA256) {
+	if !isLowerHex64Digest(out.EmailSHA256) {
 		out.EmailSHA256 = ""
 	}
 	if out.ClickedAtMs < 0 {
@@ -291,19 +292,6 @@ func SanitizeAdAttribution(in AdCheckoutAttribution) AdCheckoutAttribution {
 	return out
 }
 
-func isLowerHex64(s string) bool {
-	if len(s) != 64 {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
-			return false
-		}
-	}
-	return true
-}
-
 func newLeaseToken() string {
 	var buf [16]byte
 	if _, err := rand.Read(buf[:]); err != nil {
@@ -320,15 +308,40 @@ func (s *Store) ensureAdConversionTables(ctx context.Context) error {
 }
 
 func (s *Store) ensureAdConversionColumns(ctx context.Context) error {
-	exists, err := s.columnExists(ctx, "ad_conversion_outbox", "lease_token")
-	if err != nil {
+	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		rows, err := conn.QueryContext(ctx, `PRAGMA table_info(ad_conversion_outbox)`)
+		if err != nil {
+			return err
+		}
+		var exists bool
+		for rows.Next() {
+			var cid int
+			var name, colType string
+			var notNull int
+			var dflt sql.NullString
+			var pk int
+			if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			if name == "lease_token" {
+				exists = true
+				break
+			}
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+		if exists {
+			return nil
+		}
+		_, err = conn.ExecContext(ctx, `ALTER TABLE ad_conversion_outbox ADD COLUMN lease_token TEXT NOT NULL DEFAULT ''`)
 		return err
-	}
-	if exists {
-		return nil
-	}
-	_, err = s.db.ExecContext(ctx, `ALTER TABLE ad_conversion_outbox ADD COLUMN lease_token TEXT NOT NULL DEFAULT ''`)
-	return err
+	})
 }
 
 // SaveAdCheckoutAttribution inserts or updates sanitized attribution metadata
@@ -423,6 +436,7 @@ ON CONFLICT(checkout_session_id) DO UPDATE SET
     user_agent = CASE WHEN excluded.user_agent <> '' THEN excluded.user_agent ELSE ad_checkout_attributions.user_agent END,
     updated_at_utc = excluded.updated_at_utc
 WHERE ad_checkout_attributions.account_id = excluded.account_id
+  AND ad_checkout_attributions.stripe_subscription_id = ''
   AND excluded.updated_at_utc >= ad_checkout_attributions.updated_at_utc`,
 		rec.CheckoutSessionID, rec.AccountID, rec.StripeSubscriptionID,
 		rec.UTMSource, rec.UTMMedium, rec.UTMCampaign, rec.UTMContent, rec.UTMTerm,
@@ -434,13 +448,13 @@ WHERE ad_checkout_attributions.account_id = excluded.account_id
 }
 
 // BindAdAttributionSubscription links a Stripe subscription ID to its exact
-// checkout attribution row idempotently. Each subscription may bind to at most
-// one checkout session row.
+// checkout attribution row idempotently. Requires both checkoutSessionID and
+// stripeSubscriptionID; each subscription binds to at most one session row.
 func (s *Store) BindAdAttributionSubscription(ctx context.Context, accountID, checkoutSessionID, stripeSubscriptionID string, now time.Time) error {
 	accountID = sanitizeAdString(accountID, adAttrMaxParamLen)
 	checkoutSessionID = sanitizeClickID(checkoutSessionID, adAttrMaxParamLen)
 	stripeSubscriptionID = sanitizeClickID(stripeSubscriptionID, adAttrMaxParamLen)
-	if accountID == "" || stripeSubscriptionID == "" {
+	if accountID == "" || checkoutSessionID == "" || stripeSubscriptionID == "" {
 		return nil
 	}
 	if now.IsZero() {
@@ -461,27 +475,11 @@ func (s *Store) BindAdAttributionSubscription(ctx context.Context, accountID, ch
 		if !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
-		if checkoutSessionID != "" {
-			_, err = conn.ExecContext(ctx, `
-UPDATE ad_checkout_attributions
-   SET stripe_subscription_id = ?, updated_at_utc = ?
- WHERE checkout_session_id = ? AND account_id = ? AND stripe_subscription_id = ''`,
-				stripeSubscriptionID, ts, checkoutSessionID, accountID,
-			)
-			return err
-		}
-		cutoff := formatAdConversionTime(now.Add(-AdAttributionWindow))
 		_, err = conn.ExecContext(ctx, `
 UPDATE ad_checkout_attributions
    SET stripe_subscription_id = ?, updated_at_utc = ?
- WHERE checkout_session_id = (
-     SELECT checkout_session_id
-       FROM ad_checkout_attributions
-      WHERE account_id = ? AND stripe_subscription_id = '' AND created_at_utc >= ?
-      ORDER BY created_at_utc DESC, rowid DESC
-      LIMIT 1
- )`,
-			stripeSubscriptionID, ts, accountID, cutoff,
+ WHERE checkout_session_id = ? AND account_id = ? AND stripe_subscription_id = ''`,
+			stripeSubscriptionID, ts, checkoutSessionID, accountID,
 		)
 		return err
 	})
@@ -511,36 +509,32 @@ func scanAdCheckoutAttribution(row interface{ Scan(...any) error }) (AdCheckoutA
 	return out, nil
 }
 
-// LookupAdAttributionForConversion returns the subscription-bound attribution
-// row if present, or falls back only to an UNBOUND row for the account created
-// within AdAttributionWindow (never stealing a prior subscription's row).
-func (s *Store) LookupAdAttributionForConversion(ctx context.Context, stripeSubscriptionID, accountID string, now time.Time) (AdCheckoutAttribution, bool, error) {
+// LookupAdAttributionForConversion returns strictly the attribution row bound
+// to stripeSubscriptionID (and accountID when provided). Never falls back to
+// unbound account rows, preventing cross-session consent bleed when webhooks
+// arrive out of order.
+func (s *Store) LookupAdAttributionForConversion(ctx context.Context, stripeSubscriptionID, accountID string, _ time.Time) (AdCheckoutAttribution, bool, error) {
 	stripeSubscriptionID = sanitizeClickID(stripeSubscriptionID, adAttrMaxParamLen)
 	accountID = sanitizeAdString(accountID, adAttrMaxParamLen)
-	if now.IsZero() {
-		now = s.now()
+	if stripeSubscriptionID == "" {
+		return AdCheckoutAttribution{}, false, nil
 	}
 	db := s.reader()
-	if stripeSubscriptionID != "" {
-		rec, err := scanAdCheckoutAttribution(db.QueryRowContext(ctx,
+	var (
+		rec AdCheckoutAttribution
+		err error
+	)
+	if accountID != "" {
+		rec, err = scanAdCheckoutAttribution(db.QueryRowContext(ctx,
+			`SELECT `+adAttrSelectCols+` FROM ad_checkout_attributions WHERE stripe_subscription_id = ? AND account_id = ? LIMIT 1`,
+			stripeSubscriptionID, accountID,
+		))
+	} else {
+		rec, err = scanAdCheckoutAttribution(db.QueryRowContext(ctx,
 			`SELECT `+adAttrSelectCols+` FROM ad_checkout_attributions WHERE stripe_subscription_id = ? LIMIT 1`,
 			stripeSubscriptionID,
 		))
-		if err == nil {
-			return rec, true, nil
-		}
-		if !errors.Is(err, sql.ErrNoRows) {
-			return AdCheckoutAttribution{}, false, err
-		}
 	}
-	if accountID == "" {
-		return AdCheckoutAttribution{}, false, nil
-	}
-	cutoff := formatAdConversionTime(now.Add(-AdAttributionWindow))
-	rec, err := scanAdCheckoutAttribution(db.QueryRowContext(ctx,
-		`SELECT `+adAttrSelectCols+` FROM ad_checkout_attributions WHERE account_id = ? AND stripe_subscription_id = '' AND created_at_utc >= ? ORDER BY created_at_utc DESC, rowid DESC LIMIT 1`,
-		accountID, cutoff,
-	))
 	if err == nil {
 		return rec, true, nil
 	}
@@ -595,7 +589,9 @@ INSERT OR IGNORE INTO ad_conversion_outbox (
 
 // ClaimDueAdConversionOutbox atomically leases up to limit due pending/failed
 // conversion rows for the enabled providers, fencing updates with leaseToken
-// and capping attempts at maxAttempts.
+// and capping attempts at maxAttempts. Incrementing attempts at claim time
+// bounds crash-looping poison payloads, while clean shutdown calls
+// ReleaseAdConversionClaim to restore attempts on unattempted rows.
 func (s *Store) ClaimDueAdConversionOutbox(ctx context.Context, now time.Time, leaseDuration time.Duration, limit, maxAttempts int, providers []string) ([]AdConversionEvent, string, error) {
 	if len(providers) == 0 {
 		return nil, "", nil
@@ -784,7 +780,7 @@ func (s *Store) CancelAdConversionsBySubscription(ctx context.Context, stripeSub
 	}
 	res, err := s.db.ExecContext(ctx, `
 UPDATE ad_conversion_outbox
-   SET status = ?, last_error = ?, lease_token = ''
+   SET status = ?, last_error = ?, lease_token = '', payload_json = '{}'
  WHERE stripe_subscription_id = ? AND status IN ('pending', 'failed')`,
 		AdConversionStatusDead, reason, stripeSubscriptionID,
 	)

@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/augstar/macprovider-coordinator/internal/webhook"
 	"github.com/decred/dcrd/dcrec/secp256k1/v4"
 	"gopkg.in/yaml.v3"
 )
@@ -305,16 +306,15 @@ func validateConversionEndpointURL(fieldName, raw string) error {
 		return nil
 	}
 	u, err := url.Parse(v)
-	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
 		return fmt.Errorf("%s must be an https URL without credentials, query, or fragment", fieldName)
 	}
 	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
-	if host == "" || host == "localhost" {
+	if host == "" || host == "localhost" || strings.HasSuffix(host, ".localhost") {
 		return fmt.Errorf("%s host must not be loopback", fieldName)
 	}
 	if addr, err := netip.ParseAddr(host); err == nil {
-		a := addr.Unmap()
-		if !a.IsValid() || !a.IsGlobalUnicast() || a.IsPrivate() || a.IsLoopback() || a.IsLinkLocalUnicast() || a.IsMulticast() || a.IsUnspecified() {
+		if !webhook.PublicAddr(addr) {
 			return fmt.Errorf("%s host IP must be globally routable", fieldName)
 		}
 	}

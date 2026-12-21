@@ -48,24 +48,28 @@ func (s *Service) saveUnlimitedCheckoutAttribution(ctx context.Context, req Unli
 	}
 }
 
-func (s *Service) bindUnlimitedAttributionSubscription(ctx context.Context, accountID, checkoutSessionID, subID string) {
+func (s *Service) bindUnlimitedAttributionSubscription(ctx context.Context, accountID, checkoutSessionID, subID string) error {
 	store, ok := s.adConversionStore()
-	if !ok || accountID == "" || subID == "" {
-		return
+	if !ok || accountID == "" || checkoutSessionID == "" || subID == "" {
+		return nil
 	}
 	if err := store.BindAdAttributionSubscription(ctx, accountID, checkoutSessionID, subID, s.now().UTC()); err != nil {
-		s.cfg.Logger.Warn().Err(err).Str("account_id", accountID).Str("subscription_id", subID).Msg("unlimited webhook: bind ad attribution subscription failed")
+		s.cfg.Logger.Warn().Err(err).Str("account_id", accountID).Str("session_id", checkoutSessionID).Str("subscription_id", subID).Msg("unlimited webhook: bind ad attribution subscription failed")
+		return err
 	}
+	return nil
 }
 
-func (s *Service) cancelUnlimitedSubscriptionConversions(ctx context.Context, subID, reason string) {
+func (s *Service) cancelUnlimitedSubscriptionConversions(ctx context.Context, subID, reason string) error {
 	store, ok := s.adConversionStore()
 	if !ok || strings.TrimSpace(subID) == "" {
-		return
+		return nil
 	}
 	if _, err := store.CancelAdConversionsBySubscription(ctx, subID, reason, s.now().UTC()); err != nil {
 		s.cfg.Logger.Warn().Err(err).Str("subscription_id", subID).Msg("unlimited webhook: cancel unsent ad conversions failed")
+		return err
 	}
+	return nil
 }
 
 // enqueueUnlimitedPaidConversions queues consent-gated server-side conversions
@@ -88,7 +92,11 @@ func (s *Service) enqueueUnlimitedPaidConversions(ctx context.Context, inv strip
 		s.cfg.Logger.Warn().Err(err).Str("account_id", accountID).Str("invoice_id", inv.ID).Msg("unlimited webhook: ad attribution lookup failed")
 		return err
 	}
-	if !found || !attr.MarketingConsent {
+	// Require an exact subscription-bound row. If invoice.paid arrives before
+	// checkout.session.completed binds the session, return nil and let
+	// checkout.session.completed backfill the granted latest invoice after
+	// binding (preventing cross-session consent bleed and duplicate event keys).
+	if !found || !attr.MarketingConsent || attr.StripeSubscriptionID != st.ID {
 		return nil
 	}
 
@@ -103,11 +111,10 @@ func (s *Service) enqueueUnlimitedPaidConversions(ctx context.Context, inv strip
 		eventName = conversions.EventTrialStarted
 		contentID = "unlimited_trial"
 	}
-	// Only use checkout_session_id for deduplication when the row is bound
-	// directly to this subscription; otherwise fall back to invoice_id so a
-	// fallback row can never collide across sessions.
+	// attr is guaranteed bound to st.ID, so initial subscription creation uses
+	// checkout_session_id to match browser GTM event_id deduplication.
 	eventID := inv.ID
-	if isInitialCreate && attr.StripeSubscriptionID == st.ID && strings.TrimSpace(attr.CheckoutSessionID) != "" {
+	if isInitialCreate && strings.TrimSpace(attr.CheckoutSessionID) != "" {
 		eventID = strings.TrimSpace(attr.CheckoutSessionID)
 	}
 	currency := strings.ToUpper(strings.TrimSpace(inv.Currency))

@@ -159,7 +159,7 @@ func TestEnqueueUnlimitedPaidConversionsConsentAndDedupe(t *testing.T) {
 		}
 	}
 
-	// 5. Unbound session fallback uses invoice_id instead of risking cs_ collision.
+	// 5. Unbound session enqueues zero events (deferred to checkout.session.completed).
 	consentStore.enqueued = nil
 	consentStore.attr.StripeSubscriptionID = ""
 	if err := svc.enqueueUnlimitedPaidConversions(
@@ -171,7 +171,7 @@ func TestEnqueueUnlimitedPaidConversionsConsentAndDedupe(t *testing.T) {
 	); err != nil {
 		t.Fatal(err)
 	}
-	if len(consentStore.enqueued) != 2 || consentStore.enqueued[0].EventID != "in_unbound_1" {
-		t.Fatalf("expected invoice_id fallback when row unbound, got %+v", consentStore.enqueued)
+	if len(consentStore.enqueued) != 0 {
+		t.Fatalf("expected 0 events when row unbound, got %+v", consentStore.enqueued)
 	}
 }

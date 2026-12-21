@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/augstar/macprovider-gateway/internal/auth"
 	"github.com/augstar/macprovider-gateway/internal/storage"
@@ -94,13 +95,12 @@ func (s *Server) handlePlansProxy(w http.ResponseWriter, r *http.Request) {
 	}
 	var extraHeaders map[string]string
 	if route == "unlimited/checkout" {
-		extraHeaders = map[string]string{}
 		if email := s.unlimitedBuyerEmail(r.Context(), validation.AccountID); email != "" {
-			extraHeaders[plansBuyerEmailHeader] = email
+			extraHeaders = map[string]string{plansBuyerEmailHeader: email}
 		}
-		if ua := strings.TrimSpace(r.UserAgent()); ua != "" {
-			if len(ua) > 512 {
-				ua = ua[:512]
+		if ua := truncateUTF8Bytes(strings.TrimSpace(r.UserAgent()), 512); ua != "" {
+			if extraHeaders == nil {
+				extraHeaders = map[string]string{}
 			}
 			extraHeaders["User-Agent"] = ua
 		}
@@ -115,6 +115,17 @@ func (s *Server) handlePlansProxy(w http.ResponseWriter, r *http.Request) {
 // subscribesUnlimited reports a subscribe body for the Unlimited tier,
 // matched the way the coordinator matches it (trimmed, case-insensitive).
 // A body that does not parse is left for the coordinator to refuse.
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	end := maxBytes
+	for end > 0 && !utf8.RuneStart(s[end]) {
+		end--
+	}
+	return s[:end]
+}
+
 func subscribesUnlimited(body []byte) bool {
 	var req struct {
 		Tier string `json:"tier"`

@@ -4,11 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
+	"net/netip"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/augstar/macprovider-coordinator/internal/billing"
+	"github.com/augstar/macprovider-coordinator/internal/webhook"
 	"github.com/rs/zerolog"
 )
 
@@ -36,12 +40,36 @@ type Dispatcher struct {
 }
 
 func NewDispatcher(cfg Config, store OutboxStore, logger zerolog.Logger) *Dispatcher {
+	timeout := cfg.httpTimeout()
+	dialer := &net.Dialer{
+		Timeout: timeout,
+		// Control runs for each address actually dialed, after DNS resolution,
+		// so internal hostnames or DNS rebinding cannot reach non-public IPs.
+		Control: func(_, address string, _ syscall.RawConn) error {
+			ap, err := netip.ParseAddrPort(address)
+			if err != nil || !webhook.PublicAddr(ap.Addr()) {
+				return webhook.ErrBlockedAddress
+			}
+			return nil
+		},
+	}
+	transport := &http.Transport{
+		Proxy:                  nil,
+		DialContext:            dialer.DialContext,
+		TLSHandshakeTimeout:    timeout,
+		ResponseHeaderTimeout:  timeout,
+		MaxIdleConns:           8,
+		IdleConnTimeout:        30 * time.Second,
+		ForceAttemptHTTP2:      true,
+		MaxResponseHeaderBytes: 16 << 10,
+	}
 	return &Dispatcher{
 		cfg:    cfg,
 		store:  store,
 		logger: logger,
 		httpClient: &http.Client{
-			Timeout: cfg.httpTimeout(),
+			Timeout:   timeout,
+			Transport: transport,
 			CheckRedirect: func(*http.Request, []*http.Request) error {
 				return http.ErrUseLastResponse
 			},

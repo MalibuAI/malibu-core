@@ -160,6 +160,7 @@ func TestDispatcherMetaRedditAndGooglePartialFailure(t *testing.T) {
 		GoogleClientSecret:   "gcsec",
 		GoogleTrialActionID:  "98765",
 	}, store, zerolog.Nop())
+	d.httpClient = srv.Client()
 
 	d.DispatchOnce(context.Background())
 
@@ -196,9 +197,65 @@ func TestDispatcherTruncatedGoogleResponseIsRetryable(t *testing.T) {
 		GoogleAccessToken:    "tok",
 		GooglePaidActionID:   "1",
 	}, store, zerolog.Nop())
+	d.httpClient = srv.Client()
 
 	d.DispatchOnce(context.Background())
 	if len(store.sent) != 0 || len(store.failed) != 1 || store.failed[0].permanent || store.failed[0].errMsg != "google_response_truncated" {
 		t.Fatalf("expected truncated google response marked retryable, sent=%v failed=%+v", store.sent, store.failed)
+	}
+}
+
+func TestDispatcherGooglePartialFailureDetailsRetryable(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"partialFailureError":{"code":3,"message":"Multiple errors in details.","details":[{"errors":[{"errorCode":{"conversionUploadError":"TOO_RECENT_CLICK"}}]}]}}`))
+	}))
+	defer srv.Close()
+
+	store := &fakeOutboxStore{
+		rows: []billing.AdConversionEvent{
+			{ID: 11, Provider: ProviderGoogle, EventName: EventTrialStarted, PayloadJSON: `{}`, Attempts: 1},
+		},
+	}
+	d := NewDispatcher(Config{
+		GoogleAPIBaseURL:     srv.URL,
+		GoogleCustomerID:     "123",
+		GoogleDeveloperToken: "dev",
+		GoogleAccessToken:    "tok",
+		GoogleTrialActionID:  "1",
+	}, store, zerolog.Nop())
+	d.httpClient = srv.Client()
+
+	d.DispatchOnce(context.Background())
+	if len(store.sent) != 0 || len(store.failed) != 1 || store.failed[0].permanent {
+		t.Fatalf("expected TOO_RECENT_CLICK in details marked retryable, sent=%v failed=%+v", store.sent, store.failed)
+	}
+}
+
+func TestDispatcherBlocksLoopbackDial(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	store := &fakeOutboxStore{
+		rows: []billing.AdConversionEvent{
+			{ID: 12, Provider: ProviderMeta, EventName: EventPaid, PayloadJSON: `{}`, Attempts: 1},
+		},
+	}
+	d := NewDispatcher(Config{
+		MetaAPIBaseURL:  srv.URL,
+		MetaPixelID:     "px1",
+		MetaAccessToken: "tok",
+	}, store, zerolog.Nop())
+
+	d.DispatchOnce(context.Background())
+	if hits.Load() != 0 {
+		t.Fatalf("expected production dispatcher dialer to block loopback, got %d hit(s)", hits.Load())
+	}
+	if len(store.sent) != 0 || len(store.failed) != 1 || store.failed[0].permanent {
+		t.Fatalf("expected blocked loopback dial recorded as retryable transport error, sent=%v failed=%+v", store.sent, store.failed)
 	}
 }

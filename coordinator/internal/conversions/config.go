@@ -153,10 +153,10 @@ func (c Config) batchSize() int {
 }
 
 // leaseTTL guarantees the lease covers worst-case sequential batch runtime
-// (2*HTTPTimeout + DB write margin per row) so concurrent deployments never
-// double-claim live rows mid-batch.
+// (3*HTTPTimeout for 401 + OAuth refresh + retry, plus DB write margin per row)
+// so concurrent deployments never double-claim live rows mid-batch.
 func (c Config) leaseTTL() time.Duration {
-	minTTL := time.Duration(c.batchSize()) * (2*c.httpTimeout() + 5*time.Second)
+	minTTL := time.Duration(c.batchSize()) * (3*c.httpTimeout() + 5*time.Second)
 	if minTTL < DefaultLeaseTTL {
 		minTTL = DefaultLeaseTTL
 	}

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/augstar/macprovider-coordinator/internal/billing"
+	"github.com/augstar/macprovider-coordinator/internal/webhook"
 )
 
 const (
@@ -76,8 +77,13 @@ func BuildMetaPayload(in ConversionInput, testEventCode string) ([]byte, error) 
 	if in.Attribution.UserAgent != "" {
 		userData["client_user_agent"] = in.Attribution.UserAgent
 	}
-	if addr, err := netip.ParseAddr(strings.TrimSpace(in.ClientIP)); err == nil {
-		userData["client_ip_address"] = addr.String()
+	if in.Attribution.MarketingConsent {
+		if addr, err := netip.ParseAddr(strings.TrimSpace(in.ClientIP)); err == nil && addr.Zone() == "" {
+			addr = addr.Unmap()
+			if webhook.PublicAddr(addr) {
+				userData["client_ip_address"] = addr.String()
+			}
+		}
 	}
 	contentID := strings.TrimSpace(in.ContentID)
 	if contentID == "" {
@@ -287,6 +293,9 @@ func (d *Dispatcher) doJSONPost(ctx context.Context, endpoint string, payload []
 	}()
 	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxProviderRespBytes+1))
 	if readErr != nil {
+		if ctx.Err() != nil {
+			return resp.StatusCode, false, ctx.Err()
+		}
 		return resp.StatusCode, false, fmt.Errorf("http_read_error_%d", resp.StatusCode)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -375,6 +384,9 @@ func (d *Dispatcher) googleAccessToken(ctx context.Context) (token string, perma
 	}()
 	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxProviderRespBytes))
 	if readErr != nil {
+		if ctx.Err() != nil {
+			return "", false, ctx.Err()
+		}
 		return "", false, fmt.Errorf("google_oauth_read_error")
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {

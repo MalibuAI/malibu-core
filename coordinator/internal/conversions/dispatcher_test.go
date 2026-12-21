@@ -304,23 +304,35 @@ func TestBuildMetaPayloadClientIP(t *testing.T) {
 		EventTime:   time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC),
 		AmountCents: 100,
 		Currency:    "USD",
+		Attribution: billing.AdCheckoutAttribution{MarketingConsent: true},
 	}
 	cases := []struct {
-		name string
-		ip   string
-		want string
+		name    string
+		ip      string
+		consent bool
+		want    string
 	}{
-		{name: "valid ipv4", ip: " 203.0.113.10 ", want: "203.0.113.10"},
-		{name: "valid ipv6 canonicalized", ip: "2001:0db8:0000:0000::1", want: "2001:db8::1"},
-		{name: "empty omitted", ip: "", want: ""},
-		{name: "invalid omitted", ip: "not-an-ip", want: ""},
-		{name: "cidr omitted", ip: "203.0.113.0/24", want: ""},
-		{name: "port omitted", ip: "203.0.113.10:443", want: ""},
+		{name: "valid ipv4", ip: " 1.1.1.1 ", consent: true, want: "1.1.1.1"},
+		{name: "valid ipv6 canonicalized", ip: "2606:4700:4700:0000::1111", consent: true, want: "2606:4700:4700::1111"},
+		{name: "ipv4-mapped ipv6 unmapped", ip: "::ffff:1.1.1.1", consent: true, want: "1.1.1.1"},
+		{name: "consent false omitted", ip: "1.1.1.1", consent: false, want: ""},
+		{name: "ipv6 zone link-local omitted", ip: "fe80::1%eth0", consent: true, want: ""},
+		{name: "ipv6 zone public omitted", ip: "2606:4700:4700::1111%en0", consent: true, want: ""},
+		{name: "loopback omitted", ip: "127.0.0.1", consent: true, want: ""},
+		{name: "private omitted", ip: "10.0.0.1", consent: true, want: ""},
+		{name: "link-local metadata omitted", ip: "169.254.169.254", consent: true, want: ""},
+		{name: "doc ipv4 omitted", ip: "203.0.113.10", consent: true, want: ""},
+		{name: "doc ipv6 omitted", ip: "2001:db8::1", consent: true, want: ""},
+		{name: "empty omitted", ip: "", consent: true, want: ""},
+		{name: "invalid omitted", ip: "not-an-ip", consent: true, want: ""},
+		{name: "cidr omitted", ip: "1.1.1.0/24", consent: true, want: ""},
+		{name: "port omitted", ip: "1.1.1.1:443", consent: true, want: ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			in := base
 			in.ClientIP = tc.ip
+			in.Attribution.MarketingConsent = tc.consent
 			raw, err := BuildMetaPayload(in, "")
 			if err != nil {
 				t.Fatal(err)

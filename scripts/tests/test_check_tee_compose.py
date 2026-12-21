@@ -827,6 +827,7 @@ class ProdComposeTest(unittest.TestCase):
                 prod_doc, prod_text, staging_doc, prod_phala, profile = self._load()
                 tmpl = prod_doc["x-malibu-templates"]["gateway_yaml"]
                 self.assertIsNotNone(ceil.search(tmpl))
+                tmpl = tmpl.replace("  self_serve: false\n", "  self_serve: true\n", 1)
                 self.assertIn("  self_serve: true\n", tmpl)
                 prod_doc["x-malibu-templates"]["gateway_yaml"] = ceil.sub(variant, tmpl, count=1)
                 prod_doc["services"]["config-init"]["environment"]["GATEWAY_YAML_TEMPLATE"] = prod_doc["x-malibu-templates"]["gateway_yaml"]
@@ -838,6 +839,7 @@ class ProdComposeTest(unittest.TestCase):
         # self_serve false needs no ceilings.
         prod_doc, prod_text, staging_doc, prod_phala, profile = self._load()
         tmpl = ceil.sub("", prod_doc["x-malibu-templates"]["gateway_yaml"], count=1).replace("  self_serve: true\n", "  self_serve: false\n", 1)
+        self.assertIn("  self_serve: false\n", tmpl)
         prod_doc["x-malibu-templates"]["gateway_yaml"] = tmpl
         prod_doc["services"]["config-init"]["environment"]["GATEWAY_YAML_TEMPLATE"] = tmpl
         errs = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)

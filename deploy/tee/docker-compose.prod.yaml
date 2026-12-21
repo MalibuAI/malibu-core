@@ -203,16 +203,15 @@ x-malibu-templates:
     # startup, while malformed vault KEKs leave the seller marketplace
     # off). Never rotate MALIBU_SELLER_VAULT_FINGERPRINT_KEK after first
     # boot. The seller DB sits next to gateway.db on gateway-data.
-    # self_serve is enabled under the SPEC-056-R006 item 7 operator-approved
-    # open-beta override while R007-R009 controls are being implemented.
+    # Self-serve Earn listing is closed (self_serve: false) while existing
+    # sellers can still view, pause/delete offers, and withdraw balances.
     # MALIBU_SELLER_PARTNER_ACCOUNTS (encrypted env, comma-separated seller
-    # account IDs or `none`) stays required so reverting to self_serve: false
-    # never drops partners by accident.
+    # account IDs or `none`) stays required.
     seller_marketplace:
       enabled: true
       db_path: /var/lib/malibu-gateway/seller-market.db
       proxy_url: env:MALIBU_SELLER_EGRESS_PROXY_URL
-      self_serve: true
+      self_serve: false
       partner_accounts: env:MALIBU_SELLER_PARTNER_ACCOUNTS
       max_discount_percent: 95
       # SPEC-056-R007 open-track daily ceilings per credential group (USD;

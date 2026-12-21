@@ -1213,8 +1213,15 @@ func TestMemberRecoveryWithLongContextPrefillTiers(t *testing.T) {
 	write("req-lc-uncached", ts, 0)
 	write("req-lc-cached", ts.Add(time.Second), 100_000)
 
+	// Mark cached row settled and remove all long-context prefill tiers via SIGHUP
+	// BEFORE recovery runs. Persisted prefill_multiplier_ppm must keep both rows valid.
+	if _, err := store.db.ExecContext(ctx, `UPDATE ledger_request_credits SET settled = 1 WHERE request_id = 'req-lc-cached'`); err != nil {
+		t.Fatal(err)
+	}
+	store.SetLongContextPrefillTiers(nil)
+
 	if err := store.RecoverLedger(ctx, RecoverInput{ScanFrom: ts.Add(-time.Minute), ScanTo: ts.Add(time.Minute), Source: "startup_scan"}); err != nil {
-		t.Fatalf("RecoverLedger: %v", err)
+		t.Fatalf("RecoverLedger after prefill-tier removal must succeed: %v", err)
 	}
 	// Pro (10% off): prompt 90k*2=180k, cache 18k*2=36k, completion 360k.
 	// Uncached: 0.2M*180k + 0.1M*360k = 36k + 36k = 72k.
@@ -1226,27 +1233,272 @@ func TestMemberRecoveryWithLongContextPrefillTiers(t *testing.T) {
 		{"req-lc-uncached", 72_000},
 		{"req-lc-cached", 57_600},
 	} {
-		var gross int64
+		var gross, prefillMult int64
 		var quarantined int
-		if err := store.db.QueryRowContext(ctx, `SELECT gross_credits, quarantined FROM ledger_request_credits WHERE request_id = ?`, tc.reqID).Scan(&gross, &quarantined); err != nil {
+		if err := store.db.QueryRowContext(ctx, `SELECT gross_credits, quarantined, prefill_multiplier_ppm FROM ledger_request_credits WHERE request_id = ?`, tc.reqID).Scan(&gross, &quarantined, &prefillMult); err != nil {
 			t.Fatalf("query %s: %v", tc.reqID, err)
 		}
-		if quarantined != 0 || gross != tc.want {
-			t.Fatalf("%s: got gross=%d quarantined=%d, want gross=%d quarantined=0", tc.reqID, gross, quarantined, tc.want)
+		if quarantined != 0 || gross != tc.want || prefillMult != 2_000_000 {
+			t.Fatalf("%s: got gross=%d quarantined=%d prefill=%d, want gross=%d quarantined=0 prefill=2000000", tc.reqID, gross, quarantined, prefillMult, tc.want)
 		}
+	}
+}
+
+func TestMemberVerifiedReceiptPrefillTierSurvivesPromptDropAndSIGHUPRemoval(t *testing.T) {
+	model := "deepseek/deepseek-v4.1-flash-1214"
+	baseRate := config.RateCardEntry{PromptCreditsPerMtok: 100_000, CompletionCreditsPerMtok: 400_000}
+	baseRate.SetPromptCacheHitCreditsPerMtok(20_000)
+
+	fixtures := loadSettlementVerifierFixtures(t)
+	pubkey := decodeSettlementVerifierPubkey(t, fixtures.ProviderReceiptPubkeyB64)
+	tuple := firstSettlementTupleWithTerminal(t, fixtures, "normal_done")
+	svInput := settlementVerifierInputFromFixture(t, fixtures, tuple, pubkey)
+	svInput.RouteSnapshot.RouteSnapshotMode = RouteSnapshotModeEnforce
+	reqStore, store := newRequestAndBillingStores(t)
+	ctx := context.Background()
+	ts := time.UnixMilli(svInput.TerminalStateTSUnixMS).UTC()
+	depAt := ts.Add(-time.Hour)
+
+	cfg := config.RewardsConfig{
+		GlobalMultiplier: 1.0,
+		ProviderShare:    0.8,
+		RateCard:         map[string]config.RateCardEntry{model: baseRate},
+	}
+	snapshotID, err := store.InsertConfigSnapshot(ctx, cfg, depAt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.SetMemberTiersConfig(memberTestConfig())
+	store.SetLongContextPrefillTiers([]config.LongContextPrefillTier{
+		{MinPromptTokens: 100_000, PromptMultiplierPPM: 2_000_000},
+	})
+	if _, err := store.CreditStripeDeposit(ctx, StripeDepositInput{
+		EventID: "evt_vr_lc", EventType: "checkout.session.completed", PaymentIntentID: "pi_vr_lc",
+		AccountID: svInput.AccountScope, StripeCustomerID: "cus_vr_lc", CheckoutSessionID: "cs_vr_lc", AmountCredits: 49_000_000, Source: "checkout",
+	}, depAt); err != nil {
+		t.Fatal(err)
+	}
+	seedSettlementReceiptEvidence(t, store, svInput)
+	markSPEC022ReceiptVerified(t, store.db, svInput)
+
+	// Hot path starts above 100k tier; receipt billable input is below 100k tier.
+	pp := int64(150_000)
+	cached := int64(1)
+	if svInput.ExpectedUsage.BillableInputTokens > 1 {
+		cached = 1
+	}
+	cp := svInput.ExpectedUsage.BillableOutputTokens
+	row := requestlog.Row{
+		TSUtc: ts, RequestID: svInput.RequestID, AccountID: svInput.AccountScope, Model: model,
+		ProviderAssignedID: "assigned-vrlc", PromptTokens: &pp, CachedPromptTokens: &cached, CompletionTokens: &cp,
+		Status: 200, BuyerIP: "127.0.0.1",
+	}
+	hpInput := HotPathInput{
+		RequestID: svInput.RequestID, AttemptN: int(svInput.AttemptN), ProviderAssignedID: "assigned-vrlc", ProviderID: svInput.ProviderID,
+		Model: model, Status: 200, TSUtc: ts, PromptTokens: &pp, CachedPromptTokens: &cached, CompletionTokens: &cp,
+		ConfigSnapshotID: snapshotID, RateEntry: baseRate, RateCard: cfg.RateCard,
+		MultiplierPPM: 1_000_000, ProviderShareBps: 8000, ProviderRuntimeSource: "mlx_cache",
+		ConversationKeyed: true, StickyResult: "hit",
+		SettlementAccountScopeHash: SettlementAccountScopeHash(svInput.AccountScope),
+		SettlementPolicyMode:       RouteSnapshotModeEnforce,
+		SettlementPolicyVersion:    svInput.RouteSnapshot.RouteSnapshotPolicyVersion,
+	}
+	if err := store.WriteHotPath(ctx, reqStore, row, hpInput); err != nil {
+		t.Fatalf("WriteHotPath: %v", err)
+	}
+
+	// Remove prefill tiers via SIGHUP BEFORE sync.
+	store.SetLongContextPrefillTiers(nil)
+	reason, err := store.syncVerifiedReceiptLedgerCreditForAttemptTx(ctx, store.db, svInput.RequestID, int64(svInput.AttemptN), svInput.ProviderID)
+	if err != nil || reason != "" {
+		t.Fatalf("first sync after SIGHUP removal: reason=%q err=%v, want empty/nil", reason, err)
+	}
+	// Second plan call (like ceiling_restatement.go) sees lowered lrc.prompt_tokens (< 100k).
+	vrRow, found, err := loadVerifiedReceiptCreditRowTx(ctx, store.db, svInput.RequestID, int64(svInput.AttemptN), svInput.ProviderID)
+	if err != nil || !found {
+		t.Fatalf("loadVerifiedReceiptCreditRowTx: found=%v err=%v", found, err)
+	}
+	plan, err := store.planVerifiedReceiptCreditTx(ctx, store.db, vrRow, intPtrFromNull(vrRow.ledgerEstimate))
+	if err != nil || plan.quarantineReason != "" {
+		t.Fatalf("second planVerifiedReceiptCreditTx after prompt drop: reason=%q err=%v, want empty/nil", plan.quarantineReason, err)
+	}
+}
+
+func TestStripePromoClawbackDisputeWonNoCashLoss(t *testing.T) {
+	ctx := context.Background()
+	now := memberDay(1)
+
+	seedGrantedPromo := func(t *testing.T, store *Store, acct, cus, pi string, depCredits, bonusCredits, spentPromo int64) {
+		t.Helper()
+		if _, err := store.CreatePromoCode(ctx, CreatePromoCodeInput{
+			Code: "PRW4", Kind: PromoKindBonusPercent, AppliesTo: PromoAppliesToPaygTopUp,
+			AllowedRails: "stripe_card", BonusBps: 5000, MinDepositCredits: 20_000_000, MaxBonusCredits: 10_000_000,
+		}, now); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.CreditStripeDeposit(ctx, StripeDepositInput{
+			EventID: "evt_dep_" + pi, EventType: "payment_intent.succeeded", PaymentIntentID: pi,
+			AccountID: acct, StripeCustomerID: cus, Source: "checkout",
+			AmountCredits: depCredits, CardFingerprint: "fp_" + pi, PromoCode: "PRW4",
+		}, now); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.withImmediateTx(ctx, func(conn *sql.Conn) error {
+			if _, err := grantPromoCreditsTx(ctx, conn, acct, promoCreditSourcePromoCode, bonusCredits, "test_grant:"+pi, `{}`, now); err != nil {
+				return err
+			}
+			if _, err := conn.ExecContext(ctx, `UPDATE pending_promo_grants SET status = 'granted' WHERE payment_intent_id = ?`, pi); err != nil {
+				return err
+			}
+			if _, err := conn.ExecContext(ctx, `UPDATE promo_redemptions SET status = 'redeemed' WHERE source_ref = ? AND rail = 'stripe_card'`, pi); err != nil {
+				return err
+			}
+			if spentPromo > 0 {
+				if _, err := conn.ExecContext(ctx, `UPDATE promo_credit_balances SET spent_credits = ? WHERE account_id = ?`, spentPromo, acct); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("single_pi_warning_closed_restores_full_cash", func(t *testing.T) {
+		store := newTestStripeBillingStore(t)
+		seedGrantedPromo(t, store, "acct_pw1", "cus_pw1", "pi_pw1", 20_000_000, 10_000_000, 5_000_000)
+
+		if _, err := store.ApplyStripeDisputeCreated(ctx, "evt_pw1_d", "dp_pw1", "pi_pw1", 20_000_000, now.Add(time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.ApplyStripeDisputeClosed(ctx, "evt_pw1_c", "dp_pw1", "warning_closed", now.Add(2*time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		bal, err := store.PrepaidBalanceFor(ctx, "acct_pw1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bal.PaidCredits != 20_000_000 || bal.StripeClawbackOwed != 0 || bal.StripeBlocked() {
+			t.Fatalf("single PI warning_closed balance: %+v, want paid=20M owed=0 unblocked", bal)
+		}
+		pBal, err := store.PromoBalanceFor(ctx, "acct_pw1")
+		if err != nil || pBal.GrantedCredits != 10_000_000 {
+			t.Fatalf("single PI promo balance: %+v err=%v, want granted=10M", pBal, err)
+		}
+	})
+
+	t.Run("cross_pi_open_promo_owed_shielded", func(t *testing.T) {
+		store := newTestStripeBillingStore(t)
+		seedGrantedPromo(t, store, "acct_pw2", "cus_pw2", "pi_pw2_1", 20_000_000, 10_000_000, 10_000_000)
+		if _, err := store.CreditStripeDeposit(ctx, StripeDepositInput{
+			EventID: "evt_dep_pi_pw2_2", EventType: "payment_intent.succeeded", PaymentIntentID: "pi_pw2_2",
+			AccountID: "acct_pw2", StripeCustomerID: "cus_pw2", Source: "checkout", AmountCredits: 20_000_000,
+		}, now.Add(time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		// Open dispute on pi_1 (takes 20M cash + records 10M promo clawback owed) and pi_2 (takes 20M cash).
+		if _, err := store.ApplyStripeDisputeCreated(ctx, "evt_pw2_d1", "dp_pw2_1", "pi_pw2_1", 20_000_000, now.Add(time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.ApplyStripeDisputeCreated(ctx, "evt_pw2_d2", "dp_pw2_2", "pi_pw2_2", 20_000_000, now.Add(2*time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		// Closing dp_2 won first must NOT steal 10M from pi_2 to pay dp_1's open promo clawback.
+		if _, err := store.ApplyStripeDisputeClosed(ctx, "evt_pw2_c2", "dp_pw2_2", "won", now.Add(3*time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		balMid, err := store.PrepaidBalanceFor(ctx, "acct_pw2")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if balMid.PaidCredits != 20_000_000 || balMid.StripeClawbackOwed != 10_000_000 || !balMid.StripeDisputeFrozen {
+			t.Fatalf("cross PI mid balance: %+v, want paid=20M owed=10M frozen=true", balMid)
+		}
+		if _, err := store.ApplyStripeDisputeClosed(ctx, "evt_pw2_c1", "dp_pw2_1", "won", now.Add(4*time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		balEnd, err := store.PrepaidBalanceFor(ctx, "acct_pw2")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if balEnd.PaidCredits != 40_000_000 || balEnd.StripeClawbackOwed != 0 || balEnd.StripeBlocked() {
+			t.Fatalf("cross PI end balance: %+v, want paid=40M owed=0 unblocked", balEnd)
+		}
+	})
+}
+
+func TestStripeInterveningDepositDuringOpenShortfallBothOrders(t *testing.T) {
+	ctx := context.Background()
+	now := memberDay(1)
+
+	for _, tc := range []struct {
+		name      string
+		closeOrd  [2]string
+	}{
+		{"dp1_then_dp2", [2]string{"dp_id_1", "dp_id_2"}},
+		{"dp2_then_dp1", [2]string{"dp_id_2", "dp_id_1"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := newTestStripeBillingStore(t)
+			if _, err := store.CreditStripeDeposit(ctx, StripeDepositInput{
+				EventID: "evt_id_dep1", EventType: "checkout.session.completed", PaymentIntentID: "pi_id_1",
+				AccountID: "acct_id", StripeCustomerID: "cus_id", CheckoutSessionID: "cs_id_1", AmountCredits: 100_000_000, Source: "checkout",
+			}, now); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.db.ExecContext(ctx, `UPDATE prepaid_balances SET spent_credits = 50000000 WHERE account_id = 'acct_id'`); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.ApplyStripeDisputeCreated(ctx, "evt_id_d1", "dp_id_1", "pi_id_1", 50_000_000, now.Add(time.Minute)); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.ApplyStripeDisputeCreated(ctx, "evt_id_d2", "dp_id_2", "pi_id_1", 50_000_000, now.Add(2*time.Minute)); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.ApplyStripeRefund(ctx, "evt_id_r1", "pi_id_1", 50_000_000, now.Add(3*time.Minute)); err != nil {
+				t.Fatal(err)
+			}
+			// Intervening deposit arrives while dp_1 and dp_2 are still open: must NOT consume dp_2's tentative shortfall.
+			depRes, err := store.CreditStripeDeposit(ctx, StripeDepositInput{
+				EventID: "evt_id_dep2", EventType: "checkout.session.completed", PaymentIntentID: "pi_id_2",
+				AccountID: "acct_id", StripeCustomerID: "cus_id", CheckoutSessionID: "cs_id_2", AmountCredits: 50_000_000, Source: "checkout",
+			}, now.Add(4*time.Minute))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if depRes.ClawbackOffset != 0 || depRes.NetPaidCredits != 50_000_000 {
+				t.Fatalf("intervening deposit offset=%d net=%d, want 0/50M", depRes.ClawbackOffset, depRes.NetPaidCredits)
+			}
+			if _, err := store.ApplyStripeDisputeClosed(ctx, "evt_id_c1", tc.closeOrd[0], "won", now.Add(5*time.Minute)); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.ApplyStripeDisputeClosed(ctx, "evt_id_c2", tc.closeOrd[1], "won", now.Add(6*time.Minute)); err != nil {
+				t.Fatal(err)
+			}
+			bal, err := store.PrepaidBalanceFor(ctx, "acct_id")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if bal.RawUSDCAvailable() != 50_000_000 || bal.StripeClawbackOwed != 0 || bal.StripeDisputeFrozen || bal.StripeBlocked() {
+				t.Fatalf("%s final balance: %+v, want avail=50M owed=0 frozen=false unblocked", tc.name, bal)
+			}
+		})
 	}
 }
 
 func TestMemberRateBoundsMatchRejectsTamperedCacheRate(t *testing.T) {
 	base := RateCardEntry{PromptCreditsPerMtok: 100_000, CompletionCreditsPerMtok: 400_000}
 	base.SetPromptCacheHitCreditsPerMtok(20_000)
-	if memberRateBoundsMatch(base, 1_000_000, 8000, nil, nil, 90_000, 360_000, 1_000_000, 8000, sql.NullInt64{Valid: false}) {
+	if memberRateBoundsMatch(base, 1_000_000, 8000, 1_000_000, 90_000, 360_000, 1_000_000, 8000, sql.NullInt64{Valid: false}) {
 		t.Fatal("expected NULL prompt_cache_hit_rate_per_mtok to be rejected")
 	}
-	if memberRateBoundsMatch(base, 1_000_000, 8000, nil, nil, 90_000, 360_000, 1_000_000, 8000, sql.NullInt64{Int64: 0, Valid: true}) {
+	if memberRateBoundsMatch(base, 1_000_000, 8000, 1_000_000, 90_000, 360_000, 1_000_000, 8000, sql.NullInt64{Int64: 0, Valid: true}) {
 		t.Fatal("expected zero cache rate to be rejected when base cache rate > 0")
 	}
-	if !memberRateBoundsMatch(base, 1_000_000, 8000, nil, nil, 90_000, 360_000, 1_000_000, 8000, sql.NullInt64{Int64: 18_000, Valid: true}) {
+	if memberRateBoundsMatch(base, 1_000_000, 8000, 500_000, 90_000, 360_000, 1_000_000, 8000, sql.NullInt64{Int64: 18_000, Valid: true}) {
+		t.Fatal("expected prefill_multiplier_ppm < 1_000_000 to be rejected")
+	}
+	if !memberRateBoundsMatch(base, 1_000_000, 8000, 1_000_000, 90_000, 360_000, 1_000_000, 8000, sql.NullInt64{Int64: 18_000, Valid: true}) {
 		t.Fatal("expected valid discounted member rate to match")
 	}
 }

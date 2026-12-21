@@ -11,7 +11,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/augstar/macprovider-coordinator/internal/config"
 	"github.com/augstar/macprovider-coordinator/internal/poolmanifest"
 	"github.com/augstar/macprovider-coordinator/internal/sqliteutil"
 )
@@ -749,8 +748,12 @@ SELECT rl.id, rl.ts_utc, rl.request_id, rl.account_id, rl.model, rl.provider_ass
 					input.RateEntry = chosenRate
 					input.MultiplierPPM = chosenMult
 					input.MemberPricingApplied = true
+					input.PrefillMultiplierPPM = globalMultiplierDenom
 					if pp != nil && len(input.LongContextPrefillTiers) > 0 {
-						input.RateEntry = ApplyLongContextPrefillTier(input.RateEntry, *pp, input.LongContextPrefillTiers)
+						if mult := ResolveLongContextPrefillMultiplierPPM(*pp, input.LongContextPrefillTiers); mult > globalMultiplierDenom {
+							input.PrefillMultiplierPPM = mult
+							input.RateEntry = ApplyLongContextPrefillTier(input.RateEntry, *pp, input.LongContextPrefillTiers)
+						}
 					}
 					result = ComputeCreditsWithCache(pp, cachedP, cp, ep, usageFor(errorCode.String, ep), FaultNone, input.RateEntry, input.MultiplierPPM, share)
 				}
@@ -1219,16 +1222,18 @@ func reconcileExistingCreditTx(ctx context.Context, tx *sql.Tx, input HotPathInp
 	var cached, estimated sql.NullInt64
 	var quarantined, settled, memberApplied int
 	var settlementID, rowCacheRate sql.NullInt64
+	var prefillMultPPM int64
 	err := tx.QueryRowContext(ctx, `
 SELECT id, gross_credits, provider_credits, usage_source, cached_prompt_tokens, estimated_completion_tokens,
        prompt_rate_per_mtok, completion_rate_per_mtok, global_multiplier_ppm,
        provider_share_bps, fault_flag, quarantined, settled, settlement_id,
        COALESCE(settlement_policy_mode, 'legacy'),
        COALESCE(member_pricing_applied, 0),
-       prompt_cache_hit_rate_per_mtok
+       prompt_cache_hit_rate_per_mtok,
+       COALESCE(prefill_multiplier_ppm, 1000000)
   FROM ledger_request_credits
  WHERE request_id = ? AND attempt_n = ? AND provider_id = ?
- LIMIT 1`, input.RequestID, input.AttemptN, input.ProviderID).Scan(&id, &gross, &providerCredits, &usageSource, &cached, &estimated, &promptRate, &completionRate, &multiplier, &share, &faultFlag, &quarantined, &settled, &settlementID, &policyMode, &memberApplied, &rowCacheRate)
+ LIMIT 1`, input.RequestID, input.AttemptN, input.ProviderID).Scan(&id, &gross, &providerCredits, &usageSource, &cached, &estimated, &promptRate, &completionRate, &multiplier, &share, &faultFlag, &quarantined, &settled, &settlementID, &policyMode, &memberApplied, &rowCacheRate, &prefillMultPPM)
 	if err == sql.ErrNoRows {
 		return 0, 0, false, false, nil
 	}
@@ -1282,7 +1287,7 @@ SELECT id, gross_credits, provider_credits, usage_source, cached_prompt_tokens, 
 	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(SUM(operator_credits), 0), COUNT(*) FROM ledger_operator_credits WHERE request_credit_id = ?`, id).Scan(&operatorCredits, &operatorRows); err != nil {
 		return 0, 0, true, false, err
 	}
-	contractMismatch := memberContractMismatch(input, isMemberRow, usesCachedDiscount, promptRate, completionRate, multiplier, share, rowCacheRate)
+	contractMismatch := memberContractMismatch(input, isMemberRow, usesCachedDiscount, promptRate, completionRate, multiplier, share, prefillMultPPM, rowCacheRate)
 	receiptExpected, hasVerifiedReceipt, err := verifiedReceiptExpectedCreditTx(ctx, tx, id, input, cached, estimated, promptRate, completionRate, multiplier, share, faultFlag, receiptMemberRate)
 	if err != nil {
 		return 0, 0, true, false, err
@@ -1306,7 +1311,7 @@ SELECT id, gross_credits, provider_credits, usage_source, cached_prompt_tokens, 
 		summaryExpected = receiptExpected
 		rowRecomputed = receiptExpected
 		expected = receiptExpected
-		contractMismatch = memberContractMismatch(input, isMemberRow, usesCachedDiscount, promptRate, completionRate, multiplier, share, rowCacheRate)
+		contractMismatch = memberContractMismatch(input, isMemberRow, usesCachedDiscount, promptRate, completionRate, multiplier, share, prefillMultPPM, rowCacheRate)
 	} else if faultFlag == FaultBreakerQualifying {
 		// request_log does not persist breaker qualification. Existing hot-path
 		// credits do, so recovery must preserve that ledger-side fault contract
@@ -1351,30 +1356,33 @@ func creditEvidenceArchivedTx(ctx context.Context, tx *sql.Tx, requestCreditID i
 func memberRateBoundsMatch(
 	baseRate RateCardEntry,
 	snapshotMultiplier, snapshotShare int64,
-	promptTokens *int64,
-	prefillTiers []config.LongContextPrefillTier,
+	prefillMultPPM int64,
 	promptRate, completionRate, rowMultiplier, rowShare int64,
 	rowCacheRate sql.NullInt64,
 ) bool {
-	if rowShare != snapshotShare || rowMultiplier != globalMultiplierDenom || !rowCacheRate.Valid {
+	if rowShare != snapshotShare || rowMultiplier != globalMultiplierDenom || !rowCacheRate.Valid || prefillMultPPM < globalMultiplierDenom {
 		return false
 	}
 	basePrompt := scaleRateByMultiplierPPM(baseRate.PromptCreditsPerMtok, snapshotMultiplier)
 	baseCompletion := scaleRateByMultiplierPPM(baseRate.CompletionCreditsPerMtok, snapshotMultiplier)
 	baseCache := scaleRateByMultiplierPPM(baseRate.EffectivePromptCacheHitCreditsPerMtok(), snapshotMultiplier)
 	maxPrompt, maxCache := basePrompt, baseCache
-	if promptTokens != nil && len(prefillTiers) > 0 {
-		scaledBase := RateCardEntry{
-			PromptCreditsPerMtok:     basePrompt,
-			CompletionCreditsPerMtok: baseCompletion,
+	if prefillMultPPM > globalMultiplierDenom {
+		num, ok := checkedMul(basePrompt, prefillMultPPM)
+		if !ok {
+			return false
 		}
-		scaledBase.SetPromptCacheHitCreditsPerMtok(baseCache)
-		tieredBase := ApplyLongContextPrefillTier(scaledBase, *promptTokens, prefillTiers)
-		if tieredBase.PromptCreditsPerMtok > maxPrompt {
-			maxPrompt = tieredBase.PromptCreditsPerMtok
-		}
-		if tc := tieredBase.EffectivePromptCacheHitCreditsPerMtok(); tc > maxCache {
-			maxCache = tc
+		maxPrompt = RoundHalfEven(num, globalMultiplierDenom)
+		if baseCache > 0 {
+			cNum, ok := checkedMul(baseCache, prefillMultPPM)
+			if !ok {
+				return false
+			}
+			scaledCache := RoundHalfEven(cNum, globalMultiplierDenom)
+			if scaledCache > maxPrompt {
+				scaledCache = maxPrompt
+			}
+			maxCache = scaledCache
 		}
 	}
 	if promptRate <= 0 || promptRate > maxPrompt || completionRate <= 0 || completionRate > baseCompletion {
@@ -1389,9 +1397,9 @@ func memberRateBoundsMatch(
 	return true
 }
 
-func memberContractMismatch(input HotPathInput, isMemberRow, usesCachedDiscount bool, promptRate, completionRate, multiplier, share int64, rowCacheRate sql.NullInt64) bool {
+func memberContractMismatch(input HotPathInput, isMemberRow, usesCachedDiscount bool, promptRate, completionRate, multiplier, share, prefillMultPPM int64, rowCacheRate sql.NullInt64) bool {
 	if isMemberRow {
-		return !memberRateBoundsMatch(input.RateEntry, input.MultiplierPPM, input.ProviderShareBps, input.PromptTokens, input.LongContextPrefillTiers, promptRate, completionRate, multiplier, share, rowCacheRate)
+		return !memberRateBoundsMatch(input.RateEntry, input.MultiplierPPM, input.ProviderShareBps, prefillMultPPM, promptRate, completionRate, multiplier, share, rowCacheRate)
 	}
 	if share != input.ProviderShareBps || multiplier != input.MultiplierPPM {
 		return true

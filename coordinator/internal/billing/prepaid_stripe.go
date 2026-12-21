@@ -447,8 +447,16 @@ SELECT account_id FROM prepaid_payments WHERE tx_hash = ? LIMIT 1`, txHashKey).S
 			return err
 		}
 
-		// 4. Offset any outstanding clawback_owed_credits first.
-		offset := min(in.AmountCredits, clawbackOwed)
+		// 4. Offset only settled clawback_owed_credits (excluding tentative
+		// shortfalls and un-reversed stripe_dispute promo clawbacks from still-open
+		// disputes) so an intervening deposit cannot be destroyed if an open
+		// dispute later closes won.
+		openTentativeOwed, err := openDisputeTentativeOwedTx(ctx, conn, in.AccountID)
+		if err != nil {
+			return err
+		}
+		settledClawbackOwed := max(clawbackOwed-openTentativeOwed, 0)
+		offset := min(in.AmountCredits, settledClawbackOwed)
 		netPaid := in.AmountCredits - offset
 		if offset > 0 {
 			if _, err := conn.ExecContext(ctx, `
@@ -880,22 +888,27 @@ UPDATE prepaid_stripe_payments
 			if foundPI {
 				restore = min(restore, max(credited-refunded, 0))
 			}
+			// Reverse this dispute's eligible stripe_dispute promo clawback BEFORE
+			// reading curOwed / settledOwed so cash restore (or deductFromBalance)
+			// never pays down promo clawback debt that is about to be reversed.
+			if err := restoreStripePromoOnDisputeWonTx(ctx, conn, disputeID, paymentIntentID, accountID, credited, refunded, now); err != nil {
+				return err
+			}
 			releaseShortfall := shortfall - keepShortfall
 			// Net restore against already-settled clawback_owed_credits (excluding
-			// remaining open disputes' shortfalls) so closing a shortfall-bearing
-			// dispute before a clawed-back dispute can never leave both paid_credits > 0
-			// and clawback_owed_credits > 0.
+			// remaining open disputes' tentative shortfalls and promo clawbacks) so
+			// closing a shortfall-bearing dispute before a clawed-back dispute can
+			// never leave both paid_credits > 0 and clawback_owed_credits > 0.
 			var curOwed int64
 			if err := conn.QueryRowContext(ctx, `
 SELECT COALESCE(clawback_owed_credits, 0) FROM prepaid_stripe_customers WHERE account_id = ?`, accountID).Scan(&curOwed); err != nil && !errors.Is(err, sql.ErrNoRows) {
 				return fmt.Errorf("prepaid stripe: lookup clawback owed on won dispute: %w", err)
 			}
-			var openShortfall int64
-			if err := conn.QueryRowContext(ctx, `
-SELECT COALESCE(SUM(shortfall_credits), 0) FROM prepaid_stripe_disputes WHERE account_id = ? AND status = 'open'`, accountID).Scan(&openShortfall); err != nil {
-				return fmt.Errorf("prepaid stripe: lookup open dispute shortfall on won dispute: %w", err)
+			openTentativeOwed, err := openDisputeTentativeOwedTx(ctx, conn, accountID)
+			if err != nil {
+				return err
 			}
-			settledOwed := max(curOwed-releaseShortfall-openShortfall, 0)
+			settledOwed := max(curOwed-releaseShortfall-openTentativeOwed, 0)
 			offsetFromRestore := min(restore, settledOwed)
 			restore -= offsetFromRestore
 			settledOwed -= offsetFromRestore
@@ -940,13 +953,51 @@ UPDATE prepaid_stripe_customers
  WHERE account_id = ?`, newFrozen, totalOwedReduction, stamp, accountID); err != nil {
 				return fmt.Errorf("prepaid stripe: unfreeze customer on won dispute: %w", err)
 			}
-			if err := restoreStripePromoOnDisputeWonTx(ctx, conn, disputeID, paymentIntentID, accountID, credited, refunded, now); err != nil {
-				return err
-			}
 		}
 		return nil
 	})
 	return alreadyProcessed, err
+}
+
+// openDisputeTentativeOwedTx returns the sum of clawback_owed_credits that
+// belong to still-open disputes (their cash shortfall plus un-reversed
+// stripe_dispute promo clawbacks on PIs with an open dispute and no lost
+// dispute). Both CreditStripeDeposit and ApplyStripeDisputeClosed exclude this
+// tentative portion when offsetting real paid credits against settled debt.
+func openDisputeTentativeOwedTx(ctx context.Context, conn *sql.Conn, accountID string) (int64, error) {
+	var openShortfall int64
+	if err := conn.QueryRowContext(ctx, `
+SELECT COALESCE(SUM(shortfall_credits), 0)
+  FROM prepaid_stripe_disputes
+ WHERE account_id = ? AND status = 'open'`, accountID).Scan(&openShortfall); err != nil {
+		return 0, fmt.Errorf("prepaid stripe: lookup open dispute shortfall: %w", err)
+	}
+	var openPromoOwed int64
+	if err := conn.QueryRowContext(ctx, `
+SELECT COALESCE(SUM(rem_owed), 0)
+  FROM (
+      SELECT MAX(c.charged_to_owed_credits - COALESCE(SUM(r.restored_owed_credits), 0), 0) AS rem_owed
+        FROM promo_credit_clawbacks c
+        LEFT JOIN promo_credit_clawback_reversals r ON r.clawback_id = c.id
+       WHERE c.account_id = ?
+         AND c.reason = 'stripe_dispute'
+         AND EXISTS (
+             SELECT 1 FROM prepaid_stripe_disputes d
+              WHERE d.account_id = c.account_id
+                AND d.payment_intent_id = c.payment_intent_id
+                AND d.status = 'open'
+         )
+         AND NOT EXISTS (
+             SELECT 1 FROM prepaid_stripe_disputes d
+              WHERE d.account_id = c.account_id
+                AND d.payment_intent_id = c.payment_intent_id
+                AND d.status = 'lost'
+         )
+       GROUP BY c.id
+  )`, accountID).Scan(&openPromoOwed); err != nil {
+		return 0, fmt.Errorf("prepaid stripe: lookup open dispute promo owed: %w", err)
+	}
+	return openShortfall + openPromoOwed, nil
 }
 
 // GetAutoRechargeSettings returns the account's auto-recharge configuration and status.

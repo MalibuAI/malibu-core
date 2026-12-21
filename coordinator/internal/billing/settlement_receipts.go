@@ -631,6 +631,7 @@ type verifiedReceiptCreditRow struct {
 	usageJSON, routeSnapshotJSON         string
 	memberPricingApplied                 bool
 	cacheHitRate                         sql.NullInt64
+	prefillMultiplierPPM                 int64
 }
 
 func loadVerifiedReceiptCreditRowTx(ctx context.Context, db settlementReceiptCreditSyncDB, requestID string, attemptN int64, providerID string) (verifiedReceiptCreditRow, bool, error) {
@@ -654,7 +655,8 @@ SELECT lrc.id, lrc.model, lrc.cached_prompt_tokens,
             LIMIT 1
        ) AS config_snapshot_id,
        sao.usage_canonical_json, srs.route_snapshot_json,
-       COALESCE(lrc.member_pricing_applied, 0), lrc.prompt_cache_hit_rate_per_mtok
+       COALESCE(lrc.member_pricing_applied, 0), lrc.prompt_cache_hit_rate_per_mtok,
+       COALESCE(lrc.prefill_multiplier_ppm, 1000000)
   FROM ledger_request_credits lrc
   JOIN settlement_receipt_verdicts srv
     ON srv.account_scope_hash = lrc.settlement_account_scope_hash
@@ -691,7 +693,7 @@ SELECT lrc.id, lrc.model, lrc.cached_prompt_tokens,
 		requestID,
 		attemptN,
 		providerID,
-	).Scan(&row.requestCreditID, &row.model, &row.cachedPromptTokens, &row.ledgerPrompt, &row.ledgerCompletion, &row.ledgerEstimate, &row.promptRate, &row.completionRate, &row.multiplier, &row.share, &row.ledgerGross, &row.ledgerProvider, &row.accountScopeHash, &row.ledgerUsageSource, &row.faultFlag, &row.configSnapshotID, &row.usageJSON, &row.routeSnapshotJSON, &memberApplied, &row.cacheHitRate)
+	).Scan(&row.requestCreditID, &row.model, &row.cachedPromptTokens, &row.ledgerPrompt, &row.ledgerCompletion, &row.ledgerEstimate, &row.promptRate, &row.completionRate, &row.multiplier, &row.share, &row.ledgerGross, &row.ledgerProvider, &row.accountScopeHash, &row.ledgerUsageSource, &row.faultFlag, &row.configSnapshotID, &row.usageJSON, &row.routeSnapshotJSON, &memberApplied, &row.cacheHitRate, &row.prefillMultiplierPPM)
 	if err != nil {
 		if err == sql.ErrNoRows {
 			return verifiedReceiptCreditRow{}, false, nil
@@ -760,7 +762,7 @@ func (s *Store) planVerifiedReceiptCreditTx(ctx context.Context, db settlementRe
 		rateEntry = RateFor(rewards.RateCard, row.model)
 		isPool := poolmanifest.IsPoolModelID(row.model) || route.PoolManifestSourced()
 		if row.memberPricingApplied && !isPool {
-			if !memberRateBoundsMatch(rateEntry, snapshotMultiplier, snapshotShare, ppFromNull(row.ledgerPrompt), s.LongContextPrefillTiers(), row.promptRate, row.completionRate, row.multiplier, row.share, row.cacheHitRate) {
+			if !memberRateBoundsMatch(rateEntry, snapshotMultiplier, snapshotShare, row.prefillMultiplierPPM, row.promptRate, row.completionRate, row.multiplier, row.share, row.cacheHitRate) {
 				return verifiedReceiptCreditPlan{quarantineReason: "cache_config_snapshot_rate_mismatch"}, nil
 			}
 			rateEntry = RateCardEntry{

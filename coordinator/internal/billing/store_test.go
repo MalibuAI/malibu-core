@@ -64,6 +64,9 @@ func TestBillingMigration(t *testing.T) {
 	if !columnExists(t, db, "ledger_request_credits", "prompt_cache_hit_rate_per_mtok") {
 		t.Fatalf("missing ledger_request_credits.prompt_cache_hit_rate_per_mtok")
 	}
+	if !columnExists(t, db, "ledger_request_credits", "prefill_multiplier_ppm") {
+		t.Fatalf("missing ledger_request_credits.prefill_multiplier_ppm")
+	}
 	for _, column := range []string{
 		"recovery_phase",
 		"recovery_orphan_cursor_ts_utc",

@@ -49,6 +49,7 @@ type HotPathInput struct {
 	HardwareClass                string
 	HardwareClassProviderShares  map[string]float64
 	LongContextPrefillTiers      []config.LongContextPrefillTier
+	PrefillMultiplierPPM         int64
 	MemberPricingApplied         bool
 	SettlementAccountScopeHash   string
 	SettlementPolicyMode         string
@@ -380,8 +381,12 @@ func (s *Store) writeHotPath(ctx context.Context, reqLogStore *requestlog.Store,
 		if len(prefillTiers) == 0 {
 			prefillTiers = s.LongContextPrefillTiers()
 		}
+		in.PrefillMultiplierPPM = globalMultiplierDenom
 		if in.PromptTokens != nil && !in.PoolManifestRoute && !poolmanifest.IsPoolModelID(in.Model) {
-			rateEntry = ApplyLongContextPrefillTier(rateEntry, *in.PromptTokens, prefillTiers)
+			if mult := ResolveLongContextPrefillMultiplierPPM(*in.PromptTokens, prefillTiers); mult > globalMultiplierDenom {
+				in.PrefillMultiplierPPM = mult
+				rateEntry = ApplyLongContextPrefillTier(rateEntry, *in.PromptTokens, prefillTiers)
+			}
 		}
 		result := ComputeCreditsWithCache(
 			in.PromptTokens,
@@ -714,6 +719,10 @@ func insertRequestCreditTx(ctx context.Context, db sqlExecutor, in HotPathInput,
 	if in.MemberPricingApplied {
 		cacheHitRate = result.PromptCacheHitRatePerMtok
 	}
+	prefillMultPPM := in.PrefillMultiplierPPM
+	if prefillMultPPM < globalMultiplierDenom {
+		prefillMultPPM = globalMultiplierDenom
+	}
 	res, err := db.ExecContext(ctx, `
 INSERT INTO ledger_request_credits (
     request_id, attempt_n, provider_id, provider_assigned_id, ts_utc, model,
@@ -725,8 +734,8 @@ INSERT INTO ledger_request_credits (
     settlement_policy_version, recovery_source, created_at_utc, quarantined,
     quarantine_reason, requested_privacy_mode, effective_privacy_outcome,
     positive_verification_excluded, rewards_excluded,
-    member_pricing_applied, prompt_cache_hit_rate_per_mtok
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    member_pricing_applied, prompt_cache_hit_rate_per_mtok, prefill_multiplier_ppm
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		in.RequestID,
 		in.AttemptN,
 		in.ProviderID,
@@ -762,6 +771,7 @@ INSERT INTO ledger_request_credits (
 		boolInt(in.RewardsExcluded),
 		boolInt(in.MemberPricingApplied),
 		cacheHitRate,
+		prefillMultPPM,
 	)
 	if err != nil {
 		return 0, err

@@ -12,24 +12,40 @@ import (
 	"github.com/augstar/macprovider-gateway/internal/storage"
 )
 
+type fakeNudgeRow struct {
+	template     string
+	dayUTC       string
+	createdAtDay string
+	status       string
+}
+
 type fakeNudgeStore struct {
 	claimed    map[string]bool
+	rows       map[string]fakeNudgeRow
 	results    []string
-	attempts   int
 	finishErr  error
 	finishCtxC bool
 }
 
 func newFakeNudgeStore() *fakeNudgeStore {
-	return &fakeNudgeStore{claimed: map[string]bool{}}
+	return &fakeNudgeStore{
+		claimed: map[string]bool{},
+		rows:    map[string]fakeNudgeRow{},
+	}
 }
 
-func (f *fakeNudgeStore) ClaimEmailNotification(_ context.Context, accountID, template, dayUTC string, _ time.Time) (bool, error) {
+func (f *fakeNudgeStore) ClaimEmailNotification(_ context.Context, accountID, template, dayUTC string, now time.Time) (bool, error) {
 	key := accountID + "|" + template + "|" + dayUTC
 	if f.claimed[key] {
 		return false, nil
 	}
 	f.claimed[key] = true
+	f.rows[key] = fakeNudgeRow{
+		template:     template,
+		dayUTC:       dayUTC,
+		createdAtDay: now.UTC().Format("2006-01-02"),
+		status:       storage.EmailStatusFailed,
+	}
 	return true, nil
 }
 
@@ -38,15 +54,23 @@ func (f *fakeNudgeStore) FinishEmailNotification(ctx context.Context, accountID,
 		f.finishCtxC = true
 		return ctx.Err()
 	}
-	if status == storage.EmailStatusSent || status == storage.EmailStatusFailed {
-		f.attempts++
+	key := accountID + "|" + template + "|" + dayUTC
+	if row, ok := f.rows[key]; ok {
+		row.status = status
+		f.rows[key] = row
 	}
 	f.results = append(f.results, fmt.Sprintf("%s|%s|%s|%s|%s", accountID, template, dayUTC, status, msgID))
 	return f.finishErr
 }
 
-func (f *fakeNudgeStore) CountEmailNotificationAttempts(_ context.Context, _, _ string) (int, error) {
-	return f.attempts, nil
+func (f *fakeNudgeStore) CountEmailNotificationAttemptsCreatedOnDay(_ context.Context, template, sendDayUTC string) (int, error) {
+	n := 0
+	for _, row := range f.rows {
+		if row.template == template && row.createdAtDay == sendDayUTC && (row.status == storage.EmailStatusSent || row.status == storage.EmailStatusFailed) {
+			n++
+		}
+	}
+	return n, nil
 }
 
 type fakeNudgeSender struct {
@@ -246,14 +270,17 @@ func TestUnlimitedNudgeRunnerFiltersDryRunPausedCapRecheckAndStop(t *testing.T) 
 		t.Fatalf("dry run res=%+v err=%v sent=%d claimed=%d", res, err, len(drySender.sent), len(dryStore.claimed))
 	}
 
-	// MaxSendsPerRun stops after the configured cap.
+	// Cross-midnight MaxSendsPerRun: trials created on 2026-12-21, nudged on
+	// 2026-12-22 with MaxSendsPerRun=1 must stop after 1 send across both passes.
 	capCfg := testNudgeConfig(false)
 	capCfg.MaxSendsPerRun = 1
 	capStore := newFakeNudgeStore()
 	capSender := &fakeNudgeSender{}
+	prevCreated := time.Date(2026, 12, 21, 22, 0, 0, 0, time.UTC).Format(time.RFC3339Nano)
+	sendNow := time.Date(2026, 12, 22, 1, 0, 0, 0, time.UTC)
 	twoTrials := []ZeroUsageTrial{
-		{ID: 1, AccountID: "acct_1", StripeSubscriptionID: "sub_1", CreatedAtUTC: created},
-		{ID: 2, AccountID: "acct_2", StripeSubscriptionID: "sub_2", CreatedAtUTC: created},
+		{ID: 1, AccountID: "acct_1", StripeSubscriptionID: "sub_1", CreatedAtUTC: prevCreated},
+		{ID: 2, AccountID: "acct_2", StripeSubscriptionID: "sub_2", CreatedAtUTC: prevCreated},
 	}
 	capRunner, err := NewUnlimitedNudgeRunner(capCfg, capStore, capSender, signer,
 		func(context.Context, int, int, int64, int) ([]ZeroUsageTrial, error) { return twoTrials, nil },
@@ -263,10 +290,34 @@ func TestUnlimitedNudgeRunnerFiltersDryRunPausedCapRecheckAndStop(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	capRunner.SetClock(func() time.Time { return now }, func(context.Context, time.Duration) error { return nil })
+	capRunner.SetClock(func() time.Time { return sendNow }, func(context.Context, time.Duration) error { return nil })
 	capRes, err := capRunner.RunOnce(context.Background())
 	if err != nil || !capRes.CapReached || capRes.Sent != 1 || len(capSender.sent) != 1 {
-		t.Fatalf("cap res=%+v err=%v sent=%d", capRes, err, len(capSender.sent))
+		t.Fatalf("cap pass1 res=%+v err=%v sent=%d", capRes, err, len(capSender.sent))
+	}
+	capRes2, err := capRunner.RunOnce(context.Background())
+	if err != nil || !capRes2.CapReached || capRes2.Sent != 0 || len(capSender.sent) != 1 {
+		t.Fatalf("cap pass2 res=%+v err=%v sent=%d", capRes2, err, len(capSender.sent))
+	}
+
+	// Primary re-check error halts the batch without claiming acct_2.
+	errRecheckStore := newFakeNudgeStore()
+	errRecheckSender := &fakeNudgeSender{}
+	errRecheckRunner, err := NewUnlimitedNudgeRunner(testNudgeConfig(false), errRecheckStore, errRecheckSender, signer,
+		func(context.Context, int, int, int64, int) ([]ZeroUsageTrial, error) { return twoTrials, nil },
+		func(context.Context, string) (TrialRecipient, error) {
+			return TrialRecipient{Email: "ok@example.com", Eligible: true}, nil
+		}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	errRecheckRunner.SetPrimaryLookup(func(context.Context, string) (TrialRecipient, error) {
+		return TrialRecipient{}, errors.New("db busy")
+	})
+	errRecheckRunner.SetClock(func() time.Time { return sendNow }, func(context.Context, time.Duration) error { return nil })
+	ercRes, err := errRecheckRunner.RunOnce(context.Background())
+	if err == nil || ercRes.NoLongerEligible != 1 || len(errRecheckStore.claimed) != 1 || len(errRecheckSender.sent) != 0 {
+		t.Fatalf("recheck err res=%+v err=%v claimed=%d", ercRes, err, len(errRecheckStore.claimed))
 	}
 
 	// Primary re-check skips if account became ineligible before send.

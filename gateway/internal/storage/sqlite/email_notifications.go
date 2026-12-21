@@ -230,6 +230,19 @@ func (s *Store) CountEmailNotificationAttempts(ctx context.Context, template, da
 	return n, err
 }
 
+// CountEmailNotificationAttemptsCreatedOnDay counts send attempts for
+// template whose claim/send timestamp (created_at, UTC RFC3339Nano) falls
+// on sendDayUTC (YYYY-MM-DD), regardless of the idempotency day_utc bucket.
+func (s *Store) CountEmailNotificationAttemptsCreatedOnDay(ctx context.Context, template, sendDayUTC string) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM email_notification_log
+		 WHERE template = ? AND status IN ('sent', 'failed')
+		   AND substr(created_at, 1, 10) = ?`,
+		template, sendDayUTC).Scan(&n)
+	return n, err
+}
+
 // EmailNotificationCounts returns log row counts grouped by day, template and
 // status for days on or after fromDayUTC, newest day first. Read-only and
 // aggregate: it selects no account id, address or provider message id.

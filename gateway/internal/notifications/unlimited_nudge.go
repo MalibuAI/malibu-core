@@ -49,7 +49,7 @@ type TrialRecipientLookup func(ctx context.Context, accountID string) (TrialReci
 type UnlimitedNudgeStore interface {
 	ClaimEmailNotification(ctx context.Context, accountID, template, dayUTC string, now time.Time) (bool, error)
 	FinishEmailNotification(ctx context.Context, accountID, template, dayUTC, status, providerMessageID string, now time.Time) error
-	CountEmailNotificationAttempts(ctx context.Context, template, dayUTC string) (int, error)
+	CountEmailNotificationAttemptsCreatedOnDay(ctx context.Context, template, sendDayUTC string) (int, error)
 }
 
 // UnlimitedNudgeResult counts outcomes from one RunOnce pass.
@@ -147,7 +147,8 @@ func (r *UnlimitedNudgeRunner) tick(ctx context.Context) {
 	}
 	res, err := r.RunOnce(ctx)
 	if errors.Is(err, ErrProviderStop) {
-		nextDay := time.Date(now.Year(), now.Month(), now.Day()+1, 0, 0, 0, 0, time.UTC)
+		stopNow := r.now().UTC()
+		nextDay := time.Date(stopNow.Year(), stopNow.Month(), stopNow.Day()+1, 0, 0, 0, 0, time.UTC)
 		r.stoppedUntil = nextDay
 		slog.Error("unlimited trial nudge stopped by provider until next UTC day",
 			"error", err, "stopped_until", nextDay.Format(time.RFC3339),
@@ -193,6 +194,7 @@ func (r *UnlimitedNudgeRunner) RunOnce(ctx context.Context) (UnlimitedNudgeResul
 			}
 			createdAt, err := time.Parse(time.RFC3339Nano, trial.CreatedAtUTC)
 			if err != nil || trial.AccountID == "" || trial.StripeSubscriptionID == "" {
+				slog.Warn("unlimited trial nudge skipped invalid trial", "account_id", trial.AccountID, "error", err)
 				res.SkippedIneligible++
 				continue
 			}
@@ -251,7 +253,7 @@ func (r *UnlimitedNudgeRunner) RunOnce(ctx context.Context) (UnlimitedNudgeResul
 					slog.Warn("unlimited trial nudge primary eligibility re-check failed", "account_id", trial.AccountID, "error", err)
 					r.finish(ctx, trial.AccountID, dayUTC, storage.EmailStatusSkipped, "")
 					res.NoLongerEligible++
-					continue
+					return res, err
 				}
 				if !fresh.Eligible || !auth.DeliverableEmail(fresh.Email) {
 					r.finish(ctx, trial.AccountID, dayUTC, storage.EmailStatusSkipped, "")
@@ -312,7 +314,10 @@ func (r *UnlimitedNudgeRunner) capReached(ctx context.Context, todayUTC string, 
 	if r.cfg.DryRun {
 		return res.DryRun >= r.cfg.MaxSendsPerRun, nil
 	}
-	n, err := r.store.CountEmailNotificationAttempts(ctx, storage.EmailTemplateUnlimitedTrialNudge, todayUTC)
+	if res.Sent+res.Failed >= r.cfg.MaxSendsPerRun {
+		return true, nil
+	}
+	n, err := r.store.CountEmailNotificationAttemptsCreatedOnDay(ctx, storage.EmailTemplateUnlimitedTrialNudge, todayUTC)
 	if err != nil {
 		return false, err
 	}

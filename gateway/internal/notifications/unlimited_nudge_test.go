@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -135,6 +137,30 @@ func TestRenderUnlimitedTrialNudge(t *testing.T) {
 	}
 	if !strings.Contains(htmlBody, "https://malibu.tech/logo-mark-white.png") {
 		t.Fatalf("html missing official logo mark")
+	}
+}
+
+func TestUnlimitedTrialNudgeTemplateMatchesModelRegistry(t *testing.T) {
+	path := filepath.Join("..", "..", "..", "catalog", "models", "deepseek", "deepseek-v4.1-flash-1214.toml")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read model registry entry %s: %v", path, err)
+	}
+	tomlText := string(raw)
+	for _, want := range []string{
+		`public_id = "deepseek-v4.1-flash-1214"`,
+		`display_name = "DeepSeek V4.1 Flash 1214"`,
+		`status = "active"`,
+	} {
+		if !strings.Contains(tomlText, want) {
+			t.Fatalf("registry entry missing %s", want)
+		}
+	}
+	_, htmlBody, textBody := RenderUnlimitedTrialNudge("https://api.malibu.tech/v1/notifications/unsubscribe?token=t")
+	for _, body := range []string{htmlBody, textBody} {
+		if !strings.Contains(body, "deepseek-v4.1-flash-1214") || !strings.Contains(body, "DeepSeek V4.1 Flash 1214") {
+			t.Fatalf("template drifted from catalog/models/deepseek/deepseek-v4.1-flash-1214.toml")
+		}
 	}
 }
 

@@ -292,7 +292,7 @@ func TestFetchZeroUsageUnlimitedTrialsAndRecipientLookup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("fetch err=%v", err)
 	}
-	if gotPath != "/internal/plans/unlimited/zero-usage-trials" || !strings.Contains(gotQuery, "after_id=10") || !strings.HasPrefix(gotAuth, "Bearer ") {
+	if gotPath != "/internal/plans/unlimited/zero-usage-trials" || !strings.Contains(gotQuery, "after_id=10") || gotAuth != "Bearer "+cfg.Coordinator.UpstreamCoordinatorBearer() {
 		t.Fatalf("unexpected request: path=%q query=%q auth=%q", gotPath, gotQuery, gotAuth)
 	}
 	if len(trials) != 1 || trials[0].ID != 42 || trials[0].AccountID != "acct_1" {

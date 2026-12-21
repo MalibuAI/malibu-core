@@ -202,6 +202,9 @@ func (s *Server) RunUnlimitedTrialNudgeNotifier(ctx context.Context) {
 }
 
 func (s *Server) fetchZeroUsageUnlimitedTrials(ctx context.Context, minAgeMinutes, maxAgeMinutes int, afterID int64, limit int) ([]notifications.ZeroUsageTrial, error) {
+	// Uses the same buyer base URL and internal bearer secret as proxyInternalPlansRoute
+	// (plans.go); coordinator mounts UnlimitedZeroUsageTrialsPath on the same mux and
+	// validates against cfg.Auth.GatewayServiceToken.
 	base := strings.TrimRight(s.coordinatorBuyerURL(), "/")
 	token := s.cfg.Coordinator.UpstreamCoordinatorBearer()
 	if s.client == nil || base == "" || token == "" {

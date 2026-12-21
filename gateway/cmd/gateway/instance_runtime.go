@@ -273,9 +273,23 @@ func (p peerSweeper) sweepPeer(ctx context.Context, peer string) {
 	}
 }
 
-func runPeerSweeper(ctx context.Context, p peerSweeper, interval time.Duration) {
+func runPeerSweeper(ctx context.Context, p peerSweeper, interval time.Duration, guard ...func() (func(), bool)) {
 	if interval <= 0 {
 		interval = 30 * time.Second
+	}
+	var enter func() (func(), bool)
+	if len(guard) > 0 {
+		enter = guard[0]
+	}
+	sweep := func() {
+		if enter != nil {
+			leave, ok := enter()
+			if !ok {
+				return
+			}
+			defer leave()
+		}
+		p.sweepDeadPeers(ctx)
 	}
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
@@ -284,7 +298,7 @@ func runPeerSweeper(ctx context.Context, p peerSweeper, interval time.Duration) 
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			p.sweepDeadPeers(ctx)
+			sweep()
 		}
 	}
 }

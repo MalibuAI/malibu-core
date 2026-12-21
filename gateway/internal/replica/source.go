@@ -14,6 +14,7 @@ import (
 	"io"
 	"net/url"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -266,11 +267,14 @@ func (s *Source) IncrementalStats() (lastDuration time.Duration, lastEnd time.Ti
 // under the given identity (from StartGeneration).
 func NewSource(path string, id Identity) *Source { return &Source{path: path, id: id} }
 
+var readOnlyDSNPathEscaper = strings.NewReplacer("%", "%25", "?", "%3f", "#", "%23")
+
 func readOnlyDSN(path string) string {
 	v := url.Values{}
 	v.Add("mode", "ro")
+	v.Add("_pragma", "query_only(1)")
 	v.Add("_pragma", "busy_timeout=5000")
-	return "file:" + path + "?" + v.Encode()
+	return "file:" + readOnlyDSNPathEscaper.Replace(path) + "?" + v.Encode()
 }
 
 // Serve writes one v1 pass for a follower whose copy has the given block hashes.

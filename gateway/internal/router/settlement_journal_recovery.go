@@ -97,14 +97,26 @@ func (s *Server) RecoverPeerSettlementJournal(ctx context.Context, peer Settleme
 	if peer == nil {
 		return SettlementJournalRecoverySummary{}, fmt.Errorf("peer settlement journal must be set")
 	}
-	return s.recoverSettlementJournalIn(ctx, peer, limit, true, true)
+	return s.recoverSettlementJournalIn(ctx, peer, limit, true, true, false)
+}
+
+// RecoverSettlementJournalFenced runs a settlement journal recovery pass while
+// the primary replication fence is active and buyer/background writers have
+// drained. It skips HTTP-request grace windows (keeping in-flight hold/job
+// guards and ambiguous routed-admit grace) so pre-handoff effects settle
+// immediately without waiting for RouterBackend.TimeoutSeconds+30s.
+func (s *Server) RecoverSettlementJournalFenced(ctx context.Context, limit int) (SettlementJournalRecoverySummary, error) {
+	if s.journal == nil {
+		return SettlementJournalRecoverySummary{}, nil
+	}
+	return s.recoverSettlementJournalIn(ctx, s.journal, limit, false, false, true)
 }
 
 func (s *Server) recoverSettlementJournal(ctx context.Context, limit int, startup bool) (SettlementJournalRecoverySummary, error) {
-	return s.recoverSettlementJournalIn(ctx, s.journal, limit, startup, false)
+	return s.recoverSettlementJournalIn(ctx, s.journal, limit, startup, false, false)
 }
 
-func (s *Server) recoverSettlementJournalIn(ctx context.Context, j SettlementJournal, limit int, startup, peer bool) (SettlementJournalRecoverySummary, error) {
+func (s *Server) recoverSettlementJournalIn(ctx context.Context, j SettlementJournal, limit int, startup, peer, fenced bool) (SettlementJournalRecoverySummary, error) {
 	if limit <= 0 {
 		limit = defaultSettlementJournalRecoveryLimit
 	}
@@ -176,7 +188,7 @@ func (s *Server) recoverSettlementJournalIn(ctx context.Context, j SettlementJou
 				continue
 			}
 			if !startup {
-				if s.isRoutedHoldInFlight(rec.RoutedHoldID) || (routedGrace > 0 && now.Sub(rec.WrittenAt()) < routedGrace) {
+				if s.isRoutedHoldInFlight(rec.RoutedHoldID) || (!fenced && routedGrace > 0 && now.Sub(rec.WrittenAt()) < routedGrace) {
 					summary.Skipped++
 					continue
 				}
@@ -205,7 +217,7 @@ func (s *Server) recoverSettlementJournalIn(ctx context.Context, j SettlementJou
 				summary.Skipped++
 				continue
 			}
-		} else if !peer && grace > 0 && now.Sub(rec.WrittenAt()) < grace {
+		} else if !peer && !fenced && grace > 0 && now.Sub(rec.WrittenAt()) < grace {
 			// A dead peer's journal has no live request goroutine to race
 			// (its owner's lock is held by the caller), so peer passes
 			// re-drive young effects too.
@@ -216,7 +228,11 @@ func (s *Server) recoverSettlementJournalIn(ctx context.Context, j SettlementJou
 		result, err := s.redriveSettlementEffect(ctx, j, rec)
 		s.tallyRecovery(j, &summary, rec, result, err)
 	}
-	s.redriveRoutedOfflineAdmits(ctx, j, scan.Unsealed, offlinePaired, inFlight, limit, startup, peer, now, routedGrace, &summary)
+	offlineGrace := routedGrace
+	if fenced {
+		offlineGrace = 0
+	}
+	s.redriveRoutedOfflineAdmits(ctx, j, scan.Unsealed, offlinePaired, inFlight, limit, startup, peer, now, offlineGrace, &summary)
 	if peer {
 		// Wallet-session recovery is process-wide (database rows, not journal
 		// records) and already runs on this process's own pass.

@@ -406,6 +406,10 @@ func OpenStore(ctx context.Context, path string) (*Store, error) {
 	return s, nil
 }
 
+// ErrSchemaVersionAhead is returned when the seller marketplace DB's
+// PRAGMA user_version exceeds len(storeMigrations).
+var ErrSchemaVersionAhead = errors.New("seller marketplace DB schema version is ahead of this binary")
+
 // CheckSchemaVersionReadOnly verifies that db's PRAGMA user_version does not
 // exceed this binary's len(storeMigrations) without modifying db.
 func CheckSchemaVersionReadOnly(ctx context.Context, db *sql.DB) error {
@@ -414,7 +418,7 @@ func CheckSchemaVersionReadOnly(ctx context.Context, db *sql.DB) error {
 		return fmt.Errorf("read seller marketplace schema version: %w", err)
 	}
 	if v > len(storeMigrations) {
-		return fmt.Errorf("seller marketplace db schema version %d is newer than this build (%d)", v, len(storeMigrations))
+		return fmt.Errorf("%w: seller marketplace db schema version %d is newer than this build (%d)", ErrSchemaVersionAhead, v, len(storeMigrations))
 	}
 	return nil
 }

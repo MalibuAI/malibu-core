@@ -177,6 +177,7 @@ type Server struct {
 	demandRetention                       time.Duration
 	demandQueueMu                         sync.RWMutex
 	demandQueue                           chan storage.DemandEvent
+	demandFlushCh                         chan chan struct{}
 	demandQueueDone                       chan struct{}
 	demandQueueClosed                     bool
 	demandDroppedTotal                    atomic.Uint64
@@ -3293,6 +3294,8 @@ var gatewayRetryableByCode = map[string]bool{
 	"device_auth_failed": true, "device_auth_busy": true, "device_code_attempts_exceeded": true,
 	// Public GET /v1/speed: the Unlimited covered model is briefly unknown.
 	"speed_unavailable": true,
+	// Planned replication handover fence (SPEC-006 v0.9.166).
+	"replication_fenced": true,
 	// SPEC-056 seller API: store, vault or identity briefly unavailable, and
 	// the per-minute probe and SIWE challenge budgets.
 	"seller_auth_unavailable": true, "seller_auth_failed": true, "seller_probe_rate_limited": true,
@@ -3684,6 +3687,9 @@ var gatewayPermanentCodes = map[string]bool{
 	"api_key_generation_failed":     true,
 	"wallet_login_failed":           true,
 	"invalid_json":                  true,
+	"replication_not_primary":       true,
+	"invalid_drain_timeout":         true,
+	"replication_fence_aborted":     true,
 }
 
 func gatewayRetryable(code string) bool {
@@ -3715,6 +3721,7 @@ var gatewayRetryAfterByCode = map[string]string{
 	"plan_slots_busy":                "1",
 	"no_provider_available":          "1",
 	"request_body_timeout":           "1",
+	"replication_fenced":             "2",
 }
 
 // gatewayTransientRetryAfterSeconds is a modest, bounded backoff hint the

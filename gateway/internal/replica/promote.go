@@ -8,9 +8,12 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"sort"
 
 	_ "modernc.org/sqlite"
 )
+
+const maxMarkerFileBytes = 64 << 10
 
 // ErrUnverified means the copy still has a .unverified flag and cannot be
 // promoted until a verified sync clears it.
@@ -27,9 +30,13 @@ type PromoteOptions struct {
 	DryRun bool
 	// MinGeneration, when non-zero, ensures the promoted source's generation is
 	// at least MinGeneration (still strictly greater than marker.Generation).
+	// Must be strictly less than math.MaxUint64 so the next StartGeneration
+	// cannot overflow.
 	MinGeneration uint64
 	// CheckSchema, when non-nil, verifies the copy's schema version using a
-	// read-only handle before promotion. Any non-nil error aborts promotion.
+	// read-only handle before promotion. Any non-nil error aborts promotion and
+	// is returned verbatim so callers can distinguish ErrSchemaAhead from
+	// transient DB/context errors.
 	CheckSchema func(ctx context.Context, db *sql.DB) error
 }
 
@@ -41,6 +48,99 @@ type PromoteResult struct {
 	PreviousGeneration uint64   `json:"previous_generation"`
 	DryRun             bool     `json:"dry_run"`
 	SchemaChecked      bool     `json:"schema_checked"`
+	Recovered          bool     `json:"recovered,omitempty"`
+}
+
+// PromoteTarget describes one database in PromoteBatch.
+type PromoteTarget struct {
+	Name    string
+	DBPath  string
+	Options PromoteOptions
+}
+
+// PromoteBatchReport details which databases were promoted, failed, or left
+// untouched during PromoteBatch so operators can recover cleanly on partial
+// failure.
+type PromoteBatchReport struct {
+	Promoted  []string `json:"promoted"`
+	Failed    string   `json:"failed,omitempty"`
+	Untouched []string `json:"untouched"`
+}
+
+// PromoteBatch acquires exclusive copy locks for every target in sorted Name
+// order, runs Phase 1 preflight (DryRun: true) across all targets while holding
+// all locks, and (when dryRun is false) commits promotion across all targets
+// while still holding all locks.
+func PromoteBatch(ctx context.Context, targets []PromoteTarget, dryRun bool) ([]PromoteResult, PromoteBatchReport, error) {
+	sorted := make([]PromoteTarget, len(targets))
+	copy(sorted, targets)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].Name < sorted[j].Name })
+
+	report := PromoteBatchReport{
+		Promoted:  []string{},
+		Untouched: []string{},
+	}
+	if len(sorted) == 0 {
+		return nil, report, errors.New("replica: no databases configured")
+	}
+
+	unlocks := make([]func(), 0, len(sorted))
+	defer func() {
+		for i := len(unlocks) - 1; i >= 0; i-- {
+			unlocks[i]()
+		}
+	}()
+	for _, t := range sorted {
+		if t.DBPath == "" {
+			report.Failed = t.Name
+			return nil, report, fmt.Errorf("replica: database path is required for %s", t.Name)
+		}
+		unlock, err := lockCopy(t.DBPath)
+		if err != nil {
+			report.Failed = t.Name
+			return nil, report, fmt.Errorf("replica: lock %s (%s): %w", t.Name, t.DBPath, err)
+		}
+		unlocks = append(unlocks, unlock)
+	}
+
+	// Phase 1: preflight every target while holding all locks.
+	preflight := make([]PromoteResult, len(sorted))
+	for i, t := range sorted {
+		opts := t.Options
+		opts.DryRun = true
+		res, err := promoteUnlocked(ctx, t.DBPath, opts)
+		if err != nil {
+			report.Failed = t.Name
+			for _, rem := range sorted {
+				if rem.Name != t.Name {
+					report.Untouched = append(report.Untouched, rem.Name)
+				}
+			}
+			return nil, report, fmt.Errorf("replica: preflight %s (%s): %w", t.Name, t.DBPath, err)
+		}
+		preflight[i] = res
+	}
+	if dryRun {
+		return preflight, report, nil
+	}
+
+	// Phase 2: commit promotion across all targets while still holding all locks.
+	results := make([]PromoteResult, len(sorted))
+	for i, t := range sorted {
+		opts := t.Options
+		opts.DryRun = false
+		res, err := promoteUnlocked(ctx, t.DBPath, opts)
+		if err != nil {
+			report.Failed = t.Name
+			for j := i + 1; j < len(sorted); j++ {
+				report.Untouched = append(report.Untouched, sorted[j].Name)
+			}
+			return results[:i], report, fmt.Errorf("replica: promote %s (%s): %w", t.Name, t.DBPath, err)
+		}
+		results[i] = res
+		report.Promoted = append(report.Promoted, t.Name)
+	}
+	return results, report, nil
 }
 
 // Promote turns a verified standby copy at dbPath into a primary database
@@ -48,28 +148,36 @@ type PromoteResult struct {
 //   - dbPath and dbPath+".replica" exist as regular files (not symlinks);
 //   - the marker records a known identity with an empty Refused field;
 //   - dbPath+".unverified" is absent;
-//   - dbPath+".replica-source" does not already exist;
-//   - PRAGMA application_id in the copy equals marker.Epoch; and
+//   - dbPath+".replica-source" either does not exist, or matches the marker's
+//     ID/Epoch with a strictly higher generation (crash-recovery completion);
+//   - PRAGMA application_id in the copy equals marker.Epoch (positive 31-bit);
+//   - Generation headroom exists for both promotion and the next StartGeneration;
 //   - opts.CheckSchema (if provided) accepts the copy's schema version.
 //
 // When opts.DryRun is false, Promote atomically writes dbPath+".replica-source"
-// with a bumped Generation (keeping Epoch equal to PRAGMA application_id so the
-// next StartGeneration preserves the database ID), removes dbPath+".replica",
-// and fsyncs the parent directory.
+// with mode 0600 and a bumped Generation (keeping Epoch equal to PRAGMA
+// application_id so the next StartGeneration preserves the database ID),
+// removes dbPath+".replica", and fsyncs the parent directory.
 func Promote(ctx context.Context, dbPath string, opts PromoteOptions) (PromoteResult, error) {
-	var res PromoteResult
 	if dbPath == "" {
-		return res, errors.New("replica: database path is required")
+		return PromoteResult{}, errors.New("replica: database path is required")
 	}
+	unlock, err := lockCopy(dbPath)
+	if err != nil {
+		return PromoteResult{}, err
+	}
+	defer unlock()
+	return promoteUnlocked(ctx, dbPath, opts)
+}
+
+func promoteUnlocked(ctx context.Context, dbPath string, opts PromoteOptions) (PromoteResult, error) {
+	var res PromoteResult
 	res.DBPath = dbPath
 	res.DryRun = opts.DryRun
 
-	unlock, err := lockCopy(dbPath)
-	if err != nil {
-		return res, err
+	if opts.MinGeneration >= math.MaxUint64 {
+		return res, errors.New("replica: min generation must be less than math.MaxUint64")
 	}
-	defer unlock()
-
 	if err := requireRegularFile(dbPath); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return res, fmt.Errorf("%w: database file %s missing", ErrNotReplica, dbPath)
@@ -77,14 +185,11 @@ func Promote(ctx context.Context, dbPath string, opts PromoteOptions) (PromoteRe
 		return res, err
 	}
 	markerPath := dbPath + MarkerSuffix
-	if err := requireRegularFile(markerPath); err != nil {
+	raw, err := openAndReadRegular(markerPath, maxMarkerFileBytes, 0)
+	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return res, fmt.Errorf("%w: marker %s missing", ErrNotReplica, markerPath)
 		}
-		return res, err
-	}
-	raw, err := os.ReadFile(markerPath)
-	if err != nil {
 		return res, err
 	}
 	rec, id, known, err := parseRecord(raw)
@@ -103,9 +208,30 @@ func Promote(ctx context.Context, dbPath string, opts PromoteOptions) (PromoteRe
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return res, err
 	}
+
+	// Refuse generation values that would leave no room for StartGeneration's
+	// subsequent id.Generation++ (which would wrap to 0 and corrupt identity).
+	if id.Generation >= math.MaxUint64-1 {
+		return res, errors.New("replica: marker generation overflow")
+	}
+
 	sourcePath := dbPath + IdentitySuffix
+	recoveringDualMarker := false
+	var existingSource Identity
 	if _, err := os.Lstat(sourcePath); err == nil {
-		return res, fmt.Errorf("replica: source identity file %s already exists", sourcePath)
+		srcRaw, rerr := openAndReadRegular(sourcePath, maxMarkerFileBytes, 0)
+		if rerr != nil {
+			return res, fmt.Errorf("replica: existing source identity %s unreadable: %w", sourcePath, rerr)
+		}
+		srcID, srcKnown, perr := parseIdentity(srcRaw)
+		if perr != nil || !srcKnown {
+			return res, fmt.Errorf("replica: source identity file %s already exists (unreadable: %v)", sourcePath, perr)
+		}
+		if srcID.ID != id.ID || srcID.Epoch != id.Epoch || srcID.Generation <= id.Generation || srcID.Generation < opts.MinGeneration || srcID.Generation >= math.MaxUint64 {
+			return res, fmt.Errorf("replica: source identity file %s already exists and does not match pending promotion of %s", sourcePath, markerPath)
+		}
+		recoveringDualMarker = true
+		existingSource = srcID
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return res, err
 	}
@@ -121,35 +247,33 @@ func Promote(ctx context.Context, dbPath string, opts PromoteOptions) (PromoteRe
 	if err := db.QueryRowContext(ctx, `PRAGMA application_id`).Scan(&appID); err != nil {
 		return res, fmt.Errorf("replica: read copy application_id: %w", err)
 	}
-	if uint32(appID) != id.Epoch {
-		return res, fmt.Errorf("replica: copy epoch %d does not match marker epoch %d", uint32(appID), id.Epoch)
+	if appID <= 0 || appID > math.MaxInt32 || uint32(appID) != id.Epoch {
+		return res, fmt.Errorf("replica: copy epoch %d does not match marker epoch %d", appID, id.Epoch)
 	}
 	if opts.CheckSchema != nil {
 		if err := opts.CheckSchema(ctx, db); err != nil {
-			if errors.Is(err, ErrSchemaAhead) {
-				return res, err
-			}
-			return res, fmt.Errorf("%w: %v", ErrSchemaAhead, err)
+			return res, err
 		}
 		res.SchemaChecked = true
 	}
 	_ = db.Close()
 
-	if id.Generation == math.MaxUint64 {
-		return res, errors.New("replica: marker generation overflow")
-	}
-	nextGen := id.Generation + 1
-	if opts.MinGeneration > nextGen {
-		nextGen = opts.MinGeneration
-	}
-	promoted := Identity{
-		ID:         id.ID,
-		Generation: nextGen,
-		Epoch:      id.Epoch,
+	promoted := existingSource
+	if !recoveringDualMarker {
+		nextGen := id.Generation + 1
+		if opts.MinGeneration > nextGen {
+			nextGen = opts.MinGeneration
+		}
+		promoted = Identity{
+			ID:         id.ID,
+			Generation: nextGen,
+			Epoch:      id.Epoch,
+		}
 	}
 	res.Identity = promoted
 	res.IDHex = encodeIdentityHex(promoted.ID)
 	res.PreviousGeneration = id.Generation
+	res.Recovered = recoveringDualMarker
 
 	if opts.DryRun {
 		return res, nil
@@ -157,12 +281,14 @@ func Promote(ctx context.Context, dbPath string, opts PromoteOptions) (PromoteRe
 
 	// Write .replica-source first with mode 0600, then remove .replica and
 	// fsync the directory. If removal fails after writing .replica-source,
-	// refuse-on-existing prevents blind overwrite and an operator can inspect.
-	if err := writeFileAtomicMode(sourcePath, encodeIdentity(promoted, true), 0o600); err != nil {
-		return res, fmt.Errorf("replica: write source identity: %w", err)
+	// re-running Promote completes removal idempotently when ID/Epoch/Gen match.
+	if !recoveringDualMarker {
+		if err := writeFileAtomicMode(sourcePath, encodeIdentity(promoted, true), 0o600); err != nil {
+			return res, fmt.Errorf("replica: write source identity: %w", err)
+		}
 	}
 	if err := os.Remove(markerPath); err != nil {
-		return res, fmt.Errorf("replica: remove standby marker: %w", err)
+		return res, fmt.Errorf("replica: remove standby marker (source identity %s is written; re-run -promote to finish cleanup): %w", sourcePath, err)
 	}
 	if err := syncDirNoFollow(filepath.Dir(dbPath)); err != nil {
 		return res, fmt.Errorf("replica: fsync database dir: %w", err)

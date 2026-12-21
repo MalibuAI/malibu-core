@@ -1484,6 +1484,11 @@ func (s *Server) RunVideoPoller(ctx context.Context) {
 // PollVideoJobsOnce claims due jobs and advances each one step, a few at a
 // time. It returns how many jobs it claimed.
 func (s *Server) PollVideoJobsOnce(ctx context.Context) int {
+	leave, ok := s.EnterBackgroundWriter()
+	if !ok {
+		return 0
+	}
+	defer leave()
 	vs, ok := s.videoStore()
 	if !ok {
 		return 0

@@ -27,7 +27,7 @@ var supportVisitorPrunePause = 100 * time.Millisecond
 // runSupportVisitorPruner deletes anonymous web chat threads that were never
 // claimed by an account and have not been updated for retention_days, so
 // public chat cannot grow the database without bound.
-func runSupportVisitorPruner(ctx context.Context, store supportVisitorPruner, cfg config.SupportConfig, interval time.Duration) {
+func runSupportVisitorPruner(ctx context.Context, store supportVisitorPruner, cfg config.SupportConfig, interval time.Duration, guard ...func() (func(), bool)) {
 	days := cfg.VisitorRetentionDays
 	if days <= 0 {
 		days = config.DefaultSupportVisitorRetentionDays
@@ -35,7 +35,18 @@ func runSupportVisitorPruner(ctx context.Context, store supportVisitorPruner, cf
 	if interval <= 0 {
 		interval = time.Hour
 	}
+	var enter func() (func(), bool)
+	if len(guard) > 0 {
+		enter = guard[0]
+	}
 	prune := func() {
+		if enter != nil {
+			leave, ok := enter()
+			if !ok {
+				return
+			}
+			defer leave()
+		}
 		now := time.Now().UTC()
 		cutoff := now.Add(-time.Duration(days) * 24 * time.Hour)
 		humanCutoff := now.Add(-time.Duration(days*supportVisitorHumanRetentionFactor) * 24 * time.Hour)

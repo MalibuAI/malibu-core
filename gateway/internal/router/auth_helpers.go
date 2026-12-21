@@ -124,6 +124,9 @@ func (s *Server) hasActiveWalletSession(ctx context.Context, bearer string) bool
 }
 
 func (s *Server) shouldPersistInternalHeaderAudit(r *http.Request) bool {
+	if s.ReplicationFenced() {
+		return false
+	}
 	if strings.HasPrefix(r.URL.Path, "/admin/") {
 		return operatorBearerAuthorized(r.Header, s.cfg.Coordinator.OperatorKey)
 	}

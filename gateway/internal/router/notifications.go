@@ -54,12 +54,12 @@ func (s *Server) backfillIdentityEmail(ctx context.Context, provider string, ide
 }
 
 // notificationsPaused reports whether buyers are shut out (all-public kill
-// switch or buyer hold), when no refill email should go out.
+// switch, buyer hold, or replication fence), when no refill email should go out.
 func (s *Server) notificationsPaused() bool {
 	s.mu.RLock()
 	allPublic := s.cfg.KillSwitch.AllPublicAPI
 	s.mu.RUnlock()
-	return allPublic || s.buyerHoldActive()
+	return allPublic || s.buyerHoldActive() || s.ReplicationFenced()
 }
 
 // accountHasPaidFunding asks the coordinator whether the account ever paid

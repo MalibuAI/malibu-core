@@ -4,10 +4,14 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"slices"
+	"strings"
+	"time"
 
 	"github.com/augstar/macprovider-gateway/internal/config"
 	"github.com/augstar/macprovider-gateway/internal/replica"
@@ -15,11 +19,15 @@ import (
 	"github.com/augstar/macprovider-gateway/internal/storage/sqlite"
 )
 
+const manifestFetchTimeout = 15 * time.Second
+
 // promoteSummary is emitted as JSON on stdout by -promote and -promote-dry-run.
 type promoteSummary struct {
 	OK        bool                             `json:"ok"`
 	DryRun    bool                             `json:"dry_run"`
 	Databases map[string]replica.PromoteResult `json:"databases"`
+	Report    *replica.PromoteBatchReport      `json:"report,omitempty"`
+	Error     string                           `json:"error,omitempty"`
 }
 
 // syncFinalSummary is emitted as JSON on stdout by -sync-final.
@@ -32,18 +40,31 @@ type syncFinalSummary struct {
 func schemaCheckerForDB(name string) func(context.Context, *sql.DB) error {
 	switch name {
 	case "gateway":
-		return sqlite.CheckSchemaVersionReadOnly
+		return func(ctx context.Context, db *sql.DB) error {
+			err := sqlite.CheckSchemaVersionReadOnly(ctx, db)
+			if errors.Is(err, sqlite.ErrSchemaVersionAhead) {
+				return fmt.Errorf("%w: %v", replica.ErrSchemaAhead, err)
+			}
+			return err
+		}
 	case "seller":
-		return sellermarket.CheckSchemaVersionReadOnly
+		return func(ctx context.Context, db *sql.DB) error {
+			err := sellermarket.CheckSchemaVersionReadOnly(ctx, db)
+			if errors.Is(err, sellermarket.ErrSchemaVersionAhead) {
+				return fmt.Errorf("%w: %v", replica.ErrSchemaAhead, err)
+			}
+			return err
+		}
 	default:
 		return nil
 	}
 }
 
 // runPromote promotes all configured standby replica databases to primary
-// database identities after preflighting every database with DryRun: true.
+// database identities while holding copy locks across both preflight and commit.
+// Operators must stop the standby follower before invoking -promote.
 func runPromote(ctx context.Context, configPath string, getenv func(string) string, dryRun bool, minGen uint64, stdout, stderr io.Writer) int {
-	if role := getenv(envReplicationRole); role == rolePrimary {
+	if role := strings.TrimSpace(getenv(envReplicationRole)); strings.EqualFold(role, rolePrimary) {
 		fmt.Fprintf(stderr, "promote refused: %s=%s (cannot promote a primary)\n", envReplicationRole, role)
 		return exitFailed
 	}
@@ -57,63 +78,75 @@ func runPromote(ctx context.Context, configPath string, getenv func(string) stri
 		fmt.Fprintf(stderr, "promote: %v\n", err)
 		return exitFailed
 	}
-	return runPromoteDBs(ctx, dbs, dryRun, minGen, stdout, stderr)
+	caddyDataDir := strings.TrimSpace(getenv(envCaddyDataDir))
+	return runPromoteDBsWithCerts(ctx, dbs, caddyDataDir, dryRun, minGen, stdout, stderr)
 }
 
 func runPromoteDBs(ctx context.Context, dbs map[string]string, dryRun bool, minGen uint64, stdout, stderr io.Writer) int {
+	return runPromoteDBsWithCerts(ctx, dbs, "", dryRun, minGen, stdout, stderr)
+}
+
+func runPromoteDBsWithCerts(ctx context.Context, dbs map[string]string, caddyDataDir string, dryRun bool, minGen uint64, stdout, stderr io.Writer) int {
 	names := sortedMapKeys(dbs)
 	if len(names) == 0 {
 		fmt.Fprintln(stderr, "promote: no databases configured")
 		return exitFailed
 	}
-	// Phase 1: preflight every configured database before mutating any file.
-	preflight := make(map[string]replica.PromoteResult, len(names))
+	targets := make([]replica.PromoteTarget, 0, len(names))
 	for _, name := range names {
-		res, err := replica.Promote(ctx, dbs[name], replica.PromoteOptions{
-			DryRun:        true,
-			MinGeneration: minGen,
-			CheckSchema:   schemaCheckerForDB(name),
+		targets = append(targets, replica.PromoteTarget{
+			Name:   name,
+			DBPath: dbs[name],
+			Options: replica.PromoteOptions{
+				MinGeneration: minGen,
+				CheckSchema:   schemaCheckerForDB(name),
+			},
 		})
-		if err != nil {
-			fmt.Fprintf(stderr, "promote preflight failed for %s (%s): %v\n", name, dbs[name], err)
+	}
+	results, report, err := replica.PromoteBatch(ctx, targets, dryRun)
+	outMap := make(map[string]replica.PromoteResult, len(results))
+	for i, r := range results {
+		if i < len(names) {
+			outMap[names[i]] = r
+		}
+	}
+	if err != nil {
+		fmt.Fprintf(stderr, "promote failed: %v\n", err)
+		if !dryRun && (len(report.Promoted) > 0 || report.Failed != "") {
+			if encErr := json.NewEncoder(stdout).Encode(promoteSummary{
+				OK:        false,
+				DryRun:    dryRun,
+				Databases: outMap,
+				Report:    &report,
+				Error:     err.Error(),
+			}); encErr != nil {
+				fmt.Fprintf(stderr, "promote: write failure summary: %v\n", encErr)
+			}
+		}
+		return exitFailed
+	}
+	if !dryRun && caddyDataDir != "" {
+		if err := replica.RecoverCertsSwap(caddyDataDir); err != nil {
+			fmt.Fprintf(stderr, "promote: recover certs swap dirs failed: %v\n", err)
 			return exitFailed
 		}
-		preflight[name] = res
 	}
-	if dryRun {
-		_ = json.NewEncoder(stdout).Encode(promoteSummary{
-			OK:        true,
-			DryRun:    true,
-			Databases: preflight,
-		})
-		return 0
-	}
-	// Phase 2: commit promotion for every configured database.
-	results := make(map[string]replica.PromoteResult, len(names))
-	for _, name := range names {
-		res, err := replica.Promote(ctx, dbs[name], replica.PromoteOptions{
-			DryRun:        false,
-			MinGeneration: minGen,
-			CheckSchema:   schemaCheckerForDB(name),
-		})
-		if err != nil {
-			fmt.Fprintf(stderr, "promote failed for %s (%s): %v\n", name, dbs[name], err)
-			return exitFailed
-		}
-		results[name] = res
-	}
-	_ = json.NewEncoder(stdout).Encode(promoteSummary{
+	if err := json.NewEncoder(stdout).Encode(promoteSummary{
 		OK:        true,
-		DryRun:    false,
-		Databases: results,
-	})
+		DryRun:    dryRun,
+		Databases: outMap,
+	}); err != nil {
+		fmt.Fprintf(stderr, "promote: write summary: %v\n", err)
+		return exitFailed
+	}
 	return 0
 }
 
 // runSyncFinal verifies that the remote primary is fenced and fully drained
 // (fenced == true, in_flight == 0, journal_pending == 0), then performs one
 // final verified replication pass for every configured database (and C1 certs
-// when configured) and confirms no .unverified marker remains.
+// when configured), re-verifying the manifest after each pass so an unfence or
+// primary restart mid-sync fails closed.
 func runSyncFinal(ctx context.Context, configPath string, getenv func(string) string, stdout, stderr io.Writer) int {
 	cfg, err := config.Load(configPath)
 	if err != nil {
@@ -141,6 +174,61 @@ func runSyncFinal(ctx context.Context, configPath string, getenv func(string) st
 	return runSyncFinalWithOpts(ctx, repl, dbs, stdout, stderr)
 }
 
+func fetchAndVerifyFencedManifest(
+	ctx context.Context,
+	client *http.Client,
+	peerURL string,
+	names []string,
+	wantCerts bool,
+	initialGens map[string]string,
+	phase string,
+	stderr io.Writer,
+) (replica.DatabasesManifest, bool) {
+	mCtx, cancel := context.WithTimeout(ctx, manifestFetchTimeout)
+	defer cancel()
+	manifest, err := replica.FetchDatabasesManifest(mCtx, client, peerURL)
+	if err != nil {
+		fmt.Fprintf(stderr, "sync-final: fetch primary manifest (%s): %v\n", phase, err)
+		return manifest, false
+	}
+	if !manifest.Fenced {
+		fmt.Fprintf(stderr, "sync-final refused (%s): primary is not fenced/drained\n", phase)
+		return manifest, false
+	}
+	if manifest.InFlight != 0 {
+		fmt.Fprintf(stderr, "sync-final refused (%s): primary still has %d in-flight requests/writers\n", phase, manifest.InFlight)
+		return manifest, false
+	}
+	if manifest.JournalPending != 0 {
+		fmt.Fprintf(stderr, "sync-final refused (%s): primary still has %d pending/unhealthy settlement journal effects\n", phase, manifest.JournalPending)
+		return manifest, false
+	}
+	if !slices.Equal(manifest.Configured, names) {
+		fmt.Fprintf(stderr, "sync-final refused (%s): configured database mismatch (primary=%v standby=%v)\n", phase, manifest.Configured, names)
+		return manifest, false
+	}
+	for _, name := range names {
+		if !slices.Contains(manifest.Databases, name) {
+			fmt.Fprintf(stderr, "sync-final refused (%s): primary is not serving configured database %q\n", phase, name)
+			return manifest, false
+		}
+	}
+	if manifest.CertsEnabled != wantCerts {
+		fmt.Fprintf(stderr, "sync-final refused (%s): certs parity mismatch (primary=%v standby=%v)\n", phase, manifest.CertsEnabled, wantCerts)
+		return manifest, false
+	}
+	if initialGens != nil {
+		for _, name := range names {
+			if manifest.Generations[name] != initialGens[name] {
+				fmt.Fprintf(stderr, "sync-final refused (%s): primary generation changed for %q (%q -> %q)\n",
+					phase, name, initialGens[name], manifest.Generations[name])
+				return manifest, false
+			}
+		}
+	}
+	return manifest, true
+}
+
 func runSyncFinalWithOpts(ctx context.Context, repl replicationOptions, dbs map[string]string, stdout, stderr io.Writer) int {
 	id, err := repl.peerIdentity()
 	if err != nil {
@@ -148,30 +236,18 @@ func runSyncFinalWithOpts(ctx context.Context, repl replicationOptions, dbs map[
 		return exitFailed
 	}
 	client := id.Client(replicaPassTimeout)
-	manifest, err := replica.FetchDatabasesManifest(ctx, client, repl.PeerURL)
-	if err != nil {
-		fmt.Fprintf(stderr, "sync-final: fetch primary manifest: %v\n", err)
-		return exitFailed
-	}
-	if !manifest.Fenced {
-		fmt.Fprintln(stderr, "sync-final refused: primary is not fenced")
-		return exitFailed
-	}
-	if manifest.InFlight != 0 {
-		fmt.Fprintf(stderr, "sync-final refused: primary still has %d in-flight buyer requests\n", manifest.InFlight)
-		return exitFailed
-	}
-	if manifest.JournalPending != 0 {
-		fmt.Fprintf(stderr, "sync-final refused: primary still has %d pending settlement journal effects\n", manifest.JournalPending)
-		return exitFailed
-	}
 	names := sortedMapKeys(dbs)
-	for _, name := range names {
-		if !slices.Contains(manifest.Databases, name) {
-			fmt.Fprintf(stderr, "sync-final refused: primary is not serving configured database %q\n", name)
-			return exitFailed
-		}
+	wantCerts := repl.CaddyDataDir != ""
+
+	initialManifest, ok := fetchAndVerifyFencedManifest(ctx, client, repl.PeerURL, names, wantCerts, nil, "pre-sync", stderr)
+	if !ok {
+		return exitFailed
 	}
+	initialGens := make(map[string]string, len(names))
+	for _, name := range names {
+		initialGens[name] = initialManifest.Generations[name]
+	}
+
 	summary := syncFinalSummary{
 		OK:        true,
 		Databases: make(map[string]replica.Stats, len(names)),
@@ -197,17 +273,16 @@ func runSyncFinalWithOpts(ctx context.Context, repl replicationOptions, dbs map[
 		if _, err := os.Lstat(dbs[name] + replica.UnverifiedSuffix); err == nil {
 			fmt.Fprintf(stderr, "sync-final: %s still marked unverified after final pass\n", name)
 			return exitFailed
-		} else if !os.IsNotExist(err) {
+		} else if !errors.Is(err, os.ErrNotExist) {
 			fmt.Fprintf(stderr, "sync-final: stat unverified flag for %s: %v\n", name, err)
+			return exitFailed
+		}
+		if _, ok := fetchAndVerifyFencedManifest(ctx, client, repl.PeerURL, names, wantCerts, initialGens, "post-"+name, stderr); !ok {
 			return exitFailed
 		}
 		summary.Databases[name] = st
 	}
-	if repl.CaddyDataDir != "" {
-		if !manifest.CertsEnabled {
-			fmt.Fprintln(stderr, "sync-final refused: standby expects C1 certs but primary has certs disabled")
-			return exitFailed
-		}
+	if wantCerts {
 		certCtx, cancel := context.WithTimeout(ctx, replicaPassTimeout)
 		cst, err := replica.SyncCertsOnce(certCtx, client, repl.PeerURL, repl.CaddyDataDir)
 		cancel()
@@ -215,8 +290,14 @@ func runSyncFinalWithOpts(ctx context.Context, repl replicationOptions, dbs map[
 			fmt.Fprintf(stderr, "sync-final: cert sync failed: %v\n", err)
 			return exitFailed
 		}
+		if _, ok := fetchAndVerifyFencedManifest(ctx, client, repl.PeerURL, names, wantCerts, initialGens, "post-certs", stderr); !ok {
+			return exitFailed
+		}
 		summary.Certs = &cst
 	}
-	_ = json.NewEncoder(stdout).Encode(summary)
+	if err := json.NewEncoder(stdout).Encode(summary); err != nil {
+		fmt.Fprintf(stderr, "sync-final: write summary: %v\n", err)
+		return exitFailed
+	}
 	return 0
 }

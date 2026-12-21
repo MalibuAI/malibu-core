@@ -243,21 +243,23 @@ func (s *stallWriter) Write(p []byte) (int, error) {
 // PeerStatus reports the primary's live handoff/fence state over the peer
 // channel so a standby running -sync-final can verify the primary is quiet.
 type PeerStatus struct {
-	Fenced         bool  `json:"fenced,omitempty"`
-	InFlight       int   `json:"in_flight,omitempty"`
-	JournalPending int64 `json:"journal_pending,omitempty"`
+	Fenced         bool              `json:"fenced"`
+	InFlight       int               `json:"in_flight"`
+	JournalPending int64             `json:"journal_pending"`
+	Generations    map[string]string `json:"generations,omitempty"`
 }
 
 // DatabasesManifest is returned by GET /peer/v1/databases so a standby can
 // distinguish a config mismatch from a database the primary failed to open.
 type DatabasesManifest struct {
-	Version        int      `json:"v"`
-	Databases      []string `json:"databases"`
-	Configured     []string `json:"configured"`
-	CertsEnabled   bool     `json:"certs_enabled"`
-	Fenced         bool     `json:"fenced,omitempty"`
-	InFlight       int      `json:"in_flight,omitempty"`
-	JournalPending int64    `json:"journal_pending,omitempty"`
+	Version        int               `json:"v"`
+	Databases      []string          `json:"databases"`
+	Configured     []string          `json:"configured"`
+	CertsEnabled   bool              `json:"certs_enabled"`
+	Fenced         bool              `json:"fenced"`
+	InFlight       int               `json:"in_flight"`
+	JournalPending int64             `json:"journal_pending"`
+	Generations    map[string]string `json:"generations,omitempty"`
 }
 
 // HandlerOptions configures optional peer endpoints served alongside sync.
@@ -340,6 +342,9 @@ func Handler(sources map[string]*Source, opts ...HandlerOptions) http.Handler {
 			m.Fenced = st.Fenced
 			m.InFlight = st.InFlight
 			m.JournalPending = st.JournalPending
+			if len(st.Generations) > 0 {
+				m.Generations = st.Generations
+			}
 		}
 		_ = json.NewEncoder(w).Encode(m)
 	})

@@ -343,6 +343,11 @@ func (s *Server) StartSellerReportWorker(ctx context.Context, sm *SellerMarket) 
 			sm.reportWork.wg.Add(1)
 			func() {
 				defer sm.reportWork.wg.Done()
+				leave, ok := s.EnterBackgroundWriter()
+				if !ok {
+					return
+				}
+				defer leave()
 				defer recoverSellerReport("worker")
 				wctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 				defer cancel()

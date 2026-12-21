@@ -8,9 +8,13 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"fmt"
+	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestPromoteHappyPathAndNextStartGeneration(t *testing.T) {
@@ -20,14 +24,13 @@ func TestPromoteHappyPathAndNextStartGeneration(t *testing.T) {
 	if !st.Verified {
 		t.Fatalf("initial sync failed: %+v", st)
 	}
-	// Release follower DB handles before promoting.
 	res, err := Promote(context.Background(), h.dstPath, PromoteOptions{
 		CheckSchema: func(ctx context.Context, db *sql.DB) error { return nil },
 	})
 	if err != nil {
 		t.Fatalf("Promote failed: %v", err)
 	}
-	if res.DryRun || !res.SchemaChecked {
+	if res.DryRun || !res.SchemaChecked || res.Recovered {
 		t.Fatalf("unexpected Promote result: %+v", res)
 	}
 	if res.Identity.ID != h.sid.ID || res.Identity.Epoch != h.sid.Epoch {
@@ -46,7 +49,6 @@ func TestPromoteHappyPathAndNextStartGeneration(t *testing.T) {
 	if fi.Mode().Perm() != 0o600 {
 		t.Fatalf("expected .replica-source mode 0600, got %04o", fi.Mode().Perm())
 	}
-	// Next StartGeneration on the promoted copy must preserve ID and bump generation.
 	next, renewed, err := StartGeneration(context.Background(), h.dstPath)
 	if err != nil {
 		t.Fatalf("StartGeneration after Promote failed: %v", err)
@@ -79,6 +81,27 @@ func TestPromoteDryRunAndMinGeneration(t *testing.T) {
 	}
 	if _, err := os.Lstat(h.dstPath + IdentitySuffix); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("dry-run created .replica-source: %v", err)
+	}
+}
+
+func TestPromoteDualMarkerCrashRecovery(t *testing.T) {
+	h := newHarness(t, 8)
+	fill(t, h.src, 50, 100)
+	h.sync(t)
+
+	pending := h.sid
+	pending.Generation++
+	check(t, writeFileAtomicMode(h.dstPath+IdentitySuffix, encodeIdentity(pending, true), 0o600))
+
+	res, err := Promote(context.Background(), h.dstPath, PromoteOptions{})
+	if err != nil {
+		t.Fatalf("expected crash-recovery completion, got %v", err)
+	}
+	if !res.Recovered || res.Identity != pending {
+		t.Fatalf("unexpected recovery result: %+v", res)
+	}
+	if _, err := os.Lstat(h.dstPath + MarkerSuffix); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected .replica removed after recovery, got %v", err)
 	}
 }
 
@@ -125,13 +148,28 @@ func TestPromoteRefusesUnsafeStates(t *testing.T) {
 		}
 	})
 
-	t.Run("existing source identity", func(t *testing.T) {
+	t.Run("mismatched existing source identity", func(t *testing.T) {
 		h := newHarness(t, 8)
 		fill(t, h.src, 50, 100)
 		h.sync(t)
 		check(t, writeFileAtomic(h.dstPath+IdentitySuffix, encodeIdentity(h.sid, true)))
 		if _, err := Promote(ctx, h.dstPath, PromoteOptions{}); err == nil {
-			t.Fatal("expected error when .replica-source already exists")
+			t.Fatal("expected error when .replica-source generation is not ahead of marker")
+		}
+	})
+
+	t.Run("generation overflow headroom", func(t *testing.T) {
+		h := newHarness(t, 8)
+		fill(t, h.src, 50, 100)
+		h.sync(t)
+		nearMax := h.sid
+		nearMax.Generation = math.MaxUint64 - 1
+		check(t, writeFileAtomic(h.dstPath+MarkerSuffix, encodeRecord(record{}, nearMax, true)))
+		if _, err := Promote(ctx, h.dstPath, PromoteOptions{}); err == nil {
+			t.Fatal("expected error when marker generation lacks StartGeneration headroom")
+		}
+		if _, err := Promote(ctx, h.dstPath, PromoteOptions{MinGeneration: math.MaxUint64}); err == nil {
+			t.Fatal("expected error when MinGeneration == math.MaxUint64")
 		}
 	})
 
@@ -147,17 +185,46 @@ func TestPromoteRefusesUnsafeStates(t *testing.T) {
 		}
 	})
 
+	t.Run("negative application_id", func(t *testing.T) {
+		h := newHarness(t, 8)
+		fill(t, h.src, 50, 100)
+		h.sync(t)
+		db, err := sql.Open("sqlite", "file:"+h.dstPath+"?mode=rw")
+		check(t, err)
+		_, err = db.Exec(`PRAGMA application_id = -1`)
+		_ = db.Close()
+		check(t, err)
+		if _, err := Promote(ctx, h.dstPath, PromoteOptions{}); err == nil {
+			t.Fatal("expected error on negative application_id")
+		}
+	})
+
 	t.Run("schema ahead", func(t *testing.T) {
 		h := newHarness(t, 8)
 		fill(t, h.src, 50, 100)
 		h.sync(t)
 		_, err := Promote(ctx, h.dstPath, PromoteOptions{
 			CheckSchema: func(ctx context.Context, db *sql.DB) error {
-				return errors.New("version 99 > max 20")
+				return fmt.Errorf("%w: version 99 > max 20", ErrSchemaAhead)
 			},
 		})
 		if !errors.Is(err, ErrSchemaAhead) {
 			t.Fatalf("expected ErrSchemaAhead, got %v", err)
+		}
+	})
+
+	t.Run("non-schema-ahead error preserved", func(t *testing.T) {
+		h := newHarness(t, 8)
+		fill(t, h.src, 50, 100)
+		h.sync(t)
+		sentinel := errors.New("io error")
+		_, err := Promote(ctx, h.dstPath, PromoteOptions{
+			CheckSchema: func(ctx context.Context, db *sql.DB) error {
+				return sentinel
+			},
+		})
+		if errors.Is(err, ErrSchemaAhead) || !errors.Is(err, sentinel) {
+			t.Fatalf("expected sentinel without ErrSchemaAhead, got %v", err)
 		}
 	})
 
@@ -187,6 +254,53 @@ func TestPromoteRefusesUnsafeStates(t *testing.T) {
 			t.Fatal("expected symlink marker rejection")
 		}
 	})
+
+	t.Run("symlink db rejected", func(t *testing.T) {
+		h := newHarness(t, 8)
+		fill(t, h.src, 50, 100)
+		h.sync(t)
+		realDB := filepath.Join(t.TempDir(), "real.db")
+		data, err := os.ReadFile(h.dstPath)
+		check(t, err)
+		check(t, os.WriteFile(realDB, data, 0o600))
+		check(t, os.Remove(h.dstPath))
+		check(t, os.Symlink(realDB, h.dstPath))
+		if _, err := Promote(ctx, h.dstPath, PromoteOptions{}); err == nil {
+			t.Fatal("expected symlink db rejection")
+		}
+	})
+}
+
+func TestReadOnlyDSNEscapesURIChars(t *testing.T) {
+	dsn := readOnlyDSN("/tmp/a?mode=rwc#frag%25.db")
+	if strings.Contains(dsn, "?mode=rwc") || strings.Contains(dsn, "#frag") {
+		t.Fatalf("unescaped URI chars in DSN: %s", dsn)
+	}
+	if !strings.Contains(dsn, "mode=ro") || !strings.Contains(dsn, "query_only") {
+		t.Fatalf("expected mode=ro and query_only(1) in DSN: %s", dsn)
+	}
+}
+
+func TestPromoteBatchHoldsLocksAndReportsFailure(t *testing.T) {
+	h1 := newHarness(t, 8)
+	fill(t, h1.src, 50, 100)
+	h1.sync(t)
+	h2 := newHarness(t, 8)
+	fill(t, h2.src, 50, 100)
+	h2.sync(t)
+
+	// Hold lock on h2 -> PromoteBatch must fail before promoting h1.
+	unlock, err := lockCopy(h2.dstPath)
+	check(t, err)
+	defer unlock()
+
+	_, report, err := PromoteBatch(context.Background(), []PromoteTarget{
+		{Name: "gateway", DBPath: h1.dstPath},
+		{Name: "seller", DBPath: h2.dstPath},
+	}, false)
+	if !errors.Is(err, ErrBusy) || report.Failed != "seller" || len(report.Promoted) != 0 {
+		t.Fatalf("unexpected PromoteBatch failure: err=%v report=%+v", err, report)
+	}
 }
 
 func TestFencedSourceBypassesHashRest(t *testing.T) {
@@ -202,12 +316,9 @@ func TestFencedSourceBypassesHashRest(t *testing.T) {
 	_, err = h.src.Exec(`UPDATE a SET x = randomblob(300) WHERE id = 1`)
 	check(t, err)
 
-	// Unfenced: rejected by HashRest cooldown.
 	if _, err := h.follower.SyncOnce(context.Background()); !errors.Is(err, ErrCoolingDown) {
 		t.Fatalf("expected ErrCoolingDown while unfenced, got %v", err)
 	}
-
-	// Fenced: bypasses HashRest immediately and completes cleanly.
 	h.source.SetFenced(true)
 	if !h.source.IsFenced() {
 		t.Fatal("expected IsFenced=true")
@@ -219,7 +330,7 @@ func TestFencedSourceBypassesHashRest(t *testing.T) {
 	h.assertEqual(t)
 }
 
-func TestInstallCertBundlePairAtomicSwapAndRecovery(t *testing.T) {
+func TestInstallCertBundlePairAtomicSwapLockAndRecovery(t *testing.T) {
 	root := t.TempDir()
 	makeFile := func(rel string, content []byte) CertFile {
 		sum := sha256.Sum256(content)
@@ -246,7 +357,29 @@ func TestInstallCertBundlePairAtomicSwapAndRecovery(t *testing.T) {
 	if err != nil || !stSame.Verified || stSame.Updated != 0 || stSame.Pruned != 0 {
 		t.Fatalf("no-op reinstall unexpected: st=%+v err=%v", stSame, err)
 	}
-	// Rotate to v2 under a different issuer subdir; v1 files must be pruned atomically.
+
+	// Loose dir mode triggers swap back to 0700.
+	issuerDir := filepath.Join(root, "caddy/certificates/acme")
+	check(t, os.Chmod(issuerDir, 0o755))
+	stMode, err := InstallCertBundle(root, b1)
+	if err != nil || !stMode.Verified {
+		t.Fatalf("dir mode repair failed: st=%+v err=%v", stMode, err)
+	}
+	fi, err := os.Lstat(issuerDir)
+	check(t, err)
+	if fi.Mode().Perm() != 0o700 {
+		t.Fatalf("expected repaired dir mode 0700, got %04o", fi.Mode().Perm())
+	}
+
+	// Stray non-cert file triggers prune swap.
+	stray := filepath.Join(root, "caddy/certificates/acme/stray.txt")
+	check(t, os.WriteFile(stray, []byte("junk"), 0o600))
+	stStray, err := InstallCertBundle(root, b1)
+	if err != nil || !stStray.Verified || stStray.Pruned != 1 {
+		t.Fatalf("expected stray pruned: st=%+v err=%v", stStray, err)
+	}
+
+	// Rotate to v2 under a different issuer subdir; v1 files pruned atomically.
 	b2 := CertBundle{
 		Version: ProtocolVersion,
 		Files: []CertFile{
@@ -263,18 +396,30 @@ func TestInstallCertBundlePairAtomicSwapAndRecovery(t *testing.T) {
 	if err != nil || !bytes.Equal(got, []byte("crt-v2")) {
 		t.Fatalf("expected v2 cert, got %q err=%v", got, err)
 	}
-	if _, err := os.Lstat(filepath.Join(root, "caddy/certificates/acme/api.test/api.test.crt")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("expected v1 cert pruned, got err=%v", err)
+
+	// Lock contention returns ErrBusy.
+	unlock, err := lockCerts(filepath.Join(root, "caddy"), "certificates")
+	check(t, err)
+	if _, err := InstallCertBundle(root, b2); !errors.Is(err, ErrBusy) {
+		unlock()
+		t.Fatalf("expected ErrBusy under held certs lock, got %v", err)
 	}
-	// Crash recovery: move certificates -> certificates.prev-crash and verify next install recovers.
+	unlock()
+
+	// Multiple timestamped .prev-* dirs: recovery restores newest and deletes older.
 	certsDir := filepath.Join(root, "caddy/certificates")
-	prevDir := filepath.Join(root, "caddy/certificates.prev-crash")
-	check(t, os.Rename(certsDir, prevDir))
-	stRec, err := InstallCertBundle(root, b2)
-	if err != nil || !stRec.Verified || stRec.Updated != 0 {
-		t.Fatalf("crash recovery failed: st=%+v err=%v", stRec, err)
+	olderPrev := filepath.Join(root, "caddy/certificates.prev-0000000000000000001-ffff")
+	newerPrev := filepath.Join(root, "caddy/certificates.prev-0000000000000000002-0000")
+	check(t, os.MkdirAll(filepath.Join(olderPrev, "old"), 0o700))
+	check(t, os.WriteFile(filepath.Join(olderPrev, "old/marker"), []byte("old"), 0o600))
+	check(t, os.Rename(certsDir, newerPrev))
+	_ = os.Chtimes(olderPrev, time.Unix(100, 0), time.Unix(100, 0))
+	check(t, RecoverCertsSwap(root))
+	got, err = os.ReadFile(filepath.Join(root, "caddy/certificates/acme2/api.test/api.test.crt"))
+	if err != nil || !bytes.Equal(got, []byte("crt-v2")) {
+		t.Fatalf("expected newest prev restored, got %q err=%v", got, err)
 	}
-	if _, err := os.Lstat(prevDir); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("expected leftover prev dir removed, got err=%v", err)
+	if _, err := os.Lstat(olderPrev); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected older prev removed, got err=%v", err)
 	}
 }

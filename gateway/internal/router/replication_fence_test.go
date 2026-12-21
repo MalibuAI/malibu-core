@@ -2,6 +2,7 @@ package router
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -51,8 +52,30 @@ func TestReplicationFenceAuthAndRole(t *testing.T) {
 	if err := json.Unmarshal(rr.Body.Bytes(), &st); err != nil {
 		t.Fatal(err)
 	}
-	if st["role"] != "off" || st["fenced"] != false {
+	if st["role"] != "off" || st["fenced"] != false || st["drained"] != false {
 		t.Fatalf("unexpected status payload: %+v", st)
+	}
+}
+
+func TestReplicationFenceValidation(t *testing.T) {
+	h, _ := newReadinessHarness(t, func(cfg *config.Config) {
+		cfg.Coordinator.OperatorKey = "op_secret"
+	}, WithReplicationFence(ReplicationFenceHooks{Role: "primary"}))
+
+	for _, body := range []string{
+		`{"drain_timeout_seconds":0}`,
+		`{"drain_timeout_seconds":-1}`,
+		`{"drain_timeout_seconds":301}`,
+		`{"drain_timeout_seconds":10}{"extra":1}`,
+		`{"unknown":true}`,
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/admin/replication/fence", bytes.NewBufferString(body))
+		req.Header.Set("Authorization", "Bearer op_secret")
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, req)
+		if rr.Code != http.StatusBadRequest {
+			t.Fatalf("body %s = %d (%s), want 400", body, rr.Code, rr.Body.String())
+		}
 	}
 }
 
@@ -60,6 +83,7 @@ func TestReplicationFenceDrainsInFlightAndPreservesBuyerHold(t *testing.T) {
 	var hookFenced atomic.Bool
 	h, srv := newReadinessHarness(t, func(cfg *config.Config) {
 		cfg.Coordinator.OperatorKey = "op_secret"
+		cfg.Features.AnthropicMessagesEnabled = true
 	}, WithReplicationFence(ReplicationFenceHooks{
 		Role:      "primary",
 		SetFenced: func(f bool) { hookFenced.Store(f) },
@@ -68,21 +92,23 @@ func TestReplicationFenceDrainsInFlightAndPreservesBuyerHold(t *testing.T) {
 		},
 	}))
 
-	// Simulate an active buyer hold before fencing; unfence must preserve it.
-	srv.buyerHold.mu.Lock()
-	srv.buyerHold.active = true
-	srv.buyerHold.mu.Unlock()
+	// Simulate an active buyer hold AFTER the middleware fence response checks;
+	// unfence must preserve an independent buyerHold.
 
-	// Enter an in-flight buyer request past the fence directly to test drain + timeout.
+	// Enter an in-flight buyer request and a background writer pass.
 	leave, held := srv.enterReplicationFence(httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil))
 	if held {
 		t.Fatal("expected request admitted before fence")
 	}
-	if srv.InFlightBuyerRequests() != 1 {
-		t.Fatalf("in_flight = %d, want 1", srv.InFlightBuyerRequests())
+	leaveBG, okBG := srv.EnterBackgroundWriter()
+	if !okBG {
+		t.Fatal("expected background writer admitted before fence")
+	}
+	if srv.InFlightBuyerRequests() != 1 || srv.BackgroundWritersInFlight() != 1 {
+		t.Fatalf("in_flight=%d bg=%d, want 1/1", srv.InFlightBuyerRequests(), srv.BackgroundWritersInFlight())
 	}
 
-	// Fence with 1s timeout while in-flight request is still running: returns 409 and STAYS fenced.
+	// Fence with 1s timeout while in-flight request is still running: returns 409, STAYS fenced, drained=false.
 	fenceReq := httptest.NewRequest(http.MethodPost, "/admin/replication/fence", bytes.NewBufferString(`{"drain_timeout_seconds":1}`))
 	fenceReq.Header.Set("Authorization", "Bearer op_secret")
 	rr := httptest.NewRecorder()
@@ -94,8 +120,8 @@ func TestReplicationFenceDrainsInFlightAndPreservesBuyerHold(t *testing.T) {
 	if time.Since(start) < 900*time.Millisecond {
 		t.Fatalf("fence timed out too fast (%v)", time.Since(start))
 	}
-	if !srv.ReplicationFenced() {
-		t.Fatal("expected fence to stay active after drain timeout")
+	if !srv.ReplicationFenced() || srv.ReplicationFenceDrained() {
+		t.Fatalf("expected fenced=true drained=false after timeout, got fenced=%v drained=%v", srv.ReplicationFenced(), srv.ReplicationFenceDrained())
 	}
 	if hookFenced.Load() {
 		t.Fatal("source SetFenced must not flip true while in-flight > 0")
@@ -113,28 +139,90 @@ func TestReplicationFenceDrainsInFlightAndPreservesBuyerHold(t *testing.T) {
 		t.Fatalf("expected readyz status=fenced, got %+v", rzBody)
 	}
 
-	// New buyer request is refused with 503 replication_fenced.
-	if _, blocked := srv.enterReplicationFence(httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)); !blocked {
-		t.Fatal("expected new buyer request blocked while fenced")
+	// Full middleware path returns 503 replication_fenced with retryable=true and Retry-After: 2.
+	chatRR := httptest.NewRecorder()
+	h.ServeHTTP(chatRR, httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil))
+	if chatRR.Code != http.StatusServiceUnavailable || chatRR.Header().Get("Retry-After") != "2" {
+		t.Fatalf("buyer chat while fenced: code=%d retry-after=%q body=%s", chatRR.Code, chatRR.Header().Get("Retry-After"), chatRR.Body.String())
+	}
+	var errEnv struct {
+		Error struct {
+			Code      string `json:"code"`
+			Retryable bool   `json:"retryable"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(chatRR.Body.Bytes(), &errEnv); err != nil {
+		t.Fatal(err)
+	}
+	if errEnv.Error.Code != "replication_fenced" || !errEnv.Error.Retryable {
+		t.Fatalf("unexpected error envelope: %+v", errEnv)
 	}
 
-	// Release in-flight request and retry fence: succeeds 200 and calls hook SetFenced(true).
+	// Anthropic /v1/messages returns 503 replication_fenced.
+	msgRR := httptest.NewRecorder()
+	h.ServeHTTP(msgRR, httptest.NewRequest(http.MethodPost, "/v1/messages", nil))
+	if msgRR.Code != http.StatusServiceUnavailable || msgRR.Header().Get("Retry-After") != "2" {
+		t.Fatalf("anthropic messages while fenced: code=%d retry-after=%q body=%s", msgRR.Code, msgRR.Header().Get("Retry-After"), msgRR.Body.String())
+	}
+
+	// POST /v1/notifications/unsubscribe and mutating /admin/* are blocked while fenced.
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodPost, "/v1/notifications/unsubscribe"},
+		{http.MethodPost, "/admin/settlement/reconcile"},
+	} {
+		rec := httptest.NewRecorder()
+		r := httptest.NewRequest(tc.method, tc.path, nil)
+		r.Header.Set("Authorization", "Bearer op_secret")
+		h.ServeHTTP(rec, r)
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("%s %s while fenced = %d, want 503", tc.method, tc.path, rec.Code)
+		}
+	}
+
+	// Audit persistence disabled while fenced (even for /admin/* with spoofed header).
+	auditReq := httptest.NewRequest(http.MethodGet, "/admin/replication/status", nil)
+	auditReq.Header.Set("Authorization", "Bearer op_secret")
+	if srv.shouldPersistInternalHeaderAudit(auditReq) {
+		t.Fatal("shouldPersistInternalHeaderAudit must return false while fenced")
+	}
+
+	// Background writers are refused while fenced.
+	if _, ok := srv.EnterBackgroundWriter(); ok {
+		t.Fatal("EnterBackgroundWriter must refuse while fenced")
+	}
+
+	// Releasing buyer request alone is not enough while background writer is active.
 	leave()
+	fenceReqBG := httptest.NewRequest(http.MethodPost, "/admin/replication/fence", bytes.NewBufferString(`{"drain_timeout_seconds":1}`))
+	fenceReqBG.Header.Set("Authorization", "Bearer op_secret")
+	rrBG := httptest.NewRecorder()
+	h.ServeHTTP(rrBG, fenceReqBG)
+	if rrBG.Code != http.StatusConflict || srv.ReplicationFenceDrained() {
+		t.Fatalf("expected fence blocked by background writer, got %d (%s)", rrBG.Code, rrBG.Body.String())
+	}
+
+	// Release background writer and retry fence: succeeds 200, drained=true, hook SetFenced(true).
+	leaveBG()
 	fenceReq2 := httptest.NewRequest(http.MethodPost, "/admin/replication/fence", bytes.NewBufferString(`{"drain_timeout_seconds":2}`))
 	fenceReq2.Header.Set("Authorization", "Bearer op_secret")
 	rr2 := httptest.NewRecorder()
 	h.ServeHTTP(rr2, fenceReq2)
-	if rr2.Code != http.StatusOK || !hookFenced.Load() {
-		t.Fatalf("expected fence 200 + hookFenced=true, got %d (%s) hook=%v", rr2.Code, rr2.Body.String(), hookFenced.Load())
+	if rr2.Code != http.StatusOK || !hookFenced.Load() || !srv.ReplicationFenceDrained() {
+		t.Fatalf("expected fence 200 + drained=true + hookFenced=true, got %d (%s) hook=%v drained=%v",
+			rr2.Code, rr2.Body.String(), hookFenced.Load(), srv.ReplicationFenceDrained())
 	}
 
-	// Unfence clears fence & hook, restores /readyz 200, and preserves buyerHold.
+	// Unfence clears fence/drained/hook, restores /readyz 200, and preserves buyerHold.
+	srv.buyerHold.mu.Lock()
+	srv.buyerHold.active = true
+	srv.buyerHold.mu.Unlock()
 	unfenceReq := httptest.NewRequest(http.MethodPost, "/admin/replication/unfence", nil)
 	unfenceReq.Header.Set("Authorization", "Bearer op_secret")
 	rr3 := httptest.NewRecorder()
 	h.ServeHTTP(rr3, unfenceReq)
-	if rr3.Code != http.StatusOK || srv.ReplicationFenced() || hookFenced.Load() {
-		t.Fatalf("expected unfence 200, got %d fenced=%v hook=%v", rr3.Code, srv.ReplicationFenced(), hookFenced.Load())
+	if rr3.Code != http.StatusOK || srv.ReplicationFenced() || srv.ReplicationFenceDrained() || hookFenced.Load() {
+		t.Fatalf("expected unfence 200, got %d fenced=%v drained=%v hook=%v",
+			rr3.Code, srv.ReplicationFenced(), srv.ReplicationFenceDrained(), hookFenced.Load())
 	}
 	if !srv.buyerHoldActive() {
 		t.Fatal("unfence must preserve independent buyerHold state")
@@ -143,5 +231,71 @@ func TestReplicationFenceDrainsInFlightAndPreservesBuyerHold(t *testing.T) {
 	h.ServeHTTP(rz2, httptest.NewRequest(http.MethodGet, "/readyz", nil))
 	if rz2.Code != http.StatusOK {
 		t.Fatalf("/readyz after unfence = %d, want 200", rz2.Code)
+	}
+}
+
+func TestReplicationUnfenceAbortsActiveDrainImmediately(t *testing.T) {
+	var hookFenced atomic.Bool
+	h, srv := newReadinessHarness(t, func(cfg *config.Config) {
+		cfg.Coordinator.OperatorKey = "op_secret"
+	}, WithReplicationFence(ReplicationFenceHooks{
+		Role:      "primary",
+		SetFenced: func(f bool) { hookFenced.Store(f) },
+	}))
+
+	leave, held := srv.enterReplicationFence(httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil))
+	if held {
+		t.Fatal("expected request admitted")
+	}
+	defer leave()
+
+	fenceDone := make(chan int, 1)
+	go func() {
+		req := httptest.NewRequest(http.MethodPost, "/admin/replication/fence", bytes.NewBufferString(`{"drain_timeout_seconds":30}`))
+		req.Header.Set("Authorization", "Bearer op_secret")
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, req)
+		fenceDone <- rr.Code
+	}()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for !srv.ReplicationFenced() && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !srv.ReplicationFenced() {
+		t.Fatal("fence never activated")
+	}
+
+	start := time.Now()
+	unfenceReq := httptest.NewRequest(http.MethodPost, "/admin/replication/unfence", nil)
+	unfenceReq.Header.Set("Authorization", "Bearer op_secret")
+	unfenceRR := httptest.NewRecorder()
+	h.ServeHTTP(unfenceRR, unfenceReq)
+	if unfenceRR.Code != http.StatusOK {
+		t.Fatalf("unfence during active drain = %d (%s), want 200", unfenceRR.Code, unfenceRR.Body.String())
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("unfence blocked behind drain for %v", elapsed)
+	}
+
+	select {
+	case code := <-fenceDone:
+		if code != http.StatusConflict {
+			t.Fatalf("aborted fence returned %d, want 409", code)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("fence handler did not exit promptly after unfence")
+	}
+	if srv.ReplicationFenced() || srv.ReplicationFenceDrained() || hookFenced.Load() {
+		t.Fatalf("unexpected fence state after abort: fenced=%v drained=%v hook=%v",
+			srv.ReplicationFenced(), srv.ReplicationFenceDrained(), hookFenced.Load())
+	}
+
+	// Flushing unstarted telemetry / seller queues is a clean no-op.
+	if err := srv.FlushDemandTelemetry(context.Background()); err != nil {
+		t.Fatalf("FlushDemandTelemetry failed: %v", err)
+	}
+	if err := srv.FlushSellerRouting(context.Background()); err != nil {
+		t.Fatalf("FlushSellerRouting failed: %v", err)
 	}
 }

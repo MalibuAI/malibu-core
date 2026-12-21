@@ -56,15 +56,17 @@ func seedReplicatedDBForCLI(t *testing.T, srcPath, dstPath string) replica.Ident
 }
 
 func TestRunPromoteRefusesPrimaryRole(t *testing.T) {
-	var out, errBuf bytes.Buffer
-	code := runPromote(context.Background(), "unused.yaml", func(k string) string {
-		if k == envReplicationRole {
-			return rolePrimary
+	for _, val := range []string{rolePrimary, " primary ", "PRIMARY"} {
+		var out, errBuf bytes.Buffer
+		code := runPromote(context.Background(), "unused.yaml", func(k string) string {
+			if k == envReplicationRole {
+				return val
+			}
+			return ""
+		}, false, 0, &out, &errBuf)
+		if code == 0 || !strings.Contains(errBuf.String(), "cannot promote a primary") {
+			t.Fatalf("expected refusal on primary (%q), code=%d stderr=%q", val, code, errBuf.String())
 		}
-		return ""
-	}, false, 0, &out, &errBuf)
-	if code == 0 || !strings.Contains(errBuf.String(), "cannot promote a primary") {
-		t.Fatalf("expected refusal on primary, code=%d stderr=%q", code, errBuf.String())
 	}
 }
 
@@ -146,6 +148,8 @@ func TestRunSyncFinalRequiresFencedAndDrained(t *testing.T) {
 	var fenced atomic.Bool
 	var inFlight atomic.Int32
 	var pending atomic.Int64
+	var genOverride atomic.Value
+	genOverride.Store(sid.String())
 	srv := httptest.NewUnstartedServer(replica.Handler(
 		map[string]*replica.Source{"gateway": replica.NewSource(srcPath, sid)},
 		replica.HandlerOptions{
@@ -156,6 +160,7 @@ func TestRunSyncFinalRequiresFencedAndDrained(t *testing.T) {
 					Fenced:         fenced.Load(),
 					InFlight:       int(inFlight.Load()),
 					JournalPending: pending.Load(),
+					Generations:    map[string]string{"gateway": genOverride.Load().(string)},
 				}
 			},
 		},
@@ -188,11 +193,18 @@ func TestRunSyncFinalRequiresFencedAndDrained(t *testing.T) {
 	inFlight.Store(0)
 	pending.Store(2)
 	errBuf.Reset()
-	if code := runSyncFinalWithOpts(context.Background(), opts, dbs, &out, &errBuf); code == 0 || !strings.Contains(errBuf.String(), "pending settlement journal") {
+	if code := runSyncFinalWithOpts(context.Background(), opts, dbs, &out, &errBuf); code == 0 || !strings.Contains(errBuf.String(), "pending/unhealthy settlement journal") {
 		t.Fatalf("expected refusal when journal_pending > 0: code=%d err=%q", code, errBuf.String())
 	}
-	// 4. Fenced + drained -> succeeds, DB + certs verified, .unverified absent.
+	// 4. Symmetric certs parity mismatch -> refused.
 	pending.Store(0)
+	noCertsOpts := opts
+	noCertsOpts.CaddyDataDir = ""
+	errBuf.Reset()
+	if code := runSyncFinalWithOpts(context.Background(), noCertsOpts, dbs, &out, &errBuf); code == 0 || !strings.Contains(errBuf.String(), "certs parity mismatch") {
+		t.Fatalf("expected refusal on certs parity mismatch: code=%d err=%q", code, errBuf.String())
+	}
+	// 5. Fenced + drained -> succeeds, DB + certs verified, .unverified absent.
 	out.Reset()
 	errBuf.Reset()
 	if code := runSyncFinalWithOpts(context.Background(), opts, dbs, &out, &errBuf); code != 0 {
@@ -207,5 +219,11 @@ func TestRunSyncFinalRequiresFencedAndDrained(t *testing.T) {
 	}
 	if _, err := os.Lstat(dstPath + replica.UnverifiedSuffix); !os.IsNotExist(err) {
 		t.Fatalf("expected .unverified absent, got err=%v", err)
+	}
+	// 6. Generation change between pre-sync and post-sync must be caught if primary restarted.
+	genOverride.Store("deadbeef/99")
+	_, ok := fetchAndVerifyFencedManifest(context.Background(), peerID.Client(0), srv.URL, []string{"gateway"}, true, map[string]string{"gateway": sid.String()}, "post-gateway", &errBuf)
+	if ok {
+		t.Fatal("expected refusal when primary generation changed mid-sync")
 	}
 }

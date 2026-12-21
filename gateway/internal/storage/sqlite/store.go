@@ -145,6 +145,17 @@ func (s *Store) Ping(ctx context.Context) error {
 	return s.db.PingContext(ctx)
 }
 
+// SetWALAutoCheckpoint configures SQLite's wal_autocheckpoint threshold (in
+// pages, bounded to [100, 65536]) so replication primaries can retain a
+// longer WAL history for incremental WAL-frame page tracking.
+func (s *Store) SetWALAutoCheckpoint(ctx context.Context, pages int) error {
+	if pages < 100 || pages > 65536 {
+		return fmt.Errorf("wal_autocheckpoint %d out of range [100, 65536]", pages)
+	}
+	_, err := s.db.ExecContext(ctx, fmt.Sprintf("PRAGMA wal_autocheckpoint = %d", pages))
+	return err
+}
+
 // maxKnownSchemaVersion is the highest schema_migrations.version this
 // binary understands. Version history:
 //

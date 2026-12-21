@@ -1811,7 +1811,7 @@ CANONICAL_STANDBY_PHALA: dict[str, Any] = {
 
 # Pinned canonical hash of deploy/tee/docker-compose.standby.yaml.
 # Update with: python3 scripts/check_tee_compose.py --print-expected standby-hash
-STANDBY_CANONICAL_SHA256 = "0df1830106557e423798d77755fa7217ef91074db7920663416f9eb7759a506e"
+STANDBY_CANONICAL_SHA256 = "f4db79fe688782465efadc1c6540b8d5738db73054e43c4d864abdf1a5d119cb"
 
 
 def prod_is_attested(services: Any) -> bool:
@@ -2574,8 +2574,10 @@ def check_standby(
         errors.append("docker-compose.standby.yaml: caddy must wait on standby /readyz before starting")
     if services["caddy"].get("user") != "65532:65532":
         errors.append("docker-compose.standby.yaml: caddy must run as user '65532:65532' (matching nonroot gateway caddy-data ownership)")
-    if "caddy-data:/data:ro" not in (services["caddy"].get("volumes") or []):
-        errors.append("docker-compose.standby.yaml: caddy must mount caddy-data:/data:ro")
+    if _env(services["caddy"]).get("XDG_DATA_HOME") != "/var/lib/malibu-caddy-data":
+        errors.append("docker-compose.standby.yaml: caddy must set XDG_DATA_HOME=/var/lib/malibu-caddy-data")
+    if "caddy-data:/var/lib/malibu-caddy-data:ro" not in (services["caddy"].get("volumes") or []):
+        errors.append("docker-compose.standby.yaml: caddy must mount caddy-data:/var/lib/malibu-caddy-data:ro (avoiding root-owned /data seeding)")
     if "caddy-data:/var/lib/malibu-caddy-data" not in (services["gateway"].get("volumes") or []):
         errors.append("docker-compose.standby.yaml: gateway must mount caddy-data:/var/lib/malibu-caddy-data rw for C1 certs")
     if "peer-key:/run/malibu-peer:ro" not in (services["gateway"].get("volumes") or []):

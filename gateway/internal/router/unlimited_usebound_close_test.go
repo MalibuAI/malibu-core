@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -337,6 +338,139 @@ func TestUnlimitedUseBoundCloseReasonsAndEstimates(t *testing.T) {
 		}
 	})
 
+	t.Run("old_coordinator_compat_and_non_unlimited_gate", func(t *testing.T) {
+		var mu sync.Mutex
+		var bodies []string
+		var first atomic.Int32
+		coordSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			raw, _ := io.ReadAll(r.Body)
+			if r.URL.Path != routedBillingClosePath {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			mu.Lock()
+			bodies = append(bodies, string(raw))
+			mu.Unlock()
+			if strings.Contains(string(raw), `"use_bound_observed":true`) && first.CompareAndSwap(0, 1) {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]any{"code": "invalid_request_body"}})
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"settled": true})
+		}))
+		t.Cleanup(coordSrv.Close)
+		srv := &Server{cfg: config.Config{Coordinator: config.CoordinatorConfig{BuyerURL: coordSrv.URL, ServiceToken: "svc-tok"}}}
+		if _, err := srv.closeRoutedBillingWithResponse(t.Context(), routedBillingCloseRequest{HoldID: "h1", UseBound: true, UseBoundObserved: true, SettleReason: "completed_without_usage"}); err != nil {
+			t.Fatalf("expected 400 invalid_request_body compat retry to succeed, got %v", err)
+		}
+		mu.Lock()
+		got := append([]string(nil), bodies...)
+		mu.Unlock()
+		if len(got) != 2 || !strings.Contains(got[0], `"use_bound_observed":true`) || strings.Contains(got[1], `"use_bound_observed"`) {
+			t.Fatalf("unexpected retry bodies: %v", got)
+		}
+		// Verify router_backend.go gates useBoundObserved on admitResp.UnlimitedApplied.
+		src, err := os.ReadFile("router_backend.go")
+		if err != nil {
+			t.Fatalf("read router_backend.go: %v", err)
+		}
+		if !strings.Contains(string(src), "useBoundObserved = useBound && useBoundObserved && admitResp.UnlimitedApplied") {
+			t.Fatal("closeHoldWithVisualObserved must gate useBoundObserved on admitResp.UnlimitedApplied")
+		}
+	})
+
+	t.Run("mixed_alnum_and_control_chars_do_not_drop", func(t *testing.T) {
+		mixed := "a" + strings.Repeat("0", 1000)
+		mixedBody := []byte(`{"messages":[{"role":"user","content":"` + mixed + `"}]}`)
+		if got := routedPromptEstimateForClose(mixedBody, 10000, config.RouterBackendModelConfig{}); got < 950 {
+			t.Fatalf("mixed alnum prompt estimate got %d, want >=950", got)
+		}
+		mixedChunk := []byte(`data: {"choices":[{"delta":{"content":"` + mixed + `"}}]}`)
+		mb, mm := routedTextMetrics(mixedChunk)
+		if got := routedEstimatedCompTokens(mb, mm, 10000); got < 950 {
+			t.Fatalf("mixed alnum output estimate got %d, want >=950 (bytes=%d milli=%d)", got, mb, mm)
+		}
+		ctrlPayload, _ := json.Marshal(strings.Repeat("\x01", 200))
+		ctrlBody := []byte(`{"messages":[{"role":"user","content":` + string(ctrlPayload) + `}]}`)
+		if got := routedPromptEstimateForClose(ctrlBody, 10000, config.RouterBackendModelConfig{}); got < 180 {
+			t.Fatalf("control-char prompt estimate got %d, want >=180", got)
+		}
+		ctrlChunk := []byte(`data: {"choices":[{"delta":{"content":` + string(ctrlPayload) + `}}]}`)
+		cb, cm := routedTextMetrics(ctrlChunk)
+		if got := routedEstimatedCompTokens(cb, cm, 10000); got < 180 {
+			t.Fatalf("control-char output estimate got %d, want >=180 (bytes=%d milli=%d)", got, cb, cm)
+		}
+		if got := routedUpstreamFaultOutcome("unexpected_new_outcome"); got != "invalid_provider_response" {
+			t.Fatalf("got %q, want invalid_provider_response", got)
+		}
+		if got := routedUpstreamFaultOutcome("  STREAM_TRUNCATED "); got != "stream_truncated" {
+			t.Fatalf("got %q, want stream_truncated", got)
+		}
+	})
+
+	t.Run("adapter_write_err_assignments_contract", func(t *testing.T) {
+		fset := token.NewFileSet()
+		for _, fname := range []string{"responses.go", "anthropic_messages.go"} {
+			file, err := parser.ParseFile(fset, fname, nil, 0)
+			if err != nil {
+				t.Fatalf("parse %s: %v", fname, err)
+			}
+			checked := 0
+			ast.Inspect(file, func(n ast.Node) bool {
+				block, ok := n.(*ast.BlockStmt)
+				if !ok {
+					return true
+				}
+				setsStreamOutcome := false
+				ast.Inspect(block, func(sub ast.Node) bool {
+					if as, ok := sub.(*ast.AssignStmt); ok {
+						for _, lhs := range as.Lhs {
+							if sel, ok := lhs.(*ast.SelectorExpr); ok && sel.Sel.Name == "streamOutcome" {
+								setsStreamOutcome = true
+							}
+						}
+					}
+					return true
+				})
+				for _, st := range block.List {
+					as, ok := st.(*ast.AssignStmt)
+					if !ok {
+						continue
+					}
+					for _, lhs := range as.Lhs {
+						sel, ok := lhs.(*ast.SelectorExpr)
+						if !ok || sel.Sel.Name != "writeErr" {
+							continue
+						}
+						checked++
+						if setsStreamOutcome {
+							continue
+						}
+						isDownstreamWrite := false
+						for _, rhs := range as.Rhs {
+							switch r := rhs.(type) {
+							case *ast.CallExpr:
+								if rsel, ok := r.Fun.(*ast.SelectorExpr); ok && rsel.Sel.Name == "Write" {
+									isDownstreamWrite = true
+								}
+							case *ast.Ident:
+								isDownstreamWrite = isDownstreamWrite || r.Name == "err"
+							case *ast.SelectorExpr:
+								isDownstreamWrite = isDownstreamWrite || r.Sel.Name == "ErrShortWrite"
+							}
+						}
+						if !isDownstreamWrite {
+							t.Errorf("%s:%d: writeErr assigned without setting streamOutcome and not a direct downstream write", fname, fset.Position(as.Pos()).Line)
+						}
+					}
+				}
+				return true
+			})
+			if checked == 0 {
+				t.Fatalf("expected at least one writeErr assignment in %s", fname)
+			}
+		}
+	})
+
 	t.Run("router_backend_close_reasons_match_coordinator_contract", func(t *testing.T) {
 		// Keep in sync with coordinator/internal/billing/unlimited_plan.go.
 		upstreamFaultReasons := map[string]bool{
@@ -362,6 +496,8 @@ func TestUnlimitedUseBoundCloseReasonsAndEstimates(t *testing.T) {
 		}
 		seenObserved := 0
 		seenFault := 0
+		seenDynamicFault := 0
+		seenDirectVisualObserved := 0
 		ast.Inspect(file, func(n ast.Node) bool {
 			call, ok := n.(*ast.CallExpr)
 			if !ok {
@@ -372,6 +508,8 @@ func TestUnlimitedUseBoundCloseReasonsAndEstimates(t *testing.T) {
 				return true
 			}
 			switch id.Name {
+			case "closeHoldWithVisualObserved":
+				seenDirectVisualObserved++
 			case "closeHoldObserved", "closeHoldObservedWithVisual":
 				if len(call.Args) < 4 {
 					return true
@@ -406,12 +544,23 @@ func TestUnlimitedUseBoundCloseReasonsAndEstimates(t *testing.T) {
 						t.Errorf("%s:%d: non-observed use_bound=true reason %q is not in coordinator upstream-fault allowlist", id.Name, fset.Position(call.Pos()).Line, reason)
 					}
 					seenFault++
+				} else if rc, ok := reasonArg.(*ast.CallExpr); ok {
+					rid, ok := rc.Fun.(*ast.Ident)
+					if !ok || rid.Name != "routedUpstreamFaultOutcome" {
+						t.Errorf("%s:%d: dynamic non-observed use_bound=true reason must be wrapped in routedUpstreamFaultOutcome(...)", id.Name, fset.Position(call.Pos()).Line)
+					}
+					seenDynamicFault++
+				} else {
+					t.Errorf("%s:%d: dynamic non-observed use_bound=true reason must be wrapped in routedUpstreamFaultOutcome(...)", id.Name, fset.Position(call.Pos()).Line)
 				}
 			}
 			return true
 		})
-		if seenObserved == 0 || seenFault == 0 {
-			t.Fatalf("AST scan found too few calls: observed=%d fault=%d", seenObserved, seenFault)
+		if seenObserved == 0 || seenFault == 0 || seenDynamicFault < 2 {
+			t.Fatalf("AST scan found too few calls: observed=%d fault=%d dynamicFault=%d", seenObserved, seenFault, seenDynamicFault)
+		}
+		if seenDirectVisualObserved != 4 {
+			t.Fatalf("expected closeHoldWithVisualObserved to be called only by the 4 local wrappers, got %d calls", seenDirectVisualObserved)
 		}
 	})
 }

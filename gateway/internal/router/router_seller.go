@@ -282,17 +282,17 @@ func routedTextMetrics(raw []byte) (textBytes int64, tokenMilli int64) {
 			for k, x := range m {
 				if s, ok := x.(string); ok && k != "role" {
 					textBytes += int64(len(s))
-					tokenMilli += promptTokenClassTextMilli(s, promptTokenCentralWeights)
+					tokenMilli += promptTokenClassTextMilli(s, promptTokenUseBoundCloseWeights)
 				} else if k == "tool_calls" || k == "thinking_blocks" || k == "reasoning_details" {
 					b, err := json.Marshal(x)
 					if err != nil || len(b) == 0 || bytes.Equal(b, []byte("null")) || bytes.Equal(b, []byte("[]")) {
 						continue
 					}
 					textBytes += int64(len(b))
-					if m, ok := promptTokenClassJSONMilli(b, promptTokenCentralWeights); ok {
+					if m, ok := promptTokenClassJSONMilli(b, promptTokenUseBoundCloseWeights); ok {
 						tokenMilli += m
 					} else {
-						tokenMilli += promptTokenClassTextMilli(string(b), promptTokenCentralWeights)
+						tokenMilli += promptTokenClassTextMilli(string(b), promptTokenUseBoundCloseWeights)
 					}
 				}
 			}

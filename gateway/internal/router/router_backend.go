@@ -1348,6 +1348,15 @@ func (s *Server) closeRoutedBilling(ctx context.Context, req routedBillingCloseR
 func (s *Server) closeRoutedBillingWithResponse(ctx context.Context, req routedBillingCloseRequest) (routedBillingCloseResponse, *routedBillingHTTPError) {
 	var out routedBillingCloseResponse
 	err := s.callRoutedBillingJSON(ctx, routedBillingClosePath, req, &out)
+	// Preserve zero compat floor during gateway-first rolling deploys or
+	// coordinator rollbacks: an older DisallowUnknownFields coordinator rejects
+	// use_bound_observed with 400 invalid_request_body.
+	if err != nil && req.UseBoundObserved && err.RawStatus == http.StatusBadRequest && err.RawCode == "invalid_request_body" {
+		compatReq := req
+		compatReq.UseBoundObserved = false
+		out = routedBillingCloseResponse{}
+		err = s.callRoutedBillingJSON(ctx, routedBillingClosePath, compatReq, &out)
+	}
 	return out, err
 }
 
@@ -2775,18 +2784,32 @@ func routedPromptBound(upstreamBody []byte, modelCfg config.RouterBackendModelCo
 	return bound
 }
 
+// routedUpstreamFaultOutcome canonicalizes a dynamic adapter outcome onto the
+// coordinator's upstream-fault allowlist (SPEC-005 Appendix I.15) so an
+// unexpected string can never fall back to full hold bounds on a UseBound close.
+func routedUpstreamFaultOutcome(outcome string) string {
+	switch normalized := strings.ToLower(strings.TrimSpace(outcome)); normalized {
+	case "invalid_provider_response", "stream_incomplete", "stream_truncated",
+		"stream_malformed", "upstream_read_failed", "upstream_parse_failed":
+		return normalized
+	default:
+		return "invalid_provider_response"
+	}
+}
+
 // routedPromptEstimateForClose returns a conservative token estimate for the
 // request body: max(ceil(accountingBytes/3), promptTokenClassEstimate(accounting))
-// plus Vision media token allowances, floored at 1 for non-empty bodies when
-// promptBound > 0 and clamped to [0, promptBound]. Combining bytes/3 with the
-// calibrated class estimator prevents undercounting dense digits, hex, JSON,
-// and punctuation while avoiding the 2-4x worst-case headroom of promptBound.
+// using promptTokenUseBoundCloseWeights plus Vision media token allowances,
+// floored at 1 for non-empty bodies when promptBound > 0 and clamped to
+// [0, promptBound]. Using close-specific weights avoids undercounting mixed
+// alphanumeric, digit, hex, JSON, and control-character payloads while avoiding
+// the 2-4x worst-case headroom of promptBound.
 func routedPromptEstimateForClose(upstreamBody []byte, promptBound int64, modelCfg config.RouterBackendModelConfig) int64 {
 	accounting, images := visionAccountingBody(upstreamBody)
 	var est int64
 	if len(upstreamBody) > 0 {
 		est = int64(math.Ceil(float64(len(accounting)) / 3.0))
-		if classEst, ok := promptTokenClassEstimate(accounting, promptTokenCentralWeights); ok && classEst > est {
+		if classEst, ok := promptTokenClassEstimate(accounting, promptTokenUseBoundCloseWeights); ok && classEst > est {
 			est = classEst
 		}
 		est += int64(images * visionMediaTokenAllowance)
@@ -3733,7 +3756,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 				sellerOutcome = sellerOutcomeState{set: true, sticky: true, status: http.StatusBadGateway}
 			}
 		}
-		useBoundObserved = useBound && useBoundObserved
+		useBoundObserved = useBound && useBoundObserved && admitResp.UnlimitedApplied
 		// `models` fallback: only a confirmed close at zero tokens without
 		// use_bound leaves this attempt uncharged; anything else (a charge,
 		// a bound close, an unconfirmed or failed close) stops fallback.
@@ -4599,9 +4622,13 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			}
 			recordTargetOutcome(routedUpstreamTarget{baseURL: endpoint}, false, http.StatusBadGateway, 0, time.Since(attemptWallStart), true)
 			if err == nil && int64(len(respBytes)) > routedMaxResponseBytes {
-				respMilli, ok := promptTokenClassJSONMilli(respBytes, promptTokenCentralWeights)
-				if !ok {
-					respMilli = promptTokenClassTextMilli(string(respBytes), promptTokenCentralWeights)
+				var respMilli int64
+				if int64(math.Ceil(float64(len(respBytes))/3.0)) < effectiveMaxTokens {
+					var ok bool
+					respMilli, ok = promptTokenClassJSONMilli(respBytes, promptTokenUseBoundCloseWeights)
+					if !ok {
+						respMilli = promptTokenClassTextMilli(string(respBytes), promptTokenUseBoundCloseWeights)
+					}
 				}
 				estComp := routedEstimatedCompTokens(int64(len(respBytes)), respMilli, effectiveMaxTokens)
 				closeHoldObserved(promptEst, 0, estComp, "response_byte_cap_exceeded")
@@ -4877,7 +4904,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 				closeHoldObserved(promptEst, 0, estComp, adapterOutcome)
 				demand.markRoutedStreamError(promptEst, estComp, adapterOutcome)
 			} else {
-				closeHold(0, 0, 0, true, adapterOutcome)
+				closeHold(0, 0, 0, true, routedUpstreamFaultOutcome(adapterOutcome))
 				demand.markRoutedStreamError(pTok, cTok, adapterOutcome)
 			}
 			if flusher != nil {
@@ -4980,7 +5007,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 	if adapter := anthropicMessagesAdapterFromContext(r.Context()); adapter != nil {
 		if adapter.hasStreamInvalid() || (adapter.streamOutcome != "" && adapter.streamOutcome != "ok") {
 			upstreamFailed = true
-			if adapter.streamOutcome != "" {
+			if adapter.streamOutcome != "" && adapter.streamOutcome != "ok" {
 				streamOutcome = adapter.streamOutcome
 			}
 		} else if adapter.writeErr != nil {
@@ -5011,7 +5038,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			closeHoldObserved(promptEst, 0, estComp, streamOutcome)
 			demand.markRoutedStreamError(promptEst, estComp, streamOutcome)
 		} else {
-			closeHold(0, 0, 0, true, streamOutcome)
+			closeHold(0, 0, 0, true, routedUpstreamFaultOutcome(streamOutcome))
 			demand.markRoutedStreamError(0, 0, streamOutcome)
 		}
 		return true

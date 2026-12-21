@@ -70,6 +70,23 @@ var promptTokenCentralWeights = promptTokenClassWeights{
 	fourByteRune:       2000,
 }
 
+// promptTokenUseBoundCloseWeights is used only for Unlimited UseBound close
+// estimates (leaving promptTokenCentralWeights unchanged): digits and mixed
+// alnum runs price at 1.0 tok/char with higher ASCII/multi-byte weights.
+var promptTokenUseBoundCloseWeights = promptTokenClassWeights{
+	letterDivisorMilli:     4000,
+	longLetterRun:          16,
+	longLetterDivisorMilli: 2500,
+	mixedAlnumChar:         1000,
+	digit:                  1000,
+	space:                  150,
+	lineBreak:              750,
+	otherASCII:             900,
+	twoByteRune:            500,
+	threeByteRune:          1000,
+	fourByteRune:           2000,
+}
+
 // promptTokenClassJSONMilli returns the class-weighted token estimate in
 // milli-tokens for the JSON body's decoded text, and false when the body is
 // not valid JSON.

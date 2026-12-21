@@ -780,6 +780,7 @@ SELECT stats_billing_mirror_upsert_routed_charge(
         c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12, ord
       )
      ORDER BY ord
+     OFFSET 0
   ) AS v`
 	batchSize := effectiveUpsertBatchSize()
 	for start := 0; start < len(rows); start += batchSize {
@@ -836,6 +837,7 @@ SELECT stats_billing_mirror_ensure_provider(v.c1, v.c2, v.c3, v.c4, v.c5)
         $1::text[], $2::text[], $3::text[], $4::timestamptz[], $5::timestamptz[]
       ) WITH ORDINALITY AS u(c1, c2, c3, c4, c5, ord)
      ORDER BY ord
+     OFFSET 0
   ) AS v`
 	batchSize := effectiveUpsertBatchSize()
 	for start := 0; start < len(providers); start += batchSize {
@@ -888,6 +890,7 @@ SELECT stats_billing_mirror_upsert_request_credit(
         c11, c12, c13, c14, c15, c16, c17, c18, c19, c20, ord
       )
      ORDER BY ord
+     OFFSET 0
   ) AS v`
 	batchSize := effectiveUpsertBatchSize()
 	for start := 0; start < len(rows); start += batchSize {

@@ -243,6 +243,93 @@ func TestSalesWithoutExclusionCountsEveryAccount(t *testing.T) {
 	}
 }
 
+func TestSalesBalancesMatchesLegacyQueryAndPrepaidBalance(t *testing.T) {
+	h, db := newTestExplorer(t, nil)
+	now := time.Now().UTC()
+	stamp := now.Format(time.RFC3339Nano)
+	day := now.Format("2006-01-02")
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := db.ExecContext(context.Background(), q, args...); err != nil {
+			t.Fatalf("exec: %v\n%s", err, q)
+		}
+	}
+
+	// Seed accounts with prepaid/allowance routed charges, partial and full
+	// promo charges (promo_credits <= gross_credits enforced by
+	// CHECK(promo_credits + usdc_credits = gross_credits) and usdc_credits >= 0),
+	// succeeded/failed/cancelled/timed_out media charges, and plan fee revocation.
+	exec(`INSERT INTO prepaid_balances (account_id, paid_credits, spent_credits) VALUES
+		('acct_mix', 100000000, 1000000),
+		('acct_media_fail', 50000000, 0)`)
+	exec(`INSERT INTO routed_billing_charges (hold_id, request_id, account_id, model, normalized_model, funding, day,
+		prompt_tokens, completion_tokens, cached_prompt_tokens, prompt_rate_per_mtok, prompt_cache_hit_rate_per_mtok,
+		completion_rate_per_mtok, global_multiplier_ppm, gross_credits, operator_credits, settle_reason, charged_at) VALUES
+		('rh_full_promo', 'rr_full_promo', 'acct_mix', 'm', 'm', 'prepaid', ?, 10, 10, 0, 1000, 0, 1000, 1000000, 500000, 500000, 'ok', ?),
+		('rh_part_promo', 'rr_part_promo', 'acct_mix', 'm', 'm', 'prepaid', ?, 10, 10, 0, 1000, 0, 1000, 1000000, 900000, 900000, 'ok', ?),
+		('rh_allow', 'rr_allow', 'acct_mix', 'm', 'm', 'allowance', ?, 10, 10, 0, 1000, 0, 1000, 1000000, 777000, 777000, 'ok', ?)`,
+		day, stamp, day, stamp, day, stamp)
+	exec(`INSERT INTO promo_credit_charges (account_id, request_id, source_type, gross_credits, promo_credits, usdc_credits, created_at_utc) VALUES
+		('acct_mix', 'rr_full_promo', 'routed', 500000, 500000, 0, ?),
+		('acct_mix', 'rr_part_promo', 'routed', 900000, 300000, 600000, ?)`,
+		stamp, stamp)
+	exec(`INSERT INTO media_billing_charges (hold_id, request_id, account_id, model, kind, size, quality, funding, day,
+		held_units, billed_units, unit_credits, bound_credits, gross_credits, refunded_credits,
+		provider_share_bps, provider_credits, operator_credits, outcome, charged_at) VALUES
+		('mh_ok', 'mr_ok', 'acct_mix', 'img', 'image', '1024x1024', 'standard', 'prepaid', ?, 1, 1, 400000, 400000, 400000, 0, 0, 0, 400000, 'succeeded', ?),
+		('mh_fail', 'mr_fail', 'acct_media_fail', 'img', 'image', '1024x1024', 'standard', 'prepaid', ?, 1, 0, 400000, 400000, 0, 400000, 0, 0, 0, 'failed', ?),
+		('mh_cancel', 'mr_cancel', 'acct_media_fail', 'img', 'image', '1024x1024', 'standard', 'prepaid', ?, 1, 0, 400000, 400000, 0, 400000, 0, 0, 0, 'cancelled', ?),
+		('mh_timeout', 'mr_timeout', 'acct_media_fail', 'img', 'image', '1024x1024', 'standard', 'prepaid', ?, 1, 0, 400000, 400000, 0, 400000, 0, 0, 0, 'timed_out', ?)`,
+		day, stamp, day, stamp, day, stamp, day, stamp)
+	exec(`INSERT INTO promo_credit_charges (account_id, request_id, source_type, gross_credits, promo_credits, usdc_credits, created_at_utc)
+		VALUES ('acct_mix', 'mr_ok', 'media', 400000, 150000, 250000, ?)`, stamp)
+
+	// Differential check against the legacy correlated per-charge query.
+	var legacySpent int64
+	if err := db.QueryRowContext(context.Background(), `
+		SELECT COALESCE(SUM(
+			pb.spent_credits
+		  + COALESCE((SELECT SUM(MAX(r.gross_credits - COALESCE(p.promo_credits, 0), 0))
+		      FROM routed_billing_charges r
+		      LEFT JOIN promo_credit_charges p
+		        ON p.account_id = r.account_id AND p.request_id = r.request_id AND p.source_type = 'routed'
+		      WHERE r.account_id = pb.account_id AND r.funding = 'prepaid'), 0)
+		  + COALESCE((SELECT SUM(MAX(m.gross_credits - COALESCE(p.promo_credits, 0), 0))
+		      FROM media_billing_charges m
+		      LEFT JOIN promo_credit_charges p
+		        ON p.account_id = m.account_id AND p.request_id = m.request_id AND p.source_type = 'media'
+		      WHERE m.account_id = pb.account_id AND m.funding = 'prepaid' AND m.outcome = 'succeeded'), 0)
+		), 0)
+		FROM prepaid_balances pb`).Scan(&legacySpent); err != nil {
+		t.Fatal(err)
+	}
+
+	resp := requestExplorer(t, h, http.MethodGet, "/admin/explorer/sales?days=30&spend_hours=24&include_gateway=false", "operator-key")
+	if resp.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", resp.Code, resp.Body.String())
+	}
+	balances := decodeObject(t, resp)["balances"].(map[string]any)
+	// Base 1,000,000 + routed (0 + 600,000) + media (250,000) = 1,850,000
+	if balances["spent_credits"] != float64(1850000) || balances["spent_credits"] != float64(legacySpent) {
+		t.Fatalf("sales spent_credits=%v legacy=%d want 1850000", balances["spent_credits"], legacySpent)
+	}
+	bStore, err := billing.NewStore(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var billingSpent int64
+	for _, acct := range []string{"acct_mix", "acct_media_fail"} {
+		bal, err := bStore.PrepaidBalanceFor(context.Background(), acct)
+		if err != nil {
+			t.Fatal(err)
+		}
+		billingSpent += bal.SpentCredits
+	}
+	if balances["spent_credits"] != float64(billingSpent) {
+		t.Fatalf("sales spent_credits=%v billing sum=%d", balances["spent_credits"], billingSpent)
+	}
+}
+
 func TestSalesRequiresBearerAndRejectsBadParams(t *testing.T) {
 	h, _ := newTestExplorer(t, nil)
 	if resp := requestExplorer(t, h, http.MethodGet, "/admin/explorer/sales", ""); resp.Code != http.StatusUnauthorized {

@@ -992,3 +992,68 @@ SELECT acct FROM next_acct WHERE acct IS NOT NULL`,
 		t.Fatalf("wal_checkpoint(TRUNCATE) busy=%d log=%d checkpointed=%d, want busy=0 during yield", busy, logFrames, checkpointed)
 	}
 }
+
+func TestPrepaidLedgerTotalsCheckOver64AccountsMultiSource(t *testing.T) {
+	prevChunk := prepaidLedgerCheckChunkAccounts
+	prevYield := prepaidLedgerCheckYield
+	prepaidLedgerCheckChunkAccounts = defaultPrepaidLedgerCheckChunks // 64
+	prepaidLedgerCheckYield = 0
+	t.Cleanup(func() {
+		prepaidLedgerCheckChunkAccounts = prevChunk
+		prepaidLedgerCheckYield = prevYield
+	})
+
+	store := openTestBillingStore(t)
+	h := &ledgerTotalsHarness{t: t, store: store, ctx: context.Background()}
+	now := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
+
+	// 75 accounts (> 64 chunkSize) in routed_billing_charges so the primary
+	// source spans multiple chunks and hits the per-source LIMIT.
+	for i := 0; i < 75; i++ {
+		acct := fmt.Sprintf("r-%03d", i)
+		h.settleDirect("routed_billing_charges", "routed", acct, fmt.Sprintf("req-%03d", i), RoutedFundingPrepaid, int64(100+i), 0, now)
+	}
+	// 10 disjoint accounts spread across every other source table, interleaving
+	// before, between, and after the routed range.
+	for _, acct := range []string{"0-totals", "s-totals"} {
+		h.exec(`INSERT INTO prepaid_ledger_totals (account_id) VALUES (?)`, acct)
+	}
+	for _, acct := range []string{"0-media", "s-media"} {
+		h.settleDirect("media_billing_charges", "media", acct, "m-"+acct, RoutedFundingPrepaid, 200, 0, now)
+	}
+	for _, acct := range []string{"0-promo", "s-promo"} {
+		h.exec(`INSERT INTO promo_credit_charges (account_id, request_id, source_type, gross_credits, promo_credits, usdc_credits, created_at_utc)
+VALUES (?, ?, 'fleet', 50, 20, 30, ?)`, acct, "f-"+acct, now.Format(time.RFC3339Nano))
+	}
+	for _, acct := range []string{"0-crypto", "s-crypto"} {
+		h.exec(`INSERT INTO prepaid_payments (payer, nonce, account_id, pay_to, amount_credits, from_block, valid_before, status, created_at_utc)
+VALUES (?, ?, ?, '0xr', 400, 1, 0, 'credited', ?)`, "0xp-"+acct, "n-"+acct, acct, now.Format(time.RFC3339Nano))
+	}
+	for _, acct := range []string{"0-aff", "s-aff"} {
+		h.exec(`INSERT INTO affiliate_ledger (referrer_account_id, referred_account_id, source_type, source_ref_id, paid_spend_credits,
+    net_margin_credits, rate_bps, commission_credits, tier_at_accrual, status, accrued_at_utc, mature_at_utc)
+VALUES ('ref', ?, 'routed', ?, 75, 0, 0, 0, 'starter', 'pending', ?, ?)`, acct, "a-"+acct, now.Format(time.RFC3339Nano), now.Format(time.RFC3339Nano))
+	}
+
+	got, err := store.CheckPrepaidLedgerTotals(h.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Accounts != 85 || got.Drifted != 0 {
+		t.Fatalf("clean multi-source check = %+v, want 85 accounts and 0 drift", got)
+	}
+	assertDriftEqual(t, got, referenceCheckPrepaidLedgerTotals(t, store))
+
+	// Corrupt one account past the 64-account boundary and one disjoint account.
+	h.exec(`UPDATE prepaid_ledger_totals SET routed_prepaid_gross_credits = routed_prepaid_gross_credits + 7 WHERE account_id = 'r-070'`)
+	h.exec(`UPDATE prepaid_ledger_totals SET crypto_paid_credits = crypto_paid_credits + 3 WHERE account_id = 's-crypto'`)
+
+	got, err = store.CheckPrepaidLedgerTotals(h.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Accounts != 85 || got.Drifted != 2 {
+		t.Fatalf("drifted multi-source check = %+v, want 85 accounts and 2 drifted", got)
+	}
+	assertDriftEqual(t, got, referenceCheckPrepaidLedgerTotals(t, store))
+}

@@ -189,7 +189,7 @@ expected_unnest = [
 q_match = re.search(
     r"SELECT stats_billing_mirror_upsert_request_credit\((.*?)\)\s*"
     r"FROM\s*\(\s*SELECT\s+(.*?)\s*FROM\s+UNNEST\((.*?)\)\s*"
-    r"WITH ORDINALITY AS u\((.*?)\)\s*ORDER BY ord\s*\)\s*AS v\s*$",
+    r"WITH ORDINALITY AS u\((.*?)\)\s*ORDER BY ord\s+OFFSET 0\s*\)\s*AS v\s*$",
     query,
     flags=re.S,
 )

@@ -752,6 +752,154 @@ func TestNewRecoveryWriteContextFailsFastNearExpiry(t *testing.T) {
 	}
 }
 
+func TestRecoverLedgerCleanBatchUncheckpointedFailureResumesWithoutDoubleCount(t *testing.T) {
+	ctx := context.Background()
+	reqStore, store := newRequestAndBillingStores(t)
+	rowCount := 2*recoverLedgerBatchRows + 4
+	in := seedCleanRecoveryFixture(t, reqStore, store, rowCount)
+
+	origYield := recoverLedgerBatchYield
+	origCheckpoint := recoverLedgerCheckpointBatches
+	recoverLedgerBatchYield = 0
+	recoverLedgerCheckpointBatches = 8
+	t.Cleanup(func() {
+		recoverLedgerBatchYield = origYield
+		recoverLedgerCheckpointBatches = origCheckpoint
+		recoverLedgerAfterBatchForTest = nil
+	})
+
+	injected := errors.New("injected failure after uncheckpointed clean batch")
+	failedOnce := false
+	recoverLedgerAfterBatchForTest = func(phase string, _ int, _ int64) error {
+		if phase == "request" && !failedOnce {
+			failedOnce = true
+			return injected
+		}
+		return nil
+	}
+
+	if err := store.RecoverLedger(ctx, in); !errors.Is(err, injected) {
+		t.Fatalf("RecoverLedger err=%v want injected error", err)
+	}
+	var status, phase string
+	var cursorID, scanned, buyerEq, providerGross int64
+	if err := store.db.QueryRow(`
+SELECT status, recovery_phase, recovery_request_cursor_id,
+       request_log_rows_scanned, buyer_equivalent_credits, provider_gross_credits
+  FROM ledger_reconciliation_runs ORDER BY id DESC LIMIT 1`).Scan(&status, &phase, &cursorID, &scanned, &buyerEq, &providerGross); err != nil {
+		t.Fatal(err)
+	}
+	if status != "failed" || phase != "request" || cursorID != 0 || scanned != 0 || buyerEq != 0 || providerGross != 0 {
+		t.Fatalf("after uncheckpointed fail: status=%q phase=%q cursor=%d scanned=%d buyer=%d provider=%d want failed/request/0/0/0/0", status, phase, cursorID, scanned, buyerEq, providerGross)
+	}
+
+	recoverLedgerAfterBatchForTest = nil
+	if err := store.RecoverLedger(ctx, in); err != nil {
+		t.Fatalf("resumed RecoverLedger: %v", err)
+	}
+	wantGross := scalar(t, store.db, `SELECT COALESCE(SUM(gross_credits), 0) FROM ledger_request_credits`)
+	if err := store.db.QueryRow(`
+SELECT status, recovery_phase, request_log_rows_scanned, buyer_equivalent_credits, provider_gross_credits
+  FROM ledger_reconciliation_runs ORDER BY id DESC LIMIT 1`).Scan(&status, &phase, &scanned, &buyerEq, &providerGross); err != nil {
+		t.Fatal(err)
+	}
+	if status != "complete" || phase != "complete" || scanned != int64(rowCount) || buyerEq != wantGross || providerGross != wantGross {
+		t.Fatalf("after resume: status=%q phase=%q scanned=%d buyer=%d provider=%d want complete/complete/%d/%d/%d", status, phase, scanned, buyerEq, providerGross, rowCount, wantGross, wantGross)
+	}
+}
+
+func TestRecoverLedgerCleanBatchMutationCaughtOnNextReconcile(t *testing.T) {
+	ctx := context.Background()
+	reqStore, store := newRequestAndBillingStores(t)
+	rowCount := recoverLedgerBatchRows + 2
+	in := seedCleanRecoveryFixture(t, reqStore, store, rowCount)
+
+	origYield := recoverLedgerBatchYield
+	origCheckpoint := recoverLedgerCheckpointBatches
+	recoverLedgerBatchYield = 0
+	recoverLedgerCheckpointBatches = 8
+	t.Cleanup(func() {
+		recoverLedgerBatchYield = origYield
+		recoverLedgerCheckpointBatches = origCheckpoint
+		recoverLedgerAfterBatchForTest = nil
+	})
+
+	mutated := false
+	recoverLedgerAfterBatchForTest = func(phase string, _ int, _ int64) error {
+		if phase == "request" && !mutated {
+			mutated = true
+			// Mutate a row from batch 1 after batch 1's clean read snapshot
+			// and before batch 2 commits the checkpoint.
+			if _, err := store.db.Exec(`UPDATE ledger_request_credits SET gross_credits = gross_credits + 1 WHERE request_id = 'clean-recovery-0000'`); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if err := store.RecoverLedger(ctx, in); err != nil {
+		t.Fatalf("first RecoverLedger: %v", err)
+	}
+	if !mutated {
+		t.Fatal("expected mutation hook to run")
+	}
+
+	// Next reconcile pass catches and quarantines the post-snapshot mutation.
+	recoverLedgerAfterBatchForTest = nil
+	if err := store.RecoverLedger(ctx, in); err != nil {
+		t.Fatalf("second RecoverLedger: %v", err)
+	}
+	if got := scalar(t, store.db, `SELECT quarantined FROM ledger_request_credits WHERE request_id = 'clean-recovery-0000'`); got != 1 {
+		t.Fatalf("mutated row quarantined=%d want 1 on subsequent reconcile", got)
+	}
+}
+
+func TestRecoverLedgerLeaseRenewalCheckpointsCleanBatchesEarly(t *testing.T) {
+	ctx := context.Background()
+	reqStore, store := newRequestAndBillingStores(t)
+	rowCount := 2*recoverLedgerBatchRows + 1
+	in := seedCleanRecoveryFixture(t, reqStore, store, rowCount)
+
+	origYield := recoverLedgerBatchYield
+	origCheckpoint := recoverLedgerCheckpointBatches
+	recoverLedgerBatchYield = 0
+	recoverLedgerCheckpointBatches = 100
+	t.Cleanup(func() {
+		recoverLedgerBatchYield = origYield
+		recoverLedgerCheckpointBatches = origCheckpoint
+		recoverLedgerBeforeWriteTxForTest = nil
+	})
+
+	if !recoveryLeaseNeedsRenew(time.Now().UTC().Add(recoverLedgerLeaseTTL/2 - time.Millisecond)) {
+		t.Fatal("expected recoveryLeaseNeedsRenew=true within renewal margin")
+	}
+	if recoveryLeaseNeedsRenew(time.Now().UTC().Add(recoverLedgerLeaseTTL)) {
+		t.Fatal("expected recoveryLeaseNeedsRenew=false on fresh lease")
+	}
+	origBudget := recoverLedgerBatchBudget
+	recoverLedgerBatchBudget = 10 * time.Second
+	recoverLedgerBatchYield = 25 * time.Millisecond
+	t.Cleanup(func() { recoverLedgerBatchBudget = origBudget })
+	if !recoveryLeaseNeedsRenew(time.Now().UTC().Add(10*time.Second + 10*time.Millisecond)) {
+		t.Fatal("expected recoveryLeaseNeedsRenew=true when remaining <= batchBudget + yield")
+	}
+	recoverLedgerBatchBudget = origBudget
+	recoverLedgerBatchYield = 0
+
+	checkpoints := 0
+	recoverLedgerBeforeWriteTxForTest = func(phase string, checkpointOnly bool) error {
+		if phase == "request" && checkpointOnly {
+			checkpoints++
+		}
+		return nil
+	}
+	if err := store.RecoverLedger(ctx, in); err != nil {
+		t.Fatalf("RecoverLedger: %v", err)
+	}
+	if checkpoints != 1 {
+		t.Fatalf("request checkpoints=%d want 1 (final phase completion)", checkpoints)
+	}
+}
+
 func insertValidLedgerCreditForTest(t *testing.T, ctx context.Context, store *Store, input HotPathInput) {
 	t.Helper()
 	now := time.Now().UTC().Format(time.RFC3339Nano)

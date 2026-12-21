@@ -1056,4 +1056,42 @@ VALUES ('ref', ?, 'routed', ?, 75, 0, 0, 0, 'starter', 'pending', ?, ?)`, acct, 
 		t.Fatalf("drifted multi-source check = %+v, want 85 accounts and 2 drifted", got)
 	}
 	assertDriftEqual(t, got, referenceCheckPrepaidLedgerTotals(t, store))
+
+	// Exact chunkSize (64) accounts straddling across all 6 source tables
+	// (with overlaps) must terminate cleanly without skipping or double-counting.
+	exactStore := openTestBillingStore(t)
+	eh := &ledgerTotalsHarness{t: t, store: exactStore, ctx: context.Background()}
+	for i := 0; i < 64; i++ {
+		acct := fmt.Sprintf("ex-%03d", i)
+		switch i % 6 {
+		case 0:
+			eh.settleDirect("routed_billing_charges", "routed", acct, fmt.Sprintf("er-%03d", i), RoutedFundingPrepaid, 100, 0, now)
+		case 1:
+			eh.settleDirect("media_billing_charges", "media", acct, fmt.Sprintf("em-%03d", i), RoutedFundingPrepaid, 100, 0, now)
+		case 2:
+			eh.exec(`INSERT INTO promo_credit_charges (account_id, request_id, source_type, gross_credits, promo_credits, usdc_credits, created_at_utc)
+VALUES (?, ?, 'fleet', 50, 20, 30, ?)`, acct, fmt.Sprintf("ef-%03d", i), now.Format(time.RFC3339Nano))
+		case 3:
+			eh.exec(`INSERT INTO prepaid_payments (payer, nonce, account_id, pay_to, amount_credits, from_block, valid_before, status, created_at_utc)
+VALUES (?, ?, ?, '0xr', 400, 1, 0, 'credited', ?)`, fmt.Sprintf("0xe-%03d", i), fmt.Sprintf("en-%03d", i), acct, now.Format(time.RFC3339Nano))
+		case 4:
+			eh.exec(`INSERT INTO affiliate_ledger (referrer_account_id, referred_account_id, source_type, source_ref_id, paid_spend_credits,
+    net_margin_credits, rate_bps, commission_credits, tier_at_accrual, status, accrued_at_utc, mature_at_utc)
+VALUES ('ref', ?, 'routed', ?, 75, 0, 0, 0, 'starter', 'pending', ?, ?)`, acct, fmt.Sprintf("ea-%03d", i), now.Format(time.RFC3339Nano), now.Format(time.RFC3339Nano))
+		case 5:
+			eh.exec(`INSERT INTO prepaid_ledger_totals (account_id) VALUES (?)`, acct)
+		}
+		// Overlap every 3rd account into routed_billing_charges as well.
+		if i%3 == 0 && i%6 != 0 {
+			eh.settleDirect("routed_billing_charges", "routed", acct, fmt.Sprintf("ero-%03d", i), RoutedFundingPrepaid, 10, 0, now)
+		}
+	}
+	egot, err := exactStore.CheckPrepaidLedgerTotals(eh.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if egot.Accounts != 64 || egot.Drifted != 0 {
+		t.Fatalf("exact 64-account multi-source check = %+v, want 64 accounts and 0 drift", egot)
+	}
+	assertDriftEqual(t, egot, referenceCheckPrepaidLedgerTotals(t, exactStore))
 }

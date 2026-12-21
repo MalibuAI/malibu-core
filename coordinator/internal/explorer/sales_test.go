@@ -328,6 +328,43 @@ func TestSalesBalancesMatchesLegacyQueryAndPrepaidBalance(t *testing.T) {
 	if balances["spent_credits"] != float64(billingSpent) {
 		t.Fatalf("sales spent_credits=%v billing sum=%d", balances["spent_credits"], billingSpent)
 	}
+
+	// Simulate an unbackfilled database (triggers dropped before a charge is
+	// inserted) and verify billing.NewStore startup backfill restores exact
+	// parity in Store.Sales.
+	rows, err := db.QueryContext(context.Background(), `SELECT name FROM sqlite_master WHERE type = 'trigger' AND name GLOB 'plt1_*'`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var triggers []string
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			_ = rows.Close()
+			t.Fatal(err)
+		}
+		triggers = append(triggers, name)
+	}
+	_ = rows.Close()
+	for _, tr := range triggers {
+		exec(`DROP TRIGGER ` + tr)
+	}
+	exec(`INSERT INTO routed_billing_charges (hold_id, request_id, account_id, model, normalized_model, funding, day,
+		prompt_tokens, completion_tokens, cached_prompt_tokens, prompt_rate_per_mtok, prompt_cache_hit_rate_per_mtok,
+		completion_rate_per_mtok, global_multiplier_ppm, gross_credits, operator_credits, settle_reason, charged_at) VALUES
+		('rh_backfill', 'rr_backfill', 'acct_mix', 'm', 'm', 'prepaid', ?, 10, 10, 0, 1000, 0, 1000, 1000000, 250000, 250000, 'ok', ?)`,
+		day, stamp)
+	if _, err := billing.NewStore(db); err != nil {
+		t.Fatal(err)
+	}
+	resp2 := requestExplorer(t, h, http.MethodGet, "/admin/explorer/sales?days=30&spend_hours=24&include_gateway=false", "operator-key")
+	if resp2.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", resp2.Code, resp2.Body.String())
+	}
+	afterBackfill := decodeObject(t, resp2)["balances"].(map[string]any)["spent_credits"]
+	if afterBackfill != float64(2100000) {
+		t.Fatalf("after backfill spent_credits=%v want 2100000", afterBackfill)
+	}
 }
 
 func TestSalesRequiresBearerAndRejectsBadParams(t *testing.T) {

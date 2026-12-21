@@ -859,3 +859,142 @@ func TestApplyWithRoutedDefaultBatchSizeThroughput(t *testing.T) {
 		t.Fatalf("execs = %d, want 22", len(st.execs))
 	}
 }
+
+// TestApplyWithRoutedRealPostgres exercises the batched UNNEST(...) WITH
+// ORDINALITY queries against a real PostgreSQL instance when
+// STATS_BILLING_MIRROR_TEST_PG_DSN is set (superuser DSN for schema setup).
+func TestApplyWithRoutedRealPostgres(t *testing.T) {
+	dsn := strings.TrimSpace(os.Getenv("STATS_BILLING_MIRROR_TEST_PG_DSN"))
+	if dsn == "" {
+		t.Skip("set STATS_BILLING_MIRROR_TEST_PG_DSN to run real PostgreSQL test")
+	}
+	prev := upsertBatchSize
+	upsertBatchSize = 2
+	t.Cleanup(func() { upsertBatchSize = prev })
+
+	ctx := context.Background()
+	db, err := OpenPostgres(dsn)
+	if err != nil {
+		t.Fatalf("OpenPostgres: %v", err)
+	}
+	defer db.Close()
+	if err := EnsureSchema(ctx, db); err != nil {
+		t.Fatalf("EnsureSchema: %v", err)
+	}
+
+	loc := time.FixedZone("UTC+2", 2*3600)
+	base := time.Date(2026, 12, 21, 12, 0, 0, 123456000, loc)
+	providers := []ProviderIdentity{
+		{ProviderID: "p1", ProviderName: `Prov "1"`, CreatedAt: base, LastUsedAt: sql.NullTime{Time: base.Add(time.Minute), Valid: true}},
+		{ProviderID: "p2", ProviderName: `NULL`, CreatedAt: base},
+		{ProviderID: "p3", ProviderName: `back\slash`, CreatedAt: base},
+	}
+	// Include NULL timestamptz/bigint, literal "NULL" request_id, quotes,
+	// backslashes, booleans, and duplicate natural key in one batch to verify
+	// ORDER BY ord OFFSET 0 preserves last-write-wins for request credits and
+	// first-write-wins (ON CONFLICT DO NOTHING) for routed charges.
+	reqRows := []RequestCredit{
+		{
+			SQLiteID: 1, RequestID: "dup-req", AttemptN: 0, ProviderID: "p1",
+			TSUTC: base, CreatedAtUTC: base, UpdatedAtUTC: sql.NullTime{},
+			PromptTokens: sql.NullInt64{}, CompletionTokens: sql.NullInt64{Int64: 10, Valid: true},
+			UsageSource: "provider_reported", ProviderCredits: 100, FaultFlag: "none",
+			SettlementPolicyMode: "enforce", Spec022Verified: false,
+			RequestedPrivacyMode: "none", EffectivePrivacyOutcome: "plaintext",
+		},
+		{
+			SQLiteID: 2, RequestID: "dup-req", AttemptN: 0, ProviderID: "p1",
+			TSUTC: base.Add(time.Second), CreatedAtUTC: base.Add(time.Second),
+			UpdatedAtUTC: sql.NullTime{Time: base.Add(time.Hour), Valid: true},
+			PromptTokens: sql.NullInt64{Int64: 42, Valid: true}, CompletionTokens: sql.NullInt64{},
+			UsageSource: "provider_reported", ProviderCredits: 200, FaultFlag: "none",
+			SettlementPolicyMode: "enforce", Spec022Verified: true,
+			RequestedPrivacyMode: "none", EffectivePrivacyOutcome: "plaintext",
+		},
+		{
+			SQLiteID: 3, RequestID: "NULL", AttemptN: 0, ProviderID: "p2",
+			TSUTC: base, CreatedAtUTC: base,
+			UsageSource: "byte_estimated", EstimatedCompletionTokens: sql.NullInt64{Int64: 7, Valid: true},
+			ProviderCredits: 0, FaultFlag: "none", Quarantined: true,
+			SettlementPolicyMode: "legacy", RequestedPrivacyMode: "none", EffectivePrivacyOutcome: "plaintext",
+		},
+	}
+	routedRows := []RoutedCharge{
+		{
+			SQLiteChargeID: 1, HoldID: "rh-1", RequestID: "rr-dup", Model: "m", NormalizedModel: "m",
+			Funding: "prepaid", Day: "2026-12-21", PromptTokens: 10, CompletionTokens: 20,
+			GrossCredits: 111, SettleReason: "completed", ChargedAt: base,
+		},
+		{
+			SQLiteChargeID: 2, HoldID: "rh-2", RequestID: "rr-dup", Model: "m", NormalizedModel: "m",
+			Funding: "prepaid", Day: "2026-12-21", PromptTokens: 10, CompletionTokens: 20,
+			GrossCredits: 222, SettleReason: "completed", ChargedAt: base.Add(time.Second),
+		},
+	}
+
+	if err := ApplyWithRouted(ctx, db, reqRows, providers, State{LastRequestID: 3}, routedRows, 2); err != nil {
+		t.Fatalf("ApplyWithRouted: %v", err)
+	}
+	// Re-apply to verify idempotency.
+	if err := ApplyWithRouted(ctx, db, reqRows, providers, State{LastRequestID: 3}, routedRows, 2); err != nil {
+		t.Fatalf("ApplyWithRouted(idempotent): %v", err)
+	}
+
+	var credits int64
+	var verified bool
+	var updated sql.NullTime
+	var promptTok sql.NullInt64
+	if err := db.QueryRowContext(ctx, `
+		SELECT provider_credits, spec022_verified, updated_at_utc, prompt_tokens
+		  FROM ledger_request_credits
+		 WHERE request_id = 'dup-req' AND attempt_n = 0 AND provider_id = 'p1'`).Scan(&credits, &verified, &updated, &promptTok); err != nil {
+		t.Fatalf("query dup-req: %v", err)
+	}
+	if credits != 200 || !verified || !updated.Valid || !promptTok.Valid || promptTok.Int64 != 42 {
+		t.Fatalf("dup-req got credits=%d verified=%v updated=%v prompt=%v; want 200,true,valid,42", credits, verified, updated, promptTok)
+	}
+
+	var auditCount int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM ledger_request_credit_spec022_verified_audit WHERE request_id = 'dup-req'`).Scan(&auditCount); err != nil {
+		t.Fatal(err)
+	}
+	if auditCount != 1 {
+		t.Fatalf("audit count = %d, want 1", auditCount)
+	}
+
+	var nullReqID string
+	var nullUpdated sql.NullTime
+	var quarantined bool
+	if err := db.QueryRowContext(ctx, `
+		SELECT request_id, updated_at_utc, quarantined
+		  FROM ledger_request_credits
+		 WHERE request_id = 'NULL' AND attempt_n = 0 AND provider_id = 'p2'`).Scan(&nullReqID, &nullUpdated, &quarantined); err != nil {
+		t.Fatalf("query literal NULL request_id: %v", err)
+	}
+	if nullReqID != "NULL" || nullUpdated.Valid || !quarantined {
+		t.Fatalf("literal NULL row got id=%q updated=%v quarantined=%v", nullReqID, nullUpdated, quarantined)
+	}
+
+	var p1Name, p2Name, p3Name string
+	var p2LastUsed sql.NullTime
+	if err := db.QueryRowContext(ctx, `SELECT provider_name FROM provider_tokens WHERE provider_id = 'p1'`).Scan(&p1Name); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT provider_name, last_used_at FROM provider_tokens WHERE provider_id = 'p2'`).Scan(&p2Name, &p2LastUsed); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT provider_name FROM provider_tokens WHERE provider_id = 'p3'`).Scan(&p3Name); err != nil {
+		t.Fatal(err)
+	}
+	if p1Name != `Prov "1"` || p2Name != "NULL" || p2LastUsed.Valid || p3Name != `back\slash` {
+		t.Fatalf("providers got p1=%q p2=%q(last=%v) p3=%q", p1Name, p2Name, p2LastUsed, p3Name)
+	}
+
+	var routedGross int64
+	if err := db.QueryRowContext(ctx, `SELECT gross_credits FROM routed_billing_charges WHERE request_id = 'rr-dup'`).Scan(&routedGross); err != nil {
+		t.Fatal(err)
+	}
+	if routedGross != 111 {
+		t.Fatalf("rr-dup gross_credits = %d, want 111 (first-write-wins ON CONFLICT DO NOTHING)", routedGross)
+	}
+}

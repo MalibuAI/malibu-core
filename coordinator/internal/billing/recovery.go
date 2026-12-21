@@ -23,12 +23,15 @@ type RecoverInput struct {
 
 const (
 	recoverLedgerBatchRows          = 128
-	recoverLedgerLeaseTTL           = 15 * time.Second
 	recoverLedgerFailUpdateAttempts = 3
 )
 
 var (
 	ErrRecoveryInProgress = errors.New("ledger recovery already in progress")
+
+	// recoverLedgerLeaseTTL is the recovery run lease duration. It is a var so
+	// tests can exercise mid-run lease renewal quickly; production never writes it.
+	recoverLedgerLeaseTTL = 15 * time.Second
 
 	// recoverLedgerBatchBudget bounds the run claim, each recovery batch and
 	// each failure-marking attempt. It is a var only so -race test builds can
@@ -919,6 +922,9 @@ func (s *Store) prefilterLedgerRequestBatch(ctx context.Context, in RecoverInput
 		if err != nil {
 			return recoveryStats{}, nil, err
 		}
+		// poolManifestBillable and recoveredLoopbackAttemptBillable only gate
+		// creation of missing rows (!exists) in recoverLedgerRequestBatch;
+		// existing credits take the early `if exists { ...; continue }` path.
 		if !exists || mismatch || settledMismatchErr != nil {
 			dirtyIDs = append(dirtyIDs, row.rlID)
 			continue

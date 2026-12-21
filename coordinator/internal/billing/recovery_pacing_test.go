@@ -859,13 +859,20 @@ func TestRecoverLedgerLeaseRenewalCheckpointsCleanBatchesEarly(t *testing.T) {
 	rowCount := 2*recoverLedgerBatchRows + 1
 	in := seedCleanRecoveryFixture(t, reqStore, store, rowCount)
 
+	origTTL := recoverLedgerLeaseTTL
+	origBudget := recoverLedgerBatchBudget
 	origYield := recoverLedgerBatchYield
 	origCheckpoint := recoverLedgerCheckpointBatches
+	recoverLedgerLeaseTTL = 5 * time.Second
+	recoverLedgerBatchBudget = 1 * time.Second
 	recoverLedgerBatchYield = 0
 	recoverLedgerCheckpointBatches = 100
 	t.Cleanup(func() {
+		recoverLedgerLeaseTTL = origTTL
+		recoverLedgerBatchBudget = origBudget
 		recoverLedgerBatchYield = origYield
 		recoverLedgerCheckpointBatches = origCheckpoint
+		recoverLedgerAfterBatchForTest = nil
 		recoverLedgerBeforeWriteTxForTest = nil
 	})
 
@@ -875,16 +882,29 @@ func TestRecoverLedgerLeaseRenewalCheckpointsCleanBatchesEarly(t *testing.T) {
 	if recoveryLeaseNeedsRenew(time.Now().UTC().Add(recoverLedgerLeaseTTL)) {
 		t.Fatal("expected recoveryLeaseNeedsRenew=false on fresh lease")
 	}
-	origBudget := recoverLedgerBatchBudget
+	// Check yield is included when batchBudget + yield exceeds TTL/2.
+	recoverLedgerLeaseTTL = 15 * time.Second
 	recoverLedgerBatchBudget = 10 * time.Second
 	recoverLedgerBatchYield = 25 * time.Millisecond
-	t.Cleanup(func() { recoverLedgerBatchBudget = origBudget })
 	if !recoveryLeaseNeedsRenew(time.Now().UTC().Add(10*time.Second + 10*time.Millisecond)) {
 		t.Fatal("expected recoveryLeaseNeedsRenew=true when remaining <= batchBudget + yield")
 	}
-	recoverLedgerBatchBudget = origBudget
-	recoverLedgerBatchYield = 0
 
+	// Now run a real 3-batch clean request scan where batch 1 pauses into the
+	// renewal margin (TTL=5s, margin=2.5s, remaining ~2.45s > 1s fail-fast
+	// floor) and confirm batch 2 triggers an early mid-run checkpoint before
+	// batch 3 commits final completion.
+	recoverLedgerLeaseTTL = 5 * time.Second
+	recoverLedgerBatchBudget = 1 * time.Second
+	recoverLedgerBatchYield = 0
+	sleptOnce := false
+	recoverLedgerAfterBatchForTest = func(phase string, _ int, _ int64) error {
+		if phase == "request" && !sleptOnce {
+			sleptOnce = true
+			time.Sleep(2550 * time.Millisecond)
+		}
+		return nil
+	}
 	checkpoints := 0
 	recoverLedgerBeforeWriteTxForTest = func(phase string, checkpointOnly bool) error {
 		if phase == "request" && checkpointOnly {
@@ -895,8 +915,11 @@ func TestRecoverLedgerLeaseRenewalCheckpointsCleanBatchesEarly(t *testing.T) {
 	if err := store.RecoverLedger(ctx, in); err != nil {
 		t.Fatalf("RecoverLedger: %v", err)
 	}
-	if checkpoints != 1 {
-		t.Fatalf("request checkpoints=%d want 1 (final phase completion)", checkpoints)
+	if !sleptOnce {
+		t.Fatal("expected mid-run sleep hook to execute")
+	}
+	if checkpoints != 2 {
+		t.Fatalf("request checkpoints=%d want 2 (1 early lease renewal + 1 final completion)", checkpoints)
 	}
 }
 

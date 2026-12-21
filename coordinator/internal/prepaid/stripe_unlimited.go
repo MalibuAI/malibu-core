@@ -89,6 +89,9 @@ type UnlimitedCheckoutRequest struct {
 	// set on the Stripe Customer (Checkout gets a pre-created customer, so
 	// customer_email cannot be passed) so Stripe can email receipts.
 	BuyerEmail string
+	// Attribution carries optional sanitized paid-traffic attribution and
+	// marketing consent captured at checkout creation.
+	Attribution *billing.AdCheckoutAttribution
 }
 
 // UnlimitedCheckoutResult is the Stripe Checkout session to redirect to.
@@ -388,6 +391,7 @@ func (s *Service) CreateUnlimitedCheckout(ctx context.Context, req UnlimitedChec
 			return UnlimitedCheckoutResult{}, err
 		}
 	}
+	s.saveUnlimitedCheckoutAttribution(ctx, req, sess.ID)
 	return UnlimitedCheckoutResult{SessionID: sess.ID, URL: sess.URL}, nil
 }
 
@@ -820,6 +824,9 @@ func (s *Service) handleUnlimitedSubscriptionEvent(ctx context.Context, eventID,
 		}
 	}
 	recordEv(evStatus, evCanceledMs)
+	if eventType == "checkout.session.completed" {
+		s.bindUnlimitedAttributionSubscription(ctx, accountID, st.ID)
+	}
 	return s.healUnlimitedLatestInvoice(ctx, us, eventID, st)
 }
 
@@ -982,6 +989,8 @@ func (s *Service) handleUnlimitedInvoicePaid(ctx context.Context, eventID, invoi
 				}
 			}
 			s.cfg.Logger.Warn().Str("event_id", eventID).Str("invoice_id", inv.ID).Str("account_id", accountID).Msg("unlimited webhook: invoice granted nothing; refunded")
+		} else if grant.Found && grant.Granted {
+			s.enqueueUnlimitedPaidConversions(ctx, inv, st, accountID, now)
 		}
 	}
 	if err := s.syncUnlimitedSubscriptionRow(ctx, us, st, accountID, 0); err != nil && !errors.Is(err, billing.ErrUnlimitedStripeSubscriptionActive) {

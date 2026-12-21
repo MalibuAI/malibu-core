@@ -441,6 +441,7 @@ CREATE TABLE IF NOT EXISTS oauth_handoffs (
 	token_hash BLOB PRIMARY KEY,
 	account_id TEXT NOT NULL REFERENCES accounts(account_id),
 	action TEXT NOT NULL DEFAULT '' CHECK (action IN ('', 'mint')),
+	is_new_account INTEGER NOT NULL DEFAULT 0 CHECK (is_new_account IN (0, 1)),
 	created_at TEXT NOT NULL,
 	expires_at TEXT NOT NULL,
 	consumed_at TEXT NOT NULL DEFAULT ''

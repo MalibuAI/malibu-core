@@ -3403,6 +3403,25 @@ func (c *Config) resolveEnv() error {
 			c.Prepaid.Stripe.WebhookSecret = strings.TrimSpace(v)
 		}
 	}
+	for _, field := range []struct {
+		name string
+		ptr  *string
+	}{
+		{"prepaid.conversions.meta_access_token", &c.Prepaid.Conversions.MetaAccessToken},
+		{"prepaid.conversions.reddit_access_token", &c.Prepaid.Conversions.RedditAccessToken},
+		{"prepaid.conversions.google_developer_token", &c.Prepaid.Conversions.GoogleDeveloperToken},
+		{"prepaid.conversions.google_access_token", &c.Prepaid.Conversions.GoogleAccessToken},
+		{"prepaid.conversions.google_refresh_token", &c.Prepaid.Conversions.GoogleRefreshToken},
+		{"prepaid.conversions.google_client_secret", &c.Prepaid.Conversions.GoogleClientSecret},
+	} {
+		if strings.TrimSpace(*field.ptr) != "" {
+			v, err := resolveEnvValue(field.name, *field.ptr)
+			if err != nil {
+				return err
+			}
+			*field.ptr = strings.TrimSpace(v)
+		}
+	}
 	return nil
 }
 

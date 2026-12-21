@@ -212,12 +212,44 @@ func (s PrepaidStripeConfig) EffectiveWebhookToleranceSeconds() int {
 // optional watch-only TRC-20 USDT deposits. Stripe configures optional card
 // top-ups and auto-recharge. Values apply at coordinator start.
 type PrepaidConfig struct {
-	PayTo          string              `yaml:"pay_to"`
-	FacilitatorURL string              `yaml:"facilitator_url"`
-	RPCURLs        []string            `yaml:"rpc_urls"`
-	BaseHD         PrepaidBaseHDConfig `yaml:"base_hd"`
-	Tron           PrepaidTronConfig   `yaml:"tron"`
-	Stripe         PrepaidStripeConfig `yaml:"stripe"`
+	PayTo          string                   `yaml:"pay_to"`
+	FacilitatorURL string                   `yaml:"facilitator_url"`
+	RPCURLs        []string                 `yaml:"rpc_urls"`
+	BaseHD         PrepaidBaseHDConfig      `yaml:"base_hd"`
+	Tron           PrepaidTronConfig        `yaml:"tron"`
+	Stripe         PrepaidStripeConfig      `yaml:"stripe"`
+	Conversions    PrepaidConversionsConfig `yaml:"conversions"`
+}
+
+// PrepaidConversionsConfig configures optional server-side ad conversion
+// delivery (Meta CAPI, Reddit CAPI, Google Ads Offline Click Conversions).
+// Every provider is disabled unless its required credentials are configured.
+type PrepaidConversionsConfig struct {
+	PollIntervalSeconds int `yaml:"poll_interval_seconds"`
+	HTTPTimeoutSeconds  int `yaml:"http_timeout_seconds"`
+	BatchSize           int `yaml:"batch_size"`
+	MaxAttempts         int `yaml:"max_attempts"`
+
+	MetaAPIBaseURL    string `yaml:"meta_api_base_url"`
+	MetaPixelID       string `yaml:"meta_pixel_id"`
+	MetaAccessToken   string `yaml:"meta_access_token"`
+	MetaTestEventCode string `yaml:"meta_test_event_code"`
+
+	RedditAPIBaseURL  string `yaml:"reddit_api_base_url"`
+	RedditPixelID     string `yaml:"reddit_pixel_id"`
+	RedditAccessToken string `yaml:"reddit_access_token"`
+	RedditTestMode    bool   `yaml:"reddit_test_mode"`
+
+	GoogleAPIBaseURL     string `yaml:"google_api_base_url"`
+	GoogleTokenURL       string `yaml:"google_token_url"`
+	GoogleCustomerID     string `yaml:"google_customer_id"`
+	GoogleDeveloperToken string `yaml:"google_developer_token"`
+	GoogleAccessToken    string `yaml:"google_access_token"`
+	GoogleRefreshToken   string `yaml:"google_refresh_token"`
+	GoogleClientID       string `yaml:"google_client_id"`
+	GoogleClientSecret   string `yaml:"google_client_secret"`
+	GoogleTrialActionID  string `yaml:"google_trial_action_id"`
+	GooglePaidActionID   string `yaml:"google_paid_action_id"`
 }
 
 var evmAddressPattern = regexp.MustCompile(`^0x[0-9a-fA-F]{40}$`)

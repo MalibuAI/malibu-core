@@ -241,3 +241,59 @@ func TestOAuthHandoffMigrationInvalidatesLegacyRows(t *testing.T) {
 		t.Fatalf("post-upgrade exchange: %v", err)
 	}
 }
+
+func TestOAuthHandoffIsNewAccountRoundTripAndMigration(t *testing.T) {
+	ctx := context.Background()
+	store := newTestStore(t)
+	createAccount(t, store, "acct_handoff")
+
+	// Simulate pre-column table missing is_new_account and verify idempotent ALTER.
+	if _, err := store.db.Exec(`
+		DROP TABLE oauth_handoffs;
+		CREATE TABLE oauth_handoffs (
+			token_hash BLOB PRIMARY KEY,
+			account_id TEXT NOT NULL REFERENCES accounts(account_id),
+			action TEXT NOT NULL DEFAULT '' CHECK (action IN ('', 'mint')),
+			created_at TEXT NOT NULL,
+			expires_at TEXT NOT NULL,
+			consumed_at TEXT NOT NULL DEFAULT ''
+		);
+		CREATE INDEX idx_oauth_handoffs_expires ON oauth_handoffs(expires_at)`); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		if err := store.ensureOAuthHandoffsIsNewAccountColumn(ctx); err != nil {
+			t.Fatalf("ensureOAuthHandoffsIsNewAccountColumn pass %d: %v", i, err)
+		}
+	}
+
+	newHash := auth.StateHash("is-new-true")
+	if err := store.StoreOAuthHandoff(ctx, storage.OAuthHandoff{
+		TokenHash: newHash, AccountID: "acct_handoff", Action: "mint", IsNewAccount: true,
+		CreatedAt: fixedTime(), ExpiresAt: fixedTime().Add(5 * time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	gotNew, err := store.ConsumeOAuthHandoff(ctx, newHash, oauthHandoffTestKey("new-true"), fixedTime())
+	if err != nil {
+		t.Fatalf("consume new: %v", err)
+	}
+	if !gotNew.IsNewAccount {
+		t.Fatal("expected IsNewAccount=true for newly created account handoff")
+	}
+
+	retHash := auth.StateHash("is-new-false")
+	if err := store.StoreOAuthHandoff(ctx, storage.OAuthHandoff{
+		TokenHash: retHash, AccountID: "acct_handoff", Action: "mint", IsNewAccount: false,
+		CreatedAt: fixedTime(), ExpiresAt: fixedTime().Add(5 * time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	gotRet, err := store.ConsumeOAuthHandoff(ctx, retHash, oauthHandoffTestKey("new-false"), fixedTime())
+	if err != nil {
+		t.Fatalf("consume returning: %v", err)
+	}
+	if gotRet.IsNewAccount {
+		t.Fatal("expected IsNewAccount=false for returning account handoff")
+	}
+}

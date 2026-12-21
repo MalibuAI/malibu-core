@@ -209,6 +209,7 @@ func (s *Server) handleOAuthCallback(flow oauthFlowConfig, w http.ResponseWriter
 	// it on a JSON error page on the API host.
 	issueKey := false
 	keyAction := ""
+	isNewAccount := false
 	account, err := s.store.LookupAccountByIdentity(r.Context(), flow.provider, identity.ProviderUserID)
 	if errors.Is(err, storage.ErrNotFound) {
 		var ref *signupRefusal
@@ -218,6 +219,7 @@ func (s *Server) handleOAuthCallback(flow oauthFlowConfig, w http.ResponseWriter
 			return
 		}
 		issueKey = true
+		isNewAccount = true
 	} else if err != nil {
 		s.redirectOAuthReturn(w, r, returnTo, "account_lookup_failed")
 		return
@@ -267,7 +269,7 @@ func (s *Server) handleOAuthCallback(flow oauthFlowConfig, w http.ResponseWriter
 	}
 	// The key is created when the console exchanges the handoff, so a failure
 	// here leaves no key behind.
-	if err := s.redirectOAuthHandoff(r.Context(), w, r, returnTo, account.AccountID, keyAction, extra, fragment); err != nil {
+	if err := s.redirectOAuthHandoff(r.Context(), w, r, returnTo, account.AccountID, keyAction, isNewAccount, extra, fragment); err != nil {
 		s.redirectOAuthReturn(w, r, returnTo, "handoff_failed")
 	}
 }
@@ -309,7 +311,10 @@ func (s *Server) handleHandoffExchange(w http.ResponseWriter, r *http.Request) {
 		s.attributeReferralBestEffort(r.Context(), handoff.AccountID, req.Ref, req.FirstClickAt, "oauth_handoff")
 	}
 	setNoStoreHeaders(w.Header())
-	writeJSON(w, http.StatusOK, map[string]any{"api_key": apiKey})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"api_key":        apiKey,
+		"is_new_account": handoff.IsNewAccount,
+	})
 }
 
 func (s *Server) recordOAuthKeyMint(r *http.Request, accountID string, key storage.APIKey) {
@@ -660,18 +665,19 @@ func (s *Server) callbackAllowedFor(provider, callback string) bool {
 	return u.Path != "/auth/google/callback"
 }
 
-func (s *Server) redirectOAuthHandoff(ctx context.Context, w http.ResponseWriter, r *http.Request, returnTo, accountID, action string, extra, fragment url.Values) error {
+func (s *Server) redirectOAuthHandoff(ctx context.Context, w http.ResponseWriter, r *http.Request, returnTo, accountID, action string, isNewAccount bool, extra, fragment url.Values) error {
 	token, err := auth.StateToken()
 	if err != nil {
 		return err
 	}
 	now := s.now()
 	if err := s.store.StoreOAuthHandoff(ctx, storage.OAuthHandoff{
-		TokenHash: auth.StateHash(token),
-		AccountID: accountID,
-		Action:    action,
-		CreatedAt: now,
-		ExpiresAt: now.Add(5 * time.Minute),
+		TokenHash:    auth.StateHash(token),
+		AccountID:    accountID,
+		Action:       action,
+		IsNewAccount: isNewAccount,
+		CreatedAt:    now,
+		ExpiresAt:    now.Add(5 * time.Minute),
 	}); err != nil {
 		return err
 	}

@@ -787,7 +787,7 @@ UPDATE prepaid_stripe_auto_recharge
 // ApplyStripeDisputeClosed idempotently settles a dispute ("won",
 // "warning_closed", or "lost"). When won or closed as a non-debited inquiry
 // ("warning_closed"), restores the dispute's clawed-back credits (capped to
-// non-refunded credits) and clears dispute_frozen if no other open disputes
+// non-refunded credits) and clears dispute_frozen if no other open or lost disputes
 // remain for the account. Unknown statuses fail closed to "lost". When lost
 // with a shortfall on an account with a live Unlimited Plan, the shortfall
 // still owed is collected (collectLostDisputeShortfallTx,
@@ -881,12 +881,46 @@ UPDATE prepaid_stripe_payments
 				restore = min(restore, max(credited-refunded, 0))
 			}
 			releaseShortfall := shortfall - keepShortfall
+			// Net restore against already-settled clawback_owed_credits (excluding
+			// remaining open disputes' shortfalls) so closing a shortfall-bearing
+			// dispute before a clawed-back dispute can never leave both paid_credits > 0
+			// and clawback_owed_credits > 0.
+			var curOwed int64
+			if err := conn.QueryRowContext(ctx, `
+SELECT COALESCE(clawback_owed_credits, 0) FROM prepaid_stripe_customers WHERE account_id = ?`, accountID).Scan(&curOwed); err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return fmt.Errorf("prepaid stripe: lookup clawback owed on won dispute: %w", err)
+			}
+			var openShortfall int64
+			if err := conn.QueryRowContext(ctx, `
+SELECT COALESCE(SUM(shortfall_credits), 0) FROM prepaid_stripe_disputes WHERE account_id = ? AND status = 'open'`, accountID).Scan(&openShortfall); err != nil {
+				return fmt.Errorf("prepaid stripe: lookup open dispute shortfall on won dispute: %w", err)
+			}
+			settledOwed := max(curOwed-releaseShortfall-openShortfall, 0)
+			offsetFromRestore := min(restore, settledOwed)
+			restore -= offsetFromRestore
+			settledOwed -= offsetFromRestore
+			totalOwedReduction := releaseShortfall + offsetFromRestore
+			var deductFromBalance int64
+			if keepShortfall > 0 && settledOwed > 0 {
+				bal, err := prepaidBalance(ctx, conn, accountID)
+				if err != nil {
+					return fmt.Errorf("prepaid stripe: lookup balance for deferred refund settlement: %w", err)
+				}
+				deductFromBalance = min(keepShortfall, min(settledOwed, bal.RawUSDCAvailable()))
+				totalOwedReduction += deductFromBalance
+			}
 			if restore > 0 {
 				if _, err := conn.ExecContext(ctx, `
 INSERT INTO prepaid_balances (account_id, paid_credits) VALUES (?, ?)
 ON CONFLICT(account_id) DO UPDATE SET paid_credits = paid_credits + excluded.paid_credits`,
 					accountID, restore); err != nil {
 					return fmt.Errorf("prepaid stripe: restore won dispute credits: %w", err)
+				}
+			} else if deductFromBalance > 0 {
+				if _, err := conn.ExecContext(ctx, `
+UPDATE prepaid_balances SET paid_credits = paid_credits - ? WHERE account_id = ?`,
+					deductFromBalance, accountID); err != nil {
+					return fmt.Errorf("prepaid stripe: settle deferred refund from balance on won dispute: %w", err)
 				}
 			}
 			var blockingCount int
@@ -903,7 +937,7 @@ UPDATE prepaid_stripe_customers
    SET dispute_frozen = ?,
        clawback_owed_credits = MAX(clawback_owed_credits - ?, 0),
        updated_at_utc = ?
- WHERE account_id = ?`, newFrozen, releaseShortfall, stamp, accountID); err != nil {
+ WHERE account_id = ?`, newFrozen, totalOwedReduction, stamp, accountID); err != nil {
 				return fmt.Errorf("prepaid stripe: unfreeze customer on won dispute: %w", err)
 			}
 			if err := restoreStripePromoOnDisputeWonTx(ctx, conn, disputeID, paymentIntentID, accountID, credited, refunded, now); err != nil {

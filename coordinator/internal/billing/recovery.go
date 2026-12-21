@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/augstar/macprovider-coordinator/internal/config"
 	"github.com/augstar/macprovider-coordinator/internal/poolmanifest"
 	"github.com/augstar/macprovider-coordinator/internal/sqliteutil"
 )
@@ -688,6 +689,8 @@ SELECT rl.id, rl.ts_utc, rl.request_id, rl.account_id, rl.model, rl.provider_ass
 			EffectivePrivacyOutcome:      privacyOutcome,
 			PositiveVerificationExcluded: positiveVerificationExcluded == 1,
 			RewardsExcluded:              rewardsExcluded == 1,
+			PoolManifestRoute:            isPool,
+			LongContextPrefillTiers:      s.LongContextPrefillTiers(),
 		}
 		result := ComputeCreditsWithCache(pp, cachedP, cp, ep, usageFor(errorCode.String, ep), FaultNone, input.RateEntry, multiplier, share)
 		// SPEC-005 v0.3.3 / SPEC-002 v1.5.2 (issue #168): the v0.3.1
@@ -746,6 +749,9 @@ SELECT rl.id, rl.ts_utc, rl.request_id, rl.account_id, rl.model, rl.provider_ass
 					input.RateEntry = chosenRate
 					input.MultiplierPPM = chosenMult
 					input.MemberPricingApplied = true
+					if pp != nil && len(input.LongContextPrefillTiers) > 0 {
+						input.RateEntry = ApplyLongContextPrefillTier(input.RateEntry, *pp, input.LongContextPrefillTiers)
+					}
 					result = ComputeCreditsWithCache(pp, cachedP, cp, ep, usageFor(errorCode.String, ep), FaultNone, input.RateEntry, input.MultiplierPPM, share)
 				}
 			}
@@ -1342,30 +1348,52 @@ func creditEvidenceArchivedTx(ctx context.Context, tx *sql.Tx, requestCreditID i
 	return n > 0, err
 }
 
-func memberContractMismatch(input HotPathInput, isMemberRow, usesCachedDiscount bool, promptRate, completionRate, multiplier, share int64, rowCacheRate sql.NullInt64) bool {
-	if share != input.ProviderShareBps {
-		return true
-	}
-	if isMemberRow {
-		if multiplier != globalMultiplierDenom {
-			return true
-		}
-		basePrompt := scaleRateByMultiplierPPM(input.RateEntry.PromptCreditsPerMtok, input.MultiplierPPM)
-		baseCompletion := scaleRateByMultiplierPPM(input.RateEntry.CompletionCreditsPerMtok, input.MultiplierPPM)
-		baseCache := scaleRateByMultiplierPPM(input.RateEntry.EffectivePromptCacheHitCreditsPerMtok(), input.MultiplierPPM)
-		if promptRate <= 0 || promptRate > basePrompt || completionRate <= 0 || completionRate > baseCompletion {
-			return true
-		}
-		if rowCacheRate.Valid {
-			if rowCacheRate.Int64 < 0 || rowCacheRate.Int64 > min(baseCache, promptRate) {
-				return true
-			}
-		} else if usesCachedDiscount {
-			return true
-		}
+func memberRateBoundsMatch(
+	baseRate RateCardEntry,
+	snapshotMultiplier, snapshotShare int64,
+	promptTokens *int64,
+	prefillTiers []config.LongContextPrefillTier,
+	promptRate, completionRate, rowMultiplier, rowShare int64,
+	rowCacheRate sql.NullInt64,
+) bool {
+	if rowShare != snapshotShare || rowMultiplier != globalMultiplierDenom || !rowCacheRate.Valid {
 		return false
 	}
-	if multiplier != input.MultiplierPPM {
+	basePrompt := scaleRateByMultiplierPPM(baseRate.PromptCreditsPerMtok, snapshotMultiplier)
+	baseCompletion := scaleRateByMultiplierPPM(baseRate.CompletionCreditsPerMtok, snapshotMultiplier)
+	baseCache := scaleRateByMultiplierPPM(baseRate.EffectivePromptCacheHitCreditsPerMtok(), snapshotMultiplier)
+	maxPrompt, maxCache := basePrompt, baseCache
+	if promptTokens != nil && len(prefillTiers) > 0 {
+		scaledBase := RateCardEntry{
+			PromptCreditsPerMtok:     basePrompt,
+			CompletionCreditsPerMtok: baseCompletion,
+		}
+		scaledBase.SetPromptCacheHitCreditsPerMtok(baseCache)
+		tieredBase := ApplyLongContextPrefillTier(scaledBase, *promptTokens, prefillTiers)
+		if tieredBase.PromptCreditsPerMtok > maxPrompt {
+			maxPrompt = tieredBase.PromptCreditsPerMtok
+		}
+		if tc := tieredBase.EffectivePromptCacheHitCreditsPerMtok(); tc > maxCache {
+			maxCache = tc
+		}
+	}
+	if promptRate <= 0 || promptRate > maxPrompt || completionRate <= 0 || completionRate > baseCompletion {
+		return false
+	}
+	if rowCacheRate.Int64 < 0 || rowCacheRate.Int64 > min(maxCache, promptRate) {
+		return false
+	}
+	if baseCache > 0 && rowCacheRate.Int64 == 0 {
+		return false
+	}
+	return true
+}
+
+func memberContractMismatch(input HotPathInput, isMemberRow, usesCachedDiscount bool, promptRate, completionRate, multiplier, share int64, rowCacheRate sql.NullInt64) bool {
+	if isMemberRow {
+		return !memberRateBoundsMatch(input.RateEntry, input.MultiplierPPM, input.ProviderShareBps, input.PromptTokens, input.LongContextPrefillTiers, promptRate, completionRate, multiplier, share, rowCacheRate)
+	}
+	if share != input.ProviderShareBps || multiplier != input.MultiplierPPM {
 		return true
 	}
 	if usesCachedDiscount {

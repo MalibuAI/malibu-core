@@ -13,10 +13,10 @@ import (
 )
 
 const (
-	defaultFenceDrainTimeout   = 45 * time.Second
-	maxFenceDrainTimeout       = 300 * time.Second
-	fenceDrainPollInterval     = 25 * time.Millisecond
-	fenceJournalRetryInterval  = 500 * time.Millisecond
+	defaultFenceDrainTimeout  = 45 * time.Second
+	maxFenceDrainTimeout      = 300 * time.Second
+	fenceDrainPollInterval    = 25 * time.Millisecond
+	fenceJournalRetryInterval = 500 * time.Millisecond
 )
 
 // ReplicationFenceHooks connects the router's operator fence endpoints to the

@@ -1429,8 +1429,8 @@ func TestStripeInterveningDepositDuringOpenShortfallBothOrders(t *testing.T) {
 	now := memberDay(1)
 
 	for _, tc := range []struct {
-		name      string
-		closeOrd  [2]string
+		name     string
+		closeOrd [2]string
 	}{
 		{"dp1_then_dp2", [2]string{"dp_id_1", "dp_id_2"}},
 		{"dp2_then_dp1", [2]string{"dp_id_2", "dp_id_1"}},

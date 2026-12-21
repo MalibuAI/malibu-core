@@ -175,6 +175,22 @@ func TestCertReplicationRoundTripAndSecurity(t *testing.T) {
 		t.Fatalf("stale file was not pruned: %v", err)
 	}
 
+	// Exact MaxCertFileBytes (1 MiB) padded base64 file must be accepted.
+	exactBytes := bytes.Repeat([]byte("c"), MaxCertFileBytes)
+	exactSum := sha256.Sum256(exactBytes)
+	exactDst := t.TempDir()
+	exactSt, err := InstallCertBundle(exactDst, CertBundle{
+		Version: ProtocolVersion,
+		Files: []CertFile{{
+			Path:       "caddy/certificates/acme/exact.crt",
+			SHA256:     hex.EncodeToString(exactSum[:]),
+			ContentB64: base64.StdEncoding.EncodeToString(exactBytes),
+		}},
+	})
+	if err != nil || !exactSt.Verified || exactSt.Files != 1 {
+		t.Fatalf("exact MaxCertFileBytes (1 MiB) rejected: st=%+v err=%v", exactSt, err)
+	}
+
 	// Pre-decode size cap rejects oversized base64 without allocating huge slice.
 	oversize := base64.StdEncoding.EncodeToString(bytes.Repeat([]byte("a"), MaxCertFileBytes+1))
 	osSum := sha256.Sum256(bytes.Repeat([]byte("a"), MaxCertFileBytes+1))

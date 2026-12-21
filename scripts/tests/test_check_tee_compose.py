@@ -1358,6 +1358,7 @@ class StandbyComposeTest(unittest.TestCase):
             yaml.safe_load(ctc.DEFAULT_COMPOSE.read_text()),
             tomllib.loads(ctc.DEFAULT_STANDBY_PHALA.read_text()),
             require_pinned=True,
+            staging_compose_text=ctc.DEFAULT_COMPOSE.read_text(),
         )
 
     def test_committed_standby_passes_and_print_expected_matches(self) -> None:
@@ -1387,6 +1388,14 @@ class StandbyComposeTest(unittest.TestCase):
             ),
             "missing source commit pin": base.replace(
                 "    # image-source-commit: 393c04029578c9a82f6f8a3d76c359020b95978e\n", "",
+            ),
+            "mismatched source commit pin": base.replace(
+                "    # image-source-commit: 393c04029578c9a82f6f8a3d76c359020b95978e\n",
+                "    # image-source-commit: " + ("a" * 40) + "\n",
+            ),
+            "mismatched inputs id pin": base.replace(
+                "    # image-inputs-id: 3c590d9090123a9cf13c49f698c8214bffef6a2d26ce0576fb5e17e1aa1f1351\n",
+                "    # image-inputs-id: " + ("b" * 64) + "\n",
             ),
             "non-tmpfs peer-key volume": base.replace("type: tmpfs", "type: ext4"),
         }

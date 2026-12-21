@@ -61,6 +61,12 @@ func TestPeerKeyInitAndSeedFileLoading(t *testing.T) {
 	if fi.Mode().Perm() != 0o400 {
 		t.Fatalf("seed mode = %o, want 0400", fi.Mode().Perm())
 	}
+	if err := checkSeedFileOwner(fi, os.Getuid()); err != nil {
+		t.Fatalf("checkSeedFileOwner rejected matching uid: %v", err)
+	}
+	if err := checkSeedFileOwner(fi, os.Getuid()+1); err == nil {
+		t.Fatal("checkSeedFileOwner accepted mismatched uid")
+	}
 
 	// Reject non-clean / relative / symlink / wrong-length / permissive-dir paths.
 	for _, tc := range []struct {

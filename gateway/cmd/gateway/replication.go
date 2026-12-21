@@ -74,8 +74,20 @@ type replicationOptions struct {
 	Interval      time.Duration
 }
 
+// checkSeedFileOwner verifies fi is owned by wantUID.
+func checkSeedFileOwner(fi os.FileInfo, wantUID int) error {
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		return fmt.Errorf("cannot determine file owner")
+	}
+	if int(st.Uid) != wantUID {
+		return fmt.Errorf("owner uid %d must match current process uid %d", st.Uid, wantUID)
+	}
+	return nil
+}
+
 // readPeerSeedFile reads a 64-hex-character Ed25519 seed from an owner-only
-// regular file without following symlinks.
+// regular file owned by the current process user without following symlinks.
 func readPeerSeedFile(path string) ([]byte, error) {
 	if !filepath.IsAbs(path) {
 		return nil, fmt.Errorf("must be an absolute path")
@@ -91,6 +103,9 @@ func readPeerSeedFile(path string) ([]byte, error) {
 	}
 	if !fi.Mode().IsRegular() {
 		return nil, fmt.Errorf("must be a regular file")
+	}
+	if err := checkSeedFileOwner(fi, os.Getuid()); err != nil {
+		return nil, err
 	}
 	if fi.Mode().Perm()&0o077 != 0 {
 		return nil, fmt.Errorf("mode %04o must be owner-only (no group/other permissions)", fi.Mode().Perm())

@@ -2410,6 +2410,7 @@ def check_standby(
     staging_compose: dict[str, Any] | None,
     standby_phala: dict[str, Any] | None,
     require_pinned: bool = False,
+    staging_compose_text: str = "",
 ) -> list[str]:
     """Validate deploy/tee/docker-compose.standby.yaml and deploy/tee/phala.standby.toml."""
     errors: list[str] = []
@@ -2486,6 +2487,19 @@ def check_standby(
         errors.append(f"docker-compose.standby.yaml: must have exactly one valid # image-source-commit line, got {st_sources}")
     if len(st_inputs) != 1 or (pinned and not HEX64_RE.match(st_inputs[0])) or (not pinned and st_inputs[0] != "<pin>"):
         errors.append(f"docker-compose.standby.yaml: must have exactly one valid # image-inputs-id line, got {st_inputs}")
+    if staging_compose_text:
+        sg_sources = sorted(set(re.findall(r"^    # image-source-commit: (\S+)$", staging_compose_text, re.M)))
+        sg_inputs = sorted(set(re.findall(r"^    # image-inputs-id: (\S+)$", staging_compose_text, re.M)))
+        if len(st_sources) == 1 and sg_sources and st_sources != sg_sources:
+            errors.append(
+                f"docker-compose.standby.yaml: # image-source-commit {st_sources} must match "
+                f"docker-compose.staging.yaml {sg_sources}"
+            )
+        if len(st_inputs) == 1 and sg_inputs and st_inputs != sg_inputs:
+            errors.append(
+                f"docker-compose.standby.yaml: # image-inputs-id {st_inputs} must match "
+                f"docker-compose.staging.yaml {sg_inputs}"
+            )
     if isinstance(staging_compose, dict) and isinstance(staging_compose.get("services"), dict):
         st_svcs = staging_compose["services"]
         for svc_name in ("gateway", "caddy", "netns", "config-init"):
@@ -2678,6 +2692,7 @@ def main(argv: list[str] | None = None) -> int:
             staging_doc,
             tomllib.loads(standby_phala_text),
             require_pinned=args.require_pinned,
+            staging_compose_text=compose_text,
         )
     if args.readme == DEFAULT_README:
         dockerfiles = [read_regular(TEE_DIR / f"Dockerfile.{n}").decode() for n in ("gateway", "tee-router")]

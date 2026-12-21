@@ -403,8 +403,9 @@ def verify(raw: bytes, deploy_dir: Path = DEPLOY_DIR, target: str = "staging") -
     # Refuse escapes, line-continuation joins, and multi-document YAML across all targets.
     for h_err in hidden_text_errors(compose_text):
         errors.append(h_err.replace("docker-compose.prod.yaml (attested)", compose_name))
+    joined_compose = re.sub(r"\\\n[ \t]*", "", compose_text)
     for bad in sorted(FORBIDDEN_PEER_SEED_ENVS):
-        if re.search(rf"\b{re.escape(bad)}\b", compose_text):
+        if re.search(rf"\b{re.escape(bad)}\b", joined_compose):
             errors.append(f"{compose_name}: {bad} is forbidden in TEE compose (use peer-key-init and _FILE)")
         if type(envs) is list and bad in envs:
             errors.append(f"allowed_envs: {bad} is forbidden in TEE deployments (use peer-key-init and _FILE)")

@@ -326,7 +326,7 @@ func InstallCertBundle(caddyDataDir string, bundle CertBundle) (CertSyncStats, e
 			return st, fmt.Errorf("replica: duplicate cert path %q", f.Path)
 		}
 		seen[f.Path] = struct{}{}
-		if base64.StdEncoding.DecodedLen(len(f.ContentB64)) > MaxCertFileBytes {
+		if len(f.ContentB64) > base64.StdEncoding.EncodedLen(MaxCertFileBytes) {
 			return st, fmt.Errorf("replica: cert file %q exceeds %d bytes", f.Path, MaxCertFileBytes)
 		}
 		raw, err := base64.StdEncoding.DecodeString(f.ContentB64)

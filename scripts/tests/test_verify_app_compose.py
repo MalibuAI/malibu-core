@@ -951,6 +951,12 @@ class ProvenanceTest(unittest.TestCase):
             multi_doc = dict(doc, docker_compose_file=bad_yaml)
             m_errs, _ = vac.verify(json.dumps(multi_doc).encode("utf-8"), deploy, target="standby")
             self.assertTrue(any("single YAML document" in e for e in m_errs), m_errs)
+            # Line-continuation split forbidden peer seed env must be rejected.
+            split_seed = st_compose + '\n# MACPROVIDER_GATEWAY_PEER_KEY_\\\n  SEED: "x"\n'
+            (deploy / "docker-compose.standby.yaml").write_text(split_seed)
+            split_doc = dict(doc, docker_compose_file=split_seed)
+            s_errs, _ = vac.verify(json.dumps(split_doc).encode("utf-8"), deploy, target="standby")
+            self.assertTrue(any("MACPROVIDER_GATEWAY_PEER_KEY_SEED" in e and "forbidden" in e for e in s_errs), s_errs)
 
 
 if __name__ == "__main__":

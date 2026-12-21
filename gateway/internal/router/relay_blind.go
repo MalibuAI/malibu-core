@@ -101,7 +101,7 @@ func (s *Server) handleRelayBlindRouteReservations(w http.ResponseWriter, r *htt
 		}
 	}
 	if !contentEncodingSupported(r.Header.Values("Content-Encoding")) {
-		writeSpec019PreflightError(w, http.StatusUnsupportedMediaType, "request_content_encoding_unsupported", "v0.1.0 accepts `Content-Encoding: identity` or no `Content-Encoding` header; compressed request bodies are deferred to v0.2 per §10.", "Content-Encoding")
+		writeSpec019PreflightError(w, http.StatusUnsupportedMediaType, "request_content_encoding_unsupported", unsupportedIdentityContentEncodingMessage, "Content-Encoding")
 		return
 	}
 	if authn.WalletSession != nil && !s.admitRelayBlindWalletMetadata(w, r, authn.WalletSession, body) {
@@ -345,7 +345,7 @@ func (s *Server) handleRelayBlindMessagesDisabled(w http.ResponseWriter, r *http
 	}
 	body, nonRelayTooLarge, err := readRelayBlindDisabledProbeBody(w, r, s.policy().Limits.RequestBodyBytes)
 	if err != nil {
-		writeRequestBodyReadError(w, err)
+		writeAnthropicRequestBodyReadError(w, err)
 		return
 	}
 	probe, ok, malformed := parseRelayBlindEnvelopeProbe(body)
@@ -438,7 +438,7 @@ func (s *Server) handleRelayBlindEndpointDisabledBody(w http.ResponseWriter, r *
 		}
 	}
 	if !contentEncodingSupported(r.Header.Values("Content-Encoding")) {
-		writeSpec019PreflightError(w, http.StatusUnsupportedMediaType, "request_content_encoding_unsupported", "v0.1.0 accepts `Content-Encoding: identity` or no `Content-Encoding` header; compressed request bodies are deferred to v0.2 per §10.", "Content-Encoding")
+		writeSpec019PreflightError(w, http.StatusUnsupportedMediaType, "request_content_encoding_unsupported", unsupportedIdentityContentEncodingMessage, "Content-Encoding")
 		return
 	}
 	if authn.WalletSession != nil && !s.admitRelayBlindWalletMetadata(w, r, authn.WalletSession, body) {

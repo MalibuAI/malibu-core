@@ -389,6 +389,8 @@ func (a *anthropicMessagesAdapter) Flush() {
 	}
 }
 
+func (a *anthropicMessagesAdapter) Unwrap() http.ResponseWriter { return a.dst }
+
 func (a *anthropicMessagesAdapter) drainDedupeCapture() []byte {
 	out := a.dedupeCapture
 	a.dedupeCapture = nil
@@ -3950,6 +3952,19 @@ func (s *Server) handleAnthropicCountTokens(w http.ResponseWriter, r *http.Reque
 	}
 	r = r.WithContext(withTrustTier(r.Context(), tier))
 
+	enc, encOK := parseContentEncoding(r.Header.Values("Content-Encoding"))
+	isEHBP := len(r.Header.Values(ehbp.EncapsulatedKeyHeader)) > 0
+	if (isEHBP || authn.WalletSession != nil) && (!encOK || enc != "identity") {
+		drainOversizeRequestBody(w, r.Body, 0)
+		writeAnthropicMessagesError(w, http.StatusUnsupportedMediaType, "invalid_request_error", "request_content_encoding_unsupported", unsupportedIdentityContentEncodingMessage)
+		return
+	}
+	if !encOK {
+		drainOversizeRequestBody(w, r.Body, 0)
+		writeAnthropicMessagesError(w, http.StatusUnsupportedMediaType, "invalid_request_error", "request_content_encoding_unsupported", unsupportedPlaintextContentEncodingMessage)
+		return
+	}
+
 	limit := s.policy().Limits.RequestBodyBytes
 	if limit <= 0 {
 		limit = 2 << 20
@@ -3969,13 +3984,22 @@ func (s *Server) handleAnthropicCountTokens(w http.ResponseWriter, r *http.Reque
 		writeAnthropicMessagesError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "request_too_large", "Request body too large")
 		return
 	}
-	enc, encOK := parseContentEncoding(r.Header.Values("Content-Encoding"))
-	if !encOK {
-		writeAnthropicMessagesError(w, http.StatusUnsupportedMediaType, "invalid_request_error", "request_content_encoding_unsupported", unsupportedPlaintextContentEncodingMessage)
-		return
-	}
 	if enc == "gzip" {
+		accountID := ""
+		if authn.Bearer != nil {
+			accountID = authn.Bearer.AccountID
+		}
+		if !s.admitChatStart(adapter, r, accountID) {
+			adapter.finish()
+			return
+		}
+		releaseGzip, ok := s.acquireGzipDecodeSlot()
+		if !ok {
+			writeAnthropicMessagesError(w, http.StatusServiceUnavailable, "api_error", "routed_backend_busy", "Too many compressed requests in progress; retry shortly")
+			return
+		}
 		decoded, gErr := decodeGzipRequestBody(body, limit)
+		releaseGzip()
 		if errors.Is(gErr, errRequestBodyTooLarge) {
 			writeAnthropicMessagesError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "request_too_large", "Request body too large")
 			return

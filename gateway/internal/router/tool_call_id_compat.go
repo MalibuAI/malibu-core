@@ -42,6 +42,11 @@ func toRequestAcceptedToolCallID(id string) string {
 // still returns invalid_tool_call_id. IDs that already match AC-31 are
 // forwarded unchanged (Cline / macprovider-emitted UUIDs).
 func rewriteChatRequestToolCallIDs(body []byte) []byte {
+	// Skip full []map[string]any decoding on requests that cannot contain
+	// tool_calls/tool_call_id keys (including Unicode-escaped forms).
+	if !bytes.Contains(body, []byte("tool_call")) && !bytes.Contains(body, []byte(`\u`)) {
+		return body
+	}
 	var payload map[string]json.RawMessage
 	if err := json.Unmarshal(body, &payload); err != nil {
 		return body

@@ -568,19 +568,159 @@ func TestGzipRejectedForEHBPWalletSessionAndRelayBlind(t *testing.T) {
 }
 
 func TestSanitizeUpstreamError408RequestBodyTimeout(t *testing.T) {
-	status, body := sanitizeUpstreamErrorResponse(http.StatusRequestTimeout, nil, false, false)
+	// Gateway-authored adapters set TrustGatewayCodes=true and must preserve 408
+	// request_body_timeout with retryable=true and canonical wording.
+	status, body := sanitizeErrorEnvelopeWithOptions(http.StatusRequestTimeout, []byte(`{"error":{"type":"invalid_request_error","code":"request_body_timeout","message":"timed out talking to http://10.0.0.5:8080/internal","retryable":true}}`), sanitizeErrorOptions{
+		TrustGatewayCodes:     true,
+		PreserveAdapterFields: true,
+	})
 	if status != http.StatusRequestTimeout {
-		t.Fatalf("status=%d want 408", status)
-	}
-	assertOpenAIErrorEnvelope(t, body, "request_body_timeout", true)
-
-	dirty := []byte(`{"error":{"type":"invalid_request_error","code":"request_body_timeout","message":"timed out talking to http://10.0.0.5:8080/internal"}}`)
-	status, body = sanitizeUpstreamErrorResponse(http.StatusRequestTimeout, dirty, false, false)
-	if status != http.StatusRequestTimeout {
-		t.Fatalf("status=%d want 408", status)
+		t.Fatalf("trusted status=%d want 408", status)
 	}
 	assertOpenAIErrorEnvelope(t, body, "request_body_timeout", true)
 	if bytes.Contains(body, []byte("10.0.0.5")) {
 		t.Fatalf("internal IP leaked in sanitized error: %s", body)
+	}
+
+	// Untrusted upstream/coordinator 408 responses (empty body or request_timeout)
+	// must NOT be fabricated into retryable request_body_timeout.
+	for _, raw := range [][]byte{nil, []byte(`{"error":{"code":"request_timeout","message":"upstream timed out","retryable":false}}`)} {
+		status, body = sanitizeUpstreamErrorResponse(http.StatusRequestTimeout, raw, false, false)
+		if status == http.StatusRequestTimeout && bytes.Contains(body, []byte("request_body_timeout")) {
+			t.Fatalf("untrusted 408 raw=%q rewritten to request_body_timeout: %s", raw, body)
+		}
+		assertOpenAIErrorEnvelope(t, body, "invalid_request", false)
+	}
+
+	// Untrusted mid-stream SSE error frames must NOT pass through request_body_timeout.
+	safeCode, _, _, retryable := sanitizeStreamErrorFields("request_body_timeout", "invalid_request_error", "fake upload timeout", nil)
+	if safeCode == "request_body_timeout" {
+		t.Fatalf("mid-stream request_body_timeout passed through (retryable=%v)", retryable)
+	}
+}
+
+func TestGzipPreDecodeRateLimitAndConcurrencyCap(t *testing.T) {
+	t.Run("concurrency_cap_chat_and_count_tokens", func(t *testing.T) {
+		_, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(cfg *config.Config) {
+			cfg.Features.AnthropicMessagesEnabled = true
+			cfg.Limits.RequestBodyBytes = 64 << 10
+		}, WithHTTPClient(noopClient()))
+		key := createAccountAndKey(t, store, cfg, "acct_gzip_sem")
+		srv := New(cfg, store, fakeOAuth{}, WithNow(fixedNow), WithHTTPClient(noopClient()))
+		for i := 0; i < cap(srv.gzipDecodeSem); i++ {
+			srv.gzipDecodeSem <- struct{}{}
+		}
+		h := srv.Handler()
+		payload := gzipBytes(t, []byte(`{"model":"model-a","messages":[{"role":"user","content":"hi"}]}`))
+		for _, tc := range []struct {
+			path      string
+			anthropic bool
+		}{
+			{"/v1/chat/completions", false},
+			{"/v1/messages/count_tokens", true},
+		} {
+			req := httptest.NewRequest(http.MethodPost, tc.path, bytes.NewReader(payload))
+			req.Header.Set("Authorization", "Bearer "+key)
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Content-Encoding", "gzip")
+			rr := httptest.NewRecorder()
+			h.ServeHTTP(rr, req)
+			if rr.Code != http.StatusServiceUnavailable {
+				t.Fatalf("%s status=%d want 503 body=%s", tc.path, rr.Code, rr.Body.String())
+			}
+			if rr.Header().Get("Retry-After") != "1" {
+				t.Fatalf("%s Retry-After=%q want 1", tc.path, rr.Header().Get("Retry-After"))
+			}
+			if tc.anthropic {
+				assertAnthropicErrorEnvelope(t, rr.Body.Bytes(), "routed_backend_busy", true)
+			} else {
+				assertOpenAIErrorEnvelope(t, rr.Body.Bytes(), "routed_backend_busy", true)
+			}
+		}
+	})
+
+	t.Run("rate_limited_before_zip_bomb_decode", func(t *testing.T) {
+		_, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(cfg *config.Config) {
+			cfg.Features.AnthropicMessagesEnabled = true
+			cfg.Limits.RequestBodyBytes = 64 << 10
+			cfg.Quotas.AccountRequestRatePerSecond = 1
+		}, WithHTTPClient(noopClient()))
+		key := createAccountAndKey(t, store, cfg, "acct_gzip_rate")
+		h := New(cfg, store, fakeOAuth{}, WithNow(fixedNow), WithHTTPClient(noopClient())).Handler()
+		bomb := gzipBytes(t, bytes.Repeat([]byte("a"), 128<<10))
+		for _, tc := range []struct {
+			path      string
+			anthropic bool
+		}{
+			{"/v1/chat/completions", false},
+			{"/v1/messages/count_tokens", true},
+		} {
+			req := httptest.NewRequest(http.MethodPost, tc.path, bytes.NewReader(bomb))
+			req.Header.Set("Authorization", "Bearer "+key)
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Content-Encoding", "gzip")
+			rr := httptest.NewRecorder()
+			h.ServeHTTP(rr, req)
+			if tc.path == "/v1/chat/completions" && rr.Code != http.StatusRequestEntityTooLarge {
+				t.Fatalf("first bomb status=%d want 413 body=%s", rr.Code, rr.Body.String())
+			}
+			if tc.path == "/v1/messages/count_tokens" && rr.Code != http.StatusTooManyRequests {
+				t.Fatalf("second bomb status=%d want 429 body=%s", rr.Code, rr.Body.String())
+			}
+		}
+	})
+}
+
+func TestCountTokensRejectsGzipForEHBPAndWalletSession(t *testing.T) {
+	h, store, _, cfg := newWalletSessionHarness(t, walletInferenceClient())
+	apiKey := createAccountAndKey(t, store, cfg, "acct_ct_identity")
+	client := registerWalletSessionViaAPI(t, h, cfg, apiKey, "acct_ct_identity", []string{"model-a"})
+	compressed := gzipBytes(t, []byte(`{"model":"model-a","messages":[{"role":"user","content":"hi"}]}`))
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/messages/count_tokens", bytes.NewReader(compressed))
+	req.Header.Set("Authorization", "Bearer "+apiKey)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Content-Encoding", "gzip")
+	req.Header.Set(ehbp.EncapsulatedKeyHeader, "AQID")
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	if rr.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("count_tokens EHBP gzip status=%d want 415 body=%s", rr.Code, rr.Body.String())
+	}
+	assertAnthropicErrorEnvelope(t, rr.Body.Bytes(), "request_content_encoding_unsupported", false)
+
+	wreq := httptest.NewRequest(http.MethodPost, "/v1/messages/count_tokens", bytes.NewReader(compressed))
+	wreq.Header.Set("Authorization", "Bearer "+client.Bearer)
+	wreq.Header.Set("Content-Type", "application/json")
+	wreq.Header.Set("Content-Encoding", "gzip")
+	wrr := httptest.NewRecorder()
+	h.ServeHTTP(wrr, wreq)
+	if wrr.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("count_tokens wallet gzip status=%d want 415 body=%s", wrr.Code, wrr.Body.String())
+	}
+	assertAnthropicErrorEnvelope(t, wrr.Body.Bytes(), "request_content_encoding_unsupported", false)
+}
+
+func TestResponseWrappersUnwrapForReadDeadline(t *testing.T) {
+	base := httptest.NewRecorder()
+	sw := &statusWriter{ResponseWriter: base}
+	if sw.Unwrap() != base {
+		t.Fatal("statusWriter.Unwrap did not return underlying writer")
+	}
+	aa := newAnthropicMessagesAdapter(base, "req-1", fixedNow)
+	if aa.Unwrap() != base {
+		t.Fatal("anthropicMessagesAdapter.Unwrap did not return underlying writer")
+	}
+	ra := newResponsesAdapter(base, "req-2", fixedNow)
+	if ra.Unwrap() != base {
+		t.Fatal("responsesAdapter.Unwrap did not return underlying writer")
+	}
+}
+
+func TestRewriteChatRequestToolCallIDsFastPath(t *testing.T) {
+	raw := []byte(`{"model":"model-a","messages":[{"role":"user","content":"hi"}]}`)
+	got := rewriteChatRequestToolCallIDs(raw)
+	if &got[0] != &raw[0] {
+		t.Fatal("expected fast path to return original slice without reallocating")
 	}
 }

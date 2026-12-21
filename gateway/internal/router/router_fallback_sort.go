@@ -454,7 +454,7 @@ func (w *fallbackAttemptWriter) shouldRetryPreStreamFallback(ctx, upCtx context.
 		"invalid_request", "invalid_request_body", "invalid_sort_header", "invalid_trust_header", "zdr_stateful_unsupported", "enclave_cache_route_unsupported",
 		"n_must_be_1", "unsupported_sampling_parameter", "invalid_conversation_tag",
 		"settlement_failed", "privacy_mode_unsatisfied", "tool_calls_dropped", "routed_billing_unavailable",
-		"quota_reservation_failed", "request_timeout", "provider_timeout":
+		"quota_reservation_failed", "request_timeout", "request_body_timeout", "provider_timeout":
 		return false
 	}
 	if w.status == http.StatusTooManyRequests || w.status >= http.StatusInternalServerError {

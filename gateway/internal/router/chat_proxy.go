@@ -367,6 +367,33 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 	isEHBPRequest := len(r.Header.Values(ehbp.EncapsulatedKeyHeader)) > 0
 	enc, encOK := parseContentEncoding(r.Header.Values("Content-Encoding"))
+	// Reject unsupported encodings (and non-identity EHBP) before buffering up
+	// to RequestBodyBytes for non-wallet-session requests. Wallet-session
+	// callers still verify their signature over raw wire bytes first (401).
+	if authn.WalletSession == nil {
+		if isEHBPRequest && (!encOK || enc != "identity") {
+			drainOversizeRequestBody(w, r.Body, 0)
+			writeSpec019PreflightError(
+				w,
+				http.StatusUnsupportedMediaType,
+				"request_content_encoding_unsupported",
+				unsupportedIdentityContentEncodingMessage,
+				"Content-Encoding",
+			)
+			return
+		}
+		if !encOK {
+			drainOversizeRequestBody(w, r.Body, 0)
+			writeSpec019PreflightError(
+				w,
+				http.StatusUnsupportedMediaType,
+				"request_content_encoding_unsupported",
+				unsupportedPlaintextContentEncodingMessage,
+				"Content-Encoding",
+			)
+			return
+		}
+	}
 	isGzipPlaintext := !isEHBPRequest && authn.WalletSession == nil && encOK && enc == "gzip"
 	// The encoded envelope needs base64 expansion and bounded clear metadata.
 	// Plaintext (including gzip wire bytes) retains its original body limit below.
@@ -418,19 +445,24 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			)
 			return
 		}
-	} else if !encOK {
-		writeSpec019PreflightError(
-			w,
-			http.StatusUnsupportedMediaType,
-			"request_content_encoding_unsupported",
-			unsupportedPlaintextContentEncodingMessage,
-			"Content-Encoding",
-		)
-		return
 	}
 	clientBody := originalBody
+	chatStartAdmitted := false
 	if isGzipPlaintext {
+		// Relay-blind envelopes are rejected with 415 under gzip, so charging
+		// the plaintext rate bucket before decompression protects against
+		// un-rate-limited zip-bomb amplification.
+		if !s.admitChatStartWithPolicy(w, r, subject.AccountID, p) {
+			return
+		}
+		chatStartAdmitted = true
+		releaseGzip, ok := s.acquireGzipDecodeSlot()
+		if !ok {
+			writeError(w, http.StatusServiceUnavailable, "server_error", "routed_backend_busy", "Too many compressed requests in progress; retry shortly")
+			return
+		}
 		decoded, gErr := decodeGzipRequestBody(originalBody, p.Limits.RequestBodyBytes)
+		releaseGzip()
 		if errors.Is(gErr, errRequestBodyTooLarge) {
 			writeError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "request_too_large", "Request body too large")
 			return
@@ -439,6 +471,9 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Invalid gzip request body")
 			return
 		}
+		// Release the compressed wire buffer immediately; isGzipPlaintext
+		// excludes wallet-session and EHBP paths that need originalBody.
+		originalBody = nil
 		body = decoded
 		clientBody = decoded
 		if _, envelope, malformed := parseRelayBlindEnvelopeProbe(body); envelope || malformed {
@@ -495,7 +530,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "request_too_large", "Request body too large")
 		return
 	}
-	if !s.admitChatStartWithPolicy(w, r, subject.AccountID, p) {
+	if !chatStartAdmitted && !s.admitChatStartWithPolicy(w, r, subject.AccountID, p) {
 		return
 	}
 	dedupeEntrypoint := idlessDedupeEntrypointChat
@@ -5309,6 +5344,8 @@ func (sw *statusWriter) Flush() {
 		f.Flush()
 	}
 }
+
+func (sw *statusWriter) Unwrap() http.ResponseWriter { return sw.ResponseWriter }
 
 // writeSSEError emits an SSE error event followed by `data: [DONE]`.
 // errType is the OpenAI error `type` field. Call sites use this

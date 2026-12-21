@@ -13,9 +13,9 @@ import (
 const (
 	defaultRequestBodyLimitBytes int64 = 32 << 20
 	gzipDecodeChunkBytes               = 32 << 10
+	maxConcurrentGzipDecodes           = 4
 
-	requestBodyTimeoutErrorCode = "request_body_timeout"
-	requestBodyTimeoutMessage   = "Timed out reading request body; retry the request"
+	requestBodyTimeoutMessage = "Timed out reading request body; retry the request"
 
 	unsupportedPlaintextContentEncodingMessage = "Unsupported Content-Encoding; send no Content-Encoding header, identity, or a single gzip encoding."
 	unsupportedIdentityContentEncodingMessage  = "Unsupported Content-Encoding for this request type; send Content-Encoding: identity or omit the header."
@@ -25,6 +25,18 @@ var (
 	errRequestBodyTooLarge    = errors.New("request body too large")
 	errInvalidGzipRequestBody = errors.New("invalid gzip request body")
 )
+
+func (s *Server) acquireGzipDecodeSlot() (func(), bool) {
+	if s == nil || s.gzipDecodeSem == nil {
+		return func() {}, true
+	}
+	select {
+	case s.gzipDecodeSem <- struct{}{}:
+		return func() { <-s.gzipDecodeSem }, true
+	default:
+		return nil, false
+	}
+}
 
 func isRequestBodyTimeout(err error) bool {
 	if err == nil {
@@ -46,19 +58,21 @@ func writeRequestBodyReadError(w http.ResponseWriter, err error) {
 	writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Could not read request body")
 }
 
-func writeRequestBodyReadErrorWith(w http.ResponseWriter, writeErr func(http.ResponseWriter, int, string, string, string), err error, fallbackCode, fallbackMsg string) {
+// writeRequestBodyReadErrorWith names its fallback parameter `code` so the
+// AST error-code completeness guard inspects literal fallback codes at call sites.
+func writeRequestBodyReadErrorWith(w http.ResponseWriter, writeErr func(http.ResponseWriter, int, string, string, string), err error, code, fallbackMsg string) {
 	if isRequestBodyTimeout(err) {
 		w.Header().Set("Connection", "close")
-		writeErr(w, http.StatusRequestTimeout, "invalid_request_error", requestBodyTimeoutErrorCode, requestBodyTimeoutMessage)
+		writeErr(w, http.StatusRequestTimeout, "invalid_request_error", "request_body_timeout", requestBodyTimeoutMessage)
 		return
 	}
-	writeErr(w, http.StatusBadRequest, "invalid_request_error", fallbackCode, fallbackMsg)
+	writeErr(w, http.StatusBadRequest, "invalid_request_error", code, fallbackMsg)
 }
 
 func writeAnthropicRequestBodyReadError(w http.ResponseWriter, err error) {
 	if isRequestBodyTimeout(err) {
 		w.Header().Set("Connection", "close")
-		writeAnthropicMessagesError(w, http.StatusRequestTimeout, "invalid_request_error", requestBodyTimeoutErrorCode, requestBodyTimeoutMessage)
+		writeAnthropicMessagesError(w, http.StatusRequestTimeout, "invalid_request_error", "request_body_timeout", requestBodyTimeoutMessage)
 		return
 	}
 	writeAnthropicMessagesError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Could not read request body")
@@ -76,10 +90,10 @@ func parseContentEncoding(values []string) (string, bool) {
 		return "", false
 	}
 	raw := trimHTTPOWS(values[0])
-	if len(raw) == 0 {
+	if len(raw) != len("gzip") && len(raw) != len("identity") {
 		return "", false
 	}
-	buf := make([]byte, len(raw))
+	var buf [len("identity")]byte
 	for i := 0; i < len(raw); i++ {
 		c := raw[i]
 		if c >= 'A' && c <= 'Z' {
@@ -89,7 +103,7 @@ func parseContentEncoding(values []string) (string, bool) {
 		}
 		buf[i] = c
 	}
-	switch string(buf) {
+	switch string(buf[:len(raw)]) {
 	case "identity":
 		return "identity", true
 	case "gzip":
@@ -152,7 +166,7 @@ func decodeGzipRequestBody(compressed []byte, maxDecompressed int64) ([]byte, er
 	for {
 		remaining := maxDecompressed - int64(len(out))
 		toRead := int64(len(buf))
-		if remaining+1 < toRead {
+		if remaining < toRead {
 			toRead = remaining + 1
 		}
 		n, readErr := gz.Read(buf[:toRead])

@@ -87,7 +87,7 @@ func (s *Server) handleRelayBlindRouteReservations(w http.ResponseWriter, r *htt
 	maxBodyBytes := s.policy().Limits.RequestBodyBytes
 	body, err := io.ReadAll(io.LimitReader(r.Body, maxBodyBytes+1))
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Could not read request body")
+		writeRequestBodyReadError(w, err)
 		return
 	}
 	if int64(len(body)) > maxBodyBytes {
@@ -345,7 +345,7 @@ func (s *Server) handleRelayBlindMessagesDisabled(w http.ResponseWriter, r *http
 	}
 	body, nonRelayTooLarge, err := readRelayBlindDisabledProbeBody(w, r, s.policy().Limits.RequestBodyBytes)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Could not read request body")
+		writeRequestBodyReadError(w, err)
 		return
 	}
 	probe, ok, malformed := parseRelayBlindEnvelopeProbe(body)
@@ -382,7 +382,7 @@ func (s *Server) handleRelayBlindEndpointDisabled(w http.ResponseWriter, r *http
 	}
 	body, nonRelayTooLarge, err := readRelayBlindDisabledProbeBody(w, r, s.policy().Limits.RequestBodyBytes)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Could not read request body")
+		writeRequestBodyReadError(w, err)
 		return
 	}
 	if nonRelayTooLarge {

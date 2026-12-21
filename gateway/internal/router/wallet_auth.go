@@ -297,7 +297,7 @@ func decodeWalletAuthJSON(w http.ResponseWriter, r *http.Request, maxBytes int64
 	}
 	raw, err := io.ReadAll(io.LimitReader(r.Body, maxBytes+1))
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_json", "Could not read request body")
+		writeRequestBodyReadErrorWith(w, writeError, err, "invalid_json", "Could not read request body")
 		return false
 	}
 	if int64(len(raw)) > maxBytes {

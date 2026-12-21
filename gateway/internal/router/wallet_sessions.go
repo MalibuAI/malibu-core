@@ -616,7 +616,7 @@ func (s *Server) requireEmptyWalletSessionBody(w http.ResponseWriter, r *http.Re
 	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, 1))
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Could not read request body")
+		writeRequestBodyReadError(w, err)
 		return false
 	}
 	if len(body) > 0 {
@@ -644,7 +644,7 @@ func (s *Server) setWalletSessionHeaders(h http.Header) {
 func (s *Server) readWalletSessionBody(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, bool) {
 	body, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Could not read request body")
+		writeRequestBodyReadError(w, err)
 		return nil, false
 	}
 	if int64(len(body)) > limit {

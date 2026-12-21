@@ -433,6 +433,7 @@ x-malibu-templates:
                 transport http {
                     read_timeout 1000s
                     write_timeout 1000s
+                    keepalive 90s
                 }
             }
         }

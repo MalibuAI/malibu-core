@@ -7812,6 +7812,7 @@ func TestGatewayRetryableByCodeClassification(t *testing.T) {
 		// Round-2 sweep (M-R2-3 + capacity-pause extension): wording on all
 		// three already promises the buyer this resolves with time.
 		"public_api_paused", "demo_paused", "capacity_signup_closed",
+		"request_body_timeout",
 	}
 	for _, code := range retryable {
 		if !gatewayRetryable(code) {
@@ -7957,7 +7958,7 @@ var gatewayEmittedErrorCodes = []string{
 	"relay_blind_key_expired", "relay_blind_metadata_rate_limited", "usage_rate_limited",
 	"relay_blind_replay", "relay_blind_required_unavailable",
 	"relay_blind_route_reservation_invalid", "json_schema_non_strict_unsupported",
-	"quota_reservation_failed", "receipt_forbidden", "request_content_encoding_unsupported", "request_too_large",
+	"quota_reservation_failed", "receipt_forbidden", "request_body_timeout", "request_content_encoding_unsupported", "request_too_large",
 	"session_generation_failed", "session_id_untyped", "settlement_failed",
 	"settlement_hold_not_found", "settlement_reconcile_load_failed", "settlement_release_holds_load_failed", "signup_event_failed", "signup_limit_check_failed",
 	"signup_rate_limited", "signup_metrics_failed", "signup_metrics_unavailable", "signup_summary_failed", "signup_summary_unavailable", "invalid_days", "notification_stats_failed", "notification_stats_unavailable", "state_generation_failed", "stream_malformed",

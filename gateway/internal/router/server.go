@@ -3344,6 +3344,10 @@ var gatewayRetryableByCode = map[string]bool{
 	"support_store_failed":       true,
 	"support_token_failed":       true,
 	"support_unavailable":        true,
+	// Transient client upload timeout (HTTP 408): safe to retry on a fresh
+	// connection before any provider work or billing occurred. Distinct from
+	// request_timeout (permanent stream-ceiling cutoff).
+	"request_body_timeout": true,
 	// Visitor chat at its global cap or daily ceiling: clears as tickets
 	// close or the rolling window moves.
 	"support_chat_busy": true,
@@ -3667,6 +3671,7 @@ var gatewayRetryAfterByCode = map[string]string{
 	"unlimited_capacity_unavailable": "5",
 	"plan_slots_busy":                "1",
 	"no_provider_available":          "1",
+	"request_body_timeout":           "1",
 }
 
 // gatewayTransientRetryAfterSeconds is a modest, bounded backoff hint the

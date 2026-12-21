@@ -3954,14 +3954,37 @@ func (s *Server) handleAnthropicCountTokens(w http.ResponseWriter, r *http.Reque
 	if limit <= 0 {
 		limit = 2 << 20
 	}
+	if r.ContentLength > limit {
+		drainOversizeRequestBody(w, r.Body, 0)
+		writeAnthropicMessagesError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "request_too_large", "Request body too large")
+		return
+	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
 	if err != nil {
-		writeAnthropicMessagesError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Could not read request body")
+		writeAnthropicRequestBodyReadError(w, err)
 		return
 	}
 	if int64(len(body)) > limit {
+		drainOversizeRequestBody(w, r.Body, int64(len(body)))
 		writeAnthropicMessagesError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "request_too_large", "Request body too large")
 		return
+	}
+	enc, encOK := parseContentEncoding(r.Header.Values("Content-Encoding"))
+	if !encOK {
+		writeAnthropicMessagesError(w, http.StatusUnsupportedMediaType, "invalid_request_error", "request_content_encoding_unsupported", unsupportedPlaintextContentEncodingMessage)
+		return
+	}
+	if enc == "gzip" {
+		decoded, gErr := decodeGzipRequestBody(body, limit)
+		if errors.Is(gErr, errRequestBodyTooLarge) {
+			writeAnthropicMessagesError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "request_too_large", "Request body too large")
+			return
+		}
+		if gErr != nil {
+			writeAnthropicMessagesError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Invalid gzip request body")
+			return
+		}
+		body = decoded
 	}
 
 	inputTokens, tErr := estimateAnthropicCountTokensForVision(body, s.anthropicModelSupportsVisionLocal(r))

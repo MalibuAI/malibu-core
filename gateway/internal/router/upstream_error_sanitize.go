@@ -164,6 +164,7 @@ var coordinatorPassthroughCodes = map[string]bool{
 	"idempotency_key_reused":                                  true,
 	"invalid_request":                                         true,
 	"invalid_request_body":                                    true,
+	"request_body_timeout":                                    true,
 	"invalid_payload":                                         true,
 	"invalid_json":                                            true,
 	"invalid_image_input":                                     true,
@@ -411,6 +412,8 @@ func defaultErrorDescriptorForStatus(status int) (outStatus int, errType, errCod
 		return http.StatusBadGateway, "api_error", "upstream_provider_error", "Upstream provider failed"
 	case status == http.StatusNotFound:
 		return http.StatusNotFound, "invalid_request_error", "not_found", "Requested resource was not found"
+	case status == http.StatusRequestTimeout:
+		return http.StatusRequestTimeout, "invalid_request_error", "request_body_timeout", requestBodyTimeoutMessage
 	case status == http.StatusConflict:
 		return http.StatusConflict, "invalid_request_error", "invalid_request", "Request conflict"
 	case status == http.StatusRequestEntityTooLarge:
@@ -453,6 +456,8 @@ func canonicalMessageForCodeOrStatus(status int, code string) string {
 		return keyModelNotAllowedMessage
 	case "provider_timeout":
 		return "Provider timed out"
+	case "request_body_timeout":
+		return requestBodyTimeoutMessage
 	case "provider_disconnected":
 		return "Provider disconnected"
 	case "routed_backend_unavailable", "provider_unavailable":

@@ -3,11 +3,10 @@
 # Measured into compose_hash together with deploy/tee/pre-launch.sh and
 # deploy/tee/phala.standby.toml.
 #
-# Role: standby (#188 item 2, phase 3b).
-#   - PRECONDITION: do NOT deploy until *gateway_image is repinned to a build
-#     that includes -peer-key-init, MACPROVIDER_GATEWAY_PEER_KEY_SEED_FILE,
-#     MACPROVIDER_GATEWAY_STANDBY_LISTEN and MACPROVIDER_GATEWAY_CADDY_DATA_DIR
-#     (and /var/lib/malibu-caddy-data owned by 65532:65532 in Dockerfile.gateway).
+# Role: standby (#188 item 2, phase 3b/4b).
+#   - Uses shared explicit volume names (malibu-tee-prod_gateway-data and
+#     malibu-tee-prod_caddy-data-v2) so promoting a standby CVM onto
+#     docker-compose.prod.yaml reuses the exact same replicated volumes.
 #   - Does NOT run db-import (seeds fresh volumes over peer mTLS).
 #   - Does NOT publish :443 or :9444 (never accepts buyer TLS or inbound peer).
 #   - Derives the shared Ed25519 peer seed from dstack getKey via peer-key-init
@@ -322,9 +321,9 @@ services:
       driver: none
 
   gateway:
-    # image-source-commit: 393c04029578c9a82f6f8a3d76c359020b95978e
-    # image-inputs-id: 3c590d9090123a9cf13c49f698c8214bffef6a2d26ce0576fb5e17e1aa1f1351
-    image: &gateway_image ghcr.io/malibuai/malibu-core-gateway@sha256:db57f6b656f58984adc09324b3ccd1844d99af8c13159e416724dbca031ee465
+    # image-source-commit: 0bd86eeabe1bfb2c92469d632afcb6ddc87fdd0e
+    # image-inputs-id: 64691fa7c89421620f27d898513a3fd3434cb9f0bdb2b3be55436b64ad93e39d
+    image: &gateway_image ghcr.io/malibuai/malibu-core-gateway@sha256:b0bf86649b8c8942642e6b3c0a020ef47791289c6f7765a0c7f43d0eb68d519c
     command: ["-config", "/etc/malibu/gateway.yaml"]
     depends_on:
       config-init:
@@ -444,7 +443,9 @@ networks:
 volumes:
   standby-config:
   caddy-data:
+    name: malibu-tee-prod_caddy-data-v2
   gateway-data:
+    name: malibu-tee-prod_gateway-data
   peer-key:
     driver: local
     driver_opts:

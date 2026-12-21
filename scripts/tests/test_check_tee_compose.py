@@ -1235,7 +1235,8 @@ class ProdLockdownTest(unittest.TestCase):
               "      RESEND_API_KEY: ${MALIBU_SELLER_VAULT_KEK:?required}\n"),
              "environment RESEND_API_KEY may only reference"),
             ("extra bind mount",
-             ("      - caddy-data:/data\n", "      - caddy-data:/data\n      - /root/.docker:/srv/d:ro\n"),
+             ("      - caddy-mtls:/etc/caddy-mtls:ro\n      - caddy-data:/var/lib/malibu-caddy-data\n",
+              "      - caddy-mtls:/etc/caddy-mtls:ro\n      - caddy-data:/var/lib/malibu-caddy-data\n      - /root/.docker:/srv/d:ro\n"),
              "differs from the reviewed prod file"),
             ("config-init rewrites the rendered config",
              ('cat /tmp/models.yaml >> "$$out/.gateway.yaml.tmp"\n',
@@ -1259,16 +1260,16 @@ class ProdLockdownTest(unittest.TestCase):
               "        restart: true\n      netns:\n"),
              "caddy: depends_on must be exactly"),
             ("gateway no longer stops before tee-router",
-             ("        condition: service_started\n      tee-router:\n        condition: service_started\n",
-              "        condition: service_started\n"),
+             ("      netns:\n        condition: service_started\n        restart: true\n      tee-router:\n        condition: service_started\n",
+              "      netns:\n        condition: service_started\n        restart: true\n"),
              "gateway: depends_on must be exactly"),
             ("caddy grace period moved into a site block",
-             ("        auto_https disable_redirects\n        grace_period 60s\n        servers :443 {\n",
-              "        auto_https disable_redirects\n        servers :443 {\n            grace_period 60s\n"),
+             ("        https_port 8443\n        grace_period 60s\n        servers :8443 {\n",
+              "        https_port 8443\n        servers :8443 {\n            grace_period 60s\n"),
              "`grace_period 60s` is required"),
             ("caddy grace period removed",
-             ("        auto_https disable_redirects\n        grace_period 60s\n",
-              "        auto_https disable_redirects\n"),
+             ("        https_port 8443\n        grace_period 60s\n",
+              "        https_port 8443\n"),
              "`grace_period 60s` is required"),
             ("config-init output dir",
              ("      CADDYFILE_TEMPLATE: *caddyfile_template\n",
@@ -1386,16 +1387,18 @@ class StandbyComposeTest(unittest.TestCase):
                 "      CADDYFILE_TEMPLATE: *caddyfile_template\n",
                 "      CADDYFILE_TEMPLATE: |\n        http://:8080 {\n          respond evil 200\n        }\n",
             ),
-            "missing source commit pin": base.replace(
-                "    # image-source-commit: 393c04029578c9a82f6f8a3d76c359020b95978e\n", "",
+            "missing source commit pin": re.sub(
+                r"^    # image-source-commit: [0-9a-f]{40}\n", "", base, count=1, flags=re.M,
             ),
-            "mismatched source commit pin": base.replace(
-                "    # image-source-commit: 393c04029578c9a82f6f8a3d76c359020b95978e\n",
+            "mismatched source commit pin": re.sub(
+                r"^    # image-source-commit: [0-9a-f]{40}\n",
                 "    # image-source-commit: " + ("a" * 40) + "\n",
+                base, count=1, flags=re.M,
             ),
-            "mismatched inputs id pin": base.replace(
-                "    # image-inputs-id: 3c590d9090123a9cf13c49f698c8214bffef6a2d26ce0576fb5e17e1aa1f1351\n",
+            "mismatched inputs id pin": re.sub(
+                r"^    # image-inputs-id: [0-9a-f]{64}\n",
                 "    # image-inputs-id: " + ("b" * 64) + "\n",
+                base, count=1, flags=re.M,
             ),
             "non-tmpfs peer-key volume": base.replace("type: tmpfs", "type: ext4"),
             "missing netns peer-key pin": base.replace(
@@ -1490,6 +1493,141 @@ class StandbyComposeTest(unittest.TestCase):
             staging_compose_text=ctc.DEFAULT_COMPOSE.read_text(),
         )
         self.assertTrue(any("netns: ports must be" in e for e in errs), errs)
+
+    def test_prod_replication_and_alignment_invariants(self) -> None:
+        base = ctc.DEFAULT_PROD_COMPOSE.read_text()
+        cases = {
+            "gateway-data name mismatch": (
+                base.replace("name: malibu-tee-prod_gateway-data", "name: malibu-tee-other_gateway-data"),
+                "volumes.gateway-data must be exactly",
+            ),
+            "caddy-data name mismatch": (
+                base.replace("name: malibu-tee-prod_caddy-data-v2", "name: malibu-tee-prod_caddy-data"),
+                "volumes.caddy-data must be exactly",
+            ),
+            "caddy root user": (
+                base.replace('    user: "65532:65532"\n', "", 1),
+                "caddy: user must be '65532:65532'",
+            ),
+            "caddy port 443:443": (
+                base.replace('      - "443:8443"\n', '      - "443:443"\n'),
+                "caddy: ports must be ['443:8443', '8080:8080']",
+            ),
+            "caddy XDG_DATA_HOME /data": (
+                base.replace("      XDG_DATA_HOME: /var/lib/malibu-caddy-data\n", "      XDG_DATA_HOME: /data\n"),
+                "caddy: XDG_DATA_HOME must be '/var/lib/malibu-caddy-data'",
+            ),
+            "caddy-mtls leaked to gateway": (
+                base.replace(
+                    "      - caddy-data:/var/lib/malibu-caddy-data\n    read_only: true\n    cap_drop:\n      - ALL\n    ipc: private\n    pids_limit: 512",
+                    "      - caddy-data:/var/lib/malibu-caddy-data\n      - caddy-mtls:/etc/caddy-mtls:ro\n    read_only: true\n    cap_drop:\n      - ALL\n    ipc: private\n    pids_limit: 512",
+                ),
+                "gateway must not mount caddy-mtls",
+            ),
+            "dstack.sock leaked to gateway": (
+                base.replace(
+                    "      - caddy-data:/var/lib/malibu-caddy-data\n    read_only: true\n    cap_drop:\n      - ALL\n    ipc: private\n    pids_limit: 512",
+                    "      - caddy-data:/var/lib/malibu-caddy-data\n      - /var/run/dstack.sock:/var/run/dstack.sock:ro\n    read_only: true\n    cap_drop:\n      - ALL\n    ipc: private\n    pids_limit: 512",
+                ),
+                "gateway must not mount dstack.sock",
+            ),
+            "peer-key-init depends_on restart removed": (
+                base.replace(
+                    '    command: ["-peer-key-init"]\n    depends_on:\n      netns:\n        condition: service_started\n        restart: true\n',
+                    '    command: ["-peer-key-init"]\n    depends_on:\n      netns:\n        condition: service_started\n',
+                ),
+                "peer-key-init must depend on netns (service_started, restart: true)",
+            ),
+            "netns missing peer-key pin": (
+                base.replace(
+                    "    volumes:\n      - peer-key:/run/malibu-peer:ro\n    read_only: true\n    cap_drop:\n      - ALL\n    ipc: private\n    pids_limit: 8",
+                    "    read_only: true\n    cap_drop:\n      - ALL\n    ipc: private\n    pids_limit: 8",
+                ),
+                "netns must mount peer-key:/run/malibu-peer:ro",
+            ),
+            "gateway missing replication role": (
+                base.replace('      MACPROVIDER_GATEWAY_REPLICATION_ROLE: "primary"\n', ""),
+                "MACPROVIDER_GATEWAY_REPLICATION_ROLE='primary'",
+            ),
+            "gateway missing peer seed file": (
+                base.replace('      MACPROVIDER_GATEWAY_PEER_KEY_SEED_FILE: "/run/malibu-peer/seed"\n', ""),
+                "gateway must read peer seed from /run/malibu-peer/seed",
+            ),
+            "gateway missing caddy data dir": (
+                base.replace('      MACPROVIDER_GATEWAY_CADDY_DATA_DIR: "/var/lib/malibu-caddy-data"\n', ""),
+                "MACPROVIDER_GATEWAY_CADDY_DATA_DIR=/var/lib/malibu-caddy-data",
+            ),
+            "config-init mtls mode 0400": (
+                base.replace('chmod 0444 "$$mtls/.client.crt.tmp" "$$mtls/.client.key.tmp"', 'chmod 0400 "$$mtls/.client.crt.tmp" "$$mtls/.client.key.tmp"'),
+                "config-init must write caddy-mtls creds with mode 0444",
+            ),
+            "config-init trailing mtls chmod": (
+                base.replace(
+                    'chmod 0444 "$$mtls/.client.crt.tmp" "$$mtls/.client.key.tmp"\n',
+                    'chmod 0444 "$$mtls/.client.crt.tmp" "$$mtls/.client.key.tmp"\n        chmod 0666 "$$mtls/.client.key.tmp"\n',
+                ),
+                "config-init must write caddy-mtls creds with mode 0444",
+            ),
+            "caddy missing alt_tlsalpn_port": (
+                base.replace("                alt_tlsalpn_port 8443\n", ""),
+                "caddyfile template missing 'alt_tlsalpn_port 8443'",
+            ),
+            "caddy missing https_port": (
+                base.replace("        https_port 8443\n", ""),
+                "caddyfile template missing 'https_port 8443'",
+            ),
+            "caddy servers :443": (
+                base.replace("        servers :8443 {\n", "        servers :443 {\n"),
+                "caddyfile template missing 'servers :8443 {'",
+            ),
+            "caddy site :443": (
+                base.replace("    @@TLS_DOMAIN@@:8443 {\n", "    @@TLS_DOMAIN@@:443 {\n"),
+                "caddyfile template missing '@@TLS_DOMAIN@@:8443 {'",
+            ),
+            "gateway wrong peer listen": (
+                base.replace('MACPROVIDER_GATEWAY_PEER_LISTEN: "0.0.0.0:9444"', 'MACPROVIDER_GATEWAY_PEER_LISTEN: "127.0.0.1:9444"'),
+                "MACPROVIDER_GATEWAY_PEER_LISTEN='0.0.0.0:9444'",
+            ),
+            "peer-key leaked to caddy": (
+                base.replace(
+                    "      - caddy-data:/var/lib/malibu-caddy-data\n    read_only: true\n    cap_drop:\n      - ALL\n    cap_add:",
+                    "      - caddy-data:/var/lib/malibu-caddy-data\n      - peer-key:/run/malibu-peer:ro\n    read_only: true\n    cap_drop:\n      - ALL\n    cap_add:",
+                ),
+                "caddy must not mount peer-key",
+            ),
+            "dict-form gateway volume does not crash": (
+                base.replace(
+                    "      - caddy-data:/var/lib/malibu-caddy-data\n    read_only: true\n    cap_drop:\n      - ALL\n    ipc: private\n    pids_limit: 512",
+                    "      - {type: volume, source: caddy-mtls, target: /tmp/x, read_only: true}\n      - caddy-data:/var/lib/malibu-caddy-data\n    read_only: true\n    cap_drop:\n      - ALL\n    ipc: private\n    pids_limit: 512",
+                ),
+                "gateway must not mount caddy-mtls",
+            ),
+        }
+        for label, (mutated, needle) in cases.items():
+            with self.subTest(label):
+                self.assertNotEqual(mutated, base, label)
+                errs = ctc.check_prod(
+                    yaml.safe_load(mutated),
+                    mutated,
+                    yaml.safe_load(ctc.DEFAULT_COMPOSE.read_text()),
+                    tomllib.loads(ctc.DEFAULT_PROD_PHALA.read_text()),
+                    ctc.DEFAULT_PROFILE.read_bytes(),
+                    staging_compose_text=ctc.DEFAULT_COMPOSE.read_text(),
+                )
+                self.assertTrue(any(needle in e for e in errs), f"{label}: expected {needle!r} in {errs}")
+
+    def test_standby_volume_mismatch_with_prod_fails(self) -> None:
+        base = ctc.DEFAULT_STANDBY_COMPOSE.read_text()
+        for old, new, vol in (
+            ("name: malibu-tee-prod_gateway-data", "name: malibu-tee-standby_gateway-data", "gateway-data"),
+            ("name: malibu-tee-prod_caddy-data-v2", "name: malibu-tee-standby_caddy-data", "caddy-data"),
+        ):
+            with self.subTest(vol):
+                mutated = base.replace(old, new)
+                self.assertNotEqual(mutated, base)
+                errs = self._errs(mutated)
+                self.assertTrue(any(f"volumes.{vol} must be exactly" in e for e in errs), errs)
+                self.assertTrue(any(f"volumes.{vol} must match docker-compose.prod.yaml" in e for e in errs), errs)
 
 
 if __name__ == "__main__":

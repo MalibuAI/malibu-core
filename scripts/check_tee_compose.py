@@ -73,7 +73,11 @@ STANDBY_CADDY_IP = "172.30.251.2"
 STANDBY_NETNS_IP = "172.30.251.3"
 GATEWAY_PORT = 9443
 PEER_PORT = 9444
+PROD_HTTPS_INTERNAL_PORT = 8443
 PUBLISHED_PORT = 8080
+SHARED_GATEWAY_DATA_VOLUME = {"name": "malibu-tee-prod_gateway-data"}
+SHARED_CADDY_DATA_VOLUME = {"name": "malibu-tee-prod_caddy-data-v2"}
+PEER_KEY_TMPFS_OPTS = ["size=1m", "mode=0700", "uid=65532", "gid=65532"]
 TEE_ROUTER_LISTEN = "127.0.0.1:18443"
 URL_RE_LINE = "url_re='^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?$$'"
 MODEL_RE_LINE = "model_re='^[A-Za-z0-9._/:-]{1,128}$$'"
@@ -195,6 +199,13 @@ EXPECTED_DEPENDS_ON = {
     },
     "tee-router": {"netns": {"condition": "service_started"}},
     "db-import": {"config-init": {"condition": "service_completed_successfully"}},
+}
+PROD_GATEWAY_DEPENDS_ON = {
+    "config-init": {"condition": "service_completed_successfully", "restart": True},
+    "db-import": {"condition": "service_completed_successfully"},
+    "peer-key-init": {"condition": "service_completed_successfully", "restart": True},
+    "netns": {"condition": "service_started", "restart": True},
+    "tee-router": {"condition": "service_started"},
 }
 PROD_CADDY_DEPENDS_ON = {
     "config-init": {"condition": "service_completed_successfully", "restart": True},
@@ -322,14 +333,16 @@ GOMEMLIMIT_RE = re.compile(r"([1-9][0-9]*)(MiB|GiB)")
 # mounts a tmpfs; netns publishes only the measured peer mTLS port; the attested
 # tee-router adds mem_limit). tee-router never gets command, entrypoint or
 # env_file: flags would override its env literals.
+PEER_KEY_INIT_ALLOWED_KEYS = HARDENING | {"image", "command", "depends_on", "network_mode", "environment", "volumes", "tmpfs"}
 PROD_ALLOWED_KEYS = {
     **ALLOWED_KEYS,
     "config-init": ALLOWED_KEYS["config-init"] | {"tmpfs"},
-    "netns": ALLOWED_KEYS["netns"] | {"ports"},
+    "netns": ALLOWED_KEYS["netns"] | {"ports", "volumes"},
+    "peer-key-init": PEER_KEY_INIT_ALLOWED_KEYS,
 }
 STANDBY_ALLOWED_KEYS = {
     "config-init": PROD_ALLOWED_KEYS["config-init"],
-    "peer-key-init": HARDENING | {"image", "command", "depends_on", "network_mode", "environment", "volumes", "tmpfs"},
+    "peer-key-init": PEER_KEY_INIT_ALLOWED_KEYS,
     "netns": ALLOWED_KEYS["netns"] | {"volumes"},
     "caddy": ALLOWED_KEYS["caddy"] - {"ports"},
     "gateway": ALLOWED_KEYS["gateway"],
@@ -389,7 +402,7 @@ DB_IMPORT_ENV = set(DB_IMPORT_OPTIONAL_ENV)
 # value cannot slip past a check that reads only part of a service. A
 # reviewed prod change updates the hash in the same PR:
 #   python3 scripts/check_tee_compose.py --print-expected prod-hash
-PROD_CANONICAL_SHA256 = "db53e92d64a78b8b63e86b7f620f43c4a334647d67f24372a5c6e1fdf22c58ae"
+PROD_CANONICAL_SHA256 = "782f7788ad86c2ded13411859c8343d8ea63f01b69244626ad361ec29f91f77c"
 PROD_SEALED_ONLY_LINES = "features:\n  ehbp:\n    tee_sealed_only: true\n"
 PRELAUNCH_BEGIN = "cat >\"$malibu_tmp\" <<'MALIBU_SECCOMP_PROFILE_EOF' || malibu_fail \"write $malibu_tmp\"\n"
 PRELAUNCH_END = "\nMALIBU_SECCOMP_PROFILE_EOF\n"
@@ -1811,7 +1824,7 @@ CANONICAL_STANDBY_PHALA: dict[str, Any] = {
 
 # Pinned canonical hash of deploy/tee/docker-compose.standby.yaml.
 # Update with: python3 scripts/check_tee_compose.py --print-expected standby-hash
-STANDBY_CANONICAL_SHA256 = "f4db79fe688782465efadc1c6540b8d5738db73054e43c4d864abdf1a5d119cb"
+STANDBY_CANONICAL_SHA256 = "2dc00edbccdd5dd4d7431687abc772b64528ce1d0b4a2e05b5d693bdf19b7308"
 
 
 def prod_is_attested(services: Any) -> bool:
@@ -2070,8 +2083,8 @@ def check_prod(
     if services["caddy"].get("depends_on") != PROD_CADDY_DEPENDS_ON:
         errors.append(f"docker-compose.prod.yaml: caddy: depends_on must be exactly {PROD_CADDY_DEPENDS_ON} "
                       "(compose stops caddy before the gateway)")
-    if services["gateway"].get("depends_on") != EXPECTED_DEPENDS_ON["gateway"]:
-        errors.append(f"docker-compose.prod.yaml: gateway: depends_on must be exactly {EXPECTED_DEPENDS_ON['gateway']} "
+    if services["gateway"].get("depends_on") != PROD_GATEWAY_DEPENDS_ON:
+        errors.append(f"docker-compose.prod.yaml: gateway: depends_on must be exactly {PROD_GATEWAY_DEPENDS_ON} "
                       "(compose stops the gateway before tee-router)")
     prod_caddyfile = (prod_compose.get("x-malibu-templates") or {}).get("caddyfile") or ""
     if not _global_grace_ok(prod_caddyfile):
@@ -2139,16 +2152,34 @@ def check_prod(
         if NNP not in sec:
             errors.append(f"docker-compose.prod.yaml: {name}: security_opt must include {NNP}")
 
-    if services["caddy"].get("ports") != ["443:443", "8080:8080"]:
-        errors.append("docker-compose.prod.yaml: caddy: ports must be ['443:443', '8080:8080']")
+    if services["caddy"].get("user") != "65532:65532":
+        errors.append("docker-compose.prod.yaml: caddy: user must be '65532:65532'")
+    if services["caddy"].get("ports") != [f"443:{PROD_HTTPS_INTERNAL_PORT}", "8080:8080"]:
+        errors.append(f"docker-compose.prod.yaml: caddy: ports must be ['443:{PROD_HTTPS_INTERNAL_PORT}', '8080:8080']")
+    if _env(services["caddy"]).get("XDG_DATA_HOME") != "/var/lib/malibu-caddy-data":
+        errors.append("docker-compose.prod.yaml: caddy: XDG_DATA_HOME must be '/var/lib/malibu-caddy-data'")
     if services["netns"].get("ports") != [f"{PEER_PORT}:{PEER_PORT}"]:
         errors.append(f"docker-compose.prod.yaml: netns: ports must be ['{PEER_PORT}:{PEER_PORT}']")
+    if (services["netns"].get("volumes") or []) != ["peer-key:/run/malibu-peer:ro"]:
+        errors.append("docker-compose.prod.yaml: netns must mount peer-key:/run/malibu-peer:ro to keep tmpfs alive after peer-key-init exits")
+    if services["netns"].get("restart") != "unless-stopped":
+        errors.append("docker-compose.prod.yaml: netns must set restart: unless-stopped")
+    errors += _check_peer_key_init("docker-compose.prod.yaml", services)
+    errors += _check_peer_key_volume("docker-compose.prod.yaml", prod_compose)
     if services["gateway"].get("network_mode") != "service:netns":
         errors.append("docker-compose.prod.yaml: gateway: network_mode must be 'service:netns'")
     prod_gw_env = _env(services["gateway"])
     for key, want in GATEWAY_LITERAL_ENV.items():
         if prod_gw_env.get(key) != want:
             errors.append(f"docker-compose.prod.yaml: gateway: {key} must be {want!r}")
+    if prod_gw_env.get("MACPROVIDER_GATEWAY_REPLICATION_ROLE") != "primary":
+        errors.append("docker-compose.prod.yaml: gateway must set MACPROVIDER_GATEWAY_REPLICATION_ROLE='primary'")
+    if prod_gw_env.get("MACPROVIDER_GATEWAY_PEER_LISTEN") != f"0.0.0.0:{PEER_PORT}":
+        errors.append(f"docker-compose.prod.yaml: gateway must set MACPROVIDER_GATEWAY_PEER_LISTEN='0.0.0.0:{PEER_PORT}'")
+    if prod_gw_env.get("MACPROVIDER_GATEWAY_PEER_KEY_SEED_FILE") != "/run/malibu-peer/seed":
+        errors.append("docker-compose.prod.yaml: gateway must read peer seed from /run/malibu-peer/seed")
+    if prod_gw_env.get("MACPROVIDER_GATEWAY_CADDY_DATA_DIR") != "/var/lib/malibu-caddy-data":
+        errors.append("docker-compose.prod.yaml: gateway must set MACPROVIDER_GATEWAY_CADDY_DATA_DIR=/var/lib/malibu-caddy-data")
     for name in STOP_GRACE_SERVICES:
         if services[name].get("stop_grace_period") != STOP_GRACE_PERIOD:
             errors.append(f"docker-compose.prod.yaml: {name}: stop_grace_period must be {STOP_GRACE_PERIOD!r}")
@@ -2162,10 +2193,26 @@ def check_prod(
     if services["config-init"].get("network_mode") != "none":
         errors.append("docker-compose.prod.yaml: config-init: network_mode must be 'none'")
     db_vols = services["db-import"].get("volumes") or []
-    if any("caddy-mtls" in str(v) or "dstack.sock" in str(v) for v in db_vols):
-        errors.append("docker-compose.prod.yaml: db-import must never mount caddy-mtls or dstack.sock")
-    if "caddy-data:/data" not in (services["caddy"].get("volumes") or []):
-        errors.append("docker-compose.prod.yaml: caddy must mount caddy-data:/data for ACME cert persistence")
+    if any(tok in str(v) for v in db_vols for tok in ("caddy-mtls", "dstack.sock", "peer-key", "caddy-data")):
+        errors.append("docker-compose.prod.yaml: db-import must never mount caddy-mtls, dstack.sock, peer-key, or caddy-data")
+    if "caddy-data:/var/lib/malibu-caddy-data" not in (services["caddy"].get("volumes") or []):
+        errors.append("docker-compose.prod.yaml: caddy must mount caddy-data:/var/lib/malibu-caddy-data for ACME cert persistence")
+    if "caddy-mtls:/etc/caddy-mtls:ro" not in (services["caddy"].get("volumes") or []):
+        errors.append("docker-compose.prod.yaml: caddy must mount caddy-mtls:/etc/caddy-mtls:ro")
+    for svc_name, svc in services.items():
+        svols = svc.get("volumes") or []
+        if svc_name not in ("config-init", "caddy") and any("caddy-mtls" in str(v) for v in svols):
+            errors.append(f"docker-compose.prod.yaml: {svc_name} must not mount caddy-mtls")
+        if svc_name not in ("tee-router", "peer-key-init") and any("dstack.sock" in str(v) for v in svols):
+            errors.append(f"docker-compose.prod.yaml: {svc_name} must not mount dstack.sock")
+        if svc_name not in ("netns", "peer-key-init", "gateway") and any("peer-key" in str(v) for v in svols):
+            errors.append(f"docker-compose.prod.yaml: {svc_name} must not mount peer-key")
+        if svc_name not in ("gateway", "db-import") and any("gateway-data" in str(v) for v in svols):
+            errors.append(f"docker-compose.prod.yaml: {svc_name} must not mount gateway-data")
+        if svc_name == "peer-key-init":
+            continue
+        if any(isinstance(v, dict) and str(v.get("source", "")).rstrip("/") in ("/var/run", "/run", "/") for v in svols):
+            errors.append(f"docker-compose.prod.yaml: {svc_name} must not bind-mount a parent directory of dstack.sock")
 
     tr_vols = services["tee-router"].get("volumes") or []
     if tr_vols != [{"type": "bind", "source": DSTACK_SOCKET, "target": DSTACK_SOCKET, "read_only": True}]:
@@ -2189,18 +2236,39 @@ def check_prod(
     ci_env = _env(ci_svc)
     if ci_env.get("GATEWAY_YAML_TEMPLATE") != gw_tmpl or ci_env.get("CADDYFILE_TEMPLATE") != cf_tmpl:
         errors.append("docker-compose.prod.yaml: config-init templates must equal x-malibu-templates anchors")
-    ci_vols = set(ci_svc.get("volumes") or [])
+    ci_vols = ci_svc.get("volumes") or []
     if "prod-config:/out" not in ci_vols:
         errors.append("docker-compose.prod.yaml: config-init must mount prod-config:/out")
     ci_cmd = " ".join(str(x) for x in (ci_svc.get("command") or [])) if isinstance(ci_svc.get("command"), list) else str(ci_svc.get("command") or "")
     if "$$GATEWAY_YAML_TEMPLATE" not in ci_cmd or "/gateway.yaml" not in ci_cmd:
         errors.append("docker-compose.prod.yaml: config-init must render GATEWAY_YAML_TEMPLATE to gateway.yaml")
-    gw_vols = set(services["gateway"].get("volumes") or [])
+    mtls_chmods = re.findall(r'chmod\s+([0-7]{3,4})\s+"?\$\$mtls/', ci_cmd)
+    if mtls_chmods != ["0444"] or 'chmod 0444 "$$mtls/.client.crt.tmp" "$$mtls/.client.key.tmp"' not in ci_cmd:
+        errors.append("docker-compose.prod.yaml: config-init must write caddy-mtls creds with mode 0444 for nonroot caddy")
+    gw_vols = services["gateway"].get("volumes") or []
     if "prod-config:/etc/malibu:ro" not in gw_vols:
         errors.append("docker-compose.prod.yaml: gateway must mount prod-config:/etc/malibu:ro")
     if "gateway-data:/var/lib/malibu-gateway" not in gw_vols:
         errors.append("docker-compose.prod.yaml: gateway must mount gateway-data:/var/lib/malibu-gateway rw")
+    if "peer-key:/run/malibu-peer:ro" not in gw_vols:
+        errors.append("docker-compose.prod.yaml: gateway must mount peer-key:/run/malibu-peer:ro")
+    if "caddy-data:/var/lib/malibu-caddy-data" not in gw_vols:
+        errors.append("docker-compose.prod.yaml: gateway must mount caddy-data:/var/lib/malibu-caddy-data rw for C1 certs")
+    prod_vols = prod_compose.get("volumes") or {}
+    if not isinstance(prod_vols, dict) or set(prod_vols) != {"prod-config", "caddy-mtls", "caddy-data", "gateway-data", "peer-key"}:
+        errors.append("docker-compose.prod.yaml: top-level volumes must be exactly ['caddy-data', 'caddy-mtls', 'gateway-data', 'peer-key', 'prod-config']")
+    else:
+        if prod_vols.get("prod-config") is not None or prod_vols.get("caddy-mtls") is not None:
+            errors.append("docker-compose.prod.yaml: prod-config and caddy-mtls must have no driver/name overrides")
+        if prod_vols.get("gateway-data") != SHARED_GATEWAY_DATA_VOLUME:
+            errors.append(f"docker-compose.prod.yaml: volumes.gateway-data must be exactly {SHARED_GATEWAY_DATA_VOLUME}")
+        if prod_vols.get("caddy-data") != SHARED_CADDY_DATA_VOLUME:
+            errors.append(f"docker-compose.prod.yaml: volumes.caddy-data must be exactly {SHARED_CADDY_DATA_VOLUME}")
     for required_cf in (
+        f"https_port {PROD_HTTPS_INTERNAL_PORT}",
+        f"servers :{PROD_HTTPS_INTERNAL_PORT} {{",
+        f"@@TLS_DOMAIN@@:{PROD_HTTPS_INTERNAL_PORT} {{",
+        f"alt_tlsalpn_port {PROD_HTTPS_INTERNAL_PORT}",
         "disable_http_challenge",
         "fallback_policy require",
         "output discard",
@@ -2364,6 +2432,46 @@ def check_prod(
     return errors
 
 
+def _check_peer_key_init(label: str, services: dict[str, Any]) -> list[str]:
+    errors: list[str] = []
+    pki = services.get("peer-key-init")
+    if not isinstance(pki, dict):
+        return [f"{label}: peer-key-init service missing"]
+    if pki.get("image") != services["gateway"].get("image"):
+        errors.append(f"{label}: peer-key-init.image must match gateway.image")
+    if pki.get("command") != ["-peer-key-init"] or pki.get("network_mode") != "none" or pki.get("restart") != "no":
+        errors.append(f"{label}: peer-key-init must run -peer-key-init with network_mode none and restart no")
+    if pki.get("depends_on") != {"netns": {"condition": "service_started", "restart": True}}:
+        errors.append(f"{label}: peer-key-init must depend on netns (service_started, restart: true) so peer-key tmpfs stays populated")
+    if _env(pki) != PROD_PEER_KEY_INIT_ENV or (pki.get("volumes") or []) != PROD_PEER_KEY_INIT_VOLUMES:
+        errors.append(f"{label}: peer-key-init env/volumes mismatch")
+    if pki.get("pids_limit") != 32:
+        errors.append(f"{label}: peer-key-init pids_limit must be 32")
+    if pki.get("ulimits") != {"core": {"soft": 0, "hard": 0}}:
+        errors.append(f"{label}: peer-key-init ulimits must set core soft/hard 0")
+    if (pki.get("tmpfs") or []) != ["/tmp:rw,noexec,nosuid,nodev,size=4m"]:
+        errors.append(f"{label}: peer-key-init tmpfs must be ['/tmp:rw,noexec,nosuid,nodev,size=4m']")
+    return errors
+
+
+def _check_peer_key_volume(label: str, compose_doc: dict[str, Any]) -> list[str]:
+    peer_vol = (compose_doc.get("volumes") or {}).get("peer-key")
+    peer_opts = peer_vol.get("driver_opts") if isinstance(peer_vol, dict) else None
+    opts_tokens = str((peer_opts or {}).get("o", "")).split(",")
+    if not (
+        isinstance(peer_vol, dict)
+        and set(peer_vol) == {"driver", "driver_opts"}
+        and peer_vol.get("driver") == "local"
+        and isinstance(peer_opts, dict)
+        and set(peer_opts) == {"type", "device", "o"}
+        and peer_opts.get("type") == "tmpfs"
+        and peer_opts.get("device") == "tmpfs"
+        and opts_tokens == PEER_KEY_TMPFS_OPTS
+    ):
+        return [f"{label}: volumes.peer-key must be a tmpfs volume with exact driver_opts.o {','.join(PEER_KEY_TMPFS_OPTS)}"]
+    return []
+
+
 def _extract_gw_template_cfg(tmpl: str, label: str) -> tuple[dict[str, Any] | None, list[str]]:
     sanitized = re.sub(r"^[ \t]*@@[A-Z0-9_]+@@[ \t]*$", "", tmpl, flags=re.MULTILINE)
     sanitized = re.sub(r"@@[A-Z0-9_]+@@", "placeholder", sanitized)
@@ -2520,15 +2628,7 @@ def check_standby(
     ci_env = _env(services["config-init"])
     if ci_env.get("GATEWAY_YAML_TEMPLATE") != templates.get("gateway_yaml") or ci_env.get("CADDYFILE_TEMPLATE") != templates.get("caddyfile"):
         errors.append("docker-compose.standby.yaml: config-init templates must equal x-malibu-templates anchors")
-    pki = services["peer-key-init"]
-    if pki.get("image") != services["gateway"].get("image"):
-        errors.append("docker-compose.standby.yaml: peer-key-init.image must match gateway.image")
-    if pki.get("command") != ["-peer-key-init"] or pki.get("network_mode") != "none" or pki.get("restart") != "no":
-        errors.append("docker-compose.standby.yaml: peer-key-init must run -peer-key-init with network_mode none and restart no")
-    if pki.get("depends_on") != {"netns": {"condition": "service_started", "restart": True}}:
-        errors.append("docker-compose.standby.yaml: peer-key-init must depend on netns (service_started, restart: true) so peer-key tmpfs stays populated")
-    if _env(pki) != PROD_PEER_KEY_INIT_ENV or (pki.get("volumes") or []) != PROD_PEER_KEY_INIT_VOLUMES:
-        errors.append("docker-compose.standby.yaml: peer-key-init env/volumes mismatch")
+    errors += _check_peer_key_init("docker-compose.standby.yaml", services)
     if (services["netns"].get("volumes") or []) != ["peer-key:/run/malibu-peer:ro"]:
         errors.append("docker-compose.standby.yaml: netns must mount peer-key:/run/malibu-peer:ro to keep tmpfs alive after peer-key-init exits")
     if services["netns"].get("restart") != "unless-stopped":
@@ -2540,21 +2640,17 @@ def check_standby(
         errors.append(f"docker-compose.standby.yaml: netns.networks must be {{{EDGE}: {{ipv4_address: {STANDBY_NETNS_IP}}}}}")
     if services["caddy"].get("networks") != {EDGE: {"ipv4_address": STANDBY_CADDY_IP}}:
         errors.append(f"docker-compose.standby.yaml: caddy.networks must be {{{EDGE}: {{ipv4_address: {STANDBY_CADDY_IP}}}}}")
-    peer_vol = (standby_compose.get("volumes") or {}).get("peer-key")
-    peer_opts = peer_vol.get("driver_opts") if isinstance(peer_vol, dict) else None
-    opts_tokens = str((peer_opts or {}).get("o", "")).split(",")
-    want_opts_tokens = ["size=1m", "mode=0700", "uid=65532", "gid=65532"]
-    if not (
-        isinstance(peer_vol, dict)
-        and set(peer_vol) == {"driver", "driver_opts"}
-        and peer_vol.get("driver") == "local"
-        and isinstance(peer_opts, dict)
-        and set(peer_opts) == {"type", "device", "o"}
-        and peer_opts.get("type") == "tmpfs"
-        and peer_opts.get("device") == "tmpfs"
-        and opts_tokens == want_opts_tokens
-    ):
-        errors.append("docker-compose.standby.yaml: volumes.peer-key must be a tmpfs volume with exact driver_opts.o size=1m,mode=0700,uid=65532,gid=65532")
+    errors += _check_peer_key_volume("docker-compose.standby.yaml", standby_compose)
+    st_vols = standby_compose.get("volumes") or {}
+    if not isinstance(st_vols, dict) or set(st_vols) != {"standby-config", "caddy-data", "gateway-data", "peer-key"}:
+        errors.append("docker-compose.standby.yaml: top-level volumes must be exactly ['caddy-data', 'gateway-data', 'peer-key', 'standby-config']")
+    else:
+        if st_vols.get("standby-config") is not None:
+            errors.append("docker-compose.standby.yaml: standby-config must have no driver/name overrides")
+        if st_vols.get("gateway-data") != SHARED_GATEWAY_DATA_VOLUME:
+            errors.append(f"docker-compose.standby.yaml: volumes.gateway-data must be exactly {SHARED_GATEWAY_DATA_VOLUME}")
+        if st_vols.get("caddy-data") != SHARED_CADDY_DATA_VOLUME:
+            errors.append(f"docker-compose.standby.yaml: volumes.caddy-data must be exactly {SHARED_CADDY_DATA_VOLUME}")
     gw_env = _env(services["gateway"])
     if gw_env.get("MACPROVIDER_GATEWAY_REPLICATION_ROLE") != "standby":
         errors.append("docker-compose.standby.yaml: gateway must set MACPROVIDER_GATEWAY_REPLICATION_ROLE='standby'")
@@ -2582,6 +2678,18 @@ def check_standby(
         errors.append("docker-compose.standby.yaml: gateway must mount caddy-data:/var/lib/malibu-caddy-data rw for C1 certs")
     if "peer-key:/run/malibu-peer:ro" not in (services["gateway"].get("volumes") or []):
         errors.append("docker-compose.standby.yaml: gateway must mount peer-key:/run/malibu-peer:ro")
+    for svc_name, svc in services.items():
+        svols = svc.get("volumes") or []
+        if any("caddy-mtls" in str(v) for v in svols):
+            errors.append(f"docker-compose.standby.yaml: {svc_name} must not mount caddy-mtls")
+        if svc_name != "peer-key-init" and any("dstack.sock" in str(v) for v in svols):
+            errors.append(f"docker-compose.standby.yaml: {svc_name} must not mount dstack.sock")
+        if svc_name not in ("netns", "peer-key-init", "gateway") and any("peer-key" in str(v) for v in svols):
+            errors.append(f"docker-compose.standby.yaml: {svc_name} must not mount peer-key")
+        if svc_name != "gateway" and any("gateway-data" in str(v) for v in svols):
+            errors.append(f"docker-compose.standby.yaml: {svc_name} must not mount gateway-data")
+        if svc_name != "peer-key-init" and any(isinstance(v, dict) and str(v.get("source", "")).rstrip("/") in ("/var/run", "/run", "/") for v in svols):
+            errors.append(f"docker-compose.standby.yaml: {svc_name} must not bind-mount a parent directory of dstack.sock")
     st_cf = (standby_compose.get("x-malibu-templates") or {}).get("caddyfile") or ""
     if "auto_https off" not in st_cf or "issuer acme" in st_cf:
         errors.append("docker-compose.standby.yaml: caddyfile must set 'auto_https off' and must not run ACME issuance")
@@ -2608,8 +2716,13 @@ def check_standby(
         for env_name in gateway_only_env_names:
             if env_name in other_env:
                 errors.append(f"docker-compose.standby.yaml: {other_name}: must not receive {env_name}")
-    # Seller-config and storage parity with prod so standby cannot silently skip seller DB.
+    # Seller-config, storage, and shared volume parity with prod.
     if isinstance(prod_compose, dict):
+        prod_vols = prod_compose.get("volumes") or {}
+        if isinstance(st_vols, dict) and isinstance(prod_vols, dict):
+            for shared_vol in ("gateway-data", "caddy-data"):
+                if st_vols.get(shared_vol) != prod_vols.get(shared_vol):
+                    errors.append(f"docker-compose.standby.yaml: volumes.{shared_vol} must match docker-compose.prod.yaml")
         prod_tmpl = (prod_compose.get("x-malibu-templates") or {}).get("gateway_yaml") or ""
         st_tmpl = (standby_compose.get("x-malibu-templates") or {}).get("gateway_yaml") or ""
         prod_cfg, p_errs = _extract_gw_template_cfg(prod_tmpl, "docker-compose.prod.yaml")

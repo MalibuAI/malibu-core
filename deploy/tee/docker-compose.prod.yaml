@@ -312,8 +312,9 @@ x-malibu-templates:
         admin off
         persist_config off
         auto_https disable_redirects
+        https_port 8443
         grace_period 60s
-        servers :443 {
+        servers :8443 {
             protocols h1 h2
             listener_wrappers {
                 proxy_protocol {
@@ -443,10 +444,11 @@ x-malibu-templates:
         }
     }
 
-    @@TLS_DOMAIN@@:443 {
+    @@TLS_DOMAIN@@:8443 {
         tls {
             issuer acme {
                 disable_http_challenge
+                alt_tlsalpn_port 8443
             }
         }
         import malibu_routes
@@ -535,7 +537,9 @@ services:
         umask 077
         printf '%s' "$$COORDINATOR_CLIENT_CERT_PEM" | base64 -d > "$$mtls/.client.crt.tmp"
         printf '%s' "$$COORDINATOR_CLIENT_KEY_PEM" | base64 -d > "$$mtls/.client.key.tmp"
-        chmod 0400 "$$mtls/.client.crt.tmp" "$$mtls/.client.key.tmp"
+        # config-init runs as uid 0 with cap_drop ALL (cannot chown); nonroot
+        # caddy (65532:65532) is the sole runtime consumer of caddy-mtls (:ro).
+        chmod 0444 "$$mtls/.client.crt.tmp" "$$mtls/.client.key.tmp"
         mv -f "$$mtls/.client.crt.tmp" "$$mtls/client.crt"
         mv -f "$$mtls/.client.key.tmp" "$$mtls/client.key"
         rm -f /tmp/wholesale.yaml /tmp/exempt.yaml /tmp/models.yaml
@@ -587,6 +591,8 @@ services:
       # Peer mTLS replication listener only (<instance-id>-9444s passthrough).
       # Never exposed through public Caddy :443.
       - "9444:9444"
+    volumes:
+      - peer-key:/run/malibu-peer:ro
     read_only: true
     cap_drop:
       - ALL
@@ -611,6 +617,7 @@ services:
     # closes at once and grace_period 60s lets in-flight requests finish
     # through a still-running gateway, inside the 75s grace.
     command: ["/bin/sh", "-c", "trap 'exit 0' TERM; until wget -q -T 2 -O /dev/null http://172.30.250.3:9443/readyz; do sleep 1; done; exec caddy run --config /etc/caddy/Caddyfile --adapter caddyfile"]
+    user: "65532:65532"
     depends_on:
       config-init:
         condition: service_completed_successfully
@@ -623,16 +630,16 @@ services:
       edge:
         ipv4_address: 172.30.250.2
     ports:
-      - "443:443"
+      - "443:8443"
       - "8080:8080"
     stop_grace_period: 75s
     environment:
-      XDG_DATA_HOME: /data
+      XDG_DATA_HOME: /var/lib/malibu-caddy-data
       XDG_CONFIG_HOME: /tmp/caddy-config
     volumes:
       - prod-config:/etc/caddy:ro
       - caddy-mtls:/etc/caddy-mtls:ro
-      - caddy-data:/data
+      - caddy-data:/var/lib/malibu-caddy-data
     read_only: true
     cap_drop:
       - ALL
@@ -656,9 +663,9 @@ services:
       driver: none
 
   gateway:
-    # image-source-commit: 393c04029578c9a82f6f8a3d76c359020b95978e
-    # image-inputs-id: 3c590d9090123a9cf13c49f698c8214bffef6a2d26ce0576fb5e17e1aa1f1351
-    image: &gateway_image ghcr.io/malibuai/malibu-core-gateway@sha256:db57f6b656f58984adc09324b3ccd1844d99af8c13159e416724dbca031ee465
+    # image-source-commit: 0bd86eeabe1bfb2c92469d632afcb6ddc87fdd0e
+    # image-inputs-id: 64691fa7c89421620f27d898513a3fd3434cb9f0bdb2b3be55436b64ad93e39d
+    image: &gateway_image ghcr.io/malibuai/malibu-core-gateway@sha256:b0bf86649b8c8942642e6b3c0a020ef47791289c6f7765a0c7f43d0eb68d519c
     command: ["-config", "/etc/malibu/gateway.yaml"]
     depends_on:
       config-init:
@@ -666,8 +673,12 @@ services:
         restart: true
       db-import:
         condition: service_completed_successfully
+      peer-key-init:
+        condition: service_completed_successfully
+        restart: true
       netns:
         condition: service_started
+        restart: true
       tee-router:
         condition: service_started
     network_mode: service:netns
@@ -675,6 +686,10 @@ services:
     environment:
       GOMEMLIMIT: "1024MiB"
       MACPROVIDER_GATEWAY_SHUTDOWN_DRAIN_SECONDS: "45"
+      MACPROVIDER_GATEWAY_REPLICATION_ROLE: "primary"
+      MACPROVIDER_GATEWAY_PEER_LISTEN: "0.0.0.0:9444"
+      MACPROVIDER_GATEWAY_PEER_KEY_SEED_FILE: "/run/malibu-peer/seed"
+      MACPROVIDER_GATEWAY_CADDY_DATA_DIR: "/var/lib/malibu-caddy-data"
       COORDINATOR_OPERATOR_KEY: ${COORDINATOR_OPERATOR_KEY:?required}
       COORDINATOR_SERVICE_TOKEN: ${COORDINATOR_SERVICE_TOKEN:?required}
       COORDINATOR_CLIENT_CERT_PEM: ${COORDINATOR_CLIENT_CERT_PEM:?required}
@@ -705,6 +720,8 @@ services:
     volumes:
       - prod-config:/etc/malibu:ro
       - gateway-data:/var/lib/malibu-gateway
+      - peer-key:/run/malibu-peer:ro
+      - caddy-data:/var/lib/malibu-caddy-data
     read_only: true
     cap_drop:
       - ALL
@@ -758,10 +775,48 @@ services:
     logging:
       driver: none
 
+  # Derives the shared Ed25519 peer seed from dstack getKey into tmpfs
+  # peer-key (pinned alive by netns). After a full CVM reboot or simultaneous
+  # netns+gateway stop, re-run `docker compose up` to repopulate the tmpfs seed.
+  peer-key-init:
+    image: *gateway_image
+    command: ["-peer-key-init"]
+    depends_on:
+      netns:
+        condition: service_started
+        restart: true
+    network_mode: none
+    environment:
+      MACPROVIDER_DSTACK_SOCKET: /var/run/dstack.sock
+      MACPROVIDER_PEER_KEY_PATH: malibu-gateway-peer/v1
+      MACPROVIDER_PEER_KEY_OUT: /run/malibu-peer/seed
+    volumes:
+      - type: bind
+        source: /var/run/dstack.sock
+        target: /var/run/dstack.sock
+        read_only: true
+      - peer-key:/run/malibu-peer
+    read_only: true
+    cap_drop:
+      - ALL
+    ipc: private
+    pids_limit: 32
+    ulimits:
+      core:
+        soft: 0
+        hard: 0
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=4m
+    restart: "no"
+    logging:
+      driver: none
+
   tee-router:
-    # image-source-commit: 393c04029578c9a82f6f8a3d76c359020b95978e
-    # image-inputs-id: 3c590d9090123a9cf13c49f698c8214bffef6a2d26ce0576fb5e17e1aa1f1351
-    image: ghcr.io/malibuai/malibu-core-tee-router@sha256:2676b19eabb8eea1454f63c47408c8af2543a623ffb060cf5579cbf1e916c9e4
+    # image-source-commit: 0bd86eeabe1bfb2c92469d632afcb6ddc87fdd0e
+    # image-inputs-id: 64691fa7c89421620f27d898513a3fd3434cb9f0bdb2b3be55436b64ad93e39d
+    image: ghcr.io/malibuai/malibu-core-tee-router@sha256:4674e471442b1f8c45e1503479f234b50a459a79c9808dad3a7d3c0fc1f3db38
     depends_on:
       netns:
         condition: service_started
@@ -778,7 +833,7 @@ services:
       TEE_ROUTER_STRICT_ZDR: "true"
       TEE_ROUTER_TDX_QUOTE_SOCKET: /var/run/dstack.sock
       TEE_ROUTER_CONFINEMENT_HASH: c01ac14c46d0058f8e4dfedd410f307f70db977216c51ec5fd372205103648ce
-      TEE_ROUTER_BINARY_ZDR_PROOF_SHA256: 6113534bb9c2736666901c123bdf8ab97445ee057b5facad46f1b0949d7e99df
+      TEE_ROUTER_BINARY_ZDR_PROOF_SHA256: 21009ec16c0c903552e1c88bf27a8c1ae6aeaa7c7366d7ac721b7c968b63e7bf
     volumes:
       - type: bind
         source: /var/run/dstack.sock
@@ -816,4 +871,12 @@ volumes:
   prod-config:
   caddy-mtls:
   caddy-data:
+    name: malibu-tee-prod_caddy-data-v2
   gateway-data:
+    name: malibu-tee-prod_gateway-data
+  peer-key:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=1m,mode=0700,uid=65532,gid=65532"

@@ -148,6 +148,7 @@ func TestUnlimitedTrialNudgeTemplateMatchesModelRegistry(t *testing.T) {
 	}
 	tomlText := string(raw)
 	for _, want := range []string{
+		`id = "deepseek/deepseek-v4.1-flash-1214"`,
 		`public_id = "deepseek-v4.1-flash-1214"`,
 		`display_name = "DeepSeek V4.1 Flash 1214"`,
 		`status = "active"`,

@@ -314,9 +314,12 @@ func TestFetchZeroUsageUnlimitedTrialsAndRecipientLookup(t *testing.T) {
 		t.Fatalf("missing=%+v err=%v", rec, err)
 	}
 
-	// Active account with GitHub deliverable email -> eligible.
+	// Active account with GitHub deliverable email -> default prefs enabled and eligible.
 	if err := store.CreateAccount(ctx, storage.Account{AccountID: "acct_nudge_ok", Status: "active", QuotaClass: "default", ConcurrencyClass: "default", CreatedAt: fixedNow()}); err != nil {
 		t.Fatal(err)
+	}
+	if defPrefs, err := store.GetEmailNotificationPrefs(ctx, "acct_nudge_ok"); err != nil || !defPrefs.QuotaRefillEnabled {
+		t.Fatalf("new account default prefs = %+v err=%v, want QuotaRefillEnabled=true", defPrefs, err)
 	}
 	if err := store.AddAccountIdentity(ctx, storage.AccountIdentity{AccountID: "acct_nudge_ok", Provider: "github", ProviderUserID: "u1", Email: "dev@example.com", CreatedAt: fixedNow()}); err != nil {
 		t.Fatal(err)

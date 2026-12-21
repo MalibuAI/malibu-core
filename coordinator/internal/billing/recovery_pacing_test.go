@@ -583,6 +583,103 @@ func TestPrefilterLedgerRequestBatchQuarantineReasonParity(t *testing.T) {
 			})
 		}
 	}
+
+	// Missing provider identity must always route through dirtyIDs so the
+	// write path preserves insertQuarantineTx + quarantined++ semantics.
+	t.Run("missing_provider_identity_always_dirty", func(t *testing.T) {
+		ctx := context.Background()
+		reqStore, store := newRequestAndBillingStores(t)
+		input, row := testHotPathInput(t, store)
+		stamp := time.Unix(7200, 0).UTC()
+		row.RequestID = "qparity-missing-identity"
+		row.ProviderAssignedID = "qparity-missing-assigned"
+		row.TSUtc = stamp
+		input.RequestID = row.RequestID
+		input.ProviderAssignedID = row.ProviderAssignedID
+		input.TSUtc = stamp
+		if err := store.WriteRequestLogWithIdentity(ctx, reqStore, row, input); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.db.Exec(`DELETE FROM ledger_provider_identity_snapshots WHERE request_id = ?`, row.RequestID); err != nil {
+			t.Fatal(err)
+		}
+		rlID := scalar(t, store.db, `SELECT id FROM request_log WHERE request_id = ?`, row.RequestID)
+		_, dirtyIDs, err := store.prefilterLedgerRequestBatch(ctx, RecoverInput{
+			ScanFrom: stamp.Add(-time.Second),
+			ScanTo:   stamp.Add(time.Second),
+			Source:   "nightly_reconcile",
+		}, []int64{rlID})
+		if err != nil {
+			t.Fatalf("prefilterLedgerRequestBatch: %v", err)
+		}
+		if len(dirtyIDs) != 1 || dirtyIDs[0] != rlID {
+			t.Fatalf("missing identity dirtyIDs=%v want [%d]", dirtyIDs, rlID)
+		}
+		if err := store.RecoverLedger(ctx, RecoverInput{
+			ScanFrom: stamp.Add(-time.Second),
+			ScanTo:   stamp.Add(time.Second),
+			Source:   "nightly_reconcile",
+		}); err != nil {
+			t.Fatalf("RecoverLedger: %v", err)
+		}
+		if got := scalar(t, store.db, `SELECT quarantined FROM ledger_request_credits WHERE request_id = ?`, row.RequestID); got != 1 {
+			t.Fatalf("missing identity credit quarantined=%d want 1", got)
+		}
+	})
+}
+
+func TestRecoverLedgerRequestPreFilterTOCTOURowBecomesIneligible(t *testing.T) {
+	ctx := context.Background()
+	reqStore, store := newRequestAndBillingStores(t)
+	input, row := testHotPathInput(t, store)
+	stamp := time.Unix(7200, 0).UTC()
+	row.RequestID = "req-toctou-ineligible"
+	row.ProviderAssignedID = "req-toctou-ineligible-assigned"
+	row.TSUtc = stamp
+	input.RequestID = row.RequestID
+	input.ProviderAssignedID = row.ProviderAssignedID
+	input.TSUtc = stamp
+	if err := store.WriteRequestLogWithIdentity(ctx, reqStore, row, input); err != nil {
+		t.Fatal(err)
+	}
+
+	origYield := recoverLedgerBatchYield
+	recoverLedgerBatchYield = 0
+	t.Cleanup(func() {
+		recoverLedgerBatchYield = origYield
+		recoverLedgerBeforeWriteTxForTest = nil
+	})
+	injected := false
+	recoverLedgerBeforeWriteTxForTest = func(phase string, checkpointOnly bool) error {
+		if phase == "request" && !checkpointOnly && !injected {
+			injected = true
+			if _, err := store.db.Exec(`UPDATE request_log SET status = 503 WHERE request_id = ?`, row.RequestID); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	in := RecoverInput{ScanFrom: stamp.Add(-time.Second), ScanTo: stamp.Add(time.Second), Source: "nightly_reconcile"}
+	if err := store.RecoverLedger(ctx, in); err != nil {
+		t.Fatalf("RecoverLedger: %v", err)
+	}
+	if !injected {
+		t.Fatal("expected request write tx hook")
+	}
+	if got := scalar(t, store.db, `SELECT COUNT(*) FROM ledger_request_credits WHERE request_id = ?`, row.RequestID); got != 0 {
+		t.Fatalf("ineligible row credits=%d want 0", got)
+	}
+	var status string
+	var scanned, created, quarantined int64
+	if err := store.db.QueryRow(`
+SELECT status, request_log_rows_scanned, missing_credit_rows_created, orphan_credit_rows_quarantined
+  FROM ledger_reconciliation_runs ORDER BY id DESC LIMIT 1`).Scan(&status, &scanned, &created, &quarantined); err != nil {
+		t.Fatal(err)
+	}
+	if status != "complete" || scanned != 0 || created != 0 || quarantined != 0 {
+		t.Fatalf("status=%q scanned=%d created=%d quarantined=%d want complete/0/0/0", status, scanned, created, quarantined)
+	}
 }
 
 func TestPrefilterLedgerRequestBatchPoolModelExistingCreditParity(t *testing.T) {

@@ -173,20 +173,23 @@ func (s *Store) RecoverLedger(ctx context.Context, in RecoverInput) (retErr erro
 		}
 		batchPending := pendingStats.add(cleanStats)
 		if len(dirtyIDs) > 0 {
-			writeCtx, cancelWrite, err := newRecoveryWriteContext(ctx, run.leaseExpiresAt)
+			attestCtx, cancelAttest, err := newRecoveryWriteContext(ctx, run.leaseExpiresAt)
 			if err != nil {
 				return err
 			}
-			poolAttested, err := s.recoveryPoolAttestedRoutes(writeCtx, dirtyIDs)
+			poolAttested, err := s.recoveryPoolAttestedRoutes(attestCtx, dirtyIDs)
+			cancelAttest()
 			if err != nil {
-				cancelWrite()
 				return err
 			}
 			if recoverLedgerBeforeWriteTxForTest != nil {
 				if err := recoverLedgerBeforeWriteTxForTest("request", false); err != nil {
-					cancelWrite()
 					return err
 				}
+			}
+			writeCtx, cancelWrite, err := newRecoveryWriteContext(ctx, run.leaseExpiresAt)
+			if err != nil {
+				return err
 			}
 			stats, leaseExpiresAt, err := s.recoverLedgerRequestBatch(writeCtx, in, dirtyIDs, next, poolAttested, run, batchPending, hasMore)
 			cancelWrite()
@@ -786,9 +789,14 @@ func buildRecoveryHotPathInput(row recoveryRequestRow, ts time.Time, providerID 
 // prefilterLedgerRequestBatch evaluates one request_log batch inside a
 // read-only transaction and partitions it into verified-clean summary stats
 // and dirty request_log IDs that require re-verification and mutation inside a
-// write transaction. Missing provider identities, mismatches, and settled
-// mismatch errors are always routed through dirtyIDs so the write path
-// preserves exact quarantine/error semantics and TOCTOU safety.
+// write transaction. Clean rows carry point-in-time stats from the read-only
+// snapshot (matching the prior per-batch commit semantics); dirty rows are
+// re-queried and re-verified authoritatively inside recoverLedgerRequestBatch
+// (so rows that become ineligible, e.g. status=503, are not credited, and
+// rows already inserted concurrently are not duplicated). Missing provider
+// identities, mismatches, and settled mismatch errors are always routed
+// through dirtyIDs so the write path preserves exact quarantine/error
+// semantics and TOCTOU safety.
 func (s *Store) prefilterLedgerRequestBatch(ctx context.Context, in RecoverInput, ids []int64) (recoveryStats, []int64, error) {
 	if len(ids) == 0 {
 		return recoveryStats{}, nil, nil

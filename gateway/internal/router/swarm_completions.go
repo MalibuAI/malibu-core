@@ -1487,7 +1487,7 @@ func (s *Server) handleSwarmCompletions(w http.ResponseWriter, r *http.Request) 
 			writeError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "request_too_large", "Swarm request body exceeds maximum size")
 			return
 		}
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Could not read swarm request body")
+		writeRequestBodyReadErrorWith(w, writeError, err, "invalid_request_body", "Could not read swarm request body")
 		return
 	}
 
@@ -1566,7 +1566,7 @@ func (s *Server) handleSwarmBatchCompletions(w http.ResponseWriter, r *http.Requ
 			writeError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "request_too_large", "Swarm batch request body exceeds maximum size")
 			return
 		}
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Could not read swarm batch request body")
+		writeRequestBodyReadErrorWith(w, writeError, err, "invalid_request_body", "Could not read swarm batch request body")
 		return
 	}
 

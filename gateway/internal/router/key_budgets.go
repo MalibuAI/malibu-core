@@ -681,7 +681,7 @@ func (s *Server) patchKey(w http.ResponseWriter, r *http.Request, keyID string) 
 		return
 	}
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Could not read request body")
+		writeRequestBodyReadError(w, err)
 		return
 	}
 	forwardBody, valErr := normalizeKeyBudgetPatchBody(raw)

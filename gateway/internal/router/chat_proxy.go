@@ -366,9 +366,41 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		subject.PrepaidAccount = resolvedClass == "prepaid"
 	}
 	isEHBPRequest := len(r.Header.Values(ehbp.EncapsulatedKeyHeader)) > 0
+	enc, encOK := parseContentEncoding(r.Header.Values("Content-Encoding"))
+	// Reject unsupported encodings (and non-identity EHBP) before buffering up
+	// to RequestBodyBytes for non-wallet-session requests. Wallet-session
+	// callers still verify their signature over raw wire bytes first (401).
+	if authn.WalletSession == nil {
+		if isEHBPRequest && (!encOK || enc != "identity") {
+			drainOversizeRequestBody(w, r.Body, 0)
+			writeSpec019PreflightError(
+				w,
+				http.StatusUnsupportedMediaType,
+				"request_content_encoding_unsupported",
+				unsupportedIdentityContentEncodingMessage,
+				"Content-Encoding",
+			)
+			return
+		}
+		if !encOK {
+			drainOversizeRequestBody(w, r.Body, 0)
+			writeSpec019PreflightError(
+				w,
+				http.StatusUnsupportedMediaType,
+				"request_content_encoding_unsupported",
+				unsupportedPlaintextContentEncodingMessage,
+				"Content-Encoding",
+			)
+			return
+		}
+	}
+	isGzipPlaintext := !isEHBPRequest && authn.WalletSession == nil && encOK && enc == "gzip"
 	// The encoded envelope needs base64 expansion and bounded clear metadata.
-	// Plaintext retains its original body limit below.
+	// Plaintext (including gzip wire bytes) retains its original body limit below.
 	readLimit := max(p.Limits.RequestBodyBytes, int64(relayBlindCiphertextMaxBytes+(16<<10)))
+	if isGzipPlaintext {
+		readLimit = p.Limits.RequestBodyBytes
+	}
 	if isEHBPRequest && s.cfg.Features.EHBP.Enabled {
 		ehbpLimit := s.ehbpMaxEncryptedBodyBytesWithPolicy(p)
 		if ehbpLimit > readLimit {
@@ -386,10 +418,10 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, readLimit+1))
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Could not read request body")
+		writeRequestBodyReadErrorWith(w, writeError, err, "invalid_request_body", "Could not read request body")
 		return
 	}
-	if int64(len(body)) > readLimit || (!isEHBPRequest && int64(len(body)) > p.Limits.RequestBodyBytes && !relayBlindDisabledProbeBodyRelayShaped(body)) {
+	if int64(len(body)) > readLimit || (!isEHBPRequest && int64(len(body)) > p.Limits.RequestBodyBytes && (isGzipPlaintext || !relayBlindDisabledProbeBodyRelayShaped(body))) {
 		if int64(len(body)) > readLimit {
 			drainOversizeRequestBody(w, r.Body, int64(len(body)))
 		}
@@ -402,15 +434,61 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if !contentEncodingSupported(r.Header.Values("Content-Encoding")) {
-		writeSpec019PreflightError(
-			w,
-			http.StatusUnsupportedMediaType,
-			"request_content_encoding_unsupported",
-			"v0.1.0 accepts `Content-Encoding: identity` or no `Content-Encoding` header; compressed request bodies are deferred to v0.2 per §10.",
-			"Content-Encoding",
-		)
-		return
+	if isEHBPRequest || authn.WalletSession != nil {
+		if !contentEncodingSupported(r.Header.Values("Content-Encoding")) {
+			writeSpec019PreflightError(
+				w,
+				http.StatusUnsupportedMediaType,
+				"request_content_encoding_unsupported",
+				unsupportedIdentityContentEncodingMessage,
+				"Content-Encoding",
+			)
+			return
+		}
+	}
+	clientBody := originalBody
+	chatStartAdmitted := false
+	releaseGzip := func() {}
+	defer func() { releaseGzip() }()
+	if isGzipPlaintext {
+		// Relay-blind envelopes are rejected with 415 under gzip, so charging
+		// the plaintext rate bucket before decompression protects against
+		// un-rate-limited zip-bomb amplification.
+		if !s.admitChatStartWithPolicy(w, r, subject.AccountID, p) {
+			return
+		}
+		chatStartAdmitted = true
+		var ok bool
+		releaseGzip, ok = s.acquireGzipDecodeSlot(subject.AccountID)
+		if !ok {
+			releaseGzip = func() {}
+			writeError(w, http.StatusServiceUnavailable, "server_error", "routed_backend_busy", "Too many compressed requests in progress; retry shortly")
+			return
+		}
+		decoded, gErr := decodeGzipRequestBody(originalBody, p.Limits.RequestBodyBytes)
+		if errors.Is(gErr, errRequestBodyTooLarge) {
+			writeError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "request_too_large", "Request body too large")
+			return
+		}
+		if gErr != nil {
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Invalid gzip request body")
+			return
+		}
+		// Release the compressed wire buffer immediately; isGzipPlaintext
+		// excludes wallet-session and EHBP paths that need originalBody.
+		originalBody = nil
+		body = decoded
+		clientBody = decoded
+		if _, envelope, malformed := parseRelayBlindEnvelopeProbe(body); envelope || malformed {
+			writeSpec019PreflightError(
+				w,
+				http.StatusUnsupportedMediaType,
+				"request_content_encoding_unsupported",
+				unsupportedIdentityContentEncodingMessage,
+				"Content-Encoding",
+			)
+			return
+		}
 	}
 	// SPEC-006-R019: the privacy mode is resolved before the relay-blind gate.
 	accountPrivacyRequired, lookupErr := s.isAccountPrivacyRequired(r.Context(), authn)
@@ -455,7 +533,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "request_too_large", "Request body too large")
 		return
 	}
-	if !s.admitChatStartWithPolicy(w, r, subject.AccountID, p) {
+	if !chatStartAdmitted && !s.admitChatStartWithPolicy(w, r, subject.AccountID, p) {
 		return
 	}
 	dedupeEntrypoint := idlessDedupeEntrypointChat
@@ -491,6 +569,9 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	// onto deterministic call_[a-f0-9]{32} values before coordinator
 	// validation. Already-valid IDs are unchanged.
 	body = rewriteChatRequestToolCallIDs(body)
+	// Release the gzip decode/parse concurrency slot before upstream dispatch
+	// or streaming begins (idempotent with the deferred release above).
+	releaseGzip()
 	streamMode = chat.Stream
 	if chat.N != nil && *chat.N != 1 {
 		model = chat.Model
@@ -566,7 +647,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		if adapter := anthropicMessagesAdapterFromContext(r.Context()); adapter != nil && adapter.hasToolResultImages {
 			candVision := s.anthropicCandidateSupportsVision(upCtx, r, candModel, adapter.hasTools)
 			if candVision != adapter.includeToolImages {
-				// Retranslate from originalBody (the untouched client JSON)
+				// Retranslate from clientBody (the untouched decompressed client JSON)
 				// whenever a candidate's vision support differs from the current
 				// body/adapter state. Updating body/chat alongside
 				// adapter.includeToolImages keeps subsequent candidates (e.g.
@@ -575,7 +656,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 				// from its own candBody/candChat, and winning adapter hints/stop
 				// sequences match the dispatched candidate.
 				adapter.modelSupportsVision = func([]string, bool) bool { return candVision }
-				retranslated, translateErr := adapter.translateRequest(r.Header, originalBody)
+				retranslated, translateErr := adapter.translateRequest(r.Header, clientBody)
 				if translateErr != nil {
 					demand.markGatewayFailure(http.StatusBadRequest, translateErr.code)
 					writeAnthropicMessagesError(w, http.StatusBadRequest, translateErr.typ, translateErr.code, translateErr.message)
@@ -3316,20 +3397,6 @@ func isReceiptEligibleProviderErrorResponse(resp *http.Response, body []byte) bo
 	return finality.Action == settlementFinalityRefund && finality.Outcome == "zero_settled"
 }
 
-func contentEncodingSupported(values []string) bool {
-	if len(values) == 0 {
-		return true
-	}
-	normalized := strings.ToLower(strings.Join(values, ","))
-	normalized = strings.Map(func(r rune) rune {
-		if r == ' ' || r == '\t' || r == '\n' || r == '\r' {
-			return -1
-		}
-		return r
-	}, normalized)
-	return normalized == "identity"
-}
-
 // coordinatorIdempotencyError detects coordinator-issued 409 responses
 // that signal "no provider work happened, no charge due" — the two
 // known cases for buyer-supplied Idempotency-Key:
@@ -5283,6 +5350,8 @@ func (sw *statusWriter) Flush() {
 		f.Flush()
 	}
 }
+
+func (sw *statusWriter) Unwrap() http.ResponseWriter { return sw.ResponseWriter }
 
 // writeSSEError emits an SSE error event followed by `data: [DONE]`.
 // errType is the OpenAI error `type` field. Call sites use this

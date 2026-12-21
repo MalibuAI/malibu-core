@@ -41,7 +41,39 @@ func toRequestAcceptedToolCallID(id string) string {
 // SPEC-018-accepted IDs. Empty IDs are left untouched so the coordinator
 // still returns invalid_tool_call_id. IDs that already match AC-31 are
 // forwarded unchanged (Cline / macprovider-emitted UUIDs).
+type toolCallIDProbe struct {
+	Messages []struct {
+		ToolCalls []struct {
+			ID string `json:"id"`
+		} `json:"tool_calls"`
+		ToolCallID string `json:"tool_call_id"`
+	} `json:"messages"`
+}
+
+func needsToolCallIDRewrite(body []byte) bool {
+	var probe toolCallIDProbe
+	if err := json.Unmarshal(body, &probe); err != nil {
+		return false
+	}
+	for _, msg := range probe.Messages {
+		for _, call := range msg.ToolCalls {
+			if strings.TrimSpace(call.ID) != "" && !spec018RequestAcceptedToolCallID(call.ID) {
+				return true
+			}
+		}
+		if strings.TrimSpace(msg.ToolCallID) != "" && !spec018RequestAcceptedToolCallID(msg.ToolCallID) {
+			return true
+		}
+	}
+	return false
+}
+
 func rewriteChatRequestToolCallIDs(body []byte) []byte {
+	// Probe only tool_calls[].id and tool_call_id first so encoding/json skips
+	// arbitrary extra fields without allocating []map[string]any / json.Number.
+	if !needsToolCallIDRewrite(body) {
+		return body
+	}
 	var payload map[string]json.RawMessage
 	if err := json.Unmarshal(body, &payload); err != nil {
 		return body

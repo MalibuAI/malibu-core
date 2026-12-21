@@ -85,7 +85,8 @@
         "gateway/internal/storage/sqlite/instant_signup.go",
         "gateway/internal/storage/email.go",
         "gateway/internal/router/device_auth.go",
-        "gateway/internal/storage/sqlite/device_auth.go"
+        "gateway/internal/storage/sqlite/device_auth.go",
+        "gateway/internal/router/request_body.go"
       ],
       "formal_spec": "golden/specs/buyer-auth.spec.json",
       "broken_config": "golden/specs/buyer-auth.broken.json",
@@ -266,7 +267,8 @@
         "gateway/internal/router/trust_tier.go",
         "gateway/internal/router/unlimited_plan.go",
         "gateway/internal/router/malibu_tee_header.go",
-        "gateway/internal/router/tee_leg.go"
+        "gateway/internal/router/tee_leg.go",
+        "gateway/internal/router/request_body.go"
       ],
       "formal_spec": "golden/specs/inference-loop.spec.json",
       "broken_config": "golden/specs/inference-loop.broken.json",
@@ -450,6 +452,7 @@
         "gateway/internal/router/stripe.go",
         "gateway/internal/router/key_budgets.go",
         "gateway/internal/router/balance_alerts.go",
+        "gateway/internal/router/request_body.go",
         "gateway/internal/settlement/journal/journal.go",
         "coordinator/internal/billing/partners.go",
         "coordinator/internal/billing/partners_program.go"

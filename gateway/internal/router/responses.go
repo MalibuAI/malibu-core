@@ -247,6 +247,8 @@ func (a *responsesAdapter) Flush() {
 	}
 }
 
+func (a *responsesAdapter) Unwrap() http.ResponseWriter { return a.dst }
+
 func (a *responsesAdapter) beginReplayPassthrough() {
 	a.passthrough = true
 	a.finished = true

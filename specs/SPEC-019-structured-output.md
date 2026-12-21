@@ -760,22 +760,26 @@ MUST forward the original request bytes to the coordinator as it does today
 `gateway/internal/router/chat_proxy.go:217-224`, coordinator request
 construction from `bytes.NewReader(body)`).
 
-AC-28a. `Content-Encoding` reject fixture: a request whose
+AC-28a. `Content-Encoding` reject fixture: at the coordinator, and on gateway
+EHBP, wallet-session-signed, and relay-blind routes, a request whose
 `Content-Encoding` header has a normalized field value other than exactly
 `identity` (RFC 9110 §8.4.1.1 no-op encoding) returns HTTP 415
 `request_content_encoding_unsupported`, `param:"Content-Encoding"`,
-`retryable:false`, `inference_ran:false`, `settlement_ran:false`,
-identical at gateway and coordinator (parity). Both gzip-compressed
-JSON bodies and a header-only fixture (no actual compression) MUST
-reject; the SPEC does not require the gateway/coordinator to validate
-the body's compression. Accepted: omitted `Content-Encoding` and
-`Content-Encoding: identity` (case-insensitive per RFC 9110 §5.5;
-optionally surrounded by whitespace, which the parser MUST strip
-before comparison). Adversarial fixtures MUST include: `gzip`,
-`deflate`, `br`, empty-after-trim (header present with whitespace-only
-value), whitespace-surrounded `identity` (accepted after normalization),
-case-variant `Identity` / `IDENTITY` (accepted), and a comma-separated
-multi-value `identity, gzip` (rejected — not exactly `identity`).
+`retryable:false`, `inference_ran:false`, `settlement_ran:false`. On plaintext
+gateway inference routes (`/v1/chat/completions`, `/v1/messages`,
+`/v1/responses`, `/v1/messages/count_tokens`), a single ASCII case-insensitive
+`gzip` token is accepted and decompressed at the gateway before downstream
+parsing or forwarding (single-member gzip only, with `RequestBodyBytes` caps
+on both compressed wire bytes and decompressed output: `413 request_too_large`
+on overflow, `400 invalid_request_body` on empty/corrupt/multi-member/trailing
+gzip, and `Content-Encoding` never forwarded to the coordinator). Accepted
+identity values remain omitted `Content-Encoding` and `Content-Encoding:
+identity` (case-insensitive per RFC 9110 §5.5; optionally surrounded by HTTP OWS
+only). Adversarial reject fixtures MUST include: `deflate`, `br`, `zstd`,
+`x-gzip`, `gzip, gzip`, duplicate `Content-Encoding` headers, parameters
+(`gzip;q=1`), empty-after-trim (header present with whitespace-only value),
+non-ASCII whitespace, and comma-separated multi-value `identity, gzip` (plus
+`gzip` on coordinator, EHBP, wallet-session, and relay-blind requests).
 
 ### Buyer-facing UX
 
@@ -1337,26 +1341,22 @@ then creates the upstream coordinator request from the original `body`
 `bytes.NewReader(body)`). SPEC-019 adds no gateway schema parser and no new
 endpoint.
 
-**Inbound `Content-Encoding` posture (v0.1.0)**: the gateway and
-coordinator MUST reject any request with a `Content-Encoding` header
-whose normalized field value is not exactly `identity` (RFC 9110
-§8.4.1.1 explicit no-op encoding). `Content-Encoding: identity` and
-omitted `Content-Encoding` are accepted. All other values (`gzip`,
-`deflate`, `br`, or any compressed encoding) return HTTP 415
-`request_content_encoding_unsupported` with an actionable message
-("v0.1.0 accepts `Content-Encoding: identity` or no `Content-Encoding`
-header; compressed request bodies are deferred to v0.2 per §10.").
-This sidesteps three problems with transparent decompression in v0.1.0:
-(a) current gateway `parseChatRequest` reads `r.Body` directly without
-`gzip.NewReader` (cite `gateway/internal/router/chat_proxy.go:102-117`);
-(b) decompressed-byte caps would need a second tier of
-limits; (c) gateway, coordinator, and provider would need identical
-decompression semantics to preserve the `json_schema.schema` byte cap
-and JCS canonicalization invariants. v0.1.0 keeps a single byte-domain
-(uncompressed request body) for all three components. No SPEC-006 or
-SPEC-001 amendment is required: SPEC-006 §1650-1657 already covers
-request-body size limits and 413; this adds 415 for a separate
-content-coding gate.
+**Inbound `Content-Encoding` posture (v0.1.0, amended for plaintext gateway gzip)**:
+the coordinator, plus gateway EHBP, wallet-session-signed, and relay-blind
+routes, MUST reject any request with a `Content-Encoding` header whose
+normalized field value is not exactly `identity` (RFC 9110 §8.4.1.1 explicit
+no-op encoding), returning HTTP 415 `request_content_encoding_unsupported`.
+Plaintext gateway inference routes (`/v1/chat/completions`, `/v1/messages`,
+`/v1/responses`, `/v1/messages/count_tokens`) additionally accept a single
+`Content-Encoding: gzip` token, rate-limited and concurrency-bounded at the
+gateway with strict `RequestBodyBytes` caps on both compressed wire bytes and
+decompressed single-member output (rejecting overflow with `413
+request_too_large`, empty/corrupt/multi-member/trailing gzip with `400
+invalid_request_body`, and stacked/unsupported/duplicate encodings with `415
+request_content_encoding_unsupported`). Because the gateway decompresses before
+forwarding and never sends `Content-Encoding` upstream, coordinator, provider,
+`json_schema.schema` byte-cap, and JCS canonicalization invariants remain in
+the single uncompressed byte domain.
 
 **Settlement double-attribution prevention**: for the gateway-passed-through
 detail codes `malformed_json_response` and `json_schema_validation_failed`, the

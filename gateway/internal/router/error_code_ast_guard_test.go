@@ -23,10 +23,11 @@ import (
 // are ALSO scanned directly by the composite-literal pass, so the emitted `"code"`
 // field is checked even when it is decoupled from the classifier argument.
 var gatewayErrorEmitters = map[string]bool{
-	"writeError":                 true,
-	"writeSSEError":              true,
-	"writeSpec019PreflightError": true,
-	"gatewayRetryable":           true,
+	"writeError":                    true,
+	"writeSSEError":                 true,
+	"writeSpec019PreflightError":    true,
+	"writeRequestBodyReadErrorWith": true,
+	"gatewayRetryable":              true,
 }
 
 // gatewayAllowAbsentEmitters lists registered emitters that may legitimately have

@@ -389,6 +389,8 @@ func (a *anthropicMessagesAdapter) Flush() {
 	}
 }
 
+func (a *anthropicMessagesAdapter) Unwrap() http.ResponseWriter { return a.dst }
+
 func (a *anthropicMessagesAdapter) drainDedupeCapture() []byte {
 	out := a.dedupeCapture
 	a.dedupeCapture = nil
@@ -3950,18 +3952,63 @@ func (s *Server) handleAnthropicCountTokens(w http.ResponseWriter, r *http.Reque
 	}
 	r = r.WithContext(withTrustTier(r.Context(), tier))
 
+	enc, encOK := parseContentEncoding(r.Header.Values("Content-Encoding"))
+	isEHBP := len(r.Header.Values(ehbp.EncapsulatedKeyHeader)) > 0
+	if (isEHBP || authn.WalletSession != nil) && (!encOK || enc != "identity") {
+		drainOversizeRequestBody(w, r.Body, 0)
+		writeAnthropicMessagesError(w, http.StatusUnsupportedMediaType, "invalid_request_error", "request_content_encoding_unsupported", unsupportedIdentityContentEncodingMessage)
+		return
+	}
+	if !encOK {
+		drainOversizeRequestBody(w, r.Body, 0)
+		writeAnthropicMessagesError(w, http.StatusUnsupportedMediaType, "invalid_request_error", "request_content_encoding_unsupported", unsupportedPlaintextContentEncodingMessage)
+		return
+	}
+
 	limit := s.policy().Limits.RequestBodyBytes
 	if limit <= 0 {
 		limit = 2 << 20
 	}
+	if r.ContentLength > limit {
+		drainOversizeRequestBody(w, r.Body, 0)
+		writeAnthropicMessagesError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "request_too_large", "Request body too large")
+		return
+	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
 	if err != nil {
-		writeAnthropicMessagesError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Could not read request body")
+		writeAnthropicRequestBodyReadError(w, err)
 		return
 	}
 	if int64(len(body)) > limit {
+		drainOversizeRequestBody(w, r.Body, int64(len(body)))
 		writeAnthropicMessagesError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "request_too_large", "Request body too large")
 		return
+	}
+	if enc == "gzip" {
+		accountID := ""
+		if authn.Bearer != nil {
+			accountID = authn.Bearer.AccountID
+		}
+		if !s.admitChatStart(adapter, r, accountID) {
+			adapter.finish()
+			return
+		}
+		releaseGzip, ok := s.acquireGzipDecodeSlot(accountID)
+		if !ok {
+			writeAnthropicMessagesError(w, http.StatusServiceUnavailable, "rate_limit_error", "routed_backend_busy", "Too many compressed requests in progress; retry shortly")
+			return
+		}
+		defer releaseGzip()
+		decoded, gErr := decodeGzipRequestBody(body, limit)
+		if errors.Is(gErr, errRequestBodyTooLarge) {
+			writeAnthropicMessagesError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "request_too_large", "Request body too large")
+			return
+		}
+		if gErr != nil {
+			writeAnthropicMessagesError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Invalid gzip request body")
+			return
+		}
+		body = decoded
 	}
 
 	inputTokens, tErr := estimateAnthropicCountTokensForVision(body, s.anthropicModelSupportsVisionLocal(r))

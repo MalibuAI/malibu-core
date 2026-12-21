@@ -17,6 +17,7 @@ type fakeNudgeRow struct {
 	dayUTC       string
 	createdAtDay string
 	status       string
+	msgID        string
 }
 
 type fakeNudgeStore struct {
@@ -57,10 +58,20 @@ func (f *fakeNudgeStore) FinishEmailNotification(ctx context.Context, accountID,
 	key := accountID + "|" + template + "|" + dayUTC
 	if row, ok := f.rows[key]; ok {
 		row.status = status
+		row.msgID = msgID
 		f.rows[key] = row
 	}
 	f.results = append(f.results, fmt.Sprintf("%s|%s|%s|%s|%s", accountID, template, dayUTC, status, msgID))
 	return f.finishErr
+}
+
+func (f *fakeNudgeStore) ReleaseEmailNotificationClaim(_ context.Context, accountID, template, dayUTC string) error {
+	key := accountID + "|" + template + "|" + dayUTC
+	if row, ok := f.rows[key]; ok && row.status == storage.EmailStatusFailed && row.msgID == "" {
+		delete(f.rows, key)
+		delete(f.claimed, key)
+	}
+	return nil
 }
 
 func (f *fakeNudgeStore) CountEmailNotificationAttemptsCreatedOnDay(_ context.Context, template, sendDayUTC string) (int, error) {
@@ -300,9 +311,11 @@ func TestUnlimitedNudgeRunnerFiltersDryRunPausedCapRecheckAndStop(t *testing.T) 
 		t.Fatalf("cap pass2 res=%+v err=%v sent=%d", capRes2, err, len(capSender.sent))
 	}
 
-	// Primary re-check error halts the batch without claiming acct_2.
+	// Primary re-check error halts the batch, releases the pre-send claim, and
+	// allows a later pass to claim and send cleanly once the DB recovers.
 	errRecheckStore := newFakeNudgeStore()
 	errRecheckSender := &fakeNudgeSender{}
+	failPrimary := true
 	errRecheckRunner, err := NewUnlimitedNudgeRunner(testNudgeConfig(false), errRecheckStore, errRecheckSender, signer,
 		func(context.Context, int, int, int64, int) ([]ZeroUsageTrial, error) { return twoTrials, nil },
 		func(context.Context, string) (TrialRecipient, error) {
@@ -312,12 +325,21 @@ func TestUnlimitedNudgeRunnerFiltersDryRunPausedCapRecheckAndStop(t *testing.T) 
 		t.Fatal(err)
 	}
 	errRecheckRunner.SetPrimaryLookup(func(context.Context, string) (TrialRecipient, error) {
-		return TrialRecipient{}, errors.New("db busy")
+		if failPrimary {
+			return TrialRecipient{}, errors.New("db busy")
+		}
+		return TrialRecipient{Email: "ok@example.com", Eligible: true}, nil
 	})
 	errRecheckRunner.SetClock(func() time.Time { return sendNow }, func(context.Context, time.Duration) error { return nil })
 	ercRes, err := errRecheckRunner.RunOnce(context.Background())
-	if err == nil || ercRes.NoLongerEligible != 1 || len(errRecheckStore.claimed) != 1 || len(errRecheckSender.sent) != 0 {
+	if err == nil || ercRes.NoLongerEligible != 0 || len(errRecheckStore.claimed) != 0 || len(errRecheckSender.sent) != 0 {
 		t.Fatalf("recheck err res=%+v err=%v claimed=%d", ercRes, err, len(errRecheckStore.claimed))
+	}
+	// After transient error clears, both trials send normally.
+	failPrimary = false
+	ercRes2, err := errRecheckRunner.RunOnce(context.Background())
+	if err != nil || ercRes2.Sent != 2 || len(errRecheckSender.sent) != 2 {
+		t.Fatalf("recheck recovery res=%+v err=%v sent=%d", ercRes2, err, len(errRecheckSender.sent))
 	}
 
 	// Primary re-check skips if account became ineligible before send.

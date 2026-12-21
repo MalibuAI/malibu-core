@@ -32,10 +32,16 @@ func TestListZeroUsageUnlimitedTrials(t *testing.T) {
 	ok(t, uSub(s, "acct_past_due", "sub_past_due", "cus_8", "trial", "past_due", futureEnd, now.Add(-4*time.Hour)))
 	// Excluded: monthly mode.
 	ok(t, uSub(s, "acct_monthly", "sub_monthly", "cus_9", "monthly", "active", futureEnd, now.Add(-4*time.Hour)))
-	// Excluded: has usage (requests > 0).
+	// Excluded: has usage inside the current trial period (requests > 0).
 	ok(t, uSub(s, "acct_used", "sub_used", "cus_10", "trial", "trialing", futureEnd, now.Add(-4*time.Hour)))
 	if _, err := s.db.ExecContext(ctx, `INSERT INTO unlimited_usage (account_id, period_start_ms, requests) VALUES (?, ?, ?)`,
 		"acct_used", now.Add(-4*time.Hour).UnixMilli(), 1); err != nil {
+		t.Fatal(err)
+	}
+	// Included: historical usage from a prior period before this trial started.
+	ok(t, uSub(s, "acct_prior_used", "sub_prior_used", "cus_10b", "trial", "trialing", futureEnd, now.Add(-4*time.Hour)))
+	if _, err := s.db.ExecContext(ctx, `INSERT INTO unlimited_usage (account_id, period_start_ms, requests) VALUES (?, ?, ?)`,
+		"acct_prior_used", now.Add(-72*time.Hour).UnixMilli(), 5); err != nil {
 		t.Fatal(err)
 	}
 	// Included: usage row exists with requests == 0.
@@ -47,7 +53,7 @@ func TestListZeroUsageUnlimitedTrials(t *testing.T) {
 
 	got, err := s.ListZeroUsageUnlimitedTrials(ctx, 2*time.Hour, 18*time.Hour, 0, 100, now)
 	ok(t, err)
-	want := []string{"acct_old_ok", "acct_mid_ok", "acct_boundary", "acct_zero_row"}
+	want := []string{"acct_old_ok", "acct_mid_ok", "acct_boundary", "acct_prior_used", "acct_zero_row"}
 	if len(got) != len(want) {
 		t.Fatalf("got %d trials (%+v), want %d (%v)", len(got), got, len(want), want)
 	}
@@ -65,13 +71,18 @@ func TestListZeroUsageUnlimitedTrials(t *testing.T) {
 	}
 	page2, err := s.ListZeroUsageUnlimitedTrials(ctx, 2*time.Hour, 18*time.Hour, page1[1].ID, 2, now)
 	ok(t, err)
-	if len(page2) != 2 || page2[0].AccountID != "acct_boundary" || page2[1].AccountID != "acct_zero_row" {
+	if len(page2) != 2 || page2[0].AccountID != "acct_boundary" || page2[1].AccountID != "acct_prior_used" {
 		t.Fatalf("page2 = %+v", page2)
 	}
 	page3, err := s.ListZeroUsageUnlimitedTrials(ctx, 2*time.Hour, 18*time.Hour, page2[1].ID, 2, now)
 	ok(t, err)
-	if page3 == nil || len(page3) != 0 {
-		t.Fatalf("page3 = %#v, want empty non-nil slice", page3)
+	if len(page3) != 1 || page3[0].AccountID != "acct_zero_row" {
+		t.Fatalf("page3 = %+v, want [acct_zero_row]", page3)
+	}
+	page4, err := s.ListZeroUsageUnlimitedTrials(ctx, 2*time.Hour, 18*time.Hour, page3[0].ID, 2, now)
+	ok(t, err)
+	if page4 == nil || len(page4) != 0 {
+		t.Fatalf("page4 = %#v, want empty non-nil slice", page4)
 	}
 
 	// Empty slice (non-nil) when window matches nothing.

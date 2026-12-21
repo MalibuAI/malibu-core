@@ -49,6 +49,7 @@ type TrialRecipientLookup func(ctx context.Context, accountID string) (TrialReci
 type UnlimitedNudgeStore interface {
 	ClaimEmailNotification(ctx context.Context, accountID, template, dayUTC string, now time.Time) (bool, error)
 	FinishEmailNotification(ctx context.Context, accountID, template, dayUTC, status, providerMessageID string, now time.Time) error
+	ReleaseEmailNotificationClaim(ctx context.Context, accountID, template, dayUTC string) error
 	CountEmailNotificationAttemptsCreatedOnDay(ctx context.Context, template, sendDayUTC string) (int, error)
 }
 
@@ -237,7 +238,7 @@ func (r *UnlimitedNudgeRunner) RunOnce(ctx context.Context) (UnlimitedNudgeResul
 
 			if attempted {
 				if err := r.sleep(ctx, interval); err != nil {
-					r.finish(ctx, trial.AccountID, dayUTC, storage.EmailStatusFailed, "")
+					r.releaseClaim(ctx, trial.AccountID, dayUTC)
 					return res, err
 				}
 			}
@@ -251,8 +252,7 @@ func (r *UnlimitedNudgeRunner) RunOnce(ctx context.Context) (UnlimitedNudgeResul
 				fresh, err := r.primaryLookup(ctx, trial.AccountID)
 				if err != nil {
 					slog.Warn("unlimited trial nudge primary eligibility re-check failed", "account_id", trial.AccountID, "error", err)
-					r.finish(ctx, trial.AccountID, dayUTC, storage.EmailStatusSkipped, "")
-					res.NoLongerEligible++
+					r.releaseClaim(ctx, trial.AccountID, dayUTC)
 					return res, err
 				}
 				if !fresh.Eligible || !auth.DeliverableEmail(fresh.Email) {
@@ -329,5 +329,13 @@ func (r *UnlimitedNudgeRunner) finish(ctx context.Context, accountID, dayUTC, st
 	defer cancel()
 	if err := r.store.FinishEmailNotification(finishCtx, accountID, storage.EmailTemplateUnlimitedTrialNudge, dayUTC, status, msgID, r.now().UTC()); err != nil {
 		slog.Warn("unlimited trial nudge finish log failed", "account_id", accountID, "status", status, "error", err)
+	}
+}
+
+func (r *UnlimitedNudgeRunner) releaseClaim(ctx context.Context, accountID, dayUTC string) {
+	releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), unlimitedNudgeFinishTimeout)
+	defer cancel()
+	if err := r.store.ReleaseEmailNotificationClaim(releaseCtx, accountID, storage.EmailTemplateUnlimitedTrialNudge, dayUTC); err != nil {
+		slog.Warn("unlimited trial nudge release claim failed", "account_id", accountID, "error", err)
 	}
 }

@@ -432,3 +432,31 @@ func TestEmailNotificationAttemptsCreatedOnDay(t *testing.T) {
 		t.Fatalf("2026-12-21 attempts = %d err=%v, want 1", n, err)
 	}
 }
+
+func TestReleaseEmailNotificationClaim(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	now := time.Date(2026, 12, 22, 1, 0, 0, 0, time.UTC)
+
+	// In-flight/failed row with empty provider_message_id can be released and re-claimed.
+	if ok, err := s.ClaimEmailNotification(ctx, "acct_retry", storage.EmailTemplateUnlimitedTrialNudge, "2026-12-21", now); err != nil || !ok {
+		t.Fatalf("claim retry: ok=%v err=%v", ok, err)
+	}
+	if err := s.ReleaseEmailNotificationClaim(ctx, "acct_retry", storage.EmailTemplateUnlimitedTrialNudge, "2026-12-21"); err != nil {
+		t.Fatalf("release retry: %v", err)
+	}
+	if ok, err := s.ClaimEmailNotification(ctx, "acct_retry", storage.EmailTemplateUnlimitedTrialNudge, "2026-12-21", now); err != nil || !ok {
+		t.Fatalf("re-claim after release: ok=%v err=%v, want true", ok, err)
+	}
+
+	// Sent row must NEVER be deleted by ReleaseEmailNotificationClaim.
+	if err := s.FinishEmailNotification(ctx, "acct_retry", storage.EmailTemplateUnlimitedTrialNudge, "2026-12-21", storage.EmailStatusSent, "msg_1", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ReleaseEmailNotificationClaim(ctx, "acct_retry", storage.EmailTemplateUnlimitedTrialNudge, "2026-12-21"); err != nil {
+		t.Fatalf("release sent: %v", err)
+	}
+	if ok, err := s.ClaimEmailNotification(ctx, "acct_retry", storage.EmailTemplateUnlimitedTrialNudge, "2026-12-21", now); err != nil || ok {
+		t.Fatalf("re-claim after sent release: ok=%v err=%v, want false", ok, err)
+	}
+}

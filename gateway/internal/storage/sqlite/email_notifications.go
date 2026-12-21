@@ -217,6 +217,19 @@ func (s *Store) FinishEmailNotification(ctx context.Context, accountID, template
 	return tx.Commit()
 }
 
+// ReleaseEmailNotificationClaim deletes an un-sent claim row (status='failed'
+// and empty provider_message_id) so a transient pre-send failure such as a
+// primary eligibility read error or pre-send sleep cancellation can be retried
+// on the next poll. Never deletes a 'sent' row or any row carrying a provider id.
+func (s *Store) ReleaseEmailNotificationClaim(ctx context.Context, accountID, template, dayUTC string) error {
+	_, err := s.db.ExecContext(ctx, `
+		DELETE FROM email_notification_log
+		 WHERE account_id = ? AND template = ? AND day_utc = ?
+		   AND status = 'failed' AND provider_message_id = ''`,
+		accountID, template, dayUTC)
+	return err
+}
+
 // CountEmailNotificationAttempts counts the send attempts for template on
 // dayUTC: log rows with status sent or failed. A row claimed for a send still
 // in flight reads as failed, so it counts too; rows skipped before any send

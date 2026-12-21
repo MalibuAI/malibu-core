@@ -56,6 +56,16 @@ func (s *Store) ListZeroUsageUnlimitedTrials(ctx context.Context, minAge, maxAge
 	}
 
 	nowUTC := now.UTC()
+	// Coarse SQL bounds include a ±2s buffer to stay safe across RFC3339Nano
+	// fractional-second ASCII ordering ('.' < 'Z'); exact age filtering runs in Go.
+	oldestSQL := nowUTC.Add(-maxAge - 2*time.Second).Format(time.RFC3339)
+	newestSQL := nowUTC.Add(-minAge + 2*time.Second).Format(time.RFC3339)
+	sqlLimit := limit * 2
+	if sqlLimit > 1000 {
+		sqlLimit = 1000
+	}
+	trialDurationMs := int64(UnlimitedTrialDuration / time.Millisecond)
+
 	rows, err := s.reader().QueryContext(ctx, `
 		SELECT u.id, u.account_id, u.stripe_subscription_id, u.created_at_utc, u.trial_end_ms
 		  FROM unlimited_subscriptions u
@@ -64,13 +74,25 @@ func (s *Store) ListZeroUsageUnlimitedTrials(ctx context.Context, minAge, maxAge
 		   AND u.status = 'trialing'
 		   AND u.cancel_at_period_end = 0
 		   AND u.trial_end_ms > ?
+		   AND u.created_at_utc >= ?
+		   AND u.created_at_utc <= ?
 		   AND NOT EXISTS (
 		       SELECT 1 FROM unlimited_usage uu
-		        WHERE uu.account_id = u.account_id AND uu.requests > 0
+		        WHERE uu.account_id = u.account_id
+		          AND uu.requests > 0
+		          AND uu.period_start_ms >= CASE
+		              WHEN u.current_period_start_ms > 0 THEN u.current_period_start_ms
+		              ELSE u.trial_end_ms - ?
+		          END
 		   )
-		 ORDER BY u.id ASC`,
+		 ORDER BY u.id ASC
+		 LIMIT ?`,
 		afterID,
 		nowUTC.UnixMilli(),
+		oldestSQL,
+		newestSQL,
+		trialDurationMs,
+		sqlLimit,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("unlimited nudge: query zero-usage trials: %w", err)

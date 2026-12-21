@@ -118,12 +118,16 @@ func subscribesUnlimited(body []byte) bool {
 	return strings.EqualFold(strings.TrimSpace(req.Tier), "unlimited")
 }
 
-// unlimitedSignInGate refuses keyless prepaid_ and instant-signup acct_inst_
-// accounts with no GitHub, Google or wallet identity: their only key lives in
-// one browser, so a lost key would strand a paid plan. Accounts made by OAuth
-// or wallet login pass without a lookup. It fails closed and writes the error
-// response itself when it returns false.
 func (s *Server) unlimitedSignInGate(ctx context.Context, w http.ResponseWriter, accountID string) bool {
+	return s.verifiedSignInGate(ctx, w, accountID, writeUnlimitedSignInRequired)
+}
+
+// verifiedSignInGate refuses keyless prepaid_ and instant-signup acct_inst_
+// accounts with no GitHub, Google or wallet identity: their only key lives in
+// one browser, so a lost key would strand a paid plan or allow promo farming.
+// Accounts made by OAuth or wallet login pass without a lookup. It fails closed
+// and writes the error response itself when it returns false.
+func (s *Server) verifiedSignInGate(ctx context.Context, w http.ResponseWriter, accountID string, onForbidden func(http.ResponseWriter)) bool {
 	if !isPrepaidAccount(accountID) && !isInstantSignupAccount(accountID) {
 		return true
 	}
@@ -131,7 +135,7 @@ func (s *Server) unlimitedSignInGate(ctx context.Context, w http.ResponseWriter,
 	if !ok {
 		// A store that cannot read identities is a server fault, not the
 		// buyer's: refuse (fail closed) with a retryable 503, not a 403.
-		slog.Error("unlimited plan: store has no identity lookup; refusing keyless purchase")
+		slog.Error("verified sign-in gate: store has no identity lookup; refusing keyless request")
 		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "plans_unavailable", "Could not check the account's sign-in; try again shortly")
 		return false
 	}
@@ -144,12 +148,12 @@ func (s *Server) unlimitedSignInGate(ctx context.Context, w http.ResponseWriter,
 			continue
 		}
 		if !errors.Is(err, storage.ErrNotFound) {
-			slog.Warn("unlimited plan: identity lookup failed", "error", err)
+			slog.Warn("verified sign-in gate: identity lookup failed", "error", err)
 			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "plans_unavailable", "Could not check the account's sign-in; try again shortly")
 			return false
 		}
 	}
-	writeUnlimitedSignInRequired(w)
+	onForbidden(w)
 	return false
 }
 

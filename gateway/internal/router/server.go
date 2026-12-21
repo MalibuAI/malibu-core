@@ -613,6 +613,10 @@ func (s *Server) Handler() http.Handler {
 	// Malibu Plans surface.
 	mux.Handle("/v1/plans", s.withCORSMethods([]string{http.MethodGet}, http.HandlerFunc(s.handlePlansProxy)))
 	mux.Handle("/v1/plans/", s.withCORSMethods([]string{http.MethodGet, http.MethodPost}, http.HandlerFunc(s.handlePlansProxy)))
+	mux.Handle(promoValidatePath, s.withCORS(http.MethodPost, http.HandlerFunc(s.handlePromoValidate)))
+	mux.Handle(promoClaimPath, s.withCORS(http.MethodPost, http.HandlerFunc(s.handlePromoClaim)))
+	mux.Handle(promoClaimPrefixPath, s.withCORS(http.MethodDelete, http.HandlerFunc(s.handlePromoClaimDelete)))
+	mux.Handle(promoActivePath, s.withCORS(http.MethodGet, http.HandlerFunc(s.handlePromoActive)))
 	mux.Handle("/v1/relay-blind/route-reservations", s.withCORS(http.MethodPost, http.HandlerFunc(s.handleRelayBlindRouteReservations)))
 	mux.Handle(privacyDirectoryRoute, s.withCORS(http.MethodGet, http.HandlerFunc(s.handlePrivacyDirectory)))
 	mux.Handle(privacyDirectoryLogRoute, s.withCORS(http.MethodGet, http.HandlerFunc(s.handlePrivacyDirectoryLog)))
@@ -3421,7 +3425,8 @@ var gatewayPermanentCodes = map[string]bool{
 	"oauth_scope_forbidden": true, "invalid_handoff": true, "api_key_not_found": true,
 	// SPEC-006-R031 instant signup refusals.
 	"invalid_email": true, "invalid_agent": true, "email_not_accepted": true, "email_sign_in_required": true, "instant_signup_disabled": true,
-	"invalid_request_body": true, "request_too_large": true, "invalid_request": true, "invalid_tools": true,
+	"promo_signin_required": true,
+	"invalid_request_body":  true, "request_too_large": true, "invalid_request": true, "invalid_tools": true,
 	"ehbp_disabled": true, "invalid_ehbp_encapsulated_key": true, "invalid_ehbp_family": true,
 	"privacy_mode_ehbp_unsupported": true, "ehbp_pool_unsupported": true,
 	"routed_model_demo_unsupported": true,

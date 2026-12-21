@@ -1456,6 +1456,7 @@ type hedgedStreamOutcome struct {
 	probe           routedPreTokenProbeResult
 	reqErr          error
 	httpStatus      int
+	errBody         []byte
 	retryAfter      time.Duration
 	probeErr        error
 	elapsed         time.Duration
@@ -1532,7 +1533,11 @@ func (s *Server) tryHedgedStreamPair(
 		if resp.StatusCode != http.StatusOK {
 			out.httpStatus = resp.StatusCode
 			out.retryAfter = parseRetryAfterDuration(resp.Header.Get("Retry-After"), s.now().UTC())
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+			if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusRequestEntityTooLarge {
+				out.errBody, _ = io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+			} else {
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+			}
 			_ = resp.Body.Close()
 			return out
 		}

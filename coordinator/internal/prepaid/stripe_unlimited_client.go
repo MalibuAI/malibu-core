@@ -168,25 +168,66 @@ type stripeInvoiceLine struct {
 	} `json:"price"`
 }
 
+type stripeCoupon struct {
+	ID         string  `json:"id"`
+	Valid      bool    `json:"valid"`
+	Duration   string  `json:"duration"`
+	PercentOff float64 `json:"percent_off"`
+	AmountOff  int64   `json:"amount_off"`
+	Currency   string  `json:"currency"`
+}
+
+func (c *stripeAPIClient) RetrieveCoupon(ctx context.Context, id string) (stripeCoupon, error) {
+	var cp stripeCoupon
+	_, err := c.doUnlimited(ctx, http.MethodGet, "/v1/coupons/"+url.PathEscape(id), nil, "", &cp)
+	return cp, err
+}
+
 type stripeInvoice struct {
-	ID               string          `json:"id"`
-	Status           string          `json:"status"`
-	Customer         string          `json:"customer"`
-	Subscription     string          `json:"subscription"`
-	PaymentIntent    string          `json:"payment_intent"`
-	BillingReason    string          `json:"billing_reason"`
-	Currency         string          `json:"currency"`
-	AmountPaid       int64           `json:"amount_paid"`
-	AmountDue        int64           `json:"amount_due"`
-	AttemptCount     int             `json:"attempt_count"`
-	AutoAdvance      bool            `json:"auto_advance"`
-	CollectionMethod string          `json:"collection_method"`
-	Paid             bool            `json:"paid"`
-	Charge           json.RawMessage `json:"charge"`
-	Lines            struct {
+	ID                   string `json:"id"`
+	Status               string `json:"status"`
+	Customer             string `json:"customer"`
+	Subscription         string `json:"subscription"`
+	PaymentIntent        string `json:"payment_intent"`
+	BillingReason        string `json:"billing_reason"`
+	Currency             string `json:"currency"`
+	Subtotal             int64  `json:"subtotal"`
+	AmountPaid           int64  `json:"amount_paid"`
+	AmountDue            int64  `json:"amount_due"`
+	AttemptCount         int    `json:"attempt_count"`
+	AutoAdvance          bool   `json:"auto_advance"`
+	CollectionMethod     string `json:"collection_method"`
+	Paid                 bool   `json:"paid"`
+	TotalDiscountAmounts []struct {
+		Amount int64 `json:"amount"`
+	} `json:"total_discount_amounts"`
+	Discount *struct {
+		Coupon struct {
+			ID string `json:"id"`
+		} `json:"coupon"`
+	} `json:"discount"`
+	Charge json.RawMessage `json:"charge"`
+	Lines  struct {
 		Data    []stripeInvoiceLine `json:"data"`
 		HasMore bool                `json:"has_more"`
 	} `json:"lines"`
+}
+
+func (inv stripeInvoice) discountCents() int64 {
+	var total int64
+	for _, d := range inv.TotalDiscountAmounts {
+		if d.Amount > 0 {
+			total += d.Amount
+		}
+	}
+	return total
+}
+
+func (inv stripeInvoice) discountCouponID() string {
+	if inv.Discount == nil {
+		return ""
+	}
+	return strings.TrimSpace(inv.Discount.Coupon.ID)
 }
 
 // chargeReversed reports whether the expanded charge was refunded (in any
@@ -201,6 +242,17 @@ func (inv stripeInvoice) chargeReversed() bool {
 		return false
 	}
 	return ch.Refunded || ch.AmountRefunded > 0 || ch.Disputed
+}
+
+// chargeDisputed reports whether the expanded charge is currently disputed.
+func (inv stripeInvoice) chargeDisputed() bool {
+	var ch struct {
+		Disputed bool `json:"disputed"`
+	}
+	if len(inv.Charge) == 0 || inv.Charge[0] != '{' || json.Unmarshal(inv.Charge, &ch) != nil {
+		return false
+	}
+	return ch.Disputed
 }
 
 // cardFingerprint reads the expanded charge's card fingerprint.
@@ -278,6 +330,8 @@ func (c *stripeAPIClient) PayInvoice(ctx context.Context, id string) (stripeInvo
 type stripeUnlimitedCheckoutReq struct {
 	AccountID, CustomerID, Mode, Src, ReferralCode string
 	RecurringPriceID, TrialFeePriceID              string
+	PromoCode, StripeCouponID, PromoReservationID  string
+	IdempotencyKey                                 string
 	Seats                                          int
 	SuccessURL, CancelURL, RenewalText             string
 	// ExpiresAtUnix closes the session early so a pause in sales takes
@@ -301,17 +355,22 @@ func (c *stripeAPIClient) CreateUnlimitedCheckoutSession(ctx context.Context, r 
 		form.Set("line_items[1][quantity]", "1")
 		form.Set("subscription_data[trial_period_days]", "1")
 		form.Set("subscription_data[trial_settings][end_behavior][missing_payment_method]", "cancel")
+	} else if r.StripeCouponID != "" {
+		// Server-validated coupon only; never enable allow_promotion_codes.
+		form.Set("discounts[0][coupon]", r.StripeCouponID)
 	}
 	form.Set("custom_text[submit][message]", r.RenewalText)
 	if r.ExpiresAtUnix > 0 {
 		form.Set("expires_at", strconv.FormatInt(r.ExpiresAtUnix, 10))
 	}
 	for k, v := range map[string]string{
-		"account_id":     r.AccountID,
-		"malibu_product": stripeUnlimitedProduct,
-		"mode":           r.Mode,
-		"src":            r.Src,
-		"referral_code":  r.ReferralCode,
+		"account_id":           r.AccountID,
+		"malibu_product":       stripeUnlimitedProduct,
+		"mode":                 r.Mode,
+		"src":                  r.Src,
+		"referral_code":        r.ReferralCode,
+		"promo_code":           r.PromoCode,
+		"promo_reservation_id": r.PromoReservationID,
 	} {
 		if v == "" {
 			continue
@@ -320,7 +379,7 @@ func (c *stripeAPIClient) CreateUnlimitedCheckoutSession(ctx context.Context, r 
 		form.Set("subscription_data[metadata]["+k+"]", v)
 	}
 	var resp stripeCheckoutResp
-	if _, err := c.doUnlimited(ctx, http.MethodPost, "/v1/checkout/sessions", form, "", &resp); err != nil {
+	if _, err := c.doUnlimited(ctx, http.MethodPost, "/v1/checkout/sessions", form, r.IdempotencyKey, &resp); err != nil {
 		return stripeCheckoutResp{}, err
 	}
 	if resp.ID == "" || resp.URL == "" {

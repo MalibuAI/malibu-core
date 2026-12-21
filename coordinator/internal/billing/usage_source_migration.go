@@ -94,7 +94,30 @@ func (s *Store) ensureSettlementAttemptOutputUsageSourceVocabulary(ctx context.C
 // contract-13 binary would close them as ordinary prepaid holds (accruing
 // affiliate commission and seller share on unfunded spend, recording no
 // overdraft). Recorded on the first offline hold insert.
-const billingCompatContract = billingCompatContractRoutedOffline
+// 15 = Promo Codes Phase 1: discounted Unlimited subscription invoices store
+// invoice_kind, subtotal_cents, discount_cents and promo_code, and redeem
+// promo_redemptions rows. A contract-14 binary classifies invoices strictly by
+// amount_cents == list price and does not enforce promo redemptions. Recorded
+// lazily on the first discounted invoice, not when the empty tables are created.
+// 16 = Promo Codes Phase 2A: PAYG crypto promo codes grant promo_credit_events
+// with source = 'promo_code' and record promo_crypto_claims / bonus_credits.
+// A contract-15 binary does not recognize 'promo_code' promo_credit_events rows
+// (promo_crypto_claims is unreferenced by contract 15). Recorded lazily on the
+// first PAYG promo credit grant, not when empty tables or widened CHECKs are applied.
+// 17 = Promo Codes Phase 2B: opt-in Stripe PAYG Spend-to-Unlock promos record
+// pending_promo_grants and append-only promo_credit_clawbacks rows (reversing
+// unspent promo_credit_balances.granted_credits on refunds/disputes). Recorded
+// lazily on the first pending_promo_grants or promo_credit_clawbacks insert.
+const billingCompatContract = billingCompatContractStripePaygPromos
+
+// billingCompatContractStripePaygPromos is contract 17 (Stripe PAYG Spend-to-Unlock & clawbacks).
+const billingCompatContractStripePaygPromos = 17
+
+// billingCompatContractPaygPromos is contract 16 (PAYG crypto promo bonus credits).
+const billingCompatContractPaygPromos = 16
+
+// billingCompatContractPromoCodes is contract 15 (Unlimited promo codes).
+const billingCompatContractPromoCodes = 15
 
 // billingCompatContractRoutedOffline is contract 14 (SPEC-005 §2.1d item 6).
 const billingCompatContractRoutedOffline = 14

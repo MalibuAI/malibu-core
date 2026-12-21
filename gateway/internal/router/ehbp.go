@@ -891,7 +891,7 @@ func (s *Server) handleEHBPTEERequestWithPolicy(
 			writeTEEError(http.StatusRequestEntityTooLarge, "invalid_request_error", teeUpstreamResponseTooLarge, "Inference response exceeded the size limit; lower max_tokens or logprobs")
 			return
 		}
-		status, errType, errCode, msg := scrubRoutedUpstreamError(resp.StatusCode)
+		status, errType, errCode, msg := scrubRoutedUpstreamErrorWithBody(resp.StatusCode, rawErr)
 		writeTEEError(status, errType, errCode, msg)
 		return
 	}

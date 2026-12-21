@@ -30,8 +30,37 @@ func withPlans(base http.Handler, cfg *config.Config, billingStore *billing.Stor
 
 	mux := http.NewServeMux()
 	mux.Handle(plansapi.PlansPrefix, handler)
+	var cryptoAnchor plansapi.CryptoAnchorProvider
+	if card != nil {
+		cryptoAnchor = card
+	}
+	mux.Handle(plansapi.PromosInternalPrefix, plansapi.NewPromosInternalHandler(plansapi.PromosInternalDeps{
+		GatewayServiceToken: cfg.Auth.GatewayServiceToken,
+		Store:               billingStore,
+		CryptoAnchor:        cryptoAnchor,
+		Logger:              logger.With().Str("subsystem", "promos").Logger(),
+	}))
 	mux.Handle("/", base)
 	return mux
+}
+
+// mountPromosAdmin mounts the operator-only /admin/promos* routes.
+func mountPromosAdmin(mux *http.ServeMux, cfg *config.Config, billingStore *billing.Store, card *prepaid.Service, logger zerolog.Logger) {
+	if mux == nil || billingStore == nil || cfg == nil {
+		return
+	}
+	var verifier plansapi.PromoCouponVerifier
+	if card != nil {
+		verifier = card
+	}
+	h := plansapi.NewPromosAdminHandler(plansapi.PromosAdminDeps{
+		OperatorKey:    cfg.Auth.OperatorKey,
+		Store:          billingStore,
+		CouponVerifier: verifier,
+		Logger:         logger.With().Str("subsystem", "promos_admin").Logger(),
+	})
+	mux.Handle(plansapi.AdminPromosPath, h)
+	mux.Handle(plansapi.AdminPromosPath+"/", h)
 }
 
 // mountPlansAdmin mounts the operator-only Unlimited Plan revoke route on the

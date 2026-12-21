@@ -24,6 +24,7 @@ const (
 
 var stripeCheckoutFields = []string{
 	"session_id", "checkout_url", "amount_usd", "credits", "save_payment_method",
+	"promo_code", "pending_bonus_credits", "pending_bonus_usd",
 }
 
 var stripeAutoRechargeFields = []string{
@@ -38,7 +39,7 @@ func writeStripeUnavailable(w http.ResponseWriter) {
 	writeError(w, http.StatusServiceUnavailable, "service_unavailable", "stripe_unavailable", "Card top-ups are unavailable; retry shortly")
 }
 
-func (s *Server) callStripeInternal(ctx context.Context, method, route, accountID, reqID, stripeSig string, body []byte) (int, []byte, error) {
+func (s *Server) callStripeInternal(ctx context.Context, method, route, accountID, reqID, stripeSig, idempotencyKey string, body []byte) (int, []byte, error) {
 	base := strings.TrimRight(s.coordinatorBuyerURL(), "/")
 	token := s.cfg.Coordinator.UpstreamCoordinatorBearer()
 	if base == "" || token == "" {
@@ -63,6 +64,9 @@ func (s *Server) callStripeInternal(ctx context.Context, method, route, accountI
 	}
 	if stripeSig != "" {
 		upReq.Header.Set("Stripe-Signature", stripeSig)
+	}
+	if idempotencyKey != "" {
+		upReq.Header.Set("Idempotency-Key", idempotencyKey)
 	}
 	if len(body) > 0 {
 		upReq.Header.Set("Content-Type", "application/json")
@@ -100,6 +104,32 @@ func (s *Server) handleStripeCheckout(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Request body must be JSON")
 		return
 	}
+	var peek struct {
+		PromoCode string `json:"promo_code"`
+	}
+	_ = json.Unmarshal(raw, &peek)
+	if strings.TrimSpace(peek.PromoCode) != "" {
+		setNoStoreHeaders(w.Header())
+		now := s.now()
+		limiter := s.programRateLimiter()
+		ip := s.clientIP(r)
+		if ip == "" {
+			ip = "unknown"
+		}
+		if d := limiter.allowPerMinute("ip|"+ip+"|promo_code_check", promoValidateIPRPM, now); !d.Admitted {
+			w.Header().Set("Retry-After", strconv.Itoa(d.RetryAfterSeconds))
+			writeError(w, http.StatusTooManyRequests, "rate_limit_error", "rate_limited", "Too many promo requests")
+			return
+		}
+		if d := limiter.allowPerMinute("acct|"+validation.AccountID+"|promo_code_check", promoValidateAccountRPM, now); !d.Admitted {
+			w.Header().Set("Retry-After", strconv.Itoa(d.RetryAfterSeconds))
+			writeError(w, http.StatusTooManyRequests, "rate_limit_error", "rate_limited", "Too many promo requests")
+			return
+		}
+		if !s.verifiedSignInGate(r.Context(), w, validation.AccountID, writePromoSignInRequired) {
+			return
+		}
+	}
 	locked, err := s.callerKeyLocked(r, validation.AccountID, validation.KeyID)
 	if err != nil {
 		writeStripeUnavailable(w)
@@ -109,7 +139,8 @@ func (s *Server) handleStripeCheckout(w http.ResponseWriter, r *http.Request) {
 		writeKeyBudgetLocked(w)
 		return
 	}
-	status, payload, err := s.callStripeInternal(r.Context(), http.MethodPost, "stripe/checkout", validation.AccountID, requestID(r), "", raw)
+	idemKey := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
+	status, payload, err := s.callStripeInternal(r.Context(), http.MethodPost, "stripe/checkout", validation.AccountID, requestID(r), "", idemKey, raw)
 	if err != nil {
 		writeStripeUnavailable(w)
 		return
@@ -133,7 +164,24 @@ func (s *Server) handleStripeCheckout(w http.ResponseWriter, r *http.Request) {
 	case status == http.StatusBadRequest && code == "invalid_amount":
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_amount", "amount_usd must be a whole-cent USD amount within configured top-up bounds")
 	case status == http.StatusBadRequest && code == "invalid_request_body":
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", `Body must be {"amount_usd": number, "save_payment_method": bool}`)
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", `Body must be {"amount_usd": number, "save_payment_method": bool, "promo_code"?: string}`)
+	case (status == http.StatusBadRequest || status == http.StatusForbidden || status == http.StatusConflict) && strings.HasPrefix(code, "promo_"):
+		var env struct {
+			Error struct {
+				Type    string `json:"type"`
+				Code    string `json:"code"`
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal(payload, &env); err == nil && env.Error.Code != "" {
+			errType := env.Error.Type
+			if errType == "" {
+				errType = "invalid_request_error"
+			}
+			writeError(w, status, errType, env.Error.Code, env.Error.Message)
+		} else {
+			writeError(w, status, "invalid_request_error", code, "Promo code could not be applied")
+		}
 	case status == http.StatusForbidden && code == "stripe_account_frozen":
 		writeError(w, http.StatusForbidden, "permission_error", "stripe_account_frozen", "Card top-ups are suspended while a payment dispute is open")
 	case status == http.StatusBadGateway && code == "stripe_upstream_error":
@@ -177,7 +225,7 @@ func (s *Server) handleAutoRecharge(w http.ResponseWriter, r *http.Request) {
 		writeKeyBudgetLocked(w)
 		return
 	}
-	status, payload, err := s.callStripeInternal(r.Context(), r.Method, "auto-recharge", validation.AccountID, requestID(r), "", raw)
+	status, payload, err := s.callStripeInternal(r.Context(), r.Method, "auto-recharge", validation.AccountID, requestID(r), "", "", raw)
 	if err != nil {
 		writeStripeUnavailable(w)
 		return
@@ -256,7 +304,7 @@ func (s *Server) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 		hookCtx, cancel = context.WithTimeout(hookCtx, stripeInvoiceCreatedTimeout)
 		defer cancel()
 	}
-	status, payload, err := s.callStripeInternal(hookCtx, http.MethodPost, "stripe/webhook", "", requestID(r), sigHeader, raw)
+	status, payload, err := s.callStripeInternal(hookCtx, http.MethodPost, "stripe/webhook", "", requestID(r), sigHeader, "", raw)
 	if err != nil {
 		s.writeStripeWebhookUnavailable(w, raw, sigHeader)
 		return

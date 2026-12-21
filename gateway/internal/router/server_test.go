@@ -8003,6 +8003,7 @@ var gatewayEmittedErrorCodes = []string{
 	"upstream_evidence_unavailable", "upstream_evidence_not_found", "upstream_evidence_route_absent",
 	// SPEC-006-R031 instant signup.
 	"invalid_email", "invalid_agent", "email_not_accepted", "email_sign_in_required", "instant_signup_disabled",
+	"promo_signin_required",
 }
 
 // TestGatewayErrorCodeCompleteness closes L-R2-2 (round-2 3-lane re-audit):

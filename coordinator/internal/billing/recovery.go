@@ -639,12 +639,14 @@ SELECT rl.id, rl.ts_utc, rl.request_id, rl.account_id, rl.model, rl.provider_ass
 			ProviderID:   providerID,
 		}
 		rateEntry := RateFor(rewards.RateCard, model)
+		isPool := false
 		poolManifestBillable := true
 		// fenceHeld records that this transaction already read the pool
 		// fence for the attempt, so the loopback rule below does not read it
 		// again (one fence read per attempt in the writer transaction).
 		fenceHeld := false
 		if poolRoute, poolRouteHash, isPoolRoute := recoveredPoolManifestRouteTx(ctx, tx, attemptID); isPoolRoute || poolmanifest.IsPoolModelID(model) {
+			isPool = true
 			poolManifestBillable = false
 			rateEntry = RateCardEntry{}
 			if isPoolRoute {
@@ -655,6 +657,16 @@ SELECT rl.id, rl.ts_utc, rl.request_id, rl.account_id, rl.model, rl.provider_ass
 				if verified, ok := poolAttested[attemptID]; ok && verified.routeHash == poolRouteHash && verified.poolManifest {
 					poolManifestBillable = s.poolAttestationFenceHolds(ctx, tx, &verified.fence)
 					fenceHeld = poolManifestBillable
+				}
+			}
+		}
+		if !isPool && accountID.Valid && strings.TrimSpace(accountID.String) != "" {
+			if mp, ok, err := s.memberPricingTx(ctx, tx, strings.TrimSpace(accountID.String), NormalizeModelKey(model), ts); err != nil {
+				return recoveryStats{}, err
+			} else if ok {
+				if chosenRate, chosenMult, applied := applyMemberPricing(rateEntry, multiplier, mp); applied {
+					rateEntry = chosenRate
+					multiplier = chosenMult
 				}
 			}
 		}

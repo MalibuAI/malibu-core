@@ -158,9 +158,10 @@ type memberDeposit struct {
 }
 
 // memberDepositsQuery reads credited deposits through the partial index
-// idx_prepaid_payments_account_credited, so pending and expired rows are never
-// visited. INDEXED BY pins it: with sqlite_stat1 present the planner would
-// otherwise pick the full account index, which has the same columns.
+// idx_prepaid_payments_account_credited_closed, so pending and expired rows are
+// never visited and rows are ordered by credit time (closed_at_utc). INDEXED BY
+// pins it: with sqlite_stat1 present the planner would otherwise pick the full
+// account index.
 const memberDepositsQuery = `
 SELECT p.closed_at_utc,
        p.amount_credits,
@@ -171,14 +172,15 @@ SELECT p.closed_at_utc,
               AND d.payment_intent_id = sp.payment_intent_id
               AND d.status IN ('open', 'lost'))
        THEN 1 ELSE 0 END
-  FROM prepaid_payments p INDEXED BY idx_prepaid_payments_account_credited
+  FROM prepaid_payments p INDEXED BY idx_prepaid_payments_account_credited_closed
   LEFT JOIN prepaid_stripe_payments sp
          ON p.tx_hash LIKE 'stripe:%'
         AND sp.payment_intent_id = substr(p.tx_hash, 8)
  WHERE p.account_id = ?
    AND p.status = 'credited'
-   AND p.created_at_utc >= ?
- ORDER BY p.created_at_utc DESC
+   AND p.closed_at_utc IS NOT NULL
+   AND p.closed_at_utc >= ?
+ ORDER BY p.closed_at_utc DESC
  LIMIT ?`
 
 // memberDepositsTx loads the account's paid deposits credited within the
@@ -364,7 +366,10 @@ func applyMemberPricing(base RateCardEntry, multiplierPPM int64, mp memberPricin
 		return base, multiplierPPM, false
 	}
 	out := RateCardEntry{PromptCreditsPerMtok: prompt, CompletionCreditsPerMtok: completion}
-	out.SetPromptCacheHitCreditsPerMtok(effectiveRoutedCacheRate(prompt, cache))
+	// Preserve an explicit zero cache-hit rate: EffectivePromptCacheHitCreditsPerMtok
+	// already expands unset cache-hit rates to PromptCreditsPerMtok above, whereas
+	// effectiveRoutedCacheRate would clamp an explicit 0 back up to prompt.
+	out.SetPromptCacheHitCreditsPerMtok(min(max(cache, 0), prompt))
 	return out, globalMultiplierDenom, true
 }
 

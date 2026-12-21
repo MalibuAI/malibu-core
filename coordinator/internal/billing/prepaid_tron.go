@@ -319,6 +319,7 @@ func (s *Store) CreditTronDeposit(
 	accountID, payerAddr, payToTronAddr, txidLower string,
 	amountCredits int64,
 	blockNumber uint64,
+	blockTimestampMs int64,
 	now time.Time,
 ) (int64, error) {
 	accountID = strings.TrimSpace(accountID)
@@ -361,6 +362,11 @@ SELECT account_id FROM prepaid_payments WHERE tx_hash = ? LIMIT 1`, txHashKey).S
 			return fmt.Errorf("prepaid: check tron txid: %w", err)
 		}
 
+		priorPurchase, err := hasPriorPurchaseTx(ctx, conn, accountID)
+		if err != nil {
+			return err
+		}
+
 		if _, err := conn.ExecContext(ctx, `
 INSERT INTO prepaid_payments (
     payer, nonce, account_id, pay_to, amount_credits, from_block, valid_before,
@@ -384,7 +390,7 @@ ON CONFLICT(account_id) DO UPDATE SET paid_credits = paid_credits + excluded.pai
 			return err
 		}
 
-		bonus, err := maybeGrantReferralFirstDepositBonusTx(ctx, conn, s.AffiliateConfig(), accountID, payerKey, amountCredits, now)
+		bonus, err := settleCryptoDepositBonusesTx(ctx, conn, s.AffiliateConfig(), accountID, PromoRailTronTRC20, payerAddr, txHashKey, amountCredits, blockNumber, blockTimestampMs, priorPurchase, now)
 		if err != nil {
 			return err
 		}

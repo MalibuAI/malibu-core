@@ -1097,7 +1097,7 @@ INSERT INTO routed_holds (
 		var prepaidAvailableAfter int64
 		offlineEligible := false
 		if prepaidLane && chosenFunding == RoutedFundingPrepaid {
-			prepaidAvailableAfter = max(prepaidBal.Available()-effectiveBound, 0)
+			prepaidAvailableAfter = max(prepaidBal.USDCAvailable()-max(effectiveBound-promoBound, 0), 0)
 			if s.routedLateAdmitEnabled.Load() && routedOfflineEligibleShape(prepaidBal, unlimitedApplied, wholesaleApplied, in.Model) {
 				usdcFree, err := routedOfflineUSDCFreeTx(ctx, conn, in.AccountID, prepaidBal)
 				if err != nil {

@@ -136,9 +136,14 @@ func (h *Handler) cardUnavailable(w http.ResponseWriter) bool {
 }
 
 func (h *Handler) writeCardError(w http.ResponseWriter, accountID, op string, err error) {
+	if writePromoError(w, err) {
+		return
+	}
 	switch {
 	case errors.Is(err, billing.ErrPlanInvalidInput):
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", "Invalid request")
+	case errors.Is(err, billing.ErrPlanIdempotencyConflict):
+		writeError(w, http.StatusConflict, "invalid_request_error", "idempotency_conflict", "Idempotency key was already used with different request parameters")
 	case errors.Is(err, billing.ErrUnlimitedSalesClosed):
 		writeError(w, http.StatusServiceUnavailable, "server_error", "plan_sales_closed", "Unlimited plan sales are paused")
 	case errors.Is(err, billing.ErrUnlimitedModeUnavailable):
@@ -174,6 +179,7 @@ func (h *Handler) handleUnlimitedCheckout(w http.ResponseWriter, r *http.Request
 		Seats        *int   `json:"seats,omitempty"`
 		Src          string `json:"src,omitempty"`
 		ReferralCode string `json:"referral_code,omitempty"`
+		PromoCode    string `json:"promo_code,omitempty"`
 		SuccessURL   string `json:"success_url,omitempty"`
 		CancelURL    string `json:"cancel_url,omitempty"`
 	}
@@ -198,6 +204,15 @@ func (h *Handler) handleUnlimitedCheckout(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_attribution", "src or referral_code has invalid characters")
 		return
 	}
+	promoCode := billing.NormalizePromoCode(req.PromoCode)
+	if promoCode != "" && mode == billing.UnlimitedModeTrial {
+		writePromoError(w, billing.ErrPromoTrialUnsupported)
+		return
+	}
+	if promoCode != "" && !billing.PromoCodePattern.MatchString(promoCode) {
+		writePromoError(w, billing.ErrPromoInvalid)
+		return
+	}
 	success, cancel := strings.TrimSpace(req.SuccessURL), strings.TrimSpace(req.CancelURL)
 	if success == "" {
 		success = unlimitedDefaultSuccessURL
@@ -213,7 +228,9 @@ func (h *Handler) handleUnlimitedCheckout(w http.ResponseWriter, r *http.Request
 		return
 	}
 	res, err := h.deps.Card.CreateUnlimitedCheckout(r.Context(), prepaid.UnlimitedCheckoutRequest{
-		AccountID: accountID, Mode: mode, Seats: seats, Src: src, ReferralCode: ref, SuccessURL: success, CancelURL: cancel,
+		AccountID: accountID, Mode: mode, Seats: seats, Src: src, ReferralCode: ref,
+		PromoCode: promoCode, IdempotencyKey: strings.TrimSpace(r.Header.Get("Idempotency-Key")),
+		SuccessURL: success, CancelURL: cancel,
 		BuyerEmail: buyerEmailFromHeader(r),
 	})
 	if err != nil {

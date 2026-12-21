@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/augstar/macprovider-coordinator/internal/config"
+	"github.com/augstar/macprovider-coordinator/internal/requestlog"
 )
 
 var memberTestDay0 = time.Date(2027, 1, 1, 12, 0, 0, 0, time.UTC)
@@ -170,6 +171,26 @@ func TestApplyMemberPricing(t *testing.T) {
 	free := RateCardEntry{}
 	if _, _, ok := applyMemberPricing(free, 1_000_000, memberPricing{discountBps: 1000}); ok {
 		t.Fatalf("free model discounted")
+	}
+
+	// Explicit zero cache-hit rate stays 0 under member discount and under
+	// legacy+member overlap (never clamped back up to prompt rate).
+	zeroCache := RateCardEntry{PromptCreditsPerMtok: 100_000, CompletionCreditsPerMtok: 400_000}
+	zeroCache.SetPromptCacheHitCreditsPerMtok(0)
+	got, _, ok = applyMemberPricing(zeroCache, 1_000_000, memberPricing{discountBps: 1000})
+	if !ok || got.PromptCreditsPerMtok != 90_000 || got.CompletionCreditsPerMtok != 360_000 || got.EffectivePromptCacheHitCreditsPerMtok() != 0 {
+		t.Fatalf("explicit zero cache-hit under member tier: %+v cache=%d", got, got.EffectivePromptCacheHitCreditsPerMtok())
+	}
+	got, _, ok = applyMemberPricing(zeroCache, 1_000_000, memberPricing{legacy: true, legacyPrompt: 40_000, legacyCompletion: 300_000, legacyCache: 20_000, discountBps: 1000})
+	if !ok || got.PromptCreditsPerMtok != 40_000 || got.CompletionCreditsPerMtok != 300_000 || got.EffectivePromptCacheHitCreditsPerMtok() != 0 {
+		t.Fatalf("explicit zero cache-hit under legacy+member: %+v cache=%d", got, got.EffectivePromptCacheHitCreditsPerMtok())
+	}
+
+	// Unset cache-hit rate expands to prompt rate and receives the member discount.
+	unsetCache := RateCardEntry{PromptCreditsPerMtok: 100_000, CompletionCreditsPerMtok: 400_000}
+	got, _, ok = applyMemberPricing(unsetCache, 1_000_000, memberPricing{discountBps: 1000})
+	if !ok || got.EffectivePromptCacheHitCreditsPerMtok() != 90_000 {
+		t.Fatalf("unset cache-hit under member tier: cache=%d, want 90000", got.EffectivePromptCacheHitCreditsPerMtok())
 	}
 }
 
@@ -510,7 +531,179 @@ VALUES ('0xp', ?, 'a', '0xr', 1000000, 1, 0, ?, '', ?, ?, ?)`, "n"+stamp, status
 		}
 		plan += detail + "\n"
 	}
-	if !strings.Contains(plan, "idx_prepaid_payments_account_credited") {
-		t.Fatalf("deposit lookup does not use the credited index:\n%s", plan)
+	if !strings.Contains(plan, "idx_prepaid_payments_account_credited_closed") {
+		t.Fatalf("deposit lookup does not use the credited-closed index:\n%s", plan)
+	}
+}
+
+func TestMemberDepositsWarningClosedAndLostDisputes(t *testing.T) {
+	store := newTestStripeBillingStore(t)
+	ctx := context.Background()
+	now := memberDay(1)
+
+	// 1. A warning_closed inquiry keeps the deposit eligible for member tiers
+	//    and restores provisionally deducted balance.
+	if _, err := store.CreditStripeDeposit(ctx, StripeDepositInput{
+		EventID: "evt_mt_wc", EventType: "checkout.session.completed", PaymentIntentID: "pi_mt_wc",
+		AccountID: "acct_mt_wc", StripeCustomerID: "cus_mt_wc", CheckoutSessionID: "cs_mt_wc", AmountCredits: 49_000_000, Source: "checkout",
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ApplyStripeDisputeCreated(ctx, "evt_mt_wc_d", "dp_mt_wc", "pi_mt_wc", 49_000_000, now.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if st, err := store.MemberStatus(ctx, "acct_mt_wc", now.Add(2*time.Minute)); err != nil || st.Tier != "" {
+		t.Fatalf("while inquiry open: got %+v err=%v, want no tier", st, err)
+	}
+	if _, err := store.ApplyStripeDisputeClosed(ctx, "evt_mt_wc_c", "dp_mt_wc", "warning_closed", now.Add(3*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if st, err := store.MemberStatus(ctx, "acct_mt_wc", now.Add(4*time.Minute)); err != nil || st.Tier != "pro" || st.Deposits30dCredits != 49_000_000 {
+		t.Fatalf("after warning_closed: got %+v err=%v, want pro/49M", st, err)
+	}
+	if bal, err := store.PrepaidBalanceFor(ctx, "acct_mt_wc"); err != nil || bal.PaidCredits != 49_000_000 || bal.StripeBlocked() {
+		t.Fatalf("after warning_closed balance: %+v err=%v", bal, err)
+	}
+
+	// 2. warning_closed on a fully refunded deposit leaves net=0 and never double-restores balance.
+	if _, err := store.CreditStripeDeposit(ctx, StripeDepositInput{
+		EventID: "evt_mt_ref", EventType: "checkout.session.completed", PaymentIntentID: "pi_mt_ref",
+		AccountID: "acct_mt_ref", StripeCustomerID: "cus_mt_ref", CheckoutSessionID: "cs_mt_ref", AmountCredits: 49_000_000, Source: "checkout",
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ApplyStripeDisputeCreated(ctx, "evt_mt_ref_d", "dp_mt_ref", "pi_mt_ref", 49_000_000, now.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ApplyStripeRefund(ctx, "evt_mt_ref_r", "pi_mt_ref", 49_000_000, now.Add(2*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ApplyStripeDisputeClosed(ctx, "evt_mt_ref_c", "dp_mt_ref", "warning_closed", now.Add(3*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if st, err := store.MemberStatus(ctx, "acct_mt_ref", now.Add(4*time.Minute)); err != nil || st.Tier != "" || st.Deposits30dCredits != 0 {
+		t.Fatalf("after warning_closed on refunded deposit: got %+v err=%v, want no tier/0", st, err)
+	}
+	if bal, err := store.PrepaidBalanceFor(ctx, "acct_mt_ref"); err != nil || bal.PaidCredits != 0 {
+		t.Fatalf("after warning_closed on refunded deposit balance: %+v err=%v, want 0 paid", bal, err)
+	}
+
+	// 3. A genuinely lost dispute permanently removes the deposit from tier math.
+	if _, err := store.CreditStripeDeposit(ctx, StripeDepositInput{
+		EventID: "evt_mt_lost", EventType: "checkout.session.completed", PaymentIntentID: "pi_mt_lost",
+		AccountID: "acct_mt_lost", StripeCustomerID: "cus_mt_lost", CheckoutSessionID: "cs_mt_lost", AmountCredits: 49_000_000, Source: "checkout",
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ApplyStripeDisputeCreated(ctx, "evt_mt_lost_d", "dp_mt_lost", "pi_mt_lost", 49_000_000, now.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.ApplyStripeDisputeClosed(ctx, "evt_mt_lost_c", "dp_mt_lost", "lost", now.Add(2*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if st, err := store.MemberStatus(ctx, "acct_mt_lost", now.Add(3*time.Minute)); err != nil || st.Tier != "" || st.Deposits30dCredits != 0 {
+		t.Fatalf("after lost dispute: got %+v err=%v, want no tier/0", st, err)
+	}
+}
+
+func TestMemberDepositsDelayedCreditTimeIncluded(t *testing.T) {
+	store := openTestBillingStore(t)
+	ctx := context.Background()
+	now := memberDay(80)
+	created := now.Add(-70 * 24 * time.Hour).Format(time.RFC3339Nano)
+	closed := now.Add(-2 * 24 * time.Hour).Format(time.RFC3339Nano)
+	if _, err := store.db.ExecContext(ctx, `INSERT INTO prepaid_payments (payer, nonce, account_id, pay_to, amount_credits, from_block, valid_before, status, tx_hash, created_at_utc, checked_at_utc, closed_at_utc)
+VALUES ('0xdelay', 'n_delay', 'acct_delay', '0xr', 19000000, 1, 0, 'credited', '0xtxdelay', ?, ?, ?)`, created, closed, closed); err != nil {
+		t.Fatalf("insert delayed deposit: %v", err)
+	}
+	st, err := store.MemberStatus(ctx, "acct_delay", now)
+	if err != nil || st.Tier != "builder" || st.Deposits30dCredits != 19_000_000 {
+		t.Fatalf("delayed deposit: got %+v err=%v, want builder/19M", st, err)
+	}
+}
+
+func TestMemberAndLegacyFleetRecoveryParity(t *testing.T) {
+	reqStore, store := newRequestAndBillingStores(t)
+	ctx := context.Background()
+
+	now := memberDay(1)
+	model := "deepseek/deepseek-v4.1-flash-1214"
+	legacyModel := "deepseek/deepseek-v4.1-flash"
+	cfg := config.RewardsConfig{
+		GlobalMultiplier: 1.0,
+		ProviderShare:    0.8,
+		RateCard: map[string]config.RateCardEntry{
+			model:       {PromptCreditsPerMtok: 100_000, PromptCacheHitCreditsPerMtok: 20_000, CompletionCreditsPerMtok: 400_000},
+			legacyModel: {PromptCreditsPerMtok: 100_000, PromptCacheHitCreditsPerMtok: 20_000, CompletionCreditsPerMtok: 400_000},
+		},
+	}
+	snapshotID, err := store.InsertConfigSnapshot(ctx, cfg, now)
+	if err != nil {
+		t.Fatalf("InsertConfigSnapshot: %v", err)
+	}
+	store.SetMemberTiersConfig(memberTestConfig())
+
+	// Member tier account (Builder: 8% off).
+	seedAdditionalPrepaidDeposit(t, store, "acct_rec_mem", "nm", 19_000_000, now)
+	// Legacy Malibu Plans account (Starter wholesale rates on deepseek/deepseek-v4.1-flash).
+	seedAdditionalPrepaidDeposit(t, store, "acct_rec_leg", "nl", 9_000_000, now)
+	if _, err := store.SubscribePlan(ctx, "acct_rec_leg", "starter", false, now); err != nil {
+		t.Fatalf("SubscribePlan: %v", err)
+	}
+
+	write := func(reqID, acct, mdl string, ts time.Time) {
+		t.Helper()
+		pp, cp := int64(1_000_000), int64(1_000_000)
+		row := requestlog.Row{
+			TSUtc: ts, RequestID: reqID, AccountID: acct, Model: mdl,
+			ProviderAssignedID: "assigned-a", PromptTokens: &pp, CompletionTokens: &cp,
+			Status: 200, BuyerIP: "127.0.0.1",
+		}
+		input := HotPathInput{
+			RequestID: reqID, ProviderAssignedID: "assigned-a", ProviderID: "provider-a",
+			Model: mdl, Status: 200, TSUtc: ts, PromptTokens: &pp, CompletionTokens: &cp,
+			ConfigSnapshotID: snapshotID, RateEntry: cfg.RateCard[mdl], RateCard: cfg.RateCard,
+			MultiplierPPM: 1_000_000, ProviderShareBps: 8000, ProviderRuntimeSource: "mlx_cache",
+		}
+		if err := store.WriteRequestLogWithIdentity(ctx, reqStore, row, input); err != nil {
+			t.Fatalf("WriteRequestLogWithIdentity(%s): %v", reqID, err)
+		}
+	}
+
+	ts := now.Add(2 * time.Minute)
+	write("req-rec-mem-1", "acct_rec_mem", model, ts)
+	write("req-rec-leg-1", "acct_rec_leg", legacyModel, ts.Add(time.Second))
+	// Also test missing-credit re-insertion at member rate.
+	write("req-rec-mem-2", "acct_rec_mem", model, ts.Add(2*time.Second))
+	if _, err := store.db.ExecContext(ctx, `DELETE FROM ledger_request_credits WHERE request_id = 'req-rec-mem-2'`); err != nil {
+		t.Fatalf("delete ledger row: %v", err)
+	}
+
+	if err := store.RecoverLedger(ctx, RecoverInput{ScanFrom: ts.Add(-time.Minute), ScanTo: ts.Add(time.Minute), Source: "startup_scan"}); err != nil {
+		t.Fatalf("RecoverLedger: %v", err)
+	}
+	for _, tc := range []struct {
+		reqID string
+		want  int64
+	}{
+		{"req-rec-mem-1", 460_000}, // 8% off 100k + 400k = 92k + 368k
+		{"req-rec-mem-2", 460_000}, // re-inserted at member rate
+	} {
+		var gross int64
+		var quarantined int
+		if err := store.db.QueryRowContext(ctx, `SELECT gross_credits, quarantined FROM ledger_request_credits WHERE request_id = ?`, tc.reqID).Scan(&gross, &quarantined); err != nil {
+			t.Fatalf("query %s: %v", tc.reqID, err)
+		}
+		if quarantined != 0 || gross != tc.want {
+			t.Fatalf("%s: got gross=%d quarantined=%d, want gross=%d quarantined=0", tc.reqID, gross, quarantined, tc.want)
+		}
+	}
+	var legQuarantined int
+	var legGross int64
+	if err := store.db.QueryRowContext(ctx, `SELECT gross_credits, quarantined FROM ledger_request_credits WHERE request_id = 'req-rec-leg-1'`).Scan(&legGross, &legQuarantined); err != nil {
+		t.Fatalf("query req-rec-leg-1: %v", err)
+	}
+	if legQuarantined != 0 || legGross <= 0 {
+		t.Fatalf("req-rec-leg-1: got gross=%d quarantined=%d, want >0 and 0", legGross, legQuarantined)
 	}
 }

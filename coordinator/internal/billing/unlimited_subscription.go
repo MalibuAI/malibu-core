@@ -77,6 +77,11 @@ type UnlimitedInvoiceInput struct {
 	InvoiceID, SubscriptionID, AccountID, CustomerID string
 	PaymentIntentID, CardFingerprint                 string
 	AmountCents                                      int64
+	SubtotalCents, DiscountCents                     int64
+	PromoCode, StripeCouponID, InvoiceKind           string
+	PromoReservationID                               int64
+	ReferralCode                                     string
+	ChargeDisputed                                   bool
 	Agents                                           int
 	SubStatus, CheckoutMode, BillingReason           string
 	PeriodStartMs, PeriodEndMs, TrialEndMs           int64
@@ -92,17 +97,40 @@ func ValidUnlimitedAttribution(src, referral string) bool {
 }
 
 func ClassifyUnlimitedInvoice(amountCents int64, agents int, subStatus, checkoutMode string) (string, bool) {
+	return ClassifyUnlimitedInvoiceWithDiscount(amountCents, amountCents, 0, agents, subStatus, checkoutMode, "")
+}
+
+// ClassifyUnlimitedInvoiceWithDiscount validates an Unlimited card invoice against
+// either full list price (undiscounted) or a D2-bounded discounted subtotal.
+func ClassifyUnlimitedInvoiceWithDiscount(subtotalCents, amountCents, discountCents int64, agents int, subStatus, checkoutMode, promoCode string) (string, bool) {
 	if agents < 1 || agents > UnlimitedMaxAgents || amountCents <= 0 {
 		return "", false
 	}
-	if amountCents == UnlimitedMonthlyCentsPerSeat*int64(agents) {
+	isDiscounted := discountCents > 0 || unlimTrim(promoCode) != ""
+	if !isDiscounted {
+		if amountCents == UnlimitedMonthlyCentsPerSeat*int64(agents) {
+			return "monthly", true
+		}
+		if amountCents == UnlimitedAnnualCentsPerSeat*int64(agents) {
+			return "annual", true
+		}
+		if amountCents == UnlimitedTrialFeeCents && agents == 1 && (strings.EqualFold(unlimTrim(subStatus), "trialing") || strings.EqualFold(unlimTrim(checkoutMode), "trial")) {
+			return "trial", true
+		}
+		return "", false
+	}
+	// Discounted invoices are strictly forbidden on trials and must satisfy D2 bounds.
+	if strings.EqualFold(unlimTrim(subStatus), "trialing") || strings.EqualFold(unlimTrim(checkoutMode), "trial") {
+		return "", false
+	}
+	if subtotalCents <= 0 || discountCents <= 0 || amountCents < UnlimitedPromoMinNetCents || amountCents != subtotalCents-discountCents {
+		return "", false
+	}
+	if subtotalCents == UnlimitedMonthlyCentsPerSeat*int64(agents) {
 		return "monthly", true
 	}
-	if amountCents == UnlimitedAnnualCentsPerSeat*int64(agents) {
+	if subtotalCents == UnlimitedAnnualCentsPerSeat*int64(agents) {
 		return "annual", true
-	}
-	if amountCents == UnlimitedTrialFeeCents && agents == 1 && (strings.EqualFold(unlimTrim(subStatus), "trialing") || strings.EqualFold(unlimTrim(checkoutMode), "trial")) {
-		return "trial", true
 	}
 	return "", false
 }
@@ -151,6 +179,52 @@ func (s *Store) ensureUnlimitedPlanFunding(ctx context.Context) error {
 		}
 		return txExec(ctx, conn, "add funding", `ALTER TABLE plan_fee_charges ADD COLUMN funding TEXT NOT NULL DEFAULT 'balance' CHECK(funding IN ('balance','stripe_subscription'))`)
 	})
+}
+
+// ensureUnlimitedInvoicePromoColumns adds additive promo/invoice-kind columns
+// to unlimited_subscription_invoices and backfills invoice_kind on legacy rows.
+// Safe to run idempotently without bumping billing_compat_floor until a
+// discounted invoice is actually minted.
+func (s *Store) ensureUnlimitedInvoicePromoColumns(ctx context.Context) error {
+	cols := []struct{ name, ddl string }{
+		{"invoice_kind", `ALTER TABLE unlimited_subscription_invoices ADD COLUMN invoice_kind TEXT NOT NULL DEFAULT ''`},
+		{"subtotal_cents", `ALTER TABLE unlimited_subscription_invoices ADD COLUMN subtotal_cents INTEGER NOT NULL DEFAULT 0`},
+		{"discount_cents", `ALTER TABLE unlimited_subscription_invoices ADD COLUMN discount_cents INTEGER NOT NULL DEFAULT 0`},
+		{"promo_code", `ALTER TABLE unlimited_subscription_invoices ADD COLUMN promo_code TEXT NOT NULL DEFAULT ''`},
+	}
+	for _, col := range cols {
+		exists, err := s.columnExists(ctx, "unlimited_subscription_invoices", col.name)
+		if err != nil {
+			return err
+		}
+		if exists {
+			continue
+		}
+		if err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+			has, err := hasRow(ctx, conn, "chk "+col.name, `SELECT EXISTS(SELECT 1 FROM pragma_table_info('unlimited_subscription_invoices') WHERE name=?)`, col.name)
+			if err != nil || has {
+				return err
+			}
+			if err := txExec(ctx, conn, "add "+col.name, col.ddl); err != nil {
+				return err
+			}
+			if col.name == "invoice_kind" {
+				return txExec(ctx, conn, "backfill invoice_kind", `UPDATE unlimited_subscription_invoices
+SET invoice_kind = CASE
+    WHEN EXISTS(SELECT 1 FROM plan_fee_charges c WHERE c.id = unlimited_subscription_invoices.charge_id AND instr(c.idempotency_key, ':seat:') > 0) THEN 'seat'
+    WHEN amount_cents = ? THEN 'trial'
+    WHEN EXISTS(SELECT 1 FROM plan_fee_charges c WHERE c.id = unlimited_subscription_invoices.charge_id AND substr(c.idempotency_key, -2) = ':0')
+         OR amount_cents IN (?, ?) THEN 'annual'
+    ELSE 'monthly'
+END
+WHERE invoice_kind = ''`, UnlimitedTrialFeeCents, UnlimitedAnnualCentsPerSeat, 2*UnlimitedAnnualCentsPerSeat)
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func txExec(ctx context.Context, conn *sql.Conn, op, stmt string, args ...any) error {
@@ -415,15 +489,20 @@ func checkUnlimitedInvoiceReplayTx(ctx context.Context, conn *sql.Conn, cfg conf
 }
 
 func insertSubInvoiceTx(ctx context.Context, conn *sql.Conn, op string, in UnlimitedInvoiceInput, chargeID int64, now time.Time) error {
-	return txExec(ctx, conn, op, `INSERT INTO unlimited_subscription_invoices (stripe_invoice_id,stripe_subscription_id,account_id,stripe_customer_id,charge_id,payment_intent_id,amount_cents,created_at_utc) VALUES (?,?,?,?,?,?,?,?)`,
-		in.InvoiceID, in.SubscriptionID, in.AccountID, in.CustomerID, chargeID, in.PaymentIntentID, in.AmountCents, now.Format(unlimTSFmt))
+	subtotal := in.SubtotalCents
+	if subtotal <= 0 {
+		subtotal = in.AmountCents
+	}
+	return txExec(ctx, conn, op, `INSERT INTO unlimited_subscription_invoices (stripe_invoice_id,stripe_subscription_id,account_id,stripe_customer_id,charge_id,payment_intent_id,amount_cents,invoice_kind,subtotal_cents,discount_cents,promo_code,created_at_utc) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+		in.InvoiceID, in.SubscriptionID, in.AccountID, in.CustomerID, chargeID, in.PaymentIntentID, in.AmountCents, unlimTrim(in.InvoiceKind), subtotal, max(in.DiscountCents, 0), NormalizePromoCode(in.PromoCode), now.Format(unlimTSFmt))
 }
 
 func (s *Store) MintUnlimitedSubscriptionInvoice(ctx context.Context, in UnlimitedInvoiceInput, now time.Time) (UnlimitedStatus, error) {
 	in.InvoiceID, in.SubscriptionID, in.AccountID = unlimTrim(in.InvoiceID), unlimTrim(in.SubscriptionID), unlimTrim(in.AccountID)
 	in.CustomerID, in.PaymentIntentID, in.CardFingerprint = unlimTrim(in.CustomerID), unlimTrim(in.PaymentIntentID), unlimTrim(in.CardFingerprint)
+	in.PromoCode, in.StripeCouponID = NormalizePromoCode(in.PromoCode), unlimTrim(in.StripeCouponID)
 	if !validUnlimitedStripeID(in.InvoiceID) || !validUnlimitedStripeID(in.SubscriptionID) || !unlimitedAccountIDPattern.MatchString(in.AccountID) || !validUnlimitedStripeID(in.CustomerID) ||
-		(in.PaymentIntentID != "" && !validUnlimitedStripeID(in.PaymentIntentID)) || in.AmountCents < 0 {
+		(in.PaymentIntentID != "" && !validUnlimitedStripeID(in.PaymentIntentID)) || in.AmountCents < 0 || in.DiscountCents < 0 || in.SubtotalCents < 0 {
 		return UnlimitedStatus{}, ErrPlanInvalidInput
 	}
 	now = utcNow(now)
@@ -433,9 +512,20 @@ func (s *Store) MintUnlimitedSubscriptionInvoice(ctx context.Context, in Unlimit
 	if strings.EqualFold(unlimTrim(in.BillingReason), "subscription_update") || in.Agents < 1 || in.Agents > UnlimitedMaxAgents {
 		return UnlimitedStatus{}, ErrPlanInvalidInput
 	}
-	kind, ok := ClassifyUnlimitedInvoice(in.AmountCents, in.Agents, in.SubStatus, in.CheckoutMode)
+	isDiscounted := in.DiscountCents > 0 || in.PromoCode != ""
+	if isDiscounted && !strings.EqualFold(unlimTrim(in.BillingReason), "subscription_create") {
+		// Phase 1 promo coupons are duration=once on initial subscription creation only.
+		// Renewals carrying an unexpected discount require operator review (503 retry),
+		// never automatic refund/cancel.
+		return UnlimitedStatus{}, ErrUnlimitedInvoiceAmount
+	}
+	kind, ok := ClassifyUnlimitedInvoiceWithDiscount(in.SubtotalCents, in.AmountCents, in.DiscountCents, in.Agents, in.SubStatus, in.CheckoutMode, in.PromoCode)
 	if !ok {
 		return UnlimitedStatus{}, ErrUnlimitedInvoiceAmount
+	}
+	in.InvoiceKind = kind
+	if !isDiscounted && in.SubtotalCents == 0 {
+		in.SubtotalCents = in.AmountCents
 	}
 	subStatus, stOK := normalizeUnlimitedSubStatus(in.SubStatus, kind)
 	if !stOK || (kind == "trial" && in.CardFingerprint == "") {
@@ -461,7 +551,7 @@ func (s *Store) MintUnlimitedSubscriptionInvoice(ctx context.Context, in Unlimit
 		noGrant := false
 		if kind == "trial" {
 			var err error
-			if noGrant, err = hasRow(ctx, conn, "prior trial", `SELECT EXISTS(SELECT 1 FROM unlimited_subscription_invoices WHERE account_id=? AND amount_cents=? AND charge_id>0 AND stripe_invoice_id<>?)`, in.AccountID, UnlimitedTrialFeeCents, in.InvoiceID); err != nil {
+			if noGrant, err = hasRow(ctx, conn, "prior trial", `SELECT EXISTS(SELECT 1 FROM unlimited_subscription_invoices WHERE account_id=? AND charge_id>0 AND (invoice_kind='trial' OR (invoice_kind='' AND amount_cents=?)) AND stripe_invoice_id<>?)`, in.AccountID, UnlimitedTrialFeeCents, in.InvoiceID); err != nil {
 				return err
 			}
 		}
@@ -516,10 +606,30 @@ func (s *Store) MintUnlimitedSubscriptionInvoice(ctx context.Context, in Unlimit
 				return err
 			}
 		}
-		if err := recordBillingCompatFloorExec(ctx, conn, billingCompatContractUnlimitedSubscriptions); err != nil {
+		partnerCodeToAttribute := ""
+		if !noGrant && isDiscounted {
+			var promoOK bool
+			partnerCodeToAttribute, promoOK, err = redeemUnlimitedPromoTx(ctx, conn, in, kind, now)
+			if err != nil {
+				return err
+			}
+			if !promoOK {
+				noGrant = true
+			}
+		}
+		compatContract := int64(billingCompatContractUnlimitedSubscriptions)
+		if isDiscounted && !noGrant {
+			compatContract = billingCompatContractPromoCodes
+		}
+		if err := recordBillingCompatFloorExec(ctx, conn, compatContract); err != nil {
 			return uErr("stripe compat", err)
 		}
 		if noGrant {
+			if isDiscounted && in.PromoCode != "" && in.PromoReservationID > 0 {
+				if _, err := conn.ExecContext(ctx, `UPDATE promo_redemptions SET status = 'released', updated_at_utc = ? WHERE id = ? AND promo_code = ? AND account_id = ? AND status = 'reserved'`, now.Format(promoTSFmt), in.PromoReservationID, in.PromoCode, in.AccountID); err != nil {
+					return uErr("release refused promo", err)
+				}
+			}
 			if err := insertSubInvoiceTx(ctx, conn, "record canceled inv", in, 0, now); err != nil {
 				return err
 			}
@@ -543,10 +653,18 @@ func (s *Store) MintUnlimitedSubscriptionInvoice(ctx context.Context, in Unlimit
 			out, err = unlimitedStatusTx(ctx, conn, cfg, in.AccountID, now)
 			return err
 		}
+		refCode := unlimTrim(in.ReferralCode)
+		if refCode != "" && !unlimitedReferralPattern.MatchString(refCode) {
+			refCode = ""
+		}
+		if refCode == "" {
+			refCode = partnerCodeToAttribute
+		}
 		if err := upsertUnlimitedSubscriptionTx(ctx, conn, UnlimitedSubscriptionWrite{
 			AccountID: in.AccountID, StripeSubscriptionID: in.SubscriptionID, StripeCustomerID: in.CustomerID,
 			Mode: kind, Agents: in.Agents, Status: subStatus, TrialEndMs: in.TrialEndMs,
 			PeriodStartMs: in.PeriodStartMs, PeriodEndMs: in.PeriodEndMs,
+			ReferralCode: refCode,
 		}, true, now); err != nil {
 			return err
 		}
@@ -561,6 +679,11 @@ func (s *Store) MintUnlimitedSubscriptionInvoice(ctx context.Context, in Unlimit
 		evType, model, ts, firstCharge := "subscribe", unlimitedCoveredModel(cfg), now.Format(unlimTSFmt), int64(0)
 		if prior {
 			evType = "renew"
+		}
+		if kind != "trial" {
+			if err := resetUnlimitedTrialCarryoverTx(ctx, conn, in.AccountID, in.PeriodStartMs, now.UnixMilli()); err != nil {
+				return err
+			}
 		}
 		for i, sl := range slices {
 			key := "stripe:" + in.InvoiceID
@@ -837,6 +960,17 @@ func applyUnlimitedPaymentTx(ctx context.Context, conn *sql.Conn, cfg config.Unl
 			if err := revokeStripeFundedUnlimitedTx(ctx, conn, a, sub, scopeSQL, scopeArg, reason, eventID, now); err != nil {
 				return err
 			}
+		}
+		promoTarget := "voided"
+		promoWhere := "status = 'redeemed'"
+		if reason == UnlimitedRevokeReasonStripeDispute {
+			promoTarget = "clawed_back"
+			promoWhere = "status IN ('redeemed','voided')"
+		}
+		if err := txExec(ctx, conn, "update promo status",
+			`UPDATE promo_redemptions SET status = ?, updated_at_utc = ? WHERE source_ref IN (SELECT stripe_invoice_id FROM unlimited_subscription_invoices WHERE payment_intent_id = ? AND charge_id > 0) AND `+promoWhere,
+			promoTarget, now.Format(promoTSFmt), pi); err != nil {
+			return err
 		}
 		cancel := freeze
 		if !cancel {

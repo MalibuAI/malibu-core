@@ -3,6 +3,8 @@ package prepaid
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -53,6 +55,36 @@ type StripeStore interface {
 
 type stripePaymentAccountLookup interface {
 	LookupStripePaymentAccount(ctx context.Context, paymentIntentID string) (string, error)
+}
+
+type stripePaygPromoValidator interface {
+	ValidatePaygPromo(ctx context.Context, accountID, code, rail string, depositCredits int64, now time.Time) (billing.PaygPromoValidationResult, error)
+}
+
+func writeStripePromoError(w http.ResponseWriter, err error) bool {
+	switch {
+	case errors.Is(err, billing.ErrPromoInvalid):
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "promo_invalid", "Promo code is invalid or inactive")
+	case errors.Is(err, billing.ErrPromoNotStarted):
+		writeError(w, http.StatusConflict, "invalid_request_error", "promo_not_started", "Promo code is not active yet")
+	case errors.Is(err, billing.ErrPromoExpired):
+		writeError(w, http.StatusConflict, "invalid_request_error", "promo_expired", "Promo code has expired")
+	case errors.Is(err, billing.ErrPromoUsedUp):
+		writeError(w, http.StatusConflict, "invalid_request_error", "promo_used_up", "Promo code redemption limit has been reached")
+	case errors.Is(err, billing.ErrPromoFirstPurchaseOnly):
+		writeError(w, http.StatusConflict, "invalid_request_error", "promo_first_purchase_only", "Promo code is only valid on a first purchase")
+	case errors.Is(err, billing.ErrPromoIneligible):
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "promo_ineligible", "Promo code is not eligible for Stripe card top-ups")
+	case errors.Is(err, billing.ErrPromoMinDepositNotMet):
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "promo_min_deposit_not_met", "Deposit is below the minimum required for this promo code")
+	case errors.Is(err, billing.ErrPromoSelfRedeem):
+		writeError(w, http.StatusForbidden, "permission_error", "promo_self_redeem", "This promo code cannot be redeemed by its partner account")
+	case errors.Is(err, billing.ErrPromoDiscountOutOfBounds):
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "promo_discount_out_of_bounds", "Promo bonus exceeds allowed bounds")
+	default:
+		return false
+	}
+	return true
 }
 
 // StripeConfig wires optional Stripe card top-up and auto-recharge.
@@ -188,22 +220,52 @@ func (s *Service) createStripeCheckout(w http.ResponseWriter, r *http.Request, a
 	var req struct {
 		AmountUSD         float64 `json:"amount_usd"`
 		SavePaymentMethod bool    `json:"save_payment_method"`
+		PromoCode         string  `json:"promo_code,omitempty"`
 	}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Body must be {\"amount_usd\": number, \"save_payment_method\": bool}")
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Body must be {\"amount_usd\": number, \"save_payment_method\": bool, \"promo_code\"?: string}")
 		return
 	}
 	if err := dec.Decode(&struct{}{}); err != io.EOF {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Request body must contain a single JSON object")
 		return
 	}
+	idemKey := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
+	if idemKey != "" && !accountIDPattern.MatchString(idemKey) {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Invalid Idempotency-Key header")
+		return
+	}
+	scopedIdemKey := ""
+	if idemKey != "" {
+		sum := sha256.Sum256([]byte(accountID + "\x00" + idemKey))
+		scopedIdemKey = "payg_checkout:" + hex.EncodeToString(sum[:16])
+	}
 	cents, credits, validAmt := parseWholeCentUSDToCredits(req.AmountUSD)
 	if !validAmt || credits < s.stripeMinTopUpCredits || credits > s.stripeMaxTopUpCredits {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_amount",
 			fmt.Sprintf("amount_usd must be whole cents between %s and %s", formatUSDC(s.stripeMinTopUpCredits), formatUSDC(s.stripeMaxTopUpCredits)))
 		return
+	}
+
+	var validatedPromo billing.PaygPromoValidationResult
+	if rawPromo := strings.TrimSpace(req.PromoCode); rawPromo != "" {
+		pv, ok := s.store.(stripePaygPromoValidator)
+		if !ok {
+			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "promos_unavailable", "Promo validation is unavailable")
+			return
+		}
+		res, pErr := pv.ValidatePaygPromo(r.Context(), accountID, rawPromo, billing.PromoRailStripeCard, credits, s.now().UTC())
+		if pErr != nil {
+			if writeStripePromoError(w, pErr) {
+				return
+			}
+			s.cfg.Logger.Warn().Err(pErr).Str("account_id", accountID).Msg("stripe checkout promo validate failed")
+			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "promos_unavailable", "Could not validate promo code")
+			return
+		}
+		validatedPromo = res
 	}
 
 	cust, exists, err := ss.GetStripeCustomer(r.Context(), accountID)
@@ -240,6 +302,8 @@ func (s *Service) createStripeCheckout(w http.ResponseWriter, r *http.Request, a
 		AmountCents:       cents,
 		Credits:           credits,
 		SavePaymentMethod: req.SavePaymentMethod,
+		PromoCode:         validatedPromo.Code,
+		IdempotencyKey:    scopedIdemKey,
 		SuccessURL:        successURL,
 		CancelURL:         cancelURL,
 	})
@@ -248,13 +312,19 @@ func (s *Service) createStripeCheckout(w http.ResponseWriter, r *http.Request, a
 		writeError(w, http.StatusBadGateway, "api_error", "stripe_upstream_error", "Could not create Stripe checkout session")
 		return
 	}
-	writeJSON(w, http.StatusCreated, map[string]any{
+	out := map[string]any{
 		"session_id":          sess.ID,
 		"checkout_url":        sess.URL,
 		"amount_usd":          formatUSDC(credits),
 		"credits":             credits,
 		"save_payment_method": req.SavePaymentMethod,
-	})
+	}
+	if validatedPromo.Code != "" {
+		out["promo_code"] = validatedPromo.Code
+		out["pending_bonus_credits"] = validatedPromo.BonusCredits
+		out["pending_bonus_usd"] = formatUSDC(validatedPromo.BonusCredits)
+	}
+	writeJSON(w, http.StatusCreated, out)
 }
 
 func (s *Service) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
@@ -347,6 +417,7 @@ func (s *Service) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 			CheckoutSessionID: obj.ID,
 			Source:            "checkout",
 			AmountCredits:     credits,
+			PromoCode:         strings.TrimSpace(obj.Metadata["promo_code"]),
 		}, now)
 		if errors.Is(err, billing.ErrStripeCustomerMismatch) {
 			s.cfg.Logger.Warn().Str("event_id", event.ID).Str("account_id", accountID).Msg("stripe webhook customer mismatch rejected")
@@ -389,11 +460,25 @@ func (s *Service) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 		if source != "auto_recharge" {
 			source = "checkout"
 		}
+		promoCode := ""
+		if source == "checkout" {
+			promoCode = strings.TrimSpace(obj.Metadata["promo_code"])
+		}
 		savePM := strings.EqualFold(strings.TrimSpace(obj.Metadata["save_payment_method"]), "true")
-		var brand, last4 string
-		if savePM && strings.TrimSpace(obj.PaymentMethod) != "" {
-			if b, l4, pmErr := s.stripeClient.RetrievePaymentMethodCard(r.Context(), obj.PaymentMethod); pmErr == nil {
-				brand, last4 = b, l4
+		var brand, last4, fingerprint string
+		if strings.TrimSpace(obj.PaymentMethod) != "" {
+			b, l4, fp, pmErr := s.stripeClient.RetrievePaymentMethodCard(r.Context(), obj.PaymentMethod)
+			if pmErr != nil {
+				var apiErr *stripeAPIError
+				isPermanent4xx := errors.As(pmErr, &apiErr) && apiErr.HTTPStatus >= 400 && apiErr.HTTPStatus < 500 && apiErr.HTTPStatus != http.StatusTooManyRequests
+				if promoCode != "" && !isPermanent4xx {
+					s.cfg.Logger.Warn().Err(pmErr).Str("event_id", event.ID).Str("account_id", accountID).Msg("stripe payment_method lookup failed for promo checkout; requesting retry")
+					writeError(w, http.StatusServiceUnavailable, "service_unavailable", "stripe_unavailable", "Could not verify payment method fingerprint; retry shortly")
+					return
+				}
+				s.cfg.Logger.Warn().Err(pmErr).Bool("permanent_4xx", isPermanent4xx).Str("event_id", event.ID).Str("account_id", accountID).Msg("stripe payment_method lookup failed")
+			} else {
+				brand, last4, fingerprint = b, l4, fp
 			}
 		}
 		credits := obj.AmountReceived * 10_000
@@ -409,6 +494,8 @@ func (s *Service) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 			PaymentMethodID:   obj.PaymentMethod,
 			CardBrand:         brand,
 			CardLast4:         last4,
+			CardFingerprint:   fingerprint,
+			PromoCode:         promoCode,
 		}, now)
 		if errors.Is(err, billing.ErrStripeCustomerMismatch) {
 			s.cfg.Logger.Warn().Str("event_id", event.ID).Str("account_id", accountID).Msg("stripe payment_intent customer mismatch rejected")
@@ -529,6 +616,23 @@ func (s *Service) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 		}
 		s.cfg.Logger.Info().Str("event_id", event.ID).Str("dispute_id", obj.ID).Str("status", obj.Status).Msg("stripe dispute closed")
 		writeJSON(w, http.StatusOK, map[string]any{"received": true})
+
+	case "checkout.session.expired":
+		var obj struct {
+			ID   string `json:"id"`
+			Mode string `json:"mode"`
+		}
+		if err := json.Unmarshal(event.Data.Object, &obj); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Malformed checkout.session object")
+			return
+		}
+		if obj.Mode == "subscription" {
+			if res := s.handleUnlimitedCheckoutExpired(r.Context(), event.ID, obj.ID); res.handled {
+				writeUnlimitedEventResult(w, res)
+				return
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"received": true, "ignored": true})
 
 	case "invoice.created", "invoice.paid", "invoice.payment_failed", "customer.subscription.created", "customer.subscription.updated", "customer.subscription.deleted":
 		var obj struct {

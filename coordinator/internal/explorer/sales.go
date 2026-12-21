@@ -154,10 +154,10 @@ func (Store) Sales(ctx context.Context, q ReadDB, p salesParams) (map[string]any
 	// query timeout bounds them. Revisit with an index if deposits grow large.
 	credited := ` FROM ` + salesDirectPaidSQL + ` WHERE 1 = 1` + ex
 
-	// Drive from prepaid_balances so every per-account subquery uses its index
-	// (idx_routed_charges_account, idx_media_charges_account, idx_pcc_account,
-	// idx_plan_fee_charges_account_end, idx_plan_fee_revocations_account)
-	// instead of scanning charge tables.
+	// Drive from prepaid_balances and join prepaid_ledger_totals so routed and
+	// media lifetime totals are O(1) primary-key lookups matching
+	// billing.prepaidBalance (ADR-001). Plan fee charges/revocations use
+	// idx_plan_fee_charges_account_end and idx_plan_fee_revocations_account.
 	balances, err := queryMaps(ctx, q, `
 		SELECT COUNT(*) AS accounts,
 		       COALESCE(SUM(CASE WHEN pb.paid_credits > 0 THEN 1 ELSE 0 END), 0) AS paying_accounts,
@@ -167,21 +167,12 @@ func (Store) Sales(ctx context.Context, q ReadDB, p salesParams) (map[string]any
 		         -- Same total as billing's prepaidBalance: prepaid_balances.spent_credits
 		         -- is incremented only by the fleet charge path, and routed, media and
 		         -- plan charges are added from their own ledgers, so nothing is counted
-		         -- twice. Promo is netted per charge (UNIQUE(account_id, request_id,
-		         -- source_type)), like hourly_spend; billing writes routed/media promo
-		         -- rows only for prepaid charges, so this equals its per-account netting.
-		         + COALESCE((SELECT SUM(MAX(r.gross_credits - COALESCE(p.promo_credits, 0), 0))
-		             FROM routed_billing_charges r
-		             LEFT JOIN promo_credit_charges p
-		               ON p.account_id = r.account_id AND p.request_id = r.request_id AND p.source_type = 'routed'
-		             WHERE r.account_id = pb.account_id AND r.funding = 'prepaid'), 0)
-		         -- Failed, cancelled and timed-out media rows have gross_credits = 0
-		         -- (schema CHECKs); the outcome filter keeps this aligned with hourly_spend.
-		         + COALESCE((SELECT SUM(MAX(m.gross_credits - COALESCE(p.promo_credits, 0), 0))
-		             FROM media_billing_charges m
-		             LEFT JOIN promo_credit_charges p
-		               ON p.account_id = m.account_id AND p.request_id = m.request_id AND p.source_type = 'media'
-		             WHERE m.account_id = pb.account_id AND m.funding = 'prepaid' AND m.outcome = 'succeeded'), 0)
+		         -- twice. prepaid_ledger_totals keeps running gross and promo totals per
+		         -- account (triggers maintain them in the same write tx), and billing
+		         -- writes routed/media promo rows only for prepaid charges, with failed
+		         -- media rows constrained to gross_credits = 0.
+		         + MAX(COALESCE(plt.routed_prepaid_gross_credits - plt.routed_promo_credits, 0), 0)
+		         + MAX(COALESCE(plt.media_prepaid_gross_credits - plt.media_promo_credits, 0), 0)
 		         -- Balance-funded Unlimited fees less any of those fees restored to PAYG.
 		         -- stripe_subscription fees are entitlement only and are not spend.
 		         + MAX(COALESCE((SELECT SUM(price_credits) FROM plan_fee_charges WHERE account_id = pb.account_id AND funding = 'balance'), 0)
@@ -189,7 +180,9 @@ func (Store) Sales(ctx context.Context, q ReadDB, p salesParams) (map[string]any
 		                          JOIN plan_fee_charges c ON c.id = r.charge_id
 		                         WHERE r.account_id = pb.account_id AND c.funding = 'balance'), 0), 0)
 		       ), 0) AS spent_credits
-		FROM prepaid_balances pb WHERE 1 = 1`+exPB, exArgs...)
+		FROM prepaid_balances pb
+		LEFT JOIN prepaid_ledger_totals plt ON plt.account_id = pb.account_id
+		WHERE 1 = 1`+exPB, exArgs...)
 	if err != nil {
 		return nil, err
 	}

@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"fmt"
 	"log"
+	"math"
+	"sort"
 	"strings"
 	"time"
 )
@@ -465,77 +467,286 @@ type PrepaidLedgerDrift struct {
 	MissingTriggers int // counter triggers of the current version not installed
 }
 
-// CheckPrepaidLedgerTotals recomputes every total from the source tables in
-// one read snapshot and counts accounts whose stored totals differ. It reads
-// whole tables, so it runs off the hot path (startup and a daily timer).
+// prepaidLedgerAccountSources lists every table that contributes an account to
+// the drift check. routed_charge_suppliers joins routed_billing_charges on
+// charge_id, so every account it can contribute is already present in
+// routed_billing_charges. Every listed column is NOT NULL TEXT indexed as the
+// leading key with BINARY collation.
+var prepaidLedgerAccountSources = []struct {
+	table string
+	col   string
+}{
+	{"prepaid_ledger_totals", "account_id"},
+	{"routed_billing_charges", "account_id"},
+	{"media_billing_charges", "account_id"},
+	{"promo_credit_charges", "account_id"},
+	{"prepaid_payments", "account_id"},
+	{"affiliate_ledger", "referred_account_id"},
+}
+
+// prepaidLedgerCheckAccountSQL reads one account's stored totals alongside the
+// recomputed source sums in the caller's read snapshot so concurrent writes
+// that commit before or after the snapshot never produce false-positive drift.
+// Unlogged routed and media sums are returned separately so overflow is checked
+// explicitly in Go instead of promoting to REAL in SQLite.
+const prepaidLedgerCheckAccountSQL = `
+SELECT COALESCE(t.routed_prepaid_gross_credits, 0),
+       COALESCE(t.media_prepaid_gross_credits, 0),
+       COALESCE(t.routed_promo_credits, 0),
+       COALESCE(t.media_promo_credits, 0),
+       COALESCE(t.promo_usdc_credits, 0),
+       COALESCE(t.unlogged_usdc_credits, 0),
+       COALESCE(t.crypto_paid_credits, 0),
+       COALESCE(t.affiliate_attributed_credits, 0),
+       COALESCE(t.supplier_attributed_credits, 0),
+       COALESCE((SELECT SUM(gross_credits) FROM routed_billing_charges WHERE account_id = ?1 AND funding = 'prepaid'), 0),
+       COALESCE((SELECT SUM(gross_credits) FROM media_billing_charges WHERE account_id = ?1 AND funding = 'prepaid'), 0),
+       COALESCE(p.routed_promo, 0),
+       COALESCE(p.media_promo, 0),
+       COALESCE(p.promo_usdc, 0),
+       COALESCE((SELECT SUM(rc.gross_credits) FROM routed_billing_charges rc
+                  WHERE rc.account_id = ?1 AND rc.charge_id > ?2 AND rc.funding = 'prepaid' AND rc.gross_credits <> 0
+                    AND NOT EXISTS (SELECT 1 FROM promo_credit_charges pc
+                                     WHERE pc.account_id = rc.account_id AND pc.request_id = rc.request_id AND pc.source_type = 'routed')), 0),
+       COALESCE((SELECT SUM(mc.gross_credits) FROM media_billing_charges mc
+                  WHERE mc.account_id = ?1 AND mc.charge_id > ?3 AND mc.funding = 'prepaid' AND mc.gross_credits <> 0
+                    AND NOT EXISTS (SELECT 1 FROM promo_credit_charges pc
+                                     WHERE pc.account_id = mc.account_id AND pc.request_id = mc.request_id AND pc.source_type = 'media')), 0),
+       COALESCE((SELECT SUM(amount_credits) FROM prepaid_payments WHERE account_id = ?1 AND status = 'credited' AND payer <> 'stripe'), 0),
+       COALESCE((SELECT SUM(paid_spend_credits) FROM affiliate_ledger WHERE referred_account_id = ?1 AND status <> 'void'), 0),
+       COALESCE((SELECT SUM(rcs.eligible_usdc_credits) FROM routed_billing_charges rc
+                   JOIN routed_charge_suppliers rcs ON rcs.charge_id = rc.charge_id
+                  WHERE rc.account_id = ?1), 0)
+  FROM (SELECT 1) AS _
+  LEFT JOIN prepaid_ledger_totals t ON t.account_id = ?1
+  LEFT JOIN (
+      SELECT SUM(CASE WHEN source_type = 'routed' THEN promo_credits ELSE 0 END) AS routed_promo,
+             SUM(CASE WHEN source_type = 'media' THEN promo_credits ELSE 0 END) AS media_promo,
+             SUM(usdc_credits) AS promo_usdc
+        FROM promo_credit_charges
+       WHERE account_id = ?1
+  ) p ON 1 = 1`
+
+// CheckPrepaidLedgerTotals recomputes every total from the source tables using
+// keyset-paginated per-account chunks and counts accounts whose stored totals
+// differ. Each chunk runs inside its own short read-only snapshot so every
+// account's stored totals, watermarks, and source sums are compared atomically
+// without false-positive drift from concurrent writes, while releasing the WAL
+// read snapshot and yielding cooperatively between chunks so WAL checkpoints
+// and writers can progress.
+//
+// Note: an account inserted strictly behind the ascending keyset cursor after
+// its chunk finishes is picked up on the next periodic run.
 func (s *Store) CheckPrepaidLedgerTotals(ctx context.Context) (PrepaidLedgerDrift, error) {
 	out := PrepaidLedgerDrift{Columns: map[string]int64{}}
+	all := prepaidLedgerTotalsTriggers()
+	chunkSize := prepaidLedgerCheckChunkAccounts
+	if chunkSize <= 0 {
+		chunkSize = 64
+	}
+	hasCursor := false
+	cursor := ""
+	checkedTriggers := false
+	for {
+		if err := ctx.Err(); err != nil {
+			return out, err
+		}
+		last, hasMore, err := s.checkPrepaidLedgerChunk(ctx, &out, all, hasCursor, cursor, chunkSize, !checkedTriggers)
+		if err != nil {
+			return out, err
+		}
+		checkedTriggers = true
+		if !hasMore {
+			return out, nil
+		}
+		if hasCursor && last <= cursor {
+			return out, fmt.Errorf("prepaid ledger totals check: non-monotonic keyset cursor")
+		}
+		hasCursor = true
+		cursor = last
+		if prepaidLedgerCheckBeforeYield != nil {
+			prepaidLedgerCheckBeforeYield()
+		}
+		if prepaidLedgerCheckYield > 0 {
+			timer := time.NewTimer(prepaidLedgerCheckYield)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return out, ctx.Err()
+			case <-timer.C:
+			}
+		}
+	}
+}
+
+func (s *Store) checkPrepaidLedgerChunk(
+	ctx context.Context,
+	out *PrepaidLedgerDrift,
+	all []plTrigger,
+	hasCursor bool,
+	cursor string,
+	chunkSize int,
+	checkTriggers bool,
+) (lastAccount string, hasMore bool, err error) {
 	db := s.reader()
 	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
-		return out, fmt.Errorf("prepaid ledger totals check: begin: %w", err)
+		return "", false, fmt.Errorf("prepaid ledger totals check: begin: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
+
+	if checkTriggers {
+		installed, err := installedPrepaidLedgerTriggers(ctx, tx, all)
+		if err != nil {
+			return "", false, err
+		}
+		out.MissingTriggers = len(all) - installed
+	}
 	routedWM, mediaWM, err := prepaidLedgerWatermarksTx(ctx, tx)
 	if err != nil {
-		return out, err
+		return "", false, err
 	}
-	all := prepaidLedgerTotalsTriggers()
-	installed, err := installedPrepaidLedgerTriggers(ctx, tx, all)
+	accounts, anyHitLimit, err := nextPrepaidLedgerAccountsTx(ctx, tx, hasCursor, cursor, chunkSize)
 	if err != nil {
-		return out, err
+		return "", false, err
 	}
-	out.MissingTriggers = len(all) - installed
-	diffs := make([]string, 0, len(prepaidLedgerTotalsColumns))
-	for i, c := range prepaidLedgerTotalsColumns {
-		diffs = append(diffs, fmt.Sprintf("(COALESCE(t.%s, 0) <> COALESCE(e.c%d, 0))", c, i))
+	if len(accounts) == 0 {
+		return "", false, nil
 	}
-	expCols := make([]string, 0, len(prepaidLedgerTotalsColumns))
-	for i := range prepaidLedgerTotalsColumns {
-		expCols = append(expCols, fmt.Sprintf("c%d", i))
+	if len(accounts) > chunkSize {
+		accounts = accounts[:chunkSize]
+		hasMore = true
+	} else if anyHitLimit {
+		hasMore = true
 	}
-	query := `
-WITH e(account_id, ` + strings.Join(expCols, ", ") + `) AS (` + prepaidLedgerExpectedSQL + `),
-ids(account_id) AS (SELECT account_id FROM e UNION SELECT account_id FROM prepaid_ledger_totals)
-SELECT ` + strings.Join(diffs, ", ") + `
-  FROM ids
-  LEFT JOIN e ON e.account_id = ids.account_id
-  LEFT JOIN prepaid_ledger_totals t ON t.account_id = ids.account_id`
-	rows, err := tx.QueryContext(ctx, query, routedWM, mediaWM)
+
+	stmt, err := tx.PrepareContext(ctx, prepaidLedgerCheckAccountSQL)
 	if err != nil {
-		return out, fmt.Errorf("prepaid ledger totals check: %w", err)
+		return "", false, fmt.Errorf("prepaid ledger totals check: prepare: %w", err)
 	}
-	defer func() { _ = rows.Close() }()
-	flags := make([]bool, len(prepaidLedgerTotalsColumns))
-	dest := make([]any, len(flags))
-	for i := range flags {
-		dest[i] = &flags[i]
-	}
-	for rows.Next() {
-		if err := rows.Scan(dest...); err != nil {
-			return out, fmt.Errorf("prepaid ledger totals check: scan: %w", err)
+	defer func() { _ = stmt.Close() }()
+
+	var stored [9]int64
+	var exp [9]int64
+	for _, acct := range accounts {
+		if err := ctx.Err(); err != nil {
+			return "", false, err
 		}
+		var routedUnlogged, mediaUnlogged int64
+		if err := stmt.QueryRowContext(ctx, acct, routedWM, mediaWM).Scan(
+			&stored[0], &stored[1], &stored[2], &stored[3], &stored[4], &stored[5], &stored[6], &stored[7], &stored[8],
+			&exp[0], &exp[1], &exp[2], &exp[3], &exp[4], &routedUnlogged, &mediaUnlogged, &exp[6], &exp[7], &exp[8],
+		); err != nil {
+			return "", false, fmt.Errorf("prepaid ledger totals check: scan account: %w", err)
+		}
+		if (mediaUnlogged > 0 && routedUnlogged > math.MaxInt64-mediaUnlogged) ||
+			(mediaUnlogged < 0 && routedUnlogged < math.MinInt64-mediaUnlogged) {
+			return "", false, fmt.Errorf("prepaid ledger totals check: unlogged usdc integer overflow")
+		}
+		exp[5] = routedUnlogged + mediaUnlogged
 		out.Accounts++
 		drifted := false
-		for i, f := range flags {
-			if f {
+		for i, col := range prepaidLedgerTotalsColumns {
+			if stored[i] != exp[i] {
 				drifted = true
-				out.Columns[prepaidLedgerTotalsColumns[i]]++
+				out.Columns[col]++
 			}
 		}
 		if drifted {
 			out.Drifted++
 		}
 	}
-	if err := rows.Err(); err != nil {
-		return out, fmt.Errorf("prepaid ledger totals check: %w", err)
+	return accounts[len(accounts)-1], hasMore, nil
+}
+
+// nextPrepaidLedgerAccountsTx returns the sorted distinct account IDs strictly
+// greater than cursor (or from the start when hasCursor is false) across all
+// prepaid ledger source tables using loose index scans (recursive CTE skip
+// scans) so heavy accounts with millions of rows cost one B-tree seek per
+// distinct account instead of scanning duplicates.
+func nextPrepaidLedgerAccountsTx(ctx context.Context, tx *sql.Tx, hasCursor bool, cursor string, limit int) ([]string, bool, error) {
+	seen := make(map[string]struct{}, limit*2)
+	anyHitLimit := false
+	for _, src := range prepaidLedgerAccountSources {
+		var (
+			rows *sql.Rows
+			err  error
+		)
+		if !hasCursor {
+			q := `WITH RECURSIVE next_acct(acct) AS (
+    SELECT (SELECT MIN(` + src.col + `) FROM ` + src.table + `)
+    UNION ALL
+    SELECT (SELECT MIN(` + src.col + `) FROM ` + src.table + ` WHERE ` + src.col + ` > acct)
+      FROM next_acct
+     WHERE acct IS NOT NULL
+     LIMIT ?1
+)
+SELECT acct FROM next_acct WHERE acct IS NOT NULL`
+			rows, err = tx.QueryContext(ctx, q, limit)
+		} else {
+			q := `WITH RECURSIVE next_acct(acct) AS (
+    SELECT (SELECT MIN(` + src.col + `) FROM ` + src.table + ` WHERE ` + src.col + ` > ?1)
+    UNION ALL
+    SELECT (SELECT MIN(` + src.col + `) FROM ` + src.table + ` WHERE ` + src.col + ` > acct)
+      FROM next_acct
+     WHERE acct IS NOT NULL
+     LIMIT ?2
+)
+SELECT acct FROM next_acct WHERE acct IS NOT NULL`
+			rows, err = tx.QueryContext(ctx, q, cursor, limit)
+		}
+		if err != nil {
+			return nil, false, fmt.Errorf("prepaid ledger totals check: list accounts %s: %w", src.table, err)
+		}
+		count := 0
+		for rows.Next() {
+			var acct string
+			if err := rows.Scan(&acct); err != nil {
+				_ = rows.Close()
+				return nil, false, fmt.Errorf("prepaid ledger totals check: scan account %s: %w", src.table, err)
+			}
+			seen[acct] = struct{}{}
+			count++
+		}
+		rowErr := rows.Err()
+		_ = rows.Close()
+		if rowErr != nil {
+			return nil, false, fmt.Errorf("prepaid ledger totals check: iterate accounts %s: %w", src.table, rowErr)
+		}
+		if count >= limit {
+			anyHitLimit = true
+		}
 	}
-	return out, nil
+	if len(seen) == 0 {
+		return nil, false, nil
+	}
+	out := make([]string, 0, len(seen))
+	for acct := range seen {
+		out = append(out, acct)
+	}
+	sort.Strings(out)
+	return out, anyHitLimit, nil
 }
 
 // prepaidLedgerCheckTimeout bounds one drift check so a slow scan never
 // holds a reader snapshot (and the WAL) for long.
-const prepaidLedgerCheckTimeout = 15 * time.Minute
+const (
+	prepaidLedgerCheckTimeout       = 15 * time.Minute
+	defaultPrepaidLedgerCheckChunks = 64
+)
+
+var (
+	// prepaidLedgerCheckChunkAccounts bounds the number of accounts checked
+	// per read-only snapshot. Overridable in tests.
+	prepaidLedgerCheckChunkAccounts = defaultPrepaidLedgerCheckChunks
+	// prepaidLedgerCheckYield pauses cooperatively between chunk snapshots so
+	// SQLite WAL checkpoints and concurrent writers can progress. Overridable
+	// in tests.
+	prepaidLedgerCheckYield = 25 * time.Millisecond
+	// prepaidLedgerCheckBeforeYield is an optional test synchronization hook
+	// called after a chunk snapshot has been released and before yielding.
+	prepaidLedgerCheckBeforeYield func()
+)
 
 // RunPrepaidLedgerTotalsCheck logs the drift check once after startDelay and
 // then every interval until ctx ends. Drift and missing triggers are logged,

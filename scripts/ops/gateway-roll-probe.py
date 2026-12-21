@@ -12,20 +12,34 @@ import argparse
 import datetime as dt
 import http.client
 import json
+import math
 import os
 import signal
 import socket
 import ssl
+import stat
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from pathlib import Path
 
 MAX_FAILURE_SAMPLES = 20
 MAX_REQUEST_IDS = 5000
+LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+STOP_GRACE_SECONDS = 3.0
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
 
 
 def _now_iso() -> str:
@@ -68,11 +82,61 @@ def _classify_exception(exc: BaseException) -> str:
     return "refused"
 
 
+def _safe_error_detail(exc: BaseException) -> str:
+    # Never echo raw ValueError messages from header construction, which may contain secrets.
+    if isinstance(exc, ValueError):
+        return "ValueError (invalid header or response value)"
+    return f"{type(exc).__name__}: {exc}"[:240]
+
+
+def _validate_origin_url(raw_url: str) -> str:
+    base_url = raw_url.rstrip("/")
+    parsed = urllib.parse.urlsplit(base_url)
+    if (
+        parsed.scheme not in ("http", "https")
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.path
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise ValueError("--url must be an http(s)://host[:port] origin without path, query, fragment, or userinfo")
+    if parsed.scheme == "http" and parsed.hostname.lower() not in LOOPBACK_HOSTS:
+        raise ValueError("--url must use https:// for non-loopback hosts")
+    return base_url
+
+
 def _read_api_key(key_file: str | None) -> str:
     if key_file:
-        with open(key_file, encoding="utf-8") as f:
-            return f.read().strip()
-    return os.environ.get("MALIBU_PROBE_API_KEY", "").strip()
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(key_file, flags)
+        except OSError as e:
+            raise ValueError(f"--api-key-file must be a readable regular non-symlink file ({e.strerror or e})") from e
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError("--api-key-file must be a regular file")
+            if st.st_size > 16384:
+                raise ValueError("--api-key-file is unexpectedly large")
+            with os.fdopen(fd, "r", encoding="utf-8") as f:
+                raw = f.read()
+        except ValueError:
+            raise
+        except Exception as e:
+            raise ValueError(f"cannot read --api-key-file: {type(e).__name__}") from e
+        # Allow a single trailing LF or CRLF only.
+        if raw.endswith("\r\n"):
+            raw = raw[:-2]
+        elif raw.endswith("\n"):
+            raw = raw[:-1]
+        key = raw
+    else:
+        key = os.environ.get("MALIBU_PROBE_API_KEY", "").strip()
+    if any(ch in key for ch in ("\r", "\n", "\x00", "\t", " ")):
+        raise ValueError("probe API key contains disallowed whitespace or control characters")
+    return key
 
 
 def _record_failure(samples: list[dict[str, object]], lock: threading.Lock, kind: str, status: int, detail: str) -> None:
@@ -94,22 +158,28 @@ def _probe_healthz(base_url: str, timeout: float) -> tuple[str, int, float, str]
         method="GET",
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            _ = resp.read(16 * 1024)
+        with _OPENER.open(req, timeout=timeout) as resp:
+            body = resp.read(16 * 1024)
             ms = (time.monotonic() - t0) * 1000.0
-            if resp.status == 200:
-                return "ok", 200, ms, ""
-            return "non_2xx", resp.status, ms, f"HTTP {resp.status}"
+            if resp.status != 200:
+                return "non_2xx", resp.status, ms, f"HTTP {resp.status}"
+            try:
+                parsed = json.loads(body.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                return "non_2xx", 200, ms, "healthz returned non-JSON 200 body"
+            if not isinstance(parsed, dict):
+                return "non_2xx", 200, ms, "healthz returned non-object JSON 200 body"
+            return "ok", 200, ms, ""
     except urllib.error.HTTPError as e:
         ms = (time.monotonic() - t0) * 1000.0
         kind = "http_5xx" if e.code >= 500 else "non_2xx"
         return kind, e.code, ms, f"HTTP {e.code}"
     except Exception as e:
         ms = (time.monotonic() - t0) * 1000.0
-        return _classify_exception(e), 0, ms, f"{type(e).__name__}: {e}"
+        return _classify_exception(e), 0, ms, _safe_error_detail(e)
 
 
-def _probe_completion(base_url: str, api_key: str, model: str, req_id: str, timeout: float) -> tuple[bool, int, float, str]:
+def _probe_completion(base_url: str, api_key: str, model: str, req_id: str, timeout: float) -> tuple[bool, int, float, str, str]:
     payload = json.dumps({
         "model": model,
         "max_tokens": 4,
@@ -123,25 +193,34 @@ def _probe_completion(base_url: str, api_key: str, model: str, req_id: str, time
             "User-Agent": "malibu-gateway-roll-probe/1",
             "Content-Type": "application/json",
             "Authorization": f"Bearer {api_key}",
-            "X-Malibu-Request-Id": req_id,
+            "X-Request-ID": req_id,
         },
         method="POST",
     )
     t0 = time.monotonic()
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _OPENER.open(req, timeout=timeout) as resp:
             _ = resp.read(64 * 1024)
             ms = (time.monotonic() - t0) * 1000.0
-            return resp.status == 200, resp.status, ms, "" if resp.status == 200 else f"HTTP {resp.status}"
+            resp_id = (resp.headers.get("X-Request-ID") or "").strip() or req_id
+            return resp.status == 200, resp.status, ms, "" if resp.status == 200 else f"HTTP {resp.status}", resp_id
     except urllib.error.HTTPError as e:
         ms = (time.monotonic() - t0) * 1000.0
-        return False, e.code, ms, f"HTTP {e.code}"
+        resp_id = (e.headers.get("X-Request-ID") if e.headers else "") or ""
+        return False, e.code, ms, f"HTTP {e.code}", resp_id.strip() or req_id
     except Exception as e:
         ms = (time.monotonic() - t0) * 1000.0
-        return False, 0, ms, f"{type(e).__name__}: {e}"
+        return False, 0, ms, _safe_error_detail(e), req_id
 
 
-def _probe_stream(base_url: str, api_key: str, model: str, req_id: str, timeout: float) -> tuple[bool, int, str]:
+def _probe_stream(
+    base_url: str,
+    api_key: str,
+    model: str,
+    req_id: str,
+    timeout: float,
+    stop_event: threading.Event,
+) -> tuple[bool, int, str, str]:
     payload = json.dumps({
         "model": model,
         "max_tokens": 128,
@@ -156,16 +235,24 @@ def _probe_stream(base_url: str, api_key: str, model: str, req_id: str, timeout:
             "Content-Type": "application/json",
             "Accept": "text/event-stream",
             "Authorization": f"Bearer {api_key}",
-            "X-Malibu-Request-Id": req_id,
+            "X-Request-ID": req_id,
         },
         method="POST",
     )
     saw_done = False
+    stream_deadline = time.monotonic() + timeout
+    resp_id = req_id
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _OPENER.open(req, timeout=timeout) as resp:
+            resp_id = (resp.headers.get("X-Request-ID") or "").strip() or req_id
             if resp.status != 200:
-                return False, resp.status, f"HTTP {resp.status}"
+                return False, resp.status, f"HTTP {resp.status}", resp_id
             while True:
+                if stop_event.is_set():
+                    return False, resp.status, "stream interrupted before data: [DONE]", resp_id
+                remaining = stream_deadline - time.monotonic()
+                if remaining <= 0:
+                    return False, resp.status, f"stream exceeded total timeout ({timeout}s)", resp_id
                 raw_line = resp.readline(256 * 1024)
                 if not raw_line:
                     break
@@ -174,27 +261,45 @@ def _probe_stream(base_url: str, api_key: str, model: str, req_id: str, timeout:
                     saw_done = True
                     break
             if not saw_done:
-                return False, resp.status, "stream ended before data: [DONE]"
-            return True, resp.status, ""
+                return False, resp.status, "stream ended before data: [DONE]", resp_id
+            return True, resp.status, "", resp_id
     except urllib.error.HTTPError as e:
-        return False, e.code, f"HTTP {e.code}"
+        hdr_id = (e.headers.get("X-Request-ID") if e.headers else "") or ""
+        return False, e.code, f"HTTP {e.code}", hdr_id.strip() or req_id
     except Exception as e:
-        return False, 0, f"{type(e).__name__}: {e}"
+        return False, 0, _safe_error_detail(e), resp_id
 
 
 def _write_report_atomic(path: str, report: dict[str, object]) -> None:
-    tmp = f"{path}.tmp.{os.getpid()}"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(report, f, indent=2, sort_keys=True)
-        f.write("\n")
-    os.replace(tmp, path)
+    target = Path(path)
+    parent = target.parent
+    if not parent.exists() or not parent.is_dir():
+        raise OSError(f"report parent directory does not exist: {parent}")
+    tmp_path = ""
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(parent),
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as f:
+            tmp_path = f.name
+            json.dump(report, f, indent=2, sort_keys=True)
+            f.write("\n")
+        os.replace(tmp_path, str(target))
+    except Exception:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
 
 
 def run_probe(args: argparse.Namespace) -> dict[str, object]:
-    base_url = args.url.rstrip("/")
-    parsed = urllib.parse.urlsplit(base_url)
-    if parsed.scheme not in ("http", "https") or not parsed.netloc or parsed.username or parsed.password:
-        raise ValueError("--url must be an http(s):// origin without userinfo")
+    base_url = _validate_origin_url(args.url)
 
     api_key = ""
     if args.model or args.stream_model:
@@ -204,7 +309,9 @@ def run_probe(args: argparse.Namespace) -> dict[str, object]:
 
     run_id = uuid.uuid4().hex[:10]
     stop_event = threading.Event()
+    force_exit_event = threading.Event()
     lock = threading.Lock()
+    signal_count = 0
 
     healthz = {
         "total": 0,
@@ -240,7 +347,11 @@ def run_probe(args: argparse.Namespace) -> dict[str, object]:
     prev_term = signal.getsignal(signal.SIGTERM)
 
     def _handle_stop(_signum, _frame):
+        nonlocal signal_count
+        signal_count += 1
         stop_event.set()
+        if signal_count >= 2:
+            force_exit_event.set()
 
     if threading.current_thread() is threading.main_thread():
         signal.signal(signal.SIGINT, _handle_stop)
@@ -280,13 +391,11 @@ def run_probe(args: argparse.Namespace) -> dict[str, object]:
                 stop_event.wait(args.healthz_interval)
 
     def _completion_loop():
-        seq = 0
         while not stop_event.is_set():
             if deadline is not None and time.monotonic() >= deadline:
                 break
-            seq += 1
-            req_id = f"roll-probe-{run_id}-c{seq}"
-            ok, status, _ms, detail = _probe_completion(base_url, api_key, args.model, req_id, args.request_timeout)
+            req_id = str(uuid.uuid4())
+            ok, status, _ms, detail, resp_id = _probe_completion(base_url, api_key, args.model, req_id, args.request_timeout)
             with lock:
                 completions["total"] += 1
                 if ok:
@@ -294,7 +403,7 @@ def run_probe(args: argparse.Namespace) -> dict[str, object]:
                 else:
                     completions["failed"] += 1
                 if len(completions["request_ids"]) < MAX_REQUEST_IDS:
-                    completions["request_ids"].append(req_id)
+                    completions["request_ids"].append(resp_id)
             if not ok:
                 _record_failure(completion_failures, lock, "completion_failed", status, detail)
             if deadline is not None:
@@ -306,12 +415,16 @@ def run_probe(args: argparse.Namespace) -> dict[str, object]:
                 stop_event.wait(args.completion_interval)
 
     def _stream_once():
-        req_id = f"roll-probe-{run_id}-s1"
+        req_id = str(uuid.uuid4())
         with lock:
             streams["started"] += 1
             streams["request_ids"].append(req_id)
-        ok, status, detail = _probe_stream(base_url, api_key, args.stream_model, req_id, args.stream_timeout)
+        ok, status, detail, resp_id = _probe_stream(
+            base_url, api_key, args.stream_model, req_id, args.stream_timeout, stop_event
+        )
         with lock:
+            if resp_id != req_id and streams["request_ids"] and streams["request_ids"][-1] == req_id:
+                streams["request_ids"][-1] = resp_id
             if ok:
                 streams["completed_done"] += 1
             else:
@@ -332,13 +445,36 @@ def run_probe(args: argparse.Namespace) -> dict[str, object]:
             t_s = threading.Thread(target=_stream_once, daemon=True)
             t_s.start()
             threads.append(t_s)
+        stop_grace_deadline: float | None = None
         for t in threads:
             while t.is_alive():
-                t.join(timeout=0.5)
+                if force_exit_event.is_set():
+                    break
+                if stop_event.is_set():
+                    if stop_grace_deadline is None:
+                        stop_grace_deadline = time.monotonic() + STOP_GRACE_SECONDS
+                    if time.monotonic() >= stop_grace_deadline:
+                        break
+                t.join(timeout=0.2)
+            if force_exit_event.is_set() or (stop_grace_deadline is not None and time.monotonic() >= stop_grace_deadline):
+                break
     finally:
         if threading.current_thread() is threading.main_thread():
             signal.signal(signal.SIGINT, prev_int)
             signal.signal(signal.SIGTERM, prev_term)
+
+    # Account for any stream thread that did not finish before stop grace / second signal.
+    with lock:
+        unfinished_streams = max(0, streams["started"] - (streams["completed_done"] + streams["failed"]))
+        if unfinished_streams > 0:
+            streams["failed"] += unfinished_streams
+            if len(stream_failures) < MAX_FAILURE_SAMPLES:
+                stream_failures.append({
+                    "ts": _now_iso(),
+                    "kind": "stream_aborted",
+                    "status": 0,
+                    "detail": "stream did not finish before shutdown grace deadline",
+                })
 
     ended_at = _now_iso()
     passed = (
@@ -349,6 +485,7 @@ def run_probe(args: argparse.Namespace) -> dict[str, object]:
         and healthz["http_5xx"] == 0
         and healthz["non_2xx"] == 0
         and completions["failed"] == 0
+        and (not completions["enabled"] or completions["total"] > 0)
         and streams["failed"] == 0
         and streams["completed_done"] == streams["started"]
     )
@@ -379,17 +516,26 @@ def run_probe(args: argparse.Namespace) -> dict[str, object]:
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="External zero-downtime probe harness for gateway rolling deploys.")
     parser.add_argument("--url", required=True, help="Target gateway origin (e.g. https://api.malibu.tech)")
-    parser.add_argument("--duration", type=float, default=60.0, help="Probe duration in seconds (1..7200)")
+    parser.add_argument("--duration", type=float, default=60.0, help="Probe duration in seconds (0.2..7200)")
     parser.add_argument("--until-signal", action="store_true", help="Run until SIGINT/SIGTERM instead of fixed duration")
-    parser.add_argument("--healthz-interval", type=float, default=1.0, help="Seconds between /healthz probes (>= 0.1)")
-    parser.add_argument("--completion-interval", type=float, default=5.0, help="Seconds between completion probes (>= 0.5)")
+    parser.add_argument("--healthz-interval", type=float, default=1.0, help="Seconds between /healthz probes (>= 0.05)")
+    parser.add_argument("--completion-interval", type=float, default=5.0, help="Seconds between completion probes (>= 0.2)")
     parser.add_argument("--model", default="", help="Optional model ID for periodic non-streaming completions")
     parser.add_argument("--stream-model", default="", help="Optional model ID for one SSE stream completion check")
     parser.add_argument("--api-key-file", default="", help="File containing probe API key (else MALIBU_PROBE_API_KEY)")
     parser.add_argument("--request-timeout", type=float, default=15.0, help="Timeout for /healthz and completion requests")
-    parser.add_argument("--stream-timeout", type=float, default=240.0, help="Timeout for the SSE stream check")
+    parser.add_argument("--stream-timeout", type=float, default=240.0, help="Total timeout for the SSE stream check")
     parser.add_argument("--report", default="", help="Optional path to write JSON report atomically")
     args = parser.parse_args(argv)
+    for name, val in (
+        ("--duration", args.duration),
+        ("--healthz-interval", args.healthz_interval),
+        ("--completion-interval", args.completion_interval),
+        ("--request-timeout", args.request_timeout),
+        ("--stream-timeout", args.stream_timeout),
+    ):
+        if not math.isfinite(val):
+            parser.error(f"{name} must be a finite number")
     if not args.until_signal and not (0.2 <= args.duration <= 7200.0):
         parser.error("--duration must be between 0.2 and 7200 seconds")
     if args.healthz_interval < 0.05:
@@ -404,13 +550,21 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     try:
         args = parse_args(argv)
+        if args.report:
+            parent = Path(args.report).parent
+            if not parent.exists() or not parent.is_dir():
+                raise ValueError(f"--report parent directory does not exist: {parent}")
         report = run_probe(args)
     except ValueError as e:
         print(f"gateway-roll-probe: {e}", file=sys.stderr)
         return 2
-    if args.report:
-        _write_report_atomic(args.report, report)
     print(json.dumps(report, indent=2, sort_keys=True))
+    if args.report:
+        try:
+            _write_report_atomic(args.report, report)
+        except OSError as e:
+            print(f"gateway-roll-probe: failed to write report: {e}", file=sys.stderr)
+            return 2
     return 0 if report["pass"] else 1
 
 

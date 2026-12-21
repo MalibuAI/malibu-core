@@ -168,6 +168,71 @@ func drop() string {
         self.assertGreaterEqual(res["gateway_schema_version"]["from"], 20)
         self.assertGreaterEqual(res["seller_schema_version"]["from"], 2)
 
+    def test_downgrades_and_reordered_migrations_and_arithmetic_const_fail_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _init_repo(Path(tmp))
+            base = _git(repo, "rev-parse", "HEAD")
+            store_p = repo / "gateway" / "internal" / "storage" / "sqlite" / "store.go"
+            seller_p = repo / "gateway" / "internal" / "sellermarket" / "store.go"
+
+            # 1. Version downgrade (21 -> 20) fails closed even if called backwards directly.
+            store_p.write_text(store_p.read_text(encoding="utf-8").replace("= 20", "= 21"), encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "v21")
+            v21 = _git(repo, "rev-parse", "HEAD")
+            rev = MOD.classify_gateway_schema_diff(repo, v21, base)
+            self.assertEqual(rev["classification"], "non_additive")
+            self.assertFalse(rev["schema_rollback_safe"])
+            self.assertTrue(any("decreases 21 -> 20" in r for r in rev["reasons"]), rev["reasons"])
+
+            # 2. Arithmetic const expression (20 + 1) fails closed.
+            store_p.write_text(store_p.read_text(encoding="utf-8").replace("= 21", "= 20 + 1"), encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "arith")
+            arith = _git(repo, "rev-parse", "HEAD")
+            ares = MOD.classify_gateway_schema_diff(repo, base, arith)
+            self.assertEqual(ares["classification"], "non_additive")
+            self.assertFalse(ares["schema_rollback_safe"])
+
+            # 3. Reordered storeMigrations entries fail closed.
+            store_p.write_text(store_p.read_text(encoding="utf-8").replace("= 20 + 1", "= 20"), encoding="utf-8")
+            seller_p.write_text(
+                """package sellermarket
+
+var storeMigrations = []string{
+    `CREATE TABLE IF NOT EXISTS tickets (id TEXT PRIMARY KEY);`,
+    `CREATE TABLE IF NOT EXISTS offers (id TEXT PRIMARY KEY);`,
+}
+""",
+                encoding="utf-8",
+            )
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "reorder")
+            reord = _git(repo, "rev-parse", "HEAD")
+            rres = MOD.classify_gateway_schema_diff(repo, base, reord)
+            self.assertEqual(rres["classification"], "non_additive")
+            self.assertFalse(rres["schema_rollback_safe"])
+            self.assertTrue(any("reordered" in r for r in rres["reasons"]), rres["reasons"])
+
+            # 4. Raw PRAGMA user_version assignment fails closed.
+            seller_p.write_text(
+                """package sellermarket
+
+var storeMigrations = []string{
+    `CREATE TABLE IF NOT EXISTS offers (id TEXT PRIMARY KEY);`,
+    `CREATE TABLE IF NOT EXISTS tickets (id TEXT PRIMARY KEY);`,
+}
+const p = "PRAGMA user_version = 99"
+""",
+                encoding="utf-8",
+            )
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "pragma")
+            pragma = _git(repo, "rev-parse", "HEAD")
+            pres = MOD.classify_gateway_schema_diff(repo, base, pragma)
+            self.assertEqual(pres["classification"], "non_additive")
+            self.assertFalse(pres["schema_rollback_safe"])
+
 
 if __name__ == "__main__":
     unittest.main()

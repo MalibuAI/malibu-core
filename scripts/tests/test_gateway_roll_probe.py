@@ -35,10 +35,15 @@ class _Handler(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         if self.path == "/healthz":
+            if getattr(self.server, "healthz_redirect", False):
+                self.send_response(302)
+                self.send_header("Location", "http://127.0.0.1:9/trap")
+                self.end_headers()
+                return
             self.send_response(self.server.healthz_status)
             self.send_header("Content-Type", "application/json")
             self.end_headers()
-            self.wfile.write(b'{"status":"ok"}')
+            self.wfile.write(getattr(self.server, "healthz_body", b'{"status":"ok"}'))
             return
         self.send_response(404)
         self.end_headers()
@@ -50,7 +55,7 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             return
         length = int(self.headers.get("Content-Length", "0"))
         body = json.loads(self.rfile.read(length).decode("utf-8"))
-        req_id = self.headers.get("X-Malibu-Request-Id", "")
+        req_id = self.headers.get("X-Request-ID", "")
         if req_id:
             self.server.seen_req_ids.append(req_id)
         if self.headers.get("Authorization") != "Bearer test-probe-secret":
@@ -160,6 +165,59 @@ class GatewayRollProbeTest(unittest.TestCase):
         self.assertFalse(rep["pass"])
         self.assertEqual(rep["streams"]["failed"], 1)
         self.assertEqual(rep["streams"]["completed_done"], 0)
+
+    def test_rejects_redirects_non_json_healthz_nan_timeout_and_bad_url(self) -> None:
+        srv, url = self._start_server(healthz_status=200)
+        srv.healthz_redirect = True
+        proc = subprocess.run(
+            ["python3", str(SCRIPT), "--url", url, "--duration", "0.3", "--healthz-interval", "0.1"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, 1)
+        rep = json.loads(proc.stdout)
+        self.assertFalse(rep["pass"])
+        self.assertGreaterEqual(rep["healthz"]["non_2xx"], 1)
+
+        srv.healthz_redirect = False
+        srv.healthz_body = b"<html>maintenance</html>"
+        proc2 = subprocess.run(
+            ["python3", str(SCRIPT), "--url", url, "--duration", "0.3", "--healthz-interval", "0.1"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc2.returncode, 1)
+        self.assertFalse(json.loads(proc2.stdout)["pass"])
+
+        # Non-finite timeout and non-loopback http:// rejected.
+        for bad_args in (
+            ["--url", url, "--request-timeout=nan"],
+            ["--url", url, "--stream-timeout=inf"],
+            ["--url", "http://example.com", "--duration", "0.3"],
+            ["--url", f"{url}/extra", "--duration", "0.3"],
+        ):
+            r = subprocess.run(["python3", str(SCRIPT), *bad_args], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 2, bad_args)
+
+    def test_rejects_multiline_api_key_without_leaking_secret(self) -> None:
+        _srv, url = self._start_server(healthz_status=200)
+        with tempfile.TemporaryDirectory() as tmp:
+            key_path = Path(tmp) / "bad.key"
+            key_path.write_text("secret-line-1\nsecret-line-2\n", encoding="utf-8")
+            r = subprocess.run(
+                [
+                    "python3", str(SCRIPT),
+                    "--url", url,
+                    "--duration", "0.3",
+                    "--model", "test-model",
+                    "--api-key-file", str(key_path),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(r.returncode, 2)
+            self.assertNotIn("secret-line-1", r.stdout + r.stderr)
+            self.assertNotIn("secret-line-2", r.stdout + r.stderr)
 
 
 if __name__ == "__main__":

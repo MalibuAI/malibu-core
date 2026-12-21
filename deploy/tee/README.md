@@ -916,8 +916,9 @@ databases and C1 TLS storage directly under the production compose file.
     settlement-journal counters during fence, passes `--env-file .env.standby`
     for standby one-shots, and unconditionally refuses `cvms stop`.
   - `scripts/ops/gateway-roll-probe.py` probes `/healthz`, optional
-    non-streaming completions (recording `X-Malibu-Request-Id` for post-roll
-    reconciliation), and optional SSE streams ending with `data: [DONE]`.
+    non-streaming completions (sending and recording UUID `X-Request-ID` for
+    post-roll reconciliation), and optional SSE streams ending with
+    `data: [DONE]`.
 
 ## Known limits
 

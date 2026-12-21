@@ -79,13 +79,28 @@ class _PrimaryHandler(http.server.BaseHTTPRequestHandler):
             self._reply(401, {"ok": False})
             return
         if self.path == "/admin/replication/fence":
+            if self.server.journal_quarantined:
+                self.server.fenced = True
+                self._reply(409, {
+                    "ok": False,
+                    "error": "journal_quarantined",
+                    "fenced": True,
+                    "drained": True,
+                    "in_flight": 0,
+                    "background_writers_in_flight": 0,
+                    "journal_pending": 0,
+                    "journal_quarantined": self.server.journal_quarantined,
+                    "journal_malformed": 0,
+                    "journal_torn_tails": 0,
+                })
+                return
             self.server.fenced = True
             self._reply(200, {
                 "ok": True,
                 "fenced": True,
                 "drained": True,
                 "journal_pending": 0,
-                "journal_quarantined": self.server.journal_quarantined,
+                "journal_quarantined": 0,
                 "journal_malformed": 0,
                 "journal_torn_tails": 0,
             })
@@ -111,6 +126,10 @@ class GatewayRollScriptTest(unittest.TestCase):
         for flag, val in (
             ("--standby-exec-cmd", "phala cvms stop abc-123"),
             ("--standby-exec-cmd", "npx phala cvms stop abc-123"),
+            ("--standby-exec-cmd", 'phala "cvms" stop abc-123'),
+            ("--standby-exec-cmd", "phala cvms --yes stop abc-123"),
+            ("--standby-exec-cmd", "phala deploy --confirm-data-wipe"),
+            ("--standby-exec-cmd", "docker compose down -v"),
             ("--phala-bin", "phala cvms stop"),
         ):
             with self.subTest(flag=flag, val=val):
@@ -120,7 +139,7 @@ class GatewayRollScriptTest(unittest.TestCase):
                     text=True,
                 )
                 self.assertNotEqual(proc.returncode, 0)
-                self.assertIn("cvms stop", proc.stderr)
+                self.assertIn("refused", proc.stderr)
 
     def test_fence_checks_all_four_journal_counters(self) -> None:
         srv, url = self._start_primary(quarantined=2)
@@ -193,6 +212,26 @@ printf 'PWD=%s\\nARGS=%s\\n' "$PWD" "$*" >> "{log_file}"
             self.assertIn("ttl=1200s", proc.stdout)
             self.assertFalse(marker.exists())
 
+            # Failed deploy-standby must also clean up the roll marker.
+            fail_stub = td / "phala-fail"
+            fail_stub.write_text("#!/usr/bin/env bash\nexit 1\n", encoding="utf-8")
+            fail_stub.chmod(0o755)
+            fproc = subprocess.run(
+                [
+                    "bash", str(SCRIPT),
+                    "--mode", "deploy-standby",
+                    "--standby-cvm-id", "cvm-standby-12345",
+                    "--standby-env", str(env_file),
+                    "--phala-bin", str(fail_stub),
+                    "--roll-marker", str(marker),
+                    "--roll-target", "cvmB",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(fproc.returncode, 0)
+            self.assertFalse(marker.exists(), "roll marker must be cleaned up on failure")
+
     def test_roll_dry_run_and_rollback_override_refused(self) -> None:
         proc = subprocess.run(
             ["bash", str(SCRIPT), "--mode", "rollback", "--allow-one-way-migration"],
@@ -208,6 +247,27 @@ printf 'PWD=%s\\nARGS=%s\\n' "$PWD" "$*" >> "{log_file}"
             pr_env = td / "env.prod"
             _make_fake_env(REPO_ROOT / "deploy" / "tee" / "docker-compose.standby.yaml", st_env)
             _make_fake_env(REPO_ROOT / "deploy" / "tee" / "docker-compose.prod.yaml", pr_env)
+            # Same --prod-cvm-id and --standby-cvm-id must be refused.
+            same_id = subprocess.run(
+                [
+                    "bash", str(SCRIPT),
+                    "--mode", "roll",
+                    "--primary-url", "https://api.malibu.tech",
+                    "--from-ref", "HEAD",
+                    "--to-ref", "HEAD",
+                    "--standby-cvm-id", "cvm-same-12345",
+                    "--prod-cvm-id", "cvm-same-12345",
+                    "--standby-env", str(st_env),
+                    "--prod-env", str(pr_env),
+                    "--skip-public-check",
+                    "--dry-run",
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(same_id.returncode, 0)
+            self.assertIn("must differ", same_id.stderr)
+
             dry = subprocess.run(
                 [
                     "bash", str(SCRIPT),
@@ -216,6 +276,7 @@ printf 'PWD=%s\\nARGS=%s\\n' "$PWD" "$*" >> "{log_file}"
                     "--from-ref", "HEAD",
                     "--to-ref", "HEAD",
                     "--standby-cvm-id", "cvm-standby-12345",
+                    "--prod-cvm-id", "cvm-prod-67890",
                     "--standby-env", str(st_env),
                     "--prod-env", str(pr_env),
                     "--skip-public-check",
@@ -226,7 +287,7 @@ printf 'PWD=%s\\nARGS=%s\\n' "$PWD" "$*" >> "{log_file}"
                 env={**os.environ, "GATEWAY_OPERATOR_KEY": ""},
             )
             self.assertEqual(dry.returncode, 0, dry.stderr + dry.stdout)
-            self.assertIn("--env-file .env.standby", dry.stdout)
+            self.assertIn(f"--env-file {st_env}", dry.stdout)
             self.assertIn("-sync-final", dry.stdout)
             self.assertIn("-promote-dry-run", dry.stdout)
             self.assertIn("schema_rollback_safe=true", dry.stdout)

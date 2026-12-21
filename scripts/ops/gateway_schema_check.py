@@ -32,7 +32,7 @@ def _load_compat_module():
 COMPAT = _load_compat_module()
 
 _TABLE_NAME_RE = re.compile(r"^[a-z_][a-z0-9_$]*$")
-_MAX_KNOWN_SCHEMA_RE = re.compile(r"\bconst\s+maxKnownSchemaVersion\s*(?:int\s*)?=\s*(\d+)\b")
+_MAX_KNOWN_SCHEMA_RE = re.compile(r"\bconst\s+maxKnownSchemaVersion\s*(?:int\s*)?=\s*(\d+)[ \t]*(?:;|$)", re.MULTILINE)
 _SELLER_MIGRATIONS_START_RE = re.compile(r"\bvar\s+storeMigrations\s*=\s*\[\]string\s*\{")
 
 
@@ -140,6 +140,18 @@ def _strip_go_comments(src: str) -> str:
                 j += 1
             out.append(src[i:j])
             i = j
+        elif ch == "'":
+            j = i + 1
+            while j < n:
+                if src[j] == "\\":
+                    j += 2
+                    continue
+                if src[j] == "'":
+                    j += 1
+                    break
+                j += 1
+            out.append(src[i:j])
+            i = j
         elif ch == "/" and nxt == "/":
             end = src.find("\n", i + 2)
             if end < 0:
@@ -174,10 +186,10 @@ def _extract_gateway_schema_version(files: dict[str, bytes]) -> tuple[int | None
     return matches[0][1], None
 
 
-def _count_go_string_slice_elements(body: str) -> tuple[int | None, str | None]:
-    """Count top-level elements in a Go []string{ ... } composite literal body."""
-    count = 0
-    in_elem = False
+def _extract_go_string_slice_elements(body: str) -> tuple[list[str] | None, str | None]:
+    """Extract normalized top-level elements in a Go []string{ ... } composite literal body."""
+    elems: list[str] = []
+    elem_start: int | None = None
     i = 0
     n = len(body)
     depth = 0
@@ -188,8 +200,8 @@ def _count_go_string_slice_elements(body: str) -> tuple[int | None, str | None]:
             end = body.find("`", i + 1)
             if end < 0:
                 return None, "unterminated raw string literal in storeMigrations"
-            if depth == 0:
-                in_elem = True
+            if depth == 0 and elem_start is None:
+                elem_start = i
             i = end + 1
         elif ch == '"':
             j = i + 1
@@ -201,10 +213,25 @@ def _count_go_string_slice_elements(body: str) -> tuple[int | None, str | None]:
                     j += 1
                     break
                 j += 1
-            if j > n or body[j - 1] != '"':
+            if j == i + 1 or j > n or body[j - 1] != '"':
                 return None, "unterminated string literal in storeMigrations"
-            if depth == 0:
-                in_elem = True
+            if depth == 0 and elem_start is None:
+                elem_start = i
+            i = j
+        elif ch == "'":
+            j = i + 1
+            while j < n:
+                if body[j] == "\\":
+                    j += 2
+                    continue
+                if body[j] == "'":
+                    j += 1
+                    break
+                j += 1
+            if j == i + 1 or j > n or body[j - 1] != "'":
+                return None, "unterminated rune literal in storeMigrations"
+            if depth == 0 and elem_start is None:
+                elem_start = i
             i = j
         elif ch == "/" and nxt == "/":
             end = body.find("\n", i + 2)
@@ -216,8 +243,8 @@ def _count_go_string_slice_elements(body: str) -> tuple[int | None, str | None]:
             i = end + 2
         elif ch in "([{":
             depth += 1
-            if depth == 1:
-                in_elem = True
+            if depth == 1 and elem_start is None:
+                elem_start = i
             i += 1
         elif ch in ")]}":
             depth -= 1
@@ -225,26 +252,26 @@ def _count_go_string_slice_elements(body: str) -> tuple[int | None, str | None]:
                 return None, "unbalanced bracket in storeMigrations"
             i += 1
         elif ch == "," and depth == 0:
-            if in_elem:
-                count += 1
-                in_elem = False
+            if elem_start is not None:
+                elems.append(re.sub(r"\s+", " ", body[elem_start:i]).strip())
+                elem_start = None
             i += 1
         elif ch.isspace():
             i += 1
         else:
-            if depth == 0:
-                in_elem = True
+            if depth == 0 and elem_start is None:
+                elem_start = i
             i += 1
     if depth != 0:
         return None, "unbalanced delimiter in storeMigrations"
-    if in_elem:
-        count += 1
-    return count, None
+    if elem_start is not None:
+        elems.append(re.sub(r"\s+", " ", body[elem_start:n]).strip())
+    return elems, None
 
 
-def _extract_seller_schema_version(files: dict[str, bytes]) -> tuple[int | None, str | None]:
+def _extract_seller_schema_version(files: dict[str, bytes]) -> tuple[int | None, list[str] | None, str | None]:
     has_seller_dir = False
-    matches: list[tuple[str, int]] = []
+    matches: list[tuple[str, list[str]]] = []
     for path, raw in sorted(files.items()):
         if not path.startswith("gateway/internal/sellermarket/") or not path.endswith(".go"):
             continue
@@ -260,7 +287,7 @@ def _extract_seller_schema_version(files: dict[str, bytes]) -> tuple[int | None,
                 if ch == "`":
                     end = text.find("`", i + 1)
                     if end < 0:
-                        return None, f"unterminated raw string in {path}:storeMigrations"
+                        return None, None, f"unterminated raw string in {path}:storeMigrations"
                     i = end + 1
                 elif ch == '"':
                     j = i + 1
@@ -269,6 +296,17 @@ def _extract_seller_schema_version(files: dict[str, bytes]) -> tuple[int | None,
                             j += 2
                             continue
                         if text[j] == '"':
+                            j += 1
+                            break
+                        j += 1
+                    i = j
+                elif ch == "'":
+                    j = i + 1
+                    while j < n:
+                        if text[j] == "\\":
+                            j += 2
+                            continue
+                        if text[j] == "'":
                             j += 1
                             break
                         j += 1
@@ -282,17 +320,17 @@ def _extract_seller_schema_version(files: dict[str, bytes]) -> tuple[int | None,
                 else:
                     i += 1
             if depth != 0:
-                return None, f"unbalanced braces in {path}:storeMigrations"
+                return None, None, f"unbalanced braces in {path}:storeMigrations"
             body = text[brace_open + 1 : i - 1]
-            cnt, err = _count_go_string_slice_elements(body)
+            elems, err = _extract_go_string_slice_elements(body)
             if err:
-                return None, f"{path}: {err}"
-            matches.append((path, cnt or 0))
+                return None, None, f"{path}: {err}"
+            matches.append((path, elems or []))
     if not has_seller_dir:
-        return None, None
+        return None, None, None
     if len(matches) != 1:
-        return None, f"expected exactly 1 storeMigrations slice in gateway/internal/sellermarket/, found {len(matches)}"
-    return matches[0][1], None
+        return None, None, f"expected exactly 1 storeMigrations slice in gateway/internal/sellermarket/, found {len(matches)}"
+    return len(matches[0][1]), matches[0][1], None
 
 
 def _has_if_not_exists(tokens: list[str], keyword: str) -> bool:
@@ -385,35 +423,65 @@ def classify_gateway_schema_diff(repo: Path, from_ref: str, to_ref: str) -> dict
 
     reasons: list[str] = []
 
-    # 1. Explicit gateway.db maxKnownSchemaVersion gate.
+    # 1. Explicit gateway.db maxKnownSchemaVersion gate (reject both bumps and downgrades).
     gw_from_v, gw_from_err = _extract_gateway_schema_version(from_files)
     gw_to_v, gw_to_err = _extract_gateway_schema_version(to_files)
     if gw_from_err:
         reasons.append(f"FROM gateway schema version check failed: {gw_from_err}")
     if gw_to_err:
         reasons.append(f"TO gateway schema version check failed: {gw_to_err}")
-    if gw_from_v is not None and gw_to_v is not None and gw_to_v > gw_from_v:
-        reasons.append(
-            f"gateway.db maxKnownSchemaVersion increases {gw_from_v} -> {gw_to_v} "
-            "(older binary refuses to reopen migrated DB)"
-        )
+    if gw_from_v is not None and gw_to_v is not None:
+        if gw_to_v > gw_from_v:
+            reasons.append(
+                f"gateway.db maxKnownSchemaVersion increases {gw_from_v} -> {gw_to_v} "
+                "(older binary refuses to reopen migrated DB)"
+            )
+        elif gw_to_v < gw_from_v:
+            reasons.append(
+                f"gateway.db maxKnownSchemaVersion decreases {gw_from_v} -> {gw_to_v} "
+                "(target binary refuses DB migrated by newer schema)"
+            )
     elif gw_from_v is not None and gw_to_v is None:
         reasons.append("gateway.db maxKnownSchemaVersion removed in TO")
 
-    # 2. Explicit seller-market.db storeMigrations count (PRAGMA user_version) gate.
-    sm_from_v, sm_from_err = _extract_seller_schema_version(from_files)
-    sm_to_v, sm_to_err = _extract_seller_schema_version(to_files)
+    # 2. Explicit seller-market.db storeMigrations count & ordering (PRAGMA user_version) gate.
+    sm_from_v, sm_from_elems, sm_from_err = _extract_seller_schema_version(from_files)
+    sm_to_v, sm_to_elems, sm_to_err = _extract_seller_schema_version(to_files)
     if sm_from_err:
         reasons.append(f"FROM seller schema version check failed: {sm_from_err}")
     if sm_to_err:
         reasons.append(f"TO seller schema version check failed: {sm_to_err}")
-    if sm_from_v is not None and sm_to_v is not None and sm_to_v > sm_from_v:
-        reasons.append(
-            f"seller-market.db storeMigrations increases {sm_from_v} -> {sm_to_v} "
-            "(older binary refuses newer PRAGMA user_version)"
-        )
+    if sm_from_v is not None and sm_to_v is not None:
+        if sm_to_v > sm_from_v:
+            reasons.append(
+                f"seller-market.db storeMigrations increases {sm_from_v} -> {sm_to_v} "
+                "(older binary refuses newer PRAGMA user_version)"
+            )
+        elif sm_to_v < sm_from_v:
+            reasons.append(
+                f"seller-market.db storeMigrations decreases {sm_from_v} -> {sm_to_v} "
+                "(target binary refuses DB with newer PRAGMA user_version)"
+            )
+        elif sm_from_elems is not None and sm_to_elems is not None and sm_from_elems != sm_to_elems:
+            reasons.append("seller-market.db storeMigrations entries modified or reordered")
     elif sm_from_v is not None and sm_to_v is None:
         reasons.append("seller-market.db storeMigrations removed in TO")
+
+    # 2b. Delegate explicit version/PRAGMA/schema_migrations gate writes to COMPAT.
+    for gate in COMPAT.check_gates(frm, to):
+        details = gate.get("detail")
+        if isinstance(details, list) and details:
+            reasons.extend(str(d) for d in details)
+        else:
+            reasons.append(str(gate.get("statement", "version_gate change")))
+    # Also catch raw PRAGMA user_version = ... assignments in changed Go/SQL files.
+    pragma_re = re.compile(r"\bpragma\s+user_version\s*=", re.IGNORECASE)
+    for path, raw_bytes in sorted(to_files.items()):
+        if from_files.get(path) != raw_bytes:
+            from_txt = from_files.get(path, b"").decode("utf-8", errors="replace")
+            to_txt = raw_bytes.decode("utf-8", errors="replace")
+            if len(pragma_re.findall(to_txt)) != len(pragma_re.findall(from_txt)):
+                reasons.append(f"changed file modifies PRAGMA user_version assignment: {path}")
 
     # 3. Case-insensitive writable_schema in any changed/added .go or .sql file.
     for path, raw_bytes in sorted(to_files.items()):

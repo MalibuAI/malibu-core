@@ -292,14 +292,13 @@ x-malibu-templates:
       api_key: env:MALIBU_ROUTER_API_KEY
       cache_key_secret: env:MALIBU_ROUTER_CACHE_SECRET
       timeout_s: 120
-      # Routed slots (SPEC-006-R030 item 5): 64 in flight, 32 per model.
+      # Routed slots (SPEC-006-R030 item 5): 256 in flight, 128 per model.
       # A request that finds no free slot waits up to 5 s in a FIFO queue of
-      # at most 32 before the usual 429 routed_backend_busy. Not higher
-      # without re-measuring the gateway VM (SPEC-006 v0.9.149).
-      max_concurrency: 64
-      per_model_concurrency: 32
+      # at most 128 before the usual 429 routed_backend_busy.
+      max_concurrency: 256
+      per_model_concurrency: 128
       slot_queue_max_wait_ms: 5000
-      slot_queue_max_depth: 32
+      slot_queue_max_depth: 128
       # Image jobs per gateway instance (SPEC-006 section 5.13). One account
       # may hold a quarter: 16 gives 4, so a 4-image batch fits in one account.
       # Measured here: config-init drops it from ROUTER_BACKEND_MODELS_YAML_B64.
@@ -433,6 +432,7 @@ x-malibu-templates:
                     read_timeout 1000s
                     write_timeout 1000s
                     keepalive 90s
+                    keepalive_idle_conns_per_host 512
                 }
             }
         }
@@ -640,6 +640,9 @@ services:
       core:
         soft: 0
         hard: 0
+      nofile:
+        soft: 65536
+        hard: 65536
     security_opt:
       - no-new-privileges:true
     tmpfs:
@@ -707,6 +710,9 @@ services:
       core:
         soft: 0
         hard: 0
+      nofile:
+        soft: 65536
+        hard: 65536
     security_opt:
       - no-new-privileges:true
     tmpfs:
@@ -758,6 +764,7 @@ services:
     network_mode: service:netns
     stop_grace_period: 75s
     environment:
+      GOMEMLIMIT: "900MiB"
       TEE_ROUTER_LISTEN: 127.0.0.1:18443
       TEE_ROUTER_UPSTREAM_URL: ${TEE_ROUTER_UPSTREAM_URL:?required}
       TEE_ROUTER_UPSTREAM_API_KEY: ${TEE_ROUTER_UPSTREAM_API_KEY:?required}
@@ -782,6 +789,9 @@ services:
       core:
         soft: 0
         hard: 0
+      nofile:
+        soft: 65536
+        hard: 65536
     security_opt:
       - no-new-privileges:true
       - seccomp:/dstack/malibu-confinement/gateway-tee.seccomp.json

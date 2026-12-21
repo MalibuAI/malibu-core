@@ -2378,3 +2378,38 @@ func TestAPIKeyPolicyMigrationAndLegacyWrapperPreservesTrustTier(t *testing.T) {
 		t.Fatalf("pre-migration row must be unsynced after migration: %+v %v", v, err)
 	}
 }
+
+func TestInsertDemandEventsBatchAndPragmas(t *testing.T) {
+	ctx := context.Background()
+	store := newTestStore(t)
+
+	var cacheSize, mmapSize, secureDelete int
+	if err := store.db.QueryRowContext(ctx, `PRAGMA cache_size`).Scan(&cacheSize); err != nil {
+		t.Fatalf("PRAGMA cache_size: %v", err)
+	}
+	if err := store.db.QueryRowContext(ctx, `PRAGMA mmap_size`).Scan(&mmapSize); err != nil {
+		t.Fatalf("PRAGMA mmap_size: %v", err)
+	}
+	if err := store.db.QueryRowContext(ctx, `PRAGMA secure_delete`).Scan(&secureDelete); err != nil {
+		t.Fatalf("PRAGMA secure_delete: %v", err)
+	}
+	if cacheSize != -16384 || secureDelete != 1 || mmapSize < 0 {
+		t.Fatalf("pragmas cache_size=%d mmap_size=%d secure_delete=%d", cacheSize, mmapSize, secureDelete)
+	}
+
+	events := []storage.DemandEvent{
+		{RequestID: "batch_1", BuyerHash: "b1", TrafficClass: "paid", RequestedModel: "llama", TerminalResult: "success", CreatedAt: fixedTime()},
+		{RequestID: "", BuyerHash: "bad", TrafficClass: "paid", RequestedModel: "llama", TerminalResult: "success", CreatedAt: fixedTime()},
+		{RequestID: "batch_2", BuyerHash: "b2", TrafficClass: "paid", RequestedModel: "llama", TerminalResult: "success", CreatedAt: fixedTime()},
+	}
+	if err := store.BatchInsertDemandEvents(ctx, events); err == nil {
+		t.Fatal("expected validation error for missing request_id in batch")
+	}
+	var count int
+	if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM demand_events`).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 2 {
+		t.Fatalf("valid rows committed=%d want 2", count)
+	}
+}

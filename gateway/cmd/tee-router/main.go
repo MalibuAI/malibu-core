@@ -842,15 +842,164 @@ func relayPlainResponse(w http.ResponseWriter, upResp *http.Response, strictZDR 
 	}
 }
 
+const (
+	teeStreamReaderInitialBytes = 16 << 10
+	teeStreamLineKeepBytes      = 64 << 10
+)
+
+// teeStreamLineReader reads SSE lines separated by LF, CRLF, or bare CR with
+// a hard length cap and a 16 KiB initial buffer (avoiding a 64 KiB up-front
+// allocation per stream). Call Clear() when done to zero buffers for ZDR.
+type teeStreamLineReader struct {
+	src        io.Reader
+	buf        []byte
+	start      int
+	end        int
+	acc        []byte
+	maxLine    int
+	eof        bool
+	pendingCR  bool
+	overflowed bool
+}
+
+func newTEEStreamLineReader(src io.Reader, maxLine int) *teeStreamLineReader {
+	size := teeStreamReaderInitialBytes
+	if maxLine > 0 && maxLine < size {
+		size = maxLine
+	}
+	return &teeStreamLineReader{
+		src:     src,
+		buf:     make([]byte, size),
+		maxLine: maxLine,
+	}
+}
+
+func (r *teeStreamLineReader) Clear() {
+	clear(r.buf)
+	clear(r.acc[:cap(r.acc)])
+	r.start, r.end = 0, 0
+	r.acc = nil
+}
+
+func (r *teeStreamLineReader) fill() error {
+	if r.eof {
+		return io.EOF
+	}
+	if r.start > 0 {
+		remaining := copy(r.buf, r.buf[r.start:r.end])
+		clear(r.buf[remaining:r.end])
+		r.start = 0
+		r.end = remaining
+	}
+	n, err := r.src.Read(r.buf[r.end:])
+	r.end += n
+	if err == io.EOF {
+		r.eof = true
+		return nil
+	}
+	return err
+}
+
+func (r *teeStreamLineReader) ReadLine() (string, bool, error) {
+	if r.overflowed {
+		return "", false, bufio.ErrTooLong
+	}
+	if cap(r.acc) > teeStreamLineKeepBytes {
+		clear(r.acc[:cap(r.acc)])
+		r.acc = nil
+	}
+	r.acc = r.acc[:0]
+	accumulating := false
+
+	for {
+		if r.pendingCR {
+			if r.start < r.end {
+				if r.buf[r.start] == '\n' {
+					r.start++
+				}
+				r.pendingCR = false
+			} else if r.eof {
+				r.pendingCR = false
+			} else {
+				if err := r.fill(); err != nil {
+					return "", false, err
+				}
+				continue
+			}
+		}
+
+		avail := r.buf[r.start:r.end]
+		if len(avail) == 0 {
+			if r.eof {
+				if accumulating && len(r.acc) > 0 {
+					s := string(r.acc)
+					clear(r.acc)
+					r.acc = r.acc[:0]
+					return s, true, nil
+				}
+				return "", false, nil
+			}
+			if err := r.fill(); err != nil {
+				return "", false, err
+			}
+			continue
+		}
+
+		for i, b := range avail {
+			if b == '\n' || b == '\r' {
+				lineBytes := avail[:i]
+				r.start += i + 1
+				if b == '\r' {
+					if r.start < r.end {
+						if r.buf[r.start] == '\n' {
+							r.start++
+						}
+					} else {
+						r.pendingCR = true
+					}
+				}
+				if !accumulating {
+					if len(lineBytes) > r.maxLine {
+						r.overflowed = true
+						return "", false, bufio.ErrTooLong
+					}
+					return string(lineBytes), true, nil
+				}
+				if len(r.acc)+len(lineBytes) > r.maxLine {
+					r.overflowed = true
+					return "", false, bufio.ErrTooLong
+				}
+				r.acc = append(r.acc, lineBytes...)
+				s := string(r.acc)
+				clear(r.acc)
+				r.acc = r.acc[:0]
+				return s, true, nil
+			}
+		}
+
+		if len(r.acc)+len(avail) > r.maxLine {
+			r.overflowed = true
+			return "", false, bufio.ErrTooLong
+		}
+		accumulating = true
+		r.acc = append(r.acc, avail...)
+		r.start = r.end
+		if r.eof {
+			s := string(r.acc)
+			clear(r.acc)
+			r.acc = r.acc[:0]
+			return s, true, nil
+		}
+		if err := r.fill(); err != nil {
+			return "", false, err
+		}
+	}
+}
+
 func streamEncryptedSSE(body io.Reader, ew *ehbp.DerivedResponseWriter, expectedModel string) (usageCounts, error) {
 	var usage usageCounts
-	scanner := bufio.NewScanner(body)
-	scanBuf := make([]byte, 0, 64*1024)
-	defer clear(scanBuf[:cap(scanBuf)])
-	scanner.Buffer(scanBuf, maxSSELineBytes)
-	// Split lines exactly as an SSE parser does (LF, CRLF or a bare CR) and
-	// drop a leading BOM, so the filter below sees the lines the client will.
-	scanner.Split(scanSSELines)
+	reader := newTEEStreamLineReader(body, maxSSELineBytes)
+	defer reader.Clear()
 
 	var eventBuf bytes.Buffer
 	defer func() {
@@ -894,8 +1043,14 @@ func streamEncryptedSSE(body io.Reader, ew *ehbp.DerivedResponseWriter, expected
 	}
 
 	firstLine := true
-	for scanner.Scan() {
-		line := scanner.Text()
+	for {
+		line, ok, readErr := reader.ReadLine()
+		if readErr != nil {
+			return usage, readErr
+		}
+		if !ok {
+			break
+		}
 		if firstLine {
 			line = strings.TrimPrefix(line, "\ufeff")
 			firstLine = false
@@ -922,9 +1077,6 @@ func streamEncryptedSSE(body io.Reader, ew *ehbp.DerivedResponseWriter, expected
 			}
 			continue
 		}
-	}
-	if err := scanner.Err(); err != nil {
-		return usage, err
 	}
 	if eventBuf.Len() > 0 {
 		if err := flushEvent(); err != nil {

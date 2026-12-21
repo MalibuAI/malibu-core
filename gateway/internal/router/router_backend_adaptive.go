@@ -1,7 +1,6 @@
 package router
 
 import (
-	"bufio"
 	"container/list"
 	"context"
 	"crypto/hmac"
@@ -1180,7 +1179,7 @@ type routedPreTokenProbeResult struct {
 	sawReasoningDelta bool
 	sawVisibleDelta   bool
 	sawFinishReason   bool
-	scanner           *bufio.Scanner
+	scanner           *streamLineReader
 	lr                *io.LimitedReader
 	ttft              time.Duration
 	isRateLimitError  bool
@@ -1211,8 +1210,7 @@ func probeRoutedSSEPreToken(
 
 	var res routedPreTokenProbeResult
 	res.lr = &io.LimitedReader{R: body, N: maxStreamBytes + 1}
-	res.scanner = bufio.NewScanner(res.lr)
-	res.scanner.Buffer(make([]byte, 0, 64*1024), routedMaxSSELineBytes)
+	res.scanner = newStreamLineReader(res.lr, routedMaxSSELineBytes)
 
 	var timedOut atomic.Bool
 	stopWatcher := make(chan struct{})
@@ -1374,7 +1372,16 @@ func probeRoutedSSEPreToken(
 		return false, nil
 	}
 
-	for res.scanner.Scan() {
+	var scanErr error
+	for {
+		rawLine, readErr := res.scanner.ReadLine()
+		if readErr != nil && readErr != io.EOF {
+			scanErr = readErr
+			break
+		}
+		if readErr == io.EOF && len(rawLine) == 0 {
+			break
+		}
 		if timedOut.Load() {
 			finishStopWatcher()
 			res.isTTFTTimeout = true
@@ -1388,7 +1395,7 @@ func probeRoutedSSEPreToken(
 			finishStopWatcher()
 			return res, errRoutedStreamByteCap
 		}
-		line := strings.TrimRight(res.scanner.Text(), "\r")
+		line := strings.TrimRight(string(rawLine), "\r\n")
 		if line == "" {
 			committed, fErr := flushPreTokenEvent()
 			if fErr != nil {
@@ -1398,6 +1405,9 @@ func probeRoutedSSEPreToken(
 			if committed {
 				return res, nil
 			}
+			if readErr == io.EOF {
+				break
+			}
 			continue
 		}
 		if strings.HasPrefix(line, ":") {
@@ -1405,6 +1415,9 @@ func probeRoutedSSEPreToken(
 			if commentBytes > maxPreTokenKeepaliveBytes {
 				finishStopWatcher()
 				return res, errRoutedPreTokenBufferOverflow
+			}
+			if readErr == io.EOF {
+				break
 			}
 			continue
 		}
@@ -1417,12 +1430,18 @@ func probeRoutedSSEPreToken(
 				return res, errRoutedPreTokenBufferOverflow
 			}
 			dataLines = append(dataLines, val)
+			if readErr == io.EOF {
+				break
+			}
 			continue
 		}
 		commentBytes += len(line) + 1
 		if commentBytes > maxPreTokenKeepaliveBytes {
 			finishStopWatcher()
 			return res, errRoutedPreTokenBufferOverflow
+		}
+		if readErr == io.EOF {
+			break
 		}
 	}
 
@@ -1434,7 +1453,7 @@ func probeRoutedSSEPreToken(
 	if upCtx != nil && upCtx.Err() != nil {
 		return res, upCtx.Err()
 	}
-	if scanErr := res.scanner.Err(); scanErr != nil {
+	if scanErr != nil {
 		return res, scanErr
 	}
 	if res.lr.N <= 0 {

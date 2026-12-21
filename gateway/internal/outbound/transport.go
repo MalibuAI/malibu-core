@@ -17,12 +17,12 @@ import (
 
 const (
 	// MaxIdleConnsPerHost bounds idle (kept-alive) connections per host.
-	// It matches the routed global slot cap, so a burst that fills every
-	// routed slot against one upstream can reuse its connections.
-	MaxIdleConnsPerHost = 64
+	// Sized above the routed global slot cap (256) so concurrent bursts
+	// against one upstream reuse kept-alive connections.
+	MaxIdleConnsPerHost = 512
 	// MaxIdleConns bounds idle connections across all hosts of one
 	// transport.
-	MaxIdleConns = 256
+	MaxIdleConns = 1024
 	// IdleConnTimeout closes a connection that stayed idle this long.
 	IdleConnTimeout = 90 * time.Second
 )

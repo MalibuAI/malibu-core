@@ -53,12 +53,12 @@ type Store struct {
 }
 
 const (
-	demandPruneBatchLimit = 1000
+	demandPruneBatchLimit = 2000
 	// demandPruneTruncatedCheckpointTimeout bounds the passive WAL
 	// checkpoint after a demand prune that used up its budget.
 	demandPruneTruncatedCheckpointTimeout = 250 * time.Millisecond
 	// pruneBatchPause separates the write batches of a retention prune.
-	pruneBatchPause      = 10 * time.Millisecond
+	pruneBatchPause      = 5 * time.Millisecond
 	demandUnknownModelID = "unknown_model_id"
 	demandInvalidModelID = "invalid_model_id"
 )
@@ -4240,7 +4240,21 @@ func (s *Store) EnsureDemoUsageEvent(ctx context.Context, event storage.DemoUsag
 	return err
 }
 
-func (s *Store) InsertDemandEvent(ctx context.Context, event storage.DemandEvent) error {
+const insertDemandEventSQL = `
+		INSERT INTO demand_events(
+			request_id, buyer_hash, traffic_class, requested_model, routed_model, provider_id,
+			pool_id, engine_class, stream, structured_output, tools_requested, max_output_tokens,
+			requested_prompt_tokens, requested_output_tokens, requested_total_tokens,
+			prompt_tokens, cached_prompt_tokens, completion_tokens, reasoning_tokens, total_tokens,
+			terminal_result, failure_reason, eligible_provider_exists, substituted,
+			queue_latency_ms, time_to_first_token_ms, provider_prefill_ms, provider_decode_ms,
+			output_tps_millitokens, total_latency_ms, created_at,
+			gw_first_reasoning_ms, gw_first_answer_ms, gw_output_tps_millitokens, streaming_mode, serving_engine,
+			provider_reported_queue_ms, provider_reported_first_token_ms, provider_reported_first_answer_ms, provider_reported_decode_ms,
+			served_path, served_rows)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+
+func buildDemandEventArgs(event storage.DemandEvent) ([]any, error) {
 	if event.CreatedAt.IsZero() {
 		event.CreatedAt = time.Now().UTC()
 	}
@@ -4251,43 +4265,43 @@ func (s *Store) InsertDemandEvent(ctx context.Context, event storage.DemandEvent
 		event.RequestedTotalTokens = event.RequestedPromptTokens + event.RequestedOutputTokens
 	}
 	if event.RequestID == "" {
-		return fmt.Errorf("demand request_id is required")
+		return nil, fmt.Errorf("demand request_id is required")
 	}
 	if event.RequestedModel == "" {
-		return fmt.Errorf("demand requested_model is required")
+		return nil, fmt.Errorf("demand requested_model is required")
 	}
 	if !validDemandModelID(event.RequestedModel) || (event.RoutedModel != "" && !validDemandModelID(event.RoutedModel)) {
-		return fmt.Errorf("demand model id is not recognized")
+		return nil, fmt.Errorf("demand model id is not recognized")
 	}
 	if event.ProviderID != "" && !validDemandProviderID(event.ProviderID) {
-		return fmt.Errorf("demand provider_id is not recognized")
+		return nil, fmt.Errorf("demand provider_id is not recognized")
 	}
 	if event.RequestedPromptTokens < 0 || event.RequestedOutputTokens < 0 || event.RequestedTotalTokens < 0 ||
 		event.PromptTokens < 0 || event.CachedPromptTokens < 0 || event.CompletionTokens < 0 || event.ReasoningTokens < 0 || event.TotalTokens < 0 {
-		return fmt.Errorf("demand token counts must be non-negative")
+		return nil, fmt.Errorf("demand token counts must be non-negative")
 	}
 	if event.RequestedPromptTokens > math.MaxInt64-event.RequestedOutputTokens {
-		return fmt.Errorf("demand requested token total overflows int64")
+		return nil, fmt.Errorf("demand requested token total overflows int64")
 	}
 	if event.RequestedTotalTokens != event.RequestedPromptTokens+event.RequestedOutputTokens {
-		return fmt.Errorf("demand requested_total_tokens does not match requested prompt plus output tokens")
+		return nil, fmt.Errorf("demand requested_total_tokens does not match requested prompt plus output tokens")
 	}
 	if event.PromptTokens > math.MaxInt64-event.CompletionTokens {
-		return fmt.Errorf("demand token total overflows int64")
+		return nil, fmt.Errorf("demand token total overflows int64")
 	}
 	if event.TotalTokens != event.PromptTokens+event.CompletionTokens {
-		return fmt.Errorf("demand total_tokens does not match prompt_tokens plus completion_tokens")
+		return nil, fmt.Errorf("demand total_tokens does not match prompt_tokens plus completion_tokens")
 	}
 	if event.CachedPromptTokens > event.PromptTokens {
-		return fmt.Errorf("demand cached_prompt_tokens exceeds prompt_tokens")
+		return nil, fmt.Errorf("demand cached_prompt_tokens exceeds prompt_tokens")
 	}
 	if event.ReasoningTokens > event.CompletionTokens {
-		return fmt.Errorf("demand reasoning_tokens exceeds completion_tokens")
+		return nil, fmt.Errorf("demand reasoning_tokens exceeds completion_tokens")
 	}
 	if event.MaxOutputTokens < 0 || event.QueueLatencyMs < 0 || event.TimeToFirstTokenMs < 0 ||
 		event.ProviderPrefillMs < 0 || event.ProviderDecodeMs < 0 ||
 		event.OutputTPSMilliTokens < 0 || event.TotalLatencyMs < 0 {
-		return fmt.Errorf("demand numeric fields must be non-negative")
+		return nil, fmt.Errorf("demand numeric fields must be non-negative")
 	}
 	if event.TrafficClass == "" {
 		event.TrafficClass = "unknown"
@@ -4296,10 +4310,10 @@ func (s *Store) InsertDemandEvent(ctx context.Context, event storage.DemandEvent
 		event.TerminalResult = "failure"
 	}
 	if !validDemandTerminalResult(event.TerminalResult) {
-		return fmt.Errorf("demand terminal_result is not recognized")
+		return nil, fmt.Errorf("demand terminal_result is not recognized")
 	}
 	if !validDemandFailureReason(event.FailureReason) {
-		return fmt.Errorf("demand failure_reason is not recognized")
+		return nil, fmt.Errorf("demand failure_reason is not recognized")
 	}
 	servingEngine := "unknown"
 	if slices.Contains(storage.DemandServingEngines, event.ServingEngine) {
@@ -4325,22 +4339,10 @@ func (s *Store) InsertDemandEvent(ctx context.Context, event storage.DemandEvent
 	}
 	for _, v := range []*int64{event.GatewayFirstReasoningMs, event.GatewayFirstAnswerMs, event.GatewayOutputTPSMilliTokens} {
 		if v != nil && *v < 0 {
-			return fmt.Errorf("demand serving telemetry must be non-negative")
+			return nil, fmt.Errorf("demand serving telemetry must be non-negative")
 		}
 	}
-	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO demand_events(
-			request_id, buyer_hash, traffic_class, requested_model, routed_model, provider_id,
-			pool_id, engine_class, stream, structured_output, tools_requested, max_output_tokens,
-			requested_prompt_tokens, requested_output_tokens, requested_total_tokens,
-			prompt_tokens, cached_prompt_tokens, completion_tokens, reasoning_tokens, total_tokens,
-			terminal_result, failure_reason, eligible_provider_exists, substituted,
-			queue_latency_ms, time_to_first_token_ms, provider_prefill_ms, provider_decode_ms,
-			output_tps_millitokens, total_latency_ms, created_at,
-			gw_first_reasoning_ms, gw_first_answer_ms, gw_output_tps_millitokens, streaming_mode, serving_engine,
-			provider_reported_queue_ms, provider_reported_first_token_ms, provider_reported_first_answer_ms, provider_reported_decode_ms,
-			served_path, served_rows)
-		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+	return []any{
 		event.RequestID, event.BuyerHash, event.TrafficClass, event.RequestedModel, event.RoutedModel, event.ProviderID,
 		event.PoolID, event.EngineClass, boolInt(event.Stream), boolInt(event.StructuredOutput), boolInt(event.ToolsRequested), event.MaxOutputTokens,
 		event.RequestedPromptTokens, event.RequestedOutputTokens, event.RequestedTotalTokens,
@@ -4352,8 +4354,59 @@ func (s *Store) InsertDemandEvent(ctx context.Context, event storage.DemandEvent
 		streamingMode, servingEngine,
 		nullableInt64(event.ProviderReportedQueueMs), nullableInt64(event.ProviderReportedFirstTokenMs),
 		nullableInt64(event.ProviderReportedFirstAnswerMs), nullableInt64(event.ProviderReportedDecodeMs),
-		servedPath, servedRows)
+		servedPath, servedRows,
+	}, nil
+}
+
+func (s *Store) InsertDemandEvent(ctx context.Context, event storage.DemandEvent) error {
+	args, err := buildDemandEventArgs(event)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx, insertDemandEventSQL, args...)
 	return err
+}
+
+// BatchInsertDemandEvents inserts a batch of demand telemetry events in a single
+// SQLite transaction. Invalid events are skipped so one malformed row cannot
+// drop the rest of the batch; validation errors are returned joined after the
+// valid rows commit.
+func (s *Store) BatchInsertDemandEvents(ctx context.Context, events []storage.DemandEvent) error {
+	if len(events) == 0 {
+		return nil
+	}
+	validArgs := make([][]any, 0, len(events))
+	var valErrs []error
+	for _, ev := range events {
+		args, err := buildDemandEventArgs(ev)
+		if err != nil {
+			valErrs = append(valErrs, err)
+			continue
+		}
+		validArgs = append(validArgs, args)
+	}
+	if len(validArgs) == 0 {
+		return errors.Join(valErrs...)
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	stmt, err := tx.PrepareContext(ctx, insertDemandEventSQL)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = stmt.Close() }()
+	for _, args := range validArgs {
+		if _, err := stmt.ExecContext(ctx, args...); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	return errors.Join(valErrs...)
 }
 
 func nullableInt64(v *int64) any {

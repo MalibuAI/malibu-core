@@ -252,11 +252,21 @@ OVERLAY_SERVICES = {"tee-router": "tee-router", "macprovider-gateway": "gateway"
 OVERLAY_EXEMPT_KEYS = {"networks", "security_opt"}
 
 TEE_ROUTER_LITERAL_ENV = {
+    "GOMEMLIMIT": "900MiB",
     "TEE_ROUTER_LISTEN": TEE_ROUTER_LISTEN,
     "TEE_ROUTER_BOUNDARY": "tee",
     "TEE_ROUTER_REQUIRE_EHBP": "true",
     "TEE_ROUTER_STRICT_ZDR": "true",
     "TEE_ROUTER_TDX_QUOTE_SOCKET": DSTACK_SOCKET,
+}
+NOFILE_ULIMIT_SERVICES = ("caddy", "gateway", "tee-router")
+EXPECTED_ULIMITS = {
+    name: (
+        {"core": {"soft": 0, "hard": 0}, "nofile": {"soft": 65536, "hard": 65536}}
+        if name in NOFILE_ULIMIT_SERVICES
+        else {"core": {"soft": 0, "hard": 0}}
+    )
+    for name in ALLOWED_KEYS
 }
 TEE_ROUTER_REF_ENV = {"TEE_ROUTER_UPSTREAM_URL", "TEE_ROUTER_UPSTREAM_API_KEY", "TEE_ROUTER_INBOUND_TOKEN"}
 TEE_ROUTER_HASH_ENV = {"TEE_ROUTER_CONFINEMENT_HASH", "TEE_ROUTER_BINARY_ZDR_PROOF_SHA256"}
@@ -343,7 +353,7 @@ DB_IMPORT_ENV = set(DB_IMPORT_OPTIONAL_ENV)
 # value cannot slip past a check that reads only part of a service. A
 # reviewed prod change updates the hash in the same PR:
 #   python3 scripts/check_tee_compose.py --print-expected prod-hash
-PROD_CANONICAL_SHA256 = "2091ac4878b9f92b748e0e5d2d470480d876ad6806e648db9bfed1c352bd23a0"
+PROD_CANONICAL_SHA256 = "f1fa717f1b9ece3c2c836444a03e792308966a26f89cd922059d06d516032e6f"
 PROD_SEALED_ONLY_LINES = "features:\n  ehbp:\n    tee_sealed_only: true\n"
 PRELAUNCH_BEGIN = "cat >\"$malibu_tmp\" <<'MALIBU_SECCOMP_PROFILE_EOF' || malibu_fail \"write $malibu_tmp\"\n"
 PRELAUNCH_END = "\nMALIBU_SECCOMP_PROFILE_EOF\n"
@@ -812,8 +822,8 @@ def check(
         pids = svc.get("pids_limit")
         if not isinstance(pids, int) or isinstance(pids, bool) or not 0 < pids <= 512:
             errors.append(f"{name}: pids_limit must be an integer in 1..512")
-        if svc.get("ulimits") != {"core": {"soft": 0, "hard": 0}}:
-            errors.append(f"{name}: ulimits must be exactly core 0/0")
+        if svc.get("ulimits") != EXPECTED_ULIMITS[name]:
+            errors.append(f"{name}: ulimits must be exactly {EXPECTED_ULIMITS[name]}")
         if svc.get("logging") != {"driver": "none"}:
             errors.append(f"{name}: logging must be exactly driver none")
         if svc.get("restart", "unless-stopped") != EXPECTED_RESTART.get(name, "unless-stopped"):
@@ -1509,6 +1519,9 @@ services:
       core:
         soft: 0
         hard: 0
+      nofile:
+        soft: 65536
+        hard: 65536
     security_opt:
       - no-new-privileges:true
     tmpfs:
@@ -1560,6 +1573,9 @@ services:
       core:
         soft: 0
         hard: 0
+      nofile:
+        soft: 65536
+        hard: 65536
     # Docker's default seccomp profile. gateway-tee.seccomp.json is the
     # tee-router profile; it omits syscalls that SQLite and the settlement
     # journal use (README "Hardening").
@@ -1627,6 +1643,7 @@ services:
     network_mode: service:netns
     stop_grace_period: 75s
     environment:
+      GOMEMLIMIT: "900MiB"
       TEE_ROUTER_LISTEN: 127.0.0.1:18443
       TEE_ROUTER_UPSTREAM_URL: ${TEE_ROUTER_UPSTREAM_URL:?required}
       TEE_ROUTER_UPSTREAM_API_KEY: ${TEE_ROUTER_UPSTREAM_API_KEY:?required}
@@ -1656,6 +1673,9 @@ services:
       core:
         soft: 0
         hard: 0
+      nofile:
+        soft: 65536
+        hard: 65536
     security_opt:
       - no-new-privileges:true
       - seccomp:/dstack/malibu-confinement/gateway-tee.seccomp.json
@@ -2059,6 +2079,8 @@ def check_prod(
             errors.append(f"docker-compose.prod.yaml: {name}: ipc must be 'private'")
         if svc.get("logging") != {"driver": "none"}:
             errors.append(f"docker-compose.prod.yaml: {name}: logging must be {{driver: none}}")
+        if svc.get("ulimits") != EXPECTED_ULIMITS[name]:
+            errors.append(f"docker-compose.prod.yaml: {name}: ulimits must be exactly {EXPECTED_ULIMITS[name]}")
         sec = svc.get("security_opt") or []
         if NNP not in sec:
             errors.append(f"docker-compose.prod.yaml: {name}: security_opt must include {NNP}")

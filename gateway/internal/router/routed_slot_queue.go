@@ -92,7 +92,7 @@ const (
 	routedSlotQueueMaxDepthCap = 512
 	// routedSlotQueuePerKeyWaiters bounds one account's waiters, so no single
 	// account can fill the queue.
-	routedSlotQueuePerKeyWaiters = 2
+	routedSlotQueuePerKeyWaiters = 8
 	// routedSlotQueueMaxBytes bounds the request bodies queued requests keep
 	// in memory while they wait.
 	routedSlotQueueMaxBytes = 256 << 20

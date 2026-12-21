@@ -1480,13 +1480,13 @@ func TestNewPrunesExpiredDemandTelemetry(t *testing.T) {
 	now := fixedNow()
 	if err := store.InsertDemandEvent(context.Background(), storage.DemandEvent{
 		RequestID: "old", BuyerHash: "buyer_old", TrafficClass: "paid", RequestedModel: "llama",
-		TerminalResult: "success", CreatedAt: now.Add(-15 * 24 * time.Hour),
+		TerminalResult: "success", CreatedAt: now.Add(-4 * 24 * time.Hour),
 	}); err != nil {
 		t.Fatalf("InsertDemandEvent old: %v", err)
 	}
 	if err := store.InsertDemandEvent(context.Background(), storage.DemandEvent{
 		RequestID: "keep", BuyerHash: "buyer_keep", TrafficClass: "paid", RequestedModel: "llama",
-		TerminalResult: "success", CreatedAt: now.Add(-13 * 24 * time.Hour),
+		TerminalResult: "success", CreatedAt: now.Add(-2 * 24 * time.Hour),
 	}); err != nil {
 		t.Fatalf("InsertDemandEvent keep: %v", err)
 	}
@@ -1535,7 +1535,7 @@ func TestDemandTelemetryRetentionPrunerRunsWithoutRestart(t *testing.T) {
 	t.Cleanup(srv.stopDemandTelemetryRetentionPruner)
 	if err := store.InsertDemandEvent(context.Background(), storage.DemandEvent{
 		RequestID: "event_becomes_old", BuyerHash: "buyer_old", TrafficClass: "paid", RequestedModel: "llama",
-		TerminalResult: "success", CreatedAt: now.Add(-13 * 24 * time.Hour),
+		TerminalResult: "success", CreatedAt: now.Add(-2 * 24 * time.Hour),
 	}); err != nil {
 		t.Fatalf("InsertDemandEvent: %v", err)
 	}
@@ -8270,7 +8270,12 @@ func newTestHarnessConfig(t *testing.T, oauth auth.OAuthProvider, mutate func(*c
 		}
 	})
 	allOpts := append([]Option{WithNow(fixedNow)}, opts...)
-	return New(cfg, store, oauth, allOpts...).Handler(), store, cfg.Storage.DBPath, cfg
+	srv := New(cfg, store, oauth, allOpts...)
+	t.Cleanup(func() {
+		srv.StopBackgroundLoops()
+		srv.DrainDemandTelemetry(context.Background())
+	})
+	return srv.Handler(), store, cfg.Storage.DBPath, cfg
 }
 
 func createAccountAndKey(t *testing.T, store *sqlite.Store, cfg config.Config, accountID string) string {

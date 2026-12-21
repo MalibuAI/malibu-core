@@ -9,6 +9,8 @@ import (
 	"encoding/json"
 	"log/slog"
 	"net/http"
+	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -18,9 +20,20 @@ import (
 )
 
 const (
-	demandTelemetryRetention = 14 * 24 * time.Hour
-	demandUnknownModelID     = "unknown_model_id"
-	demandInvalidModelID     = "invalid_model_id"
+	envDemandTelemetryRetentionHours = "MACPROVIDER_GATEWAY_DEMAND_RETENTION_HOURS"
+	demandTelemetryRetention         = 3 * 24 * time.Hour
+	demandTelemetryMinRetentionHours = 1
+	demandTelemetryMaxRetentionHours = 14 * 24
+	demandUnknownModelID             = "unknown_model_id"
+	demandInvalidModelID             = "invalid_model_id"
+
+	// Bounded async demand telemetry queue and batch flusher parameters.
+	// When full, events are dropped with a counter rather than stalling
+	// inference on SQLite writes.
+	demandQueueCapacity      = 4096
+	demandBatchMaxSize       = 256
+	demandBatchFlushInterval = 250 * time.Millisecond
+	demandBatchInsertTimeout = 2 * time.Second
 )
 
 var demandTelemetryPruneInterval = time.Hour
@@ -30,9 +43,55 @@ var demandTelemetryPruneInterval = time.Hour
 // remainder carries over to the next pass. The startup pass runs inline in
 // NewServer, so it keeps the shorter budget.
 const (
-	demandTelemetryPruneBudget        = 10 * time.Second
+	demandTelemetryPruneBudget        = 30 * time.Second
 	demandTelemetryStartupPruneBudget = 2 * time.Second
 )
+
+type demandEventBatchInserter interface {
+	BatchInsertDemandEvents(ctx context.Context, events []storage.DemandEvent) error
+}
+
+// WithDemandTelemetryRetention overrides how long raw demand_events rows are
+// kept (defaults to 3 days, or MACPROVIDER_GATEWAY_DEMAND_RETENTION_HOURS).
+func WithDemandTelemetryRetention(d time.Duration) Option {
+	return func(s *Server) {
+		if d > 0 {
+			s.demandRetention = d
+		}
+	}
+}
+
+func resolveDemandTelemetryRetention(configured time.Duration) time.Duration {
+	if configured > 0 {
+		return configured
+	}
+	if raw := strings.TrimSpace(os.Getenv(envDemandTelemetryRetentionHours)); raw != "" {
+		if hours, err := strconv.Atoi(raw); err == nil && hours >= demandTelemetryMinRetentionHours && hours <= demandTelemetryMaxRetentionHours {
+			return time.Duration(hours) * time.Hour
+		}
+		slog.Warn("ignoring invalid demand telemetry retention hours env; using default",
+			"env", envDemandTelemetryRetentionHours,
+			"value", raw,
+			"default_hours", int(demandTelemetryRetention.Hours()))
+	}
+	return demandTelemetryRetention
+}
+
+func (s *Server) demandRetentionWindow() time.Duration {
+	if s != nil && s.demandRetention > 0 {
+		return s.demandRetention
+	}
+	return demandTelemetryRetention
+}
+
+// DemandTelemetryDropped returns how many demand telemetry events were dropped
+// because the async queue was full or already closed during shutdown.
+func (s *Server) DemandTelemetryDropped() uint64 {
+	if s == nil {
+		return 0
+	}
+	return s.demandDroppedTotal.Load()
+}
 
 type demandTelemetryContextKey struct{}
 
@@ -495,32 +554,187 @@ func (s *Server) flushDemandTelemetry(r *http.Request, state *demandTelemetrySta
 	if !ok {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+	s.enqueueDemandEvent(r, event)
+}
+
+func (s *Server) enqueueDemandEvent(r *http.Request, event storage.DemandEvent) {
+	s.demandQueueMu.RLock()
+	ch := s.demandQueue
+	closed := s.demandQueueClosed
+	if ch == nil || closed {
+		s.demandQueueMu.RUnlock()
+		if ch == nil && s.store != nil {
+			// Direct fallback only for unit tests that construct &Server{}
+			// without calling New().
+			ctx, cancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+			defer cancel()
+			if err := s.store.InsertDemandEvent(ctx, event); err != nil {
+				slog.Error("gateway demand telemetry insert failed",
+					"request_id", requestID(r),
+					"terminal_result", event.TerminalResult,
+					"failure_reason", event.FailureReason,
+					"error", err)
+			}
+			return
+		}
+		s.demandDroppedTotal.Add(1)
+		return
+	}
+	select {
+	case ch <- event:
+		s.demandQueueMu.RUnlock()
+	default:
+		s.demandQueueMu.RUnlock()
+		dropped := s.demandDroppedTotal.Add(1)
+		if dropped == 1 || dropped%1000 == 0 {
+			slog.Warn("gateway demand telemetry queue full; dropping event",
+				"dropped_total", dropped,
+				"queue_cap", cap(ch))
+		}
+	}
+}
+
+func (s *Server) startDemandTelemetryWriter() {
+	s.demandQueueMu.Lock()
+	if s.demandQueue != nil {
+		s.demandQueueMu.Unlock()
+		return
+	}
+	ch := make(chan storage.DemandEvent, demandQueueCapacity)
+	s.demandQueue = ch
+	s.demandQueueClosed = false
+	s.demandQueueWG.Add(1)
+	s.demandQueueMu.Unlock()
+
+	go s.runDemandTelemetryWriter(ch)
+}
+
+func (s *Server) runDemandTelemetryWriter(ch <-chan storage.DemandEvent) {
+	defer s.demandQueueWG.Done()
+	batch := make([]storage.DemandEvent, 0, demandBatchMaxSize)
+	timer := time.NewTimer(demandBatchFlushInterval)
+	if !timer.Stop() {
+		select {
+		case <-timer.C:
+		default:
+		}
+	}
+	timerActive := false
+	stopTimer := func() {
+		if !timerActive {
+			return
+		}
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		timerActive = false
+	}
+	defer stopTimer()
+
+	flush := func() {
+		if len(batch) == 0 {
+			return
+		}
+		s.flushDemandBatch(batch)
+		batch = batch[:0]
+		stopTimer()
+	}
+
+	for {
+		var timerCh <-chan time.Time
+		if timerActive {
+			timerCh = timer.C
+		}
+		select {
+		case ev, ok := <-ch:
+			if !ok {
+				flush()
+				return
+			}
+			batch = append(batch, ev)
+			if len(batch) >= demandBatchMaxSize {
+				flush()
+			} else if !timerActive {
+				timer.Reset(demandBatchFlushInterval)
+				timerActive = true
+			}
+		case <-timerCh:
+			timerActive = false
+			flush()
+		}
+	}
+}
+
+func (s *Server) flushDemandBatch(batch []storage.DemandEvent) {
+	if len(batch) == 0 || s.store == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), demandBatchInsertTimeout)
 	defer cancel()
-	if err := s.store.InsertDemandEvent(ctx, event); err != nil {
-		slog.Error("gateway demand telemetry insert failed",
-			"request_id", requestID(r),
-			"terminal_result", event.TerminalResult,
-			"failure_reason", event.FailureReason,
-			"error", err)
+	if bi, ok := s.store.(demandEventBatchInserter); ok {
+		if err := bi.BatchInsertDemandEvents(ctx, batch); err != nil {
+			slog.Error("gateway demand telemetry batch insert failed",
+				"batch_size", len(batch),
+				"error", err)
+		}
+		return
+	}
+	for _, ev := range batch {
+		if err := s.store.InsertDemandEvent(ctx, ev); err != nil {
+			slog.Error("gateway demand telemetry insert failed",
+				"request_id", ev.RequestID,
+				"terminal_result", ev.TerminalResult,
+				"failure_reason", ev.FailureReason,
+				"error", err)
+		}
+	}
+}
+
+// DrainDemandTelemetry closes the async demand telemetry queue and waits up to
+// ctx for buffered events to flush cleanly to SQLite during shutdown.
+func (s *Server) DrainDemandTelemetry(ctx context.Context) {
+	if s == nil {
+		return
+	}
+	s.demandQueueMu.Lock()
+	if s.demandQueue == nil || s.demandQueueClosed {
+		s.demandQueueMu.Unlock()
+		return
+	}
+	s.demandQueueClosed = true
+	close(s.demandQueue)
+	s.demandQueueMu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.demandQueueWG.Wait()
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
 	}
 }
 
 func (s *Server) pruneDemandTelemetryRetention(ctx context.Context, budget time.Duration) {
-	cutoff := s.now().Add(-demandTelemetryRetention)
+	retention := s.demandRetentionWindow()
+	cutoff := s.now().Add(-retention)
 	pruneCtx, cancel := context.WithTimeout(ctx, budget)
 	deleted, err := s.store.PruneDemandEvents(pruneCtx, cutoff)
 	truncated := pruneCtx.Err() != nil
 	cancel()
 	if err != nil {
 		slog.Warn("gateway demand telemetry retention prune failed",
-			"retention_hours", int(demandTelemetryRetention.Hours()),
+			"retention_hours", int(retention.Hours()),
 			"error", err)
 	} else if deleted > 0 {
 		slog.Info("gateway demand telemetry retention pruned",
 			"rows_deleted", deleted,
 			"budget_exhausted", truncated,
-			"retention_hours", int(demandTelemetryRetention.Hours()))
+			"retention_hours", int(retention.Hours()))
 	}
 	var swarmDeletedTotal int64
 	for batch := 0; batch < 4; batch++ {
@@ -529,7 +743,7 @@ func (s *Server) pruneDemandTelemetryRetention(ctx context.Context, budget time.
 		swarmCancel()
 		if swarmErr != nil {
 			slog.Warn("gateway swarm usage retention prune failed",
-				"retention_hours", int(demandTelemetryRetention.Hours()),
+				"retention_hours", int(retention.Hours()),
 				"error", swarmErr)
 			break
 		}
@@ -541,7 +755,7 @@ func (s *Server) pruneDemandTelemetryRetention(ctx context.Context, budget time.
 	if swarmDeletedTotal > 0 {
 		slog.Info("gateway swarm usage retention pruned",
 			"rows_deleted", swarmDeletedTotal,
-			"retention_hours", int(demandTelemetryRetention.Hours()))
+			"retention_hours", int(retention.Hours()))
 	}
 }
 

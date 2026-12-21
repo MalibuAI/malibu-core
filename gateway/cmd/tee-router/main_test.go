@@ -677,3 +677,53 @@ func TestFirstHostedToolClientAllowlist(t *testing.T) {
 		}
 	}
 }
+
+func TestTEEStreamLineReader(t *testing.T) {
+	// Boundary-split CRLF across the 16 KiB initial buffer, bare CR, LF, and long line.
+	longPrefix := strings.Repeat("a", teeStreamReaderInitialBytes-1)
+	input := longPrefix + "\r\nsecond\rthird\n" + strings.Repeat("b", teeStreamReaderInitialBytes+500) + "\nfinal"
+	r := newTEEStreamLineReader(strings.NewReader(input), maxSSELineBytes)
+	defer r.Clear()
+
+	want := []string{
+		longPrefix,
+		"second",
+		"third",
+		strings.Repeat("b", teeStreamReaderInitialBytes+500),
+		"final",
+	}
+	var got []string
+	for {
+		line, ok, err := r.ReadLine()
+		if err != nil {
+			t.Fatalf("ReadLine err: %v", err)
+		}
+		if !ok {
+			break
+		}
+		got = append(got, line)
+	}
+	if len(got) != len(want) {
+		t.Fatalf("got %d lines, want %d", len(got), len(want))
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("line %d len=%d want len=%d", i, len(got[i]), len(want[i]))
+		}
+	}
+
+	// Oversized line returns bufio.ErrTooLong and stays sticky.
+	over := newTEEStreamLineReader(strings.NewReader(strings.Repeat("x", 128)+"\n"), 64)
+	if _, _, err := over.ReadLine(); !errors.Is(err, bufio.ErrTooLong) {
+		t.Fatalf("oversize err = %v, want ErrTooLong", err)
+	}
+	if _, _, err := over.ReadLine(); !errors.Is(err, bufio.ErrTooLong) {
+		t.Fatalf("sticky oversize err = %v, want ErrTooLong", err)
+	}
+	over.Clear()
+	for i, b := range over.buf {
+		if b != 0 {
+			t.Fatalf("Clear() left non-zero byte at %d", i)
+		}
+	}
+}

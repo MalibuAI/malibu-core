@@ -249,6 +249,11 @@ func (s *Store) RecoverLedger(ctx context.Context, in RecoverInput) (retErr erro
 	return nil
 }
 
+// newRecoveryWriteContext bounds a write-phase operation to at most
+// recoverLedgerBatchBudget and at least 1s before leaseExpiresAt. When <=1s
+// remains it returns ErrRecoveryInProgress without running markRecoveryRunFailed:
+// letting the <=1s lease expire is strictly faster than retrying a ~6.3s
+// cleanup UPDATE against a contended DB.
 func newRecoveryWriteContext(parent context.Context, leaseExpiresAt time.Time) (context.Context, context.CancelFunc, error) {
 	budget := recoverLedgerBatchBudget
 	if !leaseExpiresAt.IsZero() {
@@ -1870,6 +1875,8 @@ func memberContractMismatch(input HotPathInput, isMemberRow, usesCachedDiscount 
 	return !recoveryRateContractMatches(input, promptRate, completionRate)
 }
 
+// verifiedReceiptExpectedCreditTx preserves the *sql.Tx signature used by
+// relay_blind_settlement_money_test.go while sharing the queryer helper.
 func verifiedReceiptExpectedCreditTx(ctx context.Context, tx *sql.Tx, requestCreditID int64, input HotPathInput, cached, ceiling sql.NullInt64, promptRate, completionRate, multiplier, share int64, faultFlag string, memberRate *RateCardEntry) (BilledRow, bool, error) {
 	return verifiedReceiptExpectedCreditQueryer(ctx, tx, requestCreditID, input, cached, ceiling, promptRate, completionRate, multiplier, share, faultFlag, memberRate)
 }

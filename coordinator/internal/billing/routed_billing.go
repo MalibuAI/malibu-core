@@ -807,7 +807,7 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 		}
 
 		if chosenFunding == RoutedFundingPrepaid && !unlimitedApplied {
-			if wsPrompt, wsCompletion, wsCacheHit, ok, err := wholesaleRateOverrideTx(ctx, conn, in.AccountID, in.NormalizedModel, in.Now); err != nil {
+			if mp, ok, err := s.memberPricingTx(ctx, conn, in.AccountID, in.NormalizedModel, in.Now); err != nil {
 				return err
 			} else if ok {
 				baseRate := RateCardEntry{
@@ -815,7 +815,7 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 					CompletionCreditsPerMtok: in.CompletionRateMtok,
 				}
 				baseRate.SetPromptCacheHitCreditsPerMtok(effectiveCacheRate)
-				if chosenRate, chosenMult, applied := applyWholesaleRateOverride(baseRate, in.GlobalMultiplierPPM, wsPrompt, wsCompletion, wsCacheHit); applied {
+				if chosenRate, chosenMult, applied := applyMemberPricing(baseRate, in.GlobalMultiplierPPM, mp); applied {
 					var wsTextBound int64
 					if in.MaxPromptTokens > 0 || in.MaxOutputTokens > 0 {
 						var err error
@@ -1452,12 +1452,12 @@ func (s *Store) lateAdmitRoutedHold(ctx context.Context, in RoutedLateAdmission)
 		promptRate, cacheRate := in.PromptRatePerMtok, effectiveRoutedCacheRate(in.PromptRatePerMtok, in.PromptCacheHitRatePerMtok)
 		completionRate, multiplierPPM := in.CompletionRateMtok, in.GlobalMultiplierPPM
 		wholesaleApplied := false
-		if wsPrompt, wsCompletion, wsCacheHit, ok, err := wholesaleRateOverrideTx(ctx, conn, in.AccountID, in.NormalizedModel, in.Now); err != nil {
+		if mp, ok, err := s.memberPricingTx(ctx, conn, in.AccountID, in.NormalizedModel, in.Now); err != nil {
 			return err
 		} else if ok {
 			baseRate := RateCardEntry{PromptCreditsPerMtok: promptRate, CompletionCreditsPerMtok: completionRate}
 			baseRate.SetPromptCacheHitCreditsPerMtok(cacheRate)
-			if chosenRate, chosenMult, applied := applyWholesaleRateOverride(baseRate, multiplierPPM, wsPrompt, wsCompletion, wsCacheHit); applied {
+			if chosenRate, chosenMult, applied := applyMemberPricing(baseRate, multiplierPPM, mp); applied {
 				// The bound stays min(offline bound, cap): wholesale rates
 				// are lower, so close charges within it.
 				promptRate = chosenRate.PromptCreditsPerMtok

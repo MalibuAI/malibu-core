@@ -92,6 +92,18 @@ BEFORE UPDATE ON promo_credit_clawback_reversals BEGIN SELECT RAISE(ABORT, 'prom
 CREATE TRIGGER IF NOT EXISTS promo_credit_clawback_reversals_no_delete
 BEFORE DELETE ON promo_credit_clawback_reversals BEGIN SELECT RAISE(ABORT, 'promo_credit_clawback_reversals is append-only'); END;
 
+CREATE TABLE IF NOT EXISTS promo_dispute_clawback_settlements (
+    clawback_id INTEGER PRIMARY KEY REFERENCES promo_credit_clawbacks(id),
+    payment_intent_id TEXT NOT NULL,
+    settled_by_dispute_id TEXT NOT NULL,
+    settled_at_utc TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_promo_dispute_cb_settle_pi ON promo_dispute_clawback_settlements(payment_intent_id);
+CREATE TRIGGER IF NOT EXISTS promo_dispute_clawback_settlements_no_update
+BEFORE UPDATE ON promo_dispute_clawback_settlements BEGIN SELECT RAISE(ABORT, 'promo_dispute_clawback_settlements is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS promo_dispute_clawback_settlements_no_delete
+BEFORE DELETE ON promo_dispute_clawback_settlements BEGIN SELECT RAISE(ABORT, 'promo_dispute_clawback_settlements is append-only'); END;
+
 CREATE INDEX IF NOT EXISTS idx_promo_redemptions_fp_code_all ON promo_redemptions(promo_code, card_fingerprint) WHERE card_fingerprint <> '' AND status IN ('reserved','redeemed','voided','clawed_back');
 `
 
@@ -1005,7 +1017,12 @@ SELECT c.id,
        MAX(c.charged_to_owed_credits - COALESCE(SUM(r.restored_owed_credits), 0), 0)
   FROM promo_credit_clawbacks c
   LEFT JOIN promo_credit_clawback_reversals r ON r.clawback_id = c.id
- WHERE c.payment_intent_id = ? AND c.reason = 'stripe_dispute'
+ WHERE c.payment_intent_id = ?
+   AND c.reason = 'stripe_dispute'
+   AND NOT EXISTS (
+       SELECT 1 FROM promo_dispute_clawback_settlements s
+        WHERE s.clawback_id = c.id
+   )
  GROUP BY c.id
 HAVING MAX(c.clawed_back_promo_credits - COALESCE(SUM(r.restored_promo_credits), 0), 0) > 0
     OR MAX(c.charged_to_owed_credits - COALESCE(SUM(r.restored_owed_credits), 0), 0) > 0
@@ -1090,6 +1107,35 @@ UPDATE prepaid_stripe_customers
 		if _, err := conn.ExecContext(ctx, `UPDATE promo_redemptions SET status = 'redeemed', updated_at_utc = ? WHERE source_ref = ? AND rail = 'stripe_card' AND applies_to = 'payg_topup'`, nowStr, piID); err != nil {
 			return fmt.Errorf("promo dispute won: mark redeemed: %w", err)
 		}
+	}
+	return nil
+}
+
+// markStripeDisputePromoClawbacksSettledTx appends settlement markers for
+// stripe_dispute promo clawbacks on paymentIntentID once they are permanently
+// adjudicated (either a dispute was lost, or a won/warning_closed dispute left
+// no open disputes on the PI). Because promo_credit_clawbacks is append-only,
+// this prevents future disputes on the same PI from re-treating settled promo
+// debt as tentative or re-reversing it.
+func markStripeDisputePromoClawbacksSettledTx(ctx context.Context, conn *sql.Conn, paymentIntentID, disputeID, stamp string, requireNoOpen bool) error {
+	query := `
+INSERT OR IGNORE INTO promo_dispute_clawback_settlements (
+    clawback_id, payment_intent_id, settled_by_dispute_id, settled_at_utc
+)
+SELECT c.id, c.payment_intent_id, ?, ?
+  FROM promo_credit_clawbacks c
+ WHERE c.payment_intent_id = ?
+   AND c.reason = 'stripe_dispute'`
+	if requireNoOpen {
+		query += `
+   AND NOT EXISTS (
+       SELECT 1 FROM prepaid_stripe_disputes d
+        WHERE d.payment_intent_id = c.payment_intent_id
+          AND d.status = 'open'
+   )`
+	}
+	if _, err := conn.ExecContext(ctx, query, disputeID, stamp, paymentIntentID); err != nil {
+		return fmt.Errorf("promo dispute: mark clawbacks settled: %w", err)
 	}
 	return nil
 }

@@ -639,12 +639,14 @@ SELECT rl.id, rl.ts_utc, rl.request_id, rl.account_id, rl.model, rl.provider_ass
 			ProviderID:   providerID,
 		}
 		rateEntry := RateFor(rewards.RateCard, model)
+		isPool := false
 		poolManifestBillable := true
 		// fenceHeld records that this transaction already read the pool
 		// fence for the attempt, so the loopback rule below does not read it
 		// again (one fence read per attempt in the writer transaction).
 		fenceHeld := false
 		if poolRoute, poolRouteHash, isPoolRoute := recoveredPoolManifestRouteTx(ctx, tx, attemptID); isPoolRoute || poolmanifest.IsPoolModelID(model) {
+			isPool = true
 			poolManifestBillable = false
 			rateEntry = RateCardEntry{}
 			if isPoolRoute {
@@ -686,6 +688,8 @@ SELECT rl.id, rl.ts_utc, rl.request_id, rl.account_id, rl.model, rl.provider_ass
 			EffectivePrivacyOutcome:      privacyOutcome,
 			PositiveVerificationExcluded: positiveVerificationExcluded == 1,
 			RewardsExcluded:              rewardsExcluded == 1,
+			PoolManifestRoute:            isPool,
+			LongContextPrefillTiers:      s.LongContextPrefillTiers(),
 		}
 		result := ComputeCreditsWithCache(pp, cachedP, cp, ep, usageFor(errorCode.String, ep), FaultNone, input.RateEntry, multiplier, share)
 		// SPEC-005 v0.3.3 / SPEC-002 v1.5.2 (issue #168): the v0.3.1
@@ -735,6 +739,25 @@ SELECT rl.id, rl.ts_utc, rl.request_id, rl.account_id, rl.model, rl.provider_ass
 			}
 			quarantined++
 			continue
+		}
+		if !isPool && accountID.Valid && strings.TrimSpace(accountID.String) != "" {
+			if mp, ok, err := s.memberPricingTx(ctx, tx, strings.TrimSpace(accountID.String), NormalizeModelKey(model), ts); err != nil {
+				return recoveryStats{}, err
+			} else if ok {
+				if chosenRate, chosenMult, applied := applyMemberPricing(input.RateEntry, input.MultiplierPPM, mp); applied {
+					input.RateEntry = chosenRate
+					input.MultiplierPPM = chosenMult
+					input.MemberPricingApplied = true
+					input.PrefillMultiplierPPM = globalMultiplierDenom
+					if pp != nil && len(input.LongContextPrefillTiers) > 0 {
+						if mult := ResolveLongContextPrefillMultiplierPPM(*pp, input.LongContextPrefillTiers); mult > globalMultiplierDenom {
+							input.PrefillMultiplierPPM = mult
+							input.RateEntry = ApplyLongContextPrefillTier(input.RateEntry, *pp, input.LongContextPrefillTiers)
+						}
+					}
+					result = ComputeCreditsWithCache(pp, cachedP, cp, ep, usageFor(errorCode.String, ep), FaultNone, input.RateEntry, input.MultiplierPPM, share)
+				}
+			}
 		}
 		id, err := insertRequestCreditTx(ctx, tx, input, result, in.Source, now, false, "")
 		if err != nil {
@@ -1197,16 +1220,20 @@ func reconcileExistingCreditTx(ctx context.Context, tx *sql.Tx, input HotPathInp
 	var id, gross, providerCredits, promptRate, completionRate, multiplier, share int64
 	var usageSource, faultFlag, policyMode string
 	var cached, estimated sql.NullInt64
-	var quarantined, settled int
-	var settlementID sql.NullInt64
+	var quarantined, settled, memberApplied int
+	var settlementID, rowCacheRate sql.NullInt64
+	var prefillMultPPM int64
 	err := tx.QueryRowContext(ctx, `
 SELECT id, gross_credits, provider_credits, usage_source, cached_prompt_tokens, estimated_completion_tokens,
        prompt_rate_per_mtok, completion_rate_per_mtok, global_multiplier_ppm,
        provider_share_bps, fault_flag, quarantined, settled, settlement_id,
-       COALESCE(settlement_policy_mode, 'legacy')
+       COALESCE(settlement_policy_mode, 'legacy'),
+       COALESCE(member_pricing_applied, 0),
+       prompt_cache_hit_rate_per_mtok,
+       COALESCE(prefill_multiplier_ppm, 1000000)
   FROM ledger_request_credits
  WHERE request_id = ? AND attempt_n = ? AND provider_id = ?
- LIMIT 1`, input.RequestID, input.AttemptN, input.ProviderID).Scan(&id, &gross, &providerCredits, &usageSource, &cached, &estimated, &promptRate, &completionRate, &multiplier, &share, &faultFlag, &quarantined, &settled, &settlementID, &policyMode)
+ LIMIT 1`, input.RequestID, input.AttemptN, input.ProviderID).Scan(&id, &gross, &providerCredits, &usageSource, &cached, &estimated, &promptRate, &completionRate, &multiplier, &share, &faultFlag, &quarantined, &settled, &settlementID, &policyMode, &memberApplied, &rowCacheRate, &prefillMultPPM)
 	if err == sql.ErrNoRows {
 		return 0, 0, false, false, nil
 	}
@@ -1216,11 +1243,24 @@ SELECT id, gross_credits, provider_credits, usage_source, cached_prompt_tokens, 
 	if quarantined == 1 {
 		return 0, 0, true, false, nil
 	}
+	isMemberRow := memberApplied == 1 && !input.PoolManifestRoute && !poolmanifest.IsPoolModelID(input.Model)
 	summaryExpected := expected
 	rowRecomputed := expected
 	recomputeRateEntry := input.RateEntry
+	recomputeMultiplier := input.MultiplierPPM
+	var receiptMemberRate *RateCardEntry
 	usesCachedDiscount := cached.Valid && cached.Int64 > 0
-	if !usesCachedDiscount {
+	if isMemberRow {
+		recomputeRateEntry = RateCardEntry{
+			PromptCreditsPerMtok:     promptRate,
+			CompletionCreditsPerMtok: completionRate,
+		}
+		if rowCacheRate.Valid {
+			recomputeRateEntry.SetPromptCacheHitCreditsPerMtok(rowCacheRate.Int64)
+		}
+		recomputeMultiplier = multiplier
+		receiptMemberRate = &recomputeRateEntry
+	} else if !usesCachedDiscount {
 		recomputeRateEntry = RateCardEntry{
 			PromptCreditsPerMtok:     promptRate,
 			CompletionCreditsPerMtok: completionRate,
@@ -1228,25 +1268,27 @@ SELECT id, gross_credits, provider_credits, usage_source, cached_prompt_tokens, 
 	}
 	allowByteEstimated := usageSource == UsageByteEstimated && input.CompletionTokens == nil && estimated.Valid
 	if allowByteEstimated {
-		summaryExpected = ComputeCreditsWithCache(input.PromptTokens, input.CachedPromptTokens, input.CompletionTokens, intPtrFromNull(estimated), usageSource, faultFlag, input.RateEntry, input.MultiplierPPM, input.ProviderShareBps)
-		rowRecomputed = ComputeCreditsWithCache(input.PromptTokens, input.CachedPromptTokens, input.CompletionTokens, intPtrFromNull(estimated), usageSource, faultFlag, recomputeRateEntry, input.MultiplierPPM, input.ProviderShareBps)
+		if isMemberRow {
+			summaryExpected = ComputeCreditsWithCache(input.PromptTokens, input.CachedPromptTokens, input.CompletionTokens, intPtrFromNull(estimated), usageSource, faultFlag, recomputeRateEntry, recomputeMultiplier, input.ProviderShareBps)
+			expected = summaryExpected
+		} else {
+			summaryExpected = ComputeCreditsWithCache(input.PromptTokens, input.CachedPromptTokens, input.CompletionTokens, intPtrFromNull(estimated), usageSource, faultFlag, input.RateEntry, input.MultiplierPPM, input.ProviderShareBps)
+		}
+		rowRecomputed = ComputeCreditsWithCache(input.PromptTokens, input.CachedPromptTokens, input.CompletionTokens, intPtrFromNull(estimated), usageSource, faultFlag, recomputeRateEntry, recomputeMultiplier, input.ProviderShareBps)
 	} else {
-		rowRecomputed = ComputeCreditsWithCache(input.PromptTokens, input.CachedPromptTokens, input.CompletionTokens, input.EstimatedCompTokens, usageSource, faultFlag, recomputeRateEntry, input.MultiplierPPM, input.ProviderShareBps)
+		rowRecomputed = ComputeCreditsWithCache(input.PromptTokens, input.CachedPromptTokens, input.CompletionTokens, input.EstimatedCompTokens, usageSource, faultFlag, recomputeRateEntry, recomputeMultiplier, input.ProviderShareBps)
+		if isMemberRow {
+			summaryExpected = rowRecomputed
+			expected = rowRecomputed
+		}
 	}
 	var operatorCredits sql.NullInt64
 	var operatorRows int64
 	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(SUM(operator_credits), 0), COUNT(*) FROM ledger_operator_credits WHERE request_credit_id = ?`, id).Scan(&operatorCredits, &operatorRows); err != nil {
 		return 0, 0, true, false, err
 	}
-	contractMismatch := multiplier != input.MultiplierPPM || share != input.ProviderShareBps
-	if usesCachedDiscount {
-		contractMismatch = contractMismatch ||
-			promptRate != input.RateEntry.PromptCreditsPerMtok ||
-			completionRate != input.RateEntry.CompletionCreditsPerMtok
-	} else {
-		contractMismatch = contractMismatch || !recoveryRateContractMatches(input, promptRate, completionRate)
-	}
-	receiptExpected, hasVerifiedReceipt, err := verifiedReceiptExpectedCreditTx(ctx, tx, id, input, cached, estimated, promptRate, completionRate, multiplier, share, faultFlag)
+	contractMismatch := memberContractMismatch(input, isMemberRow, usesCachedDiscount, promptRate, completionRate, multiplier, share, prefillMultPPM, rowCacheRate)
+	receiptExpected, hasVerifiedReceipt, err := verifiedReceiptExpectedCreditTx(ctx, tx, id, input, cached, estimated, promptRate, completionRate, multiplier, share, faultFlag, receiptMemberRate)
 	if err != nil {
 		return 0, 0, true, false, err
 	}
@@ -1269,14 +1311,7 @@ SELECT id, gross_credits, provider_credits, usage_source, cached_prompt_tokens, 
 		summaryExpected = receiptExpected
 		rowRecomputed = receiptExpected
 		expected = receiptExpected
-		contractMismatch = multiplier != input.MultiplierPPM || share != input.ProviderShareBps
-		if usesCachedDiscount {
-			contractMismatch = contractMismatch ||
-				promptRate != input.RateEntry.PromptCreditsPerMtok ||
-				completionRate != input.RateEntry.CompletionCreditsPerMtok
-		} else {
-			contractMismatch = contractMismatch || !recoveryRateContractMatches(input, promptRate, completionRate)
-		}
+		contractMismatch = memberContractMismatch(input, isMemberRow, usesCachedDiscount, promptRate, completionRate, multiplier, share, prefillMultPPM, rowCacheRate)
 	} else if faultFlag == FaultBreakerQualifying {
 		// request_log does not persist breaker qualification. Existing hot-path
 		// credits do, so recovery must preserve that ledger-side fault contract
@@ -1318,11 +1353,68 @@ func creditEvidenceArchivedTx(ctx context.Context, tx *sql.Tx, requestCreditID i
 	return n > 0, err
 }
 
+func memberRateBoundsMatch(
+	baseRate RateCardEntry,
+	snapshotMultiplier, snapshotShare int64,
+	prefillMultPPM int64,
+	promptRate, completionRate, rowMultiplier, rowShare int64,
+	rowCacheRate sql.NullInt64,
+) bool {
+	if rowShare != snapshotShare || rowMultiplier != globalMultiplierDenom || !rowCacheRate.Valid || prefillMultPPM < globalMultiplierDenom {
+		return false
+	}
+	basePrompt := scaleRateByMultiplierPPM(baseRate.PromptCreditsPerMtok, snapshotMultiplier)
+	baseCompletion := scaleRateByMultiplierPPM(baseRate.CompletionCreditsPerMtok, snapshotMultiplier)
+	baseCache := scaleRateByMultiplierPPM(baseRate.EffectivePromptCacheHitCreditsPerMtok(), snapshotMultiplier)
+	maxPrompt, maxCache := basePrompt, baseCache
+	if prefillMultPPM > globalMultiplierDenom {
+		num, ok := checkedMul(basePrompt, prefillMultPPM)
+		if !ok {
+			return false
+		}
+		maxPrompt = RoundHalfEven(num, globalMultiplierDenom)
+		if baseCache > 0 {
+			cNum, ok := checkedMul(baseCache, prefillMultPPM)
+			if !ok {
+				return false
+			}
+			scaledCache := RoundHalfEven(cNum, globalMultiplierDenom)
+			if scaledCache > maxPrompt {
+				scaledCache = maxPrompt
+			}
+			maxCache = scaledCache
+		}
+	}
+	if promptRate <= 0 || promptRate > maxPrompt || completionRate <= 0 || completionRate > baseCompletion {
+		return false
+	}
+	if rowCacheRate.Int64 < 0 || rowCacheRate.Int64 > min(maxCache, promptRate) {
+		return false
+	}
+	if baseCache > 0 && rowCacheRate.Int64 == 0 {
+		return false
+	}
+	return true
+}
+
+func memberContractMismatch(input HotPathInput, isMemberRow, usesCachedDiscount bool, promptRate, completionRate, multiplier, share, prefillMultPPM int64, rowCacheRate sql.NullInt64) bool {
+	if isMemberRow {
+		return !memberRateBoundsMatch(input.RateEntry, input.MultiplierPPM, input.ProviderShareBps, prefillMultPPM, promptRate, completionRate, multiplier, share, rowCacheRate)
+	}
+	if share != input.ProviderShareBps || multiplier != input.MultiplierPPM {
+		return true
+	}
+	if usesCachedDiscount {
+		return promptRate != input.RateEntry.PromptCreditsPerMtok || completionRate != input.RateEntry.CompletionCreditsPerMtok
+	}
+	return !recoveryRateContractMatches(input, promptRate, completionRate)
+}
+
 // verifiedReceiptExpectedCreditTx is the credit the verified-receipt sync
 // produced for a row. ceiling is the row's stored completion estimate: the
 // sync (and a SPEC-005 §7.5b ceiling restatement) keeps it only when it
 // clamped or the row is a zero-credit breaker fault, so re-pricing against it reproduces the stored credit.
-func verifiedReceiptExpectedCreditTx(ctx context.Context, tx *sql.Tx, requestCreditID int64, input HotPathInput, cached, ceiling sql.NullInt64, promptRate, completionRate, multiplier, share int64, faultFlag string) (BilledRow, bool, error) {
+func verifiedReceiptExpectedCreditTx(ctx context.Context, tx *sql.Tx, requestCreditID int64, input HotPathInput, cached, ceiling sql.NullInt64, promptRate, completionRate, multiplier, share int64, faultFlag string, memberRate *RateCardEntry) (BilledRow, bool, error) {
 	var usageJSON string
 	err := tx.QueryRowContext(ctx, `
 SELECT sao.usage_canonical_json
@@ -1376,7 +1468,11 @@ SELECT sao.usage_canonical_json
 			return BilledRow{}, false, nil
 		}
 		cachedPrompt = &cached.Int64
-		rateEntry = input.RateEntry
+		if memberRate != nil {
+			rateEntry = *memberRate
+		} else {
+			rateEntry = input.RateEntry
+		}
 	}
 	return ComputeCreditsWithCache(&chargedPrompt, cachedPrompt, &completion, intPtrFromNull(ceiling), UsageProviderReported, faultFlag, rateEntry, multiplier, share), true, nil
 }

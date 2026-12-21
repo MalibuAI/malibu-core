@@ -32,6 +32,7 @@ CREATE TABLE IF NOT EXISTS prepaid_payments (
 );
 CREATE INDEX IF NOT EXISTS idx_prepaid_payments_pending ON prepaid_payments(checked_at_utc) WHERE status = 'pending';
 CREATE INDEX IF NOT EXISTS idx_prepaid_payments_account ON prepaid_payments(account_id, created_at_utc);
+CREATE INDEX IF NOT EXISTS idx_prepaid_payments_account_credited_closed ON prepaid_payments(account_id, closed_at_utc) WHERE status = 'credited' AND closed_at_utc IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_prepaid_payments_direct_tx_hash ON prepaid_payments(tx_hash) WHERE tx_hash <> '' AND nonce LIKE 'tx:%';
 CREATE INDEX IF NOT EXISTS idx_prepaid_payments_tx_hash ON prepaid_payments(tx_hash) WHERE tx_hash <> '';
 CREATE TRIGGER IF NOT EXISTS prepaid_payments_final_update

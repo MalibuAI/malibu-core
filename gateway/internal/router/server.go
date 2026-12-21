@@ -57,7 +57,9 @@ type Server struct {
 	fundingProbeSem        chan struct{}
 	instantFundingProbeSem chan struct{}
 	syncFundingProbeSem    chan struct{}
-	gzipDecodeSem          chan struct{}
+	gzipDecodeMu           sync.Mutex
+	gzipDecodeInFlight     int
+	gzipDecodeByAccount    map[string]int
 	fundingProbeCooldownMu sync.Mutex
 	fundingProbeCooldown   map[string]time.Time
 	cfgPath                string
@@ -477,7 +479,7 @@ func New(cfg config.Config, store Store, oauth auth.OAuthProvider, opts ...Optio
 		fundingProbeSem:          make(chan struct{}, 8),
 		instantFundingProbeSem:   make(chan struct{}, 2),
 		syncFundingProbeSem:      make(chan struct{}, 8),
-		gzipDecodeSem:            make(chan struct{}, maxConcurrentGzipDecodes),
+		gzipDecodeByAccount:      make(map[string]int),
 		supportLimits:            newRequestRateLimiter(),
 		supportEmailSem:          make(chan struct{}, supportEmailMaxInFlight),
 		routerBackend:            newRouterBackendManager(cfg.RouterBackend, cfg.Auth.KeyHashSecret, cfg.NonStreamRequestTimeout()),

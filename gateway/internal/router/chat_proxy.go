@@ -448,6 +448,8 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 	clientBody := originalBody
 	chatStartAdmitted := false
+	releaseGzip := func() {}
+	defer func() { releaseGzip() }()
 	if isGzipPlaintext {
 		// Relay-blind envelopes are rejected with 415 under gzip, so charging
 		// the plaintext rate bucket before decompression protects against
@@ -456,13 +458,14 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		chatStartAdmitted = true
-		releaseGzip, ok := s.acquireGzipDecodeSlot()
+		var ok bool
+		releaseGzip, ok = s.acquireGzipDecodeSlot(subject.AccountID)
 		if !ok {
+			releaseGzip = func() {}
 			writeError(w, http.StatusServiceUnavailable, "server_error", "routed_backend_busy", "Too many compressed requests in progress; retry shortly")
 			return
 		}
 		decoded, gErr := decodeGzipRequestBody(originalBody, p.Limits.RequestBodyBytes)
-		releaseGzip()
 		if errors.Is(gErr, errRequestBodyTooLarge) {
 			writeError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "request_too_large", "Request body too large")
 			return
@@ -566,6 +569,9 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	// onto deterministic call_[a-f0-9]{32} values before coordinator
 	// validation. Already-valid IDs are unchanged.
 	body = rewriteChatRequestToolCallIDs(body)
+	// Release the gzip decode/parse concurrency slot before upstream dispatch
+	// or streaming begins (idempotent with the deferred release above).
+	releaseGzip()
 	streamMode = chat.Stream
 	if chat.N != nil && *chat.N != 1 {
 		model = chat.Model

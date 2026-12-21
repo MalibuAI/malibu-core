@@ -607,9 +607,9 @@ func TestGzipPreDecodeRateLimitAndConcurrencyCap(t *testing.T) {
 		}, WithHTTPClient(noopClient()))
 		key := createAccountAndKey(t, store, cfg, "acct_gzip_sem")
 		srv := New(cfg, store, fakeOAuth{}, WithNow(fixedNow), WithHTTPClient(noopClient()))
-		for i := 0; i < cap(srv.gzipDecodeSem); i++ {
-			srv.gzipDecodeSem <- struct{}{}
-		}
+		srv.gzipDecodeMu.Lock()
+		srv.gzipDecodeInFlight = maxConcurrentGzipDecodes
+		srv.gzipDecodeMu.Unlock()
 		h := srv.Handler()
 		payload := gzipBytes(t, []byte(`{"model":"model-a","messages":[{"role":"user","content":"hi"}]}`))
 		for _, tc := range []struct {
@@ -637,6 +637,22 @@ func TestGzipPreDecodeRateLimitAndConcurrencyCap(t *testing.T) {
 				assertOpenAIErrorEnvelope(t, rr.Body.Bytes(), "routed_backend_busy", true)
 			}
 		}
+
+		// Per-account cap prevents one tenant from consuming all global slots.
+		srv.gzipDecodeMu.Lock()
+		srv.gzipDecodeInFlight = 0
+		srv.gzipDecodeByAccount = map[string]int{}
+		srv.gzipDecodeMu.Unlock()
+		rel1, ok1 := srv.acquireGzipDecodeSlot("acct_a")
+		rel2, ok2 := srv.acquireGzipDecodeSlot("acct_a")
+		_, ok3 := srv.acquireGzipDecodeSlot("acct_a")
+		relOther, okOther := srv.acquireGzipDecodeSlot("acct_b")
+		if !ok1 || !ok2 || ok3 || !okOther {
+			t.Fatalf("per-account cap mismatch: ok1=%v ok2=%v ok3=%v okOther=%v", ok1, ok2, ok3, okOther)
+		}
+		rel1()
+		rel2()
+		relOther()
 	})
 
 	t.Run("rate_limited_before_zip_bomb_decode", func(t *testing.T) {
@@ -718,9 +734,14 @@ func TestResponseWrappersUnwrapForReadDeadline(t *testing.T) {
 }
 
 func TestRewriteChatRequestToolCallIDsFastPath(t *testing.T) {
-	raw := []byte(`{"model":"model-a","messages":[{"role":"user","content":"hi"}]}`)
+	raw := []byte(`{"model":"model-a","messages":[{"role":"user","content":"tool_call \u0041","x":[1,2,3]}]}`)
 	got := rewriteChatRequestToolCallIDs(raw)
 	if &got[0] != &raw[0] {
-		t.Fatal("expected fast path to return original slice without reallocating")
+		t.Fatal("expected probe fast path to return original slice without reallocating")
+	}
+	needsRewrite := []byte(`{"model":"model-a","messages":[{"role":"assistant","tool_calls":[{"id":"call_short","type":"function"}]}]}`)
+	rewritten := rewriteChatRequestToolCallIDs(needsRewrite)
+	if bytes.Contains(rewritten, []byte(`"call_short"`)) {
+		t.Fatalf("expected non-canonical tool call ID to be rewritten: %s", rewritten)
 	}
 }

@@ -8,12 +8,14 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"sync"
 )
 
 const (
 	defaultRequestBodyLimitBytes int64 = 32 << 20
 	gzipDecodeChunkBytes               = 32 << 10
 	maxConcurrentGzipDecodes           = 4
+	maxPerAccountGzipDecodes           = 2
 
 	requestBodyTimeoutMessage = "Timed out reading request body; retry the request"
 
@@ -26,16 +28,39 @@ var (
 	errInvalidGzipRequestBody = errors.New("invalid gzip request body")
 )
 
-func (s *Server) acquireGzipDecodeSlot() (func(), bool) {
-	if s == nil || s.gzipDecodeSem == nil {
+func (s *Server) acquireGzipDecodeSlot(accountID string) (func(), bool) {
+	if s == nil {
 		return func() {}, true
 	}
-	select {
-	case s.gzipDecodeSem <- struct{}{}:
-		return func() { <-s.gzipDecodeSem }, true
-	default:
+	s.gzipDecodeMu.Lock()
+	if s.gzipDecodeInFlight >= maxConcurrentGzipDecodes ||
+		(accountID != "" && s.gzipDecodeByAccount[accountID] >= maxPerAccountGzipDecodes) {
+		s.gzipDecodeMu.Unlock()
 		return nil, false
 	}
+	s.gzipDecodeInFlight++
+	if accountID != "" {
+		if s.gzipDecodeByAccount == nil {
+			s.gzipDecodeByAccount = make(map[string]int)
+		}
+		s.gzipDecodeByAccount[accountID]++
+	}
+	s.gzipDecodeMu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			s.gzipDecodeMu.Lock()
+			s.gzipDecodeInFlight--
+			if accountID != "" {
+				if s.gzipDecodeByAccount[accountID] <= 1 {
+					delete(s.gzipDecodeByAccount, accountID)
+				} else {
+					s.gzipDecodeByAccount[accountID]--
+				}
+			}
+			s.gzipDecodeMu.Unlock()
+		})
+	}, true
 }
 
 func isRequestBodyTimeout(err error) bool {

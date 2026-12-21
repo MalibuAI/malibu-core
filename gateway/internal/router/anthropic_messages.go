@@ -3993,13 +3993,13 @@ func (s *Server) handleAnthropicCountTokens(w http.ResponseWriter, r *http.Reque
 			adapter.finish()
 			return
 		}
-		releaseGzip, ok := s.acquireGzipDecodeSlot()
+		releaseGzip, ok := s.acquireGzipDecodeSlot(accountID)
 		if !ok {
-			writeAnthropicMessagesError(w, http.StatusServiceUnavailable, "api_error", "routed_backend_busy", "Too many compressed requests in progress; retry shortly")
+			writeAnthropicMessagesError(w, http.StatusServiceUnavailable, "rate_limit_error", "routed_backend_busy", "Too many compressed requests in progress; retry shortly")
 			return
 		}
+		defer releaseGzip()
 		decoded, gErr := decodeGzipRequestBody(body, limit)
-		releaseGzip()
 		if errors.Is(gErr, errRequestBodyTooLarge) {
 			writeAnthropicMessagesError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "request_too_large", "Request body too large")
 			return

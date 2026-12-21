@@ -115,20 +115,20 @@ func (s *Store) RecoverLedger(ctx context.Context, in RecoverInput) (retErr erro
 			return err
 		}
 		candidates, err := s.findOrphanCandidatesReadOnly(batchCtx, ids)
+		cancel()
 		if err != nil {
-			cancel()
 			return err
 		}
 		checkpointDue := len(candidates) > 0 || !hasMore || orphanUncheckpointed+1 >= recoverLedgerCheckpointBatches || recoveryLeaseNeedsRenew(run.leaseExpiresAt)
 		if checkpointDue {
 			if recoverLedgerBeforeWriteTxForTest != nil {
 				if err := recoverLedgerBeforeWriteTxForTest("orphan", len(candidates) == 0); err != nil {
-					cancel()
 					return err
 				}
 			}
-			affected, leaseExpiresAt, err := s.recoverOrphanBatch(batchCtx, in, run, candidates, next, hasMore)
-			cancel()
+			writeCtx, cancelWrite := newRecoveryWriteContext(ctx, run.leaseExpiresAt)
+			affected, leaseExpiresAt, err := s.recoverOrphanBatch(writeCtx, in, run, candidates, next, hasMore)
+			cancelWrite()
 			if err != nil {
 				return err
 			}
@@ -136,7 +136,6 @@ func (s *Store) RecoverLedger(ctx context.Context, in RecoverInput) (retErr erro
 			run.leaseExpiresAt = leaseExpiresAt
 			orphanUncheckpointed = 0
 		} else {
-			cancel()
 			orphanUncheckpointed++
 		}
 		run.orphanCursor = next
@@ -164,44 +163,45 @@ func (s *Store) RecoverLedger(ctx context.Context, in RecoverInput) (retErr erro
 			cancel()
 			return err
 		}
-		prefilterStats, needsWrite, err := s.prefilterLedgerRequestBatch(batchCtx, in, ids)
+		cleanStats, dirtyIDs, err := s.prefilterLedgerRequestBatch(batchCtx, in, ids)
+		cancel()
 		if err != nil {
-			cancel()
 			return err
 		}
-		if needsWrite {
-			poolAttested, err := s.recoveryPoolAttestedRoutes(batchCtx, ids)
+		batchPending := pendingStats.add(cleanStats)
+		if len(dirtyIDs) > 0 {
+			writeCtx, cancelWrite := newRecoveryWriteContext(ctx, run.leaseExpiresAt)
+			poolAttested, err := s.recoveryPoolAttestedRoutes(writeCtx, dirtyIDs)
 			if err != nil {
-				cancel()
+				cancelWrite()
 				return err
 			}
 			if recoverLedgerBeforeWriteTxForTest != nil {
 				if err := recoverLedgerBeforeWriteTxForTest("request", false); err != nil {
-					cancel()
+					cancelWrite()
 					return err
 				}
 			}
-			stats, leaseExpiresAt, err := s.recoverLedgerRequestBatch(batchCtx, in, ids, next, poolAttested, run, pendingStats, hasMore)
-			cancel()
+			stats, leaseExpiresAt, err := s.recoverLedgerRequestBatch(writeCtx, in, dirtyIDs, next, poolAttested, run, batchPending, hasMore)
+			cancelWrite()
 			if err != nil {
 				return err
 			}
-			run.stats = run.stats.add(pendingStats).add(stats)
+			run.stats = run.stats.add(batchPending).add(stats)
 			run.leaseExpiresAt = leaseExpiresAt
 			pendingStats = recoveryStats{}
 			requestUncheckpointed = 0
 		} else {
-			batchPending := pendingStats.add(prefilterStats)
 			checkpointDue := !hasMore || requestUncheckpointed+1 >= recoverLedgerCheckpointBatches || recoveryLeaseNeedsRenew(run.leaseExpiresAt)
 			if checkpointDue {
 				if recoverLedgerBeforeWriteTxForTest != nil {
 					if err := recoverLedgerBeforeWriteTxForTest("request", true); err != nil {
-						cancel()
 						return err
 					}
 				}
-				leaseExpiresAt, err := s.checkpointRecoveryRequestTx(batchCtx, run, batchPending, next, hasMore)
-				cancel()
+				writeCtx, cancelWrite := newRecoveryWriteContext(ctx, run.leaseExpiresAt)
+				leaseExpiresAt, err := s.checkpointRecoveryRequestTx(writeCtx, run, batchPending, next, hasMore)
+				cancelWrite()
 				if err != nil {
 					return err
 				}
@@ -210,7 +210,6 @@ func (s *Store) RecoverLedger(ctx context.Context, in RecoverInput) (retErr erro
 				pendingStats = recoveryStats{}
 				requestUncheckpointed = 0
 			} else {
-				cancel()
 				pendingStats = batchPending
 				requestUncheckpointed++
 			}
@@ -238,13 +237,27 @@ func (s *Store) RecoverLedger(ctx context.Context, in RecoverInput) (retErr erro
 	return nil
 }
 
+func newRecoveryWriteContext(parent context.Context, leaseExpiresAt time.Time) (context.Context, context.CancelFunc) {
+	budget := recoverLedgerBatchBudget
+	if !leaseExpiresAt.IsZero() {
+		if remaining := time.Until(leaseExpiresAt) - time.Second; remaining > 0 && remaining < budget {
+			budget = remaining
+		}
+	}
+	return context.WithTimeout(parent, budget)
+}
+
 func recoveryLeaseNeedsRenew(leaseExpiresAt time.Time) bool {
 	if leaseExpiresAt.IsZero() {
 		return true
 	}
 	margin := recoverLedgerLeaseTTL / 2
-	if recoverLedgerBatchBudget > margin {
-		margin = recoverLedgerBatchBudget
+	minMargin := recoverLedgerBatchBudget
+	if recoverLedgerBatchYield > 0 {
+		minMargin += recoverLedgerBatchYield
+	}
+	if minMargin > margin {
+		margin = minMargin
 	}
 	return time.Until(leaseExpiresAt) <= margin
 }
@@ -263,11 +276,16 @@ func waitRecoveryBatchYield(ctx context.Context) error {
 	}
 }
 
+// markRecoveryRunFailed marks run as failed and releases its lease using a
+// bounded context.Background() retry loop (at most 3 attempts totaling
+// ~3*recoverLedgerBatchBudget + 300ms) so transient SQLite lock contention
+// after a timed-out batch does not leave the run stranded in 'running'.
 func (s *Store) markRecoveryRunFailed(run recoveryRun, cause error) {
-	if cause == nil {
+	if cause == nil || run.phase == "complete" || errors.Is(cause, ErrRecoveryInProgress) {
 		return
 	}
 	errMsg := cause.Error()
+	var lastErr error
 	for attempt := 0; attempt < recoverLedgerFailUpdateAttempts; attempt++ {
 		if attempt > 0 && recoverLedgerFailRetryBackoff > 0 {
 			backoff := recoverLedgerFailRetryBackoff * time.Duration(attempt)
@@ -290,6 +308,13 @@ UPDATE ledger_reconciliation_runs
 		if err == nil {
 			return
 		}
+		lastErr = err
+		if errors.Is(err, sql.ErrConnDone) {
+			break
+		}
+	}
+	if lastErr != nil {
+		logBillingJobError("recovery_mark_failed", lastErr, time.Time{}, time.Time{})
 	}
 }
 
@@ -744,22 +769,28 @@ func buildRecoveryHotPathInput(row recoveryRequestRow, ts time.Time, providerID 
 	return input, result
 }
 
-func (s *Store) prefilterLedgerRequestBatch(ctx context.Context, in RecoverInput, ids []int64) (recoveryStats, bool, error) {
+// prefilterLedgerRequestBatch evaluates one request_log batch inside a
+// read-only transaction and partitions it into verified-clean summary stats
+// and dirty request_log IDs that require re-verification and mutation inside a
+// write transaction. Missing provider identities, mismatches, and settled
+// mismatch errors are always routed through dirtyIDs so the write path
+// preserves exact quarantine/error semantics and TOCTOU safety.
+func (s *Store) prefilterLedgerRequestBatch(ctx context.Context, in RecoverInput, ids []int64) (recoveryStats, []int64, error) {
 	if len(ids) == 0 {
-		return recoveryStats{}, false, nil
+		return recoveryStats{}, nil, nil
 	}
 	tx, err := s.reader().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
-		return recoveryStats{}, false, err
+		return recoveryStats{}, nil, err
 	}
 	defer func() { _ = tx.Rollback() }()
 	rows, err := queryRecoveryRequestRows(ctx, tx, ids)
 	if err != nil {
-		return recoveryStats{}, false, err
+		return recoveryStats{}, nil, err
 	}
 	var stats recoveryStats
+	var dirtyIDs []int64
 	for _, row := range rows {
-		stats.scanned++
 		quarantineNoop := func() (bool, error) {
 			mutable, err := hasMutableLedgerRowForRequestAttemptQueryer(ctx, tx, row.requestID, row.attemptN, row.assignedID)
 			if err != nil || mutable {
@@ -774,42 +805,69 @@ func (s *Store) prefilterLedgerRequestBatch(ctx context.Context, in RecoverInput
 		ts, err := time.Parse(time.RFC3339Nano, row.tsText)
 		if err != nil {
 			noop, qErr := quarantineNoop()
-			if qErr != nil || !noop {
-				return recoveryStats{}, true, qErr
+			if qErr != nil {
+				return recoveryStats{}, nil, qErr
 			}
+			if !noop {
+				dirtyIDs = append(dirtyIDs, row.rlID)
+				continue
+			}
+			stats.scanned++
 			continue
 		}
 		if recoveryInvalidUsageReason(row) != "" {
 			noop, qErr := quarantineNoop()
-			if qErr != nil || !noop {
-				return recoveryStats{}, true, qErr
+			if qErr != nil {
+				return recoveryStats{}, nil, qErr
 			}
+			if !noop {
+				dirtyIDs = append(dirtyIDs, row.rlID)
+				continue
+			}
+			stats.scanned++
 			continue
 		}
 		providerID, identityConfigSnapshotID, providerReportedPrompt, _, err := lookupRecoveryProviderIdentityQueryer(ctx, tx, row)
 		if err != nil {
+			if !errors.Is(err, sql.ErrNoRows) {
+				return recoveryStats{}, nil, err
+			}
 			// Preserve existing insertQuarantineTx + quarantined++ semantics on
 			// missing provider identity by deferring to the write path.
-			return recoveryStats{}, true, nil
+			dirtyIDs = append(dirtyIDs, row.rlID)
+			continue
 		}
 		if row.cacheQuarantineReason.Valid && row.cacheQuarantineReason.String != "" {
 			noop, qErr := quarantineNoop()
-			if qErr != nil || !noop {
-				return recoveryStats{}, true, qErr
+			if qErr != nil {
+				return recoveryStats{}, nil, qErr
 			}
+			if !noop {
+				dirtyIDs = append(dirtyIDs, row.rlID)
+				continue
+			}
+			stats.scanned++
 			continue
 		}
 		snapshotID, rewards, multiplier, share, _, err := resolveRecoverySnapshotQueryer(ctx, tx, row, ts, identityConfigSnapshotID)
 		if err != nil {
-			noop, qErr := quarantineNoop()
-			if qErr != nil || !noop {
-				return recoveryStats{}, true, qErr
+			if !errors.Is(err, ErrNoSnapshot) {
+				return recoveryStats{}, nil, err
 			}
+			noop, qErr := quarantineNoop()
+			if qErr != nil {
+				return recoveryStats{}, nil, qErr
+			}
+			if !noop {
+				dirtyIDs = append(dirtyIDs, row.rlID)
+				continue
+			}
+			stats.scanned++
 			continue
 		}
-		settlementHash, settlementMode, settlementVersion, err := recoveredSettlementPolicyQueryer(ctx, tx, row.requestID, row.attemptN, providerID, row.accountID.String)
+		settlementHash, settlementMode, settlementVersion, err := recoveredSettlementPolicyTx(ctx, tx, row.requestID, row.attemptN, providerID, row.accountID.String)
 		if err != nil {
-			return recoveryStats{}, false, err
+			return recoveryStats{}, nil, err
 		}
 		attemptID := SettlementReceiptIdentity{
 			AccountScope: AccountScopeForSettlement(row.accountID.String),
@@ -828,15 +886,17 @@ func (s *Store) prefilterLedgerRequestBatch(ctx context.Context, in RecoverInput
 		input, result := buildRecoveryHotPathInput(row, ts, providerID, providerReportedPrompt, snapshotID, rewards, rateEntry, multiplier, share, settlementHash, settlementMode, settlementVersion)
 		_, actualGross, expectedGross, exists, mismatch, settledMismatchErr, err := inspectExistingCreditQueryer(ctx, tx, input, result)
 		if err != nil {
-			return recoveryStats{}, false, err
+			return recoveryStats{}, nil, err
 		}
 		if !exists || mismatch || settledMismatchErr != nil {
-			return recoveryStats{}, true, nil
+			dirtyIDs = append(dirtyIDs, row.rlID)
+			continue
 		}
+		stats.scanned++
 		stats.buyerEquivalent += expectedGross
 		stats.providerGross += actualGross
 	}
-	return stats, false, nil
+	return stats, dirtyIDs, nil
 }
 
 func (s *Store) checkpointRecoveryRequestTx(ctx context.Context, run recoveryRun, pending recoveryStats, next recoveryCursor, hasMore bool) (time.Time, error) {
@@ -1023,7 +1083,7 @@ func (s *Store) recoverLedgerRequestBatch(ctx context.Context, in RecoverInput, 
 			quarantined += affected
 			continue
 		}
-		settlementHash, settlementMode, settlementVersion, err := recoveredSettlementPolicyQueryer(ctx, tx, row.requestID, row.attemptN, providerID, row.accountID.String)
+		settlementHash, settlementMode, settlementVersion, err := recoveredSettlementPolicyTx(ctx, tx, row.requestID, row.attemptN, providerID, row.accountID.String)
 		if err != nil {
 			return recoveryStats{}, time.Time{}, err
 		}
@@ -1478,7 +1538,7 @@ func (s *Store) StartStartupScan(ctx context.Context, cfg SettlementConfig, now 
 	return s.RecoverLedger(ctx, RecoverInput{ScanFrom: from, ScanTo: to, Source: "startup_scan"})
 }
 
-func recoveredSettlementPolicyQueryer(ctx context.Context, q snapshotQueryer, requestID string, attemptN int, providerID, accountID string) (string, string, string, error) {
+func recoveredSettlementPolicyTx(ctx context.Context, q snapshotQueryer, requestID string, attemptN int, providerID, accountID string) (string, string, string, error) {
 	var accountScope, mode, version string
 	err := q.QueryRowContext(ctx, `
 SELECT account_scope, route_snapshot_mode, route_snapshot_policy_version
@@ -1635,7 +1695,7 @@ SELECT id, gross_credits, provider_credits, usage_source, cached_prompt_tokens, 
 		return id, 0, 0, true, false, nil, err
 	}
 	if !hasVerifiedReceipt && (settled == 1 || settlementID.Valid || policyMode == RouteSnapshotModeEnforce) {
-		archived, err := creditEvidenceArchivedQueryer(ctx, q, id)
+		archived, err := creditEvidenceArchivedTx(ctx, q, id)
 		if err != nil {
 			return id, 0, 0, true, false, nil, err
 		}
@@ -1686,7 +1746,7 @@ SELECT id, gross_credits, provider_credits, usage_source, cached_prompt_tokens, 
 	return id, gross, summaryExpected.GrossCredits, true, mismatch, nil, nil
 }
 
-func creditEvidenceArchivedQueryer(ctx context.Context, q snapshotQueryer, requestCreditID int64) (bool, error) {
+func creditEvidenceArchivedTx(ctx context.Context, q snapshotQueryer, requestCreditID int64) (bool, error) {
 	var n int
 	err := q.QueryRowContext(ctx, `SELECT COUNT(*) FROM settlement_evidence_archived_credits WHERE request_credit_id = ?`, requestCreditID).Scan(&n)
 	return n > 0, err
@@ -1827,24 +1887,31 @@ func rateEntryMatches(entry RateCardEntry, promptRate, completionRate int64) boo
 		entry.CompletionCreditsPerMtok == completionRate
 }
 
+// requestAttemptMatchPredicateSQL is the single WHERE predicate shared by
+// ledgerRowExistsForRequestAttemptQueryer,
+// hasMutableLedgerRowForRequestAttemptQueryer, and
+// quarantineExistingLedgerForRequestAttemptTx so pre-filter no-op checks and
+// write-path quarantine updates can never drift.
+const requestAttemptMatchPredicateSQL = `request_id = ?
+   AND attempt_n = ?
+   AND (
+       provider_assigned_id = ?
+       OR provider_id IN (
+           SELECT provider_id
+             FROM ledger_provider_identity_snapshots
+            WHERE request_id = ?
+              AND attempt_n = ?
+              AND provider_assigned_id = ?
+       )
+   )`
+
 func ledgerRowExistsForRequestAttemptQueryer(ctx context.Context, q snapshotQueryer, requestID string, attemptN int, assignedID string) (bool, error) {
 	var exists int
 	err := q.QueryRowContext(ctx, `
 SELECT EXISTS(
     SELECT 1
       FROM ledger_request_credits
-     WHERE request_id = ?
-       AND attempt_n = ?
-       AND (
-           provider_assigned_id = ?
-           OR provider_id IN (
-               SELECT provider_id
-                 FROM ledger_provider_identity_snapshots
-                WHERE request_id = ?
-                  AND attempt_n = ?
-                  AND provider_assigned_id = ?
-           )
-       )
+     WHERE `+requestAttemptMatchPredicateSQL+`
 )`, requestID, attemptN, assignedID, requestID, attemptN, assignedID).Scan(&exists)
 	if err != nil {
 		return false, err
@@ -1858,21 +1925,10 @@ func hasMutableLedgerRowForRequestAttemptQueryer(ctx context.Context, q snapshot
 SELECT EXISTS(
     SELECT 1
       FROM ledger_request_credits
-     WHERE request_id = ?
-       AND attempt_n = ?
-       AND quarantined = 0
+     WHERE quarantined = 0
        AND settled = 0
        AND settlement_id IS NULL
-       AND (
-           provider_assigned_id = ?
-           OR provider_id IN (
-               SELECT provider_id
-                 FROM ledger_provider_identity_snapshots
-                WHERE request_id = ?
-                  AND attempt_n = ?
-                  AND provider_assigned_id = ?
-           )
-       )
+       AND `+requestAttemptMatchPredicateSQL+`
 )`, requestID, attemptN, assignedID, requestID, attemptN, assignedID).Scan(&exists)
 	if err != nil {
 		return false, err
@@ -1886,21 +1942,10 @@ UPDATE ledger_request_credits
    SET quarantined = 1,
        quarantine_reason = COALESCE(quarantine_reason, ?),
        updated_at_utc = ?
- WHERE request_id = ?
-   AND attempt_n = ?
-   AND quarantined = 0
+ WHERE quarantined = 0
    AND settled = 0
    AND settlement_id IS NULL
-   AND (
-       provider_assigned_id = ?
-       OR provider_id IN (
-           SELECT provider_id
-             FROM ledger_provider_identity_snapshots
-            WHERE request_id = ?
-              AND attempt_n = ?
-              AND provider_assigned_id = ?
-       )
-   )`, reason, now, requestID, attemptN, assignedID, requestID, attemptN, assignedID)
+   AND `+requestAttemptMatchPredicateSQL, reason, now, requestID, attemptN, assignedID, requestID, attemptN, assignedID)
 	if err != nil {
 		return 0, err
 	}

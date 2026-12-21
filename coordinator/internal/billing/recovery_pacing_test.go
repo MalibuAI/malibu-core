@@ -106,27 +106,125 @@ func TestRecoverLedgerCleanBatchesUseReadDBForPreFilter(t *testing.T) {
 
 	in := seedCleanRecoveryFixture(t, reqStore, store, recoverLedgerBatchRows+2)
 
+	// Open a separate writer handle to hold BEGIN IMMEDIATE across clean
+	// pre-filter batches; if nextRecoveryIDs or either pre-filter touched the
+	// writer lock or s.db's busy path, they would block until timeout.
+	lockDB, err := sql.Open("sqlite", dbPath+"?_pragma=journal_mode(WAL)&_pragma=busy_timeout=0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = lockDB.Close() })
+
 	origYield := recoverLedgerBatchYield
+	origBudget := recoverLedgerBatchBudget
 	recoverLedgerBatchYield = 0
+	recoverLedgerBatchBudget = 500 * time.Millisecond
 	t.Cleanup(func() {
 		recoverLedgerBatchYield = origYield
+		recoverLedgerBatchBudget = origBudget
+		recoverLedgerAfterClaimForTest = nil
 		recoverLedgerBeforeWriteTxForTest = nil
 	})
+	var lockConn *sql.Conn
+	lockHeld := false
+	lockReleased := false
+	recoverLedgerAfterClaimForTest = func() {
+		c, err := lockDB.Conn(ctx)
+		if err != nil {
+			t.Errorf("lock conn: %v", err)
+			return
+		}
+		if _, err := c.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+			_ = c.Close()
+			t.Errorf("lock BEGIN IMMEDIATE: %v", err)
+			return
+		}
+		lockConn = c
+		lockHeld = true
+	}
 	mutating := 0
 	recoverLedgerBeforeWriteTxForTest = func(_ string, checkpointOnly bool) error {
 		if !checkpointOnly {
 			mutating++
+		}
+		if lockConn != nil {
+			_, _ = lockConn.ExecContext(context.Background(), `ROLLBACK`)
+			_ = lockConn.Close()
+			lockConn = nil
+			lockReleased = true
 		}
 		return nil
 	}
 	if err := store.RecoverLedger(ctx, in); err != nil {
 		t.Fatalf("RecoverLedger with readDB: %v", err)
 	}
+	if !lockHeld || !lockReleased {
+		t.Fatalf("expected exclusive writer lock held=%v released=%v during pre-filter", lockHeld, lockReleased)
+	}
 	if mutating != 0 {
 		t.Fatalf("mutating write txs=%d want 0", mutating)
 	}
 	if got := scalar(t, store.db, `SELECT request_log_rows_scanned FROM ledger_reconciliation_runs ORDER BY id DESC LIMIT 1`); got != int64(recoverLedgerBatchRows+2) {
 		t.Fatalf("scanned=%d want %d", got, recoverLedgerBatchRows+2)
+	}
+}
+
+func TestRecoverLedgerMixedCleanAndDirtyBatchesFlushPendingStats(t *testing.T) {
+	ctx := context.Background()
+	reqStore, store := newRequestAndBillingStores(t)
+	cleanCount := recoverLedgerBatchRows + 2
+	in := seedCleanRecoveryFixture(t, reqStore, store, cleanCount)
+	// Add 1 dirty (missing credit) row at the end of batch 2 so batch 1 is
+	// clean (uncheckpointed) and batch 2 is mixed (clean + 1 dirty row).
+	input, row := testHotPathInput(t, store)
+	stamp := time.Unix(7200, 0).UTC()
+	row.RequestID = "mixed-dirty-tail"
+	row.ProviderAssignedID = "mixed-dirty-assigned"
+	row.TSUtc = stamp
+	input.RequestID = row.RequestID
+	input.ProviderAssignedID = row.ProviderAssignedID
+	input.TSUtc = stamp
+	if err := store.WriteRequestLogWithIdentity(ctx, reqStore, row, input); err != nil {
+		t.Fatal(err)
+	}
+
+	origYield := recoverLedgerBatchYield
+	origCheckpoint := recoverLedgerCheckpointBatches
+	recoverLedgerBatchYield = 0
+	recoverLedgerCheckpointBatches = 8
+	t.Cleanup(func() {
+		recoverLedgerBatchYield = origYield
+		recoverLedgerCheckpointBatches = origCheckpoint
+		recoverLedgerBeforeWriteTxForTest = nil
+	})
+	mutatingRequest := 0
+	recoverLedgerBeforeWriteTxForTest = func(phase string, checkpointOnly bool) error {
+		if phase == "request" && !checkpointOnly {
+			mutatingRequest++
+		}
+		return nil
+	}
+	if err := store.RecoverLedger(ctx, in); err != nil {
+		t.Fatalf("RecoverLedger: %v", err)
+	}
+	if mutatingRequest != 1 {
+		t.Fatalf("mutating request write txs=%d want 1", mutatingRequest)
+	}
+	var scanned, created, quarantined, buyerEq, providerGross, delta int64
+	if err := store.db.QueryRow(`
+SELECT request_log_rows_scanned, missing_credit_rows_created, orphan_credit_rows_quarantined,
+       buyer_equivalent_credits, provider_gross_credits, reconciliation_delta_credits
+  FROM ledger_reconciliation_runs
+ ORDER BY id DESC LIMIT 1`).Scan(&scanned, &created, &quarantined, &buyerEq, &providerGross, &delta); err != nil {
+		t.Fatal(err)
+	}
+	wantRows := int64(cleanCount + 1)
+	wantGross := scalar(t, store.db, `SELECT COALESCE(SUM(gross_credits), 0) FROM ledger_request_credits`)
+	if scanned != wantRows || created != 1 || quarantined != 0 {
+		t.Fatalf("stats scanned=%d created=%d quarantined=%d want %d/1/0", scanned, created, quarantined, wantRows)
+	}
+	if buyerEq != wantGross || providerGross != wantGross || delta != 0 || wantGross <= 0 {
+		t.Fatalf("gross buyer=%d provider=%d delta=%d want=%d (>0)", buyerEq, providerGross, delta, wantGross)
 	}
 }
 
@@ -303,8 +401,9 @@ func TestMarkRecoveryRunFailedRetriesTransientWriteLock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Separate writable handle with zero busy_timeout so attempt 1 fails
-	// quickly while the external lock is held.
+	// Separate writable handle used to hold an exclusive BEGIN IMMEDIATE lock;
+	// attempt 1 on store.db fails when recoverLedgerBatchBudget (120ms) expires
+	// before the external lock is released.
 	lockDB, err := sql.Open("sqlite", dbPath+"?_pragma=journal_mode(WAL)&_pragma=busy_timeout=0")
 	if err != nil {
 		t.Fatal(err)
@@ -368,6 +467,149 @@ SELECT status, COALESCE(error, ''), COALESCE(recovery_lease_owner, '')
 	}
 	if status != "failed" || owner != "" || errText != "transient batch timeout" {
 		t.Fatalf("after retry status=%q owner=%q err=%q want failed/empty/transient batch timeout", status, owner, errText)
+	}
+}
+
+func TestPrefilterLedgerRequestBatchQuarantineReasonParity(t *testing.T) {
+	cases := []struct {
+		name   string
+		mutate func(t *testing.T, store *Store, reqID string)
+	}{
+		{
+			name: "unparseable_ts_utc",
+			mutate: func(t *testing.T, store *Store, reqID string) {
+				if _, err := store.db.Exec(`UPDATE request_log SET ts_utc = 'not-a-timestamp' WHERE request_id = ?`, reqID); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "invalid_usage_tokens",
+			mutate: func(t *testing.T, store *Store, reqID string) {
+				if _, err := store.db.Exec(`UPDATE request_log SET prompt_tokens = -1 WHERE request_id = ?`, reqID); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "invalid_cached_prompt_tokens",
+			mutate: func(t *testing.T, store *Store, reqID string) {
+				if _, err := store.db.Exec(`UPDATE request_log SET cached_prompt_tokens = prompt_tokens + 10 WHERE request_id = ?`, reqID); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "cache_quarantine_reason",
+			mutate: func(t *testing.T, store *Store, reqID string) {
+				if _, err := store.db.Exec(`UPDATE request_log SET cache_quarantine_reason = 'ambiguous_cache' WHERE request_id = ?`, reqID); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+		{
+			name: "missing_config_snapshot",
+			mutate: func(t *testing.T, store *Store, reqID string) {
+				if _, err := store.db.Exec(`UPDATE ledger_provider_identity_snapshots SET config_snapshot_id = 999999 WHERE request_id = ?`, reqID); err != nil {
+					t.Fatal(err)
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		for _, settled := range []bool{false, true} {
+			sub := fmt.Sprintf("%s/settled=%v", tc.name, settled)
+			t.Run(sub, func(t *testing.T) {
+				ctx := context.Background()
+				reqStore, store := newRequestAndBillingStores(t)
+				input, row := testHotPathInput(t, store)
+				stamp := time.Unix(7200, 0).UTC()
+				row.RequestID = "qparity-" + tc.name
+				row.ProviderAssignedID = "qparity-assigned"
+				row.TSUtc = stamp
+				input.RequestID = row.RequestID
+				input.ProviderAssignedID = row.ProviderAssignedID
+				input.TSUtc = stamp
+				if err := store.WriteHotPath(ctx, reqStore, row, input); err != nil {
+					t.Fatal(err)
+				}
+				if settled {
+					if _, err := store.db.Exec(`UPDATE ledger_request_credits SET settled = 1 WHERE request_id = ?`, row.RequestID); err != nil {
+						t.Fatal(err)
+					}
+				}
+				tc.mutate(t, store, row.RequestID)
+				rlID := scalar(t, store.db, `SELECT id FROM request_log WHERE request_id = ?`, row.RequestID)
+				stats, dirtyIDs, err := store.prefilterLedgerRequestBatch(ctx, RecoverInput{
+					ScanFrom: stamp.Add(-time.Second),
+					ScanTo:   stamp.Add(time.Second),
+					Source:   "nightly_reconcile",
+				}, []int64{rlID})
+				if err != nil {
+					t.Fatalf("prefilterLedgerRequestBatch: %v", err)
+				}
+				if settled {
+					if len(dirtyIDs) != 0 || stats.scanned != 1 {
+						t.Fatalf("settled row: dirtyIDs=%v scanned=%d want []/1", dirtyIDs, stats.scanned)
+					}
+					return
+				}
+				if len(dirtyIDs) != 1 || dirtyIDs[0] != rlID {
+					t.Fatalf("unsettled row: dirtyIDs=%v want [%d]", dirtyIDs, rlID)
+				}
+			})
+		}
+	}
+}
+
+func TestPrefilterLedgerRequestBatchPoolModelExistingCreditParity(t *testing.T) {
+	ctx := context.Background()
+	reqStore, store := newRequestAndBillingStores(t)
+	input, row := testHotPathInput(t, store)
+	stamp := time.Unix(7200, 0).UTC()
+	row.RequestID = "pool-parity-req"
+	row.ProviderAssignedID = "pool-parity-assigned"
+	row.Model = "pool/QpsclmzwdJaWJTk3zowcXQ/creator-mlx"
+	row.TSUtc = stamp
+	input.RequestID = row.RequestID
+	input.ProviderAssignedID = row.ProviderAssignedID
+	input.Model = row.Model
+	input.TSUtc = stamp
+	if err := store.WriteRequestLogWithIdentity(ctx, reqStore, row, input); err != nil {
+		t.Fatal(err)
+	}
+	// Seed a non-zero, unquarantined credit row for a pool/ model without a
+	// pool_manifest route to confirm prefilter routes it through dirtyIDs
+	// identically to the write path.
+	insertValidLedgerCreditForTest(t, ctx, store, input)
+	rlID := scalar(t, store.db, `SELECT id FROM request_log WHERE request_id = ?`, row.RequestID)
+	in := RecoverInput{ScanFrom: stamp.Add(-time.Second), ScanTo: stamp.Add(time.Second), Source: "nightly_reconcile"}
+
+	// Non-zero existing credit for a pool/ model without a pool_manifest route
+	// mismatches the zeroed rate entry and must be routed through dirtyIDs.
+	_, dirtyIDs, err := store.prefilterLedgerRequestBatch(ctx, in, []int64{rlID})
+	if err != nil {
+		t.Fatalf("prefilter non-zero pool credit: %v", err)
+	}
+	if len(dirtyIDs) != 1 || dirtyIDs[0] != rlID {
+		t.Fatalf("non-zero pool credit dirtyIDs=%v want [%d]", dirtyIDs, rlID)
+	}
+
+	// RecoverLedger quarantines it; a subsequent prefilter pass treats the
+	// quarantined row as a clean no-op with zero gross totals.
+	if err := store.RecoverLedger(ctx, in); err != nil {
+		t.Fatalf("RecoverLedger: %v", err)
+	}
+	if got := scalar(t, store.db, `SELECT quarantined FROM ledger_request_credits WHERE request_id = 'pool-parity-req'`); got != 1 {
+		t.Fatalf("pool credit quarantined=%d want 1", got)
+	}
+	stats, dirtyIDs, err := store.prefilterLedgerRequestBatch(ctx, in, []int64{rlID})
+	if err != nil {
+		t.Fatalf("prefilter quarantined pool credit: %v", err)
+	}
+	if len(dirtyIDs) != 0 || stats.scanned != 1 || stats.buyerEquivalent != 0 || stats.providerGross != 0 {
+		t.Fatalf("quarantined pool credit stats=%+v dirtyIDs=%v want scanned=1 zeros []", stats, dirtyIDs)
 	}
 }
 

@@ -489,7 +489,7 @@ def classify_gateway_schema_diff(repo: Path, from_ref: str, to_ref: str) -> dict
         while i < n:
             ch = sql[i]
             nxt = sql[i + 1] if i + 1 < n else ""
-            if ch in ("'", '"'):
+            if ch in ("'", '"', "`"):
                 quote = ch
                 j = i + 1
                 while j < n:
@@ -502,6 +502,13 @@ def classify_gateway_schema_diff(repo: Path, from_ref: str, to_ref: str) -> dict
                     j += 1
                 out.append(sql[i:j])
                 i = j
+            elif ch == "[":
+                end = sql.find("]", i + 1)
+                if end < 0:
+                    out.append(sql[i:])
+                    break
+                out.append(sql[i : end + 1])
+                i = end + 1
             elif ch == "-" and nxt == "-":
                 end = sql.find("\n", i + 2)
                 if end < 0:

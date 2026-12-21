@@ -328,6 +328,20 @@ const q = "PRAGMA \\"user_version\\" = 1"
             self.assertEqual(pres6["classification"], "non_additive")
             self.assertFalse(pres6["schema_rollback_safe"])
 
+            # 9. SQLite backtick and bracket identifiers containing /* or -- do not hide PRAGMA user_version.
+            sql_bt = repo / "gateway" / "internal" / "storage" / "sqlite" / "bt.sql"
+            sql_bt.write_text("SELECT 1 AS `/*`;\nSELECT 1 AS [--];\nPRAGMA user_version = 1;\nSELECT 1 AS `*/`;\n", encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "bt-1")
+            bt1 = _git(repo, "rev-parse", "HEAD")
+            sql_bt.write_text("SELECT 1 AS `/*`;\nSELECT 1 AS [--];\nPRAGMA user_version = 99;\nSELECT 1 AS `*/`;\n", encoding="utf-8")
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "bt-2")
+            bt2 = _git(repo, "rev-parse", "HEAD")
+            pres7 = MOD.classify_gateway_schema_diff(repo, bt1, bt2)
+            self.assertEqual(pres7["classification"], "non_additive")
+            self.assertFalse(pres7["schema_rollback_safe"])
+
 
 if __name__ == "__main__":
     unittest.main()

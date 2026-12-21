@@ -334,6 +334,9 @@ func (s *Source) appendDelta(m Manifest, dirtyPages []int) {
 		s.deltaPages -= len(s.deltas[1].dirtyPages)
 		s.deltas = s.deltas[1:]
 	}
+	if len(s.deltas) > 0 {
+		s.deltas[0].dirtyPages = nil
+	}
 }
 
 func (s *Source) deltaSince(baseSeq uint64, baseHash [sha256.Size]byte, blockPages int) ([]int, bool) {
@@ -396,6 +399,9 @@ func (s *Source) tryIncremental(ctx context.Context, tx *sql.Tx, walPath string,
 		}
 	}
 	if count > s.cached.PageCount {
+		if count-s.cached.PageCount > maxWALScanFrames {
+			return Manifest{}, nil, false, nil
+		}
 		// Re-hash the old last block (its trailing page count may have grown)
 		// and mark every newly added page dirty.
 		if s.cached.PageCount > 0 {
@@ -447,9 +453,13 @@ func (s *Source) serve(ctx context.Context, w io.Writer, req SyncRequest, theirs
 		if !ok {
 			return ErrNeedFullSync
 		}
-		// Reject cold-cache delta requests immediately before reading or
-		// hashing so a restarted primary does not trigger cooldown.
+		// Reject cold-cache or unserviceable delta requests immediately before
+		// reading WAL or hashing so a stale follower does not trigger cooldown
+		// or replace s.cached for another blockPages.
 		if !s.haveCache {
+			return ErrNeedFullSync
+		}
+		if _, ok := s.deltaSince(req.BaseSeq, baseHash, blockPages); !ok {
 			return ErrNeedFullSync
 		}
 	}
@@ -470,9 +480,14 @@ func (s *Source) serve(ctx context.Context, w io.Writer, req SyncRequest, theirs
 	if s.haveCache {
 		wantPageSize = s.cached.PageSize
 	}
-	// Sample WAL anchor strictly BEFORE BeginTx so walBefore <= tx snapshot.
+	resting := s.hashTook > 0 && time.Since(s.hashEnd) < min(time.Duration(HashRest)*s.hashTook, MaxHashRest)
 	walPath := s.path + "-wal"
-	walBefore := readWALAnchor(walPath, wantPageSize)
+	// Sample WAL anchor strictly BEFORE BeginTx so walBefore <= tx snapshot.
+	// Skip scanning while resting or when cold-cache cannot use incremental.
+	var walBefore walAnchor
+	if !resting {
+		walBefore = readWALAnchorFrom(walPath, s.walAnchor, wantPageSize)
+	}
 
 	tx, err := s.conn.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
@@ -494,6 +509,9 @@ func (s *Source) serve(ctx context.Context, w io.Writer, req SyncRequest, theirs
 	if s.haveCache && ver == s.cachedVer && s.cached.BlockPages == blockPages && s.cached.PageSize == size && s.cached.PageCount == count {
 		ours = s.cached
 	} else {
+		if resting {
+			return ErrCoolingDown
+		}
 		began := time.Now()
 		var dirtyPages []int
 		var usedIncr bool
@@ -504,6 +522,11 @@ func (s *Source) serve(ctx context.Context, w io.Writer, req SyncRequest, theirs
 		if usedIncr {
 			took := time.Since(began)
 			now := time.Now()
+			// Apply HashRest duty-cycle pacing to expensive incremental passes
+			// (e.g. heavy churn) while keeping tiny < 250ms deltas immediate.
+			if took >= 250*time.Millisecond || (len(ours.Hashes) > 0 && len(dirtyPages) > len(ours.Hashes)*ours.BlockPages/10) {
+				s.hashEnd, s.hashTook = now, took
+			}
 			s.cached, s.cachedVer, s.haveCache = ours, ver, true
 			s.walAnchor = walBefore
 			s.appendDelta(ours, dirtyPages)
@@ -512,9 +535,6 @@ func (s *Source) serve(ctx context.Context, w io.Writer, req SyncRequest, theirs
 			s.statIncrPasses++
 			s.statsMu.Unlock()
 		} else {
-			if s.hashTook > 0 && time.Since(s.hashEnd) < min(time.Duration(HashRest)*s.hashTook, MaxHashRest) {
-				return ErrCoolingDown
-			}
 			began = time.Now()
 			if ours, err = readManifest(ctx, tx, blockPages); err != nil {
 				return err

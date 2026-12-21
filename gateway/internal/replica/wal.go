@@ -15,6 +15,7 @@ const (
 	walHeaderSize             = 32
 	walFrameHeaderSize        = 24
 	maxWALScanFrames          = 65536
+	maxWALScanBytes    int64  = 64 << 20 // 64 MiB per-scan I/O cap
 )
 
 // walAnchor captures the verified position of the last committed frame in a
@@ -119,9 +120,15 @@ func readWALHeaderAt0(f *os.File) ([walHeaderSize]byte, bool) {
 
 // readWALAnchor scans walPath from frame 0 and returns the anchor at the last
 // verified committed frame. If the WAL is absent, empty, malformed, exceeds
-// maxWALScanFrames, or changes while reading, it returns valid=false.
+// maxWALScanFrames/maxWALScanBytes, or changes while reading, it returns valid=false.
 // wantPageSize, when > 0, requires the WAL header's page size to match.
 func readWALAnchor(walPath string, wantPageSize int) walAnchor {
+	return readWALAnchorFrom(walPath, walAnchor{}, wantPageSize)
+}
+
+// readWALAnchorFrom advances an existing anchor incrementally when the WAL
+// header and anchor frame still match; otherwise it scans from frame 0.
+func readWALAnchorFrom(walPath string, prev walAnchor, wantPageSize int) walAnchor {
 	f, fileSize, ok := openWALRegular(walPath)
 	if !ok {
 		return walAnchor{}
@@ -142,21 +149,48 @@ func readWALAnchor(walPath string, wantPageSize int) walAnchor {
 		return walAnchor{}
 	}
 	frameSize := int64(walFrameHeaderSize + h.pageSize)
-	totalFrames := int((fileSize - walHeaderSize) / frameSize)
-	if totalFrames > maxWALScanFrames {
+	totalFrames64 := (fileSize - walHeaderSize) / frameSize
+	if totalFrames64 < 0 || totalFrames64 > maxWALScanFrames {
 		return walAnchor{}
 	}
-	if _, err := f.Seek(walHeaderSize, io.SeekStart); err != nil {
-		return walAnchor{}
-	}
+	totalFrames := int(totalFrames64)
 
-	var fhdr [walFrameHeaderSize]byte
-	data := make([]byte, h.pageSize)
+	startIdx := 0
 	s0, s1 := h.cksum0, h.cksum1
 	lastCommitCount := 0
 	lastCommit0, lastCommit1 := h.cksum0, h.cksum1
+	var fhdr [walFrameHeaderSize]byte
 
-	for idx := 0; idx < totalFrames; idx++ {
+	if prev.valid && prev.rawHeader == raw && prev.bigEndian == h.bigEndian &&
+		prev.pageSize == h.pageSize && prev.checkpointSeq == h.checkpointSeq &&
+		prev.salt1 == h.salt1 && prev.salt2 == h.salt2 && totalFrames >= prev.frameCount {
+		anchorOK := prev.frameCount == 0
+		if !anchorOK {
+			off := int64(walHeaderSize) + int64(prev.frameCount-1)*frameSize
+			n, err := f.ReadAt(fhdr[:], off)
+			anchorOK = err == nil && n == walFrameHeaderSize &&
+				binary.BigEndian.Uint32(fhdr[8:12]) == prev.salt1 &&
+				binary.BigEndian.Uint32(fhdr[12:16]) == prev.salt2 &&
+				binary.BigEndian.Uint32(fhdr[16:20]) == prev.cksum0 &&
+				binary.BigEndian.Uint32(fhdr[20:24]) == prev.cksum1
+		}
+		if anchorOK {
+			startIdx = prev.frameCount
+			s0, s1 = prev.cksum0, prev.cksum1
+			lastCommitCount = prev.frameCount
+			lastCommit0, lastCommit1 = prev.cksum0, prev.cksum1
+		}
+	}
+	if int64(totalFrames-startIdx)*frameSize > maxWALScanBytes {
+		return walAnchor{}
+	}
+	startOff := int64(walHeaderSize) + int64(startIdx)*frameSize
+	if _, err := f.Seek(startOff, io.SeekStart); err != nil {
+		return walAnchor{}
+	}
+
+	data := make([]byte, h.pageSize)
+	for idx := startIdx; idx < totalFrames; idx++ {
 		if _, err := io.ReadFull(f, fhdr[:]); err != nil {
 			break
 		}
@@ -230,8 +264,12 @@ func scanWALDelta(walPath string, from walAnchor) ([]int, walAnchor, bool) {
 		return nil, walAnchor{}, false
 	}
 	frameSize := int64(walFrameHeaderSize + h.pageSize)
-	totalFrames := int((fileSize - walHeaderSize) / frameSize)
-	if totalFrames < from.frameCount || totalFrames > maxWALScanFrames {
+	totalFrames64 := (fileSize - walHeaderSize) / frameSize
+	if totalFrames64 < int64(from.frameCount) || totalFrames64 > maxWALScanFrames {
+		return nil, walAnchor{}, false
+	}
+	totalFrames := int(totalFrames64)
+	if int64(totalFrames-from.frameCount)*frameSize > maxWALScanBytes {
 		return nil, walAnchor{}, false
 	}
 	var fhdr [walFrameHeaderSize]byte

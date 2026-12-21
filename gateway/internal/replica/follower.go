@@ -11,10 +11,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"os"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -64,11 +67,14 @@ type copyFingerprint struct {
 }
 
 func statFP(path string) (fileStatFP, bool) {
-	fi, err := os.Stat(path)
+	fi, err := os.Lstat(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return fileStatFP{}, true
 	}
 	if err != nil {
+		return fileStatFP{}, false
+	}
+	if !fi.Mode().IsRegular() {
 		return fileStatFP{}, false
 	}
 	st, ok := fi.Sys().(*syscall.Stat_t)
@@ -87,7 +93,10 @@ func statFP(path string) (fileStatFP, bool) {
 func captureCopyFingerprint(dbPath string) (copyFingerprint, bool) {
 	dbFP, ok1 := statFP(dbPath)
 	walFP, ok2 := statFP(dbPath + "-wal")
-	if !ok1 || !ok2 {
+	// Reject non-regular -shm (e.g. symlink/FIFO), but omit its mtime/inode from
+	// the fingerprint because normal read-only WAL opens create/touch -shm.
+	_, ok3 := statFP(dbPath + "-shm")
+	if !ok1 || !ok2 || !ok3 {
 		return copyFingerprint{}, false
 	}
 	return copyFingerprint{db: dbFP, wal: walFP}, true
@@ -115,7 +124,7 @@ type Follower struct {
 	cachedHash     [sha256.Size]byte
 	cachedFP       copyFingerprint
 	lastFullVerify time.Time
-	forceV1        bool
+	forceV1Until   time.Time
 }
 
 func (f *Follower) fullVerifyInterval() time.Duration {
@@ -296,7 +305,8 @@ func (f *Follower) SyncOnce(ctx context.Context) (Stats, error) {
 	}
 
 	bp := f.blockPages()
-	if !f.forceV1 && f.cachedValid && !prevUnverified && m.known &&
+	useV1 := !f.forceV1Until.IsZero() && time.Now().Before(f.forceV1Until)
+	if !useV1 && f.cachedValid && !prevUnverified && m.known &&
 		m.follows == f.cachedSource && f.cachedManifest.BlockPages == bp &&
 		f.cachedSeq > 0 && time.Since(f.lastFullVerify) < f.fullVerifyInterval() &&
 		fingerprintMatches(f.Path, f.cachedFP) {
@@ -306,8 +316,14 @@ func (f *Follower) SyncOnce(ctx context.Context) (Stats, error) {
 		}
 		if errors.Is(err, ErrNeedFullSync) {
 			f.invalidateCache()
+			// Re-read marker in case acceptSource persisted a newer Generation/Epoch.
+			if refreshed, merr := f.ensureMarker(); merr != nil {
+				return dst, merr
+			} else {
+				m = refreshed
+			}
 		} else if errors.Is(err, errFallbackV1) {
-			f.forceV1 = true
+			useV1 = true
 			f.invalidateCache()
 		} else {
 			return dst, err
@@ -315,14 +331,21 @@ func (f *Follower) SyncOnce(ctx context.Context) (Stats, error) {
 	}
 
 	proto := ProtocolVersionDelta
-	if f.forceV1 {
+	if useV1 {
 		proto = ProtocolVersion
 	}
 	st, err = f.syncOnceFull(ctx, m, prevUnverified, bp, proto, start)
 	if errors.Is(err, errFallbackV1) && proto != ProtocolVersion {
-		f.forceV1 = true
 		f.invalidateCache()
-		return f.syncOnceFull(ctx, m, prevUnverified, bp, ProtocolVersion, start)
+		st, err = f.syncOnceFull(ctx, m, prevUnverified, bp, ProtocolVersion, start)
+		if err == nil {
+			f.forceV1Until = time.Now().Add(f.fullVerifyInterval())
+			slog.Warn("replica: source rejected protocol v2; temporarily using v1", "db", f.Name, "retry_v2_after", f.fullVerifyInterval().String())
+		}
+		return st, err
+	}
+	if err == nil && proto == ProtocolVersionDelta {
+		f.forceV1Until = time.Time{}
 	}
 	return st, err
 }
@@ -361,8 +384,12 @@ func (f *Follower) doSyncPost(ctx context.Context, reqBody SyncRequest) (*http.R
 		}
 	}
 	if resp.StatusCode == http.StatusBadRequest && reqBody.Version == ProtocolVersionDelta {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 		_ = resp.Body.Close()
-		return nil, errFallbackV1
+		if strings.Contains(strings.ToLower(string(msg)), "protocol version") {
+			return nil, errFallbackV1
+		}
+		return nil, fmt.Errorf("replica: sync %s: source answered %d: %s", f.Name, resp.StatusCode, bytes.TrimSpace(msg))
 	}
 	if resp.StatusCode != http.StatusOK {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
@@ -397,6 +424,14 @@ func (f *Follower) syncOnceV2Delta(ctx context.Context, m marker, bp int, start 
 	if err := f.acceptSource(m, h.source); err != nil {
 		f.invalidateCache()
 		return st, err
+	}
+	if h.source != f.cachedSource {
+		f.invalidateCache()
+		return st, ErrNeedFullSync
+	}
+	if h.seq < f.cachedSeq {
+		f.invalidateCache()
+		return st, ErrNeedFullSync
 	}
 	if h.pageSize != f.cachedManifest.PageSize {
 		f.invalidateCache()
@@ -448,9 +483,31 @@ func (f *Follower) syncOnceV2Delta(ctx context.Context, m marker, bp int, start 
 		cand.Hashes[u.blockIdx] = u.hash
 		updateSet[u.blockIdx] = u.hash
 	}
+	// When the DB grew, every newly added block and any previously partial
+	// last block must be explicitly included and verified.
+	if h.pageCount > f.cachedManifest.PageCount {
+		oldPages := f.cachedManifest.PageCount
+		if oldPages > 0 && oldPages%h.blockPages != 0 {
+			lastOldBlock := (oldPages - 1) / h.blockPages
+			if _, ok := updateSet[lastOldBlock]; !ok {
+				f.invalidateCache()
+				return st, errors.New("replica: growth delta omitted partial last block")
+			}
+		}
+		for bi := len(f.cachedManifest.Hashes); bi < len(cand.Hashes); bi++ {
+			if _, ok := updateSet[bi]; !ok {
+				f.invalidateCache()
+				return st, fmt.Errorf("replica: growth delta omitted new block %d", bi)
+			}
+		}
+	}
 	if manifestDigest(cand) != h.manifestHash {
 		f.invalidateCache()
 		return st, errors.New("replica: delta manifest digest mismatch")
+	}
+	if !fingerprintMatches(f.Path, f.cachedFP) {
+		f.invalidateCache()
+		return st, ErrNeedFullSync
 	}
 
 	if err := touch(f.Path + UnverifiedSuffix); err != nil {
@@ -468,7 +525,7 @@ func (f *Follower) syncOnceV2Delta(ctx context.Context, m marker, bp int, start 
 	}
 	defer conn.Close()
 
-	st, err = applyDelta(ctx, conn, f.cachedManifest.PageCount, h, updateSet, nPages, br)
+	st, err = applyDelta(ctx, conn, f.cachedManifest.PageCount, h, updates, updateSet, nPages, br)
 	st.Delta = true
 	st.Duration = time.Since(start)
 	if err != nil {
@@ -486,6 +543,7 @@ func (f *Follower) syncOnceV2Delta(ctx context.Context, m marker, bp int, start 
 		return st, err // .unverified stays until next full pass verifies
 	}
 	if err := os.Remove(f.Path + UnverifiedSuffix); err != nil {
+		f.invalidateCache()
 		return st, err
 	}
 	f.cachedSource = h.source
@@ -566,6 +624,7 @@ func (f *Follower) syncOnceFull(ctx context.Context, m marker, prevUnverified bo
 			return st, err
 		}
 		if err := os.Remove(f.Path + UnverifiedSuffix); err != nil {
+			f.invalidateCache()
 			return st, err
 		}
 		f.recordFullVerified(hdr)
@@ -589,6 +648,7 @@ func (f *Follower) syncOnceFull(ctx context.Context, m marker, prevUnverified bo
 		return st, err // the .unverified flag stays until a pass verifies
 	}
 	if err := os.Remove(f.Path + UnverifiedSuffix); err != nil {
+		f.invalidateCache()
 		return st, err
 	}
 	f.recordFullVerified(hdr)
@@ -843,7 +903,7 @@ func readDeltaHeader(r io.Reader, h wireHeader) ([]blockUpdate, int, error) {
 	return updates, nPages, nil
 }
 
-func applyDelta(ctx context.Context, conn *sql.Conn, prevPageCount int, h wireHeader, updateSet map[int][sha256.Size]byte, nPages int, r io.Reader) (Stats, error) {
+func applyDelta(ctx context.Context, conn *sql.Conn, prevPageCount int, h wireHeader, updates []blockUpdate, updateSet map[int][sha256.Size]byte, nPages int, r io.Reader) (Stats, error) {
 	st := Stats{PageCount: h.pageCount}
 	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
 		return st, fmt.Errorf("replica: begin delta write: %w", err)
@@ -854,6 +914,68 @@ func applyDelta(ctx context.Context, conn *sql.Conn, prevPageCount int, h wireHe
 			_, _ = conn.ExecContext(context.WithoutCancel(ctx), `ROLLBACK`)
 		}
 	}()
+	// Verify every updated block incrementally before COMMIT: for pages sent in
+	// this delta we hash the wire bytes directly (avoiding SQLite's pre-commit
+	// sqlite_dbpage dbSize lag on DB growth); for untouched pages in the block we
+	// read the existing pre-delta page from sqlite_dbpage (<= prevPageCount).
+	updateIdx := 0
+	var blkHash hash.Hash
+	var blkFirst, blkLast, nextPgno int
+	startBlock := func() {
+		blkFirst, blkLast = blockRange(updates[updateIdx].blockIdx, h.blockPages, h.pageCount)
+		blkHash = sha256.New()
+		nextPgno = blkFirst
+	}
+	fillUntouched := func(upTo int) error {
+		if upTo < nextPgno {
+			return nil
+		}
+		if upTo > prevPageCount {
+			return fmt.Errorf("replica: growth delta omitted new page %d", max(nextPgno, prevPageCount+1))
+		}
+		rows, err := conn.QueryContext(ctx, `SELECT pgno, data FROM sqlite_dbpage WHERE pgno BETWEEN ? AND ? ORDER BY pgno`, nextPgno, upTo)
+		if err != nil {
+			return fmt.Errorf("replica: read untouched pages %d..%d: %w", nextPgno, upTo, err)
+		}
+		defer rows.Close()
+		want := nextPgno
+		for rows.Next() {
+			var pg int
+			var d []byte
+			if err := rows.Scan(&pg, &d); err != nil {
+				return fmt.Errorf("replica: scan untouched page: %w", err)
+			}
+			if pg != want || len(d) != h.pageSize {
+				return fmt.Errorf("%w: untouched page %d (want %d) has %d bytes", errBadSnapshot, pg, want, len(d))
+			}
+			hashPage(blkHash, pg, d)
+			want++
+		}
+		if err := rows.Err(); err != nil {
+			return fmt.Errorf("replica: read untouched pages %d..%d: %w", nextPgno, upTo, err)
+		}
+		if want != upTo+1 {
+			return fmt.Errorf("%w: untouched range %d..%d incomplete", errBadSnapshot, nextPgno, upTo)
+		}
+		nextPgno = upTo + 1
+		return nil
+	}
+	finishBlock := func() error {
+		if err := fillUntouched(blkLast); err != nil {
+			return err
+		}
+		var got [sha256.Size]byte
+		copy(got[:], blkHash.Sum(nil))
+		if got != updates[updateIdx].hash {
+			return fmt.Errorf("replica: delta block %d does not match the source hash", updates[updateIdx].blockIdx)
+		}
+		updateIdx++
+		return nil
+	}
+	if len(updates) > 0 {
+		startBlock()
+	}
+
 	prevPgno := 0
 	var page1 []byte
 	var num [4]byte
@@ -874,6 +996,22 @@ func applyDelta(ctx context.Context, conn *sql.Conn, prevPageCount int, h wireHe
 		if _, err := io.ReadFull(r, data); err != nil {
 			return st, fmt.Errorf("replica: read delta page %d: %w", pgno, err)
 		}
+		for updateIdx < len(updates) && updates[updateIdx].blockIdx < bi {
+			if err := finishBlock(); err != nil {
+				return st, err
+			}
+			if updateIdx < len(updates) {
+				startBlock()
+			}
+		}
+		if updateIdx >= len(updates) || updates[updateIdx].blockIdx != bi {
+			return st, fmt.Errorf("replica: delta page %d out of block order", pgno)
+		}
+		if err := fillUntouched(pgno - 1); err != nil {
+			return st, err
+		}
+		hashPage(blkHash, pgno, data)
+		nextPgno = pgno + 1
 		st.PagesWritten++
 		if pgno == 1 {
 			page1 = data
@@ -899,6 +1037,14 @@ func applyDelta(ctx context.Context, conn *sql.Conn, prevPageCount int, h wireHe
 			return st, fmt.Errorf("replica: write delta page 1: %w", err)
 		}
 	}
+	for updateIdx < len(updates) {
+		if err := finishBlock(); err != nil {
+			return st, err
+		}
+		if updateIdx < len(updates) {
+			startBlock()
+		}
+	}
 	committed = true
 	st.Changed = true
 	if _, err := conn.ExecContext(context.WithoutCancel(ctx), `COMMIT`); err != nil {
@@ -906,9 +1052,7 @@ func applyDelta(ctx context.Context, conn *sql.Conn, prevPageCount int, h wireHe
 		return st, fmt.Errorf("replica: commit delta: %w", err)
 	}
 	var busy, logFrames, done int
-	if err := conn.QueryRowContext(context.WithoutCancel(ctx), `PRAGMA wal_checkpoint(TRUNCATE)`).Scan(&busy, &logFrames, &done); err == nil && busy == 0 && logFrames == done {
-		st.checkpointed = true
-	}
+	_ = conn.QueryRowContext(context.WithoutCancel(ctx), `PRAGMA wal_checkpoint(TRUNCATE)`).Scan(&busy, &logFrames, &done)
 	return st, nil
 }
 
@@ -958,6 +1102,9 @@ func apply(ctx context.Context, conn *sql.Conn, local Manifest, accept func(wire
 	h, err := readHeader(r, local.BlockPages)
 	if err != nil {
 		return st, h, err
+	}
+	if h.version == ProtocolVersionDelta && h.mode != wireModeBlockDiff {
+		return st, h, errors.New("replica: source answered full sync with page-delta mode")
 	}
 	if accept != nil {
 		if err := accept(h); err != nil {

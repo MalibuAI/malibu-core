@@ -950,7 +950,7 @@ func TestIncrementalBypassesFullHashRest(t *testing.T) {
 	HashRest = 1 << 20
 	t.Cleanup(func() { HashRest = prevRest })
 
-	h := newHarness(t, DefaultBlockPages)
+	h := newHarness(t, 16)
 	if _, err := h.src.Exec(`PRAGMA wal_autocheckpoint = 10000`); err != nil {
 		t.Fatal(err)
 	}
@@ -980,7 +980,8 @@ func TestIncrementalBypassesFullHashRest(t *testing.T) {
 		t.Fatalf("full hashes = %d, want 1 (must not re-hash full DB)", fullHashes)
 	}
 
-	// Reset WAL so the source must fall back to a full hash: full-hash rest must still apply.
+	// Reset WAL so the source must fall back to a full hash: full-hash rest must still apply,
+	// and the stale walAnchor must be cleared so subsequent polls skip WAL scanning.
 	if _, err := h.src.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
 		t.Fatal(err)
 	}
@@ -990,6 +991,43 @@ func TestIncrementalBypassesFullHashRest(t *testing.T) {
 	if _, err := h.follower.SyncOnce(context.Background()); !errors.Is(err, ErrCoolingDown) {
 		t.Fatalf("full-hash fallback inside full rest: %v, want ErrCoolingDown", err)
 	}
+	h.source.mu.Lock()
+	if h.source.walAnchor.valid {
+		h.source.mu.Unlock()
+		t.Fatal("stale walAnchor remained valid after failed tryIncremental during fullResting")
+	}
+	h.source.mu.Unlock()
+}
+
+func TestIncrementalTooDirtyDuringFullRestDefersAndClearsAnchor(t *testing.T) {
+	prevRest := HashRest
+	HashRest = 1 << 20
+	t.Cleanup(func() { HashRest = prevRest })
+
+	h := newHarness(t, DefaultBlockPages)
+	if _, err := h.src.Exec(`PRAGMA wal_autocheckpoint = 10000`); err != nil {
+		t.Fatal(err)
+	}
+	fill(t, h.src, 4000, 1000)
+	h.sync(t)
+
+	// Touch >10% of blocks (spread across the table) while fullResting is active.
+	if _, err := h.src.Exec(`UPDATE a SET x = randomblob(1000) WHERE id % 200 = 0`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.follower.SyncOnce(context.Background()); !errors.Is(err, ErrCoolingDown) {
+		t.Fatalf("expected ErrCoolingDown for >10%% dirty blocks during fullResting, got %v", err)
+	}
+	h.source.mu.Lock()
+	if h.source.walAnchor.valid {
+		h.source.mu.Unlock()
+		t.Fatal("expected walAnchor cleared after >10% dirty deferral during fullResting")
+	}
+	h.source.hashEnd = time.Time{}
+	h.source.mu.Unlock()
+
+	h.sync(t)
+	h.assertEqual(t)
 }
 
 func TestExpensiveIncrementalRestAndFenceBypass(t *testing.T) {

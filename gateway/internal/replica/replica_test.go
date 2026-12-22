@@ -1470,6 +1470,9 @@ func TestRestCountsStreaming(t *testing.T) {
 	incrRest := restFor(h.source.incrHashTook)
 	h.source.mu.Unlock()
 	near := func(got, want time.Duration) bool { return (got - want).Abs() < time.Millisecond }
+	if got := incrementalRestFor(time.Minute); got != maxIncrementalRest {
+		t.Fatalf("rest after a minute of incremental hashing: %v, want %v", got, maxIncrementalRest)
+	}
 	if !near(fullRest, 28*time.Second) || !near(fullIncrRest, 10*time.Second) || !near(incrRest, 28*time.Second) {
 		t.Fatalf("2 s of hashing and 10 s of streaming rest %v and %v after a full pass, %v after an incremental one; want 28 s, 10 s and 28 s", fullRest, fullIncrRest, incrRest)
 	}

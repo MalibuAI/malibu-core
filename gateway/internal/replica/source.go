@@ -182,6 +182,11 @@ var HashRest = 9
 // therefore takes more than its share of the time.
 const MaxHashRest = 5 * time.Minute
 
+// maxIncrementalRest caps the rest after an incremental pass. Scattered writes
+// touch most blocks, so such a pass can cost nearly as much as a full hash; a
+// long rest would leave the copy minutes behind and the next pass larger.
+const maxIncrementalRest = 2 * time.Minute
+
 // fullHashInterval is how long a source relies on WAL tracking before it hashes
 // the whole database again.
 const fullHashInterval = time.Hour
@@ -572,6 +577,10 @@ func restFor(took time.Duration) time.Duration {
 	return min(time.Duration(HashRest)*took, MaxHashRest)
 }
 
+func incrementalRestFor(took time.Duration) time.Duration {
+	return min(restFor(took), maxIncrementalRest)
+}
+
 // snapshotClosed sets the rests after a pass that held its snapshot for open.
 // Hashing rests HashRest times its length. The remaining time, mostly streaming
 // to the follower, rests its own length: an open snapshot keeps the WAL from
@@ -589,7 +598,7 @@ func (s *Source) snapshotClosed(open, walTook, hashed time.Duration, full, wide,
 		}
 		spent, rest = walTook+open-hashed, walTook+stream
 	}
-	if (spent >= 250*time.Millisecond || wide) && now.Add(restFor(rest)).After(s.incrHashEnd.Add(restFor(s.incrHashTook))) {
+	if (spent >= 250*time.Millisecond || wide) && now.Add(incrementalRestFor(rest)).After(s.incrHashEnd.Add(incrementalRestFor(s.incrHashTook))) {
 		s.incrHashEnd, s.incrHashTook = now, rest
 	}
 	if served {
@@ -730,7 +739,7 @@ func (s *Source) serve(ctx context.Context, w io.Writer, req SyncRequest, theirs
 	}
 	fenced := s.fenced.Load()
 	fullResting := !fenced && s.hashTook > 0 && time.Since(s.hashEnd) < restFor(s.hashTook)
-	incrResting := !fenced && s.incrHashTook > 0 && time.Since(s.incrHashEnd) < restFor(s.incrHashTook)
+	incrResting := !fenced && s.incrHashTook > 0 && time.Since(s.incrHashEnd) < incrementalRestFor(s.incrHashTook)
 	// The WAL is the only record of what changed, so everything is hashed
 	// again once in a while in case it ever misses a page. This does not
 	// depend on new commits. A fenced source leaves it out to keep the handoff

@@ -444,9 +444,13 @@ func (a *responsesAdapter) translateRequest(body []byte) ([]byte, *responsesTran
 		Truncation         *string          `json:"truncation"`
 		Background         *bool            `json:"background"`
 		PromptCacheKey     json.RawMessage  `json:"prompt_cache_key"`
+		Provider           json.RawMessage  `json:"provider"`
 	}
 	if err := json.Unmarshal(body, &req); err != nil {
 		return nil, &responsesTranslationError{code: "invalid_request", message: "Malformed JSON"}
+	}
+	if !jsonRawIsEmptyValue(req.Provider) {
+		return nil, &responsesTranslationError{code: "unsupported_parameter", param: "provider", message: providerFieldUnsupportedMessage}
 	}
 	candidates, candErr := extractChatModelCandidates(req.Models, req.Model)
 	if candErr != nil {

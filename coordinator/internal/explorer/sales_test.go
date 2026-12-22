@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"strings"
 	"testing"
@@ -1339,5 +1340,58 @@ func TestSalesSinglePassHourlyWiderThanDaily(t *testing.T) {
 	ds := body["daily_spend"].([]any)
 	if len(ds) != 1 {
 		t.Fatalf("daily_spend=%v want 1 row (fresh only, 48h ago excluded)", ds)
+	}
+}
+
+func TestSalesSpaceFormattedHoldTimestampsAndBounds(t *testing.T) {
+	for _, bad := range []any{1e20, -1e20, math.NaN(), math.Inf(1), math.Inf(-1), 1.5, []byte("x")} {
+		if _, err := asInt64(bad, "credits"); err == nil {
+			t.Fatalf("expected asInt64(%v) to fail", bad)
+		}
+	}
+	h, db := newTestExplorer(t, nil)
+	now := time.Now().UTC().Truncate(time.Hour)
+	// Space-formatted UTC timestamps: one just before the 24h hourly cutoff, one at it.
+	beforeHour := now.Add(-25 * time.Hour).Format("2006-01-02 15:04:05")
+	atHour := now.Add(-24 * time.Hour).Format("2006-01-02 15:04:05")
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stmt, err := tx.Prepare(`INSERT INTO prepaid_holds (account_id, request_id, model, bound_credits, after_credit_id, status, charged_credits, created_at_utc, process_epoch)
+		VALUES ('acct_sp', ?, 'm/sp', 0, 0, 'charged', 250, ?, 'e')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stmt.Exec("sp_before", beforeHour); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stmt.Exec("sp_at", atHour); err != nil {
+		t.Fatal(err)
+	}
+	if err := stmt.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	bStore, err := billing.NewStore(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := bStore.BackfillRoutedChargeRollupsSync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	resp := requestExplorer(t, h, http.MethodGet, "/admin/explorer/sales?days=7&spend_hours=24", "operator-key")
+	if resp.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", resp.Code, resp.Body.String())
+	}
+	body := decodeObject(t, resp)
+	hs := body["hourly_spend"].([]any)
+	if len(hs) != 1 || hs[0].(map[string]any)["credits"] != float64(250) {
+		t.Fatalf("hourly_spend=%v want 1 normalized row at sinceHour with 250 credits", hs)
+	}
+	if got := sumField(t, body["daily_spend"].([]any), "credits", nil); got != float64(500) {
+		t.Fatalf("daily_spend total=%v want 500 (both space-formatted rows)", got)
 	}
 }

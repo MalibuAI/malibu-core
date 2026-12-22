@@ -64,7 +64,7 @@ func (s *Server) handleWalletSessionChallenges(w http.ResponseWriter, r *http.Re
 	}
 	models, modelsOK, err := s.canonicalWalletModelAllowlist(r.Context(), req.ModelAllowlist)
 	if err != nil {
-		writeError(w, http.StatusBadGateway, "api_error", "coordinator_models_error", "Coordinator models error")
+		writeError(w, http.StatusBadGateway, "api_error", "models_error", "Could not load models")
 		return
 	}
 	if !modelsOK {

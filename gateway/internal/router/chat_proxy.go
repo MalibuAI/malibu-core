@@ -834,7 +834,7 @@ func (s *Server) dispatchSingleModelChat(
 	if s.routerBackend != nil {
 		if modelCfg, isRouted, poolErr := s.willDispatchRouted(r.Context(), r, chat.Model); poolErr != nil {
 			demand.markGatewayFailure(http.StatusServiceUnavailable, "coordinator_unavailable")
-			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "coordinator_unavailable", "Coordinator status unavailable")
+			writeServiceUnavailable(w, r, writeError)
 			return
 		} else if isRouted {
 			if s.handleRoutedChatForFailoverWithPolicy(w, r, authn, subject, requestedPrivacy, body, chat, demand, true, p) {
@@ -1479,7 +1479,7 @@ func (s *Server) dispatchSingleModelChat(
 		if demand := demandTelemetryFromContext(r.Context()); demand != nil {
 			demand.markGatewayFailure(http.StatusServiceUnavailable, "coordinator_unavailable")
 		}
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "coordinator_unavailable", "Coordinator unavailable")
+		writeServiceUnavailable(w, r, writeError)
 		return
 	}
 	defer resp.Body.Close()

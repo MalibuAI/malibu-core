@@ -299,7 +299,8 @@ func (s *Server) ehbpExpectedModelName(inbound *http.Request, modelCfg config.Ro
 func (s *Server) resolveEHBPKey(r *http.Request, model string, requestedKeyID string) (resolvedEHBPKey, int, string, string) {
 	ctx := r.Context()
 	if m, isTEE, err := s.matchEHBPTEEModel(ctx, model); err != nil {
-		return resolvedEHBPKey{}, http.StatusServiceUnavailable, "coordinator_unavailable", "Coordinator status unavailable"
+		logCoordinatorUnavailable(requestID(r), r.URL.Path)
+		return resolvedEHBPKey{}, http.StatusServiceUnavailable, serviceUnavailableCode, serviceUnavailableMessage
 	} else if isTEE {
 		raw, keyID, boundary, fetchErr := s.fetchEHBPUpstreamKeys(ctx, strings.TrimRight(m.EHBPUpstreamURL, "/"))
 		if fetchErr != nil {
@@ -367,7 +368,7 @@ func (s *Server) fetchCoordinatorEHBPKeys(inbound *http.Request, model, keyID, e
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, strings.TrimRight(s.coordinatorBuyerURL(), "/")+"/v1/ehbp/keys", nil)
 	if err != nil {
-		return nil, "", "", http.StatusServiceUnavailable, "ehbp_keys_unavailable", "Coordinator key discovery unavailable"
+		return nil, "", "", http.StatusServiceUnavailable, "ehbp_keys_unavailable", "Encryption key discovery unavailable"
 	}
 	q := req.URL.Query()
 	if model != "" {
@@ -386,29 +387,29 @@ func (s *Server) fetchCoordinatorEHBPKeys(inbound *http.Request, model, keyID, e
 	}
 	resp, err := s.ehbpNoRedirectClient().Do(req)
 	if err != nil {
-		return nil, "", "", http.StatusServiceUnavailable, "ehbp_keys_unavailable", "Coordinator key discovery unavailable"
+		return nil, "", "", http.StatusServiceUnavailable, "ehbp_keys_unavailable", "Encryption key discovery unavailable"
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, ehbp.MaxDiscoveryBytes+1))
 	if err != nil || int64(len(body)) > ehbp.MaxDiscoveryBytes {
-		return nil, "", "", http.StatusBadGateway, "ehbp_keys_unavailable", "Coordinator key discovery invalid"
+		return nil, "", "", http.StatusBadGateway, "ehbp_keys_unavailable", "Encryption key discovery invalid"
 	}
 	if resp.StatusCode == http.StatusNotFound {
 		return nil, "", "", http.StatusNotFound, "ehbp_keys_unavailable", "No EHBP-capable provider is currently available"
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, "", "", http.StatusBadGateway, "ehbp_keys_unavailable", "Coordinator key discovery unavailable"
+		return nil, "", "", http.StatusBadGateway, "ehbp_keys_unavailable", "Encryption key discovery unavailable"
 	}
 	var payload ehbpKeyJSONPayload
 	if err := json.Unmarshal(body, &payload); err != nil {
-		return nil, "", "", http.StatusBadGateway, "ehbp_keys_unavailable", "Coordinator key discovery malformed"
+		return nil, "", "", http.StatusBadGateway, "ehbp_keys_unavailable", "Encryption key discovery malformed"
 	}
 	raw, err := base64.StdEncoding.DecodeString(payload.ConfigBase64)
 	if err != nil {
-		return nil, "", "", http.StatusBadGateway, "ehbp_keys_unavailable", "Coordinator key config invalid base64"
+		return nil, "", "", http.StatusBadGateway, "ehbp_keys_unavailable", "Encryption key config invalid base64"
 	}
 	if _, err := ehbp.UnmarshalPublicConfig(raw); err != nil {
-		return nil, "", "", http.StatusBadGateway, "ehbp_keys_unavailable", "Coordinator key config invalid"
+		return nil, "", "", http.StatusBadGateway, "ehbp_keys_unavailable", "Encryption key config invalid"
 	}
 	return raw, ehbp.ConfigFingerprint(raw), payload.ModelID, 0, "", ""
 }
@@ -530,7 +531,7 @@ func (s *Server) handleEHBPChat(
 
 	if teeModel, isTEE, matchErr := s.matchEHBPTEEModel(r.Context(), requestedModel); matchErr != nil {
 		demand.markGatewayFailure(http.StatusServiceUnavailable, "coordinator_unavailable")
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "coordinator_unavailable", "Coordinator status unavailable")
+		writeServiceUnavailable(w, r, writeError)
 		return
 	} else if isTEE {
 		*modelOut = teeModel.ID
@@ -1237,7 +1238,7 @@ func (s *Server) handleEHBPCoordinatorRequest(
 	if err != nil {
 		_ = s.refundWalletAwareReservation(subject, requestID(r))
 		demand.markGatewayFailure(http.StatusServiceUnavailable, "coordinator_unavailable")
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "coordinator_unavailable", "Coordinator unavailable")
+		writeServiceUnavailable(w, r, writeError)
 		return
 	}
 	defer resp.Body.Close()

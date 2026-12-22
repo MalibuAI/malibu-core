@@ -246,7 +246,7 @@ At capacity Tier 2 the effective account daily token quota is halved. At Tier 3 
 - `401 missing_bearer_token` or `invalid_api_key`: check the `Authorization: Bearer mp_*` header and `MACPROVIDER_KEY_HASH_SECRET`.
 - `403 api_key_revoked`: rotate/reissue the account key.
 - `429 quota_exhausted`: inspect `/v1/usage` and `X-RateLimit-Reset`.
-- `503 coordinator_unavailable`: check coordinator buyer URL and loopback binding.
+- `503 service_unavailable` (log reason `coordinator_unavailable`): check coordinator buyer URL and loopback binding.
 - `503 provider_unavailable`: coordinator had no immediate provider slot; quota reservation is refunded.
 - `503 public_api_paused`: operator all-public kill switch is active and persisted in `gateway.yaml`.
 - `503 demo_paused`: demo-only kill switch is active; bearer-key traffic should still work.

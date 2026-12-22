@@ -308,7 +308,7 @@ func (s *Server) proxyInternalAccountRouteWithOpts(w http.ResponseWriter, r *htt
 			writeError(w, http.StatusInternalServerError, "server_error", "identity_lookup_failed", "Could not load account identity")
 			return
 		}
-		writeError(w, http.StatusBadGateway, "api_error", "upstream_error", "Could not reach coordinator account service")
+		writeError(w, http.StatusBadGateway, "api_error", "upstream_error", "Could not reach the account service")
 		return
 	}
 	if method == http.MethodPost {
@@ -317,17 +317,17 @@ func (s *Server) proxyInternalAccountRouteWithOpts(w http.ResponseWriter, r *htt
 	upReq.Header.Set("X-Request-ID", requestID(r))
 	resp, err := s.client.Do(upReq)
 	if err != nil {
-		writeError(w, http.StatusBadGateway, "api_error", "upstream_error", "Could not reach coordinator account service")
+		writeError(w, http.StatusBadGateway, "api_error", "upstream_error", "Could not reach the account service")
 		return
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode == http.StatusUnauthorized {
-		writeError(w, http.StatusBadGateway, "api_error", "upstream_error", "Could not reach coordinator account service")
+		writeError(w, http.StatusBadGateway, "api_error", "upstream_error", "Could not reach the account service")
 		return
 	}
 	payload, err := io.ReadAll(io.LimitReader(resp.Body, maxResultBytes+1))
 	if err != nil || int64(len(payload)) > maxResultBytes {
-		writeError(w, http.StatusBadGateway, "api_error", "upstream_error", "Could not reach coordinator account service")
+		writeError(w, http.StatusBadGateway, "api_error", "upstream_error", "Could not reach the account service")
 		return
 	}
 	if resp.StatusCode/100 == 2 && onSuccess != nil {

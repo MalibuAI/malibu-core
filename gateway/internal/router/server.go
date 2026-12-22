@@ -1302,8 +1302,8 @@ func (s *Server) runPublicModelsFetch(flight *publicModelsFlight, reqID string, 
 		case !completedNormally:
 			flight.status = http.StatusServiceUnavailable
 			flight.errType = "service_unavailable"
-			flight.errCode = "coordinator_unavailable"
-			flight.errMsg = "Coordinator unavailable"
+			flight.errCode = serviceUnavailableCode
+			flight.errMsg = serviceUnavailableMessage
 		case errStatus == 0:
 			copied := append([]byte(nil), payload...)
 			s.publicModelsPayload = copied
@@ -1352,7 +1352,7 @@ func (s *Server) buildModelsPayload(ctx context.Context, reqID string, r *http.R
 	defer cancel()
 	upReq, err := http.NewRequestWithContext(reqCtx, http.MethodGet, strings.TrimRight(s.coordinatorBuyerURL(), "/")+"/v1/models", nil)
 	if err != nil {
-		return nil, http.StatusServiceUnavailable, "service_unavailable", "coordinator_unavailable", "Coordinator unavailable", false
+		return nil, http.StatusServiceUnavailable, "service_unavailable", serviceUnavailableCode, serviceUnavailableMessage, false
 	}
 	// SPEC-006 v0.X R-G3 / SPEC-002 v1.4.2 R-2: gateway forwards the
 	// buyer-visible request id verbatim so the coordinator's
@@ -1366,25 +1366,28 @@ func (s *Server) buildModelsPayload(ctx context.Context, reqID string, r *http.R
 	}
 	resp, err := s.client.Do(upReq)
 	if err != nil {
-		return nil, http.StatusServiceUnavailable, "service_unavailable", "coordinator_unavailable", "Coordinator unavailable", true
+		if !errors.Is(ctx.Err(), context.Canceled) { // the buyer hung up
+			logCoordinatorUnavailable(reqID, "/v1/models")
+		}
+		return nil, http.StatusServiceUnavailable, "service_unavailable", serviceUnavailableCode, serviceUnavailableMessage, true
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		// Only a coordinator 5xx counts as down; a 4xx is a refusal.
-		return nil, http.StatusBadGateway, "api_error", "coordinator_models_error", "Coordinator models error", resp.StatusCode >= http.StatusInternalServerError
+		return nil, http.StatusBadGateway, "api_error", "models_error", "Could not load models", resp.StatusCode >= http.StatusInternalServerError
 	}
 	rawBody, err := io.ReadAll(io.LimitReader(resp.Body, maxModelsUpstreamBytes+1))
 	if err != nil {
 		// The connection broke or timed out mid-body.
-		return nil, http.StatusBadGateway, "api_error", "coordinator_models_error", "Coordinator models error", true
+		return nil, http.StatusBadGateway, "api_error", "models_error", "Could not load models", true
 	}
 	if int64(len(rawBody)) > maxModelsUpstreamBytes {
-		return nil, http.StatusBadGateway, "api_error", "coordinator_models_error", "Coordinator models error", false
+		return nil, http.StatusBadGateway, "api_error", "models_error", "Could not load models", false
 	}
 	var body map[string]any
 	if err := json.Unmarshal(rawBody, &body); err != nil || body == nil {
-		return nil, http.StatusBadGateway, "api_error", "coordinator_models_error", "Coordinator models error", false
+		return nil, http.StatusBadGateway, "api_error", "models_error", "Could not load models", false
 	}
 	sanitizeModelsResponse(body, poolID)
 	if poolID == "" {
@@ -1410,7 +1413,7 @@ func (s *Server) buildModelsPayload(ctx context.Context, reqID string, r *http.R
 	}
 	disclosure, ok := s.tier1DisclosureForModelsWithFreshness(body, reqCtx, preferFreshMeta)
 	if !ok {
-		return nil, http.StatusBadGateway, "api_error", "tier2_metadata_unavailable", "Coordinator Tier-2 metadata unavailable", false
+		return nil, http.StatusBadGateway, "api_error", "tier2_metadata_unavailable", "Tier-2 metadata unavailable", false
 	}
 	if poolID == "" && s.cfg.Features.PublishPublicModelIDs() {
 		publishPublicModelIDsWithPolicy(body, &disclosure, s.policy())
@@ -1423,7 +1426,7 @@ func (s *Server) buildModelsPayload(ctx context.Context, reqID string, r *http.R
 	body["onboarding"] = modelsOnboardingMetadata()
 	encoded, err := json.Marshal(body)
 	if err != nil {
-		return nil, http.StatusBadGateway, "api_error", "coordinator_models_error", "Coordinator models error", false
+		return nil, http.StatusBadGateway, "api_error", "models_error", "Could not load models", false
 	}
 	return encoded, 0, "", "", "", false
 }
@@ -2465,7 +2468,7 @@ func (s *Server) handleStickyDelete(w http.ResponseWriter, r *http.Request) {
 	accountID := authn.AccountID
 	upReq, err := http.NewRequestWithContext(r.Context(), r.Method, strings.TrimRight(s.cfg.Coordinator.OperatorURL, "/")+"/internal/sticky?account_id="+url.QueryEscape(accountID), nil)
 	if err != nil {
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "coordinator_unavailable", "Coordinator unavailable")
+		writeServiceUnavailable(w, r, writeError)
 		return
 	}
 	// SPEC-006 v0.X R-G3: gateway forwards the buyer-visible request id
@@ -2480,17 +2483,17 @@ func (s *Server) handleStickyDelete(w http.ResponseWriter, r *http.Request) {
 	upReq.Header.Set("Authorization", "Bearer "+s.cfg.Coordinator.UpstreamCoordinatorBearer())
 	resp, err := s.client.Do(upReq)
 	if err != nil {
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "coordinator_unavailable", "Coordinator unavailable")
+		writeServiceUnavailable(w, r, writeError)
 		return
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		writeError(w, http.StatusBadGateway, "api_error", "coordinator_sticky_error", "Coordinator sticky purge error")
+		writeError(w, http.StatusBadGateway, "api_error", "sticky_error", "Could not read or clear sticky routing")
 		return
 	}
 	var body map[string]any
 	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
-		writeError(w, http.StatusBadGateway, "api_error", "coordinator_sticky_error", "Coordinator sticky purge error")
+		writeError(w, http.StatusBadGateway, "api_error", "sticky_error", "Could not read or clear sticky routing")
 		return
 	}
 	writeJSON(w, resp.StatusCode, body)
@@ -3357,7 +3360,7 @@ var gatewayRetryableByCode = map[string]bool{
 	"rate_limited":               true,
 	// Gateway-generated transient/availability codes (no coordinator-body
 	// equivalent — the gateway itself constructs these envelopes).
-	"coordinator_unavailable":   true,
+	"service_unavailable":       true,
 	"storage_unavailable":       true,
 	"upstream_provider_error":   true,
 	"invalid_provider_usage":    true,
@@ -3607,15 +3610,15 @@ var gatewayPermanentCodes = map[string]bool{
 	"demo_session_check_failed": true, "demo_token_issuance_failed": true,
 	"demo_session_record_failed": true, "api_key_rotation_failed": true,
 	"api_key_revoke_failed": true, "internal_error": true,
-	"coordinator_models_error": true, "coordinator_rate_card_error": true,
-	"coordinator_receipt_error": true, "coordinator_stats_error": true,
+	"models_error": true, "rate_card_error": true,
+	"receipt_error": true, "stats_error": true,
 	"tier2_metadata_unavailable": true, "demo_receipt_forbidden": true,
 	"wallet_session_receipt_forbidden": true,
 	"receipt_forbidden":                true,
 	"usage_load_failed":                true, "keys_load_failed": true,
 	"invalid_swarm_id": true, "invalid_seat_id": true,
 	"swarm_not_found": true, "swarm_usage_load_failed": true,
-	"coordinator_sticky_error": true, "feedback_limit_check_failed": true,
+	"sticky_error": true, "feedback_limit_check_failed": true,
 	"feedback_store_failed": true, "settlement_hold_not_found": true, "settlement_reconcile_load_failed": true, "settlement_release_holds_load_failed": true,
 	"nonce_unavailable": true, "docs_missing": true, "docs_render_failed": true,
 	"privacy_missing": true, "privacy_render_failed": true,
@@ -3796,6 +3799,27 @@ func writeError(w http.ResponseWriter, status int, typ, code, message string) {
 		payload["macprovider"] = metadata
 	}
 	writeJSON(w, status, map[string]any{"error": payload})
+}
+
+// Buyers see this neutral code when an internal dependency cannot be reached
+// (#419). The internal reason stays in logs and demand telemetry.
+const (
+	serviceUnavailableCode    = "service_unavailable"
+	serviceUnavailableMessage = "The service is temporarily unavailable. Please retry shortly."
+)
+
+// writeServiceUnavailable answers 503 with Retry-After when the coordinator
+// cannot be reached. write is the endpoint's own error writer, so
+// /v1/messages keeps its Anthropic error shape.
+func writeServiceUnavailable(w http.ResponseWriter, r *http.Request, write func(w http.ResponseWriter, status int, typ, code, message string)) {
+	if r.Context().Err() == nil { // a buyer that hung up is not an outage
+		logCoordinatorUnavailable(requestID(r), r.URL.Path)
+	}
+	write(w, http.StatusServiceUnavailable, "service_unavailable", serviceUnavailableCode, serviceUnavailableMessage)
+}
+
+func logCoordinatorUnavailable(requestID, path string) {
+	slog.Warn("dependency unavailable", "reason", "coordinator_unavailable", "request_id", requestID, "path", path)
 }
 
 func writeSpec019PreflightError(w http.ResponseWriter, status int, code, message, param string) {

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -96,5 +97,26 @@ func TestDBWriteProbeReturnsThePingError(t *testing.T) {
 	}
 	if err := p.check(context.Background(), func(context.Context) error { return nil }); err != nil {
 		t.Fatalf("after recovery: %v", err)
+	}
+}
+
+func TestBackgroundCheckpointMetricsAreExposed(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "gateway.db")
+	store, err := sqlite.Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	srv := &Server{store: store}
+	const series = "\ngateway_db_wal_checkpoint_runs_total 0\n"
+	if out := srv.dbWritePrometheus(); strings.Contains(out, "gateway_db_wal") {
+		t.Fatalf("WAL series without a background checkpointer:\n%s", out)
+	}
+	if err := store.StartBackgroundCheckpoint(ctx, path, 4000, 12288, nil); err != nil {
+		t.Fatal(err)
+	}
+	if out := srv.dbWritePrometheus(); !strings.Contains(out, series) {
+		t.Fatalf("missing %q in:\n%s", series, out)
 	}
 }

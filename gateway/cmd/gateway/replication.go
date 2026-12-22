@@ -59,9 +59,15 @@ const (
 	maxReplicationInterval     = time.Hour
 	// primaryWALAutoCheckpointPages (~16 MiB at 4 KiB pages) makes the WAL
 	// restart less often, so the source's page tracking has more time to read a
-	// generation before the next one overwrites it. Tracking does not depend on
-	// it: a write connection that was replaced uses SQLite's default of 1000.
+	// generation before the next one overwrites it. The background checkpointer
+	// acts from here on, on its own connection. Without it, and while it fails,
+	// this is the write connection's automatic checkpoint.
 	primaryWALAutoCheckpointPages = 4000
+	// primaryWALHardLimitPages (~256 MiB) is the write connection's automatic
+	// checkpoint while the background checkpointer works. The read snapshot of a
+	// replication pass keeps later frames in the WAL until it closes; a limit
+	// that a pass can reach would have the next commit copy them all.
+	primaryWALHardLimitPages = 65536
 	// replicaPassTimeout bounds one pass (a first seed of a large database
 	// included). A pass is one write transaction: one that runs out rolls
 	// back entirely, and the next pass starts over. A first seed must

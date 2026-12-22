@@ -126,8 +126,9 @@ func readWALHeaderAt0(f *os.File) ([walHeaderSize]byte, bool) {
 }
 
 // readWALAnchor scans walPath from frame 0 and returns the anchor at the last
-// verified committed frame. If the WAL is absent, empty, malformed, exceeds
-// maxWALScanFrames/maxWALScanBytes, or changes while reading, it returns valid=false.
+// verified committed frame. If the WAL is absent, empty, malformed, changes while
+// reading, or has more than maxWALScanBytes to read, it returns valid=false. The
+// file may be larger: it keeps frames of earlier generations after a restart.
 // wantPageSize, when > 0, requires the WAL header's page size to match.
 func readWALAnchor(walPath string, wantPageSize int) walAnchor {
 	return readWALAnchorFrom(walPath, walAnchor{}, wantPageSize)
@@ -176,11 +177,7 @@ func readWALAnchorFromOpts(walPath string, prev walAnchor, wantPageSize int, lag
 		return walAnchor{}
 	}
 	frameSize := int64(walFrameHeaderSize + h.pageSize)
-	totalFrames64 := (fileSize - walHeaderSize) / frameSize
-	if totalFrames64 < 0 || totalFrames64 > maxWALScanFrames {
-		return walAnchor{}
-	}
-	totalFrames := int(totalFrames64)
+	totalFrames := int((fileSize - walHeaderSize) / frameSize)
 
 	startIdx := 0
 	s0, s1 := h.cksum0, h.cksum1
@@ -212,9 +209,7 @@ func readWALAnchorFromOpts(walPath string, prev walAnchor, wantPageSize int, lag
 			prevCommit0, prevCommit1 = prev.cksum0, prev.cksum1
 		}
 	}
-	if int64(totalFrames-startIdx)*frameSize > maxWALScanBytes {
-		return walAnchor{}
-	}
+	maxIdx := startIdx + int(maxWALScanBytes/frameSize)
 	startOff := int64(walHeaderSize) + int64(startIdx)*frameSize
 	if _, err := f.Seek(startOff, io.SeekStart); err != nil {
 		return walAnchor{}
@@ -232,6 +227,9 @@ func readWALAnchorFromOpts(walPath string, prev walAnchor, wantPageSize int, lag
 		salt2 := binary.BigEndian.Uint32(fhdr[12:16])
 		if salt1 != h.salt1 || salt2 != h.salt2 {
 			break
+		}
+		if idx >= maxIdx {
+			return walAnchor{}
 		}
 		want0 := binary.BigEndian.Uint32(fhdr[16:20])
 		want1 := binary.BigEndian.Uint32(fhdr[20:24])

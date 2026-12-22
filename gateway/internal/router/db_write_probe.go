@@ -92,5 +92,8 @@ func (s *Server) dbWritePrometheus() string {
 	if src, ok := s.store.(interface{ WriteHoldsPrometheus() string }); ok {
 		out += src.WriteHoldsPrometheus()
 	}
+	if src, ok := s.store.(interface{ WALCheckpointPrometheus() string }); ok {
+		out += src.WALCheckpointPrometheus()
+	}
 	return out
 }

@@ -157,7 +157,7 @@ func (s *Server) handleUpstreamEvidence(w http.ResponseWriter, r *http.Request) 
 	}
 	m, isTEE, err := s.matchEHBPTEEModel(r.Context(), ehbpInboundModel(r))
 	if err != nil {
-		writeError(w, http.StatusServiceUnavailable, "api_error", "coordinator_unavailable", "Coordinator status unavailable")
+		writeServiceUnavailable(w, r, writeError)
 		return
 	}
 	if !isTEE {

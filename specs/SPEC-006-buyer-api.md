@@ -1,7 +1,9 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.171 (2026-12-22, top-level `provider` is refused)
+**Version:** 0.9.172 (2026-12-22, neutral error codes)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.54, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.172 (2026-12-22, Related: MalibuAI/malibu-core#419):** Gateway error codes and messages no longer name the coordinator. `503 coordinator_unavailable` becomes `503 service_unavailable` with one shared message, still `retryable: true` with `Retry-After`; the status is unchanged. The `502` codes `coordinator_models_error`, `coordinator_rate_card_error`, `coordinator_receipt_error`, `coordinator_stats_error` and `coordinator_sticky_error` become `models_error`, `rate_card_error`, `receipt_error`, `stats_error` and `sticky_error`, classified as before. Clients that match the old codes must switch.
 
 **Change log v0.9.171 (2026-12-22, Related: MalibuAI/malibu-core#424):** §5.4.6 item 5: a non-empty top-level `provider` field on `/v1/chat/completions`, `/v1/responses` and `/v1/messages` is `400` `unsupported_parameter`, before any reservation, dispatch or charge. It used to be dropped silently, so a constraint such as `{"data_collection":"deny"}` looked accepted. On `/v1/messages` this is the one exception to ignoring unknown top-level keys (§5.4a).
 
@@ -1817,11 +1819,13 @@ Streaming errors after headers are sent MUST be emitted as SSE data frames with 
 
 The gateway MUST install panic recovery middleware that converts unexpected panics into HTTP 500 responses in the endpoint's documented error envelope.
 
+**Unreachable internal dependency (#419).** When the gateway cannot reach the coordinator, chat completions, responses, messages, the model lists, the public rate-card and stats feeds and `/v1/sticky` answer HTTP `503` with type `service_unavailable` (`overloaded_error` on `/v1/messages`), code `service_unavailable`, `retryable: true` and a `Retry-After` header. Endpoints with their own documented failure code (for example receipts, account and billing proxies, activity, EHBP key discovery and routed billing) keep that code and status. Gateway-written buyer error codes and messages MUST NOT name internal components; the internal reason `coordinator_unavailable` is kept in logs and demand telemetry. The operator-bearer `/admin/policy/reload` keeps its own code.
+
 **Retryability (`retryable`).** Every coordinator- or gateway-ORIGINATED buyer error envelope (non-streaming JSON body and streaming SSE `error` frame alike, including the experimental Anthropic-shaped `/v1/messages` facade envelope) MUST carry a boolean `retryable` field alongside `code`. `retryable` is envelope metadata: for most codes it equals the code's fixed default classification below, but specific codes carry a documented per-response override — see "Overrides" below. A provider-originated error body forwarded verbatim is a documented exception to the MUST — see "Known carried items" (4).
 
 **Retryable (`true`) — the same request may succeed later without changes, grouped by why:**
 
-- Availability/timeout: `no_provider_available`, `provider_error`, `provider_timeout`, `provider_disconnected`, `provider_failed` (coordinator-generated); `coordinator_unavailable`, `routed_backend_unavailable`, `unlimited_capacity_unavailable` (`503`, `Retry-After: 5`), `upstream_provider_error` (§13.4's error-action table already directs buyers to retry this), `invalid_provider_usage`, `invalid_provider_response` (gateway-generated provider response-shape defects); `request_body_timeout` (gateway-generated HTTP `408`, `Retry-After: 1`, `Connection: close`: timed out reading the inbound request body before any provider work or billing occurred, never trusted from untrusted upstream hops or mid-stream SSE frames). `request_timeout` (v0.9.67, SPEC-006-R024) is permanent (`false`): the stream reached its ceiling while the provider was still producing, the identical request runs into the same limit, and an automatic retry re-bills the partial output.
+- Availability/timeout: `no_provider_available`, `provider_error`, `provider_timeout`, `provider_disconnected`, `provider_failed` (coordinator-generated); `service_unavailable`, `routed_backend_unavailable`, `unlimited_capacity_unavailable` (`503`, `Retry-After: 5`), `upstream_provider_error` (§13.4's error-action table already directs buyers to retry this), `invalid_provider_usage`, `invalid_provider_response` (gateway-generated provider response-shape defects); `request_body_timeout` (gateway-generated HTTP `408`, `Retry-After: 1`, `Connection: close`: timed out reading the inbound request body before any provider work or billing occurred, never trusted from untrusted upstream hops or mid-stream SSE frames). `request_timeout` (v0.9.67, SPEC-006-R024) is permanent (`false`): the stream reached its ceiling while the provider was still producing, the identical request runs into the same limit, and an automatic retry re-bills the partial output.
 - Temporal 429s that ship a machine-readable backoff signal — a `Retry-After` or `X-RateLimit-Reset*` header the buyer can act on: `provisional_quota_exceeded`, `rate_limited` (coordinator); `account_request_rate_exceeded`, `account_concurrency_exceeded`, `plan_slots_busy`, `demo_concurrency_exceeded` (gateway). `quota_exhausted` and `allowance_exhausted` are permanent (`false`) on both services (v0.9.79): the daily quota refills only at the next UTC day, so an automatic retry cannot succeed; `X-RateLimit-Reset` names that instant. SPEC-040's `wallet_session_exhausted` and its `/v1/responses` form `budget_reached` are also permanent; see SPEC-040 for when each is sent.
 - Operator-controlled capacity pauses — the pause condition itself resolves with time, not with a different request: `public_api_paused`, `demo_paused`, `capacity_signup_closed`.
 - Preflight/idempotency infrastructure availability: `preflight_rejected`, `idempotency_unavailable`.
@@ -1871,7 +1875,7 @@ Response status:
 
 - `200` when gateway can reach a coordinator or serve a fresh enough public status snapshot.
 - (v0.9.146) `200` with the last good public listing, marked `X-Malibu-Stale: 1` and `Age`, when the coordinator is down (transport error, timeout or 5xx) and that listing was fetched at most 10 minutes earlier for the current router-backend state and EHBP setting; a background refetch runs at most every 5 seconds meanwhile. An authenticated request without a pool selection, wallet session or demo token, and not for a wholesale account, gets the same listing. A coordinator 4xx, a malformed listing or unavailable Tier-2 metadata never gets it.
-- `502` (`coordinator_models_error`, `tier2_metadata_unavailable`) or `503` (`coordinator_unavailable`) when the coordinator cannot supply a listing and no acceptable snapshot exists.
+- `502` (`models_error`, `tier2_metadata_unavailable`) or `503` (`service_unavailable`) when the coordinator cannot supply a listing and no acceptable snapshot exists.
 
 Response shape:
 
@@ -6731,7 +6735,7 @@ later phases.
    accounts MAY dispatch to a router-only model (governed by coordinator credit
    holds and gateway per-account concurrency limits `account_concurrency_exceeded`,
    not free-tier daily token quotas). Coordinator-first precedence refreshes `/poolz`
-   on cold/expired cache and fails closed (`503 coordinator_unavailable`) if
+   on cold/expired cache and fails closed (`503 service_unavailable`) if
    coordinator status is unreachable.
 3. **Isolated billing lifecycle & write-ahead journal.**
    - Before making the outbound router HTTP call, the gateway calls coordinator

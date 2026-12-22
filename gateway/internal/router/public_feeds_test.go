@@ -522,13 +522,13 @@ func TestPublicFeedsRejectRedirectsAndOversizedBodies(t *testing.T) {
 	}, WithHTTPClient(client))
 
 	redirect := assertStatus(t, h, http.MethodGet, "/v1/rate-card", "", "", "192.0.2.10", http.StatusBadGateway)
-	assertErrorCode(t, redirect.Body.String(), "coordinator_rate_card_error")
+	assertErrorCode(t, redirect.Body.String(), "rate_card_error")
 	if got := redirect.Header().Get("Location"); got != "" {
 		t.Fatalf("redirect Location leaked %q", got)
 	}
 
 	oversize := assertStatus(t, h, http.MethodGet, "/v1/stats/overview", "", "", "192.0.2.10", http.StatusBadGateway)
-	assertErrorCode(t, oversize.Body.String(), "coordinator_stats_error")
+	assertErrorCode(t, oversize.Body.String(), "stats_error")
 }
 
 func TestPublicFeedsAcceptsCoordinatorSizedRateCard(t *testing.T) {
@@ -577,7 +577,7 @@ func TestPublicFeedsRejectsOversizedRateCard(t *testing.T) {
 	}, WithHTTPClient(client))
 
 	resp := assertStatus(t, h, http.MethodGet, "/v1/rate-card", "", "", "192.0.2.10", http.StatusBadGateway)
-	assertErrorCode(t, resp.Body.String(), "coordinator_rate_card_error")
+	assertErrorCode(t, resp.Body.String(), "rate_card_error")
 }
 
 func TestPublicFeedsCoordinatorUnavailable(t *testing.T) {
@@ -590,7 +590,7 @@ func TestPublicFeedsCoordinatorUnavailable(t *testing.T) {
 	}, WithHTTPClient(client))
 
 	resp := assertStatus(t, h, http.MethodGet, "/v1/rate-card", "", "", "192.0.2.10", http.StatusServiceUnavailable)
-	assertErrorCode(t, resp.Body.String(), "coordinator_unavailable")
+	assertErrorCode(t, resp.Body.String(), "service_unavailable")
 }
 
 func TestPublicFeedsCORSMatchesStatus(t *testing.T) {

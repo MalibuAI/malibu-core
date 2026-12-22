@@ -1,7 +1,7 @@
 {
   "id": "receipt-verification",
   "name": "Receipt Verification & Settlement Verdict Finality",
-  "spec_version": "1.0.4",
+  "spec_version": "1.0.5",
   "description": "Models strict whitespace-free base64 receipt parsing, cryptographic signature verification (including Catalog v2 multi-format signed variants under a logical model_id and generalized verified NVIDIA loopback settlement for llamacpp_loopback/vllm_loopback/sglang_loopback under GGUFFileV1/GGUFSplitManifestV1/SafetensorsManifestV1, #38 P1-P2), and monotonic terminal finality of settlement_receipt_verdicts (none -> pending -> verified | zero_settled | quarantined). Exit codes of other verify CLI commands (for example tee PARTIAL = 3) are outside this model.",
   "db_state_mapping": {
     "sig_valid": "Ed25519 signature + JCS canonical hash check (unknown | valid | invalid)",
@@ -86,5 +86,5 @@
   "terminal_states": [
     "verdict in ['verified', 'zero_settled', 'quarantined']"
   ],
-  "latest_change_note": "SPEC-005 v0.6.70 §5.6.3: settlement_receipts.go loads member_pricing_applied, prompt_cache_hit_rate_per_mtok, and prefill_multiplier_ppm from ledger_request_credits and validates non-pool member-priced cached rows against the snapshot's scaled base PAYG bounds and persisted prefill_multiplier_ppm via memberRateBoundsMatch instead of live SIGHUP config or mutable prompt_tokens. Verification verdicts, signatures, and settlement transitions are unchanged."
+  "latest_change_note": "Neutral dependency errors (SPEC-006 v0.9.172, #419): a receipt lookup that fails answers 502 receipt_error (was coordinator_receipt_error). Status codes, retryable flags and modeled transitions are unchanged. Earlier: SPEC-005 v0.6.70 §5.6.3: settlement_receipts.go loads member_pricing_applied, prompt_cache_hit_rate_per_mtok, and prefill_multiplier_ppm from ledger_request_credits and validates non-pool member-priced cached rows against the snapshot's scaled base PAYG bounds and persisted prefill_multiplier_ppm via memberRateBoundsMatch instead of live SIGHUP config or mutable prompt_tokens. Verification verdicts, signatures, and settlement transitions are unchanged."
 }

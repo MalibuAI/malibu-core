@@ -56,7 +56,7 @@ func (s *Server) handleBuyerReceipt(w http.ResponseWriter, r *http.Request) {
 	}
 	view, status, err := s.fetchCoordinatorBuyerReceipt(r, accountID, requestID, operator)
 	if err != nil {
-		writeError(w, http.StatusBadGateway, "api_error", "coordinator_receipt_error", "Could not load receipt")
+		writeError(w, http.StatusBadGateway, "api_error", "receipt_error", "Could not load receipt")
 		return
 	}
 	switch status {
@@ -66,12 +66,12 @@ func (s *Server) handleBuyerReceipt(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "invalid_request_error", "not_found", "Not Found")
 	case http.StatusOK:
 		if containsForbiddenReceiptMaterial(view) {
-			writeError(w, http.StatusBadGateway, "api_error", "coordinator_receipt_error", "Could not load receipt")
+			writeError(w, http.StatusBadGateway, "api_error", "receipt_error", "Could not load receipt")
 			return
 		}
 		writeJSON(w, http.StatusOK, view)
 	default:
-		writeError(w, http.StatusBadGateway, "api_error", "coordinator_receipt_error", "Could not load receipt")
+		writeError(w, http.StatusBadGateway, "api_error", "receipt_error", "Could not load receipt")
 	}
 }
 

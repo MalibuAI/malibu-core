@@ -147,7 +147,7 @@ func (s *Server) handlePublicRateCard(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	s.proxyPublicUpstream(w, r, s.coordinatorBuyerURL(), publicRateCardPath, "coordinator_rate_card_error", "Coordinator rate-card error")
+	s.proxyPublicUpstream(w, r, s.coordinatorBuyerURL(), publicRateCardPath, "rate_card_error", "Could not load the rate card")
 }
 
 func (s *Server) fetchAndStoreRateCardPair(ctx context.Context, r *http.Request, baseURL, requestedPath string, allowIfNoneMatch bool) (bodyFetch, sigFetch publicFeedFetch) {
@@ -345,7 +345,7 @@ func (s *Server) serveMergedRateCard(w http.ResponseWriter, r *http.Request) {
 		return // the client went away; not a coordinator error
 	}
 	if !ok {
-		s.writeFetchedPublicFeed(w, r, fetch, "coordinator_rate_card_error", "Coordinator rate-card error")
+		s.writeFetchedPublicFeed(w, r, fetch, "rate_card_error", "Could not load the rate card")
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
@@ -515,12 +515,12 @@ func (s *Server) serveDerivedRateCardView(w http.ResponseWriter, r *http.Request
 		return // the client went away; not a coordinator error
 	}
 	if !ok {
-		s.writeFetchedPublicFeed(w, r, fetch, "coordinator_rate_card_error", "Coordinator rate-card error")
+		s.writeFetchedPublicFeed(w, r, fetch, "rate_card_error", "Could not load the rate card")
 		return
 	}
 	cache, ok := s.derivedRateCardCache(rawBody)
 	if !ok {
-		writeDerivedRateCardError(w, r.Method, http.StatusBadGateway, "api_error", "coordinator_rate_card_error", "Coordinator rate-card error")
+		writeDerivedRateCardError(w, r.Method, http.StatusBadGateway, "api_error", "rate_card_error", "Could not load the rate card")
 		return
 	}
 	if modelQuery != "" {
@@ -637,27 +637,27 @@ func (s *Server) lookupPublicRateCardRowCached(cache *publicRateCardDerivedCache
 }
 
 func (s *Server) handlePublicRateCardSig(w http.ResponseWriter, r *http.Request) {
-	s.proxyPublicUpstream(w, r, s.coordinatorBuyerURL(), publicRateCardSigPath, "coordinator_rate_card_error", "Coordinator rate-card error")
+	s.proxyPublicUpstream(w, r, s.coordinatorBuyerURL(), publicRateCardSigPath, "rate_card_error", "Could not load the rate card")
 }
 
 func (s *Server) handlePublicStatsOverview(w http.ResponseWriter, r *http.Request) {
-	s.proxyPublicUpstream(w, r, s.coordinatorOperatorURL(), publicStatsPath, "coordinator_stats_error", "Coordinator stats error")
+	s.proxyPublicUpstream(w, r, s.coordinatorOperatorURL(), publicStatsPath, "stats_error", "Could not load stats")
 }
 
 func (s *Server) handlePublicStatsRoutability(w http.ResponseWriter, r *http.Request) {
-	s.proxyPublicUpstream(w, r, s.coordinatorOperatorURL(), publicStatsRoutabilityPath, "coordinator_stats_error", "Coordinator stats error")
+	s.proxyPublicUpstream(w, r, s.coordinatorOperatorURL(), publicStatsRoutabilityPath, "stats_error", "Could not load stats")
 }
 
 func (s *Server) handlePublicStatsProviders(w http.ResponseWriter, r *http.Request) {
-	s.proxyPublicUpstream(w, r, s.coordinatorOperatorURL(), publicStatsProvidersPath, "coordinator_stats_error", "Coordinator stats error")
+	s.proxyPublicUpstream(w, r, s.coordinatorOperatorURL(), publicStatsProvidersPath, "stats_error", "Could not load stats")
 }
 
 func (s *Server) handlePublicStatsGenesisLeaderboard(w http.ResponseWriter, r *http.Request) {
-	s.proxyPublicUpstream(w, r, s.coordinatorOperatorURL(), publicStatsGenesisLeaderboardPath, "coordinator_stats_error", "Coordinator stats error")
+	s.proxyPublicUpstream(w, r, s.coordinatorOperatorURL(), publicStatsGenesisLeaderboardPath, "stats_error", "Could not load stats")
 }
 
 func (s *Server) handlePublicStatsFlopLeaderboard(w http.ResponseWriter, r *http.Request) {
-	s.proxyPublicUpstream(w, r, s.coordinatorOperatorURL(), publicStatsFlopLeaderboardPath, "coordinator_stats_error", "Coordinator stats error")
+	s.proxyPublicUpstream(w, r, s.coordinatorOperatorURL(), publicStatsFlopLeaderboardPath, "stats_error", "Could not load stats")
 }
 
 func (s *Server) proxyPublicUpstream(w http.ResponseWriter, r *http.Request, baseURL, upstreamPath, errorCode, errorMessage string) {
@@ -725,7 +725,7 @@ func (s *Server) proxyRateCardPair(w http.ResponseWriter, r *http.Request, baseU
 
 func (s *Server) writeFetchedPublicFeed(w http.ResponseWriter, r *http.Request, fetched publicFeedFetch, errorCode, errorMessage string) {
 	if fetched.transportErr {
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "coordinator_unavailable", "Coordinator unavailable")
+		writeServiceUnavailable(w, r, writeError)
 		return
 	}
 	if fetched.gatewayErr {

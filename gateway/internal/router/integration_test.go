@@ -491,7 +491,7 @@ func TestModelsCoordinatorUnavailableReturns503(t *testing.T) {
 	})}))
 	key := createAccountAndKey(t, store, cfg, "acct_models_unavailable")
 	resp := assertStatus(t, h, http.MethodGet, "/v1/models", key, "", "1.2.3.4", http.StatusServiceUnavailable)
-	assertErrorCode(t, resp.Body.String(), "coordinator_unavailable")
+	assertErrorCode(t, resp.Body.String(), "service_unavailable")
 }
 
 func TestCapacityTierOneClosesSignupButExistingKeyWorks(t *testing.T) {

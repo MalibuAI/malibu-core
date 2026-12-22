@@ -226,7 +226,7 @@ func InspectImportSnapshot(ctx context.Context, path string) (ImportSnapshotRepo
 // UpdatedAt is what makes router.loadRuntimeKillSwitch apply it over the
 // measured config.
 func ImportLockdownKillSwitch(now time.Time) storage.KillSwitchState {
-	return storage.KillSwitchState{AllPublicAPI: true, DemoOnly: true, InstantSignupOff: true, UpdatedAt: now.UTC()}
+	return storage.KillSwitchState{AllPublicAPI: true, DemoOnly: true, InstantSignupOff: true, SellerMarketplaceOff: true, UpdatedAt: now.UTC()}
 }
 
 // ImportLockdownMaxCapacityTier caps the imported capacity tier. Tiers keep

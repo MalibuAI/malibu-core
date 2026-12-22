@@ -178,22 +178,31 @@ func (s *Server) reserveAllowanceOnly(ctx context.Context, subject *usageSubject
 		return storage.QuotaDecision{}, nil, false
 	}
 	if !s.allowanceActive(ctx, subject.AccountID, req.WindowDate) && !s.hasSpendableFunding(subject.AccountID) {
-		if hint := prepaidProbeHintFromContext(ctx); hint != nil && hint.probed && hint.confirmedZero && !hint.funded && !hint.semSaturated {
+		if hint := prepaidProbeHintFromContext(ctx); hint != nil && hint.probed && !hint.funded && ((hint.confirmedZero && !hint.semSaturated) || (hint.semSaturated && isInstantSignupAccount(subject.AccountID))) {
 			return storage.QuotaDecision{}, nil, false
 		}
-		if !s.allowanceActive(ctx, subject.AccountID, prepaidMarker) {
+		// Never let an optimistic prepaidMarker (deposit-intent or unverified
+		// PAYMENT-SIGNATURE) bypass instant-signup probe isolation or saturation
+		// fail-closed. Credited deposits (/v1/balance/deposit-tx), topups
+		// (/v1/balance/topup), and balance reads (/v1/balance) persist
+		// instant_funded, so funded acct_inst_* accounts pass above via
+		// hasSpendableFunding without probing (only unprobed background deposits
+		// face a transient 429 window while both instant probe slots saturate).
+		if isInstantSignupAccount(subject.AccountID) || !s.allowanceActive(ctx, subject.AccountID, prepaidMarker) {
 			if !subject.PrepaidAccount {
 				return storage.QuotaDecision{}, nil, false
 			}
 			if hint := prepaidProbeHintFromContext(ctx); hint != nil && hint.probed {
-				if !hint.funded && !hint.semSaturated {
+				if !hint.funded && (!hint.semSaturated || isInstantSignupAccount(subject.AccountID)) {
 					return storage.QuotaDecision{}, nil, false
 				}
 			} else {
-				// When syncFundingProbeSem saturates, AllowanceOnly still requires
-				// synchronous coordinator admitAllowance approval (SPEC-050-R007) before dispatch.
+				// When syncFundingProbeSem saturates, non-instant accounts fall
+				// through to synchronous coordinator admitAllowance approval
+				// (SPEC-050-R007); instant-signup accounts fail closed locally
+				// so floods cannot amplify SQLite writes or coordinator probes.
 				funded, _, semSaturated := s.probePrepaidBalanceStatus(ctx, subject.AccountID)
-				if !funded && !semSaturated {
+				if !funded && (!semSaturated || isInstantSignupAccount(subject.AccountID)) {
 					return storage.QuotaDecision{}, nil, false
 				}
 			}
@@ -395,7 +404,7 @@ func (s *Server) handleStakeProxy(w http.ResponseWriter, r *http.Request) {
 		}
 		body = raw
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), s.cfg.CoordinatorTimeout())
+	ctx, cancel := context.WithTimeout(r.Context(), s.policy().CoordinatorTimeout())
 	defer cancel()
 	upReq, err := newInternalUpstreamRequest(ctx, method, s.stakeUpstreamTarget(route), stakeUpstreamPrefix, body)
 	if err != nil {

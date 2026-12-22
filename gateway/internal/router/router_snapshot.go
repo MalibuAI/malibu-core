@@ -524,16 +524,16 @@ func (m *routerBackendManager) reloadSnapshotBytes(raw, sigRaw []byte, now time.
 	if snap.BreakerCooldownSeconds > 0 {
 		cooldown = time.Duration(snap.BreakerCooldownSeconds) * time.Second
 	}
-	var prevSem map[string]chan struct{}
+	var prevSlots map[string]*routedModelSlots
 	if cur != nil {
-		prevSem = cur.modelSem
+		prevSlots = cur.modelSlots
 	}
 	m.baseModels = append([]config.RouterBackendModelConfig(nil), snap.Models...)
 	merged, added := mergeBaseAndDiscoveredModelsWithPresence(m.baseModels, m.discoveredModels, m.discoveredPresence, m.cfg.Discovery.ShouldEnrichStaticModels())
 	next := buildRouterBackendState(
 		merged,
 		max(m.cfg.PerModelConcurrency, 1),
-		prevSem,
+		prevSlots,
 		thresh,
 		cooldown,
 		snap.Version,
@@ -641,7 +641,24 @@ func (s *Server) handleRouterBackendStatus(w http.ResponseWriter, r *http.Reques
 	if !s.operatorAuthorized(w, r) {
 		return
 	}
-	writeJSON(w, http.StatusOK, s.RouterBackendStatus())
+	writeJSON(w, http.StatusOK, s.routerBackendStatusWithLoad())
+}
+
+// routerBackendLoadStatus is the operator status: the snapshot summary plus
+// what is in use right now, so saturation is visible.
+type routerBackendLoadStatus struct {
+	RouterSnapshotStatus
+	GlobalSlots RouterSlotUsage            `json:"global_slots"`
+	ModelSlots  map[string]RouterSlotUsage `json:"model_slots,omitempty"`
+	InFlight    map[string]int64           `json:"in_flight"`
+}
+
+func (s *Server) routerBackendStatusWithLoad() routerBackendLoadStatus {
+	out := routerBackendLoadStatus{RouterSnapshotStatus: s.RouterBackendStatus(), InFlight: s.inflight.snapshot()}
+	if s.routerBackend != nil {
+		out.GlobalSlots, out.ModelSlots = s.routerBackend.slotUsage()
+	}
+	return out
 }
 
 func (s *Server) handleRouterBackendReload(w http.ResponseWriter, r *http.Request) {

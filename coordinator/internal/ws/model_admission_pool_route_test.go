@@ -108,3 +108,24 @@ func TestPoolRouteSessionBoundMember(t *testing.T) {
 		t.Fatal("a row (snapshot-manifest) pair never binds on the pool path")
 	}
 }
+
+func TestPoolRuntimeMemberAlgorithmMapsCUDAToSafetensorsManifestV1(t *testing.T) {
+	for _, cudaRT := range []string{"vllm_loopback", "tensorfold_loopback", "sglang_loopback"} {
+		if isMLXSnapshotLoopbackRuntimeSource(cudaRT) {
+			t.Fatalf("isMLXSnapshotLoopbackRuntimeSource(%q) = true, want false", cudaRT)
+		}
+		if !isSafetensorsLoopbackRuntimeSource(cudaRT) {
+			t.Fatalf("isSafetensorsLoopbackRuntimeSource(%q) = false, want true", cudaRT)
+		}
+		alg, ok := poolRuntimeMemberAlgorithm(cudaRT)
+		if !ok || alg != modelidentity.SafetensorsManifestV1 {
+			t.Fatalf("poolRuntimeMemberAlgorithm(%q) = (%q, %v), want (%q, true)", cudaRT, alg, ok, modelidentity.SafetensorsManifestV1)
+		}
+	}
+	for _, mlxRT := range []string{"mlxlm_loopback", "omlx_loopback"} {
+		alg, ok := poolRuntimeMemberAlgorithm(mlxRT)
+		if !ok || alg != modelidentity.SnapshotManifestV1 {
+			t.Fatalf("poolRuntimeMemberAlgorithm(%q) = (%q, %v), want (%q, true)", mlxRT, alg, ok, modelidentity.SnapshotManifestV1)
+		}
+	}
+}

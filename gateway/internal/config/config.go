@@ -40,7 +40,11 @@ type Config struct {
 	Explorer      ExplorerConfig      `yaml:"explorer"`
 	Features      FeaturesConfig      `yaml:"features"`
 	RouterBackend RouterBackendConfig `yaml:"router_backend"`
+	RuntimePolicy RuntimePolicyConfig `yaml:"runtime_policy"`
 	Notifications NotificationsConfig `yaml:"notifications"`
+	Support       SupportConfig       `yaml:"support"`
+	// SellerMarketplace is the SPEC-056 seller marketplace (off by default).
+	SellerMarketplace SellerMarketplaceConfig `yaml:"seller_marketplace"`
 }
 
 type RouterBackendConfig struct {
@@ -71,6 +75,12 @@ type RouterBackendConfig struct {
 	SnapshotPollSeconds      int                          `yaml:"snapshot_poll_s,omitempty" json:"snapshot_poll_s,omitempty"`
 	Discovery                RouterBackendDiscoveryConfig `yaml:"discovery,omitempty" json:"discovery,omitempty"`
 	Models                   []RouterBackendModelConfig   `yaml:"models" json:"models"`
+
+	// UnlimitedPaceMaxWaitSeconds bounds how long the gateway holds one
+	// Unlimited slow-lane request before answering 429 (0 = default 210 s).
+	// At most MaxUnlimitedPaceMaxWaitSeconds: agent clients count the wait
+	// for response headers against a 5 minute idle timeout.
+	UnlimitedPaceMaxWaitSeconds int `yaml:"unlimited_pace_max_wait_s,omitempty" json:"unlimited_pace_max_wait_s,omitempty"`
 	// ImageModels are routed image-generation models (SPEC-006 §5.12).
 	ImageModels []RouterBackendImageModelConfig `yaml:"image_models,omitempty" json:"image_models,omitempty"`
 	// ImageMaxConcurrency caps image jobs in flight per gateway instance,
@@ -78,6 +88,13 @@ type RouterBackendConfig struct {
 	ImageMaxConcurrency int `yaml:"image_max_concurrency,omitempty" json:"image_max_concurrency,omitempty"`
 	// VideoModels are routed asynchronous video models (SPEC-006-R033).
 	VideoModels []RouterBackendVideoModelConfig `yaml:"video_models,omitempty" json:"video_models,omitempty"`
+	// AudioModels are routed voice models (SPEC-006-R041).
+	AudioModels []RouterBackendAudioModelConfig `yaml:"audio_models,omitempty" json:"audio_models,omitempty"`
+	// AudioMaxConcurrency caps speech and transcription jobs in flight per
+	// gateway instance (default 8); RealtimeMaxSessions caps open realtime
+	// sessions (default 32).
+	AudioMaxConcurrency int `yaml:"audio_max_concurrency,omitempty" json:"audio_max_concurrency,omitempty"`
+	RealtimeMaxSessions int `yaml:"realtime_max_sessions,omitempty" json:"realtime_max_sessions,omitempty"`
 	// VideoMaxActivePerAccount and VideoMaxActive cap video jobs that are
 	// not yet terminal (defaults 2 and 32).
 	VideoMaxActivePerAccount int `yaml:"video_max_active_per_account,omitempty" json:"video_max_active_per_account,omitempty"`
@@ -85,6 +102,125 @@ type RouterBackendConfig struct {
 	// VideoMaxCreatesPerHour caps video jobs one account may create per
 	// hour (default 30).
 	VideoMaxCreatesPerHour int `yaml:"video_max_creates_per_hour,omitempty" json:"video_max_creates_per_hour,omitempty"`
+	// VideoInputReferenceMaxTotalBytes caps the memory all held start
+	// frames may use together (default 64 MiB, at most 128 MiB).
+	VideoInputReferenceMaxTotalBytes int64 `yaml:"video_input_reference_max_total_bytes,omitempty" json:"video_input_reference_max_total_bytes,omitempty"`
+	// SlotQueueMaxWaitMs ([0, 30000]) and SlotQueueMaxDepth ([0, 512]) bound
+	// the FIFO wait for a routed concurrency slot (SPEC-006-R030 item 5).
+	// Both 0 (default) refuses at once with 429 routed_backend_busy; both
+	// must be set together.
+	SlotQueueMaxWaitMs int `yaml:"slot_queue_max_wait_ms,omitempty" json:"slot_queue_max_wait_ms,omitempty"`
+	SlotQueueMaxDepth  int `yaml:"slot_queue_max_depth,omitempty" json:"slot_queue_max_depth,omitempty"`
+	// OfflineAdmit is the routed offline admit (SPEC-006-R030 item 3): admit
+	// a funded routed request locally while the coordinator admit is
+	// unreachable, journal it and replay it later. Off by default; the
+	// coordinator must run with routed_billing.late_admit.enabled first.
+	OfflineAdmit RouterBackendOfflineAdmitConfig `yaml:"offline_admit,omitempty" json:"offline_admit,omitempty"`
+	// FreeAccess is the free routed model perk: see RouterBackendFreeAccessConfig.
+	FreeAccess RouterBackendFreeAccessConfig `yaml:"free_access,omitempty" json:"free_access,omitempty"`
+}
+
+// RouterBackendFreeAccessConfig serves ModelID at no charge to accounts with
+// an active paid subscription. The coordinator decides entitlement and the
+// daily limits (free_access.*) and admits a zero-bound hold; the gateway sends
+// the request only to the relay leg of PaidModelID, re-pointed at the relay's
+// free service UpstreamID, with an opaque per-account reference. There is no
+// fallback: when the free service is off, busy, gone or over its limit the
+// gateway answers 429 naming PaidModelID.
+//
+// ModelID, and every "-free" spelling that resolves to PaidModelID, is always
+// claimed by this feature, so a free request is never billed as the paid
+// model even while Enabled is false.
+type RouterBackendFreeAccessConfig struct {
+	// Enabled serves the free model and lists it in /v1/models. Default false.
+	Enabled bool `yaml:"enabled" json:"enabled,omitempty"`
+	// ModelID is the public free model id (default
+	// deepseek-v4.1-flash-1214-free). It must end in "-free".
+	ModelID string `yaml:"model_id,omitempty" json:"model_id,omitempty"`
+	// PaidModelID is the routed paid model the free one shadows and that 429s
+	// point to (default deepseek-v4.1-flash-1214).
+	PaidModelID string `yaml:"paid_model_id,omitempty" json:"paid_model_id,omitempty"`
+	// UpstreamID is the relay's free service slug (default
+	// deepseek-v4.1-flash-1214-free).
+	UpstreamID string `yaml:"upstream_id,omitempty" json:"upstream_id,omitempty"`
+}
+
+// Free access defaults.
+const (
+	DefaultFreeAccessModelID     = "deepseek-v4.1-flash-1214-free"
+	DefaultFreeAccessPaidModelID = "deepseek-v4.1-flash-1214"
+	DefaultFreeAccessUpstreamID  = "deepseek-v4.1-flash-1214-free"
+)
+
+// Effective returns the config with defaults filled in for empty ids.
+func (f RouterBackendFreeAccessConfig) Effective() RouterBackendFreeAccessConfig {
+	f.ModelID = strings.ToLower(strings.TrimSpace(f.ModelID))
+	if f.ModelID == "" {
+		f.ModelID = DefaultFreeAccessModelID
+	}
+	f.PaidModelID = strings.TrimSpace(f.PaidModelID)
+	if f.PaidModelID == "" {
+		f.PaidModelID = DefaultFreeAccessPaidModelID
+	}
+	f.UpstreamID = strings.TrimSpace(f.UpstreamID)
+	if f.UpstreamID == "" {
+		f.UpstreamID = DefaultFreeAccessUpstreamID
+	}
+	return f
+}
+
+func validateRouterBackendFreeAccess(f RouterBackendFreeAccessConfig) error {
+	e := f.Effective()
+	for _, item := range []struct{ name, v string }{
+		{"router_backend.free_access.model_id", e.ModelID},
+		{"router_backend.free_access.paid_model_id", e.PaidModelID},
+		{"router_backend.free_access.upstream_id", e.UpstreamID},
+	} {
+		if len(item.v) > 128 {
+			return fmt.Errorf("%s must be at most 128 characters", item.name)
+		}
+		for i := 0; i < len(item.v); i++ {
+			ch := item.v[i]
+			if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '.' || ch == '_' || ch == '/') {
+				return fmt.Errorf("%s contains invalid character %q", item.name, ch)
+			}
+		}
+	}
+	if !strings.HasSuffix(e.ModelID, "-free") || strings.Contains(e.ModelID, "/") {
+		return fmt.Errorf("router_backend.free_access.model_id must be a bare model id ending in -free")
+	}
+	if strings.HasSuffix(strings.ToLower(e.PaidModelID), "-free") {
+		return fmt.Errorf("router_backend.free_access.paid_model_id must not end in -free")
+	}
+	return nil
+}
+
+// RouterBackendOfflineAdmitConfig bounds the routed offline admit. The cap is
+// per gateway process: each blue/green colour keeps its own.
+type RouterBackendOfflineAdmitConfig struct {
+	Enabled bool `yaml:"enabled" json:"enabled,omitempty"`
+	// MaxCreditsPerAccount is the absolute per-account cap on unreconciled
+	// offline exposure (micro-USD credits; default 1_000_000 = $1).
+	MaxCreditsPerAccount int64 `yaml:"max_credits_per_account" json:"max_credits_per_account,omitempty"`
+	// BalancePercent caps exposure at this share of the last known prepaid
+	// balance (default 10).
+	BalancePercent int64 `yaml:"balance_percent" json:"balance_percent,omitempty"`
+	// SnapshotMaxAgeSeconds is how old the last admit snapshot of an account
+	// may be for an offline admit (default 900).
+	SnapshotMaxAgeSeconds int `yaml:"snapshot_max_age_seconds" json:"snapshot_max_age_seconds,omitempty"`
+	// MaxOpenHoldsPerAccount caps an account's offline holds not yet sealed
+	// (default 50).
+	MaxOpenHoldsPerAccount int `yaml:"max_open_holds_per_account" json:"max_open_holds_per_account,omitempty"`
+	// MaxOpenHoldsTotal caps this process's offline holds not yet sealed
+	// (default 5000).
+	MaxOpenHoldsTotal int `yaml:"max_open_holds_total" json:"max_open_holds_total,omitempty"`
+	// MaxPromptTokensBound refuses an offline admit whose prompt bound is
+	// at or above it (default 128000). The gateway does not know the
+	// coordinator's billing.long_context_prefill_tiers, which apply at
+	// prompt >= min_prompt_tokens: set it at or below the smallest tier's
+	// min_prompt_tokens so an offline bound is never priced below the
+	// coordinator's.
+	MaxPromptTokensBound int64 `yaml:"max_prompt_tokens_bound" json:"max_prompt_tokens_bound,omitempty"`
 }
 
 type RouterBackendDiscoveryConfig struct {
@@ -124,6 +260,9 @@ type RouterBackendUpstreamConfig struct {
 	// ZDR marks this leg as zero-data-retention for X-Malibu-Trust: zdr. Set
 	// only for an upstream contractually bound to retain nothing.
 	ZDR bool `yaml:"zdr,omitempty" json:"zdr,omitempty"`
+	// UnlimitedEligible marks this upstream leg as enforcing the Unlimited Plan
+	// cost ceiling (e.g. a relay leg). Used when a model has multiple upstreams.
+	UnlimitedEligible bool `yaml:"unlimited_eligible,omitempty" json:"unlimited_eligible,omitempty"`
 }
 
 // EffectiveAdaptiveScoring reports whether sliding-window upstream scoring with
@@ -204,6 +343,9 @@ type RouterBackendModelConfig struct {
 	// ZDR marks the model's own base_url leg (used when Upstreams is empty)
 	// as zero-data-retention for X-Malibu-Trust: zdr.
 	ZDR bool `yaml:"zdr,omitempty" json:"zdr,omitempty"`
+	// FreeAccess marks the gateway-built free access route
+	// (router_backend.free_access). Never read from config or a snapshot.
+	FreeAccess bool `yaml:"-" json:"-"`
 }
 
 // EffectiveDiscoveryEnrich reports whether discovery should overwrite static
@@ -335,6 +477,61 @@ type CoordinatorConfig struct {
 type StorageConfig struct {
 	Driver string `yaml:"driver"`
 	DBPath string `yaml:"db_path"`
+	// DemandRetentionHours bounds how long raw demand_events rows are kept
+	// (default 72h / 3 days; allowed range 1..336 hours).
+	DemandRetentionHours int `yaml:"demand_retention_hours"`
+	// Retention runs the background pruner of usage_events and
+	// concurrency_reservations (decision log Entry 77A, SPEC-006 §14.3).
+	// The retention periods are fixed in code and in the database
+	// triggers (35 days / 8 days); only the mode and pacing are set here.
+	Retention StorageRetentionConfig `yaml:"retention"`
+}
+
+// StorageRetentionConfig sets each table's retention mode and the pruner's
+// pacing. Modes: "off" (default), "dry_run" (count rows past the floor,
+// delete nothing) and "delete".
+type StorageRetentionConfig struct {
+	ConcurrencyReservations string `yaml:"concurrency_reservations"`
+	UsageEvents             string `yaml:"usage_events"`
+	// IntervalMinutes is the time between passes (default 60).
+	IntervalMinutes int `yaml:"interval_minutes"`
+	// BatchSize is the rows per write transaction (default 250, max 1000).
+	BatchSize int `yaml:"batch_size"`
+	// BatchPauseMillis is the sleep between write transactions (default 250).
+	BatchPauseMillis int `yaml:"batch_pause_ms"`
+	// MaxRowsPerPass caps one pass per table (default 100000).
+	MaxRowsPerPass int `yaml:"max_rows_per_pass"`
+}
+
+// RetentionModeValid reports whether mode is a storage.retention mode.
+func RetentionModeValid(mode string) bool {
+	switch mode {
+	case "off", "dry_run", "delete":
+		return true
+	}
+	return false
+}
+
+func (r StorageRetentionConfig) validate() error {
+	if !RetentionModeValid(r.ConcurrencyReservations) {
+		return fmt.Errorf("storage.retention.concurrency_reservations must be off, dry_run or delete")
+	}
+	if !RetentionModeValid(r.UsageEvents) {
+		return fmt.Errorf("storage.retention.usage_events must be off, dry_run or delete")
+	}
+	if r.IntervalMinutes < 5 || r.IntervalMinutes > 24*60 {
+		return fmt.Errorf("storage.retention.interval_minutes must be between 5 and 1440")
+	}
+	if r.BatchSize < 1 || r.BatchSize > 1000 {
+		return fmt.Errorf("storage.retention.batch_size must be between 1 and 1000")
+	}
+	if r.BatchPauseMillis < 0 || r.BatchPauseMillis > 10_000 {
+		return fmt.Errorf("storage.retention.batch_pause_ms must be between 0 and 10000")
+	}
+	if r.MaxRowsPerPass < r.BatchSize || r.MaxRowsPerPass > 10_000_000 {
+		return fmt.Errorf("storage.retention.max_rows_per_pass must be between batch_size and 10000000")
+	}
+	return nil
 }
 
 type AuthConfig struct {
@@ -342,6 +539,7 @@ type AuthConfig struct {
 	KeyHash             string               `yaml:"key_hash"`
 	KeyHashSecret       string               `yaml:"key_hash_secret"`
 	GitHubOAuthEnabled  bool                 `yaml:"github_oauth_enabled"`
+	GoogleOAuthEnabled  bool                 `yaml:"google_oauth_enabled"`
 	OAuth               OAuthConfig          `yaml:"oauth"`
 	Demo                DemoConfig           `yaml:"demo"`
 	WalletSessions      WalletSessionsConfig `yaml:"wallet_sessions"`
@@ -380,6 +578,15 @@ type OAuthConfig struct {
 	ReturnToAllowlist []string          `yaml:"return_to_allowlist"`
 	StateMaxPerIP     int               `yaml:"state_max_per_ip"`
 	GitHub            GitHubOAuthConfig `yaml:"github"`
+	Google            GoogleOAuthConfig `yaml:"google"`
+}
+
+type GoogleOAuthConfig struct {
+	ClientID     string `yaml:"client_id"`
+	ClientSecret string `yaml:"client_secret"`
+	AuthorizeURL string `yaml:"authorize_url"`
+	TokenURL     string `yaml:"token_url"`
+	UserInfoURL  string `yaml:"userinfo_url"`
 }
 
 type GitHubOAuthConfig struct {
@@ -421,6 +628,12 @@ type QuotasConfig struct {
 	// and GitHubSignupGlobalPerDay network-wide, over 24h.
 	GitHubSignupAccountsPerSubnetPerDay int `yaml:"github_signup_accounts_per_subnet_per_day"`
 	GitHubSignupGlobalPerDay            int `yaml:"github_signup_global_per_day"`
+	// GoogleSignupAccountsPerIPPerDay, GoogleSignupAccountsPerSubnetPerDay,
+	// and GoogleSignupGlobalPerDay cap new Google OAuth accounts over 24h
+	// (surface signup_google) in their own isolated buckets.
+	GoogleSignupAccountsPerIPPerDay     int `yaml:"google_signup_accounts_per_ip_per_day"`
+	GoogleSignupAccountsPerSubnetPerDay int `yaml:"google_signup_accounts_per_subnet_per_day"`
+	GoogleSignupGlobalPerDay            int `yaml:"google_signup_global_per_day"`
 	// WalletSignupAccountsPerIPPerDay caps new wallet sign-in accounts per
 	// client IP (IPv6 /64) over 24h (surface signup_wallet). A wallet keypair
 	// costs nothing to make and each new account gets the free daily
@@ -448,7 +661,12 @@ type QuotasConfig struct {
 	// (covering regular GitHub/wallet free accounts as well as acct_inst_*).
 	// Paid/funded, wholesale, and model-exempt accounts keep normal limits.
 	// 0 disables the free-tier concurrency cap.
-	FreeAccountConcurrency int  `yaml:"free_account_concurrency"`
+	FreeAccountConcurrency int `yaml:"free_account_concurrency"`
+	// ReaperIntervalHours is the cadence of terminal quota_reservations
+	// retention and the SPEC-022 stale settlement-hold age-out. Expiry of
+	// stale active holds runs on its own one-minute sweep (cmd/gateway
+	// reservationExpirySweepInterval) and inside each admission for the
+	// admitted account.
 	ReaperIntervalHours    uint `yaml:"reaper_interval_hours"`
 	ReservationMaxAgeHours uint `yaml:"reservation_max_age_hours"`
 	// StaleSettlementHoldGraceHours is how long past its expiry a SPEC-022
@@ -546,6 +764,9 @@ type KillSwitchConfig struct {
 	AllPublicAPI bool `yaml:"all_public_api"`
 	// InstantSignupOff closes SPEC-006-R031 POST /v1/signup/instant at runtime.
 	InstantSignupOff bool `yaml:"instant_signup_off"`
+	// SellerMarketplaceOff stops the SPEC-056 /v1/seller/* API and seller
+	// routing at runtime; payouts are paused separately in the Coordinator.
+	SellerMarketplaceOff bool `yaml:"seller_marketplace_off"`
 }
 
 type CapacityConfig struct {
@@ -639,7 +860,12 @@ type SettlementConfig struct {
 	// fail-open).
 	JournalMaxTotalBytes int64 `yaml:"journal_max_total_bytes"`
 	// JournalRetentionHours bounds how long a fully-sealed, quarantine-free
-	// segment is kept before pruning.
+	// segment is kept before pruning. Segments holding an unsealed or
+	// quarantined effect are never pruned, whatever their age. The default
+	// (6 h) keeps the retained journal far under JournalMaxTotalBytes at
+	// 300k routed requests/day and keeps each recovery scan (which reads the
+	// whole journal, holding roughly 2.5x its size in memory) small; see
+	// SPEC-006 v0.9.149 and TestJournalDefaultsHoldPlanningLoadWithinRetention.
 	JournalRetentionHours int `yaml:"journal_retention_hours"`
 	// JournalRecoveryIntervalSeconds paces the recovery loop. It is
 	// deliberately its OWN knob rather than a reuse of
@@ -693,6 +919,34 @@ type FeaturesConfig struct {
 	TrustedPools             TrustedPoolsConfig       `yaml:"trusted_pools"`
 	EHBP                     EHBPConfig               `yaml:"ehbp"`
 	InstantSignup            InstantSignupConfig      `yaml:"instant_signup"`
+	DeviceAuth               DeviceAuthConfig         `yaml:"device_auth"`
+}
+
+// DeviceAuthConfig configures SPEC-006-R040 RFC 8628 device authorization
+// (/v1/auth/device/*, malibu-core#300): a CLI or agent gets an API key after
+// the buyer approves it in Console. Default-off.
+//
+// VerificationURI is the Console connect page shown to the buyer; the
+// user code is appended as ?code= for verification_uri_complete.
+// MaxLive caps live (unexpired) authorizations across all clients.
+// StartPerIPPerMinute and PollPerIPPerMinute bound start and poll per
+// client (an IPv4 address or an IPv6 /64); StartPerSubnetPerMinute bounds
+// start per IPv4 /24 or IPv6 /48. DecidePerAccountPerMinute bounds lookup
+// and approve per account (and, at three times the value, per client).
+// MaxActiveKeysPerAccount is the most active API keys an account may hold
+// for a device approval to add one. MaxLivePerSubnet caps live
+// authorizations started from one IPv4 /24 or IPv6 /48, so filling MaxLive
+// takes MaxLive/MaxLivePerSubnet subnets.
+type DeviceAuthConfig struct {
+	Enabled                   bool   `yaml:"enabled"`
+	VerificationURI           string `yaml:"verification_uri"`
+	MaxLive                   int    `yaml:"max_live"`
+	StartPerIPPerMinute       int    `yaml:"start_per_ip_per_minute"`
+	StartPerSubnetPerMinute   int    `yaml:"start_per_subnet_per_minute"`
+	PollPerIPPerMinute        int    `yaml:"poll_per_ip_per_minute"`
+	DecidePerAccountPerMinute int    `yaml:"decide_per_account_per_minute"`
+	MaxActiveKeysPerAccount   int    `yaml:"max_active_keys_per_account"`
+	MaxLivePerSubnet          int    `yaml:"max_live_per_subnet"`
 }
 
 // PublishPublicModelIDs reports whether GET /v1/models emits clean canonical
@@ -717,6 +971,12 @@ type EHBPConfig struct {
 	Enabled         bool   `yaml:"enabled"`
 	DefaultModel    string `yaml:"default_model"`
 	MaxRequestBytes int64  `yaml:"max_request_bytes"`
+	// TEESealedOnly (malibu-core#18, default off) serves a -tee or
+	// TEE-routed model only sealed to its TEE route: plaintext requests are
+	// refused with ehbp_required, and sealed requests or key discovery for a
+	// -tee name with no TEE route get tee_route_unavailable instead of the
+	// coordinator. Turned on in the measured TEE CVM template at cutover.
+	TEESealedOnly bool `yaml:"tee_sealed_only"`
 }
 
 // TrustedPoolsConfig is the SPEC-042 Layer 2 gateway feature. Default-off.
@@ -792,11 +1052,19 @@ func Default() Config {
 		Coordinator: CoordinatorConfig{
 			BuyerURL: "http://127.0.0.1:8443", OperatorURL: "http://127.0.0.1:8444", PoolzPollInterval: 10,
 		},
-		Storage: StorageConfig{Driver: "sqlite", DBPath: "gateway.db"},
+		Storage: StorageConfig{Driver: "sqlite", DBPath: "gateway.db", DemandRetentionHours: 72, Retention: StorageRetentionConfig{
+			ConcurrencyReservations: "off",
+			UsageEvents:             "off",
+			IntervalMinutes:         60,
+			BatchSize:               250,
+			BatchPauseMillis:        250,
+			MaxRowsPerPass:          100_000,
+		}},
 		Auth: AuthConfig{
 			KeyPrefix:          "mp_",
 			KeyHash:            "hmac_sha256",
 			GitHubOAuthEnabled: true,
+			GoogleOAuthEnabled: false,
 			OAuth: OAuthConfig{StateMaxPerIP: 20, CallbackAllowlist: []string{
 				"https://api.malibu.tech/auth/github/callback",
 			}, GitHub: GitHubOAuthConfig{
@@ -804,6 +1072,10 @@ func Default() Config {
 				TokenURL:     "https://github.com/login/oauth/access_token",
 				UserURL:      "https://api.github.com/user",
 				EmailsURL:    "https://api.github.com/user/emails",
+			}, Google: GoogleOAuthConfig{
+				AuthorizeURL: "https://accounts.google.com/o/oauth2/v2/auth",
+				TokenURL:     "https://oauth2.googleapis.com/token",
+				UserInfoURL:  "https://openidconnect.googleapis.com/v1/userinfo",
 			}},
 			WalletSessions: WalletSessionsConfig{
 				Enabled:                          false,
@@ -852,6 +1124,9 @@ func Default() Config {
 			GitHubSignupAccountsPerIPPerDay:     20,
 			GitHubSignupAccountsPerSubnetPerDay: 40,
 			GitHubSignupGlobalPerDay:            2000,
+			GoogleSignupAccountsPerIPPerDay:     20,
+			GoogleSignupAccountsPerSubnetPerDay: 40,
+			GoogleSignupGlobalPerDay:            2000,
 			WalletSignupAccountsPerIPPerDay:     10,
 			WalletSignupAccountsPerSubnetPerDay: 40,
 			WalletSignupGlobalPerDay:            1000,
@@ -933,7 +1208,7 @@ func Default() Config {
 			JournalFsync:                   true,
 			JournalSegmentMaxBytes:         16 << 20,
 			JournalMaxTotalBytes:           512 << 20,
-			JournalRetentionHours:          168,
+			JournalRetentionHours:          6,
 			JournalRecoveryIntervalSeconds: 30,
 			JournalRecoveryBatchLimit:      100,
 			JournalRecoveryGraceSeconds:    60,
@@ -958,8 +1233,19 @@ func Default() Config {
 		}, InstantSignup: InstantSignupConfig{
 			Enabled:    true,
 			ConsoleURL: "https://malibu.tech/console",
+		}, DeviceAuth: DeviceAuthConfig{
+			Enabled:                   false,
+			VerificationURI:           "https://malibu.tech/console/connect",
+			MaxLive:                   5000,
+			StartPerIPPerMinute:       10,
+			StartPerSubnetPerMinute:   30,
+			PollPerIPPerMinute:        60,
+			DecidePerAccountPerMinute: 30,
+			MaxActiveKeysPerAccount:   25,
+			MaxLivePerSubnet:          20,
 		}},
 		Notifications: DefaultNotificationsConfig(),
+		Support:       DefaultSupportConfig(),
 		RouterBackend: RouterBackendConfig{
 			Enabled:                 false,
 			TimeoutSeconds:          120,
@@ -967,6 +1253,11 @@ func Default() Config {
 			PerModelConcurrency:     8,
 			BreakerFailureThreshold: 5,
 			BreakerCooldownSeconds:  30,
+			OfflineAdmit:            RouterBackendOfflineAdmitDefaults(),
+		},
+		RuntimePolicy: RuntimePolicyConfig{
+			Enabled:             false,
+			PollIntervalSeconds: DefaultRuntimePolicyPollSeconds,
 		},
 	}
 }
@@ -1091,7 +1382,28 @@ func (c *Config) resolveEnv() error {
 		}
 		*f.dst = v
 	}
+	if c.Auth.GoogleOAuthEnabled {
+		for _, f := range []struct {
+			field string
+			dst   *string
+		}{
+			{"auth.oauth.google.client_id", &c.Auth.OAuth.Google.ClientID},
+			{"auth.oauth.google.client_secret", &c.Auth.OAuth.Google.ClientSecret},
+		} {
+			v, err := resolveEnvValue(f.field, *f.dst)
+			if err != nil {
+				return err
+			}
+			*f.dst = v
+		}
+	}
 	if err := c.Notifications.resolveEnv(); err != nil {
+		return err
+	}
+	if err := c.Support.resolveEnv(); err != nil {
+		return err
+	}
+	if err := c.SellerMarketplace.resolveEnv(); err != nil {
 		return err
 	}
 	for keyID, value := range c.Auth.WalletSessions.BearerHashKeys {
@@ -1147,6 +1459,16 @@ func (c *Config) resolveEnv() error {
 		}
 		c.RouterBackend.VideoModels[i].APIKey = resolved
 	}
+	for i := range c.RouterBackend.AudioModels {
+		for j := range c.RouterBackend.AudioModels[i].Upstreams {
+			u := &c.RouterBackend.AudioModels[i].Upstreams[j]
+			resolved, err := resolveEnvValue(fmt.Sprintf("router_backend.audio_models[%d].upstreams[%d].api_key", i, j), u.APIKey)
+			if err != nil {
+				return err
+			}
+			u.APIKey = resolved
+		}
+	}
 	for i := range c.RouterBackend.Discovery.Sources {
 		if strings.TrimSpace(c.RouterBackend.Discovery.Sources[i].APIKey) == "" {
 			continue
@@ -1176,6 +1498,12 @@ func (c Config) Validate() error {
 	if err := c.Notifications.validate(); err != nil {
 		return err
 	}
+	if err := c.Support.validate(); err != nil {
+		return err
+	}
+	if err := c.SellerMarketplace.validate(); err != nil {
+		return err
+	}
 	if c.Listen.BindAddress == "" {
 		return fmt.Errorf("listen.bind_address must be set")
 	}
@@ -1201,6 +1529,12 @@ func (c Config) Validate() error {
 	}
 	if c.Storage.DBPath == "" {
 		return fmt.Errorf("storage.db_path must be set")
+	}
+	if c.Storage.DemandRetentionHours < 1 || c.Storage.DemandRetentionHours > 336 {
+		return fmt.Errorf("storage.demand_retention_hours must be between 1 and 336")
+	}
+	if err := c.Storage.Retention.validate(); err != nil {
+		return err
 	}
 	if c.Coordinator.BuyerURL == "" {
 		return fmt.Errorf("coordinator.buyer_url must be set")
@@ -1232,6 +1566,10 @@ func (c Config) Validate() error {
 	if serviceToken == strings.TrimSpace(c.Coordinator.OperatorKey) {
 		return fmt.Errorf("coordinator.service_token must differ from coordinator.operator_key (rotation discipline: equal values — including whitespace-equivalent — would let the operator credential authenticate /internal/* by value)")
 	}
+	if approverToken := strings.TrimSpace(c.Support.ApproverToken); approverToken != "" &&
+		approverToken == strings.TrimSpace(c.Coordinator.OperatorKey) {
+		return fmt.Errorf("support.approver_token must differ from coordinator.operator_key")
+	}
 	if c.Coordinator.PoolzPollInterval <= 0 {
 		return fmt.Errorf("coordinator.poolz_poll_interval_s must be > 0")
 	}
@@ -1251,6 +1589,9 @@ func (c Config) Validate() error {
 		return fmt.Errorf("auth.demo.signing_secret must be set")
 	}
 	if err := validateWholesaleAccountIDs(c.Auth.WholesaleAccountIDs); err != nil {
+		return err
+	}
+	if err := c.RuntimePolicy.Validate(); err != nil {
 		return err
 	}
 	if err := validateWalletSessionsConfig(c); err != nil {
@@ -1295,6 +1636,30 @@ func (c Config) Validate() error {
 			return err
 		}
 	}
+	if c.Auth.GoogleOAuthEnabled {
+		if strings.TrimSpace(c.Auth.OAuth.Google.ClientID) == "" || strings.TrimSpace(c.Auth.OAuth.Google.ClientSecret) == "" {
+			return fmt.Errorf("auth.oauth.google.client_id and client_secret must be set when Google OAuth is enabled")
+		}
+		if err := requireHTTPSURL("auth.oauth.google.authorize_url", c.Auth.OAuth.Google.AuthorizeURL); err != nil {
+			return err
+		}
+		if err := requireHTTPSURL("auth.oauth.google.token_url", c.Auth.OAuth.Google.TokenURL); err != nil {
+			return err
+		}
+		if err := requireHTTPSURL("auth.oauth.google.userinfo_url", c.Auth.OAuth.Google.UserInfoURL); err != nil {
+			return err
+		}
+		hasGoogleCallback := false
+		for _, cb := range c.Auth.OAuth.CallbackAllowlist {
+			if u, err := url.Parse(cb); err == nil && u.Path == "/auth/google/callback" {
+				hasGoogleCallback = true
+				break
+			}
+		}
+		if !hasGoogleCallback {
+			return fmt.Errorf("auth.oauth.callback_allowlist must include a /auth/google/callback entry when Google OAuth is enabled")
+		}
+	}
 	if c.Auth.OAuth.StateMaxPerIP <= 0 {
 		return fmt.Errorf("auth.oauth.state_max_per_ip must be > 0")
 	}
@@ -1305,8 +1670,9 @@ func (c Config) Validate() error {
 		return fmt.Errorf("quota counters must be positive")
 	}
 	if c.Quotas.GitHubSignupAccountsPerIPPerDay <= 0 || c.Quotas.GitHubSignupAccountsPerSubnetPerDay <= 0 || c.Quotas.GitHubSignupGlobalPerDay <= 0 ||
+		c.Quotas.GoogleSignupAccountsPerIPPerDay <= 0 || c.Quotas.GoogleSignupAccountsPerSubnetPerDay <= 0 || c.Quotas.GoogleSignupGlobalPerDay <= 0 ||
 		c.Quotas.WalletSignupAccountsPerIPPerDay <= 0 || c.Quotas.WalletSignupAccountsPerSubnetPerDay <= 0 || c.Quotas.WalletSignupGlobalPerDay <= 0 {
-		return fmt.Errorf("quotas.github_signup_* and quotas.wallet_signup_* must be positive")
+		return fmt.Errorf("quotas.github_signup_*, quotas.google_signup_* and quotas.wallet_signup_* must be positive")
 	}
 	if c.Quotas.AccountRequestRatePerSecond <= 0 {
 		return fmt.Errorf("quotas.account_request_rate_per_second must be positive")
@@ -1329,6 +1695,15 @@ func (c Config) Validate() error {
 	}
 	if c.Quotas.WholesaleAccountConcurrency < 0 {
 		return fmt.Errorf("quotas.wholesale_account_concurrency must be >= 0")
+	}
+	if d := c.Features.DeviceAuth; d.Enabled {
+		parsed, err := url.Parse(strings.TrimSpace(d.VerificationURI))
+		if err != nil || parsed.Scheme != "https" || parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
+			return fmt.Errorf("features.device_auth.verification_uri must be an absolute https URL without query or fragment")
+		}
+		if d.MaxLive <= 0 || d.StartPerIPPerMinute <= 0 || d.StartPerSubnetPerMinute <= 0 || d.PollPerIPPerMinute <= 0 || d.DecidePerAccountPerMinute <= 0 || d.MaxActiveKeysPerAccount <= 0 || d.MaxLivePerSubnet <= 0 {
+			return fmt.Errorf("features.device_auth: max_live, max_live_per_subnet, max_active_keys_per_account and the per-minute limits must be > 0 when enabled")
+		}
 	}
 	if c.Quotas.ReaperIntervalHours < 1 {
 		return fmt.Errorf("quotas.reaper_interval_hours must be >= 1")
@@ -1627,9 +2002,55 @@ func validateRouterBackendURL(rawURL, field string) error {
 	return nil
 }
 
+// RouterBackendOfflineAdmitDefaults is router_backend.offline_admit's default:
+// off, $1 per account, 10% of the balance, 15-minute snapshots, 50 open
+// holds per account, 5000 in all, prompt bound 128000 tokens.
+func RouterBackendOfflineAdmitDefaults() RouterBackendOfflineAdmitConfig {
+	return RouterBackendOfflineAdmitConfig{
+		Enabled:                false,
+		MaxCreditsPerAccount:   1_000_000,
+		BalancePercent:         10,
+		SnapshotMaxAgeSeconds:  900,
+		MaxOpenHoldsPerAccount: 50,
+		MaxOpenHoldsTotal:      5000,
+		MaxPromptTokensBound:   128_000,
+	}
+}
+
+func validateRouterBackendOfflineAdmit(oa RouterBackendOfflineAdmitConfig) error {
+	if !oa.Enabled {
+		return nil
+	}
+	if oa.MaxCreditsPerAccount < 1 || oa.MaxCreditsPerAccount > 1_000_000_000 {
+		return fmt.Errorf("router_backend.offline_admit.max_credits_per_account must be in [1, 1000000000]")
+	}
+	if oa.BalancePercent < 1 || oa.BalancePercent > 100 {
+		return fmt.Errorf("router_backend.offline_admit.balance_percent must be in [1, 100]")
+	}
+	if oa.SnapshotMaxAgeSeconds < 1 || oa.SnapshotMaxAgeSeconds > 86400 {
+		return fmt.Errorf("router_backend.offline_admit.snapshot_max_age_seconds must be in [1, 86400]")
+	}
+	if oa.MaxOpenHoldsPerAccount < 1 || oa.MaxOpenHoldsPerAccount > 10_000 {
+		return fmt.Errorf("router_backend.offline_admit.max_open_holds_per_account must be in [1, 10000]")
+	}
+	if oa.MaxOpenHoldsTotal < 1 || oa.MaxOpenHoldsTotal > 1_000_000 {
+		return fmt.Errorf("router_backend.offline_admit.max_open_holds_total must be in [1, 1000000]")
+	}
+	if oa.MaxPromptTokensBound < 1 || oa.MaxPromptTokensBound > 10_000_000 {
+		return fmt.Errorf("router_backend.offline_admit.max_prompt_tokens_bound must be in [1, 10000000]")
+	}
+	return nil
+}
+
 func validateRouterBackendConfig(rb RouterBackendConfig, keyHashSecret string) error {
 	if !rb.Enabled {
 		return nil
+	}
+	if err := validateRouterBackendOfflineAdmit(rb.OfflineAdmit); err != nil {
+		return err
+	}
+	if err := validateRouterBackendFreeAccess(rb.FreeAccess); err != nil {
+		return err
 	}
 	if err := validateRouterBackendURL(rb.BaseURL, "router_backend.base_url"); err != nil {
 		return err
@@ -1649,11 +2070,23 @@ func validateRouterBackendConfig(rb RouterBackendConfig, keyHashSecret string) e
 	if rb.MaxConcurrency <= 0 || rb.PerModelConcurrency <= 0 {
 		return fmt.Errorf("router_backend concurrency limits must be > 0")
 	}
+	if rb.SlotQueueMaxWaitMs < 0 || rb.SlotQueueMaxWaitMs > 30000 {
+		return fmt.Errorf("router_backend.slot_queue_max_wait_ms must be in [0, 30000]")
+	}
+	if rb.SlotQueueMaxDepth < 0 || rb.SlotQueueMaxDepth > 512 {
+		return fmt.Errorf("router_backend.slot_queue_max_depth must be in [0, 512]")
+	}
+	if (rb.SlotQueueMaxWaitMs > 0) != (rb.SlotQueueMaxDepth > 0) {
+		return fmt.Errorf("router_backend.slot_queue_max_wait_ms and slot_queue_max_depth must both be 0 (queue off) or both > 0")
+	}
 	if rb.BreakerFailureThreshold <= 0 || rb.BreakerCooldownSeconds <= 0 {
 		return fmt.Errorf("router_backend breaker settings must be > 0")
 	}
 	if rb.RateLimitCooldownSeconds < 0 {
 		return fmt.Errorf("router_backend.rate_limit_cooldown_s must be >= 0")
+	}
+	if rb.UnlimitedPaceMaxWaitSeconds < 0 || rb.UnlimitedPaceMaxWaitSeconds > MaxUnlimitedPaceMaxWaitSeconds {
+		return fmt.Errorf("router_backend.unlimited_pace_max_wait_s must be in [0, %d] (0 = default)", MaxUnlimitedPaceMaxWaitSeconds)
 	}
 	if math.IsNaN(rb.AdaptiveHysteresisMargin) || math.IsInf(rb.AdaptiveHysteresisMargin, 0) || rb.AdaptiveHysteresisMargin < 0 || rb.AdaptiveHysteresisMargin >= 1 {
 		return fmt.Errorf("router_backend.adaptive_hysteresis_margin must be in [0, 1)")
@@ -1717,13 +2150,16 @@ func validateRouterBackendConfig(rb RouterBackendConfig, keyHashSecret string) e
 			}
 		}
 	}
-	if len(rb.Models) == 0 && len(rb.ImageModels) == 0 && len(rb.VideoModels) == 0 && strings.TrimSpace(rb.SnapshotPath) == "" && !rb.Discovery.Enabled {
+	if len(rb.Models) == 0 && len(rb.ImageModels) == 0 && len(rb.VideoModels) == 0 && len(rb.AudioModels) == 0 && strings.TrimSpace(rb.SnapshotPath) == "" && !rb.Discovery.Enabled {
 		return fmt.Errorf("router_backend.models must contain at least one model when router_backend.enabled is true")
 	}
 	if err := ValidateRouterBackendImageModels(rb); err != nil {
 		return err
 	}
 	if err := ValidateRouterBackendVideoModels(rb); err != nil {
+		return err
+	}
+	if err := ValidateRouterBackendAudioModels(rb); err != nil {
 		return err
 	}
 	return ValidateRouterBackendModels(rb, rb.Models)
@@ -1906,6 +2342,12 @@ func ValidateRouterBackendModels(rb RouterBackendConfig, models []RouterBackendM
 		}
 	}
 	return nil
+}
+
+// ValidateWholesaleAccountIDs checks wholesale account ID slices in both static
+// gateway config and signed runtime policy documents.
+func ValidateWholesaleAccountIDs(ids []string) error {
+	return validateWholesaleAccountIDs(ids)
 }
 
 func validateWholesaleAccountIDs(ids []string) error {
@@ -2133,6 +2575,7 @@ func rejectWalletSessionSecretReuse(c Config) error {
 		{name: "auth.key_hash_secret", value: strings.TrimSpace(c.Auth.KeyHashSecret)},
 		{name: "auth.demo.signing_secret", value: strings.TrimSpace(c.Auth.Demo.SigningSecret)},
 		{name: "auth.oauth.github.client_secret", value: strings.TrimSpace(c.Auth.OAuth.GitHub.ClientSecret)},
+		{name: "auth.oauth.google.client_secret", value: strings.TrimSpace(c.Auth.OAuth.Google.ClientSecret)},
 	}
 	walletSecrets := []namedSecret{
 		{name: "auth.wallet_sessions.wallet_fingerprint_secret", value: strings.TrimSpace(ws.WalletFingerprintSecret)},
@@ -2262,6 +2705,12 @@ func (c Config) CoordinatorTimeout() time.Duration {
 func (c Config) CoordinatorHeaderTimeout() time.Duration {
 	return time.Duration(c.Timeouts.CoordinatorHeaderTimeoutSeconds) * time.Second
 }
+
+// MaxUnlimitedPaceMaxWaitSeconds is the largest slow-lane hold: 60 s under
+// the 5 minute response-header idle timeout of agent clients, which also
+// has to cover the last admit, the Unlimited slot wait and the upstream's
+// time to first byte after the hold.
+const MaxUnlimitedPaceMaxWaitSeconds = 240
 
 func (c Config) StreamingIdleTimeout() time.Duration {
 	return time.Duration(c.Timeouts.StreamingIdleMS) * time.Millisecond

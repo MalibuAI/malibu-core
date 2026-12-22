@@ -1,6 +1,6 @@
 # SPEC-004 — Smart Router
 
-**Version:** 0.3.7 (2026-11-13, measured reorder of decode-fresh candidates)
+**Version:** 0.3.8 (2026-12-17, Malibu wire branding and extended engine classes)
 **Extends:** SPEC-002 v1.6.2 § 5 (routing algorithm)
 **Depends on:** SPEC-001 v1.2.4 (Phase 3 binary wire protocol, locked), SPEC-003 v0.7, SPEC-006 v0.9.8 (Pillar A gated on SPEC-006 v0.8; the v0.3.2 FR-SR-2 provider-visibility carve-out is coordinated with SPEC-006 v0.9.8 / SPEC-008 v0.4.1)
 
@@ -10,6 +10,16 @@ deterministic equal-metric tie-breaking, one-shot F-4 failover only, exact
 model ID routing, and no sticky affinity.
 
 ## Changelog
+
+### v0.3.8 (2026-12-17)
+
+- **FR-SR-10 / route trace (Related: MalibuAI/malibu-core#40, SPEC-002 v1.6.54,
+  SPEC-006 v0.9.134).** Class entries advertise `owned_by: malibu`; the gateway
+  normalizes a legacy `macprovider` value to `malibu` on every `/v1/models`
+  entry. The SPEC-002-R007 route-trace `engine` member reports the extended
+  engine classes `llamacpp_cuda`, `vllm_cuda`, `sglang_cuda`, `tee_enclave` and
+  `router_upstream` next to the native MLX families. The engine class labels
+  the route only; it is not a routing input.
 
 ### v0.3.7 (2026-11-13)
 
@@ -460,8 +470,11 @@ Objective semantics:
 - `fast`: choose the highest effective throughput
   (`throughput_tps_estimate * tier_weight`), then fewer `slots_free`, then
   SPEC-002 deterministic or SPEC-004 randomized tiebreak.
-- `accurate`: choose highest `model_params_b`, then effective throughput, then
-  tiebreak.
+- `accurate`: choose highest `model_params_b`, then highest quantization
+  precision (`QuantizationPrecisionRank`: BF16/FP16 > FP8/8-bit > 6-bit >
+  5-bit > 4-bit/default > 3-bit > 2-bit, amended #37 P2a), then effective
+  throughput, then tiebreak. Epsilon cohorts and measured-throughput reordering
+  preserve `(model_params_b, quantization_precision)` equivalence.
 - `balanced`: choose the highest normalized score over the eligible candidate
   set:
 
@@ -478,18 +491,19 @@ Objective semantics:
   MUST log the component values and final score. The weights are normative in
   v0.2 and may be made operator-tunable only in a future minor revision.
 
-Measured reorder (v0.3.7). After this sort, SPEC-002-R005 reorders only the
-decode-fresh candidates among the positions they already hold, within blocks
-of equal non-throughput keys (default mode: `slots_free`; `accurate`:
-`model_params_b`; `fast` and `balanced`: the whole list): by routed
-throughput times the tier weight, and for `balanced` by the score above with
-`norm(throughput_tps_estimate)` replaced by the routed throughput normalized
-over the decode-fresh candidates only (the other three terms are normalized
-over all candidates as above). Unmeasured candidates keep their positions; a
-fresh and an unmeasured candidate are compared on their estimates. With zero
-or one decode-fresh candidate the order is exactly the sort above. The
-FR-SR-16 cohorts compare routed values (for `balanced`, the measured scores)
-only when both candidates are decode-fresh.
+Measured reorder (v0.3.7, amended #37 P0). After this sort, SPEC-002-R005
+reorders only the decode-fresh candidates among the positions they already
+hold, within blocks of equal non-throughput keys (`accurate`: `model_params_b`;
+`default`, `fast` and `balanced`: the whole list): by routed throughput times
+the tier weight (with `default` tie-breaking on descending `slots_free` so
+high-headroom nodes outrank 1-slot nodes), and for `balanced` by the score
+above with `norm(throughput_tps_estimate)` replaced by the routed throughput
+normalized over the decode-fresh candidates only (the other three terms are
+normalized over all candidates as above). Unmeasured candidates keep their
+positions; a fresh and an unmeasured candidate are compared on their estimates.
+With zero or one decode-fresh candidate the order is exactly the sort above.
+The FR-SR-16 cohorts compare routed values (for `balanced`, the measured
+scores) only when both candidates are decode-fresh.
 
 **FR-SR-9. Model-class no-provider behavior.**
 If a class exists but no eligible provider remains after SPEC-002 filters,
@@ -507,7 +521,7 @@ remain compatible. Class entries SHOULD include:
 
 - `id`: class alias, e.g. `mlx-fast`.
 - `object`: `model`.
-- `owned_by`: `macprovider`.
+- `owned_by`: `malibu` (the gateway normalizes a legacy `macprovider` value).
 - `type`: `model_class`.
 - `models`: concrete model IDs in the class that are currently known.
 - `available`: true when at least one concrete model in the class has an
@@ -618,11 +632,13 @@ that cohort instead of falling through to `connected_at`.
 
 The epsilon cohort is defined per objective:
 
-- default utilization mode: candidates with `slots_free` equal to the best
-  candidate and effective throughput within `routing.tiebreak_epsilon` of the
-  best effective throughput;
+- `default` (headroom-aware throughput mode, amended #37 P0): primary metric is
+  effective throughput descending with `slots_free` descending tiebreak;
+  candidates whose effective throughput is within `routing.tiebreak_epsilon` of
+  the best effective throughput enter the cohort;
 - `fast`: candidates whose effective throughput is within epsilon of the best;
-- `accurate`: candidates whose `model_params_b` is within epsilon of the best;
+- `accurate`: candidates whose `model_params_b` and quantization precision rank
+  are both within epsilon of the best (#37 P2a);
 - `balanced`: candidates whose balanced score is within epsilon of the best.
 
 The implementation MUST document whether epsilon is absolute or relative for

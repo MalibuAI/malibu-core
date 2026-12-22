@@ -16,6 +16,7 @@ import (
 
 	"github.com/augstar/macprovider-gateway/internal/auth"
 	"github.com/augstar/macprovider-gateway/internal/notifications"
+	"github.com/augstar/macprovider-gateway/internal/sellermarket"
 	"github.com/augstar/macprovider-gateway/internal/storage"
 )
 
@@ -123,6 +124,9 @@ func (s *Server) hasActiveWalletSession(ctx context.Context, bearer string) bool
 }
 
 func (s *Server) shouldPersistInternalHeaderAudit(r *http.Request) bool {
+	if s.ReplicationFenced() {
+		return false
+	}
 	if strings.HasPrefix(r.URL.Path, "/admin/") {
 		return operatorBearerAuthorized(r.Header, s.cfg.Coordinator.OperatorKey)
 	}
@@ -147,7 +151,7 @@ func (s *Server) shouldPersistInternalHeaderAudit(r *http.Request) bool {
 	if strings.HasPrefix(bearerTok, walletSessionBearerPrefix) {
 		return s.hasActiveWalletSession(r.Context(), bearerTok)
 	}
-	validation, err := s.keyMgr.Validate(r.Context(), s.store, bearerTok)
+	validation, err := s.keyMgr.Validate(r.Context(), s.readStore(), bearerTok)
 	return err == nil && validation.Active && validation.KeyStatus != "revoked" && validation.AccountStatus != "blocked"
 }
 
@@ -179,8 +183,16 @@ func operatorBearerAuthorized(headers http.Header, expected string) bool {
 	return hmac.Equal(tokenHash[:], expectedHash[:])
 }
 
+// operationalPath reports whether a route stays served while the gateway is
+// paused (all-public kill switch) or held (rollout buyer hold): operator,
+// status, health, readiness and metrics routes, and the email unsubscribe
+// link (malibu-core#208).
+func operationalPath(path string) bool {
+	return strings.HasPrefix(path, "/admin/") || path == "/v1/status" || path == "/healthz" || path == "/readyz" || path == "/metrics" || path == notifications.UnsubscribePath
+}
+
 func (s *Server) publicPaused(path string) bool {
-	if strings.HasPrefix(path, "/admin/") || path == "/v1/status" || path == "/healthz" || path == "/metrics" || path == notifications.UnsubscribePath {
+	if operationalPath(path) {
 		return false
 	}
 	s.mu.RLock()
@@ -202,8 +214,17 @@ func (s *Server) secureCookies() bool {
 }
 
 func (s *Server) effectiveAccountDailyQuota(ctx context.Context) int64 {
-	limit := s.cfg.Quotas.AccountDailyTokens
-	tier, err := s.store.GetCapacityTier(ctx)
+	return s.effectiveAccountDailyQuotaWithPolicy(ctx, s.policy())
+}
+
+func (s *Server) effectiveAccountDailyQuotaWithPolicy(ctx context.Context, p *RuntimePolicy) int64 {
+	if p == nil {
+		p = s.policy()
+	}
+	limit := p.Quotas.AccountDailyTokens
+	// Read through the read-only pool: this runs on every quota check and
+	// must not queue behind the single writer connection.
+	tier, err := s.readStore().GetCapacityTier(ctx)
 	if err == nil && tier.Tier >= 2 {
 		limit = limit / 2
 		if limit < 1 {
@@ -216,21 +237,19 @@ func (s *Server) effectiveAccountDailyQuota(ctx context.Context) int64 {
 const wholesaleAccountDailyQuota int64 = 1 << 62
 
 func (s *Server) isWholesaleAccount(accountID string) bool {
-	accountID = strings.TrimSpace(accountID)
-	if accountID == "" {
-		return false
+	return s.isWholesaleAccountWithPolicy(accountID, s.policy())
+}
+
+func (s *Server) isWholesaleAccountWithPolicy(accountID string, p *RuntimePolicy) bool {
+	if p == nil {
+		p = s.policy()
 	}
-	for _, id := range s.cfg.Auth.WholesaleAccountIDs {
-		if strings.TrimSpace(id) == accountID {
-			return true
-		}
-	}
-	return false
+	return p.IsWholesaleAccount(accountID)
 }
 
 // isPrepaidOnlyQuota reports whether accountID (or knownQuotaClass) is a
 // prepaid-only account (either a keyless prepaid_* account or an account with
-// quota_class="prepaid", such as a wallet-only sign-in account).
+// quota_class="prepaid", such as a wallet-only or instant-signup account).
 func (s *Server) isPrepaidOnlyQuota(ctx context.Context, accountID, knownQuotaClass string) (bool, error) {
 	if isPrepaidAccount(accountID) {
 		return true, nil
@@ -259,7 +278,14 @@ func (s *Server) isPrepaidOnlyQuota(ctx context.Context, accountID, knownQuotaCl
 }
 
 func (s *Server) resolveQuotaAndBillingClass(ctx context.Context, accountID, knownQuotaClass string) (int64, string, error) {
-	if s.isWholesaleAccount(accountID) {
+	return s.resolveQuotaAndBillingClassWithPolicy(ctx, accountID, knownQuotaClass, s.policy())
+}
+
+func (s *Server) resolveQuotaAndBillingClassWithPolicy(ctx context.Context, accountID, knownQuotaClass string, p *RuntimePolicy) (int64, string, error) {
+	if p == nil {
+		p = s.policy()
+	}
+	if s.isWholesaleAccountWithPolicy(accountID, p) {
 		return wholesaleAccountDailyQuota, "wholesale_postpaid", nil
 	}
 	prepaid, err := s.isPrepaidOnlyQuota(ctx, accountID, knownQuotaClass)
@@ -270,7 +296,7 @@ func (s *Server) resolveQuotaAndBillingClass(ctx context.Context, accountID, kno
 	if prepaid {
 		return 0, "prepaid", nil
 	}
-	return s.effectiveAccountDailyQuota(ctx), "donation", nil
+	return s.effectiveAccountDailyQuotaWithPolicy(ctx, p), "donation", nil
 }
 
 func (s *Server) dailyQuotaForAccount(ctx context.Context, accountID string) int64 {
@@ -463,9 +489,17 @@ func (s *Server) maybeProbeAccountFundingAsync(accountID string) {
 			delete(s.fundingProbeCooldown, oldestKey)
 		}
 	}
+	leaveBG, ok := s.EnterBackgroundWriter()
+	if !ok {
+		<-s.fundingProbeSem
+		s.fundingProbeInFlight.Delete(accountID)
+		s.fundingProbeCooldownMu.Unlock()
+		return
+	}
 	s.fundingProbeCooldown[accountID] = now
 	s.fundingProbeCooldownMu.Unlock()
 	go func() {
+		defer leaveBG()
 		defer func() {
 			<-s.fundingProbeSem
 			s.fundingProbeInFlight.Delete(accountID)
@@ -519,13 +553,18 @@ func (s *Server) isPrepaidOnlyAccountBestEffort(accountID string) bool {
 // isFreeAccountBounded reports whether accountID is serving on free daily
 // allowance without confirmed spendable paid/promo credit. Demo subjects
 // ("demo:<ip>" or empty) are intentionally treated as free-tier without a DB
-// lookup. Wholesale and prepaid-only accounts (both keyless prepaid_* and
-// wallet-only quota_class="prepaid") are never free-tier bounded.
+// lookup. Wholesale and prepaid-only accounts (keyless prepaid_*, wallet-only,
+// and instant-signup accounts with quota_class="prepaid") are never free-tier
+// bounded.
 func (s *Server) isFreeAccountBounded(accountID string) bool {
+	return s.isFreeAccountBoundedWithPolicy(accountID, s.policy())
+}
+
+func (s *Server) isFreeAccountBoundedWithPolicy(accountID string, p *RuntimePolicy) bool {
 	if accountID == "" || strings.HasPrefix(accountID, "demo:") {
 		return true
 	}
-	if s.isWholesaleAccount(accountID) || s.isPrepaidOnlyAccountBestEffort(accountID) {
+	if s.isWholesaleAccountWithPolicy(accountID, p) || s.isPrepaidOnlyAccountBestEffort(accountID) {
 		return false
 	}
 	return !s.hasSpendableFunding(accountID)
@@ -535,10 +574,22 @@ func (s *Server) isFreeAccountBounded(accountID string) bool {
 // free-tier bounds on model, exempting accounts listed in
 // limits.model_shared_concurrency[model].exempt_account_ids.
 func (s *Server) isFreeAccountBoundedForModel(accountID, model string) bool {
-	if s.isModelSharedExempt(model, accountID) {
+	return s.isFreeAccountBoundedForModelWithPolicy(accountID, model, s.policy())
+}
+
+func (s *Server) isFreeAccountBoundedForModelWithPolicy(accountID, model string, p *RuntimePolicy) bool {
+	if p == nil {
+		p = s.policy()
+	}
+	if s.isModelSharedExemptWithPolicy(model, accountID, p) {
 		return false
 	}
-	return s.isFreeAccountBounded(accountID)
+	// An Unlimited subscriber's fee leaves a $0 balance; on the covered model
+	// it is a paying customer, not a free account.
+	if s.unlimitedEntitledFor(accountID, model) {
+		return false
+	}
+	return s.isFreeAccountBoundedWithPolicy(accountID, p)
 }
 
 // cacheInstantFunding requires fundingCacheMu[shard]; non-backfill writers use noteAccountFundingLocked (bumping fundingGen).
@@ -579,6 +630,8 @@ func (s *Server) noteAccountFundingLocked(accountID string, positive bool) {
 	}
 	if !positive {
 		s.mediaFunded.Delete(accountID)
+	} else {
+		s.clearMediaRefusals(accountID)
 	}
 	now := s.now()
 	if v, ok := s.instantFunding.Load(accountID); ok {
@@ -618,10 +671,18 @@ func (s *Server) noteInstantFunding(accountID string, positive bool) {
 
 // chatStartRateForAccount is the per-account request-rate limit.
 func (s *Server) chatStartRateForAccount(accountID string) int {
-	if s.isInstantSignupBounded(accountID) {
-		return min(s.cfg.Quotas.InstantSignupRequestRatePerSecond, s.cfg.Quotas.AccountRequestRatePerSecond)
+	return s.chatStartRateForAccountWithPolicy(accountID, s.policy())
+}
+
+func (s *Server) chatStartRateForAccountWithPolicy(accountID string, p *RuntimePolicy) int {
+	if p == nil {
+		p = s.policy()
 	}
-	return s.cfg.Quotas.AccountRequestRatePerSecond
+	q := p.Quotas
+	if s.isInstantSignupBounded(accountID) {
+		return min(q.InstantSignupRequestRatePerSecond, q.AccountRequestRatePerSecond)
+	}
+	return q.AccountRequestRatePerSecond
 }
 
 // concurrencyLimitForAccount returns the model-agnostic concurrency limit for
@@ -634,15 +695,23 @@ func (s *Server) concurrencyLimitForAccount(accountID string) int {
 }
 
 func (s *Server) concurrencyLimitForModel(accountID, model string) int {
-	if s.isWholesaleAccount(accountID) && s.cfg.Quotas.WholesaleAccountConcurrency > 0 {
-		return s.cfg.Quotas.WholesaleAccountConcurrency
+	return s.concurrencyLimitForModelWithPolicy(accountID, model, s.policy())
+}
+
+func (s *Server) concurrencyLimitForModelWithPolicy(accountID, model string, p *RuntimePolicy) int {
+	if p == nil {
+		p = s.policy()
 	}
-	limit := s.cfg.Quotas.AccountConcurrency
-	if s.isInstantSignupBounded(accountID) {
-		limit = min(limit, s.cfg.Quotas.InstantSignupConcurrency)
+	q := p.Quotas
+	if s.isWholesaleAccountWithPolicy(accountID, p) && q.WholesaleAccountConcurrency > 0 {
+		return q.WholesaleAccountConcurrency
 	}
-	if s.cfg.Quotas.FreeAccountConcurrency > 0 && s.isFreeAccountBoundedForModel(accountID, model) {
-		limit = min(limit, s.cfg.Quotas.FreeAccountConcurrency)
+	limit := q.AccountConcurrency
+	if s.isInstantSignupBounded(accountID) && !s.unlimitedEntitledFor(accountID, model) {
+		limit = min(limit, q.InstantSignupConcurrency)
+	}
+	if q.FreeAccountConcurrency > 0 && s.isFreeAccountBoundedForModelWithPolicy(accountID, model, p) {
+		limit = min(limit, q.FreeAccountConcurrency)
 	}
 	return limit
 }
@@ -703,7 +772,14 @@ func (s *Server) requireBearer(w http.ResponseWriter, r *http.Request) (storage.
 		writeError(w, http.StatusUnauthorized, "authentication_error", "missing_bearer_token", "Missing bearer token")
 		return storage.KeyValidation{}, false
 	}
-	validation, err := s.keyMgr.Validate(r.Context(), s.store, token)
+	if sellermarket.IsSellerAPIKey(token) { // SPEC-056: seller keys only manage offers and payouts
+		writeError(w, http.StatusForbidden, "permission_error", "seller_key_not_for_inference", "Seller keys (ml_seller_) can only use /v1/seller/* routes; use an account API key here")
+		return storage.KeyValidation{}, false
+	}
+	// Key validation reads through the read-only handle (WAL readers), not
+	// the single writer connection, so it never queues behind writes and
+	// still sees every committed revocation at once.
+	validation, err := s.keyMgr.Validate(r.Context(), s.readStore(), token)
 	if errors.Is(err, storage.ErrNotFound) {
 		writeError(w, http.StatusUnauthorized, "authentication_error", "invalid_api_key", "Invalid API key")
 		return storage.KeyValidation{}, false

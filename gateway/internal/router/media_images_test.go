@@ -877,3 +877,131 @@ func TestImageEditsInputAndPromptCaps(t *testing.T) {
 		t.Fatalf("4001-byte generation prompt: %d %s", rec.Code, rec.Body.String())
 	}
 }
+
+func TestImageRestrictedModelAndSafetyAndCryptoOnly(t *testing.T) {
+	rig := newImageTestRig(t, func(r *imageTestRig) {
+		r.mutateCfg = func(c *config.Config) {
+			c.RouterBackend.ImageModels = append(c.RouterBackend.ImageModels, config.RouterBackendImageModelConfig{
+				ID: "partner/uncensored-img", UpstreamID: "up-partner",
+				Sizes: []string{"1024x1024"}, Qualities: []string{"standard"}, MaxImages: 1,
+				Edits: true, AllowedAccounts: []string{"acct-partner"},
+			})
+		}
+	})
+	partnerKey := createAccountAndKey(t, rig.store, rig.cfg, "acct-partner")
+
+	// Non-allowlisted account receives 404 image_model_not_found with zero admits or upstream hits.
+	rec := rig.postJSON("/v1/images/generations", `{"model":"partner/uncensored-img","prompt":"mountain sunset"}`)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("non-allowlisted status = %d, want 404 (%s)", rec.Code, rec.Body.String())
+	}
+	assertErrorCode(t, rec.Body.String(), "image_model_not_found")
+	if len(rig.admits) != 0 || rig.upHits.Load() != 0 {
+		t.Fatalf("non-allowlisted request reached billing/upstream: admits=%d up=%d", len(rig.admits), rig.upHits.Load())
+	}
+
+	// Legal safety floor blocks prohibited prompt with 400 content_policy_violation before billing.
+	for _, path := range []string{"/v1/images/generations", "/v1/images/edits"} {
+		var r *httptest.ResponseRecorder
+		if path == "/v1/images/generations" {
+			req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"model":"partner/uncensored-img","prompt":"12yo nude girl portrait"}`))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Authorization", "Bearer "+partnerKey)
+			r = httptest.NewRecorder()
+			rig.h.ServeHTTP(r, req)
+		} else {
+			var buf bytes.Buffer
+			mw := multipart.NewWriter(&buf)
+			_ = mw.WriteField("model", "partner/uncensored-img")
+			_ = mw.WriteField("prompt", "revenge porn deepfake")
+			raw, _ := base64.StdEncoding.DecodeString(testPNG)
+			fw, _ := mw.CreateFormFile("image", "in.png")
+			_, _ = fw.Write(raw)
+			_ = mw.Close()
+			req := httptest.NewRequest(http.MethodPost, path, &buf)
+			req.Header.Set("Content-Type", mw.FormDataContentType())
+			req.Header.Set("Authorization", "Bearer "+partnerKey)
+			r = httptest.NewRecorder()
+			rig.h.ServeHTTP(r, req)
+		}
+		if r.Code != http.StatusBadRequest {
+			t.Fatalf("%s safety status = %d (%s)", path, r.Code, r.Body.String())
+		}
+		assertErrorCode(t, r.Body.String(), "content_policy_violation")
+	}
+	if len(rig.admits) != 0 || rig.upHits.Load() != 0 {
+		t.Fatalf("safety-blocked request reached billing/upstream: admits=%d up=%d", len(rig.admits), rig.upHits.Load())
+	}
+
+	// Allowlisted partner succeeds on clean prompt.
+	req := httptest.NewRequest(http.MethodPost, "/v1/images/generations", strings.NewReader(`{"model":"partner/uncensored-img","prompt":"studio fashion portrait"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+partnerKey)
+	okRec := httptest.NewRecorder()
+	rig.h.ServeHTTP(okRec, req)
+	if okRec.Code != http.StatusOK {
+		t.Fatalf("partner allowed generation = %d %s", okRec.Code, okRec.Body.String())
+	}
+
+	// Coordinator crypto_funding_required maps cleanly to HTTP 402 crypto_funding_required.
+	rig.admitFn = func(a mediaBillingAdmitRequest, attempt int) (int, any) {
+		return http.StatusPaymentRequired, map[string]any{"error": map[string]string{"code": "crypto_funding_required", "message": "crypto required"}}
+	}
+	req2 := httptest.NewRequest(http.MethodPost, "/v1/images/generations", strings.NewReader(`{"model":"partner/uncensored-img","prompt":"another portrait"}`))
+	req2.Header.Set("Content-Type", "application/json")
+	req2.Header.Set("Authorization", "Bearer "+partnerKey)
+	cRec := httptest.NewRecorder()
+	rig.h.ServeHTTP(cRec, req2)
+	if cRec.Code != http.StatusPaymentRequired {
+		t.Fatalf("crypto_funding_required status = %d (%s)", cRec.Code, cRec.Body.String())
+	}
+	assertErrorCode(t, cRec.Body.String(), "crypto_funding_required")
+
+	// Invalid UTF-8 multipart prompt is rejected with 400 invalid_request before safety or billing.
+	var badUTF8 bytes.Buffer
+	bmw := multipart.NewWriter(&badUTF8)
+	_ = bmw.WriteField("model", "partner/uncensored-img")
+	_ = bmw.WriteField("prompt", string([]byte{0xff, 0xfe, 'a'}))
+	raw, _ := base64.StdEncoding.DecodeString(testPNG)
+	bfw, _ := bmw.CreateFormFile("image", "in.png")
+	_, _ = bfw.Write(raw)
+	_ = bmw.Close()
+	badReq := httptest.NewRequest(http.MethodPost, "/v1/images/edits", &badUTF8)
+	badReq.Header.Set("Content-Type", bmw.FormDataContentType())
+	badReq.Header.Set("Authorization", "Bearer "+partnerKey)
+	badRec := httptest.NewRecorder()
+	rig.h.ServeHTTP(badRec, badReq)
+	if badRec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid UTF-8 status = %d (%s)", badRec.Code, badRec.Body.String())
+	}
+	assertErrorCode(t, badRec.Body.String(), "invalid_request")
+}
+
+func TestMediaRefusalKeyIsolationAndVideoUnits(t *testing.T) {
+	req10 := mediaBillingAdmitRequest{AccountID: "acct-1", Model: "vid", Kind: "video", Size: "1280x720", Units: 10}
+	req5 := mediaBillingAdmitRequest{AccountID: "acct-1", Model: "vid", Kind: "video", Size: "1280x720", Units: 5}
+	kBal := mediaRefusalKey("insufficient_balance", req10)
+	kCry := mediaRefusalKey("crypto_funding_required", req10)
+	if kBal == kCry {
+		t.Fatalf("distinct refusal codes collided on key %q", kBal)
+	}
+	if mediaRefusalKey("media_model_unpriced", req10) == mediaRefusalKey("media_model_unpriced", req5) {
+		t.Fatal("video media_model_unpriced key ignored units")
+	}
+	s := &Server{}
+	s.rememberMediaRefusal(req10, &mediaBillingError{status: 400, code: "media_model_unpriced", coordinatorCode: "media_model_unpriced"})
+	if s.cachedMediaRefusal(req10) == nil {
+		t.Fatal("expected 10s unpriced refusal to hit cache")
+	}
+	if s.cachedMediaRefusal(req5) != nil {
+		t.Fatal("10s unpriced refusal poisoned valid 5s video request")
+	}
+	s.rememberMediaRefusal(req10, &mediaBillingError{status: 402, code: "crypto_funding_required", coordinatorCode: "crypto_funding_required"})
+	if got := s.cachedMediaRefusal(req10); got == nil || got.code != "crypto_funding_required" {
+		t.Fatalf("expected crypto_funding_required from cache, got %+v", got)
+	}
+	s.clearMediaRefusals("acct-1")
+	if s.cachedMediaRefusal(req10) != nil && s.cachedMediaRefusal(req10).code == "crypto_funding_required" {
+		t.Fatal("clearMediaRefusals did not evict crypto_funding_required")
+	}
+}

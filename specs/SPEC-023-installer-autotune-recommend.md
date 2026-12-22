@@ -1,6 +1,6 @@
 # SPEC-023 — Installer-Integrated Autotune Recommend
 
-version: v0.22.62
+version: v0.22.65
 status: LOCKED
 owner: operator (a11)
 last-locked: 2026-10-02
@@ -8,6 +8,52 @@ lockstep: SPEC-005 v0.6.9 (SPEC-005-R011 money-table owner; SPEC-005-R013 price-
 
 ## Change log
 
+- **v0.22.65 (2026-12-19)** — Rollback targets published before the
+  v0.22.63 weight-separation rule. `verify-directory --rollback-target` judges
+  an already-live release as a rollback target; `--allow-expired-tier2`, which
+  is only passed for a release that is already live or was already strictly
+  verified before going live, implies it. A signed
+  artifact feed pinned by the sha256 of its exact bytes in
+  `ROLLBACK_SEPARATION_GRANDFATHER_RELEASES` (`scripts/catalog-release.py`,
+  each pin naming its release-ledger row) is then waived from the separation
+  rule for its pinned (model key, artifact id) attachments only, with a warning
+  per waived attachment; every other check, and the rule for every other
+  attachment, still applies. The callers that judge an already-live release
+  are the content lane's `rollback_preconditions` check (`--rollback-target`),
+  the full deploy's live-release check and the pricing-recovery helper's
+  terminal-side check (both `--allow-expired-tier2`). An incoming release is
+  never judged with either flag, so a release cut from pinned bytes is still
+  refused. This matches the coordinator, which already denies only those
+  attachments at admission and serves the rest of the release. The pins expire
+  on `ROLLBACK_SEPARATION_GRANDFATHER_EXPIRES`, after which a test fails: remove
+  them once their releases have left the retained window, or renew the date
+  with a reason.
+- **v0.22.64 (2026-12-16, Related: MalibuAI/malibu-core#38)** — Catalog v2
+  multi-format artifacts, optional non-MLX primary, per-artifact hardware
+  capabilities, and engine-scoped CB sidecars. Expands `ARTIFACT_IDENTITY_MATRIX`
+  in both `scripts/catalog-release.py` and the coordinator's
+  `autotune-artifacts.json` validator with `gguf_split`
+  (`macprovider.gguf-split-manifest.v1`) and `safetensors_fp8`,
+  `safetensors_awq`, `safetensors_bf16` (`macprovider.safetensors-manifest.v1`
+  for `vllm_loopback`, `sglang_loopback`, `tensorfold_loopback`). Removes the
+  mandatory `mlx_safetensors` primary constraint so NVIDIA-only models can be
+  listed without a dummy Apple MLX row. Adds optional per-artifact
+  `max_context_tokens`, `min_memory_gb`, `min_compute_capability`, and
+  `kv_cache_dtype` (propagated onto `artifactidentity.Member`). Scopes
+  required `metallib_sha256` and `kernel_identifier` in CB policy sidecars to
+  `engine_family == "apple_mlx"` (default when omitted).
+- **v0.22.63 (2026-12-16, Related: MalibuAI/malibu-core#38)** — Uncensored /
+  abliterated / heretic weight separation and per-artifact `min_ram_gb`
+  identity propagation. Both `scripts/catalog-release.py` and the coordinator's
+  `autotune-artifacts.json` validator now fail closed if an artifact carrying
+  uncensored/abliterated/heretic/dolphin-mistral weight markers (in `artifact_id`,
+  `source_ref.repo_id`, `source_ref.file_path`, `source_ref.library_tag`, or
+  `notes`) is attached under a non-uncensored base `model_id`, or if a
+  non-uncensored artifact is attached under an uncensored/abliterated/heretic
+  `model_id`. Each verified artifact's `min_ram_gb` (ceiling-rounded to an
+  integer GB) is propagated onto `artifactidentity.Member.MinRAMGB` so
+  multi-artifact runtimes gate VRAM on the artifact's own requirement rather
+  than the Apple MLX primary row.
 - **v0.22.62 (2026-12-11)** — Catalog paths and review anchor for the
   malibu-core repository. `SPEC-023-R017` (§3.7.9) and `SPEC-023-R019`
   (§3.7.10) name `catalog/autotune/**` and `catalog/static/**` in place of
@@ -1692,6 +1738,10 @@ changes config or the active model.
 The recommendation engine fetches the current rate card from `https://coordinator.malibu.tech/v1/rate-card` and its detached sidecar from `https://coordinator.malibu.tech/v1/rate-card.sig`. Live rate-card bytes MUST be verified before paid recommendation uses them. Transport/HTTP unavailability may use the baked rate-card snapshot compiled into the installer/CLI release and emit `rate_card_fallback_used`; missing/malformed sidecar, unknown signer, invalid signature, invalid schema, policy mismatch, valid older-than-baked bytes, or future bytes MUST additionally emit `rate_card_integrity_failure` or `rate_card_update_required` as applicable and block paid recommendation. A rate card whose `generated_at` is 14 days old or older MUST emit `rate_card_stale`; the stale warning is advisory and MUST NOT block paid recommendation by itself, including beyond 30 days.
 
 `GET /v1/rate-card` is a read-only coordinator endpoint. It MUST NOT alter billing, settlement, routing, provider state, request logs, `RateCardEntry`, settlement arithmetic, or coordinator-held signing material. It is public-read because it exposes only prices already used for buyer/provider economics; no provider or buyer credential is required. Production serves literal signed `rate-card.json` bytes loaded from disk after Ed25519 verification at startup. Unconfigured local/development coordinators may compute the same recommendation-only projection from `Rewards.RateCard`, `Rewards.ProviderShare`, `Rewards.GlobalMultiplier`, and `stats.rollup.usd_per_million_credits`; clients still require the sidecar before trusting live bytes.
+
+When `billing.routed_rate_card` is configured:
+- Plain `GET /v1/rate-card` (without `include_routed=true` or `model=`) MUST continue serving the exact signed `rate-card.json` bytes matching `GET /v1/rate-card.sig`.
+- `GET /v1/rate-card?include_routed=true` (and `GET /v1/rate-card?model=<id>`) projects the merged effective table (signed native rows + `billing.routed_rate_card` rows). Merged responses are unsigned projections (`X-Malibu-Rate-Card-Merged: routed`, `Cache-Control: no-store` on `?include_routed=true`) and MUST NOT be verified against `GET /v1/rate-card.sig`; the lookup cache hash invalidates deterministically on SIGHUP whenever `rate-card.json` or `billing.routed_rate_card` changes.
 
 Repository routing contract:
 

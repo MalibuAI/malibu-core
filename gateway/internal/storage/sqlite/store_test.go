@@ -397,7 +397,7 @@ func TestDemandEventsPrivacySchemaAndRetentionPrune(t *testing.T) {
 	}
 }
 
-func TestPruneDemandEventsIsBatchBounded(t *testing.T) {
+func TestPruneDemandEventsDrainsInBatches(t *testing.T) {
 	ctx := context.Background()
 	store := newTestStore(t)
 	old := fixedTime().Add(-48 * time.Hour)
@@ -417,15 +417,30 @@ func TestPruneDemandEventsIsBatchBounded(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PruneDemandEvents: %v", err)
 	}
-	if deleted != demandPruneBatchLimit {
-		t.Fatalf("PruneDemandEvents deleted=%d want %d", deleted, demandPruneBatchLimit)
+	if deleted != demandPruneBatchLimit+1 {
+		t.Fatalf("PruneDemandEvents deleted=%d want %d", deleted, demandPruneBatchLimit+1)
 	}
 	var remaining int
 	if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM demand_events`).Scan(&remaining); err != nil {
 		t.Fatalf("count demand_events: %v", err)
 	}
-	if remaining != 1 {
-		t.Fatalf("remaining demand_events=%d want 1", remaining)
+	if remaining != 0 {
+		t.Fatalf("remaining demand_events=%d want 0", remaining)
+	}
+}
+
+func TestPruneDemandEventsCanceledContextDeletesNothing(t *testing.T) {
+	store := newTestStore(t)
+	if err := store.InsertDemandEvent(context.Background(), storage.DemandEvent{
+		RequestID: "old", BuyerHash: "buyer_old", TrafficClass: "paid", RequestedModel: "llama",
+		TerminalResult: "success", CreatedAt: fixedTime().Add(-48 * time.Hour),
+	}); err != nil {
+		t.Fatalf("InsertDemandEvent: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if deleted, err := store.PruneDemandEvents(ctx, fixedTime().Add(-24*time.Hour)); err == nil || deleted != 0 {
+		t.Fatalf("PruneDemandEvents on a canceled context deleted=%d err=%v, want 0 and an error", deleted, err)
 	}
 }
 
@@ -1261,6 +1276,12 @@ func TestQuotaSettlementHoldColumnMigration(t *testing.T) {
 func TestDeleteTerminalQuotaReservationsKeepsActiveAndDropsOld(t *testing.T) {
 	ctx := context.Background()
 	store := newTestStore(t)
+	// A small window makes the walk take several windows. The boundary row
+	// is inserted right after the old rows, so the window that examines it
+	// is reached before the walk stops at the recent rows.
+	oldBatch := terminalReservationDeleteBatch
+	terminalReservationDeleteBatch = 7
+	t.Cleanup(func() { terminalReservationDeleteBatch = oldBatch })
 	createAccount(t, store, "acct_delete_terminal")
 
 	// 100 reservations created 8 days ago and settled then — terminal,
@@ -1281,6 +1302,24 @@ func TestDeleteTerminalQuotaReservationsKeepsActiveAndDropsOld(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("SettleReservation old #%d: %v", i, err)
 		}
+	}
+
+	// 1 reservation settled EXACTLY at the cutoff (7 days ago). Must
+	// survive because the predicate is strict less-than (settled_at <
+	// before), not less-or-equal. Pins the boundary semantic.
+	boundaryAt := fixedTime().Add(-7 * 24 * time.Hour)
+	if _, err := store.ReserveQuota(ctx, storage.ReservationRequest{
+		AccountID: "acct_delete_terminal", RequestID: "req_boundary", WindowDate: "2026-05-22",
+		RequestedTokens: 1, DailyQuota: 1000000, CreatedAt: boundaryAt, ExpiresAt: boundaryAt.Add(24 * time.Hour),
+	}); err != nil {
+		t.Fatalf("ReserveQuota boundary: %v", err)
+	}
+	if err := store.SettleReservation(ctx, storage.ReservationSettlement{
+		AccountID: "acct_delete_terminal", RequestID: "req_boundary",
+		PromptTokens: 1, CompletionTokens: 0, TotalTokens: 1, MaxTotalTokens: 1000,
+		TokenSource: "provider_reported", Outcome: "ok", SettledAt: boundaryAt,
+	}); err != nil {
+		t.Fatalf("SettleReservation boundary: %v", err)
 	}
 
 	// 5 recently-settled reservations (3 days ago) — terminal but INSIDE
@@ -1304,24 +1343,6 @@ func TestDeleteTerminalQuotaReservationsKeepsActiveAndDropsOld(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("SettleReservation recent #%d: %v", i, err)
 		}
-	}
-
-	// 1 reservation settled EXACTLY at the cutoff (7 days ago). Must
-	// survive because the predicate is strict less-than (settled_at <
-	// before), not less-or-equal. Pins the boundary semantic.
-	boundaryAt := fixedTime().Add(-7 * 24 * time.Hour)
-	if _, err := store.ReserveQuota(ctx, storage.ReservationRequest{
-		AccountID: "acct_delete_terminal", RequestID: "req_boundary", WindowDate: "2026-05-22",
-		RequestedTokens: 1, DailyQuota: 1000000, CreatedAt: boundaryAt, ExpiresAt: boundaryAt.Add(24 * time.Hour),
-	}); err != nil {
-		t.Fatalf("ReserveQuota boundary: %v", err)
-	}
-	if err := store.SettleReservation(ctx, storage.ReservationSettlement{
-		AccountID: "acct_delete_terminal", RequestID: "req_boundary",
-		PromptTokens: 1, CompletionTokens: 0, TotalTokens: 1, MaxTotalTokens: 1000,
-		TokenSource: "provider_reported", Outcome: "ok", SettledAt: boundaryAt,
-	}); err != nil {
-		t.Fatalf("SettleReservation boundary: %v", err)
 	}
 
 	// 10 active reservations created now — not yet terminal, must survive.
@@ -2304,5 +2325,91 @@ func TestInstantSignupReservedRereadsCapacityTier(t *testing.T) {
 	var n int
 	if err := store.db.QueryRow(`SELECT (SELECT COUNT(*) FROM accounts WHERE account_id = 'acct_tier') + (SELECT COUNT(*) FROM public_issuance_events)`).Scan(&n); err != nil || n != 0 {
 		t.Fatalf("closed tier wrote rows: n=%d err=%v", n, err)
+	}
+}
+
+func TestAPIKeyPolicyMigrationAndLegacyWrapperPreservesTrustTier(t *testing.T) {
+	ctx := context.Background()
+	store := newTestStore(t)
+	now := fixedTime()
+	hash := []byte("hash-migration-test")
+	if err := store.CreateAccount(ctx, storage.Account{
+		AccountID: "acct_mig", Status: "active", QuotaClass: "default", ConcurrencyClass: "default", CreatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.CreateAPIKey(ctx, storage.APIKey{
+		KeyID: "key_mig", AccountID: "acct_mig", KeyHash: hash, KeyHashPrefix: "mp_mig", Status: "active", CreatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetAPIKeyAllowedModels(ctx, "key_mig", []string{"m1"}, "tee", now); err != nil {
+		t.Fatal(err)
+	}
+	v, err := store.ValidateAPIKeyHash(ctx, hash)
+	if err != nil || !v.AllowedModelsSynced || v.DefaultTrustTier != "tee" || len(v.AllowedModels) != 1 || v.AllowedModels[0] != "m1" {
+		t.Fatalf("mirrored policy mismatch: %+v %v", v, err)
+	}
+	if err := store.SetAPIKeyAllowedModels(ctx, "key_mig", []string{"m2"}, "standard", now); err != nil {
+		t.Fatal(err)
+	}
+	v, err = store.ValidateAPIKeyHash(ctx, hash)
+	if err != nil || !v.AllowedModelsSynced || v.DefaultTrustTier != "standard" || len(v.AllowedModels) != 1 || v.AllowedModels[0] != "m2" {
+		t.Fatalf("updated policy mismatch: %+v %v", v, err)
+	}
+
+	// Simulate a pre-migration api_key_allowed_models table without default_trust_tier.
+	if _, err := store.db.ExecContext(ctx, `DROP TABLE api_key_allowed_models`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(ctx, `CREATE TABLE api_key_allowed_models (key_id TEXT PRIMARY KEY, allowed_models_json TEXT NOT NULL DEFAULT '[]', updated_at TEXT NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(ctx, `INSERT INTO api_key_allowed_models(key_id, allowed_models_json, updated_at) VALUES('key_mig', '[]', ?)`, encodeTime(now)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ensureAPIKeyAllowedModelsDefaultTrustTierColumn(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// Pre-migration row is invalidated so the next request re-reads its authoritative
+	// default_trust_tier from the coordinator.
+	v, err = store.ValidateAPIKeyHash(ctx, hash)
+	if err != nil || v.AllowedModelsSynced {
+		t.Fatalf("pre-migration row must be unsynced after migration: %+v %v", v, err)
+	}
+}
+
+func TestInsertDemandEventsBatchAndPragmas(t *testing.T) {
+	ctx := context.Background()
+	store := newTestStore(t)
+
+	var cacheSize, mmapSize, secureDelete int
+	if err := store.db.QueryRowContext(ctx, `PRAGMA cache_size`).Scan(&cacheSize); err != nil {
+		t.Fatalf("PRAGMA cache_size: %v", err)
+	}
+	if err := store.db.QueryRowContext(ctx, `PRAGMA mmap_size`).Scan(&mmapSize); err != nil {
+		t.Fatalf("PRAGMA mmap_size: %v", err)
+	}
+	if err := store.db.QueryRowContext(ctx, `PRAGMA secure_delete`).Scan(&secureDelete); err != nil {
+		t.Fatalf("PRAGMA secure_delete: %v", err)
+	}
+	if cacheSize != -16384 || secureDelete != 1 || mmapSize < 0 {
+		t.Fatalf("pragmas cache_size=%d mmap_size=%d secure_delete=%d", cacheSize, mmapSize, secureDelete)
+	}
+
+	events := []storage.DemandEvent{
+		{RequestID: "batch_1", BuyerHash: "b1", TrafficClass: "paid", RequestedModel: "llama", TerminalResult: "success", CreatedAt: fixedTime()},
+		{RequestID: "", BuyerHash: "bad", TrafficClass: "paid", RequestedModel: "llama", TerminalResult: "success", CreatedAt: fixedTime()},
+		{RequestID: "batch_2", BuyerHash: "b2", TrafficClass: "paid", RequestedModel: "llama", TerminalResult: "success", CreatedAt: fixedTime()},
+	}
+	if err := store.BatchInsertDemandEvents(ctx, events); err == nil {
+		t.Fatal("expected validation error for missing request_id in batch")
+	}
+	var count int
+	if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM demand_events`).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 2 {
+		t.Fatalf("valid rows committed=%d want 2", count)
 	}
 }

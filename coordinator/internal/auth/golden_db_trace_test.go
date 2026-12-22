@@ -39,6 +39,7 @@ func snapshotProviderOnboardingDB(t *testing.T, db *sql.DB, reg *pool.Registry, 
 	poolState := "offline"
 	trustTier := lastKnownTier
 	loopbackAdmission := "none"
+	artifactMinRAMValid := false
 	evidenceStale := false
 	sandboxCredentialBypassed := false
 	teeAttestation := "none"
@@ -66,6 +67,7 @@ func snapshotProviderOnboardingDB(t *testing.T, db *sql.DB, reg *pool.Registry, 
 			if snap.RuntimeSource == "llamacpp_loopback" && poolState != "offline" {
 				if snap.VerifiedNVIDIALoopback && !snap.AdmissionSandboxed {
 					loopbackAdmission = "verified_nvidia"
+					artifactMinRAMValid = snap.VerifiedNVIDIALoopbackIdentityValid()
 					evidenceStale = snap.AdmissionEvidenceStale
 				} else {
 					loopbackAdmission = "sandboxed"
@@ -80,6 +82,7 @@ func snapshotProviderOnboardingDB(t *testing.T, db *sql.DB, reg *pool.Registry, 
 		"pool_state":                  poolState,
 		"trust_tier":                  trustTier,
 		"loopback_admission":          loopbackAdmission,
+		"artifact_min_ram_valid":      artifactMinRAMValid,
 		"evidence_stale":              evidenceStale,
 		"sandbox_credential_bypassed": sandboxCredentialBypassed,
 		"tee_attestation":             teeAttestation,
@@ -242,6 +245,7 @@ func TestGoldenDBTrace_ProviderOnboarding(t *testing.T) {
 					HashAlgorithm:         modelidentity.GGUFFileV1,
 					Hash:                  ggufHash,
 					RuntimeStatus:         "recommendable",
+					MinRAMGB:              16,
 					AllowedRuntimeSources: "llamacpp_loopback",
 				},
 			},

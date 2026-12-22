@@ -25,7 +25,8 @@ type autotuneReleaseValidationOptions struct {
 	// must be the release's signed rows.
 	ExpectBaseEquivalent string
 	// ResolveModelNames is a JSON array of model names. Each is resolved with
-	// RateFor against the live table (ExpectBaseEquivalent + --config-overlay)
+	// RateFor against the live effective table (ExpectBaseEquivalent +
+	// --config-overlay, rewards.rate_card merged with billing.routed_rate_card)
 	// and the candidate effective table.
 	ResolveModelNames string
 	// DeltaGuard enforces automated price-delta circuit breakers (issue #70)
@@ -100,8 +101,36 @@ func validatePricingRelease(r *autotuneReleaseValidation, opts autotuneReleaseVa
 			fail("live config: %v", err)
 			return
 		}
+		// Name resolution uses the effective tables the coordinator bills
+		// from: rewards.rate_card merged with billing.routed_rate_card
+		// (rewards wins). A row that leaves the signed card while an identical
+		// routed row stays live is therefore no price change.
+		liveTable := billing.EffectiveRewardsConfig(liveCfg.Rewards, liveCfg.Billing.RoutedRateCard).RateCard
+		candidateTable := billing.EffectiveRewardsConfig(cfg.Rewards, cfg.Billing.RoutedRateCard).RateCard
 		if opts.DeltaGuard.Active() {
-			if err := buyer.ValidateRateCardDelta(liveCfg.Rewards.RateCard, cfg.Rewards.RateCard, opts.DeltaGuard); err != nil {
+			// The guard (per-row delta, floor, ceiling, removals) judges the
+			// signed rows. A signed row handed off to an identical live routed
+			// row counts as its routed row on the candidate side, so the
+			// handoff is no removal; routed-only rows, which never pass
+			// through a pricing release, stay out of the floor and ceiling.
+			guardNext := make(map[string]config.RateCardEntry, len(cfg.Rewards.RateCard))
+			for k, v := range cfg.Rewards.RateCard {
+				guardNext[k] = v
+			}
+			for k := range liveCfg.Rewards.RateCard {
+				if _, kept := guardNext[k]; kept {
+					continue
+				}
+				if routedEntry, ok := cfg.Billing.RoutedRateCard[k]; ok {
+					guardNext[k] = routedEntry
+				}
+			}
+			if err := buyer.ValidateRateCardDelta(liveCfg.Rewards.RateCard, guardNext, opts.DeltaGuard); err != nil {
+				fail("%v", err)
+			}
+			// A new signed key is bounded against what its name resolved to
+			// before, which may be a live routed row (exact or normalized).
+			if err := boundNewSignedKeysAgainstRouted(liveCfg.Rewards.RateCard, liveTable, cfg.Rewards.RateCard, opts.DeltaGuard.MaxRelativeDelta); err != nil {
 				fail("%v", err)
 			}
 		}
@@ -114,8 +143,8 @@ func validatePricingRelease(r *autotuneReleaseValidation, opts autotuneReleaseVa
 			for _, name := range names {
 				r.ModelResolutions = append(r.ModelResolutions, autotuneModelResolution{
 					Name: name,
-					Old:  resolvedRate(liveCfg.Rewards.RateCard, name),
-					New:  resolvedRate(cfg.Rewards.RateCard, name),
+					Old:  resolvedRate(liveTable, name),
+					New:  resolvedRate(candidateTable, name),
 				})
 			}
 		}
@@ -244,6 +273,37 @@ func yamlMappingValue(mapping *yaml.Node, key string) *yaml.Node {
 	for i := 0; i+1 < len(mapping.Content); i += 2 {
 		if mapping.Content[i].Value == key {
 			return mapping.Content[i+1]
+		}
+	}
+	return nil
+}
+
+// boundNewSignedKeysAgainstRouted applies the per-row relative delta to every
+// candidate signed key absent from the live signed card whose name resolved,
+// in the live effective table, to a routed-only row. Rows that resolved to a
+// live signed row are already bounded by ValidateRateCardDelta.
+func boundNewSignedKeysAgainstRouted(liveSigned, liveEffective, candidateSigned map[string]config.RateCardEntry, maxDelta float64) error {
+	if maxDelta <= 0 {
+		return nil
+	}
+	newKeys := make([]string, 0)
+	for k := range candidateSigned {
+		if _, existed := liveSigned[k]; !existed {
+			newKeys = append(newKeys, k)
+		}
+	}
+	sort.Strings(newKeys)
+	for _, k := range newKeys {
+		prevKey, old := billing.RateKeyFor(liveEffective, k)
+		if prevKey == "" || prevKey == "default" {
+			continue
+		}
+		if _, signedBefore := liveSigned[prevKey]; signedBefore {
+			continue
+		}
+		one := map[string]config.RateCardEntry{k: candidateSigned[k], "default": candidateSigned["default"]}
+		if err := buyer.ValidateRateCardDelta(map[string]config.RateCardEntry{k: old}, one, buyer.RateCardDeltaGuard{MaxRelativeDelta: maxDelta}); err != nil {
+			return fmt.Errorf("%v (its name resolved to routed row %s)", err, prevKey)
 		}
 	}
 	return nil

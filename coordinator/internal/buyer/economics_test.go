@@ -521,8 +521,9 @@ func TestEconomicsReadersOnlyTakeEconomicsBillingAndFeedLocks(t *testing.T) {
 		t.Fatal(err)
 	}
 	allowed := map[string]bool{
-		"RLock": true, "RUnlock": true, "billingState": true, "autotuneFeedsSnapshot": true,
-		"recommendationRateCardState": true, "RateFor": true, "ParseMultiplierPPM": true, "ParseShareBps": true,
+		"RLock": true, "RUnlock": true, "billingState": true, "billingStateWithRouted": true, "autotuneFeedsSnapshot": true,
+		"gatewayPolicyPublicModelAlias":     true,
+		"economicsSnapshotForArtifactModel": true, "recommendationRateCardState": true, "RateFor": true, "RateForWithRouted": true, "RateForArtifact": true, "RateForArtifactWithRouted": true, "EffectiveRewardsConfig": true, "ParseMultiplierPPM": true, "ParseShareBps": true,
 		"RateTableDigest": true, "Sum256": true, "EncodeToString": true, "rateCardEnabled": true,
 		"autotuneCandidatesEnabled": true, "hook": true,
 	}

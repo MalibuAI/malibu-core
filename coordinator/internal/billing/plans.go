@@ -54,7 +54,7 @@ CREATE TABLE IF NOT EXISTS plan_idempotency_keys (
 `
 
 const (
-	// PlanDuration is the 30-day validity window for each Wholesale Pass activation.
+	// PlanDuration is the 30-day validity window for each Malibu Plans activation.
 	PlanDuration = 30 * 24 * time.Hour
 	// PlanDurationDays is the integer day count exposed in the plan catalog.
 	PlanDurationDays = 30
@@ -98,9 +98,10 @@ type WholesaleModelRate struct {
 	CompletionCreditsPerMtok int64  `json:"completion_credits_per_mtok"`
 }
 
-// PlanSpec defines one Malibu Wholesale Pass v3 tier.
+// PlanSpec defines one Malibu Plans tier.
 type PlanSpec struct {
 	Tier             string               `json:"tier"`
+	BillingMode      string               `json:"billing_mode"`
 	PriceCredits     int64                `json:"price_credits"`
 	WholesaleTier    string               `json:"wholesale_tier"`
 	DailyBonusTokens int64                `json:"daily_bonus_tokens,omitempty"`
@@ -110,7 +111,7 @@ type PlanSpec struct {
 	WholesaleRates   []WholesaleModelRate `json:"wholesale_rates"`
 }
 
-// PlanSubscription represents an account's stored Wholesale Pass subscription.
+// PlanSubscription represents an account's stored Malibu Plans subscription.
 type PlanSubscription struct {
 	AccountID        string `json:"account_id"`
 	Tier             string `json:"tier"`
@@ -134,9 +135,25 @@ type PlanAccountSummary struct {
 	Subscription              *PlanSubscription    `json:"subscription,omitempty"`
 	WholesaleRates            []WholesaleModelRate `json:"wholesale_rates,omitempty"`
 	PaidCredits               int64                `json:"paid_credits"`
+	AvailableCredits          int64                `json:"available_credits"`
 	CommittedCredits          int64                `json:"committed_credits"`
 	UncommittedDepositCredits int64                `json:"uncommitted_deposit_credits"`
 	DailyBonusTokens          int64                `json:"daily_bonus_tokens,omitempty"`
+	// Unlimited is the account's Unlimited Plan state, held apart
+	// from the deposit plan above.
+	Unlimited *UnlimitedStatus `json:"unlimited,omitempty"`
+	// Member is the account's member tier (SPEC-005 §5.6.3), present only
+	// while member_tiers is enabled.
+	Member *MemberSummary `json:"member,omitempty"`
+}
+
+// MemberSummary is the member tier an account holds and what it earns.
+type MemberSummary struct {
+	MemberStatus
+	// DiscountBps is the active tier's discount (0 without a tier).
+	DiscountBps int64 `json:"discount_bps"`
+	// Models are the models the discount applies to.
+	Models []string `json:"models"`
 }
 
 var wholesaleRatesT1 = []WholesaleModelRate{
@@ -147,8 +164,8 @@ var wholesaleRatesT1 = []WholesaleModelRate{
 	},
 	{
 		Model:                    "deepseek/deepseek-v4.1-flash-uncensored",
-		PromptCreditsPerMtok:     95000,
-		CompletionCreditsPerMtok: 440000,
+		PromptCreditsPerMtok:     135000,
+		CompletionCreditsPerMtok: 510000,
 	},
 	{
 		Model:                    "qwen-4-35b-a3b-uncensored",
@@ -165,8 +182,8 @@ var wholesaleRatesT2 = []WholesaleModelRate{
 	},
 	{
 		Model:                    "deepseek/deepseek-v4.1-flash-uncensored",
-		PromptCreditsPerMtok:     80000,
-		CompletionCreditsPerMtok: 420000,
+		PromptCreditsPerMtok:     128000,
+		CompletionCreditsPerMtok: 485000,
 	},
 	{
 		Model:                    "qwen-4-35b-a3b-uncensored",
@@ -193,10 +210,10 @@ func WholesaleRatesForTier(wholesaleTier string) []WholesaleModelRate {
 	}
 }
 
-// PlanCatalog returns the ordered catalog of Malibu Wholesale Pass v3 tiers.
+// PlanCatalog returns the ordered catalog of Malibu Plans tiers.
 // Only live-enforced entitlements are advertised (unwired flags remain zero/false).
 func PlanCatalog() []PlanSpec {
-	return []PlanSpec{
+	specs := []PlanSpec{
 		{
 			Tier:           "starter",
 			PriceCredits:   9_000_000,
@@ -226,9 +243,13 @@ func PlanCatalog() []PlanSpec {
 			WholesaleRates: cloneWholesaleRates(wholesaleRatesT2),
 		},
 	}
+	for i := range specs {
+		specs[i].BillingMode = DepositBillingMode
+	}
+	return specs
 }
 
-// PlanSpecByTier looks up a Wholesale Pass tier specification by tier ID.
+// PlanSpecByTier looks up a Malibu Plans tier specification by tier ID.
 func PlanSpecByTier(tier string) (PlanSpec, bool) {
 	key := strings.ToLower(strings.TrimSpace(tier))
 	for _, spec := range PlanCatalog() {
@@ -329,7 +350,7 @@ func getActivePlan(ctx context.Context, q allowanceDB, accountID string, now tim
 	return sub, true, nil
 }
 
-// GetActivePlan returns the account's currently active Wholesale Pass subscription,
+// GetActivePlan returns the account's currently active Malibu Plans subscription,
 // checking that expires_at_utc is strictly after now.
 func (s *Store) GetActivePlan(ctx context.Context, accountID string, now time.Time) (PlanSubscription, bool, error) {
 	return getActivePlan(ctx, s.db, accountID, now)
@@ -368,14 +389,73 @@ func wholesaleRateOverrideTx(ctx context.Context, q allowanceDB, accountID, norm
 }
 
 // WholesaleRateOverride returns the member wholesale per-1M-token rates when the
-// account holds an active Wholesale Pass and normalizedModel is covered by that
-// tier's wholesale rate card.
+// account holds an active Malibu Plans subscription and normalizedModel is
+// covered by that tier's wholesale rate card.
 func (s *Store) WholesaleRateOverride(ctx context.Context, accountID, normalizedModel string, now time.Time) (prompt, completion, cacheHit int64, ok bool) {
 	prompt, completion, cacheHit, ok, err := wholesaleRateOverrideTx(ctx, s.db, accountID, normalizedModel, now)
 	if err != nil {
 		return 0, 0, 0, false
 	}
 	return prompt, completion, cacheHit, ok
+}
+
+// applyWholesaleRateOverride applies a Malibu Plans wholesale rate override to
+// a base rate-card entry and multiplier, guaranteeing members never pay more
+// than non-members on either prompt or completion legs (even if
+// multiplierPPM < 1_000_000 or PAYG rates drop below wholesale). When applied,
+// the returned entry carries already-scaled rates with multiplier 1_000_000.
+func applyWholesaleRateOverride(base RateCardEntry, multiplierPPM int64, wsPrompt, wsCompletion, wsCacheHit int64) (RateCardEntry, int64, bool) {
+	normalPrompt := scaleRateByMultiplierPPM(base.PromptCreditsPerMtok, multiplierPPM)
+	normalCache := scaleRateByMultiplierPPM(base.EffectivePromptCacheHitCreditsPerMtok(), multiplierPPM)
+	normalCompletion := scaleRateByMultiplierPPM(base.CompletionCreditsPerMtok, multiplierPPM)
+	if wsPrompt >= normalPrompt && wsCompletion >= normalCompletion {
+		return base, multiplierPPM, false
+	}
+	chosenPrompt := min(normalPrompt, wsPrompt)
+	chosenCompletion := min(normalCompletion, wsCompletion)
+	if chosenPrompt <= 0 || chosenCompletion <= 0 {
+		return base, multiplierPPM, false
+	}
+	chosenCache := min(normalCache, chosenPrompt)
+	if wsCacheHit > 0 {
+		chosenCache = min(chosenCache, wsCacheHit)
+	}
+	out := RateCardEntry{
+		PromptCreditsPerMtok:     chosenPrompt,
+		CompletionCreditsPerMtok: chosenCompletion,
+	}
+	out.SetPromptCacheHitCreditsPerMtok(effectiveRoutedCacheRate(chosenPrompt, chosenCache))
+	return out, globalMultiplierDenom, true
+}
+
+func eligiblePlanBalanceTx(ctx context.Context, q allowanceDB, accountID string) (PrepaidBalance, int64, int64, error) {
+	bal, err := prepaidBalance(ctx, q, accountID)
+	if err != nil {
+		return PrepaidBalance{}, 0, 0, fmt.Errorf("plans: account balance lookup: %w", err)
+	}
+	var committedCredits, feeSpent int64
+	if err := q.QueryRowContext(ctx, `
+SELECT COALESCE((SELECT committed_credits FROM plan_committed_balances WHERE account_id = ?1), 0),
+       MAX(
+           COALESCE((SELECT SUM(price_credits) FROM plan_fee_charges WHERE account_id = ?1 AND funding = 'balance'), 0)
+         - COALESCE((SELECT SUM(r.restore_credits) FROM plan_fee_revocations r
+                      JOIN plan_fee_charges c ON c.id = r.charge_id
+                     WHERE r.account_id = ?1 AND c.funding = 'balance'), 0),
+           0
+       )`,
+		accountID).Scan(&committedCredits, &feeSpent); err != nil {
+		return PrepaidBalance{}, 0, 0, fmt.Errorf("plans: committed balance lookup: %w", err)
+	}
+	// FIFO lifetime-deposit commitment + consumed fee rule:
+	// - (paid_credits - committed_credits - fee_spent) ensures each deposited
+	//   dollar can back at most one deposit-plan commitment or one consumed
+	//   Unlimited fee (no double-counting one deposit across Builder + Unlimited).
+	//   A fee restored to PAYG by a revocation is no longer consumed.
+	// - min(..., USDCAvailable()) ensures the account also holds unspent, unheld
+	//   funds (closing spend-first-subscribe-free) and passes Stripe blocks.
+	uncommitted := max(bal.PaidCredits-committedCredits-feeSpent, 0)
+	eligible := min(uncommitted, bal.USDCAvailable())
+	return bal, committedCredits, eligible, nil
 }
 
 // GetPlanAccountSummary returns the account's active pass status, wholesale rate
@@ -394,27 +474,14 @@ func (s *Store) GetPlanAccountSummary(ctx context.Context, accountID string, now
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	bal, err := prepaidBalance(ctx, tx, accountID)
+	bal, committedCredits, eligible, err := eligiblePlanBalanceTx(ctx, tx, accountID)
 	if err != nil {
-		return PlanAccountSummary{}, fmt.Errorf("plans: account balance lookup: %w", err)
+		return PlanAccountSummary{}, err
 	}
-	var committedCredits int64
-	if err := tx.QueryRowContext(ctx, `
-SELECT COALESCE((SELECT committed_credits FROM plan_committed_balances WHERE account_id = ?), 0)`,
-		accountID).Scan(&committedCredits); err != nil {
-		return PlanAccountSummary{}, fmt.Errorf("plans: committed balance lookup: %w", err)
-	}
-	// FIFO lifetime-deposit commitment rule:
-	// - (paid_credits - committed_credits) ensures each deposited USDC dollar can be
-	//   committed to at most one 30-day pass (and allows Month 2 renewal after spending
-	//   Month 1 credits and depositing fresh USDC).
-	// - min(..., USDCAvailable()) ensures the account also holds at least the tier price
-	//   in currently unspent, unheld USDC (closing spend-first-subscribe-free).
-	uncommitted := max(bal.PaidCredits-committedCredits, 0)
-	eligible := min(uncommitted, bal.USDCAvailable())
 	summary := PlanAccountSummary{
 		AccountID:                 accountID,
 		PaidCredits:               bal.PaidCredits,
+		AvailableCredits:          bal.Available(),
 		CommittedCredits:          committedCredits,
 		UncommittedDepositCredits: eligible,
 	}
@@ -429,10 +496,62 @@ SELECT COALESCE((SELECT committed_credits FROM plan_committed_balances WHERE acc
 		summary.WholesaleRates = WholesaleRatesForTier(sub.WholesaleTier)
 		summary.DailyBonusTokens = sub.DailyBonusTokens
 	}
+	unlimited, err := unlimitedStatusTx(ctx, tx, s.unlimitedPlanConfig(), accountID, now)
+	if err != nil {
+		return PlanAccountSummary{}, err
+	}
+	summary.Unlimited = &unlimited
+	if policy := s.memberTiers(); policy != nil {
+		deposits, err := memberDepositsTx(ctx, tx, accountID, now)
+		if err != nil {
+			return PlanAccountSummary{}, err
+		}
+		st := memberStatusAt(deposits, now)
+		summary.Member = &MemberSummary{
+			MemberStatus: st,
+			DiscountBps:  policy.discountBps[st.Tier],
+			Models:       append([]string(nil), policy.modelsList...),
+		}
+	}
 	return summary, nil
 }
 
-// SubscribePlan activates, upgrades, or renews a 30-day Wholesale Pass against
+// MemberTierCatalogEntry is one member tier as the public catalog shows it.
+type MemberTierCatalogEntry struct {
+	Tier              string `json:"tier"`
+	MinDepositCredits int64  `json:"min_deposit_credits"`
+	DiscountBps       int64  `json:"discount_bps"`
+}
+
+// MemberTiersCatalog is the public member-tier catalog.
+type MemberTiersCatalog struct {
+	WindowDays int                      `json:"window_days"`
+	Tiers      []MemberTierCatalogEntry `json:"tiers"`
+	Models     []string                 `json:"models"`
+}
+
+// MemberTiersCatalog returns the member-tier catalog, or nil while
+// member_tiers is disabled.
+func (s *Store) MemberTiersCatalog() *MemberTiersCatalog {
+	policy := s.memberTiers()
+	if policy == nil {
+		return nil
+	}
+	out := &MemberTiersCatalog{
+		WindowDays: int(MemberTierWindow / (24 * time.Hour)),
+		Models:     append([]string(nil), policy.modelsList...),
+	}
+	for _, t := range memberTierThresholds {
+		out.Tiers = append(out.Tiers, MemberTierCatalogEntry{
+			Tier:              t.Tier,
+			MinDepositCredits: t.MinDepositCredits,
+			DiscountBps:       policy.discountBps[t.Tier],
+		})
+	}
+	return out
+}
+
+// SubscribePlan activates, upgrades, or renews a 30-day Malibu Plans tier against
 // real uncommitted deposited USDC credits in prepaid_balances.paid_credits.
 // 100% of prepaid_balances.paid_credits remains spendable across all models;
 // plan_committed_balances prevents reusing the same deposit for multiple passes.
@@ -441,7 +560,7 @@ func (s *Store) SubscribePlan(ctx context.Context, accountID, tierID string, aut
 }
 
 // SubscribePlanWithIdempotency activates, upgrades, or renews a 30-day
-// Wholesale Pass with optional per-account idempotency key deduplication.
+// Malibu Plans subscription with optional per-account idempotency key deduplication.
 func (s *Store) SubscribePlanWithIdempotency(ctx context.Context, accountID, tierID string, autoRenew bool, idempotencyKey string, now time.Time) (PlanSubscription, error) {
 	accountID = strings.TrimSpace(accountID)
 	if accountID == "" {
@@ -489,6 +608,15 @@ SELECT tier, auto_renew FROM plan_idempotency_keys WHERE account_id = ? AND idem
 			if !errors.Is(err, sql.ErrNoRows) {
 				return fmt.Errorf("plans: idempotency lookup: %w", err)
 			}
+			var unlimitedSeen int
+			if err := conn.QueryRowContext(ctx, `
+SELECT EXISTS(SELECT 1 FROM plan_fee_charges WHERE account_id = ? AND idempotency_key = ?)`,
+				accountID, idempotencyKey).Scan(&unlimitedSeen); err != nil {
+				return fmt.Errorf("plans: cross-tier idempotency lookup: %w", err)
+			}
+			if unlimitedSeen == 1 {
+				return ErrPlanIdempotencyConflict
+			}
 		}
 
 		eventType := "subscribe"
@@ -522,18 +650,10 @@ SELECT tier, auto_renew FROM plan_idempotency_keys WHERE account_id = ? AND idem
 			}
 		}
 
-		bal, err := prepaidBalance(ctx, conn, accountID)
+		_, _, eligible, err := eligiblePlanBalanceTx(ctx, conn, accountID)
 		if err != nil {
-			return fmt.Errorf("plans: deposit check: %w", err)
+			return err
 		}
-		var committedCredits int64
-		if err := conn.QueryRowContext(ctx, `
-SELECT COALESCE((SELECT committed_credits FROM plan_committed_balances WHERE account_id = ?), 0)`,
-			accountID).Scan(&committedCredits); err != nil {
-			return fmt.Errorf("plans: committed balance check: %w", err)
-		}
-		uncommitted := max(bal.PaidCredits-committedCredits, 0)
-		eligible := min(uncommitted, bal.USDCAvailable())
 		if eligible < spec.PriceCredits {
 			return ErrPlanInsufficientDeposit
 		}
@@ -607,7 +727,7 @@ VALUES (?, ?, ?, ?, ?)`,
 	return out, nil
 }
 
-// CancelPlanAutoRenew disables auto-renewal for an active Wholesale Pass while
+// CancelPlanAutoRenew disables auto-renewal for an active Malibu Plans subscription while
 // preserving expires_at_utc so the member keeps access through the paid period.
 func (s *Store) CancelPlanAutoRenew(ctx context.Context, accountID string, now time.Time) (PlanSubscription, error) {
 	accountID = strings.TrimSpace(accountID)

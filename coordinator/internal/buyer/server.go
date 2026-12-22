@@ -124,6 +124,8 @@ var spec018RetryableByCode = map[string]bool{
 	"engine_unavailable":       false, // 503, the selected engine cannot serve this route; never served by another engine
 	"invalid_engine_selection": false, // 400, internal engine header outside the closed runtime classes
 	// Permanent/client errors — retrying will not help (SPEC-006 §5.2).
+	"media_rate_card_unavailable":                             false, // 503, GET /v1/media-rate-card has no billing store or usable credit rate (config state)
+	"gateway_policy_not_configured":                           false, // 404, GET /internal/gateway-policy has no signed policy snapshot configured
 	"model_not_found":                                         false,
 	"request_canceled":                                        false,
 	"context_exceeds_capacity":                                false,
@@ -388,6 +390,7 @@ type Server struct {
 	billingMu         sync.RWMutex
 	billing           *billing.Store
 	billingCfg        config.RewardsConfig
+	routedRateCard    config.RoutedRateCard
 	billingSnapshotID int64
 	rateCardUSDPerM   float64
 	autotuneFeedsMu   sync.RWMutex
@@ -416,6 +419,7 @@ type Server struct {
 	// settlementPoolLabelRetries counts background label retries in flight.
 	settlementPoolLabelRecord  settlementPoolLabelRecordFunc
 	settlementPoolLabelRetries atomic.Int32
+	gatewayPolicy              atomic.Pointer[GatewayPolicySnapshot]
 }
 
 type receiptKeysBucket struct {
@@ -917,6 +921,14 @@ func WithBilling(store *billing.Store, cfg config.RewardsConfig) Option {
 	}
 }
 
+func WithRoutedRateCard(card config.RoutedRateCard) Option {
+	return func(s *Server) {
+		s.billingMu.Lock()
+		defer s.billingMu.Unlock()
+		s.routedRateCard = card.Clone()
+	}
+}
+
 func WithVersion(v string) Option {
 	return func(s *Server) {
 		if v != "" {
@@ -969,11 +981,29 @@ func (s *Server) SetBillingConfig(cfg config.RewardsConfig, snapshotID int64, us
 	s.setBillingConfigLocked(cfg, snapshotID, usdPerMillionCredits)
 }
 
+func (s *Server) SetBillingConfigWithRouted(cfg config.RewardsConfig, routed config.RoutedRateCard, snapshotID int64, usdPerMillionCredits float64) {
+	s.economicsMu.Lock()
+	defer s.economicsMu.Unlock()
+	s.setBillingConfigWithRoutedLocked(cfg, routed, snapshotID, usdPerMillionCredits)
+}
+
 // setBillingConfigLocked requires economicsMu held for writing.
+// Preserves the currently-installed routedRateCard so legacy callers cannot wipe it.
 func (s *Server) setBillingConfigLocked(cfg config.RewardsConfig, snapshotID int64, usdPerMillionCredits float64) {
 	s.billingMu.Lock()
 	defer s.billingMu.Unlock()
 	s.billingCfg = cfg
+	s.billingSnapshotID = snapshotID
+	if usdPerMillionCredits >= 0 && !math.IsNaN(usdPerMillionCredits) && !math.IsInf(usdPerMillionCredits, 0) {
+		s.rateCardUSDPerM = usdPerMillionCredits
+	}
+}
+
+func (s *Server) setBillingConfigWithRoutedLocked(cfg config.RewardsConfig, routed config.RoutedRateCard, snapshotID int64, usdPerMillionCredits float64) {
+	s.billingMu.Lock()
+	defer s.billingMu.Unlock()
+	s.billingCfg = cfg
+	s.routedRateCard = routed.Clone()
 	s.billingSnapshotID = snapshotID
 	if usdPerMillionCredits >= 0 && !math.IsNaN(usdPerMillionCredits) && !math.IsInf(usdPerMillionCredits, 0) {
 		s.rateCardUSDPerM = usdPerMillionCredits
@@ -986,10 +1016,16 @@ func (s *Server) billingState() (*billing.Store, config.RewardsConfig, int64) {
 	return s.billing, s.billingCfg, s.billingSnapshotID
 }
 
-func (s *Server) recommendationRateCardState() (config.RewardsConfig, float64) {
+func (s *Server) billingStateWithRouted() (*billing.Store, config.RewardsConfig, config.RoutedRateCard, int64) {
 	s.billingMu.RLock()
 	defer s.billingMu.RUnlock()
-	return s.billingCfg, s.rateCardUSDPerM
+	return s.billing, s.billingCfg, s.routedRateCard, s.billingSnapshotID
+}
+
+func (s *Server) recommendationRateCardState() (config.RewardsConfig, config.RoutedRateCard, float64) {
+	s.billingMu.RLock()
+	defer s.billingMu.RUnlock()
+	return s.billingCfg, s.routedRateCard, s.rateCardUSDPerM
 }
 
 func NewServer(registry *pool.Registry, logger zerolog.Logger, startedAt time.Time, opts ...Option) *Server {
@@ -1097,6 +1133,9 @@ func (s *Server) Handler() http.Handler {
 	r.Get("/v1/rate-card", s.handleRateCard)
 	r.Head("/v1/rate-card", s.handleRateCard)
 	r.Get("/v1/rate-card.sig", s.handleRateCardSig)
+	// Media prices live outside the signed rate card (closed schema).
+	r.Get("/v1/media-rate-card", s.handleMediaRateCard)
+	r.Head("/v1/media-rate-card", s.handleMediaRateCard)
 	r.Get("/v1/demand-rank", s.handleDemandRank)
 	r.Get("/v1/demand-rank.sig", s.handleDemandRankSig)
 	r.Get("/v1/autotune-candidates", s.handleAutotuneCandidates)
@@ -1426,6 +1465,7 @@ func (s *Server) InternalHandler() http.Handler {
 	r.Get("/internal/sticky", s.handleInternalStickyStatus)
 	r.Delete("/internal/sticky", s.handleInternalStickyDelete)
 	r.Get("/internal/routing", s.handleInternalRouting)
+	r.Get("/internal/gateway-policy", s.handleInternalGatewayPolicy)
 	r.Get("/internal/ehbp/keys", s.handleInternalEHBPKeys)
 	r.Get("/internal/settlement/finality", s.handleInternalSettlementFinality)
 	r.Get("/internal/settlement/receipts", s.handleInternalSettlementReceipts)
@@ -2636,7 +2676,8 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if !selectedPoolView {
-		data = appendIdleRateCardCatalogModels(data, providers, s.rateCardServeSnapshot().rewards, s.applyBuyerUXConformance)
+		served := s.rateCardServeSnapshot()
+		data = appendIdleRateCardCatalogModels(data, providers, billing.EffectiveRewardsConfig(served.rewards, served.routed), s.applyBuyerUXConformance)
 	}
 	sort.Slice(data, func(i, j int) bool {
 		return data[i].ID < data[j].ID
@@ -8928,6 +8969,14 @@ func (s *Server) selectProviderExcluding(ctx context.Context, requestID string, 
 	if state != nil {
 		state.shardRoute = shardRoute
 	}
+	effectiveMaxTokens := effectiveRequestMaxTokens(req, headers)
+	requiredContextTokens := addContextTokens(estimatedTokens, effectiveMaxTokens)
+	requiresReasoningEffort := requestRequiresReasoningEffort(req)
+	if state != nil {
+		state.structuredOutput = req.structuredOutput
+		state.requiresReasoningEffort = requiresReasoningEffort
+		state.effectiveMaxTokens = effectiveMaxTokens
+	}
 	if session := headers.Get("X-MacProvider-Session"); session != "" {
 		for _, p := range s.pinnedEntries(providers, req.Model, class) {
 			if p.AssignedID == session {
@@ -8967,13 +9016,19 @@ func (s *Server) selectProviderExcluding(ctx context.Context, requestID string, 
 				if !providerSupportsToolSelection(p, req.toolSelection) {
 					return pool.Provider{}, unsupportedToolChoiceRouteError()
 				}
+				if req.structuredOutput && !providerSupportsResponseFormat(p) {
+					return pool.Provider{}, unsupportedResponseFormatRouteError()
+				}
+				if requiresReasoningEffort && !providerSupportsReasoningEffort(p) {
+					return pool.Provider{}, unsupportedReasoningEffortRouteError()
+				}
 				if req.hasVision && !s.providerSupportsVision(p) {
 					return pool.Provider{}, visionCapacityUnavailableRouteError()
 				}
 				if req.nonStrictSchemaLegacyRejection != nil && s.providerMatchesRequest(p, req.Model, class) && !providerAcceptsNonStrictJSONSchema(p.BinaryVersion) {
 					return pool.Provider{}, nonStrictJSONSchemaRouteError(req)
 				}
-				provider, routeErr := s.validatePinnedProviderForRequestWithState(p, req.Model, estimatedTokens, "Pinned session not available", class, poolRequiresSettlementEnforce, admissionCtx, state)
+				provider, routeErr := s.validatePinnedProviderForRequestWithState(p, req.Model, requiredContextTokens, "Pinned session not available", class, poolRequiresSettlementEnforce, admissionCtx, state)
 				if routeErr != nil {
 					return provider, routeErr
 				}
@@ -9022,13 +9077,19 @@ func (s *Server) selectProviderExcluding(ctx context.Context, requestID string, 
 				if !providerSupportsToolSelection(p, req.toolSelection) {
 					return pool.Provider{}, unsupportedToolChoiceRouteError()
 				}
+				if req.structuredOutput && !providerSupportsResponseFormat(p) {
+					return pool.Provider{}, unsupportedResponseFormatRouteError()
+				}
+				if requiresReasoningEffort && !providerSupportsReasoningEffort(p) {
+					return pool.Provider{}, unsupportedReasoningEffortRouteError()
+				}
 				if req.hasVision && !s.providerSupportsVision(p) {
 					return pool.Provider{}, visionCapacityUnavailableRouteError()
 				}
 				if req.nonStrictSchemaLegacyRejection != nil && s.providerMatchesRequest(p, req.Model, class) && !providerAcceptsNonStrictJSONSchema(p.BinaryVersion) {
 					return pool.Provider{}, nonStrictJSONSchemaRouteError(req)
 				}
-				provider, routeErr := s.validatePinnedProviderForRequestWithState(p, req.Model, estimatedTokens, "Pinned provider not available", class, poolRequiresSettlementEnforce, admissionCtx, state)
+				provider, routeErr := s.validatePinnedProviderForRequestWithState(p, req.Model, requiredContextTokens, "Pinned provider not available", class, poolRequiresSettlementEnforce, admissionCtx, state)
 				if routeErr != nil {
 					return provider, routeErr
 				}
@@ -9091,16 +9152,73 @@ func (s *Server) selectProviderExcluding(ctx context.Context, requestID string, 
 	// model it gets the pre-v0.3.0 400, so the coordinator and the provider CLI
 	// can deploy in either order.
 	if req.toolSelection != nil {
+		matchedBefore := 0
+		matchedAfter := 0
 		compatible := make([]pool.Provider, 0, len(providers))
 		for _, p := range providers {
+			isMatch := s.providerMatchesRequest(p, req.Model, class) && p.CapacityEligible()
+			if isMatch {
+				matchedBefore++
+			}
 			if providerSupportsToolSelection(p, req.toolSelection) {
 				compatible = append(compatible, p)
+				if isMatch {
+					matchedAfter++
+				}
 			}
 		}
-		if len(compatible) == 0 {
-			return pool.Provider{}, unsupportedToolChoiceRouteError()
+		if matchedBefore > 0 {
+			if matchedAfter == 0 {
+				return pool.Provider{}, unsupportedToolChoiceRouteError()
+			}
+			providers = compatible
 		}
-		providers = compatible
+	}
+	if req.structuredOutput {
+		matchedBefore := 0
+		matchedAfter := 0
+		compatible := make([]pool.Provider, 0, len(providers))
+		for _, p := range providers {
+			isMatch := s.providerMatchesRequest(p, req.Model, class) && p.CapacityEligible()
+			if isMatch {
+				matchedBefore++
+			}
+			if providerSupportsResponseFormat(p) {
+				compatible = append(compatible, p)
+				if isMatch {
+					matchedAfter++
+				}
+			}
+		}
+		if matchedBefore > 0 {
+			if matchedAfter == 0 {
+				return pool.Provider{}, unsupportedResponseFormatRouteError()
+			}
+			providers = compatible
+		}
+	}
+	if requiresReasoningEffort {
+		matchedBefore := 0
+		matchedAfter := 0
+		compatible := make([]pool.Provider, 0, len(providers))
+		for _, p := range providers {
+			isMatch := s.providerMatchesRequest(p, req.Model, class) && p.CapacityEligible()
+			if isMatch {
+				matchedBefore++
+			}
+			if providerSupportsReasoningEffort(p) {
+				compatible = append(compatible, p)
+				if isMatch {
+					matchedAfter++
+				}
+			}
+		}
+		if matchedBefore > 0 {
+			if matchedAfter == 0 {
+				return pool.Provider{}, unsupportedReasoningEffortRouteError()
+			}
+			providers = compatible
+		}
 	}
 	if compatible, rejected := filterProbedCapabilityCandidatesForModel(providers, req, func(p pool.Provider) bool {
 		return s.providerMatchesRequest(p, req.Model, class)
@@ -9130,14 +9248,15 @@ func (s *Server) selectProviderExcluding(ctx context.Context, requestID string, 
 		exSet.AddKey(k)
 	}
 	checker := &eligibilityCtx{
-		s:                 s,
-		state:             state,
-		routeAdmissionCtx: admissionCtx,
-		model:             req.Model,
-		class:             class,
-		estimatedTokens:   estimatedTokens,
-		tier2Cfg:          tier2Cfg,
-		settlementEnforce: s.settlementEnforceMode(),
+		s:                  s,
+		state:              state,
+		routeAdmissionCtx:  admissionCtx,
+		model:              req.Model,
+		class:              class,
+		estimatedTokens:    estimatedTokens,
+		effectiveMaxTokens: effectiveMaxTokens,
+		tier2Cfg:           tier2Cfg,
+		settlementEnforce:  s.settlementEnforceMode(),
 	}
 	// Only arm the pool gate when the pool is active. Leaving poolID == ""
 	// otherwise keeps ProviderInPool a no-op (byte-identical global routing)
@@ -9312,23 +9431,31 @@ func (s *Server) selectProviderExcluding(ctx context.Context, requestID string, 
 		}
 	}
 	var phaseDecision routeDecision
-	if stickyResult == "hit" || swarmResult == "hit" || prefixResult != "" {
+	seed, draw, reason := int64(0), float64(0), "sticky_hit"
+	if stickyResult == "hit" || swarmResult == "hit" {
 		phaseDecision = s.stickyRouteDecision(req, estimatedTokens, candidates)
 		if swarmResult == "hit" && stickyResult != "hit" {
 			phaseDecision.scope = "swarm"
-		} else if prefixResult != "" && stickyResult != "hit" && swarmResult != "hit" {
-			phaseDecision.scope = "prefix"
+			reason = "swarm_hit"
 		}
+	} else if prefixResult == string(routing.PrefixOutcomeStickyHit) && len(candidates) > 0 {
+		// #37 P2a: integrate prefix-cache affinity as a bounded score bonus
+		// inside PhaseOrder instead of unconditionally bypassing PhaseOrder.
+		// When no fresh measured evidence exists (BasisFallback), the prefix-
+		// sticky order from applyPrefixAffinity is preserved verbatim.
+		phaseDecision = s.applyPhaseOrderWithPrefixBonus(requestID, req, estimatedTokens, candidates, dailyKey, candidates[0].SortKey())
+		if phaseDecision.basis == routing.BasisFallback {
+			phaseDecision.scope = "prefix"
+			reason = prefixResult
+		} else {
+			reason = "phase_" + string(phaseDecision.basis)
+		}
+	} else if prefixResult != "" {
+		phaseDecision = s.stickyRouteDecision(req, estimatedTokens, candidates)
+		phaseDecision.scope = "prefix"
+		reason = prefixResult
 	} else {
 		phaseDecision = s.applyPhaseOrder(requestID, req, estimatedTokens, candidates, dailyKey)
-	}
-	seed, draw, reason := int64(0), float64(0), "sticky_hit"
-	if swarmResult == "hit" && stickyResult != "hit" {
-		reason = "swarm_hit"
-	} else if prefixResult != "" && stickyResult != "hit" && swarmResult != "hit" {
-		reason = prefixResult
-	}
-	if stickyResult != "hit" && swarmResult != "hit" && prefixResult == "" {
 		if phaseDecision.basis == routing.BasisFallback {
 			candidates, seed, draw, reason = s.applyRandomTiebreak(requestID, candidates, objective, dailyKey, view)
 		} else {
@@ -10283,13 +10410,13 @@ func (s *Server) internalBearerAuthorizedFull(headers http.Header, remoteAddr, p
 	return true
 }
 
-func (s *Server) validatePinnedProviderForRequest(p pool.Provider, model string, estimatedTokens int, unavailableMessage string, class *config.ModelClassConfig, poolRequiresSettlementEnforce bool) (pool.Provider, *routeError) {
+func (s *Server) validatePinnedProviderForRequest(p pool.Provider, model string, requiredContextTokens int, unavailableMessage string, class *config.ModelClassConfig, poolRequiresSettlementEnforce bool) (pool.Provider, *routeError) {
 	admissionCtx, admissionCancel := newRouteSnapshotDispatchContext(context.Background())
 	defer admissionCancel()
-	return s.validatePinnedProviderForRequestWithState(p, model, estimatedTokens, unavailableMessage, class, poolRequiresSettlementEnforce, admissionCtx, nil)
+	return s.validatePinnedProviderForRequestWithState(p, model, requiredContextTokens, unavailableMessage, class, poolRequiresSettlementEnforce, admissionCtx, nil)
 }
 
-func (s *Server) validatePinnedProviderForRequestWithState(p pool.Provider, model string, estimatedTokens int, unavailableMessage string, class *config.ModelClassConfig, poolRequiresSettlementEnforce bool, admissionCtx context.Context, state *forwardState) (pool.Provider, *routeError) {
+func (s *Server) validatePinnedProviderForRequestWithState(p pool.Provider, model string, requiredContextTokens int, unavailableMessage string, class *config.ModelClassConfig, poolRequiresSettlementEnforce bool, admissionCtx context.Context, state *forwardState) (pool.Provider, *routeError) {
 	if !s.providerMatchesRequest(p, model, class) {
 		return pool.Provider{}, &routeError{status: http.StatusNotFound, code: "model_not_found", message: "Pinned provider serves different model"}
 	}
@@ -10328,7 +10455,7 @@ func (s *Server) validatePinnedProviderForRequestWithState(p pool.Provider, mode
 		}
 		return pool.Provider{}, &routeError{status: http.StatusServiceUnavailable, code: "no_provider_available", message: unavailableMessage}
 	}
-	if p.MaxContextTokens < estimatedTokens {
+	if p.MaxContextTokens < requiredContextTokens {
 		return pool.Provider{}, &routeError{status: http.StatusRequestEntityTooLarge, code: "context_exceeds_capacity", message: pinnedContextOverflowMessage(p.MaxContextTokens)}
 	}
 	if !routingEligibleForRoute(p, poolView) {
@@ -10581,6 +10708,12 @@ func (s *Server) pollQueuedProviderWithContext(ctx context.Context, waiter *slot
 		if state != nil && !providerSupportsToolSelection(provider, state.toolSelection) {
 			return pool.Provider{}, queuedProviderTerminal
 		}
+		if state != nil && state.structuredOutput && !providerSupportsResponseFormat(provider) {
+			return pool.Provider{}, queuedProviderTerminal
+		}
+		if state != nil && state.requiresReasoningEffort && !providerSupportsReasoningEffort(provider) {
+			return pool.Provider{}, queuedProviderTerminal
+		}
 		if state != nil && state.hasVision && !s.providerSupportsVision(provider) {
 			return pool.Provider{}, queuedProviderTerminal
 		}
@@ -10618,7 +10751,11 @@ func (s *Server) pollQueuedProviderWithContext(ctx context.Context, waiter *slot
 		if byomEligibility.storePressure {
 			return pool.Provider{}, queuedProviderAdmissionStorePressure
 		}
-		if !byomEligibility.eligible || provider.MaxContextTokens < estimatedTokens {
+		requiredTokens := estimatedTokens
+		if state != nil {
+			requiredTokens = addContextTokens(estimatedTokens, state.effectiveMaxTokens)
+		}
+		if !byomEligibility.eligible || provider.MaxContextTokens < requiredTokens {
 			return pool.Provider{}, queuedProviderTerminal
 		}
 		// #768 audit R1 (security+architect MEDIUM): the waiter stores only
@@ -11059,6 +11196,7 @@ type eligibilityCtx struct {
 	model                        string
 	class                        *config.ModelClassConfig
 	estimatedTokens              int
+	effectiveMaxTokens           int
 	tier2Cfg                     config.Tier2Config
 	// settlementEnforce is snapshotted ONCE at checker construction
 	// (like tier2Cfg) so the EligibilityChecker contract "config
@@ -11166,8 +11304,94 @@ func (c *eligibilityCtx) ProviderMeetsRoutingQuality(p pool.Provider) bool {
 	return c.s.providerMeetsRoutingQuality(p)
 }
 
+func unsupportedResponseFormatRouteError() *routeError {
+	return &routeError{status: http.StatusBadRequest, code: "unsupported_response_format", message: "No compatible provider supports the requested response_format"}
+}
+
+func unsupportedReasoningEffortRouteError() *routeError {
+	return &routeError{status: http.StatusBadRequest, code: "unsupported_reasoning_effort", message: "No compatible provider supports the requested reasoning_effort"}
+}
+
+func addContextTokens(promptTokens, maxOutputTokens int) int {
+	if promptTokens < 0 {
+		promptTokens = 0
+	}
+	if maxOutputTokens <= 0 {
+		return promptTokens
+	}
+	if promptTokens > math.MaxInt-maxOutputTokens {
+		return math.MaxInt
+	}
+	return promptTokens + maxOutputTokens
+}
+
+// parseExplicitRequestMaxTokens extracts the maximum validated explicit output
+// token budget from max_tokens and/or max_completion_tokens in a raw JSON body.
+// Shared by effectiveRequestMaxTokens and streamingRequestOutputHardByteCeiling
+// so context reservation and output-byte clamping use identical precedence.
+func parseExplicitRequestMaxTokens(body []byte) (int64, bool) {
+	if len(body) == 0 || (!bytes.Contains(body, []byte(`"max_tokens"`)) && !bytes.Contains(body, []byte(`"max_completion_tokens"`))) {
+		return 0, false
+	}
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber()
+	var parsed struct {
+		MaxTokens           *json.Number `json:"max_tokens"`
+		MaxCompletionTokens *json.Number `json:"max_completion_tokens"`
+	}
+	if err := dec.Decode(&parsed); err != nil {
+		return 0, false
+	}
+	maxTokens, ok := int64(0), false
+	for _, rawNum := range []*json.Number{parsed.MaxTokens, parsed.MaxCompletionTokens} {
+		if rawNum == nil {
+			continue
+		}
+		if v, valid := validatedTokenCount(rawNum); valid {
+			if !ok || v > maxTokens {
+				maxTokens, ok = v, true
+			}
+		}
+	}
+	return maxTokens, ok
+}
+
+// effectiveRequestMaxTokens returns the request's explicit output-token budget
+// (taking the maximum of max_tokens and max_completion_tokens when both are
+// present), capped by the authenticated gateway ceiling header when present.
+// Returns 0 when the request omitted both max_tokens and max_completion_tokens
+// so a plan-level header ceiling (e.g., 32768) never blocks short prompts on
+// 32k providers.
+func effectiveRequestMaxTokens(req chatRequest, headers http.Header) int {
+	maxTokens := req.maxTokens
+	if maxTokens < 0 {
+		maxTokens = 0
+	}
+	if v, ok := parseExplicitRequestMaxTokens(req.raw); ok && v > 0 {
+		var candidate int
+		if v > math.MaxInt {
+			candidate = math.MaxInt
+		} else {
+			candidate = int(v)
+		}
+		if candidate > maxTokens {
+			maxTokens = candidate
+		}
+	}
+	if maxTokens > 0 && headers != nil {
+		if limit, ok, err := effectiveMaxOutputTokens(headers); err == nil && ok && limit > 0 && maxTokens > limit {
+			maxTokens = limit
+		}
+	}
+	return maxTokens
+}
+
+func (c *eligibilityCtx) requiredContextTokens() int {
+	return addContextTokens(c.estimatedTokens, c.effectiveMaxTokens)
+}
+
 func (c *eligibilityCtx) ProviderContextSufficient(p pool.Provider) bool {
-	sufficient := p.MaxContextTokens >= c.estimatedTokens
+	sufficient := p.MaxContextTokens >= c.requiredContextTokens()
 	if !sufficient && p.MaxContextTokens > c.contextRejectedCapacity {
 		c.contextRejectedCapacity = p.MaxContextTokens
 	}
@@ -11662,18 +11886,7 @@ func tokenPointersFromSSE(line []byte) (*int64, *int64, *int64) {
 // provider over-generation tripwire. A body without max_tokens takes the
 // header limit; with neither there is no ceiling.
 func streamingRequestOutputHardByteCeiling(body []byte, headers http.Header) int64 {
-	dec := json.NewDecoder(bytes.NewReader(body))
-	dec.UseNumber()
-	var req struct {
-		MaxTokens *json.Number `json:"max_tokens"`
-	}
-	if err := dec.Decode(&req); err != nil {
-		return 0
-	}
-	maxTokens, ok := int64(0), false
-	if req.MaxTokens != nil {
-		maxTokens, ok = validatedTokenCount(req.MaxTokens)
-	}
+	maxTokens, ok := parseExplicitRequestMaxTokens(body)
 	if limit, limited, err := effectiveMaxOutputTokens(headers); err == nil && limited && (!ok || maxTokens > int64(limit)) {
 		maxTokens, ok = int64(limit), true
 	}

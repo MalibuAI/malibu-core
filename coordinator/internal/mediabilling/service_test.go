@@ -30,10 +30,20 @@ func newTestService(t *testing.T) *Service {
 		t.Fatalf("billing.NewStore: %v", err)
 	}
 	store.SetMediaRateCard(config.MediaRateCard{
-		"img-model": {Kind: config.MediaKindImage, Images: []config.MediaImageRate{{Size: "1024x1024", Quality: "standard", CreditsPerImage: 100}}},
+		"img-model":  {Kind: config.MediaKindImage, Images: []config.MediaImageRate{{Size: "1024x1024", Quality: "standard", CreditsPerImage: 100}}},
+		"img-crypto": {Kind: config.MediaKindImage, CryptoOnly: true, Images: []config.MediaImageRate{{Size: "1024x1024", Quality: "standard", CreditsPerImage: 50}}},
 	})
 	fixed := time.Date(2026, 12, 11, 12, 0, 0, 0, time.UTC)
 	ctx := context.Background()
+	if _, err := store.BindStripeCustomer(ctx, "acct-stripe-svc", "cus_svc", fixed); err != nil {
+		t.Fatalf("BindStripeCustomer: %v", err)
+	}
+	if _, err := store.CreditStripeDeposit(ctx, billing.StripeDepositInput{
+		EventID: "evt_svc_1", EventType: "checkout.session.completed", PaymentIntentID: "pi_svc_1",
+		AccountID: "acct-stripe-svc", StripeCustomerID: "cus_svc", AmountCredits: 500,
+	}, fixed); err != nil {
+		t.Fatalf("CreditStripeDeposit: %v", err)
+	}
 	if _, err := store.BeginPrepaidPayment(ctx, billing.PrepaidPayment{
 		Payer: "0xpayer", Nonce: "0xnonce", AccountID: "acct-1", PayTo: "0xto", AmountCredits: 1000, FromBlock: 1, ValidBefore: fixed.Add(time.Hour).Unix(),
 	}, fixed); err != nil {
@@ -158,5 +168,14 @@ func TestMediaBillingServiceAdmitCloseList(t *testing.T) {
 	}
 	if rec, _ := do(t, svc, http.MethodGet, Prefix+"nope", testToken, nil); rec.Code != http.StatusNotFound {
 		t.Fatalf("unknown route: %d", rec.Code)
+	}
+
+	// Crypto-only media SKU returns 402 crypto_funding_required when funded only by Stripe.
+	rec, body := do(t, svc, http.MethodPost, Prefix+"admit", testToken, map[string]any{
+		"account_id": "acct-stripe-svc", "request_id": "img-crypto-1", "model": "img-crypto",
+		"kind": "image", "size": "1024x1024", "quality": "standard", "units": 1,
+	})
+	if rec.Code != http.StatusPaymentRequired || errCode(body) != "crypto_funding_required" {
+		t.Fatalf("crypto_only admit = %d %v, want 402 crypto_funding_required", rec.Code, body)
 	}
 }

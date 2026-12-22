@@ -543,7 +543,8 @@ class ChangesTest(unittest.TestCase):
 
     def test_gitattributes_and_workflows_trigger_the_build(self) -> None:
         for path in (".gitattributes", "gateway/.gitattributes", "docs/.gitattributes",
-                     ".github/workflows/ci.yml", ".github/workflows/tee-images.yml"):
+                     ".github/workflows/ci.yml", ".github/workflows/tee-images.yml",
+                     "scripts/ci/classify_pr_changes.py"):
             with self.subTest(path), TemporaryDirectory() as tmp:
                 a, base = self.repo(tmp)
                 (a / path).parent.mkdir(parents=True, exist_ok=True)

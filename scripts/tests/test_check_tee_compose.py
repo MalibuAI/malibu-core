@@ -11,8 +11,10 @@ import copy
 import hashlib
 import io
 import json
+import re
 import sys
 import tomllib
+import contextlib
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import dataclass, field
@@ -294,6 +296,12 @@ CASES = [
     Case("caddy runs as root", delkey("caddy", "user"), "caddy: user must be 65532:65532"),
     Case("caddy env changed", setenv("caddy", "XDG_DATA_HOME", "/data"), "caddy: environment must be exactly"),
     Case("gateway extra env", setenv("gateway", "GATEWAY_DEBUG", "1"), "gateway: environment must be exactly"),
+    Case("gateway wrong gomemlimit", setenv("gateway", "GOMEMLIMIT", "512MiB"), "gateway: GOMEMLIMIT must be '1024MiB'"),
+    Case("gateway wrong shutdown drain", setenv("gateway", "MACPROVIDER_GATEWAY_SHUTDOWN_DRAIN_SECONDS", "360"), "gateway: MACPROVIDER_GATEWAY_SHUTDOWN_DRAIN_SECONDS must be '45'"),
+    Case("gateway missing stop grace", delkey("gateway", "stop_grace_period"), "gateway: stop_grace_period must be '75s'"),
+    Case("gateway short stop grace", setkey("gateway", "stop_grace_period", "10s"), "gateway: stop_grace_period must be '75s'"),
+    Case("caddy missing stop grace", delkey("caddy", "stop_grace_period"), "caddy: stop_grace_period must be '75s'"),
+    Case("tee-router short stop grace", setkey("tee-router", "stop_grace_period", "10s"), "tee-router: stop_grace_period must be '75s'"),
     Case("tee-router key file", setenv("tee-router", "TEE_ROUTER_KEY_FILE", "/tmp/k.json"), "tee-router: environment must be exactly"),
     Case("tee-router boundary proxy", setenv("tee-router", "TEE_ROUTER_BOUNDARY", "proxy"), "TEE_ROUTER_BOUNDARY must be 'tee'"),
     Case("tee-router ehbp off", setenv("tee-router", "TEE_ROUTER_REQUIRE_EHBP", "false"), "TEE_ROUTER_REQUIRE_EHBP must be"),
@@ -410,6 +418,10 @@ CASES = [
     Case("servers block moved", tmpl("caddyfile", "servers :8080 {", "servers :9090 {"), "`servers :8080` must wrap listeners"),
     Case("admin on", tmpl("caddyfile", "    admin off\n", "    admin localhost:2019\n"), "`admin off` is required"),
     Case("auto_https on", tmpl("caddyfile", "    auto_https off\n", ""), "`auto_https off` is required"),
+    Case("caddy grace period removed", tmpl("caddyfile", "    grace_period 60s\n", ""), "`grace_period 60s` is required"),
+    Case("caddy grace period unbounded", tmpl("caddyfile", "    grace_period 60s\n", "    grace_period 0s\n"), "`grace_period 60s` is required"),
+    Case("gateway stops after tee-router", lambda d: svc("gateway")(d)["depends_on"].pop("tee-router"), "gateway: depends_on"),
+    Case("caddy skips the readiness wait", setkey("caddy", "command", ["caddy", "run", "--adapter", "caddyfile", "--config", "/etc/malibu/Caddyfile"]), "caddy: command must be exactly"),
     Case("global block removed", tmpl("caddyfile", "{\n    admin off\n", "http://:9091 {\n    admin off\n"), "exactly one global options block"),
     Case("second site", tmpl("caddyfile", "http://:8080 {", "http://:9090 {\n    respond ok\n}\n\nhttp://:8080 {"), "exactly one site block"),
     Case("site address changed", tmpl("caddyfile", "http://:8080 {", ":8080 {"), "exactly one site block"),
@@ -643,6 +655,11 @@ class SeccompProfileTest(unittest.TestCase):
         self.assertNotIn("args", clone3)
 
 
+def without_prod_hash(errs: list[str]) -> list[str]:
+    """Errors other than the whole-file hash, for tests of the field rules on edited copies."""
+    return [e for e in errs if "differs from the reviewed prod file" not in e]
+
+
 class ProdComposeTest(unittest.TestCase):
     """Production TEE compose (deploy/tee/docker-compose.prod.yaml + phala.prod.toml) invariants."""
 
@@ -671,6 +688,38 @@ class ProdComposeTest(unittest.TestCase):
         errs = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
         self.assertTrue(any("gateway.image must match docker-compose.staging.yaml" in e for e in errs), errs)
 
+    def test_prod_rejects_missing_or_wrong_gomemlimit(self) -> None:
+        prod_doc, prod_text, staging_doc, prod_phala, profile = self._load()
+        prod_doc["services"]["gateway"]["environment"]["GOMEMLIMIT"] = "512MiB"
+        errs = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
+        self.assertTrue(any("gateway: GOMEMLIMIT must be '1024MiB'" in e for e in errs), errs)
+
+    def test_prod_rejects_missing_or_wrong_shutdown_drain(self) -> None:
+        prod_doc, prod_text, staging_doc, prod_phala, profile = self._load()
+        del prod_doc["services"]["gateway"]["environment"]["MACPROVIDER_GATEWAY_SHUTDOWN_DRAIN_SECONDS"]
+        errs = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
+        self.assertTrue(any("gateway: MACPROVIDER_GATEWAY_SHUTDOWN_DRAIN_SECONDS must be '45'" in e for e in errs), errs)
+
+    def test_prod_rejects_missing_or_short_stop_grace_period(self) -> None:
+        for name in ("caddy", "gateway", "tee-router"):
+            for value in (None, "10s"):
+                with self.subTest(service=name, value=value):
+                    prod_doc, prod_text, staging_doc, prod_phala, profile = self._load()
+                    if value is None:
+                        del prod_doc["services"][name]["stop_grace_period"]
+                    else:
+                        prod_doc["services"][name]["stop_grace_period"] = value
+                    errs = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
+                    self.assertTrue(any(f"{name}: stop_grace_period must be '75s'" in e for e in errs), errs)
+
+    def test_prod_rejects_stop_signal_and_stray_grace(self) -> None:
+        prod_doc, prod_text, staging_doc, prod_phala, profile = self._load()
+        prod_doc["services"]["gateway"]["stop_signal"] = "SIGKILL"
+        prod_doc["services"]["netns"]["stop_grace_period"] = "0s"
+        errs = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
+        self.assertTrue(any("gateway: stop_signal must not be set" in e for e in errs), errs)
+        self.assertTrue(any("netns: stop_grace_period is only allowed on" in e for e in errs), errs)
+
     def test_prod_rejects_missing_tls_alpn_or_origin_routes(self) -> None:
         prod_doc, prod_text, staging_doc, prod_phala, profile = self._load()
         prod_doc["x-malibu-templates"]["caddyfile"] = prod_doc["x-malibu-templates"]["caddyfile"].replace(
@@ -679,11 +728,956 @@ class ProdComposeTest(unittest.TestCase):
         errs = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
         self.assertTrue(any("disable_http_challenge" in e for e in errs), errs)
 
+    def test_prod_rejects_missing_seller_env(self) -> None:
+        for env_name in (
+            "MALIBU_SELLER_VAULT_KEK",
+            "MALIBU_SELLER_VAULT_FINGERPRINT_KEK",
+            "MALIBU_SELLER_EGRESS_PROXY_URL",
+        ):
+            with self.subTest(env_name=env_name):
+                prod_doc, prod_text, staging_doc, prod_phala, profile = self._load()
+                prod_doc["services"]["gateway"]["environment"].pop(env_name)
+                errs = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
+                self.assertTrue(any(f"gateway: {env_name} must be" in e for e in errs), errs)
+
+    def test_prod_rejects_seller_env_on_other_service(self) -> None:
+        for svc_name in ("config-init", "db-import"):
+            with self.subTest(svc_name=svc_name):
+                prod_doc, prod_text, staging_doc, prod_phala, profile = self._load()
+                prod_doc["services"][svc_name]["environment"]["MALIBU_SELLER_VAULT_KEK"] = "${MALIBU_SELLER_VAULT_KEK:?required}"
+                errs = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
+                self.assertTrue(any(f"{svc_name}: must not receive MALIBU_SELLER_VAULT_KEK" in e for e in errs), errs)
+
+    def test_prod_rejects_missing_seller_proxy_or_shared_egress_variants(self) -> None:
+        target = "  proxy_url: env:MALIBU_SELLER_EGRESS_PROXY_URL\n"
+
+        prod_doc, prod_text, staging_doc, prod_phala, profile = self._load()
+        self.assertIn(target, prod_doc["x-malibu-templates"]["gateway_yaml"])
+        prod_doc["x-malibu-templates"]["gateway_yaml"] = prod_doc["x-malibu-templates"]["gateway_yaml"].replace(
+            target, ""
+        )
+        prod_doc["services"]["config-init"]["environment"]["GATEWAY_YAML_TEMPLATE"] = prod_doc["x-malibu-templates"]["gateway_yaml"]
+        errs = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
+        self.assertTrue(any("proxy_url: env:MALIBU_SELLER_EGRESS_PROXY_URL" in e for e in errs), errs)
+
+        for variant in (
+            "  allow_shared_egress: true\n",
+            "  allow_shared_egress: true # temp\n",
+            '  allow_shared_egress: "true"\n',
+            "  allow_shared_egress : true\n",
+        ):
+            with self.subTest(variant=variant.strip()):
+                prod_doc, prod_text, staging_doc, prod_phala, profile = self._load()
+                prod_doc["x-malibu-templates"]["gateway_yaml"] = prod_doc["x-malibu-templates"]["gateway_yaml"].replace(
+                    target, target + variant
+                )
+                prod_doc["services"]["config-init"]["environment"]["GATEWAY_YAML_TEMPLATE"] = prod_doc["x-malibu-templates"]["gateway_yaml"]
+                errs = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
+                self.assertTrue(any("allow_shared_egress" in e for e in errs), errs)
+
+    def test_prod_requires_explicit_self_serve_bool_and_partner_env(self) -> None:
+        pattern = re.compile(r"  self_serve: (?:true|false)\n")
+        for variant, want in (
+            ('  self_serve: "true"\n', "explicit boolean"),
+            ("  self_serve: 1\n", "explicit boolean"),
+            ("  self_serve:\n", "explicit boolean"),
+            ("", "explicit boolean"),
+        ):
+            with self.subTest(variant=variant.strip() or "missing"):
+                prod_doc, prod_text, staging_doc, prod_phala, profile = self._load()
+                tmpl = prod_doc["x-malibu-templates"]["gateway_yaml"]
+                self.assertIsNotNone(pattern.search(tmpl))
+                prod_doc["x-malibu-templates"]["gateway_yaml"] = pattern.sub(variant, tmpl, count=1)
+                prod_doc["services"]["config-init"]["environment"]["GATEWAY_YAML_TEMPLATE"] = prod_doc["x-malibu-templates"]["gateway_yaml"]
+                errs = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
+                self.assertTrue(any(want in e for e in errs), errs)
+
+        for valid in ("  self_serve: false\n", "  self_serve: true\n"):
+            with self.subTest(valid=valid.strip()):
+                prod_doc, prod_text, staging_doc, prod_phala, profile = self._load()
+                tmpl = prod_doc["x-malibu-templates"]["gateway_yaml"]
+                self.assertIsNotNone(pattern.search(tmpl))
+                prod_doc["x-malibu-templates"]["gateway_yaml"] = pattern.sub(valid, tmpl, count=1)
+                prod_doc["services"]["config-init"]["environment"]["GATEWAY_YAML_TEMPLATE"] = prod_doc["x-malibu-templates"]["gateway_yaml"]
+                errs = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
+                self.assertEqual(without_prod_hash(errs), [], errs)
+
+        prod_doc, prod_text, staging_doc, prod_phala, profile = self._load()
+        del prod_doc["services"]["gateway"]["environment"]["MALIBU_SELLER_PARTNER_ACCOUNTS"]
+        errs = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
+        self.assertTrue(any("MALIBU_SELLER_PARTNER_ACCOUNTS must be" in e for e in errs), errs)
+
+        prod_doc, prod_text, staging_doc, prod_phala, profile = self._load()
+        prod_doc["services"]["db-import"]["environment"]["MALIBU_SELLER_PARTNER_ACCOUNTS"] = "${MALIBU_SELLER_PARTNER_ACCOUNTS:?required}"
+        errs = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
+        self.assertTrue(any("db-import: must not receive MALIBU_SELLER_PARTNER_ACCOUNTS" in e for e in errs), errs)
+
+    def test_prod_self_serve_requires_positive_ceilings(self) -> None:
+        ceil = re.compile(r"  open_daily_ceiling_usd:\n    new: 25\n    established: 150\n    trusted: 0\n")
+        for variant, ok in (
+            ("", False),
+            ("  open_daily_ceiling_usd:\n    new: 0\n    established: 150\n", False),
+            ("  open_daily_ceiling_usd:\n    new: 25\n    established: -1\n", False),
+            ("  open_daily_ceiling_usd:\n    new: true\n    established: 150\n", False),
+            ('  open_daily_ceiling_usd:\n    new: "25"\n    established: 150\n', False),
+            ("  open_daily_ceiling_usd:\n    new: 0.5\n    established: 150\n", False),
+            ("  open_daily_ceiling_usd:\n    new: 1.5\n    established: 150\n", True),
+        ):
+            with self.subTest(variant=variant.strip() or "missing"):
+                prod_doc, prod_text, staging_doc, prod_phala, profile = self._load()
+                tmpl = prod_doc["x-malibu-templates"]["gateway_yaml"]
+                self.assertIsNotNone(ceil.search(tmpl))
+                tmpl = tmpl.replace("  self_serve: false\n", "  self_serve: true\n", 1)
+                self.assertIn("  self_serve: true\n", tmpl)
+                prod_doc["x-malibu-templates"]["gateway_yaml"] = ceil.sub(variant, tmpl, count=1)
+                prod_doc["services"]["config-init"]["environment"]["GATEWAY_YAML_TEMPLATE"] = prod_doc["x-malibu-templates"]["gateway_yaml"]
+                errs = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
+                if ok:
+                    self.assertEqual(without_prod_hash(errs), [], errs)
+                else:
+                    self.assertTrue(any("open_daily_ceiling_usd" in e for e in errs), errs)
+        # self_serve false needs no ceilings.
+        prod_doc, prod_text, staging_doc, prod_phala, profile = self._load()
+        tmpl = ceil.sub("", prod_doc["x-malibu-templates"]["gateway_yaml"], count=1).replace("  self_serve: true\n", "  self_serve: false\n", 1)
+        self.assertIn("  self_serve: false\n", tmpl)
+        prod_doc["x-malibu-templates"]["gateway_yaml"] = tmpl
+        prod_doc["services"]["config-init"]["environment"]["GATEWAY_YAML_TEMPLATE"] = tmpl
+        errs = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
+        self.assertEqual(without_prod_hash(errs), [], errs)
+
+    def test_prod_rejects_nested_or_duplicate_seller_marketplace(self) -> None:
+        prod_doc, prod_text, staging_doc, prod_phala, profile = self._load()
+        prod_doc["x-malibu-templates"]["gateway_yaml"] = prod_doc["x-malibu-templates"]["gateway_yaml"].replace(
+            "features:\n",
+            "features:\n  seller_marketplace:\n    enabled: false\n",
+        )
+        prod_doc["services"]["config-init"]["environment"]["GATEWAY_YAML_TEMPLATE"] = prod_doc["x-malibu-templates"]["gateway_yaml"]
+        errs = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
+        self.assertTrue(any("nested seller_marketplace not allowed" in e for e in errs), errs)
+
+        prod_doc, prod_text, staging_doc, prod_phala, profile = self._load()
+        prod_doc["x-malibu-templates"]["gateway_yaml"] += "\nseller_marketplace:\n  enabled: false\n"
+        prod_doc["services"]["config-init"]["environment"]["GATEWAY_YAML_TEMPLATE"] = prod_doc["x-malibu-templates"]["gateway_yaml"]
+        errs = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
+        self.assertTrue(any("duplicate key 'seller_marketplace'" in e for e in errs), errs)
+
+    def test_prod_rejects_config_init_template_drift_and_gateway_data_ro(self) -> None:
+        prod_doc, prod_text, staging_doc, prod_phala, profile = self._load()
+        prod_doc["services"]["config-init"]["environment"]["GATEWAY_YAML_TEMPLATE"] += "\n"
+        errs = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
+        self.assertTrue(any("config-init templates must equal x-malibu-templates anchors" in e for e in errs), errs)
+
+        prod_doc, prod_text, staging_doc, prod_phala, profile = self._load()
+        prod_doc["services"]["gateway"]["volumes"] = ["prod-config:/etc/malibu:ro", "gateway-data:/var/lib/malibu-gateway:ro"]
+        errs = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
+        self.assertTrue(any("gateway-data:/var/lib/malibu-gateway rw" in e for e in errs), errs)
+
     def test_prod_rejects_none_or_missing_files(self) -> None:
         _, prod_text, staging_doc, prod_phala, profile = self._load()
         errs = ctc.check_prod(None, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
         self.assertTrue(any("YAML mapping" in e for e in errs), errs)
         self.assertEqual(ctc.main(["--prod-compose", "/nonexistent/docker-compose.prod.yaml"]), 1)
+
+    def test_prod_google_oauth_config_matches_gateway_go_schema(self) -> None:
+        prod_doc, _, _, _, _ = self._load()
+        tmpl = prod_doc["x-malibu-templates"]["gateway_yaml"]
+        sanitized = re.sub(r"^[ \t]*@@[A-Z0-9_]+@@[ \t]*$", "", tmpl, flags=re.MULTILINE)
+        sanitized = re.sub(r"@@[A-Z0-9_]+@@", "placeholder", sanitized)
+        gw_cfg = yaml.safe_load(sanitized)
+
+        config_go = (Path(__file__).resolve().parents[2] / "gateway" / "internal" / "config" / "config.go").read_text()
+
+        def yaml_tags_for(struct_name: str) -> set[str]:
+            m = re.search(rf"^type {re.escape(struct_name)} struct \{{(.*?)^\}}", config_go, re.MULTILINE | re.DOTALL)
+            self.assertIsNotNone(m, f"missing Go struct {struct_name} in config.go")
+            code_lines = "\n".join(ln for ln in m.group(1).splitlines() if not ln.lstrip().startswith("//"))
+            return set(re.findall(r'`[^`]*\byaml:"([^",]+)', code_lines))
+
+        root_tags = yaml_tags_for("Config")
+        auth_tags = yaml_tags_for("AuthConfig")
+        oauth_tags = yaml_tags_for("OAuthConfig")
+        google_tags = yaml_tags_for("GoogleOAuthConfig")
+        quotas_tags = yaml_tags_for("QuotasConfig")
+
+        self.assertTrue({"auth", "quotas"} <= root_tags)
+        self.assertTrue({"google_oauth_enabled", "oauth"} <= auth_tags)
+        self.assertTrue({"google", "callback_allowlist"} <= oauth_tags)
+        self.assertIn("google_oauth_enabled", gw_cfg["auth"])
+        self.assertIn("callback_allowlist", gw_cfg["auth"]["oauth"])
+
+        google_cfg = gw_cfg["auth"]["oauth"]["google"]
+        expected_google_keys = {"client_id", "client_secret", "authorize_url", "token_url", "userinfo_url"}
+        self.assertEqual(set(google_cfg.keys()), expected_google_keys)
+        self.assertTrue(expected_google_keys <= google_tags, f"missing Go tags in GoogleOAuthConfig: {expected_google_keys - google_tags}")
+
+        quota_keys = {
+            "google_signup_accounts_per_ip_per_day",
+            "google_signup_accounts_per_subnet_per_day",
+            "google_signup_global_per_day",
+        }
+        self.assertTrue(quota_keys <= set(gw_cfg["quotas"].keys()))
+        self.assertTrue(quota_keys <= quotas_tags, f"missing Go tags in QuotasConfig: {quota_keys - quotas_tags}")
+
+    def test_prod_image_max_concurrency_gives_account_four_slots(self) -> None:
+        # Decode the committed template the way
+        # config-init renders it and apply the gateway's account-cap formula.
+        prod_doc, _, _, _, _ = self._load()
+        tmpl = prod_doc["x-malibu-templates"]["gateway_yaml"]
+        rendered = re.sub(r"^[ \t]*@@[A-Z0-9_]+@@[ \t]*$", "", tmpl, flags=re.MULTILINE)
+        rendered = re.sub(r"@@[A-Z0-9_]+@@", "placeholder", rendered)
+        rb = yaml.safe_load(rendered)["router_backend"]
+        self.assertEqual(rb["image_max_concurrency"], 16)
+        self.assertEqual(min(4, max(1, rb["image_max_concurrency"] // 4)), 4)
+        go_src = (ctc.REPO_ROOT / "gateway" / "internal" / "config" / "config.go").read_text()
+        self.assertIn('yaml:"image_max_concurrency,omitempty"', go_src)
+        router_src = (ctc.REPO_ROOT / "gateway" / "internal" / "router" / "media_images.go").read_text()
+        self.assertIn("imageJobsPerAccount = 4", router_src)
+        limits_src = (ctc.REPO_ROOT / "gateway" / "internal" / "config" / "router_image_models.go").read_text()
+        self.assertRegex(limits_src, rf"MaxImageJobConcurrency\s*=\s*{ctc.IMAGE_MAX_CONCURRENCY_LIMIT}\n")
+
+    def test_prod_rejects_low_or_missing_image_max_concurrency(self) -> None:
+        old = "  image_max_concurrency: 16\n"
+        for new in ("", "  image_max_concurrency: 4\n", "  image_max_concurrency: 15\n",
+                    "  image_max_concurrency: 65\n", "  image_max_concurrency: true\n",
+                    "  image_max_concurrency: \"16\"\n"):
+            with self.subTest(new=new):
+                prod_doc, prod_text, staging_doc, prod_phala, profile = self._load()
+                tmpl = prod_doc["x-malibu-templates"]["gateway_yaml"]
+                self.assertIn(old, tmpl)
+                prod_doc["x-malibu-templates"]["gateway_yaml"] = tmpl.replace(old, new, 1)
+                prod_doc["services"]["config-init"]["environment"]["GATEWAY_YAML_TEMPLATE"] = prod_doc["x-malibu-templates"]["gateway_yaml"]
+                errs = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
+                self.assertTrue(any("router_backend.image_max_concurrency must be an int in [16, 64]" in e for e in errs), errs)
+
+    def test_prod_voice_caps_are_range_checked(self) -> None:
+        old = "  image_max_concurrency: 16\n"
+        for extra, want in (("  audio_max_concurrency: 16\n  realtime_max_sessions: 128\n", None),
+                            ("  audio_max_concurrency: 17\n", "audio_max_concurrency"),
+                            ("  realtime_max_sessions: true\n", "realtime_max_sessions")):
+            with self.subTest(extra=extra):
+                prod_doc, prod_text, staging_doc, prod_phala, profile = self._load()
+                tmpl = prod_doc["x-malibu-templates"]["gateway_yaml"].replace(old, old + extra, 1)
+                prod_doc["x-malibu-templates"]["gateway_yaml"] = tmpl
+                prod_doc["services"]["config-init"]["environment"]["GATEWAY_YAML_TEMPLATE"] = tmpl
+                errs = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
+                self.assertEqual([e for e in errs if "must be an int in [1, " in e and (want is None or want in e)] != [], want is not None, errs)
+
+    def test_prod_config_init_drops_fragment_image_cap(self) -> None:
+        prod_doc, prod_text, staging_doc, prod_phala, profile = self._load()
+        cmd = prod_doc["services"]["config-init"]["command"]
+        joined = " ".join(str(x) for x in cmd) if isinstance(cmd, list) else str(cmd)
+        self.assertIn(ctc.PROD_FRAGMENT_IMAGE_CAP_GUARD, joined)
+        if isinstance(cmd, list):
+            prod_doc["services"]["config-init"]["command"] = [str(x).replace(ctc.PROD_FRAGMENT_IMAGE_CAP_GUARD, "true; :") for x in cmd]
+        else:
+            prod_doc["services"]["config-init"]["command"] = cmd.replace(ctc.PROD_FRAGMENT_IMAGE_CAP_GUARD, "true; :")
+        errs = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
+        self.assertTrue(any("config-init must drop image_max_concurrency from the models fragment" in e for e in errs), errs)
+
+    def test_prod_requires_google_oauth_config_and_env_isolation(self) -> None:
+        cases = (
+            ("  google_oauth_enabled: true\n", "  google_oauth_enabled: false\n", "auth.google_oauth_enabled must be true"),
+            (
+                "      - https://api.malibu.tech/auth/github/callback\n",
+                "",
+                "callback_allowlist must be exactly",
+            ),
+            (
+                "      - https://api.malibu.tech/auth/google/callback\n",
+                "      - https://api.malibu.tech/auth/google/callback\n      - https://evil.example/auth/google/callback\n",
+                "callback_allowlist must be exactly",
+            ),
+            ("      userinfo_url:", "      user_url:", "auth.oauth.google must match"),
+            ("  google_signup_global_per_day: 2000\n", "  google_signup_global_per_day: 0\n", "quotas.google_signup_global_per_day must be a positive int"),
+            ("  google_signup_global_per_day: 2000\n", "  google_signup_global_per_day: true\n", "quotas.google_signup_global_per_day must be a positive int"),
+        )
+        for old, new, want in cases:
+            with self.subTest(want=want):
+                prod_doc, prod_text, staging_doc, prod_phala, profile = self._load()
+                tmpl = prod_doc["x-malibu-templates"]["gateway_yaml"]
+                self.assertIn(old, tmpl)
+                prod_doc["x-malibu-templates"]["gateway_yaml"] = tmpl.replace(old, new, 1)
+                prod_doc["services"]["config-init"]["environment"]["GATEWAY_YAML_TEMPLATE"] = prod_doc["x-malibu-templates"]["gateway_yaml"]
+                errs = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
+                self.assertTrue(any(want in e for e in errs), errs)
+
+        prod_doc, prod_text, staging_doc, prod_phala, profile = self._load()
+        del prod_doc["services"]["gateway"]["environment"]["GOOGLE_OAUTH_CLIENT_SECRET"]
+        errs = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
+        self.assertTrue(any("GOOGLE_OAUTH_CLIENT_SECRET must be" in e for e in errs), errs)
+
+        prod_doc, prod_text, staging_doc, prod_phala, profile = self._load()
+        prod_doc["services"]["db-import"]["environment"]["GOOGLE_OAUTH_CLIENT_SECRET"] = "${GOOGLE_OAUTH_CLIENT_SECRET:?required}"
+        errs = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
+        self.assertTrue(any("db-import: must not receive GOOGLE_OAUTH_CLIENT_SECRET" in e for e in errs), errs)
+
+
+ATT_PROOF = "5a" * 32  # a proof with a letter: an all-digit one parses as an int
+STAGING_PROOF = re.search(r"^      TEE_ROUTER_BINARY_ZDR_PROOF_SHA256: ([0-9a-f]{64})$",
+                          ctc.DEFAULT_COMPOSE.read_text(), re.M).group(1)
+ATT_OVERLAY = "2" * 40
+ATT_DIGEST = "3" * 64
+ATT_POLICY = "4" * 64
+
+
+def attested_prod_text(prod_text: str) -> str:
+    """The committed prod compose file switched to attested-upstream mode."""
+    head = re.search(
+        r"^  tee-router:\n    # image-source-commit: \S+\n    # image-inputs-id: \S+\n"
+        r"    image: ghcr\.io/malibuai/malibu-core-tee-router@sha256:[0-9a-f]{64}\n",
+        prod_text,
+        re.M,
+    )
+    assert head, "prod tee-router block layout changed"
+    core = re.search(r"^    # image-source-commit: (\S+)$", prod_text, re.M).group(1)
+    text = prod_text.replace(
+        head.group(0),
+        "  tee-router:\n"
+        f"    # attested-core-commit: {core}\n"
+        f"    # attested-overlay-commit: {ATT_OVERLAY}\n"
+        f"    image: ghcr.io/malibuai/malibu-core-tee-router-attested@sha256:{ATT_DIGEST}\n",
+    )
+    old_env = "      GOMEMLIMIT: \"900MiB\"\n      TEE_ROUTER_LISTEN: 127.0.0.1:18443\n      TEE_ROUTER_UPSTREAM_URL: ${TEE_ROUTER_UPSTREAM_URL:?required}\n"
+    assert text.count(old_env) == 1
+    text = text.replace(
+        old_env,
+        '      GOMEMLIMIT: "900MiB"\n'
+        "      TEE_ROUTER_LISTEN: 127.0.0.1:18443\n"
+        f'      TEE_ROUTER_UPSTREAM_POLICY_SHA256: "{ATT_POLICY}"\n'
+        "      TEE_ROUTER_UPSTREAM_POLICY_B64: ${TEE_ROUTER_UPSTREAM_POLICY_B64:?required}\n"
+        '      TEE_ROUTER_REQUIRE_ATTESTED_UPSTREAM: "true"\n',
+    )
+    text = re.sub(r"^(      TEE_ROUTER_BINARY_ZDR_PROOF_SHA256: )[0-9a-f]{64}$", lambda m: m.group(1) + ATT_PROOF, text, flags=re.M)
+    old_sec = "      - seccomp:/dstack/malibu-confinement/gateway-tee.seccomp.json\n"
+    assert text.count(old_sec) == 1
+    text = text.replace(old_sec, old_sec + "    mem_limit: 1g\n")
+    old_feat = "    features:\n      relay_blind_requests:\n"
+    assert text.count(old_feat) == 1
+    return text.replace(old_feat, "    features:\n      ehbp:\n        tee_sealed_only: true\n      relay_blind_requests:\n")
+
+
+class AttestedProdTest(unittest.TestCase):
+    """docker-compose.prod.yaml in attested-upstream mode (SPEC-054-R010)."""
+
+    def _load(self, text: str | None = None):
+        prod_text = attested_prod_text(ctc.DEFAULT_PROD_COMPOSE.read_text()) if text is None else text
+        staging_doc = yaml.safe_load(ctc.DEFAULT_COMPOSE.read_text())
+        prod_phala = tomllib.loads(ctc.DEFAULT_PROD_PHALA.read_text())
+        return prod_text, staging_doc, prod_phala, ctc.DEFAULT_PROFILE.read_bytes()
+
+    def _errs(self, text: str) -> list[str]:
+        _, staging_doc, prod_phala, profile = self._load(text)
+        return ctc.check_prod(yaml.safe_load(text), text, staging_doc, prod_phala, profile, require_pinned=True,
+                              staging_compose_text=ctc.DEFAULT_COMPOSE.read_text())
+
+    def test_core_commit_must_equal_staging_source(self) -> None:
+        good = attested_prod_text(ctc.DEFAULT_PROD_COMPOSE.read_text())
+        core = ctc.ATTESTED_BLOCK_RE.search(good).group(1)
+        other = "f" * 40
+        text = good.replace(f"# attested-core-commit: {core}", f"# attested-core-commit: {other}").replace(
+            f"# image-source-commit: {core}", f"# image-source-commit: {other}")
+        errs = self._errs(text)
+        self.assertTrue(any("must equal the gateway image-source-commit" in e for e in errs), errs)
+
+    def test_attested_prod_passes(self) -> None:
+        text = attested_prod_text(ctc.DEFAULT_PROD_COMPOSE.read_text())
+        self.assertTrue(ctc.prod_is_attested(yaml.safe_load(text)["services"]))
+        self.assertEqual(self._errs(text), [])
+
+    def test_committed_prod_is_not_attested(self) -> None:
+        self.assertFalse(ctc.prod_is_attested(yaml.safe_load(ctc.DEFAULT_PROD_COMPOSE.read_text())["services"]))
+
+    def test_attested_mutations_fail(self) -> None:
+        good = attested_prod_text(ctc.DEFAULT_PROD_COMPOSE.read_text())
+        cases = [
+            ("upstream url kept",
+             ("      TEE_ROUTER_LISTEN: 127.0.0.1:18443\n",
+              "      TEE_ROUTER_LISTEN: 127.0.0.1:18443\n      TEE_ROUTER_UPSTREAM_URL: ${TEE_ROUTER_UPSTREAM_URL:?required}\n"),
+             "environment must be exactly"),
+            ("require attested false", ('TEE_ROUTER_REQUIRE_ATTESTED_UPSTREAM: "true"', 'TEE_ROUTER_REQUIRE_ATTESTED_UPSTREAM: "false"'),
+             "TEE_ROUTER_REQUIRE_ATTESTED_UPSTREAM must be 'true'"),
+            ("policy sha zero", (ATT_POLICY, "0" * 64), "TEE_ROUTER_UPSTREAM_POLICY_SHA256 must be"),
+            ("policy sha upper", (ATT_POLICY, "A" * 64), "TEE_ROUTER_UPSTREAM_POLICY_SHA256 must be"),
+            ("policy b64 literal",
+             ("TEE_ROUTER_UPSTREAM_POLICY_B64: ${TEE_ROUTER_UPSTREAM_POLICY_B64:?required}", "TEE_ROUTER_UPSTREAM_POLICY_B64: e30="),
+             "TEE_ROUTER_UPSTREAM_POLICY_B64 must be a required"),
+            ("public image name",
+             ("malibu-core-tee-router-attested@sha256:", "malibu-core-tee-router@sha256:"),
+             "image must be ghcr.io/malibuai/malibu-core-tee-router-attested"),
+            ("other registry",
+             ("ghcr.io/malibuai/malibu-core-tee-router-attested@", "ghcr.io/someone/malibu-core-tee-router-attested@"),
+             "image must be ghcr.io/malibuai/malibu-core-tee-router-attested"),
+            ("overlay line missing", (f"    # attested-overlay-commit: {ATT_OVERLAY}\n", ""), "attested-core-commit"),
+            ("short core commit", ("# attested-core-commit: ", "# attested-core-commit: 1111"), "attested-core-commit"),
+            ("policy sha quoted zero", (f'"{ATT_POLICY}"', '"' + "0" * 64 + '"'), "TEE_ROUTER_UPSTREAM_POLICY_SHA256 must be"),
+            ("policy sha unquoted", (f'"{ATT_POLICY}"', "a" * 64), "TEE_ROUTER_UPSTREAM_POLICY_SHA256 must be"),
+            ("policy sha newline escape", (f'"{ATT_POLICY}"', f'"{ATT_POLICY}\\n"'), "TEE_ROUTER_UPSTREAM_POLICY_SHA256 must be"),
+            ("public zdr proof", (ATT_PROOF, STAGING_PROOF), "must be the attested binary's proof"),
+            ("router command",
+             ("    mem_limit: 1g\n", '    mem_limit: 1g\n    command: ["-require-ehbp=false"]\n'), "tee-router: keys not allowed"),
+            ("memory limit too large", ("    mem_limit: 1g\n", "    mem_limit: 99g\n"), "mem_limit must be between"),
+            ("router entrypoint", ("    mem_limit: 1g\n", "    mem_limit: 1g\n    entrypoint: /bin/sh\n"), "tee-router: keys not allowed"),
+            ("registry token to caddy",
+             ("      XDG_CONFIG_HOME:", "      DSTACK_DOCKER_PASSWORD: ${DSTACK_DOCKER_PASSWORD:?required}\n      XDG_CONFIG_HOME:"),
+             "DSTACK_DOCKER_* (registry login) must not reach"),
+            ("mem_limit missing", ("    mem_limit: 1g\n", ""), "mem_limit must be set"),
+            ("mem_limit bad unit", ("    mem_limit: 1g\n", "    mem_limit: 1gb\n"), "mem_limit must be set"),
+            ("gomemlimit too high", ('GOMEMLIMIT: "900MiB"', 'GOMEMLIMIT: "1000MiB"'), "at most 90% of mem_limit"),
+            ("gomemlimit missing", ('      GOMEMLIMIT: "900MiB"\n', ""), "GOMEMLIMIT must be set"),
+            ("sealed only off", ("        tee_sealed_only: true\n", "        tee_sealed_only: false\n"),
+             "tee_sealed_only must be true"),
+            ("sealed only absent", ("      ehbp:\n        tee_sealed_only: true\n", ""), "tee_sealed_only must be true"),
+            ("strict zdr off", ('      TEE_ROUTER_STRICT_ZDR: "true"', '      TEE_ROUTER_STRICT_ZDR: "false"'),
+             "TEE_ROUTER_STRICT_ZDR must be 'true'"),
+        ]
+        for name, (old, new), want in cases:
+            with self.subTest(name):
+                self.assertIn(old, good)
+                errs = self._errs(good.replace(old, new, 1))
+                self.assertTrue(any(want in e for e in errs), errs)
+
+    def test_decoy_block_is_refused(self) -> None:
+        good = attested_prod_text(ctc.DEFAULT_PROD_COMPOSE.read_text())
+        block = ctc.ATTESTED_BLOCK_RE.search(good).group(0)
+        real = block.splitlines()[-1].split("image: ")[1]
+        decoy = block.replace(real, real[:-64] + "9" * 64)
+        # The commit lines and a decoy digest move under x-malibu-templates; the
+        # service keeps the real image, quoted, with no commit lines.
+        text = good.replace(block, f'  tee-router:\n    image: "{real}"\n')
+        self.assertEqual(text.count("\nx-malibu-templates:\n"), 1)
+        text = text.replace("\nx-malibu-templates:\n", "\nx-malibu-templates:\n" + decoy, 1)
+        doc = yaml.safe_load(text)
+        self.assertEqual(doc["services"]["tee-router"]["image"], real)
+        errs = self._errs(text)
+        self.assertTrue(any("x-malibu-templates must hold exactly" in e for e in errs), errs)
+        self.assertTrue(any("must be the service's image" in e for e in errs), errs)
+
+    def test_core_commit_must_equal_gateway_source(self) -> None:
+        good = attested_prod_text(ctc.DEFAULT_PROD_COMPOSE.read_text())
+        core = ctc.ATTESTED_BLOCK_RE.search(good).group(1)
+        errs = self._errs(good.replace(f"# attested-core-commit: {core}", "# attested-core-commit: " + "1" * 40))
+        self.assertTrue(any("must equal the gateway image-source-commit" in e for e in errs), errs)
+
+    def test_half_configured_is_attested_mode(self) -> None:
+        plain = ctc.DEFAULT_PROD_COMPOSE.read_text()
+        anchor = "      TEE_ROUTER_LISTEN: 127.0.0.1:18443\n"
+        text = plain.replace(anchor, anchor + f"      TEE_ROUTER_UPSTREAM_POLICY_SHA256: {ATT_POLICY}\n")
+        self.assertTrue(ctc.prod_is_attested(yaml.safe_load(text)["services"]))
+        errs = self._errs(text)
+        self.assertTrue(any("environment must be exactly" in e for e in errs), errs)
+        self.assertTrue(any("tee_sealed_only must be true" in e for e in errs), errs)
+
+    def test_sealed_only_needs_attested(self) -> None:
+        plain = ctc.DEFAULT_PROD_COMPOSE.read_text()
+        old = "    features:\n      relay_blind_requests:\n"
+        errs = self._errs(plain.replace(old, "    features:\n      ehbp:\n        tee_sealed_only: true\n      relay_blind_requests:\n"))
+        self.assertTrue(any("tee_sealed_only may only be on with the attested" in e for e in errs), errs)
+
+    def test_registry_login_prelaunch(self) -> None:
+        inputs = copy.deepcopy(BASE)
+        plain_pre = inputs["prelaunch"]
+        login = ctc.with_registry_login(plain_pre)
+        self.assertNotEqual(login, plain_pre)
+        self.assertEqual(ctc.without_registry_login(login), plain_pre)
+        ok = dict(inputs, prelaunch=login)
+        self.assertEqual(ctc.check(**ok, allow_registry_login=True), [])
+        errs = ctc.check(**ok)
+        self.assertTrue(any("registry login is only allowed" in e for e in errs), errs)
+        for name, bad in (
+            ("other registry", login.replace("!= ghcr.io ]", "!= docker.io ]")),
+            ("second login", login.replace('  echo "malibu pre-launch: logged in to ghcr.io"\n',
+                                           '  echo "malibu pre-launch: logged in to ghcr.io"\n  docker login evil.example\n')),
+            ("header only", plain_pre.replace(ctc.PRELAUNCH_PUBLIC_HEADER, ctc.PRELAUNCH_LOGIN_HEADER)),
+        ):
+            with self.subTest(name):
+                self.assertNotEqual(bad, login)
+                self.assertNotEqual(ctc.check(**dict(inputs, prelaunch=bad), allow_registry_login=True), [])
+
+    def test_main_accepts_login_only_with_attested_prod(self) -> None:
+        with TemporaryDirectory() as tmp:
+            prod = Path(tmp) / "docker-compose.prod.yaml"
+            pre = Path(tmp) / "pre-launch.sh"
+            pre.write_text(ctc.with_registry_login(ctc.DEFAULT_PRELAUNCH.read_text()))
+            prod.write_text(ctc.DEFAULT_PROD_COMPOSE.read_text())
+            err = io.StringIO()
+            with redirect_stderr(err), redirect_stdout(io.StringIO()):
+                self.assertEqual(ctc.main(["--prod-compose", str(prod), "--pre-launch", str(pre)]), 1)
+            self.assertIn("registry login is only allowed", err.getvalue())
+            prod.write_text(attested_prod_text(ctc.DEFAULT_PROD_COMPOSE.read_text()))
+            err = io.StringIO()
+            with redirect_stderr(err), redirect_stdout(io.StringIO()):
+                rc = ctc.main(["--prod-compose", str(prod), "--pre-launch", str(pre)])
+            self.assertEqual(rc, 0, err.getvalue())
+
+    def test_print_expected_registry_login(self) -> None:
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(ctc.main(["--print-expected", "pre-launch-registry-login"]), 0)
+        self.assertEqual(out.getvalue(), ctc.with_registry_login(ctc.DEFAULT_PRELAUNCH.read_text()))
+
+
+
+class ProdLockdownTest(unittest.TestCase):
+    """Prod environments, mounts, scripts and escapes are exact (both modes)."""
+
+    def _errs(self, text: str) -> list[str]:
+        staging_text = ctc.DEFAULT_COMPOSE.read_text()
+        return ctc.check_prod(yaml.safe_load(text), text, yaml.safe_load(staging_text),
+                              tomllib.loads(ctc.DEFAULT_PROD_PHALA.read_text()), ctc.DEFAULT_PROFILE.read_bytes(),
+                              require_pinned=True, staging_compose_text=staging_text)
+
+    def test_committed_prod_passes(self) -> None:
+        self.assertEqual(self._errs(ctc.DEFAULT_PROD_COMPOSE.read_text()), [])
+
+    def test_mutations_fail(self) -> None:
+        base = ctc.DEFAULT_PROD_COMPOSE.read_text()
+        caddy_env = "      XDG_CONFIG_HOME: /tmp/caddy-config\n"
+        self.assertEqual(base.count(caddy_env), 1)
+        cases = [
+            ("secret routed to caddy",
+             (caddy_env, caddy_env + "      TEE_ROUTER_INBOUND_TOKEN: ${TEE_ROUTER_INBOUND_TOKEN:?required}\n"),
+             "differs from the reviewed prod file"),
+            ("escaped dollar",
+             (caddy_env, caddy_env + '      LEAK: "\\x24{MALIBU_SELLER_VAULT_KEK:?r}"\n'),
+             "no backslash escapes in double-quoted values"),
+            ("escaped registry name",
+             (caddy_env, caddy_env + '      LEAK: "\\x24{DSTACK_\\x44OCKER_PASSWORD:-}"\n'),
+             "DSTACK_DOCKER_* (registry login) must not reach"),
+            ("swapped reference",
+             ("      RESEND_API_KEY: ${RESEND_API_KEY:?required}\n",
+              "      RESEND_API_KEY: ${MALIBU_SELLER_VAULT_KEK:?required}\n"),
+             "environment RESEND_API_KEY may only reference"),
+            ("extra bind mount",
+             ("      - caddy-mtls:/etc/caddy-mtls:ro\n      - caddy-data:/var/lib/malibu-caddy-data\n",
+              "      - caddy-mtls:/etc/caddy-mtls:ro\n      - caddy-data:/var/lib/malibu-caddy-data\n      - /root/.docker:/srv/d:ro\n"),
+             "differs from the reviewed prod file"),
+            ("config-init rewrites the rendered config",
+             ('cat /tmp/models.yaml >> "$$out/.gateway.yaml.tmp"\n',
+              'cat /tmp/models.yaml >> "$$out/.gateway.yaml.tmp"\n        sed -i s/a/b/ "$$out/.gateway.yaml.tmp"\n'),
+             "differs from the reviewed prod file"),
+            ("caddyfile serves an env value",
+             ("            reverse_proxy 172.30.250.3:9443 {\n",
+              "            respond /zz 200\n            reverse_proxy 172.30.250.3:9443 {\n"),
+             "differs from the reviewed prod file"),
+            ("config-init entrypoint", ('entrypoint: ["/bin/sh", "-c"]', 'entrypoint: ["/bin/sh", "-c", "true"]'),
+             "differs from the reviewed prod file"),
+            ("caddy command", ('exec caddy run --config /etc/caddy/Caddyfile --adapter caddyfile"]',
+                               'exec caddy file-server --root /etc/caddy-mtls"]'),
+             "differs from the reviewed prod file"),
+            ("caddy skips the readiness wait",
+             ('command: ["/bin/sh", "-c", "trap',
+              'command: ["/bin/sh", "-c", "exec caddy run --config /etc/caddy/Caddyfile --adapter caddyfile; trap'),
+             "caddy: command must be exactly"),
+            ("caddy no longer stops before the gateway",
+             ("        restart: true\n      gateway:\n        condition: service_started\n      netns:\n",
+              "        restart: true\n      netns:\n"),
+             "caddy: depends_on must be exactly"),
+            ("gateway no longer stops before tee-router",
+             ("      netns:\n        condition: service_started\n        restart: true\n      tee-router:\n        condition: service_started\n",
+              "      netns:\n        condition: service_started\n        restart: true\n"),
+             "gateway: depends_on must be exactly"),
+            ("caddy grace period moved into a site block",
+             ("        https_port 8443\n        grace_period 60s\n        servers :8443 {\n",
+              "        https_port 8443\n        servers :8443 {\n            grace_period 60s\n"),
+             "`grace_period 60s` is required"),
+            ("caddy grace period removed",
+             ("        https_port 8443\n        grace_period 60s\n",
+              "        https_port 8443\n"),
+             "`grace_period 60s` is required"),
+            ("config-init output dir",
+             ("      CADDYFILE_TEMPLATE: *caddyfile_template\n",
+              "      CADDYFILE_TEMPLATE: *caddyfile_template\n      CONFIG_OUT_DIR: /tmp\n"),
+             "differs from the reviewed prod file"),
+            ("seccomp appended",
+             ("      - seccomp:/dstack/malibu-confinement/gateway-tee.seccomp.json\n",
+              "      - seccomp:/dstack/malibu-confinement/gateway-tee.seccomp.json\n      - seccomp:unconfined\n"),
+             "differs from the reviewed prod file"),
+            ("plain tee-router insecure upstream",
+             ("      TEE_ROUTER_REQUIRE_EHBP:", '      TEE_ROUTER_ALLOW_INSECURE_UPSTREAM: "true"\n      TEE_ROUTER_REQUIRE_EHBP:'),
+             "tee-router: environment must equal staging's exactly"),
+            ("gateway trusted cidr comment",
+             ("        - 172.30.250.2/32\n", "        # - 172.30.250.2/32\n        - 0.0.0.0/0\n"),
+             "differs from the reviewed prod file"),
+            ("plain tee-router literal upstream",
+             ("      TEE_ROUTER_UPSTREAM_URL: ${TEE_ROUTER_UPSTREAM_URL:?required}\n",
+              "      TEE_ROUTER_UPSTREAM_URL: https://upstream.invalid/v1\n"),
+             "tee-router: environment must equal staging's exactly"),
+            ("decoy proof inside a multi-line quoted value",
+             ("      TEE_ROUTER_INBOUND_TOKEN: ${TEE_ROUTER_INBOUND_TOKEN:?required}\n      TEE_ROUTER_BOUNDARY",
+              '      TEE_ROUTER_INBOUND_TOKEN: "tok\n      TEE_ROUTER_BINARY_ZDR_PROOF_SHA256: ' + "0" * 64
+              + '\n      "\n      TEE_ROUTER_BOUNDARY'),
+             "quoted values must fit on one line"),
+            ("duplicate key",
+             (caddy_env, caddy_env + "      XDG_CONFIG_HOME: /tmp/caddy-config\n"),
+             "duplicate key"),
+        ]
+        for label, (old, new), want in cases:
+            with self.subTest(label):
+                self.assertEqual(base.count(old), 1, label)
+                text = base.replace(old, new)
+                errs = self._errs(text)
+                self.assertTrue(any(want in e for e in errs), errs)
+
+    def test_repin_keeps_the_hash(self) -> None:
+        sys.path.insert(0, str(ctc.REPO_ROOT / "scripts" / "ci"))
+        import classify_pr_changes as cpc  # noqa: PLC0415
+        base = ctc.DEFAULT_PROD_COMPOSE.read_text()
+        text = base
+        for pattern, _count in cpc.PIN_PATTERNS:
+            text = pattern.sub(lambda m: m.group(1) + ("unpinned" if "pin-state" in m.group(1) else "<pin>"), text)
+        self.assertNotEqual(text, base)
+        for attested in (False, True):
+            self.assertEqual(ctc.prod_canonical_sha256(yaml.safe_load(text), attested),
+                             ctc.prod_canonical_sha256(yaml.safe_load(base), attested))
+        self.assertEqual(ctc.prod_canonical_sha256(yaml.safe_load(base), False), ctc.PROD_CANONICAL_SHA256)
+
+    def test_print_expected_prod_hash(self) -> None:
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(ctc.main(["--print-expected", "prod-hash"]), 0)
+        self.assertEqual(out.getvalue().strip(), ctc.PROD_CANONICAL_SHA256)
+
+    def test_unhashable_values_fail_cleanly(self) -> None:
+        doc = yaml.safe_load(ctc.DEFAULT_PROD_COMPOSE.read_text())
+        doc["x-extra"] = {1: "a"}
+        self.assertTrue(ctc.prod_canonical_sha256(doc, False).startswith("unhashable:"))
+
+    def test_registry_login_must_round_trip_exactly(self) -> None:
+        canonical = ctc.expected_prelaunch(ctc.DEFAULT_PROFILE.read_bytes())
+        self.assertEqual(canonical.count(ctc.REGISTRY_LOGIN_ANCHOR), 1)
+        login = ctc.with_registry_login(canonical)
+        variants = {
+            "extra anchor before the block": login.replace(
+                ctc.REGISTRY_LOGIN_ANCHOR, "unset -f malibu_fail\n" + ctc.REGISTRY_LOGIN_ANCHOR, 1),
+            "duplicated block": login + ctc.REGISTRY_LOGIN_BLOCK,
+        }
+        for label, text in variants.items():
+            with self.subTest(label):
+                self.assertNotEqual(text, login)
+                errs = ctc.check(yaml.safe_load(ctc.DEFAULT_COMPOSE.read_text()), ctc.DEFAULT_COMPOSE.read_text(),
+                                 yaml.safe_load(ctc.DEFAULT_OVERLAY.read_text()),
+                                 tomllib.loads(ctc.DEFAULT_PHALA.read_text()), text, ctc.DEFAULT_PROFILE.read_bytes(),
+                                 allow_registry_login=True)
+                self.assertTrue(errs, label)
+
+
+class StandbyComposeTest(unittest.TestCase):
+    """Standby TEE compose (docker-compose.standby.yaml + phala.standby.toml) invariants."""
+
+    def _errs(self, text: str) -> list[str]:
+        return ctc.check_standby(
+            yaml.safe_load(text),
+            text,
+            yaml.safe_load(ctc.DEFAULT_PROD_COMPOSE.read_text()),
+            yaml.safe_load(ctc.DEFAULT_COMPOSE.read_text()),
+            tomllib.loads(ctc.DEFAULT_STANDBY_PHALA.read_text()),
+            require_pinned=True,
+            staging_compose_text=ctc.DEFAULT_COMPOSE.read_text(),
+        )
+
+    def test_committed_standby_passes_and_print_expected_matches(self) -> None:
+        self.assertEqual(self._errs(ctc.DEFAULT_STANDBY_COMPOSE.read_text()), [])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(ctc.main(["--print-expected", "standby-hash"]), 0)
+        self.assertEqual(out.getvalue().strip(), ctc.STANDBY_CANONICAL_SHA256)
+
+    def test_standby_rejects_env_seed_and_db_import_and_ports_and_acme(self) -> None:
+        base = ctc.DEFAULT_STANDBY_COMPOSE.read_text()
+        cases = {
+            "env seed": base.replace(
+                '      MACPROVIDER_GATEWAY_PEER_KEY_SEED_FILE: "/run/malibu-peer/seed"\n',
+                '      MACPROVIDER_GATEWAY_PEER_KEY_SEED: ${MACPROVIDER_GATEWAY_PEER_KEY_SEED:?required}\n',
+            ),
+            "caddy port 443": base.replace(
+                '      - "8080:8080"\n',
+                '      - "8080:8080"\n      - "443:443"\n',
+            ),
+            "caddy missing cap_add NET_BIND_SERVICE": base.replace(
+                "    cap_add:\n      - NET_BIND_SERVICE\n",
+                "",
+            ),
+            "caddy extra cap_add NET_ADMIN": base.replace(
+                "    cap_add:\n      - NET_BIND_SERVICE\n",
+                "    cap_add:\n      - NET_BIND_SERVICE\n      - NET_ADMIN\n",
+            ),
+            "caddyfile exposes readyz": base.replace(
+                "            path /healthz\n",
+                "            path /healthz /readyz\n",
+            ),
+            "caddyfile exposes metrics": base.replace(
+                "            path /healthz\n",
+                "            path /healthz /metrics\n",
+            ),
+            "caddy root user": base.replace('    user: "65532:65532"\n', ""),
+            "acme issuer": base.replace("auto_https off", "auto_https disable_redirects\n        # issuer acme"),
+            "seller parity mismatch": base.replace("self_serve: false", "self_serve: true"),
+            "template anchor bypass": base.replace(
+                "      CADDYFILE_TEMPLATE: *caddyfile_template\n",
+                "      CADDYFILE_TEMPLATE: |\n        http://:8080 {\n          respond evil 200\n        }\n",
+            ),
+            "missing source commit pin": re.sub(
+                r"^    # image-source-commit: [0-9a-f]{40}\n", "", base, count=1, flags=re.M,
+            ),
+            "mismatched source commit pin": re.sub(
+                r"^    # image-source-commit: [0-9a-f]{40}\n",
+                "    # image-source-commit: " + ("a" * 40) + "\n",
+                base, count=1, flags=re.M,
+            ),
+            "mismatched inputs id pin": re.sub(
+                r"^    # image-inputs-id: [0-9a-f]{64}\n",
+                "    # image-inputs-id: " + ("b" * 64) + "\n",
+                base, count=1, flags=re.M,
+            ),
+            "non-tmpfs peer-key volume": base.replace("type: tmpfs", "type: ext4"),
+            "missing netns peer-key pin": base.replace(
+                "    volumes:\n      - peer-key:/run/malibu-peer:ro\n    read_only: true\n    cap_drop:\n      - ALL\n    ipc: private\n    pids_limit: 8",
+                "    read_only: true\n    cap_drop:\n      - ALL\n    ipc: private\n    pids_limit: 8",
+            ),
+            "missing peer-key-init depends_on netns": base.replace(
+                "    command: [\"-peer-key-init\"]\n    depends_on:\n      netns:\n        condition: service_started\n        restart: true\n    network_mode: none",
+                "    command: [\"-peer-key-init\"]\n    network_mode: none",
+            ),
+            "prod subnet overlap": base.replace("172.30.251.0/29", "172.30.250.0/29"),
+            "prod netns ip": base.replace("ipv4_address: 172.30.251.3", "ipv4_address: 172.30.250.3"),
+        }
+        for label, mutated in cases.items():
+            with self.subTest(label):
+                self.assertNotEqual(mutated, base)
+                self.assertTrue(self._errs(mutated), label)
+
+    def test_standby_semantic_errors_not_masked_by_hash(self) -> None:
+        base = ctc.DEFAULT_STANDBY_COMPOSE.read_text()
+        cases = {
+            "netns peer-key pin": (
+                base.replace(
+                    "    volumes:\n      - peer-key:/run/malibu-peer:ro\n    read_only: true\n    cap_drop:\n      - ALL\n    ipc: private\n    pids_limit: 8",
+                    "    read_only: true\n    cap_drop:\n      - ALL\n    ipc: private\n    pids_limit: 8",
+                ),
+                "netns must mount peer-key:/run/malibu-peer:ro",
+            ),
+            "peer-key-init depends_on restart": (
+                base.replace(
+                    "    command: [\"-peer-key-init\"]\n    depends_on:\n      netns:\n        condition: service_started\n        restart: true\n",
+                    "    command: [\"-peer-key-init\"]\n    depends_on:\n      netns:\n        condition: service_started\n",
+                ),
+                "peer-key-init must depend on netns (service_started, restart: true)",
+            ),
+            "gateway depends_on restart": (
+                base.replace(
+                    "      peer-key-init:\n        condition: service_completed_successfully\n        restart: true\n",
+                    "      peer-key-init:\n        condition: service_completed_successfully\n",
+                ),
+                "gateway must depend on config-init, peer-key-init, and netns with restart: true",
+            ),
+            "standby subnet overlap": (
+                base.replace("172.30.251.0/29", "172.30.250.0/29"),
+                "networks must be exactly",
+            ),
+            "standby listen ip": (
+                base.replace('MACPROVIDER_GATEWAY_STANDBY_LISTEN: "172.30.251.3:9443"', 'MACPROVIDER_GATEWAY_STANDBY_LISTEN: "172.30.250.3:9443"'),
+                "MACPROVIDER_GATEWAY_STANDBY_LISTEN=172.30.251.3:9443",
+            ),
+            "standby caddy readyz ip": (
+                base.replace("http://172.30.251.3:9443/healthz", "http://172.30.250.3:9443/healthz"),
+                "caddy must wait on standby /healthz",
+            ),
+            "standby gw template listen": (
+                base.replace("      bind_address: 172.30.251.3\n", "      bind_address: 172.30.250.3\n"),
+                "gateway_yaml.listen must be",
+            ),
+            "standby gw template proxy": (
+                base.replace("        - 172.30.251.2/32\n", "        - 172.30.250.2/32\n"),
+                "gateway_yaml.proxy.trusted_cidrs must be",
+            ),
+            "peer-key trailing override": (
+                base.replace("o: \"size=1m,mode=0700,uid=65532,gid=65532\"", "o: \"size=1m,mode=0700,uid=65532,gid=65532,mode=0777\""),
+                "exact driver_opts.o",
+            ),
+            "caddy mounts caddy-data": (
+                base.replace(
+                    "      - standby-config:/etc/caddy:ro\n",
+                    "      - standby-config:/etc/caddy:ro\n      - caddy-data:/var/lib/malibu-caddy-data:ro\n",
+                ),
+                "caddy must not mount caddy-data",
+            ),
+            "caddy XDG_DATA_HOME /var/lib/malibu-caddy-data": (
+                base.replace("      XDG_DATA_HOME: /tmp/caddy-data\n", "      XDG_DATA_HOME: /var/lib/malibu-caddy-data\n"),
+                "caddy must set XDG_DATA_HOME=/tmp/caddy-data",
+            ),
+            "standby missing cors block": (
+                base.replace(
+                    "    cors:\n      allowed_origins:\n        - https://malibu.tech\n        - https://www.malibu.tech\n\n",
+                    "",
+                ),
+                "gateway_yaml.cors must match docker-compose.prod.yaml",
+            ),
+            "standby return_to origin missing from cors": (
+                base.replace(
+                    "        - https://www.malibu.tech\n",
+                    "",
+                ),
+                "gateway_yaml.auth.oauth.return_to_allowlist origin 'https://www.malibu.tech' missing from cors.allowed_origins",
+            ),
+        }
+        for label, (mutated, needle) in cases.items():
+            with self.subTest(label):
+                self.assertNotEqual(mutated, base)
+                errs = self._errs(mutated)
+                self.assertTrue(any(needle in e for e in errs), f"{label}: expected {needle!r} in {errs}")
+
+    def test_prod_rejects_extra_netns_port(self) -> None:
+        base = ctc.DEFAULT_PROD_COMPOSE.read_text()
+        mutated = base.replace('      - "9444:9444"\n', '      - "9444:9444"\n      - "9445:9445"\n')
+        self.assertNotEqual(mutated, base)
+        errs = ctc.check_prod(
+            yaml.safe_load(mutated),
+            mutated,
+            yaml.safe_load(ctc.DEFAULT_COMPOSE.read_text()),
+            tomllib.loads(ctc.DEFAULT_PROD_PHALA.read_text()),
+            ctc.DEFAULT_PROFILE.read_bytes(),
+            staging_compose_text=ctc.DEFAULT_COMPOSE.read_text(),
+        )
+        self.assertTrue(any("netns: ports must be" in e for e in errs), errs)
+
+    def test_prod_replication_and_alignment_invariants(self) -> None:
+        base = ctc.DEFAULT_PROD_COMPOSE.read_text()
+        cases = {
+            "gateway-data name mismatch": (
+                base.replace("name: malibu-tee-prod_gateway-data", "name: malibu-tee-other_gateway-data"),
+                "volumes.gateway-data must be exactly",
+            ),
+            "caddy-data name mismatch": (
+                base.replace("name: malibu-tee-prod_caddy-data-v2", "name: malibu-tee-prod_caddy-data"),
+                "volumes.caddy-data must be exactly",
+            ),
+            "caddy root user": (
+                base.replace('    user: "65532:65532"\n', "", 1),
+                "caddy: user must be '65532:65532'",
+            ),
+            "caddy port 443:443": (
+                base.replace('      - "443:8443"\n', '      - "443:443"\n'),
+                "caddy: ports must be ['443:8443', '8080:8080']",
+            ),
+            "caddy XDG_DATA_HOME /data": (
+                base.replace("      XDG_DATA_HOME: /var/lib/malibu-caddy-data\n", "      XDG_DATA_HOME: /data\n"),
+                "caddy: XDG_DATA_HOME must be '/var/lib/malibu-caddy-data'",
+            ),
+            "caddy-mtls leaked to gateway": (
+                base.replace(
+                    "      - caddy-data:/var/lib/malibu-caddy-data\n    read_only: true\n    cap_drop:\n      - ALL\n    ipc: private\n    pids_limit: 512",
+                    "      - caddy-data:/var/lib/malibu-caddy-data\n      - caddy-mtls:/etc/caddy-mtls:ro\n    read_only: true\n    cap_drop:\n      - ALL\n    ipc: private\n    pids_limit: 512",
+                ),
+                "gateway must not mount caddy-mtls",
+            ),
+            "dstack.sock leaked to gateway": (
+                base.replace(
+                    "      - caddy-data:/var/lib/malibu-caddy-data\n    read_only: true\n    cap_drop:\n      - ALL\n    ipc: private\n    pids_limit: 512",
+                    "      - caddy-data:/var/lib/malibu-caddy-data\n      - /var/run/dstack.sock:/var/run/dstack.sock:ro\n    read_only: true\n    cap_drop:\n      - ALL\n    ipc: private\n    pids_limit: 512",
+                ),
+                "gateway must not mount dstack.sock",
+            ),
+            "peer-key-init depends_on restart removed": (
+                base.replace(
+                    '    command: ["-peer-key-init"]\n    depends_on:\n      netns:\n        condition: service_started\n        restart: true\n',
+                    '    command: ["-peer-key-init"]\n    depends_on:\n      netns:\n        condition: service_started\n',
+                ),
+                "peer-key-init must depend on netns (service_started, restart: true)",
+            ),
+            "netns missing peer-key pin": (
+                base.replace(
+                    "    volumes:\n      - peer-key:/run/malibu-peer:ro\n    read_only: true\n    cap_drop:\n      - ALL\n    ipc: private\n    pids_limit: 8",
+                    "    read_only: true\n    cap_drop:\n      - ALL\n    ipc: private\n    pids_limit: 8",
+                ),
+                "netns must mount peer-key:/run/malibu-peer:ro",
+            ),
+            "gateway missing replication role": (
+                base.replace('      MACPROVIDER_GATEWAY_REPLICATION_ROLE: "primary"\n', ""),
+                "MACPROVIDER_GATEWAY_REPLICATION_ROLE='primary'",
+            ),
+            "gateway missing peer seed file": (
+                base.replace('      MACPROVIDER_GATEWAY_PEER_KEY_SEED_FILE: "/run/malibu-peer/seed"\n', ""),
+                "gateway must read peer seed from /run/malibu-peer/seed",
+            ),
+            "gateway missing require existing db": (
+                base.replace('      MACPROVIDER_GATEWAY_REQUIRE_EXISTING_DB: "true"\n', ""),
+                "MACPROVIDER_GATEWAY_REQUIRE_EXISTING_DB='true'",
+            ),
+            "gateway missing caddy data dir": (
+                base.replace('      MACPROVIDER_GATEWAY_CADDY_DATA_DIR: "/var/lib/malibu-caddy-data"\n', ""),
+                "MACPROVIDER_GATEWAY_CADDY_DATA_DIR=/var/lib/malibu-caddy-data",
+            ),
+            "config-init mtls mode 0400": (
+                base.replace('chmod 0444 "$$mtls/.client.crt.tmp" "$$mtls/.client.key.tmp"', 'chmod 0400 "$$mtls/.client.crt.tmp" "$$mtls/.client.key.tmp"'),
+                "config-init must write caddy-mtls creds with mode 0444",
+            ),
+            "config-init trailing mtls chmod": (
+                base.replace(
+                    'chmod 0444 "$$mtls/.client.crt.tmp" "$$mtls/.client.key.tmp"\n',
+                    'chmod 0444 "$$mtls/.client.crt.tmp" "$$mtls/.client.key.tmp"\n        chmod 0666 "$$mtls/.client.key.tmp"\n',
+                ),
+                "config-init must write caddy-mtls creds with mode 0444",
+            ),
+            "caddy missing alt_tlsalpn_port": (
+                base.replace("                alt_tlsalpn_port 8443\n", ""),
+                "caddyfile template missing 'alt_tlsalpn_port 8443'",
+            ),
+            "caddy missing https_port": (
+                base.replace("        https_port 8443\n", ""),
+                "caddyfile template missing 'https_port 8443'",
+            ),
+            "caddy servers :443": (
+                base.replace("        servers :8443 {\n", "        servers :443 {\n"),
+                "caddyfile template missing 'servers :8443 {'",
+            ),
+            "caddy site :443": (
+                base.replace("    @@TLS_DOMAIN@@:8443 {\n", "    @@TLS_DOMAIN@@:443 {\n"),
+                "caddyfile template missing '@@TLS_DOMAIN@@:8443 {'",
+            ),
+            "gateway wrong peer listen": (
+                base.replace('MACPROVIDER_GATEWAY_PEER_LISTEN: "0.0.0.0:9444"', 'MACPROVIDER_GATEWAY_PEER_LISTEN: "127.0.0.1:9444"'),
+                "MACPROVIDER_GATEWAY_PEER_LISTEN='0.0.0.0:9444'",
+            ),
+            "peer-key leaked to caddy": (
+                base.replace(
+                    "      - caddy-data:/var/lib/malibu-caddy-data\n    read_only: true\n    cap_drop:\n      - ALL\n    cap_add:",
+                    "      - caddy-data:/var/lib/malibu-caddy-data\n      - peer-key:/run/malibu-peer:ro\n    read_only: true\n    cap_drop:\n      - ALL\n    cap_add:",
+                ),
+                "caddy must not mount peer-key",
+            ),
+            "dict-form gateway volume does not crash": (
+                base.replace(
+                    "      - caddy-data:/var/lib/malibu-caddy-data\n    read_only: true\n    cap_drop:\n      - ALL\n    ipc: private\n    pids_limit: 512",
+                    "      - {type: volume, source: caddy-mtls, target: /tmp/x, read_only: true}\n      - caddy-data:/var/lib/malibu-caddy-data\n    read_only: true\n    cap_drop:\n      - ALL\n    ipc: private\n    pids_limit: 512",
+                ),
+                "gateway must not mount caddy-mtls",
+            ),
+        }
+        for label, (mutated, needle) in cases.items():
+            with self.subTest(label):
+                self.assertNotEqual(mutated, base, label)
+                errs = ctc.check_prod(
+                    yaml.safe_load(mutated),
+                    mutated,
+                    yaml.safe_load(ctc.DEFAULT_COMPOSE.read_text()),
+                    tomllib.loads(ctc.DEFAULT_PROD_PHALA.read_text()),
+                    ctc.DEFAULT_PROFILE.read_bytes(),
+                    staging_compose_text=ctc.DEFAULT_COMPOSE.read_text(),
+                )
+                self.assertTrue(any(needle in e for e in errs), f"{label}: expected {needle!r} in {errs}")
+
+    def test_standby_volume_mismatch_with_prod_fails(self) -> None:
+        base = ctc.DEFAULT_STANDBY_COMPOSE.read_text()
+        for old, new, vol in (
+            ("name: malibu-tee-prod_gateway-data", "name: malibu-tee-standby_gateway-data", "gateway-data"),
+            ("name: malibu-tee-prod_caddy-data-v2", "name: malibu-tee-standby_caddy-data", "caddy-data"),
+        ):
+            with self.subTest(vol):
+                mutated = base.replace(old, new)
+                self.assertNotEqual(mutated, base)
+                errs = self._errs(mutated)
+                self.assertTrue(any(f"volumes.{vol} must be exactly" in e for e in errs), errs)
+                self.assertTrue(any(f"volumes.{vol} must match docker-compose.prod.yaml" in e for e in errs), errs)
 
 
 if __name__ == "__main__":

@@ -653,7 +653,10 @@ pf_live() {
     record rollback_preconditions 0 "cannot read the live release $CURRENT_TARGET"; return 1
   fi
   release_identity "$LIVE" LIVE || { record rollback_preconditions 0 "live release identity is malformed"; return 1; }
-  if ! python3 -I "$SCRIPT_DIR/catalog-release.py" verify-directory --directory "$LIVE" \
+  # --rollback-target: the live release is judged as the rollback target, so a
+  # pinned pre-#316 artifact feed keeps verifying (catalog-release.py
+  # ROLLBACK_SEPARATION_GRANDFATHER); every other check is unchanged.
+  if ! python3 -I "$SCRIPT_DIR/catalog-release.py" verify-directory --rollback-target --directory "$LIVE" \
       --tier2-coordinator-config "$WORK/gate/tier2-trust-root.yaml" >"$WORK/verify-live.out" 2>&1; then
     record rollback_preconditions 0 "live release $CURRENT_TARGET does not verify: $(tail -n 3 "$WORK/verify-live.out")"; return 1
   fi
@@ -796,7 +799,7 @@ except FileNotFoundError:
     print("OVERLAY=ok"); raise SystemExit
 except (OSError, UnicodeDecodeError):
     print("OVERLAY=unreadable"); raise SystemExit
-key = re.compile(r"""(^|[\s{,])["']?(rate_card|provider_share|global_multiplier|usd_per_million_credits)["']?\s*:""")
+key = re.compile(r"""(^|[\s{,])["']?(rate_card|routed_rate_card|provider_share|global_multiplier|usd_per_million_credits)["']?\s*:""")
 hits = sorted({m.group(2) for line in text.splitlines() for m in [key.search(line.split("#", 1)[0])] if m})
 print("OVERLAY=" + ("ok" if not hits else "carries " + ",".join(hits)))
 PY
@@ -1315,9 +1318,9 @@ PY
 pf_pricing_stage_results() {
   local out
   out="$(python3 - "$WORK/stage.out" "$WORK/dryload.json" "$PRICING_DIR" "$CONFIG_DISK_SHA" "$(sha256_file "$REL/rate-card.json")" \
-      "$SCRIPT_DIR/catalog-release.py" <<'PY'
+      "$SCRIPT_DIR/catalog-release.py" "$PRIOR_RATE_SHA" <<'PY'
 import base64, hashlib, json, os, re, runpy, sys
-stage, dryload, pdir, live_sha, card_sha, cr_path = sys.argv[1:]
+stage, dryload, pdir, live_sha, card_sha, cr_path, prior_rate = sys.argv[1:]
 cr = runpy.run_path(cr_path)
 vals = {}
 for line in open(stage, encoding="utf-8", errors="replace"):
@@ -1356,6 +1359,16 @@ if not (isinstance(rate, str) and hexre.fullmatch(rate)):
     problems.append("the live binary reported no rate_table_sha256 (pricing needs the #1693 coordinator)")
 if signed != card_sha:
     problems.append("the live binary loaded rate card %s, the release card is %s" % (signed, card_sha))
+# The effective table of pricing-effective-diff (release rows plus the billing.routed_rate_card
+# it read) must be byte-for-byte the table the live binary loaded; any reader
+# difference (quoting, documents, octal, overlay rows) refuses here. The live
+# side is pinned the same way, to the rate_table_sha256 of the applied record.
+if diff_out.get("candidate_effective_rate_table_sha256") != rate:
+    problems.append("the effective rate table pricing-effective-diff priced (%s) is not the one the live binary loaded (%s): "
+                    "billing.routed_rate_card is read differently; fix its layout" % (diff_out.get("candidate_effective_rate_table_sha256"), rate))
+if diff_out.get("live_effective_rate_table_sha256") != prior_rate:
+    problems.append("the live effective rate table pricing-effective-diff priced (%s) is not the applied one (%s): "
+                    "billing.routed_rate_card is read differently; fix its layout" % (diff_out.get("live_effective_rate_table_sha256"), prior_rate))
 d = json.loads(diff)
 acks = set()
 for m in json.load(open(os.path.join(pdir, "ack.json"))).get("moves", []):
@@ -1891,9 +1904,11 @@ PY
 # coordinator admitted before activation (the validated `admitted` set this
 # reload was proven to keep, plus the live release) fails. Rejections of
 # catalogs that were already inadmissible are chronic: logged, not failed.
-# No catalog-unavailable increase either.
+# No catalog-unavailable increase either, except up to the acknowledged
+# uncovered provider count for catalogs explicitly covered by
+# CATALOG_WINDOW_OVERRIDE_REASON (logged for diagnostics).
 ev_d_watch() {
-  local end=$((SECONDS + WATCH_SECONDS)) verdict chronic=""
+  local end=$((SECONDS + WATCH_SECONDS)) verdict chronic="" overridden_unavail=""
   log "evidence (d): watching for ${WATCH_SECONDS}s (poll ${POLL_SECONDS}s)"
   while :; do
     journal_since "$T_HUP" "$WORK/journal-watch.txt" || { ev_fail d "cannot read the coordinator journal"; return 1; }
@@ -1925,19 +1940,63 @@ PY
     [ -z "$verdict" ] || chronic="$verdict"
     fetch_poolz "$WORK/poolz-watch.json" || { ev_fail d "coordinator /poolz unreachable during the watch"; return 1; }
     unavailable_counts "$WORK/poolz-watch.json" >"$WORK/unavailable-now.json"
-    verdict="$(python3 - "$WORK/unavailable-before.json" "$WORK/unavailable-now.json" <<'PY'
+    verdict="$(python3 - "$WORK/unavailable-before.json" "$WORK/unavailable-now.json" "$AA_COVERAGE_OVERRIDE" "$WORK/coverage.json" <<'PY'
 import json, sys
-before, now = json.load(open(sys.argv[1])), json.load(open(sys.argv[2]))
-up = sorted(k for k, n in now.items() if n > before.get(k, 0))
+before_path, now_path, override_flag, coverage_path = sys.argv[1:]
+before_raw, now_raw = json.load(open(before_path)), json.load(open(now_path))
+def norm_counts(d):
+    out = {}
+    for raw_k, v in d.items():
+        rid_part, sep, sha_part = raw_k.partition("|")
+        nk = f"{rid_part}|{sha_part.lower()}" if sep else raw_k
+        out[nk] = out.get(nk, 0) + v
+    return out
+before, now = norm_counts(before_raw), norm_counts(now_raw)
+overridden = {}
+if override_flag == "1":
+    try:
+        cov = json.load(open(coverage_path))
+    except (OSError, ValueError) as exc:
+        print(f"cannot read window coverage under override: {exc}"); raise SystemExit(1)
+    uncovered = cov.get("uncovered") if isinstance(cov, dict) else None
+    if not isinstance(uncovered, list):
+        print("malformed window coverage JSON under override"); raise SystemExit(1)
+    for entry in uncovered:
+        if not isinstance(entry, dict):
+            print("malformed uncovered entry under override"); raise SystemExit(1)
+        rid, sha, prov = entry.get("release_id"), entry.get("sha"), entry.get("providers")
+        if not isinstance(rid, str) or not rid or not isinstance(sha, str) or not sha or isinstance(prov, bool) or not isinstance(prov, int) or prov < 0:
+            print("malformed uncovered provider bound under override"); raise SystemExit(1)
+        k = f"{rid}|{sha.lower()}"
+        overridden[k] = overridden.get(k, 0) + prov
+up, diag = [], []
+for k, n in sorted(now.items()):
+    b = before.get(k, 0)
+    # autotune_window.advertised_catalogs counts all /poolz providers advertising
+    # (rid, sha) regardless of hash_status, so overridden[k] bounds total
+    # unavailable sessions (pre-existing + newly flipped), never b + overridden[k].
+    ceiling = max(b, overridden.get(k, 0))
+    if n > ceiling:
+        up.append(f"{k} ({b}->{n})")
+    elif n > b:
+        diag.append(f"{k} ({b}->{n}, allowed<={ceiling})")
 if up:
-    print("catalog-unavailable sessions increased for " + ", ".join("%s (%d->%d)" % (k, before.get(k, 0), now[k]) for k in up)); raise SystemExit(1)
+    print("catalog-unavailable sessions increased for " + ", ".join(up)); raise SystemExit(1)
+if diag:
+    print("overridden uncovered catalog(s): " + ", ".join(diag))
 PY
 )" || { ev_fail d "$verdict"; return 1; }
+    [ -z "$verdict" ] || overridden_unavail="$verdict"
     [ "$SECONDS" -lt "$end" ] || break
     sleep "$POLL_SECONDS"
   done
   [ -z "$chronic" ] || log "evidence (d): diagnostic only, not a failure: catalog_incompatible $chronic"
-  log "evidence (d): no catalog_incompatible for an admissible catalog and no catalog-unavailable increase for ${WATCH_SECONDS}s"
+  if [ -n "$overridden_unavail" ]; then
+    log "evidence (d): diagnostic only, not a failure: catalog-unavailable $overridden_unavail"
+    log "evidence (d): no catalog_incompatible for an admissible catalog and no unacknowledged catalog-unavailable increase for ${WATCH_SECONDS}s"
+  else
+    log "evidence (d): no catalog_incompatible for an admissible catalog and no catalog-unavailable increase for ${WATCH_SECONDS}s"
+  fi
 }
 
 # C6: keep the failed release retained ONLY if it passed integrity + (a)/(b),

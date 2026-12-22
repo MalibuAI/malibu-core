@@ -27,18 +27,40 @@ import (
 	_ "modernc.org/sqlite"
 )
 
+// terminalReservationDeleteBatch is the rowid window one retention-delete
+// write transaction on quota_reservations examines. A variable so tests can
+// force several windows.
+var terminalReservationDeleteBatch int64 = 1000
+
 type Store struct {
-	db            *sql.DB
-	demandPruneMu sync.Mutex
+	db *sql.DB
+	// backfillCancel/backfillDone stop the quota_daily_usage backfill
+	// that Open starts (quota_daily_usage.go).
+	backfillCancel context.CancelFunc
+	backfillDone   chan struct{}
+	demandPruneMu  sync.Mutex
 	// ownerInstance is stamped on every reservation this store admits; see
 	// instance_ownership.go. "" is the legacy single-process gateway.
 	ownerInstance string
+	// retentionPassMu serializes RetentionPass; retention holds the
+	// metrics of the last pass (retention.go).
+	retentionPassMu sync.Mutex
+	retention       retentionMetrics
+	// retentionConcurrencyCursor is where the next concurrency_reservations
+	// walk starts, per mode (index true = dry run); guarded by
+	// retentionPassMu.
+	retentionConcurrencyCursor [2]int64
 }
 
 const (
-	demandPruneBatchLimit = 1000
-	demandUnknownModelID  = "unknown_model_id"
-	demandInvalidModelID  = "invalid_model_id"
+	demandPruneBatchLimit = 2000
+	// demandPruneTruncatedCheckpointTimeout bounds the passive WAL
+	// checkpoint after a demand prune that used up its budget.
+	demandPruneTruncatedCheckpointTimeout = 250 * time.Millisecond
+	// pruneBatchPause separates the write batches of a retention prune.
+	pruneBatchPause      = 5 * time.Millisecond
+	demandUnknownModelID = "unknown_model_id"
+	demandInvalidModelID = "invalid_model_id"
 )
 
 var (
@@ -73,6 +95,7 @@ func Open(ctx context.Context, path string) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	store.startQuotaDailyUsageBackfill()
 	return store, nil
 }
 
@@ -87,6 +110,11 @@ func Open(ctx context.Context, path string) (*Store, error) {
 //
 // The caller is responsible for opening the writable Store first and
 // running Migrate(): the read-only DSN cannot create or evolve schema.
+const (
+	readOnlyMaxOpenConns = 8
+	readOnlyMaxIdleConns = 4
+)
+
 func OpenReadOnly(ctx context.Context, path string) (*Store, error) {
 	if path == "" {
 		return nil, fmt.Errorf("sqlite db path must be set")
@@ -95,8 +123,12 @@ func OpenReadOnly(ctx context.Context, path string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	db.SetMaxOpenConns(4)
-	db.SetMaxIdleConns(2)
+	// API key validation reads through this handle on every authenticated
+	// request (SPEC-006 v0.9.147), so it is sized to keep a few slow
+	// explorer or usage reads from queueing key checks behind them. WAL
+	// readers never block each other or the writer.
+	db.SetMaxOpenConns(readOnlyMaxOpenConns)
+	db.SetMaxIdleConns(readOnlyMaxIdleConns)
 	if err := db.PingContext(ctx); err != nil {
 		_ = db.Close()
 		return nil, err
@@ -105,11 +137,23 @@ func OpenReadOnly(ctx context.Context, path string) (*Store, error) {
 }
 
 func (s *Store) Close() error {
+	s.stopQuotaDailyUsageBackfill()
 	return s.db.Close()
 }
 
 func (s *Store) Ping(ctx context.Context) error {
 	return s.db.PingContext(ctx)
+}
+
+// SetWALAutoCheckpoint configures SQLite's wal_autocheckpoint threshold (in
+// pages, bounded to [100, 65536]) so replication primaries can retain a
+// longer WAL history for incremental WAL-frame page tracking.
+func (s *Store) SetWALAutoCheckpoint(ctx context.Context, pages int) error {
+	if pages < 100 || pages > 65536 {
+		return fmt.Errorf("wal_autocheckpoint %d out of range [100, 65536]", pages)
+	}
+	_, err := s.db.ExecContext(ctx, fmt.Sprintf("PRAGMA wal_autocheckpoint = %d", pages))
+	return err
 }
 
 // maxKnownSchemaVersion is the highest schema_migrations.version this
@@ -163,6 +207,21 @@ func (s *Store) Ping(ctx context.Context) error {
 //   - email_notification_prefs / email_notification_log (tables,
 //     migrate.go emailNotificationsDDL; malibu-core#208). An older gateway
 //     ignores them and sends no mail.
+//   - device_authorizations / api_key_labels (tables, device_auth.go
+//     deviceAuthorizationsDDL; SPEC-006-R040, malibu-core#300). An older
+//     gateway ignores them: it serves no device routes, and its key list
+//     omits the label.
+//   - usage_events_no_delete / concurrency_reservations_no_delete guarded
+//     by a fixed retention floor, and usage_daily_rollups (retention.go;
+//     decision log Entry 77A). The triggers keep their names, so an older
+//     gateway's CREATE TRIGGER IF NOT EXISTS leaves them as they are; an
+//     older gateway never deletes from either table and ignores the
+//     rollup table, so a binary rollback is a plain swap.
+//   - idx_quota_active_account_expires / idx_quota_active_expires
+//     (partial indexes over active rows, migrate.go
+//     quotaReservationsSweepIndexDDL). An older gateway ignores them. The
+//     first open of an existing database builds them, which reads
+//     quota_reservations once while holding the write lock.
 //
 // At Open time the store reads the current applied version; if it
 // exceeds this constant the binary is older than the DB and refuses
@@ -170,10 +229,13 @@ func (s *Store) Ping(ctx context.Context) error {
 // legacy `WHERE request_id = ?` lookup returning a wrong-identity
 // row once cross-identity collisions exist).
 //
+//	v20 — support_ticket_messages.sender_role accepts 'approver' for the
+//	     ticket-scoped support approver credential.
+//
 // Operators rolling back the gateway binary on a DB at a higher
 // version must restore /var/lib/macprovider/gateway.db from the
 // pre-deploy snapshot (deploy-station-vps.sh step 5b writes one).
-const maxKnownSchemaVersion = 19
+const maxKnownSchemaVersion = 20
 
 func (s *Store) Migrate(ctx context.Context) error {
 	if err := s.checkSchemaVersionGate(ctx); err != nil {
@@ -250,6 +312,9 @@ func (s *Store) Migrate(ctx context.Context) error {
 	if err := s.ensureOAuthHandoffsTable(ctx); err != nil {
 		return err
 	}
+	if err := s.ensureOAuthHandoffsIsNewAccountColumn(ctx); err != nil {
+		return err
+	}
 	if err := s.ensureUsageEventsCompositePK(ctx); err != nil {
 		return err
 	}
@@ -283,7 +348,15 @@ func (s *Store) Migrate(ctx context.Context) error {
 	if err := s.ensureUsageEventsPoolOperatorAttestedSource(ctx); err != nil {
 		return err
 	}
+	// After every table rebuild above, so the guarded triggers replace
+	// whatever text a rebuild re-applied.
+	if err := s.ensureRetentionDeleteTriggers(ctx); err != nil {
+		return err
+	}
 	if err := s.ensureWalletAuthChallengesTable(ctx); err != nil {
+		return err
+	}
+	if err := s.ensureInstantSignupPrepaidBackfill(ctx); err != nil {
 		return err
 	}
 	if err := s.ensureReservationOwnerInstanceColumns(ctx); err != nil {
@@ -292,7 +365,24 @@ func (s *Store) Migrate(ctx context.Context) error {
 	if err := s.ensureVideoJobsTable(ctx); err != nil {
 		return err
 	}
+	if err := s.ensureAPIKeyAllowedModelsDefaultTrustTierColumn(ctx); err != nil {
+		return err
+	}
 	if _, err := s.db.ExecContext(ctx, emailNotificationsDDL); err != nil {
+		return err
+	}
+	if _, err := s.db.ExecContext(ctx, deviceAuthorizationsDDL); err != nil {
+		return err
+	}
+	if _, err := s.db.ExecContext(ctx, supportTicketsDDL); err != nil {
+		return err
+	}
+	if err := s.ensureSupportTicketMessagesApproverRole(ctx); err != nil {
+		return err
+	}
+	// After every usage_events and quota_reservations rebuild above: the
+	// running daily total's triggers read and write both tables.
+	if err := s.ensureQuotaDailyUsage(ctx); err != nil {
 		return err
 	}
 	// Stamp the schema version. We always insert v1 (preserves
@@ -361,6 +451,14 @@ func (s *Store) Migrate(ctx context.Context) error {
 		return err
 	}
 	if _, err := s.db.ExecContext(ctx, "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(19, ?)", now); err != nil {
+		return err
+	}
+	if _, err := s.db.ExecContext(ctx, "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(20, ?)", now); err != nil {
+		return err
+	}
+	// Last, so the indexes also land on a table the stale_held rebuild
+	// above recreated in this run.
+	if _, err := s.db.ExecContext(ctx, quotaReservationsSweepIndexDDL); err != nil {
 		return err
 	}
 	return nil
@@ -569,6 +667,9 @@ func (s *Store) ensureUsageEventsPoolOperatorAttestedSource(ctx context.Context)
 			 relay_blind_envelope_digest, relay_blind_key_record_digest, relay_blind_kid,
 			 relay_blind_provider_binding_digest, input_token_upper_bound, max_output_tokens,
 			 created_at`
+	if err := dropQuotaDailyUsageTriggersTx(ctx, tx); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `ALTER TABLE usage_events RENAME TO usage_events_legacy`); err != nil {
 		return fmt.Errorf("rename usage_events for pool_operator_attested migration: %w", err)
 	}
@@ -744,6 +845,16 @@ func (s *Store) ensureOAuthStateExpiresAtColumn(ctx context.Context) error {
 	return err
 }
 
+// ErrSchemaVersionAhead is returned when a database's schema_migrations
+// version exceeds this binary's max-known schema version.
+var ErrSchemaVersionAhead = errors.New("gateway DB schema version is ahead of this binary")
+
+// CheckSchemaVersionReadOnly verifies that db's schema_migrations version does
+// not exceed this binary's maxKnownSchemaVersion without modifying db.
+func CheckSchemaVersionReadOnly(ctx context.Context, db *sql.DB) error {
+	return (&Store{db: db}).checkSchemaVersionGate(ctx)
+}
+
 // checkSchemaVersionGate refuses to run Migrate when the DB carries
 // a schema version higher than this binary knows about. Protects
 // against the silent-corruption rollback scenario flagged in the
@@ -774,8 +885,8 @@ func (s *Store) checkSchemaVersionGateAt(ctx context.Context, maxKnown int64) er
 		return nil
 	}
 	if current.Int64 > maxKnown {
-		return fmt.Errorf("gateway DB schema_migrations.version=%d exceeds this binary's max-known version %d — refusing to open (issue #196 rollback safety). Restore from pre-deploy snapshot.",
-			current.Int64, maxKnown)
+		return fmt.Errorf("%w: gateway DB schema_migrations.version=%d exceeds this binary's max-known version %d — refusing to open (issue #196 rollback safety). Restore from pre-deploy snapshot.",
+			ErrSchemaVersionAhead, current.Int64, maxKnown)
 	}
 	return nil
 }
@@ -872,6 +983,47 @@ func (s *Store) ensureOAuthHandoffsTable(ctx context.Context) error {
 	return tx.Commit()
 }
 
+func (s *Store) ensureOAuthHandoffsIsNewAccountColumn(ctx context.Context) error {
+	tx, err := s.beginImmediate(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	rows, err := tx.QueryContext(ctx, `PRAGMA table_info('oauth_handoffs')`)
+	if err != nil {
+		return err
+	}
+	hasCol := false
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notNull int
+		var dflt sql.NullString
+		var pk int
+		if err := rows.Scan(&cid, &name, &ctype, &notNull, &dflt, &pk); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		if name == "is_new_account" {
+			hasCol = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if hasCol {
+		return tx.Commit()
+	}
+	if _, err := tx.ExecContext(ctx, `ALTER TABLE oauth_handoffs ADD COLUMN is_new_account INTEGER NOT NULL DEFAULT 0 CHECK (is_new_account IN (0, 1))`); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 // ensureUsageEventsCompositePK upgrades pre-issue-#196 gateway.db files
 // whose `usage_events` table has PRIMARY KEY (request_id) — a global
 // uniqueness constraint that lets a buyer with two accounts collide on
@@ -950,6 +1102,9 @@ func (s *Store) ensureUsageEventsCompositePK(ctx context.Context) error {
 	// byte-equal between fresh installs and migrated DBs (an
 	// ALTER...RENAME would store `CREATE TABLE "usage_events"` with
 	// quotes — caught by ISS-196 R2 architect MEDIUM).
+	if err := dropQuotaDailyUsageTriggersTx(ctx, tx); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `ALTER TABLE usage_events RENAME TO usage_events_legacy`); err != nil {
 		return fmt.Errorf("rename legacy usage_events aside: %w", err)
 	}
@@ -1110,6 +1265,9 @@ func (s *Store) ensureUsageEventsCoordinatorObservedSource(ctx context.Context) 
 		return err
 	}
 	defer tx.Rollback()
+	if err := dropQuotaDailyUsageTriggersTx(ctx, tx); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `ALTER TABLE usage_events RENAME TO usage_events_legacy`); err != nil {
 		return fmt.Errorf("rename usage_events for coordinator_observed migration: %w", err)
 	}
@@ -1295,6 +1453,9 @@ func (s *Store) ensureQuotaReservationStaleHeldStatus(ctx context.Context) error
 		return err
 	}
 	defer tx.Rollback()
+	if err := dropQuotaDailyUsageTriggersTx(ctx, tx); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `ALTER TABLE quota_reservations RENAME TO quota_reservations_legacy`); err != nil {
 		return fmt.Errorf("rename quota_reservations for stale_held migration: %w", err)
 	}
@@ -1480,6 +1641,64 @@ func (s *Store) CreateAPIKey(ctx context.Context, key storage.APIKey) error {
 	return tx.Commit()
 }
 
+func (s *Store) ensureAPIKeyAllowedModelsDefaultTrustTierColumn(ctx context.Context) error {
+	rows, err := s.db.QueryContext(ctx, `PRAGMA table_info(api_key_allowed_models)`)
+	if err != nil {
+		return err
+	}
+	hasCol := false
+	for rows.Next() {
+		var cid int
+		var name, typ string
+		var notNull int
+		var defaultValue sql.NullString
+		var pk int
+		if err := rows.Scan(&cid, &name, &typ, &notNull, &defaultValue, &pk); err != nil {
+			rows.Close()
+			return err
+		}
+		if name == "default_trust_tier" {
+			hasCol = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if hasCol {
+		return nil
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `ALTER TABLE api_key_allowed_models ADD COLUMN default_trust_tier TEXT NOT NULL DEFAULT 'standard' CHECK (default_trust_tier IN ('standard', 'zdr', 'relay-blind', 'tee'))`); err != nil {
+		return err
+	}
+	// Invalidate pre-migration mirror rows so keys re-sync their authoritative
+	// default_trust_tier from the coordinator (which deploys first per
+	// SPEC-052-R006) on their first post-upgrade request.
+	if _, err := tx.ExecContext(ctx, `DELETE FROM api_key_allowed_models`); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func validMirroredTrustTier(tier string) (string, bool) {
+	switch tier {
+	case "", "standard":
+		return "standard", true
+	case "zdr", "relay-blind", "tee":
+		return tier, true
+	default:
+		return "", false
+	}
+}
+
 // insertNewKeyAllowedModels records a new key's allowlist mirror as synced and
 // empty: a key id that did not exist before has no coordinator policy, so its
 // first request needs no coordinator read.
@@ -1490,8 +1709,8 @@ func insertNewKeyAllowedModels(ctx context.Context, q interface {
 		now = time.Now().UTC()
 	}
 	_, err := q.ExecContext(ctx, `
-		INSERT INTO api_key_allowed_models(key_id, allowed_models_json, updated_at)
-		VALUES(?, '[]', ?) ON CONFLICT(key_id) DO NOTHING`, keyID, encodeTime(now))
+		INSERT INTO api_key_allowed_models(key_id, allowed_models_json, default_trust_tier, updated_at)
+		VALUES(?, '[]', 'standard', ?) ON CONFLICT(key_id) DO NOTHING`, keyID, encodeTime(now))
 	return err
 }
 
@@ -1499,7 +1718,7 @@ func (s *Store) ValidateAPIKeyHash(ctx context.Context, keyHash []byte) (storage
 	row := s.db.QueryRowContext(ctx, `
 		SELECT k.key_id, k.account_id, k.status, k.key_hash_prefix, k.created_at,
 		       a.status, a.quota_class, a.concurrency_class, a.privacy_required,
-		       m.allowed_models_json
+		       m.allowed_models_json, m.default_trust_tier
 		FROM api_keys k
 		JOIN accounts a ON a.account_id = k.account_id
 		LEFT JOIN api_key_allowed_models m ON m.key_id = k.key_id
@@ -1509,7 +1728,8 @@ func (s *Store) ValidateAPIKeyHash(ctx context.Context, keyHash []byte) (storage
 	var privacyRequired int
 	var created string
 	var allowedJSON sql.NullString
-	if err := row.Scan(&validation.KeyID, &validation.AccountID, &validation.KeyStatus, &validation.KeyHashPrefix, &created, &validation.AccountStatus, &validation.QuotaClass, &validation.ConcurrencyClass, &privacyRequired, &allowedJSON); err != nil {
+	var defaultTrustTier sql.NullString
+	if err := row.Scan(&validation.KeyID, &validation.AccountID, &validation.KeyStatus, &validation.KeyHashPrefix, &created, &validation.AccountStatus, &validation.QuotaClass, &validation.ConcurrencyClass, &privacyRequired, &allowedJSON, &defaultTrustTier); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return storage.KeyValidation{}, storage.ErrNotFound
 		}
@@ -1520,51 +1740,63 @@ func (s *Store) ValidateAPIKeyHash(ctx context.Context, keyHash []byte) (storage
 	validation.Active = validation.KeyStatus == "active" && validation.AccountStatus == "active"
 	// No row, or an unreadable one, leaves the key unsynced so the caller
 	// re-reads the coordinator instead of treating it as unrestricted.
-	if allowedJSON.Valid {
+	if allowedJSON.Valid && defaultTrustTier.Valid {
 		var models []string
 		if err := json.Unmarshal([]byte(allowedJSON.String), &models); err == nil {
-			validation.AllowedModels = models
-			validation.AllowedModelsSynced = true
+			if normTier, ok := validMirroredTrustTier(defaultTrustTier.String); ok {
+				validation.AllowedModels = models
+				validation.DefaultTrustTier = normTier
+				validation.AllowedModelsSynced = true
+			}
 		}
 	}
 	return validation, nil
 }
 
-// SetAPIKeyAllowedModels mirrors a key's canonical allowed_models allowlist in
-// gateway.db so inference routes can fail closed before dispatch without an
-// extra coordinator round-trip (SPEC-052-R006).
-func (s *Store) SetAPIKeyAllowedModels(ctx context.Context, keyID string, allowedModels []string, now time.Time) error {
+// SetAPIKeyAllowedModels mirrors a key's canonical allowed_models allowlist
+// and default_trust_tier in gateway.db so inference routes can fail closed
+// before dispatch without an extra coordinator round-trip (SPEC-052-R006,
+// SPEC-006 §5.4.7).
+func (s *Store) SetAPIKeyAllowedModels(ctx context.Context, keyID string, allowedModels []string, defaultTrustTier string, now time.Time) error {
 	if allowedModels == nil {
 		allowedModels = []string{}
+	}
+	normTier, ok := validMirroredTrustTier(defaultTrustTier)
+	if !ok {
+		return fmt.Errorf("invalid mirrored default_trust_tier %q", defaultTrustTier)
 	}
 	raw, err := json.Marshal(allowedModels)
 	if err != nil {
 		return err
 	}
 	_, err = s.db.ExecContext(ctx, `
-		INSERT INTO api_key_allowed_models(key_id, allowed_models_json, updated_at)
-		VALUES(?, ?, ?)
-		ON CONFLICT(key_id) DO UPDATE SET allowed_models_json = excluded.allowed_models_json, updated_at = excluded.updated_at`,
-		keyID, string(raw), encodeTime(now))
+		INSERT INTO api_key_allowed_models(key_id, allowed_models_json, default_trust_tier, updated_at)
+		VALUES(?, ?, ?, ?)
+		ON CONFLICT(key_id) DO UPDATE SET allowed_models_json = excluded.allowed_models_json, default_trust_tier = excluded.default_trust_tier, updated_at = excluded.updated_at`,
+		keyID, string(raw), normTier, encodeTime(now))
 	return err
 }
 
-// InsertAPIKeyAllowedModelsIfAbsent stores a re-read allowlist only when the
-// key has no mirror row, so a slow re-read never overwrites a newer value
-// written by a PATCH.
-func (s *Store) InsertAPIKeyAllowedModelsIfAbsent(ctx context.Context, keyID string, allowedModels []string, now time.Time) error {
+// InsertAPIKeyAllowedModelsIfAbsent stores a re-read allowlist and
+// default_trust_tier only when the key has no mirror row, so a slow re-read
+// never overwrites a newer value written by a PATCH.
+func (s *Store) InsertAPIKeyAllowedModelsIfAbsent(ctx context.Context, keyID string, allowedModels []string, defaultTrustTier string, now time.Time) error {
 	if allowedModels == nil {
 		allowedModels = []string{}
+	}
+	normTier, ok := validMirroredTrustTier(defaultTrustTier)
+	if !ok {
+		return fmt.Errorf("invalid mirrored default_trust_tier %q", defaultTrustTier)
 	}
 	raw, err := json.Marshal(allowedModels)
 	if err != nil {
 		return err
 	}
 	_, err = s.db.ExecContext(ctx, `
-		INSERT INTO api_key_allowed_models(key_id, allowed_models_json, updated_at)
-		VALUES(?, ?, ?)
+		INSERT INTO api_key_allowed_models(key_id, allowed_models_json, default_trust_tier, updated_at)
+		VALUES(?, ?, ?, ?)
 		ON CONFLICT(key_id) DO NOTHING`,
-		keyID, string(raw), encodeTime(now))
+		keyID, string(raw), normTier, encodeTime(now))
 	return err
 }
 
@@ -1577,10 +1809,10 @@ func (s *Store) InvalidateAPIKeyAllowedModels(ctx context.Context, keyID string)
 
 func (s *Store) ListAPIKeys(ctx context.Context, accountID string) ([]storage.APIKeySummary, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT key_id, key_hash_prefix, status, created_at, revoked_at
-		FROM api_keys
-		WHERE account_id = ?
-		ORDER BY created_at ASC`, accountID)
+		SELECT k.key_id, k.key_hash_prefix, k.status, k.created_at, k.revoked_at, COALESCE(l.label, '')
+		FROM api_keys k LEFT JOIN api_key_labels l ON l.key_id = k.key_id
+		WHERE k.account_id = ?
+		ORDER BY k.created_at ASC`, accountID)
 	if err != nil {
 		return nil, err
 	}
@@ -1590,7 +1822,7 @@ func (s *Store) ListAPIKeys(ctx context.Context, accountID string) ([]storage.AP
 		var key storage.APIKeySummary
 		var created string
 		var revoked string
-		if err := rows.Scan(&key.KeyID, &key.KeyHashPrefix, &key.Status, &created, &revoked); err != nil {
+		if err := rows.Scan(&key.KeyID, &key.KeyHashPrefix, &key.Status, &created, &revoked, &key.Label); err != nil {
 			return nil, err
 		}
 		key.CreatedAt = decodeTime(created)
@@ -1885,10 +2117,14 @@ func (s *Store) StoreOAuthHandoff(ctx context.Context, handoff storage.OAuthHand
 	if !handoff.ConsumedAt.IsZero() {
 		consumedAt = encodeTime(handoff.ConsumedAt)
 	}
+	isNew := 0
+	if handoff.IsNewAccount {
+		isNew = 1
+	}
 	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO oauth_handoffs(token_hash, account_id, action, created_at, expires_at, consumed_at)
-		VALUES(?, ?, ?, ?, ?, ?)`,
-		handoff.TokenHash, handoff.AccountID, handoff.Action, encodeTime(handoff.CreatedAt), encodeTime(handoff.ExpiresAt), consumedAt)
+		INSERT INTO oauth_handoffs(token_hash, account_id, action, is_new_account, created_at, expires_at, consumed_at)
+		VALUES(?, ?, ?, ?, ?, ?, ?)`,
+		handoff.TokenHash, handoff.AccountID, handoff.Action, isNew, encodeTime(handoff.CreatedAt), encodeTime(handoff.ExpiresAt), consumedAt)
 	return err
 }
 
@@ -1902,18 +2138,20 @@ func (s *Store) ConsumeOAuthHandoff(ctx context.Context, tokenHash []byte, key s
 	}
 	defer tx.Rollback()
 	var handoff storage.OAuthHandoff
+	var isNew int
 	var expiresAt string
 	var consumedAt string
 	if err := tx.QueryRowContext(ctx, `
-		SELECT h.account_id, h.action, h.expires_at, h.consumed_at
+		SELECT h.account_id, h.action, h.is_new_account, h.expires_at, h.consumed_at
 		FROM oauth_handoffs h JOIN accounts a ON a.account_id = h.account_id
 		WHERE h.token_hash = ? AND a.status = 'active'`,
-		tokenHash).Scan(&handoff.AccountID, &handoff.Action, &expiresAt, &consumedAt); err != nil {
+		tokenHash).Scan(&handoff.AccountID, &handoff.Action, &isNew, &expiresAt, &consumedAt); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return storage.OAuthHandoff{}, storage.ErrNotFound
 		}
 		return storage.OAuthHandoff{}, err
 	}
+	handoff.IsNewAccount = isNew != 0
 	if consumedAt != "" || !now.Before(decodeTime(expiresAt)) {
 		return storage.OAuthHandoff{}, storage.ErrNotFound
 	}
@@ -2022,9 +2260,11 @@ func (s *Store) legacyPublicIssuanceCountTx(ctx context.Context, tx *immediateTx
 	// neither forgets recent signups nor counts one rail's against another.
 	switch surface {
 	case storage.SignupSurfaceShared:
-		query = `SELECT COUNT(*) FROM signup_events WHERE provider NOT IN ('github', 'evm', 'solana', 'instant_email') AND client_ip = ? AND created_at >= ?`
+		query = `SELECT COUNT(*) FROM signup_events WHERE provider NOT IN ('github', 'google', 'evm', 'solana', 'instant_email') AND client_ip = ? AND created_at >= ?`
 	case storage.SignupSurfaceGitHub:
 		query = `SELECT COUNT(*) FROM signup_events WHERE provider = 'github' AND client_ip = ? AND created_at >= ?`
+	case storage.SignupSurfaceGoogle:
+		query = `SELECT COUNT(*) FROM signup_events WHERE provider = 'google' AND client_ip = ? AND created_at >= ?`
 	case storage.SignupSurfaceWallet:
 		query = `SELECT COUNT(*) FROM signup_events WHERE provider IN ('evm', 'solana') AND client_ip = ? AND created_at >= ?`
 	case storage.SignupSurfaceInstant:
@@ -2098,7 +2338,7 @@ func (s *Store) ReserveQuota(ctx context.Context, req storage.ReservationRequest
 	if req.CreatedAt.IsZero() {
 		req.CreatedAt = time.Now().UTC()
 	}
-	if _, err := reapExpiredReservationsTx(ctx, tx, req.CreatedAt); err != nil {
+	if _, err := reapExpiredAccountReservationsTx(ctx, tx, req.CreatedAt, req.AccountID); err != nil {
 		return storage.QuotaDecision{}, err
 	}
 	var existingStatus string
@@ -2332,6 +2572,20 @@ func (s *Store) settleDemoReservation(ctx context.Context, settlement storage.Re
 		return err
 	}
 	return tx.Commit()
+}
+
+// HasQuotaReservation reports whether the account has a quota_reservations
+// row for requestID, whatever its status. One primary-key read, no write
+// transaction: routed dispatch uses it to keep refusing a request id that a
+// local-reservation path already used (#215).
+func (s *Store) HasQuotaReservation(ctx context.Context, accountID, requestID string) (bool, error) {
+	var one int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT 1 FROM quota_reservations WHERE account_id = ? AND request_id = ?`, accountID, requestID).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 func (s *Store) RefundReservation(ctx context.Context, accountID, requestID string, refundedAt int64) error {
@@ -2869,6 +3123,20 @@ func (s *Store) AcquireConcurrency(ctx context.Context, req storage.ConcurrencyR
 	if err != nil {
 		return storage.ConcurrencyDecision{}, err
 	}
+	// The concurrency_reservations primary key refuses a reused request id
+	// only while the earlier row exists. Finished rows are pruned after 8
+	// days but usage rows only after 35 (retention.go), so a settled
+	// request's id stays refused here for as long as its usage row exists:
+	// a replay must not be served and then fail to settle. Checked before
+	// the capacity count so a replay is refused 409, never a retryable 429.
+	var settled int
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM usage_events WHERE account_id = ? AND request_id = ?)`,
+		req.AccountID, req.RequestID).Scan(&settled); err != nil {
+		return storage.ConcurrencyDecision{}, err
+	}
+	if settled != 0 {
+		return storage.ConcurrencyDecision{}, storage.ErrRequestIDAlreadySettled
+	}
 	var active int
 	if err := tx.QueryRowContext(ctx, `
 		SELECT COUNT(*) FROM concurrency_reservations
@@ -3257,7 +3525,7 @@ func (s *Store) AdmitWalletSessionInference(ctx context.Context, req storage.Wal
 	if req.Replay.CanonicalRoute == "" {
 		req.Replay.CanonicalRoute = req.CanonicalRoute
 	}
-	if _, err := reapExpiredReservationsTx(ctx, tx, now); err != nil {
+	if _, err := reapExpiredAccountReservationsTx(ctx, tx, now, req.AccountID); err != nil {
 		return storage.WalletSessionAdmissionDecision{}, err
 	}
 	session, accountStatus, err := activeWalletSessionTx(ctx, tx, req.AccountID, req.SessionID, now)
@@ -4043,7 +4311,21 @@ func (s *Store) EnsureDemoUsageEvent(ctx context.Context, event storage.DemoUsag
 	return err
 }
 
-func (s *Store) InsertDemandEvent(ctx context.Context, event storage.DemandEvent) error {
+const insertDemandEventSQL = `
+		INSERT INTO demand_events(
+			request_id, buyer_hash, traffic_class, requested_model, routed_model, provider_id,
+			pool_id, engine_class, stream, structured_output, tools_requested, max_output_tokens,
+			requested_prompt_tokens, requested_output_tokens, requested_total_tokens,
+			prompt_tokens, cached_prompt_tokens, completion_tokens, reasoning_tokens, total_tokens,
+			terminal_result, failure_reason, eligible_provider_exists, substituted,
+			queue_latency_ms, time_to_first_token_ms, provider_prefill_ms, provider_decode_ms,
+			output_tps_millitokens, total_latency_ms, created_at,
+			gw_first_reasoning_ms, gw_first_answer_ms, gw_output_tps_millitokens, streaming_mode, serving_engine,
+			provider_reported_queue_ms, provider_reported_first_token_ms, provider_reported_first_answer_ms, provider_reported_decode_ms,
+			served_path, served_rows)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+
+func buildDemandEventArgs(event storage.DemandEvent) ([]any, error) {
 	if event.CreatedAt.IsZero() {
 		event.CreatedAt = time.Now().UTC()
 	}
@@ -4054,55 +4336,70 @@ func (s *Store) InsertDemandEvent(ctx context.Context, event storage.DemandEvent
 		event.RequestedTotalTokens = event.RequestedPromptTokens + event.RequestedOutputTokens
 	}
 	if event.RequestID == "" {
-		return fmt.Errorf("demand request_id is required")
+		return nil, fmt.Errorf("demand request_id is required")
 	}
 	if event.RequestedModel == "" {
-		return fmt.Errorf("demand requested_model is required")
+		return nil, fmt.Errorf("demand requested_model is required")
 	}
 	if !validDemandModelID(event.RequestedModel) || (event.RoutedModel != "" && !validDemandModelID(event.RoutedModel)) {
-		return fmt.Errorf("demand model id is not recognized")
+		return nil, fmt.Errorf("demand model id is not recognized")
 	}
 	if event.ProviderID != "" && !validDemandProviderID(event.ProviderID) {
-		return fmt.Errorf("demand provider_id is not recognized")
+		return nil, fmt.Errorf("demand provider_id is not recognized")
 	}
 	if event.RequestedPromptTokens < 0 || event.RequestedOutputTokens < 0 || event.RequestedTotalTokens < 0 ||
 		event.PromptTokens < 0 || event.CachedPromptTokens < 0 || event.CompletionTokens < 0 || event.ReasoningTokens < 0 || event.TotalTokens < 0 {
-		return fmt.Errorf("demand token counts must be non-negative")
+		return nil, fmt.Errorf("demand token counts must be non-negative")
 	}
 	if event.RequestedPromptTokens > math.MaxInt64-event.RequestedOutputTokens {
-		return fmt.Errorf("demand requested token total overflows int64")
+		return nil, fmt.Errorf("demand requested token total overflows int64")
 	}
 	if event.RequestedTotalTokens != event.RequestedPromptTokens+event.RequestedOutputTokens {
-		return fmt.Errorf("demand requested_total_tokens does not match requested prompt plus output tokens")
+		return nil, fmt.Errorf("demand requested_total_tokens does not match requested prompt plus output tokens")
 	}
 	if event.PromptTokens > math.MaxInt64-event.CompletionTokens {
-		return fmt.Errorf("demand token total overflows int64")
+		return nil, fmt.Errorf("demand token total overflows int64")
 	}
 	if event.TotalTokens != event.PromptTokens+event.CompletionTokens {
-		return fmt.Errorf("demand total_tokens does not match prompt_tokens plus completion_tokens")
+		return nil, fmt.Errorf("demand total_tokens does not match prompt_tokens plus completion_tokens")
 	}
 	if event.CachedPromptTokens > event.PromptTokens {
-		return fmt.Errorf("demand cached_prompt_tokens exceeds prompt_tokens")
+		return nil, fmt.Errorf("demand cached_prompt_tokens exceeds prompt_tokens")
 	}
 	if event.ReasoningTokens > event.CompletionTokens {
-		return fmt.Errorf("demand reasoning_tokens exceeds completion_tokens")
+		return nil, fmt.Errorf("demand reasoning_tokens exceeds completion_tokens")
 	}
 	if event.MaxOutputTokens < 0 || event.QueueLatencyMs < 0 || event.TimeToFirstTokenMs < 0 ||
 		event.ProviderPrefillMs < 0 || event.ProviderDecodeMs < 0 ||
 		event.OutputTPSMilliTokens < 0 || event.TotalLatencyMs < 0 {
-		return fmt.Errorf("demand numeric fields must be non-negative")
+		return nil, fmt.Errorf("demand numeric fields must be non-negative")
 	}
 	if event.TrafficClass == "" {
 		event.TrafficClass = "unknown"
+	}
+	switch event.TrafficClass {
+	case "paid", "free", "promotional", "test", "unknown":
+	default:
+		return nil, fmt.Errorf("demand traffic_class is not recognized")
+	}
+	for _, v := range []*int64{
+		event.ProviderReportedQueueMs,
+		event.ProviderReportedFirstTokenMs,
+		event.ProviderReportedFirstAnswerMs,
+		event.ProviderReportedDecodeMs,
+	} {
+		if v != nil && (*v < 0 || *v > 3_600_000) {
+			return nil, fmt.Errorf("demand provider_reported timing out of range")
+		}
 	}
 	if event.TerminalResult == "" {
 		event.TerminalResult = "failure"
 	}
 	if !validDemandTerminalResult(event.TerminalResult) {
-		return fmt.Errorf("demand terminal_result is not recognized")
+		return nil, fmt.Errorf("demand terminal_result is not recognized")
 	}
 	if !validDemandFailureReason(event.FailureReason) {
-		return fmt.Errorf("demand failure_reason is not recognized")
+		return nil, fmt.Errorf("demand failure_reason is not recognized")
 	}
 	servingEngine := "unknown"
 	if slices.Contains(storage.DemandServingEngines, event.ServingEngine) {
@@ -4128,22 +4425,10 @@ func (s *Store) InsertDemandEvent(ctx context.Context, event storage.DemandEvent
 	}
 	for _, v := range []*int64{event.GatewayFirstReasoningMs, event.GatewayFirstAnswerMs, event.GatewayOutputTPSMilliTokens} {
 		if v != nil && *v < 0 {
-			return fmt.Errorf("demand serving telemetry must be non-negative")
+			return nil, fmt.Errorf("demand serving telemetry must be non-negative")
 		}
 	}
-	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO demand_events(
-			request_id, buyer_hash, traffic_class, requested_model, routed_model, provider_id,
-			pool_id, engine_class, stream, structured_output, tools_requested, max_output_tokens,
-			requested_prompt_tokens, requested_output_tokens, requested_total_tokens,
-			prompt_tokens, cached_prompt_tokens, completion_tokens, reasoning_tokens, total_tokens,
-			terminal_result, failure_reason, eligible_provider_exists, substituted,
-			queue_latency_ms, time_to_first_token_ms, provider_prefill_ms, provider_decode_ms,
-			output_tps_millitokens, total_latency_ms, created_at,
-			gw_first_reasoning_ms, gw_first_answer_ms, gw_output_tps_millitokens, streaming_mode, serving_engine,
-			provider_reported_queue_ms, provider_reported_first_token_ms, provider_reported_first_answer_ms, provider_reported_decode_ms,
-			served_path, served_rows)
-		VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+	return []any{
 		event.RequestID, event.BuyerHash, event.TrafficClass, event.RequestedModel, event.RoutedModel, event.ProviderID,
 		event.PoolID, event.EngineClass, boolInt(event.Stream), boolInt(event.StructuredOutput), boolInt(event.ToolsRequested), event.MaxOutputTokens,
 		event.RequestedPromptTokens, event.RequestedOutputTokens, event.RequestedTotalTokens,
@@ -4155,8 +4440,80 @@ func (s *Store) InsertDemandEvent(ctx context.Context, event storage.DemandEvent
 		streamingMode, servingEngine,
 		nullableInt64(event.ProviderReportedQueueMs), nullableInt64(event.ProviderReportedFirstTokenMs),
 		nullableInt64(event.ProviderReportedFirstAnswerMs), nullableInt64(event.ProviderReportedDecodeMs),
-		servedPath, servedRows)
+		servedPath, servedRows,
+	}, nil
+}
+
+func (s *Store) InsertDemandEvent(ctx context.Context, event storage.DemandEvent) error {
+	args, err := buildDemandEventArgs(event)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.ExecContext(ctx, insertDemandEventSQL, args...)
 	return err
+}
+
+// BatchInsertDemandEvents inserts a batch of demand telemetry events in a single
+// SQLite transaction. Invalid events are skipped so one malformed row cannot
+// drop the rest of the batch; if a statement execution fails for a non-context
+// error, it rolls back and falls back to per-row inserts so one bad row cannot
+// drop valid siblings.
+func (s *Store) BatchInsertDemandEvents(ctx context.Context, events []storage.DemandEvent) error {
+	if len(events) == 0 {
+		return nil
+	}
+	validEvents := make([]storage.DemandEvent, 0, len(events))
+	validArgs := make([][]any, 0, len(events))
+	var valErrs []error
+	for _, ev := range events {
+		args, err := buildDemandEventArgs(ev)
+		if err != nil {
+			valErrs = append(valErrs, err)
+			continue
+		}
+		validEvents = append(validEvents, ev)
+		validArgs = append(validArgs, args)
+	}
+	if len(validArgs) == 0 {
+		return errors.Join(valErrs...)
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return errors.Join(append(valErrs, err)...)
+	}
+	defer func() { _ = tx.Rollback() }()
+	stmt, err := tx.PrepareContext(ctx, insertDemandEventSQL)
+	if err != nil {
+		return errors.Join(append(valErrs, err)...)
+	}
+	for _, args := range validArgs {
+		if _, execErr := stmt.ExecContext(ctx, args...); execErr != nil {
+			_ = stmt.Close()
+			_ = tx.Rollback()
+			if ctx.Err() != nil {
+				return errors.Join(append(valErrs, execErr)...)
+			}
+			// Isolate row-level failures so one bad row never drops the batch.
+			rowErrs := append([]error(nil), valErrs...)
+			for _, ev := range validEvents {
+				if err := ctx.Err(); err != nil {
+					rowErrs = append(rowErrs, err)
+					break
+				}
+				if rErr := s.InsertDemandEvent(ctx, ev); rErr != nil {
+					rowErrs = append(rowErrs, rErr)
+				}
+			}
+			return errors.Join(rowErrs...)
+		}
+	}
+	if err := stmt.Close(); err != nil {
+		return errors.Join(append(valErrs, err)...)
+	}
+	if err := tx.Commit(); err != nil {
+		return errors.Join(append(valErrs, err)...)
+	}
+	return errors.Join(valErrs...)
 }
 
 func nullableInt64(v *int64) any {
@@ -4166,32 +4523,72 @@ func nullableInt64(v *int64) any {
 	return *v
 }
 
+// PruneDemandEvents deletes demand_events rows created before `before`,
+// in batches of demandPruneBatchLimit rows, until none remain or ctx ends.
+// Each batch is its own statement, so other writers run between batches.
+// Batches take the oldest rows first through idx_demand_created_model, so
+// the last, short batch is an index range rather than a table scan.
+// When ctx ends after at least one batch, the rows deleted so far are
+// returned without an error (the caller can tell a truncated pass by its
+// own ctx), the WAL checkpoint runs on a short fresh deadline, and the next
+// call resumes where this one stopped.
 func (s *Store) PruneDemandEvents(ctx context.Context, before time.Time) (int64, error) {
 	if before.IsZero() {
 		return 0, fmt.Errorf("demand prune cutoff is required")
 	}
 	s.demandPruneMu.Lock()
 	defer s.demandPruneMu.Unlock()
-	res, err := s.db.ExecContext(ctx, `
-		DELETE FROM demand_events
-		WHERE event_id IN (
-			SELECT event_id
-			FROM demand_events
-			WHERE created_at < ?
-			ORDER BY event_id
-			LIMIT ?
-		)`, encodeTime(before.UTC()), demandPruneBatchLimit)
-	if err != nil {
-		return 0, err
+	cutoff := encodeTime(before.UTC())
+	var total int64
+	for {
+		if ctx.Err() != nil && total > 0 {
+			break
+		}
+		res, err := s.db.ExecContext(ctx, pruneDemandEventsBatchSQL, cutoff, demandPruneBatchLimit)
+		if err != nil {
+			if total > 0 && ctx.Err() != nil {
+				break
+			}
+			return total, err
+		}
+		deleted, err := res.RowsAffected()
+		if err != nil {
+			return total, err
+		}
+		total += deleted
+		if deleted < demandPruneBatchLimit {
+			break
+		}
+		if pauseBetweenPruneBatches(ctx) != nil {
+			break
+		}
 	}
-	deleted, err := res.RowsAffected()
-	if err != nil {
-		return 0, err
+	checkpointCtx := ctx
+	if ctx.Err() != nil {
+		// The pass used up its budget: checkpoint on a short fresh deadline
+		// so a sustained backlog does not leave the WAL to grow between
+		// passes. PASSIVE never waits on readers or writers.
+		var cancel context.CancelFunc
+		checkpointCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), demandPruneTruncatedCheckpointTimeout)
+		defer cancel()
 	}
-	if err := s.checkpointDemandPruneWALPassive(ctx); err != nil {
-		return deleted, fmt.Errorf("checkpoint demand_events prune: %w", err)
+	if err := s.checkpointDemandPruneWALPassive(checkpointCtx); err != nil {
+		return total, fmt.Errorf("checkpoint demand_events prune: %w", err)
 	}
-	return deleted, nil
+	return total, nil
+}
+
+// pauseBetweenPruneBatches waits pruneBatchPause, or returns ctx's error
+// if ctx ends first.
+func pauseBetweenPruneBatches(ctx context.Context) error {
+	timer := time.NewTimer(pruneBatchPause)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
 }
 
 func (s *Store) checkpointDemandPruneWALPassive(ctx context.Context) error {
@@ -4782,6 +5179,18 @@ func (s *Store) DailyUsage(ctx context.Context, accountID, windowDate string) (i
 }
 
 func (s *Store) ReapExpiredReservations(ctx context.Context, now time.Time) (int64, error) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	// The sweep runs every minute; skip the write transaction when nothing
+	// can have expired.
+	var due bool
+	if err := s.db.QueryRowContext(ctx, expiredActiveQuotaHoldExistsSQL, encodeTime(now)).Scan(&due); err != nil {
+		return 0, err
+	}
+	if !due {
+		return 0, nil
+	}
 	tx, err := s.beginImmediate(ctx)
 	if err != nil {
 		return 0, err
@@ -4863,33 +5272,62 @@ func (s *Store) ReleaseOrphanedReservations(ctx context.Context, bootedAt, now t
 // so they're safe to delete past a retention threshold. The caller picks
 // `before` (the reaper uses now - 7d).
 //
-// Only quota_reservations is touched here. concurrency_reservations has
-// a `concurrency_reservations_no_delete` BEFORE DELETE trigger that
-// forbids deletion; treating that as a Q4-gated decision per the audit's
-// PERF-1 / Open Q4 ("append-only-forever: requirement or default?").
+// Only quota_reservations is touched here. concurrency_reservations is
+// pruned separately (retention.go, decision log Entry 77A): its
+// `concurrency_reservations_no_delete` trigger allows a delete only past
+// a fixed floor.
 func (s *Store) DeleteTerminalQuotaReservations(ctx context.Context, before time.Time) (int64, error) {
 	if before.IsZero() {
 		return 0, fmt.Errorf("before time must be non-zero")
 	}
+	beforeText := encodeTime(before)
+	var total, cursor int64
+	for {
+		n, next, done, err := s.deleteTerminalQuotaReservationsWindow(ctx, cursor, beforeText, terminalReservationDeleteBatch)
+		total += n
+		if err != nil || done {
+			return total, err
+		}
+		cursor = next
+		// Each window commits on its own; the pause lets admissions waiting
+		// on the write connection, or on the file lock in a peer process,
+		// run between windows.
+		if err := pauseBetweenPruneBatches(ctx); err != nil {
+			return total, err
+		}
+	}
+}
+
+// deleteTerminalQuotaReservationsWindow deletes the qualifying rows among
+// the next `limit` rows after rowid cursor, in one short write transaction.
+// It returns the rows deleted, the window's last rowid, and whether the
+// walk is done (the table ended, or every row in the window was created at
+// or after the cutoff).
+func (s *Store) deleteTerminalQuotaReservationsWindow(ctx context.Context, cursor int64, beforeText string, limit int64) (deleted, last int64, done bool, err error) {
 	tx, err := s.beginImmediate(ctx)
 	if err != nil {
-		return 0, err
+		return 0, cursor, true, err
 	}
 	defer tx.Rollback()
-	res, err := tx.ExecContext(ctx, `
-		DELETE FROM quota_reservations
-		WHERE status IN ('expired', 'settled', 'refunded')
-		  AND settled_at IS NOT NULL
-		  AND settled_at < ?`,
-		encodeTime(before))
-	if err != nil {
-		return 0, err
+	var count int64
+	var oldestCreated string
+	if err := tx.QueryRowContext(ctx, terminalQuotaRetentionWindowSQL, cursor, limit).Scan(&count, &last, &oldestCreated); err != nil {
+		return 0, cursor, true, err
 	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return 0, err
+	if count == 0 {
+		return 0, cursor, true, nil
 	}
-	return n, tx.Commit()
+	res, err := tx.ExecContext(ctx, deleteTerminalQuotaReservationsWindowSQL, cursor, last, beforeText)
+	if err != nil {
+		return 0, cursor, true, err
+	}
+	if deleted, err = res.RowsAffected(); err != nil {
+		return 0, cursor, true, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, cursor, true, err
+	}
+	return deleted, last, count < limit || oldestCreated >= beforeText, nil
 }
 
 func (s *Store) InsertFeedbackEvent(ctx context.Context, event storage.FeedbackEvent) error {
@@ -5121,11 +5559,12 @@ func getKillSwitchTx(ctx context.Context, tx queryer) (storage.KillSwitchState, 
 
 func setKillSwitchTx(ctx context.Context, tx execer, state storage.KillSwitchState) error {
 	value, err := json.Marshal(struct {
-		DemoOnly         bool  `json:"demo_only"`
-		AllPublicAPI     bool  `json:"all_public_api"`
-		InstantSignupOff bool  `json:"instant_signup_off,omitempty"`
-		Version          int64 `json:"version"`
-	}{DemoOnly: state.DemoOnly, AllPublicAPI: state.AllPublicAPI, InstantSignupOff: state.InstantSignupOff, Version: state.Version})
+		DemoOnly             bool  `json:"demo_only"`
+		AllPublicAPI         bool  `json:"all_public_api"`
+		InstantSignupOff     bool  `json:"instant_signup_off,omitempty"`
+		SellerMarketplaceOff bool  `json:"seller_marketplace_off,omitempty"`
+		Version              int64 `json:"version"`
+	}{DemoOnly: state.DemoOnly, AllPublicAPI: state.AllPublicAPI, InstantSignupOff: state.InstantSignupOff, SellerMarketplaceOff: state.SellerMarketplaceOff, Version: state.Version})
 	if err != nil {
 		return err
 	}
@@ -5161,26 +5600,40 @@ type execer interface {
 }
 
 func reapExpiredReservationsTx(ctx context.Context, q execer, now time.Time) (int64, error) {
+	return reapExpiredReservationsScopedTx(ctx, q, now, "")
+}
+
+// reapExpiredAccountReservationsTx is reapExpiredReservationsTx limited to
+// one account. Admission paths call it for the account being admitted: the
+// daily quota and wallet-session caps they evaluate read only that
+// account's holds, so expiring other accounts' holds there changes no
+// decision and only lengthens the write transaction. Other accounts' holds
+// are expired by the background sweep (ReapExpiredReservations).
+func reapExpiredAccountReservationsTx(ctx context.Context, q execer, now time.Time, accountID string) (int64, error) {
+	if accountID == "" {
+		return 0, fmt.Errorf("account id is required for a scoped reservation sweep")
+	}
+	return reapExpiredReservationsScopedTx(ctx, q, now, accountID)
+}
+
+// reapExpiredReservationsScopedTx expires active, unheld quota holds past
+// expires_at. accountID "" sweeps every account; otherwise only that
+// account's rows are touched.
+func reapExpiredReservationsScopedTx(ctx context.Context, q execer, now time.Time, accountID string) (int64, error) {
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	if _, err := refundExpiredWalletSessionClaimsTx(ctx, q, now.UTC()); err != nil {
+	if _, err := refundExpiredWalletSessionClaimsTx(ctx, q, now.UTC(), accountID); err != nil {
 		return 0, err
 	}
-	res, err := q.ExecContext(ctx, `
-		UPDATE quota_reservations
-		SET status = 'expired', settled_tokens = 0, settled_at = ?
-		WHERE status = 'active' AND settlement_hold = 0 AND expires_at <= ?
-			AND NOT EXISTS (
-				SELECT 1
-				FROM wallet_session_reservations sr
-				JOIN wallet_session_replays r ON r.session_id = sr.session_id AND r.request_id = sr.request_id
-				WHERE sr.account_id = quota_reservations.account_id
-					AND sr.request_id = quota_reservations.request_id
-					AND sr.status = 'active'
-					AND r.state IN ('dispatch_armed', 'dispatched')
-			)`,
-		encodeTime(now), encodeTime(now))
+	nowText := encodeTime(now)
+	var res sql.Result
+	var err error
+	if accountID == "" {
+		res, err = q.ExecContext(ctx, reapExpiredQuotaHoldsGlobalSQL, nowText, nowText)
+	} else {
+		res, err = q.ExecContext(ctx, reapExpiredQuotaHoldsAccountSQL, nowText, nowText, accountID)
+	}
 	if err != nil {
 		return 0, err
 	}
@@ -5188,18 +5641,27 @@ func reapExpiredReservationsTx(ctx context.Context, q execer, now time.Time) (in
 }
 
 // dailyUsageTx is the paid daily quota's use and holds. Usage and holds of
-// SPEC-050 allowance-funded requests are excluded (SPEC-050-R007).
+// SPEC-050 allowance-funded requests are excluded (SPEC-050-R007). The use
+// is one primary-key read of quota_daily_usage, the running total its
+// triggers keep equal to the sum over the day's usage_events (#215), so a
+// reservation's cost no longer grows with the account's requests that day.
+// Until its backfill has added the existing events (quota_daily_usage.go)
+// the sum is computed as before.
 func dailyUsageTx(ctx context.Context, q queryer, accountID, windowDate string) (int64, int64, error) {
 	var used sql.NullInt64
 	if err := q.QueryRowContext(ctx, `
-		SELECT COALESCE(SUM(total_tokens), 0)
-		FROM usage_events
-		WHERE account_id = ? AND window_date = ?
-		  AND NOT EXISTS (
-		      SELECT 1 FROM quota_reservations qr
-		       WHERE qr.account_id = usage_events.account_id
-		         AND qr.request_id = usage_events.request_id
-		         AND qr.funding_source = 'allowance')`, accountID, windowDate).Scan(&used); err != nil {
+		SELECT CASE WHEN EXISTS (SELECT 1 FROM quota_daily_usage_backfill)
+		THEN (SELECT COALESCE(SUM(total_tokens), 0)
+		        FROM usage_events
+		       WHERE account_id = ?1 AND window_date = ?2
+		         AND NOT EXISTS (
+		             SELECT 1 FROM quota_reservations qr
+		              WHERE qr.account_id = usage_events.account_id
+		                AND qr.request_id = usage_events.request_id
+		                AND qr.funding_source = 'allowance'))
+		ELSE COALESCE((SELECT used_tokens FROM quota_daily_usage
+		                WHERE account_id = ?1 AND window_date = ?2), 0)
+		END`, accountID, windowDate).Scan(&used); err != nil {
 		return 0, 0, err
 	}
 	var reserved sql.NullInt64
@@ -5667,24 +6129,18 @@ func refundStaleWalletSessionClaimsTx(ctx context.Context, q execer, before, ref
 	return refunded, nil
 }
 
-func refundExpiredWalletSessionClaimsTx(ctx context.Context, q execer, now time.Time) (int64, error) {
+// refundExpiredWalletSessionClaimsTx refunds wallet-session claims whose
+// quota hold expired before dispatch. accountID "" covers every account;
+// otherwise only that account's claims are refunded.
+func refundExpiredWalletSessionClaimsTx(ctx context.Context, q execer, now time.Time, accountID string) (int64, error) {
 	whenText := encodeTime(now.UTC())
-	res, err := q.ExecContext(ctx, `
-		UPDATE wallet_session_reservations
-		SET status = 'refunded', settled_tokens = 0, settled_at = ?
-		WHERE status = 'active'
-			AND EXISTS (
-				SELECT 1
-				FROM wallet_session_replays r
-				JOIN quota_reservations qr ON qr.account_id = wallet_session_reservations.account_id
-					AND qr.request_id = wallet_session_reservations.request_id
-				WHERE r.session_id = wallet_session_reservations.session_id
-					AND r.request_id = wallet_session_reservations.request_id
-					AND r.state = 'claimed'
-					AND qr.status = 'active'
-					AND qr.expires_at <= ?
-			)`,
-		whenText, whenText)
+	var res sql.Result
+	var err error
+	if accountID == "" {
+		res, err = q.ExecContext(ctx, refundExpiredWalletClaimsGlobalSQL, whenText, whenText)
+	} else {
+		res, err = q.ExecContext(ctx, refundExpiredWalletClaimsAccountSQL, whenText, accountID, whenText)
+	}
 	if err != nil {
 		return 0, err
 	}
@@ -5695,37 +6151,20 @@ func refundExpiredWalletSessionClaimsTx(ctx context.Context, q execer, now time.
 	if refunded == 0 {
 		return 0, nil
 	}
-	if _, err := q.ExecContext(ctx, `
-		UPDATE quota_reservations
-		SET status = 'refunded', settled_tokens = 0, settled_at = ?, settlement_hold = 0
-		WHERE status = 'active'
-			AND expires_at <= ?
-			AND EXISTS (
-				SELECT 1
-				FROM wallet_session_reservations sr
-				JOIN wallet_session_replays r ON r.session_id = sr.session_id AND r.request_id = sr.request_id
-				WHERE sr.account_id = quota_reservations.account_id
-					AND sr.request_id = quota_reservations.request_id
-					AND sr.status = 'refunded'
-					AND sr.settled_at = ?
-					AND r.state = 'claimed'
-			)`,
-		whenText, whenText, whenText); err != nil {
+	if accountID == "" {
+		_, err = q.ExecContext(ctx, refundExpiredWalletClaimQuotaGlobalSQL, whenText, whenText, whenText)
+	} else {
+		_, err = q.ExecContext(ctx, refundExpiredWalletClaimQuotaAccountSQL, whenText, whenText, accountID, whenText)
+	}
+	if err != nil {
 		return 0, err
 	}
-	if _, err := q.ExecContext(ctx, `
-		UPDATE wallet_session_replays
-		SET state = 'refunded', terminal_state = 'refunded', updated_at = ?
-		WHERE state = 'claimed'
-			AND EXISTS (
-				SELECT 1
-				FROM wallet_session_reservations sr
-				WHERE sr.session_id = wallet_session_replays.session_id
-					AND sr.request_id = wallet_session_replays.request_id
-					AND sr.status = 'refunded'
-					AND sr.settled_at = ?
-			)`,
-		whenText, whenText); err != nil {
+	if accountID == "" {
+		_, err = q.ExecContext(ctx, refundExpiredWalletClaimReplaysGlobalSQL, whenText, whenText)
+	} else {
+		_, err = q.ExecContext(ctx, refundExpiredWalletClaimReplaysAccountSQL, whenText, whenText, accountID)
+	}
+	if err != nil {
 		return 0, err
 	}
 	return refunded, nil

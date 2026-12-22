@@ -59,6 +59,9 @@ func ehbpEndpointFamily(ctx context.Context, r *http.Request) (string, bool) {
 const (
 	zdrStatefulUnsupported       = "zdr_stateful_unsupported"
 	enclaveCacheRouteUnsupported = "enclave_cache_route_unsupported"
+	// teeUpstreamResponseTooLarge is tee-router's 413 for an attested
+	// response over its size limit (SPEC-054-R010).
+	teeUpstreamResponseTooLarge = "upstream_response_too_large"
 )
 
 // teeRouterErrorCode returns error.code from a tee-router JSON error body.
@@ -265,10 +268,39 @@ func (s *Server) matchEHBPTEEModel(ctx context.Context, model string) (config.Ro
 	return config.RouterBackendModelConfig{}, false, nil
 }
 
+// ehbpExpectedModelName is the model name tee-router must find in the sealed
+// body. The gateway cannot read or rewrite that body, so when the client
+// selected the route by its registered public ID (#117) it expects that ID.
+// Only the exact public ID qualifies, not every spelling that normalizes to
+// the route, and only on a route with an upstream ID, so tee-router always
+// rewrites the body model to the upstream ID before the engine sees it. Any
+// other selector falls back to the configured ID, as before.
+func (s *Server) ehbpExpectedModelName(inbound *http.Request, modelCfg config.RouterBackendModelConfig) string {
+	if inbound == nil || s.routerBackend == nil || strings.TrimSpace(modelCfg.UpstreamID) == "" {
+		return modelCfg.ID
+	}
+	// With no selector the client seals the configured ID, as before.
+	requested := ehbpInboundModel(inbound)
+	if requested == "" || len(requested) > 256 || strings.EqualFold(requested, modelCfg.ID) {
+		return modelCfg.ID
+	}
+	for i := 0; i < len(requested); i++ {
+		if c := requested[i]; c < 0x21 || c > 0x7e {
+			return modelCfg.ID
+		}
+	}
+	pub := s.routerBackend.currentPolicy().PublicModelIDFor(modelCfg.ID)
+	if pub == "" || !strings.EqualFold(requested, pub) {
+		return modelCfg.ID
+	}
+	return pub
+}
+
 func (s *Server) resolveEHBPKey(r *http.Request, model string, requestedKeyID string) (resolvedEHBPKey, int, string, string) {
 	ctx := r.Context()
 	if m, isTEE, err := s.matchEHBPTEEModel(ctx, model); err != nil {
-		return resolvedEHBPKey{}, http.StatusServiceUnavailable, "coordinator_unavailable", "Coordinator status unavailable"
+		logCoordinatorUnavailable(requestID(r), r.URL.Path)
+		return resolvedEHBPKey{}, http.StatusServiceUnavailable, serviceUnavailableCode, serviceUnavailableMessage
 	} else if isTEE {
 		raw, keyID, boundary, fetchErr := s.fetchEHBPUpstreamKeys(ctx, strings.TrimRight(m.EHBPUpstreamURL, "/"))
 		if fetchErr != nil {
@@ -280,6 +312,10 @@ func (s *Server) resolveEHBPKey(r *http.Request, model string, requestedKeyID st
 			ModelID:     m.ID,
 			Boundary:    boundary,
 		}, 0, "", ""
+	}
+	// A -tee model with no TEE route never gets coordinator (provider) keys.
+	if s.modelRequiresSealedTEE(ctx, model) {
+		return resolvedEHBPKey{}, http.StatusServiceUnavailable, errCodeTEERouteAbsent, "This TEE model has no attested route available"
 	}
 	buyerAccountID := s.optionalEHBPBuyerAccountID(r)
 	excludeKeyID := strings.TrimSpace(r.URL.Query().Get("exclude_key_id"))
@@ -332,7 +368,7 @@ func (s *Server) fetchCoordinatorEHBPKeys(inbound *http.Request, model, keyID, e
 	defer cancel()
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, strings.TrimRight(s.coordinatorBuyerURL(), "/")+"/v1/ehbp/keys", nil)
 	if err != nil {
-		return nil, "", "", http.StatusServiceUnavailable, "ehbp_keys_unavailable", "Coordinator key discovery unavailable"
+		return nil, "", "", http.StatusServiceUnavailable, "ehbp_keys_unavailable", "Encryption key discovery unavailable"
 	}
 	q := req.URL.Query()
 	if model != "" {
@@ -351,36 +387,43 @@ func (s *Server) fetchCoordinatorEHBPKeys(inbound *http.Request, model, keyID, e
 	}
 	resp, err := s.ehbpNoRedirectClient().Do(req)
 	if err != nil {
-		return nil, "", "", http.StatusServiceUnavailable, "ehbp_keys_unavailable", "Coordinator key discovery unavailable"
+		return nil, "", "", http.StatusServiceUnavailable, "ehbp_keys_unavailable", "Encryption key discovery unavailable"
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(io.LimitReader(resp.Body, ehbp.MaxDiscoveryBytes+1))
 	if err != nil || int64(len(body)) > ehbp.MaxDiscoveryBytes {
-		return nil, "", "", http.StatusBadGateway, "ehbp_keys_unavailable", "Coordinator key discovery invalid"
+		return nil, "", "", http.StatusBadGateway, "ehbp_keys_unavailable", "Encryption key discovery invalid"
 	}
 	if resp.StatusCode == http.StatusNotFound {
 		return nil, "", "", http.StatusNotFound, "ehbp_keys_unavailable", "No EHBP-capable provider is currently available"
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, "", "", http.StatusBadGateway, "ehbp_keys_unavailable", "Coordinator key discovery unavailable"
+		return nil, "", "", http.StatusBadGateway, "ehbp_keys_unavailable", "Encryption key discovery unavailable"
 	}
 	var payload ehbpKeyJSONPayload
 	if err := json.Unmarshal(body, &payload); err != nil {
-		return nil, "", "", http.StatusBadGateway, "ehbp_keys_unavailable", "Coordinator key discovery malformed"
+		return nil, "", "", http.StatusBadGateway, "ehbp_keys_unavailable", "Encryption key discovery malformed"
 	}
 	raw, err := base64.StdEncoding.DecodeString(payload.ConfigBase64)
 	if err != nil {
-		return nil, "", "", http.StatusBadGateway, "ehbp_keys_unavailable", "Coordinator key config invalid base64"
+		return nil, "", "", http.StatusBadGateway, "ehbp_keys_unavailable", "Encryption key config invalid base64"
 	}
 	if _, err := ehbp.UnmarshalPublicConfig(raw); err != nil {
-		return nil, "", "", http.StatusBadGateway, "ehbp_keys_unavailable", "Coordinator key config invalid"
+		return nil, "", "", http.StatusBadGateway, "ehbp_keys_unavailable", "Encryption key config invalid"
 	}
 	return raw, ehbp.ConfigFingerprint(raw), payload.ModelID, 0, "", ""
 }
 
 func (s *Server) ehbpMaxEncryptedBodyBytes() int64 {
+	return s.ehbpMaxEncryptedBodyBytesWithPolicy(s.policy())
+}
+
+func (s *Server) ehbpMaxEncryptedBodyBytesWithPolicy(p *RuntimePolicy) int64 {
+	if p == nil {
+		p = s.policy()
+	}
 	const maxDefaultEHBPBodyBytes = int64(32<<20) + 4096
-	maxBodyBytes := s.cfg.Limits.RequestBodyBytes*2 + 4096
+	maxBodyBytes := p.Limits.RequestBodyBytes*2 + 4096
 	if maxBodyBytes > maxDefaultEHBPBodyBytes {
 		maxBodyBytes = maxDefaultEHBPBodyBytes
 	}
@@ -402,6 +445,7 @@ func (s *Server) handleEHBPChat(
 	upCtx context.Context,
 	start time.Time,
 	deadlines *requestDeadlines,
+	p *RuntimePolicy,
 	authn authResult,
 	subject usageSubject,
 	accountPrivacyRequired bool,
@@ -413,6 +457,9 @@ func (s *Server) handleEHBPChat(
 	modelOut *string,
 	streamOut *bool,
 ) {
+	if p == nil {
+		p = s.policy()
+	}
 	writeError := ehbpErrorWriter(ehbpRouteFamily(r.Context()))
 	if !s.cfg.Features.EHBP.Enabled {
 		demand.markGatewayFailure(http.StatusNotFound, "ehbp_disabled")
@@ -449,7 +496,7 @@ func (s *Server) handleEHBPChat(
 		return
 	}
 
-	if int64(len(encBody)) > s.ehbpMaxEncryptedBodyBytes() {
+	if int64(len(encBody)) > s.ehbpMaxEncryptedBodyBytesWithPolicy(p) {
 		demand.markGatewayFailure(http.StatusRequestEntityTooLarge, "request_too_large")
 		writeError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "request_too_large", "Encrypted request body too large")
 		return
@@ -484,12 +531,18 @@ func (s *Server) handleEHBPChat(
 
 	if teeModel, isTEE, matchErr := s.matchEHBPTEEModel(r.Context(), requestedModel); matchErr != nil {
 		demand.markGatewayFailure(http.StatusServiceUnavailable, "coordinator_unavailable")
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "coordinator_unavailable", "Coordinator status unavailable")
+		writeServiceUnavailable(w, r, writeError)
 		return
 	} else if isTEE {
 		*modelOut = teeModel.ID
 		demand.setFunnelRequestedModel(teeModel.ID)
-		s.handleEHBPTEERequest(w, r, authn, subject, maxAllowed, teeModel, family, streamHint, encBody, demand)
+		s.handleEHBPTEERequestWithPolicy(w, r, p, authn, subject, maxAllowed, teeModel, family, streamHint, encBody, demand)
+		return
+	}
+	// A -tee model with no TEE route is never sent to the coordinator.
+	if s.modelRequiresSealedTEE(r.Context(), requestedModel) {
+		demand.markGatewayFailure(http.StatusServiceUnavailable, errCodeTEERouteAbsent)
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", errCodeTEERouteAbsent, "This TEE model has no attested route available")
 		return
 	}
 	// The coordinator path serves provider-boundary keys: neither a TEE nor a
@@ -500,7 +553,7 @@ func (s *Server) handleEHBPChat(
 		return
 	}
 
-	s.handleEHBPCoordinatorRequest(w, r, upCtx, deadlines, authn, subject, dailyQuota, maxAllowed, requestedModel, "", family, streamHint, encBody, timing, demand)
+	s.handleEHBPCoordinatorRequest(w, r, upCtx, deadlines, p, authn, subject, dailyQuota, maxAllowed, requestedModel, "", family, streamHint, encBody, timing, demand)
 }
 
 func ehbpFamilyPath(family string) string {
@@ -526,6 +579,25 @@ func (s *Server) handleEHBPTEERequest(
 	encBody []byte,
 	demand *demandTelemetryState,
 ) {
+	s.handleEHBPTEERequestWithPolicy(w, r, s.policy(), authn, subject, maxAllowed, modelCfg, family, streamHint, encBody, demand)
+}
+
+func (s *Server) handleEHBPTEERequestWithPolicy(
+	w http.ResponseWriter,
+	r *http.Request,
+	p *RuntimePolicy,
+	authn authResult,
+	subject usageSubject,
+	maxAllowed int64,
+	modelCfg config.RouterBackendModelConfig,
+	family string,
+	streamHint bool,
+	encBody []byte,
+	demand *demandTelemetryState,
+) {
+	if p == nil {
+		p = s.policy()
+	}
 	writeError := ehbpErrorWriter(family)
 	reqID := requestID(r)
 	if authn.Demo {
@@ -538,7 +610,7 @@ func (s *Server) handleEHBPTEERequest(
 		writeError(w, http.StatusForbidden, "permission_error", "routed_model_wallet_session_forbidden", "Wallet sessions are unsupported on routed EHBP models")
 		return
 	}
-	if s.isWholesaleAccount(subject.AccountID) {
+	if s.isWholesaleAccountWithPolicy(subject.AccountID, p) {
 		demand.markGatewayFailure(http.StatusForbidden, "routed_model_billing_unsupported")
 		writeError(w, http.StatusForbidden, "permission_error", "routed_model_billing_unsupported", "Wholesale accounts are unsupported on routed models in Phase A")
 		return
@@ -550,7 +622,7 @@ func (s *Server) handleEHBPTEERequest(
 		writeError(w, http.StatusBadRequest, "invalid_request_error", enclaveCacheRouteUnsupported, "This endpoint is not available on this TEE route; use /v1/chat/completions")
 		return
 	}
-	effectiveMaxTokens := s.effectiveRouterMaxOutputTokens(modelCfg, false)
+	effectiveMaxTokens := s.effectiveRouterMaxOutputTokensWithPolicy(modelCfg, false, p)
 	if maxAllowed > 0 && maxAllowed < effectiveMaxTokens {
 		effectiveMaxTokens = maxAllowed
 	}
@@ -575,16 +647,34 @@ func (s *Server) handleEHBPTEERequest(
 		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "routed_backend_unavailable", "Routed backend temporarily unavailable")
 		return
 	}
-	release, slotCode, acquired := s.routerBackend.acquireSlots(modelCfg.ID, subject.AccountID, s.concurrencyLimitForModel(subject.AccountID, modelCfg.ID))
+	release, slotCode, acquired, slotWaited := s.routerBackend.acquireSlots(r.Context(), modelCfg.ID, subject.AccountID, s.concurrencyLimitForModelWithPolicy(subject.AccountID, modelCfg.ID, p), s.routedSlotWaitFor(r, subject.AccountID, false, len(encBody)))
 	if !acquired {
+		if r.Context().Err() != nil && s.routerBackend.slots.queueEnabled() {
+			demand.markTerminalOutcome(0, 0, "client_disconnect", true)
+			return
+		}
+		s.routerBackend.setRoutedSlotRetryAfter(w, slotCode)
 		demand.markGatewayFailure(http.StatusTooManyRequests, slotCode)
 		writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", slotCode, "Routed backend concurrency limit reached")
 		return
 	}
 	defer release()
+	if slotWaited {
+		// The wait may have outlived the client, the day or the breaker.
+		if r.Context().Err() != nil {
+			demand.markTerminalOutcome(0, 0, "client_disconnect", true)
+			return
+		}
+		now = s.now().UTC()
+		if s.routerBackend.breakerOpen(endpoint, now) {
+			demand.markGatewayFailure(http.StatusServiceUnavailable, "routed_backend_unavailable")
+			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "routed_backend_unavailable", "Routed backend temporarily unavailable")
+			return
+		}
+	}
 
-	admitCtx, admitCancel := context.WithTimeout(context.Background(), routedBillingTimeout)
-	admitResp, admitErr := s.admitRoutedBilling(admitCtx, routedBillingAdmitRequest{
+	admitReq := routedBillingAdmitRequest{
+		HoldID:               s.routedOfflineAdmitHoldID(),
 		AccountID:            subject.AccountID,
 		RequestID:            reqID,
 		Model:                modelCfg.ID,
@@ -593,15 +683,33 @@ func (s *Server) handleEHBPTEERequest(
 		MaxPromptTokensBound: promptBound,
 		MaxOutputTokensBound: effectiveMaxTokens,
 		KeyID:                subject.KeyID,
-	})
-	admitCancel()
+	}
+	admitResp, admitErr := s.admitRoutedBillingWithBalanceClamp(context.Background(), admitReq)
+	if admitErr != nil && routedOfflineTrigger(admitErr) {
+		// Coordinator admit outage: same offline admit as the plaintext
+		// lane (SPEC-006-R030 item 3); the bound sets X-Malibu-Max-Tokens.
+		if offlineResp, ok := s.tryRoutedOfflineAdmit(admitReq, admitErr, routedOfflineRequestIDRefusal(r)); ok {
+			admitResp, admitErr = offlineResp, nil
+		}
+	}
 	if admitErr != nil {
 		if admitErr.Status == http.StatusPaymentRequired && subject.AccountID != "" {
 			s.maybeProbeAccountFundingAsync(subject.AccountID)
 		}
+		if admitErr.Code == "plan_slots_busy" {
+			setConcurrencyRateLimitHeaders(w, unlimitedSlotsPerAccount, 0, concurrencyRetryAfterSeconds, s.now())
+		}
+		if admitErr.Code == "plan_slow_lane_paced" {
+			reportedS := setUnlimitedPacedHeaders(w.Header(), admitErr.RetryAfter, s.now())
+			s.logUnlimitedPacedRefusal(r, subject.AccountID, reqID, modelCfg.ID, "ehbp", "http_429", admitErr.RetryAfter, reportedS, unlimitedPaceTrace{})
+		}
 		demand.markGatewayFailure(admitErr.Status, admitErr.Code)
 		writeError(w, admitErr.Status, admitErr.Type, admitErr.Code, admitErr.Message)
 		return
+	}
+	if admitResp.MaxOutputTokens > 0 && admitResp.MaxOutputTokens < effectiveMaxTokens {
+		effectiveMaxTokens = admitResp.MaxOutputTokens
+		demand.setAttemptedTokens(promptBound, effectiveMaxTokens)
 	}
 	untrack := s.trackRoutedHold(admitResp.HoldID)
 	defer untrack()
@@ -620,6 +728,26 @@ func (s *Server) handleEHBPTEERequest(
 			CompletionTokens:   compTok,
 			UseBound:           useBound,
 			SettleReason:       reason,
+		}
+		closeRec := journal.Record{
+			AccountID:                       subject.AccountID,
+			RequestID:                       reqID,
+			WrittenAtUnixMS:                 s.now().UTC().UnixMilli(),
+			RoutedHoldID:                    admitResp.HoldID,
+			RoutedPromptCacheHitRatePerMtok: ptrInt64(admitResp.PromptCacheHitRatePerMtok),
+			RoutedCachedPromptTokens:        cachedTok,
+			PromptTokens:                    promptTok,
+			CompletionTokens:                compTok,
+			RoutedUseBound:                  useBound,
+			RoutedSettleReason:              reason,
+			RoutedModel:                     modelCfg.ID,
+			RoutedFunding:                   admitResp.Funding,
+			RoutedDay:                       admitResp.Day,
+		}
+		if admitResp.Offline {
+			// Sent by recovery after the late admit.
+			s.journalOfflineRoutedClose(closeRec)
+			return
 		}
 		var cErr *routedBillingHTTPError
 		for attempt, delay := range []time.Duration{0, 150 * time.Millisecond, 400 * time.Millisecond} {
@@ -657,6 +785,13 @@ func (s *Server) handleEHBPTEERequest(
 		_ = cErr
 	}
 
+	if admitResp.UnlimitedApplied {
+		closeHold(0, 0, false, "unlimited_unsupported_on_ehbp")
+		demand.markGatewayFailure(http.StatusServiceUnavailable, "unlimited_capacity_unavailable")
+		writeError(w, http.StatusServiceUnavailable, "server_error", "unlimited_capacity_unavailable", "Unlimited plan is not available on this route")
+		return
+	}
+
 	if err := s.journal.WriteEffect(journal.Record{
 		Version:            journal.RecordVersion,
 		Kind:               journal.KindEffect,
@@ -677,12 +812,18 @@ func (s *Server) handleEHBPTEERequest(
 	}
 
 	timeout := time.Duration(max(s.routerBackend.cfg.TimeoutSeconds, 1)) * time.Second
-	upBudget := s.cfg.NonStreamRequestTimeout()
+	upBudget := p.NonStreamRequestTimeout()
 	if timeout > upBudget {
 		upBudget = timeout
 	}
+	var httpClient *http.Client
 	if streamHint {
-		upBudget = s.effectiveRoutedStreamBudget(subject.AccountID, modelCfg.ID, upBudget, effectiveMaxTokens, promptBound, false)
+		if s.routerBackend != nil {
+			httpClient = s.routerBackend.client
+		}
+		upBudget = s.effectiveRoutedStreamBudgetWithPolicy(subject.AccountID, modelCfg.ID, upBudget, effectiveMaxTokens, promptBound, false, p)
+	} else if s.routerBackend != nil {
+		httpClient = s.routerBackend.clientForNonStreamHeader(upBudget + 30*time.Second)
 	}
 	upCtx, upCancel := context.WithTimeout(r.Context(), upBudget)
 	defer upCancel()
@@ -698,7 +839,7 @@ func (s *Server) handleEHBPTEERequest(
 		writeError(w, status, errType, errCode, msg)
 	}
 	var wroteRequest atomic.Bool
-	resp, err := s.forwardEHBPToTEE(upCtx, r, modelCfg, family, effectiveMaxTokens, encBody, &wroteRequest, ehbpCacheScopeFor(s, modelCfg, subject))
+	resp, err := s.forwardEHBPToTEEWithClient(upCtx, httpClient, r, modelCfg, family, effectiveMaxTokens, encBody, &wroteRequest, ehbpCacheScopeFor(s, modelCfg, subject))
 	if err != nil {
 		if r.Context().Err() != nil {
 			closeHold(0, 0, wroteRequest.Load(), "client_disconnect")
@@ -747,13 +888,25 @@ func (s *Server) handleEHBPTEERequest(
 				return
 			}
 		}
-		status, errType, errCode, msg := scrubRoutedUpstreamError(resp.StatusCode)
+		if resp.StatusCode == http.StatusRequestEntityTooLarge && teeRouterErrorCode(rawErr) == teeUpstreamResponseTooLarge {
+			writeTEEError(http.StatusRequestEntityTooLarge, "invalid_request_error", teeUpstreamResponseTooLarge, "Inference response exceeded the size limit; lower max_tokens or logprobs")
+			return
+		}
+		status, errType, errCode, msg := scrubRoutedUpstreamErrorWithBody(resp.StatusCode, rawErr)
 		writeTEEError(status, errType, errCode, msg)
 		return
 	}
 
 	s.routerBackend.recordSuccess(endpoint)
 	copyEHBPBuyerResponseHeaders(w.Header(), resp.Header, "proxy", streamHint)
+	// The TEE route is always the proxy boundary: an upstream "provider"
+	// value would contradict X-Malibu-TEE.
+	w.Header().Set(ehbpBoundaryHeader, "proxy")
+	upstreamDigest, upstreamAttested := upstreamAttestedFromTEERouter(resp.Header)
+	w.Header().Set(malibuTEEHeader, malibuTEEHeaderValueFor(true, upstreamAttested))
+	if upstreamAttested {
+		w.Header().Set(teeRouterUpstreamEvidenceHeader, upstreamDigest)
+	}
 	if tier := trustTierFromContext(r.Context()); trustTierRequiresRoutedTier(tier) {
 		w.Header().Set(malibuTrustHeader, tier)
 	}
@@ -804,7 +957,24 @@ func (s *Server) forwardEHBPToTEE(
 	wroteRequest *atomic.Bool,
 	cacheScope string,
 ) (*http.Response, error) {
-	httpClient := s.routerBackend.client
+	var httpClient *http.Client
+	if s.routerBackend != nil {
+		httpClient = s.routerBackend.client
+	}
+	return s.forwardEHBPToTEEWithClient(ctx, httpClient, inbound, modelCfg, family, effectiveMaxTokens, encBody, wroteRequest, cacheScope)
+}
+
+func (s *Server) forwardEHBPToTEEWithClient(
+	ctx context.Context,
+	httpClient *http.Client,
+	inbound *http.Request,
+	modelCfg config.RouterBackendModelConfig,
+	family string,
+	effectiveMaxTokens int64,
+	encBody []byte,
+	wroteRequest *atomic.Bool,
+	cacheScope string,
+) (*http.Response, error) {
 	if httpClient == nil {
 		httpClient = s.ehbpNoRedirectClient()
 	}
@@ -827,7 +997,7 @@ func (s *Server) forwardEHBPToTEE(
 	}
 	upReq.Header.Set("Content-Type", "application/octet-stream")
 	upReq.Header.Set(ehbp.EncapsulatedKeyHeader, strings.TrimSpace(inbound.Header.Get(ehbp.EncapsulatedKeyHeader)))
-	upReq.Header.Set(ehbpExpectedModelHdr, modelCfg.ID)
+	upReq.Header.Set(ehbpExpectedModelHdr, s.ehbpExpectedModelName(inbound, modelCfg))
 	if modelCfg.UpstreamID != "" {
 		upReq.Header.Set(ehbpUpstreamModelHdr, modelCfg.UpstreamID)
 	}
@@ -859,6 +1029,7 @@ func (s *Server) handleEHBPCoordinatorRequest(
 	r *http.Request,
 	upCtx context.Context,
 	deadlines *requestDeadlines,
+	p *RuntimePolicy,
 	authn authResult,
 	subject usageSubject,
 	dailyQuota int64,
@@ -871,7 +1042,10 @@ func (s *Server) handleEHBPCoordinatorRequest(
 	timing *gatewayPhaseTiming,
 	demand *demandTelemetryState,
 ) {
-	maxTokens := s.cfg.Limits.MaxOutputTokensForModel(model)
+	if p == nil {
+		p = s.policy()
+	}
+	maxTokens := p.Limits.MaxOutputTokensForModel(model)
 	if maxAllowed > 0 && maxAllowed < maxTokens {
 		maxTokens = maxAllowed
 	}
@@ -889,7 +1063,7 @@ func (s *Server) handleEHBPCoordinatorRequest(
 	promptEstimate := max(int64(len(encBody)/4), 256)
 	demand.setAttemptedTokens(promptEstimate, maxTokens)
 
-	requestBound := s.effectiveStreamCeilingForAccount(subject.AccountID, model, maxTokens, promptEstimate, false)
+	requestBound := s.effectiveStreamCeilingForAccountWithPolicy(subject.AccountID, model, maxTokens, promptEstimate, false, p)
 	deadlines.armCeiling(requestBound)
 
 	// Reserve against the same prompt-token upper bound the coordinator enforces
@@ -897,11 +1071,11 @@ func (s *Server) handleEHBPCoordinatorRequest(
 	// can never settle past the wallet/allowance reservation.
 	promptUpperBound := max(int64(len(encBody)/2), 512)
 	reservationTokens := promptUpperBound + maxTokens
-	concurrencyLimit := s.concurrencyLimitForModel(subject.AccountID, model)
+	concurrencyLimit := s.concurrencyLimitForModelWithPolicy(subject.AccountID, model, p)
 	if authn.Demo {
-		concurrencyLimit = s.cfg.Quotas.DemoConcurrency
+		concurrencyLimit = p.Quotas.DemoConcurrency
 	}
-	releaseModelSlot, slotErr := s.acquireModelSlotFor(upCtx, model, subject.AccountID, concurrencyLimit, subject.PrepaidAccount && dailyQuota == 0, authn.WalletSession != nil)
+	releaseModelSlot, slotErr := s.acquireModelSlotForWithPolicy(upCtx, model, subject.AccountID, concurrencyLimit, subject.PrepaidAccount && dailyQuota == 0, authn.WalletSession != nil, p)
 	if slotErr != nil {
 		if r.Context().Err() != nil {
 			return
@@ -919,7 +1093,7 @@ func (s *Server) handleEHBPCoordinatorRequest(
 
 	subject.ReservationCreatedAt = s.now().UTC()
 	window := subject.ReservationCreatedAt.Format("2006-01-02")
-	reservationMaxAge := time.Duration(s.cfg.Quotas.ReservationMaxAgeHours) * time.Hour
+	reservationMaxAge := time.Duration(p.Quotas.ReservationMaxAgeHours) * time.Hour
 
 	var decision storage.QuotaDecision
 	var sessionDecision storage.WalletSessionAdmissionDecision
@@ -946,6 +1120,14 @@ func (s *Server) handleEHBPCoordinatorRequest(
 		writeQuotaExhausted(w, decision)
 		return
 	}
+	if errors.Is(err, storage.ErrReservationExists) {
+		// The id already has a quota reservation (in flight or finished): the
+		// same 409 the plaintext chat path answers. The row is not this
+		// request's, so nothing is refunded.
+		demand.markGatewayFailure(http.StatusConflict, "duplicate_request_id")
+		writeError(w, http.StatusConflict, "invalid_request_error", "duplicate_request_id", "Request ID already has an active quota reservation")
+		return
+	}
 	if err != nil {
 		if decision.Admitted {
 			_ = s.refundWalletAwareReservation(subject, requestID(r))
@@ -954,6 +1136,14 @@ func (s *Server) handleEHBPCoordinatorRequest(
 		return
 	}
 	setRateLimitHeaders(w, decision.LimitTokens, decision.RemainingTokens, decision.ResetUnix)
+	if s.routedRequestInFlight(subject.AccountID, requestID(r)) {
+		// A routed dispatch holds this id (#215): refund this request's
+		// own hold.
+		_ = s.refundWalletAwareReservation(subject, requestID(r))
+		demand.markGatewayFailure(http.StatusConflict, "duplicate_request_id")
+		writeError(w, http.StatusConflict, "invalid_request_error", "duplicate_request_id", "Request ID already has an active quota reservation")
+		return
+	}
 
 	concurrencyDecision, concurrencyErr := s.store.AcquireConcurrency(r.Context(), storage.ConcurrencyRequest{
 		AccountID: subject.AccountID, RequestID: requestID(r), Limit: concurrencyLimit,
@@ -965,6 +1155,11 @@ func (s *Server) handleEHBPCoordinatorRequest(
 			demand.setFunnelFailureCode("account_concurrency_exceeded")
 			setConcurrencyRateLimitHeaders(w, concurrencyLimit, 0, concurrencyRetryAfterSeconds, s.now())
 			writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "account_concurrency_exceeded", "Account concurrency limit exceeded")
+			return
+		}
+		if errors.Is(concurrencyErr, storage.ErrRequestIDAlreadySettled) {
+			demand.markGatewayFailure(http.StatusConflict, "duplicate_request_id")
+			writeDuplicateSettledRequestID(w)
 			return
 		}
 		writeError(w, http.StatusInternalServerError, "server_error", "concurrency_reservation_failed", "Could not reserve concurrency")
@@ -1024,7 +1219,7 @@ func (s *Server) handleEHBPCoordinatorRequest(
 	}
 
 	timing.markCoordinatorStart(s.now())
-	resp, _, priorProviderDispatch, err := s.doCoordinatorChatWithRetry(upCtx, r, subject.AccountID, buildUpReq)
+	resp, _, priorProviderDispatch, err := s.doCoordinatorChatWithRetryWithPolicy(upCtx, r, subject.AccountID, buildUpReq, p)
 	demand.markCoordinatorResponse(resp)
 	if authn.WalletSession != nil && err == nil && resp != nil {
 		if markErr := s.store.MarkWalletSessionDispatched(context.Background(), authn.WalletSession.Session.SessionID, requestID(r), s.now().UTC()); markErr != nil {
@@ -1043,7 +1238,7 @@ func (s *Server) handleEHBPCoordinatorRequest(
 	if err != nil {
 		_ = s.refundWalletAwareReservation(subject, requestID(r))
 		demand.markGatewayFailure(http.StatusServiceUnavailable, "coordinator_unavailable")
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "coordinator_unavailable", "Coordinator unavailable")
+		writeServiceUnavailable(w, r, writeError)
 		return
 	}
 	defer resp.Body.Close()

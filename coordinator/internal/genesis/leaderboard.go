@@ -301,11 +301,11 @@ type providerCandidate struct {
 
 // Compute builds a fresh anonymized Season 1 Genesis leaderboard snapshot.
 func Compute(ctx context.Context, cfg Config) (*LeaderboardPayload, error) {
-	payload, _, _, err := computeWithSnapshots(ctx, cfg)
+	payload, _, _, err := computeWithSnapshots(ctx, cfg, nil)
 	return payload, err
 }
 
-func computeWithSnapshots(ctx context.Context, cfg Config) (*LeaderboardPayload, []SnapshotEntry, time.Time, error) {
+func computeWithSnapshots(ctx context.Context, cfg Config, creditCache *billing.GenesisPaidCreditsCache) (*LeaderboardPayload, []SnapshotEntry, time.Time, error) {
 	now := time.Now().UTC()
 	if cfg.Now != nil {
 		now = cfg.Now().UTC()
@@ -474,7 +474,13 @@ func computeWithSnapshots(ctx context.Context, cfg Config) (*LeaderboardPayload,
 	// Query strictly paid, non-self-dealing, attempt-deduplicated verified credits
 	// via canonical billing owner (ADR-002) over the read-only SQLite pool.
 	if cfg.ReadDB != nil {
-		rows, err := billing.QueryGenesisPaidCredits(ctx, cfg.ReadDB, cfg.SeasonStart)
+		var rows []billing.GenesisPaidCreditRow
+		var err error
+		if creditCache != nil {
+			rows, err = creditCache.Query(ctx, cfg.ReadDB, cfg.SeasonStart)
+		} else {
+			rows, err = billing.QueryGenesisPaidCredits(ctx, cfg.ReadDB, cfg.SeasonStart)
+		}
 		if err != nil {
 			return nil, nil, now, fmt.Errorf("genesis query paid credits: %w", err)
 		}
@@ -1367,19 +1373,40 @@ SELECT provider_id,
 	return rows.Err()
 }
 
-func loadIdentityRuntimeSources(ctx context.Context, db *sql.DB, candidates map[string]*providerCandidate) error {
-	for pid, c := range candidates {
-		if strings.TrimSpace(c.runtimeSource) != "" {
-			continue
-		}
-		var rs string
-		err := db.QueryRowContext(ctx, `
+// identityRuntimeSourceSQL reads a provider's newest recorded runtime_source.
+// Its COALESCE term matches the WHERE of the billing schema's partial index
+// idx_lpis_provider_runtime_source, so SQLite answers it with one seek
+// instead of sorting every identity row of the provider (pinned by
+// TestIdentityRuntimeSourceQueryUsesPartialIndex).
+const identityRuntimeSourceSQL = `
 SELECT runtime_source
   FROM ledger_provider_identity_snapshots
  WHERE provider_id = ?
    AND COALESCE(runtime_source, '') != ''
  ORDER BY id DESC
- LIMIT 1`, pid).Scan(&rs)
+ LIMIT 1`
+
+func loadIdentityRuntimeSources(ctx context.Context, db *sql.DB, candidates map[string]*providerCandidate) error {
+	// One compiled statement for every candidate of this refresh, prepared
+	// only once a candidate needs it.
+	var stmt *sql.Stmt
+	defer func() {
+		if stmt != nil {
+			_ = stmt.Close()
+		}
+	}()
+	for pid, c := range candidates {
+		if strings.TrimSpace(c.runtimeSource) != "" {
+			continue
+		}
+		if stmt == nil {
+			var err error
+			if stmt, err = db.PrepareContext(ctx, identityRuntimeSourceSQL); err != nil {
+				return err
+			}
+		}
+		var rs string
+		err := stmt.QueryRowContext(ctx, pid).Scan(&rs)
 		if errors.Is(err, sql.ErrNoRows) {
 			continue
 		}

@@ -90,11 +90,11 @@ func MeasuredBalancedScores(candidates []pool.Provider, w Weights) map[string]fl
 
 // ReorderMeasured applies SPEC-002-R005 routed throughput to the
 // objective-sorted candidates: inside each block whose non-throughput
-// objective keys are equal (default: slots_free; accurate: model_params_b;
-// fast and balanced: the whole list), the decode-fresh candidates are
-// reordered by routed throughput among the positions they already hold.
-// Unmeasured candidates keep their positions, and with fewer than two
-// decode-fresh candidates in a block nothing moves. balanced reorders by
+// objective keys are equal (accurate: model_params_b; default, fast and
+// balanced: the whole list), the decode-fresh candidates are reordered by
+// routed throughput among the positions they already hold. Unmeasured
+// candidates keep their positions, and with fewer than two decode-fresh
+// candidates in a block nothing moves. balanced reorders by
 // MeasuredBalancedScores, which the caller passes in w.MeasuredBalanced.
 func ReorderMeasured(candidates []pool.Provider, objective Objective, w Weights) {
 	if len(w.Measured) < 2 {
@@ -102,12 +102,10 @@ func ReorderMeasured(candidates []pool.Provider, objective Objective, w Weights)
 	}
 	sameBlock := func(a, b pool.Provider) bool {
 		switch objective {
-		case ObjectiveFast, ObjectiveBalanced:
-			return true
 		case ObjectiveAccurate:
-			return a.ModelParamsB == b.ModelParamsB
+			return a.ModelParamsB == b.ModelParamsB && QuantizationPrecisionRank(a) == QuantizationPrecisionRank(b)
 		default:
-			return a.SlotsFree == b.SlotsFree
+			return true
 		}
 	}
 	key := func(p pool.Provider) float64 {
@@ -134,6 +132,9 @@ func ReorderMeasured(candidates []pool.Provider, objective Objective, w Weights)
 			sort.SliceStable(fresh, func(i, j int) bool {
 				ki, kj := key(fresh[i]), key(fresh[j])
 				if ki == kj {
+					if objective == ObjectiveDefault || objective == "" {
+						return fresh[i].SlotsFree > fresh[j].SlotsFree
+					}
 					return fresh[i].SlotsFree < fresh[j].SlotsFree
 				}
 				return ki > kj

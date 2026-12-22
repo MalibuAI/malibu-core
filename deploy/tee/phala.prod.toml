@@ -28,4 +28,6 @@ ports = [
   { port = 8080, pp = true },
   # dstack guest agent: public attestation info (compose_hash, TCB). No PROXY.
   { port = 8090 },
+  # Mutual-TLS peer replication port (<instance-id>-9444s passthrough). No PROXY.
+  { port = 9444 },
 ]

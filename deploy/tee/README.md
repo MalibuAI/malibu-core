@@ -53,6 +53,64 @@ client --TLS--> Phala gateway --PROXY v2 + plain HTTP--> caddy :8080 (published,
 - `proxy.trusted_cidrs` is exactly Caddy's fixed address. Caddy runs as uid
   65532.
 
+### Start and stop order (readiness gate)
+
+- **Start.** Caddy waits until the gateway answers `/healthz` on
+  `172.30.250.3:9443`, which it does once it listens and its database answers.
+  Then it execs `caddy run`. Until then nothing listens on the published port.
+  The wait uses `/healthz` because the pinned gateway image may predate
+  `/readyz`.
+  - With two replicas of the app, the Phala gateway races connects across
+    them, so a booting or standby CVM that is not listening never receives a
+    connection.
+- **Stop.** Caddy depends on the gateway, so compose stops Caddy first:
+  1. Caddy's listener closes at once, and new connections go to another
+     replica.
+  2. `grace_period 60s` lets requests already in flight finish through the
+     gateway, which is still running.
+  3. Then the gateway gets SIGTERM and runs its own drain.
+  Each service stays inside its own `stop_grace_period: 75s`.
+- The gateway depends on tee-router, so tee-router stops last. It keeps
+  serving sealed requests until the gateway has exited.
+- `scripts/check_tee_compose.py` pins the wait command, both dependencies and
+  the grace period in both compose files.
+
+Limits of the gate:
+
+- **Published ports.** Docker publishes the ports as soon as the container
+  starts, even while Caddy is still waiting. This was measured with two
+  replicas of a test app:
+  - the Phala gateway's connect race skipped the replica whose port was
+    published with nothing listening, refusing no requests;
+  - traffic spread across both replicas only once its process listened.
+- **Stop order.** The order holds when the platform stops the app through
+  compose, which is what an in-place update (`phala deploy --cvm-id`) does.
+  Measured:
+  - the front container got SIGTERM first;
+  - the container behind it got SIGTERM only after the front had exited;
+  - the platform waited longer than the 75 s stop grace before killing.
+- **`phala cvms stop` is a power-off.** It sends no SIGTERM to any container:
+  there is no drain and no stop order, and in-flight requests are cut when the
+  VM goes down. Never use it to take a serving CVM out of rotation.
+- **Stop time.** The worst-case ordered stop is Caddy's 60 s, then the
+  gateway's drain. Caddy closes a request still running at 60 s. WebSockets
+  (`/ws/provider`) close when Caddy stops, and providers reconnect.
+- **tee-router must start.** The gateway waits for the tee-router container
+  to start, so if compose cannot start tee-router at all, the gateway and
+  Caddy stay down too. A tee-router that starts and later crashes does not
+  block them.
+- **Boot only.** If the gateway crashes after Caddy has started, Caddy keeps
+  listening and answers 502 until the gateway is back.
+- **Routes outside the gateway.** `/ws/provider`, `/_relay/*` and
+  `/v1/stats/router.json` go straight upstream, but they also wait for the
+  gateway. A gateway that cannot boot keeps them down on that CVM.
+- **tee-router readiness is not checked.** Caddy cannot reach tee-router's
+  loopback listener. Sealed requests can fail for the few seconds tee-router
+  needs to start after the gateway is up.
+- **The wait has no limit and logs nothing** (logging driver `none`). A
+  gateway that never becomes healthy shows up only as a CVM that refuses
+  connections.
+
 ### Shared network namespace (`netns`)
 
 `validateRouterBackendURL` (`gateway/internal/config/config.go`) accepts
@@ -99,7 +157,8 @@ and platform fields.
   These endpoints are configured per deployment through encrypted env vars.
 - **The `tee` boundary.** tee-router decrypts EHBP requests inside the CVM
   and forwards them over TLS to `TEE_ROUTER_UPSTREAM_URL`, an env-configured
-  endpoint outside the CVM. The `tee` boundary covers EHBP decryption inside
+  endpoint outside the CVM. (The prepared attested-upstream mode replaces this
+  with a verified backend; see "Attested upstream" below.) The `tee` boundary covers EHBP decryption inside
   the CVM (pending decision-log entry in `docs/decision-log.md`).
 - The rendered `gateway.yaml` / `Caddyfile`: config-init derives them from
   the measured templates. Endpoint and model values must be a single line and
@@ -246,6 +305,7 @@ The policy is stored in `app-compose.json`, so it is measured. Deploy from
 `deploy/tee`:
 
 ```bash
+python3 check_env_file.py docker-compose.prod.yaml <env-file>   # first: every required name set
 phala deploy --pre-launch-script pre-launch.sh       # new CVM
 phala deploy --pre-launch-script pre-launch.sh --cvm-id <vm-uuid>   # update
 ```
@@ -419,6 +479,23 @@ changes, and step 3 of "Verifying a deployment").
 - *Compose-only changes* (Caddyfile, gateway config, hardening): the merge
   gate re-proves the existing pins by rebuilding their source commit. A new
   compose_hash needs authorization ("Known limits").
+- *Prod file changes*: `docker-compose.prod.yaml` is pinned whole by
+  `PROD_CANONICAL_SHA256` in `scripts/check_tee_compose.py`, over the parsed
+  file with only these fields masked: the gateway and db-import digests and
+  the tee-router image (equal to staging's), the tee-router environment
+  (equal to staging's in plain mode, an exact set in attested mode), its
+  memory limit (attested only), config-init's copies of the two templates
+  (equal to the anchors), the pin state, and in attested mode the
+  sealed-only lines of the gateway template. Quoted values must fit on one
+  line, and the ZDR proof line must hold exactly the parsed value. Comments
+  and YAML-equivalent spellings are not hashed. In attested mode the policy
+  hash, the attested image digest, the proof and the overlay commit are
+  checked for form, not pinned: a reviewer compares them with the private
+  build and the policy. Any other change (a Caddyfile route, the config-init script, a new
+  gateway secret, a mount) fails `tee-compose-check` until the same PR sets
+  the new value from `python3 scripts/check_tee_compose.py --print-expected
+  prod-hash`. A repin does not change it. A new gateway secret also goes into
+  `.env.prod` and `allowed_envs`.
 - *Seccomp profile changes*: `security/confinement/gateway-tee.seccomp.json`
   is embedded in `pre-launch.sh` and hashed into the compose file
   (`TEE_ROUTER_CONFINEMENT_HASH`), so the PR changes the compose file too and
@@ -567,8 +644,11 @@ All four steps are required; each proves one link of the chain.
    `tcb_info.event_log` into RTMR3 and confirm it equals the quoted RTMR3;
    confirm the `compose-hash` event equals the value from step 2; pin MRTD /
    RTMR0-3 with `macprovider-verify tee` (`expected_rtmr3`, …).
-   `macprovider-verify tee` verifies the quote and pins RTMRs. It does not
-   replay the event log itself. Run it with `--url` set to the public
+   `macprovider-verify tee` verifies the quote and pins RTMRs. With
+   `--require-app-identity` it also replays the event log and pins the
+   image registers, app-id and KMS key-provider id
+   (`sdk/reference/APP-IDENTITY.md`); it does not compare or print the
+   `compose-hash`, so the check against step 2 above stays manual. Run it with `--url` set to the public
    gateway: it reads `/.well-known/hpke-keys` and `/v1/ehbp/attestation`
    from that one URL (give the bare origin: the CLI appends the paths, so a
    query string in `--url` does not work), and the gateway passes both
@@ -579,6 +659,276 @@ All four steps are required; each proves one link of the chain.
 
 Recommended repository setting: squash-only merges into `main`, so that the
 first-parent chain is exactly the sequence of reviewed PRs.
+
+## Publishing reference values
+
+`sdk/reference/malibu-tee-reference.json` holds the values buyers pin with
+`MALIBU_TEE_IMAGE_PINS` and `MALIBU_TEE_APP_IDENTITY` (rule:
+`sdk/reference/APP-IDENTITY.md`). An ordinary release (a new `compose_hash`)
+changes none of them. Update them when one of these changes:
+
+- **dstack OS image** (MRTD, RTMR0-2), e.g. a Phala image upgrade;
+- **app-id**: a new app, not an upgrade of the existing CVM;
+- **KMS** (key-provider id): also changes `kms-key-provider-id.txt`.
+
+Steps, before buyers depend on the new values:
+
+1. Read the new values from a CVM already on the new image, app or KMS:
+   `malibu verify --url <origin> --json` prints `measurements` and
+   `eventLog.appId` / `eventLog.keyProviderId`. That is trust on first use:
+   before committing new image values, check MRTD and RTMR0-2 against the
+   measurements dstack / Phala publish for that OS image release (for example
+   computed with `dstack-mr` from the published image), and the key-provider
+   id against `kms-key-provider-id.txt` review.
+2. In one PR, update the reference file, the SDK and verifier constants
+   (`sdk/js/src/attestation.ts`, `sdk/python/src/malibu_sdk/attestation.py`,
+   `verify/internal/tee`) and, for a KMS change, `kms-key-provider-id.txt`.
+   The parity tests in each package fail until all of them agree.
+3. Rebuild the shared corpus from a fresh capture of the new endpoint:
+   `python3 sdk/reference/build_corpus.py <bundle.json> <hpke-keys> <now-ms>`
+   (the public `/v1/ehbp/attestation` body and `/.well-known/hpke-keys`).
+4. Update the reference values on malibu.tech/verify (MalibuAI/malibu,
+   `verify/index.html` and `network/index.html`).
+5. Release the SDKs and `malibu-verify`. Releases with the old values fail
+   `--require-app-identity` / `MALIBU_TEE_APP_IDENTITY` against the new CVM,
+   so announce the change with the release.
+
+## Attested upstream (prod; prepared, not active)
+
+In attested-upstream mode (SPEC-054-R010), tee-router does not forward to an
+unmeasured `TEE_ROUTER_UPSTREAM_URL`. It verifies the inference backend's own
+TEE before every use and encrypts each request to the verified instance. The
+backend adapter is not in this repository: it is compiled into a privately
+built tee-router image. Neither compose file uses this mode yet. The checkers
+accept it only for `docker-compose.prod.yaml`, and only in full:
+
+- **tee-router image:** `ghcr.io/malibuai/malibu-core-tee-router-attested@sha256:<digest>`,
+  as the first lines of the tee-router service, directly below
+  `# attested-core-commit: <40 hex>` and `# attested-overlay-commit: <40 hex>`.
+  Each of these three strings appears exactly once in the file.
+  - The core commit is the malibu-core commit the image was built from. It
+    must equal the gateway's `image-source-commit`: both images come from one
+    reviewed commit, so the gateway that enforces `tee_sealed_only` is the one
+    deployed. `verify_app_compose.py` also requires that commit to contain
+    `gateway/internal/attestedupstream`.
+  - The overlay commit is the private adapter commit.
+  - The package stays private. Parity with the staging file covers the
+    gateway pins only.
+  - `TEE_ROUTER_BINARY_ZDR_PROOF_SHA256` is the proof of the attested binary,
+    from the private build. It must differ from the public tee-router's.
+- **tee-router environment, exactly:**
+  - the usual literals and hashes;
+  - `TEE_ROUTER_UPSTREAM_POLICY_SHA256: "<64 hex>"` (quoted) and
+    `TEE_ROUTER_REQUIRE_ATTESTED_UPSTREAM: "true"`, both literals and so
+    measured;
+  - `TEE_ROUTER_UPSTREAM_POLICY_B64`, `TEE_ROUTER_UPSTREAM_API_KEY` and
+    `TEE_ROUTER_INBOUND_TOKEN`, as required references;
+  - `GOMEMLIMIT`.
+
+  There is no `TEE_ROUTER_UPSTREAM_URL`. tee-router refuses to start unless
+  the delivered policy hashes to the literal. Like staging, the prod services
+  may set only the allowed compose keys; tee-router never gets `command`,
+  `entrypoint` or `env_file`. In both modes the rest of the prod file must
+  match `PROD_CANONICAL_SHA256` (see "Prod file changes"); in attested mode
+  the hash masks only the `ehbp: tee_sealed_only: true` lines of the gateway
+  template. References name their own key, and double-quoted values carry no
+  backslash escapes.
+- **Memory:** `mem_limit` on tee-router, with `GOMEMLIMIT` at most 90 % of it.
+- **Gateway:** `features.ehbp.tee_sealed_only: true` in the gateway template,
+  so a `-tee` model is served only sealed. The checker refuses that flag
+  without the attested tee-router.
+- **Registry login:**
+  - `pre-launch.sh` may carry the registry-login block
+    (`check_tee_compose.py --print-expected pre-launch-registry-login`) only
+    while the prod file is in this mode.
+  - The block logs in to `ghcr.io` with the encrypted
+    `DSTACK_DOCKER_REGISTRY`, `DSTACK_DOCKER_USERNAME` and
+    `DSTACK_DOCKER_PASSWORD`, then unsets them. Use a token of a dedicated
+    machine account that can read only this package: a classic token with
+    `read:packages` reads every private package its account can see. `docker
+    login` keeps the token in the CVM's Docker credential store.
+  - A failed login is only a warning: an image already on the CVM still
+    starts, and a missing one fails at pull time.
+  - `verify_app_compose.py --target prod` allows those three names in
+    `allowed_envs` only with that block and an attested prod file. No compose
+    service may reference them.
+  - The token's lifetime bounds how long the CVM can pull: note its expiry,
+    and rotate it in the encrypted env before then.
+
+Measured: the policy hash, the image digest and both commits. Not measured:
+the policy bytes, the backend credential and the registry token, which are
+all encrypted env values. Whoever holds the policy bytes checks them against
+the hash. The tee-router image is not publicly reproducible: anyone with read
+access to the adapter repository can rebuild it with its `build.sh` and
+compare the digest. For an attested prod file, "Verifying a deployment"
+differs:
+- prod's gateway pins, not its tee-router pins, equal staging's;
+- `check-public` covers the gateway only.
+
+Before the cutover:
+
+1. Run the adapter's live check against the backend. If no instance passes
+   the policy, every sealed request would fail with
+   `upstream_attestation_failed`.
+2. List the callers that send plaintext or use `/v1/responses` or
+   `/v1/messages` with a `-tee` model, and move them. After the cutover:
+   - a `-tee` model is served only sealed, and only on `/v1/chat/completions`;
+   - other routes get 400 `enclave_cache_route_unsupported`;
+   - plaintext gets 400 `ehbp_required`;
+   - models outside the policy get `model_not_allowed`.
+3. Rehearse the cutover branch's prod compose on a throwaway CVM with
+   neutralized env values. This first proves the registry login (dstack must
+   pass the encrypted values to the pre-launch script), the private pull,
+   the policy-hash match, the memory limits and the adapter under the
+   seccomp profile.
+4. Pull the private image once with the read-only token.
+
+Cutover, in one PR:
+- repin staging and prod to a main commit that has
+  `gateway/internal/attestedupstream` (the current pin predates it), and
+  build and push the private image from that same commit;
+- write the policy and its hash;
+- switch the prod tee-router block and the gateway flag as above;
+- regenerate `pre-launch.sh` with the login block.
+
+Then deploy prod with the new encrypted values: add
+`TEE_ROUTER_UPSTREAM_POLICY_B64` and the three registry values, and remove
+`TEE_ROUTER_UPSTREAM_URL`. `pre-launch.sh` is shared, so staging's
+`compose_hash` changes too: authorize and redeploy staging as well, or its
+verification fails until then.
+
+Rollback is a new PR, not a toggle: the flag and the policy are measured. Revert
+the prod file and `pre-launch.sh` to the plain form, whose tee-router pins
+must again equal staging's. Reverting `pre-launch.sh` changes staging's
+`compose_hash` again, so staging is authorized and redeployed too. Prepare the
+rollback branch, and authorize its `compose_hash`, before the cutover: a
+rollback goes through the full image CI, and sealed `-tee` requests fail
+until it is live. Restore `TEE_ROUTER_UPSTREAM_URL` and drop the
+policy and registry values from the encrypted env. Otherwise `compose up`
+refuses the missing required reference, or `allowed_envs` no longer
+verifies.
+
+After the cutover:
+- **Every gateway repin**, staging included, needs a new private tee-router
+  image built from the new commit: the attested core commit must equal the
+  gateway's source commit. Someone with access to the adapter repository
+  rebuilds it (rebasing the overlay if tee-router changed), pushes it, and
+  puts the new digest, overlay commit and ZDR proof into the prod block in the
+  same PR. Such PRs always run the full CI: the pin-only fast path does not
+  match the attested layout.
+- **A backend measurement change** (a new TEE build on the backend) needs a
+  new policy: a PR with the new `TEE_ROUTER_UPSTREAM_POLICY_SHA256` and a
+  redeploy with the new `TEE_ROUTER_UPSTREAM_POLICY_B64`. Until then
+  instances on the new build fail verification.
+
+## Replicated primary, standby promotion and upgrades
+
+Production (`docker-compose.prod.yaml`) and standby (`docker-compose.standby.yaml`)
+share the same explicit Docker volume names (`malibu-tee-prod_gateway-data` and
+`malibu-tee-prod_caddy-data-v2`) so a promoted standby reuses its replicated
+databases and C1 TLS storage directly under the production compose file.
+
+- **Non-root Caddy and C1 ownership:** Both prod and standby run Caddy as
+  `65532:65532` with `XDG_DATA_HOME: /var/lib/malibu-caddy-data` seeded from
+  `Dockerfile.gateway` (`0700` dirs, `0600` cert/key files). In prod, Caddy
+  binds internal `https_port 8443` (with explicit `alt_tlsalpn_port 8443` in
+  `issuer acme`) and `:8080` while Docker publishes `"443:8443"` and
+  `"8080:8080"`, keeping external TLS-ALPN-01 and `phala.prod.toml` unchanged.
+  `config-init` writes the `caddy-mtls` client cert/key with mode `0444` so
+  non-root Caddy (its sole runtime consumer, mounted read-only) can read them
+  without adding `CAP_CHOWN`. Note: on the first deploy of this compose to an
+  existing single-CVM prod deployment, `malibu-tee-prod_caddy-data-v2` starts
+  empty (replacing the old root-owned `malibu-tee-prod_caddy-data` volume), so
+  Caddy issues a fresh ACME certificate once on boot (brief `:443` gap; counts
+  toward Let's Encrypt rate limits), and `gateway` logs a one-time
+  `new database identity` message as it initializes `.replica-source`.
+- **In-enclave peer key:** Both prod and standby derive the peer mTLS Ed25519
+  seed from the dstack guest agent via the one-shot `peer-key-init` service
+  into a `tmpfs` volume (`peer-key:/run/malibu-peer:ro`, pinned alive by
+  `netns`). Env-supplied peer seeds are refused across all TEE checkers. After
+  a full CVM reboot or simultaneous `netns` + `gateway` stop, re-run `docker
+  compose up` to repopulate the `tmpfs` seed (`docker-compose` restart policies
+  alone do not re-run one-shot `peer-key-init`).
+- **Shared volume caveats:** Both compose files omit `external: true` so fresh
+  CVMs create their volumes automatically. When switching a CVM between
+  `malibu-tee-standby` and `malibu-tee-prod`, Docker Compose emits a harmless
+  `com.docker.compose.project` mismatch warning and reuses the existing volumes.
+  Never run `docker compose down -v` on either stack.
+- **Standby promotion sequence (planned handoff):**
+  1. Fence and drain the primary via `POST /admin/replication/fence` and wait
+     until `GET /admin/replication/status` reports `drained: true` and all four
+     settlement-journal counters (`journal_pending`, `journal_quarantined`,
+     `journal_malformed`, `journal_torn_tails`) equal `0`.
+  2. Stop the standby `gateway` container cleanly so its periodic sync loop
+     cannot race `-sync-final` or `-promote` for copy/cert locks (never use
+     `phala cvms stop`, which powers off the VM without container drain).
+     Keep `netns` running so the `peer-key` `tmpfs` seed stays populated.
+  3. Run a final verified sync pass as a one-shot container under the standby
+     compose config and env (the image entrypoint is
+     `/usr/local/bin/malibu-gateway`, not `gateway`):
+     `docker compose -f docker-compose.standby.yaml run --rm --no-deps gateway -config /etc/malibu/gateway.yaml -sync-final`
+     (requires `MACPROVIDER_GATEWAY_REPLICATION_ROLE=standby`,
+     `MACPROVIDER_GATEWAY_PEER_URL`, `MACPROVIDER_GATEWAY_PEER_KEY_SEED_FILE`,
+     and `MACPROVIDER_GATEWAY_CADDY_DATA_DIR=/var/lib/malibu-caddy-data`).
+  4. Verify and promote the standby copies under the same standby compose
+     context (so `MACPROVIDER_GATEWAY_REPLICATION_ROLE` is not `primary` and
+     `MACPROVIDER_GATEWAY_CADDY_DATA_DIR=/var/lib/malibu-caddy-data` is set so
+     `RecoverCertsSwap` / `CheckCertsSwapClean` run):
+     `docker compose -f docker-compose.standby.yaml run --rm --no-deps gateway -config /etc/malibu/gateway.yaml -promote-dry-run`
+     followed by `-promote` (with `-promote-min-generation` as needed).
+  5. Deploy `docker-compose.prod.yaml` (with `phala.prod.toml` and `.env.prod`)
+     onto the promoted CVM. Compared to `.env.standby`, `.env.prod` adds
+     `CAPACITY_MONTHLY_BUDGET_USD`, `CAPACITY_TIER1_PERCENT`,
+     `GATEWAY_CONCURRENCY_EXEMPT_IDS`, `TEE_ROUTER_UPSTREAM_API_KEY`,
+     `TEE_ROUTER_UPSTREAM_URL`, `TLS_DOMAIN`, `UPSTREAM_ORIGIN_URL`, and the
+     three **empty** `DB_IMPORT_URL=`, `DB_IMPORT_KEY=`, `DB_IMPORT_SHA256=`
+     entries (required for `allowed_envs` and so `db-import` leaves the
+     promoted DB untouched), and drops `MACPROVIDER_GATEWAY_PEER_URL`.
+     Verify `/healthz` and `:443` TLS externally, and verify `/readyz`
+     internally on `172.30.250.3:9443/readyz` (Caddy does not expose `/readyz`
+     externally).
+  6. Only after the promoted CVM is healthy and serving traffic, transition the
+     former primary back to standby: remove its old `<db>`, `<db>-wal`,
+     `<db>-shm`, `<db>-journal`, and `<db>.replica-source` files (or recreate
+     its volumes cleanly) before starting `docker-compose.standby.yaml` so it
+     reseeds over peer mTLS instead of refusing with `ErrNotReplica`.
+     Note: `caddy/acme/` (ACME account key) is not replicated and is recreated
+     on the promoted primary's next renewal.
+- **Upgrading a replicated primary:**
+  - *Rollback-safe releases (no one-way schema migration):* update the standby
+    image first (a standby never opens or migrates SQLite until promoted),
+    confirm replication parity and lag, follow the promotion sequence above to
+    cut over to the standby, then clear the former primary's DB/marker files
+    and bring it back up as standby on the new image.
+  - *One-way schema migrations (where an older binary cannot reopen the
+    migrated database):* take a pre-upgrade encrypted database backup
+    (`-export-db`, see [DB-IMPORT.md](DB-IMPORT.md)), run the upgrade inside a
+    planned maintenance window, do not rely on old-image failback, and restore
+    the pre-upgrade backup if rollback is required.
+- **Rolling deploy tooling:**
+  - `scripts/ops/gateway_schema_check.py --from <ref> --to <ref> --json`
+    classifies changes across both `gateway.db` (`maxKnownSchemaVersion`) and
+    `seller-market.db` (`storeMigrations`) and emits `schema_rollback_safe`.
+  - `scripts/ops/gateway-roll.sh` enforces `check_tee_compose.py
+    --require-pinned`, `check_env_file.py`, `schema_rollback_safe` (hard
+    refusal on `--mode rollback`), stages deploys in a private temp directory
+    (never inside `deploy/tee`, never `--confirm-data-wipe`), checks all four
+    settlement-journal counters during fence, supports zero-SSH HTTP rolls via
+    `--primary-instance-url`, `--standby-url`, and
+    `--former-primary-standby-env` (promoting the standby over `:8080`,
+    verifying the new primary directly before demoting the former primary via
+    `POST /admin/replication/demote-reset`, and checking 5 fresh connections on
+    `--primary-url`), supports remote watchdog marker placement via
+    `--roll-marker-ssh`, keeps legacy `--standby-exec-cmd` fallback with
+    `--env-file .env.standby`, and unconditionally refuses `cvms stop`.
+  - Production compose sets `MACPROVIDER_GATEWAY_REQUIRE_EXISTING_DB=true` so a
+    freshly replicated CVM with an empty data volume holds without opening
+    listeners or creating an empty database until switched to standby compose
+    (or seeded via `db-import`).
+  - `scripts/ops/gateway-roll-probe.py` probes `/healthz`, optional
+    non-streaming completions (sending and recording UUID `X-Request-ID` for
+    post-roll reconciliation), and optional SSE streams ending with
+    `data: [DONE]`.
 
 ## Known limits
 

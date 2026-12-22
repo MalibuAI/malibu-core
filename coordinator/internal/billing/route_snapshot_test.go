@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -827,4 +828,82 @@ func mutatedRouteSnapshotValue(value any) any {
 	default:
 		return "changed"
 	}
+}
+
+// A repeat mirror of an already-mirrored journal row must not write to the
+// journal database at all (no row change, no WAL frame), and must keep the
+// first mirror timestamp (SPEC-022 R-15.10).
+func TestMirrorRouteSnapshotRepeatCallWritesNothing(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "coordinator.db")
+	reqStore, err := requestlog.OpenStore(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = reqStore.Close() })
+	store, err := NewStore(reqStore.DB())
+	if err != nil {
+		t.Fatal(err)
+	}
+	journalPath := dbPath + ".route-snapshots"
+	journalDB, err := sql.Open("sqlite", sqliteutil.WithManualWALCheckpointPragmas(journalPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// One connection, so total_changes() below always reads the connection
+	// the mirror ran on.
+	journalDB.SetMaxOpenConns(1)
+	journalDB.SetMaxIdleConns(1)
+	t.Cleanup(func() { _ = journalDB.Close() })
+	store.SetRouteSnapshotJournalDB(journalDB)
+	ctx := context.Background()
+	if err := store.InitRouteSnapshotJournal(ctx); err != nil {
+		t.Fatal(err)
+	}
+	snapshot := testRouteSnapshot()
+	snapshot.RequestID = "req-route-snapshot-repeat-mirror"
+	if _, err := store.InsertRouteSnapshot(ctx, snapshot); err != nil {
+		t.Fatal(err)
+	}
+	id := SettlementReceiptIdentity{
+		AccountScope: snapshot.AccountScope,
+		RequestID:    snapshot.RequestID,
+		AttemptN:     snapshot.AttemptN,
+		ProviderID:   snapshot.ProviderID,
+	}
+	if err := store.MirrorRouteSnapshotForAttempt(ctx, id); err != nil {
+		t.Fatalf("first mirror: %v", err)
+	}
+	firstMirroredAt := scalarText(t, journalDB, `SELECT mirrored_at_utc FROM settlement_route_snapshot_journal WHERE request_id = ?`, snapshot.RequestID)
+	if firstMirroredAt == "" {
+		t.Fatal("first mirror left mirrored_at_utc empty")
+	}
+	changesBefore := scalar(t, journalDB, `SELECT total_changes()`)
+	walBefore := fileSize(t, journalPath+"-wal")
+
+	// Let the clock move so a rewrite would be visible in the timestamp too.
+	time.Sleep(5 * time.Millisecond)
+	if err := store.MirrorRouteSnapshotForAttempt(ctx, id); err != nil {
+		t.Fatalf("repeat mirror: %v", err)
+	}
+	if got := scalar(t, journalDB, `SELECT total_changes()`); got != changesBefore {
+		t.Fatalf("repeat mirror changed %d journal rows, want 0", got-changesBefore)
+	}
+	if got := fileSize(t, journalPath+"-wal"); got != walBefore {
+		t.Fatalf("repeat mirror grew journal WAL from %d to %d bytes", walBefore, got)
+	}
+	if got := scalarText(t, journalDB, `SELECT mirrored_at_utc FROM settlement_route_snapshot_journal WHERE request_id = ?`, snapshot.RequestID); got != firstMirroredAt {
+		t.Fatalf("mirrored_at_utc=%q after repeat, want first value %q", got, firstMirroredAt)
+	}
+	if got := scalar(t, store.db, `SELECT COUNT(*) FROM settlement_route_snapshots WHERE request_id = ?`, snapshot.RequestID); got != 1 {
+		t.Fatalf("primary route snapshot rows=%d want 1", got)
+	}
+}
+
+func fileSize(t *testing.T, path string) int64 {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat %s: %v", path, err)
+	}
+	return info.Size()
 }

@@ -41,8 +41,12 @@ func withoutReloadedConfig(c config.Config) config.Config {
 	c.AutotuneFeeds = config.AutotuneFeedsConfig{}
 	c.ProofOfWeights = config.ProofOfWeightsConfig{}
 	c.Rewards = config.RewardsConfig{}
+	c.GatewayPolicy = config.GatewayPolicyConfig{}
 	c.Settlement = config.SettlementConfig{}
 	c.ShardGroups = config.ShardGroupsConfig{}
+	c.UnlimitedPlan = config.UnlimitedPlanConfig{}
+	c.FreeAccess = config.FreeAccessConfig{}
+	c.MemberTiers = config.MemberTiersConfig{}
 	c.Routing.BuyerUXConformancePath = ""
 	c.Routing.DefaultObjective = ""
 	c.Routing.MinProviderThroughputTPS = 0
@@ -54,6 +58,7 @@ func withoutReloadedConfig(c config.Config) config.Config {
 	c.Billing.QuarantineResolutionForceVoidEnabled = false
 	c.Billing.Retention = config.BillingRetentionConfig{}
 	c.Billing.LedgerRollup = config.LedgerRollupConfig{}
+	c.Billing.RoutedRateCard = nil
 	c.Stats.Rollup.UsdPerMillionCredits = 0
 	c.Storage.RequestLogRetentionDays = 0
 	return c

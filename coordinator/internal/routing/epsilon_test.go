@@ -111,21 +111,25 @@ func TestWithinRelativeEpsilon_FailsClosedOnNonFinite(t *testing.T) {
 	}
 }
 
-func TestInEpsilonCohort_DefaultRequiresSlotsFreeEqualPlusThroughputCohort(t *testing.T) {
+func TestInEpsilonCohort_DefaultUsesThroughputCohortRegardlessOfSlotsFree(t *testing.T) {
 	t.Parallel()
 	w := routing.DefaultWeights()
-	top := pool.Provider{Tier: pool.TierPinned, ThroughputTPSEstimate: 100, SlotsFree: 4}
-	sameSlotsClose := pool.Provider{Tier: pool.TierPinned, ThroughputTPSEstimate: 96, SlotsFree: 4}
-	sameSlotsFar := pool.Provider{Tier: pool.TierPinned, ThroughputTPSEstimate: 80, SlotsFree: 4}
-	differentSlots := pool.Provider{Tier: pool.TierPinned, ThroughputTPSEstimate: 99, SlotsFree: 3}
+	top := pool.Provider{Tier: pool.TierPinned, ThroughputTPSEstimate: 100, SlotsFree: 64}
+	sameSlotsClose := pool.Provider{Tier: pool.TierPinned, ThroughputTPSEstimate: 96, SlotsFree: 64}
+	sameSlotsFar := pool.Provider{Tier: pool.TierPinned, ThroughputTPSEstimate: 80, SlotsFree: 64}
+	differentSlotsClose := pool.Provider{Tier: pool.TierPinned, ThroughputTPSEstimate: 99, SlotsFree: 16}
+	differentSlotsFar := pool.Provider{Tier: pool.TierPinned, ThroughputTPSEstimate: 80, SlotsFree: 16}
 	if !routing.InEpsilonCohort(top, sameSlotsClose, routing.ObjectiveDefault, 0.05, w, nil) {
 		t.Errorf("default: same slots + throughput within 5%%: want in-cohort")
 	}
 	if routing.InEpsilonCohort(top, sameSlotsFar, routing.ObjectiveDefault, 0.05, w, nil) {
 		t.Errorf("default: same slots + throughput outside 5%%: want out-of-cohort")
 	}
-	if routing.InEpsilonCohort(top, differentSlots, routing.ObjectiveDefault, 0.05, w, nil) {
-		t.Errorf("default: different slots: want out-of-cohort regardless of throughput")
+	if !routing.InEpsilonCohort(top, differentSlotsClose, routing.ObjectiveDefault, 0.05, w, nil) {
+		t.Errorf("default: different slots + throughput within 5%%: want in-cohort")
+	}
+	if routing.InEpsilonCohort(top, differentSlotsFar, routing.ObjectiveDefault, 0.05, w, nil) {
+		t.Errorf("default: different slots + throughput outside 5%%: want out-of-cohort")
 	}
 }
 

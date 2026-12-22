@@ -21,6 +21,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/augstar/macprovider-gateway/internal/config"
 )
@@ -186,6 +187,8 @@ type imageRequestError struct {
 	typ    string
 	code   string
 	msg    string
+	// written means the response was already written.
+	written bool
 }
 
 func (e *imageRequestError) write(w http.ResponseWriter) {
@@ -201,6 +204,15 @@ func (s *Server) imageModels() []config.RouterBackendImageModelConfig {
 		return nil
 	}
 	return s.routerBackend.cfg.ImageModels
+}
+
+func (s *Server) anyVisibleImageModel(accountID string) bool {
+	for _, m := range s.imageModels() {
+		if m.AllowsAccount(accountID) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) matchImageModel(model string) (config.RouterBackendImageModelConfig, bool) {
@@ -222,6 +234,14 @@ func (s *Server) matchImageModel(model string) (config.RouterBackendImageModelCo
 		}
 	}
 	return config.RouterBackendImageModelConfig{}, false
+}
+
+func (s *Server) matchImageModelForAccount(model, accountID string) (config.RouterBackendImageModelConfig, bool) {
+	m, ok := s.matchImageModel(model)
+	if !ok || !m.AllowsAccount(accountID) {
+		return config.RouterBackendImageModelConfig{}, false
+	}
+	return m, true
 }
 
 func (s *Server) handleImageGenerations(w http.ResponseWriter, r *http.Request) {
@@ -278,6 +298,7 @@ func (s *Server) isUnfundedMediaAccount(ctx context.Context, accountID, knownQuo
 			return false, err
 		}
 		if funded {
+			s.clearMediaRefusals(accountID)
 			s.mediaFunded.Store(accountID, now.Add(mediaFundedTTL))
 			if s.mediaFundedStores.Add(1)%256 == 0 {
 				s.mediaFunded.Range(func(k, v any) bool {
@@ -327,13 +348,14 @@ func (s *Server) handleImages(w http.ResponseWriter, r *http.Request, edit bool)
 	if !ok {
 		return
 	}
-	if len(s.imageModels()) == 0 {
+	if !s.anyVisibleImageModel(validation.AccountID) {
 		writeError(w, http.StatusNotFound, "invalid_request_error", "image_model_not_found", "No image generation models are available")
 		return
 	}
 	// SPEC-006-R030 gates for every plaintext routed lane, before the body
 	// is read: an invalid privacy header is refused like any non-pool mode.
-	if !s.refuseMediaTrustTier(w, r) {
+	// Syncs &validation once if unsynced; downstream enforceKeyAllowedModelFor reuses it.
+	if !s.refuseMediaTrustTier(w, r, &validation) {
 		return
 	}
 	mode, modeOK := requestedPrivacyMode(r)
@@ -382,9 +404,9 @@ func (s *Server) handleImages(w http.ResponseWriter, r *http.Request, edit bool)
 	var job imageJob
 	var reqErr *imageRequestError
 	if edit {
-		job, reqErr = s.parseImageEdit(w, r)
+		job, reqErr = s.parseImageEdit(w, r, validation.AccountID)
 	} else {
-		job, reqErr = s.parseImageGeneration(w, r)
+		job, reqErr = s.parseImageGeneration(w, r, validation.AccountID)
 	}
 	if reqErr != nil {
 		// Keep the read deadline and drop the connection, so an unread
@@ -432,7 +454,7 @@ type imageGenerationBody struct {
 	User              *string `json:"user"`
 }
 
-func (s *Server) parseImageGeneration(w http.ResponseWriter, r *http.Request) (imageJob, *imageRequestError) {
+func (s *Server) parseImageGeneration(w http.ResponseWriter, r *http.Request, accountID string) (imageJob, *imageRequestError) {
 	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, imageGenerationsMaxBody))
 	if err != nil {
 		drainIfMaxBytesExceeded(w, r, err, imageGenerationsMaxBody+1)
@@ -455,7 +477,7 @@ func (s *Server) parseImageGeneration(w http.ResponseWriter, r *http.Request) (i
 		responseFormat: body.ResponseFormat, outputFormat: body.OutputFormat, background: body.Background,
 		moderation: body.Moderation, style: body.Style,
 	}
-	return s.buildImageJob(fields, false)
+	return s.buildImageJob(fields, false, accountID)
 }
 
 type imageFields struct {
@@ -482,13 +504,16 @@ func optionalImageToken(v *string, allowed map[string]bool, name string) (string
 	return t, nil
 }
 
-func (s *Server) buildImageJob(f imageFields, edit bool) (imageJob, *imageRequestError) {
-	model, ok := s.matchImageModel(f.model)
+func (s *Server) buildImageJob(f imageFields, edit bool, accountID string) (imageJob, *imageRequestError) {
+	model, ok := s.matchImageModelForAccount(f.model, accountID)
 	if !ok {
 		return imageJob{}, &imageRequestError{status: http.StatusNotFound, typ: "invalid_request_error", code: "image_model_not_found", msg: "Unknown image model"}
 	}
 	if edit && !model.Edits {
 		return imageJob{}, &imageRequestError{status: http.StatusBadRequest, typ: "invalid_request_error", code: "image_edits_unsupported", msg: "This model does not support image edits"}
+	}
+	if !utf8.ValidString(f.prompt) {
+		return imageJob{}, badImageRequest("prompt must be valid UTF-8 text")
 	}
 	prompt := strings.TrimSpace(f.prompt)
 	if prompt == "" {
@@ -496,6 +521,9 @@ func (s *Server) buildImageJob(f imageFields, edit bool) (imageJob, *imageReques
 	}
 	if len(prompt) > imagePromptMaxBytes {
 		return imageJob{}, badImageRequest(fmt.Sprintf("prompt must be at most %d bytes of UTF-8 text", imagePromptMaxBytes))
+	}
+	if safetyErr := checkMediaLegalSafetyFloor(prompt); safetyErr != nil {
+		return imageJob{}, safetyErr
 	}
 	job := imageJob{model: model, edit: edit, prompt: prompt, n: 1, size: model.Sizes[0], quality: model.Qualities[0]}
 	if f.n != nil {
@@ -541,7 +569,7 @@ func (s *Server) buildImageJob(f imageFields, edit bool) (imageJob, *imageReques
 	return job, nil
 }
 
-func (s *Server) parseImageEdit(w http.ResponseWriter, r *http.Request) (imageJob, *imageRequestError) {
+func (s *Server) parseImageEdit(w http.ResponseWriter, r *http.Request, accountID string) (imageJob, *imageRequestError) {
 	mediaType, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if err != nil || mediaType != "multipart/form-data" || params["boundary"] == "" {
 		return imageJob{}, badImageRequest("image edits must be sent as multipart/form-data")
@@ -625,7 +653,7 @@ func (s *Server) parseImageEdit(w http.ResponseWriter, r *http.Request) (imageJo
 	if len(images) == 0 {
 		return imageJob{}, badImageRequest("at least one image is required")
 	}
-	job, reqErr := s.buildImageJob(f, true)
+	job, reqErr := s.buildImageJob(f, true, accountID)
 	if reqErr != nil {
 		return imageJob{}, reqErr
 	}
@@ -713,6 +741,8 @@ type mediaBillingError struct {
 	status          int
 	typ, code, msg  string
 	coordinatorCode string
+	// sent is true when an admit was journaled and sent but gave no hold.
+	sent bool
 }
 
 func mediaBillingUnavailable() *mediaBillingError {
@@ -755,6 +785,8 @@ func (s *Server) callMediaBilling(ctx context.Context, path string, payload any,
 		e.status, e.typ, e.code, e.msg = http.StatusBadRequest, "invalid_request_error", "media_model_unpriced", "This image model, size and quality has no active price"
 	case "insufficient_balance", "key_budget_exceeded", "allowance_exhausted":
 		e.status, e.typ, e.code, e.msg = buyerBalanceRefusal(env.Error.Code, "image generation")
+	case "crypto_funding_required":
+		e.status, e.typ, e.code, e.msg = http.StatusPaymentRequired, "insufficient_balance", "crypto_funding_required", "This model requires a crypto-funded prepaid balance; card-funded and promo credits cannot be used"
 	case "model_not_allowed_for_key":
 		e.status, e.typ, e.code, e.msg = http.StatusForbidden, "permission_error", "model_not_allowed_for_key", keyModelNotAllowedMessage
 	case "media_billing_unsupported":
@@ -778,11 +810,21 @@ var imageChargeConfirmWindow = 30 * time.Second
 // callMediaBillingRetrying re-sends an identical request on transient
 // failures only, detached from the buyer's connection.
 func (s *Server) callMediaBillingRetrying(ctx context.Context, path string, payload any, out any, waits []time.Duration) *mediaBillingError {
+	return s.callMediaBillingUntil(ctx, path, payload, out, waits, nil)
+}
+
+// callMediaBillingUntil is callMediaBillingRetrying whose retries end when
+// stop closes.
+func (s *Server) callMediaBillingUntil(ctx context.Context, path string, payload any, out any, waits []time.Duration, stop <-chan struct{}) *mediaBillingError {
 	ctx = context.WithoutCancel(ctx)
 	var last *mediaBillingError
 	for _, wait := range waits {
 		if wait > 0 {
-			time.Sleep(wait)
+			select {
+			case <-stop:
+				return last
+			case <-time.After(wait):
+			}
 		}
 		if last = s.callMediaBilling(ctx, path, payload, out); last == nil || last.coordinatorCode != "" {
 			return last
@@ -879,68 +921,91 @@ func (s *Server) closeMediaHold(ctx context.Context, accountID, requestID string
 	}
 }
 
-func (s *Server) runImageJob(w http.ResponseWriter, r *http.Request, job imageJob, release func()) {
-	admitReq := mediaBillingAdmitRequest{
-		AccountID: job.accountID, RequestID: job.mediaRequestID, Model: job.model.ID, Kind: "image",
-		Size: job.size, Quality: job.quality, Units: int64(job.n), Funding: "auto", KeyID: job.keyID,
-	}
-	// The job is tracked before its journal record exists, so recovery can
-	// never re-drive it while it runs here.
+// admitMediaHold journals and admits one synchronous media hold (image or
+// voice). On success the caller owns the hold: it must close it and then call
+// untrack. On a refusal nothing is left open that recovery does not know of.
+func (s *Server) admitMediaHold(ctx context.Context, req mediaBillingAdmitRequest) (hold mediaBillingHold, untrack func(), berr *mediaBillingError) {
 	// A recent final refusal for this account, key or price is answered
 	// again without a journal write or an admit.
-	if berr := s.cachedMediaRefusal(admitReq); berr != nil {
-		writeError(w, berr.status, berr.typ, berr.code, berr.msg)
-		return
+	if berr := s.cachedMediaRefusal(req); berr != nil {
+		return hold, nil, berr
 	}
-	if s.mediaRefusalBudgetSpent(job.accountID) {
-		writeError(w, http.StatusTooManyRequests, "rate_limit_error", "rate_limited", "Too many refused image requests; check your balance and retry in a minute")
-		return
+	if s.mediaRefusalBudgetSpent(req.AccountID) {
+		return hold, nil, &mediaBillingError{status: http.StatusTooManyRequests, typ: "rate_limit_error", code: "rate_limited", msg: "Too many refused " + req.Kind + " requests; check your balance and retry in a minute"}
 	}
-	untrack := s.trackMediaJob(job.mediaRequestID)
-	defer untrack()
+	if hold, untrack, berr = s.admitMediaHoldAttempt(ctx, req, mediaBillingRetryWaits, nil); berr != nil && berr.sent {
+		// Every admit that ended without a hold wrote a journal record, so
+		// it counts toward the account's budget, transient failures too
+		// (e.g. a coordinator without the media routes mid-rollout).
+		s.countMediaRefusal(req.AccountID)
+	}
+	return hold, untrack, berr
+}
+
+// admitMediaHoldAttempt is admitMediaHold without the refusal cache and
+// budget. A running realtime session uses it for its next segment, so other
+// refused requests of the account cannot end the session. Retries end when
+// stop closes.
+func (s *Server) admitMediaHoldAttempt(ctx context.Context, req mediaBillingAdmitRequest, waits []time.Duration, stop <-chan struct{}) (hold mediaBillingHold, untrack func(), berr *mediaBillingError) {
+	// The job is tracked before its journal record exists, so recovery can
+	// never re-drive it while it runs here.
+	untrack = s.trackMediaJob(req.RequestID)
+	defer func() {
+		if berr != nil {
+			untrack()
+			untrack = nil
+		}
+	}()
 	// No admit without a durable record of it (media_journal.go): whatever
 	// happens to this process from here on, recovery can find and close the
 	// hold.
 	if !s.mediaJournalHasRoom() {
 		slog.Error("settlement journal is near its byte cap; refusing new media jobs so chat and routed settlement keep their journal",
-			"account_id", job.accountID, "request_id", job.mediaRequestID)
-		writeError(w, http.StatusServiceUnavailable, "server_error", "media_billing_unavailable", "Image billing is temporarily unavailable; retry shortly")
-		return
+			"account_id", req.AccountID, "request_id", req.RequestID)
+		return hold, untrack, mediaBillingUnavailable()
 	}
-	if err := s.writeMediaAdmitEffect(admitReq); err != nil {
-		slog.Error("media admit journal write failed; refusing the image job before admission",
-			"account_id", job.accountID, "request_id", job.mediaRequestID, "error", err)
-		writeError(w, http.StatusServiceUnavailable, "server_error", "media_billing_unavailable", "Image billing is temporarily unavailable; retry shortly")
-		return
+	if err := s.writeMediaAdmitEffect(req); err != nil {
+		slog.Error("media admit journal write failed; refusing the job before admission",
+			"account_id", req.AccountID, "request_id", req.RequestID, "kind", req.Kind, "error", err)
+		return hold, untrack, mediaBillingUnavailable()
 	}
 	// Admission is detached from the buyer's connection and re-sent on
 	// transient failures (an identical admit returns the stored hold).
-	var hold mediaBillingHold
-	if berr := s.callMediaBillingRetrying(r.Context(), mediaBillingAdmitPath, admitReq, &hold, mediaBillingRetryWaits); berr != nil {
-		if berr.status == http.StatusPaymentRequired && job.accountID != "" {
-			s.maybeProbeAccountFundingAsync(job.accountID)
+	if berr := s.callMediaBillingUntil(ctx, mediaBillingAdmitPath, req, &hold, waits, stop); berr != nil {
+		if berr.status == http.StatusPaymentRequired && req.AccountID != "" {
+			s.maybeProbeAccountFundingAsync(req.AccountID)
 		}
 		if mediaAdmitRefusalIsFinal(berr.coordinatorCode) {
-			s.sealMediaAdmit(job.accountID, job.mediaRequestID)
-			s.rememberMediaRefusal(admitReq, berr)
+			s.sealMediaAdmit(req.AccountID, req.RequestID)
+			s.rememberMediaRefusal(req, berr)
 		}
-		// Every admit that ended without a hold wrote a journal record, so
-		// it counts toward the account's budget, transient failures too
-		// (e.g. a coordinator without the media routes mid-rollout).
-		s.countMediaRefusal(job.accountID)
+		refused := *berr
+		refused.sent = true
 		// Otherwise the record stays unsealed: recovery re-sends the
 		// identical admit and closes any hold that did land.
+		return hold, untrack, &refused
+	}
+	if strings.TrimSpace(hold.HoldID) == "" || hold.Status != "active" || hold.MaxUnits != req.Units {
+		// Never run a job the coordinator did not hold for exactly.
+		if hold.HoldID != "" && hold.Status == "active" {
+			s.closeMediaHold(ctx, req.AccountID, req.RequestID, mediaBillingCloseRequest{HoldID: hold.HoldID, Outcome: "failed"})
+		}
+		return hold, untrack, mediaBillingUnavailable()
+	}
+	return hold, untrack, nil
+}
+
+func (s *Server) runImageJob(w http.ResponseWriter, r *http.Request, job imageJob, release func()) {
+	admitReq := mediaBillingAdmitRequest{
+		AccountID: job.accountID, RequestID: job.mediaRequestID, Model: job.model.ID, Kind: "image",
+		Size: job.size, Quality: job.quality, Units: int64(job.n), Funding: "auto", KeyID: job.keyID,
+	}
+	hold, untrack, berr := s.admitMediaHold(r.Context(), admitReq)
+	if berr != nil {
 		writeError(w, berr.status, berr.typ, berr.code, berr.msg)
 		return
 	}
-	if strings.TrimSpace(hold.HoldID) == "" || hold.Status != "active" || hold.MaxUnits != int64(job.n) {
-		// Never run a job the coordinator did not hold for exactly.
-		if hold.HoldID != "" && hold.Status == "active" {
-			s.closeMediaJob(r.Context(), job, mediaBillingCloseRequest{HoldID: hold.HoldID, Outcome: "failed"})
-		}
-		writeError(w, http.StatusServiceUnavailable, "server_error", "media_billing_unavailable", "Image billing is temporarily unavailable; retry shortly")
-		return
-	}
+	defer untrack()
 
 	// An admitted generation always runs to completion, detached from the
 	// buyer's connection; a completed job is charged even if the buyer left
@@ -1166,7 +1231,7 @@ func (s *Server) handleMediaCharges(w http.ResponseWriter, r *http.Request) {
 		}
 		params = append(params, "before_charge_id="+strconv.FormatInt(n, 10))
 	}
-	call := s.doCoordinatorBillingJSON(r.Context(), http.MethodGet, mediaBillingChargesPath+"?"+strings.Join(params, "&"), nil, s.cfg.CoordinatorTimeout(), mediaChargesMaxBody+1)
+	call := s.doCoordinatorBillingJSON(r.Context(), http.MethodGet, mediaBillingChargesPath+"?"+strings.Join(params, "&"), nil, s.policy().CoordinatorTimeout(), mediaChargesMaxBody+1)
 	var list struct {
 		Data               []buyerMediaCharge `json:"data"`
 		HasMore            bool               `json:"has_more"`

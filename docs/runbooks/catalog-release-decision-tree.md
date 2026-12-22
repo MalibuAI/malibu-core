@@ -170,6 +170,17 @@ also adds `pricing_only`, its three canary checks pass as "not required", and
 GO, and it re-runs coverage and config identity under the Pearl lease before
 mutating anything.
 
+`rollback_preconditions` verifies the live release with
+`verify-directory --rollback-target`; the full deploy's live check and the
+pricing-recovery helper use `--allow-expired-tier2`, which implies it. A live
+release published before a newer verifier rule may fail that rule. When the
+coordinator already tolerates it (for example, it denies only the affected
+artifacts at admission), pin the release's artifact-feed sha256 under its
+ledger release id in `ROLLBACK_SEPARATION_GRANDFATHER_RELEASES` in
+`scripts/catalog-release.py` through a reviewed PR. Never relax the rule for
+incoming releases. The pins carry an expiry date that a test enforces: remove
+them once their releases have left the retained window (SPEC-023 v0.22.65).
+
 ### Exit codes
 
 | Code | Meaning | Action |
@@ -411,8 +422,9 @@ One PR to `main` (it merges only with `ci-required` green), carrying all of:
   after merge and needs a follow-up PR.
 
 Before deploying, check the overlay: `/etc/macprovider/coordinator.pearl-overlays.yaml`
-must carry no `rate_card`, `provider_share`, `global_multiplier`, or
-`usd_per_million_credits` key (preflight refuses otherwise).
+must carry no `rate_card`, `routed_rate_card`, `provider_share`,
+`global_multiplier`, or `usd_per_million_credits` key (preflight refuses
+otherwise).
 
 ### Preflight and the price table
 
@@ -551,6 +563,106 @@ The same coordinator release changed how D1a wholesale statements price
   and they price the row differently (rate row or multiplier), the statement
   fails closed (`wholesale row links conflicting billing config
   generations`).
+
+### Moving a routed model to `billing.routed_rate_card`
+
+A routed (upstream-served, non-native) model priced in the signed card can move
+to the coordinator's SIGHUP-reloadable `billing.routed_rate_card`
+(SPEC-005 §5.6.1) without any price change. It takes two steps, in this order.
+The coordinator refuses a routed key that differs from a signed or
+`rewards.rate_card` row, and a signed row removed before its routed row is live
+drops that model to `default`. So neither step may be skipped or reordered.
+
+Prerequisites, both live:
+
+- a gateway whose price lookups (`/v1/rate-card?model=`, `?expand_aliases`,
+  `?include_routed=1`, swarm USD budgets, fallback price ranking, discovery
+  price parity) read the coordinator's merged signed and routed view. An older
+  gateway reads signed rows only, so moved models vanish from those paths.
+- a coordinator that accepts an identical routed and `rewards.rate_card` overlap,
+  and whose pricing release tooling judges moves on the merged table.
+- **no rollback target without that tolerance.** A coordinator binary that predates
+  it refuses the step-1 overlap in config validation and does not boot. Do
+  step 1 only after the deploy that ships the tolerance is finalized, with no
+  deploy-recovery snapshot, updater rollback binary or watchdog restore target
+  older than it. Keep the time between step 1 and step 2 short.
+- **routed rows already live are in the narrow layout.** Every pricing release
+  now reads the live base `billing.routed_rate_card`. Rows in the overlay, in
+  another layout, or with the cache-hit rate omitted make every pricing release
+  NO_GO, not only moves. Before the first pricing release on this tooling, move
+  any existing routed rows into the base yaml in the layout below, with all
+  three rates spelled out. SIGHUP, and confirm that `rate_table_sha256` is
+  unchanged.
+
+The preflight also checks that the effective table it priced (release rows
+plus the routed rows the script read) is byte-for-byte the table the live
+binary loaded (`rate_table_sha256`). Any difference in how the routed card is
+read refuses the release.
+
+**Step 1 (no catalog release).** Add each moving model to
+`billing.routed_rate_card`, with exactly the key and the three credit rates of
+its `rewards.rate_card` row. Spell `prompt_cache_hit_credits_per_mtok` explicitly
+on both sides. Make this edit in the live base `coordinator.yaml` and in
+`coordinator/dist/coordinator.yaml` in the same reviewed PR. The routed card is
+base-owned like `rate_card`: preflight refuses an overlay that carries
+`routed_rate_card`. Use the narrow layout the release tooling reads: column-0
+`billing:`, `routed_rate_card:` at 2 spaces, rows at 4, fields at 6. Then
+SIGHUP. Check that the applied `rate_table_sha256` is unchanged (rewards rows
+still win every lookup), and that `/v1/rate-card?model=<key>` still resolves.
+
+Before step 2, probe every serving gateway colour for the merged view. While
+the signed row exists, `?model=<key>` answers 200 on any gateway, so it proves
+nothing. Probe instead:
+- `/v1/rate-card?include_routed=1` must answer without
+  `Cache-Control: public, max-age=300`. A gateway without the merged view
+  ignores the query and serves the signed card with that header.
+- if any key is already routed-only, `/v1/rate-card?model=<that key>` must
+  answer 200 with `X-Malibu-Rate-Card-Merged: routed`. An older gateway
+  answers 404.
+
+After step 2 an older gateway answers 404 for the moved key, and its swarm
+budgets and price ranking lose the model. After step 2 that needs a forward
+pricing release to undo.
+
+**Step 2 (pricing release).** Remove the same rows from
+`catalog/autotune/rate-card-source.json` and from the `rewards.rate_card` block
+of `coordinator/dist/coordinator.yaml`. The reviewed commit must still carry
+the step-1 `billing.routed_rate_card` rows: the content gate merges the
+commit's routed rows, and preflight merges the live ones. A move is accepted
+only when both say it is none.
+
+- Expect the price table to list no line for any moved model.
+- Expect the gate's `pricing.removed` (and `rows.removed` in the diff) to list
+  the dropped signed rows.
+- No acknowledgement entry is needed.
+- A moved model that shows `-> default` means its routed row is not live, or
+  differs. Stop and fix step 1.
+- Removing a row is not pricing-only, so the canary gates apply.
+
+Before step 2, never move:
+
+- a model in `autotune-candidates.json` (native), or an alias of one;
+- a model in a fixed gateway listing that requires a signed row;
+- `default`.
+
+Plans and the Unlimited default resolve from the merged signed+routed rate card
+(`billing.EffectiveRewardsConfig`, `buyer.Server.CurrentRewardsConfig`,
+`billing.RateForArtifactWithRouted`, and `ledger_config_snapshots` populated
+from the merged table), so catalog v324 moved those routed rows to
+`billing.routed_rate_card`.
+
+Rollback:
+- Before step 2: delete the routed rows and SIGHUP.
+- A step-2 transaction that fails before verification recovers in-lane
+  (exit 4 or a recovered journal): the step-1 yaml and the prior release come
+  back together, and the identical routed rows are tolerated.
+- After step 2 has verified: there is no release rollback. Re-add the identical
+  rows with a forward pricing release (the overlap is tolerated), then delete
+  the routed rows if wanted.
+
+After step 2, a moved model is priced only by unsigned routed config. Later
+edits to its row go through SIGHUP, not the pricing lane and its acknowledged
+price table.
 
 ## Cutting and signing a release
 

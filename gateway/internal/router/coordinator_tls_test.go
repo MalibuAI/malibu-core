@@ -3,6 +3,7 @@ package router
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"github.com/augstar/macprovider-gateway/internal/config"
+	"github.com/augstar/macprovider-gateway/internal/outbound"
 	"github.com/augstar/macprovider-gateway/internal/storage/sqlite"
 	"github.com/augstar/macprovider-gateway/internal/testcerts"
 )
@@ -87,15 +89,25 @@ func TestRoutedBillingFallbackClientPresentsCertificate(t *testing.T) {
 	}
 }
 
-func TestRoutedBillingWithoutCertificateIsUnchanged(t *testing.T) {
+func TestRoutedBillingWithoutCertificateUsesPooledTransport(t *testing.T) {
 	cert := testcerts.NewClient(t)
 	srv := testcerts.NewMTLSServer(t, cert.CAPool, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}))
 	s := newCoordinatorTLSServer(t, func(c *config.Config) { c.Coordinator.BuyerURL = srv.URL })
-	if s.coordinatorBillingTransport != nil || s.routerBackend.billingClient.Transport != nil {
-		t.Fatal("billing transport changed without a configured certificate, want the default (nil)")
+	tr, ok := s.coordinatorBillingTransport.(*http.Transport)
+	if !ok || s.routerBackend.billingClient.Transport != tr {
+		t.Fatalf("billing transport = %T, want one pooled *http.Transport shared with the routed billing client", s.coordinatorBillingTransport)
 	}
+	if tr.TLSClientConfig != nil && (len(tr.TLSClientConfig.Certificates) != 0 || tr.TLSClientConfig.GetClientCertificate != nil) {
+		t.Fatal("billing transport carries a client certificate without one configured")
+	}
+	if tr.MaxIdleConnsPerHost != outbound.MaxIdleConnsPerHost || tr.MaxIdleConns != outbound.MaxIdleConns || tr.IdleConnTimeout != outbound.IdleConnTimeout {
+		t.Fatalf("billing transport pool = %d/%d/%s, want the outbound pool settings", tr.MaxIdleConnsPerHost, tr.MaxIdleConns, tr.IdleConnTimeout)
+	}
+	// Trust the test server, so the admit below fails only for the missing
+	// client certificate.
+	tr.TLSClientConfig = &tls.Config{RootCAs: testcerts.ServerPool(srv)}
 	if _, herr := s.admitRoutedBilling(context.Background(), routedBillingAdmitRequest{RequestID: "r1"}); herr == nil {
 		t.Fatal("admit succeeded against an mTLS server without a client certificate")
 	}

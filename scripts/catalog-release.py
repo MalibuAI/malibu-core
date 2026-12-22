@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import base64
 import contextlib
+import contextvars
 import copy
 import datetime as _dt
 import hashlib
@@ -212,9 +213,12 @@ COORDINATOR_RATE_FIELD_MAP = {
     "completion_rate_per_mtok": "completion_credits_per_mtok",
 }
 SNAPSHOT_MANIFEST_ALG = "macprovider.snapshot-manifest.v1"
+SAFETENSORS_MANIFEST_ALG = "macprovider.safetensors-manifest.v1"
 GGUF_FILE_ALG = "macprovider.gguf-file.v1"
-# SPEC-023 §3.7.4 closed artifact-identity matrix: runtime_format determines the
-# only legal hash_algorithm, source_ref.kind set, and allowed_runtime_sources set.
+GGUF_SPLIT_MANIFEST_ALG = "macprovider.gguf-split-manifest.v1"
+# SPEC-023 §3.7.4 / Catalog v2 closed artifact-identity matrix: runtime_format
+# determines the only legal hash_algorithm, source_ref.kind set, and
+# allowed_runtime_sources set.
 ARTIFACT_IDENTITY_MATRIX = {
     # SPEC-023 v0.17.0: mlx_lm.server (mlxlm_loopback) serves the same snapshot;
     # v0.20.0 (#1690 M9): so does oMLX (omlx_loopback).
@@ -222,7 +226,25 @@ ARTIFACT_IDENTITY_MATRIX = {
     "gguf": (GGUF_FILE_ALG, frozenset({"ollama_library_tag", "huggingface_revision"}), frozenset({
         "ollama_loopback", "llamacpp_loopback", "lmstudio_loopback", "openai_compatible_loopback",
     })),
+    # Catalog v2 (#38 P1): multi-shard split GGUF manifests and CUDA safetensors
+    # (FP8/AWQ/BF16) artifacts for vLLM, SGLang, and TensorFold.
+    "gguf_split": (GGUF_SPLIT_MANIFEST_ALG, frozenset({"huggingface_revision"}), frozenset({
+        "ollama_loopback", "llamacpp_loopback", "lmstudio_loopback",
+    })),
+    "safetensors_fp8": (SAFETENSORS_MANIFEST_ALG, frozenset({"huggingface_revision"}), frozenset({
+        "vllm_loopback", "sglang_loopback", "tensorfold_loopback",
+    })),
+    "safetensors_awq": (SAFETENSORS_MANIFEST_ALG, frozenset({"huggingface_revision"}), frozenset({
+        "vllm_loopback", "sglang_loopback", "tensorfold_loopback",
+    })),
+    "safetensors_bf16": (SAFETENSORS_MANIFEST_ALG, frozenset({"huggingface_revision"}), frozenset({
+        "vllm_loopback", "sglang_loopback", "tensorfold_loopback",
+    })),
 }
+ARTIFACT_KV_CACHE_DTYPES = frozenset({"auto", "fp16", "bf16", "fp8", "fp8_e4m3", "fp8_e5m2", "q8_0", "q4_0"})
+COMPUTE_CAPABILITY_PATTERN = re.compile(r"^[1-9][0-9]?\.[0-9]$")
+ARTIFACT_MAX_CONTEXT_TOKENS_MAX = 16_777_216
+CB_POLICY_ENGINE_FAMILIES = frozenset({"apple_mlx", "cuda_vllm", "cuda_sglang", "cuda_llamacpp", "cuda_tensorfold"})
 ARTIFACT_VERIFICATION_STATUSES = frozenset({"declared", "verified", "blocked"})
 GGUF_FILE_PATH_PATTERN = re.compile(r"^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*\.gguf$")
 # SPEC-023 v0.17.1 rollout gate: the oldest SPEC-023 consumer (provider CLI
@@ -1545,6 +1567,12 @@ def cb_policy_tuple_sha256(
 ) -> str:
     entry_without_digest = dict(entry)
     entry_without_digest.pop("tuple_sha256", None)
+    if entry_without_digest.get("engine_family") in ("", "apple_mlx"):
+        entry_without_digest.pop("engine_family", None)
+    else:
+        for opt_key in ("metallib_sha256", "kernel_identifier"):
+            if entry_without_digest.get(opt_key) == "":
+                entry_without_digest.pop(opt_key, None)
     identity = {
         "schema_version": CB_POLICY_TUPLE_SCHEMA,
         "release_id": release_id,
@@ -1604,8 +1632,9 @@ def validate_cb_policy(
     entry_fields = {
         "tuple_sha256", "model_key", "model_id", "model_sha256", "tokenizer_sha256",
         "chat_template_sha256", "cache_class", "kv_dtype", "requires_moe", "hardware_class",
-        "metallib_sha256", "kernel_identifier", "rollout", "cached_turns_accepted", "provenance",
+        "rollout", "cached_turns_accepted", "provenance",
     }
+    apple_mlx_entry_fields = {"metallib_sha256", "kernel_identifier"}
     provenance_fields = {
         "source", "status", "evidence_id", "package_manifest_sha256",
         "studio_campaign_sha256", "provider_cli_version", "live_executable_cdhash",
@@ -1619,7 +1648,13 @@ def validate_cb_policy(
         entry_label = f"{label}.entries[{index}]"
         if not isinstance(entry, dict):
             fail(f"{entry_label}: must be an object")
-        exact_keys(entry, entry_fields | CB_POLICY_OPTIONAL_ENTRY_FIELDS, entry_fields, entry_label)
+        engine_family = entry.get("engine_family", "apple_mlx")
+        if not isinstance(engine_family, str) or engine_family not in CB_POLICY_ENGINE_FAMILIES:
+            fail(f"{entry_label}: engine_family {engine_family!r} is unsupported")
+        is_apple_mlx = engine_family == "apple_mlx"
+        required_entry_fields = entry_fields | (apple_mlx_entry_fields if is_apple_mlx else set())
+        allowed_entry_fields = entry_fields | apple_mlx_entry_fields | CB_POLICY_OPTIONAL_ENTRY_FIELDS | {"engine_family"}
+        exact_keys(entry, allowed_entry_fields, required_entry_fields, entry_label)
         if "max_served_slots" in entry and not valid_max_served_slots(entry["max_served_slots"]):
             fail(f"{entry_label}: max_served_slots must be an integer from 1 to {CB_MAX_SERVED_SLOTS_LIMIT}")
         tuple_sha256 = entry["tuple_sha256"]
@@ -1651,13 +1686,18 @@ def validate_cb_policy(
             fail(f"{entry_label}: model_sha256 does not match the candidate catalog row")
         if row["runtime_status"] not in {"candidate", "listed", "recommendable"}:
             fail(f"{entry_label}: runtime_status is not eligible for CB policy distribution")
-        for field in ("model_id", "hardware_class", "kernel_identifier"):
+        for field in ("model_id", "hardware_class"):
             require_short_string(entry[field], f"{entry_label}.{field}")
+        if is_apple_mlx or "kernel_identifier" in entry:
+            require_short_string(entry["kernel_identifier"], f"{entry_label}.kernel_identifier")
         if entry["cache_class"] not in {"KVCacheSimple", "mixed"}:
             fail(f"{entry_label}: cache_class must be KVCacheSimple or mixed")
         if entry["kv_dtype"] not in {"fp16", "bf16"}:
             fail(f"{entry_label}: kv_dtype must be fp16 or bf16")
-        for field in ("model_sha256", "tokenizer_sha256", "chat_template_sha256", "metallib_sha256"):
+        hex64_fields = ("model_sha256", "tokenizer_sha256", "chat_template_sha256")
+        if is_apple_mlx or "metallib_sha256" in entry:
+            hex64_fields = hex64_fields + ("metallib_sha256",)
+        for field in hex64_fields:
             if not isinstance(entry[field], str) or not HEX64.fullmatch(entry[field]):
                 fail(f"{entry_label}: {field} must be lowercase 64-hex")
         for field in ("requires_moe", "cached_turns_accepted"):
@@ -2298,12 +2338,16 @@ def validate_artifact_entry(entry: object, label: str, *, allow_unmeasured_size:
     """
     if not isinstance(entry, dict):
         fail(f"{label}: artifact entry must be an object")
-    allowed = {
+    optional_fields = {
+        "notes", "min_memory_gb", "max_context_tokens",
+        "min_compute_capability", "kv_cache_dtype",
+    }
+    required_fields = {
         "runtime_format", "quantization", "source_ref", "hash_algorithm", "hash",
         "size_bytes", "min_ram_gb", "allowed_runtime_sources", "verification_status",
-        "verified_at", "notes",
+        "verified_at",
     }
-    exact_keys(entry, allowed, allowed - {"notes"}, label)
+    exact_keys(entry, required_fields | optional_fields, required_fields, label)
     runtime_format = entry["runtime_format"]
     if runtime_format not in ARTIFACT_IDENTITY_MATRIX:
         fail(f"{label}: unknown runtime_format {runtime_format!r}")
@@ -2325,6 +2369,21 @@ def validate_artifact_entry(entry: object, label: str, *, allow_unmeasured_size:
         fail(f"{label}: size_bytes must be an integer > 0")
     if not finite_number(entry["min_ram_gb"]) or not 0 < entry["min_ram_gb"] <= ARTIFACT_MIN_RAM_GB_MAX:
         fail(f"{label}: min_ram_gb must be a number in (0, {ARTIFACT_MIN_RAM_GB_MAX}]")
+    if "min_memory_gb" in entry:
+        if not finite_number(entry["min_memory_gb"]) or not 0 < entry["min_memory_gb"] <= ARTIFACT_MIN_RAM_GB_MAX:
+            fail(f"{label}: min_memory_gb must be a number in (0, {ARTIFACT_MIN_RAM_GB_MAX}]")
+    if "max_context_tokens" in entry:
+        ctx = entry["max_context_tokens"]
+        if not isinstance(ctx, int) or isinstance(ctx, bool) or not 0 < ctx <= ARTIFACT_MAX_CONTEXT_TOKENS_MAX:
+            fail(f"{label}: max_context_tokens must be an integer in (0, {ARTIFACT_MAX_CONTEXT_TOKENS_MAX}]")
+    if "min_compute_capability" in entry:
+        cc = entry["min_compute_capability"]
+        if not isinstance(cc, str) or not COMPUTE_CAPABILITY_PATTERN.fullmatch(cc):
+            fail(f"{label}: min_compute_capability {cc!r} must match ^[1-9][0-9]?\\.[0-9]$")
+    if "kv_cache_dtype" in entry:
+        kvd = entry["kv_cache_dtype"]
+        if not isinstance(kvd, str) or kvd not in ARTIFACT_KV_CACHE_DTYPES:
+            fail(f"{label}: kv_cache_dtype {kvd!r} is unsupported")
     runtime_sources = entry["allowed_runtime_sources"]
     if (
         not isinstance(runtime_sources, list)
@@ -2360,6 +2419,102 @@ def validate_artifact_entry(entry: object, label: str, *, allow_unmeasured_size:
     _validate_artifact_source_ref(entry, kinds, label)
 
 
+UNCENSORED_WEIGHT_MARKER = re.compile(
+    r"(uncensored|abliterat|heretic|(?:^|[^a-z0-9])dolphin-mistral(?:$|[^a-z0-9]))",
+    re.IGNORECASE,
+)
+NEGATED_UNCENSORED_NOTES = re.compile(
+    r"\b(?:(?:not\s+|non[\s-]+)(?:uncensored|abliterat[a-z]*|heretic)|(?:uncensored|abliterat[a-z]*|heretic)[\s-]+free)\b",
+    re.IGNORECASE,
+)
+
+
+def _has_uncensored_weight_marker(value: object) -> bool:
+    return isinstance(value, str) and bool(UNCENSORED_WEIGHT_MARKER.search(value))
+
+
+def _notes_have_uncensored_weight_marker(value: object) -> bool:
+    if not isinstance(value, str):
+        return False
+    return _has_uncensored_weight_marker(NEGATED_UNCENSORED_NOTES.sub("", value))
+
+
+def _artifact_has_uncensored_weight_marker(artifact_id: str, artifact: dict) -> bool:
+    if _has_uncensored_weight_marker(artifact_id):
+        return True
+    if _notes_have_uncensored_weight_marker(artifact.get("notes")):
+        return True
+    source_ref = artifact.get("source_ref")
+    if isinstance(source_ref, dict):
+        for field in ("repo_id", "file_path", "library_tag"):
+            if _has_uncensored_weight_marker(source_ref.get(field)):
+                return True
+    return False
+
+
+# Signed artifact feeds published before the uncensored weight-separation rule
+# (#316) that are still live or retained on the coordinator host. Each release
+# id (a catalog/autotune/release-ledger.json row) maps to the sha256 of its exact
+# autotune-artifacts.json bytes; the attachments the rule now refuses are the
+# same four in each. They are waived ONLY when the caller judges an already-live
+# release (`verify-directory --rollback-target`, or `--allow-expired-tier2`,
+# which is documented for already-live releases only); an incoming release is
+# always held to the rule, even one whose feed bytes match a pin. The pin test
+# fails after ROLLBACK_SEPARATION_GRANDFATHER_EXPIRES: remove the pins once
+# these releases have left the retained window, or renew the date with a reason.
+ROLLBACK_SEPARATION_GRANDFATHER_EXPIRES = "2027-02-15"
+ROLLBACK_SEPARATION_GRANDFATHER_RELEASES: dict[str, str] = {
+    "published-2026-12-16-grok-4-7-reprice-v320": "029b399ef1d15232530b366b638e2fc3349e6ad2a94e24411f64ac1832b51694",
+    "published-2026-12-16-flash-cached-reprice-v319": "2dbb62b984be2a12acd3b43741dad7586cb6fec320d51e5f9d412fe34069d5b7",
+    "published-2026-12-16-deepseek-1214-reprice-v318": "b49d7146bb25b53ceba88a37d6aa612f44497a8a360ea48a979c3e913d6737a0",
+}
+_ROLLBACK_SEPARATION_PINNED_ATTACHMENTS = frozenset({
+    ("google-gemma-4-26b-a4b-it", "gguf-iq4-xs-16gb"),
+    ("google-gemma-4-26b-a4b-it", "gguf-q8-0-32gb"),
+    ("qwen/qwen3.6-35b-a3b", "gguf-q4-k-m-24gb"),
+    ("qwen/qwen3.6-35b-a3b", "gguf-q6-k-32gb"),
+})
+ROLLBACK_SEPARATION_GRANDFATHER: dict[str, frozenset[tuple[str, str]]] = {
+    digest: _ROLLBACK_SEPARATION_PINNED_ATTACHMENTS
+    for digest in ROLLBACK_SEPARATION_GRANDFATHER_RELEASES.values()
+}
+
+# The attachments waived for the artifact feed being validated right now; set
+# only by validate_artifact_feed(rollback_target=True) for a pinned feed.
+_SEPARATION_WAIVER: contextvars.ContextVar[frozenset[tuple[str, str]]] = contextvars.ContextVar(
+    "_SEPARATION_WAIVER", default=frozenset()
+)
+
+
+def validate_uncensored_weight_separation(
+    model_key: str,
+    artifact_id: str,
+    artifact: dict,
+    label: str,
+) -> None:
+    """Fail closed if uncensored/abliterated/heretic weights are attached under
+    a non-uncensored base model_id, or vice versa."""
+    if (model_key, artifact_id) in _SEPARATION_WAIVER.get():
+        print(
+            f"catalog-release: WARNING: {label}: weight-separation rule waived for a pinned "
+            "pre-#316 rollback-target feed",
+            file=sys.stderr,
+        )
+        return
+    model_uncensored = _has_uncensored_weight_marker(model_key)
+    artifact_uncensored = _artifact_has_uncensored_weight_marker(artifact_id, artifact)
+    if not model_uncensored and artifact_uncensored:
+        fail(
+            f"{label}: uncensored/abliterated/heretic artifact may not be attached "
+            "to a non-uncensored base model_id"
+        )
+    if model_uncensored and not artifact_uncensored:
+        fail(
+            f"{label}: uncensored/abliterated/heretic model_id requires an "
+            "uncensored/abliterated/heretic artifact"
+        )
+
+
 def validate_artifact_models(models: object, label: str, *, allow_unmeasured_size: bool) -> None:
     """Validate the shared `models` block of the artifact source and published feed."""
     # SPEC-023 §3.7.3: `models` is an object; only each model's `artifacts` is
@@ -2392,11 +2547,15 @@ def validate_artifact_models(models: object, label: str, *, allow_unmeasured_siz
                 f"{model_label} artifact {artifact_id}",
                 allow_unmeasured_size=allow_unmeasured_size,
             )
+            validate_uncensored_weight_separation(
+                model_key,
+                artifact_id,
+                artifact,
+                f"{model_label} artifact {artifact_id}",
+            )
         primary_id = entry["primary_artifact_id"]
         if not isinstance(primary_id, str) or primary_id not in artifacts:
             fail(f"{model_label}: primary_artifact_id {primary_id!r} does not name an artifact of this model")
-        if artifacts[primary_id]["runtime_format"] != "mlx_safetensors":
-            fail(f"{model_label}: primary_artifact_id must name an mlx_safetensors artifact")
     try:
         MLX_ADMISSION_GATE.validate_mlx_precision_floors(models, label)
     except MLX_ADMISSION_GATE.MLXAdmissionGateError as exc:
@@ -2558,6 +2717,8 @@ def validate_artifact_feed(
     candidate: bytes,
     candidate_obj: dict,
     label: str = "autotune-artifacts",
+    *,
+    rollback_target: bool = False,
 ) -> dict:
     """Validate a published artifact feed against SPEC-023 §3.7.3-§3.7.5.
 
@@ -2591,7 +2752,18 @@ def validate_artifact_feed(
         fail(f"{label}: candidate_catalog_sha256 must be lowercase 64-hex")
     if digest != sha256(candidate):
         fail(f"{label}: candidate_catalog_sha256 does not match the candidate catalog bytes")
-    validate_artifact_models(value["models"], label, allow_unmeasured_size=False)
+    # A pinned pre-#316 feed judged as a rollback target is waived from the
+    # weight-separation rule for its pinned attachments only.
+    waiver = (
+        ROLLBACK_SEPARATION_GRANDFATHER.get(hashlib.sha256(data).hexdigest(), frozenset())
+        if rollback_target
+        else frozenset()
+    )
+    token = _SEPARATION_WAIVER.set(waiver)
+    try:
+        validate_artifact_models(value["models"], label, allow_unmeasured_size=False)
+    finally:
+        _SEPARATION_WAIVER.reset(token)
     require_unique_artifact_hashes(value["models"], label)
     require_primary_artifact_consistency(value["models"], candidate_obj, label)
     return value
@@ -6776,6 +6948,7 @@ def verify_directory(
     tier2_coordinator_config: pathlib.Path | None = None,
     tier2_coordinator_overlay: pathlib.Path | None = None,
     allow_expired_tier2: bool = False,
+    rollback_target: bool = False,
 ) -> None:
     candidate_path = directory / "autotune-candidates.json"
     demand_path = directory / "demand-rank.json"
@@ -6809,7 +6982,13 @@ def verify_directory(
     signed_feeds = [(candidate_path, candidate), (demand_path, demand), (rate_card_path, rate_card), (cb_policy_path, cb_policy)]
     if artifact_path.exists():
         artifacts = artifact_path.read_bytes()
-        artifact_obj = validate_artifact_feed(artifacts, candidate, candidate_obj)
+        # --allow-expired-tier2 is only passed for a release that is already live
+        # or already strictly verified before going live (the deploy's live
+        # check; the pricing-recovery helper's terminal side), so it judges the
+        # release as a rollback target too.
+        artifact_obj = validate_artifact_feed(
+            artifacts, candidate, candidate_obj, rollback_target=rollback_target or allow_expired_tier2
+        )
         # SPEC-023 v0.17.1: an assembled release is held to the same floor.
         require_feed_consumer_floor(artifact_obj["models"])
         if artifacts != canonical_sorted_bytes(artifact_obj):
@@ -7700,6 +7879,163 @@ def coordinator_credit_rows(text: str) -> dict:
     return out
 
 
+# Lowercase model keys only (RoutedRateCard.Validate requires lowercase):
+# no quotes, escapes, spaces, colons or comment characters.
+ROUTED_RATE_CARD_KEY = re.compile(r"[a-z0-9][a-z0-9._/+-]{0,255}")
+COORDINATOR_ROUTED_RATE_CARD_LINE = re.compile(r"^\s*[\"']?routed_rate_card[\"']?\s*:")
+# Any spelling of a routed_rate_card key, block or flow (the overlay check's shape).
+COORDINATOR_ROUTED_RATE_CARD_ANY = re.compile(r"""(^|[\s{,])["']?routed_rate_card["']?\s*:""")
+
+
+def parse_coordinator_routed_rate_card(text: str) -> dict:
+    """`billing.routed_rate_card` of a coordinator yaml (SPEC-005 §5.6.1),
+    mapped onto the published credit fields.
+
+    Same narrow, fail-closed reader shape as `parse_coordinator_rewards`:
+    column-0 `billing:`, the `routed_rate_card:` child at indent 2, rows at
+    indent 4, the three credit fields at indent 6, each spelled explicitly.
+    `routed_rate_card: {}` and an absent key read as no rows. Any other
+    spelling of a `routed_rate_card` key anywhere in the file fails closed,
+    so a card this reader cannot see is never treated as empty.
+    """
+    rows: dict[str, dict] = {}
+    in_billing = False
+    in_routed = False
+    found = 0
+    current: str | None = None
+    for raw_line in text.splitlines():
+        if raw_line.startswith(("---", "...", "%")):
+            fail("coordinator.yaml: multi-document markers and directives are refused")
+        line = re.sub(r"(?:(?<=\s)|^)#.*$", "", raw_line).rstrip()
+        if not line.strip():
+            continue
+        if "\t" in line:
+            if in_routed:
+                fail("coordinator.yaml: tabs are not permitted in billing.routed_rate_card")
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        body = line.strip()
+        if indent == 0:
+            in_billing = body == "billing:"
+            in_routed = False
+            current = None
+            continue
+        if in_billing and indent == 2:
+            in_routed = False
+            current = None
+            if COORDINATOR_ROUTED_RATE_CARD_LINE.match(body):
+                found += 1
+                value = body.split(":", 1)[1].strip()
+                if value == "{}":
+                    continue
+                if value:
+                    fail(f"coordinator.yaml: billing.routed_rate_card must be a block mapping or {{}}, got {value!r}")
+                in_routed = True
+            continue
+        if not in_routed:
+            continue
+        if indent == 4:
+            if not body.endswith(":"):
+                fail(f"coordinator.yaml: unexpected billing.routed_rate_card entry {escape_model_name(body)!r}")
+            raw_key = body[:-1].strip()
+            if len(raw_key) >= 2 and raw_key[0] == raw_key[-1] and raw_key[0] in "\"'":
+                raw_key = raw_key[1:-1]
+            if not ROUTED_RATE_CARD_KEY.fullmatch(raw_key):
+                fail(f"coordinator.yaml: billing.routed_rate_card key {escape_model_name(raw_key)!r} is outside "
+                     "the lowercase model-key grammar this reader accepts")
+            current = raw_key
+            if current in rows:
+                fail(f"coordinator.yaml: duplicate billing.routed_rate_card row {current!r}")
+            rows[current] = {}
+            continue
+        if indent == 6 and current is not None:
+            name, _, value = body.partition(":")
+            name = name.strip()
+            if name not in COORDINATOR_RATE_FIELD_MAP.values():
+                fail(f"coordinator.yaml: billing.routed_rate_card.{current}.{escape_model_name(name)!r} is not a credit field")
+            if name in rows[current]:
+                fail(f"coordinator.yaml: duplicate billing.routed_rate_card.{current}.{name}")
+            # 0 or no leading zero: yaml.v3 reads a zero-padded plain integer as octal.
+            if not re.fullmatch(r"0|[1-9][0-9]*", value.strip()):
+                fail(f"coordinator.yaml: billing.routed_rate_card.{current}.{name} must be a non-negative integer")
+            rows[current][name] = int(value.strip())
+            continue
+        fail(f"coordinator.yaml: unexpected line in billing.routed_rate_card: {escape_model_name(raw_line.strip())!r}")
+    spelled = sum(
+        len(COORDINATOR_ROUTED_RATE_CARD_ANY.findall(re.sub(r"(?:(?<=\s)|^)#.*$", "", raw_line)))
+        for raw_line in text.splitlines()
+    )
+    if spelled != found or found > 1:
+        fail("coordinator.yaml: cannot read billing.routed_rate_card unambiguously "
+             "(it must appear once, as a 2-space child of a column-0 billing: block)")
+    out = {}
+    for key, row in rows.items():
+        if key == "default":
+            fail("coordinator.yaml: billing.routed_rate_card.default is not allowed")
+        missing = sorted(set(COORDINATOR_RATE_FIELD_MAP.values()) - set(row))
+        if missing:
+            fail(f"coordinator.yaml: billing.routed_rate_card.{key} is missing {missing} "
+                 "(a pricing release reads only explicitly spelled routed rows)")
+        out[key] = {field: row[coordinator_field] for field, coordinator_field in COORDINATOR_RATE_FIELD_MAP.items()}
+    return out
+
+
+def _go_json_string(value: str) -> str:
+    """`encoding/json` string encoding (HTML-escaping on, as json.Marshal)."""
+    out = ['"']
+    for ch in value:
+        code = ord(ch)
+        if ch in '"\\':
+            out.append("\\" + ch)
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\r":
+            out.append("\\r")
+        elif ch == "\t":
+            out.append("\\t")
+        elif ch == "\b":
+            out.append("\\b")
+        elif ch == "\f":
+            out.append("\\f")
+        elif code < 0x20 or ch in "<>&" or code in (0x2028, 0x2029):
+            out.append(f"\\u{code:04x}")
+        else:
+            out.append(ch)
+    out.append('"')
+    return "".join(out)
+
+
+def go_rate_table_sha256(table: dict) -> str:
+    """`billing.RateTableDigest` of a credit table: sha256 of Go's json.Marshal of
+    map[string]RateCardEntry (keys in byte order, each entry as
+    RateCardEntry.MarshalJSON). Comparing it with the coordinator's dry-load
+    `rate_table_sha256` proves this script's view of the effective table,
+    routed rows included, is exactly what the coordinator loaded."""
+    parts = []
+    for key in sorted(table, key=lambda k: k.encode("utf-8")):
+        row = table[key]
+        parts.append(
+            _go_json_string(key)
+            + ':{"prompt_rate_per_mtok":%d,"prompt_cache_hit_rate_per_mtok":%d,"completion_rate_per_mtok":%d}'
+            % (row["prompt_rate_per_mtok"], row["prompt_cache_hit_rate_per_mtok"], row["completion_rate_per_mtok"])
+        )
+    return sha256(("{" + ",".join(parts) + "}").encode("utf-8"))
+
+
+def pricing_effective_table(rows: dict, routed: dict) -> dict:
+    """Port of `billing.EffectiveRewardsConfig`: the table the coordinator bills
+    from, rewards.rate_card rows merged with billing.routed_rate_card rows
+    (rewards wins; a routed `default` never applies). `rate_row_for` over this
+    table resolves exactly as `billing.RateForWithRouted` while routed keys are
+    disjoint from rewards keys or identical to them, which the coordinator
+    enforces."""
+    if not routed:
+        return rows
+    merged = {key: row for key, row in routed.items() if key != "default"}
+    merged.update(rows)
+    return merged
+
+
 def pricing_table_sha256(credit_rows: dict) -> str:
     return sha256(pricing_canonical_bytes(credit_rows))
 
@@ -7826,14 +8162,24 @@ def pricing_effective_diff(
     pinned_names: set[str],
     ack_data: bytes,
     new_names: set[str] = frozenset(),
+    routed: dict | None = None,
 ) -> tuple[dict, dict]:
     """(diff, new): `diff` is the operator-acked object over table keys ∪ release
     names ∪ PINNED names; `new` covers only names first seen after pinning and is
     kept out of the digest, so a name leaving the window never invalidates the
-    ack while a new name that creates an unacknowledged move still refuses."""
+    ack while a new name that creates an unacknowledged move still refuses.
+
+    `rows` and the table digests describe the signed rate-card rows (what the
+    release changes); per-name moves are judged on the effective tables, the
+    signed rows merged with the live `billing.routed_rate_card` (`routed`,
+    the same on both sides: a pricing release changes only rewards.rate_card).
+    A row that leaves the signed card while an identical routed row is live is
+    therefore a row removal but no price move."""
     acks = load_pricing_move_acks(ack_data, "acknowledged-pricing-moves.json")
     names = set(base_names) | set(live) | set(candidate) | set(pinned_names)
-    moves = pricing_model_moves(live, candidate, names, acks)
+    routed = routed or {}
+    live_effective, candidate_effective = pricing_effective_table(live, routed), pricing_effective_table(candidate, routed)
+    moves = pricing_model_moves(live_effective, candidate_effective, names, acks)
     diff = {
         "schema_version": PRICING_EFFECTIVE_DIFF_SCHEMA,
         "live_table_sha256": pricing_table_sha256(live),
@@ -7844,7 +8190,7 @@ def pricing_effective_diff(
         "rows": pricing_rows_diff(live, candidate),
         **moves,
     }
-    return diff, pricing_model_moves(live, candidate, set(new_names) - names, acks)
+    return diff, pricing_model_moves(live_effective, candidate_effective, set(new_names) - names, acks)
 
 
 PRICING_ACKNOWLEDGED_SCHEMA = "macprovider.pricing-acknowledged.v1"
@@ -7931,8 +8277,10 @@ def cmd_pricing_effective_diff(
         except UnicodeDecodeError as exc:
             fail(f"{live_config}: not UTF-8: {exc}")
         live = coordinator_credit_rows(live_text)
+        routed = parse_coordinator_routed_rate_card(live_text)
     else:
         live = pricing_credit_rows(validate_rate_card(live_rate_card.read_bytes())["rows"])
+        routed = {}
     candidate = pricing_credit_rows(validate_rate_card(candidate_rate_card.read_bytes())["rows"])
     base_names: set[str] = set()
     try:
@@ -7942,12 +8290,17 @@ def cmd_pricing_effective_diff(
         fail(f"pricing-effective-diff: malformed release input: {exc!r}")
     pinned = load_model_name_list(pinned_names_path.read_bytes(), str(pinned_names_path))
     new = set() if new_names_path is None else load_model_name_list(new_names_path.read_bytes(), str(new_names_path))
-    diff, new_moves = pricing_effective_diff(live, candidate, base_names, pinned, ack_path.read_bytes(), new)
+    diff, new_moves = pricing_effective_diff(live, candidate, base_names, pinned, ack_path.read_bytes(), new, routed)
     data = pricing_canonical_bytes(diff)
     write_new_file(output, data)
     ok = not diff["unacknowledged_moves"] and not new_moves["unacknowledged_moves"]
     print(json.dumps({
         "ok": ok,
+        # Checked against the candidate dry-load's rate_table_sha256 on the host.
+        "candidate_effective_rate_table_sha256": go_rate_table_sha256(pricing_effective_table(candidate, routed)),
+        # Checked against the applied record's rate_table_sha256: a routed row
+        # this reader sees but the coordinator does not load shows on one side.
+        "live_effective_rate_table_sha256": go_rate_table_sha256(pricing_effective_table(live, routed)),
         "pricing_diff_sha256": sha256(data),
         "pinned_names_sha256": diff["pinned_names_sha256"],
         "unresolved_names": diff["unresolved_names"],
@@ -7965,8 +8318,14 @@ def _content_gate_pricing(
     ack_data: bytes | None,
     pricing_diff: bytes | None,
     pricing_diff_sha256: str | None,
+    routed_config: bytes | None = None,
 ) -> dict:
-    """#1693 pricing scope. Returns the `pricing` rows diff; appends refusals to `by_lane`."""
+    """#1693 pricing scope. Returns the `pricing` rows diff; appends refusals to `by_lane`.
+
+    `routed_config` is the reviewed coordinator.yaml whose
+    `billing.routed_rate_card` the offline move check merges into both tables
+    (see `pricing_effective_diff`); the on-host diff merges the live one, so a
+    move is accepted only when both agree that it is none."""
     release_obj = strict_json((release / RATE_CARD_FEED_NAME).read_bytes(), f"{release}/{RATE_CARD_FEED_NAME}")
     live_obj = strict_json((live / RATE_CARD_FEED_NAME).read_bytes(), f"{live}/{RATE_CARD_FEED_NAME}")
     live_rows, release_rows = live_obj["rows"], release_obj["rows"]
@@ -7996,8 +8355,20 @@ def _content_gate_pricing(
     except CatalogError as exc:
         by_lane["pricing-unacked-move"].append(str(exc))
         return rows_diff
+    routed: dict = {}
+    if routed_config is not None:
+        try:
+            routed = parse_coordinator_routed_rate_card(routed_config.decode("utf-8"))
+        except (CatalogError, UnicodeDecodeError) as exc:
+            by_lane["pricing-unacked-move"].append(f"reviewed coordinator.yaml billing.routed_rate_card: {exc}")
+            return rows_diff
     names = release_model_names(release) | release_model_names(live)
-    offline = pricing_model_moves(live_credits, release_credits, names | set(live_credits) | set(release_credits), acks)
+    offline = pricing_model_moves(
+        pricing_effective_table(live_credits, routed),
+        pricing_effective_table(release_credits, routed),
+        names | set(live_credits) | set(release_credits),
+        acks,
+    )
     for name in offline["unacknowledged_moves"]:
         by_lane["pricing-unacked-move"].append(
             f"served model {name!r} moves rate row without an entry in acknowledged-pricing-moves.json"
@@ -8153,7 +8524,18 @@ def content_gate(
 
     if ack_data is None and commit is None and ACKNOWLEDGED_PRICING_MOVES_PATH.exists():
         ack_data = ACKNOWLEDGED_PRICING_MOVES_PATH.read_bytes()
-    pricing = _content_gate_pricing(release, live, by_lane, ack_data, pricing_diff, pricing_diff_sha256)
+    # The reviewed coordinator.yaml carries the billing.routed_rate_card the
+    # offline move check merges: the commit's bytes, else the sha-pinned Tier-2
+    # trust root (the reviewed commit's coordinator.yaml beside a shipped
+    # verifier), else the working tree's.
+    if commit is not None:
+        routed_config = _git_show(repo, commit, COORDINATOR_CONFIG_REPO_PATH)
+    elif tier2_coordinator_config is not None:
+        routed_config = tier2_coordinator_config.read_bytes()
+    else:
+        working = repo / COORDINATOR_CONFIG_REPO_PATH
+        routed_config = working.read_bytes() if working.exists() else None
+    pricing = _content_gate_pricing(release, live, by_lane, ack_data, pricing_diff, pricing_diff_sha256, routed_config)
     if ack_missing and any(pricing.values()):
         by_lane["unverified-commit"].append(f"commit {commit} lacks {ACKNOWLEDGED_PRICING_MOVES_PATH.relative_to(ROOT)}")
     commit_block_sha256 = None
@@ -8592,7 +8974,16 @@ def main() -> int:
         action="store_true",
         help=(
             "accept a Tier-2 catalog past expires_at (its signature and every other check still apply). "
-            "Only for judging an ALREADY-LIVE release, never an incoming one"
+            "Only for judging an ALREADY-LIVE release, never an incoming one; implies --rollback-target"
+        ),
+    )
+    directory_parser.add_argument(
+        "--rollback-target",
+        action="store_true",
+        help=(
+            "judge an ALREADY-LIVE release as a rollback target: a feed pinned in "
+            "ROLLBACK_SEPARATION_GRANDFATHER is waived from the uncensored weight-separation "
+            "rule for its pinned attachments only. Never for an incoming release"
         ),
     )
     check_parser = sub.add_parser("check-tier2-binding")
@@ -8789,6 +9180,7 @@ def main() -> int:
                 args.tier2_coordinator_config,
                 args.tier2_coordinator_overlay,
                 args.allow_expired_tier2,
+                args.rollback_target,
             )
         elif args.command == "check-tier2-binding":
             cmd_check_tier2_binding(args.candidate, args.tier2, args.require_serving, args.rate_card, args.exclusions)

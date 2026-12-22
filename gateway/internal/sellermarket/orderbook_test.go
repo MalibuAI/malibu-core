@@ -29,7 +29,8 @@ func (c *testClock) add(d time.Duration) {
 func newTestBook(t *testing.T) (*OrderBook, *Store, *testClock) {
 	t.Helper()
 	s := openTestStore(t)
-	clk := &testClock{t: time.Date(2026, 12, 14, 10, 0, 0, 0, time.UTC)}
+	now := time.Now().UTC()
+	clk := &testClock{t: time.Date(now.Year(), now.Month(), now.Day(), 10, 0, 0, 0, time.UTC)}
 	b := NewOrderBook(s, NewTestVault(t), &fakeWallets{all: testPayoutAddr, addrs: map[string]string{}}, 0)
 	b.SetClock(clk.now)
 	return b, s, clk
@@ -37,6 +38,9 @@ func newTestBook(t *testing.T) (*OrderBook, *Store, *testClock) {
 
 func mustCreate(t *testing.T, s *Store, o Offer) Offer {
 	t.Helper()
+	if o.TermsVersion == "" {
+		o.TermsVersion, o.AckProviderTermsAt, o.AckPersistsStateAt = SellerTermsVersion, testAckAt, testAckAt
+	}
 	out, err := s.CreateOffer(context.Background(), o)
 	if err != nil {
 		t.Fatalf("CreateOffer(%s): %v", o.ID, err)
@@ -65,26 +69,27 @@ func TestOrderBookReloadIntervalClamp(t *testing.T) {
 func TestOrderBookSortsCheapestFirstAndMatchesAliases(t *testing.T) {
 	ctx := context.Background()
 	b, s, _ := newTestBook(t)
-	cheap := testOffer("off_cheap", "acct_a", "fp1")
-	cheap.PricingMode, cheap.CostMultiplierBps = PricingModeCostMultiplier, 5_500
+	deepest := testOffer("off_deepest", "acct_a", "fp1")
+	deepest.PricingMode, deepest.CostMultiplierBps = PricingModeCostMultiplier, 500
 	mid := testOffer("off_mid", "acct_b", "fp2")
-	mid.PricingMode, mid.CostMultiplierBps = PricingModeCostMultiplier, 9_000
-	buyback := testOffer("off_buyback", "acct_c", "fp3")
+	mid.PricingMode, mid.CostMultiplierBps = PricingModeCostMultiplier, 5_500
+	floor := testOffer("off_floor", "acct_c", "fp3")
+	floor.PricingMode, floor.CostMultiplierBps = PricingModeCostMultiplier, 7_000
 	alias := testOffer("off_alias", "acct_d", "fp4")
 	alias.Model = "GPT-5.1-Latest"
-	alias.PricingMode, alias.CostMultiplierBps = PricingModeCostMultiplier, 7_000
+	alias.PricingMode, alias.CostMultiplierBps = PricingModeCostMultiplier, 6_000
 	anth := testOffer("off_anth", "acct_e", "fp5")
 	anth.RouteKind, anth.PricingMode, anth.CostMultiplierBps = RouteKindAnthropic, PricingModeCostMultiplier, 5_000
 	paused := testOffer("off_paused", "acct_f", "fp6")
 	paused.Status = OfferStatusInactive
-	for _, o := range []Offer{buyback, mid, cheap, alias, anth, paused} {
+	for _, o := range []Offer{floor, mid, deepest, alias, anth, paused} {
 		mustCreate(t, s, o)
 	}
 	if err := b.Reload(ctx); err != nil {
 		t.Fatal(err)
 	}
 	got := ids(b.SelectOffers([]string{"gpt-5.1", " gpt-5.1-latest ", "gpt-5.1"}, ""))
-	want := []string{"off_cheap", "off_alias", "off_mid", "off_buyback"}
+	want := []string{"off_deepest", "off_mid", "off_alias", "off_floor"}
 	if len(got) != len(want) {
 		t.Fatalf("SelectOffers = %v, want %v", got, want)
 	}

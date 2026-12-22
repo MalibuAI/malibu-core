@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -92,17 +93,23 @@ func readServingRow(t *testing.T, dbPath, accountID string) servingRow {
 		t.Fatalf("sql.Open: %v", err)
 	}
 	defer db.Close()
-	var row servingRow
-	err = db.QueryRow(`
-		SELECT gw_first_reasoning_ms, gw_first_answer_ms, gw_output_tps_millitokens,
-			streaming_mode, serving_engine, completion_tokens, provider_reported_first_answer_ms
-		FROM demand_events WHERE buyer_hash = ? ORDER BY event_id DESC LIMIT 1`,
-		demandBuyerHash("test-key-hash-secret", accountID)).Scan(&row.firstReasoning, &row.firstAnswer, &row.outputTPS,
-		&row.streamingMode, &row.servingEngine, &row.completionTokens, &row.providerFirstAnswer)
-	if err != nil {
-		t.Fatalf("serving row for %s: %v", accountID, err)
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		var row servingRow
+		err = db.QueryRow(`
+			SELECT gw_first_reasoning_ms, gw_first_answer_ms, gw_output_tps_millitokens,
+				streaming_mode, serving_engine, completion_tokens, provider_reported_first_answer_ms
+			FROM demand_events WHERE buyer_hash = ? ORDER BY event_id DESC LIMIT 1`,
+			demandBuyerHash("test-key-hash-secret", accountID)).Scan(&row.firstReasoning, &row.firstAnswer, &row.outputTPS,
+			&row.streamingMode, &row.servingEngine, &row.completionTokens, &row.providerFirstAnswer)
+		if err == nil {
+			return row
+		}
+		if !errors.Is(err, sql.ErrNoRows) || time.Now().After(deadline) {
+			t.Fatalf("serving row for %s: %v", accountID, err)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
-	return row
 }
 
 func servingTestHarness(t *testing.T, mode string, frames []timedFrame) (http.Handler, func(string) string, string) {
@@ -375,8 +382,10 @@ func TestServingSnapshotRateGates(t *testing.T) {
 func TestServingEngineFromRouteTrace(t *testing.T) {
 	cases := map[string]string{
 		servingTestRouteTrace: "continuous_batching",
-		"v=1; phase=interactive; basis=measured; evidence=fresh; engine=native_mtp; latency=low": "native_mtp",
-		"v=1; phase=interactive; basis=measured; evidence=fresh; engine=shard; latency=low":      "unknown",
+		"v=1; phase=interactive; basis=measured; evidence=fresh; engine=native_mtp; latency=low":  "native_mtp",
+		"v=1; phase=interactive; basis=measured; evidence=fresh; engine=shard; latency=low":       "unknown",
+		"v=1; phase=interactive; basis=measured; evidence=fresh; engine=vllm_cuda; latency=low":   "unknown",
+		"v=1; phase=interactive; basis=measured; evidence=fresh; engine=tee_enclave; latency=low": "unknown",
 		"": "unknown",
 	}
 	for value, want := range cases {
@@ -720,8 +729,17 @@ func TestServingProviderLabelsNonStreamedAndKeepLastValue(t *testing.T) {
 }
 
 func TestServingVocabulariesMatchStoredChecks(t *testing.T) {
-	if !slices.Equal(routeTraceEngineValues, storage.DemandServingEngines) {
-		t.Fatalf("route-trace engines %v != stored %v", routeTraceEngineValues, storage.DemandServingEngines)
+	// The stored demand_events serving_engine CHECK vocabulary is pinned
+	// exactly; widening it needs a table-rebuild migration.
+	if want := []string{"general_mlx", "continuous_batching", "native_mtp", "unknown"}; !slices.Equal(storage.DemandServingEngines, want) {
+		t.Fatalf("stored engines %v != pinned %v", storage.DemandServingEngines, want)
+	}
+	// malibu-core#40: the buyer-visible vocabulary is a superset of the
+	// stored one; classes outside the stored CHECK record as unknown.
+	for _, engine := range storage.DemandServingEngines {
+		if !slices.Contains(routeTraceEngineValues, engine) {
+			t.Fatalf("stored engine %q missing from route-trace engines %v", engine, routeTraceEngineValues)
+		}
 	}
 	if !slices.Equal(streamingModeValues, storage.DemandStreamingModes) {
 		t.Fatalf("streaming modes %v != stored %v", streamingModeValues, storage.DemandStreamingModes)

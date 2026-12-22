@@ -11,7 +11,10 @@ const defaultJournalSizeLimitBytes = 64 << 20
 
 // sqliteDSN builds a modernc.org/sqlite DSN with the project's standard
 // pragma set (busy_timeout, foreign_keys, auto_vacuum=INCREMENTAL, WAL,
-// synchronous=NORMAL, secure_delete=ON, journal_size_limit=64MiB).
+// synchronous=NORMAL, secure_delete=ON, journal_size_limit=64MiB,
+// cache_size=-16MiB, mmap_size=64MiB). Private page cache is capped at
+// 48 MiB worst case across 1 writer (-16384 KiB) + 8 read-only connections
+// (-4096 KiB each); mmap is shared file-backed OS page cache.
 //
 // auto_vacuum(INCREMENTAL) is applied before journal_mode(WAL) so brand-new
 // databases initialize with incremental auto-vacuum enabled; on existing
@@ -32,6 +35,8 @@ func sqliteDSN(path string) string {
 		"synchronous(NORMAL)",
 		"secure_delete(ON)",
 		"journal_size_limit=67108864",
+		"cache_size(-16384)",
+		"mmap_size(67108864)",
 	} {
 		values.Add("_pragma", pragma)
 	}
@@ -63,6 +68,8 @@ func sqliteReadOnlyDSN(path string) string {
 		// follows. synchronous pinned to NORMAL for parity.
 		"synchronous(NORMAL)",
 		"query_only(1)",
+		"cache_size(-4096)",
+		"mmap_size(67108864)",
 	} {
 		values.Add("_pragma", pragma)
 	}

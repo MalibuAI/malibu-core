@@ -34,7 +34,7 @@ CREATE TABLE IF NOT EXISTS media_holds (
     account_id TEXT NOT NULL,
     request_id TEXT NOT NULL UNIQUE,
     model TEXT NOT NULL,
-    kind TEXT NOT NULL CHECK(kind IN ('image','video')),
+    kind TEXT NOT NULL CHECK(kind IN ('image','video','speech','transcription','realtime')),
     size TEXT NOT NULL,
     quality TEXT NOT NULL DEFAULT '',
     tier_max_duration_seconds INTEGER NOT NULL DEFAULT 0 CHECK(tier_max_duration_seconds >= 0),
@@ -45,6 +45,7 @@ CREATE TABLE IF NOT EXISTS media_holds (
     bound_credits INTEGER NOT NULL CHECK(bound_credits > 0 AND bound_credits = max_units * unit_credits),
     rate_card_sha256 TEXT NOT NULL,
     key_id TEXT NOT NULL DEFAULT '',
+    crypto_only INTEGER NOT NULL DEFAULT 0 CHECK(crypto_only IN (0,1)),
     status TEXT NOT NULL CHECK(status IN ('active','closed')),
     created_at TEXT NOT NULL,
     closed_at TEXT NULL
@@ -57,7 +58,7 @@ CREATE TABLE IF NOT EXISTS media_billing_charges (
     request_id TEXT NOT NULL UNIQUE,
     account_id TEXT NOT NULL,
     model TEXT NOT NULL,
-    kind TEXT NOT NULL CHECK(kind IN ('image','video')),
+    kind TEXT NOT NULL CHECK(kind IN ('image','video','speech','transcription','realtime')),
     size TEXT NOT NULL,
     quality TEXT NOT NULL DEFAULT '',
     funding TEXT NOT NULL CHECK(funding IN ('prepaid','allowance')),
@@ -96,6 +97,19 @@ var mediaPromoSourceWidenings = []schemaCheckWidening{
 	{table: "promo_credit_charges", from: promoSourceTypeCheckV1, to: promoSourceTypeCheckV2},
 }
 
+// Media holds and charges gain the voice kinds. As above, only the stored
+// CHECK text changes and existing rows are not rewritten; contract 18 is
+// recorded with the first voice hold.
+const (
+	mediaKindCheckV1 = "CHECK(kind IN ('image','video'))"
+	mediaKindCheckV2 = "CHECK(kind IN ('image','video','speech','transcription','realtime'))"
+)
+
+var mediaVoiceKindWidenings = []schemaCheckWidening{
+	{table: "media_holds", from: mediaKindCheckV1, to: mediaKindCheckV2},
+	{table: "media_billing_charges", from: mediaKindCheckV1, to: mediaKindCheckV2},
+}
+
 var (
 	ErrMediaInvalid      = errors.New("media billing: invalid input")
 	ErrMediaUnpriced     = errors.New("media billing: no media rate-card row")
@@ -105,10 +119,11 @@ var (
 	// from the line item already stored for the hold (for example a late
 	// close after the stale-hold reaper refunded it). The caller MUST NOT
 	// deliver output it has not been charged for.
-	ErrMediaHoldSettled         = errors.New("media billing: hold already settled differently")
-	ErrMediaInsufficientPrepaid = errors.New("media billing: insufficient prepaid balance")
-	ErrMediaAllowanceExhausted  = errors.New("media billing: allowance exhausted")
-	ErrMediaBillingUnsupported  = errors.New("media billing: account billing mode unsupported")
+	ErrMediaHoldSettled           = errors.New("media billing: hold already settled differently")
+	ErrMediaInsufficientPrepaid   = errors.New("media billing: insufficient prepaid balance")
+	ErrMediaCryptoFundingRequired = errors.New("media billing: crypto-funded prepaid balance required")
+	ErrMediaAllowanceExhausted    = errors.New("media billing: allowance exhausted")
+	ErrMediaBillingUnsupported    = errors.New("media billing: account billing mode unsupported")
 )
 
 // Media job outcomes. Only succeeded bills; the others refund the hold.
@@ -120,7 +135,9 @@ const (
 )
 
 // MediaHoldAdmission asks for a hold on one media job. Units is the number of
-// images requested (n) or the requested video duration in whole seconds.
+// images requested (n), the requested video duration in whole seconds, the
+// input characters of a speech request, or the audio or session seconds of a
+// transcription or realtime segment.
 type MediaHoldAdmission struct {
 	HoldID    string
 	AccountID string
@@ -149,6 +166,7 @@ type MediaHold struct {
 	TierMaxDurationSeconds int64  `json:"tier_max_duration_seconds,omitempty"`
 	RateCardSHA256         string `json:"rate_card_sha256"`
 	KeyID                  string `json:"key_id,omitempty"`
+	CryptoOnly             bool   `json:"crypto_only,omitempty"`
 	Funding                string `json:"funding"`
 	Day                    string `json:"day"`
 	MaxUnits               int64  `json:"max_units"`
@@ -222,10 +240,22 @@ func (s *Store) ensureMediaBillingTables(ctx context.Context) error {
 	if _, err := s.db.ExecContext(ctx, mediaBillingSchema); err != nil {
 		return fmt.Errorf("media billing schema: %w", err)
 	}
+	exists, err := s.columnExists(ctx, "media_holds", "crypto_only")
+	if err != nil {
+		return fmt.Errorf("media billing: check crypto_only column: %w", err)
+	}
+	if !exists {
+		if _, err := s.db.ExecContext(ctx, `ALTER TABLE media_holds ADD COLUMN crypto_only INTEGER NOT NULL DEFAULT 0 CHECK(crypto_only IN (0,1))`); err != nil {
+			return fmt.Errorf("media billing: add crypto_only column: %w", err)
+		}
+	}
 	// No floor here: the widening alone is readable by a contract-8 binary.
 	// Contract 9 is recorded with the first media hold.
 	if err := s.widenSchemaChecks(ctx, mediaPromoSourceWidenings, 0); err != nil {
 		return fmt.Errorf("media billing: widen promo source_type: %w", err)
+	}
+	if err := s.widenSchemaChecks(ctx, mediaVoiceKindWidenings, 0); err != nil {
+		return fmt.Errorf("media billing: widen media kind: %w", err)
 	}
 	return nil
 }
@@ -235,7 +265,7 @@ func (s *Store) ensureMediaBillingTables(ctx context.Context) error {
 func (s *Store) SetMediaRateCard(card config.MediaRateCard) {
 	cp := make(config.MediaRateCard, len(card))
 	for k, v := range card {
-		e := config.MediaRateCardEntry{Kind: v.Kind}
+		e := config.MediaRateCardEntry{Kind: v.Kind, CryptoOnly: v.CryptoOnly, Restricted: v.Restricted, CreditsPerUnit: v.CreditsPerUnit}
 		e.Images = append([]config.MediaImageRate(nil), v.Images...)
 		e.Videos = append([]config.MediaVideoRate(nil), v.Videos...)
 		cp[k] = e
@@ -277,8 +307,20 @@ func ResolveMediaPrice(card config.MediaRateCard, kind, model, size, quality str
 			return config.MediaPrice{}, ErrMediaUnpriced
 		}
 		return p, nil
+	case config.MediaKindSpeech, config.MediaKindTranscription, config.MediaKindRealtime:
+		if limit := config.MaxMediaAudioUnits(kind); units <= 0 || units > limit {
+			return config.MediaPrice{}, fmt.Errorf("%w: %s units must be in [1, %d]", ErrMediaInvalid, kind, limit)
+		}
+		if size != config.MediaAudioSize || strings.TrimSpace(quality) != "" {
+			return config.MediaPrice{}, fmt.Errorf("%w: voice jobs take size %q and no quality", ErrMediaInvalid, config.MediaAudioSize)
+		}
+		p, ok := card.AudioPrice(kind, model)
+		if !ok {
+			return config.MediaPrice{}, ErrMediaUnpriced
+		}
+		return p, nil
 	default:
-		return config.MediaPrice{}, fmt.Errorf("%w: kind must be image or video", ErrMediaInvalid)
+		return config.MediaPrice{}, fmt.Errorf("%w: kind must be image, video, speech, transcription or realtime", ErrMediaInvalid)
 	}
 }
 
@@ -390,6 +432,9 @@ func (s *Store) AdmitMediaHold(ctx context.Context, in MediaHoldAdmission) (Medi
 		if priceErr != nil {
 			return priceErr
 		}
+		if price.CryptoOnly && in.Funding == RoutedFundingAllowance {
+			return ErrMediaCryptoFundingRequired
+		}
 		// The routed lane shares the receipt lookup by request_id; a media
 		// job may not reuse one of its ids.
 		var routedTaken int
@@ -402,15 +447,19 @@ func (s *Store) AdmitMediaHold(ctx context.Context, in MediaHoldAdmission) (Medi
 
 		funding := in.Funding
 		if funding == RoutedFundingAuto {
-			var err error
-			funding, err = selectAutoFundingTx(ctx, conn, in.AccountID, day, bound)
-			switch {
-			case errors.Is(err, errAutoAllowanceExhausted):
-				return ErrMediaAllowanceExhausted
-			case errors.Is(err, errAutoBillingUnsupported):
-				return ErrMediaBillingUnsupported
-			case err != nil:
-				return err
+			if price.CryptoOnly {
+				funding = RoutedFundingPrepaid
+			} else {
+				var err error
+				funding, err = selectAutoFundingTx(ctx, conn, in.AccountID, day, bound)
+				switch {
+				case errors.Is(err, errAutoAllowanceExhausted):
+					return ErrMediaAllowanceExhausted
+				case errors.Is(err, errAutoBillingUnsupported):
+					return ErrMediaBillingUnsupported
+				case err != nil:
+					return err
+				}
 			}
 		}
 
@@ -422,20 +471,54 @@ func (s *Store) AdmitMediaHold(ctx context.Context, in MediaHoldAdmission) (Medi
 				return err
 			}
 			if !known {
+				if price.CryptoOnly {
+					return ErrMediaCryptoFundingRequired
+				}
 				return ErrMediaBillingUnsupported
 			}
 			bal, err := prepaidBalance(ctx, conn, in.AccountID)
 			if err != nil {
 				return err
 			}
-			if bal.Available() <= 0 || bound > bal.Available() {
-				return ErrMediaInsufficientPrepaid
-			}
-			if ka, err = prepareKeyAdmissionTx(ctx, conn, in.AccountID, in.RequestID, in.KeyID, price.Model, in.Now); err != nil {
-				return err
-			}
-			if err := upsertPromoHoldTx(ctx, conn, in.AccountID, in.RequestID, "media", min(bound, bal.PromoAvailable()), true, in.Now); err != nil {
-				return err
+			if price.CryptoOnly {
+				if bal.StripeBlocked() {
+					return ErrMediaInsufficientPrepaid
+				}
+				remaining, attr, err := ensureCryptoHeadroomRowTx(ctx, conn, in.AccountID, 0, 0, true)
+				if err != nil {
+					return err
+				}
+				cryptoPaid, alreadyAttribs := attr.cryptoPaid, attr.alreadyAttribs
+				reservedCryptoOnly, err := reservedCryptoOnlyMediaHoldsTx(ctx, conn, in.AccountID)
+				if err != nil {
+					return err
+				}
+				cryptoRemaining := max(min(remaining, max(cryptoPaid-alreadyAttribs, 0))-reservedCryptoOnly, 0)
+				if cryptoRemaining < bound {
+					if cryptoPaid == 0 || bal.Available() >= bound {
+						return ErrMediaCryptoFundingRequired
+					}
+					return ErrMediaInsufficientPrepaid
+				}
+				if bal.USDCAvailable() < bound {
+					if bal.Available() >= bound {
+						return ErrMediaCryptoFundingRequired
+					}
+					return ErrMediaInsufficientPrepaid
+				}
+				if ka, err = prepareKeyAdmissionTx(ctx, conn, in.AccountID, in.RequestID, in.KeyID, price.Model, in.Now); err != nil {
+					return err
+				}
+			} else {
+				if bal.Available() <= 0 || bound > bal.Available() {
+					return ErrMediaInsufficientPrepaid
+				}
+				if ka, err = prepareKeyAdmissionTx(ctx, conn, in.AccountID, in.RequestID, in.KeyID, price.Model, in.Now); err != nil {
+					return err
+				}
+				if err := upsertPromoHoldTx(ctx, conn, in.AccountID, in.RequestID, "media", min(bound, bal.PromoAvailable()), true, in.Now); err != nil {
+					return err
+				}
 			}
 		case RoutedFundingAllowance:
 			granted, spent, held, err := allowanceBalance(ctx, conn, in.AccountID, day)
@@ -447,17 +530,28 @@ func (s *Store) AdmitMediaHold(ctx context.Context, in MediaHoldAdmission) (Medi
 			}
 		}
 
-		if err := recordBillingCompatFloorExec(ctx, conn, billingCompatContractMediaBilling); err != nil {
+		compatContract := int64(billingCompatContractMediaBilling)
+		if price.CryptoOnly {
+			compatContract = billingCompatContractCryptoOnlyMedia
+		}
+		if config.IsMediaAudioKind(price.Kind) {
+			compatContract = billingCompatContractVoiceMedia
+		}
+		if err := recordBillingCompatFloorExec(ctx, conn, compatContract); err != nil {
 			return fmt.Errorf("media billing: compat floor: %w", err)
+		}
+		cryptoOnlyInt := 0
+		if price.CryptoOnly {
+			cryptoOnlyInt = 1
 		}
 		createdAt := in.Now.UTC().Format(time.RFC3339Nano)
 		if _, err := conn.ExecContext(ctx, `
 INSERT INTO media_holds (
     hold_id, account_id, request_id, model, kind, size, quality, tier_max_duration_seconds,
-    funding, day, max_units, unit_credits, bound_credits, rate_card_sha256, key_id, status, created_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)`,
+    funding, day, max_units, unit_credits, bound_credits, rate_card_sha256, key_id, crypto_only, status, created_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)`,
 			holdID, in.AccountID, in.RequestID, price.Model, price.Kind, price.Size, price.Quality, price.MaxDuration,
-			funding, day, in.Units, price.UnitCredits, bound, card.Digest(), in.KeyID, createdAt); err != nil {
+			funding, day, in.Units, price.UnitCredits, bound, card.Digest(), in.KeyID, cryptoOnlyInt, createdAt); err != nil {
 			return fmt.Errorf("media billing: insert hold: %w", err)
 		}
 		// SPEC-052-R006: a no-op unless a prepaid admission prepared a key.
@@ -481,6 +575,7 @@ INSERT INTO media_holds (
 			BoundCredits:           bound,
 			RateCardSHA256:         card.Digest(),
 			KeyID:                  in.KeyID,
+			CryptoOnly:             price.CryptoOnly,
 			Status:                 "active",
 			CreatedAt:              createdAt,
 		}
@@ -734,14 +829,15 @@ func (s *Store) lookupMediaBuyerReceipt(ctx context.Context, accountID, requestI
 }
 
 const mediaHoldColumns = `hold_id, account_id, request_id, model, kind, size, quality, tier_max_duration_seconds,
-       funding, day, max_units, unit_credits, bound_credits, rate_card_sha256, key_id, status, created_at, closed_at`
+       funding, day, max_units, unit_credits, bound_credits, rate_card_sha256, key_id, crypto_only, status, created_at, closed_at`
 
 func scanMediaHoldWhere(ctx context.Context, q allowanceDB, clause, arg string) (MediaHold, bool, error) {
 	var h MediaHold
+	var cryptoOnlyInt int
 	var closed sql.NullString
 	err := q.QueryRowContext(ctx, `SELECT `+mediaHoldColumns+` FROM media_holds WHERE `+clause, arg).Scan(
 		&h.HoldID, &h.AccountID, &h.RequestID, &h.Model, &h.Kind, &h.Size, &h.Quality, &h.TierMaxDurationSeconds,
-		&h.Funding, &h.Day, &h.MaxUnits, &h.UnitCredits, &h.BoundCredits, &h.RateCardSHA256, &h.KeyID, &h.Status, &h.CreatedAt, &closed,
+		&h.Funding, &h.Day, &h.MaxUnits, &h.UnitCredits, &h.BoundCredits, &h.RateCardSHA256, &h.KeyID, &cryptoOnlyInt, &h.Status, &h.CreatedAt, &closed,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return MediaHold{}, false, nil
@@ -749,6 +845,7 @@ func scanMediaHoldWhere(ctx context.Context, q allowanceDB, clause, arg string) 
 	if err != nil {
 		return MediaHold{}, false, fmt.Errorf("media billing: scan hold: %w", err)
 	}
+	h.CryptoOnly = cryptoOnlyInt != 0
 	h.ClosedAt = closed.String
 	h.setReapAfter()
 	return h, true, nil

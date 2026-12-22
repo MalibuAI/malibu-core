@@ -43,10 +43,12 @@
 //
 // DURABILITY CONTRACT
 //
-//   - WriteEffect performs a SINGLE write(2) of one line and then fsyncs
-//     BEFORE returning. Losing an effect record loses the ability to
-//     recover the bill, so it is the one record that must be on stable
-//     storage synchronously.
+//   - WriteEffect performs a SINGLE write(2) of one line and then waits for a
+//     group-commit fsync covering its bytes BEFORE returning. Concurrent
+//     writers coalesce into one fsync without holding j.mu across Sync(),
+//     while preserving strict durability: WriteEffect never returns nil
+//     until its bytes are fsynced on disk, and any Sync() error is surfaced
+//     to every waiter in that batch.
 //   - WriteSeal does NOT fsync. A lost seal costs one idempotent re-drive
 //     (EnsureUsageEvent matches the existing row and returns nil), never a
 //     double bill.
@@ -55,9 +57,12 @@
 package journal
 
 import (
+	"bufio"
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -99,6 +104,13 @@ const (
 	// confirmed; recovery re-sends it identically. It supersedes the job's
 	// EffectMediaAdmit.
 	EffectMediaClose = "media_close"
+	// EffectRoutedOfflineAdmit is written (fsynced) BEFORE a routed request
+	// the gateway admitted offline is dispatched (SPEC-006-R030 item 3). It
+	// carries the whole late-admit body. Recovery replays the late admit
+	// first and only then sends the request's close (its routed_close or
+	// routed_dispatch record, same hold id); the three seal together. A
+	// gateway that does not know this kind leaves it unsealed.
+	EffectRoutedOfflineAdmit = "routed_offline_admit"
 )
 
 // Seal results.
@@ -192,12 +204,23 @@ type Record struct {
 	// Older gateways reading a new record decode the number as before.
 	RoutedPromptCacheHitRatePerMtok *int64 `json:"routed_prompt_cache_hit_rate_per_mtok,omitempty"`
 	RoutedUseBound                  bool   `json:"routed_use_bound,omitempty"`
+	RoutedUseBoundObserved          bool   `json:"routed_use_bound_observed,omitempty"`
 	RoutedSettleReason              string `json:"routed_settle_reason,omitempty"`
 	// Optional video input close fields for EffectRoutedClose (#64).
 	RoutedVideoDurationSeconds int64 `json:"routed_video_duration_seconds,omitempty"`
 	RoutedVideoFrames          int64 `json:"routed_video_frames,omitempty"`
 	RoutedVideoVisualTokens    int64 `json:"routed_video_visual_tokens,omitempty"`
 	RoutedVideoVisualIncluded  *bool `json:"routed_video_visual_included,omitempty"`
+	// Seller marketplace attribution for EffectRoutedClose redrive; empty
+	// when no seller offer served the request.
+	RoutedSupplierOfferID     string `json:"routed_supplier_offer_id,omitempty"`
+	RoutedSellerAccountID     string `json:"routed_seller_account_id,omitempty"`
+	RoutedSellerPayoutAddress string `json:"routed_seller_payout_address,omitempty"`
+	RoutedSellerEarnedCredits int64  `json:"routed_seller_earned_credits,omitempty"`
+	// RoutedLateAdmitBody is the exact POST /internal/routed-billing/late-admit
+	// body of an EffectRoutedOfflineAdmit record (admit fields plus hold_id,
+	// offline_bound_credits and offline_admitted_at); recovery sends it as is.
+	RoutedLateAdmitBody json.RawMessage `json:"routed_late_admit_body,omitempty"`
 
 	// Media job metadata (SPEC-005 §2.1e, SPEC-006-R032). A media_admit
 	// record carries the admit request; a media_close record carries the
@@ -284,6 +307,13 @@ type fileHandle interface {
 	Close() error
 }
 
+// syncBatch groups concurrent durable writers onto a single fsync of file.
+type syncBatch struct {
+	file fileHandle
+	done chan struct{}
+	err  error
+}
+
 // Journal is a single-writer append-only settlement journal. All methods are
 // safe for concurrent use.
 type Journal struct {
@@ -300,6 +330,16 @@ type Journal struct {
 	segmentBytes int64
 	totalBytes   int64
 	closed       bool
+
+	// Group-commit fsync state (guarded by mu). syncInFlight is true while a
+	// leader is executing Sync() without holding mu; pendingSync collects
+	// writers that appended while the previous Sync() was in flight (or
+	// before any leader started). Rotation and Close wait for !syncInFlight
+	// before closing file, and flush pendingSync so no waiter hangs.
+	syncInFlight  bool
+	rotateWaiting int
+	syncCond      *sync.Cond
+	pendingSync   *syncBatch
 
 	// wrapFile decorates a freshly opened segment file. Identity in
 	// production; tests substitute a recorder.
@@ -344,6 +384,7 @@ func Open(opts Options) (*Journal, error) {
 		adopter:         opts.Adopter,
 		wrapFile:        func(f fileHandle) fileHandle { return f },
 	}
+	j.syncCond = sync.NewCond(&j.mu)
 	if j.segmentMaxBytes <= 0 {
 		j.segmentMaxBytes = DefaultSegmentMaxBytes
 	}
@@ -416,6 +457,83 @@ func (j *Journal) WriteQuarantine(key Key, reason string, attempts int) error {
 }
 
 func (j *Journal) append(rec Record, sync bool) error {
+	return j.appendRecord(rec, sync, true)
+}
+
+// syncActive fsyncs the active segment using the group-commit barrier.
+func (j *Journal) syncActive() error {
+	j.mu.Lock()
+	if j.closed {
+		j.mu.Unlock()
+		return ErrClosed
+	}
+	if j.file == nil {
+		j.mu.Unlock()
+		return nil
+	}
+	batch := j.pendingSync
+	if batch == nil {
+		batch = &syncBatch{file: j.file, done: make(chan struct{})}
+		j.pendingSync = batch
+	}
+	j.mu.Unlock()
+	if err := j.waitForSyncBatch(batch); err != nil {
+		return fmt.Errorf("settlement journal: fsync carried records: %w", err)
+	}
+	return nil
+}
+
+// waitForSyncBatch ensures batch.file has completed an fsync that started
+// after the caller's bytes were written, coalescing concurrent writers into
+// one Sync() call without holding j.mu during the syscall.
+func (j *Journal) waitForSyncBatch(batch *syncBatch) error {
+	j.mu.Lock()
+	for {
+		select {
+		case <-batch.done:
+			err := batch.err
+			j.mu.Unlock()
+			return err
+		default:
+		}
+		if !j.syncInFlight {
+			lead := j.pendingSync
+			if lead == nil {
+				// Defensive fail-closed: batch.done must already be closed when pendingSync is nil.
+				j.mu.Unlock()
+				return errors.New("settlement journal: missing pending sync batch")
+			}
+			j.pendingSync = nil
+			j.syncInFlight = true
+			f := lead.file
+			j.mu.Unlock()
+
+			err := f.Sync()
+			if err != nil {
+				j.metrics.incWriteFailures()
+				err = fmt.Errorf("settlement journal: fsync record: %w", err)
+			}
+
+			j.mu.Lock()
+			lead.err = err
+			close(lead.done)
+			j.syncInFlight = false
+			j.syncCond.Broadcast()
+			j.mu.Unlock()
+
+			if lead == batch {
+				return err
+			}
+			j.mu.Lock()
+			continue
+		}
+		j.syncCond.Wait()
+	}
+}
+
+// appendRecord writes one record. capped=false skips the size cap; only
+// Prune uses it, for records it carries out of a segment it then unlinks.
+func (j *Journal) appendRecord(rec Record, sync, capped bool) error {
 	rec.Version = RecordVersion
 	if rec.WrittenAtUnixMS == 0 {
 		rec.WrittenAtUnixMS = j.now().UTC().UnixMilli()
@@ -428,12 +546,33 @@ func (j *Journal) append(rec Record, sync bool) error {
 	line = append(line, '\n')
 
 	j.mu.Lock()
-	defer j.mu.Unlock()
-	if j.closed {
-		j.metrics.incWriteFailures()
-		return ErrClosed
+	// Wait for any in-flight Sync() before rotating the segment file so we
+	// never close a file descriptor underneath an active fsync. Track
+	// rotateWaiting so smaller appends cannot indefinitely starve rotation.
+	for {
+		if j.closed {
+			j.mu.Unlock()
+			j.metrics.incWriteFailures()
+			return ErrClosed
+		}
+		needRotate := j.file != nil && j.segmentBytes+int64(len(line)) > j.segmentMaxBytes
+		if needRotate && j.syncInFlight {
+			j.rotateWaiting++
+			j.syncCond.Wait()
+			j.rotateWaiting--
+			if j.rotateWaiting == 0 {
+				j.syncCond.Broadcast()
+			}
+			continue
+		}
+		if !needRotate && j.rotateWaiting > 0 {
+			j.syncCond.Wait()
+			continue
+		}
+		break
 	}
-	if j.totalBytes+int64(len(line)) > j.maxTotalBytes {
+	if capped && j.totalBytes+int64(len(line)) > j.maxTotalBytes {
+		j.mu.Unlock()
 		j.metrics.incWriteFailures()
 		// CRITICAL, not Warn: durability is off until an operator drains the
 		// directory. Refusing the write is the lesser harm — see
@@ -449,6 +588,7 @@ func (j *Journal) append(rec Record, sync bool) error {
 		return ErrFull
 	}
 	if err := j.ensureSegmentLocked(int64(len(line))); err != nil {
+		j.mu.Unlock()
 		j.metrics.incWriteFailures()
 		return err
 	}
@@ -457,16 +597,21 @@ func (j *Journal) append(rec Record, sync bool) error {
 	j.totalBytes += int64(n)
 	j.metrics.setBytes(j.totalBytes)
 	if err != nil {
+		j.mu.Unlock()
 		j.metrics.incWriteFailures()
 		return fmt.Errorf("settlement journal: write record: %w", err)
 	}
-	if sync {
-		if err := j.file.Sync(); err != nil {
-			j.metrics.incWriteFailures()
-			return fmt.Errorf("settlement journal: fsync record: %w", err)
-		}
+	if !sync {
+		j.mu.Unlock()
+		return nil
 	}
-	return nil
+	batch := j.pendingSync
+	if batch == nil {
+		batch = &syncBatch{file: j.file, done: make(chan struct{})}
+		j.pendingSync = batch
+	}
+	j.mu.Unlock()
+	return j.waitForSyncBatch(batch)
 }
 
 func (j *Journal) ensureSegmentLocked(need int64) error {
@@ -474,6 +619,23 @@ func (j *Journal) ensureSegmentLocked(need int64) error {
 		return nil
 	}
 	if j.file != nil {
+		// Records written without fsync (seals, records Prune carried
+		// forward) must be durable before Prune can unlink their source.
+		pending := j.pendingSync
+		j.pendingSync = nil
+		if err := j.file.Sync(); err != nil {
+			wrapped := fmt.Errorf("settlement journal: fsync segment %s: %w", j.segmentName, err)
+			if pending != nil {
+				pending.err = wrapped
+				close(pending.done)
+				j.syncCond.Broadcast()
+			}
+			return wrapped
+		}
+		if pending != nil {
+			close(pending.done)
+			j.syncCond.Broadcast()
+		}
 		if err := j.file.Close(); err != nil {
 			return fmt.Errorf("settlement journal: close segment %s: %w", j.segmentName, err)
 		}
@@ -513,20 +675,35 @@ func (j *Journal) ensureSegmentLocked(need int64) error {
 	return nil
 }
 
-// Close flushes and closes the active segment. Subsequent writes return
-// ErrClosed; Scan still works (it reads the directory, not the handle).
+// Close drains any in-flight or pending fsync and closes the active segment.
+// Subsequent writes return ErrClosed; Scan still works (it reads the
+// directory, not the handle).
 func (j *Journal) Close() error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
 	j.closed = true
+	for j.syncInFlight {
+		j.syncCond.Wait()
+	}
 	if j.file == nil {
 		return nil
+	}
+	var syncErr error
+	if pending := j.pendingSync; pending != nil {
+		j.pendingSync = nil
+		if err := j.file.Sync(); err != nil {
+			j.metrics.incWriteFailures()
+			syncErr = fmt.Errorf("settlement journal: fsync record: %w", err)
+			pending.err = syncErr
+		}
+		close(pending.done)
+		j.syncCond.Broadcast()
 	}
 	err := j.file.Close()
 	j.file = nil
 	j.segmentName = ""
 	j.segmentBytes = 0
-	return err
+	return errors.Join(syncErr, err)
 }
 
 // SegmentState is one segment's recovery-relevant shape.
@@ -540,6 +717,37 @@ type SegmentState struct {
 	// Quarantined counts this segment's effects that carry a quarantine.
 	Quarantined int
 	ModTime     time.Time
+
+	// effectKeys are the keys of this segment's effect records; resolves are
+	// its seal and quarantine records (often for effects in an earlier
+	// segment). Prune uses both to carry forward the seal or quarantine of
+	// an effect whose own segment it keeps before it drops this segment.
+	effectKeys []Key
+	resolves   []resolveRecord
+}
+
+// resolveRecord is the part of a seal or quarantine record Prune needs to
+// write it again.
+type resolveRecord struct {
+	key       Key
+	kind      string
+	result    string
+	reason    string
+	attempts  int
+	writtenAt int64
+}
+
+func (r resolveRecord) record() Record {
+	return Record{
+		Kind:            r.kind,
+		AccountID:       r.key.AccountID,
+		RequestID:       r.key.RequestID,
+		Effect:          r.key.Effect,
+		WrittenAtUnixMS: r.writtenAt,
+		Result:          r.result,
+		Reason:          r.reason,
+		Attempts:        r.attempts,
+	}
 }
 
 // ScanResult is the whole-journal view the recovery pass works from.
@@ -558,6 +766,10 @@ type ScanResult struct {
 	// newline — the expected shape of a crash mid-append.
 	TornTails int
 	Segments  []SegmentState
+	// RoutedOfflineAdmitKeys lists every EffectRoutedOfflineAdmit key in the
+	// journal, sealed, quarantined or not, so a request id is never admitted
+	// offline twice.
+	RoutedOfflineAdmitKeys []Key
 }
 
 // Scan reads every segment oldest→newest and reduces it to the unsealed set.
@@ -567,6 +779,24 @@ type ScanResult struct {
 // A parse failure anywhere ELSE means real corruption; log loudly and skip
 // the line rather than aborting the pass, so one bad byte cannot strand every
 // other recoverable bill.
+const scanReadBufferBytes = 64 << 10
+
+func readJournalLine(br *bufio.Reader, scratch []byte) ([]byte, []byte, bool, error) {
+	chunk, err := br.ReadSlice('\n')
+	if err != bufio.ErrBufferFull {
+		return chunk, scratch, err == nil, err
+	}
+	scratch = append(scratch[:0], chunk...)
+	for {
+		chunk, err = br.ReadSlice('\n')
+		scratch = append(scratch, chunk...)
+		if err == bufio.ErrBufferFull {
+			continue
+		}
+		return scratch, scratch, err == nil, err
+	}
+}
+
 func (j *Journal) Scan() (ScanResult, error) {
 	names, err := segmentNames(j.dir)
 	if err != nil {
@@ -576,40 +806,62 @@ func (j *Journal) Scan() (ScanResult, error) {
 	sealed := map[Key]bool{}
 	quarantined := map[Key]bool{}
 	effects := map[Key]Record{}
+	seenEffect := map[Key]bool{}
 	var order []Key
 	segmentKeys := map[string][]Key{}
+	var lineScratch []byte
 
 	for _, name := range names {
 		path := filepath.Join(j.dir, name)
-		data, err := os.ReadFile(path)
+		f, err := os.Open(path)
 		if err != nil {
 			if os.IsNotExist(err) {
 				continue // pruned by a concurrent pass
 			}
-			return ScanResult{}, fmt.Errorf("settlement journal: read segment %s: %w", path, err)
+			return ScanResult{}, fmt.Errorf("settlement journal: open segment %s: %w", path, err)
 		}
 		state := SegmentState{Name: name}
-		if info, statErr := os.Stat(path); statErr == nil {
+		if info, statErr := f.Stat(); statErr == nil {
 			state.ModTime = info.ModTime()
 		}
-		lines := strings.Split(string(data), "\n")
-		// strings.Split leaves a trailing "" for a well-terminated file; a
-		// non-empty last element is a torn append.
-		if last := lines[len(lines)-1]; last != "" {
-			result.TornTails++
-			slog.Warn("gateway settlement journal segment has a torn final line (crash signature); skipping it",
-				"segment", name, "bytes", len(last))
-		}
-		lines = lines[:len(lines)-1]
-		for i, line := range lines {
-			if strings.TrimSpace(line) == "" {
+		br := bufio.NewReaderSize(f, scanReadBufferBytes)
+		lineNum := 0
+		for {
+			var line []byte
+			var terminated bool
+			var readErr error
+			line, lineScratch, terminated, readErr = readJournalLine(br, lineScratch)
+			if readErr != nil && readErr != io.EOF {
+				_ = f.Close()
+				return ScanResult{}, fmt.Errorf("settlement journal: read segment %s: %w", path, readErr)
+			}
+			if !terminated {
+				// A non-empty final line lacking a trailing newline is a torn append (crash signature).
+				if len(line) > 0 {
+					result.TornTails++
+					slog.Warn("gateway settlement journal segment has a torn final line (crash signature); skipping it",
+						"segment", name, "bytes", len(line))
+				}
+				break
+			}
+			lineNum++
+			if len(line) > 0 && line[len(line)-1] == '\n' {
+				line = line[:len(line)-1]
+			}
+			if len(bytes.TrimSpace(line)) == 0 {
+				if readErr == io.EOF {
+					break
+				}
 				continue
 			}
 			var rec Record
-			if err := json.Unmarshal([]byte(line), &rec); err != nil || rec.Version != RecordVersion {
+			if err := json.Unmarshal(line, &rec); err != nil || rec.Version != RecordVersion {
 				result.Malformed++
 				slog.Error("gateway settlement journal record is unreadable; skipping it (money effect may be unrecoverable)",
-					"segment", name, "line", i+1, "version", rec.Version, "error", err)
+					"segment", name, "line", lineNum, "version", rec.Version, "error", err)
+				if readErr == io.EOF {
+					break
+				}
 				continue
 			}
 			key := rec.Key()
@@ -617,32 +869,47 @@ func (j *Journal) Scan() (ScanResult, error) {
 			case KindEffect:
 				result.Effects++
 				state.Effects++
-				if _, seen := effects[key]; !seen {
-					effects[key] = rec
+				if !seenEffect[key] {
+					seenEffect[key] = true
 					order = append(order, key)
+					if !sealed[key] && !quarantined[key] {
+						effects[key] = rec
+					}
 				}
 				segmentKeys[name] = append(segmentKeys[name], key)
 			case KindSeal:
 				result.Seals++
 				sealed[key] = true
+				delete(effects, key)
+				state.resolves = append(state.resolves, resolveRecord{key: key, kind: KindSeal, result: rec.Result, writtenAt: rec.WrittenAtUnixMS})
 			case KindQuarantine:
 				quarantined[key] = true
+				delete(effects, key)
+				state.resolves = append(state.resolves, resolveRecord{key: key, kind: KindQuarantine, reason: rec.Reason, attempts: rec.Attempts, writtenAt: rec.WrittenAtUnixMS})
 			default:
 				result.Malformed++
 				slog.Error("gateway settlement journal record has an unknown kind; skipping it",
-					"segment", name, "line", i+1, "kind", rec.Kind)
+					"segment", name, "line", lineNum, "kind", rec.Kind)
+			}
+			if readErr == io.EOF {
+				break
 			}
 		}
+		_ = f.Close()
 		result.Segments = append(result.Segments, state)
 	}
 
 	for _, key := range order {
+		if key.Effect == EffectRoutedOfflineAdmit {
+			result.RoutedOfflineAdmitKeys = append(result.RoutedOfflineAdmitKeys, key)
+		}
 		if sealed[key] || quarantined[key] {
 			continue
 		}
 		result.Unsealed = append(result.Unsealed, effects[key])
 	}
 	for i := range result.Segments {
+		result.Segments[i].effectKeys = segmentKeys[result.Segments[i].Name]
 		for _, key := range segmentKeys[result.Segments[i].Name] {
 			if quarantined[key] {
 				result.Segments[i].Quarantined++
@@ -654,39 +921,134 @@ func (j *Journal) Scan() (ScanResult, error) {
 		}
 	}
 	result.Quarantined = len(quarantined)
+	j.metrics.setOldestSegmentAge(oldestSegmentAgeSeconds(result.Segments, j.activeSegment(), nil, j.clock()))
 	return result, nil
+}
+
+// clock is j.now, or the wall clock for a journal ScanDir built without Open.
+func (j *Journal) clock() time.Time {
+	if j.now != nil {
+		return j.now()
+	}
+	return time.Now().UTC()
+}
+
+func (j *Journal) activeSegment() string {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.segmentName
+}
+
+// oldestSegmentAgeSeconds is the age of the least recently written segment
+// other than the active one and those in skip (by modification time, the
+// clock Prune uses), 0 with none. The active segment is excluded because it
+// is never pruned: an idle journal must not look pinned.
+func oldestSegmentAgeSeconds(segments []SegmentState, active string, skip map[string]bool, now time.Time) int64 {
+	var oldest time.Time
+	for _, seg := range segments {
+		if seg.ModTime.IsZero() || seg.Name == active || skip[seg.Name] {
+			continue
+		}
+		if oldest.IsZero() || seg.ModTime.Before(oldest) {
+			oldest = seg.ModTime
+		}
+	}
+	if oldest.IsZero() || !now.After(oldest) {
+		return 0
+	}
+	return int64(now.Sub(oldest) / time.Second)
 }
 
 // Prune unlinks segments that are fully sealed, hold no quarantined effect,
 // and were last written before `before`. The ACTIVE segment is never pruned.
+// Seal and quarantine records usually land in a later segment than their
+// effect. Before a segment is unlinked, every seal or quarantine record in it
+// for an effect in a kept segment (one no other kept segment already
+// resolves) is written again to the active segment and fsynced, so pruning
+// never makes a settled effect look unsealed or drops a quarantine marker,
+// and a pinned segment never pins the segments after it.
 func (j *Journal) Prune(before time.Time) (int, error) {
 	scan, err := j.Scan()
 	if err != nil {
 		return 0, err
 	}
-	j.mu.Lock()
-	active := j.segmentName
-	j.mu.Unlock()
+	active := j.activeSegment()
 
-	pruned := 0
+	keep := make(map[string]bool, len(scan.Segments))
 	for _, seg := range scan.Segments {
-		if seg.Name == active || seg.Unsealed > 0 || seg.Quarantined > 0 {
+		if seg.Name == active || seg.Unsealed > 0 || seg.Quarantined > 0 ||
+			seg.ModTime.IsZero() || !seg.ModTime.Before(before) {
+			keep[seg.Name] = true
+		}
+	}
+	// needed: effects in kept segments. held: (kind, key) resolutions a kept
+	// segment already holds, or that were carried forward below.
+	type held struct {
+		kind string
+		key  Key
+	}
+	needed := map[Key]bool{}
+	have := map[held]bool{}
+	for _, seg := range scan.Segments {
+		if !keep[seg.Name] {
 			continue
 		}
-		if seg.ModTime.IsZero() || !seg.ModTime.Before(before) {
+		for _, k := range seg.effectKeys {
+			needed[k] = true
+		}
+		for _, r := range seg.resolves {
+			have[held{r.kind, r.key}] = true
+		}
+	}
+
+	pruned := 0
+	removed := map[string]bool{}
+	defer func() {
+		j.metrics.setOldestSegmentAge(oldestSegmentAgeSeconds(scan.Segments, active, removed, j.clock()))
+	}()
+	for _, seg := range scan.Segments {
+		if keep[seg.Name] {
 			continue
+		}
+		carried := false
+		for _, r := range seg.resolves {
+			h := held{r.kind, r.key}
+			if !needed[r.key] || have[h] {
+				continue
+			}
+			// Not capped: the segment about to be unlinked is larger than
+			// what is carried out of it, so a full journal can still prune.
+			if err := j.appendRecord(r.record(), false, false); err != nil {
+				return pruned, fmt.Errorf("settlement journal: carry %s forward from %s: %w", r.kind, seg.Name, err)
+			}
+			have[h] = true
+			carried = true
+		}
+		if carried {
+			if err := j.syncActive(); err != nil {
+				return pruned, err
+			}
 		}
 		path := filepath.Join(j.dir, seg.Name)
 		info, err := os.Stat(path)
 		if err != nil {
 			continue
 		}
+		// Written since the scan (it became the active segment for a
+		// moment): it may hold an effect the scan did not see.
+		if !info.ModTime().Before(before) || seg.Name == j.activeSegment() {
+			continue
+		}
 		if err := os.Remove(path); err != nil {
 			if os.IsNotExist(err) {
 				continue
 			}
-			return pruned, fmt.Errorf("settlement journal: prune segment %s: %w", path, err)
+			// Keep going: a segment that cannot be unlinked must not stop
+			// every later one from being pruned.
+			slog.Warn("gateway settlement journal prune could not remove a segment", "segment", path, "error", err)
+			continue
 		}
+		removed[seg.Name] = true
 		if err := fsyncDir(j.dir); err != nil {
 			return pruned, err
 		}

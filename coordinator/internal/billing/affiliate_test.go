@@ -147,10 +147,11 @@ func TestAffiliate_PromoSpendOrderMarginCapAndMaturation(t *testing.T) {
 	if refBal.PromoAvailable() != 550_000 || refBal.Available() != 550_000 {
 		t.Fatalf("referrer should hold $0.55 spendable promo credit without ever depositing: %+v", refBal)
 	}
-	// Referrer with $0 paid USDC and $0.55 converted credit can immediately pass AdmitPrepaid!
+	// C5: Fleet admits USDC only; promo-only referrer balance cannot admit Fleet requests
+	// (preventing promo-to-Fleet seller USDC cash-out).
 	dec, err := store.AdmitPrepaid(ctx, "acct_ref", "req_ref_promo", "llama-8b", 300_000, true, now.Add(8*24*time.Hour))
-	if err != nil || !dec.Held || dec.Short {
-		t.Fatalf("referrer promo balance should admit fleet request: dec=%+v err=%v", dec, err)
+	if err != nil || dec.Held || !dec.Short {
+		t.Fatalf("referrer promo-only balance must not admit fleet request (C5): dec=%+v err=%v", dec, err)
 	}
 
 	// 7. Partner vanity claim blocked until 5 active paying referrals.
@@ -313,5 +314,228 @@ func TestAffiliate_SelfReferralBlockedAndVoided(t *testing.T) {
 	}
 	if _, created, err := store.AttributeReferral(ctx, "acct_ring_00", 3000, dLast.Code, now, "link", now); err != ErrAffiliateSelfReferral || created {
 		t.Fatalf("expected 20-hop ring to fail with ErrAffiliateSelfReferral, got created=%v err=%v", created, err)
+	}
+}
+
+func TestAttributeReferralBlocksExistingPlanFeeAccount(t *testing.T) {
+	store, ctx, now := pSetup(t)
+	dash, err := store.GetAffiliateDashboard(ctx, "acct_ref_pf", 5001, 10, now)
+	if err != nil {
+		t.Fatalf("referrer dashboard: %v", err)
+	}
+	// Existing Stripe Unlimited subscriber: paid_credits is 0, but plan_fee_charges has a row.
+	if _, err := store.db.ExecContext(ctx, `
+INSERT INTO plan_fee_charges (account_id, tier, event_type, model, price_credits, agents, period_start_ms, period_end_ms, idempotency_key, created_at_utc, funding)
+VALUES ('acct_stripe_sub', 'unlimited', 'subscribe', 'deepseek/deepseek-v4.1-flash', 29000000, 1, ?, ?, 'stripe:in_existing', ?, 'stripe_subscription')`,
+		now.UnixMilli(), now.Add(30*24*time.Hour).UnixMilli(), now.Format(time.RFC3339Nano)); err != nil {
+		t.Fatalf("insert plan_fee_charges: %v", err)
+	}
+	if _, created, err := store.AttributeReferral(ctx, "acct_stripe_sub", 5002, dash.Code, now, "link", now); err != ErrAffiliateAlreadyActive || created {
+		t.Fatalf("expected existing plan_fee_charges account to fail with ErrAffiliateAlreadyActive, got created=%v err=%v", created, err)
+	}
+}
+
+func TestAttributeReferralAntiPoachingPaymentTables(t *testing.T) {
+	store, ctx, now := pSetup(t)
+	dash, err := store.GetAffiliateDashboard(ctx, "acct_ref_ap", 5101, 10, now)
+	if err != nil {
+		t.Fatalf("referrer dashboard: %v", err)
+	}
+	ts := now.Format(time.RFC3339Nano)
+
+	// 1. Settled Stripe deposit (spent/refunded down to paid_credits == 0) blocks attribution.
+	if _, err := store.db.ExecContext(ctx, `
+INSERT INTO prepaid_stripe_payments (payment_intent_id, account_id, source, credited_credits, created_at_utc, updated_at_utc)
+VALUES ('pi_settled_1', 'acct_stripe_paid', 'checkout', 10000000, ?, ?)`, ts, ts); err != nil {
+		t.Fatalf("insert prepaid_stripe_payments: %v", err)
+	}
+	if _, created, err := store.AttributeReferral(ctx, "acct_stripe_paid", 5102, dash.Code, now, "link", now); err != ErrAffiliateAlreadyActive || created {
+		t.Fatalf("expected prepaid_stripe_payments account to fail with ErrAffiliateAlreadyActive, got created=%v err=%v", created, err)
+	}
+
+	// 2. Credited prepaid_payments row (paid_credits == 0) blocks attribution.
+	if _, err := store.db.ExecContext(ctx, `
+INSERT INTO prepaid_payments (payer, nonce, account_id, pay_to, amount_credits, from_block, valid_before, status, tx_hash, created_at_utc, checked_at_utc, closed_at_utc)
+VALUES ('0x1', 'n_credited', 'acct_pp_credited', '0xpay', 5000000, 1, ?, 'credited', '0xtx1', ?, ?, ?)`,
+		now.Unix()+3600, ts, ts, ts); err != nil {
+		t.Fatalf("insert credited prepaid_payments: %v", err)
+	}
+	if _, created, err := store.AttributeReferral(ctx, "acct_pp_credited", 5103, dash.Code, now, "link", now); err != ErrAffiliateAlreadyActive || created {
+		t.Fatalf("expected credited prepaid_payments account to fail with ErrAffiliateAlreadyActive, got created=%v err=%v", created, err)
+	}
+
+	// 3. Pending (unsettled) prepaid_payments row must NOT block attribution.
+	if _, err := store.db.ExecContext(ctx, `
+INSERT INTO prepaid_payments (payer, nonce, account_id, pay_to, amount_credits, from_block, valid_before, status, tx_hash, created_at_utc, checked_at_utc)
+VALUES ('0x2', 'n_pending', 'acct_pp_pending', '0xpay', 5000000, 1, ?, 'pending', '', ?, ?)`,
+		now.Unix()+3600, ts, ts); err != nil {
+		t.Fatalf("insert pending prepaid_payments: %v", err)
+	}
+	if _, created, err := store.AttributeReferral(ctx, "acct_pp_pending", 5104, dash.Code, now, "link", now); err != nil || !created {
+		t.Fatalf("expected pending prepaid_payments account to succeed, got created=%v err=%v", created, err)
+	}
+
+	// 4. Expired prepaid_payments row must NOT block attribution.
+	if _, err := store.db.ExecContext(ctx, `
+INSERT INTO prepaid_payments (payer, nonce, account_id, pay_to, amount_credits, from_block, valid_before, status, tx_hash, created_at_utc, checked_at_utc, closed_at_utc)
+VALUES ('0x3', 'n_expired', 'acct_pp_expired', '0xpay', 5000000, 1, ?, 'expired', '', ?, ?, ?)`,
+		now.Unix()-3600, ts, ts, ts); err != nil {
+		t.Fatalf("insert expired prepaid_payments: %v", err)
+	}
+	if _, created, err := store.AttributeReferral(ctx, "acct_pp_expired", 5105, dash.Code, now, "link", now); err != nil || !created {
+		t.Fatalf("expected expired prepaid_payments account to succeed, got created=%v err=%v", created, err)
+	}
+}
+
+func TestAttributeReferralBlocksSharedGoogleAndCardFingerprint(t *testing.T) {
+	store, ctx, now := pSetup(t)
+	dash, err := store.GetAffiliateDashboard(ctx, "acct_ref_f", 5201, 10, now)
+	if err != nil {
+		t.Fatalf("referrer dashboard: %v", err)
+	}
+
+	// 1. Shared Google OAuth subject ID blocks attribution as self-referral.
+	if err := store.SyncAccountGoogle(ctx, "acct_ref_f", "google-sub-999", now); err != nil {
+		t.Fatalf("sync referrer google: %v", err)
+	}
+	if err := store.SyncAccountGoogle(ctx, "acct_buyer_gg", "google-sub-999", now); err != nil {
+		t.Fatalf("sync buyer google: %v", err)
+	}
+	if reason, err := checkSelfReferralTx(ctx, store.db, "acct_ref_f", "acct_buyer_gg"); err != nil || reason != "shared_google_identity" {
+		t.Fatalf("expected shared_google_identity, got reason=%q err=%v", reason, err)
+	}
+	if _, created, err := store.AttributeReferral(ctx, "acct_buyer_gg", 0, dash.Code, now, "link", now); err != ErrAffiliateSelfReferral || created {
+		t.Fatalf("expected shared Google account blocked with ErrAffiliateSelfReferral, got created=%v err=%v", created, err)
+	}
+	// Invalid Google ID is rejected.
+	if err := store.SyncAccountGoogle(ctx, "acct_buyer_bad", "bad id with spaces", now); err == nil {
+		t.Fatalf("expected invalid google user id rejected")
+	}
+
+	// 2. Shared paid Unlimited card fingerprint blocks attribution as self-referral.
+	refInv := uInv("in_ref_fp", "sub_ref_fp", "acct_ref_f", "pi_ref_fp", now)
+	refInv.CardFingerprint = "fp_paid_shared"
+	uMint(t, store, refInv, now)
+
+	buyerInv := uInv("in_buy_fp", "sub_buy_fp", "acct_buyer_fp", "pi_buy_fp", now)
+	buyerInv.CardFingerprint = "fp_paid_shared"
+	uMint(t, store, buyerInv, now)
+
+	if reason, err := checkSelfReferralTx(ctx, store.db, "acct_ref_f", "acct_buyer_fp"); err != nil || reason != "shared_card_fingerprint" {
+		t.Fatalf("expected shared_card_fingerprint, got reason=%q err=%v", reason, err)
+	}
+	// AttributeReferral runs prior-funding check after profile lookup; use a fresh buyer
+	// with a captured card fingerprint from a seat upgrade to prove ErrAffiliateSelfReferral
+	// triggers directly during Attribution as well.
+	seatInv := uInv("in_ref_seat", "sub_ref_fp", "acct_ref_f", "pi_ref_seat", uMn(now, 1))
+	seatInv.Agents = 2
+	seatInv.AmountCents = UnlimitedMonthlyCentsPerSeat / 2
+	seatInv.CardFingerprint = "fp_seat_shared"
+	seatInv.BillingReason = "subscription_update"
+	if _, err := store.MintUnlimitedSeatInvoice(ctx, seatInv, uMn(now, 2)); err != nil {
+		t.Fatalf("MintUnlimitedSeatInvoice: %v", err)
+	}
+	if err := store.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		return recordAccountCardFingerprintTx(ctx, conn, "acct_buyer_seat_fp", "fp_seat_shared", "test", now)
+	}); err != nil {
+		t.Fatalf("record buyer seat fp: %v", err)
+	}
+	if _, created, err := store.AttributeReferral(ctx, "acct_buyer_seat_fp", 0, dash.Code, now, "link", now); err != ErrAffiliateSelfReferral || created {
+		t.Fatalf("expected shared paid seat card fp blocked with ErrAffiliateSelfReferral, got created=%v err=%v", created, err)
+	}
+
+	// 3. Empty card fingerprint on a paid Unlimited invoice still mints cleanly.
+	noFP := uInv("in_no_fp", "sub_no_fp", "acct_no_fp", "pi_no_fp", now)
+	noFP.CardFingerprint = ""
+	uMint(t, store, noFP, now)
+
+	// 4. Append-only Google ID switch: linking a new Google ID must never erase the prior link.
+	if err := store.SyncAccountGoogle(ctx, "acct_ref_f", "google-old", now); err != nil {
+		t.Fatalf("sync google-old: %v", err)
+	}
+	// Verify read-only fast-path does not mutate updated_at_utc on repeat sync.
+	var tsBefore, tsAfter string
+	if err := store.db.QueryRowContext(ctx, `SELECT updated_at_utc FROM account_google_links WHERE account_id = 'acct_ref_f' AND google_user_id = 'google-old'`).Scan(&tsBefore); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SyncAccountGoogle(ctx, "acct_ref_f", "google-old", now.Add(time.Hour)); err != nil {
+		t.Fatalf("repeat sync google-old: %v", err)
+	}
+	if err := store.db.QueryRowContext(ctx, `SELECT updated_at_utc FROM account_google_links WHERE account_id = 'acct_ref_f' AND google_user_id = 'google-old'`).Scan(&tsAfter); err != nil {
+		t.Fatal(err)
+	}
+	if tsBefore != tsAfter {
+		t.Fatalf("repeat SyncAccountGoogle mutated updated_at_utc: %q -> %q", tsBefore, tsAfter)
+	}
+	// Switch partner to google-new; buyer on google-old must STILL be flagged.
+	if err := store.SyncAccountGoogle(ctx, "acct_ref_f", "google-new", now.Add(2*time.Hour)); err != nil {
+		t.Fatalf("sync google-new: %v", err)
+	}
+	if err := store.SyncAccountGoogle(ctx, "acct_buyer_oldgg", "google-old", now.Add(2*time.Hour)); err != nil {
+		t.Fatalf("sync buyer google-old: %v", err)
+	}
+	if reason, err := checkSelfReferralTx(ctx, store.db, "acct_ref_f", "acct_buyer_oldgg"); err != nil || reason != "shared_google_identity" {
+		t.Fatalf("expected google-old retained after switch, got reason=%q err=%v", reason, err)
+	}
+	batchSet, err := loadPartnerSelfRefSetTx(ctx, store.db, "acct_ref_f")
+	if err != nil || !batchSet["acct_buyer_oldgg"] {
+		t.Fatalf("expected batchSet to retain acct_buyer_oldgg after switch: err=%v set=%+v", err, batchSet)
+	}
+
+	// 5. Late Google link retroactively blocks affiliate_attributions and voids pending affiliate_ledger.
+	refLate, err := store.GetAffiliateDashboard(ctx, "acct_late_ref", 5301, 10, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, created, err := store.AttributeReferral(ctx, "acct_late_b1", 0, refLate.Code, now, "link", now); err != nil || !created {
+		t.Fatalf("attribute late_b1: created=%v err=%v", created, err)
+	}
+	if _, err := store.db.ExecContext(ctx, `
+INSERT INTO affiliate_ledger (referrer_account_id, referred_account_id, source_type, source_ref_id, model, paid_spend_credits, net_margin_credits, rate_bps, commission_credits, settled_credits, tier_at_accrual, status, accrued_at_utc, mature_at_utc)
+VALUES ('acct_late_ref', 'acct_late_b1', 'routed', 'routed:late:1', 'm', 1000000, 200000, 500, 50000, 0, 'starter', 'pending', ?, ?)`,
+		now.Format(time.RFC3339Nano), now.Add(7*24*time.Hour).Format(time.RFC3339Nano)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SyncAccountGoogle(ctx, "acct_late_ref", "gg-late-shared", uMn(now, 1)); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SyncAccountGoogle(ctx, "acct_late_b1", "gg-late-shared", uMn(now, 1)); err != nil {
+		t.Fatal(err)
+	}
+	var blockedReason, ledgerStatus string
+	if err := store.db.QueryRowContext(ctx, `SELECT blocked_reason FROM affiliate_attributions WHERE referred_account_id = 'acct_late_b1'`).Scan(&blockedReason); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.db.QueryRowContext(ctx, `SELECT status FROM affiliate_ledger WHERE source_ref_id = 'routed:late:1'`).Scan(&ledgerStatus); err != nil {
+		t.Fatal(err)
+	}
+	if blockedReason != "shared_google_identity" || ledgerStatus != "void" {
+		t.Fatalf("late Google reconcile expected (shared_google_identity, void), got (%q, %q)", blockedReason, ledgerStatus)
+	}
+
+	// 6. Late paid Unlimited card fingerprint retroactively blocks attribution and voids pending ledger.
+	if _, created, err := store.AttributeReferral(ctx, "acct_late_b2", 0, refLate.Code, now, "link", now); err != nil || !created {
+		t.Fatalf("attribute late_b2: created=%v err=%v", created, err)
+	}
+	if _, err := store.db.ExecContext(ctx, `
+INSERT INTO affiliate_ledger (referrer_account_id, referred_account_id, source_type, source_ref_id, model, paid_spend_credits, net_margin_credits, rate_bps, commission_credits, settled_credits, tier_at_accrual, status, accrued_at_utc, mature_at_utc)
+VALUES ('acct_late_ref', 'acct_late_b2', 'routed', 'routed:late:2', 'm', 1000000, 200000, 500, 50000, 0, 'starter', 'pending', ?, ?)`,
+		now.Format(time.RFC3339Nano), now.Add(7*24*time.Hour).Format(time.RFC3339Nano)); err != nil {
+		t.Fatal(err)
+	}
+	lateRefInv := uInv("in_late_r", "sub_late_r", "acct_late_ref", "pi_late_r", now)
+	lateRefInv.CardFingerprint = "fp_late_paid"
+	uMint(t, store, lateRefInv, uMn(now, 2))
+	lateBuyInv := uInv("in_late_b", "sub_late_b", "acct_late_b2", "pi_late_b", now)
+	lateBuyInv.CardFingerprint = "fp_late_paid"
+	uMint(t, store, lateBuyInv, uMn(now, 2))
+	if err := store.db.QueryRowContext(ctx, `SELECT blocked_reason FROM affiliate_attributions WHERE referred_account_id = 'acct_late_b2'`).Scan(&blockedReason); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.db.QueryRowContext(ctx, `SELECT status FROM affiliate_ledger WHERE source_ref_id = 'routed:late:2'`).Scan(&ledgerStatus); err != nil {
+		t.Fatal(err)
+	}
+	if blockedReason != "shared_card_fingerprint" || ledgerStatus != "void" {
+		t.Fatalf("late card-fp reconcile expected (shared_card_fingerprint, void), got (%q, %q)", blockedReason, ledgerStatus)
 	}
 }

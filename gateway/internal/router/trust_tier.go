@@ -3,10 +3,10 @@ package router
 import (
 	"context"
 	"net/http"
-	"net/url"
 	"strings"
 
 	"github.com/augstar/macprovider-gateway/internal/config"
+	"github.com/augstar/macprovider-gateway/internal/storage"
 )
 
 // X-Malibu-Trust (SPEC-006 §5.4.7, malibu-core#40) selects a trust tier
@@ -60,25 +60,74 @@ func trustTierRequiresRoutedTier(tier string) bool {
 	return tier == trustTierTEE || tier == trustTierZDR
 }
 
-// parseMalibuTrustHeader validates X-Malibu-Trust fail-closed. Absent returns
-// standard. A repeated, empty or unknown value is 400 invalid_trust_header.
-func parseMalibuTrustHeader(r *http.Request) (tier, errCode, errMsg string) {
+// normalizeDefaultTrustTier validates a per-API-key default_trust_tier value.
+// Empty string normalizes to "standard". Unknown values fail closed.
+func normalizeDefaultTrustTier(raw string) (string, bool) {
+	switch raw {
+	case "", trustTierStandard:
+		return trustTierStandard, true
+	case trustTierZDR, trustTierRelayBlind, trustTierTEE:
+		return raw, true
+	default:
+		return "", false
+	}
+}
+
+// parseExplicitMalibuTrustHeader validates X-Malibu-Trust fail-closed and
+// reports whether the header was explicitly supplied on the request.
+func parseExplicitMalibuTrustHeader(r *http.Request) (tier string, present bool, errCode, errMsg string) {
 	if r == nil {
-		return trustTierStandard, "", ""
+		return trustTierStandard, false, "", ""
 	}
 	vals := r.Header.Values(malibuTrustHeader)
 	if len(vals) == 0 {
-		return trustTierStandard, "", ""
+		return trustTierStandard, false, "", ""
 	}
 	if len(vals) > 1 {
-		return "", invalidTrustHeader, "X-Malibu-Trust must be provided at most once"
+		return "", true, invalidTrustHeader, "X-Malibu-Trust must be provided at most once"
 	}
 	switch v := strings.ToLower(strings.TrimSpace(vals[0])); v {
 	case trustTierStandard, trustTierZDR, trustTierRelayBlind, trustTierTEE:
-		return v, "", ""
+		return v, true, "", ""
 	default:
-		return "", invalidTrustHeader, "X-Malibu-Trust must be one of: standard, zdr, relay-blind, tee"
+		return "", true, invalidTrustHeader, "X-Malibu-Trust must be one of: standard, zdr, relay-blind, tee"
 	}
+}
+
+// parseMalibuTrustHeader validates X-Malibu-Trust fail-closed. Absent returns
+// standard. A repeated, empty or unknown value is 400 invalid_trust_header.
+func parseMalibuTrustHeader(r *http.Request) (tier, errCode, errMsg string) {
+	tier, _, errCode, errMsg = parseExplicitMalibuTrustHeader(r)
+	return tier, errCode, errMsg
+}
+
+// resolveRequestTrustTier resolves the effective trust tier for a request per
+// SPEC-006 §5.4.7 and SPEC-052-R006: an explicit X-Malibu-Trust header
+// overrides the key's default_trust_tier for that request (including explicit
+// "standard" — default_trust_tier is a per-key default for headerless SDK
+// requests, not a mandatory floor; keyRotationBlocked prevents a rotation from
+// silently dropping a non-standard default). When X-Malibu-Trust is absent on
+// an authenticated bearer key request, the key's default_trust_tier is applied
+// (syncing from the coordinator fail-closed with 503 if the mirror is unsynced).
+func (s *Server) resolveRequestTrustTier(r *http.Request, bearer *storage.KeyValidation) (tier string, status int, errType, errCode, errMsg string) {
+	tier, present, code, msg := parseExplicitMalibuTrustHeader(r)
+	if code != "" {
+		return "", http.StatusBadRequest, "invalid_request_error", code, msg
+	}
+	if present {
+		return tier, 0, "", "", ""
+	}
+	if bearer == nil || bearer.KeyID == "" {
+		return trustTierStandard, 0, "", "", ""
+	}
+	if err := s.syncKeyAllowedModels(r.Context(), bearer, requestID(r)); err != nil {
+		return "", http.StatusServiceUnavailable, "service_unavailable", "key_budgets_unavailable", "Key budgets are unavailable; retry shortly"
+	}
+	normTier, ok := normalizeDefaultTrustTier(bearer.DefaultTrustTier)
+	if !ok {
+		return "", http.StatusServiceUnavailable, "service_unavailable", "key_budgets_unavailable", "Key budgets are unavailable; retry shortly"
+	}
+	return normTier, 0, "", "", ""
 }
 
 // reconcileTrustWithPrivacyMode maps relay-blind onto the SPEC-006-R019
@@ -131,7 +180,7 @@ func (s *Server) teeRouteFor(model string) (string, bool) {
 		base = strings.TrimSpace(baseCfg.ID)
 	} else if config.IsPoolModelID(config.StripMalibuModelPrefix(model)) {
 		return "", false
-	} else if key, ok := config.CatalogKeyForPublicModelID(model); ok {
+	} else if key, ok := s.policy().CatalogKeyForPublicModelID(model); ok {
 		base = key
 	} else {
 		base = strings.TrimPrefix(strings.TrimSpace(model), "malibu/")
@@ -177,28 +226,14 @@ func (s *Server) zdrRouteFor(model string) (string, bool) {
 // filterTrustCandidates maps each candidate onto the route that serves it in
 // tier and drops candidates with none. Standard and relay-blind are unchanged.
 func (s *Server) filterTrustCandidates(candidates []string, tier string) []string {
-	var resolve func(string) (string, bool)
-	switch tier {
-	case trustTierTEE:
-		resolve = s.teeRouteFor
-	case trustTierZDR:
-		resolve = s.zdrRouteFor
-	default:
-		return candidates
+	resolved := make([]resolvedChatCandidate, len(candidates))
+	for i, cand := range candidates {
+		resolved[i] = resolvedChatCandidate{rawModel: cand, model: cand}
 	}
-	out := make([]string, 0, len(candidates))
-	seen := make(map[string]struct{}, len(candidates))
-	for _, cand := range candidates {
-		route, ok := resolve(cand)
-		if !ok {
-			continue
-		}
-		key := strings.ToLower(route)
-		if _, dup := seen[key]; dup {
-			continue
-		}
-		seen[key] = struct{}{}
-		out = append(out, route)
+	filtered := s.filterTrustResolvedCandidates(resolved, tier)
+	out := make([]string, len(filtered))
+	for i, cand := range filtered {
+		out[i] = cand.model
 	}
 	return out
 }
@@ -206,11 +241,10 @@ func (s *Server) filterTrustCandidates(candidates []string, tier string) []strin
 // zdrTargets keeps the legs an operator flagged zdr: true plus, when EHBP is
 // enabled, the model's TEE route legs. Nothing qualifies by default.
 func (s *Server) zdrTargets(modelCfg config.RouterBackendModelConfig, targets []routedUpstreamTarget) []routedUpstreamTarget {
-	var teeHost *url.URL
-	if s != nil && s.cfg.Features.EHBP.Enabled && isTEERoutedModel(modelCfg) {
-		if u, err := url.Parse(strings.TrimSpace(modelCfg.EHBPUpstreamURL)); err == nil && u.Host != "" {
-			teeHost = u
-		}
+	var tee teeOrigin
+	haveTEE := false
+	if s != nil && s.cfg.Features.EHBP.Enabled {
+		tee, haveTEE = teeRouteOriginFor(modelCfg)
 	}
 	out := make([]routedUpstreamTarget, 0, len(targets))
 	for _, t := range targets {
@@ -218,10 +252,7 @@ func (s *Server) zdrTargets(modelCfg config.RouterBackendModelConfig, targets []
 			out = append(out, t)
 			continue
 		}
-		if teeHost == nil {
-			continue
-		}
-		if u, err := url.Parse(t.baseURL); err == nil && strings.EqualFold(u.Scheme, teeHost.Scheme) && strings.EqualFold(u.Host, teeHost.Host) {
+		if haveTEE && tee.matches(t.baseURL) {
 			out = append(out, t)
 		}
 	}
@@ -302,14 +333,20 @@ func trustTierUnsatisfiedMessage(tier string) string {
 	return "Requested trust tier is unavailable for this request"
 }
 
-// refuseTrustTierForFleet refuses a request whose X-Malibu-Trust tier may not
-// reach the provider fleet (tee, zdr, or an invalid header). It writes the
-// refusal and returns false; standard and relay-blind return true.
+// refuseTrustTierForFleet refuses a request whose effective trust tier (from
+// X-Malibu-Trust or the authenticated key's default_trust_tier in context) may
+// not reach the provider fleet (tee, zdr, or an invalid header). Its sole
+// production caller is dispatchRelayBlindChat (invoked from
+// handleChatCompletions after resolveRequestTrustTier + withTrustTier). It
+// writes the refusal and returns false; standard and relay-blind return true.
 func refuseTrustTierForFleet(w http.ResponseWriter, r *http.Request) bool {
-	tier, code, msg := parseMalibuTrustHeader(r)
+	tier, present, code, msg := parseExplicitMalibuTrustHeader(r)
 	if code != "" {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", code, msg)
 		return false
+	}
+	if !present && r != nil {
+		tier = trustTierFromContext(r.Context())
 	}
 	if trustTierRequiresRoutedTier(tier) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", privacyModeUnsatisfied, trustTierUnsatisfiedMessage(tier))
@@ -318,13 +355,14 @@ func refuseTrustTierForFleet(w http.ResponseWriter, r *http.Request) bool {
 	return true
 }
 
-// refuseMediaTrustTier enforces X-Malibu-Trust on the media lanes, which have
-// no TEE, zero-data-retention or relay-blind route: only standard proceeds.
+// refuseMediaTrustTier enforces X-Malibu-Trust and the authenticated
+// key's default_trust_tier on the media lanes, which have no TEE,
+// zero-data-retention or relay-blind route: only standard proceeds.
 // It writes the refusal and returns false otherwise.
-func (s *Server) refuseMediaTrustTier(w http.ResponseWriter, r *http.Request) bool {
-	tier, code, msg := parseMalibuTrustHeader(r)
+func (s *Server) refuseMediaTrustTier(w http.ResponseWriter, r *http.Request, bearer *storage.KeyValidation) bool {
+	tier, status, errType, code, msg := s.resolveRequestTrustTier(r, bearer)
 	if code != "" {
-		writeError(w, http.StatusBadRequest, "invalid_request_error", code, msg)
+		writeError(w, status, errType, code, msg)
 		return false
 	}
 	if tier != trustTierStandard {

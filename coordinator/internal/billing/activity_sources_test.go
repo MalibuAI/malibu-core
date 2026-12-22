@@ -120,6 +120,8 @@ VALUES (?, ?, 'acct', 'm', ?, 's', ?, ?, ?, ?, 100, ?, ?, ?, ?, ?, ?)`, "h-"+id,
 	add("free", "image", "allowance", "succeeded", "", 1, 1, sourceTestNow.Add(-3*time.Minute))
 	add("slow", "video", "prepaid", "timed_out", "k1", 5, 0, sourceTestNow.Add(-2*time.Minute))
 	add("bad", "video", "prepaid", "failed", "k2", 5, 0, sourceTestNow.Add(-time.Minute))
+	// A voice segment held ahead and never used is not listed.
+	add("ahead", "realtime", "prepaid", "cancelled", "k1", 60, 0, sourceTestNow.Add(-time.Minute))
 	page, err := ListMediaActivity(ctx, db, "acct", ActivitySourceQuery{Since: sourceTestNow.Add(-time.Hour), Limit: 10})
 	if err != nil || len(page.Rows) != 4 {
 		t.Fatalf("page = %+v %v", page, err)

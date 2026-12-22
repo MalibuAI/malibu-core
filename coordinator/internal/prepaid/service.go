@@ -20,6 +20,7 @@ import (
 
 	"github.com/augstar/macprovider-coordinator/internal/auth"
 	"github.com/augstar/macprovider-coordinator/internal/billing"
+	"github.com/augstar/macprovider-coordinator/internal/conversions"
 	"github.com/augstar/macprovider-coordinator/internal/payout"
 	"github.com/augstar/macprovider-coordinator/internal/webhook"
 	"github.com/rs/zerolog"
@@ -99,7 +100,7 @@ type TronDepositStore interface {
 	CreditedTronDepositTxIDs(ctx context.Context, txids []string) (map[string]bool, error)
 	RejectedTronDepositTxIDs(ctx context.Context, accountID string, txids []string, currentMinDepositCredits int64) (map[string]bool, error)
 	RecordRejectedTronDepositTx(ctx context.Context, accountID, txidLower, reason string, minDepositCredits int64, now time.Time) error
-	CreditTronDeposit(ctx context.Context, accountID, payerAddr, payToTronAddr, txidLower string, amountCredits int64, blockNumber uint64, now time.Time) (int64, error)
+	CreditTronDeposit(ctx context.Context, accountID, payerAddr, payToTronAddr, txidLower string, amountCredits int64, blockNumber uint64, blockTimestampMs int64, now time.Time) (int64, error)
 }
 
 // BaseHDDepositStore is optionally implemented by billing.Store to manage
@@ -146,6 +147,7 @@ type Config struct {
 	BaseHD              BaseHDConfig
 	Tron                TronConfig
 	Stripe              StripeConfig
+	Conversions         conversions.Config
 	LeaseTTL            time.Duration
 	Logger              zerolog.Logger
 }
@@ -176,6 +178,7 @@ type Service struct {
 	stripeMaxTopUpCredits      int64
 	stripeMaxMonthlyCapCredits int64
 	stripeWebhookTolerance     time.Duration
+	unlimitedPrices            stripePriceCache
 	client                     *http.Client
 	now                        func() time.Time
 	wait                       time.Duration
@@ -356,6 +359,15 @@ func (s *Service) tick(ctx context.Context) {
 	}
 	if ss, ok := s.store.(StripeStore); ok && s.stripeOpen() {
 		s.reconcileAutoRecharges(ctx, ss)
+	}
+	if us, ok := s.store.(interface {
+		UnlockPendingStripePromoGrants(ctx context.Context, limit int, now time.Time) (int, error)
+	}); ok {
+		if n, err := us.UnlockPendingStripePromoGrants(ctx, 50, s.now().UTC()); err != nil && ctx.Err() == nil {
+			s.cfg.Logger.Warn().Err(err).Msg("stripe payg promo unlock tick failed")
+		} else if n > 0 {
+			s.cfg.Logger.Info().Int("unlocked", n).Msg("stripe payg promo grants unlocked")
+		}
 	}
 	pending, err := s.store.PendingPrepaidPayments(ctx, pendingPerTick, s.now())
 	if err != nil {
@@ -1131,7 +1143,7 @@ func (s *Service) reconcileTronDeposits(ctx context.Context, ts TronDepositStore
 				if !v.final {
 					continue
 				}
-				bonus, crErr := ts.CreditTronDeposit(tronCtx, addr.AccountID, v.fromTronAddr, addr.TronAddress, txid, v.amountCredits, v.blockNumber, s.now().UTC())
+				bonus, crErr := ts.CreditTronDeposit(tronCtx, addr.AccountID, v.fromTronAddr, addr.TronAddress, txid, v.amountCredits, v.blockNumber, v.blockTimestampMs, s.now().UTC())
 				if crErr != nil {
 					if !errors.Is(crErr, billing.ErrDepositTxAlreadyUsed) && ctx.Err() == nil {
 						s.cfg.Logger.Warn().Err(crErr).Str("account_id", addr.AccountID).Str("txid", txid).Msg("tron deposit auto-credit failed; retrying")
@@ -1230,7 +1242,7 @@ func (s *Service) submitTronDepositTx(w http.ResponseWriter, r *http.Request, ac
 		})
 		return
 	}
-	bonus, err := ts.CreditTronDeposit(r.Context(), accountID, v.fromTronAddr, addr.TronAddress, txid, v.amountCredits, v.blockNumber, s.now().UTC())
+	bonus, err := ts.CreditTronDeposit(r.Context(), accountID, v.fromTronAddr, addr.TronAddress, txid, v.amountCredits, v.blockNumber, v.blockTimestampMs, s.now().UTC())
 	if errors.Is(err, billing.ErrDepositTxAlreadyUsed) {
 		writeError(w, http.StatusConflict, "invalid_request_error", "tx_already_credited", "This deposit transaction has already been credited")
 		return
@@ -1661,6 +1673,38 @@ func (s *Service) facilitator(ctx context.Context, action string, body, out any)
 		return fmt.Errorf("facilitator %s: HTTP %d", action, resp.StatusCode)
 	}
 	return nil
+}
+
+// CurrentBaseBlockNumber returns the highest verified Base head block across
+// configured RPC endpoints for anchoring crypto promo claims.
+func (s *Service) CurrentBaseBlockNumber(ctx context.Context) (uint64, error) {
+	if len(s.rpcs) < 2 {
+		return 0, errors.New("at least two Base RPC endpoints are required")
+	}
+	return paymentStartBlock(ctx, s.rpcs)
+}
+
+// CurrentTronBlockTimestampMs returns the highest verified Tron head block
+// timestamp (Unix ms) across configured Tron RPC endpoints for anchoring
+// tron_trc20 promo claims so clock lag cannot admit retroactive deposits.
+func (s *Service) CurrentTronBlockTimestampMs(ctx context.Context) (int64, error) {
+	if len(s.tronRPCs) < 2 {
+		return 0, errors.New("at least two Tron RPC endpoints are required")
+	}
+	var maxTS int64
+	for _, rpc := range s.tronRPCs {
+		ts, err := rpc.GetNowBlockTimestampMs(ctx)
+		if err != nil {
+			return 0, err
+		}
+		if ts <= 0 {
+			return 0, errors.New("tron rpc returned invalid block timestamp")
+		}
+		if ts > maxTS {
+			maxTS = ts
+		}
+	}
+	return maxTS, nil
 }
 
 func writeJSON(w http.ResponseWriter, status int, body any) {

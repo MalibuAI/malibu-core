@@ -2,6 +2,7 @@ import {
   type AttestationBundle,
   type AttestationPolicy,
   type AttestationVerificationResult,
+  MALIBU_TEE_APP_IDENTITY,
   MALIBU_TEE_IMAGE_PINS,
   MAX_ATTESTATION_BYTES,
   MEASUREMENT_BYTES,
@@ -21,6 +22,7 @@ import {
   uint32LE,
   utf8Bytes,
 } from "./bytes.js";
+import { type EventLogVerification, verifyEventLog } from "./event-log.js";
 import {
   ATTESTATION_PATH,
   isMediaType,
@@ -36,32 +38,18 @@ import {
   readBoundedBytes,
 } from "./key-manager.js";
 
-export const MAX_EVENT_LOG_ENTRIES = 2048;
 export const MAX_ACCOUNT_RESPONSE_BYTES = 64 * 1024;
 const BALANCE_PATH = "/v1/balance";
-const ACTIVITY_PATH = "/v1/activity?limit=1";
-const COLON_BYTE = new Uint8Array([0x3a]);
-
-export interface EventLogEntry {
-  readonly imr: number;
-  readonly event_type: number;
-  readonly digest: string;
-  readonly event?: string;
-  readonly event_payload?: string;
-}
-
-export interface EventLogVerification {
-  readonly verified: boolean;
-  readonly eventCount: number;
-  readonly rtmrMatched: readonly [boolean, boolean, boolean, boolean];
-  readonly replayedRtmr: readonly [string, string, string, string];
-  readonly composeHash: string;
-  readonly composeHashDigestVerified: boolean;
-  readonly appId: string;
-  readonly instanceId: string;
-  readonly osImageHash: string;
-  readonly reasons: readonly string[];
-}
+const ACTIVITY_PATH = "/v1/activity?limit=1&status=ok";
+const RECEIPT_PATH_PREFIX = "/v1/receipts/";
+// The request id alphabet the gateway echoes to buyers; "." and ".." are
+// refused separately because a URL parser resolves them as path segments.
+const RECEIPT_REQUEST_ID_PATTERN = /^[A-Za-z0-9_.:-]{1,128}$/;
+const RECEIPT_TOKEN_PATTERN = /^[a-z][a-z0-9_]{0,63}$/;
+const RECEIPT_FINGERPRINT_PATTERN = /^[A-Za-z0-9:+/=_-]{1,128}$/;
+// Outcomes that settle a request on a provider's receipt. zero_settled also has
+// a valid receipt but means nothing was delivered.
+const RECEIPT_SETTLED_OUTCOMES = new Set(["verified", "relay_blind_settled"]);
 
 export interface ProofBalanceSummary {
   readonly availableUsd: string;
@@ -85,11 +73,40 @@ export interface ProofLatestRequestSummary {
   readonly cacheSavingsUsdMicros: number | null;
 }
 
+/**
+ * What Malibu recorded about the latest request's receipt, from
+ * GET /v1/receipts/{request_id}. That route returns metadata only, never the
+ * signed envelope, so this is Malibu's statement and not a local signature check.
+ */
+export interface ProofReceiptSummary {
+  readonly requestId: string;
+  /**
+   * `provider_signed`: Malibu reports it settled the request on a valid provider-signed receipt.
+   * `none`: metered by the gateway, no provider receipt exists.
+   * `not_settled`: an attempt exists but did not settle on a receipt; see `settlementOutcome`.
+   * `not_recorded`: no attempt is recorded (yet), also when a request moved from
+   *   the provider network to a gateway-metered backend.
+   */
+  readonly kind: "provider_signed" | "none" | "not_settled" | "not_recorded";
+  /** Settlement outcome Malibu reports, for example `verified` or `gateway_metered`. */
+  readonly settlementOutcome: string;
+  /** Receipt result Malibu reports: `valid`, `invalid`, `inconclusive` or `none`. */
+  readonly receiptResult: string;
+  readonly closed: boolean;
+  readonly providerKeyFingerprint: string;
+  /** Always false: the signed envelope is not retrievable, so nothing was checked locally. */
+  readonly signatureVerifiedLocally: false;
+}
+
 export interface ProofAccountSummary {
   readonly balance: ProofBalanceSummary | null;
+  /** The latest completed (status ok) request in the last 24 hours. */
   readonly latestRequest: ProofLatestRequestSummary | null;
+  /** Receipt metadata for `latestRequest`. */
+  readonly receipt?: ProofReceiptSummary | null;
   readonly balanceError?: string;
   readonly activityError?: string;
+  readonly receiptError?: string;
 }
 
 export interface VerifyMalibuProofOptions {
@@ -110,8 +127,14 @@ export interface VerifyMalibuProofOptions {
    */
   requireImagePins?: boolean;
   /**
+   * When true, fail closed unless Malibu's app identity matches
+   * (MALIBU_TEE_APP_IDENTITY: image registers + app-id + KMS key-provider from
+   * the replayed event log; survives Malibu releases). Defaults to false.
+   */
+  requireAppIdentity?: boolean;
+  /**
    * Optional Malibu API key (e.g. from process.env.MALIBU_API_KEY) for read-only
-   * balance + latest ZDR-safe activity metadata lookup. Never logged or included in output.
+   * balance, latest ZDR-safe activity and receipt metadata lookup. Never logged or included in output.
    */
   apiKey?: string;
   /** Per-request timeout in ms (defaults to 10000). */
@@ -148,6 +171,8 @@ export interface MalibuProofReport {
    */
   readonly imagePinsMatched: boolean;
   readonly codeIdentityPinned: boolean;
+  /** Image registers, app-id and key-provider id pinned and matched (sdk/reference/APP-IDENTITY.md). */
+  readonly appIdentityPinned: boolean;
   readonly eventLog: EventLogVerification | null;
   readonly account: ProofAccountSummary | null;
   readonly reasons: readonly string[];
@@ -169,11 +194,11 @@ function isValidHexOfLength(value: string, expectedLength: number): boolean {
  * remote fields can never inject terminal escape codes.
  */
 function sanitizeTerminalText(input: string): string {
-  // Strip CSI/OSC/ESC sequences first, then drop remaining C0/DEL control chars.
+  // Strip CSI/OSC/ESC sequences first, then drop remaining C0/DEL/C1 control chars.
   return input
     .replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, "")
     .replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g, "")
-    .replace(/[\u0000-\u001f\u007f]/g, "");
+    .replace(/[\u0000-\u001f\u007f-\u009f]/g, "");
 }
 
 function shortHex(hex: string, head = 16, tail = 8): string {
@@ -181,239 +206,6 @@ function shortHex(hex: string, head = 16, tail = 8): string {
   if (!clean) return "(none)";
   if (clean.length <= head + tail + 3) return clean;
   return `${clean.slice(0, head)}...${clean.slice(-tail)}`;
-}
-
-async function computeDstackEventDigest(
-  eventType: number,
-  eventName: string,
-  payloadHex: string,
-): Promise<Uint8Array | null> {
-  if (!Number.isInteger(eventType) || eventType < 0 || eventType > 0xffffffff) {
-    return null;
-  }
-  const cleanPayload = trimASCII(payloadHex);
-  const payloadBytes = cleanPayload.length === 0 ? new Uint8Array(0) : hexToBytes(cleanPayload);
-  if (payloadBytes === null) {
-    return null;
-  }
-  const preimage = concatBytes(
-    uint32LE(eventType),
-    COLON_BYTE,
-    utf8Bytes(eventName),
-    COLON_BYTE,
-    payloadBytes,
-  );
-  return sha384(preimage);
-}
-
-/**
- * Replays the TDX RTMR0-3 event log via SHA-384 against the DCAP-verified quote
- * measurements and verifies the dstack v3 `compose-hash` event digest.
- */
-export async function verifyEventLog(
-  eventLogJson: string | undefined,
-  measurements: TDXMeasurements | null,
-): Promise<EventLogVerification> {
-  const zero48 = new Uint8Array(MEASUREMENT_BYTES);
-  const emptyRtmr: [string, string, string, string] = ["", "", "", ""];
-  const reasons: string[] = [];
-
-  if (!measurements) {
-    return {
-      verified: false,
-      eventCount: 0,
-      rtmrMatched: [false, false, false, false],
-      replayedRtmr: emptyRtmr,
-      composeHash: "",
-      composeHashDigestVerified: false,
-      appId: "",
-      instanceId: "",
-      osImageHash: "",
-      reasons: ["cannot replay event_log without DCAP-verified quote measurements"],
-    };
-  }
-
-  if (typeof eventLogJson !== "string" || trimASCII(eventLogJson).length === 0) {
-    return {
-      verified: false,
-      eventCount: 0,
-      rtmrMatched: [false, false, false, false],
-      replayedRtmr: emptyRtmr,
-      composeHash: "",
-      composeHashDigestVerified: false,
-      appId: "",
-      instanceId: "",
-      osImageHash: "",
-      reasons: ["event_log is missing from attestation bundle"],
-    };
-  }
-
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(eventLogJson);
-  } catch {
-    return {
-      verified: false,
-      eventCount: 0,
-      rtmrMatched: [false, false, false, false],
-      replayedRtmr: emptyRtmr,
-      composeHash: "",
-      composeHashDigestVerified: false,
-      appId: "",
-      instanceId: "",
-      osImageHash: "",
-      reasons: ["event_log is not valid JSON"],
-    };
-  }
-
-  if (!Array.isArray(parsed) || parsed.length === 0) {
-    return {
-      verified: false,
-      eventCount: 0,
-      rtmrMatched: [false, false, false, false],
-      replayedRtmr: emptyRtmr,
-      composeHash: "",
-      composeHashDigestVerified: false,
-      appId: "",
-      instanceId: "",
-      osImageHash: "",
-      reasons: ["event_log must be a non-empty JSON array"],
-    };
-  }
-
-  if (parsed.length > MAX_EVENT_LOG_ENTRIES) {
-    return {
-      verified: false,
-      eventCount: parsed.length,
-      rtmrMatched: [false, false, false, false],
-      replayedRtmr: emptyRtmr,
-      composeHash: "",
-      composeHashDigestVerified: false,
-      appId: "",
-      instanceId: "",
-      osImageHash: "",
-      reasons: [`event_log exceeds maximum of ${MAX_EVENT_LOG_ENTRIES} entries`],
-    };
-  }
-
-  const acc: [Uint8Array, Uint8Array, Uint8Array, Uint8Array] = [
-    new Uint8Array(zero48),
-    new Uint8Array(zero48),
-    new Uint8Array(zero48),
-    new Uint8Array(zero48),
-  ];
-
-  let composeHash = "";
-  let composeHashCount = 0;
-  let composeHashDigestVerified = false;
-  let appId = "";
-  let instanceId = "";
-  let osImageHash = "";
-  let parseError = false;
-
-  for (let i = 0; i < parsed.length; i++) {
-    const raw = parsed[i];
-    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-      reasons.push(`event_log[${i}] must be a JSON object`);
-      parseError = true;
-      break;
-    }
-    const entry = raw as Record<string, unknown>;
-    const imr = entry.imr;
-    const digestStr = entry.digest;
-    const eventType = entry.event_type;
-    const eventName = typeof entry.event === "string" ? entry.event : "";
-    const eventPayload = typeof entry.event_payload === "string" ? asciiLower(trimASCII(entry.event_payload)) : "";
-
-    if (typeof imr !== "number" || !Number.isInteger(imr) || imr < 0 || imr > 3) {
-      reasons.push(`event_log[${i}].imr must be an integer in [0, 3]`);
-      parseError = true;
-      break;
-    }
-    if (typeof digestStr !== "string") {
-      reasons.push(`event_log[${i}].digest must be a string`);
-      parseError = true;
-      break;
-    }
-    const digestBytes = hexToBytes(digestStr);
-    if (!digestBytes || digestBytes.length !== MEASUREMENT_BYTES) {
-      reasons.push(`event_log[${i}].digest must be ${MEASUREMENT_HEX_LENGTH} hex characters`);
-      parseError = true;
-      break;
-    }
-
-    acc[imr] = await sha384(concatBytes(acc[imr]!, digestBytes));
-
-    if (imr === 3 && eventName === "compose-hash") {
-      composeHashCount++;
-      if (!isValidHexOfLength(eventPayload, 64)) {
-        reasons.push("RTMR3 compose-hash event_payload must be 64 hex characters");
-      } else {
-        composeHash = eventPayload;
-        if (typeof eventType === "number") {
-          const expectedDigest = await computeDstackEventDigest(eventType, eventName, eventPayload);
-          if (expectedDigest && constantTimeEqual(expectedDigest, digestBytes)) {
-            composeHashDigestVerified = true;
-          } else {
-            reasons.push("RTMR3 compose-hash digest does not match SHA-384(event_type:event:payload)");
-          }
-        } else {
-          reasons.push("RTMR3 compose-hash event_type must be a number");
-        }
-      }
-    } else if (
-      imr === 3 &&
-      typeof eventType === "number" &&
-      (eventName === "app-id" || eventName === "instance-id" || eventName === "os-image-hash") &&
-      (eventName === "os-image-hash" ? isValidHexOfLength(eventPayload, 64) : /^[0-9a-f]+$/.test(eventPayload))
-    ) {
-      const expectedDigest = await computeDstackEventDigest(eventType, eventName, eventPayload);
-      if (expectedDigest && constantTimeEqual(expectedDigest, digestBytes)) {
-        if (eventName === "app-id") appId = eventPayload;
-        else if (eventName === "instance-id") instanceId = eventPayload;
-        else osImageHash = eventPayload;
-      }
-    }
-  }
-
-  if (composeHashCount === 0) {
-    reasons.push("RTMR3 event_log is missing compose-hash event");
-  } else if (composeHashCount > 1) {
-    reasons.push("RTMR3 event_log contains multiple compose-hash events");
-    composeHashDigestVerified = false;
-  }
-
-  const replayedRtmr: [string, string, string, string] = [
-    bytesToHex(acc[0]),
-    bytesToHex(acc[1]),
-    bytesToHex(acc[2]),
-    bytesToHex(acc[3]),
-  ];
-
-  const quoteRtmr = [measurements.rtmr0, measurements.rtmr1, measurements.rtmr2, measurements.rtmr3] as const;
-  const rtmrMatched: [boolean, boolean, boolean, boolean] = [false, false, false, false];
-  for (let i = 0; i < 4; i++) {
-    const qBytes = hexToBytes(quoteRtmr[i]!);
-    const matched = qBytes !== null && qBytes.length === MEASUREMENT_BYTES && constantTimeEqual(acc[i]!, qBytes);
-    rtmrMatched[i] = matched;
-    if (!matched && !parseError) {
-      reasons.push(`event_log SHA-384 replay for RTMR${i} does not match signed TDX quote`);
-    }
-  }
-
-  const allRtmrMatched = rtmrMatched[0] && rtmrMatched[1] && rtmrMatched[2] && rtmrMatched[3];
-  return {
-    verified: reasons.length === 0 && allRtmrMatched && composeHashDigestVerified,
-    eventCount: parsed.length,
-    rtmrMatched,
-    replayedRtmr,
-    composeHash,
-    composeHashDigestVerified,
-    appId,
-    instanceId,
-    osImageHash,
-    reasons,
-  };
 }
 
 function matchesMalibuImagePins(measurements: TDXMeasurements | null): boolean {
@@ -466,6 +258,76 @@ function readOptionalNumber(v: unknown): number | null {
 
 function readOptionalString(v: unknown): string {
   return typeof v === "string" ? sanitizeTerminalText(v) : "";
+}
+
+function readReceiptToken(v: unknown): string {
+  return typeof v === "string" && RECEIPT_TOKEN_PATTERN.test(v) ? v : "";
+}
+
+function parseReceiptView(raw: unknown, requestId: string): ProofReceiptSummary | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const view = raw as Record<string, unknown>;
+  if (view.request_id !== requestId || !Array.isArray(view.attempts)) return null;
+  const attempts = view.attempts.filter(
+    (a): a is Record<string, unknown> => !!a && typeof a === "object" && !Array.isArray(a),
+  );
+  // A retried request has several attempts: report the last one that settled on
+  // a receipt, otherwise the last one.
+  const settled = attempts.filter(
+    (a) => a.receipt_result === "valid" && RECEIPT_SETTLED_OUTCOMES.has(String(a.settlement_outcome)),
+  );
+  const attempt = settled[settled.length - 1] ?? attempts[attempts.length - 1];
+  const fingerprint = attempt?.provider_receipt_key_fingerprint;
+  const receiptResult = readReceiptToken(attempt?.receipt_result);
+  const kind = !attempt
+    ? "not_recorded"
+    : settled.length > 0
+      ? "provider_signed"
+      : receiptResult === "none"
+        ? "none"
+        : "not_settled";
+  return {
+    requestId,
+    kind,
+    settlementOutcome: readReceiptToken(attempt?.settlement_outcome),
+    receiptResult,
+    closed: attempt?.closed === true,
+    providerKeyFingerprint:
+      typeof fingerprint === "string" && RECEIPT_FINGERPRINT_PATTERN.test(fingerprint) ? fingerprint : "",
+    signatureVerifiedLocally: false,
+  };
+}
+
+async function fetchReceiptSummary(
+  fetchImpl: typeof globalThis.fetch,
+  origin: URL,
+  authHeaders: Record<string, string>,
+  requestId: string,
+  timeoutMs: number,
+): Promise<{ receipt: ProofReceiptSummary | null; receiptError?: string }> {
+  if (!RECEIPT_REQUEST_ID_PATTERN.test(requestId) || /^\.+$/.test(requestId)) {
+    return { receipt: null, receiptError: "invalid request id" };
+  }
+  let res: { status: number; bytes: Uint8Array };
+  try {
+    res = await fetchBoundedResponse(
+      fetchImpl,
+      new URL(RECEIPT_PATH_PREFIX + encodeURIComponent(requestId), origin).toString(),
+      authHeaders,
+      MAX_ACCOUNT_RESPONSE_BYTES,
+      timeoutMs,
+    );
+  } catch {
+    return { receipt: null, receiptError: "receipt request failed" };
+  }
+  if (res.status !== 200) return { receipt: null, receiptError: `HTTP ${res.status}` };
+  let receipt: ProofReceiptSummary | null = null;
+  try {
+    receipt = parseReceiptView(JSON.parse(new TextDecoder().decode(res.bytes)), requestId);
+  } catch {
+    // Reported below as an invalid response.
+  }
+  return receipt ? { receipt } : { receipt: null, receiptError: "invalid response from /v1/receipts" };
 }
 
 async function fetchAccountSummary(
@@ -554,9 +416,14 @@ async function fetchAccountSummary(
     activityError = "activity request failed";
   }
 
+  const receiptOutcome = latestRequest
+    ? await fetchReceiptSummary(fetchImpl, origin, authHeaders, latestRequest.requestId, timeoutMs)
+    : { receipt: null };
+
   return {
     balance,
     latestRequest,
+    ...receiptOutcome,
     ...(balanceError ? { balanceError } : {}),
     ...(activityError ? { activityError } : {}),
   };
@@ -568,7 +435,7 @@ async function fetchAccountSummary(
  * - Verifies Intel SGX/TDX DCAP cert chain, TD_QE identity, quote signature,
  *   non-debug/non-migratable TD attributes, report_data binding, and ram_only_key
  * - Replays event_log via SHA-384 into RTMR0-3 and verifies dstack v3 compose_hash
- * - Optionally fetches balance and latest ZDR-safe activity metadata when apiKey is set
+ * - Optionally fetches balance, the latest completed request and its receipt metadata when apiKey is set
  */
 export async function verifyMalibuProof(
   options: VerifyMalibuProofOptions = {},
@@ -637,6 +504,7 @@ export async function verifyMalibuProof(
   if (keysBytes && bundleRaw) {
     const policy: AttestationPolicy = {
       ...(options.requireImagePins ? MALIBU_TEE_IMAGE_PINS : {}),
+      ...(options.requireAppIdentity ? MALIBU_TEE_APP_IDENTITY : {}),
       ...(options.attestationPolicy ?? {}),
       nowMs: options.attestationPolicy?.nowMs ?? nowMs,
     };
@@ -743,9 +611,10 @@ export async function verifyMalibuProof(
     measurements: attResult?.measurements ?? null,
     imagePinsMatched,
     codeIdentityPinned: attResult?.codeIdentityPinned === true,
+    appIdentityPinned: attResult?.appIdentityPinned === true,
     eventLog,
     account,
-    reasons,
+    reasons: [...new Set(reasons)],
   };
 }
 
@@ -753,8 +622,23 @@ function formatUsdMicros(micros: number | null): string {
   if (micros === null) return "n/a";
   const usd = micros / 1_000_000;
   if (usd === 0) return "$0.00";
-  if (usd < 0.01) return `$${usd.toFixed(6)}`;
-  return `$${usd.toFixed(4)}`;
+  return `$${usd.toFixed(6)}`;
+}
+
+function describeReceipt(receipt: ProofReceiptSummary): string {
+  const outcome = sanitizeTerminalText(receipt.settlementOutcome) || "unknown";
+  switch (receipt.kind) {
+    case "provider_signed": {
+      const key = receipt.providerKeyFingerprint ? ` · key ${shortHex(receipt.providerKeyFingerprint, 8, 4)}` : "";
+      return `provider-signed, checked by Malibu only${key}`;
+    }
+    case "none":
+      return "unsigned, metered by Malibu's gateway";
+    case "not_settled":
+      return `no settled receipt (${outcome}${receipt.closed ? "" : ", still open"})`;
+    default:
+      return "no provider receipt recorded";
+  }
 }
 
 /**
@@ -792,7 +676,7 @@ export function renderProofCard(
 
   const badge = !report.valid
     ? `${c.bold}${c.red}FAILED${c.reset}`
-    : report.codeIdentityPinned
+    : report.codeIdentityPinned || report.appIdentityPinned
       ? `${c.bold}${c.green}VERIFIED${c.reset}`
       : `${c.bold}${c.green}HW VERIFIED${c.reset}`;
   const header = `${c.bold}${c.cyan}MALIBU AI${c.reset} · Live Intel TDX Cryptographic Proof  [${badge}]`;
@@ -826,7 +710,9 @@ export function renderProofCard(
 
   const identityLine = report.codeIdentityPinned
     ? `${c.green}code ID PINNED${c.reset} (MRTD + RTMR0-3 matched)`
-    : `${c.yellow}hardware-only${c.reset} ${c.dim}(pin with --require-image-pins --expected-rtmr3)${c.reset}`;
+    : report.appIdentityPinned
+      ? `${c.green}app ID PINNED${c.reset} (image + app-id + KMS matched)`
+      : `${c.yellow}hardware-only${c.reset} ${c.dim}(pin with --require-app-identity)${c.reset}`;
 
   const rows: string[] = [
     hr("┌", "─", "┐"),
@@ -867,10 +753,15 @@ export function renderProofCard(
       const cost = formatUsdMicros(req.costUsdMicros);
       const idShort = req.requestId ? shortHex(sanitizeTerminalText(req.requestId), 12, 6) : "n/a";
       rows.push(padLine(`Last Request: ${sanitizeTerminalText(req.model)} · ${speed} · ${cost} · id ${idShort}`));
+      if (report.account.receipt) {
+        rows.push(padLine(`Receipt     : ${describeReceipt(report.account.receipt)}`));
+      } else if (report.account.receiptError) {
+        rows.push(padLine(`Receipt     : ${c.yellow}unavailable (${sanitizeTerminalText(report.account.receiptError)})${c.reset}`));
+      }
     } else if (report.account.activityError) {
       rows.push(padLine(`Last Request: ${c.yellow}unavailable (${sanitizeTerminalText(report.account.activityError)})${c.reset}`));
     } else {
-      rows.push(padLine(`Last Request: ${c.dim}(no recent requests in window)${c.reset}`));
+      rows.push(padLine(`Last Request: ${c.dim}(no completed requests in the last 24h)${c.reset}`));
     }
   }
 
@@ -887,3 +778,10 @@ export function renderProofCard(
   rows.push(hr("└", "─", "┘"));
   return rows.join("\n");
 }
+
+export {
+  type EventLogEntry,
+  type EventLogVerification,
+  MAX_EVENT_LOG_ENTRIES,
+  verifyEventLog,
+} from "./event-log.js";

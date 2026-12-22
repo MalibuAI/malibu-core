@@ -246,3 +246,55 @@ func NormalizeRoutedReasoningEffort(m RouterBackendModelConfig, raw string) (str
 	}
 	return normalizedAllowed[0], true
 }
+
+// ParseReasoningEffortAlias splits an explicit reasoning-effort suffix
+// ("-<effort>", where effort is in CanonicalReasoningEffortOrder) off rawModel.
+// Reserved pool IDs and degenerate prefixes ending with '/' return ("", "", false).
+func ParseReasoningEffortAlias(rawModel string) (baseModel string, effort string, ok bool) {
+	trimmed := strings.TrimSpace(rawModel)
+	if trimmed == "" || IsPoolModelID(trimmed) {
+		return "", "", false
+	}
+	idx := strings.LastIndexByte(trimmed, '-')
+	if idx <= 0 || idx >= len(trimmed)-1 {
+		return "", "", false
+	}
+	prefix := trimmed[:idx]
+	if prefix == "" || strings.TrimSpace(prefix) != prefix || strings.HasSuffix(prefix, "/") {
+		return "", "", false
+	}
+	rawSuffix := trimmed[idx+1:]
+	if strings.TrimSpace(rawSuffix) != rawSuffix {
+		return "", "", false
+	}
+	suffix := strings.ToLower(rawSuffix)
+	if !ValidReasoningEffortValue(suffix) {
+		return "", "", false
+	}
+	return prefix, suffix, true
+}
+
+// ModelSupportsReasoningEffortAlias reports whether routed model m has
+// reasoning enabled and accepts effort (either directly in
+// EffectiveSupportedReasoningEfforts or as an explicit key in
+// ReasoningEffortMap).
+func ModelSupportsReasoningEffortAlias(m RouterBackendModelConfig, effort string) bool {
+	if !m.Reasoning {
+		return false
+	}
+	eff := strings.ToLower(strings.TrimSpace(effort))
+	if !ValidReasoningEffortValue(eff) {
+		return false
+	}
+	for _, supported := range m.EffectiveSupportedReasoningEfforts() {
+		if strings.ToLower(strings.TrimSpace(supported)) == eff {
+			return true
+		}
+	}
+	for k := range m.ReasoningEffortMap {
+		if strings.ToLower(strings.TrimSpace(k)) == eff {
+			return true
+		}
+	}
+	return false
+}

@@ -1,7 +1,8 @@
 {
   "id": "trust-pools",
   "name": "Trust Pool Lifecycle & Emergency Root-Compromise Freeze",
-  "spec_version": "1.0.2",
+  "spec_version": "1.0.5",
+  "spec_note": "SPEC-043 v0.3.7 (malibu-core#338): trust pool policy, status and admin promise text names the Malibu coordinator instead of the legacy brand. The strings are informational (no digest, signature or approval binds them); pool lifecycle and emergency freeze invariants remain unchanged.",
   "description": "Models trust pool lifecycle transitions (created -> active -> paused/draining -> retired), emergency root-compromise freeze, and terminal retirement irreversibility. Relay-blind pre-generation sampling rejection (unsupported_sampling_parameter) leaves pool lifecycle and freeze invariants unchanged.",
   "db_state_mapping": {
     "lifecycle": "trustpool.sqlite:trustpool_events reconstructed lifecycle (none | created | active | paused | draining | retired)",

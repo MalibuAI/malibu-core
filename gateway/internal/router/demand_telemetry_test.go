@@ -4,13 +4,17 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/augstar/macprovider-gateway/internal/config"
 	"github.com/augstar/macprovider-gateway/internal/storage"
+	"github.com/augstar/macprovider-gateway/internal/storage/sqlite"
 )
 
 func TestDemandTelemetryRecordsNoProviderAttempt(t *testing.T) {
@@ -31,13 +35,10 @@ func TestDemandTelemetryRecordsNoProviderAttempt(t *testing.T) {
 		t.Fatalf("status=%d want 503 body=%s", resp.Code, resp.Body.String())
 	}
 
-	rows, err := store.DemandSummary(context.Background(), storage.DemandSummaryQuery{
+	rows := waitForDemandSummary(t, store, storage.DemandSummaryQuery{
 		Model:        "llama",
 		TrafficClass: "paid",
 	})
-	if err != nil {
-		t.Fatalf("DemandSummary: %v", err)
-	}
 	if len(rows) != 1 {
 		t.Fatalf("DemandSummary rows=%d want 1: %+v", len(rows), rows)
 	}
@@ -71,17 +72,19 @@ func TestDemandTelemetryTenantQuotaDoesNotInflateCapacity(t *testing.T) {
 		},
 		err: errors.New("quota exhausted"),
 	}
-	h := New(cfg, fakeStore, fakeOAuth{}, WithNow(fixedNow), WithHTTPClient(noopClient())).Handler()
+	srv := New(cfg, fakeStore, fakeOAuth{}, WithNow(fixedNow), WithHTTPClient(noopClient()))
+	t.Cleanup(func() {
+		srv.StopBackgroundLoops()
+		srv.DrainDemandTelemetry(context.Background())
+	})
+	h := srv.Handler()
 
 	resp := postChat(t, h, key, `{"model":"llama","max_tokens":20,"messages":[{"role":"user","content":"hi"}]}`, nil)
 	if resp.Code != http.StatusTooManyRequests {
 		t.Fatalf("status=%d want 429 body=%s", resp.Code, resp.Body.String())
 	}
 
-	rows, err := store.DemandSummary(context.Background(), storage.DemandSummaryQuery{Model: "llama", TrafficClass: "paid"})
-	if err != nil {
-		t.Fatalf("DemandSummary: %v", err)
-	}
+	rows := waitForDemandSummary(t, store, storage.DemandSummaryQuery{Model: "llama", TrafficClass: "paid"})
 	if len(rows) != 1 {
 		t.Fatalf("DemandSummary rows=%d want 1: %+v", len(rows), rows)
 	}
@@ -114,10 +117,7 @@ func TestDemandTelemetryRecordsStreamingTerminalError(t *testing.T) {
 		t.Fatalf("status=%d want committed stream 200 body=%s", resp.Code, resp.Body.String())
 	}
 
-	rows, err := store.DemandSummary(context.Background(), storage.DemandSummaryQuery{Model: "llama", TrafficClass: "paid"})
-	if err != nil {
-		t.Fatalf("DemandSummary: %v", err)
-	}
+	rows := waitForDemandSummary(t, store, storage.DemandSummaryQuery{Model: "llama", TrafficClass: "paid"})
 	if len(rows) != 1 || rows[0].ServedRequests != 0 || rows[0].CapacityConstrainedRequests != 0 {
 		t.Fatalf("summary = %+v, want terminal provider failure outside served/capacity", rows)
 	}
@@ -170,10 +170,7 @@ func TestDemandTelemetryRecordsRoutedModelSubstitution(t *testing.T) {
 		t.Fatalf("status=%d want 200 body=%s", resp.Code, resp.Body.String())
 	}
 
-	rows, err := store.DemandSummary(context.Background(), storage.DemandSummaryQuery{Model: "llama", TrafficClass: "paid"})
-	if err != nil {
-		t.Fatalf("DemandSummary: %v", err)
-	}
+	rows := waitForDemandSummary(t, store, storage.DemandSummaryQuery{Model: "llama", TrafficClass: "paid"})
 	if len(rows) != 1 || rows[0].ServedRequests != 1 || rows[0].SubstitutedRequests != 1 {
 		t.Fatalf("summary = %+v, want served substitution", rows)
 	}
@@ -415,6 +412,21 @@ type demandEventSnapshot struct {
 	OutputTPSMilliTokens   int64
 }
 
+func waitForDemandSummary(t *testing.T, store *sqlite.Store, q storage.DemandSummaryQuery) []storage.DemandSummaryRow {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		rows, err := store.DemandSummary(context.Background(), q)
+		if err != nil {
+			t.Fatalf("DemandSummary: %v", err)
+		}
+		if len(rows) > 0 || time.Now().After(deadline) {
+			return rows
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 func readDemandEvent(t *testing.T, dbPath, accountID string) demandEventSnapshot {
 	t.Helper()
 	db, err := sql.Open("sqlite", dbPath)
@@ -422,29 +434,47 @@ func readDemandEvent(t *testing.T, dbPath, accountID string) demandEventSnapshot
 		t.Fatalf("sql.Open: %v", err)
 	}
 	defer db.Close()
-	var event demandEventSnapshot
-	var eligible, substituted, toolsRequested int
-	err = db.QueryRow(`
-		SELECT requested_model, terminal_result, failure_reason, eligible_provider_exists, routed_model, provider_id, substituted,
-			tools_requested, requested_output_tokens, requested_total_tokens,
-			prompt_tokens, completion_tokens, total_tokens,
-			cached_prompt_tokens, reasoning_tokens, time_to_first_token_ms, provider_prefill_ms,
-			provider_decode_ms, output_tps_millitokens
-		FROM demand_events
-		WHERE buyer_hash = ?
-		ORDER BY event_id DESC
-		LIMIT 1`, demandBuyerHash("test-key-hash-secret", accountID)).Scan(&event.RequestedModel, &event.TerminalResult, &event.FailureReason, &eligible, &event.RoutedModel, &event.ProviderID, &substituted,
-		&toolsRequested, &event.RequestedOutputTokens, &event.RequestedTotalTokens,
-		&event.PromptTokens, &event.CompletionTokens, &event.TotalTokens,
-		&event.CachedPromptTokens, &event.ReasoningTokens, &event.TimeToFirstTokenMs, &event.ProviderPrefillMs,
-		&event.ProviderDecodeMs, &event.OutputTPSMilliTokens)
-	if err != nil {
-		t.Fatalf("demand event for %s: %v", accountID, err)
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		var event demandEventSnapshot
+		var eligible, substituted, toolsRequested int
+		err = db.QueryRow(`
+			SELECT requested_model, terminal_result, failure_reason, eligible_provider_exists, routed_model, provider_id, substituted,
+				tools_requested, requested_output_tokens, requested_total_tokens,
+				prompt_tokens, completion_tokens, total_tokens,
+				cached_prompt_tokens, reasoning_tokens, time_to_first_token_ms, provider_prefill_ms,
+				provider_decode_ms, output_tps_millitokens
+			FROM demand_events
+			WHERE buyer_hash = ?
+			ORDER BY event_id DESC
+			LIMIT 1`, demandBuyerHash("test-key-hash-secret", accountID)).Scan(&event.RequestedModel, &event.TerminalResult, &event.FailureReason, &eligible, &event.RoutedModel, &event.ProviderID, &substituted,
+			&toolsRequested, &event.RequestedOutputTokens, &event.RequestedTotalTokens,
+			&event.PromptTokens, &event.CompletionTokens, &event.TotalTokens,
+			&event.CachedPromptTokens, &event.ReasoningTokens, &event.TimeToFirstTokenMs, &event.ProviderPrefillMs,
+			&event.ProviderDecodeMs, &event.OutputTPSMilliTokens)
+		if err == nil {
+			event.EligibleProviderExists = eligible == 1
+			event.Substituted = substituted == 1
+			event.ToolsRequested = toolsRequested == 1
+			return event
+		}
+		if !errors.Is(err, sql.ErrNoRows) || time.Now().After(deadline) {
+			t.Fatalf("demand event for %s: %v", accountID, err)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
-	event.EligibleProviderExists = eligible == 1
-	event.Substituted = substituted == 1
-	event.ToolsRequested = toolsRequested == 1
-	return event
+}
+
+func waitForDemandEventCount(t *testing.T, dbPath, accountID string, want int) int {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		got := demandEventCount(t, dbPath, accountID)
+		if got == want || time.Now().After(deadline) {
+			return got
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }
 
 func demandEventCount(t *testing.T, dbPath, accountID string) int {
@@ -644,4 +674,97 @@ func TestDemandTelemetryKnowsNemotron35BoltIdentities(t *testing.T) {
 			t.Errorf("sanitizeDemandModelID(%q) = %q, want %q", model, got, demandUnknownModelID)
 		}
 	}
+}
+
+type fakeBatchDemandStore struct {
+	Store
+	mu         sync.Mutex
+	batches    []int
+	total      int
+	blockCh    chan struct{}
+	enteredCh  chan struct{}
+	enteredSet bool
+}
+
+func (f *fakeBatchDemandStore) BatchInsertDemandEvents(_ context.Context, events []storage.DemandEvent) error {
+	f.mu.Lock()
+	if f.enteredCh != nil && !f.enteredSet {
+		f.enteredSet = true
+		close(f.enteredCh)
+	}
+	blk := f.blockCh
+	f.mu.Unlock()
+	if blk != nil {
+		<-blk
+	}
+	f.mu.Lock()
+	f.batches = append(f.batches, len(events))
+	f.total += len(events)
+	f.mu.Unlock()
+	return nil
+}
+
+func (f *fakeBatchDemandStore) InsertDemandEvent(ctx context.Context, ev storage.DemandEvent) error {
+	return f.BatchInsertDemandEvents(ctx, []storage.DemandEvent{ev})
+}
+
+func TestDemandTelemetryAsyncBatchFlushAndShutdownDrain(t *testing.T) {
+	fake := &fakeBatchDemandStore{}
+	s := &Server{store: fake}
+	s.startDemandTelemetryWriter()
+
+	const total = demandBatchMaxSize + 17
+	for i := 0; i < total; i++ {
+		s.enqueueDemandEvent(nil, storage.DemandEvent{
+			RequestID:      fmt.Sprintf("async-%d", i),
+			RequestedModel: "llama",
+			TerminalResult: "success",
+		})
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	s.DrainDemandTelemetry(ctx)
+
+	fake.mu.Lock()
+	gotTotal := fake.total
+	gotBatches := append([]int(nil), fake.batches...)
+	fake.mu.Unlock()
+
+	if gotTotal != total {
+		t.Fatalf("flushed total=%d want %d (batches=%v)", gotTotal, total, gotBatches)
+	}
+	if s.DemandTelemetryDropped() != 0 {
+		t.Fatalf("dropped=%d want 0", s.DemandTelemetryDropped())
+	}
+	if len(gotBatches) == 0 || gotBatches[0] != demandBatchMaxSize {
+		t.Fatalf("expected first batch of %d, got batches=%v", demandBatchMaxSize, gotBatches)
+	}
+}
+
+func TestDemandTelemetryQueueFullDropsWithoutBlocking(t *testing.T) {
+	fake := &fakeBatchDemandStore{
+		blockCh:   make(chan struct{}),
+		enteredCh: make(chan struct{}),
+	}
+	s := &Server{store: fake}
+	s.startDemandTelemetryWriter()
+
+	// Kick off the writer and wait until it blocks inside InsertDemandEvents.
+	for i := 0; i < demandBatchMaxSize; i++ {
+		s.enqueueDemandEvent(nil, storage.DemandEvent{RequestID: fmt.Sprintf("fill-%d", i), RequestedModel: "llama"})
+	}
+	<-fake.enteredCh
+
+	// Fill the entire bounded queue plus extra events; enqueue must never block.
+	extra := 64
+	for i := 0; i < demandQueueCapacity+extra; i++ {
+		s.enqueueDemandEvent(nil, storage.DemandEvent{RequestID: fmt.Sprintf("over-%d", i), RequestedModel: "llama"})
+	}
+	if got := s.DemandTelemetryDropped(); got < uint64(extra) {
+		t.Fatalf("dropped=%d want >= %d", got, extra)
+	}
+	close(fake.blockCh)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	s.DrainDemandTelemetry(ctx)
 }

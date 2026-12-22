@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -53,6 +54,8 @@ type Hello struct {
 	CatalogSignerKeyID     string                             `json:"catalog_signer_key_id,omitempty"`
 	CandidateRowIdentity   string                             `json:"catalog_row_identity,omitempty"`
 	CompatibilitySetID     string                             `json:"compatibility_set_id,omitempty"`
+	RuntimeOS              string                             `json:"runtime_os,omitempty"`
+	RuntimeArch            string                             `json:"runtime_arch,omitempty"`
 	CredentialBootstrap    bool                               `json:"credential_bootstrap,omitempty"`
 	ReferralCode           string                             `json:"referral_code,omitempty"`
 	RelayBlindKeyRecords   []relayblind.KeyRecord             `json:"relay_blind_key_records,omitempty"`
@@ -169,6 +172,8 @@ type AuthRequest struct {
 	CatalogSignerKeyID             string                             `json:"catalog_signer_key_id,omitempty"`
 	CandidateRowIdentity           string                             `json:"catalog_row_identity,omitempty"`
 	CompatibilitySetID             string                             `json:"compatibility_set_id,omitempty"`
+	RuntimeOS                      string                             `json:"runtime_os,omitempty"`
+	RuntimeArch                    string                             `json:"runtime_arch,omitempty"`
 	CredentialBootstrap            bool                               `json:"credential_bootstrap,omitempty"`
 	ReferralCode                   string                             `json:"referral_code,omitempty"`
 	RelayBlindKeyRecords           []relayblind.KeyRecord             `json:"relay_blind_key_records,omitempty"`
@@ -466,6 +471,12 @@ type HardwareSummary struct {
 	NetworkPowerKW    float64 `json:"network_power_kw,omitempty"`
 	GPUCoresTotal     int     `json:"gpu_cores_total,omitempty"`
 	CPUCoresTotal     int     `json:"cpu_cores_total,omitempty"`
+	GPUVendor         string  `json:"gpu_vendor,omitempty"`
+	GPUModel          string  `json:"gpu_model,omitempty"`
+	GPUVRAMGB         int     `json:"gpu_vram_gb,omitempty"`
+	GPUCount          int     `json:"gpu_count,omitempty"`
+	GPUDriverVersion  string  `json:"gpu_driver_version,omitempty"`
+	CUDAVersion       string  `json:"cuda_version,omitempty"`
 }
 
 type StateUpdate struct {
@@ -1040,6 +1051,9 @@ func ParseHello(payload []byte) (Hello, string, error) {
 		return Hello{}, field, err
 	}
 	parseOptionalCompatibilitySetID(raw, &h.CompatibilitySetID)
+	if field, err := parseOptionalRuntimeTargetFields(raw, &h.RuntimeOS, &h.RuntimeArch); err != nil {
+		return Hello{}, field, err
+	}
 	if field, err := parseRelayBlindKeyRecords(raw, &h.RelayBlindKeyRecords); err != nil {
 		return Hello{}, field, err
 	}
@@ -1350,6 +1364,9 @@ func parseAuthInitial(raw map[string]json.RawMessage, req AuthRequest) (AuthRequ
 		return AuthRequest{}, presence, field, err
 	}
 	parseOptionalCompatibilitySetID(raw, &req.CompatibilitySetID)
+	if field, err := parseOptionalRuntimeTargetFields(raw, &req.RuntimeOS, &req.RuntimeArch); err != nil {
+		return AuthRequest{}, presence, field, err
+	}
 	if field, err := parseRelayBlindKeyRecords(raw, &req.RelayBlindKeyRecords); err != nil {
 		return AuthRequest{}, presence, field, err
 	}
@@ -1493,6 +1510,8 @@ func (r AuthRequest) Hello() Hello {
 		CatalogSignerKeyID:     r.CatalogSignerKeyID,
 		CandidateRowIdentity:   r.CandidateRowIdentity,
 		CompatibilitySetID:     r.CompatibilitySetID,
+		RuntimeOS:              r.RuntimeOS,
+		RuntimeArch:            r.RuntimeArch,
 		CredentialBootstrap:    r.CredentialBootstrap,
 		ReferralCode:           r.ReferralCode,
 		RelayBlindKeyRecords:   append([]relayblind.KeyRecord(nil), r.RelayBlindKeyRecords...),
@@ -1503,6 +1522,24 @@ func (r AuthRequest) Hello() Hello {
 		TEEEvidence:            r.TEEEvidence,
 		WarmModels:             append([]pool.WarmModel(nil), r.WarmModels...),
 	}
+}
+
+func parseOptionalRuntimeTargetFields(raw map[string]json.RawMessage, osOut, archOut *string) (string, error) {
+	if v, ok := raw["runtime_os"]; ok && string(v) != "null" {
+		var s string
+		if err := json.Unmarshal(v, &s); err != nil || len([]byte(s)) > 32 || containsControlChar(s) {
+			return "runtime_os", fmt.Errorf("runtime_os must be a valid string")
+		}
+		*osOut = strings.TrimSpace(s)
+	}
+	if v, ok := raw["runtime_arch"]; ok && string(v) != "null" {
+		var s string
+		if err := json.Unmarshal(v, &s); err != nil || len([]byte(s)) > 32 || containsControlChar(s) {
+			return "runtime_arch", fmt.Errorf("runtime_arch must be a valid string")
+		}
+		*archOut = strings.TrimSpace(s)
+	}
+	return "", nil
 }
 
 func parseFleetCacheProtocol(raw map[string]json.RawMessage, out *int) (string, error) {
@@ -1881,7 +1918,7 @@ func parseEngineProfile(v json.RawMessage) *pool.EngineProfile {
 		return nil
 	}
 	switch *wire.EngineFamily {
-	case "general_mlx", "continuous_batching", "native_mtp":
+	case "general_mlx", "continuous_batching", "native_mtp", "vllm", "sglang", "llamacpp":
 	default:
 		return nil
 	}
@@ -1907,8 +1944,13 @@ func parseEngineProfile(v json.RawMessage) *pool.EngineProfile {
 	}
 }
 
+var nonAppleChipClassPattern = regexp.MustCompile(`^(nvidia|amd|intel)_[a-z0-9][a-z0-9_]{0,38}$`)
+
 func engineProfileChipClass(s string) bool {
 	if s == "unknown" {
+		return true
+	}
+	if nonAppleChipClassPattern.MatchString(s) {
 		return true
 	}
 	if len(s) < 2 || s[0] != 'm' || s[1] < '1' || s[1] > '9' {
@@ -1922,10 +1964,11 @@ func engineProfileChipClass(s string) bool {
 	}
 }
 
-// engineProfileRAMClassFor is the SPEC-001-R006 class for a reported ram_gb.
+// engineProfileRAMClassFor is the SPEC-001-R006 class for a reported ram_gb /
+// GPU VRAM capacity (covers Apple unified memory and NVIDIA/AMD VRAM tiers).
 func engineProfileRAMClassFor(ramGB int) int {
 	class := 8
-	for _, c := range []int{8, 16, 24, 32, 48, 64, 96, 128, 192, 256, 512} {
+	for _, c := range []int{8, 12, 16, 24, 32, 40, 48, 64, 80, 96, 128, 141, 160, 192, 256, 320, 512, 640, 768, 1024, 1536, 2048} {
 		if c <= ramGB {
 			class = c
 		}
@@ -1935,7 +1978,7 @@ func engineProfileRAMClassFor(ramGB int) int {
 
 func engineProfileRAMClass(gb int) bool {
 	switch gb {
-	case 8, 16, 24, 32, 48, 64, 96, 128, 192, 256, 512:
+	case 8, 12, 16, 24, 32, 40, 48, 64, 80, 96, 128, 141, 160, 192, 256, 320, 512, 640, 768, 1024, 1536, 2048:
 		return true
 	default:
 		return false
@@ -2106,8 +2149,26 @@ func ParseHeartbeat(payload []byte) (Heartbeat, HeartbeatPresence, string, error
 		var summary HardwareSummary
 		if err := json.Unmarshal(v, &summary); err == nil {
 			summary.Chip = strings.TrimSpace(summary.Chip)
-			if len([]byte(summary.Chip)) <= pool.MaxProviderHardwareChipBytes &&
+			summary.GPUVendor = strings.ToLower(strings.TrimSpace(summary.GPUVendor))
+			summary.GPUModel = strings.TrimSpace(summary.GPUModel)
+			summary.GPUDriverVersion = strings.TrimSpace(summary.GPUDriverVersion)
+			summary.CUDAVersion = strings.TrimSpace(summary.CUDAVersion)
+			validVendor := summary.GPUVendor == "" ||
+				summary.GPUVendor == "apple" ||
+				summary.GPUVendor == "nvidia" ||
+				summary.GPUVendor == "amd" ||
+				summary.GPUVendor == "intel" ||
+				summary.GPUVendor == "unknown"
+			if validVendor &&
+				len([]byte(summary.Chip)) <= pool.MaxProviderHardwareChipBytes &&
 				!containsControlChar(summary.Chip) &&
+				len([]byte(summary.GPUVendor)) <= pool.MaxProviderHardwareGPUVendorBytes &&
+				len([]byte(summary.GPUModel)) <= pool.MaxProviderHardwareGPUModelBytes &&
+				!containsControlChar(summary.GPUModel) &&
+				len([]byte(summary.GPUDriverVersion)) <= pool.MaxProviderHardwareGPUDriverBytes &&
+				!containsControlChar(summary.GPUDriverVersion) &&
+				len([]byte(summary.CUDAVersion)) <= pool.MaxProviderHardwareCUDAVersionBytes &&
+				!containsControlChar(summary.CUDAVersion) &&
 				summary.BandwidthGBPerSec >= 0 &&
 				summary.BandwidthGBPerSec <= pool.MaxProviderHardwareBandwidthGBPerSec &&
 				summary.NetworkPowerKW >= 0 &&
@@ -2117,7 +2178,11 @@ func ParseHeartbeat(payload []byte) (Heartbeat, HeartbeatPresence, string, error
 				summary.GPUCoresTotal >= 0 &&
 				summary.GPUCoresTotal <= pool.MaxProviderHardwareGPUCoresTotal &&
 				summary.CPUCoresTotal >= 0 &&
-				summary.CPUCoresTotal <= pool.MaxProviderHardwareCPUCoresTotal {
+				summary.CPUCoresTotal <= pool.MaxProviderHardwareCPUCoresTotal &&
+				summary.GPUVRAMGB >= 0 &&
+				summary.GPUVRAMGB <= pool.MaxProviderHardwareGPUVRAMGB &&
+				summary.GPUCount >= 0 &&
+				summary.GPUCount <= pool.MaxProviderHardwareGPUCount {
 				hb.HardwareSummary = &summary
 			}
 		}

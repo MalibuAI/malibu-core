@@ -43,6 +43,7 @@ type chatRequest struct {
 	Tools               json.RawMessage   `json:"tools"`
 	PromptCacheKey      json.RawMessage   `json:"prompt_cache_key"`
 	User                json.RawMessage   `json:"user"`
+	Provider            json.RawMessage   `json:"provider"`
 }
 
 type tokenUsage struct {
@@ -163,7 +164,11 @@ const (
 var errStreamingIdleTimeout = errors.New("streaming upstream idle timeout")
 
 func (s *Server) admitChatStart(w http.ResponseWriter, r *http.Request, accountID string) bool {
-	requestRate := s.chatStartLimits.allow(accountID, s.chatStartRateForAccount(accountID), s.now())
+	return s.admitChatStartWithPolicy(w, r, accountID, s.policy())
+}
+
+func (s *Server) admitChatStartWithPolicy(w http.ResponseWriter, r *http.Request, accountID string, p *RuntimePolicy) bool {
+	requestRate := s.chatStartLimits.allow(accountID, s.chatStartRateForAccountWithPolicy(accountID, p), s.now())
 	if requestRate.Admitted {
 		return true
 	}
@@ -230,7 +235,8 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	r = r.WithContext(withPrepaidProbeHint(r.Context()))
 	deadlines := newRequestDeadlines(r.Context())
 	defer deadlines.Stop()
-	deadlines.armPhaseFromStart(deadlinePhaseAdmission, s.cfg.CoordinatorAdmissionTimeout())
+	p := s.policy()
+	deadlines.armPhaseFromStart(deadlinePhaseAdmission, p.CoordinatorAdmissionTimeout())
 	upCtx := deadlines.Context()
 	sw := &statusWriter{ResponseWriter: w, statusCode: 0}
 	w = sw
@@ -298,16 +304,16 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	subject := usageSubject{}
-	dailyQuota := s.effectiveAccountDailyQuota(r.Context())
-	maxAllowed := s.cfg.Limits.MaxTokensPerRequest
+	dailyQuota := s.effectiveAccountDailyQuotaWithPolicy(r.Context(), p)
+	maxAllowed := p.Limits.MaxTokensPerRequest
 	if authn.Demo {
 		subject = usageSubject{
 			AccountID:     "demo:" + authn.DemoPayload.IP,
 			DemoIdentity:  authn.DemoPayload.IP,
 			DemoTokenHash: demoTokenHash(authn.DemoToken),
 		}
-		dailyQuota = s.cfg.Quotas.DemoDailyTokensPerIP
-		maxAllowed = s.cfg.Limits.DemoMaxTokensPerRequest
+		dailyQuota = p.Quotas.DemoDailyTokensPerIP
+		maxAllowed = p.Limits.DemoMaxTokensPerRequest
 	} else if authn.WalletSession != nil {
 		subject = usageSubject{
 			AccountID:       authn.WalletSession.Session.AccountID,
@@ -330,12 +336,20 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", sortErrCode, sortErrMsg)
 		return
 	}
-	trustTier, trustErrCode, trustErrMsg := parseMalibuTrustHeader(r)
+	// Resolve effective trust tier once here for all /v1/chat/completions,
+	// /v1/responses, and /v1/messages requests (both plaintext and EHBP, all
+	// of which enter handleChatCompletions before handleEHBPChat or plaintext
+	// dispatch).
+	trustTier, trustErrStatus, trustErrType, trustErrCode, trustErrMsg := s.resolveRequestTrustTier(r, authn.Bearer)
 	if trustErrCode == "" {
 		r, trustErrCode, trustErrMsg = reconcileTrustWithPrivacyMode(r, trustTier, sortMode)
+		if trustErrCode != "" {
+			trustErrStatus = http.StatusBadRequest
+			trustErrType = "invalid_request_error"
+		}
 	}
 	if trustErrCode != "" {
-		writeError(w, http.StatusBadRequest, "invalid_request_error", trustErrCode, trustErrMsg)
+		writeError(w, trustErrStatus, trustErrType, trustErrCode, trustErrMsg)
 		return
 	}
 	r = r.WithContext(withTrustTier(r.Context(), trustTier))
@@ -344,7 +358,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		if authn.Bearer != nil {
 			knownQuotaClass = authn.Bearer.QuotaClass
 		}
-		resolvedQuota, resolvedClass, qErr := s.resolveQuotaAndBillingClass(r.Context(), subject.AccountID, knownQuotaClass)
+		resolvedQuota, resolvedClass, qErr := s.resolveQuotaAndBillingClassWithPolicy(r.Context(), subject.AccountID, knownQuotaClass, p)
 		if qErr != nil {
 			writeError(w, http.StatusServiceUnavailable, "server_error", "storage_unavailable", "Could not load account quota class")
 			return
@@ -353,21 +367,62 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		subject.PrepaidAccount = resolvedClass == "prepaid"
 	}
 	isEHBPRequest := len(r.Header.Values(ehbp.EncapsulatedKeyHeader)) > 0
+	enc, encOK := parseContentEncoding(r.Header.Values("Content-Encoding"))
+	// Reject unsupported encodings (and non-identity EHBP) before buffering up
+	// to RequestBodyBytes for non-wallet-session requests. Wallet-session
+	// callers still verify their signature over raw wire bytes first (401).
+	if authn.WalletSession == nil {
+		if isEHBPRequest && (!encOK || enc != "identity") {
+			drainOversizeRequestBody(w, r.Body, 0)
+			writeSpec019PreflightError(
+				w,
+				http.StatusUnsupportedMediaType,
+				"request_content_encoding_unsupported",
+				unsupportedIdentityContentEncodingMessage,
+				"Content-Encoding",
+			)
+			return
+		}
+		if !encOK {
+			drainOversizeRequestBody(w, r.Body, 0)
+			writeSpec019PreflightError(
+				w,
+				http.StatusUnsupportedMediaType,
+				"request_content_encoding_unsupported",
+				unsupportedPlaintextContentEncodingMessage,
+				"Content-Encoding",
+			)
+			return
+		}
+	}
+	isGzipPlaintext := !isEHBPRequest && authn.WalletSession == nil && encOK && enc == "gzip"
 	// The encoded envelope needs base64 expansion and bounded clear metadata.
-	// Plaintext retains its original body limit below.
-	readLimit := max(s.cfg.Limits.RequestBodyBytes, int64(relayBlindCiphertextMaxBytes+(16<<10)))
+	// Plaintext (including gzip wire bytes) retains its original body limit below.
+	readLimit := max(p.Limits.RequestBodyBytes, int64(relayBlindCiphertextMaxBytes+(16<<10)))
+	if isGzipPlaintext {
+		readLimit = p.Limits.RequestBodyBytes
+	}
 	if isEHBPRequest && s.cfg.Features.EHBP.Enabled {
-		ehbpLimit := s.ehbpMaxEncryptedBodyBytes()
+		ehbpLimit := s.ehbpMaxEncryptedBodyBytesWithPolicy(p)
 		if ehbpLimit > readLimit {
 			readLimit = ehbpLimit
 		}
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, readLimit+1))
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Could not read request body")
+	// A declared length over the outer limit is refused before any of the
+	// body is buffered. The account request rate is still checked after the
+	// read: only the body shows whether this is relay-blind traffic, which
+	// must not consume the plaintext rate bucket.
+	if r.ContentLength > readLimit {
+		drainOversizeRequestBody(w, r.Body, 0)
+		writeError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "request_too_large", "Request body too large")
 		return
 	}
-	if int64(len(body)) > readLimit || (!isEHBPRequest && int64(len(body)) > s.cfg.Limits.RequestBodyBytes && !relayBlindDisabledProbeBodyRelayShaped(body)) {
+	body, err := io.ReadAll(io.LimitReader(r.Body, readLimit+1))
+	if err != nil {
+		writeRequestBodyReadErrorWith(w, writeError, err, "invalid_request_body", "Could not read request body")
+		return
+	}
+	if int64(len(body)) > readLimit || (!isEHBPRequest && int64(len(body)) > p.Limits.RequestBodyBytes && (isGzipPlaintext || !relayBlindDisabledProbeBodyRelayShaped(body))) {
 		if int64(len(body)) > readLimit {
 			drainOversizeRequestBody(w, r.Body, int64(len(body)))
 		}
@@ -380,15 +435,61 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if !contentEncodingSupported(r.Header.Values("Content-Encoding")) {
-		writeSpec019PreflightError(
-			w,
-			http.StatusUnsupportedMediaType,
-			"request_content_encoding_unsupported",
-			"v0.1.0 accepts `Content-Encoding: identity` or no `Content-Encoding` header; compressed request bodies are deferred to v0.2 per §10.",
-			"Content-Encoding",
-		)
-		return
+	if isEHBPRequest || authn.WalletSession != nil {
+		if !contentEncodingSupported(r.Header.Values("Content-Encoding")) {
+			writeSpec019PreflightError(
+				w,
+				http.StatusUnsupportedMediaType,
+				"request_content_encoding_unsupported",
+				unsupportedIdentityContentEncodingMessage,
+				"Content-Encoding",
+			)
+			return
+		}
+	}
+	clientBody := originalBody
+	chatStartAdmitted := false
+	releaseGzip := func() {}
+	defer func() { releaseGzip() }()
+	if isGzipPlaintext {
+		// Relay-blind envelopes are rejected with 415 under gzip, so charging
+		// the plaintext rate bucket before decompression protects against
+		// un-rate-limited zip-bomb amplification.
+		if !s.admitChatStartWithPolicy(w, r, subject.AccountID, p) {
+			return
+		}
+		chatStartAdmitted = true
+		var ok bool
+		releaseGzip, ok = s.acquireGzipDecodeSlot(subject.AccountID)
+		if !ok {
+			releaseGzip = func() {}
+			writeError(w, http.StatusServiceUnavailable, "server_error", "routed_backend_busy", "Too many compressed requests in progress; retry shortly")
+			return
+		}
+		decoded, gErr := decodeGzipRequestBody(originalBody, p.Limits.RequestBodyBytes)
+		if errors.Is(gErr, errRequestBodyTooLarge) {
+			writeError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "request_too_large", "Request body too large")
+			return
+		}
+		if gErr != nil {
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Invalid gzip request body")
+			return
+		}
+		// Release the compressed wire buffer immediately; isGzipPlaintext
+		// excludes wallet-session and EHBP paths that need originalBody.
+		originalBody = nil
+		body = decoded
+		clientBody = decoded
+		if _, envelope, malformed := parseRelayBlindEnvelopeProbe(body); envelope || malformed {
+			writeSpec019PreflightError(
+				w,
+				http.StatusUnsupportedMediaType,
+				"request_content_encoding_unsupported",
+				unsupportedIdentityContentEncodingMessage,
+				"Content-Encoding",
+			)
+			return
+		}
 	}
 	// SPEC-006-R019: the privacy mode is resolved before the relay-blind gate.
 	accountPrivacyRequired, lookupErr := s.isAccountPrivacyRequired(r.Context(), authn)
@@ -397,10 +498,10 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if isEHBPRequest {
-		if !s.admitChatStart(w, r, subject.AccountID) {
+		if !s.admitChatStartWithPolicy(w, r, subject.AccountID, p) {
 			return
 		}
-		s.handleEHBPChat(w, r, upCtx, start, deadlines, authn, subject, accountPrivacyRequired, dailyQuota, maxAllowed, originalBody, timing, demand, &model, &streamMode)
+		s.handleEHBPChat(w, r, upCtx, start, deadlines, p, authn, subject, accountPrivacyRequired, dailyQuota, maxAllowed, originalBody, timing, demand, &model, &streamMode)
 		return
 	}
 	if trustTierRequiresRoutedTier(trustTier) {
@@ -429,11 +530,11 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	if s.rejectRelayBlindEnvelopeIfRequired(w, r, body, subject.AccountID, subject.KeyID, keyAllowedModels, authn.WalletSession) {
 		return
 	}
-	if int64(len(body)) > s.cfg.Limits.RequestBodyBytes {
+	if int64(len(body)) > p.Limits.RequestBodyBytes {
 		writeError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "request_too_large", "Request body too large")
 		return
 	}
-	if !s.admitChatStart(w, r, subject.AccountID) {
+	if !chatStartAdmitted && !s.admitChatStartWithPolicy(w, r, subject.AccountID, p) {
 		return
 	}
 	dedupeEntrypoint := idlessDedupeEntrypointChat
@@ -441,6 +542,9 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	if adapter := responsesAdapterFromContext(r.Context()); adapter != nil {
 		translatedBody, translateErr := adapter.translateRequest(body)
 		if translateErr != nil {
+			if translateErr.param == "provider" {
+				logProviderFieldRejected(r, accountID)
+			}
 			writeResponsesTranslationError(w, http.StatusBadRequest, translateErr)
 			return
 		}
@@ -448,8 +552,14 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		body = translatedBody
 	}
 	if adapter := anthropicMessagesAdapterFromContext(r.Context()); adapter != nil {
+		if adapter.modelSupportsVision == nil {
+			adapter.modelSupportsVision = s.anthropicModelSupportsVisionLocal(r)
+		}
 		translatedBody, translateErr := adapter.translateRequest(r.Header, body)
 		if translateErr != nil {
+			if translateErr.param == "provider" {
+				logProviderFieldRejected(r, accountID)
+			}
 			writeAnthropicMessagesError(w, http.StatusBadRequest, translateErr.typ, translateErr.code, translateErr.message)
 			return
 		}
@@ -457,6 +567,11 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		body = translatedBody
 	}
 	chat, err := parseChatRequest(body)
+	if errors.Is(err, errProviderFieldUnsupported) {
+		logProviderFieldRejected(r, accountID)
+		writeSpec019PreflightError(w, http.StatusBadRequest, "unsupported_parameter", providerFieldUnsupportedMessage, "provider")
+		return
+	}
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", err.Error())
 		return
@@ -466,6 +581,9 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	// onto deterministic call_[a-f0-9]{32} values before coordinator
 	// validation. Already-valid IDs are unchanged.
 	body = rewriteChatRequestToolCallIDs(body)
+	// Release the gzip decode/parse concurrency slot before upstream dispatch
+	// or streaming begins (idempotent with the deferred release above).
+	releaseGzip()
 	streamMode = chat.Stream
 	if chat.N != nil && *chat.N != 1 {
 		model = chat.Model
@@ -478,12 +596,13 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	if len(candidates) == 0 && strings.TrimSpace(chat.Model) != "" {
 		candidates = []string{strings.TrimSpace(chat.Model)}
 	}
+	resolvedCandidates := s.resolveCandidateModelsWithReasoning(upCtx, candidates)
 	// Under X-Malibu-Trust: tee the trust resolution below is the stricter
 	// TEE-only filter and also maps a base model to its -tee route, so the
 	// redundant sort privacy filter must not refuse the base id first.
 	if sortMode == sortModePrivacy && trustTier != trustTierTEE {
-		candidates = s.filterPrivacyCandidates(candidates)
-		if len(candidates) == 0 {
+		resolvedCandidates = s.filterPrivacyResolvedCandidates(resolvedCandidates)
+		if len(resolvedCandidates) == 0 {
 			model = chat.Model
 			demand.markGatewayFailure(http.StatusBadRequest, privacyModeUnsatisfied)
 			writeError(w, http.StatusBadRequest, "invalid_request_error", privacyModeUnsatisfied, "X-Malibu-Sort: privacy requires an attested TEE route")
@@ -491,41 +610,102 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if trustTierRequiresRoutedTier(trustTier) {
-		candidates = s.filterTrustCandidates(candidates, trustTier)
-		if len(candidates) == 0 {
+		resolvedCandidates = s.filterTrustResolvedCandidates(resolvedCandidates, trustTier)
+		if len(resolvedCandidates) == 0 {
 			model = chat.Model
 			demand.markGatewayFailure(http.StatusBadRequest, privacyModeUnsatisfied)
 			writeError(w, http.StatusBadRequest, "invalid_request_error", privacyModeUnsatisfied, trustTierUnsatisfiedMessage(trustTier))
 			return
 		}
 	}
-	if len(candidates) > 1 {
-		candidates = s.sortCandidateModels(upCtx, candidates, sortMode)
+	// The free model is served alone: no models[] fallback ever moves a
+	// free request onto a paid model. A free id listed after another
+	// candidate is dropped, so the buyer's paid choices keep working.
+	if len(resolvedCandidates) > 0 && s.isFreeAccessModelID(resolvedCandidates[0].model) {
+		resolvedCandidates = resolvedCandidates[:1]
+	} else if len(resolvedCandidates) > 1 {
+		kept := resolvedCandidates[:0:0]
+		for _, c := range resolvedCandidates {
+			if !s.isFreeAccessModelID(c.model) {
+				kept = append(kept, c)
+			}
+		}
+		resolvedCandidates = kept
+	}
+	if len(resolvedCandidates) > 1 {
+		resolvedCandidates = s.sortResolvedCandidateModels(upCtx, resolvedCandidates, sortMode)
 	}
 	// A buyer-supplied request identity (UUID X-Request-ID or Idempotency-Key)
 	// is a durable dedupe key for exactly one dispatch. Fallback attempts run
 	// under derived ids, so a retry of the same identity could dispatch and
 	// bill again; such requests are served by the first candidate only.
-	if len(candidates) > 1 && (requestIDClass(r) == retry503RequestIDClassClientSupplied ||
+	if len(resolvedCandidates) > 1 && (requestIDClass(r) == retry503RequestIDClassClientSupplied ||
 		strings.TrimSpace(r.Header.Get("Idempotency-Key")) != "") {
-		candidates = candidates[:1]
+		resolvedCandidates = resolvedCandidates[:1]
 	}
 	if sortMode != "" {
 		r = r.WithContext(withMalibuSortMode(r.Context(), sortMode))
 	}
 
 	origReqID := requestID(r)
-	for i, candModel := range candidates {
+	for i, cand := range resolvedCandidates {
+		candModel := cand.model
 		model = candModel
 		candChat := chat
 		candChat.Model = candModel
 		candChat.Models = nil
 		candChat.Candidates = []string{candModel}
 		candBody := body
-		if len(chat.Models) > 0 || candModel != chat.Model {
-			rewritten, rwErr := rewriteBodyForCandidateModel(body, candModel)
+		if adapter := anthropicMessagesAdapterFromContext(r.Context()); adapter != nil && adapter.hasToolResultImages {
+			candVision := s.anthropicCandidateSupportsVision(upCtx, r, candModel, adapter.hasTools)
+			if candVision != adapter.includeToolImages {
+				// Retranslate from clientBody (the untouched decompressed client JSON)
+				// whenever a candidate's vision support differs from the current
+				// body/adapter state. Updating body/chat alongside
+				// adapter.includeToolImages keeps subsequent candidates (e.g.
+				// vision -> text -> vision fallback) consistent; each attempt's
+				// dispatchSingleModelChat computes admission/billing estimates
+				// from its own candBody/candChat, and winning adapter hints/stop
+				// sequences match the dispatched candidate.
+				adapter.modelSupportsVision = func([]string, bool) bool { return candVision }
+				retranslated, translateErr := adapter.translateRequest(r.Header, clientBody)
+				if translateErr != nil {
+					demand.markGatewayFailure(http.StatusBadRequest, translateErr.code)
+					writeAnthropicMessagesError(w, http.StatusBadRequest, translateErr.typ, translateErr.code, translateErr.message)
+					return
+				}
+				retranslated = rewriteChatRequestToolCallIDs(retranslated)
+				reChat, pErr := parseChatRequest(retranslated)
+				if pErr != nil {
+					demand.markGatewayFailure(http.StatusBadRequest, "invalid_request")
+					writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", pErr.Error())
+					return
+				}
+				body = retranslated
+				chat = reChat
+				candBody = body
+				candChat = chat
+				candChat.Model = candModel
+				candChat.Models = nil
+				candChat.Candidates = []string{candModel}
+			}
+		}
+		if len(chat.Models) > 0 || candModel != chat.Model || cand.aliasEffort != "" {
+			allowAliasOverride := false
+			if adapter := anthropicMessagesAdapterFromContext(r.Context()); adapter != nil && adapter.adaptiveEffortDefaulted {
+				allowAliasOverride = true
+			}
+			rewritten, rwErr := rewriteBodyForCandidateModelWithReasoning(candBody, candModel, cand.aliasEffort, allowAliasOverride)
 			if rwErr != nil {
-				writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", "Malformed JSON")
+				errCode := "invalid_request"
+				errMsg := "Malformed JSON"
+				var reqErr *routedClientRequestError
+				if errors.As(rwErr, &reqErr) {
+					errCode = reqErr.code
+					errMsg = reqErr.message
+				}
+				demand.markGatewayFailure(http.StatusBadRequest, errCode)
+				writeError(w, http.StatusBadRequest, "invalid_request_error", errCode, errMsg)
 				return
 			}
 			candBody = rewritten
@@ -538,7 +718,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		var attemptW *fallbackAttemptWriter
 		var ledger *fallbackAttemptLedger
 		targetW := w
-		if len(candidates) > 1 && i < len(candidates)-1 {
+		if len(resolvedCandidates) > 1 && i < len(resolvedCandidates)-1 {
 			attemptW = newFallbackAttemptWriter(w)
 			targetW = attemptW
 			var ledgerCtx context.Context
@@ -546,7 +726,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			candReq = candReq.WithContext(ledgerCtx)
 		}
 		s.dispatchSingleModelChat(
-			targetW, candReq, upCtx, start, deadlines, timing, sw,
+			targetW, candReq, upCtx, start, deadlines, p, timing, sw,
 			authn, subject, requestedPrivacy, dailyQuota, maxAllowed,
 			originalBody, candBody, dedupeEntrypoint, dedupeBody,
 			candChat, demand, swarmID, seatID, &swarmRecordEligible,
@@ -558,6 +738,9 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if !attemptW.shouldRetryPreStreamFallback(r.Context(), upCtx, ledger) {
+			if r.Context().Err() != nil && attemptW.status == 0 && attemptW.buf.Len() == 0 {
+				return
+			}
 			attemptW.flushBufferedToDst()
 			return
 		}
@@ -571,6 +754,9 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		if adapter := anthropicMessagesAdapterFromContext(r.Context()); adapter != nil {
 			adapter.structuredThinkingAllowed = false
 		}
+		if adapter := responsesAdapterFromContext(r.Context()); adapter != nil {
+			adapter.resetForFallbackAttempt()
+		}
 	}
 }
 
@@ -580,6 +766,7 @@ func (s *Server) dispatchSingleModelChat(
 	upCtx context.Context,
 	start time.Time,
 	deadlines *requestDeadlines,
+	p *RuntimePolicy,
 	timing *gatewayPhaseTiming,
 	sw *statusWriter,
 	authn authResult,
@@ -597,12 +784,22 @@ func (s *Server) dispatchSingleModelChat(
 	seatID string,
 	swarmRecordEligible *bool,
 ) {
+	if p == nil {
+		p = s.policy()
+	}
 	model := chat.Model
+	// A -tee model is served only sealed to its attested TEE route; this is
+	// the plaintext path, so refuse before any routing decision.
+	if s.modelRequiresSealedTEE(r.Context(), chat.Model) {
+		demand.markGatewayFailure(http.StatusBadRequest, errCodeEHBPRequired)
+		writeEHBPRequired(w)
+		return
+	}
 	// SPEC-006 §5.4: a per-model output limit replaces the gateway-wide cap
 	// for that model. An omitted max_tokens keeps the gateway-wide default
 	// (or the model limit when lower) so the quota reservation and stream
 	// ceiling stay bounded; the demo cap is never raised.
-	modelMaxOutput := s.cfg.Limits.MaxOutputTokensForModel(chat.Model)
+	modelMaxOutput := p.Limits.MaxOutputTokensForModel(chat.Model)
 	maxTokens := min(maxAllowed, modelMaxOutput)
 	if authn.Demo {
 		maxAllowed = maxTokens
@@ -633,15 +830,19 @@ func (s *Server) dispatchSingleModelChat(
 		demand.markGatewayFailure(status, code)
 		return
 	}
+	fromRoutedFailover := false
 	if s.routerBackend != nil {
 		if modelCfg, isRouted, poolErr := s.willDispatchRouted(r.Context(), r, chat.Model); poolErr != nil {
 			demand.markGatewayFailure(http.StatusServiceUnavailable, "coordinator_unavailable")
-			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "coordinator_unavailable", "Coordinator status unavailable")
+			writeServiceUnavailable(w, r, writeError)
 			return
 		} else if isRouted {
-			s.handleRoutedChat(w, r, authn, subject, requestedPrivacy, body, chat, demand)
-			_ = modelCfg
-			return
+			if s.handleRoutedChatForFailoverWithPolicy(w, r, authn, subject, requestedPrivacy, body, chat, demand, true, p) {
+				_ = modelCfg
+				return
+			}
+			// Pre-stream uncharged routed failure eligible for WS pool failover (#37 P2b).
+			fromRoutedFailover = true
 		}
 	}
 	// X-Malibu-Trust tee and zdr never reach the fleet or the coordinator.
@@ -693,9 +894,9 @@ func (s *Server) dispatchSingleModelChat(
 	// The prompt estimate also sizes the stream ceiling (SPEC-006 §17.5.1), so
 	// it is taken here, after the last rewrite of body above.
 	promptEstimate := estimatePromptTokens(body)
-	requestBound := s.cfg.NonStreamRequestTimeout()
+	requestBound := p.NonStreamRequestTimeout()
 	if chat.Stream {
-		requestBound = s.effectiveStreamCeilingForAccount(subject.AccountID, model, maxTokens, promptEstimate, structuredStreaming)
+		requestBound = s.effectiveStreamCeilingForAccountWithPolicy(subject.AccountID, model, maxTokens, promptEstimate, structuredStreaming, p)
 		deadlines.armCeiling(requestBound)
 	} else {
 		deadlines.armPhaseFromStart(deadlinePhaseNonStreamWall, requestBound)
@@ -717,7 +918,7 @@ func (s *Server) dispatchSingleModelChat(
 	// the money invariant: on any miss the retry adopts attempt 1's id and
 	// falls through to the durable duplicate_request_id 409 below.
 	var dedupeFingerprint string
-	if dedupeWindow := s.idlessDedupeWindow(); dedupeWindow > 0 &&
+	if dedupeWindow := s.idlessDedupeWindowWithPolicy(p); dedupeWindow > 0 &&
 		authn.WalletSession == nil &&
 		requestIDClass(r) == retry503RequestIDClassGatewayGenerated &&
 		strings.TrimSpace(r.Header.Get("Idempotency-Key")) == "" {
@@ -800,10 +1001,18 @@ func (s *Server) dispatchSingleModelChat(
 						s.idlessDedupe.drop(dedupeFingerprint, requestID(r))
 						return
 					}
+					if r.Context().Err() != nil && attemptW.status == 0 && attemptW.buf.Len() == 0 {
+						s.idlessDedupe.drop(dedupeFingerprint, requestID(r))
+						return
+					}
 					attemptW.flushBufferedToDst()
 				}
 				adapter := responsesAdapterFromContext(r.Context())
 				if adapter != nil {
+					if r.Context().Err() != nil && adapter.status == 0 && adapter.body.Len() == 0 {
+						s.idlessDedupe.drop(dedupeFingerprint, requestID(r))
+						return
+					}
 					adapter.finish()
 				}
 				if amAdapter := anthropicMessagesAdapterFromContext(r.Context()); amAdapter != nil && amAdapter.poisoned {
@@ -865,15 +1074,15 @@ func (s *Server) dispatchSingleModelChat(
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "token_limit_overflow", "Requested token reservation overflows")
 		return
 	}
-	concurrencyLimit := s.concurrencyLimitForModel(subject.AccountID, model)
+	concurrencyLimit := s.concurrencyLimitForModelWithPolicy(subject.AccountID, model, p)
 	concurrencyErrCode := "account_concurrency_exceeded"
 	concurrencyErrMsg := "Account concurrency limit exceeded"
 	if authn.Demo {
-		concurrencyLimit = s.cfg.Quotas.DemoConcurrency
+		concurrencyLimit = p.Quotas.DemoConcurrency
 		concurrencyErrCode = "demo_concurrency_exceeded"
 		concurrencyErrMsg = "Demo concurrency limit exceeded"
 	}
-	releaseModelSlot, slotErr := s.acquireModelSlotFor(upCtx, model, subject.AccountID, concurrencyLimit, subject.PrepaidAccount && dailyQuota == 0, authn.WalletSession != nil)
+	releaseModelSlot, slotErr := s.acquireModelSlotForWithPolicy(upCtx, model, subject.AccountID, concurrencyLimit, subject.PrepaidAccount && dailyQuota == 0, authn.WalletSession != nil, p)
 	if slotErr != nil {
 		// Nothing ran. A swarm row here would block the row of a retry, or of
 		// an in-flight original, with the same request ID. A hosted seat has
@@ -883,7 +1092,7 @@ func (s *Server) dispatchSingleModelChat(
 			return
 		}
 		if errors.Is(slotErr, errAccountConcurrency) {
-			if !authn.Demo && authn.WalletSession == nil && !isInstantSignupAccount(subject.AccountID) && s.isFreeAccountBoundedForModel(subject.AccountID, model) {
+			if !authn.Demo && authn.WalletSession == nil && !isInstantSignupAccount(subject.AccountID) && s.isFreeAccountBoundedForModelWithPolicy(subject.AccountID, model, p) {
 				s.maybeProbeAccountFundingAsync(subject.AccountID)
 			}
 			setConcurrencyRateLimitHeaders(w, concurrencyLimit, 0, concurrencyRetryAfterSeconds, s.now())
@@ -891,11 +1100,11 @@ func (s *Server) dispatchSingleModelChat(
 			writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", concurrencyErrCode, concurrencyErrMsg)
 			return
 		}
-		if r.Context().Err() == nil {
-			if modelCfg, eligible := s.isRoutedSpilloverEligible(r, authn, subject, requestedPrivacy, poolID, engineClass, chat, promptEstimate, body); eligible {
-				if s.tryRoutedSpilloverChat(w, r, modelCfg, subject, body, chat, demand, true, func() {
+		if !fromRoutedFailover && r.Context().Err() == nil {
+			if modelCfg, eligible := s.isRoutedSpilloverEligibleWithPolicy(r, authn, subject, requestedPrivacy, poolID, engineClass, chat, promptEstimate, body, p); eligible {
+				if s.tryRoutedSpilloverChatWithPolicy(w, r, modelCfg, subject, body, chat, demand, true, func() {
 					clearSpilloverHeaders(w.Header())
-				}) {
+				}, p) {
 					return
 				}
 			}
@@ -907,7 +1116,7 @@ func (s *Server) dispatchSingleModelChat(
 	defer releaseModelSlot()
 	subject.ReservationCreatedAt = s.now().UTC()
 	window := subject.ReservationCreatedAt.Format("2006-01-02")
-	reservationMaxAge := time.Duration(s.cfg.Quotas.ReservationMaxAgeHours) * time.Hour
+	reservationMaxAge := time.Duration(p.Quotas.ReservationMaxAgeHours) * time.Hour
 	var decision storage.QuotaDecision
 	var sessionDecision storage.WalletSessionAdmissionDecision
 	var err error
@@ -1006,6 +1215,15 @@ func (s *Server) dispatchSingleModelChat(
 		return
 	}
 	setRateLimitHeaders(w, decision.LimitTokens, decision.RemainingTokens, decision.ResetUnix)
+	if s.routedRequestInFlight(subject.AccountID, requestID(r)) {
+		// A routed dispatch holds this id (#215): the hold just taken is
+		// this request's own, so it is refunded.
+		s.refundWalletAwareReservation(subject, requestID(r))
+		*swarmRecordEligible = false
+		demand.markGatewayFailure(http.StatusConflict, "duplicate_request_id")
+		writeError(w, http.StatusConflict, "invalid_request_error", "duplicate_request_id", "Request ID already has an active quota reservation")
+		return
+	}
 	// M1-8 / PERF-6: demo subjects must also acquire concurrency. Pre-fix,
 	// only paying accounts went through AcquireConcurrency. 3+ parallel demo
 	// requests from a single demo identity (keyed on IP/64 via the demo
@@ -1025,7 +1243,7 @@ func (s *Server) dispatchSingleModelChat(
 	})
 	if errors.Is(concurrencyErr, storage.ErrQuotaExceeded) {
 		s.refundWalletAwareReservation(subject, requestID(r))
-		if !authn.Demo && authn.WalletSession == nil && !isInstantSignupAccount(subject.AccountID) && s.isFreeAccountBoundedForModel(subject.AccountID, model) {
+		if !authn.Demo && authn.WalletSession == nil && !isInstantSignupAccount(subject.AccountID) && s.isFreeAccountBoundedForModelWithPolicy(subject.AccountID, model, p) {
 			s.maybeProbeAccountFundingAsync(subject.AccountID)
 		}
 		slog.Warn("chat completion concurrency limited",
@@ -1044,6 +1262,14 @@ func (s *Server) dispatchSingleModelChat(
 	} else if concurrencyErr != nil {
 		s.refundWalletAwareReservation(subject, requestID(r))
 		if errors.Is(concurrencyErr, context.Canceled) || errors.Is(concurrencyErr, context.DeadlineExceeded) {
+			return
+		}
+		if errors.Is(concurrencyErr, storage.ErrRequestIDAlreadySettled) {
+			// The id belongs to a settled request: do not write a 409 swarm
+			// row under it (same rule as the active-reservation 409 above).
+			*swarmRecordEligible = false
+			demand.markGatewayFailure(http.StatusConflict, "duplicate_request_id")
+			writeDuplicateSettledRequestID(w)
 			return
 		}
 		writeError(w, http.StatusInternalServerError, "server_error", "concurrency_reservation_failed", "Could not reserve concurrency")
@@ -1072,7 +1298,7 @@ func (s *Server) dispatchSingleModelChat(
 		if adapter := anthropicMessagesAdapterFromContext(r.Context()); adapter != nil && adapter.promptCacheKey != "" {
 			cacheKey = adapter.promptCacheKey
 		}
-		internalConversation, convIsAutoPrefix, invalidConvTag = s.chatConversationKey(upCtx, r, subject, authn.Demo, chat.Messages, chat.Tools, cacheKey, promptCacheKeyString(chat.User))
+		internalConversation, convIsAutoPrefix, invalidConvTag = s.chatConversationKeyWithPolicy(upCtx, r, subject, authn.Demo, chat.Messages, chat.Tools, cacheKey, promptCacheKeyString(chat.User), p)
 	}
 	if invalidConvTag {
 		s.refundWalletAwareReservation(subject, requestID(r))
@@ -1143,7 +1369,7 @@ func (s *Server) dispatchSingleModelChat(
 			// budget as authenticated dispatch metadata instead, so an omitted
 			// max_tokens cannot make the provider compute beyond the quota hold.
 			upReq.Header.Set(effectiveMaxOutputTokensHeader, strconv.FormatInt(maxTokens, 10))
-			if s.isWholesaleAccount(subject.AccountID) {
+			if s.isWholesaleAccountWithPolicy(subject.AccountID, p) {
 				upReq.Header.Set(wholesaleInternalHeader, "1")
 			}
 			// SPEC-042-R002 emit: the pool authority header is set ONLY for an
@@ -1205,7 +1431,7 @@ func (s *Server) dispatchSingleModelChat(
 		}
 	}
 	timing.markCoordinatorStart(s.now())
-	resp, retryExhausted, priorProviderDispatch, err := s.doCoordinatorChatWithRetry(upCtx, r, subject.AccountID, buildUpReq)
+	resp, retryExhausted, priorProviderDispatch, err := s.doCoordinatorChatWithRetryWithPolicy(upCtx, r, subject.AccountID, buildUpReq, p)
 	demand.markCoordinatorResponse(resp)
 	if authn.WalletSession != nil && err == nil && resp != nil {
 		if markErr := s.store.MarkWalletSessionDispatched(context.Background(), authn.WalletSession.Session.SessionID, requestID(r), s.now().UTC()); markErr != nil {
@@ -1253,7 +1479,7 @@ func (s *Server) dispatchSingleModelChat(
 		if demand := demandTelemetryFromContext(r.Context()); demand != nil {
 			demand.markGatewayFailure(http.StatusServiceUnavailable, "coordinator_unavailable")
 		}
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "coordinator_unavailable", "Coordinator unavailable")
+		writeServiceUnavailable(w, r, writeError)
 		return
 	}
 	defer resp.Body.Close()
@@ -1263,15 +1489,16 @@ func (s *Server) dispatchSingleModelChat(
 	// the closure reads the field after that on every path that reads it
 	// (SPEC-006-R028 served path).
 	defer func() { timing.observeCoordinatorTrailers(resp.Trailer) }()
-	if (resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusTooManyRequests) &&
+	if !fromRoutedFailover &&
+		(resp.StatusCode == http.StatusServiceUnavailable || resp.StatusCode == http.StatusTooManyRequests) &&
 		!priorProviderDispatch &&
 		strings.TrimSpace(resp.Header.Get(settlementNoPriorDispatchHeader)) == "1" {
-		if modelCfg, eligible := s.isRoutedSpilloverEligible(r, authn, subject, requestedPrivacy, poolID, engineClass, chat, promptEstimate, body); eligible {
+		if modelCfg, eligible := s.isRoutedSpilloverEligibleWithPolicy(r, authn, subject, requestedPrivacy, poolID, engineClass, chat, promptEstimate, body, p); eligible {
 			peekBody, peekErr := readLimitedBody(resp.Body, maxUpstreamResponseBodyBytes)
 			if peekErr == nil {
 				code := openAIErrorCode(peekBody)
 				if code == "no_provider_available" || code == "rate_limited" {
-					if s.tryRoutedSpilloverChat(w, r, modelCfg, subject, body, chat, demand, false, func() {
+					if s.tryRoutedSpilloverChatWithPolicy(w, r, modelCfg, subject, body, chat, demand, false, func() {
 						_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 						_ = resp.Body.Close()
 						refundErr := s.refundWalletAwareReservation(subject, requestID(r))
@@ -1283,8 +1510,9 @@ func (s *Server) dispatchSingleModelChat(
 								"account_id", subject.AccountID, "request_id", requestID(r), "error", refundErr)
 						}
 						releaseModelSlot()
+						_ = s.store.ReleaseConcurrency(context.Background(), subject.AccountID, requestID(r), s.now())
 						clearSpilloverHeaders(w.Header())
-					}) {
+					}, p) {
 						return
 					}
 				}
@@ -1313,16 +1541,24 @@ func (s *Server) dispatchSingleModelChat(
 		// 17.7 fallback usage_events insert in settleAfterCommit
 		// uses the SAME window_date as the original reservation
 		// (avoids drift for streams that cross UTC midnight).
-		s.forwardStreamingChat(w, r, resp, subject, promptEstimate, maxUsageTokens, maxTokens, model, poolID, retryExhausted, priorProviderDispatch, deadlines, structuredStreaming, window, timing)
+		s.forwardStreamingChatWithPolicy(w, r, resp, subject, promptEstimate, maxUsageTokens, maxTokens, model, poolID, retryExhausted, priorProviderDispatch, deadlines, structuredStreaming, window, timing, p)
 		return
 	}
-	s.forwardNonStreamingChat(w, r, resp, subject, promptEstimate, maxUsageTokens, maxTokens, model, poolID, retryExhausted, priorProviderDispatch, window)
+	s.forwardNonStreamingChatWithPolicy(w, r, resp, subject, promptEstimate, maxUsageTokens, maxTokens, model, poolID, retryExhausted, priorProviderDispatch, window, timing, p)
 }
 
 func (s *Server) doCoordinatorChatWithRetry(upCtx context.Context, r *http.Request, accountID string, buildUpReq func() (*http.Request, error)) (*http.Response, bool, bool, error) {
+	return s.doCoordinatorChatWithRetryWithPolicy(upCtx, r, accountID, buildUpReq, s.policy())
+}
+
+func (s *Server) doCoordinatorChatWithRetryWithPolicy(upCtx context.Context, r *http.Request, accountID string, buildUpReq func() (*http.Request, error), p *RuntimePolicy) (*http.Response, bool, bool, error) {
+	if p == nil {
+		p = s.policy()
+	}
+	retryCfg := p.Retry503
 	maxAttempts := 1
-	if s.cfg.Retry503.Enabled {
-		maxAttempts = s.cfg.Retry503.MaxAttempts
+	if retryCfg.Enabled {
+		maxAttempts = retryCfg.MaxAttempts
 	}
 	if maxAttempts < 1 {
 		maxAttempts = 1
@@ -1359,7 +1595,7 @@ func (s *Server) doCoordinatorChatWithRetry(upCtx context.Context, r *http.Reque
 		if err != nil {
 			return nil, false, priorProviderDispatch, err
 		}
-		if !s.cfg.Retry503.Enabled || maxAttempts == 1 {
+		if !retryCfg.Enabled || maxAttempts == 1 {
 			return resp, false, priorProviderDispatch, nil
 		}
 		if resp.StatusCode != http.StatusServiceUnavailable && resp.StatusCode != http.StatusBadGateway && resp.StatusCode != http.StatusTooManyRequests {
@@ -1387,7 +1623,7 @@ func (s *Server) doCoordinatorChatWithRetry(upCtx context.Context, r *http.Reque
 			resp.Body = io.NopCloser(bytes.NewReader(body))
 		}
 		resp.ContentLength = int64(len(body))
-		if readErr != nil || !isCoordinatorChatRetryEligible(resp.StatusCode, body, resp.Header, s.cfg.Retry503) {
+		if readErr != nil || !isCoordinatorChatRetryEligible(resp.StatusCode, body, resp.Header, retryCfg) {
 			return resp, false, priorProviderDispatch, nil
 		}
 		if attempt == maxAttempts {
@@ -1418,14 +1654,14 @@ func (s *Server) doCoordinatorChatWithRetry(upCtx context.Context, r *http.Reque
 		if err := upCtx.Err(); err != nil {
 			return resp, false, priorProviderDispatch, nil
 		}
-		backoff := coord503RetryBackoff(attempt, s.cfg.Retry503)
+		backoff := coord503RetryBackoff(attempt, retryCfg)
 		select {
 		case <-time.After(backoff):
 			totalBackoffMS += backoff.Milliseconds()
 			if err := upCtx.Err(); err != nil {
 				return resp, false, priorProviderDispatch, nil
 			}
-			retryRate := s.chatStartLimits.allow(accountID, s.chatStartRateForAccount(accountID), s.now())
+			retryRate := s.chatStartLimits.allow(accountID, s.chatStartRateForAccountWithPolicy(accountID, p), s.now())
 			if !retryRate.Admitted {
 				slog.Warn("gateway coord retry request rate limited",
 					"request_id", requestID(r),
@@ -1512,6 +1748,13 @@ func (b *coord503PrefixErrBody) Read(p []byte) (int, error) {
 func (b *coord503PrefixErrBody) Close() error { return nil }
 
 func (s *Server) forwardNonStreamingChat(w http.ResponseWriter, r *http.Request, resp *http.Response, subject usageSubject, promptEstimate, maxUsageTokens, maxTokens int64, model, poolID string, retryExhausted, priorProviderDispatch bool, window string) {
+	s.forwardNonStreamingChatWithPolicy(w, r, resp, subject, promptEstimate, maxUsageTokens, maxTokens, model, poolID, retryExhausted, priorProviderDispatch, window, nil, s.policy())
+}
+
+func (s *Server) forwardNonStreamingChatWithPolicy(w http.ResponseWriter, r *http.Request, resp *http.Response, subject usageSubject, promptEstimate, maxUsageTokens, maxTokens int64, model, poolID string, retryExhausted, priorProviderDispatch bool, window string, timing *gatewayPhaseTiming, p *RuntimePolicy) {
+	if p == nil {
+		p = s.policy()
+	}
 	body, err := readLimitedBody(resp.Body, maxUpstreamResponseBodyBytes)
 	if err != nil {
 		// A coordinator that declared finality trailers records a 200 after
@@ -1539,7 +1782,7 @@ func (s *Server) forwardNonStreamingChat(w http.ResponseWriter, r *http.Request,
 				demand.markNoProvider(resp.StatusCode, openAIErrorCode(body))
 			}
 		}
-		s.passThroughNoProviderCoordinatorError(w, r, resp, subject, body, promptEstimate, maxUsageTokens, retryExhausted, window)
+		s.passThroughNoProviderCoordinatorErrorWithPolicy(w, r, resp, subject, body, promptEstimate, maxUsageTokens, retryExhausted, window, p)
 	}
 	if resp.StatusCode == http.StatusServiceUnavailable {
 		if isNullUsageProviderError(body) {
@@ -1702,11 +1945,21 @@ func (s *Server) forwardNonStreamingChat(w http.ResponseWriter, r *http.Request,
 	}
 	w.Header().Set("Content-Type", contentTypeOrJSON(resp.Header))
 	maybeSetPrivacySuccessHeaders(w, r)
+	if shouldEmitServerTiming(r) {
+		setFleetServerTiming(w.Header(), timing, s.now())
+	}
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(body)
 }
 
 func (s *Server) forwardStreamingChat(w http.ResponseWriter, r *http.Request, resp *http.Response, subject usageSubject, promptEstimate, maxUsageTokens, maxTokens int64, model, poolID string, retryExhausted, priorProviderDispatch bool, deadlines *requestDeadlines, structuredStreaming bool, reservationWindow string, timing *gatewayPhaseTiming) {
+	s.forwardStreamingChatWithPolicy(w, r, resp, subject, promptEstimate, maxUsageTokens, maxTokens, model, poolID, retryExhausted, priorProviderDispatch, deadlines, structuredStreaming, reservationWindow, timing, s.policy())
+}
+
+func (s *Server) forwardStreamingChatWithPolicy(w http.ResponseWriter, r *http.Request, resp *http.Response, subject usageSubject, promptEstimate, maxUsageTokens, maxTokens int64, model, poolID string, retryExhausted, priorProviderDispatch bool, deadlines *requestDeadlines, structuredStreaming bool, reservationWindow string, timing *gatewayPhaseTiming, p *RuntimePolicy) {
+	if p == nil {
+		p = s.policy()
+	}
 	upstreamCtx := deadlines.Context()
 	cancelUpstream := deadlines.Cancel
 	passNoProvider := func(body []byte) {
@@ -1717,7 +1970,7 @@ func (s *Server) forwardStreamingChat(w http.ResponseWriter, r *http.Request, re
 				demand.markNoProvider(resp.StatusCode, openAIErrorCode(body))
 			}
 		}
-		s.passThroughNoProviderCoordinatorError(w, r, resp, subject, body, promptEstimate, maxUsageTokens, retryExhausted, reservationWindow)
+		s.passThroughNoProviderCoordinatorErrorWithPolicy(w, r, resp, subject, body, promptEstimate, maxUsageTokens, retryExhausted, reservationWindow, p)
 	}
 	if resp.StatusCode == http.StatusServiceUnavailable {
 		body, _ := readLimitedBody(resp.Body, maxUpstreamResponseBodyBytes)
@@ -1794,9 +2047,12 @@ func (s *Server) forwardStreamingChat(w http.ResponseWriter, r *http.Request, re
 	w.Header().Set("Cache-Control", "no-store, no-cache, no-transform")
 	w.Header().Set("X-Accel-Buffering", "no")
 	maybeSetPrivacySuccessHeaders(w, r)
+	if shouldEmitServerTiming(r) {
+		setFleetServerTiming(w.Header(), timing, s.now())
+	}
 	w.WriteHeader(http.StatusOK)
 	flusher, _ := w.(http.Flusher)
-	wholesale := s.isWholesaleAccount(subject.AccountID)
+	wholesale := s.isWholesaleAccountWithPolicy(subject.AccountID, p)
 	// SPEC-006-R026: every streaming buyer gets `: keepalive` comments, so a
 	// long prefill does not trip an intermediary's idle timeout. Wholesale
 	// accounts also get one immediately (their partner contract).
@@ -1810,8 +2066,8 @@ func (s *Server) forwardStreamingChat(w http.ResponseWriter, r *http.Request, re
 	// admission budget is done; from here the first content-bearing delta is
 	// on its own clock, disarmed below the moment one arrives.
 	// SPEC-006-R026: the prefill budget grows with the prompt.
-	deadlines.armPhase(deadlinePhaseFirstToken, s.cfg.FirstTokenTimeoutForPrompt(promptEstimate))
-	reader := bufio.NewReaderSize(resp.Body, maxStreamingLineBytes)
+	deadlines.armPhase(deadlinePhaseFirstToken, p.FirstTokenTimeoutForPrompt(promptEstimate))
+	reader := newStreamLineReader(resp.Body, maxStreamingLineBytes)
 	var cancelOnce sync.Once
 	cancelCoordinator := func() {
 		cancelOnce.Do(cancelUpstream)
@@ -1847,7 +2103,7 @@ func (s *Server) forwardStreamingChat(w http.ResponseWriter, r *http.Request, re
 	if contextTokens > 0 {
 		contextTokens = max(contextTokens, promptEstimate)
 	}
-	idleTimeout := adaptiveDecodeIdleTimeout(model, s.cfg, contextTokens)
+	idleTimeout := adaptiveDecodeIdleTimeout(model, config.Config{Timeouts: p.Timeouts}, contextTokens)
 	var progressDeadline time.Time
 	var emitted int64
 	var serializedEmitted int64
@@ -2703,7 +2959,7 @@ type streamingReadResult struct {
 
 // The facade terminal event is not HTTP EOF. Read only a bounded tail so the
 // transport can publish finality, without forwarding or accounting later data.
-func drainFacadeSettlementTrailers(ctx context.Context, reader *bufio.Reader, resp *http.Response, cancel func()) {
+func drainFacadeSettlementTrailers(ctx context.Context, reader *streamLineReader, resp *http.Response, cancel func()) {
 	if !hasSettlementFinalityTrailerDeclaration(resp) || hasAnySettlementFinalityHeader(resp.Trailer) {
 		return
 	}
@@ -2831,9 +3087,9 @@ func expectedDecodeTokensPerSecond(model string) (float64, bool) {
 // generated text, so heartbeat/keepalive/usage-only frames consume the budget
 // instead of renewing it. A zero deadline means "no idle timeout" and matches
 // the pre-#760 `idleTimeout <= 0` sentinel.
-func readStreamingLineWithIdleTimeout(ctx context.Context, reader *bufio.Reader, deadline time.Time, cancelUpstream func(), body io.Closer) ([]byte, error) {
+func readStreamingLineWithIdleTimeout(ctx context.Context, reader *streamLineReader, deadline time.Time, cancelUpstream func(), body io.Closer) ([]byte, error) {
 	if deadline.IsZero() {
-		return reader.ReadSlice('\n')
+		return reader.ReadLine()
 	}
 	remaining := time.Until(deadline)
 	if remaining <= 0 {
@@ -2845,14 +3101,12 @@ func readStreamingLineWithIdleTimeout(ctx context.Context, reader *bufio.Reader,
 	// no deadline race. Every SSE event ends in a blank separator line
 	// that arrives with its data line, so this skips the goroutine,
 	// channel and timer for at least half of all reads.
-	if buffered := reader.Buffered(); buffered > 0 {
-		if peek, _ := reader.Peek(buffered); bytes.IndexByte(peek, '\n') >= 0 {
-			return reader.ReadSlice('\n')
-		}
+	if reader.hasBufferedLine() {
+		return reader.ReadLine()
 	}
 	ch := make(chan streamingReadResult, 1)
 	go func() {
-		line, err := reader.ReadSlice('\n')
+		line, err := reader.ReadLine()
 		ch <- streamingReadResult{line: line, err: err}
 	}()
 	timer := time.NewTimer(remaining)
@@ -2872,6 +3126,13 @@ func readStreamingLineWithIdleTimeout(ctx context.Context, reader *bufio.Reader,
 }
 
 func (s *Server) passThroughNoProviderCoordinatorError(w http.ResponseWriter, r *http.Request, resp *http.Response, subject usageSubject, body []byte, promptEstimate, maxUsageTokens int64, retryExhausted bool, window string) {
+	s.passThroughNoProviderCoordinatorErrorWithPolicy(w, r, resp, subject, body, promptEstimate, maxUsageTokens, retryExhausted, window, s.policy())
+}
+
+func (s *Server) passThroughNoProviderCoordinatorErrorWithPolicy(w http.ResponseWriter, r *http.Request, resp *http.Response, subject usageSubject, body []byte, promptEstimate, maxUsageTokens int64, retryExhausted bool, window string, p *RuntimePolicy) {
+	if p == nil {
+		p = s.policy()
+	}
 	if coordinatorPoolStateStaleError(resp.StatusCode, body) &&
 		(strings.TrimSpace(resp.Header.Get(gatewayPriorProviderDispatchHeader)) != "" || strings.TrimSpace(resp.Header.Get(settlementNoPriorDispatchHeader)) == "") {
 		if !s.settleBeforeResponseWithCoordinatorFinality(w, r, subject, promptEstimate, 0, maxUsageTokens, "gateway_estimated", "upstream_error", resp.Header) {
@@ -2901,7 +3162,7 @@ func (s *Server) passThroughNoProviderCoordinatorError(w http.ResponseWriter, r 
 		writeError(w, http.StatusInternalServerError, "server_error", "settlement_failed", "Could not settle usage")
 		return
 	}
-	if s.isWholesaleAccount(subject.AccountID) && isCoordNoProviderAvailable503(resp.StatusCode, body) {
+	if s.isWholesaleAccountWithPolicy(subject.AccountID, p) && isCoordNoProviderAvailable503(resp.StatusCode, body) {
 		writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "no_provider_available", "No provider available")
 		return
 	}
@@ -2914,6 +3175,14 @@ func (s *Server) passThroughNoProviderCoordinatorError(w http.ResponseWriter, r 
 	// H1/M4/M-R2-2: normalize into Malibu's canonical error envelope while
 	// preserving vetted coordinator fields/verdicts and gateway Retry-After.
 	clientStatus, clientBody := sanitizeUpstreamErrorResponse(resp.StatusCode, body, true, false)
+	if clientStatus == http.StatusNotFound && openAIErrorCode(clientBody) == "model_not_found" &&
+		subject.DemoIdentity == "" && subject.WalletSessionID == "" &&
+		!s.isWholesaleAccountWithPolicy(subject.AccountID, p) &&
+		strings.TrimSpace(r.Header.Get(poolSelectHeader)) == "" &&
+		strings.TrimSpace(r.Header.Get("X-MacProvider-Pool")) == "" &&
+		strings.TrimSpace(r.Header.Get("X-Malibu-Pool")) == "" {
+		clientBody = s.enrichModelNotFoundBody(clientBody)
+	}
 	setGatewayRetryAfter(w, clientStatus, openAIErrorCode(clientBody), coordinatorErrorRetryable(clientStatus, clientBody))
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(clientStatus)
@@ -3138,20 +3407,6 @@ func isReceiptEligibleProviderErrorResponse(resp *http.Response, body []byte) bo
 	}
 	finality := coordinatorSettlementFinalityFromHeaders(resp.Header)
 	return finality.Action == settlementFinalityRefund && finality.Outcome == "zero_settled"
-}
-
-func contentEncodingSupported(values []string) bool {
-	if len(values) == 0 {
-		return true
-	}
-	normalized := strings.ToLower(strings.Join(values, ","))
-	normalized = strings.Map(func(r rune) rune {
-		if r == ' ' || r == '\t' || r == '\n' || r == '\r' {
-			return -1
-		}
-		return r
-	}, normalized)
-	return normalized == "identity"
 }
 
 // coordinatorIdempotencyError detects coordinator-issued 409 responses
@@ -4449,13 +4704,21 @@ func normalizeAutoPrefixTools(tools json.RawMessage) json.RawMessage {
 // partitions the auto-prefix tag as well. Every key is also scoped to the
 // sending credential (subject.CacheScope) by deriveConversationKey.
 func (s *Server) chatConversationKey(ctx context.Context, r *http.Request, subject usageSubject, demo bool, messages []json.RawMessage, tools json.RawMessage, promptCacheKey, endUser string) (key string, isAutoPrefix bool, invalidTag bool) {
-	if s.cfg.Routing.StickyEnabled && !demo {
+	return s.chatConversationKeyWithPolicy(ctx, r, subject, demo, messages, tools, promptCacheKey, endUser, s.policy())
+}
+
+func (s *Server) chatConversationKeyWithPolicy(ctx context.Context, r *http.Request, subject usageSubject, demo bool, messages []json.RawMessage, tools json.RawMessage, promptCacheKey, endUser string, p *RuntimePolicy) (key string, isAutoPrefix bool, invalidTag bool) {
+	if p == nil {
+		p = s.policy()
+	}
+	rt := p.Routing
+	if rt.StickyEnabled && !demo {
 		if raw := r.Header.Get("X-MacProvider-Conversation"); raw != "" {
 			tag := strings.TrimSpace(raw)
 			if !validConversationTag(tag) {
 				return "", false, true
 			}
-			if metadata, ok := s.coordinatorRoutingMetadata(ctx); ok && metadata.Sticky.Enabled && metadata.Sticky.TTLSeconds == s.cfg.Routing.StickyTTLS {
+			if metadata, ok := s.coordinatorRoutingMetadata(ctx); ok && metadata.Sticky.Enabled && metadata.Sticky.TTLSeconds == rt.StickyTTLS {
 				return s.deriveConversationKey(subject.AccountID, subject.CacheScope, tag), false, false
 			}
 		}
@@ -5100,6 +5363,8 @@ func (sw *statusWriter) Flush() {
 	}
 }
 
+func (sw *statusWriter) Unwrap() http.ResponseWriter { return sw.ResponseWriter }
+
 // writeSSEError emits an SSE error event followed by `data: [DONE]`.
 // errType is the OpenAI error `type` field. Call sites use this
 // helper for several mid-stream error shapes: malformed upstream
@@ -5217,6 +5482,15 @@ func writeProviderDisconnectedSSE(w http.ResponseWriter) {
 	writeSSEError(w, "Provider disconnected during streaming", "server_error", "provider_disconnected")
 }
 
+var errProviderFieldUnsupported = errors.New(providerFieldUnsupportedMessage)
+
+// logProviderFieldRejected keeps the refusals countable per account and
+// endpoint. The field's value is buyer input and is not logged.
+func logProviderFieldRejected(r *http.Request, accountID string) {
+	slog.Info("provider routing field rejected",
+		"request_id", requestID(r), "account_id", accountID, "path", r.URL.Path)
+}
+
 func parseChatRequest(body []byte) (chatRequest, error) {
 	var req chatRequest
 	if err := validateChatRequestFieldNames(body); err != nil {
@@ -5224,6 +5498,9 @@ func parseChatRequest(body []byte) (chatRequest, error) {
 	}
 	if err := json.Unmarshal(body, &req); err != nil {
 		return chatRequest{}, errors.New("Malformed JSON")
+	}
+	if !jsonRawIsEmptyValue(req.Provider) {
+		return chatRequest{}, errProviderFieldUnsupported
 	}
 	if strings.TrimSpace(req.Model) == "" && len(req.Models) == 0 {
 		return chatRequest{}, errors.New("model is required")
@@ -5621,4 +5898,11 @@ func contentTypeOrJSON(header http.Header) string {
 		return ct
 	}
 	return "application/json"
+}
+
+// writeDuplicateSettledRequestID answers a request whose id already settled
+// for the account (storage.ErrRequestIDAlreadySettled): the replay is not
+// served, so it cannot be served twice or served unbilled.
+func writeDuplicateSettledRequestID(w http.ResponseWriter) {
+	writeError(w, http.StatusConflict, "invalid_request_error", "duplicate_request_id", "Request ID was already settled for this account")
 }

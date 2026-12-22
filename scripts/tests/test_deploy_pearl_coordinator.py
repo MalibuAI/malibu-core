@@ -1,0 +1,1380 @@
+import hashlib
+import json
+import os
+import pathlib
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
+SCHEMA_CHECK = REPO_ROOT / "scripts" / "ops" / "coordinator_schema_check.py"
+DEPLOY_SCRIPT = REPO_ROOT / "scripts" / "ops" / "deploy-pearl-coordinator.sh"
+
+
+def _git(repo: pathlib.Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", "-C", str(repo), *args],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+
+def _init_repo_with_commit(tmp_path: pathlib.Path, files: dict[str, str]) -> tuple[pathlib.Path, str]:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init")
+    _git(repo, "config", "user.email", "test@example.com")
+    _git(repo, "config", "user.name", "Test")
+    for rel, content in files.items():
+        path = repo / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-m", "base")
+    return repo, _git(repo, "rev-parse", "HEAD")
+
+
+def _commit_files(repo: pathlib.Path, files: dict[str, str], msg: str = "next") -> str:
+    for rel, content in files.items():
+        path = repo / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "--allow-empty", "-m", msg)
+    return _git(repo, "rev-parse", "HEAD")
+
+
+def _make_exec(path: pathlib.Path, content: str) -> None:
+    path.write_text(content, encoding="utf-8")
+    path.chmod(0o755)
+
+
+class CoordinatorSchemaCheckTest(unittest.TestCase):
+    BASE_GO = '''package store
+
+const billingCompatContract = 3
+
+func Migrate(db any) {
+	_ = `CREATE TABLE IF NOT EXISTS accounts (
+		id TEXT PRIMARY KEY,
+		balance INTEGER NOT NULL DEFAULT 0
+	)`
+}
+'''
+
+    def _run_check(self, repo: pathlib.Path, from_ref: str, to_ref: str) -> tuple[int, dict]:
+        proc = subprocess.run(
+            [
+                "python3",
+                str(SCHEMA_CHECK),
+                f"--repo={repo}",
+                f"--from={from_ref}",
+                f"--to={to_ref}",
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return proc.returncode, json.loads(proc.stdout)
+
+    def test_unchanged_schema_and_fmt_errorf_w_ignored(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, base = _init_repo_with_commit(
+                pathlib.Path(tmp),
+                {"coordinator/internal/store/store.go": self.BASE_GO},
+            )
+            nxt = _commit_files(
+                repo,
+                {
+                    "coordinator/internal/handler/ping.go": (
+                        'package handler\nimport "fmt"\n'
+                        'func errFn(e error) error { return fmt.Errorf("select row failed: %w", e) }\n'
+                    )
+                },
+            )
+            ec, out = self._run_check(repo, base, nxt)
+            self.assertEqual(ec, 0, msg=out)
+            self.assertEqual(out["classification"], "unchanged")
+
+    def test_ignores_stats_postgres_dist_sql_and_tests(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, base = _init_repo_with_commit(
+                pathlib.Path(tmp),
+                {"coordinator/internal/store/store.go": self.BASE_GO},
+            )
+            nxt = _commit_files(
+                repo,
+                {
+                    "coordinator/internal/stats/pg.go": 'package stats\nconst Q = "DROP TABLE old_pg"\n',
+                    "coordinator/dist/stats-bootstrap.sql": "DROP TABLE IF EXISTS pg_tbl;\n",
+                    "coordinator/internal/store/store_test.go": 'package store\nconst T = "DROP TABLE accounts"\n',
+                },
+            )
+            ec, out = self._run_check(repo, base, nxt)
+            self.assertEqual(ec, 0, msg=out)
+            self.assertEqual(out["classification"], "unchanged")
+
+    def test_additive_table_index_and_nullable_or_defaulted_column(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, base = _init_repo_with_commit(
+                pathlib.Path(tmp),
+                {
+                    "coordinator/internal/store/store.go": self.BASE_GO,
+                    "coordinator/internal/reader/read.go": (
+                        'package reader\nfunc List(db any) { _ = "SELECT id, balance FROM accounts" }\n'
+                    ),
+                },
+            )
+            updated = self.BASE_GO + '''
+func MigrateV2(db any) {
+	_ = `CREATE TABLE IF NOT EXISTS seller_offers (
+		id TEXT PRIMARY KEY,
+		note TEXT NOT NULL DEFAULT ''
+	);
+	CREATE INDEX IF NOT EXISTS idx_seller_offers_note ON seller_offers(note);
+	CREATE INDEX IF NOT EXISTS idx_accounts_bal ON accounts(balance);
+	ALTER TABLE accounts ADD COLUMN label TEXT DEFAULT '';
+	ALTER TABLE accounts ADD COLUMN optional_tag TEXT;`
+}
+'''
+            nxt = _commit_files(repo, {"coordinator/internal/store/store.go": updated})
+            ec, out = self._run_check(repo, base, nxt)
+            self.assertEqual(ec, 0, msg=out)
+            self.assertEqual(out["classification"], "additive")
+
+    def test_non_additive_cases_rejected(self) -> None:
+        cases = [
+            ("drop_table", self.BASE_GO + '\nfunc Bad() { _ = "DROP TABLE accounts" }\n'),
+            ("drop_column", self.BASE_GO + '\nfunc Bad() { _ = "ALTER TABLE accounts DROP COLUMN balance" }\n'),
+            ("rename_table", self.BASE_GO + '\nfunc Bad() { _ = "ALTER TABLE accounts RENAME TO accounts_v2" }\n'),
+            ("unique_index", self.BASE_GO + '\nfunc Bad() { _ = "CREATE UNIQUE INDEX IF NOT EXISTS uidx_bal ON accounts(balance)" }\n'),
+            ("func_index_on_existing", self.BASE_GO + '\nfunc Bad() { _ = "CREATE INDEX IF NOT EXISTS idx_fn ON accounts(lower(id))" }\n'),
+            ("collate_index_on_existing", self.BASE_GO + '\nfunc Bad() { _ = "CREATE INDEX IF NOT EXISTS idx_col ON accounts(id COLLATE custom_c)" }\n'),
+            ("notnull_no_default", self.BASE_GO + '\nfunc Bad() { _ = "ALTER TABLE accounts ADD COLUMN tier TEXT NOT NULL" }\n'),
+            ("notnull_default_null", self.BASE_GO + '\nfunc Bad() { _ = "ALTER TABLE accounts ADD COLUMN tier TEXT NOT NULL DEFAULT NULL" }\n'),
+            ("check_constraint_add_col", self.BASE_GO + "\nfunc Bad() { _ = \"ALTER TABLE accounts ADD COLUMN tier TEXT DEFAULT 'a' CHECK (tier IN ('a','b'))\" }\n"),
+            ("generated_add_col", self.BASE_GO + "\nfunc Bad() { _ = \"ALTER TABLE accounts ADD COLUMN gen TEXT GENERATED ALWAYS AS ('x') STORED\" }\n"),
+            ("expr_default_add_col", self.BASE_GO + '\nfunc Bad() { _ = "ALTER TABLE accounts ADD COLUMN ts TEXT DEFAULT (datetime(\'now\'))" }\n'),
+            ("custom_collate_add_col", self.BASE_GO + '\nfunc Bad() { _ = "ALTER TABLE accounts ADD COLUMN tag TEXT COLLATE custom_coll" }\n'),
+            ("pk_add_column", self.BASE_GO + '\nfunc Bad() { _ = "ALTER TABLE accounts ADD COLUMN k TEXT PRIMARY KEY" }\n'),
+            ("fk_to_existing", self.BASE_GO + '\nfunc Bad() { _ = "CREATE TABLE IF NOT EXISTS child (aid TEXT REFERENCES accounts(id))" }\n'),
+            ("schema_prefixed_fk_to_existing", self.BASE_GO + '\nfunc Bad() { _ = "CREATE TABLE IF NOT EXISTS child (aid TEXT REFERENCES main.accounts(id))" }\n'),
+            ("missing_if_not_exists", self.BASE_GO + '\nfunc Bad() { _ = "CREATE TABLE fresh_tbl (id TEXT PRIMARY KEY)" }\n'),
+            (
+                "modified_existing_create",
+                self.BASE_GO.replace("balance INTEGER NOT NULL DEFAULT 0", "balance INTEGER NOT NULL DEFAULT 0, tier TEXT"),
+            ),
+            ("dynamic_go_expr_alter", self.BASE_GO + '\nfunc Bad(t, c string) { _ = "ALTER TABLE " + t + " ADD COLUMN " + c + " TEXT" }\n'),
+            ("dynamic_go_expr_table", self.BASE_GO + '\nfunc Bad(t string) { _ = "CREATE TABLE IF NOT EXISTS " + t + " (id TEXT PRIMARY KEY)" }\n'),
+            ("printf_ddl", self.BASE_GO + '\nimport "fmt"\nfunc Bad(c string) { _ = fmt.Sprintf("ALTER TABLE accounts ADD COLUMN %s TEXT", c) }\n'),
+            ("fragment_drop_column", self.BASE_GO + '\nfunc Bad() { _ = "DROP COLUMN balance" }\n'),
+            ("fragment_rename_to", self.BASE_GO + '\nfunc Bad() { _ = "RENAME TO accounts_v2" }\n'),
+            ("writable_schema_go", self.BASE_GO + '\nfunc Bad() { _ = "PRAGMA WRITABLE_SCHEMA = 1" }\n'),
+            ("dml_update_existing", self.BASE_GO + '\nfunc Bad() { _ = "UPDATE accounts SET balance = 0" }\n'),
+            ("dml_delete_existing", self.BASE_GO + '\nfunc Bad() { _ = "DELETE FROM accounts" }\n'),
+            ("version_gate_bump", self.BASE_GO.replace("billingCompatContract = 3", "billingCompatContract = 4")),
+        ]
+        for label, body in cases:
+            with self.subTest(case=label):
+                with tempfile.TemporaryDirectory() as tmp:
+                    repo, base = _init_repo_with_commit(
+                        pathlib.Path(tmp),
+                        {"coordinator/internal/store/store.go": self.BASE_GO},
+                    )
+                    nxt = _commit_files(repo, {"coordinator/internal/store/store.go": body})
+                    ec, out = self._run_check(repo, base, nxt)
+                    self.assertEqual(ec, 1, msg=f"{label}: {out}")
+                    self.assertEqual(out["classification"], "non_additive", msg=f"{label}: {out}")
+
+    def test_sql_writable_schema_and_old_positional_insert_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, base = _init_repo_with_commit(
+                pathlib.Path(tmp),
+                {
+                    "coordinator/internal/store/store.go": self.BASE_GO,
+                    "coordinator/internal/writer/write.go": (
+                        'package writer\nfunc Put() { _ = "INSERT INTO accounts VALUES (?, ?)" }\n'
+                    ),
+                },
+            )
+            nxt = _commit_files(
+                repo,
+                {
+                    "coordinator/internal/store/store.go": self.BASE_GO
+                    + '\nfunc AddCol() { _ = "ALTER TABLE accounts ADD COLUMN extra TEXT" }\n'
+                },
+            )
+            ec, out = self._run_check(repo, base, nxt)
+            self.assertEqual(ec, 1, msg=out)
+            self.assertEqual(out["classification"], "non_additive", msg=out)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, base = _init_repo_with_commit(
+                pathlib.Path(tmp),
+                {"coordinator/internal/store/store.go": self.BASE_GO},
+            )
+            nxt = _commit_files(
+                repo,
+                {"coordinator/internal/store/mig.sql": "PRAGMA WRITABLE_SCHEMA = ON;\n"},
+            )
+            ec, out = self._run_check(repo, base, nxt)
+            self.assertEqual(ec, 1, msg=out)
+            self.assertEqual(out["classification"], "non_additive", msg=out)
+
+    def test_changed_caller_and_activated_destructive_ddl_rejected(self) -> None:
+        # Modified function removing guard around existing destructive DDL -> non_additive.
+        guarded_go = self.BASE_GO + '''
+func Risky(run bool) {
+	if false && run {
+		_ = "DROP TABLE accounts"
+	}
+}
+'''
+        unguarded_go = guarded_go.replace("if false && run {", "if run {")
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, base = _init_repo_with_commit(
+                pathlib.Path(tmp),
+                {"coordinator/internal/store/store.go": guarded_go},
+            )
+            nxt = _commit_files(repo, {"coordinator/internal/store/store.go": unguarded_go})
+            ec, out = self._run_check(repo, base, nxt)
+            self.assertEqual(ec, 1, msg=out)
+            self.assertEqual(out["classification"], "non_additive", msg=out)
+
+        # Unchanged helper containing DELETE whose caller changes -> non_additive.
+        helper_go = self.BASE_GO + '''
+func WipeRows() {
+	_ = "DELETE FROM accounts"
+}
+'''
+        caller_v1 = 'package svc\nimport "store"\nfunc Run(ok bool) { if ok { store.WipeRows() } }\n'
+        caller_v2 = 'package svc\nimport "store"\nfunc Run(ok bool) { store.WipeRows() }\n'
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, base = _init_repo_with_commit(
+                pathlib.Path(tmp),
+                {
+                    "coordinator/internal/store/store.go": helper_go,
+                    "coordinator/internal/svc/run.go": caller_v1,
+                },
+            )
+            nxt = _commit_files(repo, {"coordinator/internal/svc/run.go": caller_v2})
+            ec, out = self._run_check(repo, base, nxt)
+            self.assertEqual(ec, 1, msg=out)
+            self.assertEqual(out["classification"], "non_additive", msg=out)
+
+    def test_unknown_and_leading_dash_git_ref_exits_2(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, base = _init_repo_with_commit(
+                pathlib.Path(tmp),
+                {"coordinator/internal/store/store.go": self.BASE_GO},
+            )
+            for bad_ref in ("v999.0.0-missing", "--output=/tmp/pwn"):
+                ec, out = self._run_check(repo, bad_ref, base)
+                self.assertEqual(ec, 2)
+                self.assertEqual(out["classification"], "unknown")
+
+    def test_changed_site_unsafe_create_index_rejected(self) -> None:
+        guarded = self.BASE_GO + '''
+func InitIdx(run bool) {
+	if false && run {
+		_ = "CREATE INDEX idx_acct_email ON accounts(email)"
+	}
+}
+'''
+        unguarded = guarded.replace("if false && run {", "if run {")
+        with tempfile.TemporaryDirectory() as tmp:
+            repo, base = _init_repo_with_commit(
+                pathlib.Path(tmp),
+                {"coordinator/internal/store/store.go": guarded},
+            )
+            nxt = _commit_files(repo, {"coordinator/internal/store/store.go": unguarded})
+            ec, out = self._run_check(repo, base, nxt)
+            self.assertEqual(ec, 1, msg=out)
+            self.assertEqual(out["classification"], "non_additive", msg=out)
+
+
+class DeployPearlCoordinatorScriptTest(unittest.TestCase):
+    def test_bash_syntax_and_no_live_sqlite_backup(self) -> None:
+        proc = subprocess.run(
+            ["bash", "-n", str(DEPLOY_SCRIPT)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        body = DEPLOY_SCRIPT.read_text(encoding="utf-8")
+        # Exclude comments and help banner; executable commands must never invoke sqlite3 .backup.
+        exec_lines = [
+            line
+            for line in body.splitlines()
+            if not line.lstrip().startswith("#") and "sqlite3 .backup" not in line
+        ]
+        self.assertNotIn(".backup", "\n".join(exec_lines))
+
+    def test_rejects_invalid_cli_arguments_and_missing_values(self) -> None:
+        valid_sha = "a" * 40
+        bad_invocations = [
+            (["--tag"], "--tag requires a value"),
+            (["--tag", "1.8.347", "--expected-commit", valid_sha, "--host", "pearl"], "--tag"),
+            (["--tag", "v1.8.347", "--expected-commit", "not-a-sha", "--host", "pearl"], "--expected-commit"),
+            (["--tag", "v1.8.347", "--expected-commit", valid_sha, "--host", "-oProxyCommand=evil"], "--host"),
+            (["--tag", "v1.8.347", "--expected-commit", valid_sha, "--host", "pearl;id"], "--host"),
+            (["--tag", "v1.8.347", "--expected-commit", valid_sha, "--host", "pearl", "--db-backup", "live"], "--db-backup"),
+            (["--tag", "v1.8.347", "--expected-commit", valid_sha, "--host", "pearl", "--health-timeout", "5"], "--health-timeout"),
+            (["--tag", "v1.8.347", "--expected-commit", valid_sha, "--host", "pearl", "--release-dir", "/nonexistent/dir"], "--release-dir"),
+        ]
+        for argv, expected_err in bad_invocations:
+            proc = subprocess.run(
+                ["bash", str(DEPLOY_SCRIPT), *argv],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(proc.returncode, 0, msg=f"unexpected pass for {argv!r}")
+            self.assertIn(expected_err, proc.stderr, msg=f"argv={argv!r} stderr={proc.stderr!r}")
+
+    def _build_signed_repo_and_release(self, tmp_path: pathlib.Path, *, non_additive_next: bool = False):
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        _git(repo, "init")
+        _git(repo, "config", "user.email", "test@example.com")
+        _git(repo, "config", "user.name", "Test")
+
+        for rel in (
+            "scripts/ops/deploy-pearl-coordinator.sh",
+            "scripts/ops/coordinator_schema_check.py",
+            "scripts/station-schema-compat.py",
+            "scripts/station-database-schema-fingerprint.py",
+            "scripts/verify-station-runtime-release.sh",
+            "scripts/verify-release-tag-target.sh",
+            "scripts/provider-code-identity.py",
+        ):
+            dst = repo / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(REPO_ROOT / rel, dst)
+
+        priv = tmp_path / "priv.pem"
+        pub = repo / "ops" / "station-updater" / "release-signing-public.pem"
+        pub.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.run(
+            ["openssl", "ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", str(priv)],
+            check=True,
+            capture_output=True,
+        )
+        subprocess.run(
+            ["openssl", "ec", "-in", str(priv), "-pubout", "-out", str(pub)],
+            check=True,
+            capture_output=True,
+        )
+
+        store_path = repo / "coordinator" / "internal" / "store" / "store.go"
+        store_path.parent.mkdir(parents=True, exist_ok=True)
+        store_path.write_text(CoordinatorSchemaCheckTest.BASE_GO, encoding="utf-8")
+        _git(repo, "add", ".")
+        _git(repo, "commit", "-m", "v1.0.0")
+        _git(repo, "tag", "-a", "v1.0.0", "-m", "v1.0.0")
+
+        if non_additive_next:
+            store_path.write_text(
+                CoordinatorSchemaCheckTest.BASE_GO + '\nfunc Bad() { _ = "DROP TABLE accounts" }\n',
+                encoding="utf-8",
+            )
+        else:
+            store_path.write_text(
+                CoordinatorSchemaCheckTest.BASE_GO + '\nfunc Next() { _ = "ALTER TABLE accounts ADD COLUMN label TEXT" }\n',
+                encoding="utf-8",
+            )
+        _git(repo, "add", ".")
+        _git(repo, "commit", "-m", "v1.0.1")
+        _git(repo, "tag", "-a", "v1.0.1", "-m", "v1.0.1")
+        commit_sha = _git(repo, "rev-parse", "v1.0.1^{commit}")
+
+        # Point origin remote at repo itself so verify-release-tag-target works offline.
+        _git(repo, "remote", "add", "origin", str(repo))
+        _git(repo, "fetch", "origin", "--tags")
+
+        bundle_dir = tmp_path / "bundle"
+        bundle_dir.mkdir()
+        assets = {
+            "coordinator-linux-amd64": b"coord-bin",
+            "coordinator-cli-linux-amd64": b"cli-bin",
+            "gateway-linux-amd64": b"gw-bin",
+            "stats-inventory-sync-linux-amd64": b"sis-bin",
+            "stats-billing-mirror-linux-amd64": b"sbm-bin",
+            "stats-hardware-verifier-linux-amd64": b"shv-bin",
+        }
+        shas = {}
+        for name, data in assets.items():
+            (bundle_dir / name).write_bytes(data)
+            shas[name] = hashlib.sha256(data).hexdigest()
+
+        metadata = {
+            "schema_version": 1,
+            "release_lane": "pearl_runtime",
+            "repository": "MalibuAI/malibu-core",
+            "tag": "v1.0.1",
+            "release_version": "1.0.1",
+            "commit": commit_sha,
+            "architecture": "linux-amd64",
+            "components": {
+                "coordinator": {
+                    "asset": "coordinator-linux-amd64",
+                    "sha256": shas["coordinator-linux-amd64"],
+                    "embedded_version": "v1.0.1",
+                },
+                "gateway": {
+                    "asset": "gateway-linux-amd64",
+                    "sha256": shas["gateway-linux-amd64"],
+                    "embedded_version": "v1.0.1",
+                },
+            },
+            "catalog": None,
+            "operator_artifacts": {
+                "coordinator_cli": {
+                    "asset": "coordinator-cli-linux-amd64",
+                    "sha256": shas["coordinator-cli-linux-amd64"],
+                },
+                "stats_inventory_sync": {
+                    "asset": "stats-inventory-sync-linux-amd64",
+                    "sha256": shas["stats-inventory-sync-linux-amd64"],
+                },
+                "stats_billing_mirror": {
+                    "asset": "stats-billing-mirror-linux-amd64",
+                    "sha256": shas["stats-billing-mirror-linux-amd64"],
+                },
+                "stats_hardware_verifier": {
+                    "asset": "stats-hardware-verifier-linux-amd64",
+                    "sha256": shas["stats-hardware-verifier-linux-amd64"],
+                },
+            },
+        }
+        (bundle_dir / "pearl-release.json").write_text(
+            json.dumps(metadata, sort_keys=True, separators=(",", ":")) + "\n",
+            encoding="utf-8",
+        )
+        subprocess.run(
+            ["openssl", "dgst", "-sha256", "-sign", str(priv), "-out", str(bundle_dir / "pearl-release.json.sig"), str(bundle_dir / "pearl-release.json")],
+            check=True,
+            capture_output=True,
+        )
+        chk_lines = [
+            f"{hashlib.sha256((bundle_dir / name).read_bytes()).hexdigest()}  {name}\n"
+            for name in sorted([*assets.keys(), "pearl-release.json", "pearl-release.json.sig"])
+        ]
+        (bundle_dir / "checksums.txt").write_text("".join(chk_lines), encoding="utf-8")
+        subprocess.run(
+            ["openssl", "dgst", "-sha256", "-sign", str(priv), "-out", str(bundle_dir / "checksums.txt.sig"), str(bundle_dir / "checksums.txt")],
+            check=True,
+            capture_output=True,
+        )
+        return repo, bundle_dir, commit_sha, sorted([*assets.keys(), "pearl-release.json", "pearl-release.json.sig", "checksums.txt", "checksums.txt.sig"])
+
+    def test_hermetic_gh_download_with_bound_sidecars_dry_run_and_skip_additive_refusal(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = pathlib.Path(tmp)
+            repo, bundle_dir, commit_sha, asset_names = self._build_signed_repo_and_release(
+                tmp_path, non_additive_next=False
+            )
+            stub_bin = tmp_path / "bin"
+            stub_bin.mkdir()
+
+            release_view = {
+                "tagName": "v1.0.1",
+                "isDraft": False,
+                "isPrerelease": True,
+                "assets": [{"name": n} for n in asset_names],
+            }
+            view_file = tmp_path / "release-view.json"
+            view_file.write_text(json.dumps(release_view), encoding="utf-8")
+
+            _make_exec(
+                stub_bin / "gh",
+                f'''#!/bin/bash
+set -euo pipefail
+if [ "$1" = "release" ] && [ "$2" = "view" ]; then
+  cat "{view_file}"
+  exit 0
+fi
+if [ "$1" = "release" ] && [ "$2" = "download" ]; then
+  dir=""
+  patterns=()
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --dir) dir="$2"; shift 2 ;;
+      --pattern) patterns+=("$2"); shift 2 ;;
+      *) shift ;;
+    esac
+  done
+  for p in "${{patterns[@]}}"; do
+    cp "{bundle_dir}/$p" "$dir/$p"
+  done
+  exit 0
+fi
+exit 1
+''',
+            )
+            _make_exec(
+                stub_bin / "ssh",
+                '''#!/bin/bash
+printf '{"status":"ok","version":"v1.0.0"}\\n'
+''',
+            )
+            _make_exec(stub_bin / "scp", "#!/bin/bash\nexit 0\n")
+
+            env = os.environ.copy()
+            env["PATH"] = f"{stub_bin}:{env.get('PATH', '')}"
+            proc = subprocess.run(
+                [
+                    "bash",
+                    str(repo / "scripts" / "ops" / "deploy-pearl-coordinator.sh"),
+                    "--tag",
+                    "v1.0.1",
+                    "--expected-commit",
+                    commit_sha,
+                    "--host",
+                    "mock-pearl",
+                    "--dry-run",
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr + "\n" + proc.stdout)
+            dry_out = json.loads(proc.stdout)
+            self.assertEqual(dry_out["schema_classification"], "additive")
+            self.assertEqual(dry_out["db_action"], "skip")
+            self.assertEqual(len(dry_out["sidecars"]), 3)
+
+        # Now confirm --db-backup skip-additive STILL refuses non_additive schema changes.
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = pathlib.Path(tmp)
+            repo, bundle_dir, commit_sha, _asset_names = self._build_signed_repo_and_release(
+                tmp_path, non_additive_next=True
+            )
+            stub_bin = tmp_path / "bin"
+            stub_bin.mkdir()
+            _make_exec(
+                stub_bin / "ssh",
+                '''#!/bin/bash
+printf '{"status":"ok","version":"v1.0.0"}\\n'
+''',
+            )
+            _make_exec(stub_bin / "scp", "#!/bin/bash\nexit 0\n")
+            env = os.environ.copy()
+            env["PATH"] = f"{stub_bin}:{env.get('PATH', '')}"
+            proc = subprocess.run(
+                [
+                    "bash",
+                    str(repo / "scripts" / "ops" / "deploy-pearl-coordinator.sh"),
+                    "--tag",
+                    "v1.0.1",
+                    "--expected-commit",
+                    commit_sha,
+                    "--host",
+                    "mock-pearl",
+                    "--release-dir",
+                    str(bundle_dir),
+                    "--db-backup",
+                    "skip-additive",
+                    "--dry-run",
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("refusing to skip DB backup", proc.stderr)
+
+    def test_preflight_rejects_bad_healthz_shape_and_symlink_release_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = pathlib.Path(tmp)
+            repo, bundle_dir, commit_sha, _asset_names = self._build_signed_repo_and_release(
+                tmp_path, non_additive_next=False
+            )
+            stub_bin = tmp_path / "bin"
+            stub_bin.mkdir()
+            # Simulate remote /healthz returning degraded status instead of ok.
+            _make_exec(
+                stub_bin / "ssh",
+                '''#!/bin/bash
+printf 'port 8444 /healthz status is '\''degraded'\'', expected '\''ok'\''\\n' >&2
+exit 1
+''',
+            )
+            _make_exec(stub_bin / "scp", "#!/bin/bash\nexit 0\n")
+            env = os.environ.copy()
+            env["PATH"] = f"{stub_bin}:{env.get('PATH', '')}"
+
+            proc_bad_health = subprocess.run(
+                [
+                    "bash",
+                    str(repo / "scripts" / "ops" / "deploy-pearl-coordinator.sh"),
+                    "--tag",
+                    "v1.0.1",
+                    "--expected-commit",
+                    commit_sha,
+                    "--host",
+                    "mock-pearl",
+                    "--release-dir",
+                    str(bundle_dir),
+                    "--dry-run",
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertNotEqual(proc_bad_health.returncode, 0)
+            self.assertIn("status is degraded", proc_bad_health.stderr)
+
+            # Symlink inside --release-dir must fail closed before verification.
+            sym_dir = tmp_path / "sym-bundle"
+            shutil.copytree(bundle_dir, sym_dir)
+            coord_path = sym_dir / "coordinator-linux-amd64"
+            real_coord = sym_dir / "coordinator-real"
+            coord_path.rename(real_coord)
+            coord_path.symlink_to(real_coord)
+            proc_sym = subprocess.run(
+                [
+                    "bash",
+                    str(repo / "scripts" / "ops" / "deploy-pearl-coordinator.sh"),
+                    "--tag",
+                    "v1.0.1",
+                    "--expected-commit",
+                    commit_sha,
+                    "--host",
+                    "mock-pearl",
+                    "--release-dir",
+                    str(sym_dir),
+                    "--dry-run",
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertNotEqual(proc_sym.returncode, 0)
+            self.assertIn("refusing symlink in --release-dir", proc_sym.stderr)
+
+    def test_wal_backup_immutable_quick_check_and_hardening_guards(self) -> None:
+        sqlite_bin = shutil.which("sqlite3")
+        if sqlite_bin is not None:
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = pathlib.Path(tmp)
+                live_db = tmp_path / "coord.db"
+                bak_db = tmp_path / "coord #1.db.bak"
+                subprocess.run(
+                    [
+                        sqlite_bin,
+                        "-bail",
+                        str(live_db),
+                        "PRAGMA journal_mode=WAL; CREATE TABLE t(x INT); INSERT INTO t VALUES (1); PRAGMA wal_checkpoint(TRUNCATE);",
+                    ],
+                    check=True,
+                    capture_output=True,
+                )
+                shutil.copy2(live_db, bak_db)
+                import urllib.parse
+
+                bak_uri = f"file:{urllib.parse.quote(str(bak_db), safe='/')}?mode=ro&immutable=1"
+                qc = subprocess.run(
+                    [sqlite_bin, "-bail", bak_uri, "PRAGMA quick_check;"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(qc.returncode, 0, msg=qc.stderr)
+                self.assertEqual(qc.stdout.strip(), "ok")
+
+        body = DEPLOY_SCRIPT.read_text(encoding="utf-8")
+        self.assertIn("backup verification failed", body)
+        self.assertIn("os.O_EXCL | os.O_NOFOLLOW", body)
+        self.assertIn("set +e", body)
+        self.assertIn("O_NOFOLLOW", body)
+        self.assertIn("--max-time 5", body)
+        self.assertIn("restore_held_sidecar_units", body)
+        self.assertIn('fields == ["0", "-1", "-1"]', body)
+        self.assertIn('"${db_path}-journal"', body)
+
+
+def _extract_remote_rollout_body(script_text: str) -> str:
+    marker = "ssh \"$host\" 'sudo bash -s --'"
+    idx = script_text.index(marker)
+    heredoc_start = script_text.index("<<'EOF'\n", idx) + len("<<'EOF'\n")
+    heredoc_end = script_text.rindex("\nEOF")
+    return script_text[heredoc_start:heredoc_end] + "\n"
+
+
+class RemoteRolloutExecutionTest(unittest.TestCase):
+    """Execute the remote sudo bash rollout/rollback body against disposable DBs/paths."""
+
+    def _prepare_harness(
+        self,
+        tmp_path: pathlib.Path,
+        *,
+        db_journal_mode: str = "WAL",
+        healthz_fail: bool = False,
+        hold_stats_sidecar: bool = True,
+    ) -> dict[str, object]:
+        root = tmp_path / "root"
+        opt_mp = root / "opt_macprovider"
+        opt_stats = root / "opt_macprovider_stats"
+        var_db = root / "var_lib_macprovider"
+        var_updater = root / "var_lib_updater"
+        etc_mp = root / "etc_macprovider"
+        run_lock = root / "run_lock"
+        stage = tmp_path / "stage"
+        fake_bin = tmp_path / "bin"
+        for d in (opt_mp, opt_stats, var_db, var_updater, etc_mp, run_lock, stage, fake_bin):
+            d.mkdir(parents=True, exist_ok=True)
+
+        real_sqlite = shutil.which("sqlite3")
+        if real_sqlite is None:
+            shim_sqlite = fake_bin / "sqlite3"
+            shim_sqlite.write_text(
+                "#!/usr/bin/env python3\n"
+                "import sqlite3, sys\n"
+                "args = sys.argv[1:]\n"
+                "while args and args[0].startswith('-'):\n"
+                "    f = args.pop(0)\n"
+                "    if f == '-cmd':\n"
+                "        args.pop(0)\n"
+                "target, sql = args[0], args[1]\n"
+                "conn = sqlite3.connect(target, uri=target.startswith('file:'))\n"
+                "rows = conn.execute(sql).fetchall()\n"
+                "conn.close()\n"
+                "for r in rows:\n"
+                "    print('|'.join(str(x) for x in r))\n",
+                encoding="utf-8",
+            )
+            shim_sqlite.chmod(0o755)
+            sqlite_target = str(shim_sqlite)
+        else:
+            sqlite_target = real_sqlite
+
+        # Seed real SQLite DB in either WAL or DELETE mode.
+        db_path = var_db / "coordinator.db"
+        conn = sqlite3.connect(str(db_path))
+        conn.execute(f"PRAGMA journal_mode={db_journal_mode};")
+        conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT);")
+        conn.execute("INSERT INTO items (id, val) VALUES (1, 'before');")
+        conn.commit()
+        conn.close()
+
+        # Config files pointing at sandbox DB path.
+        (opt_mp / "coordinator.yaml").write_text(
+            f"storage:\n  db_path: {db_path}\n", encoding="utf-8"
+        )
+        (etc_mp / "coordinator.pearl-overlays.yaml").write_text("", encoding="utf-8")
+
+        # Initial old binaries (shell scripts returning v1.0.0) & new binaries (v1.0.1).
+        old_coord = opt_mp / "coordinator"
+        old_cli = opt_mp / "coordinator-cli"
+        old_coord.write_text("#!/bin/sh\necho 'v1.0.0'\n", encoding="utf-8")
+        old_cli.write_text("#!/bin/sh\necho 'v1.0.0'\n", encoding="utf-8")
+        old_coord.chmod(0o750)
+        old_cli.chmod(0o750)
+
+        new_coord = stage / "coordinator-linux-amd64"
+        new_cli = stage / "coordinator-cli-linux-amd64"
+        new_coord.write_text("#!/bin/sh\necho 'v1.0.1'\n", encoding="utf-8")
+        new_cli.write_text("#!/bin/sh\necho 'v1.0.1'\n", encoding="utf-8")
+        new_coord.chmod(0o750)
+        new_cli.chmod(0o750)
+
+        old_sidecar = opt_stats / "stats-billing-mirror"
+        old_sidecar.write_text("#!/bin/sh\necho 'sidecar-old'\n", encoding="utf-8")
+        old_sidecar.chmod(0o750)
+        new_sidecar = stage / "stats-billing-mirror-linux-amd64"
+        new_sidecar.write_text("#!/bin/sh\necho 'sidecar-new'\n", encoding="utf-8")
+        new_sidecar.chmod(0o750)
+
+        coord_sha = hashlib.sha256(new_coord.read_bytes()).hexdigest()
+        cli_sha = hashlib.sha256(new_cli.read_bytes()).hexdigest()
+        sidecar_sha = hashlib.sha256(new_sidecar.read_bytes()).hexdigest()
+        sidecar_spec = (
+            f"stats-billing-mirror-linux-amd64:stats-billing-mirror:{sidecar_sha}"
+            if hold_stats_sidecar
+            else ""
+        )
+
+        # Fake systemctl + state tracking.
+        state_file = tmp_path / "systemd_state.json"
+        log_file = tmp_path / "systemd.log"
+        units_init = {
+            "macprovider-coordinator.service": {"active": "active", "enabled": "enabled"},
+            "stats-billing-mirror.timer": {"active": "active", "enabled": "enabled"},
+            "stats-billing-mirror.service": {"active": "inactive", "enabled": "disabled"},
+            "macprovider-archive-rotate.timer": {"active": "active", "enabled": "enabled"},
+            "macprovider-archive-rotate.service": {"active": "inactive", "enabled": "disabled"},
+        }
+        state_file.write_text(json.dumps(units_init), encoding="utf-8")
+
+        (fake_bin / "systemctl").write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, pathlib, sqlite3, sys\n"
+            "state_path = pathlib.Path(os.environ['FAKE_SYSTEMD_STATE'])\n"
+            "log_path = pathlib.Path(os.environ['FAKE_SYSTEMD_LOG'])\n"
+            "state = json.loads(state_path.read_text(encoding='utf-8'))\n"
+            "cmd, unit = sys.argv[1], sys.argv[-1]\n"
+            "if cmd == 'show':\n"
+            "    n = state.setdefault('_nrestarts', 0)\n"
+            "    if os.environ.get('FAKE_CRASHLOOP') == '1' and state.get(unit, {}).get('active') == 'active':\n"
+            "        state['_nrestarts'] = n + 1\n"
+            "    state_path.write_text(json.dumps(state), encoding='utf-8')\n"
+            "    print(state['_nrestarts'])\n"
+            "    sys.exit(0)\n"
+            "with log_path.open('a', encoding='utf-8') as f:\n"
+            "    f.write(f'{cmd} {unit}\\n')\n"
+            "info = state.setdefault(unit, {'active': 'inactive', 'enabled': 'disabled'})\n"
+            "if cmd == 'is-active':\n"
+            "    print(info['active'])\n"
+            "    sys.exit(0 if info['active'] == 'active' else 3)\n"
+            "if cmd == 'is-enabled':\n"
+            "    print(info['enabled'])\n"
+            "    sys.exit(0 if info['enabled'] == 'enabled' else 1)\n"
+            "if cmd == 'stop':\n"
+            "    info['active'] = 'inactive'\n"
+            "elif cmd in ('start', 'restart'):\n"
+            "    info['active'] = 'active'\n"
+            "    if cmd == 'restart' and unit == 'macprovider-coordinator.service':\n"
+            "        mutate_db = os.environ.get('FAKE_MUTATE_DB_ON_RESTART')\n"
+            "        coord_bin = pathlib.Path(os.environ['FAKE_OPT_MP']) / 'coordinator'\n"
+            "        if mutate_db and 'v1.0.1' in coord_bin.read_text(encoding='utf-8'):\n"
+            "            keep = os.environ.get('FAKE_MUTATE_KEEP_STAT') == '1'\n"
+            "            st0 = os.stat(mutate_db)\n"
+            "            conn = sqlite3.connect(mutate_db)\n"
+            "            conn.execute(\"UPDATE items SET val='mutated_by_bad_release' WHERE id=1\")\n"
+            "            conn.commit()\n"
+            "            if keep:\n"
+            "                conn.execute('PRAGMA wal_checkpoint(TRUNCATE)')\n"
+            "            conn.close()\n"
+            "            if keep:\n"
+            "                os.utime(mutate_db, ns=(st0.st_atime_ns, st0.st_mtime_ns))\n"
+            "            corrupt_bak = os.environ.get('FAKE_CORRUPT_BAK_GLOB')\n"
+            "            if corrupt_bak:\n"
+            "                for p in pathlib.Path(corrupt_bak).parent.glob(pathlib.Path(corrupt_bak).name):\n"
+            "                    p.write_bytes(b'not-a-sqlite-db')\n"
+            "elif cmd == 'disable':\n"
+            "    info['enabled'] = 'disabled'\n"
+            "elif cmd == 'enable':\n"
+            "    info['enabled'] = 'enabled'\n"
+            "state_path.write_text(json.dumps(state), encoding='utf-8')\n",
+            encoding="utf-8",
+        )
+        (fake_bin / "journalctl").write_text("#!/bin/sh\necho 'fake journal'\n", encoding="utf-8")
+        (fake_bin / "chown").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        (fake_bin / "systemd-run").write_text(
+            "#!/usr/bin/env python3\n"
+            "import subprocess, sys\n"
+            "args = sys.argv[1:]\n"
+            "while args and args[0].startswith('-'):\n"
+            "    flag = args.pop(0)\n"
+            "    if flag == '-p' and args:\n"
+            "        args.pop(0)\n"
+            "sys.exit(subprocess.run(args, check=False).returncode)\n",
+            encoding="utf-8",
+        )
+        (fake_bin / "install").write_text(
+            "#!/usr/bin/env python3\n"
+            "import shutil, sys\n"
+            "args, mode = sys.argv[1:], None\n"
+            "pos = []\n"
+            "i = 0\n"
+            "while i < len(args):\n"
+            "    if args[i] in ('-o', '-g'):\n"
+            "        i += 2\n"
+            "    elif args[i] == '-m':\n"
+            "        mode = int(args[i + 1], 8)\n"
+            "        i += 2\n"
+            "    else:\n"
+            "        pos.append(args[i])\n"
+            "        i += 1\n"
+            "shutil.copyfile(pos[0], pos[1])\n"
+            "if mode is not None:\n"
+            "    import os; os.chmod(pos[1], mode)\n",
+            encoding="utf-8",
+        )
+        (fake_bin / "stat").write_text(
+            "#!/usr/bin/env python3\n"
+            "import os, stat, sys\n"
+            "assert sys.argv[1] == '-c'\n"
+            "fmt, target = sys.argv[2], sys.argv[3]\n"
+            "st = os.stat(target)\n"
+            "if fmt == '%u:%g':\n"
+            "    print(f'{st.st_uid}:{st.st_gid}')\n"
+            "elif fmt == '%a':\n"
+            "    print(f'{stat.S_IMODE(st.st_mode):o}')\n"
+            "else:\n"
+            "    raise SystemExit(2)\n",
+            encoding="utf-8",
+        )
+        (fake_bin / "curl").write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, os, sys\n"
+            "if os.environ.get('FAKE_HEALTHZ_FAIL') == '1':\n"
+            "    sys.exit(22)\n"
+            "ver = os.environ.get('FAKE_HEALTHZ_VERSION', 'v1.0.1')\n"
+            "print(json.dumps({'status': 'ok', 'version': ver}))\n",
+            encoding="utf-8",
+        )
+        if shutil.which("flock") is None:
+            (fake_bin / "flock").write_text(
+                "#!/usr/bin/env python3\n"
+                "import fcntl, sys\n"
+                "args = sys.argv[1:]\n"
+                "nb = '-n' in args\n"
+                "fd = int(args[-1])\n"
+                "try:\n"
+                "    fcntl.flock(fd, fcntl.LOCK_EX | (fcntl.LOCK_NB if nb else 0))\n"
+                "except BlockingIOError:\n"
+                "    sys.exit(1)\n",
+                encoding="utf-8",
+            )
+        for p in fake_bin.iterdir():
+            p.chmod(0o755)
+
+        raw_remote = _extract_remote_rollout_body(DEPLOY_SCRIPT.read_text(encoding="utf-8"))
+        # Replace longest prefixes first so sandboxed test never touches system directories.
+        uid, gid = os.getuid(), os.getgid()
+        rewritten = (
+            raw_remote.replace("/opt/macprovider-tools/sqlite-3.53.2/bin/sqlite3", sqlite_target)
+            .replace("/opt/macprovider-stats", str(opt_stats))
+            .replace("/opt/macprovider", str(opt_mp))
+            .replace("/var/lib/macprovider", str(var_db))
+            .replace("/var/lib/malibu-station-updater", str(var_updater))
+            .replace("/etc/macprovider", str(etc_mp))
+            .replace("/run/lock", str(run_lock))
+            .replace("meta.st_uid != 0", f"meta.st_uid != {uid}")
+            .replace("meta.st_gid != 0", f"meta.st_gid != {gid}")
+        )
+        remote_script = tmp_path / "remote_rollout.sh"
+        remote_script.write_text(rewritten, encoding="utf-8")
+        remote_script.chmod(0o755)
+
+        env = os.environ.copy()
+        env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+        env["FAKE_SYSTEMD_STATE"] = str(state_file)
+        env["FAKE_SYSTEMD_LOG"] = str(log_file)
+        env["FAKE_OPT_MP"] = str(opt_mp)
+        env["FAKE_HEALTHZ_FAIL"] = "1" if healthz_fail else "0"
+
+        return {
+            "root": root,
+            "opt_mp": opt_mp,
+            "opt_stats": opt_stats,
+            "var_db": var_db,
+            "var_updater": var_updater,
+            "run_lock": run_lock,
+            "stage": stage,
+            "db_path": db_path,
+            "state_file": state_file,
+            "log_file": log_file,
+            "remote_script": remote_script,
+            "coord_sha": coord_sha,
+            "cli_sha": cli_sha,
+            "sidecar_spec": sidecar_spec,
+            "env": env,
+        }
+
+    def _run_remote(
+        self,
+        h: dict[str, object],
+        *,
+        db_action: str = "offline-copy",
+        health_timeout: str = "1",
+        extra_env: dict[str, str] | None = None,
+        allow_config_only: bool = False,
+    ) -> subprocess.CompletedProcess[str]:
+        env = dict(h["env"])  # type: ignore[arg-type]
+        if extra_env:
+            env.update(extra_env)
+        return subprocess.run(
+            [
+                "bash",
+                str(h["remote_script"]),
+                str(h["stage"]),
+                "v1.0.1",
+                "a" * 40,
+                str(h["coord_sha"]),
+                str(h["cli_sha"]),
+                db_action,
+                health_timeout,
+                "v1.0.1",
+                "non_additive",
+                str(h["sidecar_spec"]),
+                "1" if allow_config_only else "0",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def test_offline_copy_healthz_failure_rolls_back_db_binaries_and_units(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            h = self._prepare_harness(pathlib.Path(tmp), db_journal_mode="WAL", healthz_fail=True)
+            db_path = h["db_path"]
+            assert isinstance(db_path, pathlib.Path)
+            # Plant stale -journal too to confirm rollback clears -wal/-shm/-journal.
+            db_path.with_name(db_path.name + "-journal").write_bytes(b"")
+
+            proc = self._run_remote(
+                h,
+                extra_env={"FAKE_MUTATE_DB_ON_RESTART": str(db_path)},
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("failed health check", proc.stderr)
+
+            # Database value was restored from the pre-swap snapshot, and binaries rolled back.
+            conn = sqlite3.connect(str(db_path))
+            val = conn.execute("SELECT val FROM items WHERE id=1").fetchone()[0]
+            conn.close()
+            self.assertEqual(val, "before")
+            self.assertFalse(db_path.with_name(db_path.name + "-journal").exists())
+
+            opt_mp = h["opt_mp"]
+            opt_stats = h["opt_stats"]
+            assert isinstance(opt_mp, pathlib.Path) and isinstance(opt_stats, pathlib.Path)
+            self.assertIn("v1.0.0", (opt_mp / "coordinator").read_text(encoding="utf-8"))
+            self.assertIn("v1.0.0", (opt_mp / "coordinator-cli").read_text(encoding="utf-8"))
+            self.assertIn("sidecar-old", (opt_stats / "stats-billing-mirror").read_text(encoding="utf-8"))
+
+            state = json.loads(pathlib.Path(str(h["state_file"])).read_text(encoding="utf-8"))
+            self.assertEqual(state["stats-billing-mirror.timer"]["enabled"], "enabled")
+            self.assertEqual(state["stats-billing-mirror.timer"]["active"], "active")
+            self.assertEqual(state["macprovider-archive-rotate.timer"]["active"], "active")
+            self.assertEqual(state["macprovider-coordinator.service"]["active"], "active")
+
+    def test_offline_copy_delete_journal_mode_succeeds_and_records_release(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            h = self._prepare_harness(
+                pathlib.Path(tmp),
+                db_journal_mode="DELETE",
+                healthz_fail=False,
+                hold_stats_sidecar=False,
+            )
+            proc = self._run_remote(h)
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+
+            opt_mp = h["opt_mp"]
+            var_updater = h["var_updater"]
+            assert isinstance(opt_mp, pathlib.Path) and isinstance(var_updater, pathlib.Path)
+            self.assertIn("v1.0.1", (opt_mp / "coordinator").read_text(encoding="utf-8"))
+            rec = json.loads((var_updater / "coordinator-only-release.json").read_text(encoding="utf-8"))
+            self.assertEqual(rec["tag"], "v1.0.1")
+            self.assertEqual(rec["db_action"], "offline-copy")
+
+    def test_pricing_txn_markers_refuse_with_exit_75_under_lock(self) -> None:
+        for marker_name in (".pricing-txn", ".pricing-txn.conflict-held.1"):
+            with tempfile.TemporaryDirectory() as tmp:
+                h = self._prepare_harness(pathlib.Path(tmp))
+                opt_mp = h["opt_mp"]
+                assert isinstance(opt_mp, pathlib.Path)
+                (opt_mp / marker_name).write_text("active\n", encoding="utf-8")
+                proc = self._run_remote(h, db_action="skip")
+                self.assertEqual(proc.returncode, 75, msg=proc.stderr)
+                self.assertIn("--recover-pricing-txn", proc.stderr)
+                self.assertEqual(pathlib.Path(str(h["log_file"])).exists(), False)
+                self.assertIn("v1.0.0", (opt_mp / "coordinator").read_text(encoding="utf-8"))
+
+    def test_lock_contender_does_not_delete_staged_new_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            h = self._prepare_harness(pathlib.Path(tmp))
+            opt_mp = h["opt_mp"]
+            run_lock = h["run_lock"]
+            assert isinstance(opt_mp, pathlib.Path) and isinstance(run_lock, pathlib.Path)
+            staged_new = opt_mp / "coordinator.new"
+            staged_new.write_text("in-flight", encoding="utf-8")
+
+            lock_file = run_lock / "malibu-station-updater.lock"
+            fd = os.open(lock_file, os.O_RDWR | os.O_CREAT, 0o600)
+            try:
+                import fcntl
+
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                proc = self._run_remote(h, db_action="skip")
+            finally:
+                os.close(fd)
+
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("could not lock", proc.stderr)
+            self.assertTrue(staged_new.exists())
+
+    def test_corrupt_backup_quick_check_aborts_db_restore_and_keeps_coordinator_stopped(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            h = self._prepare_harness(pathlib.Path(tmp), db_journal_mode="WAL", healthz_fail=True)
+            db_path = h["db_path"]
+            assert isinstance(db_path, pathlib.Path)
+            proc = self._run_remote(
+                h,
+                extra_env={
+                    "FAKE_MUTATE_DB_ON_RESTART": str(db_path),
+                    "FAKE_CORRUPT_BAK_GLOB": f"{db_path}.bak-pre-*",
+                },
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("CRITICAL: DB rollback aborted", proc.stderr)
+            self.assertIn("backup verification failed", proc.stderr)
+            state = json.loads(pathlib.Path(str(h["state_file"])).read_text(encoding="utf-8"))
+            self.assertEqual(state["macprovider-coordinator.service"]["active"], "inactive")
+            # Nothing was renamed into place: the live DB is still the mutated
+            # one, and no staged copy is left behind.
+            conn = sqlite3.connect(str(db_path))
+            val = conn.execute("SELECT val FROM items WHERE id=1").fetchone()[0]
+            conn.close()
+            self.assertEqual(val, "mutated_by_bad_release")
+            self.assertFalse((db_path.parent / (db_path.name + ".restore.tmp")).exists())
+
+    def test_boot_failure_that_quotes_the_flag_error_is_not_treated_as_an_old_binary(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            h = self._prepare_harness(pathlib.Path(tmp), db_journal_mode="WAL", hold_stats_sidecar=False)
+            self._replace_new_coordinator(
+                h,
+                "#!/bin/sh\n"
+                'if [ "$1" = "--validate-boot" ]; then echo "autotune feeds: note flag provided but not defined: -validate-boot" >&2; exit 1; fi\n'
+                'if [ "$1" = "--validate-config" ]; then echo "config: ok"; exit 0; fi\n'
+                "echo 'v1.0.1'\n",
+            )
+            proc = self._run_remote(h, allow_config_only=True)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertNotIn("predates --validate-boot", proc.stderr)
+            self.assertIn("nothing was stopped", proc.stderr)
+
+    def _replace_new_coordinator(self, h: dict[str, object], body: str) -> None:
+        stage = h["stage"]
+        assert isinstance(stage, pathlib.Path)
+        new_coord = stage / "coordinator-linux-amd64"
+        new_coord.write_text(body, encoding="utf-8")
+        new_coord.chmod(0o750)
+        h["coord_sha"] = hashlib.sha256(new_coord.read_bytes()).hexdigest()
+
+    def test_boot_check_failure_aborts_before_anything_is_stopped(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            h = self._prepare_harness(pathlib.Path(tmp), db_journal_mode="WAL")
+            self._replace_new_coordinator(
+                h,
+                "#!/bin/sh\n"
+                'if [ "$1" = "--validate-boot" ]; then echo "autotune feeds: live feed rejected" >&2; exit 1; fi\n'
+                "echo 'v1.0.1'\n",
+            )
+            proc = self._run_remote(h)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("autotune feeds: live feed rejected", proc.stderr)
+            self.assertIn("nothing was stopped", proc.stderr)
+            log = pathlib.Path(str(h["log_file"]))
+            calls = log.read_text(encoding="utf-8") if log.exists() else ""
+            self.assertNotIn("stop macprovider-coordinator.service", calls)
+            opt_mp, var_db = h["opt_mp"], h["var_db"]
+            assert isinstance(opt_mp, pathlib.Path) and isinstance(var_db, pathlib.Path)
+            self.assertIn("v1.0.0", (opt_mp / "coordinator").read_text(encoding="utf-8"))
+            self.assertEqual(list(var_db.glob("*.bak-pre-*")), [])
+
+    def test_binary_without_validate_boot_falls_back_to_validate_config_with_warning(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            h = self._prepare_harness(pathlib.Path(tmp), db_journal_mode="WAL", hold_stats_sidecar=False)
+            self._replace_new_coordinator(
+                h,
+                "#!/bin/sh\n"
+                'if [ "$1" = "--validate-boot" ]; then echo "flag provided but not defined: -validate-boot" >&2; exit 2; fi\n'
+                'if [ "$1" = "--validate-config" ]; then echo "config: ok"; exit 0; fi\n'
+                "echo 'v1.0.1'\n",
+            )
+            refused = self._run_remote(h)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertIn("--allow-config-only-check", refused.stderr)
+            self.assertIn("nothing was stopped", refused.stderr)
+            calls = pathlib.Path(str(h["log_file"])).read_text(encoding="utf-8") if pathlib.Path(str(h["log_file"])).exists() else ""
+            self.assertNotIn("stop macprovider-coordinator.service", calls)
+        with tempfile.TemporaryDirectory() as tmp2:
+            h2 = self._prepare_harness(pathlib.Path(tmp2), db_journal_mode="WAL", hold_stats_sidecar=False)
+            self._replace_new_coordinator(
+                h2,
+                "#!/bin/sh\n"
+                'if [ "$1" = "--validate-boot" ]; then echo "flag provided but not defined: -validate-boot" >&2; exit 2; fi\n'
+                'if [ "$1" = "--validate-config" ]; then echo "config: ok"; exit 0; fi\n'
+                "echo 'v1.0.1'\n",
+            )
+            proc = self._run_remote(h2, allow_config_only=True)
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            self.assertIn("predates --validate-boot", proc.stderr)
+
+    def test_unchanged_database_rollback_skips_quick_check_and_restore(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            h = self._prepare_harness(pathlib.Path(tmp), db_journal_mode="WAL", healthz_fail=True)
+            db_path = h["db_path"]
+            assert isinstance(db_path, pathlib.Path)
+            # A corrupt backup would abort a restore; the fast path must never read it.
+            inode_before = db_path.stat().st_ino
+            proc = self._run_remote(h, extra_env={"FAKE_CORRUPT_BAK_GLOB": f"{db_path}.bak-pre-*"})
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("unchanged since backup; not restored", proc.stderr)
+            self.assertNotIn("backup verification failed", proc.stderr)
+            self.assertEqual(db_path.stat().st_ino, inode_before)
+            self.assertFalse((db_path.parent / (db_path.name + ".restore.tmp")).exists())
+            self.assertNotIn("CRITICAL", proc.stderr)
+            state = json.loads(pathlib.Path(str(h["state_file"])).read_text(encoding="utf-8"))
+            self.assertEqual(state["macprovider-coordinator.service"]["active"], "active")
+            opt_mp = h["opt_mp"]
+            assert isinstance(opt_mp, pathlib.Path)
+            self.assertIn("v1.0.0", (opt_mp / "coordinator").read_text(encoding="utf-8"))
+
+    def test_mutated_database_still_restores_from_backup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            h = self._prepare_harness(pathlib.Path(tmp), db_journal_mode="WAL", healthz_fail=True)
+            db_path = h["db_path"]
+            assert isinstance(db_path, pathlib.Path)
+            proc = self._run_remote(h, extra_env={"FAKE_MUTATE_DB_ON_RESTART": str(db_path)})
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertNotIn("coordinator.db unchanged since backup", proc.stderr)
+            conn = sqlite3.connect(str(db_path))
+            val = conn.execute("SELECT val FROM items WHERE id=1").fetchone()[0]
+            conn.close()
+            self.assertEqual(val, "before")
+
+    def test_db_writer_units_are_quiesced_and_read_only_watchers_are_not(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            h = self._prepare_harness(pathlib.Path(tmp), db_journal_mode="WAL", hold_stats_sidecar=False)
+            state_file = pathlib.Path(str(h["state_file"]))
+            state = json.loads(state_file.read_text(encoding="utf-8"))
+            for unit in ("stats-billing-mirror.timer", "macprovider-monitor.timer", "malibu-kpi-watchdog.timer"):
+                state[unit] = {"active": "active", "enabled": "enabled"}
+            state_file.write_text(json.dumps(state), encoding="utf-8")
+            proc = self._run_remote(h)
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            calls = pathlib.Path(str(h["log_file"])).read_text(encoding="utf-8")
+            self.assertIn("stop stats-billing-mirror.timer", calls)
+            self.assertIn("start stats-billing-mirror.timer", calls)
+            # Read-only watchers (outage alerting) keep running through a deploy.
+            for unit in ("macprovider-monitor.timer", "malibu-kpi-watchdog.timer"):
+                self.assertNotIn(f"stop {unit}", calls)
+            state = json.loads(state_file.read_text(encoding="utf-8"))
+            self.assertEqual(state["stats-billing-mirror.timer"]["active"], "active")
+
+    def test_writer_holding_the_lock_is_waited_for_and_its_commit_is_in_the_backup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            h = self._prepare_harness(pathlib.Path(tmp), db_journal_mode="WAL", hold_stats_sidecar=False)
+            db_path = h["db_path"]
+            assert isinstance(db_path, pathlib.Path)
+            # A writer outside systemd (for example a cron job) commits while the
+            # deploy is running. The copy must either exclude it or include it
+            # whole, never fail the "modified during offline copy" check.
+            writer = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-c",
+                    "import sqlite3, time\n"
+                    "for i in range(40):\n"
+                    "    c = sqlite3.connect(%r, timeout=10)\n"
+                    "    c.execute(\"INSERT INTO items (val) VALUES ('cron')\")\n"
+                    "    c.commit(); c.close(); time.sleep(0.05)\n" % str(db_path),
+                ]
+            )
+            try:
+                proc = self._run_remote(h)
+            finally:
+                writer.wait(timeout=30)
+            self.assertNotIn("modified during offline copy", proc.stderr)
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            baks = list(db_path.parent.glob("coordinator.db.bak-pre-*"))
+            self.assertEqual(len(baks), 1)
+            conn = sqlite3.connect(f"file:{baks[0]}?mode=ro", uri=True)
+            self.assertEqual(conn.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+            conn.close()
+
+    def test_crash_loop_is_detected_without_waiting_for_the_full_health_timeout(self) -> None:
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            h = self._prepare_harness(pathlib.Path(tmp), db_journal_mode="WAL", healthz_fail=True)
+            started = time.monotonic()
+            proc = self._run_remote(h, health_timeout="60", extra_env={"FAKE_CRASHLOOP": "1"})
+            elapsed = time.monotonic() - started
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("crash-looping", proc.stderr)
+            self.assertLess(elapsed, 30, msg=f"waited {elapsed:.1f}s")
+            opt_mp = h["opt_mp"]
+            assert isinstance(opt_mp, pathlib.Path)
+            self.assertIn("v1.0.0", (opt_mp / "coordinator").read_text(encoding="utf-8"))
+
+    def test_restore_never_writes_through_a_planted_restore_tmp_symlink(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            h = self._prepare_harness(pathlib.Path(tmp), db_journal_mode="WAL", healthz_fail=True)
+            db_path = h["db_path"]
+            assert isinstance(db_path, pathlib.Path)
+            victim = pathlib.Path(tmp) / "victim.txt"
+            victim.write_text("untouched", encoding="utf-8")
+            (db_path.parent / (db_path.name + ".restore.tmp")).symlink_to(victim)
+            proc = self._run_remote(h, extra_env={"FAKE_MUTATE_DB_ON_RESTART": str(db_path)})
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertEqual(victim.read_text(encoding="utf-8"), "untouched")
+            conn = sqlite3.connect(str(db_path))
+            val = conn.execute("SELECT val FROM items WHERE id=1").fetchone()[0]
+            conn.close()
+            self.assertEqual(val, "before")
+
+    def test_backup_is_never_written_through_a_symlink(self) -> None:
+        body = DEPLOY_SCRIPT.read_text(encoding="utf-8")
+        self.assertNotIn("shutil.copy2(db, bak)", body)
+        self.assertNotIn('cp -p "$db_bak"', body)
+        self.assertNotIn('chmod 0600 "$db_bak"', body)
+        self.assertNotIn("fix_sidecar_owners", body)
+
+    def test_writer_keeping_its_connection_open_does_not_block_the_copy(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            h = self._prepare_harness(pathlib.Path(tmp), db_journal_mode="WAL", hold_stats_sidecar=False)
+            db_path = h["db_path"]
+            assert isinstance(db_path, pathlib.Path)
+            stop_file = pathlib.Path(tmp) / "stop-writer"
+            writer = subprocess.Popen(
+                [
+                    sys.executable,
+                    "-c",
+                    "import os, sqlite3, time\n"
+                    "c = sqlite3.connect(%r, timeout=10, isolation_level=None)\n"
+                    "while not os.path.exists(%r):\n"
+                    "    c.execute(\"INSERT INTO items (val) VALUES ('hot')\")\n"
+                    "    time.sleep(0.005)\n"
+                    "c.close()\n" % (str(db_path), str(stop_file)),
+                ]
+            )
+            try:
+                proc = self._run_remote(h)
+            finally:
+                stop_file.write_text("x", encoding="utf-8")
+                writer.wait(timeout=30)
+            self.assertNotIn("modified during offline copy", proc.stderr)
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+            baks = list(db_path.parent.glob("coordinator.db.bak-pre-*"))
+            self.assertEqual(len(baks), 1)
+            conn = sqlite3.connect(f"file:{baks[0]}?mode=ro", uri=True)
+            self.assertEqual(conn.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+            conn.close()
+
+    def test_change_hidden_from_inode_size_and_mtime_is_still_restored(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            h = self._prepare_harness(pathlib.Path(tmp), db_journal_mode="WAL", healthz_fail=True)
+            db_path = h["db_path"]
+            assert isinstance(db_path, pathlib.Path)
+            proc = self._run_remote(
+                h,
+                extra_env={"FAKE_MUTATE_DB_ON_RESTART": str(db_path), "FAKE_MUTATE_KEEP_STAT": "1"},
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertNotIn("coordinator.db unchanged since backup", proc.stderr)
+            conn = sqlite3.connect(str(db_path))
+            val = conn.execute("SELECT val FROM items WHERE id=1").fetchone()[0]
+            conn.close()
+            self.assertEqual(val, "before")
+
+
+if __name__ == "__main__":
+    unittest.main()

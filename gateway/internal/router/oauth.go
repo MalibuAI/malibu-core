@@ -18,8 +18,71 @@ import (
 // disclosure and ties the sign-in to the browser tab that started it.
 const consoleSignInURL = "https://malibu.tech/console/?auth=retry"
 
+type oauthFlowConfig struct {
+	provider      string
+	enabled       bool
+	cookieName    string
+	cookiePath    string
+	callbackPath  string
+	allowSeller   bool
+	auditActor    string
+	providerImpl  auth.OAuthProvider
+	authURLFn     func(redirectURI, state string) string
+	scopesValidFn func([]string) bool
+}
+
+func (s *Server) githubOAuthFlow() oauthFlowConfig {
+	return oauthFlowConfig{
+		provider:     "github",
+		enabled:      s.cfg.Auth.GitHubOAuthEnabled,
+		cookieName:   "mp_oauth_session",
+		cookiePath:   "/auth/github",
+		callbackPath: "/auth/github/callback",
+		allowSeller:  true,
+		auditActor:   "github_oauth",
+		providerImpl: s.oauth,
+		authURLFn: func(redirectURI, state string) string {
+			return auth.NewGitHubProvider(s.cfg.Auth.OAuth.GitHub, http.DefaultClient).AuthURL(redirectURI, state)
+		},
+		scopesValidFn: auth.ScopesAllowed,
+	}
+}
+
+func (s *Server) googleOAuthFlow() oauthFlowConfig {
+	return oauthFlowConfig{
+		provider:     "google",
+		enabled:      s.cfg.Auth.GoogleOAuthEnabled,
+		cookieName:   "mp_google_oauth_session",
+		cookiePath:   "/auth/google",
+		callbackPath: "/auth/google/callback",
+		allowSeller:  true,
+		auditActor:   "google_oauth",
+		providerImpl: s.googleOAuth,
+		authURLFn: func(redirectURI, state string) string {
+			return auth.NewGoogleProvider(s.cfg.Auth.OAuth.Google, http.DefaultClient).AuthURL(redirectURI, state)
+		},
+		scopesValidFn: auth.GoogleScopesAllowed,
+	}
+}
+
 func (s *Server) handleGitHubStart(w http.ResponseWriter, r *http.Request) {
-	if !s.cfg.Auth.GitHubOAuthEnabled {
+	s.handleOAuthStart(s.githubOAuthFlow(), w, r)
+}
+
+func (s *Server) handleGitHubCallback(w http.ResponseWriter, r *http.Request) {
+	s.handleOAuthCallback(s.githubOAuthFlow(), w, r)
+}
+
+func (s *Server) handleGoogleStart(w http.ResponseWriter, r *http.Request) {
+	s.handleOAuthStart(s.googleOAuthFlow(), w, r)
+}
+
+func (s *Server) handleGoogleCallback(w http.ResponseWriter, r *http.Request) {
+	s.handleOAuthCallback(s.googleOAuthFlow(), w, r)
+}
+
+func (s *Server) handleOAuthStart(flow oauthFlowConfig, w http.ResponseWriter, r *http.Request) {
+	if !flow.enabled {
 		http.Error(w, "oauth_disabled", http.StatusServiceUnavailable)
 		return
 	}
@@ -29,19 +92,22 @@ func (s *Server) handleGitHubStart(w http.ResponseWriter, r *http.Request) {
 	}
 	redirectURI := r.URL.Query().Get("redirect_uri")
 	if redirectURI == "" {
-		redirectURI = s.cfg.Auth.OAuth.CallbackAllowlist[0]
+		redirectURI = s.defaultCallbackFor(flow.provider, flow.callbackPath)
 	}
-	if !s.callbackAllowed(redirectURI) {
+	if !s.callbackAllowedFor(flow.provider, redirectURI) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "oauth_callback_not_allowed", "OAuth callback URL is not allowed")
 		return
 	}
 	// `?action=mint` opts the flow into issuing a fresh API key for an
 	// existing account on callback. Without this, only a new account gets a key.
+	// `?action=seller_bind` (GitHub only, SPEC-056) proves a fresh GitHub sign-in
+	// for a seller's first payout wallet bind: the callback returns a short-lived
+	// seller bind ticket instead of a key.
 	// The action is bound to the OAuthState row (not a sibling cookie) so it
 	// is single-use, state-linked, and impossible to leak across parallel
 	// flows or stick around after an early callback failure.
 	action := r.URL.Query().Get("action")
-	if action != "" && action != "mint" {
+	if action != "" && action != "mint" && !(flow.allowSeller && action == oauthActionSellerBind) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "oauth_action_unknown", "Unknown OAuth action")
 		return
 	}
@@ -77,14 +143,14 @@ func (s *Server) handleGitHubStart(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	http.SetCookie(w, &http.Cookie{
-		Name: "mp_oauth_session", Value: sessionID, Path: "/auth/github", HttpOnly: true,
+		Name: flow.cookieName, Value: sessionID, Path: flow.cookiePath, HttpOnly: true,
 		SameSite: http.SameSiteLaxMode, Secure: s.secureCookies(), MaxAge: 600,
 	})
-	http.Redirect(w, r, auth.NewGitHubProvider(s.cfg.Auth.OAuth.GitHub, nil).AuthURL(redirectURI, state), http.StatusFound)
+	http.Redirect(w, r, flow.authURLFn(redirectURI, state), http.StatusFound)
 }
 
-func (s *Server) handleGitHubCallback(w http.ResponseWriter, r *http.Request) {
-	if !s.cfg.Auth.GitHubOAuthEnabled {
+func (s *Server) handleOAuthCallback(flow oauthFlowConfig, w http.ResponseWriter, r *http.Request) {
+	if !flow.enabled {
 		http.Error(w, "oauth_disabled", http.StatusServiceUnavailable)
 		return
 	}
@@ -94,13 +160,13 @@ func (s *Server) handleGitHubCallback(w http.ResponseWriter, r *http.Request) {
 	}
 	state := r.URL.Query().Get("state")
 	code := r.URL.Query().Get("code")
-	cookie, err := r.Cookie("mp_oauth_session")
+	cookie, err := r.Cookie(flow.cookieName)
 	if err != nil || state == "" || code == "" {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "oauth_state_invalid", "OAuth state is invalid")
 		return
 	}
 	// ConsumeOAuthState atomically reads + marks-consumed the state row, and
-	// returns the action bound to it at /auth/github/start time. Action lives
+	// returns the action bound to it at /auth/<provider>/start time. Action lives
 	// in the state row exactly so it is single-use and impossible to leak
 	// across browser tabs, stale cookies, or early callback failures.
 	redirectURI, action, returnTo, err := s.store.ConsumeOAuthState(r.Context(), auth.StateHash(state), cookie.Value, s.now())
@@ -108,7 +174,7 @@ func (s *Server) handleGitHubCallback(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "oauth_state_invalid", "OAuth state is invalid")
 		return
 	}
-	if !s.callbackAllowed(redirectURI) {
+	if !s.callbackAllowedFor(flow.provider, redirectURI) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "oauth_callback_not_allowed", "OAuth callback URL is not allowed")
 		return
 	}
@@ -116,16 +182,24 @@ func (s *Server) handleGitHubCallback(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "oauth_return_to_not_allowed", "OAuth return URL is not allowed")
 		return
 	}
-	identity, err := s.oauth.Exchange(r.Context(), code, redirectURI)
-	if errors.Is(err, auth.ErrForbiddenScope) || (err == nil && !auth.ScopesAllowed(identity.Scopes)) {
+	if action != "" && action != "mint" && !(flow.allowSeller && action == oauthActionSellerBind) {
+		s.redirectOAuthReturn(w, r, returnTo, "oauth_action_unknown")
+		return
+	}
+	if flow.providerImpl == nil {
+		s.redirectOAuthReturn(w, r, returnTo, "oauth_exchange_failed")
+		return
+	}
+	identity, err := flow.providerImpl.Exchange(r.Context(), code, redirectURI)
+	if errors.Is(err, auth.ErrForbiddenScope) || (err == nil && !flow.scopesValidFn(identity.Scopes)) {
 		_ = s.store.InsertAuditEvent(r.Context(), storage.AuditEvent{
-			EventID: mustID("audit"), RequestID: requestID(r), Actor: "github_oauth", Type: "oauth_scope_rejected",
+			EventID: mustID("audit"), RequestID: requestID(r), Actor: flow.auditActor, Type: "oauth_scope_rejected",
 			Payload: fmt.Sprintf(`{"scopes":%q}`, strings.Join(identity.Scopes, " ")), CreatedAt: s.now(),
 		})
 		s.redirectOAuthReturn(w, r, returnTo, "oauth_scope_forbidden")
 		return
 	}
-	if err != nil {
+	if err != nil || strings.TrimSpace(identity.ProviderUserID) == "" {
 		s.redirectOAuthReturn(w, r, returnTo, "oauth_exchange_failed")
 		return
 	}
@@ -135,33 +209,67 @@ func (s *Server) handleGitHubCallback(w http.ResponseWriter, r *http.Request) {
 	// it on a JSON error page on the API host.
 	issueKey := false
 	keyAction := ""
-	account, err := s.store.LookupAccountByIdentity(r.Context(), "github", identity.ProviderUserID)
+	isNewAccount := false
+	account, err := s.store.LookupAccountByIdentity(r.Context(), flow.provider, identity.ProviderUserID)
 	if errors.Is(err, storage.ErrNotFound) {
 		var ref *signupRefusal
-		account, ref = s.createSignupAccount(r.Context(), r, identity)
+		account, ref = s.createSignupAccount(r.Context(), r, flow.provider, identity)
 		if ref != nil {
 			s.redirectOAuthReturn(w, r, returnTo, ref.code)
 			return
 		}
 		issueKey = true
+		isNewAccount = true
 	} else if err != nil {
 		s.redirectOAuthReturn(w, r, returnTo, "account_lookup_failed")
 		return
 	} else {
-		// Returning GitHub user: fill a missing verified email (#208).
-		s.backfillIdentityEmail(r.Context(), identity)
+		// Returning OAuth user: fill a missing verified email (#208).
+		s.backfillIdentityEmail(r.Context(), flow.provider, identity)
 		if action == "mint" {
 			issueKey = true
 			keyAction = "mint"
+		}
+	}
+	// The seller bind ticket rides in the URL fragment, which browsers never
+	// send to a server, so it stays out of access logs.
+	// Google accounts require a verified deliverable email (email_verified: true)
+	// before gaining seller scope or a seller_bind ticket (SPEC-056 v0.4.19).
+	googleUnverified := flow.provider == "google" && !auth.DeliverableEmail(identity.Email)
+	var extra, fragment url.Values
+	if flow.allowSeller && action == oauthActionSellerBind {
+		var ticket, code string
+		if googleUnverified {
+			code = "seller_console_auth_required"
+		} else {
+			ticket, code = s.issueSellerBindTicket(r, account.AccountID)
+		}
+		switch {
+		case code != "" && !issueKey:
+			s.redirectOAuthReturn(w, r, returnTo, code)
+			return
+		case code != "": // a new account still gets its first key
+			extra = url.Values{"seller_bind_error": {code}}
+		default:
+			fragment = url.Values{"seller_bind": {ticket}}
+		}
+		if !issueKey {
+			if err := redirectWithParams(w, r, returnTo, nil, fragment); err != nil {
+				s.redirectOAuthReturn(w, r, returnTo, "handoff_failed")
+			}
+			return
 		}
 	}
 	if !issueKey {
 		s.redirectOAuthReturn(w, r, returnTo, "no_key")
 		return
 	}
+	if flow.allowSeller && action != oauthActionSellerBind && !googleUnverified {
+		fragment = s.optionalSellerBindFragment(r, returnTo, account.AccountID)
+	}
 	// The key is created when the console exchanges the handoff, so a failure
 	// here leaves no key behind.
-	if err := s.redirectOAuthHandoff(r.Context(), w, r, returnTo, account.AccountID, keyAction); err != nil {
+	if err := s.redirectOAuthHandoff(r.Context(), w, r, returnTo, account.AccountID, keyAction, isNewAccount, extra, fragment); err != nil {
 		s.redirectOAuthReturn(w, r, returnTo, "handoff_failed")
 	}
 }
@@ -203,7 +311,10 @@ func (s *Server) handleHandoffExchange(w http.ResponseWriter, r *http.Request) {
 		s.attributeReferralBestEffort(r.Context(), handoff.AccountID, req.Ref, req.FirstClickAt, "oauth_handoff")
 	}
 	setNoStoreHeaders(w.Header())
-	writeJSON(w, http.StatusOK, map[string]any{"api_key": apiKey})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"api_key":        apiKey,
+		"is_new_account": handoff.IsNewAccount,
+	})
 }
 
 func (s *Server) recordOAuthKeyMint(r *http.Request, accountID string, key storage.APIKey) {
@@ -266,7 +377,7 @@ func capacityClosedRefusal() *signupRefusal {
 // admitSignup is checkSignup on the shared per-IP bucket (keyless prepaid
 // accounts), writing the refusal.
 func (s *Server) admitSignup(w http.ResponseWriter, ctx context.Context, ip string, now time.Time) error {
-	caps := []storage.IssuanceCap{{Surface: storage.SignupSurfaceShared, Key: signupIPKey(ip), Limit: s.cfg.Quotas.SignupAccountsPerIPPerDay}}
+	caps := []storage.IssuanceCap{{Surface: storage.SignupSurfaceShared, Key: signupIPKey(ip), Limit: s.policy().Quotas.SignupAccountsPerIPPerDay}}
 	if ref := s.checkSignup(ctx, signupRailPrepaid, caps, now); ref != nil {
 		ref.write(w)
 		return ref.err
@@ -285,16 +396,31 @@ type cappedSignupStore interface {
 	CreateSignupAccountCapped(ctx context.Context, windowStart time.Time, caps []storage.IssuanceCap, account storage.Account, identity storage.AccountIdentity, event storage.SignupEvent) error
 }
 
-// createSignupAccount creates a GitHub account against the GitHub rail's
+// createSignupAccount creates an OAuth account against the provider rail's
 // global, per-IP and per-subnet caps. It writes nothing to w; the caller turns a refusal into a
 // redirect back to the console.
-func (s *Server) createSignupAccount(ctx context.Context, r *http.Request, identity auth.OAuthIdentity) (storage.Account, *signupRefusal) {
+func (s *Server) createSignupAccount(ctx context.Context, r *http.Request, provider string, identity auth.OAuthIdentity) (storage.Account, *signupRefusal) {
 	ip, now := s.clientIP(r), s.now()
-	q := s.cfg.Quotas
-	caps := []storage.IssuanceCap{
-		{Surface: storage.SignupSurfaceGitHubGlobal, Key: "all", Limit: q.GitHubSignupGlobalPerDay},
-		{Surface: storage.SignupSurfaceGitHub, Key: signupIPKey(ip), Limit: q.GitHubSignupAccountsPerIPPerDay},
-		{Surface: storage.SignupSurfaceGitHubSubnet, Key: signupSubnetKey(ip), Limit: q.GitHubSignupAccountsPerSubnetPerDay},
+	q := s.policy().Quotas
+	var rail string
+	var caps []storage.IssuanceCap
+	switch provider {
+	case "github":
+		rail = signupRailGitHub
+		caps = []storage.IssuanceCap{
+			{Surface: storage.SignupSurfaceGitHubGlobal, Key: "all", Limit: q.GitHubSignupGlobalPerDay},
+			{Surface: storage.SignupSurfaceGitHub, Key: signupIPKey(ip), Limit: q.GitHubSignupAccountsPerIPPerDay},
+			{Surface: storage.SignupSurfaceGitHubSubnet, Key: signupSubnetKey(ip), Limit: q.GitHubSignupAccountsPerSubnetPerDay},
+		}
+	case "google":
+		rail = signupRailGoogle
+		caps = []storage.IssuanceCap{
+			{Surface: storage.SignupSurfaceGoogleGlobal, Key: "all", Limit: q.GoogleSignupGlobalPerDay},
+			{Surface: storage.SignupSurfaceGoogle, Key: signupIPKey(ip), Limit: q.GoogleSignupAccountsPerIPPerDay},
+			{Surface: storage.SignupSurfaceGoogleSubnet, Key: signupSubnetKey(ip), Limit: q.GoogleSignupAccountsPerSubnetPerDay},
+		}
+	default:
+		return storage.Account{}, &signupRefusal{http.StatusInternalServerError, "server_error", "oauth_provider_unknown", "Unknown OAuth provider", nil}
 	}
 	capped, isCapped := s.store.(cappedSignupStore)
 	if isCapped {
@@ -307,16 +433,16 @@ func (s *Server) createSignupAccount(ctx context.Context, r *http.Request, ident
 		if tier.Tier >= 1 {
 			return storage.Account{}, capacityClosedRefusal()
 		}
-	} else if ref := s.checkSignup(ctx, signupRailGitHub, caps, now); ref != nil {
+	} else if ref := s.checkSignup(ctx, rail, caps, now); ref != nil {
 		return storage.Account{}, ref
 	}
 	accountID := mustID("acct")
 	account := storage.Account{AccountID: accountID, Status: "active", QuotaClass: "default", ConcurrencyClass: "default", CreatedAt: now}
 	acctIdentity := storage.AccountIdentity{
-		AccountID: accountID, Provider: "github", ProviderUserID: identity.ProviderUserID, Email: identity.Email, CreatedAt: now,
+		AccountID: accountID, Provider: provider, ProviderUserID: identity.ProviderUserID, Email: identity.Email, CreatedAt: now,
 	}
 	signupEvent := storage.SignupEvent{
-		EventID: mustID("signup"), AccountID: accountID, ClientIP: ip, Provider: "github", CreatedAt: now,
+		EventID: mustID("signup"), AccountID: accountID, ClientIP: ip, Provider: provider, CreatedAt: now,
 	}
 	createFailed := func(code, msg string, err error) *signupRefusal {
 		return &signupRefusal{http.StatusInternalServerError, "server_error", code, msg, err}
@@ -329,7 +455,7 @@ func (s *Server) createSignupAccount(ctx context.Context, r *http.Request, ident
 		case errors.Is(err, storage.ErrQuotaExceeded):
 			return storage.Account{}, capacityClosedRefusal()
 		case errors.Is(err, storage.ErrRateLimit):
-			s.signupDenials.record(signupRailGitHub, now)
+			s.signupDenials.record(rail, now)
 			return storage.Account{}, &signupRefusal{http.StatusTooManyRequests, "rate_limit_exceeded", "signup_rate_limited", "Signup limit exceeded", err}
 		default:
 			return storage.Account{}, createFailed("account_create_failed", "Could not create account", err)
@@ -365,7 +491,7 @@ func (s *Server) handleDemoSession(w http.ResponseWriter, r *http.Request) {
 	ip := s.clientIP(r)
 	now := s.now()
 	if err := s.store.ReservePublicIssuance(r.Context(), storage.PublicIssuanceReservation{
-		Surface: "demo_session", ClientIP: ip, WindowStart: now.Add(-time.Hour), Limit: s.cfg.Quotas.DemoSessionsPerIPPerHour, CreatedAt: now,
+		Surface: "demo_session", ClientIP: ip, WindowStart: now.Add(-time.Hour), Limit: s.policy().Quotas.DemoSessionsPerIPPerHour, CreatedAt: now,
 	}); err != nil {
 		if errors.Is(err, storage.ErrRateLimit) {
 			writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "demo_session_rate_limited", "Demo session limit exceeded")
@@ -510,28 +636,101 @@ func (s *Server) callbackAllowed(callback string) bool {
 	return false
 }
 
-func (s *Server) redirectOAuthHandoff(ctx context.Context, w http.ResponseWriter, r *http.Request, returnTo, accountID, action string) error {
+func (s *Server) defaultCallbackFor(provider, callbackPath string) string {
+	for _, allowed := range s.cfg.Auth.OAuth.CallbackAllowlist {
+		if u, err := url.Parse(allowed); err == nil && u.Path == callbackPath {
+			return allowed
+		}
+	}
+	if provider == "google" {
+		return ""
+	}
+	if len(s.cfg.Auth.OAuth.CallbackAllowlist) > 0 {
+		return s.cfg.Auth.OAuth.CallbackAllowlist[0]
+	}
+	return ""
+}
+
+func (s *Server) callbackAllowedFor(provider, callback string) bool {
+	if !s.callbackAllowed(callback) {
+		return false
+	}
+	u, err := url.Parse(callback)
+	if err != nil {
+		return false
+	}
+	if provider == "google" {
+		return u.Path == "/auth/google/callback"
+	}
+	return u.Path != "/auth/google/callback"
+}
+
+func (s *Server) redirectOAuthHandoff(ctx context.Context, w http.ResponseWriter, r *http.Request, returnTo, accountID, action string, isNewAccount bool, extra, fragment url.Values) error {
 	token, err := auth.StateToken()
 	if err != nil {
 		return err
 	}
 	now := s.now()
 	if err := s.store.StoreOAuthHandoff(ctx, storage.OAuthHandoff{
-		TokenHash: auth.StateHash(token),
-		AccountID: accountID,
-		Action:    action,
-		CreatedAt: now,
-		ExpiresAt: now.Add(5 * time.Minute),
+		TokenHash:    auth.StateHash(token),
+		AccountID:    accountID,
+		Action:       action,
+		IsNewAccount: isNewAccount,
+		CreatedAt:    now,
+		ExpiresAt:    now.Add(5 * time.Minute),
 	}); err != nil {
 		return err
 	}
+	params := url.Values{"handoff": {token}}
+	for k, v := range extra {
+		params[k] = v
+	}
+	return redirectWithParams(w, r, returnTo, params, fragment)
+}
+
+// oauthReturnParams are the values only the callback may put on return_to;
+// a caller-supplied return_to never carries them through.
+var oauthReturnParams = []string{"handoff", "seller_bind", "seller_bind_error", "error"}
+
+// returnTarget parses an allowlisted return_to and drops any preset
+// oauthReturnParams from its query and fragment.
+func returnTarget(returnTo string) (*url.URL, url.Values, error) {
 	target, err := url.Parse(returnTo)
+	if err != nil {
+		return nil, nil, err
+	}
+	values := target.Query()
+	for _, k := range oauthReturnParams {
+		values.Del(k)
+	}
+	// A preset fragment carrying a callback-owned param is dropped whole;
+	// any other fragment (e.g. hash routing) is kept byte for byte.
+	if frag, err := url.ParseQuery(target.EscapedFragment()); err == nil {
+		for _, k := range oauthReturnParams {
+			if frag.Has(k) {
+				target.Fragment, target.RawFragment = "", ""
+				break
+			}
+		}
+	}
+	return target, values, nil
+}
+
+// redirectWithParams sends the browser to the allowlisted returnTo with
+// one-time secrets: the handoff as a query param, the seller bind ticket in
+// the fragment.
+func redirectWithParams(w http.ResponseWriter, r *http.Request, returnTo string, params, fragment url.Values) error {
+	target, values, err := returnTarget(returnTo)
 	if err != nil {
 		return err
 	}
-	values := target.Query()
-	values.Set("handoff", token)
+	for k, v := range params {
+		values[k] = v
+	}
 	target.RawQuery = values.Encode()
+	if len(fragment) > 0 {
+		target.Fragment, target.RawFragment = fragment.Encode(), ""
+	}
 	// The raw handoff token rides in the redirect URL as a query param, so it
 	// lands in nginx access logs and browser history. Suppress the outbound
 	// referrer from the Malibu callback page so the token does not leak to
@@ -544,12 +743,11 @@ func (s *Server) redirectOAuthHandoff(ctx context.Context, w http.ResponseWriter
 }
 
 func (s *Server) redirectOAuthReturn(w http.ResponseWriter, r *http.Request, returnTo, errCode string) {
-	target, err := url.Parse(returnTo)
+	target, values, err := returnTarget(returnTo)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "oauth_return_to_not_allowed", "OAuth return URL is not allowed")
 		return
 	}
-	values := target.Query()
 	values.Set("error", errCode)
 	target.RawQuery = values.Encode()
 	http.Redirect(w, r, target.String(), http.StatusFound)
@@ -570,7 +768,7 @@ func (s *Server) redirectOAuthReturn(w http.ResponseWriter, r *http.Request, ret
 //     `/console/auth/callback.html/other`.
 func (s *Server) returnToAllowed(returnTo string) bool {
 	target, err := url.Parse(returnTo)
-	if err != nil || target.Scheme == "" || target.Host == "" {
+	if err != nil || target.Scheme == "" || target.Host == "" || target.User != nil {
 		return false
 	}
 	if hasDotSegment(target.Path) || hasDotSegment(target.EscapedPath()) {

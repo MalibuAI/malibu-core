@@ -22,13 +22,30 @@ import (
 const (
 	MediaKindImage = "image"
 	MediaKindVideo = "video"
+	// Voice kinds. Speech (text to speech) is priced per input character;
+	// transcription (speech to text) and realtime voice sessions are priced
+	// per second.
+	MediaKindSpeech        = "speech"
+	MediaKindTranscription = "transcription"
+	MediaKindRealtime      = "realtime"
+
+	// MediaAudioSize is the only size a voice job may name: voice models have
+	// one price each.
+	MediaAudioSize = "standard"
+	// MaxMediaSpeechCharacters bounds one text-to-speech request.
+	MaxMediaSpeechCharacters = 100_000
+	// MaxMediaTranscriptionSeconds bounds the audio of one transcription.
+	MaxMediaTranscriptionSeconds = 6 * 3600
+	// MaxMediaRealtimeSeconds bounds one realtime billing segment. A session
+	// is billed as consecutive segments, each with its own hold.
+	MaxMediaRealtimeSeconds = 3600
 
 	// MaxMediaImagesPerRequest bounds n for one image request.
 	MaxMediaImagesPerRequest = 16
 	// MaxMediaVideoSeconds bounds the duration of one video job.
 	MaxMediaVideoSeconds = 3600
 	// MaxMediaUnitCredits bounds one unit price so units x price can never
-	// overflow int64 (2^40 x 3600 < 2^63). Media prices are final list
+	// overflow int64 (2^40 x 100000 < 2^63). Media prices are final list
 	// credits: rewards.global_multiplier does not apply to them.
 	MaxMediaUnitCredits = int64(1) << 40
 )
@@ -54,9 +71,33 @@ type MediaVideoRate struct {
 
 // MediaRateCardEntry prices one media model. Kind decides which rows apply.
 type MediaRateCardEntry struct {
-	Kind   string           `yaml:"kind" json:"kind"`
-	Images []MediaImageRate `yaml:"images,omitempty" json:"images,omitempty"`
-	Videos []MediaVideoRate `yaml:"videos,omitempty" json:"videos,omitempty"`
+	Kind       string           `yaml:"kind" json:"kind"`
+	CryptoOnly bool             `yaml:"crypto_only,omitempty" json:"crypto_only,omitempty"`
+	Restricted bool             `yaml:"restricted,omitempty" json:"restricted,omitempty"`
+	Images     []MediaImageRate `yaml:"images,omitempty" json:"images,omitempty"`
+	Videos     []MediaVideoRate `yaml:"videos,omitempty" json:"videos,omitempty"`
+	// CreditsPerUnit prices a voice model: per input character for speech,
+	// per second for transcription and realtime.
+	CreditsPerUnit int64 `yaml:"credits_per_unit,omitempty" json:"credits_per_unit,omitempty"`
+}
+
+// IsMediaAudioKind reports a voice kind, priced by credits_per_unit.
+func IsMediaAudioKind(kind string) bool {
+	return MaxMediaAudioUnits(kind) > 0
+}
+
+// MaxMediaAudioUnits is the most units one hold of a voice kind may cover
+// (characters or seconds); 0 for any other kind.
+func MaxMediaAudioUnits(kind string) int64 {
+	switch kind {
+	case MediaKindSpeech:
+		return MaxMediaSpeechCharacters
+	case MediaKindTranscription:
+		return MaxMediaTranscriptionSeconds
+	case MediaKindRealtime:
+		return MaxMediaRealtimeSeconds
+	}
+	return 0
 }
 
 // MediaRateCard maps a lowercase model id to its media prices.
@@ -66,10 +107,11 @@ type MediaRateCard map[string]MediaRateCardEntry
 type MediaPrice struct {
 	Model       string
 	Kind        string
+	CryptoOnly  bool
 	Size        string // image size or video resolution
 	Quality     string // image only
 	MaxDuration int64  // video tier bound (seconds); 0 for images
-	UnitCredits int64  // per image or per second
+	UnitCredits int64  // per image, second or input character
 }
 
 // NormalizeMediaToken lowercases and trims a model, size, quality, or
@@ -88,7 +130,17 @@ func (c MediaRateCard) Validate() error {
 		if model != NormalizeMediaToken(model) || model == "" || model == "default" || len(model) > 256 {
 			return fmt.Errorf("billing.media_rate_card: model key %q must be a lowercase, trimmed, non-default id", model)
 		}
+		if e.CreditsPerUnit != 0 && !IsMediaAudioKind(e.Kind) {
+			return fmt.Errorf("billing.media_rate_card.%s: credits_per_unit prices voice kinds only", model)
+		}
 		switch e.Kind {
+		case MediaKindSpeech, MediaKindTranscription, MediaKindRealtime:
+			if len(e.Images) != 0 || len(e.Videos) != 0 {
+				return fmt.Errorf("billing.media_rate_card.%s: kind %s takes credits_per_unit and no images or videos rows", model, e.Kind)
+			}
+			if e.CreditsPerUnit <= 0 || e.CreditsPerUnit > MaxMediaUnitCredits {
+				return fmt.Errorf("billing.media_rate_card.%s: credits_per_unit must be in [1, %d]", model, MaxMediaUnitCredits)
+			}
 		case MediaKindImage:
 			if len(e.Images) == 0 || len(e.Videos) != 0 {
 				return fmt.Errorf("billing.media_rate_card.%s: kind image needs images rows and no videos rows", model)
@@ -132,7 +184,7 @@ func (c MediaRateCard) Validate() error {
 				return err
 			}
 		default:
-			return fmt.Errorf("billing.media_rate_card.%s: kind must be image or video", model)
+			return fmt.Errorf("billing.media_rate_card.%s: kind must be image, video, speech, transcription or realtime", model)
 		}
 	}
 	return nil
@@ -148,10 +200,20 @@ func (c MediaRateCard) ImagePrice(model, size, quality string) (MediaPrice, bool
 	}
 	for _, r := range e.Images {
 		if r.Size == size && r.Quality == quality && r.CreditsPerImage > 0 {
-			return MediaPrice{Model: model, Kind: MediaKindImage, Size: size, Quality: quality, UnitCredits: r.CreditsPerImage}, true
+			return MediaPrice{Model: model, Kind: MediaKindImage, CryptoOnly: e.CryptoOnly, Size: size, Quality: quality, UnitCredits: r.CreditsPerImage}, true
 		}
 	}
 	return MediaPrice{}, false
+}
+
+// AudioPrice resolves the unit price of a voice model of exactly this kind.
+func (c MediaRateCard) AudioPrice(kind, model string) (MediaPrice, bool) {
+	model = NormalizeMediaToken(model)
+	e, ok := c[model]
+	if !ok || !IsMediaAudioKind(kind) || e.Kind != kind || e.CreditsPerUnit <= 0 {
+		return MediaPrice{}, false
+	}
+	return MediaPrice{Model: model, Kind: kind, CryptoOnly: e.CryptoOnly, Size: MediaAudioSize, UnitCredits: e.CreditsPerUnit}, true
 }
 
 // VideoPrice resolves the per-second price for a model, resolution, and
@@ -176,7 +238,7 @@ func (c MediaRateCard) VideoPrice(model, resolution string, durationSeconds int6
 	if best == nil {
 		return MediaPrice{}, false
 	}
-	return MediaPrice{Model: model, Kind: MediaKindVideo, Size: resolution, MaxDuration: best.MaxDurationSeconds, UnitCredits: best.CreditsPerSecond}, true
+	return MediaPrice{Model: model, Kind: MediaKindVideo, CryptoOnly: e.CryptoOnly, Size: resolution, MaxDuration: best.MaxDurationSeconds, UnitCredits: best.CreditsPerSecond}, true
 }
 
 // Digest is the sha256 of the table's canonical JSON (map keys sorted, rows

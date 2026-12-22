@@ -1,16 +1,16 @@
 # SPEC-040 - Wallet-Native Buyer Sessions
 
-**Version:** 0.1.11
+**Version:** 0.1.12
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/Augustas11/macprovider/issues/930
-Audit history: SPEC audit round 1 found blocking account-binding, replay, settlement-recovery, and product-contract gaps. v0.1.11 (Related: #2552) requires durable wallet replay rows to store per-account keyed HMAC-SHA256 over `raw_body_sha256` (or omit `raw_body_sha256` once verified) rather than persisting unsalted SHA-256 of plaintext request bodies.
+Audit history: v0.1.12 (2026-12-18): account-key usage detail ranges start no earlier than the 35-day `usage_events` retention floor (SPEC-006 §14.3a); an earlier `since_unix` is moved up to the floor and the response's `since_unix` reports the start used, and a range wholly before the floor is `400` `invalid_request`. SPEC audit round 1 found blocking account-binding, replay, settlement-recovery, and product-contract gaps. v0.1.11 (Related: #2552) requires durable wallet replay rows to store per-account keyed HMAC-SHA256 over `raw_body_sha256` (or omit `raw_body_sha256` once verified) rather than persisting unsalted SHA-256 of plaintext request bodies.
 
 ```json
 {
   "spec_id": "SPEC-040",
   "title": "Wallet-Native Buyer Sessions",
-  "version": "0.1.11",
+  "version": "0.1.12",
   "path": "specs/SPEC-040-wallet-native-buyer-sessions.md",
   "status": "draft",
   "owner": "@Augustas11",
@@ -248,7 +248,7 @@ The gateway MUST expose this endpoint matrix:
 
 Demo credentials and operator credentials MUST NOT inspect, list, create, or revoke wallet sessions unless a later SPEC explicitly grants that authority. All management storage queries MUST be account-scoped, and session-bearer self-service MUST reject cross-session IDs.
 
-List responses MUST include session ids, status, expiry, caps, remaining budget, allowed models, created/revoked timestamps, aggregate usage, and a cursor when more rows exist. Status responses MUST include one session's status, expiry, caps, remaining budget, allowed models, created/revoked timestamps, and aggregate usage. Account-key usage detail responses MUST use cursor/limit pagination with a maximum page size no greater than 100 and bounded time ranges; they MUST include request ids, usage event ids when available, quota reservation ids when available, session reservation ids, model, token counts, terminal status, timestamps, and reconciliation status. Session self-usage responses are summary-only in v0.1 and MUST NOT accept pagination query parameters. IDs returned to buyers MUST be opaque and type-scoped; raw database rowids MUST NOT be exposed. `/v1/models` session filtering MUST prune every nested model identifier, alias, supported-model list, catalog disclosure, and metadata field that would reveal a model outside the session's canonical allowlist. Responses MUST NOT expose bearer hashes, raw bearer credentials, wallet private material, raw prompts, raw outputs, provider receipt signatures, or unrelated account sessions.
+List responses MUST include session ids, status, expiry, caps, remaining budget, allowed models, created/revoked timestamps, aggregate usage, and a cursor when more rows exist. Status responses MUST include one session's status, expiry, caps, remaining budget, allowed models, created/revoked timestamps, and aggregate usage. Account-key usage detail responses MUST use cursor/limit pagination with a maximum page size no greater than 100 and bounded time ranges that start no earlier than the `usage_events` retention floor (SPEC-006 §14.3a); they MUST include request ids, usage event ids when available, quota reservation ids when available, session reservation ids, model, token counts, terminal status, timestamps, and reconciliation status. Session self-usage responses are summary-only in v0.1 and MUST NOT accept pagination query parameters. IDs returned to buyers MUST be opaque and type-scoped; raw database rowids MUST NOT be exposed. `/v1/models` session filtering MUST prune every nested model identifier, alias, supported-model list, catalog disclosure, and metadata field that would reveal a model outside the session's canonical allowlist. Responses MUST NOT expose bearer hashes, raw bearer credentials, wallet private material, raw prompts, raw outputs, provider receipt signatures, or unrelated account sessions.
 
 ### SPEC-040-R009 - Error contract, observability, and privacy
 

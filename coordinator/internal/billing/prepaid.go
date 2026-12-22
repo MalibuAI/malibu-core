@@ -32,6 +32,7 @@ CREATE TABLE IF NOT EXISTS prepaid_payments (
 );
 CREATE INDEX IF NOT EXISTS idx_prepaid_payments_pending ON prepaid_payments(checked_at_utc) WHERE status = 'pending';
 CREATE INDEX IF NOT EXISTS idx_prepaid_payments_account ON prepaid_payments(account_id, created_at_utc);
+CREATE INDEX IF NOT EXISTS idx_prepaid_payments_account_credited_closed ON prepaid_payments(account_id, closed_at_utc) WHERE status = 'credited' AND closed_at_utc IS NOT NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_prepaid_payments_direct_tx_hash ON prepaid_payments(tx_hash) WHERE tx_hash <> '' AND nonce LIKE 'tx:%';
 CREATE INDEX IF NOT EXISTS idx_prepaid_payments_tx_hash ON prepaid_payments(tx_hash) WHERE tx_hash <> '';
 CREATE TRIGGER IF NOT EXISTS prepaid_payments_final_update
@@ -217,9 +218,19 @@ func (s *Store) ensurePrepaidTables(ctx context.Context) error {
 	if err := s.ensureCryptoHeadroomTables(ctx); err != nil {
 		return err
 	}
+	// prepaidBalance counts Unlimited Plan fees as spent, so their ledger
+	// must exist with the prepaid tables.
+	if err := s.ensureUnlimitedPlanTables(ctx); err != nil {
+		return err
+	}
 	return s.ensurePrepaidStripeTables(ctx)
 }
 
+// prepaidBalance reads routed and media prepaid spend from the
+// prepaid_ledger_totals counters (SPEC-005 §2.1d item 2), which equal the
+// SUM(gross_credits) and SUM(promo_credits) over the charge ledgers that this
+// query re-summed before; holds and plan fees stay summed (bounded per
+// account).
 func prepaidBalance(ctx context.Context, q allowanceDB, accountID string) (PrepaidBalance, error) {
 	var b PrepaidBalance
 	var disputeFrozen int
@@ -227,13 +238,18 @@ func prepaidBalance(ctx context.Context, q allowanceDB, accountID string) (Prepa
 SELECT COALESCE((SELECT paid_credits FROM prepaid_balances WHERE account_id = ?1), 0),
        COALESCE((SELECT spent_credits FROM prepaid_balances WHERE account_id = ?1), 0)
      + MAX(
-           COALESCE((SELECT SUM(gross_credits) FROM routed_billing_charges WHERE account_id = ?1 AND funding = 'prepaid'), 0)
-         - COALESCE((SELECT SUM(promo_credits) FROM promo_credit_charges WHERE account_id = ?1 AND source_type = 'routed'), 0),
+           COALESCE((SELECT routed_prepaid_gross_credits - routed_promo_credits FROM prepaid_ledger_totals WHERE account_id = ?1), 0),
            0
        )
      + MAX(
-           COALESCE((SELECT SUM(gross_credits) FROM media_billing_charges WHERE account_id = ?1 AND funding = 'prepaid'), 0)
-         - COALESCE((SELECT SUM(promo_credits) FROM promo_credit_charges WHERE account_id = ?1 AND source_type = 'media'), 0),
+           COALESCE((SELECT media_prepaid_gross_credits - media_promo_credits FROM prepaid_ledger_totals WHERE account_id = ?1), 0),
+           0
+       )
+     + MAX(
+           COALESCE((SELECT SUM(price_credits) FROM plan_fee_charges WHERE account_id = ?1 AND funding = 'balance'), 0)
+         - COALESCE((SELECT SUM(r.restore_credits) FROM plan_fee_revocations r
+                      JOIN plan_fee_charges c ON c.id = r.charge_id
+                     WHERE r.account_id = ?1 AND c.funding = 'balance'), 0),
            0
        ),
        COALESCE((SELECT SUM(bound_credits) FROM prepaid_holds WHERE account_id = ?1 AND status <> 'charged'), 0)
@@ -260,7 +276,9 @@ SELECT COALESCE((SELECT paid_credits FROM prepaid_balances WHERE account_id = ?1
        COALESCE((SELECT granted_credits FROM promo_credit_balances WHERE account_id = ?1), 0),
        COALESCE((SELECT spent_credits FROM promo_credit_balances WHERE account_id = ?1), 0),
        COALESCE((SELECT SUM(bound_credits) FROM promo_credit_holds WHERE account_id = ?1 AND status <> 'charged'), 0),
-       COALESCE((SELECT dispute_frozen FROM prepaid_stripe_customers WHERE account_id = ?1), 0),
+       CASE WHEN COALESCE((SELECT dispute_frozen FROM prepaid_stripe_customers WHERE account_id = ?1), 0) <> 0
+              OR EXISTS(SELECT 1 FROM prepaid_stripe_disputes WHERE account_id = ?1 AND status = 'open')
+            THEN 1 ELSE 0 END,
        COALESCE((SELECT clawback_owed_credits FROM prepaid_stripe_customers WHERE account_id = ?1), 0)`,
 		accountID).Scan(
 		&b.PaidCredits, &b.SpentCredits, &b.HeldCredits,
@@ -452,6 +470,7 @@ func (s *Store) AdmitPrepaidForKey(ctx context.Context, accountID, requestID, mo
 		return PrepaidDecision{}, ErrPrepaidInvalid
 	}
 	// Read-only fast path: an account with neither prepaid USDC nor promo credits takes no write lock.
+	// Promo-only accounts still return Short=true (not "unknown") because Fleet is USDC-only (C5).
 	var known int
 	if err := s.db.QueryRowContext(ctx, `
 SELECT EXISTS(SELECT 1 FROM prepaid_balances WHERE account_id = ?1)
@@ -492,9 +511,10 @@ SELECT bound_credits FROM promo_credit_holds
 			balance.PromoHeld -= existingPromoBound
 			bound = 0
 		}
-		fits := boundCredits <= balance.Available() && balance.Available() > 0
-		promoBound := min(boundCredits, balance.PromoAvailable())
-		usdcBound := boundCredits - promoBound
+		// Fleet requests draw strictly from real USDC (promo credits are
+		// ineligible on Fleet so provider payouts can never cash out bonuses).
+		fits := boundCredits <= balance.USDCAvailable() && balance.USDCAvailable() > 0
+		usdcBound := boundCredits
 		switch {
 		case known && !fits:
 			d.Short = true
@@ -506,8 +526,11 @@ SELECT bound_credits FROM promo_credit_holds
 			}
 			// A charge is never undone: a charged hold opens again for new
 			// ledger rows only and adds their charge to the earlier one.
-			if err := upsertPromoHoldTx(ctx, conn, accountID, requestID, "fleet", promoBound, resetUnbilledClosed, now); err != nil {
-				return err
+			// Only clean up any legacy pre-deploy fleet promo hold on reset.
+			if resetUnbilledClosed && existingPromoBound > 0 {
+				if err := upsertPromoHoldTx(ctx, conn, accountID, requestID, "fleet", 0, true, now); err != nil {
+					return err
+				}
 			}
 			d.Held = true
 			_, err = conn.ExecContext(ctx, `
@@ -536,9 +559,6 @@ UPDATE prepaid_holds SET bound_credits = ?1, created_at_utc = ?2, closed_at_utc 
 		}
 		ka, err := prepareKeyAdmissionTx(ctx, conn, accountID, requestID, keyID, model, now)
 		if err != nil {
-			return err
-		}
-		if err := upsertPromoHoldTx(ctx, conn, accountID, requestID, "fleet", promoBound, false, now); err != nil {
 			return err
 		}
 		if _, err := conn.ExecContext(ctx, `

@@ -1,0 +1,673 @@
+package router
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/augstar/macprovider-gateway/internal/config"
+)
+
+const (
+	freeTestPaidModel    = "deepseek-v4.1-flash-1214"
+	freeTestPaidUpstream = "deepseek/deepseek-v4.1-flash-1214"
+	freeTestModel        = "deepseek-v4.1-flash-1214-free"
+)
+
+// freeHarness runs the gateway with the paid model on two legs (a relay leg
+// and a direct leg), a fake relay and a fake coordinator.
+type freeHarness struct {
+	h        http.Handler
+	srv      *Server
+	key      string
+	relayURL string
+
+	mu sync.Mutex
+	// coordinator behaviour for free admits: ok, nosub, limit, unaware,
+	// noconfirm
+	admitMode string
+	admits    []routedBillingAdmitRequest
+	closes    []routedBillingCloseRequest
+	// relay behaviour for the free service: status and Retry-After.
+	relayFreeStatus     int
+	relayFreeRetryAfter string
+	relayModels         []string
+	relayRefs           []string
+	relayClasses        []string
+	directRefs          []string
+	directHits          int
+}
+
+func newFreeHarness(t *testing.T, enabled bool) *freeHarness {
+	t.Helper()
+	e := &freeHarness{admitMode: "ok", relayFreeStatus: http.StatusOK}
+	coordSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/poolz":
+			writeJSON(w, http.StatusOK, map[string]any{"pool": []any{}})
+		case routedBillingAdmitPath:
+			var req routedBillingAdmitRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			e.mu.Lock()
+			e.admits = append(e.admits, req)
+			mode := e.admitMode
+			e.mu.Unlock()
+			resp := routedBillingAdmitResponse{
+				HoldID: "hold-" + req.RequestID, AccountID: req.AccountID, RequestID: req.RequestID,
+				Model: req.Model, Funding: "prepaid", Day: req.Day, BoundCredits: 1000,
+			}
+			if req.FreeAccess {
+				switch mode {
+				case "nosub":
+					writeJSON(w, http.StatusForbidden, map[string]any{"error": map[string]any{"type": "permission_error", "code": "free_access_requires_subscription", "message": "x"}})
+					return
+				case "limit":
+					writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": map[string]any{"type": "rate_limit_exceeded", "code": "free_access_daily_limit", "message": "x"}})
+					return
+				case "unaware":
+					writeJSON(w, http.StatusBadRequest, map[string]any{"error": map[string]any{"type": "invalid_request_error", "code": "invalid_request_body", "message": "x"}})
+					return
+				case "noconfirm":
+				default:
+					resp.BoundCredits, resp.FreeAccessApplied = 0, true
+				}
+			}
+			writeJSON(w, http.StatusOK, resp)
+		case routedBillingClosePath:
+			var req routedBillingCloseRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			e.mu.Lock()
+			e.closes = append(e.closes, req)
+			e.mu.Unlock()
+			writeJSON(w, http.StatusOK, map[string]any{"hold_id": req.HoldID, "gross_credits": 0})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(coordSrv.Close)
+	ok := func(w http.ResponseWriter, model string) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"c1","object":"chat.completion","model":"`+model+`","usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12},"choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`)
+	}
+	relaySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Model string `json:"model"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		e.mu.Lock()
+		e.relayModels = append(e.relayModels, body.Model)
+		e.relayRefs = append(e.relayRefs, r.Header.Get(freeAccessAccountRefHeader))
+		e.relayClasses = append(e.relayClasses, r.Header.Get(trafficClassHeader))
+		status, ra := e.relayFreeStatus, e.relayFreeRetryAfter
+		e.mu.Unlock()
+		if body.Model == freeTestModel && status != http.StatusOK {
+			if ra != "" {
+				w.Header().Set("Retry-After", ra)
+			}
+			writeJSON(w, status, map[string]any{"error": map[string]any{"type": "rate_limit_exceeded", "code": "free_capacity_unavailable", "message": "busy"}})
+			return
+		}
+		ok(w, body.Model)
+	}))
+	t.Cleanup(relaySrv.Close)
+	directSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		e.mu.Lock()
+		e.directHits++
+		e.directRefs = append(e.directRefs, r.Header.Get(freeAccessAccountRefHeader))
+		e.mu.Unlock()
+		ok(w, "direct")
+	}))
+	t.Cleanup(directSrv.Close)
+	e.relayURL = relaySrv.URL + "/_relay/text"
+
+	models := []config.RouterBackendModelConfig{{
+		ID: freeTestPaidModel, UpstreamID: freeTestPaidUpstream, Aliases: []string{"deepseek-v4-1-flash-1214"}, ContextWindow: 128000, MaxOutputTokens: 4096, APIKey: "sk-up",
+		Upstreams: []config.RouterBackendUpstreamConfig{
+			{BaseURL: directSrv.URL, UpstreamID: "direct-1214"},
+			{BaseURL: e.relayURL, UpstreamID: freeTestPaidUpstream},
+		},
+	}}
+	h, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(c *config.Config) {
+		c.Coordinator.BuyerURL = coordSrv.URL
+		c.Coordinator.OperatorURL = coordSrv.URL
+		c.Coordinator.ServiceToken = "svc-tok"
+		c.Settlement.JournalRecoveryGraceSeconds = 10
+		c.Quotas.AccountConcurrency = 8
+		c.RouterBackend = config.RouterBackendConfig{
+			Enabled: true, BaseURL: directSrv.URL, APIKey: "sk-up", TimeoutSeconds: 10,
+			MaxConcurrency: 16, PerModelConcurrency: 8, CacheKeySecret: "free-cache-secret",
+			BreakerFailureThreshold: 2, BreakerCooldownSeconds: 30, RateLimitCooldownSeconds: 30, Models: models,
+			FreeAccess: config.RouterBackendFreeAccessConfig{Enabled: enabled},
+		}
+	}, func(s *Server) { e.srv = s })
+	e.h = h
+	e.key = createAccountAndKey(t, store, cfg, "acct_free")
+	return e
+}
+
+func (e *freeHarness) post(path, body string, headers map[string]string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+e.key)
+	req.Header.Set("Content-Type", "application/json")
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	rec := httptest.NewRecorder()
+	e.h.ServeHTTP(rec, req)
+	return rec
+}
+
+func (e *freeHarness) chat(model string) *httptest.ResponseRecorder {
+	return e.post("/v1/chat/completions", `{"model":"`+model+`","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`, nil)
+}
+
+func (e *freeHarness) snapshot() (admits []routedBillingAdmitRequest, closes []routedBillingCloseRequest, relayModels []string, directHits int) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return append([]routedBillingAdmitRequest(nil), e.admits...), append([]routedBillingCloseRequest(nil), e.closes...), append([]string(nil), e.relayModels...), e.directHits
+}
+
+func freeErrorCode(t *testing.T, rec *httptest.ResponseRecorder) string {
+	t.Helper()
+	var env struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &env)
+	return env.Error.Code
+}
+
+func assertFreeRefusal(t *testing.T, rec *httptest.ResponseRecorder, status int, code string) {
+	t.Helper()
+	if rec.Code != status || freeErrorCode(t, rec) != code {
+		t.Fatalf("want %d %s, got %d %s", status, code, rec.Code, rec.Body.String())
+	}
+	if got := rec.Header().Get(freeAccessPaidAlternativeHeader); got != freeTestPaidModel {
+		t.Fatalf("%s = %q, want %q", freeAccessPaidAlternativeHeader, got, freeTestPaidModel)
+	}
+	if !strings.Contains(rec.Body.String(), freeTestPaidModel+" (paid)") {
+		t.Fatalf("refusal must name the paid model: %s", rec.Body.String())
+	}
+}
+
+func TestFreeAccessServesFreeHoldOnRelayOnlyWithAccountRef(t *testing.T) {
+	e := newFreeHarness(t, true)
+	rec := e.post("/v1/chat/completions", `{"model":"`+freeTestModel+`","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`,
+		map[string]string{freeAccessAccountRefHeader: "far_spoofedspoofedspoofed"})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("free request: %d %s", rec.Code, rec.Body.String())
+	}
+	admits, closes, relayModels, directHits := e.snapshot()
+	if len(admits) != 1 || !admits[0].FreeAccess || admits[0].Model != freeTestModel {
+		t.Fatalf("admit must ask for the free access hold on the free model: %+v", admits)
+	}
+	if len(relayModels) != 1 || relayModels[0] != freeTestModel || directHits != 0 {
+		t.Fatalf("free request must go only to the relay's free service: relay=%v direct=%d", relayModels, directHits)
+	}
+	ref := e.relayRefs[0]
+	if !regexp.MustCompile(`^far_[0-9a-f]{32}$`).MatchString(ref) || strings.Contains(ref, "acct_free") {
+		t.Fatalf("account ref must be opaque far_<hex>, got %q", ref)
+	}
+	if ref != e.srv.routerBackend.freeAccessAccountRef("acct_free") || ref == e.srv.routerBackend.freeAccessAccountRef("acct_other") {
+		t.Fatalf("account ref must be stable per account and differ across accounts")
+	}
+	if len(closes) != 1 || closes[0].UseBound || closes[0].HoldID != "hold-"+admits[0].RequestID {
+		t.Fatalf("the free hold must be closed with usage: %+v", closes)
+	}
+	// A paid request carries no account ref to direct non-relay upstreams,
+	// and never forwards a client-supplied copy.
+	if rec := e.post("/v1/chat/completions", `{"model":"`+freeTestPaidModel+`","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`,
+		map[string]string{freeAccessAccountRefHeader: "far_spoofedspoofedspoofed"}); rec.Code != http.StatusOK {
+		t.Fatalf("paid request: %d %s", rec.Code, rec.Body.String())
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if len(e.directRefs) == 0 {
+		t.Fatalf("expected direct non-relay upstream to be called")
+	}
+	for _, dref := range e.directRefs {
+		if dref != "" {
+			t.Fatalf("non-relay direct upstream must not receive an account ref: %q", dref)
+		}
+	}
+}
+
+func TestFreeAccessEverySpellingIsFreeNeverPaid(t *testing.T) {
+	for _, enabled := range []bool{true, false} {
+		e := newFreeHarness(t, enabled)
+		for _, m := range []string{"malibu/" + freeTestModel, "DeepSeek-V4.1-Flash-1214-FREE", "deepseek/deepseek-v4.1-flash-1214-free", "deepseek-v4-1-flash-1214-free"} {
+			cfg, ok := e.srv.routerBackend.matchModel(m)
+			if !ok || !cfg.FreeAccess || cfg.ID != freeTestModel {
+				t.Fatalf("enabled=%v %q must resolve to the free route, got ok=%v %+v", enabled, m, ok, cfg)
+			}
+			rec := e.chat(m)
+			if enabled && rec.Code != http.StatusOK {
+				t.Fatalf("%q: %d %s", m, rec.Code, rec.Body.String())
+			}
+			if !enabled {
+				assertFreeRefusal(t, rec, http.StatusTooManyRequests, errCodeFreeModelUnavailable)
+			}
+		}
+		admits, _, relayModels, directHits := e.snapshot()
+		for _, a := range admits {
+			if !a.FreeAccess || a.Model != freeTestModel {
+				t.Fatalf("a -free spelling was admitted as %+v", a)
+			}
+		}
+		for _, m := range relayModels {
+			if m != freeTestModel {
+				t.Fatalf("a -free spelling reached the paid service %q", m)
+			}
+		}
+		if directHits != 0 || (!enabled && (len(admits) != 0 || len(relayModels) != 0)) {
+			t.Fatalf("enabled=%v admits=%d relay=%v direct=%d", enabled, len(admits), relayModels, directHits)
+		}
+	}
+	// The paid model and an unrelated -free id are untouched.
+	e := newFreeHarness(t, true)
+	if cfg, ok := e.srv.routerBackend.matchModel(freeTestPaidModel); !ok || cfg.FreeAccess {
+		t.Fatalf("paid model must keep its own route")
+	}
+	if _, _, handled := e.srv.routerBackend.matchFreeAccessModel("other-model-free"); handled {
+		t.Fatalf("an unrelated -free id must not be claimed")
+	}
+}
+
+func TestFreeAccessKillSwitchRefusesWithoutAdmitOrUpstream(t *testing.T) {
+	e := newFreeHarness(t, false)
+	for _, ep := range unlimitedEndpointBodies {
+		rec := e.post(ep.path, ep.body(freeTestModel, "hi"), nil)
+		if rec.Code != http.StatusTooManyRequests {
+			t.Fatalf("%s: %d %s", ep.path, rec.Code, rec.Body.String())
+		}
+		if ra, _ := strconv.Atoi(rec.Header().Get("Retry-After")); ra <= 0 {
+			t.Fatalf("%s: Retry-After = %q", ep.path, rec.Header().Get("Retry-After"))
+		}
+	}
+	assertFreeRefusal(t, e.chat(freeTestModel), http.StatusTooManyRequests, errCodeFreeModelUnavailable)
+	admits, _, relayModels, directHits := e.snapshot()
+	if len(admits) != 0 || len(relayModels) != 0 || directHits != 0 {
+		t.Fatalf("a disabled free model must neither admit nor dispatch: admits=%d relay=%v direct=%d", len(admits), relayModels, directHits)
+	}
+}
+
+func TestFreeAccessCoordinatorRefusals(t *testing.T) {
+	for _, tc := range []struct {
+		mode, code string
+		status     int
+	}{
+		{"nosub", errCodeFreeModelSubscription, http.StatusForbidden},
+		{"limit", errCodeFreeModelDailyLimit, http.StatusTooManyRequests},
+		{"unaware", errCodeFreeModelUnavailable, http.StatusTooManyRequests},
+		{"noconfirm", errCodeFreeModelUnavailable, http.StatusTooManyRequests},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			e := newFreeHarness(t, true)
+			e.admitMode = tc.mode
+			rec := e.chat(freeTestModel)
+			assertFreeRefusal(t, rec, tc.status, tc.code)
+			if tc.mode == "limit" {
+				ra, _ := strconv.Atoi(rec.Header().Get("Retry-After"))
+				if ra <= 0 || ra > 86400 {
+					t.Fatalf("daily limit Retry-After must run to the next UTC day, got %q", rec.Header().Get("Retry-After"))
+				}
+			}
+			_, closes, relayModels, directHits := e.snapshot()
+			if len(relayModels) != 0 || directHits != 0 {
+				t.Fatalf("a refused free request must not dispatch: relay=%v direct=%d", relayModels, directHits)
+			}
+			if tc.mode == "noconfirm" && (len(closes) != 1 || closes[0].SettleReason != "free_access_unconfirmed" || closes[0].UseBound) {
+				t.Fatalf("an unconfirmed free admit must be cancelled at zero: %+v", closes)
+			}
+		})
+	}
+}
+
+func TestFreeAccessRelayRefusalIs429NoFallbackNoBreaker(t *testing.T) {
+	e := newFreeHarness(t, true)
+	e.relayFreeStatus = http.StatusServiceUnavailable
+	for i := range 5 {
+		assertFreeRefusal(t, e.chat(freeTestModel), http.StatusTooManyRequests, errCodeFreeModelUnavailable)
+		_ = i
+	}
+	e.relayFreeStatus, e.relayFreeRetryAfter = http.StatusTooManyRequests, "120"
+	for range 3 {
+		rec := e.chat(freeTestModel)
+		assertFreeRefusal(t, rec, http.StatusTooManyRequests, errCodeFreeModelUnavailable)
+		if got := rec.Header().Get("Retry-After"); got != "120" {
+			t.Fatalf("relay Retry-After must pass through, got %q", got)
+		}
+	}
+	// models[] fallback to the paid model is never taken.
+	rec := e.post("/v1/chat/completions", `{"model":"`+freeTestModel+`","models":["`+freeTestModel+`","`+freeTestPaidModel+`"],"max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`, nil)
+	assertFreeRefusal(t, rec, http.StatusTooManyRequests, errCodeFreeModelUnavailable)
+
+	admits, closes, relayModels, directHits := e.snapshot()
+	for _, m := range relayModels {
+		if m != freeTestModel {
+			t.Fatalf("a free request fell back to %q", m)
+		}
+	}
+	for _, a := range admits {
+		if !a.FreeAccess {
+			t.Fatalf("a free request was admitted as paid: %+v", a)
+		}
+	}
+	if directHits != 0 {
+		t.Fatalf("a free request reached the paid direct leg %d times", directHits)
+	}
+	for _, c := range closes {
+		if c.UseBound || c.PromptTokens != 0 || c.CompletionTokens != 0 {
+			t.Fatalf("a refused free request must close at zero tokens: %+v", c)
+		}
+	}
+	now := time.Now().UTC()
+	if e.srv.routerBackend.breakerOpen(e.relayURL, now) || e.srv.routerBackend.rateLimitCooldownOpen(e.relayURL, now) {
+		t.Fatal("free service refusals must never open the paid relay leg's breaker or cooldown")
+	}
+	// The paid model still uses its relay leg.
+	before := len(relayModels)
+	if rec := e.chat(freeTestPaidModel); rec.Code != http.StatusOK {
+		t.Fatalf("paid request after free refusals: %d %s", rec.Code, rec.Body.String())
+	}
+	_, _, relayModels, directHits = e.snapshot()
+	if len(relayModels)+directHits != before+1 {
+		t.Fatalf("paid request was not served by one leg")
+	}
+}
+
+func TestFreeAccessRelayRequestErrorStaysBuyerError(t *testing.T) {
+	e := newFreeHarness(t, true)
+	e.relayFreeStatus = http.StatusBadRequest
+	rec := e.chat(freeTestModel)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("a relay 400 on the free service must stay a 400, got %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestFreeAccessListedOnlyWhenEnabled(t *testing.T) {
+	list := func(e *freeHarness, isDemo bool) []map[string]any {
+		body := map[string]any{"data": []any{}}
+		e.srv.mergeRouterBackendModels(body, "", isDemo)
+		publishPublicModelIDsWithPolicy(body, &tier1Disclosure{}, nil)
+		var out []map[string]any
+		for _, raw := range body["data"].([]any) {
+			out = append(out, raw.(map[string]any))
+		}
+		return out
+	}
+	find := func(entries []map[string]any, id string) map[string]any {
+		for _, m := range entries {
+			if m["id"] == id {
+				return m
+			}
+		}
+		return nil
+	}
+	on := newFreeHarness(t, true)
+	entries := list(on, false)
+	free := find(entries, freeTestModel)
+	if free == nil {
+		t.Fatalf("enabled free model must be listed: %v", entries)
+	}
+	if aliases, _ := free["aliases"].([]string); len(aliases) != 0 {
+		t.Fatalf("free model must list no aliases, got %v", free["aliases"])
+	}
+	if find(entries, freeTestPaidModel) == nil && find(entries, freeTestPaidUpstream) == nil {
+		t.Fatalf("paid model must stay listed: %v", entries)
+	}
+	if find(list(on, true), freeTestModel) != nil {
+		t.Fatal("demo callers must not see the free model")
+	}
+	if find(list(newFreeHarness(t, false), false), freeTestModel) != nil {
+		t.Fatal("disabled free model must not be listed")
+	}
+}
+
+func TestFreeAccessNeverSellerOrOfflineEligible(t *testing.T) {
+	r := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	admit := routedBillingAdmitResponse{Funding: "prepaid", FreeAccessApplied: true}
+	if sellerRouteEligible(r, config.RouterBackendModelConfig{}, admit, "", false, false, false) {
+		t.Fatal("a free hold must never route to a seller offer")
+	}
+	if sellerRouteEligible(r, config.RouterBackendModelConfig{FreeAccess: true}, routedBillingAdmitResponse{Funding: "prepaid"}, "", false, false, false) {
+		t.Fatal("the free route must never route to a seller offer")
+	}
+	if !routedOfflineFreeSKU(freeTestModel, "") {
+		t.Fatal("the free model must never be admitted offline")
+	}
+}
+
+func TestFreeAccessModelsListOrderSlotsAndDiscovery(t *testing.T) {
+	e := newFreeHarness(t, false)
+	// A paid-first models[] list keeps the paid model; the free id listed
+	// after it is dropped rather than collapsing the request onto free.
+	rec := e.post("/v1/chat/completions", `{"model":"`+freeTestPaidModel+`","models":["`+freeTestPaidModel+`","`+freeTestModel+`"],"max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("paid-first models[] with free access off: %d %s", rec.Code, rec.Body.String())
+	}
+	admits, _, _, _ := e.snapshot()
+	if len(admits) != 1 || admits[0].FreeAccess || admits[0].Model == freeTestModel {
+		t.Fatalf("paid-first list must be served as paid: %+v", admits)
+	}
+	// Free requests share the paid model's per-model slot cap.
+	if got := e.srv.routerBackend.freeAccessSlotModelID(); got != freeTestPaidModel {
+		t.Fatalf("free slot model = %q, want the paid model", got)
+	}
+	// Discovery never lets a -free spelling of the paid model replace it.
+	mgr := e.srv.routerBackend
+	for id, want := range map[string]bool{
+		freeTestModel:                            true,
+		"deepseek/deepseek-v4.1-flash-1214-free": true,
+		"malibu/" + freeTestModel:                true,
+		freeTestPaidModel:                        false,
+		"other-model-free":                       false,
+	} {
+		if got := mgr.isFreeAccessSpelling(id, config.NormalizeModelKey(id)); got != want {
+			t.Fatalf("isFreeAccessSpelling(%q) = %v, want %v", id, got, want)
+		}
+	}
+}
+
+func newRelayFirstHarness(t *testing.T, cacheSecret string, unlimited bool) (*freeHarness, *Server) {
+	t.Helper()
+	e := &freeHarness{admitMode: "ok", relayFreeStatus: http.StatusOK}
+	coordSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/poolz":
+			writeJSON(w, http.StatusOK, map[string]any{"pool": []any{}})
+		case routedBillingAdmitPath:
+			var req routedBillingAdmitRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			resp := routedBillingAdmitResponse{
+				HoldID: "hold-" + req.RequestID, AccountID: req.AccountID, RequestID: req.RequestID,
+				Model: req.Model, Funding: "prepaid", Day: req.Day, BoundCredits: 1000,
+				UnlimitedApplied: unlimited && !req.FreeAccess,
+			}
+			if req.FreeAccess {
+				resp.BoundCredits, resp.FreeAccessApplied = 0, true
+			}
+			writeJSON(w, http.StatusOK, resp)
+		case routedBillingClosePath:
+			var req routedBillingCloseRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			writeJSON(w, http.StatusOK, map[string]any{"hold_id": req.HoldID, "gross_credits": 0})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(coordSrv.Close)
+	ok := func(w http.ResponseWriter, model string) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"c1","object":"chat.completion","model":"`+model+`","usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12},"choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`)
+	}
+	relaySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Model string `json:"model"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		e.mu.Lock()
+		e.relayModels = append(e.relayModels, body.Model)
+		e.relayRefs = append(e.relayRefs, r.Header.Get(freeAccessAccountRefHeader))
+		e.relayClasses = append(e.relayClasses, r.Header.Get(trafficClassHeader))
+		e.mu.Unlock()
+		ok(w, body.Model)
+	}))
+	t.Cleanup(relaySrv.Close)
+	directSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		e.mu.Lock()
+		e.directHits++
+		e.directRefs = append(e.directRefs, r.Header.Get(freeAccessAccountRefHeader))
+		e.mu.Unlock()
+		ok(w, "direct")
+	}))
+	t.Cleanup(directSrv.Close)
+	e.relayURL = relaySrv.URL + "/_relay/text"
+
+	models := []config.RouterBackendModelConfig{{
+		ID: freeTestPaidModel, UpstreamID: freeTestPaidUpstream, ContextWindow: 128000, MaxOutputTokens: 4096, APIKey: "sk-up",
+		Upstreams: []config.RouterBackendUpstreamConfig{
+			{BaseURL: e.relayURL, UpstreamID: freeTestPaidUpstream},
+			{BaseURL: directSrv.URL, UpstreamID: "direct-1214"},
+		},
+	}}
+	h, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(c *config.Config) {
+		c.Coordinator.BuyerURL = coordSrv.URL
+		c.Coordinator.OperatorURL = coordSrv.URL
+		c.Coordinator.ServiceToken = "svc-tok"
+		c.Settlement.JournalRecoveryGraceSeconds = 10
+		c.Quotas.AccountConcurrency = 8
+		c.RouterBackend = config.RouterBackendConfig{
+			Enabled: true, BaseURL: e.relayURL, APIKey: "sk-up", TimeoutSeconds: 10,
+			MaxConcurrency: 16, PerModelConcurrency: 8, CacheKeySecret: cacheSecret,
+			BreakerFailureThreshold: 2, BreakerCooldownSeconds: 30, RateLimitCooldownSeconds: 30, Models: models,
+			FreeAccess: config.RouterBackendFreeAccessConfig{Enabled: true},
+		}
+	}, func(s *Server) { e.srv = s })
+	e.h = h
+	e.key = createAccountAndKey(t, store, cfg, "acct_free")
+	return e, e.srv
+}
+
+func TestRelayAccountRefPaidAndSpoofIgnored(t *testing.T) {
+	e, _ := newRelayFirstHarness(t, "relay-ref-secret", false)
+	want := e.srv.routerBackend.freeAccessAccountRef("acct_free")
+	if !regexp.MustCompile(`^far_[0-9a-f]{32}$`).MatchString(want) {
+		t.Fatalf("unexpected ref format %q", want)
+	}
+	rec := e.post("/v1/chat/completions", `{"model":"`+freeTestPaidModel+`","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`,
+		map[string]string{freeAccessAccountRefHeader: "far_spoofedspoofedspoofed"})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("paid relay request: %d %s", rec.Code, rec.Body.String())
+	}
+	recFree := e.post("/v1/chat/completions", `{"model":"`+freeTestModel+`","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`, nil)
+	if recFree.Code != http.StatusOK {
+		t.Fatalf("free relay request: %d %s", recFree.Code, recFree.Body.String())
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if len(e.relayRefs) != 2 || e.relayRefs[0] != want || e.relayRefs[1] != want {
+		t.Fatalf("paid and free relay requests must share opaque account ref %q, got %v", want, e.relayRefs)
+	}
+	if e.directHits != 0 {
+		t.Fatalf("expected relay-first request not to hit direct upstream")
+	}
+}
+
+func TestRelayAccountRefUnlimitedForwardsBothHeaders(t *testing.T) {
+	e, _ := newRelayFirstHarness(t, "relay-ref-secret", true)
+	want := e.srv.routerBackend.freeAccessAccountRef("acct_free")
+	rec := e.post("/v1/chat/completions", `{"model":"`+freeTestPaidModel+`","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("unlimited relay request: %d %s", rec.Code, rec.Body.String())
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if len(e.relayRefs) != 1 || e.relayRefs[0] != want {
+		t.Fatalf("unlimited relay ref = %v, want [%q]", e.relayRefs, want)
+	}
+	if len(e.relayClasses) != 1 || e.relayClasses[0] != trafficClassUnlimited {
+		t.Fatalf("unlimited relay traffic class = %v, want [%q]", e.relayClasses, trafficClassUnlimited)
+	}
+}
+
+func TestRelayAccountRefEmptySecretPaidSucceedsFreeFailsClosed(t *testing.T) {
+	e, _ := newRelayFirstHarness(t, "relay-ref-secret", false)
+	e.srv.routerBackend.cacheSecret = nil
+	recPaid := e.post("/v1/chat/completions", `{"model":"`+freeTestPaidModel+`","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`,
+		map[string]string{freeAccessAccountRefHeader: "far_spoofedspoofedspoofed"})
+	if recPaid.Code != http.StatusOK {
+		t.Fatalf("paid relay request with empty cacheSecret must succeed: %d %s", recPaid.Code, recPaid.Body.String())
+	}
+	recFree := e.post("/v1/chat/completions", `{"model":"`+freeTestModel+`","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`, nil)
+	if recFree.Code != http.StatusTooManyRequests {
+		t.Fatalf("free relay request with empty cacheSecret must fail closed 429: %d %s", recFree.Code, recFree.Body.String())
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if len(e.relayRefs) != 1 || e.relayRefs[0] != "" {
+		t.Fatalf("paid relay request with empty cacheSecret must send no account ref, got %v", e.relayRefs)
+	}
+}
+
+func TestNewRoutedChatRequestAccountRefRelayOnly(t *testing.T) {
+	ctx := withFreeAccessAccountRef(context.Background(), "far_0123456789abcdef0123456789abcdef")
+	relayReq, err := newRoutedChatRequest(ctx, routedUpstreamTarget{baseURL: "https://relay.example/_relay/text", apiKey: "k"}, []byte(`{}`), false, nil)
+	if err != nil {
+		t.Fatalf("relay req: %v", err)
+	}
+	if got := relayReq.Header.Get(freeAccessAccountRefHeader); got != "far_0123456789abcdef0123456789abcdef" {
+		t.Fatalf("relay req account ref = %q", got)
+	}
+	directReq, err := newRoutedChatRequest(ctx, routedUpstreamTarget{baseURL: "https://direct.example", apiKey: "k"}, []byte(`{}`), false, nil)
+	if err != nil {
+		t.Fatalf("direct req: %v", err)
+	}
+	if got := directReq.Header.Get(freeAccessAccountRefHeader); got != "" {
+		t.Fatalf("direct req must not carry account ref, got %q", got)
+	}
+}
+
+func TestRelayAccountRefSkippedForDemoAndWalletSubjects(t *testing.T) {
+	cases := []struct {
+		name    string
+		subject usageSubject
+	}{
+		{"demo_identity", usageSubject{AccountID: "acct_1", DemoIdentity: "demo-id"}},
+		{"wallet_session", usageSubject{AccountID: "acct_1", WalletSessionID: "ws_1"}},
+		{"demo_prefix", usageSubject{AccountID: "demo:ip123"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e, _ := newRelayFirstHarness(t, "relay-ref-secret", false)
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"`+freeTestPaidModel+`","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`))
+			req.Header.Set(freeAccessAccountRefHeader, "far_spoofedspoofedspoofed")
+			cfg, ok := e.srv.routerBackend.matchModel(freeTestPaidModel)
+			if !ok {
+				t.Fatalf("model missing")
+			}
+			rec := httptest.NewRecorder()
+			chat := chatRequest{Model: freeTestPaidModel, MaxTokens: int64Ptr(64)}
+			_ = e.srv.dispatchRoutedChatWithPolicy(rec, req, cfg, tc.subject, []byte(`{"model":"`+freeTestPaidModel+`","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`), chat, &demandTelemetryState{}, false, false, false, nil, e.srv.policy())
+			e.mu.Lock()
+			refs := append([]string(nil), e.relayRefs...)
+			e.mu.Unlock()
+			for _, ref := range refs {
+				if ref != "" {
+					t.Fatalf("%s must not forward account ref, got %q", tc.name, ref)
+				}
+			}
+		})
+	}
+}
+
+func int64Ptr(v int64) *int64 { return &v }

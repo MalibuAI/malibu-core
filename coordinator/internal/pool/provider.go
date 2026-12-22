@@ -145,6 +145,8 @@ type Provider struct {
 	Hostname                string  `json:"hostname"`
 	ModelID                 string  `json:"model_id"`
 	RuntimeSource           string  `json:"runtime_source,omitempty"` // SPEC-047 v0.1.6 hello adapter (mlx_cache/ollama_loopback); provider assertion, never dereferenced
+	RuntimeOS               string  `json:"runtime_os,omitempty"`
+	RuntimeArch             string  `json:"runtime_arch,omitempty"`
 	FleetCacheProtocol      int     `json:"fleet_cache_protocol,omitempty"`
 	ModelParamsB            float64 `json:"model_params_b"`
 	RAMGB                   int     `json:"ram_gb"`
@@ -733,6 +735,12 @@ type ProviderHardwareCapacity struct {
 	NetworkPowerKW    float64 `json:"network_power_kw,omitempty"`
 	GPUCoresTotal     int     `json:"gpu_cores_total,omitempty"`
 	CPUCoresTotal     int     `json:"cpu_cores_total,omitempty"`
+	GPUVendor         string  `json:"gpu_vendor,omitempty"`
+	GPUModel          string  `json:"gpu_model,omitempty"`
+	GPUVRAMGB         int     `json:"gpu_vram_gb,omitempty"`
+	GPUCount          int     `json:"gpu_count,omitempty"`
+	GPUDriverVersion  string  `json:"gpu_driver_version,omitempty"`
+	CUDAVersion       string  `json:"cuda_version,omitempty"`
 }
 
 const (
@@ -741,6 +749,12 @@ const (
 	MaxProviderHardwareNetworkPowerKW    = 10.0
 	MaxProviderHardwareGPUCoresTotal     = 4_096
 	MaxProviderHardwareCPUCoresTotal     = 1_024
+	MaxProviderHardwareGPUVendorBytes    = 32
+	MaxProviderHardwareGPUModelBytes     = 120
+	MaxProviderHardwareGPUVRAMGB         = 4_096
+	MaxProviderHardwareGPUCount          = 64
+	MaxProviderHardwareGPUDriverBytes    = 64
+	MaxProviderHardwareCUDAVersionBytes  = 32
 )
 
 func cloneProviderHardwareCapacity(in *ProviderHardwareCapacity) *ProviderHardwareCapacity {
@@ -780,8 +794,38 @@ func sanitizeProviderHardwareCapacity(in *ProviderHardwareCapacity) *ProviderHar
 	} else if out.CPUCoresTotal > MaxProviderHardwareCPUCoresTotal {
 		out.CPUCoresTotal = MaxProviderHardwareCPUCoresTotal
 	}
+	out.GPUVendor = strings.ToLower(strings.TrimSpace(out.GPUVendor))
+	switch out.GPUVendor {
+	case "", "apple", "nvidia", "amd", "intel", "unknown":
+	default:
+		out.GPUVendor = ""
+	}
+	out.GPUModel = strings.TrimSpace(out.GPUModel)
+	if len([]byte(out.GPUModel)) > MaxProviderHardwareGPUModelBytes {
+		out.GPUModel = truncateUTF8Bytes(out.GPUModel, MaxProviderHardwareGPUModelBytes)
+	}
+	if out.GPUVRAMGB < 0 {
+		out.GPUVRAMGB = 0
+	} else if out.GPUVRAMGB > MaxProviderHardwareGPUVRAMGB {
+		out.GPUVRAMGB = MaxProviderHardwareGPUVRAMGB
+	}
+	if out.GPUCount < 0 {
+		out.GPUCount = 0
+	} else if out.GPUCount > MaxProviderHardwareGPUCount {
+		out.GPUCount = MaxProviderHardwareGPUCount
+	}
+	out.GPUDriverVersion = strings.TrimSpace(out.GPUDriverVersion)
+	if len([]byte(out.GPUDriverVersion)) > MaxProviderHardwareGPUDriverBytes {
+		out.GPUDriverVersion = truncateUTF8Bytes(out.GPUDriverVersion, MaxProviderHardwareGPUDriverBytes)
+	}
+	out.CUDAVersion = strings.TrimSpace(out.CUDAVersion)
+	if len([]byte(out.CUDAVersion)) > MaxProviderHardwareCUDAVersionBytes {
+		out.CUDAVersion = truncateUTF8Bytes(out.CUDAVersion, MaxProviderHardwareCUDAVersionBytes)
+	}
 	if out.Chip == "" && out.BandwidthGBPerSec == 0 && out.NetworkPowerKW == 0 &&
-		out.GPUCoresTotal == 0 && out.CPUCoresTotal == 0 {
+		out.GPUCoresTotal == 0 && out.CPUCoresTotal == 0 &&
+		out.GPUVendor == "" && out.GPUModel == "" && out.GPUVRAMGB == 0 &&
+		out.GPUCount == 0 && out.GPUDriverVersion == "" && out.CUDAVersion == "" {
 		return nil
 	}
 	return &out
@@ -1010,22 +1054,46 @@ func (p Provider) shardMemberAdmissible() bool {
 	return (p.State == StateReady || p.State == StateBusy) && !p.capacitySafetyHold
 }
 
+// IsVerifiedNVIDIALoopbackRuntimeSource delegates to modelidentity (ADR-002).
+func IsVerifiedNVIDIALoopbackRuntimeSource(runtimeSource string) bool {
+	return modelidentity.IsVerifiedNVIDIALoopbackRuntimeSource(runtimeSource)
+}
+
+// VerifiedNVIDIALoopbackRuntimeAllowsAlgorithm delegates to modelidentity (ADR-002).
+func VerifiedNVIDIALoopbackRuntimeAllowsAlgorithm(runtimeSource, algorithm string) bool {
+	return modelidentity.VerifiedNVIDIALoopbackRuntimeAllowsAlgorithm(runtimeSource, algorithm)
+}
+
 // VerifiedNVIDIALoopbackIdentityValid checks that a VerifiedNVIDIALoopback
-// session currently holds a verified catalog GGUF artifact identity under
-// llamacpp_loopback.
+// session currently holds a verified catalog artifact identity matching its
+// runtime source (GGUF/split-GGUF for llamacpp_loopback; SafetensorsManifestV1
+// for vllm_loopback / sglang_loopback) with a positive artifact MinRAMGB.
 func (p Provider) VerifiedNVIDIALoopbackIdentityValid() bool {
+	alg := strings.TrimSpace(p.ModelHashAlgorithm)
 	if !p.VerifiedNVIDIALoopback ||
-		p.RuntimeSource != "llamacpp_loopback" ||
-		strings.TrimSpace(p.ModelHashAlgorithm) != modelidentity.GGUFFileV1 ||
+		!IsVerifiedNVIDIALoopbackRuntimeSource(p.RuntimeSource) ||
+		!VerifiedNVIDIALoopbackRuntimeAllowsAlgorithm(p.RuntimeSource, alg) ||
 		p.HashStatus != HashStatusVerified ||
 		p.ArtifactIdentity == nil {
 		return false
 	}
 	m := p.ArtifactIdentity.Member
-	return m.HashAlgorithm == modelidentity.GGUFFileV1 &&
+	return m.HashAlgorithm == alg &&
 		strings.EqualFold(strings.TrimSpace(p.ModelHash), strings.TrimSpace(m.Hash)) &&
 		m.RuntimeStatus == "recommendable" &&
-		m.AllowsRuntimeSource("llamacpp_loopback")
+		m.MinRAMGB > 0 &&
+		m.AllowsRuntimeSource(strings.TrimSpace(p.RuntimeSource))
+}
+
+// VerifiedNVIDIALoopbackArtifactMinRAMGB returns the verified artifact's own
+// minimum memory requirement in GB for a VerifiedNVIDIALoopback session,
+// failing closed (0, false) if the artifact identity is missing, invalid, or
+// lacks a positive MinRAMGB.
+func (p Provider) VerifiedNVIDIALoopbackArtifactMinRAMGB() (int, bool) {
+	if !p.VerifiedNVIDIALoopbackIdentityValid() {
+		return 0, false
+	}
+	return p.ArtifactIdentity.Member.MinRAMGB, true
 }
 
 // PoolExternalRuntimeRoutingEligible is RoutingEligible without the SPEC-032
@@ -4128,13 +4196,27 @@ func (r *Registry) Conn(providerID, assignedID string) (net.Conn, error) {
 // provider cannot report slot counts above its own admitted capacity (#764
 // audit R1, security lane).
 func (r *Registry) CurrentMaxConcurrency(providerID string) (int, bool) {
+	maxConc, _, _, _, ok := r.CurrentCapacityContext(providerID)
+	return maxConc, ok
+}
+
+// CurrentCapacityContext atomically returns the live (already ingest-clamped)
+// max_concurrency, runtime_source, admission_sandboxed flag, and whether the
+// provider's runtime/trust tier is coordinator-verified so state_update slot
+// clamping evaluates the runtime-specific ceiling consistently without
+// allowing unverified or sandboxed sessions to bypass the global ceiling.
+func (r *Registry) CurrentCapacityContext(providerID string) (int, string, bool, bool, bool) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	p := r.providers[providerID]
 	if p == nil {
-		return 0, false
+		return 0, "", false, false, false
 	}
-	return p.MaxConcurrency, true
+	// ModelAdmissionPoolID is never populated from hello; it is assigned solely
+	// by coordinator-verified signed pool manifest binding (SPEC-047-R011,
+	// enforcing manifest runtime_allowlist and artifact hash).
+	runtimeVerified := p.VerifiedNVIDIALoopback || p.ModelAdmissionPoolID != ""
+	return p.MaxConcurrency, p.RuntimeSource, p.AdmissionSandboxed, runtimeVerified, true
 }
 
 func (r *Registry) Snapshot() []Provider {

@@ -127,7 +127,7 @@ func TestModelsListsRoutedImageAndVideoModels(t *testing.T) {
 		}
 	}
 	noEdits := byID["test/no-edits"]
-	if noEdits == nil || noEdits["owned_by"] != "macprovider" {
+	if noEdits == nil || noEdits["owned_by"] != "malibu" {
 		t.Fatalf("second image model = %#v", noEdits)
 	}
 	if caps, _ := noEdits["capabilities"].(map[string]any); caps["edits"] != false || caps["max_images"] != float64(1) {
@@ -283,4 +283,40 @@ func TestModelsMediaPoolIDIsNeverListed(t *testing.T) {
 	if modelsByID(body)["pool/media-test"] != nil {
 		t.Fatalf("pool id listed as a media model: %s", raw)
 	}
+}
+
+func TestModelsRestrictedMediaVisibleOnlyToAllowedAccount(t *testing.T) {
+	h, otherKey, _, mint := newMediaModelsHarness(t, func(c *config.Config) {
+		c.RouterBackend.ImageModels = append(c.RouterBackend.ImageModels,
+			config.RouterBackendImageModelConfig{
+				ID: "partner/uncensored-img", UpstreamID: "up-partner-img",
+				Aliases: []string{"partner-img-alias"}, Sizes: []string{"1024x1024"}, Qualities: []string{"standard"}, MaxImages: 1,
+				AllowedAccounts: []string{"acct-partner"},
+			},
+		)
+		c.RouterBackend.VideoModels = append(c.RouterBackend.VideoModels,
+			config.RouterBackendVideoModelConfig{
+				ID: "partner/uncensored-vid", UpstreamID: "up-partner-vid",
+				Sizes: []string{"1280x720"}, Seconds: []int{5},
+				AllowedAccounts: []string{"acct-partner"},
+			},
+		)
+	})
+	// Unauthenticated public /v1/models must never list restricted models.
+	_, pubRaw := getModels(t, h, "")
+	if strings.Contains(pubRaw, "partner/uncensored-img") || strings.Contains(pubRaw, "partner/uncensored-vid") || strings.Contains(pubRaw, "partner-img-alias") {
+		t.Fatalf("public /v1/models leaked restricted partner models: %s", pubRaw)
+	}
+	// Another authenticated account must not see restricted models.
+	_, otherRaw := getModels(t, h, otherKey)
+	if strings.Contains(otherRaw, "partner/uncensored-img") || strings.Contains(otherRaw, "partner/uncensored-vid") {
+		t.Fatalf("non-allowlisted account saw restricted partner models: %s", otherRaw)
+	}
+	// Allowlisted partner account sees both public and its own restricted models.
+	partnerBody, partnerRaw := getModels(t, h, mint("acct-partner"))
+	byID := modelsByID(partnerBody)
+	if byID["partner/uncensored-img"] == nil || byID["partner/uncensored-vid"] == nil || byID["test/image-model"] == nil {
+		t.Fatalf("allowlisted account missing expected models: %s", partnerRaw)
+	}
+	assertNoMediaLeak(t, partnerRaw)
 }

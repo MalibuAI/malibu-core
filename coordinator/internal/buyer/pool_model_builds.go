@@ -72,11 +72,13 @@ func (s *Server) resolvePoolModelBuild(ctx context.Context, headers http.Header,
 	}
 	providers := s.pool.Snapshot()
 	promptTokens, probed := routingRequestPromptTokenEstimate(req.raw, req.hasVision), requiredProbedParams(req)
+	requiredTokens := addContextTokens(promptTokens, effectiveRequestMaxTokens(req, headers))
+	requiresReasoning := requestRequiresReasoningEffort(req)
 	members := make([][]pool.Provider, len(builds))
 	for i, entry := range builds {
 		view := poolModelListingView(req.poolSnapshot, entry)
 		for _, p := range providers {
-			if poolBinaryFloorMet(p.BinaryVersion, req.poolSnapshot.MinBinaryVersion) && s.poolModelListedMember(ctx, p, view) && s.canServeBuild(p, req, promptTokens, probed) {
+			if poolBinaryFloorMet(p.BinaryVersion, req.poolSnapshot.MinBinaryVersion) && s.poolModelListedMember(ctx, p, view) && s.canServeBuildWithReasoning(p, req, requiredTokens, probed, requiresReasoning) {
 				members[i] = append(members[i], p)
 			}
 		}
@@ -85,11 +87,19 @@ func (s *Server) resolvePoolModelBuild(ctx context.Context, headers http.Header,
 }
 
 // canServeBuild reports whether a member of a build can serve this request.
-func (s *Server) canServeBuild(p pool.Provider, req chatRequest, promptTokens int, probed []string) bool {
-	return p.MaxContextTokens >= promptTokens && providerSupportsToolSelection(p, req.toolSelection) &&
+// requiredTokens is the total context budget (prompt estimate + clamped
+// effectiveMaxTokens when explicitly requested).
+func (s *Server) canServeBuild(p pool.Provider, req chatRequest, requiredTokens int, probed []string) bool {
+	return s.canServeBuildWithReasoning(p, req, requiredTokens, probed, requestRequiresReasoningEffort(req))
+}
+
+func (s *Server) canServeBuildWithReasoning(p pool.Provider, req chatRequest, requiredTokens int, probed []string, requiresReasoning bool) bool {
+	return p.MaxContextTokens >= requiredTokens && providerSupportsToolSelection(p, req.toolSelection) &&
 		p.SupportsAllProbedParams(p.ModelID, probed) &&
 		(!req.hasVision || s.providerSupportsVision(p)) &&
-		(!req.multiTurnToolHistory || providerToolGrammarEligible(p))
+		(!req.multiTurnToolHistory || providerToolGrammarEligible(p)) &&
+		(!req.structuredOutput || providerSupportsResponseFormat(p)) &&
+		(!requiresReasoning || providerSupportsReasoningEffort(p))
 }
 
 // pickBuild returns the index of the build to use, given the members that can

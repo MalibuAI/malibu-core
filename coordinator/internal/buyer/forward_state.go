@@ -84,6 +84,9 @@ type forwardState struct {
 	// provider may end in tool_calls_dropped (SPEC-018 §3.1.1).
 	toolCallsDroppedAccepted bool
 	hasVision                bool
+	structuredOutput         bool
+	requiresReasoningEffort  bool
+	effectiveMaxTokens       int
 	// poolRequiresSettlementEnforce is captured from the selected pool
 	// snapshot. It is re-checked at the dispatch boundary so a coordinator
 	// settlement-mode hot reload cannot downgrade an enforce-required pool

@@ -345,7 +345,7 @@ func (r RouteSnapshot) validatePoolManifestSource() error {
 	if r.PoolGeneration == 0 || r.PoolGeneration > math.MaxInt64 {
 		return fmt.Errorf("route snapshot pool_manifest source requires pool_generation")
 	}
-	if r.ExpectedCatalogModelHashAlgorithm != modelidentity.GGUFFileV1 && r.ExpectedCatalogModelHashAlgorithm != modelidentity.SnapshotManifestV1 {
+	if !modelidentity.CanonicalAlgorithm(r.ExpectedCatalogModelHashAlgorithm) {
 		return fmt.Errorf("route snapshot pool_manifest source requires an exact artifact algorithm")
 	}
 	if r.PoolModelPromptRatePerMtok < 0 || r.PoolModelPromptCacheHitRatePerMtok < 0 || r.PoolModelCompletionRatePerMtok < 0 ||
@@ -849,10 +849,15 @@ func (s *Store) MirrorRouteSnapshotForAttempt(ctx context.Context, id Settlement
 	if err := s.insertPersistedRouteSnapshot(ctx, row); err != nil {
 		return err
 	}
+	// The mirrored_at_utc IS NULL guard keeps a repeat call (receipt retry,
+	// sweeper racing the hot path) from rewriting an already-mirrored row:
+	// with zero matching rows SQLite dirties no page, so no WAL frame or
+	// fsync is spent. The first mirror timestamp is preserved either way.
 	_, err = journalDB.ExecContext(ctx, `
 UPDATE settlement_route_snapshot_journal
-   SET mirrored_at_utc = COALESCE(mirrored_at_utc, strftime('%Y-%m-%dT%H:%M:%fZ','now'))
- WHERE account_scope = ? AND request_id = ? AND attempt_n = ? AND provider_id = ?`,
+   SET mirrored_at_utc = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+ WHERE account_scope = ? AND request_id = ? AND attempt_n = ? AND provider_id = ?
+   AND mirrored_at_utc IS NULL`,
 		id.AccountScope, id.RequestID, id.AttemptN, id.ProviderID)
 	return err
 }

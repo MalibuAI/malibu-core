@@ -78,7 +78,7 @@ func TestCreditTronDeposit_IdempotentAndConcurrent(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_, cErr := store.CreditTronDeposit(ctx, "acct_tron_1", "TSender111111111111111111111111111", addr.TronAddress, txid, amount, 68000000, now)
+			_, cErr := store.CreditTronDeposit(ctx, "acct_tron_1", "TSender111111111111111111111111111", addr.TronAddress, txid, amount, 68000000, now.UnixMilli(), now)
 			if cErr == nil {
 				succeeded.Add(1)
 			} else if errors.Is(cErr, ErrDepositTxAlreadyUsed) {
@@ -107,7 +107,7 @@ func TestCreditTronDeposit_IdempotentAndConcurrent(t *testing.T) {
 	}
 
 	// Wrong recipient address for account is rejected.
-	if _, err := store.CreditTronDeposit(ctx, "acct_tron_1", "TSender", "TWrongAddress", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", amount, 68000001, now); !errors.Is(err, ErrTronAddressMismatch) {
+	if _, err := store.CreditTronDeposit(ctx, "acct_tron_1", "TSender", "TWrongAddress", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", amount, 68000001, now.UnixMilli(), now); !errors.Is(err, ErrTronAddressMismatch) {
 		t.Fatalf("wrong address err = %v, want ErrTronAddressMismatch", err)
 	}
 }
@@ -138,7 +138,7 @@ func TestCreditTronDeposit_AffiliateBonusAndPlanUnlock(t *testing.T) {
 		t.Fatalf("GetOrCreateTronDepositAddress: %v", err)
 	}
 
-	bonus, err := store.CreditTronDeposit(ctx, "acct_buyer", "TSender111111111111111111111111111", addr.TronAddress, "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210", 20_000_000, 68000010, now)
+	bonus, err := store.CreditTronDeposit(ctx, "acct_buyer", "TSender111111111111111111111111111", addr.TronAddress, "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210", 20_000_000, 68000010, now.UnixMilli(), now)
 	if err != nil {
 		t.Fatalf("CreditTronDeposit: %v", err)
 	}

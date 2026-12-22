@@ -43,6 +43,7 @@ CREATE TABLE IF NOT EXISTS routed_holds (
     closed_at TEXT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_routed_holds_account_status ON routed_holds(account_id, status, funding, day);
+CREATE INDEX IF NOT EXISTS idx_routed_holds_active_created ON routed_holds(created_at) WHERE status = 'active';
 CREATE TABLE IF NOT EXISTS routed_billing_charges (
     charge_id INTEGER PRIMARY KEY AUTOINCREMENT,
     hold_id TEXT NOT NULL UNIQUE,
@@ -81,6 +82,28 @@ CREATE TRIGGER IF NOT EXISTS routed_billing_charges_no_delete
 BEFORE DELETE ON routed_billing_charges BEGIN SELECT RAISE(ABORT, 'routed_billing_charges is append-only'); END;
 `
 
+const routedOverdraftsSchema = `
+CREATE TABLE IF NOT EXISTS routed_overdrafts (
+    hold_id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    overdraft_credits INTEGER NOT NULL CHECK(overdraft_credits > 0),
+    available_before_credits INTEGER NOT NULL CHECK(available_before_credits >= 0),
+    gross_credits INTEGER NOT NULL CHECK(gross_credits >= overdraft_credits),
+    cap_credits INTEGER NOT NULL CHECK(cap_credits >= gross_credits),
+    created_at TEXT NOT NULL,
+    -- An overdraft is recorded only for the part of the charge the funds
+    -- available to it (USDC left after settled spend and funded holds,
+    -- plus the promo applied) could not cover.
+    CHECK(overdraft_credits = gross_credits - available_before_credits)
+);
+CREATE INDEX IF NOT EXISTS idx_routed_overdrafts_account ON routed_overdrafts(account_id, created_at);
+CREATE TRIGGER IF NOT EXISTS routed_overdrafts_no_update
+BEFORE UPDATE ON routed_overdrafts BEGIN SELECT RAISE(ABORT, 'routed_overdrafts is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS routed_overdrafts_no_delete
+BEFORE DELETE ON routed_overdrafts BEGIN SELECT RAISE(ABORT, 'routed_overdrafts is append-only'); END;
+`
+
 var (
 	ErrRoutedInvalid             = errors.New("routed billing: invalid input")
 	ErrRoutedHoldNotFound        = errors.New("routed billing: hold not found")
@@ -88,6 +111,42 @@ var (
 	ErrRoutedInsufficientPrepaid = errors.New("routed billing: insufficient prepaid balance")
 	ErrRoutedAllowanceExhausted  = errors.New("routed billing: allowance exhausted")
 	ErrRoutedBillingUnsupported  = errors.New("routed billing: account billing mode unsupported")
+	// ErrRoutedAccountNotFound reports a late admit for an account the
+	// coordinator cannot bill on the prepaid lane (SPEC-005 §2.1d item 6).
+	ErrRoutedAccountNotFound = errors.New("routed billing: account not found")
+	// ErrRoutedRequestAlreadySettled reports a late admit whose request_id
+	// already has a charge under another hold: the gateway must seal its
+	// journal record and never charge the request twice.
+	ErrRoutedRequestAlreadySettled = errors.New("routed billing: request already settled")
+	// ErrRoutedRequestOpenHold reports a late admit whose request_id already
+	// has an open hold (the ambiguous online admit did land, or another
+	// offline hold id was used). The error is a *RoutedOpenHoldError naming
+	// that hold; the gateway seals its offline record without closing it
+	// (SPEC-005 v0.6.58): the hold's owner closes it, or the stale-hold
+	// reaper at its bound.
+	ErrRoutedRequestOpenHold = errors.New("routed billing: request has an open hold")
+	// ErrRoutedLateAdmitNotEligible reports a late admit for a request the
+	// account's Unlimited Plan covers now: the service is free under the
+	// plan, so the gateway seals its record without a charge.
+	ErrRoutedLateAdmitNotEligible = errors.New("routed billing: late admit not eligible")
+)
+
+// RoutedOpenHoldError is ErrRoutedRequestOpenHold with the open hold's id.
+type RoutedOpenHoldError struct{ HoldID string }
+
+func (e *RoutedOpenHoldError) Error() string {
+	return ErrRoutedRequestOpenHold.Error() + ": " + e.HoldID
+}
+
+// Unwrap lets errors.Is match ErrRoutedRequestOpenHold.
+func (e *RoutedOpenHoldError) Unwrap() error { return ErrRoutedRequestOpenHold }
+
+// routedLateAdmitClockWindow bounds a trusted offline_admitted_at: outside
+// [now - past, now + future] the hold's day comes from the coordinator's
+// clock instead (the given value is still stored).
+const (
+	routedLateAdmitClockPast   = 6 * time.Hour
+	routedLateAdmitClockFuture = 5 * time.Minute
 )
 
 const (
@@ -96,6 +155,11 @@ const (
 	RoutedFundingAllowance = "allowance"
 
 	maxSellerShareBps int64 = 9500
+
+	// minRoutedClampedOutputTokens is the smallest output budget allowed when
+	// clamping an over-budget prepaid admission down to the buyer's available
+	// balance (MalibuAI/malibu-core#268).
+	minRoutedClampedOutputTokens int64 = 64
 )
 
 type RoutedHoldAdmission struct {
@@ -108,6 +172,7 @@ type RoutedHoldAdmission struct {
 	Day                       string
 	MaxPromptTokens           int64
 	MaxOutputTokens           int64
+	ClampOutputTokens         bool
 	PromptRatePerMtok         int64
 	PromptCacheHitRatePerMtok int64
 	CompletionRateMtok        int64
@@ -121,7 +186,12 @@ type RoutedHoldAdmission struct {
 	VideoUnitRate               int64
 	VideoRateCardSHA256         string
 	VideoVisualIncludedInPrompt bool
-	Now                         time.Time
+	// FreeAccess asks for the free access admit (free_access.*): Model must
+	// be the configured free model, and the account must hold an active paid
+	// subscription and have daily free requests left. It is never admitted
+	// as a paid request.
+	FreeAccess bool
+	Now        time.Time
 }
 
 type RoutedHold struct {
@@ -139,21 +209,52 @@ type RoutedHold struct {
 	// StripeFunded records whether the account had any Stripe card deposit at admit
 	// for observability/diagnostics; seller & affiliate crypto eligibility at close
 	// is enforced cumulatively against non-Stripe crypto headroom.
-	StripeFunded                bool   `json:"stripe_funded,omitempty"`
-	PromptRatePerMtok           int64  `json:"prompt_rate_per_mtok"`
-	PromptCacheHitRatePerMtok   int64  `json:"prompt_cache_hit_rate_per_mtok"`
-	CompletionRateMtok          int64  `json:"completion_rate_per_mtok"`
-	GlobalMultiplierPPM         int64  `json:"global_multiplier_ppm"`
-	WholesaleApplied            bool   `json:"wholesale_applied,omitempty"`
+	StripeFunded              bool  `json:"stripe_funded,omitempty"`
+	PromptRatePerMtok         int64 `json:"prompt_rate_per_mtok"`
+	PromptCacheHitRatePerMtok int64 `json:"prompt_cache_hit_rate_per_mtok"`
+	CompletionRateMtok        int64 `json:"completion_rate_per_mtok"`
+	GlobalMultiplierPPM       int64 `json:"global_multiplier_ppm"`
+	WholesaleApplied          bool  `json:"wholesale_applied,omitempty"`
+	// UnlimitedApplied marks a hold admitted under the Unlimited Plan:
+	// its bound is 0, so it settles at 0 credits while still recording usage.
+	UnlimitedApplied bool `json:"unlimited_applied,omitempty"`
+	// UnlimitedAgents is the subscription's seat count on an Unlimited
+	// admit (gateway allows UnlimitedAgents * UnlimitedSlotsPerSeat slots);
+	// not stored, 0 when not applied.
+	UnlimitedAgents int `json:"unlimited_agents,omitempty"`
+	// UnlimitedLane ("fast" or "slow") and UnlimitedDailyResetMs report the
+	// account's daily lane on an Unlimited admit, for the gateway's
+	// X-Malibu-Priority and X-Malibu-Daily-Reset-At headers; not stored.
+	UnlimitedLane         string `json:"unlimited_lane,omitempty"`
+	UnlimitedDailyResetMs int64  `json:"unlimited_daily_reset_ms,omitempty"`
+	// FreeAccessApplied marks a free access hold (free_access.*): bound 0,
+	// settled at 0 credits with no seller attribution.
+	FreeAccessApplied           bool   `json:"free_access_applied,omitempty"`
 	VideoPricingMode            string `json:"video_pricing_mode,omitempty"`
 	VideoMaxUnits               int64  `json:"video_max_units,omitempty"`
 	VideoUnitRate               int64  `json:"video_unit_rate,omitempty"`
 	VideoBoundCredits           int64  `json:"video_bound_credits,omitempty"`
 	VideoRateCardSHA256         string `json:"video_rate_card_sha256,omitempty"`
 	VideoVisualIncludedInPrompt bool   `json:"video_visual_included_in_prompt,omitempty"`
-	Status                      string `json:"status"`
-	CreatedAt                   string `json:"created_at"`
-	ClosedAt                    string `json:"closed_at,omitempty"`
+	// Offline marks a hold the gateway admitted locally while the
+	// coordinator was unreachable and replayed through late admit
+	// (SPEC-005 §2.1d item 6). It skipped the balance check, so its close
+	// records any overdraft in routed_overdrafts.
+	Offline bool `json:"offline,omitempty"`
+	// OfflineAdmittedAt is the gateway's local admit time of an offline hold.
+	OfflineAdmittedAt string `json:"offline_admitted_at,omitempty"`
+	// OfflineEligible, PrepaidAvailableCredits and KeyRemainingCredits are
+	// the admit-time snapshot the gateway keeps for offline admission
+	// (SPEC-005 §2.1d item 6); not stored.
+	OfflineEligible         bool   `json:"offline_eligible,omitempty"`
+	PrepaidAvailableCredits int64  `json:"prepaid_available_credits,omitempty"`
+	KeyRemainingCredits     *int64 `json:"key_remaining_credits,omitempty"`
+	// offlineClockSkew reports that a late admit's offline_admitted_at was
+	// outside the trusted window; not stored.
+	offlineClockSkew bool
+	Status           string `json:"status"`
+	CreatedAt        string `json:"created_at"`
+	ClosedAt         string `json:"closed_at,omitempty"`
 }
 
 type RoutedCloseInput struct {
@@ -163,6 +264,7 @@ type RoutedCloseInput struct {
 	CompletionTokens    int64
 	VideoInput          *VideoInputUsage
 	UseBound            bool
+	UseBoundObserved    bool
 	SettleReason        string
 	SupplierOfferID     string
 	SellerAccountID     string
@@ -188,6 +290,10 @@ type RoutedCharge struct {
 	CompletionRateMtok        int64  `json:"completion_rate_per_mtok"`
 	GlobalMultiplierPPM       int64  `json:"global_multiplier_ppm"`
 	WholesaleApplied          bool   `json:"wholesale_applied,omitempty"`
+	UnlimitedApplied          bool   `json:"unlimited_applied,omitempty"`
+	// FreeAccessApplied marks a free access charge (always 0 gross), so
+	// sales and usage views can exclude it from the paid model's figures.
+	FreeAccessApplied         bool   `json:"free_access_applied,omitempty"`
 	VideoPricingMode          string `json:"video_pricing_mode,omitempty"`
 	VideoBilledUnits          int64  `json:"video_billed_units,omitempty"`
 	VideoUnitRate             int64  `json:"video_unit_rate,omitempty"`
@@ -200,8 +306,11 @@ type RoutedCharge struct {
 	OperatorCredits           int64  `json:"operator_credits"`
 	SupplierOfferID           string `json:"supplier_offer_id,omitempty"`
 	SellerEarnedCredits       int64  `json:"seller_earned_credits,omitempty"`
-	SettleReason              string `json:"settle_reason"`
-	ChargedAt                 string `json:"charged_at"`
+	// OverdraftCredits is the part of an offline hold's charge the account
+	// could not fund (its routed_overdrafts row); 0 otherwise.
+	OverdraftCredits int64  `json:"overdraft_credits,omitempty"`
+	SettleReason     string `json:"settle_reason"`
+	ChargedAt        string `json:"charged_at"`
 }
 
 func (s *Store) ensureRoutedBillingTables(ctx context.Context) error {
@@ -249,6 +358,13 @@ func (s *Store) ensureRoutedBillingTables(ctx context.Context) error {
 		{"routed_billing_charges", "video_unit_rate", `ALTER TABLE routed_billing_charges ADD COLUMN video_unit_rate INTEGER NOT NULL DEFAULT 0 CHECK(video_unit_rate >= 0)`},
 		{"routed_billing_charges", "video_credits", `ALTER TABLE routed_billing_charges ADD COLUMN video_credits INTEGER NOT NULL DEFAULT 0 CHECK(video_credits >= 0)`},
 		{"routed_billing_charges", "video_visual_tokens_deducted", `ALTER TABLE routed_billing_charges ADD COLUMN video_visual_tokens_deducted INTEGER NOT NULL DEFAULT 0 CHECK(video_visual_tokens_deducted >= 0)`},
+		{"routed_holds", "unlimited_applied", `ALTER TABLE routed_holds ADD COLUMN unlimited_applied INTEGER NOT NULL DEFAULT 0 CHECK(unlimited_applied IN (0,1))`},
+		{"routed_holds", "unlimited_provisional_units", `ALTER TABLE routed_holds ADD COLUMN unlimited_provisional_units INTEGER NOT NULL DEFAULT 0 CHECK(unlimited_provisional_units >= 0)`},
+		{"routed_billing_charges", "unlimited_applied", `ALTER TABLE routed_billing_charges ADD COLUMN unlimited_applied INTEGER NOT NULL DEFAULT 0 CHECK(unlimited_applied IN (0,1))`},
+		{"routed_holds", "offline", `ALTER TABLE routed_holds ADD COLUMN offline INTEGER NOT NULL DEFAULT 0 CHECK(offline IN (0,1))`},
+		{"routed_holds", "offline_admitted_at", `ALTER TABLE routed_holds ADD COLUMN offline_admitted_at TEXT NOT NULL DEFAULT ''`},
+		{"routed_holds", "free_access_applied", `ALTER TABLE routed_holds ADD COLUMN free_access_applied INTEGER NOT NULL DEFAULT 0 CHECK(free_access_applied IN (0,1))`},
+		{"routed_billing_charges", "free_access_applied", `ALTER TABLE routed_billing_charges ADD COLUMN free_access_applied INTEGER NOT NULL DEFAULT 0 CHECK(free_access_applied IN (0,1))`},
 	} {
 		exists, err := s.columnExists(ctx, item.table, item.column)
 		if err != nil {
@@ -292,6 +408,14 @@ CREATE TABLE IF NOT EXISTS routed_charge_suppliers (
 	}
 	if _, err := s.db.ExecContext(ctx, `CREATE TRIGGER IF NOT EXISTS routed_charge_suppliers_no_delete BEFORE DELETE ON routed_charge_suppliers BEGIN SELECT RAISE(ABORT, 'routed_charge_suppliers is append-only'); END`); err != nil {
 		return fmt.Errorf("routed billing: ensure routed_charge_suppliers_no_delete: %w", err)
+	}
+	// Append-only record of every offline-admitted routed charge that went
+	// past the funds the account had (SPEC-005 §2.1d item 6).
+	if _, err := s.db.ExecContext(ctx, routedOverdraftsSchema); err != nil {
+		return fmt.Errorf("routed billing: ensure routed_overdrafts: %w", err)
+	}
+	if err := s.ensureFreeAccessTables(ctx); err != nil {
+		return err
 	}
 	return s.ensureSellerLedgerTables(ctx)
 }
@@ -422,6 +546,51 @@ func ComputeRoutedBoundCredits(promptTokens, completionTokens int64, rate RateCa
 	return bound, nil
 }
 
+// clampRoutedOutputTokensForCredits computes the largest output token bound in
+// [min(maxOutputTokens, minRoutedClampedOutputTokens), maxOutputTokens] whose
+// worst-case routed hold (text + video) fits within availableCredits.
+func clampRoutedOutputTokensForCredits(promptTokens, maxOutputTokens, videoBoundCredits int64, rate RateCardEntry, multiplierPPM, availableCredits int64) (int64, int64, bool) {
+	if promptTokens < 0 || maxOutputTokens <= 0 || videoBoundCredits < 0 ||
+		rate.PromptCreditsPerMtok <= 0 || rate.CompletionCreditsPerMtok <= 0 ||
+		multiplierPPM <= 0 || availableCredits <= 0 {
+		return 0, 0, false
+	}
+	availableText := availableCredits - videoBoundCredits
+	if availableText <= 0 {
+		return 0, 0, false
+	}
+	d := big.NewInt(1_000_000_000_000)
+	rem := new(big.Int).Mul(big.NewInt(availableText), d)
+	promptNum := new(big.Int).Mul(big.NewInt(promptTokens), big.NewInt(rate.PromptCreditsPerMtok))
+	promptNum.Mul(promptNum, big.NewInt(multiplierPPM))
+	rem.Sub(rem, promptNum)
+	if rem.Sign() <= 0 {
+		return 0, 0, false
+	}
+	denom := new(big.Int).Mul(big.NewInt(rate.CompletionCreditsPerMtok), big.NewInt(multiplierPPM))
+	clampedBig := new(big.Int).Quo(rem, denom)
+	if clampedBig.Sign() <= 0 {
+		return 0, 0, false
+	}
+	clampedOut := maxOutputTokens
+	if clampedBig.Cmp(big.NewInt(maxOutputTokens)) < 0 {
+		clampedOut = clampedBig.Int64()
+	}
+	minOutput := min(maxOutputTokens, minRoutedClampedOutputTokens)
+	if clampedOut < minOutput {
+		return 0, 0, false
+	}
+	textBound, err := ComputeRoutedBoundCredits(promptTokens, clampedOut, rate, multiplierPPM)
+	if err != nil {
+		return 0, 0, false
+	}
+	totalBound, ok := checkedAdd(textBound, videoBoundCredits)
+	if !ok || totalBound <= 0 || totalBound > availableCredits {
+		return 0, 0, false
+	}
+	return clampedOut, totalBound, true
+}
+
 func scaleRateByMultiplierPPM(rate, multiplierPPM int64) int64 {
 	if rate <= 0 || multiplierPPM <= 0 {
 		return 0
@@ -437,6 +606,19 @@ func newRoutedHoldID() (string, error) {
 		return "", err
 	}
 	return "rh_" + hex.EncodeToString(buf[:]), nil
+}
+
+func isValidRoutedHoldID(id string) bool {
+	if !strings.HasPrefix(id, "rh_") || len(id) < 19 || len(id) > 64 {
+		return false
+	}
+	for i := 3; i < len(id); i++ {
+		c := id[i]
+		if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
+			return false
+		}
+	}
+	return true
 }
 
 // AdmitRoutedHold atomically checks joint prepaid/allowance balances and creates
@@ -457,6 +639,18 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 	if in.AccountID == "" || in.RequestID == "" || len(in.RequestID) > 256 || in.Model == "" || in.NormalizedModel == "" ||
 		(in.KeyID != "" && !ValidKeyID(in.KeyID)) {
 		return RoutedHold{}, ErrRoutedInvalid
+	}
+	if in.Now.IsZero() {
+		in.Now = time.Now().UTC()
+	}
+	// The free model is admitted only by the free access admit, and only
+	// when asked for it; a free access request never falls through to a
+	// paid admit.
+	if in.FreeAccess {
+		return s.admitFreeAccessHold(ctx, in)
+	}
+	if s.IsFreeAccessModel(in.Model) {
+		return RoutedHold{}, ErrFreeAccessUnavailable
 	}
 	var videoBoundCredits int64
 	if in.VideoPricingMode != "" {
@@ -507,8 +701,13 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 	if !ok || boundCredits <= 0 {
 		return RoutedHold{}, fmt.Errorf("%w: bound credits overflow", ErrRoutedInvalid)
 	}
-	holdID := strings.TrimSpace(in.HoldID)
-	if holdID == "" {
+	customHoldID := strings.TrimSpace(in.HoldID)
+	holdID := customHoldID
+	if customHoldID != "" {
+		if !isValidRoutedHoldID(customHoldID) {
+			return RoutedHold{}, fmt.Errorf("%w: invalid hold_id", ErrRoutedInvalid)
+		}
+	} else {
 		var err error
 		holdID, err = newRoutedHoldID()
 		if err != nil {
@@ -527,6 +726,15 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 		if found {
 			return fmt.Errorf("%w: request_id already admitted", ErrRoutedHoldConflict)
 		}
+		if customHoldID != "" {
+			_, foundHold, err := scanRoutedHoldByID(ctx, conn, customHoldID)
+			if err != nil {
+				return err
+			}
+			if foundHold {
+				return fmt.Errorf("%w: hold_id already admitted", ErrRoutedHoldConflict)
+			}
+		}
 		// Media jobs share the receipt lookup by request_id (SPEC-005 §2.1e).
 		var mediaTaken int
 		if err := conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM media_holds WHERE request_id = ?)`, in.RequestID).Scan(&mediaTaken); err != nil {
@@ -540,103 +748,306 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 		effectiveCacheRate := effectiveRoutedCacheRate(in.PromptRatePerMtok, in.PromptCacheHitRatePerMtok)
 		effectiveCompletionRate := in.CompletionRateMtok
 		effectiveMultiplierPPM := in.GlobalMultiplierPPM
+		effectiveMaxOutputTokens := in.MaxOutputTokens
 		effectiveBound := boundCredits
 		wholesaleApplied := false
 
-		chosenFunding := in.Funding
-		if chosenFunding == RoutedFundingAuto {
-			chosenFunding, err = selectAutoFundingTx(ctx, conn, in.AccountID, day, boundCredits)
-			switch {
-			case errors.Is(err, errAutoAllowanceExhausted):
-				return ErrRoutedAllowanceExhausted
-			case errors.Is(err, errAutoBillingUnsupported):
-				return ErrRoutedBillingUnsupported
-			case err != nil:
+		// Unlimited Plan: a covered text request from an entitled
+		// account is admitted on the prepaid lane with a zero bound, so it
+		// needs no balance and settles at 0 credits. An explicit allowance
+		// request keeps its own lane.
+		var unlimited UnlimitedAdmit
+		unlimitedCfg := s.unlimitedPlanConfig()
+		if in.VideoPricingMode == "" && in.Funding != RoutedFundingAllowance {
+			unlimited, err = admitUnlimitedCheckTx(ctx, conn, unlimitedCfg, in.AccountID, in.Model, in.NormalizedModel, in.MaxPromptTokens, in.MaxOutputTokens, in.Now)
+			if err != nil {
 				return err
 			}
 		}
+		unlimitedApplied, unlimitedAgents := unlimited.Applied, unlimited.Agents
 
-		if chosenFunding == RoutedFundingPrepaid {
-			if wsPrompt, wsCompletion, wsCacheHit, ok, err := wholesaleRateOverrideTx(ctx, conn, in.AccountID, in.NormalizedModel, in.Now); err != nil {
+		chosenFunding := in.Funding
+		if unlimitedApplied {
+			chosenFunding = RoutedFundingPrepaid
+			effectiveBound = 0
+		}
+		if chosenFunding == RoutedFundingAuto {
+			var selErr error
+			chosenFunding, selErr = selectAutoFundingTx(ctx, conn, in.AccountID, day, boundCredits)
+			// Only clamp into allowance here when overage/prepaid is unavailable;
+			// when selectAutoFundingTx picked prepaid, check whether prepaid can fund
+			// the full unclamped bound first before falling back to clamped allowance.
+			if in.ClampOutputTokens && !unlimitedApplied && effectiveMaxOutputTokens > 0 &&
+				errors.Is(selErr, errAutoAllowanceExhausted) {
+				granted, spent, held, aErr := allowanceBalance(ctx, conn, in.AccountID, day)
+				if aErr != nil {
+					return aErr
+				}
+				if remAllow := remainingAllowance(granted, spent, held); granted > 0 && remAllow > 0 {
+					if _, _, ok := clampRoutedOutputTokensForCredits(
+						in.MaxPromptTokens,
+						effectiveMaxOutputTokens,
+						videoBoundCredits,
+						rate,
+						in.GlobalMultiplierPPM,
+						remAllow,
+					); ok {
+						chosenFunding = RoutedFundingAllowance
+						selErr = nil
+					}
+				}
+			}
+			switch {
+			case errors.Is(selErr, errAutoAllowanceExhausted):
+				return ErrRoutedAllowanceExhausted
+			case errors.Is(selErr, errAutoBillingUnsupported):
+				return ErrRoutedBillingUnsupported
+			case selErr != nil:
+				return selErr
+			}
+		}
+
+		if chosenFunding == RoutedFundingPrepaid && !unlimitedApplied {
+			if mp, ok, err := s.memberPricingTx(ctx, conn, in.AccountID, in.NormalizedModel, in.Now); err != nil {
 				return err
 			} else if ok {
-				// Guarantee members NEVER pay more than non-members on either leg,
-				// even if global_multiplier_ppm < 1_000_000 or PAYG rates drop below wholesale.
-				normalPrompt := scaleRateByMultiplierPPM(in.PromptRatePerMtok, in.GlobalMultiplierPPM)
-				normalCache := scaleRateByMultiplierPPM(effectiveCacheRate, in.GlobalMultiplierPPM)
-				normalCompletion := scaleRateByMultiplierPPM(in.CompletionRateMtok, in.GlobalMultiplierPPM)
-				if wsPrompt < normalPrompt || wsCompletion < normalCompletion {
-					chosenPrompt := min(normalPrompt, wsPrompt)
-					chosenCompletion := min(normalCompletion, wsCompletion)
-					if chosenPrompt > 0 && chosenCompletion > 0 {
-						var wsTextBound int64
-						if in.MaxPromptTokens > 0 || in.MaxOutputTokens > 0 {
-							var err error
-							wsTextBound, err = ComputeRoutedBoundCredits(in.MaxPromptTokens, in.MaxOutputTokens, RateCardEntry{
-								PromptCreditsPerMtok:     chosenPrompt,
-								CompletionCreditsPerMtok: chosenCompletion,
-							}, 1_000_000)
-							if err != nil {
-								return err
-							}
+				baseRate := RateCardEntry{
+					PromptCreditsPerMtok:     in.PromptRatePerMtok,
+					CompletionCreditsPerMtok: in.CompletionRateMtok,
+				}
+				baseRate.SetPromptCacheHitCreditsPerMtok(effectiveCacheRate)
+				if chosenRate, chosenMult, applied := applyMemberPricing(baseRate, in.GlobalMultiplierPPM, mp); applied {
+					var wsTextBound int64
+					if in.MaxPromptTokens > 0 || in.MaxOutputTokens > 0 {
+						var err error
+						wsTextBound, err = ComputeRoutedBoundCredits(in.MaxPromptTokens, in.MaxOutputTokens, RateCardEntry{
+							PromptCreditsPerMtok:     chosenRate.PromptCreditsPerMtok,
+							CompletionCreditsPerMtok: chosenRate.CompletionCreditsPerMtok,
+						}, chosenMult)
+						if err != nil {
+							return err
 						}
-						wsBound, ok := checkedAdd(wsTextBound, videoBoundCredits)
-						if !ok {
-							return fmt.Errorf("%w: wholesale bound credits overflow", ErrRoutedInvalid)
-						}
-						chosenCache := min(normalCache, chosenPrompt)
-						if wsCacheHit > 0 {
-							chosenCache = min(chosenCache, wsCacheHit)
-						}
-						effectivePromptRate = chosenPrompt
-						effectiveCacheRate = effectiveRoutedCacheRate(chosenPrompt, chosenCache)
-						effectiveCompletionRate = chosenCompletion
-						effectiveMultiplierPPM = 1_000_000
-						effectiveBound = wsBound
-						wholesaleApplied = true
 					}
+					wsBound, ok := checkedAdd(wsTextBound, videoBoundCredits)
+					if !ok {
+						return fmt.Errorf("%w: wholesale bound credits overflow", ErrRoutedInvalid)
+					}
+					effectivePromptRate = chosenRate.PromptCreditsPerMtok
+					effectiveCacheRate = chosenRate.EffectivePromptCacheHitCreditsPerMtok()
+					effectiveCompletionRate = chosenRate.CompletionCreditsPerMtok
+					effectiveMultiplierPPM = chosenMult
+					effectiveBound = wsBound
+					wholesaleApplied = true
+				}
+			}
+		}
+
+		if !unlimitedApplied && in.MaxPromptTokens > 0 {
+			if prefillTiers := s.LongContextPrefillTiers(); len(prefillTiers) > 0 {
+				curRate := RateCardEntry{
+					PromptCreditsPerMtok:     effectivePromptRate,
+					CompletionCreditsPerMtok: effectiveCompletionRate,
+				}
+				curRate.SetPromptCacheHitCreditsPerMtok(effectiveCacheRate)
+				scaledRate := ApplyLongContextPrefillTier(curRate, in.MaxPromptTokens, prefillTiers)
+				if scaledRate.PromptCreditsPerMtok != effectivePromptRate || scaledRate.EffectivePromptCacheHitCreditsPerMtok() != effectiveCacheRate {
+					var scaledTextBound int64
+					if in.MaxPromptTokens > 0 || effectiveMaxOutputTokens > 0 {
+						var err error
+						scaledTextBound, err = ComputeRoutedBoundCredits(in.MaxPromptTokens, effectiveMaxOutputTokens, RateCardEntry{
+							PromptCreditsPerMtok:     scaledRate.PromptCreditsPerMtok,
+							CompletionCreditsPerMtok: scaledRate.CompletionCreditsPerMtok,
+						}, effectiveMultiplierPPM)
+						if err != nil {
+							return err
+						}
+					}
+					scaledBound, ok := checkedAdd(scaledTextBound, videoBoundCredits)
+					if !ok {
+						return fmt.Errorf("%w: long-context bound credits overflow", ErrRoutedInvalid)
+					}
+					// Reserve the worst-case bound while keeping base rates on
+					// the hold so CloseRoutedHold prices actual prompt tokens.
+					effectiveBound = scaledBound
 				}
 			}
 		}
 
 		var promoBound int64
 		var stripeFunded bool
+		// Offline-admission snapshot (SPEC-005 §2.1d item 6): set only on
+		// the prepaid lane once the hold's bound is final.
+		var prepaidBal PrepaidBalance
+		var prepaidLane bool
 		switch chosenFunding {
 		case RoutedFundingPrepaid:
-			prepaidKnown, err := prepaidKnownTx(ctx, conn, in.AccountID)
-			if err != nil {
-				return err
-			}
-			if !prepaidKnown {
-				return ErrRoutedBillingUnsupported
+			if !unlimitedApplied {
+				prepaidKnown, err := prepaidKnownTx(ctx, conn, in.AccountID)
+				if err != nil {
+					return err
+				}
+				if !prepaidKnown {
+					return ErrRoutedBillingUnsupported
+				}
 			}
 			bal, err := prepaidBalance(ctx, conn, in.AccountID)
 			if err != nil {
 				return err
 			}
-			if bal.Available() <= 0 || effectiveBound > bal.Available() {
-				return ErrRoutedInsufficientPrepaid
-			}
-			cryptoHeadroom, hasStripe, err := unspentCryptoHeadroomTx(ctx, conn, in.AccountID)
-			if err != nil {
-				return err
-			}
-			stripeFunded = hasStripe && cryptoHeadroom < effectiveBound
-			ka, err = prepareKeyAdmissionTx(ctx, conn, in.AccountID, in.RequestID, in.KeyID, in.Model, in.Now)
-			if err != nil {
-				return err
-			}
-			promoBound = min(effectiveBound, bal.PromoAvailable())
-			if err := upsertPromoHoldTx(ctx, conn, in.AccountID, in.RequestID, "routed", promoBound, false, in.Now); err != nil {
-				return err
+			prepaidBal, prepaidLane = bal, true
+			if unlimitedApplied {
+				// No balance is needed, but an open dispute or clawback
+				// still blocks the account.
+				if bal.StripeBlocked() {
+					return ErrRoutedInsufficientPrepaid
+				}
+				ka, err = prepareKeyAdmissionTx(ctx, conn, in.AccountID, in.RequestID, in.KeyID, in.Model, in.Now)
+				if err != nil {
+					return err
+				}
+			} else {
+				available := bal.Available()
+				if !in.ClampOutputTokens {
+					if available <= 0 || effectiveBound > available {
+						return ErrRoutedInsufficientPrepaid
+					}
+					cryptoHeadroom, hasStripe, err := unspentCryptoHeadroomTx(ctx, conn, in.AccountID, bal)
+					if err != nil {
+						return err
+					}
+					stripeFunded = hasStripe && cryptoHeadroom < effectiveBound
+					ka, err = prepareKeyAdmissionTx(ctx, conn, in.AccountID, in.RequestID, in.KeyID, in.Model, in.Now)
+					if err != nil {
+						return err
+					}
+					promoBound = min(effectiveBound, bal.PromoAvailable())
+					if err := upsertPromoHoldTx(ctx, conn, in.AccountID, in.RequestID, "routed", promoBound, false, in.Now); err != nil {
+						return err
+					}
+				} else {
+					switchedToAllowance := false
+					if effectiveBound > available && in.Funding == RoutedFundingAuto && effectiveMaxOutputTokens > 0 {
+						granted, spent, held, aErr := allowanceBalance(ctx, conn, in.AccountID, day)
+						if aErr != nil {
+							return aErr
+						}
+						// No prepaid-side state (key attribution or promo holds) has been written
+						// yet, and `rate` still holds the list RateCardEntry prior to any wholesale
+						// override. RoutedFundingAllowance skips prepaid key admission identically
+						// to main (SPEC-052-R006).
+						if remAllow := remainingAllowance(granted, spent, held); granted > 0 && remAllow > 0 {
+							if clampedOut, clampedBound, ok := clampRoutedOutputTokensForCredits(
+								in.MaxPromptTokens,
+								effectiveMaxOutputTokens,
+								videoBoundCredits,
+								rate,
+								in.GlobalMultiplierPPM,
+								remAllow,
+							); ok {
+								chosenFunding = RoutedFundingAllowance
+								effectivePromptRate = in.PromptRatePerMtok
+								effectiveCacheRate = effectiveRoutedCacheRate(in.PromptRatePerMtok, in.PromptCacheHitRatePerMtok)
+								effectiveCompletionRate = in.CompletionRateMtok
+								effectiveMultiplierPPM = in.GlobalMultiplierPPM
+								wholesaleApplied = false
+								effectiveMaxOutputTokens = clampedOut
+								effectiveBound = clampedBound
+								switchedToAllowance = true
+								prepaidLane = false
+							}
+						}
+					}
+					if !switchedToAllowance {
+						if available <= 0 {
+							return ErrRoutedInsufficientPrepaid
+						}
+						ka, err = prepareKeyAdmissionTx(ctx, conn, in.AccountID, in.RequestID, in.KeyID, in.Model, in.Now)
+						if err != nil {
+							return err
+						}
+						capCredits := available
+						limitedByKeyBudget := false
+						if ka.budget != nil {
+							keyRem := *ka.budget - ka.spentBefore
+							if keyRem < capCredits {
+								capCredits = keyRem
+								limitedByKeyBudget = true
+							}
+						}
+						// Fail closed immediately when the key's remaining budget is exhausted
+						// (including zero-bound requests) before touching promo holds or inserting
+						// a routed hold.
+						if limitedByKeyBudget && capCredits <= 0 {
+							return errKeyBudgetReached
+						}
+						if effectiveBound > capCredits {
+							if capCredits <= 0 || effectiveMaxOutputTokens <= 0 {
+								if limitedByKeyBudget {
+									return errKeyBudgetReached
+								}
+								return ErrRoutedInsufficientPrepaid
+							}
+							clampedOut, clampedBound, ok := clampRoutedOutputTokensForCredits(
+								in.MaxPromptTokens,
+								effectiveMaxOutputTokens,
+								videoBoundCredits,
+								RateCardEntry{
+									PromptCreditsPerMtok:     effectivePromptRate,
+									CompletionCreditsPerMtok: effectiveCompletionRate,
+								},
+								effectiveMultiplierPPM,
+								capCredits,
+							)
+							if !ok {
+								if limitedByKeyBudget {
+									return errKeyBudgetReached
+								}
+								return ErrRoutedInsufficientPrepaid
+							}
+							effectiveMaxOutputTokens = clampedOut
+							effectiveBound = clampedBound
+						}
+						cryptoHeadroom, hasStripe, err := unspentCryptoHeadroomTx(ctx, conn, in.AccountID, bal)
+						if err != nil {
+							return err
+						}
+						stripeFunded = hasStripe && cryptoHeadroom < effectiveBound
+						promoBound = min(effectiveBound, bal.PromoAvailable())
+						if err := upsertPromoHoldTx(ctx, conn, in.AccountID, in.RequestID, "routed", promoBound, false, in.Now); err != nil {
+							return err
+						}
+					}
+				}
 			}
 		case RoutedFundingAllowance:
 			granted, spent, held, err := allowanceBalance(ctx, conn, in.AccountID, day)
 			if err != nil {
 				return err
 			}
-			if granted <= 0 || effectiveBound > remainingAllowance(granted, spent, held) {
+			remAllow := remainingAllowance(granted, spent, held)
+			if granted <= 0 {
 				return ErrRoutedAllowanceExhausted
+			}
+			if effectiveBound > remAllow {
+				if !in.ClampOutputTokens || remAllow <= 0 || effectiveMaxOutputTokens <= 0 {
+					return ErrRoutedAllowanceExhausted
+				}
+				clampedOut, clampedBound, ok := clampRoutedOutputTokensForCredits(
+					in.MaxPromptTokens,
+					effectiveMaxOutputTokens,
+					videoBoundCredits,
+					RateCardEntry{
+						PromptCreditsPerMtok:     effectivePromptRate,
+						CompletionCreditsPerMtok: effectiveCompletionRate,
+					},
+					effectiveMultiplierPPM,
+					remAllow,
+				)
+				if !ok {
+					return ErrRoutedAllowanceExhausted
+				}
+				effectiveMaxOutputTokens = clampedOut
+				effectiveBound = clampedBound
 			}
 		}
 
@@ -656,19 +1067,25 @@ func (s *Store) AdmitRoutedHold(ctx context.Context, in RoutedHoldAdmission) (Ro
 		if stripeFunded {
 			stripeFundedInt = 1
 		}
+		unlimitedAppliedInt := 0
+		var unlimitedProvisional int64
+		if unlimitedApplied {
+			unlimitedAppliedInt = 1
+			unlimitedProvisional = max(unlimited.ProvisionalUnits, 0)
+		}
 		if _, err := conn.ExecContext(ctx, `
 INSERT INTO routed_holds (
     hold_id, account_id, request_id, model, normalized_model, funding, day,
     max_prompt_tokens, max_output_tokens, bound_credits, promo_bound_credits, stripe_funded,
     prompt_rate_per_mtok, prompt_cache_hit_rate_per_mtok, completion_rate_per_mtok, global_multiplier_ppm,
-    wholesale_applied,
+    wholesale_applied, unlimited_applied, unlimited_provisional_units,
     video_pricing_mode, video_max_units, video_unit_rate, video_bound_credits, video_rate_card_sha256, video_visual_included_in_prompt,
     status, created_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)`,
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)`,
 			holdID, in.AccountID, in.RequestID, in.Model, in.NormalizedModel, chosenFunding, day,
-			in.MaxPromptTokens, in.MaxOutputTokens, effectiveBound, promoBound, stripeFundedInt,
+			in.MaxPromptTokens, effectiveMaxOutputTokens, effectiveBound, promoBound, stripeFundedInt,
 			effectivePromptRate, effectiveCacheRate, effectiveCompletionRate, effectiveMultiplierPPM,
-			wholesaleAppliedInt,
+			wholesaleAppliedInt, unlimitedAppliedInt, unlimitedProvisional,
 			in.VideoPricingMode, in.VideoMaxUnits, in.VideoUnitRate, videoBoundCredits, in.VideoRateCardSHA256, videoVisualIncludedInt,
 			createdAt); err != nil {
 			return fmt.Errorf("routed billing: insert hold: %w", err)
@@ -678,6 +1095,20 @@ INSERT INTO routed_holds (
 			return err
 		}
 		alertEnqueued = alertEnqueued || ka.alertEnqueued
+		var prepaidAvailableAfter int64
+		offlineEligible := false
+		if prepaidLane && chosenFunding == RoutedFundingPrepaid {
+			prepaidAvailableAfter = max(prepaidBal.USDCAvailable()-max(effectiveBound-promoBound, 0), 0)
+			if s.routedLateAdmitEnabled.Load() && routedOfflineEligibleShape(prepaidBal, unlimitedApplied, wholesaleApplied, in.Model) {
+				usdcFree, err := routedOfflineUSDCFreeTx(ctx, conn, in.AccountID, prepaidBal)
+				if err != nil {
+					return err
+				}
+				// Net of this hold's own USDC reservation (prepaidBal was
+				// read before it was written).
+				offlineEligible = usdcFree-max(effectiveBound-promoBound, 0) > 0
+			}
+		}
 		out = RoutedHold{
 			HoldID:                      holdID,
 			AccountID:                   in.AccountID,
@@ -687,7 +1118,7 @@ INSERT INTO routed_holds (
 			Funding:                     chosenFunding,
 			Day:                         day,
 			MaxPromptTokens:             in.MaxPromptTokens,
-			MaxOutputTokens:             in.MaxOutputTokens,
+			MaxOutputTokens:             effectiveMaxOutputTokens,
 			BoundCredits:                effectiveBound,
 			PromoBoundCredits:           promoBound,
 			StripeFunded:                stripeFunded,
@@ -696,12 +1127,19 @@ INSERT INTO routed_holds (
 			CompletionRateMtok:          effectiveCompletionRate,
 			GlobalMultiplierPPM:         effectiveMultiplierPPM,
 			WholesaleApplied:            wholesaleApplied,
+			UnlimitedApplied:            unlimitedApplied,
+			UnlimitedAgents:             unlimitedAgents,
+			UnlimitedLane:               unlimited.Lane,
+			UnlimitedDailyResetMs:       unlimited.DailyResetMs,
 			VideoPricingMode:            in.VideoPricingMode,
 			VideoMaxUnits:               in.VideoMaxUnits,
 			VideoUnitRate:               in.VideoUnitRate,
 			VideoBoundCredits:           videoBoundCredits,
 			VideoRateCardSHA256:         in.VideoRateCardSHA256,
 			VideoVisualIncludedInPrompt: in.VideoPricingMode != "" && in.VideoVisualIncludedInPrompt,
+			OfflineEligible:             offlineEligible,
+			PrepaidAvailableCredits:     prepaidAvailableAfter,
+			KeyRemainingCredits:         ka.remainingAfter(),
 			Status:                      "active",
 			CreatedAt:                   createdAt,
 		}
@@ -712,6 +1150,438 @@ INSERT INTO routed_holds (
 	}
 	s.alertOnKeyBudgetReached(ctx, err, in.AccountID, in.KeyID, in.Now)
 	return out, err
+}
+
+// routedOfflineEligibleShape is the part of offline eligibility (SPEC-005
+// §2.1d item 6) that needs no query: a prepaid-lane admission that is not
+// Unlimited Plan, wholesale or a free-tier SKU, on an account that is not
+// Stripe-blocked. Allowance and seller-offer lanes never reach here. The
+// account must also have USDC left (routedOfflineUSDCFreeTx > 0), so a
+// promo-only or spent-out account is never eligible. Admit applies it only
+// while routed_billing.late_admit.enabled is on, net of the hold's own USDC.
+func routedOfflineEligibleShape(bal PrepaidBalance, unlimitedApplied, wholesaleApplied bool, model string) bool {
+	return !unlimitedApplied && !wholesaleApplied && !bal.StripeBlocked() && !IsWholesaleFreeSKU(model)
+}
+
+// routedOfflineUSDCHeldTx is the USDC part of the account's active offline
+// routed holds (bound less promo held), as prepaidBalance counts it in
+// HeldCredits.
+func routedOfflineUSDCHeldTx(ctx context.Context, q allowanceDB, accountID string) (int64, error) {
+	var held int64
+	err := q.QueryRowContext(ctx, `
+SELECT COALESCE(SUM(MAX(rh.bound_credits - COALESCE(pch.bound_credits, 0), 0)), 0)
+  FROM routed_holds rh
+  LEFT JOIN promo_credit_holds pch
+    ON pch.account_id = rh.account_id
+   AND pch.request_id = rh.request_id
+   AND pch.source_type = 'routed'
+   AND pch.status <> 'charged'
+ WHERE rh.account_id = ? AND rh.funding = 'prepaid' AND rh.status = 'active' AND rh.offline = 1`, accountID).Scan(&held)
+	if err != nil {
+		return 0, fmt.Errorf("routed billing: offline held lookup: %w", err)
+	}
+	return held, nil
+}
+
+// routedOfflineUSDCFreeTx is the account's paid USDC not spent and not held
+// by a funded (non-offline) hold: paid - spent - held(non-offline). It may
+// be negative (a deficit). Offline holds are left out because they are not
+// funded reservations; each records its own overdraft when it closes.
+// Stripe blocks do not change it.
+func routedOfflineUSDCFreeTx(ctx context.Context, q allowanceDB, accountID string, bal PrepaidBalance) (int64, error) {
+	offlineHeld, err := routedOfflineUSDCHeldTx(ctx, q, accountID)
+	if err != nil {
+		return 0, err
+	}
+	return bal.PaidCredits - bal.SpentCredits - (bal.HeldCredits - offlineHeld), nil
+}
+
+// RoutedLateAdmission is a gateway's replay of a routed request it admitted
+// locally while the coordinator was unreachable (SPEC-005 §2.1d item 6).
+// Rates and token bounds come from the embedded admission exactly as for
+// AdmitRoutedHold (the coordinator's current rate card, resolved by the
+// caller); HoldID is the gateway-issued id and is required.
+type RoutedLateAdmission struct {
+	RoutedHoldAdmission
+	// OfflineBoundCredits is the bound the gateway reserved locally.
+	OfflineBoundCredits int64
+	// OfflineAdmittedAt is the gateway's local admit time; its UTC day is
+	// the hold's day.
+	OfflineAdmittedAt time.Time
+	// CapCredits is routed_billing.late_admit.max_credits: the hold's bound
+	// is min(OfflineBoundCredits, CapCredits).
+	CapCredits int64
+}
+
+// RoutedBillingObserver receives routed late-admit and overdraft events
+// after their transaction commits (metrics). Methods must not block.
+type RoutedBillingObserver interface {
+	RoutedLateAdmit(outcome string)
+	// RoutedLateAdmitClockSkew counts late admits whose offline_admitted_at
+	// fell outside the trusted window, so the hold's day came from the
+	// coordinator's clock.
+	RoutedLateAdmitClockSkew()
+	RoutedOverdraft(credits int64)
+}
+
+type routedObserverBox struct{ o RoutedBillingObserver }
+
+// SetRoutedLateAdmitEnabled mirrors routed_billing.late_admit.enabled into
+// the store (SPEC-005 §2.1d item 6).
+func (s *Store) SetRoutedLateAdmitEnabled(enabled bool) {
+	s.routedLateAdmitEnabled.Store(enabled)
+}
+
+// SetRoutedBillingObserver installs the routed late-admit/overdraft observer.
+func (s *Store) SetRoutedBillingObserver(o RoutedBillingObserver) {
+	if o == nil {
+		s.routedObserver.Store(nil)
+		return
+	}
+	s.routedObserver.Store(&routedObserverBox{o: o})
+}
+
+func (s *Store) routedBillingObserver() RoutedBillingObserver {
+	if b := s.routedObserver.Load(); b != nil {
+		return b.o
+	}
+	return nil
+}
+
+// Late-admit outcomes reported to RoutedBillingObserver.RoutedLateAdmit.
+const (
+	RoutedLateAdmitOutcomeAdmitted = "admitted"
+	// RoutedLateAdmitOutcomeAdmittedIneligible is an admitted late admit for
+	// an account that would not be offline-eligible now (Stripe-blocked, or
+	// no USDC left): the request was served, so it is still recorded.
+	RoutedLateAdmitOutcomeAdmittedIneligible = "admitted_ineligible"
+	RoutedLateAdmitOutcomeReplayed           = "replayed"
+	RoutedLateAdmitOutcomeConflict           = "conflict"
+	RoutedLateAdmitOutcomeOpenHold           = "open_hold"
+	RoutedLateAdmitOutcomeNotEligible        = "not_eligible"
+	RoutedLateAdmitOutcomeSettled            = "already_settled"
+	RoutedLateAdmitOutcomeNoAccount          = "account_not_found"
+	RoutedLateAdmitOutcomeInvalid            = "invalid"
+	RoutedLateAdmitOutcomeError              = "error"
+)
+
+// isGatewayRoutedHoldID reports the gateway-issued hold id shape: "rh_" and
+// 32 lowercase hex characters.
+func isGatewayRoutedHoldID(id string) bool {
+	if len(id) != 35 || !strings.HasPrefix(id, "rh_") {
+		return false
+	}
+	for i := 3; i < len(id); i++ {
+		c := id[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+// LateAdmitRoutedHold records, in one BEGIN IMMEDIATE transaction, a routed
+// hold the gateway admitted offline (SPEC-005 §2.1d item 6). It is always a
+// prepaid-lane hold (list rates, or the member's wholesale rates), bound
+// min(OfflineBoundCredits, CapCredits), marked offline, and it skips the
+// balance check and every key refusal: the request has already been served.
+// A repeat of the same hold_id for the same account and request returns the
+// stored hold. Any open hold of the same request under another hold_id fails
+// with *RoutedOpenHoldError (checked before anything else, and before any
+// write); a request already charged fails with
+// ErrRoutedRequestAlreadySettled; a request the account's Unlimited Plan
+// covers now fails with ErrRoutedLateAdmitNotEligible.
+func (s *Store) LateAdmitRoutedHold(ctx context.Context, in RoutedLateAdmission) (RoutedHold, error) {
+	out, outcome, err := s.lateAdmitRoutedHold(ctx, in)
+	if err != nil {
+		// An outcome set inside the transaction only stands if it
+		// committed; a failed commit is an error.
+		switch outcome {
+		case RoutedLateAdmitOutcomeAdmitted, RoutedLateAdmitOutcomeAdmittedIneligible, RoutedLateAdmitOutcomeReplayed:
+			outcome = RoutedLateAdmitOutcomeError
+		}
+	}
+	if obs := s.routedBillingObserver(); obs != nil {
+		obs.RoutedLateAdmit(outcome)
+		if err == nil && out.offlineClockSkew {
+			obs.RoutedLateAdmitClockSkew()
+		}
+	}
+	return out, err
+}
+
+func (s *Store) lateAdmitRoutedHold(ctx context.Context, in RoutedLateAdmission) (RoutedHold, string, error) {
+	in.AccountID = strings.TrimSpace(in.AccountID)
+	in.RequestID = strings.TrimSpace(in.RequestID)
+	in.Model = strings.TrimSpace(in.Model)
+	in.NormalizedModel = strings.TrimSpace(in.NormalizedModel)
+	in.Funding = strings.TrimSpace(in.Funding)
+	in.KeyID = strings.TrimSpace(in.KeyID)
+	in.HoldID = strings.TrimSpace(in.HoldID)
+	in.VideoPricingMode = strings.TrimSpace(in.VideoPricingMode)
+	in.VideoRateCardSHA256 = strings.TrimSpace(in.VideoRateCardSHA256)
+	invalid := func(msg string) (RoutedHold, string, error) {
+		return RoutedHold{}, RoutedLateAdmitOutcomeInvalid, fmt.Errorf("%w: %s", ErrRoutedInvalid, msg)
+	}
+	if in.AccountID == "" || in.RequestID == "" || len(in.RequestID) > 256 || in.Model == "" || in.NormalizedModel == "" ||
+		(in.KeyID != "" && !ValidKeyID(in.KeyID)) {
+		return invalid("account_id, request_id and model are required")
+	}
+	if !isGatewayRoutedHoldID(in.HoldID) {
+		return invalid("hold_id must be rh_ and 32 lowercase hex characters")
+	}
+	if in.OfflineBoundCredits <= 0 {
+		return invalid("offline_bound_credits must be positive")
+	}
+	if in.CapCredits <= 0 {
+		return invalid("late admit cap must be positive")
+	}
+	if in.OfflineAdmittedAt.IsZero() {
+		return invalid("offline_admitted_at is required")
+	}
+	if in.Funding != "" && in.Funding != RoutedFundingAuto && in.Funding != RoutedFundingPrepaid {
+		return invalid("late admit is prepaid-only")
+	}
+	if IsWholesaleFreeSKU(in.Model) {
+		return invalid("free-tier SKUs are never admitted offline")
+	}
+	if in.FreeAccess || s.IsFreeAccessModel(in.Model) {
+		return invalid("the free access model is never admitted offline")
+	}
+	if in.MaxPromptTokens < 0 || in.MaxOutputTokens < 0 || in.MaxPromptTokens > maxBillableTokens || in.MaxOutputTokens > maxBillableTokens {
+		return invalid("token bounds out of range")
+	}
+	if in.PromptRatePerMtok <= 0 || in.CompletionRateMtok <= 0 || in.GlobalMultiplierPPM <= 0 {
+		return invalid("non-positive rate or multiplier")
+	}
+	var videoBoundCredits int64
+	if in.VideoPricingMode != "" {
+		if in.VideoMaxUnits <= 0 || in.VideoUnitRate <= 0 {
+			return invalid("video input units and rate must be positive")
+		}
+		vb, err := ComputeVideoInputCredits(in.VideoPricingMode, in.VideoMaxUnits, in.VideoUnitRate)
+		if err != nil || vb <= 0 {
+			return invalid("invalid video input bound")
+		}
+		videoBoundCredits = vb
+	} else if in.VideoMaxUnits != 0 || in.VideoUnitRate != 0 || in.VideoRateCardSHA256 != "" {
+		return invalid("video input fields require video_pricing_mode")
+	}
+	if in.MaxPromptTokens <= 0 && in.MaxOutputTokens <= 0 && videoBoundCredits <= 0 {
+		return invalid("token bounds must be positive")
+	}
+	if in.Now.IsZero() {
+		in.Now = time.Now().UTC()
+	}
+	bound := min(in.OfflineBoundCredits, in.CapCredits)
+	// The hold's day is the UTC day of the gateway's offline admit, unless
+	// that time is outside the trusted window around the coordinator's
+	// clock; then it is today. The given time is stored as-is.
+	day := allowanceDay(in.OfflineAdmittedAt)
+	clockSkew := in.OfflineAdmittedAt.Before(in.Now.Add(-routedLateAdmitClockPast)) || in.OfflineAdmittedAt.After(in.Now.Add(routedLateAdmitClockFuture))
+	if clockSkew {
+		day = allowanceDay(in.Now)
+	}
+	offlineAdmittedAt := in.OfflineAdmittedAt.UTC().Format(time.RFC3339Nano)
+
+	var out RoutedHold
+	outcome := RoutedLateAdmitOutcomeError
+	var alertEnqueued bool
+	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		if existing, found, err := scanRoutedHoldByID(ctx, conn, in.HoldID); err != nil {
+			return err
+		} else if found {
+			if existing.AccountID != in.AccountID || existing.RequestID != in.RequestID {
+				outcome = RoutedLateAdmitOutcomeConflict
+				return fmt.Errorf("%w: hold_id belongs to another request", ErrRoutedHoldConflict)
+			}
+			out, outcome = existing, RoutedLateAdmitOutcomeReplayed
+			return nil
+		}
+		if other, found, err := scanRoutedHoldByRequestID(ctx, conn, in.RequestID); err != nil {
+			return err
+		} else if found {
+			if other.AccountID != in.AccountID {
+				outcome = RoutedLateAdmitOutcomeConflict
+				return fmt.Errorf("%w: request_id belongs to another account", ErrRoutedHoldConflict)
+			}
+			if other.Status != "active" {
+				outcome = RoutedLateAdmitOutcomeSettled
+				return ErrRoutedRequestAlreadySettled
+			}
+			// Any open hold of the request, before any re-check or write:
+			// the gateway seals its offline record without closing that hold
+			// (SPEC-005 v0.6.58); the hold's owner closes it, or the reaper at
+			// its bound (an online hold was balance-checked).
+			outcome = RoutedLateAdmitOutcomeOpenHold
+			return &RoutedOpenHoldError{HoldID: other.HoldID}
+		}
+		var mediaTaken int
+		if err := conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM media_holds WHERE request_id = ?)`, in.RequestID).Scan(&mediaTaken); err != nil {
+			return fmt.Errorf("routed billing: request_id lookup: %w", err)
+		}
+		if mediaTaken == 1 {
+			outcome = RoutedLateAdmitOutcomeConflict
+			return fmt.Errorf("%w: request_id belongs to a media job", ErrRoutedHoldConflict)
+		}
+		known, err := prepaidKnownTx(ctx, conn, in.AccountID)
+		if err != nil {
+			return err
+		}
+		if !known {
+			outcome = RoutedLateAdmitOutcomeNoAccount
+			return ErrRoutedAccountNotFound
+		}
+		// Re-check, now, what admit would have decided: a request the
+		// account's Unlimited Plan covers is free under the plan (busy slots
+		// or slow-lane pacing included), and a wholesale member pays its
+		// wholesale rates.
+		if in.VideoPricingMode == "" {
+			unlimited, uerr := admitUnlimitedCheckTx(ctx, conn, s.unlimitedPlanConfig(), in.AccountID, in.Model, in.NormalizedModel, in.MaxPromptTokens, in.MaxOutputTokens, in.Now)
+			var paceErr *UnlimitedPaceError
+			switch {
+			case errors.Is(uerr, ErrUnlimitedSlotsBusy), errors.As(uerr, &paceErr):
+				outcome = RoutedLateAdmitOutcomeNotEligible
+				return ErrRoutedLateAdmitNotEligible
+			case uerr != nil:
+				return uerr
+			case unlimited.Applied:
+				outcome = RoutedLateAdmitOutcomeNotEligible
+				return ErrRoutedLateAdmitNotEligible
+			}
+		}
+		promptRate, cacheRate := in.PromptRatePerMtok, effectiveRoutedCacheRate(in.PromptRatePerMtok, in.PromptCacheHitRatePerMtok)
+		completionRate, multiplierPPM := in.CompletionRateMtok, in.GlobalMultiplierPPM
+		wholesaleApplied := false
+		if mp, ok, err := s.memberPricingTx(ctx, conn, in.AccountID, in.NormalizedModel, in.Now); err != nil {
+			return err
+		} else if ok {
+			baseRate := RateCardEntry{PromptCreditsPerMtok: promptRate, CompletionCreditsPerMtok: completionRate}
+			baseRate.SetPromptCacheHitCreditsPerMtok(cacheRate)
+			if chosenRate, chosenMult, applied := applyMemberPricing(baseRate, multiplierPPM, mp); applied {
+				// The bound stays min(offline bound, cap): wholesale rates
+				// are lower, so close charges within it.
+				promptRate = chosenRate.PromptCreditsPerMtok
+				cacheRate = chosenRate.EffectivePromptCacheHitCreditsPerMtok()
+				completionRate = chosenRate.CompletionCreditsPerMtok
+				multiplierPPM = chosenMult
+				wholesaleApplied = true
+			}
+		}
+		bal, err := prepaidBalance(ctx, conn, in.AccountID)
+		if err != nil {
+			return err
+		}
+		usdcFree, err := routedOfflineUSDCFreeTx(ctx, conn, in.AccountID, bal)
+		if err != nil {
+			return err
+		}
+		// Key attribution without any refusal: the request was already
+		// served, so its cost counts toward its key even past the key's
+		// budget or allowlist (an attribution clash keeps the earlier key).
+		ka, err := prepareKeyAdmissionNoRefuseTx(ctx, conn, in.AccountID, in.RequestID, in.KeyID, in.Model, in.Now)
+		if err != nil {
+			return err
+		}
+		cryptoHeadroom, hasStripe, err := unspentCryptoHeadroomTx(ctx, conn, in.AccountID, bal)
+		if err != nil {
+			return err
+		}
+		stripeFunded := hasStripe && cryptoHeadroom < bound
+		// Promo credits are spent before USDC, as for any prepaid hold.
+		promoBound := min(bound, bal.PromoAvailable())
+		if err := upsertPromoHoldTx(ctx, conn, in.AccountID, in.RequestID, "routed", promoBound, true, in.Now); err != nil {
+			return err
+		}
+		// Contract 14: a contract-13 binary would close an offline hold as
+		// an ordinary prepaid hold.
+		if err := recordBillingCompatFloorExec(ctx, conn, billingCompatContractRoutedOffline); err != nil {
+			return fmt.Errorf("routed billing: compat floor: %w", err)
+		}
+		createdAt := in.Now.UTC().Format(time.RFC3339Nano)
+		videoVisualIncludedInt := 1
+		if in.VideoPricingMode != "" && !in.VideoVisualIncludedInPrompt {
+			videoVisualIncludedInt = 0
+		}
+		stripeFundedInt := 0
+		if stripeFunded {
+			stripeFundedInt = 1
+		}
+		wholesaleAppliedInt := 0
+		if wholesaleApplied {
+			wholesaleAppliedInt = 1
+		}
+		// created_at is the coordinator's insert time, so the stale-hold
+		// reaper gives an offline hold the same 3 hours as any other hold
+		// to receive its close.
+		if _, err := conn.ExecContext(ctx, `
+INSERT INTO routed_holds (
+    hold_id, account_id, request_id, model, normalized_model, funding, day,
+    max_prompt_tokens, max_output_tokens, bound_credits, promo_bound_credits, stripe_funded,
+    prompt_rate_per_mtok, prompt_cache_hit_rate_per_mtok, completion_rate_per_mtok, global_multiplier_ppm,
+    wholesale_applied, unlimited_applied,
+    video_pricing_mode, video_max_units, video_unit_rate, video_bound_credits, video_rate_card_sha256, video_visual_included_in_prompt,
+    offline, offline_admitted_at, status, created_at
+) VALUES (?, ?, ?, ?, ?, 'prepaid', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, 1, ?, 'active', ?)`,
+			in.HoldID, in.AccountID, in.RequestID, in.Model, in.NormalizedModel, day,
+			in.MaxPromptTokens, in.MaxOutputTokens, bound, promoBound, stripeFundedInt,
+			promptRate, cacheRate, completionRate, multiplierPPM,
+			wholesaleAppliedInt,
+			in.VideoPricingMode, in.VideoMaxUnits, in.VideoUnitRate, videoBoundCredits, in.VideoRateCardSHA256, videoVisualIncludedInt,
+			offlineAdmittedAt, createdAt); err != nil {
+			return fmt.Errorf("routed billing: insert offline hold: %w", err)
+		}
+		if ka.keyID != "" {
+			// Count the hold toward the key without refusing past budget.
+			_, enqueued, err := syncRequestKeyTx(ctx, conn, in.AccountID, in.RequestID, in.Now)
+			if err != nil {
+				return err
+			}
+			alertEnqueued = enqueued
+		}
+		out = RoutedHold{
+			HoldID:                      in.HoldID,
+			AccountID:                   in.AccountID,
+			RequestID:                   in.RequestID,
+			Model:                       in.Model,
+			NormalizedModel:             in.NormalizedModel,
+			Funding:                     RoutedFundingPrepaid,
+			Day:                         day,
+			MaxPromptTokens:             in.MaxPromptTokens,
+			MaxOutputTokens:             in.MaxOutputTokens,
+			BoundCredits:                bound,
+			PromoBoundCredits:           promoBound,
+			StripeFunded:                stripeFunded,
+			PromptRatePerMtok:           promptRate,
+			PromptCacheHitRatePerMtok:   cacheRate,
+			CompletionRateMtok:          completionRate,
+			GlobalMultiplierPPM:         multiplierPPM,
+			WholesaleApplied:            wholesaleApplied,
+			VideoPricingMode:            in.VideoPricingMode,
+			VideoMaxUnits:               in.VideoMaxUnits,
+			VideoUnitRate:               in.VideoUnitRate,
+			VideoBoundCredits:           videoBoundCredits,
+			VideoRateCardSHA256:         in.VideoRateCardSHA256,
+			VideoVisualIncludedInPrompt: in.VideoPricingMode != "" && in.VideoVisualIncludedInPrompt,
+			Offline:                     true,
+			OfflineAdmittedAt:           offlineAdmittedAt,
+			offlineClockSkew:            clockSkew,
+			Status:                      "active",
+			CreatedAt:                   createdAt,
+		}
+		outcome = RoutedLateAdmitOutcomeAdmitted
+		if bal.StripeBlocked() || usdcFree <= 0 {
+			outcome = RoutedLateAdmitOutcomeAdmittedIneligible
+		}
+		return nil
+	})
+	if err != nil {
+		return RoutedHold{}, outcome, err
+	}
+	if alertEnqueued {
+		s.notifyKeySpendAlert()
+	}
+	return out, outcome, nil
 }
 
 // CloseRoutedHold closes an active routed hold and records an append-only
@@ -732,6 +1602,7 @@ func (s *Store) CloseRoutedHold(ctx context.Context, in RoutedCloseInput) (Route
 
 	var out RoutedCharge
 	var alertEnqueued bool
+	var newOverdraft int64
 	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		hold, found, err := scanRoutedHoldByID(ctx, conn, in.HoldID)
 		if err != nil {
@@ -754,6 +1625,8 @@ func (s *Store) CloseRoutedHold(ctx context.Context, in RoutedCloseInput) (Route
 		cachedTok := in.CachedPromptTokens
 		compTok := in.CompletionTokens
 		effectiveCacheRate := effectiveRoutedCacheRate(hold.PromptRatePerMtok, hold.PromptCacheHitRatePerMtok)
+		closePromptRate := hold.PromptRatePerMtok
+		closeCacheRate := effectiveCacheRate
 		var (
 			grossCredits   int64
 			videoUnits     int64
@@ -767,9 +1640,14 @@ func (s *Store) CloseRoutedHold(ctx context.Context, in RoutedCloseInput) (Route
 			return fmt.Errorf("%w: negative video_input dimension", ErrRoutedInvalid)
 		}
 		if in.UseBound {
-			promptTok = hold.MaxPromptTokens
-			cachedTok = 0
-			compTok = hold.MaxOutputTokens
+			obsPrompt, obsComp := promptTok, compTok
+			if hold.UnlimitedApplied {
+				promptTok, cachedTok, compTok = unlimitedUseBoundTokensForClose(in.SettleReason, obsPrompt, obsComp, hold.MaxPromptTokens, hold.MaxOutputTokens, in.UseBoundObserved)
+			} else {
+				promptTok = hold.MaxPromptTokens
+				cachedTok = 0
+				compTok = hold.MaxOutputTokens
+			}
 			videoUnits = hold.VideoMaxUnits
 			videoCredits = hold.VideoBoundCredits
 			grossCredits = hold.BoundCredits
@@ -823,11 +1701,19 @@ func (s *Store) CloseRoutedHold(ctx context.Context, in RoutedCloseInput) (Route
 				}
 				promptTok, cachedTok, visualDeducted = DeductVisualTokensFromPrompt(promptTok, cachedTok, reportedVisual, includedInPrompt)
 			}
-			computedText, err := ComputeRoutedCredits(promptTok, cachedTok, compTok, RateCardEntry{
-				PromptCreditsPerMtok:         hold.PromptRatePerMtok,
-				PromptCacheHitCreditsPerMtok: effectiveCacheRate,
-				CompletionCreditsPerMtok:     hold.CompletionRateMtok,
-			}, hold.GlobalMultiplierPPM)
+			closeRate := RateCardEntry{
+				PromptCreditsPerMtok:     closePromptRate,
+				CompletionCreditsPerMtok: hold.CompletionRateMtok,
+			}
+			closeRate.SetPromptCacheHitCreditsPerMtok(closeCacheRate)
+			if !hold.UnlimitedApplied && promptTok > 0 {
+				if prefillTiers := s.LongContextPrefillTiers(); len(prefillTiers) > 0 {
+					closeRate = ApplyLongContextPrefillTier(closeRate, promptTok, prefillTiers)
+					closePromptRate = closeRate.PromptCreditsPerMtok
+					closeCacheRate = closeRate.EffectivePromptCacheHitCreditsPerMtok()
+				}
+			}
+			computedText, err := ComputeRoutedCredits(promptTok, cachedTok, compTok, closeRate, hold.GlobalMultiplierPPM)
 			if err != nil {
 				return err
 			}
@@ -840,24 +1726,61 @@ func (s *Store) CloseRoutedHold(ctx context.Context, in RoutedCloseInput) (Route
 		}
 
 		chargedAt := in.Now.UTC().Format(time.RFC3339Nano)
+		// An offline hold skipped the balance check at late admit, so its
+		// charge may exceed what the account had. Measure, before charging,
+		// the paid USDC left after settled spend and funded (non-offline)
+		// holds (SPEC-005 §2.1d item 6).
+		var offlineUSDCAvailable int64
+		if hold.Offline && hold.Funding == RoutedFundingPrepaid {
+			bal, err := prepaidBalance(ctx, conn, hold.AccountID)
+			if err != nil {
+				return err
+			}
+			free, err := routedOfflineUSDCFreeTx(ctx, conn, hold.AccountID, bal)
+			if err != nil {
+				return err
+			}
+			offlineUSDCAvailable = max(free, 0)
+		}
 		wholesaleAppliedInt := 0
 		if hold.WholesaleApplied {
 			wholesaleAppliedInt = 1
+		}
+		unlimitedAppliedInt := 0
+		if hold.UnlimitedApplied {
+			// The zero bound already caps grossCredits at 0; keep it explicit.
+			grossCredits = 0
+			unlimitedAppliedInt = 1
+		}
+		if hold.FreeAccessApplied {
+			// Free access: never charged, never a seller's earnings. A close
+			// that served no tokens gives the daily free request back.
+			grossCredits = 0
+			in.SupplierOfferID, in.SellerAccountID, in.SellerPayoutAddress, in.SellerEarnedCredits = "", "", "", 0
+			if promptTok <= 0 && cachedTok <= 0 && compTok <= 0 {
+				if err := freeAccessReleaseTx(ctx, conn, hold); err != nil {
+					return err
+				}
+			}
+		}
+		freeAccessAppliedInt := 0
+		if hold.FreeAccessApplied {
+			freeAccessAppliedInt = 1
 		}
 		res, err := conn.ExecContext(ctx, `
 INSERT INTO routed_billing_charges (
     hold_id, request_id, account_id, model, normalized_model, funding, day,
     prompt_tokens, completion_tokens, cached_prompt_tokens,
     prompt_rate_per_mtok, prompt_cache_hit_rate_per_mtok, completion_rate_per_mtok, global_multiplier_ppm,
-    wholesale_applied,
+    wholesale_applied, unlimited_applied, free_access_applied,
     video_pricing_mode, video_billed_units, video_unit_rate, video_credits, video_visual_tokens_deducted,
     provider_share_bps, gross_credits, provider_credits, operator_credits,
     settle_reason, charged_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, ?, ?, ?)`,
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, ?, ?, ?)`,
 			hold.HoldID, hold.RequestID, hold.AccountID, hold.Model, hold.NormalizedModel, hold.Funding, hold.Day,
 			promptTok, compTok, cachedTok,
-			hold.PromptRatePerMtok, effectiveCacheRate, hold.CompletionRateMtok, hold.GlobalMultiplierPPM,
-			wholesaleAppliedInt,
+			closePromptRate, closeCacheRate, hold.CompletionRateMtok, hold.GlobalMultiplierPPM,
+			wholesaleAppliedInt, unlimitedAppliedInt, freeAccessAppliedInt,
 			hold.VideoPricingMode, videoUnits, hold.VideoUnitRate, videoCredits, visualDeducted,
 			grossCredits, grossCredits, in.SettleReason, chargedAt)
 		if err != nil {
@@ -869,6 +1792,16 @@ INSERT INTO routed_billing_charges (
 		}
 		if _, err := conn.ExecContext(ctx, `UPDATE routed_holds SET status = 'closed', closed_at = ? WHERE hold_id = ?`, chargedAt, hold.HoldID); err != nil {
 			return fmt.Errorf("routed billing: close hold: %w", err)
+		}
+		if hold.UnlimitedApplied {
+			admittedAt, perr := time.Parse(time.RFC3339Nano, hold.CreatedAt)
+			if perr != nil {
+				admittedAt = in.Now
+			}
+			// Runs inside CloseRoutedHold's BEGIN IMMEDIATE tx, shared with ReapStaleRoutedHolds.
+			if err := recordUnlimitedUsageWithOptionsTx(ctx, conn, s.unlimitedPlanConfig(), hold.AccountID, admittedAt, in.Now, promptTok, cachedTok, compTok, !in.UseBound); err != nil {
+				return err
+			}
 		}
 		supplierOfferID := strings.TrimSpace(in.SupplierOfferID)
 		sellerAccountID := strings.TrimSpace(in.SellerAccountID)
@@ -884,10 +1817,33 @@ INSERT INTO routed_billing_charges (
 		}
 		var usdcCharge int64
 		var eligibleUSDC int64
+		var overdraftCredits int64
 		if hold.Funding == RoutedFundingPrepaid {
-			_, usdcCharge, err = settlePromoHoldTx(ctx, conn, hold.AccountID, hold.RequestID, "routed", grossCredits, in.Now)
+			var promoCharge, promoID int64
+			var promoPreexisted bool
+			promoCharge, usdcCharge, promoID, promoPreexisted, err = settlePromoHoldWithIDTx(ctx, conn, hold.AccountID, hold.RequestID, "routed", grossCredits, in.Now)
 			if err != nil {
 				return err
+			}
+			if promoCharge > 0 {
+				if err := applyRoutedChargePromoRollupTx(ctx, conn, chargedAt, hold.AccountID, hold.NormalizedModel, hold.Model, hold.Funding, unlimitedAppliedInt, promoID, promoPreexisted, grossCredits, promoCharge); err != nil {
+					return err
+				}
+			}
+			if hold.Offline {
+				// The increase in the account's USDC deficit this charge
+				// causes: deficit = max(0, spent + funded held - paid), so
+				// overdraft = max(usdc_charge - available, 0). Other offline
+				// holds are not counted; each records its own on close.
+				overdraftCredits = max(usdcCharge-offlineUSDCAvailable, 0)
+				if overdraftCredits > 0 {
+					if _, err := conn.ExecContext(ctx, `
+INSERT INTO routed_overdrafts (hold_id, account_id, request_id, overdraft_credits, available_before_credits, gross_credits, cap_credits, created_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+						hold.HoldID, hold.AccountID, hold.RequestID, overdraftCredits, offlineUSDCAvailable+promoCharge, grossCredits, hold.BoundCredits, chargedAt); err != nil {
+						return fmt.Errorf("routed billing: insert overdraft: %w", err)
+					}
+				}
 			}
 			_, enqueued, err := syncRequestKeyTx(ctx, conn, hold.AccountID, hold.RequestID, in.Now)
 			if err != nil {
@@ -902,6 +1858,12 @@ INSERT INTO routed_billing_charges (
 				if err != nil {
 					return err
 				}
+			}
+			// An offline charge pays no affiliate commission and no seller
+			// share: part of it may be unfunded overdraft (SPEC-005 §2.1d
+			// item 6).
+			if hold.Offline {
+				eligibleUSDC = 0
 			}
 			// Never pay affiliate commission on top of seller-served payouts so total
 			// treasury outflow stays bounded below 100% of collected USDC.
@@ -954,6 +1916,10 @@ INSERT INTO routed_charge_suppliers (
 				chargeID, hold.HoldID, hold.RequestID, supplierOfferID, sellerAccountID, sellerPayoutAddr, sellerEarnedCredits, usdcCharge, eligibleUSDC, chargedAt); err != nil {
 				return fmt.Errorf("routed billing: insert charge supplier attribution: %w", err)
 			}
+			// cryptoAttributionTx reads this running total (SPEC-005 §2.1d item 2).
+			if err := addSupplierAttributedTx(ctx, conn, hold.AccountID, chargeID, eligibleUSDC); err != nil {
+				return err
+			}
 			// Preconditions above enforce RoutedFundingPrepaid + irreversible crypto headroom + non-self-dealing.
 			if sellerAccountID != "" && sellerEarnedCredits > 0 {
 				if err := accrueSellerEarningTx(ctx, conn, chargeID, hold.HoldID, supplierOfferID, hold.RequestID, sellerAccountID, sellerEarnedCredits, in.Now); err != nil {
@@ -973,11 +1939,13 @@ INSERT INTO routed_charge_suppliers (
 			PromptTokens:              promptTok,
 			CompletionTokens:          compTok,
 			CachedPromptTokens:        cachedTok,
-			PromptRatePerMtok:         hold.PromptRatePerMtok,
-			PromptCacheHitRatePerMtok: effectiveCacheRate,
+			PromptRatePerMtok:         closePromptRate,
+			PromptCacheHitRatePerMtok: closeCacheRate,
 			CompletionRateMtok:        hold.CompletionRateMtok,
 			GlobalMultiplierPPM:       hold.GlobalMultiplierPPM,
 			WholesaleApplied:          hold.WholesaleApplied,
+			UnlimitedApplied:          hold.UnlimitedApplied,
+			FreeAccessApplied:         hold.FreeAccessApplied,
 			VideoPricingMode:          hold.VideoPricingMode,
 			VideoBilledUnits:          videoUnits,
 			VideoUnitRate:             hold.VideoUnitRate,
@@ -990,16 +1958,33 @@ INSERT INTO routed_charge_suppliers (
 			OperatorCredits:           grossCredits,
 			SupplierOfferID:           supplierOfferID,
 			SellerEarnedCredits:       sellerEarnedCredits,
+			OverdraftCredits:          overdraftCredits,
 			SettleReason:              in.SettleReason,
 			ChargedAt:                 chargedAt,
 		}
+		newOverdraft = overdraftCredits
 		return nil
 	})
 	if err == nil && alertEnqueued {
 		s.notifyKeySpendAlert()
 	}
+	if err == nil && newOverdraft > 0 {
+		if obs := s.routedBillingObserver(); obs != nil {
+			obs.RoutedOverdraft(newOverdraft)
+		}
+	}
 	return out, err
 }
+
+// Stale-hold reads seek the partial index idx_routed_holds_active_created
+// (active holds only, by created_at), so the reaper reads only active holds
+// past the cutoff in created_at order instead of scanning every hold the
+// table has ever recorded. Both statements must keep the literal
+// status = 'active' predicate for the planner to use the partial index.
+const (
+	countStaleRoutedHoldsSQL = `SELECT COUNT(*) FROM routed_holds WHERE status = 'active' AND created_at < ?`
+	listStaleRoutedHoldsSQL  = `SELECT hold_id FROM routed_holds WHERE status = 'active' AND created_at < ? ORDER BY created_at ASC LIMIT ?`
+)
 
 // CountStaleRoutedHolds returns the number of active routed holds older than olderThan.
 func (s *Store) CountStaleRoutedHolds(ctx context.Context, olderThan time.Duration, now time.Time) (int, error) {
@@ -1008,7 +1993,7 @@ func (s *Store) CountStaleRoutedHolds(ctx context.Context, olderThan time.Durati
 	}
 	cutoff := now.UTC().Add(-olderThan).Format(time.RFC3339Nano)
 	var count int
-	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM routed_holds WHERE status = 'active' AND created_at < ?`, cutoff).Scan(&count); err != nil {
+	if err := s.db.QueryRowContext(ctx, countStaleRoutedHoldsSQL, cutoff).Scan(&count); err != nil {
 		return 0, fmt.Errorf("routed billing: count stale holds: %w", err)
 	}
 	return count, nil
@@ -1024,7 +2009,7 @@ func (s *Store) ReapStaleRoutedHolds(ctx context.Context, olderThan time.Duratio
 		limit = 100
 	}
 	cutoff := now.UTC().Add(-olderThan).Format(time.RFC3339Nano)
-	rows, err := s.db.QueryContext(ctx, `SELECT hold_id FROM routed_holds WHERE status = 'active' AND created_at < ? ORDER BY created_at ASC LIMIT ?`, cutoff, limit)
+	rows, err := s.db.QueryContext(ctx, listStaleRoutedHoldsSQL, cutoff, limit)
 	if err != nil {
 		return 0, fmt.Errorf("routed billing: list stale holds: %w", err)
 	}
@@ -1126,23 +2111,26 @@ func scanRoutedHoldWhere(ctx context.Context, q allowanceDB, clause, arg string)
 	var h RoutedHold
 	var stripeFundedInt int
 	var wholesaleAppliedInt int
+	var unlimitedAppliedInt int
 	var videoVisualIncludedInt int
+	var offlineInt int
+	var freeAccessInt int
 	var closed sql.NullString
 	err := q.QueryRowContext(ctx, `
 SELECT hold_id, account_id, request_id, model, normalized_model, funding, day,
        max_prompt_tokens, max_output_tokens, bound_credits, promo_bound_credits, stripe_funded,
        prompt_rate_per_mtok, prompt_cache_hit_rate_per_mtok, completion_rate_per_mtok, global_multiplier_ppm,
-       wholesale_applied,
+       wholesale_applied, unlimited_applied,
        video_pricing_mode, video_max_units, video_unit_rate, video_bound_credits, video_rate_card_sha256, video_visual_included_in_prompt,
-       status, created_at, closed_at
+       status, created_at, closed_at, offline, offline_admitted_at, free_access_applied
   FROM routed_holds
  WHERE `+clause, arg).Scan(
 		&h.HoldID, &h.AccountID, &h.RequestID, &h.Model, &h.NormalizedModel, &h.Funding, &h.Day,
 		&h.MaxPromptTokens, &h.MaxOutputTokens, &h.BoundCredits, &h.PromoBoundCredits, &stripeFundedInt,
 		&h.PromptRatePerMtok, &h.PromptCacheHitRatePerMtok, &h.CompletionRateMtok, &h.GlobalMultiplierPPM,
-		&wholesaleAppliedInt,
+		&wholesaleAppliedInt, &unlimitedAppliedInt,
 		&h.VideoPricingMode, &h.VideoMaxUnits, &h.VideoUnitRate, &h.VideoBoundCredits, &h.VideoRateCardSHA256, &videoVisualIncludedInt,
-		&h.Status, &h.CreatedAt, &closed,
+		&h.Status, &h.CreatedAt, &closed, &offlineInt, &h.OfflineAdmittedAt, &freeAccessInt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return RoutedHold{}, false, nil
@@ -1152,8 +2140,11 @@ SELECT hold_id, account_id, request_id, model, normalized_model, funding, day,
 	}
 	h.StripeFunded = stripeFundedInt == 1
 	h.WholesaleApplied = wholesaleAppliedInt == 1
+	h.UnlimitedApplied = unlimitedAppliedInt == 1
 	h.VideoVisualIncludedInPrompt = h.VideoPricingMode != "" && videoVisualIncludedInt == 1
 	h.ClosedAt = closed.String
+	h.Offline = offlineInt == 1
+	h.FreeAccessApplied = freeAccessInt == 1
 	return h, true, nil
 }
 
@@ -1168,11 +2159,13 @@ func scanRoutedChargeByRequestID(ctx context.Context, q allowanceDB, requestID s
 func scanRoutedChargeWhere(ctx context.Context, q allowanceDB, clause, arg string) (RoutedCharge, bool, error) {
 	var c RoutedCharge
 	var wholesaleAppliedInt int
+	var unlimitedAppliedInt int
+	var freeAccessAppliedInt int
 	err := q.QueryRowContext(ctx, `
 SELECT c.charge_id, c.hold_id, c.request_id, c.account_id, c.model, c.normalized_model, c.funding, c.day,
        c.prompt_tokens, c.completion_tokens, c.cached_prompt_tokens,
        c.prompt_rate_per_mtok, c.prompt_cache_hit_rate_per_mtok, c.completion_rate_per_mtok, c.global_multiplier_ppm,
-       c.wholesale_applied,
+       c.wholesale_applied, c.unlimited_applied, c.free_access_applied,
        c.video_pricing_mode, c.video_billed_units, c.video_unit_rate, c.video_credits, c.video_visual_tokens_deducted,
        c.provider_share_bps, c.gross_credits,
        CASE WHEN c.funding = 'prepaid' THEN COALESCE(
@@ -1186,17 +2179,20 @@ SELECT c.charge_id, c.hold_id, c.request_id, c.account_id, c.model, c.normalized
        ) ELSE 0 END,
        c.provider_credits, c.operator_credits,
        COALESCE(s.supplier_offer_id, ''), COALESCE(s.seller_earned_credits, 0),
+       COALESCE(o.overdraft_credits, 0),
        c.settle_reason, c.charged_at
   FROM routed_billing_charges c
   LEFT JOIN routed_charge_suppliers s ON s.charge_id = c.charge_id
+  LEFT JOIN routed_overdrafts o ON o.hold_id = c.hold_id
  WHERE `+clause, arg).Scan(
 		&c.ChargeID, &c.HoldID, &c.RequestID, &c.AccountID, &c.Model, &c.NormalizedModel, &c.Funding, &c.Day,
 		&c.PromptTokens, &c.CompletionTokens, &c.CachedPromptTokens,
 		&c.PromptRatePerMtok, &c.PromptCacheHitRatePerMtok, &c.CompletionRateMtok, &c.GlobalMultiplierPPM,
-		&wholesaleAppliedInt,
+		&wholesaleAppliedInt, &unlimitedAppliedInt, &freeAccessAppliedInt,
 		&c.VideoPricingMode, &c.VideoBilledUnits, &c.VideoUnitRate, &c.VideoCredits, &c.VideoVisualTokensDeducted,
 		&c.ProviderShareBps, &c.GrossCredits, &c.USDCChargeCredits, &c.ProviderCredits, &c.OperatorCredits,
 		&c.SupplierOfferID, &c.SellerEarnedCredits,
+		&c.OverdraftCredits,
 		&c.SettleReason, &c.ChargedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -1206,6 +2202,8 @@ SELECT c.charge_id, c.hold_id, c.request_id, c.account_id, c.model, c.normalized
 		return RoutedCharge{}, false, fmt.Errorf("routed billing: scan charge: %w", err)
 	}
 	c.WholesaleApplied = wholesaleAppliedInt == 1
+	c.UnlimitedApplied = unlimitedAppliedInt == 1
+	c.FreeAccessApplied = freeAccessAppliedInt == 1
 	return c, true, nil
 }
 
@@ -1220,21 +2218,37 @@ SELECT EXISTS(SELECT 1 FROM prepaid_stripe_payments WHERE account_id = ?)`, acco
 	if err != nil {
 		return hasStripe, PrepaidBalance{}, 0, 0, fmt.Errorf("billing: lookup prepaid balance for crypto headroom: %w", err)
 	}
-	var alreadyCommissioned, alreadySupplierSpend int64
-	if err = conn.QueryRowContext(ctx, `
-SELECT COALESCE((SELECT SUM(amount_credits) FROM prepaid_payments WHERE account_id = ?1 AND status = 'credited' AND payer <> 'stripe'), 0),
-       COALESCE((SELECT SUM(paid_spend_credits) FROM affiliate_ledger WHERE referred_account_id = ?1 AND status <> 'void'), 0),
-       COALESCE((SELECT SUM(rcs.eligible_usdc_credits) FROM routed_charge_suppliers rcs JOIN routed_billing_charges rc ON rc.charge_id = rcs.charge_id WHERE rc.account_id = ?1), 0)`,
-		accountID).Scan(&cryptoPaid, &alreadyCommissioned, &alreadySupplierSpend); err != nil {
-		return hasStripe, PrepaidBalance{}, 0, 0, fmt.Errorf("billing: lookup crypto eligible spend: %w", err)
+	attr, err := cryptoAttributionTx(ctx, conn, accountID)
+	if err != nil {
+		return hasStripe, PrepaidBalance{}, 0, 0, err
 	}
-	return hasStripe, bal, cryptoPaid, alreadyCommissioned + alreadySupplierSpend, nil
+	return hasStripe, bal, attr.cryptoPaid, attr.alreadyAttribs, nil
+}
+
+// cryptoAttributionTx sums credited non-Stripe deposits and spend already
+// attributed to affiliates or suppliers for accountID.
+func cryptoAttributionTx(ctx context.Context, conn *sql.Conn, accountID string) (cryptoAttribution, error) {
+	var cryptoPaid, alreadyCommissioned, alreadySupplierSpend int64
+	// One primary-key read of the trigger-kept totals (SPEC-005 §2.1d item 2):
+	// credited non-Stripe deposits, non-void affiliate paid spend, and
+	// supplier-eligible USDC of the account's routed charges.
+	if err := conn.QueryRowContext(ctx, `
+SELECT COALESCE((SELECT crypto_paid_credits FROM prepaid_ledger_totals WHERE account_id = ?1), 0),
+       COALESCE((SELECT affiliate_attributed_credits FROM prepaid_ledger_totals WHERE account_id = ?1), 0),
+       COALESCE((SELECT supplier_attributed_credits FROM prepaid_ledger_totals WHERE account_id = ?1), 0)`,
+		accountID).Scan(&cryptoPaid, &alreadyCommissioned, &alreadySupplierSpend); err != nil {
+		return cryptoAttribution{}, fmt.Errorf("billing: lookup crypto eligible spend: %w", err)
+	}
+	return cryptoAttribution{cryptoPaid: cryptoPaid, alreadyAttribs: alreadyCommissioned + alreadySupplierSpend}, nil
 }
 
 // unspentCryptoHeadroomTx computes remaining unspent crypto USDC deposit headroom
 // at admit time so accounts with older Stripe deposits (even after spending Stripe
 // before a fresh crypto deposit) can still route on fresh crypto.
-func unspentCryptoHeadroomTx(ctx context.Context, conn *sql.Conn, accountID string) (int64, bool, error) {
+//
+// bal is the caller's prepaidBalance read earlier in the same transaction,
+// with no balance write in between, so it is not read a second time.
+func unspentCryptoHeadroomTx(ctx context.Context, conn *sql.Conn, accountID string, bal PrepaidBalance) (int64, bool, error) {
 	var hasStripeInt int
 	if err := conn.QueryRowContext(ctx, `
 SELECT EXISTS(SELECT 1 FROM prepaid_stripe_payments WHERE account_id = ?)`, accountID).Scan(&hasStripeInt); err != nil {
@@ -1243,15 +2257,15 @@ SELECT EXISTS(SELECT 1 FROM prepaid_stripe_payments WHERE account_id = ?)`, acco
 	if hasStripeInt == 0 {
 		return 0, false, nil
 	}
-	hasStripe, bal, cryptoPaid, alreadyAttribs, err := cryptoHeadroomQueryTx(ctx, conn, accountID)
-	if err != nil || !hasStripe {
-		return 0, hasStripe, err
+	attr, err := cryptoAttributionTx(ctx, conn, accountID)
+	if err != nil {
+		return 0, true, err
 	}
+	cryptoPaid, alreadyAttribs := attr.cryptoPaid, attr.alreadyAttribs
 	var remaining int64
 	err = conn.QueryRowContext(ctx, `SELECT remaining_credits FROM prepaid_crypto_headroom WHERE account_id = ?`, accountID).Scan(&remaining)
 	if errors.Is(err, sql.ErrNoRows) {
-		priorConsumed := max(bal.SpentCredits, alreadyAttribs)
-		remaining = max(cryptoPaid-priorConsumed, 0)
+		remaining = cryptoHeadroomSeed(cryptoPaid, bal.SpentCredits, alreadyAttribs, 0, 0)
 	} else if err != nil {
 		return 0, true, fmt.Errorf("billing: lookup persisted crypto headroom: %w", err)
 	}

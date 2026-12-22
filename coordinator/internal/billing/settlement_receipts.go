@@ -629,10 +629,14 @@ type verifiedReceiptCreditRow struct {
 	accountScopeHash                     string
 	ledgerUsageSource, faultFlag         string
 	usageJSON, routeSnapshotJSON         string
+	memberPricingApplied                 bool
+	cacheHitRate                         sql.NullInt64
+	prefillMultiplierPPM                 int64
 }
 
 func loadVerifiedReceiptCreditRowTx(ctx context.Context, db settlementReceiptCreditSyncDB, requestID string, attemptN int64, providerID string) (verifiedReceiptCreditRow, bool, error) {
 	row := verifiedReceiptCreditRow{requestID: requestID, attemptN: attemptN, providerID: providerID}
+	var memberApplied int
 	err := db.QueryRowContext(ctx, `
 SELECT lrc.id, lrc.model, lrc.cached_prompt_tokens,
        lrc.prompt_tokens, lrc.completion_tokens, lrc.estimated_completion_tokens,
@@ -650,7 +654,9 @@ SELECT lrc.id, lrc.model, lrc.cached_prompt_tokens,
          ORDER BY lpis.id DESC
             LIMIT 1
        ) AS config_snapshot_id,
-       sao.usage_canonical_json, srs.route_snapshot_json
+       sao.usage_canonical_json, srs.route_snapshot_json,
+       COALESCE(lrc.member_pricing_applied, 0), lrc.prompt_cache_hit_rate_per_mtok,
+       COALESCE(lrc.prefill_multiplier_ppm, 1000000)
   FROM ledger_request_credits lrc
   JOIN settlement_receipt_verdicts srv
     ON srv.account_scope_hash = lrc.settlement_account_scope_hash
@@ -687,13 +693,14 @@ SELECT lrc.id, lrc.model, lrc.cached_prompt_tokens,
 		requestID,
 		attemptN,
 		providerID,
-	).Scan(&row.requestCreditID, &row.model, &row.cachedPromptTokens, &row.ledgerPrompt, &row.ledgerCompletion, &row.ledgerEstimate, &row.promptRate, &row.completionRate, &row.multiplier, &row.share, &row.ledgerGross, &row.ledgerProvider, &row.accountScopeHash, &row.ledgerUsageSource, &row.faultFlag, &row.configSnapshotID, &row.usageJSON, &row.routeSnapshotJSON)
+	).Scan(&row.requestCreditID, &row.model, &row.cachedPromptTokens, &row.ledgerPrompt, &row.ledgerCompletion, &row.ledgerEstimate, &row.promptRate, &row.completionRate, &row.multiplier, &row.share, &row.ledgerGross, &row.ledgerProvider, &row.accountScopeHash, &row.ledgerUsageSource, &row.faultFlag, &row.configSnapshotID, &row.usageJSON, &row.routeSnapshotJSON, &memberApplied, &row.cacheHitRate, &row.prefillMultiplierPPM)
 	if err != nil {
 		if err == sql.ErrNoRows {
 			return verifiedReceiptCreditRow{}, false, nil
 		}
 		return verifiedReceiptCreditRow{}, false, err
 	}
+	row.memberPricingApplied = memberApplied == 1
 	return row, true, nil
 }
 
@@ -753,16 +760,28 @@ func (s *Store) planVerifiedReceiptCreditTx(ctx context.Context, db settlementRe
 			return verifiedReceiptCreditPlan{quarantineReason: "missing_cache_config_snapshot"}, nil
 		}
 		rateEntry = RateFor(rewards.RateCard, row.model)
-		// SPEC-005-R015: a pool-model attempt's cache-hit rate is its route
-		// snapshot's signed entry rate, never a rate-card lookup.
-		if poolmanifest.IsPoolModelID(row.model) {
-			rateEntry = poolModelRateEntryFromRouteJSON(row.routeSnapshotJSON)
-		}
-		if rateEntry.PromptCreditsPerMtok != row.promptRate ||
-			rateEntry.CompletionCreditsPerMtok != row.completionRate ||
-			snapshotMultiplier != row.multiplier ||
-			snapshotShare != row.share {
-			return verifiedReceiptCreditPlan{quarantineReason: "cache_config_snapshot_rate_mismatch"}, nil
+		isPool := poolmanifest.IsPoolModelID(row.model) || route.PoolManifestSourced()
+		if row.memberPricingApplied && !isPool {
+			if !memberRateBoundsMatch(rateEntry, snapshotMultiplier, snapshotShare, row.prefillMultiplierPPM, row.promptRate, row.completionRate, row.multiplier, row.share, row.cacheHitRate) {
+				return verifiedReceiptCreditPlan{quarantineReason: "cache_config_snapshot_rate_mismatch"}, nil
+			}
+			rateEntry = RateCardEntry{
+				PromptCreditsPerMtok:     row.promptRate,
+				CompletionCreditsPerMtok: row.completionRate,
+			}
+			rateEntry.SetPromptCacheHitCreditsPerMtok(row.cacheHitRate.Int64)
+		} else {
+			// SPEC-005-R015: a pool-model attempt's cache-hit rate is its route
+			// snapshot's signed entry rate, never a rate-card lookup.
+			if poolmanifest.IsPoolModelID(row.model) {
+				rateEntry = poolModelRateEntryFromRouteJSON(row.routeSnapshotJSON)
+			}
+			if rateEntry.PromptCreditsPerMtok != row.promptRate ||
+				rateEntry.CompletionCreditsPerMtok != row.completionRate ||
+				snapshotMultiplier != row.multiplier ||
+				snapshotShare != row.share {
+				return verifiedReceiptCreditPlan{quarantineReason: "cache_config_snapshot_rate_mismatch"}, nil
+			}
 		}
 		current := ComputeCreditsWithCache(
 			ppFromNull(row.ledgerPrompt),

@@ -42,6 +42,14 @@ type Server struct {
 	startedAt     time.Time
 	// buyerHold is the in-memory rollout buyer hold (SPEC-006-R027).
 	buyerHold buyerHoldState
+	// replicationFence is the in-memory primary handoff fence (separate from
+	// buyerHold so fencing never clobbers a rollout hold).
+	replicationFence replicationFenceState
+	// readiness backs GET /readyz (draining after MarkNotReady).
+	readiness readinessState
+	// replicationMetrics, when set on a replication primary, appends
+	// gateway_replication_* gauges to operator-visible /metrics output.
+	replicationMetrics func() string
 	// instantFunding caches, per account, the last spendable-credit funding
 	// answer (instantFundingEntry) until it expires.
 	instantFunding       sync.Map
@@ -53,7 +61,11 @@ type Server struct {
 	prepaidOnlyQuotaWrites atomic.Uint64
 	fundingProbeInFlight   sync.Map
 	fundingProbeSem        chan struct{}
+	instantFundingProbeSem chan struct{}
 	syncFundingProbeSem    chan struct{}
+	gzipDecodeMu           sync.Mutex
+	gzipDecodeInFlight     int
+	gzipDecodeByAccount    map[string]int
 	fundingProbeCooldownMu sync.Mutex
 	fundingProbeCooldown   map[string]time.Time
 	cfgPath                string
@@ -75,6 +87,7 @@ type Server struct {
 	keyMgr        auth.KeyManager
 	demoMgr       auth.DemoManager
 	oauth         auth.OAuthProvider
+	googleOAuth   auth.OAuthProvider
 	now           func() time.Time
 	client        *http.Client
 	// allowance caches SPEC-050 admission answers (SPEC-050-R014).
@@ -83,6 +96,14 @@ type Server struct {
 	version          string
 	mu               sync.RWMutex
 	poolz            statusCache
+	// poolzFlight is the /poolz fetch in progress (guarded by mu).
+	poolzFlight *poolzFlight
+	// poolzFetchTimeout overrides the shared fetch bound (tests only).
+	poolzFetchTimeout time.Duration
+	poolzFetchErrors  atomic.Int64
+	poolzStaleServed  atomic.Int64
+	// inflight counts running handlers per route class (saturation gauge).
+	inflight inflightGauges
 	// routingMeta is a small TTL cache for /internal/routing probes. Without
 	// it, every sticky-eligible chat-completion AND every /v1/models request
 	// fires a coordinator roundtrip (the SPEC-004 audit's HIGH perf finding).
@@ -97,15 +118,26 @@ type Server struct {
 	relayBlindMetadataLimits *requestRateLimiter
 	usageReadLimits          *requestRateLimiter
 	plansLimits              *requestRateLimiter
+	deviceAuthLimits         *requestRateLimiter
+	devicePollCodeLimits     *requestRateLimiter
+	deviceAuthFailures       *deviceFailureLimiter
+	programInflightMu        sync.Mutex
+	programInflight          map[string]int
+	programFallbackLimitOnce sync.Once
+	programFallbackLimits    *requestRateLimiter
 	publicStatsLimits        *publicStatsRateLimiter
 	modelStats               *modelStatsAggregator
 	plansCatalogMu           sync.RWMutex
 	plansCatalogPayload      []byte
 	plansCatalogExpiresAt    time.Time
-	// coordinatorBillingTransport carries the coordinator client certificate
-	// for routed-billing calls when one is configured; nil otherwise
-	// (coordinator_tls.go).
+	publicSpeed              publicSpeedCache
+	// coordinatorBillingTransport is the pooled transport for routed and
+	// media billing calls, carrying the coordinator client certificate when
+	// one is configured (coordinator_tls.go).
 	coordinatorBillingTransport http.RoundTripper
+	// coordinatorBillingWrap, when set, wraps coordinatorBillingTransport
+	// (WithCoordinatorBillingTransportWrapper).
+	coordinatorBillingWrap func(http.RoundTripper) http.RoundTripper
 	// coordinatorTLS is the parsed coordinator client TLS configuration, or
 	// nil when no client certificate is configured.
 	coordinatorTLS *tls.Config
@@ -120,8 +152,20 @@ type Server struct {
 	// real one — so the money path can call it unguarded.
 	journal SettlementJournal
 	// journalAttempts bounds conflicted re-drives before quarantine.
-	journalAttempts                       *settlementJournalAttempts
-	publicFeedCache                       map[string]publicFeedCacheEntry
+	journalAttempts *settlementJournalAttempts
+	// offlineAdmit is the routed offline admit state: funding snapshots,
+	// rates and unsealed offline exposure (routed_offline_admit.go).
+	offlineAdmit routedOfflineAdmitState
+	// routedInflight refuses a concurrent duplicate routed request id
+	// without a database write (#215).
+	routedInflight  routedInflightRequests
+	publicFeedCache map[string]publicFeedCacheEntry
+	// inputRefs holds image-to-video start frames in memory only
+	// (video_input_reference.go).
+	inputRefs inputRefStore
+	// mediaPricing caches the parsed coordinator media rate card that
+	// GET /v1/models folds into routed media entries (media_pricing.go).
+	mediaPricing                          mediaPricingState
 	settlementReconcileNudgeMu            sync.Mutex
 	settlementReconcileNudgePending       []settlementReconcileNudge
 	settlementReconcileNudgeKeys          map[string]struct{}
@@ -130,14 +174,35 @@ type Server struct {
 	settlementReconcileCatchupRunning     bool
 	demandRetentionMu                     sync.Mutex
 	demandRetentionStop                   chan struct{}
-	// modelSlots holds the limits.model_shared_concurrency places, keyed by
-	// normalized model id. Read-only after New.
-	modelSlots     map[string]*modelSlots
-	modelSlotWait  time.Duration
-	routerBackend  *routerBackendManager
-	createdAt      int64
-	routedMu       sync.Mutex
-	routedInFlight map[string]struct{}
+	demandRetention                       time.Duration
+	demandQueueMu                         sync.RWMutex
+	demandQueue                           chan storage.DemandEvent
+	demandFlushCh                         chan chan struct{}
+	demandQueueDone                       chan struct{}
+	demandQueueClosed                     bool
+	demandDroppedTotal                    atomic.Uint64
+	journalRecoveryMu                     sync.Mutex
+	// modelSlots holds the limits.model_shared_concurrency slots, keyed by
+	// normalized model id.
+	modelSlotsMu      sync.Mutex
+	modelSlots        map[string]*modelSlots
+	modelSlotWait     time.Duration
+	routerBackend     *routerBackendManager
+	runtimePolicy     atomic.Pointer[RuntimePolicy]
+	runtimePolicyBase *RuntimePolicy
+	policyPollMu      sync.Mutex // serializes PollRuntimePolicyOnce runs
+	policyStateMu     sync.Mutex // guards policyState in-memory telemetry only (never held across I/O)
+	policyState       runtimePolicyPollState
+	sellerMarket      atomic.Pointer[SellerMarket] // SPEC-056 /v1/seller/* API; nil = off
+	// unlimitedSlots, unlimitedPacedLog, and unlimitedEntitled serve the
+	// Unlimited Plan (unlimited_plan.go).
+	unlimitedSlots      unlimitedSlots
+	unlimitedPacedLog   unlimitedPacedLogLimiter
+	unlimitedEntitledMu sync.Mutex
+	unlimitedEntitled   map[unlimitedEntitledKey]unlimitedEntitlementEntry
+	createdAt           int64
+	routedMu            sync.Mutex
+	routedInFlight      map[string]struct{}
 	// mediaMu guards mediaInFlight: media request ids of jobs running in
 	// this process, which journal recovery must not re-drive.
 	mediaMu       sync.Mutex
@@ -159,6 +224,11 @@ type Server struct {
 	videoDownloads         imageJobLimiter
 	imageJobs              imageJobLimiter
 	imageDrain             imageDrainState
+	audioJobs              imageJobLimiter
+	realtimeJobs           imageJobLimiter
+	realtimeMu             sync.Mutex
+	realtimeSessions       map[*realtimeSession]struct{}
+	audioStrikes           audioStrikeList
 	fundingStateMu         [64]sync.Mutex
 	fundingCacheMu         [64]sync.Mutex
 	fundingGen             [64]atomic.Uint64
@@ -171,14 +241,48 @@ type Server struct {
 	prepaidObs             map[string]*prepaidObservation
 	syncProbeFlights       map[string]*syncProbeFlight
 	rateCardDerivedMu      sync.Mutex
-	rateCardDerived        *publicRateCardDerivedCache
+	// rateCardMergedFetchMu coalesces merged rate-card fetches: one
+	// upstream fetch per cache miss, later callers reuse its result.
+	rateCardMergedFetchMu sync.Mutex
+	rateCardMergedFetch   *mergedRateCardFetch
+	rateCardSignedIndexMu sync.Mutex
+	rateCardSignedIndex   *signedRateCardIndex
+	rateCardDerived       *publicRateCardDerivedCache
 
-	publicModelsMu         sync.Mutex
-	publicModelsPayload    []byte
-	publicModelsExpiresAt  time.Time
-	publicModelsRouterSt   *routerBackendState
-	publicModelsEHBPEnable bool
-	publicModelsFlight     *publicModelsFlight
+	publicModelsMu        sync.Mutex
+	publicModelsPayload   []byte
+	publicModelsExpiresAt time.Time
+	// publicModelsFetchedAt is when publicModelsPayload was fetched.
+	// publicModelsFailing is set while the coordinator is down (transport
+	// error, timeout or 5xx) and that payload stands in for it (see
+	// publicModelsStaleServeWindow); publicModelsFailUntil is the earliest
+	// time of the next background refetch.
+	publicModelsFetchedAt    time.Time
+	publicModelsFailing      bool
+	publicModelsFailUntil    time.Time
+	publicModelsFetchErrors  atomic.Int64
+	publicModelsStaleServed  atomic.Int64
+	publicModelsRouterSt     *routerBackendState
+	publicModelsEHBPEnable   bool
+	publicModelsFlight       *publicModelsFlight
+	publicModelsHintID       string
+	publicModelsHintExpires  time.Time
+	publicModelsHintRouterSt *routerBackendState
+	publicModelsHintEHBP     bool
+
+	coordModelsReasoningMu        sync.RWMutex
+	coordModelsReasoningRefreshMu sync.Mutex
+	coordModelsReasoning          map[string][]string
+	coordModelsVision             map[string]bool
+	coordModelsKnown              map[string]bool
+	coordModelsReasoningAt        time.Time
+	coordModelsReasoningAttemptAt time.Time
+	supportHookOnce               sync.Once
+	supportHook                   *supportWebhookDispatcher
+	supportLimits                 *requestRateLimiter
+	supportEmailSem               chan struct{}
+	supportEmailWG                sync.WaitGroup
+	supportDrafts                 supportDraftCounters
 }
 
 type prepaidObservation struct {
@@ -191,20 +295,25 @@ type prepaidObservation struct {
 }
 
 type syncProbeFlight struct {
-	done          chan struct{}
-	joinedWaiters int
-	funded        bool
-	confirmedZero bool
-	semSaturated  bool
+	done           chan struct{}
+	joinedWaiters  int
+	funded         bool
+	confirmedZero  bool
+	semSaturated   bool
+	leaderCanceled bool
 }
 
 type publicModelsFlight struct {
 	done    chan struct{}
 	payload []byte
-	status  int
-	errType string
-	errCode string
-	errMsg  string
+	// stale is set when payload is the last good listing served because the
+	// coordinator was down; fetchedAt is when that listing was fetched.
+	stale     bool
+	fetchedAt time.Time
+	status    int
+	errType   string
+	errCode   string
+	errMsg    string
 }
 
 // readStore returns the read-only view of the database. M2-4: this
@@ -229,12 +338,14 @@ type Store interface {
 	storage.SwarmUsageStore
 	storage.WalletSessionStore
 	storage.WalletAuthStore
+	storage.DeviceAuthStore
 	storage.RelayBlindStore
 	storage.AuditStore
 	storage.FeedbackStore
 	storage.CapacityStore
 	storage.HealthStore
 	storage.ExplorerStore
+	storage.SupportTicketStore
 	// HasImportRecord reports whether the database was seeded by
 	// -import-db (deploy/tee/DB-IMPORT.md); see loadRuntimeKillSwitch.
 	HasImportRecord(ctx context.Context) (bool, error)
@@ -249,6 +360,7 @@ type Store interface {
 type ReadStore interface {
 	routingIdentityLookup
 	storage.ExplorerStore
+	storage.KeyValidator
 	LookupAccount(ctx context.Context, accountID string) (storage.Account, error)
 	DailyUsage(ctx context.Context, accountID, windowDate string) (int64, int64, error)
 	ListAPIKeys(ctx context.Context, accountID string) ([]storage.APIKeySummary, error)
@@ -262,14 +374,40 @@ type ReadStore interface {
 	BuyerDemandTimeseries(ctx context.Context, buyerHash string, since, until time.Time, hourly bool) ([]storage.BuyerUsageBucket, error)
 	GetSwarmUsageSummary(ctx context.Context, accountID, swarmID string) (storage.SwarmUsageSummary, error)
 	DemandServedPathLatencyPercentiles(ctx context.Context, since, until time.Time) ([]storage.DemandServedPathLatencyCell, error)
+	ListSupportTicketsByAccount(ctx context.Context, accountID, statusFilter string, limit int) ([]storage.SupportTicketSummary, error)
+	GetSupportTicketByAccount(ctx context.Context, ticketID, accountID string) (storage.SupportTicket, []storage.SupportTicketMessage, error)
+	GetSupportTicketByVisitorHash(ctx context.Context, ticketID, visitorTokenHash string) (storage.SupportTicket, []storage.SupportTicketMessage, error)
+	AdminListSupportTickets(ctx context.Context, filter storage.SupportTicketAdminFilter) ([]storage.SupportTicketSummary, error)
+	AdminGetSupportTicket(ctx context.Context, ticketID string) (storage.SupportTicket, []storage.SupportTicketMessage, error)
+	AdminListSupportDrafts(ctx context.Context, ticketID string) ([]storage.SupportTicketDraft, error)
+	CountActiveVisitorSupportTickets(ctx context.Context, since time.Time) (int, error)
 }
 
 type Option func(*Server)
 
 type statusCache struct {
+	// checkedAt/body are the last good /poolz answer (zero when none).
 	checkedAt time.Time
 	body      statusResponse
+	// failedAt/failErr record the last failed fetch, for the retry backoff.
+	failedAt time.Time
+	failErr  error
 }
+
+const (
+	// poolzFreshTTL is how long a /poolz answer is used without refetching.
+	poolzFreshTTL = 10 * time.Second
+	// poolzStaleServeWindow bounds how old a last good answer may be and
+	// still stand in for a failed fetch. Past it, callers get the error.
+	poolzStaleServeWindow = 60 * time.Second
+	// poolzFailureBackoff spaces refetches after a failure, so a coordinator
+	// outage does not turn every buyer request into another /poolz call.
+	poolzFailureBackoff = 2 * time.Second
+)
+
+// poolzFetchTimeout bounds one shared fetch, body included (the coordinator
+// client bounds only the wait for response headers).
+const poolzFetchTimeout = 10 * time.Second
 
 func WithNow(fn func() time.Time) Option {
 	return func(s *Server) {
@@ -299,6 +437,16 @@ func WithVersion(v string) Option {
 	}
 }
 
+// WithGoogleOAuthProvider overrides the Google OAuth provider used by
+// /auth/google/start and /auth/google/callback.
+func WithGoogleOAuthProvider(provider auth.OAuthProvider) Option {
+	return func(s *Server) {
+		if provider != nil {
+			s.googleOAuth = provider
+		}
+	}
+}
+
 // WithReadStore registers a separate read-only handle for GET-only
 // handlers. The argument is typed as ReadStore (the narrow,
 // write-free interface) so callers can pass any read-only
@@ -309,6 +457,14 @@ func WithReadStore(store ReadStore) Option {
 		if store != nil {
 			s.readOnlyStore = store
 		}
+	}
+}
+
+// WithReplicationMetrics registers a callback emitting Prometheus-format
+// replication gauges on operator-authorized /metrics and /admin/metrics scrapes.
+func WithReplicationMetrics(fn func() string) Option {
+	return func(s *Server) {
+		s.replicationMetrics = fn
 	}
 }
 
@@ -336,6 +492,9 @@ func New(cfg config.Config, store Store, oauth auth.OAuthProvider, opts ...Optio
 		relayBlindMetadataLimits: newRequestRateLimiter(),
 		usageReadLimits:          newRequestRateLimiter(),
 		plansLimits:              newRequestRateLimiter(),
+		deviceAuthLimits:         newRequestRateLimiter(),
+		devicePollCodeLimits:     newRequestRateLimiter(),
+		deviceAuthFailures:       newDeviceFailureLimiter(),
 		publicStatsLimits:        newPublicStatsRateLimiter(),
 		modelStats:               newModelStatsAggregator(),
 		idlessDedupe:             newIdlessDedupeIndex(),
@@ -345,16 +504,31 @@ func New(cfg config.Config, store Store, oauth auth.OAuthProvider, opts ...Optio
 		modelSlots:               newModelSlots(cfg.Limits.ModelSharedConcurrency),
 		modelSlotWait:            modelSlotWait,
 		fundingProbeSem:          make(chan struct{}, 8),
+		instantFundingProbeSem:   make(chan struct{}, 2),
 		syncFundingProbeSem:      make(chan struct{}, 8),
+		gzipDecodeByAccount:      make(map[string]int),
+		supportLimits:            newRequestRateLimiter(),
+		supportEmailSem:          make(chan struct{}, supportEmailMaxInFlight),
 		routerBackend:            newRouterBackendManager(cfg.RouterBackend, cfg.Auth.KeyHashSecret, cfg.NonStreamRequestTimeout()),
 		routedInFlight:           make(map[string]struct{}),
 	}
 	for _, opt := range opts {
 		opt(s)
 	}
+	if s.googleOAuth == nil {
+		s.googleOAuth = auth.NewGoogleProvider(cfg.Auth.OAuth.Google, nil)
+	}
+	s.runtimePolicyBase = runtimePolicyFromConfig(cfg)
+	s.runtimePolicy.Store(s.runtimePolicyBase)
 	s.applyCoordinatorClientCert()
+	s.wrapCoordinatorBillingTransport()
+	if s.routerBackend != nil {
+		s.routerBackend.policyFn = s.policy
+	}
 	s.createdAt = s.now().Unix()
-	s.pruneDemandTelemetryRetention(context.Background())
+	s.demandRetention = resolveDemandTelemetryRetention(s.demandRetention, cfg.Storage.DemandRetentionHours)
+	s.startDemandTelemetryWriter()
+	s.pruneDemandTelemetryRetention(context.Background(), demandTelemetryStartupPruneBudget)
 	s.startDemandTelemetryRetentionPruner()
 	s.loadRuntimeKillSwitch(context.Background())
 	return s
@@ -374,6 +548,9 @@ func (s *Server) loadRuntimeKillSwitch(ctx context.Context) {
 		s.cfg.KillSwitch.DemoOnly = state.DemoOnly
 		s.cfg.KillSwitch.AllPublicAPI = state.AllPublicAPI
 		s.cfg.KillSwitch.InstantSignupOff = state.InstantSignupOff
+		// Config can only add the seller switch: rows written before it
+		// existed read as false.
+		s.cfg.KillSwitch.SellerMarketplaceOff = s.cfg.KillSwitch.SellerMarketplaceOff || state.SellerMarketplaceOff
 		return
 	}
 	imported, lookupErr := s.store.HasImportRecord(ctx)
@@ -381,6 +558,7 @@ func (s *Server) loadRuntimeKillSwitch(ctx context.Context) {
 		s.cfg.KillSwitch.DemoOnly = true
 		s.cfg.KillSwitch.AllPublicAPI = true
 		s.cfg.KillSwitch.InstantSignupOff = true
+		s.cfg.KillSwitch.SellerMarketplaceOff = true
 		slog.Error("runtime kill switch unusable; failing closed with every kill switch set",
 			"error", err, "stored_state", err == nil, "import_record", imported, "import_record_error", lookupErr)
 		return
@@ -396,10 +574,19 @@ func (s *Server) Handler() http.Handler {
 		mux.HandleFunc("/auth/github/start", s.handleGitHubStart)
 		mux.HandleFunc("/auth/github/callback", s.handleGitHubCallback)
 	}
+	if s.cfg.Auth.GoogleOAuthEnabled {
+		mux.HandleFunc("/auth/google/start", s.handleGoogleStart)
+		mux.HandleFunc("/auth/google/callback", s.handleGoogleCallback)
+	}
 	mux.Handle("/auth/handoff/exchange", s.withCORS(http.MethodPost, http.HandlerFunc(s.handleHandoffExchange)))
 	mux.Handle("/auth/demo-session", s.withCORSWithCredentials(http.MethodPost, http.HandlerFunc(s.handleDemoSession)))
 	mux.Handle("/v1/auth/wallet/challenge", s.withCORS(http.MethodPost, http.HandlerFunc(s.handleWalletAuthChallenge)))
 	mux.Handle("/v1/auth/wallet/verify", s.withCORS(http.MethodPost, http.HandlerFunc(s.handleWalletAuthVerify)))
+	// SPEC-006-R040: RFC 8628 device authorization (features.device_auth).
+	mux.HandleFunc("/v1/auth/device/start", s.handleDeviceAuthStart)
+	mux.HandleFunc("/v1/auth/device/poll", s.handleDeviceAuthPoll)
+	mux.Handle("/v1/auth/device/lookup", s.withCORS(http.MethodPost, http.HandlerFunc(s.handleDeviceAuthLookup)))
+	mux.Handle("/v1/auth/device/approve", s.withCORS(http.MethodPost, http.HandlerFunc(s.handleDeviceAuthApprove)))
 	mux.HandleFunc("/auth/api-keys", s.handleAPIKeys)
 	mux.HandleFunc("/auth/api-keys/", s.handleAPIKeyAction)
 	mux.HandleFunc("/v1/signup/instant", s.handleInstantSignup)
@@ -415,6 +602,7 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("/v1/.well-known/hpke-keys", s.withCORS(http.MethodGet, http.HandlerFunc(s.handleEHBPWellKnownKeys)))
 	mux.Handle("/v1/ehbp/keys", s.withCORS(http.MethodGet, http.HandlerFunc(s.handleEHBPKeysJSON)))
 	mux.Handle(ehbpAttestationPath, s.withCORS(http.MethodGet, http.HandlerFunc(s.handleEHBPAttestation)))
+	mux.Handle(upstreamEvidencePathPrefix, s.withCORS(http.MethodGet, http.HandlerFunc(s.handleUpstreamEvidence)))
 	mux.Handle("/v1/openrouter/models", s.withCORS(http.MethodGet, http.HandlerFunc(s.handleOpenRouterModels)))
 	mux.HandleFunc("/v1/usage", s.handleUsage)
 	// SPEC-006 §5.5.2 request inspector (malibu-core#156).
@@ -427,8 +615,15 @@ func (s *Server) Handler() http.Handler {
 	// SPEC-006 §5.12 routed image generation, billed per image (SPEC-005 §2.1e).
 	mux.Handle("/v1/images/generations", s.withCORS(http.MethodPost, http.HandlerFunc(s.handleImageGenerations)))
 	mux.Handle("/v1/images/edits", s.withCORS(http.MethodPost, http.HandlerFunc(s.handleImageEdits)))
+	// SPEC-006-R041 routed voice, billed per character or second.
+	mux.Handle("/v1/audio/speech", s.withCORS(http.MethodPost, http.HandlerFunc(s.handleAudioSpeech)))
+	mux.Handle("/v1/audio/transcriptions", s.withCORS(http.MethodPost, http.HandlerFunc(s.handleAudioTranscriptions)))
+	mux.HandleFunc("/v1/realtime", s.handleRealtime)
 	mux.Handle("/v1/media/charges", s.withCORS(http.MethodGet, http.HandlerFunc(s.handleMediaCharges)))
 	mux.Handle("/v1/videos", s.withCORSMethods([]string{http.MethodGet, http.MethodPost}, http.HandlerFunc(s.handleVideos)))
+	// Start frames for the video upstream: unauthenticated capability URLs,
+	// matched before the generic /v1/videos/ prefix (longest pattern wins).
+	mux.Handle(inputRefPathPrefix, http.HandlerFunc(s.handleVideoInputReference))
 	mux.Handle("/v1/videos/", s.withCORSMethods([]string{http.MethodGet, http.MethodPost, http.MethodDelete}, http.HandlerFunc(s.handleVideoByID)))
 	mux.Handle("/v1/receipts/", s.withCORS(http.MethodGet, http.HandlerFunc(s.handleBuyerReceipt)))
 	mux.HandleFunc("/v1/creator/", s.handleCreatorProxy)
@@ -451,9 +646,14 @@ func (s *Server) Handler() http.Handler {
 	// Base USDC Affiliate Program (#2710) & Node/Affiliate USDC Withdrawals (#2709).
 	mux.Handle("/v1/affiliate/", s.withCORSMethods([]string{http.MethodGet, http.MethodPost}, http.HandlerFunc(s.handleAffiliateProxy)))
 	mux.Handle("/v1/payout/", s.withCORSMethods([]string{http.MethodGet, http.MethodPost}, http.HandlerFunc(s.handlePayoutAccountProxy)))
-	// Malibu Wholesale Pass v3 plans surface.
+	s.mountSellerRoutes(mux) // SPEC-056 seller marketplace API
+	// Malibu Plans surface.
 	mux.Handle("/v1/plans", s.withCORSMethods([]string{http.MethodGet}, http.HandlerFunc(s.handlePlansProxy)))
 	mux.Handle("/v1/plans/", s.withCORSMethods([]string{http.MethodGet, http.MethodPost}, http.HandlerFunc(s.handlePlansProxy)))
+	mux.Handle(promoValidatePath, s.withCORS(http.MethodPost, http.HandlerFunc(s.handlePromoValidate)))
+	mux.Handle(promoClaimPath, s.withCORS(http.MethodPost, http.HandlerFunc(s.handlePromoClaim)))
+	mux.Handle(promoClaimPrefixPath, s.withCORS(http.MethodDelete, http.HandlerFunc(s.handlePromoClaimDelete)))
+	mux.Handle(promoActivePath, s.withCORS(http.MethodGet, http.HandlerFunc(s.handlePromoActive)))
 	mux.Handle("/v1/relay-blind/route-reservations", s.withCORS(http.MethodPost, http.HandlerFunc(s.handleRelayBlindRouteReservations)))
 	mux.Handle(privacyDirectoryRoute, s.withCORS(http.MethodGet, http.HandlerFunc(s.handlePrivacyDirectory)))
 	mux.Handle(privacyDirectoryLogRoute, s.withCORS(http.MethodGet, http.HandlerFunc(s.handlePrivacyDirectoryLog)))
@@ -471,29 +671,47 @@ func (s *Server) Handler() http.Handler {
 	mux.Handle("/v1/sticky", s.withCORSMethods([]string{http.MethodGet, http.MethodDelete}, http.HandlerFunc(s.handleStickyDelete)))
 	mux.Handle("/v1/status", s.withCORS(http.MethodGet, http.HandlerFunc(s.handleStatus)))
 	mux.Handle("/v1/rate-card", s.withCORS(http.MethodGet, http.HandlerFunc(s.handlePublicRateCard)))
+	mux.Handle(publicMediaRateCardPath, s.withCORS(http.MethodGet, http.HandlerFunc(s.handlePublicMediaRateCard)))
 	mux.Handle("/v1/rate-card.sig", s.withCORS(http.MethodGet, http.HandlerFunc(s.handlePublicRateCardSig)))
 	mux.Handle("/v1/stats/overview", s.withCORS(http.MethodGet, http.HandlerFunc(s.handlePublicStatsOverview)))
 	mux.Handle("/v1/stats/routability", s.withCORS(http.MethodGet, http.HandlerFunc(s.handlePublicStatsRoutability)))
 	mux.Handle("/v1/stats/models", s.withCORS(http.MethodGet, http.HandlerFunc(s.handlePublicStatsModels)))
+	mux.Handle(publicSpeedPath, s.withCORS(http.MethodGet, http.HandlerFunc(s.handlePublicSpeed)))
 	mux.Handle("/v1/stats/providers", s.withCORS(http.MethodGet, http.HandlerFunc(s.handlePublicStatsProviders)))
 	mux.Handle("/v1/stats/genesis-leaderboard", s.withCORS(http.MethodGet, http.HandlerFunc(s.handlePublicStatsGenesisLeaderboard)))
 	mux.Handle("/v1/stats/flop-leaderboard", s.withCORS(http.MethodGet, http.HandlerFunc(s.handlePublicStatsFlopLeaderboard)))
 	mux.Handle("/v1/flop/", s.withCORSMethods([]string{http.MethodGet, http.MethodPost}, http.HandlerFunc(s.handleFlopProxy)))
 	mux.Handle("/v1/network-stats", s.withCORS(http.MethodGet, http.HandlerFunc(s.handlePublicStatsOverview)))
 	mux.Handle("/v1/feedback", s.withCORSWithCredentials(http.MethodPost, http.HandlerFunc(s.handleFeedback)))
+	mux.Handle("/v1/tickets", s.withCORSMethods([]string{http.MethodGet, http.MethodPost}, http.HandlerFunc(s.handleTickets)))
+	mux.Handle("/v1/tickets/", s.withCORSMethods([]string{http.MethodGet, http.MethodPost}, http.HandlerFunc(s.handleTicketItem)))
+	mux.Handle("/v1/support/chat", s.withCORSMethods([]string{http.MethodPost}, http.HandlerFunc(s.handleSupportChatCreate)))
+	mux.Handle("/v1/support/chat/", s.withCORSMethods([]string{http.MethodGet, http.MethodPost}, http.HandlerFunc(s.handleSupportChatItem)))
 	mux.HandleFunc("/healthz", s.handleHealthz)
+	mux.HandleFunc("/readyz", s.handleReadyz)
 	mux.HandleFunc("/metrics", s.handleMetrics)
 	mux.HandleFunc("/admin/feedback-summary", s.handleFeedbackSummary)
+	mux.HandleFunc("/admin/tickets", s.handleAdminTickets)
+	mux.HandleFunc("/admin/tickets/", s.handleAdminTicketItem)
 	mux.HandleFunc("/admin/demand-latency", s.handleDemandLatency)
 	mux.HandleFunc("/admin/kill-switch", s.handleKillSwitch)
 	mux.HandleFunc("/admin/buyer-hold", s.handleBuyerHold)
+	mux.HandleFunc("/admin/replication/status", s.handleAdminReplicationStatus)
+	mux.HandleFunc("/admin/replication/fence", s.handleAdminReplicationFence)
+	mux.HandleFunc("/admin/replication/unfence", s.handleAdminReplicationUnfence)
+	mux.HandleFunc("/admin/replication/demote-reset", s.handleAdminReplicationDemoteReset)
 	mux.HandleFunc("/admin/capacity-signal", s.handleCapacitySignal)
 	mux.HandleFunc("/admin/signup-metrics", s.handleSignupMetrics)
+	mux.HandleFunc("/admin/signups/summary", s.handleSignupsSummary)
+	mux.HandleFunc("/admin/notifications/stats", s.handleNotificationStats)
 	mux.HandleFunc("/admin/capacity-tier/evaluate", s.handleCapacityEvaluate)
 	mux.HandleFunc("/admin/settlement/reconcile", s.handleSettlementReconcile)
 	mux.HandleFunc("/admin/settlement/release-holds", s.handleSettlementReleaseHolds)
+	mux.HandleFunc("/admin/metrics", s.handleAdminMetrics)
 	mux.HandleFunc("/admin/router-backend/status", s.handleRouterBackendStatus)
 	mux.HandleFunc("/admin/router-backend/reload", s.handleRouterBackendReload)
+	mux.HandleFunc("/admin/policy", s.handleAdminPolicyStatus)
+	mux.HandleFunc("/admin/policy/reload", s.handleAdminPolicyReload)
 	if s.cfg.Explorer.Enabled {
 		mux.HandleFunc("/admin/explorer/buyers", s.handleExplorerBuyers)
 		mux.HandleFunc("/admin/explorer/buyers/", s.handleExplorerBuyerDetail)
@@ -504,6 +722,23 @@ func (s *Server) Handler() http.Handler {
 	}
 	mux.HandleFunc("/", s.handleNotFound)
 	return s.middleware(mux)
+}
+
+// handleAdminMetrics serves the full /metrics output, internal series
+// included, to the operator bearer only. Deployments whose edge proxy does
+// not route /metrics but forwards /admin/* can scrape it here.
+func (s *Server) handleAdminMetrics(w http.ResponseWriter, r *http.Request) {
+	// Authorize first, so a caller without the operator bearer gets 401
+	// whatever the method.
+	if !s.operatorAuthorized(w, r) {
+		return
+	}
+	if r.Method != http.MethodGet {
+		writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	s.handleMetrics(w, r)
 }
 
 func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
@@ -517,14 +752,65 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	if s.privacyMetricsAllowed(r) {
 		_, _ = w.Write([]byte(s.privacyRejectMetrics.prometheus()))
 		_, _ = w.Write([]byte(s.funnelMetrics.prometheus()))
+		_, _ = w.Write([]byte(s.demandTelemetryPrometheus()))
 	}
 	_, _ = w.Write([]byte(s.idlessDedupe.prometheus()))
 	_, _ = w.Write([]byte(s.journal.MetricsSnapshot().Prometheus()))
 	_, _ = w.Write([]byte(s.videoMetricsPrometheus(r.Context())))
+	if s.privacyMetricsAllowed(r) { // marketplace size is internal
+		_, _ = w.Write([]byte(s.sellerMetricsPrometheus()))
+		// Load and capacity are internal too.
+		_, _ = w.Write([]byte(s.inflight.prometheus()))
+		_, _ = w.Write([]byte(s.routedSlotsPrometheus()))
+		_, _ = w.Write([]byte(s.routedOfflinePrometheus()))
+	}
+	if s.privacyMetricsAllowed(r) { // support queue health is internal
+		_, _ = w.Write([]byte(s.supportWebhook().prometheus()))
+		_, _ = w.Write([]byte(s.supportDrafts.prometheus()))
+	}
+	if s.routerBackend != nil && s.privacyMetricsAllowed(r) { // routed load is internal
+		_, _ = w.Write([]byte(s.routerBackend.slots.prometheus()))
+	}
+	_, _ = w.Write([]byte(s.runtimePolicyPrometheus()))
+	if s.privacyMetricsAllowed(r) { // coordinator reachability is internal
+		_, _ = w.Write([]byte(s.poolzCachePrometheus()))
+	}
+	// Row counts and database size are internal. The store renders the
+	// last retention pass's numbers without querying.
+	if rm, ok := s.store.(retentionMetricsSource); ok && s.privacyMetricsAllowed(r) {
+		_, _ = w.Write([]byte(rm.RetentionMetricsPrometheus()))
+	}
+	if s.replicationMetrics != nil && s.privacyMetricsAllowed(r) {
+		_, _ = w.Write([]byte(s.replicationMetrics()))
+	}
+}
+
+// retentionMetricsSource is the SQLite store's table-retention metrics
+// (decision log Entry 77A); test stores need not implement it.
+type retentionMetricsSource interface {
+	RetentionMetricsPrometheus() string
+}
+
+func (s *Server) poolzCachePrometheus() string {
+	return fmt.Sprintf("# HELP gateway_poolz_fetch_errors_total Coordinator /poolz fetches that failed.\n"+
+		"# TYPE gateway_poolz_fetch_errors_total counter\n"+
+		"gateway_poolz_fetch_errors_total %d\n"+
+		"# HELP gateway_poolz_stale_served_total Answers served from a /poolz result older than the fresh TTL (during a refresh or after a failed fetch).\n"+
+		"# TYPE gateway_poolz_stale_served_total counter\n"+
+		"gateway_poolz_stale_served_total %d\n"+
+		"# HELP gateway_public_models_fetch_errors_total Coordinator /v1/models fetches that failed because the coordinator was down (transport error, timeout or 5xx) or the fetch panicked.\n"+
+		"# TYPE gateway_public_models_fetch_errors_total counter\n"+
+		"gateway_public_models_fetch_errors_total %d\n"+
+		"# HELP gateway_public_models_stale_served_total /v1/models answers served from the last good listing while the coordinator was down.\n"+
+		"# TYPE gateway_public_models_stale_served_total counter\n"+
+		"gateway_public_models_stale_served_total %d\n",
+		s.poolzFetchErrors.Load(), s.poolzStaleServed.Load(),
+		s.publicModelsFetchErrors.Load(), s.publicModelsStaleServed.Load())
 }
 
 func (s *Server) middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer s.inflight.begin(r.URL.Path)()
 		w = &scrubProviderIdentityWriter{ResponseWriter: w}
 		requestID := r.Header.Get("X-Request-ID")
 		requestIDClass := retry503RequestIDClassClientSupplied
@@ -534,28 +820,53 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 		}
 		if stripped := stripInternalMacProviderHeaders(r.Header); len(stripped) > 0 {
 			slog.Warn("internal header injection stripped", "request_id", requestID, "headers", stripped)
-			if s.shouldPersistInternalHeaderAudit(r) {
-				_ = s.store.InsertAuditEvent(context.Background(), storage.AuditEvent{
-					EventID: mustID("audit"), RequestID: requestID, Actor: "public_ingress", Type: "internal_header_injection_stripped",
-					Payload: fmt.Sprintf(`{"headers":%q}`, strings.Join(stripped, ",")), CreatedAt: s.now(),
-				})
-			} else {
-				unauthenticatedInternalProbes.Add(1)
-			}
+			func() {
+				leave, ok := s.EnterBackgroundWriter()
+				if !ok {
+					unauthenticatedInternalProbes.Add(1)
+					return
+				}
+				defer leave()
+				if s.shouldPersistInternalHeaderAudit(r) {
+					_ = s.store.InsertAuditEvent(context.Background(), storage.AuditEvent{
+						EventID: mustID("audit"), RequestID: requestID, Actor: "public_ingress", Type: "internal_header_injection_stripped",
+						Payload: fmt.Sprintf(`{"headers":%q}`, strings.Join(stripped, ",")), CreatedAt: s.now(),
+					})
+				} else {
+					unauthenticatedInternalProbes.Add(1)
+				}
+			}()
 		}
 		w.Header().Set("X-Request-ID", requestID)
-		if s.publicPaused(r.URL.Path) {
-			if (r.URL.Path == "/v1/messages" || r.URL.Path == "/v1/messages/count_tokens") && s.cfg.Features.AnthropicMessagesEnabled {
-				writeAnthropicMessagesError(w, http.StatusServiceUnavailable, "server_error", "public_api_paused", "Mac Provider beta is paused while capacity catches up. Please retry later.")
+		if malibuAliasRoute(r.URL.Path) {
+			if conflict := normalizeMalibuAliasRequestHeaders(r.Header); conflict != "" {
+				msg := conflict + " must be sent at most once and must match its X-MacProvider-* equivalent"
+				if (r.URL.Path == "/v1/messages" || r.URL.Path == "/v1/messages/count_tokens") && s.cfg.Features.AnthropicMessagesEnabled {
+					writeAnthropicMessagesError(w, http.StatusBadRequest, "invalid_request_error", "conflicting_header_alias", msg)
+					return
+				}
+				writeError(w, http.StatusBadRequest, "invalid_request_error", "conflicting_header_alias", msg)
 				return
 			}
-			writeError(w, http.StatusServiceUnavailable, "server_error", "public_api_paused", "Mac Provider beta is paused while capacity catches up. Please retry later.")
+		}
+		if s.publicPaused(r.URL.Path) {
+			if (r.URL.Path == "/v1/messages" || r.URL.Path == "/v1/messages/count_tokens") && s.cfg.Features.AnthropicMessagesEnabled {
+				writeAnthropicMessagesError(w, http.StatusServiceUnavailable, "server_error", "public_api_paused", "Malibu beta is paused while capacity catches up. Please retry later.")
+				return
+			}
+			writeError(w, http.StatusServiceUnavailable, "server_error", "public_api_paused", "Malibu beta is paused while capacity catches up. Please retry later.")
 			return
 		}
 		if s.buyerHeld(r) {
 			s.writeBuyerHeld(w, r)
 			return
 		}
+		leaveFence, fenced := s.enterReplicationFence(r)
+		if fenced {
+			s.writeReplicationFenced(w, r)
+			return
+		}
+		defer leaveFence()
 		ctx := context.WithValue(r.Context(), requestIDKey{}, requestID)
 		ctx = context.WithValue(ctx, requestIDClassKey{}, requestIDClass)
 		defer func() {
@@ -565,7 +876,7 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 					// streamed: let net/http drop the connection.
 					panic(recovered)
 				}
-				slog.Error("panic recovered", "panic", recovered, "request_id", requestID, "path", r.URL.Path, "stack", string(debug.Stack()))
+				slog.Error("panic recovered", "panic", recovered, "request_id", requestID, "path", logSafePath(r.URL.Path), "stack", string(debug.Stack()))
 				if (r.URL.Path == "/v1/messages" || r.URL.Path == "/v1/messages/count_tokens") && s.cfg.Features.AnthropicMessagesEnabled {
 					writeAnthropicMessagesError(w, http.StatusInternalServerError, "server_error", "internal_error", "Internal server error")
 					return
@@ -623,23 +934,124 @@ func addVaryHeaders(h http.Header, names ...string) {
 const (
 	maxModelsUpstreamBytes = 4 << 20
 	publicModelsCacheTTL   = 5 * time.Second
+	// publicModelsStaleServeWindow: when the coordinator /v1/models fetch
+	// fails (5xx, timeout, unreachable), GET /v1/models answers with the last
+	// good payload if it is at most this old, instead of an error.
+	// publicModelsFailBackoff spaces the fetch retries while it does.
+	publicModelsStaleServeWindow       = 10 * time.Minute
+	publicModelsFailBackoff            = 5 * time.Second
+	coordinatorGenericModelNotFoundMsg = "No provider has advertised the requested model. Call GET /v1/models to list currently available models."
+	notFoundHintModelCatalogKey        = "zai-org/glm-5.3-flash-uncensored"
 )
 
 func (s *Server) coordinatorModelsTimeout() time.Duration {
-	if t := s.cfg.CoordinatorTimeout(); t > 0 && t < publicUpstreamTimeout {
+	if t := s.policy().CoordinatorTimeout(); t > 0 && t < publicUpstreamTimeout {
 		return t
 	}
 	return publicUpstreamTimeout
 }
 
+func extractNotFoundHintModelID(body map[string]any) string {
+	data, ok := body["data"].([]any)
+	if !ok {
+		return ""
+	}
+	for _, item := range data {
+		entry, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		avail, _ := entry["available"].(bool)
+		if !avail {
+			continue
+		}
+		id, _ := entry["id"].(string)
+		id = strings.TrimSpace(id)
+		if id == "" || strings.HasPrefix(strings.ToLower(id), "pool/") {
+			continue
+		}
+		if config.NormalizeModelKey(id) == notFoundHintModelCatalogKey {
+			return id
+		}
+	}
+	return ""
+}
+
+func (s *Server) recordNotFoundHintModelID(hintID string, routerSt *routerBackendState, ehbpEnabled bool) {
+	s.publicModelsMu.Lock()
+	s.publicModelsHintID = hintID
+	s.publicModelsHintExpires = s.now().Add(publicModelsCacheTTL)
+	s.publicModelsHintRouterSt = routerSt
+	s.publicModelsHintEHBP = ehbpEnabled
+	s.publicModelsMu.Unlock()
+}
+
+func (s *Server) cachedNotFoundHintModelID() string {
+	now := s.now()
+	currentRouterSt := s.routerBackend.currentState()
+	currentEHBP := s.cfg.Features.EHBP.Enabled
+	s.publicModelsMu.Lock()
+	defer s.publicModelsMu.Unlock()
+	if s.publicModelsHintID == "" || !now.Before(s.publicModelsHintExpires) {
+		return ""
+	}
+	if s.publicModelsHintRouterSt != currentRouterSt || s.publicModelsHintEHBP != currentEHBP {
+		return ""
+	}
+	return s.publicModelsHintID
+}
+
+func (s *Server) enrichModelNotFoundBody(body []byte) []byte {
+	hintID := s.cachedNotFoundHintModelID()
+	if hintID == "" {
+		return body
+	}
+	var env map[string]any
+	if err := json.Unmarshal(body, &env); err != nil || env == nil {
+		return body
+	}
+	errObj, ok := env["error"].(map[string]any)
+	if !ok || errObj == nil {
+		return body
+	}
+	code, _ := errObj["code"].(string)
+	msg, _ := errObj["message"].(string)
+	if strings.TrimSpace(code) != "model_not_found" || strings.TrimSpace(msg) != coordinatorGenericModelNotFoundMsg {
+		return body
+	}
+	errObj["message"] = "No provider has advertised the requested model. Call GET /v1/models to list currently available models, including " + hintID + "."
+	updated, err := json.Marshal(env)
+	if err != nil {
+		return body
+	}
+	return updated
+}
+
 func (s *Server) cachedPublicModelsLocked(now time.Time) ([]byte, bool) {
-	if len(s.publicModelsPayload) == 0 || !now.Before(s.publicModelsExpiresAt) {
+	if len(s.publicModelsPayload) == 0 {
+		return nil, false
+	}
+	if !now.Before(s.publicModelsExpiresAt) {
 		return nil, false
 	}
 	if s.publicModelsRouterSt != s.routerBackend.currentState() || s.publicModelsEHBPEnable != s.cfg.Features.EHBP.Enabled {
 		return nil, false
 	}
 	return s.publicModelsPayload, true
+}
+
+// publicModelsStaleUsableLocked reports whether the last good /v1/models
+// payload may stand in for a failed coordinator fetch: it exists, is at most
+// publicModelsStaleServeWindow old, and was built for the current router
+// backend state and EHBP setting.
+func (s *Server) publicModelsStaleUsableLocked(now time.Time) bool {
+	if len(s.publicModelsPayload) == 0 || s.publicModelsFetchedAt.IsZero() {
+		return false
+	}
+	if now.Sub(s.publicModelsFetchedAt) > publicModelsStaleServeWindow {
+		return false
+	}
+	return s.publicModelsRouterSt == s.routerBackend.currentState() && s.publicModelsEHBPEnable == s.cfg.Features.EHBP.Enabled
 }
 
 func writeJSONRawBytes(w http.ResponseWriter, status int, payload []byte) {
@@ -659,6 +1071,9 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 		poolSelectHeader,
 		"X-MacProvider-Session-Signature",
 		"X-MacProvider-Session-Timestamp",
+		"X-Malibu-Pool-Select",
+		"X-Malibu-Session-Signature",
+		"X-Malibu-Session-Timestamp",
 		"Cookie",
 	)
 	if r.Method != http.MethodGet {
@@ -705,12 +1120,98 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	if poolID != "" {
 		poolAccountID = accountID
 	}
-	payload, errStatus, errType, errCode, errMsg := s.buildModelsPayload(r.Context(), requestID(r), r, authn, poolID, poolAccountID, true)
+	// While the coordinator is down, an authenticated listing that would
+	// otherwise be built from the full public view (no pool selection, wallet
+	// session, demo token or wholesale account) is answered at once with the
+	// last good public listing (publicModelsStaleServeWindow). Account-specific
+	// additions are missing until the coordinator is back; admission still
+	// enforces every per-key rule.
+	staleEligible := poolID == "" && authn.WalletSession == nil && !authn.Demo &&
+		(authn.Bearer == nil || !s.isWholesaleAccount(authn.Bearer.AccountID))
+	if staleEligible {
+		if stale, fetchedAt, ok := s.publicModelsWhileFailing(requestID(r)); ok {
+			s.writeStalePublicModels(w, r, stale, fetchedAt)
+			return
+		}
+	}
+	payload, errStatus, errType, errCode, errMsg, coordinatorDown := s.buildModelsPayload(r.Context(), requestID(r), r, authn, poolID, poolAccountID, true)
+	if coordinatorDown && staleEligible && r.Context().Err() == nil {
+		if stale, fetchedAt, ok := s.notePublicModelsCoordinatorDown(); ok {
+			s.writeStalePublicModels(w, r, stale, fetchedAt)
+			return
+		}
+	}
 	if errStatus != 0 {
 		writeError(w, errStatus, errType, errCode, errMsg)
 		return
 	}
-	writeJSONRawBytes(w, http.StatusOK, payload)
+	writeJSONRawBytes(w, http.StatusOK, s.maybeExpandModelsPayloadForRequest(r, payload))
+}
+
+// publicModelsWhileFailing returns the last good public /v1/models listing
+// while the coordinator is known to be down and that listing may stand in for
+// it (publicModelsStaleUsableLocked), starting a background refetch when one
+// is due.
+func (s *Server) publicModelsWhileFailing(reqID string) ([]byte, time.Time, bool) {
+	s.publicModelsMu.Lock()
+	defer s.publicModelsMu.Unlock()
+	now := s.now()
+	if !s.publicModelsFailing || !s.publicModelsStaleUsableLocked(now) {
+		return nil, time.Time{}, false
+	}
+	s.startPublicModelsRefreshLocked(now, reqID)
+	return s.publicModelsPayload, s.publicModelsFetchedAt, true
+}
+
+// notePublicModelsCoordinatorDown records a coordinator-down /v1/models fetch
+// (transport error, timeout or 5xx) and returns the last good public listing
+// when it may stand in. Further callers get that listing at once until a
+// background refetch succeeds or the listing ages out.
+func (s *Server) notePublicModelsCoordinatorDown() ([]byte, time.Time, bool) {
+	s.publicModelsFetchErrors.Add(1)
+	s.publicModelsMu.Lock()
+	defer s.publicModelsMu.Unlock()
+	now := s.now()
+	if !s.publicModelsStaleUsableLocked(now) {
+		s.publicModelsFailing = false
+		return nil, time.Time{}, false
+	}
+	if !s.publicModelsFailing {
+		s.publicModelsFailing = true
+		s.publicModelsFailUntil = now.Add(publicModelsFailBackoff)
+		slog.Warn("serving last good /v1/models while the coordinator is down",
+			"age_s", int(now.Sub(s.publicModelsFetchedAt).Seconds()))
+	}
+	return s.publicModelsPayload, s.publicModelsFetchedAt, true
+}
+
+// startPublicModelsRefreshLocked starts one detached public /v1/models fetch
+// when the coordinator is down, none is running and the backoff has passed.
+// Callers keep getting the last good listing meanwhile.
+func (s *Server) startPublicModelsRefreshLocked(now time.Time, reqID string) {
+	if s.publicModelsFlight != nil || now.Before(s.publicModelsFailUntil) {
+		return
+	}
+	// Space refetches even if this one hangs until its timeout.
+	s.publicModelsFailUntil = now.Add(publicModelsFailBackoff)
+	flight := &publicModelsFlight{done: make(chan struct{})}
+	s.publicModelsFlight = flight
+	state := s.routerBackend.currentState()
+	ehbp := s.cfg.Features.EHBP.Enabled
+	go s.runPublicModelsFetch(flight, reqID, state, ehbp)
+}
+
+// writeStalePublicModels answers with the last good public listing, marked
+// with X-Malibu-Stale and Age.
+func (s *Server) writeStalePublicModels(w http.ResponseWriter, r *http.Request, payload []byte, fetchedAt time.Time) {
+	s.publicModelsStaleServed.Add(1)
+	age := int64(s.now().Sub(fetchedAt) / time.Second)
+	if age < 0 {
+		age = 0
+	}
+	w.Header().Set("X-Malibu-Stale", "1")
+	w.Header().Set("Age", strconv.FormatInt(age, 10))
+	writeJSONRawBytes(w, http.StatusOK, s.maybeExpandModelsPayloadForRequest(r, payload))
 }
 
 func (s *Server) servePublicModels(w http.ResponseWriter, r *http.Request, start time.Time) {
@@ -729,83 +1230,124 @@ func (s *Server) servePublicModels(w http.ResponseWriter, r *http.Request, start
 	s.publicModelsMu.Lock()
 	if cached, ok := s.cachedPublicModelsLocked(start); ok {
 		s.publicModelsMu.Unlock()
-		writeJSONRawBytes(w, http.StatusOK, cached)
+		writeJSONRawBytes(w, http.StatusOK, s.maybeExpandModelsPayloadForRequest(r, cached))
 		return
 	}
-	if flight := s.publicModelsFlight; flight != nil {
+	if s.publicModelsFailing && s.publicModelsStaleUsableLocked(start) {
+		s.startPublicModelsRefreshLocked(start, requestID(r))
+		stale, fetchedAt := s.publicModelsPayload, s.publicModelsFetchedAt
 		s.publicModelsMu.Unlock()
-		select {
-		case <-flight.done:
-			if flight.status != 0 {
-				writeError(w, flight.status, flight.errType, flight.errCode, flight.errMsg)
-				return
-			}
-			writeJSONRawBytes(w, http.StatusOK, flight.payload)
-		case <-r.Context().Done():
-		}
+		s.writeStalePublicModels(w, r, stale, fetchedAt)
 		return
 	}
-	flight := &publicModelsFlight{done: make(chan struct{})}
-	s.publicModelsFlight = flight
-	sampledState := s.routerBackend.currentState()
-	sampledEHBP := s.cfg.Features.EHBP.Enabled
-	s.publicModelsMu.Unlock()
+	flight := s.publicModelsFlight
+	if flight == nil {
+		flight = &publicModelsFlight{done: make(chan struct{})}
+		s.publicModelsFlight = flight
+		state := s.routerBackend.currentState()
+		ehbp := s.cfg.Features.EHBP.Enabled
+		s.publicModelsMu.Unlock()
+		s.runPublicModelsFetch(flight, requestID(r), state, ehbp)
+	} else {
+		s.publicModelsMu.Unlock()
+	}
+	select {
+	case <-flight.done:
+	case <-r.Context().Done():
+		return
+	}
+	if r.Context().Err() != nil {
+		return
+	}
+	if flight.status != 0 {
+		writeError(w, flight.status, flight.errType, flight.errCode, flight.errMsg)
+		return
+	}
+	if flight.stale {
+		s.writeStalePublicModels(w, r, flight.payload, flight.fetchedAt)
+		return
+	}
+	writeJSONRawBytes(w, http.StatusOK, s.maybeExpandModelsPayloadForRequest(r, flight.payload))
+}
 
+// runPublicModelsFetch performs one shared public /v1/models fetch and
+// publishes its outcome on flight. It is detached from any caller's context
+// so a single aborted probe cannot poison concurrent followers.
+func (s *Server) runPublicModelsFetch(flight *publicModelsFlight, reqID string, sampledState *routerBackendState, sampledEHBP bool) {
 	var (
 		payload                  []byte
 		errStatus                int
 		errType, errCode, errMsg string
+		coordinatorDown          bool
 		completedNormally        bool
 	)
-	func() {
-		defer func() {
-			s.publicModelsMu.Lock()
-			if !completedNormally {
-				flight.status = http.StatusServiceUnavailable
-				flight.errType = "service_unavailable"
-				flight.errCode = "coordinator_unavailable"
-				flight.errMsg = "Coordinator unavailable"
-			} else if errStatus == 0 {
-				copied := append([]byte(nil), payload...)
-				s.publicModelsPayload = copied
-				s.publicModelsExpiresAt = s.now().Add(publicModelsCacheTTL)
-				s.publicModelsRouterSt = sampledState
-				s.publicModelsEHBPEnable = sampledEHBP
-				flight.payload = copied
-			} else {
-				flight.status = errStatus
-				flight.errType = errType
-				flight.errCode = errCode
-				flight.errMsg = errMsg
+	defer func() {
+		// The refetch may run on its own goroutine, outside net/http's
+		// per-request recovery: a panic here must not take the gateway down.
+		if p := recover(); p != nil {
+			s.publicModelsFetchErrors.Add(1)
+			slog.Error("public /v1/models fetch panicked", "panic", fmt.Sprint(p), "stack", string(debug.Stack()))
+		}
+		if coordinatorDown {
+			s.publicModelsFetchErrors.Add(1)
+		}
+		s.publicModelsMu.Lock()
+		now := s.now()
+		switch {
+		case !completedNormally:
+			flight.status = http.StatusServiceUnavailable
+			flight.errType = "service_unavailable"
+			flight.errCode = serviceUnavailableCode
+			flight.errMsg = serviceUnavailableMessage
+		case errStatus == 0:
+			copied := append([]byte(nil), payload...)
+			s.publicModelsPayload = copied
+			s.publicModelsExpiresAt = now.Add(publicModelsCacheTTL)
+			s.publicModelsFetchedAt = now
+			s.publicModelsFailing = false
+			s.publicModelsFailUntil = time.Time{}
+			s.publicModelsRouterSt = sampledState
+			s.publicModelsEHBPEnable = sampledEHBP
+			flight.payload = copied
+		case coordinatorDown && s.publicModelsStaleUsableLocked(now):
+			if !s.publicModelsFailing {
+				slog.Warn("serving last good /v1/models while the coordinator is down",
+					"status", errStatus, "code", errCode,
+					"age_s", int(now.Sub(s.publicModelsFetchedAt).Seconds()))
 			}
-			s.publicModelsFlight = nil
-			close(flight.done)
-			s.publicModelsMu.Unlock()
-		}()
-		// Decouple shared cache fill from leader client disconnects so a single
-		// aborted probe cannot poison concurrent followers or trigger fan-out.
-		fetchCtx, cancel := context.WithTimeout(context.Background(), s.coordinatorModelsTimeout())
-		defer cancel()
-		payload, errStatus, errType, errCode, errMsg = s.buildModelsPayload(fetchCtx, requestID(r), r, authResult{}, "", "", false)
-		completedNormally = true
+			s.publicModelsFailing = true
+			if s.publicModelsFailUntil.Before(now.Add(publicModelsFailBackoff)) {
+				s.publicModelsFailUntil = now.Add(publicModelsFailBackoff)
+			}
+			flight.payload = s.publicModelsPayload
+			flight.stale = true
+			flight.fetchedAt = s.publicModelsFetchedAt
+		default:
+			// A refusal (4xx, malformed listing, Tier-2 metadata unavailable)
+			// or no usable last good listing: fail closed.
+			s.publicModelsFailing = false
+			flight.status = errStatus
+			flight.errType = errType
+			flight.errCode = errCode
+			flight.errMsg = errMsg
+		}
+		s.publicModelsFlight = nil
+		close(flight.done)
+		s.publicModelsMu.Unlock()
 	}()
-
-	if r.Context().Err() != nil {
-		return
-	}
-	if errStatus != 0 {
-		writeError(w, errStatus, errType, errCode, errMsg)
-		return
-	}
-	writeJSONRawBytes(w, http.StatusOK, payload)
+	fetchCtx, cancel := context.WithTimeout(context.Background(), s.coordinatorModelsTimeout())
+	defer cancel()
+	// r is only read for pool selections; the public view has none.
+	payload, errStatus, errType, errCode, errMsg, coordinatorDown = s.buildModelsPayload(fetchCtx, reqID, nil, authResult{}, "", "", false)
+	completedNormally = true
 }
 
-func (s *Server) buildModelsPayload(ctx context.Context, reqID string, r *http.Request, authn authResult, poolID, poolAccountID string, preferFreshMeta bool) ([]byte, int, string, string, string) {
+func (s *Server) buildModelsPayload(ctx context.Context, reqID string, r *http.Request, authn authResult, poolID, poolAccountID string, preferFreshMeta bool) ([]byte, int, string, string, string, bool) {
 	reqCtx, cancel := context.WithTimeout(ctx, s.coordinatorModelsTimeout())
 	defer cancel()
 	upReq, err := http.NewRequestWithContext(reqCtx, http.MethodGet, strings.TrimRight(s.coordinatorBuyerURL(), "/")+"/v1/models", nil)
 	if err != nil {
-		return nil, http.StatusServiceUnavailable, "service_unavailable", "coordinator_unavailable", "Coordinator unavailable"
+		return nil, http.StatusServiceUnavailable, "service_unavailable", serviceUnavailableCode, serviceUnavailableMessage, false
 	}
 	// SPEC-006 v0.X R-G3 / SPEC-002 v1.4.2 R-2: gateway forwards the
 	// buyer-visible request id verbatim so the coordinator's
@@ -819,49 +1361,69 @@ func (s *Server) buildModelsPayload(ctx context.Context, reqID string, r *http.R
 	}
 	resp, err := s.client.Do(upReq)
 	if err != nil {
-		return nil, http.StatusServiceUnavailable, "service_unavailable", "coordinator_unavailable", "Coordinator unavailable"
+		if !errors.Is(ctx.Err(), context.Canceled) { // the buyer hung up
+			logCoordinatorUnavailable(reqID, "/v1/models")
+		}
+		return nil, http.StatusServiceUnavailable, "service_unavailable", serviceUnavailableCode, serviceUnavailableMessage, true
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		return nil, http.StatusBadGateway, "api_error", "coordinator_models_error", "Coordinator models error"
+		// Only a coordinator 5xx counts as down; a 4xx is a refusal.
+		return nil, http.StatusBadGateway, "api_error", "models_error", "Could not load models", resp.StatusCode >= http.StatusInternalServerError
 	}
 	rawBody, err := io.ReadAll(io.LimitReader(resp.Body, maxModelsUpstreamBytes+1))
-	if err != nil || int64(len(rawBody)) > maxModelsUpstreamBytes {
-		return nil, http.StatusBadGateway, "api_error", "coordinator_models_error", "Coordinator models error"
+	if err != nil {
+		// The connection broke or timed out mid-body.
+		return nil, http.StatusBadGateway, "api_error", "models_error", "Could not load models", true
+	}
+	if int64(len(rawBody)) > maxModelsUpstreamBytes {
+		return nil, http.StatusBadGateway, "api_error", "models_error", "Could not load models", false
 	}
 	var body map[string]any
 	if err := json.Unmarshal(rawBody, &body); err != nil || body == nil {
-		return nil, http.StatusBadGateway, "api_error", "coordinator_models_error", "Coordinator models error"
+		return nil, http.StatusBadGateway, "api_error", "models_error", "Could not load models", false
 	}
 	sanitizeModelsResponse(body, poolID)
-	annotateModelOutputLimits(body, s.cfg.Limits, authn.Demo)
+	if poolID == "" {
+		s.recordCoordinatorReasoningFromModelsBody(body, s.now())
+	}
+	annotateModelOutputLimits(body, s.policy().Limits, authn.Demo)
 	if !authn.Demo && authn.WalletSession == nil && (authn.Bearer == nil || !s.isWholesaleAccount(authn.Bearer.AccountID)) {
+		viewerAccountID := ""
+		if authn.Bearer != nil {
+			viewerAccountID = authn.Bearer.AccountID
+		}
 		s.mergeRouterBackendModels(body, poolID, false)
-		s.mergeRouterMediaModels(body, poolID)
+		s.mergeRouterMediaModels(body, poolID, viewerAccountID, s.currentMediaPricing)
 	}
 	// Strip/omit capabilities.ehbp after merging routed models: disabled gateways
 	// answer EHBP requests 404 ehbp_disabled, and routes without EHBP support
 	// must not advertise capabilities.ehbp=false.
 	stripModelsEHBPCapability(body, s.cfg.Features.EHBP.Enabled)
 	normalizeModelsResponse(body)
+	annotateModelServingPrecision(body)
 	if authn.WalletSession != nil {
 		filterModelsForWalletSession(body, walletModelAllowlist(authn.WalletSession.Session))
 	}
 	disclosure, ok := s.tier1DisclosureForModelsWithFreshness(body, reqCtx, preferFreshMeta)
 	if !ok {
-		return nil, http.StatusBadGateway, "api_error", "tier2_metadata_unavailable", "Coordinator Tier-2 metadata unavailable"
+		return nil, http.StatusBadGateway, "api_error", "tier2_metadata_unavailable", "Tier-2 metadata unavailable", false
 	}
 	if poolID == "" && s.cfg.Features.PublishPublicModelIDs() {
-		publishPublicModelIDs(body, &disclosure)
+		publishPublicModelIDsWithPolicy(body, &disclosure, s.policy())
+	}
+	annotateModelReasoningAliases(body)
+	if poolID == "" && !authn.Demo && authn.WalletSession == nil && authn.Bearer == nil {
+		s.recordNotFoundHintModelID(extractNotFoundHintModelID(body), s.routerBackend.currentState(), s.cfg.Features.EHBP.Enabled)
 	}
 	body["tier1_disclosure"] = disclosure
 	body["onboarding"] = modelsOnboardingMetadata()
 	encoded, err := json.Marshal(body)
 	if err != nil {
-		return nil, http.StatusBadGateway, "api_error", "coordinator_models_error", "Coordinator models error"
+		return nil, http.StatusBadGateway, "api_error", "models_error", "Could not load models", false
 	}
-	return encoded, 0, "", "", ""
+	return encoded, 0, "", "", "", false
 }
 
 // publishPublicModelIDs rewrites each GET /v1/models entry's `id` to its clean
@@ -869,6 +1431,10 @@ func (s *Server) buildModelsPayload(ctx context.Context, reqID string, r *http.R
 // the previous `id` to the front of `aliases` so legacy clients and metadata
 // matchers still see it.
 func publishPublicModelIDs(body map[string]any, disclosure *tier1Disclosure) {
+	publishPublicModelIDsWithPolicy(body, disclosure, nil)
+}
+
+func publishPublicModelIDsWithPolicy(body map[string]any, disclosure *tier1Disclosure, pol *RuntimePolicy) {
 	data, ok := body["data"].([]any)
 	if !ok || len(data) == 0 {
 		return
@@ -890,13 +1456,13 @@ func publishPublicModelIDs(body map[string]any, disclosure *tier1Disclosure) {
 		if oldID == "" || strings.HasPrefix(strings.ToLower(oldID), "pool/") {
 			continue
 		}
-		pubID := config.PublicModelIDFor(oldID)
+		pubID := pol.PublicModelIDFor(oldID)
 		if pubID != "" && !isPublicModelID(pubID) {
 			pubID = ""
 		}
 		// Routed media entries keep their configured id: the image and video
 		// handlers match configured ids and aliases only.
-		if mod, _ := entry["modality"].(string); mod == "image" || mod == "video" {
+		if mod, _ := entry["modality"].(string); isMediaModality(mod) {
 			pubID = ""
 		}
 		proposed := oldID
@@ -1069,7 +1635,7 @@ func normalizeModelsResponse(body map[string]any) {
 				}
 			}
 			// Chat-only default: image and video entries take no tools.
-			if mod, _ := entry["modality"].(string); mod != "image" && mod != "video" {
+			if mod, _ := entry["modality"].(string); !isMediaModality(mod) {
 				if tc, exists := caps["tool_choice"]; !exists || tc == nil {
 					caps["tool_choice"] = []any{}
 				}
@@ -1265,7 +1831,10 @@ func sanitizeModelEntryValue(key string, value any) (any, bool) {
 	case "object":
 		return value, valueIsStringEnum(value, "model")
 	case "owned_by":
-		return value, valueIsStringEnum(value, "macprovider")
+		if valueIsStringEnum(value, "malibu", "macprovider") {
+			return "malibu", true
+		}
+		return value, false
 	case "objective":
 		return value, valueIsStringEnum(value, "fast", "balanced", "accurate")
 	case "created", "provider_count", "context_length", "max_context_tokens", "max_output_tokens", "total_slots":
@@ -1669,6 +2238,12 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	if rp := s.policy(); rp != nil && (rp.Version > 0 || s.cfg.RuntimePolicy.Enabled) {
+		resp["policy_version"] = rp.Version
+		if rp.SHA256 != "" {
+			resp["policy_sha256"] = rp.SHA256
+		}
+	}
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -1693,7 +2268,7 @@ func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := s.now().UTC()
-	usageWindow, since, ok := usageWindowStart(r.URL.Query().Get("window"), now)
+	usageWindow, since, ok := usageWindowStartWithRetention(r.URL.Query().Get("window"), now, s.demandRetentionWindow())
 	if !ok {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_window", "window must be today, 7d, or 30d")
 		return
@@ -1718,7 +2293,7 @@ func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request) {
 	// telemetry: a slow or failed read leaves it empty and keeps the quota.
 	demandCtx, cancelDemand := context.WithTimeout(r.Context(), usageDemandReadTimeout)
 	buyerHash := demandBuyerHash(s.cfg.Auth.KeyHashSecret, validation.AccountID)
-	models, recent, err := s.readStore().BuyerDemandUsage(demandCtx, buyerHash, since, now.Add(-demandTelemetryRetention), usageRecentRequestsLimit)
+	models, recent, err := s.readStore().BuyerDemandUsage(demandCtx, buyerHash, since, now.Add(-s.demandRetentionWindow()), usageRecentRequestsLimit)
 	cancelDemand()
 	if err != nil {
 		slog.Warn("gateway usage demand read failed", "error", err)
@@ -1780,6 +2355,10 @@ const (
 // today (the default), else 7 or 30 days back, never earlier than the demand
 // rows the gateway keeps.
 func usageWindowStart(raw string, now time.Time) (string, time.Time, bool) {
+	return usageWindowStartWithRetention(raw, now, demandTelemetryRetention)
+}
+
+func usageWindowStartWithRetention(raw string, now time.Time, retention time.Duration) (string, time.Time, bool) {
 	var window string
 	var since time.Time
 	switch strings.TrimSpace(raw) {
@@ -1793,7 +2372,7 @@ func usageWindowStart(raw string, now time.Time) (string, time.Time, bool) {
 	default:
 		return "", time.Time{}, false
 	}
-	if kept := now.Add(-demandTelemetryRetention); since.Before(kept) {
+	if kept := now.Add(-retention); since.Before(kept) {
 		since = kept
 	}
 	return window, since, true
@@ -1810,6 +2389,10 @@ func usageKeysJSON(keys []storage.APIKeySummary) []map[string]any {
 			"prefix":     k.KeyHashPrefix,
 			"status":     k.Status,
 			"created_at": k.CreatedAt.UTC().Format(time.RFC3339),
+		}
+		if k.Label != "" {
+			// SPEC-006-R040: the client a device key was issued to.
+			key["label"] = k.Label
 		}
 		if !k.RevokedAt.IsZero() {
 			key["revoked_at"] = k.RevokedAt.UTC().Format(time.RFC3339)
@@ -1882,7 +2465,7 @@ func (s *Server) handleStickyDelete(w http.ResponseWriter, r *http.Request) {
 	accountID := authn.AccountID
 	upReq, err := http.NewRequestWithContext(r.Context(), r.Method, strings.TrimRight(s.cfg.Coordinator.OperatorURL, "/")+"/internal/sticky?account_id="+url.QueryEscape(accountID), nil)
 	if err != nil {
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "coordinator_unavailable", "Coordinator unavailable")
+		writeServiceUnavailable(w, r, writeError)
 		return
 	}
 	// SPEC-006 v0.X R-G3: gateway forwards the buyer-visible request id
@@ -1897,17 +2480,17 @@ func (s *Server) handleStickyDelete(w http.ResponseWriter, r *http.Request) {
 	upReq.Header.Set("Authorization", "Bearer "+s.cfg.Coordinator.UpstreamCoordinatorBearer())
 	resp, err := s.client.Do(upReq)
 	if err != nil {
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "coordinator_unavailable", "Coordinator unavailable")
+		writeServiceUnavailable(w, r, writeError)
 		return
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		writeError(w, http.StatusBadGateway, "api_error", "coordinator_sticky_error", "Coordinator sticky purge error")
+		writeError(w, http.StatusBadGateway, "api_error", "sticky_error", "Could not read or clear sticky routing")
 		return
 	}
 	var body map[string]any
 	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
-		writeError(w, http.StatusBadGateway, "api_error", "coordinator_sticky_error", "Coordinator sticky purge error")
+		writeError(w, http.StatusBadGateway, "api_error", "sticky_error", "Could not read or clear sticky routing")
 		return
 	}
 	writeJSON(w, resp.StatusCode, body)
@@ -1923,10 +2506,19 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, statusResponse{
 			Status: "down", Degraded: false,
 			Coordinator: coordinatorStatus{Status: "down", CheckedAt: s.now().Format(time.RFC3339)},
+			Auth:        s.statusAuthSummary(),
 		})
 		return
 	}
+	resp.Auth = s.statusAuthSummary()
 	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) statusAuthSummary() *statusAuth {
+	return &statusAuth{
+		GitHub: s.cfg.Auth.GitHubOAuthEnabled,
+		Google: s.cfg.Auth.GoogleOAuthEnabled,
+	}
 }
 
 func (s *Server) handleFeedback(w http.ResponseWriter, r *http.Request) {
@@ -1940,14 +2532,15 @@ func (s *Server) handleFeedback(w http.ResponseWriter, r *http.Request) {
 	}
 	ip := s.clientIP(r)
 	now := s.now()
+	limits := s.policy().Limits
 	var req struct {
 		Rating    int    `json:"rating"`
 		Comment   string `json:"comment"`
 		RequestID string `json:"request_id"`
 		Scope     string `json:"scope"`
 	}
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, s.cfg.Limits.MaxFeedbackBodyBytes)).Decode(&req); err != nil {
-		drainIfMaxBytesExceeded(w, r, err, s.cfg.Limits.MaxFeedbackBodyBytes+1)
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, limits.MaxFeedbackBodyBytes)).Decode(&req); err != nil {
+		drainIfMaxBytesExceeded(w, r, err, limits.MaxFeedbackBodyBytes+1)
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_feedback", "Invalid feedback")
 		return
 	}
@@ -1955,7 +2548,7 @@ func (s *Server) handleFeedback(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_rating", "rating must be 1 through 4")
 		return
 	}
-	if len([]byte(req.Comment)) > s.cfg.Limits.MaxFeedbackCommentBytes {
+	if len([]byte(req.Comment)) > limits.MaxFeedbackCommentBytes {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "comment_too_long", "comment too long")
 		return
 	}
@@ -1997,7 +2590,7 @@ func (s *Server) handleFeedback(w http.ResponseWriter, r *http.Request) {
 		accountID = validation.AccountID
 	}
 	if err := s.store.ReservePublicIssuance(r.Context(), storage.PublicIssuanceReservation{
-		Surface: "feedback", ClientIP: ip, WindowStart: now.Add(-time.Hour), Limit: s.cfg.Limits.FeedbackRequestsPerIPPerHour, CreatedAt: now,
+		Surface: "feedback", ClientIP: ip, WindowStart: now.Add(-time.Hour), Limit: limits.FeedbackRequestsPerIPPerHour, CreatedAt: now,
 	}); err != nil {
 		if errors.Is(err, storage.ErrRateLimit) {
 			writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "feedback_rate_limited", "Feedback rate limit exceeded")
@@ -2017,12 +2610,18 @@ func (s *Server) handleFeedback(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "feedback_id": event.EventID, "received_at": now.Format(time.RFC3339)})
 }
 
+type statusAuth struct {
+	GitHub bool `json:"github"`
+	Google bool `json:"google"`
+}
+
 type statusResponse struct {
 	Status      string            `json:"status"`
 	Degraded    bool              `json:"degraded"`
 	Coordinator coordinatorStatus `json:"coordinator"`
 	Pool        statusPool        `json:"pool"`
 	Models      []statusModel     `json:"models"`
+	Auth        *statusAuth       `json:"auth,omitempty"`
 	// ServingMaxContextTokens maps a model id to the largest context a
 	// serving provider grants (#1570): ready or busy, serving-eligible, full
 	// or not. The OpenRouter document advertises it. Not serialized.
@@ -2137,13 +2736,139 @@ type poolzResponse struct {
 }
 
 func (s *Server) statusFromPoolz(ctx context.Context) (statusResponse, error) {
-	s.mu.RLock()
-	if !s.poolz.checkedAt.IsZero() && s.now().Sub(s.poolz.checkedAt) < 10*time.Second {
-		cached := s.poolz.body
-		s.mu.RUnlock()
-		return cached, nil
+	if body, ok, err := s.poolzFromCache(); ok {
+		return body, err
 	}
-	s.mu.RUnlock()
+	// One shared fetch at a time, detached from any one caller (it carries
+	// no caller's cancellation or values): a caller that leaves stops
+	// waiting but does not abort the fetch, so every fetch ends as a cached
+	// answer or a recorded failure.
+	s.mu.Lock()
+	flight := s.poolzFlight
+	if flight == nil {
+		flight = &poolzFlight{done: make(chan struct{})}
+		s.poolzFlight = flight
+		go s.runPoolzFlight(context.Background(), flight)
+	}
+	s.mu.Unlock()
+	// With a last good answer on hand, do not wait for the refresh.
+	if body, ok := s.poolzStaleBody(); ok {
+		return body, nil
+	}
+	select {
+	case <-flight.done:
+		if flight.stale {
+			s.poolzStaleServed.Add(1)
+		}
+		return flight.body, flight.err
+	case <-ctx.Done():
+		return statusResponse{}, ctx.Err()
+	}
+}
+
+type poolzFlight struct {
+	done chan struct{}
+	body statusResponse
+	err  error
+	// stale marks body as the last good answer standing in for a failure.
+	stale bool
+}
+
+func (s *Server) runPoolzFlight(base context.Context, flight *poolzFlight) {
+	timeout := poolzFetchTimeout
+	if s.poolzFetchTimeout > 0 {
+		timeout = s.poolzFetchTimeout
+	}
+	fetchCtx, cancel := context.WithTimeout(base, timeout)
+	out, err := s.fetchPoolzRecovered(fetchCtx)
+	cancel()
+	s.mu.Lock()
+	now := s.now()
+	defer func() {
+		s.poolzFlight = nil
+		s.mu.Unlock()
+		close(flight.done)
+	}()
+	if err == nil {
+		s.poolz = statusCache{checkedAt: now, body: out}
+		flight.body = out
+		return
+	}
+	s.poolzFetchErrors.Add(1)
+	var statusErr *poolzStatusError
+	definitive := errors.As(err, &statusErr) && (statusErr.code == http.StatusUnauthorized || statusErr.code == http.StatusForbidden)
+	age := now.Sub(s.poolz.checkedAt)
+	if !definitive && !s.poolz.checkedAt.IsZero() && age >= 0 && age < poolzStaleServeWindow {
+		s.poolz.failedAt = now
+		s.poolz.failErr = err
+		flight.stale = true
+		slog.Warn("coordinator /poolz fetch failed; serving last good answer", "error", err, "age", age.Round(time.Second).String())
+		flight.body = s.poolz.body
+		return
+	}
+	// No good answer young enough (or the coordinator refused the operator
+	// key): fail closed and drop what is cached.
+	s.poolz = statusCache{failedAt: now, failErr: err}
+	flight.err = err
+}
+
+// fetchPoolzRecovered runs fetchPoolz outside any request's panic recovery,
+// so it turns a panic into a fetch error instead of crashing the process.
+func (s *Server) fetchPoolzRecovered(ctx context.Context) (out statusResponse, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			slog.Error("coordinator /poolz fetch panicked", "panic", fmt.Sprint(r))
+			out, err = statusResponse{}, fmt.Errorf("poolz fetch panicked: %v", r)
+		}
+	}()
+	return s.fetchPoolz(ctx)
+}
+
+// poolzStatusError is a non-2xx /poolz answer.
+type poolzStatusError struct{ code int }
+
+func (e *poolzStatusError) Error() string { return fmt.Sprintf("poolz status %d", e.code) }
+
+// poolzFromCache answers from the cache when it may: a fresh answer, or,
+// within the failure backoff, the last good answer (or the last error when
+// there is none young enough). ok=false means the caller should fetch.
+func (s *Server) poolzFromCache() (statusResponse, bool, error) {
+	now := s.now()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	c := s.poolz
+	age := now.Sub(c.checkedAt)
+	haveGood := !c.checkedAt.IsZero() && age >= 0
+	if haveGood && age < poolzFreshTTL {
+		return c.body, true, nil
+	}
+	if sinceFail := now.Sub(c.failedAt); !c.failedAt.IsZero() && sinceFail >= 0 && sinceFail < poolzFailureBackoff {
+		if haveGood && age < poolzStaleServeWindow {
+			s.poolzStaleServed.Add(1)
+			return c.body, true, nil
+		}
+		return statusResponse{}, true, c.failErr
+	}
+	return statusResponse{}, false, nil
+}
+
+// poolzStaleBody returns the last good answer while it is younger than the
+// stale window. A refresh is running when this is called.
+func (s *Server) poolzStaleBody() (statusResponse, bool) {
+	now := s.now()
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	age := now.Sub(s.poolz.checkedAt)
+	if s.poolz.checkedAt.IsZero() || age < 0 || age >= poolzStaleServeWindow {
+		return statusResponse{}, false
+	}
+	if age >= poolzFreshTTL {
+		s.poolzStaleServed.Add(1)
+	}
+	return s.poolz.body, true
+}
+
+func (s *Server) fetchPoolz(ctx context.Context) (statusResponse, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(s.cfg.Coordinator.OperatorURL, "/")+"/poolz", nil)
 	if err != nil {
 		return statusResponse{}, err
@@ -2156,24 +2881,17 @@ func (s *Server) statusFromPoolz(ctx context.Context) (statusResponse, error) {
 	req.Header.Set("Authorization", "Bearer "+s.cfg.Coordinator.OperatorKey)
 	resp, err := s.client.Do(req)
 	if err != nil {
-		s.flushStatusCache()
 		return statusResponse{}, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		s.flushStatusCache()
-		return statusResponse{}, fmt.Errorf("poolz status %d", resp.StatusCode)
+		return statusResponse{}, &poolzStatusError{code: resp.StatusCode}
 	}
 	var poolz poolzResponse
 	if err := json.NewDecoder(resp.Body).Decode(&poolz); err != nil {
-		s.flushStatusCache()
 		return statusResponse{}, err
 	}
-	out := aggregateStatus(poolz, s.cfg.Capacity.ReadyProviderDegradedThreshold, s.now())
-	s.mu.Lock()
-	s.poolz = statusCache{checkedAt: s.now(), body: out}
-	s.mu.Unlock()
-	return out, nil
+	return aggregateStatus(poolz, s.policy().Capacity.ReadyProviderDegradedThreshold, s.now()), nil
 }
 
 func (s *Server) coordinatorBuyerURL() string {
@@ -2184,6 +2902,8 @@ func (s *Server) coordinatorOperatorURL() string {
 	return s.cfg.Coordinator.OperatorURL
 }
 
+// flushStatusCache drops the cached /poolz answer and failure state. Tests
+// use it to start from a cold cache.
 func (s *Server) flushStatusCache() {
 	s.mu.Lock()
 	s.poolz = statusCache{}
@@ -2588,7 +3308,28 @@ func writeJSON(w http.ResponseWriter, status int, body any) {
 // not silently reintroduce finding H2 by defaulting a transient code to
 // false just because it took the fallback path.
 var gatewayRetryableByCode = map[string]bool{
+	// malibu-core#18 attested upstream: no TEE route or evidence relay
+	// briefly unavailable.
+	"tee_route_unavailable": true, "upstream_evidence_unavailable": true,
+	// SPEC-006-R040 device authorization: store briefly unavailable or at
+	// its live-authorization cap.
+	"device_auth_failed": true, "device_auth_busy": true, "device_code_attempts_exceeded": true,
+	// Public GET /v1/speed: the Unlimited covered model is briefly unknown.
+	"speed_unavailable": true,
+	// Planned replication handover fence (SPEC-006 v0.9.166).
+	"replication_fenced": true,
+	// SPEC-056 seller API: store, vault or identity briefly unavailable, and
+	// the per-minute probe and SIWE challenge budgets.
+	"seller_auth_unavailable": true, "seller_auth_failed": true, "seller_probe_rate_limited": true,
+	"seller_challenge_rate_limited": true, "seller_withdraw_rate_limited": true, "offers_list_failed": true,
+	"seller_denylist_unavailable": true, "seller_denylist_failed": true, "seller_reports_failed": true, "seller_analytics_failed": true, "seller_analytics_busy": true, "reports_busy": true,
+	"offer_create_failed": true, "offer_delete_failed": true, "offer_restore_failed": true,
+	"health_log_failed": true, "vault_error": true, "offer_update_failed": true, "provider_probe_failed": true,
+	"seller_ledger_unavailable": true, "seller_transfer_verifier_unavailable": true, "seller_payout_velocity_exceeded": true,
 	// Transient availability/timeout — the buyer should retry (SPEC-006 §5.2).
+	// The buyer host's media price copy returns after a cold start or a
+	// coordinator blip, unlike the coordinator's config-state 503.
+	"media_rate_card_unavailable": true,
 	// SPEC-052-R006 key list and budget calls whose store or coordinator is
 	// briefly unavailable.
 	"key_budgets_unavailable": true,
@@ -2600,21 +3341,23 @@ var gatewayRetryableByCode = map[string]bool{
 	"balance_alerts_unavailable": true,
 	// Quota-refill email settings store unavailable (malibu-core#208).
 	"notification_settings_unavailable": true,
-	"stripe_unavailable":                true,
-	"stripe_upstream_error":             true,
-	"alert_test_rate_limited":           true,
-	"no_provider_available":             true,
-	"provider_error":                    true,
-	"provider_timeout":                  true,
-	"provider_disconnected":             true,
-	"provider_failed":                   true,
-	"provisional_quota_exceeded":        true,
-	"preflight_rejected":                true,
-	"idempotency_unavailable":           true,
-	"rate_limited":                      true,
+	// Unlimited checkout could not read the account's sign-in.
+	"plans_unavailable":          true,
+	"stripe_unavailable":         true,
+	"stripe_upstream_error":      true,
+	"alert_test_rate_limited":    true,
+	"no_provider_available":      true,
+	"provider_error":             true,
+	"provider_timeout":           true,
+	"provider_disconnected":      true,
+	"provider_failed":            true,
+	"provisional_quota_exceeded": true,
+	"preflight_rejected":         true,
+	"idempotency_unavailable":    true,
+	"rate_limited":               true,
 	// Gateway-generated transient/availability codes (no coordinator-body
 	// equivalent — the gateway itself constructs these envelopes).
-	"coordinator_unavailable":   true,
+	"service_unavailable":       true,
 	"storage_unavailable":       true,
 	"upstream_provider_error":   true,
 	"invalid_provider_usage":    true,
@@ -2627,6 +3370,8 @@ var gatewayRetryableByCode = map[string]bool{
 	// three siblings — see gatewayPermanentCodes.)
 	"account_request_rate_exceeded":     true,
 	"account_concurrency_exceeded":      true,
+	"plan_slots_busy":                   true,
+	"plan_slow_lane_paced":              true,
 	"demo_concurrency_exceeded":         true,
 	"wallet_session_rate_limited":       true,
 	"wallet_session_storage_conflict":   true,
@@ -2640,16 +3385,20 @@ var gatewayRetryableByCode = map[string]bool{
 	// Operator-controlled capacity pauses (M-R2-3 + sweep): the wording on
 	// all three ("paused"/"closed ... while capacity catches up") already
 	// promises the buyer this resolves with time; the code must agree.
-	"public_api_paused":          true,
-	"demo_paused":                true,
-	"capacity_signup_closed":     true,
-	"routed_billing_unavailable": true,
-	"routed_backend_unavailable": true,
+	"public_api_paused":              true,
+	"demo_paused":                    true,
+	"capacity_signup_closed":         true,
+	"routed_billing_unavailable":     true,
+	"routed_backend_unavailable":     true,
+	"unlimited_capacity_unavailable": true,
 	// SPEC-006 §5.12 image generation: billing or the image provider was
 	// briefly unavailable; the job was refunded and may be retried.
 	"media_billing_unavailable": true,
 	"image_upstream_error":      true,
 	"image_upstream_timeout":    true,
+	// SPEC-006-R041 voice: the provider failed; the job was refunded.
+	"audio_upstream_error":   true,
+	"audio_upstream_timeout": true,
 	// SPEC-006-R033 video jobs: the job store or the video provider was
 	// briefly unavailable (a refused create was refunded).
 	"video_store_unavailable": true,
@@ -2660,6 +3409,19 @@ var gatewayRetryableByCode = map[string]bool{
 	// Same class as ehbp_keys_unavailable: the TEE attestation route is
 	// unconfigured or its upstream is unusable for now.
 	"ehbp_attestation_unavailable": true,
+	// First-party support chat/ticket transient errors.
+	"support_rate_limited":       true,
+	"support_limit_check_failed": true,
+	"support_store_failed":       true,
+	"support_token_failed":       true,
+	"support_unavailable":        true,
+	// Transient client upload timeout (HTTP 408): safe to retry on a fresh
+	// connection before any provider work or billing occurred. Distinct from
+	// request_timeout (permanent stream-ceiling cutoff).
+	"request_body_timeout": true,
+	// Visitor chat at its global cap or daily ceiling: clears as tickets
+	// close or the rolling window moves.
+	"support_chat_busy": true,
 }
 
 // gatewayPermanentCodes is the explicit "yes, false is correct" allow-list
@@ -2671,9 +3433,43 @@ var gatewayRetryableByCode = map[string]bool{
 // code must be explicitly triaged into one set or the other rather than
 // silently defaulting to false.
 var gatewayPermanentCodes = map[string]bool{
+	// malibu-core#18: a -tee model refuses plain HTTPS; evidence lookups.
+	"ehbp_required": true, "invalid_evidence_digest": true, "upstream_evidence_not_found": true, "upstream_evidence_route_absent": true,
+	// SPEC-006-R040 device authorization refusals.
+	"invalid_client_name": true, "device_code_not_found": true, "invalid_decision": true,
+	"device_approve_restricted_key": true, "too_many_api_keys": true,
+	// Affiliate program read refusals.
+	"program_restricted_key": true,
+	// First-party support chat/ticket permanent refusals.
+	"empty_patch": true, "human_takeover_active": true, "agent_operator_role_forbidden": true,
+	"invalid_category": true, "invalid_channel": true, "invalid_filter": true, "invalid_patch": true,
+	"invalid_reply": true, "invalid_sender_role": true, "invalid_status": true,
+	"invalid_support_request": true, "unsupported_media_type": true,
+	"ticket_closed": true, "ticket_message_limit": true, "ticket_not_found": true, "too_many_open_tickets": true,
+	"invalid_text": true, "empty_message": true, "message_too_long": true,
+	"invalid_subject": true, "subject_required": true, "subject_too_long": true,
+	"draft_not_pending": true, "draft_limit": true, "invalid_draft_decision": true,
+	// SPEC-056 seller API refusals.
+	"seller_marketplace_unavailable": true, "invalid_seller_key": true, "seller_console_auth_required": true, "seller_self_serve_closed": true,
+	"credential_reported": true, "invalid_report": true, "invalid_denylist_import": true, "invalid_denylist_remove": true, "denylist_entry_not_found": true,
+	"seller_management_key_forbidden": true, "siwe_verification_failed": true, "too_many_seller_keys": true,
+	"invalid_key": true, "vendor_not_supported": true, "no_servable_models": true,
+	"too_many_models": true, "invalid_offer": true, "offer_not_found": true, "invalid_payout_address": true,
+	"seller_ledger_invalid": true, "seller_auth_required": true, "payout_address_mismatch": true,
+	"payout_wallet_locked": true, "payout_wallet_signature_required": true, "too_many_offers": true,
+	"invalid_pricing": true, "model_not_supported": true, "duplicate_offer_for_credential": true,
+	"model_mismatch": true, "invalid_key_format": true, "provider_protocol_unsupported": true, "invalid_base_url": true,
+	"provider_quota_exhausted":      true,
+	"seller_payout_minimum_not_met": true, "seller_payout_not_found": true, "seller_payout_wallet_mismatch": true,
+	"seller_payout_self_dealing": true, "seller_payout_insufficient_available": true,
+	"seller_payout_already_in_flight": true, "seller_payout_state_invalid": true, "seller_payout_wallet_required": true,
+	"seller_key_not_for_inference": true, "seller_fresh_signin_required": true, "seller_terms_ack_required": true,
+	"seller_credit_convert_requires_console_account": true, "seller_credit_convert_minimum_not_met": true, "seller_credit_convert_idempotency_conflict": true,
 	// SPEC-006 §5.12 image generation refusals that a retry cannot change.
+	"audio_model_not_found": true, "audio_request_rejected": true, "websocket_required": true,
 	"image_model_not_found": true, "image_edits_unsupported": true, "image_url_delivery_unsupported": true,
 	"image_request_rejected": true, "media_model_unpriced": true, "media_billing_unsupported": true,
+	"crypto_funding_required": true, "content_policy_violation": true,
 	// The charge state of a completed image job is unknown: retrying could
 	// pay twice, so the caller must check /v1/media/charges first.
 	"media_charge_unconfirmed": true,
@@ -2705,7 +3501,8 @@ var gatewayPermanentCodes = map[string]bool{
 	"oauth_scope_forbidden": true, "invalid_handoff": true, "api_key_not_found": true,
 	// SPEC-006-R031 instant signup refusals.
 	"invalid_email": true, "invalid_agent": true, "email_not_accepted": true, "email_sign_in_required": true, "instant_signup_disabled": true,
-	"invalid_request_body": true, "request_too_large": true, "invalid_request": true, "invalid_tools": true,
+	"promo_signin_required": true,
+	"invalid_request_body":  true, "request_too_large": true, "invalid_request": true, "invalid_tools": true,
 	"ehbp_disabled": true, "invalid_ehbp_encapsulated_key": true, "invalid_ehbp_family": true,
 	"privacy_mode_ehbp_unsupported": true, "ehbp_pool_unsupported": true,
 	"routed_model_demo_unsupported": true,
@@ -2789,6 +3586,12 @@ var gatewayPermanentCodes = map[string]bool{
 	// GET /admin/signup-metrics: operator read, nothing to auto-retry.
 	"signup_metrics_failed":      true,
 	"signup_metrics_unavailable": true,
+	"signup_summary_failed":      true,
+	"signup_summary_unavailable": true,
+	"invalid_days":               true,
+	// GET /admin/notifications/stats: operator read, nothing to auto-retry.
+	"notification_stats_failed":      true,
+	"notification_stats_unavailable": true,
 	// Internal-fault codes: absent Retry-After/reset header and no
 	// "retry later" wording, so the sweep's rule doesn't require true —
 	// these are ambiguous store/settlement faults, not availability
@@ -2804,15 +3607,15 @@ var gatewayPermanentCodes = map[string]bool{
 	"demo_session_check_failed": true, "demo_token_issuance_failed": true,
 	"demo_session_record_failed": true, "api_key_rotation_failed": true,
 	"api_key_revoke_failed": true, "internal_error": true,
-	"coordinator_models_error": true, "coordinator_rate_card_error": true,
-	"coordinator_receipt_error": true, "coordinator_stats_error": true,
+	"models_error": true, "rate_card_error": true,
+	"receipt_error": true, "stats_error": true,
 	"tier2_metadata_unavailable": true, "demo_receipt_forbidden": true,
 	"wallet_session_receipt_forbidden": true,
 	"receipt_forbidden":                true,
 	"usage_load_failed":                true, "keys_load_failed": true,
 	"invalid_swarm_id": true, "invalid_seat_id": true,
 	"swarm_not_found": true, "swarm_usage_load_failed": true,
-	"coordinator_sticky_error": true, "feedback_limit_check_failed": true,
+	"sticky_error": true, "feedback_limit_check_failed": true,
 	"feedback_store_failed": true, "settlement_hold_not_found": true, "settlement_reconcile_load_failed": true, "settlement_release_holds_load_failed": true,
 	"nonce_unavailable": true, "docs_missing": true, "docs_render_failed": true,
 	"privacy_missing": true, "privacy_render_failed": true,
@@ -2843,9 +3646,12 @@ var gatewayPermanentCodes = map[string]bool{
 	// the stated boundary, so retrying it unchanged cannot succeed.
 	"invalid_privacy_mode": true, "privacy_mode_unsatisfied": true,
 	"invalid_sort_header":             true,
+	"unsupported_parameter":           true, // §5.4.6 item 5
 	"invalid_trust_header":            true,
+	"conflicting_header_alias":        true, // SPEC-006-R038
 	"zdr_stateful_unsupported":        true,
 	"enclave_cache_route_unsupported": true,
+	"upstream_response_too_large":     true,
 	// The stream reached its stream_ceiling while the provider was still
 	// producing. The same request runs into the same limit, and an automatic
 	// retry re-bills the partial output; the buyer lowers max_tokens instead.
@@ -2861,6 +3667,7 @@ var gatewayPermanentCodes = map[string]bool{
 	"model_not_allowed_for_key":             true,
 	"invalid_budget":                        true,
 	"invalid_allowed_models":                true,
+	"invalid_default_trust_tier":            true,
 	"invalid_budget_interval":               true,
 	"invalid_spend_alert":                   true,
 	"key_budget_rotation_blocked":           true,
@@ -2875,9 +3682,11 @@ var gatewayPermanentCodes = map[string]bool{
 	"customer_mismatch":                     true,
 	"no_payment_method":                     true,
 	"stripe_account_frozen":                 true,
-	"allowance_exhausted":                   true,
-	"routed_backend_error":                  true,
-	"unsupported_media":                     true,
+	// Keyless or instant-signup key tried Unlimited checkout.
+	"unlimited_sign_in_required": true,
+	"allowance_exhausted":        true,
+	"routed_backend_error":       true,
+	"unsupported_media":          true,
 	// Affiliate, payout account & direct deposit proxy codes (#2709, #2710).
 	"demo_forbidden":           true,
 	"wallet_session_forbidden": true,
@@ -2888,23 +3697,33 @@ var gatewayPermanentCodes = map[string]bool{
 	"upstream_error":           true,
 	// Wallet sign-in (SIWS / SIWE) auth codes: retrying an identical invalid,
 	// expired, or already-consumed wallet challenge cannot succeed.
-	"invalid_wallet_chain":          true,
-	"invalid_wallet_address":        true,
-	"invalid_wallet_domain":         true,
-	"challenge_generation_failed":   true,
-	"challenge_format_failed":       true,
-	"wallet_challenge_rate_limited": true,
-	"challenge_store_failed":        true,
-	"invalid_challenge":             true,
-	"challenge_lookup_failed":       true,
-	"challenge_reused":              true,
-	"challenge_expired":             true,
-	"challenge_mismatch":            true,
-	"challenge_message_mismatch":    true,
-	"invalid_signature":             true,
-	"api_key_generation_failed":     true,
-	"wallet_login_failed":           true,
-	"invalid_json":                  true,
+	"invalid_wallet_chain":            true,
+	"invalid_wallet_address":          true,
+	"invalid_wallet_domain":           true,
+	"challenge_generation_failed":     true,
+	"challenge_format_failed":         true,
+	"wallet_challenge_rate_limited":   true,
+	"challenge_store_failed":          true,
+	"invalid_challenge":               true,
+	"challenge_lookup_failed":         true,
+	"challenge_reused":                true,
+	"challenge_expired":               true,
+	"challenge_mismatch":              true,
+	"challenge_message_mismatch":      true,
+	"invalid_signature":               true,
+	"api_key_generation_failed":       true,
+	"wallet_login_failed":             true,
+	"invalid_json":                    true,
+	"replication_not_primary":         true,
+	"invalid_drain_timeout":           true,
+	"replication_fence_aborted":       true,
+	"replication_demote_in_progress":  true,
+	"invalid_demote_confirmation":     true,
+	"replication_not_fenced_drained":  true,
+	"replication_requests_in_flight":  true,
+	"replication_journal_not_empty":   true,
+	"replication_generation_mismatch": true,
+	"demote_reset_failed":             true,
 }
 
 func gatewayRetryable(code string) bool {
@@ -2927,10 +3746,16 @@ func gatewayRetryable(code string) bool {
 //     an operator-toggled pause that won't resolve for many seconds.
 var gatewayRetryAfterByCode = map[string]string{
 	"provisional_quota_exceeded": "3600",
-	"public_api_paused":          "30",
-	"demo_paused":                "30",
-	"capacity_signup_closed":     "30",
-	"no_provider_available":      "1",
+	// The gateway refetches media prices at most once a minute after a failure.
+	"media_rate_card_unavailable":    "60",
+	"public_api_paused":              "30",
+	"demo_paused":                    "30",
+	"capacity_signup_closed":         "30",
+	"unlimited_capacity_unavailable": "5",
+	"plan_slots_busy":                "1",
+	"no_provider_available":          "1",
+	"request_body_timeout":           "1",
+	"replication_fenced":             "2",
 }
 
 // gatewayTransientRetryAfterSeconds is a modest, bounded backoff hint the
@@ -2971,6 +3796,27 @@ func writeError(w http.ResponseWriter, status int, typ, code, message string) {
 		payload["macprovider"] = metadata
 	}
 	writeJSON(w, status, map[string]any{"error": payload})
+}
+
+// Buyers see this neutral code when an internal dependency cannot be reached
+// (#419). The internal reason stays in logs and demand telemetry.
+const (
+	serviceUnavailableCode    = "service_unavailable"
+	serviceUnavailableMessage = "The service is temporarily unavailable. Please retry shortly."
+)
+
+// writeServiceUnavailable answers 503 with Retry-After when the coordinator
+// cannot be reached. write is the endpoint's own error writer, so
+// /v1/messages keeps its Anthropic error shape.
+func writeServiceUnavailable(w http.ResponseWriter, r *http.Request, write func(w http.ResponseWriter, status int, typ, code, message string)) {
+	if r.Context().Err() == nil { // a buyer that hung up is not an outage
+		logCoordinatorUnavailable(requestID(r), r.URL.Path)
+	}
+	write(w, http.StatusServiceUnavailable, "service_unavailable", serviceUnavailableCode, serviceUnavailableMessage)
+}
+
+func logCoordinatorUnavailable(requestID, path string) {
+	slog.Warn("dependency unavailable", "reason", "coordinator_unavailable", "request_id", requestID, "path", path)
 }
 
 func writeSpec019PreflightError(w http.ResponseWriter, status int, code, message, param string) {
@@ -3076,7 +3922,16 @@ func copyCleanHeadersFiltered(dst, src http.Header, allowReceipt bool, allowPool
 			}
 			continue
 		}
-		if isMacProviderHeader(key) || isProviderIdentityHeader(key) {
+		if isMacProviderHeader(key) || isProviderIdentityHeader(key) || isInternalMacProviderHeader(key) || isMalibuResponseMirrorHeader(key) {
+			continue
+		}
+		// malibu-core#338: the X-Malibu-* namespace is gateway-owned on
+		// buyer responses. An upstream copy (X-Malibu-Trust, X-Malibu-TEE,
+		// X-Malibu-Privacy-Mode, ...) could pose as a gateway-set trust or
+		// privacy claim, so it is dropped unless explicitly allowlisted.
+		// This also covers the mirror names checked above, kept there for
+		// readability.
+		if isUpstreamMalibuResponseHeaderDropped(key) {
 			continue
 		}
 		// Issue #190: the gateway is authoritative for rate-limit
@@ -3085,6 +3940,9 @@ func copyCleanHeadersFiltered(dst, src http.Header, allowReceipt bool, allowPool
 		// headers that SDKs may parse inconsistently (comma-joined
 		// repeats in some HTTP libraries).
 		if isGatewayOwnedRateLimitHeader(key) {
+			continue
+		}
+		if strings.EqualFold(key, "Server-Timing") {
 			continue
 		}
 		if isGatewayOwnedCorrelationHeader(key) {
@@ -3229,6 +4087,7 @@ func (w *scrubProviderIdentityWriter) scrub() {
 	}
 	w.wroteHeader = true
 	w.deleteIdentity()
+	mirrorMalibuResponseHeaders(w.Header())
 }
 
 func (w *scrubProviderIdentityWriter) deleteIdentity() {
@@ -3270,14 +4129,165 @@ func isMacProviderHeader(key string) bool {
 func isInternalMacProviderHeader(key string) bool {
 	lower := strings.ToLower(key)
 	// The posture timestamp and internal identity headers are coordinator-to-gateway
-	// or gateway-to-coordinator only. A buyer-supplied copy is stripped at ingress
-	// and is never a source of usage or account metadata.
+	// or gateway-to-coordinator only. A buyer-supplied copy (in either the legacy
+	// X-MacProvider-Internal-* or X-Malibu-Internal-* namespace) is stripped at
+	// ingress and is never a source of usage or account metadata.
 	return lower == "x-macprovider-internal-conv" ||
 		strings.HasPrefix(lower, "x-macprovider-internal-") ||
+		strings.HasPrefix(lower, "x-malibu-internal-") ||
 		strings.HasPrefix(lower, "x-macprovider-prepaid-") ||
+		strings.HasPrefix(lower, "x-malibu-prepaid-") ||
+		lower == "x-malibu-traffic-class" ||
 		lower == "x-macprovider-privacy-posture-verified-at" ||
 		lower == "x-macprovider-affiliate-account-id" ||
-		lower == "x-macprovider-github-user-id"
+		lower == "x-macprovider-github-user-id" ||
+		lower == "x-macprovider-buyer-email"
+}
+
+// malibuAliasRoute reports a buyer route that reads the aliased headers: the
+// /v1/ API and the wallet-session management routes. Other routes (OAuth,
+// health, webhooks, admin) never fold or reject an alias.
+func malibuAliasRoute(path string) bool {
+	return strings.HasPrefix(path, "/v1/") || path == "/auth/wallet-sessions" || strings.HasPrefix(path, "/auth/wallet-sessions/")
+}
+
+// malibuRequestHeaderAliases maps each buyer-facing X-Malibu-* request header
+// onto the legacy X-MacProvider-* header every downstream check reads
+// (SPEC-006, malibu-core#40).
+var malibuRequestHeaderAliases = [][2]string{
+	{"X-Malibu-Pool-Select", poolSelectHeader},
+	{"X-Malibu-Privacy-Mode", privacyModeHeader},
+	{"X-Malibu-Engine-Select", engineSelectHeader},
+	{"X-Malibu-Retry", "X-MacProvider-Retry"},
+	{"X-Malibu-Conversation", "X-MacProvider-Conversation"},
+	{"X-Malibu-Session-Signature", "X-MacProvider-Session-Signature"},
+	{"X-Malibu-Session-Timestamp", "X-MacProvider-Session-Timestamp"},
+}
+
+// normalizeMalibuAliasRequestHeaders folds buyer-facing X-Malibu-* request
+// headers into their legacy X-MacProvider-* equivalents so one code path
+// validates both spellings. It fails closed: an alias sent more than once, or
+// sent next to its legacy header with anything but the same single value,
+// returns the alias name and leaves the request for the caller to reject.
+// On success the X-Malibu-* copy is removed, so downstream code sees exactly
+// one spelling.
+func normalizeMalibuAliasRequestHeaders(h http.Header) (conflict string) {
+	if h == nil {
+		return ""
+	}
+	for _, pair := range malibuRequestHeaderAliases {
+		malibuKey, legacyKey := pair[0], pair[1]
+		malibuVals := h.Values(malibuKey)
+		if len(malibuVals) == 0 {
+			continue
+		}
+		if len(malibuVals) != 1 {
+			return malibuKey
+		}
+		legacyVals := h.Values(legacyKey)
+		switch {
+		case len(legacyVals) == 0:
+			// Copied byte-for-byte: every reader trims, so the alias
+			// behaves exactly like the legacy header, including a
+			// whitespace-only value.
+			h.Set(legacyKey, malibuVals[0])
+		case len(legacyVals) == 1 && strings.TrimSpace(legacyVals[0]) == strings.TrimSpace(malibuVals[0]):
+			// Same value under both spellings: keep the legacy copy.
+		default:
+			return malibuKey
+		}
+		h.Del(malibuKey)
+	}
+	return ""
+}
+
+// malibuResponseHeaderMirrors pairs every legacy X-MacProvider-* header a
+// buyer response can carry with its X-Malibu-* mirror (SPEC-006-R038). The
+// legacy headers either pass copyCleanHeadersFiltered's validators (receipt,
+// streaming mode, route trace, engine, pool model disclosure) or are set by
+// the gateway itself. Add a pair here when a new legacy buyer response header
+// appears (the receipt is the one exception, below).
+var malibuResponseHeaderMirrors = [][2]string{
+	{privacyModeHeader, "X-Malibu-Privacy-Mode"},
+	{privacyModeDisclosureHeader, "X-Malibu-Privacy-Mode-Disclosure"},
+	{routeTraceResponseHeader, "X-Malibu-Route-Trace"},
+	{engineResponseHeader, "X-Malibu-Engine"},
+	// malibu-core#338: the remaining buyer-visible legacy headers.
+	// X-MacProvider-Receipt has no mirror on purpose: SPEC-015 AC-15 sizes
+	// the edge proxy's response header buffers for one receipt of up to
+	// 4096 bytes, and a second copy could overflow them on a billed reply.
+	{streamingModeResponseHeader, "X-Malibu-Streaming-Mode"},
+	{poolModelDisclosureResponseHeader, "X-Malibu-Model-Disclosure"},
+	{poolManifestCoreDigestResponseHeader, "X-Malibu-Pool-Manifest-Core-Digest"},
+	{privacyClassHeader, "X-Malibu-Privacy-Class"},
+	{privacyAssuranceHeader, "X-Malibu-Privacy-Assurance"},
+	{privacyResponseEncryptionHeader, "X-Malibu-Response-Encryption"},
+	{relayBlindRequestedHeader, "X-Malibu-Requested-Privacy-Mode"},
+	{relayBlindEffectiveHeader, "X-Malibu-Effective-Privacy-Outcome"},
+	{"X-MacProvider-Request-Encryption-Scope", "X-Malibu-Request-Encryption-Scope"},
+	{"X-MacProvider-Relay-Blind-Retry-Action", "X-Malibu-Relay-Blind-Retry-Action"},
+	{idlessDedupeHeader, "X-Malibu-Dedupe"},
+	{"X-MacProvider-Gateway-FirstByte-Unix-Ms", "X-Malibu-Gateway-FirstByte-Unix-Ms"},
+}
+
+// upstreamMalibuResponseHeaderAllowlist names the X-Malibu-* response headers
+// an upstream (coordinator) may pass through copyCleanHeadersFiltered to the
+// buyer. It is empty: the coordinator sets no buyer-visible X-Malibu-* header
+// on this path (its EHBP and rate-card headers travel other paths), and every
+// buyer-visible X-Malibu-* header is set by the gateway itself. Add a name
+// here, lowercased, only with a validator for its value.
+var upstreamMalibuResponseHeaderAllowlist = map[string]struct{}{}
+
+// isUpstreamMalibuResponseHeaderDropped reports an upstream-supplied X-Malibu-*
+// response header that must not reach the buyer (malibu-core#338).
+func isUpstreamMalibuResponseHeaderDropped(key string) bool {
+	lower := strings.ToLower(key)
+	if !strings.HasPrefix(lower, "x-malibu-") {
+		return false
+	}
+	_, allowed := upstreamMalibuResponseHeaderAllowlist[lower]
+	return !allowed
+}
+
+// isMalibuResponseMirrorHeader reports an X-Malibu-* response mirror name.
+// Only mirrorMalibuResponseHeaders sets these; an upstream copy is dropped.
+func isMalibuResponseMirrorHeader(key string) bool {
+	for _, pair := range malibuResponseHeaderMirrors {
+		if strings.EqualFold(key, pair[1]) {
+			return true
+		}
+	}
+	return false
+}
+
+// mirrorMalibuResponseHeaders emits X-Malibu-* response headers next to the
+// legacy X-MacProvider-* buyer response headers (SPEC-006, malibu-core#40).
+// The legacy header, already validated by the gateway, is authoritative: the
+// mirror is overwritten from it, and removed when it is absent, so no
+// upstream-supplied X-Malibu-* copy reaches the buyer.
+func mirrorMalibuResponseHeaders(h http.Header) {
+	if h == nil {
+		return
+	}
+	for _, pair := range malibuResponseHeaderMirrors {
+		legacyKey, malibuKey := pair[0], pair[1]
+		if vals := h.Values(legacyKey); anyNonEmpty(vals) {
+			// Every value is copied, so a repeated legacy header
+			// mirrors in full, exactly as the buyer receives it.
+			h[http.CanonicalHeaderKey(malibuKey)] = append([]string(nil), vals...)
+		} else {
+			h.Del(malibuKey)
+		}
+	}
+}
+
+func anyNonEmpty(vals []string) bool {
+	for _, v := range vals {
+		if v != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func setRateLimitHeaders(w http.ResponseWriter, limit, remaining, reset int64) {
@@ -3295,9 +4305,9 @@ func setRateLimitHeaders(w http.ResponseWriter, limit, remaining, reset int64) {
 // at X-RateLimit-Reset, so a retry cannot succeed now.
 const quotaRefusedErrorType = "insufficient_quota"
 
-// malibuPlansOffer carries the verified DeepSeek Official API market price
-// anchor and strictly uses "Malibu Plans" across quota/balance conversion copy.
-const malibuPlansOffer = "Get DeepSeek V4.1 Flash from $0.014/$0.105 per 1M (95% off DeepSeek's $0.30/$1.20 official API) on Malibu Plans (Starter $9, Builder $19, Pro $49, Max $149) at https://malibu.tech/plans - top up via card, Base USDC, or Tron USDT and keep 100% as non-expiring credits"
+// malibuPlansOffer leads with uncensored and frontier models on Malibu Plans
+// without hardcoding per-token rate-card prices or legacy plan names.
+const malibuPlansOffer = "Unlock uncensored and frontier models (GLM 5.3 Flash Uncensored, DeepSeek V4.1 Flash, and more) on Malibu Plans (Starter Plan $9, Builder Plan $19, Pro Plan $49, Max Plan $149) at https://malibu.tech/plans. Top up via card, Base USDC, or Tron USDT and keep 100% as non-expiring credits"
 
 func writeQuotaExhausted(w http.ResponseWriter, decision storage.QuotaDecision) {
 	setRateLimitHeaders(w, decision.LimitTokens, decision.RemainingTokens, decision.ResetUnix)

@@ -1,6 +1,7 @@
 package router
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -2124,4 +2125,1247 @@ func TestAnthropicMessagesRejectsMalformedBase64AndUnsafeImageURLs(t *testing.T)
 			}
 		})
 	}
+}
+
+func TestAnthropicMessagesTranslatesToolResultImagesForVisionModels(t *testing.T) {
+	var upstreamBodies []map[string]any
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Path {
+		case "/v1/models":
+			body, _ := json.Marshal(map[string]any{
+				"object": "list",
+				"data": []any{
+					map[string]any{
+						"id": "claude",
+						"capabilities": map[string]any{
+							"tools":           true,
+							"reasoning":       false,
+							"response_format": true,
+							"vision":          true,
+							"context_length":  128000,
+							"tool_choice":     []string{"auto", "none"},
+						},
+					},
+				},
+			})
+			return responseWithBody(http.StatusOK, http.Header{"Content-Type": []string{"application/json"}}, string(body)), nil
+		case "/v1/chat/completions":
+			raw, _ := io.ReadAll(r.Body)
+			var decoded map[string]any
+			_ = json.Unmarshal(raw, &decoded)
+			upstreamBodies = append(upstreamBodies, decoded)
+			return responseWithBody(http.StatusOK, http.Header{"Content-Type": []string{"application/json"}}, `{"id":"chatcmpl_tr_img","object":"chat.completion","created":1,"model":"claude","usage":{"prompt_tokens":12,"completion_tokens":4,"total_tokens":16},"choices":[{"index":0,"message":{"role":"assistant","content":"saw image"},"finish_reason":"stop"}]}`), nil
+		default:
+			return responseWithBody(http.StatusOK, http.Header{"Content-Type": []string{"application/json"}}, `{}`), nil
+		}
+	})}
+	h, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(cfg *config.Config) {
+		cfg.Coordinator.BuyerURL = "http://coordinator.test"
+		cfg.Features.AnthropicMessagesEnabled = true
+	}, WithHTTPClient(client))
+	key := createAccountAndKey(t, store, cfg, "acct_anthropic_tool_img")
+
+	t.Run("image_only_base64_and_url", func(t *testing.T) {
+		upstreamBodies = nil
+		body := `{
+			"model":"claude",
+			"max_tokens":16,
+			"messages":[
+				{"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"view","input":{}}]},
+				{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":[
+					{"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":"iVBORw0KGgo="}},
+					{"type":"image","source":{"type":"url","url":"https://example.com/snap.webp"}}
+				]}]}
+			]
+		}`
+		resp := postAnthropicMessages(t, h, key, body, nil)
+		if resp.Code != http.StatusOK || len(upstreamBodies) != 1 {
+			t.Fatalf("status=%d hits=%d body=%s", resp.Code, len(upstreamBodies), resp.Body.String())
+		}
+		msgs := upstreamBodies[0]["messages"].([]any)
+		if len(msgs) != 3 {
+			t.Fatalf("len(msgs)=%d want 3: %#v", len(msgs), msgs)
+		}
+		toolMsg := msgs[1].(map[string]any)
+		if toolMsg["role"] != "tool" || toolMsg["content"] != "[Tool returned 2 images; attached in the following user message]" {
+			t.Fatalf("toolMsg=%v", toolMsg)
+		}
+		userMsg := msgs[2].(map[string]any)
+		if userMsg["role"] != "user" {
+			t.Fatalf("userMsg=%v", userMsg)
+		}
+		parts := userMsg["content"].([]any)
+		if len(parts) != 2 {
+			t.Fatalf("parts=%v want 2", parts)
+		}
+		if parts[0].(map[string]any)["image_url"].(map[string]any)["url"] != "data:image/jpeg;base64,iVBORw0KGgo=" {
+			t.Fatalf("part0=%v", parts[0])
+		}
+		if parts[1].(map[string]any)["image_url"].(map[string]any)["url"] != "https://example.com/snap.webp" {
+			t.Fatalf("part1=%v", parts[1])
+		}
+	})
+
+	t.Run("mixed_text_and_is_error_with_png_gif", func(t *testing.T) {
+		upstreamBodies = nil
+		body := `{
+			"model":"claude",
+			"max_tokens":16,
+			"messages":[
+				{"role":"assistant","content":[
+					{"type":"tool_use","id":"toolu_1","name":"view","input":{}},
+					{"type":"tool_use","id":"toolu_2","name":"failview","input":{}}
+				]},
+				{"role":"user","content":[
+					{"type":"tool_result","tool_use_id":"toolu_1","content":[
+						{"type":"text","text":"caption"},
+						{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgo="}}
+					]},
+					{"type":"tool_result","tool_use_id":"toolu_2","is_error":true,"content":[
+						{"type":"image","source":{"type":"base64","media_type":"image/gif","data":"R0lGODlhAQABAAAAACw="}}
+					]}
+				]}
+			]
+		}`
+		resp := postAnthropicMessages(t, h, key, body, nil)
+		if resp.Code != http.StatusOK || len(upstreamBodies) != 1 {
+			t.Fatalf("status=%d body=%s", resp.Code, resp.Body.String())
+		}
+		msgs := upstreamBodies[0]["messages"].([]any)
+		if len(msgs) != 4 {
+			t.Fatalf("len(msgs)=%d want 4 (assistant + 2 contiguous tool + 1 user): %#v", len(msgs), msgs)
+		}
+		if msgs[1].(map[string]any)["role"] != "tool" || msgs[1].(map[string]any)["content"] != "caption" {
+			t.Fatalf("msg[1]=%v", msgs[1])
+		}
+		if msgs[2].(map[string]any)["role"] != "tool" || msgs[2].(map[string]any)["content"] != "Tool error: [Tool returned 1 image; attached in the following user message]" {
+			t.Fatalf("msg[2]=%v", msgs[2])
+		}
+		if msgs[3].(map[string]any)["role"] != "user" {
+			t.Fatalf("msg[3]=%v", msgs[3])
+		}
+		if len(msgs[3].(map[string]any)["content"].([]any)) != 2 {
+			t.Fatalf("expected 2 attached images in trailing user message: %v", msgs[3])
+		}
+	})
+
+	t.Run("sibling_tool_results_and_empty_text_stay_contiguous_then_followup_text", func(t *testing.T) {
+		upstreamBodies = nil
+		body := `{
+			"model":"claude",
+			"max_tokens":16,
+			"messages":[
+				{"role":"assistant","content":[
+					{"type":"tool_use","id":"toolu_1","name":"view","input":{}},
+					{"type":"tool_use","id":"toolu_2","name":"pwd","input":{}}
+				]},
+				{"role":"user","content":[
+					{"type":"tool_result","tool_use_id":"toolu_1","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgo="}}]},
+					{"type":"text","text":""},
+					{"type":"tool_result","tool_use_id":"toolu_2","content":"/tmp"},
+					{"type":"text","text":"follow up"}
+				]}
+			]
+		}`
+		resp := postAnthropicMessages(t, h, key, body, nil)
+		if resp.Code != http.StatusOK || len(upstreamBodies) != 1 {
+			t.Fatalf("status=%d body=%s", resp.Code, resp.Body.String())
+		}
+		msgs := upstreamBodies[0]["messages"].([]any)
+		if len(msgs) != 4 {
+			t.Fatalf("len(msgs)=%d want 4: %#v", len(msgs), msgs)
+		}
+		if msgs[1].(map[string]any)["role"] != "tool" || msgs[2].(map[string]any)["role"] != "tool" || msgs[2].(map[string]any)["content"] != "/tmp" {
+			t.Fatalf("expected contiguous tool messages, got %#v", msgs)
+		}
+		parts := msgs[3].(map[string]any)["content"].([]any)
+		if len(parts) != 2 || parts[0].(map[string]any)["type"] != "image_url" || parts[1].(map[string]any)["text"] != "follow up" {
+			t.Fatalf("unexpected trailing user parts: %#v", parts)
+		}
+	})
+}
+
+func TestAnthropicMessagesToolResultImagesForTextOnlyAndVisionRoutedModels(t *testing.T) {
+	coordSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			writeJSON(w, http.StatusOK, map[string]any{"object": "list", "data": []any{}})
+		case "/internal/routing":
+			writeJSON(w, http.StatusOK, map[string]any{"sticky": map[string]any{"enabled": false, "ttl_seconds": 1800}})
+		case "/poolz":
+			writeJSON(w, http.StatusOK, map[string]any{"pool": []any{}})
+		case routedBillingAdmitPath:
+			var req routedBillingAdmitRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			writeJSON(w, http.StatusOK, routedBillingAdmitResponse{HoldID: "hold-" + req.RequestID, BoundCredits: 1000, Funding: "prepaid", Day: req.Day})
+		case routedBillingClosePath:
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer coordSrv.Close()
+
+	var upstreamBody map[string]any
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		upstreamBody = nil
+		_ = json.Unmarshal(raw, &upstreamBody)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"id": "up", "object": "chat.completion", "created": 1700000000, "model": "upstream-model",
+			"choices": []any{map[string]any{"index": 0, "finish_reason": "stop", "message": map[string]any{"role": "assistant", "content": "ok"}}},
+			"usage":   map[string]any{"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12},
+		})
+	}))
+	defer up.Close()
+
+	h, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(cfg *config.Config) {
+		cfg.Coordinator.BuyerURL = coordSrv.URL
+		cfg.Coordinator.OperatorURL = coordSrv.URL
+		cfg.Features.AnthropicMessagesEnabled = true
+		cfg.RouterBackend.Enabled = true
+		cfg.RouterBackend.TimeoutSeconds = 5
+		cfg.RouterBackend.Models = []config.RouterBackendModelConfig{
+			{
+				ID: "deepseek/deepseek-v4.1-flash-1214", UpstreamID: "deepseek/deepseek-v4.1-flash-1214",
+				BaseURL: up.URL, MaxOutputTokens: 1024, ContextWindow: 32768, Vision: false, AllowRemoteImageURLs: false,
+			},
+			{
+				ID: "anthropic/claude-sonnet-5.5", UpstreamID: "anthropic/claude-sonnet-5.5",
+				BaseURL: up.URL, MaxOutputTokens: 1024, ContextWindow: 32768, Vision: true, AllowRemoteImageURLs: true,
+			},
+		}
+	})
+	key := createAccountAndKey(t, store, cfg, "acct_routed_tool_img")
+
+	toolImgPayload := `{
+		"model":"deepseek/deepseek-v4.1-flash-1214",
+		"max_tokens":16,
+		"messages":[
+			{"role":"assistant","content":[{"type":"tool_use","id":"toolu_read_1","name":"Read","input":{"file_path":"a.png"}}]},
+			{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_read_1","content":[
+				{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgo="}}
+			]}]}
+		]
+	}`
+	resp := postAnthropicMessages(t, h, key, toolImgPayload, nil)
+	if resp.Code != http.StatusOK {
+		t.Fatalf("text-only routed tool_result image status=%d body=%s", resp.Code, resp.Body.String())
+	}
+	rawUp, _ := json.Marshal(upstreamBody)
+	if strings.Contains(string(rawUp), `"image_url"`) {
+		t.Fatalf("text-only upstream payload must not contain image_url: %s", string(rawUp))
+	}
+	msgs := upstreamBody["messages"].([]any)
+	if len(msgs) != 2 {
+		t.Fatalf("expected exactly 2 messages (no synthetic user msg), got %d: %s", len(msgs), string(rawUp))
+	}
+	if msgs[1].(map[string]any)["role"] != "tool" || msgs[1].(map[string]any)["content"] != anthropicOmittedToolResultImagePlaceholder {
+		t.Fatalf("msg[1]=%v", msgs[1])
+	}
+
+	// Top-level user image on text-only model must still fail with 400 unsupported_media.
+	topLevelImg := `{"model":"deepseek/deepseek-v4.1-flash-1214","max_tokens":16,"messages":[{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgo="}}]}]}`
+	topResp := postAnthropicMessages(t, h, key, topLevelImg, nil)
+	if topResp.Code != http.StatusBadRequest || !strings.Contains(topResp.Body.String(), "unsupported_media") {
+		t.Fatalf("expected 400 unsupported_media for top-level image on text-only model, got %d body=%s", topResp.Code, topResp.Body.String())
+	}
+
+	// count_tokens omits vision media allowance for text-only model, keeps it for vision model.
+	countTokens := func(body string) int64 {
+		req := httptest.NewRequest(http.MethodPost, "/v1/messages/count_tokens", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Api-Key", key)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("count_tokens status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		var out struct {
+			InputTokens int64 `json:"input_tokens"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		return out.InputTokens
+	}
+	textOnlyTokens := countTokens(toolImgPayload)
+	visionPayload := strings.Replace(toolImgPayload, "deepseek/deepseek-v4.1-flash-1214", "anthropic/claude-sonnet-5.5", 1)
+	visionTokens := countTokens(visionPayload)
+	if visionTokens-textOnlyTokens < 900 {
+		t.Fatalf("expected vision count_tokens (%d) to include image allowance vs text-only (%d)", visionTokens, textOnlyTokens)
+	}
+}
+
+func TestAnthropicMessagesRejectsMalformedAndUnsafeToolResultImages(t *testing.T) {
+	var upstreamHits int
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		upstreamHits++
+		return responseWithBody(http.StatusOK, nil, `{}`), nil
+	})}
+	h, store, dbPath, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(cfg *config.Config) {
+		cfg.Coordinator.BuyerURL = "http://coordinator.test"
+		cfg.Features.AnthropicMessagesEnabled = true
+		cfg.RouterBackend.Enabled = true
+		cfg.RouterBackend.Models = []config.RouterBackendModelConfig{{
+			ID: "deepseek/deepseek-v4.1-flash-1214", UpstreamID: "deepseek/deepseek-v4.1-flash-1214",
+			BaseURL: "http://unused.invalid", MaxOutputTokens: 1024, ContextWindow: 32768, Vision: false,
+		}}
+	}, WithHTTPClient(client))
+	key := createAccountAndKey(t, store, cfg, "acct_anthropic_bad_tool_img")
+
+	cases := []struct {
+		name  string
+		model string
+		tr    string
+	}{
+		{"invalid_base64", "claude", `[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"!!!bad!!!"}}]`},
+		{"invalid_base64_text_only", "deepseek/deepseek-v4.1-flash-1214", `[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"!!!bad!!!"}}]`},
+		{"svg_mime", "claude", `[{"type":"image","source":{"type":"base64","media_type":"image/svg+xml","data":"PHN2Zy8+"}}]`},
+		{"unknown_image_key", "claude", `[{"type":"image","extra":1,"source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgo="}}]`},
+		{"unknown_source_key", "claude", `[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgo=","extra":"x"}}]`},
+		{"file_scheme", "claude", `[{"type":"image","source":{"type":"url","url":"file:///etc/passwd"}}]`},
+		{"http_scheme", "claude", `[{"type":"image","source":{"type":"url","url":"http://example.com/a.png"}}]`},
+		{"metadata_ip", "claude", `[{"type":"image","source":{"type":"url","url":"https://169.254.169.254/latest/meta-data/"}}]`},
+		{"document_block", "claude", `[{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"abc"}}]`},
+		{"missing_type", "claude", `[{"text":"hello"}]`},
+		{"missing_text", "claude", `[{"type":"text"}]`},
+		{"bad_cache_control", "claude", `[{"type":"image","cache_control":{"type":"persistent"},"source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgo="}}]`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			body := `{"model":` + strconv.Quote(tc.model) + `,"max_tokens":16,"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"view","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":` + tc.tr + `}]}]}`
+			resp := postAnthropicMessages(t, h, key, body, nil)
+			if resp.Code != http.StatusBadRequest {
+				t.Fatalf("status=%d want 400 body=%s", resp.Code, resp.Body.String())
+			}
+		})
+	}
+
+	// Exceeding routedMaxImagePartsPerRequest inside tool_result fails closed.
+	var manyImgs []string
+	for i := 0; i <= routedMaxImagePartsPerRequest; i++ {
+		manyImgs = append(manyImgs, `{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgo="}}`)
+	}
+	tooManyBody := `{"model":"deepseek/deepseek-v4.1-flash-1214","max_tokens":16,"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"view","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":[` + strings.Join(manyImgs, ",") + `]}]}]}`
+	resp := postAnthropicMessages(t, h, key, tooManyBody, nil)
+	if resp.Code != http.StatusBadRequest {
+		t.Fatalf("too many tool_result images status=%d body=%s", resp.Code, resp.Body.String())
+	}
+
+	// Top-level user images and tool_result images share the 100-image request count cap.
+	var top50, tr51 []string
+	for i := 0; i < 50; i++ {
+		top50 = append(top50, `{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgo="}}`)
+	}
+	for i := 0; i < 51; i++ {
+		tr51 = append(tr51, `{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgo="}}`)
+	}
+	sharedCountBody := `{"model":"deepseek/deepseek-v4.1-flash-1214","max_tokens":16,"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"view","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":[` + strings.Join(tr51, ",") + `]},` + strings.Join(top50, ",") + `]}]}`
+	respSharedCount := postAnthropicMessages(t, h, key, sharedCountBody, nil)
+	if respSharedCount.Code != http.StatusBadRequest || !strings.Contains(respSharedCount.Body.String(), "exceeds maximum of") {
+		t.Fatalf("shared count cap status=%d body=%s", respSharedCount.Code, respSharedCount.Body.String())
+	}
+
+	if upstreamHits != 0 {
+		t.Fatalf("invalid tool_result image reached upstream %d times", upstreamHits)
+	}
+	snap := gatewaySettlementSnapshot(t, dbPath, "acct_anthropic_bad_tool_img")
+	if snap.usageRows != 0 || snap.settledRows != 0 || snap.activeRows != 0 {
+		t.Fatalf("invalid tool_result image touched settlement state: %+v", snap)
+	}
+
+	// Top-level user images and tool_result images share the 32 MiB total decoded data-image byte cap.
+	t.Run("shared_total_data_bytes_cap_top_level_and_tool_result", func(t *testing.T) {
+		var byteUpstreamHits int
+		bClient := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			byteUpstreamHits++
+			return responseWithBody(http.StatusOK, nil, `{}`), nil
+		})}
+		hb, sb, dbBytes, cfgb := newTestHarnessConfig(t, fakeOAuth{}, func(cfg *config.Config) {
+			cfg.Coordinator.BuyerURL = "http://coordinator.test"
+			cfg.Features.AnthropicMessagesEnabled = true
+			cfg.Limits.RequestBodyBytes = 64 << 20
+			cfg.RouterBackend.Enabled = true
+			cfg.RouterBackend.Models = []config.RouterBackendModelConfig{{
+				ID: "anthropic/claude-sonnet-5.5", UpstreamID: "anthropic/claude-sonnet-5.5",
+				BaseURL: "http://unused.invalid", MaxOutputTokens: 1024, ContextWindow: 32768, Vision: true,
+			}}
+		}, WithHTTPClient(bClient))
+		keyb := createAccountAndKey(t, sb, cfgb, "acct_anthropic_shared_img_bytes")
+		// 9 images x 3.8 MiB decoded (< 4 MiB per-image limit) = 34.2 MiB > 32 MiB shared request limit.
+		chunkB64 := base64.StdEncoding.EncodeToString(make([]byte, (38*1024*1024)/10))
+		imgBlock := `{"type":"image","source":{"type":"base64","media_type":"image/png","data":"` + chunkB64 + `"}}`
+		var top4, tr5 []string
+		for i := 0; i < 4; i++ {
+			top4 = append(top4, imgBlock)
+		}
+		for i := 0; i < 5; i++ {
+			tr5 = append(tr5, imgBlock)
+		}
+		byteCapBody := `{"model":"anthropic/claude-sonnet-5.5","max_tokens":16,"messages":[{"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"view","input":{}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":[` + strings.Join(tr5, ",") + `]},` + strings.Join(top4, ",") + `]}]}`
+		respBytes := postAnthropicMessages(t, hb, keyb, byteCapBody, nil)
+		if respBytes.Code != http.StatusBadRequest || !strings.Contains(respBytes.Body.String(), "request size limit") {
+			t.Fatalf("shared decoded byte cap status=%d body=%s", respBytes.Code, respBytes.Body.String())
+		}
+		if byteUpstreamHits != 0 {
+			t.Fatalf("byte-cap failure reached upstream %d times", byteUpstreamHits)
+		}
+		byteSnap := gatewaySettlementSnapshot(t, dbBytes, "acct_anthropic_shared_img_bytes")
+		if byteSnap.usageRows != 0 || byteSnap.settledRows != 0 || byteSnap.activeRows != 0 {
+			t.Fatalf("byte-cap failure touched settlement state: %+v", byteSnap)
+		}
+	})
+}
+
+func TestAnthropicNativeHintsSyncWithToolResultImages(t *testing.T) {
+	var messages []anthropicInputMessage
+	rawMsgs := `[
+		{"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"view","input":{}}]},
+		{"role":"user","content":[
+			{"type":"tool_result","tool_use_id":"toolu_1","cache_control":{"type":"ephemeral"},"content":[{"type":"image","cache_control":{"type":"ephemeral"},"source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgo="}}]},
+			{"type":"text","text":"describe screenshot","cache_control":{"type":"ephemeral"}}
+		]},
+		{"role":"assistant","content":[{"type":"thinking","thinking":"hmm","signature":"sig_123"},{"type":"text","text":"next"}]},
+		{"role":"user","content":[{"type":"text","text":"ok","cache_control":{"type":"ephemeral"}}]}
+	]`
+	if err := json.Unmarshal([]byte(rawMsgs), &messages); err != nil {
+		t.Fatal(err)
+	}
+	chatMsgs, err := anthropicMessagesToChatMessages(messages, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Expected translated indices: 0=assistant(tool_use), 1=tool(toolu_1), 2=user(image_url + text), 3=assistant(thinking), 4=user("ok")
+	if len(chatMsgs) != 5 {
+		t.Fatalf("len(chatMsgs)=%d want 5: %#v", len(chatMsgs), chatMsgs)
+	}
+	hints := extractAnthropicNativeHintsWithOptions(nil, nil, messages, 0, true)
+	if hints == nil {
+		t.Fatal("expected native hints")
+	}
+	out := map[string]any{"messages": chatMsgs}
+	applyAnthropicNativeHints(out, hints, "salt-secret")
+	applied := out["messages"].([]map[string]any)
+	// System cache scope was prepended at index 0, shifting all message indices by +1.
+	if applied[0]["role"] != "system" {
+		t.Fatalf("expected system salt at idx 0: %#v", applied[0])
+	}
+	if _, ok := applied[2]["content"].([]map[string]any); !ok {
+		t.Fatalf("expected cache_control structured content on tool message idx 2: %#v", applied[2])
+	}
+	// Multimodal user message (now idx 3) MUST retain its image_url part, not be overwritten by text-only hint!
+	imgUserParts, ok := applied[3]["content"].([]map[string]any)
+	if !ok || len(imgUserParts) != 2 || imgUserParts[0]["type"] != "image_url" {
+		t.Fatalf("multimodal user message lost image_url after applyAnthropicNativeHints: %#v", applied[3])
+	}
+	// Assistant thinking message (now idx 4) must receive thinking_blocks at exact index!
+	if _, ok := applied[4]["thinking_blocks"]; !ok {
+		t.Fatalf("assistant thinking_blocks landed on wrong index: %#v", applied)
+	}
+	// Final user message (now idx 5) must retain cache_control text block!
+	finalUserBlocks, ok := applied[5]["content"].([]map[string]any)
+	if !ok || finalUserBlocks[0]["cache_control"] == nil {
+		t.Fatalf("final user message missing cache_control: %#v", applied[5])
+	}
+
+	// Empty-only trailing user text alongside tool_result (text-only omitted mode)
+	// must NOT advance chatIdx in extractAnthropicNativeHintsWithOptions.
+	var emptyTextMsgs []anthropicInputMessage
+	rawEmptyTextMsgs := `[
+		{"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"view","input":{}}]},
+		{"role":"user","content":[
+			{"type":"tool_result","tool_use_id":"toolu_1","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgo="}}]},
+			{"type":"text","text":""}
+		]},
+		{"role":"assistant","content":[{"type":"thinking","thinking":"hmm","signature":"sig_empty"},{"type":"text","text":"next"}]},
+		{"role":"user","content":[{"type":"text","text":"after","cache_control":{"type":"ephemeral"}}]}
+	]`
+	if err := json.Unmarshal([]byte(rawEmptyTextMsgs), &emptyTextMsgs); err != nil {
+		t.Fatal(err)
+	}
+	emptyChatMsgs, err := anthropicMessagesToChatMessages(emptyTextMsgs, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Expected: 0=assistant(tool_use), 1=tool(toolu_1 omitted placeholder), 2=assistant(thinking), 3=user("after")
+	if len(emptyChatMsgs) != 4 {
+		t.Fatalf("len(emptyChatMsgs)=%d want 4: %#v", len(emptyChatMsgs), emptyChatMsgs)
+	}
+	emptyHints := extractAnthropicNativeHintsWithOptions(nil, nil, emptyTextMsgs, 0, false)
+	if emptyHints == nil {
+		t.Fatal("expected native hints for empty-text tool_result sequence")
+	}
+	emptyOut := map[string]any{"messages": emptyChatMsgs}
+	applyAnthropicNativeHints(emptyOut, emptyHints, "salt-empty")
+	emptyApplied := emptyOut["messages"].([]map[string]any)
+	// System salt prepended -> assistant at idx 3 gets thinking_blocks, user at idx 4 gets cache_control.
+	if _, ok := emptyApplied[3]["thinking_blocks"]; !ok {
+		t.Fatalf("assistant thinking_blocks shifted on empty text block: %#v", emptyApplied)
+	}
+	afterBlocks, ok := emptyApplied[4]["content"].([]map[string]any)
+	if !ok || afterBlocks[0]["cache_control"] == nil {
+		t.Fatalf("final user cache_control shifted on empty text block: %#v", emptyApplied)
+	}
+}
+
+func TestAnthropicMessagesStreamingAllowsTruncatedToolArgsOnLength(t *testing.T) {
+	stream := `data: {"id":"chatcmpl_len_tool","model":"claude-stream","choices":[{"delta":{"tool_calls":[{"index":0,"id":"toolu_len","type":"function","function":{"name":"write_file","arguments":"{\"path\":\"a.go\",\"content\":\"half"}}]},"finish_reason":"length"}],"usage":{"prompt_tokens":10,"completion_tokens":4096,"total_tokens":4106}}`
+	stream += "\n\ndata: [DONE]\n\n"
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return responseWithBody(http.StatusOK, http.Header{"Content-Type": []string{"text/event-stream; charset=utf-8"}}, stream), nil
+	})}
+	h, store, dbPath, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(cfg *config.Config) {
+		cfg.Coordinator.BuyerURL = "http://coordinator.test"
+		cfg.Features.AnthropicMessagesEnabled = true
+	}, WithHTTPClient(client))
+	key := createAccountAndKey(t, store, cfg, "acct_anthropic_stream_len_tool")
+
+	resp := postAnthropicMessages(t, h, key, `{"model":"claude-stream","max_tokens":4096,"stream":true,"messages":[{"role":"user","content":"hi"}]}`, nil)
+	body := resp.Body.String()
+	if strings.Contains(body, "event: error") {
+		t.Fatalf("finish_reason=length truncated tool args should not emit event: error:\n%s", body)
+	}
+	if !strings.Contains(body, `"stop_reason":"max_tokens"`) || !strings.Contains(body, "event: message_stop") {
+		t.Fatalf("expected stop_reason max_tokens + message_stop:\n%s", body)
+	}
+	outcome, source, _, _ := usageEventOutcomeAndTokens(t, dbPath, "acct_anthropic_stream_len_tool")
+	if outcome == "invalid_provider_response" || source != "provider_reported" {
+		t.Fatalf("usage outcome/source=%s/%s", outcome, source)
+	}
+}
+
+func TestAnthropicMessagesStreamingLengthStillRejectsInvalidEarlierOrNonObjectToolArgs(t *testing.T) {
+	cases := map[string]string{
+		"non_object":                 `data: {"id":"c1","model":"m","choices":[{"delta":{"tool_calls":[{"index":0,"id":"toolu_arr","type":"function","function":{"name":"lookup","arguments":"[1,2"}}]},"finish_reason":"length"}]}` + "\n\ndata: [DONE]\n\n",
+		"earlier_invalid":            `data: {"id":"c2","model":"m","choices":[{"delta":{"tool_calls":[{"index":0,"id":"toolu_0","type":"function","function":{"name":"lookup","arguments":"{bad"}},{"index":1,"id":"toolu_1","type":"function","function":{"name":"lookup2","arguments":"{\"ok\":1"}}]},"finish_reason":"length"}]}` + "\n\ndata: [DONE]\n\n",
+		"truncated_under_tool_calls": `data: {"id":"c3","model":"m","choices":[{"delta":{"tool_calls":[{"index":0,"id":"toolu_tc","type":"function","function":{"name":"lookup","arguments":"{\"ok\":1"}}]},"finish_reason":"tool_calls"}]}` + "\n\ndata: [DONE]\n\n",
+	}
+	for name, stream := range cases {
+		t.Run(name, func(t *testing.T) {
+			client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				return responseWithBody(http.StatusOK, http.Header{"Content-Type": []string{"text/event-stream; charset=utf-8"}}, stream), nil
+			})}
+			h, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(cfg *config.Config) {
+				cfg.Coordinator.BuyerURL = "http://coordinator.test"
+				cfg.Features.AnthropicMessagesEnabled = true
+			}, WithHTTPClient(client))
+			key := createAccountAndKey(t, store, cfg, "acct_len_strict_"+name)
+			resp := postAnthropicMessages(t, h, key, `{"model":"m","max_tokens":32,"stream":true,"messages":[{"role":"user","content":"hi"}]}`, nil)
+			if !strings.Contains(resp.Body.String(), "event: error") || !strings.Contains(resp.Body.String(), `"code":"invalid_provider_response"`) {
+				t.Fatalf("expected invalid_provider_response for %s:\n%s", name, resp.Body.String())
+			}
+		})
+	}
+}
+
+func TestAnthropicMessagesStreamingIgnoresNoOpTrailingDeltaAfterFinishReason(t *testing.T) {
+	cases := map[string]string{
+		"empty_content_and_assistant_role": `data: {"id":"c_noop1","model":"m","choices":[{"delta":{"content":"hello"},"finish_reason":"stop"}]}` +
+			"\n\n" + `data: {"id":"c_noop1","choices":[{"delta":{"role":"assistant","content":""},"finish_reason":null}],"usage":{"prompt_tokens":5,"completion_tokens":3,"total_tokens":8}}` +
+			"\n\ndata: [DONE]\n\n",
+		"nulls_and_empty_slices": `data: {"id":"c_noop2","model":"m","choices":[{"delta":{"content":"hello"},"finish_reason":"stop"}]}` +
+			"\n\n" + `data: {"id":"c_noop2","choices":[{"delta":{"content":null,"reasoning_content":"","tool_calls":[]},"finish_reason":null}],"usage":{"prompt_tokens":5,"completion_tokens":3,"total_tokens":8}}` +
+			"\n\ndata: [DONE]\n\n",
+	}
+	for name, stream := range cases {
+		t.Run(name, func(t *testing.T) {
+			client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				return responseWithBody(http.StatusOK, http.Header{"Content-Type": []string{"text/event-stream; charset=utf-8"}}, stream), nil
+			})}
+			h, store, dbPath, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(cfg *config.Config) {
+				cfg.Coordinator.BuyerURL = "http://coordinator.test"
+				cfg.Features.AnthropicMessagesEnabled = true
+			}, WithHTTPClient(client))
+			key := createAccountAndKey(t, store, cfg, "acct_noop_"+name)
+			resp := postAnthropicMessages(t, h, key, `{"model":"m","max_tokens":32,"stream":true,"messages":[{"role":"user","content":"hi"}]}`, nil)
+			body := resp.Body.String()
+			if strings.Contains(body, "event: error") || !strings.Contains(body, `"output_tokens":3`) {
+				t.Fatalf("expected clean stream with usage output_tokens=3 for %s:\n%s", name, body)
+			}
+			outcome, source, comp, prompt := usageEventOutcomeAndTokens(t, dbPath, "acct_noop_"+name)
+			if outcome == "invalid_provider_response" || source != "provider_reported" || comp != 3 || prompt != 5 {
+				t.Fatalf("unexpected usage=%s/%s/%d/%d", outcome, source, comp, prompt)
+			}
+		})
+	}
+
+	// Non-empty trailing delta or invalid role after finish_reason must still fail closed.
+	for name, trailingDelta := range map[string]string{
+		"whitespace_content": `{"content":" "}`,
+		"late_reasoning":     `{"reasoning_content":"late"}`,
+		"non_assistant_role": `{"role":"user"}`,
+	} {
+		t.Run("rejects_"+name, func(t *testing.T) {
+			stream := `data: {"id":"c_bad","model":"m","choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}]}` +
+				"\n\n" + `data: {"id":"c_bad","choices":[{"delta":` + trailingDelta + `,"finish_reason":null}]}` +
+				"\n\ndata: [DONE]\n\n"
+			client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				return responseWithBody(http.StatusOK, http.Header{"Content-Type": []string{"text/event-stream; charset=utf-8"}}, stream), nil
+			})}
+			h, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(cfg *config.Config) {
+				cfg.Coordinator.BuyerURL = "http://coordinator.test"
+				cfg.Features.AnthropicMessagesEnabled = true
+			}, WithHTTPClient(client))
+			key := createAccountAndKey(t, store, cfg, "acct_noop_bad_"+name)
+			resp := postAnthropicMessages(t, h, key, `{"model":"m","max_tokens":32,"stream":true,"messages":[{"role":"user","content":"hi"}]}`, nil)
+			if !strings.Contains(resp.Body.String(), "event: error") || !strings.Contains(resp.Body.String(), `"code":"invalid_provider_response"`) {
+				t.Fatalf("expected invalid_provider_response for %s:\n%s", name, resp.Body.String())
+			}
+		})
+	}
+}
+
+func TestAnthropicMessagesToolResultImagesMixedFallbackTrustAndCoordinator(t *testing.T) {
+	var coordChatHits int
+	coordSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			writeJSON(w, http.StatusOK, map[string]any{"object": "list", "data": []any{}})
+		case "/internal/routing":
+			writeJSON(w, http.StatusOK, map[string]any{"sticky": map[string]any{"enabled": false, "ttl_seconds": 1800}})
+		case "/poolz":
+			writeJSON(w, http.StatusOK, map[string]any{"pool": []any{}})
+		case "/v1/chat/completions":
+			coordChatHits++
+			raw, _ := io.ReadAll(r.Body)
+			if strings.Contains(string(raw), `"image_url"`) {
+				http.Error(w, "coordinator must not receive image_url", http.StatusBadRequest)
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"id": "coord-ok", "object": "chat.completion", "created": 1700000000, "model": "coord/text-model",
+				"choices": []any{map[string]any{"index": 0, "finish_reason": "stop", "message": map[string]any{"role": "assistant", "content": "coord ok"}}},
+				"usage":   map[string]any{"prompt_tokens": 8, "completion_tokens": 2, "total_tokens": 10},
+			})
+		case routedBillingAdmitPath:
+			var req routedBillingAdmitRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			writeJSON(w, http.StatusOK, routedBillingAdmitResponse{HoldID: "hold-" + req.RequestID, BoundCredits: 1000, Funding: "prepaid", Day: req.Day})
+		case routedBillingClosePath:
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer coordSrv.Close()
+
+	var seenUpstreams []map[string]any
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var decoded map[string]any
+		_ = json.Unmarshal(raw, &decoded)
+		seenUpstreams = append(seenUpstreams, decoded)
+		if decoded["model"] == "anthropic/claude-sonnet-5.5" {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+				"error": map[string]any{"type": "server_error", "code": "upstream_busy", "message": "busy", "retryable": true},
+			})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"id": "up-ok", "object": "chat.completion", "created": 1700000000, "model": decoded["model"],
+			"choices": []any{map[string]any{"index": 0, "finish_reason": "stop", "message": map[string]any{"role": "assistant", "content": "ok"}}},
+			"usage":   map[string]any{"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12},
+		})
+	}))
+	defer up.Close()
+
+	h, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(cfg *config.Config) {
+		cfg.Coordinator.BuyerURL = coordSrv.URL
+		cfg.Coordinator.OperatorURL = coordSrv.URL
+		cfg.Features.AnthropicMessagesEnabled = true
+		cfg.Features.EHBP.Enabled = true
+		cfg.RouterBackend.Enabled = true
+		cfg.RouterBackend.TimeoutSeconds = 5
+		cfg.RouterBackend.Models = []config.RouterBackendModelConfig{
+			{
+				ID: "anthropic/claude-sonnet-5.5", UpstreamID: "anthropic/claude-sonnet-5.5",
+				BaseURL: up.URL, MaxOutputTokens: 1024, ContextWindow: 32768, Vision: true,
+			},
+			{
+				ID: "anthropic/claude-sonnet-5.5-tee", UpstreamID: "anthropic/claude-sonnet-5.5-tee",
+				BaseURL: up.URL, MaxOutputTokens: 1024, ContextWindow: 32768, Vision: false,
+				EHBPEnabled: true, EHBPUpstreamURL: up.URL,
+				Upstreams: []config.RouterBackendUpstreamConfig{{BaseURL: up.URL}},
+			},
+			{
+				ID: "deepseek/deepseek-v4.1-flash-1214", UpstreamID: "deepseek/deepseek-v4.1-flash-1214",
+				BaseURL: up.URL, MaxOutputTokens: 1024, ContextWindow: 32768, Vision: false,
+			},
+			{
+				ID: "qwen/qwen3-text", UpstreamID: "qwen/qwen3-text",
+				BaseURL: up.URL, MaxOutputTokens: 1024, ContextWindow: 32768, Vision: false,
+			},
+		}
+	})
+	key := createAccountAndKey(t, store, cfg, "acct_mixed_fallback_trust")
+
+	t.Run("vision_primary_fallback_to_text_only", func(t *testing.T) {
+		seenUpstreams = nil
+		body := `{
+			"model":"anthropic/claude-sonnet-5.5",
+			"models":["anthropic/claude-sonnet-5.5","deepseek/deepseek-v4.1-flash-1214"],
+			"max_tokens":32,
+			"messages":[
+				{"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"view","input":{}}]},
+				{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgo="}}]}]}
+			]
+		}`
+		resp := postAnthropicMessages(t, h, key, body, nil)
+		if resp.Code != http.StatusOK {
+			t.Fatalf("fallback status=%d body=%s", resp.Code, resp.Body.String())
+		}
+		if len(seenUpstreams) != 2 {
+			t.Fatalf("expected 2 upstream attempts (vision fail -> text-only ok), got %d", len(seenUpstreams))
+		}
+		raw1, _ := json.Marshal(seenUpstreams[0])
+		raw2, _ := json.Marshal(seenUpstreams[1])
+		if !strings.Contains(string(raw1), `"image_url"`) {
+			t.Fatalf("attempt 0 (vision) missing image_url: %s", raw1)
+		}
+		if strings.Contains(string(raw2), `"image_url"`) || !strings.Contains(string(raw2), anthropicOmittedToolResultImagePlaceholder) {
+			t.Fatalf("attempt 1 (text-only fallback) did not omit tool image: %s", raw2)
+		}
+	})
+
+	t.Run("three_candidate_vision_to_two_text_only_keeps_sync", func(t *testing.T) {
+		up3Hits := 0
+		up3 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			up3Hits++
+			raw, _ := io.ReadAll(r.Body)
+			var decoded map[string]any
+			_ = json.Unmarshal(raw, &decoded)
+			if decoded["model"] == "anthropic/claude-sonnet-5.5" || decoded["model"] == "deepseek/deepseek-v4.1-flash-1214" {
+				writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+					"error": map[string]any{"type": "server_error", "code": "upstream_busy", "message": "busy", "retryable": true},
+				})
+				return
+			}
+			if strings.Contains(string(raw), `"image_url"`) {
+				http.Error(w, "third candidate must not receive stale image_url", http.StatusBadRequest)
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"id": "up3-ok", "object": "chat.completion", "created": 1700000000, "model": decoded["model"],
+				"choices": []any{map[string]any{"index": 0, "finish_reason": "stop", "message": map[string]any{"role": "assistant", "content": "third ok"}}},
+				"usage":   map[string]any{"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12},
+			})
+		}))
+		defer up3.Close()
+		h3, store3, _, cfg3 := newTestHarnessConfig(t, fakeOAuth{}, func(cfg *config.Config) {
+			cfg.Coordinator.BuyerURL = coordSrv.URL
+			cfg.Coordinator.OperatorURL = coordSrv.URL
+			cfg.Features.AnthropicMessagesEnabled = true
+			cfg.RouterBackend.Enabled = true
+			cfg.RouterBackend.TimeoutSeconds = 5
+			cfg.RouterBackend.Models = []config.RouterBackendModelConfig{
+				{ID: "anthropic/claude-sonnet-5.5", UpstreamID: "anthropic/claude-sonnet-5.5", BaseURL: up3.URL, MaxOutputTokens: 1024, ContextWindow: 32768, Vision: true},
+				{ID: "deepseek/deepseek-v4.1-flash-1214", UpstreamID: "deepseek/deepseek-v4.1-flash-1214", BaseURL: up3.URL, MaxOutputTokens: 1024, ContextWindow: 32768, Vision: false},
+				{ID: "qwen/qwen3-text", UpstreamID: "qwen/qwen3-text", BaseURL: up3.URL, MaxOutputTokens: 1024, ContextWindow: 32768, Vision: false},
+			}
+		})
+		key3 := createAccountAndKey(t, store3, cfg3, "acct_three_cand_fallback")
+		body := `{
+			"model":"anthropic/claude-sonnet-5.5",
+			"models":["anthropic/claude-sonnet-5.5","deepseek/deepseek-v4.1-flash-1214","qwen/qwen3-text"],
+			"max_tokens":32,
+			"messages":[
+				{"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"view","input":{}}]},
+				{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgo="}}]}]}
+			]
+		}`
+		resp := postAnthropicMessages(t, h3, key3, body, nil)
+		if resp.Code != http.StatusOK || up3Hits != 3 {
+			t.Fatalf("3-cand fallback status=%d hits=%d body=%s", resp.Code, up3Hits, resp.Body.String())
+		}
+	})
+
+	t.Run("three_candidate_vision_text_vision_restores_image_hints_and_stop_sequences", func(t *testing.T) {
+		var attempts []map[string]any
+		upVTV := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			raw, _ := io.ReadAll(r.Body)
+			var decoded map[string]any
+			_ = json.Unmarshal(raw, &decoded)
+			attempts = append(attempts, decoded)
+			if decoded["model"] != "anthropic/claude-sonnet-4.6" {
+				writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+					"error": map[string]any{"type": "server_error", "code": "upstream_busy", "message": "busy", "retryable": true},
+				})
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"id": "vtv-ok", "object": "chat.completion", "created": 1700000000, "model": decoded["model"],
+				"choices": []any{map[string]any{"index": 0, "finish_reason": "stop", "message": map[string]any{"role": "assistant", "content": "done STOP_SEQ"}}},
+				"usage":   map[string]any{"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12},
+			})
+		}))
+		defer upVTV.Close()
+		hv, sv, _, cfgv := newTestHarnessConfig(t, fakeOAuth{}, func(cfg *config.Config) {
+			cfg.Coordinator.BuyerURL = coordSrv.URL
+			cfg.Coordinator.OperatorURL = coordSrv.URL
+			cfg.Features.AnthropicMessagesEnabled = true
+			cfg.RouterBackend.Enabled = true
+			cfg.RouterBackend.TimeoutSeconds = 5
+			cfg.RouterBackend.Models = []config.RouterBackendModelConfig{
+				{ID: "anthropic/claude-sonnet-5.5", UpstreamID: "anthropic/claude-sonnet-5.5", BaseURL: upVTV.URL, APIKey: "k1", MaxOutputTokens: 1024, ContextWindow: 32768, Vision: true},
+				{ID: "deepseek/deepseek-v4.1-flash-1214", UpstreamID: "deepseek/deepseek-v4.1-flash-1214", BaseURL: upVTV.URL, APIKey: "k2", MaxOutputTokens: 1024, ContextWindow: 32768, Vision: false},
+				{ID: "anthropic/claude-sonnet-4.6", UpstreamID: "anthropic/claude-sonnet-4.6", BaseURL: upVTV.URL, APIKey: "k3", MaxOutputTokens: 1024, ContextWindow: 32768, Vision: true},
+			}
+		})
+		kv := createAccountAndKey(t, sv, cfgv, "acct_vtv_fallback")
+		body := `{
+			"model":"anthropic/claude-sonnet-5.5",
+			"models":["anthropic/claude-sonnet-5.5","deepseek/deepseek-v4.1-flash-1214","anthropic/claude-sonnet-4.6"],
+			"max_tokens":32,
+			"stop_sequences":["STOP_SEQ"],
+			"messages":[
+				{"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"view","input":{}}]},
+				{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","cache_control":{"type":"ephemeral"},"content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgo="}}]}]}
+			]
+		}`
+		resp := postAnthropicMessages(t, hv, kv, body, nil)
+		if resp.Code != http.StatusOK || len(attempts) != 3 {
+			t.Fatalf("vtv fallback status=%d attempts=%d body=%s", resp.Code, len(attempts), resp.Body.String())
+		}
+		raw0, _ := json.Marshal(attempts[0])
+		raw1, _ := json.Marshal(attempts[1])
+		raw2, _ := json.Marshal(attempts[2])
+		if !strings.Contains(string(raw0), `"image_url"`) {
+			t.Fatalf("candidate 0 (vision) missing image_url: %s", raw0)
+		}
+		if strings.Contains(string(raw1), `"image_url"`) || !strings.Contains(string(raw1), anthropicOmittedToolResultImagePlaceholder) {
+			t.Fatalf("candidate 1 (text-only) must omit tool image: %s", raw1)
+		}
+		if !strings.Contains(string(raw2), `"image_url"`) || strings.Contains(string(raw2), anthropicOmittedToolResultImagePlaceholder) {
+			t.Fatalf("candidate 2 (vision restore) must restore image_url without omitted placeholder: %s", raw2)
+		}
+		if !strings.Contains(string(raw2), `"cache_control"`) {
+			t.Fatalf("candidate 2 (Claude vision) lost cache_control native hints: %s", raw2)
+		}
+		if !strings.Contains(resp.Body.String(), `"stop_reason":"stop_sequence"`) || !strings.Contains(resp.Body.String(), `"stop_sequence":"STOP_SEQ"`) {
+			t.Fatalf("expected adapter.stopSequences to remain active on winning candidate: %s", resp.Body.String())
+		}
+	})
+
+	t.Run("trust_tee_rewrite_to_text_only_sibling", func(t *testing.T) {
+		seenUpstreams = nil
+		body := `{
+			"model":"anthropic/claude-sonnet-5.5",
+			"max_tokens":32,
+			"messages":[
+				{"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"view","input":{}}]},
+				{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgo="}}]}]}
+			]
+		}`
+		resp := postAnthropicMessages(t, h, key, body, map[string]string{malibuTrustHeader: "tee"})
+		if resp.Code != http.StatusOK || len(seenUpstreams) != 1 {
+			t.Fatalf("trust tee rewrite status=%d upstreams=%d body=%s", resp.Code, len(seenUpstreams), resp.Body.String())
+		}
+		if seenUpstreams[0]["model"] != "anthropic/claude-sonnet-5.5-tee" {
+			t.Fatalf("expected -tee sibling model, got %v", seenUpstreams[0]["model"])
+		}
+		rawUp, _ := json.Marshal(seenUpstreams[0])
+		if strings.Contains(string(rawUp), `"image_url"`) {
+			t.Fatalf("-tee text-only sibling must not receive image_url: %s", rawUp)
+		}
+	})
+
+	t.Run("coordinator_fleet_omits_tool_result_images", func(t *testing.T) {
+		coordChatHits = 0
+		body := `{
+			"model":"coord/text-model",
+			"max_tokens":32,
+			"tools":[{"name":"view","input_schema":{"type":"object"}}],
+			"messages":[
+				{"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"view","input":{}}]},
+				{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgo="}}]}]}
+			]
+		}`
+		resp := postAnthropicMessages(t, h, key, body, nil)
+		if resp.Code != http.StatusOK || coordChatHits != 1 {
+			t.Fatalf("coordinator status=%d hits=%d body=%s", resp.Code, coordChatHits, resp.Body.String())
+		}
+	})
+
+	t.Run("coordinator_cold_cache_preserves_vision_without_tools_and_matches_count_tokens", func(t *testing.T) {
+		var sawCoordImage, sawCoordOmitted bool
+		coordVisSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/v1/models":
+				writeJSON(w, http.StatusOK, map[string]any{
+					"object": "list",
+					"data": []any{
+						map[string]any{
+							"id": "coord/vision-model",
+							"capabilities": map[string]any{
+								"tools":                       true,
+								"reasoning":                   true,
+								"response_format":             false,
+								"vision":                      true,
+								"context_length":              32768,
+								"tool_choice":                 []string{"auto", "none"},
+								"supported_reasoning_efforts": []string{"high"},
+							},
+						},
+					},
+				})
+			case "/internal/routing":
+				writeJSON(w, http.StatusOK, map[string]any{"sticky": map[string]any{"enabled": false, "ttl_seconds": 1800}})
+			case "/poolz":
+				writeJSON(w, http.StatusOK, map[string]any{"pool": []any{}})
+			case "/v1/chat/completions":
+				raw, _ := io.ReadAll(r.Body)
+				if strings.Contains(string(raw), `"image_url"`) {
+					sawCoordImage = true
+				}
+				if strings.Contains(string(raw), anthropicOmittedToolResultImagePlaceholder) {
+					sawCoordOmitted = true
+				}
+				writeJSON(w, http.StatusOK, map[string]any{
+					"id": "coord-vis-ok", "object": "chat.completion", "created": 1700000000, "model": "coord/vision-model",
+					"choices": []any{map[string]any{"index": 0, "finish_reason": "stop", "message": map[string]any{"role": "assistant", "content": "ok"}}},
+					"usage":   map[string]any{"prompt_tokens": 8, "completion_tokens": 2, "total_tokens": 10},
+				})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer coordVisSrv.Close()
+		hv, sv, _, cfgv := newTestHarnessConfig(t, fakeOAuth{}, func(cfg *config.Config) {
+			cfg.Coordinator.BuyerURL = coordVisSrv.URL
+			cfg.Coordinator.OperatorURL = coordVisSrv.URL
+			cfg.Features.AnthropicMessagesEnabled = true
+			cfg.RouterBackend.Enabled = true
+		})
+		kv := createAccountAndKey(t, sv, cfgv, "acct_coord_cold_vision")
+
+		bodyNoTools := `{
+			"model":"coord/vision-model",
+			"max_tokens":32,
+			"messages":[
+				{"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"view","input":{}}]},
+				{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgo="}}]}]}
+			]
+		}`
+		reqCT := httptest.NewRequest(http.MethodPost, "/v1/messages/count_tokens", strings.NewReader(bodyNoTools))
+		reqCT.Header.Set("Content-Type", "application/json")
+		reqCT.Header.Set("X-Api-Key", kv)
+		recCT := httptest.NewRecorder()
+		hv.ServeHTTP(recCT, reqCT)
+		if recCT.Code != http.StatusOK {
+			t.Fatalf("cold count_tokens status=%d body=%s", recCT.Code, recCT.Body.String())
+		}
+		var ctNoTools struct {
+			InputTokens int64 `json:"input_tokens"`
+		}
+		_ = json.Unmarshal(recCT.Body.Bytes(), &ctNoTools)
+		if ctNoTools.InputTokens < 900 {
+			t.Fatalf("cold count_tokens without tools should include vision allowance: %d", ctNoTools.InputTokens)
+		}
+		respNoTools := postAnthropicMessages(t, hv, kv, bodyNoTools, nil)
+		if respNoTools.Code != http.StatusOK || !sawCoordImage {
+			t.Fatalf("no-tools status=%d sawCoordImage=%v body=%s", respNoTools.Code, sawCoordImage, respNoTools.Body.String())
+		}
+
+		bodyWithTools := `{
+			"model":"coord/vision-model-high",
+			"max_tokens":32,
+			"tools":[{"name":"view","input_schema":{"type":"object"}}],
+			"messages":[
+				{"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"view","input":{}}]},
+				{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgo="}}]}]}
+			]
+		}`
+		respWithTools := postAnthropicMessages(t, hv, kv, bodyWithTools, nil)
+		if respWithTools.Code != http.StatusOK || !sawCoordOmitted {
+			t.Fatalf("with-tools status=%d sawCoordOmitted=%v body=%s", respWithTools.Code, sawCoordOmitted, respWithTools.Body.String())
+		}
+		// count_tokens matches the real with-tools request by excluding image token allowance.
+		reqCTWithTools := httptest.NewRequest(http.MethodPost, "/v1/messages/count_tokens", strings.NewReader(bodyWithTools))
+		reqCTWithTools.Header.Set("Content-Type", "application/json")
+		reqCTWithTools.Header.Set("X-Api-Key", kv)
+		recCTWithTools := httptest.NewRecorder()
+		hv.ServeHTTP(recCTWithTools, reqCTWithTools)
+		if recCTWithTools.Code != http.StatusOK {
+			t.Fatalf("with-tools count_tokens status=%d body=%s", recCTWithTools.Code, recCTWithTools.Body.String())
+		}
+		var ctWithTools struct {
+			InputTokens int64 `json:"input_tokens"`
+		}
+		_ = json.Unmarshal(recCTWithTools.Body.Bytes(), &ctWithTools)
+		if ctWithTools.InputTokens >= 900 {
+			t.Fatalf("with-tools count_tokens should omit coordinator image allowance (got %d)", ctWithTools.InputTokens)
+		}
+	})
+
+	t.Run("unknown_coordinator_model_fails_closed_even_without_router_backend", func(t *testing.T) {
+		var sawOmittedWithoutBackend bool
+		coordUnknownSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/v1/models":
+				writeJSON(w, http.StatusOK, map[string]any{"object": "list", "data": []any{}})
+			case "/internal/routing":
+				writeJSON(w, http.StatusOK, map[string]any{"sticky": map[string]any{"enabled": false, "ttl_seconds": 1800}})
+			case "/poolz":
+				writeJSON(w, http.StatusOK, map[string]any{"pool": []any{}})
+			case "/v1/chat/completions":
+				raw, _ := io.ReadAll(r.Body)
+				if strings.Contains(string(raw), `"image_url"`) {
+					http.Error(w, "unknown coordinator model must omit image_url", http.StatusBadRequest)
+					return
+				}
+				if strings.Contains(string(raw), anthropicOmittedToolResultImagePlaceholder) {
+					sawOmittedWithoutBackend = true
+				}
+				writeJSON(w, http.StatusOK, map[string]any{
+					"id": "coord-unknown-ok", "object": "chat.completion", "created": 1700000000, "model": "coord/unknown",
+					"choices": []any{map[string]any{"index": 0, "finish_reason": "stop", "message": map[string]any{"role": "assistant", "content": "ok"}}},
+					"usage":   map[string]any{"prompt_tokens": 8, "completion_tokens": 2, "total_tokens": 10},
+				})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer coordUnknownSrv.Close()
+		hu, su, _, cfgu := newTestHarnessConfig(t, fakeOAuth{}, func(cfg *config.Config) {
+			cfg.Coordinator.BuyerURL = coordUnknownSrv.URL
+			cfg.Coordinator.OperatorURL = coordUnknownSrv.URL
+			cfg.Features.AnthropicMessagesEnabled = true
+			cfg.RouterBackend.Enabled = false
+		})
+		ku := createAccountAndKey(t, su, cfgu, "acct_unknown_no_rb")
+		body := `{
+			"model":"coord/unknown",
+			"max_tokens":32,
+			"messages":[
+				{"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"view","input":{}}]},
+				{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgo="}}]}]}
+			]
+		}`
+		reqCT := httptest.NewRequest(http.MethodPost, "/v1/messages/count_tokens", strings.NewReader(body))
+		reqCT.Header.Set("Content-Type", "application/json")
+		reqCT.Header.Set("X-Api-Key", ku)
+		recCT := httptest.NewRecorder()
+		hu.ServeHTTP(recCT, reqCT)
+		if recCT.Code != http.StatusOK {
+			t.Fatalf("unknown model count_tokens status=%d body=%s", recCT.Code, recCT.Body.String())
+		}
+		var ct struct {
+			InputTokens int64 `json:"input_tokens"`
+		}
+		_ = json.Unmarshal(recCT.Body.Bytes(), &ct)
+		if ct.InputTokens >= 900 {
+			t.Fatalf("unknown coordinator model count_tokens should fail closed without image allowance: %d", ct.InputTokens)
+		}
+		resp := postAnthropicMessages(t, hu, ku, body, nil)
+		if resp.Code != http.StatusOK || !sawOmittedWithoutBackend {
+			t.Fatalf("unknown model without routerBackend status=%d sawOmitted=%v body=%s", resp.Code, sawOmittedWithoutBackend, resp.Body.String())
+		}
+	})
+}
+
+func TestAnthropicMessagesInterleavedToolResultAndTextStaysContiguous(t *testing.T) {
+	var messages []anthropicInputMessage
+	rawMsgs := `[
+		{"role":"assistant","content":[
+			{"type":"tool_use","id":"toolu_1","name":"view1","input":{}},
+			{"type":"tool_use","id":"toolu_2","name":"view2","input":{}}
+		]},
+		{"role":"user","content":[
+			{"type":"text","text":"pre "},
+			{"type":"tool_result","tool_use_id":"toolu_1","cache_control":{"type":"ephemeral"},"content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgo="}}]},
+			{"type":"text","text":" "},
+			{"type":"tool_result","tool_use_id":"toolu_2","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0KGgo="}}]},
+			{"type":"text","text":"post","cache_control":{"type":"ephemeral"}}
+		]},
+		{"role":"assistant","content":[{"type":"thinking","thinking":"hmm","signature":"sig_abc"},{"type":"text","text":"done"}]}
+	]`
+	if err := json.Unmarshal([]byte(rawMsgs), &messages); err != nil {
+		t.Fatal(err)
+	}
+	chatMsgs, err := anthropicMessagesToChatMessages(messages, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Expected: 0=assistant, 1=tool(toolu_1), 2=tool(toolu_2), 3=user([img1, img2, "pre ", " ", "post"]), 4=assistant(thinking)
+	if len(chatMsgs) != 5 {
+		t.Fatalf("len(chatMsgs)=%d want 5: %#v", len(chatMsgs), chatMsgs)
+	}
+	if chatMsgs[1]["role"] != "tool" || chatMsgs[2]["role"] != "tool" {
+		t.Fatalf("tool messages not contiguous: %#v", chatMsgs)
+	}
+	if chatMsgs[3]["role"] != "user" {
+		t.Fatalf("expected trailing user message at idx 3, got %#v", chatMsgs[3])
+	}
+	parts := chatMsgs[3]["content"].([]map[string]any)
+	if len(parts) != 5 || parts[0]["type"] != "image_url" || parts[1]["type"] != "image_url" || parts[2]["text"] != "pre " {
+		t.Fatalf("unexpected trailing user parts: %#v", parts)
+	}
+	hints := extractAnthropicNativeHintsWithOptions(nil, nil, messages, 0, true)
+	if hints == nil {
+		t.Fatal("expected native hints")
+	}
+	out := map[string]any{"messages": chatMsgs}
+	applyAnthropicNativeHints(out, hints, "salt")
+	applied := out["messages"].([]map[string]any)
+	// System salt prepended -> assistant at idx 5 must receive thinking_blocks.
+	if _, ok := applied[5]["thinking_blocks"]; !ok {
+		t.Fatalf("assistant thinking_blocks landed on wrong index: %#v", applied)
+	}
+}
+
+func TestAnthropicMessagesTruncatedJSONValidationAndNonStreamingLengthParity(t *testing.T) {
+	// Strict truncated JSON validator cases.
+	for name, tc := range map[string]struct {
+		raw  string
+		want bool
+	}{
+		"valid_truncated_string":     {`{"path":"a.go","content":"half`, true},
+		"valid_truncated_nested":     {`{"nested":{"k":1,"arr":[true,`, true},
+		"valid_truncated_after_key":  {`{"a":1,"b":`, true},
+		"valid_truncated_keyword":    {`{"a":tr`, true},
+		"invalid_syntax":             {`{bad: json`, false},
+		"invalid_value_close":        {`{"a":}`, false},
+		"duplicate_key_truncated":    {`{"a":1,"a":2`, false},
+		"duplicate_key_complete":     {`{"a":1,"a":2}`, false},
+		"nested_duplicate_truncated": {`{"o":{"x":1,"x":2`, false},
+		"concatenated_objects":       {`{"a":1}{"b":2}`, false},
+		"trailing_garbage":           {`{"a":1} trailing`, false},
+	} {
+		t.Run("trunc_"+name, func(t *testing.T) {
+			if got := anthropicRawIsTruncatedJSONObjectNoDuplicate([]byte(tc.raw)); got != tc.want {
+				t.Fatalf("anthropicRawIsTruncatedJSONObjectNoDuplicate(%q)=%v want %v", tc.raw, got, tc.want)
+			}
+		})
+	}
+
+	// Streaming rejects malformed syntax / duplicate keys / concatenated objects even under finish_reason="length",
+	// and rejects a closed malformed tool call followed by text + length.
+	for name, stream := range map[string]string{
+		"bad_prefix": `data: {"id":"c1","model":"m","choices":[{"delta":{"tool_calls":[{"index":0,"id":"toolu_1","type":"function","function":{"name":"f","arguments":"{bad"}}]},"finish_reason":"length"}]}` + "\n\ndata: [DONE]\n\n",
+		"dup_keys":   `data: {"id":"c2","model":"m","choices":[{"delta":{"tool_calls":[{"index":0,"id":"toolu_1","type":"function","function":{"name":"f","arguments":"{\"a\":1,\"a\":2"}}]},"finish_reason":"length"}]}` + "\n\ndata: [DONE]\n\n",
+		"trailing":   `data: {"id":"c3","model":"m","choices":[{"delta":{"tool_calls":[{"index":0,"id":"toolu_1","type":"function","function":{"name":"f","arguments":"{\"a\":1} junk"}}]},"finish_reason":"length"}]}` + "\n\ndata: [DONE]\n\n",
+		"closed_tool_then_text": `data: {"id":"c4","model":"m","choices":[{"delta":{"tool_calls":[{"index":0,"id":"toolu_1","type":"function","function":{"name":"f","arguments":"{\"a\":1"}}]},"finish_reason":null}]}` +
+			"\n\n" + `data: {"id":"c4","choices":[{"delta":{"content":"some text"},"finish_reason":"length"}]}` + "\n\ndata: [DONE]\n\n",
+	} {
+		t.Run("stream_rejects_"+name, func(t *testing.T) {
+			client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				return responseWithBody(http.StatusOK, http.Header{"Content-Type": []string{"text/event-stream; charset=utf-8"}}, stream), nil
+			})}
+			h, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(cfg *config.Config) {
+				cfg.Coordinator.BuyerURL = "http://coordinator.test"
+				cfg.Features.AnthropicMessagesEnabled = true
+			}, WithHTTPClient(client))
+			key := createAccountAndKey(t, store, cfg, "acct_trunc_reject_"+name)
+			resp := postAnthropicMessages(t, h, key, `{"model":"m","max_tokens":32,"stream":true,"messages":[{"role":"user","content":"hi"}]}`, nil)
+			if !strings.Contains(resp.Body.String(), "event: error") || !strings.Contains(resp.Body.String(), `"code":"invalid_provider_response"`) {
+				t.Fatalf("expected invalid_provider_response for %s:\n%s", name, resp.Body.String())
+			}
+		})
+	}
+
+	// Non-streaming finish_reason="length" with truncated final tool call drops incomplete trailing tool_use and returns stop_reason=max_tokens.
+	t.Run("non_streaming_length_truncated_tool_call", func(t *testing.T) {
+		client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return responseWithBody(http.StatusOK, http.Header{"Content-Type": []string{"application/json"}}, `{
+				"id":"chatcmpl_ns_len","object":"chat.completion","created":1,"model":"m",
+				"usage":{"prompt_tokens":10,"completion_tokens":4096,"total_tokens":4106},
+				"choices":[{"index":0,"finish_reason":"length","message":{
+					"role":"assistant","content":"working on it",
+					"tool_calls":[
+						{"id":"toolu_ok","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"main.go\"}"}},
+						{"id":"toolu_cut","type":"function","function":{"name":"write_file","arguments":"{\"path\":\"a.go\",\"content\":\"half"}}
+					]
+				}}]
+			}`), nil
+		})}
+		h, store, dbPath, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(cfg *config.Config) {
+			cfg.Coordinator.BuyerURL = "http://coordinator.test"
+			cfg.Features.AnthropicMessagesEnabled = true
+		}, WithHTTPClient(client))
+		key := createAccountAndKey(t, store, cfg, "acct_ns_len_trunc")
+		resp := postAnthropicMessages(t, h, key, `{"model":"m","max_tokens":4096,"messages":[{"role":"user","content":"hi"}]}`, nil)
+		if resp.Code != http.StatusOK {
+			t.Fatalf("status=%d body=%s", resp.Code, resp.Body.String())
+		}
+		var out struct {
+			StopReason string           `json:"stop_reason"`
+			Content    []map[string]any `json:"content"`
+		}
+		if err := json.Unmarshal(resp.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		if out.StopReason != "max_tokens" {
+			t.Fatalf("stop_reason=%q want max_tokens", out.StopReason)
+		}
+		if len(out.Content) != 2 || out.Content[0]["text"] != "working on it" || out.Content[1]["id"] != "toolu_ok" {
+			t.Fatalf("expected text + complete tool_use only (incomplete trailing dropped): %#v", out.Content)
+		}
+		outcome, _, comp, _ := usageEventOutcomeAndTokens(t, dbPath, "acct_ns_len_trunc")
+		if outcome == "invalid_provider_response" || comp != 4096 {
+			t.Fatalf("unexpected usage outcome=%s comp=%d", outcome, comp)
+		}
+	})
+
+	// Non-streaming finish_reason="length" when the ONLY tool call is truncated and no text exists returns stop_reason=max_tokens and empty content array.
+	t.Run("non_streaming_length_single_truncated_tool_call_only", func(t *testing.T) {
+		client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return responseWithBody(http.StatusOK, http.Header{"Content-Type": []string{"application/json"}}, `{
+				"id":"chatcmpl_ns_len_only","object":"chat.completion","created":1,"model":"m",
+				"usage":{"prompt_tokens":10,"completion_tokens":4096,"total_tokens":4106},
+				"choices":[{"index":0,"finish_reason":"length","message":{
+					"role":"assistant","content":"",
+					"tool_calls":[
+						{"id":"toolu_cut_only","type":"function","function":{"name":"write_file","arguments":"{\"path\":\"a.go\",\"content\":\"half"}}
+					]
+				}}]
+			}`), nil
+		})}
+		h, store, dbPath, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(cfg *config.Config) {
+			cfg.Coordinator.BuyerURL = "http://coordinator.test"
+			cfg.Features.AnthropicMessagesEnabled = true
+		}, WithHTTPClient(client))
+		key := createAccountAndKey(t, store, cfg, "acct_ns_len_only_trunc")
+		resp := postAnthropicMessages(t, h, key, `{"model":"m","max_tokens":4096,"messages":[{"role":"user","content":"hi"}]}`, nil)
+		if resp.Code != http.StatusOK {
+			t.Fatalf("status=%d body=%s", resp.Code, resp.Body.String())
+		}
+		var out struct {
+			StopReason string           `json:"stop_reason"`
+			Content    []map[string]any `json:"content"`
+		}
+		if err := json.Unmarshal(resp.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		if out.StopReason != "max_tokens" {
+			t.Fatalf("stop_reason=%q want max_tokens", out.StopReason)
+		}
+		if out.Content == nil || len(out.Content) != 0 {
+			t.Fatalf("expected empty content slice [] when sole tool call truncated, got %#v", out.Content)
+		}
+		outcome, _, comp, _ := usageEventOutcomeAndTokens(t, dbPath, "acct_ns_len_only_trunc")
+		if outcome == "invalid_provider_response" || comp != 4096 {
+			t.Fatalf("unexpected usage outcome=%s comp=%d", outcome, comp)
+		}
+	})
+
+	// Trailing no-op chunk after finish_reason="stop_sequence" cannot overwrite stop_sequence.
+	t.Run("trailing_noop_cannot_overwrite_stop_sequence", func(t *testing.T) {
+		stream := `data: {"id":"c_seq","model":"m","choices":[{"delta":{"content":"hi"},"finish_reason":"stop_sequence","stop_sequence":"END"}]}` +
+			"\n\n" + `data: {"id":"c_seq","choices":[{"delta":{"role":"assistant","content":""},"finish_reason":null,"stop_sequence":"HIJACK"}],"usage":{"prompt_tokens":4,"completion_tokens":2,"total_tokens":6}}` +
+			"\n\ndata: [DONE]\n\n"
+		client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return responseWithBody(http.StatusOK, http.Header{"Content-Type": []string{"text/event-stream; charset=utf-8"}}, stream), nil
+		})}
+		h, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(cfg *config.Config) {
+			cfg.Coordinator.BuyerURL = "http://coordinator.test"
+			cfg.Features.AnthropicMessagesEnabled = true
+		}, WithHTTPClient(client))
+		key := createAccountAndKey(t, store, cfg, "acct_stop_seq_guard")
+		resp := postAnthropicMessages(t, h, key, `{"model":"m","max_tokens":32,"stream":true,"messages":[{"role":"user","content":"hi"}]}`, nil)
+		body := resp.Body.String()
+		if strings.Contains(body, "HIJACK") || !strings.Contains(body, `"stop_sequence":"END"`) {
+			t.Fatalf("stop_sequence overwritten or missing END:\n%s", body)
+		}
+	})
 }

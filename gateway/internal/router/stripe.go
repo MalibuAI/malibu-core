@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // SPEC-052-R008 Stripe card top-up, auto-recharge, and webhook proxy (gateway side).
@@ -22,6 +24,7 @@ const (
 
 var stripeCheckoutFields = []string{
 	"session_id", "checkout_url", "amount_usd", "credits", "save_payment_method",
+	"promo_code", "pending_bonus_credits", "pending_bonus_usd",
 }
 
 var stripeAutoRechargeFields = []string{
@@ -36,13 +39,13 @@ func writeStripeUnavailable(w http.ResponseWriter) {
 	writeError(w, http.StatusServiceUnavailable, "service_unavailable", "stripe_unavailable", "Card top-ups are unavailable; retry shortly")
 }
 
-func (s *Server) callStripeInternal(ctx context.Context, method, route, accountID, reqID, stripeSig string, body []byte) (int, []byte, error) {
+func (s *Server) callStripeInternal(ctx context.Context, method, route, accountID, reqID, stripeSig, idempotencyKey string, body []byte) (int, []byte, error) {
 	base := strings.TrimRight(s.coordinatorBuyerURL(), "/")
 	token := s.cfg.Coordinator.UpstreamCoordinatorBearer()
 	if base == "" || token == "" {
 		return 0, nil, errors.New("coordinator unconfigured")
 	}
-	cctx, cancel := context.WithTimeout(ctx, s.cfg.CoordinatorTimeout())
+	cctx, cancel := context.WithTimeout(ctx, s.policy().CoordinatorTimeout())
 	defer cancel()
 	target := base + prepaidUpstreamPrefix + route
 	upReq, err := newInternalUpstreamRequest(cctx, method, target, prepaidUpstreamPrefix, body)
@@ -61,6 +64,9 @@ func (s *Server) callStripeInternal(ctx context.Context, method, route, accountI
 	}
 	if stripeSig != "" {
 		upReq.Header.Set("Stripe-Signature", stripeSig)
+	}
+	if idempotencyKey != "" {
+		upReq.Header.Set("Idempotency-Key", idempotencyKey)
 	}
 	if len(body) > 0 {
 		upReq.Header.Set("Content-Type", "application/json")
@@ -98,6 +104,32 @@ func (s *Server) handleStripeCheckout(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Request body must be JSON")
 		return
 	}
+	var peek struct {
+		PromoCode string `json:"promo_code"`
+	}
+	_ = json.Unmarshal(raw, &peek)
+	if strings.TrimSpace(peek.PromoCode) != "" {
+		setNoStoreHeaders(w.Header())
+		now := s.now()
+		limiter := s.programRateLimiter()
+		ip := s.clientIP(r)
+		if ip == "" {
+			ip = "unknown"
+		}
+		if d := limiter.allowPerMinute("ip|"+ip+"|promo_code_check", promoValidateIPRPM, now); !d.Admitted {
+			w.Header().Set("Retry-After", strconv.Itoa(d.RetryAfterSeconds))
+			writeError(w, http.StatusTooManyRequests, "rate_limit_error", "rate_limited", "Too many promo requests")
+			return
+		}
+		if d := limiter.allowPerMinute("acct|"+validation.AccountID+"|promo_code_check", promoValidateAccountRPM, now); !d.Admitted {
+			w.Header().Set("Retry-After", strconv.Itoa(d.RetryAfterSeconds))
+			writeError(w, http.StatusTooManyRequests, "rate_limit_error", "rate_limited", "Too many promo requests")
+			return
+		}
+		if !s.verifiedSignInGate(r.Context(), w, validation.AccountID, writePromoSignInRequired) {
+			return
+		}
+	}
 	locked, err := s.callerKeyLocked(r, validation.AccountID, validation.KeyID)
 	if err != nil {
 		writeStripeUnavailable(w)
@@ -107,7 +139,8 @@ func (s *Server) handleStripeCheckout(w http.ResponseWriter, r *http.Request) {
 		writeKeyBudgetLocked(w)
 		return
 	}
-	status, payload, err := s.callStripeInternal(r.Context(), http.MethodPost, "stripe/checkout", validation.AccountID, requestID(r), "", raw)
+	idemKey := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
+	status, payload, err := s.callStripeInternal(r.Context(), http.MethodPost, "stripe/checkout", validation.AccountID, requestID(r), "", idemKey, raw)
 	if err != nil {
 		writeStripeUnavailable(w)
 		return
@@ -131,7 +164,24 @@ func (s *Server) handleStripeCheckout(w http.ResponseWriter, r *http.Request) {
 	case status == http.StatusBadRequest && code == "invalid_amount":
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_amount", "amount_usd must be a whole-cent USD amount within configured top-up bounds")
 	case status == http.StatusBadRequest && code == "invalid_request_body":
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", `Body must be {"amount_usd": number, "save_payment_method": bool}`)
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", `Body must be {"amount_usd": number, "save_payment_method": bool, "promo_code"?: string}`)
+	case (status == http.StatusBadRequest || status == http.StatusForbidden || status == http.StatusConflict) && strings.HasPrefix(code, "promo_"):
+		var env struct {
+			Error struct {
+				Type    string `json:"type"`
+				Code    string `json:"code"`
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal(payload, &env); err == nil && env.Error.Code != "" {
+			errType := env.Error.Type
+			if errType == "" {
+				errType = "invalid_request_error"
+			}
+			writeError(w, status, errType, env.Error.Code, env.Error.Message)
+		} else {
+			writeError(w, status, "invalid_request_error", code, "Promo code could not be applied")
+		}
 	case status == http.StatusForbidden && code == "stripe_account_frozen":
 		writeError(w, http.StatusForbidden, "permission_error", "stripe_account_frozen", "Card top-ups are suspended while a payment dispute is open")
 	case status == http.StatusBadGateway && code == "stripe_upstream_error":
@@ -175,7 +225,7 @@ func (s *Server) handleAutoRecharge(w http.ResponseWriter, r *http.Request) {
 		writeKeyBudgetLocked(w)
 		return
 	}
-	status, payload, err := s.callStripeInternal(r.Context(), r.Method, "auto-recharge", validation.AccountID, requestID(r), "", raw)
+	status, payload, err := s.callStripeInternal(r.Context(), r.Method, "auto-recharge", validation.AccountID, requestID(r), "", "", raw)
 	if err != nil {
 		writeStripeUnavailable(w)
 		return
@@ -246,9 +296,17 @@ func (s *Server) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Could not read webhook body")
 		return
 	}
-	status, payload, err := s.callStripeInternal(r.Context(), http.MethodPost, "stripe/webhook", "", requestID(r), sigHeader, raw)
+	hookCtx := r.Context()
+	if stripeEventType(raw) == "invoice.created" {
+		// Best effort (SPEC-005 I.11): a stalled coordinator must not hold
+		// the delivery past Stripe's timeout, or Stripe delays finalization.
+		var cancel context.CancelFunc
+		hookCtx, cancel = context.WithTimeout(hookCtx, stripeInvoiceCreatedTimeout)
+		defer cancel()
+	}
+	status, payload, err := s.callStripeInternal(hookCtx, http.MethodPost, "stripe/webhook", "", requestID(r), sigHeader, "", raw)
 	if err != nil {
-		writeStripeUnavailable(w)
+		s.writeStripeWebhookUnavailable(w, raw, sigHeader)
 		return
 	}
 	setNoStoreHeaders(w.Header())
@@ -283,6 +341,71 @@ func (s *Server) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 	case status == http.StatusBadRequest:
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Invalid Stripe webhook event")
 	default:
-		writeStripeUnavailable(w)
+		s.writeStripeWebhookUnavailable(w, raw, sigHeader)
 	}
+}
+
+// stripeInvoiceCreatedTimeout bounds forwarding an invoice.created event: the
+// coordinator's own work on it is bounded at 6 s. A variable for tests.
+var stripeInvoiceCreatedTimeout = 10 * time.Second
+
+// stripeEventType reads the type of an unverified Stripe event body, or "".
+func stripeEventType(raw []byte) string {
+	var event struct {
+		Type string `json:"type"`
+	}
+	if json.Unmarshal(raw, &event) != nil {
+		return ""
+	}
+	return event.Type
+}
+
+// stripeSignatureFresh reports whether a Stripe-Signature header is well
+// formed (t=<unix>, at least one v1=) with a timestamp within Stripe's 5-minute
+// tolerance of now. It is a shape check only: the gateway holds no webhook
+// secret, and the coordinator verifies the signature.
+func stripeSignatureFresh(header string, now time.Time) bool {
+	var ts int64
+	hasV1 := false
+	for _, part := range strings.Split(header, ",") {
+		k, v, ok := strings.Cut(strings.TrimSpace(part), "=")
+		if !ok {
+			continue
+		}
+		switch k {
+		case "t":
+			n, err := strconv.ParseInt(v, 10, 64)
+			if err != nil {
+				return false
+			}
+			ts = n
+		case "v1":
+			hasV1 = hasV1 || v != ""
+		}
+	}
+	if ts <= 0 || !hasV1 {
+		return false
+	}
+	d := now.Sub(time.Unix(ts, 0))
+	return d < 5*time.Minute && d > -5*time.Minute
+}
+
+// writeStripeWebhookUnavailable answers a webhook the coordinator could not
+// take. An invoice.created event with a fresh, well-formed Stripe-Signature
+// is acknowledged anyway: the coordinator handles it best effort (SPEC-005
+// I.11), and Stripe holds back automatic finalization of every subscription
+// invoice while invoice.created deliveries fail, so an outage here must not
+// delay renewal charges. The gateway cannot verify the signature (the
+// coordinator holds the secret), so nothing in the body is acted on: a forged
+// event gains only a 200 with no effect. Every other event gets 503 so Stripe
+// retries it.
+func (s *Server) writeStripeWebhookUnavailable(w http.ResponseWriter, raw []byte, sigHeader string) {
+	if stripeEventType(raw) == "invoice.created" && stripeSignatureFresh(sigHeader, s.now()) {
+		// Logged so a coordinator outage or bug masked by this ack is
+		// alertable (SPEC-005 I.11).
+		slog.Warn("stripe webhook: invoice.created acknowledged without the coordinator", "reason", "coordinator_unavailable")
+		writeJSON(w, http.StatusOK, map[string]any{"received": true, "deferred": true})
+		return
+	}
+	writeStripeUnavailable(w)
 }

@@ -4,7 +4,8 @@ import "time"
 
 // Email notification templates and log statuses (malibu-core#208).
 const (
-	EmailTemplateQuotaRefill = "quota_refill"
+	EmailTemplateQuotaRefill         = "quota_refill"
+	EmailTemplateUnlimitedTrialNudge = "unlimited_trial_setup_nudge"
 
 	EmailStatusSent    = "sent"
 	EmailStatusFailed  = "failed"
@@ -43,4 +44,14 @@ type EmailNotificationPrefs struct {
 	UnsubscribedAt       time.Time
 	ConsecutiveUnengaged int
 	UpdatedAt            time.Time
+}
+
+// EmailNotificationCount is one (day, template, status) bucket of
+// email_notification_log. It carries counts only: no account id, address or
+// provider message id.
+type EmailNotificationCount struct {
+	DayUTC   string
+	Template string
+	Status   string
+	Count    int
 }

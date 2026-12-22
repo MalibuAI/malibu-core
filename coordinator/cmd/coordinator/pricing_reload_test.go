@@ -399,6 +399,92 @@ func TestValidateAutotuneReleaseResolvesModelNamesAgainstLiveAndCandidate(t *tes
 	assertValidatorError(t, noBase, "requires --expect-base-equivalent")
 }
 
+// TestValidateAutotuneReleaseResolvesRoutedHandoffAsNoChange: a release that
+// removes a row from the signed card while billing.routed_rate_card (live and
+// candidate alike) carries an identical row resolves that name to the same
+// row key and credits, and the delta guard does not count it as removed.
+func TestValidateAutotuneReleaseResolvesRoutedHandoffAsNoChange(t *testing.T) {
+	defer tier2.ResetForTest()
+	base := t.TempDir()
+	dir := filepath.Join(base, "candidate")
+	_, _, tier2Pub := writeValidatorRelease(t, dir, "release-next", reloadTestHash)
+	moved := coordinatorParityEntry(50000, 10000, 200000)
+	live := validatorConfig(filepath.Join(base, "live"), tier2Pub)
+	live.Rewards = pricingRewards(13500, 27000)
+	live.Rewards.RateCard["routed-model-x"] = moved
+	// routed-only-cheap never passes through a pricing release: the guard's
+	// floor must not judge it.
+	live.Billing.RoutedRateCard = config.RoutedRateCard{"routed-model-x": moved, "routed-only-cheap": coordinatorParityEntry(1, 1, 1)}
+	next := live
+	next.Rewards = pricingRewards(13500, 27000)
+	writeValidatorSigned(t, filepath.Join(dir, "rate-card.json"), coordinatorParityFeeds(t, next.Rewards, 1.0).RateCardJSON)
+	liveBase := writeReloadConfig(t, live)
+	candidate := writeReloadConfig(t, next)
+	names := filepath.Join(t.TempDir(), "names.json")
+	if err := os.WriteFile(names, []byte(`["routed-model-x","qwen3-8b"]`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	guard := buyer.RateCardDeltaGuard{MaxRelativeDelta: 0.5, MinCreditsPerMtok: 50}
+	var out bytes.Buffer
+	code := runValidateAutotuneRelease(&out, candidate, "", dir, "", autotuneReleaseValidationOptions{ExpectBaseEquivalent: liveBase, ResolveModelNames: names, DeltaGuard: guard})
+	if code != 0 {
+		t.Fatalf("exit=%d output=%s", code, out.String())
+	}
+	var got autotuneReleaseValidation
+	if err := json.Unmarshal(out.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	want := []autotuneModelResolution{
+		{Name: "qwen3-8b", Old: autotuneResolvedRate{"qwen3-8b", 13500, 13500, 27000}, New: autotuneResolvedRate{"qwen3-8b", 13500, 13500, 27000}},
+		{Name: "routed-model-x", Old: autotuneResolvedRate{"routed-model-x", 50000, 10000, 200000}, New: autotuneResolvedRate{"routed-model-x", 50000, 10000, 200000}},
+	}
+	if len(got.ModelResolutions) != len(want) {
+		t.Fatalf("model_resolutions=%+v want %+v", got.ModelResolutions, want)
+	}
+	for i := range want {
+		if got.ModelResolutions[i] != want[i] {
+			t.Fatalf("model_resolutions[%d]=%+v want %+v", i, got.ModelResolutions[i], want[i])
+		}
+	}
+	if want, _ := billing.RateTableDigest(billing.EffectiveRewardsConfig(live.Rewards, live.Billing.RoutedRateCard)); got.RateTableSHA256 != want {
+		t.Fatalf("rate_table_sha256=%s want the live merged digest %s (a handoff changes no stored rate table)", got.RateTableSHA256, want)
+	}
+
+	// Without the routed row the same release is a removal the guard refuses.
+	noRouted := live
+	noRouted.Billing.RoutedRateCard = nil
+	nextNoRouted := next
+	nextNoRouted.Billing.RoutedRateCard = nil
+	got2 := validateAutotuneRelease(writeReloadConfig(t, nextNoRouted), "", dir, "", zerolog.Nop(), autotuneReleaseValidationOptions{ExpectBaseEquivalent: writeReloadConfig(t, noRouted), DeltaGuard: guard})
+	if got2.OK {
+		t.Fatalf("removal without a routed row passed the delta guard: %+v", got2)
+	}
+}
+
+func TestBoundNewSignedKeysAgainstRouted(t *testing.T) {
+	def := coordinatorParityEntry(13500, 13500, 27000)
+	routed := coordinatorParityEntry(100000, 20000, 400000)
+	liveSigned := map[string]config.RateCardEntry{"default": def}
+	liveEffective := map[string]config.RateCardEntry{"default": def, "routed-only": routed}
+	// The new signed key resolves (exactly here) to the routed-only row.
+	far := map[string]config.RateCardEntry{"default": def, "routed-only": coordinatorParityEntry(10000, 2000, 40000)}
+	if err := boundNewSignedKeysAgainstRouted(liveSigned, liveEffective, far, 0.5); err == nil || !strings.Contains(err.Error(), "routed row routed-only") {
+		t.Fatalf("90%% drop from a routed row not bounded: %v", err)
+	}
+	near := map[string]config.RateCardEntry{"default": def, "routed-only": coordinatorParityEntry(110000, 22000, 440000)}
+	if err := boundNewSignedKeysAgainstRouted(liveSigned, liveEffective, near, 0.5); err != nil {
+		t.Fatalf("10%% move refused: %v", err)
+	}
+	// A key with no routed predecessor resolves to default: not bounded here.
+	fresh := map[string]config.RateCardEntry{"default": def, "brand-new": coordinatorParityEntry(1, 1, 1)}
+	if err := boundNewSignedKeysAgainstRouted(liveSigned, liveEffective, fresh, 0.5); err != nil {
+		t.Fatalf("new key without routed predecessor refused: %v", err)
+	}
+	if err := boundNewSignedKeysAgainstRouted(liveSigned, liveEffective, far, 0); err != nil {
+		t.Fatalf("inactive delta refused: %v", err)
+	}
+}
+
 func TestYAMLTreesEquivalentExceptRateCardMatrix(t *testing.T) {
 	const live = `# live
 stats:
@@ -458,5 +544,76 @@ func TestLoadSingleYAMLDocumentRejectsMultiDocument(t *testing.T) {
 	}
 	if _, err := loadSingleYAMLDocument(path); err == nil {
 		t.Fatal("multi-document YAML accepted")
+	}
+}
+
+func TestSIGHUPReloadsRoutedRateCardWithoutTouchingSignedFeed(t *testing.T) {
+	rewards := pricingRewards(500, 1000)
+	h := newPricingReloadHarness(t, rewards)
+
+	// 1. SIGHUP adds a routed-only model without changing signed rate-card.json.
+	cfg := h.startup
+	cfg.Rewards = rewards
+	cfg.Billing.RoutedRateCard = config.RoutedRateCard{
+		"grok-4.7": coordinatorParityEntry(120000, 30000, 600000),
+	}
+	var logs bytes.Buffer
+	reloadCoordinatorConfig(writeReloadConfig(t, cfg), "", h.startup.Tier2, zerolog.New(&logs), h.ws, h.buyer, nil, nil, nil, h.store)
+
+	var storedJSON string
+	if err := h.db.QueryRow(`SELECT rate_card_json FROM ledger_config_snapshots ORDER BY id DESC LIMIT 1`).Scan(&storedJSON); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(storedJSON, `"grok-4.7"`) {
+		t.Fatalf("ledger_config_snapshots missing routed row: %s", storedJSON)
+	}
+	if gotDigest := h.buyer.AppliedEconomics().RateTableSHA256; gotDigest != sha256Hex([]byte(storedJSON)) {
+		t.Fatalf("AppliedEconomics RateTableSHA256=%s, want %s", gotDigest, sha256Hex([]byte(storedJSON)))
+	}
+	var card struct {
+		Rows map[string]struct {
+			PromptRatePerMtok int64 `json:"prompt_rate_per_mtok"`
+		} `json:"rows"`
+	}
+	reqMerged := httptest.NewRequest(http.MethodGet, "/v1/rate-card?include_routed=true", nil)
+	rrMerged := httptest.NewRecorder()
+	h.buyer.Handler().ServeHTTP(rrMerged, reqMerged)
+	if rrMerged.Code != http.StatusOK {
+		t.Fatalf("merged rate card status=%d", rrMerged.Code)
+	}
+	if err := json.Unmarshal(rrMerged.Body.Bytes(), &card); err != nil {
+		t.Fatal(err)
+	}
+	if card.Rows["grok-4.7"].PromptRatePerMtok != 120000 || card.Rows["qwen3-8b"].PromptRatePerMtok != 500 {
+		t.Fatalf("unexpected /v1/rate-card?include_routed=true rows after SIGHUP: %+v", card.Rows)
+	}
+
+	// 2. SIGHUP that collides with a native autotune-candidates.json model is rejected,
+	// even when AutotuneCandidatesPath is empty and feeds come from buyerServer.CurrentAutotuneFeeds().
+	beforeCollision := h.state(t)
+	cfgBad := cfg
+	cfgBad.AutotuneFeeds.AutotuneCandidatesPath = ""
+	cfgBad.AutotuneFeeds.AutotuneCandidatesSigPath = ""
+	cfgBad.AutotuneFeeds.RateCardPath = ""
+	cfgBad.AutotuneFeeds.RateCardSigPath = ""
+	cfgBad.AutotuneFeeds.DemandRankPath = ""
+	cfgBad.AutotuneFeeds.DemandRankSigPath = ""
+	cfgBad.AutotuneFeeds.CatalogArtifactsPath = ""
+	cfgBad.AutotuneFeeds.CatalogArtifactsSigPath = ""
+	cfgBad.AutotuneFeeds.ContinuousBatchingPolicyPath = ""
+	cfgBad.AutotuneFeeds.ContinuousBatchingPolicySigPath = ""
+	cfgBad.Billing.RoutedRateCard = config.RoutedRateCard{
+		"mlx-community/qwen3-8b-4bit": coordinatorParityEntry(999, 999, 1998),
+	}
+	logs.Reset()
+	reloadCoordinatorConfig(writeReloadConfig(t, cfgBad), "", h.startup.Tier2, zerolog.New(&logs), h.ws, h.buyer, nil, nil, nil, h.store)
+	if !strings.Contains(logs.String(), "autotune runtime economics reload rejected") {
+		t.Fatalf("expected collision rejection log, got: %s", logs.String())
+	}
+	h.assertUnchanged(t, beforeCollision, h.snapshotRows(t, "ledger_config_snapshots"), "native collision reload")
+
+	// 3. Boot-time parity validator fails closed on routed collision before any snapshot is written.
+	if err := validateAutotuneRuntimeEconomics(h.buyer.CurrentAutotuneFeeds(), cfgBad); err == nil {
+		t.Fatal("boot-time validateAutotuneRuntimeEconomics accepted colliding routed_rate_card")
 	}
 }

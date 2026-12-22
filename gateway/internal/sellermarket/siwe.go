@@ -115,18 +115,19 @@ func CreateSIWEChallenge(ctx context.Context, store *Store, rawAddress, clientIP
 	return ch, nil
 }
 
-// VerifySIWEAndMintKey checks the EIP-191 signature over the stored message,
-// consumes the challenge, and returns a new ml_seller_ key (hash stored only).
-func VerifySIWEAndMintKey(ctx context.Context, store *Store, rawAddress, nonce, signature, label string, now time.Time) (string, SellerAPIKey, error) {
+// VerifySIWEChallenge consumes a seller SIWE challenge and checks the EIP-191
+// signature over its stored message, proving control of the wallet. It
+// returns the canonical address.
+func VerifySIWEChallenge(ctx context.Context, store *Store, rawAddress, nonce, signature string, now time.Time) (string, error) {
 	if store == nil {
-		return "", SellerAPIKey{}, errors.New("seller store unavailable")
+		return "", errors.New("seller store unavailable")
 	}
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
 	addr, err := ValidateBaseAddress(rawAddress)
 	if err != nil {
-		return "", SellerAPIKey{}, err
+		return "", err
 	}
 	_, err = store.ConsumeSIWEChallenge(ctx, strings.TrimSpace(nonce), now, func(ch SIWEChallenge) error {
 		if ch.WalletAddress != addr {
@@ -137,18 +138,37 @@ func VerifySIWEAndMintKey(ctx context.Context, store *Store, rawAddress, nonce, 
 		}
 		return nil
 	})
+	return addr, err
+}
+
+// IsSellerSessionKey reports whether a mint asks for a Console session key:
+// an explicit session flag, or the label the Console mints with (so the
+// Console in production gets session keys without sending a new field).
+func IsSellerSessionKey(label string, session bool) bool {
+	return session || sanitizeLabel(label) == SellerSessionKeyLabel
+}
+
+// VerifySIWEAndMintKey verifies the SIWE challenge and returns a new
+// ml_seller_ key for the wallet (hash stored only). A session key expires
+// after SellerSessionKeyTTL and, at the key cap, evicts the oldest session
+// keys (their IDs are returned).
+func VerifySIWEAndMintKey(ctx context.Context, store *Store, rawAddress, nonce, signature, label string, session bool, now time.Time) (string, SellerAPIKey, []string, error) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	addr, err := VerifySIWEChallenge(ctx, store, rawAddress, nonce, signature, now)
 	if err != nil {
-		return "", SellerAPIKey{}, err
+		return "", SellerAPIKey{}, nil, err
 	}
 
 	raw := make([]byte, sellerKeyRandomBytes)
 	if _, err := rand.Read(raw); err != nil {
-		return "", SellerAPIKey{}, err
+		return "", SellerAPIKey{}, nil, err
 	}
 	plaintext := SellerKeyPrefix + hex.EncodeToString(raw)
 	idBytes := make([]byte, 8)
 	if _, err := rand.Read(idBytes); err != nil {
-		return "", SellerAPIKey{}, err
+		return "", SellerAPIKey{}, nil, err
 	}
 	meta := SellerAPIKey{
 		ID:            "skey_" + hex.EncodeToString(idBytes),
@@ -160,19 +180,24 @@ func VerifySIWEAndMintKey(ctx context.Context, store *Store, rawAddress, nonce, 
 		Status:        SellerKeyStatusActive,
 		CreatedAt:     now,
 	}
-	if err := store.SaveSellerAPIKey(ctx, meta); err != nil {
-		return "", SellerAPIKey{}, err
+	if IsSellerSessionKey(label, session) {
+		meta.ExpiresAt = now.Add(SellerSessionKeyTTL)
 	}
-	return plaintext, meta, nil
+	evicted, err := store.SaveSellerAPIKey(ctx, meta)
+	if err != nil {
+		return "", SellerAPIKey{}, nil, err
+	}
+	return plaintext, meta, evicted, nil
 }
 
-// ValidateSellerAPIKey resolves a bearer ml_seller_ token to its active key.
-func ValidateSellerAPIKey(ctx context.Context, store *Store, token string) (SellerAPIKey, bool, error) {
+// ValidateSellerAPIKey resolves a bearer ml_seller_ token to its key live at
+// now (active and, for a session key, not expired).
+func ValidateSellerAPIKey(ctx context.Context, store *Store, token string, now time.Time) (SellerAPIKey, bool, error) {
 	token = strings.TrimSpace(token)
 	if store == nil || !IsSellerAPIKey(token) || len(token) != len(SellerKeyPrefix)+2*sellerKeyRandomBytes {
 		return SellerAPIKey{}, false, nil
 	}
-	return store.LookupSellerAPIKeyByHash(ctx, HashSellerAPIKey(token))
+	return store.LookupSellerAPIKeyByHash(ctx, HashSellerAPIKey(token), now)
 }
 
 func sanitizeLabel(label string) string {

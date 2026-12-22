@@ -23,6 +23,9 @@ type Message struct {
 	// IdempotencyKey lets the provider drop a duplicate of a send it already
 	// accepted (Resend keeps keys for 24 hours).
 	IdempotencyKey string
+	// Transactional marks one-to-one emails (such as support ticket replies)
+	// that omit RFC 8058 bulk List-Unsubscribe headers.
+	Transactional bool
 }
 
 // Sender delivers a Message and returns the provider's message id.
@@ -40,6 +43,20 @@ type ResendClient struct {
 	Client  *http.Client
 }
 
+// ErrProviderStop marks a provider answer that will fail every remaining
+// send of the run: the API key is missing, invalid or revoked (401/403), or
+// the account's daily or monthly sending quota is used up. The scheduler
+// stops the day's run on it instead of trying each remaining account.
+var ErrProviderStop = errors.New("email provider refuses further sends")
+
+// resendQuotaErrorNames are the Resend error names for an exhausted sending
+// quota (https://resend.com/docs/api-reference/errors). They are not
+// retried: the quota resets at the next UTC day or month.
+var resendQuotaErrorNames = map[string]bool{
+	"daily_quota_exceeded":   true,
+	"monthly_quota_exceeded": true,
+}
+
 // DryRunMessageID is the provider id recorded for a dry-run send.
 const DryRunMessageID = "dry_run"
 
@@ -55,17 +72,29 @@ type resendRequest struct {
 	HTML    string            `json:"html"`
 	Text    string            `json:"text"`
 	ReplyTo string            `json:"reply_to,omitempty"`
-	Headers map[string]string `json:"headers"`
+	Headers map[string]string `json:"headers,omitempty"`
 }
 
 // BuildResendRequest returns the JSON body and headers of a Resend send.
 // Exported for tests.
 func (c ResendClient) BuildResendRequest(msg Message) ([]byte, http.Header, error) {
-	if msg.To == "" || msg.Subject == "" || msg.HTML == "" || msg.Text == "" || msg.UnsubscribeURL == "" || msg.IdempotencyKey == "" {
+	if msg.To == "" || msg.Subject == "" || msg.HTML == "" || msg.Text == "" || msg.IdempotencyKey == "" {
 		return nil, nil, errors.New("email message incomplete")
 	}
-	if strings.ContainsAny(msg.UnsubscribeURL, "<>\r\n ") {
-		return nil, nil, errors.New("unsubscribe url not header safe")
+	if !msg.Transactional && msg.UnsubscribeURL == "" {
+		return nil, nil, errors.New("email message incomplete")
+	}
+	var headers map[string]string
+	if msg.UnsubscribeURL != "" {
+		if strings.ContainsAny(msg.UnsubscribeURL, "<>\r\n ") {
+			return nil, nil, errors.New("unsubscribe url not header safe")
+		}
+		headers = map[string]string{
+			// RFC 8058 one-click unsubscribe; required by Gmail and Yahoo
+			// for bulk senders.
+			"List-Unsubscribe":      "<" + msg.UnsubscribeURL + ">",
+			"List-Unsubscribe-Post": "List-Unsubscribe=One-Click",
+		}
 	}
 	body, err := json.Marshal(resendRequest{
 		From:    c.From,
@@ -74,12 +103,7 @@ func (c ResendClient) BuildResendRequest(msg Message) ([]byte, http.Header, erro
 		HTML:    msg.HTML,
 		Text:    msg.Text,
 		ReplyTo: c.ReplyTo,
-		Headers: map[string]string{
-			// RFC 8058 one-click unsubscribe; required by Gmail and Yahoo
-			// for bulk senders.
-			"List-Unsubscribe":      "<" + msg.UnsubscribeURL + ">",
-			"List-Unsubscribe-Post": "List-Unsubscribe=One-Click",
-		},
+		Headers: headers,
 	})
 	if err != nil {
 		return nil, nil, err
@@ -95,8 +119,10 @@ func (c ResendClient) BuildResendRequest(msg Message) ([]byte, http.Header, erro
 
 // Send posts msg to Resend. A 429 or 5xx answer is retried (at most
 // resendMaxAttempts in all, honoring a short Retry-After); the
-// Idempotency-Key makes a retry of an accepted send a no-op. Errors carry
-// only the HTTP status, never the response body or the recipient.
+// Idempotency-Key makes a retry of an accepted send a no-op. A 401, a 403 or
+// an exhausted-quota answer is not retried and wraps ErrProviderStop. Errors
+// carry only the HTTP status and, for a quota answer, the fixed Resend error
+// name; never the response body or the recipient.
 func (c ResendClient) Send(ctx context.Context, msg Message) (string, error) {
 	body, headers, err := c.BuildResendRequest(msg)
 	if err != nil {
@@ -105,9 +131,22 @@ func (c ResendClient) Send(ctx context.Context, msg Message) (string, error) {
 	if c.DryRun {
 		return DryRunMessageID, nil
 	}
-	client := c.Client
-	if client == nil {
-		client = &http.Client{Timeout: resendTimeout}
+	var client *http.Client
+	if c.Client == nil {
+		client = &http.Client{
+			Timeout: resendTimeout,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
+	} else {
+		// Copy the injected client and always block redirects so the
+		// Authorization header is never forwarded to another host.
+		cp := *c.Client
+		cp.CheckRedirect = func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}
+		client = &cp
 	}
 	var lastErr error
 	for attempt := 0; attempt < resendMaxAttempts; attempt++ {
@@ -146,6 +185,14 @@ func (c ResendClient) post(ctx context.Context, client *http.Client, body []byte
 	}
 	defer resp.Body.Close()
 	payload, _ := io.ReadAll(io.LimitReader(resp.Body, resendResponseLimit))
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return "", -1, fmt.Errorf("resend status %d: %w", resp.StatusCode, ErrProviderStop)
+	}
+	if resp.StatusCode >= 400 && resp.StatusCode <= 499 {
+		if name := resendErrorName(payload); resendQuotaErrorNames[name] {
+			return "", -1, fmt.Errorf("resend status %d %s: %w", resp.StatusCode, name, ErrProviderStop)
+		}
+	}
 	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
 		return "", retryAfterDelay(resp.Header.Get("Retry-After")), fmt.Errorf("resend status %d", resp.StatusCode)
 	}
@@ -162,6 +209,17 @@ func (c ResendClient) post(ctx context.Context, client *http.Client, body []byte
 		out.ID = out.ID[:128]
 	}
 	return out.ID, 0, nil
+}
+
+// resendErrorName returns the "name" field of a Resend error body, or "".
+func resendErrorName(payload []byte) string {
+	var body struct {
+		Name string `json:"name"`
+	}
+	if json.Unmarshal(payload, &body) != nil {
+		return ""
+	}
+	return body.Name
 }
 
 const (

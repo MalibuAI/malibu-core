@@ -477,8 +477,8 @@ func TestSettlementJournalDefaults(t *testing.T) {
 	if cfg.Settlement.JournalMaxTotalBytes != 512<<20 {
 		t.Fatalf("JournalMaxTotalBytes=%d want 512MiB", cfg.Settlement.JournalMaxTotalBytes)
 	}
-	if cfg.Settlement.JournalRetentionHours != 168 {
-		t.Fatalf("JournalRetentionHours=%d want 168", cfg.Settlement.JournalRetentionHours)
+	if cfg.Settlement.JournalRetentionHours != 6 {
+		t.Fatalf("JournalRetentionHours=%d want 6", cfg.Settlement.JournalRetentionHours)
 	}
 	if cfg.Settlement.JournalRecoveryIntervalSeconds != 30 {
 		t.Fatalf("JournalRecoveryIntervalSeconds=%d want 30", cfg.Settlement.JournalRecoveryIntervalSeconds)
@@ -1327,5 +1327,60 @@ auth:
 	}
 	if _, err := LoadStoragePath(filepath.Join(t.TempDir(), "missing.yaml")); err == nil {
 		t.Fatal("missing file accepted")
+	}
+}
+
+func TestValidateRouterBackendSlotQueue(t *testing.T) {
+	baseYAML := `
+auth:
+  key_hash: sha256
+  demo:
+    signing_secret: "fedcba9876543210fedcba9876543210"
+  oauth:
+    github:
+      client_id: "id"
+      client_secret: "secret"
+coordinator:
+  operator_key: "operator-key-0123456789abcdef"
+  service_token: "service-token-0123456789abcdef"
+router_backend:
+  enabled: true
+  base_url: "https://router.example.invalid"
+  api_key: "secret"
+  cache_key_secret: "cache-secret"
+  models:
+    - id: "qwen/qwen-4"
+      upstream_id: "qwen/qwen-4"
+      max_output_tokens: 4096
+      context_window: 32768
+`
+	cfg, err := Load(writeTempConfig(t, baseYAML))
+	if err != nil {
+		t.Fatalf("default config: %v", err)
+	}
+	if cfg.RouterBackend.SlotQueueMaxWaitMs != 0 || cfg.RouterBackend.SlotQueueMaxDepth != 0 {
+		t.Fatalf("slot queue must default off, got wait %d depth %d", cfg.RouterBackend.SlotQueueMaxWaitMs, cfg.RouterBackend.SlotQueueMaxDepth)
+	}
+	cases := []struct {
+		extra, wantErr string
+	}{
+		{"  slot_queue_max_wait_ms: 2000\n  slot_queue_max_depth: 64\n", ""},
+		{"  slot_queue_max_depth: 64\n", "must both be 0"},
+		{"  slot_queue_max_wait_ms: 2000\n", "must both be 0"},
+		{"  slot_queue_max_wait_ms: -1\n  slot_queue_max_depth: 1\n", "slot_queue_max_wait_ms must be in"},
+		{"  slot_queue_max_wait_ms: 30001\n  slot_queue_max_depth: 1\n", "slot_queue_max_wait_ms must be in"},
+		{"  slot_queue_max_wait_ms: 10\n  slot_queue_max_depth: 513\n", "slot_queue_max_depth must be in"},
+		{"  slot_queue_max_wait_ms: 30000\n  slot_queue_max_depth: 512\n", ""},
+		{"  slot_queue_max_wait_ms: 10\n  slot_queue_max_depth: -1\n", "slot_queue_max_depth must be in"},
+	}
+	for _, tc := range cases {
+		raw := strings.Replace(baseYAML, "  models:\n", tc.extra+"  models:\n", 1)
+		_, err := Load(writeTempConfig(t, raw))
+		if tc.wantErr == "" && err != nil {
+			t.Fatalf("%q: unexpected error %v", tc.extra, err)
+		}
+		if tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) {
+			t.Fatalf("%q: want error %q, got %v", tc.extra, tc.wantErr, err)
+		}
 	}
 }

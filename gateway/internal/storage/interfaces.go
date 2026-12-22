@@ -44,6 +44,12 @@ type AccountStore interface {
 	ReservePublicIssuance(ctx context.Context, reservation PublicIssuanceReservation) error
 }
 
+// KeyValidator looks up an API key by its hash. The read-only database
+// handle implements it, so key validation needs no writer connection.
+type KeyValidator interface {
+	ValidateAPIKeyHash(ctx context.Context, keyHash []byte) (KeyValidation, error)
+}
+
 type KeyStore interface {
 	CreateAPIKey(ctx context.Context, key APIKey) error
 	ValidateAPIKeyHash(ctx context.Context, keyHash []byte) (KeyValidation, error)
@@ -144,8 +150,8 @@ type UsageStore interface {
 	// DeleteTerminalQuotaReservations drops quota_reservations rows in a
 	// terminal status (expired / settled / refunded) whose settled_at is
 	// strictly before `before`. M2-4 / PERF-1 Part B. Implementations
-	// MUST leave concurrency_reservations alone — that table is protected
-	// by an append-only trigger (Q4 territory).
+	// MUST leave concurrency_reservations alone: its retention is the
+	// separate, trigger-guarded pruner of decision log Entry 77A.
 	DeleteTerminalQuotaReservations(ctx context.Context, before time.Time) (int64, error)
 	AcquireConcurrency(ctx context.Context, req ConcurrencyRequest) (ConcurrencyDecision, error)
 	ReleaseConcurrency(ctx context.Context, accountID, requestID string, releasedAt time.Time) error
@@ -236,4 +242,59 @@ type ExplorerStore interface {
 	ExplorerSessionDetail(ctx context.Context, accountID, requestID string) (ExplorerSessionDetail, error)
 	ExplorerActivity(ctx context.Context, q ExplorerActivityQuery) (ExplorerActivityList, error)
 	ExplorerHealth(ctx context.Context, since time.Time) (ExplorerHealth, error)
+}
+
+// DeviceAuthStore holds RFC 8628 device authorizations (SPEC-006-R040).
+type DeviceAuthStore interface {
+	// CreateDeviceAuthorization stores a pending authorization. It first
+	// deletes expired rows, then refuses with ErrDeviceAuthSubnetCapacity
+	// when d.StartSubnet already holds caps.MaxLivePerSubnet live rows, with
+	// ErrDeviceAuthCapacity when caps.MaxLive are live in total, and with
+	// ErrDeviceUserCodeTaken when the user code is in use.
+	CreateDeviceAuthorization(ctx context.Context, d DeviceAuthorization, caps DeviceStartCaps, now time.Time) error
+	// LookupDeviceAuthorization returns the live pending authorization for a
+	// user code, or ErrNotFound.
+	LookupDeviceAuthorization(ctx context.Context, userCode string, now time.Time) (DeviceAuthorization, error)
+	// DecideDeviceAuthorization approves (binding accountID) or denies the
+	// live pending authorization for a user code, once. ErrNotFound when
+	// there is none, the account is not active or the approving key is not
+	// an active key of that account. An approval is refused with
+	// ErrDeviceKeyLimit when the account already holds limit.MaxActiveKeys
+	// active keys.
+	DecideDeviceAuthorization(ctx context.Context, userCode, accountID, approverKeyID string, approve bool, limit DeviceKeyLimit, now time.Time) (DeviceAuthorization, error)
+	// PeekDeviceAuthorization reads the authorization for a device code hash
+	// without changing it (status, account, approving key, expiry), or
+	// ErrNotFound.
+	PeekDeviceAuthorization(ctx context.Context, deviceCodeHash []byte) (DeviceAuthorization, error)
+	// PollDeviceAuthorization applies one poll for a device code hash. When
+	// the authorization is approved, its account is active, the approving
+	// key is still active with no model allowlist or non-standard trust
+	// tier, the account is under policy.MaxActiveKeys and policy.Withdraw is
+	// false, key is inserted for that account, labelled with the client name,
+	// and the authorization deleted, atomically. An approved authorization
+	// polled with an empty key.KeyID (it was approved after the caller
+	// peeked) answers authorization_pending and changes nothing. ErrNotFound
+	// for an unknown or already-collected code (answered without taking the
+	// write lock).
+	PollDeviceAuthorization(ctx context.Context, deviceCodeHash []byte, key APIKey, policy DevicePollPolicy, now time.Time) (DevicePollResult, error)
+	PruneExpiredDeviceAuthorizations(ctx context.Context, now time.Time) (int64, error)
+}
+
+// SupportTicketStore persists unified support chat and ticket threads.
+type SupportTicketStore interface {
+	CreateSupportTicket(ctx context.Context, ticket SupportTicket, firstMsg SupportTicketMessage, maxOpenPerAccount int, visitor SupportVisitorLimits) error
+	ListSupportTicketsByAccount(ctx context.Context, accountID, statusFilter string, limit int) ([]SupportTicketSummary, error)
+	GetSupportTicketByAccount(ctx context.Context, ticketID, accountID string) (SupportTicket, []SupportTicketMessage, error)
+	GetSupportTicketByVisitorHash(ctx context.Context, ticketID, visitorTokenHash string) (SupportTicket, []SupportTicketMessage, error)
+	AppendSupportUserMessage(ctx context.Context, params SupportUserMessageParams) (SupportTicket, SupportTicketMessage, error)
+	CloseSupportTicket(ctx context.Context, ticketID, accountID, visitorTokenHash string, now time.Time) (SupportTicket, bool, error)
+	ClaimVisitorSupportTicket(ctx context.Context, ticketID, visitorTokenHash, accountID string, maxOpenPerAccount int, now time.Time) (SupportTicket, bool, error)
+	AdminListSupportTickets(ctx context.Context, filter SupportTicketAdminFilter) ([]SupportTicketSummary, error)
+	AdminGetSupportTicket(ctx context.Context, ticketID string) (SupportTicket, []SupportTicketMessage, error)
+	AdminListSupportDrafts(ctx context.Context, ticketID string) ([]SupportTicketDraft, error)
+	CountActiveVisitorSupportTickets(ctx context.Context, since time.Time) (int, error)
+	AdminReplySupportTicket(ctx context.Context, params SupportAdminReplyParams) (SupportAdminReplyResult, error)
+	AdminDecideSupportDraft(ctx context.Context, params SupportDraftDecisionParams) (SupportTicket, SupportTicketDraft, *SupportTicketMessage, error)
+	PruneVisitorSupportTickets(ctx context.Context, idleBefore, humanIdleBefore time.Time, batch int) (int64, error)
+	AdminPatchSupportTicket(ctx context.Context, params SupportAdminPatchParams) (SupportTicket, *SupportTicketMessage, error)
 }

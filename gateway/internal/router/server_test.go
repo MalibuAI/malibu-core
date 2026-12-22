@@ -1480,13 +1480,13 @@ func TestNewPrunesExpiredDemandTelemetry(t *testing.T) {
 	now := fixedNow()
 	if err := store.InsertDemandEvent(context.Background(), storage.DemandEvent{
 		RequestID: "old", BuyerHash: "buyer_old", TrafficClass: "paid", RequestedModel: "llama",
-		TerminalResult: "success", CreatedAt: now.Add(-15 * 24 * time.Hour),
+		TerminalResult: "success", CreatedAt: now.Add(-4 * 24 * time.Hour),
 	}); err != nil {
 		t.Fatalf("InsertDemandEvent old: %v", err)
 	}
 	if err := store.InsertDemandEvent(context.Background(), storage.DemandEvent{
 		RequestID: "keep", BuyerHash: "buyer_keep", TrafficClass: "paid", RequestedModel: "llama",
-		TerminalResult: "success", CreatedAt: now.Add(-13 * 24 * time.Hour),
+		TerminalResult: "success", CreatedAt: now.Add(-2 * 24 * time.Hour),
 	}); err != nil {
 		t.Fatalf("InsertDemandEvent keep: %v", err)
 	}
@@ -1535,7 +1535,7 @@ func TestDemandTelemetryRetentionPrunerRunsWithoutRestart(t *testing.T) {
 	t.Cleanup(srv.stopDemandTelemetryRetentionPruner)
 	if err := store.InsertDemandEvent(context.Background(), storage.DemandEvent{
 		RequestID: "event_becomes_old", BuyerHash: "buyer_old", TrafficClass: "paid", RequestedModel: "llama",
-		TerminalResult: "success", CreatedAt: now.Add(-13 * 24 * time.Hour),
+		TerminalResult: "success", CreatedAt: now.Add(-2 * 24 * time.Hour),
 	}); err != nil {
 		t.Fatalf("InsertDemandEvent: %v", err)
 	}
@@ -5570,7 +5570,7 @@ func TestChatCompletionsAdmissionDeadlineFailsFastPreHeader(t *testing.T) {
 	if elapsed > 2500*time.Millisecond {
 		t.Fatalf("elapsed=%s, want <=2.5s (coordinator_admission_seconds=1)", elapsed)
 	}
-	assertErrorCode(t, resp.Body.String(), "coordinator_unavailable")
+	assertErrorCode(t, resp.Body.String(), "service_unavailable")
 }
 
 // TestNonStreamingStillBoundedByRequestWall pins the non-streaming path to its
@@ -5596,7 +5596,7 @@ func TestNonStreamingStillBoundedByRequestWall(t *testing.T) {
 	if elapsed > 2500*time.Millisecond {
 		t.Fatalf("elapsed=%s, want <=2.5s (non_stream_request_seconds=1)", elapsed)
 	}
-	assertErrorCode(t, resp.Body.String(), "coordinator_unavailable")
+	assertErrorCode(t, resp.Body.String(), "service_unavailable")
 }
 
 func TestChatCompletionsCoordinatorRequestCancelsWithBuyerContext(t *testing.T) {
@@ -5642,7 +5642,7 @@ func TestChatCompletionsCoordinatorRequestCancelsWithBuyerContext(t *testing.T) 
 	if resp.Code != http.StatusServiceUnavailable {
 		t.Fatalf("status=%d body=%s", resp.Code, resp.Body.String())
 	}
-	assertErrorCode(t, resp.Body.String(), "coordinator_unavailable")
+	assertErrorCode(t, resp.Body.String(), "service_unavailable")
 }
 
 // Pre-fix diagnostic captured by fix-stash-test:
@@ -5712,7 +5712,7 @@ func TestQuotaExhaustedReturns429Not500(t *testing.T) {
 	if !strings.Contains(resp.Body.String(), `"type":"insufficient_quota"`) {
 		t.Fatalf("quota_exhausted 429 type is not insufficient_quota: %s", resp.Body.String())
 	}
-	wantQuotaMsg := "Daily free quota reached. Get DeepSeek V4.1 Flash from $0.014/$0.105 per 1M (95% off DeepSeek's $0.30/$1.20 official API) on Malibu Plans (Starter $9, Builder $19, Pro $49, Max $149) at https://malibu.tech/plans - top up via card, Base USDC, or Tron USDT and keep 100% as non-expiring credits with zero daily caps."
+	wantQuotaMsg := "Daily free quota reached. Unlock uncensored and frontier models (GLM 5.3 Flash Uncensored, DeepSeek V4.1 Flash, and more) on Malibu Plans (Starter Plan $9, Builder Plan $19, Pro Plan $49, Max Plan $149) at https://malibu.tech/plans. Top up via card, Base USDC, or Tron USDT and keep 100% as non-expiring credits with zero daily caps."
 	assertPlansErrorMessage(t, resp.Body.String(), wantQuotaMsg)
 	// #2362: the daily quota refills only at the reset, so the code is
 	// retryable=false (as at the coordinator). X-RateLimit-Reset names the
@@ -7798,7 +7798,7 @@ func TestGatewayRetryableByCodeClassification(t *testing.T) {
 		"no_provider_available", "provider_error", "provider_timeout",
 		"provider_disconnected", "provider_failed", "provisional_quota_exceeded",
 		"preflight_rejected", "idempotency_unavailable", "rate_limited",
-		"coordinator_unavailable", "upstream_provider_error", "invalid_provider_usage",
+		"service_unavailable", "upstream_provider_error", "invalid_provider_usage",
 		// Round-2 sweep (H-R2 + rate_limit_exceeded-family extension), as
 		// narrowed by round-3's SECURITY MEDIUM revert and runbook item 20:
 		// only the codes that actually ship a Retry-After/reset header stay
@@ -7812,6 +7812,7 @@ func TestGatewayRetryableByCodeClassification(t *testing.T) {
 		// Round-2 sweep (M-R2-3 + capacity-pause extension): wording on all
 		// three already promises the buyer this resolves with time.
 		"public_api_paused", "demo_paused", "capacity_signup_closed",
+		"request_body_timeout",
 	}
 	for _, code := range retryable {
 		if !gatewayRetryable(code) {
@@ -7826,7 +7827,8 @@ func TestGatewayRetryableByCodeClassification(t *testing.T) {
 		// header and no account-level rate clamp on these paths — retryable:true
 		// would invite SDK auto-retry hot-looping (DoS amplifier).
 		"feedback_rate_limited", "oauth_state_rate_limited", "demo_session_rate_limited",
-		"signup_rate_limited", "signup_metrics_failed", "signup_metrics_unavailable",
+		"signup_rate_limited", "signup_metrics_failed", "signup_metrics_unavailable", "signup_summary_failed", "signup_summary_unavailable", "invalid_days",
+		"notification_stats_failed", "notification_stats_unavailable",
 		"relay_blind_disabled", "relay_blind_envelope_invalid", "relay_blind_replay",
 		"relay_blind_route_reservation_invalid", "relay_blind_required_unavailable",
 		"relay_blind_downgrade_rejected", "relay_blind_endpoint_unsupported",
@@ -7867,14 +7869,53 @@ func TestBYOMNonSettlementUnavailableIsPermanent(t *testing.T) {
 // the CURRENT known set has no silent gaps, and giving the next audit
 // round a single, greppable checklist to diff a fresh sweep against.
 var gatewayEmittedErrorCodes = []string{
+	// SPEC-006-R040 device authorization.
+	"device_auth_failed", "device_auth_busy",
+	"invalid_client_name", "device_code_not_found", "invalid_decision",
+	"device_approve_restricted_key", "too_many_api_keys", "device_code_attempts_exceeded",
+	// Affiliate program read API.
+	"program_restricted_key",
+	// First-party support chat/ticket API.
+	"empty_patch", "human_takeover_active", "agent_operator_role_forbidden",
+	"invalid_category", "invalid_channel", "invalid_filter", "invalid_patch",
+	"invalid_reply", "invalid_sender_role", "invalid_status",
+	"invalid_support_request", "unsupported_media_type",
+	"support_limit_check_failed", "support_rate_limited", "support_store_failed",
+	"support_token_failed", "support_unavailable",
+	"ticket_closed", "ticket_message_limit", "ticket_not_found", "too_many_open_tickets",
+	"support_chat_busy", "draft_not_pending", "draft_limit", "invalid_draft_decision",
+	"invalid_text", "empty_message", "message_too_long",
+	"invalid_subject", "subject_required", "subject_too_long",
+	// SPEC-056 seller marketplace API.
+	"seller_marketplace_unavailable", "invalid_seller_key", "seller_auth_failed", "seller_auth_unavailable",
+	"seller_console_auth_required", "seller_self_serve_closed", "seller_management_key_forbidden", "siwe_verification_failed", "too_many_seller_keys",
+	"seller_challenge_rate_limited", "seller_probe_rate_limited", "invalid_key", "vendor_not_supported",
+	"no_servable_models", "too_many_models", "invalid_offer", "offer_not_found", "invalid_payout_address",
+	"seller_ledger_invalid", "offers_list_failed", "offer_delete_failed", "offer_restore_failed", "health_log_failed", "vault_error",
+	"credential_reported", "invalid_report", "invalid_denylist_import", "invalid_denylist_remove", "denylist_entry_not_found",
+	// invalid_report, seller_reports_failed and reports_busy are pre-registered for the R009 report route.
+	"seller_denylist_unavailable", "seller_denylist_failed", "seller_reports_failed", "seller_analytics_failed", "seller_analytics_busy", "reports_busy",
+	// Seller codes that reach writeError through probe results, ledger errors and helpers.
+	"offer_create_failed", "offer_update_failed", "provider_probe_failed", "seller_ledger_unavailable",
+	"seller_transfer_verifier_unavailable", "seller_payout_velocity_exceeded", "seller_auth_required",
+	"payout_address_mismatch", "payout_wallet_locked", "payout_wallet_signature_required", "too_many_offers",
+	"invalid_pricing", "model_not_supported", "duplicate_offer_for_credential", "model_mismatch", "invalid_key_format",
+	"provider_protocol_unsupported", "invalid_base_url", "provider_quota_exhausted", "seller_payout_minimum_not_met", "seller_payout_not_found",
+	"seller_payout_wallet_mismatch", "seller_payout_self_dealing", "seller_payout_insufficient_available",
+	"seller_payout_already_in_flight", "seller_payout_state_invalid", "seller_payout_wallet_required",
+	"plan_slots_busy", "plan_slow_lane_paced", "unlimited_capacity_unavailable",
+	"seller_withdraw_rate_limited", "seller_key_not_for_inference", "seller_fresh_signin_required", "seller_terms_ack_required",
+	"seller_credit_convert_requires_console_account", "seller_credit_convert_minimum_not_met", "seller_credit_convert_idempotency_conflict",
 	"media_billing_unavailable", "image_upstream_error", "image_upstream_timeout", "image_model_not_found",
+	"audio_upstream_error", "audio_upstream_timeout", "audio_model_not_found", "audio_request_rejected", "websocket_required",
 	"image_edits_unsupported", "image_url_delivery_unsupported", "image_request_rejected", "media_model_unpriced",
-	"media_billing_unsupported", "media_charge_unconfirmed",
+	"media_billing_unsupported", "media_charge_unconfirmed", "crypto_funding_required", "content_policy_violation",
 	"video_store_unavailable", "video_upstream_error", "video_model_not_found", "video_not_found",
 	"video_not_ready", "video_already_completed", "video_expired", "video_request_rejected",
 	"video_input_unpriced", "invalid_video_input", "video_input_requires_paid_account",
 	"context_length_exceeded",
-	"invalid_trust_header", "invalid_sort_header", "enclave_cache_route_unsupported", "zdr_stateful_unsupported",
+	"unsupported_parameter",
+	"invalid_trust_header", "invalid_sort_header", "enclave_cache_route_unsupported", "upstream_response_too_large", "zdr_stateful_unsupported", "conflicting_header_alias",
 	"account_blocked", "account_inactive", "account_concurrency_exceeded", "account_create_failed",
 	"account_lookup_failed", "account_request_rate_exceeded", "admin_state_write_failed",
 	"api_key_issuance_failed", "api_key_lookup_failed", "api_key_not_found",
@@ -7882,12 +7923,13 @@ var gatewayEmittedErrorCodes = []string{
 	"notification_settings_unavailable", "invalid_notification_settings",
 	"balance_alerts_unavailable", "alert_test_rate_limited", "invalid_webhook_url", "invalid_threshold", "webhook_not_configured",
 	"stripe_unavailable", "stripe_upstream_error", "invalid_amount", "invalid_auto_recharge", "invalid_livemode", "customer_mismatch", "no_payment_method", "stripe_account_frozen",
-	"api_keys_unavailable", "invalid_budget", "invalid_allowed_models", "invalid_budget_interval", "invalid_spend_alert",
+	"plans_unavailable", "unlimited_sign_in_required",
+	"api_keys_unavailable", "invalid_budget", "invalid_allowed_models", "invalid_default_trust_tier", "invalid_budget_interval", "invalid_spend_alert",
 	"key_budget_locked", "key_budget_rotation_blocked", "key_budgets_unavailable", "model_not_allowed_for_key",
 	"activity_unavailable", "activity_rate_limited", "ambiguous_key_id",
 	"capacity_signal_load_failed", "capacity_signal_store_failed", "capacity_signup_closed",
 	"capacity_tier_load_failed", "comment_too_long", "concurrency_reservation_failed",
-	"coordinator_models_error", "coordinator_rate_card_error", "coordinator_receipt_error", "coordinator_sticky_error", "coordinator_unavailable",
+	"models_error", "rate_card_error", "media_rate_card_unavailable", "receipt_error", "sticky_error", "service_unavailable",
 	"creator_identity_lookup_failed", "creator_upstream_error", "demo_creator_forbidden", "wallet_session_creator_forbidden",
 	"stake_identity_lookup_failed", "stake_upstream_error", "balance_upstream_error", "demo_stake_forbidden", "wallet_session_stake_forbidden",
 	"demo_concurrency_exceeded", "demo_paused", "demo_receipt_forbidden", "demo_session_check_failed",
@@ -7918,10 +7960,10 @@ var gatewayEmittedErrorCodes = []string{
 	"relay_blind_key_expired", "relay_blind_metadata_rate_limited", "usage_rate_limited",
 	"relay_blind_replay", "relay_blind_required_unavailable",
 	"relay_blind_route_reservation_invalid", "json_schema_non_strict_unsupported",
-	"quota_reservation_failed", "receipt_forbidden", "request_content_encoding_unsupported", "request_too_large",
+	"quota_reservation_failed", "receipt_forbidden", "request_body_timeout", "request_content_encoding_unsupported", "request_too_large",
 	"session_generation_failed", "session_id_untyped", "settlement_failed",
 	"settlement_hold_not_found", "settlement_reconcile_load_failed", "settlement_release_holds_load_failed", "signup_event_failed", "signup_limit_check_failed",
-	"signup_rate_limited", "signup_metrics_failed", "signup_metrics_unavailable", "state_generation_failed", "stream_malformed",
+	"signup_rate_limited", "signup_metrics_failed", "signup_metrics_unavailable", "signup_summary_failed", "signup_summary_unavailable", "invalid_days", "notification_stats_failed", "notification_stats_unavailable", "state_generation_failed", "stream_malformed",
 	"stream_output_exceeded", "stream_truncated", "tier2_metadata_unavailable",
 	"token_limit_overflow", "upstream_provider_error", "usage_load_failed",
 	"invalid_swarm_id", "invalid_seat_id", "invalid_swarm_spec", "invalid_swarm_flow", "swarm_not_found", "swarm_usage_load_failed",
@@ -7959,8 +8001,17 @@ var gatewayEmittedErrorCodes = []string{
 	"ehbp_disabled", "ehbp_keys_unavailable", "ehbp_attestation_unavailable", "invalid_ehbp_encapsulated_key",
 	"privacy_mode_ehbp_unsupported", "ehbp_pool_unsupported",
 	"invalid_ehbp_family", "routed_model_demo_unsupported",
+	// malibu-core#18 attested upstream.
+	"ehbp_required", "tee_route_unavailable", "invalid_evidence_digest",
+	"upstream_evidence_unavailable", "upstream_evidence_not_found", "upstream_evidence_route_absent",
 	// SPEC-006-R031 instant signup.
 	"invalid_email", "invalid_agent", "email_not_accepted", "email_sign_in_required", "instant_signup_disabled",
+	"promo_signin_required",
+	// SPEC-006 v0.9.166 replication fence.
+	"replication_fenced", "replication_not_primary", "invalid_drain_timeout", "replication_fence_aborted",
+	"replication_demote_in_progress", "invalid_demote_confirmation", "replication_not_fenced_drained",
+	"replication_requests_in_flight", "replication_journal_not_empty", "replication_generation_mismatch",
+	"demote_reset_failed",
 }
 
 // TestGatewayErrorCodeCompleteness closes L-R2-2 (round-2 3-lane re-audit):
@@ -8001,7 +8052,7 @@ func TestWriteErrorEnvelopeCarriesRetryable(t *testing.T) {
 		code string
 		want bool
 	}{
-		{"coordinator_unavailable", true},
+		{"service_unavailable", true},
 		{"provider_timeout", true},
 		{"upstream_provider_error", true},
 		{"invalid_provider_usage", true},
@@ -8040,13 +8091,15 @@ func TestWriteErrorSetsRetryAfterOnlyForRetryableAvailability(t *testing.T) {
 		code       string
 		wantHeader string
 	}{
-		{"503_transient", http.StatusServiceUnavailable, "coordinator_unavailable", "1"},
+		{"503_transient", http.StatusServiceUnavailable, "service_unavailable", "1"},
 		{"504_transient", http.StatusGatewayTimeout, "provider_timeout", "1"},
 		{"503_permanent_code_absent_from_map", http.StatusServiceUnavailable, "settlement_failed", ""},
 		{"400_not_availability_status", http.StatusBadRequest, "invalid_request", ""},
 		{"503_capacity_pause_gets_30s_not_1s", http.StatusServiceUnavailable, "public_api_paused", "30"},
 		{"503_demo_pause_gets_30s_not_1s", http.StatusServiceUnavailable, "demo_paused", "30"},
 		{"503_signup_closed_gets_30s_not_1s", http.StatusServiceUnavailable, "capacity_signup_closed", "30"},
+		{"503_unlimited_capacity_gets_5s", http.StatusServiceUnavailable, "unlimited_capacity_unavailable", "5"},
+		{"429_plan_slots_busy_gets_1s", http.StatusTooManyRequests, "plan_slots_busy", "1"},
 		{"429_provisional_quota_gets_3600s_not_suppressed", http.StatusTooManyRequests, "provisional_quota_exceeded", "3600"},
 	}
 	for _, tc := range cases {
@@ -8224,7 +8277,12 @@ func newTestHarnessConfig(t *testing.T, oauth auth.OAuthProvider, mutate func(*c
 		}
 	})
 	allOpts := append([]Option{WithNow(fixedNow)}, opts...)
-	return New(cfg, store, oauth, allOpts...).Handler(), store, cfg.Storage.DBPath, cfg
+	srv := New(cfg, store, oauth, allOpts...)
+	t.Cleanup(func() {
+		srv.StopBackgroundLoops()
+		srv.DrainDemandTelemetry(context.Background())
+	})
+	return srv.Handler(), store, cfg.Storage.DBPath, cfg
 }
 
 func createAccountAndKey(t *testing.T, store *sqlite.Store, cfg config.Config, accountID string) string {
@@ -8247,7 +8305,7 @@ func issueKey(t *testing.T, store *sqlite.Store, cfg config.Config, accountID st
 	if err == nil {
 		// A freshly issued key holds no policy: start it with a synced, empty
 		// allowlist mirror so tests do not depend on a coordinator re-read.
-		err = store.SetAPIKeyAllowedModels(context.Background(), summary.KeyID, nil, fixedNow())
+		err = store.SetAPIKeyAllowedModels(context.Background(), summary.KeyID, nil, "standard", fixedNow())
 	}
 	if err != nil {
 		t.Fatalf("issue key: %v", err)

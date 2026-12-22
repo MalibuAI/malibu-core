@@ -140,7 +140,7 @@ func TestQuotaExhaustionReturns429(t *testing.T) {
 		t.Fatalf("second status=%d body=%s", second.Code, second.Body.String())
 	}
 	assertErrorCode(t, second.Body.String(), "quota_exhausted")
-	assertPlansErrorMessage(t, second.Body.String(), "Daily free quota reached. Get DeepSeek V4.1 Flash from $0.014/$0.105 per 1M (95% off DeepSeek's $0.30/$1.20 official API) on Malibu Plans (Starter $9, Builder $19, Pro $49, Max $149) at https://malibu.tech/plans - top up via card, Base USDC, or Tron USDT and keep 100% as non-expiring credits with zero daily caps.")
+	assertPlansErrorMessage(t, second.Body.String(), "Daily free quota reached. Unlock uncensored and frontier models (GLM 5.3 Flash Uncensored, DeepSeek V4.1 Flash, and more) on Malibu Plans (Starter Plan $9, Builder Plan $19, Pro Plan $49, Max Plan $149) at https://malibu.tech/plans. Top up via card, Base USDC, or Tron USDT and keep 100% as non-expiring credits with zero daily caps.")
 	if second.Header().Get("X-RateLimit-Reset") == "" {
 		t.Fatalf("X-RateLimit-Reset missing")
 	}
@@ -491,7 +491,7 @@ func TestModelsCoordinatorUnavailableReturns503(t *testing.T) {
 	})}))
 	key := createAccountAndKey(t, store, cfg, "acct_models_unavailable")
 	resp := assertStatus(t, h, http.MethodGet, "/v1/models", key, "", "1.2.3.4", http.StatusServiceUnavailable)
-	assertErrorCode(t, resp.Body.String(), "coordinator_unavailable")
+	assertErrorCode(t, resp.Body.String(), "service_unavailable")
 }
 
 func TestCapacityTierOneClosesSignupButExistingKeyWorks(t *testing.T) {

@@ -9,6 +9,7 @@ export {
   MEASUREMENT_HEX_LENGTH,
   REPORT_DATA_SIZE,
   type TDXMeasurements,
+  MALIBU_TEE_APP_IDENTITY,
   MALIBU_TEE_IMAGE_PINS,
   type VerifiedDCAPQuote,
   verifyAttestationBundle,
@@ -93,9 +94,18 @@ export {
   type ProofAccountSummary,
   type ProofBalanceSummary,
   type ProofLatestRequestSummary,
+  type ProofReceiptSummary,
   renderProofCard,
   type RenderProofCardOptions,
   verifyEventLog,
   verifyMalibuProof,
   type VerifyMalibuProofOptions,
 } from "./proof.js";
+export {
+  DEFAULT_PROXY_PORT,
+  type MalibuProxy,
+  type MalibuProxyOptions,
+  PROXY_STATUS_HEADER,
+  readMalibuApiKeyFile,
+  startMalibuProxy,
+} from "./proxy.js";

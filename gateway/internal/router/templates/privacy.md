@@ -1,6 +1,6 @@
 # Privacy and retention
 
-Mac Provider routes buyer prompts to volunteer Apple Silicon Macs. There are two modes:
+Malibu routes buyer prompts to volunteer Apple Silicon Macs. There are two modes:
 
 ## Default mode
 
@@ -32,7 +32,7 @@ Authenticated non-demo chat completions may let the serving Mac reuse an encrypt
 
 There is **no zero-data-retention (ZDR) guarantee**. The OpenRouter ingest document sets `compliance.zdr` to `false` because that is the honest answer.
 
-Mac Provider does **not** claim:
+Malibu does **not** claim:
 
 - provider-blind inference or end-to-end encryption that excludes the provider
 - hardware attestation of provider machines
@@ -40,11 +40,13 @@ Mac Provider does **not** claim:
 
 ## Training
 
-Mac Provider does not train foundation models on buyer prompts.
+Malibu does not train foundation models on buyer prompts.
 
 ## What we retain
 
 Request metadata needed for routing, quota, settlement, and wholesale partner monthly statements is retained in coordinator `request_log` for 14 days by default, matching the shipped coordinator `storage.request_log_retention_days` configuration. Operators may only change that by changing the coordinator configuration. That metadata includes account identity, model id, token counts, timestamps, and settlement fields. Content hashes stored since December 2, 2026 (`prompt_hash`, `output_hash`, `body_sha256`, and `raw_body_hash`) use per-account keyed HMAC-SHA256 mixed with an out-of-database master key (`MACPROVIDER_CONTENT_HASH_MASTER_KEY`), preventing offline dictionary or rainbow-table probing of stored hashes. Before an account's rows leave, its successful requests are kept as per-day, per-model totals of requests and tokens, which wholesale partner monthly statements read; those totals carry no request ids, prompts, or outputs. Prompt and completion bodies are not stored as a training corpus.
+
+The gateway keeps its own per-request usage records (account identity, or for demo requests the client IP address; request id; day; token counts and token bounds; token source; outcome; privacy mode and privacy outcome; relay-blind envelope digests and key ids; and timestamps) for 35 days, and its concurrency-slot records (account identity, request id, status, and timestamps) for 8 days. A retention job, which the operator turns on per table, deletes older records; until it is on, they are kept. Before a usage record is deleted, its requests and tokens are added to per-account, per-day totals by token source and outcome, in which all demo requests share one account; those totals carry no request ids, IP addresses, prompts, or outputs and are kept as usage history.
 
 ## Contact
 

@@ -24,8 +24,8 @@ func TestNewHTTPServerAppliesTimeouts(t *testing.T) {
 	if server.ReadHeaderTimeout != 10*time.Second {
 		t.Fatalf("ReadHeaderTimeout=%s want 10s", server.ReadHeaderTimeout)
 	}
-	if server.ReadTimeout != 30*time.Second {
-		t.Fatalf("ReadTimeout=%s want 30s", server.ReadTimeout)
+	if server.ReadTimeout != 60*time.Second {
+		t.Fatalf("ReadTimeout=%s want 60s", server.ReadTimeout)
 	}
 	if server.IdleTimeout != 120*time.Second {
 		t.Fatalf("IdleTimeout=%s want 120s", server.IdleTimeout)

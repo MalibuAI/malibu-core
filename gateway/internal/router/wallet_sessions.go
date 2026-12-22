@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"sort"
@@ -63,7 +64,7 @@ func (s *Server) handleWalletSessionChallenges(w http.ResponseWriter, r *http.Re
 	}
 	models, modelsOK, err := s.canonicalWalletModelAllowlist(r.Context(), req.ModelAllowlist)
 	if err != nil {
-		writeError(w, http.StatusBadGateway, "api_error", "coordinator_models_error", "Coordinator models error")
+		writeError(w, http.StatusBadGateway, "api_error", "models_error", "Could not load models")
 		return
 	}
 	if !modelsOK {
@@ -490,12 +491,22 @@ func (s *Server) requireWalletSessionSignature(w http.ResponseWriter, r *http.Re
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "wallet_session_query_forbidden", "Wallet-session signed routes do not accept query strings")
 		return nil, false
 	}
-	ts, err := strconv.ParseInt(strings.TrimSpace(r.Header.Get("X-MacProvider-Session-Timestamp")), 10, 64)
+	tsVals := r.Header.Values("X-MacProvider-Session-Timestamp")
+	if len(tsVals) != 1 {
+		writeError(w, http.StatusUnauthorized, "authentication_error", "wallet_session_signature_stale", "Wallet-session timestamp is invalid")
+		return nil, false
+	}
+	ts, err := strconv.ParseInt(strings.TrimSpace(tsVals[0]), 10, 64)
 	if err != nil {
 		writeError(w, http.StatusUnauthorized, "authentication_error", "wallet_session_signature_stale", "Wallet-session timestamp is invalid")
 		return nil, false
 	}
-	signature := strings.TrimSpace(r.Header.Get("X-MacProvider-Session-Signature"))
+	sigVals := r.Header.Values("X-MacProvider-Session-Signature")
+	if len(sigVals) != 1 {
+		writeError(w, http.StatusUnauthorized, "authentication_error", "wallet_session_signature_invalid", "Wallet-session signature is invalid")
+		return nil, false
+	}
+	signature := strings.TrimSpace(sigVals[0])
 	if signature == "" {
 		writeError(w, http.StatusUnauthorized, "authentication_error", "wallet_session_signature_invalid", "Wallet-session signature is invalid")
 		return nil, false
@@ -605,7 +616,7 @@ func (s *Server) requireEmptyWalletSessionBody(w http.ResponseWriter, r *http.Re
 	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, 1))
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Could not read request body")
+		writeRequestBodyReadError(w, err)
 		return false
 	}
 	if len(body) > 0 {
@@ -633,7 +644,7 @@ func (s *Server) setWalletSessionHeaders(h http.Header) {
 func (s *Server) readWalletSessionBody(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, bool) {
 	body, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Could not read request body")
+		writeRequestBodyReadError(w, err)
 		return nil, false
 	}
 	if int64(len(body)) > limit {
@@ -1138,8 +1149,23 @@ func parseWalletSessionUsageRange(w http.ResponseWriter, r *http.Request, now ti
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", "Invalid usage time range")
 		return time.Time{}, time.Time{}, false
 	}
+	// usage_events rows older than the retention floor may be pruned
+	// (SPEC-006 §14.3), so the range starts no earlier than the floor; the
+	// response's since_unix reports the start actually used.
+	if floor := now.UTC().Add(-walletSessionUsageRetention); since.Before(floor) {
+		since = floor
+		if !since.Before(until) {
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request",
+				fmt.Sprintf("Invalid usage time range: usage older than %d days is not retained", int(walletSessionUsageRetention.Hours()/24)))
+			return time.Time{}, time.Time{}, false
+		}
+	}
 	return since, until, true
 }
+
+// walletSessionUsageRetention is the usage_events retention floor
+// (sqlite.UsageEventsRetention, 35 days).
+const walletSessionUsageRetention = 35 * 24 * time.Hour
 
 func modelAllowlistFromJSON(raw string) []string {
 	var models []string

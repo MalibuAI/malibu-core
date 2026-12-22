@@ -53,7 +53,9 @@ type admitRequest struct {
 	Kind      string `json:"kind"`
 	Size      string `json:"size"`
 	Quality   string `json:"quality,omitempty"`
-	// Units is n for images, requested whole seconds for video.
+	// Units is n for images, requested whole seconds for video, input
+	// characters for speech, and audio or session seconds for transcription
+	// and realtime.
 	Units   int64  `json:"units"`
 	Funding string `json:"funding,omitempty"`
 	Day     string `json:"day,omitempty"`
@@ -126,6 +128,8 @@ func (s *Service) handleAdmit(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "invalid_request_error", "media_model_unpriced", "No media rate-card row prices this model, size, quality, and duration")
 		case errors.Is(err, billing.ErrMediaInsufficientPrepaid):
 			writeError(w, http.StatusPaymentRequired, "insufficient_balance", "insufficient_balance", "Insufficient prepaid balance")
+		case errors.Is(err, billing.ErrMediaCryptoFundingRequired):
+			writeError(w, http.StatusPaymentRequired, "insufficient_balance", "crypto_funding_required", "This model requires a crypto-funded prepaid balance; card-funded and promo credits cannot be used")
 		case errors.Is(err, billing.ErrKeyModelNotAllowed):
 			writeError(w, http.StatusForbidden, "permission_error", "model_not_allowed_for_key", billing.KeyModelNotAllowedMessage)
 		case errors.Is(err, billing.ErrKeyBudgetExceeded):

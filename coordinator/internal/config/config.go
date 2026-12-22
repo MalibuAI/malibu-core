@@ -97,6 +97,106 @@ func SameCompatibilitySetRepository(lhs, rhs string) bool {
 	return isAppleRepo(lhs) && isAppleRepo(rhs)
 }
 
+// SameCompatibilitySetRepositoryWithAliases checks repository equivalence
+// including explicit operator-configured repository aliases (for repo
+// transfers across non-Apple runtimes as well as the legacy Apple alias).
+func SameCompatibilitySetRepositoryWithAliases(lhs, rhs string, aliases []string) bool {
+	if SameCompatibilitySetRepository(lhs, rhs) {
+		return true
+	}
+	if lhs == "" || rhs == "" || len(aliases) == 0 {
+		return false
+	}
+	inSet := func(repo string) bool {
+		if repo == rhs || SameCompatibilitySetRepository(repo, rhs) {
+			return true
+		}
+		for _, alias := range aliases {
+			if repo == alias {
+				return true
+			}
+		}
+		return false
+	}
+	return inSet(lhs) && inSet(rhs)
+}
+
+// DefaultAppleRuntimeTargetKey is the canonical (os, arch, runtime_family) key
+// for legacy Apple Silicon MLX providers that predate multi-OS target fields.
+const DefaultAppleRuntimeTargetKey = "darwin/arm64/mlx"
+
+var compatibilitySetRepoPattern = regexp.MustCompile(`^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$`)
+
+// ValidRuntimeOS reports whether osName is a supported canonical runtime OS.
+func ValidRuntimeOS(osName string) bool {
+	switch osName {
+	case "darwin", "linux", "windows":
+		return true
+	default:
+		return false
+	}
+}
+
+// ValidRuntimeArch reports whether arch is a supported canonical CPU arch.
+func ValidRuntimeArch(arch string) bool {
+	switch arch {
+	case "arm64", "amd64":
+		return true
+	default:
+		return false
+	}
+}
+
+// ValidRuntimeFamily reports whether family is a supported canonical runtime
+// family for multi-OS compatibility sets.
+func ValidRuntimeFamily(family string) bool {
+	switch family {
+	case "mlx", "llamacpp", "vllm", "sglang":
+		return true
+	default:
+		return false
+	}
+}
+
+// RuntimeFamilyFromSource maps a provider runtime_source string to its
+// canonical runtime_family. Empty or native Apple sources map to "mlx".
+// Unknown sources return ("", false) so multi-OS admission fails closed.
+func RuntimeFamilyFromSource(runtimeSource string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(runtimeSource)) {
+	case "", "mlx_cache", "mlx", "native", "mlxlm_loopback":
+		return "mlx", true
+	case "llamacpp_loopback", "llamacpp", "ollama_loopback", "lmstudio_loopback":
+		return "llamacpp", true
+	case "vllm_loopback", "vllm":
+		return "vllm", true
+	case "sglang_loopback", "sglang":
+		return "sglang", true
+	default:
+		return "", false
+	}
+}
+
+// ParseRuntimeTargetKey validates and splits a canonical "os/arch/runtime_family"
+// key. Non-canonical keys (uppercase, whitespace, unknown parts) fail closed.
+func ParseRuntimeTargetKey(key string) (osName, arch, runtimeFamily string, ok bool) {
+	parts := strings.Split(key, "/")
+	if len(parts) != 3 {
+		return "", "", "", false
+	}
+	if !ValidRuntimeOS(parts[0]) || !ValidRuntimeArch(parts[1]) || !ValidRuntimeFamily(parts[2]) {
+		return "", "", "", false
+	}
+	return parts[0], parts[1], parts[2], true
+}
+
+// CanonicalRuntimeTargetKey constructs a validated "os/arch/runtime_family" key.
+func CanonicalRuntimeTargetKey(osName, arch, runtimeFamily string) (string, bool) {
+	if !ValidRuntimeOS(osName) || !ValidRuntimeArch(arch) || !ValidRuntimeFamily(runtimeFamily) {
+		return "", false
+	}
+	return osName + "/" + arch + "/" + runtimeFamily, true
+}
+
 // CompatibilitySetIDVersion returns the MAJOR.MINOR.PATCH a valid id encodes.
 func CompatibilitySetIDVersion(id string) (string, bool) {
 	if ValidateCompatibilitySetID(id) != nil {
@@ -152,7 +252,14 @@ type Config struct {
 	StakeAllowance               StakeAllowanceConfig         `yaml:"stake_allowance"`
 	Prepaid                      PrepaidConfig                `yaml:"prepaid"`
 	Affiliate                    AffiliateConfig              `yaml:"affiliate"`
+	UnlimitedPlan                UnlimitedPlanConfig          `yaml:"unlimited_plan"`
+	MemberTiers                  MemberTiersConfig            `yaml:"member_tiers"`
+	Partners                     PartnersConfig               `yaml:"partners"`
+	FreeAccess                   FreeAccessConfig             `yaml:"free_access"`
+	SellerLedger                 SellerLedgerConfig           `yaml:"seller_ledger"`
+	RoutedBilling                RoutedBillingConfig          `yaml:"routed_billing"`
 	AutotuneFeeds                AutotuneFeedsConfig          `yaml:"autotune"`
+	GatewayPolicy                GatewayPolicyConfig          `yaml:"gateway_policy"`
 	ProofOfWeights               ProofOfWeightsConfig         `yaml:"proof_of_weights"`
 	AdmissionCanaryHarness       AdmissionCanaryHarnessConfig `yaml:"admission_canary_harness"`
 	Proxy                        ProxyConfig                  `yaml:"proxy"`
@@ -177,6 +284,44 @@ type PayoutConfig struct {
 	Enabled  bool                 `yaml:"enabled"`
 	Security PayoutSecurityConfig `yaml:"security"`
 	Tuning   PayoutTuningConfig   `yaml:"tuning"`
+	// SellerWorker is the startup-only Base USDC seller treasury payout executor.
+	SellerWorker SellerPayoutWorkerConfig `yaml:"seller_worker"`
+}
+
+// SellerPayoutWorkerConfig configures the sponsored seller payout executor.
+// Disabled by default; zero values take the worker's built-in defaults. It is
+// independent of payout.enabled (community provider payouts): enabling it
+// alone turns on the seller transfer verifier, seller-ledger routes and worker.
+type SellerPayoutWorkerConfig struct {
+	Enabled           bool          `yaml:"enabled"`
+	PollInterval      time.Duration `yaml:"poll_interval"`
+	StuckThreshold    time.Duration `yaml:"stuck_threshold"`
+	MaxPriorityFeeWei int64         `yaml:"max_priority_fee_wei"`
+	MaxFeeWei         int64         `yaml:"max_fee_wei"`
+	// InitialNonce is the treasury's on-chain nonce before its first worker payout.
+	InitialNonce int64 `yaml:"initial_nonce"`
+	// MinConfirmations is the Base block depth (receipt block counted as 1)
+	// every RPC must report before a seller transfer is verified and a payout
+	// marked paid. Zero takes DefaultSellerMinConfirmations.
+	MinConfirmations uint64 `yaml:"min_confirmations"`
+}
+
+// DefaultSellerMinConfirmations is the seller transfer confirmation depth
+// when payout.seller_worker.min_confirmations is unset.
+const DefaultSellerMinConfirmations uint64 = 3
+
+// SellerPayoutsActive reports whether the seller transfer verifier and
+// seller-ledger payout routes run: with provider payouts or the seller worker.
+func (p PayoutConfig) SellerPayoutsActive() bool {
+	return p.Enabled || p.SellerWorker.Enabled
+}
+
+// SellerMinConfirmations returns the configured depth or the default.
+func (w SellerPayoutWorkerConfig) SellerMinConfirmations() uint64 {
+	if w.MinConfirmations == 0 {
+		return DefaultSellerMinConfirmations
+	}
+	return w.MinConfirmations
 }
 
 // PayoutSecurityConfig holds SPEC-016 §6.5 `payout.security.*` keys
@@ -195,6 +340,11 @@ type PayoutSecurityConfig struct {
 	// SellerTreasuryAddress is the dedicated Base mainnet hot wallet for seller payouts,
 	// isolated from HotWalletAddress so provider and seller nonces never collide.
 	SellerTreasuryAddress string `yaml:"seller_treasury_address"`
+
+	// SellerTreasuryWalletPath is the AES-256-GCM encrypted secp256k1 key for
+	// SellerTreasuryAddress (same format as EncryptedWalletPath, separate KEK).
+	SellerTreasuryWalletPath      string `yaml:"seller_treasury_wallet_path"`
+	SellerTreasuryWalletOnDiskHex bool   `yaml:"seller_treasury_wallet_on_disk_hex"`
 
 	// RPCURLPrimary / RPCURLSecondary are the two Base mainnet
 	// JSON-RPC endpoints. SPEC §4.4 REQUIRES two; single-RPC is
@@ -354,6 +504,71 @@ type TelemetryDriftConfig struct {
 type CoordinatorConfig struct {
 	RequireGatewayContext bool                   `yaml:"require_gateway_context"`
 	CompatibilitySet      CompatibilitySetConfig `yaml:"compatibility_set"`
+	// CompatibilitySetsByRuntimeTarget maps canonical "(os)/(arch)/(runtime_family)"
+	// keys (e.g. "darwin/arm64/mlx", "linux/amd64/vllm", "linux/amd64/sglang",
+	// "linux/amd64/llamacpp") to target-specific compatibility set policies and
+	// optional per-target binary version floors. When non-empty, unknown or
+	// unconfigured targets fail closed (with legacy darwin/arm64/mlx falling
+	// back to CompatibilitySet when configured).
+	CompatibilitySetsByRuntimeTarget map[string]RuntimeTargetCompatibilitySetConfig `yaml:"compatibility_sets_by_runtime_target"`
+}
+
+// RuntimeTargetCompatibilitySetConfig is the per-(os, arch, runtime_family)
+// release admission contract and optional version floor.
+type RuntimeTargetCompatibilitySetConfig struct {
+	TargetID              string   `yaml:"target_id"`
+	RevokedIDs            []string `yaml:"revoked_ids"`
+	AcceptedRepositories  []string `yaml:"accepted_repositories"`
+	RequiredBinaryVersion string   `yaml:"required_binary_version"`
+	LatestBinaryVersion   string   `yaml:"latest_binary_version"`
+}
+
+// CompatibilitySetPolicy projects the target config into CompatibilitySetConfig.
+func (r RuntimeTargetCompatibilitySetConfig) CompatibilitySetPolicy() CompatibilitySetConfig {
+	return CompatibilitySetConfig{
+		TargetID:             r.TargetID,
+		RevokedIDs:           append([]string(nil), r.RevokedIDs...),
+		AcceptedRepositories: append([]string(nil), r.AcceptedRepositories...),
+	}
+}
+
+// ResolveCompatibilitySetForTarget resolves the admission policy and optional
+// per-target binary version floor/recommendation for a connecting provider's
+// (runtimeOS, runtimeArch, runtimeSource). Returns a non-empty rejectionCode
+// when the target is malformed, missing for a non-Apple runtime, or
+// unsupported under a configured multi-OS map (fail closed).
+func (c CoordinatorConfig) ResolveCompatibilitySetForTarget(runtimeOS, runtimeArch, runtimeSource string) (policy CompatibilitySetConfig, requiredBinaryVersion, latestBinaryVersion, rejectionCode string) {
+	osNorm := strings.TrimSpace(runtimeOS)
+	archNorm := strings.TrimSpace(runtimeArch)
+	if osNorm != "" || archNorm != "" {
+		if !ValidRuntimeOS(osNorm) || !ValidRuntimeArch(archNorm) {
+			return CompatibilitySetConfig{}, "", "", "runtime_target_invalid"
+		}
+	}
+	if len(c.CompatibilitySetsByRuntimeTarget) == 0 {
+		return c.CompatibilitySet, "", "", ""
+	}
+	family, ok := RuntimeFamilyFromSource(runtimeSource)
+	if !ok {
+		return CompatibilitySetConfig{}, "", "", "runtime_target_invalid"
+	}
+	if osNorm == "" && archNorm == "" {
+		if family != "mlx" {
+			return CompatibilitySetConfig{}, "", "", "runtime_target_required"
+		}
+		osNorm, archNorm = "darwin", "arm64"
+	}
+	targetKey, ok := CanonicalRuntimeTargetKey(osNorm, archNorm, family)
+	if !ok {
+		return CompatibilitySetConfig{}, "", "", "runtime_target_invalid"
+	}
+	if targetCfg, found := c.CompatibilitySetsByRuntimeTarget[targetKey]; found {
+		return targetCfg.CompatibilitySetPolicy(), strings.TrimSpace(targetCfg.RequiredBinaryVersion), strings.TrimSpace(targetCfg.LatestBinaryVersion), ""
+	}
+	if targetKey == DefaultAppleRuntimeTargetKey && c.CompatibilitySet.Configured() {
+		return c.CompatibilitySet, "", "", ""
+	}
+	return CompatibilitySetConfig{}, "", "", "compatibility_set_target_unsupported"
 }
 
 // CompatibilitySetConfig is the coordinator release admission contract
@@ -368,10 +583,11 @@ type CoordinatorConfig struct {
 // #610 update bridge) still parse so existing configs load, but they are
 // ignored; DeprecatedFields names them for a startup warning.
 type CompatibilitySetConfig struct {
-	TargetID          string   `yaml:"target_id"`
-	RevokedIDs        []string `yaml:"revoked_ids"`
-	AcceptedIDs       []string `yaml:"accepted_ids"`
-	FirstHopBridgeIDs []string `yaml:"first_hop_bridge_ids"`
+	TargetID             string   `yaml:"target_id"`
+	RevokedIDs           []string `yaml:"revoked_ids"`
+	AcceptedRepositories []string `yaml:"accepted_repositories"`
+	AcceptedIDs          []string `yaml:"accepted_ids"`
+	FirstHopBridgeIDs    []string `yaml:"first_hop_bridge_ids"`
 }
 
 // Configured distinguishes an explicit policy from the legacy unconfigured
@@ -415,7 +631,7 @@ func (c CompatibilitySetConfig) SessionRejectionCode(id string) string {
 	}
 	repo, _ := CompatibilitySetIDRepository(id)
 	targetRepo, ok := CompatibilitySetIDRepository(c.TargetID)
-	if !ok || !SameCompatibilitySetRepository(repo, targetRepo) {
+	if !ok || !SameCompatibilitySetRepositoryWithAliases(repo, targetRepo, c.AcceptedRepositories) {
 		return "compatibility_set_repository_mismatch"
 	}
 	return ""
@@ -1011,7 +1227,15 @@ type PoolConfig struct {
 	// old or misconfigured build) — it is clamped and counted by the permanent
 	// over-claim tripwire. 0 disables the clamp entirely.
 	MaxConcurrencyCeiling int `yaml:"max_concurrency_ceiling"`
-	WakeGapThresholdS     int `yaml:"wake_gap_threshold_s"`
+	// MaxConcurrencyCeilingByRuntime overrides MaxConcurrencyCeiling for
+	// specific runtime sources / hardware classes (e.g., vllm_loopback and
+	// sglang_loopback GPUs that serve 64-128 concurrent slots). Keys are
+	// matched case-insensitively after trimming; values follow the same
+	// semantics as MaxConcurrencyCeiling (0 disables the clamp for that
+	// runtime, negative values fail validation). Unlisted runtimes fall back
+	// to MaxConcurrencyCeiling.
+	MaxConcurrencyCeilingByRuntime map[string]int `yaml:"max_concurrency_ceiling_by_runtime"`
+	WakeGapThresholdS              int            `yaml:"wake_gap_threshold_s"`
 	// WakeGapThresholdMs, when > 0, overrides WakeGapThresholdS for
 	// millisecond-precision test scenarios. Not for production use.
 	WakeGapThresholdMs      int  `yaml:"wake_gap_threshold_ms"`
@@ -1054,6 +1278,24 @@ type PoolConfig struct {
 	ModelClassChallenges     map[string][]CanaryChallengeConfig `yaml:"model_class_challenges"`
 	NativeMTPCanary          NativeMTPCanaryConfig              `yaml:"native_mtp_canary"`
 	LosslessnessProbe        LosslessnessProbeConfig            `yaml:"losslessness_probe"`
+}
+
+// EffectiveMaxConcurrencyCeiling returns the concurrency ceiling for a
+// provider runtime source, falling back to MaxConcurrencyCeiling when no
+// runtime-specific override is configured.
+func (p PoolConfig) EffectiveMaxConcurrencyCeiling(runtimeSource string) int {
+	key := strings.ToLower(strings.TrimSpace(runtimeSource))
+	if key != "" && len(p.MaxConcurrencyCeilingByRuntime) > 0 {
+		if v, ok := p.MaxConcurrencyCeilingByRuntime[key]; ok {
+			return v
+		}
+		for k, v := range p.MaxConcurrencyCeilingByRuntime {
+			if strings.ToLower(strings.TrimSpace(k)) == key {
+				return v
+			}
+		}
+	}
+	return p.MaxConcurrencyCeiling
 }
 
 // CanaryLatencyMode normalizes CanaryLatencyEnforcement (empty defaults to
@@ -1691,7 +1933,32 @@ type StorageConfig struct {
 	// AuditLogArchiveDir is the absolute directory of the closed period
 	// archives; empty means audit-archive next to the audit database.
 	AuditLogArchiveDir string `yaml:"audit_log_archive_dir"`
+	// SPEC-002 FR-O5 (v1.6.55): SQLite page cache per connection on the
+	// money database. The request-log/billing writer (one connection) gets
+	// SQLiteWriterCacheMiB; each connection of the route-snapshot
+	// materializer pool and the billing read pool (four each) gets
+	// SQLiteReaderCacheMiB. Worst case is writer + 8 x reader (64 + 32 =
+	// 96 MiB by default), capped at 128 MiB by Validate. modernc allocates
+	// this outside the Go heap, so GOMEMLIMIT does not see it.
+	SQLiteWriterCacheMiB int `yaml:"sqlite_writer_cache_mib"`
+	SQLiteReaderCacheMiB int `yaml:"sqlite_reader_cache_mib"`
+	// SQLiteMmapMiB is the mmap_size window on those same connections. The
+	// mapped pages are file-backed OS page cache shared by every connection
+	// (counted once, charged to the service's memory cgroup like any page
+	// cache, clean and reclaimable under pressure); 0 disables mmap. At most
+	// 256 MiB, half the reference unit's MemoryMax.
+	SQLiteMmapMiB int `yaml:"sqlite_mmap_mib"`
 }
+
+// SQLiteMoneyDBTunedPoolConns is the number of money-database pool
+// connections that get SQLiteReaderCacheMiB: the route-snapshot materializer
+// pool (4) plus the billing read pool (4). cmd/coordinator pins its pool sizes
+// to this sum in a test, so the Validate budget cannot undercount.
+const SQLiteMoneyDBTunedPoolConns = 8
+
+// maxSQLiteMoneyDBCacheTotalMiB bounds the summed worst-case private page
+// cache of the tuned money-database connections (SPEC-002 FR-O5).
+const maxSQLiteMoneyDBCacheTotalMiB = 128
 
 // SourceEvidenceConfig gates the coordinator-owned source export endpoint. The
 // endpoint is disabled by default and still fails closed until a reviewed
@@ -2021,6 +2288,77 @@ type BillingConfig struct {
 	// every video-input request is refused as unpriced. SIGHUP-reloadable; a
 	// hold freezes the price it admitted at.
 	VideoInputRateCard VideoInputRateCard `yaml:"video_input_rate_card"`
+	// RoutedRateCard prices routed-only API models per million tokens,
+	// decoupled from the signed Apple MLX rate-card feed. SIGHUP-reloadable.
+	RoutedRateCard RoutedRateCard `yaml:"routed_rate_card"`
+	// HardwareClassProviderShares optionally overrides rewards.provider_share
+	// per hardware class (apple_silicon, nvidia_gpu, tee_enclave). When unset
+	// or absent for a class, rewards.provider_share (default 0.90) applies.
+	// SIGHUP-reloadable; never alters /v1/rate-card or /v1/rate-card.sig.
+	HardwareClassProviderShares map[string]float64 `yaml:"hardware_class_provider_shares"`
+	// LongContextPrefillTiers optionally scales prompt token rates above
+	// configured prompt-token thresholds (sorted strictly ascending by
+	// min_prompt_tokens, multiplier in [1_000_000, 10_000_000] PPM). Empty
+	// keeps flat per-token pricing. SIGHUP-reloadable.
+	LongContextPrefillTiers []LongContextPrefillTier `yaml:"long_context_prefill_tiers"`
+}
+
+// LongContextPrefillTier defines one prompt-token threshold above which the
+// prompt rate is multiplied by PromptMultiplierPPM / 1_000_000 (SPEC-005).
+type LongContextPrefillTier struct {
+	MinPromptTokens     int64 `yaml:"min_prompt_tokens" json:"min_prompt_tokens"`
+	PromptMultiplierPPM int64 `yaml:"prompt_multiplier_ppm" json:"prompt_multiplier_ppm"`
+}
+
+const (
+	HardwareClassAppleSilicon = "apple_silicon"
+	HardwareClassNVIDIAGPU    = "nvidia_gpu"
+	HardwareClassTEEEnclave   = "tee_enclave"
+
+	MinLongContextPrefillMultiplierPPM = 1_000_000
+	MaxLongContextPrefillMultiplierPPM = 10_000_000
+)
+
+// ValidateHardwareClassProviderShares validates optional per-hardware-class
+// provider share overrides. Empty/nil is valid and defaults to rewards.provider_share.
+func ValidateHardwareClassProviderShares(shares map[string]float64) error {
+	seen := make(map[string]string, len(shares))
+	for rawClass, share := range shares {
+		class := strings.ToLower(strings.TrimSpace(rawClass))
+		switch class {
+		case HardwareClassAppleSilicon, HardwareClassNVIDIAGPU, HardwareClassTEEEnclave:
+		default:
+			return fmt.Errorf("billing.hardware_class_provider_shares.%s: unsupported hardware class (want apple_silicon, nvidia_gpu, or tee_enclave)", rawClass)
+		}
+		if prev, dup := seen[class]; dup {
+			return fmt.Errorf("billing.hardware_class_provider_shares.%s duplicates %s", rawClass, prev)
+		}
+		seen[class] = rawClass
+		if math.IsNaN(share) || math.IsInf(share, 0) || share < 0 || share > 1 {
+			return fmt.Errorf("billing.hardware_class_provider_shares.%s must be finite and in [0, 1]", rawClass)
+		}
+	}
+	return nil
+}
+
+// ValidateLongContextPrefillTiers validates optional long-context prefill
+// pricing tiers. Tiers must have strictly increasing min_prompt_tokens > 0 and
+// prompt_multiplier_ppm in [1_000_000, 10_000_000].
+func ValidateLongContextPrefillTiers(tiers []LongContextPrefillTier) error {
+	var prevMin int64
+	for i, tier := range tiers {
+		if tier.MinPromptTokens <= 0 {
+			return fmt.Errorf("billing.long_context_prefill_tiers[%d].min_prompt_tokens must be > 0", i)
+		}
+		if i > 0 && tier.MinPromptTokens <= prevMin {
+			return fmt.Errorf("billing.long_context_prefill_tiers[%d].min_prompt_tokens (%d) must be strictly greater than previous (%d)", i, tier.MinPromptTokens, prevMin)
+		}
+		if tier.PromptMultiplierPPM < MinLongContextPrefillMultiplierPPM || tier.PromptMultiplierPPM > MaxLongContextPrefillMultiplierPPM {
+			return fmt.Errorf("billing.long_context_prefill_tiers[%d].prompt_multiplier_ppm (%d) must be in [%d, %d]", i, tier.PromptMultiplierPPM, MinLongContextPrefillMultiplierPPM, MaxLongContextPrefillMultiplierPPM)
+		}
+		prevMin = tier.MinPromptTokens
+	}
+	return nil
 }
 
 // LedgerRollupConfig bounds the hot ledger: once a request's evidence is
@@ -2144,6 +2482,10 @@ func Default() Config {
 			DisconnectGracePeriodS:  30,
 			HeartbeatMissThresholdS: 90,
 			MaxConcurrencyCeiling:   32,
+			MaxConcurrencyCeilingByRuntime: map[string]int{
+				"vllm_loopback":   128,
+				"sglang_loopback": 128,
+			},
 			WakeGapThresholdS:       120,
 			WarmupFallbackS:         60,
 			WarmupGateEnabled:       true,
@@ -2299,6 +2641,9 @@ func Default() Config {
 			SettlementAttemptOutputJournalRetentionDays:       7,
 			RouteSnapshotJournalMirroredGraceMinutes:          60,
 			AuditLogHotDays:                                   7,
+			SQLiteWriterCacheMiB:                              64,
+			SQLiteReaderCacheMiB:                              4,
+			SQLiteMmapMiB:                                     256,
 		},
 		SourceEvidence: SourceEvidenceConfig{
 			Enabled:      false,
@@ -2338,6 +2683,10 @@ func Default() Config {
 		},
 		StakeAllowance: DefaultStakeAllowanceConfig(),
 		Affiliate:      DefaultAffiliateConfig(),
+		UnlimitedPlan:  DefaultUnlimitedPlanConfig(),
+		FreeAccess:     DefaultFreeAccessConfig(),
+		SellerLedger:   DefaultSellerLedgerConfig(),
+		RoutedBilling:  DefaultRoutedBillingConfig(),
 		Billing: BillingConfig{
 			Retention: BillingRetentionConfig{
 				Enabled:                     true,
@@ -2823,6 +3172,11 @@ func (c *Config) resolveEnv() error {
 	} else {
 		c.Auth.GatewayServiceToken = v
 	}
+	if v, err := resolveEnvValue("seller_ledger.partner_seed_accounts", c.SellerLedger.PartnerSeedAccounts); err != nil {
+		return err
+	} else {
+		c.SellerLedger.PartnerSeedAccounts = v
+	}
 	if v, err := resolveEnvValue("stats.intake.policy_salt", c.Stats.Intake.PolicySalt); err != nil {
 		return err
 	} else {
@@ -2976,7 +3330,14 @@ func (c *Config) resolveEnv() error {
 			c.Payout.Security.SellerTreasuryAddress = strings.TrimSpace(v)
 		}
 	}
-	if c.Payout.Enabled {
+	if strings.TrimSpace(c.Payout.Security.SellerTreasuryWalletPath) != "" {
+		if v, err := resolveEnvValue("payout.security.seller_treasury_wallet_path", c.Payout.Security.SellerTreasuryWalletPath); err != nil {
+			return err
+		} else {
+			c.Payout.Security.SellerTreasuryWalletPath = strings.TrimSpace(v)
+		}
+	}
+	if c.Payout.SellerPayoutsActive() {
 		if v, err := resolveEnvValue("payout.security.rpc_url_primary", c.Payout.Security.RPCURLPrimary); err != nil {
 			return err
 		} else {
@@ -2987,6 +3348,10 @@ func (c *Config) resolveEnv() error {
 		} else {
 			c.Payout.Security.RPCURLSecondary = v
 		}
+	}
+	// The seller signer compares its wallet file with the provider one, so the
+	// provider path must be resolved whenever the seller worker runs too.
+	if c.Payout.Enabled || (c.Payout.SellerWorker.Enabled && strings.TrimSpace(c.Payout.Security.EncryptedWalletPath) != "") {
 		if v, err := resolveEnvValue("payout.security.encrypted_wallet_path", c.Payout.Security.EncryptedWalletPath); err != nil {
 			return err
 		} else {
@@ -3036,6 +3401,32 @@ func (c *Config) resolveEnv() error {
 			return err
 		} else {
 			c.Prepaid.Stripe.WebhookSecret = strings.TrimSpace(v)
+		}
+	}
+	for _, field := range []struct {
+		name string
+		ptr  *string
+	}{
+		{"prepaid.conversions.meta_pixel_id", &c.Prepaid.Conversions.MetaPixelID},
+		{"prepaid.conversions.meta_access_token", &c.Prepaid.Conversions.MetaAccessToken},
+		{"prepaid.conversions.meta_test_event_code", &c.Prepaid.Conversions.MetaTestEventCode},
+		{"prepaid.conversions.reddit_pixel_id", &c.Prepaid.Conversions.RedditPixelID},
+		{"prepaid.conversions.reddit_access_token", &c.Prepaid.Conversions.RedditAccessToken},
+		{"prepaid.conversions.google_customer_id", &c.Prepaid.Conversions.GoogleCustomerID},
+		{"prepaid.conversions.google_developer_token", &c.Prepaid.Conversions.GoogleDeveloperToken},
+		{"prepaid.conversions.google_access_token", &c.Prepaid.Conversions.GoogleAccessToken},
+		{"prepaid.conversions.google_refresh_token", &c.Prepaid.Conversions.GoogleRefreshToken},
+		{"prepaid.conversions.google_client_id", &c.Prepaid.Conversions.GoogleClientID},
+		{"prepaid.conversions.google_client_secret", &c.Prepaid.Conversions.GoogleClientSecret},
+		{"prepaid.conversions.google_trial_action_id", &c.Prepaid.Conversions.GoogleTrialActionID},
+		{"prepaid.conversions.google_paid_action_id", &c.Prepaid.Conversions.GooglePaidActionID},
+	} {
+		if strings.TrimSpace(*field.ptr) != "" {
+			v, err := resolveEnvValue(field.name, *field.ptr)
+			if err != nil {
+				return err
+			}
+			*field.ptr = strings.TrimSpace(v)
 		}
 	}
 	return nil
@@ -3495,6 +3886,22 @@ func (c Config) Validate() error {
 	if c.Pool.MaxConcurrencyCeiling < 0 {
 		return fmt.Errorf("pool.max_concurrency_ceiling must be >= 0 (0 disables the clamp)")
 	}
+	if len(c.Pool.MaxConcurrencyCeilingByRuntime) > 0 {
+		seen := make(map[string]string, len(c.Pool.MaxConcurrencyCeilingByRuntime))
+		for rawKey, ceiling := range c.Pool.MaxConcurrencyCeilingByRuntime {
+			norm := strings.ToLower(strings.TrimSpace(rawKey))
+			if norm == "" {
+				return fmt.Errorf("pool.max_concurrency_ceiling_by_runtime keys must be non-empty")
+			}
+			if prev, dup := seen[norm]; dup {
+				return fmt.Errorf("pool.max_concurrency_ceiling_by_runtime has duplicate runtime key %q and %q", prev, rawKey)
+			}
+			seen[norm] = rawKey
+			if ceiling < 0 {
+				return fmt.Errorf("pool.max_concurrency_ceiling_by_runtime[%q] must be >= 0 (0 disables the clamp)", rawKey)
+			}
+		}
+	}
 	if c.Pool.WarmupGateEnabled && (c.Pool.WarmupGateTimeoutS <= 0 || c.Pool.WarmupGateMaxTokens <= 0) {
 		return fmt.Errorf("pool warmup gate settings must be > 0 when enabled")
 	}
@@ -3681,6 +4088,18 @@ func (c Config) Validate() error {
 	if m := c.Storage.RouteSnapshotJournalMirroredGraceMinutes; m < 1 || m > maxRouteSnapshotJournalMirroredGraceMinutes {
 		return fmt.Errorf("storage.route_snapshot_journal_mirrored_grace_minutes must be between 1 and %d", maxRouteSnapshotJournalMirroredGraceMinutes)
 	}
+	if m := c.Storage.SQLiteWriterCacheMiB; m < 2 || m > 128 {
+		return fmt.Errorf("storage.sqlite_writer_cache_mib must be between 2 and 128")
+	}
+	if m := c.Storage.SQLiteReaderCacheMiB; m < 2 || m > 16 {
+		return fmt.Errorf("storage.sqlite_reader_cache_mib must be between 2 and 16")
+	}
+	if c.Storage.SQLiteWriterCacheMiB+SQLiteMoneyDBTunedPoolConns*c.Storage.SQLiteReaderCacheMiB > maxSQLiteMoneyDBCacheTotalMiB {
+		return fmt.Errorf("storage.sqlite_writer_cache_mib + %d*sqlite_reader_cache_mib must be <= %d", SQLiteMoneyDBTunedPoolConns, maxSQLiteMoneyDBCacheTotalMiB)
+	}
+	if m := c.Storage.SQLiteMmapMiB; m < 0 || m > 256 {
+		return fmt.Errorf("storage.sqlite_mmap_mib must be between 0 and 256")
+	}
 	// SPEC-005 §2.1b (#1793): request_log never leaves before every
 	// reconcile that reads it: the nightly window plus its recovery grace,
 	// and the startup scan window.
@@ -3712,6 +4131,18 @@ func (c Config) Validate() error {
 	if err := c.validateAffiliate(); err != nil {
 		return err
 	}
+	if err := c.validateUnlimitedPlan(); err != nil {
+		return err
+	}
+	if err := c.validateFreeAccess(); err != nil {
+		return err
+	}
+	if err := c.validateSellerLedger(); err != nil {
+		return err
+	}
+	if err := c.validateRoutedBilling(); err != nil {
+		return err
+	}
 	if err := c.validateStats(); err != nil {
 		return err
 	}
@@ -3722,6 +4153,9 @@ func (c Config) Validate() error {
 		return err
 	}
 	if err := c.validateAutotuneFeeds(); err != nil {
+		return err
+	}
+	if err := c.GatewayPolicy.Validate(); err != nil {
 		return err
 	}
 	if err := c.validateProofOfWeights(); err != nil {
@@ -3735,6 +4169,48 @@ func (c Config) Validate() error {
 	}
 	if err := c.Billing.VideoInputRateCard.Validate(); err != nil {
 		return err
+	}
+	if err := c.Billing.RoutedRateCard.Validate(); err != nil {
+		return err
+	}
+	if err := ValidateHardwareClassProviderShares(c.Billing.HardwareClassProviderShares); err != nil {
+		return err
+	}
+	if err := ValidateLongContextPrefillTiers(c.Billing.LongContextPrefillTiers); err != nil {
+		return err
+	}
+	if err := c.MemberTiers.Validate(); err != nil {
+		return err
+	}
+	if len(c.Billing.RoutedRateCard) > 0 {
+		// Every rewards key claiming a token, so the result never depends on
+		// map iteration order.
+		rewardsKeys := make(map[string][]string, len(c.Rewards.RateCard)*2)
+		for rk := range c.Rewards.RateCard {
+			if rk == "default" {
+				continue
+			}
+			lowerRK := strings.ToLower(strings.TrimSpace(rk))
+			rewardsKeys[lowerRK] = append(rewardsKeys[lowerRK], rk)
+			if stripped := strings.TrimPrefix(lowerRK, "malibu/"); stripped != lowerRK {
+				rewardsKeys[stripped] = append(rewardsKeys[stripped], rk)
+			}
+		}
+		for model, routedEntry := range c.Billing.RoutedRateCard {
+			claimants := rewardsKeys[model]
+			if len(claimants) == 0 {
+				continue
+			}
+			// The one tolerated overlap is a routed row identical to the
+			// rewards row of the same key, with no other claimant: the first
+			// step of moving a routed model out of the signed card (prices
+			// unchanged, rewards.rate_card still wins in every lookup).
+			if len(claimants) == 1 && claimants[0] == model && RoutedRateCardEntryIdentical(routedEntry, c.Rewards.RateCard[model]) {
+				continue
+			}
+			sort.Strings(claimants)
+			return fmt.Errorf("billing.routed_rate_card.%s collides with rewards.rate_card.%s", model, claimants[0])
+		}
 	}
 	for model, entry := range c.Rewards.RateCard {
 		cacheRate := entry.EffectivePromptCacheHitCreditsPerMtok()
@@ -3873,6 +4349,75 @@ func (c Config) Validate() error {
 		if err := validateSPKIPin(c.Payout.Tuning.RPCURLSecondaryPinSPKI, "payout.tuning.rpc_url_secondary_pin_spki"); err != nil {
 			return err
 		}
+	}
+	return validateSellerPayoutWorker(c.Payout)
+}
+
+func validateSellerPayoutWorker(p PayoutConfig) error {
+	w := p.SellerWorker
+	if w.MinConfirmations != 0 && (w.MinConfirmations < 2 || w.MinConfirmations > 64) {
+		return fmt.Errorf("payout.seller_worker.min_confirmations must be 0 (default %d) or in [2, 64]", DefaultSellerMinConfirmations)
+	}
+	if !w.Enabled {
+		return nil
+	}
+	if strings.TrimSpace(p.Security.SellerTreasuryWalletPath) == "" || strings.TrimSpace(p.Security.SellerTreasuryAddress) == "" {
+		return fmt.Errorf("payout.seller_worker.enabled requires payout.security.seller_treasury_address and seller_treasury_wallet_path")
+	}
+	tr := strings.TrimSpace(p.Security.SellerTreasuryAddress)
+	if err := validatePayoutHotWalletAddress(tr); err != nil {
+		return fmt.Errorf("payout.security.seller_treasury_address: %w", err)
+	}
+	if strings.EqualFold(tr, strings.TrimSpace(p.Security.HotWalletAddress)) {
+		return fmt.Errorf("payout.security.seller_treasury_address must differ from hot_wallet_address")
+	}
+	// Seller payouts need two SPKI-pinned HTTPS Base RPCs on distinct hosts
+	// whether or not provider payouts (payout.enabled) are on.
+	pri, err := validatePayoutRPCURL("payout.security.rpc_url_primary", p.Security.RPCURLPrimary)
+	if err != nil {
+		return fmt.Errorf("payout.seller_worker.enabled: %w", err)
+	}
+	sec, err := validatePayoutRPCURL("payout.security.rpc_url_secondary", p.Security.RPCURLSecondary)
+	if err != nil {
+		return fmt.Errorf("payout.seller_worker.enabled: %w", err)
+	}
+	if strings.EqualFold(strings.TrimSuffix(pri.Hostname(), "."), strings.TrimSuffix(sec.Hostname(), ".")) {
+		return fmt.Errorf("payout.seller_worker.enabled requires rpc_url_primary and rpc_url_secondary on distinct hostnames")
+	}
+	if strings.EqualFold(strings.TrimSpace(p.Tuning.RPCURLPrimaryPinSPKI), strings.TrimSpace(p.Tuning.RPCURLSecondaryPinSPKI)) {
+		return fmt.Errorf("payout.seller_worker.enabled requires distinct rpc SPKI pins (one TLS key means one provider)")
+	}
+	for name, pin := range map[string]string{"payout.tuning.rpc_url_primary_pin_spki": p.Tuning.RPCURLPrimaryPinSPKI, "payout.tuning.rpc_url_secondary_pin_spki": p.Tuning.RPCURLSecondaryPinSPKI} {
+		if strings.TrimSpace(pin) == "" {
+			return fmt.Errorf("payout.seller_worker.enabled requires %s", name)
+		}
+		if err := validateSPKIPin(pin, name); err != nil {
+			return err
+		}
+	}
+	if w.PollInterval != 0 && (w.PollInterval < 5*time.Second || w.PollInterval > time.Hour) {
+		return fmt.Errorf("payout.seller_worker.poll_interval must be in [5s, 1h]")
+	}
+	if w.StuckThreshold != 0 && (w.StuckThreshold < 5*time.Minute || w.StuckThreshold > 72*time.Hour) {
+		return fmt.Errorf("payout.seller_worker.stuck_threshold must be in [5m, 72h]")
+	}
+	const maxFeeCap = 100_000_000_000 // 100 gwei
+	if w.MaxPriorityFeeWei < 0 || w.MaxFeeWei < 0 || w.MaxFeeWei > maxFeeCap || w.MaxPriorityFeeWei > maxFeeCap {
+		return fmt.Errorf("payout.seller_worker fee caps must be in [0, 100 gwei]")
+	}
+	// Compare the values the worker will actually use (zero = its defaults).
+	tip, maxFee := w.MaxPriorityFeeWei, w.MaxFeeWei
+	if tip == 0 {
+		tip = 10_000_000
+	}
+	if maxFee == 0 {
+		maxFee = 1_000_000_000
+	}
+	if tip > maxFee {
+		return fmt.Errorf("payout.seller_worker.max_priority_fee_wei must be <= max_fee_wei (defaults 0.01 gwei / 1 gwei)")
+	}
+	if w.InitialNonce < 0 {
+		return fmt.Errorf("payout.seller_worker.initial_nonce must be >= 0")
 	}
 	return nil
 }
@@ -4331,29 +4876,83 @@ func trustedPoolsCreatorCredentialIDs(c TrustedPoolsConfig) map[string]bool {
 	return ids
 }
 
-func (c Config) validateCompatibilitySet() error {
-	policy := c.Coordinator.CompatibilitySet
+func validateCompatibilitySetPolicy(prefix string, policy CompatibilitySetConfig) error {
 	if !policy.Configured() {
 		return nil
 	}
 	if err := ValidateCompatibilitySetID(policy.TargetID); err != nil {
-		return fmt.Errorf("coordinator.compatibility_set.target_id: %w", err)
+		return fmt.Errorf("%s.target_id: %w", prefix, err)
+	}
+	seenRepos := make(map[string]struct{}, len(policy.AcceptedRepositories))
+	for i, repo := range policy.AcceptedRepositories {
+		if !compatibilitySetRepoPattern.MatchString(repo) {
+			return fmt.Errorf("%s.accepted_repositories[%d]: invalid repository %q", prefix, i, repo)
+		}
+		if _, dup := seenRepos[repo]; dup {
+			return fmt.Errorf("%s.accepted_repositories contains duplicate %q", prefix, repo)
+		}
+		seenRepos[repo] = struct{}{}
 	}
 	targetRepo, _ := CompatibilitySetIDRepository(policy.TargetID)
 	seen := make(map[string]struct{}, len(policy.RevokedIDs))
 	for i, id := range policy.RevokedIDs {
 		if err := ValidateCompatibilitySetID(id); err != nil {
-			return fmt.Errorf("coordinator.compatibility_set.revoked_ids[%d]: %w", i, err)
+			return fmt.Errorf("%s.revoked_ids[%d]: %w", prefix, i, err)
 		}
 		if _, duplicate := seen[id]; duplicate {
-			return fmt.Errorf("coordinator.compatibility_set.revoked_ids contains duplicate %q", id)
+			return fmt.Errorf("%s.revoked_ids contains duplicate %q", prefix, id)
 		}
 		seen[id] = struct{}{}
-		if repo, _ := CompatibilitySetIDRepository(id); !SameCompatibilitySetRepository(repo, targetRepo) {
-			return fmt.Errorf("coordinator.compatibility_set.revoked_ids[%d] repository must match target_id", i)
+		if repo, _ := CompatibilitySetIDRepository(id); !SameCompatibilitySetRepositoryWithAliases(repo, targetRepo, policy.AcceptedRepositories) {
+			return fmt.Errorf("%s.revoked_ids[%d] repository must match target_id", prefix, i)
 		}
 		if id == policy.TargetID {
-			return fmt.Errorf("coordinator.compatibility_set.revoked_ids must not contain target_id")
+			return fmt.Errorf("%s.revoked_ids must not contain target_id", prefix)
+		}
+	}
+	return nil
+}
+
+func (c Config) validateCompatibilitySet() error {
+	if err := validateCompatibilitySetPolicy("coordinator.compatibility_set", c.Coordinator.CompatibilitySet); err != nil {
+		return err
+	}
+	if len(c.Coordinator.CompatibilitySetsByRuntimeTarget) > 0 {
+		if _, hasApple := c.Coordinator.CompatibilitySetsByRuntimeTarget[DefaultAppleRuntimeTargetKey]; !hasApple && !c.Coordinator.CompatibilitySet.Configured() {
+			return fmt.Errorf("coordinator.compatibility_sets_by_runtime_target requires either a %q entry or coordinator.compatibility_set so legacy Apple MLX providers are not stranded", DefaultAppleRuntimeTargetKey)
+		}
+	}
+	for targetKey, targetCfg := range c.Coordinator.CompatibilitySetsByRuntimeTarget {
+		if _, _, _, ok := ParseRuntimeTargetKey(targetKey); !ok {
+			return fmt.Errorf("coordinator.compatibility_sets_by_runtime_target[%q]: invalid runtime target key (expected canonical os/arch/runtime_family)", targetKey)
+		}
+		policy := targetCfg.CompatibilitySetPolicy()
+		if !policy.Configured() {
+			return fmt.Errorf("coordinator.compatibility_sets_by_runtime_target[%q].target_id: required", targetKey)
+		}
+		if err := validateCompatibilitySetPolicy(fmt.Sprintf("coordinator.compatibility_sets_by_runtime_target[%q]", targetKey), policy); err != nil {
+			return err
+		}
+		targetVer, _ := CompatibilitySetIDVersion(targetCfg.TargetID)
+		reqVer := strings.TrimSpace(targetCfg.RequiredBinaryVersion)
+		latestVer := strings.TrimSpace(targetCfg.LatestBinaryVersion)
+		if reqVer != "" {
+			if !versionfloor.Valid(reqVer) {
+				return fmt.Errorf("coordinator.compatibility_sets_by_runtime_target[%q].required_binary_version: invalid semver %q", targetKey, reqVer)
+			}
+			if cmp, ok := versionfloor.Compare(reqVer, targetVer); ok && cmp > 0 {
+				return fmt.Errorf("coordinator.compatibility_sets_by_runtime_target[%q].required_binary_version (%s) must not exceed target_id version (%s)", targetKey, reqVer, targetVer)
+			}
+		}
+		if latestVer != "" {
+			if !versionfloor.Valid(latestVer) {
+				return fmt.Errorf("coordinator.compatibility_sets_by_runtime_target[%q].latest_binary_version: invalid semver %q", targetKey, latestVer)
+			}
+			if reqVer != "" {
+				if cmp, ok := versionfloor.Compare(latestVer, reqVer); ok && cmp < 0 {
+					return fmt.Errorf("coordinator.compatibility_sets_by_runtime_target[%q].latest_binary_version (%s) must be >= required_binary_version (%s)", targetKey, latestVer, reqVer)
+				}
+			}
 		}
 	}
 	return nil

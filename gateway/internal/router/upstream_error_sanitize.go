@@ -453,6 +453,8 @@ func canonicalMessageForCodeOrStatus(status int, code string) string {
 		return keyModelNotAllowedMessage
 	case "provider_timeout":
 		return "Provider timed out"
+	case "request_body_timeout":
+		return requestBodyTimeoutMessage
 	case "provider_disconnected":
 		return "Provider disconnected"
 	case "routed_backend_unavailable", "provider_unavailable":

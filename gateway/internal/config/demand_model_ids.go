@@ -12,6 +12,19 @@ func KnownDemandModelID(model string) bool {
 	return ok
 }
 
+// KnownDemandModelIDWithOverlay reports whether model is a compiled baseline
+// demand model ID or matches the runtime policy's dynamic demand overlay.
+func KnownDemandModelIDWithOverlay(model string, overlayNormSet map[string]struct{}, overlayPubToCanon map[string]string) bool {
+	if KnownDemandModelID(model) {
+		return true
+	}
+	if len(overlayNormSet) == 0 {
+		return false
+	}
+	_, ok := overlayNormSet[NormalizeModelKeyWithOverlay(model, overlayPubToCanon)]
+	return ok
+}
+
 // knownDemandModelSpellings holds one or more spellings per demand-eligible
 // model. Only their NormalizeModelKey values are kept.
 var knownDemandModelSpellings = []string{
@@ -131,7 +144,10 @@ var knownDemandModelSpellings = []string{
 	"anthropic/claude-sonnet-5.5",
 	"deepseek/deepseek-v4-pro-0813",
 	"deepseek/deepseek-v4.1-flash",
+	"deepseek/deepseek-v4.1-flash-1214",
 	"deepseek/deepseek-v4.1-flash-uncensored-tee",
+	"deepseek-v4.1-flash-1214-uncensored-fast",
+	"deepseek-v4.1-flash-1214-uncensored-tee",
 	"google/gemini-4-neon",
 	"gemini-4-neon",
 	"moonshotai/kimi-k3",
@@ -140,6 +156,25 @@ var knownDemandModelSpellings = []string{
 	"gpt-6.2-astra",
 	"z-ai/glm-5.2",
 	"z-ai/glm-5.3",
+	"deepseek/deepseek-v4.1-flash-1214-uncensored",
+	"openai/gpt-6.2-sol",
+	"gpt-6.2-sol",
+	"openai/gpt-6.1-sol",
+	"gpt-6.1-sol",
+	"openai/gpt-6-astra",
+	"gpt-6-astra",
+	"openai/gpt-5.6-sol",
+	"gpt-5.6-sol",
+	"anthropic/claude-sonnet-5",
+	"anthropic/claude-fable-5.1",
+	"google/gemini-4-carbon",
+	"gemini-4-carbon",
+	"google/gemini-4-argon",
+	"gemini-4-argon",
+	"x-ai/grok-4.7",
+	"xiaomi/mimo-v2.6-pro",
+	"moonshotai/kimi-k3.1-pro-highspeed",
+	"deepseek/deepseek-v4-pro",
 }
 
 var knownDemandModelKeys = func() map[string]struct{} {

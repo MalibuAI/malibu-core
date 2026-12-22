@@ -3733,8 +3733,8 @@ func TestNonStreamingBillingQuarantinesCachedPromptTokensWhenStickyProviderPrefl
 		{ProviderID: "p1", EndpointURL: p1Upstream.URL},
 		{ProviderID: "p2", EndpointURL: p2Upstream.URL},
 	})
-	registerWithEndpoint(registry, "p1", "s1", "model-a", pool.StateReady, 20000, 1, p1Upstream.URL, 20)
-	registerWithEndpoint(registry, "p2", "s2", "model-a", pool.StateReady, 20000, 2, p2Upstream.URL, 20)
+	registerWithEndpoint(registry, "p1", "s1", "model-a", pool.StateReady, 20000, 2, p1Upstream.URL, 20)
+	registerWithEndpoint(registry, "p2", "s2", "model-a", pool.StateReady, 20000, 1, p2Upstream.URL, 20)
 	p1PreflightCalls := 0
 	server := buyer.NewServer(registry, zerolog.Nop(), time.Unix(1716768000, 0),
 		buyer.WithGatewayServiceToken("operator-key"),
@@ -4345,8 +4345,8 @@ func TestChatCompletionsRoutingPreferences(t *testing.T) {
 	if defaultRoute.Code != http.StatusOK {
 		t.Fatalf("default status=%d body=%s", defaultRoute.Code, defaultRoute.Body.String())
 	}
-	if defaultRoute.Header().Get("X-MacProvider-Provider") != "slow" {
-		t.Fatalf("default provider = %q, want slow", defaultRoute.Header().Get("X-MacProvider-Provider"))
+	if defaultRoute.Header().Get("X-MacProvider-Provider") != "fast" {
+		t.Fatalf("default provider = %q, want fast", defaultRoute.Header().Get("X-MacProvider-Provider"))
 	}
 
 	fastRoute := postChat(t, server, body, http.Header{"X-MacProvider-Pref": []string{"fast"}})
@@ -5053,6 +5053,27 @@ func TestStickyAffinityDoesNotOverrideOutsideObjectiveEpsilon(t *testing.T) {
 	})
 	registerWithEndpoint(registry, "slow", "s1", "model-a", pool.StateReady, 20000, 1, slowUpstream.URL, 10)
 	registerWithEndpoint(registry, "fast", "s2", "model-a", pool.StateReady, 20000, 2, fastUpstream.URL, 100)
+	// Make "slow" win the "accurate" objective (larger params) so the seed turn
+	// legitimately establishes sticky affinity on "slow", while "fast-class"
+	// (objective="fast") must ignore that sticky affinity because 10 vs 100 tps
+	// is outside TiebreakEpsilon=0.10.
+	registry.Register(&pool.Provider{
+		ProviderID:            "slow",
+		AssignedID:            "s1",
+		ModelID:               "model-a",
+		ModelParamsB:          70,
+		RAMGB:                 64,
+		MaxContextTokens:      20000,
+		MaxConcurrency:        1,
+		SlotsFree:             1,
+		SlotsTotal:            1,
+		ThroughputTPSEstimate: 10,
+		EndpointURL:           slowUpstream.URL,
+		State:                 pool.StateReady,
+		Tier:                  pool.TierProvisional,
+		InferencePath:         pool.InferencePathHTTPForwarding,
+		AuthState:             pool.AuthBearerValidated,
+	}, nil)
 	server := buyer.NewServer(
 		registry,
 		zerolog.Nop(),
@@ -5074,8 +5095,10 @@ func TestStickyAffinityDoesNotOverrideOutsideObjectiveEpsilon(t *testing.T) {
 		"X-MacProvider-Internal-Conv": []string{"conv:sticky-epsilon"},
 		"X-MacProvider-Account":       []string{"acct_1"},
 	}
+	seedHeaders := headers.Clone()
+	seedHeaders.Set("X-MacProvider-Pref", "accurate")
 
-	rr := postChat(t, server, []byte(`{"model":"model-a","messages":[{"role":"user","content":"hello"}]}`), headers)
+	rr := postChat(t, server, []byte(`{"model":"model-a","messages":[{"role":"user","content":"hello"}]}`), seedHeaders)
 	if rr.Code != http.StatusOK {
 		t.Fatalf("seed status=%d body=%s", rr.Code, rr.Body.String())
 	}
@@ -5111,8 +5134,8 @@ func TestChatCompletionsPreflightSkipsRejectedCandidate(t *testing.T) {
 		{ProviderID: "p1", EndpointURL: rejectedUpstream.URL},
 		{ProviderID: "p2", EndpointURL: acceptedUpstream.URL},
 	})
-	registerWithEndpoint(registry, "p1", "s1", "model-a", pool.StateReady, 20000, 1, rejectedUpstream.URL, 20)
-	registerWithEndpoint(registry, "p2", "s2", "model-a", pool.StateReady, 20000, 2, acceptedUpstream.URL, 20)
+	registerWithEndpoint(registry, "p1", "s1", "model-a", pool.StateReady, 20000, 2, rejectedUpstream.URL, 20)
+	registerWithEndpoint(registry, "p2", "s2", "model-a", pool.StateReady, 20000, 1, acceptedUpstream.URL, 20)
 
 	var calls []string
 	server := buyer.NewServer(
@@ -6073,8 +6096,8 @@ func TestCircuitBreakerGenericReadyReturnDoesNotCountAsRecovery(t *testing.T) {
 
 func TestChatCompletionsWSTunneledQueueFullFallsBackToNextProvider(t *testing.T) {
 	registry := pool.NewRegistry(nil)
-	registerWithPath(registry, "p1", "s1", "model-a", pool.StateReady, 20000, 1, "", 10, pool.TierProvisional, pool.InferencePathWSTunneled)
-	registerWithPath(registry, "p2", "s2", "model-a", pool.StateReady, 20000, 2, "", 20, pool.TierProvisional, pool.InferencePathWSTunneled)
+	registerWithPath(registry, "p1", "s1", "model-a", pool.StateReady, 20000, 2, "", 20, pool.TierProvisional, pool.InferencePathWSTunneled)
+	registerWithPath(registry, "p2", "s2", "model-a", pool.StateReady, 20000, 1, "", 10, pool.TierProvisional, pool.InferencePathWSTunneled)
 	var calls []string
 	server := buyer.NewServer(
 		registry,
@@ -6117,8 +6140,8 @@ func TestChatCompletionsWSTunneledQueueFullFallsBackToNextProvider(t *testing.T)
 // stayed StateReady and could be re-selected immediately.
 func TestChatCompletionsStreamingWSTunneledQueueFullMarksProviderBusy(t *testing.T) {
 	registry := pool.NewRegistry(nil)
-	registerWithPath(registry, "p1", "s1", "model-a", pool.StateReady, 20000, 1, "", 10, pool.TierProvisional, pool.InferencePathWSTunneled)
-	registerWithPath(registry, "p2", "s2", "model-a", pool.StateReady, 20000, 2, "", 20, pool.TierProvisional, pool.InferencePathWSTunneled)
+	registerWithPath(registry, "p1", "s1", "model-a", pool.StateReady, 20000, 2, "", 20, pool.TierProvisional, pool.InferencePathWSTunneled)
+	registerWithPath(registry, "p2", "s2", "model-a", pool.StateReady, 20000, 1, "", 10, pool.TierProvisional, pool.InferencePathWSTunneled)
 	server := buyer.NewServer(
 		registry,
 		zerolog.Nop(),
@@ -6364,8 +6387,8 @@ func TestChatCompletionsWSTunneledQueueFullIncrementsExplicitRetries(t *testing.
 	reqLog, dbPath := openBuyerRequestLog(t)
 	defer reqLog.Close()
 	registry := pool.NewRegistry(nil)
-	registerWithPath(registry, "p1", "s1", "model-a", pool.StateReady, 20000, 1, "", 10, pool.TierProvisional, pool.InferencePathWSTunneled)
-	registerWithPath(registry, "p2", "s2", "model-a", pool.StateReady, 20000, 2, "", 20, pool.TierProvisional, pool.InferencePathWSTunneled)
+	registerWithPath(registry, "p1", "s1", "model-a", pool.StateReady, 20000, 2, "", 20, pool.TierProvisional, pool.InferencePathWSTunneled)
+	registerWithPath(registry, "p2", "s2", "model-a", pool.StateReady, 20000, 1, "", 10, pool.TierProvisional, pool.InferencePathWSTunneled)
 	server := buyer.NewServer(
 		registry,
 		zerolog.Nop(),

@@ -63,6 +63,10 @@ func detectLateEvents(ctx context.Context, db *sql.DB, cfg Config, window string
 	// existing old billing row is UPDATEd after lastOK. lastOK is
 	// passed as TIMESTAMPTZ (not truncated unix seconds) so
 	// sub-second precision is preserved.
+	// The ts bounds are written as `ts_utc <op> to_timestamp(n)`, which is
+	// exactly `EXTRACT(EPOCH FROM ts_utc) <op> n` but can use an index; the
+	// change-time predicate matches idx_lrc_mirror_changed_at and the dedup
+	// probe matches idx_stats_late_events_source_billing_row (migration 037).
 	workQ := `
         INSERT INTO stats_late_events (event_unix_ts, provider_id, delta_tokens, source_billing_row)
         SELECT EXTRACT(EPOCH FROM lrc.ts_utc)::BIGINT AS evt_ts,
@@ -71,8 +75,8 @@ func detectLateEvents(ctx context.Context, db *sql.DB, cfg Config, window string
                'lrc:' || lrc.id::TEXT AS src
           FROM ledger_request_credits lrc
           JOIN ` + authenticatedProvidersRelation + ` pt ON pt.provider_id = lrc.provider_id
-         WHERE EXTRACT(EPOCH FROM lrc.ts_utc) < $1
-           AND ($2 = 0 OR EXTRACT(EPOCH FROM lrc.ts_utc) >= $2)
+         WHERE lrc.ts_utc < to_timestamp($1::BIGINT)
+           AND ($2::BIGINT = 0 OR lrc.ts_utc >= to_timestamp($2::BIGINT))
            AND GREATEST(lrc.created_at_utc, COALESCE(lrc.updated_at_utc, lrc.created_at_utc)) > $3
            AND lrc.fault_flag = 'none'
            AND lrc.quarantined = FALSE

@@ -4,10 +4,13 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"maps"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/augstar/macprovider-gateway/internal/config"
 	"github.com/augstar/macprovider-gateway/internal/settlement/journal"
 	"github.com/augstar/macprovider-gateway/internal/storage"
 )
@@ -52,6 +55,12 @@ func (s *Server) trackMediaJob(requestID string) func() {
 			s.mediaMu.Unlock()
 		})
 	}
+}
+
+func (s *Server) mediaJobsInFlightSnapshot() map[string]struct{} {
+	s.mediaMu.Lock()
+	defer s.mediaMu.Unlock()
+	return maps.Clone(s.mediaInFlight)
 }
 
 func (s *Server) isMediaJobInFlight(requestID string) bool {
@@ -154,24 +163,29 @@ func (s *Server) sealMediaAdmit(accountID, requestID string) {
 var mediaRefusalTTL = 30 * time.Second
 
 type mediaRefusal struct {
-	err   *mediaBillingError
-	units int64
-	until time.Time
+	accountID string
+	code      string
+	err       *mediaBillingError
+	units     int64
+	until     time.Time
 }
 
-// mediaRefusalKey scopes a cached refusal to what it depends on: the
-// account (balance, allowance, billing mode) or the key (budget), always
+// mediaRefusalKey scopes a cached refusal to its code and what it depends on:
+// the account (balance, allowance, billing mode) or the key (budget), always
 // together with the priced model options. A balance refusal is reused only
 // for a request of at least as many units (cachedMediaRefusal), so a
 // smaller job that would fit is still asked for.
 func mediaRefusalKey(code string, req mediaBillingAdmitRequest) string {
 	price := "\x00" + req.Model + "\x00" + req.Size + "\x00" + req.Quality
 	switch code {
-	case "insufficient_balance", "allowance_exhausted", "media_billing_unsupported":
-		return "acct\x00" + req.AccountID + price
+	case "insufficient_balance", "crypto_funding_required", "allowance_exhausted", "media_billing_unsupported":
+		return "acct\x00" + code + "\x00" + req.AccountID + price
 	case "key_budget_exceeded":
 		return "key\x00" + req.AccountID + "\x00" + req.KeyID + price
 	case "media_model_unpriced":
+		if req.Kind == "video" {
+			return "price\x00" + req.AccountID + price + "\x00" + strconv.FormatInt(req.Units, 10)
+		}
 		return "price\x00" + req.AccountID + price
 	}
 	return ""
@@ -180,7 +194,7 @@ func mediaRefusalKey(code string, req mediaBillingAdmitRequest) string {
 // mediaRefusalNeedsUnits reports a refusal that depends on the size of the
 // hold (units x price), not only on the account or model.
 func mediaRefusalNeedsUnits(code string) bool {
-	return code == "insufficient_balance" || code == "allowance_exhausted" || code == "key_budget_exceeded"
+	return code == "insufficient_balance" || code == "crypto_funding_required" || code == "allowance_exhausted" || code == "key_budget_exceeded"
 }
 
 func (s *Server) rememberMediaRefusal(req mediaBillingAdmitRequest, berr *mediaBillingError) {
@@ -189,7 +203,13 @@ func (s *Server) rememberMediaRefusal(req mediaBillingAdmitRequest, berr *mediaB
 		return
 	}
 	now := time.Now()
-	s.mediaRefusals.Store(key, mediaRefusal{err: berr, units: req.Units, until: now.Add(mediaRefusalTTL)})
+	s.mediaRefusals.Store(key, mediaRefusal{
+		accountID: req.AccountID,
+		code:      berr.coordinatorCode,
+		err:       berr,
+		units:     req.Units,
+		until:     now.Add(mediaRefusalTTL),
+	})
 	// Expired entries are swept every so often, so the cache holds only
 	// refusals from the last TTL.
 	if s.mediaRefusalStores.Add(1)%256 == 0 {
@@ -202,9 +222,31 @@ func (s *Server) rememberMediaRefusal(req mediaBillingAdmitRequest, berr *mediaB
 	}
 }
 
+// clearMediaRefusals drops cached funding-related media refusals for accountID
+// when a background funding check observes positive spendable balance.
+func (s *Server) clearMediaRefusals(accountID string) {
+	if s == nil || accountID == "" {
+		return
+	}
+	s.mediaRefusals.Range(func(k, v any) bool {
+		r := v.(mediaRefusal)
+		if r.accountID == accountID && (r.code == "insufficient_balance" || r.code == "crypto_funding_required" || r.code == "allowance_exhausted") {
+			s.mediaRefusals.CompareAndDelete(k, v)
+		}
+		return true
+	})
+}
+
 // cachedMediaRefusal returns a still-valid refusal for this admit.
 func (s *Server) cachedMediaRefusal(req mediaBillingAdmitRequest) *mediaBillingError {
-	for _, code := range []string{"insufficient_balance", "key_budget_exceeded", "media_model_unpriced"} {
+	for _, code := range []string{
+		"insufficient_balance",
+		"crypto_funding_required",
+		"allowance_exhausted",
+		"media_billing_unsupported",
+		"key_budget_exceeded",
+		"media_model_unpriced",
+	} {
 		key := mediaRefusalKey(code, req)
 		v, ok := s.mediaRefusals.Load(key)
 		if !ok {
@@ -228,7 +270,7 @@ func (s *Server) cachedMediaRefusal(req mediaBillingAdmitRequest) *mediaBillingE
 // the stored hold before any of these checks).
 func mediaAdmitRefusalIsFinal(code string) bool {
 	switch code {
-	case "insufficient_balance", "key_budget_exceeded", "model_not_allowed_for_key", "allowance_exhausted",
+	case "insufficient_balance", "crypto_funding_required", "key_budget_exceeded", "model_not_allowed_for_key", "allowance_exhausted",
 		"media_model_unpriced", "media_billing_unsupported", "invalid_request", "invalid_request_body":
 		return true
 	}
@@ -247,13 +289,18 @@ func mediaCloseAnswerIsFinal(code string) bool {
 
 // mediaKindAbandonsOnRecovery reports a media kind whose job lives inside
 // one HTTP request, so an unsealed admit record with no live job means the
-// job is over and its hold can only be refunded. Synchronous images are.
+// job is over and its hold can only be refunded. Synchronous images are, and
+// so are speech and transcription jobs and realtime session segments.
 // Video (media_videos.go) has its own recovery: its admit record is only
 // refunded when no job row exists (redriveVideoAdmitEffect). Any other
 // async kind must define its own recovery before its records are
 // re-driven.
 func mediaKindAbandonsOnRecovery(kind string) bool {
-	return kind == "image"
+	switch kind {
+	case "image", config.AudioKindSpeech, config.AudioKindTranscription, config.AudioKindRealtime:
+		return true
+	}
+	return false
 }
 
 // videoJobRecorded reports whether a video admit reached its job row. The

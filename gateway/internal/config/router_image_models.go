@@ -31,6 +31,19 @@ type RouterBackendImageModelConfig struct {
 	Edits bool `yaml:"edits,omitempty" json:"edits,omitempty"`
 	// TimeoutSeconds bounds one upstream generation (default 120, max 600).
 	TimeoutSeconds int `yaml:"timeout_s,omitempty" json:"timeout_s,omitempty"`
+	// AllowedAccounts, when non-empty, restricts discovery and invocation of
+	// this model strictly to the listed account IDs. Empty allows any account.
+	AllowedAccounts []string `yaml:"allowed_accounts,omitempty" json:"allowed_accounts,omitempty"`
+}
+
+// IsRestricted reports whether the model is restricted to specific accounts.
+func (m RouterBackendImageModelConfig) IsRestricted() bool {
+	return len(m.AllowedAccounts) > 0
+}
+
+// AllowsAccount reports whether accountID is permitted to discover and call this model.
+func (m RouterBackendImageModelConfig) AllowsAccount(accountID string) bool {
+	return allowsMediaAccount(m.AllowedAccounts, accountID)
 }
 
 // MaxImageModelImages mirrors the coordinator's MaxMediaImagesPerRequest.
@@ -100,8 +113,8 @@ func ValidateRouterBackendImageModels(rb RouterBackendConfig) error {
 	for i, m := range rb.ImageModels {
 		field := fmt.Sprintf("router_backend.image_models[%d]", i)
 		id := strings.TrimSpace(m.ID)
-		if id == "" || id != strings.ToLower(id) || strings.EqualFold(id, "default") || IsPoolModelID(id) {
-			return fmt.Errorf("%s.id must be a lowercase model id", field)
+		if id == "" || id != m.ID || id != strings.ToLower(id) || strings.EqualFold(id, "default") || IsPoolModelID(id) {
+			return fmt.Errorf("%s.id must be a lowercase trimmed model id", field)
 		}
 		if strings.TrimSpace(m.UpstreamID) == "" {
 			return fmt.Errorf("%s.upstream_id must be set", field)
@@ -142,6 +155,48 @@ func ValidateRouterBackendImageModels(rb RouterBackendConfig) error {
 		if m.TimeoutSeconds < 0 || m.TimeoutSeconds > MaxImageModelTimeoutSeconds {
 			return fmt.Errorf("%s.timeout_s must be in [0, %d]", field, MaxImageModelTimeoutSeconds)
 		}
+		if err := validateMediaAllowedAccounts(m.AllowedAccounts, field+".allowed_accounts"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+const (
+	maxMediaAllowedAccounts     = 64
+	maxMediaAllowedAccountBytes = 256
+)
+
+func allowsMediaAccount(allowed []string, accountID string) bool {
+	if len(allowed) == 0 {
+		return true
+	}
+	accountID = strings.TrimSpace(accountID)
+	if accountID == "" {
+		return false
+	}
+	for _, a := range allowed {
+		if strings.TrimSpace(a) == accountID {
+			return true
+		}
+	}
+	return false
+}
+
+func validateMediaAllowedAccounts(list []string, field string) error {
+	if len(list) > maxMediaAllowedAccounts {
+		return fmt.Errorf("%s must list at most %d accounts", field, maxMediaAllowedAccounts)
+	}
+	seen := make(map[string]bool, len(list))
+	for _, raw := range list {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" || len(trimmed) > maxMediaAllowedAccountBytes || trimmed != raw || strings.ContainsAny(trimmed, " \t\r\n") {
+			return fmt.Errorf("%s entries must be trimmed, non-empty account ids without whitespace", field)
+		}
+		if seen[trimmed] {
+			return fmt.Errorf("%s: duplicate account %q", field, trimmed)
+		}
+		seen[trimmed] = true
 	}
 	return nil
 }

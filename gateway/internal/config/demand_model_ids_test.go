@@ -18,9 +18,15 @@ func TestKnownDemandModelIDMatchesCatalogSpellings(t *testing.T) {
 		"glm-5.3-flash", "ZAI-ORG/GLM-5.3-Flash", "google/gemma-4-26b-a4b-it", "google-gemma-4-26b-a4b-it",
 		"openai/gpt-6.2-astra", "gpt-6.2-astra", "anthropic/claude-opus-5.5", "anthropic/claude-sonnet-5.5",
 		"anthropic/claude-fable-5.2", "google/gemini-4-neon", "gemini-4-neon", "z-ai/glm-5.3", "z-ai/glm-5.2",
-		"moonshotai/kimi-k3", "deepseek/deepseek-v4.1-flash", "deepseek/deepseek-v4-pro-0813",
-		"moonshotai/kimi-k3.1-pro", "deepseek/deepseek-v4.1-flash-uncensored-tee",
+		"moonshotai/kimi-k3", "deepseek/deepseek-v4.1-flash", "deepseek/deepseek-v4.1-flash-1214", "deepseek-v4.1-flash-1214", "deepseek/deepseek-v4-pro-0813",
+		"moonshotai/kimi-k3.1-pro", "deepseek/deepseek-v4.1-flash-uncensored-tee", "deepseek-v4.1-flash-1214-uncensored-fast", "deepseek-v4.1-flash-1214-uncensored-tee",
 		"Qwen/Qwen3-8B", "Qwen/Qwen3-14B", "qwen/qwen3-14b", "Qwen/Qwen3-32B-FP8", "qwen3-32b-fp8",
+		"deepseek/deepseek-v4.1-flash-1214-uncensored", "deepseek-v4.1-flash-1214-uncensored",
+		"openai/gpt-6.2-sol", "gpt-6.2-sol", "openai/gpt-6.1-sol", "gpt-6.1-sol",
+		"openai/gpt-6-astra", "gpt-6-astra", "openai/gpt-5.6-sol", "gpt-5.6-sol",
+		"anthropic/claude-sonnet-5", "anthropic/claude-fable-5.1",
+		"google/gemini-4-carbon", "gemini-4-carbon", "google/gemini-4-argon", "gemini-4-argon",
+		"x-ai/grok-4.7", "xiaomi/mimo-v2.6-pro", "moonshotai/kimi-k3.1-pro-highspeed", "deepseek/deepseek-v4-pro",
 		"llama", "test-model",
 	} {
 		if !KnownDemandModelID(model) {

@@ -1,0 +1,21 @@
+id = "google/gemini-4-carbon"
+public_id = "gemini-4-carbon"
+display_name = "Gemini 4 Carbon"
+owned_by = "google"
+created = 1797342632
+aliases = ["gemini-4-carbon"]
+context_window = 1000000
+max_output_tokens = 65536
+trust_tier = "routed"
+uncensored = false
+status = "active"
+
+[capabilities]
+vision = true
+tools = true
+custom_tools = false
+reasoning = true
+supported_reasoning_efforts = ["low", "medium", "high"]
+reasoning_effort_map = {}
+reasoning_field = "reasoning_content"
+response_format = true

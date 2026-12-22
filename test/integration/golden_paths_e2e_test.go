@@ -10,8 +10,10 @@ import (
 	"io"
 	"math/big"
 	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -440,6 +442,156 @@ func TestGoldenPath_BillingSettlement_SeededDB(t *testing.T) {
 	if status != http.StatusServiceUnavailable || !strings.Contains(string(body), "deposits_closed") {
 		t.Fatalf("POST /v1/balance/deposit-intent status=%d body=%s, want 503 deposits_closed", status, string(body))
 	}
+
+	// Routed admit with clamp_output_tokens clamps an over-budget max_output_tokens_bound to available balance (#268).
+	_, _, clampAcctBody := s.jsonRequest(http.MethodPost, "/v1/balance/account", nil, "")
+	var clampAcct struct {
+		AccountID string `json:"account_id"`
+	}
+	if json.Unmarshal(clampAcctBody, &clampAcct) != nil || clampAcct.AccountID == "" {
+		t.Fatalf("create clamp account: %s", string(clampAcctBody))
+	}
+	if _, err := coord.Exec(`INSERT INTO prepaid_balances (account_id, paid_credits) VALUES (?, 100000)`, clampAcct.AccountID); err != nil {
+		t.Fatalf("seed clamp account: %v", err)
+	}
+	postRB := func(path, payload string, wantCode int) []byte {
+		req, _ := http.NewRequest(http.MethodPost, s.coordProvURL+path, strings.NewReader(payload))
+		req.Header.Set("Authorization", "Bearer "+s.serviceToken)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		raw, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != wantCode {
+			t.Fatalf("%s status=%d want %d body=%s", path, resp.StatusCode, wantCode, raw)
+		}
+		return raw
+	}
+	// Refused unclamped admit rolls back without inserting a hold, leaving request_id free for clamped retry.
+	postRB("/internal/routed-billing/admit", fmt.Sprintf(`{"account_id":%q,"request_id":"00000000-0000-4000-8000-000000009098","model":%q,"funding":"prepaid","max_prompt_tokens_bound":100,"max_output_tokens_bound":8000000}`, clampAcct.AccountID, settlementFixtureModelID), http.StatusPaymentRequired)
+	var clampAdm struct {
+		HoldID          string `json:"hold_id"`
+		MaxOutputTokens int64  `json:"max_output_tokens"`
+		BoundCredits    int64  `json:"bound_credits"`
+	}
+	if err := json.Unmarshal(postRB("/internal/routed-billing/admit", fmt.Sprintf(`{"account_id":%q,"request_id":"00000000-0000-4000-8000-000000009098","model":%q,"funding":"prepaid","max_prompt_tokens_bound":100,"max_output_tokens_bound":8000000,"clamp_output_tokens":true}`, clampAcct.AccountID, settlementFixtureModelID), http.StatusOK), &clampAdm); err != nil {
+		t.Fatalf("unmarshal clamped E2E admit: %v", err)
+	}
+	if clampAdm.MaxOutputTokens < 64 || clampAdm.MaxOutputTokens >= 8_000_000 || clampAdm.BoundCredits <= 0 || clampAdm.BoundCredits > 100_000 {
+		t.Fatalf("unexpected clamped E2E admit: %+v", clampAdm)
+	}
+	postRB("/internal/routed-billing/close", fmt.Sprintf(`{"hold_id":%q,"settle_reason":"cancelled"}`, clampAdm.HoldID), http.StatusOK)
+
+	// Verify real Coordinator accepts all gateway pre-dispatch cancel settle_reason values at zero credits.
+	for i, reason := range []string{"admit_retry_ambiguous", "invalid_clamped_admit", "clamped_rebuild_failed"} {
+		reqID := fmt.Sprintf("00000000-0000-4000-8000-0000000091%02d", i)
+		holdID := fmt.Sprintf("rh_e2e_reason_0000%d", i)
+		postRB("/internal/routed-billing/admit", fmt.Sprintf(`{"hold_id":%q,"account_id":%q,"request_id":%q,"model":%q,"funding":"prepaid","max_prompt_tokens_bound":100,"max_output_tokens_bound":8000000,"clamp_output_tokens":true}`, holdID, clampAcct.AccountID, reqID, settlementFixtureModelID), http.StatusOK)
+		var cancelResp struct {
+			GrossCredits int64  `json:"gross_credits"`
+			SettleReason string `json:"settle_reason"`
+		}
+		if err := json.Unmarshal(postRB("/internal/routed-billing/close", fmt.Sprintf(`{"hold_id":%q,"settle_reason":%q}`, holdID, reason), http.StatusOK), &cancelResp); err != nil {
+			t.Fatalf("unmarshal close for %s: %v", reason, err)
+		}
+		if cancelResp.GrossCredits != 0 || cancelResp.SettleReason != reason {
+			t.Fatalf("cancel close(%s) expected gross_credits=0 settle_reason=%s, got %+v", reason, reason, cancelResp)
+		}
+	}
+
+	t.Run("GatewayRoutedClampRetry", func(t *testing.T) {
+		var seenMaxTokens atomic.Int64
+		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			raw, _ := io.ReadAll(r.Body)
+			var payload struct {
+				MaxCompletionTokens int64 `json:"max_completion_tokens"`
+			}
+			_ = json.Unmarshal(raw, &payload)
+			seenMaxTokens.Store(payload.MaxCompletionTokens)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, `{"id":"chatcmpl-clamp-e2e","object":"chat.completion","created":1700000000,"model":"openai/gpt-6.2-astra","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":12,"total_tokens":22}}`)
+		}))
+		defer upstream.Close()
+
+		sgw := newScenario(t, scenarioOpts{
+			seedAccount:               true,
+			settlementReceiptProvider: true,
+			settlementEnforceMode:     true,
+			gatewayConfig: func(_ *scenario, cfg map[string]any) {
+				cfg["router_backend"] = map[string]any{
+					"enabled":                   true,
+					"base_url":                  upstream.URL,
+					"api_key":                   "routed-clamp-e2e-key",
+					"timeout_s":                 30,
+					"max_concurrency":           4,
+					"per_model_concurrency":     2,
+					"cache_key_secret":          "integration-cache-secret",
+					"breaker_failure_threshold": 3,
+					"breaker_cooldown_s":        30,
+					"models": []any{map[string]any{
+						"id":                "openai/gpt-6.2-astra",
+						"upstream_id":       "openai/gpt-6.2-astra",
+						"owned_by":          "OpenAI",
+						"context_window":    262144,
+						"max_output_tokens": 131072,
+					}},
+				}
+			},
+		})
+		defer sgw.shutdown()
+
+		st, _, acctRaw := sgw.jsonRequest(http.MethodPost, "/v1/balance/account", nil, "")
+		var acct struct {
+			APIKey    string `json:"api_key"`
+			AccountID string `json:"account_id"`
+		}
+		if st != http.StatusCreated || json.Unmarshal(acctRaw, &acct) != nil || acct.AccountID == "" {
+			t.Fatalf("create gateway clamp account status=%d body=%s", st, string(acctRaw))
+		}
+		db := sgw.openCoordDB()
+		defer db.Close()
+		for attempt := 0; ; attempt++ {
+			_, err := db.Exec(`INSERT INTO prepaid_balances (account_id, paid_credits) VALUES (?, 100000)`, acct.AccountID)
+			if err == nil {
+				break
+			}
+			if attempt == 40 || !strings.Contains(err.Error(), "locked") {
+				t.Fatalf("seed gateway clamp account: %v", err)
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+
+		hdr := map[string]string{
+			"Authorization": "Bearer " + acct.APIKey,
+			"X-Request-ID":  "00000000-0000-4000-8000-000000009097",
+		}
+		chatSt, _, chatBody := sgw.chatRequest(hdr, `{"model":"openai/gpt-6.2-astra","stream":false,"messages":[{"role":"user","content":"gateway-clamp-retry"}]}`)
+		if chatSt != http.StatusOK {
+			t.Fatalf("gateway routed clamp request status=%d body=%s", chatSt, string(chatBody))
+		}
+		gotMaxTok := seenMaxTokens.Load()
+		if gotMaxTok < 64 || gotMaxTok >= 131_072 {
+			t.Fatalf("upstream expected clamped max_completion_tokens in [64, 131072), got %d", gotMaxTok)
+		}
+
+		var holdMaxTok, holdBound int64
+		var holdStatus string
+		if err := db.QueryRow(`SELECT max_output_tokens, bound_credits, status FROM routed_holds WHERE account_id = ?`, acct.AccountID).Scan(&holdMaxTok, &holdBound, &holdStatus); err != nil {
+			t.Fatalf("query routed_holds: %v", err)
+		}
+		if holdStatus != "closed" || holdMaxTok != gotMaxTok || holdBound <= 0 || holdBound > 100_000 {
+			t.Fatalf("unexpected routed_holds state status=%q max_output_tokens=%d bound_credits=%d want max=%d", holdStatus, holdMaxTok, holdBound, gotMaxTok)
+		}
+		var grossCredits int64
+		if err := db.QueryRow(`SELECT gross_credits FROM routed_billing_charges WHERE account_id = ?`, acct.AccountID).Scan(&grossCredits); err != nil {
+			t.Fatalf("query routed_billing_charges: %v", err)
+		}
+		if grossCredits <= 0 || grossCredits > holdBound {
+			t.Fatalf("unexpected routed_billing_charges gross_credits=%d bound=%d", grossCredits, holdBound)
+		}
+	})
 }
 
 // TestGoldenPath_ProviderPayouts_SeededDB verifies the provider-payouts golden
@@ -555,10 +707,10 @@ func TestGoldenPath_SellerLedger_SeededDB(t *testing.T) {
 	}
 	runQ(true, `INSERT INTO prepaid_balances (account_id, paid_credits) VALUES (?, 15000000)`, buyer.AccountID)
 	runQ(true, `INSERT INTO prepaid_payments (payer, nonce, account_id, pay_to, amount_credits, from_block, valid_before, status, tx_hash, created_at_utc, checked_at_utc) VALUES (?, '0xne', ?, ?, 15000000, 1, 9999999999, 'credited', ?, ?, ?)`, a("b"), buyer.AccountID, a("9"), "0x"+strings.Repeat("e", 64), ts, ts)
-	callC := func(p, pl string, w int) []byte {
+	callAs := func(method, tok, p, pl string, w int) []byte {
 		t.Helper()
-		req, _ := http.NewRequest(http.MethodPost, s.coordProvURL+p, strings.NewReader(pl))
-		req.Header.Set("Authorization", "Bearer "+s.serviceToken)
+		req, _ := http.NewRequest(method, s.coordProvURL+p, strings.NewReader(pl))
+		req.Header.Set("Authorization", "Bearer "+tok)
 		req.Header.Set("Content-Type", "application/json")
 		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
@@ -570,6 +722,17 @@ func TestGoldenPath_SellerLedger_SeededDB(t *testing.T) {
 			t.Fatalf("%s: %d!=%d %s", p, resp.StatusCode, w, raw)
 		}
 		return raw
+	}
+	callC := func(p, pl string, w int) []byte {
+		t.Helper()
+		return callAs(http.MethodPost, s.serviceToken, p, pl, w)
+	}
+	// SPEC-005 Appendix H.1: only the operator key sets a track; a partner holds nothing.
+	trackPL := fmt.Sprintf(`{"seller_account_id":%q,"track":"partner","reason":"e2e partner"}`, sa)
+	callC("/internal/seller-ledger/track", trackPL, http.StatusUnauthorized)
+	callAs(http.MethodPost, s.operatorKey, "/internal/seller-ledger/track", trackPL, http.StatusOK)
+	if raw := callAs(http.MethodGet, s.serviceToken, "/internal/seller-ledger/accounts", "", http.StatusOK); !strings.Contains(string(raw), fmt.Sprintf(`{"seller_account_id":%q,"track":"partner","trust_level":null,"frozen":false}`, sa)) {
+		t.Fatalf("accounts %s", raw)
 	}
 	var res struct {
 		HoldID              string `json:"hold_id"`
@@ -593,4 +756,171 @@ func TestGoldenPath_SellerLedger_SeededDB(t *testing.T) {
 	runQ(false, `DELETE FROM seller_earnings WHERE offer_id='off_e2e_1'`)
 	runQ(false, insP+`('sp2',?,?,?,1000000,10,'queued','sponsored','',-1,?,?)`, sa, wAddr, a("9"), ts, ts)
 	runQ(false, insP+`('sp3','s2',?,?,1000000,10,'submitted','sponsored',?,5,?,?)`, a("7"), a("9"), "0x"+strings.Repeat("2", 64), ts, ts)
+}
+
+// TestGoldenPath_UnlimitedPlan_SeededDB verifies the Unlimited Plan against a
+// seeded Coordinator DB: the $25 fee is consumed from crypto USDC into the
+// append-only plan_fee_charges ledger, a $0-balance subscriber is admitted
+// for the covered model at zero cost, a seller-served Unlimited close pays
+// no seller, other variants still need a balance, and usage is reported.
+func TestGoldenPath_UnlimitedPlan_SeededDB(t *testing.T) {
+	s := newScenario(t, scenarioOpts{
+		seedAccount: true, settlementReceiptProvider: true, settlementEnforceMode: true,
+		coordinatorConfig: func(_ *scenario, m map[string]any) {
+			// A 10k-unit daily allowance so one close crosses into the slow lane.
+			m["unlimited_plan"] = map[string]any{
+				"sales_enabled": true, "model": "deepseek/deepseek-v4.1-flash-1214",
+				"fair_use_units_per_period": 0, "fair_use_units_per_day": 10_000,
+				"slow_lane_start_units_per_hour": 100_000, "fair_use_cached_weight_ppm": 5_000,
+			}
+		},
+	})
+	defer s.shutdown()
+	coord := s.openCoordDB()
+	defer coord.Close()
+	st, _, body := s.jsonRequest(http.MethodPost, "/v1/balance/account", nil, "")
+	var buyer struct {
+		AccountID string `json:"account_id"`
+	}
+	if st != http.StatusCreated || json.Unmarshal(body, &buyer) != nil {
+		t.Fatalf("buyer %d %s", st, body)
+	}
+	ts := "2026-12-01T00:00:00Z"
+	mustExec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := coord.Exec(q, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// 29000000 = billing.UnlimitedPriceCredits (one seat); keep in step when the price changes.
+	mustExec(`INSERT INTO prepaid_balances (account_id, paid_credits) VALUES (?, 29000000)`, buyer.AccountID)
+	mustExec(`INSERT INTO prepaid_payments (payer, nonce, account_id, pay_to, amount_credits, from_block, valid_before, status, tx_hash, created_at_utc, checked_at_utc) VALUES (?, '0xnu', ?, ?, 29000000, 1, 9999999999, 'credited', ?, ?, ?)`,
+		"0x"+strings.Repeat("b", 40), buyer.AccountID, "0x"+strings.Repeat("9", 40), "0x"+strings.Repeat("d", 64), ts, ts)
+
+	call := func(base, method, path, payload string, headers map[string]string, want int) []byte {
+		t.Helper()
+		req, _ := http.NewRequest(method, base+path, strings.NewReader(payload))
+		req.Header.Set("Authorization", "Bearer "+s.serviceToken)
+		req.Header.Set("Content-Type", "application/json")
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		raw, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != want {
+			t.Fatalf("%s %s: %d != %d %s", method, path, resp.StatusCode, want, raw)
+		}
+		return raw
+	}
+	acct := map[string]string{"X-MacProvider-Affiliate-Account-ID": buyer.AccountID, "Idempotency-Key": "e2e-unl-1"}
+
+	var catalog struct {
+		Unlimited struct {
+			BillingMode  string `json:"billing_mode"`
+			PriceCredits int64  `json:"price_credits"`
+			SalesEnabled bool   `json:"sales_enabled"`
+		} `json:"unlimited"`
+	}
+	_ = json.Unmarshal(call(s.coordBuyerURL, http.MethodGet, "/internal/plans/catalog", "", nil, http.StatusOK), &catalog)
+	if catalog.Unlimited.BillingMode != "subscription_fee" || catalog.Unlimited.PriceCredits != 29_000_000 || !catalog.Unlimited.SalesEnabled {
+		t.Fatalf("catalog %+v", catalog)
+	}
+	call(s.coordBuyerURL, http.MethodPost, "/internal/plans/subscribe", `{"tier":"unlimited","auto_renew":true}`, acct, http.StatusBadRequest)
+	type unl struct {
+		Unlimited struct {
+			Active               bool  `json:"active"`
+			Agents               int   `json:"agents"`
+			SlowLane             bool  `json:"slow_lane"`
+			Requests             int64 `json:"requests"`
+			FairUseUnits24h      int64 `json:"fair_use_units_24h"`
+			FairUseUnitsPerDay   int64 `json:"fair_use_units_per_day"`
+			FairUseDailyExceeded bool  `json:"fair_use_daily_exceeded"`
+		} `json:"unlimited"`
+	}
+	var me unl
+	_ = json.Unmarshal(call(s.coordBuyerURL, http.MethodPost, "/internal/plans/subscribe", `{"tier":"unlimited"}`, acct, http.StatusOK), &me)
+	if !me.Unlimited.Active || me.Unlimited.Agents != 1 {
+		t.Fatalf("subscribe %+v", me)
+	}
+	// An idempotent retry charges nothing more.
+	call(s.coordBuyerURL, http.MethodPost, "/internal/plans/subscribe", `{"tier":"unlimited"}`, acct, http.StatusOK)
+	var fees int
+	if err := coord.QueryRow(`SELECT COUNT(*) FROM plan_fee_charges WHERE account_id = ?`, buyer.AccountID).Scan(&fees); err != nil || fees != 1 {
+		t.Fatalf("plan_fee_charges rows=%d err=%v", fees, err)
+	}
+	if _, err := coord.Exec(`UPDATE plan_fee_charges SET price_credits = 1 WHERE account_id = ?`, buyer.AccountID); err == nil {
+		t.Fatal("plan_fee_charges must be append-only")
+	}
+
+	admit := func(reqID, model string, want int) []byte {
+		t.Helper()
+		return call(s.coordProvURL, http.MethodPost, "/internal/routed-billing/admit",
+			fmt.Sprintf(`{"account_id":%q,"request_id":%q,"model":%q,"funding":"auto","max_prompt_tokens_bound":200000,"max_output_tokens_bound":50000}`, buyer.AccountID, reqID, model), nil, want)
+	}
+	// The fee left a $0 balance, so other variants are refused.
+	admit("00000000-0000-4000-8000-000000009201", "deepseek/deepseek-v4.1-flash-uncensored", http.StatusPaymentRequired)
+	var hold struct {
+		HoldID           string `json:"hold_id"`
+		BoundCredits     int64  `json:"bound_credits"`
+		UnlimitedApplied bool   `json:"unlimited_applied"`
+	}
+	_ = json.Unmarshal(admit("00000000-0000-4000-8000-000000009202", "deepseek/deepseek-v4.1-flash-1214", http.StatusOK), &hold)
+	if !hold.UnlimitedApplied || hold.BoundCredits != 0 {
+		t.Fatalf("unlimited admit %+v", hold)
+	}
+	var charge struct {
+		GrossCredits        int64 `json:"gross_credits"`
+		SellerEarnedCredits int64 `json:"seller_earned_credits"`
+	}
+	_ = json.Unmarshal(call(s.coordProvURL, http.MethodPost, "/internal/routed-billing/close",
+		fmt.Sprintf(`{"hold_id":%q,"prompt_tokens":100000,"cached_prompt_tokens":60000,"completion_tokens":4000,"settle_reason":"completed","supplier_offer_id":"off_e2e_unl","seller_account_id":"acct-e2e-unl-s","seller_payout_address":%q,"seller_earned_credits":1000000}`, hold.HoldID, "0x"+strings.Repeat("7", 40)),
+		nil, http.StatusOK), &charge)
+	if charge.GrossCredits != 0 || charge.SellerEarnedCredits != 0 {
+		t.Fatalf("unlimited close %+v", charge)
+	}
+	var chargeUnlimited, chargeGross int64
+	if err := coord.QueryRow(`SELECT unlimited_applied, gross_credits FROM routed_billing_charges WHERE hold_id = ?`, hold.HoldID).Scan(&chargeUnlimited, &chargeGross); err != nil || chargeUnlimited != 1 || chargeGross != 0 {
+		t.Fatalf("routed_billing_charges unlimited_applied=%d gross=%d err=%v", chargeUnlimited, chargeGross, err)
+	}
+	var sellerRows int
+	if err := coord.QueryRow(`SELECT COUNT(*) FROM seller_earnings WHERE offer_id = 'off_e2e_unl'`).Scan(&sellerRows); err != nil || sellerRows != 0 {
+		t.Fatalf("seller_earnings rows=%d err=%v", sellerRows, err)
+	}
+	var usageUnits, hourlyUnits int64
+	if err := coord.QueryRow(`SELECT fair_use_units FROM unlimited_usage WHERE account_id = ?`, buyer.AccountID).Scan(&usageUnits); err != nil || usageUnits != 14_300 {
+		t.Fatalf("unlimited_usage units=%d err=%v", usageUnits, err)
+	}
+	if err := coord.QueryRow(`SELECT fair_use_units FROM unlimited_usage_hourly WHERE account_id = ?`, buyer.AccountID).Scan(&hourlyUnits); err != nil || hourlyUnits != 14_300 {
+		t.Fatalf("unlimited_usage_hourly units=%d err=%v", hourlyUnits, err)
+	}
+	_ = json.Unmarshal(call(s.coordBuyerURL, http.MethodGet, "/internal/plans/me", "", acct, http.StatusOK), &me)
+	if !me.Unlimited.Active || me.Unlimited.Requests != 1 || me.Unlimited.FairUseUnits24h != 14_300 || me.Unlimited.FairUseUnitsPerDay != 10_000 ||
+		!me.Unlimited.FairUseDailyExceeded || !me.Unlimited.SlowLane {
+		t.Fatalf("plans/me %+v", me)
+	}
+	// Slow lane: 4.3k units past the allowance at 100k/h is 154.8 s of pace, so
+	// the next covered admit is refused with the wait and writes no hold;
+	// it is never admitted on the paid lane.
+	var paced struct {
+		Error struct {
+			Code         string `json:"code"`
+			RetryAfterMs int64  `json:"retry_after_ms"`
+		} `json:"error"`
+	}
+	_ = json.Unmarshal(admit("00000000-0000-4000-8000-000000009203", "deepseek/deepseek-v4.1-flash-1214", http.StatusTooManyRequests), &paced)
+	if paced.Error.Code != "plan_slow_lane_paced" || paced.Error.RetryAfterMs <= 0 || paced.Error.RetryAfterMs > 155_000 {
+		t.Fatalf("slow-lane admit %+v", paced)
+	}
+	var holds int
+	if err := coord.QueryRow(`SELECT COUNT(*) FROM routed_holds WHERE account_id = ?`, buyer.AccountID).Scan(&holds); err != nil || holds != 1 {
+		t.Fatalf("paced admit must write no hold: holds=%d err=%v", holds, err)
+	}
+	var nextAdmit int64
+	if err := coord.QueryRow(`SELECT next_admit_ms FROM unlimited_pace WHERE account_id = ?`, buyer.AccountID).Scan(&nextAdmit); err != nil || nextAdmit <= 0 {
+		t.Fatalf("unlimited_pace next_admit_ms=%d err=%v", nextAdmit, err)
+	}
 }

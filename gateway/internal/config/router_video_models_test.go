@@ -79,3 +79,21 @@ func TestVideoModelsOneKeyPerBase(t *testing.T) {
 		}
 	}
 }
+
+func TestVideoModelsAllowedAccounts(t *testing.T) {
+	good := RouterBackendVideoModelConfig{
+		ID: "partner/vid", UpstreamID: "up", Sizes: []string{"1280x720"}, Seconds: []int{5},
+		AllowedAccounts: []string{"acct_partner_a"},
+	}
+	if err := ValidateRouterBackendVideoModels(RouterBackendConfig{VideoModels: []RouterBackendVideoModelConfig{good}}); err != nil {
+		t.Fatalf("valid video allowed_accounts rejected: %v", err)
+	}
+	if !good.IsRestricted() || !good.AllowsAccount("acct_partner_a") || good.AllowsAccount("acct_other") || good.AllowsAccount("") {
+		t.Fatal("video AllowsAccount mismatch")
+	}
+	bad := good
+	bad.AllowedAccounts = []string{"acct_a", "acct_a"}
+	if err := ValidateRouterBackendVideoModels(RouterBackendConfig{VideoModels: []RouterBackendVideoModelConfig{bad}}); err == nil {
+		t.Fatal("duplicate video allowed_accounts accepted")
+	}
+}

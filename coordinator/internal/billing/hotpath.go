@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
+	"github.com/augstar/macprovider-coordinator/internal/config"
 	"github.com/augstar/macprovider-coordinator/internal/modelidentity"
 	"github.com/augstar/macprovider-coordinator/internal/poolmanifest"
 	"github.com/augstar/macprovider-coordinator/internal/requestlog"
@@ -36,12 +38,19 @@ type HotPathInput struct {
 	ConversationKeyed            bool
 	// ConversationKeyWithheld marks an attempt dispatched without its
 	// conversation_key (#1998); no cached prompt tokens are creditable.
-	ConversationKeyWithheld      bool
-	ConfigSnapshotID             int64
-	RateEntry                    RateCardEntry
-	RateCard                     map[string]RateCardEntry
-	MultiplierPPM                int64
-	ProviderShareBps             int64
+	ConversationKeyWithheld bool
+	ConfigSnapshotID        int64
+	RateEntry               RateCardEntry
+	RateCard                map[string]RateCardEntry
+	MultiplierPPM           int64
+	ProviderShareBps        int64
+	// Optional hardware-class share override and long-context prefill tier
+	// schedule (SPEC-005). Empty/nil preserves the flat default split & rate.
+	HardwareClass                string
+	HardwareClassProviderShares  map[string]float64
+	LongContextPrefillTiers      []config.LongContextPrefillTier
+	PrefillMultiplierPPM         int64
+	MemberPricingApplied         bool
 	SettlementAccountScopeHash   string
 	SettlementPolicyMode         string
 	SettlementPolicyVersion      string
@@ -120,7 +129,7 @@ func IsNativeRuntimeSource(value string) bool {
 
 func IsLoopbackRuntimeSource(value string) bool {
 	switch value {
-	case "ollama_loopback", "lmstudio_loopback", "llamacpp_loopback", "openai_compatible_loopback", "mlxlm_loopback", "omlx_loopback", "tensorfold_loopback", "vllm_loopback":
+	case "ollama_loopback", "lmstudio_loopback", "llamacpp_loopback", "openai_compatible_loopback", "mlxlm_loopback", "omlx_loopback", "tensorfold_loopback", "vllm_loopback", "sglang_loopback":
 		return true
 	default:
 		return false
@@ -341,6 +350,44 @@ func (s *Store) writeHotPath(ctx context.Context, reqLogStore *requestlog.Store,
 			}
 			return s.journalHotPathSettlementAttemptOutput(ctx, conn, in, poolAttestedUsage, verifiedNVIDIALoopbackUsage)
 		}
+		rateEntry := hotPathRateEntry(in)
+		effectiveMultiplierPPM := in.MultiplierPPM
+		shareOverrides := in.HardwareClassProviderShares
+		if shareOverrides == nil {
+			shareOverrides = s.HardwareClassProviderShares()
+		}
+		hwClass := in.HardwareClass
+		if hwClass == "" {
+			switch {
+			case verifiedNVIDIALoopbackUsage:
+				hwClass = config.HardwareClassNVIDIAGPU
+			case IsNativeRuntimeSource(in.ProviderRuntimeSource):
+				hwClass = config.HardwareClassAppleSilicon
+			}
+		}
+		effectiveShareBps := ResolveProviderShareBps(in.ProviderShareBps, shareOverrides, hwClass)
+		if acctID := strings.TrimSpace(reqRow.AccountID); acctID != "" && !in.PoolManifestRoute && !poolmanifest.IsPoolModelID(in.Model) {
+			if mp, ok, err := s.memberPricingTx(ctx, conn, acctID, NormalizeModelKey(in.Model), in.TSUtc); err != nil {
+				return err
+			} else if ok {
+				if chosenRate, chosenMult, applied := applyMemberPricing(rateEntry, effectiveMultiplierPPM, mp); applied {
+					rateEntry = chosenRate
+					effectiveMultiplierPPM = chosenMult
+					in.MemberPricingApplied = true
+				}
+			}
+		}
+		prefillTiers := in.LongContextPrefillTiers
+		if len(prefillTiers) == 0 {
+			prefillTiers = s.LongContextPrefillTiers()
+		}
+		in.PrefillMultiplierPPM = globalMultiplierDenom
+		if in.PromptTokens != nil && !in.PoolManifestRoute && !poolmanifest.IsPoolModelID(in.Model) {
+			if mult := ResolveLongContextPrefillMultiplierPPM(*in.PromptTokens, prefillTiers); mult > globalMultiplierDenom {
+				in.PrefillMultiplierPPM = mult
+				rateEntry = ApplyLongContextPrefillTier(rateEntry, *in.PromptTokens, prefillTiers)
+			}
+		}
 		result := ComputeCreditsWithCache(
 			in.PromptTokens,
 			in.CachedPromptTokens,
@@ -348,9 +395,9 @@ func (s *Store) writeHotPath(ctx context.Context, reqLogStore *requestlog.Store,
 			in.EstimatedCompTokens,
 			usageFor(in.ErrorCode, in.EstimatedCompTokens),
 			in.FaultFlag,
-			hotPathRateEntry(in),
-			in.MultiplierPPM,
-			in.ProviderShareBps,
+			rateEntry,
+			effectiveMultiplierPPM,
+			effectiveShareBps,
 		)
 		now := time.Now().UTC().Format(time.RFC3339Nano)
 		if cacheQuarantineReason != "" {
@@ -394,9 +441,19 @@ func (s *Store) writeHotPath(ctx context.Context, reqLogStore *requestlog.Store,
 	return err
 }
 
+// IsVerifiedNVIDIALoopbackRuntimeSource delegates to modelidentity (ADR-002).
+func IsVerifiedNVIDIALoopbackRuntimeSource(runtimeSource string) bool {
+	return modelidentity.IsVerifiedNVIDIALoopbackRuntimeSource(runtimeSource)
+}
+
+// VerifiedNVIDIALoopbackRuntimeAllowsAlgorithm delegates to modelidentity (ADR-002).
+func VerifiedNVIDIALoopbackRuntimeAllowsAlgorithm(runtimeSource, algorithm string) bool {
+	return modelidentity.VerifiedNVIDIALoopbackRuntimeAllowsAlgorithm(runtimeSource, algorithm)
+}
+
 func verifiedNVIDIALoopbackUsageVerified(ctx context.Context, conn *sql.Conn, in HotPathInput) bool {
 	if !in.VerifiedNVIDIALoopback ||
-		in.ProviderRuntimeSource != "llamacpp_loopback" ||
+		!IsVerifiedNVIDIALoopbackRuntimeSource(in.ProviderRuntimeSource) ||
 		in.SettlementPolicyMode != RouteSnapshotModeEnforce ||
 		in.PromptTokens == nil ||
 		in.CompletionTokens == nil {
@@ -432,9 +489,9 @@ func verifiedNVIDIALoopbackUsageVerified(ctx context.Context, conn *sql.Conn, in
 	return route.RouteSnapshotMode == RouteSnapshotModeEnforce &&
 		route.PoolID == "" &&
 		route.RuntimeSource == "" &&
-		route.ExpectedCatalogModelHashAlgorithm == modelidentity.GGUFFileV1 &&
+		VerifiedNVIDIALoopbackRuntimeAllowsAlgorithm(in.ProviderRuntimeSource, route.ExpectedCatalogModelHashAlgorithm) &&
 		route.ArtifactID != "" &&
-		route.ArtifactHashAlgorithm == modelidentity.GGUFFileV1 &&
+		route.ArtifactHashAlgorithm == route.ExpectedCatalogModelHashAlgorithm &&
 		route.ArtifactFeedSHA256 != "" &&
 		route.ArtifactFeedSignerKeyID != "" &&
 		route.ArtifactCandidateCatalogSHA256 != ""
@@ -658,6 +715,14 @@ type sqlExecutor interface {
 }
 
 func insertRequestCreditTx(ctx context.Context, db sqlExecutor, in HotPathInput, result BilledRow, source, now string, quarantined bool, quarantineReason string) (int64, error) {
+	var cacheHitRate any
+	if in.MemberPricingApplied {
+		cacheHitRate = result.PromptCacheHitRatePerMtok
+	}
+	prefillMultPPM := in.PrefillMultiplierPPM
+	if prefillMultPPM < globalMultiplierDenom {
+		prefillMultPPM = globalMultiplierDenom
+	}
 	res, err := db.ExecContext(ctx, `
 INSERT INTO ledger_request_credits (
     request_id, attempt_n, provider_id, provider_assigned_id, ts_utc, model,
@@ -668,8 +733,9 @@ INSERT INTO ledger_request_credits (
     fault_flag, settlement_account_scope_hash, settlement_policy_mode,
     settlement_policy_version, recovery_source, created_at_utc, quarantined,
     quarantine_reason, requested_privacy_mode, effective_privacy_outcome,
-    positive_verification_excluded, rewards_excluded
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    positive_verification_excluded, rewards_excluded,
+    member_pricing_applied, prompt_cache_hit_rate_per_mtok, prefill_multiplier_ppm
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		in.RequestID,
 		in.AttemptN,
 		in.ProviderID,
@@ -703,6 +769,9 @@ INSERT INTO ledger_request_credits (
 		privacyOutcomeOrPlaintext(in.EffectivePrivacyOutcome),
 		boolInt(in.PositiveVerificationExcluded),
 		boolInt(in.RewardsExcluded),
+		boolInt(in.MemberPricingApplied),
+		cacheHitRate,
+		prefillMultPPM,
 	)
 	if err != nil {
 		return 0, err

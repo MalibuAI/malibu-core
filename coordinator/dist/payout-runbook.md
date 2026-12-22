@@ -464,3 +464,86 @@ weekly cross-check + the labeled (A–F) reads.
 Update this section with your on-call rota. The PAGE-class
 events from §3 above are wired to the on-call rotation;
 WARN-class go to a slower channel.
+
+## Seller treasury worker
+
+`payout.seller_worker.enabled` signs Base USDC seller payouts from the
+dedicated treasury (`payout.security.seller_treasury_address`) and is then
+the only writer of treasury nonces (S2S submit/fail and `self_submit`
+withdrawals are refused). It does not need `payout.enabled` (community
+provider payouts); on its own it requires two SPKI-pinned HTTPS RPCs on
+distinct hosts and refuses to start without them. A payout is marked paid
+once every RPC reports `seller_worker.min_confirmations` blocks (default 3;
+this also applies with only `payout.enabled`, which previously used 2). With
+the worker on, an `env:` `encrypted_wallet_path` must resolve or the
+coordinator refuses to start; remove the key on hosts without that wallet.
+Encrypt its key as in §1.1 + 1.2 into
+`seller_treasury_wallet_path` under a KEK that differs from the provider KEK
+(`LoadCredential=seller-treasury-wallet-kek` or
+`MACPROVIDER_SELLER_TREASURY_WALLET_KEK`). Set `seller_worker.initial_nonce`
+to the treasury's on-chain nonce before the first payout. Before enabling,
+drain or fail queued `self_submit` rows, confirm no `self_submit` row holds
+a `tx_nonce` at or above the treasury's chain nonce, and make sure every
+coordinator colour already runs the build whose seller-ledger routes refuse
+sponsored submits. Never send treasury
+transactions outside the worker or run it on a copy of the production
+database. The worker refuses to start, paging `payout_seller_nonce_mismatch`,
+while any `self_submit` row holds a treasury nonce at or above the one it
+would sign next.
+
+Rollout: deploy this build to every colour with the worker off, then turn it
+on. Older builds ignore the pause (the oldest also ignore the lease and
+reject `seller_worker.enabled` without `payout.enabled`), so do not roll a
+colour back while the worker is on. Every colour on this build may run with the
+worker enabled: each tick renews a per-treasury lease in
+`seller_worker_leases`, and only the holder persists or broadcasts (the
+submit write re-checks it). A clean shutdown releases the lease; a crashed
+holder is taken over after `3 x poll_interval` (at least 3 minutes).
+
+Operator commands run on the coordinator host as the service user, with the
+daemon's environment and the same `--config`/`--config-overlay` as its unit
+(config `env:` references must resolve; never run them as root). They act only
+on the configured treasury, never create or migrate the database, and refuse
+changes unless that database shows the worker on that treasury (a lease,
+control or worker payout row; `--force` only for a pause before the very first
+start). Each prints `db_path`, the lease holder, the
+number of unconfirmed submitted rows and the control row; check them:
+
+    sudo -u <service-user> sh -c 'set -a; . <coordinator.env>; set +a; coordinator seller-payout status --config <cfg> --config-overlay <overlay>'
+    ... seller-payout pause  --actor <you> --reason <why>
+    ... seller-payout resume --actor <you> --reason <why>
+
+A pause stops signing from the next tick (the submit write also refuses while
+paused, no restart); the worker keeps its lease, confirms in-flight rows and
+raises their alerts. Nothing pages for the pause itself or for queued payouts
+waiting behind it, so resume or hand over before you leave. Colours on an
+older build ignore the pause: keep the worker off there.
+
+After a treasury transaction sent outside the worker: pause, wait until
+`status` shows `submitted_rows: 0` or every remaining submitted row is mined
+(`payout_seller_confirm_blocked`) or released (a row persisted just before the
+pause is still broadcast), read the treasury's pending nonce on both RPCs, run
+`seller-payout raise-nonce-floor --next-nonce <n> --actor <you> --reason <why>`
+(refused unless paused; the floor only moves up), then resume. A floor set too
+high stalls the worker with `payout_seller_nonce_mismatch` and cannot be
+lowered: send 0-value self-transfers from the treasury until its pending nonce
+reaches the floor, then resume.
+
+- `payout_seller_stuck`: unconfirmed past `stuck_threshold`. If dropped, send
+  a 0-value self-transfer at the same nonce, then
+  `coordinator seller-payout release-dropped --payout-id <id> --cancel-tx
+  <hash> --reason <why>`. A fee change since signing prevents automatic
+  rebroadcast after a restart.
+- `payout_seller_tx_verification_failed` (usually a revert):
+  `coordinator seller-payout release-dropped --payout-id <id> --reason <why>`
+  (no cancel hash). The pinned verifier must prove the tx can no longer land.
+- `payout_seller_confirm_blocked` (landed, finalization refused): after
+  review, `coordinator seller-payout reconcile-self-dealing --payout-id <id>
+  --tx-hash <hash> --reason <why>`.
+- `payout_seller_nonce_mismatch`: key used outside the worker, stale
+  database, a nonce floor above the chain nonce, or another (`self_submit`)
+  row already holds the next treasury nonce. Pause the worker and reconcile
+  (nonce floor above) before resuming.
+- `payout_seller_underfunded`: top up USDC or ETH.
+- `payout_seller_backlog`: more than 1000 submitted rows; resolve parked
+  rows. Parked (mined but unfinalizable) rows no longer hold new payouts.

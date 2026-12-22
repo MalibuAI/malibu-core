@@ -180,6 +180,40 @@ func TestRegistryRejections(t *testing.T) {
 		{"verification without evidence url", func(s string) string {
 			return s + "\n[verification]\nverified_at = \"2026-12-01T00:00:00Z\"\nprobe_evidence = \"trust me\"\nclaims_sha256 = \"00\"\n"
 		}, "", "probe_evidence must be"},
+		{"serving without quantization", func(s string) string {
+			return s + "\n[serving]\nprecision_source = \"declared\"\n"
+		}, "", "[serving] requires quantization"},
+		{"serving bad quantization", func(s string) string {
+			return s + "\n[serving]\nquantization = \"fp6\"\n"
+		}, "", "serving.quantization \"fp6\""},
+		{"serving concrete without source", func(s string) string {
+			return s + "\n[serving]\nquantization = \"fp8\"\n"
+		}, "", "requires precision_source"},
+		{"serving source without concrete value", func(s string) string {
+			return s + "\n[serving]\nquantization = \"unknown\"\nprecision_source = \"declared\"\n"
+		}, "", "requires a concrete quantization"},
+		{"serving bad source", func(s string) string {
+			return s + "\n[serving]\nquantization = \"fp8\"\nprecision_source = \"measured\"\n"
+		}, "", "must be declared or published_weights"},
+		{"serving mixed without list", func(s string) string {
+			return s + "\n[serving]\nquantization = \"mixed\"\n"
+		}, "", "requires at least two"},
+		{"serving list without mixed", func(s string) string {
+			return s + "\n[serving]\nquantization = \"unknown\"\nquantizations = [\"fp8\", \"unknown\"]\n"
+		}, "", "only allowed with"},
+		{"serving mixed unsorted", func(s string) string {
+			return s + "\n[serving]\nquantization = \"mixed\"\nquantizations = [\"unknown\", \"fp8\"]\n"
+		}, "", "must be sorted"},
+		{"serving on apple silicon", func(s string) string {
+			s = strings.Replace(s, `trust_tier = "routed"`, `trust_tier = "apple_silicon"`, 1)
+			return s + "\n[serving]\nquantization = \"unknown\"\n"
+		}, "", "only for routed and tee"},
+		{"serving unknown key", func(s string) string {
+			return s + "\n[serving]\nquantization = \"unknown\"\nsupplier = \"x\"\n"
+		}, "", "unknown keys serving.supplier"},
+		{"serving base_checkpoint is not a registry key", func(s string) string {
+			return s + "\n[serving]\nquantization = \"unknown\"\nbase_checkpoint = \"Qwen/Qwen4-35B-A3B\"\n"
+		}, "", "unknown keys serving.base_checkpoint"},
 		{"verification non-UTC datetime", func(s string) string {
 			return s + "\n[verification]\nverified_at = \"2026-12-01T08:00:00+08:00\"\nprobe_evidence = \"https://github.com/MalibuAI/malibu-core/actions/runs/1\"\nclaims_sha256 = \"00\"\n"
 		}, "", "UTC RFC 3339"},
@@ -268,7 +302,7 @@ func TestArtifactsDeterministicAndDriftChecked(t *testing.T) {
 	if !reflect.DeepEqual(a1, a2) {
 		t.Fatal("artifacts are not deterministic")
 	}
-	if errs := CheckArtifacts(root, a1); len(errs) != 6 {
+	if errs := CheckArtifacts(root, a1); len(errs) != 7 {
 		t.Fatalf("missing artifacts must be reported, got %v", errs)
 	}
 	if err := WriteArtifacts(root, a1); err != nil {
@@ -546,5 +580,151 @@ func TestBuildRouterSnapshotCarriesDisableAnthropicNative(t *testing.T) {
 	}
 	if len(snap.Models) != 1 || snap.Models[0]["disable_anthropic_native"] != true {
 		t.Fatalf("snapshot must carry disable_anthropic_native: %s", out)
+	}
+}
+
+// [serving] is supplier-declared, not probe-verified: it must not change the
+// claims hash, and it is published in verified-models.json.
+func TestServingIsPublishedButNotPartOfClaims(t *testing.T) {
+	root := fixtureRoot(t)
+	reg, errs := LoadRegistry(root)
+	if len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	before := ""
+	for _, m := range reg.Models {
+		if m.ID == "acme/widget-1" {
+			before = ClaimsSHA256(m)
+		}
+	}
+	writeFile(t, root, "catalog/models/acme/widget-1.toml", validModelTOML+
+		"\n[serving]\nquantization = \"mixed\"\nquantizations = [\"fp8\", \"unknown\"]\n")
+	if errs := loadAndValidate(t, root); len(errs) != 0 {
+		t.Fatalf("mixed serving must validate: %v", errs)
+	}
+	reg, _ = LoadRegistry(root)
+	var widget Model
+	for _, m := range reg.Models {
+		if m.ID == "acme/widget-1" {
+			widget = m
+		}
+	}
+	if got := ClaimsSHA256(widget); got != before {
+		t.Fatalf("serving changed claims hash: %s != %s", got, before)
+	}
+	raw, err := BuildVerifiedModels(reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		Models []struct {
+			ID      string          `json:"id"`
+			Serving *map[string]any `json:"serving"`
+		} `json:"models"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range doc.Models {
+		switch m.ID {
+		case "acme/widget-1":
+			if m.Serving == nil {
+				t.Fatal("widget-1 serving missing from verified-models.json")
+			}
+			want := map[string]any{"quantization": "mixed", "quantizations": []any{"fp8", "unknown"}, "precision_source": "unknown"}
+			if !reflect.DeepEqual(*m.Serving, want) {
+				t.Fatalf("serving = %v, want %v", *m.Serving, want)
+			}
+		default:
+			if m.Serving != nil {
+				t.Fatalf("%s: serving must be omitted when not declared", m.ID)
+			}
+		}
+	}
+	// The gateway's /v1/models table carries the same values: the mixed list
+	// only for mixed, and no row for a model without [serving].
+	gen, err := BuildServingPrecisionGo(reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantRow := `"acme/widget-1": {Quantization: "mixed", Quantizations: []string{"fp8", "unknown"}, PrecisionSource: "unknown"},`
+	if !strings.Contains(string(gen), wantRow) {
+		t.Fatalf("generated serving table missing %s:\n%s", wantRow, gen)
+	}
+	if strings.Count(string(gen), "Quantization:") != 1 {
+		t.Fatalf("generated serving table must list only models with [serving]:\n%s", gen)
+	}
+
+	writeFile(t, root, "catalog/models/acme/widget-1.toml", validModelTOML+
+		"\n[serving]\nquantization = \"fp8\"\nprecision_source = \"published_weights\"\n")
+	if errs := loadAndValidate(t, root); len(errs) != 0 {
+		t.Fatalf("concrete serving must validate: %v", errs)
+	}
+	reg, _ = LoadRegistry(root)
+	gen, err = BuildServingPrecisionGo(reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantRow = `"acme/widget-1": {Quantization: "fp8", PrecisionSource: "published_weights"},`
+	if !strings.Contains(string(gen), wantRow) {
+		t.Fatalf("generated serving table missing %s:\n%s", wantRow, gen)
+	}
+}
+
+// TestRepositoryServingPublishedAsDocumented checks the committed feed, not a
+// fixture: every catalog model with [serving] appears in verified-models.json
+// with the same quantization, and precision_source is the TOML value or the
+// output-only default "unknown".
+func TestRepositoryServingPublishedAsDocumented(t *testing.T) {
+	root, err := findRoot(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	reg, errs := LoadRegistry(root)
+	if len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	raw, err := os.ReadFile(filepath.Join(root, "catalog", "dist", "verified-models.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var feed struct {
+		Models []struct {
+			ID      string         `json:"id"`
+			Serving map[string]any `json:"serving"`
+		} `json:"models"`
+	}
+	if err := json.Unmarshal(raw, &feed); err != nil {
+		t.Fatal(err)
+	}
+	published := map[string]map[string]any{}
+	for _, m := range feed.Models {
+		if m.Serving != nil {
+			published[m.ID] = m.Serving
+		}
+	}
+	checked := 0
+	for _, m := range reg.Models {
+		if m.Serving == nil {
+			continue
+		}
+		got, ok := published[m.ID]
+		if !ok {
+			continue // not in the verified feed (not verified yet)
+		}
+		checked++
+		if got["quantization"] != m.Serving.Quantization {
+			t.Errorf("%s: published quantization %v, TOML %q", m.ID, got["quantization"], m.Serving.Quantization)
+		}
+		want := m.Serving.PrecisionSource
+		if want == "" {
+			want = "unknown"
+		}
+		if got["precision_source"] != want {
+			t.Errorf("%s: published precision_source %v, want %q", m.ID, got["precision_source"], want)
+		}
+	}
+	if checked == 0 {
+		t.Fatal("no published [serving] entries checked")
 	}
 }

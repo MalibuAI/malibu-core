@@ -236,7 +236,7 @@ func TestRouterBackendRefusalsAndFailClosedBilling(t *testing.T) {
 	if !strings.Contains(rec402.Body.String(), `"type":"insufficient_balance"`) {
 		t.Fatalf("admit 402 type is not insufficient_balance: %s", rec402.Body.String())
 	}
-	wantBalanceMsg := "Insufficient balance. Get DeepSeek V4.1 Flash from $0.014/$0.105 per 1M (95% off DeepSeek's $0.30/$1.20 official API) on Malibu Plans (Starter $9, Builder $19, Pro $49, Max $149) at https://malibu.tech/plans - top up via card, Base USDC, or Tron USDT and keep 100% as non-expiring credits."
+	wantBalanceMsg := "Insufficient balance. Unlock uncensored and frontier models (GLM 5.3 Flash Uncensored, DeepSeek V4.1 Flash, and more) on Malibu Plans (Starter Plan $9, Builder Plan $19, Pro Plan $49, Max Plan $149) at https://malibu.tech/plans. Top up via card, Base USDC, or Tron USDT and keep 100% as non-expiring credits."
 	assertPlansErrorMessage(t, rec402.Body.String(), wantBalanceMsg)
 	assertBodyRetryable(t, rec402.Body.String(), false)
 	// SPEC-052-R006: admit carries the calling key, and the key's budget
@@ -846,6 +846,53 @@ func TestRouterBackendAuditRemediationSuite(t *testing.T) {
 	}
 	assertErrorCode(t, recReplay.Body.String(), "duplicate_request_id")
 
+	// #215: a routed request writes no quota_reservations row (the
+	// zero-token claim and its refund are gone), so the settled replay
+	// above was refused by the coordinator's routed hold for the id.
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rawDB.Close()
+	countQuotaRows := func(requestID, where string) int {
+		t.Helper()
+		var n int
+		if err := rawDB.QueryRow(`SELECT COUNT(*) FROM quota_reservations WHERE account_id = 'acct-suite' AND request_id = ? `+where, requestID).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	if n := countQuotaRows(reqUUID, ""); n != 0 {
+		t.Fatalf("routed request wrote %d quota_reservations rows, want 0", n)
+	}
+
+	// Idempotency-Key replay after the local terminal quota rows are
+	// pruned: the deterministic routed id never had a local row, and the
+	// coordinator's permanent routed hold for that request id refuses
+	// admission (routed_hold_conflict). The replay must answer 409
+	// duplicate_request_id before any upstream call and leave no local row.
+	idemBody := `{"model":"deepseek/deepseek-v4.1-flash-uncensored","messages":[{"role":"user","content":"hi"}]}`
+	idemHeaders := map[string]string{"Idempotency-Key": "idem-replay-after-prune"}
+	if rec := postChat(key, "", idemHeaders, idemBody); rec.Code != http.StatusOK {
+		t.Fatalf("first Idempotency-Key routed request status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	idemReqID := deterministicRoutedIdempotencyRequestID("acct-suite", "idem-replay-after-prune")
+	if n := countQuotaRows(idemReqID, ""); n != 0 {
+		t.Fatalf("Idempotency-Key routed request wrote %d quota_reservations rows, want 0", n)
+	}
+	if _, err := store.DeleteTerminalQuotaReservations(context.Background(), fixedNow().Add(30*24*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	hitsBeforeIdemReplay := upstreamHits.Load()
+	recIdemReplay := postChat(key, "", idemHeaders, idemBody)
+	if recIdemReplay.Code != http.StatusConflict || upstreamHits.Load() != hitsBeforeIdemReplay {
+		t.Fatalf("pruned Idempotency-Key replay expected 409 & 0 hits, got status=%d hits=%d->%d body=%s", recIdemReplay.Code, hitsBeforeIdemReplay, upstreamHits.Load(), recIdemReplay.Body.String())
+	}
+	assertErrorCode(t, recIdemReplay.Body.String(), "duplicate_request_id")
+	if n := countQuotaRows(idemReqID, ""); n != 0 {
+		t.Fatalf("pruned Idempotency-Key replay left %d local quota rows", n)
+	}
+
 	// C2: missing usage and negative usage settle with UseBound:true ("completed_without_usage"); empty choices rejected as 502.
 	for _, modeName := range []string{"missing_usage", "neg_usage"} {
 		upstreamMode.Store(modeName)
@@ -892,6 +939,15 @@ func TestRouterBackendAuditRemediationSuite(t *testing.T) {
 	}
 	defer sqlDB.Close()
 	var succCount, failCount int
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		_ = sqlDB.QueryRow(`SELECT COUNT(*) FROM demand_events WHERE terminal_result = 'success'`).Scan(&succCount)
+		_ = sqlDB.QueryRow(`SELECT COUNT(*) FROM demand_events WHERE terminal_result = 'failure' AND failure_reason = 'upstream_provider_failure'`).Scan(&failCount)
+		if (succCount > 0 && failCount > 0) || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	if err := sqlDB.QueryRow(`SELECT COUNT(*) FROM demand_events WHERE terminal_result = 'success'`).Scan(&succCount); err != nil || succCount == 0 {
 		t.Fatalf("expected >=1 demand_events success rows, got %d err=%v", succCount, err)
 	}
@@ -1562,6 +1618,7 @@ func TestRouterBackendPhaseBPerModelAndSpillover(t *testing.T) {
 	var admitMode atomic.Value
 	admitMode.Store("ok")
 	var closedMu sync.Mutex
+	admittedReqIDs := map[string]bool{}
 	var closed []routedBillingCloseRequest
 	slotHoldCh := make(chan struct{})
 	slotEnteredCh := make(chan struct{}, 2)
@@ -1595,6 +1652,16 @@ func TestRouterBackendPhaseBPerModelAndSpillover(t *testing.T) {
 			_ = json.NewDecoder(r.Body).Decode(&req)
 			if admitMode.Load().(string) == "unsupported" {
 				writeJSON(w, http.StatusForbidden, map[string]any{"error": map[string]string{"type": "permission_error", "code": "routed_model_billing_unsupported", "message": "unsupported"}})
+				return
+			}
+			// As the coordinator: routed_holds.request_id is unique, so a
+			// reused request id is refused (routed_hold_conflict).
+			closedMu.Lock()
+			reused := admittedReqIDs[req.RequestID]
+			admittedReqIDs[req.RequestID] = true
+			closedMu.Unlock()
+			if reused {
+				writeJSON(w, http.StatusConflict, map[string]any{"error": map[string]string{"type": "invalid_request_error", "code": "routed_hold_conflict", "message": "request_id already admitted"}})
 				return
 			}
 			writeJSON(w, http.StatusOK, routedBillingAdmitResponse{
@@ -1846,7 +1913,14 @@ func TestRouterBackendPhaseBPerModelAndSpillover(t *testing.T) {
 			<-holderDone
 			t.Fatalf("open sqlite: %v", err)
 		}
-		err = rawDB.QueryRow(`SELECT requested_model, served_path FROM demand_events WHERE request_id = ?`, spillReqID).Scan(&gotModel, &gotServedPath)
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			err = rawDB.QueryRow(`SELECT requested_model, served_path FROM demand_events WHERE request_id = ?`, spillReqID).Scan(&gotModel, &gotServedPath)
+			if err == nil || !errors.Is(err, sql.ErrNoRows) || time.Now().After(deadline) {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
 		_ = rawDB.Close()
 		if err != nil || gotModel != "zai-org/glm-5.3-flash-uncensored" || gotServedPath != "routed" {
 			close(slotHoldCh)
@@ -1873,7 +1947,14 @@ func TestRouterBackendPhaseBPerModelAndSpillover(t *testing.T) {
 		t.Fatalf("open sqlite: %v", err)
 	}
 	var pbModel, pbPath, pbFailure string
-	err = rawDB.QueryRow(`SELECT requested_model, served_path, failure_reason FROM demand_events WHERE request_id = ?`, pointBRec.Header().Get("X-Request-ID")).Scan(&pbModel, &pbPath, &pbFailure)
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		err = rawDB.QueryRow(`SELECT requested_model, served_path, failure_reason FROM demand_events WHERE request_id = ?`, pointBRec.Header().Get("X-Request-ID")).Scan(&pbModel, &pbPath, &pbFailure)
+		if err == nil || !errors.Is(err, sql.ErrNoRows) || time.Now().After(deadline) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	_ = rawDB.Close()
 	if err != nil || pbModel != "zai-org/glm-5.3-flash-uncensored" || pbPath != "routed" || pbFailure != "" {
 		t.Fatalf("Point B demand_events=(%q, %q, %q, err=%v), want (zai-org/glm-5.3-flash-uncensored, routed, empty failure)", pbModel, pbPath, pbFailure, err)
@@ -1889,10 +1970,14 @@ func TestRouterBackendPhaseBPerModelAndSpillover(t *testing.T) {
 		t.Fatalf("503_tier2_mismatch spilled to routed upstream (%d -> %d)", beforeTier2, hitsA.Load())
 	}
 
-	// 9. Idempotency-Key blocks spillover on Point B and dedupes deterministically on router-only models.
+	// 9. Idempotency-Key is preserved across Point B spillover (#37 P2b) with deterministic dedupe (200 first, 409 replay),
+	//    and dedupes deterministically on router-only models.
 	coordChatMode.Store("503_no_prior")
-	if rec := post(key, "", "zai-org/glm-5.3-flash-uncensored", false, map[string]string{"Idempotency-Key": "idem-no-spill"}); rec.Code != http.StatusServiceUnavailable {
-		t.Fatalf("Idempotency-Key on Point B expected 503 no spillover, got %d %s", rec.Code, rec.Body.String())
+	if rec := post(key, "", "zai-org/glm-5.3-flash-uncensored", false, map[string]string{"Idempotency-Key": "idem-spill-dedupe"}); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "from-A") {
+		t.Fatalf("first Idempotency-Key spillover on Point B expected 200 from-A, got %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := post(key, "", "zai-org/glm-5.3-flash-uncensored", false, map[string]string{"Idempotency-Key": "idem-spill-dedupe"}); rec.Code != http.StatusConflict {
+		t.Fatalf("second Idempotency-Key spillover on Point B expected 409 dedupe, got %d %s", rec.Code, rec.Body.String())
 	}
 	if rec := post(key, "", "routed/model-a", false, map[string]string{"Idempotency-Key": "idem-router-only"}); rec.Code != http.StatusOK {
 		t.Fatalf("first router-only Idempotency-Key expected 200, got %d %s", rec.Code, rec.Body.String())
@@ -3750,5 +3835,479 @@ func TestTier2DisclosureRoutedOnlyDowngradesAllDimensions(t *testing.T) {
 		if got := downgradeDisclosureStateForRouted(tc.state, tc.hasRouted, tc.hasPool); got != tc.want {
 			t.Fatalf("downgradeDisclosureStateForRouted(%q, routed=%v, pool=%v)=%q want %q", tc.state, tc.hasRouted, tc.hasPool, got, tc.want)
 		}
+	}
+}
+
+func TestRoutedBillingBalanceClampRetryAndEnforcement(t *testing.T) {
+	var (
+		mu               sync.Mutex
+		admitReqs        []routedBillingAdmitRequest
+		closeReqs        []routedBillingCloseRequest
+		upBodies         []map[string]any
+		clampMode        atomic.Value
+		firstCode        atomic.Value
+		failOnce         atomic.Bool
+		failAstraAll     atomic.Bool
+		close429Once     atomic.Bool
+		closeRetryStatus atomic.Int32
+		upstreamHit      atomic.Int64
+	)
+	clampMode.Store("clamp")
+	firstCode.Store("insufficient_balance")
+
+	failPrimary := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var decoded map[string]any
+		_ = json.Unmarshal(raw, &decoded)
+		mu.Lock()
+		upBodies = append(upBodies, decoded)
+		mu.Unlock()
+		if failAstraAll.Load() || failOnce.Swap(false) {
+			writeError(w, http.StatusBadGateway, "server_error", "bad_gateway", "primary down")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"id": "up-pri", "object": "chat.completion", "created": 1700000000, "model": "openai/gpt-6.2-astra",
+			"choices": []map[string]any{{"index": 0, "message": map[string]any{"role": "assistant", "content": "ok"}, "finish_reason": "stop"}},
+			"usage":   map[string]any{"prompt_tokens": 10, "completion_tokens": 2},
+		})
+	}))
+	t.Cleanup(failPrimary.Close)
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
+		upstreamHit.Add(1)
+		raw, _ := io.ReadAll(r.Body)
+		var decoded map[string]any
+		_ = json.Unmarshal(raw, &decoded)
+		mu.Lock()
+		upBodies = append(upBodies, decoded)
+		mu.Unlock()
+		if m, _ := decoded["model"].(string); strings.HasPrefix(m, "openai/gpt-6.2-astra") && failAstraAll.Load() {
+			writeError(w, http.StatusBadGateway, "server_error", "bad_gateway", "astra down")
+			return
+		}
+		if s, _ := decoded["stream"].(bool); s {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: {\"id\":\"up-s\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"))
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"id": "up-1", "object": "chat.completion", "created": 1700000000, "model": "openai/gpt-6.2-astra",
+			"choices": []map[string]any{{"index": 0, "message": map[string]any{"role": "assistant", "content": "ok"}, "finish_reason": "stop"}},
+			"usage":   map[string]any{"prompt_tokens": 10, "completion_tokens": 2},
+		})
+	}))
+	t.Cleanup(upstream.Close)
+
+	type legacyAdmitReq struct {
+		AccountID            string `json:"account_id"`
+		RequestID            string `json:"request_id"`
+		Model                string `json:"model"`
+		Funding              string `json:"funding"`
+		Day                  string `json:"day"`
+		MaxPromptTokensBound int64  `json:"max_prompt_tokens_bound"`
+		MaxOutputTokensBound int64  `json:"max_output_tokens_bound"`
+		KeyID                string `json:"key_id,omitempty"`
+	}
+	coord := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/poolz":
+			writeJSON(w, http.StatusOK, map[string]any{"pool": []any{}})
+		case routedBillingAdmitPath:
+			raw, _ := io.ReadAll(r.Body)
+			var req routedBillingAdmitRequest
+			_ = json.Unmarshal(raw, &req)
+			mu.Lock()
+			admitReqs = append(admitReqs, req)
+			mu.Unlock()
+			mode, _ := clampMode.Load().(string)
+			if req.Model == "openai/gpt-6.2-mini" {
+				writeJSON(w, http.StatusOK, routedBillingAdmitResponse{
+					HoldID: "rh_mini_" + req.RequestID, AccountID: req.AccountID, RequestID: req.RequestID,
+					Model: req.Model, NormalizedModel: "gpt-6.2-mini", Funding: "prepaid", Day: req.Day,
+					MaxOutputTokens: req.MaxOutputTokensBound, BoundCredits: 10_000,
+				})
+				return
+			}
+			if !req.ClampOutputTokens {
+				fc, _ := firstCode.Load().(string)
+				switch fc {
+				case "attempt1_500":
+					writeError(w, http.StatusInternalServerError, "server_error", "internal_error", "attempt1 boom")
+				case "allowance_exhausted":
+					writeError(w, http.StatusTooManyRequests, "insufficient_quota", "allowance_exhausted", "Daily stake allowance exhausted")
+				case "key_budget_exceeded":
+					writeError(w, http.StatusPaymentRequired, "insufficient_quota", "key_budget_exceeded", "Key budget exceeded")
+				default:
+					writeError(w, http.StatusPaymentRequired, "insufficient_balance", "insufficient_balance", "Insufficient prepaid balance")
+				}
+				return
+			}
+			switch mode {
+			case "old_coordinator_400":
+				dec := json.NewDecoder(bytes.NewReader(raw))
+				dec.DisallowUnknownFields()
+				if dec.Decode(new(legacyAdmitReq)) != nil {
+					writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Invalid JSON request body")
+					return
+				}
+			case "retry_500":
+				writeError(w, http.StatusInternalServerError, "server_error", "internal_error", "boom")
+			case "invalid_zero_bound":
+				writeJSON(w, http.StatusOK, routedBillingAdmitResponse{
+					HoldID: "rh_bad_zero", AccountID: req.AccountID, RequestID: req.RequestID,
+					Model: req.Model, NormalizedModel: "gpt-6.2-astra", Funding: "prepaid", Day: req.Day,
+					MaxOutputTokens: 0, BoundCredits: 100,
+				})
+			case "invalid_over_bound":
+				writeJSON(w, http.StatusOK, routedBillingAdmitResponse{
+					HoldID: "rh_bad_over", AccountID: req.AccountID, RequestID: req.RequestID,
+					Model: req.Model, NormalizedModel: "gpt-6.2-astra", Funding: "prepaid", Day: req.Day,
+					MaxOutputTokens: req.MaxOutputTokensBound + 1, BoundCredits: 100,
+				})
+			default:
+				holdID := req.HoldID
+				if holdID == "" {
+					holdID = "rh_clamped_" + req.RequestID
+				}
+				writeJSON(w, http.StatusOK, routedBillingAdmitResponse{
+					HoldID: holdID, AccountID: req.AccountID, RequestID: req.RequestID,
+					Model: req.Model, NormalizedModel: "gpt-6.2-astra", Funding: "prepaid", Day: req.Day,
+					MaxOutputTokens: 4096, BoundCredits: 500_000,
+				})
+			}
+		case routedBillingClosePath:
+			var req routedBillingCloseRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			mu.Lock()
+			closeReqs = append(closeReqs, req)
+			mu.Unlock()
+			if close429Once.Swap(false) {
+				writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "rate_limited", "slow down")
+				return
+			}
+			if st := int(closeRetryStatus.Load()); st != 0 {
+				if st == http.StatusNotFound {
+					writeError(w, st, "server_error", "routed_hold_not_found", "retry later")
+				} else {
+					writeError(w, st, "invalid_request_error", "bad_close_request", "cannot close inline")
+				}
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"gross_credits": 0})
+		default:
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		}
+	}))
+	t.Cleanup(coord.Close)
+
+	jnl, err := journal.Open(journal.Options{Dir: t.TempDir(), Fsync: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer jnl.Close()
+
+	h, st, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(c *config.Config) {
+		c.Coordinator.BuyerURL = coord.URL
+		c.Coordinator.OperatorURL = coord.URL
+		c.Features.ResponsesAPIEnabled = true
+		c.RouterBackend.Enabled = true
+		c.RouterBackend.TimeoutSeconds = 5
+		c.RouterBackend.Models = []config.RouterBackendModelConfig{
+			{
+				ID: "openai/gpt-6.2-astra", UpstreamID: "openai/gpt-6.2-astra",
+				MaxOutputTokens: 128000, ContextWindow: 400000,
+				Upstreams: []config.RouterBackendUpstreamConfig{
+					{BaseURL: failPrimary.URL, APIKey: "k1", UpstreamID: "openai/gpt-6.2-astra-pri"},
+					{BaseURL: upstream.URL, APIKey: "k2", UpstreamID: "openai/gpt-6.2-astra-bak"},
+				},
+			},
+			{
+				ID: "openai/gpt-6.2-mini", UpstreamID: "openai/gpt-6.2-mini",
+				MaxOutputTokens: 16384, ContextWindow: 128000,
+				Upstreams: []config.RouterBackendUpstreamConfig{
+					{BaseURL: upstream.URL, APIKey: "k3", UpstreamID: "openai/gpt-6.2-mini"},
+				},
+			},
+		}
+	}, WithSettlementJournal(jnl))
+	key := createAccountAndKey(t, st, cfg, "acct-clamp-gw")
+
+	postWithHeaders := func(path, body string, hdrs map[string]string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+key)
+		req.Header.Set("Content-Type", "application/json")
+		for k, v := range hdrs {
+			req.Header.Set(k, v)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+	post := func(path, body string) *httptest.ResponseRecorder {
+		return postWithHeaders(path, body, nil)
+	}
+
+	// 1. Failover leg + /v1/chat/completions omitting max_tokens clamps to 4096 on both legs.
+	failOnce.Store(true)
+	if rec := post("/v1/chat/completions", `{"model":"openai/gpt-6.2-astra","messages":[{"role":"user","content":"hi"}]}`); rec.Code != http.StatusOK {
+		t.Fatalf("chat clamped status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	// 2. /v1/responses non-stream and stream (missing usage) echo clamped max_output_tokens=4096 and settle at 4096.
+	recResp := post("/v1/responses", `{"model":"openai/gpt-6.2-astra","store":false,"input":"hi"}`)
+	if recResp.Code != http.StatusOK || !strings.Contains(recResp.Body.String(), `"max_output_tokens":4096`) {
+		t.Fatalf("responses clamped status=%d body=%s", recResp.Code, recResp.Body.String())
+	}
+	recStream := post("/v1/responses", `{"model":"openai/gpt-6.2-astra","store":false,"stream":true,"input":"hi"}`)
+	if recStream.Code != http.StatusOK || !strings.Contains(recStream.Body.String(), `"max_output_tokens":4096`) || !strings.Contains(recStream.Body.String(), `"output_tokens":4096`) {
+		t.Fatalf("responses stream clamped status=%d body=%s", recStream.Code, recStream.Body.String())
+	}
+	mu.Lock()
+	if len(admitReqs) != 6 || admitReqs[0].HoldID != "" || admitReqs[0].ClampOutputTokens ||
+		!admitReqs[1].ClampOutputTokens || !strings.HasPrefix(admitReqs[1].HoldID, "rh_") ||
+		admitReqs[0].RequestID != admitReqs[1].RequestID {
+		t.Fatalf("unexpected admit retry sequence: %+v", admitReqs)
+	}
+	for i, b := range upBodies {
+		if mct, _ := b["max_completion_tokens"].(float64); int64(mct) != 4096 {
+			t.Fatalf("upstream[%d] max_completion_tokens=%v want 4096", i, b["max_completion_tokens"])
+		}
+	}
+	lastClose := closeReqs[len(closeReqs)-1]
+	if !lastClose.UseBound || lastClose.CompletionTokens != 4096 {
+		t.Fatalf("stream missing-usage close=%+v want UseBound=true CompletionTokens=4096", lastClose)
+	}
+	mu.Unlock()
+
+	// 3. allowance_exhausted and key_budget_exceeded initial refusals also retry with ClampOutputTokens=true.
+	for _, code := range []string{"allowance_exhausted", "key_budget_exceeded"} {
+		firstCode.Store(code)
+		if rec := post("/v1/chat/completions", `{"model":"openai/gpt-6.2-astra","messages":[{"role":"user","content":"hi"}]}`); rec.Code != http.StatusOK {
+			t.Fatalf("%s clamped retry status=%d body=%s", code, rec.Code, rec.Body.String())
+		}
+	}
+	firstCode.Store("insufficient_balance")
+
+	// 4. Rolling-deploy compatibility: strict DisallowUnknownFields 400 on retry preserves 402 insufficient_balance.
+	hitsBefore := upstreamHit.Load()
+	clampMode.Store("old_coordinator_400")
+	recOld := post("/v1/chat/completions", `{"model":"openai/gpt-6.2-astra","messages":[{"role":"user","content":"hi"}]}`)
+	if recOld.Code != http.StatusPaymentRequired {
+		t.Fatalf("old coordinator 400 fallback expected 402, got %d body=%s", recOld.Code, recOld.Body.String())
+	}
+	assertErrorCode(t, recOld.Body.String(), "insufficient_balance")
+
+	// 5. Ambiguous retry 500 cancels by generated HoldID at zero credits and returns 503.
+	clampMode.Store("retry_500")
+	mu.Lock()
+	closesBefore := len(closeReqs)
+	admitBefore5 := len(admitReqs)
+	mu.Unlock()
+	rec500 := post("/v1/chat/completions", `{"model":"openai/gpt-6.2-astra","messages":[{"role":"user","content":"hi"}]}`)
+	if rec500.Code != http.StatusServiceUnavailable {
+		t.Fatalf("retry 500 expected 503, got %d body=%s", rec500.Code, rec500.Body.String())
+	}
+	mu.Lock()
+	if len(closeReqs) <= closesBefore || len(admitReqs) <= admitBefore5+1 {
+		mu.Unlock()
+		t.Fatalf("expected close and admit retry calls: closes=%d admits=%d", len(closeReqs), len(admitReqs))
+	}
+	ambigHoldID := admitReqs[len(admitReqs)-1].HoldID
+	ambig := closeReqs[len(closeReqs)-1]
+	if ambigHoldID == "" || ambig.HoldID != ambigHoldID || ambig.UseBound || ambig.SettleReason != "admit_retry_ambiguous" {
+		t.Fatalf("expected zero-credit cancel by clampHoldID %q, got %+v", ambigHoldID, ambig)
+	}
+	mu.Unlock()
+
+	// 6. Fail-closed guard: invalid clamped MaxOutputTokens (0 or > requested) closes hold at 0 and returns 503.
+	for _, mode := range []string{"invalid_zero_bound", "invalid_over_bound"} {
+		clampMode.Store(mode)
+		mu.Lock()
+		closesBefore := len(closeReqs)
+		mu.Unlock()
+		recBad := post("/v1/chat/completions", `{"model":"openai/gpt-6.2-astra","messages":[{"role":"user","content":"hi"}]}`)
+		if recBad.Code != http.StatusServiceUnavailable {
+			t.Fatalf("%s expected 503, got %d body=%s", mode, recBad.Code, recBad.Body.String())
+		}
+		assertErrorCode(t, recBad.Body.String(), "routed_billing_unavailable")
+		mu.Lock()
+		if len(closeReqs) != closesBefore+1 || closeReqs[len(closeReqs)-1].SettleReason != "invalid_clamped_admit" || closeReqs[len(closeReqs)-1].UseBound {
+			t.Fatalf("%s expected zero-credit close invalid_clamped_admit, got %+v", mode, closeReqs)
+		}
+		mu.Unlock()
+		if upstreamHit.Load() != hitsBefore {
+			t.Fatalf("%s hit upstream", mode)
+		}
+	}
+
+	// 7. Attempt 1 500 sends 0 closes and 0 journal writes; Attempt 2 500 + close 503/404 journals
+	// EffectRoutedClose by clampHoldID (skipped within grace window, safe across X-Request-ID reuse),
+	// while empty RoutedHoldID still quarantines.
+	firstCode.Store("attempt1_500")
+	mu.Lock()
+	closesBefore = len(closeReqs)
+	mu.Unlock()
+	if rec := post("/v1/chat/completions", `{"model":"openai/gpt-6.2-astra","messages":[{"role":"user","content":"hi"}]}`); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("attempt1_500 expected 503, got %d", rec.Code)
+	}
+	mu.Lock()
+	if len(closeReqs) != closesBefore {
+		mu.Unlock()
+		t.Fatalf("attempt1_500 must not send close or journal, got %d new closes", len(closeReqs)-closesBefore)
+	}
+	mu.Unlock()
+	firstCode.Store("insufficient_balance")
+
+	recSrv := New(cfg, st, fakeOAuth{}, WithNow(fixedNow), WithSettlementJournal(jnl))
+	defer recSrv.StopBackgroundLoops()
+
+	const (
+		reqIDAmbig503 = "00000000-0000-4000-8000-000000000503"
+		reqIDAmbig404 = "00000000-0000-4000-8000-000000000404"
+	)
+	clampMode.Store("retry_500")
+	closeRetryStatus.Store(http.StatusServiceUnavailable)
+	if rec := postWithHeaders("/v1/chat/completions", `{"model":"openai/gpt-6.2-astra","messages":[{"role":"user","content":"hi"}]}`, map[string]string{"X-Request-ID": reqIDAmbig503}); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("retry_500 + close 503 expected 503, got %d", rec.Code)
+	}
+	closeRetryStatus.Store(http.StatusNotFound)
+	if rec := postWithHeaders("/v1/chat/completions", `{"model":"openai/gpt-6.2-astra","messages":[{"role":"user","content":"hi"}]}`, map[string]string{"X-Request-ID": reqIDAmbig404}); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("retry_500 + close 404 expected 503, got %d", rec.Code)
+	}
+	mu.Lock()
+	ambig404Admit := admitReqs[len(admitReqs)-1]
+	ambig404HoldID := ambig404Admit.HoldID
+	if ambig404Admit.RequestID != reqIDAmbig404 {
+		mu.Unlock()
+		t.Fatalf("expected X-Request-ID %q preserved on admit, got %q", reqIDAmbig404, ambig404Admit.RequestID)
+	}
+	mu.Unlock()
+	closeRetryStatus.Store(0)
+
+	// Periodic, startup, and peer recovery within grace all skip admit_retry_ambiguous entries rather than sealing on 404 early.
+	sumPeriodic, err := recSrv.RecoverSettlementJournal(context.Background(), 10)
+	if err != nil || sumPeriodic.Skipped < 2 || sumPeriodic.Settled != 0 {
+		t.Fatalf("periodic recovery within grace expected Skipped>=2 Settled=0, got %+v err=%v", sumPeriodic, err)
+	}
+	sumStartupGrace, err := recSrv.RecoverSettlementJournalStartup(context.Background(), 10)
+	if err != nil || sumStartupGrace.Skipped < 2 || sumStartupGrace.Settled != 0 {
+		t.Fatalf("startup recovery within grace expected Skipped>=2 Settled=0, got %+v err=%v", sumStartupGrace, err)
+	}
+	sumPeerGrace, err := recSrv.RecoverPeerSettlementJournal(context.Background(), jnl, 10)
+	if err != nil || sumPeerGrace.Skipped < 2 || sumPeerGrace.Settled != 0 {
+		t.Fatalf("peer recovery within grace expected Skipped>=2 Settled=0, got %+v err=%v", sumPeerGrace, err)
+	}
+	// Buyer retry reusing X-Request-ID=reqIDAmbig404 receives the same RequestID with a distinct HoldID != ambig404HoldID,
+	// and when its inline close fails (503 -> writes EffectRoutedClose), the hold-scoped admit_retry_ambiguous key never shadows it.
+	clampMode.Store("clamp")
+	closeRetryStatus.Store(http.StatusServiceUnavailable)
+	if rec := postWithHeaders("/v1/chat/completions", `{"model":"openai/gpt-6.2-astra","messages":[{"role":"user","content":"hi"}]}`, map[string]string{"X-Request-ID": reqIDAmbig404}); rec.Code != http.StatusOK {
+		t.Fatalf("reused X-Request-ID retry failed: %d body=%s", rec.Code, rec.Body.String())
+	}
+	closeRetryStatus.Store(0)
+	mu.Lock()
+	retryAdmit := admitReqs[len(admitReqs)-1]
+	retryHoldID := retryAdmit.HoldID
+	closesBeforeRec := len(closeReqs)
+	if retryAdmit.RequestID != reqIDAmbig404 || retryHoldID == "" || retryHoldID == ambig404HoldID {
+		mu.Unlock()
+		t.Fatalf("expected same RequestID %q with distinct HoldID vs %q, got admit=%+v", reqIDAmbig404, ambig404HoldID, retryAdmit)
+	}
+	mu.Unlock()
+
+	if err := jnl.WriteEffect(journal.Record{
+		Version: journal.RecordVersion, Kind: journal.KindEffect,
+		AccountID: "acct-clamp-gw", RequestID: "req-missing-hold", Effect: journal.EffectRoutedClose,
+		WrittenAtUnixMS: fixedNow().UnixMilli(), RoutedSettleReason: "completed",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	recSrvAfterGrace := New(cfg, st, fakeOAuth{}, WithNow(func() time.Time { return fixedNow().Add(5 * time.Minute) }), WithSettlementJournal(jnl))
+	defer recSrvAfterGrace.StopBackgroundLoops()
+	sumRec, err := recSrvAfterGrace.RecoverSettlementJournal(context.Background(), 10)
+	if err != nil || sumRec.Settled != 3 || sumRec.Quarantined != 1 {
+		t.Fatalf("post-grace journal recovery ambiguous(503+404)+retry+missing: got %+v err=%v", sumRec, err)
+	}
+	mu.Lock()
+	foundRetryRedrive := false
+	for _, c := range closeReqs[closesBeforeRec:] {
+		if c.HoldID == retryHoldID && c.PromptTokens == 10 && c.CompletionTokens == 2 && c.SettleReason == "completed" {
+			foundRetryRedrive = true
+			break
+		}
+	}
+	mu.Unlock()
+	if !foundRetryRedrive {
+		t.Fatalf("expected measured journal close redrive for retryHoldID %q", retryHoldID)
+	}
+
+	// 8. /v1/responses models fallback resets clamped max_output_tokens before Candidate 2.
+	clampMode.Store("clamp")
+	failAstraAll.Store(true)
+	recFB := post("/v1/responses", `{"models":["openai/gpt-6.2-astra","openai/gpt-6.2-mini"],"max_output_tokens":8192,"store":false,"input":"hi"}`)
+	failAstraAll.Store(false)
+	if recFB.Code != http.StatusOK || !strings.Contains(recFB.Body.String(), `"max_output_tokens":8192`) {
+		t.Fatalf("responses fallback must restore max_output_tokens=8192, got %d body=%s", recFB.Code, recFB.Body.String())
+	}
+
+	// 9. cancelPreDispatchRoutedHold retries transient 429 once (2 closes, 0 journal writes),
+	// whereas terminal non-404/409 4xx (e.g. 400) breaks after 1 close attempt and journals EffectRoutedClose.
+	clampMode.Store("retry_500")
+	close429Once.Store(true)
+	mu.Lock()
+	closesBefore429 := len(closeReqs)
+	mu.Unlock()
+	const reqIDCancel429 = "00000000-0000-4000-8000-000000000429"
+	if rec := postWithHeaders("/v1/chat/completions", `{"model":"openai/gpt-6.2-astra","messages":[{"role":"user","content":"hi"}]}`, map[string]string{"X-Request-ID": reqIDCancel429}); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("retry_500 + close 429 expected 503, got %d", rec.Code)
+	}
+	mu.Lock()
+	gotCloses429 := len(closeReqs) - closesBefore429
+	mu.Unlock()
+	if gotCloses429 != 2 {
+		t.Fatalf("cancelPreDispatchRoutedHold on transient 429 expected 2 close attempts, got %d", gotCloses429)
+	}
+	if scanAfter429, err := jnl.Scan(); err != nil {
+		t.Fatal(err)
+	} else {
+		for _, r := range scanAfter429.Unsealed {
+			if strings.HasPrefix(r.RequestID, reqIDCancel429+":hold:") {
+				t.Fatalf("succeeded 429 retry must not leave pending journal record: %+v", r)
+			}
+		}
+	}
+
+	closeRetryStatus.Store(http.StatusBadRequest)
+	mu.Lock()
+	closesBefore400 := len(closeReqs)
+	mu.Unlock()
+	const reqIDCancel400 = "00000000-0000-4000-8000-000000000400"
+	if rec := postWithHeaders("/v1/chat/completions", `{"model":"openai/gpt-6.2-astra","messages":[{"role":"user","content":"hi"}]}`, map[string]string{"X-Request-ID": reqIDCancel400}); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("retry_500 + close 400 expected 503, got %d", rec.Code)
+	}
+	closeRetryStatus.Store(0)
+	mu.Lock()
+	gotCloses400 := len(closeReqs) - closesBefore400
+	mu.Unlock()
+	if gotCloses400 != 1 {
+		t.Fatalf("cancelPreDispatchRoutedHold on terminal 400 expected 1 close attempt, got %d", gotCloses400)
+	}
+	scanAfter400, err := jnl.Scan()
+	if err != nil {
+		t.Fatal(err)
+	}
+	found400Journal := false
+	for _, r := range scanAfter400.Unsealed {
+		if strings.HasPrefix(r.RequestID, reqIDCancel400+":hold:") && r.Effect == journal.EffectRoutedClose && r.RoutedSettleReason == "admit_retry_ambiguous" {
+			found400Journal = true
+			break
+		}
+	}
+	if !found400Journal {
+		t.Fatalf("terminal 400 cancel must journal EffectRoutedClose, got unsealed=%+v", scanAfter400.Unsealed)
 	}
 }

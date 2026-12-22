@@ -4,10 +4,17 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"database/sql/driver"
+	"errors"
+	"fmt"
+	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	_ "modernc.org/sqlite"
 )
@@ -558,5 +565,436 @@ INSERT INTO routed_billing_charges (
 	}
 	if res.RoutedRowsRead != 1 || res.LastRoutedChargeID != 1 {
 		t.Fatalf("unexpected routed result: %+v", res)
+	}
+}
+
+type recordedExec struct {
+	query string
+	args  []any
+}
+
+type recorderState struct {
+	mu          sync.Mutex
+	execs       []recordedExec
+	failOnMatch string
+	committed   int
+	rolledBack  int
+}
+
+type recorderDriver struct {
+	state *recorderState
+}
+
+func (d *recorderDriver) Open(string) (driver.Conn, error) {
+	return &recorderConn{state: d.state}, nil
+}
+
+type recorderConn struct {
+	state *recorderState
+}
+
+func (c *recorderConn) Prepare(string) (driver.Stmt, error) { return nil, errors.New("unused") }
+func (c *recorderConn) Close() error                        { return nil }
+func (c *recorderConn) Begin() (driver.Tx, error)           { return &recorderTx{state: c.state}, nil }
+func (c *recorderConn) BeginTx(context.Context, driver.TxOptions) (driver.Tx, error) {
+	return &recorderTx{state: c.state}, nil
+}
+
+func (c *recorderConn) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
+	if strings.Contains(query, "pg_try_advisory_xact_lock") {
+		return &singleBoolRow{val: true}, nil
+	}
+	return nil, fmt.Errorf("unexpected query: %s", query)
+}
+
+func (c *recorderConn) ExecContext(_ context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	copied := make([]any, len(args))
+	for i, a := range args {
+		copied[i] = a.Value
+	}
+	c.state.mu.Lock()
+	c.state.execs = append(c.state.execs, recordedExec{query: query, args: copied})
+	failMatch := c.state.failOnMatch
+	c.state.mu.Unlock()
+	if failMatch != "" && strings.Contains(query, failMatch) {
+		return nil, errors.New("simulated batch failure")
+	}
+	return driver.RowsAffected(1), nil
+}
+
+type recorderTx struct{ state *recorderState }
+
+func (t *recorderTx) Commit() error {
+	t.state.mu.Lock()
+	t.state.committed++
+	t.state.mu.Unlock()
+	return nil
+}
+
+func (t *recorderTx) Rollback() error {
+	t.state.mu.Lock()
+	t.state.rolledBack++
+	t.state.mu.Unlock()
+	return nil
+}
+
+type singleBoolRow struct {
+	done bool
+	val  bool
+}
+
+func (r *singleBoolRow) Columns() []string { return []string{"locked"} }
+func (r *singleBoolRow) Close() error      { return nil }
+func (r *singleBoolRow) Next(dest []driver.Value) error {
+	if r.done {
+		return io.EOF
+	}
+	r.done = true
+	dest[0] = r.val
+	return nil
+}
+
+var (
+	recorderOnce   sync.Once
+	recorderGlobal = &recorderState{}
+)
+
+func openRecorderDB(t *testing.T) (*sql.DB, *recorderState) {
+	t.Helper()
+	recorderOnce.Do(func() {
+		sql.Register("billingmirror_recorder", &recorderDriver{state: recorderGlobal})
+	})
+	recorderGlobal.mu.Lock()
+	recorderGlobal.execs = nil
+	recorderGlobal.failOnMatch = ""
+	recorderGlobal.committed = 0
+	recorderGlobal.rolledBack = 0
+	recorderGlobal.mu.Unlock()
+	db, err := sql.Open("billingmirror_recorder", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	return db, recorderGlobal
+}
+
+func TestApplyWithRoutedBatchesUnnestUpserts(t *testing.T) {
+	prev := upsertBatchSize
+	upsertBatchSize = 2
+	t.Cleanup(func() { upsertBatchSize = prev })
+
+	db, st := openRecorderDB(t)
+	loc := time.FixedZone("UTC+2", 2*3600)
+	base := time.Date(2026, 12, 21, 12, 0, 0, 0, loc)
+	providers := []ProviderIdentity{
+		{ProviderID: "p1", ProviderName: `Prov "1"`, CreatedAt: base, LastUsedAt: sql.NullTime{Time: base.Add(time.Minute), Valid: true}},
+		{ProviderID: "p2", ProviderName: `NULL`, CreatedAt: base},
+		{ProviderID: "p3", ProviderName: `back\slash`, CreatedAt: base},
+	}
+	reqRows := make([]RequestCredit, 5)
+	for i := range reqRows {
+		reqRows[i] = RequestCredit{
+			SQLiteID:     int64(i + 1),
+			RequestID:    fmt.Sprintf("req-%d", i+1),
+			AttemptN:     i % 2,
+			ProviderID:   "p1",
+			TSUTC:        base.Add(time.Duration(i) * time.Second),
+			CreatedAtUTC: base.Add(time.Duration(i) * time.Second),
+			UsageSource:  "provider_reported",
+		}
+		if i == 1 {
+			reqRows[i].UpdatedAtUTC = sql.NullTime{Time: base.Add(time.Hour), Valid: true}
+			reqRows[i].PromptTokens = sql.NullInt64{Int64: 123, Valid: true}
+			reqRows[i].RequestID = "NULL"
+		}
+	}
+	routedRows := make([]RoutedCharge, 5)
+	for i := range routedRows {
+		routedRows[i] = RoutedCharge{
+			SQLiteChargeID:  int64(100 + i),
+			HoldID:          fmt.Sprintf("rh-%d", i),
+			RequestID:       fmt.Sprintf("rr-%d", i),
+			Model:           "m",
+			NormalizedModel: "m",
+			Funding:         "prepaid",
+			Day:             "2026-12-21",
+			GrossCredits:    int64(50 + i),
+			SettleReason:    "completed",
+			ChargedAt:       base.Add(time.Duration(i) * time.Second),
+		}
+	}
+
+	if err := ApplyWithRouted(context.Background(), db, reqRows, providers, State{LastRequestID: 5}, routedRows, 104); err != nil {
+		t.Fatalf("ApplyWithRouted: %v", err)
+	}
+	if st.committed != 1 || st.rolledBack != 0 {
+		t.Fatalf("tx committed=%d rolledBack=%d", st.committed, st.rolledBack)
+	}
+
+	var providerBatches, reqBatches, routedBatches, stateSaves int
+	for _, ex := range st.execs {
+		switch {
+		case strings.Contains(ex.query, "stats_billing_mirror_ensure_provider"):
+			providerBatches++
+			if len(ex.args) != 5 {
+				t.Fatalf("ensure_provider args=%d want 5", len(ex.args))
+			}
+			if !strings.Contains(ex.query, "WITH ORDINALITY") {
+				t.Fatalf("missing WITH ORDINALITY in ensure_provider query")
+			}
+			if providerBatches == 1 {
+				if got := fmt.Sprint(ex.args[2]); got != `{"Prov \"1\"","NULL"}` {
+					t.Fatalf("unexpected provider_names batch 1: %q", got)
+				}
+				if got := fmt.Sprint(ex.args[4]); got != `{"2026-12-21T10:01:00Z",NULL}` {
+					t.Fatalf("unexpected last_used_at batch 1: %q", got)
+				}
+			} else if providerBatches == 2 {
+				if got := fmt.Sprint(ex.args[2]); got != `{"back\\slash"}` {
+					t.Fatalf("unexpected provider_names batch 2: %q", got)
+				}
+			}
+		case strings.Contains(ex.query, "stats_billing_mirror_upsert_request_credit"):
+			reqBatches++
+			if len(ex.args) != 20 {
+				t.Fatalf("upsert_request_credit args=%d want 20", len(ex.args))
+			}
+			if reqBatches == 1 {
+				// Second row has UpdatedAtUTC valid, PromptTokens=123, RequestID="NULL" quoted.
+				if got := fmt.Sprint(ex.args[1]); !strings.Contains(got, `"NULL"`) {
+					t.Fatalf("expected quoted NULL literal in request_ids array, got %q", got)
+				}
+				if got := fmt.Sprint(ex.args[4]); !strings.Contains(got, "2026-12-21T10:00:00Z") {
+					t.Fatalf("expected UTC RFC3339 timestamp in ts_utc array, got %q", got)
+				}
+				if got := fmt.Sprint(ex.args[6]); !strings.HasPrefix(got, `{NULL,"2026-12-21T11:00:00Z"}`) {
+					t.Fatalf("unexpected updated_at_utc array: %q", got)
+				}
+				if got := fmt.Sprint(ex.args[7]); got != `{NULL,123}` {
+					t.Fatalf("unexpected prompt_tokens array: %q", got)
+				}
+				if got := fmt.Sprint(ex.args[8]); got != `{NULL,NULL}` {
+					t.Fatalf("unexpected completion_tokens array: %q", got)
+				}
+				if got := fmt.Sprint(ex.args[13]); got != `{f,f}` {
+					t.Fatalf("unexpected quarantined bool array: %q", got)
+				}
+			}
+		case strings.Contains(ex.query, "stats_billing_mirror_upsert_routed_charge"):
+			routedBatches++
+			if len(ex.args) != 12 {
+				t.Fatalf("upsert_routed_charge args=%d want 12", len(ex.args))
+			}
+			if routedBatches == 1 {
+				if got := fmt.Sprint(ex.args[0]); got != `{100,101}` {
+					t.Fatalf("unexpected routed charge_ids batch 1: %q", got)
+				}
+				if got := fmt.Sprint(ex.args[9]); got != `{50,51}` {
+					t.Fatalf("unexpected routed gross_credits batch 1: %q", got)
+				}
+				if got := fmt.Sprint(ex.args[11]); got != `{"2026-12-21T10:00:00Z","2026-12-21T10:00:01Z"}` {
+					t.Fatalf("unexpected routed charged_at batch 1: %q", got)
+				}
+			}
+		case strings.Contains(ex.query, "stats_billing_mirror_save_state"):
+			stateSaves++
+		}
+	}
+	if providerBatches != 2 || reqBatches != 3 || routedBatches != 3 || stateSaves != 2 {
+		t.Fatalf("batch counts: providers=%d req=%d routed=%d state=%d; want 2,3,3,2", providerBatches, reqBatches, routedBatches, stateSaves)
+	}
+
+	// Verify 0-row apply skips all upsert batches.
+	st.execs = nil
+	st.committed = 0
+	if err := ApplyWithRouted(context.Background(), db, nil, nil, State{}, nil, 0); err != nil {
+		t.Fatalf("ApplyWithRouted(empty): %v", err)
+	}
+	if len(st.execs) != 1 || !strings.Contains(st.execs[0].query, "stats_billing_mirror_save_state") {
+		t.Fatalf("empty apply execs=%+v, want only SaveState", st.execs)
+	}
+
+	// Verify rollback on batch error.
+	st.execs = nil
+	st.committed = 0
+	st.rolledBack = 0
+	st.failOnMatch = "stats_billing_mirror_upsert_routed_charge"
+	if err := ApplyWithRouted(context.Background(), db, reqRows, providers, State{LastRequestID: 5}, routedRows, 104); err == nil {
+		t.Fatal("expected failure when routed charge batch errors")
+	}
+	if st.committed != 0 || st.rolledBack != 1 {
+		t.Fatalf("on failure: committed=%d rolledBack=%d, want 0,1", st.committed, st.rolledBack)
+	}
+
+	// Verify attempt_n out of int32 range fails explicitly on both ends.
+	st.failOnMatch = ""
+	for _, badAttempt := range []int{math.MaxInt32 + 1, math.MinInt32 - 1} {
+		if err := ApplyWithRouted(context.Background(), db, []RequestCredit{{
+			SQLiteID: 1, RequestID: "ovf", AttemptN: badAttempt, ProviderID: "p1",
+			TSUTC: base, CreatedAtUTC: base, UsageSource: "provider_reported",
+		}}, nil, State{}, nil, 0); err == nil || !strings.Contains(err.Error(), "int32") {
+			t.Fatalf("attempt_n=%d: expected int32 range error, got %v", badAttempt, err)
+		}
+	}
+}
+
+func TestApplyWithRoutedDefaultBatchSizeThroughput(t *testing.T) {
+	prev := upsertBatchSize
+	upsertBatchSize = DefaultUpsertBatchSize
+	t.Cleanup(func() { upsertBatchSize = prev })
+
+	db, st := openRecorderDB(t)
+	now := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
+	reqRows := make([]RequestCredit, 5000)
+	routedRows := make([]RoutedCharge, 5000)
+	for i := 0; i < 5000; i++ {
+		reqRows[i] = RequestCredit{SQLiteID: int64(i + 1), RequestID: fmt.Sprintf("r-%d", i), ProviderID: "p1", TSUTC: now, CreatedAtUTC: now, UsageSource: "provider_reported"}
+		routedRows[i] = RoutedCharge{SQLiteChargeID: int64(i + 1), HoldID: fmt.Sprintf("h-%d", i), RequestID: fmt.Sprintf("rr-%d", i), Model: "m", NormalizedModel: "m", Funding: "prepaid", Day: "2026-12-21", ChargedAt: now}
+	}
+	if err := ApplyWithRouted(context.Background(), db, reqRows, nil, State{LastRequestID: 5000}, routedRows, 5000); err != nil {
+		t.Fatalf("ApplyWithRouted(5000): %v", err)
+	}
+	// 10 request batches + 10 routed batches + 2 state saves = 22 total execs instead of 10,002.
+	if len(st.execs) != 22 {
+		t.Fatalf("execs = %d, want 22", len(st.execs))
+	}
+}
+
+// TestApplyWithRoutedRealPostgres exercises the batched UNNEST(...) WITH
+// ORDINALITY queries against a real PostgreSQL instance when
+// STATS_BILLING_MIRROR_TEST_PG_DSN is set (superuser DSN for schema setup).
+func TestApplyWithRoutedRealPostgres(t *testing.T) {
+	dsn := strings.TrimSpace(os.Getenv("STATS_BILLING_MIRROR_TEST_PG_DSN"))
+	if dsn == "" {
+		t.Skip("set STATS_BILLING_MIRROR_TEST_PG_DSN to run real PostgreSQL test")
+	}
+	prev := upsertBatchSize
+	upsertBatchSize = 2
+	t.Cleanup(func() { upsertBatchSize = prev })
+
+	ctx := context.Background()
+	db, err := OpenPostgres(dsn)
+	if err != nil {
+		t.Fatalf("OpenPostgres: %v", err)
+	}
+	defer db.Close()
+	if err := EnsureSchema(ctx, db); err != nil {
+		t.Fatalf("EnsureSchema: %v", err)
+	}
+
+	loc := time.FixedZone("UTC+2", 2*3600)
+	base := time.Date(2026, 12, 21, 12, 0, 0, 123456000, loc)
+	providers := []ProviderIdentity{
+		{ProviderID: "p1", ProviderName: `Prov "1"`, CreatedAt: base, LastUsedAt: sql.NullTime{Time: base.Add(time.Minute), Valid: true}},
+		{ProviderID: "p2", ProviderName: `NULL`, CreatedAt: base},
+		{ProviderID: "p3", ProviderName: `back\slash`, CreatedAt: base},
+	}
+	// Include NULL timestamptz/bigint, literal "NULL" request_id, quotes,
+	// backslashes, booleans, and duplicate natural key in one batch to verify
+	// ORDER BY ord OFFSET 0 preserves last-write-wins for request credits and
+	// first-write-wins (ON CONFLICT DO NOTHING) for routed charges.
+	reqRows := []RequestCredit{
+		{
+			SQLiteID: 1, RequestID: "dup-req", AttemptN: 0, ProviderID: "p1",
+			TSUTC: base, CreatedAtUTC: base, UpdatedAtUTC: sql.NullTime{},
+			PromptTokens: sql.NullInt64{}, CompletionTokens: sql.NullInt64{Int64: 10, Valid: true},
+			UsageSource: "provider_reported", ProviderCredits: 100, FaultFlag: "none",
+			SettlementPolicyMode: "enforce", Spec022Verified: false,
+			RequestedPrivacyMode: "none", EffectivePrivacyOutcome: "plaintext",
+		},
+		{
+			SQLiteID: 2, RequestID: "dup-req", AttemptN: 0, ProviderID: "p1",
+			TSUTC: base.Add(time.Second), CreatedAtUTC: base.Add(time.Second),
+			UpdatedAtUTC: sql.NullTime{Time: base.Add(time.Hour), Valid: true},
+			PromptTokens: sql.NullInt64{Int64: 42, Valid: true}, CompletionTokens: sql.NullInt64{},
+			UsageSource: "provider_reported", ProviderCredits: 200, FaultFlag: "none",
+			SettlementPolicyMode: "enforce", Spec022Verified: true,
+			RequestedPrivacyMode: "none", EffectivePrivacyOutcome: "plaintext",
+		},
+		{
+			SQLiteID: 3, RequestID: "NULL", AttemptN: 0, ProviderID: "p2",
+			TSUTC: base, CreatedAtUTC: base,
+			UsageSource: "byte_estimated", EstimatedCompletionTokens: sql.NullInt64{Int64: 7, Valid: true},
+			ProviderCredits: 0, FaultFlag: "none", Quarantined: true,
+			SettlementPolicyMode: "legacy", RequestedPrivacyMode: "none", EffectivePrivacyOutcome: "plaintext",
+		},
+	}
+	routedRows := []RoutedCharge{
+		{
+			SQLiteChargeID: 1, HoldID: "rh-1", RequestID: "rr-dup", Model: "m", NormalizedModel: "m",
+			Funding: "prepaid", Day: "2026-12-21", PromptTokens: 10, CompletionTokens: 20,
+			GrossCredits: 111, SettleReason: "completed", ChargedAt: base,
+		},
+		{
+			SQLiteChargeID: 2, HoldID: "rh-2", RequestID: "rr-dup", Model: "m", NormalizedModel: "m",
+			Funding: "prepaid", Day: "2026-12-21", PromptTokens: 10, CompletionTokens: 20,
+			GrossCredits: 222, SettleReason: "completed", ChargedAt: base.Add(time.Second),
+		},
+	}
+
+	if err := ApplyWithRouted(ctx, db, reqRows, providers, State{LastRequestID: 3}, routedRows, 2); err != nil {
+		t.Fatalf("ApplyWithRouted: %v", err)
+	}
+	// Re-apply to verify idempotency.
+	if err := ApplyWithRouted(ctx, db, reqRows, providers, State{LastRequestID: 3}, routedRows, 2); err != nil {
+		t.Fatalf("ApplyWithRouted(idempotent): %v", err)
+	}
+
+	var credits int64
+	var verified bool
+	var updated sql.NullTime
+	var promptTok sql.NullInt64
+	if err := db.QueryRowContext(ctx, `
+		SELECT provider_credits, spec022_verified, updated_at_utc, prompt_tokens
+		  FROM ledger_request_credits
+		 WHERE request_id = 'dup-req' AND attempt_n = 0 AND provider_id = 'p1'`).Scan(&credits, &verified, &updated, &promptTok); err != nil {
+		t.Fatalf("query dup-req: %v", err)
+	}
+	if credits != 200 || !verified || !updated.Valid || !promptTok.Valid || promptTok.Int64 != 42 {
+		t.Fatalf("dup-req got credits=%d verified=%v updated=%v prompt=%v; want 200,true,valid,42", credits, verified, updated, promptTok)
+	}
+
+	var auditCount int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM ledger_request_credit_spec022_verified_audit WHERE request_id = 'dup-req'`).Scan(&auditCount); err != nil {
+		t.Fatal(err)
+	}
+	if auditCount != 1 {
+		t.Fatalf("audit count = %d, want 1", auditCount)
+	}
+
+	var nullReqID string
+	var nullUpdated sql.NullTime
+	var quarantined bool
+	if err := db.QueryRowContext(ctx, `
+		SELECT request_id, updated_at_utc, quarantined
+		  FROM ledger_request_credits
+		 WHERE request_id = 'NULL' AND attempt_n = 0 AND provider_id = 'p2'`).Scan(&nullReqID, &nullUpdated, &quarantined); err != nil {
+		t.Fatalf("query literal NULL request_id: %v", err)
+	}
+	if nullReqID != "NULL" || nullUpdated.Valid || !quarantined {
+		t.Fatalf("literal NULL row got id=%q updated=%v quarantined=%v", nullReqID, nullUpdated, quarantined)
+	}
+
+	var p1Name, p2Name, p3Name string
+	var p2LastUsed sql.NullTime
+	if err := db.QueryRowContext(ctx, `SELECT provider_name FROM provider_tokens WHERE provider_id = 'p1'`).Scan(&p1Name); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT provider_name, last_used_at FROM provider_tokens WHERE provider_id = 'p2'`).Scan(&p2Name, &p2LastUsed); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT provider_name FROM provider_tokens WHERE provider_id = 'p3'`).Scan(&p3Name); err != nil {
+		t.Fatal(err)
+	}
+	if p1Name != `Prov "1"` || p2Name != "NULL" || p2LastUsed.Valid || p3Name != `back\slash` {
+		t.Fatalf("providers got p1=%q p2=%q(last=%v) p3=%q", p1Name, p2Name, p2LastUsed, p3Name)
+	}
+
+	var routedGross int64
+	if err := db.QueryRowContext(ctx, `SELECT gross_credits FROM routed_billing_charges WHERE request_id = 'rr-dup'`).Scan(&routedGross); err != nil {
+		t.Fatal(err)
+	}
+	if routedGross != 111 {
+		t.Fatalf("rr-dup gross_credits = %d, want 111 (first-write-wins ON CONFLICT DO NOTHING)", routedGross)
 	}
 }

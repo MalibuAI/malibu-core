@@ -42,7 +42,7 @@ func (m KeyManager) Generate(accountID string) (fullKey string, summary storage.
 	return fullKey, summary, nil
 }
 
-func (m KeyManager) Validate(ctx context.Context, store storage.KeyStore, fullKey string) (storage.KeyValidation, error) {
+func (m KeyManager) Validate(ctx context.Context, store storage.KeyValidator, fullKey string) (storage.KeyValidation, error) {
 	if !strings.HasPrefix(fullKey, m.prefix) {
 		return storage.KeyValidation{}, storage.ErrNotFound
 	}

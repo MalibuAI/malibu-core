@@ -271,7 +271,7 @@ func (s *Server) fetchActivity(ctx context.Context, accountID, reqID string, sin
 	if base == "" {
 		return activityUpstreamPage{}, errActivityUnavailable
 	}
-	timeout := s.cfg.CoordinatorTimeout()
+	timeout := s.policy().CoordinatorTimeout()
 	if timeout <= 0 || timeout > activityCallTimeout {
 		timeout = activityCallTimeout
 	}
@@ -337,6 +337,8 @@ func (s *Server) fetchActivity(ctx context.Context, accountID, reqID string, sin
 	return page, nil
 }
 
+var activityKindPattern = regexp.MustCompile(`^[a-z][a-z_]{0,31}$`)
+
 // validActivityRow checks a coordinator row before any of it reaches a
 // buyer: well-formed values only, and under a key filter (including the one
 // a budget-locked key is held to) only rows of that key.
@@ -353,7 +355,6 @@ func validActivityRow(row activityUpstreamRequest, keyID string) bool {
 		return false
 	}
 	switch row.Kind {
-	case "text", "image", "video":
 	case "":
 		// A coordinator from before kind (malibu-core#169) sends fleet rows
 		// only, each with its HTTP status.
@@ -361,7 +362,11 @@ func validActivityRow(row activityUpstreamRequest, keyID string) bool {
 			return false
 		}
 	default:
-		return false
+		// A kind this gateway does not know (a newer coordinator, or rows
+		// from before a rollback) is shown, never a failed page.
+		if !activityKindPattern.MatchString(row.Kind) {
+			return false
+		}
 	}
 	if (row.HTTPStatus != nil && (*row.HTTPStatus < 100 || *row.HTTPStatus > 599)) || row.TotalLatencyMs < 0 {
 		return false

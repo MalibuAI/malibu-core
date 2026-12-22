@@ -229,7 +229,7 @@ class MalibuKeyManager:
         attestation: AttestationVerificationResult | None = None
 
         if self._verify_attestation:
-            att_resp = self._discovery_get(ATTESTATION_PATH, "")
+            att_resp = self._discovery_get(ATTESTATION_PATH, self._keys_query)
             try:
                 if att_resp.status_code != 200:
                     raise MalibuEHBPError(
@@ -348,7 +348,7 @@ class AsyncMalibuKeyManager:
         attestation: AttestationVerificationResult | None = None
 
         if self._verify_attestation:
-            att_resp = await self._discovery_get(ATTESTATION_PATH, "")
+            att_resp = await self._discovery_get(ATTESTATION_PATH, self._keys_query)
             try:
                 if att_resp.status_code != 200:
                     raise MalibuEHBPError(

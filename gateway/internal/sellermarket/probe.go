@@ -143,14 +143,15 @@ func (p *Prober) ProbeModel(ctx context.Context, spec ProviderSpec, baseURL stri
 		res.ErrorMessage = "The provider rejected this key."
 		return res
 	}
-	if resp.StatusCode == http.StatusTooManyRequests {
+	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusPaymentRequired {
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, maxProbeRespBytes))
+		if UpstreamQuotaExhausted(resp.StatusCode, errBody) {
+			res.ErrorCode = "provider_quota_exhausted"
+			res.ErrorMessage = "Your provider account is out of credit or over its quota. Add credit or raise the limit with your provider, then try again."
+			return res
+		}
 		res.ErrorCode = "rate_limited"
 		res.ErrorMessage = "Your provider is rate-limiting this key. Try again in a minute."
-		return res
-	}
-	if resp.StatusCode == http.StatusPaymentRequired {
-		res.ErrorCode = "provider_probe_failed"
-		res.ErrorMessage = "Provider account has insufficient credit or quota."
 		return res
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {

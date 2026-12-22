@@ -43,18 +43,63 @@ export function feeMultiplierToFixedU128(multiplier) {
 }
 
 /**
- * Verify spendable account balance covers both requested escrow and floor reserve.
+ * Verify spendable account balance covers requested escrow, the floor reserve,
+ * and the estimated on-chain fee for opening the channel. Without the fee term
+ * a wallet that covers escrow+floor but not the open fee submits an open that
+ * fails on-chain and still pays the (congestion-scaled) fee.
  */
-export function checkSpendableBalance(spendableWei, escrowFlop, floorFlop) {
+export function checkSpendableBalance(spendableWei, escrowFlop, floorFlop, feeReserveWei = 0n) {
   const spendable = BigInt(spendableWei ?? 0n);
   const escrow = flopToWeiBigInt(escrowFlop ?? 0);
   const floor = flopToWeiBigInt(floorFlop ?? 0);
-  const required = escrow + floor;
+  const fee = BigInt(feeReserveWei ?? 0n);
+  if (fee < 0n) throw new RangeError("fee reserve must be non-negative");
+  const required = escrow + floor + fee;
   return {
     ok: spendable >= required,
     spendableWei: spendable,
+    feeReserveWei: fee,
     requiredWei: required,
   };
+}
+
+// Extrinsics @flop-labs/sdk may submit to open a channel (auto/offer/force paths).
+export const OPEN_CHANNEL_METHODS = ["openChannel", "openChannelWithOffer", "openChannelWithProfiledOffer"];
+export const OPEN_FEE_SAFETY_BPS = 12_000n;
+
+/**
+ * Estimate the worst-case partial fee (base units) of a channel-open extrinsic
+ * at the current fee multiplier, with a 20% safety margin. Fees are dominated by
+ * call weight and the multiplier, so default-typed arguments give a close
+ * estimate without building the real offer.
+ *
+ * Every open variant the chain exposes must estimate to a positive fee: if any
+ * of them fails (or none exist), returns { feeWei: null, failed } so the caller
+ * fails closed instead of reserving for a lighter variant than the SDK signs.
+ */
+export async function estimateOpenFeeWei(api, address, methods = OPEN_CHANNEL_METHODS) {
+  const pallet = api?.tx?.computeChannel;
+  if (!pallet || typeof api.createType !== "function") return { feeWei: null, failed: ["computeChannel"] };
+  let worst = 0n;
+  let estimated = 0;
+  const failed = [];
+  for (const name of methods) {
+    const call = pallet[name];
+    if (typeof call !== "function") continue;
+    try {
+      const args = (call.meta?.args ?? []).map((a) => api.createType(a.type.toString()));
+      const info = await call(...args).paymentInfo(address);
+      const raw = info?.partialFee?.toString?.() ?? info?.partialFee;
+      const fee = raw === undefined || raw === null ? 0n : BigInt(raw);
+      if (fee <= 0n) throw new Error("missing partialFee");
+      if (fee > worst) worst = fee;
+      estimated += 1;
+    } catch {
+      failed.push(name);
+    }
+  }
+  if (estimated === 0 || failed.length > 0) return { feeWei: null, failed: estimated === 0 && !failed.length ? ["no open calls"] : failed };
+  return { feeWei: (worst * OPEN_FEE_SAFETY_BPS) / 10_000n, failed: [] };
 }
 
 /**

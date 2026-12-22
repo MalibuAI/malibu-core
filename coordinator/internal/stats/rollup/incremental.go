@@ -234,8 +234,8 @@ func queryActiveProvidersInLookback(ctx context.Context, db *sql.DB, lookbackSta
          WHERE EXISTS (
              SELECT 1 FROM ledger_request_credits lrc
               WHERE lrc.provider_id = pt.provider_id
-                AND EXTRACT(EPOCH FROM lrc.ts_utc) >= $1
-                AND EXTRACT(EPOCH FROM lrc.ts_utc) < $2
+                AND lrc.ts_utc >= to_timestamp($1::BIGINT)
+                AND lrc.ts_utc < to_timestamp($2::BIGINT)
                 AND lrc.fault_flag = 'none'
                 AND lrc.quarantined = FALSE
          )
@@ -267,34 +267,13 @@ func queryActiveProvidersInLookback(ctx context.Context, db *sql.DB, lookbackSta
 // provider has any data in the window; (row, false, nil) if
 // there's no data (caller should treat as drop-out).
 func computeLeaderboardRowForProvider(ctx context.Context, db *sql.DB, cfg Config, window, pid string, winStart, endUnix int64) (leaderboardRow, bool, error) {
-	// Work aggregate for ONE provider.
-	const workQ = `
-        SELECT COALESCE(SUM(lrc.provider_credits), 0)::BIGINT AS credits,
-               COALESCE(SUM(` + `COALESCE(lrc.prompt_tokens, 0) + (CASE lrc.usage_source WHEN 'byte_estimated' THEN COALESCE(lrc.estimated_completion_tokens, 0) WHEN 'null_error' THEN 0 ELSE COALESCE(lrc.completion_tokens, 0) END)` + `), 0)::BIGINT AS tokens,
-               COUNT(DISTINCT lrc.request_id)::BIGINT AS jobs,
-               MIN(lrc.ts_utc) AS first_seen,
-               MAX(lrc.ts_utc) AS last_seen
-          FROM ledger_request_credits lrc
-          JOIN ` + authenticatedProvidersRelation + ` pt ON pt.provider_id = lrc.provider_id
-         WHERE pt.provider_id = $1
-           AND ($2 = 0 OR EXTRACT(EPOCH FROM lrc.ts_utc) >= $2)
-           AND EXTRACT(EPOCH FROM lrc.ts_utc) < $3
-           AND lrc.fault_flag = 'none'
-           AND lrc.quarantined = FALSE
-    `
-	var w workAgg
-	var first, last sql.NullTime
-	if err := db.QueryRowContext(ctx, workQ, pid, winStart, endUnix).Scan(&w.credits, &w.tokens, &w.jobs, &first, &last); err != nil {
+	// Work aggregate for ONE provider, through the hourly buckets
+	// (buckets.go). Same filters and auth join as the full recompute.
+	aggs, err := queryWindow(ctx, db, lrcSource, groupProvider, unixLowerBound(winStart), at(time.Unix(endUnix, 0)), pid, true)
+	if err != nil {
 		return leaderboardRow{}, false, err
 	}
-	if first.Valid {
-		t := first.Time
-		w.firstSeen = &t
-	}
-	if last.Valid {
-		t := last.Time
-		w.lastSeen = &t
-	}
+	w := workAggFrom(aggs[pid])
 
 	// Rewards aggregate for ONE provider.
 	// Round-9 CODE r9 MEDIUM 1 fix: the incremental path now

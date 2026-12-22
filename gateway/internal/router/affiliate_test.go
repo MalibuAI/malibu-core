@@ -3,12 +3,17 @@ package router
 import (
 	"context"
 	"encoding/json"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/augstar/macprovider-gateway/internal/auth"
 	"github.com/augstar/macprovider-gateway/internal/storage"
@@ -170,5 +175,276 @@ func TestGatewayAffiliateAndPayoutProxy(t *testing.T) {
 	}
 	if !hit429 {
 		t.Fatalf("expected /v1/affiliate/click to enforce per-IP rate limit with 429")
+	}
+}
+
+func TestAffiliateProgramProxyAndUnrestrictedKeyGate(t *testing.T) {
+	var mu sync.Mutex
+	var gotQueries []string
+	var budgetsDown bool
+	var largeTimeseries bool
+	budgetsByKey := map[string]int64{}
+
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		hdr := http.Header{"Content-Type": []string{"application/json"}}
+		switch {
+		case r.URL.Path == "/internal/prepaid/key-budgets" && r.Method == http.MethodGet:
+			mu.Lock()
+			down := budgetsDown
+			var data []map[string]any
+			for k, b := range budgetsByKey {
+				data = append(data, map[string]any{"key_id": k, "budget_credits": b, "spent_credits": 0})
+			}
+			mu.Unlock()
+			if down {
+				return responseWithBody(http.StatusInternalServerError, hdr, `{}`), nil
+			}
+			raw, _ := json.Marshal(map[string]any{"data": data})
+			return responseWithBody(http.StatusOK, hdr, string(raw)), nil
+		case strings.HasPrefix(r.URL.Path, "/internal/affiliate/program/"):
+			mu.Lock()
+			gotQueries = append(gotQueries, r.URL.Path+"?"+r.URL.RawQuery)
+			big := largeTimeseries && strings.HasSuffix(r.URL.Path, "/timeseries")
+			mu.Unlock()
+			if big {
+				var b strings.Builder
+				b.WriteString(`{"code":"botco","buckets":[`)
+				for i := 0; i < 365; i++ {
+					if i > 0 {
+						b.WriteByte(',')
+					}
+					b.WriteString(`{"period":"2026-01-01","clicks":12,"attributed":3,"unlimited_paid_invoices":1,"unlimited_gross_cents":2900,"unlimited_share_cents":580,"payg_crypto_gross_credits":1000000,"payg_crypto_commission_credits":50000}`)
+				}
+				b.WriteString(`]}`)
+				return responseWithBody(http.StatusOK, hdr, b.String()), nil
+			}
+			return responseWithBody(http.StatusOK, hdr, `{"code":"botco"}`), nil
+		default:
+			return responseWithBody(http.StatusNotFound, hdr, `{}`), nil
+		}
+	})}
+
+	h, store, dbPath, cfg := newRetryHarness(t, client, nil)
+	unrestrictedKey := createAccountAndKey(t, store, cfg, "acct_prog")
+
+	// 1. Unrestricted key proxies all 4 endpoints and forwards only allowlisted query params.
+	for _, tc := range []struct {
+		reqPath  string
+		wantTail string
+	}{
+		{"/v1/affiliate/program/me?evil=1", "/internal/affiliate/program/me?"},
+		{"/v1/affiliate/program/summary?from=2026-12&to=2026-12&drop=x", "/internal/affiliate/program/summary?"},
+		{"/v1/affiliate/program/statements?month=2026-12&foo=bar", "/internal/affiliate/program/statements?month=2026-12"},
+		{"/v1/affiliate/program/timeseries?granularity=week&days=30&z=9", "/internal/affiliate/program/timeseries?days=30&granularity=week"},
+	} {
+		req := httptest.NewRequest(http.MethodGet, tc.reqPath, nil)
+		req.Header.Set("Authorization", "Bearer "+unrestrictedKey)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s = %d %s", tc.reqPath, rec.Code, rec.Body.String())
+		}
+		mu.Lock()
+		got := gotQueries[len(gotQueries)-1]
+		mu.Unlock()
+		if got != tc.wantTail {
+			t.Fatalf("GET %s upstream=%q want %q", tc.reqPath, got, tc.wantTail)
+		}
+	}
+
+	// 1a. Overlong allowlisted query param is rejected with 400 + no-store.
+	longReq := httptest.NewRequest(http.MethodGet, "/v1/affiliate/program/statements?month="+strings.Repeat("a", 40), nil)
+	longReq.Header.Set("Authorization", "Bearer "+unrestrictedKey)
+	longRec := httptest.NewRecorder()
+	h.ServeHTTP(longRec, longReq)
+	if longRec.Code != http.StatusBadRequest || !strings.Contains(longRec.Body.String(), "invalid_request") || !strings.Contains(longRec.Header().Get("Cache-Control"), "no-store") {
+		t.Fatalf("overlong query param = %d cc=%q %s, want 400 invalid_request + no-store", longRec.Code, longRec.Header().Get("Cache-Control"), longRec.Body.String())
+	}
+
+	// 1b. 365-day daily timeseries payload (>75 KiB) passes without 502.
+	mu.Lock()
+	largeTimeseries = true
+	mu.Unlock()
+	bigReq := httptest.NewRequest(http.MethodGet, "/v1/affiliate/program/timeseries?granularity=day&days=365", nil)
+	bigReq.Header.Set("Authorization", "Bearer "+unrestrictedKey)
+	bigRec := httptest.NewRecorder()
+	h.ServeHTTP(bigRec, bigReq)
+	if bigRec.Code != http.StatusOK || len(bigRec.Body.Bytes()) <= stakeProxyMaxResult {
+		t.Fatalf("365-day timeseries = %d len=%d (want 200 and >%d bytes)", bigRec.Code, len(bigRec.Body.Bytes()), stakeProxyMaxResult)
+	}
+
+	// 2. Non-GET is rejected with 405.
+	postReq := httptest.NewRequest(http.MethodPost, "/v1/affiliate/program/me", nil)
+	postReq.Header.Set("Authorization", "Bearer "+unrestrictedKey)
+	postRec := httptest.NewRecorder()
+	h.ServeHTTP(postRec, postReq)
+	if postRec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST program/me = %d, want 405", postRec.Code)
+	}
+
+	// 3. Demo token & wallet session are rejected with 403.
+	for _, hdrs := range []map[string]string{
+		{"X-Demo-Token": "demo-tok"},
+		{"Authorization": "Bearer " + walletSessionBearerPrefix + "abc"},
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/v1/affiliate/program/me", nil)
+		for k, v := range hdrs {
+			req.Header.Set(k, v)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("ephemeral token %v = %d, want 403", hdrs, rec.Code)
+		}
+	}
+
+	// 4. Budgeted key is rejected with 403 program_restricted_key and Cache-Control: no-store.
+	budgetKey, budgetRec := issueKey(t, store, cfg, "acct_prog")
+	mu.Lock()
+	budgetsByKey[budgetRec.KeyID] = 5_000_000
+	mu.Unlock()
+	bReq := httptest.NewRequest(http.MethodGet, "/v1/affiliate/program/me", nil)
+	bReq.Header.Set("Authorization", "Bearer "+budgetKey)
+	bRec := httptest.NewRecorder()
+	h.ServeHTTP(bRec, bReq)
+	if bRec.Code != http.StatusForbidden || !strings.Contains(bRec.Body.String(), "program_restricted_key") || !strings.Contains(bRec.Header().Get("Cache-Control"), "no-store") {
+		t.Fatalf("budgeted key = %d cc=%q %s", bRec.Code, bRec.Header().Get("Cache-Control"), bRec.Body.String())
+	}
+
+	// 5. Model-allowlist key is rejected with 403 program_restricted_key.
+	allowKey, allowRec := issueKey(t, store, cfg, "acct_prog")
+	db := openDeviceTestDB(t, dbPath)
+	if _, err := db.Exec(`UPDATE api_key_allowed_models SET allowed_models_json = '["deepseek/deepseek-v4.1-flash"]' WHERE key_id = ?`, allowRec.KeyID); err != nil {
+		t.Fatalf("set allowlist: %v", err)
+	}
+	aReq := httptest.NewRequest(http.MethodGet, "/v1/affiliate/program/summary", nil)
+	aReq.Header.Set("Authorization", "Bearer "+allowKey)
+	aRec := httptest.NewRecorder()
+	h.ServeHTTP(aRec, aReq)
+	if aRec.Code != http.StatusForbidden || !strings.Contains(aRec.Body.String(), "program_restricted_key") || !strings.Contains(aRec.Header().Get("Cache-Control"), "no-store") {
+		t.Fatalf("allowlist key = %d cc=%q %s", aRec.Code, aRec.Header().Get("Cache-Control"), aRec.Body.String())
+	}
+
+	// 6. Key-budget lookup failure fails closed with 503 and Cache-Control: no-store.
+	mu.Lock()
+	budgetsDown = true
+	mu.Unlock()
+	dReq := httptest.NewRequest(http.MethodGet, "/v1/affiliate/program/me", nil)
+	dReq.Header.Set("Authorization", "Bearer "+unrestrictedKey)
+	dRec := httptest.NewRecorder()
+	h.ServeHTTP(dRec, dReq)
+	if dRec.Code != http.StatusServiceUnavailable || !strings.Contains(dRec.Header().Get("Cache-Control"), "no-store") {
+		t.Fatalf("budgets down = %d cc=%q %s, want 503 + no-store", dRec.Code, dRec.Header().Get("Cache-Control"), dRec.Body.String())
+	}
+
+	// 7. Rate limit enforces 429 on /v1/affiliate/program/*.
+	mu.Lock()
+	budgetsDown = false
+	mu.Unlock()
+	hit429 := false
+	for i := 0; i < programRateLimitRPM+5; i++ {
+		r := httptest.NewRequest(http.MethodGet, "/v1/affiliate/program/me", nil)
+		r.Header.Set("Authorization", "Bearer "+unrestrictedKey)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, r)
+		if rec.Code == http.StatusTooManyRequests {
+			hit429 = true
+			if rec.Header().Get("Retry-After") == "" {
+				t.Fatalf("429 missing Retry-After")
+			}
+			break
+		}
+	}
+	if !hit429 {
+		t.Fatalf("expected /v1/affiliate/program/* to enforce rate limit with 429")
+	}
+
+	// 8. Fallback rate limiter enforces 15 RPM even when plansLimits is nil.
+	var bareSrv Server
+	lim := bareSrv.programRateLimiter()
+	if lim == nil || lim != bareSrv.programRateLimiter() {
+		t.Fatalf("expected stable non-nil fallback limiter when plansLimits is nil")
+	}
+	now := time.Unix(1_700_000_000, 0).UTC()
+	for i := 0; i < programRateLimitRPM; i++ {
+		if !lim.allowPerMinute("acct_fb|affiliate_program", programRateLimitRPM, now).Admitted {
+			t.Fatalf("fallback limiter rejected request %d within RPM", i+1)
+		}
+	}
+	if lim.allowPerMinute("acct_fb|affiliate_program", programRateLimitRPM, now).Admitted {
+		t.Fatalf("fallback limiter admitted request past RPM")
+	}
+
+	// 9. Pre-auth/method/ephemeral rejections on /v1/affiliate/program/* include Cache-Control: no-store.
+	nsPostReq := httptest.NewRequest(http.MethodPost, "/v1/affiliate/program/me", nil)
+	nsPostRec := httptest.NewRecorder()
+	h.ServeHTTP(nsPostRec, nsPostReq)
+	if nsPostRec.Code != http.StatusMethodNotAllowed || nsPostRec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("POST program/me = %d cc=%q, want 405 + no-store", nsPostRec.Code, nsPostRec.Header().Get("Cache-Control"))
+	}
+	nsDemoReq := httptest.NewRequest(http.MethodGet, "/v1/affiliate/program/me", nil)
+	nsDemoReq.Header.Set("X-Demo-Token", "demo_tok")
+	nsDemoRec := httptest.NewRecorder()
+	h.ServeHTTP(nsDemoRec, nsDemoReq)
+	if nsDemoRec.Code != http.StatusForbidden || nsDemoRec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("demo GET program/me = %d cc=%q, want 403 + no-store", nsDemoRec.Code, nsDemoRec.Header().Get("Cache-Control"))
+	}
+}
+
+func TestGatewayAffiliateGoogleHeaderForwardingAndParity(t *testing.T) {
+	var gotGoogle string
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		gotGoogle = r.Header.Get(affiliateGoogleHeader)
+		return responseWithBody(http.StatusOK, http.Header{"Content-Type": []string{"application/json"}}, `{"code":"gg"}`), nil
+	})}
+	h, store, _, cfg := newRetryHarness(t, client, nil)
+	key := createAccountAndKey(t, store, cfg, "acct_gw_gg")
+	if err := store.AddAccountIdentity(context.Background(), storage.AccountIdentity{
+		AccountID:      "acct_gw_gg",
+		Provider:       "google",
+		ProviderUserID: "google-sub-12345",
+		CreatedAt:      fixedNow(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/v1/affiliate/me", nil)
+	req.Header.Set("Authorization", "Bearer "+key)
+	req.Header.Set(affiliateGoogleHeader, "spoofed-google-id")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || gotGoogle != "google-sub-12345" {
+		t.Fatalf("status=%d gotGoogle=%q, want 200 + google-sub-12345", rec.Code, gotGoogle)
+	}
+
+	// Enforce ADR-002 header constant parity directly against coordinator affiliateapi/handler.go.
+	const handlerPath = "../../../coordinator/internal/affiliateapi/handler.go"
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, handlerPath, nil, 0)
+	if err != nil {
+		t.Fatalf("parse %s: %v", handlerPath, err)
+	}
+	var coordHeader string
+	for _, decl := range file.Decls {
+		gd, ok := decl.(*ast.GenDecl)
+		if !ok || gd.Tok != token.CONST {
+			continue
+		}
+		for _, spec := range gd.Specs {
+			vs, ok := spec.(*ast.ValueSpec)
+			if !ok || len(vs.Names) != 1 || len(vs.Values) != 1 || vs.Names[0].Name != "GoogleUserIDHeader" {
+				continue
+			}
+			lit, ok := vs.Values[0].(*ast.BasicLit)
+			if !ok || lit.Kind != token.STRING {
+				t.Fatalf("GoogleUserIDHeader must be a string literal")
+			}
+			coordHeader, err = strconv.Unquote(lit.Value)
+			if err != nil {
+				t.Fatalf("unquote GoogleUserIDHeader: %v", err)
+			}
+		}
+	}
+	if coordHeader != affiliateGoogleHeader {
+		t.Fatalf("gateway affiliateGoogleHeader %q != coordinator GoogleUserIDHeader %q", affiliateGoogleHeader, coordHeader)
 	}
 }

@@ -36,9 +36,9 @@ func (s *Store) UpdateIdentityEmailIfEmpty(ctx context.Context, provider, provid
 // QuotaRefillCandidates returns the accounts eligible for the quota-refill
 // email on q.DayUTC. An account qualifies only if all of these hold:
 //
-//   - it has a GitHub identity with a non-empty, non-noreply email (instant
-//     email, wallet and keyless prepaid accounts have no GitHub identity and
-//     are excluded by the id prefixes too);
+//   - it has a GitHub or Google identity with a non-empty, non-noreply email
+//     (instant email, wallet and keyless prepaid accounts have no OAuth identity
+//     and are excluded by the id prefixes too);
 //   - accounts.status is active and quota_class is default (prepaid-only,
 //     wholesale and other special classes are skipped);
 //   - quota-refill mail is not turned off;
@@ -87,7 +87,7 @@ func (s *Store) QuotaRefillCandidates(ctx context.Context, q storage.QuotaRefill
 			FROM (
 				SELECT i.account_id AS account_id, MIN(i.email) AS email
 				  FROM account_identities i
-				 WHERE i.provider = 'github'
+				 WHERE i.provider IN ('github', 'google')
 				   AND i.email <> ''
 				   AND lower(i.email) NOT LIKE '%@users.noreply.github.com'
 				 GROUP BY i.account_id
@@ -215,6 +215,69 @@ func (s *Store) FinishEmailNotification(ctx context.Context, accountID, template
 		return storage.ErrNotFound
 	}
 	return tx.Commit()
+}
+
+// ReleaseEmailNotificationClaim deletes an un-sent claim row (status='failed'
+// and empty provider_message_id) so a transient pre-send failure such as a
+// primary eligibility read error or pre-send sleep cancellation can be retried
+// on the next poll. Never deletes a 'sent' row or any row carrying a provider id.
+func (s *Store) ReleaseEmailNotificationClaim(ctx context.Context, accountID, template, dayUTC string) error {
+	_, err := s.db.ExecContext(ctx, `
+		DELETE FROM email_notification_log
+		 WHERE account_id = ? AND template = ? AND day_utc = ?
+		   AND status = 'failed' AND provider_message_id = ''`,
+		accountID, template, dayUTC)
+	return err
+}
+
+// CountEmailNotificationAttempts counts the send attempts for template on
+// dayUTC: log rows with status sent or failed. A row claimed for a send still
+// in flight reads as failed, so it counts too; rows skipped before any send
+// do not.
+func (s *Store) CountEmailNotificationAttempts(ctx context.Context, template, dayUTC string) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM email_notification_log
+		 WHERE day_utc = ? AND template = ? AND status IN ('sent', 'failed')`,
+		dayUTC, template).Scan(&n)
+	return n, err
+}
+
+// CountEmailNotificationAttemptsCreatedOnDay counts send attempts for
+// template whose claim/send timestamp (created_at, UTC RFC3339Nano) falls
+// on sendDayUTC (YYYY-MM-DD), regardless of the idempotency day_utc bucket.
+func (s *Store) CountEmailNotificationAttemptsCreatedOnDay(ctx context.Context, template, sendDayUTC string) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, `
+		SELECT COUNT(*) FROM email_notification_log
+		 WHERE template = ? AND status IN ('sent', 'failed')
+		   AND substr(created_at, 1, 10) = ?`,
+		template, sendDayUTC).Scan(&n)
+	return n, err
+}
+
+// EmailNotificationCounts returns log row counts grouped by day, template and
+// status for days on or after fromDayUTC, newest day first. Read-only and
+// aggregate: it selects no account id, address or provider message id.
+func (s *Store) EmailNotificationCounts(ctx context.Context, fromDayUTC string) ([]storage.EmailNotificationCount, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT day_utc, template, status, COUNT(*) FROM email_notification_log
+		 WHERE day_utc >= ?
+		 GROUP BY day_utc, template, status
+		 ORDER BY day_utc DESC, template, status`, fromDayUTC)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []storage.EmailNotificationCount
+	for rows.Next() {
+		var c storage.EmailNotificationCount
+		if err := rows.Scan(&c.DayUTC, &c.Template, &c.Status, &c.Count); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, rows.Err()
 }
 
 // PruneEmailNotificationLog deletes log rows for days before beforeDayUTC.

@@ -7,8 +7,6 @@ import (
 	"errors"
 	"math"
 	"net/http"
-	"net/url"
-	"sort"
 	"strings"
 	"sync"
 
@@ -158,23 +156,6 @@ func extractChatModelCandidates(rawModels json.RawMessage, primaryModel string) 
 // plus `models`), bounding fan-out to five dispatch attempts.
 const maxModelCandidates = 5
 
-// rewriteBodyForCandidateModel rewrites the JSON request body to target a
-// single candidate model and removes any `models` fallback array so upstream
-// coordinator/provider validation sees a standard single-model request.
-func rewriteBodyForCandidateModel(body []byte, candidateModel string) ([]byte, error) {
-	var obj map[string]json.RawMessage
-	if err := json.Unmarshal(body, &obj); err != nil {
-		return nil, err
-	}
-	encodedModel, err := json.Marshal(candidateModel)
-	if err != nil {
-		return nil, err
-	}
-	obj["model"] = encodedModel
-	delete(obj, "models")
-	return json.Marshal(obj)
-}
-
 func (s *Server) isAttestedTEERoute(model string) bool {
 	if s == nil || s.routerBackend == nil {
 		return false
@@ -187,87 +168,19 @@ func (s *Server) isAttestedTEERoute(model string) bool {
 }
 
 // privacyTargets keeps only the upstream legs served by the model's TEE
-// route (same scheme and host as its EHBP upstream). Under
+// route (same origin as its EHBP upstream, teeOrigin). Under
 // X-Malibu-Sort: privacy a plaintext prompt must never reach another leg,
 // including verified-equivalent failover legs.
 func privacyTargets(modelCfg config.RouterBackendModelConfig, targets []routedUpstreamTarget) []routedUpstreamTarget {
-	if !isTEERoutedModel(modelCfg) {
-		return nil
-	}
-	teeURL, err := url.Parse(strings.TrimSpace(modelCfg.EHBPUpstreamURL))
-	if err != nil || teeURL.Host == "" {
+	tee, ok := teeRouteOriginFor(modelCfg)
+	if !ok {
 		return nil
 	}
 	out := make([]routedUpstreamTarget, 0, len(targets))
 	for _, t := range targets {
-		u, err := url.Parse(t.baseURL)
-		if err != nil {
-			continue
-		}
-		if strings.EqualFold(u.Scheme, teeURL.Scheme) && strings.EqualFold(u.Host, teeURL.Host) {
+		if tee.matches(t.baseURL) {
 			out = append(out, t)
 		}
-	}
-	return out
-}
-
-func (s *Server) filterPrivacyCandidates(candidates []string) []string {
-	if len(candidates) == 0 {
-		return nil
-	}
-	filtered := make([]string, 0, len(candidates))
-	for _, cand := range candidates {
-		if s.isAttestedTEERoute(cand) {
-			filtered = append(filtered, cand)
-		}
-	}
-	return filtered
-}
-
-func (s *Server) sortCandidateModels(ctx context.Context, candidates []string, sortMode string) []string {
-	if len(candidates) <= 1 || sortMode == "" || sortMode == sortModePrivacy {
-		return candidates
-	}
-	type rankedCandidate struct {
-		model string
-		score float64
-		idx   int
-	}
-	var rateCache *publicRateCardDerivedCache
-	if sortMode == sortModePrice {
-		if rc, ok := s.loadPublicRateCardCacheForDiscovery(ctx); ok {
-			rateCache = rc
-		}
-	}
-	ranked := make([]rankedCandidate, len(candidates))
-	for i, cand := range candidates {
-		score := 0.0
-		switch sortMode {
-		case sortModePrice:
-			score = s.candidateModelPriceRank(rateCache, cand)
-		case sortModeLatency:
-			score = s.candidateModelLatencyRank(cand)
-		case sortModeThroughput:
-			score = s.candidateModelThroughputRank(cand)
-		}
-		ranked[i] = rankedCandidate{model: cand, score: score, idx: i}
-	}
-	sort.SliceStable(ranked, func(i, j int) bool {
-		if sortMode == sortModeThroughput {
-			if math.Abs(ranked[i].score-ranked[j].score) > 1e-9 {
-				return ranked[i].score > ranked[j].score
-			}
-			return ranked[i].idx < ranked[j].idx
-		}
-		// price and latency: lower is better; +Inf sorts last.
-		if ranked[i].score != ranked[j].score {
-			return ranked[i].score < ranked[j].score
-		}
-		return ranked[i].idx < ranked[j].idx
-	})
-	out := make([]string, len(ranked))
-	for i, r := range ranked {
-		out[i] = r.model
 	}
 	return out
 }
@@ -541,7 +454,7 @@ func (w *fallbackAttemptWriter) shouldRetryPreStreamFallback(ctx, upCtx context.
 		"invalid_request", "invalid_request_body", "invalid_sort_header", "invalid_trust_header", "zdr_stateful_unsupported", "enclave_cache_route_unsupported",
 		"n_must_be_1", "unsupported_sampling_parameter", "invalid_conversation_tag",
 		"settlement_failed", "privacy_mode_unsatisfied", "tool_calls_dropped", "routed_billing_unavailable",
-		"quota_reservation_failed", "request_timeout", "provider_timeout":
+		"quota_reservation_failed", "request_timeout", "request_body_timeout", "provider_timeout":
 		return false
 	}
 	if w.status == http.StatusTooManyRequests || w.status >= http.StatusInternalServerError {

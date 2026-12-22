@@ -34,6 +34,9 @@ type APIKeySummary struct {
 	Status        string
 	CreatedAt     time.Time
 	RevokedAt     time.Time
+	// Label names the client a key was issued to (api_key_labels; set for
+	// SPEC-006-R040 device keys). Empty for other keys.
+	Label string
 }
 
 type KeyValidation struct {
@@ -48,8 +51,10 @@ type KeyValidation struct {
 	Active           bool
 	CreatedAt        time.Time
 	AllowedModels    []string
+	DefaultTrustTier string
 	// AllowedModelsSynced: the gateway holds a readable mirror of the key's
-	// allowed_models. False means it must be re-read from the coordinator.
+	// allowed_models and default_trust_tier. False means it must be re-read
+	// from the coordinator.
 	AllowedModelsSynced bool
 }
 
@@ -63,7 +68,7 @@ type OAuthState struct {
 	// /auth/github/start query string to the /auth/github/callback handler.
 	// Binding it to the state row (rather than a sibling cookie) eliminates
 	// stale-cookie pollution, parallel-flow races, and uncleared cookies on
-	// early callback errors. Currently the only non-empty value is "mint".
+	// early callback errors. Non-empty values: "mint" and "seller_bind".
 	Action     string
 	CreatedAt  time.Time
 	ExpiresAt  time.Time
@@ -71,12 +76,75 @@ type OAuthState struct {
 }
 
 type OAuthHandoff struct {
-	TokenHash  []byte
-	AccountID  string
-	Action     string
-	CreatedAt  time.Time
-	ExpiresAt  time.Time
-	ConsumedAt time.Time
+	TokenHash    []byte
+	AccountID    string
+	Action       string
+	IsNewAccount bool
+	CreatedAt    time.Time
+	ExpiresAt    time.Time
+	ConsumedAt   time.Time
+}
+
+// DeviceAuthorization is one RFC 8628 device authorization (SPEC-006-R040,
+// malibu-core#300). Only the SHA-256 of the device code is stored; the API
+// key is minted at the poll that collects it, so no key or reusable secret is
+// ever stored here.
+type DeviceAuthorization struct {
+	DeviceCodeHash  []byte
+	UserCode        string // normalised: 8 characters, no dash
+	ClientName      string
+	StartIP         string // client IP that called start
+	StartSubnet     string // its IPv4 /24 or IPv6 /48; caps live rows, shown to the approver
+	Status          string // pending | approved | denied
+	AccountID       string
+	ApproverKeyID   string
+	IntervalSeconds int
+	CreatedAt       time.Time
+	ExpiresAt       time.Time
+	DecidedAt       time.Time
+	LastPolledAt    time.Time
+}
+
+// DeviceStartCaps bound live (unexpired) device authorizations: MaxLive in
+// total and MaxLivePerSubnet per start subnet.
+type DeviceStartCaps struct {
+	MaxLive          int
+	MaxLivePerSubnet int
+}
+
+// DeviceKeyLimit bounds what one approved device authorization may mint:
+// MaxActiveKeys is the most active API keys the account may hold after the
+// mint; the poll denies (and mints nothing) past it.
+type DeviceKeyLimit struct {
+	MaxActiveKeys int
+}
+
+// DevicePollPolicy is what the gateway decided before an approved poll may
+// mint: MaxActiveKeys as in DeviceKeyLimit, and Withdraw when the approving
+// key gained a coordinator budget or other control since it approved
+// (SPEC-052-R006), which denies the authorization and mints nothing.
+type DevicePollPolicy struct {
+	MaxActiveKeys int
+	Withdraw      bool
+}
+
+// Device poll outcomes (RFC 8628 section 3.5).
+const (
+	DevicePollPending  = "authorization_pending"
+	DevicePollSlowDown = "slow_down"
+	DevicePollExpired  = "expired_token"
+	DevicePollDenied   = "access_denied"
+	DevicePollApproved = "approved"
+)
+
+// DevicePollResult is what one poll observed and did. On DevicePollApproved
+// the key passed to PollDeviceAuthorization was inserted for AccountID and
+// the authorization was deleted in the same transaction.
+type DevicePollResult struct {
+	Outcome         string
+	IntervalSeconds int
+	ClientName      string
+	AccountID       string
 }
 
 type SignupEvent struct {
@@ -106,6 +174,10 @@ const (
 	SignupSurfaceGitHubSubnet = "signup_github_subnet"
 	SignupSurfaceGitHubGlobal = "signup_github_global"
 
+	SignupSurfaceGoogle       = "signup_google"
+	SignupSurfaceGoogleSubnet = "signup_google_subnet"
+	SignupSurfaceGoogleGlobal = "signup_google_global"
+
 	SignupSurfaceWallet       = "signup_wallet"
 	SignupSurfaceWalletSubnet = "signup_wallet_subnet"
 	SignupSurfaceWalletGlobal = "signup_wallet_global"
@@ -131,6 +203,7 @@ const (
 var SignupMetricSurfaces = []string{
 	SignupSurfaceShared,
 	SignupSurfaceGitHub, SignupSurfaceGitHubSubnet, SignupSurfaceGitHubGlobal,
+	SignupSurfaceGoogle, SignupSurfaceGoogleSubnet, SignupSurfaceGoogleGlobal,
 	SignupSurfaceWallet, SignupSurfaceWalletSubnet, SignupSurfaceWalletGlobal,
 	SignupSurfaceInstant, SignupSurfaceInstantSubnet, SignupSurfaceInstantEmail, SignupSurfaceInstantGlobal,
 	SignupSurfaceInstantProbe, SignupSurfaceInstantProbeSubnet, SignupSurfaceInstantProbeGlobal,
@@ -175,6 +248,16 @@ type SignupMetrics struct {
 	CreatedByProvider1h  map[string]int
 	CreatedByProvider24h map[string]int
 	ActiveBySurface      map[string]int
+}
+
+// SignupSummary is the aggregate-only signup history behind GET
+// /admin/signups/summary: account creations per signup_events provider,
+// all-time and per UTC day since the requested start. No account ids,
+// identities or IPs.
+type SignupSummary struct {
+	AllTimeByProvider map[string]int
+	// DailyByProvider maps a UTC date (YYYY-MM-DD) to provider counts.
+	DailyByProvider map[string]map[string]int
 }
 
 type PublicIssuanceReservation struct {
@@ -768,9 +851,11 @@ type KillSwitchState struct {
 	DemoOnly     bool `json:"demo_only"`
 	AllPublicAPI bool `json:"all_public_api"`
 	// InstantSignupOff closes SPEC-006-R031 instant signup.
-	InstantSignupOff bool      `json:"instant_signup_off"`
-	Version          int64     `json:"version"`
-	UpdatedAt        time.Time `json:"updated_at"`
+	InstantSignupOff bool `json:"instant_signup_off"`
+	// SellerMarketplaceOff stops the SPEC-056 seller API and routing.
+	SellerMarketplaceOff bool      `json:"seller_marketplace_off"`
+	Version              int64     `json:"version"`
+	UpdatedAt            time.Time `json:"updated_at"`
 }
 
 type ExplorerBuyerQuery struct {

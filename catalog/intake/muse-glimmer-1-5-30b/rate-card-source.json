@@ -1,0 +1,27 @@
+{
+  "classes": {
+    "class-32b": {
+      "completion_rate_per_mtok": 320000,
+      "prompt_cache_hit_rate_per_mtok": 28000,
+      "prompt_rate_per_mtok": 112000
+    }
+  },
+  "generated_at": "2026-12-19T00:00:00Z",
+  "global_multiplier_ppm": 1000000,
+  "policy_version": "autotune-policy-v1",
+  "provider_share_bps": 9000,
+  "rows": {
+    "default": {
+      "completion_rate_per_mtok": 1000000,
+      "prompt_cache_hit_rate_per_mtok": 125000,
+      "prompt_rate_per_mtok": 500000
+    },
+    "duckets/muse-glimmer-1.5-30b-mlx": {
+      "completion_rate_per_mtok": 320000,
+      "prompt_cache_hit_rate_per_mtok": 28000,
+      "prompt_rate_per_mtok": 112000
+    }
+  },
+  "schema_version": "macprovider.rate-card-source.v1",
+  "usd_per_million_credits": 1.0
+}

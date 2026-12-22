@@ -77,20 +77,26 @@ func TestEveryCoordinatorChatBuilderNegotiatesSignedFinality(t *testing.T) {
 		"disclosure.go:coordinatorRoutingMetadataFresh":                   true, // GET operator /internal/routing
 		"ehbp.go:fetchEHBPUpstreamKeys":                                   true, // GET TEE /.well-known/hpke-keys
 		"ehbp_attestation.go:fetchEHBPUpstreamAttestation":                true, // GET TEE /v1/ehbp/attestation
-		"ehbp.go:forwardEHBPToTEE":                                        true, // POST TEE enclave /v1/{chat/completions,responses,messages}
+		"ehbp.go:forwardEHBPToTEEWithClient":                              true, // POST TEE enclave /v1/{chat/completions,responses,messages}
+		"tee_sealed_only.go:fetchUpstreamEvidence":                        true, // GET TEE /v1/ehbp/upstream-evidence/{validated digest} (malibu-core#18)
 		"public_feeds.go:fetchPublicFeed":                                 true, // GET public stats and rate-card feeds
+		"media_pricing.go:fetchMediaRateCard":                             true, // GET the coordinator media rate card (unsigned, display prices)
 		"receipts.go:fetchCoordinatorBuyerReceipt":                        true, // GET /internal/settlement/receipts
 		"router_backend.go:newRoutedChatRequest":                          true, // POST configured outbound router backend
 		"router_backend.go:doCoordinatorBillingJSON":                      true, // POST/GET coordinator /internal/{routed,media}-billing/*
 		"media_images.go:callImageUpstream":                               true, // POST configured image upstream /v1/images/*
+		"media_audio.go:callAudioUpstream":                                true, // POST configured voice upstream (speech, transcription)
 		"media_videos.go:createUpstreamVideo":                             true, // POST configured video upstream /v1/videos
 		"media_videos.go:pollUpstreamVideo":                               true, // GET configured video upstream /v1/videos/{validated id}
 		"media_videos.go:deleteUpstreamVideo":                             true, // DELETE configured video upstream /v1/videos/{validated id}
 		"media_videos.go:serveVideoContent":                               true, // GET configured video upstream /v1/videos/{validated id}/content
+		"support_webhook.go:deliver":                                      true, // POST configured support webhook
 		"router_backend.go:runFlopProofWorker":                            true, // POST coordinator /internal/flop/routed-execution
 		"router_discovery.go:fetchDiscoveredModelsFromSource":             true, // GET configured outbound router /v1/models
+		"router_seller.go:newSellerChatRequest":                           true, // POST allowlisted seller base URL /chat/completions
 		"server.go:handleStickyDelete":                                    true, // DELETE operator /internal/sticky
-		"server.go:statusFromPoolz":                                       true, // GET operator /poolz
+		"server.go:fetchPoolz":                                            true, // GET operator /poolz
+		"runtime_policy.go:fetchCoordinatorGatewayPolicy":                 true, // GET operator /internal/gateway-policy
 		"settlement_reconcile.go:fetchCoordinatorSettlementFinalityQuery": true, // GET /internal/settlement/finality
 		"wallet_onchain.go:callOnChainJSONRPC":                            true, // POST configured read-only blockchain RPC
 	}

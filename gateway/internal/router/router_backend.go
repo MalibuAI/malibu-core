@@ -1,10 +1,10 @@
 package router
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
@@ -20,6 +20,7 @@ import (
 	"net/http/httptrace"
 	"net/netip"
 	"net/url"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -29,6 +30,7 @@ import (
 	"unicode"
 
 	"github.com/augstar/macprovider-gateway/internal/config"
+	"github.com/augstar/macprovider-gateway/internal/outbound"
 	"github.com/augstar/macprovider-gateway/internal/settlement/journal"
 	"github.com/augstar/macprovider-gateway/internal/storage"
 )
@@ -84,7 +86,7 @@ type routedClientCacheKey struct {
 type routerBackendState struct {
 	ordered         []config.RouterBackendModelConfig
 	byKey           map[string]config.RouterBackendModelConfig
-	modelSem        map[string]chan struct{}
+	modelSlots      map[string]*routedModelSlots
 	breakerThresh   int
 	breakerCooldown time.Duration
 	snapshotVersion int64
@@ -106,8 +108,11 @@ type routerBackendManager struct {
 	client                 *http.Client
 	nonStreamClient        *http.Client
 	nonStreamHeaderTimeout time.Duration
+	dynamicNonStreamHeader time.Duration
+	dynamicNonStreamClient *http.Client
 	billingClient          *http.Client
-	globalSem              chan struct{}
+	policyFn               func() *RuntimePolicy
+	slots                  *routedSlotPool
 	acctMu                 sync.Mutex
 	acctInFlight           map[string]int
 	cacheSecret            []byte
@@ -129,6 +134,8 @@ type routerBackendManager struct {
 
 	flopProofOnce sync.Once
 	flopProofCh   chan flopProofSubmission
+
+	seller atomic.Pointer[sellerRouting]
 }
 
 type flopProofSubmission struct {
@@ -141,15 +148,46 @@ type flopProofSubmission struct {
 }
 
 type routedUpstreamTarget struct {
-	baseURL         string
-	apiKey          string
-	upstreamID      string
-	headerTimeout   time.Duration
-	equivalentGroup string
-	verifiedEquiv   *bool
+	baseURL           string
+	apiKey            string
+	upstreamID        string
+	headerTimeout     time.Duration
+	equivalentGroup   string
+	verifiedEquiv     *bool
+	unlimitedEligible bool
 	// zdr is the operator's zero-data-retention flag for this leg
 	// (X-Malibu-Trust: zdr). Never inferred.
 	zdr bool
+}
+
+func isRelayBaseURL(rawURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return false
+	}
+	return strings.Contains(u.Path, "/_relay/")
+}
+
+// unlimitedTargetsFor restricts Unlimited Plan traffic strictly to relay or
+// explicitly marked unlimited_eligible upstreams (checked against the full
+// configured upstream count totalConfigured so trust/privacy filtering cannot
+// narrow a multi-upstream model down to a single non-relay target). Single-target
+// models without multi-upstream alternatives rely on coordinator admission only
+// covering relay-backed Unlimited models.
+func unlimitedTargetsFor(rawTargets []routedUpstreamTarget, totalConfigured int) []routedUpstreamTarget {
+	out := make([]routedUpstreamTarget, 0, len(rawTargets))
+	for _, t := range rawTargets {
+		if t.unlimitedEligible || isRelayBaseURL(t.baseURL) {
+			out = append(out, t)
+		}
+	}
+	if len(out) > 0 {
+		return out
+	}
+	if totalConfigured == 1 && len(rawTargets) == 1 {
+		return rawTargets
+	}
+	return nil
 }
 
 type routerBreakerState struct {
@@ -161,12 +199,7 @@ type routerBreakerState struct {
 }
 
 func cloneTransportWithHeaderTimeout(d time.Duration) *http.Transport {
-	var tr *http.Transport
-	if baseTr, ok := http.DefaultTransport.(*http.Transport); ok && baseTr != nil {
-		tr = baseTr.Clone()
-	} else {
-		tr = &http.Transport{}
-	}
+	tr := outbound.NewTransport()
 	tr.ResponseHeaderTimeout = d
 	return tr
 }
@@ -187,7 +220,7 @@ func cloneTransportWithConnectAndHeaderTimeout(connectTimeout, headerTimeout tim
 func buildRouterBackendState(
 	models []config.RouterBackendModelConfig,
 	perModelCap int,
-	prevSem map[string]chan struct{},
+	prevSlots map[string]*routedModelSlots,
 	breakerThresh int,
 	breakerCooldown time.Duration,
 	snapshotVersion int64,
@@ -197,20 +230,20 @@ func buildRouterBackendState(
 ) *routerBackendState {
 	ordered := append([]config.RouterBackendModelConfig(nil), models...)
 	byKey := make(map[string]config.RouterBackendModelConfig, len(ordered)*2)
-	modelSem := make(map[string]chan struct{}, len(ordered))
+	modelSlots := make(map[string]*routedModelSlots, len(ordered))
 	if perModelCap < 1 {
 		perModelCap = 1
 	}
 	for _, m := range ordered {
 		byKey[strings.ToLower(strings.TrimSpace(m.ID))] = m
 		byKey[config.NormalizeModelKey(m.ID)] = m
-		if prevSem != nil {
-			if existing, ok := prevSem[m.ID]; ok && existing != nil {
-				modelSem[m.ID] = existing
+		if prevSlots != nil {
+			if existing, ok := prevSlots[m.ID]; ok && existing != nil {
+				modelSlots[m.ID] = existing
 				continue
 			}
 		}
-		modelSem[m.ID] = make(chan struct{}, perModelCap)
+		modelSlots[m.ID] = newRoutedModelSlots(perModelCap)
 	}
 	// Index operator-configured aliases second so primary model IDs always win.
 	for _, m := range ordered {
@@ -233,7 +266,7 @@ func buildRouterBackendState(
 	return &routerBackendState{
 		ordered:         ordered,
 		byKey:           byKey,
-		modelSem:        modelSem,
+		modelSlots:      modelSlots,
 		breakerThresh:   max(breakerThresh, 1),
 		breakerCooldown: max(breakerCooldown, time.Second),
 		snapshotVersion: snapshotVersion,
@@ -274,7 +307,7 @@ func newRouterBackendManager(cfg config.RouterBackendConfig, keyHashSecret strin
 		nonStreamClient:        &http.Client{Transport: cloneTransportWithHeaderTimeout(nonStreamHeaderTimeout), CheckRedirect: noRedirect},
 		nonStreamHeaderTimeout: nonStreamHeaderTimeout,
 		billingClient:          &http.Client{Timeout: routedBillingTimeout, CheckRedirect: noRedirect},
-		globalSem:              make(chan struct{}, globalCap),
+		slots:                  newRoutedSlotPool(globalCap, time.Duration(cfg.SlotQueueMaxWaitMs)*time.Millisecond, cfg.SlotQueueMaxDepth),
 		acctInFlight:           make(map[string]int),
 		cacheSecret:            []byte(secret),
 		headerClients:          make(map[routedClientCacheKey]*http.Client),
@@ -331,6 +364,17 @@ func (s *Server) trackRoutedHold(holdID string) func() {
 	}
 }
 
+// routedHoldsInFlightSnapshot copies the set of routed holds in flight.
+func (s *Server) routedHoldsInFlightSnapshot() map[string]struct{} {
+	s.routedMu.Lock()
+	defer s.routedMu.Unlock()
+	out := make(map[string]struct{}, len(s.routedInFlight))
+	for id := range s.routedInFlight {
+		out[id] = struct{}{}
+	}
+	return out
+}
+
 func (s *Server) isRoutedHoldInFlight(holdID string) bool {
 	if strings.TrimSpace(holdID) == "" {
 		return false
@@ -341,7 +385,24 @@ func (s *Server) isRoutedHoldInFlight(holdID string) bool {
 	return ok
 }
 
+func (m *routerBackendManager) currentPolicy() *RuntimePolicy {
+	if m != nil && m.policyFn != nil {
+		return m.policyFn()
+	}
+	return nil
+}
+
+// matchModel resolves model to its routed config. A "-free" spelling of the
+// free access paid model resolves to the free access route (never the paid
+// one), whether or not free access is on.
 func (m *routerBackendManager) matchModel(model string) (config.RouterBackendModelConfig, bool) {
+	if cfg, ok, handled := m.matchFreeAccessModel(model); handled {
+		return cfg, ok
+	}
+	return m.matchModelBase(model)
+}
+
+func (m *routerBackendManager) matchModelBase(model string) (config.RouterBackendModelConfig, bool) {
 	st := m.currentState()
 	if st == nil {
 		return config.RouterBackendModelConfig{}, false
@@ -349,7 +410,7 @@ func (m *routerBackendManager) matchModel(model string) (config.RouterBackendMod
 	if entry, ok := st.byKey[strings.ToLower(strings.TrimSpace(model))]; ok {
 		return entry, true
 	}
-	if entry, ok := st.byKey[config.NormalizeModelKey(model)]; ok {
+	if entry, ok := st.byKey[m.currentPolicy().NormalizeModelKey(model)]; ok {
 		return entry, true
 	}
 	return config.RouterBackendModelConfig{}, false
@@ -401,13 +462,14 @@ func (m *routerBackendManager) upstreamsFor(modelCfg config.RouterBackendModelCo
 				upstreamID = strings.TrimSpace(modelCfg.UpstreamID)
 			}
 			targets = append(targets, routedUpstreamTarget{
-				baseURL:         baseURL,
-				apiKey:          apiKey,
-				upstreamID:      upstreamID,
-				headerTimeout:   resolveRoutedHeaderTimeout(u.HeaderTimeoutSeconds, modelCfg.HeaderTimeoutSeconds, m.cfg.HeaderTimeoutSeconds, defaultRoutedUpstreamHeaderTimer),
-				equivalentGroup: strings.TrimSpace(u.EquivalentGroup),
-				verifiedEquiv:   u.VerifiedEquivalent,
-				zdr:             u.ZDR,
+				baseURL:           baseURL,
+				apiKey:            apiKey,
+				upstreamID:        upstreamID,
+				headerTimeout:     resolveRoutedHeaderTimeout(u.HeaderTimeoutSeconds, modelCfg.HeaderTimeoutSeconds, m.cfg.HeaderTimeoutSeconds, defaultRoutedUpstreamHeaderTimer),
+				equivalentGroup:   strings.TrimSpace(u.EquivalentGroup),
+				verifiedEquiv:     u.VerifiedEquivalent,
+				unlimitedEligible: u.UnlimitedEligible,
+				zdr:               u.ZDR,
 			})
 		}
 		if len(targets) > 0 {
@@ -426,10 +488,38 @@ func (m *routerBackendManager) upstreamsFor(modelCfg config.RouterBackendModelCo
 	}}
 }
 
+func (m *routerBackendManager) clientForNonStreamHeader(headerTimeout time.Duration) *http.Client {
+	if headerTimeout <= m.nonStreamHeaderTimeout {
+		return m.nonStreamClient
+	}
+	m.headerClientsMu.Lock()
+	defer m.headerClientsMu.Unlock()
+	if m.dynamicNonStreamClient != nil && headerTimeout <= m.dynamicNonStreamHeader {
+		return m.dynamicNonStreamClient
+	}
+	if old := m.dynamicNonStreamClient; old != nil {
+		old.CloseIdleConnections()
+	}
+	noRedirect := func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	c := &http.Client{
+		Transport:     cloneTransportWithHeaderTimeout(headerTimeout),
+		CheckRedirect: noRedirect,
+	}
+	m.dynamicNonStreamClient = c
+	m.dynamicNonStreamHeader = headerTimeout
+	return c
+}
+
 func (m *routerBackendManager) clientForAttempt(connectTimeout time.Duration, streaming bool) *http.Client {
+	return m.clientForAttemptWithNonStreamHeader(connectTimeout, m.nonStreamHeaderTimeout, streaming)
+}
+
+func (m *routerBackendManager) clientForAttemptWithNonStreamHeader(connectTimeout, nonStreamHeaderTimeout time.Duration, streaming bool) *http.Client {
 	headerTimeout := connectTimeout
 	if !streaming {
-		headerTimeout = m.nonStreamHeaderTimeout
+		headerTimeout = nonStreamHeaderTimeout
 		if headerTimeout < connectTimeout {
 			headerTimeout = connectTimeout
 		}
@@ -532,63 +622,84 @@ func (m *routerBackendManager) recordFailure(endpoint string, now time.Time) {
 	m.breakerMu.Unlock()
 }
 
-func (m *routerBackendManager) acquireSlots(modelID, accountID string, accountLimit int) (func(), string, bool) {
+// acquireSlots takes the account's routed concurrency slot (never waits),
+// then one global and one per-model routed slot. With wait.allow and the slot
+// queue enabled it waits FIFO for the global/model slots for up to
+// router_backend.slot_queue_max_wait_ms, holding the account slot meanwhile;
+// ctx ending gives up the place. Refusals hold nothing. The returned release
+// is idempotent; waited reports whether the request queued.
+func (m *routerBackendManager) acquireSlots(ctx context.Context, modelID, accountID string, accountLimit int, wait routedSlotWait) (release func(), code string, ok, waited bool) {
+	release, _, code, ok, waited = m.acquireSlotsWithRemaining(ctx, modelID, accountID, accountLimit, wait)
+	return release, code, ok, waited
+}
+
+func (m *routerBackendManager) acquireSlotsWithRemaining(ctx context.Context, modelID, accountID string, accountLimit int, wait routedSlotWait) (release func(), remaining int, code string, ok, waited bool) {
 	if accountID != "" && accountLimit > 0 {
 		m.acctMu.Lock()
 		if m.acctInFlight[accountID] >= accountLimit {
 			m.acctMu.Unlock()
-			return nil, "account_concurrency_exceeded", false
+			return nil, 0, "account_concurrency_exceeded", false, false
 		}
 		m.acctInFlight[accountID]++
+		remaining = max(0, accountLimit-m.acctInFlight[accountID])
 		m.acctMu.Unlock()
 	}
+	var acctOnce sync.Once
 	releaseAcct := func() {
-		if accountID == "" || accountLimit <= 0 {
-			return
-		}
-		m.acctMu.Lock()
-		if cur := m.acctInFlight[accountID]; cur <= 1 {
-			delete(m.acctInFlight, accountID)
-		} else {
-			m.acctInFlight[accountID] = cur - 1
-		}
-		m.acctMu.Unlock()
+		acctOnce.Do(func() {
+			if accountID == "" || accountLimit <= 0 {
+				return
+			}
+			m.acctMu.Lock()
+			if cur := m.acctInFlight[accountID]; cur <= 1 {
+				delete(m.acctInFlight, accountID)
+			} else {
+				m.acctInFlight[accountID] = cur - 1
+			}
+			m.acctMu.Unlock()
+		})
 	}
 
-	select {
-	case m.globalSem <- struct{}{}:
-	default:
-		releaseAcct()
-		return nil, "routed_backend_busy", false
-	}
-	var sem chan struct{}
+	var ms *routedModelSlots
 	if st := m.currentState(); st != nil {
-		sem = st.modelSem[modelID]
+		ms = st.modelSlots[modelID]
 	}
-	if sem == nil {
-		var once sync.Once
-		return func() {
-			once.Do(func() {
-				<-m.globalSem
-				releaseAcct()
-			})
-		}, "", true
-	}
-	select {
-	case sem <- struct{}{}:
-		var once sync.Once
-		return func() {
-			once.Do(func() {
-				<-sem
-				<-m.globalSem
-				releaseAcct()
-			})
-		}, "", true
-	default:
-		<-m.globalSem
+	releaseSlots, ok, waited := m.slots.acquire(ctx, ms, wait)
+	if !ok {
 		releaseAcct()
-		return nil, "routed_backend_busy", false
+		return nil, 0, "routed_backend_busy", false, waited
 	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			releaseSlots()
+			releaseAcct()
+		})
+	}, remaining, "", true, waited
+}
+
+// acquireGlobalAndModelSlots acquires global and per-model routed slots without
+// claiming a per-account general routed concurrency slot (used after an
+// Unlimited Plan request releases its general lease and wins an Unlimited slot).
+func (m *routerBackendManager) acquireGlobalAndModelSlots(ctx context.Context, modelID string, wait routedSlotWait) (func(), string, bool) {
+	release, code, ok, _ := m.acquireSlots(ctx, modelID, "", 0, wait)
+	return release, code, ok
+}
+
+// routedSlotWaitFor decides whether a routed request may wait for a slot.
+// Spillover attempts and non-final models[] fallback candidates never wait
+// (they have somewhere else to go while the request deadline is fresh);
+// demo subjects and instant-signup-bounded accounts never wait, so cheap
+// identities cannot hold queue places. The account ID bounds one account's
+// waiters; bodyBytes counts against the queued-bytes bound.
+func (s *Server) routedSlotWaitFor(r *http.Request, accountID string, spillover bool, bodyBytes int) routedSlotWait {
+	if s.routerBackend == nil || !s.routerBackend.slots.queueEnabled() {
+		return routedSlotWait{} // queue off: no extra lookups on the hot path
+	}
+	if spillover || fallbackAttemptLedgerFrom(r) != nil || accountID == "" || strings.HasPrefix(accountID, "demo:") || s.isInstantSignupBounded(accountID) {
+		return routedSlotWait{}
+	}
+	return routedSlotWait{allow: true, key: accountID, bytes: int64(bodyBytes)}
 }
 
 func (m *routerBackendManager) cacheKeyFor(cacheScope, upstreamModel string, now time.Time) string {
@@ -748,6 +859,9 @@ func (s *Server) mergeRouterBackendModels(body map[string]any, poolID string, is
 		seenNorm[normID] = struct{}{}
 		data = append(data, s.buildRoutedModelEntry(m, created, isDemo, seenExactLower))
 	}
+	if entry := s.freeAccessModelEntry(created, isDemo, seenExactLower); entry != nil {
+		data = append(data, entry)
+	}
 	body["data"] = data
 }
 
@@ -784,10 +898,7 @@ func jsonNumberAsInt64(v any) int64 {
 }
 
 func (s *Server) buildRoutedModelEntry(m config.RouterBackendModelConfig, created int64, isDemo bool, seenExactLower map[string]bool) map[string]any {
-	ownedBy := strings.TrimSpace(m.OwnedBy)
-	if ownedBy == "" {
-		ownedBy = "macprovider"
-	}
+	ownedBy := publicOwnedBy(m.OwnedBy)
 	maxOut := s.effectiveRouterMaxOutputTokens(m, isDemo)
 	toolChoice := []string{}
 	if m.Tools {
@@ -878,8 +989,16 @@ func routedModelAliases(m config.RouterBackendModelConfig, seenExactLower map[st
 }
 
 func (s *Server) effectiveRouterMaxOutputTokens(m config.RouterBackendModelConfig, isDemo bool) int64 {
+	return s.effectiveRouterMaxOutputTokensWithPolicy(m, isDemo, s.policy())
+}
+
+func (s *Server) effectiveRouterMaxOutputTokensWithPolicy(m config.RouterBackendModelConfig, isDemo bool, p *RuntimePolicy) int64 {
+	if p == nil {
+		p = s.policy()
+	}
+	limits := p.Limits
 	var limit int64
-	if explicit, ok := s.cfg.Limits.ExplicitModelMaxOutputTokens(m.ID); ok && explicit > 0 {
+	if explicit, ok := limits.ExplicitModelMaxOutputTokens(m.ID); ok && explicit > 0 {
 		limit = explicit
 		if m.MaxOutputTokens > 0 && m.MaxOutputTokens < limit {
 			limit = m.MaxOutputTokens
@@ -893,10 +1012,10 @@ func (s *Server) effectiveRouterMaxOutputTokens(m config.RouterBackendModelConfi
 			limit = defaultDiscoveryMaxOutputTokens
 		}
 	} else {
-		limit = s.cfg.Limits.MaxOutputTokensForModel(m.ID)
+		limit = limits.MaxOutputTokensForModel(m.ID)
 	}
-	if isDemo && s.cfg.Limits.DemoMaxTokensPerRequest > 0 && s.cfg.Limits.DemoMaxTokensPerRequest < limit {
-		limit = s.cfg.Limits.DemoMaxTokensPerRequest
+	if isDemo && limits.DemoMaxTokensPerRequest > 0 && limits.DemoMaxTokensPerRequest < limit {
+		limit = limits.DemoMaxTokensPerRequest
 	}
 	return limit
 }
@@ -925,6 +1044,7 @@ func (s *Server) coordinatorServesModel(ctx context.Context, model string) (bool
 }
 
 type routedBillingAdmitRequest struct {
+	HoldID               string `json:"hold_id,omitempty"`
 	AccountID            string `json:"account_id"`
 	RequestID            string `json:"request_id"`
 	Model                string `json:"model"`
@@ -932,22 +1052,46 @@ type routedBillingAdmitRequest struct {
 	Day                  string `json:"day"`
 	MaxPromptTokensBound int64  `json:"max_prompt_tokens_bound"`
 	MaxOutputTokensBound int64  `json:"max_output_tokens_bound"`
+	ClampOutputTokens    bool   `json:"clamp_output_tokens,omitempty"`
 	// KeyID is the calling API key (SPEC-052-R006); the coordinator decodes
 	// this body strictly, so it must run a version that knows the field.
 	KeyID string `json:"key_id,omitempty"`
 	// VideoInput carries optional bounded video-input metering hints (#64).
 	VideoInput *routedVideoInputPayload `json:"video_input,omitempty"`
+	// FreeAccess asks for the free access admit (router_backend.free_access).
+	// A coordinator that does not know the field refuses the body, so a free
+	// request is never admitted as a paid one.
+	FreeAccess bool `json:"free_access,omitempty"`
 }
 
 type routedBillingAdmitResponse struct {
-	HoldID                      string `json:"hold_id"`
-	AccountID                   string `json:"account_id"`
-	RequestID                   string `json:"request_id"`
-	Model                       string `json:"model"`
-	NormalizedModel             string `json:"normalized_model"`
-	Funding                     string `json:"funding"`
-	Day                         string `json:"day"`
-	BoundCredits                int64  `json:"bound_credits"`
+	HoldID            string `json:"hold_id"`
+	AccountID         string `json:"account_id"`
+	RequestID         string `json:"request_id"`
+	Model             string `json:"model"`
+	NormalizedModel   string `json:"normalized_model"`
+	Funding           string `json:"funding"`
+	Day               string `json:"day"`
+	MaxOutputTokens   int64  `json:"max_output_tokens,omitempty"`
+	BoundCredits      int64  `json:"bound_credits"`
+	PromoBoundCredits int64  `json:"promo_bound_credits,omitempty"`
+	StripeFunded      bool   `json:"stripe_funded,omitempty"`
+	WholesaleApplied  bool   `json:"wholesale_applied,omitempty"`
+	// UnlimitedApplied marks a zero-bound Unlimited Plan hold (SPEC-005
+	// Appendix I); unlimited_plan.go applies its gateway rules.
+	UnlimitedApplied bool `json:"unlimited_applied,omitempty"`
+	// UnlimitedAgents is the subscription's agent count on an Unlimited
+	// admit (0 from an older coordinator defaults to 1 legacy seat =
+	// unlimitedSlotsPerSeat, i.e. 2 concurrent slots).
+	UnlimitedAgents int `json:"unlimited_agents,omitempty"`
+	// UnlimitedLane ("fast" or "slow") and UnlimitedDailyResetMs come with an
+	// Unlimited admit for the X-Malibu-Priority and X-Malibu-Daily-Reset-At
+	// response headers (absent from an older coordinator).
+	UnlimitedLane         string `json:"unlimited_lane,omitempty"`
+	UnlimitedDailyResetMs int64  `json:"unlimited_daily_reset_ms,omitempty"`
+	// FreeAccessApplied is the coordinator's confirmation of a zero-bound
+	// free access hold.
+	FreeAccessApplied           bool   `json:"free_access_applied,omitempty"`
 	PromptRatePerMtok           int64  `json:"prompt_rate_per_mtok"`
 	PromptCacheHitRatePerMtok   int64  `json:"prompt_cache_hit_rate_per_mtok"`
 	CompletionRateMtok          int64  `json:"completion_rate_per_mtok"`
@@ -958,6 +1102,15 @@ type routedBillingAdmitResponse struct {
 	VideoBoundCredits           int64  `json:"video_bound_credits,omitempty"`
 	VideoRateCardSHA256         string `json:"video_rate_card_sha256,omitempty"`
 	VideoVisualIncludedInPrompt bool   `json:"video_visual_included_in_prompt,omitempty"`
+	// OfflineEligible, PrepaidAvailableCredits and KeyRemainingCredits are
+	// the coordinator's offline-admission snapshot (SPEC-005 §2.1d item 6);
+	// routed_offline_admit.go keeps them for an outage.
+	OfflineEligible         bool   `json:"offline_eligible,omitempty"`
+	PrepaidAvailableCredits int64  `json:"prepaid_available_credits,omitempty"`
+	KeyRemainingCredits     *int64 `json:"key_remaining_credits,omitempty"`
+	// Offline marks a hold this gateway admitted offline. Set only locally
+	// by tryRoutedOfflineAdmit, never decoded from a coordinator answer.
+	Offline bool `json:"-"`
 }
 
 // ptrInt64 returns a pointer to a copy of v.
@@ -1001,7 +1154,13 @@ type routedBillingCloseRequest struct {
 	CompletionTokens   int64                    `json:"completion_tokens"`
 	VideoInput         *routedVideoInputPayload `json:"video_input,omitempty"`
 	UseBound           bool                     `json:"use_bound"`
+	UseBoundObserved   bool                     `json:"use_bound_observed,omitempty"`
 	SettleReason       string                   `json:"settle_reason"`
+	// Seller attribution (SPEC-005), set only for seller-served closes.
+	SupplierOfferID     string `json:"supplier_offer_id,omitempty"`
+	SellerAccountID     string `json:"seller_account_id,omitempty"`
+	SellerPayoutAddress string `json:"seller_payout_address,omitempty"`
+	SellerEarnedCredits int64  `json:"seller_earned_credits,omitempty"`
 }
 
 type routedBillingCloseResponse struct {
@@ -1020,13 +1179,23 @@ type routedBillingCloseResponse struct {
 	ProviderCredits           int64  `json:"provider_credits"`
 	OperatorCredits           int64  `json:"operator_credits"`
 	SettleReason              string `json:"settle_reason"`
+	// OverdraftCredits is the USDC deficit increase an offline hold's close
+	// caused (SPEC-005 §2.1d item 6); absent on every other close.
+	OverdraftCredits int64 `json:"overdraft_credits,omitempty"`
 }
 
 type routedBillingHTTPError struct {
-	Status  int
-	Type    string
-	Code    string
-	Message string
+	Status    int
+	Type      string
+	Code      string
+	Message   string
+	RawStatus int
+	RawCode   string
+	// RetryAfter is the coordinator's wait on plan_slow_lane_paced.
+	RetryAfter time.Duration
+	// ClampRetry marks the error of the clamped second admit attempt; an
+	// offline admit never follows it.
+	ClampRetry bool
 }
 
 func (e *routedBillingHTTPError) Error() string {
@@ -1042,10 +1211,133 @@ func (s *Server) admitRoutedBilling(ctx context.Context, req routedBillingAdmitR
 	if strings.TrimSpace(out.HoldID) == "" {
 		return routedBillingAdmitResponse{}, &routedBillingHTTPError{
 			Status: http.StatusServiceUnavailable, Type: "server_error", Code: "routed_billing_unavailable",
-			Message: "Coordinator routed billing returned incomplete admission response",
+			Message: "Routed billing returned incomplete admission response", RawStatus: http.StatusOK,
 		}
 	}
 	return out, nil
+}
+
+func newGatewayRoutedHoldID() (string, error) {
+	var buf [16]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return "", err
+	}
+	return "rh_" + hex.EncodeToString(buf[:]), nil
+}
+
+// admitRoutedBillingWithBalanceClamp attempts a standard routed admission first,
+// and on a balance, allowance, or key-budget refusal with MaxOutputTokensBound > 1,
+// retries once with ClampOutputTokens=true and a fresh gateway-generated hold_id
+// so high-max-output models remain usable without colliding with RequestID retries
+// (MalibuAI/malibu-core#268).
+func (s *Server) admitRoutedBillingWithBalanceClamp(ctx context.Context, req routedBillingAdmitRequest) (routedBillingAdmitResponse, *routedBillingHTTPError) {
+	// With the offline admit on, the caller sends its own hold id
+	// (routedOfflineAdmitHoldID) so a late admit of the same request reuses
+	// it; otherwise the coordinator generates one, as before.
+	if !s.offlineAdmitConfig().Enabled {
+		req.HoldID = ""
+	}
+	req.ClampOutputTokens = false
+	ctx1, cancel1 := context.WithTimeout(ctx, routedBillingTimeout)
+	resp, err := s.admitRoutedBilling(ctx1, req)
+	cancel1()
+	s.observeRoutedAdmitForOffline(req, resp, err)
+	if err == nil {
+		return resp, nil
+	}
+	if (err.Code != "insufficient_balance" && err.Code != "allowance_exhausted" && err.Code != "key_budget_exceeded") || req.MaxOutputTokensBound <= 1 {
+		return routedBillingAdmitResponse{}, err
+	}
+	clampHoldID, idErr := newGatewayRoutedHoldID()
+	if idErr != nil {
+		return routedBillingAdmitResponse{}, &routedBillingHTTPError{
+			Status:  http.StatusServiceUnavailable,
+			Type:    "server_error",
+			Code:    "routed_billing_unavailable",
+			Message: "Failed to allocate clamped routed billing hold id",
+		}
+	}
+	clampReq := req
+	clampReq.HoldID = clampHoldID
+	clampReq.ClampOutputTokens = true
+	ctx2, cancel2 := context.WithTimeout(ctx, routedBillingTimeout)
+	resp2, err2 := s.admitRoutedBilling(ctx2, clampReq)
+	cancel2()
+	if err2 == nil {
+		if strings.TrimSpace(resp2.HoldID) == "" || resp2.MaxOutputTokens <= 0 || resp2.MaxOutputTokens > req.MaxOutputTokensBound {
+			cancelHoldID := strings.TrimSpace(resp2.HoldID)
+			if cancelHoldID == "" {
+				cancelHoldID = clampHoldID
+			}
+			s.cancelPreDispatchRoutedHold(req, cancelHoldID, "invalid_clamped_admit", resp2.Funding, resp2.Day, false)
+			return routedBillingAdmitResponse{}, &routedBillingHTTPError{
+				Status:  http.StatusServiceUnavailable,
+				Type:    "server_error",
+				Code:    "routed_billing_unavailable",
+				Message: "Routed billing returned invalid clamped token bound",
+			}
+		}
+		return resp2, nil
+	}
+	// Attempt 1 already validated the base JSON schema on the coordinator, so a
+	// 400 invalid_request_body on Attempt 2 (which adds only hold_id and
+	// clamp_output_tokens) uniquely identifies an older DisallowUnknownFields coordinator.
+	if err2.RawStatus == http.StatusBadRequest && err2.RawCode == "invalid_request_body" {
+		return routedBillingAdmitResponse{}, err
+	}
+	if err2.RawStatus < 400 || err2.RawStatus >= 500 {
+		s.cancelPreDispatchRoutedHold(req, clampHoldID, "admit_retry_ambiguous", req.Funding, req.Day, true)
+	}
+	err2.ClampRetry = true
+	return routedBillingAdmitResponse{}, err2
+}
+
+// cancelPreDispatchRoutedHold performs best-effort zero-credit cancellation by
+// holdID for a hold that never dispatched upstream (invalid_clamped_admit or
+// admit_retry_ambiguous), journaling EffectRoutedClose under a hold-scoped
+// RequestID so it can never collide with a subsequent buyer retry reusing
+// req.RequestID / Idempotency-Key.
+func (s *Server) cancelPreDispatchRoutedHold(req routedBillingAdmitRequest, holdID, reason, funding, day string, journalOnNotFound bool) {
+	var cancelErr *routedBillingHTTPError
+	for attempt := 0; attempt < 2; attempt++ {
+		closeCtx, closeCancel := context.WithTimeout(context.Background(), routedBillingTimeout)
+		cancelErr = s.closeRoutedBilling(closeCtx, routedBillingCloseRequest{
+			HoldID:       holdID,
+			SettleReason: reason,
+		})
+		closeCancel()
+		isTerminal4xx := cancelErr != nil && cancelErr.RawStatus >= 400 && cancelErr.RawStatus < 500 && cancelErr.RawStatus != http.StatusTooManyRequests
+		if cancelErr == nil || cancelErr.Status == http.StatusNotFound || cancelErr.Status == http.StatusConflict || isTerminal4xx {
+			break
+		}
+	}
+	if cancelErr == nil || cancelErr.Status == http.StatusConflict || (!journalOnNotFound && cancelErr.Status == http.StatusNotFound) {
+		return
+	}
+	if s.journal != nil {
+		if wErr := s.journal.WriteEffect(journal.Record{
+			Version:            journal.RecordVersion,
+			Kind:               journal.KindEffect,
+			AccountID:          req.AccountID,
+			RequestID:          req.RequestID + ":hold:" + holdID,
+			Effect:             journal.EffectRoutedClose,
+			WrittenAtUnixMS:    s.now().UTC().UnixMilli(),
+			RoutedHoldID:       holdID,
+			RoutedUseBound:     false,
+			RoutedSettleReason: reason,
+			RoutedModel:        req.Model,
+			RoutedFunding:      funding,
+			RoutedDay:          day,
+		}); wErr != nil {
+			slog.Warn("failed to journal zero-credit cancel for pre-dispatch routed hold",
+				"account_id", req.AccountID, "request_id", req.RequestID, "hold_id", holdID, "reason", reason, "close_error", cancelErr, "journal_error", wErr)
+		}
+		return
+	}
+	if cancelErr.Status != http.StatusNotFound {
+		slog.Warn("failed to cancel pre-dispatch routed hold",
+			"account_id", req.AccountID, "request_id", req.RequestID, "hold_id", holdID, "reason", reason, "error", cancelErr)
+	}
 }
 
 func (s *Server) closeRoutedBilling(ctx context.Context, req routedBillingCloseRequest) *routedBillingHTTPError {
@@ -1056,6 +1348,15 @@ func (s *Server) closeRoutedBilling(ctx context.Context, req routedBillingCloseR
 func (s *Server) closeRoutedBillingWithResponse(ctx context.Context, req routedBillingCloseRequest) (routedBillingCloseResponse, *routedBillingHTTPError) {
 	var out routedBillingCloseResponse
 	err := s.callRoutedBillingJSON(ctx, routedBillingClosePath, req, &out)
+	// Preserve zero compat floor during gateway-first rolling deploys or
+	// coordinator rollbacks: an older DisallowUnknownFields coordinator rejects
+	// use_bound_observed with 400 invalid_request_body.
+	if err != nil && req.UseBoundObserved && err.RawStatus == http.StatusBadRequest && err.RawCode == "invalid_request_body" {
+		compatReq := req
+		compatReq.UseBoundObserved = false
+		out = routedBillingCloseResponse{}
+		err = s.callRoutedBillingJSON(ctx, routedBillingClosePath, compatReq, &out)
+	}
 	return out, err
 }
 
@@ -1137,7 +1438,7 @@ func (s *Server) callRoutedBillingJSON(ctx context.Context, path string, payload
 	if call.transportFailed || call.status >= 500 {
 		return &routedBillingHTTPError{
 			Status: http.StatusServiceUnavailable, Type: "server_error", Code: "routed_billing_unavailable",
-			Message: "Coordinator routed billing unavailable",
+			Message: "Routed billing unavailable", RawStatus: call.status,
 		}
 	}
 	if call.status >= 200 && call.status < 300 {
@@ -1145,7 +1446,7 @@ func (s *Server) callRoutedBillingJSON(ctx context.Context, path string, payload
 			if err := json.Unmarshal(call.body, out); err != nil {
 				return &routedBillingHTTPError{
 					Status: http.StatusServiceUnavailable, Type: "server_error", Code: "routed_billing_unavailable",
-					Message: "Coordinator routed billing response invalid",
+					Message: "Routed billing response invalid", RawStatus: call.status,
 				}
 			}
 		}
@@ -1154,40 +1455,54 @@ func (s *Server) callRoutedBillingJSON(ctx context.Context, path string, payload
 	if call.status == http.StatusNotFound && path == routedBillingAdmitPath {
 		return &routedBillingHTTPError{
 			Status: http.StatusServiceUnavailable, Type: "server_error", Code: "routed_billing_unavailable",
-			Message: "Coordinator routed billing endpoint unavailable",
+			Message: "Routed billing endpoint unavailable", RawStatus: call.status,
 		}
 	}
 	var env struct {
 		Error struct {
-			Type    string `json:"type"`
-			Code    string `json:"code"`
-			Message string `json:"message"`
+			Type         string `json:"type"`
+			Code         string `json:"code"`
+			Message      string `json:"message"`
+			RetryAfterMs int64  `json:"retry_after_ms"`
 		} `json:"error"`
 	}
 	_ = json.Unmarshal(call.body, &env)
 	switch env.Error.Code {
+	case "plan_slow_lane_paced":
+		ms := env.Error.RetryAfterMs
+		if ms <= 0 {
+			ms = 1000
+		} else if ms > 3_600_000 {
+			ms = 3_600_000
+		}
+		wait := time.Duration(ms) * time.Millisecond
+		return &routedBillingHTTPError{Status: http.StatusTooManyRequests, Type: "rate_limit_exceeded", Code: "plan_slow_lane_paced", Message: "Unlimited Plan slow lane is pacing requests after the 24h full-speed allowance; retry after Retry-After (see X-Malibu-Next-Admit-At for the full wait)", RawStatus: call.status, RawCode: env.Error.Code, RetryAfter: wait}
 	case "routed_model_unpriced":
-		return &routedBillingHTTPError{Status: http.StatusBadRequest, Type: "invalid_request_error", Code: "routed_model_unpriced", Message: "Routed model has no active pricing"}
+		return &routedBillingHTTPError{Status: http.StatusBadRequest, Type: "invalid_request_error", Code: "routed_model_unpriced", Message: "Routed model has no active pricing", RawStatus: call.status, RawCode: env.Error.Code}
 	case "insufficient_balance", "key_budget_exceeded", "allowance_exhausted":
 		st, typ, code, msg := buyerBalanceRefusal(env.Error.Code, "routed request")
-		return &routedBillingHTTPError{Status: st, Type: typ, Code: code, Message: msg}
+		return &routedBillingHTTPError{Status: st, Type: typ, Code: code, Message: msg, RawStatus: call.status, RawCode: env.Error.Code}
 	case "model_not_allowed_for_key":
-		return &routedBillingHTTPError{Status: http.StatusForbidden, Type: "permission_error", Code: "model_not_allowed_for_key", Message: keyModelNotAllowedMessage}
+		return &routedBillingHTTPError{Status: http.StatusForbidden, Type: "permission_error", Code: "model_not_allowed_for_key", Message: keyModelNotAllowedMessage, RawStatus: call.status, RawCode: env.Error.Code}
 	case "routed_model_billing_unsupported":
-		return &routedBillingHTTPError{Status: http.StatusForbidden, Type: "permission_error", Code: "routed_model_billing_unsupported", Message: "Account billing mode is unsupported on routed models"}
+		return &routedBillingHTTPError{Status: http.StatusForbidden, Type: "permission_error", Code: "routed_model_billing_unsupported", Message: "Account billing mode is unsupported on routed models", RawStatus: call.status, RawCode: env.Error.Code}
+	case "plan_slots_busy":
+		return &routedBillingHTTPError{Status: http.StatusTooManyRequests, Type: "rate_limit_exceeded", Code: "plan_slots_busy", Message: "All Unlimited plan agent slots are busy; retry when one finishes", RawStatus: call.status, RawCode: env.Error.Code}
 	case "routed_hold_conflict":
-		return &routedBillingHTTPError{Status: http.StatusConflict, Type: "invalid_request_error", Code: "duplicate_request_id", Message: "Request ID has already been used"}
+		return &routedBillingHTTPError{Status: http.StatusConflict, Type: "invalid_request_error", Code: "duplicate_request_id", Message: "Request ID has already been used", RawStatus: call.status, RawCode: env.Error.Code}
 	case "routed_hold_not_found":
-		return &routedBillingHTTPError{Status: http.StatusNotFound, Type: "invalid_request_error", Code: "routed_hold_not_found", Message: "Routed hold not found"}
+		return &routedBillingHTTPError{Status: http.StatusNotFound, Type: "invalid_request_error", Code: "routed_hold_not_found", Message: "Routed hold not found", RawStatus: call.status, RawCode: env.Error.Code}
 	default:
 		if path == routedBillingAdmitPath {
 			return &routedBillingHTTPError{
 				Status: http.StatusServiceUnavailable, Type: "server_error", Code: "routed_billing_unavailable",
-				Message: "Coordinator routed billing rejected admission",
+				Message:   "Routed billing rejected admission",
+				RawStatus: call.status, RawCode: env.Error.Code,
 			}
 		}
 		return &routedBillingHTTPError{
 			Status: call.status, Type: env.Error.Type, Code: env.Error.Code, Message: env.Error.Message,
+			RawStatus: call.status, RawCode: env.Error.Code,
 		}
 	}
 }
@@ -1226,13 +1541,27 @@ func buildRoutedRequestPayloadWithHints(
 	hints *anthropicNativeHints,
 	cacheSalt string,
 ) ([]byte, error) {
+	body, _, err := buildRoutedRequestPayloadDetailed(rawBody, chat, modelCfg, upstreamID, maxCompletionTokens, cacheKey, hints, cacheSalt)
+	return body, err
+}
+
+func buildRoutedRequestPayloadDetailed(
+	rawBody []byte,
+	chat chatRequest,
+	modelCfg config.RouterBackendModelConfig,
+	upstreamID string,
+	maxCompletionTokens int64,
+	cacheKey string,
+	hints *anthropicNativeHints,
+	cacheSalt string,
+) ([]byte, map[string]bool, error) {
 	var rawMap map[string]json.RawMessage
 	if err := json.Unmarshal(rawBody, &rawMap); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	msgs, err := rebuildAllowlistedMessages(rawMap["messages"], modelCfg.Vision, modelCfg.AllowRemoteImageURLs)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if strings.TrimSpace(upstreamID) == "" {
 		upstreamID = modelCfg.UpstreamID
@@ -1242,7 +1571,9 @@ func buildRoutedRequestPayloadWithHints(
 		"messages":              msgs,
 		"max_completion_tokens": maxCompletionTokens,
 		"store":                 false,
-		"prompt_cache_key":      cacheKey,
+	}
+	if cacheKey != "" {
+		out["prompt_cache_key"] = cacheKey
 	}
 	if chat.Stream {
 		out["stream"] = true
@@ -1250,7 +1581,34 @@ func buildRoutedRequestPayloadWithHints(
 	} else if _, ok := rawMap["stream"]; ok {
 		out["stream"] = false
 	}
-	customToolsAllowed := modelCfg.Tools && modelCfg.EffectiveCustomTools()
+	var logprobsTrue bool
+	if rawLP, ok := rawMap["logprobs"]; ok && !bytes.Equal(bytes.TrimSpace(rawLP), []byte("null")) {
+		var lp bool
+		if err := json.Unmarshal(rawLP, &lp); err != nil {
+			return nil, nil, &routedClientRequestError{code: "invalid_request", message: "logprobs must be a boolean"}
+		}
+		logprobsTrue = lp
+	}
+	var hasTopLogprobs bool
+	if rawTLP, ok := rawMap["top_logprobs"]; ok && !bytes.Equal(bytes.TrimSpace(rawTLP), []byte("null")) {
+		trimmed := bytes.TrimSpace(rawTLP)
+		s := string(trimmed)
+		var n int64
+		if strings.HasPrefix(s, "-") || strings.ContainsAny(s, ".eE") || json.Unmarshal(trimmed, &n) != nil || n < 0 || n > 20 {
+			return nil, nil, &routedClientRequestError{code: "invalid_request", message: "top_logprobs must be an integer between 0 and 20"}
+		}
+		hasTopLogprobs = true
+	}
+	if hasTopLogprobs && !logprobsTrue {
+		return nil, nil, &routedClientRequestError{code: "invalid_request", message: "top_logprobs requires logprobs: true"}
+	}
+	if logprobsTrue {
+		return nil, nil, &routedClientRequestError{code: "unsupported_parameter", message: "logprobs is not supported on this model"}
+	}
+	nativeCustomAllowed := modelCfg.Tools && modelCfg.EffectiveCustomTools()
+	emulateCustomTools := modelCfg.Tools && !nativeCustomAllowed
+	var emulatedCustomTools map[string]bool
+	var declaredFunctionNames map[string]bool
 	for _, key := range []string{
 		"temperature", "top_p", "stop", "presence_penalty",
 		"frequency_penalty", "seed", "response_format", "tools", "tool_choice",
@@ -1259,29 +1617,58 @@ func buildRoutedRequestPayloadWithHints(
 		if val, ok := rawMap[key]; ok && !bytes.Equal(bytes.TrimSpace(val), []byte("null")) {
 			var decoded any
 			if err := json.Unmarshal(val, &decoded); err != nil {
-				return nil, &routedClientRequestError{code: "invalid_request", message: fmt.Sprintf("invalid %s", key)}
+				return nil, nil, &routedClientRequestError{code: "invalid_request", message: fmt.Sprintf("invalid %s", key)}
 			}
 			switch key {
 			case "reasoning_effort":
 				s, ok := decoded.(string)
 				if !ok {
-					return nil, &routedClientRequestError{code: "invalid_request", message: "reasoning_effort must be a string"}
+					return nil, nil, &routedClientRequestError{code: "invalid_request", message: "reasoning_effort must be a string"}
 				}
 				norm, valid := config.NormalizeRoutedReasoningEffort(modelCfg, s)
 				if !valid {
-					return nil, &routedClientRequestError{code: "unsupported_parameter", message: fmt.Sprintf("reasoning_effort %q is not supported", strings.TrimSpace(s))}
+					return nil, nil, &routedClientRequestError{code: "unsupported_parameter", message: fmt.Sprintf("reasoning_effort %q is not supported", strings.TrimSpace(s))}
 				}
 				decoded = norm
 			case "tools":
-				normTools, err := validateAndNormalizeRoutedTools(decoded, customToolsAllowed)
+				normTools, emuNames, fnNames, err := validateAndNormalizeRoutedToolsWithEmulation(decoded, nativeCustomAllowed, emulateCustomTools)
 				if err != nil {
-					return nil, err
+					return nil, nil, err
 				}
 				decoded = normTools
+				emulatedCustomTools = emuNames
+				declaredFunctionNames = fnNames
 			case "tool_choice":
-				normChoice, err := validateAndNormalizeRoutedToolChoice(decoded, customToolsAllowed)
+				normChoice, choiceCustomName, err := validateAndNormalizeRoutedToolChoiceWithEmulation(decoded, nativeCustomAllowed, emulateCustomTools)
 				if err != nil {
-					return nil, err
+					return nil, nil, err
+				}
+				if choiceCustomName != "" {
+					if declaredFunctionNames[choiceCustomName] {
+						return nil, nil, &routedClientRequestError{
+							code:    "invalid_tool_choice",
+							message: fmt.Sprintf("tool_choice type \"custom\" cannot select function tool %q", choiceCustomName),
+						}
+					}
+					if emulateCustomTools {
+						if emulatedCustomTools == nil {
+							emulatedCustomTools = make(map[string]bool)
+						}
+						emulatedCustomTools[choiceCustomName] = true
+					}
+				} else if emulateCustomTools && len(emulatedCustomTools) > 0 {
+					if choiceMap, ok := decoded.(map[string]any); ok {
+						if typ, _ := choiceMap["type"].(string); strings.EqualFold(strings.TrimSpace(typ), "function") {
+							if fnMap, ok := choiceMap["function"].(map[string]any); ok {
+								if targetName, _ := fnMap["name"].(string); emulatedCustomTools[targetName] {
+									return nil, nil, &routedClientRequestError{
+										code:    "invalid_tool_choice",
+										message: fmt.Sprintf("tool_choice type \"function\" cannot select custom tool %q", targetName),
+									}
+								}
+							}
+						}
+					}
 				}
 				decoded = normChoice
 			}
@@ -1302,16 +1689,22 @@ func buildRoutedRequestPayloadWithHints(
 			}
 		}
 	}
-	if !customToolsAllowed {
-		if msgs, _ := out["messages"].([]map[string]any); len(msgs) > 0 {
-			for _, msg := range msgs {
-				if tcs, ok := msg["tool_calls"].([]map[string]any); ok {
-					for _, tc := range tcs {
-						if typ, _ := tc["type"].(string); typ == "custom" {
-							return nil, &routedClientRequestError{code: "unsupported_tool_type", message: "custom tool calls are not supported on this route"}
-						}
-						if _, hasCustom := tc["custom"]; hasCustom {
-							return nil, &routedClientRequestError{code: "unsupported_tool_type", message: "custom tool calls are not supported on this route"}
+	if !nativeCustomAllowed {
+		if emulateCustomTools {
+			if err := rewriteEmulatedCustomToolHistoryInMessages(msgs); err != nil {
+				return nil, nil, err
+			}
+		} else {
+			if msgs, _ := out["messages"].([]map[string]any); len(msgs) > 0 {
+				for _, msg := range msgs {
+					if tcs, ok := msg["tool_calls"].([]map[string]any); ok {
+						for _, tc := range tcs {
+							if typ, _ := tc["type"].(string); strings.EqualFold(strings.TrimSpace(typ), "custom") {
+								return nil, nil, &routedClientRequestError{code: "unsupported_tool_type", message: "custom tool calls are not supported on this route"}
+							}
+							if _, hasCustom := tc["custom"]; hasCustom {
+								return nil, nil, &routedClientRequestError{code: "unsupported_tool_type", message: "custom tool calls are not supported on this route"}
+							}
 						}
 					}
 				}
@@ -1323,7 +1716,11 @@ func buildRoutedRequestPayloadWithHints(
 	if hints != nil && !modelCfg.DisableAnthropicNative && config.IsAnthropicClaudeModel(upstreamID) {
 		applyAnthropicNativeHints(out, hints, cacheSalt)
 	}
-	return json.Marshal(out)
+	encoded, err := json.Marshal(out)
+	if err != nil {
+		return nil, nil, err
+	}
+	return encoded, emulatedCustomTools, nil
 }
 
 func (s *Server) effectiveRouterContextWindow(m config.RouterBackendModelConfig) int {
@@ -1352,6 +1749,11 @@ func (s *Server) willDispatchRouted(ctx context.Context, r *http.Request, model 
 	modelCfg, isRouted := s.routerBackend.matchModel(model)
 	if !isRouted {
 		return config.RouterBackendModelConfig{}, false, nil
+	}
+	// The free access route is served only by the gateway's free path; the
+	// fleet never takes it (and never bills it as the paid model).
+	if modelCfg.FreeAccess {
+		return modelCfg, true, nil
 	}
 	// A TEE-routed model is served only by its configured TEE route: provider
 	// pool nodes advertising the same id never take its traffic.
@@ -1442,15 +1844,22 @@ func stripRoutedToolCacheControl(tool map[string]any) (map[string]any, bool) {
 }
 
 func validateAndNormalizeRoutedTools(raw any, customAllowed bool) (any, error) {
+	out, _, _, err := validateAndNormalizeRoutedToolsWithEmulation(raw, customAllowed, false)
+	return out, err
+}
+
+func validateAndNormalizeRoutedToolsWithEmulation(raw any, nativeCustomAllowed, emulateCustomTools bool) (any, map[string]bool, map[string]bool, error) {
 	items, ok := raw.([]any)
 	if !ok {
-		return nil, &routedClientRequestError{code: "invalid_tools", message: "tools must be an array"}
+		return nil, nil, nil, &routedClientRequestError{code: "invalid_tools", message: "tools must be an array"}
 	}
 	if len(items) == 0 {
-		return raw, nil
+		return raw, nil, nil, nil
 	}
 	out := make([]any, len(items))
 	changed := false
+	var emulated map[string]bool
+	var declaredFunctions map[string]bool
 	for i, item := range items {
 		tool, ok := item.(map[string]any)
 		if !ok {
@@ -1460,8 +1869,25 @@ func validateAndNormalizeRoutedTools(raw any, customAllowed bool) (any, error) {
 		typ, _ := tool["type"].(string)
 		_, hasCustom := tool["custom"]
 		if !strings.EqualFold(strings.TrimSpace(typ), "custom") {
-			if hasCustom && !customAllowed {
-				return nil, &routedClientRequestError{code: "unsupported_tool_type", message: "custom tools are not supported on this route"}
+			if hasCustom && !nativeCustomAllowed {
+				return nil, nil, nil, &routedClientRequestError{code: "unsupported_tool_type", message: "custom tools are not supported on this route"}
+			}
+			if strings.EqualFold(strings.TrimSpace(typ), "function") {
+				var fnName string
+				if fnMap, ok := tool["function"].(map[string]any); ok && fnMap != nil {
+					fnName, _ = fnMap["name"].(string)
+				} else {
+					fnName, _ = tool["name"].(string)
+				}
+				if fnName != "" {
+					if emulated[fnName] {
+						return nil, nil, nil, &routedClientRequestError{code: "invalid_tools", message: fmt.Sprintf("tools contains duplicate tool name %q", fnName)}
+					}
+					if declaredFunctions == nil {
+						declaredFunctions = make(map[string]bool)
+					}
+					declaredFunctions[fnName] = true
+				}
 			}
 			// Buyer tool-level cache_control is never forwarded: tools lead
 			// the upstream prompt-cache prefix, ahead of the per-credential
@@ -1474,20 +1900,36 @@ func validateAndNormalizeRoutedTools(raw any, customAllowed bool) (any, error) {
 			out[i] = item
 			continue
 		}
-		if !customAllowed {
-			return nil, &routedClientRequestError{code: "unsupported_tool_type", message: "custom tools are not supported on this route"}
+		if !nativeCustomAllowed && !emulateCustomTools {
+			return nil, nil, nil, &routedClientRequestError{code: "unsupported_tool_type", message: "custom tools are not supported on this route"}
 		}
 		cleanCustom, err := normalizeAndValidateRoutedCustomToolEntry(tool)
 		if err != nil {
-			return nil, err
+			return nil, nil, nil, err
 		}
-		out[i] = cleanCustom
+		if emulateCustomTools {
+			customObj, _ := cleanCustom["custom"].(map[string]any)
+			name, _ := customObj["name"].(string)
+			if declaredFunctions[name] || emulated[name] {
+				return nil, nil, nil, &routedClientRequestError{code: "invalid_tools", message: fmt.Sprintf("tools contains duplicate tool name %q", name)}
+			}
+			if emulated == nil {
+				emulated = make(map[string]bool)
+			}
+			emulated[name] = true
+			out[i] = map[string]any{
+				"type":     "function",
+				"function": responsesCustomToolAsFunction(customObj),
+			}
+		} else {
+			out[i] = cleanCustom
+		}
 		changed = true
 	}
 	if !changed {
-		return raw, nil
+		return raw, emulated, declaredFunctions, nil
 	}
-	return out, nil
+	return out, emulated, declaredFunctions, nil
 }
 
 func normalizeAndValidateRoutedCustomToolEntry(tool map[string]any) (map[string]any, error) {
@@ -1600,53 +2042,64 @@ func normalizeAndValidateCustomToolFormat(raw any) (map[string]any, error) {
 }
 
 func validateAndNormalizeRoutedToolChoice(raw any, customAllowed bool) (any, error) {
+	out, _, err := validateAndNormalizeRoutedToolChoiceWithEmulation(raw, customAllowed, false)
+	return out, err
+}
+
+func validateAndNormalizeRoutedToolChoiceWithEmulation(raw any, nativeCustomAllowed, emulateCustomTools bool) (any, string, error) {
 	m, ok := raw.(map[string]any)
 	if !ok {
-		return raw, nil
+		return raw, "", nil
 	}
 	typ, _ := m["type"].(string)
 	_, hasCustom := m["custom"]
 	if !strings.EqualFold(strings.TrimSpace(typ), "custom") {
-		if hasCustom && !customAllowed {
-			return nil, &routedClientRequestError{code: "unsupported_tool_type", message: "custom tool_choice is not supported on this route"}
+		if hasCustom && !nativeCustomAllowed {
+			return nil, "", &routedClientRequestError{code: "unsupported_tool_type", message: "custom tool_choice is not supported on this route"}
 		}
-		return raw, nil
+		return raw, "", nil
 	}
-	if !customAllowed {
-		return nil, &routedClientRequestError{code: "unsupported_tool_type", message: "custom tool_choice is not supported on this route"}
+	if !nativeCustomAllowed && !emulateCustomTools {
+		return nil, "", &routedClientRequestError{code: "unsupported_tool_type", message: "custom tool_choice is not supported on this route"}
 	}
 	var name string
 	if rawCustom, hasCustom := m["custom"]; hasCustom {
 		for k := range m {
 			if k != "type" && k != "custom" {
-				return nil, &routedClientRequestError{code: "invalid_tool_choice", message: fmt.Sprintf("custom tool_choice has unexpected field %q", k)}
+				return nil, "", &routedClientRequestError{code: "invalid_tool_choice", message: fmt.Sprintf("custom tool_choice has unexpected field %q", k)}
 			}
 		}
 		cm, ok := rawCustom.(map[string]any)
 		if !ok {
-			return nil, &routedClientRequestError{code: "invalid_tool_choice", message: "tool_choice.custom must be an object"}
+			return nil, "", &routedClientRequestError{code: "invalid_tool_choice", message: "tool_choice.custom must be an object"}
 		}
 		for k := range cm {
 			if k != "name" {
-				return nil, &routedClientRequestError{code: "invalid_tool_choice", message: fmt.Sprintf("tool_choice.custom has unsupported field %q", k)}
+				return nil, "", &routedClientRequestError{code: "invalid_tool_choice", message: fmt.Sprintf("tool_choice.custom has unsupported field %q", k)}
 			}
 		}
 		name, _ = cm["name"].(string)
 	} else {
 		for k := range m {
 			if k != "type" && k != "name" {
-				return nil, &routedClientRequestError{code: "invalid_tool_choice", message: fmt.Sprintf("custom tool_choice has unsupported field %q", k)}
+				return nil, "", &routedClientRequestError{code: "invalid_tool_choice", message: fmt.Sprintf("custom tool_choice has unsupported field %q", k)}
 			}
 		}
 		name, _ = m["name"].(string)
 	}
 	if strings.TrimSpace(name) == "" {
-		return nil, &routedClientRequestError{code: "invalid_tool_choice", message: "custom tool_choice name is required"}
+		return nil, "", &routedClientRequestError{code: "invalid_tool_choice", message: "custom tool_choice name is required"}
+	}
+	if emulateCustomTools {
+		return map[string]any{
+			"type":     "function",
+			"function": map[string]any{"name": name},
+		}, name, nil
 	}
 	return map[string]any{
 		"type":   "custom",
 		"custom": map[string]any{"name": name},
-	}, nil
+	}, "", nil
 }
 
 type routedVisionBudget struct {
@@ -1977,6 +2430,165 @@ func (s *Server) isRoutedSpilloverEligible(
 	promptEstimate int64,
 	rawBody []byte,
 ) (config.RouterBackendModelConfig, bool) {
+	return s.isRoutedSpilloverEligibleWithPolicy(r, authn, subject, requestedPrivacy, poolID, engineClass, chat, promptEstimate, rawBody, s.policy())
+}
+
+const spilloverOptInHeader = "X-Malibu-Spillover"
+
+func spilloverHeaderAllows(r *http.Request) bool {
+	if r == nil {
+		return true
+	}
+	values := r.Header.Values(spilloverOptInHeader)
+	if len(values) == 0 {
+		return true
+	}
+	if len(values) > 1 {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(values[0])) {
+	case "", "true", "1", "allow", "on", "yes":
+		return true
+	default:
+		return false
+	}
+}
+
+func spilloverBodyCompatible(modelCfg config.RouterBackendModelConfig, promptEstimate int64, rawBody []byte) bool {
+	if !modelCfg.Vision && (bytes.Contains(rawBody, []byte(`"image_url"`)) || bytes.Contains(rawBody, []byte(`"input_image"`))) {
+		return false
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(rawBody, &fields); err != nil || fields == nil {
+		return false
+	}
+	if rawTools, ok := fields["tools"]; ok {
+		trimmed := bytes.TrimSpace(rawTools)
+		if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+			var tools []json.RawMessage
+			if err := json.Unmarshal(trimmed, &tools); err != nil {
+				return false
+			}
+			if len(tools) > 0 && !modelCfg.Tools {
+				return false
+			}
+		}
+	}
+	if rawChoice, ok := fields["tool_choice"]; ok {
+		trimmed := bytes.TrimSpace(rawChoice)
+		if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+			var mode string
+			if err := json.Unmarshal(trimmed, &mode); err == nil {
+				norm := strings.ToLower(strings.TrimSpace(mode))
+				if norm == "" {
+					return false
+				}
+				if norm != "none" && !modelCfg.Tools {
+					return false
+				}
+			} else {
+				var obj map[string]json.RawMessage
+				if err := json.Unmarshal(trimmed, &obj); err != nil || obj == nil {
+					return false
+				}
+				if !modelCfg.Tools {
+					return false
+				}
+			}
+		}
+	}
+	if rawRF, ok := fields["response_format"]; ok {
+		trimmed := bytes.TrimSpace(rawRF)
+		if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+			var rf struct {
+				Type string `json:"type"`
+			}
+			if err := json.Unmarshal(trimmed, &rf); err != nil {
+				return false
+			}
+			rfType := strings.ToLower(strings.TrimSpace(rf.Type))
+			if rfType != "" && rfType != "text" && !modelCfg.ResponseFormat {
+				return false
+			}
+		}
+	}
+	if rawEffort, ok := fields["reasoning_effort"]; ok {
+		trimmed := bytes.TrimSpace(rawEffort)
+		if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+			var effort string
+			if err := json.Unmarshal(trimmed, &effort); err != nil {
+				return false
+			}
+			norm := strings.ToLower(strings.TrimSpace(effort))
+			if norm != "" && norm != "none" {
+				if !modelCfg.Reasoning {
+					return false
+				}
+				if supported := modelCfg.EffectiveSupportedReasoningEfforts(); len(supported) > 0 {
+					matched := false
+					for _, s := range supported {
+						if strings.EqualFold(strings.TrimSpace(s), norm) {
+							matched = true
+							break
+						}
+					}
+					if !matched {
+						return false
+					}
+				}
+			}
+		}
+	}
+	var requestedMaxTokens int64
+	for _, key := range []string{"max_tokens", "max_completion_tokens"} {
+		if rawMax, ok := fields[key]; ok {
+			trimmed := bytes.TrimSpace(rawMax)
+			if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+				continue
+			}
+			dec := json.NewDecoder(bytes.NewReader(trimmed))
+			dec.UseNumber()
+			var num json.Number
+			if err := dec.Decode(&num); err != nil {
+				return false
+			}
+			v, err := num.Int64()
+			if err != nil {
+				return false
+			}
+			if v > requestedMaxTokens {
+				requestedMaxTokens = v
+			}
+		}
+	}
+	if modelCfg.ContextWindow > 0 {
+		required := promptEstimate
+		if required < 0 {
+			required = 0
+		}
+		if requestedMaxTokens > 0 {
+			if required > math.MaxInt64-requestedMaxTokens {
+				return false
+			}
+			required += requestedMaxTokens
+		}
+		if required > int64(modelCfg.ContextWindow) {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Server) isRoutedSpilloverEligibleWithPolicy(
+	r *http.Request,
+	authn authResult,
+	subject usageSubject,
+	requestedPrivacy, poolID, engineClass string,
+	chat chatRequest,
+	promptEstimate int64,
+	rawBody []byte,
+	p *RuntimePolicy,
+) (config.RouterBackendModelConfig, bool) {
 	if s.routerBackend == nil || r.Context().Err() != nil {
 		return config.RouterBackendModelConfig{}, false
 	}
@@ -1984,22 +2596,30 @@ func (s *Server) isRoutedSpilloverEligible(
 	if !ok || !modelCfg.AllowSpillover {
 		return config.RouterBackendModelConfig{}, false
 	}
-	if !modelCfg.Vision && bytes.Contains(rawBody, []byte(`"image_url"`)) {
+	if !spilloverHeaderAllows(r) {
 		return config.RouterBackendModelConfig{}, false
 	}
-	if modelCfg.ContextWindow > 0 && promptEstimate > int64(modelCfg.ContextWindow) {
+	if !spilloverBodyCompatible(modelCfg, promptEstimate, rawBody) {
 		return config.RouterBackendModelConfig{}, false
 	}
 	if allBroken, allCooled := s.routerBackend.allBreakersOrRateLimited(modelCfg, s.now().UTC()); allBroken || allCooled {
 		return config.RouterBackendModelConfig{}, false
 	}
-	if authn.Demo || authn.WalletSession != nil || s.isWholesaleAccount(subject.AccountID) {
+	if authn.Demo || authn.WalletSession != nil || s.isWholesaleAccountWithPolicy(subject.AccountID, p) {
 		return config.RouterBackendModelConfig{}, false
 	}
 	if requestedPrivacy != privacyModePool || poolID != "" || engineClass != "" {
 		return config.RouterBackendModelConfig{}, false
 	}
-	if strings.TrimSpace(r.Header.Get("Idempotency-Key")) != "" {
+	if hasNonEmptyHeaderValue(r.Header, privacyClassHeader) {
+		return config.RouterBackendModelConfig{}, false
+	}
+	// Only called from handleChatCompletions after resolveRequestTrustTier +
+	// withTrustTier; trustTierFromContext defaults to trustTierStandard when unset.
+	if trustTierFromContext(r.Context()) != trustTierStandard {
+		return config.RouterBackendModelConfig{}, false
+	}
+	if tier, code, _ := parseMalibuTrustHeader(r); code != "" || (tier != "" && tier != trustTierStandard) {
 		return config.RouterBackendModelConfig{}, false
 	}
 	if strings.TrimSpace(r.Header.Get(swarmIDHeader)) != "" ||
@@ -2008,7 +2628,9 @@ func (s *Server) isRoutedSpilloverEligible(
 	}
 	if hasNonEmptyHeaderValue(r.Header, poolSelectHeader) ||
 		hasNonEmptyHeaderValue(r.Header, engineSelectHeader) ||
-		hasNonEmptyHeaderValue(r.Header, "X-MacProvider-Engine") {
+		hasNonEmptyHeaderValue(r.Header, "X-MacProvider-Engine") ||
+		hasNonEmptyHeaderValue(r.Header, "X-MacProvider-Provider") ||
+		hasNonEmptyHeaderValue(r.Header, "X-MacProvider-Session") {
 		return config.RouterBackendModelConfig{}, false
 	}
 	return modelCfg, true
@@ -2018,6 +2640,9 @@ func clearSpilloverHeaders(h http.Header) {
 	h.Del("X-RateLimit-Limit")
 	h.Del("X-RateLimit-Remaining")
 	h.Del("X-RateLimit-Reset")
+	h.Del("X-RateLimit-Limit-Requests")
+	h.Del("X-RateLimit-Remaining-Requests")
+	h.Del("X-RateLimit-Reset-Requests")
 	h.Del(privacyModeHeader)
 	h.Del(privacyModeDisclosureHeader)
 }
@@ -2159,6 +2784,91 @@ func routedPromptBound(upstreamBody []byte, modelCfg config.RouterBackendModelCo
 	return bound
 }
 
+// routedUpstreamFaultOutcome canonicalizes a dynamic adapter outcome onto the
+// coordinator's upstream-fault allowlist (SPEC-005 Appendix I.15) so an
+// unexpected string can never fall back to full hold bounds on a UseBound close.
+func routedUpstreamFaultOutcome(outcome string) string {
+	switch normalized := strings.ToLower(strings.TrimSpace(outcome)); normalized {
+	case "invalid_provider_response", "stream_incomplete", "stream_truncated",
+		"stream_malformed", "upstream_read_failed", "upstream_parse_failed":
+		return normalized
+	default:
+		return "invalid_provider_response"
+	}
+}
+
+// routedPromptEstimateForClose returns a conservative token estimate for the
+// request body: max(ceil(accountingBytes/3), promptTokenClassEstimate(accounting))
+// using promptTokenUseBoundCloseWeights plus Vision media token allowances,
+// floored at 1 for non-empty bodies when promptBound > 0 and clamped to
+// [0, promptBound]. Using close-specific weights avoids undercounting mixed
+// alphanumeric, digit, hex, JSON, and control-character payloads while avoiding
+// the 2-4x worst-case headroom of promptBound.
+func routedPromptEstimateForClose(upstreamBody []byte, promptBound int64, modelCfg config.RouterBackendModelConfig) int64 {
+	accounting, images := visionAccountingBody(upstreamBody)
+	var est int64
+	if len(upstreamBody) > 0 {
+		est = int64(math.Ceil(float64(len(accounting)) / 3.0))
+		if classEst, ok := promptTokenClassEstimate(accounting, promptTokenUseBoundCloseWeights); ok && classEst > est {
+			est = classEst
+		}
+		est += int64(images * visionMediaTokenAllowance)
+	}
+	if modelCfg.Vision && images > 0 {
+		perImage := int64(modelCfg.ImageTokenBound)
+		if perImage <= 0 {
+			perImage = defaultRoutedImageTokenBound
+		}
+		if perImage > visionMediaTokenAllowance {
+			est += int64(images) * (perImage - visionMediaTokenAllowance)
+		}
+	}
+	if len(upstreamBody) > 0 && promptBound > 0 && est < 1 {
+		est = 1
+	}
+	return min(max(est, 0), max(promptBound, 0))
+}
+
+func routedEstimatedCompTokens(outputBytes, tokenMilli, maxOutput int64) int64 {
+	if outputBytes <= 0 && tokenMilli <= 0 {
+		return 0
+	}
+	est := int64(math.Ceil(float64(max(outputBytes, 0)) / 3.0))
+	if tokenMilli > 0 {
+		if classEst := (tokenMilli + 999) / 1000; classEst > est {
+			est = classEst
+		}
+	}
+	return min(max(est, 0), max(maxOutput, 0))
+}
+
+// routedTextCounter counts content, reasoning, tool-call, thinking_blocks, and
+// reasoning_details bytes and class-weighted milli-tokens emitted on a
+// normalized routed SSE stream (and updates seller text bytes when serving a
+// seller offer) so UseBound closes can report delivered output estimates.
+type routedTextCounter struct {
+	*wholesaleStreamWriter
+	bytes      *int64
+	tokenMilli *int64
+	sv         *sellerServed
+}
+
+func (c routedTextCounter) Write(b []byte) (int, error) {
+	c.hold()
+	defer c.release()
+	n, m := routedTextMetrics(b)
+	if c.bytes != nil {
+		*c.bytes += n
+	}
+	if c.tokenMilli != nil {
+		*c.tokenMilli += m
+	}
+	if c.sv != nil {
+		c.sv.text += n
+	}
+	return c.wholesaleStreamWriter.Write(b)
+}
+
 func (s *Server) tryRoutedSpilloverChat(
 	w http.ResponseWriter,
 	r *http.Request,
@@ -2170,10 +2880,98 @@ func (s *Server) tryRoutedSpilloverChat(
 	claimLocalReservation bool,
 	onCommit func(),
 ) bool {
+	return s.tryRoutedSpilloverChatWithPolicy(w, r, modelCfg, subject, rawBody, chat, demand, claimLocalReservation, onCommit, s.policy())
+}
+
+// isUpstreamToWSFailoverEligibleWithPolicy gates pre-stream failover from a
+// failed upstream routed leg back to the WS provider pool (#37 P2b). It
+// strictly preserves opt-in (AllowSpillover), opt-out (X-Malibu-Spillover),
+// TEE/ZDR/privacy-class/pin isolation, and non-demo/non-wholesale scope.
+func (s *Server) isUpstreamToWSFailoverEligibleWithPolicy(
+	r *http.Request,
+	authn authResult,
+	subject usageSubject,
+	requestedPrivacy string,
+	modelCfg config.RouterBackendModelConfig,
+	p *RuntimePolicy,
+) bool {
+	if s.routerBackend == nil || r == nil || r.Context().Err() != nil {
+		return false
+	}
+	if !modelCfg.AllowSpillover || isTEERoutedModel(modelCfg) {
+		return false
+	}
+	if !spilloverHeaderAllows(r) {
+		return false
+	}
+	if authn.Demo || authn.WalletSession != nil || s.isWholesaleAccountWithPolicy(subject.AccountID, p) || s.unlimitedEntitledFor(subject.AccountID, modelCfg.ID) {
+		return false
+	}
+	if requestedPrivacy != privacyModePool || hasNonEmptyHeaderValue(r.Header, privacyClassHeader) {
+		return false
+	}
+	// Only called from handleChatCompletions after resolveRequestTrustTier +
+	// withTrustTier; any non-standard effective tier disables routed->fleet failover.
+	if trustTierFromContext(r.Context()) != trustTierStandard {
+		return false
+	}
+	if tier, code, _ := parseMalibuTrustHeader(r); code != "" || (tier != "" && tier != trustTierStandard) {
+		return false
+	}
+	if strings.TrimSpace(r.Header.Get(swarmIDHeader)) != "" || isHostedSwarmSeat(r.Context()) {
+		return false
+	}
+	if hasNonEmptyHeaderValue(r.Header, poolSelectHeader) ||
+		hasNonEmptyHeaderValue(r.Header, engineSelectHeader) ||
+		hasNonEmptyHeaderValue(r.Header, "X-MacProvider-Engine") ||
+		hasNonEmptyHeaderValue(r.Header, "X-MacProvider-Provider") ||
+		hasNonEmptyHeaderValue(r.Header, "X-MacProvider-Session") {
+		return false
+	}
+	return true
+}
+
+func (s *Server) tryRoutedSpilloverChatWithPolicy(
+	w http.ResponseWriter,
+	r *http.Request,
+	modelCfg config.RouterBackendModelConfig,
+	subject usageSubject,
+	rawBody []byte,
+	chat chatRequest,
+	demand *demandTelemetryState,
+	claimLocalReservation bool,
+	onCommit func(),
+	p *RuntimePolicy,
+) bool {
 	if !modelCfg.AllowSpillover {
 		return false
 	}
-	return s.dispatchRoutedChat(w, r, modelCfg, subject, rawBody, chat, demand, true, claimLocalReservation, onCommit)
+	// Preserve buyer-supplied Idempotency-Key deterministically across WS ->
+	// routed spillover so replays dedupe cleanly (409) without double-charging.
+	origReqID := requestID(r)
+	rewroteReqIDHeader := false
+	if idemKey := strings.TrimSpace(r.Header.Get("Idempotency-Key")); idemKey != "" &&
+		requestIDClass(r) == retry503RequestIDClassGatewayGenerated {
+		routedReqID := deterministicRoutedIdempotencyRequestID(subject.AccountID, idemKey)
+		if curID := requestID(r); strings.Contains(curID, ":fb:") {
+			routedReqID += curID[strings.Index(curID, ":fb:"):]
+		} else {
+			w.Header().Set("X-Request-ID", routedReqID)
+			rewroteReqIDHeader = true
+		}
+		if routedReqID != requestID(r) {
+			// Rebound to deterministic routedReqID: claim local dedupe for
+			// routedReqID while onCommit still refunds any original Point B
+			// reservation under the prior request ID.
+			claimLocalReservation = true
+		}
+		r = r.WithContext(context.WithValue(r.Context(), requestIDKey{}, routedReqID))
+	}
+	ok := s.dispatchRoutedChatWithPolicy(w, r, modelCfg, subject, rawBody, chat, demand, true, false, claimLocalReservation, onCommit, p)
+	if !ok && rewroteReqIDHeader && origReqID != "" {
+		w.Header().Set("X-Request-ID", origReqID)
+	}
+	return ok
 }
 
 // routedLaneRefusal is a SPEC-006-R030 fail-closed refusal for a request
@@ -2190,6 +2988,10 @@ type routedLaneRefusal struct {
 // privacy_required policy and the privacy-class header for lanes that have
 // not already resolved them (chat resolves both before it gets here).
 func (s *Server) routedLaneRefusalFor(r *http.Request, accountID, requestedPrivacy string, privacyRequired bool) *routedLaneRefusal {
+	return s.routedLaneRefusalForWithPolicy(r, accountID, requestedPrivacy, privacyRequired, s.policy())
+}
+
+func (s *Server) routedLaneRefusalForWithPolicy(r *http.Request, accountID, requestedPrivacy string, privacyRequired bool, p *RuntimePolicy) *routedLaneRefusal {
 	if requestedPrivacy != privacyModePool || privacyRequired {
 		return &routedLaneRefusal{http.StatusBadRequest, "invalid_request_error", privacyModeUnsatisfied, "Routed models do not support privacy-class mode"}
 	}
@@ -2202,7 +3004,7 @@ func (s *Server) routedLaneRefusalFor(r *http.Request, accountID, requestedPriva
 		hasNonEmptyHeaderValue(r.Header, "X-MacProvider-Engine") {
 		return &routedLaneRefusal{http.StatusForbidden, "permission_error", "routed_model_billing_unsupported", "Trusted pool and engine selectors are unsupported on routed models"}
 	}
-	if s.isWholesaleAccount(accountID) {
+	if s.isWholesaleAccountWithPolicy(accountID, p) {
 		return &routedLaneRefusal{http.StatusForbidden, "permission_error", "routed_model_billing_unsupported", "Wholesale accounts are unsupported on routed models in Phase A"}
 	}
 	return nil
@@ -2218,25 +3020,114 @@ func (s *Server) handleRoutedChat(
 	chat chatRequest,
 	demand *demandTelemetryState,
 ) {
+	s.handleRoutedChatWithPolicy(w, r, authn, subject, requestedPrivacy, rawBody, chat, demand, s.policy())
+}
+
+func (s *Server) handleRoutedChatWithPolicy(
+	w http.ResponseWriter,
+	r *http.Request,
+	authn authResult,
+	subject usageSubject,
+	requestedPrivacy string,
+	rawBody []byte,
+	chat chatRequest,
+	demand *demandTelemetryState,
+	p *RuntimePolicy,
+) {
+	_ = s.handleRoutedChatForFailoverWithPolicy(w, r, authn, subject, requestedPrivacy, rawBody, chat, demand, false, p)
+}
+
+// routedWriteTracker observes whether any HTTP status or body bytes have been
+// committed to the underlying ResponseWriter so upstream -> WS failover is
+// strictly impossible after headers or SSE bytes are written.
+type routedWriteTracker struct {
+	http.ResponseWriter
+	committed atomic.Bool
+}
+
+func (t *routedWriteTracker) WriteHeader(status int) {
+	t.committed.Store(true)
+	t.ResponseWriter.WriteHeader(status)
+}
+
+func (t *routedWriteTracker) Write(p []byte) (int, error) {
+	if len(p) > 0 {
+		t.committed.Store(true)
+	}
+	return t.ResponseWriter.Write(p)
+}
+
+func (t *routedWriteTracker) Flush() {
+	t.committed.Store(true)
+	if f, ok := t.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (t *routedWriteTracker) Unwrap() http.ResponseWriter {
+	return t.ResponseWriter
+}
+
+// handleRoutedChatForFailoverWithPolicy executes a routed chat attempt and
+// returns handled=false only when allowWSFailover is true AND the routed
+// attempt failed pre-stream with zero bytes written and zero confirmed charge
+// (no hold opened, or hold confirmed closed at 0 tokens with use_bound=false),
+// signaling chat_proxy to fall through cleanly to the WS provider pool (#37 P2b).
+func (s *Server) handleRoutedChatForFailoverWithPolicy(
+	w http.ResponseWriter,
+	r *http.Request,
+	authn authResult,
+	subject usageSubject,
+	requestedPrivacy string,
+	rawBody []byte,
+	chat chatRequest,
+	demand *demandTelemetryState,
+	allowWSFailover bool,
+	p *RuntimePolicy,
+) bool {
+	if p == nil {
+		p = s.policy()
+	}
 	modelCfg, _ := s.routerBackend.matchModel(chat.Model)
 	demand.setRoutedPath("routed")
+	// Defense in depth: a TEE-only model never takes a plaintext routed leg.
+	if s.teeSealedOnlyEnabled() && (isTEESlug(chat.Model) || modelConfigIsTEEOnly(modelCfg)) {
+		demand.markGatewayFailure(http.StatusBadRequest, errCodeEHBPRequired)
+		writeEHBPRequired(w)
+		return true
+	}
 
 	// Fail-closed account and surface gates for router-only requests.
 	if authn.Demo {
 		demand.markGatewayFailure(http.StatusForbidden, "routed_model_demo_forbidden")
 		writeError(w, http.StatusForbidden, "permission_error", "routed_model_demo_forbidden", "Demo callers cannot access routed models")
-		return
+		return true
 	}
 	if authn.WalletSession != nil {
 		demand.markGatewayFailure(http.StatusForbidden, "routed_model_wallet_session_forbidden")
 		writeError(w, http.StatusForbidden, "permission_error", "routed_model_wallet_session_forbidden", "Wallet sessions cannot access routed models")
-		return
+		return true
 	}
-	if ref := s.routedLaneRefusalFor(r, subject.AccountID, requestedPrivacy, false); ref != nil {
+	if ref := s.routedLaneRefusalForWithPolicy(r, subject.AccountID, requestedPrivacy, false, p); ref != nil {
 		demand.markGatewayFailure(ref.status, ref.code)
 		writeError(w, ref.status, ref.typ, ref.code, ref.msg)
-		return
+		return true
 	}
+	if modelCfg.FreeAccess {
+		// Free access never falls through to the fleet, and is sent with
+		// the account's opaque reference for the relay's own daily limits.
+		allowWSFailover = false
+		ref := s.routerBackend.freeAccessAccountRef(subject.AccountID)
+		if !s.routerBackend.freeAccessEnabled() || ref == "" {
+			demand.markGatewayFailure(http.StatusTooManyRequests, errCodeFreeModelUnavailable)
+			s.writeFreeAccessRefusal(w, http.StatusTooManyRequests, errCodeFreeModelUnavailable, freeAccessRetryAfterUnavailable)
+			return true
+		}
+		r = r.WithContext(withFreeAccessAccountRef(r.Context(), ref))
+	}
+	origReqID := requestID(r)
+	wsFailoverAllowed := allowWSFailover && s.isUpstreamToWSFailoverEligibleWithPolicy(r, authn, subject, requestedPrivacy, modelCfg, p)
+	routedReq := r
 	if idemKey := strings.TrimSpace(r.Header.Get("Idempotency-Key")); idemKey != "" &&
 		requestIDClass(r) == retry503RequestIDClassGatewayGenerated {
 		routedReqID := deterministicRoutedIdempotencyRequestID(subject.AccountID, idemKey)
@@ -2245,10 +3136,30 @@ func (s *Server) handleRoutedChat(
 		} else {
 			w.Header().Set("X-Request-ID", routedReqID)
 		}
-		r = r.WithContext(context.WithValue(r.Context(), requestIDKey{}, routedReqID))
+		routedReq = r.WithContext(context.WithValue(r.Context(), requestIDKey{}, routedReqID))
 	}
 
-	s.dispatchRoutedChat(w, r, modelCfg, subject, rawBody, chat, demand, false, true, nil)
+	var tracker *routedWriteTracker
+	dispatchWriter := w
+	if wsFailoverAllowed {
+		tracker = &routedWriteTracker{ResponseWriter: w}
+		dispatchWriter = tracker
+	}
+	handled := s.dispatchRoutedChatWithPolicy(dispatchWriter, routedReq, modelCfg, subject, rawBody, chat, demand, false, wsFailoverAllowed, true, nil, p)
+	if !handled {
+		if tracker != nil && tracker.committed.Load() {
+			// Defense in depth: never fall through if any bytes/headers were committed.
+			return true
+		}
+		if origReqID != "" {
+			w.Header().Set("X-Request-ID", origReqID)
+		}
+		w.Header().Del("Retry-After")
+		w.Header().Del(sellerSupplierHeader)
+		stripFlopHeaders(w.Header())
+		demand.setRoutedPath("")
+	}
+	return handled
 }
 
 // newRoutedChatRequest builds an upstream chat completion request carrying only
@@ -2270,11 +3181,21 @@ func newRoutedChatRequest(ctx context.Context, target routedUpstreamTarget, body
 	if err != nil {
 		return nil, err
 	}
-	// Only send Authorization, Content-Type, Accept upstream.
+	// Only send Authorization, Content-Type, Accept (plus Accept-Encoding:
+	// identity for SSE streams to avoid upstream gzip buffering), the
+	// gateway-owned traffic class of an Unlimited Plan request, and the
+	// opaque per-account HMAC reference to Malibu relay targets (/_relay/).
 	req.Header.Set("Authorization", "Bearer "+target.apiKey)
 	req.Header.Set("Content-Type", "application/json")
+	if isUnlimitedTrafficClass(ctx) {
+		req.Header.Set(trafficClassHeader, trafficClassUnlimited)
+	}
+	if ref := freeAccessAccountRefFrom(ctx); ref != "" && isRelayBaseURL(target.baseURL) {
+		req.Header.Set(freeAccessAccountRefHeader, ref)
+	}
 	if stream {
 		req.Header.Set("Accept", "text/event-stream")
+		req.Header.Set("Accept-Encoding", "identity")
 	} else {
 		req.Header.Set("Accept", "application/json")
 	}
@@ -2293,8 +3214,29 @@ func (s *Server) dispatchRoutedChat(
 	claimLocalReservation bool,
 	onCommit func(),
 ) bool {
+	return s.dispatchRoutedChatWithPolicy(w, r, modelCfg, subject, rawBody, chat, demand, spillover, false, claimLocalReservation, onCommit, s.policy())
+}
+
+func (s *Server) dispatchRoutedChatWithPolicy(
+	w http.ResponseWriter,
+	r *http.Request,
+	modelCfg config.RouterBackendModelConfig,
+	subject usageSubject,
+	rawBody []byte,
+	chat chatRequest,
+	demand *demandTelemetryState,
+	spillover bool,
+	allowWSFailover bool,
+	claimLocalReservation bool,
+	onCommit func(),
+	p *RuntimePolicy,
+) bool {
 	reqID := requestID(r)
+	reqWallStart := time.Now()
 	gatewayRespID := "chatcmpl-" + reqID
+	if p == nil {
+		p = s.policy()
+	}
 
 	if chat.MaxTokens != nil && *chat.MaxTokens <= 0 {
 		if spillover {
@@ -2304,7 +3246,7 @@ func (s *Server) dispatchRoutedChat(
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "max_tokens_exceeded", "max_tokens must be at least 1")
 		return true
 	}
-	effectiveMaxTokens := s.effectiveRouterMaxOutputTokens(modelCfg, false)
+	effectiveMaxTokens := s.effectiveRouterMaxOutputTokensWithPolicy(modelCfg, false, p)
 	if chat.MaxTokens != nil && *chat.MaxTokens < effectiveMaxTokens {
 		effectiveMaxTokens = *chat.MaxTokens
 	}
@@ -2330,6 +3272,34 @@ func (s *Server) dispatchRoutedChat(
 	}
 	now := s.now().UTC()
 	rawTargets := s.routerBackend.upstreamsFor(modelCfg)
+	// Free access: only the free route's one relay target, outside the
+	// breaker, cooldown and adaptive state of the paid model's legs.
+	freeAccess := modelCfg.FreeAccess
+	// Free requests share the paid model's per-model slot cap, so free
+	// traffic can never take more routed capacity than the paid model has.
+	slotModelID := modelCfg.ID
+	if freeAccess {
+		slotModelID = s.routerBackend.freeAccessSlotModelID()
+		rawTargets = s.routerBackend.freeAccessTargets(modelCfg)
+		if spillover {
+			return false
+		}
+		// The relay limits free use per account ref: never send without one.
+		if len(rawTargets) == 0 || !s.routerBackend.freeAccessEnabled() || freeAccessAccountRefFrom(r.Context()) == "" {
+			demand.markGatewayFailure(http.StatusTooManyRequests, errCodeFreeModelUnavailable)
+			s.writeFreeAccessRefusal(w, http.StatusTooManyRequests, errCodeFreeModelUnavailable, freeAccessRetryAfterUnavailable)
+			return true
+		}
+	} else if subject.AccountID != "" &&
+		subject.DemoIdentity == "" &&
+		subject.WalletSessionID == "" &&
+		!strings.HasPrefix(subject.AccountID, "demo:") &&
+		freeAccessAccountRefFrom(r.Context()) == "" {
+		if ref := s.routerBackend.freeAccessAccountRef(subject.AccountID); ref != "" {
+			r = r.WithContext(withFreeAccessAccountRef(r.Context(), ref))
+		}
+	}
+	totalConfiguredTargets := len(rawTargets)
 	if tier := trustTierFromContext(r.Context()); tier != trustTierStandard {
 		var ok bool
 		if rawTargets, ok = s.trustTargets(tier, modelCfg, rawTargets); !ok {
@@ -2357,9 +3327,17 @@ func (s *Server) dispatchRoutedChat(
 		}
 	}
 	prefixKey := s.routerBackend.prefixAffinityKeyForRequest(subject, modelCfg, r, chat)
-	targets, allBroken, allCooled := s.routerBackend.selectTargetsForAttemptWithOptions(modelCfg, rawTargets, now, sortMode, prefixKey)
+	var (
+		targets              []routedUpstreamTarget
+		allBroken, allCooled bool
+	)
+	if freeAccess {
+		targets = rawTargets
+	} else {
+		targets, allBroken, allCooled = s.routerBackend.selectTargetsForAttemptWithOptions(modelCfg, rawTargets, now, sortMode, prefixKey)
+	}
 	if allCooled {
-		if spillover {
+		if spillover || allowWSFailover {
 			return false
 		}
 		if retryAfterSec := s.routerBackend.earliestRateLimitRetryAfterSeconds(modelCfg, now); retryAfterSec > 0 {
@@ -2370,7 +3348,7 @@ func (s *Server) dispatchRoutedChat(
 		return true
 	}
 	if allBroken || len(targets) == 0 {
-		if spillover {
+		if spillover || allowWSFailover {
 			return false
 		}
 		demand.markGatewayFailure(http.StatusServiceUnavailable, "routed_backend_unavailable")
@@ -2378,24 +3356,97 @@ func (s *Server) dispatchRoutedChat(
 		return true
 	}
 
-	accountConc := s.concurrencyLimitForModel(subject.AccountID, modelCfg.ID)
+	accountConc := s.concurrencyLimitForModelWithPolicy(subject.AccountID, modelCfg.ID, p)
 	if strings.HasPrefix(subject.AccountID, "demo:") {
-		accountConc = s.cfg.Quotas.DemoConcurrency
+		accountConc = p.Quotas.DemoConcurrency
 	}
-	release, slotCode, acquired := s.routerBackend.acquireSlots(modelCfg.ID, subject.AccountID, accountConc)
+	var probedPastAcctCap bool
+	slotWait := s.routedSlotWaitFor(r, subject.AccountID, spillover, len(rawBody))
+	releaseSlot, acctRemaining, slotCode, acquired, slotWaited := s.routerBackend.acquireSlotsWithRemaining(r.Context(), slotModelID, subject.AccountID, accountConc, slotWait)
+	if !acquired && !spillover && !freeAccess && slotCode == "account_concurrency_exceeded" &&
+		subject.AccountID != "" && !strings.HasPrefix(subject.AccountID, "demo:") &&
+		!s.unlimitedNegativeCached(subject.AccountID, modelCfg.ID) {
+		if releaseProbe, probeOK := s.unlimitedSlots.tryAcquirePreAdmitProbe(subject.AccountID); probeOK {
+			// The probe path never waits: it would hold the account's probe
+			// for the whole wait.
+			if releaseGlobal, gmCode, gmOK := s.routerBackend.acquireGlobalAndModelSlots(r.Context(), modelCfg.ID, routedSlotWait{}); gmOK {
+				probedPastAcctCap = true
+				acquired = true
+				var wrapOnce sync.Once
+				releaseSlot = func() {
+					wrapOnce.Do(func() {
+						releaseGlobal()
+						releaseProbe()
+					})
+				}
+			} else {
+				releaseProbe()
+				slotCode = gmCode
+			}
+		}
+	}
 	if !acquired {
 		if spillover {
 			return false
 		}
+		if r.Context().Err() != nil && s.routerBackend.slots.queueEnabled() {
+			demand.markTerminalOutcome(0, 0, "client_disconnect", true)
+			return true
+		}
+		if freeAccess {
+			s.routerBackend.setRoutedSlotRetryAfter(w, slotCode)
+			retry := freeAccessRetryAfterUnavailable
+			if ra := w.Header().Get("Retry-After"); ra != "" {
+				retry = 0
+			}
+			demand.markGatewayFailure(http.StatusTooManyRequests, errCodeFreeModelUnavailable)
+			s.writeFreeAccessRefusal(w, http.StatusTooManyRequests, errCodeFreeModelUnavailable, retry)
+			return true
+		}
 		msg := "Routed backend concurrency limit reached"
 		if slotCode == "account_concurrency_exceeded" {
+			if accountConc > 0 {
+				setConcurrencyRateLimitHeaders(w, accountConc, 0, concurrencyRetryAfterSeconds, s.now())
+			}
 			msg = "Account concurrency limit exceeded"
 		}
+		s.routerBackend.setRoutedSlotRetryAfter(w, slotCode)
 		demand.markGatewayFailure(http.StatusTooManyRequests, slotCode)
 		writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", slotCode, msg)
 		return true
 	}
-	defer release()
+	defer releaseSlot()
+	if slotWaited {
+		// Up to slot_queue_max_wait_ms passed: re-check the client and
+		// re-read the clock (admit day, journal time) and breaker state.
+		if r.Context().Err() != nil {
+			demand.markTerminalOutcome(0, 0, "client_disconnect", true)
+			return true
+		}
+		now = s.now().UTC()
+		if !freeAccess {
+			targets, allBroken, allCooled = s.routerBackend.selectTargetsForAttemptWithOptions(modelCfg, rawTargets, now, sortMode, prefixKey)
+		}
+		if allCooled {
+			if allowWSFailover {
+				return false
+			}
+			if retryAfterSec := s.routerBackend.earliestRateLimitRetryAfterSeconds(modelCfg, now); retryAfterSec > 0 {
+				w.Header().Set("Retry-After", strconv.Itoa(retryAfterSec))
+			}
+			demand.markGatewayFailure(http.StatusTooManyRequests, "routed_backend_busy")
+			writeError(w, http.StatusTooManyRequests, "rate_limit_error", "routed_backend_busy", "Routed backend capacity temporarily saturated")
+			return true
+		}
+		if allBroken || len(targets) == 0 {
+			if allowWSFailover {
+				return false
+			}
+			demand.markGatewayFailure(http.StatusServiceUnavailable, "routed_backend_unavailable")
+			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "routed_backend_unavailable", "Routed backend temporarily unavailable")
+			return true
+		}
+	}
 
 	hasVideoParts, videoCheckErr := requestHasVideoInputParts(rawBody)
 	if videoCheckErr != nil {
@@ -2442,7 +3493,7 @@ func (s *Server) dispatchRoutedChat(
 	}
 	primaryUpstreamID := targets[0].upstreamID
 	cacheKey := s.routerBackend.cacheKeyFor(subject.CacheScope, primaryUpstreamID, now)
-	upstreamBody, err := buildRoutedRequestPayloadWithHints(rawBody, chat, modelCfg, primaryUpstreamID, effectiveMaxTokens, cacheKey, nativeHints, anthropicCacheSaltFor(subject.CacheScope, cacheKey))
+	upstreamBody, emulatedCustomTools, err := buildRoutedRequestPayloadDetailed(rawBody, chat, modelCfg, primaryUpstreamID, effectiveMaxTokens, cacheKey, nativeHints, anthropicCacheSaltFor(subject.CacheScope, cacheKey))
 	if err != nil {
 		if spillover {
 			return false
@@ -2463,6 +3514,7 @@ func (s *Server) dispatchRoutedChat(
 		return true
 	}
 	promptBound := routedPromptBound(upstreamBody, modelCfg)
+	promptEst := routedPromptEstimateForClose(upstreamBody, promptBound, modelCfg)
 	if !spillover {
 		demand.setRequest(chat, "", "", effectiveMaxTokens)
 		demand.setAttemptedTokens(promptBound, effectiveMaxTokens)
@@ -2476,9 +3528,43 @@ func (s *Server) dispatchRoutedChat(
 		return true
 	}
 
+	// Request-id dedupe before admission (#215). Every routed dispatch that
+	// owns its request id refuses a concurrent duplicate through the
+	// in-process in-flight set. The direct routed path writes nothing: it
+	// also refuses an id a local-reservation path already used (one read),
+	// and the coordinator's routed hold refuses every replay of a routed id.
+	// Only a spillover keeps its durable zero-token claim, so a retry that
+	// lands on the WS pool after a routed spillover still meets the id.
+	durableClaim := claimLocalReservation && spillover
+	if claimLocalReservation {
+		inflightKey := routedInflightKey(subject.AccountID, reqID)
+		if !s.routedInflight.claim(inflightKey) {
+			if onCommit != nil {
+				onCommit()
+			}
+			demand.markGatewayFailure(http.StatusConflict, "duplicate_request_id")
+			writeError(w, http.StatusConflict, "invalid_request_error", "duplicate_request_id", "Request ID already has an active quota reservation")
+			return true
+		}
+		defer s.routedInflight.release(inflightKey)
+	}
+	if claimLocalReservation && !spillover {
+		used, probeErr := s.hasLocalRequestIDReservation(r.Context(), subject.AccountID, reqID)
+		if probeErr != nil {
+			demand.markGatewayFailure(http.StatusServiceUnavailable, "quota_reservation_failed")
+			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "quota_reservation_failed", "Could not reserve request identity")
+			return true
+		}
+		if used {
+			demand.markGatewayFailure(http.StatusConflict, "duplicate_request_id")
+			writeError(w, http.StatusConflict, "invalid_request_error", "duplicate_request_id", "Request ID already has an active quota reservation")
+			return true
+		}
+	}
+
 	var claimAt time.Time
 	releaseUncommittedClaim := func() {
-		if !claimLocalReservation {
+		if !durableClaim {
 			return
 		}
 		if deleter, ok := s.store.(uncommittedSpilloverClaimDeleter); ok {
@@ -2490,9 +3576,9 @@ func (s *Server) dispatchRoutedChat(
 		}
 		_ = s.store.RefundReservation(context.Background(), subject.AccountID, reqID, s.now().Unix())
 	}
-	if claimLocalReservation {
+	if durableClaim {
 		claimAt = now
-		maxAge := time.Duration(max(s.cfg.Quotas.ReservationMaxAgeHours, 1)) * time.Hour
+		maxAge := time.Duration(max(p.Quotas.ReservationMaxAgeHours, 1)) * time.Hour
 		_, claimErr := s.store.ReserveQuota(r.Context(), storage.ReservationRequest{
 			AccountID:       subject.AccountID,
 			RequestID:       reqID,
@@ -2503,6 +3589,9 @@ func (s *Server) dispatchRoutedChat(
 			ExpiresAt:       claimAt.Add(maxAge),
 		})
 		if errors.Is(claimErr, storage.ErrReservationExists) {
+			if onCommit != nil {
+				onCommit()
+			}
 			demand.markGatewayFailure(http.StatusConflict, "duplicate_request_id")
 			writeError(w, http.StatusConflict, "invalid_request_error", "duplicate_request_id", "Request ID already has an active quota reservation")
 			return true
@@ -2517,8 +3606,8 @@ func (s *Server) dispatchRoutedChat(
 		}
 	}
 
-	admitCtx, admitCancel := context.WithTimeout(context.Background(), routedBillingTimeout)
-	admitResp, admitErr := s.admitRoutedBilling(admitCtx, routedBillingAdmitRequest{
+	admitReq := routedBillingAdmitRequest{
+		HoldID:               s.routedOfflineAdmitHoldID(),
 		AccountID:            subject.AccountID,
 		RequestID:            reqID,
 		Model:                modelCfg.ID,
@@ -2528,8 +3617,65 @@ func (s *Server) dispatchRoutedChat(
 		MaxOutputTokensBound: effectiveMaxTokens,
 		KeyID:                subject.KeyID,
 		VideoInput:           videoMeter,
-	})
-	admitCancel()
+		FreeAccess:           freeAccess,
+	}
+	admitResp, admitErr := s.admitRoutedBillingWithBalanceClamp(context.Background(), admitReq)
+	// paceReleasedLease is set when the slow-lane wait gave the general
+	// routed lease back; a request that is then admitted as a normal billed
+	// request must win it again before dispatch (non-Unlimited branch below).
+	var paceReleasedLease bool
+	var paceTrace unlimitedPaceTrace
+	var earlySSE *earlySSEHold
+	if !spillover && fallbackAttemptLedgerFrom(r) == nil && admitErr != nil && admitErr.Code == "plan_slow_lane_paced" {
+		// Unlimited slow lane: the coordinator refused with no hold and
+		// said when the next request is admitted. Hold the request that
+		// long (bounded) instead of failing it, so agents slow down rather
+		// than stop. The general routed lease is released while waiting so
+		// a paced account never pins global, model or account slots.
+		// Skipped on spillover and non-final models fallback candidates so
+		// fallback runs immediately while upCtx is still fresh.
+		//
+		// Gated early SSE keepalive hold: enabled ONLY for plaintext
+		// stream: true requests (never stream: false, EHBP, spillover,
+		// X-Wait-For-Slot: false, or non-final models fallback legs).
+		if chat.Stream && waitForUnlimitedSlot(r) {
+			earlySSE = newEarlySSEHold(r.Context(), w)
+			defer earlySSE.stop()
+		}
+		admitResp, admitErr, paceTrace = s.waitUnlimitedPace(r, admitReq, admitResp, admitErr, releaseSlot, earlySSE)
+		paceReleasedLease = paceTrace.releasedLease
+	}
+	writeRoutedError := func(status int, errType, code, msg string) {
+		if earlySSE != nil && earlySSE.isCommitted() {
+			earlySSE.writeError(status, errType, code, msg)
+			return
+		}
+		writeError(w, status, errType, code, msg)
+	}
+	if admitErr != nil && routedOfflineTrigger(admitErr) {
+		// Coordinator admit outage: a funded request may be admitted
+		// offline (SPEC-006-R030 item 3). Spillover keeps its pool
+		// fallback, and every non-final models fallback leg (the only legs
+		// carrying a fallback ledger) keeps its next candidate; the final
+		// leg has no next candidate and may be admitted offline.
+		refusal := routedOfflineRequestIDRefusal(r)
+		switch {
+		case refusal != "":
+		case spillover:
+			refusal = "spillover"
+		case fallbackAttemptLedgerFrom(r) != nil:
+			refusal = "fallback_leg"
+		case hasVideoParts || videoMeter != nil:
+			refusal = "video_input"
+		case paceReleasedLease:
+			refusal = "unlimited"
+		case freeAccess:
+			refusal = "free_access"
+		}
+		if offlineResp, ok := s.tryRoutedOfflineAdmit(admitReq, admitErr, refusal); ok {
+			admitResp, admitErr = offlineResp, nil
+		}
+	}
 	if admitErr != nil {
 		// Only a definite 4xx refusal proves no hold exists. A transport
 		// failure, coordinator 5xx or unreadable response may have created a
@@ -2538,7 +3684,7 @@ func (s *Server) dispatchRoutedChat(
 			markFallbackBilled(r)
 		}
 		if admitErr.Status == http.StatusConflict {
-			if claimLocalReservation {
+			if durableClaim {
 				if err := s.store.RefundReservation(context.Background(), subject.AccountID, reqID, s.now().Unix()); err != nil {
 					slog.Warn("failed to finalize local conflict claim after routed_hold_conflict",
 						"account_id", subject.AccountID, "request_id", reqID, "error", err)
@@ -2548,21 +3694,49 @@ func (s *Server) dispatchRoutedChat(
 				onCommit()
 			}
 			demand.markGatewayFailure(admitErr.Status, admitErr.Code)
-			writeError(w, admitErr.Status, admitErr.Type, admitErr.Code, admitErr.Message)
+			writeRoutedError(admitErr.Status, admitErr.Type, admitErr.Code, admitErr.Message)
 			return true
 		}
 		releaseUncommittedClaim()
 		if spillover {
 			return false
 		}
+		if freeAccess {
+			if st, code, retryAfter, ok := s.freeAccessAdmitRefusal(admitErr); ok {
+				demand.markGatewayFailure(st, code)
+				s.writeFreeAccessRefusal(w, st, code, retryAfter)
+				return true
+			}
+		}
+		if r.Context().Err() != nil && admitErr.Code == "plan_slow_lane_paced" {
+			if earlySSE != nil && earlySSE.isCommitted() {
+				earlySSE.markDisconnected()
+			}
+			s.logUnlimitedPacedRefusal(r, subject.AccountID, reqID, modelCfg.ID, "plaintext", "client_disconnect", admitErr.RetryAfter, 0, paceTrace)
+			demand.markTerminalOutcome(0, 0, "client_disconnect", true)
+			return true
+		}
 		if admitErr.Status == http.StatusPaymentRequired && subject.AccountID != "" {
+			s.noteUnlimitedAdmit(subject.AccountID, modelCfg.ID, false)
 			s.maybeProbeAccountFundingAsync(subject.AccountID)
 		}
+		if admitErr.Code == "plan_slots_busy" && (earlySSE == nil || !earlySSE.isCommitted()) {
+			setConcurrencyRateLimitHeaders(w, unlimitedSlotsPerAccount, 0, concurrencyRetryAfterSeconds, s.now())
+		}
+		if admitErr.Code == "plan_slow_lane_paced" {
+			if earlySSE != nil && earlySSE.isCommitted() {
+				s.logUnlimitedPacedRefusal(r, subject.AccountID, reqID, modelCfg.ID, "plaintext", "sse_error", admitErr.RetryAfter, 0, paceTrace)
+			} else {
+				reportedS := setUnlimitedPacedHeaders(w.Header(), admitErr.RetryAfter, s.now())
+				w.Header().Set(unlimitedPriorityHeader, unlimitedLaneSlow)
+				s.logUnlimitedPacedRefusal(r, subject.AccountID, reqID, modelCfg.ID, "plaintext", "http_429", admitErr.RetryAfter, reportedS, paceTrace)
+			}
+		}
 		demand.markGatewayFailure(admitErr.Status, admitErr.Code)
-		writeError(w, admitErr.Status, admitErr.Type, admitErr.Code, admitErr.Message)
+		writeRoutedError(admitErr.Status, admitErr.Type, admitErr.Code, admitErr.Message)
 		return true
 	}
-	if claimLocalReservation {
+	if durableClaim {
 		if err := s.store.RefundReservation(context.Background(), subject.AccountID, reqID, s.now().Unix()); err != nil {
 			slog.Warn("failed to close local request-id dedupe claim on routed commit",
 				"account_id", subject.AccountID, "request_id", reqID, "error", err)
@@ -2570,6 +3744,25 @@ func (s *Server) dispatchRoutedChat(
 	}
 	if onCommit != nil {
 		onCommit()
+	}
+	// A free request is served only on the coordinator's confirmation of a
+	// zero-bound free hold (an older coordinator, or any other admit, is
+	// never served as free); a free hold never serves a paid request.
+	if freeAccess != admitResp.FreeAccessApplied || (freeAccess && admitResp.BoundCredits != 0) {
+		s.cancelPreDispatchRoutedHold(admitReq, admitResp.HoldID, "free_access_unconfirmed", admitResp.Funding, admitResp.Day, true)
+		if freeAccess {
+			demand.markGatewayFailure(http.StatusTooManyRequests, errCodeFreeModelUnavailable)
+			s.writeFreeAccessRefusal(w, http.StatusTooManyRequests, errCodeFreeModelUnavailable, freeAccessRetryAfterUnavailable)
+			return true
+		}
+		demand.markGatewayFailure(http.StatusServiceUnavailable, "routed_billing_unavailable")
+		writeRoutedError(http.StatusServiceUnavailable, "server_error", "routed_billing_unavailable", "Routed billing returned an unexpected admission")
+		return true
+	}
+	clamped := false
+	if admitResp.MaxOutputTokens > 0 && admitResp.MaxOutputTokens < effectiveMaxTokens {
+		effectiveMaxTokens = admitResp.MaxOutputTokens
+		clamped = true
 	}
 	if spillover {
 		demand.resetForRoutedSpillover()
@@ -2579,8 +3772,23 @@ func (s *Server) dispatchRoutedChat(
 	untrack := s.trackRoutedHold(admitResp.HoldID)
 	defer untrack()
 
+	var (
+		sellerRoute   = s.activeSellerRouting()
+		servedSeller  *sellerServed
+		sellerOutcome sellerOutcomeState
+	)
 	var lastCloseResp routedBillingCloseResponse
-	closeHoldWithVisual := func(promptTok, cachedTok, compTok, visualTok int64, useBound bool, reason string) {
+	var confirmedZeroClose bool
+	closeHoldWithVisualObserved := func(promptTok, cachedTok, compTok, visualTok int64, useBound, useBoundObserved bool, reason string) {
+		sellerAttributed := false
+		if servedSeller != nil {
+			var implausible bool
+			promptTok, cachedTok, compTok, visualTok, useBound, sellerAttributed, implausible = sellerSettlement(promptTok, cachedTok, compTok, visualTok, useBound, reason, promptBound, effectiveMaxTokens, servedSeller.text)
+			if implausible {
+				sellerOutcome = sellerOutcomeState{set: true, sticky: true, status: http.StatusBadGateway}
+			}
+		}
+		useBoundObserved = useBound && useBoundObserved && admitResp.UnlimitedApplied
 		// `models` fallback: only a confirmed close at zero tokens without
 		// use_bound leaves this attempt uncharged; anything else (a charge,
 		// a bound close, an unconfirmed or failed close) stops fallback.
@@ -2603,10 +3811,19 @@ func (s *Server) dispatchRoutedChat(
 			CompletionTokens:   compTok,
 			VideoInput:         videoClose,
 			UseBound:           useBound,
+			UseBoundObserved:   useBoundObserved,
 			SettleReason:       reason,
 		}
+		if sellerAttributed {
+			sellerCloseAttribution(&reqBody, servedSeller, admitResp, promptBound, effectiveMaxTokens)
+		}
 		var cErr *routedBillingHTTPError
+		// An offline hold's close always goes to the journal: recovery
+		// sends it after the late admit (journalOfflineRoutedClose).
 		for attempt, delay := range []time.Duration{0, 150 * time.Millisecond, 400 * time.Millisecond} {
+			if admitResp.Offline {
+				break
+			}
 			if attempt > 0 {
 				time.Sleep(delay)
 			}
@@ -2614,6 +3831,9 @@ func (s *Server) dispatchRoutedChat(
 			closeResp, cErr = s.closeRoutedBillingWithResponse(context.Background(), reqBody)
 			if cErr == nil {
 				lastCloseResp = closeResp
+				if sellerAttributed {
+					s.recordSellerSpend(sellerRoute, servedSeller, closeResp.GrossCredits)
+				}
 			}
 			if cErr == nil || cErr.Status == http.StatusNotFound || cErr.Status == http.StatusConflict {
 				s.sealSettlementEffect(journal.Key{
@@ -2621,6 +3841,9 @@ func (s *Server) dispatchRoutedChat(
 					RequestID: reqID,
 					Effect:    journal.EffectRoutedDispatch,
 				}, journal.SealSettled)
+				if cErr == nil && zeroClose {
+					confirmedZeroClose = true
+				}
 				if cErr != nil || !zeroClose {
 					markFallbackBilled(r)
 				}
@@ -2644,16 +3867,28 @@ func (s *Server) dispatchRoutedChat(
 			RoutedPromptCacheHitRatePerMtok: ptrInt64(admitResp.PromptCacheHitRatePerMtok),
 			CompletionTokens:                compTok,
 			RoutedUseBound:                  useBound,
+			RoutedUseBoundObserved:          useBoundObserved,
 			RoutedSettleReason:              reason,
 			RoutedModel:                     modelCfg.ID,
 			RoutedFunding:                   admitResp.Funding,
 			RoutedDay:                       admitResp.Day,
+			RoutedSupplierOfferID:           reqBody.SupplierOfferID,
+			RoutedSellerAccountID:           reqBody.SellerAccountID,
+			RoutedSellerPayoutAddress:       reqBody.SellerPayoutAddress,
+			RoutedSellerEarnedCredits:       reqBody.SellerEarnedCredits,
+		}
+		if sellerAttributed {
+			s.recordSellerSpend(sellerRoute, servedSeller, estimateRoutedGrossCredits(admitResp, promptTok, cachedTok, compTok, useBound, promptBound, effectiveMaxTokens))
 		}
 		if videoClose != nil {
 			closeRec.RoutedVideoDurationSeconds = videoClose.DurationSeconds
 			closeRec.RoutedVideoFrames = videoClose.Frames
 			closeRec.RoutedVideoVisualTokens = videoClose.VisualTokens
 			closeRec.RoutedVideoVisualIncluded = videoClose.VisualTokensIncludedInPrompt
+		}
+		if admitResp.Offline {
+			s.journalOfflineRoutedClose(closeRec)
+			return
 		}
 		if wErr := s.journal.WriteEffect(closeRec); wErr == nil {
 			s.sealSettlementEffect(journal.Key{
@@ -2668,12 +3903,169 @@ func (s *Server) dispatchRoutedChat(
 				"account_id", subject.AccountID, "request_id", reqID, "hold_id", admitResp.HoldID, "error", cErr, "journal_error", wErr)
 		}
 	}
+	closeHoldWithVisual := func(promptTok, cachedTok, compTok, visualTok int64, useBound bool, reason string) {
+		closeHoldWithVisualObserved(promptTok, cachedTok, compTok, visualTok, useBound, false, reason)
+	}
 	closeHold := func(promptTok, cachedTok, compTok int64, useBound bool, reason string) {
-		closeHoldWithVisual(promptTok, cachedTok, compTok, 0, useBound, reason)
+		closeHoldWithVisualObserved(promptTok, cachedTok, compTok, 0, useBound, false, reason)
+	}
+	closeHoldObservedWithVisual := func(promptTok, cachedTok, compTok, visualTok int64, reason string) {
+		observed := admitResp.UnlimitedApplied
+		if !observed {
+			if reason == "completed_without_usage" || reason == "stream_output_exceeded" {
+				promptTok, cachedTok, compTok = promptBound, 0, effectiveMaxTokens
+			} else {
+				promptTok, cachedTok, compTok = 0, 0, 0
+			}
+		}
+		closeHoldWithVisualObserved(promptTok, cachedTok, compTok, visualTok, true, observed, reason)
+	}
+	closeHoldObserved := func(promptTok, cachedTok, compTok int64, reason string) {
+		closeHoldObservedWithVisual(promptTok, cachedTok, compTok, 0, reason)
+	}
+	if clamped {
+		rebuiltBody, rebuiltCustomTools, rebuildErr := buildRoutedRequestPayloadDetailed(rawBody, chat, modelCfg, primaryUpstreamID, effectiveMaxTokens, cacheKey, nativeHints, anthropicCacheSaltFor(subject.CacheScope, cacheKey))
+		if rebuildErr != nil {
+			closeHold(0, 0, 0, false, "clamped_rebuild_failed")
+			demand.markGatewayFailure(http.StatusServiceUnavailable, "routed_billing_unavailable")
+			writeRoutedError(http.StatusServiceUnavailable, "server_error", "routed_billing_unavailable", "Could not rebuild routed request payload")
+			return true
+		}
+		upstreamBody = rebuiltBody
+		emulatedCustomTools = rebuiltCustomTools
+		if adapter := responsesAdapterFromContext(r.Context()); adapter != nil {
+			adapter.setEffectiveMaxOutputTokens(effectiveMaxTokens)
+		}
+		if !spillover {
+			demand.setRequest(chat, "", "", effectiveMaxTokens)
+			demand.setAttemptedTokens(promptBound, effectiveMaxTokens)
+		}
+	}
+
+	rlLimit, rlRemaining := 0, 0
+	if !probedPastAcctCap && accountConc > 0 && subject.AccountID != "" {
+		rlLimit, rlRemaining = accountConc, acctRemaining
+	}
+	if earlySSE == nil || !earlySSE.isCommitted() {
+		setUnlimitedLaneHeaders(w.Header(), admitResp)
+	}
+	// Unlimited Plan: release the general routed concurrency lease BEFORE
+	// waiting for an Unlimited slot so waiting never pins globalSem/modelSem
+	// or acctInFlight (releaseSlot is sync.Once-guarded across all held
+	// leases), then restrict multi-upstream targets strictly to relay /
+	// unlimited-eligible legs and re-acquire global/model slots.
+	if admitResp.UnlimitedApplied {
+		releaseSlot()
+		targets = unlimitedTargetsFor(rawTargets, totalConfiguredTargets)
+		if len(targets) == 0 {
+			closeHold(0, 0, 0, false, "unlimited_capacity_unavailable")
+			demand.markGatewayFailure(http.StatusServiceUnavailable, "unlimited_capacity_unavailable")
+			writeRoutedError(http.StatusServiceUnavailable, "server_error", "unlimited_capacity_unavailable", "Unlimited plan capacity is temporarily unavailable")
+			return true
+		}
+		unlimitedLimit := unlimitedSlotLimit(admitResp.UnlimitedAgents)
+		releaseUnlimited, unlimitedRemaining, ok := s.unlimitedSlots.acquireWithRemaining(r.Context(), subject.AccountID, unlimitedLimit, waitForUnlimitedSlot(r), s.modelSlotWait)
+		if !ok {
+			closeHold(0, 0, 0, false, "unlimited_slots_busy")
+			if r.Context().Err() != nil {
+				if earlySSE != nil && earlySSE.isCommitted() {
+					earlySSE.markDisconnected()
+				}
+				demand.markTerminalOutcome(0, 0, "client_disconnect", true)
+				return true
+			}
+			if earlySSE == nil || !earlySSE.isCommitted() {
+				setConcurrencyRateLimitHeaders(w, unlimitedLimit, 0, concurrencyRetryAfterSeconds, s.now())
+			}
+			demand.markGatewayFailure(http.StatusTooManyRequests, "plan_slots_busy")
+			writeRoutedError(http.StatusTooManyRequests, "rate_limit_exceeded", "plan_slots_busy", "All Unlimited plan agent slots are busy; retry when one finishes")
+			return true
+		}
+		defer releaseUnlimited()
+		rlLimit, rlRemaining = unlimitedLimit, unlimitedRemaining
+		s.noteUnlimitedAdmit(subject.AccountID, modelCfg.ID, true)
+		resumeWait := slotWait
+		resumeWait.resume = true
+		releaseGlobalModel, gmCode, gmOK := s.routerBackend.acquireGlobalAndModelSlots(r.Context(), modelCfg.ID, resumeWait)
+		if !gmOK {
+			closeHold(0, 0, 0, false, gmCode)
+			if r.Context().Err() != nil {
+				if earlySSE != nil && earlySSE.isCommitted() {
+					earlySSE.markDisconnected()
+				}
+				demand.markTerminalOutcome(0, 0, "client_disconnect", true)
+				return true
+			}
+			if earlySSE == nil || !earlySSE.isCommitted() {
+				s.routerBackend.setRoutedSlotRetryAfter(w, gmCode)
+			}
+			demand.markGatewayFailure(http.StatusTooManyRequests, gmCode)
+			writeRoutedError(http.StatusTooManyRequests, "rate_limit_exceeded", gmCode, "Routed backend capacity temporarily busy")
+			return true
+		}
+		defer releaseGlobalModel()
+		r = r.WithContext(withUnlimitedTrafficClass(r.Context()))
+	} else {
+		s.noteUnlimitedAdmit(subject.AccountID, modelCfg.ID, false)
+		if probedPastAcctCap {
+			releaseSlot()
+			closeHold(0, 0, 0, false, "account_concurrency_exceeded")
+			if r.Context().Err() != nil {
+				if earlySSE != nil && earlySSE.isCommitted() {
+					earlySSE.markDisconnected()
+				}
+				demand.markTerminalOutcome(0, 0, "client_disconnect", true)
+				return true
+			}
+			if earlySSE == nil || !earlySSE.isCommitted() {
+				setConcurrencyRateLimitHeaders(w, accountConc, 0, concurrencyRetryAfterSeconds, s.now())
+			}
+			demand.markGatewayFailure(http.StatusTooManyRequests, "account_concurrency_exceeded")
+			writeRoutedError(http.StatusTooManyRequests, "rate_limit_exceeded", "account_concurrency_exceeded", "Account concurrency limit exceeded")
+			return true
+		}
+		if paceReleasedLease {
+			// Rare: the plan ended during a slow-lane wait, so this is now
+			// a normal billed request whose lease was given back. Win it
+			// again or refuse; never dispatch a billed request without one.
+			paceWait := slotWait
+			paceWait.resume = true
+			rel, reacqRemaining, code, ok, _ := s.routerBackend.acquireSlotsWithRemaining(r.Context(), modelCfg.ID, subject.AccountID, accountConc, paceWait)
+			if !ok {
+				closeHold(0, 0, 0, false, code)
+				if r.Context().Err() != nil {
+					if earlySSE != nil && earlySSE.isCommitted() {
+						earlySSE.markDisconnected()
+					}
+					demand.markTerminalOutcome(0, 0, "client_disconnect", true)
+					return true
+				}
+				msg := "Routed backend concurrency limit reached"
+				if code == "account_concurrency_exceeded" {
+					if earlySSE == nil || !earlySSE.isCommitted() {
+						setConcurrencyRateLimitHeaders(w, accountConc, 0, concurrencyRetryAfterSeconds, s.now())
+					}
+					msg = "Account concurrency limit exceeded"
+				}
+				if earlySSE == nil || !earlySSE.isCommitted() {
+					s.routerBackend.setRoutedSlotRetryAfter(w, code)
+				}
+				demand.markGatewayFailure(http.StatusTooManyRequests, code)
+				writeRoutedError(http.StatusTooManyRequests, "rate_limit_exceeded", code, msg)
+				return true
+			}
+			defer rel()
+			if accountConc > 0 {
+				rlLimit, rlRemaining = accountConc, reacqRemaining
+			}
+		}
 	}
 
 	if r.Context().Err() != nil {
 		closeHold(0, 0, 0, false, "client_disconnect_pre_dispatch")
+		if earlySSE != nil && earlySSE.isCommitted() {
+			earlySSE.markDisconnected()
+		}
 		demand.markTerminalOutcome(0, 0, "client_disconnect", true)
 		return true
 	}
@@ -2684,7 +4076,7 @@ func (s *Server) dispatchRoutedChat(
 		AccountID:          subject.AccountID,
 		RequestID:          reqID,
 		Effect:             journal.EffectRoutedDispatch,
-		WrittenAtUnixMS:    now.UnixMilli(),
+		WrittenAtUnixMS:    s.now().UTC().UnixMilli(), // after any Unlimited or queue wait; cache keys keep the earlier now
 		RoutedHoldID:       admitResp.HoldID,
 		RoutedBoundCredits: admitResp.BoundCredits,
 		RoutedModel:        modelCfg.ID,
@@ -2696,7 +4088,7 @@ func (s *Server) dispatchRoutedChat(
 			"account_id", subject.AccountID, "request_id", reqID, "hold_id", admitResp.HoldID, "error", err)
 		// The hold may stay open if this close fails: never fall back from here.
 		markFallbackBilled(r)
-		for attempt := 0; attempt < 2; attempt++ {
+		for attempt := 0; attempt < 2 && !admitResp.Offline; attempt++ {
 			if cErr := s.closeRoutedBilling(context.Background(), routedBillingCloseRequest{
 				HoldID:       admitResp.HoldID,
 				SettleReason: "journal_write_failed",
@@ -2705,18 +4097,30 @@ func (s *Server) dispatchRoutedChat(
 			}
 		}
 		demand.markGatewayFailure(http.StatusServiceUnavailable, "routed_billing_unavailable")
-		writeError(w, http.StatusServiceUnavailable, "server_error", "routed_billing_unavailable", "Settlement journal unavailable")
+		writeRoutedError(http.StatusServiceUnavailable, "server_error", "routed_billing_unavailable", "Settlement journal unavailable")
 		return true
 	}
 
+	admitWallMS := max(int64(0), time.Since(reqWallStart).Milliseconds())
+
+	if p == nil {
+		p = s.policy()
+	}
 	timeout := time.Duration(max(s.routerBackend.cfg.TimeoutSeconds, 1)) * time.Second
 	upBudget := timeout
 	httpClient := s.routerBackend.nonStreamClient
+	nonStreamHeaderTimeout := s.routerBackend.nonStreamHeaderTimeout
 	if chat.Stream {
 		httpClient = s.routerBackend.client
-		upBudget = s.effectiveRoutedStreamBudget(subject.AccountID, modelCfg.ID, upBudget, effectiveMaxTokens, promptBound, chat.hasStructuredOutput())
-	} else if nonStream := s.cfg.NonStreamRequestTimeout(); nonStream > upBudget {
-		upBudget = nonStream
+		upBudget = s.effectiveRoutedStreamBudgetWithPolicy(subject.AccountID, modelCfg.ID, upBudget, effectiveMaxTokens, promptBound, chat.hasStructuredOutput(), p)
+	} else {
+		if nonStream := p.NonStreamRequestTimeout(); nonStream > upBudget {
+			upBudget = nonStream
+		}
+		if neededHeader := upBudget + 30*time.Second; neededHeader > nonStreamHeaderTimeout {
+			nonStreamHeaderTimeout = neededHeader
+			httpClient = s.routerBackend.clientForNonStreamHeader(neededHeader)
+		}
 	}
 	if httpClient == nil {
 		httpClient = s.routerBackend.client
@@ -2733,21 +4137,26 @@ func (s *Server) dispatchRoutedChat(
 	maxPreTokenChunks, maxPreTokenBytes := s.routerBackend.effectivePreTokenLimits()
 
 	var (
-		resp             *http.Response
-		cancelWin        func()
-		endpoint         string
-		servedUpstreamID string
-		preTokenRes      *routedPreTokenProbeResult
-		attemptWallStart = time.Now()
-		lastCloseReason  = "upstream_error"
-		lastHTTPStatus   = http.StatusServiceUnavailable
-		lastErrType      = "service_unavailable"
-		lastErrCode      = "routed_backend_unavailable"
-		lastErrMsg       = "Routed backend temporarily unavailable"
-		multiUpstream    = len(targets) > 1
-		hadAnyAttempt    bool
-		skippedCooled    bool
-		startIdx         = 0
+		resp                      *http.Response
+		cancelWin                 func()
+		endpoint                  string
+		servedUpstreamID          string
+		preTokenRes               *routedPreTokenProbeResult
+		attemptWallStart          = time.Now()
+		attemptHeaderDur          time.Duration
+		hasAttemptHeaderDur       bool
+		lastCloseReason           = "upstream_error"
+		lastHTTPStatus            = http.StatusServiceUnavailable
+		lastErrType               = "service_unavailable"
+		lastErrCode               = "routed_backend_unavailable"
+		lastErrMsg                = "Routed backend temporarily unavailable"
+		multiUpstream             = len(targets) > 1
+		hadAnyAttempt             bool
+		nonFailoverClientRejected bool
+		skippedCooled             bool
+		startIdx                  = 0
+		// freeRetryAfter is the relay's wait on a free service refusal.
+		freeRetryAfter time.Duration
 	)
 	anthropicSingleChoice := anthropicMessagesAdapterFromContext(r.Context()) != nil
 	// Structured thinking (signatures, redacted/encrypted reasoning) is
@@ -2759,6 +4168,18 @@ func (s *Server) dispatchRoutedChat(
 	}
 
 	recordTargetOutcome := func(target routedUpstreamTarget, ok bool, status int, retryAfter time.Duration, elapsed time.Duration, countBreaker bool) {
+		if servedSeller != nil {
+			// Buyer disconnects and the shared deadline are not seller faults.
+			if !sellerOutcome.sticky && (ok || (upCtx.Err() == nil && r.Context().Err() == nil)) {
+				sellerOutcome = sellerOutcomeState{set: true, ok: ok, status: status}
+			}
+			return
+		}
+		if freeAccess {
+			// The free service shares the paid model's relay base URL: its
+			// answers never move that URL's breaker or adaptive state.
+			return
+		}
 		attemptNow := s.now().UTC()
 		latMs := float64(elapsed) / float64(time.Millisecond)
 		if ok {
@@ -2817,8 +4238,41 @@ func (s *Server) dispatchRoutedChat(
 		return false
 	}
 
-	// Optional equivalence-gated pre-token hedged racing when explicitly configured.
-	if chat.Stream && s.routerBackend.cfg.HedgedRacingDelayMs > 0 && len(targets) > 1 && areTargetsModelEquivalent(modelCfg, targets[0], targets[1]) {
+	// Seller offers go first (never hedged); failures fall through below.
+	if sellerRoute != nil && !admitResp.Offline && sellerRouteEligible(r, modelCfg, admitResp, sortMode, s.isWholesaleAccountWithPolicy(subject.AccountID, p), hasVideoParts || videoMeter != nil, nativeHints != nil) {
+		sv, sentThenGone := s.trySellerOffers(r.Context(), upCtx, sellerRoute, sellerAttemptParams{
+			rawBody: rawBody, chat: chat, modelCfg: modelCfg,
+			maxTokens: effectiveMaxTokens, maxStreamBytes: maxStreamBytes,
+			promptBound: promptBound, upBudget: upBudget,
+			maxPreChunks: maxPreTokenChunks, maxPreBytes: maxPreTokenBytes,
+			gatewayRespID: gatewayRespID, anthropicSingleChoice: anthropicSingleChoice,
+			buyerAccountID: subject.AccountID, keepThinking: keepThinkingFor,
+		})
+		if sentThenGone {
+			closeHoldObserved(promptEst, 0, 0, "client_disconnect_after_dispatch")
+			demand.markTerminalOutcome(0, 0, "client_disconnect", true)
+			return true
+		}
+		if sv != nil {
+			servedSeller = sv
+			defer sv.done()
+			defer func() {
+				if sellerOutcome.set {
+					s.recordSellerOutcome(sellerRoute, sv.lease.Offer.ID, sellerOutcome.ok, sellerOutcome.status, "served response outcome")
+				}
+			}()
+			w.Header().Set(sellerSupplierHeader, "marketplace")
+			resp = sv.resp
+			endpoint = strings.TrimRight(sv.lease.Offer.BaseURL, "/")
+			servedUpstreamID = sv.lease.Offer.UpstreamModel
+			preTokenRes = sv.probe
+			attemptWallStart = sv.start
+		}
+	}
+
+	// Optional equivalence-gated pre-token hedged racing when explicitly configured
+	// (skipped for Unlimited traffic so it never races/fails over across targets).
+	if resp == nil && !admitResp.UnlimitedApplied && chat.Stream && s.routerBackend.cfg.HedgedRacingDelayMs > 0 && len(targets) > 1 && areTargetsModelEquivalent(modelCfg, targets[0], targets[1]) {
 		ttft0 := s.routerBackend.effectiveTTFTCutoff(modelCfg, targets[0], true, promptBound)
 		ttft1 := s.routerBackend.effectiveTTFTCutoff(modelCfg, targets[1], hasRemainingEquiv(1, targets[1]), promptBound)
 		var ranHedge bool
@@ -2862,7 +4316,7 @@ func (s *Server) dispatchRoutedChat(
 				if r.Context().Err() != nil {
 					reqSent := (failP != nil && failP.wroteRequest) || (failS != nil && failS.wroteRequest)
 					if reqSent {
-						closeHold(0, 0, 0, true, "client_disconnect_after_dispatch")
+						closeHoldObserved(promptEst, 0, 0, "client_disconnect_after_dispatch")
 					} else {
 						closeHold(0, 0, 0, false, "client_disconnect_pre_response")
 					}
@@ -2870,20 +4324,50 @@ func (s *Server) dispatchRoutedChat(
 					return true
 				}
 				hadAnyAttempt = true
+				var rejectedOutcome *hedgedStreamOutcome
 				for _, failed := range []*hedgedStreamOutcome{failP, failS} {
-					if failed == nil {
+					if failed == nil || failed.httpStatus == 0 || isRoutedFailoverStatus(failed.httpStatus, multiUpstream) {
 						continue
 					}
-					if failed.httpStatus != 0 && !isRoutedFailoverStatus(failed.httpStatus, multiUpstream) {
+					status, errType, errCode, errMsg := scrubRoutedUpstreamErrorWithBody(failed.httpStatus, failed.errBody)
+					if rejectedOutcome == nil || errCode == "context_length_exceeded" {
+						rejectedOutcome = failed
 						lastCloseReason = "upstream_rejected"
-						lastHTTPStatus, lastErrType, lastErrCode, lastErrMsg = scrubRoutedUpstreamError(failed.httpStatus)
+						lastHTTPStatus, lastErrType, lastErrCode, lastErrMsg = status, errType, errCode, errMsg
+						nonFailoverClientRejected = lastHTTPStatus >= 400 && lastHTTPStatus < 500
 						startIdx = len(targets)
-						break
+						if errCode == "context_length_exceeded" {
+							break
+						}
+					}
+				}
+				for _, failed := range []*hedgedStreamOutcome{failP, failS} {
+					if failed == nil || failed == rejectedOutcome {
+						continue
 					}
 					// If a hedged sibling short-circuited on non-failover 4xx and canceled this attempt
 					// while upCtx stayed live, skip recording a spurious failure or breaker strike.
 					if upCtx.Err() == nil && failed.httpStatus == 0 &&
 						(errors.Is(failed.reqErr, context.Canceled) || errors.Is(failed.probeErr, context.Canceled)) {
+						continue
+					}
+					if rejectedOutcome != nil {
+						// Preserve genuine failure/breaker/rate-limit accounting for the sibling leg
+						// without overwriting the deterministic 4xx rejection response.
+						if failed.httpStatus != 0 && isRoutedFailoverStatus(failed.httpStatus, multiUpstream) {
+							recordTargetOutcome(failed.target, false, failed.httpStatus, failed.retryAfter, failed.elapsed, true)
+						} else if failed.probeErr != nil && !errors.Is(failed.probeErr, context.Canceled) {
+							strike := upCtx.Err() == nil || failed.probe.isTTFTTimeout
+							if failed.probe.isRateLimitError {
+								recordTargetOutcome(failed.target, false, http.StatusTooManyRequests, 0, failed.elapsed, strike)
+							} else {
+								recordTargetOutcome(failed.target, false, http.StatusBadGateway, 0, failed.elapsed, strike)
+							}
+						} else if isTimeoutError(failed.reqErr) {
+							recordTargetOutcome(failed.target, false, http.StatusGatewayTimeout, 0, failed.elapsed, upCtx.Err() == nil)
+						} else if failed.reqErr != nil && !errors.Is(failed.reqErr, context.Canceled) {
+							recordTargetOutcome(failed.target, false, http.StatusBadGateway, 0, failed.elapsed, upCtx.Err() == nil)
+						}
 						continue
 					}
 					if upCtx.Err() != nil && (failed.reqErr != nil || (failed.probeErr != nil && !failed.probe.isTTFTTimeout)) {
@@ -2942,10 +4426,10 @@ func (s *Server) dispatchRoutedChat(
 			lastErrMsg = "Routed backend request timed out"
 			break
 		}
-		if s.routerBackend.breakerOpen(target.baseURL, s.now().UTC()) {
+		if !freeAccess && s.routerBackend.breakerOpen(target.baseURL, s.now().UTC()) {
 			continue
 		}
-		if s.routerBackend.rateLimitCooldownOpen(target.baseURL, s.now().UTC()) {
+		if !freeAccess && s.routerBackend.rateLimitCooldownOpen(target.baseURL, s.now().UTC()) {
 			skippedCooled = true
 			continue
 		}
@@ -2967,7 +4451,7 @@ func (s *Server) dispatchRoutedChat(
 
 		attemptClient := httpClient
 		if target.headerTimeout > 0 {
-			attemptClient = s.routerBackend.clientForAttempt(target.headerTimeout, chat.Stream)
+			attemptClient = s.routerBackend.clientForAttemptWithNonStreamHeader(target.headerTimeout, nonStreamHeaderTimeout, chat.Stream)
 		}
 
 		var wroteRequest atomic.Bool
@@ -2989,7 +4473,7 @@ func (s *Server) dispatchRoutedChat(
 			reqSent := wroteRequest.Load()
 			if r.Context().Err() != nil {
 				if reqSent {
-					closeHold(0, 0, 0, true, "client_disconnect_after_dispatch")
+					closeHoldObserved(promptEst, 0, 0, "client_disconnect_after_dispatch")
 				} else {
 					closeHold(0, 0, 0, false, "client_disconnect_pre_response")
 				}
@@ -3033,11 +4517,14 @@ func (s *Server) dispatchRoutedChat(
 		}
 
 		if attemptResp.StatusCode == http.StatusOK {
+			hdrDur := time.Since(attemptStart)
 			if !chat.Stream {
 				resp = attemptResp
 				endpoint = target.baseURL
 				servedUpstreamID = target.upstreamID
 				attemptWallStart = attemptStart
+				attemptHeaderDur = hdrDur
+				hasAttemptHeaderDur = true
 				defer releaseLeg()
 				break
 			}
@@ -3058,19 +4545,23 @@ func (s *Server) dispatchRoutedChat(
 				keepThinkingFor(target.upstreamID),
 			)
 			if probeErr == nil {
-				s.routerBackend.recordTTFT(modelCfg, target.baseURL, promptBound, probe.ttft, s.now().UTC())
+				if !freeAccess {
+					s.routerBackend.recordTTFT(modelCfg, target.baseURL, promptBound, probe.ttft, s.now().UTC())
+				}
 				resp = attemptResp
 				endpoint = target.baseURL
 				servedUpstreamID = target.upstreamID
 				preTokenRes = &probe
 				attemptWallStart = attemptStart
+				attemptHeaderDur = hdrDur
+				hasAttemptHeaderDur = true
 				defer releaseLeg()
 				break
 			}
 			releaseLeg()
 			_ = attemptResp.Body.Close()
 			if r.Context().Err() != nil {
-				closeHold(0, 0, 0, true, "client_disconnect_after_dispatch")
+				closeHoldObserved(promptEst, 0, 0, "client_disconnect_after_dispatch")
 				demand.markTerminalOutcome(0, 0, "client_disconnect", true)
 				return true
 			}
@@ -3087,10 +4578,50 @@ func (s *Server) dispatchRoutedChat(
 		}
 
 		retryAfter := parseRetryAfterDuration(attemptResp.Header.Get("Retry-After"), s.now().UTC())
-		_, _ = io.Copy(io.Discard, io.LimitReader(attemptResp.Body, 64<<10))
+		var errBody []byte
+		// Only 400/413 carry context_length_exceeded payloads; other non-failover 4xx (such as 422) pass nil errBody.
+		if (attemptResp.StatusCode == http.StatusServiceUnavailable && isUnlimitedTrafficClass(r.Context())) ||
+			attemptResp.StatusCode == http.StatusBadRequest ||
+			attemptResp.StatusCode == http.StatusRequestEntityTooLarge {
+			errBody, _ = io.ReadAll(io.LimitReader(attemptResp.Body, 64<<10))
+		} else {
+			_, _ = io.Copy(io.Discard, io.LimitReader(attemptResp.Body, 64<<10))
+		}
 		_ = attemptResp.Body.Close()
 		releaseLeg()
 		elapsed := time.Since(attemptStart)
+
+		if freeAccess {
+			// The free service refused: a request error stays the buyer's
+			// error; anything else (busy, no free offer, over its limit,
+			// stopped) is the 429 that names the paid model. No next leg.
+			hadAnyAttempt = true
+			switch attemptResp.StatusCode {
+			case http.StatusBadRequest, http.StatusRequestEntityTooLarge, http.StatusUnprocessableEntity:
+				lastCloseReason = "upstream_rejected"
+				lastHTTPStatus, lastErrType, lastErrCode, lastErrMsg = scrubRoutedUpstreamErrorWithBody(attemptResp.StatusCode, errBody)
+				nonFailoverClientRejected = lastHTTPStatus >= 400 && lastHTTPStatus < 500
+			default:
+				lastCloseReason = "free_access_unavailable"
+				freeRetryAfter = freeAccessUpstreamRetryAfter(retryAfter)
+			}
+			break
+		}
+
+		if attemptResp.StatusCode == http.StatusServiceUnavailable &&
+			isUnlimitedTrafficClass(r.Context()) &&
+			len(errBody) > 0 &&
+			openAIErrorCode(errBody) == "unlimited_capacity_unavailable" {
+			// Relay refused under the Unlimited cost ceiling: surface 503 directly
+			// without failing over or penalizing the circuit breaker for standard traffic.
+			hadAnyAttempt = true
+			lastCloseReason = "unlimited_capacity_unavailable"
+			lastHTTPStatus = http.StatusServiceUnavailable
+			lastErrType = "server_error"
+			lastErrCode = "unlimited_capacity_unavailable"
+			lastErrMsg = "Unlimited plan capacity is temporarily unavailable"
+			break
+		}
 
 		if isRoutedFailoverStatus(attemptResp.StatusCode, multiUpstream) {
 			hadAnyAttempt = true
@@ -3103,47 +4634,94 @@ func (s *Server) dispatchRoutedChat(
 			continue
 		}
 
+		hadAnyAttempt = true
 		lastCloseReason = "upstream_rejected"
-		lastHTTPStatus, lastErrType, lastErrCode, lastErrMsg = scrubRoutedUpstreamError(attemptResp.StatusCode)
+		lastHTTPStatus, lastErrType, lastErrCode, lastErrMsg = scrubRoutedUpstreamErrorWithBody(attemptResp.StatusCode, errBody)
+		nonFailoverClientRejected = lastHTTPStatus >= 400 && lastHTTPStatus < 500
 		break
 	}
 
 	if resp == nil {
-		if !hadAnyAttempt && skippedCooled {
+		if !hadAnyAttempt && isUnlimitedTrafficClass(r.Context()) {
+			lastCloseReason = "unlimited_capacity_unavailable"
+			lastHTTPStatus = http.StatusServiceUnavailable
+			lastErrType = "server_error"
+			lastErrCode = "unlimited_capacity_unavailable"
+			lastErrMsg = "Unlimited plan capacity is temporarily unavailable"
+		} else if !hadAnyAttempt && skippedCooled {
 			lastHTTPStatus = http.StatusTooManyRequests
 			lastErrType = "rate_limit_error"
 			lastErrCode = "routed_backend_busy"
 			lastErrMsg = "Routed backend capacity temporarily saturated"
-			if retryAfterSec := s.routerBackend.earliestRateLimitRetryAfterSeconds(modelCfg, s.now().UTC()); retryAfterSec > 0 {
-				w.Header().Set("Retry-After", strconv.Itoa(retryAfterSec))
+			if earlySSE == nil || !earlySSE.isCommitted() {
+				if retryAfterSec := s.routerBackend.earliestRateLimitRetryAfterSeconds(modelCfg, s.now().UTC()); retryAfterSec > 0 {
+					w.Header().Set("Retry-After", strconv.Itoa(retryAfterSec))
+				}
 			}
 		}
 		closeHold(0, 0, 0, false, lastCloseReason)
+		if freeAccess && lastCloseReason != "upstream_rejected" {
+			demand.markGatewayFailure(http.StatusTooManyRequests, errCodeFreeModelUnavailable)
+			stripFlopHeaders(w.Header())
+			s.writeFreeAccessRefusal(w, http.StatusTooManyRequests, errCodeFreeModelUnavailable, max(freeRetryAfter, freeAccessRetryAfterUnavailable))
+			return true
+		}
+		if r.Context().Err() != nil {
+			if earlySSE != nil && earlySSE.isCommitted() {
+				earlySSE.markDisconnected()
+			}
+			demand.markTerminalOutcome(0, 0, "client_disconnect", true)
+			return true
+		}
+		if allowWSFailover && confirmedZeroClose && !admitResp.UnlimitedApplied && !nonFailoverClientRejected && (earlySSE == nil || !earlySSE.isCommitted()) {
+			return false
+		}
 		demand.markGatewayFailure(lastHTTPStatus, lastErrCode)
-		stripFlopHeaders(w.Header())
-		writeError(w, lastHTTPStatus, lastErrType, lastErrCode, lastErrMsg)
+		if earlySSE == nil || !earlySSE.isCommitted() {
+			stripFlopHeaders(w.Header())
+		}
+		writeRoutedError(lastHTTPStatus, lastErrType, lastErrCode, lastErrMsg)
 		return true
 	}
 	defer resp.Body.Close()
 
 	flopProof := strings.TrimSpace(resp.Header.Get(flopProofHeader))
+	if servedSeller != nil {
+		flopProof = "" // FLOP proofs come only from Malibu upstreams
+	}
 
 	if !chat.Stream {
 		respBytes, err := io.ReadAll(io.LimitReader(resp.Body, routedMaxResponseBytes+1))
 		if err != nil || int64(len(respBytes)) > routedMaxResponseBytes {
 			if r.Context().Err() != nil {
-				closeHold(0, 0, 0, true, "client_disconnect_without_usage")
+				closeHoldObserved(promptEst, 0, 0, "client_disconnect_without_usage")
 				demand.markTerminalOutcome(0, 0, "client_disconnect", true)
 				return true
 			}
 			recordTargetOutcome(routedUpstreamTarget{baseURL: endpoint}, false, http.StatusBadGateway, 0, time.Since(attemptWallStart), true)
-			closeHold(0, 0, 0, true, "upstream_read_failed")
+			if err == nil && int64(len(respBytes)) > routedMaxResponseBytes {
+				// Intentionally billable (anti-abuse): upstream already generated >8 MiB of
+				// billed output tokens triggered by the buyer's prompt/max_tokens; exempting
+				// it would allow unbounded free upstream-burn retries.
+				var respMilli int64
+				if int64(math.Ceil(float64(len(respBytes))/3.0)) < effectiveMaxTokens {
+					var ok bool
+					respMilli, ok = promptTokenClassJSONMilli(respBytes, promptTokenUseBoundCloseWeights)
+					if !ok {
+						respMilli = promptTokenClassTextMilli(string(respBytes), promptTokenUseBoundCloseWeights)
+					}
+				}
+				estComp := routedEstimatedCompTokens(int64(len(respBytes)), respMilli, effectiveMaxTokens)
+				closeHoldObserved(promptEst, 0, estComp, "response_byte_cap_exceeded")
+			} else {
+				closeHold(0, 0, 0, true, "upstream_read_failed")
+			}
 			demand.markGatewayFailure(http.StatusBadGateway, "routed_backend_unavailable")
 			stripFlopHeaders(w.Header())
 			writeError(w, http.StatusBadGateway, "api_error", "routed_backend_unavailable", "Routed backend response invalid")
 			return true
 		}
-		cleanBytes, pTok, cachedTok, visualTok, cTok, hasUsage, hasContent, err := normalizeRoutedCompletionJSONDetailed(respBytes, chat.Model, gatewayRespID, keepThinkingFor(servedUpstreamID))
+		cleanBytes, pTok, cachedTok, visualTok, cTok, hasUsage, hasContent, err := normalizeRoutedCompletionJSONWithCustomTools(respBytes, chat.Model, gatewayRespID, keepThinkingFor(servedUpstreamID), emulatedCustomTools)
 		if err == nil {
 			if adapter := anthropicMessagesAdapterFromContext(r.Context()); adapter != nil {
 				adapter.structuredThinkingAllowed = keepThinkingFor(servedUpstreamID)
@@ -3186,9 +4764,13 @@ func (s *Server) dispatchRoutedChat(
 		if cTok > 0 && elapsed > 0 {
 			tps = float64(cTok) / elapsed.Seconds()
 		}
-		s.routerBackend.recordSuccess(endpoint)
-		s.routerBackend.recordAdaptiveOutcomeWithTPS(modelCfg, endpoint, true, 0, float64(elapsed)/float64(time.Millisecond), tps, s.now().UTC())
-		s.routerBackend.storePrefixAffinity(prefixKey, endpoint, s.now().UTC())
+		if servedSeller != nil {
+			recordTargetOutcome(routedUpstreamTarget{}, true, http.StatusOK, 0, elapsed, false)
+		} else if !freeAccess {
+			s.routerBackend.recordSuccess(endpoint)
+			s.routerBackend.recordAdaptiveOutcomeWithTPS(modelCfg, endpoint, true, 0, float64(elapsed)/float64(time.Millisecond), tps, s.now().UTC())
+			s.routerBackend.storePrefixAffinity(prefixKey, endpoint, s.now().UTC())
+		}
 		if hasUsage && !(pTok == 0 && cTok == 0 && hasContent) {
 			if pTok > promptBound {
 				slog.Warn("routed upstream prompt tokens exceeded reserved bound",
@@ -3205,15 +4787,27 @@ func (s *Server) dispatchRoutedChat(
 			demand.setRoutedStats(0, 0, cachedTok, true)
 			demand.markTerminalOutcome(pTok, cTok, "ok", true)
 		} else {
-			closeHoldWithVisual(promptBound, 0, effectiveMaxTokens, visualTok, true, "completed_without_usage")
+			outBytes, outMilli := routedTextMetrics(cleanBytes)
+			estComp := routedEstimatedCompTokens(outBytes, outMilli, effectiveMaxTokens)
+			if hasContent && estComp == 0 && effectiveMaxTokens > 0 {
+				estComp = 1
+			}
+			closeHoldObservedWithVisual(promptEst, 0, estComp, visualTok, "completed_without_usage")
 			demand.setRoutedStats(0, 0, 0, false)
-			demand.markTerminalOutcome(promptBound, effectiveMaxTokens, "ok", true)
+			demand.markTerminalOutcome(promptEst, estComp, "ok", true)
 		}
 		stripFlopHeaders(w.Header())
 		if lastCloseResp.VideoPricingMode != "" {
 			writeVideoInputUsageHeaders(w.Header(), lastCloseResp.VideoPricingMode, lastCloseResp.VideoBilledUnits, lastCloseResp.VideoCredits)
 		} else if admitResp.VideoPricingMode != "" {
 			w.Header().Set(videoPricingModeHeader, admitResp.VideoPricingMode)
+		}
+		s.stampRoutedMalibuTEEHeader(w.Header(), modelCfg, endpoint, servedSeller != nil)
+		if rlLimit > 0 {
+			setConcurrencyRateLimitHeaders(w, rlLimit, rlRemaining, 0, s.now())
+		}
+		if shouldEmitServerTiming(r) {
+			setRoutedServerTiming(w.Header(), resp.Header, admitWallMS, attemptHeaderDur.Milliseconds(), elapsed.Milliseconds(), time.Since(reqWallStart).Milliseconds(), hasAttemptHeaderDur)
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
@@ -3244,17 +4838,35 @@ func (s *Server) dispatchRoutedChat(
 			adapter.setPromptEstimate(promptBound)
 		}
 	}
-	stripFlopHeaders(w.Header())
 	if adapter := anthropicMessagesAdapterFromContext(r.Context()); adapter != nil {
 		adapter.structuredThinkingAllowed = keepThinkingFor(servedUpstreamID)
 	}
-	s.routerBackend.storePrefixAffinity(prefixKey, endpoint, s.now().UTC())
-	if admitResp.VideoPricingMode != "" {
-		w.Header().Set(videoPricingModeHeader, admitResp.VideoPricingMode)
+	if servedSeller == nil && !freeAccess {
+		s.routerBackend.storePrefixAffinity(prefixKey, endpoint, s.now().UTC())
 	}
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(http.StatusOK)
+	if earlySSE != nil && earlySSE.isCommitted() {
+		earlySSE.stop()
+		if earlySSE.adapter != nil {
+			// Adapter deferred message_start / response.created while raw
+			// `: keepalive\n\n` comments held the stream open.
+			w.WriteHeader(http.StatusOK)
+		}
+	} else {
+		stripFlopHeaders(w.Header())
+		if admitResp.VideoPricingMode != "" {
+			w.Header().Set(videoPricingModeHeader, admitResp.VideoPricingMode)
+		}
+		s.stampRoutedMalibuTEEHeader(w.Header(), modelCfg, endpoint, servedSeller != nil)
+		if rlLimit > 0 {
+			setConcurrencyRateLimitHeaders(w, rlLimit, rlRemaining, 0, s.now())
+		}
+		if shouldEmitServerTiming(r) {
+			setRoutedServerTiming(w.Header(), resp.Header, admitWallMS, attemptHeaderDur.Milliseconds(), preTokenRes.ttft.Milliseconds(), time.Since(reqWallStart).Milliseconds(), hasAttemptHeaderDur)
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusOK)
+	}
 	flusher, _ := w.(http.Flusher)
 	if flusher != nil {
 		flusher.Flush()
@@ -3263,7 +4875,14 @@ func (s *Server) dispatchRoutedChat(
 	// Emit SSE keepalives (Anthropic `event: ping` on /v1/messages, `: keepalive`
 	// on Chat/Responses) during long thinking or tool-generation pauses (#155).
 	keepalive := &wholesaleStreamWriter{w: w, flusher: flusher}
-	streamWriter := http.ResponseWriter(keepalive)
+	var deliveredOutputBytes int64
+	var deliveredTokenMilli int64
+	streamWriter := http.ResponseWriter(routedTextCounter{
+		wholesaleStreamWriter: keepalive,
+		bytes:                 &deliveredOutputBytes,
+		tokenMilli:            &deliveredTokenMilli,
+		sv:                    servedSeller,
+	})
 	stopKeepalives := startWholesaleKeepalives(r.Context().Done(), keepalive, false)
 	defer stopKeepalives()
 
@@ -3281,24 +4900,60 @@ func (s *Server) dispatchRoutedChat(
 		cTok = preTokenRes.compTok
 		sawUsage = preTokenRes.sawUsage
 		relayedContent = preTokenRes.hasContent
+		streamFilter := newRoutedCustomToolStreamFilter(emulatedCustomTools, maxStreamBytes)
+		emitFilteredChunk := func(rawChunk []byte) error {
+			if streamFilter == nil {
+				return emitNormalizedRoutedSSEChunk(r.Context(), streamWriter, keepalive, rawChunk)
+			}
+			outChunks, fErr := streamFilter.ProcessChunk(rawChunk)
+			if fErr != nil {
+				return fErr
+			}
+			for _, c := range outChunks {
+				if wErr := emitNormalizedRoutedSSEChunk(r.Context(), streamWriter, keepalive, c); wErr != nil {
+					return wErr
+				}
+			}
+			return nil
+		}
+		flushFilter := func() error {
+			if streamFilter == nil {
+				return nil
+			}
+			outChunks, fErr := streamFilter.Flush()
+			if fErr != nil {
+				return fErr
+			}
+			for _, c := range outChunks {
+				if wErr := emitNormalizedRoutedSSEChunk(r.Context(), streamWriter, keepalive, c); wErr != nil {
+					return wErr
+				}
+			}
+			return nil
+		}
 		for _, chunk := range preTokenRes.bufferedChunks {
-			if wErr := emitNormalizedRoutedSSEChunk(r.Context(), streamWriter, keepalive, chunk); wErr != nil {
+			if wErr := emitFilteredChunk(chunk); wErr != nil {
 				return pTok, cachedTok, visualTok, cTok, sawUsage, relayedContent, false, wErr
 			}
 		}
 		if len(preTokenRes.firstChunk) > 0 {
-			if wErr := emitNormalizedRoutedSSEChunk(r.Context(), streamWriter, keepalive, preTokenRes.firstChunk); wErr != nil {
+			if wErr := emitFilteredChunk(preTokenRes.firstChunk); wErr != nil {
 				return pTok, cachedTok, visualTok, cTok, sawUsage, relayedContent, false, wErr
 			}
 		}
 		if preTokenRes.overOutputCap {
+			if wErr := flushFilter(); wErr != nil {
+				return pTok, cachedTok, visualTok, cTok, sawUsage, relayedContent, false, wErr
+			}
 			return pTok, cachedTok, visualTok, cTok, sawUsage, relayedContent, true, nil
 		}
-		return relayRoutedSSEScanner(
+		return relayRoutedSSEScannerWithVisibility(
 			r.Context(), streamWriter, keepalive, preTokenRes.scanner, preTokenRes.lr,
 			chat.Model, gatewayRespID, effectiveMaxTokens,
 			pTok, cachedTok, visualTok, cTok, sawUsage, relayedContent,
 			keepThinkingFor(servedUpstreamID),
+			preTokenRes.sawReasoningDelta, preTokenRes.sawVisibleDelta, preTokenRes.sawFinishReason,
+			streamFilter,
 		)
 	}
 	pTok, cachedTok, visualTok, cTok, sawUsage, relayedContent, cleanEOF, sseErr := runStreamRelay()
@@ -3307,13 +4962,54 @@ func (s *Server) dispatchRoutedChat(
 	defer keepalive.release()
 	emptyZeroTokens := !sawUsage && noDeliveredContent(relayedContent) && pTok == 0 && cTok == 0
 	if sseErr != nil {
+		adapterFailed := false
+		adapterOutcome := "invalid_provider_response"
+		if adapter := anthropicMessagesAdapterFromContext(r.Context()); adapter != nil {
+			if adapter.hasStreamInvalid() || (adapter.streamOutcome != "" && adapter.streamOutcome != "ok") {
+				adapterFailed = true
+				if adapter.streamOutcome != "" && adapter.streamOutcome != "ok" {
+					adapterOutcome = adapter.streamOutcome
+				}
+			}
+		}
+		if adapter := responsesAdapterFromContext(r.Context()); adapter != nil {
+			if adapter.streamOutcome != "" && adapter.streamOutcome != "ok" {
+				adapterFailed = true
+				adapterOutcome = adapter.streamOutcome
+			}
+		}
+		if adapterFailed {
+			recordTargetOutcome(routedUpstreamTarget{baseURL: endpoint}, false, http.StatusBadGateway, 0, time.Since(attemptWallStart), true)
+			if sawUsage {
+				closeHold(pTok, cachedTok, cTok, false, adapterOutcome)
+				demand.markRoutedStreamError(pTok, cTok, adapterOutcome)
+			} else if emptyZeroTokens {
+				closeHold(0, 0, 0, false, adapterOutcome)
+				demand.markRoutedStreamError(0, 0, adapterOutcome)
+			} else if adapterOutcome == "stream_output_exceeded" {
+				estComp := routedEstimatedCompTokens(deliveredOutputBytes, deliveredTokenMilli, effectiveMaxTokens)
+				if !noDeliveredContent(relayedContent) && estComp == 0 && effectiveMaxTokens > 0 {
+					estComp = 1
+				}
+				closeHoldObserved(promptEst, 0, estComp, adapterOutcome)
+				demand.markRoutedStreamError(promptEst, estComp, adapterOutcome)
+			} else {
+				closeHold(0, 0, 0, true, routedUpstreamFaultOutcome(adapterOutcome))
+				demand.markRoutedStreamError(pTok, cTok, adapterOutcome)
+			}
+			if flusher != nil {
+				flusher.Flush()
+			}
+			return true
+		}
 		if r.Context().Err() != nil || errors.Is(sseErr, errRoutedDownstreamWrite) {
 			if sawUsage {
 				closeHold(pTok, cachedTok, cTok, false, "client_disconnect_with_usage")
 				demand.markTerminalOutcome(pTok, cTok, "client_disconnect", true)
 			} else {
-				closeHold(0, 0, 0, true, "client_disconnect_without_usage")
-				demand.markTerminalOutcome(0, 0, "client_disconnect", true)
+				estComp := routedEstimatedCompTokens(deliveredOutputBytes, deliveredTokenMilli, effectiveMaxTokens)
+				closeHoldObserved(promptEst, 0, estComp, "client_disconnect_without_usage")
+				demand.markTerminalOutcome(promptEst, estComp, "client_disconnect", true)
 			}
 			return true
 		}
@@ -3341,6 +5037,9 @@ func (s *Server) dispatchRoutedChat(
 			closeHold(0, 0, 0, false, "upstream_sse_error")
 		} else if emptyZeroTokens {
 			closeHold(0, 0, 0, false, "empty_stream_abort")
+		} else if errors.Is(sseErr, errRoutedStreamByteCap) {
+			estComp := routedEstimatedCompTokens(deliveredOutputBytes, deliveredTokenMilli, effectiveMaxTokens)
+			closeHoldObserved(promptEst, 0, estComp, "stream_byte_cap_exceeded")
 		} else {
 			closeHold(0, 0, 0, true, "stream_incomplete")
 		}
@@ -3352,6 +5051,17 @@ func (s *Server) dispatchRoutedChat(
 		return true
 	}
 	if !cleanEOF {
+		if r.Context().Err() != nil {
+			if sawUsage {
+				closeHold(pTok, cachedTok, cTok, false, "client_disconnect_with_usage")
+				demand.markTerminalOutcome(pTok, cTok, "client_disconnect", true)
+			} else {
+				estComp := routedEstimatedCompTokens(deliveredOutputBytes, deliveredTokenMilli, effectiveMaxTokens)
+				closeHoldObserved(promptEst, 0, estComp, "client_disconnect_without_usage")
+				demand.markTerminalOutcome(promptEst, estComp, "client_disconnect", true)
+			}
+			return true
+		}
 		recordTargetOutcome(routedUpstreamTarget{baseURL: endpoint}, false, http.StatusBadGateway, 0, time.Since(attemptWallStart), true)
 		if sawUsage {
 			closeHold(pTok, cachedTok, cTok, false, "stream_truncated_with_usage")
@@ -3381,18 +5091,28 @@ func (s *Server) dispatchRoutedChat(
 	}
 	// Re-evaluate after [DONE] in case the adapter emitted no content blocks.
 	emptyZeroTokens = !sawUsage && noDeliveredContent(relayedContent) && pTok == 0 && cTok == 0
-	streamFailed := doneErr != nil
+	upstreamFailed := false
+	clientWriteFailed := doneErr != nil
 	streamOutcome := "invalid_provider_response"
-	if adapter := anthropicMessagesAdapterFromContext(r.Context()); adapter != nil && adapter.hasStreamInvalid() {
-		streamFailed = true
-	}
-	if adapter := responsesAdapterFromContext(r.Context()); adapter != nil && (adapter.writeErr != nil || adapter.streamOutcome != "" && adapter.streamOutcome != "ok") {
-		streamFailed = true
-		if adapter.streamOutcome != "" {
-			streamOutcome = adapter.streamOutcome
+	if adapter := anthropicMessagesAdapterFromContext(r.Context()); adapter != nil {
+		if adapter.hasStreamInvalid() || (adapter.streamOutcome != "" && adapter.streamOutcome != "ok") {
+			upstreamFailed = true
+			if adapter.streamOutcome != "" && adapter.streamOutcome != "ok" {
+				streamOutcome = adapter.streamOutcome
+			}
+		} else if adapter.writeErr != nil {
+			clientWriteFailed = true
 		}
 	}
-	if streamFailed {
+	if adapter := responsesAdapterFromContext(r.Context()); adapter != nil {
+		if adapter.streamOutcome != "" && adapter.streamOutcome != "ok" {
+			upstreamFailed = true
+			streamOutcome = adapter.streamOutcome
+		} else if adapter.writeErr != nil {
+			clientWriteFailed = true
+		}
+	}
+	if upstreamFailed {
 		recordTargetOutcome(routedUpstreamTarget{baseURL: endpoint}, false, http.StatusBadGateway, 0, time.Since(attemptWallStart), true)
 		if sawUsage {
 			closeHold(pTok, cachedTok, cTok, false, streamOutcome)
@@ -3400,9 +5120,30 @@ func (s *Server) dispatchRoutedChat(
 		} else if emptyZeroTokens {
 			closeHold(0, 0, 0, false, streamOutcome)
 			demand.markRoutedStreamError(0, 0, streamOutcome)
+		} else if streamOutcome == "stream_output_exceeded" {
+			estComp := routedEstimatedCompTokens(deliveredOutputBytes, deliveredTokenMilli, effectiveMaxTokens)
+			if !noDeliveredContent(relayedContent) && estComp == 0 && effectiveMaxTokens > 0 {
+				estComp = 1
+			}
+			closeHoldObserved(promptEst, 0, estComp, streamOutcome)
+			demand.markRoutedStreamError(promptEst, estComp, streamOutcome)
 		} else {
-			closeHold(promptBound, 0, effectiveMaxTokens, true, streamOutcome)
-			demand.markRoutedStreamError(promptBound, effectiveMaxTokens, streamOutcome)
+			closeHold(0, 0, 0, true, routedUpstreamFaultOutcome(streamOutcome))
+			demand.markRoutedStreamError(0, 0, streamOutcome)
+		}
+		return true
+	}
+	if clientWriteFailed {
+		if sawUsage {
+			closeHold(pTok, cachedTok, cTok, false, "client_disconnect_with_usage")
+			demand.markTerminalOutcome(pTok, cTok, "client_disconnect", true)
+		} else if emptyZeroTokens {
+			closeHold(0, 0, 0, false, "client_disconnect_without_usage")
+			demand.markTerminalOutcome(0, 0, "client_disconnect", true)
+		} else {
+			estComp := routedEstimatedCompTokens(deliveredOutputBytes, deliveredTokenMilli, effectiveMaxTokens)
+			closeHoldObserved(promptEst, 0, estComp, "client_disconnect_without_usage")
+			demand.markTerminalOutcome(promptEst, estComp, "client_disconnect", true)
 		}
 		return true
 	}
@@ -3427,14 +5168,45 @@ func (s *Server) dispatchRoutedChat(
 		demand.setRoutedStats(preTokenRes.ttft, decodeDur, cachedTok, true)
 		demand.markTerminalOutcome(pTok, cTok, "ok", true)
 	} else {
-		closeHoldWithVisual(promptBound, 0, effectiveMaxTokens, visualTok, true, "completed_without_usage")
+		estComp := routedEstimatedCompTokens(deliveredOutputBytes, deliveredTokenMilli, effectiveMaxTokens)
+		if !noDeliveredContent(relayedContent) && estComp == 0 && effectiveMaxTokens > 0 {
+			estComp = 1
+		}
+		closeHoldObservedWithVisual(promptEst, 0, estComp, visualTok, "completed_without_usage")
 		demand.setRoutedStats(preTokenRes.ttft, 0, 0, false)
-		demand.markTerminalOutcome(promptBound, effectiveMaxTokens, "ok", true)
+		demand.markTerminalOutcome(promptEst, estComp, "ok", true)
 	}
 	return true
 }
 
+var routedContextCapacityPrefix = regexp.MustCompile(`^This model's maximum context length is ([1-9][0-9]{0,18}) tokens\.`)
+
 func scrubRoutedUpstreamError(statusCode int) (int, string, string, string) {
+	return scrubRoutedUpstreamErrorWithBody(statusCode, nil)
+}
+
+func scrubRoutedUpstreamErrorWithBody(statusCode int, body []byte) (int, string, string, string) {
+	if (statusCode == http.StatusBadRequest || statusCode == http.StatusRequestEntityTooLarge) && len(body) > 0 {
+		var envelope struct {
+			Error map[string]json.RawMessage `json:"error"`
+		}
+		if json.Unmarshal(body, &envelope) == nil {
+			var code string
+			if json.Unmarshal(envelope.Error["code"], &code) == nil &&
+				(code == "context_length_exceeded" || code == "context_exceeds_capacity") {
+				msg := "Request exceeds the model's maximum context length."
+				var raw string
+				if json.Unmarshal(envelope.Error["message"], &raw) == nil {
+					if match := routedContextCapacityPrefix.FindStringSubmatch(raw); match != nil {
+						if n, err := strconv.ParseInt(match[1], 10, 64); err == nil && n > 0 {
+							msg = fmt.Sprintf("This model's maximum context length is %d tokens.", n)
+						}
+					}
+				}
+				return http.StatusBadRequest, "invalid_request_error", "context_length_exceeded", msg
+			}
+		}
+	}
 	if statusCode == http.StatusNotFound {
 		return http.StatusBadGateway, "api_error", "routed_backend_unavailable", "Routed backend endpoint unavailable"
 	}
@@ -3470,6 +5242,10 @@ func normalizeRoutedCompletionJSON(raw []byte, canonicalModel, gatewayRespID str
 }
 
 func normalizeRoutedCompletionJSONDetailed(raw []byte, canonicalModel, gatewayRespID string, keepStructuredThinking bool) ([]byte, int64, int64, int64, int64, bool, bool, error) {
+	return normalizeRoutedCompletionJSONWithCustomTools(raw, canonicalModel, gatewayRespID, keepStructuredThinking, nil)
+}
+
+func normalizeRoutedCompletionJSONWithCustomTools(raw []byte, canonicalModel, gatewayRespID string, keepStructuredThinking bool, emulatedCustomTools map[string]bool) ([]byte, int64, int64, int64, int64, bool, bool, error) {
 	var src map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &src); err != nil {
 		return nil, 0, 0, 0, 0, false, false, err
@@ -3481,6 +5257,7 @@ func normalizeRoutedCompletionJSONDetailed(raw []byte, canonicalModel, gatewayRe
 	if err != nil {
 		return nil, 0, 0, 0, 0, false, false, err
 	}
+	rewriteEmulatedCustomToolCallsInChoices(choices, emulatedCustomTools)
 	out := map[string]any{
 		"id":      gatewayRespID,
 		"object":  "chat.completion",
@@ -3493,6 +5270,16 @@ func normalizeRoutedCompletionJSONDetailed(raw []byte, canonicalModel, gatewayRe
 	if hasNonNullJSON(src, "usage") {
 		cleanUsage, p, cached, visual, c, ok := scrubRoutedUsageDetailed(src["usage"])
 		if ok {
+			if c > 0 {
+				if _, hasCompDetails := cleanUsage["completion_tokens_details"]; !hasCompDetails {
+					hasReasoning, hasVisible := choicesReasoningVisibility(choices, "message")
+					if hasReasoning && !hasVisible {
+						cleanUsage["completion_tokens_details"] = map[string]any{
+							"reasoning_tokens": c,
+						}
+					}
+				}
+			}
 			out["usage"] = cleanUsage
 			pTok, cachedTok, visualTok, cTok, hasUsage = p, cached, visual, c, true
 		}
@@ -3522,7 +5309,7 @@ func relayRoutedSSEScanner(
 	ctx context.Context,
 	w http.ResponseWriter,
 	flusher http.Flusher,
-	scanner *bufio.Scanner,
+	scanner *streamLineReader,
 	lr *io.LimitedReader,
 	canonicalModel, gatewayRespID string,
 	maxOutputTokens int64,
@@ -3530,8 +5317,83 @@ func relayRoutedSSEScanner(
 	sawUsage, relayedContent bool,
 	keepStructuredThinking bool,
 ) (outPromptTok, outCachedPromptTok, outVisualTok, outCompTok int64, outSawUsage, outRelayedContent, cleanEOF bool, err error) {
+	return relayRoutedSSEScannerWithFilter(
+		ctx, w, flusher, scanner, lr,
+		canonicalModel, gatewayRespID, maxOutputTokens,
+		promptTok, cachedPromptTok, visualTok, compTok,
+		sawUsage, relayedContent, keepStructuredThinking, nil,
+	)
+}
+
+func relayRoutedSSEScannerWithFilter(
+	ctx context.Context,
+	w http.ResponseWriter,
+	flusher http.Flusher,
+	scanner *streamLineReader,
+	lr *io.LimitedReader,
+	canonicalModel, gatewayRespID string,
+	maxOutputTokens int64,
+	promptTok, cachedPromptTok, visualTok, compTok int64,
+	sawUsage, relayedContent bool,
+	keepStructuredThinking bool,
+	streamFilter *routedCustomToolStreamFilter,
+) (outPromptTok, outCachedPromptTok, outVisualTok, outCompTok int64, outSawUsage, outRelayedContent, cleanEOF bool, err error) {
+	return relayRoutedSSEScannerWithVisibility(
+		ctx, w, flusher, scanner, lr,
+		canonicalModel, gatewayRespID, maxOutputTokens,
+		promptTok, cachedPromptTok, visualTok, compTok,
+		sawUsage, relayedContent, keepStructuredThinking,
+		false, false, false,
+		streamFilter,
+	)
+}
+
+func relayRoutedSSEScannerWithVisibility(
+	ctx context.Context,
+	w http.ResponseWriter,
+	flusher http.Flusher,
+	scanner *streamLineReader,
+	lr *io.LimitedReader,
+	canonicalModel, gatewayRespID string,
+	maxOutputTokens int64,
+	promptTok, cachedPromptTok, visualTok, compTok int64,
+	sawUsage, relayedContent bool,
+	keepStructuredThinking bool,
+	sawReasoningDelta, sawVisibleDelta, sawFinishReason bool,
+	streamFilter *routedCustomToolStreamFilter,
+) (outPromptTok, outCachedPromptTok, outVisualTok, outCompTok int64, outSawUsage, outRelayedContent, cleanEOF bool, err error) {
 	if scanner == nil || lr == nil {
 		return promptTok, cachedPromptTok, visualTok, compTok, sawUsage, relayedContent, false, errRoutedPreTokenEOF
+	}
+	emitChunk := func(rawChunk []byte) error {
+		if streamFilter == nil {
+			return emitNormalizedRoutedSSEChunk(ctx, w, flusher, rawChunk)
+		}
+		outChunks, fErr := streamFilter.ProcessChunk(rawChunk)
+		if fErr != nil {
+			return fErr
+		}
+		for _, c := range outChunks {
+			if wErr := emitNormalizedRoutedSSEChunk(ctx, w, flusher, c); wErr != nil {
+				return wErr
+			}
+		}
+		return nil
+	}
+	flushFilter := func() error {
+		if streamFilter == nil {
+			return nil
+		}
+		outChunks, fErr := streamFilter.Flush()
+		if fErr != nil {
+			return fErr
+		}
+		for _, c := range outChunks {
+			if wErr := emitNormalizedRoutedSSEChunk(ctx, w, flusher, c); wErr != nil {
+				return wErr
+			}
+		}
+		return nil
 	}
 	var dataLines []string
 	flushEvent := func() (done bool, flushErr error) {
@@ -3544,15 +5406,27 @@ func relayRoutedSSEScanner(
 			return false, nil
 		}
 		if payload == "[DONE]" {
+			if fErr := flushFilter(); fErr != nil {
+				return false, fErr
+			}
 			cleanEOF = true
 			return true, nil
 		}
-		meta, parseErr := normalizeRoutedSSEChunkDetailed([]byte(payload), canonicalModel, gatewayRespID, keepStructuredThinking)
+		meta, parseErr := normalizeRoutedSSEChunkWithState([]byte(payload), canonicalModel, gatewayRespID, keepStructuredThinking, sawReasoningDelta, sawVisibleDelta, sawFinishReason)
 		if parseErr != nil {
 			return false, parseErr
 		}
 		if meta.errStatus != 0 {
 			return false, errRoutedUpstreamErrorPayload
+		}
+		if meta.hasReasoningDelta {
+			sawReasoningDelta = true
+		}
+		if meta.hasVisibleDelta {
+			sawVisibleDelta = true
+		}
+		if meta.finishReason != "" {
+			sawFinishReason = true
 		}
 		if meta.hasContent {
 			relayedContent = true
@@ -3578,24 +5452,36 @@ func relayRoutedSSEScanner(
 			}
 			sawUsage = true
 		}
-		if wErr := emitNormalizedRoutedSSEChunk(ctx, w, flusher, meta.cleanChunk); wErr != nil {
+		if wErr := emitChunk(meta.cleanChunk); wErr != nil {
 			return false, wErr
 		}
 		if meta.hasUsage && maxOutputTokens > 0 && meta.compTok > maxOutputTokens {
+			if fErr := flushFilter(); fErr != nil {
+				return false, fErr
+			}
 			cleanEOF = true
 			return true, nil
 		}
 		return false, nil
 	}
 
-	for scanner.Scan() {
+	var scanErr error
+	for {
+		rawLine, readErr := scanner.ReadLine()
+		if readErr != nil && readErr != io.EOF {
+			scanErr = readErr
+			break
+		}
+		if readErr == io.EOF && len(rawLine) == 0 {
+			break
+		}
 		if ctx.Err() != nil {
 			return promptTok, cachedPromptTok, visualTok, compTok, sawUsage, relayedContent, false, ctx.Err()
 		}
 		if lr.N <= 0 {
 			return promptTok, cachedPromptTok, visualTok, compTok, sawUsage, relayedContent, false, errRoutedStreamByteCap
 		}
-		line := strings.TrimRight(scanner.Text(), "\r")
+		line := strings.TrimRight(string(rawLine), "\r\n")
 		if line == "" {
 			done, fErr := flushEvent()
 			if fErr != nil {
@@ -3604,9 +5490,15 @@ func relayRoutedSSEScanner(
 			if done {
 				return promptTok, cachedPromptTok, visualTok, compTok, sawUsage, relayedContent, true, nil
 			}
+			if readErr == io.EOF {
+				break
+			}
 			continue
 		}
 		if strings.HasPrefix(line, ":") {
+			if readErr == io.EOF {
+				break
+			}
 			continue
 		}
 		if strings.HasPrefix(line, "data:") {
@@ -3614,8 +5506,11 @@ func relayRoutedSSEScanner(
 			val = strings.TrimPrefix(val, " ")
 			dataLines = append(dataLines, val)
 		}
+		if readErr == io.EOF {
+			break
+		}
 	}
-	if scanErr := scanner.Err(); scanErr != nil {
+	if scanErr != nil {
 		return promptTok, cachedPromptTok, visualTok, compTok, sawUsage, relayedContent, false, scanErr
 	}
 	if lr.N <= 0 {
@@ -3624,25 +5519,35 @@ func relayRoutedSSEScanner(
 	if _, fErr := flushEvent(); fErr != nil {
 		return promptTok, cachedPromptTok, visualTok, compTok, sawUsage, relayedContent, false, fErr
 	}
+	if fErr := flushFilter(); fErr != nil {
+		return promptTok, cachedPromptTok, visualTok, compTok, sawUsage, relayedContent, false, fErr
+	}
 	return promptTok, cachedPromptTok, visualTok, compTok, sawUsage, relayedContent, cleanEOF, nil
 }
 
 type routedSSEChunkMeta struct {
-	cleanChunk       []byte
-	promptTok        int64
-	cachedPromptTok  int64
-	cacheCreationTok int64
-	visualTok        int64
-	compTok          int64
-	hasUsage         bool
-	errStatus        int
-	hasContent       bool
-	finishReason     string
-	hasToolCalls     bool
-	choiceCount      int
+	cleanChunk         []byte
+	promptTok          int64
+	cachedPromptTok    int64
+	cacheCreationTok   int64
+	visualTok          int64
+	compTok            int64
+	hasUsage           bool
+	hasReasoningTokens bool
+	hasReasoningDelta  bool
+	hasVisibleDelta    bool
+	errStatus          int
+	hasContent         bool
+	finishReason       string
+	hasToolCalls       bool
+	choiceCount        int
 }
 
 func normalizeRoutedSSEChunkDetailed(raw []byte, canonicalModel, gatewayRespID string, keepStructuredThinking bool) (routedSSEChunkMeta, error) {
+	return normalizeRoutedSSEChunkWithState(raw, canonicalModel, gatewayRespID, keepStructuredThinking, false, false, false)
+}
+
+func normalizeRoutedSSEChunkWithState(raw []byte, canonicalModel, gatewayRespID string, keepStructuredThinking, priorReasoning, priorVisible, priorFinish bool) (routedSSEChunkMeta, error) {
 	var meta routedSSEChunkMeta
 	var src map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &src); err != nil {
@@ -3657,6 +5562,7 @@ func normalizeRoutedSSEChunkDetailed(raw []byte, canonicalModel, gatewayRespID s
 		return meta, err
 	}
 	meta.hasContent = hasContent
+	meta.hasReasoningDelta, meta.hasVisibleDelta = choicesReasoningVisibility(choices, "delta")
 	meta.finishReason = finishReason
 	meta.hasToolCalls = hasToolCalls
 	meta.choiceCount = len(choices)
@@ -3670,8 +5576,23 @@ func normalizeRoutedSSEChunkDetailed(raw []byte, canonicalModel, gatewayRespID s
 	if hasNonNullJSON(src, "usage") {
 		cleanUsage, p, cached, visual, c, ok := scrubRoutedUsageDetailed(src["usage"])
 		if ok && (p > 0 || c > 0) {
+			if c > 0 {
+				if _, hasCompDetails := cleanUsage["completion_tokens_details"]; !hasCompDetails {
+					effReasoning := priorReasoning || meta.hasReasoningDelta
+					effVisible := priorVisible || meta.hasVisibleDelta
+					effFinish := priorFinish || meta.finishReason != ""
+					if effReasoning && !effVisible && effFinish {
+						cleanUsage["completion_tokens_details"] = map[string]any{
+							"reasoning_tokens": c,
+						}
+					}
+				}
+			}
 			out["usage"] = cleanUsage
 			meta.promptTok, meta.cachedPromptTok, meta.visualTok, meta.compTok, meta.hasUsage = p, cached, visual, c, true
+			if _, hasCompDetails := cleanUsage["completion_tokens_details"]; hasCompDetails {
+				meta.hasReasoningTokens = true
+			}
 			if pd, ok := cleanUsage["prompt_tokens_details"].(map[string]any); ok {
 				if cw, ok := pd["cache_write_tokens"].(int64); ok && cw > 0 {
 					meta.cacheCreationTok = cw
@@ -3682,6 +5603,34 @@ func normalizeRoutedSSEChunkDetailed(raw []byte, canonicalModel, gatewayRespID s
 	encoded, err := json.Marshal(out)
 	meta.cleanChunk = encoded
 	return meta, err
+}
+
+func choicesReasoningVisibility(choices []map[string]any, msgKey string) (hasReasoning, hasVisible bool) {
+	for _, choice := range choices {
+		m, ok := choice[msgKey].(map[string]any)
+		if !ok {
+			continue
+		}
+		if s, ok := m["reasoning_content"].(string); ok && s != "" {
+			hasReasoning = true
+		}
+		if blocks, ok := m["thinking_blocks"].([]map[string]any); ok && len(blocks) > 0 {
+			hasReasoning = true
+		}
+		if details, ok := m["reasoning_details"].([]map[string]any); ok && len(details) > 0 {
+			hasReasoning = true
+		}
+		if s, ok := m["content"].(string); ok && s != "" {
+			hasVisible = true
+		}
+		if s, ok := m["refusal"].(string); ok && s != "" {
+			hasVisible = true
+		}
+		if tcs, ok := m["tool_calls"].([]map[string]any); ok && len(tcs) > 0 {
+			hasVisible = true
+		}
+	}
+	return hasReasoning, hasVisible
 }
 
 func rebuildAllowlistedChoices(raw json.RawMessage, streaming bool) ([]map[string]any, bool, error) {
@@ -3849,6 +5798,9 @@ func scrubRoutedUsageDetailed(raw json.RawMessage) (map[string]any, int64, int64
 		CompletionTokensDetails *struct {
 			ReasoningTokens *int64 `json:"reasoning_tokens"`
 		} `json:"completion_tokens_details"`
+		OutputTokensDetails *struct {
+			ReasoningTokens *int64 `json:"reasoning_tokens"`
+		} `json:"output_tokens_details"`
 	}
 	if err := json.Unmarshal(raw, &u); err != nil {
 		return nil, 0, 0, 0, 0, false
@@ -3936,6 +5888,9 @@ func scrubRoutedUsageDetailed(raw json.RawMessage) (map[string]any, int64, int64
 	}
 	if u.CompletionTokensDetails != nil && u.CompletionTokensDetails.ReasoningTokens != nil && *u.CompletionTokensDetails.ReasoningTokens > reasoning {
 		reasoning = *u.CompletionTokensDetails.ReasoningTokens
+	}
+	if u.OutputTokensDetails != nil && u.OutputTokensDetails.ReasoningTokens != nil && *u.OutputTokensDetails.ReasoningTokens > reasoning {
+		reasoning = *u.OutputTokensDetails.ReasoningTokens
 	}
 	if reasoning > c {
 		reasoning = c

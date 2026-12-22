@@ -273,3 +273,139 @@ func TestStateUpdateSlotRaiseWithCeilingDisabled(t *testing.T) {
 		t.Fatalf("state_update raise with ceiling 0 = (total %d, max %d), want (12, 12)", snap[0].SlotsTotal, snap[0].MaxConcurrency)
 	}
 }
+
+func TestPerRuntimeMaxConcurrencyCeilingAdmitsHighSlotGPUs(t *testing.T) {
+	t.Parallel()
+	for _, rt := range []string{"vllm_loopback", "sglang_loopback"} {
+		t.Run(rt, func(t *testing.T) {
+			t.Parallel()
+			reg := prometheus.NewRegistry()
+			cfg := capacityTestConfig(32)
+			registry := pool.NewRegistry(nil)
+			server := NewServer(cfg, registry, zerolog.Nop(),
+				WithCapacityOverClaimMetrics(statsmetrics.New(reg)))
+
+			// Coordinator-verified runtime session (signed pool admission or verified
+			// NVIDIA loopback) is admitted up to the per-runtime ceiling (128).
+			entry := &pool.Provider{
+				ProviderID:           "provider-gpu",
+				AssignedID:           "assigned-gpu",
+				ModelID:              "model-a",
+				RuntimeSource:        rt,
+				ModelAdmissionPoolID: "pool-gpu-1",
+				MaxConcurrency:       64,
+				SlotsTotal:           64,
+				SlotsFree:            64,
+				State:                pool.StateReady,
+			}
+			registry.Register(entry, nil)
+
+			// Heartbeat at 128 slots is admitted; 256 is clamped to 128.
+			server.handleHeartbeat(nil, "provider-gpu", "assigned-gpu", []byte(`{"type":"heartbeat","status":"ready","model_id":"model-a","model_params_b":7.0,"ram_gb":16,"max_context_tokens":32768,"max_concurrency":128,"slots_total":128,"slots_free":100,"throughput_tps_estimate":150,"requests_served_since_last":0,"avg_latency_ms_since_last":0.0,"throughput_tps_since_last":0.0}`))
+			if got, _ := registry.Resolve("provider-gpu", "assigned-gpu"); got.MaxConcurrency != 128 || got.SlotsTotal != 128 || got.SlotsFree != 100 {
+				t.Fatalf("%s: 128-slot heartbeat = (max %d, total %d, free %d), want (128, 128, 100)", rt, got.MaxConcurrency, got.SlotsTotal, got.SlotsFree)
+			}
+			server.handleHeartbeat(nil, "provider-gpu", "assigned-gpu", []byte(`{"type":"heartbeat","status":"ready","model_id":"model-a","model_params_b":7.0,"ram_gb":16,"max_context_tokens":32768,"max_concurrency":256,"slots_total":256,"slots_free":256,"throughput_tps_estimate":150,"requests_served_since_last":0,"avg_latency_ms_since_last":0.0,"throughput_tps_since_last":0.0}`))
+			if got, _ := registry.Resolve("provider-gpu", "assigned-gpu"); got.MaxConcurrency != 128 || got.SlotsTotal != 128 || got.SlotsFree != 128 {
+				t.Fatalf("%s: 256-slot heartbeat = (max %d, total %d, free %d), want (128, 128, 128)", rt, got.MaxConcurrency, got.SlotsTotal, got.SlotsFree)
+			}
+			if got := capacityOverClaimMetricValue(t, reg, capacityPhaseHeartbeat); got != 1 {
+				t.Fatalf("%s: 256-slot heartbeat tripwire = %v, want 1", rt, got)
+			}
+
+			// Negative claim still floors to 1 on high-ceiling runtimes.
+			server.handleHeartbeat(nil, "provider-gpu", "assigned-gpu", []byte(`{"type":"heartbeat","status":"ready","model_id":"model-a","model_params_b":7.0,"ram_gb":16,"max_context_tokens":32768,"max_concurrency":-5,"slots_total":10,"slots_free":10,"throughput_tps_estimate":150,"requests_served_since_last":0,"avg_latency_ms_since_last":0.0,"throughput_tps_since_last":0.0}`))
+			if got, _ := registry.Resolve("provider-gpu", "assigned-gpu"); got.MaxConcurrency != 1 {
+				t.Fatalf("%s: negative claim MaxConcurrency = %d, want 1", rt, got.MaxConcurrency)
+			}
+		})
+	}
+}
+
+func TestUnverifiedOrSandboxedProviderCannotClaimElevatedRuntimeCeiling(t *testing.T) {
+	t.Parallel()
+	cfg := capacityTestConfig(32)
+	cfg.Providers = []config.ProviderConfig{{ProviderID: "provider-pinned-unverified"}}
+	registry := pool.NewRegistry(cfg.Providers)
+	server := NewServer(cfg, registry, zerolog.Nop())
+
+	if got := server.maxConcurrencyCeilingForProvider("vllm_loopback", false, true); got != 128 {
+		t.Fatalf("verified vllm_loopback ceiling = %d, want 128", got)
+	}
+	if got := server.maxConcurrencyCeilingForProvider("vllm_loopback", false, false); got != 32 {
+		t.Fatalf("unverified non-sandboxed vllm_loopback ceiling = %d, want global cap 32", got)
+	}
+	if got := server.maxConcurrencyCeilingForProvider("vllm_loopback", true, true); got != 32 {
+		t.Fatalf("sandboxed vllm_loopback ceiling = %d, want global cap 32", got)
+	}
+	// Runtime ceiling of 0 falls back to global cap (cannot disable clamping per
+	// runtime); a below-global runtime ceiling (16) applies to both verified and
+	// unverified sessions.
+	cfgCustom := capacityTestConfig(32)
+	cfgCustom.Pool.MaxConcurrencyCeilingByRuntime = map[string]int{"vllm_loopback": 0, "small_rt": 16}
+	srvCustom := NewServer(cfgCustom, pool.NewRegistry(nil), zerolog.Nop())
+	if got := srvCustom.maxConcurrencyCeilingForProvider("vllm_loopback", false, true); got != 32 {
+		t.Fatalf("verified runtime ceiling 0 = %d, want global cap 32", got)
+	}
+	if got := srvCustom.maxConcurrencyCeilingForProvider("vllm_loopback", false, false); got != 32 {
+		t.Fatalf("unverified runtime ceiling 0 = %d, want global cap 32", got)
+	}
+	if got := srvCustom.maxConcurrencyCeilingForProvider("small_rt", false, false); got != 16 {
+		t.Fatalf("unverified below-global runtime ceiling = %d, want 16", got)
+	}
+	if got := srvCustom.maxConcurrencyCeilingForProvider("small_rt", false, true); got != 16 {
+		t.Fatalf("verified below-global runtime ceiling = %d, want 16", got)
+	}
+
+	// Even a TierPinned provider without runtime verification declaring
+	// vllm_loopback in hello must be clamped to 32.
+	unverifiedHello := capacityTestHello(128)
+	unverifiedHello.ProviderID = "provider-pinned-unverified"
+	unverifiedHello.RuntimeSource = "vllm_loopback"
+	entry, ok := server.prepareProviderAdmission(nil, providerAuth{validated: true, providerID: "provider-pinned-unverified"}, unverifiedHello)
+	if !ok || entry == nil {
+		t.Fatal("prepareProviderAdmission rejected unverified hello")
+	}
+	if entry.MaxConcurrency != 32 || entry.SlotsTotal != 32 || entry.SlotsFree != 32 {
+		t.Fatalf("unverified pinned vllm_loopback hello = (max %d, total %d, free %d), want (32, 32, 32)", entry.MaxConcurrency, entry.SlotsTotal, entry.SlotsFree)
+	}
+
+	// Sandboxed heartbeat declaring vllm_loopback must also stay clamped to 32.
+	sandboxed := &pool.Provider{
+		ProviderID:           "provider-sandboxed",
+		AssignedID:           "assigned-sandboxed",
+		ModelID:              "model-a",
+		RuntimeSource:        "vllm_loopback",
+		AdmissionSandboxed:   true,
+		ModelAdmissionPoolID: "pool-gpu-1",
+		MaxConcurrency:       32,
+		SlotsTotal:           32,
+		SlotsFree:            32,
+		State:                pool.StateReady,
+	}
+	registry.Register(sandboxed, nil)
+
+	server.handleHeartbeat(nil, "provider-sandboxed", "assigned-sandboxed", []byte(`{"type":"heartbeat","status":"ready","model_id":"model-a","model_params_b":7.0,"ram_gb":16,"max_context_tokens":32768,"max_concurrency":128,"slots_total":128,"slots_free":128,"throughput_tps_estimate":150,"requests_served_since_last":0,"avg_latency_ms_since_last":0.0,"throughput_tps_since_last":0.0}`))
+	if got, _ := registry.Resolve("provider-sandboxed", "assigned-sandboxed"); got.MaxConcurrency != 32 || got.SlotsTotal != 32 || got.SlotsFree != 32 {
+		t.Fatalf("sandboxed vllm_loopback heartbeat = (max %d, total %d, free %d), want (32, 32, 32)", got.MaxConcurrency, got.SlotsTotal, got.SlotsFree)
+	}
+
+	// Downgrade test: a previously verified 128-slot provider that loses
+	// verification is immediately re-clamped to 32 on its next heartbeat.
+	downgraded := &pool.Provider{
+		ProviderID:           "provider-downgraded",
+		AssignedID:           "assigned-downgraded",
+		ModelID:              "model-a",
+		RuntimeSource:        "vllm_loopback",
+		ModelAdmissionPoolID: "",
+		MaxConcurrency:       128,
+		SlotsTotal:           128,
+		SlotsFree:            128,
+		State:                pool.StateReady,
+	}
+	registry.Register(downgraded, nil)
+	server.handleHeartbeat(nil, "provider-downgraded", "assigned-downgraded", []byte(`{"type":"heartbeat","status":"ready","model_id":"model-a","model_params_b":7.0,"ram_gb":16,"max_context_tokens":32768,"max_concurrency":128,"slots_total":128,"slots_free":128,"throughput_tps_estimate":150,"requests_served_since_last":0,"avg_latency_ms_since_last":0.0,"throughput_tps_since_last":0.0}`))
+	if got, _ := registry.Resolve("provider-downgraded", "assigned-downgraded"); got.MaxConcurrency != 32 || got.SlotsTotal != 32 || got.SlotsFree != 32 {
+		t.Fatalf("downgraded vllm_loopback heartbeat = (max %d, total %d, free %d), want (32, 32, 32)", got.MaxConcurrency, got.SlotsTotal, got.SlotsFree)
+	}
+}

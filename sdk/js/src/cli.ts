@@ -5,6 +5,8 @@ import {
   verifyMalibuProof,
   type VerifyMalibuProofOptions,
 } from "./proof.js";
+import { runMalibuProxyCli } from "./proxy-cli.js";
+import { runMalibuSellCli } from "./sell.js";
 
 export interface CliRunIO {
   readonly stdout: (text: string) => void;
@@ -13,26 +15,33 @@ export interface CliRunIO {
   readonly env?: Record<string, string | undefined>;
   readonly fetch?: typeof globalThis.fetch;
   readonly nowMs?: number;
+  readonly prompt?: (question: string) => Promise<string>;
 }
 
 const USAGE = `Usage:
   malibu verify [options]
+  malibu sell --provider <id> --key-env <ENV_VAR> [options]
+  malibu proxy [options]
 
-Verifies live Intel TDX DCAP attestation, RTMR0-3 event-log replay,
-dstack v3 compose_hash, RAM-only EHBP key binding, and (when MALIBU_API_KEY
-is set in the environment) remaining balance + latest ZDR-safe request summary.
+Commands:
+  verify   Verify live Intel TDX DCAP attestation, RTMR0-3 replay, and EHBP key binding
+  sell     Check a provider key locally (--check-only) or list offers on Malibu Earn
+  proxy    Local 127.0.0.1 proxy that seals OpenAI/Anthropic requests with EHBP to a verified TEE
 
-Options:
+Run "malibu <command> --help" for command options.
+
+Verify options:
   --url, --base-url <url>            Gateway origin (default: MALIBU_BASE_URL or ${DEFAULT_MALIBU_ORIGIN})
   --json                             Emit structured JSON report instead of terminal card
   --no-color                         Disable ANSI colors (also respects NO_COLOR)
-  --no-account                       Skip /v1/balance and /v1/activity even if MALIBU_API_KEY is set
+  --no-account                       Skip balance, activity and receipt lookups even if MALIBU_API_KEY is set
   --timeout-ms <ms>                  Per-request timeout in ms (default: ${DEFAULT_DISCOVERY_TIMEOUT_MS})
   --expected-compose-hash <hex64>    Fail unless RTMR3 compose_hash equals this 64-hex digest
   --expected-mrtd <hex96>            Fail unless quote MRTD equals this 96-hex digest
   --expected-rtmr3 <hex96>           Fail unless quote RTMR3 equals this 96-hex digest
   --expected-mrconfigid <hex96>      Fail unless quote MRCONFIGID equals this 96-hex digest
   --require-image-pins               Fail unless MRTD and RTMR0-2 match MALIBU_TEE_IMAGE_PINS
+  --require-app-identity             Fail unless Malibu's app identity matches (image + app-id + KMS; survives releases)
   -h, --help                         Show this help message
 `;
 
@@ -48,6 +57,7 @@ interface ParsedVerifyArgs {
   readonly expectedRtmr3?: string;
   readonly expectedMrConfigId?: string;
   readonly requireImagePins: boolean;
+  readonly requireAppIdentity: boolean;
 }
 
 function parseVerifyArgs(args: readonly string[]): ParsedVerifyArgs {
@@ -56,6 +66,7 @@ function parseVerifyArgs(args: readonly string[]): ParsedVerifyArgs {
   let noColor = false;
   let noAccount = false;
   let requireImagePins = false;
+  let requireAppIdentity = false;
   let baseURL: string | undefined;
   let timeoutMs: number | undefined;
   let expectedComposeHash: string | undefined;
@@ -106,6 +117,8 @@ function parseVerifyArgs(args: readonly string[]): ParsedVerifyArgs {
       i++;
     } else if (arg === "--require-image-pins") {
       requireImagePins = true;
+    } else if (arg === "--require-app-identity") {
+      requireAppIdentity = true;
     } else {
       throw new Error(`unknown option: ${arg}`);
     }
@@ -117,6 +130,7 @@ function parseVerifyArgs(args: readonly string[]): ParsedVerifyArgs {
     noColor,
     noAccount,
     requireImagePins,
+    requireAppIdentity,
     baseURL,
     timeoutMs,
     expectedComposeHash,
@@ -141,6 +155,14 @@ export async function runMalibuCli(
   if (!cmd || cmd === "-h" || cmd === "--help") {
     io.stdout(USAGE);
     return 0;
+  }
+
+  if (cmd === "sell") {
+    return runMalibuSellCli(argv.slice(1), io);
+  }
+
+  if (cmd === "proxy") {
+    return runMalibuProxyCli(argv.slice(1), { stdout: io.stdout, stderr: io.stderr, env, fetch: io.fetch });
   }
 
   if (cmd !== "verify") {
@@ -171,6 +193,7 @@ export async function runMalibuCli(
     expectedComposeHash: parsed.expectedComposeHash,
     expectedMrConfigId: parsed.expectedMrConfigId,
     requireImagePins: parsed.requireImagePins,
+    requireAppIdentity: parsed.requireAppIdentity,
     timeoutMs: parsed.timeoutMs,
     apiKey: parsed.noAccount ? undefined : env.MALIBU_API_KEY,
     fetch: io.fetch,

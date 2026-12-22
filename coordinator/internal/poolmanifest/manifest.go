@@ -52,6 +52,7 @@ const (
 	RuntimeSourceMLXLMLoopback      = "mlxlm_loopback"
 	RuntimeSourceOllamaLoopback     = "ollama_loopback"
 	RuntimeSourceOMLXLoopback       = "omlx_loopback"
+	RuntimeSourceSGLangLoopback     = "sglang_loopback"
 	RuntimeSourceTensorFoldLoopback = "tensorfold_loopback"
 	RuntimeSourceVLLMLoopback       = "vllm_loopback"
 )
@@ -164,7 +165,8 @@ func (pc PolicyCore) AllowsRuntimeSource(runtimeSource string) bool {
 func ValidRuntimeAllowlistSource(runtimeSource string) bool {
 	switch runtimeSource {
 	case RuntimeSourceLlamacppLoopback, RuntimeSourceLMStudioLoopback, RuntimeSourceMLXLMLoopback,
-		RuntimeSourceOllamaLoopback, RuntimeSourceOMLXLoopback, RuntimeSourceTensorFoldLoopback, RuntimeSourceVLLMLoopback:
+		RuntimeSourceOllamaLoopback, RuntimeSourceOMLXLoopback, RuntimeSourceSGLangLoopback,
+		RuntimeSourceTensorFoldLoopback, RuntimeSourceVLLMLoopback:
 		return true
 	default:
 		return false

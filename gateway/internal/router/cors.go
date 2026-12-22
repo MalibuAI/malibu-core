@@ -7,7 +7,7 @@ import (
 
 const corsMaxAge = "3600"
 
-var corsAllowedHeaders = "Accept, Anthropic-Beta, Anthropic-Version, Authorization, Content-Type, Ehbp-Encapsulated-Key, Idempotency-Key, X-Api-Key, X-Demo-Token, X-MacProvider-Pool-Select, X-MacProvider-Privacy-Mode, X-MacProvider-Session-Signature, X-MacProvider-Session-Timestamp, X-Malibu-EHBP-Family, X-Malibu-EHBP-Key-ID, X-Malibu-Max-Tokens, X-Malibu-Model, X-Malibu-Sort, X-Malibu-Stream, X-Malibu-Trust, X-Request-ID"
+var corsAllowedHeaders = "Accept, Anthropic-Beta, Anthropic-Version, Authorization, Content-Type, Ehbp-Encapsulated-Key, Idempotency-Key, X-Api-Key, X-Demo-Token, X-MacProvider-Pool-Select, X-MacProvider-Privacy-Mode, X-MacProvider-Session-Signature, X-MacProvider-Session-Timestamp, X-Malibu-Conversation, X-Malibu-EHBP-Family, X-Malibu-EHBP-Key-ID, X-Malibu-Engine-Select, X-Malibu-Max-Tokens, X-Malibu-Model, X-Malibu-Pool-Select, X-Malibu-Privacy-Mode, X-Malibu-Retry, X-Malibu-Seller-Bind-Ticket, X-Malibu-Session-Signature, X-Malibu-Session-Timestamp, X-Malibu-Sort, X-Malibu-Stream, X-Malibu-Trust, X-Request-ID, X-Support-Visitor-Token, X-Wait-For-Slot"
 
 func (s *Server) withCORS(method string, next http.Handler) http.Handler {
 	return s.withCORSMethods([]string{method}, next)
@@ -75,6 +75,6 @@ func setCORSHeadersCredentials(h http.Header, origin string, allowCredentials bo
 	} else {
 		h.Set("Access-Control-Allow-Credentials", "false")
 	}
-	h.Set("Access-Control-Expose-Headers", "X-Request-ID, X-MacProvider-Privacy-Mode, X-MacProvider-Privacy-Mode-Disclosure, X-MacProvider-Route-Trace, Ehbp-Response-Nonce, X-Malibu-EHBP-Key-ID, X-Malibu-EHBP-Boundary, X-Malibu-Trust")
+	h.Set("Access-Control-Expose-Headers", "X-Request-ID, X-MacProvider-Privacy-Mode, X-MacProvider-Privacy-Mode-Disclosure, X-MacProvider-Route-Trace, X-Malibu-Privacy-Mode, X-Malibu-Privacy-Mode-Disclosure, X-Malibu-Route-Trace, X-Malibu-Engine, Ehbp-Response-Nonce, X-Malibu-EHBP-Key-ID, X-Malibu-EHBP-Boundary, X-Malibu-TEE, X-Malibu-Trust, X-Malibu-Priority, X-Malibu-Daily-Reset-At, X-Malibu-Stale, Age, Retry-After, Server-Timing, X-RateLimit-Limit, X-RateLimit-Remaining, X-RateLimit-Reset, X-RateLimit-Limit-Requests, X-RateLimit-Remaining-Requests, X-RateLimit-Reset-Requests")
 	h.Add("Vary", "Origin")
 }

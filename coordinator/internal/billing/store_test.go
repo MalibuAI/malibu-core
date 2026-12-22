@@ -58,8 +58,14 @@ func TestBillingMigration(t *testing.T) {
 	if !columnExists(t, db, "ledger_provider_identity_snapshots", "provider_reported_prompt_tokens") {
 		t.Fatalf("missing ledger_provider_identity_snapshots.provider_reported_prompt_tokens")
 	}
-	if columnExists(t, db, "ledger_request_credits", "prompt_cache_hit_rate_per_mtok") {
-		t.Fatalf("ledger_request_credits.prompt_cache_hit_rate_per_mtok must not be persisted")
+	if !columnExists(t, db, "ledger_request_credits", "member_pricing_applied") {
+		t.Fatalf("missing ledger_request_credits.member_pricing_applied")
+	}
+	if !columnExists(t, db, "ledger_request_credits", "prompt_cache_hit_rate_per_mtok") {
+		t.Fatalf("missing ledger_request_credits.prompt_cache_hit_rate_per_mtok")
+	}
+	if !columnExists(t, db, "ledger_request_credits", "prefill_multiplier_ppm") {
+		t.Fatalf("missing ledger_request_credits.prefill_multiplier_ppm")
 	}
 	for _, column := range []string{
 		"recovery_phase",

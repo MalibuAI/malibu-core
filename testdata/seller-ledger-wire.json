@@ -1,0 +1,6 @@
+{
+  "_comment": "SPEC-056 R007/R009 wire contract between Coordinator /internal/seller-ledger/* and the Gateway LedgerClient. coordinator/internal/billing/seller_wire_fixture_test.go asserts the Coordinator marshals exactly these bodies; gateway/internal/sellermarket/ledger_client_reads_test.go decodes them.",
+  "summary": {"seller_account_id":"acct_x","pending_credits":0,"available_credits":0,"total_earned_credits":0,"in_flight_credits":0,"paid_credits":0,"min_payout_credits":0,"hold_window_hours":72,"recent_earnings":[],"track":"open","trust_level":"new","frozen":true,"frozen_reason":"operator note","next_mature_at_utc":"2026-12-18T00:00:00Z","voided_credits":5,"payout_cap_24h_credits":0},
+  "config": {"hold_hours":{"new":72,"established":24,"trusted":0},"payout_cap_24h_credits":{"new":25000000,"established":150000000,"trusted":500000000}},
+  "accounts": {"accounts":[{"seller_account_id":"acct_p","track":"partner","trust_level":null,"frozen":false},{"seller_account_id":"acct_o","track":"open","trust_level":"new","frozen":true}]}
+}

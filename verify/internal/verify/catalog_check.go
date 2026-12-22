@@ -149,8 +149,12 @@ func applyCatalogCheck(parsed receipt.Parsed, opts VerifyOpts, now time.Time) ca
 	}
 
 	// §M.3.2 step 7 — hash comparison (case-sensitive; both sides
-	// lowercase by their respective spec).
-	if t.ModelHash != entry.SHA256 {
+	// lowercase by their respective spec). SPEC-015 v0.3 receipts carry
+	// `model_hash` without a separate algorithm field; MatchesHash("", hash)
+	// accepts the primary entry or any signed Catalog v2 variant belonging to
+	// this logical model_id (all signed variants under one model_id share one
+	// rate-card pricing identity and globally unique SHA-256 digests).
+	if !entry.MatchesHash("", t.ModelHash) {
 		f := false
 		v.ModelHashVerified = &f
 		v.Result = resultInvalid

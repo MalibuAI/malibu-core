@@ -241,8 +241,8 @@ func (h *Handler) openCursor(account, raw string, now time.Time) (cursor, error)
 type Request struct {
 	RequestID string `json:"request_id"`
 	CreatedAt string `json:"created_at"`
-	// Kind is "text" for chat requests (fleet and routed), else "image" or
-	// "video".
+	// Kind is "text" for chat requests (fleet and routed), else the
+	// media kind: "image", "video", "speech", "transcription" or "realtime".
 	Kind string `json:"kind"`
 	// Model is nil when the request recorded none (model_not_found and
 	// pool-unavailable rows are written with a blank model) or recorded a

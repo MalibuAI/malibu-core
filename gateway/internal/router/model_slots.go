@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -41,12 +40,18 @@ func prepaidProbeHintFromContext(ctx context.Context) *prepaidProbeHint {
 
 // modelSlots is one limits.model_shared_concurrency entry at run time.
 type modelSlots struct {
-	places chan struct{}
-	exempt []string
-
-	mu sync.Mutex
+	mu       sync.Mutex
+	inFlight int
+	waiters  []*slotWaiter
 	// accounts counts each account's waiting and running requests.
 	accounts map[string]int
+}
+
+type slotWaiter struct {
+	accountID string
+	ready     chan struct{}
+	granted   bool
+	bypassed  bool
 }
 
 var (
@@ -56,14 +61,180 @@ var (
 
 func newModelSlots(limits map[string]config.ModelSharedConcurrency) map[string]*modelSlots {
 	slots := make(map[string]*modelSlots, len(limits))
-	for model, limit := range limits {
+	for model := range limits {
 		slots[config.NormalizeModelKey(model)] = &modelSlots{
-			places:   make(chan struct{}, limit.MaxInFlight),
-			exempt:   limit.ExemptAccountIDs,
 			accounts: make(map[string]int),
 		}
 	}
 	return slots
+}
+
+func (s *Server) getModelSlots(norm string, create bool) *modelSlots {
+	if s == nil {
+		return nil
+	}
+	s.modelSlotsMu.Lock()
+	defer s.modelSlotsMu.Unlock()
+	if s.modelSlots == nil {
+		if !create {
+			return nil
+		}
+		s.modelSlots = make(map[string]*modelSlots)
+	}
+	slots, ok := s.modelSlots[norm]
+	if !ok && create {
+		slots = &modelSlots{accounts: make(map[string]int)}
+		s.modelSlots[norm] = slots
+	}
+	return slots
+}
+
+func (s *Server) wakeModelSlots() {
+	if s == nil {
+		return
+	}
+	type namedSlots struct {
+		norm string
+		m    *modelSlots
+	}
+	s.modelSlotsMu.Lock()
+	list := make([]namedSlots, 0, len(s.modelSlots))
+	for norm, m := range s.modelSlots {
+		list = append(list, namedSlots{norm: norm, m: m})
+	}
+	s.modelSlotsMu.Unlock()
+	shared := s.policy().normalizedSharedSlots
+	for _, item := range list {
+		rule, limited := shared[item.norm]
+		item.m.rebalance(rule, limited)
+	}
+}
+
+func (s *Server) releaseModelSlot(norm string, slots *modelSlots) {
+	slots.release(func() (modelSlotRule, bool) {
+		r, ok := s.policy().normalizedSharedSlots[norm]
+		return r, ok
+	})
+}
+
+func (m *modelSlots) tryAcquireOrEnqueue(accountID string, lookupRule func() (modelSlotRule, bool)) (acquired bool, bypassed bool, w *slotWaiter) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	rule, stillLimited := lookupRule()
+	if !stillLimited {
+		return false, true, nil
+	}
+	if _, exempt := rule.Exempt[accountID]; exempt {
+		return false, true, nil
+	}
+	if m.inFlight < rule.MaxInFlight && len(m.waiters) == 0 {
+		m.inFlight++
+		return true, false, nil
+	}
+	waiter := &slotWaiter{
+		accountID: accountID,
+		ready:     make(chan struct{}),
+	}
+	m.waiters = append(m.waiters, waiter)
+	return false, false, waiter
+}
+
+func (m *modelSlots) popEligibleLocked(maxInFlight int) {
+	for m.inFlight < maxInFlight && len(m.waiters) > 0 {
+		w := m.waiters[0]
+		copy(m.waiters, m.waiters[1:])
+		m.waiters[len(m.waiters)-1] = nil
+		m.waiters = m.waiters[:len(m.waiters)-1]
+		w.granted = true
+		m.inFlight++
+		close(w.ready)
+	}
+}
+
+func (m *modelSlots) release(lookupRule func() (modelSlotRule, bool)) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.inFlight > 0 {
+		m.inFlight--
+	}
+	rule, stillLimited := lookupRule()
+	if !stillLimited {
+		for i, w := range m.waiters {
+			w.bypassed = true
+			close(w.ready)
+			m.waiters[i] = nil
+		}
+		m.waiters = nil
+		return
+	}
+	kept := m.waiters[:0]
+	for _, w := range m.waiters {
+		if _, exempt := rule.Exempt[w.accountID]; exempt {
+			w.bypassed = true
+			close(w.ready)
+			continue
+		}
+		kept = append(kept, w)
+	}
+	for i := len(kept); i < len(m.waiters); i++ {
+		m.waiters[i] = nil
+	}
+	m.waiters = kept
+	m.popEligibleLocked(rule.MaxInFlight)
+}
+
+func (m *modelSlots) cancelWaiter(w *slotWaiter) (granted bool, bypassed bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if w.granted {
+		return true, false
+	}
+	if w.bypassed {
+		return false, true
+	}
+	for idx, cur := range m.waiters {
+		if cur == w {
+			copy(m.waiters[idx:], m.waiters[idx+1:])
+			m.waiters[len(m.waiters)-1] = nil
+			m.waiters = m.waiters[:len(m.waiters)-1]
+			break
+		}
+	}
+	return false, false
+}
+
+func (m *modelSlots) rebalance(rule modelSlotRule, limited bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !limited {
+		for i, w := range m.waiters {
+			w.bypassed = true
+			close(w.ready)
+			m.waiters[i] = nil
+		}
+		m.waiters = nil
+		return
+	}
+	kept := m.waiters[:0]
+	for _, w := range m.waiters {
+		if _, exempt := rule.Exempt[w.accountID]; exempt {
+			w.bypassed = true
+			close(w.ready)
+			continue
+		}
+		kept = append(kept, w)
+	}
+	for i := len(kept); i < len(m.waiters); i++ {
+		m.waiters[i] = nil
+	}
+	m.waiters = kept
+	m.popEligibleLocked(rule.MaxInFlight)
+}
+
+func (m *modelSlots) activeCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.inFlight
 }
 
 // enter counts a request of the account, so one account cannot fill the queue.
@@ -86,20 +257,33 @@ func (m *modelSlots) leave(accountID string) {
 }
 
 // isModelSharedExempt reports whether accountID is explicitly exempted from
-// model's limits.model_shared_concurrency pool. Safe without locking because
-// s.modelSlots and each entry's exempt slice are constructed once in New and
-// never mutated afterward.
+// model's active limits.model_shared_concurrency rule.
 func (s *Server) isModelSharedExempt(model, accountID string) bool {
-	if accountID == "" || model == "" {
+	return s.isModelSharedExemptWithPolicy(model, accountID, s.policy())
+}
+
+func (s *Server) isModelSharedExemptWithPolicy(model, accountID string, p *RuntimePolicy) bool {
+	if s == nil || accountID == "" || model == "" {
 		return false
 	}
-	slots, limited := s.modelSlots[config.NormalizeModelKey(strings.ToUpper(model))]
-	return limited && slices.Contains(slots.exempt, accountID)
+	if p == nil {
+		p = s.policy()
+	}
+	rule, limited := p.normalizedSharedSlots[p.NormalizeModelKey(strings.ToUpper(model))]
+	if !limited {
+		return false
+	}
+	_, exempt := rule.Exempt[accountID]
+	return exempt
 }
 
 func (s *Server) isFundedForSharedModelSlot(_ context.Context, accountID string) bool {
+	return s.isFundedForSharedModelSlotWithPolicy(accountID, s.policy())
+}
+
+func (s *Server) isFundedForSharedModelSlotWithPolicy(accountID string, p *RuntimePolicy) bool {
 	return s != nil && accountID != "" && !strings.HasPrefix(accountID, "demo:") &&
-		(s.isWholesaleAccount(accountID) || s.hasSpendableFunding(accountID))
+		(s.isWholesaleAccountWithPolicy(accountID, p) || s.hasSpendableFunding(accountID))
 }
 
 func (s *Server) acquireModelSlot(ctx context.Context, model, accountID string, accountLimit int) (release func(), err error) {
@@ -107,12 +291,24 @@ func (s *Server) acquireModelSlot(ctx context.Context, model, accountID string, 
 }
 
 func (s *Server) acquireModelSlotFor(ctx context.Context, model, accountID string, accountLimit int, prepaidOnly, walletSession bool) (release func(), err error) {
+	return s.acquireModelSlotForWithPolicy(ctx, model, accountID, accountLimit, prepaidOnly, walletSession, s.policy())
+}
+
+func (s *Server) acquireModelSlotForWithPolicy(ctx context.Context, model, accountID string, accountLimit int, prepaidOnly, walletSession bool, p *RuntimePolicy) (release func(), err error) {
 	// The coordinator also matches ids with strings.EqualFold, which accepts
 	// U+017F for "s". ToUpper folds it, so that spelling is limited too.
-	slots, limited := s.modelSlots[config.NormalizeModelKey(strings.ToUpper(model))]
-	if !limited || slices.Contains(slots.exempt, accountID) {
+	if p == nil {
+		p = s.policy()
+	}
+	norm := p.NormalizeModelKey(strings.ToUpper(model))
+	rule, limited := p.normalizedSharedSlots[norm]
+	if !limited {
 		return func() {}, nil
 	}
+	if _, exempt := rule.Exempt[accountID]; exempt {
+		return func() {}, nil
+	}
+	slots := s.getModelSlots(norm, true)
 	if !slots.enter(accountID, accountLimit) {
 		return nil, errAccountConcurrency
 	}
@@ -122,9 +318,15 @@ func (s *Server) acquireModelSlotFor(ctx context.Context, model, accountID strin
 			slots.leave(accountID)
 		})
 	}
-	// slots.places sheds unfunded shared-pool queuing; funded traffic stays bounded by
+	releaseBoth := func() {
+		once.Do(func() {
+			s.releaseModelSlot(norm, slots)
+			slots.leave(accountID)
+		})
+	}
+	// Shared pool places shed unfunded queuing; funded traffic stays bounded by
 	// per-account slots.enter, coordinator pool slot/prefill capacity, and routed upstream limits.
-	if !walletSession && s.isFundedForSharedModelSlot(ctx, accountID) {
+	if !walletSession && (s.isFundedForSharedModelSlotWithPolicy(accountID, p) || s.unlimitedEntitledFor(accountID, model)) {
 		return leaveOnly, nil
 	}
 	if prepaidOnly && !walletSession && accountID != "" && !strings.HasPrefix(accountID, "demo:") {
@@ -132,35 +334,66 @@ func (s *Server) acquireModelSlotFor(ctx context.Context, model, accountID strin
 		if hint := prepaidProbeHintFromContext(ctx); hint != nil {
 			*hint = prepaidProbeHint{probed: true, funded: hasBalance, confirmedZero: confirmedZero, semSaturated: semSaturated}
 		}
-		if s.isFundedForSharedModelSlot(ctx, accountID) {
+		if s.isFundedForSharedModelSlotWithPolicy(accountID, p) || s.unlimitedEntitledFor(accountID, model) {
 			return leaveOnly, nil
 		}
-		// Only bypass shared slot queuing when the balance is confirmed zero and no
-		// daily stake allowance is active; coordinator errors and semaphore
-		// saturation fail safe into slots.places.
-		if confirmedZero && !hasBalance && !semSaturated && !s.allowanceActive(ctx, accountID, s.now().UTC().Format("2006-01-02")) {
+		// Only bypass shared slot queuing when the balance is confirmed zero (or
+		// an instant-signup probe saturated) and no daily stake allowance is
+		// active; other coordinator errors and saturation fail safe into queuing.
+		if !hasBalance && ((confirmedZero && !semSaturated) || (semSaturated && isInstantSignupAccount(accountID))) && !s.allowanceActive(ctx, accountID, s.now().UTC().Format("2006-01-02")) {
 			return leaveOnly, nil
 		}
 	}
+	lookupLiveRule := func() (modelSlotRule, bool) {
+		r, ok := s.policy().normalizedSharedSlots[norm]
+		return r, ok
+	}
+	timer := time.NewTimer(s.modelSlotWait)
+	defer timer.Stop()
 	for {
-		timer := time.NewTimer(s.modelSlotWait)
+		acquired, bypassed, w := slots.tryAcquireOrEnqueue(accountID, lookupLiveRule)
+		if bypassed {
+			return leaveOnly, nil
+		}
+		if acquired {
+			return releaseBoth, nil
+		}
 		select {
-		case slots.places <- struct{}{}:
-			timer.Stop()
-			return func() {
-				once.Do(func() {
-					<-slots.places
-					slots.leave(accountID)
-				})
-			}, nil
+		case <-w.ready:
+			slots.mu.Lock()
+			wasBypassed := w.bypassed
+			slots.mu.Unlock()
+			if wasBypassed {
+				return leaveOnly, nil
+			}
+			return releaseBoth, nil
 		case <-timer.C:
+			granted, wasBypassed := slots.cancelWaiter(w)
+			if wasBypassed {
+				return leaveOnly, nil
+			}
+			if granted {
+				if isHostedSwarmSeat(ctx) {
+					return releaseBoth, nil
+				}
+				releaseBoth()
+				return nil, errModelAtCapacity
+			}
 			if isHostedSwarmSeat(ctx) {
+				timer.Reset(s.modelSlotWait)
 				continue
 			}
 		case <-ctx.Done():
-			timer.Stop()
+			granted, wasBypassed := slots.cancelWaiter(w)
+			if wasBypassed {
+				return leaveOnly, nil
+			}
+			if granted {
+				releaseBoth()
+				return nil, errModelAtCapacity
+			}
 		}
-		slots.leave(accountID)
+		leaveOnly()
 		return nil, errModelAtCapacity
 	}
 }

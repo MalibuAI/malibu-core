@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -80,9 +81,16 @@ func TestVaultEnvelopeEncryptionAndCanaryRedaction(t *testing.T) {
 func TestCuratedProvidersAndSSRFGuard(t *testing.T) {
 	providers := CuratedProviders()
 	required := []string{
-		"anthropic", "openai", "google_ai_studio", "moonshot", "zai",
+		"anthropic", "openai", "google_ai_studio", "moonshot", "zai", "zai_coding",
+		"mistral", "alibaba_dashscope_cn", "meta_llama",
 		"aws_bedrock_mantle", "venice",
 		"openrouter", "together", "fireworks", "deepseek",
+		"groq", "akashml", "concentrate", "bankr",
+		"uncensored_ai", "mordiem", "engy", "capminal",
+		"baseten", "ollama_cloud", "morpheus", "cheaperinference", "jatevo",
+		"aiflow", "dolphin", "blazeapi", "inferhub", "neuralwatt",
+		"oneapi", "orbio", "pareto_inference", "dot", "zerog_compute",
+		"nararouter", "softforge",
 	}
 	byID := make(map[string]ProviderSpec, len(providers))
 	for _, p := range providers {
@@ -94,12 +102,81 @@ func TestCuratedProvidersAndSSRFGuard(t *testing.T) {
 			t.Errorf("missing required curated provider %q", id)
 			continue
 		}
+		if p.Verified && !p.LiveRoutingSupported {
+			t.Errorf("provider %q has Verified=true without LiveRoutingSupported=true", id)
+		}
 		if len(p.SupportedModels) != 0 {
 			t.Errorf("provider %q must not duplicate hardcoded catalog models (ADR-002), got %d", id, len(p.SupportedModels))
 		}
+		if p.LiveRoutingSupported {
+			region := ""
+			if p.RequiresRegion && len(p.AllowedRegions) > 0 {
+				region = p.AllowedRegions[0]
+			}
+			spec, resolvedURL, err := ResolveProviderBaseURL(id, region)
+			if err != nil {
+				t.Errorf("ResolveProviderBaseURL(%q, %q) failed: %v", id, region, err)
+			} else if spec.ID != id || !strings.HasPrefix(resolvedURL, "https://") {
+				t.Errorf("ResolveProviderBaseURL(%q, %q) = (%q, %q), want id=%q https URL", id, region, spec.ID, resolvedURL, id)
+			}
+			if err := ValidateAllowlistedURL(p, p.BaseURL); err != nil {
+				t.Errorf("ValidateAllowlistedURL(%q, %q) failed: %v", id, p.BaseURL, err)
+			}
+			// Transport-level allowlist must accept /chat/completions on the canonical HTTPS host.
+			if u, err := url.Parse(strings.TrimRight(p.BaseURL, "/") + "/chat/completions"); err != nil {
+				t.Errorf("parse %q chat URL: %v", id, err)
+			} else if err := validateAllowlistedEndpointURL(u); err != nil {
+				t.Errorf("validateAllowlistedEndpointURL(%q) failed: %v", u.String(), err)
+			}
+			// Negative SSRF checks per provider: plain HTTP, forged host, and cross-provider host must be blocked.
+			httpURL := strings.Replace(p.BaseURL, "https://", "http://", 1)
+			if err := ValidateAllowlistedURL(p, httpURL); !errors.Is(err, ErrSSRFBlocked) {
+				t.Errorf("ValidateAllowlistedURL(%q, %q) expected ErrSSRFBlocked, got %v", id, httpURL, err)
+			}
+			if err := ValidateAllowlistedURL(p, "https://evil.example.com/v1"); !errors.Is(err, ErrSSRFBlocked) {
+				t.Errorf("ValidateAllowlistedURL(%q, evil host) expected ErrSSRFBlocked, got %v", id, err)
+			}
+			crossURL := "https://api.openai.com/v1"
+			if id == "openai" {
+				crossURL = "https://api.deepseek.com/v1"
+			}
+			if err := ValidateAllowlistedURL(p, crossURL); !errors.Is(err, ErrSSRFBlocked) {
+				t.Errorf("ValidateAllowlistedURL(%q, cross-provider %q) expected ErrSSRFBlocked, got %v", id, crossURL, err)
+			}
+			// Forged spec struct without unexported hostPattern must still pin to canonical host.
+			if err := ValidateAllowlistedURL(ProviderSpec{ID: id, BaseURL: "https://evil.example.com/v1"}, "https://evil.example.com/v1"); !errors.Is(err, ErrSSRFBlocked) {
+				t.Errorf("forged ProviderSpec(%q) expected ErrSSRFBlocked, got %v", id, err)
+			}
+		}
+	}
+	if byID["anthropic"].Verified || byID["anthropic"].LiveRoutingSupported {
+		t.Error("non-routable anthropic must have LiveRoutingSupported=false, Verified=false")
+	}
+	if !byID["bankr"].LiveRoutingSupported || byID["bankr"].Verified {
+		t.Errorf("bankr expected LiveRoutingSupported=true, Verified=false; got live=%v verified=%v", byID["bankr"].LiveRoutingSupported, byID["bankr"].Verified)
+	}
+	// Shared-host path pinning: zai (/api/paas/v4) and zai_coding (/api/coding/paas/v4) must reject each other's paths.
+	if err := ValidateAllowlistedURL(byID["zai"], byID["zai_coding"].BaseURL); !errors.Is(err, ErrInvalidBaseURL) {
+		t.Errorf("expected zai spec to reject zai_coding path with ErrInvalidBaseURL, got %v", err)
+	}
+	if err := ValidateAllowlistedURL(byID["zai_coding"], byID["zai"].BaseURL); !errors.Is(err, ErrInvalidBaseURL) {
+		t.Errorf("expected zai_coding spec to reject zai path with ErrInvalidBaseURL, got %v", err)
+	}
+	for _, bad := range []string{
+		"https://api.z.ai/api/other/v4/chat/completions",
+		"https://api.z.ai/api/paas/v4evil/chat/completions",
+		"https://api.z.ai/api/coding/paas/v4evil/chat/completions",
+	} {
+		if badZai, err := url.Parse(bad); err != nil {
+			t.Fatalf("parse bad zai url %q: %v", bad, err)
+		} else if err := validateAllowlistedEndpointURL(badZai); !errors.Is(err, ErrSSRFBlocked) {
+			t.Errorf("expected transport allowlist to reject %q with ErrSSRFBlocked, got %v", bad, err)
+		}
 	}
 
-	// AWS Bedrock Mantle region validation; removed gcp_vertex and zai_coding_plan must fail closed.
+	// AWS Bedrock Mantle region validation; legacy removed IDs gcp_vertex and
+	// zai_coding_plan remain rejected (Z.ai Coding uses canonical id zai_coding
+	// with per-offer resale terms acknowledgement per SPEC-056 v0.4.11+).
 	spec, u, err := ResolveProviderBaseURL("aws_bedrock_mantle", "us-west-2")
 	if err != nil || u != "https://bedrock-mantle.us-west-2.api.aws/v1" || spec.ID != "aws_bedrock_mantle" {
 		t.Fatalf("ResolveProviderBaseURL(bedrock): url=%q err=%v", u, err)
@@ -170,6 +247,12 @@ func TestProberLiveCheckAndRedirectBlock(t *testing.T) {
 			_, _ = w.Write([]byte(`{"id":"chatcmpl-1","model":"gpt-3.5-turbo","choices":[]}`))
 		case "Bearer sk-rate-limit":
 			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":{"message":"Rate limit reached","type":"requests","code":"rate_limit_exceeded"}}`))
+		case "Bearer sk-no-quota":
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":{"message":"You exceeded your current quota","type":"insufficient_quota","code":"insufficient_quota"}}`))
+		case "Bearer sk-no-credit":
+			w.WriteHeader(http.StatusPaymentRequired)
 		case "Bearer sk-redirect":
 			http.Redirect(w, r, "https://example.com", http.StatusFound)
 		default:
@@ -194,6 +277,11 @@ func TestProberLiveCheckAndRedirectBlock(t *testing.T) {
 	}
 	if res := prober.ProbeModel(context.Background(), spec, srv.URL, model, "sk-rate-limit"); res.OK || res.ErrorCode != "rate_limited" {
 		t.Fatalf("expected rate_limited, got %+v", res)
+	}
+	for _, key := range []string{"sk-no-quota", "sk-no-credit"} {
+		if res := prober.ProbeModel(context.Background(), spec, srv.URL, model, key); res.OK || res.ErrorCode != "provider_quota_exhausted" {
+			t.Fatalf("%s: expected provider_quota_exhausted, got %+v", key, res)
+		}
 	}
 	if res := prober.ProbeModel(context.Background(), spec, srv.URL, model, "sk-wrong-model"); res.OK || res.ErrorCode != "model_mismatch" {
 		t.Fatalf("expected model_mismatch, got %+v", res)
@@ -225,6 +313,10 @@ func TestDynamicCatalogProviderMappingAndProtocolGuard(t *testing.T) {
 		{ModelID: "z-ai/glm-5.3", UpstreamID: "glm-5.3"},
 		{ModelID: "deepseek/deepseek-v4", UpstreamID: "accounts/fireworks/models/deepseek-v4", UpstreamBaseURL: "https://api.fireworks.ai/inference/v1"},
 		{ModelID: "acme/zai-paas-only", UpstreamID: "zai-paas-v1", UpstreamBaseURL: "https://api.z.ai/api/paas/v4"},
+		{ModelID: "meta-llama/llama-3.1-8b-instruct", UpstreamID: "meta-llama/llama-3.1-8b-instruct"},
+		{ModelID: "mistralai/mistral-large", UpstreamID: "mistral-large"},
+		{ModelID: "qwen/qwen3-32b", UpstreamID: "qwen/qwen3-32b"},
+		{ModelID: "x-ai/grok-4.7", UpstreamID: "x-ai/grok-4.7"},
 		{ModelID: "acme/custom-model", UpstreamID: "acme-custom-v1"},
 	}
 	providers := BuildCatalogProviders(catalog)
@@ -254,6 +346,50 @@ func TestDynamicCatalogProviderMappingAndProtocolGuard(t *testing.T) {
 	}
 	if got := findUp(byID["zai"], "z-ai/glm-5.3"); got != "glm-5.3" {
 		t.Fatalf("expected zai stripped ID, got %q", got)
+	}
+	if got := findUp(byID["zai_coding"], "z-ai/glm-5.3"); got != "glm-5.3" {
+		t.Fatalf("expected zai_coding stripped ID, got %q", got)
+	}
+	if got := findUp(byID["alibaba_dashscope_cn"], "qwen/qwen3-32b"); got != "qwen3-32b" {
+		t.Fatalf("expected alibaba_dashscope_cn stripped ID, got %q", got)
+	}
+	if got := findUp(byID["meta_llama"], "meta-llama/llama-3.1-8b-instruct"); got != "llama-3.1-8b-instruct" {
+		t.Fatalf("expected meta_llama stripped ID, got %q", got)
+	}
+	if got := findUp(byID["mistral"], "mistralai/mistral-large"); got != "mistral-large" {
+		t.Fatalf("expected mistral stripped ID, got %q", got)
+	}
+	if got := findUp(byID["groq"], "qwen/qwen3-32b"); got != "qwen/qwen3-32b" {
+		t.Fatalf("expected groq canonical model ID, got %q", got)
+	}
+	if got := findUp(byID["concentrate"], "openai/gpt-6.2-astra"); got != "openai/gpt-6.2-astra" {
+		t.Fatalf("expected concentrate canonical model ID, got %q", got)
+	}
+	if got := findUp(byID["openrouter"], "x-ai/grok-4.7"); got != "x-ai/grok-4.7" {
+		t.Fatalf("expected openrouter canonical x-ai/grok-4.7, got %q", got)
+	}
+	// Groq must not receive Anthropic or DeepSeek models.
+	if got := findUp(byID["groq"], "anthropic/claude-opus-5.5"); got != "" {
+		t.Fatalf("expected groq not mapped to anthropic, got %q", got)
+	}
+	if got := findUp(byID["groq"], "deepseek/deepseek-v4"); got != "" {
+		t.Fatalf("expected groq not mapped to deepseek, got %q", got)
+	}
+	// Open-weights gateways (engy, uncensored_ai, akashml) must not be advertised for proprietary labs.
+	for _, ow := range []string{
+		"engy", "uncensored_ai", "akashml",
+		"baseten", "ollama_cloud", "morpheus", "cheaperinference", "jatevo",
+		"dolphin", "inferhub", "neuralwatt", "pareto_inference", "zerog_compute", "softforge",
+	} {
+		if got := findUp(byID[ow], "anthropic/claude-opus-5.5"); got != "" {
+			t.Fatalf("expected open-weights gateway %s not mapped to anthropic, got %q", ow, got)
+		}
+		if got := findUp(byID[ow], "openai/gpt-6.2-astra"); got != "" {
+			t.Fatalf("expected open-weights gateway %s not mapped to openai proprietary model, got %q", ow, got)
+		}
+		if got := findUp(byID[ow], "x-ai/grok-4.7"); got != "" {
+			t.Fatalf("expected open-weights gateway %s not mapped to x-ai, got %q", ow, got)
+		}
 	}
 	if got := findUp(byID["aws_bedrock_mantle"], "anthropic/claude-sonnet-4.6"); got != "anthropic.claude-sonnet-4-6-v1" {
 		t.Fatalf("expected Pass 1 Bedrock upstream model preserved, got %q", got)

@@ -39,16 +39,18 @@ COPY gateway/ gateway/
 RUN cd gateway \
  && go build -trimpath -buildvcs=false -ldflags "-s -w -X main.version=${VERSION}" \
       -o /out/malibu-gateway ./cmd/gateway \
- && mkdir -p /out/data
+ && mkdir -p /out/data /out/caddy-data/caddy/certificates \
+ && chmod 0700 /out/caddy-data /out/caddy-data/caddy /out/caddy-data/caddy/certificates
 
 # gcr.io/distroless/static-debian12:nonroot (multi-arch index digest)
 FROM gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872c891853ca7fcf1f12c3edb23f7eeef36189728842dd51042ff57f7ab
 
 COPY --from=build /out/malibu-gateway /usr/local/bin/malibu-gateway
-# Empty, nonroot-owned mount point: Docker seeds a new named volume with the
-# image directory's ownership, so the nonroot gateway can create gateway.db
-# and settlement-journal/ on the volume without running as root.
+# Empty, nonroot-owned mount points: Docker seeds a new named volume with the
+# image directory's ownership, so the nonroot gateway can create gateway.db,
+# settlement-journal/ and replicated Caddy TLS certs without running as root.
 COPY --from=build --chown=65532:65532 /out/data /var/lib/malibu-gateway
+COPY --from=build --chown=65532:65532 /out/caddy-data /var/lib/malibu-caddy-data
 
 USER 65532:65532
 WORKDIR /var/lib/malibu-gateway

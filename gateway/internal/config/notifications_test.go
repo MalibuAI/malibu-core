@@ -16,7 +16,11 @@ func TestNotificationsDefaults(t *testing.T) {
 	if n.Provider != "resend" || n.APIURL != "https://api.resend.com/emails" || n.From != "Malibu <hello@mail.malibu.tech>" ||
 		n.ReplyTo != "hello@malibu.tech" || n.PublicAPIBaseURL != "https://api.malibu.tech" ||
 		n.SendHourUTC != 0 || n.SendMinuteUTC != 5 || n.MinTokensUsedYesterday != 500_000 ||
-		n.MaxConsecutiveUnengaged != 3 || n.RateLimitPerSec != 2 {
+		n.MaxConsecutiveUnengaged != 3 || n.RateLimitPerSec != 2 || n.MaxSendsPerRun != 0 ||
+		n.UnlimitedTrialNudgeDisabled ||
+		n.UnlimitedTrialNudgeMinAgeMinutes != DefaultUnlimitedTrialNudgeMinAgeMinutes ||
+		n.UnlimitedTrialNudgeMaxAgeMinutes != DefaultUnlimitedTrialNudgeMaxAgeMinutes ||
+		n.UnlimitedTrialNudgePollMinutes != DefaultUnlimitedTrialNudgePollMinutes {
 		t.Fatalf("defaults = %+v", n)
 	}
 	if cfg.Auth.OAuth.GitHub.EmailsURL != "https://api.github.com/user/emails" {
@@ -57,6 +61,13 @@ func TestNotificationsValidate(t *testing.T) {
 		"max unengaged":    func(n *NotificationsConfig) { n.MaxConsecutiveUnengaged = 0 },
 		"rate":             func(n *NotificationsConfig) { n.RateLimitPerSec = 0 },
 		"rate too high":    func(n *NotificationsConfig) { n.RateLimitPerSec = 1000 },
+		"negative cap":     func(n *NotificationsConfig) { n.MaxSendsPerRun = -1 },
+		"nudge min low":    func(n *NotificationsConfig) { n.UnlimitedTrialNudgeMinAgeMinutes = 4 },
+		"nudge min neg":    func(n *NotificationsConfig) { n.UnlimitedTrialNudgeMinAgeMinutes = -5 },
+		"nudge max<=min":   func(n *NotificationsConfig) { n.UnlimitedTrialNudgeMaxAgeMinutes = 120 },
+		"nudge max high":   func(n *NotificationsConfig) { n.UnlimitedTrialNudgeMaxAgeMinutes = 2881 },
+		"nudge poll neg":   func(n *NotificationsConfig) { n.UnlimitedTrialNudgePollMinutes = -1 },
+		"nudge poll high":  func(n *NotificationsConfig) { n.UnlimitedTrialNudgePollMinutes = 121 },
 	}
 	for name, mutate := range cases {
 		n := enabledNotifications()
@@ -64,6 +75,14 @@ func TestNotificationsValidate(t *testing.T) {
 		if err := n.validate(); err == nil {
 			t.Errorf("%s: accepted", name)
 		}
+	}
+	// Zero-valued nudge settings default cleanly when omitted in struct literals.
+	nZero := enabledNotifications()
+	nZero.UnlimitedTrialNudgeMinAgeMinutes = 0
+	nZero.UnlimitedTrialNudgeMaxAgeMinutes = 0
+	nZero.UnlimitedTrialNudgePollMinutes = 0
+	if err := nZero.validate(); err != nil {
+		t.Fatalf("zero-valued nudge settings rejected: %v", err)
 	}
 	// Dry run needs no API key.
 	n := enabledNotifications()

@@ -84,12 +84,13 @@ func (s *Server) handleRelayBlindRouteReservations(w http.ResponseWriter, r *htt
 	if !ok {
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, s.cfg.Limits.RequestBodyBytes+1))
+	maxBodyBytes := s.policy().Limits.RequestBodyBytes
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxBodyBytes+1))
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Could not read request body")
+		writeRequestBodyReadError(w, err)
 		return
 	}
-	if int64(len(body)) > s.cfg.Limits.RequestBodyBytes {
+	if int64(len(body)) > maxBodyBytes {
 		drainOversizeRequestBody(w, r.Body, int64(len(body)))
 		writeError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "request_too_large", "Request body too large")
 		return
@@ -100,7 +101,7 @@ func (s *Server) handleRelayBlindRouteReservations(w http.ResponseWriter, r *htt
 		}
 	}
 	if !contentEncodingSupported(r.Header.Values("Content-Encoding")) {
-		writeSpec019PreflightError(w, http.StatusUnsupportedMediaType, "request_content_encoding_unsupported", "v0.1.0 accepts `Content-Encoding: identity` or no `Content-Encoding` header; compressed request bodies are deferred to v0.2 per §10.", "Content-Encoding")
+		writeSpec019PreflightError(w, http.StatusUnsupportedMediaType, "request_content_encoding_unsupported", unsupportedIdentityContentEncodingMessage, "Content-Encoding")
 		return
 	}
 	if authn.WalletSession != nil && !s.admitRelayBlindWalletMetadata(w, r, authn.WalletSession, body) {
@@ -311,6 +312,16 @@ func (s *Server) rejectRelayBlindEnvelopeIfRequired(w http.ResponseWriter, r *ht
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "relay_blind_endpoint_unsupported", "Non-chat encrypted requests require the privacy class")
 		return true
 	}
+	// A -tee or TEE-routed model is served only sealed to its TEE route,
+	// never relay-blind to the provider fleet (malibu-core#18).
+	if s.modelRequiresSealedTEE(r.Context(), env.Model) {
+		if err := s.recordRelayBlindRequiredAudit(r, accountID, walletSessionID, endpointFamily, env, body, errCodeEHBPRequired); err != nil {
+			writeError(w, http.StatusInternalServerError, "server_error", "internal_error", "Could not record relay-blind required-mode audit")
+			return true
+		}
+		writeEHBPRequired(w)
+		return true
+	}
 	if env.BuyerBinding != "" {
 		s.dispatchRelayBlindChat(w, r, body, accountID, keyID, walletSession)
 		return true
@@ -332,9 +343,9 @@ func (s *Server) handleRelayBlindMessagesDisabled(w http.ResponseWriter, r *http
 		s.handleNotFound(w, r)
 		return
 	}
-	body, nonRelayTooLarge, err := readRelayBlindDisabledProbeBody(w, r, s.cfg.Limits.RequestBodyBytes)
+	body, nonRelayTooLarge, err := readRelayBlindDisabledProbeBody(w, r, s.policy().Limits.RequestBodyBytes)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Could not read request body")
+		writeAnthropicRequestBodyReadError(w, err)
 		return
 	}
 	probe, ok, malformed := parseRelayBlindEnvelopeProbe(body)
@@ -369,9 +380,9 @@ func (s *Server) handleRelayBlindEndpointDisabled(w http.ResponseWriter, r *http
 		s.handleNotFound(w, r)
 		return
 	}
-	body, nonRelayTooLarge, err := readRelayBlindDisabledProbeBody(w, r, s.cfg.Limits.RequestBodyBytes)
+	body, nonRelayTooLarge, err := readRelayBlindDisabledProbeBody(w, r, s.policy().Limits.RequestBodyBytes)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Could not read request body")
+		writeRequestBodyReadError(w, err)
 		return
 	}
 	if nonRelayTooLarge {
@@ -402,7 +413,7 @@ func (s *Server) handleRelayBlindEndpointDisabledBody(w http.ResponseWriter, r *
 		s.handleNotFound(w, r)
 		return
 	}
-	if int64(len(body)) > s.cfg.Limits.RequestBodyBytes {
+	if int64(len(body)) > s.policy().Limits.RequestBodyBytes {
 		writeError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "request_too_large", "Request body too large")
 		return
 	}
@@ -427,7 +438,7 @@ func (s *Server) handleRelayBlindEndpointDisabledBody(w http.ResponseWriter, r *
 		}
 	}
 	if !contentEncodingSupported(r.Header.Values("Content-Encoding")) {
-		writeSpec019PreflightError(w, http.StatusUnsupportedMediaType, "request_content_encoding_unsupported", "v0.1.0 accepts `Content-Encoding: identity` or no `Content-Encoding` header; compressed request bodies are deferred to v0.2 per §10.", "Content-Encoding")
+		writeSpec019PreflightError(w, http.StatusUnsupportedMediaType, "request_content_encoding_unsupported", unsupportedIdentityContentEncodingMessage, "Content-Encoding")
 		return
 	}
 	if authn.WalletSession != nil && !s.admitRelayBlindWalletMetadata(w, r, authn.WalletSession, body) {
@@ -492,6 +503,14 @@ func (s *Server) handleRelayBlindEndpointDisabledBody(w http.ResponseWriter, r *
 		return
 	}
 	present, valid := privacyRequested(r)
+	if s.modelRequiresSealedTEE(r.Context(), env.Model) {
+		if err := s.recordRelayBlindRequiredAudit(r, relayBlindAccountID(authn), walletSessionID, endpointFamily, env, body, errCodeEHBPRequired); err != nil {
+			writeError(w, http.StatusInternalServerError, "server_error", "internal_error", "Could not record relay-blind required-mode audit")
+			return
+		}
+		writeEHBPRequired(w)
+		return
+	}
 	if relayblind.ValidEndpointFamily(env.EndpointFamily) && present && valid {
 		s.dispatchRelayBlindChat(w, r, body, relayBlindAccountID(authn), relayBlindKeyID(authn), authn.WalletSession)
 		return
@@ -977,16 +996,16 @@ func relayBlindTokenBoundsInvalid(inputTokenUpperBound, maxOutputTokens, reserva
 
 func relayBlindMaxOutputTokensForAuth(s *Server, authn authResult) int64 {
 	if authn.Demo {
-		return s.cfg.Limits.DemoMaxTokensPerRequest
+		return s.policy().Limits.DemoMaxTokensPerRequest
 	}
-	return s.cfg.Limits.MaxTokensPerRequest
+	return s.policy().Limits.MaxTokensPerRequest
 }
 
 func relayBlindMaxOutputTokensForRequest(s *Server, r *http.Request) int64 {
 	if strings.TrimSpace(r.Header.Get("X-Demo-Token")) != "" {
-		return s.cfg.Limits.DemoMaxTokensPerRequest
+		return s.policy().Limits.DemoMaxTokensPerRequest
 	}
-	return s.cfg.Limits.MaxTokensPerRequest
+	return s.policy().Limits.MaxTokensPerRequest
 }
 
 func (s *Server) relayBlindMetadataRequestsPerMinute() int {

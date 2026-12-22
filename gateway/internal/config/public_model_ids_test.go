@@ -50,14 +50,21 @@ func TestPublicModelIDsMatchCoordinator(t *testing.T) {
 
 func TestPublicModelIDsResolveToCatalogKeys(t *testing.T) {
 	cases := map[string]string{
-		"glm-5.3-flash":                  "zai-org/glm-5.3-flash",
-		"glm-5.3-uncensored":             "zai-org/glm-5.3-uncensored",
-		"deepseek-v4.1-flash-uncensored": "deepseek/deepseek-v4.1-flash-uncensored",
-		"kimi-k3.1-pro-uncensored":       "moonshotai/kimi-k3.1-pro-uncensored",
-		"claude-sonnet-5.5":              "anthropic/claude-sonnet-5.5",
-		"qwen3-coder-30b":                "qwen3-coder-30b-a3b-instruct",
-		"qwen3.6-35b":                    "qwen3.6-35b-a3b",
-		"dolphin-mistral-24b-venice":     "cognitivecomputations/dolphin-mistral-24b-venice-edition",
+		"glm-5.3-flash":                       "zai-org/glm-5.3-flash",
+		"glm-5.3-uncensored":                  "zai-org/glm-5.3-uncensored",
+		"deepseek-v4.1-flash-1214":            "deepseek/deepseek-v4.1-flash-1214",
+		"deepseek-v4.1-flash-uncensored":      "deepseek/deepseek-v4.1-flash-uncensored",
+		"kimi-k3.1-pro-uncensored":            "moonshotai/kimi-k3.1-pro-uncensored",
+		"claude-sonnet-5.5":                   "anthropic/claude-sonnet-5.5",
+		"qwen3-coder-30b":                     "qwen3-coder-30b-a3b-instruct",
+		"qwen3.6-35b":                         "qwen3.6-35b-a3b",
+		"dolphin-mistral-24b-venice":          "cognitivecomputations/dolphin-mistral-24b-venice-edition",
+		"deepseek-v4.1-flash-1214-uncensored": "deepseek/deepseek-v4.1-flash-1214-uncensored",
+		"gpt-6.2-sol":                         "gpt-6.2-sol",
+		"gemini-4-carbon":                     "gemini-4-carbon",
+		"grok-4.7":                            "x-ai/grok-4.7",
+		"mimo-v2.6-pro":                       "xiaomi/mimo-v2.6-pro",
+		"glm-5.2":                             "z-ai/glm-5.2",
 	}
 	for public, want := range cases {
 		for _, spelling := range []string{public, "malibu/" + public} {
@@ -214,5 +221,30 @@ func TestIsPoolModelIDReservesPoolSegment(t *testing.T) {
 		if IsPoolModelID(in) {
 			t.Errorf("IsPoolModelID(%q) = true", in)
 		}
+	}
+}
+
+func TestOverlayModelIDAndDemandHelpers(t *testing.T) {
+	if !HasCompiledPublicModelID("grok-4.7") || HasCompiledPublicModelID("nova-frontier-1") {
+		t.Fatal("HasCompiledPublicModelID mismatch")
+	}
+	pubToCanon := map[string]string{"nova-frontier-1": "vendor/nova-frontier-1-preview"}
+	canonToPub := map[string]string{"vendor/nova-frontier-1-preview": "nova-frontier-1"}
+	demandSet := map[string]struct{}{"vendor/nova-frontier-1-preview": {}}
+
+	if got := NormalizeModelKeyWithOverlay("malibu/nova-frontier-1", pubToCanon); got != "vendor/nova-frontier-1-preview" {
+		t.Fatalf("NormalizeModelKeyWithOverlay = %q, want vendor/nova-frontier-1-preview", got)
+	}
+	if got := PublicModelIDForWithOverlay("vendor/nova-frontier-1-preview", pubToCanon, canonToPub); got != "nova-frontier-1" {
+		t.Fatalf("PublicModelIDForWithOverlay(canon) = %q, want nova-frontier-1", got)
+	}
+	if got := PublicModelIDForWithOverlay("pool/acct/vendor/nova-frontier-1-preview", pubToCanon, canonToPub); got != "" {
+		t.Fatalf("PublicModelIDForWithOverlay(pool) = %q, want empty", got)
+	}
+	if got := PublicModelIDForWithOverlay("x-ai/grok-4.7", pubToCanon, canonToPub); got != "grok-4.7" {
+		t.Fatalf("PublicModelIDForWithOverlay(compiled) = %q, want grok-4.7", got)
+	}
+	if !KnownDemandModelIDWithOverlay("nova-frontier-1", demandSet, pubToCanon) {
+		t.Fatal("KnownDemandModelIDWithOverlay did not match overlay public id")
 	}
 }

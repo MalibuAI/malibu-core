@@ -1,0 +1,376 @@
+package router
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/augstar/macprovider-gateway/internal/config"
+	"github.com/augstar/macprovider-gateway/internal/sellermarket"
+)
+
+const (
+	sellerTestModel  = "deepseek/deepseek-v4.1-flash-uncensored"
+	sellerTestKey    = "sk-seller-test-0123456789abcdef"
+	sellerTestPayout = "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed"
+)
+
+// waitFor polls cond (seller store writes are async).
+func waitFor(t *testing.T, cond func() bool) bool {
+	t.Helper()
+	for i := 0; i < 100; i++ {
+		if cond() {
+			return true
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	return cond()
+}
+
+func (e *sellerTestEnv) offer() sellermarket.Offer {
+	o, _ := e.store.GetOfferForAccount(context.Background(), "seller_wallet_test", "off_1")
+	return o
+}
+
+// sellerRewriteTransport sends allowlisted seller hosts to a local test server.
+type sellerRewriteTransport struct {
+	target *url.URL
+	hosts  atomic.Value
+}
+
+func (t *sellerRewriteTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	t.hosts.Store(r.URL.Host)
+	out := r.Clone(r.Context())
+	out.URL.Scheme, out.URL.Host = t.target.Scheme, t.target.Host
+	return http.DefaultTransport.RoundTrip(out)
+}
+
+type sellerTestWallets struct{}
+
+func (sellerTestWallets) Summary(_ context.Context, sa string, _ int) (sellermarket.LedgerSummary, error) {
+	return sellermarket.LedgerSummary{SellerAccountID: sa, Wallet: &sellermarket.LedgerWallet{SellerAccountID: sa, PayoutAddress: sellerTestPayout}}, nil
+}
+
+type sellerTestEnv struct {
+	h            http.Handler
+	key          string
+	store        *sellermarket.Store
+	sellerMode   atomic.Value
+	sellerHits   atomic.Int32
+	malibuHits   atomic.Int32
+	admit        atomic.Value // routedBillingAdmitResponse
+	mu           sync.Mutex
+	closes       []routedBillingCloseRequest
+	sellerBodies []map[string]any
+	sellerAuth   []string
+}
+
+func (e *sellerTestEnv) lastClose(t *testing.T) routedBillingCloseRequest {
+	t.Helper()
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if len(e.closes) == 0 {
+		t.Fatal("no routed close")
+	}
+	return e.closes[len(e.closes)-1]
+}
+
+func newSellerTestEnv(t *testing.T) *sellerTestEnv {
+	t.Helper()
+	e := &sellerTestEnv{}
+	e.sellerMode.Store("ok")
+	e.admit.Store(routedBillingAdmitResponse{
+		HoldID: "rh_seller", Funding: "prepaid", Day: "2026-12-14", BoundCredits: 5000,
+		PromptRatePerMtok: 1_000_000, PromptCacheHitRatePerMtok: 0, CompletionRateMtok: 2_000_000, GlobalMultiplierPPM: 1_000_000,
+	})
+	completionWithUsage := func(w http.ResponseWriter, stream bool, content, usage string) {
+		if stream {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, `data: {"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","content":"`+content+`"}}]}`+"\n\n")
+			_, _ = io.WriteString(w, `data: {"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]`+usage+`}`+"\n\n")
+			_, _ = io.WriteString(w, "data: [DONE]\n\n")
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"c1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"`+content+`"},"finish_reason":"stop"}]`+usage+`}`)
+	}
+	const goodUsage = `,"usage":{"prompt_tokens":100,"completion_tokens":50,"total_tokens":150}`
+	completion := func(w http.ResponseWriter, stream bool, content string) {
+		completionWithUsage(w, stream, content, goodUsage)
+	}
+	malibu := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		e.malibuHits.Add(1)
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		completion(w, body["stream"] == true, "from malibu")
+	}))
+	t.Cleanup(malibu.Close)
+	seller := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		e.sellerHits.Add(1)
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		e.mu.Lock()
+		e.sellerBodies = append(e.sellerBodies, body)
+		e.sellerAuth = append(e.sellerAuth, r.URL.Path+" "+r.Header.Get("Authorization"))
+		e.mu.Unlock()
+		switch mode := e.sellerMode.Load().(string); mode {
+		case "ok":
+			completion(w, body["stream"] == true, "from seller")
+		case "nousage":
+			completionWithUsage(w, body["stream"] == true, "from seller", "")
+		case "absurd":
+			completionWithUsage(w, body["stream"] == true, "from seller", `,"usage":{"prompt_tokens":1000000000,"completion_tokens":50}`)
+		case "garbage":
+			_, _ = io.WriteString(w, "this is not json")
+		case "noquota":
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = io.WriteString(w, `{"error":{"message":"You exceeded your current quota","type":"insufficient_quota","code":"insufficient_quota"}}`)
+		default:
+			http.Error(w, "seller upstream error", map[string]int{"429": 429, "400": 400, "500": 500}[mode])
+		}
+	}))
+	t.Cleanup(seller.Close)
+	coord := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/internal/routed-billing/admit":
+			writeJSON(w, http.StatusOK, e.admit.Load().(routedBillingAdmitResponse))
+		case "/internal/routed-billing/close":
+			var c routedBillingCloseRequest
+			_ = json.NewDecoder(r.Body).Decode(&c)
+			e.mu.Lock()
+			e.closes = append(e.closes, c)
+			e.mu.Unlock()
+			writeJSON(w, http.StatusOK, map[string]any{"gross_credits": 200, "settle_reason": c.SettleReason})
+		default:
+			writeJSON(w, http.StatusOK, map[string]any{})
+		}
+	}))
+	t.Cleanup(coord.Close)
+
+	ctx := context.Background()
+	store, err := sellermarket.OpenStore(ctx, filepath.Join(t.TempDir(), "seller.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	kek := make([]byte, 32)
+	_, _ = rand.Read(kek)
+	vault, err := sellermarket.NewVault(kek)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := sellermarket.Offer{
+		ID: "off_1", SellerAccountID: "seller_wallet_test", ProviderID: "openai", BaseURL: "https://api.openai.com/v1",
+		RouteKind: sellermarket.RouteKindOpenAI, Model: sellerTestModel, UpstreamModel: "seller-upstream-model",
+		KeyFingerprint: "fp1", KeyLast4: "cdef", PricingMode: sellermarket.PricingModeCostMultiplier, CostMultiplierBps: 7000,
+		TermsVersion: sellermarket.SellerTermsVersion, AckProviderTermsAt: time.Unix(1_700_000_000, 0), AckPersistsStateAt: time.Unix(1_700_000_000, 0),
+	}
+	if o.EncryptedKey, err = vault.Encrypt(sellerTestKey, sellermarket.OfferAAD(o.SellerAccountID, o.ID, o.ProviderID, o.BaseURL)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.CreateOffer(ctx, o); err != nil {
+		t.Fatal(err)
+	}
+	e.store = store
+	book := sellermarket.NewOrderBook(store, vault, sellerTestWallets{}, 0)
+	if err := book.Reload(ctx); err != nil {
+		t.Fatal(err)
+	}
+	target, _ := url.Parse(seller.URL)
+	client := &http.Client{Transport: &sellerRewriteTransport{target: target}}
+
+	h, gwStore, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, testRouterBackendConfig(coord.URL, malibu.URL), WithSellerMarketplace(book, client))
+	e.h = h
+	e.key = createAccountAndKey(t, gwStore, cfg, "acct-buyer")
+	return e
+}
+
+func (e *sellerTestEnv) call(t *testing.T, stream bool, hdr map[string]string) *httptest.ResponseRecorder {
+	t.Helper()
+	body := `{"model":"` + sellerTestModel + `","max_tokens":256,"messages":[{"role":"user","content":"hi"}]`
+	if stream {
+		body += `,"stream":true`
+	}
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body+"}"))
+	req.Header.Set("Authorization", "Bearer "+e.key)
+	for k, v := range hdr {
+		req.Header.Set(k, v)
+	}
+	rec := httptest.NewRecorder()
+	e.h.ServeHTTP(rec, req)
+	return rec
+}
+
+func TestSellerOfferServesEligibleRequestAndAttributesClose(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		e := newSellerTestEnv(t)
+		rec := e.call(t, stream, nil)
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "from seller") || rec.Header().Get(sellerSupplierHeader) != "marketplace" {
+			t.Fatalf("stream=%v status=%d body=%s", stream, rec.Code, rec.Body.String())
+		}
+		if e.malibuHits.Load() != 0 || e.sellerHits.Load() != 1 {
+			t.Fatalf("hits malibu=%d seller=%d", e.malibuHits.Load(), e.sellerHits.Load())
+		}
+		c := e.lastClose(t)
+		// gross 100*1+50*2 = 200; 70% quote (30% discount).
+		if c.SettleReason != "completed" || c.SupplierOfferID != "off_1" || c.SellerAccountID != "seller_wallet_test" ||
+			c.SellerPayoutAddress != sellerTestPayout || c.SellerEarnedCredits != 140 {
+			t.Fatalf("stream=%v close attribution: %+v", stream, c)
+		}
+		e.mu.Lock()
+		body, auth := e.sellerBodies[0], e.sellerAuth[0]
+		e.mu.Unlock()
+		if auth != "/v1/chat/completions Bearer "+sellerTestKey || body["model"] != "seller-upstream-model" {
+			t.Fatalf("seller request: %q model=%v", auth, body["model"])
+		}
+		if _, ok := body["prompt_cache_key"]; ok {
+			t.Fatal("buyer-derived prompt_cache_key sent to seller")
+		}
+		if !waitFor(t, func() bool { return e.offer().DailySpentCredits == 200 }) || e.offer().ConsecutiveFailures != 0 {
+			t.Fatalf("spend/health after serve: %+v", e.offer())
+		}
+	}
+}
+
+func TestSellerOfferFailureFallsThroughWithoutBuyerError(t *testing.T) {
+	cases := []struct {
+		mode     string
+		penalize bool
+		status   int
+	}{{"429", true, 429}, {"noquota", true, 402}, {"500", true, 500}, {"400", false, 400}, {"garbage", true, 502}, {"nousage", true, 502}, {"absurd", true, 502}}
+	for _, tc := range cases {
+		e := newSellerTestEnv(t)
+		e.sellerMode.Store(tc.mode)
+		rec := e.call(t, false, nil)
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "from malibu") {
+			t.Fatalf("mode=%s status=%d body=%s", tc.mode, rec.Code, rec.Body.String())
+		}
+		if c := e.lastClose(t); c.SupplierOfferID != "" || c.SellerEarnedCredits != 0 || c.SellerPayoutAddress != "" {
+			t.Fatalf("mode=%s Malibu-served close carries seller fields: %+v", tc.mode, c)
+		}
+		penalized := waitFor(t, func() bool { o := e.offer(); return o.ConsecutiveFailures == 1 && o.LastErrorStatus == tc.status })
+		if penalized != tc.penalize {
+			t.Fatalf("mode=%s offer health: %+v", tc.mode, e.offer())
+		}
+		if e.offer().DailySpentCredits != 0 {
+			t.Fatalf("mode=%s seller spend recorded for Malibu-served request", tc.mode)
+		}
+	}
+}
+
+func TestSellerOfferSkippedForIneligibleRequests(t *testing.T) {
+	cases := []struct {
+		name  string
+		admit func(*routedBillingAdmitResponse)
+		hdr   map[string]string
+	}{
+		{"allowance funding", func(a *routedBillingAdmitResponse) { a.Funding = "allowance" }, nil},
+		{"stripe funded", func(a *routedBillingAdmitResponse) { a.StripeFunded = true }, nil},
+		{"promo credit", func(a *routedBillingAdmitResponse) { a.PromoBoundCredits = 10 }, nil},
+		{"wholesale", func(a *routedBillingAdmitResponse) { a.WholesaleApplied = true }, nil},
+		{"privacy sort", nil, map[string]string{"X-Malibu-Sort": "privacy"}},
+		{"trust tier", nil, map[string]string{"X-Malibu-Trust": "zdr"}},
+	}
+	for _, tc := range cases {
+		e := newSellerTestEnv(t)
+		if tc.admit != nil {
+			a := e.admit.Load().(routedBillingAdmitResponse)
+			tc.admit(&a)
+			e.admit.Store(a)
+		}
+		_ = e.call(t, false, tc.hdr)
+		if e.sellerHits.Load() != 0 {
+			t.Fatalf("%s: seller offer used", tc.name)
+		}
+	}
+}
+
+func TestSellerRouteEligibleRequiresPoolPrivacyAndNonTEE(t *testing.T) {
+	ok, m := routedBillingAdmitResponse{Funding: "prepaid"}, config.RouterBackendModelConfig{ID: sellerTestModel}
+	r := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	tee := config.RouterBackendModelConfig{ID: "m", EHBPEnabled: true, EHBPUpstreamURL: "https://tee.example/v1"}
+	if sellerRouteEligible(r, tee, ok, "", false, false, false) || sellerRouteEligible(r, m, ok, "", true, false, false) ||
+		sellerRouteEligible(r, m, ok, "", false, true, false) || sellerRouteEligible(r, m, ok, "", false, false, true) {
+		t.Fatal("TEE, wholesale, video and Anthropic-native requests must be ineligible")
+	}
+	r.Header.Set(privacyClassHeader, "strict")
+	if sellerRouteEligible(r, m, ok, "", false, false, false) {
+		t.Fatal("privacy class must be ineligible")
+	}
+}
+
+func TestEstimateRoutedGrossCreditsMirrorsCoordinator(t *testing.T) {
+	a := routedBillingAdmitResponse{BoundCredits: 1000, PromptRatePerMtok: 3, PromptCacheHitRatePerMtok: 1, CompletionRateMtok: 7, GlobalMultiplierPPM: 1_500_000}
+	// ((10-4)*3 + 4*1 + 5*7) * 1.5e6 / 1e12, ceiling => 1
+	const big = int64(1) << 40
+	if got := estimateRoutedGrossCredits(a, 10, 4, 5, false, big, big); got != 1 {
+		t.Fatalf("tiny gross = %d", got)
+	}
+	a.PromptRatePerMtok, a.CompletionRateMtok, a.GlobalMultiplierPPM = 1_000_000, 2_000_000, 1_000_000
+	if got := estimateRoutedGrossCredits(a, 100, 0, 50, false, big, big); got != 200 {
+		t.Fatalf("gross = %d", got)
+	}
+	if got := estimateRoutedGrossCredits(a, 150, 0, 80, false, 100, 50); got != 200 {
+		t.Fatalf("per-count hold clamps not applied: %d", got)
+	}
+	if estimateRoutedGrossCredits(a, 1_000_000, 0, 0, false, big, big) != 1000 || estimateRoutedGrossCredits(a, 0, 0, 0, true, big, big) != 1000 {
+		t.Fatal("gross must cap at, and use_bound must charge, the bound")
+	}
+}
+
+func TestSellerStreamWithoutTrustworthyUsageSettlesAtZero(t *testing.T) {
+	for _, mode := range []string{"nousage", "absurd"} {
+		e := newSellerTestEnv(t)
+		e.sellerMode.Store(mode)
+		rec := e.call(t, true, nil)
+		if !strings.Contains(rec.Body.String(), "from seller") {
+			t.Fatalf("%s: body=%s", mode, rec.Body.String())
+		}
+		c := e.lastClose(t)
+		if c.UseBound || c.PromptTokens != 0 || c.CompletionTokens != 0 || c.SupplierOfferID != "" || c.SellerEarnedCredits != 0 {
+			t.Fatalf("%s: close must settle at zero without attribution: %+v", mode, c)
+		}
+		if !waitFor(t, func() bool { return e.offer().ConsecutiveFailures == 1 }) {
+			t.Fatalf("%s: offer health %+v", mode, e.offer())
+		}
+	}
+}
+
+func TestSellerSettlementPolicy(t *testing.T) {
+	// Buyer left before usage: bound charge kept and attributed.
+	if _, _, _, _, bound, attr, _ := sellerSettlement(0, 0, 0, 0, true, "client_disconnect_without_usage", 100, 50, 0); !bound || attr {
+		t.Fatal("buyer disconnect keeps the bound charge and pays the seller nothing")
+	}
+	// Seller-caused bound close: zero, unattributed.
+	if p, _, c, _, bound, attr, _ := sellerSettlement(0, 0, 0, 0, true, "stream_incomplete", 100, 50, 0); bound || attr || p != 0 || c != 0 {
+		t.Fatal("seller-caused bound close must settle at zero")
+	}
+	// Measured and plausible: charged and attributed; implausible: zero and flagged.
+	if _, _, c, _, bound, attr, bad := sellerSettlement(90, 0, 40, 0, false, "stream_error_with_usage", 100, 50, 2); bound || !attr || bad || c != 40 {
+		t.Fatal("measured usage must be attributed")
+	}
+	if _, _, _, _, _, attr, bad := sellerSettlement(100000, 0, 40, 0, false, "completed", 100, 50, 0); attr || !bad {
+		t.Fatal("implausible usage must be flagged")
+	}
+	if _, _, c, _, _, _, _ := sellerSettlement(90, 0, 120, 0, false, "completed", 100, 200, 20); c != 74 {
+		t.Fatalf("completion must be capped by delivered text: %d", c)
+	}
+}
+
+func TestSellerClientRefusesRedirects(t *testing.T) {
+	m := &routerBackendManager{}
+	if m.SetSellerMarketplace(&sellermarket.OrderBook{}, &http.Client{}); m.sellerMarketplace().client.CheckRedirect(nil, nil) != http.ErrUseLastResponse {
+		t.Fatal("seller egress followed a redirect")
+	}
+}

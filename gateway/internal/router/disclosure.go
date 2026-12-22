@@ -529,13 +529,13 @@ func (s *Server) makeTier1Disclosure(ctxs ...context.Context) tier1Disclosure {
 		}
 	}
 	s.applyRelayBlindDisclosure(&disclosure)
-	if s.cfg.Routing.StickyEnabled {
+	if rt := s.policy().Routing; rt.StickyEnabled {
 		ctx := context.Background()
 		if len(ctxs) > 0 && ctxs[0] != nil {
 			ctx = ctxs[0]
 		}
 		metadata, ok := s.coordinatorRoutingMetadata(ctx)
-		if !ok || !metadata.Sticky.Enabled || metadata.Sticky.TTLSeconds != s.cfg.Routing.StickyTTLS {
+		if !ok || !metadata.Sticky.Enabled || metadata.Sticky.TTLSeconds != rt.StickyTTLS {
 			return disclosure
 		}
 		disclosure.StickyAffinity = &stickyAffinityDisclosure{

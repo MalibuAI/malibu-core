@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	statsrollup "github.com/augstar/macprovider-coordinator/internal/stats/rollup"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -758,14 +759,60 @@ func TestMoneySQLiteMaintenanceYieldHonorsMaxDeferral(t *testing.T) {
 func TestMoneySQLiteRollupGateYieldsButHonorsMaxDeferral(t *testing.T) {
 	now := time.Unix(250, 0)
 	gate := newMoneySQLiteRollupGate(fixedIdleTracker{idleFor: 0})
-	if !gate.ShouldYield("overview", now) {
+	if !gate.ShouldYield("leaderboard_7d", now) {
 		t.Fatal("active buyer traffic should yield first rollup tick")
 	}
-	if gate.ShouldYield("overview", now.Add(moneySQLiteMaintenanceMaxDeferral)) {
+	if gate.ShouldYield("leaderboard_7d", now.Add(moneySQLiteMaintenanceMaxDeferral)) {
 		t.Fatal("max deferral should force a rollup tick")
 	}
-	if !gate.ShouldYield("overview", now.Add(moneySQLiteMaintenanceMaxDeferral+time.Second)) {
+	if !gate.ShouldYield("leaderboard_7d", now.Add(moneySQLiteMaintenanceMaxDeferral+time.Second)) {
 		t.Fatal("recent forced tick should reset the deferral window")
+	}
+}
+
+// Under steady buyer traffic the shared 2-minute deferral held
+// overview until its row was past the 120s 503 budget. Freshness jobs run
+// their first tick at once and are deferred at most 45s.
+func TestMoneySQLiteRollupGateKeepsFreshnessJobsInsideBudget(t *testing.T) {
+	const statsOverview503Budget = 120 * time.Second
+	const tick = 30 * time.Second
+	const slowTick = 10 * time.Second
+	for _, job := range []string{statsrollup.JobOverview, statsrollup.JobRoutability, statsrollup.JobTimeseriesRpm, statsrollup.JobTimeseriesTpm} {
+		t.Run(job, func(t *testing.T) {
+			gate := newMoneySQLiteRollupGate(fixedIdleTracker{idleFor: 0})
+			start := time.Unix(1_000, 0)
+			if gate.ShouldYield(job, start) {
+				t.Fatal("first freshness tick after start must not yield")
+			}
+			lastRun := start
+			for i := 1; i <= 40; i++ {
+				// Ticker jitter: fire a hair early, the worst case for a
+				// "now - lastAttempt < cap" comparison.
+				now := start.Add(time.Duration(i)*tick - time.Millisecond)
+				if !gate.ShouldYield(job, now) {
+					lastRun = now
+					continue
+				}
+				if age := now.Add(tick).Add(slowTick).Sub(lastRun); age > statsOverview503Budget {
+					t.Fatalf("tick %d: row would reach %s before the next run commits (budget %s)", i, age, statsOverview503Budget)
+				}
+			}
+			if lastRun.Equal(start) {
+				t.Fatal("gate never let the freshness job run under traffic")
+			}
+		})
+	}
+}
+
+func TestRollupJobMaxDeferral(t *testing.T) {
+	if got := rollupJobMaxDeferral("overview"); got != moneySQLiteRollupFreshnessMaxDeferral {
+		t.Fatalf("overview cap = %s", got)
+	}
+	if got := rollupJobMaxDeferral("leaderboard_all"); got != moneySQLiteMaintenanceMaxDeferral {
+		t.Fatalf("leaderboard_all cap = %s", got)
+	}
+	if moneySQLiteRollupFreshnessMaxDeferral >= moneySQLiteMaintenanceMaxDeferral {
+		t.Fatal("freshness cap must be tighter than the shared deferral")
 	}
 }
 
@@ -3336,5 +3383,14 @@ func TestRouteSnapshotJournalPrunerRunsWithGrace(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("journal pruner did not run")
+	}
+}
+
+// SPEC-002 FR-O5: config validation bounds the money-database page cache as
+// writer + SQLiteMoneyDBTunedPoolConns x reader. Growing either tuned pool
+// without raising that constant would let real memory exceed the bound.
+func TestMoneyDBTunedPoolSizesMatchCacheBudget(t *testing.T) {
+	if got := routeSnapshotSQLiteMaxOpenConns + billingReadSQLiteMaxOpenConns; got != config.SQLiteMoneyDBTunedPoolConns {
+		t.Fatalf("tuned money-DB pool connections=%d, config budget assumes %d", got, config.SQLiteMoneyDBTunedPoolConns)
 	}
 }

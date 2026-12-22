@@ -341,3 +341,44 @@ async def test_async_content_encoded_encrypted_problem_response_is_refused() -> 
         with pytest.raises(MalibuEHBPError) as err:
             await client.post("https://api.malibu.tech/v1/chat/completions", json={"model": "m"})
         assert err.value.code == EHBPErrorCode.INVALID_INPUT
+
+
+def test_attestation_uses_the_same_model_query_as_keys() -> None:
+    seen: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.append(f"{req.url.path}?{req.url.query.decode()}")
+        if req.url.path == KEYS_PATH:
+            return httpx.Response(200, content=OHTTP_KEYS, headers={"content-type": KEYS_MEDIA_TYPE})
+        return httpx.Response(200, json={**VECTORS["tdx_attestation"]["bundle"], "attested": False})
+
+    with create_httpx_client(
+        base_url="https://api.malibu.tech/v1",
+        verify_attestation=True,
+        keys_query="model=some-tee-model",
+        transport=httpx.MockTransport(handler),
+    ) as client:
+        with pytest.raises(MalibuEHBPError):
+            client.post("https://api.malibu.tech/v1/chat/completions", json={"model": "x"})
+    assert seen == [f"{KEYS_PATH}?model=some-tee-model", f"{ATTESTATION_PATH}?model=some-tee-model"]
+
+
+@pytest.mark.asyncio
+async def test_async_attestation_uses_the_same_model_query_as_keys() -> None:
+    seen: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.append(f"{req.url.path}?{req.url.query.decode()}")
+        if req.url.path == KEYS_PATH:
+            return httpx.Response(200, content=OHTTP_KEYS, headers={"content-type": KEYS_MEDIA_TYPE})
+        return httpx.Response(200, json={**VECTORS["tdx_attestation"]["bundle"], "attested": False})
+
+    async with create_async_httpx_client(
+        base_url="https://api.malibu.tech/v1",
+        verify_attestation=True,
+        keys_query="model=some-tee-model",
+        transport=httpx.MockTransport(handler),
+    ) as client:
+        with pytest.raises(MalibuEHBPError):
+            await client.post("https://api.malibu.tech/v1/chat/completions", json={"model": "x"})
+    assert seen == [f"{KEYS_PATH}?model=some-tee-model", f"{ATTESTATION_PATH}?model=some-tee-model"]

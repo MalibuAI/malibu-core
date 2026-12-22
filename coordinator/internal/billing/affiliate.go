@@ -124,6 +124,23 @@ CREATE TABLE IF NOT EXISTS account_wallet_links (
     PRIMARY KEY (account_id, chain, wallet_key)
 );
 CREATE INDEX IF NOT EXISTS idx_awl_wallet ON account_wallet_links(chain, wallet_key);
+
+CREATE TABLE IF NOT EXISTS account_google_links (
+    account_id TEXT NOT NULL,
+    google_user_id TEXT NOT NULL,
+    updated_at_utc TEXT NOT NULL,
+    PRIMARY KEY (account_id, google_user_id)
+);
+CREATE INDEX IF NOT EXISTS idx_agl_google ON account_google_links(google_user_id);
+
+CREATE TABLE IF NOT EXISTS account_card_fingerprints (
+    account_id TEXT NOT NULL,
+    card_fingerprint TEXT NOT NULL,
+    source TEXT NOT NULL DEFAULT 'unlimited_paid',
+    updated_at_utc TEXT NOT NULL,
+    PRIMARY KEY (account_id, card_fingerprint)
+);
+CREATE INDEX IF NOT EXISTS idx_acf_fingerprint ON account_card_fingerprints(card_fingerprint);
 `
 
 const (
@@ -148,6 +165,8 @@ var (
 )
 
 var referralCodePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{1,30}[a-z0-9]$`)
+var googleUserIDPattern = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,128}$`)
+var cardFingerprintPattern = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,128}$`)
 
 var reservedReferralSlugs = map[string]bool{
 	"admin": true, "api": true, "app": true, "affiliate": true, "affiliates": true,
@@ -376,6 +395,113 @@ func (s *Store) SyncAccountGitHub(ctx context.Context, accountID string, githubU
 	})
 }
 
+func syncAccountGoogleTx(ctx context.Context, conn *sql.Conn, accountID, googleUserID string, now time.Time) error {
+	accountID = strings.TrimSpace(accountID)
+	googleUserID = strings.TrimSpace(googleUserID)
+	if accountID == "" || googleUserID == "" {
+		return nil
+	}
+	if !googleUserIDPattern.MatchString(googleUserID) {
+		return fmt.Errorf("affiliate: invalid google user id")
+	}
+	stamp := now.UTC().Format(time.RFC3339Nano)
+	res, err := conn.ExecContext(ctx, `
+INSERT OR IGNORE INTO account_google_links (account_id, google_user_id, updated_at_utc)
+VALUES (?, ?, ?)`,
+		accountID, googleUserID, stamp)
+	if err != nil {
+		return fmt.Errorf("affiliate: sync google link: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		return reconcileAccountSelfReferralsTx(ctx, conn, accountID)
+	}
+	return nil
+}
+
+// SyncAccountGoogle links a gateway buyer account to its verified Google OAuth
+// subject ID (append-only so switching/unlinking never erases prior evidence)
+// and retroactively reconciles self-referrals when a new link is inserted.
+func (s *Store) SyncAccountGoogle(ctx context.Context, accountID, googleUserID string, now time.Time) error {
+	accountID = strings.TrimSpace(accountID)
+	googleUserID = strings.TrimSpace(googleUserID)
+	if accountID == "" || googleUserID == "" {
+		return nil
+	}
+	if !googleUserIDPattern.MatchString(googleUserID) {
+		return fmt.Errorf("affiliate: invalid google user id")
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	// Fast-path repeat requests once this (account_id, google_user_id) row exists
+	// so steady-state reads avoid acquiring a SQLite write lock.
+	var existing int
+	if qErr := s.db.QueryRowContext(ctx, `
+SELECT EXISTS(SELECT 1 FROM account_google_links WHERE account_id = ? AND google_user_id = ?)`,
+		accountID, googleUserID).Scan(&existing); qErr == nil && existing == 1 {
+		return nil
+	}
+	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		return syncAccountGoogleTx(ctx, conn, accountID, googleUserID, now)
+	})
+}
+
+// recordAccountCardFingerprintTx stores a Stripe card fingerprint captured on a
+// paid Unlimited invoice or seat upgrade (append-only). Missing or malformed
+// fingerprints are ignored so paid invoice settlement never fails on non-card
+// payment methods. New (account_id, card_fingerprint) pairs trigger
+// retroactive self-referral reconciliation.
+func recordAccountCardFingerprintTx(ctx context.Context, conn *sql.Conn, accountID, rawFingerprint, source string, now time.Time) error {
+	accountID = strings.TrimSpace(accountID)
+	fp := strings.TrimSpace(rawFingerprint)
+	if accountID == "" || fp == "" || !cardFingerprintPattern.MatchString(fp) {
+		return nil
+	}
+	source = strings.TrimSpace(source)
+	if source == "" {
+		source = "unlimited_paid"
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	stamp := now.UTC().Format(time.RFC3339Nano)
+	res, err := conn.ExecContext(ctx, `
+INSERT OR IGNORE INTO account_card_fingerprints (account_id, card_fingerprint, source, updated_at_utc)
+VALUES (?, ?, ?, ?)`,
+		accountID, fp, source, stamp)
+	if err != nil {
+		return fmt.Errorf("affiliate: record card fingerprint: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		return reconcileAccountSelfReferralsTx(ctx, conn, accountID)
+	}
+	return nil
+}
+
+func accountCardFingerprintsTx(ctx context.Context, q allowanceDB, accountID string) (map[string]bool, error) {
+	fps := map[string]bool{}
+	rows, err := q.QueryContext(ctx, `
+SELECT DISTINCT card_fingerprint FROM account_card_fingerprints
+ WHERE account_id = ? AND card_fingerprint <> ''
+UNION
+SELECT DISTINCT card_fingerprint FROM unlimited_trial_fingerprints
+ WHERE account_id = ? AND card_fingerprint <> ''`, accountID, accountID)
+	if err != nil {
+		return nil, fmt.Errorf("affiliate: query card fingerprints: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var fp string
+		if err := rows.Scan(&fp); err != nil {
+			return nil, err
+		}
+		if fp != "" {
+			fps[fp] = true
+		}
+	}
+	return fps, rows.Err()
+}
+
 func ensureAffiliateProfileTx(ctx context.Context, conn *sql.Conn, accountID string, now time.Time) (AffiliateProfile, error) {
 	var prof AffiliateProfile
 	var isVanity int
@@ -458,9 +584,9 @@ func tableExistsTx(ctx context.Context, q allowanceDB, name string) (bool, error
 }
 
 // accountVerifiedWalletsTx collects wallet addresses verified as controlled by accountID
-// (explicit links, payout wallets, provider payout wallets, and non-Base-HD deposit payers).
-// Dedicated Base HD payers (`tx:base_hd:%`) are intentionally kept separate so shared
-// exchange omnibus hot wallets do not falsely link unrelated buyers.
+// (explicit links, payout wallets, provider payout wallets, and non-HD deposit payers).
+// Dedicated Base HD (`tx:base_hd:%`) and Tron (`tx:tron_trc20:%`) payers are intentionally
+// kept separate so shared exchange omnibus hot wallets do not falsely link unrelated buyers.
 func accountVerifiedWalletsTx(ctx context.Context, q allowanceDB, accountID string) (map[string]bool, error) {
 	wallets := map[string]bool{}
 	rows, err := q.QueryContext(ctx, `
@@ -469,6 +595,7 @@ SELECT DISTINCT lower(payer) FROM prepaid_payments
    AND COALESCE(payer, '') != ''
    AND lower(payer) <> 'stripe'
    AND COALESCE(nonce, '') NOT LIKE 'tx:base_hd:%'
+   AND COALESCE(nonce, '') NOT LIKE 'tx:tron_trc20:%'
    AND COALESCE(nonce, '') NOT LIKE 'stripe:%'
    AND COALESCE(nonce, '') NOT LIKE 'tx:stripe:%'
 UNION
@@ -583,6 +710,33 @@ func checkSelfReferralTx(ctx context.Context, q allowanceDB, referrerAccountID, 
 		return "shared_github_identity", nil
 	}
 
+	var sharedGG int
+	if err := q.QueryRowContext(ctx, `
+SELECT EXISTS(
+    SELECT 1 FROM account_google_links a
+      JOIN account_google_links b ON b.google_user_id = a.google_user_id
+     WHERE a.account_id = ?1 AND b.account_id = ?2 AND a.google_user_id <> ''
+)`, referrerAccountID, referredAccountID).Scan(&sharedGG); err != nil {
+		return "", err
+	}
+	if sharedGG == 1 {
+		return "shared_google_identity", nil
+	}
+
+	refCards, err := accountCardFingerprintsTx(ctx, q, referrerAccountID)
+	if err != nil {
+		return "", err
+	}
+	if len(refCards) > 0 {
+		buyerCards, err := accountCardFingerprintsTx(ctx, q, referredAccountID)
+		if err != nil {
+			return "", err
+		}
+		if walletsOverlap(refCards, buyerCards) {
+			return "shared_card_fingerprint", nil
+		}
+	}
+
 	refVerified, err := accountVerifiedWalletsTx(ctx, q, referrerAccountID)
 	if err != nil {
 		return "", err
@@ -669,9 +823,30 @@ SELECT referred_account_id, referrer_account_id, referral_code, source,
 			return fmt.Errorf("affiliate: lookup code owner: %w", err)
 		}
 
-		// Block retroactive attribution of already-funded buyer accounts (M4).
+		// Block retroactive attribution of already-funded buyer accounts (M4),
+		// including Stripe Unlimited subscribers (paid_credits == 0) and prior
+		// deposited/refunded accounts. Each table below only records realized
+		// money (never checkout creation or failed payment intents):
+		//   - plan_fee_charges: inserted only by PurchaseUnlimited (after
+		//     verifying eligible >= price), MintUnlimitedStripeInvoice, and
+		//     MintUnlimitedSeatInvoice (paid Stripe invoices only).
+		//   - prepaid_stripe_payments: inserted only by CreditStripeDeposit
+		//     with CHECK(credited_credits > 0) for settled card deposits.
+		//   - prepaid_payments: filtered to status = 'credited', so 'pending'
+		//     and 'expired' deposits do not block attribution.
+		// All three tables are created unconditionally at store startup
+		// (ensureAllowanceTables -> ensurePrepaidTables/ensurePrepaidStripeTables
+		// and ensurePlanTables -> ensureUnlimitedPlanTables) and carry leading
+		// account_id indexes (idx_plan_fee_charges_account_end,
+		// idx_prepaid_stripe_payments_account, idx_prepaid_payments_account).
+		// The block is intentionally permanent after spend-down or refund /
+		// revocation so prior paying accounts cannot be retroactively poached.
 		var alreadyFunded int
-		if err := conn.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM prepaid_balances WHERE account_id = ? AND paid_credits > 0)`, referredAccountID).Scan(&alreadyFunded); err != nil {
+		if err := conn.QueryRowContext(ctx, `
+SELECT EXISTS(SELECT 1 FROM prepaid_balances WHERE account_id = ?1 AND paid_credits > 0)
+    OR EXISTS(SELECT 1 FROM plan_fee_charges WHERE account_id = ?1)
+    OR EXISTS(SELECT 1 FROM prepaid_stripe_payments WHERE account_id = ?1)
+    OR EXISTS(SELECT 1 FROM prepaid_payments WHERE account_id = ?1 AND status = 'credited')`, referredAccountID).Scan(&alreadyFunded); err != nil {
 			return fmt.Errorf("affiliate: check prior funding: %w", err)
 		}
 		if alreadyFunded == 1 {
@@ -763,14 +938,14 @@ SELECT COUNT(*)
          NOT EXISTS(SELECT 1 FROM prepaid_stripe_payments sp WHERE sp.account_id = aa.referred_account_id)
          AND (
              COALESCE((SELECT spent_credits FROM prepaid_balances pb WHERE pb.account_id = aa.referred_account_id), 0) >= ?2
-          OR COALESCE((SELECT SUM(usdc_credits) FROM promo_credit_charges pcc WHERE pcc.account_id = aa.referred_account_id), 0) >= ?2
+          OR COALESCE((SELECT t.promo_usdc_credits + t.unlogged_usdc_credits FROM prepaid_ledger_totals t WHERE t.account_id = aa.referred_account_id), 0) >= ?2
          )
        )
     OR MIN(
            COALESCE((SELECT spent_credits FROM prepaid_balances pb WHERE pb.account_id = aa.referred_account_id), 0),
-           COALESCE((SELECT SUM(amount_credits) FROM prepaid_payments pp WHERE pp.account_id = aa.referred_account_id AND pp.status = 'credited' AND pp.payer <> 'stripe'), 0)
+           COALESCE((SELECT t.crypto_paid_credits FROM prepaid_ledger_totals t WHERE t.account_id = aa.referred_account_id), 0)
        ) >= ?2
-    OR COALESCE((SELECT SUM(paid_spend_credits) FROM affiliate_ledger al WHERE al.referred_account_id = aa.referred_account_id AND al.status <> 'void'), 0) >= ?2
+    OR COALESCE((SELECT t.affiliate_attributed_credits FROM prepaid_ledger_totals t WHERE t.account_id = aa.referred_account_id), 0) >= ?2
    )`, referrerAccountID, minSpend).Scan(&count)
 	if err != nil {
 		return 0, fmt.Errorf("affiliate: paying referrals count: %w", err)
@@ -820,6 +995,13 @@ func (s *Store) ClaimVanityCode(ctx context.Context, accountID string, githubUse
 		if paying < cfg.PartnerMinPayingReferrals {
 			return ErrAffiliatePartnerRequired
 		}
+		// Partner codes are operator-set: a partner account keeps its code and
+		// no one else can claim a partner code.
+		if held, err := partnerHoldsAffiliateCodeTx(ctx, conn, accountID, slug); err != nil {
+			return err
+		} else if held {
+			return ErrAffiliateCodeTaken
+		}
 		var owner string
 		err = conn.QueryRowContext(ctx, `SELECT account_id FROM affiliate_profiles WHERE code = ?`, slug).Scan(&owner)
 		if err == nil && owner != accountID {
@@ -847,53 +1029,80 @@ UPDATE affiliate_profiles
 	return prof, err
 }
 
-func maybeGrantReferralFirstDepositBonusTx(ctx context.Context, conn *sql.Conn, cfg config.AffiliateConfig, accountID, payer string, depositCredits int64, now time.Time) (int64, error) {
+func previewReferralFirstDepositBonusTx(ctx context.Context, conn *sql.Conn, cfg config.AffiliateConfig, accountID, payer string, depositCredits int64) (bonus int64, hasEligibleAttr bool, err error) {
 	if !cfg.Enabled || cfg.FirstDepositBonusBps <= 0 || cfg.FirstDepositBonusCap <= 0 || depositCredits <= 0 {
-		return 0, nil
+		return 0, false, nil
 	}
-	var referrerID, code, blockedReason string
+	var referrerID, blockedReason string
 	var granted int
-	err := conn.QueryRowContext(ctx, `
-SELECT referrer_account_id, referral_code, blocked_reason, first_deposit_bonus_granted
+	err = conn.QueryRowContext(ctx, `
+SELECT referrer_account_id, blocked_reason, first_deposit_bonus_granted
   FROM affiliate_attributions
- WHERE referred_account_id = ?`, accountID).Scan(&referrerID, &code, &blockedReason, &granted)
+ WHERE referred_account_id = ?`, accountID).Scan(&referrerID, &blockedReason, &granted)
 	if errors.Is(err, sql.ErrNoRows) {
-		return 0, nil
+		return 0, false, nil
 	}
 	if err != nil {
-		return 0, fmt.Errorf("affiliate: deposit bonus lookup: %w", err)
+		return 0, false, fmt.Errorf("affiliate: deposit bonus lookup: %w", err)
 	}
 	if blockedReason != "" || granted == 1 {
-		return 0, nil
+		return 0, false, nil
 	}
 
-	// Re-check self-referral now that the buyer has funded from a real Base wallet.
+	// Re-check self-referral now that the buyer has funded from a real wallet.
 	reason, err := checkSelfReferralTx(ctx, conn, referrerID, accountID)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	if reason == "" && payer != "" {
 		refWallets, err := accountVerifiedWalletsTx(ctx, conn, referrerID)
 		if err != nil {
-			return 0, err
+			return 0, false, err
 		}
-		if refWallets[strings.ToLower(strings.TrimSpace(payer))] {
+		if walletMatchesSet(refWallets, payer) {
 			reason = "shared_deposit_wallet"
 		}
 	}
 	if reason != "" {
 		if err := blockAttributionTx(ctx, conn, accountID, reason); err != nil {
-			return 0, err
+			return 0, false, err
 		}
-		return 0, nil
+		return 0, false, nil
 	}
 
-	bonus := mulDivInt64(depositCredits, cfg.FirstDepositBonusBps, 10_000)
+	// D5 cross-rail non-stacking: defer referral first-deposit bonus while a
+	// first-purchase Stripe PAYG promo grant is inside its 24h Spend-to-Unlock hold
+	// (after self-referral checks so shared deposit wallets are still blocked).
+	var pendingFirstPromo int
+	if err := conn.QueryRowContext(ctx, `
+SELECT EXISTS(
+    SELECT 1 FROM pending_promo_grants
+     WHERE account_id = ? AND status = 'pending' AND is_first_purchase = 1
+)`, accountID).Scan(&pendingFirstPromo); err != nil {
+		return 0, false, fmt.Errorf("affiliate: check pending stripe promo: %w", err)
+	}
+	if pendingFirstPromo != 0 {
+		return 0, false, nil
+	}
+
+	bonus = mulDivInt64(depositCredits, cfg.FirstDepositBonusBps, 10_000)
 	if bonus > cfg.FirstDepositBonusCap {
 		bonus = cfg.FirstDepositBonusCap
 	}
 	if bonus <= 0 {
-		return 0, nil
+		return 0, false, nil
+	}
+	return bonus, true, nil
+}
+
+func maybeGrantReferralFirstDepositBonusTx(ctx context.Context, conn *sql.Conn, cfg config.AffiliateConfig, accountID, payer string, depositCredits int64, now time.Time) (int64, error) {
+	bonus, eligible, err := previewReferralFirstDepositBonusTx(ctx, conn, cfg, accountID, payer, depositCredits)
+	if err != nil || !eligible || bonus <= 0 {
+		return 0, err
+	}
+	var code string
+	if err := conn.QueryRowContext(ctx, `SELECT referral_code FROM affiliate_attributions WHERE referred_account_id = ?`, accountID).Scan(&code); err != nil {
+		return 0, fmt.Errorf("affiliate: deposit bonus code lookup: %w", err)
 	}
 	metaBytes, _ := json.Marshal(map[string]any{
 		"referral_code":   code,

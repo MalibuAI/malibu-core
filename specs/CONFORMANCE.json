@@ -1723,16 +1723,35 @@
         "SPEC-052"
       ],
       "implementation_status": "partial",
-      "production_status": "not-deployed",
-      "last_reconciled_commit": null,
-      "last_reconciled_at": null,
-      "evidence": [],
+      "production_status": "partially-deployed",
+      "last_reconciled_commit": "98e9e73a5fa98290265e6be15d752fbeedc928ce",
+      "last_reconciled_at": "2026-12-16",
+      "evidence": [
+        {
+          "artifact": "commit:98e9e73a5fa98290265e6be15d752fbeedc928ce",
+          "source": "deploy/tee/docker-compose.prod.yaml",
+          "captured_at": "2026-12-16",
+          "expires_at": "2027-03-16"
+        },
+        {
+          "artifact": "commit:dd24ba8b783557a47584e108a05c9b122e03d66c",
+          "source": "deploy/tee/docker-compose.prod.yaml",
+          "captured_at": "2026-12-16",
+          "expires_at": "2027-03-16"
+        },
+        {
+          "artifact": "commit:15105e4953649cb1e5ac8141cd7888d8ac5fe644",
+          "source": "deploy/tee/docker-compose.prod.yaml",
+          "captured_at": "2026-12-16",
+          "expires_at": "2027-03-16"
+        }
+      ],
       "requirement_id_migration": "complete",
       "gap": {
         "verdict": "DECISION_REQUIRED",
         "owner": "@Augustas11",
         "issue": "https://github.com/Augustas11/macprovider/issues/2804",
-        "rationale": "SPEC-056 v0.1.0 documents the seller marketplace contract. The key vault, provider allowlist, prober and the Coordinator seller ledger (SPEC-005 Appendix H) are on main; the intake path, the public /v1/seller/* Gateway routes, order book, passive health machine, seller_marketplace.enabled switch and payout broadcaster are not yet implemented, and nothing is deployed."
+        "rationale": "SPEC-056 v0.4.12 is partially deployed in production (reconciled at commit 98e9e73a, Gateway image e7f3882f, Coordinator v1.8.351). v0.4.13-v0.4.16 (Tier 1 and Tier 2 OpenAI-compatible providers and verified flag on GET /v1/seller/providers, R002; privacy-floored market summary, match_best pricing, and per-model demand signals; 30-95% discount range and retired buyback mode, R003/R004) are on main, not deployed. Remaining open gaps: R008 provider-account binding and the R009 freeze notice email."
       }
     }
   ],
@@ -1942,7 +1961,8 @@
         "coordinator/cmd/coordinator/main.go:startRouteSnapshotJournalMirrorWithConfig",
         "coordinator/cmd/coordinator/main.go:startSettlementReceiptAuditOutboxDrainerWithConfig",
         "coordinator/internal/billing/store.go:ensureLedgerReconciliationRecoveryColumns",
-        "coordinator/internal/sqliteutil/dsn.go:WithManualWALCheckpointPragmas"
+        "coordinator/internal/sqliteutil/dsn.go:WithManualWALCheckpointPragmas",
+        "coordinator/internal/sqliteutil/dsn.go:WithCacheTuning"
       ],
       "tests": [
         "coordinator/cmd/coordinator/main_test.go:TestMoneySQLiteWALCheckpointerKeepsCheckpointingUnderSustainedWrites",
@@ -1950,7 +1970,9 @@
         "coordinator/cmd/coordinator/main_test.go:TestMoneySQLiteIdleTruncateDoesNotHoldWriterPastBusyCap",
         "coordinator/cmd/coordinator/main_test.go:TestRouteSnapshotJournalMirrorCapsBatchesPerRun",
         "coordinator/cmd/coordinator/main_test.go:TestSettlementReceiptAuditOutboxDrainerRunsDuringContinuousTraffic",
-        "coordinator/internal/billing/store_test.go:TestRecoverySelectorQueryPlansUseTimeIDKeysets"
+        "coordinator/internal/billing/store_test.go:TestRecoverySelectorQueryPlansUseTimeIDKeysets",
+        "coordinator/internal/sqliteutil/dsn_test.go:TestWithCacheTuningAppliesPragmasOnEveryConnection",
+        "coordinator/cmd/coordinator/main_test.go:TestMoneyDBTunedPoolSizesMatchCacheBudget"
       ],
       "journeys": [],
       "evidence": [],
@@ -3727,6 +3749,10 @@
         "scripts/catalog-release.py:def splice_coordinator_rate_card(",
         "scripts/catalog-release.py:def extract_coordinator_rate_card_block(",
         "scripts/catalog-release.py:def content_gate_commit_block(",
+        "scripts/catalog-release.py:def parse_coordinator_routed_rate_card(",
+        "scripts/catalog-release.py:def pricing_effective_table(",
+        "scripts/catalog-release.py:def go_rate_table_sha256(",
+        "coordinator/cmd/coordinator/validate_pricing_release.go:func boundNewSignedKeysAgainstRouted(",
         "scripts/catalog-content-release.sh:run_preflight() {",
         "scripts/catalog-content-release.sh:pf_pricing_stage_results() {",
         "scripts/catalog-content-release.sh:pricing_finalize() {",
@@ -3746,6 +3772,13 @@
         "scripts/tests/test_catalog_pricing_lane.py::AcknowledgedPricingObjectTests",
         "scripts/tests/test_catalog_pricing_lane.py::GateCommitBlockTests",
         "scripts/tests/test_catalog_pricing_lane.py::ProvenanceCommentTests",
+        "scripts/tests/test_catalog_pricing_lane.py::RoutedRateCardReaderTests",
+        "scripts/tests/test_catalog_pricing_lane.py::RoutedHandoffDiffTests",
+        "scripts/tests/test_catalog_pricing_lane.py::GoRateTableDigestTests",
+        "scripts/tests/test_catalog_pricing_lane.py::TrackedCoordinatorYamlRoutedLayoutTests",
+        "coordinator/cmd/coordinator/pricing_reload_test.go::TestValidateAutotuneReleaseResolvesRoutedHandoffAsNoChange",
+        "coordinator/cmd/coordinator/pricing_reload_test.go::TestBoundNewSignedKeysAgainstRouted",
+        "coordinator/internal/billing/rate_table_python_port_test.go::TestRateTableDigestMatchesPythonPortGolden",
         "scripts/tests/test_coordinator_config_guard.py::WriterInventoryTests",
         "scripts/tests/test_coordinator_config_guard.py::PythonGuardTests",
         "scripts/tests/test_coordinator_config_guard.py::ShellGuardTests",
@@ -7376,10 +7409,15 @@
       "state": "pending",
       "implementation": [
         "gateway/internal/router/server.go:handleModels",
-        "gateway/internal/router/disclosure.go:makeTier1Disclosure"
+        "gateway/internal/router/disclosure.go:makeTier1Disclosure",
+        "gateway/internal/router/models_serving.go:annotateModelServingPrecision",
+        "gateway/internal/config/serving_precision.go:ServingPrecisionFor"
       ],
       "tests": [
-        "gateway/internal/router/server_test.go:TestModelsResponseIncludesTier1Disclosure"
+        "gateway/internal/router/server_test.go:TestModelsResponseIncludesTier1Disclosure",
+        "gateway/internal/router/models_serving_test.go:TestModelsResponseServingPrecision",
+        "gateway/internal/router/models_serving_test.go:TestAnnotateModelServingPrecision",
+        "gateway/internal/config/serving_precision_test.go:TestServingPrecisionFor"
       ],
       "journeys": [],
       "evidence": [],
@@ -7461,13 +7499,22 @@
       "state": "pending",
       "implementation": [
         "gateway/internal/router/public_feeds.go:handlePublicRateCard",
+        "gateway/internal/router/public_feeds.go:func (s *Server) resolveRateCardBody",
+        "gateway/internal/router/public_feeds.go:func (s *Server) mergedRateCardFlight",
         "gateway/internal/router/public_feeds.go:handlePublicStatsOverview"
       ],
       "tests": [
         "gateway/internal/router/public_feeds_test.go:TestPublicFeedsUnauthenticatedExactBytes",
         "gateway/internal/router/public_feeds_test.go:TestPublicFeedsDoNotExposePartnerStatsRoutes",
         "gateway/internal/router/public_feeds_test.go:TestPublicFeedsRateCardAndSigCacheTogether",
-        "gateway/internal/router/public_feeds_test.go:TestPublicRateCardCacheBoundIsFiveMinutes"
+        "gateway/internal/router/public_feeds_test.go:TestPublicRateCardCacheBoundIsFiveMinutes",
+        "gateway/internal/router/public_feeds_test.go:TestPublicRateCardServesRoutedRowsFromMergedView",
+        "gateway/internal/router/public_feeds_test.go:TestPublicRateCardModelViewKeepsSignedVersionAndMarksRoutedRows",
+        "gateway/internal/router/public_feeds_test.go:TestPublicRateCardMergedViewExpiresAt60sAndFallsBackToFreshSignedPair",
+        "gateway/internal/router/public_feeds_test.go:TestPublicRateCardMergedFetchIsSharedAcrossWaiters",
+        "gateway/internal/router/public_feeds_test.go:TestPublicRateCardMergedColdCacheFallsBackToOneSignedFetch",
+        "gateway/internal/router/public_feeds_test.go:TestDiscoveryRateCardColdCachePricesRoutedRowsAndCachesMergedView",
+        "gateway/internal/router/public_feeds_test.go:TestPublicRateCardOlderCoordinatorIgnoringIncludeRouted"
       ],
       "journeys": [],
       "evidence": [],
@@ -9679,7 +9726,7 @@
         "coordinator/internal/buyer/server.go:forwardStreaming",
         "coordinator/internal/buyer/server.go:forwardWSStreaming",
         "gateway/internal/router/chat_proxy.go:coordinatorValidationError",
-        "gateway/internal/router/chat_proxy.go:func (s *Server) passThroughNoProviderCoordinatorError",
+        "gateway/internal/router/chat_proxy.go:func (s *Server) passThroughNoProviderCoordinatorErrorWithPolicy",
         "coordinator/internal/config/config.go:type TrustedPoolsProductionActivationConfig",
         "coordinator/internal/config/config.go:func validateTrustedPoolsProductionActivation",
         "coordinator/internal/trustpool/durable_store.go:type ProductionActivationGate",
@@ -11986,7 +12033,7 @@
         "coordinator/internal/routing/filter.go:EligibleCandidates",
         "coordinator/internal/buyer/model_admission.go:func (s *Server) byomDefaultPaidRoutingEligible",
         "coordinator/internal/buyer/server.go:func (c *eligibilityCtx) ProviderBYOMSettlementEligible",
-        "gateway/internal/router/chat_proxy.go:func (s *Server) passThroughNoProviderCoordinatorError"
+        "gateway/internal/router/chat_proxy.go:func (s *Server) passThroughNoProviderCoordinatorErrorWithPolicy"
       ],
       "tests": [
         "coordinator/internal/routing/filter_test.go:TestEligibleCandidates_BYOMNonSettlementExcluded",
@@ -15550,6 +15597,7 @@
         "gateway/internal/router/swarm_cost_test.go:func TestSwarmSeatPriceRoundsUpAndSaturates",
         "gateway/internal/router/swarm_cost_test.go:func TestSwarmUsageReportsSeatLatencyPerAccount",
         "gateway/internal/router/swarm_cost_test.go:func TestSwarmDollarCapRefusalsShareOneRateCardRead",
+        "gateway/internal/router/swarm_cost_test.go:func TestSwarmDollarCapConcurrentRequestsShareOneRateCardRead",
         "gateway/internal/router/swarm_cost_test.go:func TestSwarmCouncilFailsWhenACapSkipsJudges",
         "gateway/internal/router/swarm_cost_test.go:func TestSwarmDollarCapDefaultSeatOutputLimit",
         "gateway/internal/router/swarm_cost_test.go:func TestSwarmPanickingSeatStopsTheCap",
@@ -15574,10 +15622,10 @@
       "spec_id": "SPEC-006",
       "state": "pending",
       "implementation": [
-        "gateway/internal/router/router_backend.go:func (s *Server) handleRoutedChat",
-        "gateway/internal/router/router_backend.go:func (s *Server) tryRoutedSpilloverChat",
-        "gateway/internal/router/router_backend.go:func (s *Server) isRoutedSpilloverEligible",
-        "gateway/internal/router/router_backend.go:func (s *Server) dispatchRoutedChat",
+        "gateway/internal/router/router_backend.go:func (s *Server) handleRoutedChatWithPolicy",
+        "gateway/internal/router/router_backend.go:func (s *Server) tryRoutedSpilloverChatWithPolicy",
+        "gateway/internal/router/router_backend.go:func (s *Server) isRoutedSpilloverEligibleWithPolicy",
+        "gateway/internal/router/router_backend.go:func (s *Server) dispatchRoutedChatWithPolicy",
         "gateway/internal/router/router_backend.go:func (s *Server) mergeRouterBackendModels",
         "gateway/internal/router/router_backend.go:func buildRoutedRequestPayloadWithHints",
         "gateway/internal/router/settlement_journal_recovery.go:func (s *Server) redriveRoutedDispatchEffect",
@@ -15625,13 +15673,13 @@
         "gateway/internal/router/instant_signup_blocklist.go:func blockedSignupEmailDomain",
         "gateway/internal/router/auth_helpers.go:func isInstantSignupAccount",
         "gateway/internal/router/auth_helpers.go:func (s *Server) isInstantSignupBounded",
-        "gateway/internal/router/auth_helpers.go:func (s *Server) chatStartRateForAccount",
+        "gateway/internal/router/auth_helpers.go:func (s *Server) chatStartRateForAccountWithPolicy",
         "gateway/internal/router/auth_helpers.go:func (s *Server) noteInstantFunding",
         "gateway/internal/router/prepaid.go:func (s *Server) handleBalance",
         "gateway/internal/router/prepaid.go:func hasSpendablePrepaidBalance",
         "gateway/internal/storage/email.go:func DomainsForCanonicalEmail",
         "gateway/internal/router/auth_helpers.go:func (s *Server) concurrencyLimitForAccount",
-        "gateway/internal/router/chat_proxy.go:func (s *Server) admitChatStart",
+        "gateway/internal/router/chat_proxy.go:func (s *Server) admitChatStartWithPolicy",
         "gateway/internal/router/admin.go:func (s *Server) handleKillSwitch",
         "gateway/internal/storage/email.go:func CanonicalEmail",
         "gateway/internal/storage/sqlite/instant_signup.go:func (s *Store) CreateInstantSignupAccount"
@@ -17631,12 +17679,21 @@
       "state": "pending",
       "implementation": [
         "gateway/internal/sellermarket/providers.go:CuratedProviders",
-        "gateway/internal/sellermarket/probe.go:ProbeModel"
+        "gateway/internal/sellermarket/display_name.go:CatalogDisplayName",
+        "gateway/internal/router/seller_api.go:publicSellerProviders",
+        "gateway/internal/sellermarket/probe.go:ProbeModel",
+        "gateway/internal/sellermarket/quota.go:UpstreamQuotaExhausted"
       ],
       "tests": [
         "gateway/internal/sellermarket/vault_providers_test.go:TestCuratedProvidersAndSSRFGuard",
         "gateway/internal/sellermarket/vault_providers_test.go:TestProberLiveCheckAndRedirectBlock",
-        "gateway/internal/sellermarket/vault_providers_test.go:TestDynamicCatalogProviderMappingAndProtocolGuard"
+        "gateway/internal/sellermarket/quota_test.go:TestUpstreamQuotaExhausted",
+        "gateway/internal/router/seller_api_test.go:TestSellerProbeQuotaExhausted",
+        "gateway/internal/sellermarket/vault_providers_test.go:TestDynamicCatalogProviderMappingAndProtocolGuard",
+        "gateway/internal/sellermarket/display_name_test.go:TestCatalogDisplayNamesMatchCatalog",
+        "gateway/internal/sellermarket/display_name_test.go:TestKeyPrefixHints",
+        "gateway/internal/router/seller_providers_public_test.go:TestSellerProvidersPublicListHidesDeadEnds",
+        "gateway/internal/router/seller_providers_public_test.go:TestSellerProvidersPublicListNeedsLiveRouting"
       ],
       "journeys": [],
       "evidence": [],
@@ -17651,30 +17708,104 @@
       "requirement_id": "SPEC-056-R003",
       "spec_id": "SPEC-056",
       "state": "pending",
-      "implementation": [],
-      "tests": [],
+      "implementation": [
+        "gateway/internal/router/seller_api.go:mountSellerRoutes",
+        "gateway/internal/router/seller_api.go:authenticateSeller",
+        "gateway/internal/router/seller_api_ledger.go:handleSellerPayoutWallet",
+        "gateway/internal/router/seller_api_probe.go:handleSellerDiscover",
+        "gateway/internal/router/seller_api_probe.go:handleSellerCheckAgain",
+        "gateway/internal/router/seller_api_ledger.go:handleSellerEarnings",
+        "gateway/internal/router/seller_api_ledger.go:handleSellerWithdraw",
+        "gateway/internal/sellermarket/siwe.go:VerifySIWEAndMintKey",
+        "gateway/internal/sellermarket/store.go:SaveSellerAPIKey",
+        "gateway/internal/sellermarket/store.go:RevokeSellerAPIKeyByHash",
+        "gateway/internal/router/seller_api.go:handleSellerRevokeCurrentKey",
+        "gateway/internal/router/seller_bind.go:issueSellerBindTicket",
+        "gateway/internal/router/seller_bind.go:sellerWalletBound",
+        "gateway/internal/sellermarket/bind_ticket.go:ConsumeBindTicket",
+        "gateway/internal/router/auth_helpers.go:requireBearer",
+        "gateway/internal/sellermarket/store.go:ensureOfferAckColumns",
+        "coordinator/internal/billing/seller_credit_convert.go:ConvertSellerCredits",
+        "coordinator/internal/routedbilling/seller_ledger_http.go:serveSellerLedger",
+        "gateway/internal/sellermarket/ledger_client.go:ConvertCredits",
+        "gateway/internal/router/seller_api_ledger.go:handleSellerConvertCredits",
+        "gateway/internal/router/seller_api.go:hasVerifiedConsoleSellerIdentity"
+      ],
+      "tests": [
+        "gateway/internal/router/seller_api_test.go:TestSellerAPIConsoleOfferLifecycle",
+        "gateway/internal/router/seller_api_test.go:TestSellerAPIRejectsNonSellerCredentials",
+        "gateway/internal/router/seller_api_test.go:TestSellerAPIPayoutAddressIsPinned",
+        "gateway/internal/router/seller_api_test.go:TestSellerAPIConsoleWalletBindNeedsSignature",
+        "gateway/internal/router/seller_api_test.go:TestSellerAPILedgerDownFailsClosed",
+        "gateway/internal/router/seller_api_test.go:TestSellerWithdrawIsRateLimited",
+        "gateway/internal/router/seller_api_test.go:TestSellerSIWEErrorsSplitClientFromStore",
+        "gateway/internal/router/seller_api_test.go:TestSellerBindOAuthIssuesFreshSignInTicket",
+        "gateway/internal/router/seller_api_test.go:TestSellerAPIWalletKeyMintBindsOwnWallet",
+        "gateway/internal/router/seller_api_test.go:TestSellerAPIRevokeCurrentKey",
+        "gateway/internal/sellermarket/store_siwe_ledger_test.go:TestSellerSessionKeysExpireAndEvict",
+        "gateway/internal/sellermarket/store_siwe_ledger_test.go:TestSellerKeyExpiryColumnBackfill",
+        "gateway/internal/sellermarket/store_siwe_ledger_test.go:TestSellerBindTicketIsAccountBoundSingleUseAndShortLived",
+        "gateway/internal/router/seller_pricing_acks_test.go:TestSellerCreateOfferRequiresResaleAcks",
+        "gateway/internal/router/seller_pricing_acks_test.go:TestSellerProvidersPublishesDiscountBoundsAndTerms",
+        "gateway/internal/sellermarket/store_pricing_acks_test.go:TestStoreCreateOfferRequiresAndKeepsAcks",
+        "gateway/internal/sellermarket/store_pricing_acks_test.go:TestStoreAddsAckColumnsToPreviousReleaseDB",
+        "coordinator/internal/billing/seller_credit_convert_test.go:TestConvertSellerCreditsLifecycleAndGuards",
+        "coordinator/internal/billing/seller_credit_convert_test.go:TestConvertSellerCreditsPreventsWithdrawDoubleSpendAndSelfDealingLoop",
+        "coordinator/internal/billing/seller_credit_convert_test.go:TestPromoCreditEventsCheckConstraintMigrationPreservesRows",
+        "coordinator/internal/routedbilling/seller_credit_convert_http_test.go:TestSellerLedgerHTTPConvertCredits",
+        "gateway/internal/router/seller_credit_convert_test.go:TestSellerAPIConvertCreditsProxyGuardsAndRateLimit",
+        "gateway/internal/router/seller_google_oauth_test.go:TestSellerGoogleOAuthAuthBindAndUnverifiedRejection"
+      ],
       "journeys": [],
       "evidence": [],
       "gap": {
         "verdict": "DECISION_REQUIRED",
         "owner": "@Augustas11",
         "issue": "https://github.com/Augustas11/macprovider/issues/2804",
-        "rationale": "Public /v1/seller/* routes, SIWE ml_seller_ keys and Console seller auth are not implemented on main."
+        "rationale": "The /v1/seller/* routes, SIWE ml_seller_ keys, signed and locked payout-wallet binding (a Console first bind also needs a fresh GitHub sign-in), the ml_seller_ refusal on buyer routes and the ledger proxies are on main with unit tests. They stay unreachable until the Gateway wiring turns the marketplace on. Not deployed."
       }
     },
     {
       "requirement_id": "SPEC-056-R004",
       "spec_id": "SPEC-056",
       "state": "pending",
-      "implementation": [],
-      "tests": [],
+      "implementation": [
+        "gateway/internal/sellermarket/orderbook.go:SelectOffers",
+        "gateway/internal/sellermarket/orderbook.go:RecordFailure",
+        "gateway/internal/sellermarket/quota.go:PassiveFailureStatus",
+        "gateway/internal/router/router_seller.go:trySellerOffers",
+        "gateway/internal/router/seller_api.go:offerPricing",
+        "gateway/internal/router/seller_api.go:modelDiscountBps",
+        "gateway/internal/sellermarket/store.go:DiscountBps",
+        "gateway/internal/sellermarket/market_intel.go:MarketSummary",
+        "gateway/internal/sellermarket/market_intel.go:MatchBestDiscount",
+        "gateway/internal/sellermarket/market_intel.go:RecordRoutingOutcome",
+        "gateway/internal/sellermarket/market_intel.go:SellerDemand"
+      ],
+      "tests": [
+        "gateway/internal/sellermarket/orderbook_test.go:TestOrderBookSortsCheapestFirstAndMatchesAliases",
+        "gateway/internal/sellermarket/orderbook_test.go:TestOrderBookPassiveBackoffAndRecovery",
+        "gateway/internal/sellermarket/orderbook_test.go:TestOrderBookDailyCapRPMAndConcurrency",
+        "gateway/internal/router/router_seller_test.go:TestSellerOfferServesEligibleRequestAndAttributesClose",
+        "gateway/internal/router/router_seller_test.go:TestSellerOfferFailureFallsThroughWithoutBuyerError",
+        "gateway/internal/router/seller_pricing_acks_test.go:TestSellerBulkDiscountPercentPerModelAndAckStamp",
+        "gateway/internal/router/seller_pricing_acks_test.go:TestSellerCreateOfferRejectsBadDiscounts",
+        "gateway/internal/sellermarket/store_pricing_acks_test.go:TestDiscountBpsBounds",
+        "gateway/internal/sellermarket/store_pricing_acks_test.go:TestStoreDiscountRangeAndSellerShare",
+        "gateway/internal/router/seller_pricing_acks_test.go:TestSellerDiscountCapDefaultsToFifty",
+        "gateway/internal/router/seller_pricing_acks_test.go:TestSellerBulkModelDiscountsPriceEachModel",
+        "gateway/internal/sellermarket/store_pricing_acks_test.go:TestSortOffersByPriceDeepDiscountsFirst",
+        "gateway/internal/sellermarket/market_intel_test.go:TestMarketSummaryPrivacyFloorAndBucketing",
+        "gateway/internal/sellermarket/market_intel_test.go:TestSellerDemandAndWinRateSignals",
+        "gateway/internal/router/seller_market_intel_test.go:TestSellerProvidersMarketSummaryMatchBestAndDemand"
+      ],
       "journeys": [],
       "evidence": [],
       "gap": {
         "verdict": "DECISION_REQUIRED",
         "owner": "@Augustas11",
         "issue": "https://github.com/Augustas11/macprovider/issues/2804",
-        "rationale": "Dual pricing, in-memory order book, route eligibility and passive health/backoff are not implemented on main."
+        "rationale": "Dual pricing, the in-memory order book, passive health and backoff, and seller routing in the router_backend path are on main with unit tests; seller routing stays off until the Gateway wiring enables it. Not deployed."
       }
     },
     {
@@ -17707,15 +17838,31 @@
       "spec_id": "SPEC-056",
       "state": "pending",
       "implementation": [
-        "coordinator/cmd/coordinator/routed_billing.go:resolveSellerVerifierAndTreasury",
+        "coordinator/cmd/coordinator/routed_billing.go:resolveSellerPayoutRuntime",
         "coordinator/internal/billing/seller_ledger.go:OperatorReleaseDroppedSubmittedPayout",
-        "coordinator/internal/payout/base_transfer_verifier.go:VerifyBaseTxInvalidated"
+        "coordinator/internal/payout/base_transfer_verifier.go:VerifyBaseTxInvalidated",
+        "gateway/cmd/gateway/seller_market.go:openSellerMarket",
+        "gateway/internal/config/seller_marketplace.go:validate",
+        "gateway/internal/config/seller_marketplace.go:PartnerAccountSet",
+        "gateway/internal/router/seller_api.go:MayList",
+        "gateway/internal/router/seller_metrics.go:sellerMarketplacePaused",
+        "gateway/internal/sellermarket/selfserve_gate.go:CheckSelfServe",
+        "gateway/cmd/gateway/seller_market.go:warnPartnerAccountsDrift"
       ],
       "tests": [
+        "gateway/cmd/gateway/seller_market_test.go:TestOpenSellerMarketFailsClosed",
+        "gateway/internal/config/seller_marketplace_test.go:TestSellerMarketplaceConfigValidate",
+        "gateway/internal/config/seller_marketplace_test.go:TestSellerMarketplacePartnerAccounts",
+        "gateway/internal/router/seller_api_test.go:TestSellerAPISelfServeClosedLimitsListingToPartners",
+        "gateway/internal/router/seller_api_test.go:TestSellerAPIProvidersReportsSelfServeOpen",
+        "gateway/internal/router/seller_wiring_test.go:TestSellerMarketplaceRuntimeKillSwitch",
+        "gateway/internal/router/seller_wiring_test.go:TestCapacityPauseKeepsSellerSwitchSetByAnotherColour",
         "coordinator/cmd/coordinator/routed_billing_test.go:TestValidSellerTreasuryAddress",
         "coordinator/cmd/coordinator/routed_billing_test.go:TestNewSellerTransferVerifierFailClosedSPKIAndHTTPS",
         "coordinator/internal/billing/seller_ledger_test.go:TestSellerLedgerReleaseDropped",
-        "coordinator/internal/payout/base_transfer_verifier_test.go:TestBaseTransferVerifier_VerifyBaseTxInvalidated"
+        "coordinator/internal/payout/base_transfer_verifier_test.go:TestBaseTransferVerifier_VerifyBaseTxInvalidated",
+        "gateway/internal/sellermarket/ledger_tracks_test.go:TestCheckSelfServeGate",
+        "scripts/tests/test_check_tee_compose.py::ProdComposeTest"
       ],
       "journeys": [],
       "evidence": [],
@@ -17723,7 +17870,146 @@
         "verdict": "DECISION_REQUIRED",
         "owner": "@Augustas11",
         "issue": "https://github.com/Augustas11/macprovider/issues/2804",
-        "rationale": "Treasury/verifier fail-closed startup checks and the dropped-payout runbook are on main; seller_marketplace.enabled and the payout broadcaster are not implemented."
+        "rationale": "Treasury/verifier fail-closed startup checks, the seller payout worker, the dropped-payout runbook, the Gateway seller_marketplace wiring with its runtime kill switch, and the self_serve/partner_accounts switch (#264) are on main; prod compose runs self_serve: true under the v0.4.1 open-beta override while keeping MALIBU_SELLER_PARTNER_ACCOUNTS required."
+      }
+    },
+    {
+      "requirement_id": "SPEC-056-R007",
+      "spec_id": "SPEC-056",
+      "state": "pending",
+      "implementation": [
+        "coordinator/internal/billing/seller_accounts.go:SetSellerTrack",
+        "coordinator/internal/billing/seller_accounts.go:SeedSellerPartnerTracks",
+        "coordinator/internal/billing/seller_accounts.go:sellerHoldFor",
+        "coordinator/internal/billing/seller_accounts.go:sellerPayoutCap24hFor",
+        "coordinator/internal/billing/seller_accounts.go:ListSellerAccountSnapshots",
+        "coordinator/internal/config/seller_ledger.go:validateSellerLedger",
+        "coordinator/internal/routedbilling/seller_ledger_http.go:WithSellerAccounts",
+        "coordinator/internal/billing/seller_accounts.go:sellerLedgerPolicyTx",
+        "coordinator/internal/billing/seller_promote.go:PromoteSellerLevels",
+        "coordinator/cmd/coordinator/routed_billing.go:startSellerPromotionJob",
+        "gateway/internal/sellermarket/ledger_client.go:Accounts",
+        "gateway/internal/sellermarket/ledger_client.go:Config",
+        "gateway/internal/sellermarket/orderbook.go:SetAccountPolicy",
+        "gateway/internal/sellermarket/orderbook.go:eligibleLocked",
+        "gateway/internal/sellermarket/orderbook.go:sellerRank",
+        "gateway/internal/sellermarket/store.go:AddSpend",
+        "gateway/internal/sellermarket/orderbook.go:RecordOfferSpend",
+        "gateway/internal/config/seller_marketplace.go:For",
+        "gateway/internal/router/seller_api.go:offerView"
+      ],
+      "tests": [
+        "coordinator/internal/billing/seller_accounts_test.go:TestSellerHoldsFollowTrackAndLevelAtAccrual",
+        "coordinator/internal/billing/seller_accounts_test.go:TestSellerPayoutCapByLevelOverrideAndPartner",
+        "coordinator/internal/billing/seller_accounts_test.go:TestSellerTrackChangesAndOverride",
+        "coordinator/internal/billing/seller_accounts_test.go:TestSellerPartnerSeedAppliesOnce",
+        "coordinator/internal/billing/seller_accounts_test.go:TestSellerLedgerPolicyStoredInLedgerDB",
+        "coordinator/internal/billing/seller_accounts_test.go:TestSellerWithdrawLevelCapAndAllAvailable",
+        "coordinator/internal/billing/golden_db_trace_test.go:TestGoldenDBTrace_SellerLedgerHeld",
+        "coordinator/internal/billing/seller_promote_test.go:TestSellerPromotionNewToEstablishedToTrusted",
+        "coordinator/internal/billing/seller_promote_test.go:TestSellerPromotionNeedsACleanWindow",
+        "coordinator/internal/billing/seller_promote_test.go:TestSellerPromotionWindowStartsAtLaterOfFirstAccrualAndLevelChange",
+        "coordinator/internal/billing/seller_promote_test.go:TestSellerPromotionWaitsForPartnerSeed",
+        "coordinator/internal/billing/seller_promote_test.go:TestSellerPromotionRestoreKeepsPreFreezeDaysForRowlessSeller",
+        "coordinator/internal/billing/seller_promote_test.go:TestSellerTrackChangeClearsPreFreezeLevel",
+        "coordinator/internal/billing/seller_promote_test.go:TestSellerPromotionVoidRestartsWindow",
+        "coordinator/internal/billing/seller_promote_test.go:TestSellerPromotionCleanWindowBackstop",
+        "coordinator/internal/billing/seller_promote_test.go:TestSellerPromotionUsesStoredPolicyAndSkipsBadSellers",
+        "coordinator/internal/billing/golden_db_trace_test.go:TestGoldenDBTrace_SellerLedgerLevels",
+        "coordinator/internal/billing/golden_db_trace_test.go:TestGoldenDBTrace_SellerLedger",
+        "coordinator/internal/config/seller_ledger_config_test.go:TestSellerLedgerDefaultsAndValidation",
+        "coordinator/internal/routedbilling/seller_ledger_http_test.go:TestSellerLedgerHTTPTracksAndAuth",
+        "gateway/internal/sellermarket/ledger_client_reads_test.go:TestLedgerClientAccountsConfigAndFrozen",
+        "gateway/internal/sellermarket/ledger_client_reads_test.go:TestLedgerWireContractWithCoordinator",
+        "coordinator/internal/billing/seller_wire_fixture_test.go:TestSellerLedgerWireMatchesSharedFixture",
+        "gateway/internal/router/seller_api_test.go:TestSellerAPIFrozenVisibility",
+        "gateway/internal/sellermarket/ledger_tracks_test.go:TestOrderBookLedgerTracksFailClosed",
+        "gateway/internal/sellermarket/ledger_tracks_test.go:TestOrderBookTieBreakByTrackAndLevel",
+        "gateway/internal/sellermarket/ledger_tracks_test.go:TestOrderBookLevelCeilingPerCredentialGroup",
+        "gateway/internal/sellermarket/ledger_tracks_test.go:TestOrderBookGroupSpendSurvivesDeleteInFlightAndBoundsConcurrency",
+        "gateway/internal/sellermarket/ledger_tracks_test.go:TestOrderBookStaleAccountsDropToNew",
+        "gateway/internal/config/seller_marketplace_test.go:TestSellerCeilingDefaultsAndBounds",
+        "gateway/internal/router/seller_api_test.go:TestSellerAPIStandingVisibility"
+      ],
+      "journeys": [],
+      "evidence": [],
+      "gap": {
+        "verdict": "DECISION_REQUIRED",
+        "owner": "@Augustas11",
+        "issue": "https://github.com/Augustas11/macprovider/issues/2804",
+        "rationale": "Contract added in SPEC-056 v0.4.0 with SPEC-005 Appendix H.1. The Coordinator ledger part is on main (v0.4.1, not deployed): seller_accounts tracks and levels, holds and payout caps from config seller_ledger (defaults 72 h / 24 h / 0 h and $25 / $150 / $500), the one-time partner seed, GET /internal/seller-ledger/accounts and /config, and the operator-only track route. The moving-up job is implemented (SPEC-005 H.1 v0.6.45). Pending: the Gateway order book track sync and open_daily_ceiling_usd, and the R006 item 7 startup gate."
+      }
+    },
+    {
+      "requirement_id": "SPEC-056-R008",
+      "spec_id": "SPEC-056",
+      "state": "pending",
+      "implementation": [
+        "gateway/internal/sellermarket/denylist.go:IsDenied",
+        "gateway/internal/sellermarket/denylist.go:ImportDenied",
+        "gateway/internal/sellermarket/denylist.go:RemoveDenied",
+        "gateway/internal/sellermarket/store.go:CreateOffer",
+        "gateway/internal/sellermarket/store.go:UpdateOffer",
+        "gateway/internal/sellermarket/store.go:ListActiveOffers",
+        "gateway/internal/sellermarket/orderbook.go:putStored",
+        "gateway/internal/sellermarket/denylist.go:ListDenied",
+        "gateway/internal/router/seller_denylist.go:handleAdminSellerDenylistRemove",
+        "gateway/internal/router/seller_denylist.go:sellerDenied",
+        "gateway/internal/router/seller_denylist.go:handleAdminSellerDenylist"
+      ],
+      "tests": [
+        "gateway/internal/sellermarket/denylist_test.go:TestCredentialDenyListStore",
+        "gateway/internal/sellermarket/denylist_test.go:TestOrderBookSkipsDeniedKeys",
+        "gateway/internal/router/seller_api_test.go:TestSellerDenyListRoutes"
+      ],
+      "journeys": [],
+      "evidence": [],
+      "gap": {
+        "verdict": "DECISION_REQUIRED",
+        "owner": "@Augustas11",
+        "issue": "https://github.com/Augustas11/macprovider/issues/2804",
+        "rationale": "Contract added in SPEC-056 v0.4.0: the leaked-key deny list (403 credential_reported) ships first and is part of the R006 item 7 self-serve gate; provider-account fingerprints, credential groups and 409 provider_account_claimed follow after an audit of which providers expose a stable account ID. The deny list is on main, not deployed (v0.4.8); provider-account binding is not implemented."
+      }
+    },
+    {
+      "requirement_id": "SPEC-056-R009",
+      "spec_id": "SPEC-056",
+      "state": "pending",
+      "implementation": [
+        "coordinator/internal/billing/seller_freeze.go:FreezeSeller",
+        "coordinator/internal/billing/seller_freeze.go:UnfreezeSeller",
+        "coordinator/internal/billing/seller_freeze.go:VoidSellerEarnings",
+        "coordinator/internal/billing/seller_ledger.go:sellerBalancesFullTx",
+        "coordinator/internal/payout/seller_worker.go:send",
+        "gateway/internal/router/seller_api_ledger.go:frozenCode",
+        "gateway/internal/router/seller_reports.go:handleSellerStolenKeyReport",
+        "gateway/internal/router/seller_reports.go:workSellerReports",
+        "gateway/internal/sellermarket/reports.go:RecordStolenKeyReport",
+        "gateway/internal/sellermarket/ledger_client.go:Freeze"
+      ],
+      "tests": [
+        "coordinator/internal/billing/seller_freeze_test.go:TestSellerFreezeSavesPreFreezeOnceAndBlocksPayouts",
+        "coordinator/internal/billing/seller_freeze_test.go:TestSellerFreezePartnerOnlyByOperator",
+        "coordinator/internal/billing/seller_freeze_test.go:TestSellerVoidClampsPendingFirstAndIsIdempotent",
+        "coordinator/internal/billing/seller_freeze_test.go:TestSellerCaseIDSharedByFreezeAndVoid",
+        "coordinator/internal/billing/golden_db_trace_test.go:TestGoldenDBTrace_SellerLedgerHeld",
+        "coordinator/internal/payout/seller_worker_test.go:TestSellerWorkerFrozenSellerFailsQueuedWithoutBroadcast",
+        "coordinator/internal/routedbilling/seller_ledger_http_test.go:TestSellerLedgerHTTPTracksAndAuth",
+        "gateway/internal/router/seller_api_test.go:TestSellerAPIFrozenVisibility",
+        "gateway/internal/sellermarket/ledger_client_reads_test.go:TestLedgerClientAccountsConfigAndFrozen",
+        "gateway/internal/sellermarket/reports_test.go:TestStolenKeyReportStore",
+        "gateway/internal/sellermarket/reports_test.go:TestReportActionClaimAndFinish",
+        "gateway/internal/router/seller_api_test.go:TestSellerStolenKeyReportRoute",
+        "gateway/internal/router/seller_api_test.go:TestSellerReportWorkerOutcomes",
+        "gateway/internal/router/seller_api_test.go:TestSellerReportLimiter"
+      ],
+      "journeys": [],
+      "evidence": [],
+      "gap": {
+        "verdict": "DECISION_REQUIRED",
+        "owner": "@Augustas11",
+        "issue": "https://github.com/Augustas11/macprovider/issues/2804",
+        "rationale": "Contract added in SPEC-056 v0.4.0 with SPEC-005 Appendix H.1: the unauthenticated stolen-key report route (offers go system:reported, key deny-listed, operator case), automatic freeze for open sellers only (partners are paged to an operator), and operator-only void of unpaid earnings. The Coordinator freeze, unfreeze and void (SPEC-005 H.1 v0.6.44) are implemented; the Gateway report route and automatic freeze are on main, not deployed (v0.4.9). The freeze notice email is not implemented."
       }
     }
   ]

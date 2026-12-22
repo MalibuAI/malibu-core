@@ -1,0 +1,51 @@
+# Changelog
+
+## 0.4.0
+
+- **`malibu verify` receipt status**: with `MALIBU_API_KEY` set, the proof card
+  and `--json` report show what Malibu recorded about the latest request's
+  receipt (`account.receipt`, from `GET /v1/receipts/{request_id}`). This is
+  Malibu's statement; the signature is not checked locally.
+- The latest request on the card is now the latest *completed* one. A failed
+  request no longer takes its place. Its charge is shown to the micro-dollar.
+- **`malibu proxy`**: a local EHBP proxy on 127.0.0.1 for coding agents. It
+  verifies each model's TDX attestation, seals OpenAI chat completions, and
+  converts Anthropic `/v1/messages` (streaming, tools, thinking) to chat
+  completions before sealing, so Claude Code works through it. API:
+  `startMalibuProxy`, `readMalibuApiKeyFile`, `PROXY_STATUS_HEADER`.
+- **Behaviour change:** `MalibuKeyManager` now sends `keysQuery` (for example
+  `model=...`) on the attestation request as well as the key request, so the
+  verified quote belongs to the same route as the key.
+
+## 0.3.0
+
+- **App identity pin.** New `MALIBU_TEE_APP_IDENTITY` preset and
+  `expectedAppId` / `expectedKeyProviderId` / `requireAppIdentity` in
+  `AttestationPolicy`. `appIdentityPinned` is true when MRTD, RTMR0-2, the
+  dstack app-id and the KMS key-provider id (read from the replayed RTMR3 event
+  log) all match. Unlike an RTMR3 pin, it stays valid across Malibu releases. It
+  never sets `codeIdentityPinned`. Rule:
+  [`sdk/reference/APP-IDENTITY.md`](https://github.com/MalibuAI/malibu-core/blob/main/sdk/reference/APP-IDENTITY.md).
+- `malibu verify --require-app-identity`; the proof card shows
+  `app ID PINNED`.
+- `malibu sell`: check a provider key locally (`--check-only`) or list offers
+  on Malibu Earn.
+- **Behaviour change:** `verifyEventLog` now fails when any RTMR3 entry does
+  not carry dstack's runtime `event_type` (`0x08000001`) or its digest does
+  not equal SHA-384 of its type, name and payload. Previously only the
+  `compose-hash` event was checked. `appId` is now set only when the replay
+  verifies and exactly one app-id event exists. New fields:
+  `keyProviderId`, `appIdentityEventsVerified`, `appIdentityReasons`.
+- `verifyEventLog`, `EventLogEntry`, `EventLogVerification` and
+  `MAX_EVENT_LOG_ENTRIES` now live in `event-log.ts`. They are still exported
+  from the package and from `proof.js`.
+
+## 0.2.0
+
+- `malibu verify`: terminal cryptographic proof card (Intel TDX DCAP, RTMR0-3
+  event-log replay, EHBP key binding, optional balance and latest request).
+
+## 0.1.0
+
+- First release: drop-in EHBP (RFC 9458) encrypted inference for the OpenAI
+  and Anthropic SDKs, with Intel TDX DCAP attestation.

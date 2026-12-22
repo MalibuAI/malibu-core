@@ -196,17 +196,17 @@ func (s *Server) handleOpenRouterModels(w http.ResponseWriter, r *http.Request) 
 	}
 	status, err := s.statusFromPoolz(r.Context())
 	if err != nil {
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "coordinator_unavailable", "Coordinator unavailable")
+		writeServiceUnavailable(w, r, writeError)
 		return
 	}
 	listed, err := s.fetchCoordinatorListedModels(r)
 	if err != nil {
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "coordinator_unavailable", "Coordinator unavailable")
+		writeServiceUnavailable(w, r, writeError)
 		return
 	}
 	rateCard, err := s.fetchOpenRouterRateCard(r)
 	if err != nil {
-		writeError(w, http.StatusBadGateway, "api_error", "coordinator_rate_card_error", "Coordinator rate-card error")
+		writeError(w, http.StatusBadGateway, "api_error", "rate_card_error", "Could not load the rate card")
 		return
 	}
 	pool := make([]openRouterPoolSnapshot, 0, len(status.Models))
@@ -246,9 +246,9 @@ func (s *Server) handleOpenRouterModels(w http.ResponseWriter, r *http.Request) 
 			pool = append(pool, openRouterPoolSnapshot{ID: id, MaxContextTokens: contextTokens, Aliases: entry.Aliases, Capabilities: entry.Capabilities})
 		}
 	}
-	doc, err := projectOpenRouterModels(pool, rateCard, s.cfg.Limits.MaxTokensPerRequest, s.now())
+	doc, err := projectOpenRouterModels(pool, rateCard, s.policy().Limits.MaxTokensPerRequest, s.now())
 	if err != nil {
-		writeError(w, http.StatusBadGateway, "api_error", "coordinator_rate_card_error", "Coordinator rate-card error")
+		writeError(w, http.StatusBadGateway, "api_error", "rate_card_error", "Could not load the rate card")
 		return
 	}
 	if r.Method == http.MethodHead {
@@ -307,6 +307,11 @@ func (s *Server) fetchCoordinatorListedModels(r *http.Request) (map[string]openR
 	return out, nil
 }
 
+// fetchOpenRouterRateCard deliberately reads the signed card only: this
+// listing covers fleet models, which billing.routed_rate_card can never price
+// (the coordinator refuses routed keys that collide with native models). A
+// routed model added to this listing would need the merged view
+// (/v1/rate-card?include_routed=1) instead.
 func (s *Server) fetchOpenRouterRateCard(r *http.Request) (openRouterRateCard, error) {
 	upReq, err := http.NewRequestWithContext(r.Context(), http.MethodGet, strings.TrimRight(s.coordinatorBuyerURL(), "/")+"/v1/rate-card", nil)
 	if err != nil {

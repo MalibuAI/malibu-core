@@ -2,6 +2,7 @@ package buyer
 
 import (
 	"fmt"
+	"math"
 	"strings"
 
 	"github.com/augstar/macprovider-coordinator/internal/artifactidentity"
@@ -77,8 +78,21 @@ func BuildArtifactIdentityIndex(feeds AutotuneFeeds) (*artifactidentity.Index, e
 		// SPEC-042-R015 / SPEC-032-R004 (#1816 freeze audit R1 S-H4): every
 		// artifact of a blocked row, verified or not, is kept as a deny
 		// pair so a pool entry can never readmit or keep it.
+		// A content-rule breach (an uncensored/abliterated/heretic artifact
+		// under a base model_id, or the reverse) is denied like an artifact
+		// of a blocked row, whatever the row's or the artifact's status.
+		model := feed.Models[key]
+		contentDenied := map[string]bool{}
+		for _, artifactID := range sortedKeys(model.Artifacts) {
+			entry := model.Artifacts[artifactID]
+			if validateUncensoredWeightSeparation(key, artifactID, entry) != nil {
+				contentDenied[artifactID] = true
+				if row.RuntimeStatus != "blocked" {
+					blocked = append(blocked, artifactidentity.Member{ModelKey: key, ArtifactID: artifactID, HashAlgorithm: entry.HashAlgorithm, Hash: entry.Hash})
+				}
+			}
+		}
 		if row.RuntimeStatus == "blocked" {
-			model := feed.Models[key]
 			for _, artifactID := range sortedKeys(model.Artifacts) {
 				entry := model.Artifacts[artifactID]
 				blocked = append(blocked, artifactidentity.Member{ModelKey: key, ArtifactID: artifactID, HashAlgorithm: entry.HashAlgorithm, Hash: entry.Hash})
@@ -90,20 +104,41 @@ func BuildArtifactIdentityIndex(feeds AutotuneFeeds) (*artifactidentity.Index, e
 		if row.RuntimeStatus != "listed" && row.RuntimeStatus != "recommendable" {
 			continue
 		}
-		model := feed.Models[key]
 		for _, artifactID := range sortedKeys(model.Artifacts) {
 			entry := model.Artifacts[artifactID]
-			if entry.VerificationStatus != "verified" {
+			if entry.VerificationStatus != "verified" || contentDenied[artifactID] {
 				continue
 			}
+			// validateCatalogArtifactEntry already enforces min_ram_gb in
+			// (0, artifactMinRAMGBMax] on every feed load. Keep index
+			// construction fail-closed per-member (MinRAMGB=0) rather than
+			// failing the entire feed so a single malformed non-NVIDIA entry
+			// cannot take down admission for unrelated providers while NVIDIA
+			// loopback admission/revalidation still fail closed on MinRAMGB<=0.
+			minRAMGB := 0
+			memSource := entry.MinRAMGB
+			if entry.MinMemoryGB != nil {
+				memSource = entry.MinMemoryGB
+			}
+			if memSource != nil && !math.IsNaN(*memSource) && !math.IsInf(*memSource, 0) && *memSource > 0 && *memSource <= artifactMinRAMGBMax {
+				minRAMGB = int(math.Ceil(*memSource))
+			}
+			maxCtx := 0
+			if entry.MaxContextTokens != nil && *entry.MaxContextTokens > 0 {
+				maxCtx = *entry.MaxContextTokens
+			}
 			members = append(members, artifactidentity.Member{
-				ModelKey:      key,
-				ModelID:       strings.ToLower(strings.TrimSpace(row.ModelID)),
-				ArtifactID:    artifactID,
-				HashAlgorithm: entry.HashAlgorithm,
-				Hash:          entry.Hash,
-				IsPrimary:     artifactID == model.PrimaryArtifactID,
-				RuntimeStatus: row.RuntimeStatus,
+				ModelKey:             key,
+				ModelID:              strings.ToLower(strings.TrimSpace(row.ModelID)),
+				ArtifactID:           artifactID,
+				HashAlgorithm:        entry.HashAlgorithm,
+				Hash:                 entry.Hash,
+				IsPrimary:            artifactID == model.PrimaryArtifactID,
+				RuntimeStatus:        row.RuntimeStatus,
+				MinRAMGB:             minRAMGB,
+				MaxContextTokens:     maxCtx,
+				MinComputeCapability: entry.MinComputeCapability.value,
+				KVCacheDType:         entry.KVCacheDType.value,
 				// SPEC-047-R001 v0.1.5 offer-time admissibility and R003(ii).
 				AllowedRuntimeSources: artifactidentity.JoinRuntimeSources(entry.AllowedRuntimeSources),
 			})

@@ -100,6 +100,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.proxyGateway(w, r, "/admin/explorer/buyers/"+url.PathEscape(strings.TrimPrefix(path, "/buyers/")))
 	case path == "/ledger":
 		h.handleLedger(ctx, w, r)
+	case path == "/sales":
+		h.handleSales(ctx, w, r)
+	case path == "/plans-usage":
+		h.handlePlansUsage(ctx, w)
 	case path == "/settlements":
 		h.handleSettlements(ctx, w, r)
 	case strings.HasPrefix(path, "/settlements/"):
@@ -943,6 +947,11 @@ func writeExplorerError(w http.ResponseWriter, status int, code, message string)
 }
 
 func writeExplorerStorageError(w http.ResponseWriter, err error) {
+	if errors.Is(err, ErrRollupNotReady) {
+		w.Header().Set("Retry-After", "5")
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": map[string]any{"code": "rollup_not_ready", "message": "routed charge rollups are rebuilding", "source": "coordinator", "retryable": true}})
+		return
+	}
 	if errors.Is(err, sql.ErrNoRows) {
 		writeExplorerError(w, http.StatusNotFound, "not_found", "not found")
 		return

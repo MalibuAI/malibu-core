@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -20,7 +21,7 @@ CREATE TABLE IF NOT EXISTS promo_credit_balances (
 CREATE TABLE IF NOT EXISTS promo_credit_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     account_id TEXT NOT NULL,
-    source TEXT NOT NULL CHECK(source IN ('referral_first_deposit','affiliate_convert','admin_grant')),
+    source TEXT NOT NULL CHECK(source IN ('referral_first_deposit','affiliate_convert','admin_grant','seller_credit_convert','promo_code')),
     amount_credits INTEGER NOT NULL CHECK(amount_credits > 0),
     idempotency_key TEXT NOT NULL UNIQUE,
     metadata_json TEXT NOT NULL DEFAULT '{}',
@@ -74,7 +75,62 @@ func (s *Store) ensurePromoCreditTables(ctx context.Context) error {
 	if _, err := s.db.ExecContext(ctx, promoCreditsSchema); err != nil {
 		return fmt.Errorf("promo credit schema: %w", err)
 	}
-	return nil
+	return s.ensurePromoCreditEventsSourceCheck(ctx)
+}
+
+// ensurePromoCreditEventsSourceCheck widens promo_credit_events.source CHECK
+// on pre-existing SQLite databases so 'seller_credit_convert' and 'promo_code'
+// are accepted while preserving all existing rows, indexes, and append-only triggers.
+func (s *Store) ensurePromoCreditEventsSourceCheck(ctx context.Context) error {
+	var ddl sql.NullString
+	if err := s.db.QueryRowContext(ctx, `SELECT sql FROM sqlite_master WHERE type='table' AND name='promo_credit_events'`).Scan(&ddl); err != nil {
+		return fmt.Errorf("promo credit events ddl check: %w", err)
+	}
+	if !ddl.Valid {
+		return nil
+	}
+	if !strings.Contains(ddl.String, "'seller_credit_convert'") {
+		if err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+			var cur sql.NullString
+			if err := conn.QueryRowContext(ctx, `SELECT sql FROM sqlite_master WHERE type='table' AND name='promo_credit_events'`).Scan(&cur); err != nil {
+				return fmt.Errorf("promo credit events ddl recheck: %w", err)
+			}
+			if !cur.Valid || strings.Contains(cur.String, "'seller_credit_convert'") {
+				return nil
+			}
+			stmts := []string{
+				`CREATE TABLE promo_credit_events_new (
+					id INTEGER PRIMARY KEY AUTOINCREMENT,
+					account_id TEXT NOT NULL,
+					source TEXT NOT NULL CHECK(source IN ('referral_first_deposit','affiliate_convert','admin_grant','seller_credit_convert','promo_code')),
+					amount_credits INTEGER NOT NULL CHECK(amount_credits > 0),
+					idempotency_key TEXT NOT NULL UNIQUE,
+					metadata_json TEXT NOT NULL DEFAULT '{}',
+					created_at_utc TEXT NOT NULL
+				)`,
+				`INSERT INTO promo_credit_events_new (id, account_id, source, amount_credits, idempotency_key, metadata_json, created_at_utc)
+				 SELECT id, account_id, source, amount_credits, idempotency_key, metadata_json, created_at_utc FROM promo_credit_events`,
+				`DROP TABLE promo_credit_events`,
+				`ALTER TABLE promo_credit_events_new RENAME TO promo_credit_events`,
+				`CREATE INDEX IF NOT EXISTS idx_pce_account ON promo_credit_events(account_id, id)`,
+				`CREATE TRIGGER IF NOT EXISTS promo_credit_events_no_update BEFORE UPDATE ON promo_credit_events BEGIN SELECT RAISE(ABORT, 'promo_credit_events is append-only'); END`,
+				`CREATE TRIGGER IF NOT EXISTS promo_credit_events_no_delete BEFORE DELETE ON promo_credit_events BEGIN SELECT RAISE(ABORT, 'promo_credit_events is append-only'); END`,
+			}
+			for _, stmt := range stmts {
+				if _, err := conn.ExecContext(ctx, stmt); err != nil {
+					return fmt.Errorf("promo credit events migration: %w", err)
+				}
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+	return s.widenSchemaChecks(ctx, []schemaCheckWidening{{
+		table: "promo_credit_events",
+		from:  "CHECK(source IN ('referral_first_deposit','affiliate_convert','admin_grant','seller_credit_convert'))",
+		to:    "CHECK(source IN ('referral_first_deposit','affiliate_convert','admin_grant','seller_credit_convert','promo_code'))",
+	}}, 0)
 }
 
 func promoBalance(ctx context.Context, q allowanceDB, accountID string) (PromoBalance, error) {
@@ -173,6 +229,11 @@ UPDATE promo_credit_holds
 }
 
 func settlePromoHoldTx(ctx context.Context, conn *sql.Conn, accountID, requestID, sourceType string, totalGross int64, now time.Time) (promoCharge int64, usdcCharge int64, err error) {
+	promoCharge, usdcCharge, _, _, err = settlePromoHoldWithIDTx(ctx, conn, accountID, requestID, sourceType, totalGross, now)
+	return promoCharge, usdcCharge, err
+}
+
+func settlePromoHoldWithIDTx(ctx context.Context, conn *sql.Conn, accountID, requestID, sourceType string, totalGross int64, now time.Time) (promoCharge int64, usdcCharge int64, promoID int64, promoPreexisted bool, err error) {
 	if totalGross < 0 {
 		totalGross = 0
 	}
@@ -188,7 +249,7 @@ SELECT bound_credits, status
 	if errors.Is(err, sql.ErrNoRows) {
 		promoBound = 0
 	} else if err != nil {
-		return 0, 0, fmt.Errorf("promo hold lookup: %w", err)
+		return 0, 0, 0, false, fmt.Errorf("promo hold lookup: %w", err)
 	} else if status == "charged" {
 		promoBound = 0
 	}
@@ -205,7 +266,7 @@ UPDATE promo_credit_holds
    AND request_id = ?
    AND source_type = ?`,
 			promoCharge, stamp, accountID, requestID, sourceType); err != nil {
-			return 0, 0, fmt.Errorf("promo hold settle: %w", err)
+			return 0, 0, 0, false, fmt.Errorf("promo hold settle: %w", err)
 		}
 		if promoCharge > 0 {
 			if _, err := conn.ExecContext(ctx, `
@@ -213,19 +274,47 @@ UPDATE promo_credit_balances
    SET spent_credits = spent_credits + ?
  WHERE account_id = ?`,
 				promoCharge, accountID); err != nil {
-				return 0, 0, fmt.Errorf("promo balance debit: %w", err)
+				return 0, 0, 0, false, fmt.Errorf("promo balance debit: %w", err)
 			}
 		}
 	}
-	if _, err := conn.ExecContext(ctx, `
+	// A routed or media settlement with no promo share writes no
+	// promo_credit_charges row: its charge row already holds the gross, every
+	// reader treats a missing row as zero promo, and its USDC is kept in
+	// prepaid_ledger_totals.unlogged_usdc_credits instead (SPEC-005 §2.1d item 2).
+	// An existing row (never expected: each request settles once) still
+	// accumulates, as before.
+	if promoCharge == 0 && (sourceType == "routed" || sourceType == "media") {
+		res, err := conn.ExecContext(ctx, `
+UPDATE promo_credit_charges
+   SET gross_credits = gross_credits + ?,
+       usdc_credits = usdc_credits + ?
+ WHERE account_id = ? AND request_id = ? AND source_type = ?`,
+			totalGross, usdcCharge, accountID, requestID, sourceType)
+		if err != nil {
+			return 0, 0, 0, false, fmt.Errorf("promo credit charge log: %w", err)
+		}
+		if n, err := res.RowsAffected(); err != nil {
+			return 0, 0, 0, false, fmt.Errorf("promo credit charge log: %w", err)
+		} else if n == 0 {
+			if err := addUnloggedUSDCTx(ctx, conn, accountID, usdcCharge); err != nil {
+				return 0, 0, 0, false, err
+			}
+		}
+		return promoCharge, usdcCharge, 0, false, nil
+	}
+	var returnedGross, returnedPromo int64
+	if err := conn.QueryRowContext(ctx, `
 INSERT INTO promo_credit_charges (account_id, request_id, source_type, gross_credits, promo_credits, usdc_credits, created_at_utc)
 VALUES (?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(account_id, request_id, source_type) DO UPDATE SET
     gross_credits = promo_credit_charges.gross_credits + excluded.gross_credits,
     promo_credits = promo_credit_charges.promo_credits + excluded.promo_credits,
-    usdc_credits = promo_credit_charges.usdc_credits + excluded.usdc_credits`,
-		accountID, requestID, sourceType, totalGross, promoCharge, usdcCharge, stamp); err != nil {
-		return 0, 0, fmt.Errorf("promo credit charge log: %w", err)
+    usdc_credits = promo_credit_charges.usdc_credits + excluded.usdc_credits
+RETURNING id, gross_credits, promo_credits`,
+		accountID, requestID, sourceType, totalGross, promoCharge, usdcCharge, stamp).Scan(&promoID, &returnedGross, &returnedPromo); err != nil {
+		return 0, 0, 0, false, fmt.Errorf("promo credit charge log: %w", err)
 	}
-	return promoCharge, usdcCharge, nil
+	promoPreexisted = returnedGross != totalGross || returnedPromo != promoCharge
+	return promoCharge, usdcCharge, promoID, promoPreexisted, nil
 }

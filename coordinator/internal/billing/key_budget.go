@@ -51,6 +51,7 @@ CREATE TABLE IF NOT EXISTS prepaid_key_budgets (
     spent_credits INTEGER NOT NULL DEFAULT 0,
     epoch_unix_ns INTEGER NOT NULL DEFAULT 0 CHECK(epoch_unix_ns >= 0),
     allowed_models_json TEXT NOT NULL DEFAULT '[]',
+    default_trust_tier TEXT NOT NULL DEFAULT 'standard' CHECK(default_trust_tier IN ('standard', 'zdr', 'relay-blind', 'tee')),
     budget_interval TEXT NOT NULL DEFAULT 'none' CHECK(budget_interval IN ('none', 'daily', 'weekly', 'monthly')),
     budget_period_start_utc TEXT NOT NULL DEFAULT '',
     spend_alert_webhook_url TEXT NOT NULL DEFAULT '',
@@ -105,6 +106,11 @@ const (
 	BudgetIntervalDaily   = "daily"
 	BudgetIntervalWeekly  = "weekly"
 	BudgetIntervalMonthly = "monthly"
+
+	DefaultTrustTierStandard   = "standard"
+	DefaultTrustTierZDR        = "zdr"
+	DefaultTrustTierRelayBlind = "relay-blind"
+	DefaultTrustTierTEE        = "tee"
 )
 
 var (
@@ -120,6 +126,8 @@ var (
 	ErrKeyModelNotAllowed = errors.New("prepaid: model not allowed for key")
 	// ErrKeyAllowedModelsInvalid reports an invalid allowed_models value.
 	ErrKeyAllowedModelsInvalid = errors.New("prepaid: invalid allowed_models")
+	// ErrKeyDefaultTrustTierInvalid reports an invalid default_trust_tier value.
+	ErrKeyDefaultTrustTierInvalid = errors.New("prepaid: invalid default_trust_tier")
 	// ErrKeyBudgetIntervalInvalid reports an invalid budget_interval value.
 	ErrKeyBudgetIntervalInvalid = errors.New("prepaid: invalid budget_interval")
 	// ErrKeySpendAlertInvalid reports invalid spend-alert webhook or threshold settings.
@@ -138,6 +146,19 @@ func ValidBudgetInterval(interval string) bool {
 		return true
 	default:
 		return false
+	}
+}
+
+// NormalizeDefaultTrustTier validates a per-key default trust tier. Empty
+// normalizes to "standard". Unknown values fail closed.
+func NormalizeDefaultTrustTier(raw string) (string, error) {
+	switch raw {
+	case "", DefaultTrustTierStandard:
+		return DefaultTrustTierStandard, nil
+	case DefaultTrustTierZDR, DefaultTrustTierRelayBlind, DefaultTrustTierTEE:
+		return raw, nil
+	default:
+		return "", ErrKeyDefaultTrustTierInvalid
 	}
 }
 
@@ -263,6 +284,7 @@ type KeyBudget struct {
 	BudgetInterval          string   `json:"budget_interval"`
 	BudgetPeriodStart       string   `json:"budget_period_start,omitempty"`
 	AllowedModels           []string `json:"allowed_models"`
+	DefaultTrustTier        string   `json:"default_trust_tier"`
 	SpendAlertWebhookURL    string   `json:"spend_alert_webhook_url,omitempty"`
 	SpendAlertThresholdsPct []int    `json:"spend_alert_thresholds_pct"`
 	SpendAlertSecretSet     bool     `json:"spend_alert_secret_set"`
@@ -277,6 +299,8 @@ type KeyBudgetUpdate struct {
 	BudgetInterval          string
 	SetAllowedModels        bool
 	AllowedModels           []string
+	SetDefaultTrustTier     bool
+	DefaultTrustTier        string
 	SetSpendAlertWebhookURL bool
 	SpendAlertWebhookURL    string
 	SetSpendAlertThresholds bool
@@ -326,6 +350,7 @@ func (s *Store) ensureKeyBudgetTables(ctx context.Context) error {
 		sql    string
 	}{
 		{"allowed_models_json", `ALTER TABLE prepaid_key_budgets ADD COLUMN allowed_models_json TEXT NOT NULL DEFAULT '[]'`},
+		{"default_trust_tier", `ALTER TABLE prepaid_key_budgets ADD COLUMN default_trust_tier TEXT NOT NULL DEFAULT 'standard' CHECK(default_trust_tier IN ('standard', 'zdr', 'relay-blind', 'tee'))`},
 		{"budget_interval", `ALTER TABLE prepaid_key_budgets ADD COLUMN budget_interval TEXT NOT NULL DEFAULT 'none' CHECK(budget_interval IN ('none', 'daily', 'weekly', 'monthly'))`},
 		{"budget_period_start_utc", `ALTER TABLE prepaid_key_budgets ADD COLUMN budget_period_start_utc TEXT NOT NULL DEFAULT ''`},
 		{"spend_alert_webhook_url", `ALTER TABLE prepaid_key_budgets ADD COLUMN spend_alert_webhook_url TEXT NOT NULL DEFAULT ''`},
@@ -351,6 +376,7 @@ type keyRow struct {
 	spent                   int64
 	epoch                   int64
 	allowedModels           []string
+	defaultTrustTier        string
 	budgetInterval          string
 	budgetPeriodStart       string
 	spendAlertWebhookURL    string
@@ -442,12 +468,12 @@ func loadKeyRowTx(ctx context.Context, q allowanceDB, accountID, keyID string) (
 	var allowedJSON, thresholdsJSON string
 	err := q.QueryRowContext(ctx, `
 SELECT budget_credits, spent_credits, epoch_unix_ns,
-       allowed_models_json, budget_interval, budget_period_start_utc,
+       allowed_models_json, default_trust_tier, budget_interval, budget_period_start_utc,
        spend_alert_webhook_url, spend_alert_signing_secret, spend_alert_thresholds_json
   FROM prepaid_key_budgets WHERE account_id = ? AND key_id = ?`,
 		accountID, keyID).Scan(
 		&budget, &r.spent, &r.epoch,
-		&allowedJSON, &r.budgetInterval, &r.budgetPeriodStart,
+		&allowedJSON, &r.defaultTrustTier, &r.budgetInterval, &r.budgetPeriodStart,
 		&r.spendAlertWebhookURL, &r.spendAlertSigningSecret, &thresholdsJSON,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -462,6 +488,9 @@ SELECT budget_credits, spent_credits, epoch_unix_ns,
 	}
 	if r.budgetInterval == "" {
 		r.budgetInterval = BudgetIntervalNone
+	}
+	if r.defaultTrustTier == "" {
+		r.defaultTrustTier = DefaultTrustTierStandard
 	}
 	r.allowedModels = parseStringSliceJSON(allowedJSON)
 	r.spendAlertThresholds = parseIntSliceJSON(thresholdsJSON)
@@ -633,8 +662,23 @@ SELECT
 type keyAdmission struct {
 	accountID, requestID string
 	keyID                string // key the request's cost is counted toward; "" for none
+	budget               *int64
 	spentBefore          int64
 	alertEnqueued        bool
+	// budgetAfter and spentAfter are the key's budget and spend once the
+	// admission's hold is counted; set by finishKeyAdmissionTx.
+	budgetAfter *int64
+	spentAfter  int64
+}
+
+// remainingAfter is the key's budget left in this interval after the
+// admission's hold, or nil when the key has no budget.
+func (a keyAdmission) remainingAfter() *int64 {
+	if a.keyID == "" || a.budgetAfter == nil {
+		return nil
+	}
+	rem := max(*a.budgetAfter-a.spentAfter, 0)
+	return &rem
 }
 
 // prepareKeyAdmissionTx attributes the request to callerKey if it is new to
@@ -642,13 +686,27 @@ type keyAdmission struct {
 // depth), performs atomic UTC period rollover if due, and refuses a retry
 // whose attributed key differs from the caller's while either key has a budget.
 func prepareKeyAdmissionTx(ctx context.Context, q allowanceDB, accountID, requestID, callerKey, model string, now time.Time) (keyAdmission, error) {
+	return prepareKeyAdmissionModeTx(ctx, q, accountID, requestID, callerKey, model, now, true)
+}
+
+// prepareKeyAdmissionNoRefuseTx is prepareKeyAdmissionTx for a request that
+// was already served (routed late admit, SPEC-005 §2.1d item 6): it
+// attributes the request exactly as prepareKeyAdmissionTx would, but never
+// refuses for an attribution clash or the key's allowed_models allowlist, so
+// the request's cost still counts toward its key. A request already
+// attributed to another key stays with that key.
+func prepareKeyAdmissionNoRefuseTx(ctx context.Context, q allowanceDB, accountID, requestID, callerKey, model string, now time.Time) (keyAdmission, error) {
+	return prepareKeyAdmissionModeTx(ctx, q, accountID, requestID, callerKey, model, now, false)
+}
+
+func prepareKeyAdmissionModeTx(ctx context.Context, q allowanceDB, accountID, requestID, callerKey, model string, now time.Time, refuse bool) (keyAdmission, error) {
 	a := keyAdmission{accountID: accountID, requestID: requestID}
 	var attributed string
 	err := q.QueryRowContext(ctx, `
 SELECT key_id FROM prepaid_request_keys WHERE account_id = ? AND request_id = ?`, accountID, requestID).Scan(&attributed)
 	switch {
 	case err == nil:
-		if attributed != callerKey {
+		if refuse && attributed != callerKey {
 			for _, k := range []string{attributed, callerKey} {
 				has, err := keyHasBudgetTx(ctx, q, accountID, k)
 				if err != nil {
@@ -680,7 +738,7 @@ SELECT key_id FROM prepaid_request_keys WHERE account_id = ? AND request_id = ?`
 		if err != nil {
 			return a, err
 		}
-		if len(kr.allowedModels) > 0 && !KeyModelAllowed(kr.allowedModels, model) {
+		if refuse && len(kr.allowedModels) > 0 && !KeyModelAllowed(kr.allowedModels, model) {
 			return a, ErrKeyModelNotAllowed
 		}
 		kr, err = rolloverKeyRowTx(ctx, q, accountID, callerKey, kr, now)
@@ -699,6 +757,7 @@ VALUES (?, ?, ?, ?, ?, 0, ?)`, accountID, requestID, callerKey, kr.epoch, base, 
 			return a, fmt.Errorf("key budget: attribute: %w", err)
 		}
 		a.keyID = callerKey
+		a.budget = kr.budget
 		a.spentBefore = kr.spent
 		return a, nil
 	}
@@ -707,7 +766,7 @@ VALUES (?, ?, ?, ?, ?, 0, ?)`, accountID, requestID, callerKey, kr.epoch, base, 
 		return a, err
 	}
 	if ok {
-		if len(kr.allowedModels) > 0 && !KeyModelAllowed(kr.allowedModels, model) {
+		if refuse && len(kr.allowedModels) > 0 && !KeyModelAllowed(kr.allowedModels, model) {
 			return a, ErrKeyModelNotAllowed
 		}
 		kr, err = rolloverKeyRowTx(ctx, q, accountID, a.keyID, kr, now)
@@ -715,6 +774,7 @@ VALUES (?, ?, ?, ?, ?, 0, ?)`, accountID, requestID, callerKey, kr.epoch, base, 
 			return a, err
 		}
 	}
+	a.budget = kr.budget
 	a.spentBefore = kr.spent
 	return a, nil
 }
@@ -736,6 +796,7 @@ func finishKeyAdmissionTx(ctx context.Context, q allowanceDB, a *keyAdmission, n
 		return errKeyBudgetReached
 	}
 	a.alertEnqueued = enqueued
+	a.budgetAfter, a.spentAfter = kr.budget, kr.spent
 	return nil
 }
 
@@ -925,7 +986,7 @@ func (s *Store) KeyBudgetsAt(ctx context.Context, accountID string, now time.Tim
 func (s *Store) readKeyBudgets(ctx context.Context, accountID string, now time.Time) ([]KeyBudget, []string, error) {
 	rows, err := s.db.QueryContext(ctx, `
 SELECT key_id, budget_credits, spent_credits,
-       allowed_models_json, budget_interval, budget_period_start_utc,
+       allowed_models_json, default_trust_tier, budget_interval, budget_period_start_utc,
        spend_alert_webhook_url, spend_alert_signing_secret, spend_alert_thresholds_json
   FROM prepaid_key_budgets WHERE account_id = ? ORDER BY key_id`, accountID)
 	if err != nil {
@@ -941,7 +1002,7 @@ SELECT key_id, budget_credits, spent_credits,
 		var allowedJSON, thresholdsJSON string
 		if err := rows.Scan(
 			&keyID, &budget, &r.spent,
-			&allowedJSON, &r.budgetInterval, &r.budgetPeriodStart,
+			&allowedJSON, &r.defaultTrustTier, &r.budgetInterval, &r.budgetPeriodStart,
 			&r.spendAlertWebhookURL, &r.spendAlertSigningSecret, &thresholdsJSON,
 		); err != nil {
 			return nil, nil, err
@@ -952,6 +1013,9 @@ SELECT key_id, budget_credits, spent_credits,
 		}
 		if r.budgetInterval == "" {
 			r.budgetInterval = BudgetIntervalNone
+		}
+		if r.defaultTrustTier == "" {
+			r.defaultTrustTier = DefaultTrustTierStandard
 		}
 		r.allowedModels = parseStringSliceJSON(allowedJSON)
 		r.spendAlertThresholds = parseIntSliceJSON(thresholdsJSON)
@@ -976,6 +1040,10 @@ func keyBudgetView(keyID string, r keyRow) KeyBudget {
 	if thresholds == nil {
 		thresholds = []int{}
 	}
+	defaultTrustTier := r.defaultTrustTier
+	if defaultTrustTier == "" {
+		defaultTrustTier = DefaultTrustTierStandard
+	}
 	return KeyBudget{
 		KeyID:                   keyID,
 		BudgetCredits:           r.budget,
@@ -983,6 +1051,7 @@ func keyBudgetView(keyID string, r keyRow) KeyBudget {
 		BudgetInterval:          interval,
 		BudgetPeriodStart:       r.budgetPeriodStart,
 		AllowedModels:           slices.Clone(allowed),
+		DefaultTrustTier:        defaultTrustTier,
 		SpendAlertWebhookURL:    r.spendAlertWebhookURL,
 		SpendAlertThresholdsPct: slices.Clone(thresholds),
 		SpendAlertSecretSet:     r.spendAlertSigningSecret != "",
@@ -1013,6 +1082,14 @@ func (s *Store) UpdateKeyBudget(ctx context.Context, accountID, keyID string, u 
 	if u.SetAllowedModels {
 		var err error
 		normModels, err = NormalizeAllowedModels(u.AllowedModels)
+		if err != nil {
+			return KeyBudget{}, "", err
+		}
+	}
+	var normTrustTier string
+	if u.SetDefaultTrustTier {
+		var err error
+		normTrustTier, err = NormalizeDefaultTrustTier(u.DefaultTrustTier)
 		if err != nil {
 			return KeyBudget{}, "", err
 		}
@@ -1054,6 +1131,9 @@ func (s *Store) UpdateKeyBudget(ctx context.Context, accountID, keyID string, u 
 		}
 		if u.SetAllowedModels {
 			kr.allowedModels = normModels
+		}
+		if u.SetDefaultTrustTier {
+			kr.defaultTrustTier = normTrustTier
 		}
 		if u.SetSpendAlertWebhookURL {
 			if u.SpendAlertWebhookURL == "" {
@@ -1105,12 +1185,12 @@ func (s *Store) UpdateKeyBudget(ctx context.Context, accountID, keyID string, u 
 		if _, err := conn.ExecContext(ctx, `
 UPDATE prepaid_key_budgets
    SET budget_credits = ?, spent_credits = ?, epoch_unix_ns = ?,
-       allowed_models_json = ?, budget_interval = ?, budget_period_start_utc = ?,
+       allowed_models_json = ?, default_trust_tier = ?, budget_interval = ?, budget_period_start_utc = ?,
        spend_alert_webhook_url = ?, spend_alert_signing_secret = ?, spend_alert_thresholds_json = ?,
        updated_at_utc = ?
  WHERE account_id = ? AND key_id = ?`,
 			nullableCredits(kr.budget), kr.spent, kr.epoch,
-			marshalStringSliceJSON(kr.allowedModels), kr.budgetInterval, kr.budgetPeriodStart,
+			marshalStringSliceJSON(kr.allowedModels), kr.defaultTrustTier, kr.budgetInterval, kr.budgetPeriodStart,
 			kr.spendAlertWebhookURL, kr.spendAlertSigningSecret, marshalIntSliceJSON(kr.spendAlertThresholds),
 			now.UTC().Format(time.RFC3339Nano), accountID, keyID); err != nil {
 			return fmt.Errorf("key budget: update: %w", err)

@@ -1,6 +1,18 @@
 # SPEC-002 — Phase 4 Coordinator: Mac Provider Request Router
 
-**Version:** 1.6.49 (2026-12-12, request inspector read index)
+**Version:** 1.6.55 (2026-12-18, FR-O5 money-database page cache and mmap)
+
+**Change log v1.6.55 (2026-12-18):** FR-O5 sets SQLite page cache and mmap on the tuned money-database connections: the request-log/billing writer (one connection), the route-snapshot materializer pool (four) and the billing read pool (four). New keys `storage.sqlite_writer_cache_mib` (default 64, range 2-128), `storage.sqlite_reader_cache_mib` (default 4, range 2-16, per pool connection) and `storage.sqlite_mmap_mib` (default 256, range 0-256, 0 disables). Memory arithmetic: `cache_size` is private to each connection and grows only as pages are touched, so the worst case is 1 x 64 + 8 x 4 = 96 MiB, against SQLite's built-in default of about 2 MiB per connection (about 18 MiB for these nine). Config load rejects writer + 8 x reader above 128 MiB, which keeps the private cache at a quarter of the 512 MiB `MemoryMax` of the reference systemd unit; modernc allocates it outside the Go heap, so `GOMEMLIMIT` does not count it. `mmap_size` maps the database file, so its pages are file-backed OS page cache shared by every connection that maps them: the 256 MiB window adds at most 256 MiB of cache, counted once (not 9 x 256 MiB), plus virtual address space per connection. SQLite maps the file read-only, so these pages are never dirty; they are charged to the service's memory cgroup like any read through the page cache, and stay reclaimable. The 256 MiB ceiling keeps the window at half of `MemoryMax`. Readers served through mmap need little private cache, hence the small reader default. With mmap on, a disk I/O error on a mapped page stops the process (SIGBUS) instead of returning an SQLite I/O error; WAL with `synchronous=FULL` recovers on restart, and `sqlite_mmap_mib: 0` turns mmap off. `foreign_keys`, WAL and `synchronous=FULL` are unchanged. No wire, schema or billing-behaviour change.
+
+**Change log v1.6.54 (2026-12-17, Related: MalibuAI/malibu-core#40):** SPEC-002-R007 route trace: `routing.EngineClass` reports `tee_enclave` (admission-verified confidential-compute evidence only), `vllm_cuda`, `sglang_cuda` and `llamacpp_cuda` for the matching loopback runtime only after coordinator-verified NVIDIA loopback admission, `router_upstream` for `openai_compatible_loopback`, and `unknown` for any other loopback, ahead of the native SPEC-001-R006 MLX families. A self-reported `engine_family` never names a TEE, CUDA or router class. The class labels the route only; it never gates routing. Rollout: deploy the gateway (SPEC-006 v0.9.134) before this coordinator; an older gateway drops a route trace whose `engine` is outside its vocabulary (fail closed, header omitted). The coordinator keeps emitting `owned_by: macprovider` on `/v1/models` so gateway colours that predate SPEC-006 v0.9.134 keep accepting it; the gateway normalizes it to `malibu` for buyers.
+
+**Change log v1.6.53 (2026-12-16, Related: MalibuAI/malibu-core#38):** Generalizes coordinator-verified NVIDIA loopback admission, trust revalidation, hot-path settlement, and ledger recovery beyond `llamacpp_loopback` to `vllm_loopback` and `sglang_loopback` under `macprovider.safetensors-manifest.v1` (plus `macprovider.gguf-split-manifest.v1` for `llamacpp_loopback`), preserving bound v0.4 Ed25519 receipt and enforce-mode route-snapshot verification. Billing rate-card resolution (`ResolveBillingModelKey`, `RateForArtifact`, `RateForArtifactWithRouted`) now prefers the verified artifact identity's signed catalog `model_key` before falling back to `NormalizeModelKey`.
+
+**Change log v1.6.52 (2026-12-16, Related: MalibuAI/malibu-core#38):** Activates `macprovider.safetensors-manifest.v1` and `macprovider.gguf-split-manifest.v1` in `modelidentity.CanonicalAlgorithm`. Maps CUDA safetensors loopback runtimes (`vllm_loopback`, `sglang_loopback`, `tensorfold_loopback`) to `macprovider.safetensors-manifest.v1` instead of Apple MLX `macprovider.snapshot-manifest.v1` across `poolmanifest.RuntimeSourceFormat`, `ws/model_admission_binding.go`, `ws/model_admission_pool_route.go`, and `malibu-connector`. Extends `tier2/catalog.go` and `verify/` (`phase7-verify`) to accept signed multi-format `variants` (`(algorithm, sha256)`) under a logical `model_id` while remaining byte-compatible with v1 catalogs.
+
+**Change log v1.6.51 (2026-12-16, Related: MalibuAI/malibu-core#38):** Coordinator admission (`checkVerifiedNVIDIALoopbackAdmission`), admission-ceiling evaluation (`admissionCeilingRouteVerdict`), warm-model RAM lookup, and periodic trust revalidation (`verifiedNVIDIALoopbackStaleVerdict`) for `VerifiedNVIDIALoopback` sessions now gate strictly on the verified artifact's own `MinRAMGB` (`> 0` and `<= profile.UnifiedMemoryGB`) and live verified artifact identity (`HashAlgorithm == "macprovider.gguf-file.v1"`, matching `Hash`, `ModelKey`, `ModelID`, `ArtifactID`, `RuntimeStatus == "recommendable"`, and `AllowsRuntimeSource("llamacpp_loopback")`), rather than the Apple MLX candidate row's `ModelSHA256` or `MinRAMGB`. Non-primary warm models on a `VerifiedNVIDIALoopback` session must likewise resolve a verified GGUF artifact fitting within `MaxAdmittedMinRAMGB`; any unverified, unhashed, or oversized non-primary warm model fails closed by setting `AdmissionCeilingExcluded = true` on the session (matching `warmModelsForPool` leaving `CatalogMinRAMKnown = false`). Sessions fail closed (sandboxed at admission; route-excluded/stale on revalidation) if the bound candidate catalog is unavailable or the verified artifact is missing, revoked, demoted, mismatched, has `MinRAMGB <= 0`, or exceeds the provider's verified GPU VRAM.
+
+**Change log v1.6.50 (2026-12-15, Related: MalibuAI/malibu-core#185):** The `request_log` migration-key registry gains a fourth key, `anon_ts_utc` (columns `ts_utc`, `account_id`, index `idx_request_log_anon_ts_utc ON request_log(ts_utc) WHERE account_id IS NULL`), supporting sargable retention pruning of unauthenticated rows alongside `idx_request_idempotency_keys_created_at_utc` on `request_idempotency_keys`. Like `account_id_order`, `anon_ts_utc` is not a reconciliation key: reconciliation tooling continues to depend only on `external_request_id` and `account_external_request_id`. Registering `anon_ts_utc` causes `coordinator migrate-indexes --check` to report `unindexed` until `coordinator migrate-indexes` builds it outside daemon startup, while `idx_request_log_ts_utc` serves sargable prune queries during the pre-`migrate-indexes` rollout window.
 
 **Change log v1.6.49 (2026-12-12, Related: MalibuAI/malibu-core#156):** The `request_log` migration-key registry gains a third key, `account_id_order` (columns `account_id`, `id`, index `idx_request_log_account_id ON request_log(account_id, id DESC) WHERE account_id IS NOT NULL`), the read index of the SPEC-006 §5.5.2 request inspector. It is a read key, not a composite reconciliation key: reconciliation tooling still depends only on `external_request_id` and `account_external_request_id`. Because it is in the registry, `coordinator migrate-indexes` builds it, `migrate-indexes --check` reports it in `keys` with the same per-key states, and it counts in the aggregate `migration_state`: a deployment that has built the two reconciliation indexes but not this one reports `unindexed` until `migrate-indexes` runs, so a deploy that runs `migrate-indexes` whenever `--check` is not `indexed` builds it once. Like the other indexes it is never built from the daemon start-up path. `CREATE INDEX` holds the database writer lock for the whole build, and the daemon's writes wait at most its busy timeout (5 s): on a deployment whose `request_log` takes longer to index, prepaid admissions, `request_log` inserts and hold charges fail while it builds. Operators MUST therefore make the first build of this index on the full-restart path, under a brief buyer hold, or by running `coordinator migrate-indexes` by hand in a quiet window before the deploy, never under live zero-downtime traffic. Until it is built the deploy does not report the indexes healthy, and the inspector stays correct, only slower.
 
@@ -796,10 +808,12 @@ ready/free report. Degraded, draining, and unavailable remain ineligible.
   (`idx_request_log_external_request_id` and
   `idx_request_log_account_external_request_id` respectively) and
   may be at different states on the same deployment. The registry
-  also holds one read key, `account_id_order`
-  (`idx_request_log_account_id`, v1.6.49), the read index of the
-  SPEC-006 §5.5.2 request inspector. It follows the same states and
-  counts in the aggregate, but no reconciliation join depends on it.
+  also holds read/operational keys: `account_id_order`
+  (`idx_request_log_account_id`, v1.6.49) for the SPEC-006 §5.5.2 request
+  inspector, and `anon_ts_utc` (`idx_request_log_anon_ts_utc`, v1.6.50)
+  for anonymous retention pruning (`PruneBefore`). They follow the same
+  states and count in the aggregate, but no reconciliation join depends
+  on them.
 - **Canonical state vocabulary.** The strings `"legacy"`,
   `"unindexed"`, `"indexed"` are normative. Reconciliation
   harnesses, dashboards, and operator tooling MUST emit these
@@ -2423,11 +2437,14 @@ CREATE INDEX idx_request_log_account_external_request_id ON request_log(account_
 -- v1.6.49 (SPEC-006 §5.5.2 request inspector read key `account_id_order`):
 CREATE INDEX idx_request_log_account_id ON request_log(account_id, id DESC)
     WHERE account_id IS NOT NULL;
+-- v1.6.50 (anonymous retention prune key `anon_ts_utc`):
+CREATE INDEX idx_request_log_anon_ts_utc ON request_log(ts_utc)
+    WHERE account_id IS NULL;
 ```
 
 The `idx_request_log_ts_utc` index supports SPEC-005 v0.3 reconciliation scans (24h startup, 7d nightly, ad-hoc admin ranges) at 10K-provider scale. The composite `(request_id, id)` index supports the SPEC-005 § 8.2 attempt-ordinal fallback and SPEC-004 multi-attempt log queries. The partial-NULL `external_request_id` and `(account_id, external_request_id)` indexes support closing-the-books reconciliation joins to gateway `usage_events` and `audit_events` (whether run as out-of-process harnesses or via a future coordinator-hosted reconciliation endpoint).
 
-Migration: existing deployments MUST apply `ALTER TABLE request_log ADD COLUMN error_code TEXT NULL`, `ALTER TABLE request_log ADD COLUMN external_request_id TEXT NULL` (v1.4.2 R-2), `ALTER TABLE request_log ADD COLUMN account_id TEXT NULL` (v1.5.0), `ALTER TABLE request_log ADD COLUMN attempt_n INTEGER NULL` (v1.5.2), `ALTER TABLE request_log ADD COLUMN queue_wait_ms REAL NOT NULL DEFAULT 0` (v1.5.3), `ALTER TABLE request_log ADD COLUMN ttft_ms REAL NULL` (v1.5.6), and `ALTER TABLE request_log ADD COLUMN decode_ms REAL NULL` (v1.5.6), and create the five indexes above. The two partial-NULL reconciliation indexes and the v1.6.49 read index are built via `coordinator migrate-indexes`, NOT from daemon startup. The `attempt_n`, `ttft_ms`, and `decode_ms` columns require no index (they are per-row attributes, not join keys); the operator backfill subcommand `coordinator backfill-attempt-n` populates legacy NULL `attempt_n` rows once per deployment. Legacy `ttft_ms` / `decode_ms` rows remain NULL.
+Migration: existing deployments MUST apply `ALTER TABLE request_log ADD COLUMN error_code TEXT NULL`, `ALTER TABLE request_log ADD COLUMN external_request_id TEXT NULL` (v1.4.2 R-2), `ALTER TABLE request_log ADD COLUMN account_id TEXT NULL` (v1.5.0), `ALTER TABLE request_log ADD COLUMN attempt_n INTEGER NULL` (v1.5.2), `ALTER TABLE request_log ADD COLUMN queue_wait_ms REAL NOT NULL DEFAULT 0` (v1.5.3), `ALTER TABLE request_log ADD COLUMN ttft_ms REAL NULL` (v1.5.6), and `ALTER TABLE request_log ADD COLUMN decode_ms REAL NULL` (v1.5.6), and create the six indexes above (plus `idx_request_idempotency_keys_created_at_utc` created in `migrate()`). The partial-NULL reconciliation indexes, the v1.6.49 read index, and the v1.6.50 `anon_ts_utc` prune index are built via `coordinator migrate-indexes`, NOT from daemon startup. The `attempt_n`, `ttft_ms`, and `decode_ms` columns require no index (they are per-row attributes, not join keys); the operator backfill subcommand `coordinator backfill-attempt-n` populates legacy NULL `attempt_n` rows once per deployment. Legacy `ttft_ms` / `decode_ms` rows remain NULL.
 
 **Per-key migration-state machine (v1.5.1).** Because ALTER TABLE migrations run at daemon startup but the partial-NULL composite indexes are built only by the operator subcommand `coordinator migrate-indexes`, each composite reconciliation key on `request_log` has its OWN three-state migration:
 
@@ -2802,6 +2819,17 @@ observable for operator resolution. Materialized non-poison rows MUST be
 removed only by an indexed, deadline- and row-bounded retention pass after the
 configured audit retention window; pending and poison rows MUST never be
 selected by that pass.
+
+Page cache and mmap (v1.6.55). The money-database writer connection, the
+four-connection route-snapshot materializer pool and the four-connection
+billing read pool open with two more per-connection pragmas:
+`cache_size = -(storage.sqlite_writer_cache_mib x 1024)` on the writer and
+`-(storage.sqlite_reader_cache_mib x 1024)` on each pool connection, and
+`mmap_size = storage.sqlite_mmap_mib x 2^20` on all nine (0 disables mmap).
+Config load MUST reject writer + 8 x reader above 128 MiB, and the pool sizes
+MUST stay equal to the eight connections that bound assumes. Every other handle
+on the money database keeps SQLite's defaults. These pragmas MUST NOT replace or
+weaken the WAL, `foreign_keys` or `synchronous=FULL` pragmas.
 
 (Scope item in § 2 "SQLite persistence for provider auth, request log,
 pool state" should be read as: auth + log persisted across restarts;
@@ -5754,7 +5782,8 @@ the strict clean-room policy inherited from SPEC-001 section 7.2.
 
 ## SPEC-002-R004 — Provider release admission policy
 
-`coordinator.compatibility_set` MUST support `target_id` and `revoked_ids`.
+`coordinator.compatibility_set` MUST support `target_id`, `revoked_ids`, and optional `accepted_repositories` (repository aliases treated as equivalent to `target_id`'s repository alongside the legacy Apple alias).
+For heterogeneous multi-OS fleets (#37 P1), `coordinator.compatibility_sets_by_runtime_target` MAY map canonical `os/arch/runtime_family` keys (`darwin|linux|windows`, `arm64|amd64`, `mlx|llamacpp|vllm|sglang`, with `ollama_loopback`/`lmstudio_loopback` mapped to `llamacpp`) to per-target `target_id`, `revoked_ids`, optional `accepted_repositories`, and optional per-target `required_binary_version` / `latest_binary_version` (validated so `required_binary_version <= target_id` version and `latest_binary_version >= required_binary_version`, and requiring either `darwin/arm64/mlx` or legacy `coordinator.compatibility_set` so Apple MLX fleets are never stranded). Providers MAY declare `runtime_os` and `runtime_arch` on hello/auth; legacy Apple MLX providers omitting both default to `darwin/arm64/mlx`, while non-Apple runtimes omitting them fail closed (`runtime_target_required`), malformed targets fail closed (`runtime_target_invalid`), and unconfigured targets fail closed (`compatibility_set_target_unsupported`).
 `target_id` is the exact signed-manifest recommendation identity, in
 `owner/repo:vMAJOR.MINOR.PATCH@commit` form; its repository is the admitted
 repository. A provider whose `compatibility_set_id` is well-formed and from
@@ -6147,11 +6176,23 @@ and reports basis `fallback`, because the queue keeps its own order.
 The response MUST carry `X-MacProvider-Route-Trace` with exactly this grammar
 and member order, and no provider identity:
 
-`v=1; phase=<interactive|long_input|throughput>; basis=<measured|explore|fallback|pinned>; evidence=<fresh|none>; engine=<general_mlx|continuous_batching|native_mtp|unknown>; latency=<low|medium|high|unknown>`
+`v=1; phase=<interactive|long_input|throughput>; basis=<measured|explore|fallback|pinned>; evidence=<fresh|none>; engine=<general_mlx|continuous_batching|native_mtp|llamacpp_cuda|vllm_cuda|sglang_cuda|tee_enclave|router_upstream|unknown>; latency=<low|medium|high|unknown>`
 
 `evidence` is `fresh` when the chosen provider's record is fresh for the
-request's phase. `engine` is the chosen provider's SPEC-001-R006
-`engine_family`, or `unknown` without a valid profile. `latency` is the
+request's phase. `engine` is the chosen provider's engine class
+(malibu-core#40), in this precedence: `tee_enclave` when admission verified
+the provider's confidential-compute evidence and it is bound to the session's
+current EHBP key; for a loopback runtime
+(`runtime_source` ending in `_loopback`), `vllm_cuda`, `sglang_cuda` or
+`llamacpp_cuda` for `vllm_loopback`, `sglang_loopback` or `llamacpp_loopback`
+only after coordinator-verified NVIDIA loopback admission (a self-reported
+runtime source or hardware capacity alone is `unknown`),
+`router_upstream` for `openai_compatible_loopback`, and `unknown` for any
+other loopback; otherwise the native SPEC-001-R006 `engine_family`
+(`general_mlx`, `continuous_batching` or `native_mtp`), or `unknown` without
+a valid profile. A provider's self-reported `engine_family` never names a
+TEE, CUDA or router class. The class labels the route only; it never gates
+routing. `latency` is the
 expected time to first token for the chosen provider: the coordinator's input
 estimate over the prefill average for `long_input` when prefill is fresh, else
 the TTFT average when TTFT is fresh; `low` below 0.5 s, `medium` below 2 s,

@@ -30,16 +30,88 @@ const signatureAlg = "Ed25519"
 // SPEC-011 R-3.3.1).
 var hashPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
+// ArtifactVariant mirrors coordinator/internal/tier2/catalog.go ArtifactVariant
+// for Catalog v2 multi-format signed variants under one logical model_id.
+type ArtifactVariant struct {
+	Algorithm    string `json:"algorithm"`
+	ArtifactKind string `json:"artifact_kind,omitempty"`
+	MinRAMGB     *int   `json:"min_ram_gb,omitempty"`
+	SHA256       string `json:"sha256"`
+}
+
 // ModelEntry mirrors scripts/sign-catalog.go modelEntry +
 // coordinator/internal/tier2/catalog.go ModelEntry.
 type ModelEntry struct {
-	ArtifactKind string `json:"artifact_kind"`
-	HashScope    string `json:"hash_scope"`
-	ModelID      string `json:"model_id"`
-	MinRAMGB     *int   `json:"min_ram_gb,omitempty"`
-	Notes        string `json:"notes,omitempty"`
-	SHA256       string `json:"sha256"`
-	Source       string `json:"source"`
+	ArtifactKind string            `json:"artifact_kind"`
+	HashScope    string            `json:"hash_scope"`
+	ModelID      string            `json:"model_id"`
+	MinRAMGB     *int              `json:"min_ram_gb,omitempty"`
+	Notes        string            `json:"notes,omitempty"`
+	SHA256       string            `json:"sha256"`
+	Source       string            `json:"source"`
+	Variants     []ArtifactVariant `json:"variants,omitempty"`
+}
+
+func isCanonicalVariantAlgorithm(alg string) bool {
+	switch alg {
+	case "macprovider.snapshot-manifest.v1",
+		"macprovider.safetensors-manifest.v1",
+		"macprovider.gguf-file.v1",
+		"macprovider.gguf-split-manifest.v1":
+		return true
+	default:
+		return false
+	}
+}
+
+func isSupportedArtifactKind(kind string) bool {
+	switch kind {
+	case "mlx_weight_file", "gguf_file", "gguf_split_manifest", "safetensors_manifest":
+		return true
+	default:
+		return false
+	}
+}
+
+func (m ModelEntry) primaryAlgorithm() string {
+	if isCanonicalVariantAlgorithm(m.HashScope) {
+		return m.HashScope
+	}
+	switch m.ArtifactKind {
+	case "gguf_file":
+		return "macprovider.gguf-file.v1"
+	case "gguf_split_manifest":
+		return "macprovider.gguf-split-manifest.v1"
+	case "safetensors_manifest":
+		return "macprovider.safetensors-manifest.v1"
+	default:
+		return "macprovider.snapshot-manifest.v1"
+	}
+}
+
+// MatchesHash reports whether sha256 (and optional algorithm) matches the
+// primary entry or any signed multi-format variant of this logical model_id.
+func (m ModelEntry) MatchesHash(algorithm, sha256 string) bool {
+	if algorithm != "" {
+		if m.primaryAlgorithm() == algorithm && m.SHA256 == sha256 {
+			return true
+		}
+		for _, v := range m.Variants {
+			if v.Algorithm == algorithm && v.SHA256 == sha256 {
+				return true
+			}
+		}
+		return false
+	}
+	if m.SHA256 == sha256 {
+		return true
+	}
+	for _, v := range m.Variants {
+		if v.SHA256 == sha256 {
+			return true
+		}
+	}
+	return false
 }
 
 // Signature mirrors scripts/sign-catalog.go signature.
@@ -125,11 +197,14 @@ func Parse(data []byte) (*Catalog, error) {
 		if strings.TrimSpace(m.ModelID) == "" {
 			return nil, errors.New("catalog: model_id is empty")
 		}
-		if m.ArtifactKind != "mlx_weight_file" {
-			return nil, fmt.Errorf("catalog: model %q artifact_kind must be mlx_weight_file", m.ModelID)
+		if !isSupportedArtifactKind(m.ArtifactKind) {
+			return nil, fmt.Errorf("catalog: model %q artifact_kind %q is unsupported", m.ModelID, m.ArtifactKind)
 		}
 		switch m.HashScope {
-		case "primary_weight_file", "artifact_manifest", "macprovider.snapshot-manifest.v1", "coordinator_endorsed_incremental":
+		case "primary_weight_file", "artifact_manifest",
+			"macprovider.snapshot-manifest.v1", "macprovider.safetensors-manifest.v1",
+			"macprovider.gguf-file.v1", "macprovider.gguf-split-manifest.v1",
+			"coordinator_endorsed_incremental":
 		default:
 			return nil, fmt.Errorf("catalog: model %q hash_scope is unsupported", m.ModelID)
 		}
@@ -141,6 +216,28 @@ func Parse(data []byte) (*Catalog, error) {
 		}
 		if !hashPattern.MatchString(m.SHA256) {
 			return nil, fmt.Errorf("catalog: model %q sha256=%q is not 64 lowercase hex", m.ModelID, m.SHA256)
+		}
+		if len(m.Variants) > 0 {
+			seenVariants := map[string]struct{}{}
+			for i, v := range m.Variants {
+				if !isCanonicalVariantAlgorithm(v.Algorithm) {
+					return nil, fmt.Errorf("catalog: model %q variant[%d] algorithm %q is unsupported", m.ModelID, i, v.Algorithm)
+				}
+				if v.ArtifactKind != "" && !isSupportedArtifactKind(v.ArtifactKind) {
+					return nil, fmt.Errorf("catalog: model %q variant[%d] artifact_kind %q is unsupported", m.ModelID, i, v.ArtifactKind)
+				}
+				if v.MinRAMGB != nil && *v.MinRAMGB < 1 {
+					return nil, fmt.Errorf("catalog: model %q variant[%d] min_ram_gb must be positive", m.ModelID, i)
+				}
+				if !hashPattern.MatchString(v.SHA256) {
+					return nil, fmt.Errorf("catalog: model %q variant[%d] sha256=%q is not 64 lowercase hex", m.ModelID, i, v.SHA256)
+				}
+				vk := v.Algorithm + "\x00" + v.SHA256
+				if _, dup := seenVariants[vk]; dup {
+					return nil, fmt.Errorf("catalog: model %q variant[%d] duplicates (%s, %s)", m.ModelID, i, v.Algorithm, v.SHA256)
+				}
+				seenVariants[vk] = struct{}{}
+			}
 		}
 		key := modelKey(m.ModelID)
 		if _, dup := models[key]; dup {

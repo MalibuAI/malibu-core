@@ -86,3 +86,15 @@ payout_capped	INFO	info	-
 payout_cancel_self_transfer_confirmed	INFO	info	-
 payout_nonce_gap	WARN	code	-
 payout_runner_lease_conflict	PAGE	code	-
+payout_seller_backlog	PAGE	code	-
+payout_seller_broadcast_failed	WARN	code	-
+payout_seller_confirm_blocked	PAGE	code	-
+payout_seller_nonce_mismatch	PAGE	code	-
+payout_seller_rejected	WARN	code	-
+payout_seller_sign_failed	WARN	code	-
+payout_seller_stuck	PAGE	code	-
+payout_seller_tick_error	WARN	code	-
+payout_seller_tx_verification_failed	PAGE	code	-
+payout_seller_underfunded	PAGE	code	-
+payout_seller_paid	INFO	info	-
+payout_seller_submitted	INFO	info	-

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"sort"
@@ -26,18 +27,28 @@ const (
 	// coordinator/internal/buyer/autotune_feeds.go
 	// (maxAutotuneFeedBytes / maxAutotuneSidecarBytes). A valid
 	// rate-card between 1 MiB and 4 MiB must pass through api.malibu.tech.
-	publicRateCardMaxBytes    = 4 << 20
-	publicRateCardSigMaxBytes = 16 << 10
-	publicStatsMaxBytes       = 1 << 20
-	publicUpstreamTimeout     = 10 * time.Second
-	publicStatsCacheTTL       = 30 * time.Second
-	publicRateCardCacheTTL    = 5 * time.Minute
-	publicStatsRPM            = 60
+	publicRateCardMaxBytes       = 4 << 20
+	publicRateCardSigMaxBytes    = 16 << 10
+	publicStatsMaxBytes          = 1 << 20
+	publicUpstreamTimeout        = 10 * time.Second
+	publicStatsCacheTTL          = 30 * time.Second
+	publicRateCardCacheTTL       = 5 * time.Minute
+	publicRateCardMergedCacheTTL = 60 * time.Second
+	// publicRateCardMergedFailureTTL bounds how often a failing coordinator
+	// is asked for the merged view.
+	publicRateCardMergedFailureTTL = 5 * time.Second
+	publicStatsRPM                 = 60
 )
 
 const (
-	publicRateCardPath                = "/v1/rate-card"
-	publicRateCardSigPath             = "/v1/rate-card.sig"
+	publicRateCardPath    = "/v1/rate-card"
+	publicRateCardSigPath = "/v1/rate-card.sig"
+	// publicRateCardMergedKey is the cache key (and upstream path plus fixed
+	// query) of the coordinator's merged view: the signed rows plus
+	// billing.routed_rate_card rows. Only this constant query is ever sent;
+	// client query strings are never forwarded.
+	publicRateCardMergedKey           = "/v1/rate-card?include_routed=1"
+	publicRateCardMergedQuery         = "include_routed=1"
 	publicStatsPath                   = "/v1/stats/overview"
 	publicStatsRoutabilityPath        = "/v1/stats/routability"
 	publicStatsModelsPath             = "/v1/stats/models"
@@ -98,7 +109,7 @@ func isRateCardPairPath(path string) bool {
 
 func publicFeedMaxBytes(upstreamPath string) int64 {
 	switch upstreamPath {
-	case publicRateCardPath:
+	case publicRateCardPath, publicRateCardMergedKey:
 		return publicRateCardMaxBytes
 	case publicRateCardSigPath:
 		return publicRateCardSigMaxBytes
@@ -110,6 +121,11 @@ func publicFeedMaxBytes(upstreamPath string) int64 {
 func publicFeedCacheTTL(upstreamPath string) time.Duration {
 	if isPublicStatsPath(upstreamPath) {
 		return publicStatsCacheTTL
+	}
+	if upstreamPath == publicRateCardMergedKey {
+		// The routed rows reload on SIGHUP without a catalog release, so the
+		// merged view is held for less time than the signed pair.
+		return publicRateCardMergedCacheTTL
 	}
 	return publicRateCardCacheTTL
 }
@@ -125,8 +141,13 @@ func (s *Server) handlePublicRateCard(w http.ResponseWriter, r *http.Request) {
 			s.serveDerivedRateCardView(w, r, modelQuery, expandAliases)
 			return
 		}
+		includeRaw := strings.TrimSpace(r.URL.Query().Get("include_routed"))
+		if includeRaw == "1" || strings.EqualFold(includeRaw, "true") {
+			s.serveMergedRateCard(w, r)
+			return
+		}
 	}
-	s.proxyPublicUpstream(w, r, s.coordinatorBuyerURL(), publicRateCardPath, "coordinator_rate_card_error", "Coordinator rate-card error")
+	s.proxyPublicUpstream(w, r, s.coordinatorBuyerURL(), publicRateCardPath, "rate_card_error", "Could not load the rate card")
 }
 
 func (s *Server) fetchAndStoreRateCardPair(ctx context.Context, r *http.Request, baseURL, requestedPath string, allowIfNoneMatch bool) (bodyFetch, sigFetch publicFeedFetch) {
@@ -148,17 +169,210 @@ func (s *Server) fetchAndStoreRateCardPair(ctx context.Context, r *http.Request,
 	return bodyFetch, sigFetch
 }
 
+// resolveRateCardBody returns the coordinator's merged rate card (signed rows
+// plus billing.routed_rate_card rows) that every gateway price lookup reads:
+// the ?model= and ?expand_aliases views, fallback price ranking and discovery
+// price parity. A coordinator without routed rows (or one that predates
+// include_routed) answers with the signed bytes, so the result is never
+// narrower than the signed card. The unfiltered /v1/rate-card keeps serving
+// the signed bytes paired with /v1/rate-card.sig.
+//
+// Concurrent misses share one upstream fetch, run detached from any single
+// request so a disconnecting client cannot cancel it for the others; each
+// waiter stops waiting when its own request ends. A failed fetch is shared
+// with its waiters and remembered for publicRateCardMergedFailureTTL, so a
+// slow or failing coordinator costs at most one fetch per window instead of
+// one per waiter. On failure the signed body is used when it is fresh in the
+// cache; on a cold cache the shared fetch first fetches the signed pair once
+// (never narrower than before this view existed). The signed body is never
+// stored under the merged key.
 func (s *Server) resolveRateCardBody(r *http.Request) (http.Header, []byte, bool, publicFeedFetch) {
-	if cached, ok := s.lookupPublicFeed(publicRateCardPath); ok {
+	if cached, ok := s.lookupPublicFeed(publicRateCardMergedKey); ok {
 		return cached.header, cached.body, true, publicFeedFetch{}
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), publicUpstreamTimeout)
-	defer cancel()
-	bodyFetch, _ := s.fetchAndStoreRateCardPair(ctx, r, s.coordinatorBuyerURL(), publicRateCardPath, false)
-	if bodyFetch.transportErr || bodyFetch.gatewayErr || bodyFetch.status != http.StatusOK {
-		return bodyFetch.header, bodyFetch.body, false, bodyFetch
+	flight := s.mergedRateCardFlight(r)
+	select {
+	case <-flight.done:
+	case <-r.Context().Done():
+		return nil, nil, false, publicFeedFetch{transportErr: true}
 	}
-	return bodyFetch.header, bodyFetch.body, true, bodyFetch
+	fetched := flight.fetched
+	if fetched.transportErr || fetched.gatewayErr || fetched.status != http.StatusOK {
+		if signed, ok := s.lookupPublicFeed(publicRateCardPath); ok {
+			return signed.header, signed.body, true, publicFeedFetch{}
+		}
+		return fetched.header, fetched.body, false, fetched
+	}
+	return fetched.header, fetched.body, true, fetched
+}
+
+// mergedRateCardFetch is one shared upstream fetch of the merged view.
+type mergedRateCardFetch struct {
+	done     chan struct{}
+	fetched  publicFeedFetch
+	finished time.Time
+}
+
+// mergedRateCardFlight returns the in-flight fetch, a recent failed one, or
+// starts a new fetch.
+func (s *Server) mergedRateCardFlight(r *http.Request) *mergedRateCardFetch {
+	s.rateCardMergedFetchMu.Lock()
+	defer s.rateCardMergedFetchMu.Unlock()
+	if f := s.rateCardMergedFetch; f != nil {
+		select {
+		case <-f.done:
+			if s.now().Sub(f.finished) < publicRateCardMergedFailureTTL {
+				return f // a recent failure (successes are served from the cache)
+			}
+		default:
+			return f // in flight
+		}
+	}
+	f := &mergedRateCardFetch{done: make(chan struct{})}
+	s.rateCardMergedFetch = f
+	// The fetch reads only a private copy of the request, never r itself.
+	req := r.Clone(context.Background())
+	baseURL := s.coordinatorBuyerURL()
+	go func() {
+		var fetched publicFeedFetch
+		published := false
+		// A panic here is outside every handler's recovery: record a gateway
+		// error for the waiters instead of taking the process down.
+		defer func() {
+			if rec := recover(); rec != nil && !published {
+				slog.Error("merged rate-card fetch panicked", "panic", rec)
+				// The lock is never held across a call that can panic, so
+				// taking it here cannot deadlock; time.Now avoids a clock
+				// hook that may itself have panicked.
+				s.rateCardMergedFetchMu.Lock()
+				f.fetched = publicFeedFetch{gatewayErr: true, status: http.StatusBadGateway}
+				f.finished = time.Now()
+				s.rateCardMergedFetchMu.Unlock()
+				close(f.done)
+			}
+		}()
+		ctx, cancel := context.WithTimeout(context.Background(), publicUpstreamTimeout)
+		defer cancel()
+		fetched = s.fetchPublicFeed(ctx, req, baseURL, publicRateCardMergedKey, false)
+		ok := !fetched.transportErr && !fetched.gatewayErr && fetched.status == http.StatusOK
+		if ok {
+			s.storePublicFeed(publicRateCardMergedKey, fetched.status, fetched.header, fetched.body)
+		} else if _, warm := s.lookupPublicFeed(publicRateCardPath); !warm {
+			// Cold cache: fetch the signed pair once, here, so every waiter
+			// can fall back to it (as price lookups did before the merged
+			// view) without each sending its own request.
+			signedCtx, signedCancel := context.WithTimeout(context.Background(), publicUpstreamTimeout)
+			s.fetchAndStoreRateCardPair(signedCtx, req, baseURL, publicRateCardPath, false)
+			signedCancel()
+		}
+		finished := s.now()
+		s.rateCardMergedFetchMu.Lock()
+		f.fetched = fetched
+		f.finished = finished
+		if ok && s.rateCardMergedFetch == f {
+			s.rateCardMergedFetch = nil
+		}
+		published = true
+		s.rateCardMergedFetchMu.Unlock()
+		close(f.done)
+	}()
+	return f
+}
+
+// mergedRateCardHeaders sets the client cache headers for a derived merged-view
+// response (?expand_aliases): no-store plus the unsigned marker when the
+// coordinator merged routed rows, else the derived-view default.
+func mergedRateCardHeaders(w http.ResponseWriter, upstream http.Header) {
+	if strings.EqualFold(strings.TrimSpace(upstream.Get("X-Malibu-Rate-Card-Merged")), "routed") {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Malibu-Rate-Card-Merged", "routed")
+		return
+	}
+	w.Header().Set("Cache-Control", "private, max-age=60")
+}
+
+// signedRateCardIndex is the signed card's version and row keys, so a
+// ?model= answer for a signed row reports the signed version (as the
+// coordinator's own ?model= does) and a routed row is marked unsigned.
+type signedRateCardIndex struct {
+	hash    [32]byte
+	version string
+	keys    map[string]bool
+}
+
+func (s *Server) signedRateCardIndexFor(r *http.Request) (*signedRateCardIndex, bool) {
+	var body []byte
+	if cached, ok := s.lookupPublicFeed(publicRateCardPath); ok {
+		body = cached.body
+	} else {
+		ctx, cancel := context.WithTimeout(r.Context(), publicUpstreamTimeout)
+		defer cancel()
+		bodyFetch, _ := s.fetchAndStoreRateCardPair(ctx, r, s.coordinatorBuyerURL(), publicRateCardPath, false)
+		if bodyFetch.transportErr || bodyFetch.gatewayErr || bodyFetch.status != http.StatusOK {
+			return nil, false
+		}
+		body = bodyFetch.body
+	}
+	sum := sha256.Sum256(body)
+	s.rateCardSignedIndexMu.Lock()
+	cached := s.rateCardSignedIndex
+	s.rateCardSignedIndexMu.Unlock()
+	if cached != nil && cached.hash == sum {
+		return cached, true
+	}
+	var doc publicRateCardDoc
+	if err := json.Unmarshal(body, &doc); err != nil || doc.Rows == nil {
+		return nil, false
+	}
+	built := &signedRateCardIndex{hash: sum, version: doc.Version, keys: make(map[string]bool, len(doc.Rows))}
+	for k := range doc.Rows {
+		built.keys[k] = true
+	}
+	s.rateCardSignedIndexMu.Lock()
+	s.rateCardSignedIndex = built
+	s.rateCardSignedIndexMu.Unlock()
+	return built, true
+}
+
+// serveMergedRateCard answers /v1/rate-card?include_routed=1 with the
+// coordinator's merged view. Its bytes are not covered by /v1/rate-card.sig.
+func (s *Server) serveMergedRateCard(w http.ResponseWriter, r *http.Request) {
+	if !s.admitPublicStatsFeed(w, r, publicRateCardMergedKey) {
+		return
+	}
+	header, body, ok, fetch := s.resolveRateCardBody(r)
+	if !ok && r.Context().Err() != nil {
+		return // the client went away; not a coordinator error
+	}
+	if !ok {
+		s.writeFetchedPublicFeed(w, r, fetch, "rate_card_error", "Could not load the rate card")
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	if strings.EqualFold(strings.TrimSpace(header.Get("X-Malibu-Rate-Card-Merged")), "routed") {
+		// The full merged view is the same for every caller and is already
+		// held here for up to 60 s, so shared caches may hold it for 60 s
+		// too. A no-store answer would send every page view through a site's
+		// rewrite proxy to this gateway, where all of them share one per-IP
+		// bucket.
+		w.Header().Set("Cache-Control", "public, max-age=60")
+		w.Header().Set("X-Malibu-Rate-Card-Merged", "routed")
+		// Append, so a CORS Vary: Origin stays; also name Origin when the
+		// CORS layer did not (a request without Origin), so a shared cache
+		// never answers a browser with a copy stored without CORS headers.
+		addVaryToken(w.Header(), "Accept-Encoding")
+		addVaryToken(w.Header(), "Origin")
+	} else {
+		// A signed body served under the merged URL (fallback after a failed
+		// merged fetch, or a coordinator that ignored include_routed) is
+		// never stored in shared caches under the merged URL.
+		w.Header().Set("Cache-Control", "private, max-age=60")
+	}
+	w.WriteHeader(http.StatusOK)
+	if r.Method == http.MethodHead {
+		return
+	}
+	_, _ = w.Write(body)
 }
 
 type publicRateCardDoc struct {
@@ -296,14 +510,17 @@ func (s *Server) serveDerivedRateCardView(w http.ResponseWriter, r *http.Request
 		writeDerivedRateCardError(w, r.Method, http.StatusNotFound, "invalid_request_error", "not_found", "Requested model has no rate-card row")
 		return
 	}
-	_, rawBody, ok, fetch := s.resolveRateCardBody(r)
+	mergedHeader, rawBody, ok, fetch := s.resolveRateCardBody(r)
+	if !ok && r.Context().Err() != nil {
+		return // the client went away; not a coordinator error
+	}
 	if !ok {
-		s.writeFetchedPublicFeed(w, r, fetch, "coordinator_rate_card_error", "Coordinator rate-card error")
+		s.writeFetchedPublicFeed(w, r, fetch, "rate_card_error", "Could not load the rate card")
 		return
 	}
 	cache, ok := s.derivedRateCardCache(rawBody)
 	if !ok {
-		writeDerivedRateCardError(w, r.Method, http.StatusBadGateway, "api_error", "coordinator_rate_card_error", "Coordinator rate-card error")
+		writeDerivedRateCardError(w, r.Method, http.StatusBadGateway, "api_error", "rate_card_error", "Could not load the rate card")
 		return
 	}
 	if modelQuery != "" {
@@ -312,14 +529,26 @@ func (s *Server) serveDerivedRateCardView(w http.ResponseWriter, r *http.Request
 			writeDerivedRateCardError(w, r.Method, http.StatusNotFound, "invalid_request_error", "not_found", "Requested model has no rate-card row")
 			return
 		}
+		version := cache.doc.Version
 		w.Header().Set("Cache-Control", "private, max-age=60")
+		if strings.EqualFold(strings.TrimSpace(mergedHeader.Get("X-Malibu-Rate-Card-Merged")), "routed") {
+			// The body carries routed rows. A signed row answers with the
+			// signed card's version (matching /v1/rate-card and its .sig, as
+			// the coordinator's own ?model= does); any other row is unsigned.
+			if signed, ok := s.signedRateCardIndexFor(r); ok && signed.keys[resolvedKey] {
+				version = signed.version
+			} else {
+				w.Header().Set("Cache-Control", "no-store")
+				w.Header().Set("X-Malibu-Rate-Card-Merged", "routed")
+			}
+		}
 		if r.Method == http.MethodHead {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusOK)
 			return
 		}
 		resp := map[string]any{
-			"version":        cache.doc.Version,
+			"version":        version,
 			"policy_version": cache.doc.PolicyVersion,
 			"generated_at":   cache.doc.GeneratedAt,
 			"model":          modelQuery,
@@ -334,7 +563,7 @@ func (s *Server) serveDerivedRateCardView(w http.ResponseWriter, r *http.Request
 		return
 	}
 	if expandAliases {
-		w.Header().Set("Cache-Control", "private, max-age=60")
+		mergedRateCardHeaders(w, mergedHeader)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		if r.Method == http.MethodHead {
@@ -375,8 +604,9 @@ func (s *Server) lookupPublicRateCardRowCached(cache *publicRateCardDerivedCache
 			return entry.key, entry.row, true
 		}
 	}
+	pol := s.policy()
 	for _, cand := range candidates {
-		norm := config.NormalizeModelKey(cand)
+		norm := pol.NormalizeModelKey(cand)
 		if norm != "" && !strings.EqualFold(norm, "default") {
 			if row, ok := cache.exact[norm]; ok {
 				return norm, row, true
@@ -407,27 +637,27 @@ func (s *Server) lookupPublicRateCardRowCached(cache *publicRateCardDerivedCache
 }
 
 func (s *Server) handlePublicRateCardSig(w http.ResponseWriter, r *http.Request) {
-	s.proxyPublicUpstream(w, r, s.coordinatorBuyerURL(), publicRateCardSigPath, "coordinator_rate_card_error", "Coordinator rate-card error")
+	s.proxyPublicUpstream(w, r, s.coordinatorBuyerURL(), publicRateCardSigPath, "rate_card_error", "Could not load the rate card")
 }
 
 func (s *Server) handlePublicStatsOverview(w http.ResponseWriter, r *http.Request) {
-	s.proxyPublicUpstream(w, r, s.coordinatorOperatorURL(), publicStatsPath, "coordinator_stats_error", "Coordinator stats error")
+	s.proxyPublicUpstream(w, r, s.coordinatorOperatorURL(), publicStatsPath, "stats_error", "Could not load stats")
 }
 
 func (s *Server) handlePublicStatsRoutability(w http.ResponseWriter, r *http.Request) {
-	s.proxyPublicUpstream(w, r, s.coordinatorOperatorURL(), publicStatsRoutabilityPath, "coordinator_stats_error", "Coordinator stats error")
+	s.proxyPublicUpstream(w, r, s.coordinatorOperatorURL(), publicStatsRoutabilityPath, "stats_error", "Could not load stats")
 }
 
 func (s *Server) handlePublicStatsProviders(w http.ResponseWriter, r *http.Request) {
-	s.proxyPublicUpstream(w, r, s.coordinatorOperatorURL(), publicStatsProvidersPath, "coordinator_stats_error", "Coordinator stats error")
+	s.proxyPublicUpstream(w, r, s.coordinatorOperatorURL(), publicStatsProvidersPath, "stats_error", "Could not load stats")
 }
 
 func (s *Server) handlePublicStatsGenesisLeaderboard(w http.ResponseWriter, r *http.Request) {
-	s.proxyPublicUpstream(w, r, s.coordinatorOperatorURL(), publicStatsGenesisLeaderboardPath, "coordinator_stats_error", "Coordinator stats error")
+	s.proxyPublicUpstream(w, r, s.coordinatorOperatorURL(), publicStatsGenesisLeaderboardPath, "stats_error", "Could not load stats")
 }
 
 func (s *Server) handlePublicStatsFlopLeaderboard(w http.ResponseWriter, r *http.Request) {
-	s.proxyPublicUpstream(w, r, s.coordinatorOperatorURL(), publicStatsFlopLeaderboardPath, "coordinator_stats_error", "Coordinator stats error")
+	s.proxyPublicUpstream(w, r, s.coordinatorOperatorURL(), publicStatsFlopLeaderboardPath, "stats_error", "Could not load stats")
 }
 
 func (s *Server) proxyPublicUpstream(w http.ResponseWriter, r *http.Request, baseURL, upstreamPath, errorCode, errorMessage string) {
@@ -495,7 +725,7 @@ func (s *Server) proxyRateCardPair(w http.ResponseWriter, r *http.Request, baseU
 
 func (s *Server) writeFetchedPublicFeed(w http.ResponseWriter, r *http.Request, fetched publicFeedFetch, errorCode, errorMessage string) {
 	if fetched.transportErr {
-		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "coordinator_unavailable", "Coordinator unavailable")
+		writeServiceUnavailable(w, r, writeError)
 		return
 	}
 	if fetched.gatewayErr {
@@ -506,7 +736,13 @@ func (s *Server) writeFetchedPublicFeed(w http.ResponseWriter, r *http.Request, 
 }
 
 func (s *Server) fetchPublicFeed(ctx context.Context, clientReq *http.Request, baseURL, upstreamPath string, forwardIfNoneMatch bool) publicFeedFetch {
-	target, err := publicUpstreamURL(baseURL, upstreamPath)
+	var target string
+	var err error
+	if upstreamPath == publicRateCardMergedKey {
+		target, err = publicUpstreamURLWithQuery(baseURL, publicRateCardPath, publicRateCardMergedQuery)
+	} else {
+		target, err = publicUpstreamURL(baseURL, upstreamPath)
+	}
 	if err != nil {
 		return publicFeedFetch{transportErr: true}
 	}
@@ -515,7 +751,11 @@ func (s *Server) fetchPublicFeed(ctx context.Context, clientReq *http.Request, b
 		return publicFeedFetch{transportErr: true}
 	}
 	upReq.Header.Set("X-Request-ID", requestID(clientReq))
-	if accept := strings.TrimSpace(clientReq.Header.Get("Accept")); accept != "" {
+	if upstreamPath == publicRateCardMergedKey {
+		// Cached and served to every client: never let one caller's Accept
+		// decide its representation.
+		upReq.Header.Set("Accept", "application/json")
+	} else if accept := strings.TrimSpace(clientReq.Header.Get("Accept")); accept != "" {
 		upReq.Header.Set("Accept", accept)
 	}
 	if forwardIfNoneMatch {
@@ -646,6 +886,21 @@ func (s *Server) doPublicUpstream(req *http.Request) (*http.Response, error) {
 	return noRedirect.Do(req)
 }
 
+// publicUpstreamURLWithQuery is publicUpstreamURL with a fixed, gateway-owned
+// query string (never one taken from a client request).
+func publicUpstreamURLWithQuery(baseURL, path, rawQuery string) (string, error) {
+	target, err := publicUpstreamURL(baseURL, path)
+	if err != nil {
+		return "", err
+	}
+	u, err := url.Parse(target)
+	if err != nil {
+		return "", err
+	}
+	u.RawQuery = rawQuery
+	return u.String(), nil
+}
+
 func publicUpstreamURL(baseURL, path string) (string, error) {
 	base, err := url.Parse(strings.TrimRight(strings.TrimSpace(baseURL), "/"))
 	if err != nil {
@@ -692,4 +947,16 @@ func cloneHeader(h http.Header) http.Header {
 		out[key] = append([]string(nil), values...)
 	}
 	return out
+}
+
+// addVaryToken appends token to Vary unless a Vary value already names it.
+func addVaryToken(h http.Header, token string) {
+	for _, v := range h.Values("Vary") {
+		for _, part := range strings.Split(v, ",") {
+			if strings.EqualFold(strings.TrimSpace(part), token) {
+				return
+			}
+		}
+	}
+	h.Add("Vary", token)
 }

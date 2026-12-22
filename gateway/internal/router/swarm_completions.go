@@ -50,6 +50,8 @@ type swarmAgentSpec struct {
 	Role         string   `json:"role,omitempty"`
 	MaxTokens    int      `json:"max_tokens,omitempty"`
 	Temperature  *float64 `json:"temperature,omitempty"`
+
+	Provider refusedProviderField `json:"provider"`
 }
 
 type swarmCouncilThresholds struct {
@@ -70,6 +72,7 @@ type swarmCompletionRequest struct {
 	MaxTotalTokens   int64                   `json:"max_total_tokens,omitempty"`
 	MaxTotalUSDMicro int64                   `json:"max_total_usd_micro,omitempty"`
 	Thresholds       *swarmCouncilThresholds `json:"thresholds,omitempty"`
+	Provider         refusedProviderField    `json:"provider"`
 }
 
 type swarmBatchCompletionRequest struct {
@@ -85,6 +88,7 @@ type swarmBatchCompletionRequest struct {
 	MaxTotalTokens   int64                   `json:"max_total_tokens,omitempty"`
 	MaxTotalUSDMicro int64                   `json:"max_total_usd_micro,omitempty"`
 	Thresholds       *swarmCouncilThresholds `json:"thresholds,omitempty"`
+	Provider         refusedProviderField    `json:"provider"`
 }
 
 type swarmSeatExecution struct {
@@ -249,9 +253,17 @@ func compileSwarmFlow(flow string, validNames map[string]struct{}) ([][]string, 
 func validateSwarmPolicyHeaders(r *http.Request) (string, string) {
 	// Swarm seats run on the provider fleet: only the standard trust tier is
 	// available (SPEC-006 §5.4.7).
-	if tier, code, msg := parseMalibuTrustHeader(r); code != "" {
+	tier, present, code, msg := parseExplicitMalibuTrustHeader(r)
+	if code != "" {
 		return code, msg
-	} else if tier != trustTierStandard {
+	}
+	if !present && r != nil {
+		tier = trustTierFromContext(r.Context())
+	}
+	if tier != trustTierStandard {
+		if !present {
+			return privacyModeUnsatisfied, "Key default_trust_tier (" + tier + ") is not available for swarm orchestration; pass X-Malibu-Trust: standard to override"
+		}
 		return privacyModeUnsatisfied, "X-Malibu-Trust: " + tier + " is not available for swarm orchestration"
 	}
 	if len(r.Header.Values("X-MacProvider-Privacy-Class")) > 0 {
@@ -501,9 +513,10 @@ func (s *Server) executeSwarmSeat(
 		"messages": messages,
 		"stream":   false,
 	}
+	p := s.policy()
 	effectiveMaxTokens := agent.MaxTokens
 	if effectiveMaxTokens == 0 && (remainingBudget <= 0 || usd.max > 0) {
-		effectiveMaxTokens = int(minInt64(defaultSwarmSeatMaxTokens, s.cfg.Limits.MaxTokensPerRequest))
+		effectiveMaxTokens = int(minInt64(defaultSwarmSeatMaxTokens, p.Limits.MaxTokensPerRequest))
 	}
 	if remainingBudget > 0 {
 		budgetCap := int(minInt64(remainingBudget, math.MaxInt32))
@@ -526,19 +539,23 @@ func (s *Server) executeSwarmSeat(
 
 	var price swarmSeatPrice
 	if usd.max > 0 {
+		seatBaseModel := agent.ModelName
+		if base, _, ok := s.resolveReasoningModelAlias(ctx, agent.ModelName); ok {
+			seatBaseModel = base
+		}
 		var status int
-		price, status, err = s.swarmSeatPrice(ctx, parentReq, usd, agent.ModelName)
+		price, status, err = s.swarmSeatPrice(ctx, parentReq, usd, seatBaseModel)
 		if err != nil {
 			res.HTTPStatus = status
 			res.Error = err.Error()
 			res.LatencyMS = s.now().Sub(start).Milliseconds()
 			return res, false
 		}
-		maxOutput := minInt64(int64(effectiveMaxTokens), s.cfg.Limits.MaxOutputTokensForModel(agent.ModelName))
+		maxOutput := minInt64(int64(effectiveMaxTokens), p.Limits.MaxOutputTokensForModel(seatBaseModel))
 		if price.upperBoundUSDMicro(promptCapTokens(rawBody), maxOutput) > usd.max-usd.consumed.Load() {
 			return res, true
 		}
-		usd.card = nil // The next seat reads current prices.
+		usd.card = nil // The next seat re-reads prices from the gateway's shared merged view (at most 60 s old).
 	}
 
 	var (
@@ -1439,6 +1456,15 @@ func (s *Server) swarmSeatLimit(accountID string) int {
 	return max(1, min(maxSwarmInFlightSeats, s.concurrencyLimitForAccount(accountID)))
 }
 
+func writeSwarmBodyDecodeError(w http.ResponseWriter, r *http.Request, accountID string, err error) {
+	if errors.Is(err, errProviderFieldUnsupported) {
+		logProviderFieldRejected(r, accountID)
+		writeSpec019PreflightError(w, http.StatusBadRequest, "unsupported_parameter", providerFieldUnsupportedMessage, "provider")
+		return
+	}
+	writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Invalid JSON body")
+}
+
 func (s *Server) handleSwarmCompletions(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
@@ -1455,6 +1481,12 @@ func (s *Server) handleSwarmCompletions(w http.ResponseWriter, r *http.Request) 
 	if !ok {
 		return
 	}
+	if tier, status, errType, errCode, errMsg := s.resolveRequestTrustTier(r, &buyer); errCode != "" {
+		writeError(w, status, errType, errCode, errMsg)
+		return
+	} else {
+		r = r.WithContext(withTrustTier(r.Context(), tier))
+	}
 	if errCode, errMsg := validateSwarmPolicyHeaders(r); errCode != "" {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", errCode, errMsg)
 		return
@@ -1468,13 +1500,13 @@ func (s *Server) handleSwarmCompletions(w http.ResponseWriter, r *http.Request) 
 			writeError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "request_too_large", "Swarm request body exceeds maximum size")
 			return
 		}
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Could not read swarm request body")
+		writeRequestBodyReadErrorWith(w, writeError, err, "invalid_request_body", "Could not read swarm request body")
 		return
 	}
 
 	var req swarmCompletionRequest
 	if err := json.Unmarshal(raw, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Invalid JSON body")
+		writeSwarmBodyDecodeError(w, r, buyer.AccountID, err)
 		return
 	}
 	req.Task = strings.TrimSpace(req.Task)
@@ -1528,6 +1560,12 @@ func (s *Server) handleSwarmBatchCompletions(w http.ResponseWriter, r *http.Requ
 	if !ok {
 		return
 	}
+	if tier, status, errType, errCode, errMsg := s.resolveRequestTrustTier(r, &buyer); errCode != "" {
+		writeError(w, status, errType, errCode, errMsg)
+		return
+	} else {
+		r = r.WithContext(withTrustTier(r.Context(), tier))
+	}
 	if errCode, errMsg := validateSwarmPolicyHeaders(r); errCode != "" {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", errCode, errMsg)
 		return
@@ -1541,13 +1579,13 @@ func (s *Server) handleSwarmBatchCompletions(w http.ResponseWriter, r *http.Requ
 			writeError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "request_too_large", "Swarm batch request body exceeds maximum size")
 			return
 		}
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Could not read swarm batch request body")
+		writeRequestBodyReadErrorWith(w, writeError, err, "invalid_request_body", "Could not read swarm batch request body")
 		return
 	}
 
 	var req swarmBatchCompletionRequest
 	if err := json.Unmarshal(raw, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Invalid JSON body")
+		writeSwarmBodyDecodeError(w, r, buyer.AccountID, err)
 		return
 	}
 	if len(req.Tasks) == 0 || len(req.Tasks) > maxSwarmBatchTasks {

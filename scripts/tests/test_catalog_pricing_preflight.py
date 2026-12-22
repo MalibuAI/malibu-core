@@ -45,6 +45,15 @@ def moving_name_and_row() -> tuple[str, str]:
 
 ARTIFACT, ROW = moving_name_and_row()
 
+# A model priced only by the dist billing.routed_rate_card (moved out of the
+# signed card in catalog v323), with that row's rates in signed-card fields.
+ROUTED_KEY = "x-ai/grok-4.7"
+ROUTED_RATES = {
+    "prompt_rate_per_mtok": 2490000,
+    "prompt_cache_hit_rate_per_mtok": 650000,
+    "completion_rate_per_mtok": 7490000,
+}
+
 
 def without_row(card: dict, row: str) -> dict:
     card = json.loads(json.dumps(card))
@@ -118,6 +127,35 @@ class CatalogPricingPreflightTest(unittest.TestCase):
         head = self.head(ack=False, rewards_row=True)
         result = self.run_check(head, head)
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def routed_move_dirs(self, *, routed_row: bool) -> tuple[Path, Path]:
+        """Base signs ROUTED_KEY; head drops it from the signed card (catalog
+        v323), with or without the identical billing.routed_rate_card row."""
+        head_card = json.loads((STATIC / "rate-card.json").read_bytes())
+        base_card = json.loads(json.dumps(head_card))
+        template = next(iter(base_card["rows"].values()))
+        base_card["rows"][ROUTED_KEY] = dict(template, **ROUTED_RATES)
+        base_card["version"] = cr.rate_card_projection_hash(base_card)
+        base = self.tmp / f"routed-base-{routed_row}"
+        base.mkdir()
+        (base / "rate-card.json").write_bytes(cr.canonical_bytes(base_card))
+        shutil.copy(STATIC / "autotune-candidates.json", base / "autotune-candidates.json")
+        head = self.tmp / f"routed-head-{routed_row}"
+        head.mkdir()
+        shutil.copy(STATIC / "rate-card.json", head / "rate-card.json")
+        shutil.copy(STATIC / "autotune-candidates.json", head / "autotune-candidates.json")
+        (head / "acknowledged-pricing-moves.json").write_bytes(acks_without(ROUTED_KEY))
+        (head / "coordinator.yaml").write_text(COORDINATOR_YAML.read_text() if routed_row else yaml_without_row(ROUTED_KEY))
+        return base, head
+
+    def test_row_moved_to_routed_card_passes(self) -> None:
+        result = self.run_check(*self.routed_move_dirs(routed_row=True))
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_row_dropped_without_routed_row_fails(self) -> None:
+        result = self.run_check(*self.routed_move_dirs(routed_row=False))
+        self.assertEqual(result.returncode, 3, result.stderr)
+        self.assertIn(f"pricing-unacked-move: served model {ROUTED_KEY!r} moves rate row {ROUTED_KEY!r} -> 'default'", result.stderr)
 
 
 if __name__ == "__main__":

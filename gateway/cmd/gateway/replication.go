@@ -1,0 +1,674 @@
+package main
+
+import (
+	"context"
+	"crypto/tls"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/augstar/macprovider-gateway/internal/config"
+	"github.com/augstar/macprovider-gateway/internal/replica"
+)
+
+// Replication (#188 item 2, phase 3). Off unless MACPROVIDER_GATEWAY_REPLICATION_ROLE
+// is set:
+//
+//   - primary: serves normally and, on a separate mutual-TLS peer listener,
+//     serves page-diff passes of gateway.db (and the seller DB) to a standby.
+//   - standby: never opens the store, never runs a background loop and never
+//     listens for buyers. It keeps a verified copy of each database in step
+//     with the primary, one pass every interval. Promotion is a later phase.
+const (
+	envReplicationRole = "MACPROVIDER_GATEWAY_REPLICATION_ROLE"
+	envPeerListen      = "MACPROVIDER_GATEWAY_PEER_LISTEN"
+	envPeerURL         = "MACPROVIDER_GATEWAY_PEER_URL"
+	envPeerKeySeed     = "MACPROVIDER_GATEWAY_PEER_KEY_SEED"
+	// envPeerKeySeedPrevious is accepted from the peer too while a seed is
+	// rotated: set the new seed and this to the old one on each gateway,
+	// restart both, then drop this.
+	envPeerKeySeedPrevious     = "MACPROVIDER_GATEWAY_PEER_KEY_SEED_PREVIOUS"
+	envPeerKeySeedFile         = "MACPROVIDER_GATEWAY_PEER_KEY_SEED_FILE"
+	envPeerKeySeedPreviousFile = "MACPROVIDER_GATEWAY_PEER_KEY_SEED_PREVIOUS_FILE"
+	envReplicationInterval     = "MACPROVIDER_GATEWAY_REPLICATION_INTERVAL_SECONDS"
+	envStandbyListen           = "MACPROVIDER_GATEWAY_STANDBY_LISTEN"
+	envCaddyDataDir            = "MACPROVIDER_GATEWAY_CADDY_DATA_DIR"
+	envRequireExistingDB       = "MACPROVIDER_GATEWAY_REQUIRE_EXISTING_DB"
+
+	roleOff     = ""
+	rolePrimary = "primary"
+	roleStandby = "standby"
+
+	maxSeedFileBytes = 256
+
+	defaultReplicationInterval = 30 * time.Second
+	minReplicationInterval     = 5 * time.Second
+	maxReplicationInterval     = time.Hour
+	// primaryWALAutoCheckpointPages (~16 MiB at 4 KiB pages) keeps enough WAL
+	// history for incremental WAL-frame page tracking under steady write load.
+	primaryWALAutoCheckpointPages = 4000
+	// replicaPassTimeout bounds one pass (a first seed of a large database
+	// included). A pass is one write transaction: one that runs out rolls
+	// back entirely, and the next pass starts over. A first seed must
+	// therefore fit in this time.
+	replicaPassTimeout = 30 * time.Minute
+)
+
+type replicationOptions struct {
+	Role          string
+	PeerListen    string
+	PeerURL       string
+	StandbyListen string
+	CaddyDataDir  string
+	Seed          []byte
+	PrevSeed      []byte
+	Interval      time.Duration
+}
+
+// checkSeedFileOwner verifies fi is owned by wantUID.
+func checkSeedFileOwner(fi os.FileInfo, wantUID int) error {
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	if !ok {
+		return fmt.Errorf("cannot determine file owner")
+	}
+	if int(st.Uid) != wantUID {
+		return fmt.Errorf("owner uid %d must match current process uid %d", st.Uid, wantUID)
+	}
+	return nil
+}
+
+// readPeerSeedFile reads a 64-hex-character Ed25519 seed from an owner-only
+// regular file owned by the current process user without following symlinks.
+func readPeerSeedFile(path string) ([]byte, error) {
+	if !filepath.IsAbs(path) {
+		return nil, fmt.Errorf("must be an absolute path")
+	}
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("must be a regular file")
+	}
+	if err := checkSeedFileOwner(fi, os.Getuid()); err != nil {
+		return nil, err
+	}
+	if fi.Mode().Perm()&0o077 != 0 {
+		return nil, fmt.Errorf("mode %04o must be owner-only (no group/other permissions)", fi.Mode().Perm())
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxSeedFileBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(raw) > maxSeedFileBytes {
+		return nil, fmt.Errorf("exceeds %d bytes", maxSeedFileBytes)
+	}
+	seedHex := strings.TrimSpace(string(raw))
+	seed, err := hex.DecodeString(seedHex)
+	if err != nil || len(seed) != replica.SeedBytes {
+		return nil, fmt.Errorf("must contain %d hex characters", 2*replica.SeedBytes)
+	}
+	return seed, nil
+}
+
+func resolveReplicationOptions(getenv func(string) string) (replicationOptions, error) {
+	get := func(k string) string { return strings.TrimSpace(getenv(k)) }
+	o := replicationOptions{Role: get(envReplicationRole), Interval: defaultReplicationInterval}
+	switch o.Role {
+	case roleOff:
+		for _, k := range []string{
+			envPeerListen, envPeerURL, envPeerKeySeed, envPeerKeySeedPrevious,
+			envPeerKeySeedFile, envPeerKeySeedPreviousFile, envReplicationInterval,
+			envStandbyListen, envCaddyDataDir,
+		} {
+			if get(k) != "" {
+				return replicationOptions{}, fmt.Errorf("%s is set but %s is not", k, envReplicationRole)
+			}
+		}
+		return o, nil
+	case rolePrimary, roleStandby:
+	default:
+		return replicationOptions{}, fmt.Errorf("%s %q: must be primary or standby", envReplicationRole, o.Role)
+	}
+	seedHex := get(envPeerKeySeed)
+	seedFile := get(envPeerKeySeedFile)
+	switch {
+	case seedHex != "" && seedFile != "":
+		return replicationOptions{}, fmt.Errorf("set only one of %s or %s", envPeerKeySeed, envPeerKeySeedFile)
+	case seedFile != "":
+		seed, err := readPeerSeedFile(seedFile)
+		if err != nil {
+			return replicationOptions{}, fmt.Errorf("%s %q: %w", envPeerKeySeedFile, seedFile, err)
+		}
+		o.Seed = seed
+	default:
+		seed, err := hex.DecodeString(seedHex)
+		if err != nil || len(seed) != replica.SeedBytes {
+			return replicationOptions{}, fmt.Errorf("%s must be %d hex characters (or set %s)", envPeerKeySeed, 2*replica.SeedBytes, envPeerKeySeedFile)
+		}
+		o.Seed = seed
+	}
+	prevHex := get(envPeerKeySeedPrevious)
+	prevFile := get(envPeerKeySeedPreviousFile)
+	switch {
+	case prevHex != "" && prevFile != "":
+		return replicationOptions{}, fmt.Errorf("set only one of %s or %s", envPeerKeySeedPrevious, envPeerKeySeedPreviousFile)
+	case prevFile != "":
+		prev, err := readPeerSeedFile(prevFile)
+		if err != nil {
+			return replicationOptions{}, fmt.Errorf("%s %q: %w", envPeerKeySeedPreviousFile, prevFile, err)
+		}
+		o.PrevSeed = prev
+	case prevHex != "":
+		prev, err := hex.DecodeString(prevHex)
+		if err != nil || len(prev) != replica.SeedBytes {
+			return replicationOptions{}, fmt.Errorf("%s must be %d hex characters", envPeerKeySeedPrevious, 2*replica.SeedBytes)
+		}
+		o.PrevSeed = prev
+	}
+	if caddyDir := get(envCaddyDataDir); caddyDir != "" {
+		if !filepath.IsAbs(caddyDir) || strings.ContainsAny(caddyDir, "?#%") {
+			return replicationOptions{}, fmt.Errorf("%s %q: must be an absolute path without ?, # or %%", envCaddyDataDir, caddyDir)
+		}
+		o.CaddyDataDir = filepath.Clean(caddyDir)
+	}
+	if raw := get(envReplicationInterval); raw != "" {
+		secs, err := strconv.Atoi(raw)
+		if err != nil || secs < int(minReplicationInterval/time.Second) || secs > int(maxReplicationInterval/time.Second) {
+			return replicationOptions{}, fmt.Errorf("%s %q: must be %d-%d seconds", envReplicationInterval, raw,
+				int(minReplicationInterval/time.Second), int(maxReplicationInterval/time.Second))
+		}
+		o.Interval = time.Duration(secs) * time.Second
+	}
+	if o.Role == rolePrimary {
+		if get(envPeerURL) != "" {
+			return replicationOptions{}, fmt.Errorf("%s is for a standby only", envPeerURL)
+		}
+		if get(envStandbyListen) != "" {
+			return replicationOptions{}, fmt.Errorf("%s is for a standby only", envStandbyListen)
+		}
+		o.PeerListen = get(envPeerListen)
+		host, port, err := net.SplitHostPort(o.PeerListen)
+		if err != nil || net.ParseIP(host) == nil {
+			return replicationOptions{}, fmt.Errorf("%s %q: must be IP:port", envPeerListen, o.PeerListen)
+		}
+		if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 {
+			return replicationOptions{}, fmt.Errorf("%s %q: port must be 1-65535", envPeerListen, o.PeerListen)
+		}
+		return o, nil
+	}
+	if get(envPeerListen) != "" {
+		return replicationOptions{}, fmt.Errorf("%s is for a primary only", envPeerListen)
+	}
+	if sl := get(envStandbyListen); sl != "" {
+		host, port, err := net.SplitHostPort(sl)
+		ip := net.ParseIP(host)
+		if err != nil || ip == nil {
+			return replicationOptions{}, fmt.Errorf("%s %q: must be IP:port", envStandbyListen, sl)
+		}
+		// Standby status listener must stay inside the host or private container network.
+		if !ip.IsLoopback() && !ip.IsPrivate() {
+			return replicationOptions{}, fmt.Errorf("%s %q: must bind a loopback or private IP (never unspecified or public)", envStandbyListen, sl)
+		}
+		if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 {
+			return replicationOptions{}, fmt.Errorf("%s %q: port must be 1-65535", envStandbyListen, sl)
+		}
+		o.StandbyListen = sl
+	}
+	o.PeerURL = strings.TrimRight(get(envPeerURL), "/")
+	u, err := url.Parse(o.PeerURL)
+	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
+		return replicationOptions{}, fmt.Errorf("%s %q: must be https://host[:port]", envPeerURL, o.PeerURL)
+	}
+	return o, nil
+}
+
+// peerIdentity is this gateway's peer identity, also accepting the previous
+// seed's key while a seed is rotated.
+func (o replicationOptions) peerIdentity() (*replica.PeerIdentity, error) {
+	id, err := replica.NewPeerIdentity(o.Seed)
+	if err != nil {
+		return nil, err
+	}
+	if o.PrevSeed != nil {
+		if err := id.AcceptAlso(o.PrevSeed); err != nil {
+			return nil, fmt.Errorf("%s: %w", envPeerKeySeedPrevious, err)
+		}
+	}
+	return id, nil
+}
+
+// replicaDatabases names the databases a primary serves and a standby keeps.
+func replicaDatabases(cfg *config.Config) (map[string]string, error) {
+	if cfg.Storage.Driver != "sqlite" || cfg.Storage.DBPath == "" {
+		return nil, errors.New("replication needs storage.driver sqlite with storage.db_path")
+	}
+	dbs := map[string]string{"gateway": cfg.Storage.DBPath}
+	if cfg.SellerMarketplace.Enabled {
+		if cfg.SellerMarketplace.DBPath == "" || cfg.SellerMarketplace.DBPath == cfg.Storage.DBPath {
+			return nil, errors.New("replication needs a separate seller_marketplace.db_path")
+		}
+		dbs["seller"] = cfg.SellerMarketplace.DBPath
+	}
+	for name, p := range dbs {
+		// The path goes into a SQLite URI as is.
+		if !filepath.IsAbs(p) || strings.ContainsAny(p, "?#%") {
+			return nil, fmt.Errorf("replication needs an absolute %s database path without ?, # or %%", name)
+		}
+	}
+	return dbs, nil
+}
+
+// localDatabases lists the databases a gateway opens for the given config.
+func localDatabases(cfg *config.Config) []string {
+	out := []string{}
+	if cfg.Storage.DBPath != "" {
+		out = append(out, cfg.Storage.DBPath)
+	}
+	if cfg.SellerMarketplace.Enabled && cfg.SellerMarketplace.DBPath != "" {
+		out = append(out, cfg.SellerMarketplace.DBPath)
+	}
+	return out
+}
+
+// refuseStandbyCopies stops a gateway that is not a standby from opening a
+// database that is a standby copy: opening it would migrate it and take
+// writes that a later standby pass would overwrite. Promoting a copy (a
+// later phase) clears its marker first.
+func refuseStandbyCopies(paths []string) error {
+	for _, p := range paths {
+		for _, suffix := range []string{replica.MarkerSuffix, replica.UnverifiedSuffix} {
+			if _, err := os.Stat(p + suffix); err == nil {
+				return fmt.Errorf("%s is a standby copy (%s exists); only a standby may open it until it is promoted", p, p+suffix)
+			} else if !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// validateReplicationRole checks a role against the other runtime options.
+func validateReplicationRole(o replicationOptions, instanceName string) error {
+	if o.Role != roleOff && instanceName != "" {
+		// Blue/green colors overlap on one host; one peer listener and one
+		// generation per database cannot be shared between them.
+		return errors.New("a replication primary or standby cannot be a blue/green instance")
+	}
+	return nil
+}
+
+// peerServer is the primary's peer listener and its sources.
+type peerServer struct {
+	srv     *http.Server
+	sources map[string]*replica.Source
+}
+
+// Close stops the listener, gives running passes a few seconds, then
+// releases the sources' read connections (before the store closes, so the
+// store's close is the last connection and checkpoints the WAL).
+func (p *peerServer) Close() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	err := p.srv.Shutdown(ctx)
+	if err != nil {
+		_ = p.srv.Close()
+	}
+	for _, s := range p.sources {
+		_ = s.Close()
+	}
+	return err
+}
+
+// startSource starts a new generation of a primary database and returns its
+// source. The primary calls it right after the database is open, before any
+// background loop writes to it, so its one header write does not wait on
+// them.
+func startSource(name, path string) (*replica.Source, error) {
+	sid, renewed, err := replica.StartGeneration(context.Background(), path)
+	if err != nil {
+		return nil, fmt.Errorf("%s database identity: %w", name, err)
+	}
+	if renewed {
+		// A standby that followed an earlier identity refuses this one.
+		slog.Warn("replication primary: new database identity (identity file missing or not matching the database)", "db", name, "identity", sid.String())
+	}
+	slog.Info("replication primary: serving", "db", name, "identity", sid.String())
+	return replica.NewSource(path, sid), nil
+}
+
+// startPeerServer starts the primary's peer listener. The caller closes it;
+// closing it also closes the sources. configuredDBs lists all database names
+// enabled in the primary's config (even if one failed to open at startup) so
+// standbys can detect config mismatches via GET /peer/v1/databases.
+func startPeerServer(o replicationOptions, sources map[string]*replica.Source, configuredDBs ...string) (*peerServer, error) {
+	return startPeerServerWithStatus(o, sources, nil, configuredDBs...)
+}
+
+func startPeerServerWithStatus(o replicationOptions, sources map[string]*replica.Source, statusFunc func() replica.PeerStatus, configuredDBs ...string) (*peerServer, error) {
+	id, err := o.peerIdentity()
+	if err != nil {
+		return nil, err
+	}
+	configured := append([]string(nil), configuredDBs...)
+	if len(configured) == 0 {
+		for name := range sources {
+			configured = append(configured, name)
+		}
+	}
+	sort.Strings(configured)
+	// Authenticated work is bounded by the sources (one pass per database
+	// at a time); unauthenticated connections get the handshake timeout.
+	ln, err := net.Listen("tcp", o.PeerListen)
+	if err != nil {
+		return nil, fmt.Errorf("peer listener %s: %w", o.PeerListen, err)
+	}
+	srv := &http.Server{
+		Handler: replica.Handler(sources, replica.HandlerOptions{
+			Configured:   configured,
+			CaddyDataDir: o.CaddyDataDir,
+			StatusFunc:   statusFunc,
+		}),
+		ReadHeaderTimeout: 5 * time.Second, // also bounds the TLS handshake
+		ReadTimeout:       time.Minute,
+		IdleTimeout:       2 * time.Minute,
+		MaxHeaderBytes:    16 << 10,
+		ErrorLog:          slog.NewLogLogger(slog.Default().Handler(), slog.LevelWarn),
+	}
+	go func() {
+		if err := srv.Serve(tls.NewListener(ln, id.ServerTLS())); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			slog.Error("peer listener stopped", "error", err)
+		}
+	}()
+	if host, _, _ := net.SplitHostPort(o.PeerListen); net.ParseIP(host).IsUnspecified() {
+		// Anyone who reaches this port and holds the seed can read the
+		// databases: the deployment must keep it off public networks.
+		slog.Warn("replication primary: peer listener binds every interface; publish its port to the standby only", "address", o.PeerListen)
+	}
+	slog.Info("replication primary: peer listener up", "address", o.PeerListen, "peer_key", id.Fingerprint(), "databases", len(sources), "configured", configured, "certs_enabled", o.CaddyDataDir != "")
+	return &peerServer{srv: srv, sources: sources}, nil
+}
+
+// sortedMapKeys returns sorted keys of m.
+func sortedMapKeys(m map[string]string) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// runStandby keeps every database's copy (and optional C1 Caddy certs) in step
+// with the primary until ctx ends. It returns a process exit code. A copy that
+// needs an operator (a database that is not a replica, a page size change)
+// stops the standby.
+func runStandby(ctx context.Context, o replicationOptions, dbs map[string]string) int {
+	return runStandbyWithOperatorKey(ctx, o, dbs, "")
+}
+
+// runStandbyWithOperatorKey keeps every database's copy (and optional C1 Caddy
+// certs) in step with the primary until ctx ends. When operatorKey is non-empty,
+// the standby status listener also exposes bearer-authenticated
+// /admin/replication/status and POST /admin/replication/promote control routes.
+func runStandbyWithOperatorKey(ctx context.Context, o replicationOptions, dbs map[string]string, operatorKey string) int {
+	id, err := o.peerIdentity()
+	if err != nil {
+		slog.Error("replication standby: peer key", "error", err)
+		return 1
+	}
+	wantDBs := sortedMapKeys(dbs)
+	status := newStandbyStatus(wantDBs, o.CaddyDataDir != "", version)
+	ctrl := newStandbyController(o, dbs, operatorKey, status)
+	if o.StandbyListen != "" {
+		ln, err := net.Listen("tcp", o.StandbyListen)
+		if err != nil {
+			slog.Error("replication standby: status listener", "address", o.StandbyListen, "error", err)
+			return 1
+		}
+		// WriteTimeout bounds unauthenticated /healthz and 401 reads; handlePromote
+		// extends the write deadline per-request after bearer authentication.
+		statusSrv := &http.Server{
+			Handler:           ctrl.handler(),
+			ReadHeaderTimeout: 5 * time.Second,
+			ReadTimeout:       15 * time.Second,
+			WriteTimeout:      30 * time.Second,
+			IdleTimeout:       60 * time.Second,
+			MaxHeaderBytes:    8 << 10,
+		}
+		go func() {
+			if err := statusSrv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				slog.Error("replication standby: status listener stopped", "error", err)
+			}
+		}()
+		defer func() {
+			shCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			_ = statusSrv.Shutdown(shCtx)
+		}()
+		slog.Info("replication standby: status listener up", "address", o.StandbyListen, "control_enabled", strings.TrimSpace(operatorKey) != "")
+	}
+	client := id.Client(replicaPassTimeout)
+	followers := make([]*replica.Follower, 0, len(dbs))
+	for _, name := range wantDBs {
+		followers = append(followers, &replica.Follower{Path: dbs[name], Name: name, BaseURL: o.PeerURL, Client: client})
+	}
+	slog.Info("replication standby: following", "peer", o.PeerURL, "peer_key", id.Fingerprint(), "interval", o.Interval.String(), "databases", wantDBs, "certs_enabled", o.CaddyDataDir != "")
+	lastVerified := make(map[string]time.Time, len(followers))
+	stopped := make(map[string]bool, len(followers))
+	for {
+		if ctrl.halted.Load() {
+			<-ctx.Done()
+			return 0
+		}
+		if err := ctrl.acquirePass(ctx); err != nil {
+			return 0
+		}
+		if ctrl.halted.Load() {
+			ctrl.releasePass()
+			<-ctx.Done()
+			return 0
+		}
+		if ctrl.pauseReq.Load() {
+			ctrl.releasePass()
+			select {
+			case <-ctx.Done():
+				return 0
+			case <-ctrl.unpauseCh:
+				continue
+			}
+		}
+		passRootCtx, passRootCancel := context.WithCancel(ctx)
+		ctrl.setPassCancel(passRootCancel)
+		pausedMidPass := false
+		finishPass := func() {
+			ctrl.setPassCancel(nil)
+			passRootCancel()
+			ctrl.releasePass()
+		}
+		// Close the pauseReq -> setPassCancel race window: if promote set
+		// pauseReq before setPassCancel registered, yield immediately.
+		if ctrl.pauseReq.Load() || ctrl.halted.Load() {
+			finishPass()
+			continue
+		}
+
+		// Check primary/standby database-list config parity before syncing.
+		manifestCtx, mCancel := context.WithTimeout(passRootCtx, 15*time.Second)
+		manifest, mErr := replica.FetchDatabasesManifest(manifestCtx, client, o.PeerURL)
+		mCancel()
+		if ctx.Err() != nil {
+			finishPass()
+			return 0
+		}
+		if passRootCtx.Err() != nil {
+			finishPass()
+			continue
+		}
+		if mErr == nil {
+			configMatch := slices.Equal(manifest.Configured, wantDBs)
+			certsMatch := manifest.CertsEnabled == (o.CaddyDataDir != "")
+			var servingMissing []string
+			for _, name := range wantDBs {
+				if !slices.Contains(manifest.Databases, name) {
+					servingMissing = append(servingMissing, name)
+				}
+			}
+			servingMatch := len(servingMissing) == 0
+			switch {
+			case !configMatch:
+				status.recordManifest(false, false, false, "config_mismatch")
+				slog.Error("replication standby: database config mismatch", "primary", manifest.Configured, "standby", wantDBs)
+			case !certsMatch:
+				status.recordManifest(false, servingMatch, false, "certs_parity_mismatch")
+				slog.Error("replication standby: cert replication config mismatch", "primary_certs_enabled", manifest.CertsEnabled, "standby_certs_enabled", o.CaddyDataDir != "")
+			case !servingMatch:
+				status.recordManifest(true, false, true, "source_database_unavailable")
+				slog.Warn("replication standby: primary is missing configured database(s)", "missing", servingMissing)
+			default:
+				status.recordManifest(true, true, true, "")
+			}
+		} else {
+			status.recordManifest(false, false, false, "manifest_fetch_failed")
+			slog.Warn("replication standby: manifest check failed", "error", mErr)
+		}
+
+		for _, f := range followers {
+			if stopped[f.Name] {
+				continue
+			}
+			if passRootCtx.Err() != nil {
+				pausedMidPass = true
+				break
+			}
+			passStart := time.Now()
+			passCtx, cancel := context.WithTimeout(passRootCtx, replicaPassTimeout)
+			st, err := f.SyncOnce(passCtx)
+			cancel()
+			dur := time.Since(passStart)
+			if st.Duration > 0 {
+				dur = st.Duration
+			}
+			if ctx.Err() != nil {
+				finishPass()
+				return 0
+			}
+			if passRootCtx.Err() != nil {
+				pausedMidPass = true
+				break
+			}
+			if errors.Is(err, replica.ErrNotReplica) || errors.Is(err, replica.ErrPageSize) ||
+				errors.Is(err, replica.ErrSourceChanged) || errors.Is(err, replica.ErrSourceStale) ||
+				errors.Is(err, replica.ErrRefused) {
+				// Only this copy stops; the others keep following. The
+				// process ends once no copy is left to follow.
+				status.recordDBPass(f.Name, false, dur, true, "operator_action_required")
+				slog.Error("replication standby: copy needs an operator; no longer following it", "db", f.Name, "path", f.Path, "error", err)
+				stopped[f.Name] = true
+				if len(stopped) == len(followers) {
+					finishPass()
+					return 1
+				}
+				continue
+			}
+			if errors.Is(err, replica.ErrUnknownDatabase) {
+				// The primary does not serve it (its seller market did not
+				// start, or the configs differ); keep the other databases.
+				status.recordDBPass(f.Name, false, dur, false, "unknown_database")
+				slog.Error("replication: primary does not serve this database", "db", f.Name)
+				continue
+			}
+			if errors.Is(err, replica.ErrCoolingDown) || errors.Is(err, replica.ErrSourceBusy) {
+				status.recordDBPass(f.Name, false, dur, false, "source_deferred")
+				slog.Info("replication pass deferred by the source", "db", f.Name, "reason", err)
+				continue
+			}
+			// Anything else, including ErrBusy (another process holding this
+			// copy's lock for a pass), is retried at the next interval.
+			if err != nil {
+				status.recordDBPass(f.Name, false, dur, false, "sync_failed")
+				lag := "never"
+				if t, ok := lastVerified[f.Name]; ok {
+					lag = time.Since(t).Round(time.Second).String()
+				}
+				slog.Warn("replication pass failed", "db", f.Name, "error", err, "since_last_verified", lag)
+				continue
+			}
+			prev := "never"
+			if t, ok := lastVerified[f.Name]; ok {
+				prev = time.Since(t).Round(time.Second).String()
+			}
+			lastVerified[f.Name] = time.Now()
+			status.recordDBPass(f.Name, st.Verified, dur, false, "")
+			slog.Info("replication pass", "db", f.Name, "pages", st.PageCount, "pages_written", st.PagesWritten,
+				"delta", st.Delta, "truncated", st.Truncated, "verified", st.Verified, "duration_ms", st.Duration.Milliseconds(),
+				"previous_verified_ago", prev)
+		}
+
+		// C1: replicate Caddy TLS certificates over peer mTLS when enabled.
+		if !pausedMidPass && o.CaddyDataDir != "" {
+			certStart := time.Now()
+			certCtx, cCancel := context.WithTimeout(passRootCtx, 30*time.Second)
+			cst, cerr := replica.SyncCertsOnce(certCtx, client, o.PeerURL, o.CaddyDataDir)
+			cCancel()
+			if ctx.Err() != nil {
+				finishPass()
+				return 0
+			}
+			if passRootCtx.Err() != nil {
+				pausedMidPass = true
+			} else {
+				cDur := time.Since(certStart)
+				if cst.Duration > 0 {
+					cDur = cst.Duration
+				}
+				if cerr != nil {
+					code := "cert_sync_failed"
+					if errors.Is(cerr, replica.ErrEmptyCerts) {
+						code = "certs_empty"
+					} else if errors.Is(cerr, replica.ErrCertsDisabled) {
+						code = "certs_disabled"
+					}
+					status.recordCertPass(0, false, cDur, code)
+					if errors.Is(cerr, replica.ErrEmptyCerts) || errors.Is(cerr, replica.ErrCertsDisabled) {
+						slog.Info("replication standby: certs not yet available", "reason", cerr)
+					} else {
+						slog.Warn("replication standby: cert sync failed", "error", cerr)
+					}
+				} else {
+					status.recordCertPass(cst.Files, cst.Verified, cDur, "")
+					slog.Info("replication standby: certs synced", "files", cst.Files, "updated", cst.Updated, "pruned", cst.Pruned, "duration_ms", cDur.Milliseconds())
+				}
+			}
+		}
+		finishPass()
+		if pausedMidPass {
+			continue
+		}
+		timer := time.NewTimer(o.Interval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return 0
+		case <-timer.C:
+		}
+	}
+}

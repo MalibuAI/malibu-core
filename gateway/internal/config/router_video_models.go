@@ -31,6 +31,57 @@ type RouterBackendVideoModelConfig struct {
 	// stays downloadable if the upstream reports no expires_at; set it below
 	// the upstream's real retention. 0 trusts the upstream's expires_at only.
 	ContentTTLSeconds int `yaml:"content_ttl_s,omitempty" json:"content_ttl_s,omitempty"`
+	// InputReference lets a create carry a start-frame image
+	// (multipart input_reference). Default false: the upload is refused.
+	// Enable only where the upstream bills image-to-video at the same price
+	// as text-to-video, or reprice the media rate card first.
+	InputReference bool `yaml:"input_reference,omitempty" json:"input_reference,omitempty"`
+	// InputReferenceMode is how the upstream takes the start frame, always
+	// as an https URL it downloads from the gateway: "form_url" (default;
+	// multipart field input_reference=<url>) or "metadata_content" (JSON
+	// body with metadata.content [{type: image_url, role: first_frame}]).
+	InputReferenceMode string `yaml:"input_reference_mode,omitempty" json:"input_reference_mode,omitempty"`
+	// AllowedAccounts, when non-empty, restricts discovery and invocation of
+	// this model strictly to the listed account IDs. Empty allows any account.
+	AllowedAccounts []string `yaml:"allowed_accounts,omitempty" json:"allowed_accounts,omitempty"`
+}
+
+// IsRestricted reports whether the model is restricted to specific accounts.
+func (m RouterBackendVideoModelConfig) IsRestricted() bool {
+	return len(m.AllowedAccounts) > 0
+}
+
+// AllowsAccount reports whether accountID is permitted to discover and call this model.
+func (m RouterBackendVideoModelConfig) AllowsAccount(accountID string) bool {
+	return allowsMediaAccount(m.AllowedAccounts, accountID)
+}
+
+// Start-frame (input_reference) memory guardrails. Uploads live only in
+// gateway memory, so their total is capped well below the TEE's RAM.
+const (
+	InputReferenceModeFormURL         = "form_url"
+	InputReferenceModeMetadataContent = "metadata_content"
+
+	MaxVideoInputReferenceBytes          = 10 << 20
+	DefaultVideoInputReferenceTotalBytes = 64 << 20
+	MaxVideoInputReferenceTotalBytes     = 128 << 20
+)
+
+// InputReferenceModeOrDefault returns the effective upstream mode.
+func (m RouterBackendVideoModelConfig) InputReferenceModeOrDefault() string {
+	if strings.TrimSpace(m.InputReferenceMode) == "" {
+		return InputReferenceModeFormURL
+	}
+	return m.InputReferenceMode
+}
+
+// VideoInputReferenceTotalBytes returns the effective memory budget for
+// held start frames across all accounts.
+func (rb RouterBackendConfig) VideoInputReferenceTotalBytes() int64 {
+	if rb.VideoInputReferenceMaxTotalBytes <= 0 {
+		return DefaultVideoInputReferenceTotalBytes
+	}
+	return rb.VideoInputReferenceMaxTotalBytes
 }
 
 // MaxVideoModelSeconds mirrors the coordinator's MaxMediaVideoSeconds.
@@ -138,6 +189,12 @@ func ValidateRouterBackendVideoModels(rb RouterBackendConfig) error {
 	if rb.VideoMaxCreatesPerHour < 0 || rb.VideoMaxCreatesPerHour > MaxVideoCreatesPerHour {
 		return fmt.Errorf("router_backend.video_max_creates_per_hour must be in [0, %d]", MaxVideoCreatesPerHour)
 	}
+	if rb.VideoInputReferenceMaxTotalBytes < 0 || rb.VideoInputReferenceMaxTotalBytes > MaxVideoInputReferenceTotalBytes {
+		return fmt.Errorf("router_backend.video_input_reference_max_total_bytes must be in [0, %d]", MaxVideoInputReferenceTotalBytes)
+	}
+	if t := rb.VideoInputReferenceTotalBytes(); t < MaxVideoInputReferenceBytes {
+		return fmt.Errorf("router_backend.video_input_reference_max_total_bytes must be at least %d (one start frame)", MaxVideoInputReferenceBytes)
+	}
 	seen := map[string]bool{}
 	for _, m := range rb.ImageModels {
 		for _, k := range append([]string{m.ID}, m.Aliases...) {
@@ -160,8 +217,8 @@ func ValidateRouterBackendVideoModels(rb RouterBackendConfig) error {
 		}
 		keyByBase[base] = key
 		id := strings.TrimSpace(m.ID)
-		if id == "" || id != strings.ToLower(id) || strings.EqualFold(id, "default") || IsPoolModelID(id) {
-			return fmt.Errorf("%s.id must be a lowercase model id", field)
+		if id == "" || id != m.ID || id != strings.ToLower(id) || strings.EqualFold(id, "default") || IsPoolModelID(id) {
+			return fmt.Errorf("%s.id must be a lowercase trimmed model id", field)
 		}
 		if strings.TrimSpace(m.UpstreamID) == "" {
 			return fmt.Errorf("%s.upstream_id must be set", field)
@@ -192,6 +249,11 @@ func ValidateRouterBackendVideoModels(rb RouterBackendConfig) error {
 		if err := validateImageTokens(m.Sizes, field+".sizes"); err != nil {
 			return err
 		}
+		switch m.InputReferenceMode {
+		case "", InputReferenceModeFormURL, InputReferenceModeMetadataContent:
+		default:
+			return fmt.Errorf("%s.input_reference_mode must be %s or %s", field, InputReferenceModeFormURL, InputReferenceModeMetadataContent)
+		}
 		if len(m.Seconds) == 0 {
 			return fmt.Errorf("%s.seconds must list at least one duration", field)
 		}
@@ -210,6 +272,9 @@ func ValidateRouterBackendVideoModels(rb RouterBackendConfig) error {
 		}
 		if m.ContentTTLSeconds != 0 && (m.ContentTTLSeconds < MinVideoContentTTLSeconds || m.ContentTTLSeconds > MaxVideoContentTTLSeconds) {
 			return fmt.Errorf("%s.content_ttl_s must be 0 or in [%d, %d]", field, MinVideoContentTTLSeconds, MaxVideoContentTTLSeconds)
+		}
+		if err := validateMediaAllowedAccounts(m.AllowedAccounts, field+".allowed_accounts"); err != nil {
+			return err
 		}
 	}
 	return nil

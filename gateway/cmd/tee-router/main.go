@@ -27,6 +27,9 @@ import (
 	"time"
 
 	"github.com/augstar/macprovider-ehbp"
+
+	"github.com/augstar/macprovider-gateway/internal/attestedupstream"
+	"github.com/augstar/macprovider-gateway/internal/outbound"
 )
 
 const (
@@ -71,6 +74,12 @@ type config struct {
 	RouteSnapshotSigPath        string
 	RouteSnapshotPublicKeysJSON string
 	EnclaveCache                string
+	// UpstreamPolicyB64 and UpstreamPolicySHA256 select attested upstream
+	// mode (attested_upstream.go). Read from the environment only.
+	UpstreamPolicyB64    string
+	UpstreamPolicySHA256 string
+	// RequireAttestedUpstream refuses plain mode (env only).
+	RequireAttestedUpstream bool
 }
 
 type usageCounts struct {
@@ -107,6 +116,9 @@ type teeRouter struct {
 	routeState           atomic.Pointer[teeRouteState]
 	enclaveCache         string
 	enclaveCacheSecret   [32]byte
+	attested             attestedupstream.Upstream
+	attestedPolicy       *attestedupstream.Policy
+	evidence             *attestedupstream.Store
 	client               *http.Client
 	logger               *slog.Logger
 }
@@ -128,12 +140,22 @@ func newTEERouter(id *ehbp.Identity, cfg config, logger *slog.Logger) (*teeRoute
 	if id == nil {
 		return nil, errors.New("ehbp identity is required")
 	}
-	u, err := url.Parse(strings.TrimSpace(cfg.UpstreamBaseURL))
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return nil, fmt.Errorf("invalid upstream url %q", cfg.UpstreamBaseURL)
+	// In attested upstream mode there is no plaintext upstream URL: u stays
+	// nil and every request goes through the adapter.
+	attestedMode := cfg.attestedUpstreamPolicyConfigured()
+	if cfg.RequireAttestedUpstream && !attestedMode {
+		return nil, fmt.Errorf("%s is set but no upstream policy is configured", envRequireAttestedUpstream)
 	}
-	if u.Scheme == "http" && !cfg.AllowInsecureUpstream && !isLoopbackHost(u.Host) {
-		return nil, fmt.Errorf("non-loopback http upstream %q requires --allow-insecure-upstream", cfg.UpstreamBaseURL)
+	var u *url.URL
+	if !attestedMode {
+		var err error
+		u, err = url.Parse(strings.TrimSpace(cfg.UpstreamBaseURL))
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+			return nil, fmt.Errorf("invalid upstream url %q", cfg.UpstreamBaseURL)
+		}
+		if u.Scheme == "http" && !cfg.AllowInsecureUpstream && !isLoopbackHost(u.Host) {
+			return nil, fmt.Errorf("non-loopback http upstream %q requires --allow-insecure-upstream", cfg.UpstreamBaseURL)
+		}
 	}
 	if strings.TrimSpace(cfg.InboundAuthToken) == "" && !cfg.AllowUnauthenticatedInbound {
 		return nil, errors.New("inbound-auth-token is required unless --allow-unauthenticated-inbound is set")
@@ -191,12 +213,7 @@ func newTEERouter(id *ehbp.Identity, cfg config, logger *slog.Logger) (*teeRoute
 		maxReq = defaultMaxRequestBytes
 	}
 
-	var baseTr *http.Transport
-	if defTr, ok := http.DefaultTransport.(*http.Transport); ok && defTr != nil {
-		baseTr = defTr.Clone()
-	} else {
-		baseTr = &http.Transport{}
-	}
+	baseTr := outbound.NewTransport()
 	baseTr.ResponseHeaderTimeout = headerTimeout
 
 	keyring, err := parseTEEKeyringJSON(cfg.RouteSnapshotPublicKeysJSON)
@@ -211,7 +228,7 @@ func newTEERouter(id *ehbp.Identity, cfg config, logger *slog.Logger) (*teeRoute
 	if err != nil {
 		return nil, err
 	}
-	if enclaveCache != enclaveCacheOff && !isLoopbackHost(u.Host) {
+	if enclaveCache != enclaveCacheOff && (u == nil || !isLoopbackHost(u.Host)) {
 		return nil, errors.New("enclave-cache requires a loopback upstream inside the enclave")
 	}
 	// Salting lives in the strict-ZDR path; a prefix-caching engine behind a
@@ -254,6 +271,11 @@ func newTEERouter(id *ehbp.Identity, cfg config, logger *slog.Logger) (*teeRoute
 		logger: logger,
 	}
 	tr.routeState.Store(&teeRouteState{upstreamBase: u})
+	if attestedMode {
+		if err := setupAttestedUpstream(cfg, tr, isEnclaveBoundary, quoteProvider != nil); err != nil {
+			return nil, err
+		}
+	}
 	if tr.snapshotPath != "" {
 		if err := tr.reloadRouteSnapshotFromDisk(time.Now().UTC()); err != nil {
 			return nil, fmt.Errorf("initial route snapshot load: %w", err)
@@ -283,6 +305,7 @@ func (tr *teeRouter) handler() http.Handler {
 	mux.HandleFunc("GET /v1/.well-known/hpke-keys", tr.handleWellKnownKeys)
 	mux.HandleFunc("GET /v1/ehbp/keys", tr.handleJSONKeys)
 	mux.HandleFunc("GET /v1/ehbp/attestation", tr.handleAttestation)
+	mux.HandleFunc("GET "+evidencePathPrefix+"{digest}", tr.handleUpstreamEvidence)
 	mux.HandleFunc("GET /healthz", tr.handleHealthz)
 	mux.HandleFunc("POST /v1/chat/completions", tr.handleInference)
 	mux.HandleFunc("POST /v1/responses", tr.handleInference)
@@ -527,6 +550,7 @@ func (tr *teeRouter) handleInference(w http.ResponseWriter, r *http.Request) {
 
 	routeState := tr.currentRouteState()
 	activeUpstreamBase := routeState.upstreamBase
+	attestedMode := tr.attested != nil
 	bodyModel := extractPayloadModel(plainBody)
 	if len(routeState.allowedModels) > 0 {
 		if bodyModel == "" {
@@ -563,7 +587,7 @@ func (tr *teeRouter) handleInference(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	loopbackUpstream := isLoopbackHost(activeUpstreamBase.Hostname())
+	loopbackUpstream := !attestedMode && activeUpstreamBase != nil && isLoopbackHost(activeUpstreamBase.Hostname())
 	saltModel := upstreamModel
 	if saltModel == "" {
 		saltModel = bodyModel
@@ -594,13 +618,41 @@ func (tr *teeRouter) handleInference(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var (
+		upResp   *http.Response
+		evidence *attestedupstream.Evidence
+	)
+	if attestedMode {
+		var ok bool
+		upResp, evidence, ok = tr.doAttested(w, r, preparedBody, isStream)
+		if !ok {
+			return
+		}
+	} else {
+		var sent bool
+		upResp, sent = tr.doPlainUpstream(w, r, activeUpstreamBase, preparedBody, isStream, isEncrypted)
+		if !sent {
+			return
+		}
+	}
+	defer upResp.Body.Close()
+	tr.relayInferenceResponse(w, upResp, evidence, id, respCtx, isEncrypted, isStream, expectedModel)
+}
+
+// doPlainUpstream forwards preparedBody to the configured upstream URL. On
+// failure it has already written the error.
+func (tr *teeRouter) doPlainUpstream(w http.ResponseWriter, r *http.Request, activeUpstreamBase *url.URL, preparedBody []byte, isStream, isEncrypted bool) (*http.Response, bool) {
+	if activeUpstreamBase == nil {
+		writeJSONError(w, http.StatusBadGateway, "api_error", "upstream_unavailable", "Inference enclave backend unavailable")
+		return nil, false
+	}
 	targetURL := activeUpstreamBase.ResolveReference(&url.URL{
 		Path: r.URL.Path,
 	})
 	upReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, targetURL.String(), bytes.NewReader(preparedBody))
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "server_error", "upstream_request_error", "Failed to build upstream request")
-		return
+		return nil, false
 	}
 	upReq.Header.Set("Content-Type", "application/json")
 	if tr.strictZDR || isEncrypted {
@@ -629,10 +681,14 @@ func (tr *teeRouter) handleInference(w http.ResponseWriter, r *http.Request) {
 	upResp, err := tr.client.Do(upReq)
 	if err != nil {
 		writeJSONError(w, http.StatusBadGateway, "api_error", "upstream_unavailable", "Inference enclave backend unavailable")
-		return
+		return nil, false
 	}
-	defer upResp.Body.Close()
+	return upResp, true
+}
 
+// relayInferenceResponse writes upResp to the client, encrypting it for EHBP
+// requests. evidence is non-nil for an attested upstream success.
+func (tr *teeRouter) relayInferenceResponse(w http.ResponseWriter, upResp *http.Response, evidence *attestedupstream.Evidence, id *ehbp.Identity, respCtx *ehbp.ResponseContext, isEncrypted, isStream bool, expectedModel string) {
 	if fp, fpErr := id.KeyFingerprint(); fpErr == nil {
 		w.Header().Set(headerEHBPKeyID, fp)
 	}
@@ -643,6 +699,12 @@ func (tr *teeRouter) handleInference(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set(headerEHBPBoundary, respBoundary)
 
 	if !isEncrypted {
+		if evidence != nil {
+			// Unreachable: attested mode requires EHBP. The evidence must
+			// travel inside an encrypted response, so never relay plaintext.
+			writeJSONError(w, http.StatusBadRequest, "invalid_request_error", "ehbp_required", "Encrypted EHBP request is required")
+			return
+		}
 		relayPlainResponse(w, upResp, tr.strictZDR)
 		return
 	}
@@ -680,6 +742,10 @@ func (tr *teeRouter) handleInference(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		ew.WriteHeader(upResp.StatusCode)
+		if err := writeEvidenceSSEPreamble(ew, evidence); err != nil {
+			tr.logger.Warn("tee-router: evidence preamble write failed; omitting EOF sentinel", "err", err)
+			return
+		}
 		usage, streamErr := streamEncryptedSSE(upResp.Body, ew, expectedModel)
 		if streamErr == nil {
 			_ = ew.Finish()
@@ -701,6 +767,12 @@ func (tr *teeRouter) handleInference(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if int64(len(respBody)) > defaultMaxNonStreamResp {
+		if evidence != nil {
+			// Attested: the size follows from the request; never a backend
+			// failure against the shared breaker.
+			writeJSONError(w, http.StatusRequestEntityTooLarge, "invalid_request_error", "upstream_response_too_large", "Inference response exceeded the size limit; lower max_tokens or logprobs")
+			return
+		}
 		writeJSONError(w, http.StatusBadGateway, "api_error", "upstream_response_too_large", "Inference response exceeded limit")
 		return
 	}
@@ -711,6 +783,23 @@ func (tr *teeRouter) handleInference(w http.ResponseWriter, r *http.Request) {
 	}
 	scrubbedResp := scrubResponseModel(respBody, expectedModel)
 	defer clear(scrubbedResp)
+	if evidence == nil {
+		if stripped, changed := withoutEvidenceField(scrubbedResp); changed {
+			defer clear(stripped)
+			scrubbedResp = stripped
+		}
+	} else {
+		withEv, evErr := withEvidenceField(scrubbedResp, evidence)
+		if evErr != nil {
+			for _, h := range []string{headerUsagePromptTokens, headerUsageCompletionTok, headerUsageCachedPrompt, headerUpstreamAttestation, headerUpstreamEvidence} {
+				w.Header().Del(h)
+			}
+			writeJSONError(w, http.StatusBadGateway, "api_error", "upstream_invalid_response", "Inference response is not a JSON object")
+			return
+		}
+		defer clear(withEv)
+		scrubbedResp = withEv
+	}
 	ew, err := id.SetupDerivedResponseEncryption(w, respCtx)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "server_error", "ehbp_encrypt_failed", "Failed to setup encrypted response")
@@ -753,12 +842,202 @@ func relayPlainResponse(w http.ResponseWriter, upResp *http.Response, strictZDR 
 	}
 }
 
+const (
+	teeStreamReaderInitialBytes = 16 << 10
+	teeStreamLineKeepBytes      = 64 << 10
+	teeStreamMaxEmptyReads      = 100
+)
+
+// teeStreamLineReader reads SSE lines separated by LF, CRLF, or bare CR with
+// a hard length cap and a 16 KiB initial buffer (avoiding a 64 KiB up-front
+// allocation per stream). Call Clear() when done to zero buffers for ZDR.
+type teeStreamLineReader struct {
+	src        io.Reader
+	buf        []byte
+	start      int
+	end        int
+	acc        []byte
+	maxLine    int
+	eof        bool
+	pendingCR  bool
+	overflowed bool
+}
+
+func newTEEStreamLineReader(src io.Reader, maxLine int) *teeStreamLineReader {
+	size := teeStreamReaderInitialBytes
+	if maxLine > 0 && maxLine < size {
+		size = maxLine
+	}
+	return &teeStreamLineReader{
+		src:     src,
+		buf:     make([]byte, size),
+		maxLine: maxLine,
+	}
+}
+
+func (r *teeStreamLineReader) Clear() {
+	clear(r.buf)
+	if r.acc != nil {
+		clear(r.acc[:cap(r.acc)])
+		r.acc = nil
+	}
+	r.start, r.end = 0, 0
+}
+
+// appendAcc appends src to r.acc, clamping growth to maxLine and zeroing any
+// replaced backing array so plaintext bytes are never left unzeroed on the heap.
+func (r *teeStreamLineReader) appendAcc(src []byte) {
+	if need := len(r.acc) + len(src); need > cap(r.acc) {
+		newCap := cap(r.acc) * 2
+		if newCap < teeStreamReaderInitialBytes {
+			newCap = teeStreamReaderInitialBytes
+		}
+		if newCap < need {
+			newCap = need
+		}
+		if r.maxLine > 0 && newCap > r.maxLine {
+			newCap = r.maxLine
+		}
+		next := make([]byte, len(r.acc), newCap)
+		copy(next, r.acc)
+		if r.acc != nil {
+			clear(r.acc[:cap(r.acc)])
+		}
+		r.acc = next
+	}
+	r.acc = append(r.acc, src...)
+}
+
+func (r *teeStreamLineReader) fill() error {
+	if r.eof {
+		return io.EOF
+	}
+	if r.start > 0 {
+		remaining := copy(r.buf, r.buf[r.start:r.end])
+		clear(r.buf[remaining:r.end])
+		r.start = 0
+		r.end = remaining
+	}
+	for i := 0; i < teeStreamMaxEmptyReads; i++ {
+		n, err := r.src.Read(r.buf[r.end:])
+		r.end += n
+		if err == io.EOF {
+			r.eof = true
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if n > 0 {
+			return nil
+		}
+	}
+	return io.ErrNoProgress
+}
+
+func (r *teeStreamLineReader) ReadLine() (string, bool, error) {
+	if r.overflowed {
+		return "", false, bufio.ErrTooLong
+	}
+	if cap(r.acc) > teeStreamLineKeepBytes {
+		clear(r.acc[:cap(r.acc)])
+		r.acc = nil
+	}
+	r.acc = r.acc[:0]
+	accumulating := false
+
+	for {
+		if r.pendingCR {
+			if r.start < r.end {
+				if r.buf[r.start] == '\n' {
+					r.start++
+				}
+				r.pendingCR = false
+			} else if r.eof {
+				r.pendingCR = false
+			} else {
+				if err := r.fill(); err != nil {
+					return "", false, err
+				}
+				continue
+			}
+		}
+
+		avail := r.buf[r.start:r.end]
+		if len(avail) == 0 {
+			if r.eof {
+				if accumulating && len(r.acc) > 0 {
+					s := string(r.acc)
+					clear(r.acc)
+					r.acc = r.acc[:0]
+					return s, true, nil
+				}
+				return "", false, nil
+			}
+			if err := r.fill(); err != nil {
+				return "", false, err
+			}
+			continue
+		}
+
+		for i, b := range avail {
+			if b == '\n' || b == '\r' {
+				lineBytes := avail[:i]
+				r.start += i + 1
+				if b == '\r' {
+					if r.start < r.end {
+						if r.buf[r.start] == '\n' {
+							r.start++
+						}
+					} else {
+						r.pendingCR = true
+					}
+				}
+				if !accumulating {
+					if len(lineBytes) > r.maxLine {
+						r.overflowed = true
+						r.Clear()
+						return "", false, bufio.ErrTooLong
+					}
+					return string(lineBytes), true, nil
+				}
+				if len(r.acc)+len(lineBytes) > r.maxLine {
+					r.overflowed = true
+					r.Clear()
+					return "", false, bufio.ErrTooLong
+				}
+				r.appendAcc(lineBytes)
+				s := string(r.acc)
+				clear(r.acc)
+				r.acc = r.acc[:0]
+				return s, true, nil
+			}
+		}
+
+		if len(r.acc)+len(avail) > r.maxLine {
+			r.overflowed = true
+			r.Clear()
+			return "", false, bufio.ErrTooLong
+		}
+		accumulating = true
+		r.appendAcc(avail)
+		r.start = r.end
+		if r.eof {
+			s := string(r.acc)
+			clear(r.acc)
+			r.acc = r.acc[:0]
+			return s, true, nil
+		}
+		if err := r.fill(); err != nil {
+			return "", false, err
+		}
+	}
+}
+
 func streamEncryptedSSE(body io.Reader, ew *ehbp.DerivedResponseWriter, expectedModel string) (usageCounts, error) {
 	var usage usageCounts
-	scanner := bufio.NewScanner(body)
-	scanBuf := make([]byte, 0, 64*1024)
-	defer clear(scanBuf[:cap(scanBuf)])
-	scanner.Buffer(scanBuf, maxSSELineBytes)
+	reader := newTEEStreamLineReader(body, maxSSELineBytes)
+	defer reader.Clear()
 
 	var eventBuf bytes.Buffer
 	defer func() {
@@ -801,8 +1080,24 @@ func streamEncryptedSSE(body io.Reader, ew *ehbp.DerivedResponseWriter, expected
 		return nil
 	}
 
-	for scanner.Scan() {
-		line := scanner.Text()
+	firstLine := true
+	for {
+		line, ok, readErr := reader.ReadLine()
+		if readErr != nil {
+			return usage, readErr
+		}
+		if !ok {
+			break
+		}
+		if firstLine {
+			line = strings.TrimPrefix(line, "\ufeff")
+			firstLine = false
+		}
+		// Only tee-router writes the evidence comment (as the first event);
+		// an upstream copy is dropped so it can never be mistaken for it.
+		if strings.HasPrefix(line, ":") && strings.Contains(line, evidenceCommentMarker) {
+			continue
+		}
 		if rest, ok := strings.CutPrefix(line, "data:"); ok {
 			trimmed := strings.TrimSpace(rest)
 			dataLines = append(dataLines, trimmed)
@@ -820,9 +1115,6 @@ func streamEncryptedSSE(body io.Reader, ew *ehbp.DerivedResponseWriter, expected
 			}
 			continue
 		}
-	}
-	if err := scanner.Err(); err != nil {
-		return usage, err
 	}
 	if eventBuf.Len() > 0 {
 		if err := flushEvent(); err != nil {
@@ -1204,6 +1496,9 @@ func numberField(m map[string]any, key string) (int64, bool) {
 }
 
 func writeJSONError(w http.ResponseWriter, status int, errType, code, msg string) {
+	// An error is never attested content.
+	w.Header().Del(headerUpstreamAttestation)
+	w.Header().Del(headerUpstreamEvidence)
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(map[string]any{
@@ -1225,7 +1520,20 @@ func envOrDefault(key, fallback string) string {
 func main() {
 	var cfg config
 	flag.StringVar(&cfg.ListenAddr, "listen", envOrDefault("TEE_ROUTER_LISTEN", "127.0.0.1:18443"), "Listen host:port")
-	flag.StringVar(&cfg.UpstreamBaseURL, "upstream", envOrDefault("TEE_ROUTER_UPSTREAM_URL", "http://127.0.0.1:8000"), "Upstream inference base URL (https:// or loopback)")
+	cfg.UpstreamPolicyB64 = strings.TrimSpace(os.Getenv(envUpstreamPolicyB64))
+	cfg.UpstreamPolicySHA256 = strings.TrimSpace(os.Getenv(envUpstreamPolicySHA256))
+	requireAttested, err := parseRequireAttested(os.Getenv(envRequireAttestedUpstream))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "tee-router:", err)
+		os.Exit(1)
+	}
+	cfg.RequireAttestedUpstream = requireAttested
+	upstreamDefault := "http://127.0.0.1:8000"
+	if cfg.attestedUpstreamPolicyConfigured() {
+		// Attested mode has no plaintext upstream; an explicit value is refused.
+		upstreamDefault = ""
+	}
+	flag.StringVar(&cfg.UpstreamBaseURL, "upstream", envOrDefault("TEE_ROUTER_UPSTREAM_URL", upstreamDefault), "Upstream inference base URL (https:// or loopback); must be unset in attested upstream mode")
 	flag.StringVar(&cfg.UpstreamAPIKey, "upstream-api-key", strings.TrimSpace(os.Getenv("TEE_ROUTER_UPSTREAM_API_KEY")), "Optional upstream bearer API key")
 	flag.StringVar(&cfg.InboundAuthToken, "inbound-auth-token", strings.TrimSpace(os.Getenv("TEE_ROUTER_INBOUND_TOKEN")), "Inbound bearer token required from gateway")
 	flag.BoolVar(&cfg.AllowUnauthenticatedInbound, "allow-unauthenticated-inbound", strings.EqualFold(os.Getenv("TEE_ROUTER_ALLOW_UNAUTHENTICATED_INBOUND"), "true") || os.Getenv("TEE_ROUTER_ALLOW_UNAUTHENTICATED_INBOUND") == "1", "Allow unauthenticated inbound requests (dev/test only)")
@@ -1251,10 +1559,17 @@ func main() {
 	flag.DurationVar(&cfg.HeaderTimeout, "header-timeout", defaultUpstreamHeaderWait, "Upstream response header timeout")
 	flag.StringVar(&cfg.RouteSnapshotPath, "route-snapshot", strings.TrimSpace(os.Getenv("TEE_ROUTER_ROUTE_SNAPSHOT")), "Optional path to signed versioned route snapshot JSON for zero-downtime hot-reload")
 	flag.StringVar(&cfg.RouteSnapshotSigPath, "route-snapshot-sig", strings.TrimSpace(os.Getenv("TEE_ROUTER_ROUTE_SNAPSHOT_SIG")), "Optional path to route snapshot Ed25519 signature sidecar (defaults to <route-snapshot>.sig)")
+	drainFlag := flag.String("shutdown-drain-seconds", "", "SIGTERM HTTP drain bound, 1-360 seconds (env "+envShutdownDrain+"; default 15)")
 	flag.StringVar(&cfg.RouteSnapshotPublicKeysJSON, "route-snapshot-public-keys", strings.TrimSpace(os.Getenv("TEE_ROUTER_ROUTE_SNAPSHOT_PUBLIC_KEYS")), "JSON object mapping key_id -> base64 Ed25519 public key for route snapshot verification")
 	flag.Parse()
 
 	logger := slog.New(slog.NewJSONHandler(os.Stderr, nil))
+
+	shutdownDrain, err := parseShutdownDrain(*drainFlag, os.Getenv(envShutdownDrain))
+	if err != nil {
+		logger.Error("invalid shutdown drain", "err", err)
+		os.Exit(1)
+	}
 
 	cfg.KeyFile = strings.TrimSpace(cfg.KeyFile)
 	boundaryLower := strings.ToLower(strings.TrimSpace(cfg.Boundary))
@@ -1262,10 +1577,7 @@ func main() {
 		logger.Error("enclave/tee boundary requires RAM-only HPKE keys; --key-file must be empty")
 		os.Exit(1)
 	}
-	var (
-		id  *ehbp.Identity
-		err error
-	)
+	var id *ehbp.Identity
 	if cfg.KeyFile != "" {
 		id, err = loadPersistedIdentity(cfg.KeyFile)
 	} else {
@@ -1289,7 +1601,7 @@ func main() {
 	}
 
 	fp, _ := id.KeyFingerprint()
-	logger.Info("tee-router listening", "addr", cfg.ListenAddr, "key_id", fp, "require_ehbp", cfg.RequireEHBP)
+	logger.Info("tee-router listening", "addr", cfg.ListenAddr, "key_id", fp, "require_ehbp", cfg.RequireEHBP, "attested_upstream", router.attested != nil, "shutdown_drain", shutdownDrain.String())
 
 	errCh := make(chan error, 1)
 	go func() {
@@ -1318,9 +1630,11 @@ func main() {
 	select {
 	case sig := <-sigCh:
 		logger.Info("tee-router shutting down", "signal", sig.String())
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), shutdownDrain)
 		defer cancel()
-		_ = srv.Shutdown(ctx)
+		if err := srv.Shutdown(ctx); err != nil {
+			logger.Warn("tee-router drain bound reached; exiting with connections still open", "drain", shutdownDrain.String(), "err", err)
+		}
 	case serveErr := <-errCh:
 		logger.Error("tee-router stopped", "err", serveErr)
 		os.Exit(1)
@@ -1330,9 +1644,15 @@ func main() {
 // firstHostedTool reports the first tool in a tools array that is not
 // executed by the client. Client-executed tools are OpenAI function and
 // custom tools, Anthropic custom tools (no type, or "custom"), Anthropic
-// client tools (bash_*, text_editor_*, computer_*), and the Responses
-// client tools computer_use_preview and local_shell. A tools value that is
-// not an array of objects is refused.
+// versioned client-executed tools (bash_*, text_editor_*, computer_*, memory_*,
+// where the client executes all file/shell/memory operations locally; bare
+// "memory" without a version suffix is refused), and the Responses
+// client-executed coding-agent tools computer_use_preview, local_shell, shell,
+// and apply_patch. tee-router fronts self-hosted enclave inference engines
+// that return tool calls directly to the client without hosted execution; for
+// shell and apply_patch, any non-null container field or any environment other
+// than {"type":"local"} (e.g. container_auto) is refused as hosted execution.
+// A tools value that is not an array of objects is refused.
 func firstHostedTool(raw json.RawMessage) (string, bool) {
 	var tools []map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &tools); err != nil {
@@ -1347,10 +1667,81 @@ func firstHostedTool(raw json.RawMessage) (string, bool) {
 		}
 		switch {
 		case typ == "", typ == "function", typ == "custom", typ == "computer_use_preview", typ == "local_shell":
-		case strings.HasPrefix(typ, "bash_"), strings.HasPrefix(typ, "text_editor_"), strings.HasPrefix(typ, "computer_"):
+		case typ == "shell":
+			if !isClientOnlyShellTool(tool) {
+				return typ, true
+			}
+		case typ == "apply_patch":
+			if len(tool) != 1 {
+				return typ, true
+			}
+		case strings.HasPrefix(typ, "bash_"), strings.HasPrefix(typ, "text_editor_"), strings.HasPrefix(typ, "computer_"), strings.HasPrefix(typ, "memory_"):
 		default:
 			return typ, true
 		}
 	}
 	return "", false
+}
+
+// isClientOnlyShellTool permits only {"type":"shell"} or
+// {"type":"shell","environment":null|{"type":"local"}} with no extra keys
+// (refusing container, container_reference, skills, network_policy, etc.).
+func isClientOnlyShellTool(tool map[string]json.RawMessage) bool {
+	for k, v := range tool {
+		switch k {
+		case "type":
+		case "environment":
+			if !isStrictLocalOrNullEnvironment(v) {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func isStrictLocalOrNullEnvironment(raw json.RawMessage) bool {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return true
+	}
+	var env map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &env); err != nil || len(env) != 1 {
+		return false
+	}
+	var typ string
+	if err := json.Unmarshal(env["type"], &typ); err != nil {
+		return false
+	}
+	return typ == "local"
+}
+
+// scanSSELines is a bufio.SplitFunc for SSE: a line ends at LF, CRLF or a
+// bare CR, and a UTF-8 BOM at the very start of the stream is dropped.
+func scanSSELines(data []byte, atEOF bool) (advance int, token []byte, err error) {
+	if atEOF && len(data) == 0 {
+		return 0, nil, nil
+	}
+	for i, b := range data {
+		switch b {
+		case '\n':
+			return i + 1, data[:i], nil
+		case '\r':
+			if i+1 < len(data) {
+				if data[i+1] == '\n' {
+					return i + 2, data[:i], nil
+				}
+				return i + 1, data[:i], nil
+			}
+			if atEOF {
+				return i + 1, data[:i], nil
+			}
+			return 0, nil, nil // need one more byte to tell CR from CRLF
+		}
+	}
+	if atEOF {
+		return len(data), data, nil
+	}
+	return 0, nil, nil
 }

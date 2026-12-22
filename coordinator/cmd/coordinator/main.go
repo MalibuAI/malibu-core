@@ -41,6 +41,7 @@ import (
 	"github.com/augstar/macprovider-coordinator/internal/pool"
 	"github.com/augstar/macprovider-coordinator/internal/poolmanifest"
 	"github.com/augstar/macprovider-coordinator/internal/pow"
+	"github.com/augstar/macprovider-coordinator/internal/prepaid"
 	"github.com/augstar/macprovider-coordinator/internal/providerevents"
 	"github.com/augstar/macprovider-coordinator/internal/providerhttp"
 	"github.com/augstar/macprovider-coordinator/internal/referralapi"
@@ -122,6 +123,8 @@ func runCoordinator() (exitCode int) {
 			os.Exit(runStatsMigrate(os.Args[2:]))
 		case "pool-rollback-preflight":
 			os.Exit(runPoolRollbackPreflight(os.Args[2:]))
+		case "seller-payout":
+			os.Exit(runSellerPayout(os.Args[2:]))
 		}
 		// Round-1 CODE H1 fix: a non-flag first positional that
 		// is NEITHER a known daemon flag NOR a known CLI verb is
@@ -133,11 +136,12 @@ func runCoordinator() (exitCode int) {
 		if !strings.HasPrefix(arg1, "-") {
 			fmt.Fprintf(os.Stderr, "coordinator: unknown subcommand %q\n", arg1)
 			fmt.Fprintln(os.Stderr, "usage:")
-			fmt.Fprintln(os.Stderr, "  coordinator --config <path> [--config-overlay <path>] [--validate-config]")
+			fmt.Fprintln(os.Stderr, "  coordinator --config <path> [--config-overlay <path>] [--validate-config | --validate-boot]")
 			fmt.Fprintln(os.Stderr, "  coordinator --config <path> [--config-overlay <path>] --validate-autotune-release <dir> [--previous-target <file>] [--expect-base-equivalent <live-base> [--resolve-model-names <json>]]")
 			fmt.Fprintln(os.Stderr, "  coordinator --version           (print build version)")
 			fmt.Fprintln(os.Stderr, "  coordinator partner-keys <issue|revoke|list> [flags]")
 			fmt.Fprintln(os.Stderr, "  coordinator visibility revert --id <pid> --reason TEXT")
+			fmt.Fprintln(os.Stderr, "  coordinator seller-payout <status|pause|resume|raise-nonce-floor|release-dropped|reconcile-self-dealing> --config <path> [flags]")
 			fmt.Fprintln(os.Stderr, "  coordinator migrate-indexes --config <path> [--config-overlay <path>]  (one-shot operator migration)")
 			fmt.Fprintln(os.Stderr, "  coordinator backfill-attempt-n --config <path>  (one-shot attempt_n backfill)")
 			fmt.Fprintln(os.Stderr, "  coordinator stats-migrate [--admin-dsn DSN] [--check]  (SPEC-017 stats/rewards migrations)")
@@ -149,6 +153,7 @@ func runCoordinator() (exitCode int) {
 	configPath := flag.String("config", "coordinator.yaml", "path to coordinator YAML config")
 	configOverlay := flag.String("config-overlay", "", "optional YAML overlay merged after --config (overlay keys override)")
 	validateConfig := flag.Bool("validate-config", false, "load config (with overlay if set), validate, and exit")
+	validateBoot := flag.Bool("validate-boot", false, "run every boot check that precedes opening storage (config, autotune feeds and catalogs, artifact identity sets, gateway policy, Tier-2 binding), print \"boot: ok\", and exit; never opens the database or listens")
 	showVersion := flag.Bool("version", false, "print build version and exit")
 	validateAutotuneRelease := flag.String("validate-autotune-release", "", "offline: prove the SIGHUP reload would accept the candidate release in DIR against --config, print one JSON line, and exit")
 	previousTarget := flag.String("previous-target", "", "with --validate-autotune-release: retained-release pointer file (lines releases/<id>, relative to its directory); unset means no retained releases")
@@ -164,6 +169,14 @@ func runCoordinator() (exitCode int) {
 	if *showVersion {
 		fmt.Println(version)
 		return
+	}
+	if *validateConfig && *validateBoot {
+		fmt.Fprintln(os.Stderr, "--validate-config and --validate-boot are mutually exclusive")
+		os.Exit(2)
+	}
+	if *validateBoot && *validateAutotuneRelease != "" {
+		fmt.Fprintln(os.Stderr, "--validate-boot and --validate-autotune-release are mutually exclusive")
+		os.Exit(2)
 	}
 	if *previousTarget != "" && *validateAutotuneRelease == "" {
 		fmt.Fprintln(os.Stderr, "--previous-target requires --validate-autotune-release")
@@ -256,6 +269,25 @@ func runCoordinator() (exitCode int) {
 		fmt.Fprintf(os.Stderr, "artifact identity sets: %v\n", setErrs)
 		os.Exit(1)
 	}
+	// Artifacts that break a per-artifact content rule are denied at
+	// admission instead of failing the start; name them so the catalog gets
+	// corrected. Printed on stderr so --validate-boot shows them too.
+	for _, rejected := range buyer.ContentRejectedCatalogArtifacts(autotuneFeeds) {
+		fmt.Fprintf(os.Stderr, "WARNING: catalog artifact denied at admission: %s\n", rejected)
+	}
+	var bootGatewayPolicy *buyer.GatewayPolicySnapshot
+	if strings.TrimSpace(cfg.GatewayPolicy.Path) != "" {
+		keyring, kerr := cfg.GatewayPolicy.Keyring()
+		if kerr != nil {
+			fmt.Fprintf(os.Stderr, "gateway_policy keyring: %v\n", kerr)
+			os.Exit(1)
+		}
+		bootGatewayPolicy, err = buyer.LoadAndVerifyGatewayPolicy(cfg.GatewayPolicy.Path, cfg.GatewayPolicy.SignaturePath, keyring, nil, time.Now().UTC())
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "gateway_policy: %v\n", err)
+			os.Exit(1)
+		}
+	}
 	providerhttp.Init(cfg.ProviderHTTP.TimeoutS)
 
 	logger := zerolog.New(os.Stdout).With().Timestamp().Logger()
@@ -277,6 +309,23 @@ func runCoordinator() (exitCode int) {
 		fmt.Fprintf(os.Stderr, "catalog binding: %v\n", err)
 		os.Exit(1)
 	}
+	// --validate-boot: every check above runs exactly as a real start would,
+	// against the live feeds, and nothing below (storage, migrations,
+	// listeners) runs. A deploy runs this with the new binary before it stops
+	// the live coordinator, so a release that cannot boot on the live feeds
+	// is refused while the running coordinator keeps serving.
+	// Config/feed-only checks that the start below repeats where it wires the
+	// affected components; every start (and --validate-boot) runs them here,
+	// before storage opens, so a release that would exit on them is refused
+	// before a deploy stops the live coordinator.
+	if err := validateBootPostStorageChecks(cfg, autotuneFeeds, autotuneCatalog != nil); err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
+		os.Exit(1)
+	}
+	if *validateBoot {
+		fmt.Println("boot: ok")
+		return
+	}
 	metricsRegistry := prom.NewRegistry()
 	metricsHandle := statsmetrics.New(metricsRegistry)
 	registry := pool.NewRegistry(cfg.Providers)
@@ -287,7 +336,13 @@ func runCoordinator() (exitCode int) {
 		os.Exit(1)
 	}
 	defer tokenStore.Close()
-	reqLogStore, err := requestlog.OpenStoreWithManualWALCheckpoint(cfg.Storage.DBPath)
+	// SPEC-002 FR-O5 (v1.6.55): page cache + mmap on the money database.
+	// Only the request-log/billing writer, the route-snapshot materializer
+	// pool and the billing read pool are tuned; every other handle on the
+	// file keeps SQLite's defaults.
+	moneyDBWriterCache := sqliteutil.CacheTuning{CacheSizeMiB: cfg.Storage.SQLiteWriterCacheMiB, MmapSizeMiB: cfg.Storage.SQLiteMmapMiB}
+	moneyDBReaderCache := sqliteutil.CacheTuning{CacheSizeMiB: cfg.Storage.SQLiteReaderCacheMiB, MmapSizeMiB: cfg.Storage.SQLiteMmapMiB}
+	reqLogStore, err := requestlog.OpenStoreWithManualWALCheckpointAndCache(cfg.Storage.DBPath, moneyDBWriterCache)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "requestlog: %v\n", err)
 		os.Exit(1)
@@ -314,7 +369,7 @@ func runCoordinator() (exitCode int) {
 	moneyCheckpointDB.SetMaxOpenConns(1)
 	moneyCheckpointDB.SetMaxIdleConns(1)
 	defer moneyCheckpointDB.Close()
-	routeSnapshotDB, err := sql.Open("sqlite", sqliteutil.WithManualWALCheckpointPragmas(cfg.Storage.DBPath))
+	routeSnapshotDB, err := sql.Open("sqlite", sqliteutil.WithCacheTuning(sqliteutil.WithManualWALCheckpointPragmas(cfg.Storage.DBPath), moneyDBReaderCache))
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "route snapshot sqlite: %v\n", err)
 		os.Exit(1)
@@ -436,14 +491,14 @@ func runCoordinator() (exitCode int) {
 	billingReadDB := reqLogStore.DB()
 	var billingReadStore *requestlog.Store
 	if dbPath := strings.TrimSpace(cfg.Storage.DBPath); dbPath != "" && dbPath != ":memory:" {
-		billingReadStore, err = requestlog.OpenStoreReadOnly(dbPath)
+		billingReadStore, err = requestlog.OpenStoreReadOnlyWithCache(dbPath, moneyDBReaderCache)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "billing read db: %v\n", err)
 			os.Exit(1)
 		}
 		billingReadDB = billingReadStore.DB()
-		billingReadDB.SetMaxOpenConns(4)
-		billingReadDB.SetMaxIdleConns(4)
+		billingReadDB.SetMaxOpenConns(billingReadSQLiteMaxOpenConns)
+		billingReadDB.SetMaxIdleConns(billingReadSQLiteMaxOpenConns)
 		defer billingReadStore.Close()
 		billingStore.SetReadDB(billingReadDB)
 	}
@@ -454,6 +509,8 @@ func runCoordinator() (exitCode int) {
 	}
 	defer closePayoutReadDB()
 	billingStore.SetSQLiteMetrics(metricsHandle)
+	billingStore.SetRoutedBillingObserver(metricsHandle)
+	billingStore.SetRoutedLateAdmitEnabled(cfg.RoutedBilling.LateAdmit.Enabled)
 	billingStore.SetPayoutsEnabled(cfg.Payout.Enabled)
 	billingStore.SetRouteSnapshotDB(routeSnapshotDB)
 	billingStore.SetRouteSnapshotJournalDB(routeSnapshotJournalDB)
@@ -477,7 +534,20 @@ func runCoordinator() (exitCode int) {
 	}
 	billingStore.SetForceCreditSettlementHoldSeconds(int64(cfg.Billing.ForceCreditSettlementHoldSeconds))
 	billingStore.SetMediaRateCard(cfg.Billing.MediaRateCard)
+	billingStore.SetUnlimitedPlanConfig(cfg.UnlimitedPlan)
+	billingStore.SetMemberTiersConfig(cfg.MemberTiers)
+	billingStore.SetFreeAccessConfig(cfg.FreeAccess)
+	if err := storeSellerLedgerPolicy(billingStore, cfg.SellerLedger, logger, "startup"); err != nil {
+		fmt.Fprintf(os.Stderr, "seller ledger policy init: %v\n", err)
+		os.Exit(1)
+	}
+	if err := seedSellerPartnerTracks(billingStore, cfg.SellerLedger, logger); err != nil {
+		fmt.Fprintf(os.Stderr, "seller ledger partner seed: %v\n", err)
+		os.Exit(1)
+	}
 	billingStore.SetVideoInputRateCard(cfg.Billing.VideoInputRateCard)
+	billingStore.SetHardwareClassProviderShares(cfg.Billing.HardwareClassProviderShares)
+	billingStore.SetLongContextPrefillTiers(cfg.Billing.LongContextPrefillTiers)
 	billingStore.SetEvidenceRetentionOptions(billing.EvidenceRetentionOptionsFromConfig(cfg.Billing.Retention, cfg.Settlement))
 	billingStore.SetLedgerRollupOptions(billing.LedgerRollupOptionsFromConfig(cfg.Billing.LedgerRollup, cfg.Billing.Retention, cfg.Settlement, cfg.Storage.RequestLogRetentionDays))
 	billingStore.SetRequestLogRetention(time.Duration(cfg.Storage.RequestLogRetentionDays) * 24 * time.Hour)
@@ -486,7 +556,11 @@ func runCoordinator() (exitCode int) {
 		fmt.Fprintf(os.Stderr, "billing ceiling-restatement flag init: %v\n", err)
 		os.Exit(1)
 	}
-	snapshotID, err := billingStore.InsertConfigSnapshot(context.Background(), cfg.Rewards, time.Now().UTC())
+	if err := buyer.ValidateRoutedRateCardAgainstFeeds(autotuneFeeds, cfg.Billing.RoutedRateCard, cfg.Rewards.RateCard); err != nil {
+		fmt.Fprintf(os.Stderr, "billing routed rate card: %v\n", err)
+		os.Exit(1)
+	}
+	snapshotID, err := billingStore.InsertConfigSnapshot(context.Background(), billing.EffectiveRewardsConfig(cfg.Rewards, cfg.Billing.RoutedRateCard), time.Now().UTC())
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "billing config snapshot: %v\n", err)
 		os.Exit(1)
@@ -565,6 +639,10 @@ func runCoordinator() (exitCode int) {
 	defer closeFlopDB()
 	moneySQLiteActivity := newMoneySQLiteActivity(time.Now())
 	startMoneySQLiteWALCheckpointer(shutdownCtx, moneyCheckpointDB, metricsHandle, logger, moneySQLiteActivity, cfg.Storage.DBPath)
+	// Compares prepaid_ledger_totals with the ledger sums it replaced and
+	// logs any drift (never fatal): 10 minutes after start, then daily.
+	go billingStore.RunPrepaidLedgerTotalsCheck(shutdownCtx, 10*time.Minute, 24*time.Hour)
+	go billingStore.RunRoutedChargeRollupMaintenance(shutdownCtx, 25*time.Millisecond, 10*time.Minute, 24*time.Hour)
 	startRouteSnapshotJournalWALCheckpointer(shutdownCtx, routeSnapshotJournalCheckpointDB, metricsHandle, logger, moneySQLiteActivity, routeSnapshotJournalDBPath(cfg.Storage.DBPath))
 	// SPEC-017 v0.1.8 Step 2 — rollup runner. Reads OLTP source
 	// tables via `statsPools.Rollup`, writes the seven
@@ -1230,6 +1308,7 @@ func runCoordinator() (exitCode int) {
 		buyer.WithRequestLog(reqLogStore),
 		buyer.WithFleetCache(fleetCacheStore, wsServer.DispatchConversationCachePurge),
 		buyer.WithBilling(billingStore, cfg.Rewards),
+		buyer.WithRoutedRateCard(cfg.Billing.RoutedRateCard),
 		buyer.WithSourceEvidence(sourceEvidenceStore),
 		buyer.WithBillingSnapshotID(snapshotID),
 		buyer.WithRateCardUSDPerMillionCredits(cfg.Stats.Rollup.UsdPerMillionCredits),
@@ -1256,6 +1335,9 @@ func runCoordinator() (exitCode int) {
 				logger.Warn().Err(previousErr).Str("event", "autotune_feed_sighup_reload").Msg("retained previous release feeds not loaded; its sessions keep the primary-row path only")
 			}
 			sets, errs := buyer.BuildArtifactIdentitySets(feeds, previous)
+			for _, rejected := range buyer.ContentRejectedCatalogArtifacts(feeds) {
+				logger.Warn().Str("event", "autotune_feed_sighup_reload").Str("artifact", rejected).Msg("catalog artifact denied at admission")
+			}
 			for _, err := range errs {
 				logger.Warn().Err(err).Str("event", "autotune_feed_sighup_reload").Msg("retained previous release identity set rejected")
 			}
@@ -1343,10 +1425,16 @@ func runCoordinator() (exitCode int) {
 	// because disabling it is one way to stop pool traffic before a rollback.
 	startPoolSettlementExpirySweeper(shutdownCtx, billingStore, moneySQLiteActivity, logger)
 	startRoutedHoldReaper(shutdownCtx, billingStore, moneySQLiteActivity, logger)
+	if billingStore != nil {
+		startSellerPromotionJob(shutdownCtx, billingStore, moneySQLiteActivity, logger)
+	}
 	startMediaHoldReaper(shutdownCtx, billingStore, moneySQLiteActivity, logger)
 	startProviderEarningsRollupRefresher(shutdownCtx, billingStore, moneySQLiteActivity, logger)
 	if privacyAuthority != nil {
 		buyerOpts = append(buyerOpts, buyer.WithPrivacyAuthority(privacyAuthority))
+	}
+	if bootGatewayPolicy != nil {
+		buyerOpts = append(buyerOpts, buyer.WithGatewayPolicy(bootGatewayPolicy))
 	}
 	buyerServer := buyer.NewServer(registry, logger, startedAt, buyerOpts...)
 	wsServer.SetCatalogMaterialRoutingGate(buyerServer.CatalogMaterialMissingUnderEnforce)
@@ -1360,7 +1448,16 @@ func runCoordinator() (exitCode int) {
 	// Split-port rigs must serve that path on the provider listener or the
 	// session fail-closes before the SPEC-047-R003 hold is visible.
 	providerMux.Handle("/v1/pool/check", buyerServer.Handler())
-	routedBillingHandler := newRoutedBillingHandler(&cfg, billingStore, buyerServer, logger)
+	sellerRuntime := resolveSellerPayoutRuntime(&cfg, logger.With().Str("subsystem", "routed_billing").Logger(), loadSellerTreasurySigner)
+	sellerWorkerDone := startSellerPayoutWorker(shutdownCtx, &cfg, billingStore, &sellerRuntime, logger)
+	routedBillingHandler, drainPacedRefusals := newRoutedBillingHandler(shutdownCtx, &cfg, billingStore, buyerServer, sellerRuntime, logger)
+	if drainPacedRefusals != nil {
+		defer func() {
+			drainCtx, drainCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			drainPacedRefusals(drainCtx)
+			drainCancel()
+		}()
+	}
 	if routedBillingHandler != nil {
 		providerMux.Handle(routedbilling.Prefix, withMoneySQLiteActivity(routedBillingHandler, moneySQLiteActivity))
 		providerMux.Handle(routedbilling.SellerLedgerPrefix, withMoneySQLiteActivity(routedBillingHandler, moneySQLiteActivity))
@@ -1483,6 +1580,8 @@ func runCoordinator() (exitCode int) {
 		Str("event", "spec005_v0_4_route_layer_flag_init").
 		Msg("quarantine force-void route-layer flag initialized")
 	providerMux.Handle("/admin/ledger/", billingHandler)
+	mountPlansAdmin(providerMux, &cfg, billingStore, logger)
+	mountPartnersAdmin(shutdownCtx, providerMux, &cfg, billingStore, logger)
 	if rewardsDB != nil {
 		providerMux.Handle("/admin/trust-promotion/", rewards.TrustPromotionMux(rewards.TrustAdminDeps{
 			DB:            rewardsDB,
@@ -1571,6 +1670,9 @@ func runCoordinator() (exitCode int) {
 		}
 		if err := genesis.InitSnapshotsTable(context.Background(), reqLogStore.DB()); err != nil {
 			logger.Warn().Err(err).Msg("genesis_leaderboard_snapshots table init failed")
+		}
+		if err := billing.EnsureGenesisCreditCacheTriggers(context.Background(), reqLogStore.DB()); err != nil {
+			logger.Warn().Err(err).Msg("genesis credit cache triggers init failed")
 		}
 		genesisService := genesis.NewService(genesis.Config{
 			ReadDB:      billingReadDB,
@@ -1777,13 +1879,15 @@ func runCoordinator() (exitCode int) {
 	}
 	buyerHandler = withReferralAdvocacy(buyerHandler, referralStatus, referralChallenge, referralVerify)
 	buyerHandler = withStakeAllowance(buyerHandler, setupStakeAllowance(shutdownCtx, &cfg, reqLogStore.DB(), rewardsDB, billingStore, logger))
-	buyerHandler = withPrepaid(shutdownCtx, buyerHandler, &cfg, billingStore, logger)
+	var prepaidService *prepaid.Service
+	buyerHandler, prepaidService = withPrepaid(shutdownCtx, buyerHandler, &cfg, billingStore, logger)
+	mountPromosAdmin(providerMux, &cfg, billingStore, prepaidService, logger)
 	buyerHandler = withActivity(buyerHandler, &cfg, billingReadDB, logger)
 	buyerHandler = withRoutedBilling(buyerHandler, routedBillingHandler)
 	buyerHandler = withMediaBilling(buyerHandler, mediaBillingHandler)
 	buyerHandler = withAffiliateAndPayoutAccount(buyerHandler, &cfg, reqLogStore.DB(), billingStore, registry, logger)
 	buyerHandler = withFlopCampaign(buyerHandler, &cfg, flopService, logger)
-	buyerHandler = withPlans(buyerHandler, &cfg, billingStore, logger)
+	buyerHandler = withPlans(buyerHandler, &cfg, billingStore, prepaidService, logger)
 	buyerHandler = withMoneySQLiteActivity(buyerHandler, moneySQLiteActivity)
 
 	providerHTTP := newHTTPServer(providerAddr, providerMux)
@@ -1895,6 +1999,7 @@ func runCoordinator() (exitCode int) {
 			}
 			logger.Info().Str("signal", sig.String()).Dur("timeout", timeout).Msg("coordinator shutdown requested")
 			stopBackground()
+			waitSellerPayoutWorker(sellerWorkerDone, timeout)
 			// Stop the payout runner BEFORE WS drain so any
 			// in-flight §4.3 cycle finishes cleanly and the lease
 			// is released (next process can re-acquire without
@@ -1912,6 +2017,9 @@ func runCoordinator() (exitCode int) {
 			}
 			if err := shutdownHTTPServer(ctx, providerHTTP, "provider", logger); err != nil {
 				exitCode = 1
+			}
+			if drainPacedRefusals != nil {
+				drainPacedRefusals(ctx)
 			}
 			wsServer.CloseAllProviderSessions("coordinator shutdown")
 			wsServer.WaitProviderConnections(2 * time.Second)
@@ -2298,6 +2406,10 @@ const (
 	moneySQLiteCheckpointBusyTimeout = 100 * time.Millisecond
 	settlementStartupScanTimeout     = 30 * time.Second
 	routeSnapshotSQLiteMaxOpenConns  = 4
+	// billingReadSQLiteMaxOpenConns sizes the read-only billing pool. Its sum
+	// with routeSnapshotSQLiteMaxOpenConns must equal
+	// config.SQLiteMoneyDBTunedPoolConns (SPEC-002 FR-O5 cache budget).
+	billingReadSQLiteMaxOpenConns = 4
 	// SQLite has one writer. Keep the pre-dispatch journal on one connection so
 	// concurrent buyer requests queue in database/sql instead of competing for
 	// the writer lock until their route-snapshot deadlines expire. The primary
@@ -2507,6 +2619,35 @@ func newMoneySQLiteRollupGate(idle moneySQLiteIdleTracker) *moneySQLiteRollupGat
 	return &moneySQLiteRollupGate{idle: idle}
 }
 
+// moneySQLiteRollupFreshnessMaxDeferral caps how long the rollup gate may
+// defer a job whose public endpoint has a 120s stale budget (SPEC-017 §9.5:
+// overview and routability 503 past 120s; the timeseries components share
+// that shape). The shared 2-minute deferral let the gate hold these jobs
+// until the row was already 120-150s old, and the tick itself takes several
+// seconds, so /v1/stats/overview served stats_stale 503s on every cycle
+// under steady buyer traffic. With 30s ticks a 45s cap runs the
+// job at most 60s after its last run, so the row stays well inside budget
+// even with a slow tick.
+const moneySQLiteRollupFreshnessMaxDeferral = 45 * time.Second
+
+// The keys are the rollup runner's own job-name constants, so a renamed job
+// cannot silently fall back to the 2-minute deferral. These jobs read and
+// write the Postgres stats pool only; they never touch money SQLite.
+var moneySQLiteRollupFreshnessJobs = map[string]struct{}{
+	statsrollup.JobOverview:      {},
+	statsrollup.JobRoutability:   {},
+	statsrollup.JobTimeseriesRpm: {},
+	statsrollup.JobTimeseriesTpm: {},
+}
+
+// rollupJobMaxDeferral returns the deferral cap for job.
+func rollupJobMaxDeferral(job string) time.Duration {
+	if _, ok := moneySQLiteRollupFreshnessJobs[job]; ok {
+		return moneySQLiteRollupFreshnessMaxDeferral
+	}
+	return moneySQLiteMaintenanceMaxDeferral
+}
+
 func (g *moneySQLiteRollupGate) ShouldYield(job string, now time.Time) bool {
 	if g == nil {
 		return false
@@ -2514,12 +2655,19 @@ func (g *moneySQLiteRollupGate) ShouldYield(job string, now time.Time) bool {
 	if job == "" {
 		job = "unknown"
 	}
-	value, _ := g.attempts.LoadOrStore(job, newMoneySQLiteMaintenanceAttemptState(now))
+	initial := newMoneySQLiteMaintenanceAttemptState(now)
+	if _, freshness := moneySQLiteRollupFreshnessJobs[job]; freshness {
+		// A freshness job's first tick after start never yields: the row
+		// in Postgres is as old as the downtime, so deferring it would
+		// serve 503s right after every coordinator restart.
+		initial = &moneySQLiteMaintenanceAttemptState{}
+	}
+	value, _ := g.attempts.LoadOrStore(job, initial)
 	attempts, ok := value.(*moneySQLiteMaintenanceAttemptState)
 	if !ok {
 		return false
 	}
-	if shouldYieldMoneySQLiteMaintenance(g.idle, moneySQLiteMaintenanceMinIdle, attempts, moneySQLiteMaintenanceMaxDeferral, now) {
+	if shouldYieldMoneySQLiteMaintenance(g.idle, moneySQLiteMaintenanceMinIdle, attempts, rollupJobMaxDeferral(job), now) {
 		return true
 	}
 	attempts.MarkAttempt(now)
@@ -4235,33 +4383,7 @@ func loadPayoutSigner(cfg config.PayoutConfig, logger zerolog.Logger) (payout.Si
 // or from the MACPROVIDER_PAYOUT_WALLET_KEK env var (hex-encoded).
 // Returns exactly 32 bytes or an error.
 func resolvePayoutKEK() ([]byte, error) {
-	credDir := os.Getenv("CREDENTIALS_DIRECTORY")
-	if credDir != "" {
-		candidate := filepath.Join(credDir, "payout-wallet-kek")
-		if buf, err := os.ReadFile(candidate); err == nil {
-			// Accept both raw bytes (32 bytes) and hex (64 chars).
-			trimmed := strings.TrimSpace(string(buf))
-			if len(buf) == 32 {
-				return buf, nil
-			}
-			if decoded, decErr := hexDecode(trimmed); decErr == nil && len(decoded) == 32 {
-				return decoded, nil
-			}
-			return nil, fmt.Errorf("payout KEK at %s: unexpected format (want 32 bytes or 64 hex chars)", candidate)
-		}
-	}
-	envHex := os.Getenv("MACPROVIDER_PAYOUT_WALLET_KEK")
-	if envHex == "" {
-		return nil, fmt.Errorf("payout KEK not found: set systemd LoadCredential=payout-wallet-kek OR env MACPROVIDER_PAYOUT_WALLET_KEK (hex)")
-	}
-	decoded, err := hexDecode(strings.TrimSpace(envHex))
-	if err != nil {
-		return nil, fmt.Errorf("MACPROVIDER_PAYOUT_WALLET_KEK hex decode: %w", err)
-	}
-	if len(decoded) != 32 {
-		return nil, fmt.Errorf("MACPROVIDER_PAYOUT_WALLET_KEK must decode to 32 bytes (got %d)", len(decoded))
-	}
-	return decoded, nil
+	return resolveKEK("payout-wallet-kek", "MACPROVIDER_PAYOUT_WALLET_KEK", "payout")
 }
 
 // hexDecode is the local shim for the signer-loading path.
@@ -4801,7 +4923,10 @@ func tier2CatalogIdentity(c *tier2.Catalog) (catalogID, sha string) {
 }
 
 func validateAutotuneRuntimeEconomics(feeds buyer.AutotuneFeeds, cfg config.Config) error {
-	return buyer.ValidateRuntimeRateCardParity(feeds, cfg.Rewards, cfg.Stats.Rollup.UsdPerMillionCredits)
+	if err := buyer.ValidateRuntimeRateCardParity(feeds, cfg.Rewards, cfg.Stats.Rollup.UsdPerMillionCredits); err != nil {
+		return err
+	}
+	return buyer.ValidateRoutedRateCardAgainstFeeds(feeds, cfg.Billing.RoutedRateCard, cfg.Rewards.RateCard)
 }
 
 func candidateAutotuneFeedsForRuntimeParity(buyerServer *buyer.Server, haveReloadedAutotune bool, reloadedAutotuneFeeds buyer.AutotuneFeeds) buyer.AutotuneFeeds {
@@ -4983,7 +5108,7 @@ func reloadCoordinatorConfig(configPath, configOverlay string, startupTier2 conf
 		return
 	}
 	warnDeprecatedCompatibilityFields(logger, cfg.Coordinator.CompatibilitySet)
-	compatibilityReload, err := wsServer.BeginCompatibilitySetPolicyReload(cfg.Coordinator.CompatibilitySet)
+	compatibilityReload, err := wsServer.BeginCompatibilitySetPoliciesReload(cfg.Coordinator.CompatibilitySet, cfg.Coordinator.CompatibilitySetsByRuntimeTarget)
 	if err != nil {
 		logger.Error().Err(err).Msg("compatibility_set config reload rejected")
 		return
@@ -5023,6 +5148,15 @@ func reloadCoordinatorConfig(configPath, configOverlay string, startupTier2 conf
 	billingSnapshotCommitted := false
 	var billingSnapshotID int64
 	if len(billingStores) > 0 && billingStores[0] != nil {
+		if err := buyer.ValidateRoutedRateCardAgainstFeeds(
+			candidateAutotuneFeedsForRuntimeParity(buyerServer, haveReloadedAutotune, reloadedAutotuneFeeds),
+			cfg.Billing.RoutedRateCard,
+			cfg.Rewards.RateCard,
+		); err != nil {
+			logger.Error().Err(err).Msg("routed rate card reload rejected")
+			wsServer.DiscardStagedRelease()
+			return
+		}
 		// R3 fix (ARCH-H1): snapshot + flag-change audit + in-memory
 		// publish are now ONE atomic operation in
 		// billing.Store.ReloadBillingConfig. If COMMIT fails, the
@@ -5032,7 +5166,7 @@ func reloadCoordinatorConfig(configPath, configOverlay string, startupTier2 conf
 		// in-memory configs that depend on the snapshot id.
 		snapshotID, err := reloadBillingConfigV05(billingStores[0],
 			context.Background(),
-			cfg.Rewards,
+			billing.EffectiveRewardsConfig(cfg.Rewards, cfg.Billing.RoutedRateCard),
 			cfg.Billing.QuarantineResolutionForceVoidEnabled,
 			cfg.Billing.QuarantineResolutionForceCreditEnabled,
 			int64(cfg.Billing.ForceCreditSettlementHoldSeconds),
@@ -5057,7 +5191,18 @@ func reloadCoordinatorConfig(configPath, configOverlay string, startupTier2 conf
 		billingSnapshotCommitted, billingSnapshotID = true, snapshotID
 		billingStores[0].SetSettlementConfig(cfg.Settlement)
 		billingStores[0].SetMediaRateCard(cfg.Billing.MediaRateCard)
+		billingStores[0].SetUnlimitedPlanConfig(cfg.UnlimitedPlan)
+		billingStores[0].SetMemberTiersConfig(cfg.MemberTiers)
+		billingStores[0].SetFreeAccessConfig(cfg.FreeAccess)
+		if err := seedSellerPartnerTracks(billingStores[0], cfg.SellerLedger, logger); err != nil {
+			logger.Error().Err(err).Msg("SIGHUP: seller partner seed not applied")
+		}
+		if err := storeSellerLedgerPolicy(billingStores[0], cfg.SellerLedger, logger, "sighup"); err != nil {
+			logger.Error().Err(err).Msg("SIGHUP: seller ledger policy not stored; the previous policy stays in force")
+		}
 		billingStores[0].SetVideoInputRateCard(cfg.Billing.VideoInputRateCard)
+		billingStores[0].SetHardwareClassProviderShares(cfg.Billing.HardwareClassProviderShares)
+		billingStores[0].SetLongContextPrefillTiers(cfg.Billing.LongContextPrefillTiers)
 		billingStores[0].SetEvidenceRetentionOptions(billing.EvidenceRetentionOptionsFromConfig(cfg.Billing.Retention, cfg.Settlement))
 		billingStores[0].SetLedgerRollupOptions(billing.LedgerRollupOptionsFromConfig(cfg.Billing.LedgerRollup, cfg.Billing.Retention, cfg.Settlement, cfg.Storage.RequestLogRetentionDays))
 		if err := billingStores[0].SetCeilingRestatementEnabled(context.Background(), cfg.Billing.CeilingRestatementEnabled, "sighup"); err != nil {
@@ -5095,7 +5240,7 @@ func reloadCoordinatorConfig(configPath, configOverlay string, startupTier2 conf
 		stageNativeMTPCanaryBank()
 		wsServer.SetAutotuneCatalog(reloadedAutotuneCatalog, reloadedAutotuneCompatible...)
 		if billingSnapshotCommitted {
-			buyerServer.PublishEconomics(cfg.Rewards, billingSnapshotID, cfg.Stats.Rollup.UsdPerMillionCredits, &reloadedAutotuneFeeds)
+			buyerServer.PublishEconomicsWithRouted(cfg.Rewards, cfg.Billing.RoutedRateCard, billingSnapshotID, cfg.Stats.Rollup.UsdPerMillionCredits, &reloadedAutotuneFeeds)
 		} else {
 			buyerServer.SetAutotuneFeeds(reloadedAutotuneFeeds)
 		}
@@ -5109,7 +5254,7 @@ func reloadCoordinatorConfig(configPath, configOverlay string, startupTier2 conf
 			Str("event", "autotune_feed_sighup_reload").
 			Msg("autotune signed feed reloaded without restart")
 	} else if billingSnapshotCommitted {
-		buyerServer.PublishEconomics(cfg.Rewards, billingSnapshotID, cfg.Stats.Rollup.UsdPerMillionCredits, nil)
+		buyerServer.PublishEconomicsWithRouted(cfg.Rewards, cfg.Billing.RoutedRateCard, billingSnapshotID, cfg.Stats.Rollup.UsdPerMillionCredits, nil)
 	}
 	// Store the recommendation while Begin still holds compatibilitySetMu,
 	// before Publish swaps the policy and unlocks. An ack blocked on that
@@ -5184,6 +5329,7 @@ func reloadCoordinatorConfig(configPath, configOverlay string, startupTier2 conf
 			Str("event", "buyer_ux_conformance_reload").
 			Msg("routing.buyer_ux_conformance_path reload: conformance records changed")
 	}
+	reloadGatewayPolicyOnBuyerServer(cfg.GatewayPolicy, buyerServer, logger)
 	if buyerChanged, wsChanged := buyerServer.SetMinProviderThroughputTPS(cfg.Routing.MinProviderThroughputTPS), wsServer.SetMinProviderThroughputTPS(cfg.Routing.MinProviderThroughputTPS); buyerChanged || wsChanged {
 		logger.Info().
 			Float64("min_provider_throughput_tps", cfg.Routing.MinProviderThroughputTPS).
@@ -5511,4 +5657,78 @@ func intakeObserverFor(a *intake.Aggregator) buyer.IntakeObserver {
 		return nil
 	}
 	return a
+}
+
+func reloadGatewayPolicyOnBuyerServer(cfg config.GatewayPolicyConfig, buyerServer *buyer.Server, logger zerolog.Logger) {
+	if buyerServer == nil {
+		return
+	}
+	prev := buyerServer.CurrentGatewayPolicy()
+	if strings.TrimSpace(cfg.Path) == "" {
+		if prev != nil {
+			logger.Warn().Msg("gateway_policy.path cleared on reload; keeping live snapshot")
+		}
+		return
+	}
+	keyring, err := cfg.Keyring()
+	if err != nil {
+		logger.Error().Err(err).Msg("gateway_policy config reload rejected; keeping prior policy")
+		return
+	}
+	next, err := buyer.LoadAndVerifyGatewayPolicy(cfg.Path, cfg.SignaturePath, keyring, prev, time.Now().UTC())
+	if err != nil {
+		logger.Error().Err(err).Msg("gateway_policy config reload rejected; keeping prior policy")
+		return
+	}
+	if prev != nil &&
+		next.Version == prev.Version &&
+		next.SHA256 == prev.SHA256 &&
+		next.KeyID == prev.KeyID &&
+		next.SignatureBase64 == prev.SignatureBase64 {
+		return
+	}
+	buyerServer.SetGatewayPolicy(next)
+	logger.Info().
+		Int64("gateway_policy_version", next.Version).
+		Str("gateway_policy_sha256", next.SHA256).
+		Str("gateway_policy_key_id", next.KeyID).
+		Str("event", "gateway_policy_sighup_reload").
+		Msg("gateway_policy signed runtime policy reloaded without restart")
+}
+
+// validateBootPostStorageChecks repeats, for --validate-boot, the boot checks
+// that a real start runs after opening storage but that depend only on the
+// config and the loaded feeds. A real start still runs each of them in place.
+func validateBootPostStorageChecks(cfg config.Config, feeds buyer.AutotuneFeeds, haveCatalog bool) error {
+	if err := buyer.ValidateRoutedRateCardAgainstFeeds(feeds, cfg.Billing.RoutedRateCard, cfg.Rewards.RateCard); err != nil {
+		return fmt.Errorf("billing routed rate card: %w", err)
+	}
+	if haveCatalog {
+		if _, err := cfg.AutotuneFeeds.ProviderAdmissionBridgeDeadlineTime(); err != nil {
+			return fmt.Errorf("parse provider catalog admission bridge deadline: %w", err)
+		}
+	}
+	if cfg.ProofOfWeights.RequireAutotuneHelloGate && !haveCatalog {
+		return fmt.Errorf("proof_of_weights.require_autotune_hello_gate requires autotune candidate catalog feeds")
+	}
+	if cfg.ProofOfWeights.TelemetryDrift.Enabled {
+		if !haveCatalog {
+			return fmt.Errorf("proof_of_weights.telemetry_drift.enabled requires autotune candidate catalog feeds")
+		}
+		if _, err := pow.TelemetryDriftConfigFrom(
+			true,
+			cfg.ProofOfWeights.TelemetryDrift.TPSRatioThreshold,
+			cfg.ProofOfWeights.TelemetryDrift.TPSMinAbsolute,
+			cfg.ProofOfWeights.TelemetryDrift.TPSMinRequestsWindow,
+			cfg.ProofOfWeights.TelemetryDrift.HashAlertOnStatus,
+			cfg.ProofOfWeights.TelemetryDrift.HashAlertOnArtifactDrift,
+			cfg.ProofOfWeights.TelemetryDrift.OPoIPassRateWindow,
+			cfg.ProofOfWeights.TelemetryDrift.OPoIPassRateThreshold,
+			cfg.ProofOfWeights.TelemetryDrift.AlertCooldownSeconds,
+			cfg.ProofOfWeights.TelemetryDrift.QuarantineMissingBenchmark,
+		); err != nil {
+			return fmt.Errorf("proof_of_weights.telemetry_drift config invalid: %w", err)
+		}
+	}
+	return nil
 }

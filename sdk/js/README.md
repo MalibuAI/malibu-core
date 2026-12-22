@@ -23,7 +23,7 @@ const client = new OpenAI({
 });
 
 const response = await client.chat.completions.create({
-  model: "deepseek-v4.1-flash-uncensored-tee",
+  model: "deepseek-v4.1-flash-1214-uncensored-tee",
   messages: [{ role: "user", content: "Summarize confidential computing in two sentences." }],
 });
 console.log(response.choices[0]?.message.content);
@@ -55,7 +55,7 @@ const client = new Anthropic({
 });
 
 const message = await client.messages.create({
-  model: "deepseek-v4.1-flash-uncensored-tee",
+  model: "deepseek-v4.1-flash-1214-uncensored-tee",
   max_tokens: 256,
   messages: [{ role: "user", content: "Hello from an encrypted channel." }],
 });
@@ -71,6 +71,43 @@ const openai = await createOpenAI({ apiKey: process.env.MALIBU_API_KEY });
 const anthropic = await createAnthropic({ apiKey: process.env.MALIBU_API_KEY });
 ```
 
+## Local proxy for coding agents (`malibu proxy`)
+
+Tools that only speak plain OpenAI or Anthropic HTTP (Claude Code, Cline, OpenCode and other OpenAI-compatible agents) can send their requests encrypted to Malibu's attested TEE router through a local proxy:
+
+```bash
+export MALIBU_API_KEY=...   # or put the key in ~/.config/malibu/api_key (chmod 600; honours $XDG_CONFIG_HOME)
+npx @malibu-ai/sdk proxy    # listens on http://127.0.0.1:8473
+```
+
+Claude Code (point every model slot at a TEE model, so no request falls back to a model the proxy refuses):
+
+```bash
+M=deepseek-v4.1-flash-1214-uncensored-tee
+ANTHROPIC_BASE_URL=http://127.0.0.1:8473 ANTHROPIC_AUTH_TOKEN=unused \
+ANTHROPIC_MODEL=$M ANTHROPIC_SMALL_FAST_MODEL=$M ANTHROPIC_DEFAULT_HAIKU_MODEL=$M \
+ANTHROPIC_DEFAULT_SONNET_MODEL=$M ANTHROPIC_DEFAULT_OPUS_MODEL=$M claude
+```
+
+OpenAI-compatible tools: base URL `http://127.0.0.1:8473/v1`, any API key when the proxy has one configured, and a TEE model.
+
+What the proxy does:
+
+- Before it uses a model's key, it fetches that model's keys and TDX attestation (`?model=`) and verifies them itself, by default with `MALIBU_TEE_APP_IDENTITY` (`--hardware-only` checks only that the key is held by genuine TDX hardware, not that the machine runs Malibu's code). It refuses to start if the default route does not verify.
+- It seals every `POST /v1/chat/completions` body with RFC 9458 EHBP and decrypts the reply, streaming included. `POST /v1/messages` (Anthropic) is converted to chat completions on your machine, then sealed; the reply is converted back, including streaming events, tool use and thinking. Non-streaming replies are authenticated in full before they are returned; a streaming frame that fails to authenticate drops the connection.
+- It never sends a prompt unsealed. Models without an attested TEE route and unknown paths are refused locally, and `/v1/messages/count_tokens` is answered locally with an estimate. `GET /v1/models` (no prompt) is relayed over TLS.
+- Every response carries `X-Malibu-Proxy`, for example `v=1; ehbp=rfc9458; attestation=client-verified; identity=app; response=sealed`:
+  - `attestation=client-verified` means the proxy itself verified the route's quote; `identity=app` (Malibu's app identity pinned), `hardware` (`--hardware-only`) or `custom` says against what.
+  - `response=sealed` means the reply carried an EHBP response nonce (streams are authenticated frame by frame as they arrive); `plaintext-error` marks a gateway error that was not sealed; `local` marks a reply the proxy wrote itself (refusals, `count_tokens`, `/healthz`), and `/v1/models` is marked `ehbp=none; attestation=none`.
+  - `converted=anthropic-messages` marks a converted Anthropic request.
+  - The gateway's own `X-Malibu-TEE` header is passed through unchanged; ignore keys and values you do not recognise.
+- It binds to `127.0.0.1` or `::1` only, refuses requests that carry `Origin` or `Sec-Fetch-Site` (web pages, including browser-based clients) and requests whose `Host` is not this loopback address (DNS rebinding), and logs one line per request (method, route, model, status, time), never bodies, prompts or keys.
+- With `MALIBU_API_KEY` or the key file set, that key replaces whatever credential the client sends, and any local process or user on the machine that can reach the port can spend it. Without one, only a Malibu key (`mp_...`) sent by the client is forwarded; other credentials are refused locally and never leave the machine.
+
+What it does not prove: the TDX quote covers the TEE router that decrypts the request. The router's onward connection to the model server is TLS and is not measured, and Intel TCB level and revocation are not checked offline (`tcbStatus` is `not_evaluated`).
+
+Cursor reportedly sends custom-base-URL requests from its own servers rather than from your machine, so it would not reach a proxy on `127.0.0.1`.
+
 ## Terminal Proof Card (`malibu verify`)
 
 Run a live cryptographic verification card directly from your terminal (works standalone via `npx` or installed globally/locally):
@@ -83,10 +120,13 @@ malibu verify
 # Machine-readable JSON output (exits 0 if valid, 1 if failed):
 malibu verify --json
 
+# Require Malibu's app identity (image + app-id + KMS; stays valid across Malibu releases):
+malibu verify --require-app-identity
+
 # Pin a reviewed compose_hash, RTMR3 release, or Malibu's published CVM image pins:
 malibu verify --require-image-pins --expected-compose-hash <64-hex> --expected-rtmr3 <96-hex>
 
-# Include read-only balance + latest ZDR-safe request summary (key read from env only):
+# Include read-only balance, latest completed request and its receipt status (key read from env only):
 MALIBU_API_KEY="mlbu_..." malibu verify
 ```
 
@@ -94,7 +134,14 @@ What `malibu verify` checks locally:
 - Intel TDX DCAP ECDSA-P256 quote signature, `TD_QE` identity, PCK certificate chain to the pinned Intel SGX Root CA, non-debug/non-migratable TD policy, `report_data` binding to `SHA256(ohttp-keys)`, and `ram_only_key: true`.
 - Full SHA-384 `event_log` replay into all four quote registers (`RTMR0`–`RTMR3`) and cryptographic verification of the dstack v3 `compose-hash` event digest (`SHA384(uint32LE(event_type) || ":" || event || ":" || payload)`).
 - By default, `malibu verify` verifies genuine Intel TDX hardware, non-debug TD policy, key binding, and RTMR0–3 event-log replay (rendering `[HW VERIFIED]` and `Identity: hardware-only`) while reporting `imagePinsMatched` without failing on mismatch so CVM OS image upgrades do not break older CLI installations. Pass `--require-image-pins --expected-rtmr3 <96-hex>` (or pin all 5 registers via `attestationPolicy`) for full code-identity pinning (`codeIdentityPinned: true`, `[VERIFIED]`).
-- Optional balance + latest ZDR-safe activity metadata when `MALIBU_API_KEY` is set (only queried after TEE verification passes; the key is never printed).
+- Optional balance, latest completed request (last 24 hours: model, speed, exact charge) and its receipt status when `MALIBU_API_KEY` is set (only queried after TEE verification passes; the key is never printed).
+
+The receipt line repeats what Malibu recorded in `GET /v1/receipts/{request_id}`. It is not a local signature check: that route returns metadata, not the signed envelope, so `account.receipt.signatureVerifiedLocally` is always `false`.
+
+- `provider-signed`: Malibu settled the request on a valid receipt signed by the provider that served it. You cannot retrieve that settlement receipt.
+- `unsigned`: Malibu's gateway metered the request (router-only models and media jobs). No provider receipt exists.
+- `no settled receipt (<outcome>)`: an attempt is recorded but did not settle on a receipt, for example `pending`.
+- `no provider receipt recorded`: nothing is recorded yet, or the request moved from the provider network to a gateway-metered backend.
 
 Programmatic API (also reusable by plugins such as `@malibu-ai/pi-provider`'s `/malibu-proof`):
 
@@ -129,6 +176,18 @@ const fetch = createMalibuFetch({
 ```
 
 The current RTMR3 is shown on https://malibu.tech/verify and in `malibu-verify tee --json` ([MalibuAI/malibu-core](https://github.com/MalibuAI/malibu-core), `verify/`). To tie it to reviewed source, check the deployment's `app_compose.json` with `deploy/tee/verify_app_compose.py` (see `deploy/tee/README.md`). It changes with each release, so re-pin when Malibu deploys.
+
+### App identity (survives Malibu releases)
+
+`MALIBU_TEE_APP_IDENTITY` pins the image registers (MRTD, RTMR0-2) plus the dstack `app-id` and KMS `key-provider` id read from the replayed RTMR3 event log, and sets `requireAppIdentity`. Each event must appear exactly once in RTMR3, and its digest must match its payload. `appIdentityPinned` is then `true`.
+
+```ts
+import { MALIBU_TEE_APP_IDENTITY, createMalibuFetch } from "@malibu-ai/sdk";
+
+const fetch = createMalibuFetch({ attestationPolicy: MALIBU_TEE_APP_IDENTITY });
+```
+
+It proves the endpoint is a CVM of Malibu's app, on the reference dstack image, configured to take its keys from the pinned KMS (this rests on assumptions about the dstack image and the KMS, listed in APP-IDENTITY.md). It does not pin which Malibu release runs: that is whichever `compose_hash` the app's owner has authorized in that KMS, so `codeIdentityPinned` stays `false`. Add `expectedRtmr3` (or `expectedComposeHash` in `verifyMalibuProof`) for exact code identity. A dstack OS image upgrade changes MRTD and RTMR0-2, so this preset is opt-in. The rule and the reference values are in [`sdk/reference/`](../reference/APP-IDENTITY.md).
 
 An empty string is a malformed pin and fails verification; leave a field unset instead. `expectedConfinementHash` pins are checked against `report_data[32:64]`, which the guest supplies, so they never count toward code identity.
 

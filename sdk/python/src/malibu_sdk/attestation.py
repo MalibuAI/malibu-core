@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import datetime
 import hashlib
 import hmac
@@ -20,8 +21,10 @@ from .dcap import (
     verify_dcap_quote,
 )
 from .errors import MalibuEHBPError
+from .event_log import verify_event_log
 
 __all__ = [
+    "MALIBU_TEE_APP_IDENTITY",
     "MALIBU_TEE_IMAGE_PINS",
     "AttestationPolicy",
     "AttestationVerificationResult",
@@ -40,6 +43,8 @@ __all__ = [
 MAX_ATTESTATION_BYTES = 512 * 1024
 TCB_STATUS_NOT_EVALUATED = "not_evaluated"
 _HEX_RE = re.compile(r"^[0-9a-f]+$")
+_APP_ID_PIN_RE = re.compile(r"[0-9a-f]{40}")
+_KEY_PROVIDER_PIN_RE = re.compile(r"(?:[0-9a-f]{2})+")
 
 
 def _hex_to_bytes(val: Any) -> bytes | None:
@@ -68,6 +73,15 @@ class AttestationPolicy:
     expected_rtmr: tuple[str | None, ...] | list[str | None] | None = None
     require_measurement_pins: bool = False
     now: datetime.datetime | None = None
+    # Expected 40-hex dstack app-id, read from the replayed RTMR3 event log
+    # (sdk/reference/APP-IDENTITY.md). Pinned together with
+    # expected_key_provider_id and the image registers (expected_mrtd,
+    # expected_rtmr0-2) it gives app_identity_pinned, which survives Malibu releases.
+    expected_app_id: str | None = None
+    # Expected KMS key-provider id (lowercase hex) from the RTMR3 key-provider event.
+    expected_key_provider_id: str | None = None
+    # When True, fail closed unless app_identity_pinned (use MALIBU_TEE_APP_IDENTITY).
+    require_app_identity: bool = False
 
 
 # Malibu's published MRTD and RTMR0-2 for the production gateway, as listed on
@@ -82,6 +96,21 @@ MALIBU_TEE_IMAGE_PINS = AttestationPolicy(
     expected_rtmr0="68102e7b524af310f7b7d426ce75481e36c40f5d513a9009c046e9d37e31551f0134d954b496a3357fd61d03f07ffe96",
     expected_rtmr1="21d36d7a206505748362d8d6621add7d1ffd286f9f0621a9186f78f4cf83d7534453349f8ba88e4855e43c083628c33a",
     expected_rtmr2="d234c5ee806a40c0290470f72eba805ef56d002a03b671b663370d9567a4fde7e0e9b16860a12bf4c5bbafa75f5a85a6",
+)
+
+# Malibu's app identity for the production gateway: the image registers plus the
+# app-id and KMS key-provider id from the replayed RTMR3 event log, with
+# require_app_identity. Unlike an RTMR3 pin it stays valid across Malibu
+# releases; a dstack OS image upgrade still changes the image registers.
+# Values: sdk/reference/malibu-tee-reference.json. Opt-in.
+MALIBU_TEE_APP_IDENTITY = dataclasses.replace(
+    MALIBU_TEE_IMAGE_PINS,
+    expected_app_id="703a48245c795bc4648772e2252fa3de31167a06",
+    expected_key_provider_id=(
+        "3059301306072a8648ce3d020106082a8648ce3d03010703420004e8e325a477b0bf22800dc927a46c68638938d283fe73d1f9"
+        "028eeac7028193f3470122193875f598b7addc503e534712ab437b4120776bbac32ddf8897f844ee"
+    ),
+    require_app_identity=True,
 )
 
 
@@ -102,6 +131,13 @@ class AttestationVerificationResult:
     tcb_status: str
     measurements: TDXMeasurements | None
     reasons: tuple[str, ...]
+    # True when the image registers, app-id and key-provider id were all pinned
+    # and matched the DCAP-verified quote and its replayed event log.
+    app_identity_pinned: bool = False
+    # App-id from the replayed event log ("" unless app identity was requested and verified).
+    app_id: str = ""
+    # KMS key-provider id from the replayed event log ("" unless requested and verified).
+    key_provider_id: str = ""
 
 
 _STRING_FIELDS = (
@@ -206,6 +242,7 @@ def verify_attestation_bundle(
     pck_root_sha256 = ""
     measurements: TDXMeasurements | None = None
     matched_pin_count = 0
+    matched_image_fields: set[str] = set()
 
     if not ohttp_keys_bytes:
         reasons.append("ohttp-keys payload is empty")
@@ -288,12 +325,62 @@ def verify_attestation_bundle(
             reasons.append(f"{field_name} does not match DCAP-verified TDX quote measurement")
         else:
             matched_pin_count += 1
+            if field_name != "rtmr3":
+                matched_image_fields.add(field_name)
 
     # Code identity needs every register: MRTD and RTMR0-2 measure the shared CVM image,
     # RTMR3 the application (same rule as the Go verifier).
     code_identity_pinned = quote_signature_verified and matched_pin_count == len(pin_checks)
     if pol.require_measurement_pins and not code_identity_pinned:
         reasons.append("require_measurement_pins is enabled but MRTD and RTMR0-3 are not all pinned and matched")
+
+    # App identity (sdk/reference/APP-IDENTITY.md): image registers + replayed
+    # RTMR3 app-id and key-provider events. The event log is replayed only when
+    # app identity is requested, so other policies are unaffected by it.
+    app_identity_pinned = False
+    app_id = ""
+    key_provider_id = ""
+    want_app_id = pol.expected_app_id
+    want_key_provider = pol.expected_key_provider_id
+    if want_app_id is not None or want_key_provider is not None or pol.require_app_identity:
+        app_id_ok = want_app_id is None or (
+            isinstance(want_app_id, str) and _APP_ID_PIN_RE.fullmatch(want_app_id) is not None
+        )
+        key_provider_ok = want_key_provider is None or (
+            isinstance(want_key_provider, str) and _KEY_PROVIDER_PIN_RE.fullmatch(want_key_provider) is not None
+        )
+        if not app_id_ok:
+            reasons.append("expected_app_id must be 40 lowercase hex characters")
+        if not key_provider_ok:
+            reasons.append("expected_key_provider_id must be lowercase hex")
+        if not quote_signature_verified or measurements is None:
+            reasons.append("app identity requires a DCAP-verified TDX quote bound to the served key")
+        elif app_id_ok and key_provider_ok:
+            ev = verify_event_log(bundle.get("event_log"), measurements)
+            app_id = ev.app_id
+            key_provider_id = ev.key_provider_id
+            app_id_match = want_app_id is not None and hmac.compare_digest(
+                want_app_id.encode("utf-8"), ev.app_id.encode("utf-8")
+            )
+            key_provider_match = want_key_provider is not None and hmac.compare_digest(
+                want_key_provider.encode("utf-8"), ev.key_provider_id.encode("utf-8")
+            )
+            if not ev.app_identity_events_verified:
+                reasons.extend(ev.app_identity_reasons)
+            else:
+                if want_app_id is not None and not app_id_match:
+                    reasons.append("event_log app-id does not match expected_app_id")
+                if want_key_provider is not None and not key_provider_match:
+                    reasons.append("event_log key-provider id does not match expected_key_provider_id")
+            image_pinned = all(f in matched_image_fields for f in ("mrtd", "rtmr0", "rtmr1", "rtmr2"))
+            app_identity_pinned = (
+                image_pinned and ev.app_identity_events_verified and app_id_match and key_provider_match
+            )
+        if pol.require_app_identity and not app_identity_pinned:
+            reasons.append(
+                "require_app_identity is enabled but MRTD, RTMR0-2, app-id and key-provider id are not all "
+                "pinned and matched"
+            )
 
     return AttestationVerificationResult(
         valid=len(reasons) == 0 and quote_signature_verified,
@@ -311,4 +398,7 @@ def verify_attestation_bundle(
         tcb_status=TCB_STATUS_NOT_EVALUATED if quote_signature_verified else "",
         measurements=measurements,
         reasons=tuple(reasons),
+        app_identity_pinned=app_identity_pinned,
+        app_id=app_id,
+        key_provider_id=key_provider_id,
     )

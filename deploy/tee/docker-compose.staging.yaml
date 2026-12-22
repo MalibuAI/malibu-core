@@ -90,8 +90,13 @@ x-malibu-templates:
       base_url: "@@ROUTER_BACKEND_BASE_URL@@"
       api_key: env:MALIBU_ROUTER_API_KEY
       timeout_s: 120
-      max_concurrency: 16
-      per_model_concurrency: 8
+      # Routed slots (SPEC-006-R030 item 5): 32 in flight, 16 per model.
+      # A request that finds no free slot waits up to 5 s in a FIFO queue of
+      # at most 32 before the usual 429 routed_backend_busy.
+      max_concurrency: 32
+      per_model_concurrency: 16
+      slot_queue_max_wait_ms: 5000
+      slot_queue_max_depth: 32
       breaker_failure_threshold: 5
       breaker_cooldown_s: 30
       models:
@@ -114,6 +119,7 @@ x-malibu-templates:
         admin off
         persist_config off
         auto_https off
+        grace_period 60s
         servers :8080 {
             listener_wrappers {
                 proxy_protocol {
@@ -228,8 +234,15 @@ services:
 
   caddy:
     image: caddy:2.11.9-alpine@sha256:fc9cbc100585871d18d4e451cca7021785c90a7006087427ae5ceb3e4efe6424
-    command: ["caddy", "run", "--adapter", "caddyfile", "--config", "/etc/malibu/Caddyfile"]
+    # Caddy binds its ports only once the gateway answers /readyz (it
+    # accepts new work and its database answers), so a booting CVM never wins a
+    # connection: the Phala gateway races connects across app replicas.
+    # depends_on gateway also makes compose stop caddy first: its listener
+    # closes at once and grace_period 60s lets in-flight requests finish
+    # through a still-running gateway, inside the 75s grace.
+    command: ["/bin/sh", "-c", "trap 'exit 0' TERM; until wget -q -T 2 -O /dev/null http://172.30.250.3:9443/readyz; do sleep 1; done; exec caddy run --adapter caddyfile --config /etc/malibu/Caddyfile"]
     user: "65532:65532"
+    stop_grace_period: 75s
     environment:
       XDG_CONFIG_HOME: /tmp/caddy-config
       XDG_DATA_HOME: /tmp/caddy-data
@@ -261,6 +274,9 @@ services:
       core:
         soft: 0
         hard: 0
+      nofile:
+        soft: 65536
+        hard: 65536
     security_opt:
       - no-new-privileges:true
     tmpfs:
@@ -270,9 +286,9 @@ services:
       driver: none
 
   gateway:
-    # image-source-commit: 84e1c49bd06d85f76844c8bdefa99babca41e5da
-    # image-inputs-id: a02c974a3295ec3f4c2f271b64ec573570d275b2aee408079279e4157163ce6b
-    image: &gateway_image ghcr.io/malibuai/malibu-core-gateway@sha256:a925762c28977ca3b297ea05bcbe5e1d355d001b6ece749244a3219fa7665c93
+    # image-source-commit: 205ffaab3021c3675e241b53c60b0a15316f981e
+    # image-inputs-id: a6c14077d262fba37c065000025b8986cff230fa6c0ee33756be4dc491f674d7
+    image: &gateway_image ghcr.io/malibuai/malibu-core-gateway@sha256:af28235fd41768c3ebccaf0ce05095f79b36b9ffbcb011b21043f11666d0c9d2
     command: ["-config", "/etc/malibu/gateway.yaml"]
     depends_on:
       config-init:
@@ -285,8 +301,13 @@ services:
         condition: service_completed_successfully
       netns:
         condition: service_started
+      tee-router:
+        condition: service_started
     network_mode: service:netns
+    stop_grace_period: 75s
     environment:
+      GOMEMLIMIT: "1024MiB"
+      MACPROVIDER_GATEWAY_SHUTDOWN_DRAIN_SECONDS: "45"
       COORDINATOR_OPERATOR_KEY: ${COORDINATOR_OPERATOR_KEY:?required}
       COORDINATOR_SERVICE_TOKEN: ${COORDINATOR_SERVICE_TOKEN:?required}
       COORDINATOR_CLIENT_CERT_PEM: ${COORDINATOR_CLIENT_CERT_PEM:?required}
@@ -307,6 +328,9 @@ services:
       core:
         soft: 0
         hard: 0
+      nofile:
+        soft: 65536
+        hard: 65536
     # Docker's default seccomp profile. gateway-tee.seccomp.json is the
     # tee-router profile; it omits syscalls that SQLite and the settlement
     # journal use (README "Hardening").
@@ -364,15 +388,17 @@ services:
       driver: none
 
   tee-router:
-    # image-source-commit: 84e1c49bd06d85f76844c8bdefa99babca41e5da
-    # image-inputs-id: a02c974a3295ec3f4c2f271b64ec573570d275b2aee408079279e4157163ce6b
-    image: ghcr.io/malibuai/malibu-core-tee-router@sha256:ad3750c4414f64ea0b2179413e7a2b7f9cdd06c9f37704a42f6e0edae33f35b3
+    # image-source-commit: 205ffaab3021c3675e241b53c60b0a15316f981e
+    # image-inputs-id: a6c14077d262fba37c065000025b8986cff230fa6c0ee33756be4dc491f674d7
+    image: ghcr.io/malibuai/malibu-core-tee-router@sha256:4674e471442b1f8c45e1503479f234b50a459a79c9808dad3a7d3c0fc1f3db38
     depends_on:
       netns:
         condition: service_started
     # Same namespace as the gateway: listens on loopback only.
     network_mode: service:netns
+    stop_grace_period: 75s
     environment:
+      GOMEMLIMIT: "900MiB"
       TEE_ROUTER_LISTEN: 127.0.0.1:18443
       TEE_ROUTER_UPSTREAM_URL: ${TEE_ROUTER_UPSTREAM_URL:?required}
       TEE_ROUTER_UPSTREAM_API_KEY: ${TEE_ROUTER_UPSTREAM_API_KEY:?required}
@@ -385,7 +411,7 @@ services:
       # installed by pre-launch.sh and applied below (security_opt).
       TEE_ROUTER_CONFINEMENT_HASH: c01ac14c46d0058f8e4dfedd410f307f70db977216c51ec5fd372205103648ce
       # sha256 of the tee-router binary ZDR proof printed by tee-images.yml.
-      TEE_ROUTER_BINARY_ZDR_PROOF_SHA256: 1b9a393f8e274ff429764cffa384af0ce12a43089adfa32388a298f21786326d
+      TEE_ROUTER_BINARY_ZDR_PROOF_SHA256: 21009ec16c0c903552e1c88bf27a8c1ae6aeaa7c7366d7ac721b7c968b63e7bf
     volumes:
       # The only mount: the dstack guest-agent socket, read-only. RAM-only
       # otherwise (no key file, no data volume).
@@ -402,6 +428,9 @@ services:
       core:
         soft: 0
         hard: 0
+      nofile:
+        soft: 65536
+        hard: 65536
     security_opt:
       - no-new-privileges:true
       - seccomp:/dstack/malibu-confinement/gateway-tee.seccomp.json

@@ -911,7 +911,7 @@ func TestStructuredTimeoutDuringRetryBackoff(t *testing.T) {
 		t.Fatalf("structured buyer got a non-timeout terminal after admission expiry in backoff "+
 			"(%s); body=%.400q", elapsed, body)
 	}
-	if strings.Contains(body, "no_provider_available") || strings.Contains(body, "coordinator_unavailable") {
+	if strings.Contains(body, "no_provider_available") || strings.Contains(body, `"code":"service_unavailable"`) {
 		t.Fatalf("raw JSON 503 passed through to a structured-streaming buyer; body=%.400q", body)
 	}
 	if outcome, _ := usageEventOutcome(t, dbPath, "acct_structured_backoff"); outcome != "provider_timeout" {
@@ -1116,7 +1116,7 @@ func TestStructuredStreamingTimeoutUsesCause(t *testing.T) {
 		if !strings.Contains(body, `"code":"provider_timeout"`) {
 			t.Fatalf("structured pre-header timeout lost its SPEC-019 envelope; body=%.400q", body)
 		}
-		if strings.Contains(body, "coordinator_unavailable") {
+		if strings.Contains(body, `"code":"service_unavailable"`) {
 			t.Fatalf("structured pre-header timeout fell through to the generic 503; body=%.400q", body)
 		}
 		if outcome, _ := usageEventOutcome(t, dbPath, "acct_structured_cause_pre"); outcome != "provider_timeout" {

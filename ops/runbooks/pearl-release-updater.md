@@ -990,3 +990,49 @@ Disable immediately with:
 ```bash
 sudo systemctl disable --now malibu-station-updater.timer
 ```
+
+## Coordinator-only rollout (when buyer gateway runs externally on Phala TEE)
+
+When local `macprovider-gateway@blue`/`@green` units on the coordinator host are
+permanently stopped and buyer gateway traffic runs on Phala TEE, the full
+blue/green gateway transaction updater intentionally aborts in
+`verify_gateway_layout()`. Use the signed coordinator-only rollout script instead:
+
+```bash
+scripts/ops/deploy-pearl-coordinator.sh \
+  --tag vX.Y.Z \
+  --expected-commit <40-hex-commit> \
+  --host <ssh-host>
+```
+
+The script checks that `/var/lib/malibu-station-updater/active-transaction.json`,
+`/var/lib/malibu-station-updater/tier2-enforcement-transaction.json`,
+`/opt/macprovider/.coordinator-deploy-rollback`, `/opt/macprovider/.pricing-txn`,
+and `/opt/macprovider/.pricing-txn.conflict-held.*` are all absent (failing
+closed with exit 75 if a pricing journal exists) and that no
+`malibu-station-updater*` or local `macprovider-gateway*` units are active,
+downloads all signed prerelease runtime bundle assets (including bound `stats-*`
+sidecars), verifies `pearl-release.json.sig` and `checksums.txt.sig` against
+`ops/station-updater/release-signing-public.pem`, checks the target tag is not
+in `pearl-updater.revoked`/`station-updater.revoked` and is not a downgrade,
+classifies `coordinator/` DDL/DML/gate changes between the live version and
+target commit via `scripts/ops/coordinator_schema_check.py` (aligned with
+`scripts/station-schema-compat.py`: `--db-backup auto` and `--db-backup skip-additive`
+skip DB backup only for `unchanged` or strictly `additive` schemas, assuming no
+out-of-band manual SQLite DDL drift on the host, and fail closed requiring
+explicit `--db-backup offline-copy` for `non_additive`/`unknown` changes; pass
+`--db-backup offline-copy` whenever manual drift is suspected or an
+unconditional snapshot is desired), stops DB readers and copies all live
+coordinator SQLite databases safely when `--db-backup offline-copy` is used
+(never live `sqlite3 .backup`), holds changed `stats-*` sidecar timers until
+`stats-migrate`, acquires updater/coordinator deploy locks (`flock -n`) with
+root-owned `0600` regular-file validation and re-checks the pending transaction/
+pricing-journal markers under lock, validates the merged coordinator config as
+`macprovider` via `systemd-run`, rolls binaries (and all-or-none
+immutable-checked offline DB copies preserving original mode/owner on
+`offline-copy`) back automatically if `http://127.0.0.1:8444/healthz` or
+`http://127.0.0.1:8443/healthz` (both served directly by `coordinator`:
+`provider_port` `:8444` and `buyer_port` `:8443`) fails to report the expected
+embedded version, and records the rollout in
+`/var/lib/malibu-station-updater/coordinator-only-release.json` without
+mutating `current-release.json`.

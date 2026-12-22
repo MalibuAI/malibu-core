@@ -23,10 +23,12 @@ import (
 // rather than reaching a provider. An unconfigured pair is the pre-activation
 // state and answers 404 (§3.7.6 rule 6).
 const (
-	catalogArtifactsSource      = "operator_curated_autotune_artifact_catalog"
-	artifactSnapshotManifestAlg = "macprovider.snapshot-manifest.v1"
-	artifactGGUFFileAlg         = "macprovider.gguf-file.v1"
-	artifactPrimaryFormat       = "mlx_safetensors"
+	catalogArtifactsSource         = "operator_curated_autotune_artifact_catalog"
+	artifactSnapshotManifestAlg    = "macprovider.snapshot-manifest.v1"
+	artifactSafetensorsManifestAlg = "macprovider.safetensors-manifest.v1"
+	artifactGGUFFileAlg            = "macprovider.gguf-file.v1"
+	artifactGGUFSplitManifestAlg   = "macprovider.gguf-split-manifest.v1"
+	artifactPrimaryFormat          = "mlx_safetensors"
 )
 
 // artifactIdentityRow is one row of the §3.7.4 closed artifact-identity matrix:
@@ -61,8 +63,57 @@ var (
 				"openai_compatible_loopback": {},
 			},
 		},
+		// Catalog v2 (#38 P1): multi-shard split GGUF manifests and CUDA
+		// safetensors (FP8/AWQ/BF16) artifacts for vLLM, SGLang, and TensorFold.
+		"gguf_split": {
+			hashAlgorithm:  artifactGGUFSplitManifestAlg,
+			sourceRefKinds: map[string]struct{}{"huggingface_revision": {}},
+			runtimeSources: map[string]struct{}{
+				"ollama_loopback":   {},
+				"llamacpp_loopback": {},
+				"lmstudio_loopback": {},
+			},
+		},
+		"safetensors_fp8": {
+			hashAlgorithm:  artifactSafetensorsManifestAlg,
+			sourceRefKinds: map[string]struct{}{"huggingface_revision": {}},
+			runtimeSources: map[string]struct{}{
+				"vllm_loopback":       {},
+				"sglang_loopback":     {},
+				"tensorfold_loopback": {},
+			},
+		},
+		"safetensors_awq": {
+			hashAlgorithm:  artifactSafetensorsManifestAlg,
+			sourceRefKinds: map[string]struct{}{"huggingface_revision": {}},
+			runtimeSources: map[string]struct{}{
+				"vllm_loopback":       {},
+				"sglang_loopback":     {},
+				"tensorfold_loopback": {},
+			},
+		},
+		"safetensors_bf16": {
+			hashAlgorithm:  artifactSafetensorsManifestAlg,
+			sourceRefKinds: map[string]struct{}{"huggingface_revision": {}},
+			runtimeSources: map[string]struct{}{
+				"vllm_loopback":       {},
+				"sglang_loopback":     {},
+				"tensorfold_loopback": {},
+			},
+		},
 	}
-	artifactRateClasses = map[string]struct{}{
+	artifactKVCacheDTypes = map[string]struct{}{
+		"auto":     {},
+		"fp16":     {},
+		"bf16":     {},
+		"fp8":      {},
+		"fp8_e4m3": {},
+		"fp8_e5m2": {},
+		"q8_0":     {},
+		"q4_0":     {},
+	}
+	computeCapabilityPattern = regexp.MustCompile(`^[1-9][0-9]?\.[0-9]$`)
+	artifactRateClasses      = map[string]struct{}{
 		"class-3b": {}, "class-8b": {}, "class-20b-moe": {}, "class-30b-moe": {},
 		"class-32b": {}, "class-70b": {}, "class-120b-moe": {},
 	}
@@ -171,6 +222,10 @@ type catalogArtifactEntry struct {
 	Hash                  string                    `json:"hash"`
 	SizeBytes             *int64                    `json:"size_bytes"`
 	MinRAMGB              *float64                  `json:"min_ram_gb"`
+	MinMemoryGB           *float64                  `json:"min_memory_gb,omitempty"`
+	MaxContextTokens      *int                      `json:"max_context_tokens,omitempty"`
+	MinComputeCapability  presentString             `json:"min_compute_capability"`
+	KVCacheDType          presentString             `json:"kv_cache_dtype"`
 	AllowedRuntimeSources []string                  `json:"allowed_runtime_sources"`
 	VerificationStatus    string                    `json:"verification_status"`
 	VerifiedAt            requiredNullableString    `json:"verified_at"`
@@ -191,9 +246,70 @@ func (f AutotuneFeeds) catalogArtifactsEnabled() bool {
 // artifactMinRAMGBMax bounds an artifact's min_ram_gb (1 PiB) identically in
 // the generator, the coordinator, and the CLI, so the generator's global int64
 // parsing limit and float decoding here agree on every verdict.
-const artifactMinRAMGBMax = 1_048_576
+const (
+	artifactMinRAMGBMax         = 1_048_576
+	artifactMaxContextTokensMax = 16_777_216
+)
 
-var artifactFeedTimestampGrammar = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:Z|[+-]\d{2}:\d{2})$`)
+var (
+	artifactFeedTimestampGrammar  = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:Z|[+-]\d{2}:\d{2})$`)
+	uncensoredWeightMarkerPattern = regexp.MustCompile(`(?i)(uncensored|abliterat|heretic|(?:^|[^a-z0-9])dolphin-mistral(?:$|[^a-z0-9]))`)
+	negatedUncensoredNotesPattern = regexp.MustCompile(`(?i)\b(?:(?:not\s+|non[\s-]+)(?:uncensored|abliterat[a-z]*|heretic)|(?:uncensored|abliterat[a-z]*|heretic)[\s-]+free)\b`)
+)
+
+func hasUncensoredWeightMarker(value string) bool {
+	return uncensoredWeightMarkerPattern.MatchString(value)
+}
+
+func notesHaveUncensoredWeightMarker(notes string) bool {
+	return hasUncensoredWeightMarker(negatedUncensoredNotesPattern.ReplaceAllString(notes, ""))
+}
+
+func artifactHasUncensoredWeightMarker(artifactID string, entry catalogArtifactEntry) bool {
+	if hasUncensoredWeightMarker(artifactID) {
+		return true
+	}
+	if entry.Notes.present && notesHaveUncensoredWeightMarker(entry.Notes.value) {
+		return true
+	}
+	if entry.SourceRef != nil {
+		if entry.SourceRef.RepoID.present && hasUncensoredWeightMarker(entry.SourceRef.RepoID.value) {
+			return true
+		}
+		if entry.SourceRef.FilePath.present && hasUncensoredWeightMarker(entry.SourceRef.FilePath.value) {
+			return true
+		}
+		if entry.SourceRef.LibraryTag.present && hasUncensoredWeightMarker(entry.SourceRef.LibraryTag.value) {
+			return true
+		}
+	}
+	return false
+}
+
+// validateUncensoredWeightSeparation reports a breach of the separation between
+// censored base model IDs and uncensored/abliterated/heretic weight artifacts:
+// an uncensored/abliterated/heretic artifact may never be attached to a
+// non-uncensored base model_id, and an uncensored/abliterated/heretic model_id
+// may never attach a non-uncensored base artifact.
+//
+// For a non-primary artifact it is a per-artifact content rule: a signed feed
+// with such an entry still loads, and the entry is denied at admission
+// (BuildArtifactIdentityIndex keeps it out of the expected identities and puts
+// its pair on the blocked list), so one mislabelled extra artifact cannot keep
+// the coordinator from starting. A breach on a model's primary artifact stays
+// fatal at feed load (the primary is bound to the candidate row's hash). The
+// publisher and the pre-activation release check refuse any breach.
+func validateUncensoredWeightSeparation(modelKey, artifactID string, entry catalogArtifactEntry) error {
+	modelUncensored := hasUncensoredWeightMarker(modelKey)
+	artifactUncensored := artifactHasUncensoredWeightMarker(artifactID, entry)
+	if !modelUncensored && artifactUncensored {
+		return fmt.Errorf("model %q artifact %q: uncensored/abliterated/heretic artifact may not be attached to a non-uncensored base model_id", modelKey, artifactID)
+	}
+	if modelUncensored && !artifactUncensored {
+		return fmt.Errorf("model %q artifact %q: uncensored/abliterated/heretic model_id requires an uncensored/abliterated/heretic artifact", modelKey, artifactID)
+	}
+	return nil
+}
 
 func validateCatalogArtifactsFeed(raw []byte, _ string) (feedRelease, error) {
 	var feed catalogArtifactsFeed
@@ -260,21 +376,59 @@ func validateCatalogArtifactModels(models map[string]catalogArtifactModel) error
 			if err := validateCatalogArtifactEntry(label, entry); err != nil {
 				return err
 			}
+			// A breaching primary stays fatal: the primary is bound to the
+			// candidate row's model_sha256, and the primary-row admission
+			// path matches on that hash without consulting the deny list.
+			// A breaching non-primary artifact is denied per artifact.
+			if artifactID == model.PrimaryArtifactID {
+				if err := validateUncensoredWeightSeparation(key, artifactID, entry); err != nil {
+					return fmt.Errorf("%w (primary artifact)", err)
+				}
+			} else if primary, ok := model.Artifacts[model.PrimaryArtifactID]; ok && entry.Hash == primary.Hash {
+				// The primary-row path matches an offer on the primary's hash
+				// value under any snapshot algorithm, without the deny list; a
+				// breaching non-primary sharing that value must not load.
+				if err := validateUncensoredWeightSeparation(key, artifactID, entry); err != nil {
+					return fmt.Errorf("%w (shares the primary artifact's hash)", err)
+				}
+			}
 			id := identity{entry.HashAlgorithm, entry.Hash}
 			if prior, dup := seen[id]; dup {
 				return fmt.Errorf("(%s, %s) appears under both %s and %s/%s; one hash must resolve to exactly one identity", id.algorithm, id.hash, prior, key, artifactID)
 			}
 			seen[id] = key + "/" + artifactID
 		}
-		primary, ok := model.Artifacts[model.PrimaryArtifactID]
-		if !ok {
+		if _, ok := model.Artifacts[model.PrimaryArtifactID]; !ok {
 			return fmt.Errorf("model %q primary_artifact_id %q does not name an artifact of this model", key, model.PrimaryArtifactID)
-		}
-		if primary.RuntimeFormat != artifactPrimaryFormat {
-			return fmt.Errorf("model %q primary_artifact_id must name an %s artifact", key, artifactPrimaryFormat)
 		}
 	}
 	return validateMLXPrecisionFloors(models)
+}
+
+// ContentRejectedCatalogArtifacts lists the artifacts of the current catalog
+// artifacts feed that break a per-artifact content rule (see
+// validateUncensoredWeightSeparation). They are denied at admission; callers
+// log them so an operator can publish a corrected catalog.
+func ContentRejectedCatalogArtifacts(feeds AutotuneFeeds) []string {
+	if !feeds.catalogArtifactsEnabled() {
+		return nil
+	}
+	var feed catalogArtifactsFeed
+	if err := decodeStrictJSON(feeds.CatalogArtifactsJSON, &feed); err != nil {
+		// Fail closed: a feed that cannot be checked is reported, never
+		// treated as having no breaches.
+		return []string{fmt.Sprintf("catalog artifacts feed could not be checked: %v", err)}
+	}
+	var out []string
+	for _, key := range sortedKeys(feed.Models) {
+		model := feed.Models[key]
+		for _, artifactID := range sortedKeys(model.Artifacts) {
+			if err := validateUncensoredWeightSeparation(key, artifactID, model.Artifacts[artifactID]); err != nil {
+				out = append(out, err.Error())
+			}
+		}
+	}
+	return out
 }
 
 func validateCatalogArtifactEntry(label string, entry catalogArtifactEntry) error {
@@ -296,6 +450,22 @@ func validateCatalogArtifactEntry(label string, entry catalogArtifactEntry) erro
 	}
 	if entry.MinRAMGB == nil || math.IsNaN(*entry.MinRAMGB) || math.IsInf(*entry.MinRAMGB, 0) || *entry.MinRAMGB <= 0 || *entry.MinRAMGB > artifactMinRAMGBMax {
 		return fmt.Errorf("%s: min_ram_gb must be a number in (0, %d]", label, artifactMinRAMGBMax)
+	}
+	if entry.MinMemoryGB != nil {
+		if math.IsNaN(*entry.MinMemoryGB) || math.IsInf(*entry.MinMemoryGB, 0) || *entry.MinMemoryGB <= 0 || *entry.MinMemoryGB > artifactMinRAMGBMax {
+			return fmt.Errorf("%s: min_memory_gb must be a number in (0, %d]", label, artifactMinRAMGBMax)
+		}
+	}
+	if entry.MaxContextTokens != nil && (*entry.MaxContextTokens <= 0 || *entry.MaxContextTokens > artifactMaxContextTokensMax) {
+		return fmt.Errorf("%s: max_context_tokens must be an integer in (0, %d]", label, artifactMaxContextTokensMax)
+	}
+	if entry.MinComputeCapability.present && !computeCapabilityPattern.MatchString(entry.MinComputeCapability.value) {
+		return fmt.Errorf("%s: min_compute_capability %q must match ^[1-9][0-9]?\\.[0-9]$", label, entry.MinComputeCapability.value)
+	}
+	if entry.KVCacheDType.present {
+		if _, ok := artifactKVCacheDTypes[entry.KVCacheDType.value]; !ok {
+			return fmt.Errorf("%s: kv_cache_dtype %q is unsupported", label, entry.KVCacheDType.value)
+		}
 	}
 	if len(entry.AllowedRuntimeSources) == 0 {
 		return fmt.Errorf("%s: allowed_runtime_sources must be a non-empty array", label)

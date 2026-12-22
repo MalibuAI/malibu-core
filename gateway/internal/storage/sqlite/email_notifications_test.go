@@ -353,3 +353,110 @@ func TestQuotaRefillStillEligible(t *testing.T) {
 		}
 	}
 }
+
+func TestEmailNotificationCountsAndAttempts(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	claim := func(id, day, status string) {
+		t.Helper()
+		if ok, err := s.ClaimEmailNotification(ctx, id, storage.EmailTemplateQuotaRefill, day, refillNow); err != nil || !ok {
+			t.Fatalf("claim %s %s: ok=%v err=%v", id, day, ok, err)
+		}
+		if status != "" {
+			if err := s.FinishEmailNotification(ctx, id, storage.EmailTemplateQuotaRefill, day, status, "", refillNow); err != nil {
+				t.Fatalf("finish %s: %v", id, err)
+			}
+		}
+	}
+	claim("acct_a", "2026-12-14", storage.EmailStatusSent)
+	claim("acct_b", "2026-12-14", storage.EmailStatusFailed)
+	claim("acct_c", "2026-12-14", storage.EmailStatusSkipped)
+	claim("acct_d", "2026-12-14", "") // in flight: reads as failed
+	claim("acct_a", "2026-12-10", storage.EmailStatusSent)
+	claim("acct_a", "2026-12-01", storage.EmailStatusSent) // before the window
+
+	if n, err := s.CountEmailNotificationAttempts(ctx, storage.EmailTemplateQuotaRefill, "2026-12-14"); err != nil || n != 3 {
+		t.Fatalf("attempts=%d err=%v", n, err)
+	}
+	if n, err := s.CountEmailNotificationAttempts(ctx, "other", "2026-12-14"); err != nil || n != 0 {
+		t.Fatalf("other template attempts=%d err=%v", n, err)
+	}
+	got, err := s.EmailNotificationCounts(ctx, "2026-12-07")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []storage.EmailNotificationCount{
+		{DayUTC: "2026-12-14", Template: storage.EmailTemplateQuotaRefill, Status: "failed", Count: 2},
+		{DayUTC: "2026-12-14", Template: storage.EmailTemplateQuotaRefill, Status: "sent", Count: 1},
+		{DayUTC: "2026-12-14", Template: storage.EmailTemplateQuotaRefill, Status: "skipped", Count: 1},
+		{DayUTC: "2026-12-10", Template: storage.EmailTemplateQuotaRefill, Status: "sent", Count: 1},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("counts = %+v", got)
+	}
+}
+
+func TestEmailNotificationAttemptsCreatedOnDay(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	sendTime := time.Date(2026, 12, 22, 0, 0, 0, 123_000_000, time.UTC)
+
+	// Trial created on 2026-12-21, claimed/sent on 2026-12-22T00:00:00.123Z.
+	if ok, err := s.ClaimEmailNotification(ctx, "acct_cross", storage.EmailTemplateUnlimitedTrialNudge, "2026-12-21", sendTime); err != nil || !ok {
+		t.Fatalf("claim cross: ok=%v err=%v", ok, err)
+	}
+	if err := s.FinishEmailNotification(ctx, "acct_cross", storage.EmailTemplateUnlimitedTrialNudge, "2026-12-21", storage.EmailStatusSent, "msg_1", sendTime); err != nil {
+		t.Fatal(err)
+	}
+	// Skipped row on the same send day must not count.
+	if ok, err := s.ClaimEmailNotification(ctx, "acct_skip", storage.EmailTemplateUnlimitedTrialNudge, "2026-12-21", sendTime); err != nil || !ok {
+		t.Fatalf("claim skip: ok=%v err=%v", ok, err)
+	}
+	if err := s.FinishEmailNotification(ctx, "acct_skip", storage.EmailTemplateUnlimitedTrialNudge, "2026-12-21", storage.EmailStatusSkipped, "", sendTime); err != nil {
+		t.Fatal(err)
+	}
+	// Different template on the same send day must not count.
+	if ok, err := s.ClaimEmailNotification(ctx, "acct_other", storage.EmailTemplateQuotaRefill, "2026-12-22", sendTime); err != nil || !ok {
+		t.Fatalf("claim other: ok=%v err=%v", ok, err)
+	}
+	// Previous send day must not count.
+	prevSend := time.Date(2026, 12, 21, 23, 59, 59, 0, time.UTC)
+	if ok, err := s.ClaimEmailNotification(ctx, "acct_prev", storage.EmailTemplateUnlimitedTrialNudge, "2026-12-21", prevSend); err != nil || !ok {
+		t.Fatalf("claim prev: ok=%v err=%v", ok, err)
+	}
+
+	if n, err := s.CountEmailNotificationAttemptsCreatedOnDay(ctx, storage.EmailTemplateUnlimitedTrialNudge, "2026-12-22"); err != nil || n != 1 {
+		t.Fatalf("2026-12-22 attempts = %d err=%v, want 1", n, err)
+	}
+	if n, err := s.CountEmailNotificationAttemptsCreatedOnDay(ctx, storage.EmailTemplateUnlimitedTrialNudge, "2026-12-21"); err != nil || n != 1 {
+		t.Fatalf("2026-12-21 attempts = %d err=%v, want 1", n, err)
+	}
+}
+
+func TestReleaseEmailNotificationClaim(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	now := time.Date(2026, 12, 22, 1, 0, 0, 0, time.UTC)
+
+	// In-flight/failed row with empty provider_message_id can be released and re-claimed.
+	if ok, err := s.ClaimEmailNotification(ctx, "acct_retry", storage.EmailTemplateUnlimitedTrialNudge, "2026-12-21", now); err != nil || !ok {
+		t.Fatalf("claim retry: ok=%v err=%v", ok, err)
+	}
+	if err := s.ReleaseEmailNotificationClaim(ctx, "acct_retry", storage.EmailTemplateUnlimitedTrialNudge, "2026-12-21"); err != nil {
+		t.Fatalf("release retry: %v", err)
+	}
+	if ok, err := s.ClaimEmailNotification(ctx, "acct_retry", storage.EmailTemplateUnlimitedTrialNudge, "2026-12-21", now); err != nil || !ok {
+		t.Fatalf("re-claim after release: ok=%v err=%v, want true", ok, err)
+	}
+
+	// Sent row must NEVER be deleted by ReleaseEmailNotificationClaim.
+	if err := s.FinishEmailNotification(ctx, "acct_retry", storage.EmailTemplateUnlimitedTrialNudge, "2026-12-21", storage.EmailStatusSent, "msg_1", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ReleaseEmailNotificationClaim(ctx, "acct_retry", storage.EmailTemplateUnlimitedTrialNudge, "2026-12-21"); err != nil {
+		t.Fatalf("release sent: %v", err)
+	}
+	if ok, err := s.ClaimEmailNotification(ctx, "acct_retry", storage.EmailTemplateUnlimitedTrialNudge, "2026-12-21", now); err != nil || ok {
+		t.Fatalf("re-claim after sent release: ok=%v err=%v, want false", ok, err)
+	}
+}

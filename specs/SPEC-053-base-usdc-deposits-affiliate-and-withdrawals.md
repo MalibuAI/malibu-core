@@ -1,6 +1,6 @@
 # SPEC-053 - Base USDC Direct Deposits, Promo Credits, Affiliate Revshare, and Payout Account Surface
 
-**Version:** 0.3.0
+**Version:** 0.3.1
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/Augustas11/macprovider/issues/2710
@@ -9,7 +9,7 @@ Issue: https://github.com/Augustas11/macprovider/issues/2710
 {
   "spec_id": "SPEC-053",
   "title": "Base USDC Direct Deposits, Promo Credits, Affiliate Revshare, and Payout Account Surface",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "path": "specs/SPEC-053-base-usdc-deposits-affiliate-and-withdrawals.md",
   "status": "draft",
   "owner": "@Augustas11",
@@ -142,6 +142,10 @@ added to `prepaid_balances.paid_credits` or withdrawn as USDC.
   `promo_credit_charges` is unique on `(account_id, request_id, source_type)` so
   neither cross-account request ID collisions nor fleet-to-routed fallback under
   the same request ID can drop or double-charge promo credits.
+- A routed or media settlement with zero promo share writes no
+  `promo_credit_charges` row (SPEC-005 v0.6.60 §2.1d item 2); a missing row
+  means zero promo, and the USDC it would have recorded is counted in
+  `prepaid_ledger_totals.unlogged_usdc_credits`.
 - Promo spend MUST NEVER earn affiliate commissions.
 
 ### SPEC-053-R003 - Margin-capped affiliate revshare and anti-abuse
@@ -323,3 +327,34 @@ shared-`PayTo` `wallet`-mode intents (`POST /v1/balance/deposit-intent` with
     `below_min_deposit` rows in `prepaid_base_hd_rejected_txs` when
     `min_deposit_credits` is lowered (`ReevaluableBaseHDRejectedTxHashes`), pruning
     settled rows inside `CreditBaseHDDeposit`.
+
+### Read-Only Partner Program Stats API
+
+When `partners.enabled` is true, authenticated enrolled partners can query
+read-only aggregate stats under `/v1/affiliate/program/{me,summary,statements,timeseries}`:
+
+- **Authorization & gateway controls:** Requires an unrestricted account API key
+  (restricted keys receive `403 program_restricted_key`; ephemeral tokens are
+  rejected). Enforces `15` RPM per account (using a non-nil fallback limiter if
+  `plansLimits` is unset), max `2` concurrent in-flight requests per account,
+  allowlisted query parameters capped at `32` bytes (`400 invalid_request` when
+  exceeded), a `256 KiB` upstream response cap, and `Cache-Control: no-store` on
+  every response including errors.
+- **Privacy invariant:** Responses contain only aggregate counts, cent/credit
+  rollups, terms, and ready-to-use `?ref=<code>` links. End-user account IDs,
+  emails, API keys, Stripe invoice IDs, and per-invoice line items are never
+  returned.
+- **Timeseries vs statements semantics:** `/v1/affiliate/program/timeseries`
+  reports net-non-voided retroactive invoice activity bucketed by UTC date (for
+  trend charts; later refunds/disputes/revocations remove the affected slice from
+  its historical bucket), whereas `/v1/affiliate/program/statements` is the
+  authoritative append-only clawback and payout ledger.
+- **Self-referral identity & card-fingerprint parity:** In addition to
+  `account_id`, GitHub user ID (`account_github_links`), and asymmetric wallet
+  matching, self-referral detection (`checkSelfReferralTx` and batched
+  `loadPartnerSelfRefSetTx`) checks verified Google OAuth subject IDs
+  (`account_google_links`, synced from gateway-verified
+  `X-MacProvider-Google-User-ID`) and Stripe card fingerprints captured on paid
+  Unlimited invoices and seat upgrades (`account_card_fingerprints`, unioned
+  with `unlimited_trial_fingerprints`). Missing or non-card fingerprints never
+  block paid invoice settlement.

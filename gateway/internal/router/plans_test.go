@@ -265,3 +265,110 @@ func TestGatewayBalanceProxiesStripeCardPresetAmounts(t *testing.T) {
 		t.Fatalf("GET /v1/balance dropped or rewrote stripe_card.preset_amounts_usd: %s", rec.Body.String())
 	}
 }
+
+func TestGatewayUnlimitedCheckoutForwardsBuyerUserAgent(t *testing.T) {
+	var gotUA string
+	var hits int
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/internal/plans/unlimited/checkout" {
+			hits++
+			gotUA = r.Header.Get("User-Agent")
+			return responseWithBody(http.StatusOK, http.Header{"Content-Type": []string{"application/json"}}, `{"checkout_url":"https://checkout.stripe.com/c/pay/cs_test","session_id":"cs_test","mode":"trial","seats":1}`), nil
+		}
+		return responseWithBody(http.StatusNotFound, nil, `{}`), nil
+	})}
+	h, store, _, cfg := newRetryHarness(t, client, nil)
+	key := createAccountAndKey(t, store, cfg, "acct_ua_forward")
+
+	const ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"
+	req := httptest.NewRequest(http.MethodPost, "/v1/plans/unlimited/checkout", strings.NewReader(`{"mode":"trial","seats":1}`))
+	req.Header.Set("Authorization", "Bearer "+key)
+	req.Header.Set("User-Agent", ua)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || hits != 1 {
+		t.Fatalf("POST /v1/plans/unlimited/checkout status=%d hits=%d body=%s", rec.Code, hits, rec.Body.String())
+	}
+	if gotUA != ua {
+		t.Fatalf("upstream User-Agent=%q, want %q", gotUA, ua)
+	}
+
+	// Verify >512-byte User-Agent truncates cleanly on a UTF-8 rune boundary.
+	gotUA = ""
+	longUA := strings.Repeat("a", 511) + "é" + "tail"
+	req2 := httptest.NewRequest(http.MethodPost, "/v1/plans/unlimited/checkout", strings.NewReader(`{"mode":"trial","seats":1}`))
+	req2.Header.Set("Authorization", "Bearer "+key)
+	req2.Header.Set("User-Agent", longUA)
+	rec2 := httptest.NewRecorder()
+	h.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusOK || hits != 2 {
+		t.Fatalf("second POST status=%d hits=%d body=%s", rec2.Code, hits, rec2.Body.String())
+	}
+	if len(gotUA) != 511 || gotUA != strings.Repeat("a", 511) {
+		t.Fatalf("truncated User-Agent len=%d want 511", len(gotUA))
+	}
+
+	// Verify invalid UTF-8 bytes are stripped before forwarding.
+	if cleaned := truncateUTF8Bytes("ok\xff\xfe!", 512); cleaned != "ok!" {
+		t.Fatalf("truncateUTF8Bytes invalid UTF-8 = %q, want %q", cleaned, "ok!")
+	}
+	// Verify multibyte-only inputs smaller than one rune return empty safely.
+	for _, tc := range []struct {
+		in   string
+		max  int
+		want string
+	}{
+		{"é", 1, ""},
+		{"🎉", 3, ""},
+		{"🎉", 4, "🎉"},
+		{"ab", 0, ""},
+	} {
+		if got := truncateUTF8Bytes(tc.in, tc.max); got != tc.want {
+			t.Fatalf("truncateUTF8Bytes(%q, %d) = %q, want %q", tc.in, tc.max, got, tc.want)
+		}
+	}
+}
+
+func TestGatewayUnlimitedCheckoutForwardsTrustedBuyerClientIP(t *testing.T) {
+	var (
+		gotPath string
+		gotIP   string
+	)
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		gotPath = r.URL.Path
+		gotIP = r.Header.Get(plansBuyerClientIPHeader)
+		if r.URL.Path == "/internal/plans/unlimited/checkout" {
+			return responseWithBody(http.StatusOK, http.Header{"Content-Type": []string{"application/json"}}, `{"checkout_url":"https://checkout.stripe.com/c/pay/cs_test","session_id":"cs_test","mode":"trial","seats":1}`), nil
+		}
+		return responseWithBody(http.StatusOK, http.Header{"Content-Type": []string{"application/json"}}, `{}`), nil
+	})}
+	h, store, _, cfg := newRetryHarness(t, client, nil)
+	key := createAccountAndKey(t, store, cfg, "acct_ip_forward")
+
+	// Untrusted caller spoofing X-MacProvider-Buyer-IP and X-Real-IP:
+	// gateway must ignore both and forward RemoteAddr.
+	req := httptest.NewRequest(http.MethodPost, "/v1/plans/unlimited/checkout", strings.NewReader(`{"mode":"trial","seats":1}`))
+	req.RemoteAddr = "1.1.1.1:54321"
+	req.Header.Set("Authorization", "Bearer "+key)
+	req.Header.Set("X-MacProvider-Buyer-IP", "8.8.8.8")
+	req.Header.Set("X-Real-IP", "9.9.9.9")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || gotPath != "/internal/plans/unlimited/checkout" {
+		t.Fatalf("checkout status=%d path=%q body=%s", rec.Code, gotPath, rec.Body.String())
+	}
+	if gotIP != "1.1.1.1" {
+		t.Fatalf("upstream %s=%q, want 1.1.1.1 (ignoring spoofed headers)", plansBuyerClientIPHeader, gotIP)
+	}
+
+	// Non-checkout plans routes must not forward buyer IP.
+	gotIP = "sentinel"
+	req2 := httptest.NewRequest(http.MethodGet, "/v1/plans/me", nil)
+	req2.RemoteAddr = "1.1.1.1:54321"
+	req2.Header.Set("Authorization", "Bearer "+key)
+	rec2 := httptest.NewRecorder()
+	h.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusOK || gotIP != "" {
+		t.Fatalf("GET /v1/plans/me status=%d gotIP=%q want empty", rec2.Code, gotIP)
+	}
+}

@@ -39,6 +39,10 @@ type swarmCostUpstream struct {
 
 func (u *swarmCostUpstream) RoundTrip(r *http.Request) (*http.Response, error) {
 	if r.URL.Path == "/v1/rate-card" {
+		if r.URL.RawQuery != "include_routed=1" {
+			// The seat price must come from the merged (signed + routed) view.
+			return responseWithBody(http.StatusBadRequest, nil, `{}`), nil
+		}
 		if u.onCard != nil {
 			u.onCard()
 		}
@@ -298,7 +302,7 @@ func TestSwarmDollarCapRefusalsShareOneRateCardRead(t *testing.T) {
 	tasks := `["hi"` + strings.Repeat(`,"hi"`, 31) + `]`
 	for _, tc := range []struct{ limit, seats, reads int64 }{
 		{1, 0, 1},
-		{250, 1, 2}, // Pays for one seat, which is then followed by a fresh read.
+		{250, 1, 1}, // Pays for one seat; the next seat reuses the gateway's merged view.
 	} {
 		h, up, key := newSwarmCostHarness(t)
 		out := decodeSwarmCost(t, postSwarmJSON(t, h, "/v1/swarm/batch/completions", key,
@@ -310,6 +314,28 @@ func TestSwarmDollarCapRefusalsShareOneRateCardRead(t *testing.T) {
 		if !out.Usage.UsageComplete || tokens == nil || *tokens != 100*tc.seats || cost == nil || *cost != 100*tc.seats {
 			t.Fatalf("cap %d: totals must stay complete: %+v", tc.limit, out.Usage)
 		}
+	}
+}
+
+// TestSwarmDollarCapConcurrentRequestsShareOneRateCardRead: concurrent swarm
+// requests with USD budgets price their seats from one upstream merged
+// rate-card read (the gateway's shared merged view), so buyer traffic cannot
+// multiply coordinator reads.
+func TestSwarmDollarCapConcurrentRequestsShareOneRateCardRead(t *testing.T) {
+	h, up, key := newSwarmCostHarness(t)
+	up.onCard = func() { time.Sleep(50 * time.Millisecond) }
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			postSwarmJSON(t, h, "/v1/swarm/batch/completions", key,
+				fmt.Sprintf(`{"swarm_type":"SequentialWorkflow","tasks":["hi"],"max_total_usd_micro":1,"agents":%s}`, swarmCostAgents(1, "llama")), http.StatusOK)
+		}()
+	}
+	wg.Wait()
+	if got := up.cardReads.Load(); got != 1 {
+		t.Fatalf("upstream rate-card reads for 8 concurrent swarm requests=%d want 1", got)
 	}
 }
 
@@ -355,8 +381,16 @@ func TestSwarmPanickingSeatStopsTheCap(t *testing.T) {
 	_, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(cfg *config.Config) {
 		cfg.Coordinator.BuyerURL = "http://coordinator.test"
 	})
-	up := &swarmCostUpstream{onCard: func() { panic("seat") }}
-	srv := New(cfg, store, fakeOAuth{}, WithNow(fixedNow), WithHTTPClient(&http.Client{Transport: up}))
+	// The panic fires on this goroutine once the seat is running (the first
+	// clock read after arming is the seat start time).
+	up := &swarmCostUpstream{card: swarmTestRateCard, cardStatus: http.StatusOK, outcome: "verified", content: "ok"}
+	var armed atomic.Bool
+	srv := New(cfg, store, fakeOAuth{}, WithNow(func() time.Time {
+		if armed.Load() {
+			panic("seat")
+		}
+		return fixedNow()
+	}), WithHTTPClient(&http.Client{Transport: up}))
 	spec, code, msg := validateSwarmSpecCommon("", "SequentialWorkflow", []swarmAgentSpec{{AgentName: "a", ModelName: "llama"}}, 1, "", 0, 1000, nil)
 	if code != "" {
 		t.Fatal(code, msg)
@@ -370,6 +404,7 @@ func TestSwarmPanickingSeatStopsTheCap(t *testing.T) {
 	)
 	func() {
 		defer func() { panicked = recover() != nil }()
+		armed.Store(true)
 		srv.runSwarmSpec(context.Background(), httptest.NewRequest(http.MethodPost, "/v1/swarm/completions", nil), spec, &seq, &consumed, &usd, &incomplete, seatSem)
 	}()
 	if !panicked || !incomplete.Load() || len(seatSem) != 0 {

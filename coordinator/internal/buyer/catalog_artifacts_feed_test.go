@@ -579,3 +579,207 @@ func TestLoadAutotuneFeedsMLXLMLoopbackTuple(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadAutotuneFeedsEnforcesUncensoredWeightSeparation(t *testing.T) {
+	t.Parallel()
+	hash := strings.Repeat("5", 64)
+	baseGGUF := func(artifactID, repoID, filePath, notes string) string {
+		notesField := ""
+		if notes != "" {
+			notesField = fmt.Sprintf(`,"notes":%q`, notes)
+		}
+		return fmt.Sprintf(
+			`,%q:{"allowed_runtime_sources":["llamacpp_loopback"],"hash":%q,"hash_algorithm":"macprovider.gguf-file.v1","min_ram_gb":4%s,"quantization":"q4_k_m","runtime_format":"gguf","size_bytes":654321,"source_ref":{"file_path":%q,"kind":"huggingface_revision","repo_id":%q,"revision":"1111111111111111111111111111111111111111"},"verification_status":"verified","verified_at":"2026-09-01"}`,
+			artifactID, hash, notesField, filePath, repoID,
+		)
+	}
+
+	const ggufAlgo = "macprovider.gguf-file.v1"
+	cases := []struct {
+		name       string
+		modelKey   string
+		model      string
+		want       string
+		deniedAlgo string
+		deniedHash string
+		loadErr    string
+	}{
+		{
+			name:       "heretic gguf repo under censored base model denied, base artifact kept",
+			deniedAlgo: ggufAlgo,
+			deniedHash: hash,
+			modelKey:   "test-model",
+			model:      artifactModelJSON(baseGGUF("gguf-q4", "llmfan46/Test-Model-uncensored-heretic-GGUF", "Test-Model-Q4_K_M.gguf", "")),
+			want:       "uncensored/abliterated/heretic artifact may not be attached to a non-uncensored base model_id",
+		},
+		{
+			name:     "abliterated artifact_id under censored base model rejected",
+			modelKey: "test-model",
+			model:    artifactModelJSON(baseGGUF("gguf-abliterated-q4", "bartowski/Test-Model-GGUF", "Test-Model-Q4_K_M.gguf", "")),
+			want:     "uncensored/abliterated/heretic artifact may not be attached to a non-uncensored base model_id",
+		},
+		{
+			name:     "uncensored file_path under censored base model rejected",
+			modelKey: "test-model",
+			model:    artifactModelJSON(baseGGUF("gguf-q4", "bartowski/Test-Model-GGUF", "Test-Model-Uncensored-Q4_K_M.gguf", "")),
+			want:     "uncensored/abliterated/heretic artifact may not be attached to a non-uncensored base model_id",
+		},
+		{
+			name:     "heretic notes under censored base model rejected",
+			modelKey: "test-model",
+			model:    artifactModelJSON(baseGGUF("gguf-q4", "bartowski/Test-Model-GGUF", "Test-Model-Q4_K_M.gguf", "Heretic fine-tune")),
+			want:     "uncensored/abliterated/heretic artifact may not be attached to a non-uncensored base model_id",
+		},
+		{
+			name:     "censored artifact under uncensored model_id rejected",
+			modelKey: "test-model-uncensored",
+			model:    artifactModelJSON(""),
+			want:     "uncensored/abliterated/heretic model_id requires an uncensored/abliterated/heretic artifact",
+			// Its only artifact is the primary, so the breach stays fatal.
+			loadErr: "(primary artifact)",
+		},
+		{
+			name:     "abliterated primary artifact under censored base model stays fatal",
+			modelKey: "test-model",
+			model:    strings.ReplaceAll(artifactModelJSON(""), `"mlx-4bit"`, `"mlx-abliterated-4bit"`),
+			want:     "uncensored/abliterated/heretic artifact may not be attached to a non-uncensored base model_id",
+			// The primary is bound to the candidate row's hash and admitted on
+			// the primary-row path, so a breach there must not load.
+			loadErr: "(primary artifact)",
+		},
+		{
+			name:     "heretic non-primary sharing the primary's hash value stays fatal",
+			modelKey: "test-model",
+			model:    artifactModelJSON(strings.ReplaceAll(baseGGUF("gguf-q4", "llmfan46/Test-Model-uncensored-heretic-GGUF", "Test-Model-Q4_K_M.gguf", ""), hash, strings.Repeat("2", 64))),
+			want:     "uncensored/abliterated/heretic artifact may not be attached to a non-uncensored base model_id",
+			loadErr:  "(shares the primary artifact's hash)",
+		},
+		{
+			name:     "censored artifact with negated uncensored notes accepted",
+			modelKey: "test-model",
+			model:    artifactModelJSON(baseGGUF("gguf-q4", "bartowski/Test-Model-GGUF", "Test-Model-Q4_K_M.gguf", "Standard base weights (not uncensored, uncensored-free, not heretic)")),
+			want:     "",
+		},
+		{
+			name:     "censored artifact under censored model_id accepted",
+			modelKey: "test-model",
+			model:    artifactModelJSON(baseGGUF("gguf-q4", "bartowski/Test-Model-GGUF", "Test-Model-Q4_K_M.gguf", "Standard base weights")),
+			want:     "",
+		},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			publicKey, privateKey := testSigningKey(t)
+			fixture := artifactBoundFeedSet(t, func(candidateSHA string) []byte {
+				models := fmt.Sprintf(`%q:%s`, tc.modelKey, tc.model)
+				return catalogArtifactsFeedWithModels("test-release", "2026-07-10T00:00:00Z", "autotune-policy-v1", candidateSHA, models)
+			}, privateKey, "test-key", map[string]ed25519.PublicKey{"test-key": publicKey}, privateKey)
+			// The feed is signed and otherwise valid: it loads either way. A
+			// content-rule breach is denied at admission, never fatal.
+			feeds, err := buyer.LoadAutotuneFeeds(fixture.cfg)
+			if tc.loadErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.loadErr) {
+					t.Fatalf("LoadAutotuneFeeds error=%v, want %q", err, tc.loadErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("LoadAutotuneFeeds: %v", err)
+			}
+			rejected := buyer.ContentRejectedCatalogArtifacts(feeds)
+			idx, err := buyer.BuildArtifactIdentityIndex(feeds)
+			if err != nil {
+				t.Fatalf("BuildArtifactIdentityIndex: %v", err)
+			}
+			if tc.want == "" {
+				if len(rejected) != 0 {
+					t.Fatalf("valid separation case reported: %v", rejected)
+				}
+				return
+			}
+			if len(rejected) != 1 || !strings.Contains(rejected[0], tc.want) {
+				t.Fatalf("ContentRejectedCatalogArtifacts = %v, want one entry containing %q", rejected, tc.want)
+			}
+			if tc.deniedHash == "" {
+				return
+			}
+			if _, ok := idx.Resolve(tc.deniedAlgo, tc.deniedHash); ok {
+				t.Fatalf("content-rejected artifact resolved as an expected identity")
+			}
+			if !idx.Blocked(tc.deniedAlgo, tc.deniedHash) {
+				t.Fatalf("content-rejected artifact is not on the blocked list")
+			}
+			// The model's base primary artifact stays an expected identity.
+			if _, ok := idx.Resolve("macprovider.snapshot-manifest.v1", strings.Repeat("2", 64)); !ok {
+				t.Fatalf("base primary artifact no longer resolves")
+			}
+		})
+	}
+}
+
+func TestBuildArtifactIdentityIndexPopulatesMinRAMGB(t *testing.T) {
+	t.Parallel()
+	publicKey, privateKey := testSigningKey(t)
+	ggufHash := strings.Repeat("6", 64)
+	ggufExtra := fmt.Sprintf(
+		`,"gguf-q4":{"allowed_runtime_sources":["llamacpp_loopback"],"hash":%q,"hash_algorithm":"macprovider.gguf-file.v1","min_ram_gb":15.5,"quantization":"q4_k_m","runtime_format":"gguf","size_bytes":654321,"source_ref":{"file_path":"Test-Model-Q4_K_M.gguf","kind":"huggingface_revision","repo_id":"bartowski/Test-Model-GGUF","revision":"1111111111111111111111111111111111111111"},"verification_status":"verified","verified_at":"2026-09-01"}`,
+		ggufHash,
+	)
+	fixture := artifactBoundFeedSet(t, func(candidateSHA string) []byte {
+		return catalogArtifactsFeedWithModels("test-release", "2026-07-10T00:00:00Z", "autotune-policy-v1", candidateSHA, `"test-model":`+artifactModelJSON(ggufExtra))
+	}, privateKey, "test-key", map[string]ed25519.PublicKey{"test-key": publicKey}, privateKey)
+	feeds, err := buyer.LoadAutotuneFeeds(fixture.cfg)
+	if err != nil {
+		t.Fatalf("LoadAutotuneFeeds: %v", err)
+	}
+	idx, err := buyer.BuildArtifactIdentityIndex(feeds)
+	if err != nil {
+		t.Fatalf("BuildArtifactIdentityIndex: %v", err)
+	}
+	binding, ok := idx.Resolve("macprovider.gguf-file.v1", ggufHash)
+	if !ok {
+		t.Fatal("expected gguf-q4 in artifact identity index")
+	}
+	// Fractional 15.5 rounds up (ceil) to 16 GB fail-closed.
+	if binding.Member.MinRAMGB != 16 {
+		t.Fatalf("gguf-q4 Member.MinRAMGB = %d, want 16", binding.Member.MinRAMGB)
+	}
+}
+
+func TestLoadAutotuneFeeds_CatalogV2MultiFormatAndHardwareFields(t *testing.T) {
+	t.Parallel()
+	publicKey, privateKey := testSigningKey(t)
+	primaryHash := strings.Repeat("2", 64)
+	splitHash := strings.Repeat("8", 64)
+	// NVIDIA-only model with safetensors_fp8 primary (no Apple MLX row) + gguf_split secondary.
+	nvidiaModel := fmt.Sprintf(
+		`{"artifacts":{"fp8-vllm":{"allowed_runtime_sources":["vllm_loopback","sglang_loopback"],"hash":%q,"hash_algorithm":"macprovider.safetensors-manifest.v1","kv_cache_dtype":"fp8","max_context_tokens":131072,"min_compute_capability":"8.9","min_memory_gb":72,"min_ram_gb":4,"quantization":"fp8","runtime_format":"safetensors_fp8","size_bytes":70000000000,"source_ref":{"kind":"huggingface_revision","repo_id":"mlx-community/Test-Model-4bit","revision":"1111111111111111111111111111111111111111"},"verification_status":"verified","verified_at":"2026-09-01"},"gguf-split":{"allowed_runtime_sources":["llamacpp_loopback"],"hash":%q,"hash_algorithm":"macprovider.gguf-split-manifest.v1","max_context_tokens":32768,"min_memory_gb":48,"min_ram_gb":48,"quantization":"q4_k_m","runtime_format":"gguf_split","size_bytes":40000000000,"source_ref":{"kind":"huggingface_revision","repo_id":"bartowski/Test-Model-Split-GGUF","revision":"2222222222222222222222222222222222222222"},"verification_status":"verified","verified_at":"2026-09-01"}},"primary_artifact_id":"fp8-vllm","rate_class":"class-120b-moe"}`,
+		primaryHash, splitHash,
+	)
+	fixture := artifactBoundFeedSet(t, func(candidateSHA string) []byte {
+		return catalogArtifactsFeedWithModels("test-release", "2026-07-10T00:00:00Z", "autotune-policy-v1", candidateSHA, `"test-model":`+nvidiaModel)
+	}, privateKey, "test-key", map[string]ed25519.PublicKey{"test-key": publicKey}, privateKey)
+	feeds, err := buyer.LoadAutotuneFeeds(fixture.cfg)
+	if err != nil {
+		t.Fatalf("LoadAutotuneFeeds(NVIDIA-only safetensors_fp8 primary + gguf_split): %v", err)
+	}
+	idx, err := buyer.BuildArtifactIdentityIndex(feeds)
+	if err != nil {
+		t.Fatalf("BuildArtifactIdentityIndex: %v", err)
+	}
+	fp8Binding, ok := idx.Resolve("macprovider.safetensors-manifest.v1", primaryHash)
+	if !ok {
+		t.Fatal("expected fp8-vllm in artifact identity index")
+	}
+	if fp8Binding.Member.MinRAMGB != 72 || fp8Binding.Member.MaxContextTokens != 131072 ||
+		fp8Binding.Member.MinComputeCapability != "8.9" || fp8Binding.Member.KVCacheDType != "fp8" {
+		t.Fatalf("unexpected fp8 member hardware fields: %+v", fp8Binding.Member)
+	}
+	splitBinding, ok := idx.Resolve("macprovider.gguf-split-manifest.v1", splitHash)
+	if !ok || splitBinding.Member.MinRAMGB != 48 || splitBinding.Member.MaxContextTokens != 32768 {
+		t.Fatalf("unexpected gguf-split member: ok=%v member=%+v", ok, splitBinding.Member)
+	}
+}

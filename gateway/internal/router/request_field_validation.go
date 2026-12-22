@@ -61,9 +61,26 @@ func validateRequestFieldNames(body []byte, names ...string) (map[string]json.Ra
 	return fields, nil
 }
 
+// providerFieldUnsupportedMessage refuses OpenRouter-style routing preferences
+// (SPEC-006 §5.4.6 item 5). None is honored, and dropping one silently would
+// let a buyer believe that a constraint such as data_collection:"deny" applies.
+const providerFieldUnsupportedMessage = "provider routing preferences are not supported; remove the provider field"
+
+// refusedProviderField fails decoding when the field states a preference. It
+// is consulted for every occurrence, so a repeated or case-variant name cannot
+// hide one behind a later null.
+type refusedProviderField struct{}
+
+func (*refusedProviderField) UnmarshalJSON(raw []byte) error {
+	if jsonRawIsEmptyValue(raw) {
+		return nil
+	}
+	return errProviderFieldUnsupported
+}
+
 func validateChatRequestFieldNames(body []byte) error {
 	fields, err := validateRequestFieldNames(body,
-		"model", "models", "messages", "max_tokens", "max_completion_tokens", "n", "stream", "stream_options", "response_format", "tools", "prompt_cache_key")
+		"model", "models", "messages", "max_tokens", "max_completion_tokens", "n", "stream", "stream_options", "response_format", "tools", "prompt_cache_key", "logprobs", "top_logprobs", "provider")
 	if err != nil {
 		return err
 	}
@@ -83,7 +100,7 @@ func validateResponsesRequestFieldNames(body []byte) error {
 		"model", "models", "input", "instructions", "tools", "tool_choice",
 		"max_output_tokens", "stream", "previous_response_id", "store",
 		"temperature", "top_p", "response_format", "text", "metadata", "user",
-		"reasoning", "parallel_tool_calls", "conversation", "include", "truncation", "background", "prompt_cache_key")
+		"reasoning", "parallel_tool_calls", "conversation", "include", "truncation", "background", "prompt_cache_key", "provider")
 	if err != nil {
 		return err
 	}

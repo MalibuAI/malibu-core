@@ -30,6 +30,19 @@ type Store struct {
 	mediaRateCard atomic.Pointer[config.MediaRateCard]
 	// videoInputRateCard is billing.video_input_rate_card in force (SPEC-005 §2.1d, #64).
 	videoInputRateCard atomic.Pointer[config.VideoInputRateCard]
+	// hardwareClassProviderShares is billing.hardware_class_provider_shares in force (SPEC-005 §5.6.2).
+	hardwareClassProviderShares atomic.Pointer[map[string]float64]
+	// longContextPrefillTiers is billing.long_context_prefill_tiers in force (SPEC-005 §5.6.2).
+	longContextPrefillTiers atomic.Pointer[[]config.LongContextPrefillTier]
+	// memberTiersPolicy is member_tiers in force (SPEC-005 §5.6.3); nil when disabled.
+	memberTiersPolicy atomic.Pointer[memberTiersPolicy]
+	// unlimitedCfg is unlimited_plan config; nil means the defaults.
+	unlimitedCfg atomic.Pointer[config.UnlimitedPlanConfig]
+	// freeAccessCfg is free_access config; nil means the defaults (off).
+	freeAccessCfg atomic.Pointer[config.FreeAccessConfig]
+	// freeAccessCapLoggedDay is the UTC day whose global free cap exhaustion
+	// was last logged, so it is logged once per day.
+	freeAccessCapLoggedDay atomic.Pointer[string]
 	// keySpendAlertNotify wakes the async key spend-alert delivery worker after commit.
 	keySpendAlertNotify atomic.Pointer[func()]
 	db                  *sql.DB
@@ -51,6 +64,20 @@ type Store struct {
 	// payoutsEnabled mirrors payout.enabled so the provider earnings read
 	// can say whether unpaid USDC has a payout path (SPEC-005 §11.4).
 	payoutsEnabled atomic.Bool
+
+	// routedObserver receives routed late-admit and overdraft events (metrics).
+	routedObserver atomic.Pointer[routedObserverBox]
+	// routedLateAdmitEnabled mirrors routed_billing.late_admit.enabled: while
+	// false, routed admit skips the offline-eligibility read and never
+	// reports offline_eligible (SPEC-005 §2.1d item 6).
+	routedLateAdmitEnabled atomic.Bool
+	// lastPacedPruneMs throttles unlimited_paced_hourly retention deletes to
+	// at most once per hour.
+	lastPacedPruneMs atomic.Int64
+	// rcrDrainCursor advances routed_charge_promo_pending drains past orphan
+	// rows; rcrLastOrphanLogNs rate-limits orphan warnings.
+	rcrDrainCursor     atomic.Int64
+	rcrLastOrphanLogNs atomic.Int64
 
 	// routeSnapshotJournalPruneCursor is the journal id the R-15.10 prune
 	// walk resumes after; the mutex serializes prune runs.
@@ -117,6 +144,9 @@ type Store struct {
 	// earningsViewFallbacks counts earnings reads the rollup could not serve.
 	earningsViewFallbacks atomic.Int64
 	earningsRollupSched   earningsRollupScheduler
+	// readStmts caches prepared statements for the earnings read and rollup
+	// recompute queries (read_stmt_cache.go).
+	readStmts readStmtCache
 	// evidenceRetention holds the SPEC-022 R-15 settings and last report;
 	// evidenceRetentionRun makes runs single-flight.
 	evidenceRetention    evidenceRetentionRuntime
@@ -151,12 +181,19 @@ func NewStore(db *sql.DB) (*Store, error) {
 	if db == nil {
 		return nil, fmt.Errorf("db is required")
 	}
-	s := &Store{db: db, now: time.Now}
-	s.forceCreditHoldSeconds.Store(defaultForceCreditSettlementHoldSeconds)
+	s := newUnmigratedStore(db)
 	if err := s.migrate(context.Background()); err != nil {
 		return nil, err
 	}
 	return s, nil
+}
+
+// newUnmigratedStore is the whole runtime construction of a Store; NewStore
+// adds migrate and OpenSellerOperatorStore adds a schema check instead.
+func newUnmigratedStore(db *sql.DB) *Store {
+	s := &Store{db: db, now: time.Now}
+	s.forceCreditHoldSeconds.Store(defaultForceCreditSettlementHoldSeconds)
+	return s
 }
 
 // SetPayoutsEnabled records whether the payout runner is enabled.
@@ -285,6 +322,9 @@ CREATE TABLE IF NOT EXISTS ledger_request_credits (
     effective_privacy_outcome TEXT NOT NULL DEFAULT 'plaintext',
     positive_verification_excluded INTEGER NOT NULL DEFAULT 0 CHECK(positive_verification_excluded IN (0,1)),
     rewards_excluded INTEGER NOT NULL DEFAULT 0 CHECK(rewards_excluded IN (0,1)),
+    member_pricing_applied INTEGER NOT NULL DEFAULT 0 CHECK(member_pricing_applied IN (0,1)),
+    prompt_cache_hit_rate_per_mtok INTEGER NULL CHECK(prompt_cache_hit_rate_per_mtok IS NULL OR prompt_cache_hit_rate_per_mtok >= 0),
+    prefill_multiplier_ppm INTEGER NOT NULL DEFAULT 1000000 CHECK(prefill_multiplier_ppm >= 1000000),
     UNIQUE(request_id, attempt_n, provider_id),
     CHECK(usage_source != 'null_error' OR gross_credits = 0)
 );
@@ -611,6 +651,10 @@ CREATE TABLE IF NOT EXISTS settlement_receipt_verdicts (
 );
 CREATE INDEX IF NOT EXISTS idx_srv_outcome ON settlement_receipt_verdicts(settlement_outcome, closed, received_at_unix_ms);
 CREATE INDEX IF NOT EXISTS idx_srv_provider_recent ON settlement_receipt_verdicts(provider_id, received_at_unix_ms DESC, id DESC);
+-- Covers the per-provider outcome counts (verified-receipt count, ranged and
+-- unranged receipt summaries) so they read index entries instead of every
+-- verdict row; received_at second keeps the ranged summary's window seek.
+CREATE INDEX IF NOT EXISTS idx_srv_provider_outcome ON settlement_receipt_verdicts(provider_id, received_at_unix_ms, settlement_outcome, receipt_result, closed);
 CREATE INDEX IF NOT EXISTS idx_srv_provider_failed_recent ON settlement_receipt_verdicts(provider_id, received_at_unix_ms DESC, id DESC)
     WHERE closed=1 AND settlement_outcome='quarantined';
 CREATE INDEX IF NOT EXISTS idx_srv_pending_deadline ON settlement_receipt_verdicts(pending_deadline_unix_ms, id)
@@ -769,6 +813,17 @@ CREATE INDEX IF NOT EXISTS idx_lqr_request_latest ON ledger_quarantine_resolutio
 	if err := EnsurePoolProvenRollup(ctx, s.db); err != nil {
 		return err
 	}
+	// After every table rebuild above: a rebuild of a source table drops its
+	// counter triggers, and this rebuilds the totals when any is missing.
+	if err := s.ensurePrepaidLedgerTotals(ctx); err != nil {
+		return err
+	}
+	if err := s.ensureRoutedChargeRollups(ctx); err != nil {
+		return err
+	}
+	if err := s.ensureSelfDealingLookupIndexes(ctx); err != nil {
+		return err
+	}
 	// Last: it fingerprints the payable view rebuilt above and must see every
 	// table rebuild that could have dropped its triggers.
 	if err := s.ensureProviderEarningsRollup(ctx); err != nil {
@@ -778,6 +833,9 @@ CREATE INDEX IF NOT EXISTS idx_lqr_request_latest ON ledger_quarantine_resolutio
 		return err
 	}
 	if err := s.ensureSiblingEvidenceIndexes(ctx); err != nil {
+		return err
+	}
+	if err := s.ensureAdConversionTables(ctx); err != nil {
 		return err
 	}
 	return s.validateRequestLog(ctx)
@@ -988,6 +1046,9 @@ func (s *Store) ensureLedgerRequestCreditSettlementColumns(ctx context.Context) 
 		{"effective_privacy_outcome", `ALTER TABLE ledger_request_credits ADD COLUMN effective_privacy_outcome TEXT NOT NULL DEFAULT 'plaintext'`},
 		{"positive_verification_excluded", `ALTER TABLE ledger_request_credits ADD COLUMN positive_verification_excluded INTEGER NOT NULL DEFAULT 0 CHECK(positive_verification_excluded IN (0,1))`},
 		{"rewards_excluded", `ALTER TABLE ledger_request_credits ADD COLUMN rewards_excluded INTEGER NOT NULL DEFAULT 0 CHECK(rewards_excluded IN (0,1))`},
+		{"member_pricing_applied", `ALTER TABLE ledger_request_credits ADD COLUMN member_pricing_applied INTEGER NOT NULL DEFAULT 0 CHECK(member_pricing_applied IN (0,1))`},
+		{"prompt_cache_hit_rate_per_mtok", `ALTER TABLE ledger_request_credits ADD COLUMN prompt_cache_hit_rate_per_mtok INTEGER NULL CHECK(prompt_cache_hit_rate_per_mtok IS NULL OR prompt_cache_hit_rate_per_mtok >= 0)`},
+		{"prefill_multiplier_ppm", `ALTER TABLE ledger_request_credits ADD COLUMN prefill_multiplier_ppm INTEGER NOT NULL DEFAULT 1000000 CHECK(prefill_multiplier_ppm >= 1000000)`},
 	}
 	for _, col := range add {
 		if cols[col.name] {
@@ -1453,6 +1514,18 @@ ALTER TABLE ledger_provider_identity_snapshots
 ADD COLUMN runtime_source TEXT NULL`); err != nil {
 			return err
 		}
+	}
+	// The Genesis leaderboard reads each provider's newest recorded
+	// runtime_source (genesis.loadIdentityRuntimeSources) on every refresh.
+	// idx_lpis_provider orders a provider's rows by created_at_utc, not id,
+	// so that read sorted every identity row of the provider; this index
+	// holds only rows with a runtime_source, in id order per provider, so the
+	// newest one is a single seek. Built once on first start.
+	if _, err := s.db.ExecContext(ctx, `
+CREATE INDEX IF NOT EXISTS idx_lpis_provider_runtime_source
+    ON ledger_provider_identity_snapshots(provider_id)
+ WHERE COALESCE(runtime_source, '') != ''`); err != nil {
+		return err
 	}
 	return nil
 }

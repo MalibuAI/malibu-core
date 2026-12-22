@@ -30,14 +30,15 @@ type responsesAdapter struct {
 	requestID string
 	now       func() time.Time
 
-	model             string
-	instructions      *string
-	maxOutputTokens   *int64
-	stream            bool
-	tools             []map[string]any
-	toolChoice        any
-	textFormat        any
-	parallelToolCalls bool
+	model               string
+	instructions        *string
+	maxOutputTokens     *int64
+	origMaxOutputTokens *int64
+	stream              bool
+	tools               []map[string]any
+	toolChoice          any
+	textFormat          any
+	parallelToolCalls   bool
 	// promptCacheKey partitions the auto-prefix conversation key; it is not
 	// forwarded in the translated chat body.
 	promptCacheKey string
@@ -49,6 +50,7 @@ type responsesAdapter struct {
 
 	status      int
 	wroteHeader bool
+	earlySSE    bool
 	body        bytes.Buffer
 	lineBuf     bytes.Buffer
 	prepared    []byte
@@ -111,12 +113,17 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 	}
 	adapter := newResponsesAdapter(w, requestID(r), s.now)
 	adapter.supportsCustomTools = func(model string) bool {
+		if base, _, ok := s.resolveReasoningModelAlias(r.Context(), model); ok {
+			model = base
+		}
 		modelCfg, routed, err := s.willDispatchRouted(r.Context(), r, model)
 		return err == nil && routed && modelCfg.Tools && modelCfg.EffectiveCustomTools()
 	}
 	ctx := context.WithValue(r.Context(), responsesAdapterContextKey{}, adapter)
 	s.handleChatCompletions(adapter, r.WithContext(ctx))
-	adapter.finish()
+	if r.Context().Err() == nil || adapter.status != 0 || adapter.body.Len() != 0 {
+		adapter.finish()
+	}
 }
 
 func newResponsesAdapter(dst http.ResponseWriter, requestID string, now func() time.Time) *responsesAdapter {
@@ -136,6 +143,21 @@ func newResponsesAdapter(dst http.ResponseWriter, requestID string, now func() t
 func responsesAdapterFromContext(ctx context.Context) *responsesAdapter {
 	adapter, _ := ctx.Value(responsesAdapterContextKey{}).(*responsesAdapter)
 	return adapter
+}
+
+func (a *responsesAdapter) setEffectiveMaxOutputTokens(limit int64) {
+	if a == nil || limit <= 0 {
+		return
+	}
+	v := limit
+	a.maxOutputTokens = &v
+}
+
+func (a *responsesAdapter) resetForFallbackAttempt() {
+	if a == nil {
+		return
+	}
+	a.maxOutputTokens = a.origMaxOutputTokens
 }
 
 func writeResponsesTranslationError(w http.ResponseWriter, status int, err *responsesTranslationError) {
@@ -161,6 +183,16 @@ func (a *responsesAdapter) Header() http.Header {
 }
 
 func (a *responsesAdapter) WriteHeader(code int) {
+	if a.earlySSE && a.stream && code == http.StatusOK {
+		a.earlySSE = false
+		a.emitResponsesSSE("response.created", map[string]any{
+			"type":            "response.created",
+			"response":        a.responseObject("in_progress", nil),
+			"sequence_number": a.nextSeq(),
+		})
+		a.flush()
+		return
+	}
 	if a.wroteHeader {
 		return
 	}
@@ -213,11 +245,85 @@ func (a *responsesAdapter) Write(p []byte) (int, error) {
 
 // writeSSEComment writes an SSE comment (a keepalive) to a live stream.
 func (a *responsesAdapter) writeSSEComment(p []byte) error {
-	if !a.stream || a.passthrough || a.status != http.StatusOK || a.streamTerminal {
+	if !a.stream || a.passthrough || a.status != http.StatusOK || a.streamTerminal || a.earlySSE {
 		return nil
 	}
 	a.writeBytes(p)
 	return a.writeErr
+}
+
+// startEarlySSEKeepalive flushes HTTP 200 OK with text/event-stream and a raw
+// SSE comment keepalive before response.created.
+func (a *responsesAdapter) startEarlySSEKeepalive() error {
+	if !a.stream || a.passthrough || a.wroteHeader {
+		return nil
+	}
+	a.status = http.StatusOK
+	a.wroteHeader = true
+	a.earlySSE = true
+	h := a.dst.Header()
+	h.Del("Content-Length")
+	h.Set("Content-Type", "text/event-stream; charset=utf-8")
+	h.Set("Cache-Control", "no-store, no-cache, no-transform")
+	h.Set("X-Accel-Buffering", "no")
+	h.Set(unlimitedPriorityHeader, unlimitedLaneSlow)
+	a.dst.WriteHeader(http.StatusOK)
+	a.writeBytes([]byte(": keepalive\n\n"))
+	a.flush()
+	return a.writeErr
+}
+
+// writeRawSSEKeepalive emits a raw SSE comment keepalive during an early hold
+// before response.created.
+func (a *responsesAdapter) writeRawSSEKeepalive() error {
+	if !a.stream || a.passthrough || !a.earlySSE || a.streamTerminal {
+		return nil
+	}
+	a.writeBytes([]byte(": keepalive\n\n"))
+	a.flush()
+	return a.writeErr
+}
+
+// writeEarlySSEError emits a valid Responses SSE response.failed error event
+// when a gateway-owned refusal occurs after early HTTP 200 keepalive commit.
+func (a *responsesAdapter) writeEarlySSEError(_ int, errType, code, msg string) {
+	if !a.stream || a.passthrough || a.streamTerminal {
+		return
+	}
+	a.earlySSE = false
+	a.poisoned = true
+	poisonDedupeCapture(a.dst)
+	if errType == "" {
+		errType = "api_error"
+	}
+	if msg == "" {
+		msg = "Request failed"
+	}
+	errorObject := map[string]any{
+		"code":      code,
+		"message":   msg,
+		"type":      errType,
+		"retryable": gatewayRetryable(code),
+	}
+	response := a.responseObjectWith(a.effectiveResponseID(), a.now().Unix(), "failed", nil, a.streamUsage)
+	response["error"] = errorObject
+	a.emitResponsesSSE("response.failed", map[string]any{
+		"type":            "response.failed",
+		"response":        response,
+		"sequence_number": a.nextSeq(),
+	})
+	a.writeBytes([]byte("data: [DONE]\n\n"))
+	a.flush()
+	a.streamTerminal = true
+}
+
+// markEarlySSEDisconnected marks the stream terminal on client disconnect
+// during an early keepalive hold so finish() does not emit response.failed.
+func (a *responsesAdapter) markEarlySSEDisconnected() {
+	a.earlySSE = false
+	a.poisoned = true
+	poisonDedupeCapture(a.dst)
+	a.streamTerminal = true
 }
 
 func (a *responsesAdapter) Flush() {
@@ -225,6 +331,8 @@ func (a *responsesAdapter) Flush() {
 		a.flush()
 	}
 }
+
+func (a *responsesAdapter) Unwrap() http.ResponseWriter { return a.dst }
 
 func (a *responsesAdapter) beginReplayPassthrough() {
 	a.passthrough = true
@@ -272,6 +380,7 @@ func (a *responsesAdapter) finish() {
 			body, err = a.translateNonStreamingResponse(a.body.Bytes())
 		}
 		if err != nil {
+			a.dst.Header().Del(malibuTEEHeader)
 			writeError(a.dst, http.StatusBadGateway, "api_error", "invalid_provider_response", "Upstream provider returned invalid response")
 			return
 		}
@@ -335,9 +444,13 @@ func (a *responsesAdapter) translateRequest(body []byte) ([]byte, *responsesTran
 		Truncation         *string          `json:"truncation"`
 		Background         *bool            `json:"background"`
 		PromptCacheKey     json.RawMessage  `json:"prompt_cache_key"`
+		Provider           json.RawMessage  `json:"provider"`
 	}
 	if err := json.Unmarshal(body, &req); err != nil {
 		return nil, &responsesTranslationError{code: "invalid_request", message: "Malformed JSON"}
+	}
+	if !jsonRawIsEmptyValue(req.Provider) {
+		return nil, &responsesTranslationError{code: "unsupported_parameter", param: "provider", message: providerFieldUnsupportedMessage}
 	}
 	candidates, candErr := extractChatModelCandidates(req.Models, req.Model)
 	if candErr != nil {
@@ -435,6 +548,7 @@ func (a *responsesAdapter) translateRequest(body []byte) ([]byte, *responsesTran
 	a.promptCacheKey = promptCacheKeyString(req.PromptCacheKey)
 	a.instructions = req.Instructions
 	a.maxOutputTokens = req.MaxOutputTokens
+	a.origMaxOutputTokens = req.MaxOutputTokens
 	a.stream = req.Stream
 	a.tools = responsesToolsEchoFromChatTools(chatTools)
 	a.toolChoice = req.ToolChoice
@@ -1537,6 +1651,9 @@ func (a *responsesAdapter) translateNonStreamingResponse(body []byte) ([]byte, e
 func (a *responsesAdapter) handleChatStreamLine(line string) {
 	if a.streamTerminal {
 		if data, ok := sseDataValue(strings.TrimSpace(line)); ok && data != "[DONE]" {
+			if a.streamOutcome == "" || a.streamOutcome == "ok" {
+				a.streamOutcome = "invalid_provider_response"
+			}
 			a.writeErr = fmt.Errorf("provider data after Responses terminal")
 		}
 		return

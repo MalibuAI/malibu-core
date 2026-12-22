@@ -5,6 +5,8 @@ import (
 	"math"
 	"sort"
 	"strings"
+
+	"github.com/augstar/macprovider-coordinator/internal/config"
 )
 
 const (
@@ -59,6 +61,113 @@ func RateFor(rateCard map[string]RateCardEntry, model string) RateCardEntry {
 		if normalized != model {
 			slog.Info("rate_card_normalized", "event", "rate_card_normalized", "requested", model, "normalized", normalized, "matched", "")
 		}
+	}
+	return RateCardEntry{}
+}
+
+// ResolveBillingModelKey resolves the canonical billing rate-card key,
+// preferring the verified artifact identity's signed catalog model_key when
+// present (Catalog v2 #38 P2) and falling back to NormalizeModelKey(model)
+// only when no verified artifact model_key is available.
+func ResolveBillingModelKey(verifiedArtifactModelKey, model string) string {
+	if key := strings.ToLower(strings.TrimSpace(verifiedArtifactModelKey)); key != "" {
+		return key
+	}
+	return NormalizeModelKey(model)
+}
+
+// RateForArtifact resolves the rate-card entry for a request, preferring the
+// verified artifact's signed catalog model_key before falling back to
+// RateFor(rateCard, model).
+func RateForArtifact(rateCard map[string]RateCardEntry, verifiedArtifactModelKey, model string) RateCardEntry {
+	if key := strings.ToLower(strings.TrimSpace(verifiedArtifactModelKey)); key != "" && rateCard != nil {
+		if entry, ok := rateCard[key]; ok {
+			return entry
+		}
+		if norm := NormalizeModelKey(key); norm != key {
+			if entry, ok := rateCard[norm]; ok {
+				return entry
+			}
+		}
+	}
+	return RateFor(rateCard, model)
+}
+
+// RateForArtifactWithRouted resolves the rate-card entry identically to
+// RateForWithRouted, preferring verifiedArtifactModelKey when present so
+// billing does not rely on fragile namespace stripping when a signed artifact
+// identity is bound (Catalog v2 #38 P2).
+func RateForArtifactWithRouted(rateCard map[string]RateCardEntry, routed map[string]RateCardEntry, verifiedArtifactModelKey, model string) RateCardEntry {
+	if key := strings.ToLower(strings.TrimSpace(verifiedArtifactModelKey)); key != "" {
+		if rateCard != nil {
+			if entry, ok := rateCard[key]; ok {
+				return entry
+			}
+		}
+		if key != "default" && routed != nil {
+			if entry, ok := routed[key]; ok {
+				return entry
+			}
+		}
+		if norm := NormalizeModelKey(key); norm != key {
+			if rateCard != nil {
+				if entry, ok := rateCard[norm]; ok {
+					return entry
+				}
+			}
+			if norm != "default" && routed != nil {
+				if entry, ok := routed[norm]; ok {
+					return entry
+				}
+			}
+		}
+	}
+	return RateForWithRouted(rateCard, routed, model)
+}
+
+// RateForWithRouted resolves model identically to RateFor on
+// EffectiveRewardsConfig(rewards, routed).RateCard: exact match in rewards
+// then routed, then NormalizeModelKey match in rewards then routed, then
+// rewards["default"].
+func RateForWithRouted(rateCard map[string]RateCardEntry, routed map[string]RateCardEntry, model string) RateCardEntry {
+	if len(routed) == 0 {
+		return RateFor(rateCard, model)
+	}
+	if rateCard != nil {
+		if entry, ok := rateCard[model]; ok {
+			return entry
+		}
+	}
+	if model != "default" {
+		if entry, ok := routed[model]; ok {
+			return entry
+		}
+	}
+	normalized := NormalizeModelKey(model)
+	if normalized != model {
+		if rateCard != nil {
+			if entry, ok := rateCard[normalized]; ok {
+				slog.Info("rate_card_normalized", "event", "rate_card_normalized", "requested", model, "normalized", normalized, "matched", normalized)
+				return entry
+			}
+		}
+		if normalized != "default" {
+			if entry, ok := routed[normalized]; ok {
+				slog.Info("rate_card_normalized", "event", "rate_card_normalized", "requested", model, "normalized", normalized, "matched", normalized)
+				return entry
+			}
+		}
+	}
+	if rateCard != nil {
+		if entry, ok := rateCard["default"]; ok {
+			if normalized != model {
+				slog.Info("rate_card_normalized", "event", "rate_card_normalized", "requested", model, "normalized", normalized, "matched", "default")
+			}
+			return entry
+		}
+	}
+	if normalized != model {
+		slog.Info("rate_card_normalized", "event", "rate_card_normalized", "requested", model, "normalized", normalized, "matched", "")
 	}
 	return RateCardEntry{}
 }
@@ -312,7 +421,9 @@ var wholesaleFreeModels = map[string]struct{}{
 // IsWholesaleFreeSKU reports whether the original buyer model string is a
 // declared D1a / SPEC-006 free SKU: it ends in -free and resolves, through
 // NormalizeModelKey, to a declared free model. Any other id ending in -free
-// bills as its paid model. Callers MUST pass the unmodified
+// bills as its paid model, except the free_access model (free_access.go):
+// the gateway sends its -free spellings only as free access admits, and a
+// paid admit of the configured free_access id is refused. Callers MUST pass the unmodified
 // request_log.model, not NormalizeModelKey output.
 func IsWholesaleFreeSKU(model string) bool {
 	raw := strings.ToLower(strings.TrimSpace(model))
@@ -613,4 +724,135 @@ func usageFor(errorCode string, estimatedCompletionTokens *int64) string {
 		return UsageByteEstimated
 	}
 	return UsageProviderReported
+}
+
+// SetHardwareClassProviderShares installs the validated SIGHUP-reloadable
+// billing.hardware_class_provider_shares map on the store (canonicalizing keys
+// to lowercase).
+func (s *Store) SetHardwareClassProviderShares(shares map[string]float64) {
+	if s == nil {
+		return
+	}
+	if len(shares) == 0 {
+		s.hardwareClassProviderShares.Store(nil)
+		return
+	}
+	copied := make(map[string]float64, len(shares))
+	for k, v := range shares {
+		copied[strings.ToLower(strings.TrimSpace(k))] = v
+	}
+	s.hardwareClassProviderShares.Store(&copied)
+}
+
+// HardwareClassProviderShares returns the active hardware-class provider share
+// override map (nil when unset).
+func (s *Store) HardwareClassProviderShares() map[string]float64 {
+	if s == nil {
+		return nil
+	}
+	p := s.hardwareClassProviderShares.Load()
+	if p == nil {
+		return nil
+	}
+	return *p
+}
+
+// SetLongContextPrefillTiers installs the validated SIGHUP-reloadable
+// billing.long_context_prefill_tiers slice on the store.
+func (s *Store) SetLongContextPrefillTiers(tiers []config.LongContextPrefillTier) {
+	if s == nil {
+		return
+	}
+	if len(tiers) == 0 {
+		s.longContextPrefillTiers.Store(nil)
+		return
+	}
+	copied := make([]config.LongContextPrefillTier, len(tiers))
+	copy(copied, tiers)
+	s.longContextPrefillTiers.Store(&copied)
+}
+
+// LongContextPrefillTiers returns the active long-context prefill tiers (nil when unset).
+func (s *Store) LongContextPrefillTiers() []config.LongContextPrefillTier {
+	if s == nil {
+		return nil
+	}
+	p := s.longContextPrefillTiers.Load()
+	if p == nil {
+		return nil
+	}
+	return *p
+}
+
+// ResolveProviderShareBps resolves the provider share in basis points (0..10000)
+// for a serving hardware class. When overrides is empty or does not contain
+// hardwareClass (normalized lowercase), defaultShareBps (e.g. 9000 for 90/10)
+// is returned unchanged.
+func ResolveProviderShareBps(defaultShareBps int64, overrides map[string]float64, hardwareClass string) int64 {
+	if len(overrides) == 0 {
+		return defaultShareBps
+	}
+	cls := strings.ToLower(strings.TrimSpace(hardwareClass))
+	if cls == "" {
+		return defaultShareBps
+	}
+	if share, ok := overrides[cls]; ok && !math.IsNaN(share) && !math.IsInf(share, 0) && share >= 0 && share <= 1 {
+		return ParseShareBps(share)
+	}
+	for k, share := range overrides {
+		if strings.EqualFold(strings.TrimSpace(k), cls) && !math.IsNaN(share) && !math.IsInf(share, 0) && share >= 0 && share <= 1 {
+			return ParseShareBps(share)
+		}
+	}
+	return defaultShareBps
+}
+
+// ResolveLongContextPrefillMultiplierPPM returns the prompt-rate multiplier in
+// PPM for promptTokens against tiers, choosing the highest threshold
+// min_prompt_tokens <= promptTokens. Returns 1_000_000 (1.0x) when tiers is
+// empty or promptTokens is below all configured thresholds.
+func ResolveLongContextPrefillMultiplierPPM(promptTokens int64, tiers []config.LongContextPrefillTier) int64 {
+	if len(tiers) == 0 || promptTokens <= 0 {
+		return globalMultiplierDenom
+	}
+	bestMin := int64(0)
+	bestMult := int64(globalMultiplierDenom)
+	for _, tier := range tiers {
+		if tier.MinPromptTokens <= 0 || promptTokens < tier.MinPromptTokens {
+			continue
+		}
+		if tier.PromptMultiplierPPM < config.MinLongContextPrefillMultiplierPPM || tier.PromptMultiplierPPM > config.MaxLongContextPrefillMultiplierPPM {
+			continue
+		}
+		if tier.MinPromptTokens >= bestMin {
+			bestMin = tier.MinPromptTokens
+			bestMult = tier.PromptMultiplierPPM
+		}
+	}
+	return bestMult
+}
+
+// ApplyLongContextPrefillTier scales the prompt (and prompt cache-hit) rates of
+// rateEntry by the matching long-context prefill tier multiplier, leaving
+// completion rate untouched. Returns rateEntry unchanged when tiers is empty or
+// multiplier == 1_000_000.
+func ApplyLongContextPrefillTier(rateEntry RateCardEntry, promptTokens int64, tiers []config.LongContextPrefillTier) RateCardEntry {
+	mult := ResolveLongContextPrefillMultiplierPPM(promptTokens, tiers)
+	if mult == globalMultiplierDenom {
+		return rateEntry
+	}
+	out := rateEntry
+	if num, ok := checkedMul(rateEntry.PromptCreditsPerMtok, mult); ok {
+		out.PromptCreditsPerMtok = RoundHalfEven(num, globalMultiplierDenom)
+	}
+	if cacheRate := rateEntry.EffectivePromptCacheHitCreditsPerMtok(); cacheRate > 0 {
+		if num, ok := checkedMul(cacheRate, mult); ok {
+			scaled := RoundHalfEven(num, globalMultiplierDenom)
+			if scaled > out.PromptCreditsPerMtok {
+				scaled = out.PromptCreditsPerMtok
+			}
+			out.SetPromptCacheHitCreditsPerMtok(scaled)
+		}
+	}
+	return out
 }

@@ -20,6 +20,24 @@ proofs for that path pass:
 5. **Boundary fuzz + seeded-DB E2E:** The path's `FuzzGolden*` seed suite and
    `TestGoldenPath_*_SeededDB` cross-service E2E test pass.
 
+### Verifier limits
+
+- **State budget.** `verify_specs.py` explores at most 50,000 reachable states
+  per spec by default. A spec may declare its own `max_states`, an integer up to
+  the hard ceiling `MAX_STATES_CEILING` (150,000) in `verify_specs.py`; the
+  ceiling cannot be raised from a spec, and a spec cannot remove the bound.
+  Raise a spec's budget only when its added states model real behaviour that
+  cannot be abstracted further, and say why in the spec's notes. First use:
+  `billing-settlement` (`max_states` 120,000, routed offline admit, SPEC-005
+  §2.1d item 6).
+- **More than one planted defect.** A broken config may list further defects
+  in `additional_defects` (each with `bug_description`, `expected_violation`
+  and `override_actions` / `extra_actions`). Each is applied alone to the base
+  spec and must fail its own expected invariant, so one path can prove more
+  than one invariant catches a bug. First use: `billing-settlement` (an offline
+  overdraft close that drops the overdraft record must fail
+  `BalanceConservation`).
+
 Changes that touch neither golden-path owner files nor `core_files` skip the
 heavy path tests and stay fast. Changes to `core_files` run the full suite
 across all 7 paths.

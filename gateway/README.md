@@ -1,4 +1,4 @@
-# Mac Provider Buyer API Gateway
+# Malibu Buyer API Gateway
 
 Phase 5 gateway implementation for SPEC-006 v0.9.13. The gateway is intentionally separate from `coordinator`: the coordinator remains router-only, while the gateway owns buyer identity, API keys, quota reservations, usage events, feedback events, audit events, status shaping, and kill switches.
 
@@ -17,7 +17,7 @@ Phase 5 gateway implementation for SPEC-006 v0.9.13. The gateway is intentionall
 - Chat/Responses admission rejects duplicate or noncanonical recognized request fields before reservation and dispatch, preventing case-dependent token-cap interpretation across services.
 - Storage-backed per-account concurrency caps.
 - Inbound and outbound `X-MacProvider-*` stripping plus UUID-v4 `X-Request-ID` generation/forwarding.
-- Buyer-safe `/v1/status` from coordinator `/poolz` with redaction and 10-second cache.
+- Buyer-safe `/v1/status` from coordinator `/poolz` with redaction, a 10-second cache, and the last good answer kept for up to 60 seconds through `/poolz` failures.
 - Operator endpoints for feedback summary, kill-switch toggles, capacity signals, Tier 2 quota reduction, Tier 3 public pause, and capacity-tier de-escalation.
 - Deployment templates in `dist/` and AC status matrix in `docs/AC_STATUS.md`.
 
@@ -235,7 +235,7 @@ The gateway trusts nginx-set `X-Real-IP` only when the TCP peer is inside `proxy
 
 SQLite is the v1 storage backend for the single-gateway-instance Pearl VPS deployment. Handler packages depend on `internal/storage` interfaces only; future PostgreSQL, Cloudflare D1, or Workers KV migrations should stay behind those interfaces.
 
-Usage, feedback, audit, demo usage, API-key event, and capacity signal tables are append-only at the database trigger layer. Quota reservation is storage-backed and settled after upstream completion or cancellation. Active quota reservations expire after 24 hours; the gateway reclaims expired reservations before new quota admission and runs a background reaper every hour.
+Usage, feedback, audit, demo usage, API-key event, and capacity signal tables are append-only at the database trigger layer; the one exception is the bounded retention of `usage_events` (35 days) and `concurrency_reservations` (8 days) in SPEC-006 §14.3a, which the triggers enforce. Quota reservation is storage-backed and settled after upstream completion or cancellation. Active quota reservations expire after 24 hours; the gateway reclaims expired reservations before new quota admission and runs a background reaper every hour.
 
 When provider usage is absent, the gateway estimates prompt or emitted completion tokens with `ceil(bytes / 4)` and records the source as `gateway_estimated`.
 
@@ -246,7 +246,7 @@ At capacity Tier 2 the effective account daily token quota is halved. At Tier 3 
 - `401 missing_bearer_token` or `invalid_api_key`: check the `Authorization: Bearer mp_*` header and `MACPROVIDER_KEY_HASH_SECRET`.
 - `403 api_key_revoked`: rotate/reissue the account key.
 - `429 quota_exhausted`: inspect `/v1/usage` and `X-RateLimit-Reset`.
-- `503 coordinator_unavailable`: check coordinator buyer URL and loopback binding.
+- `503 service_unavailable` (log reason `coordinator_unavailable`): check coordinator buyer URL and loopback binding.
 - `503 provider_unavailable`: coordinator had no immediate provider slot; quota reservation is refunded.
 - `503 public_api_paused`: operator all-public kill switch is active and persisted in `gateway.yaml`.
 - `503 demo_paused`: demo-only kill switch is active; bearer-key traffic should still work.

@@ -46,10 +46,10 @@ const (
 	keyBudgetCallTimeout = 10 * time.Second
 )
 
-type keyAllowedModelsStore interface {
-	SetAPIKeyAllowedModels(ctx context.Context, keyID string, allowedModels []string, now time.Time) error
+type keyPolicyStore interface {
+	SetAPIKeyAllowedModels(ctx context.Context, keyID string, allowedModels []string, defaultTrustTier string, now time.Time) error
+	InsertAPIKeyAllowedModelsIfAbsent(ctx context.Context, keyID string, allowedModels []string, defaultTrustTier string, now time.Time) error
 	InvalidateAPIKeyAllowedModels(ctx context.Context, keyID string) error
-	InsertAPIKeyAllowedModelsIfAbsent(ctx context.Context, keyID string, allowedModels []string, now time.Time) error
 }
 
 // keyAllowedModelsGenerations counts mirror invalidations per key. A re-read
@@ -77,6 +77,7 @@ type coordinatorKeyBudget struct {
 	BudgetInterval          string   `json:"budget_interval,omitempty"`
 	BudgetPeriodStart       string   `json:"budget_period_start,omitempty"`
 	AllowedModels           []string `json:"allowed_models,omitempty"`
+	DefaultTrustTier        string   `json:"default_trust_tier,omitempty"`
 	SpendAlertWebhookURL    string   `json:"spend_alert_webhook_url,omitempty"`
 	SpendAlertThresholdsPct []int    `json:"spend_alert_thresholds_pct,omitempty"`
 	SpendAlertSecretSet     bool     `json:"spend_alert_secret_set,omitempty"`
@@ -85,6 +86,10 @@ type coordinatorKeyBudget struct {
 
 func (b coordinatorKeyBudget) hasSafetyControl() bool {
 	return b.BudgetCredits != nil || len(b.AllowedModels) > 0 || b.SpendAlertWebhookURL != ""
+}
+
+func (b coordinatorKeyBudget) hasNonStandardDefaultTrustTier() bool {
+	return b.DefaultTrustTier != "" && b.DefaultTrustTier != trustTierStandard
 }
 
 // keyManagementLocks serialize, per account, each budget/policy change,
@@ -125,7 +130,7 @@ func (s *Server) callKeyBudgets(ctx context.Context, method, route, accountID, r
 	if base == "" {
 		return 0, nil, errKeyBudgetsUnconfigured
 	}
-	timeout := s.cfg.CoordinatorTimeout()
+	timeout := s.policy().CoordinatorTimeout()
 	if timeout <= 0 || timeout > keyBudgetCallTimeout {
 		timeout = keyBudgetCallTimeout
 	}
@@ -182,15 +187,19 @@ func (s *Server) keyBudgetsFor(ctx context.Context, accountID, reqID string) (ma
 // Empty allowedModels allows all models; non-empty fails closed using
 // NormalizeModelKey equivalence.
 func keyModelAllowed(allowedModels []string, model string) bool {
+	return keyModelAllowedWithPolicy(allowedModels, model, nil)
+}
+
+func keyModelAllowedWithPolicy(allowedModels []string, model string, pol *RuntimePolicy) bool {
 	if len(allowedModels) == 0 {
 		return true
 	}
-	reqNorm := config.NormalizeModelKey(model)
+	reqNorm := pol.NormalizeModelKey(model)
 	if reqNorm == "" {
 		return false
 	}
 	for _, allowed := range allowedModels {
-		if config.NormalizeModelKey(allowed) == reqNorm {
+		if pol.NormalizeModelKey(allowed) == reqNorm {
 			return true
 		}
 	}
@@ -201,10 +210,14 @@ func keyModelAllowed(allowedModels []string, model string) bool {
 // when the calling API key has a non-empty allowed_models allowlist that does
 // not include model. Returns true when dispatch may proceed.
 func enforceKeyAllowedModel(w http.ResponseWriter, allowedModels []string, model string) bool {
+	return enforceKeyAllowedModelWithPolicy(w, allowedModels, model, nil)
+}
+
+func enforceKeyAllowedModelWithPolicy(w http.ResponseWriter, allowedModels []string, model string, pol *RuntimePolicy) bool {
 	if len(allowedModels) == 0 {
 		return true
 	}
-	if !keyModelAllowed(allowedModels, model) {
+	if !keyModelAllowedWithPolicy(allowedModels, model, pol) {
 		writeError(w, http.StatusForbidden, "permission_error", "model_not_allowed_for_key", keyModelNotAllowedMessage)
 		return false
 	}
@@ -217,32 +230,36 @@ func enforceKeyAllowedModel(w http.ResponseWriter, allowedModels []string, model
 // the coordinator cannot answer. Every write path either stores the
 // coordinator's value or leaves the key unsynced, never a stale value.
 
-// mirrorKeyAllowedModels stores the coordinator's allowlist for keyID. If the
-// write fails it falls back to invalidating the row; it returns an error only
-// when the key may still carry a stale mirror.
-func (s *Server) mirrorKeyAllowedModels(ctx context.Context, keyID string, allowedModels []string) error {
-	st, ok := s.store.(keyAllowedModelsStore)
+// mirrorKeyAllowedModels stores the coordinator's allowlist and default trust
+// tier for keyID. If the write fails it falls back to invalidating the row; it
+// returns an error only when the key may still carry a stale mirror.
+func (s *Server) mirrorKeyAllowedModels(ctx context.Context, keyID string, allowedModels []string, defaultTrustTier string) error {
+	ps, ok := s.store.(keyPolicyStore)
 	if !ok {
 		return nil
+	}
+	normTier, valid := normalizeDefaultTrustTier(defaultTrustTier)
+	if !valid {
+		return errors.New("key budgets: invalid mirrored default_trust_tier")
 	}
 	// The coordinator has already committed: a client disconnect must not
 	// abort the local write.
 	ctx = context.WithoutCancel(ctx)
-	if err := st.SetAPIKeyAllowedModels(ctx, keyID, allowedModels, time.Now().UTC()); err == nil {
+	if err := ps.SetAPIKeyAllowedModels(ctx, keyID, allowedModels, normTier, time.Now().UTC()); err == nil {
 		return nil
 	}
 	mu := keyAllowedModelsLock(keyID)
 	mu.Lock()
 	defer mu.Unlock()
 	keyAllowedModelsGeneration(keyID).Add(1)
-	return st.InvalidateAPIKeyAllowedModels(ctx, keyID)
+	return ps.InvalidateAPIKeyAllowedModels(ctx, keyID)
 }
 
 // invalidateKeyAllowedModels marks keyID unsynced before its policy changes,
 // so a crash between the coordinator commit and the mirror write cannot
 // leave the old allowlist in force.
 func (s *Server) invalidateKeyAllowedModels(ctx context.Context, keyID string) error {
-	st, ok := s.store.(keyAllowedModelsStore)
+	ps, ok := s.store.(keyPolicyStore)
 	if !ok {
 		return nil
 	}
@@ -250,7 +267,7 @@ func (s *Server) invalidateKeyAllowedModels(ctx context.Context, keyID string) e
 	mu.Lock()
 	defer mu.Unlock()
 	keyAllowedModelsGeneration(keyID).Add(1)
-	return st.InvalidateAPIKeyAllowedModels(ctx, keyID)
+	return ps.InvalidateAPIKeyAllowedModels(ctx, keyID)
 }
 
 // syncKeyAllowedModels fills v.AllowedModels from the coordinator when the
@@ -267,26 +284,36 @@ func (s *Server) syncKeyAllowedModels(ctx context.Context, v *storage.KeyValidat
 	budgets, err := s.keyBudgetsFor(ctx, v.AccountID, reqID)
 	switch {
 	case errors.Is(err, errKeyBudgetsUnconfigured), errors.Is(err, errKeyBudgetsAbsent):
-		// No policy can be read, so this request runs unrestricted, but
-		// nothing is stored: the key is re-read once the route answers.
+		// Per SPEC-052-R006, an unconfigured coordinator or one returning 404
+		// (no key-budget route) holds no key policy, so this request runs
+		// unrestricted at standard tier without persisting to the mirror
+		// (the key re-reads once the route exists). Any transport error, 5xx,
+		// or unreadable response returns err and fails closed with 503.
 		v.AllowedModels = nil
+		v.DefaultTrustTier = trustTierStandard
 		v.AllowedModelsSynced = true
 		return nil
 	case err != nil:
 		return err
 	}
-	own := budgets[v.KeyID].AllowedModels
+	ownPolicy := budgets[v.KeyID]
+	own := ownPolicy.AllowedModels
+	ownTier, ok := normalizeDefaultTrustTier(ownPolicy.DefaultTrustTier)
+	if !ok {
+		return errors.New("key budgets: coordinator returned invalid default_trust_tier")
+	}
 	// Store only the caller's own key, only if its row is still absent and no
 	// PATCH invalidated it meanwhile; a PATCH's own rewrite always wins.
-	if st, ok := s.store.(keyAllowedModelsStore); ok {
+	if ps, ok := s.store.(keyPolicyStore); ok {
 		mu := keyAllowedModelsLock(v.KeyID)
 		mu.Lock()
 		if gen.Load() == before {
-			_ = st.InsertAPIKeyAllowedModelsIfAbsent(context.WithoutCancel(ctx), v.KeyID, own, time.Now().UTC())
+			_ = ps.InsertAPIKeyAllowedModelsIfAbsent(context.WithoutCancel(ctx), v.KeyID, own, ownTier, time.Now().UTC())
 		}
 		mu.Unlock()
 	}
 	v.AllowedModels = own
+	v.DefaultTrustTier = ownTier
 	v.AllowedModelsSynced = true
 	return nil
 }
@@ -301,7 +328,7 @@ func (s *Server) enforceKeyAllowedModelFor(w http.ResponseWriter, r *http.Reques
 		writeKeyBudgetsUnavailable(w)
 		return false, http.StatusServiceUnavailable, "key_budgets_unavailable"
 	}
-	if !enforceKeyAllowedModel(w, v.AllowedModels, model) {
+	if !enforceKeyAllowedModelWithPolicy(w, v.AllowedModels, model, s.policy()) {
 		return false, http.StatusForbidden, "model_not_allowed_for_key"
 	}
 	return true, 0, ""
@@ -352,6 +379,7 @@ func keyBudgetPublicFields(b coordinatorKeyBudget, locked bool) map[string]any {
 		"budget_interval":            cmp.Or(b.BudgetInterval, "none"),
 		"budget_period_start":        nil,
 		"allowed_models":             nonNilStrings(b.AllowedModels),
+		"default_trust_tier":         cmp.Or(b.DefaultTrustTier, trustTierStandard),
 		"spend_alert_webhook_url":    nil,
 		"spend_alert_thresholds_pct": nonNilInts(b.SpendAlertThresholdsPct),
 		"spend_alert_secret_set":     b.SpendAlertSecretSet,
@@ -430,6 +458,7 @@ func normalizeKeyBudgetPatchBody(raw []byte) ([]byte, *keyPatchValidationError) 
 		ResetSpent              *bool           `json:"reset_spent"`
 		BudgetInterval          json.RawMessage `json:"budget_interval"`
 		AllowedModels           json.RawMessage `json:"allowed_models"`
+		DefaultTrustTier        json.RawMessage `json:"default_trust_tier"`
 		SpendAlertWebhookURL    json.RawMessage `json:"spend_alert_webhook_url"`
 		SpendAlertThresholdsPct json.RawMessage `json:"spend_alert_thresholds_pct"`
 		RotateSpendAlertSecret  *bool           `json:"rotate_spend_alert_secret"`
@@ -446,6 +475,7 @@ func normalizeKeyBudgetPatchBody(raw []byte) ([]byte, *keyPatchValidationError) 
 	rotateSecret := req.RotateSpendAlertSecret != nil && *req.RotateSpendAlertSecret
 	hasAction := len(req.BudgetCredits) > 0 || resetSpent ||
 		len(req.BudgetInterval) > 0 || len(req.AllowedModels) > 0 ||
+		len(req.DefaultTrustTier) > 0 ||
 		len(req.SpendAlertWebhookURL) > 0 || len(req.SpendAlertThresholdsPct) > 0 ||
 		rotateSecret
 	if !hasAction {
@@ -535,6 +565,27 @@ func normalizeKeyBudgetPatchBody(raw []byte) ([]byte, *keyPatchValidationError) 
 			}
 			sort.Strings(canon)
 			out["allowed_models"] = canon
+		}
+	}
+	if len(req.DefaultTrustTier) > 0 {
+		if string(req.DefaultTrustTier) == "null" {
+			out["default_trust_tier"] = trustTierStandard
+		} else {
+			var tier string
+			if err := json.Unmarshal(req.DefaultTrustTier, &tier); err != nil {
+				return nil, &keyPatchValidationError{
+					code: "invalid_default_trust_tier",
+					msg:  "default_trust_tier must be one of standard, zdr, relay-blind, tee, or null",
+				}
+			}
+			normTier, ok := normalizeDefaultTrustTier(tier)
+			if !ok {
+				return nil, &keyPatchValidationError{
+					code: "invalid_default_trust_tier",
+					msg:  "default_trust_tier must be one of standard, zdr, relay-blind, tee, or null",
+				}
+			}
+			out["default_trust_tier"] = normTier
 		}
 	}
 	if len(req.SpendAlertWebhookURL) > 0 {
@@ -630,7 +681,7 @@ func (s *Server) patchKey(w http.ResponseWriter, r *http.Request, keyID string) 
 		return
 	}
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Could not read request body")
+		writeRequestBodyReadError(w, err)
 		return
 	}
 	forwardBody, valErr := normalizeKeyBudgetPatchBody(raw)
@@ -691,6 +742,8 @@ func (s *Server) patchKey(w http.ResponseWriter, r *http.Request, keyID string) 
 			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_budget", "budget_credits must be a non-negative integer or null")
 		case "invalid_allowed_models":
 			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_allowed_models", "allowed_models must contain at most 50 valid model IDs")
+		case "invalid_default_trust_tier":
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_default_trust_tier", "default_trust_tier must be one of standard, zdr, relay-blind, tee, or null")
 		case "invalid_budget_interval":
 			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_budget_interval", "budget_interval must be one of none, daily, weekly, monthly")
 		case "invalid_webhook_url":
@@ -710,7 +763,7 @@ func (s *Server) patchKey(w http.ResponseWriter, r *http.Request, keyID string) 
 		}
 		// Best effort: on failure the key stays unsynced (invalidated above)
 		// and its next inference request re-reads the coordinator.
-		mirrored = s.mirrorKeyAllowedModels(putCtx, keyID, b.AllowedModels) == nil
+		mirrored = s.mirrorKeyAllowedModels(putCtx, keyID, b.AllowedModels, b.DefaultTrustTier) == nil
 		setNoStoreHeaders(w.Header())
 		writeJSON(w, http.StatusOK, keyBudgetPublicFields(b, false))
 	}
@@ -736,9 +789,9 @@ func accountHasActiveKey(keys []storage.APIKeySummary, keyID string) bool {
 }
 
 // keyRotationBlocked reports whether the key has any safety control (budget,
-// allowed_models, or spend-alert webhook), which a rotation would drop
-// (SPEC-052-R006). It fails closed when policies may exist but the coordinator
-// cannot say.
+// allowed_models, spend-alert webhook) or non-standard default_trust_tier,
+// which a rotation would drop (SPEC-052-R006). It fails closed when policies
+// may exist but the coordinator cannot say.
 func (s *Server) keyRotationBlocked(ctx context.Context, accountID, keyID, reqID string) (bool, error) {
 	budgets, err := s.keyBudgetsFor(ctx, accountID, reqID)
 	if errors.Is(err, errKeyBudgetsUnconfigured) || errors.Is(err, errKeyBudgetsAbsent) {
@@ -747,7 +800,8 @@ func (s *Server) keyRotationBlocked(ctx context.Context, accountID, keyID, reqID
 	if err != nil {
 		return false, err
 	}
-	return budgets[keyID].hasSafetyControl(), nil
+	b := budgets[keyID]
+	return b.hasSafetyControl() || b.hasNonStandardDefaultTrustTier(), nil
 }
 
 // keyBudgetLocked reports whether the calling key may not manage keys: it has

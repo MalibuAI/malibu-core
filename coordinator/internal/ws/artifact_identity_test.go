@@ -305,14 +305,15 @@ func TestModelAdmissionOfferArtifactHashesAreKeyedByCanonicalAlgorithm(t *testin
 		hashes map[string]string
 		ok     bool
 	}{
-		"gguf":              {map[string]string{modelidentity.GGUFFileV1: hex("c")}, true},
-		"snapshot manifest": {map[string]string{modelidentity.SnapshotManifestV1: hex("d")}, true},
-		"both":              {map[string]string{modelidentity.GGUFFileV1: hex("c"), modelidentity.SnapshotManifestV1: hex("d")}, true},
-		"empty":             {map[string]string{}, true},
-		"free token":        {map[string]string{"gguf": hex("c")}, false},
-		"generic name":      {map[string]string{"sha256": hex("c")}, false},
-		"weights manifest":  {map[string]string{modelidentity.SafetensorsManifestV1: hex("c")}, false},
-		"uppercase digest":  {map[string]string{modelidentity.GGUFFileV1: strings.ToUpper(hex("c"))}, false},
+		"gguf":                 {map[string]string{modelidentity.GGUFFileV1: hex("c")}, true},
+		"gguf split manifest":  {map[string]string{modelidentity.GGUFSplitManifestV1: hex("e")}, true},
+		"snapshot manifest":    {map[string]string{modelidentity.SnapshotManifestV1: hex("d")}, true},
+		"safetensors manifest": {map[string]string{modelidentity.SafetensorsManifestV1: hex("c")}, true},
+		"both":                 {map[string]string{modelidentity.GGUFFileV1: hex("c"), modelidentity.SnapshotManifestV1: hex("d")}, true},
+		"empty":                {map[string]string{}, true},
+		"free token":           {map[string]string{"gguf": hex("c")}, false},
+		"generic name":         {map[string]string{"sha256": hex("c")}, false},
+		"uppercase digest":     {map[string]string{modelidentity.GGUFFileV1: strings.ToUpper(hex("c"))}, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			maxContext := 2048

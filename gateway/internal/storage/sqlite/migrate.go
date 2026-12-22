@@ -91,6 +91,20 @@ CREATE INDEX IF NOT EXISTS idx_quota_expires_at ON quota_reservations(expires_at
 CREATE INDEX IF NOT EXISTS idx_quota_request ON quota_reservations(request_id);
 `
 
+// quotaReservationsSweepIndexDDL holds the partial indexes of the hold
+// expiry sweeps. It runs after
+// quotaReservationsAuxiliaryDDL wherever that runs (fresh install and the
+// stale_held rebuild). Unversioned and additive: an older gateway ignores
+// these indexes.
+const quotaReservationsSweepIndexDDL = `
+-- Expiry of active holds: the per-account sweep inside ReserveQuota and
+-- AdmitWalletSessionInference probes (account_id, expires_at) and the
+-- background sweep ranges over expires_at. Both cover only active rows,
+-- so they stay small while terminal rows accumulate.
+CREATE INDEX IF NOT EXISTS idx_quota_active_account_expires ON quota_reservations(account_id, expires_at) WHERE status = 'active';
+CREATE INDEX IF NOT EXISTS idx_quota_active_expires ON quota_reservations(expires_at) WHERE status = 'active';
+`
+
 const walletSessionDDL = `
 CREATE TABLE IF NOT EXISTS wallet_session_challenges (
 	nonce_hash BLOB PRIMARY KEY,
@@ -272,9 +286,22 @@ CREATE TRIGGER IF NOT EXISTS usage_events_no_update BEFORE UPDATE ON usage_event
 BEGIN
 	SELECT RAISE(ABORT, 'usage_events are append-only');
 END;
+` + usageEventsNoDeleteTriggerDDL
+
+// usageEventsNoDeleteTriggerDDL guards usage_events deletes (decision log
+// Entry 77A): a row may be deleted only once it is older than
+// usageEventsRetentionFloor (35 days) and its created_at has the RFC3339
+// shape the store writes; every other delete still aborts. The floor is
+// fixed here, not read from config. The name is unchanged, so an older
+// binary's CREATE TRIGGER IF NOT EXISTS is a no-op where this one exists.
+// Shared by usageEventsAuxiliaryDDL (fresh installs and the table
+// rebuilds) and ensureRetentionDeleteTriggers so the text is identical.
+const usageEventsNoDeleteTriggerDDL = `
 CREATE TRIGGER IF NOT EXISTS usage_events_no_delete BEFORE DELETE ON usage_events
+WHEN OLD.created_at >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-35 days')
+	OR OLD.created_at NOT GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]*Z'
 BEGIN
-	SELECT RAISE(ABORT, 'usage_events are append-only');
+	SELECT RAISE(ABORT, 'usage_events are append-only until the retention floor');
 END;
 `
 
@@ -414,6 +441,7 @@ CREATE TABLE IF NOT EXISTS oauth_handoffs (
 	token_hash BLOB PRIMARY KEY,
 	account_id TEXT NOT NULL REFERENCES accounts(account_id),
 	action TEXT NOT NULL DEFAULT '' CHECK (action IN ('', 'mint')),
+	is_new_account INTEGER NOT NULL DEFAULT 0 CHECK (is_new_account IN (0, 1)),
 	created_at TEXT NOT NULL,
 	expires_at TEXT NOT NULL,
 	consumed_at TEXT NOT NULL DEFAULT ''
@@ -521,6 +549,7 @@ CREATE INDEX IF NOT EXISTS idx_api_keys_account ON api_keys(account_id);
 CREATE TABLE IF NOT EXISTS api_key_allowed_models (
 	key_id TEXT PRIMARY KEY,
 	allowed_models_json TEXT NOT NULL DEFAULT '[]',
+	default_trust_tier TEXT NOT NULL DEFAULT 'standard' CHECK (default_trust_tier IN ('standard', 'zdr', 'relay-blind', 'tee')),
 	updated_at TEXT NOT NULL
 );
 
@@ -697,8 +726,79 @@ CREATE TRIGGER IF NOT EXISTS demo_session_events_no_delete BEFORE DELETE ON demo
 BEGIN
 	SELECT RAISE(ABORT, 'demo_session_events are append-only');
 END;
+` + concurrencyReservationsNoDeleteTriggerDDL
+
+// concurrencyReservationsNoDeleteTriggerDDL guards concurrency_reservations
+// deletes (decision log Entry 77A): only a finished row
+// (status released or expired) older than
+// concurrencyReservationsRetentionFloor (8 days) whose created_at has the
+// RFC3339 shape the store writes may be deleted. An active row always
+// aborts. Shared by schemaSQL and ensureRetentionDeleteTriggers so fresh and
+// migrated databases carry the same text.
+const concurrencyReservationsNoDeleteTriggerDDL = `
 CREATE TRIGGER IF NOT EXISTS concurrency_reservations_no_delete BEFORE DELETE ON concurrency_reservations
+WHEN OLD.status = 'active'
+	OR OLD.created_at >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-8 days')
+	OR OLD.created_at NOT GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]*Z'
 BEGIN
-	SELECT RAISE(ABORT, 'concurrency_reservations cannot be deleted');
+	SELECT RAISE(ABORT, 'concurrency_reservations cannot be deleted until finished and past the retention floor');
 END;
-	`
+`
+
+// supportTicketsDDL holds the unified first-party support chat and ticketing
+// tables. Unversioned and additive so older gateways safely ignore them.
+const supportTicketsDDL = `
+CREATE TABLE IF NOT EXISTS support_tickets (
+	ticket_id TEXT PRIMARY KEY,
+	account_id TEXT NOT NULL DEFAULT '',
+	visitor_token_hash TEXT NOT NULL DEFAULT '',
+	visitor_email TEXT NOT NULL DEFAULT '',
+	channel TEXT NOT NULL CHECK (channel IN ('web_chat', 'console_chat', 'console_ticket', 'email')),
+	category TEXT NOT NULL CHECK (category IN ('billing', 'plans', 'api_error', 'account_keys', 'general', 'other')),
+	subject TEXT NOT NULL,
+	status TEXT NOT NULL CHECK (status IN ('open', 'waiting_on_user', 'escalated', 'resolved', 'closed')),
+	priority TEXT NOT NULL DEFAULT 'normal' CHECK (priority IN ('low', 'normal', 'high', 'urgent')),
+	handler_mode TEXT NOT NULL DEFAULT 'agent_copilot' CHECK (handler_mode IN ('agent_auto', 'agent_copilot', 'human_only')),
+	attached_request_id TEXT NOT NULL DEFAULT '',
+	source_page TEXT NOT NULL DEFAULT '',
+	last_user_activity_at TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL,
+	closed_at TEXT NOT NULL DEFAULT '',
+	CHECK (account_id != '' OR visitor_token_hash != '')
+);
+
+CREATE INDEX IF NOT EXISTS idx_support_tickets_account_updated ON support_tickets(account_id, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_support_tickets_visitor_updated ON support_tickets(visitor_token_hash, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_support_tickets_status_updated ON support_tickets(status, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS support_ticket_messages (
+	message_id TEXT PRIMARY KEY,
+	ticket_id TEXT NOT NULL REFERENCES support_tickets(ticket_id),
+	sender_role TEXT NOT NULL CHECK (sender_role IN ('user', 'agent', 'approver', 'operator')),
+	sender_label TEXT NOT NULL DEFAULT '',
+	body TEXT NOT NULL,
+	is_internal_note INTEGER NOT NULL DEFAULT 0 CHECK (is_internal_note IN (0, 1)),
+	created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_support_messages_ticket_created ON support_ticket_messages(ticket_id, created_at ASC, message_id ASC);
+
+-- Agent replies on agent_copilot tickets wait here for operator approval.
+-- A separate table (not a column) so gateways without draft support can
+-- never show a draft to a customer.
+CREATE TABLE IF NOT EXISTS support_ticket_drafts (
+	draft_id TEXT PRIMARY KEY,
+	ticket_id TEXT NOT NULL REFERENCES support_tickets(ticket_id),
+	sender_label TEXT NOT NULL DEFAULT '',
+	body TEXT NOT NULL,
+	proposed_next_status TEXT NOT NULL DEFAULT '' CHECK (proposed_next_status IN ('', 'open', 'waiting_on_user', 'resolved')),
+	state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'approved', 'discarded')),
+	message_id TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL,
+	decided_at TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_support_drafts_ticket_state ON support_ticket_drafts(ticket_id, state, created_at ASC);
+CREATE INDEX IF NOT EXISTS idx_support_tickets_visitor_created ON support_tickets(created_at) WHERE account_id = '';
+`

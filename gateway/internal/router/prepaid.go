@@ -103,7 +103,7 @@ func (s *Server) handleBalance(w http.ResponseWriter, r *http.Request) {
 		}
 		reqBody = raw
 	}
-	timeout := s.cfg.CoordinatorTimeout()
+	timeout := s.policy().CoordinatorTimeout()
 	target := strings.TrimRight(s.coordinatorBuyerURL(), "/") + prepaidUpstreamPrefix + route
 	resourceURL := strings.TrimRight(s.cfg.Public.BaseURL, "/") + "/v1/balance/topup"
 	if route == "topup" {
@@ -638,7 +638,7 @@ func (s *Server) applyPrepaidOutcomeLocked(ctx context.Context, accountID string
 	if !s.recordPrepaidZeroProbeIfUnchanged(accountID, s.now().UTC(), startSeq) {
 		return false
 	}
-	if clearPrepaid && !s.isPrepaidOnlyAccountBestEffort(accountID) {
+	if clearPrepaid && (isInstantSignupAccount(accountID) || !s.isPrepaidOnlyAccountBestEffort(accountID)) {
 		s.notePrepaidMarker(ctx, accountID, false)
 	}
 	return false
@@ -671,7 +671,11 @@ func (s *Server) probePrepaidBalanceStatusOpts(ctx context.Context, accountID st
 		return false, false, false
 	}
 	var fl *syncProbeFlight
+	leaderCancelRetries := 0
 	for {
+		if ctx.Err() != nil {
+			return false, false, false
+		}
 		now := s.now().UTC()
 		s.prepaidZeroProbeMu.Lock()
 		if !ignoreZeroCooldown && !forceFresh {
@@ -691,6 +695,13 @@ func (s *Server) probePrepaidBalanceStatusOpts(ctx context.Context, accountID st
 			case <-existing.done:
 			case <-ctx.Done():
 				return false, false, false
+			}
+			if existing.leaderCanceled && ctx.Err() == nil {
+				if leaderCancelRetries < 2 {
+					leaderCancelRetries++
+					continue
+				}
+				return false, false, true
 			}
 			if !forceFresh {
 				return existing.funded, existing.confirmedZero, existing.semSaturated
@@ -714,14 +725,45 @@ func (s *Server) probePrepaidBalanceStatusOpts(ctx context.Context, accountID st
 		close(fl.done)
 	}()
 
+	if isInstantSignupAccount(accountID) && s.instantFundingProbeSem != nil {
+		waitTimer := time.NewTimer(150 * time.Millisecond)
+		select {
+		case s.instantFundingProbeSem <- struct{}{}:
+			waitTimer.Stop()
+			defer func() { <-s.instantFundingProbeSem }()
+		case <-ctx.Done():
+			waitTimer.Stop()
+			// Outer defer removes fl under prepaidZeroProbeMu before close(fl.done);
+			// canceled leaders never call recordPrepaidZeroProbe*.
+			s.prepaidZeroProbeMu.Lock()
+			fl.leaderCanceled = true
+			s.prepaidZeroProbeMu.Unlock()
+			return false, false, false
+		case <-waitTimer.C:
+			s.prepaidZeroProbeMu.Lock()
+			fl.semSaturated = true
+			s.prepaidZeroProbeMu.Unlock()
+			return false, false, true
+		}
+	}
 	if s.syncFundingProbeSem != nil {
 		waitTimer := time.NewTimer(150 * time.Millisecond)
-		defer waitTimer.Stop()
 		select {
 		case s.syncFundingProbeSem <- struct{}{}:
+			waitTimer.Stop()
 			defer func() { <-s.syncFundingProbeSem }()
+		case <-ctx.Done():
+			waitTimer.Stop()
+			// Outer defer removes fl under prepaidZeroProbeMu before close(fl.done);
+			// canceled leaders never call recordPrepaidZeroProbe*.
+			s.prepaidZeroProbeMu.Lock()
+			fl.leaderCanceled = true
+			s.prepaidZeroProbeMu.Unlock()
+			return false, false, false
 		case <-waitTimer.C:
+			s.prepaidZeroProbeMu.Lock()
 			fl.semSaturated = true
+			s.prepaidZeroProbeMu.Unlock()
 			return false, false, true
 		}
 	}

@@ -11,6 +11,22 @@ var (
 	ErrReservationTerminal = errors.New("quota reservation is terminal")
 	ErrRateLimit           = errors.New("rate limit exceeded")
 	ErrOAuthStateCap       = errors.New("oauth state cap exceeded")
+	// ErrRequestIDAlreadySettled: AcquireConcurrency refuses a request id
+	// that already has a usage_events row for the account. Handlers answer
+	// 409 duplicate_request_id.
+	ErrRequestIDAlreadySettled = errors.New("request id already settled for this account")
+	// ErrDeviceAuthCapacity: too many live device authorizations
+	// (SPEC-006-R040); the start request is refused, nothing is stored.
+	ErrDeviceAuthCapacity = errors.New("device authorization capacity exceeded")
+	// ErrDeviceAuthSubnetCapacity: the start subnet already holds its share
+	// of live device authorizations.
+	ErrDeviceAuthSubnetCapacity = errors.New("device authorization subnet capacity exceeded")
+	// ErrDeviceUserCodeTaken: the generated user code collides with a live
+	// one; the caller retries with a fresh code.
+	ErrDeviceUserCodeTaken = errors.New("device user code taken")
+	// ErrDeviceKeyLimit: the approving account already holds the most active
+	// API keys a device approval may add to.
+	ErrDeviceKeyLimit = errors.New("device authorization key limit reached")
 	// ErrUsageEventConflict is returned by EnsureUsageEvent when the
 	// request_id PK already has a row whose identity fields
 	// (account_id, demo_identity, token_source, outcome) DISAGREE
@@ -42,4 +58,12 @@ var (
 	// ErrEmailAccountExists: SPEC-006-R031 instant signup never mints a key
 	// for an email any account already carries.
 	ErrEmailAccountExists = errors.New("an account already carries this email")
+	// Support ticket & chat errors.
+	ErrSupportOpenLimitReached    = errors.New("open support ticket limit reached")
+	ErrSupportMessageLimitReached = errors.New("support ticket message limit reached")
+	ErrSupportTicketClosed        = errors.New("support ticket is closed")
+	ErrSupportHumanTakeover       = errors.New("support ticket is under human takeover")
+	ErrSupportVisitorCapacity     = errors.New("anonymous support chat is at capacity")
+	ErrSupportDraftNotPending     = errors.New("support draft is not pending")
+	ErrSupportDraftLimitReached   = errors.New("support ticket pending draft limit reached")
 )

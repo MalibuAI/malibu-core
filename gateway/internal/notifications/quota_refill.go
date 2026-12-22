@@ -26,6 +26,7 @@ type Store interface {
 	ClaimEmailNotification(ctx context.Context, accountID, template, dayUTC string, now time.Time) (bool, error)
 	FinishEmailNotification(ctx context.Context, accountID, template, dayUTC, status, providerMessageID string, now time.Time) error
 	PruneEmailNotificationLog(ctx context.Context, beforeDayUTC string) (int64, error)
+	CountEmailNotificationAttempts(ctx context.Context, template, dayUTC string) (int, error)
 }
 
 // PaidChecker reports whether an account has paid funding (a balance or a
@@ -68,6 +69,10 @@ const (
 	tickInterval = time.Minute
 )
 
+// WriteGuardFunc atomically admits a DB-writing notification pass when the
+// gateway is not fenced for replication handoff.
+type WriteGuardFunc func() (leave func(), ok bool)
+
 // Scheduler sends the daily quota-refill email.
 type Scheduler struct {
 	cfg        config.NotificationsConfig
@@ -77,6 +82,7 @@ type Scheduler struct {
 	signer     *TokenSigner
 	paid       PaidChecker
 	paused     PausedFunc
+	writeGuard WriteGuardFunc
 	now        func() time.Time
 	sleep      func(ctx context.Context, d time.Duration) error
 
@@ -105,6 +111,19 @@ func (s *Scheduler) SetCandidateStore(c CandidateStore) {
 	if c != nil {
 		s.candidates = c
 	}
+}
+
+// SetWriteGuard installs an optional write guard checked around every
+// DB-mutating notification operation so replication fencing can drain cleanly.
+func (s *Scheduler) SetWriteGuard(fn WriteGuardFunc) {
+	s.writeGuard = fn
+}
+
+func (s *Scheduler) enterWrite() (func(), bool) {
+	if s.writeGuard == nil {
+		return func() {}, true
+	}
+	return s.writeGuard()
 }
 
 // SetClock replaces the clock and sleeper (tests).
@@ -158,6 +177,23 @@ func (s *Scheduler) tick(ctx context.Context) {
 		return
 	}
 	res, err := s.RunDay(ctx, now)
+	switch {
+	case errors.Is(err, ErrProviderStop):
+		// A revoked key or an exhausted quota fails every remaining send:
+		// retrying within the window would only hit the provider again.
+		// The mark is in memory: a restart or the other color makes one
+		// more attempt (one more failed row) before stopping too.
+		s.lastRunDay = day
+		slog.Error("quota refill email run stopped by provider", "day_utc", day, "error", err,
+			"sent", res.Sent, "failed", res.Failed)
+		return
+	case err == nil && res.CapReached:
+		s.lastRunDay = day
+		slog.Warn("quota refill email run stopped at max_sends_per_run", "day_utc", day,
+			"max_sends_per_run", s.cfg.MaxSendsPerRun, "sent", res.Sent, "failed", res.Failed,
+			"dry_run", res.DryRun)
+		return
+	}
 	if err != nil || res.FundingErrors > 0 {
 		// Unclaimed accounts are retried after a backoff, within the window.
 		s.nextAttempt = now.Add(retryBackoff)
@@ -177,6 +213,9 @@ type RunResult struct {
 	// FundingErrors counts accounts left unclaimed because the coordinator
 	// balance read failed; a later run retries them.
 	FundingErrors int
+	// CapReached is set when the run stopped at max_sends_per_run; the
+	// remaining candidates were left unclaimed.
+	CapReached bool
 }
 
 // RunDay sends the quota-refill email for now's UTC day to every eligible
@@ -184,15 +223,27 @@ type RunResult struct {
 // first (UNIQUE account/template/day), so a repeat run, a restart or a
 // second gateway sends nothing twice. An account whose coordinator balance
 // read fails is left unclaimed and counted in FundingErrors; several
-// failures in a row stop the run.
+// failures in a row stop the run. With max_sends_per_run set the run stops,
+// with CapReached and no error, once the day's send attempts reach it. A
+// provider answer wrapping ErrProviderStop ends the run with that error.
 func (s *Scheduler) RunDay(ctx context.Context, now time.Time) (RunResult, error) {
 	now = now.UTC()
 	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
 	day := today.Format("2006-01-02")
 	yesterday := today.AddDate(0, 0, -1)
 	var res RunResult
-	if _, err := s.store.PruneEmailNotificationLog(ctx, today.AddDate(0, 0, -logRetentionDays).Format("2006-01-02")); err != nil {
-		slog.Warn("quota refill email log prune failed", "error", err)
+	if ok := func() bool {
+		leave, admitted := s.enterWrite()
+		if !admitted {
+			return false
+		}
+		defer leave()
+		if _, err := s.store.PruneEmailNotificationLog(ctx, today.AddDate(0, 0, -logRetentionDays).Format("2006-01-02")); err != nil {
+			slog.Warn("quota refill email log prune failed", "error", err)
+		}
+		return true
+	}(); !ok {
+		return res, errors.New("service paused")
 	}
 	query := storage.QuotaRefillQuery{
 		DayUTC:                  day,
@@ -225,6 +276,16 @@ func (s *Scheduler) RunDay(ctx context.Context, now time.Time) (RunResult, error
 			if !auth.DeliverableEmail(c.Email) {
 				continue
 			}
+			// Checked before the funding read, so a capped day makes no
+			// further coordinator calls either.
+			capped, err := s.capReached(ctx, day, res)
+			if err != nil {
+				return res, err
+			}
+			if capped {
+				res.CapReached = true
+				return res, nil
+			}
 			// Funding first, before the daily lock, paced for the
 			// coordinator. A failed read leaves the account unclaimed for
 			// a later run; a streak of failures stops this one.
@@ -253,46 +314,74 @@ func (s *Scheduler) RunDay(ctx context.Context, now time.Time) (RunResult, error
 				slog.Info("quota refill email dry run", "account_id", c.AccountID, "day_utc", day)
 				continue
 			}
-			claimed, err := s.store.ClaimEmailNotification(ctx, c.AccountID, storage.EmailTemplateQuotaRefill, day, s.now())
-			if err != nil {
-				return res, err
-			}
-			if !claimed {
-				res.AlreadyClaimed++
-				continue
-			}
-			// The candidate page may be minutes old: re-read the rules
-			// that can change meanwhile (unsubscribe, block) on the primary.
-			still, err := s.store.QuotaRefillStillEligible(ctx, c.AccountID)
-			if err != nil || !still {
-				res.NoLongerEligible++
-				s.finish(ctx, c.AccountID, day, storage.EmailStatusSkipped, "")
-				if err != nil {
-					return res, err
-				}
-				continue
-			}
 			if attempted {
 				if err := s.sleep(ctx, interval); err != nil {
-					s.finish(ctx, c.AccountID, day, storage.EmailStatusFailed, "")
 					return res, err
 				}
 			}
 			attempted = true
-			id, err := s.send(ctx, c, day)
-			if err != nil {
-				res.Failed++
-				slog.Warn("quota refill email send failed", "account_id", c.AccountID, "error", err)
-				s.finish(ctx, c.AccountID, day, storage.EmailStatusFailed, "")
-				continue
+			stepErr := func() error {
+				leave, admitted := s.enterWrite()
+				if !admitted {
+					return errors.New("service paused mid-run")
+				}
+				defer leave()
+				claimed, err := s.store.ClaimEmailNotification(ctx, c.AccountID, storage.EmailTemplateQuotaRefill, day, s.now())
+				if err != nil {
+					return err
+				}
+				if !claimed {
+					res.AlreadyClaimed++
+					return nil
+				}
+				// The candidate page may be minutes old: re-read the rules
+				// that can change meanwhile (unsubscribe, block) on the primary.
+				still, err := s.store.QuotaRefillStillEligible(ctx, c.AccountID)
+				if err != nil || !still {
+					res.NoLongerEligible++
+					s.finish(ctx, c.AccountID, day, storage.EmailStatusSkipped, "")
+					return err
+				}
+				id, err := s.send(ctx, c, day)
+				if err != nil {
+					res.Failed++
+					slog.Warn("quota refill email send failed", "account_id", c.AccountID, "error", err)
+					s.finish(ctx, c.AccountID, day, storage.EmailStatusFailed, "")
+					if errors.Is(err, ErrProviderStop) {
+						return err
+					}
+					return nil
+				}
+				res.Sent++
+				s.finish(ctx, c.AccountID, day, storage.EmailStatusSent, id)
+				return nil
+			}()
+			if stepErr != nil {
+				return res, stepErr
 			}
-			res.Sent++
-			s.finish(ctx, c.AccountID, day, storage.EmailStatusSent, id)
 		}
 		if len(page) < candidatePageSize {
 			return res, nil
 		}
 	}
+}
+
+// capReached reports whether the day's send attempts reached
+// max_sends_per_run. Live runs count the log, so a restart, a retry run or a
+// second gateway color shares the cap (colors racing can overshoot it by the
+// sends in flight); a dry run, which writes no log rows, counts its own.
+func (s *Scheduler) capReached(ctx context.Context, day string, res RunResult) (bool, error) {
+	if s.cfg.MaxSendsPerRun <= 0 {
+		return false, nil
+	}
+	if s.cfg.DryRun {
+		return res.DryRun >= s.cfg.MaxSendsPerRun, nil
+	}
+	n, err := s.store.CountEmailNotificationAttempts(ctx, storage.EmailTemplateQuotaRefill, day)
+	if err != nil {
+		return false, err
+	}
+	return n >= s.cfg.MaxSendsPerRun, nil
 }
 
 func (s *Scheduler) finish(ctx context.Context, accountID, day, status, id string) {

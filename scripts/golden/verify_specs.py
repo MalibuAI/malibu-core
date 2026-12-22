@@ -10,6 +10,10 @@ Checks:
      - MUST fail an invariant check with a concrete counterexample trace.
        If a broken config passes, verification FAILS (proves the checker
        catches real state-machine bugs).
+     - Each entry of its optional `additional_defects` list is a further
+       planted defect (same keys: bug_description, expected_violation,
+       override_actions, extra_actions), applied alone to the base spec, and
+       MUST fail its own expected invariant the same way.
   3. Optional --verify-trace <spec.json> <trace.jsonl>:
      - Verifies real DB write traces recorded by Go tests against the formal spec.
 
@@ -115,8 +119,24 @@ def state_key(state: dict[str, Any], var_names: list[str]) -> tuple[Any, ...]:
     return tuple(state[k] for k in var_names)
 
 
-def check_spec(spec: dict[str, Any], max_states: int = 50000) -> dict[str, Any]:
+DEFAULT_MAX_STATES = 50000
+# Hard ceiling for a spec's own `max_states`: a spec may raise its
+# exhaustive-search budget up to this value, never disable the bound.
+MAX_STATES_CEILING = 150000
+
+
+def spec_max_states(spec: dict[str, Any]) -> int:
+    """Return the BFS state budget a spec declares (default 50000)."""
+    raw = spec.get("max_states", DEFAULT_MAX_STATES)
+    if not isinstance(raw, int) or isinstance(raw, bool) or raw < 1 or raw > MAX_STATES_CEILING:
+        raise SafeExprError(f"max_states must be an integer in [1, {MAX_STATES_CEILING}], got {raw!r}")
+    return raw
+
+
+def check_spec(spec: dict[str, Any], max_states: int | None = None) -> dict[str, Any]:
     """Exhaustively model-check a declarative state-machine spec."""
+    if max_states is None:
+        max_states = spec_max_states(spec)
     variables: dict[str, list[Any]] = spec["variables"]
     var_names = sorted(variables.keys())
     initial = dict(spec["initial"])
@@ -233,6 +253,19 @@ def apply_broken_overlay(base_spec: dict[str, Any], broken: dict[str, Any]) -> d
     new_actions.extend(broken.get("extra_actions", []))
     merged["actions"] = new_actions
     return merged
+
+
+def broken_defects(broken: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
+    """Return (label, overlay) for the primary defect and each additional one."""
+    out: list[tuple[str, dict[str, Any]]] = [("primary", broken)]
+    extra = broken.get("additional_defects", [])
+    if not isinstance(extra, list):
+        raise SafeExprError("additional_defects must be a list")
+    for i, defect in enumerate(extra):
+        if not isinstance(defect, dict) or "additional_defects" in defect:
+            raise SafeExprError(f"additional_defects[{i}] must be a flat defect object")
+        out.append((f"additional_defects[{i}]", defect))
+    return out
 
 
 def verify_trace_file(spec_path: Path, trace_path: Path) -> tuple[bool, list[str]]:
@@ -384,44 +417,50 @@ def main() -> int:
             continue
 
         broken_overlay = json.loads(broken_path.read_text(encoding="utf-8"))
-        broken_spec = apply_broken_overlay(spec, broken_overlay)
-        broken_res = check_spec(broken_spec)
-        if broken_res["ok"]:
-            print(
-                f"FAIL [{pid}] broken config {entry['broken_config']} PASSED model checking! "
-                f"A broken config MUST fail an invariant to prove the check catches bugs.",
-                file=sys.stderr,
-            )
-            print(
-                f"Fix (ADR-003): strengthen invariants in {entry['formal_spec']} or fix the "
-                f"planted defect in {entry['broken_config']}.",
-                file=sys.stderr,
-            )
-            failures += 1
-            continue
-
         declared_invariants = {inv["name"] for inv in spec["invariants"]}
-        expected_inv = broken_overlay.get("expected_violation")
-        if not expected_inv or expected_inv not in declared_invariants:
-            print(
-                f"FAIL [{pid}] broken config {entry['broken_config']} must declare "
-                f"`expected_violation` matching one of {sorted(declared_invariants)}.",
-                file=sys.stderr,
-            )
-            failures += 1
-            continue
-        if broken_res.get("violation") != expected_inv:
-            print(
-                f"FAIL [{pid}] broken config {entry['broken_config']} triggered "
-                f"{broken_res.get('violation')!r}, expected {expected_inv!r}.",
-                file=sys.stderr,
-            )
+        caught: list[str] = []
+        broken_failed = False
+        for label, defect in broken_defects(broken_overlay):
+            where = entry["broken_config"] if label == "primary" else f"{entry['broken_config']} {label}"
+            broken_res = check_spec(apply_broken_overlay(spec, defect))
+            if broken_res["ok"]:
+                print(
+                    f"FAIL [{pid}] broken config {where} PASSED model checking! "
+                    f"A broken config MUST fail an invariant to prove the check catches bugs.",
+                    file=sys.stderr,
+                )
+                print(
+                    f"Fix (ADR-003): strengthen invariants in {entry['formal_spec']} or fix the "
+                    f"planted defect in {where}.",
+                    file=sys.stderr,
+                )
+                broken_failed = True
+                break
+            expected_inv = defect.get("expected_violation")
+            if not expected_inv or expected_inv not in declared_invariants:
+                print(
+                    f"FAIL [{pid}] broken config {where} must declare "
+                    f"`expected_violation` matching one of {sorted(declared_invariants)}.",
+                    file=sys.stderr,
+                )
+                broken_failed = True
+                break
+            if broken_res.get("violation") != expected_inv:
+                print(
+                    f"FAIL [{pid}] broken config {where} triggered "
+                    f"{broken_res.get('violation')!r}, expected {expected_inv!r}.",
+                    file=sys.stderr,
+                )
+                broken_failed = True
+                break
+            caught.append(str(broken_res.get("violation")))
+        if broken_failed:
             failures += 1
             continue
 
         print(
             f"PASS [{pid}]: {res['states_explored']} states, {res['transitions_explored']} transitions "
-            f"| broken config caught ({broken_res.get('violation')})"
+            f"| broken config caught ({', '.join(caught)})"
         )
 
     if failures:

@@ -9,8 +9,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-
-	"github.com/augstar/macprovider-gateway/internal/config"
 )
 
 const maxFunnelMetricsEntries = 1024
@@ -46,7 +44,9 @@ func normalizeFunnelStatus(status int) string {
 func normalizeFunnelCode(code string) string {
 	switch strings.TrimSpace(code) {
 	case "insufficient_balance",
+		"crypto_funding_required",
 		"key_budget_exceeded",
+		"content_policy_violation",
 		"model_not_found",
 		"image_model_not_found",
 		"video_model_not_found",
@@ -57,7 +57,10 @@ func normalizeFunnelCode(code string) string {
 		"no_provider_available",
 		"capacity_shed",
 		"routed_backend_busy",
+		"unlimited_capacity_unavailable",
 		"account_concurrency_exceeded",
+		"plan_slots_busy",
+		"plan_slow_lane_paced",
 		"account_request_rate_exceeded",
 		"demo_concurrency_exceeded",
 		"rate_limit_exceeded",
@@ -69,22 +72,24 @@ func normalizeFunnelCode(code string) string {
 }
 
 func normalizeFunnelModelCategory(rawModel string) string {
-	sanitized := sanitizeDemandModelID(rawModel)
+	return normalizeFunnelModelCategoryWithPolicy(rawModel, nil)
+}
+
+func normalizeFunnelModelCategoryWithPolicy(rawModel string, pol *RuntimePolicy) string {
+	sanitized := sanitizeDemandModelIDWithPolicy(rawModel, pol)
 	if sanitized == "" {
 		return "none"
 	}
 	if sanitized == demandUnknownModelID || sanitized == demandInvalidModelID {
 		return sanitized
 	}
-	// knownDemandModelID delegates to config.KnownDemandModelID, a compile-time
-	// closed catalog allowlist. Unlisted strings collapse to unknown_model_id.
-	if !knownDemandModelID(sanitized) {
+	if !knownDemandModelIDWithPolicy(sanitized, pol) {
 		return demandUnknownModelID
 	}
-	if pub := config.PublicModelIDFor(sanitized); pub != "" {
+	if pub := pol.PublicModelIDFor(sanitized); pub != "" {
 		return pub
 	}
-	if norm := config.NormalizeModelKey(sanitized); norm != "" {
+	if norm := pol.NormalizeModelKey(sanitized); norm != "" {
 		return norm
 	}
 	return demandUnknownModelID

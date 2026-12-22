@@ -6,7 +6,9 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/augstar/macprovider-coordinator/internal/auth"
@@ -27,6 +29,11 @@ type Store interface {
 	CloseRoutedHold(ctx context.Context, in billing.RoutedCloseInput) (billing.RoutedCharge, error)
 }
 
+// LateAdmitStore is implemented by *billing.Store (SPEC-005 §2.1d item 6).
+type LateAdmitStore interface {
+	LateAdmitRoutedHold(ctx context.Context, in billing.RoutedLateAdmission) (billing.RoutedHold, error)
+}
+
 type videoInputRateCardReader interface {
 	VideoInputRateCard() config.VideoInputRateCard
 }
@@ -37,13 +44,30 @@ type Config struct {
 	SellerTransferVerifier billing.BaseTransferVerifier
 	SellerTreasuryAddress  string
 	SellerPayoutLimits     billing.SellerPayoutLimits
-	Logger                 zerolog.Logger
+	// LateAdmit is routed_billing.late_admit (SPEC-005 §2.1d item 6).
+	LateAdmit config.RoutedLateAdmitConfig
+	Logger    zerolog.Logger
+}
+
+const (
+	maxPacedBufferKeys         = 4096
+	pacedHourMs          int64 = 3_600_000
+	pacedLongThresholdMs int64 = 210_000
+)
+
+type pacedBucketKey struct {
+	accountID    string
+	hourBucketMs int64
 }
 
 type Service struct {
 	cfg   Config
 	store Store
 	now   func() time.Time
+
+	pacedMu      sync.Mutex
+	pacedBuf     map[pacedBucketKey]*billing.UnlimitedPacedBatchEntry
+	pacedDropped int64
 }
 
 func New(cfg Config, store Store) *Service {
@@ -54,7 +78,192 @@ func New(cfg Config, store Store) *Service {
 	}
 }
 
+func pacedHourBucketMs(tsMs int64) int64 {
+	if tsMs >= 0 {
+		return (tsMs / pacedHourMs) * pacedHourMs
+	}
+	return ((tsMs - pacedHourMs + 1) / pacedHourMs) * pacedHourMs
+}
+
+func (s *Service) enqueuePacedRefusal(accountID string, retryAfterMs int64, now time.Time) {
+	if accountID == "" {
+		return
+	}
+	if retryAfterMs < 0 {
+		retryAfterMs = 0
+	}
+	nowMs := now.UTC().UnixMilli()
+	key := pacedBucketKey{accountID: accountID, hourBucketMs: pacedHourBucketMs(nowMs)}
+	var longWait int64
+	if retryAfterMs > pacedLongThresholdMs {
+		longWait = 1
+	}
+	s.pacedMu.Lock()
+	defer s.pacedMu.Unlock()
+	if s.pacedBuf == nil {
+		s.pacedBuf = make(map[pacedBucketKey]*billing.UnlimitedPacedBatchEntry)
+	}
+	entry, exists := s.pacedBuf[key]
+	if !exists {
+		if len(s.pacedBuf) >= maxPacedBufferKeys {
+			s.pacedDropped++
+			return
+		}
+		s.pacedBuf[key] = &billing.UnlimitedPacedBatchEntry{
+			AccountID:       accountID,
+			HourBucketMs:    key.hourBucketMs,
+			PacedCount:      1,
+			LongWaitCount:   longWait,
+			MaxRetryAfterMs: retryAfterMs,
+			LastPacedAtMs:   nowMs,
+		}
+		return
+	}
+	entry.PacedCount++
+	entry.LongWaitCount += longWait
+	if retryAfterMs > entry.MaxRetryAfterMs {
+		entry.MaxRetryAfterMs = retryAfterMs
+	}
+	if nowMs > entry.LastPacedAtMs {
+		entry.LastPacedAtMs = nowMs
+	}
+}
+
+// FlushPacedRefusals swaps the in-memory paced refusal buffer and persists it
+// in a single batch transaction if the store implements unlimitedPacedFlusher.
+// On a transient flush error, entries are re-merged into the buffer (bounded by
+// maxPacedBufferKeys) so the next tick retries them.
+func (s *Service) FlushPacedRefusals(ctx context.Context) error {
+	s.pacedMu.Lock()
+	buf := s.pacedBuf
+	dropped := s.pacedDropped
+	s.pacedBuf = nil
+	s.pacedDropped = 0
+	s.pacedMu.Unlock()
+	if dropped > 0 {
+		s.cfg.Logger.Warn().Int64("dropped_keys", dropped).Msg("unlimited paced refusal buffer saturated; dropped new bucket keys")
+	}
+	if len(buf) == 0 || s.store == nil {
+		return nil
+	}
+	flusher, ok := s.store.(unlimitedPacedFlusher)
+	if !ok {
+		s.cfg.Logger.Warn().Int("buckets", len(buf)).Msg("unlimited paced refusal store does not implement FlushUnlimitedPacedRefusals; telemetry dropped")
+		return nil
+	}
+	const flushChunkSize = 256
+	entries := make([]billing.UnlimitedPacedBatchEntry, 0, len(buf))
+	keys := make([]pacedBucketKey, 0, len(buf))
+	var totalRefusals int64
+	for k, e := range buf {
+		keys = append(keys, k)
+		entries = append(entries, *e)
+		totalRefusals += e.PacedCount
+	}
+	now := time.Now().UTC()
+	if s.now != nil {
+		now = s.now()
+	}
+	var firstErr error
+	var failed map[pacedBucketKey]*billing.UnlimitedPacedBatchEntry
+	for start := 0; start < len(entries); start += flushChunkSize {
+		end := min(start+flushChunkSize, len(entries))
+		if ctx.Err() != nil {
+			if firstErr == nil {
+				firstErr = ctx.Err()
+			}
+			if failed == nil {
+				failed = make(map[pacedBucketKey]*billing.UnlimitedPacedBatchEntry, len(entries)-start)
+			}
+			for _, k := range keys[start:] {
+				failed[k] = buf[k]
+			}
+			break
+		}
+		if err := flusher.FlushUnlimitedPacedRefusals(ctx, entries[start:end], now); err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			if failed == nil {
+				failed = make(map[pacedBucketKey]*billing.UnlimitedPacedBatchEntry, len(entries)-start)
+			}
+			for _, k := range keys[start:end] {
+				failed[k] = buf[k]
+			}
+		}
+	}
+	if firstErr != nil {
+		s.remergePacedRefusals(failed)
+		s.cfg.Logger.Warn().Err(firstErr).Int("buckets", len(failed)).Msg("flush unlimited paced refusals failed; re-queued")
+		return firstErr
+	}
+	s.cfg.Logger.Info().Int("buckets", len(entries)).Int64("total_refusals", totalRefusals).Msg("flushed unlimited paced refusals")
+	return nil
+}
+
+func (s *Service) remergePacedRefusals(buf map[pacedBucketKey]*billing.UnlimitedPacedBatchEntry) {
+	s.pacedMu.Lock()
+	defer s.pacedMu.Unlock()
+	if s.pacedBuf == nil {
+		s.pacedBuf = make(map[pacedBucketKey]*billing.UnlimitedPacedBatchEntry, min(len(buf), maxPacedBufferKeys))
+	}
+	for k, old := range buf {
+		if cur, ok := s.pacedBuf[k]; ok {
+			cur.PacedCount += old.PacedCount
+			cur.LongWaitCount += old.LongWaitCount
+			if old.MaxRetryAfterMs > cur.MaxRetryAfterMs {
+				cur.MaxRetryAfterMs = old.MaxRetryAfterMs
+			}
+			if old.LastPacedAtMs > cur.LastPacedAtMs {
+				cur.LastPacedAtMs = old.LastPacedAtMs
+			}
+			continue
+		}
+		if len(s.pacedBuf) >= maxPacedBufferKeys {
+			s.pacedDropped++
+			continue
+		}
+		s.pacedBuf[k] = old
+	}
+}
+
+// StartPacedRefusalFlusher periodically flushes buffered paced refusals until
+// ctx is canceled, then performs one bounded final flush before closing done.
+func (s *Service) StartPacedRefusalFlusher(ctx context.Context, interval time.Duration) <-chan struct{} {
+	done := make(chan struct{})
+	if interval <= 0 {
+		interval = 10 * time.Second
+	}
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		finalFlush := func() {
+			fCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			_ = s.FlushPacedRefusals(fCtx)
+			cancel()
+		}
+		for {
+			select {
+			case <-ticker.C:
+				if ctx.Err() != nil {
+					finalFlush()
+					return
+				}
+				fCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+				_ = s.FlushPacedRefusals(fCtx)
+				cancel()
+			case <-ctx.Done():
+				finalFlush()
+				return
+			}
+		}
+	}()
+	return done
+}
+
 type admitRequest struct {
+	HoldID               string `json:"hold_id,omitempty"`
 	AccountID            string `json:"account_id"`
 	RequestID            string `json:"request_id"`
 	Model                string `json:"model"`
@@ -62,34 +271,69 @@ type admitRequest struct {
 	Day                  string `json:"day"`
 	MaxPromptTokensBound int64  `json:"max_prompt_tokens_bound"`
 	MaxOutputTokensBound int64  `json:"max_output_tokens_bound"`
+	// ClampOutputTokens asks prepaid admission to clamp MaxOutputTokensBound
+	// down to fit available balance when the worst-case bound exceeds it.
+	ClampOutputTokens bool `json:"clamp_output_tokens,omitempty"`
 	// KeyID is the API key that started the request (SPEC-052-R006).
 	KeyID string `json:"key_id,omitempty"`
 	// VideoInput carries optional video input bounds for multimodal requests (#64).
 	VideoInput *billing.VideoInputUsage `json:"video_input,omitempty"`
+	// FreeAccess asks for the free access admit (free_access.*); model must
+	// be the configured free model. Refused, never billed, otherwise.
+	FreeAccess bool `json:"free_access,omitempty"`
 }
 
 type admitResponse struct {
-	HoldID                      string `json:"hold_id"`
-	AccountID                   string `json:"account_id"`
-	RequestID                   string `json:"request_id"`
-	Model                       string `json:"model"`
-	NormalizedModel             string `json:"normalized_model"`
-	Funding                     string `json:"funding"`
-	Day                         string `json:"day"`
-	BoundCredits                int64  `json:"bound_credits"`
-	PromoBoundCredits           int64  `json:"promo_bound_credits,omitempty"`
-	StripeFunded                bool   `json:"stripe_funded,omitempty"`
-	PromptRatePerMtok           int64  `json:"prompt_rate_per_mtok"`
-	PromptCacheHitRatePerMtok   int64  `json:"prompt_cache_hit_rate_per_mtok"`
-	CompletionRateMtok          int64  `json:"completion_rate_per_mtok"`
-	GlobalMultiplierPPM         int64  `json:"global_multiplier_ppm"`
-	WholesaleApplied            bool   `json:"wholesale_applied,omitempty"`
+	HoldID                    string `json:"hold_id"`
+	AccountID                 string `json:"account_id"`
+	RequestID                 string `json:"request_id"`
+	Model                     string `json:"model"`
+	NormalizedModel           string `json:"normalized_model"`
+	Funding                   string `json:"funding"`
+	Day                       string `json:"day"`
+	MaxOutputTokens           int64  `json:"max_output_tokens,omitempty"`
+	BoundCredits              int64  `json:"bound_credits"`
+	PromoBoundCredits         int64  `json:"promo_bound_credits,omitempty"`
+	StripeFunded              bool   `json:"stripe_funded,omitempty"`
+	PromptRatePerMtok         int64  `json:"prompt_rate_per_mtok"`
+	PromptCacheHitRatePerMtok int64  `json:"prompt_cache_hit_rate_per_mtok"`
+	CompletionRateMtok        int64  `json:"completion_rate_per_mtok"`
+	GlobalMultiplierPPM       int64  `json:"global_multiplier_ppm"`
+	WholesaleApplied          bool   `json:"wholesale_applied,omitempty"`
+	// UnlimitedApplied tells the gateway the request is billed under the
+	// Unlimited Plan, for its slot limit and traffic-class header.
+	UnlimitedApplied bool `json:"unlimited_applied,omitempty"`
+	// UnlimitedAgents is the subscription's seat count when UnlimitedApplied
+	// (gateway runs UnlimitedAgents * UnlimitedSlotsPerSeat slots).
+	UnlimitedAgents int `json:"unlimited_agents,omitempty"`
+	// UnlimitedLane and UnlimitedDailyResetMs feed the gateway's
+	// X-Malibu-Priority and X-Malibu-Daily-Reset-At headers.
+	UnlimitedLane         string `json:"unlimited_lane,omitempty"`
+	UnlimitedDailyResetMs int64  `json:"unlimited_daily_reset_ms,omitempty"`
+	// FreeAccessApplied confirms a free access admit: bound 0, settled at 0.
+	// The gateway refuses to serve a free request without it.
+	FreeAccessApplied           bool   `json:"free_access_applied,omitempty"`
 	VideoPricingMode            string `json:"video_pricing_mode,omitempty"`
 	VideoMaxUnits               int64  `json:"video_max_units,omitempty"`
 	VideoUnitRate               int64  `json:"video_unit_rate,omitempty"`
 	VideoBoundCredits           int64  `json:"video_bound_credits,omitempty"`
 	VideoRateCardSHA256         string `json:"video_rate_card_sha256,omitempty"`
 	VideoVisualIncludedInPrompt bool   `json:"video_visual_included_in_prompt,omitempty"`
+	// OfflineEligible, PrepaidAvailableCredits and KeyRemainingCredits are
+	// the gateway's offline-admission snapshot (SPEC-005 §2.1d item 6).
+	OfflineEligible         bool   `json:"offline_eligible,omitempty"`
+	PrepaidAvailableCredits int64  `json:"prepaid_available_credits,omitempty"`
+	KeyRemainingCredits     *int64 `json:"key_remaining_credits,omitempty"`
+	// Offline marks a hold recorded by late admit.
+	Offline bool `json:"offline,omitempty"`
+}
+
+// lateAdmitRequest is the admit request plus the gateway's offline record
+// (SPEC-005 §2.1d item 6). hold_id is required.
+type lateAdmitRequest struct {
+	admitRequest
+	OfflineBoundCredits int64  `json:"offline_bound_credits"`
+	OfflineAdmittedAt   string `json:"offline_admitted_at"`
 }
 
 type closeRequest struct {
@@ -99,6 +343,7 @@ type closeRequest struct {
 	CompletionTokens    int64                    `json:"completion_tokens"`
 	VideoInput          *billing.VideoInputUsage `json:"video_input,omitempty"`
 	UseBound            bool                     `json:"use_bound"`
+	UseBoundObserved    bool                     `json:"use_bound_observed,omitempty"`
 	SettleReason        string                   `json:"settle_reason"`
 	SupplierOfferID     string                   `json:"supplier_offer_id,omitempty"`
 	SellerAccountID     string                   `json:"seller_account_id,omitempty"`
@@ -124,6 +369,7 @@ type closeResponse struct {
 	OperatorCredits           int64  `json:"operator_credits"`
 	SupplierOfferID           string `json:"supplier_offer_id,omitempty"`
 	SellerEarnedCredits       int64  `json:"seller_earned_credits,omitempty"`
+	OverdraftCredits          int64  `json:"overdraft_credits,omitempty"`
 	SettleReason              string `json:"settle_reason"`
 }
 
@@ -149,6 +395,8 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.handleAdmit(w, r)
 	case "close":
 		s.handleClose(w, r)
+	case "late-admit":
+		s.handleLateAdmit(w, r)
 	default:
 		writeError(w, http.StatusNotFound, "invalid_request_error", "not_found", "Not found")
 	}
@@ -160,27 +408,47 @@ func (s *Service) handleAdmit(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Invalid JSON request body")
 		return
 	}
+	admission, ok := s.buildAdmission(w, &req)
+	if !ok {
+		return
+	}
+	hold, err := s.store.AdmitRoutedHold(r.Context(), admission)
+	if err != nil {
+		s.writeAdmitError(w, err, req.AccountID, req.RequestID)
+		return
+	}
+	resp := admitResponseFor(hold)
+	// routed_billing.late_admit.enabled is the single switch for offline
+	// admission: with it off no gateway is told an account is eligible.
+	resp.OfflineEligible = resp.OfflineEligible && s.cfg.LateAdmit.Enabled
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// buildAdmission validates an admit request and prices it against the
+// current rate card; on failure it has written the error response.
+func (s *Service) buildAdmission(w http.ResponseWriter, req *admitRequest) (billing.RoutedHoldAdmission, bool) {
 	req.Model = strings.TrimSpace(req.Model)
 	if req.AccountID == "" || req.RequestID == "" || req.Model == "" {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", "account_id, request_id, and model are required")
-		return
+		return billing.RoutedHoldAdmission{}, false
 	}
 	if s.cfg.RewardsConfig == nil {
 		writeError(w, http.StatusServiceUnavailable, "server_error", "routed_billing_unavailable", "Rate card unavailable")
-		return
+		return billing.RoutedHoldAdmission{}, false
 	}
 	rewards := s.cfg.RewardsConfig()
 	matchedKey, entry := billing.RateKeyFor(rewards.RateCard, req.Model)
 	if matchedKey == "" || matchedKey == "default" || entry.PromptCreditsPerMtok <= 0 || entry.CompletionCreditsPerMtok <= 0 {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "routed_model_unpriced", "Routed model has no active positive rate-card row")
-		return
+		return billing.RoutedHoldAdmission{}, false
 	}
 	multiplierPPM := billing.ParseMultiplierPPM(rewards.GlobalMultiplier)
 	if multiplierPPM <= 0 {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "routed_model_unpriced", "Rate multiplier must be positive")
-		return
+		return billing.RoutedHoldAdmission{}, false
 	}
 	admission := billing.RoutedHoldAdmission{
+		HoldID:                    strings.TrimSpace(req.HoldID),
 		AccountID:                 req.AccountID,
 		RequestID:                 req.RequestID,
 		Model:                     req.Model,
@@ -189,11 +457,13 @@ func (s *Service) handleAdmit(w http.ResponseWriter, r *http.Request) {
 		Day:                       req.Day,
 		MaxPromptTokens:           req.MaxPromptTokensBound,
 		MaxOutputTokens:           req.MaxOutputTokensBound,
+		ClampOutputTokens:         req.ClampOutputTokens,
 		PromptRatePerMtok:         entry.PromptCreditsPerMtok,
 		PromptCacheHitRatePerMtok: entry.EffectivePromptCacheHitCreditsPerMtok(),
 		CompletionRateMtok:        entry.CompletionCreditsPerMtok,
 		GlobalMultiplierPPM:       multiplierPPM,
 		KeyID:                     req.KeyID,
+		FreeAccess:                req.FreeAccess,
 		Now:                       s.now(),
 	}
 	if req.VideoInput != nil {
@@ -213,7 +483,7 @@ func (s *Service) handleAdmit(w http.ResponseWriter, r *http.Request) {
 				s.cfg.Logger.Warn().Err(err).Str("account_id", req.AccountID).Str("request_id", req.RequestID).Msg("routed billing invalid video_input")
 				writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_video_input", "Invalid video input parameters")
 			}
-			return
+			return billing.RoutedHoldAdmission{}, false
 		}
 		admission.VideoPricingMode = videoPrice.PricingMode
 		admission.VideoMaxUnits = videoPrice.MaxUnits
@@ -221,30 +491,85 @@ func (s *Service) handleAdmit(w http.ResponseWriter, r *http.Request) {
 		admission.VideoRateCardSHA256 = videoPrice.RateCardSHA256
 		admission.VideoVisualIncludedInPrompt = videoPrice.VisualTokensIncludedInPrompt
 	}
-	hold, err := s.store.AdmitRoutedHold(r.Context(), admission)
-	if err != nil {
-		switch {
-		case errors.Is(err, billing.ErrRoutedInsufficientPrepaid):
-			writeError(w, http.StatusPaymentRequired, "insufficient_balance", "insufficient_balance", "Insufficient prepaid balance")
-		case errors.Is(err, billing.ErrKeyModelNotAllowed):
-			writeError(w, http.StatusForbidden, "permission_error", "model_not_allowed_for_key", billing.KeyModelNotAllowedMessage)
-		case errors.Is(err, billing.ErrKeyBudgetExceeded):
-			writeError(w, http.StatusPaymentRequired, "insufficient_quota", "key_budget_exceeded", billing.KeyBudgetExceededMessage)
-		case errors.Is(err, billing.ErrRoutedAllowanceExhausted):
-			writeError(w, http.StatusTooManyRequests, "insufficient_quota", "allowance_exhausted", "Daily stake allowance exhausted")
-		case errors.Is(err, billing.ErrRoutedBillingUnsupported):
-			writeError(w, http.StatusForbidden, "permission_error", "routed_model_billing_unsupported", "Account billing mode is unsupported on routed models")
-		case errors.Is(err, billing.ErrRoutedHoldConflict):
-			writeError(w, http.StatusConflict, "invalid_request_error", "routed_hold_conflict", err.Error())
-		case errors.Is(err, billing.ErrRoutedInvalid):
-			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", err.Error())
-		default:
-			s.cfg.Logger.Warn().Err(err).Str("account_id", req.AccountID).Str("request_id", req.RequestID).Msg("routed billing admit failed")
-			writeError(w, http.StatusServiceUnavailable, "server_error", "routed_billing_unavailable", "Routed billing unavailable")
+	return admission, true
+}
+
+type unlimitedPacedFlusher interface {
+	FlushUnlimitedPacedRefusals(ctx context.Context, entries []billing.UnlimitedPacedBatchEntry, now time.Time) error
+}
+
+func (s *Service) writeAdmitError(w http.ResponseWriter, err error, accountID, requestID string) {
+	switch {
+	case errors.Is(err, billing.ErrRoutedInsufficientPrepaid):
+		writeError(w, http.StatusPaymentRequired, "insufficient_balance", "insufficient_balance", "Insufficient prepaid balance")
+	case errors.Is(err, billing.ErrKeyModelNotAllowed):
+		writeError(w, http.StatusForbidden, "permission_error", "model_not_allowed_for_key", billing.KeyModelNotAllowedMessage)
+	case errors.Is(err, billing.ErrKeyBudgetExceeded):
+		writeError(w, http.StatusPaymentRequired, "insufficient_quota", "key_budget_exceeded", billing.KeyBudgetExceededMessage)
+	case errors.Is(err, billing.ErrUnlimitedPaced):
+		// Slow lane: the request is free but must wait. The gateway
+		// holds it for retry_after_ms (bounded) and admits again.
+		wait := time.Second
+		var pe *billing.UnlimitedPaceError
+		if errors.As(err, &pe) && pe.RetryAfter > 0 {
+			wait = pe.RetryAfter
 		}
-		return
+		if wait > billing.UnlimitedMaxReportedWait {
+			wait = billing.UnlimitedMaxReportedWait
+		}
+		waitMs := wait.Milliseconds()
+		s.cfg.Logger.Debug().
+			Str("account_id", accountID).
+			Str("request_id", requestID).
+			Int64("retry_after_ms", waitMs).
+			Msg("unlimited slow lane paced refusal")
+		now := time.Now().UTC()
+		if s.now != nil {
+			now = s.now()
+		}
+		s.enqueuePacedRefusal(accountID, waitMs, now)
+		secs := int64((wait + time.Second - 1) / time.Second)
+		w.Header().Set("Retry-After", strconv.FormatInt(secs, 10))
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": map[string]any{
+			"type":           "rate_limit_exceeded",
+			"code":           "plan_slow_lane_paced",
+			"message":        "Unlimited plan daily full-speed allowance used; slow lane is pacing requests",
+			"retry_after_ms": waitMs,
+		}})
+	case errors.Is(err, billing.ErrFreeAccessUnavailable):
+		writeError(w, http.StatusForbidden, "permission_error", "free_access_unavailable", "The free model is not available")
+	case errors.Is(err, billing.ErrFreeAccessNotEntitled):
+		writeError(w, http.StatusForbidden, "permission_error", "free_access_requires_subscription", "The free model requires an active paid subscription")
+	case errors.Is(err, billing.ErrFreeAccessAccountLimit), errors.Is(err, billing.ErrFreeAccessGlobalLimit):
+		code := "free_access_daily_limit"
+		msg := "Daily free request limit reached"
+		if errors.Is(err, billing.ErrFreeAccessGlobalLimit) {
+			code = "free_access_global_limit"
+			msg = "Free capacity for today is used up"
+		}
+		now := s.now().UTC()
+		reset := time.Date(now.Year(), now.Month(), now.Day()+1, 0, 0, 0, 0, time.UTC)
+		w.Header().Set("Retry-After", strconv.FormatInt(int64((reset.Sub(now)+time.Second-1)/time.Second), 10))
+		writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", code, msg)
+	case errors.Is(err, billing.ErrUnlimitedSlotsBusy):
+		w.Header().Set("Retry-After", "1")
+		writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "plan_slots_busy", "Unlimited plan concurrent slot limit reached")
+	case errors.Is(err, billing.ErrRoutedAllowanceExhausted):
+		writeError(w, http.StatusTooManyRequests, "insufficient_quota", "allowance_exhausted", "Daily stake allowance exhausted")
+	case errors.Is(err, billing.ErrRoutedBillingUnsupported):
+		writeError(w, http.StatusForbidden, "permission_error", "routed_model_billing_unsupported", "Account billing mode is unsupported on routed models")
+	case errors.Is(err, billing.ErrRoutedHoldConflict):
+		writeError(w, http.StatusConflict, "invalid_request_error", "routed_hold_conflict", err.Error())
+	case errors.Is(err, billing.ErrRoutedInvalid):
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", err.Error())
+	default:
+		s.cfg.Logger.Warn().Err(err).Str("account_id", accountID).Str("request_id", requestID).Msg("routed billing admit failed")
+		writeError(w, http.StatusServiceUnavailable, "server_error", "routed_billing_unavailable", "Routed billing unavailable")
 	}
-	writeJSON(w, http.StatusOK, admitResponse{
+}
+
+func admitResponseFor(hold billing.RoutedHold) admitResponse {
+	return admitResponse{
 		HoldID:                      hold.HoldID,
 		AccountID:                   hold.AccountID,
 		RequestID:                   hold.RequestID,
@@ -252,6 +577,7 @@ func (s *Service) handleAdmit(w http.ResponseWriter, r *http.Request) {
 		NormalizedModel:             hold.NormalizedModel,
 		Funding:                     hold.Funding,
 		Day:                         hold.Day,
+		MaxOutputTokens:             hold.MaxOutputTokens,
 		BoundCredits:                hold.BoundCredits,
 		PromoBoundCredits:           hold.PromoBoundCredits,
 		StripeFunded:                hold.StripeFunded,
@@ -260,13 +586,97 @@ func (s *Service) handleAdmit(w http.ResponseWriter, r *http.Request) {
 		CompletionRateMtok:          hold.CompletionRateMtok,
 		GlobalMultiplierPPM:         hold.GlobalMultiplierPPM,
 		WholesaleApplied:            hold.WholesaleApplied,
+		UnlimitedApplied:            hold.UnlimitedApplied,
+		UnlimitedAgents:             hold.UnlimitedAgents,
+		UnlimitedLane:               hold.UnlimitedLane,
+		UnlimitedDailyResetMs:       hold.UnlimitedDailyResetMs,
+		FreeAccessApplied:           hold.FreeAccessApplied,
 		VideoPricingMode:            hold.VideoPricingMode,
 		VideoMaxUnits:               hold.VideoMaxUnits,
 		VideoUnitRate:               hold.VideoUnitRate,
 		VideoBoundCredits:           hold.VideoBoundCredits,
 		VideoRateCardSHA256:         hold.VideoRateCardSHA256,
 		VideoVisualIncludedInPrompt: hold.VideoVisualIncludedInPrompt,
+		OfflineEligible:             hold.OfflineEligible,
+		PrepaidAvailableCredits:     hold.PrepaidAvailableCredits,
+		KeyRemainingCredits:         hold.KeyRemainingCredits,
+		Offline:                     hold.Offline,
+	}
+}
+
+// handleLateAdmit records a routed request the gateway admitted offline
+// (SPEC-005 §2.1d item 6). 404 late_admit_disabled while the route is off;
+// the gateway keeps its journal record and retries later.
+func (s *Service) handleLateAdmit(w http.ResponseWriter, r *http.Request) {
+	if !s.cfg.LateAdmit.Enabled {
+		writeError(w, http.StatusNotFound, "invalid_request_error", "late_admit_disabled", "Routed late admit is disabled")
+		return
+	}
+	store, ok := s.store.(LateAdmitStore)
+	if !ok {
+		writeError(w, http.StatusServiceUnavailable, "server_error", "routed_billing_unavailable", "Routed late admit unavailable")
+		return
+	}
+	var req lateAdmitRequest
+	if err := decodeStrictJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Invalid JSON request body")
+		return
+	}
+	if strings.TrimSpace(req.HoldID) == "" || req.OfflineBoundCredits <= 0 || strings.TrimSpace(req.OfflineAdmittedAt) == "" {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", "hold_id, offline_bound_credits, and offline_admitted_at are required")
+		return
+	}
+	admittedAt, err := time.Parse(time.RFC3339, strings.TrimSpace(req.OfflineAdmittedAt))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", "offline_admitted_at must be RFC3339")
+		return
+	}
+	admission, ok := s.buildAdmission(w, &req.admitRequest)
+	if !ok {
+		return
+	}
+	hold, err := store.LateAdmitRoutedHold(r.Context(), billing.RoutedLateAdmission{
+		RoutedHoldAdmission: admission,
+		OfflineBoundCredits: req.OfflineBoundCredits,
+		OfflineAdmittedAt:   admittedAt.UTC(),
+		CapCredits:          s.cfg.LateAdmit.MaxCredits,
 	})
+	if err != nil {
+		switch {
+		case errors.Is(err, billing.ErrRoutedAccountNotFound):
+			writeError(w, http.StatusNotFound, "invalid_request_error", "account_not_found", "Account not found")
+		case errors.Is(err, billing.ErrRoutedRequestAlreadySettled):
+			writeError(w, http.StatusConflict, "invalid_request_error", "routed_request_already_settled", "Routed request already settled under another hold")
+		case errors.Is(err, billing.ErrRoutedRequestOpenHold):
+			var open *billing.RoutedOpenHoldError
+			if !errors.As(err, &open) || strings.TrimSpace(open.HoldID) == "" {
+				// Never send routed_request_open_hold without naming the open hold.
+				s.cfg.Logger.Warn().Err(err).Str("request_id", req.RequestID).Msg("routed late admit open hold without id")
+				writeError(w, http.StatusServiceUnavailable, "server_error", "routed_billing_unavailable", "Routed billing unavailable")
+				return
+			}
+			holdID := open.HoldID
+			writeJSON(w, http.StatusConflict, map[string]any{
+				"error": map[string]string{
+					"type":    "invalid_request_error",
+					"code":    "routed_request_open_hold",
+					"message": "Routed request has an open hold; seal the offline record without closing it (its owner or the reaper closes that hold)",
+				},
+				"hold_id": holdID,
+			})
+		case errors.Is(err, billing.ErrRoutedLateAdmitNotEligible):
+			writeError(w, http.StatusConflict, "invalid_request_error", "late_admit_not_eligible", "Routed request is covered by the account's Unlimited Plan; seal it without a charge")
+		case errors.Is(err, billing.ErrRoutedHoldConflict):
+			writeError(w, http.StatusConflict, "invalid_request_error", "routed_hold_conflict", err.Error())
+		case errors.Is(err, billing.ErrRoutedInvalid):
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", err.Error())
+		default:
+			s.cfg.Logger.Warn().Err(err).Str("account_id", req.AccountID).Str("request_id", req.RequestID).Msg("routed billing late admit failed")
+			writeError(w, http.StatusServiceUnavailable, "server_error", "routed_billing_unavailable", "Routed billing unavailable")
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, admitResponseFor(hold))
 }
 
 func (s *Service) handleClose(w http.ResponseWriter, r *http.Request) {
@@ -282,6 +692,7 @@ func (s *Service) handleClose(w http.ResponseWriter, r *http.Request) {
 		CompletionTokens:    req.CompletionTokens,
 		VideoInput:          req.VideoInput,
 		UseBound:            req.UseBound,
+		UseBoundObserved:    req.UseBoundObserved,
 		SettleReason:        req.SettleReason,
 		SupplierOfferID:     req.SupplierOfferID,
 		SellerAccountID:     req.SellerAccountID,
@@ -321,6 +732,7 @@ func (s *Service) handleClose(w http.ResponseWriter, r *http.Request) {
 		OperatorCredits:           charge.OperatorCredits,
 		SupplierOfferID:           charge.SupplierOfferID,
 		SellerEarnedCredits:       charge.SellerEarnedCredits,
+		OverdraftCredits:          charge.OverdraftCredits,
 		SettleReason:              charge.SettleReason,
 	})
 }

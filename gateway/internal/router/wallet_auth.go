@@ -182,16 +182,17 @@ func (s *Server) handleWalletAuthVerify(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	q := s.policy().Quotas
 	res, err := s.store.CompleteWalletAuthLogin(r.Context(), storage.WalletAuthLoginRequest{
 		NonceHash:     nonceHash,
 		Chain:         chain,
 		WalletAddress: canonicalAddress,
 		AccountID:     accountID,
 		ClientIP:      ipBucket,
-		SignupLimit:   s.cfg.Quotas.WalletSignupAccountsPerIPPerDay,
+		SignupLimit:   q.WalletSignupAccountsPerIPPerDay,
 		SubnetKey:     signupSubnetKey(clientIP),
-		SubnetLimit:   s.cfg.Quotas.WalletSignupAccountsPerSubnetPerDay,
-		GlobalLimit:   s.cfg.Quotas.WalletSignupGlobalPerDay,
+		SubnetLimit:   q.WalletSignupAccountsPerSubnetPerDay,
+		GlobalLimit:   q.WalletSignupGlobalPerDay,
 		SignupWindow:  24 * time.Hour,
 		APIKey:        keySummary,
 		SignupEvent: storage.SignupEvent{
@@ -296,7 +297,7 @@ func decodeWalletAuthJSON(w http.ResponseWriter, r *http.Request, maxBytes int64
 	}
 	raw, err := io.ReadAll(io.LimitReader(r.Body, maxBytes+1))
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_json", "Could not read request body")
+		writeRequestBodyReadErrorWith(w, writeError, err, "invalid_json", "Could not read request body")
 		return false
 	}
 	if int64(len(raw)) > maxBytes {

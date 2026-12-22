@@ -49,7 +49,7 @@ import (
 // is required for the nightly full rebuild — see rebuild.go.
 func runLeaderboardTick(ctx context.Context, db *sql.DB, cfg Config, window string) error {
 	now := time.Now().UTC()
-	rows, err := computeLeaderboardRows(ctx, db, cfg, window, now)
+	rows, err := computeLeaderboardRows(ctx, db, cfg, window, now, true)
 	if err != nil {
 		return fmt.Errorf("leaderboard %s compute: %w", window, err)
 	}
@@ -148,11 +148,15 @@ type leaderboardRow struct {
 // `VisibilityBlocked` (§6.1 + §11 Q11 + BUILD §6 defer that
 // suppression semantic to v0.2); Step 3's handler reads the
 // rollup's output, not its own JOIN.
-func computeLeaderboardRows(ctx context.Context, db *sql.DB, cfg Config, window string, now time.Time) ([]leaderboardRow, error) {
+//
+// allowBuckets selects the hourly-bucket read (buckets.go). The ticks use
+// it; the nightly rebuild passes false so its drift check compares the live
+// snapshot against raw ledger rows.
+func computeLeaderboardRows(ctx context.Context, db *sql.DB, cfg Config, window string, now time.Time, allowBuckets bool) ([]leaderboardRow, error) {
 	since := windowStart(window, now, cfg.PartialHistorySinceUnix)
 	endUnix := now.Unix()
 
-	work, err := aggregateWorkPerProvider(ctx, db, since, endUnix)
+	work, err := aggregateWorkPerProvider(ctx, db, since, endUnix, allowBuckets)
 	if err != nil {
 		return nil, fmt.Errorf("work aggregate: %w", err)
 	}
@@ -269,50 +273,38 @@ type rewardsAgg struct {
 // `provider_tokens` is the Step 1 trust-source enforcement —
 // any ledger row for a provider not in `provider_tokens` is
 // silently dropped.
-func aggregateWorkPerProvider(ctx context.Context, db *sql.DB, sinceUnix, endUnix int64) (map[string]workAgg, error) {
+func aggregateWorkPerProvider(ctx context.Context, db *sql.DB, sinceUnix, endUnix int64, allowBuckets bool) (map[string]workAgg, error) {
 	// CODE r3 HIGH 1: effective-token semantic (byte_estimated
 	// path). The earlier `prompt_tokens + completion_tokens`
 	// turned NULL completion_tokens (byte_estimated rows) into a
-	// NULL sum, silently dropping their contribution.
-	q := `
-        SELECT pt.provider_id,
-               COALESCE(SUM(lrc.provider_credits), 0)::BIGINT AS credits,
-               COALESCE(SUM(` + effectivePromptTokensSQL("lrc") + ` + ` + effectiveCompletionTokensSQL("lrc") + `), 0)::BIGINT AS tokens,
-               COUNT(DISTINCT lrc.request_id)::BIGINT AS jobs,
-               MIN(lrc.ts_utc) AS first_seen,
-               MAX(lrc.ts_utc) AS last_seen
-          FROM ledger_request_credits lrc
-          JOIN ` + authenticatedProvidersRelation + ` pt ON pt.provider_id = lrc.provider_id
-         WHERE ($1 = 0 OR EXTRACT(EPOCH FROM lrc.ts_utc) >= $1)
-           AND EXTRACT(EPOCH FROM lrc.ts_utc) < $2
-           AND lrc.fault_flag = 'none'
-           AND lrc.quarantined = FALSE
-         GROUP BY pt.provider_id
-    `
-	rows, err := db.QueryContext(ctx, q, sinceUnix, endUnix)
+	// NULL sum, silently dropping their contribution. The bucket
+	// sources (buckets.go) keep that semantic.
+	aggs, err := queryWindow(ctx, db, lrcSource, groupProvider, unixLowerBound(sinceUnix), at(time.Unix(endUnix, 0)), "", allowBuckets)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	out := make(map[string]workAgg)
-	for rows.Next() {
-		var pid string
-		var w workAgg
-		var first, last sql.NullTime
-		if err := rows.Scan(&pid, &w.credits, &w.tokens, &w.jobs, &first, &last); err != nil {
-			return nil, err
-		}
-		if first.Valid {
-			t := first.Time
-			w.firstSeen = &t
-		}
-		if last.Valid {
-			t := last.Time
-			w.lastSeen = &t
-		}
-		out[pid] = w
+	out := make(map[string]workAgg, len(aggs))
+	for pid, a := range aggs {
+		out[pid] = workAggFrom(a)
 	}
-	return out, rows.Err()
+	return out, nil
+}
+
+func workAggFrom(a windowAgg) workAgg {
+	w := workAgg{
+		credits: a.Credits,
+		tokens:  a.PromptTokens + a.CompletionTokens,
+		jobs:    a.Requests,
+	}
+	if a.FirstTS.Valid {
+		t := a.FirstTS.Time
+		w.firstSeen = &t
+	}
+	if a.LastTS.Valid {
+		t := a.LastTS.Time
+		w.lastSeen = &t
+	}
+	return w
 }
 
 // aggregateRewardsPerProvider sums `provider_rewards_ledger`

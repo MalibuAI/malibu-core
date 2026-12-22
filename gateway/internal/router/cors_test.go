@@ -22,7 +22,7 @@ func TestCORSAllowedOriginHeaders(t *testing.T) {
 	if got := resp.Header().Get("Access-Control-Allow-Credentials"); got != "false" {
 		t.Fatalf("allow-credentials=%q", got)
 	}
-	if got := resp.Header().Get("Access-Control-Expose-Headers"); got != "X-Request-ID, X-MacProvider-Privacy-Mode, X-MacProvider-Privacy-Mode-Disclosure, X-MacProvider-Route-Trace, Ehbp-Response-Nonce, X-Malibu-EHBP-Key-ID, X-Malibu-EHBP-Boundary, X-Malibu-Trust" {
+	if got := resp.Header().Get("Access-Control-Expose-Headers"); got != "X-Request-ID, X-MacProvider-Privacy-Mode, X-MacProvider-Privacy-Mode-Disclosure, X-MacProvider-Route-Trace, X-Malibu-Privacy-Mode, X-Malibu-Privacy-Mode-Disclosure, X-Malibu-Route-Trace, X-Malibu-Engine, Ehbp-Response-Nonce, X-Malibu-EHBP-Key-ID, X-Malibu-EHBP-Boundary, X-Malibu-TEE, X-Malibu-Trust, X-Malibu-Priority, X-Malibu-Daily-Reset-At, X-Malibu-Stale, Age, Retry-After, Server-Timing, X-RateLimit-Limit, X-RateLimit-Remaining, X-RateLimit-Reset, X-RateLimit-Limit-Requests, X-RateLimit-Remaining-Requests, X-RateLimit-Reset-Requests" {
 		t.Fatalf("expose-headers=%q", got)
 	}
 	if !strings.Contains(resp.Header().Get("Vary"), "Origin") {
@@ -75,7 +75,7 @@ func TestCORSPreflight(t *testing.T) {
 		t.Fatalf("max-age=%q", got)
 	}
 	allowHeaders := resp.Header().Get("Access-Control-Allow-Headers")
-	for _, want := range []string{"Anthropic-Beta", "Anthropic-Version", "Idempotency-Key", "X-Api-Key", "X-Demo-Token", "X-MacProvider-Session-Signature", "X-MacProvider-Session-Timestamp"} {
+	for _, want := range []string{"Anthropic-Beta", "Anthropic-Version", "Idempotency-Key", "X-Api-Key", "X-Demo-Token", "X-MacProvider-Session-Signature", "X-MacProvider-Session-Timestamp", "X-Wait-For-Slot"} {
 		if !strings.Contains(allowHeaders, want) {
 			t.Fatalf("allow-headers=%q missing %s", allowHeaders, want)
 		}

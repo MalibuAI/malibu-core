@@ -97,20 +97,42 @@ func (s *Server) RecoverPeerSettlementJournal(ctx context.Context, peer Settleme
 	if peer == nil {
 		return SettlementJournalRecoverySummary{}, fmt.Errorf("peer settlement journal must be set")
 	}
-	return s.recoverSettlementJournalIn(ctx, peer, limit, true, true)
+	return s.recoverSettlementJournalIn(ctx, peer, limit, true, true, false)
+}
+
+// RecoverSettlementJournalFenced runs a settlement journal recovery pass while
+// the primary replication fence is active and buyer/background writers have
+// drained. It skips HTTP-request grace windows (keeping in-flight hold/job
+// guards and ambiguous routed-admit grace) so pre-handoff effects settle
+// immediately without waiting for RouterBackend.TimeoutSeconds+30s.
+func (s *Server) RecoverSettlementJournalFenced(ctx context.Context, limit int) (SettlementJournalRecoverySummary, error) {
+	if s.journal == nil {
+		return SettlementJournalRecoverySummary{}, nil
+	}
+	return s.recoverSettlementJournalIn(ctx, s.journal, limit, false, false, true)
 }
 
 func (s *Server) recoverSettlementJournal(ctx context.Context, limit int, startup bool) (SettlementJournalRecoverySummary, error) {
-	return s.recoverSettlementJournalIn(ctx, s.journal, limit, startup, false)
+	return s.recoverSettlementJournalIn(ctx, s.journal, limit, startup, false, false)
 }
 
-func (s *Server) recoverSettlementJournalIn(ctx context.Context, j SettlementJournal, limit int, startup, peer bool) (SettlementJournalRecoverySummary, error) {
+func (s *Server) recoverSettlementJournalIn(ctx context.Context, j SettlementJournal, limit int, startup, peer, fenced bool) (SettlementJournalRecoverySummary, error) {
+	if !peer {
+		s.journalRecoveryMu.Lock()
+		defer s.journalRecoveryMu.Unlock()
+	}
 	if limit <= 0 {
 		limit = defaultSettlementJournalRecoveryLimit
 	}
 	if limit > maxSettlementJournalRecoveryLimit {
 		limit = maxSettlementJournalRecoveryLimit
 	}
+	scanGen := s.offlineAdmit.generation()
+	// Taken before the scan: see redriveRoutedOfflineAdmits.
+	inFlight := s.routedHoldsInFlightSnapshot()
+	// A job that ends during the scan writes its close record after its
+	// part was read; without this its admit record would refund a charge.
+	mediaInFlight := s.mediaJobsInFlightSnapshot()
 	scan, err := j.Scan()
 	if err != nil {
 		return SettlementJournalRecoverySummary{}, err
@@ -126,6 +148,14 @@ func (s *Server) recoverSettlementJournalIn(ctx context.Context, j SettlementJou
 	routedGrace := grace
 	if rbTimeout := time.Duration(s.cfg.RouterBackend.TimeoutSeconds+30) * time.Second; rbTimeout > routedGrace {
 		routedGrace = rbTimeout
+	}
+	// Routed offline admit: count the exposure of every unsealed offline
+	// hold (also after a restart and for an adopted peer journal), and let
+	// the offline record drive its hold's close and dispatch records.
+	offlineByHold, offlinePaired := routedOfflinePaired(scan.Unsealed)
+	s.offlineAdmit.reconcileSource(routedOfflineJournalSource(j, peer), scanGen, s.now(), offlineByHold, scan.RoutedOfflineAdmitKeys)
+	if !peer {
+		s.offlineAdmit.markRebuilt()
 	}
 	hasCloseByHold := make(map[string]bool)
 	hasMediaClose := make(map[journal.Key]bool)
@@ -144,6 +174,18 @@ func (s *Server) recoverSettlementJournalIn(ctx context.Context, j SettlementJou
 		if ctx.Err() != nil {
 			break
 		}
+		if rec.Effect == journal.EffectRoutedClose || rec.Effect == journal.EffectRoutedDispatch {
+			if o, ok := offlineByHold[rec.RoutedHoldID]; ok && o.AccountID == rec.AccountID && o.RequestID == rec.RequestID {
+				// Sent only after the hold's late admit was accepted.
+				continue
+			}
+		}
+		if rec.Effect == journal.EffectRoutedOfflineAdmit {
+			// Replayed after every other effect, on their own budget below,
+			// so records waiting for the coordinator's late admit never
+			// starve ordinary recovery.
+			continue
+		}
 		// GRACE WINDOW: an effect written moments ago is probably still in
 		// flight on its request goroutine — the arm happens BEFORE the
 		// settle. Re-driving it there would race the live settle for the
@@ -153,7 +195,7 @@ func (s *Server) recoverSettlementJournalIn(ctx context.Context, j SettlementJou
 				continue
 			}
 			if !startup {
-				if s.isRoutedHoldInFlight(rec.RoutedHoldID) || (routedGrace > 0 && now.Sub(rec.WrittenAt()) < routedGrace) {
+				if s.isRoutedHoldInFlight(rec.RoutedHoldID) || (!fenced && routedGrace > 0 && now.Sub(rec.WrittenAt()) < routedGrace) {
 					summary.Skipped++
 					continue
 				}
@@ -163,6 +205,13 @@ func (s *Server) recoverSettlementJournalIn(ctx context.Context, j SettlementJou
 				summary.Skipped++
 				continue
 			}
+			if rec.RoutedSettleReason == "admit_retry_ambiguous" {
+				ambigGrace := max(grace, routedBillingTimeout+10*time.Second)
+				if now.Sub(rec.WrittenAt()) < ambigGrace {
+					summary.Skipped++
+					continue
+				}
+			}
 		} else if rec.Effect == journal.EffectMediaAdmit || rec.Effect == journal.EffectMediaClose {
 			// The job's close record drives it and seals both.
 			if hasMediaClose[rec.Key()] {
@@ -171,11 +220,12 @@ func (s *Server) recoverSettlementJournalIn(ctx context.Context, j SettlementJou
 			// A job still running in this process is never re-driven. A dead
 			// peer's journal (its lock held by the caller) and a fresh start
 			// have no live job to race.
-			if !startup && !peer && s.isMediaJobInFlight(rec.RequestID) {
+			_, wasInFlight := mediaInFlight[rec.RequestID]
+			if !startup && !peer && (wasInFlight || s.isMediaJobInFlight(rec.RequestID)) {
 				summary.Skipped++
 				continue
 			}
-		} else if !peer && grace > 0 && now.Sub(rec.WrittenAt()) < grace {
+		} else if !peer && !fenced && grace > 0 && now.Sub(rec.WrittenAt()) < grace {
 			// A dead peer's journal has no live request goroutine to race
 			// (its owner's lock is held by the caller), so peer passes
 			// re-drive young effects too.
@@ -184,31 +234,13 @@ func (s *Server) recoverSettlementJournalIn(ctx context.Context, j SettlementJou
 		}
 		summary.Scanned++
 		result, err := s.redriveSettlementEffect(ctx, j, rec)
-		if err != nil {
-			summary.Errors++
-			j.RecordRecovered(journal.RecoveredError)
-			slog.Error("gateway settlement journal re-drive failed; effect stays unsealed for the next pass",
-				"account_id", rec.AccountID,
-				"request_id", rec.RequestID,
-				"effect", rec.Effect,
-				"error", err,
-			)
-			continue
-		}
-		j.RecordRecovered(result)
-		switch result {
-		case journal.RecoveredSettled:
-			summary.Settled++
-			summary.Recovered++
-		case journal.RecoveredUsageEvent:
-			summary.UsageEvents++
-			summary.Recovered++
-		case journal.RecoveredQuarantined:
-			summary.Quarantined++
-		case journal.RecoveredRetry:
-			summary.Retried++
-		}
+		s.tallyRecovery(j, &summary, rec, result, err)
 	}
+	offlineGrace := routedGrace
+	if fenced {
+		offlineGrace = 0
+	}
+	s.redriveRoutedOfflineAdmits(ctx, j, scan.Unsealed, offlinePaired, inFlight, limit, startup, peer, now, offlineGrace, &summary)
 	if peer {
 		// Wallet-session recovery is process-wide (database rows, not journal
 		// records) and already runs on this process's own pass.
@@ -254,6 +286,34 @@ func (s *Server) recoverSettlementJournalIn(ctx context.Context, j SettlementJou
 		summary.Pruned = pruned
 	}
 	return summary, nil
+}
+
+// tallyRecovery records one re-drive result in the pass summary.
+func (s *Server) tallyRecovery(j SettlementJournal, summary *SettlementJournalRecoverySummary, rec journal.Record, result string, err error) {
+	if err != nil {
+		summary.Errors++
+		j.RecordRecovered(journal.RecoveredError)
+		slog.Error("gateway settlement journal re-drive failed; effect stays unsealed for the next pass",
+			"account_id", rec.AccountID,
+			"request_id", rec.RequestID,
+			"effect", rec.Effect,
+			"error", err,
+		)
+		return
+	}
+	j.RecordRecovered(result)
+	switch result {
+	case journal.RecoveredSettled:
+		summary.Settled++
+		summary.Recovered++
+	case journal.RecoveredUsageEvent:
+		summary.UsageEvents++
+		summary.Recovered++
+	case journal.RecoveredQuarantined:
+		summary.Quarantined++
+	case journal.RecoveredRetry:
+		summary.Retried++
+	}
 }
 
 // redriveSettlementEffect replays one journaled effect through the SAME
@@ -480,6 +540,13 @@ func (s *Server) redriveRoutedDispatchEffect(ctx context.Context, j SettlementJo
 }
 
 func (s *Server) redriveRoutedCloseEffect(ctx context.Context, j SettlementJournal, rec journal.Record) (string, error) {
+	sealDispatchToo := rec.RoutedSettleReason != "admit_retry_ambiguous" && rec.RoutedSettleReason != "invalid_clamped_admit"
+	return s.redriveRoutedCloseWithRequest(ctx, j, rec, routedCloseRequestFromRecord(rec), sealDispatchToo)
+}
+
+// routedCloseRequestFromRecord rebuilds the close a routed_close record
+// journaled.
+func routedCloseRequestFromRecord(rec journal.Record) routedBillingCloseRequest {
 	reason := rec.RoutedSettleReason
 	if reason == "" {
 		reason = "journal_close_recovery"
@@ -493,15 +560,21 @@ func (s *Server) redriveRoutedCloseEffect(ctx context.Context, j SettlementJourn
 			VisualTokensIncludedInPrompt: rec.RoutedVideoVisualIncluded,
 		}
 	}
-	return s.redriveRoutedCloseWithRequest(ctx, j, rec, routedBillingCloseRequest{
+	return routedBillingCloseRequest{
 		HoldID:             rec.RoutedHoldID,
 		PromptTokens:       rec.PromptTokens,
 		CachedPromptTokens: routedRedriveCachedTokens(rec.RoutedCachedPromptTokens, rec.RoutedPromptCacheHitRatePerMtok),
 		CompletionTokens:   rec.CompletionTokens,
 		VideoInput:         videoInput,
 		UseBound:           rec.RoutedUseBound,
+		UseBoundObserved:   rec.RoutedUseBoundObserved,
 		SettleReason:       reason,
-	}, true)
+
+		SupplierOfferID:     rec.RoutedSupplierOfferID,
+		SellerAccountID:     rec.RoutedSellerAccountID,
+		SellerPayoutAddress: rec.RoutedSellerPayoutAddress,
+		SellerEarnedCredits: rec.RoutedSellerEarnedCredits,
+	}
 }
 
 func (s *Server) redriveRoutedCloseWithRequest(ctx context.Context, j SettlementJournal, rec journal.Record, req routedBillingCloseRequest, sealDispatchToo bool) (string, error) {
@@ -553,7 +626,14 @@ func (s *Server) sealSettlementEffect(key journal.Key, result string) {
 }
 
 func (s *Server) sealSettlementEffectIn(j SettlementJournal, key journal.Key, result string) {
-	if err := j.WriteSeal(key, result); err != nil {
+	_ = s.sealSettlementEffectInErr(j, key, result)
+}
+
+// sealSettlementEffectInErr is sealSettlementEffectIn reporting whether the
+// seal write failed.
+func (s *Server) sealSettlementEffectInErr(j SettlementJournal, key journal.Key, result string) error {
+	err := j.WriteSeal(key, result)
+	if err != nil {
 		// A lost seal costs one idempotent re-drive on the next pass, never
 		// a bill — the whole reason seals are not fsynced.
 		slog.Warn("gateway settlement journal seal write failed; the effect will be re-driven idempotently",
@@ -563,6 +643,7 @@ func (s *Server) sealSettlementEffectIn(j SettlementJournal, key journal.Key, re
 			"error", err,
 		)
 	}
+	return err
 }
 
 func (s *Server) quarantineSettlementEffect(key journal.Key, reason string, attempts int) string {
@@ -570,7 +651,15 @@ func (s *Server) quarantineSettlementEffect(key journal.Key, reason string, atte
 }
 
 func (s *Server) quarantineSettlementEffectIn(j SettlementJournal, key journal.Key, reason string, attempts int) string {
-	if err := j.WriteQuarantine(key, reason, attempts); err != nil {
+	out, _ := s.quarantineSettlementEffectInErr(j, key, reason, attempts)
+	return out
+}
+
+// quarantineSettlementEffectInErr is quarantineSettlementEffectIn reporting
+// whether the quarantine write failed.
+func (s *Server) quarantineSettlementEffectInErr(j SettlementJournal, key journal.Key, reason string, attempts int) (string, error) {
+	err := j.WriteQuarantine(key, reason, attempts)
+	if err != nil {
 		slog.Error("gateway settlement journal quarantine write failed",
 			"account_id", key.AccountID,
 			"request_id", key.RequestID,
@@ -586,5 +675,5 @@ func (s *Server) quarantineSettlementEffectIn(j SettlementJournal, key journal.K
 		"reason", reason,
 		"attempts", attempts,
 	)
-	return journal.RecoveredQuarantined
+	return journal.RecoveredQuarantined, err
 }

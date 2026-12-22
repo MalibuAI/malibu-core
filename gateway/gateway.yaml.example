@@ -30,17 +30,29 @@ coordinator:
 storage:
   driver: sqlite
   db_path: gateway.db
+  # SPEC-006 §14.3a: off | dry_run | delete per table. The retention
+  # periods (35 / 8 days) are fixed in code and in the database triggers.
+  retention:
+    concurrency_reservations: off
+    usage_events: off
+    interval_minutes: 60
+    batch_size: 250
+    batch_pause_ms: 250
+    max_rows_per_pass: 100000
 
 auth:
   key_prefix: mp_
   key_hash: hmac_sha256
   key_hash_secret: env:MACPROVIDER_KEY_HASH_SECRET
   github_oauth_enabled: true
+  google_oauth_enabled: false
   oauth:
     state_max_per_ip: 20
     callback_allowlist:
       - https://api.malibu.tech/auth/github/callback
       - http://localhost:9443/auth/github/callback
+      - https://api.malibu.tech/auth/google/callback
+      - http://localhost:9443/auth/google/callback
     return_to_allowlist:
       - https://malibu.tech/console/auth/callback.html
       - https://www.malibu.tech/console/auth/callback.html
@@ -53,6 +65,12 @@ auth:
       token_url: https://github.com/login/oauth/access_token
       user_url: https://api.github.com/user
       emails_url: https://api.github.com/user/emails
+    google:
+      client_id: env:GOOGLE_OAUTH_CLIENT_ID
+      client_secret: env:GOOGLE_OAUTH_CLIENT_SECRET
+      authorize_url: https://accounts.google.com/o/oauth2/v2/auth
+      token_url: https://oauth2.googleapis.com/token
+      userinfo_url: https://openidconnect.googleapis.com/v1/userinfo
   demo:
     signing_secret: env:MACPROVIDER_DEMO_SIGNING_SECRET
   # Named wholesale partner accounts (OpenRouter). Empty by default.
@@ -77,9 +95,15 @@ quotas:
   github_signup_accounts_per_ip_per_day: 20
   github_signup_accounts_per_subnet_per_day: 40
   github_signup_global_per_day: 2000
+  google_signup_accounts_per_ip_per_day: 20
+  google_signup_accounts_per_subnet_per_day: 40
+  google_signup_global_per_day: 2000
   wallet_signup_accounts_per_ip_per_day: 10
   wallet_signup_accounts_per_subnet_per_day: 40
   wallet_signup_global_per_day: 1000
+  # Cadence of terminal quota-reservation retention and the stale
+  # settlement-hold age-out. Stale active holds expire on a separate
+  # one-minute sweep.
   reaper_interval_hours: 1
   reservation_max_age_hours: 24
   # SPEC-022 settlement holds in operator review for
@@ -251,6 +275,10 @@ features:
   ehbp:
     enabled: true
     max_request_bytes: 2097152
+    # malibu-core#18: serve -tee / TEE-routed models only sealed to their TEE
+    # route (plaintext refused with ehbp_required). Default false; the TEE CVM
+    # turns it on together with the attested-upstream tee-router.
+    tee_sealed_only: false
 
 cors:
   allowed_origins:
@@ -273,6 +301,23 @@ cors:
 #   discovery:
 #     enabled: false
 #     enrich_static_models: false # set true to let discovery refresh static model limits & capabilities
+#   # Free tier of one relay-served model, for accounts with an active paid
+#   # plan. Off by default. The coordinator enforces entitlement and daily
+#   # limits (coordinator free_access); every request settles at $0 and is
+#   # never retried on a paid route. Refusals are 429 naming paid_model_id.
+#   # This build claims every -free spelling of paid_model_id even while
+#   # disabled (answering 429), so it is never billed as paid. Rollout: deploy
+#   # the coordinator, then every gateway colour, with both flags off; enable
+#   # here on all colours (older colours bill -free as paid); then enable the
+#   # coordinator free_access and SIGHUP. Colours must share cache_key_secret
+#   # (the relay account ref is derived from it).
+#   # Before rolling any colour back to a build without free_access, disable
+#   # it on all colours first: an older build bills -free spellings as paid.
+#   free_access:
+#     enabled: false
+#     model_id: deepseek-v4.1-flash-1214-free
+#     paid_model_id: deepseek-v4.1-flash-1214
+#     upstream_id: deepseek-v4.1-flash-1214-free
 #   models:
 #     - id: deepseek/deepseek-v4.1-flash-uncensored
 #       upstream_id: deepseek/deepseek-v4.1-flash-uncensored
@@ -343,3 +388,35 @@ cors:
 #     max_images: 4
 #     edits: true
 #     timeout_s: 180
+#   # Voice models (SPEC-006-R041), billed from the credits_per_unit row of
+#   # the same id and kind in the coordinator's billing.media_rate_card.
+#   # Upstreams are tried in order. `path` replaces the default request path
+#   # (/v1/audio/speech, /v1/audio/transcriptions, /v1/realtime).
+#   audio_max_concurrency: 8
+#   realtime_max_sessions: 32
+#   audio_models:
+#   - id: example/speech-model
+#     kind: speech
+#     voices: [alloy, nova]
+#     formats: [mp3, wav, pcm]
+#     max_characters: 4096 # at most 10000
+#     upstreams:
+#     - {base_url: "https://voice.example", api_key: "env:VOICE_API_KEY", upstream_id: example-tts}
+#   - id: example/transcription-model
+#     kind: transcription
+#     max_audio_s: 7200
+#     # The upstream must return duration or usage.seconds. A job without either
+#     # is refunded but still costs you: test one before enabling the model.
+#     # Set this if the upstream returns duration only as verbose_json.
+#     request_verbose_json: false
+#     upstreams:
+#     - {base_url: "https://voice.example", api_key: "env:VOICE_API_KEY", upstream_id: example-stt}
+#   - id: example/realtime-model
+#     kind: realtime
+#     voices: [alloy]
+#     max_session_s: 1800
+#     # Required when the upstream bills tokens: the buyer pays per second.
+#     # At least the model's context plus maximum output.
+#     max_tokens_per_minute: 20000
+#     upstreams:
+#     - {base_url: "https://voice.example", api_key: "env:VOICE_API_KEY", upstream_id: example-realtime}

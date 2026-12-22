@@ -1,6 +1,7 @@
 package sqliteutil
 
 import (
+	"fmt"
 	"net/url"
 	"strings"
 )
@@ -80,4 +81,44 @@ func ReadOnlyDSN(path string) string {
 		separator = "&"
 	}
 	return path + separator + values.Encode()
+}
+
+// CacheTuning sets SQLite's per-connection page cache (cache_size) and
+// memory-mapped I/O window (mmap_size), SPEC-002 FR-O5. cache_size is
+// private to each connection and grows only as pages are touched. mmap_size
+// maps the database file into the process: SQLite reads pages through the
+// mapping (writes still go through the WAL), so mapped pages are the file's
+// shared, reclaimable OS page cache, counted once however many connections
+// map them. With mmap on, an I/O error on a mapped page stops the process
+// (SIGBUS) rather than returning an error. Defaults live in config.Default().
+// A zero CacheSizeMiB keeps SQLite's
+// built-in default (about 2 MiB); a zero MmapSizeMiB disables mmap (SQLite's
+// default).
+type CacheTuning struct {
+	CacheSizeMiB int
+	MmapSizeMiB  int
+}
+
+// WithCacheTuning appends cache_size and mmap_size pragmas to a DSN built by
+// WithPragmas, WithManualWALCheckpointPragmas or ReadOnlyDSN. modernc applies
+// _pragma values on every new connection, so each pooled connection gets the
+// same limits.
+func WithCacheTuning(dsn string, tuning CacheTuning) string {
+	values := url.Values{}
+	if tuning.CacheSizeMiB > 0 {
+		// A negative cache_size is a size in KiB rather than a page count, so
+		// the limit does not depend on page_size.
+		values.Add("_pragma", fmt.Sprintf("cache_size(%d)", -int64(tuning.CacheSizeMiB)*1024))
+	}
+	if tuning.MmapSizeMiB > 0 {
+		values.Add("_pragma", fmt.Sprintf("mmap_size(%d)", int64(tuning.MmapSizeMiB)<<20))
+	}
+	if len(values) == 0 {
+		return dsn
+	}
+	separator := "?"
+	if strings.Contains(dsn, "?") {
+		separator = "&"
+	}
+	return dsn + separator + values.Encode()
 }

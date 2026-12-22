@@ -256,9 +256,10 @@ func (p *prober) fetchLiveModels(ctx context.Context) (map[string]liveModel, err
 	}
 	out := make(map[string]liveModel, len(doc.Data))
 	for _, m := range doc.Data {
-		// Routed image and video models (SPEC-006-R032/R033) are listed
-		// alongside chat models but are not chat registry entries.
-		if mod := strings.ToLower(strings.TrimSpace(m.Modality)); mod == "image" || mod == "video" {
+		// Routed media models (SPEC-006-R032/R033/R041) are listed alongside
+		// chat models but are not chat registry entries.
+		switch strings.ToLower(strings.TrimSpace(m.Modality)) {
+		case "image", "video", "speech", "transcription", "realtime":
 			continue
 		}
 		out[m.ID] = m

@@ -3,6 +3,7 @@ package routing
 import (
 	"math"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/augstar/macprovider-coordinator/internal/pool"
@@ -33,7 +34,22 @@ const (
 	PhaseLongInputOutputRatio = 4
 	PhaseBandFraction         = 0.85
 	PhaseExplorationShare     = 0.10
+	// PhasePrefixBonus is the default bounded score bonus granted inside
+	// PhaseOrder to a non-saturated candidate holding a warm prefix cache for
+	// the request (#37 P2a). Large enough to prefer KV-cache reuse over
+	// comparable peers without overriding dramatically faster/lower-TTFT nodes.
+	PhasePrefixBonus = 0.25
+	// PhaseMaxPrefixBonus caps any caller-supplied prefix bonus so prefix
+	// affinity can never dominate phase scoring unconditionally.
+	PhaseMaxPrefixBonus = 0.35
 )
+
+// PhaseOptions configures optional scoring adjustments for PhaseOrderWithOptions.
+type PhaseOptions struct {
+	// PrefixBonus maps pool.Provider.SortKey() -> bounded bonus in [0, PhaseMaxPrefixBonus]
+	// for non-saturated candidates with warm prefix-cache affinity.
+	PrefixBonus map[string]float64
+}
 
 // ClassifyPhase maps the request shape onto a phase. maxOut <= 0 means the
 // buyer sent no max_tokens.
@@ -67,6 +83,12 @@ type PhaseDecision struct {
 // or removing any. exploreDraw and bandDraw are per-request draws in [0,1).
 // Records are looked up by each candidate's provider and served model.
 func PhaseOrder(candidates []pool.Provider, phase Phase, store *PerfStore, now time.Time, exploreDraw, bandDraw float64) PhaseDecision {
+	return PhaseOrderWithOptions(candidates, phase, store, now, exploreDraw, bandDraw, PhaseOptions{})
+}
+
+// PhaseOrderWithOptions reorders the objective-sorted candidates by phase with
+// optional bounded prefix-cache affinity bonuses applied inside scoring.
+func PhaseOrderWithOptions(candidates []pool.Provider, phase Phase, store *PerfStore, now time.Time, exploreDraw, bandDraw float64, opts PhaseOptions) PhaseDecision {
 	decision := PhaseDecision{Phase: phase, Basis: BasisFallback, Candidates: len(candidates), Scores: map[string]float64{}, Evidence: map[string]PerfEvidence{}}
 	if len(candidates) == 0 || store == nil {
 		return decision
@@ -85,7 +107,7 @@ func PhaseOrder(candidates []pool.Provider, phase Phase, store *PerfStore, now t
 	if len(fresh) == 0 {
 		return decision
 	}
-	scorePhase(fresh, phase, decision.Evidence, decision.Scores, now)
+	scorePhase(fresh, phase, decision.Evidence, decision.Scores, now, opts.PrefixBonus)
 	sort.SliceStable(fresh, func(i, j int) bool {
 		return decision.Scores[fresh[i].SortKey()] > decision.Scores[fresh[j].SortKey()]
 	})
@@ -128,7 +150,9 @@ func freeShare(p pool.Provider) float64 {
 
 // scorePhase scores candidates that are fresh for phase. A secondary signal
 // not observed within PerfFreshMaxAge contributes 0, never a favourable value.
-func scorePhase(fresh []pool.Provider, phase Phase, evidence map[string]PerfEvidence, scores map[string]float64, now time.Time) {
+// Non-saturated candidates with an entry in prefixBonus receive a bounded
+// additive bonus (capped at PhaseMaxPrefixBonus).
+func scorePhase(fresh []pool.Provider, phase Phase, evidence map[string]PerfEvidence, scores map[string]float64, now time.Time, prefixBonus map[string]float64) {
 	decode := make(map[string]float64, len(fresh))
 	prefill := make(map[string]float64, len(fresh))
 	var minTTFT, maxDecode, maxPrefill, maxSlotService float64
@@ -167,6 +191,9 @@ func scorePhase(fresh []pool.Provider, phase Phase, evidence map[string]PerfEvid
 			}
 			s = (0.5*ttftTerm + 0.5*ratio(decode[key], maxDecode)) * load
 		}
+		if bonus := prefixBonus[key]; bonus > 0 && p.SlotsFree > 0 && !math.IsNaN(bonus) && !math.IsInf(bonus, 0) {
+			s += clampFloat(bonus, 0, PhaseMaxPrefixBonus)
+		}
 		scores[key] = s
 	}
 }
@@ -195,17 +222,52 @@ func LatencyClass(phase Phase, inputTokens int, e PerfEvidence, now time.Time) s
 	}
 }
 
-// EngineClass returns the buyer-visible engine family of a provider.
+// EngineClass returns the buyer-visible engine family of a provider
+// (SPEC-002-R007, SPEC-004, malibu-core#40). Only coordinator-verified state
+// can name tee_enclave or a CUDA class; a provider's self-reported
+// EngineProfile names only the native MLX families, and a self-reported
+// runtime source or hardware capacity alone never earns a CUDA label.
+//
+//  1. tee_enclave: admission-verified confidential-compute evidence bound to
+//     the session's current EHBP key (pool.Provider.ConfidentialComputeAttested,
+//     the same predicate as the SPEC-054 privacy-assurance tier).
+//  2. A loopback runtime (RuntimeSource ends in _loopback) is never native
+//     MLX: vllm/sglang/llamacpp map to <engine>_cuda only after
+//     coordinator-verified NVIDIA loopback admission,
+//     openai_compatible_loopback maps to router_upstream, anything else is
+//     unknown.
+//  3. A native session reports its EngineProfile MLX family.
+//  4. Otherwise unknown.
 func EngineClass(p pool.Provider) string {
-	if p.EngineProfile == nil {
+	if p.ConfidentialComputeAttested() {
+		return "tee_enclave"
+	}
+	if source := strings.ToLower(strings.TrimSpace(p.RuntimeSource)); strings.HasSuffix(source, "_loopback") {
+		switch source {
+		case "vllm_loopback":
+			if p.VerifiedNVIDIALoopback {
+				return "vllm_cuda"
+			}
+		case "sglang_loopback":
+			if p.VerifiedNVIDIALoopback {
+				return "sglang_cuda"
+			}
+		case "llamacpp_loopback":
+			if p.VerifiedNVIDIALoopback {
+				return "llamacpp_cuda"
+			}
+		case "openai_compatible_loopback":
+			return "router_upstream"
+		}
 		return "unknown"
 	}
-	switch p.EngineProfile.EngineFamily {
-	case "general_mlx", "continuous_batching", "native_mtp":
-		return p.EngineProfile.EngineFamily
-	default:
-		return "unknown"
+	if p.EngineProfile != nil {
+		switch p.EngineProfile.EngineFamily {
+		case "general_mlx", "continuous_batching", "native_mtp":
+			return p.EngineProfile.EngineFamily
+		}
 	}
+	return "unknown"
 }
 
 // RouteTraceHeader renders the SPEC-002-R007 buyer-visible trace.

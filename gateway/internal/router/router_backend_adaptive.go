@@ -1,7 +1,6 @@
 package router
 
 import (
-	"bufio"
 	"container/list"
 	"context"
 	"crypto/hmac"
@@ -1167,22 +1166,25 @@ func (m *routerBackendManager) prefixAffinityKeyForRequest(subject usageSubject,
 }
 
 type routedPreTokenProbeResult struct {
-	bufferedChunks   [][]byte
-	firstChunk       []byte
-	promptTok        int64
-	cachedPromptTok  int64
-	cacheCreationTok int64
-	visualTok        int64
-	compTok          int64
-	sawUsage         bool
-	overOutputCap    bool
-	hasContent       bool
-	scanner          *bufio.Scanner
-	lr               *io.LimitedReader
-	ttft             time.Duration
-	isRateLimitError bool
-	isSSEError       bool
-	isTTFTTimeout    bool
+	bufferedChunks    [][]byte
+	firstChunk        []byte
+	promptTok         int64
+	cachedPromptTok   int64
+	cacheCreationTok  int64
+	visualTok         int64
+	compTok           int64
+	sawUsage          bool
+	overOutputCap     bool
+	hasContent        bool
+	sawReasoningDelta bool
+	sawVisibleDelta   bool
+	sawFinishReason   bool
+	scanner           *streamLineReader
+	lr                *io.LimitedReader
+	ttft              time.Duration
+	isRateLimitError  bool
+	isSSEError        bool
+	isTTFTTimeout     bool
 }
 
 func probeRoutedSSEPreToken(
@@ -1208,8 +1210,7 @@ func probeRoutedSSEPreToken(
 
 	var res routedPreTokenProbeResult
 	res.lr = &io.LimitedReader{R: body, N: maxStreamBytes + 1}
-	res.scanner = bufio.NewScanner(res.lr)
-	res.scanner.Buffer(make([]byte, 0, 64*1024), routedMaxSSELineBytes)
+	res.scanner = newStreamLineReader(res.lr, routedMaxSSELineBytes)
 
 	var timedOut atomic.Bool
 	stopWatcher := make(chan struct{})
@@ -1282,9 +1283,18 @@ func probeRoutedSSEPreToken(
 			res.scanner = nil
 			return false, errRoutedPreTokenEOF
 		}
-		meta, parseErr := normalizeRoutedSSEChunkDetailed([]byte(payload), canonicalModel, gatewayRespID, keepStructuredThinking)
+		meta, parseErr := normalizeRoutedSSEChunkWithState([]byte(payload), canonicalModel, gatewayRespID, keepStructuredThinking, res.sawReasoningDelta, res.sawVisibleDelta, res.sawFinishReason)
 		if parseErr != nil {
 			return false, parseErr
+		}
+		if meta.hasReasoningDelta {
+			res.sawReasoningDelta = true
+		}
+		if meta.hasVisibleDelta {
+			res.sawVisibleDelta = true
+		}
+		if meta.finishReason != "" {
+			res.sawFinishReason = true
 		}
 		if meta.errStatus != 0 {
 			res.isSSEError = true
@@ -1362,7 +1372,16 @@ func probeRoutedSSEPreToken(
 		return false, nil
 	}
 
-	for res.scanner.Scan() {
+	var scanErr error
+	for {
+		rawLine, readErr := res.scanner.ReadLine()
+		if readErr != nil && readErr != io.EOF {
+			scanErr = readErr
+			break
+		}
+		if readErr == io.EOF && len(rawLine) == 0 {
+			break
+		}
 		if timedOut.Load() {
 			finishStopWatcher()
 			res.isTTFTTimeout = true
@@ -1376,7 +1395,7 @@ func probeRoutedSSEPreToken(
 			finishStopWatcher()
 			return res, errRoutedStreamByteCap
 		}
-		line := strings.TrimRight(res.scanner.Text(), "\r")
+		line := strings.TrimRight(string(rawLine), "\r\n")
 		if line == "" {
 			committed, fErr := flushPreTokenEvent()
 			if fErr != nil {
@@ -1386,6 +1405,9 @@ func probeRoutedSSEPreToken(
 			if committed {
 				return res, nil
 			}
+			if readErr == io.EOF {
+				break
+			}
 			continue
 		}
 		if strings.HasPrefix(line, ":") {
@@ -1393,6 +1415,9 @@ func probeRoutedSSEPreToken(
 			if commentBytes > maxPreTokenKeepaliveBytes {
 				finishStopWatcher()
 				return res, errRoutedPreTokenBufferOverflow
+			}
+			if readErr == io.EOF {
+				break
 			}
 			continue
 		}
@@ -1405,12 +1430,18 @@ func probeRoutedSSEPreToken(
 				return res, errRoutedPreTokenBufferOverflow
 			}
 			dataLines = append(dataLines, val)
+			if readErr == io.EOF {
+				break
+			}
 			continue
 		}
 		commentBytes += len(line) + 1
 		if commentBytes > maxPreTokenKeepaliveBytes {
 			finishStopWatcher()
 			return res, errRoutedPreTokenBufferOverflow
+		}
+		if readErr == io.EOF {
+			break
 		}
 	}
 
@@ -1422,7 +1453,7 @@ func probeRoutedSSEPreToken(
 	if upCtx != nil && upCtx.Err() != nil {
 		return res, upCtx.Err()
 	}
-	if scanErr := res.scanner.Err(); scanErr != nil {
+	if scanErr != nil {
 		return res, scanErr
 	}
 	if res.lr.N <= 0 {
@@ -1444,6 +1475,7 @@ type hedgedStreamOutcome struct {
 	probe           routedPreTokenProbeResult
 	reqErr          error
 	httpStatus      int
+	errBody         []byte
 	retryAfter      time.Duration
 	probeErr        error
 	elapsed         time.Duration
@@ -1520,7 +1552,11 @@ func (s *Server) tryHedgedStreamPair(
 		if resp.StatusCode != http.StatusOK {
 			out.httpStatus = resp.StatusCode
 			out.retryAfter = parseRetryAfterDuration(resp.Header.Get("Retry-After"), s.now().UTC())
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+			if resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusRequestEntityTooLarge {
+				out.errBody, _ = io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+			} else {
+				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
+			}
 			_ = resp.Body.Close()
 			return out
 		}

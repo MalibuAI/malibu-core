@@ -4,6 +4,25 @@
   "comment": "Generated from catalog/models/**/*.toml by gateway/cmd/model-verify -write. Do not edit.",
   "models": [
     {
+      "context_window": 1000000,
+      "created_at": 1797342631,
+      "custom_tools": false,
+      "discovery_enrich": false,
+      "id": "anthropic/claude-fable-5.1",
+      "max_output_tokens": 128000,
+      "owned_by": "anthropic",
+      "reasoning": true,
+      "reasoning_field": "reasoning_content",
+      "response_format": true,
+      "supported_reasoning_efforts": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "tools": true,
+      "vision": true
+    },
+    {
       "context_window": 200000,
       "created_at": 1794253781,
       "custom_tools": false,
@@ -29,6 +48,25 @@
       "discovery_enrich": false,
       "id": "anthropic/claude-opus-5.5",
       "max_output_tokens": 64000,
+      "owned_by": "anthropic",
+      "reasoning": true,
+      "reasoning_field": "reasoning_content",
+      "response_format": true,
+      "supported_reasoning_efforts": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "tools": true,
+      "vision": true
+    },
+    {
+      "context_window": 1000000,
+      "created_at": 1797342630,
+      "custom_tools": false,
+      "discovery_enrich": false,
+      "id": "anthropic/claude-sonnet-5",
+      "max_output_tokens": 128000,
       "owned_by": "anthropic",
       "reasoning": true,
       "reasoning_field": "reasoning_content",
@@ -74,6 +112,43 @@
       "response_format": true
     },
     {
+      "context_window": 1048576,
+      "created_at": 1797859200,
+      "custom_tools": false,
+      "discovery_enrich": false,
+      "id": "deepseek-v4.1-flash-1214-uncensored-fast",
+      "max_output_tokens": 131072,
+      "owned_by": "deepseek",
+      "reasoning": true,
+      "reasoning_field": "reasoning_content",
+      "response_format": true,
+      "supported_reasoning_efforts": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "tools": true
+    },
+    {
+      "context_window": 1048576,
+      "created_at": 1796856677,
+      "custom_tools": false,
+      "discovery_enrich": false,
+      "id": "deepseek-v4.1-flash-1214-uncensored-tee",
+      "max_output_tokens": 131072,
+      "owned_by": "deepseek",
+      "reasoning": true,
+      "reasoning_field": "reasoning_content",
+      "response_format": true,
+      "supported_reasoning_efforts": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "tools": true,
+      "vision": true
+    },
+    {
       "aliases": [
         "deepseek-ai/deepseek-v4-flash-0731",
         "tensorfold/deepseek-v4-flash-0731-mxfp4-mlx"
@@ -84,6 +159,24 @@
       "discovery_enrich": false,
       "id": "deepseek/deepseek-v4-flash",
       "max_output_tokens": 262144,
+      "owned_by": "deepseek",
+      "reasoning": true,
+      "reasoning_field": "reasoning_content",
+      "response_format": true,
+      "supported_reasoning_efforts": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "tools": true
+    },
+    {
+      "context_window": 1048576,
+      "created_at": 1797342637,
+      "custom_tools": false,
+      "discovery_enrich": false,
+      "id": "deepseek/deepseek-v4-pro",
+      "max_output_tokens": 131072,
       "owned_by": "deepseek",
       "reasoning": true,
       "reasoning_field": "reasoning_content",
@@ -138,6 +231,48 @@
     },
     {
       "context_window": 1048576,
+      "created_at": 1797250980,
+      "custom_tools": false,
+      "discovery_enrich": false,
+      "id": "deepseek/deepseek-v4.1-flash-1214",
+      "max_output_tokens": 131072,
+      "owned_by": "deepseek",
+      "reasoning": true,
+      "reasoning_field": "reasoning_content",
+      "response_format": true,
+      "supported_reasoning_efforts": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "tools": true,
+      "vision": true
+    },
+    {
+      "aliases": [
+        "deepseek-v4.1-flash-abliterated"
+      ],
+      "context_window": 1048576,
+      "created_at": 1797299297,
+      "custom_tools": false,
+      "discovery_enrich": false,
+      "id": "deepseek/deepseek-v4.1-flash-1214-uncensored",
+      "max_output_tokens": 131072,
+      "owned_by": "deepseek",
+      "reasoning": true,
+      "reasoning_field": "reasoning_content",
+      "response_format": true,
+      "supported_reasoning_efforts": [
+        "none",
+        "low",
+        "medium",
+        "high"
+      ],
+      "tools": true,
+      "vision": true
+    },
+    {
+      "context_window": 1048576,
       "created_at": 1796856677,
       "custom_tools": false,
       "discovery_enrich": false,
@@ -148,6 +283,7 @@
       "reasoning_field": "reasoning_content",
       "response_format": true,
       "supported_reasoning_efforts": [
+        "none",
         "low",
         "medium",
         "high"
@@ -163,6 +299,50 @@
       "id": "deepseek/deepseek-v4.1-flash-uncensored-tee",
       "max_output_tokens": 131072,
       "owned_by": "deepseek",
+      "reasoning": true,
+      "reasoning_field": "reasoning_content",
+      "response_format": true,
+      "supported_reasoning_efforts": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "tools": true,
+      "vision": true
+    },
+    {
+      "aliases": [
+        "gemini-4-argon"
+      ],
+      "context_window": 1000000,
+      "created_at": 1797342633,
+      "custom_tools": false,
+      "discovery_enrich": false,
+      "id": "google/gemini-4-argon",
+      "max_output_tokens": 65536,
+      "owned_by": "google",
+      "reasoning": true,
+      "reasoning_field": "reasoning_content",
+      "response_format": true,
+      "supported_reasoning_efforts": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "tools": true,
+      "vision": true
+    },
+    {
+      "aliases": [
+        "gemini-4-carbon"
+      ],
+      "context_window": 1000000,
+      "created_at": 1797342632,
+      "custom_tools": false,
+      "discovery_enrich": false,
+      "id": "google/gemini-4-carbon",
+      "max_output_tokens": 65536,
+      "owned_by": "google",
       "reasoning": true,
       "reasoning_field": "reasoning_content",
       "response_format": true,
@@ -296,6 +476,25 @@
     },
     {
       "context_window": 1048576,
+      "created_at": 1797342636,
+      "custom_tools": false,
+      "discovery_enrich": false,
+      "id": "moonshotai/kimi-k3.1-pro-highspeed",
+      "max_output_tokens": 131072,
+      "owned_by": "moonshotai",
+      "reasoning": true,
+      "reasoning_field": "reasoning_content",
+      "response_format": true,
+      "supported_reasoning_efforts": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "tools": true,
+      "vision": true
+    },
+    {
+      "context_window": 1048576,
       "created_at": 1796856677,
       "custom_tools": false,
       "discovery_enrich": false,
@@ -336,6 +535,78 @@
     },
     {
       "aliases": [
+        "gpt-5.6-sol"
+      ],
+      "context_window": 1050000,
+      "created_at": 1797342629,
+      "custom_tools": false,
+      "discovery_enrich": false,
+      "id": "openai/gpt-5.6-sol",
+      "max_output_tokens": 128000,
+      "owned_by": "openai",
+      "reasoning": true,
+      "reasoning_field": "reasoning_content",
+      "response_format": true,
+      "supported_reasoning_efforts": [
+        "none",
+        "low",
+        "medium",
+        "high",
+        "xhigh"
+      ],
+      "tools": true,
+      "vision": true
+    },
+    {
+      "aliases": [
+        "gpt-6-astra"
+      ],
+      "context_window": 1050000,
+      "created_at": 1797342628,
+      "custom_tools": false,
+      "discovery_enrich": false,
+      "id": "openai/gpt-6-astra",
+      "max_output_tokens": 128000,
+      "owned_by": "openai",
+      "reasoning": true,
+      "reasoning_field": "reasoning_content",
+      "response_format": true,
+      "supported_reasoning_efforts": [
+        "none",
+        "low",
+        "medium",
+        "high",
+        "xhigh"
+      ],
+      "tools": true,
+      "vision": true
+    },
+    {
+      "aliases": [
+        "gpt-6.1-sol"
+      ],
+      "context_window": 1050000,
+      "created_at": 1797342627,
+      "custom_tools": false,
+      "discovery_enrich": false,
+      "id": "openai/gpt-6.1-sol",
+      "max_output_tokens": 128000,
+      "owned_by": "openai",
+      "reasoning": true,
+      "reasoning_field": "reasoning_content",
+      "response_format": true,
+      "supported_reasoning_efforts": [
+        "none",
+        "low",
+        "medium",
+        "high",
+        "xhigh"
+      ],
+      "tools": true,
+      "vision": true
+    },
+    {
+      "aliases": [
         "gpt-6.2-astra"
       ],
       "context_window": 400000,
@@ -343,6 +614,30 @@
       "custom_tools": false,
       "discovery_enrich": false,
       "id": "openai/gpt-6.2-astra",
+      "max_output_tokens": 128000,
+      "owned_by": "openai",
+      "reasoning": true,
+      "reasoning_field": "reasoning_content",
+      "response_format": true,
+      "supported_reasoning_efforts": [
+        "none",
+        "low",
+        "medium",
+        "high",
+        "xhigh"
+      ],
+      "tools": true,
+      "vision": true
+    },
+    {
+      "aliases": [
+        "gpt-6.2-sol"
+      ],
+      "context_window": 1050000,
+      "created_at": 1797342626,
+      "custom_tools": false,
+      "discovery_enrich": false,
+      "id": "openai/gpt-6.2-sol",
       "max_output_tokens": 128000,
       "owned_by": "openai",
       "reasoning": true,
@@ -653,6 +948,44 @@
       "vision": true
     },
     {
+      "context_window": 500000,
+      "created_at": 1797342634,
+      "custom_tools": false,
+      "discovery_enrich": false,
+      "id": "x-ai/grok-4.7",
+      "max_output_tokens": 131072,
+      "owned_by": "x-ai",
+      "reasoning": true,
+      "reasoning_field": "reasoning_content",
+      "response_format": true,
+      "supported_reasoning_efforts": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "tools": true,
+      "vision": true
+    },
+    {
+      "context_window": 1048576,
+      "created_at": 1797342635,
+      "custom_tools": false,
+      "discovery_enrich": false,
+      "id": "xiaomi/mimo-v2.6-pro",
+      "max_output_tokens": 131072,
+      "owned_by": "xiaomi",
+      "reasoning": true,
+      "reasoning_field": "reasoning_content",
+      "response_format": true,
+      "supported_reasoning_efforts": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "tools": true,
+      "vision": true
+    },
+    {
       "aliases": [
         "glm-4.5-air"
       ],
@@ -665,6 +998,27 @@
       "owned_by": "z-ai",
       "reasoning": true,
       "reasoning_field": "reasoning_content",
+      "supported_reasoning_efforts": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "tools": true
+    },
+    {
+      "aliases": [
+        "glm-5.2"
+      ],
+      "context_window": 1048576,
+      "created_at": 1797342638,
+      "custom_tools": false,
+      "discovery_enrich": false,
+      "id": "z-ai/glm-5.2",
+      "max_output_tokens": 131072,
+      "owned_by": "z-ai",
+      "reasoning": true,
+      "reasoning_field": "reasoning_content",
+      "response_format": true,
       "supported_reasoning_efforts": [
         "low",
         "medium",

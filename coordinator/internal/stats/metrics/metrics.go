@@ -167,6 +167,7 @@ type Metrics struct {
 
 	// computeIntegrity holds the SPEC-036 FR-25 scoring metrics.
 	computeIntegrity *computeIntegrityMetrics
+	routedBilling    *routedBillingMetrics
 }
 
 // New registers all five metrics against reg and returns the
@@ -459,6 +460,7 @@ func New(reg prometheus.Registerer) *Metrics {
 		),
 	}
 	m.computeIntegrity = newComputeIntegrityMetrics(f)
+	m.routedBilling = newRoutedBillingMetrics(f)
 	return m
 }
 

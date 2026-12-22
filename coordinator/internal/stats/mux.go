@@ -42,6 +42,8 @@ type Mux struct {
 	trustedCIDRs   []netip.Prefix
 	metrics        *metrics.Metrics // optional; nil → no metric emit
 	preflightRPM   int
+
+	overviewStale staleWatch
 }
 
 const authFailureMinLatency = 5 * time.Millisecond
@@ -405,7 +407,11 @@ func (m *Mux) dispatch(w http.ResponseWriter, r *http.Request) {
 	// above returns the slot: stale responses still never count
 	// against the success bucket.
 	if endpoint == "overview" {
-		if stale, snapshotGen, perr := m.h.overviewStaleProbe(r.Context(), now); perr != nil {
+		stale, snapshotGen, perr := m.h.overviewStaleProbe(r.Context(), now)
+		if perr == nil {
+			m.overviewStale.observe(m.logger, "overview", stale, now, snapshotGen)
+		}
+		if perr != nil {
 			writeError(rec, r, http.StatusInternalServerError, codeInternal, "overview probe failed", now, nil)
 			return
 		} else if stale {

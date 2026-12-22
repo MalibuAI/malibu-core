@@ -94,7 +94,7 @@ func validateAutotuneRelease(configPath, configOverlay, dir, previousTarget stri
 		return r
 	}
 	r.ConfigSHA256, r.OverlaySHA256 = digests.ConfigSHA256, digests.OverlaySHA256
-	if digest, err := billing.RateTableDigest(cfg.Rewards); err != nil {
+	if digest, err := billing.RateTableDigest(billing.EffectiveRewardsConfig(cfg.Rewards, cfg.Billing.RoutedRateCard)); err != nil {
 		fail("rate table digest: %v", err)
 	} else {
 		r.RateTableSHA256 = digest
@@ -150,6 +150,9 @@ func validateAutotuneRelease(configPath, configOverlay, dir, previousTarget stri
 	previousFeeds, err := buyer.LoadPreviousAutotuneFeeds(cfg.AutotuneFeeds)
 	if err != nil {
 		fail("retained previous release feeds: %v", err)
+	}
+	if rejected := buyer.ContentRejectedCatalogArtifacts(feeds); len(rejected) > 0 {
+		fail("catalog artifacts break a content rule: %s", strings.Join(rejected, "; "))
 	}
 	if _, errs := buyer.BuildArtifactIdentitySets(feeds, previousFeeds); len(errs) > 0 {
 		for _, err := range errs {

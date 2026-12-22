@@ -551,6 +551,14 @@ func TestRoutedCustomToolsPassthroughAndStrictGating(t *testing.T) {
 				Tools:           true,
 				CustomTools:     &customOff,
 			},
+			{
+				ID:              "meta-llama/llama-3.1-8b-instruct",
+				UpstreamID:      "meta-llama/llama-3.1-8b-instruct",
+				MaxOutputTokens: 8192,
+				ContextWindow:   131072,
+				Tools:           false,
+				CustomTools:     &customOff,
+			},
 		}
 	})
 	key := createAccountAndKey(t, store, cfg, "acct-custom-tools")
@@ -582,11 +590,13 @@ func TestRoutedCustomToolsPassthroughAndStrictGating(t *testing.T) {
 		t.Fatalf("chat tool_call.custom stripped or corrupted: %#v", tc0)
 	}
 
-	// 2. Custom tool rejected on routes with custom_tools:false & on malformed inputs.
+	// 2. Custom tool rejected on routes with tools:false & on malformed inputs.
 	for _, bad := range []string{
-		`{"model":"qwen/qwen-4-35b-a3b-uncensored","tools":[{"type":"custom","custom":{"name":"apply_patch"}}],"messages":[{"role":"user","content":"hi"}]}`,
-		`{"model":"qwen/qwen-4-35b-a3b-uncensored","tool_choice":{"type":"custom","custom":{"name":"apply_patch"}},"messages":[{"role":"user","content":"hi"}]}`,
-		`{"model":"qwen/qwen-4-35b-a3b-uncensored","messages":[{"role":"user","content":"a"},{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"custom","custom":{"name":"x","input":"y"}}]}]}`,
+		`{"model":"meta-llama/llama-3.1-8b-instruct","tools":[{"type":"custom","custom":{"name":"apply_patch"}}],"messages":[{"role":"user","content":"hi"}]}`,
+		`{"model":"meta-llama/llama-3.1-8b-instruct","tool_choice":{"type":"custom","custom":{"name":"apply_patch"}},"messages":[{"role":"user","content":"hi"}]}`,
+		`{"model":"meta-llama/llama-3.1-8b-instruct","messages":[{"role":"user","content":"a"},{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"custom","custom":{"name":"x","input":"y"}}]}]}`,
+		`{"model":"qwen/qwen-4-35b-a3b-uncensored","tools":[{"type":"custom","custom":{"name":"bad","format":{"type":"grammar"}}}],"messages":[{"role":"user","content":"hi"}]}`,
+		`{"model":"qwen/qwen-4-35b-a3b-uncensored","tools":[{"type":"custom","custom":{"description":"missing name"}}],"messages":[{"role":"user","content":"hi"}]}`,
 		`{"model":"openai/gpt-6.2-astra","tools":[{"type":"custom","custom":{"name":"bad","format":{"type":"grammar"}}}],"messages":[{"role":"user","content":"hi"}]}`,
 		`{"model":"openai/gpt-6.2-astra","tools":[{"type":"custom","custom":{"description":"missing name"}}],"messages":[{"role":"user","content":"hi"}]}`,
 	} {

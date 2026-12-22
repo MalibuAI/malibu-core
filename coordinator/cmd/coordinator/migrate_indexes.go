@@ -20,6 +20,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/augstar/macprovider-coordinator/internal/billing"
 	"github.com/augstar/macprovider-coordinator/internal/config"
 	"github.com/augstar/macprovider-coordinator/internal/requestlog"
 )
@@ -77,6 +78,27 @@ func runMigrateIndexesIO(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "MigrationState: %v\n", err)
 			return 1
 		}
+		rcrKeys, err := billing.RoutedChargeRollupIndexStates(ctx, store.DB())
+		if err != nil {
+			fmt.Fprintf(stderr, "RoutedChargeRollupIndexStates: %v\n", err)
+			return 1
+		}
+		for _, rk := range rcrKeys {
+			status.Keys = append(status.Keys, requestlog.MigrationKeyState{
+				Key:            rk.Key,
+				ColumnNames:    rk.ColumnNames,
+				ColumnsPresent: rk.ColumnsPresent,
+				IndexName:      rk.IndexName,
+				IndexPresent:   rk.IndexPresent,
+				State:          rk.State,
+			})
+			switch {
+			case rk.State == "legacy":
+				status.Aggregate = "legacy"
+			case rk.State == "unindexed" && status.Aggregate != "legacy":
+				status.Aggregate = "unindexed"
+			}
+		}
 		switch *format {
 		case "json":
 			enc := json.NewEncoder(stdout)
@@ -105,6 +127,10 @@ func runMigrateIndexesIO(args []string, stdout, stderr io.Writer) int {
 	started := time.Now()
 	if err := store.MigrateIndexes(ctx); err != nil {
 		fmt.Fprintf(stderr, "MigrateIndexes: %v\n", err)
+		return 1
+	}
+	if err := billing.EnsureRoutedChargeRollupIndexes(ctx, store.DB()); err != nil {
+		fmt.Fprintf(stderr, "EnsureRoutedChargeRollupIndexes: %v\n", err)
 		return 1
 	}
 	fmt.Fprintf(stdout, "migrate-indexes ok (%s)\n", time.Since(started).Round(time.Millisecond))

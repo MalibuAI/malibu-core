@@ -5,10 +5,11 @@
 // before signature verification. MaxSPECVersion stays 0.3.3: a
 // receipt_version other than "3", including settlement "4", stays
 // inconclusive (unknown_receipt_version). The compiled-in key-lookup
-// host is coordinator.malibu.tech.
+// host is coordinator.malibu.tech. 1.2.0 adds tee app identity
+// (--require-app-identity; sdk/reference/APP-IDENTITY.md).
 package version
 
 const (
-	BinaryVersion  = "1.1.1"
+	BinaryVersion  = "1.2.0"
 	MaxSPECVersion = "0.3.3"
 )

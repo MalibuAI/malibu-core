@@ -42,6 +42,13 @@ type Snapshot struct {
 	Quarantined   int64
 	Recovered     map[string]int64
 	Bytes         int64
+	// OldestSegmentAgeSeconds is, as of the last Scan or Prune, how long ago
+	// the least recently written segment other than the active one was last
+	// written (0: none).
+	// Prune removes a sealed, quarantine-free segment once this passes the
+	// retention window, so a value well past retention means a segment is
+	// pinned by an unsealed or quarantined effect.
+	OldestSegmentAgeSeconds int64
 }
 
 type metrics struct {
@@ -54,6 +61,7 @@ type metrics struct {
 	quarantined   int64
 	recovered     map[string]int64
 	bytes         int64
+	oldestAge     int64
 }
 
 func (m *metrics) init() {
@@ -119,6 +127,12 @@ func (m *metrics) setBytes(bytes int64) {
 	m.mu.Unlock()
 }
 
+func (m *metrics) setOldestSegmentAge(seconds int64) {
+	m.mu.Lock()
+	m.oldestAge = seconds
+	m.mu.Unlock()
+}
+
 func (m *metrics) snapshot() Snapshot {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -135,6 +149,8 @@ func (m *metrics) snapshot() Snapshot {
 		Quarantined:   m.quarantined,
 		Recovered:     recovered,
 		Bytes:         m.bytes,
+
+		OldestSegmentAgeSeconds: m.oldestAge,
 	}
 }
 
@@ -172,5 +188,8 @@ func (s Snapshot) Prometheus() string {
 	b.WriteString("# HELP gateway_settlement_journal_bytes Bytes currently held by settlement journal segments.\n")
 	b.WriteString("# TYPE gateway_settlement_journal_bytes gauge\n")
 	fmt.Fprintf(&b, "gateway_settlement_journal_bytes %d\n", s.Bytes)
+	b.WriteString("# HELP gateway_settlement_journal_oldest_segment_age_seconds Seconds since the least recently written journal segment other than the active one was last written, as of the last recovery pass; well past the retention window it is pinned by an unsealed or quarantined effect.\n")
+	b.WriteString("# TYPE gateway_settlement_journal_oldest_segment_age_seconds gauge\n")
+	fmt.Fprintf(&b, "gateway_settlement_journal_oldest_segment_age_seconds %d\n", s.OldestSegmentAgeSeconds)
 	return b.String()
 }

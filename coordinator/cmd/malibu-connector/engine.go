@@ -81,7 +81,7 @@ func newEngine(ctx context.Context, origin, model string, slots int) (*engine, e
 		e.runtimeSource, e.hashAlgorithm = poolmanifest.RuntimeSourceLlamacppLoopback, modelidentity.GGUFFileV1
 		e.hash, err = fileSHA256(path)
 	} else {
-		e.runtimeSource, e.hashAlgorithm = poolmanifest.RuntimeSourceTensorFoldLoopback, modelidentity.SnapshotManifestV1
+		e.runtimeSource, e.hashAlgorithm = poolmanifest.RuntimeSourceTensorFoldLoopback, modelidentity.SafetensorsManifestV1
 		e.hash, err = snapshotSHA256(path, e.files)
 	}
 	if err != nil {
@@ -92,7 +92,7 @@ func newEngine(ctx context.Context, origin, model string, slots int) (*engine, e
 		return nil, err
 	}
 	e.paramsB = card.Meta.Params / 1e9
-	if card.OwnedBy == "vllm" && e.hashAlgorithm == modelidentity.SnapshotManifestV1 {
+	if card.OwnedBy == "vllm" && e.hashAlgorithm == modelidentity.SafetensorsManifestV1 {
 		e.runtimeSource = poolmanifest.RuntimeSourceVLLMLoopback
 	}
 	if err := e.check(ctx); err != nil {

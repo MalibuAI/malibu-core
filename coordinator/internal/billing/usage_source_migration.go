@@ -71,7 +71,75 @@ func (s *Store) ensureSettlementAttemptOutputUsageSourceVocabulary(ctx context.C
 // prepaid, promo, stake-allowance, and key-budget availability checks, which a
 // contract-8 binary would not subtract. Recorded in the transaction that
 // inserts the first media hold, so rollback stays possible until one exists.
-const billingCompatContract = billingCompatContractMediaBilling
+// 10 = SPEC-005 v0.6.35 (D1d): crypto_only media holds reserve
+// prepaid_crypto_headroom against concurrent non-crypto settlement, which a
+// contract-9 binary would drain on Stripe/mixed accounts. Recorded in the
+// transaction that inserts the first crypto_only media hold.
+// 11 = SPEC-005 v0.6.49 (I.8): plan_fee_revocations rows end Unlimited Plan
+// periods and restore fees to PAYG balance, which a contract-10 binary would
+// ignore (re-granting entitlement and counting restored fees as spent).
+// Recorded in the transaction that inserts the first revocation row.
+// 12 = SPEC-005 I.9: plan_fee_charges.agents > 1, custom unlimited_plan.model,
+// or unlimited_pace slow-lane rows require contract 12; a contract-11 binary
+// ignores seats > 1, custom model lock-in, and the slow lane. Recorded lazily
+// on the first fee row with agents > 1 or normalized model != UnlimitedModel, or
+// before inserting into unlimited_pace.
+// 13 = SPEC-005 I.10: unlimited_subscriptions, unlimited_trial_fingerprints,
+// and plan_fee_charges.funding = 'stripe_subscription' are invisible to a
+// contract-12 binary, which would count those fees as PAYG spend. Recorded
+// lazily on the first subscription row, trial fingerprint, or stripe-funded
+// fee, not when the empty tables are created.
+// 14 = SPEC-005 §2.1d item 6: routed_holds.offline = 1 holds (late admit)
+// skip affiliate and seller accrual and record routed_overdrafts on close; a
+// contract-13 binary would close them as ordinary prepaid holds (accruing
+// affiliate commission and seller share on unfunded spend, recording no
+// overdraft). Recorded on the first offline hold insert.
+// 15 = Promo Codes Phase 1: discounted Unlimited subscription invoices store
+// invoice_kind, subtotal_cents, discount_cents and promo_code, and redeem
+// promo_redemptions rows. A contract-14 binary classifies invoices strictly by
+// amount_cents == list price and does not enforce promo redemptions. Recorded
+// lazily on the first discounted invoice, not when the empty tables are created.
+// 16 = Promo Codes Phase 2A: PAYG crypto promo codes grant promo_credit_events
+// with source = 'promo_code' and record promo_crypto_claims / bonus_credits.
+// A contract-15 binary does not recognize 'promo_code' promo_credit_events rows
+// (promo_crypto_claims is unreferenced by contract 15). Recorded lazily on the
+// first PAYG promo credit grant, not when empty tables or widened CHECKs are applied.
+// 17 = Promo Codes Phase 2B: opt-in Stripe PAYG Spend-to-Unlock promos record
+// pending_promo_grants and append-only promo_credit_clawbacks rows (reversing
+// unspent promo_credit_balances.granted_credits on refunds/disputes). Recorded
+// lazily on the first pending_promo_grants or promo_credit_clawbacks insert.
+// 18 = SPEC-005 §2.1e item 12: media_holds and media_billing_charges rows of
+// kind speech, transcription or realtime. A contract-17 binary cannot price or
+// list those kinds. Recorded in the transaction that inserts the first voice
+// hold, not when the CHECKs are widened.
+const billingCompatContract = billingCompatContractVoiceMedia
+
+// billingCompatContractVoiceMedia is contract 18 (SPEC-005 §2.1e item 12).
+const billingCompatContractVoiceMedia = 18
+
+// billingCompatContractStripePaygPromos is contract 17 (Stripe PAYG Spend-to-Unlock & clawbacks).
+const billingCompatContractStripePaygPromos = 17
+
+// billingCompatContractPaygPromos is contract 16 (PAYG crypto promo bonus credits).
+const billingCompatContractPaygPromos = 16
+
+// billingCompatContractPromoCodes is contract 15 (Unlimited promo codes).
+const billingCompatContractPromoCodes = 15
+
+// billingCompatContractRoutedOffline is contract 14 (SPEC-005 §2.1d item 6).
+const billingCompatContractRoutedOffline = 14
+
+// billingCompatContractUnlimitedSubscriptions is contract 13 (SPEC-005 I.10).
+const billingCompatContractUnlimitedSubscriptions = 13
+
+// billingCompatContractUnlimitedAgents is contract 12 (SPEC-005 I.9).
+const billingCompatContractUnlimitedAgents = 12
+
+// billingCompatContractUnlimitedRevocation is contract 11 (SPEC-005 I.8).
+const billingCompatContractUnlimitedRevocation = 11
+
+// billingCompatContractCryptoOnlyMedia is contract 10 (SPEC-005 §2.1e).
+const billingCompatContractCryptoOnlyMedia = 10
 
 // billingCompatContractMediaBilling is contract 9 (SPEC-005 §2.1e, v0.6.34).
 const billingCompatContractMediaBilling = 9

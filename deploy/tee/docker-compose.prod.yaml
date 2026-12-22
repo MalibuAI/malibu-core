@@ -65,6 +65,7 @@ x-malibu-templates:
       key_hash: hmac_sha256
       key_hash_secret: env:MACPROVIDER_KEY_HASH_SECRET
       github_oauth_enabled: true
+      google_oauth_enabled: true
       email_magic_link_enabled: false
       oauth:
         return_to_allowlist:
@@ -72,6 +73,7 @@ x-malibu-templates:
           - https://www.malibu.tech/console/auth/callback.html
         callback_allowlist:
           - https://api.malibu.tech/auth/github/callback
+          - https://api.malibu.tech/auth/google/callback
         github:
           client_id: env:GITHUB_OAUTH_CLIENT_ID
           client_secret: env:GITHUB_OAUTH_CLIENT_SECRET
@@ -79,6 +81,12 @@ x-malibu-templates:
           token_url: https://github.com/login/oauth/access_token
           user_url: https://api.github.com/user
           emails_url: https://api.github.com/user/emails
+        google:
+          client_id: env:GOOGLE_OAUTH_CLIENT_ID
+          client_secret: env:GOOGLE_OAUTH_CLIENT_SECRET
+          authorize_url: https://accounts.google.com/o/oauth2/v2/auth
+          token_url: https://oauth2.googleapis.com/token
+          userinfo_url: https://openidconnect.googleapis.com/v1/userinfo
       demo:
         signing_secret: env:MACPROVIDER_DEMO_SIGNING_SECRET
       wholesale_account_ids:
@@ -99,6 +107,9 @@ x-malibu-templates:
       github_signup_accounts_per_ip_per_day: 20
       github_signup_accounts_per_subnet_per_day: 40
       github_signup_global_per_day: 2000
+      google_signup_accounts_per_ip_per_day: 20
+      google_signup_accounts_per_subnet_per_day: 40
+      google_signup_global_per_day: 2000
       wallet_signup_accounts_per_ip_per_day: 10
       wallet_signup_accounts_per_subnet_per_day: 40
       wallet_signup_global_per_day: 1000
@@ -173,6 +184,12 @@ x-malibu-templates:
         coordinator_authorizes: true
       responses_api_enabled: true
       anthropic_messages_enabled: true
+      # Device sign-in (RFC 8628, malibu-core#300): a CLI or agent gets an API
+      # key after the buyer approves it on the Console connect page. Rate and
+      # live-authorization limits stay at the gateway defaults.
+      device_auth:
+        enabled: true
+        verification_uri: https://malibu.tech/console/connect
 
     settlement:
       reconcile_enabled: true
@@ -180,11 +197,39 @@ x-malibu-templates:
       reconcile_batch_limit: 100
       reconcile_request_timeout_s: 10
 
+    # SPEC-056 seller marketplace: enabled. Both vault KEKs and the
+    # isolated egress proxy URL come from the encrypted env (Compose
+    # refuses to start without them; proxy_url is also required at gateway
+    # startup, while malformed vault KEKs leave the seller marketplace
+    # off). Never rotate MALIBU_SELLER_VAULT_FINGERPRINT_KEK after first
+    # boot. The seller DB sits next to gateway.db on gateway-data.
+    # Self-serve Earn listing is closed (self_serve: false) while existing
+    # sellers can still view, pause/delete offers, and withdraw balances.
+    # MALIBU_SELLER_PARTNER_ACCOUNTS (encrypted env, comma-separated seller
+    # account IDs or `none`) stays required.
+    seller_marketplace:
+      enabled: true
+      db_path: /var/lib/malibu-gateway/seller-market.db
+      proxy_url: env:MALIBU_SELLER_EGRESS_PROXY_URL
+      self_serve: false
+      partner_accounts: env:MALIBU_SELLER_PARTNER_ACCOUNTS
+      max_discount_percent: 95
+      # SPEC-056-R007 open-track daily ceilings per credential group (USD;
+      # 0 = none). Gateway images before R007 ignore this key; newer ones
+      # force self_serve off unless the R006 item 7 gate passes (ledger
+      # holds readable and > 0, and these new and established ceilings >= 1).
+      open_daily_ceiling_usd:
+        new: 25
+        established: 150
+        trusted: 0
+
     # Daily quota-refill email (malibu-core#208). The Resend key and the
     # unsubscribe HMAC secret come from the encrypted env (required on the
     # gateway service below; the gateway refuses to start without them).
     # Rotating the HMAC secret breaks unsubscribe links in mail already sent.
-    # First run: 05:00 UTC so it lands the day it ships; move to 00:05 later.
+    # Sends at 00:05 UTC, right after the midnight quota reset.
+    # max_sends_per_run 0 = no daily cap; read the day's counts at
+    # GET /admin/notifications/stats.
     notifications:
       enabled: true
       provider: resend
@@ -194,12 +239,36 @@ x-malibu-templates:
       from: "Malibu <hello@mail.malibu.tech>"
       reply_to: hello@malibu.tech
       public_api_base_url: https://api.malibu.tech
-      send_hour_utc: 5
-      send_minute_utc: 0
+      send_hour_utc: 0
+      send_minute_utc: 5
       min_tokens_used_yesterday: 500000
       max_consecutive_unengaged: 3
       rate_limit_per_sec: 2
+      max_sends_per_run: 0
       dry_run: false
+
+    # Support chat and tickets (malibu-core#407/#408). The agent token,
+    # approver token, webhook URL and HMAC secret come from the encrypted env
+    # (required on the gateway service below). The agent token is the narrow
+    # support-bot credential: it cannot act as operator, close or reopen
+    # tickets, clear human_only, or send reply emails. The approver token is
+    # scoped to /admin/tickets* only: it may approve/discard drafts, reply
+    # directly, close tickets, and clear human_only, with agent read scope and
+    # redaction, while reopen and all other /admin/* routes stay operator-only.
+    # New tickets start in agent_copilot: the gateway stores agent replies as
+    # drafts until an operator or approver approves them. An older gateway
+    # image ignores the unknown support.approver_token YAML key (yaml.Unmarshal
+    # does not enforce KnownFields on support), though once schema v20 has run
+    # rolling back to an older image requires restoring the pre-deploy DB
+    # snapshot; rolling back to an image without the draft gate must also drop
+    # MALIBU_SUPPORT_AGENT_TOKEN.
+    support:
+      webhook_url: env:MALIBU_SUPPORT_WEBHOOK_URL
+      webhook_secret: env:MALIBU_SUPPORT_WEBHOOK_SECRET
+      agent_token: env:MALIBU_SUPPORT_AGENT_TOKEN
+      approver_token: env:MALIBU_SUPPORT_APPROVER_TOKEN
+      default_handler_mode: agent_copilot
+      console_base_url: https://malibu.tech/console/tickets
 
     retry_503:
       enabled: true
@@ -208,23 +277,44 @@ x-malibu-templates:
       backoff_base_ms: 100
       backoff_max_ms: 500
 
+    # Signed dynamic policy (SPEC-006-R036, #186): operational tuning only;
+    # gateway verifies Ed25519 signatures and anti-rollback versions against
+    # signing_public_keys and fails closed back to compose defaults on error.
+    runtime_policy:
+      enabled: true
+      poll_interval_s: 20
+      signing_public_keys:
+        malibu-gateway-policy-v1: "8saN6VGLbc6fd0PPO/0NFvGWioItJLPFPSsM3IzJ87Y="
+
     router_backend:
       enabled: true
       base_url: "@@ROUTER_BACKEND_BASE_URL@@"
       api_key: env:MALIBU_ROUTER_API_KEY
       cache_key_secret: env:MALIBU_ROUTER_CACHE_SECRET
       timeout_s: 120
-      max_concurrency: 16
-      per_model_concurrency: 8
+      # Routed slots (SPEC-006-R030 item 5): 256 in flight, 128 per model.
+      # A request that finds no free slot waits up to 5 s in a FIFO queue of
+      # at most 128 before the usual 429 routed_backend_busy.
+      max_concurrency: 256
+      per_model_concurrency: 128
+      slot_queue_max_wait_ms: 5000
+      slot_queue_max_depth: 128
+      # Image jobs per gateway instance (SPEC-006 section 5.13). One account
+      # may hold a quarter: 16 gives 4, so a 4-image batch fits in one account.
+      # Measured here: config-init drops it from ROUTER_BACKEND_MODELS_YAML_B64.
+      image_max_concurrency: 16
       breaker_failure_threshold: 5
       breaker_cooldown_s: 30
+      video_input_reference_max_total_bytes: 67108864
 
   caddyfile: &caddyfile_template |
     {
         admin off
         persist_config off
         auto_https disable_redirects
-        servers :443 {
+        https_port 8443
+        grace_period 60s
+        servers :8443 {
             protocols h1 h2
             listener_wrappers {
                 proxy_protocol {
@@ -255,6 +345,15 @@ x-malibu-templates:
             Referrer-Policy "no-referrer"
             Permissions-Policy "geolocation=(), microphone=(), camera=(), payment=()"
         }
+
+        # GET /v1/models is a large JSON list (about 66 KB): gzip it for
+        # clients that accept it. Only this route, so streamed responses
+        # (SSE) are never touched.
+        @models_list {
+            method GET
+            path /v1/models
+        }
+        encode @models_list gzip
 
         @blocked {
             path /v1/pool/check /poolz
@@ -333,6 +432,8 @@ x-malibu-templates:
                 transport http {
                     read_timeout 1000s
                     write_timeout 1000s
+                    keepalive 90s
+                    keepalive_idle_conns_per_host 512
                 }
             }
         }
@@ -343,10 +444,11 @@ x-malibu-templates:
         }
     }
 
-    @@TLS_DOMAIN@@:443 {
+    @@TLS_DOMAIN@@:8443 {
         tls {
             issuer acme {
                 disable_http_challenge
+                alt_tlsalpn_port 8443
             }
         }
         import malibu_routes
@@ -411,6 +513,7 @@ services:
         printf '%s' "$$ROUTER_BACKEND_MODELS_YAML_B64" | base64 -d > /tmp/models.yaml
         if grep -q '@@' /tmp/models.yaml; then fail "placeholder token in models fragment"; fi
         if grep -Eq '^[^ ]' /tmp/models.yaml; then fail "models fragment must be indented under router_backend"; fi
+        if grep -Eq '^ *image_max_concurrency *:' /tmp/models.yaml; then sed -i '/^ *image_max_concurrency *:/d' /tmp/models.yaml; echo "config-init: dropped image_max_concurrency from the models fragment (the measured template sets it)"; fi
         printf '%s\n' "$$GATEWAY_YAML_TEMPLATE" | sed \
           -e "s|@@GATEWAY_PUBLIC_BASE_URL@@|$$GATEWAY_PUBLIC_BASE_URL|g" \
           -e "s|@@COORDINATOR_BUYER_URL@@|$$COORDINATOR_BUYER_URL|g" \
@@ -434,7 +537,9 @@ services:
         umask 077
         printf '%s' "$$COORDINATOR_CLIENT_CERT_PEM" | base64 -d > "$$mtls/.client.crt.tmp"
         printf '%s' "$$COORDINATOR_CLIENT_KEY_PEM" | base64 -d > "$$mtls/.client.key.tmp"
-        chmod 0400 "$$mtls/.client.crt.tmp" "$$mtls/.client.key.tmp"
+        # config-init runs as uid 0 with cap_drop ALL (cannot chown); nonroot
+        # caddy (65532:65532) is the sole runtime consumer of caddy-mtls (:ro).
+        chmod 0444 "$$mtls/.client.crt.tmp" "$$mtls/.client.key.tmp"
         mv -f "$$mtls/.client.crt.tmp" "$$mtls/client.crt"
         mv -f "$$mtls/.client.key.tmp" "$$mtls/client.key"
         rm -f /tmp/wholesale.yaml /tmp/exempt.yaml /tmp/models.yaml
@@ -482,6 +587,12 @@ services:
     networks:
       edge:
         ipv4_address: 172.30.250.3
+    ports:
+      # Peer mTLS replication listener only (<instance-id>-9444s passthrough).
+      # Never exposed through public Caddy :443.
+      - "9444:9444"
+    volumes:
+      - peer-key:/run/malibu-peer:ro
     read_only: true
     cap_drop:
       - ALL
@@ -499,26 +610,36 @@ services:
 
   caddy:
     image: caddy:2.11.9-alpine@sha256:fc9cbc100585871d18d4e451cca7021785c90a7006087427ae5ceb3e4efe6424
-    command: ["caddy", "run", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile"]
+    # Caddy binds its ports only once the gateway answers /readyz (it
+    # accepts new work and its database answers), so a booting CVM never wins a
+    # connection: the Phala gateway races connects across app replicas.
+    # depends_on gateway also makes compose stop caddy first: its listener
+    # closes at once and grace_period 60s lets in-flight requests finish
+    # through a still-running gateway, inside the 75s grace.
+    command: ["/bin/sh", "-c", "trap 'exit 0' TERM; until wget -q -T 2 -O /dev/null http://172.30.250.3:9443/readyz; do sleep 1; done; exec caddy run --config /etc/caddy/Caddyfile --adapter caddyfile"]
+    user: "65532:65532"
     depends_on:
       config-init:
         condition: service_completed_successfully
         restart: true
+      gateway:
+        condition: service_started
       netns:
         condition: service_started
     networks:
       edge:
         ipv4_address: 172.30.250.2
     ports:
-      - "443:443"
+      - "443:8443"
       - "8080:8080"
+    stop_grace_period: 75s
     environment:
-      XDG_DATA_HOME: /data
+      XDG_DATA_HOME: /var/lib/malibu-caddy-data
       XDG_CONFIG_HOME: /tmp/caddy-config
     volumes:
       - prod-config:/etc/caddy:ro
       - caddy-mtls:/etc/caddy-mtls:ro
-      - caddy-data:/data
+      - caddy-data:/var/lib/malibu-caddy-data
     read_only: true
     cap_drop:
       - ALL
@@ -530,6 +651,9 @@ services:
       core:
         soft: 0
         hard: 0
+      nofile:
+        soft: 65536
+        hard: 65536
     security_opt:
       - no-new-privileges:true
     tmpfs:
@@ -539,9 +663,9 @@ services:
       driver: none
 
   gateway:
-    # image-source-commit: 84e1c49bd06d85f76844c8bdefa99babca41e5da
-    # image-inputs-id: a02c974a3295ec3f4c2f271b64ec573570d275b2aee408079279e4157163ce6b
-    image: &gateway_image ghcr.io/malibuai/malibu-core-gateway@sha256:a925762c28977ca3b297ea05bcbe5e1d355d001b6ece749244a3219fa7665c93
+    # image-source-commit: 205ffaab3021c3675e241b53c60b0a15316f981e
+    # image-inputs-id: a6c14077d262fba37c065000025b8986cff230fa6c0ee33756be4dc491f674d7
+    image: &gateway_image ghcr.io/malibuai/malibu-core-gateway@sha256:af28235fd41768c3ebccaf0ce05095f79b36b9ffbcb011b21043f11666d0c9d2
     command: ["-config", "/etc/malibu/gateway.yaml"]
     depends_on:
       config-init:
@@ -549,10 +673,24 @@ services:
         restart: true
       db-import:
         condition: service_completed_successfully
+      peer-key-init:
+        condition: service_completed_successfully
+        restart: true
       netns:
         condition: service_started
+        restart: true
+      tee-router:
+        condition: service_started
     network_mode: service:netns
+    stop_grace_period: 75s
     environment:
+      GOMEMLIMIT: "1024MiB"
+      MACPROVIDER_GATEWAY_SHUTDOWN_DRAIN_SECONDS: "45"
+      MACPROVIDER_GATEWAY_REPLICATION_ROLE: "primary"
+      MACPROVIDER_GATEWAY_PEER_LISTEN: "0.0.0.0:9444"
+      MACPROVIDER_GATEWAY_PEER_KEY_SEED_FILE: "/run/malibu-peer/seed"
+      MACPROVIDER_GATEWAY_CADDY_DATA_DIR: "/var/lib/malibu-caddy-data"
+      MACPROVIDER_GATEWAY_REQUIRE_EXISTING_DB: "true"
       COORDINATOR_OPERATOR_KEY: ${COORDINATOR_OPERATOR_KEY:?required}
       COORDINATOR_SERVICE_TOKEN: ${COORDINATOR_SERVICE_TOKEN:?required}
       COORDINATOR_CLIENT_CERT_PEM: ${COORDINATOR_CLIENT_CERT_PEM:?required}
@@ -561,6 +699,8 @@ services:
       MACPROVIDER_DEMO_SIGNING_SECRET: ${MACPROVIDER_DEMO_SIGNING_SECRET:?required}
       GITHUB_OAUTH_CLIENT_ID: ${GITHUB_OAUTH_CLIENT_ID:?required}
       GITHUB_OAUTH_CLIENT_SECRET: ${GITHUB_OAUTH_CLIENT_SECRET:?required}
+      GOOGLE_OAUTH_CLIENT_ID: ${GOOGLE_OAUTH_CLIENT_ID:?required}
+      GOOGLE_OAUTH_CLIENT_SECRET: ${GOOGLE_OAUTH_CLIENT_SECRET:?required}
       MALIBU_ROUTER_API_KEY: ${MALIBU_ROUTER_API_KEY:?required}
       MALIBU_ROUTER_CACHE_SECRET: ${MALIBU_ROUTER_CACHE_SECRET:?required}
       MALIBU_RELAY_API_KEY: ${MALIBU_RELAY_API_KEY:?required}
@@ -569,10 +709,20 @@ services:
       MALIBU_EMAIL_UNSUBSCRIBE_SECRET: ${MALIBU_EMAIL_UNSUBSCRIBE_SECRET:?required}
       MALIBU_MEDIA_IMAGE_API_KEY: ${MALIBU_MEDIA_IMAGE_API_KEY:?required}
       MALIBU_MEDIA_VIDEO_API_KEY: ${MALIBU_MEDIA_VIDEO_API_KEY:?required}
+      MALIBU_SELLER_VAULT_KEK: ${MALIBU_SELLER_VAULT_KEK:?required}
+      MALIBU_SELLER_VAULT_FINGERPRINT_KEK: ${MALIBU_SELLER_VAULT_FINGERPRINT_KEK:?required}
+      MALIBU_SELLER_EGRESS_PROXY_URL: ${MALIBU_SELLER_EGRESS_PROXY_URL:?required}
+      MALIBU_SELLER_PARTNER_ACCOUNTS: ${MALIBU_SELLER_PARTNER_ACCOUNTS:?required}
+      MALIBU_SUPPORT_WEBHOOK_URL: ${MALIBU_SUPPORT_WEBHOOK_URL:?required}
+      MALIBU_SUPPORT_WEBHOOK_SECRET: ${MALIBU_SUPPORT_WEBHOOK_SECRET:?required}
+      MALIBU_SUPPORT_AGENT_TOKEN: ${MALIBU_SUPPORT_AGENT_TOKEN:?required}
+      MALIBU_SUPPORT_APPROVER_TOKEN: ${MALIBU_SUPPORT_APPROVER_TOKEN:?required}
       TEE_ROUTER_INBOUND_TOKEN: ${TEE_ROUTER_INBOUND_TOKEN:?required}
     volumes:
       - prod-config:/etc/malibu:ro
       - gateway-data:/var/lib/malibu-gateway
+      - peer-key:/run/malibu-peer:ro
+      - caddy-data:/var/lib/malibu-caddy-data
     read_only: true
     cap_drop:
       - ALL
@@ -582,6 +732,9 @@ services:
       core:
         soft: 0
         hard: 0
+      nofile:
+        soft: 65536
+        hard: 65536
     security_opt:
       - no-new-privileges:true
     tmpfs:
@@ -623,15 +776,55 @@ services:
     logging:
       driver: none
 
+  # Derives the shared Ed25519 peer seed from dstack getKey into tmpfs
+  # peer-key (pinned alive by netns). After a full CVM reboot or simultaneous
+  # netns+gateway stop, re-run `docker compose up` to repopulate the tmpfs seed.
+  peer-key-init:
+    image: *gateway_image
+    command: ["-peer-key-init"]
+    depends_on:
+      netns:
+        condition: service_started
+        restart: true
+    network_mode: none
+    environment:
+      MACPROVIDER_DSTACK_SOCKET: /var/run/dstack.sock
+      MACPROVIDER_PEER_KEY_PATH: malibu-gateway-peer/v1
+      MACPROVIDER_PEER_KEY_OUT: /run/malibu-peer/seed
+    volumes:
+      - type: bind
+        source: /var/run/dstack.sock
+        target: /var/run/dstack.sock
+        read_only: true
+      - peer-key:/run/malibu-peer
+    read_only: true
+    cap_drop:
+      - ALL
+    ipc: private
+    pids_limit: 32
+    ulimits:
+      core:
+        soft: 0
+        hard: 0
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=4m
+    restart: "no"
+    logging:
+      driver: none
+
   tee-router:
-    # image-source-commit: 84e1c49bd06d85f76844c8bdefa99babca41e5da
-    # image-inputs-id: a02c974a3295ec3f4c2f271b64ec573570d275b2aee408079279e4157163ce6b
-    image: ghcr.io/malibuai/malibu-core-tee-router@sha256:ad3750c4414f64ea0b2179413e7a2b7f9cdd06c9f37704a42f6e0edae33f35b3
+    # image-source-commit: 205ffaab3021c3675e241b53c60b0a15316f981e
+    # image-inputs-id: a6c14077d262fba37c065000025b8986cff230fa6c0ee33756be4dc491f674d7
+    image: ghcr.io/malibuai/malibu-core-tee-router@sha256:4674e471442b1f8c45e1503479f234b50a459a79c9808dad3a7d3c0fc1f3db38
     depends_on:
       netns:
         condition: service_started
     network_mode: service:netns
+    stop_grace_period: 75s
     environment:
+      GOMEMLIMIT: "900MiB"
       TEE_ROUTER_LISTEN: 127.0.0.1:18443
       TEE_ROUTER_UPSTREAM_URL: ${TEE_ROUTER_UPSTREAM_URL:?required}
       TEE_ROUTER_UPSTREAM_API_KEY: ${TEE_ROUTER_UPSTREAM_API_KEY:?required}
@@ -641,7 +834,7 @@ services:
       TEE_ROUTER_STRICT_ZDR: "true"
       TEE_ROUTER_TDX_QUOTE_SOCKET: /var/run/dstack.sock
       TEE_ROUTER_CONFINEMENT_HASH: c01ac14c46d0058f8e4dfedd410f307f70db977216c51ec5fd372205103648ce
-      TEE_ROUTER_BINARY_ZDR_PROOF_SHA256: 1b9a393f8e274ff429764cffa384af0ce12a43089adfa32388a298f21786326d
+      TEE_ROUTER_BINARY_ZDR_PROOF_SHA256: 21009ec16c0c903552e1c88bf27a8c1ae6aeaa7c7366d7ac721b7c968b63e7bf
     volumes:
       - type: bind
         source: /var/run/dstack.sock
@@ -656,6 +849,9 @@ services:
       core:
         soft: 0
         hard: 0
+      nofile:
+        soft: 65536
+        hard: 65536
     security_opt:
       - no-new-privileges:true
       - seccomp:/dstack/malibu-confinement/gateway-tee.seccomp.json
@@ -676,4 +872,12 @@ volumes:
   prod-config:
   caddy-mtls:
   caddy-data:
+    name: malibu-tee-prod_caddy-data-v2
   gateway-data:
+    name: malibu-tee-prod_gateway-data
+  peer-key:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=1m,mode=0700,uid=65532,gid=65532"

@@ -92,7 +92,7 @@ func (s *Server) handleCreatorProxy(w http.ResponseWriter, r *http.Request) {
 	if r.URL.RawQuery != "" {
 		target += "?" + r.URL.RawQuery
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), s.cfg.CoordinatorTimeout())
+	ctx, cancel := context.WithTimeout(r.Context(), s.policy().CoordinatorTimeout())
 	defer cancel()
 	upReq, err := newCreatorUpstreamRequest(ctx, r.Method, target, body)
 	if err != nil {

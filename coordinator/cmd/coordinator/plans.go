@@ -1,27 +1,122 @@
 package main
 
 import (
+	"context"
 	"net/http"
+	"time"
 
 	"github.com/augstar/macprovider-coordinator/internal/billing"
 	"github.com/augstar/macprovider-coordinator/internal/config"
 	"github.com/augstar/macprovider-coordinator/internal/plansapi"
+	"github.com/augstar/macprovider-coordinator/internal/prepaid"
 	"github.com/rs/zerolog"
 )
 
 // withPlans mounts /internal/plans/* on the buyer internal server surface.
-func withPlans(base http.Handler, cfg *config.Config, billingStore *billing.Store, logger zerolog.Logger) http.Handler {
+func withPlans(base http.Handler, cfg *config.Config, billingStore *billing.Store, card *prepaid.Service, logger zerolog.Logger) http.Handler {
 	if billingStore == nil || cfg == nil {
 		return base
+	}
+	var unlimitedCard plansapi.UnlimitedCard
+	if card != nil {
+		unlimitedCard = card
 	}
 	handler := plansapi.NewHandler(plansapi.Deps{
 		GatewayServiceToken: cfg.Auth.GatewayServiceToken,
 		Store:               billingStore,
+		Card:                unlimitedCard,
 		Logger:              logger.With().Str("subsystem", "plans").Logger(),
 	})
 
 	mux := http.NewServeMux()
+	mux.Handle(plansapi.UnlimitedZeroUsageTrialsPath, plansapi.NewUnlimitedNudgeHandler(plansapi.UnlimitedNudgeDeps{
+		GatewayServiceToken: cfg.Auth.GatewayServiceToken,
+		Store:               billingStore,
+		Logger:              logger.With().Str("subsystem", "plans_nudge").Logger(),
+	}))
 	mux.Handle(plansapi.PlansPrefix, handler)
+	var cryptoAnchor plansapi.CryptoAnchorProvider
+	if card != nil {
+		cryptoAnchor = card
+	}
+	mux.Handle(plansapi.PromosInternalPrefix, plansapi.NewPromosInternalHandler(plansapi.PromosInternalDeps{
+		GatewayServiceToken: cfg.Auth.GatewayServiceToken,
+		Store:               billingStore,
+		CryptoAnchor:        cryptoAnchor,
+		Logger:              logger.With().Str("subsystem", "promos").Logger(),
+	}))
 	mux.Handle("/", base)
 	return mux
+}
+
+// mountPromosAdmin mounts the operator-only /admin/promos* routes.
+func mountPromosAdmin(mux *http.ServeMux, cfg *config.Config, billingStore *billing.Store, card *prepaid.Service, logger zerolog.Logger) {
+	if mux == nil || billingStore == nil || cfg == nil {
+		return
+	}
+	var verifier plansapi.PromoCouponVerifier
+	if card != nil {
+		verifier = card
+	}
+	h := plansapi.NewPromosAdminHandler(plansapi.PromosAdminDeps{
+		OperatorKey:    cfg.Auth.OperatorKey,
+		Store:          billingStore,
+		CouponVerifier: verifier,
+		Logger:         logger.With().Str("subsystem", "promos_admin").Logger(),
+	})
+	mux.Handle(plansapi.AdminPromosPath, h)
+	mux.Handle(plansapi.AdminPromosPath+"/", h)
+}
+
+// mountPlansAdmin mounts the operator-only Unlimited Plan revoke route on the
+// provider surface next to /admin/ledger/*.
+func mountPlansAdmin(mux *http.ServeMux, cfg *config.Config, billingStore *billing.Store, logger zerolog.Logger) {
+	if mux == nil || billingStore == nil || cfg == nil {
+		return
+	}
+	mux.Handle(plansapi.AdminUnlimitedRevokePath, plansapi.NewAdminHandler(plansapi.AdminDeps{
+		OperatorKey: cfg.Auth.OperatorKey,
+		Store:       billingStore,
+		Logger:      logger.With().Str("subsystem", "plans_admin").Logger(),
+	}))
+}
+
+// mountPartnersAdmin mounts the operator-only resale partner routes and starts
+// the attribution reconcile loop, both only when partners.enabled.
+func mountPartnersAdmin(ctx context.Context, mux *http.ServeMux, cfg *config.Config, billingStore *billing.Store, logger zerolog.Logger) {
+	if mux == nil || billingStore == nil || cfg == nil || !cfg.Partners.Enabled {
+		return
+	}
+	log := logger.With().Str("subsystem", "partners").Logger()
+	if err := billingStore.EnsurePartnerIndexes(ctx); err != nil {
+		log.Error().Err(err).Msg("partner program not mounted: indexes failed")
+		return
+	}
+	h := plansapi.NewPartnersAdminHandler(plansapi.PartnersAdminDeps{
+		OperatorKey:      cfg.Auth.OperatorKey,
+		Store:            billingStore,
+		PayableAfterDays: cfg.Partners.PayableAfterDaysOrDefault(),
+		Logger:           log,
+	})
+	mux.Handle(plansapi.AdminPartnersPath, h)
+	mux.Handle(plansapi.AdminPartnersPath+"/", h)
+	interval := time.Duration(cfg.Partners.ReconcileIntervalOrDefault()) * time.Second
+	go func() {
+		t := time.NewTicker(interval)
+		defer t.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-t.C:
+				res, err := billingStore.ReconcilePartnerAttributions(ctx, time.Now().UTC())
+				if err != nil {
+					log.Warn().Err(err).Msg("partner attribution reconcile failed")
+				} else if res.Attributed+res.Blocked > 0 {
+					log.Info().Int("attributed", res.Attributed).Int("blocked", res.Blocked).Msg("partner attributions reconciled")
+				}
+			}
+		}
+	}()
+	log.Info().Dur("reconcile_interval", interval).Int("payable_after_days", cfg.Partners.PayableAfterDaysOrDefault()).Msg("partner program enabled")
 }

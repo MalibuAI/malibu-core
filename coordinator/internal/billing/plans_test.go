@@ -2,12 +2,16 @@ package billing
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/augstar/macprovider-coordinator/internal/config"
 	"github.com/augstar/macprovider-coordinator/internal/requestlog"
+	"gopkg.in/yaml.v3"
 )
 
 func seedAdditionalPrepaidDeposit(t *testing.T, store *Store, accountID, nonce string, amountCredits int64, now time.Time) {
@@ -177,6 +181,10 @@ func TestWholesaleRateOverrideAndRoutedBilling(t *testing.T) {
 	if !ok || p != 16000 || c != 110000 || ch != 0 {
 		t.Fatalf("starter T1 flash rate mismatch: ok=%v (%d,%d,%d)", ok, p, c, ch)
 	}
+	p, c, ch, ok = store.WholesaleRateOverride(ctx, "acct_starter", "deepseek/deepseek-v4.1-flash-uncensored", now.Add(time.Minute))
+	if !ok || p != 135000 || c != 510000 || ch != 0 {
+		t.Fatalf("starter T1 flash-uncensored rate mismatch: ok=%v (%d,%d,%d)", ok, p, c, ch)
+	}
 	p, c, ch, ok = store.WholesaleRateOverride(ctx, "acct_starter", "qwen-4-35b-a3b-uncensored", now.Add(time.Minute))
 	if !ok || p != 95000 || c != 450000 || ch != 0 {
 		t.Fatalf("starter T1 qwen rate mismatch: ok=%v (%d,%d,%d)", ok, p, c, ch)
@@ -192,7 +200,7 @@ func TestWholesaleRateOverrideAndRoutedBilling(t *testing.T) {
 		t.Fatalf("builder T2 flash rate mismatch: ok=%v (%d,%d,%d)", ok, p, c, ch)
 	}
 	p, c, ch, ok = store.WholesaleRateOverride(ctx, "acct_builder", "deepseek/deepseek-v4.1-flash-uncensored", now.Add(time.Minute))
-	if !ok || p != 80000 || c != 420000 || ch != 0 {
+	if !ok || p != 128000 || c != 485000 || ch != 0 {
 		t.Fatalf("builder T2 flash-uncensored rate mismatch: ok=%v (%d,%d,%d)", ok, p, c, ch)
 	}
 	p, c, ch, ok = store.WholesaleRateOverride(ctx, "acct_builder", "qwen-4-35b-a3b-uncensored", now.Add(time.Minute))
@@ -775,5 +783,511 @@ func TestWholesaleNeverChargesMoreThanNonMember(t *testing.T) {
 	}
 	if mSplitCharge.GrossCredits != 116_000 {
 		t.Fatalf("expected 116000 credits (14k + 102k), got %d", mSplitCharge.GrossCredits)
+	}
+}
+
+func TestWholesaleFlashUncensoredClampsToPAYGAndActivatesAfterCardUpdate(t *testing.T) {
+	store := openTestBillingStore(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 14, 12, 0, 0, 0, time.UTC)
+	day := "2026-12-14"
+
+	// Load the committed rate-card row for deepseek/deepseek-v4.1-flash-uncensored
+	// from the merged signed rate-card.json + billing.routed_rate_card table so this
+	// test proves member charges never exceed the committed card on any funding path.
+	rawCard, err := os.ReadFile(filepath.Join("..", "..", "..", "catalog", "static", "rate-card.json"))
+	if err != nil {
+		t.Fatalf("read catalog/static/rate-card.json: %v", err)
+	}
+	var signedCard struct {
+		Rows map[string]struct {
+			PromptRatePerMtok     int64 `json:"prompt_rate_per_mtok"`
+			CompletionRatePerMtok int64 `json:"completion_rate_per_mtok"`
+		} `json:"rows"`
+	}
+	if err := json.Unmarshal(rawCard, &signedCard); err != nil {
+		t.Fatalf("parse catalog/static/rate-card.json: %v", err)
+	}
+	const modelKey = "deepseek/deepseek-v4.1-flash-uncensored"
+	signedRow, ok := signedCard.Rows[modelKey]
+	if !ok {
+		rawDist, err := os.ReadFile(filepath.Join("..", "..", "dist", "coordinator.yaml"))
+		if err != nil {
+			t.Fatalf("read coordinator/dist/coordinator.yaml: %v", err)
+		}
+		var dist struct {
+			Billing struct {
+				RoutedRateCard config.RoutedRateCard `yaml:"routed_rate_card"`
+			} `yaml:"billing"`
+		}
+		if err := yaml.Unmarshal(rawDist, &dist); err != nil {
+			t.Fatalf("parse coordinator/dist/coordinator.yaml: %v", err)
+		}
+		if routedRow, rok := dist.Billing.RoutedRateCard[modelKey]; rok {
+			signedRow.PromptRatePerMtok = routedRow.PromptCreditsPerMtok
+			signedRow.CompletionRatePerMtok = routedRow.CompletionCreditsPerMtok
+			ok = true
+		}
+	}
+	if !ok || signedRow.PromptRatePerMtok <= 0 || signedRow.CompletionRatePerMtok <= 0 {
+		t.Fatalf("missing or invalid committed rate-card row for %s: %+v", modelKey, signedRow)
+	}
+
+	// Verify the committed rate-card row sits strictly at or above Starter (T1)
+	// and Builder (T2) Malibu Plans rates so member discounts remain active and fail loudly on drift.
+	if signedRow.PromptRatePerMtok < 135_000 || signedRow.CompletionRatePerMtok < 510_000 {
+		t.Fatalf("rate-card row %d/%d is below Starter Plan T1 rates 135000/510000", signedRow.PromptRatePerMtok, signedRow.CompletionRatePerMtok)
+	}
+	if signedRow.PromptRatePerMtok < 128_000 || signedRow.CompletionRatePerMtok < 485_000 {
+		t.Fatalf("rate-card row %d/%d is below Builder Plan T2 rates 128000/485000", signedRow.PromptRatePerMtok, signedRow.CompletionRatePerMtok)
+	}
+
+	seedAdditionalPrepaidDeposit(t, store, "acct_t1", "dep_t1", 50_000_000, now)
+	seedAdditionalPrepaidDeposit(t, store, "acct_t2", "dep_t2", 50_000_000, now)
+	seedAdditionalPrepaidDeposit(t, store, "acct_payg", "dep_payg", 50_000_000, now)
+	seedAllowanceGrant(t, store, "acct_t1_allow", day, 5_000_000)
+	seedAdditionalPrepaidDeposit(t, store, "acct_t1_allow", "dep_t1_allow", 9_000_000, now)
+	if _, err := store.SubscribePlan(ctx, "acct_t1", "starter", false, now); err != nil {
+		t.Fatalf("SubscribePlan(starter): %v", err)
+	}
+	if _, err := store.SubscribePlan(ctx, "acct_t2", "builder", false, now); err != nil {
+		t.Fatalf("SubscribePlan(builder): %v", err)
+	}
+	if _, err := store.SubscribePlan(ctx, "acct_t1_allow", "starter", false, now); err != nil {
+		t.Fatalf("SubscribePlan(starter allow): %v", err)
+	}
+
+	admitAndClose := func(acct, reqID, funding string, paygPrompt, paygComp int64) (RoutedHold, RoutedCharge) {
+		t.Helper()
+		h, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+			AccountID:           acct,
+			RequestID:           reqID,
+			Model:               "deepseek/deepseek-v4.1-flash-uncensored",
+			NormalizedModel:     "deepseek/deepseek-v4.1-flash-uncensored",
+			Funding:             funding,
+			Day:                 day,
+			MaxPromptTokens:     1_000_000,
+			MaxOutputTokens:     1_000_000,
+			PromptRatePerMtok:   paygPrompt,
+			CompletionRateMtok:  paygComp,
+			GlobalMultiplierPPM: 1_000_000,
+			Now:                 now,
+		})
+		if err != nil {
+			t.Fatalf("AdmitRoutedHold(%s, %s, %s): %v", acct, reqID, funding, err)
+		}
+		c, err := store.CloseRoutedHold(ctx, RoutedCloseInput{
+			HoldID:           h.HoldID,
+			PromptTokens:     1_000_000,
+			CompletionTokens: 1_000_000,
+			SettleReason:     "completed",
+			Now:              now.Add(time.Second),
+		})
+		if err != nil {
+			t.Fatalf("CloseRoutedHold(%s, %s): %v", acct, reqID, err)
+		}
+		return h, c
+	}
+
+	// Phase 1: PAYG (120k / 480k) below Starter (135k / 510k) and Builder (128k / 485k).
+	// Per-leg min(normal, member) clamping guarantees Malibu Plans members pay standard PAYG
+	// and never more than non-members across prepaid, auto->prepaid, and allowance paths.
+	for _, tc := range []struct {
+		acct    string
+		reqID   string
+		funding string
+	}{
+		{"acct_t1", "req_clamp_t1", RoutedFundingPrepaid},
+		{"acct_t2", "req_clamp_t2", RoutedFundingPrepaid},
+		{"acct_t2", "req_clamp_t2_auto", RoutedFundingAuto},
+		{"acct_t1_allow", "req_clamp_t1_allow", RoutedFundingAllowance},
+		{"acct_payg", "req_clamp_payg", RoutedFundingPrepaid},
+	} {
+		h, c := admitAndClose(tc.acct, tc.reqID, tc.funding, 120_000, 480_000)
+		if h.WholesaleApplied {
+			t.Fatalf("%s (%s): expected wholesale_applied=false when PAYG (120k/480k) is lower than plan rates", tc.acct, tc.funding)
+		}
+		if h.PromptRatePerMtok != 120_000 || h.CompletionRateMtok != 480_000 {
+			t.Fatalf("%s (%s): expected clamped PAYG rates 120000/480000, got %d/%d", tc.acct, tc.funding, h.PromptRatePerMtok, h.CompletionRateMtok)
+		}
+		if c.GrossCredits != 600_000 {
+			t.Fatalf("%s (%s): expected 600000 credits (120k + 480k), got %d", tc.acct, tc.funding, c.GrossCredits)
+		}
+	}
+
+	// Phase 2: v312 PAYG (150k / 550k) activates Starter T1 (135k / 510k) and Builder T2 (128k / 485k)
+	// across prepaid and auto->prepaid, while allowance and non-member prepaid settle at 150k / 550k.
+	for _, tc := range []struct {
+		acct          string
+		reqID         string
+		funding       string
+		wantWholesale bool
+		wantPrompt    int64
+		wantComp      int64
+		wantGross     int64
+	}{
+		{"acct_t1", "req_v312_t1", RoutedFundingPrepaid, true, 135_000, 510_000, 645_000},
+		{"acct_t2", "req_v312_t2", RoutedFundingPrepaid, true, 128_000, 485_000, 613_000},
+		{"acct_t2", "req_v312_t2_auto", RoutedFundingAuto, true, 128_000, 485_000, 613_000},
+		{"acct_t1_allow", "req_v312_t1_allow", RoutedFundingAllowance, false, 150_000, 550_000, 700_000},
+		{"acct_payg", "req_v312_payg", RoutedFundingPrepaid, false, 150_000, 550_000, 700_000},
+	} {
+		h, c := admitAndClose(tc.acct, tc.reqID, tc.funding, 150_000, 550_000)
+		if h.WholesaleApplied != tc.wantWholesale {
+			t.Fatalf("%s (%s): expected wholesale_applied=%v, got %v", tc.acct, tc.funding, tc.wantWholesale, h.WholesaleApplied)
+		}
+		if h.PromptRatePerMtok != tc.wantPrompt || h.CompletionRateMtok != tc.wantComp {
+			t.Fatalf("%s (%s): expected rates %d/%d, got %d/%d", tc.acct, tc.funding, tc.wantPrompt, tc.wantComp, h.PromptRatePerMtok, h.CompletionRateMtok)
+		}
+		if c.GrossCredits != tc.wantGross {
+			t.Fatalf("%s (%s): expected %d credits, got %d", tc.acct, tc.funding, tc.wantGross, c.GrossCredits)
+		}
+	}
+}
+
+func TestMalibuPlansAllFourTiersFleetAndRoutedParity(t *testing.T) {
+	ctx := context.Background()
+	reqLog, store := newRequestAndBillingStores(t)
+
+	now := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	const model = "deepseek/deepseek-v4.1-flash-uncensored"
+	baseRate := RateCardEntry{
+		PromptCreditsPerMtok:     150_000,
+		CompletionCreditsPerMtok: 550_000,
+	}
+	snapID, err := store.InsertConfigSnapshot(ctx, RewardsConfig{
+		GlobalMultiplier: 1.0,
+		ProviderShare:    0.90,
+		RateCard:         map[string]RateCardEntry{model: baseRate},
+	}, now)
+	if err != nil {
+		t.Fatalf("InsertConfigSnapshot: %v", err)
+	}
+
+	tiers := []struct {
+		tier          string
+		deposit       int64
+		wholesaleTier string
+		wantPrompt    int64
+		wantComp      int64
+		wantGross     int64
+	}{
+		{"starter", 20_000_000, "t1", 135_000, 510_000, 645_000},
+		{"builder", 30_000_000, "t2", 128_000, 485_000, 613_000},
+		{"pro", 60_000_000, "t2", 128_000, 485_000, 613_000},
+		{"max", 160_000_000, "t2", 128_000, 485_000, 613_000},
+	}
+
+	promptTok := int64(1_000_000)
+	compTok := int64(1_000_000)
+	attemptZero := 0
+
+	for _, tc := range tiers {
+		acct := "acct_parity_" + tc.tier
+		seedAdditionalPrepaidDeposit(t, store, acct, "nonce_"+tc.tier, tc.deposit, now)
+		sub, err := store.SubscribePlan(ctx, acct, tc.tier, false, now)
+		if err != nil {
+			t.Fatalf("SubscribePlan(%s): %v", tc.tier, err)
+		}
+		if sub.WholesaleTier != tc.wholesaleTier {
+			t.Fatalf("%s wholesale_tier = %q, want %q", tc.tier, sub.WholesaleTier, tc.wholesaleTier)
+		}
+
+		// 1. Routed lane admission & close.
+		hold, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+			AccountID:           acct,
+			RequestID:           "req_routed_" + tc.tier,
+			Model:               model,
+			NormalizedModel:     model,
+			Funding:             RoutedFundingPrepaid,
+			MaxPromptTokens:     promptTok,
+			MaxOutputTokens:     compTok,
+			PromptRatePerMtok:   baseRate.PromptCreditsPerMtok,
+			CompletionRateMtok:  baseRate.CompletionCreditsPerMtok,
+			GlobalMultiplierPPM: globalMultiplierDenom,
+			Now:                 now.Add(time.Minute),
+		})
+		if err != nil {
+			t.Fatalf("%s routed admit: %v", tc.tier, err)
+		}
+		routedClose, err := store.CloseRoutedHold(ctx, RoutedCloseInput{
+			HoldID:           hold.HoldID,
+			PromptTokens:     promptTok,
+			CompletionTokens: compTok,
+			SettleReason:     "completed",
+			Now:              now.Add(2 * time.Minute),
+		})
+		if err != nil {
+			t.Fatalf("%s routed close: %v", tc.tier, err)
+		}
+
+		// 2. Fleet lane hotpath settlement.
+		fleetReqID := "req_fleet_" + tc.tier
+		authAcct, err := requestlog.NewAuthenticatedAccount(acct)
+		if err != nil {
+			t.Fatalf("NewAuthenticatedAccount: %v", err)
+		}
+		err = store.WriteHotPathForAccount(ctx, reqLog, authAcct, requestlog.Row{
+			RequestID:          fleetReqID,
+			AttemptN:           &attemptZero,
+			ProviderAssignedID: "prov_" + tc.tier,
+			Model:              model,
+			Status:             200,
+			TSUtc:              now.Add(3 * time.Minute),
+			PromptTokens:       &promptTok,
+			CompletionTokens:   &compTok,
+		}, HotPathInput{
+			RequestID:          fleetReqID,
+			AttemptN:           0,
+			ProviderAssignedID: "prov_" + tc.tier,
+			ProviderID:         "prov_" + tc.tier,
+			Model:              model,
+			Status:             200,
+			TSUtc:              now.Add(3 * time.Minute),
+			PromptTokens:       &promptTok,
+			CompletionTokens:   &compTok,
+			ConfigSnapshotID:   snapID,
+			RateEntry:          baseRate,
+			MultiplierPPM:      globalMultiplierDenom,
+			ProviderShareBps:   9000,
+		})
+		if err != nil {
+			t.Fatalf("%s fleet WriteHotPathForAccount: %v", tc.tier, err)
+		}
+		var fleetGross, fleetPromptRate, fleetCompRate int64
+		if err := store.db.QueryRowContext(ctx, `
+SELECT gross_credits, prompt_rate_per_mtok, completion_rate_per_mtok
+  FROM ledger_request_credits WHERE request_id = ?`, fleetReqID).Scan(&fleetGross, &fleetPromptRate, &fleetCompRate); err != nil {
+			t.Fatalf("%s query fleet credit: %v", tc.tier, err)
+		}
+
+		// Assert exact parity between fleet and routed lanes for this tier.
+		if routedClose.GrossCredits != tc.wantGross || fleetGross != tc.wantGross {
+			t.Fatalf("%s parity mismatch: routed=%d fleet=%d want=%d", tc.tier, routedClose.GrossCredits, fleetGross, tc.wantGross)
+		}
+		if fleetPromptRate != tc.wantPrompt || fleetCompRate != tc.wantComp {
+			t.Fatalf("%s fleet rates = %d/%d, want %d/%d", tc.tier, fleetPromptRate, fleetCompRate, tc.wantPrompt, tc.wantComp)
+		}
+		if hold.PromptRatePerMtok != fleetPromptRate || hold.CompletionRateMtok != fleetCompRate {
+			t.Fatalf("%s lane rate divergence: routed=%d/%d fleet=%d/%d", tc.tier, hold.PromptRatePerMtok, hold.CompletionRateMtok, fleetPromptRate, fleetCompRate)
+		}
+	}
+
+	// Non-member on fleet lane still pays full PAYG rate (700_000).
+	nonMemberAcct, err := requestlog.NewAuthenticatedAccount("acct_non_member")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.WriteHotPathForAccount(ctx, reqLog, nonMemberAcct, requestlog.Row{
+		RequestID:          "req_fleet_payg",
+		AttemptN:           &attemptZero,
+		ProviderAssignedID: "prov_payg",
+		Model:              model,
+		Status:             200,
+		TSUtc:              now.Add(4 * time.Minute),
+		PromptTokens:       &promptTok,
+		CompletionTokens:   &compTok,
+	}, HotPathInput{
+		RequestID:          "req_fleet_payg",
+		AttemptN:           0,
+		ProviderAssignedID: "prov_payg",
+		ProviderID:         "prov_payg",
+		Model:              model,
+		Status:             200,
+		TSUtc:              now.Add(4 * time.Minute),
+		PromptTokens:       &promptTok,
+		CompletionTokens:   &compTok,
+		ConfigSnapshotID:   snapID,
+		RateEntry:          baseRate,
+		MultiplierPPM:      globalMultiplierDenom,
+		ProviderShareBps:   9000,
+	}); err != nil {
+		t.Fatalf("non-member fleet WriteHotPathForAccount: %v", err)
+	}
+	var paygGross int64
+	if err := store.db.QueryRowContext(ctx, `SELECT gross_credits FROM ledger_request_credits WHERE request_id = 'req_fleet_payg'`).Scan(&paygGross); err != nil {
+		t.Fatal(err)
+	}
+	if paygGross != 700_000 {
+		t.Fatalf("non-member fleet gross = %d, want 700000", paygGross)
+	}
+}
+
+func TestHotPathHardwareClassShareAndLongContextPrefillTier(t *testing.T) {
+	ctx := context.Background()
+	reqLog, store := newRequestAndBillingStores(t)
+	now := time.Date(2026, 12, 16, 13, 0, 0, 0, time.UTC)
+	const model = "qwen/qwen3.8-27b"
+	baseRate := RateCardEntry{
+		PromptCreditsPerMtok:     100_000,
+		CompletionCreditsPerMtok: 400_000,
+	}
+	snapID, err := store.InsertConfigSnapshot(ctx, RewardsConfig{
+		GlobalMultiplier: 1.0,
+		ProviderShare:    0.90,
+		RateCard:         map[string]RateCardEntry{model: baseRate},
+	}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	promptLong := int64(100_000) // >= 32_768 -> 1.5x prompt rate (150_000/Mtok)
+	comp := int64(50_000)        // 400_000/Mtok unchanged
+	attemptZero := 0
+	tiers := []config.LongContextPrefillTier{
+		{MinPromptTokens: 32_768, PromptMultiplierPPM: 1_500_000},
+	}
+	shares := map[string]float64{
+		config.HardwareClassNVIDIAGPU:  0.85,
+		config.HardwareClassTEEEnclave: 0.80,
+	}
+	// Install via store setters (matching coordinator main.go startup/SIGHUP path).
+	store.SetHardwareClassProviderShares(shares)
+	store.SetLongContextPrefillTiers(tiers)
+
+	if err := store.WriteHotPath(ctx, reqLog, requestlog.Row{
+		RequestID:          "req_hw_long_ctx",
+		AttemptN:           &attemptZero,
+		ProviderAssignedID: "prov_nv",
+		Model:              model,
+		Status:             200,
+		TSUtc:              now,
+		PromptTokens:       &promptLong,
+		CompletionTokens:   &comp,
+	}, HotPathInput{
+		RequestID:          "req_hw_long_ctx",
+		AttemptN:           0,
+		ProviderAssignedID: "prov_nv",
+		ProviderID:         "prov_nv",
+		Model:              model,
+		Status:             200,
+		TSUtc:              now,
+		PromptTokens:       &promptLong,
+		CompletionTokens:   &comp,
+		ConfigSnapshotID:   snapID,
+		RateEntry:          baseRate,
+		MultiplierPPM:      globalMultiplierDenom,
+		ProviderShareBps:   9000,
+		HardwareClass:      config.HardwareClassNVIDIAGPU,
+	}); err != nil {
+		t.Fatalf("WriteHotPath: %v", err)
+	}
+
+	var gross, provider, operator, shareBps int64
+	if err := store.db.QueryRowContext(ctx, `
+SELECT r.gross_credits, r.provider_credits, o.operator_credits, r.provider_share_bps
+  FROM ledger_request_credits r
+  JOIN ledger_operator_credits o ON o.request_credit_id = r.id
+ WHERE r.request_id = 'req_hw_long_ctx'`).Scan(&gross, &provider, &operator, &shareBps); err != nil {
+		t.Fatal(err)
+	}
+	// Prompt: 100k * 150k / 1M = 15,000; Completion: 50k * 400k / 1M = 20,000 -> Gross = 35,000
+	// NVIDIA share 85% (8500 bps): Provider = 29,750; Operator = 5,250.
+	if gross != 35_000 || provider != 29_750 || operator != 5_250 || shareBps != 8500 {
+		t.Fatalf("got gross=%d provider=%d operator=%d shareBps=%d, want 35000/29750/5250/8500", gross, provider, operator, shareBps)
+	}
+
+	// Verify routed lane applies identical long-context prefill tier (gross = 35,000).
+	seedAdditionalPrepaidDeposit(t, store, "acct_long_routed", "nonce_long_routed", 10_000_000, now)
+	hold, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+		AccountID:           "acct_long_routed",
+		RequestID:           "req_routed_long_ctx",
+		Model:               model,
+		NormalizedModel:     model,
+		Funding:             RoutedFundingPrepaid,
+		MaxPromptTokens:     promptLong,
+		MaxOutputTokens:     comp,
+		PromptRatePerMtok:   baseRate.PromptCreditsPerMtok,
+		CompletionRateMtok:  baseRate.CompletionCreditsPerMtok,
+		GlobalMultiplierPPM: globalMultiplierDenom,
+		Now:                 now.Add(time.Minute),
+	})
+	if err != nil {
+		t.Fatalf("AdmitRoutedHold(long): %v", err)
+	}
+	routedClose, err := store.CloseRoutedHold(ctx, RoutedCloseInput{
+		HoldID:           hold.HoldID,
+		PromptTokens:     promptLong,
+		CompletionTokens: comp,
+		SettleReason:     "completed",
+		Now:              now.Add(2 * time.Minute),
+	})
+	if err != nil {
+		t.Fatalf("CloseRoutedHold(long): %v", err)
+	}
+	if routedClose.GrossCredits != gross || routedClose.PromptRatePerMtok != 150_000 || hold.BoundCredits != 35_000 {
+		t.Fatalf("routed long-context parity mismatch: routed=%d closePromptRate=%d bound=%d fleet=%d", routedClose.GrossCredits, routedClose.PromptRatePerMtok, hold.BoundCredits, gross)
+	}
+
+	// Straddling thresholds: MaxPromptTokens >= 32k reserves 1.5x bound, but
+	// actual PromptTokens < 32k settles at 1.0x with zero overpayment.
+	hold2, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+		AccountID:           "acct_long_routed",
+		RequestID:           "req_routed_short_actual",
+		Model:               model,
+		NormalizedModel:     model,
+		Funding:             RoutedFundingPrepaid,
+		MaxPromptTokens:     promptLong, // 100k (>= 32k) -> reserves 1.5x bound
+		MaxOutputTokens:     comp,
+		PromptRatePerMtok:   baseRate.PromptCreditsPerMtok,
+		CompletionRateMtok:  baseRate.CompletionCreditsPerMtok,
+		GlobalMultiplierPPM: globalMultiplierDenom,
+		Now:                 now.Add(3 * time.Minute),
+	})
+	if err != nil {
+		t.Fatalf("AdmitRoutedHold(straddle): %v", err)
+	}
+	if hold2.BoundCredits != 35_000 {
+		t.Fatalf("straddle bound = %d, want 35000", hold2.BoundCredits)
+	}
+	close2, err := store.CloseRoutedHold(ctx, RoutedCloseInput{
+		HoldID:           hold2.HoldID,
+		PromptTokens:     10_000, // < 32k -> 1.0x actual charge (1,000 prompt + 20,000 comp = 21,000)
+		CompletionTokens: comp,
+		SettleReason:     "completed",
+		Now:              now.Add(4 * time.Minute),
+	})
+	if err != nil {
+		t.Fatalf("CloseRoutedHold(straddle): %v", err)
+	}
+	if close2.GrossCredits != 21_000 || close2.PromptRatePerMtok != 100_000 {
+		t.Fatalf("straddle close = gross %d promptRate %d, want 21000 / 100000", close2.GrossCredits, close2.PromptRatePerMtok)
+	}
+
+	// Explicit tee_enclave hardware class resolves 80% (8000 bps) provider share.
+	promptShort := int64(10_000)
+	if err := store.WriteHotPath(ctx, reqLog, requestlog.Row{
+		RequestID:          "req_hw_tee",
+		AttemptN:           &attemptZero,
+		ProviderAssignedID: "prov_tee",
+		Model:              model,
+		Status:             200,
+		TSUtc:              now.Add(5 * time.Minute),
+		PromptTokens:       &promptShort,
+		CompletionTokens:   &comp,
+	}, HotPathInput{
+		RequestID:          "req_hw_tee",
+		AttemptN:           0,
+		ProviderAssignedID: "prov_tee",
+		ProviderID:         "prov_tee",
+		Model:              model,
+		Status:             200,
+		TSUtc:              now.Add(5 * time.Minute),
+		PromptTokens:       &promptShort,
+		CompletionTokens:   &comp,
+		ConfigSnapshotID:   snapID,
+		RateEntry:          baseRate,
+		MultiplierPPM:      globalMultiplierDenom,
+		ProviderShareBps:   9000,
+		HardwareClass:      config.HardwareClassTEEEnclave,
+	}); err != nil {
+		t.Fatalf("WriteHotPath(tee): %v", err)
+	}
+	var teeShareBps int64
+	if err := store.db.QueryRowContext(ctx, `SELECT provider_share_bps FROM ledger_request_credits WHERE request_id = 'req_hw_tee'`).Scan(&teeShareBps); err != nil {
+		t.Fatal(err)
+	}
+	if teeShareBps != 8000 {
+		t.Fatalf("tee_enclave provider_share_bps = %d, want 8000", teeShareBps)
 	}
 }

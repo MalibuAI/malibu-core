@@ -12,7 +12,8 @@ Pearl serves when the PR lands on a caught-up main):
   1. pricing-unacked-move: every served name (catalog key or model_id of either
      release) that resolves to a different rate row needs an entry in the head
      acknowledged-pricing-moves.json (catalog-release.py pricing_model_moves,
-     the content gate's rule).
+     the content gate's rule), judged on the signed rows merged with the head
+     coordinator.yaml billing.routed_rate_card.
   2. MoneyTable-A parity: the head dist/coordinator.yaml rewards.rate_card
      equals the head signed rate-card.json row for row (check_rate_card_parity,
      the rule the coordinator dry-load enforces as runtime rate-card parity).
@@ -87,7 +88,17 @@ def check(cr, base_dir: pathlib.Path, head_dir: pathlib.Path) -> list[str]:
         names |= cr.release_model_names(directory)
     acks = cr.load_pricing_move_acks(
         (head_dir / "acknowledged-pricing-moves.json").read_bytes(), "acknowledged-pricing-moves.json")
-    moves = cr.pricing_model_moves(base_rows, head_rows, names | set(base_rows) | set(head_rows), acks)
+    # Same rule as the content gate: per-name moves are judged on the signed
+    # rows merged with the head commit's billing.routed_rate_card, so a row that
+    # leaves the signed card while an identical routed row exists is a row
+    # removal, not a move to `default`.
+    routed = cr.parse_coordinator_routed_rate_card((head_dir / "coordinator.yaml").read_text())
+    moves = cr.pricing_model_moves(
+        cr.pricing_effective_table(base_rows, routed),
+        cr.pricing_effective_table(head_rows, routed),
+        names | set(base_rows) | set(head_rows),
+        acks,
+    )
     reasons = []
     for move in moves["models"]:
         if move["model"] in moves["unacknowledged_moves"]:

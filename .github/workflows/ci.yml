@@ -14,17 +14,58 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  classify:
+    name: classify PR changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      pin_only: ${{ steps.classify.outputs.pin_only }}
+    steps:
+      - name: Checkout (full history for base classifier + merge-base)
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Classify whether diff changes only TEE compose pin fields
+        id: classify
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          pin_only=0
+          if [ "$EVENT_NAME" = "pull_request" ] && git --no-replace-objects cat-file -e "${BASE}:scripts/ci/classify_pr_changes.py" 2>/dev/null; then
+            out="$(git --no-replace-objects show "${BASE}:scripts/ci/classify_pr_changes.py" | python3 -B -I - --base "$BASE" --head HEAD)"
+            if [[ "$out" =~ ^pin_only=([01])$ ]]; then
+              pin_only="${BASH_REMATCH[1]}"
+            else
+              echo "::error::unexpected classify_pr_changes output: $out"
+              exit 1
+            fi
+          fi
+          echo "pin_only=$pin_only" | tee -a "$GITHUB_OUTPUT"
+
   coordinator:
     name: coordinator (go vet + test)
+    needs: [classify]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
+      - name: Skipped on pin-only TEE compose PR
+        if: needs.classify.outputs.pin_only == '1'
+        run: echo "pin-only TEE compose PR - coordinator skipped"
+
       - name: Checkout
+        if: needs.classify.outputs.pin_only != '1'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
 
       - name: Set up Go
+        if: needs.classify.outputs.pin_only != '1'
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: coordinator/go.mod
@@ -34,37 +75,49 @@ jobs:
             verify/go.sum
 
       - name: make vet-coordinator
+        if: needs.classify.outputs.pin_only != '1'
         run: make vet-coordinator
 
       - name: make test-coordinator
+        if: needs.classify.outputs.pin_only != '1'
         run: make test-coordinator
 
   coordinator-lint:
     name: coordinator (golangci-lint + fmt-check)
+    needs: [classify]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      - name: Skipped on pin-only TEE compose PR
+        if: needs.classify.outputs.pin_only == '1'
+        run: echo "pin-only TEE compose PR - coordinator-lint skipped"
+
       - name: Checkout
+        if: needs.classify.outputs.pin_only != '1'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
 
       - name: Run provider portal bundle guard (SPEC-014 v0.2 gate)
+        if: needs.classify.outputs.pin_only != '1'
         run: bash frontdoor/provider-portal/check-bundle.sh
 
       - name: Set up Go
+        if: needs.classify.outputs.pin_only != '1'
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: coordinator/go.mod
           cache-dependency-path: coordinator/go.sum
 
       - name: Restore golangci-lint binary cache
+        if: needs.classify.outputs.pin_only != '1'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ~/go/bin/golangci-lint
           key: golangci-lint-v2.12.2-${{ runner.os }}-${{ runner.arch }}
 
       - name: Install golangci-lint
+        if: needs.classify.outputs.pin_only != '1'
         run: |
           if [ ! -x "$(go env GOPATH)/bin/golangci-lint" ]; then
             go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.12.2
@@ -72,26 +125,36 @@ jobs:
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
 
       - name: make lint-coordinator
+        if: needs.classify.outputs.pin_only != '1'
         run: make lint-coordinator
 
       - name: make fmt-check
+        if: needs.classify.outputs.pin_only != '1'
         run: make fmt-check
 
       - name: AC-16 fixture assertion (golangci-lint diagnostic fires by name)
+        if: needs.classify.outputs.pin_only != '1'
         run: |
           cd coordinator && go test -count=1 -run 'TestAC16ForbiddenImportFails|TestForbidigoOSExitRule' ./internal/stats/
 
   gateway:
     name: gateway (go vet + test)
+    needs: [classify]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      - name: Skipped on pin-only TEE compose PR
+        if: needs.classify.outputs.pin_only == '1'
+        run: echo "pin-only TEE compose PR - gateway skipped"
+
       - name: Checkout
+        if: needs.classify.outputs.pin_only != '1'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
 
       - name: Set up Go
+        if: needs.classify.outputs.pin_only != '1'
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: gateway/go.mod
@@ -100,22 +163,31 @@ jobs:
             relayblind/go.sum
 
       - name: make vet-gateway
+        if: needs.classify.outputs.pin_only != '1'
         run: make vet-gateway
 
       - name: make test-gateway
+        if: needs.classify.outputs.pin_only != '1'
         run: make test-gateway
 
   verify:
     name: verify (go vet + test)
+    needs: [classify]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      - name: Skipped on pin-only TEE compose PR
+        if: needs.classify.outputs.pin_only == '1'
+        run: echo "pin-only TEE compose PR - verify skipped"
+
       - name: Checkout
+        if: needs.classify.outputs.pin_only != '1'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
 
       - name: Assert dependency allowlist (only golang.org/x/text permitted)
+        if: needs.classify.outputs.pin_only != '1'
         run: |
           DISALLOWED=$(grep -v '^golang\.org/x/text \|^golang\.org/x/text/' verify/go.sum | grep -v '^$' || true)
           if [ -n "$DISALLOWED" ]; then
@@ -125,57 +197,108 @@ jobs:
           fi
 
       - name: Set up Go
+        if: needs.classify.outputs.pin_only != '1'
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: verify/go.mod
           cache-dependency-path: verify/go.sum
 
       - name: go vet verify
+        if: needs.classify.outputs.pin_only != '1'
         run: make vet-verify
 
       - name: go test verify
+        if: needs.classify.outputs.pin_only != '1'
         run: make test-verify
 
   relayblind:
     name: relayblind (go vet + test)
+    needs: [classify]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      - name: Skipped on pin-only TEE compose PR
+        if: needs.classify.outputs.pin_only == '1'
+        run: echo "pin-only TEE compose PR - relayblind skipped"
+
       - name: Checkout
+        if: needs.classify.outputs.pin_only != '1'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
 
       - name: Set up Go
+        if: needs.classify.outputs.pin_only != '1'
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: relayblind/go.mod
           cache: false
 
       - name: go vet and test relayblind
+        if: needs.classify.outputs.pin_only != '1'
         run: |
           make vet-relayblind
           make test-relayblind
 
   node:
     name: node (go vet + test)
+    needs: [classify]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      - name: Skipped on pin-only TEE compose PR
+        if: needs.classify.outputs.pin_only == '1'
+        run: echo "pin-only TEE compose PR - node skipped"
+
       - name: Checkout
+        if: needs.classify.outputs.pin_only != '1'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
 
       - name: Set up Go
+        if: needs.classify.outputs.pin_only != '1'
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: node/go.mod
           cache-dependency-path: node/go.sum
 
       - name: go vet and test node
+        if: needs.classify.outputs.pin_only != '1'
         run: |
           cd node && go vet ./... && go test -race ./...
+
+  coordinator-dist:
+    name: coordinator-dist (nginx layout, deploy + rollback guards)
+    needs: [classify]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Skipped on pin-only TEE compose PR
+        if: needs.classify.outputs.pin_only == '1'
+        run: echo "pin-only TEE compose PR - coordinator-dist skipped"
+
+      - name: Checkout
+        if: needs.classify.outputs.pin_only != '1'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      # The deploy feed-access guard verifies the signed catalog's Ed25519 signature with Go.
+      - name: Set up Go
+        if: needs.classify.outputs.pin_only != '1'
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        with:
+          go-version-file: coordinator/go.mod
+          cache-dependency-path: coordinator/go.sum
+
+      - name: Expose Go at a fixed path the catalog verifier trusts
+        if: needs.classify.outputs.pin_only != '1'
+        run: sudo ln -sf "$(command -v go)" /usr/local/bin/go && /usr/local/bin/go version
+
+      - name: make test-dist-nginx
+        if: needs.classify.outputs.pin_only != '1'
+        run: make test-dist-nginx
 
   model-registry:
     name: model-registry (schema + parity + generated drift)
@@ -218,63 +341,86 @@ jobs:
 
   integration:
     name: integration (cross-service)
+    needs: [classify]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
+      - name: Skipped on pin-only TEE compose PR
+        if: needs.classify.outputs.pin_only == '1'
+        run: echo "pin-only TEE compose PR - integration skipped"
+
       - name: Checkout
+        if: needs.classify.outputs.pin_only != '1'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
 
       - name: Set up Go
+        if: needs.classify.outputs.pin_only != '1'
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: test/integration/go.mod
           cache-dependency-path: test/integration/go.sum
 
       - name: vet and run cross-service integration tests
+        if: needs.classify.outputs.pin_only != '1'
         run: |
           make vet-integration
           make test-integration
 
   station-updater:
     name: station-updater (python tests)
+    needs: [classify]
     runs-on: ubuntu-latest
     permissions:
       contents: read
     timeout-minutes: 15
     steps:
+      - name: Skipped on pin-only TEE compose PR
+        if: needs.classify.outputs.pin_only == '1'
+        run: echo "pin-only TEE compose PR - station-updater skipped"
+
       - name: Checkout
+        if: needs.classify.outputs.pin_only != '1'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
           fetch-depth: 0
 
       - name: Set up Go (the catalog verifier authenticates Tier-2 signatures with it)
+        if: needs.classify.outputs.pin_only != '1'
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: coordinator/go.mod
           cache: false
 
       - name: Expose Go at a fixed path the catalog verifier trusts
+        if: needs.classify.outputs.pin_only != '1'
         run: sudo ln -sf "$(command -v go)" /usr/local/bin/go && /usr/local/bin/go version
 
       - name: Install sqlite3 CLI
+        if: needs.classify.outputs.pin_only != '1'
         run: command -v sqlite3 || (sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends sqlite3)
 
       - name: Pearl station updater and release component reuse tests
+        if: needs.classify.outputs.pin_only != '1'
         run: |
           PYTHONDONTWRITEBYTECODE=1 python3 ops/station-updater/test_station_updater.py
-          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest -v scripts.tests.test_station_component_reuse
+          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest -v \
+            scripts.tests.test_station_component_reuse \
+            scripts.tests.test_install_sealed_linux_openssl \
+            scripts.tests.test_deploy_pearl_coordinator
 
       # The catalog-content release lane runs on the station updater's lock
       # set, guard and canary proof, so its hermetic tests ride this job.
       - name: Catalog content lane script tests
+        if: needs.classify.outputs.pin_only != '1'
         run: make test-catalog-lane
 
       # A pinned Package.resolved copy stands in for a malibu-apple commit this
       # repository lacks; it must stay byte-equal to that file at that commit.
       - name: Bound release Package.resolved pins match malibu-apple
+        if: needs.classify.outputs.pin_only != '1'
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: python3 scripts/check-bound-release-pins.py
@@ -282,34 +428,45 @@ jobs:
       # The committed release end to end: signatures, manifest, ledger,
       # rate-card/coordinator parity and generated-file drift.
       - name: Verify the committed catalog release
+        if: needs.classify.outputs.pin_only != '1'
         run: python3 scripts/catalog-release.py verify
 
   catalog-lane-e2e:
     name: catalog-lane-e2e (content lane + pricing recovery, hermetic)
+    needs: [classify]
     runs-on: ubuntu-latest
     permissions:
       contents: read
     timeout-minutes: 45
     steps:
+      - name: Skipped on pin-only TEE compose PR
+        if: needs.classify.outputs.pin_only == '1'
+        run: echo "pin-only TEE compose PR - catalog-lane-e2e skipped"
+
       - name: Checkout
+        if: needs.classify.outputs.pin_only != '1'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
           fetch-depth: 0
 
       - name: Set up Go (the catalog verifier authenticates Tier-2 signatures with it)
+        if: needs.classify.outputs.pin_only != '1'
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: coordinator/go.mod
           cache: false
 
       - name: Expose Go at a fixed path the catalog verifier trusts
+        if: needs.classify.outputs.pin_only != '1'
         run: sudo ln -sf "$(command -v go)" /usr/local/bin/go && /usr/local/bin/go version
 
       - name: Install sqlite3 CLI
+        if: needs.classify.outputs.pin_only != '1'
         run: command -v sqlite3 || (sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends sqlite3)
 
       - name: Catalog content lane end-to-end and pricing recovery tests
+        if: needs.classify.outputs.pin_only != '1'
         run: make test-catalog-lane-e2e
 
   golden-paths:
@@ -414,15 +571,22 @@ jobs:
 
   tee-router-zdr:
     name: tee-router zdr_ramonly (binary ZDR gate)
+    needs: [classify]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
+      - name: Skipped on pin-only TEE compose PR
+        if: needs.classify.outputs.pin_only == '1'
+        run: echo "pin-only TEE compose PR - tee-router-zdr skipped"
+
       - name: Checkout
+        if: needs.classify.outputs.pin_only != '1'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
 
       - name: Set up Go
+        if: needs.classify.outputs.pin_only != '1'
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
         with:
           go-version-file: gateway/go.mod
@@ -431,19 +595,23 @@ jobs:
             relayblind/go.sum
 
       - name: Test tee-router under zdr_ramonly
+        if: needs.classify.outputs.pin_only != '1'
         working-directory: gateway
         run: go test -count=1 -tags zdr_ramonly ./cmd/tee-router
 
       - name: Binary ZDR gate + manifest tests
+        if: needs.classify.outputs.pin_only != '1'
         run: python3 -m unittest scripts.tests.test_verify_binary_zdr scripts.tests.test_confinement_manifest
 
       - name: Build, gate (--require-static, zero --allow-symbol exceptions) and attach proof to manifest
+        if: needs.classify.outputs.pin_only != '1'
         working-directory: gateway
         env:
           RELEASE_VERSION: ci-${{ github.sha }}
         run: bash scripts/build-tee-router.sh
 
       - name: Assert zero-exception proof is bound to the shipped binary
+        if: needs.classify.outputs.pin_only != '1'
         run: |
           set -euo pipefail
           python3 - <<'PY'
@@ -460,6 +628,7 @@ jobs:
           PY
 
       - name: Negative control (untagged build must fail the gate on os.WriteFile)
+        if: needs.classify.outputs.pin_only != '1'
         run: |
           set -euo pipefail
           (cd gateway && CGO_ENABLED=0 GOOS=linux GOARCH=amd64 \
@@ -471,6 +640,7 @@ jobs:
           python3 -c 'import json,sys; v=json.load(open(sys.argv[1]))["violations"]; assert "forbidden symbol linked in binary: os.WriteFile" in v, v' "$RUNNER_TEMP/untagged-proof.json"
 
       - name: Upload binary, proof and manifest
+        if: needs.classify.outputs.pin_only != '1'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: tee-router-zdr-ramonly
@@ -503,12 +673,13 @@ jobs:
       - name: Check deploy/tee compose, phala.toml, pre-launch.sh and README
         run: python3 scripts/check_tee_compose.py
 
-      - name: Checker mutation tests, image-inputs id, app_compose verifier
+      - name: Checker mutation tests, image-inputs id, app_compose verifier, PR classifier
         run: |
           PYTHONDONTWRITEBYTECODE=1 python3 -m unittest -v \
             scripts.tests.test_check_tee_compose \
             scripts.tests.test_tee_image_inputs \
-            scripts.tests.test_verify_app_compose
+            scripts.tests.test_verify_app_compose \
+            scripts.tests.test_classify_pr_changes
 
   tee-images:
     name: tee images (build + ZDR gate + determinism; pinned-image check when the compose changes)
@@ -627,10 +798,16 @@ jobs:
 
   sdk:
     name: sdk (TypeScript + Python EHBP SDK tests)
+    needs: [classify]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      - name: Skipped on pin-only TEE compose PR
+        if: needs.classify.outputs.pin_only == '1'
+        run: echo "pin-only TEE compose PR - sdk skipped"
+
       - name: Checkout
+        if: needs.classify.outputs.pin_only != '1'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
@@ -638,6 +815,7 @@ jobs:
       # The SDK tests also read verify/internal/tee/testdata/dcap (real Intel quotes)
       # and sdk/test-vectors, so a change there is caught here too.
       - name: TypeScript SDK (npm ci, build, test)
+        if: needs.classify.outputs.pin_only != '1'
         working-directory: sdk/js
         run: |
           node --version
@@ -645,6 +823,7 @@ jobs:
           npm test
 
       - name: Set up Python
+        if: needs.classify.outputs.pin_only != '1'
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
           python-version: "3.12"
@@ -652,6 +831,7 @@ jobs:
       # requirements-dev.txt is exported from uv.lock with hashes:
       #   uv export --frozen --extra dev --no-emit-project --format requirements-txt -o requirements-dev.txt
       - name: Python SDK (hash-locked deps, pytest)
+        if: needs.classify.outputs.pin_only != '1'
         working-directory: sdk/python
         env:
           PYTHONPATH: src
@@ -665,12 +845,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     needs:
+      - classify
       - coordinator
       - coordinator-lint
       - gateway
       - verify
       - relayblind
       - node
+      - coordinator-dist
       - integration
       - golden-paths
       - station-updater
@@ -686,12 +868,14 @@ jobs:
       - name: Require all CI jobs
         shell: bash
         env:
+          CLASSIFY_RESULT: ${{ needs.classify.result }}
           COORDINATOR_RESULT: ${{ needs.coordinator.result }}
           COORDINATOR_LINT_RESULT: ${{ needs.coordinator-lint.result }}
           GATEWAY_RESULT: ${{ needs.gateway.result }}
           PHASE7_VERIFY_RESULT: ${{ needs.verify.result }}
           RELAYBLIND_RESULT: ${{ needs.relayblind.result }}
           NODE_RESULT: ${{ needs.node.result }}
+          COORDINATOR_DIST_RESULT: ${{ needs.coordinator-dist.result }}
           INTEGRATION_RESULT: ${{ needs.integration.result }}
           GOLDEN_PATHS_RESULT: ${{ needs.golden-paths.result }}
           STATION_UPDATER_RESULT: ${{ needs.station-updater.result }}
@@ -711,12 +895,14 @@ jobs:
               failed=1
             fi
           }
+          require_success "classify" "$CLASSIFY_RESULT"
           require_success "coordinator (go vet + test)" "$COORDINATOR_RESULT"
           require_success "coordinator (golangci-lint + fmt-check)" "$COORDINATOR_LINT_RESULT"
           require_success "gateway (go vet + test)" "$GATEWAY_RESULT"
           require_success "verify (go vet + test)" "$PHASE7_VERIFY_RESULT"
           require_success "relayblind (go vet + test)" "$RELAYBLIND_RESULT"
           require_success "node (go vet + test)" "$NODE_RESULT"
+          require_success "coordinator-dist (nginx layout, deploy + rollback guards)" "$COORDINATOR_DIST_RESULT"
           require_success "integration (cross-service)" "$INTEGRATION_RESULT"
           require_success "golden-paths" "$GOLDEN_PATHS_RESULT"
           require_success "station-updater" "$STATION_UPDATER_RESULT"

@@ -5,6 +5,7 @@ import {
   hexToBytes,
   sha256,
   trimASCII,
+  utf8Bytes,
 } from "./bytes.js";
 import {
   INTEL_SGX_ROOT_CA_SHA256,
@@ -16,6 +17,7 @@ import {
   type VerifiedDCAPQuote,
   verifyDCAPQuote,
 } from "./dcap.js";
+import { verifyEventLog } from "./event-log.js";
 
 export {
   INTEL_SGX_ROOT_CA_SHA256,
@@ -66,6 +68,17 @@ export interface AttestationPolicy {
    * checked against report_data[32:64], which the guest supplies.
    */
   requireMeasurementPins?: boolean;
+  /**
+   * Expected 40-hex dstack app-id, read from the replayed RTMR3 event log
+   * (sdk/reference/APP-IDENTITY.md). Pinned together with expectedKeyProviderId
+   * and the image registers (expectedMrtd, expectedRtmr0-2) it gives
+   * `appIdentityPinned`, which survives Malibu releases.
+   */
+  expectedAppId?: string;
+  /** Expected KMS key-provider id (lowercase hex) from the RTMR3 key-provider event. */
+  expectedKeyProviderId?: string;
+  /** When true, fail closed unless `appIdentityPinned` (use MALIBU_TEE_APP_IDENTITY). */
+  requireAppIdentity?: boolean;
   /** Optional verification timestamp in ms (defaults to Date.now()). */
   nowMs?: number;
 }
@@ -86,11 +99,35 @@ export const MALIBU_TEE_IMAGE_PINS: Readonly<AttestationPolicy> = Object.freeze(
   expectedRtmr2: "d234c5ee806a40c0290470f72eba805ef56d002a03b671b663370d9567a4fde7e0e9b16860a12bf4c5bbafa75f5a85a6",
 });
 
+/**
+ * Malibu's app identity for the production gateway: the image registers plus
+ * the app-id and KMS key-provider id from the replayed RTMR3 event log, with
+ * requireAppIdentity. Unlike an RTMR3 pin it stays valid across Malibu
+ * releases; a dstack OS image upgrade still changes the image registers.
+ * Values: sdk/reference/malibu-tee-reference.json. Opt-in.
+ */
+export const MALIBU_TEE_APP_IDENTITY: Readonly<AttestationPolicy> = Object.freeze({
+  ...MALIBU_TEE_IMAGE_PINS,
+  expectedAppId: "703a48245c795bc4648772e2252fa3de31167a06",
+  expectedKeyProviderId:
+    "3059301306072a8648ce3d020106082a8648ce3d03010703420004e8e325a477b0bf22800dc927a46c68638938d283fe73d1f9028eeac7028193f3470122193875f598b7addc503e534712ab437b4120776bbac32ddf8897f844ee",
+  requireAppIdentity: true,
+});
+
 export interface AttestationVerificationResult {
   readonly valid: boolean;
   readonly quoteSignatureVerified: boolean;
   readonly nonDebugPolicyVerified: boolean;
   readonly codeIdentityPinned: boolean;
+  /**
+   * True when the image registers, app-id and key-provider id were all pinned
+   * and matched the DCAP-verified quote and its replayed event log.
+   */
+  readonly appIdentityPinned: boolean;
+  /** App-id from the replayed event log ("" unless app identity was requested and verified). */
+  readonly appId: string;
+  /** KMS key-provider id from the replayed event log ("" unless requested and verified). */
+  readonly keyProviderId: string;
   readonly keyId: string;
   readonly ohttpKeysSha256: string;
   readonly reportDataHex: string;
@@ -165,6 +202,9 @@ export async function verifyAttestationBundle(
       quoteSignatureVerified: false,
       nonDebugPolicyVerified: false,
       codeIdentityPinned: false,
+      appIdentityPinned: false,
+      appId: "",
+      keyProviderId: "",
       keyId: "",
       ohttpKeysSha256: "",
       reportDataHex: "",
@@ -195,6 +235,7 @@ export async function verifyAttestationBundle(
   let pckRootSha256 = "";
   let measurements: TDXMeasurements | null = null;
   let matchedPinCount = 0;
+  const matchedImageFields = new Set<string>();
 
   if (!ohttpKeysBytes || ohttpKeysBytes.length === 0) {
     reasons.push("ohttp-keys payload is empty");
@@ -294,6 +335,7 @@ export async function verifyAttestationBundle(
       reasons.push(`${field} does not match DCAP-verified TDX quote measurement`);
     } else {
       matchedPinCount++;
+      if (field !== "rtmr3") matchedImageFields.add(field);
     }
   }
 
@@ -304,11 +346,60 @@ export async function verifyAttestationBundle(
     reasons.push("requireMeasurementPins is enabled but MRTD and RTMR0-3 are not all pinned and matched");
   }
 
+  // App identity (sdk/reference/APP-IDENTITY.md): image registers + replayed
+  // RTMR3 app-id and key-provider events.
+  let appIdentityPinned = false;
+  let appId = "";
+  let keyProviderId = "";
+  const appRequested =
+    policy.expectedAppId !== undefined || policy.expectedKeyProviderId !== undefined || policy.requireAppIdentity === true;
+  if (appRequested) {
+    const wantAppId = policy.expectedAppId;
+    const wantKeyProvider = policy.expectedKeyProviderId;
+    const appIdOk = wantAppId === undefined || /^[0-9a-f]{40}$/.test(wantAppId);
+    const keyProviderOk = wantKeyProvider === undefined || /^(?:[0-9a-f]{2})+$/.test(wantKeyProvider);
+    if (!appIdOk) reasons.push("expectedAppId must be 40 lowercase hex characters");
+    if (!keyProviderOk) reasons.push("expectedKeyProviderId must be lowercase hex");
+    if (!quoteSignatureVerified || !measurements) {
+      reasons.push("app identity requires a DCAP-verified TDX quote bound to the served key");
+    } else if (appIdOk && keyProviderOk) {
+      const ev = await verifyEventLog(bundle.event_log, measurements);
+      appId = ev.appId;
+      keyProviderId = ev.keyProviderId;
+      if (!ev.appIdentityEventsVerified) {
+        reasons.push(...ev.appIdentityReasons);
+      } else {
+        if (wantAppId !== undefined && !constantTimeEqual(utf8Bytes(wantAppId), utf8Bytes(ev.appId))) {
+          reasons.push("event_log app-id does not match expectedAppId");
+        }
+        if (wantKeyProvider !== undefined && !constantTimeEqual(utf8Bytes(wantKeyProvider), utf8Bytes(ev.keyProviderId))) {
+          reasons.push("event_log key-provider id does not match expectedKeyProviderId");
+        }
+      }
+      const imagePinned = ["mrtd", "rtmr0", "rtmr1", "rtmr2"].every((f) => matchedImageFields.has(f));
+      appIdentityPinned =
+        imagePinned &&
+        ev.appIdentityEventsVerified &&
+        wantAppId !== undefined &&
+        wantKeyProvider !== undefined &&
+        wantAppId === ev.appId &&
+        wantKeyProvider === ev.keyProviderId;
+    }
+    if (policy.requireAppIdentity && !appIdentityPinned) {
+      reasons.push(
+        "requireAppIdentity is enabled but MRTD, RTMR0-2, app-id and key-provider id are not all pinned and matched",
+      );
+    }
+  }
+
   return {
     valid: reasons.length === 0 && quoteSignatureVerified,
     quoteSignatureVerified,
     nonDebugPolicyVerified,
     codeIdentityPinned,
+    appIdentityPinned,
+    appId,
+    keyProviderId,
     keyId,
     ohttpKeysSha256: computedKeysHex,
     reportDataHex,

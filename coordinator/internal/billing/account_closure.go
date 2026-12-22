@@ -44,7 +44,13 @@ CREATE TABLE IF NOT EXISTS account_closures (
     last_error TEXT NOT NULL DEFAULT '',
     owned_provider INTEGER NOT NULL DEFAULT 0 CHECK(owned_provider IN (0, 1))
 );
-CREATE INDEX IF NOT EXISTS idx_account_closures_due ON account_closures(next_attempt_at_ms) WHERE erased_at_utc = '' OR stripe_done_at_utc = '';
+CREATE INDEX IF NOT EXISTS idx_account_closures_open ON account_closures(next_attempt_at_ms) WHERE erased_at_utc = '' OR stripe_done_at_utc = '' OR last_error <> '';
+CREATE TABLE IF NOT EXISTS account_closure_self_dealing (
+    role TEXT NOT NULL CHECK(role IN ('seller', 'partner')),
+    payee_account_id TEXT NOT NULL,
+    closed_account_id TEXT NOT NULL,
+    PRIMARY KEY (role, payee_account_id, closed_account_id)
+) WITHOUT ROWID;
 CREATE TRIGGER IF NOT EXISTS account_closures_no_delete
 BEFORE DELETE ON account_closures BEGIN SELECT RAISE(ABORT, 'account_closures rows are permanent'); END;
 CREATE TRIGGER IF NOT EXISTS account_closures_permanent
@@ -330,6 +336,9 @@ func (s *Store) EraseClosedAccount(ctx context.Context, accountID string, now ti
 		if err := markClosedProviderOwnerTx(ctx, conn, accountID); err != nil {
 			return err
 		}
+		if err := recordClosedSelfDealingTx(ctx, conn, accountID); err != nil {
+			return err
+		}
 		statements := slices.Clone(closureEraseSQL)
 		for _, t := range closureErasedTables {
 			statements = append(statements, `DELETE FROM `+t[0]+` WHERE `+t[1]+` = ?`)
@@ -359,6 +368,66 @@ UPDATE account_closures SET owned_provider = 1
     SELECT 1 FROM provider_ownership WHERE github_user_id > 0 AND github_user_id IN (
         SELECT github_user_id FROM account_github_links WHERE account_id = ?1
         UNION SELECT github_user_id FROM allowance_grants WHERE account_id = ?1))`, accountID)
+}
+
+// recordClosedSelfDealingTx records, before the links that show it go, which
+// sellers and partners the account belongs with. Their payouts compare the
+// links again each time, and would otherwise be allowed after the erasure. It
+// keeps the account IDs, not the reason.
+func recordClosedSelfDealingTx(ctx context.Context, conn *sql.Conn, accountID string) error {
+	record := func(role, payee string) error {
+		return txExec(ctx, conn, "record self-dealing", `INSERT OR IGNORE INTO account_closure_self_dealing (role, payee_account_id, closed_account_id) VALUES (?, ?, ?)`, role, payee, accountID)
+	}
+	sellers, err := closurePayeesTx(ctx, conn, `
+SELECT DISTINCT se.seller_account_id
+  FROM routed_billing_charges rbc
+  JOIN seller_earnings se ON se.charge_id = rbc.charge_id
+ WHERE rbc.account_id = ?`, accountID)
+	if err != nil {
+		return err
+	}
+	for _, seller := range sellers {
+		err := sellerBuyersSelfDealTx(ctx, conn, seller, "", `SELECT ? AS account_id`, accountID)
+		if errors.Is(err, ErrSellerPayoutSelfDealing) {
+			err = record("seller", seller)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	partners, err := closurePayeesTx(ctx, conn, `SELECT account_id FROM partners WHERE account_id <> ?`, accountID)
+	if err != nil {
+		return err
+	}
+	for _, partner := range partners {
+		same, err := loadPartnerSelfRefSetTx(ctx, conn, partner)
+		if err != nil {
+			return err
+		}
+		if same[accountID] {
+			if err := record("partner", partner); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func closurePayeesTx(ctx context.Context, conn *sql.Conn, query, accountID string) ([]string, error) {
+	rows, err := conn.QueryContext(ctx, query, accountID)
+	if err != nil {
+		return nil, fmt.Errorf("account closure: payees: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var out []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("account closure: scan payee: %w", err)
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
 }
 
 // AccountClosed reports whether the account was closed for good.
@@ -415,11 +484,12 @@ UPDATE account_closures SET attempts = attempts + 1, next_attempt_at_ms = ?, las
 }
 
 // DueAccountClosures lists closed accounts whose erasure or Stripe clean-up
-// is unfinished and due for another attempt, oldest first.
+// is unfinished, or whose last run failed, and that are due for another
+// attempt, oldest first.
 func (s *Store) DueAccountClosures(ctx context.Context, now time.Time, limit int) ([]string, error) {
 	rows, err := s.db.QueryContext(ctx, `
 SELECT account_id FROM account_closures
- WHERE (erased_at_utc = '' OR stripe_done_at_utc = '') AND next_attempt_at_ms <= ?
+ WHERE (erased_at_utc = '' OR stripe_done_at_utc = '' OR last_error <> '') AND next_attempt_at_ms <= ?
  ORDER BY next_attempt_at_ms, account_id LIMIT ?`, now.UnixMilli(), limit)
 	if err != nil {
 		return nil, fmt.Errorf("account closure: due: %w", err)

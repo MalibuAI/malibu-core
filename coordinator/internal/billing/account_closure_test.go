@@ -273,6 +273,9 @@ func TestErasedProviderOwnerEarnsNoGenesisCredits(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
 	mx(t, s, `CREATE TABLE IF NOT EXISTS provider_ownership (provider_id TEXT PRIMARY KEY, github_user_id INTEGER NOT NULL, claimed_at TEXT NOT NULL DEFAULT '')`)
+	mx(t, s, `CREATE TABLE IF NOT EXISTS provider_payout_addresses (provider_id TEXT NOT NULL, chain TEXT NOT NULL, address TEXT NOT NULL)`)
+	mx(t, s, `CREATE TABLE IF NOT EXISTS referral_issuers (issuer_id TEXT NOT NULL, provider_id TEXT, code_type TEXT NOT NULL)`)
+	mx(t, s, `CREATE TABLE IF NOT EXISTS referral_redemptions (issuer_id TEXT NOT NULL, provider_id TEXT NOT NULL)`)
 	mx(t, s, `INSERT INTO provider_ownership (provider_id, github_user_id) VALUES ('p_own', 7)`)
 	mx(t, s, `INSERT INTO account_github_links VALUES ('acct_owner', 7, 'x'), ('acct_buyer', 8, 'x')`)
 	for _, a := range []string{"acct_owner", "acct_buyer"} {
@@ -283,15 +286,106 @@ func TestErasedProviderOwnerEarnsNoGenesisCredits(t *testing.T) {
 			t.Fatalf("erase %s: %+v %v", a, c, err)
 		}
 	}
-	closed := map[string]struct{}{}
-	if err := loadClosedProviderOwners(ctx, s.db, closed); err != nil {
+	flags, err := inspectGenesisBillingTables(ctx, s.db)
+	if err != nil {
 		t.Fatal(err)
 	}
-	sd := genesisSelfDealContext{closedOwners: closed}
+	sd, err := loadGenesisSelfDealContext(ctx, s.db, flags)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !isGenesisBuyerSelfDealingInMem("p_own", "acct_owner", sd, map[selfDealKey]bool{}) {
 		t.Error("traffic of the erased owner counts")
 	}
 	if isGenesisBuyerSelfDealingInMem("p_own", "acct_buyer", sd, map[selfDealKey]bool{}) {
 		t.Error("traffic of an erased buyer without a provider must still count")
+	}
+}
+
+func closeAndErase(t *testing.T, s *Store, account string, now time.Time) {
+	t.Helper()
+	if _, err := s.CloseAccount(context.Background(), account, now); err != nil {
+		t.Fatal(err)
+	}
+	if c, err := s.EraseClosedAccount(context.Background(), account, now); err != nil || !c.Erased {
+		t.Fatalf("erase %s: %+v %v", account, c, err)
+	}
+}
+
+// A seller whose payout is refused because a buyer is the same person stays
+// refused after that buyer's erasure. A stranger's erasure changes nothing.
+func TestErasedBuyerKeepsSellerPayoutRefused(t *testing.T) {
+	ctx, t0 := context.Background(), allowanceTestNow
+	sellerWallet, otherWallet := tA("5"), tA("6")
+	for name, tc := range map[string]struct {
+		link string
+		want error
+	}{
+		"github":        {`INSERT INTO account_github_links VALUES ('s-a', 7, 'x'), ('b3', 7, 'x')`, ErrSellerPayoutSelfDealing},
+		"payout wallet": {`INSERT INTO seller_payout_wallet_history (seller_account_id, payout_address_lower, recorded_at_utc) VALUES ('b3', lower('` + sellerWallet + `'), 'x')`, ErrSellerPayoutSelfDealing},
+		"stranger":      {`INSERT INTO account_github_links VALUES ('s-a', 7, 'x'), ('b3', 8, 'x')`, nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := openSL(t, true)
+			fundBC(t, s, otherWallet, "0xn3", "b3", tX("a"), t0)
+			settleSH(t, s, "b3", "r3-0", "o3-0", "s-a", sellerWallet, 9_500_000, t0)
+			mb(t, s, "s-a", sellerWallet, t0)
+			mx(t, s, tc.link)
+			request := func() error {
+				_, err := s.RequestSellerPayout(ctx, SellerPayoutRequest{SellerAccountID: "s-a", TreasuryAddress: testTr, Mode: "self_submit", Verifier: &stubSTV{block: 100}, Now: t0})
+				return err
+			}
+			if tc.want != nil {
+				we(t, request(), tc.want)
+			}
+			closeAndErase(t, s, "b3", t0)
+			if err := request(); !errors.Is(err, tc.want) {
+				t.Fatalf("payout after the erasure: %v, want %v", err, tc.want)
+			}
+		})
+	}
+}
+
+func TestErasedCustomerKeepsPartnerShareRefused(t *testing.T) {
+	s, ctx, now := pSetup(t)
+	pCreate(t, s, "botco", "pa", 2000, 365, now)
+	for _, a := range []string{"u1", "u2"} {
+		pSubRef(t, s, a, "s_"+a, "botco", now)
+		uMint(t, s, uInv("i_"+a, "s_"+a, a, "p_"+a, now), uMn(now, 1))
+	}
+	pRec(t, s, uMn(now, 2))
+	ok(t, s.SyncAccountGitHub(ctx, "pa", 7777, uMn(now, 4)))
+	ok(t, s.SyncAccountGitHub(ctx, "u1", 7777, uMn(now, 4)))
+	payDay := time.Date(2027, 3, 3, 0, 0, 0, 0, time.UTC)
+	before := pStmt(t, s, "botco", payDay)
+	closeAndErase(t, s, "u1", uMn(now, 5))
+	closeAndErase(t, s, "u2", uMn(now, 5))
+	after := pStmt(t, s, "botco", payDay)
+	if before.BalanceDueCents != 580 || after.BalanceDueCents != 580 || after.Funnel.Attributed != 1 {
+		t.Fatalf("balance %d, after the erasure %d, funnel %+v", before.BalanceDueCents, after.BalanceDueCents, after.Funnel)
+	}
+}
+
+// A run that fails after the closure was finished is repeated, and a run that
+// succeeds clears the error.
+func TestFinishedClosureIsRetriedAfterAFailure(t *testing.T) {
+	s := newTestStripeBillingStore(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	closeAndErase(t, s, "acct_f", now)
+	for _, step := range []struct {
+		run  func() error
+		want int
+	}{
+		{func() error { return s.MarkClosureStripeDone(ctx, "acct_f", now) }, 0},
+		{func() error { return s.DeferAccountClosure(ctx, "acct_f", "stake", now) }, 1},
+		{func() error { return s.MarkClosureStripeDone(ctx, "acct_f", now.Add(time.Hour)) }, 0},
+	} {
+		if err := step.run(); err != nil {
+			t.Fatal(err)
+		}
+		if due, err := s.DueAccountClosures(ctx, now.Add(time.Hour), 5); err != nil || len(due) != step.want {
+			t.Fatalf("due %v err=%v, want %d", due, err, step.want)
+		}
 	}
 }

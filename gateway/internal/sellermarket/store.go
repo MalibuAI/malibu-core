@@ -923,6 +923,7 @@ func (s *Store) CloseSellerAccount(ctx context.Context, sellerAccountID string, 
 		for _, q := range []string{
 			`DELETE FROM seller_offers WHERE seller_account_id = ?`,
 			`DELETE FROM seller_bind_tickets WHERE seller_account_id = ?`,
+			`DELETE FROM seller_siwe_challenges WHERE lower(wallet_address) IN (SELECT lower(wallet_address) FROM seller_api_keys WHERE seller_account_id = ? AND wallet_address <> '')`,
 			`UPDATE seller_api_keys SET status = '` + SellerKeyStatusRevoked + `', wallet_address = '', label = '' WHERE seller_account_id = ?`,
 		} {
 			if _, err := conn.ExecContext(ctx, q, sellerAccountID); err != nil {

@@ -237,14 +237,18 @@ func (h *handler) handleStake(w http.ResponseWriter, r *http.Request, p principa
 			// The lock is committed: the check must not stop with the caller.
 			ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
 			defer cancel()
-			if closed, err := h.deps.ReleaseIfClosed(ctx, p.AccountID); closed || err != nil {
-				if err != nil {
-					h.deps.Logger.Error().Err(err).Str("account_id", p.AccountID).Msg("stake: account closure check after a lock failed")
-				}
-				if closed {
-					writeError(w, http.StatusForbidden, "permission_error", "account_closed", "This account is closed")
-					return
-				}
+			closed, err := h.deps.ReleaseIfClosed(ctx, p.AccountID)
+			if err != nil {
+				h.deps.Logger.Error().Err(err).Str("account_id", p.AccountID).Msg("stake: account closure check after a lock failed")
+			}
+			if closed {
+				writeError(w, http.StatusForbidden, "permission_error", "account_closed", "This account is closed")
+				return
+			}
+			if err != nil {
+				// A retry with the same key replays the lock and checks again.
+				writeError(w, http.StatusServiceUnavailable, "api_error", "stake_source_unavailable", "Staking is not available right now")
+				return
 			}
 		}
 	} else {

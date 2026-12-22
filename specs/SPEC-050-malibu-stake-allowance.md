@@ -31,7 +31,7 @@ Issue: https://github.com/Augustas11/macprovider/issues/1062
 }
 ```
 
-**Change log v0.1.7 (2026-12-23):** R004, R006: closing an account for good (SPEC-005 §2.1g) unlocks its whole stake and sets the GitHub user id on its grant records to 0.
+**Change log v0.1.7 (2026-12-23):** R004, R006: closing an account for good (SPEC-005 §2.1g) unlocks its whole stake and sets the GitHub user id on its grant records to 0. That release is outside the rate limit of the account's own changes, and a lock that was in flight is released again with `403 account_closed`.
 
 **Change log v0.1.6 (2026-12-13, Related: MalibuAI/malibu-core#171):** `X-MacProvider-Internal-Allowance-Active: 1` covers spendable SPEC-052 balance on free-tier responses; `reserveAllowanceOnly` checks `instant_funded`, keeping unmarked free accounts zero-hop `429`.
 

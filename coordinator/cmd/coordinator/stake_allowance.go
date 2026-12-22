@@ -43,13 +43,7 @@ func setupStakeAllowance(ctx context.Context, cfg *config.Config, coordinatorDB,
 			deps.Ledger = ledger
 			closure = append(closure, prepaid.ClosureStep{Name: "stake", Run: ledger.ReleaseAll})
 			if billingStore != nil {
-				deps.ReleaseIfClosed = func(ctx context.Context, accountID string) (bool, error) {
-					closed, err := billingStore.AccountClosed(ctx, accountID)
-					if err != nil || !closed {
-						return false, err
-					}
-					return true, ledger.ReleaseAll(ctx, accountID)
-				}
+				deps.ReleaseIfClosed = releaseStakeIfClosed(billingStore, ledger.ReleaseAll)
 			}
 			source = stakeSourceAdapter{ledger: ledger}
 			installRoutingStakeIdentity(billingStore, ledger, logger)
@@ -84,6 +78,23 @@ func installRoutingStakeIdentity(billingStore *billing.Store, ledger *rewards.St
 		logger.Warn().Err(err).Str("account_id", accountID).Int64("fallbacks_total", total).
 			Msg("SPEC-002-R008 stake identity read failed; ownership uses gateway identities, allowance grants and trust-pool owners")
 	})
+}
+
+// releaseStakeIfClosed releases the stake of a closed account. If that fails,
+// it schedules the closure again, so that the closure worker releases it.
+func releaseStakeIfClosed(billingStore *billing.Store, release func(context.Context, string) error) func(context.Context, string) (bool, error) {
+	return func(ctx context.Context, accountID string) (bool, error) {
+		closed, err := billingStore.AccountClosed(ctx, accountID)
+		if err != nil || !closed {
+			return false, err
+		}
+		releaseCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		if err := release(releaseCtx, accountID); err != nil {
+			return true, errors.Join(err, billingStore.DeferAccountClosure(ctx, accountID, "stake", time.Now().UTC()))
+		}
+		return true, nil
+	}
 }
 
 func allowancePolicy(c config.StakeAllowanceConfig) billing.AllowancePolicy {

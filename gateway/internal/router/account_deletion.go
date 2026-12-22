@@ -469,8 +469,12 @@ func (s *Server) recloseDeletedSeller(ctx context.Context, sm *SellerMarket, acc
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deletionStepTimeout)
 	defer cancel()
 	deletion, err := store.LookupAccountDeletion(ctx, accountID)
-	if err != nil || deletion == nil {
-		return false, err
+	if err != nil {
+		// Reopens a deletion if there is one, and changes nothing otherwise.
+		return false, errors.Join(err, store.DeferAccountDeletion(ctx, accountID, "seller_market", s.now()))
+	}
+	if deletion == nil {
+		return false, nil
 	}
 	if _, err = sm.Store.CloseSellerAccount(ctx, accountID, s.now()); err != nil {
 		// Reopen the deletion, so that the worker removes it.

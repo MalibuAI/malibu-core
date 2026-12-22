@@ -688,6 +688,11 @@ func loadPartnerSelfRefSetTx(ctx context.Context, q allowanceDB, partnerAccount 
 		return rows.Err()
 	}
 
+	// Accounts whose links were erased with their closure.
+	if err := scanAccounts(`SELECT closed_account_id FROM account_closure_self_dealing WHERE role = 'partner' AND payee_account_id = ?`, partnerAccount); err != nil {
+		return nil, fmt.Errorf("partner: self-ref closed accounts: %w", err)
+	}
+
 	var refGH sql.NullInt64
 	if err := q.QueryRowContext(ctx, `SELECT github_user_id FROM account_github_links WHERE account_id = ?`, partnerAccount).Scan(&refGH); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, err

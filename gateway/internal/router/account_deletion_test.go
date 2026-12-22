@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -455,6 +456,10 @@ func TestAccountDeletionOfWalletSeller(t *testing.T) {
 	if status, out = del(id); status != http.StatusOK || out["status"] != "deleted" {
 		t.Fatalf("delete: %d %v", status, out)
 	}
+	var challenges int
+	if err := broken.QueryRow(`SELECT COUNT(*) FROM seller_siwe_challenges`).Scan(&challenges); err != nil || challenges != 0 {
+		t.Fatalf("sign-in challenges left: %d %v", challenges, err)
+	}
 	if status, _ = e.do(t, http.MethodGet, "/v1/seller/offers", key, nil); status != http.StatusUnauthorized {
 		t.Fatalf("the seller key must stop working: %d", status)
 	}
@@ -505,5 +510,30 @@ func TestSellerOfferInFlightDuringDeletionIsRemoved(t *testing.T) {
 	}
 	if offers, err := e.sm.Store.ListOffersByAccount(ctx, id); err != nil || len(offers) != 0 {
 		t.Fatalf("offers left: %v %v", offers, err)
+	}
+
+	// The check outlives the caller, and a fault reopens a finished deletion.
+	store := e.srv.store.(accountDeletionStore)
+	if err := store.MarkAccountDeletionDone(ctx, id, fixedNow()); err != nil {
+		t.Fatal(err)
+	}
+	gone, cancel := context.WithCancel(ctx)
+	cancel()
+	if deleted, err := e.srv.recloseDeletedSeller(gone, e.sm, id); !deleted || err != nil {
+		t.Fatalf("after the caller left: %v %v", deleted, err)
+	}
+	db, err := sql.Open("sqlite", e.smPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	if _, err := db.Exec(`CREATE TRIGGER fault BEFORE UPDATE ON seller_api_keys BEGIN SELECT RAISE(ABORT, 'fault'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if deleted, err := e.srv.recloseDeletedSeller(gone, e.sm, id); !deleted || err == nil {
+		t.Fatalf("with a fault: %v %v", deleted, err)
+	}
+	if due, err := store.DueAccountDeletions(ctx, fixedNow().Add(24*time.Hour), 5); err != nil || !slices.Contains(due, id) {
+		t.Fatalf("due after the fault: %v %v", due, err)
 	}
 }

@@ -3,6 +3,7 @@ package stakeallowance
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -334,17 +335,23 @@ func TestStakeAccountViewWithoutLedgerIsUnavailable(t *testing.T) {
 
 func TestStakeLockedDuringAnAccountClosureIsReleased(t *testing.T) {
 	released := 0
+	var releaseErr error
+	closed := true
 	h := NewHandler(Deps{
 		GatewayServiceToken: testServiceToken,
 		Ledger:              &fakeLedger{},
 		OwnedProviderIDs:    func(context.Context, int64) ([]string, error) { return []string{"p1"}, nil },
 		ReleaseIfClosed: func(context.Context, string) (bool, error) {
 			released++
-			return true, nil
+			return closed, releaseErr
 		},
 		Logger: zerolog.Nop(),
 	})
 	if rec := stakeCall(h, "lock", `{"amount_malibu":"1"}`, principalHeaders()); rec.Code != http.StatusForbidden || errorCode(t, rec) != "account_closed" || released != 1 {
 		t.Fatalf("lock on a closed account: %d %s released=%d", rec.Code, rec.Body, released)
+	}
+	closed, releaseErr = false, errors.New("lookup failed")
+	if rec := stakeCall(h, "lock", `{"amount_malibu":"1"}`, principalHeaders()); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("lock while the closure is unknown: %d %s", rec.Code, rec.Body)
 	}
 }

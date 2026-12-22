@@ -49,6 +49,8 @@ type Server struct {
 	readiness readinessState
 	// dbWrite is the /healthz check of the database write connection.
 	dbWrite dbWriteProbe
+	// backgroundSteps times the periodic settlement work.
+	backgroundSteps backgroundStepTimes
 	// replicationMetrics, when set on a replication primary, appends
 	// gateway_replication_* gauges to operator-visible /metrics output.
 	replicationMetrics func() string
@@ -73,7 +75,8 @@ type Server struct {
 	cfgPath                string
 	store                  Store
 	// readOnlyStore, when non-nil, backs GET-only handlers (explorer +
-	// /v1/usage). M2-4 / PERF-4: the primary `store` is capped at
+	// /v1/usage) and background reads whose caller re-checks each row
+	// before it writes. M2-4 / PERF-4: the primary `store` is capped at
 	// MaxOpenConns=1 to serialize BEGIN IMMEDIATE writes; a slow explorer
 	// query on the same handle blocks ReserveQuota on the money path.
 	// Routing reads through a second handle (opened by main.go via
@@ -354,7 +357,8 @@ type Store interface {
 }
 
 // ReadStore is the narrow, write-free view of the gateway database used
-// by GET-only handlers (explorer + /v1/usage). M2-4 / PERF-4: the
+// by GET-only handlers (explorer + /v1/usage) and by background reads that
+// tolerate a snapshot: such a caller re-checks before it writes. M2-4 / PERF-4: the
 // router routes reads through ReadStore so a future handler can't
 // accidentally call ReserveQuota / SettleReservation / SetCapacityTier
 // through readStore() — that's a compile error. Bound by what
@@ -383,6 +387,10 @@ type ReadStore interface {
 	AdminGetSupportTicket(ctx context.Context, ticketID string) (storage.SupportTicket, []storage.SupportTicketMessage, error)
 	AdminListSupportDrafts(ctx context.Context, ticketID string) ([]storage.SupportTicketDraft, error)
 	CountActiveVisitorSupportTickets(ctx context.Context, since time.Time) (int, error)
+	// The settlement reconciler's periodic listing; the store re-checks each
+	// hold in its own write transaction before it is acted on.
+	ListDueSettlementHeldReservations(ctx context.Context, limit int, now time.Time) ([]storage.ActiveReservation, error)
+	SettlementHoldBacklogStats(ctx context.Context, now time.Time) (storage.SettlementHoldBacklogStats, error)
 }
 
 type Option func(*Server)
@@ -784,6 +792,7 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.privacyMetricsAllowed(r) { // database load is internal
 		_, _ = w.Write([]byte(s.dbWritePrometheus()))
+		_, _ = w.Write([]byte(s.backgroundSteps.prometheus()))
 	}
 	if s.replicationMetrics != nil && s.privacyMetricsAllowed(r) {
 		_, _ = w.Write([]byte(s.replicationMetrics()))

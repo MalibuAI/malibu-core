@@ -208,6 +208,9 @@ CREATE TABLE IF NOT EXISTS wallet_session_reservations (
 
 CREATE INDEX IF NOT EXISTS idx_wallet_reservations_session_status ON wallet_session_reservations(session_id, status);
 CREATE INDEX IF NOT EXISTS idx_wallet_reservations_account_request ON wallet_session_reservations(account_id, request_id);
+-- The stale and expired claim sweeps look only at active rows; without this
+-- index they read the whole table inside a write transaction.
+CREATE INDEX IF NOT EXISTS idx_wallet_reservations_active ON wallet_session_reservations(session_id, request_id) WHERE status = 'active';
 
 CREATE TABLE IF NOT EXISTS wallet_session_request_map (
 	account_id TEXT NOT NULL,

@@ -1,6 +1,8 @@
 # SPEC-002 — Phase 4 Coordinator: Mac Provider Request Router
 
-**Version:** 1.6.55 (2026-12-18, FR-O5 money-database page cache and mmap)
+**Version:** 1.6.56 (2026-12-23, FR-P16 per-source budget for new provisional IDs)
+
+**Change log v1.6.56 (2026-12-23):** § 7.1 close codes list 4005 `provider_token_required` and the per-source 4008 reason. FR-P16 adds a per-source hourly budget for new provisional provider IDs next to the global one. New key `admission.provisional_admission_rate_per_source_per_hour` (default 8, 0 disables, negative values rejected at config load), keyed by the session's source: the full IPv4 address or the IPv6 /64 prefix; a loopback source is exempt. A source at its budget gets WS close 4008 for a further new ID; the refusal does not count against the global hourly budget. IDs that already have an admission record are not counted. The per-source windows are held in memory only. Provider admission also follows SPEC-003 v0.12.6 FR-C9.8 (`auth.require_credential_for_admission`): a session with neither a validated provider token nor a referral code is refused before FR-P16 is evaluated.
 
 **Change log v1.6.55 (2026-12-18):** FR-O5 sets SQLite page cache and mmap on the tuned money-database connections: the request-log/billing writer (one connection), the route-snapshot materializer pool (four) and the billing read pool (four). New keys `storage.sqlite_writer_cache_mib` (default 64, range 2-128), `storage.sqlite_reader_cache_mib` (default 4, range 2-16, per pool connection) and `storage.sqlite_mmap_mib` (default 256, range 0-256, 0 disables). Memory arithmetic: `cache_size` is private to each connection and grows only as pages are touched, so the worst case is 1 x 64 + 8 x 4 = 96 MiB, against SQLite's built-in default of about 2 MiB per connection (about 18 MiB for these nine). Config load rejects writer + 8 x reader above 128 MiB, which keeps the private cache at a quarter of the 512 MiB `MemoryMax` of the reference systemd unit; modernc allocates it outside the Go heap, so `GOMEMLIMIT` does not count it. `mmap_size` maps the database file, so its pages are file-backed OS page cache shared by every connection that maps them: the 256 MiB window adds at most 256 MiB of cache, counted once (not 9 x 256 MiB), plus virtual address space per connection. SQLite maps the file read-only, so these pages are never dirty; they are charged to the service's memory cgroup like any read through the page cache, and stay reclaimable. The 256 MiB ceiling keeps the window at half of `MemoryMax`. Readers served through mmap need little private cache, hence the small reader default. With mmap on, a disk I/O error on a mapped page stops the process (SIGBUS) instead of returning an SQLite I/O error; WAL with `synchronous=FULL` recovers on restart, and `sqlite_mmap_mib: 0` turns mmap off. `foreign_keys`, WAL and `synchronous=FULL` are unchanged. No wire, schema or billing-behaviour change.
 
@@ -1980,6 +1982,31 @@ The coordinator recognizes four admission tiers:
   ~240/day; at 40 KB per-connection state, 240 = ~9.6 MB on the
   3.8 GB Pearl VPS. Config:
   `admission.provisional_admission_rate_per_hour`.
+- Per-source admission rate (v1.6.56): max 8 new provisional providers per
+  source per hour (sliding window). A further new provider ID from that
+  source → WS close 4008 with reason
+  `provisional_rate_limited: max <N> admissions per source per hour`.
+  - Source: the address used for the per-IP unauthenticated connection cap
+    (the peer address, or the proxy-supplied client address when the peer is
+    loopback).
+  - Keying: an IPv4 address is keyed on the full address; an IPv4-mapped IPv6
+    address is keyed as its IPv4 address; an IPv6 address is keyed on its /64
+    prefix. An empty source, or one that does not parse as an IP address,
+    shares one key with every other such source and is not exempt. A
+    loopback source (127.0.0.0/8, ::1) is exempt from this limit.
+  - The refusal does not count against the per-hour admission rate above. A
+    provider ID that already has an admission record is not counted and is
+    not refused by this limit.
+  - A reservation in progress for a new ID counts against its source until
+    that session releases it. Holds are counted per (provider ID, source), so
+    one session's release does not drop another session's hold.
+  - The windows are held in memory only and start empty after a restart; the
+    per-hour admission rate above stays persisted. The coordinator tracks at
+    most 4096 source keys and refuses a new ID from a further source until
+    entries expire.
+  - `0` disables the limit; a negative value is rejected at config load.
+    The default equals `auth.credential_bootstrap_mints_per_ip_hour`.
+    Config: `admission.provisional_admission_rate_per_source_per_hour`.
 - Total provisional pool size: max 100 simultaneous. 101st → WS close
   4007. Rationale: 100 × 40 KB = 4 MB. Config:
   `admission.provisional_pool_max`.
@@ -2115,9 +2142,11 @@ binary already handles WebSocket close per SPEC-001 FR-13.
 | `4003` | `tier_unsupported` | `tier != 1` | `"tier_unsupported: tier <n> not supported"` |
 | `4004` | `version_unsupported` | `version != 1` | `"version_unsupported: protocol version <n>"` |
 | `4005` | `invalid_token` | Token validation is required and bearer token is absent, malformed, invalid, revoked, or valid for a different `provider_id` | `"invalid_token"` |
+| `4005` | `provider_token_required` | `auth.require_credential_for_admission` applies and the session has neither a validated provider token nor a referral-backed first-message mint (SPEC-003 FR-C9.8) | `"provider_token_required"` |
 | `4429` | `pool_full` | Coordinator at configured max provider count | `"pool_full"` |
 | `4007` | `provisional_pool_full` | Provisional provider connects when provisional pool at capacity | `"provisional_pool_full: max <N> provisional providers reached"` |
 | `4008` | `provisional_rate_limited` | Provisional admission rate exceeded | `"provisional_rate_limited: max <N> admissions per hour"` |
+| `4008` | `provisional_rate_limited` | Per-source rate for new provisional IDs exceeded (FR-P16, v1.6.56) | `"provisional_rate_limited: max <N> admissions per source per hour"` |
 | `4009` | `banned` | Provider's `provider_id` in `rejected_providers` table | `"banned: provider <id> has been rejected by operator"` |
 
 **v1.1 amendment — close code 4002 retired.** In v1.0.x, close code

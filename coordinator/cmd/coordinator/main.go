@@ -1046,6 +1046,7 @@ func runCoordinator() (exitCode int) {
 	if cfg.Auth.RequireProviderTokens {
 		logger.Info().
 			Bool("allow_tokenless_provisional_bootstrap", cfg.Auth.AllowTokenlessProvisionalBootstrap).
+			Bool("require_credential_for_admission", cfg.Auth.RequireCredentialForAdmission).
 			Msg("provider WS token validation REQUIRED (auth.require_provider_tokens=true)")
 	} else {
 		logger.Info().Msg("provider WS token validation NOT required (auth.require_provider_tokens=false); tokenless provisional admissions will self-mint per SPEC-003 FR-C9")

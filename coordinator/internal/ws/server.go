@@ -2829,6 +2829,11 @@ const (
 //     - other DB error: return Skip + empty authState (transient infra
 //     failure; binary retries next reconnect).
 //
+// Under auth.require_credential_for_admission (FR-C9.8) step 4 always
+// validates and redeems the referral code, a race-loss returns RejectTOFU
+// instead of Skip + BearerlessDuplicate, and the callers refuse any Skip for
+// a session without a validated token before committing its admission.
+//
 // Settling-window posture:
 // validateProviderToken rejects all tokenless connects at the WS
 // upgrade gate when RequireProviderTokens=true, so this function is
@@ -2844,6 +2849,15 @@ func (s *Server) resolveProvisionalToken(authParam providerAuth, providerID, pro
 	}
 	if authParam.validated {
 		return provisionalTokenSkip, "", "", "", pool.AuthBearerValidated
+	}
+	// FR-C9.8: under auth.require_credential_for_admission the mint always
+	// validates and redeems the referral code, whatever
+	// referrals.require_for_registration says, and a session that ends up
+	// without a minted token is not admitted.
+	credentialRule := s.credentialRuleApplies(authParam)
+	referralPolicy := s.referralPolicy
+	if credentialRule {
+		referralPolicy.RequireForRegistration = true
 	}
 	ctx := context.Background()
 	hasActive, err := s.issuer.HasActiveTokenForProvider(ctx, providerID)
@@ -2877,7 +2891,7 @@ func (s *Server) resolveProvisionalToken(authParam providerAuth, providerID, pro
 		}
 	}
 	if s.cfg.Auth.GitHubOAuth.Enabled && s.authStore != nil {
-		mint, err := s.authStore.MintSelfServeAdmissionTokenAndPairOT(ctx, providerID, providerName, s.now(), referralCode, s.referralPolicy)
+		mint, err := s.authStore.MintSelfServeAdmissionTokenAndPairOT(ctx, providerID, providerName, s.now(), referralCode, referralPolicy)
 		if err == nil {
 			claimURL := ""
 			if mint.Paired {
@@ -2887,6 +2901,10 @@ func (s *Server) resolveProvisionalToken(authParam providerAuth, providerID, pro
 			return provisionalTokenMinted, mint.ProviderToken, mint.PairOT, claimURL, pool.AuthSelfMinted
 		}
 		if errors.Is(err, auth.ErrActiveTokenAlreadyExists) {
+			if credentialRule {
+				s.log.Info().Str("provider_id", providerID).Str("event", "fr_c9_8_race_loss_closed").Msg("FR-C9.8: a concurrent connect holds the provider token for this provider_id; closing tokenless connect")
+				return provisionalTokenRejectTOFU, "", "", "", ""
+			}
 			s.log.Info().Str("provider_id", providerID).Str("event", "fr_c9_4_race_loss_admit_quarantined").Msg("FR-C9.4 race-loss: concurrent connect won IssueToken; admitting bearer-less-duplicate (non-routable; operator MUST revoke before legitimate provider can reconnect cleanly)")
 			return provisionalTokenSkip, "", "", "", pool.AuthBearerlessDuplicate
 		}
@@ -2894,11 +2912,15 @@ func (s *Server) resolveProvisionalToken(authParam providerAuth, providerID, pro
 			s.logRevokedHistoryReject(providerID)
 			return provisionalTokenRejectTOFU, "", "", "", ""
 		}
+		if isReferralRejection(err) {
+			s.logReferralMintReject(providerID, err)
+			return provisionalTokenRejectTOFU, "", "", "", ""
+		}
 		s.log.Warn().Err(err).Str("provider_id", providerID).Msg("FR-C10 pair_ot compound mint failed; falling back to plain FR-C9 provider token mint")
 	}
 	code, policy := "", auth.ReferralPolicy{}
-	if s.referralPolicy.RequireForRegistration {
-		code, policy = referralCode, s.referralPolicy
+	if referralPolicy.RequireForRegistration {
+		code, policy = referralCode, referralPolicy
 	}
 	_, token, err := selfServe.IssueSelfServeToken(ctx, providerID, providerName, code, policy)
 	if err != nil {
@@ -2912,8 +2934,16 @@ func (s *Server) resolveProvisionalToken(authParam providerAuth, providerID, pro
 			// custody gate passed. Admit bearer-less-duplicate;
 			// the registry eviction defense + routing/billing
 			// exclusion neutralize impact.
+			if credentialRule {
+				s.log.Info().Str("provider_id", providerID).Str("event", "fr_c9_8_race_loss_closed").Msg("FR-C9.8: a concurrent connect holds the provider token for this provider_id; closing tokenless connect")
+				return provisionalTokenRejectTOFU, "", "", "", ""
+			}
 			s.log.Info().Str("provider_id", providerID).Str("event", "fr_c9_4_race_loss_admit_quarantined").Msg("FR-C9.4 race-loss: concurrent connect won IssueToken; admitting bearer-less-duplicate (non-routable; operator MUST revoke before legitimate provider can reconnect cleanly)")
 			return provisionalTokenSkip, "", "", "", pool.AuthBearerlessDuplicate
+		}
+		if isReferralRejection(err) {
+			s.logReferralMintReject(providerID, err)
+			return provisionalTokenRejectTOFU, "", "", "", ""
 		}
 		// SPEC-003 v0.8.4 (fix-pass-5) — fail-closed on transient DB
 		// error. Previously this path returned (Skip, "", "") and the
@@ -2931,8 +2961,62 @@ func (s *Server) resolveProvisionalToken(authParam providerAuth, providerID, pro
 	return provisionalTokenMinted, token, "", "", pool.AuthSelfMinted
 }
 
+// isReferralRejection reports whether a mint error is a typed referral
+// decision rather than a store failure.
+func isReferralRejection(err error) bool {
+	return errors.Is(err, auth.ErrReferralRequired) || errors.Is(err, auth.ErrReferralInvalid) ||
+		errors.Is(err, auth.ErrReferralExpired) || errors.Is(err, auth.ErrReferralRevoked) ||
+		errors.Is(err, auth.ErrReferralExhausted) || errors.Is(err, auth.ErrReferralConflict)
+}
+
+func (s *Server) logReferralMintReject(providerID string, err error) {
+	reason := "referral_required"
+	if !errors.Is(err, auth.ErrReferralRequired) {
+		reason = referralCloseReason(err)
+	}
+	s.log.Info().Str("provider_id", providerID).Str("event", "fr_c9_1_mint_referral_rejected").Str("reason", reason).Msg("FR-C9.1 self-serve mint refused: referral code not accepted; closing tokenless connect")
+}
+
 func (s *Server) logRevokedHistoryReject(providerID string) {
 	s.log.Info().Str("provider_id", providerID).Str("event", "fr_c9_4_revoked_history_reject").Msg("FR-C9.4 TOFU: tokenless connect refused; this provider_id has a revoked token and needs operator recovery (coordinator-cli issue-token)")
+}
+
+// admissionCredentialRequired is the close reason and auth_response error code
+// for a session refused under auth.require_credential_for_admission.
+const admissionCredentialRequired = "provider_token_required"
+
+// credentialRuleApplies reports whether auth.require_credential_for_admission
+// (SPEC-003 FR-C9.8) governs a session with this upgrade result. The rule is
+// active only together with auth.require_provider_tokens, and a session whose
+// upgrade carried a validated provider token already satisfies it.
+func (s *Server) credentialRuleApplies(connectionAuth providerAuth) bool {
+	return s.cfg.Auth.RequireProviderTokens && s.cfg.Auth.RequireCredentialForAdmission && !connectionAuth.validated
+}
+
+// refuseCredentialRequired closes a session under FR-C9.8.
+func (s *Server) refuseCredentialRequired(conn net.Conn, v2 bool) {
+	if v2 {
+		s.sendAuthRejection(conn, admissionCredentialRequired, "provider token required")
+	}
+	s.close(conn, CloseInvalidToken, admissionCredentialRequired)
+}
+
+// admissionCredentialPresent applies FR-C9.8 to a classified first message.
+// A session without a validated provider token continues only when the
+// message is the v2 credential-bootstrap exchange or carries a referral code
+// for the first-message mint. The code itself is validated and redeemed
+// inside the mint transaction (resolveProvisionalToken). Any other session
+// is closed here, before admission is evaluated or reserved and before any
+// provisional record, pool entry or last-known row is written.
+func (s *Server) admissionCredentialPresent(conn net.Conn, connectionAuth providerAuth, credentialBootstrap bool, referralCode string, v2 bool) bool {
+	if !s.credentialRuleApplies(connectionAuth) || credentialBootstrap {
+		return true
+	}
+	if strings.TrimSpace(referralCode) != "" {
+		return true
+	}
+	s.refuseCredentialRequired(conn, v2)
+	return false
 }
 
 func (s *Server) resolveSandboxAuthState(conn net.Conn, authParam providerAuth, providerID string) (pool.AuthState, bool) {
@@ -3006,6 +3090,11 @@ func (s *Server) handleV1Conn(conn net.Conn, connectionAuth providerAuth, payloa
 		s.close(conn, CloseTierUnsupported, "tier_unsupported: tier "+itoa(hello.Tier)+" not supported")
 		return "", ""
 	}
+	// A v1 hello never carries the credential-bootstrap exchange; one that
+	// claims it is closed below with its own reason.
+	if !hello.CredentialBootstrap && !s.admissionCredentialPresent(conn, connectionAuth, false, hello.ReferralCode, false) {
+		return "", ""
+	}
 	// A TEE claim needs a validated provider token: refuse before any quote
 	// work and before tokenless admission could mint a token that the
 	// refusal would then strand (#582).
@@ -3065,7 +3154,7 @@ func (s *Server) handleV1Conn(conn net.Conn, connectionAuth providerAuth, payloa
 	reservedAdmission := false
 	defer func() {
 		if !registered && reservedAdmission && entry.Tier == pool.TierProvisional {
-			s.admission.ReleasePendingProvisional()
+			s.admission.ReleasePendingProvisionalFor(entry.ProviderID, connectionAuth.sourceIP)
 		}
 	}()
 	var assignedProviderToken, pairOT, claimURL string
@@ -3079,7 +3168,13 @@ func (s *Server) handleV1Conn(conn net.Conn, connectionAuth providerAuth, payloa
 	// empty) and let the registry eviction defense + RoutingEligible
 	// gates take over.
 	if entry.AdmissionSandboxed {
-		if tier, ok := s.reserveProviderAdmission(conn, hello, entry.Tier); !ok {
+		// FR-C9.8: a sandboxed session mints nothing, so only a validated
+		// provider token admits it.
+		if s.credentialRuleApplies(connectionAuth) {
+			s.refuseCredentialRequired(conn, false)
+			return "", ""
+		}
+		if tier, ok := s.reserveProviderAdmission(conn, hello, entry.Tier, connectionAuth.sourceIP); !ok {
 			return "", ""
 		} else {
 			entry.Tier = tier
@@ -3091,9 +3186,9 @@ func (s *Server) handleV1Conn(conn net.Conn, connectionAuth providerAuth, payloa
 			return "", ""
 		}
 		entry.AdmissionSandboxCredentialBypassed = authState != pool.AuthBearerValidated
-		entry.Tier = s.commitProviderAdmission(hello, entry.Tier)
+		entry.Tier = s.commitProviderAdmission(hello, entry.Tier, connectionAuth.sourceIP)
 	} else {
-		if tier, ok := s.reserveProviderAdmission(conn, hello, entry.Tier); !ok {
+		if tier, ok := s.reserveProviderAdmission(conn, hello, entry.Tier, connectionAuth.sourceIP); !ok {
 			return "", ""
 		} else {
 			entry.Tier = tier
@@ -3104,6 +3199,12 @@ func (s *Server) handleV1Conn(conn net.Conn, connectionAuth providerAuth, payloa
 			s.close(conn, CloseInvalidToken, "invalid_token")
 			return "", ""
 		}
+		// FR-C9.8: only a validated token or a token minted for this
+		// session admits it.
+		if s.credentialRuleApplies(connectionAuth) && outcome != provisionalTokenMinted {
+			s.refuseCredentialRequired(conn, false)
+			return "", ""
+		}
 		if !s.confirmAdmittedProviderToken(conn, connectionAuth) {
 			return "", ""
 		}
@@ -3111,7 +3212,7 @@ func (s *Server) handleV1Conn(conn net.Conn, connectionAuth providerAuth, payloa
 		pairOT = ot
 		claimURL = url
 		authState = resolvedAuthState
-		entry.Tier = s.commitProviderAdmission(hello, entry.Tier)
+		entry.Tier = s.commitProviderAdmission(hello, entry.Tier, connectionAuth.sourceIP)
 	}
 	entry.AuthState = authState
 	if helloTEE != nil && !teeAttestationEligible(entry, connectionAuth.validated) {
@@ -3133,7 +3234,7 @@ func (s *Server) handleV1Conn(conn net.Conn, connectionAuth providerAuth, payloa
 	s.acceptRelayBlindKeyRecords(entry.ProviderID, entry.AssignedID, hello.RelayBlindKeyRecords)
 	s.acceptEHBPKey(entry.ProviderID, entry.AssignedID, hello.EHBPKeyConfigB64, hello.EHBPKeyID)
 	if reservedAdmission && entry.Tier == pool.TierProvisional {
-		s.admission.ReleasePendingProvisional()
+		s.admission.ReleasePendingProvisionalFor(entry.ProviderID, connectionAuth.sourceIP)
 	}
 	releaseUnauth()
 	s.proofOfWeightsAdmissionMu.RUnlock()
@@ -3230,6 +3331,9 @@ func (s *Server) handleV2Conn(conn net.Conn, connectionAuth providerAuth, payloa
 		binaryVersion:    initial.BinaryVersion,
 		identityVerified: connectionAuth.validated && connectionAuth.providerID != "" && connectionAuth.providerID == initial.ProviderID,
 	})
+	if !s.admissionCredentialPresent(conn, connectionAuth, initial.CredentialBootstrap, initial.ReferralCode, true) {
+		return "", ""
+	}
 	if !s.requireCompatibleSet(conn, initial.CompatibilitySetID, initial.BinaryVersion, initial.RuntimeOS, initial.RuntimeArch, initial.RuntimeSource, true) {
 		return "", ""
 	}
@@ -3644,13 +3748,18 @@ func (s *Server) handleV2Conn(conn net.Conn, connectionAuth providerAuth, payloa
 	reservedAdmission := false
 	defer func() {
 		if !registered && reservedAdmission && entry.Tier == pool.TierProvisional {
-			s.admission.ReleasePendingProvisional()
+			s.admission.ReleasePendingProvisionalFor(entry.ProviderID, connectionAuth.sourceIP)
 		}
 	}()
 	var assignedProviderToken, pairOT, claimURL string
 	var authState pool.AuthState
 	if entry.AdmissionSandboxed {
-		if tier, ok := s.reserveProviderAdmission(conn, initial.Hello(), entry.Tier); !ok {
+		// See handleV1Conn: FR-C9.8 for a sandboxed session.
+		if s.credentialRuleApplies(connectionAuth) {
+			s.refuseCredentialRequired(conn, true)
+			return "", ""
+		}
+		if tier, ok := s.reserveProviderAdmission(conn, initial.Hello(), entry.Tier, connectionAuth.sourceIP); !ok {
 			return "", ""
 		} else {
 			entry.Tier = tier
@@ -3662,11 +3771,11 @@ func (s *Server) handleV2Conn(conn net.Conn, connectionAuth providerAuth, payloa
 			return "", ""
 		}
 		entry.AdmissionSandboxCredentialBypassed = authState != pool.AuthBearerValidated
-		entry.Tier = s.commitProviderAdmission(initial.Hello(), entry.Tier)
+		entry.Tier = s.commitProviderAdmission(initial.Hello(), entry.Tier, connectionAuth.sourceIP)
 	} else {
 		// Reserve after the post-challenge evidence recheck, but defer the durable
 		// admission record until credential minting succeeds.
-		if tier, ok := s.reserveProviderAdmission(conn, initial.Hello(), entry.Tier); !ok {
+		if tier, ok := s.reserveProviderAdmission(conn, initial.Hello(), entry.Tier, connectionAuth.sourceIP); !ok {
 			return "", ""
 		} else {
 			entry.Tier = tier
@@ -3675,6 +3784,11 @@ func (s *Server) handleV2Conn(conn net.Conn, connectionAuth providerAuth, payloa
 		outcome, token, ot, url, resolvedAuthState := s.resolveProvisionalToken(connectionAuth, entry.ProviderID, initial.Hostname, initial.ReferralCode)
 		if outcome == provisionalTokenRejectTOFU {
 			s.close(conn, CloseInvalidToken, "invalid_token")
+			return "", ""
+		}
+		// See handleV1Conn: FR-C9.8 guard before the admission is committed.
+		if s.credentialRuleApplies(connectionAuth) && outcome != provisionalTokenMinted {
+			s.refuseCredentialRequired(conn, true)
 			return "", ""
 		}
 		if !s.confirmAdmittedProviderToken(conn, connectionAuth) {
@@ -3755,7 +3869,7 @@ func (s *Server) handleV2Conn(conn net.Conn, connectionAuth providerAuth, payloa
 				Int("identity_generation", state.Generation).
 				Msg("durable admission identity recovered under operator authorization")
 		}
-		entry.Tier = s.commitProviderAdmission(initial.Hello(), entry.Tier)
+		entry.Tier = s.commitProviderAdmission(initial.Hello(), entry.Tier, connectionAuth.sourceIP)
 	}
 	entry.AuthState = authState
 	if initialTEE != nil && !teeAttestationEligible(entry, connectionAuth.validated) {
@@ -3795,7 +3909,7 @@ func (s *Server) handleV2Conn(conn net.Conn, connectionAuth providerAuth, payloa
 		go svc.RequestAndMaybeUpgrade(provID, assignID, serial)
 	}
 	if reservedAdmission && entry.Tier == pool.TierProvisional {
-		s.admission.ReleasePendingProvisional()
+		s.admission.ReleasePendingProvisionalFor(entry.ProviderID, connectionAuth.sourceIP)
 	}
 	releaseUnauth()
 	s.proofOfWeightsAdmissionMu.RUnlock()
@@ -4094,7 +4208,7 @@ func (s *Server) prepareProviderAdmissionWithQuotaCheck(conn net.Conn, auth prov
 	if checkQuota {
 		var closeCode gobwas.StatusCode
 		var closeReason string
-		tier, closeCode, closeReason = s.checkOrRecordAdmission(hello, requestedTier, false)
+		tier, closeCode, closeReason = s.checkOrRecordAdmission(hello, requestedTier, false, auth.sourceIP)
 		if closeCode != 0 {
 			s.close(conn, closeCode, closeReason)
 			return nil, false
@@ -5134,8 +5248,8 @@ func sameStringMap(left, right map[string]string) bool {
 	return true
 }
 
-func (s *Server) reserveProviderAdmission(conn net.Conn, hello Hello, tier pool.Tier) (pool.Tier, bool) {
-	tier, closeCode, closeReason := s.admission.ReserveAdmissionAs(hello, tier, s.connectedProvisional())
+func (s *Server) reserveProviderAdmission(conn net.Conn, hello Hello, tier pool.Tier, source string) (pool.Tier, bool) {
+	tier, closeCode, closeReason := s.admission.ReserveAdmissionAsFromSource(hello, tier, s.connectedProvisional(), source)
 	if closeCode != 0 {
 		s.close(conn, closeCode, closeReason)
 		return "", false
@@ -5143,15 +5257,15 @@ func (s *Server) reserveProviderAdmission(conn net.Conn, hello Hello, tier pool.
 	return tier, true
 }
 
-func (s *Server) commitProviderAdmission(hello Hello, tier pool.Tier) pool.Tier {
-	return s.admission.CommitReservedAdmissionAs(hello, tier)
+func (s *Server) commitProviderAdmission(hello Hello, tier pool.Tier, source string) pool.Tier {
+	return s.admission.CommitReservedAdmissionAsFromSource(hello, tier, source)
 }
 
-func (s *Server) checkOrRecordAdmission(hello Hello, tier pool.Tier, record bool) (pool.Tier, gobwas.StatusCode, string) {
+func (s *Server) checkOrRecordAdmission(hello Hello, tier pool.Tier, record bool, source string) (pool.Tier, gobwas.StatusCode, string) {
 	if record {
-		return s.admission.AdmitAs(hello, tier, s.connectedProvisional())
+		return s.admission.AdmitAsFromSource(hello, tier, s.connectedProvisional(), source)
 	}
-	return s.admission.CheckAdmitAs(hello, tier, s.connectedProvisional())
+	return s.admission.CheckAdmitAsFromSource(hello, tier, s.connectedProvisional(), source)
 }
 
 func (s *Server) checkAdmissionWithoutCapacity(hello Hello, tier pool.Tier) (pool.Tier, gobwas.StatusCode, string) {

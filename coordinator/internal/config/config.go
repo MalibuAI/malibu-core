@@ -1604,13 +1604,20 @@ type PrivacyDirectoryConfig struct {
 }
 
 type AdmissionConfig struct {
-	PinnedOnly                      bool    `yaml:"pinned_only"`
-	ProvisionalAdmissionRatePerHour int     `yaml:"provisional_admission_rate_per_hour"`
-	ProvisionalPoolMax              int     `yaml:"provisional_pool_max"`
-	ProvisionalQuotaPerHour         int     `yaml:"provisional_quota_per_hour"`
-	TrustedQuotaPerHour             int     `yaml:"trusted_quota_per_hour"`
-	ProvisionalTierWeight           float64 `yaml:"provisional_tier_weight"`
-	ProvisionalRetentionDays        int     `yaml:"provisional_retention_days"`
+	PinnedOnly                      bool `yaml:"pinned_only"`
+	ProvisionalAdmissionRatePerHour int  `yaml:"provisional_admission_rate_per_hour"`
+	// ProvisionalAdmissionRatePerSourcePerHour bounds how many new
+	// provisional provider IDs one source may have admitted in any rolling
+	// 60 minutes. The source is keyed on the full IPv4 address (an
+	// IPv4-mapped IPv6 address counts as its IPv4 address) or on the IPv6
+	// /64 prefix. An empty or unparsable source shares one key. A loopback
+	// source is exempt. 0 disables the per-source budget.
+	ProvisionalAdmissionRatePerSourcePerHour int     `yaml:"provisional_admission_rate_per_source_per_hour"`
+	ProvisionalPoolMax                       int     `yaml:"provisional_pool_max"`
+	ProvisionalQuotaPerHour                  int     `yaml:"provisional_quota_per_hour"`
+	TrustedQuotaPerHour                      int     `yaml:"trusted_quota_per_hour"`
+	ProvisionalTierWeight                    float64 `yaml:"provisional_tier_weight"`
+	ProvisionalRetentionDays                 int     `yaml:"provisional_retention_days"`
 }
 
 // TEEAdmissionConfig gates attested confidential-compute provider admission
@@ -1853,7 +1860,17 @@ type AuthConfig struct {
 	// provisional provider to reach the self-serve mint/TOFU path. Existing
 	// used-token identities still reject tokenless reconnects; enable only
 	// for public onboarding.
-	AllowTokenlessProvisionalBootstrap    bool              `yaml:"allow_tokenless_provisional_bootstrap"`
+	AllowTokenlessProvisionalBootstrap bool `yaml:"allow_tokenless_provisional_bootstrap"`
+	// RequireCredentialForAdmission applies only when RequireProviderTokens
+	// is true; it has no effect otherwise (SPEC-003 FR-C9.8). A provider
+	// WebSocket session is then admitted only with a validated provider
+	// token, or through the first-message mint when the message carries a
+	// referral code that the mint validates and redeems. The v2
+	// credential-bootstrap exchange is served as before and never admits a
+	// session. A tokenless first message without a referral code, and a
+	// tokenless sandboxed session, are closed with "provider_token_required"
+	// before any admission state is written.
+	RequireCredentialForAdmission         bool              `yaml:"require_credential_for_admission"`
 	CredentialBootstrapMintsPerIPHour     int               `yaml:"credential_bootstrap_mints_per_ip_hour"`
 	CredentialBootstrapMintsPerIDHour     int               `yaml:"credential_bootstrap_mints_per_id_hour"`
 	CredentialBootstrapMintsGlobalHour    int               `yaml:"credential_bootstrap_mints_global_hour"`
@@ -2577,13 +2594,14 @@ func Default() Config {
 			QuarantineSeconds:               86400,
 		},
 		Admission: AdmissionConfig{
-			PinnedOnly:                      false,
-			ProvisionalAdmissionRatePerHour: 10,
-			ProvisionalPoolMax:              100,
-			ProvisionalQuotaPerHour:         100,
-			TrustedQuotaPerHour:             0,
-			ProvisionalTierWeight:           0.3,
-			ProvisionalRetentionDays:        30,
+			PinnedOnly:                               false,
+			ProvisionalAdmissionRatePerHour:          10,
+			ProvisionalAdmissionRatePerSourcePerHour: 8,
+			ProvisionalPoolMax:                       100,
+			ProvisionalQuotaPerHour:                  100,
+			TrustedQuotaPerHour:                      0,
+			ProvisionalTierWeight:                    0.3,
+			ProvisionalRetentionDays:                 30,
 		},
 		ProofOfWeights: ProofOfWeightsConfig{
 			RequireAutotuneHelloGate: false,
@@ -2783,6 +2801,7 @@ func Default() Config {
 		},
 		Auth: AuthConfig{
 			RequireProviderTokens:                 true,
+			RequireCredentialForAdmission:         true,
 			CredentialBootstrapMintsPerIPHour:     8,
 			CredentialBootstrapMintsPerIDHour:     3,
 			CredentialBootstrapMintsGlobalHour:    128,
@@ -3971,6 +3990,9 @@ func (c Config) Validate() error {
 	}
 	if c.Admission.ProvisionalAdmissionRatePerHour <= 0 {
 		return fmt.Errorf("admission.provisional_admission_rate_per_hour must be > 0")
+	}
+	if c.Admission.ProvisionalAdmissionRatePerSourcePerHour < 0 {
+		return fmt.Errorf("admission.provisional_admission_rate_per_source_per_hour must be >= 0")
 	}
 	if c.Admission.ProvisionalPoolMax <= 0 {
 		return fmt.Errorf("admission.provisional_pool_max must be > 0")

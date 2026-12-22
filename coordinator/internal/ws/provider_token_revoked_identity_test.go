@@ -51,8 +51,8 @@ INSERT INTO referral_issuers (
 	return code
 }
 
-// liveBootstrapPosture mirrors the shipped settings this guards: provider
-// tokens required, tokenless bootstrap allowed, invites required.
+// liveBootstrapPosture is the tokenless-mint posture these rules apply to:
+// provider tokens required, tokenless bootstrap allowed, invites required.
 func liveBootstrapPosture(cfg *config.Config) {
 	cfg.Providers = nil
 	cfg.Auth.RequireProviderTokens = true
@@ -410,7 +410,12 @@ func TestRevokeClosesLiveProviderSessions(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := openRevokedIdentityStore(t)
-			h := newProviderHarnessWithServerOptions(t, store, nil, liveBootstrapPosture)
+			h := newProviderHarnessWithServerOptions(t, store, nil, func(cfg *config.Config) {
+				liveBootstrapPosture(cfg)
+				// The first-message mint without a referral code is served
+				// only with this key false.
+				cfg.Auth.RequireCredentialForAdmission = false
+			})
 			defer h.HTTP.Close()
 
 			var target helloResult

@@ -430,6 +430,63 @@ func TestValidateRejectsServiceTokenMatchingNamedOperatorKey(t *testing.T) {
 	}
 }
 
+func TestRequireCredentialForAdmissionDefaultAndYAML(t *testing.T) {
+	if !Default().Auth.RequireCredentialForAdmission {
+		t.Fatal("auth.require_credential_for_admission should default to true")
+	}
+	cases := []struct {
+		name string
+		yaml string
+		want bool
+	}{
+		{name: "absent_keeps_default", yaml: "auth:\n  require_provider_tokens: true\n", want: true},
+		{name: "explicit_true", yaml: "auth:\n  require_credential_for_admission: true\n", want: true},
+		{name: "explicit_false", yaml: "auth:\n  require_credential_for_admission: false\n", want: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := Default()
+			if err := yaml.Unmarshal([]byte(tc.yaml), &cfg); err != nil {
+				t.Fatalf("unmarshal: %v", err)
+			}
+			if cfg.Auth.RequireCredentialForAdmission != tc.want {
+				t.Fatalf("require_credential_for_admission = %v, want %v", cfg.Auth.RequireCredentialForAdmission, tc.want)
+			}
+		})
+	}
+}
+
+func TestProvisionalAdmissionRatePerSourceDefaultAndValidation(t *testing.T) {
+	if got := Default().Admission.ProvisionalAdmissionRatePerSourcePerHour; got != 8 || got != Default().Auth.CredentialBootstrapMintsPerIPHour {
+		t.Fatalf("admission.provisional_admission_rate_per_source_per_hour default = %d, want 8 (auth.credential_bootstrap_mints_per_ip_hour)", got)
+	}
+	cases := []struct {
+		name    string
+		value   int
+		wantErr bool
+	}{
+		{name: "zero_disables", value: 0},
+		{name: "positive", value: 5},
+		{name: "negative", value: -1, wantErr: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := validTestConfig()
+			cfg.Admission.ProvisionalAdmissionRatePerSourcePerHour = tc.value
+			err := cfg.Validate()
+			if tc.wantErr {
+				if err == nil || !strings.Contains(err.Error(), "admission.provisional_admission_rate_per_source_per_hour") {
+					t.Fatalf("Validate err=%v, want per-source budget rejection", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Validate err=%v, want nil", err)
+			}
+		})
+	}
+}
+
 func TestProviderTokensRequiredByDefault(t *testing.T) {
 	cfg := Default()
 	if !cfg.Auth.RequireProviderTokens {

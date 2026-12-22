@@ -1,6 +1,6 @@
 # SPEC-032 — Autotune Hardware-Evidence Admission Gate, OPoI & Proof-of-Weights Boundary
 
-**Status:** v0.3.9-draft
+**Status:** v0.3.10-draft
 **Amendment (v0.3.7, #1938 — no calendar expiry on live features):** Verified
 hardware evidence has no age-based expiry. FR-HG2's lookup drops the
 `generated_at ≥ now − autotune_evidence_ttl_days` cutoff; evidence stays current
@@ -190,7 +190,11 @@ verified in-window evidence, the gate MUST admit the provider only as
 `admission_sandboxed`: connected, visible to operators, and eligible only for
 synthetic/internal probes, never buyer traffic, routing eligibility, buyer-serving
 capacity, or newly minted durable provider credentials. The sandbox is still subject
-to normal provisional admission/session limits. This provider-session rule does not apply to v2 credential-bootstrap
+to normal provisional admission/session limits. With
+`auth.require_provider_tokens` and `auth.require_credential_for_admission` both true
+(SPEC-003 FR-C9.8), a sandboxed session is admitted only when its upgrade carried a
+validated provider token; a referral code does not admit it, because the sandbox mints
+no credential (v0.3.10). This provider-session rule does not apply to v2 credential-bootstrap
 mint-only sockets: those sockets may mint a first credential without hardware evidence
 only on the narrow bootstrap path, but they register no pool provider and create no
 buyer-routable session.
@@ -824,6 +828,10 @@ smaller box), which is why v0.2.2 ships no automatic buyer-routable probation.
 
 ## Changelog
 
+- **v0.3.10-draft (2026-12-23)** — FR-HG2 sandbox admission follows
+  SPEC-003 FR-C9.8: with `auth.require_provider_tokens` and
+  `auth.require_credential_for_admission` both true, a sandboxed session needs a
+  validated provider token. No change when either key is false.
 - **v0.3.9-draft (2026-12-04)** — FR-HG8 lists `vllm_loopback`
   (SPEC-010-R009(h)), sandboxed like the other loopback adapters.
 - **v0.3.8-draft (2026-12-04)** — FR-HG8 lists `tensorfold_loopback`

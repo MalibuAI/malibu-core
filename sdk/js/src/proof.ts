@@ -40,7 +40,16 @@ import {
 
 export const MAX_ACCOUNT_RESPONSE_BYTES = 64 * 1024;
 const BALANCE_PATH = "/v1/balance";
-const ACTIVITY_PATH = "/v1/activity?limit=1";
+const ACTIVITY_PATH = "/v1/activity?limit=1&status=ok";
+const RECEIPT_PATH_PREFIX = "/v1/receipts/";
+// The request id alphabet the gateway echoes to buyers; "." and ".." are
+// refused separately because a URL parser resolves them as path segments.
+const RECEIPT_REQUEST_ID_PATTERN = /^[A-Za-z0-9_.:-]{1,128}$/;
+const RECEIPT_TOKEN_PATTERN = /^[a-z][a-z0-9_]{0,63}$/;
+const RECEIPT_FINGERPRINT_PATTERN = /^[A-Za-z0-9:+/=_-]{1,128}$/;
+// Outcomes that settle a request on a provider's receipt. zero_settled also has
+// a valid receipt but means nothing was delivered.
+const RECEIPT_SETTLED_OUTCOMES = new Set(["verified", "relay_blind_settled"]);
 
 export interface ProofBalanceSummary {
   readonly availableUsd: string;
@@ -64,11 +73,40 @@ export interface ProofLatestRequestSummary {
   readonly cacheSavingsUsdMicros: number | null;
 }
 
+/**
+ * What Malibu recorded about the latest request's receipt, from
+ * GET /v1/receipts/{request_id}. That route returns metadata only, never the
+ * signed envelope, so this is Malibu's statement and not a local signature check.
+ */
+export interface ProofReceiptSummary {
+  readonly requestId: string;
+  /**
+   * `provider_signed`: Malibu reports it settled the request on a valid provider-signed receipt.
+   * `none`: metered by the gateway, no provider receipt exists.
+   * `not_settled`: an attempt exists but did not settle on a receipt; see `settlementOutcome`.
+   * `not_recorded`: no attempt is recorded (yet), also when a request moved from
+   *   the provider network to a gateway-metered backend.
+   */
+  readonly kind: "provider_signed" | "none" | "not_settled" | "not_recorded";
+  /** Settlement outcome Malibu reports, for example `verified` or `gateway_metered`. */
+  readonly settlementOutcome: string;
+  /** Receipt result Malibu reports: `valid`, `invalid`, `inconclusive` or `none`. */
+  readonly receiptResult: string;
+  readonly closed: boolean;
+  readonly providerKeyFingerprint: string;
+  /** Always false: the signed envelope is not retrievable, so nothing was checked locally. */
+  readonly signatureVerifiedLocally: false;
+}
+
 export interface ProofAccountSummary {
   readonly balance: ProofBalanceSummary | null;
+  /** The latest completed (status ok) request in the last 24 hours. */
   readonly latestRequest: ProofLatestRequestSummary | null;
+  /** Receipt metadata for `latestRequest`. */
+  readonly receipt?: ProofReceiptSummary | null;
   readonly balanceError?: string;
   readonly activityError?: string;
+  readonly receiptError?: string;
 }
 
 export interface VerifyMalibuProofOptions {
@@ -96,7 +134,7 @@ export interface VerifyMalibuProofOptions {
   requireAppIdentity?: boolean;
   /**
    * Optional Malibu API key (e.g. from process.env.MALIBU_API_KEY) for read-only
-   * balance + latest ZDR-safe activity metadata lookup. Never logged or included in output.
+   * balance, latest ZDR-safe activity and receipt metadata lookup. Never logged or included in output.
    */
   apiKey?: string;
   /** Per-request timeout in ms (defaults to 10000). */
@@ -156,11 +194,11 @@ function isValidHexOfLength(value: string, expectedLength: number): boolean {
  * remote fields can never inject terminal escape codes.
  */
 function sanitizeTerminalText(input: string): string {
-  // Strip CSI/OSC/ESC sequences first, then drop remaining C0/DEL control chars.
+  // Strip CSI/OSC/ESC sequences first, then drop remaining C0/DEL/C1 control chars.
   return input
     .replace(/\u001b\[[0-?]*[ -/]*[@-~]/g, "")
     .replace(/\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)/g, "")
-    .replace(/[\u0000-\u001f\u007f]/g, "");
+    .replace(/[\u0000-\u001f\u007f-\u009f]/g, "");
 }
 
 function shortHex(hex: string, head = 16, tail = 8): string {
@@ -220,6 +258,76 @@ function readOptionalNumber(v: unknown): number | null {
 
 function readOptionalString(v: unknown): string {
   return typeof v === "string" ? sanitizeTerminalText(v) : "";
+}
+
+function readReceiptToken(v: unknown): string {
+  return typeof v === "string" && RECEIPT_TOKEN_PATTERN.test(v) ? v : "";
+}
+
+function parseReceiptView(raw: unknown, requestId: string): ProofReceiptSummary | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const view = raw as Record<string, unknown>;
+  if (view.request_id !== requestId || !Array.isArray(view.attempts)) return null;
+  const attempts = view.attempts.filter(
+    (a): a is Record<string, unknown> => !!a && typeof a === "object" && !Array.isArray(a),
+  );
+  // A retried request has several attempts: report the last one that settled on
+  // a receipt, otherwise the last one.
+  const settled = attempts.filter(
+    (a) => a.receipt_result === "valid" && RECEIPT_SETTLED_OUTCOMES.has(String(a.settlement_outcome)),
+  );
+  const attempt = settled[settled.length - 1] ?? attempts[attempts.length - 1];
+  const fingerprint = attempt?.provider_receipt_key_fingerprint;
+  const receiptResult = readReceiptToken(attempt?.receipt_result);
+  const kind = !attempt
+    ? "not_recorded"
+    : settled.length > 0
+      ? "provider_signed"
+      : receiptResult === "none"
+        ? "none"
+        : "not_settled";
+  return {
+    requestId,
+    kind,
+    settlementOutcome: readReceiptToken(attempt?.settlement_outcome),
+    receiptResult,
+    closed: attempt?.closed === true,
+    providerKeyFingerprint:
+      typeof fingerprint === "string" && RECEIPT_FINGERPRINT_PATTERN.test(fingerprint) ? fingerprint : "",
+    signatureVerifiedLocally: false,
+  };
+}
+
+async function fetchReceiptSummary(
+  fetchImpl: typeof globalThis.fetch,
+  origin: URL,
+  authHeaders: Record<string, string>,
+  requestId: string,
+  timeoutMs: number,
+): Promise<{ receipt: ProofReceiptSummary | null; receiptError?: string }> {
+  if (!RECEIPT_REQUEST_ID_PATTERN.test(requestId) || /^\.+$/.test(requestId)) {
+    return { receipt: null, receiptError: "invalid request id" };
+  }
+  let res: { status: number; bytes: Uint8Array };
+  try {
+    res = await fetchBoundedResponse(
+      fetchImpl,
+      new URL(RECEIPT_PATH_PREFIX + encodeURIComponent(requestId), origin).toString(),
+      authHeaders,
+      MAX_ACCOUNT_RESPONSE_BYTES,
+      timeoutMs,
+    );
+  } catch {
+    return { receipt: null, receiptError: "receipt request failed" };
+  }
+  if (res.status !== 200) return { receipt: null, receiptError: `HTTP ${res.status}` };
+  let receipt: ProofReceiptSummary | null = null;
+  try {
+    receipt = parseReceiptView(JSON.parse(new TextDecoder().decode(res.bytes)), requestId);
+  } catch {
+    // Reported below as an invalid response.
+  }
+  return receipt ? { receipt } : { receipt: null, receiptError: "invalid response from /v1/receipts" };
 }
 
 async function fetchAccountSummary(
@@ -308,9 +416,14 @@ async function fetchAccountSummary(
     activityError = "activity request failed";
   }
 
+  const receiptOutcome = latestRequest
+    ? await fetchReceiptSummary(fetchImpl, origin, authHeaders, latestRequest.requestId, timeoutMs)
+    : { receipt: null };
+
   return {
     balance,
     latestRequest,
+    ...receiptOutcome,
     ...(balanceError ? { balanceError } : {}),
     ...(activityError ? { activityError } : {}),
   };
@@ -322,7 +435,7 @@ async function fetchAccountSummary(
  * - Verifies Intel SGX/TDX DCAP cert chain, TD_QE identity, quote signature,
  *   non-debug/non-migratable TD attributes, report_data binding, and ram_only_key
  * - Replays event_log via SHA-384 into RTMR0-3 and verifies dstack v3 compose_hash
- * - Optionally fetches balance and latest ZDR-safe activity metadata when apiKey is set
+ * - Optionally fetches balance, the latest completed request and its receipt metadata when apiKey is set
  */
 export async function verifyMalibuProof(
   options: VerifyMalibuProofOptions = {},
@@ -509,8 +622,23 @@ function formatUsdMicros(micros: number | null): string {
   if (micros === null) return "n/a";
   const usd = micros / 1_000_000;
   if (usd === 0) return "$0.00";
-  if (usd < 0.01) return `$${usd.toFixed(6)}`;
-  return `$${usd.toFixed(4)}`;
+  return `$${usd.toFixed(6)}`;
+}
+
+function describeReceipt(receipt: ProofReceiptSummary): string {
+  const outcome = sanitizeTerminalText(receipt.settlementOutcome) || "unknown";
+  switch (receipt.kind) {
+    case "provider_signed": {
+      const key = receipt.providerKeyFingerprint ? ` · key ${shortHex(receipt.providerKeyFingerprint, 8, 4)}` : "";
+      return `provider-signed, checked by Malibu only${key}`;
+    }
+    case "none":
+      return "unsigned, metered by Malibu's gateway";
+    case "not_settled":
+      return `no settled receipt (${outcome}${receipt.closed ? "" : ", still open"})`;
+    default:
+      return "no provider receipt recorded";
+  }
 }
 
 /**
@@ -625,10 +753,15 @@ export function renderProofCard(
       const cost = formatUsdMicros(req.costUsdMicros);
       const idShort = req.requestId ? shortHex(sanitizeTerminalText(req.requestId), 12, 6) : "n/a";
       rows.push(padLine(`Last Request: ${sanitizeTerminalText(req.model)} · ${speed} · ${cost} · id ${idShort}`));
+      if (report.account.receipt) {
+        rows.push(padLine(`Receipt     : ${describeReceipt(report.account.receipt)}`));
+      } else if (report.account.receiptError) {
+        rows.push(padLine(`Receipt     : ${c.yellow}unavailable (${sanitizeTerminalText(report.account.receiptError)})${c.reset}`));
+      }
     } else if (report.account.activityError) {
       rows.push(padLine(`Last Request: ${c.yellow}unavailable (${sanitizeTerminalText(report.account.activityError)})${c.reset}`));
     } else {
-      rows.push(padLine(`Last Request: ${c.dim}(no recent requests in window)${c.reset}`));
+      rows.push(padLine(`Last Request: ${c.dim}(no completed requests in the last 24h)${c.reset}`));
     }
   }
 

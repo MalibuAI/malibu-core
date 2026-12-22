@@ -34,7 +34,7 @@ Verify options:
   --url, --base-url <url>            Gateway origin (default: MALIBU_BASE_URL or ${DEFAULT_MALIBU_ORIGIN})
   --json                             Emit structured JSON report instead of terminal card
   --no-color                         Disable ANSI colors (also respects NO_COLOR)
-  --no-account                       Skip /v1/balance and /v1/activity even if MALIBU_API_KEY is set
+  --no-account                       Skip balance, activity and receipt lookups even if MALIBU_API_KEY is set
   --timeout-ms <ms>                  Per-request timeout in ms (default: ${DEFAULT_DISCOVERY_TIMEOUT_MS})
   --expected-compose-hash <hex64>    Fail unless RTMR3 compose_hash equals this 64-hex digest
   --expected-mrtd <hex96>            Fail unless quote MRTD equals this 96-hex digest

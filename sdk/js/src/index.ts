@@ -94,6 +94,7 @@ export {
   type ProofAccountSummary,
   type ProofBalanceSummary,
   type ProofLatestRequestSummary,
+  type ProofReceiptSummary,
   renderProofCard,
   type RenderProofCardOptions,
   verifyEventLog,

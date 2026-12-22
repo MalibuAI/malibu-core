@@ -122,3 +122,52 @@ func TestEmptyProviderFieldAccepted(t *testing.T) {
 		t.Errorf("nested provider refused: %v", err)
 	}
 }
+
+// Both swarm endpoints refuse the field too, at the top level and per agent,
+// before any seat runs (SPEC-006-R029).
+func TestSwarmProviderFieldRefusedBeforeAnySeat(t *testing.T) {
+	var calls atomic.Int64
+	client := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		calls.Add(1)
+		return responseWithBody(http.StatusOK, http.Header{"Content-Type": {"application/json"}},
+			`{"id":"c","usage":{"prompt_tokens":3,"completion_tokens":1,"total_tokens":4},"choices":[{"message":{"content":"ok"}}]}`), nil
+	})}
+	h, store, dbPath, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(c *config.Config) {
+		c.Coordinator.BuyerURL = "http://coordinator.test"
+	}, WithHTTPClient(client))
+	const acct = "acct_swarm_provider"
+	key := createAccountAndKey(t, store, cfg, acct)
+
+	endpoints := []struct{ path, task string }{
+		{"/v1/swarm/completions", `"task":"hi"`},
+		{"/v1/swarm/batch/completions", `"tasks":["hi"]`},
+	}
+	body := func(task, top, agent string) string {
+		return `{"swarm_type":"SequentialWorkflow",` + task + `,"agents":[{"agent_name":"a","model_name":"llama"` + agent + `}]` + top + `}`
+	}
+	for _, ep := range endpoints {
+		for _, field := range []string{
+			`,"provider":{"data_collection":"deny"}`, `,"provider":"a"`, `,"Provider":{"zdr":true}`,
+			`,"provider":{"zdr":true},"provider":null`,
+		} {
+			for _, req := range []string{body(ep.task, field, ""), body(ep.task, "", field)} {
+				resp := postSwarmJSON(t, h, ep.path, key, req, http.StatusBadRequest)
+				assertErrorCode(t, resp.Body.String(), "unsupported_parameter")
+				if !strings.Contains(resp.Body.String(), `"param":"provider"`) {
+					t.Fatalf("%s %s: no param in %s", ep.path, req, resp.Body.String())
+				}
+			}
+		}
+	}
+	if n := calls.Load(); n != 0 {
+		t.Fatalf("refused swarms made %d upstream calls", n)
+	}
+	if got := gatewaySettlementSnapshot(t, dbPath, acct); got.usageRows != 0 || got.activeRows != 0 || got.settledRows != 0 {
+		t.Fatalf("settlement after refused swarms=%+v, want empty", got)
+	}
+	for _, ep := range endpoints {
+		for _, field := range []string{`,"provider":null`, `,"provider":{}`, `,"provider":[]`} {
+			postSwarmJSON(t, h, ep.path, key, body(ep.task, field, field), http.StatusOK)
+		}
+	}
+}

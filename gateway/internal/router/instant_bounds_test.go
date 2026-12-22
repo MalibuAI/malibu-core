@@ -255,7 +255,7 @@ func TestPrepaidProbeHardeningPart1(t *testing.T) {
 	}
 	spP, posP, okP := parsePrepaidBalance([]byte(`{"available":"5","usdc_available":"0","credit_balance":"5"}`))
 	chk(spP && posP && okP, "promo")
-	for _, b := range []string{`{"paid":"9","available":"0"}`, `{"status":"credited","available":"0.000000","credit_balance":"5"}`, `{"available":9,"stripe_dispute_frozen":1}`, `{"credit_balance":"5","stripe_dispute_frozen":"true"}`, `{"credit_balance":"5","stripe_clawback_owed_usd":"1"}`, `{"credit_balance":"5","stripe_clawback_owed_usd":"NaN"}`} {
+	for _, b := range []string{`{"paid":"9","available":"0"}`, `{"status":"credited","available":"0.000000","credit_balance":"5"}`, `{"available":9,"stripe_dispute_frozen":1}`, `{"credit_balance":"5","stripe_dispute_frozen":"true"}`, `{"available":9,"account_frozen":true}`, `{"credit_balance":"5","stripe_clawback_owed_usd":"1"}`, `{"credit_balance":"5","stripe_clawback_owed_usd":"NaN"}`} {
 		chk(!hs([]byte(b)) && !hp([]byte(b)), b)
 	}
 	bal, rb := `{"paid":"9","available":"9"}`, responseWithBody

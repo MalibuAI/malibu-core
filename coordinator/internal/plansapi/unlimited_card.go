@@ -155,7 +155,7 @@ func (h *Handler) writeCardError(w http.ResponseWriter, accountID, op string, er
 	case errors.Is(err, billing.ErrUnlimitedSoldOut):
 		writeError(w, http.StatusConflict, "invalid_request_error", "plan_sold_out", "The Unlimited plan is at capacity; try again later")
 	case errors.Is(err, billing.ErrStripeAccountFrozen):
-		writeError(w, http.StatusForbidden, "permission_error", "stripe_account_frozen", "Card payments are suspended while a payment dispute is open")
+		writeError(w, http.StatusForbidden, "permission_error", "stripe_account_frozen", "Card payments are suspended while this account is under payment review")
 	case errors.Is(err, billing.ErrUnlimitedSeatsInTrial):
 		writeError(w, http.StatusConflict, "invalid_request_error", "seats_unavailable_in_trial", "Seats can change once the trial has ended")
 	case errors.Is(err, prepaid.ErrUnlimitedNoSubscription):

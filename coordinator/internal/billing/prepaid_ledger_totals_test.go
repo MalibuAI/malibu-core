@@ -15,7 +15,7 @@ import (
 // prepaid_ledger_totals counters, kept verbatim as the differential oracle.
 func referencePrepaidBalance(ctx context.Context, q allowanceDB, accountID string) (PrepaidBalance, error) {
 	var b PrepaidBalance
-	var disputeFrozen int
+	var disputeFrozen, accountFrozen int
 	err := q.QueryRowContext(ctx, `
 SELECT COALESCE((SELECT paid_credits FROM prepaid_balances WHERE account_id = ?1), 0),
        COALESCE((SELECT spent_credits FROM prepaid_balances WHERE account_id = ?1), 0)
@@ -63,13 +63,15 @@ SELECT COALESCE((SELECT paid_credits FROM prepaid_balances WHERE account_id = ?1
        CASE WHEN COALESCE((SELECT dispute_frozen FROM prepaid_stripe_customers WHERE account_id = ?1), 0) <> 0
               OR EXISTS(SELECT 1 FROM prepaid_stripe_disputes WHERE account_id = ?1 AND status = 'open')
             THEN 1 ELSE 0 END,
-       COALESCE((SELECT clawback_owed_credits FROM prepaid_stripe_customers WHERE account_id = ?1), 0)`,
+       COALESCE((SELECT clawback_owed_credits FROM prepaid_stripe_customers WHERE account_id = ?1), 0),
+       EXISTS(SELECT 1 FROM account_freezes WHERE account_id = ?1 AND released_at_utc = '')`,
 		accountID).Scan(
 		&b.PaidCredits, &b.SpentCredits, &b.HeldCredits,
 		&b.PromoGranted, &b.PromoSpent, &b.PromoHeld,
-		&disputeFrozen, &b.StripeClawbackOwed,
+		&disputeFrozen, &b.StripeClawbackOwed, &accountFrozen,
 	)
 	b.StripeDisputeFrozen = disputeFrozen != 0
+	b.AccountFrozen = accountFrozen != 0
 	return b, err
 }
 

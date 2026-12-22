@@ -15,7 +15,7 @@
 #          -> gateway 172.30.250.3:9443 (trusts only caddy 172.30.250.2/32)
 #             -> tee-router 127.0.0.1:18443 (shared netns, RAM-only ZDR)
 #                -> TEE_ROUTER_UPSTREAM_URL (https)
-#       -> /_relay/*, /v1/stats/router.json, /ws/provider
+#       -> /_relay/*, /v1/stats/router.json, /v1/verify/models.json, /ws/provider
 #          -> UPSTREAM_ORIGIN_URL (mTLS client cert, non-gateway origin routes)
 
 name: malibu-tee-prod
@@ -364,7 +364,7 @@ x-malibu-templates:
         }
 
         @stats_router {
-            path /v1/stats/router.json
+            path /v1/stats/router.json /v1/verify/models.json
         }
         handle @stats_router {
             reverse_proxy @@UPSTREAM_ORIGIN_URL@@ {

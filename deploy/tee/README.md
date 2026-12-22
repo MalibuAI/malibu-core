@@ -101,9 +101,10 @@ Limits of the gate:
   block them.
 - **Boot only.** If the gateway crashes after Caddy has started, Caddy keeps
   listening and answers 502 until the gateway is back.
-- **Routes outside the gateway.** `/ws/provider`, `/_relay/*` and
-  `/v1/stats/router.json` go straight upstream, but they also wait for the
-  gateway. A gateway that cannot boot keeps them down on that CVM.
+- **Routes outside the gateway.** `/ws/provider`, `/_relay/*`,
+  `/v1/stats/router.json` and `/v1/verify/models.json` go straight upstream,
+  but they also wait for the gateway. A gateway that cannot boot keeps them
+  down on that CVM.
 - **tee-router readiness is not checked.** Caddy cannot reach tee-router's
   loopback listener. Sealed requests can fail for the few seconds tee-router
   needs to start after the gateway is up.

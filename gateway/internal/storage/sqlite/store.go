@@ -4516,6 +4516,8 @@ func (s *Store) BatchInsertDemandEvents(ctx context.Context, events []storage.De
 		return errors.Join(append(valErrs, err)...)
 	}
 	defer func() { _ = tx.Rollback() }()
+	hold := s.writeHolds.start("BatchInsertDemandEvents")
+	defer hold.stop()
 	stmt, err := tx.PrepareContext(ctx, insertDemandEventSQL)
 	if err != nil {
 		return errors.Join(append(valErrs, err)...)
@@ -4523,7 +4525,9 @@ func (s *Store) BatchInsertDemandEvents(ctx context.Context, events []storage.De
 	for _, args := range validArgs {
 		if _, execErr := stmt.ExecContext(ctx, args...); execErr != nil {
 			_ = stmt.Close()
+			hold.ending()
 			_ = tx.Rollback()
+			hold.stop()
 			if ctx.Err() != nil {
 				return errors.Join(append(valErrs, execErr)...)
 			}
@@ -4544,6 +4548,7 @@ func (s *Store) BatchInsertDemandEvents(ctx context.Context, events []storage.De
 	if err := stmt.Close(); err != nil {
 		return errors.Join(append(valErrs, err)...)
 	}
+	hold.ending()
 	if err := tx.Commit(); err != nil {
 		return errors.Join(append(valErrs, err)...)
 	}
@@ -4626,8 +4631,15 @@ func pauseBetweenPruneBatches(ctx context.Context) error {
 }
 
 func (s *Store) checkpointDemandPruneWALPassive(ctx context.Context) error {
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	hold := s.writeHolds.start("checkpointDemandPruneWALPassive")
+	defer hold.stop()
 	var busy, logFrames, checkpointedFrames int64
-	if err := s.db.QueryRowContext(ctx, `PRAGMA wal_checkpoint(PASSIVE)`).Scan(&busy, &logFrames, &checkpointedFrames); err != nil {
+	if err := conn.QueryRowContext(ctx, `PRAGMA wal_checkpoint(PASSIVE)`).Scan(&busy, &logFrames, &checkpointedFrames); err != nil {
 		return err
 	}
 	_ = busy
@@ -6341,17 +6353,8 @@ type immediateTx struct {
 	ctx  context.Context
 	conn *sql.Conn
 	done bool
-	// holds, op and heldAt time how long tx keeps the connection.
-	holds  *writeHolds
-	op     string
-	heldAt time.Time
-}
-
-// recordHold is deferred by Commit and Rollback with the time they started.
-func (tx *immediateTx) recordHold(ending time.Time) {
-	if tx.holds != nil {
-		tx.holds.record(tx.op, ending.Sub(tx.heldAt), time.Since(ending))
-	}
+	// hold times how long tx keeps the connection.
+	hold *holdTimer
 }
 
 func (tx *immediateTx) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
@@ -6401,7 +6404,8 @@ func (tx *immediateTx) Commit() error {
 		return nil
 	}
 	tx.done = true
-	defer tx.recordHold(time.Now())
+	tx.hold.ending()
+	defer tx.hold.stop()
 	err := execTerminal(tx.conn, "COMMIT")
 	if err != nil {
 		// COMMIT failed, so the transaction may still be open. Roll it back on
@@ -6427,7 +6431,8 @@ func (tx *immediateTx) Rollback() {
 		return
 	}
 	tx.done = true
-	defer tx.recordHold(time.Now())
+	tx.hold.ending()
+	defer tx.hold.stop()
 	if err := execTerminal(tx.conn, "ROLLBACK"); err != nil {
 		// ROLLBACK could not end the transaction; do not return a possibly
 		// mid-transaction connection to the pool.
@@ -6442,16 +6447,19 @@ func (s *Store) beginImmediate(ctx context.Context) (*immediateTx, error) {
 	if err != nil {
 		return nil, err
 	}
-	heldAt := time.Now()
+	hold := s.writeHolds.start(callerOp(1))
 	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
 		// Discard rather than return the connection to the pool: defends
 		// against a driver/runtime race where BEGIN IMMEDIATE started the
 		// transaction before reporting a cancellation, which a plain Close
 		// would hand back to the next borrower mid-transaction.
 		discardConn(conn)
+		hold.begun()
+		hold.stop()
 		return nil, err
 	}
-	return &immediateTx{ctx: ctx, conn: conn, holds: &s.writeHolds, op: callerOp(1), heldAt: heldAt}, nil
+	hold.begun()
+	return &immediateTx{ctx: ctx, conn: conn, hold: hold}, nil
 }
 
 func rollback(tx *sql.Tx) {

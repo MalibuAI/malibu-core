@@ -36,7 +36,7 @@ var backgroundStepNames = [backgroundStepCount]string{
 
 // backgroundStepTimes keeps the last and the longest duration of each step.
 // A duration includes any wait for a database connection, so a long step can
-// be the one that waited; gateway_db_write_hold_* names the holder. A
+// be the one that waited; gateway_db_write_hold_* times the holders. A
 // reconcile pass an operator starts is timed too.
 type backgroundStepTimes struct {
 	last [backgroundStepCount]atomic.Int64

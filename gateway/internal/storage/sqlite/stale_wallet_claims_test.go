@@ -70,6 +70,7 @@ func TestStaleWalletClaimPassWithoutClaimsTakesNoWriteLock(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = store.Close() })
+	<-store.backfillDone // Open's backfill writes too
 	createWalletSession(t, store, "acct_probe", "ws_probe", 100, 50)
 	if _, err := store.AdmitWalletSessionInference(ctx, walletAdmission("acct_probe", "ws_probe", "req_probe", 20)); err != nil {
 		t.Fatal(err)

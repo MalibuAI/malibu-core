@@ -17,6 +17,7 @@ func TestWriteHoldsChargeTheHolderNotTheWaiter(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	store := newTestStore(t)
+	<-store.backfillDone // Open's backfill writes too
 	holder, err := store.beginImmediate(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -73,6 +74,7 @@ func TestWriteHoldsRecordAFailedBegin(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = store.Close() })
+	<-store.backfillDone // Open's backfill writes too
 	other, err := sql.Open("sqlite", path)
 	if err != nil {
 		t.Fatal(err)

@@ -22,6 +22,9 @@ const slowWriteHold = 500 * time.Millisecond
 //   - body: the statements.
 //   - end: COMMIT or ROLLBACK, including a WAL checkpoint the commit runs.
 //
+// The batch insert takes SQLite's write lock with its first row, so it has no
+// begin phase and a wait for that lock shows in its body.
+//
 // Other single statements and database/sql transactions are not measured.
 type writeHolds struct {
 	mu  sync.Mutex

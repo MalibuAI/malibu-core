@@ -1,7 +1,9 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.170 (2026-12-22, routed voice: speech, transcription and realtime)
+**Version:** 0.9.171 (2026-12-22, `/healthz` tolerates a briefly busy database)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.54, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.171 (2026-12-22):** `/healthz` waits up to 4 s, not 1 s, for the single database write connection before it answers `503` `unavailable`, so a prune batch or WAL checkpoint that holds the connection for a second or two no longer reads as an outage. A `200` still means that the connection answered; as before, it does not prove that writes succeed when another process holds SQLite's write lock. At most one ping at a time is queued for the connection; concurrent checks share it. `/metrics` (internal readers) adds `gateway_db_write_probe_busy_total`, `gateway_db_write_conn_waits_total` and `gateway_db_write_conn_wait_seconds_total`. `/readyz` is unchanged.
 
 **Change log v0.9.170 (2026-12-22):** Add `SPEC-006-R041` and §5.15, routed voice: `POST /v1/audio/speech` (per input character), `POST /v1/audio/transcriptions` (per second of audio) and the WebSocket `GET /v1/realtime` (per session second), served by the operator-configured `router_backend.audio_models` and billed on the media lane (SPEC-005 §2.1e item 12). `GET /v1/models` gains the modalities `speech`, `transcription` and `realtime`; the media rate card gains `audio` rows; `GET /v1/activity` accepts the three kinds. New codes: `audio_model_not_found`, `audio_request_rejected`, `audio_upstream_error`, `audio_upstream_timeout`, `websocket_required`. With no `audio_models` configured the voice routes serve nothing (`404` `audio_model_not_found`).
 

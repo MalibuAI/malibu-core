@@ -39,9 +39,8 @@ type pinger interface {
 }
 
 // readinessPing checks the database through the read-only pool when there
-// is one, so a long write holding the single writer connection (or a flood
-// of /healthz pings, which use it) cannot make a healthy gateway report
-// "unavailable" and move traffic away.
+// is one, so a long write holding the single writer connection cannot make a
+// healthy gateway report "unavailable" and move traffic away.
 func (s *Server) readinessPing(ctx context.Context) error {
 	if p, ok := s.readStore().(pinger); ok {
 		return p.Ping(ctx)

@@ -20,7 +20,7 @@ type rcrBucketRow struct {
 func queryExpectedRollup(t *testing.T, db *sql.DB, bucketExpr string) map[string]rcrBucketRow {
 	t.Helper()
 	rows, err := db.Query(`
-SELECT `+bucketExpr+` AS bucket,
+SELECT ` + bucketExpr + ` AS bucket,
        r.account_id,
        COALESCE(NULLIF(r.normalized_model, ''), r.model) AS model,
        r.funding,

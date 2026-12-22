@@ -1004,14 +1004,16 @@ func TestIncrementalTooDirtyDuringFullRestDefersAndClearsAnchor(t *testing.T) {
 	HashRest = 1 << 20
 	t.Cleanup(func() { HashRest = prevRest })
 
-	h := newHarness(t, DefaultBlockPages)
+	// 4000 rows @ blockPages=16 => ~63 blocks (10% = 6, 50% = 31), so updating
+	// id % 200 == 0 touches ~20/63 blocks (~32%), hitting the >10% guard rather
+	// than the >50% fallback guard.
+	h := newHarness(t, 16)
 	if _, err := h.src.Exec(`PRAGMA wal_autocheckpoint = 10000`); err != nil {
 		t.Fatal(err)
 	}
 	fill(t, h.src, 4000, 1000)
 	h.sync(t)
 
-	// Touch >10% of blocks (spread across the table) while fullResting is active.
 	if _, err := h.src.Exec(`UPDATE a SET x = randomblob(1000) WHERE id % 200 = 0`); err != nil {
 		t.Fatal(err)
 	}
@@ -1019,6 +1021,10 @@ func TestIncrementalTooDirtyDuringFullRestDefersAndClearsAnchor(t *testing.T) {
 		t.Fatalf("expected ErrCoolingDown for >10%% dirty blocks during fullResting, got %v", err)
 	}
 	h.source.mu.Lock()
+	if h.source.fullHashes != 1 {
+		h.source.mu.Unlock()
+		t.Fatalf("expected fullHashes=1 during deferral, got %d", h.source.fullHashes)
+	}
 	if h.source.walAnchor.valid {
 		h.source.mu.Unlock()
 		t.Fatal("expected walAnchor cleared after >10% dirty deferral during fullResting")

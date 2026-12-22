@@ -1193,6 +1193,8 @@ func TestSalesMergeSpendBoundariesAndMultiSource(t *testing.T) {
 		{"hour": "2026-12-21T10", "model": "hold-edge", "account_id": "a1", "reqs": int64(2), "credits": int64(200)},
 		{"hour": "2026-12-21T10", "model": "hold-edge", "account_id": "a2", "reqs": int64(1), "credits": int64(50)},
 		{"hour": "2026-12-21T10", "model": "hold-edge", "account_id": nil, "reqs": int64(1), "credits": int64(0)},
+		{"hour": "2026-12-21T10", "model": "hold-edge", "account_id": "", "reqs": int64(1), "credits": int64(0)},
+		{"hour": "2026-12", "model": "short-ts", "account_id": "a1", "reqs": int64(1), "credits": int64(0)},
 	}
 	hourlyRM := []map[string]any{
 		{"hour": "2026-12-21T10", "model": "hold-edge", "account_id": "a1", "reqs": int64(1), "credits": int64(300)},
@@ -1207,16 +1209,16 @@ func TestSalesMergeSpendBoundariesAndMultiSource(t *testing.T) {
 		t.Fatalf("mergeSalesSpend: %v", err)
 	}
 	if len(hs) != 2 {
-		t.Fatalf("hourly=%v want 2 rows (09 excluded, 10 merged, 11 media-only)", hs)
+		t.Fatalf("hourly=%v want 2 rows (09 and short-ts excluded, 10 merged, 11 media-only)", hs)
 	}
-	if hs[0]["hour"] != "2026-12-21T10" || hs[0]["requests"] != int64(5) || hs[0]["credits"] != int64(550) || hs[0]["accounts"] != int64(2) {
-		t.Fatalf("hs[0]=%v want req=5 credits=550 accounts=2 (nil account_id ignored)", hs[0])
+	if hs[0]["hour"] != "2026-12-21T10" || hs[0]["requests"] != int64(6) || hs[0]["credits"] != int64(550) || hs[0]["accounts"] != int64(3) {
+		t.Fatalf("hs[0]=%v want req=6 credits=550 accounts=3 (nil ignored, empty string counted like SQL COUNT(DISTINCT))", hs[0])
 	}
 	if hs[1]["model"] != "media-only" || hs[1]["credits"] != int64(400) {
 		t.Fatalf("hs[1]=%v want media-only 400", hs[1])
 	}
-	if len(ds) != 1 || ds[0]["requests"] != int64(7) || ds[0]["credits"] != int64(1050) || ds[0]["accounts"] != int64(3) {
-		t.Fatalf("daily=%v want req=7 credits=1050 accounts=3 (nil account_id ignored)", ds)
+	if len(ds) != 1 || ds[0]["requests"] != int64(8) || ds[0]["credits"] != int64(1050) || ds[0]["accounts"] != int64(4) {
+		t.Fatalf("daily=%v want req=8 credits=1050 accounts=4 (nil ignored, empty string counted like SQL COUNT(DISTINCT))", ds)
 	}
 	if _, _, err := mergeSalesSpend([]map[string]any{{"hour": "2026-12-21T10", "model": "m", "account_id": "a", "reqs": []byte("bad"), "credits": int64(1)}}, nil, nil, "2026-12-21T10", "2026-12-21"); err == nil {
 		t.Fatal("expected error for unexpected []byte reqs type")

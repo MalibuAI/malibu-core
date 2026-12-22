@@ -310,12 +310,10 @@ func (Store) Sales(ctx context.Context, q ReadDB, p salesParams) (map[string]any
 	// SQLite applies `rowid > MAX(rowid) - salesHoldsRowWindow` across the table before
 	// date filtering, so scanning once with min(sinceDay, sinceHour[:10]) returns the
 	// union of the two previous row-bounded scans. Since sinceHour is always 13-char UTC
-	// "2006-01-02T15" (line 185), substr(created_at_utc, 1, 13) >= sinceHour is
-	// mathematically equivalent to created_at_utc >= sinceHour for all timestamp formats
-	// (RFC3339 'T' or legacy space-formatted rows), preserving exact original semantics
-	// with zero reporting delta. Both spend_truncated and daily_spend_truncated below are
-	// unchanged and compare the single salesHoldsRowWindow boundary row independently
-	// against sinceHour and sinceDay.
+	// "2006-01-02T15" (line 185), for standard >=13-char timestamps
+	// substr(created_at_utc, 1, 13) >= sinceHour matches created_at_utc >= sinceHour.
+	// Both spend_truncated and daily_spend_truncated below are unchanged and compare the
+	// single salesHoldsRowWindow boundary row independently against sinceHour and sinceDay.
 	minHoldsSince := sinceDay
 	if len(sinceHour) >= 10 && sinceHour[:10] < minHoldsSince {
 		minHoldsSince = sinceHour[:10]
@@ -526,12 +524,12 @@ type spendBucket struct {
 	accounts map[string]struct{}
 }
 
-// prepaid_holds.account_id is TEXT NOT NULL (billing/prepaid.go); skip empty
-// account IDs defensively for strict parity with SQL COUNT(DISTINCT account_id).
-func (b *spendBucket) add(accountID string, reqs, credits int64) {
+// Match SQL COUNT(DISTINCT account_id): ignore NULL (hasAccount == false),
+// count non-NULL strings including "" (hasAccount == true).
+func (b *spendBucket) add(accountID string, hasAccount bool, reqs, credits int64) {
 	b.requests += reqs
 	b.credits += credits
-	if accountID != "" {
+	if hasAccount {
 		b.accounts[accountID] = struct{}{}
 	}
 }
@@ -545,6 +543,17 @@ func asString(v any, col string) (string, error) {
 		return "", fmt.Errorf("explorer sales: unexpected %s type %T", col, v)
 	}
 	return s, nil
+}
+
+func asNullableString(v any, col string) (string, bool, error) {
+	if v == nil {
+		return "", false, nil
+	}
+	s, ok := v.(string)
+	if !ok {
+		return "", false, fmt.Errorf("explorer sales: unexpected %s type %T", col, v)
+	}
+	return s, true, nil
 }
 
 // queryMaps uses modernc.org/sqlite, which scans SQLite INTEGER/SUM/COUNT results as int64
@@ -579,22 +588,22 @@ func mergeSalesSpend(
 	hourly := make(map[hourlyKey]*spendBucket)
 	daily := make(map[string]*spendBucket)
 
-	addHourly := func(hour, model, accountID string, reqs, credits int64) {
+	addHourly := func(hour, model, accountID string, hasAccount bool, reqs, credits int64) {
 		k := hourlyKey{hour: hour, model: model}
 		b := hourly[k]
 		if b == nil {
 			b = &spendBucket{accounts: make(map[string]struct{})}
 			hourly[k] = b
 		}
-		b.add(accountID, reqs, credits)
+		b.add(accountID, hasAccount, reqs, credits)
 	}
-	addDaily := func(day, accountID string, reqs, credits int64) {
+	addDaily := func(day, accountID string, hasAccount bool, reqs, credits int64) {
 		b := daily[day]
 		if b == nil {
 			b = &spendBucket{accounts: make(map[string]struct{})}
 			daily[day] = b
 		}
-		b.add(accountID, reqs, credits)
+		b.add(accountID, hasAccount, reqs, credits)
 	}
 
 	for _, r := range holdRows {
@@ -606,7 +615,7 @@ func mergeSalesSpend(
 		if err != nil {
 			return nil, nil, err
 		}
-		acct, err := asString(r["account_id"], "hold.account_id")
+		acct, hasAcct, err := asNullableString(r["account_id"], "hold.account_id")
 		if err != nil {
 			return nil, nil, err
 		}
@@ -619,14 +628,14 @@ func mergeSalesSpend(
 			return nil, nil, err
 		}
 		if hour >= sinceHour {
-			addHourly(hour, model, acct, reqs, credits)
+			addHourly(hour, model, acct, hasAcct, reqs, credits)
 		}
 		day := hour
 		if len(day) >= 10 {
 			day = day[:10]
 		}
 		if day >= sinceDay {
-			addDaily(day, acct, reqs, credits)
+			addDaily(day, acct, hasAcct, reqs, credits)
 		}
 	}
 	for _, r := range hourlyRoutedMedia {
@@ -638,7 +647,7 @@ func mergeSalesSpend(
 		if err != nil {
 			return nil, nil, err
 		}
-		acct, err := asString(r["account_id"], "hourly.account_id")
+		acct, hasAcct, err := asNullableString(r["account_id"], "hourly.account_id")
 		if err != nil {
 			return nil, nil, err
 		}
@@ -650,14 +659,14 @@ func mergeSalesSpend(
 		if err != nil {
 			return nil, nil, err
 		}
-		addHourly(hour, model, acct, reqs, credits)
+		addHourly(hour, model, acct, hasAcct, reqs, credits)
 	}
 	for _, r := range dailyRoutedMedia {
 		day, err := asString(r["day"], "daily.day")
 		if err != nil {
 			return nil, nil, err
 		}
-		acct, err := asString(r["account_id"], "daily.account_id")
+		acct, hasAcct, err := asNullableString(r["account_id"], "daily.account_id")
 		if err != nil {
 			return nil, nil, err
 		}
@@ -669,7 +678,7 @@ func mergeSalesSpend(
 		if err != nil {
 			return nil, nil, err
 		}
-		addDaily(day, acct, reqs, credits)
+		addDaily(day, acct, hasAcct, reqs, credits)
 	}
 
 	hourlyKeys := make([]hourlyKey, 0, len(hourly))

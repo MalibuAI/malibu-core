@@ -614,7 +614,7 @@ class FileFormTest(unittest.TestCase):
         self.assertEqual(ctc.check_pinned_inputs(BASE["readme"], dockerfiles, buildkit), [])
         stale = BASE["readme"].replace("@sha256:baf6138e…", "@sha256:00000000…")
         self.assertIn("Pinned inputs", ctc.check_pinned_inputs(stale, dockerfiles, buildkit)[0])
-        bumped = [d.replace("golang:1.26.11-bookworm@sha256:ea47ee45", "golang:1.26.12-bookworm@sha256:11111111") for d in dockerfiles]
+        bumped = [d.replace("golang:1.26.12-bookworm@sha256:d82c8c8d", "golang:1.26.13-bookworm@sha256:11111111") for d in dockerfiles]
         self.assertIn("Pinned inputs", ctc.check_pinned_inputs(BASE["readme"], bumped, buildkit)[0])
 
     def test_print_expected_canonical_compose(self) -> None:

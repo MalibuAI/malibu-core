@@ -1,6 +1,6 @@
 module github.com/augstar/macprovider-ss58
 
-go 1.26.11
+go 1.26.12
 
 require (
 	github.com/gtank/merlin v0.1.1

@@ -27,7 +27,7 @@ and [Known limits](#known-limits).
 
 Pinned inputs:
 
-- `golang:1.26.11-bookworm@sha256:ea47ee45…`
+- `golang:1.26.12-bookworm@sha256:d82c8c8d…`
 - `gcr.io/distroless/static-debian12:nonroot@sha256:afa5c872…`
 - `caddy:2.11.9-alpine@sha256:fc9cbc10…` (linux/amd64 manifest)
 - `registry.k8s.io/pause:3.10.1@sha256:e5b941ef…` (linux/amd64 manifest)

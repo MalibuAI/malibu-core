@@ -6100,9 +6100,8 @@ func refundClaimedWalletAdmissionsTx(ctx context.Context, tx *immediateTx, accou
 	return nil
 }
 
-func refundStaleWalletSessionClaimsTx(ctx context.Context, q execer, before, refundedAt time.Time) (int64, error) {
-	whenText := encodeTime(refundedAt.UTC())
-	res, err := q.ExecContext(ctx, `
+// Args: settled_at, claim cutoff.
+const refundStaleWalletClaimsSQL = `
 		UPDATE wallet_session_reservations
 		SET status = 'refunded', settled_tokens = 0, settled_at = ?
 		WHERE status = 'active'
@@ -6113,7 +6112,27 @@ func refundStaleWalletSessionClaimsTx(ctx context.Context, q execer, before, ref
 					AND r.request_id = wallet_session_reservations.request_id
 					AND r.state = 'claimed'
 					AND r.updated_at < ?
-			)`,
+			)`
+
+// It starts from the stale claims, not from every active hold.
+// Args: settled_at, claim cutoff, refund settled_at.
+const refundStaleWalletClaimQuotaSQL = `
+		UPDATE quota_reservations
+		SET status = 'refunded', settled_tokens = 0, settled_at = ?, settlement_hold = 0
+		WHERE status = 'active'
+			AND (account_id, request_id) IN (
+				SELECT sr.account_id, sr.request_id
+				FROM wallet_session_replays r
+				JOIN wallet_session_reservations sr ON sr.session_id = r.session_id AND sr.request_id = r.request_id
+				WHERE r.state = 'claimed'
+					AND r.updated_at < ?
+					AND sr.status = 'refunded'
+					AND sr.settled_at = ?
+			)`
+
+func refundStaleWalletSessionClaimsTx(ctx context.Context, q execer, before, refundedAt time.Time) (int64, error) {
+	whenText := encodeTime(refundedAt.UTC())
+	res, err := q.ExecContext(ctx, refundStaleWalletClaimsSQL,
 		whenText, encodeTime(before.UTC()))
 	if err != nil {
 		return 0, err
@@ -6125,22 +6144,8 @@ func refundStaleWalletSessionClaimsTx(ctx context.Context, q execer, before, ref
 	if refunded == 0 {
 		return 0, nil
 	}
-	if _, err := q.ExecContext(ctx, `
-		UPDATE quota_reservations
-		SET status = 'refunded', settled_tokens = 0, settled_at = ?, settlement_hold = 0
-		WHERE status = 'active'
-			AND EXISTS (
-				SELECT 1
-				FROM wallet_session_reservations sr
-				JOIN wallet_session_replays r ON r.session_id = sr.session_id AND r.request_id = sr.request_id
-				WHERE sr.account_id = quota_reservations.account_id
-					AND sr.request_id = quota_reservations.request_id
-					AND sr.status = 'refunded'
-					AND sr.settled_at = ?
-					AND r.state = 'claimed'
-					AND r.updated_at < ?
-			)`,
-		whenText, whenText, encodeTime(before.UTC())); err != nil {
+	if _, err := q.ExecContext(ctx, refundStaleWalletClaimQuotaSQL,
+		whenText, encodeTime(before.UTC()), whenText); err != nil {
 		return 0, err
 	}
 	if _, err := q.ExecContext(ctx, `

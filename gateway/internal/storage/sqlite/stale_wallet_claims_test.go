@@ -22,6 +22,21 @@ func TestStaleWalletClaimProbeUsesTheStateIndex(t *testing.T) {
 	}
 }
 
+// Neither refund statement reads a whole table: one starts from the active
+// rows, the other from the stale claims.
+func TestStaleWalletClaimRefundPlans(t *testing.T) {
+	store := newTestStore(t)
+	at := encodeTime(fixedTime())
+	plan := explainPlan(t, store, refundStaleWalletClaimsSQL, at, at)
+	if !strings.Contains(plan, "INDEX idx_wallet_reservations_active") {
+		t.Fatalf("claim refund does not use the active index: %s", plan)
+	}
+	plan = explainPlan(t, store, refundStaleWalletClaimQuotaSQL, at, at, at)
+	if !strings.Contains(plan, "(account_id=? AND request_id=?)") || !strings.Contains(plan, "idx_wallet_replays_state (state=? AND updated_at<?)") || strings.Contains(plan, "SCAN quota") {
+		t.Fatalf("hold refund does not start from the stale claims: %s", plan)
+	}
+}
+
 // With no stale claim the pass takes no write lock, so another connection's
 // open write transaction does not delay it.
 func TestStaleWalletClaimPassWithoutClaimsTakesNoWriteLock(t *testing.T) {

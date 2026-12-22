@@ -13,7 +13,7 @@ import (
 	"github.com/augstar/macprovider-coordinator/internal/config"
 )
 
-// Unlimited Plan: a flat monthly fee per seat (1 or 2 agents; 2 concurrent
+// Unlimited Plan: a flat monthly fee per seat (1 to 5 agents; 2 concurrent
 // request slots per seat) for unmetered use of one routed model. Every limit
 // scales with the seat count. Unlike the deposit plans in plans.go, the fee is consumed: it is
 // recorded in the append-only plan_fee_charges ledger. Balance-funded rows are
@@ -34,7 +34,7 @@ CREATE TABLE IF NOT EXISTS plan_fee_charges (
     event_type TEXT NOT NULL CHECK(event_type IN ('subscribe','renew')),
     model TEXT NOT NULL,
     price_credits INTEGER NOT NULL CHECK(price_credits > 0),
-    agents INTEGER NOT NULL DEFAULT 1 CHECK(agents IN (1,2)),
+    agents INTEGER NOT NULL DEFAULT 1 CHECK(agents BETWEEN 1 AND 5),
     funding TEXT NOT NULL DEFAULT 'balance' CHECK(funding IN ('balance','stripe_subscription')),
     period_start_ms INTEGER NOT NULL CHECK(period_start_ms > 0),
     period_end_ms INTEGER NOT NULL CHECK(period_end_ms > period_start_ms),
@@ -123,7 +123,7 @@ CREATE TABLE IF NOT EXISTS unlimited_subscriptions (
     stripe_subscription_id TEXT NOT NULL UNIQUE,
     stripe_customer_id TEXT NOT NULL DEFAULT '',
     mode TEXT NOT NULL CHECK(mode IN ('trial','monthly','annual')),
-    agents INTEGER NOT NULL CHECK(agents IN (1,2)),
+    agents INTEGER NOT NULL CHECK(agents BETWEEN 1 AND 5),
     status TEXT NOT NULL CHECK(status IN ('incomplete','trialing','active','past_due','canceled','unpaid','paused')),
     trial_end_ms INTEGER NOT NULL DEFAULT 0,
     current_period_start_ms INTEGER NOT NULL DEFAULT 0,
@@ -194,7 +194,10 @@ const (
 	// period with n agents costs n times this.
 	UnlimitedPriceCredits int64 = 29_000_000
 	// UnlimitedMaxAgents is the most seats one subscription can have.
-	UnlimitedMaxAgents = 2
+	UnlimitedMaxAgents = 5
+	// unlimitedLegacyMaxAgents is the seat ceiling enforced by contract-18 and
+	// earlier binaries; writing agents above it records compat floor 19.
+	unlimitedLegacyMaxAgents = 2
 	// UnlimitedSlotsPerSeat is the number of concurrent streams included per seat.
 	UnlimitedSlotsPerSeat = 2
 	// UnlimitedMaxConcurrentSlots is the largest per-account in-flight limit
@@ -456,7 +459,7 @@ func (s *Store) ensureUnlimitedPlanTables(ctx context.Context) error {
 				return err
 			}
 			if !exists {
-				if _, err := conn.ExecContext(ctx, `ALTER TABLE plan_fee_charges ADD COLUMN agents INTEGER NOT NULL DEFAULT 1 CHECK(agents IN (1,2))`); err != nil {
+				if _, err := conn.ExecContext(ctx, `ALTER TABLE plan_fee_charges ADD COLUMN agents INTEGER NOT NULL DEFAULT 1 CHECK(agents BETWEEN 1 AND 5)`); err != nil {
 					return fmt.Errorf("unlimited plan: migrate plan_fee_charges.agents: %w", err)
 				}
 			}
@@ -464,6 +467,9 @@ func (s *Store) ensureUnlimitedPlanTables(ctx context.Context) error {
 		}); err != nil {
 			return err
 		}
+	}
+	if err := s.ensureUnlimitedAgentsCheck(ctx); err != nil {
+		return err
 	}
 	if err := s.ensureUnlimitedPaceColumns(ctx); err != nil {
 		return err
@@ -478,6 +484,22 @@ func (s *Store) ensureUnlimitedPlanTables(ctx context.Context) error {
 		return err
 	}
 	return s.ensurePromoCodeTables(ctx)
+}
+
+const (
+	unlimitedAgentsCheckV1 = "CHECK(agents IN (1,2))"
+	unlimitedAgentsCheckV2 = "CHECK(agents BETWEEN 1 AND 5)"
+)
+
+// ensureUnlimitedAgentsCheck widens the legacy CHECK(agents IN (1,2))
+// constraints on plan_fee_charges and unlimited_subscriptions to
+// CHECK(agents BETWEEN 1 AND 5) without bumping billing_compat_floor at startup, so
+// rollback to contract 18 stays safe until a row with agents > 2 is written.
+func (s *Store) ensureUnlimitedAgentsCheck(ctx context.Context) error {
+	return s.widenSchemaChecks(ctx, []schemaCheckWidening{
+		{table: "plan_fee_charges", from: unlimitedAgentsCheckV1, to: unlimitedAgentsCheckV2},
+		{table: "unlimited_subscriptions", from: unlimitedAgentsCheckV1, to: unlimitedAgentsCheckV2},
+	}, 0)
 }
 
 // ensureUnlimitedSubscriptionTelemetryColumns adds cancel timestamp columns
@@ -2052,13 +2074,6 @@ SELECT agents FROM plan_fee_charges
 			return ErrPlanInsufficientDeposit
 		}
 		model := unlimitedCoveredModel(cfg)
-		// A contract-11 binary ignores agents > 1 and custom unlimited_plan.model
-		// values, so record floor 12 lazily once either contract-12 feature is sold.
-		if agents > 1 || NormalizeModelKey(model) != NormalizeModelKey(UnlimitedModel) {
-			if err := recordBillingCompatFloorExec(ctx, conn, billingCompatContractUnlimitedAgents); err != nil {
-				return fmt.Errorf("unlimited plan: record billing compat floor: %w", err)
-			}
-		}
 		if err := resetUnlimitedTrialCarryoverTx(ctx, conn, accountID, startMs, nowMs); err != nil {
 			return err
 		}
@@ -2068,6 +2083,16 @@ VALUES (?, 'unlimited', ?, ?, ?, ?, ?, ?, ?, ?)`,
 			accountID, eventType, model, price, agents, startMs, endMs, idempotencyKey,
 			nowUTC.Format(time.RFC3339Nano)); err != nil {
 			return fmt.Errorf("unlimited plan: insert fee charge: %w", err)
+		}
+		// Monotonic MAX floor (19 > 12): recorded after insert succeeds in this tx.
+		if agents > unlimitedLegacyMaxAgents {
+			if err := recordBillingCompatFloorExec(ctx, conn, billingCompatContractUnlimitedMultiSeat); err != nil {
+				return fmt.Errorf("unlimited plan: record billing compat floor: %w", err)
+			}
+		} else if agents > 1 || NormalizeModelKey(model) != NormalizeModelKey(UnlimitedModel) {
+			if err := recordBillingCompatFloorExec(ctx, conn, billingCompatContractUnlimitedAgents); err != nil {
+				return fmt.Errorf("unlimited plan: record billing compat floor: %w", err)
+			}
 		}
 		// Consume any crypto headroom matched to this spend so card-funded fees
 		// cannot inflate seller-eligible crypto headroom.

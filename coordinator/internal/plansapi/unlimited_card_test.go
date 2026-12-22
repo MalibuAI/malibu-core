@@ -106,7 +106,7 @@ func TestUnlimitedCardRoutes(t *testing.T) {
 	for body, want := range map[string]string{
 		`{"mode":"weekly"}`:                                     "invalid_mode",
 		`{"mode":"trial","seats":2}`:                            "invalid_seats",
-		`{"mode":"monthly","seats":3}`:                          "invalid_seats",
+		`{"mode":"monthly","seats":6}`:                          "invalid_seats",
 		`{"mode":"monthly","src":"a b"}`:                        "invalid_attribution",
 		`{"mode":"monthly","success_url":"https://evil.com/"}`:  "invalid_redirect_url",
 		`{"mode":"monthly","cancel_url":"http://malibu.tech/"}`: "invalid_redirect_url",
@@ -174,8 +174,8 @@ func TestUnlimitedCardRoutes(t *testing.T) {
 	if rec := do(http.MethodPost, "unlimited/activate", `{"seats":1}`); rec.Code != http.StatusPaymentRequired {
 		t.Fatalf("activate without balance %d %s", rec.Code, rec.Body)
 	}
-	if rec := do(http.MethodPost, "unlimited/activate", `{"seats":5}`); rec.Code != 400 {
-		t.Fatalf("activate seats 5 %d", rec.Code)
+	if rec := do(http.MethodPost, "unlimited/activate", `{"seats":6}`); rec.Code != 400 {
+		t.Fatalf("activate seats 6 %d", rec.Code)
 	}
 
 	// No card service: 503.

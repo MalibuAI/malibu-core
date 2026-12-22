@@ -320,7 +320,11 @@ func (s *Store) MintUnlimitedSeatInvoice(ctx context.Context, in UnlimitedInvoic
 		if grant && int64(len(periods)) > in.AmountCents*10_000 {
 			grant = false
 		}
-		if err := recordBillingCompatFloorExec(ctx, conn, billingCompatContractUnlimitedSubscriptions); err != nil {
+		compatContract := int64(billingCompatContractUnlimitedSubscriptions)
+		if grant && in.Agents > unlimitedLegacyMaxAgents {
+			compatContract = billingCompatContractUnlimitedMultiSeat
+		}
+		if err := recordBillingCompatFloorExec(ctx, conn, compatContract); err != nil {
 			return uErr("seat compat", err)
 		}
 		if !grant {

@@ -112,6 +112,55 @@ func (sr *sellerRouting) enqueue(op func()) {
 	sr.mu.Unlock()
 }
 
+// flush waits until all operations enqueued before this call have completed
+// (or ctx expires). Safe to call on a nil receiver.
+func (sr *sellerRouting) flush(ctx context.Context) error {
+	if sr == nil {
+		return nil
+	}
+	sr.mu.Lock()
+	if sr.stopped || sr.ops == nil {
+		done := sr.done
+		sr.mu.Unlock()
+		if done != nil {
+			select {
+			case <-done:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		// Wait for any inline late write started after sr.stopped was set.
+		sr.lateMu.Lock()
+		sr.lateMu.Unlock()
+		return nil
+	}
+	done := make(chan struct{})
+	barrier := func() { close(done) }
+	select {
+	case sr.ops <- barrier:
+		sr.mu.Unlock()
+	case <-ctx.Done():
+		sr.mu.Unlock()
+		return ctx.Err()
+	}
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// FlushSellerRouting waits for any queued seller order-book writes on the
+// currently configured seller routing instance to drain (even when the
+// seller_marketplace_off kill switch is active).
+func (s *Server) FlushSellerRouting(ctx context.Context) error {
+	if s == nil || s.routerBackend == nil {
+		return nil
+	}
+	return s.routerBackend.sellerMarketplace().flush(ctx)
+}
+
 // noteNonStreamTimeout reports whether the offer hit the strike limit.
 func (sr *sellerRouting) noteNonStreamTimeout(offerID string, timedOut bool) bool {
 	sr.mu.Lock()
@@ -220,8 +269,61 @@ type sellerServed struct {
 	text   int64 // delivered text bytes; caps seller-reported completion
 }
 
-// sellerTextBytes sums the text of normalized chat JSON (message or delta).
-func sellerTextBytes(raw []byte) (n int64) {
+// promptTokenUseBoundCloseWeights is used only for Unlimited UseBound close
+// estimates (leaving prompt_token_estimate.go byte-for-byte synced with the
+// coordinator copy): digits and mixed alnum runs price at 1.0 tok/char with
+// higher ASCII/multi-byte weights.
+var promptTokenUseBoundCloseWeights = promptTokenClassWeights{
+	letterDivisorMilli:     4000,
+	longLetterRun:          16,
+	longLetterDivisorMilli: 2500,
+	mixedAlnumChar:         1000,
+	digit:                  1000,
+	space:                  150,
+	lineBreak:              750,
+	otherASCII:             900,
+	twoByteRune:            500,
+	threeByteRune:          1000,
+	fourByteRune:           2000,
+}
+
+// promptTokenClassJSONMilli returns the class-weighted token estimate in
+// milli-tokens for the JSON body's decoded text, and false when the body is
+// not valid JSON.
+func promptTokenClassJSONMilli(raw []byte, w promptTokenClassWeights) (int64, bool) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var milli int64
+	for {
+		tok, err := dec.Token()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return 0, false
+		}
+		switch v := tok.(type) {
+		case string:
+			milli += promptTokenClassTextMilli(v, w)
+		case json.Number:
+			milli += promptTokenClassTextMilli(string(v), w)
+		case bool:
+			if v {
+				milli += promptTokenClassTextMilli("true", w)
+			} else {
+				milli += promptTokenClassTextMilli("false", w)
+			}
+		case nil:
+			milli += promptTokenClassTextMilli("null", w)
+		}
+	}
+	return milli, true
+}
+
+// routedTextMetrics sums the text bytes and class-weighted milli-tokens of
+// normalized chat JSON (message or delta), including structured tool calls,
+// thinking_blocks, and reasoning_details.
+func routedTextMetrics(raw []byte) (textBytes int64, tokenMilli int64) {
 	var v struct {
 		Choices []struct{ Message, Delta map[string]any }
 	}
@@ -230,14 +332,29 @@ func sellerTextBytes(raw []byte) (n int64) {
 		for _, m := range []map[string]any{c.Message, c.Delta} {
 			for k, x := range m {
 				if s, ok := x.(string); ok && k != "role" {
-					n += int64(len(s))
-				} else if k == "tool_calls" {
-					b, _ := json.Marshal(x)
-					n += int64(len(b))
+					textBytes += int64(len(s))
+					tokenMilli += promptTokenClassTextMilli(s, promptTokenUseBoundCloseWeights)
+				} else if k == "tool_calls" || k == "thinking_blocks" || k == "reasoning_details" {
+					b, err := json.Marshal(x)
+					if err != nil || len(b) == 0 || bytes.Equal(b, []byte("null")) || bytes.Equal(b, []byte("[]")) {
+						continue
+					}
+					textBytes += int64(len(b))
+					if m, ok := promptTokenClassJSONMilli(b, promptTokenUseBoundCloseWeights); ok {
+						tokenMilli += m
+					} else {
+						tokenMilli += promptTokenClassTextMilli(string(b), promptTokenUseBoundCloseWeights)
+					}
 				}
 			}
 		}
 	}
+	return textBytes, tokenMilli
+}
+
+// sellerTextBytes sums the text of normalized chat JSON (message or delta).
+func sellerTextBytes(raw []byte) int64 {
+	n, _ := routedTextMetrics(raw)
 	return n
 }
 

@@ -312,4 +312,19 @@ func TestGatewayUnlimitedCheckoutForwardsBuyerUserAgent(t *testing.T) {
 	if cleaned := truncateUTF8Bytes("ok\xff\xfe!", 512); cleaned != "ok!" {
 		t.Fatalf("truncateUTF8Bytes invalid UTF-8 = %q, want %q", cleaned, "ok!")
 	}
+	// Verify multibyte-only inputs smaller than one rune return empty safely.
+	for _, tc := range []struct {
+		in   string
+		max  int
+		want string
+	}{
+		{"é", 1, ""},
+		{"🎉", 3, ""},
+		{"🎉", 4, "🎉"},
+		{"ab", 0, ""},
+	} {
+		if got := truncateUTF8Bytes(tc.in, tc.max); got != tc.want {
+			t.Fatalf("truncateUTF8Bytes(%q, %d) = %q, want %q", tc.in, tc.max, got, tc.want)
+		}
+	}
 }

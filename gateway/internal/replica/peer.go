@@ -151,10 +151,12 @@ func (p *PeerIdentity) ServerTLS() *tls.Config {
 
 // ClientTLS is the follower side. Chain verification is replaced by the key
 // pin in VerifyPeerCertificate (the certificate is self-signed by design).
+// ServerName is intentionally left empty so Go's http.Transport sends the
+// target URL hostname as TLS SNI for L4 SNI passthrough proxies; verifyPeer
+// still enforces the pinned Ed25519 key and PeerServerName inside the cert.
 func (p *PeerIdentity) ClientTLS() *tls.Config {
 	return &tls.Config{
 		MinVersion:            tls.VersionTLS13,
-		ServerName:            PeerServerName,
 		Certificates:          []tls.Certificate{p.cert},
 		InsecureSkipVerify:    true, //nolint:gosec // replaced by the exact key pin in verifyPeer
 		VerifyPeerCertificate: p.verifyPeer,
@@ -192,6 +194,8 @@ func statusCode(err error) string {
 		return "resting"
 	case errors.Is(err, ErrEmptySource):
 		return "empty"
+	case errors.Is(err, ErrNeedFullSync):
+		return "need-full-sync"
 	}
 	return ""
 }
@@ -236,13 +240,26 @@ func (s *stallWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
+// PeerStatus reports the primary's live handoff/fence state over the peer
+// channel so a standby running -sync-final can verify the primary is quiet.
+type PeerStatus struct {
+	Fenced         bool              `json:"fenced"`
+	InFlight       int               `json:"in_flight"`
+	JournalPending int64             `json:"journal_pending"`
+	Generations    map[string]string `json:"generations,omitempty"`
+}
+
 // DatabasesManifest is returned by GET /peer/v1/databases so a standby can
 // distinguish a config mismatch from a database the primary failed to open.
 type DatabasesManifest struct {
-	Version      int      `json:"v"`
-	Databases    []string `json:"databases"`
-	Configured   []string `json:"configured"`
-	CertsEnabled bool     `json:"certs_enabled"`
+	Version        int               `json:"v"`
+	Databases      []string          `json:"databases"`
+	Configured     []string          `json:"configured"`
+	CertsEnabled   bool              `json:"certs_enabled"`
+	Fenced         bool              `json:"fenced"`
+	InFlight       int               `json:"in_flight"`
+	JournalPending int64             `json:"journal_pending"`
+	Generations    map[string]string `json:"generations,omitempty"`
 }
 
 // HandlerOptions configures optional peer endpoints served alongside sync.
@@ -253,6 +270,9 @@ type HandlerOptions struct {
 	// CaddyDataDir, when non-empty, enables GET /peer/v1/certs for C1
 	// in-TEE ACME certificate replication.
 	CaddyDataDir string
+	// StatusFunc, when non-nil, populates live fence/drain status fields on
+	// GET /peer/v1/databases.
+	StatusFunc func() PeerStatus
 }
 
 // FetchDatabasesManifest queries GET /peer/v1/databases over the peer client.
@@ -311,12 +331,22 @@ func Handler(sources map[string]*Source, opts ...HandlerOptions) http.Handler {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Cache-Control", "no-store")
-		_ = json.NewEncoder(w).Encode(DatabasesManifest{
+		m := DatabasesManifest{
 			Version:      ProtocolVersion,
 			Databases:    serving,
 			Configured:   configured,
 			CertsEnabled: certsDir != "",
-		})
+		}
+		if opt.StatusFunc != nil {
+			st := opt.StatusFunc()
+			m.Fenced = st.Fenced
+			m.InFlight = st.InFlight
+			m.JournalPending = st.JournalPending
+			if len(st.Generations) > 0 {
+				m.Generations = st.Generations
+			}
+		}
+		_ = json.NewEncoder(w).Encode(m)
 	})
 	mux.HandleFunc("GET /peer/v1/certs", func(w http.ResponseWriter, r *http.Request) {
 		if r.TLS == nil || len(r.TLS.PeerCertificates) == 0 {
@@ -375,12 +405,15 @@ func Handler(sources map[string]*Source, opts ...HandlerOptions) http.Handler {
 		defer cancel()
 		sw := &stallWriter{w: w, rc: http.NewResponseController(w)}
 		began := time.Now()
-		err = src.Serve(ctx, sw, req.BlockPages, theirs)
+		err = src.ServeWithRequest(ctx, sw, req, theirs)
 		if d := time.Since(began); d > 10*time.Second {
 			slog.Info("replica slow pass", "db", r.PathValue("name"), "duration_ms", d.Milliseconds(), "error", err)
 		}
 		switch {
 		case err == nil:
+		case !sw.started && errors.Is(err, ErrNeedFullSync):
+			w.Header().Set(StatusHeader, statusCode(err))
+			http.Error(w, err.Error(), http.StatusConflict)
 		case !sw.started && (errors.Is(err, ErrSourceBusy) || errors.Is(err, ErrEmptySource) || errors.Is(err, ErrCoolingDown)):
 			w.Header().Set(StatusHeader, statusCode(err))
 			http.Error(w, err.Error(), http.StatusServiceUnavailable)

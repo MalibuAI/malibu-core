@@ -51,6 +51,10 @@ func main() {
 	journalStatus := flag.String("journal-status", "", "read-only: print unsealed/quarantined settlement-journal counts for a journal dir; exit 0 only when both are 0, else 3")
 	importDB := flag.Bool("import-db", false, "TEE one-shot: import an encrypted gateway.db into storage.db_path from DB_IMPORT_* env, then exit")
 	peerKeyInit := flag.Bool("peer-key-init", false, "TEE one-shot: derive the peer replication key seed from the dstack socket into MACPROVIDER_PEER_KEY_OUT, then exit")
+	promoteMode := flag.Bool("promote", false, "operator: promote verified standby replica database copies to primary identities and exit")
+	promoteDryRun := flag.Bool("promote-dry-run", false, "operator: run all -promote checks without modifying any files and exit")
+	promoteMinGen := flag.Uint64("promote-min-generation", 0, "optional minimum replication generation for -promote")
+	syncFinal := flag.Bool("sync-final", false, "standby one-shot: require fenced+drained primary, run one final verified sync pass for all DBs and certs, then exit")
 	importMaxBytes := flag.Int64("import-max-bytes", dbimport.DefaultMaxCiphertextBytes, "maximum ciphertext size for -import-db")
 	importTimeout := flag.Duration("import-timeout", dbimport.DefaultDownloadTimeout, "overall download timeout for -import-db")
 	flag.Parse()
@@ -63,15 +67,20 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	if *journalStatus != "" || *exportDB != "" || *exportOut != "" || *exportTmp != "" || *importDB || *peerKeyInit {
+	if *promoteMinGen > 0 && !*promoteMode && !*promoteDryRun {
+		fmt.Fprintln(os.Stderr, "-promote-min-generation requires -promote or -promote-dry-run")
+		stop()
+		os.Exit(exitFailed)
+	}
+	if *journalStatus != "" || *exportDB != "" || *exportOut != "" || *exportTmp != "" || *importDB || *peerKeyInit || *promoteMode || *promoteDryRun || *syncFinal {
 		modes := 0
-		for _, on := range []bool{*journalStatus != "", *exportDB != "" || *exportOut != "" || *exportTmp != "", *importDB, *peerKeyInit} {
+		for _, on := range []bool{*journalStatus != "", *exportDB != "" || *exportOut != "" || *exportTmp != "", *importDB, *peerKeyInit, *promoteMode || *promoteDryRun, *syncFinal} {
 			if on {
 				modes++
 			}
 		}
 		if modes != 1 {
-			fmt.Fprintln(os.Stderr, "-journal-status, -export-db/-export-out, -import-db and -peer-key-init are mutually exclusive")
+			fmt.Fprintln(os.Stderr, "-journal-status, -export-db/-export-out, -import-db, -peer-key-init, -promote/-promote-dry-run and -sync-final are mutually exclusive")
 			stop()
 			os.Exit(exitFailed)
 		}
@@ -83,6 +92,10 @@ func main() {
 			code = runImportDB(ctx, *configPath, os.Getenv, *importMaxBytes, *importTimeout, os.Stdout, os.Stderr)
 		case *peerKeyInit:
 			code = runPeerKeyInit(ctx, os.Getenv, nil, os.Stdout, os.Stderr)
+		case *promoteMode || *promoteDryRun:
+			code = runPromote(ctx, *configPath, os.Getenv, *promoteDryRun, *promoteMinGen, os.Stdout, os.Stderr)
+		case *syncFinal:
+			code = runSyncFinal(ctx, *configPath, os.Getenv, os.Stdout, os.Stderr)
 		default:
 			// SIGHUP too (a dropped operator session): the deferred
 			// removal of the plaintext snapshot must still run.
@@ -205,6 +218,9 @@ func main() {
 		}
 	}()
 	if repl.Role == rolePrimary && !*checkOnly {
+		if err := store.SetWALAutoCheckpoint(ctx, primaryWALAutoCheckpointPages); err != nil {
+			slog.Warn("replication primary: set wal_autocheckpoint failed; continuing with default", "error", err)
+		}
 		src, err := startSource("gateway", replDBs["gateway"])
 		if err != nil {
 			slog.Error("replication primary: start failed", "error", err)
@@ -265,10 +281,6 @@ func main() {
 	if *checkOnly {
 		return
 	}
-	go runReservationReaper(ctx, store, time.Duration(cfg.Quotas.ReaperIntervalHours)*time.Hour)
-	go runOAuthStatePruner(ctx, store, time.Minute)
-	go runSupportVisitorPruner(ctx, store, cfg.Support, time.Hour)
-	go runTableRetention(ctx, store, cfg.Storage.Retention)
 
 	// Parsed once; the coordinator client and the router's routed-billing
 	// client share it. A bad certificate stops the gateway here.
@@ -287,11 +299,33 @@ func main() {
 		router.WithGoogleOAuthProvider(googleOAuth),
 	}
 	if repl.Role == rolePrimary {
-		routerOpts = append(routerOpts, router.WithReplicationMetrics(func() string {
-			return primaryReplicationMetrics(replSources)
-		}))
+		routerOpts = append(routerOpts,
+			router.WithReplicationMetrics(func() string {
+				return primaryReplicationMetrics(replSources)
+			}),
+			router.WithReplicationFence(router.ReplicationFenceHooks{
+				Role: rolePrimary,
+				SetFenced: func(fenced bool) {
+					for _, src := range replSources {
+						src.SetFenced(fenced)
+					}
+				},
+				Generations: func() map[string]string {
+					out := make(map[string]string, len(replSources))
+					for name, src := range replSources {
+						out[name] = src.Identity().String()
+					}
+					return out
+				},
+			}),
+		)
 	}
 	gatewayRouter := newGatewayRouter(cfg, store, readStore, oauth, coordinatorClient, settlementJournal, routerOpts...)
+	bgGuard := gatewayRouter.EnterBackgroundWriter
+	go runReservationReaper(ctx, store, time.Duration(cfg.Quotas.ReaperIntervalHours)*time.Hour, bgGuard)
+	go runOAuthStatePruner(ctx, store, time.Minute, bgGuard)
+	go runSupportVisitorPruner(ctx, store, cfg.Support, time.Hour, bgGuard)
+	go runTableRetention(ctx, store, cfg.Storage.Retention, bgGuard)
 	// SPEC-056: the seller marketplace starts only when enabled and its
 	// startup checks pass; a failed check leaves it off (fail closed) and
 	// the rest of the gateway serves.
@@ -353,6 +387,7 @@ func main() {
 			time.Duration(cfg.Settlement.JournalRecoveryIntervalSeconds)*time.Second,
 			cfg.Settlement.JournalRecoveryBatchLimit,
 			settlementJournalRecoveryTimeout,
+			bgGuard,
 		)
 	}
 	if cfg.Settlement.ReconcileEnabled {
@@ -360,6 +395,7 @@ func main() {
 			time.Duration(cfg.Settlement.ReconcileIntervalSeconds)*time.Second,
 			cfg.Settlement.ReconcileBatchLimit,
 			time.Duration(cfg.Settlement.ReconcileRequestTimeoutSeconds)*time.Second,
+			bgGuard,
 		)
 	}
 	// #2268: after journal recovery and before the listener, so this process
@@ -380,7 +416,7 @@ func main() {
 		now:            time.Now,
 	}
 	sweeper.sweepDeadPeers(ctx)
-	go runPeerSweeper(ctx, sweeper, time.Duration(cfg.Settlement.JournalRecoveryIntervalSeconds)*time.Second)
+	go runPeerSweeper(ctx, sweeper, time.Duration(cfg.Settlement.JournalRecoveryIntervalSeconds)*time.Second, bgGuard)
 	// SPEC-006-R033: advance open video jobs (this gateway's and, once their
 	// lease lapses, a stopped peer's) until shutdown.
 	go gatewayRouter.RunVideoPoller(ctx)
@@ -394,7 +430,7 @@ func main() {
 	// journal recovery and the dead-peer sweep, so a journaled settlement
 	// lands before its hold can be aged out.
 	go runStaleSettlementHoldAgeOut(ctx, gatewayRouter, time.Duration(cfg.Quotas.ReaperIntervalHours)*time.Hour,
-		time.Duration(cfg.Quotas.StaleSettlementHoldGraceHours)*time.Hour)
+		time.Duration(cfg.Quotas.StaleSettlementHoldGraceHours)*time.Hour, bgGuard)
 	if cfg.RouterBackend.Enabled && cfg.RouterBackend.SnapshotPath != "" {
 		st, err := gatewayRouter.ReloadRouterBackendSnapshot(false)
 		if err != nil {
@@ -427,7 +463,24 @@ func main() {
 		go gatewayRouter.RunRuntimePolicyPoller(ctx)
 	}
 	if repl.Role == rolePrimary {
-		peerServer, err := startPeerServer(repl, replSources, sortedMapKeys(replDBs)...)
+		statusFn := func() replica.PeerStatus {
+			unsealed, quarantined, malformed, tornTails, err := gatewayRouter.JournalStatus()
+			pending := unsealed + quarantined + malformed + tornTails
+			if err != nil {
+				pending = -1
+			}
+			gens := make(map[string]string, len(replSources))
+			for name, src := range replSources {
+				gens[name] = src.Identity().String()
+			}
+			return replica.PeerStatus{
+				Fenced:         gatewayRouter.ReplicationFenceDrained(),
+				InFlight:       gatewayRouter.InFlightBuyerRequests() + gatewayRouter.BackgroundWritersInFlight(),
+				JournalPending: pending,
+				Generations:    gens,
+			}
+		}
+		peerServer, err := startPeerServerWithStatus(repl, replSources, statusFn, sortedMapKeys(replDBs)...)
 		if err != nil {
 			slog.Error("replication primary: start peer listener failed", "error", err)
 			exitCode = 1
@@ -725,7 +778,7 @@ type settlementJournalRecoverer interface {
 // coordinator for reservations that are still held, while this pass only
 // re-drives locally journaled effects — different failure modes, different
 // cadence, and folding them together would make one stall the other.
-func runSettlementJournalRecovery(ctx context.Context, recoverer settlementJournalRecoverer, interval time.Duration, limit int, requestTimeout time.Duration) {
+func runSettlementJournalRecovery(ctx context.Context, recoverer settlementJournalRecoverer, interval time.Duration, limit int, requestTimeout time.Duration, guard ...func() (func(), bool)) {
 	if interval <= 0 {
 		interval = 30 * time.Second
 	}
@@ -735,7 +788,18 @@ func runSettlementJournalRecovery(ctx context.Context, recoverer settlementJourn
 	if requestTimeout <= 0 {
 		requestTimeout = settlementJournalRecoveryTimeout
 	}
+	var enter func() (func(), bool)
+	if len(guard) > 0 {
+		enter = guard[0]
+	}
 	recoverPass := func() {
+		if enter != nil {
+			leave, ok := enter()
+			if !ok {
+				return
+			}
+			defer leave()
+		}
 		runCtx, cancel := context.WithTimeout(ctx, requestTimeout)
 		defer cancel()
 		summary, err := recoverer.RecoverSettlementJournal(runCtx, limit)
@@ -775,7 +839,7 @@ type settlementReconciler interface {
 	CatchUpSettlementHolds(context.Context, int) (router.SettlementReconcileSummary, error)
 }
 
-func runSettlementReconciler(ctx context.Context, reconciler settlementReconciler, interval time.Duration, limit int, requestTimeout time.Duration) {
+func runSettlementReconciler(ctx context.Context, reconciler settlementReconciler, interval time.Duration, limit int, requestTimeout time.Duration, guard ...func() (func(), bool)) {
 	if interval <= 0 {
 		interval = 30 * time.Second
 	}
@@ -784,6 +848,10 @@ func runSettlementReconciler(ctx context.Context, reconciler settlementReconcile
 	}
 	if requestTimeout <= 0 {
 		requestTimeout = 10 * time.Second
+	}
+	var enter func() (func(), bool)
+	if len(guard) > 0 {
+		enter = guard[0]
 	}
 	logSummary := func(summary router.SettlementReconcileSummary) {
 		if summary.Scanned > 0 || summary.Errors > 0 {
@@ -803,6 +871,13 @@ func runSettlementReconciler(ctx context.Context, reconciler settlementReconcile
 		}
 	}
 	startupCatchup := func() {
+		if enter != nil {
+			leave, ok := enter()
+			if !ok {
+				return
+			}
+			defer leave()
+		}
 		summary, err := reconciler.CatchUpSettlementHolds(ctx, 500)
 		if err != nil {
 			slog.Warn("SPEC-022 settlement startup catch-up failed", "error", err)
@@ -811,6 +886,13 @@ func runSettlementReconciler(ctx context.Context, reconciler settlementReconcile
 		logSummary(summary)
 	}
 	reconcile := func() {
+		if enter != nil {
+			leave, ok := enter()
+			if !ok {
+				return
+			}
+			defer leave()
+		}
 		runCtx, cancel := context.WithTimeout(ctx, requestTimeout)
 		defer cancel()
 		summary, err := reconciler.ReconcileSettlementHolds(runCtx, limit)
@@ -871,7 +953,7 @@ type tableRetentionStore interface {
 // runTableRetention runs the usage_events / concurrency_reservations
 // pruner (decision log Entry 77A) every interval. With both tables off it
 // still runs, to keep the oldest-row and file-size metrics current.
-func runTableRetention(ctx context.Context, store tableRetentionStore, cfg config.StorageRetentionConfig) {
+func runTableRetention(ctx context.Context, store tableRetentionStore, cfg config.StorageRetentionConfig, guard ...func() (func(), bool)) {
 	opts := sqlite.RetentionOptions{
 		UsageEventsMode:             cfg.UsageEvents,
 		ConcurrencyReservationsMode: cfg.ConcurrencyReservations,
@@ -884,7 +966,18 @@ func runTableRetention(ctx context.Context, store tableRetentionStore, cfg confi
 	if interval <= 0 {
 		interval = time.Hour
 	}
+	var enter func() (func(), bool)
+	if len(guard) > 0 {
+		enter = guard[0]
+	}
 	pass := func() {
+		if enter != nil {
+			leave, ok := enter()
+			if !ok {
+				return
+			}
+			defer leave()
+		}
 		started := time.Now()
 		for _, r := range store.RetentionPass(ctx, opts, time.Now().UTC()) {
 			switch {
@@ -927,16 +1020,27 @@ const staleSettlementHoldBatch = 500
 // runStaleSettlementHoldAgeOut runs the SPEC-022 R-8.7 stale-hold age-out
 // once at start and then every interval. A grace of 0 or a nil ager
 // disables it.
-func runStaleSettlementHoldAgeOut(ctx context.Context, ager staleSettlementHoldAger, interval, grace time.Duration) {
+func runStaleSettlementHoldAgeOut(ctx context.Context, ager staleSettlementHoldAger, interval, grace time.Duration, guard ...func() (func(), bool)) {
 	if ager == nil || grace <= 0 {
 		return
 	}
 	if interval <= 0 {
 		interval = time.Hour
 	}
+	var enter func() (func(), bool)
+	if len(guard) > 0 {
+		enter = guard[0]
+	}
 	// cursor is where the next pass resumes; only this goroutine uses it.
 	var cursor storage.StaleSettlementHoldCursor
 	pass := func() {
+		if enter != nil {
+			leave, ok := enter()
+			if !ok {
+				return
+			}
+			defer leave()
+		}
 		summary, err := ager.AgeOutStaleSettlementHolds(ctx, grace, cursor, staleSettlementHoldBatch)
 		if err != nil {
 			slog.Warn("stale settlement hold age-out failed", "error", err)
@@ -973,11 +1077,22 @@ type oauthStatePruner interface {
 // traffic and grow unbounded without this loop; handoffs additionally hold
 // the recently-minted API key until consumed, so timely cleanup limits how
 // long an unclaimed key sits in the DB after its 5-minute validity window.
-func runOAuthStatePruner(ctx context.Context, store oauthStatePruner, interval time.Duration) {
+func runOAuthStatePruner(ctx context.Context, store oauthStatePruner, interval time.Duration, guard ...func() (func(), bool)) {
 	if interval <= 0 {
 		interval = time.Minute
 	}
+	var enter func() (func(), bool)
+	if len(guard) > 0 {
+		enter = guard[0]
+	}
 	prune := func() {
+		if enter != nil {
+			leave, ok := enter()
+			if !ok {
+				return
+			}
+			defer leave()
+		}
 		now := time.Now().UTC()
 		if deleted, err := store.PruneExpiredOAuthState(ctx, now); err != nil {
 			slog.Warn("oauth state prune failed", "error", err)
@@ -1032,11 +1147,22 @@ const reservationExpirySweepInterval = time.Minute
 // runReservationReaper expires stale quota holds every
 // reservationExpirySweepInterval and prunes terminal rows past
 // terminalReservationRetention every retentionInterval.
-func runReservationReaper(ctx context.Context, store reservationReaper, retentionInterval time.Duration) {
+func runReservationReaper(ctx context.Context, store reservationReaper, retentionInterval time.Duration, guard ...func() (func(), bool)) {
 	if retentionInterval <= 0 {
 		retentionInterval = time.Hour
 	}
+	var enter func() (func(), bool)
+	if len(guard) > 0 {
+		enter = guard[0]
+	}
 	reap := func() {
+		if enter != nil {
+			leave, ok := enter()
+			if !ok {
+				return
+			}
+			defer leave()
+		}
 		n, err := store.ReapExpiredReservations(ctx, time.Now().UTC())
 		if err != nil {
 			slog.Warn("quota reservation reaper failed", "error", err)
@@ -1045,6 +1171,13 @@ func runReservationReaper(ctx context.Context, store reservationReaper, retentio
 		}
 	}
 	prune := func() {
+		if enter != nil {
+			leave, ok := enter()
+			if !ok {
+				return
+			}
+			defer leave()
+		}
 		// M2-4 / PERF-1 Part B: prune terminal-state rows past the
 		// retention window, in bounded batches. Only quota_reservations
 		// is touched; concurrency_reservations has its own pruner

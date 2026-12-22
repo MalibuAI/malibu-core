@@ -113,6 +113,24 @@
     },
     {
       "context_window": 1048576,
+      "created_at": 1797859200,
+      "custom_tools": false,
+      "discovery_enrich": false,
+      "id": "deepseek-v4.1-flash-1214-uncensored-fast",
+      "max_output_tokens": 131072,
+      "owned_by": "deepseek",
+      "reasoning": true,
+      "reasoning_field": "reasoning_content",
+      "response_format": true,
+      "supported_reasoning_efforts": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "tools": true
+    },
+    {
+      "context_window": 1048576,
       "created_at": 1796856677,
       "custom_tools": false,
       "discovery_enrich": false,

@@ -1550,12 +1550,71 @@ func unlimitedFairUseUnits(cfg config.UnlimitedPlanConfig, prompt, cached, compl
 	return total.Int64()
 }
 
+// isUnlimitedUpstreamFaultSettleReason reports whether a UseBound close was
+// caused by an upstream response/stream failure rather than buyer completion
+// or disconnect. Those closes return an error to the buyer and must not burn
+// Unlimited fair-use allowance or slow-lane pace debt.
+func isUnlimitedUpstreamFaultSettleReason(reason string) bool {
+	switch strings.ToLower(strings.TrimSpace(reason)) {
+	case "invalid_provider_response",
+		"stream_incomplete",
+		"stream_truncated",
+		"stream_malformed",
+		"upstream_read_failed",
+		"upstream_parse_failed":
+		return true
+	default:
+		return false
+	}
+}
+
+// unlimitedUseBoundTokensForClose returns the (prompt, cached, completion) token
+// counts to record when an Unlimited hold closes with UseBound == true.
+//
+//   - Upstream-fault closes return (0, 0, 0) so provider failures never burn
+//     Unlimited fair-use allowance or slow-lane pace debt.
+//   - When observed is true (gateway explicitly supplied observed estimates via
+//     use_bound_observed), those estimates are clamped to [0, maxPrompt] and
+//     [0, maxOutput] with cached = 0 and never fall back to full hold bounds,
+//     even when both observed values are 0.
+//   - When observed is false (older gateway, stale_hold_reaped, or
+//     crash_recovery): if both are non-zero, clamp both; if only prompt is
+//     non-zero, clamp prompt and keep completion at 0; if only completion is
+//     non-zero, fall back prompt to maxPrompt and clamp completion; if both are
+//     0, fall back to full hold bounds (maxPrompt, 0, maxOutput).
+func unlimitedUseBoundTokensForClose(settleReason string, observedPrompt, observedComp, maxPrompt, maxOutput int64, observed bool) (int64, int64, int64) {
+	if isUnlimitedUpstreamFaultSettleReason(settleReason) {
+		return 0, 0, 0
+	}
+	maxP := max(maxPrompt, 0)
+	maxC := max(maxOutput, 0)
+	obsP := max(observedPrompt, 0)
+	obsC := max(observedComp, 0)
+	if observed {
+		return min(obsP, maxP), 0, min(obsC, maxC)
+	}
+	if obsP > 0 && obsC > 0 {
+		return min(obsP, maxP), 0, min(obsC, maxC)
+	}
+	if obsP > 0 {
+		return min(obsP, maxP), 0, 0
+	}
+	if obsC > 0 {
+		return maxP, 0, min(obsC, maxC)
+	}
+	return maxP, 0, maxC
+}
+
 // recordUnlimitedUsageTx adds a closed request's tokens to the fair-use
 // counter of the period that covered its admission and records the hourly rolling
 // bucket at close time (max(admittedAt, closedAt)), pruning expired buckets
 // older than 48h for that account in the same transaction. Zero-usage closes
 // (such as pre-dispatch slot rejections) do not increment the served request count.
 func recordUnlimitedUsageTx(ctx context.Context, conn *sql.Conn, cfg config.UnlimitedPlanConfig, accountID string, admittedAt, closedAt time.Time, prompt, cached, completion int64) error {
+	return recordUnlimitedUsageWithOptionsTx(ctx, conn, cfg, accountID, admittedAt, closedAt, prompt, cached, completion, true)
+}
+
+func recordUnlimitedUsageWithOptionsTx(ctx context.Context, conn *sql.Conn, cfg config.UnlimitedPlanConfig, accountID string, admittedAt, closedAt time.Time, prompt, cached, completion int64, updateEWMA bool) error {
 	prompt = max(prompt, 0)
 	completion = max(completion, 0)
 	if prompt == 0 && completion == 0 {
@@ -1615,7 +1674,7 @@ DELETE FROM unlimited_usage_hourly WHERE account_id = ? AND hour_bucket_ms < ?`,
 		return err
 	}
 	if lim.slowLaneBucketOn() {
-		return settleUnlimitedBucketTx(ctx, conn, lim, accountID, effectiveMs, daily, units)
+		return settleUnlimitedBucketTx(ctx, conn, lim, accountID, effectiveMs, daily, units, updateEWMA)
 	}
 	if daily <= lim.dailyUnits {
 		return nil
@@ -1671,7 +1730,7 @@ ON CONFLICT(account_id) DO UPDATE SET
 // pacing from the same state; clock debt another writer added past the
 // previous mirror is folded into the balance here (balanceAt), so
 // overwriting next_admit_ms loses none of it.
-func settleUnlimitedBucketTx(ctx context.Context, conn *sql.Conn, lim unlimitedLimits, accountID string, effectiveMs, daily, units int64) error {
+func settleUnlimitedBucketTx(ctx context.Context, conn *sql.Conn, lim unlimitedLimits, accountID string, effectiveMs, daily, units int64, updateEWMA bool) error {
 	row, err := unlimitedPaceTx(ctx, conn, accountID)
 	if err != nil {
 		return err
@@ -1690,15 +1749,18 @@ func settleUnlimitedBucketTx(ctx context.Context, conn *sql.Conn, lim unlimitedL
 		b.deferred = satAdd(b.deferred, paced-debit)
 	}
 	b = lim.clampToCap(b, rate)
-	ewma := units
-	if row.ewma > 0 {
-		v := new(big.Int).Mul(big.NewInt(row.ewma), big.NewInt(3))
-		v.Add(v, big.NewInt(units))
-		v.Quo(v, big.NewInt(4))
-		if v.IsInt64() {
-			ewma = v.Int64()
-		} else {
-			ewma = math.MaxInt64
+	ewma := row.ewma
+	if updateEWMA {
+		ewma = units
+		if row.ewma > 0 {
+			v := new(big.Int).Mul(big.NewInt(row.ewma), big.NewInt(3))
+			v.Add(v, big.NewInt(units))
+			v.Quo(v, big.NewInt(4))
+			if v.IsInt64() {
+				ewma = v.Int64()
+			} else {
+				ewma = math.MaxInt64
+			}
 		}
 	}
 	next := lim.clearMs(nowMs, b, rate)

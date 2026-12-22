@@ -60,6 +60,10 @@ func (s *Server) handleReadyz(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"status": "draining", "version": s.version})
 		return
 	}
+	if s.ReplicationFenced() {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"status": "fenced", "version": s.version})
+		return
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), time.Second)
 	defer cancel()
 	if err := s.readinessPing(ctx); err != nil {

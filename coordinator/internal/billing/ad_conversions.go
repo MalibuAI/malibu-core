@@ -772,7 +772,9 @@ UPDATE ad_conversion_outbox
 // CancelAdConversionsBySubscription dead-letters unsent outbox rows tied to a
 // refunded or disputed subscription and scrubs payload_json so reversed
 // purchases never report. Under SPEC-005 I.10/I.11, any Unlimited refund or
-// dispute revokes the entire subscription. An HTTP request already in flight
+// dispute revokes the entire subscription. Every enqueued row in Parts 2-3
+// requires a bound stripe_subscription_id before enqueueing, so all queued
+// rows are cancellable by subscription ID. An HTTP request already in flight
 // to a provider cannot be recalled, though late status updates are fenced out.
 func (s *Store) CancelAdConversionsBySubscription(ctx context.Context, stripeSubscriptionID, reason string, now time.Time) (int64, error) {
 	stripeSubscriptionID = sanitizeClickID(stripeSubscriptionID, adAttrMaxParamLen)

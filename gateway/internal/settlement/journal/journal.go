@@ -204,6 +204,7 @@ type Record struct {
 	// Older gateways reading a new record decode the number as before.
 	RoutedPromptCacheHitRatePerMtok *int64 `json:"routed_prompt_cache_hit_rate_per_mtok,omitempty"`
 	RoutedUseBound                  bool   `json:"routed_use_bound,omitempty"`
+	RoutedUseBoundObserved          bool   `json:"routed_use_bound_observed,omitempty"`
 	RoutedSettleReason              string `json:"routed_settle_reason,omitempty"`
 	// Optional video input close fields for EffectRoutedClose (#64).
 	RoutedVideoDurationSeconds int64 `json:"routed_video_duration_seconds,omitempty"`

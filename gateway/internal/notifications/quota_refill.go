@@ -69,6 +69,10 @@ const (
 	tickInterval = time.Minute
 )
 
+// WriteGuardFunc atomically admits a DB-writing notification pass when the
+// gateway is not fenced for replication handoff.
+type WriteGuardFunc func() (leave func(), ok bool)
+
 // Scheduler sends the daily quota-refill email.
 type Scheduler struct {
 	cfg        config.NotificationsConfig
@@ -78,6 +82,7 @@ type Scheduler struct {
 	signer     *TokenSigner
 	paid       PaidChecker
 	paused     PausedFunc
+	writeGuard WriteGuardFunc
 	now        func() time.Time
 	sleep      func(ctx context.Context, d time.Duration) error
 
@@ -106,6 +111,19 @@ func (s *Scheduler) SetCandidateStore(c CandidateStore) {
 	if c != nil {
 		s.candidates = c
 	}
+}
+
+// SetWriteGuard installs an optional write guard checked around every
+// DB-mutating notification operation so replication fencing can drain cleanly.
+func (s *Scheduler) SetWriteGuard(fn WriteGuardFunc) {
+	s.writeGuard = fn
+}
+
+func (s *Scheduler) enterWrite() (func(), bool) {
+	if s.writeGuard == nil {
+		return func() {}, true
+	}
+	return s.writeGuard()
 }
 
 // SetClock replaces the clock and sleeper (tests).
@@ -214,8 +232,18 @@ func (s *Scheduler) RunDay(ctx context.Context, now time.Time) (RunResult, error
 	day := today.Format("2006-01-02")
 	yesterday := today.AddDate(0, 0, -1)
 	var res RunResult
-	if _, err := s.store.PruneEmailNotificationLog(ctx, today.AddDate(0, 0, -logRetentionDays).Format("2006-01-02")); err != nil {
-		slog.Warn("quota refill email log prune failed", "error", err)
+	if ok := func() bool {
+		leave, admitted := s.enterWrite()
+		if !admitted {
+			return false
+		}
+		defer leave()
+		if _, err := s.store.PruneEmailNotificationLog(ctx, today.AddDate(0, 0, -logRetentionDays).Format("2006-01-02")); err != nil {
+			slog.Warn("quota refill email log prune failed", "error", err)
+		}
+		return true
+	}(); !ok {
+		return res, errors.New("service paused")
 	}
 	query := storage.QuotaRefillQuery{
 		DayUTC:                  day,
@@ -286,44 +314,51 @@ func (s *Scheduler) RunDay(ctx context.Context, now time.Time) (RunResult, error
 				slog.Info("quota refill email dry run", "account_id", c.AccountID, "day_utc", day)
 				continue
 			}
-			claimed, err := s.store.ClaimEmailNotification(ctx, c.AccountID, storage.EmailTemplateQuotaRefill, day, s.now())
-			if err != nil {
-				return res, err
-			}
-			if !claimed {
-				res.AlreadyClaimed++
-				continue
-			}
-			// The candidate page may be minutes old: re-read the rules
-			// that can change meanwhile (unsubscribe, block) on the primary.
-			still, err := s.store.QuotaRefillStillEligible(ctx, c.AccountID)
-			if err != nil || !still {
-				res.NoLongerEligible++
-				s.finish(ctx, c.AccountID, day, storage.EmailStatusSkipped, "")
-				if err != nil {
-					return res, err
-				}
-				continue
-			}
 			if attempted {
 				if err := s.sleep(ctx, interval); err != nil {
-					s.finish(ctx, c.AccountID, day, storage.EmailStatusFailed, "")
 					return res, err
 				}
 			}
 			attempted = true
-			id, err := s.send(ctx, c, day)
-			if err != nil {
-				res.Failed++
-				slog.Warn("quota refill email send failed", "account_id", c.AccountID, "error", err)
-				s.finish(ctx, c.AccountID, day, storage.EmailStatusFailed, "")
-				if errors.Is(err, ErrProviderStop) {
-					return res, err
+			stepErr := func() error {
+				leave, admitted := s.enterWrite()
+				if !admitted {
+					return errors.New("service paused mid-run")
 				}
-				continue
+				defer leave()
+				claimed, err := s.store.ClaimEmailNotification(ctx, c.AccountID, storage.EmailTemplateQuotaRefill, day, s.now())
+				if err != nil {
+					return err
+				}
+				if !claimed {
+					res.AlreadyClaimed++
+					return nil
+				}
+				// The candidate page may be minutes old: re-read the rules
+				// that can change meanwhile (unsubscribe, block) on the primary.
+				still, err := s.store.QuotaRefillStillEligible(ctx, c.AccountID)
+				if err != nil || !still {
+					res.NoLongerEligible++
+					s.finish(ctx, c.AccountID, day, storage.EmailStatusSkipped, "")
+					return err
+				}
+				id, err := s.send(ctx, c, day)
+				if err != nil {
+					res.Failed++
+					slog.Warn("quota refill email send failed", "account_id", c.AccountID, "error", err)
+					s.finish(ctx, c.AccountID, day, storage.EmailStatusFailed, "")
+					if errors.Is(err, ErrProviderStop) {
+						return err
+					}
+					return nil
+				}
+				res.Sent++
+				s.finish(ctx, c.AccountID, day, storage.EmailStatusSent, id)
+				return nil
+			}()
+			if stepErr != nil {
+				return res, stepErr
 			}
-			res.Sent++
-			s.finish(ctx, c.AccountID, day, storage.EmailStatusSent, id)
 		}
 		if len(page) < candidatePageSize {
 			return res, nil

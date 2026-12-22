@@ -56,6 +56,9 @@ const (
 	defaultReplicationInterval = 30 * time.Second
 	minReplicationInterval     = 5 * time.Second
 	maxReplicationInterval     = time.Hour
+	// primaryWALAutoCheckpointPages (~16 MiB at 4 KiB pages) keeps enough WAL
+	// history for incremental WAL-frame page tracking under steady write load.
+	primaryWALAutoCheckpointPages = 4000
 	// replicaPassTimeout bounds one pass (a first seed of a large database
 	// included). A pass is one write transaction: one that runs out rolls
 	// back entirely, and the next pass starts over. A first seed must
@@ -356,6 +359,10 @@ func startSource(name, path string) (*replica.Source, error) {
 // enabled in the primary's config (even if one failed to open at startup) so
 // standbys can detect config mismatches via GET /peer/v1/databases.
 func startPeerServer(o replicationOptions, sources map[string]*replica.Source, configuredDBs ...string) (*peerServer, error) {
+	return startPeerServerWithStatus(o, sources, nil, configuredDBs...)
+}
+
+func startPeerServerWithStatus(o replicationOptions, sources map[string]*replica.Source, statusFunc func() replica.PeerStatus, configuredDBs ...string) (*peerServer, error) {
 	id, err := o.peerIdentity()
 	if err != nil {
 		return nil, err
@@ -377,6 +384,7 @@ func startPeerServer(o replicationOptions, sources map[string]*replica.Source, c
 		Handler: replica.Handler(sources, replica.HandlerOptions{
 			Configured:   configured,
 			CaddyDataDir: o.CaddyDataDir,
+			StatusFunc:   statusFunc,
 		}),
 		ReadHeaderTimeout: 5 * time.Second, // also bounds the TLS handshake
 		ReadTimeout:       time.Minute,
@@ -547,7 +555,7 @@ func runStandby(ctx context.Context, o replicationOptions, dbs map[string]string
 			lastVerified[f.Name] = time.Now()
 			status.recordDBPass(f.Name, st.Verified, dur, false, "")
 			slog.Info("replication pass", "db", f.Name, "pages", st.PageCount, "pages_written", st.PagesWritten,
-				"truncated", st.Truncated, "verified", st.Verified, "duration_ms", st.Duration.Milliseconds(),
+				"delta", st.Delta, "truncated", st.Truncated, "verified", st.Verified, "duration_ms", st.Duration.Milliseconds(),
 				"previous_verified_ago", prev)
 		}
 

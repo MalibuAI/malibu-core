@@ -3,17 +3,23 @@
 # Measured into compose_hash together with deploy/tee/pre-launch.sh and
 # deploy/tee/phala.standby.toml.
 #
-# Role: standby (#188 item 2, phase 3b).
-#   - PRECONDITION: do NOT deploy until *gateway_image is repinned to a build
-#     that includes -peer-key-init, MACPROVIDER_GATEWAY_PEER_KEY_SEED_FILE,
-#     MACPROVIDER_GATEWAY_STANDBY_LISTEN and MACPROVIDER_GATEWAY_CADDY_DATA_DIR
-#     (and /var/lib/malibu-caddy-data owned by 65532:65532 in Dockerfile.gateway).
+# Role: standby (#188 item 2, phase 3b/4b).
+#   - Uses shared explicit volume names (malibu-tee-prod_gateway-data and
+#     malibu-tee-prod_caddy-data-v2) so promoting a standby CVM onto
+#     docker-compose.prod.yaml reuses the exact same replicated volumes.
 #   - Does NOT run db-import (seeds fresh volumes over peer mTLS).
 #   - Does NOT publish :443 or :9444 (never accepts buyer TLS or inbound peer).
 #   - Derives the shared Ed25519 peer seed from dstack getKey via peer-key-init
 #     into a tmpfs volume (0400). Never accepts env-supplied peer seeds.
 #   - Exposes internal-only /readyz (503, role="standby"), /healthz, and /metrics
-#     on 172.30.250.3:9443; Caddy waits on /readyz so it never binds :443.
+#     on 172.30.251.3:9443; Caddy waits on /readyz so it never binds :443.
+#   - Uses subnet 172.30.251.0/29 (distinct from prod's 172.30.250.0/29) so
+#     switching a replicated CVM from prod to standby never hits pool overlap.
+#   - netns mounts peer-key:/run/malibu-peer:ro so the tmpfs seed stays pinned
+#     after one-shot peer-key-init exits (restart: true propagates netns
+#     recreates through peer-key-init -> gateway; after a full CVM reboot or
+#     simultaneous netns+gateway stop, re-run `docker compose up` to repopulate
+#     the tmpfs seed).
 #   - Replicates gateway.db, seller-market.db, and C1 Caddy TLS storage from
 #     the primary over peer mTLS.
 
@@ -24,12 +30,12 @@ x-malibu-pin-state: pinned
 x-malibu-templates:
   gateway_yaml: &gateway_yaml_template |
     listen:
-      bind_address: 172.30.250.3
+      bind_address: 172.30.251.3
       port: 9443
 
     proxy:
       trusted_cidrs:
-        - 172.30.250.2/32
+        - 172.30.251.2/32
 
     public:
       base_url: "@@GATEWAY_PUBLIC_BASE_URL@@"
@@ -249,7 +255,9 @@ services:
     image: registry.k8s.io/pause:3.10.1@sha256:e5b941ef8f71de54dc3a13398226c269ba217d06650a21bd3afcf9d890cf1f41
     networks:
       edge:
-        ipv4_address: 172.30.250.3
+        ipv4_address: 172.30.251.3
+    volumes:
+      - peer-key:/run/malibu-peer:ro
     read_only: true
     cap_drop:
       - ALL
@@ -270,7 +278,7 @@ services:
     # Standby Caddy waits on /readyz (which always answers 503 on standby) and
     # publishes no ports, so it never binds :443 and never runs ACME issuance.
     # Runs as 65532:65532 to match nonroot gateway ownership on caddy-data.
-    command: ["/bin/sh", "-c", "trap 'exit 0' TERM; until wget -q -T 2 -O /dev/null http://172.30.250.3:9443/readyz; do sleep 1; done; exec caddy run --config /etc/caddy/Caddyfile --adapter caddyfile"]
+    command: ["/bin/sh", "-c", "trap 'exit 0' TERM; until wget -q -T 2 -O /dev/null http://172.30.251.3:9443/readyz; do sleep 1; done; exec caddy run --config /etc/caddy/Caddyfile --adapter caddyfile"]
     user: "65532:65532"
     depends_on:
       config-init:
@@ -282,14 +290,14 @@ services:
         condition: service_started
     networks:
       edge:
-        ipv4_address: 172.30.250.2
+        ipv4_address: 172.30.251.2
     stop_grace_period: 75s
     environment:
-      XDG_DATA_HOME: /data
+      XDG_DATA_HOME: /var/lib/malibu-caddy-data
       XDG_CONFIG_HOME: /tmp/caddy-config
     volumes:
       - standby-config:/etc/caddy:ro
-      - caddy-data:/data:ro
+      - caddy-data:/var/lib/malibu-caddy-data:ro
     read_only: true
     cap_drop:
       - ALL
@@ -313,9 +321,9 @@ services:
       driver: none
 
   gateway:
-    # image-source-commit: 393c04029578c9a82f6f8a3d76c359020b95978e
-    # image-inputs-id: 3c590d9090123a9cf13c49f698c8214bffef6a2d26ce0576fb5e17e1aa1f1351
-    image: &gateway_image ghcr.io/malibuai/malibu-core-gateway@sha256:db57f6b656f58984adc09324b3ccd1844d99af8c13159e416724dbca031ee465
+    # image-source-commit: 0bd86eeabe1bfb2c92469d632afcb6ddc87fdd0e
+    # image-inputs-id: 64691fa7c89421620f27d898513a3fd3434cb9f0bdb2b3be55436b64ad93e39d
+    image: &gateway_image ghcr.io/malibuai/malibu-core-gateway@sha256:b0bf86649b8c8942642e6b3c0a020ef47791289c6f7765a0c7f43d0eb68d519c
     command: ["-config", "/etc/malibu/gateway.yaml"]
     depends_on:
       config-init:
@@ -323,8 +331,10 @@ services:
         restart: true
       peer-key-init:
         condition: service_completed_successfully
+        restart: true
       netns:
         condition: service_started
+        restart: true
     network_mode: service:netns
     stop_grace_period: 75s
     environment:
@@ -333,7 +343,7 @@ services:
       MACPROVIDER_GATEWAY_REPLICATION_ROLE: "standby"
       MACPROVIDER_GATEWAY_PEER_KEY_SEED_FILE: "/run/malibu-peer/seed"
       MACPROVIDER_GATEWAY_PEER_URL: ${MACPROVIDER_GATEWAY_PEER_URL:?required}
-      MACPROVIDER_GATEWAY_STANDBY_LISTEN: "172.30.250.3:9443"
+      MACPROVIDER_GATEWAY_STANDBY_LISTEN: "172.30.251.3:9443"
       MACPROVIDER_GATEWAY_CADDY_DATA_DIR: "/var/lib/malibu-caddy-data"
       MACPROVIDER_GATEWAY_REPLICATION_INTERVAL_SECONDS: "30"
       COORDINATOR_OPERATOR_KEY: ${COORDINATOR_OPERATOR_KEY:?required}
@@ -391,6 +401,10 @@ services:
   peer-key-init:
     image: *gateway_image
     command: ["-peer-key-init"]
+    depends_on:
+      netns:
+        condition: service_started
+        restart: true
     network_mode: none
     environment:
       MACPROVIDER_DSTACK_SOCKET: /var/run/dstack.sock
@@ -424,12 +438,14 @@ networks:
     driver: bridge
     ipam:
       config:
-        - subnet: 172.30.250.0/29
+        - subnet: 172.30.251.0/29
 
 volumes:
   standby-config:
   caddy-data:
+    name: malibu-tee-prod_caddy-data-v2
   gateway-data:
+    name: malibu-tee-prod_gateway-data
   peer-key:
     driver: local
     driver_opts:

@@ -9,10 +9,12 @@ import (
 	"crypto/x509/pkix"
 	"database/sql"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
 	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -309,10 +311,14 @@ func TestPeerKeyPin(t *testing.T) {
 
 func TestRejectsBadRequests(t *testing.T) {
 	for name, body := range map[string]string{
-		"version":     `{"v":2,"block_pages":8,"hashes":""}`,
-		"block pages": `{"v":1,"block_pages":0,"hashes":""}`,
-		"hash length": `{"v":1,"block_pages":8,"hashes":"AAAA"}`,
-		"unknown key": `{"v":1,"block_pages":8,"hashes":"","x":1}`,
+		"version":         `{"v":3,"block_pages":8,"hashes":""}`,
+		"v1 with base":    `{"v":1,"block_pages":8,"hashes":"","base_seq":1}`,
+		"v2 delta hashes": `{"v":2,"block_pages":8,"hashes":"AAAA","base_seq":1,"base_hash":"` + strings.Repeat("a", 64) + `"}`,
+		"v2 bad hex":      `{"v":2,"block_pages":8,"base_seq":1,"base_hash":"not-hex"}`,
+		"v2 hash no seq":  `{"v":2,"block_pages":8,"hashes":"","base_hash":"` + strings.Repeat("a", 64) + `"}`,
+		"block pages":     `{"v":1,"block_pages":0,"hashes":""}`,
+		"hash length":     `{"v":1,"block_pages":8,"hashes":"AAAA"}`,
+		"unknown key":     `{"v":1,"block_pages":8,"hashes":"","x":1}`,
 	} {
 		if _, _, err := ParseSyncRequest(strings.NewReader(body)); err == nil {
 			t.Errorf("%s: accepted", name)
@@ -631,8 +637,22 @@ func TestUnchangedSourceIsNotRehashed(t *testing.T) {
 		t.Fatal("a write was not served")
 	}
 	h.assertEqual(t)
+	if _, _, incr := h.source.IncrementalStats(); incr == 0 && h.source.fullHashes != 2 {
+		t.Fatalf("changed source neither incremented nor full-hashed (full=%d incr=%d)", h.source.fullHashes, incr)
+	}
+	// Forcing a WAL reset requires a full re-hash.
+	if _, err := h.src.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.src.Exec(`UPDATE a SET x = randomblob(300) WHERE id = 6`); err != nil {
+		t.Fatal(err)
+	}
+	if st := h.sync(t); st.PagesWritten == 0 {
+		t.Fatal("post-checkpoint write was not served")
+	}
+	h.assertEqual(t)
 	if h.source.fullHashes != 2 {
-		t.Fatalf("changed source hashed %d times", h.source.fullHashes)
+		t.Fatalf("expected full re-hash after WAL reset, got %d", h.source.fullHashes)
 	}
 }
 
@@ -907,6 +927,10 @@ func TestHashRest(t *testing.T) {
 	fill(t, h.src, 100, 300)
 	h.sync(t)
 	h.sync(t) // unchanged: served from the cached hashes
+	// Reset WAL so the source must fall back to a full hash (subject to HashRest).
+	if _, err := h.src.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := h.src.Exec(`UPDATE a SET x = randomblob(300) WHERE id = 1`); err != nil {
 		t.Fatal(err)
 	}
@@ -1028,6 +1052,65 @@ func TestPeerCertificateMustBeOurs(t *testing.T) {
 	}
 }
 
+func TestClientTLSSendsURLHostAsSNI(t *testing.T) {
+	p, err := NewPeerIdentity(bytes.Repeat([]byte{9}, SeedBytes))
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := NewPeerIdentity(bytes.Repeat([]byte{8}, SeedBytes))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := p.ClientTLS().ServerName; got != "" {
+		t.Fatalf("ClientTLS().ServerName = %q, want empty so URL host is sent as SNI", got)
+	}
+	const wantSNI = "instance-9444s.example.test"
+	var gotSNI atomic.Value
+	srvCfg := p.ServerTLS()
+	srvCfg.GetConfigForClient = func(chi *tls.ClientHelloInfo) (*tls.Config, error) {
+		gotSNI.Store(chi.ServerName)
+		return srvCfg, nil
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})}
+	go func() { _ = srv.Serve(tls.NewListener(ln, srvCfg)) }()
+	defer srv.Close()
+
+	_, port, err := net.SplitHostPort(ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dialer := &net.Dialer{Timeout: 5 * time.Second}
+	client := p.Client(5 * time.Second)
+	client.Transport.(*http.Transport).DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return dialer.DialContext(ctx, network, net.JoinHostPort("127.0.0.1", port))
+	}
+	resp, err := client.Get("https://" + wantSNI + "/ok")
+	if err != nil {
+		t.Fatalf("peer mTLS request failed: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusOK)
+	}
+	if sni, _ := gotSNI.Load().(string); sni != wantSNI {
+		t.Fatalf("TLS ClientHello SNI = %q, want %q", sni, wantSNI)
+	}
+	badClient := other.Client(5 * time.Second)
+	badClient.Transport.(*http.Transport).DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return dialer.DialContext(ctx, network, net.JoinHostPort("127.0.0.1", port))
+	}
+	if resp, err := badClient.Get("https://" + wantSNI + "/ok"); err == nil {
+		_ = resp.Body.Close()
+		t.Fatal("peer with wrong key unexpectedly accepted")
+	}
+}
+
 // TestCacheSeesEveryCommit: after a cached pass, a change that keeps the
 // page count (an update, or a VACUUM from another connection) is hashed
 // and served, never answered from the cache.
@@ -1116,6 +1199,562 @@ func TestTooSlowReaderIsCut(t *testing.T) {
 	if want := int64(24000 * 1000); got >= want {
 		t.Fatalf("a reader far below the minimum rate got the whole pass (%d bytes)", got)
 	}
+}
+
+func TestV2DeltaSingleRowUpdateWritesMinimalPages(t *testing.T) {
+	h := newHarness(t, DefaultBlockPages)
+	// Raise wal_autocheckpoint so WAL frames stay intact across the delta.
+	_, err := h.src.Exec(`PRAGMA wal_autocheckpoint = 10000`)
+	check(t, err)
+	fill(t, h.src, 4000, 1000) // ~1000+ pages across ~16+ blocks
+	st0 := h.sync(t)
+	if !st0.Verified || st0.Delta {
+		t.Fatalf("expected initial full v2 sync, got %+v", st0)
+	}
+	h.assertEqual(t)
+	_, _, fullBefore := h.source.HashStats()
+	_, _, incrBefore := h.source.IncrementalStats()
+
+	_, err = h.src.Exec(`UPDATE a SET x = randomblob(1000) WHERE id = 2000`)
+	check(t, err)
+	st1 := h.sync(t)
+	if !st1.Verified || !st1.Delta {
+		t.Fatalf("expected verified v2 delta sync, got %+v", st1)
+	}
+	if st1.PagesWritten == 0 || st1.PagesWritten > 6 {
+		t.Fatalf("expected minimal page write (1..6, not 64-page block), got %d", st1.PagesWritten)
+	}
+	_, _, fullAfter := h.source.HashStats()
+	_, _, incrAfter := h.source.IncrementalStats()
+	if fullAfter != fullBefore {
+		t.Fatalf("expected no extra full hash (before=%d after=%d)", fullBefore, fullAfter)
+	}
+	if incrAfter <= incrBefore {
+		t.Fatalf("expected incremental pass counter to advance (before=%d after=%d)", incrBefore, incrAfter)
+	}
+	h.assertEqual(t)
+
+	// No-op delta returns Verified=true, Delta=true, PagesWritten=0.
+	st2 := h.sync(t)
+	if !st2.Verified || !st2.Delta || st2.PagesWritten != 0 {
+		t.Fatalf("expected empty verified delta, got %+v", st2)
+	}
+}
+
+func TestV2DeltaMultiPassAccumulation(t *testing.T) {
+	h := newHarness(t, DefaultBlockPages)
+	_, err := h.src.Exec(`PRAGMA wal_autocheckpoint = 10000`)
+	check(t, err)
+	fill(t, h.src, 4000, 1000)
+	st0 := h.sync(t)
+	if !st0.Verified {
+		t.Fatalf("initial sync failed: %+v", st0)
+	}
+	// Advance the source twice without syncing the follower.
+	var sink bytes.Buffer
+	_, err = h.src.Exec(`UPDATE a SET x = randomblob(1000) WHERE id = 100`)
+	check(t, err)
+	check(t, h.source.ServeWithRequest(context.Background(), &sink, SyncRequest{Version: ProtocolVersionDelta, BlockPages: DefaultBlockPages}, nil))
+	sink.Reset()
+	_, err = h.src.Exec(`UPDATE a SET x = randomblob(1000) WHERE id = 3900`)
+	check(t, err)
+	check(t, h.source.ServeWithRequest(context.Background(), &sink, SyncRequest{Version: ProtocolVersionDelta, BlockPages: DefaultBlockPages}, nil))
+
+	st1 := h.sync(t)
+	if !st1.Verified || !st1.Delta {
+		t.Fatalf("expected multi-pass accumulated delta, got %+v", st1)
+	}
+	if st1.PagesWritten > 12 {
+		t.Fatalf("expected minimal accumulated pages, got %d", st1.PagesWritten)
+	}
+	h.assertEqual(t)
+}
+
+func TestV2FallbacksAndPeriodicScrub(t *testing.T) {
+	h := newHarness(t, DefaultBlockPages)
+	_, err := h.src.Exec(`PRAGMA wal_autocheckpoint = 10000`)
+	check(t, err)
+	fill(t, h.src, 4000, 1000)
+	st0 := h.sync(t)
+	if !st0.Verified || st0.Delta {
+		t.Fatalf("expected initial full sync, got %+v", st0)
+	}
+	// 1. WAL TRUNCATE checkpoint triggers fallback full hash (no ErrCoolingDown when cooldown=0).
+	prevRest := HashRest
+	HashRest = 0
+	t.Cleanup(func() { HashRest = prevRest })
+	_, err = h.src.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
+	check(t, err)
+	_, err = h.src.Exec(`UPDATE a SET x = randomblob(1000) WHERE id = 500`)
+	check(t, err)
+	_, _, fullBefore := h.source.HashStats()
+	st1 := h.sync(t)
+	_, _, fullAfter := h.source.HashStats()
+	if !st1.Verified || fullAfter <= fullBefore {
+		t.Fatalf("expected full re-hash after TRUNCATE checkpoint: st=%+v full=%d->%d", st1, fullBefore, fullAfter)
+	}
+	h.assertEqual(t)
+
+	// 2. DB shrink (DELETE + VACUUM) falls back cleanly and matches.
+	_, err = h.src.Exec(`DELETE FROM a WHERE id > 200; VACUUM`)
+	check(t, err)
+	st2 := h.sync(t)
+	if !st2.Verified {
+		t.Fatalf("expected verified sync after shrink: %+v", st2)
+	}
+	h.assertEqual(t)
+
+	// 3. External fingerprint change forces full sync.
+	fill(t, h.src, 1000, 500)
+	st3 := h.sync(t)
+	if !st3.Verified {
+		t.Fatalf("resync failed: %+v", st3)
+	}
+	now := time.Now().Add(2 * time.Second)
+	check(t, os.Chtimes(h.follower.Path, now, now))
+	st4 := h.sync(t)
+	if !st4.Verified || st4.Delta {
+		t.Fatalf("expected full sync after fingerprint mismatch, got %+v", st4)
+	}
+	h.assertEqual(t)
+
+	// 4. Periodic FullVerifyInterval forces full scrub.
+	h.follower.FullVerifyInterval = 1 * time.Nanosecond
+	time.Sleep(time.Millisecond)
+	st5 := h.sync(t)
+	if !st5.Verified || st5.Delta {
+		t.Fatalf("expected full scrub after FullVerifyInterval, got %+v", st5)
+	}
+	h.follower.FullVerifyInterval = 0
+
+	// 5. v1-only primary (returns HTTP 400 on v2) triggers expiring forceV1Until fallback.
+	allowV2 := false
+	v1Srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req SyncRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if !allowV2 && req.Version != ProtocolVersion {
+			http.Error(w, "protocol version 2 not supported", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/octet-stream")
+		_ = h.source.ServeWithRequest(r.Context(), w, req, mustDecodeHashes(t, req.Hashes))
+	}))
+	defer v1Srv.Close()
+	fV1 := Follower{
+		Path:    filepath.Join(t.TempDir(), "v1.db"),
+		Name:    "gateway",
+		BaseURL: v1Srv.URL,
+		Client:  v1Srv.Client(),
+	}
+	stV1, err := fV1.SyncOnce(context.Background())
+	if err != nil || !stV1.Verified || fV1.forceV1Until.IsZero() || stV1.Delta {
+		t.Fatalf("expected v1 fallback success: st=%+v forceV1Until=%v err=%v", stV1, fV1.forceV1Until, err)
+	}
+	// Once forceV1Until expires and the primary supports v2 again, the follower re-probes v2 and clears it.
+	allowV2 = true
+	fV1.forceV1Until = time.Now().Add(-time.Second)
+	stReprobe, err := fV1.SyncOnce(context.Background())
+	if err != nil || !stReprobe.Verified || !fV1.forceV1Until.IsZero() {
+		t.Fatalf("expected v2 re-probe success after fallback expiry: st=%+v forceV1Until=%v err=%v", stReprobe, fV1.forceV1Until, err)
+	}
+}
+
+func mustDecodeHashes(t *testing.T, s string) [][sha256.Size]byte {
+	t.Helper()
+	h, err := decodeHashes(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return h
+}
+
+func TestV2DeltaTamperDetectionAndRecovery(t *testing.T) {
+	h := newHarness(t, DefaultBlockPages)
+	_, err := h.src.Exec(`PRAGMA wal_autocheckpoint = 10000`)
+	check(t, err)
+	prevRest := HashRest
+	HashRest = 0
+	t.Cleanup(func() { HashRest = prevRest })
+	fill(t, h.src, 2000, 1000)
+	check(t, func() error { _, err := h.follower.SyncOnce(context.Background()); return err }())
+	n0, d0 := contents(t, h.dstPath)
+
+	_, err = h.src.Exec(`UPDATE a SET x = randomblob(1000) WHERE id = 1000`)
+	check(t, err)
+
+	// Intercept the v2 delta response and flip one byte in the first page frame payload.
+	tamper := true
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var buf bytes.Buffer
+		req, theirs, err := ParseSyncRequest(r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if err := h.source.ServeWithRequest(r.Context(), &buf, req, theirs); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		b := buf.Bytes()
+		if tamper && req.isDelta() && len(b) > 20 {
+			// Flip a byte inside the trailing page payload (just before the 4-byte zero end marker).
+			b[len(b)-8] ^= 0xFF
+		}
+		w.Header().Set("Content-Type", "application/octet-stream")
+		_, _ = w.Write(b)
+	}))
+	defer srv.Close()
+
+	h.follower.BaseURL = srv.URL
+	h.follower.Client = srv.Client()
+	if _, err := h.follower.SyncOnce(context.Background()); err == nil {
+		t.Fatal("expected tampered v2 delta to fail pre-commit verification")
+	}
+	if n, d := contents(t, h.dstPath); n != n0 || d != d0 {
+		t.Fatal("copy changed after tampered v2 delta (expected pre-commit rollback)")
+	}
+	if _, err := os.Stat(h.follower.Path + UnverifiedSuffix); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected verified flag restored after rolled-back tampered delta, got %v", err)
+	}
+	// Once tampering stops, the next pass must recover cleanly via full sync.
+	tamper = false
+	st, err := h.follower.SyncOnce(context.Background())
+	if err != nil || !st.Verified || st.Delta {
+		t.Fatalf("expected full recovery pass after tamper: st=%+v err=%v", st, err)
+	}
+	if _, err := os.Stat(h.follower.Path + UnverifiedSuffix); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected .unverified cleared after recovery, got %v", err)
+	}
+	h.assertEqual(t)
+}
+
+func TestApplyRejectsV2PageDeltaOnFullSync(t *testing.T) {
+	h := newHarness(t, 8)
+	fill(t, h.src, 500, 300)
+	h.sync(t)
+	n0, d0 := contents(t, h.dstPath)
+
+	db, conn, local := localState(t, h.dstPath, 8)
+	defer db.Close()
+	defer conn.Close()
+
+	hdr := make([]byte, 0, wireV2HeaderBytes)
+	hdr = append(hdr, wireMagic[:]...)
+	hdr = binary.BigEndian.AppendUint16(hdr, ProtocolVersionDelta)
+	hdr = append(hdr, h.sid.ID[:]...)
+	hdr = binary.BigEndian.AppendUint64(hdr, h.sid.Generation)
+	hdr = binary.BigEndian.AppendUint32(hdr, h.sid.Epoch)
+	hdr = binary.BigEndian.AppendUint32(hdr, uint32(local.PageSize))
+	hdr = binary.BigEndian.AppendUint32(hdr, uint32(local.PageCount))
+	hdr = binary.BigEndian.AppendUint32(hdr, uint32(local.BlockPages))
+	hdr = append(hdr, wireModePageDelta)
+	hdr = binary.BigEndian.AppendUint64(hdr, 1)
+	var digest [sha256.Size]byte
+	hdr = append(hdr, digest[:]...)
+	hdr = binary.BigEndian.AppendUint32(hdr, 0) // 0 block updates
+	hdr = binary.BigEndian.AppendUint32(hdr, 0) // 0 pages
+	hdr = binary.BigEndian.AppendUint32(hdr, 0) // end marker
+
+	if _, _, err := apply(context.Background(), conn, local, nil, bytes.NewReader(hdr)); err == nil {
+		t.Fatal("apply accepted v2 page-delta mode on full sync")
+	}
+	if n, d := contents(t, h.dstPath); n != n0 || d != d0 {
+		t.Fatal("copy modified after rejected v2 page-delta full sync")
+	}
+}
+
+func TestGrowthDeltaRejectsMissingBlocks(t *testing.T) {
+	buildGrowthDelta := func(t *testing.T, id Identity, oldM Manifest, newPages int, include []blockUpdate) []byte {
+		t.Helper()
+		cand := Manifest{
+			PageSize:   oldM.PageSize,
+			PageCount:  newPages,
+			BlockPages: oldM.BlockPages,
+			Hashes:     make([][sha256.Size]byte, blocks(newPages, oldM.BlockPages)),
+		}
+		copy(cand.Hashes, oldM.Hashes)
+		for _, u := range include {
+			cand.Hashes[u.blockIdx] = u.hash
+		}
+		digest := manifestDigest(cand)
+		var b []byte
+		b = append(b, wireMagic[:]...)
+		b = binary.BigEndian.AppendUint16(b, ProtocolVersionDelta)
+		b = append(b, id.ID[:]...)
+		b = binary.BigEndian.AppendUint64(b, id.Generation)
+		b = binary.BigEndian.AppendUint32(b, id.Epoch)
+		b = binary.BigEndian.AppendUint32(b, uint32(oldM.PageSize))
+		b = binary.BigEndian.AppendUint32(b, uint32(newPages))
+		b = binary.BigEndian.AppendUint32(b, uint32(oldM.BlockPages))
+		b = append(b, wireModePageDelta)
+		b = binary.BigEndian.AppendUint64(b, 99)
+		b = append(b, digest[:]...)
+		b = binary.BigEndian.AppendUint32(b, uint32(len(include)))
+		for _, u := range include {
+			b = binary.BigEndian.AppendUint32(b, uint32(u.blockIdx))
+			b = append(b, u.hash[:]...)
+		}
+		b = binary.BigEndian.AppendUint32(b, 0) // 0 pages
+		b = binary.BigEndian.AppendUint32(b, 0) // end marker
+		return b
+	}
+
+	h := newHarness(t, 8)
+	_, err := h.src.Exec(`PRAGMA wal_autocheckpoint = 10000`)
+	check(t, err)
+	fill(t, h.src, 500, 300)
+	h.sync(t)
+
+	// Ensure old manifest has a partial last block for the partial-last test.
+	oldM := h.follower.cachedManifest
+	if oldM.PageCount%oldM.BlockPages == 0 {
+		_, err = h.src.Exec(`INSERT INTO a(x) VALUES(randomblob(300))`)
+		check(t, err)
+		h.sync(t)
+		oldM = h.follower.cachedManifest
+	}
+	if oldM.PageCount%oldM.BlockPages == 0 {
+		// Force non-multiple page count by adding a few rows.
+		fill(t, h.src, 5, 1000)
+		h.sync(t)
+		oldM = h.follower.cachedManifest
+	}
+	lastOld := (oldM.PageCount - 1) / oldM.BlockPages
+	newPages := oldM.PageCount + oldM.BlockPages
+	newBlockIdx := len(oldM.Hashes)
+
+	cases := []struct {
+		name    string
+		include []blockUpdate
+		wantErr string
+	}{
+		{
+			name:    "omits partial last block",
+			include: []blockUpdate{{blockIdx: newBlockIdx, hash: [sha256.Size]byte{1}}},
+			wantErr: "omitted partial last block",
+		},
+		{
+			name:    "omits new block",
+			include: []blockUpdate{{blockIdx: lastOld, hash: [sha256.Size]byte{2}}},
+			wantErr: "omitted new block",
+		},
+	}
+	origURL, origClient := h.follower.BaseURL, h.follower.Client
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			// Restore valid cache before each case.
+			h.follower.BaseURL, h.follower.Client = origURL, origClient
+			st := h.sync(t)
+			if !st.Verified {
+				t.Fatalf("resync failed: %+v", st)
+			}
+			oldM = h.follower.cachedManifest
+			payload := buildGrowthDelta(t, h.sid, oldM, newPages, tc.include)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/octet-stream")
+				_, _ = w.Write(payload)
+			}))
+			defer srv.Close()
+			h.follower.BaseURL = srv.URL
+			h.follower.Client = srv.Client()
+			_, err := h.follower.syncOnceV2Delta(context.Background(), marker{known: true, follows: h.sid}, oldM.BlockPages, time.Now())
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("expected error containing %q, got %v", tc.wantErr, err)
+			}
+		})
+	}
+	h.follower.BaseURL, h.follower.Client = origURL, origClient
+}
+
+func TestStaleBaseSeqReturns409WithoutHashOrCooldown(t *testing.T) {
+	prevRest := HashRest
+	HashRest = 1 << 20
+	t.Cleanup(func() { HashRest = prevRest })
+
+	h := newHarness(t, 8)
+	_, err := h.src.Exec(`PRAGMA wal_autocheckpoint = 10000`)
+	check(t, err)
+	fill(t, h.src, 500, 300)
+	h.sync(t)
+
+	// Clear any cooldown from the initial sync and record hash counters.
+	h.source.mu.Lock()
+	h.source.hashEnd = time.Time{}
+	h.source.hashTook = 0
+	h.source.mu.Unlock()
+	_, _, fullBefore := h.source.HashStats()
+	_, _, incrBefore := h.source.IncrementalStats()
+
+	// Modify DB so serving a full pass would hash and trigger cooldown.
+	_, err = h.src.Exec(`UPDATE a SET x = randomblob(300) WHERE id = 1`)
+	check(t, err)
+
+	reqBody, _ := json.Marshal(SyncRequest{
+		Version:    ProtocolVersionDelta,
+		BlockPages: 8,
+		BaseSeq:    999999,
+		BaseHash:   hex.EncodeToString(bytes.Repeat([]byte{0xaa}, sha256.Size)),
+	})
+	resp, err := h.follower.Client.Post(h.server.URL+"/peer/v1/sync/gateway", "application/json", bytes.NewReader(reqBody))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusConflict || resp.Header.Get(StatusHeader) != statusCode(ErrNeedFullSync) {
+		t.Fatalf("expected 409 %s, got %d %q", statusCode(ErrNeedFullSync), resp.StatusCode, resp.Header.Get(StatusHeader))
+	}
+	_, _, fullAfter := h.source.HashStats()
+	_, _, incrAfter := h.source.IncrementalStats()
+	if fullAfter != fullBefore || incrAfter != incrBefore {
+		t.Fatalf("stale base_seq should not hash: full %d->%d incr %d->%d", fullBefore, fullAfter, incrBefore, incrAfter)
+	}
+	h.source.mu.Lock()
+	hashTook := h.source.hashTook
+	h.source.mu.Unlock()
+	if hashTook != 0 {
+		t.Fatalf("stale base_seq triggered cooldown (hashTook=%v)", hashTook)
+	}
+}
+
+func TestDeltaGenerationBumpRefreshesMarkerAndRejectsSeqRegression(t *testing.T) {
+	h := newHarness(t, 8)
+	_, err := h.src.Exec(`PRAGMA wal_autocheckpoint = 10000`)
+	check(t, err)
+	fill(t, h.src, 500, 300)
+	st0 := h.sync(t)
+	if !st0.Verified {
+		t.Fatalf("initial sync failed: %+v", st0)
+	}
+
+	// 1. Regression h.seq < f.cachedSeq must return ErrNeedFullSync.
+	savedSeq := h.follower.cachedSeq
+	var regressHdr bytes.Buffer
+	regressHdr.Write(wireMagic[:])
+	_ = binary.Write(&regressHdr, binary.BigEndian, uint16(ProtocolVersionDelta))
+	regressHdr.Write(h.sid.ID[:])
+	_ = binary.Write(&regressHdr, binary.BigEndian, h.sid.Generation)
+	_ = binary.Write(&regressHdr, binary.BigEndian, h.sid.Epoch)
+	_ = binary.Write(&regressHdr, binary.BigEndian, uint32(h.follower.cachedManifest.PageSize))
+	_ = binary.Write(&regressHdr, binary.BigEndian, uint32(h.follower.cachedManifest.PageCount))
+	_ = binary.Write(&regressHdr, binary.BigEndian, uint32(h.follower.cachedManifest.BlockPages))
+	regressHdr.WriteByte(wireModePageDelta)
+	_ = binary.Write(&regressHdr, binary.BigEndian, savedSeq)
+	regressHdr.Write(h.follower.cachedHash[:])
+	regSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		_, _ = w.Write(regressHdr.Bytes())
+	}))
+	defer regSrv.Close()
+	if savedSeq == 0 {
+		t.Fatal("expected non-zero cachedSeq after initial sync")
+	}
+	origURL, origClient := h.follower.BaseURL, h.follower.Client
+	h.follower.BaseURL = regSrv.URL
+	h.follower.Client = regSrv.Client()
+	h.follower.cachedSeq = savedSeq + 1
+	_, err = h.follower.syncOnceV2Delta(context.Background(), marker{known: true, follows: h.sid}, h.follower.cachedManifest.BlockPages, time.Now())
+	if !errors.Is(err, ErrNeedFullSync) {
+		t.Fatalf("expected ErrNeedFullSync on seq regression, got %v", err)
+	}
+	h.follower.BaseURL, h.follower.Client = origURL, origClient
+	h.follower.cachedSeq = savedSeq
+	// Re-prime the follower's cache after step 1 invalidated it so step 2 enters the delta path.
+	if stPrime := h.sync(t); !stPrime.Verified {
+		t.Fatalf("re-prime sync failed: %+v", stPrime)
+	}
+
+	// 2. Source Generation bump during delta returns ErrNeedFullSync, refreshes marker, and completes full sync.
+	nextID, _, err := StartGeneration(context.Background(), h.srcPath)
+	check(t, err)
+	if nextID.Generation <= h.sid.Generation {
+		t.Fatalf("expected bumped generation, got %d <= %d", nextID.Generation, h.sid.Generation)
+	}
+	nextSrc := NewSource(h.srcPath, nextID)
+	var firstDeltaCall atomic.Bool
+	h.setHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		req, theirs, err := ParseSyncRequest(r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if req.isDelta() && firstDeltaCall.CompareAndSwap(false, true) {
+			// Emit a v2 delta header carrying the bumped Generation so acceptSource persists it
+			// before syncOnceV2Delta returns ErrNeedFullSync.
+			var buf bytes.Buffer
+			buf.Write(wireMagic[:])
+			_ = binary.Write(&buf, binary.BigEndian, uint16(ProtocolVersionDelta))
+			buf.Write(nextID.ID[:])
+			_ = binary.Write(&buf, binary.BigEndian, nextID.Generation)
+			_ = binary.Write(&buf, binary.BigEndian, nextID.Epoch)
+			_ = binary.Write(&buf, binary.BigEndian, uint32(h.follower.cachedManifest.PageSize))
+			_ = binary.Write(&buf, binary.BigEndian, uint32(h.follower.cachedManifest.PageCount))
+			_ = binary.Write(&buf, binary.BigEndian, uint32(h.follower.cachedManifest.BlockPages))
+			buf.WriteByte(wireModePageDelta)
+			_ = binary.Write(&buf, binary.BigEndian, uint64(1))
+			buf.Write(h.follower.cachedHash[:])
+			w.Header().Set("Content-Type", "application/octet-stream")
+			_, _ = w.Write(buf.Bytes())
+			return
+		}
+		w.Header().Set("Content-Type", "application/octet-stream")
+		if err := nextSrc.ServeWithRequest(r.Context(), w, req, theirs); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+		}
+	}))
+	st1 := h.sync(t)
+	if !st1.Verified || st1.Delta {
+		t.Fatalf("expected full sync after generation bump, got %+v", st1)
+	}
+	if h.follower.cachedSource != nextID {
+		t.Fatalf("expected cachedSource updated to %+v, got %+v", nextID, h.follower.cachedSource)
+	}
+	// Ensure we actually exercised the delta header path before falling back.
+	if !firstDeltaCall.Load() {
+		t.Fatal("expected initial delta request carrying bumped generation")
+	}
+}
+
+func TestConcurrentWritesIncrementalAndFullSync(t *testing.T) {
+	h := newHarness(t, 16)
+	// Keep WAL frames retained across passes so tryIncremental runs under concurrent writes.
+	_, err := h.src.Exec(`PRAGMA wal_autocheckpoint = 10000`)
+	check(t, err)
+	fill(t, h.src, 2000, 600)
+	st0 := h.sync(t)
+	if !st0.Verified {
+		t.Fatalf("initial sync failed: %+v", st0)
+	}
+	var stop atomic.Bool
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; !stop.Load(); i++ {
+			_, _ = h.src.Exec(`INSERT INTO a(x) VALUES(randomblob(300))`)
+			if i%5 == 0 {
+				_, _ = h.src.Exec(`DELETE FROM a WHERE id = (SELECT min(id) FROM a)`)
+			}
+		}
+	}()
+	for i := 0; i < 25; i++ {
+		if i%4 == 3 {
+			// Exercise full block-diff apply() against a warm incremental source.
+			h.follower.invalidateCache()
+		}
+		h.sync(t)
+		contents(t, h.dstPath)
+	}
+	stop.Store(true)
+	wg.Wait()
+	_, _, incr := h.source.IncrementalStats()
+	if incr == 0 {
+		t.Fatal("expected incremental passes to run under concurrent writes")
+	}
+	h.sync(t)
+	h.assertEqual(t)
 }
 
 func check(t *testing.T, err error) {

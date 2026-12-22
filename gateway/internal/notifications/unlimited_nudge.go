@@ -70,6 +70,7 @@ type UnlimitedNudgeRunner struct {
 	lookup        TrialRecipientLookup
 	primaryLookup TrialRecipientLookup
 	paused        PausedFunc
+	writeGuard    WriteGuardFunc
 	now           func() time.Time
 	sleep         func(ctx context.Context, d time.Duration) error
 
@@ -113,6 +114,19 @@ func NewUnlimitedNudgeRunner(
 // suspensions that occurred during the batch stop the send.
 func (r *UnlimitedNudgeRunner) SetPrimaryLookup(fn TrialRecipientLookup) {
 	r.primaryLookup = fn
+}
+
+// SetWriteGuard installs an optional write guard checked around every
+// DB-mutating notification operation so replication fencing can drain cleanly.
+func (r *UnlimitedNudgeRunner) SetWriteGuard(fn WriteGuardFunc) {
+	r.writeGuard = fn
+}
+
+func (r *UnlimitedNudgeRunner) enterWrite() (func(), bool) {
+	if r.writeGuard == nil {
+		return func() {}, true
+	}
+	return r.writeGuard()
 }
 
 // SetClock replaces the clock and sleeper (tests).
@@ -227,72 +241,83 @@ func (r *UnlimitedNudgeRunner) RunOnce(ctx context.Context) (UnlimitedNudgeResul
 				continue
 			}
 
-			claimed, err := r.store.ClaimEmailNotification(ctx, trial.AccountID, storage.EmailTemplateUnlimitedTrialNudge, dayUTC, now)
-			if err != nil {
-				return res, err
-			}
-			if !claimed {
-				res.AlreadyClaimed++
-				continue
-			}
-
 			if attempted {
 				if err := r.sleep(ctx, interval); err != nil {
-					r.releaseClaim(ctx, trial.AccountID, dayUTC)
 					return res, err
 				}
 			}
 			attempted = true
 
-			// Re-verify account status, opt-in preference, and email on the primary
-			// handle right before sending (guards against unsubscribe or suspension
-			// during the batch or rate-limit sleep).
-			toEmail := rec.Email
-			if r.primaryLookup != nil {
-				fresh, err := r.primaryLookup(ctx, trial.AccountID)
+			stepErr := func() error {
+				leave, admitted := r.enterWrite()
+				if !admitted {
+					return errors.New("service paused mid-run")
+				}
+				defer leave()
+
+				claimed, err := r.store.ClaimEmailNotification(ctx, trial.AccountID, storage.EmailTemplateUnlimitedTrialNudge, dayUTC, now)
 				if err != nil {
-					slog.Warn("unlimited trial nudge primary eligibility re-check failed", "account_id", trial.AccountID, "error", err)
-					r.releaseClaim(ctx, trial.AccountID, dayUTC)
-					return res, err
+					return err
 				}
-				if !fresh.Eligible || !auth.DeliverableEmail(fresh.Email) {
-					r.finish(ctx, trial.AccountID, dayUTC, storage.EmailStatusSkipped, "")
-					res.NoLongerEligible++
-					continue
+				if !claimed {
+					res.AlreadyClaimed++
+					return nil
 				}
-				toEmail = fresh.Email
-			}
 
-			sendNow := r.now().UTC()
-			tok, err := r.signer.Sign(trial.AccountID, sendNow)
-			if err != nil {
-				res.Failed++
-				slog.Warn("unlimited trial nudge sign unsubscribe token failed", "account_id", trial.AccountID, "error", err)
-				r.finish(ctx, trial.AccountID, dayUTC, storage.EmailStatusFailed, "")
-				continue
-			}
-			unsubURL := strings.TrimRight(r.cfg.PublicAPIBaseURL, "/") + UnsubscribePath + "?token=" + url.QueryEscape(tok)
-			subject, htmlBody, textBody := RenderUnlimitedTrialNudge(unsubURL)
-
-			msgID, err := r.sender.Send(ctx, Message{
-				To:             toEmail,
-				Subject:        subject,
-				HTML:           htmlBody,
-				Text:           textBody,
-				UnsubscribeURL: unsubURL,
-				IdempotencyKey: fmt.Sprintf("unlimited-trial-nudge:%s:%s", trial.AccountID, trial.StripeSubscriptionID),
-			})
-			if err != nil {
-				res.Failed++
-				slog.Warn("unlimited trial nudge send failed", "account_id", trial.AccountID, "error", err)
-				r.finish(ctx, trial.AccountID, dayUTC, storage.EmailStatusFailed, "")
-				if errors.Is(err, ErrProviderStop) {
-					return res, err
+				// Re-verify account status, opt-in preference, and email on the primary
+				// handle right before sending (guards against unsubscribe or suspension
+				// during the batch or rate-limit sleep).
+				toEmail := rec.Email
+				if r.primaryLookup != nil {
+					fresh, err := r.primaryLookup(ctx, trial.AccountID)
+					if err != nil {
+						slog.Warn("unlimited trial nudge primary eligibility re-check failed", "account_id", trial.AccountID, "error", err)
+						r.releaseClaim(ctx, trial.AccountID, dayUTC)
+						return err
+					}
+					if !fresh.Eligible || !auth.DeliverableEmail(fresh.Email) {
+						r.finish(ctx, trial.AccountID, dayUTC, storage.EmailStatusSkipped, "")
+						res.NoLongerEligible++
+						return nil
+					}
+					toEmail = fresh.Email
 				}
-				continue
+
+				sendNow := r.now().UTC()
+				tok, err := r.signer.Sign(trial.AccountID, sendNow)
+				if err != nil {
+					res.Failed++
+					slog.Warn("unlimited trial nudge sign unsubscribe token failed", "account_id", trial.AccountID, "error", err)
+					r.finish(ctx, trial.AccountID, dayUTC, storage.EmailStatusFailed, "")
+					return nil
+				}
+				unsubURL := strings.TrimRight(r.cfg.PublicAPIBaseURL, "/") + UnsubscribePath + "?token=" + url.QueryEscape(tok)
+				subject, htmlBody, textBody := RenderUnlimitedTrialNudge(unsubURL)
+
+				msgID, err := r.sender.Send(ctx, Message{
+					To:             toEmail,
+					Subject:        subject,
+					HTML:           htmlBody,
+					Text:           textBody,
+					UnsubscribeURL: unsubURL,
+					IdempotencyKey: fmt.Sprintf("unlimited-trial-nudge:%s:%s", trial.AccountID, trial.StripeSubscriptionID),
+				})
+				if err != nil {
+					res.Failed++
+					slog.Warn("unlimited trial nudge send failed", "account_id", trial.AccountID, "error", err)
+					r.finish(ctx, trial.AccountID, dayUTC, storage.EmailStatusFailed, "")
+					if errors.Is(err, ErrProviderStop) {
+						return err
+					}
+					return nil
+				}
+				res.Sent++
+				r.finish(ctx, trial.AccountID, dayUTC, storage.EmailStatusSent, msgID)
+				return nil
+			}()
+			if stepErr != nil {
+				return res, stepErr
 			}
-			res.Sent++
-			r.finish(ctx, trial.AccountID, dayUTC, storage.EmailStatusSent, msgID)
 		}
 
 		if len(trials) < unlimitedNudgeFetchLimit {

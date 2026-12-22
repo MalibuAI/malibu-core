@@ -236,4 +236,8 @@ func TestAdConversionStoreAttributionAndOutboxLifecycle(t *testing.T) {
 	if err := store.db.QueryRow(`SELECT status, payload_json FROM ad_conversion_outbox WHERE id = ?`, claimed[0].ID).Scan(&status, &payloadJSON); err != nil || status != AdConversionStatusDead || payloadJSON != "{}" {
 		t.Fatalf("expected dead with scrubbed payload after cancel, status=%q payload=%q err=%v", status, payloadJSON, err)
 	}
+	// sanitizeAdString intentionally drops U+FFFD replacement runes along with invalid UTF-8.
+	if got := sanitizeAdString("ok\uFFFD!", 64); got != "ok!" {
+		t.Fatalf("sanitizeAdString U+FFFD = %q, want %q", got, "ok!")
+	}
 }

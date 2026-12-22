@@ -343,6 +343,7 @@ type closeRequest struct {
 	CompletionTokens    int64                    `json:"completion_tokens"`
 	VideoInput          *billing.VideoInputUsage `json:"video_input,omitempty"`
 	UseBound            bool                     `json:"use_bound"`
+	UseBoundObserved    bool                     `json:"use_bound_observed,omitempty"`
 	SettleReason        string                   `json:"settle_reason"`
 	SupplierOfferID     string                   `json:"supplier_offer_id,omitempty"`
 	SellerAccountID     string                   `json:"seller_account_id,omitempty"`
@@ -691,6 +692,7 @@ func (s *Service) handleClose(w http.ResponseWriter, r *http.Request) {
 		CompletionTokens:    req.CompletionTokens,
 		VideoInput:          req.VideoInput,
 		UseBound:            req.UseBound,
+		UseBoundObserved:    req.UseBoundObserved,
 		SettleReason:        req.SettleReason,
 		SupplierOfferID:     req.SupplierOfferID,
 		SellerAccountID:     req.SellerAccountID,

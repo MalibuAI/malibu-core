@@ -145,6 +145,17 @@ func (s *Store) Ping(ctx context.Context) error {
 	return s.db.PingContext(ctx)
 }
 
+// SetWALAutoCheckpoint configures SQLite's wal_autocheckpoint threshold (in
+// pages, bounded to [100, 65536]) so replication primaries can retain a
+// longer WAL history for incremental WAL-frame page tracking.
+func (s *Store) SetWALAutoCheckpoint(ctx context.Context, pages int) error {
+	if pages < 100 || pages > 65536 {
+		return fmt.Errorf("wal_autocheckpoint %d out of range [100, 65536]", pages)
+	}
+	_, err := s.db.ExecContext(ctx, fmt.Sprintf("PRAGMA wal_autocheckpoint = %d", pages))
+	return err
+}
+
 // maxKnownSchemaVersion is the highest schema_migrations.version this
 // binary understands. Version history:
 //
@@ -834,6 +845,16 @@ func (s *Store) ensureOAuthStateExpiresAtColumn(ctx context.Context) error {
 	return err
 }
 
+// ErrSchemaVersionAhead is returned when a database's schema_migrations
+// version exceeds this binary's max-known schema version.
+var ErrSchemaVersionAhead = errors.New("gateway DB schema version is ahead of this binary")
+
+// CheckSchemaVersionReadOnly verifies that db's schema_migrations version does
+// not exceed this binary's maxKnownSchemaVersion without modifying db.
+func CheckSchemaVersionReadOnly(ctx context.Context, db *sql.DB) error {
+	return (&Store{db: db}).checkSchemaVersionGate(ctx)
+}
+
 // checkSchemaVersionGate refuses to run Migrate when the DB carries
 // a schema version higher than this binary knows about. Protects
 // against the silent-corruption rollback scenario flagged in the
@@ -864,8 +885,8 @@ func (s *Store) checkSchemaVersionGateAt(ctx context.Context, maxKnown int64) er
 		return nil
 	}
 	if current.Int64 > maxKnown {
-		return fmt.Errorf("gateway DB schema_migrations.version=%d exceeds this binary's max-known version %d — refusing to open (issue #196 rollback safety). Restore from pre-deploy snapshot.",
-			current.Int64, maxKnown)
+		return fmt.Errorf("%w: gateway DB schema_migrations.version=%d exceeds this binary's max-known version %d — refusing to open (issue #196 rollback safety). Restore from pre-deploy snapshot.",
+			ErrSchemaVersionAhead, current.Int64, maxKnown)
 	}
 	return nil
 }

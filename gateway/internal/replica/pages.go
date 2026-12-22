@@ -42,14 +42,21 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"hash"
 )
 
 const (
-	// ProtocolVersion is the peer sync protocol spoken by this build.
+	// ProtocolVersion is the v1 block-diff peer sync protocol.
 	ProtocolVersion = 1
+	// ProtocolVersionDelta is the v2 protocol adding WAL-tracked page-delta sync.
+	ProtocolVersionDelta = 2
+	// wireModeBlockDiff sends full block hashes and all pages of differing blocks.
+	wireModeBlockDiff uint8 = 0
+	// wireModePageDelta sends only updated block hashes and individually dirty pages.
+	wireModePageDelta uint8 = 1
 	// DefaultBlockPages is the number of pages per hashed block (256 KiB at
 	// the default 4 KiB page size).
 	DefaultBlockPages = 64
@@ -176,4 +183,53 @@ func readManifest(ctx context.Context, q queryer, blockPages int) (Manifest, err
 		return Manifest{}, fmt.Errorf("%w: read %d of %d pages", errBadSnapshot, want-1, count)
 	}
 	return m, nil
+}
+
+// manifestDigest commits to a manifest's geometry and every block hash.
+func manifestDigest(m Manifest) [sha256.Size]byte {
+	h := sha256.New()
+	var buf [12]byte
+	binary.BigEndian.PutUint32(buf[0:4], uint32(m.PageSize))
+	binary.BigEndian.PutUint32(buf[4:8], uint32(m.PageCount))
+	binary.BigEndian.PutUint32(buf[8:12], uint32(m.BlockPages))
+	h.Write(buf[:])
+	for i := range m.Hashes {
+		h.Write(m.Hashes[i][:])
+	}
+	var out [sha256.Size]byte
+	copy(out[:], h.Sum(nil))
+	return out
+}
+
+// hashBlock computes the block hash for block index bi in the snapshot q reads.
+func hashBlock(ctx context.Context, q queryer, bi, blockPages, pageSize, pageCount int) ([sha256.Size]byte, error) {
+	first, last := blockRange(bi, blockPages, pageCount)
+	rows, err := q.QueryContext(ctx, `SELECT pgno, data FROM sqlite_dbpage WHERE pgno BETWEEN ? AND ? ORDER BY pgno`, first, last)
+	if err != nil {
+		return [sha256.Size]byte{}, fmt.Errorf("replica: read block %d: %w", bi, err)
+	}
+	defer rows.Close()
+	want := first
+	h := sha256.New()
+	for rows.Next() {
+		var pgno int
+		var data []byte
+		if err := rows.Scan(&pgno, &data); err != nil {
+			return [sha256.Size]byte{}, fmt.Errorf("replica: scan block %d page: %w", bi, err)
+		}
+		if pgno != want || len(data) != pageSize {
+			return [sha256.Size]byte{}, fmt.Errorf("%w: page %d (want %d) has %d bytes", errBadSnapshot, pgno, want, len(data))
+		}
+		hashPage(h, pgno, data)
+		want++
+	}
+	if err := rows.Err(); err != nil {
+		return [sha256.Size]byte{}, fmt.Errorf("replica: read block %d: %w", bi, err)
+	}
+	if want != last+1 {
+		return [sha256.Size]byte{}, fmt.Errorf("%w: block %d incomplete (%d..%d)", errBadSnapshot, bi, first, last)
+	}
+	var out [sha256.Size]byte
+	copy(out[:], h.Sum(nil))
+	return out, nil
 }

@@ -8005,6 +8005,8 @@ var gatewayEmittedErrorCodes = []string{
 	// SPEC-006-R031 instant signup.
 	"invalid_email", "invalid_agent", "email_not_accepted", "email_sign_in_required", "instant_signup_disabled",
 	"promo_signin_required",
+	// SPEC-006 v0.9.166 replication fence.
+	"replication_fenced", "replication_not_primary", "invalid_drain_timeout", "replication_fence_aborted",
 }
 
 // TestGatewayErrorCodeCompleteness closes L-R2-2 (round-2 3-lane re-audit):

@@ -42,6 +42,9 @@ type Server struct {
 	startedAt     time.Time
 	// buyerHold is the in-memory rollout buyer hold (SPEC-006-R027).
 	buyerHold buyerHoldState
+	// replicationFence is the in-memory primary handoff fence (separate from
+	// buyerHold so fencing never clobbers a rollout hold).
+	replicationFence replicationFenceState
 	// readiness backs GET /readyz (draining after MarkNotReady).
 	readiness readinessState
 	// replicationMetrics, when set on a replication primary, appends
@@ -174,9 +177,11 @@ type Server struct {
 	demandRetention                       time.Duration
 	demandQueueMu                         sync.RWMutex
 	demandQueue                           chan storage.DemandEvent
+	demandFlushCh                         chan chan struct{}
 	demandQueueDone                       chan struct{}
 	demandQueueClosed                     bool
 	demandDroppedTotal                    atomic.Uint64
+	journalRecoveryMu                     sync.Mutex
 	// modelSlots holds the limits.model_shared_concurrency slots, keyed by
 	// normalized model id.
 	modelSlotsMu      sync.Mutex
@@ -682,6 +687,9 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/admin/demand-latency", s.handleDemandLatency)
 	mux.HandleFunc("/admin/kill-switch", s.handleKillSwitch)
 	mux.HandleFunc("/admin/buyer-hold", s.handleBuyerHold)
+	mux.HandleFunc("/admin/replication/status", s.handleAdminReplicationStatus)
+	mux.HandleFunc("/admin/replication/fence", s.handleAdminReplicationFence)
+	mux.HandleFunc("/admin/replication/unfence", s.handleAdminReplicationUnfence)
 	mux.HandleFunc("/admin/capacity-signal", s.handleCapacitySignal)
 	mux.HandleFunc("/admin/signup-metrics", s.handleSignupMetrics)
 	mux.HandleFunc("/admin/signups/summary", s.handleSignupsSummary)
@@ -802,14 +810,22 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 		}
 		if stripped := stripInternalMacProviderHeaders(r.Header); len(stripped) > 0 {
 			slog.Warn("internal header injection stripped", "request_id", requestID, "headers", stripped)
-			if s.shouldPersistInternalHeaderAudit(r) {
-				_ = s.store.InsertAuditEvent(context.Background(), storage.AuditEvent{
-					EventID: mustID("audit"), RequestID: requestID, Actor: "public_ingress", Type: "internal_header_injection_stripped",
-					Payload: fmt.Sprintf(`{"headers":%q}`, strings.Join(stripped, ",")), CreatedAt: s.now(),
-				})
-			} else {
-				unauthenticatedInternalProbes.Add(1)
-			}
+			func() {
+				leave, ok := s.EnterBackgroundWriter()
+				if !ok {
+					unauthenticatedInternalProbes.Add(1)
+					return
+				}
+				defer leave()
+				if s.shouldPersistInternalHeaderAudit(r) {
+					_ = s.store.InsertAuditEvent(context.Background(), storage.AuditEvent{
+						EventID: mustID("audit"), RequestID: requestID, Actor: "public_ingress", Type: "internal_header_injection_stripped",
+						Payload: fmt.Sprintf(`{"headers":%q}`, strings.Join(stripped, ",")), CreatedAt: s.now(),
+					})
+				} else {
+					unauthenticatedInternalProbes.Add(1)
+				}
+			}()
 		}
 		w.Header().Set("X-Request-ID", requestID)
 		if malibuAliasRoute(r.URL.Path) {
@@ -835,6 +851,12 @@ func (s *Server) middleware(next http.Handler) http.Handler {
 			s.writeBuyerHeld(w, r)
 			return
 		}
+		leaveFence, fenced := s.enterReplicationFence(r)
+		if fenced {
+			s.writeReplicationFenced(w, r)
+			return
+		}
+		defer leaveFence()
 		ctx := context.WithValue(r.Context(), requestIDKey{}, requestID)
 		ctx = context.WithValue(ctx, requestIDClassKey{}, requestIDClass)
 		defer func() {
@@ -3281,6 +3303,8 @@ var gatewayRetryableByCode = map[string]bool{
 	"device_auth_failed": true, "device_auth_busy": true, "device_code_attempts_exceeded": true,
 	// Public GET /v1/speed: the Unlimited covered model is briefly unknown.
 	"speed_unavailable": true,
+	// Planned replication handover fence (SPEC-006 v0.9.166).
+	"replication_fenced": true,
 	// SPEC-056 seller API: store, vault or identity briefly unavailable, and
 	// the per-minute probe and SIWE challenge budgets.
 	"seller_auth_unavailable": true, "seller_auth_failed": true, "seller_probe_rate_limited": true,
@@ -3672,6 +3696,9 @@ var gatewayPermanentCodes = map[string]bool{
 	"api_key_generation_failed":     true,
 	"wallet_login_failed":           true,
 	"invalid_json":                  true,
+	"replication_not_primary":       true,
+	"invalid_drain_timeout":         true,
+	"replication_fence_aborted":     true,
 }
 
 func gatewayRetryable(code string) bool {
@@ -3703,6 +3730,7 @@ var gatewayRetryAfterByCode = map[string]string{
 	"plan_slots_busy":                "1",
 	"no_provider_available":          "1",
 	"request_body_timeout":           "1",
+	"replication_fenced":             "2",
 }
 
 // gatewayTransientRetryAfterSeconds is a modest, bounded backoff hint the

@@ -3182,14 +3182,15 @@ func newRoutedChatRequest(ctx context.Context, target routedUpstreamTarget, body
 		return nil, err
 	}
 	// Only send Authorization, Content-Type, Accept (plus Accept-Encoding:
-	// identity for SSE streams to avoid upstream gzip buffering), and the
-	// gateway-owned traffic class of an Unlimited Plan request.
+	// identity for SSE streams to avoid upstream gzip buffering), the
+	// gateway-owned traffic class of an Unlimited Plan request, and the
+	// opaque per-account HMAC reference to Malibu relay targets (/_relay/).
 	req.Header.Set("Authorization", "Bearer "+target.apiKey)
 	req.Header.Set("Content-Type", "application/json")
 	if isUnlimitedTrafficClass(ctx) {
 		req.Header.Set(trafficClassHeader, trafficClassUnlimited)
 	}
-	if ref := freeAccessAccountRefFrom(ctx); ref != "" {
+	if ref := freeAccessAccountRefFrom(ctx); ref != "" && isRelayBaseURL(target.baseURL) {
 		req.Header.Set(freeAccessAccountRefHeader, ref)
 	}
 	if stream {
@@ -3288,6 +3289,14 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			demand.markGatewayFailure(http.StatusTooManyRequests, errCodeFreeModelUnavailable)
 			s.writeFreeAccessRefusal(w, http.StatusTooManyRequests, errCodeFreeModelUnavailable, freeAccessRetryAfterUnavailable)
 			return true
+		}
+	} else if subject.AccountID != "" &&
+		subject.DemoIdentity == "" &&
+		subject.WalletSessionID == "" &&
+		!strings.HasPrefix(subject.AccountID, "demo:") &&
+		freeAccessAccountRefFrom(r.Context()) == "" {
+		if ref := s.routerBackend.freeAccessAccountRef(subject.AccountID); ref != "" {
+			r = r.WithContext(withFreeAccessAccountRef(r.Context(), ref))
 		}
 	}
 	totalConfiguredTargets := len(rawTargets)

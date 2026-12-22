@@ -1,6 +1,7 @@
 package router
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -40,6 +41,8 @@ type freeHarness struct {
 	relayFreeRetryAfter string
 	relayModels         []string
 	relayRefs           []string
+	relayClasses        []string
+	directRefs          []string
 	directHits          int
 }
 
@@ -102,6 +105,7 @@ func newFreeHarness(t *testing.T, enabled bool) *freeHarness {
 		e.mu.Lock()
 		e.relayModels = append(e.relayModels, body.Model)
 		e.relayRefs = append(e.relayRefs, r.Header.Get(freeAccessAccountRefHeader))
+		e.relayClasses = append(e.relayClasses, r.Header.Get(trafficClassHeader))
 		status, ra := e.relayFreeStatus, e.relayFreeRetryAfter
 		e.mu.Unlock()
 		if body.Model == freeTestModel && status != http.StatusOK {
@@ -117,6 +121,7 @@ func newFreeHarness(t *testing.T, enabled bool) *freeHarness {
 	directSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		e.mu.Lock()
 		e.directHits++
+		e.directRefs = append(e.directRefs, r.Header.Get(freeAccessAccountRefHeader))
 		e.mu.Unlock()
 		ok(w, "direct")
 	}))
@@ -218,15 +223,20 @@ func TestFreeAccessServesFreeHoldOnRelayOnlyWithAccountRef(t *testing.T) {
 	if len(closes) != 1 || closes[0].UseBound || closes[0].HoldID != "hold-"+admits[0].RequestID {
 		t.Fatalf("the free hold must be closed with usage: %+v", closes)
 	}
-	// A paid request carries no account ref.
-	if rec := e.chat(freeTestPaidModel); rec.Code != http.StatusOK {
+	// A paid request carries no account ref to direct non-relay upstreams,
+	// and never forwards a client-supplied copy.
+	if rec := e.post("/v1/chat/completions", `{"model":"`+freeTestPaidModel+`","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`,
+		map[string]string{freeAccessAccountRefHeader: "far_spoofedspoofedspoofed"}); rec.Code != http.StatusOK {
 		t.Fatalf("paid request: %d %s", rec.Code, rec.Body.String())
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	for i, m := range e.relayModels {
-		if m != freeTestModel && e.relayRefs[i] != "" {
-			t.Fatalf("paid relay request must not carry an account ref: %q", e.relayRefs[i])
+	if len(e.directRefs) == 0 {
+		t.Fatalf("expected direct non-relay upstream to be called")
+	}
+	for _, dref := range e.directRefs {
+		if dref != "" {
+			t.Fatalf("non-relay direct upstream must not receive an account ref: %q", dref)
 		}
 	}
 }
@@ -467,3 +477,197 @@ func TestFreeAccessModelsListOrderSlotsAndDiscovery(t *testing.T) {
 		}
 	}
 }
+
+func newRelayFirstHarness(t *testing.T, cacheSecret string, unlimited bool) (*freeHarness, *Server) {
+	t.Helper()
+	e := &freeHarness{admitMode: "ok", relayFreeStatus: http.StatusOK}
+	coordSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/poolz":
+			writeJSON(w, http.StatusOK, map[string]any{"pool": []any{}})
+		case routedBillingAdmitPath:
+			var req routedBillingAdmitRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			resp := routedBillingAdmitResponse{
+				HoldID: "hold-" + req.RequestID, AccountID: req.AccountID, RequestID: req.RequestID,
+				Model: req.Model, Funding: "prepaid", Day: req.Day, BoundCredits: 1000,
+				UnlimitedApplied: unlimited && !req.FreeAccess,
+			}
+			if req.FreeAccess {
+				resp.BoundCredits, resp.FreeAccessApplied = 0, true
+			}
+			writeJSON(w, http.StatusOK, resp)
+		case routedBillingClosePath:
+			var req routedBillingCloseRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			writeJSON(w, http.StatusOK, map[string]any{"hold_id": req.HoldID, "gross_credits": 0})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(coordSrv.Close)
+	ok := func(w http.ResponseWriter, model string) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"c1","object":"chat.completion","model":"`+model+`","usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12},"choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`)
+	}
+	relaySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Model string `json:"model"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		e.mu.Lock()
+		e.relayModels = append(e.relayModels, body.Model)
+		e.relayRefs = append(e.relayRefs, r.Header.Get(freeAccessAccountRefHeader))
+		e.relayClasses = append(e.relayClasses, r.Header.Get(trafficClassHeader))
+		e.mu.Unlock()
+		ok(w, body.Model)
+	}))
+	t.Cleanup(relaySrv.Close)
+	directSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		e.mu.Lock()
+		e.directHits++
+		e.directRefs = append(e.directRefs, r.Header.Get(freeAccessAccountRefHeader))
+		e.mu.Unlock()
+		ok(w, "direct")
+	}))
+	t.Cleanup(directSrv.Close)
+	e.relayURL = relaySrv.URL + "/_relay/text"
+
+	models := []config.RouterBackendModelConfig{{
+		ID: freeTestPaidModel, UpstreamID: freeTestPaidUpstream, ContextWindow: 128000, MaxOutputTokens: 4096, APIKey: "sk-up",
+		Upstreams: []config.RouterBackendUpstreamConfig{
+			{BaseURL: e.relayURL, UpstreamID: freeTestPaidUpstream},
+			{BaseURL: directSrv.URL, UpstreamID: "direct-1214"},
+		},
+	}}
+	h, store, _, cfg := newTestHarnessConfig(t, fakeOAuth{}, func(c *config.Config) {
+		c.Coordinator.BuyerURL = coordSrv.URL
+		c.Coordinator.OperatorURL = coordSrv.URL
+		c.Coordinator.ServiceToken = "svc-tok"
+		c.Settlement.JournalRecoveryGraceSeconds = 10
+		c.Quotas.AccountConcurrency = 8
+		c.RouterBackend = config.RouterBackendConfig{
+			Enabled: true, BaseURL: e.relayURL, APIKey: "sk-up", TimeoutSeconds: 10,
+			MaxConcurrency: 16, PerModelConcurrency: 8, CacheKeySecret: cacheSecret,
+			BreakerFailureThreshold: 2, BreakerCooldownSeconds: 30, RateLimitCooldownSeconds: 30, Models: models,
+			FreeAccess: config.RouterBackendFreeAccessConfig{Enabled: true},
+		}
+	}, func(s *Server) { e.srv = s })
+	e.h = h
+	e.key = createAccountAndKey(t, store, cfg, "acct_free")
+	return e, e.srv
+}
+
+func TestRelayAccountRefPaidAndSpoofIgnored(t *testing.T) {
+	e, _ := newRelayFirstHarness(t, "relay-ref-secret", false)
+	want := e.srv.routerBackend.freeAccessAccountRef("acct_free")
+	if !regexp.MustCompile(`^far_[0-9a-f]{32}$`).MatchString(want) {
+		t.Fatalf("unexpected ref format %q", want)
+	}
+	rec := e.post("/v1/chat/completions", `{"model":"`+freeTestPaidModel+`","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`,
+		map[string]string{freeAccessAccountRefHeader: "far_spoofedspoofedspoofed"})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("paid relay request: %d %s", rec.Code, rec.Body.String())
+	}
+	recFree := e.post("/v1/chat/completions", `{"model":"`+freeTestModel+`","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`, nil)
+	if recFree.Code != http.StatusOK {
+		t.Fatalf("free relay request: %d %s", recFree.Code, recFree.Body.String())
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if len(e.relayRefs) != 2 || e.relayRefs[0] != want || e.relayRefs[1] != want {
+		t.Fatalf("paid and free relay requests must share opaque account ref %q, got %v", want, e.relayRefs)
+	}
+	if e.directHits != 0 {
+		t.Fatalf("expected relay-first request not to hit direct upstream")
+	}
+}
+
+func TestRelayAccountRefUnlimitedForwardsBothHeaders(t *testing.T) {
+	e, _ := newRelayFirstHarness(t, "relay-ref-secret", true)
+	want := e.srv.routerBackend.freeAccessAccountRef("acct_free")
+	rec := e.post("/v1/chat/completions", `{"model":"`+freeTestPaidModel+`","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("unlimited relay request: %d %s", rec.Code, rec.Body.String())
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if len(e.relayRefs) != 1 || e.relayRefs[0] != want {
+		t.Fatalf("unlimited relay ref = %v, want [%q]", e.relayRefs, want)
+	}
+	if len(e.relayClasses) != 1 || e.relayClasses[0] != trafficClassUnlimited {
+		t.Fatalf("unlimited relay traffic class = %v, want [%q]", e.relayClasses, trafficClassUnlimited)
+	}
+}
+
+func TestRelayAccountRefEmptySecretPaidSucceedsFreeFailsClosed(t *testing.T) {
+	e, _ := newRelayFirstHarness(t, "relay-ref-secret", false)
+	e.srv.routerBackend.cacheSecret = nil
+	recPaid := e.post("/v1/chat/completions", `{"model":"`+freeTestPaidModel+`","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`,
+		map[string]string{freeAccessAccountRefHeader: "far_spoofedspoofedspoofed"})
+	if recPaid.Code != http.StatusOK {
+		t.Fatalf("paid relay request with empty cacheSecret must succeed: %d %s", recPaid.Code, recPaid.Body.String())
+	}
+	recFree := e.post("/v1/chat/completions", `{"model":"`+freeTestModel+`","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`, nil)
+	if recFree.Code != http.StatusTooManyRequests {
+		t.Fatalf("free relay request with empty cacheSecret must fail closed 429: %d %s", recFree.Code, recFree.Body.String())
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if len(e.relayRefs) != 1 || e.relayRefs[0] != "" {
+		t.Fatalf("paid relay request with empty cacheSecret must send no account ref, got %v", e.relayRefs)
+	}
+}
+
+func TestNewRoutedChatRequestAccountRefRelayOnly(t *testing.T) {
+	ctx := withFreeAccessAccountRef(context.Background(), "far_0123456789abcdef0123456789abcdef")
+	relayReq, err := newRoutedChatRequest(ctx, routedUpstreamTarget{baseURL: "https://relay.example/_relay/text", apiKey: "k"}, []byte(`{}`), false, nil)
+	if err != nil {
+		t.Fatalf("relay req: %v", err)
+	}
+	if got := relayReq.Header.Get(freeAccessAccountRefHeader); got != "far_0123456789abcdef0123456789abcdef" {
+		t.Fatalf("relay req account ref = %q", got)
+	}
+	directReq, err := newRoutedChatRequest(ctx, routedUpstreamTarget{baseURL: "https://direct.example", apiKey: "k"}, []byte(`{}`), false, nil)
+	if err != nil {
+		t.Fatalf("direct req: %v", err)
+	}
+	if got := directReq.Header.Get(freeAccessAccountRefHeader); got != "" {
+		t.Fatalf("direct req must not carry account ref, got %q", got)
+	}
+}
+
+func TestRelayAccountRefSkippedForDemoAndWalletSubjects(t *testing.T) {
+	cases := []struct {
+		name    string
+		subject usageSubject
+	}{
+		{"demo_identity", usageSubject{AccountID: "acct_1", DemoIdentity: "demo-id"}},
+		{"wallet_session", usageSubject{AccountID: "acct_1", WalletSessionID: "ws_1"}},
+		{"demo_prefix", usageSubject{AccountID: "demo:ip123"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e, _ := newRelayFirstHarness(t, "relay-ref-secret", false)
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"`+freeTestPaidModel+`","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`))
+			req.Header.Set(freeAccessAccountRefHeader, "far_spoofedspoofedspoofed")
+			cfg, ok := e.srv.routerBackend.matchModel(freeTestPaidModel)
+			if !ok {
+				t.Fatalf("model missing")
+			}
+			rec := httptest.NewRecorder()
+			chat := chatRequest{Model: freeTestPaidModel, MaxTokens: int64Ptr(64)}
+			_ = e.srv.dispatchRoutedChatWithPolicy(rec, req, cfg, tc.subject, []byte(`{"model":"`+freeTestPaidModel+`","max_tokens":64,"messages":[{"role":"user","content":"hi"}]}`), chat, &demandTelemetryState{}, false, false, false, nil, e.srv.policy())
+			e.mu.Lock()
+			refs := append([]string(nil), e.relayRefs...)
+			e.mu.Unlock()
+			for _, ref := range refs {
+				if ref != "" {
+					t.Fatalf("%s must not forward account ref, got %q", tc.name, ref)
+				}
+			}
+		})
+	}
+}
+
+func int64Ptr(v int64) *int64 { return &v }

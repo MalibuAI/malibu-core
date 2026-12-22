@@ -32,8 +32,10 @@ import (
 
 const (
 	// freeAccessAccountRefHeader carries the opaque per-account reference
-	// to the relay. Set by the gateway only: routed upstream requests carry
-	// allowlisted headers, so a client copy is never forwarded.
+	// to Malibu relay targets (/_relay/) on authenticated routed requests
+	// (free-access, paid, and Unlimited). Set by the gateway only: routed
+	// upstream requests carry allowlisted headers, so a client copy is never
+	// forwarded, and non-relay upstreams never receive this header.
 	freeAccessAccountRefHeader = "X-Malibu-Account-Ref"
 	// freeAccessPaidAlternativeHeader names the paid model on free refusals.
 	freeAccessPaidAlternativeHeader = "X-Malibu-Paid-Alternative"
@@ -132,8 +134,8 @@ func (m *routerBackendManager) freeAccessTargets(modelCfg config.RouterBackendMo
 }
 
 // freeAccessAccountRef is the opaque, stable per-account reference sent to
-// the relay: an HMAC of the account id under the gateway's routed secret,
-// never the account id itself.
+// Malibu relay targets (/_relay/): an HMAC of the account id under the
+// gateway's routed secret, never the account id itself.
 func (m *routerBackendManager) freeAccessAccountRef(accountID string) string {
 	if m == nil || accountID == "" || len(m.cacheSecret) == 0 {
 		return ""

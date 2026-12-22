@@ -47,6 +47,8 @@ type Server struct {
 	replicationFence replicationFenceState
 	// readiness backs GET /readyz (draining after MarkNotReady).
 	readiness readinessState
+	// dbWrite is the /healthz check of the database write connection.
+	dbWrite dbWriteProbe
 	// replicationMetrics, when set on a replication primary, appends
 	// gateway_replication_* gauges to operator-visible /metrics output.
 	replicationMetrics func() string
@@ -779,6 +781,9 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	// last retention pass's numbers without querying.
 	if rm, ok := s.store.(retentionMetricsSource); ok && s.privacyMetricsAllowed(r) {
 		_, _ = w.Write([]byte(rm.RetentionMetricsPrometheus()))
+	}
+	if s.privacyMetricsAllowed(r) { // database load is internal
+		_, _ = w.Write([]byte(s.dbWritePrometheus()))
 	}
 	if s.replicationMetrics != nil && s.privacyMetricsAllowed(r) {
 		_, _ = w.Write([]byte(s.replicationMetrics()))
@@ -2220,9 +2225,7 @@ func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), time.Second)
-	defer cancel()
-	if err := s.store.Ping(ctx); err != nil {
+	if !s.dbHealthy(r.Context()) {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"status": "unavailable", "version": s.version, "buyer_hold": s.buyerHoldActive()})
 		return
 	}

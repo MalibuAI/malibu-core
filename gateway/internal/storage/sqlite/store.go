@@ -145,6 +145,14 @@ func (s *Store) Ping(ctx context.Context) error {
 	return s.db.PingContext(ctx)
 }
 
+// WriteConnWaits reports how often and for how long in total callers waited
+// for this handle's connection. On the writable handle that is the single
+// write connection.
+func (s *Store) WriteConnWaits() (int64, time.Duration) {
+	st := s.db.Stats()
+	return st.WaitCount, st.WaitDuration
+}
+
 // SetWALAutoCheckpoint configures SQLite's wal_autocheckpoint threshold (in
 // pages, bounded to [100, 65536]) so replication primaries can retain a
 // longer WAL history for incremental WAL-frame page tracking.

@@ -427,6 +427,17 @@ func (s *Server) maybeUnlockWalletFreeTierOnChain(ctx context.Context, r *http.R
 		Payload:   fmt.Sprintf(`{"reason":%q,"chain":%q}`, reason, chain),
 		CreatedAt: now,
 	}
+	// Chain signals say nothing about a freeze, and an account on the free tier
+	// makes no balance reads, so ask the coordinator first and refuse when it
+	// cannot answer. The lock is held from the read through the upgrade, so a
+	// concurrent revocation runs entirely before or after both.
+	mu := s.fundingStateLock(accountID)
+	mu.Lock()
+	defer mu.Unlock()
+	balance, err := s.fetchInternalPrepaidBalance(ctx, accountID)
+	if err != nil || !json.Valid(balance) || balanceBlockReason(balance) != "" {
+		return false
+	}
 	upgraded, err := upgrader.UpgradeWalletPrepaidToDefaultWithCaps(ctx, accountID, windowStart, now, caps, audit)
 	if err != nil || !upgraded {
 		return false

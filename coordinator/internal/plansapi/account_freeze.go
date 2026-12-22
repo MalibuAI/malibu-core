@@ -1,6 +1,7 @@
 package plansapi
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strings"
@@ -38,8 +39,9 @@ func NewAccountFreezeHandler(deps AdminDeps) *AccountFreezeHandler {
 type accountFreezeRequest struct {
 	AccountID string `json:"account_id"`
 	Note      string `json:"note"`
-	// MaxFreezeID (unfreeze only, optional) keeps newer freezes active.
-	MaxFreezeID *int64 `json:"max_freeze_id,omitempty"`
+	// MaxFreezeID (unfreeze only, optional) keeps newer freezes active. Raw so
+	// that an explicit null is refused instead of releasing everything.
+	MaxFreezeID json.RawMessage `json:"max_freeze_id"`
 }
 
 func (h *AccountFreezeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -86,8 +88,7 @@ func (h *AccountFreezeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 	}
 	var maxID int64
 	if req.MaxFreezeID != nil {
-		maxID = *req.MaxFreezeID
-		if freeze || maxID <= 0 {
+		if err := json.Unmarshal(req.MaxFreezeID, &maxID); err != nil || freeze || maxID <= 0 {
 			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_max_freeze_id", "max_freeze_id is a positive freeze id and applies to unfreeze only")
 			return
 		}

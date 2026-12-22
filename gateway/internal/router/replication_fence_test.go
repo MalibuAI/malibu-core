@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -444,5 +446,60 @@ func TestReplicationDemoteResetRetryAfterTransientError(t *testing.T) {
 	}
 	if attempts.Load() != 2 {
 		t.Fatalf("attempts = %d, want 2", attempts.Load())
+	}
+}
+
+// TestReplicationFencePreparesBeforeFencing: BeforeFence runs while the primary
+// still serves. If it fails, or the primary is unfenced meanwhile, nothing is
+// fenced; a retry on a fenced primary does not run it again.
+func TestReplicationFencePreparesBeforeFencing(t *testing.T) {
+	var srv *Server
+	var calls int
+	var prepare func() error
+	h, s := newReadinessHarness(t, func(cfg *config.Config) {
+		cfg.Coordinator.OperatorKey = "op_secret"
+	}, WithReplicationFence(ReplicationFenceHooks{
+		Role: "primary",
+		BeforeFence: func(_ context.Context, skip bool) ([]string, error) {
+			if skip {
+				return []string{"gateway: not tracked"}, nil
+			}
+			calls++
+			if srv.ReplicationFenced() {
+				t.Error("fenced while preparing")
+			}
+			return nil, prepare()
+		},
+	}))
+	srv = s
+	body := ""
+	fence := func() *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/admin/replication/fence", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer op_secret")
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, req)
+		return rr
+	}
+	prepare = func() error { return errors.New("no hash") }
+	if rr := fence(); rr.Code != http.StatusConflict || !strings.Contains(rr.Body.String(), "replication_fence_prepare_failed") || srv.ReplicationFenced() {
+		t.Fatalf("failed preparation: %d %s, fenced=%v", rr.Code, rr.Body.String(), srv.ReplicationFenced())
+	}
+	prepare = func() error { srv.SetReplicationFenced(false); return nil }
+	if rr := fence(); rr.Code != http.StatusConflict || srv.ReplicationFenced() {
+		t.Fatalf("unfenced while preparing: %d %s, fenced=%v", rr.Code, rr.Body.String(), srv.ReplicationFenced())
+	}
+	prepare = func() error { return nil }
+	for i := 0; i < 2; i++ {
+		if rr := fence(); rr.Code != http.StatusOK || !srv.ReplicationFenceDrained() {
+			t.Fatalf("fence %d: %d %s", i, rr.Code, rr.Body.String())
+		}
+	}
+	if calls != 3 {
+		t.Fatalf("prepared %d times, want 3", calls)
+	}
+	srv.SetReplicationFenced(false)
+	body = `{"skip_full_hash":true}`
+	if rr := fence(); rr.Code != http.StatusOK || calls != 3 || !strings.Contains(rr.Body.String(), `"warnings":["gateway: not tracked"]`) {
+		t.Fatalf("skipped preparation: %d %s, prepared %d times", rr.Code, rr.Body.String(), calls)
 	}
 }

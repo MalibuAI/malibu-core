@@ -1,6 +1,6 @@
 module github.com/MalibuAI/malibu-core/node
 
-go 1.26.4
+go 1.26.12
 
 require (
 	github.com/gobwas/ws v1.5.0

@@ -1272,3 +1272,72 @@ func TestSalesSinglePassTruncationBetweenDayAndHour(t *testing.T) {
 		t.Fatalf("daily_spend_truncated=%v want true (boundary row is 48h old, inside 7d daily window)", body["daily_spend_truncated"])
 	}
 }
+
+func TestSalesSinglePassHourlyWiderThanDaily(t *testing.T) {
+	if _, err := asInt64(1.5, "credits"); err == nil {
+		t.Fatal("expected error for non-integer float64 credits")
+	}
+	if v, err := asInt64(float64(42), "credits"); err != nil || v != 42 {
+		t.Fatalf("asInt64(42.0)=%d err=%v want 42 nil", v, err)
+	}
+	old := salesHoldsRowWindow
+	salesHoldsRowWindow = 2
+	t.Cleanup(func() { salesHoldsRowWindow = old })
+	h, db := newTestExplorer(t, nil)
+	now := time.Now().UTC().Truncate(time.Hour)
+	// With days=1 and spend_hours=72, 48h ago is inside the 72h hourly window
+	// (sinceHour[:10] < sinceDay) and strictly outside the 1-day daily window.
+	olderDay := now.Add(-54 * time.Hour).Format(time.RFC3339Nano)
+	inHourlyOnly := now.Add(-48 * time.Hour).Format(time.RFC3339Nano)
+	fresh := now.Add(-5 * time.Minute).Format(time.RFC3339Nano)
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stmt, err := tx.Prepare(`INSERT INTO prepaid_holds (account_id, request_id, model, bound_credits, after_credit_id, status, charged_credits, created_at_utc, process_epoch)
+		VALUES ('acct_w', ?, 'm/w', 0, 0, 'charged', 100, ?, 'e')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stmt.Exec("b0", olderDay); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stmt.Exec("h0", inHourlyOnly); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stmt.Exec("f0", fresh); err != nil {
+		t.Fatal(err)
+	}
+	if err := stmt.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	bStore, err := billing.NewStore(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := bStore.BackfillRoutedChargeRollupsSync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	resp := requestExplorer(t, h, http.MethodGet, "/admin/explorer/sales?days=1&spend_hours=72", "operator-key")
+	if resp.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", resp.Code, resp.Body.String())
+	}
+	body := decodeObject(t, resp)
+	if body["spend_truncated"] != true {
+		t.Fatalf("spend_truncated=%v want true (boundary row is 54h old, inside 72h hourly window)", body["spend_truncated"])
+	}
+	if body["daily_spend_truncated"] != false {
+		t.Fatalf("daily_spend_truncated=%v want false (boundary row is 54h old, outside 1d daily window)", body["daily_spend_truncated"])
+	}
+	hs := body["hourly_spend"].([]any)
+	if len(hs) != 2 {
+		t.Fatalf("hourly_spend=%v want 2 rows (48h ago + fresh)", hs)
+	}
+	ds := body["daily_spend"].([]any)
+	if len(ds) != 1 {
+		t.Fatalf("daily_spend=%v want 1 row (fresh only, 48h ago excluded)", ds)
+	}
+}

@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"regexp"
 	"sort"
@@ -308,8 +309,12 @@ func (Store) Sales(ctx context.Context, q ReadDB, p salesParams) (map[string]any
 	// Single-pass row-bounded scan of prepaid_holds covering both hourly and daily windows.
 	// SQLite applies `rowid > MAX(rowid) - salesHoldsRowWindow` across the table before
 	// date filtering, so scanning once with min(sinceDay, sinceHour[:10]) returns the
-	// exact union of the two previous row-bounded scans while keeping the truncation
-	// boundary lookup identical. sinceHour is always 13-char UTC "2006-01-02T15" (line 184).
+	// exact union of the two previous row-bounded scans. prepaid_holds.created_at_utc
+	// stores UTC-only timestamps (RFC3339Nano with 'T', or SQLite datetime('now') with ' ';
+	// never non-UTC offsets), so replace(substr(created_at_utc, 1, 13), ' ', 'T') aligns
+	// space-formatted UTC rows with sinceHour ("2006-01-02T15", UTC) and routed/media rows.
+	// Both spend_truncated and daily_spend_truncated below are unchanged and compare the
+	// single salesHoldsRowWindow boundary row independently against sinceHour and sinceDay.
 	minHoldsSince := sinceDay
 	if len(sinceHour) >= 10 && sinceHour[:10] < minHoldsSince {
 		minHoldsSince = sinceHour[:10]
@@ -547,6 +552,9 @@ func asInt64(v any, col string) (int64, error) {
 	case int:
 		return int64(n), nil
 	case float64:
+		if math.IsNaN(n) || math.IsInf(n, 0) || math.Trunc(n) != n {
+			return 0, fmt.Errorf("explorer sales: non-integer %s value %v", col, n)
+		}
 		return int64(n), nil
 	default:
 		return 0, fmt.Errorf("explorer sales: unexpected %s type %T", col, v)

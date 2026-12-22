@@ -3643,6 +3643,7 @@ var gatewayPermanentCodes = map[string]bool{
 	// the stated boundary, so retrying it unchanged cannot succeed.
 	"invalid_privacy_mode": true, "privacy_mode_unsatisfied": true,
 	"invalid_sort_header":             true,
+	"unsupported_parameter":           true, // §5.4.6 item 5
 	"invalid_trust_header":            true,
 	"conflicting_header_alias":        true, // SPEC-006-R038
 	"zdr_stateful_unsupported":        true,

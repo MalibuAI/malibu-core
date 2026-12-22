@@ -43,6 +43,7 @@ type chatRequest struct {
 	Tools               json.RawMessage   `json:"tools"`
 	PromptCacheKey      json.RawMessage   `json:"prompt_cache_key"`
 	User                json.RawMessage   `json:"user"`
+	Provider            json.RawMessage   `json:"provider"`
 }
 
 type tokenUsage struct {
@@ -541,6 +542,9 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	if adapter := responsesAdapterFromContext(r.Context()); adapter != nil {
 		translatedBody, translateErr := adapter.translateRequest(body)
 		if translateErr != nil {
+			if translateErr.param == "provider" {
+				logProviderFieldRejected(r, accountID)
+			}
 			writeResponsesTranslationError(w, http.StatusBadRequest, translateErr)
 			return
 		}
@@ -553,6 +557,9 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		}
 		translatedBody, translateErr := adapter.translateRequest(r.Header, body)
 		if translateErr != nil {
+			if translateErr.param == "provider" {
+				logProviderFieldRejected(r, accountID)
+			}
 			writeAnthropicMessagesError(w, http.StatusBadRequest, translateErr.typ, translateErr.code, translateErr.message)
 			return
 		}
@@ -560,6 +567,11 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		body = translatedBody
 	}
 	chat, err := parseChatRequest(body)
+	if errors.Is(err, errProviderFieldUnsupported) {
+		logProviderFieldRejected(r, accountID)
+		writeSpec019PreflightError(w, http.StatusBadRequest, "unsupported_parameter", providerFieldUnsupportedMessage, "provider")
+		return
+	}
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request", err.Error())
 		return
@@ -5470,6 +5482,15 @@ func writeProviderDisconnectedSSE(w http.ResponseWriter) {
 	writeSSEError(w, "Provider disconnected during streaming", "server_error", "provider_disconnected")
 }
 
+var errProviderFieldUnsupported = errors.New(providerFieldUnsupportedMessage)
+
+// logProviderFieldRejected keeps the refusals countable per account and
+// endpoint. The field's value is buyer input and is not logged.
+func logProviderFieldRejected(r *http.Request, accountID string) {
+	slog.Info("provider routing field rejected",
+		"request_id", requestID(r), "account_id", accountID, "path", r.URL.Path)
+}
+
 func parseChatRequest(body []byte) (chatRequest, error) {
 	var req chatRequest
 	if err := validateChatRequestFieldNames(body); err != nil {
@@ -5477,6 +5498,9 @@ func parseChatRequest(body []byte) (chatRequest, error) {
 	}
 	if err := json.Unmarshal(body, &req); err != nil {
 		return chatRequest{}, errors.New("Malformed JSON")
+	}
+	if !jsonRawIsEmptyValue(req.Provider) {
+		return chatRequest{}, errProviderFieldUnsupported
 	}
 	if strings.TrimSpace(req.Model) == "" && len(req.Models) == 0 {
 		return chatRequest{}, errors.New("model is required")

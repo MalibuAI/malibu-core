@@ -23,6 +23,8 @@ type anthropicMessagesTranslationError struct {
 	typ     string
 	code    string
 	message string
+	// param names the refused field for logs; the Anthropic error shape has none.
+	param string
 }
 
 func (e anthropicMessagesTranslationError) Error() string { return e.message }
@@ -110,7 +112,7 @@ type anthropicMessageCacheHint struct {
 	blocks []map[string]any
 }
 
-var anthropicKnownTopLevelKeys = []string{"model", "models", "max_tokens", "system", "messages", "tools", "tool_choice", "stream", "stop_sequences", "temperature", "top_p", "top_k", "metadata", "service_tier", "thinking", "output_config", "output_format"}
+var anthropicKnownTopLevelKeys = []string{"model", "models", "max_tokens", "system", "messages", "tools", "tool_choice", "stream", "stop_sequences", "temperature", "top_p", "top_k", "metadata", "service_tier", "thinking", "output_config", "output_format", "provider"}
 
 // anthropicThinkingToReasoningEffort maps Messages `thinking` to the chat
 // `reasoning_effort` the provider passes to the chat template (SPEC-018
@@ -605,6 +607,7 @@ func (a *anthropicMessagesAdapter) setFallbackStreamUsage(promptTokens, completi
 func (a *anthropicMessagesAdapter) translateRequest(header http.Header, body []byte) ([]byte, *anthropicMessagesTranslationError) {
 	// SPEC-006 §20 (#2107 D3): `anthropic-beta` tokens and unknown top-level
 	// keys are accepted and ignored, as SDK clients send both by default.
+	// `provider` is the exception (§5.4.6 item 5).
 	_ = header
 	if anthropicRawHasDuplicateKeys(body) {
 		return nil, &anthropicMessagesTranslationError{typ: "invalid_request_error", code: "invalid_request", message: "request body contains duplicate keys"}
@@ -618,6 +621,12 @@ func (a *anthropicMessagesAdapter) translateRequest(header http.Header, body []b
 		case "model", "models", "max_tokens", "system", "messages", "tools", "tool_choice", "stream", "stop_sequences", "temperature", "top_p", "metadata", "service_tier", "thinking", "output_config", "output_format":
 		case "top_k":
 			return nil, &anthropicMessagesTranslationError{typ: "invalid_request_error", code: "unsupported_content_shape", message: "top_k is not supported"}
+		case "provider":
+			// Not ignored like other unknown keys: it states routing or
+			// privacy constraints that this gateway would not apply.
+			if !jsonRawIsEmptyValue(value) {
+				return nil, &anthropicMessagesTranslationError{typ: "invalid_request_error", code: "unsupported_parameter", message: providerFieldUnsupportedMessage, param: "provider"}
+			}
 		default:
 			// Unknown keys (anthropic_beta, container, context_management,
 			// mcp_servers, ...) are ignored, never forwarded. A case variant

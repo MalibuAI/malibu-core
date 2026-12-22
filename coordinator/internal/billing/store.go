@@ -828,6 +828,9 @@ CREATE INDEX IF NOT EXISTS idx_lqr_request_latest ON ledger_quarantine_resolutio
 	if err := s.ensureSiblingEvidenceIndexes(ctx); err != nil {
 		return err
 	}
+	if err := s.ensureAdConversionTables(ctx); err != nil {
+		return err
+	}
 	return s.validateRequestLog(ctx)
 }
 

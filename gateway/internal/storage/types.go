@@ -76,12 +76,13 @@ type OAuthState struct {
 }
 
 type OAuthHandoff struct {
-	TokenHash  []byte
-	AccountID  string
-	Action     string
-	CreatedAt  time.Time
-	ExpiresAt  time.Time
-	ConsumedAt time.Time
+	TokenHash    []byte
+	AccountID    string
+	Action       string
+	IsNewAccount bool
+	CreatedAt    time.Time
+	ExpiresAt    time.Time
+	ConsumedAt   time.Time
 }
 
 // DeviceAuthorization is one RFC 8628 device authorization (SPEC-006-R040,

@@ -120,6 +120,9 @@ func TestOAuthHandoffFlowRoundTrip(t *testing.T) {
 	if handoff == "" {
 		t.Fatalf("callback did not include handoff query, location=%s", callbackLoc.String())
 	}
+	if callbackLoc.Query().Has("is_new_account") || strings.Contains(callbackLoc.Fragment, "is_new_account") {
+		t.Fatalf("callback redirect must never expose is_new_account in URL, location=%s", callbackLoc.String())
+	}
 	if got := callbackResp.Header().Get("Referrer-Policy"); got != "no-referrer" {
 		t.Fatalf("Referrer-Policy=%q want no-referrer (token leaks via referrer chain otherwise)", got)
 	}
@@ -149,10 +152,14 @@ func TestOAuthHandoffFlowRoundTrip(t *testing.T) {
 		t.Fatalf("exchange Cache-Control=%q want no-store", got)
 	}
 	var reply struct {
-		APIKey string `json:"api_key"`
+		APIKey       string `json:"api_key"`
+		IsNewAccount *bool  `json:"is_new_account"`
 	}
 	if err := json.Unmarshal(exchangeResp.Body.Bytes(), &reply); err != nil {
 		t.Fatalf("decode exchange body: %v", err)
+	}
+	if reply.IsNewAccount == nil || !*reply.IsNewAccount {
+		t.Fatalf("expected is_new_account=true on initial signup handoff, got %v", reply.IsNewAccount)
 	}
 	if !strings.HasPrefix(reply.APIKey, "mp_") {
 		t.Fatalf("api_key=%q must start with mp_", reply.APIKey)
@@ -187,6 +194,48 @@ func TestOAuthHandoffFlowRoundTrip(t *testing.T) {
 	}
 	if keys, err := store.ListAPIKeys(context.Background(), account.AccountID); err != nil || len(keys) != 1 {
 		t.Fatalf("keys after replay=%d err=%v", len(keys), err)
+	}
+
+	// Returning account sign-in (action=mint) must report is_new_account=false.
+	retStartReq := httptest.NewRequest(http.MethodGet, startPath+"&action=mint", nil)
+	retStartResp := httptest.NewRecorder()
+	h.ServeHTTP(retStartResp, retStartReq)
+	if retStartResp.Code != http.StatusFound {
+		t.Fatalf("returning start status=%d body=%s", retStartResp.Code, retStartResp.Body.String())
+	}
+	retLoc, err := url.Parse(retStartResp.Header().Get("Location"))
+	if err != nil {
+		t.Fatalf("parse returning start location: %v", err)
+	}
+	retCallbackReq := httptest.NewRequest(http.MethodGet, "/auth/github/callback?code=ok&state="+url.QueryEscape(retLoc.Query().Get("state")), nil)
+	for _, c := range retStartResp.Result().Cookies() {
+		retCallbackReq.AddCookie(c)
+	}
+	retCallbackResp := httptest.NewRecorder()
+	h.ServeHTTP(retCallbackResp, retCallbackReq)
+	if retCallbackResp.Code != http.StatusFound {
+		t.Fatalf("returning callback status=%d body=%s", retCallbackResp.Code, retCallbackResp.Body.String())
+	}
+	retCallbackLoc, err := url.Parse(retCallbackResp.Header().Get("Location"))
+	if err != nil {
+		t.Fatalf("parse returning callback location: %v", err)
+	}
+	retBody, _ := json.Marshal(map[string]string{"handoff": retCallbackLoc.Query().Get("handoff")})
+	retExchangeReq := httptest.NewRequest(http.MethodPost, "/auth/handoff/exchange", bytes.NewReader(retBody))
+	retExchangeReq.Header.Set("Content-Type", "application/json")
+	retExchangeResp := httptest.NewRecorder()
+	h.ServeHTTP(retExchangeResp, retExchangeReq)
+	if retExchangeResp.Code != http.StatusOK {
+		t.Fatalf("returning exchange status=%d body=%s", retExchangeResp.Code, retExchangeResp.Body.String())
+	}
+	var retReply struct {
+		IsNewAccount *bool `json:"is_new_account"`
+	}
+	if err := json.Unmarshal(retExchangeResp.Body.Bytes(), &retReply); err != nil {
+		t.Fatalf("decode returning exchange body: %v", err)
+	}
+	if retReply.IsNewAccount == nil || *retReply.IsNewAccount {
+		t.Fatalf("expected is_new_account=false on returning account login, got %v", retReply.IsNewAccount)
 	}
 }
 

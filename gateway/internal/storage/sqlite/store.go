@@ -312,6 +312,9 @@ func (s *Store) Migrate(ctx context.Context) error {
 	if err := s.ensureOAuthHandoffsTable(ctx); err != nil {
 		return err
 	}
+	if err := s.ensureOAuthHandoffsIsNewAccountColumn(ctx); err != nil {
+		return err
+	}
 	if err := s.ensureUsageEventsCompositePK(ctx); err != nil {
 		return err
 	}
@@ -975,6 +978,47 @@ func (s *Store) ensureOAuthHandoffsTable(ctx context.Context) error {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(12, ?)`, encodeTime(time.Now().UTC())); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) ensureOAuthHandoffsIsNewAccountColumn(ctx context.Context) error {
+	tx, err := s.beginImmediate(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	rows, err := tx.QueryContext(ctx, `PRAGMA table_info('oauth_handoffs')`)
+	if err != nil {
+		return err
+	}
+	hasCol := false
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notNull int
+		var dflt sql.NullString
+		var pk int
+		if err := rows.Scan(&cid, &name, &ctype, &notNull, &dflt, &pk); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		if name == "is_new_account" {
+			hasCol = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if hasCol {
+		return tx.Commit()
+	}
+	if _, err := tx.ExecContext(ctx, `ALTER TABLE oauth_handoffs ADD COLUMN is_new_account INTEGER NOT NULL DEFAULT 0 CHECK (is_new_account IN (0, 1))`); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -2073,10 +2117,14 @@ func (s *Store) StoreOAuthHandoff(ctx context.Context, handoff storage.OAuthHand
 	if !handoff.ConsumedAt.IsZero() {
 		consumedAt = encodeTime(handoff.ConsumedAt)
 	}
+	isNew := 0
+	if handoff.IsNewAccount {
+		isNew = 1
+	}
 	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO oauth_handoffs(token_hash, account_id, action, created_at, expires_at, consumed_at)
-		VALUES(?, ?, ?, ?, ?, ?)`,
-		handoff.TokenHash, handoff.AccountID, handoff.Action, encodeTime(handoff.CreatedAt), encodeTime(handoff.ExpiresAt), consumedAt)
+		INSERT INTO oauth_handoffs(token_hash, account_id, action, is_new_account, created_at, expires_at, consumed_at)
+		VALUES(?, ?, ?, ?, ?, ?, ?)`,
+		handoff.TokenHash, handoff.AccountID, handoff.Action, isNew, encodeTime(handoff.CreatedAt), encodeTime(handoff.ExpiresAt), consumedAt)
 	return err
 }
 
@@ -2090,18 +2138,20 @@ func (s *Store) ConsumeOAuthHandoff(ctx context.Context, tokenHash []byte, key s
 	}
 	defer tx.Rollback()
 	var handoff storage.OAuthHandoff
+	var isNew int
 	var expiresAt string
 	var consumedAt string
 	if err := tx.QueryRowContext(ctx, `
-		SELECT h.account_id, h.action, h.expires_at, h.consumed_at
+		SELECT h.account_id, h.action, h.is_new_account, h.expires_at, h.consumed_at
 		FROM oauth_handoffs h JOIN accounts a ON a.account_id = h.account_id
 		WHERE h.token_hash = ? AND a.status = 'active'`,
-		tokenHash).Scan(&handoff.AccountID, &handoff.Action, &expiresAt, &consumedAt); err != nil {
+		tokenHash).Scan(&handoff.AccountID, &handoff.Action, &isNew, &expiresAt, &consumedAt); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return storage.OAuthHandoff{}, storage.ErrNotFound
 		}
 		return storage.OAuthHandoff{}, err
 	}
+	handoff.IsNewAccount = isNew != 0
 	if consumedAt != "" || !now.Before(decodeTime(expiresAt)) {
 		return storage.OAuthHandoff{}, storage.ErrNotFound
 	}

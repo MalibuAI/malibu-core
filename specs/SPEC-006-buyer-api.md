@@ -1,7 +1,9 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.167 (2026-12-22, Phase 4b TEE prod/standby volume and C1 alignment, primary replication compose wiring, and image repin)
+**Version:** 0.9.168 (2026-12-22, OAuth `is_new_account` and Unlimited checkout attribution passthrough)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.54, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.168 (2026-12-22):** `POST /auth/handoff/exchange` returns additive boolean `is_new_account` (persisted on `oauth_handoffs`, matching wallet verify). `POST /v1/plans/unlimited/checkout` forwards the buyer's trimmed `User-Agent` header (invalid UTF-8 stripped, truncated on a rune boundary to 512 bytes) only on that route; attribution persistence and webhook dispatch follow in Parts 2–3.
 
 **Change log v0.9.167 (2026-12-22):** TEE production and standby compose alignment for primary/standby promotion (`#188` item 2, phase 4b); no Go code or non-replicated buyer API changes.
 

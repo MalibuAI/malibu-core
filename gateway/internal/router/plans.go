@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/augstar/macprovider-gateway/internal/auth"
 	"github.com/augstar/macprovider-gateway/internal/storage"
@@ -97,12 +98,35 @@ func (s *Server) handlePlansProxy(w http.ResponseWriter, r *http.Request) {
 		if email := s.unlimitedBuyerEmail(r.Context(), validation.AccountID); email != "" {
 			extraHeaders = map[string]string{plansBuyerEmailHeader: email}
 		}
+		if ua := truncateUTF8Bytes(strings.TrimSpace(r.UserAgent()), 512); ua != "" {
+			if extraHeaders == nil {
+				extraHeaders = map[string]string{}
+			}
+			extraHeaders["User-Agent"] = ua
+		}
 	}
 	s.proxyInternalPlansRoute(w, r, validation.AccountID, method, route, body, extraHeaders, func(_ []byte) {
 		if route == "subscribe" || route == "unlimited/activate" {
 			s.notePrepaid(r.Context(), validation.AccountID)
 		}
 	})
+}
+
+// truncateUTF8Bytes strips invalid UTF-8 sequences and truncates s to at most
+// maxBytes on a valid UTF-8 rune boundary.
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	s = strings.ToValidUTF8(s, "")
+	if len(s) <= maxBytes {
+		return s
+	}
+	end := maxBytes
+	for end > 0 && !utf8.RuneStart(s[end]) {
+		end--
+	}
+	return s[:end]
 }
 
 // subscribesUnlimited reports a subscribe body for the Unlimited tier,

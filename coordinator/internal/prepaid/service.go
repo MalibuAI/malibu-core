@@ -360,6 +360,9 @@ func (s *Service) tick(ctx context.Context) {
 	if ss, ok := s.store.(StripeStore); ok && s.stripeOpen() {
 		s.reconcileAutoRecharges(ctx, ss)
 	}
+	if cs, ok := s.store.(AccountClosureStore); ok {
+		s.reconcileAccountClosures(ctx, cs)
+	}
 	if us, ok := s.store.(interface {
 		UnlockPendingStripePromoGrants(ctx context.Context, limit int, now time.Time) (int, error)
 	}); ok {
@@ -484,6 +487,10 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case route == "balance" && r.Method == http.MethodGet:
 		s.writeBalance(w, r, account[0], http.StatusOK, "")
+	case route == "account-closure" && r.Method == http.MethodGet:
+		s.previewAccountClosure(w, r, account[0])
+	case route == "account-closure" && r.Method == http.MethodPost:
+		s.closeAccount(w, r, account[0])
 	case route == "topup" && r.Method == http.MethodPost:
 		s.topUp(w, r, account[0])
 	case route == "deposit-intent" && r.Method == http.MethodPost:

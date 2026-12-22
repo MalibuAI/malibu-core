@@ -1,6 +1,6 @@
 # SPEC-052 - Prepaid Wallet Balance
 
-**Version:** 0.9.1
+**Version:** 0.9.2
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/Augustas11/macprovider/issues/2644
@@ -9,7 +9,7 @@ Issue: https://github.com/Augustas11/macprovider/issues/2644
 {
   "spec_id": "SPEC-052",
   "title": "Prepaid Wallet Balance",
-  "version": "0.9.1",
+  "version": "0.9.2",
   "path": "specs/SPEC-052-prepaid-wallet-balance.md",
   "status": "draft",
   "owner": "@Augustas11",
@@ -417,6 +417,7 @@ one wallet top-up followed by one paid request through the Malibu gateway.
 
 ## 5. Changelog
 
+- 0.9.2 - Account closures (SPEC-005 §2.1g): a closed account has no available balance, and card payments are refused with `stripe_account_frozen`.
 - 0.9.1 - SPEC-052-R008: account freezes (operator or Stripe early fraud warning, SPEC-005 §2.1f) refuse card payments with `stripe_account_frozen`.
 - 0.9.0 - Document optional `base_hd` per-account watch-only BIP-44 Base USDC deposit descriptor on `GET /v1/balance` (cross-referenced to SPEC-053-R007).
 - 0.8.0 - Align SPEC-052-R008 Stripe default minimum top-up to `$9.00` (matching the `$9` Starter Plan), expose bounded Malibu Plans `preset_amounts_usd` (`$9/$19/$49/$149`) on `GET /v1/balance`, and fix fallback Checkout redirect URLs to `/console/balance/?stripe=success|cancel` on allowlisted `malibu.tech` origins.

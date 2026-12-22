@@ -578,6 +578,8 @@ func main() {
 	// SPEC-006-R033: advance open video jobs (this gateway's and, once their
 	// lease lapses, a stopped peer's) until shutdown.
 	go gatewayRouter.RunVideoPoller(bgCtx)
+	// SPEC-006 §5.16: finish started account deletions.
+	go gatewayRouter.RunAccountDeletionWorker(bgCtx, time.Minute)
 	// Daily quota-refill email (malibu-core#208); returns at once unless
 	// notifications.enabled is true.
 	go gatewayRouter.RunQuotaRefillNotifier(bgCtx)

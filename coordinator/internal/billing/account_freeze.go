@@ -72,8 +72,10 @@ type AccountFreeze struct {
 // AccountFreezeStatus is an account's freeze state for the operator.
 type AccountFreezeStatus struct {
 	AccountID string `json:"account_id"`
-	// Frozen reports an active account freeze.
+	// Frozen reports an active account freeze, or a closed account.
 	Frozen bool `json:"frozen"`
+	// Closed reports that the owner deleted the account. It is permanent.
+	Closed bool `json:"closed"`
 	// SpendBlocked also covers an open dispute or an owed clawback, which
 	// releasing a freeze does not clear.
 	SpendBlocked bool `json:"spend_blocked"`
@@ -93,15 +95,20 @@ func (s *Store) ensureAccountFreezeTables(ctx context.Context) error {
 	return nil
 }
 
+// accountFrozenSQL is true while account ?1 is frozen or closed (SPEC-005
+// §2.1g): a closed account is blocked everywhere a frozen one is.
+const accountFrozenSQL = `(EXISTS(SELECT 1 FROM account_freezes WHERE account_id = ?1 AND released_at_utc = '')
+    OR EXISTS(SELECT 1 FROM account_closures WHERE account_id = ?1))`
+
 func accountFrozenQ(ctx context.Context, q allowanceDB, accountID string) (bool, error) {
 	var frozen bool
-	if err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM account_freezes WHERE account_id = ? AND released_at_utc = '')`, accountID).Scan(&frozen); err != nil {
+	if err := q.QueryRowContext(ctx, `SELECT `+accountFrozenSQL, accountID).Scan(&frozen); err != nil {
 		return false, fmt.Errorf("account freeze: lookup: %w", err)
 	}
 	return frozen, nil
 }
 
-// AccountFrozen reports whether the account has an active freeze.
+// AccountFrozen reports whether the account has an active freeze or is closed.
 func (s *Store) AccountFrozen(ctx context.Context, accountID string) (bool, error) {
 	return accountFrozenQ(ctx, s.db, strings.TrimSpace(accountID))
 }
@@ -209,6 +216,9 @@ func (s *Store) AccountFreezeStatusFor(ctx context.Context, accountID string) (A
 	out := AccountFreezeStatus{
 		AccountID: accountID, Frozen: bal.AccountFrozen, SpendBlocked: bal.StripeBlocked(),
 		UnspentPaidCredits: bal.RawUSDCAvailable(),
+	}
+	if out.Closed, err = accountClosedQ(ctx, s.db, accountID); err != nil {
+		return AccountFreezeStatus{}, err
 	}
 	if out.LiveCardSubscription, err = hasRow(ctx, s.db, "freeze live sub", `SELECT EXISTS(SELECT 1 FROM unlimited_subscriptions WHERE account_id = ? AND cancel_at_period_end = 0 AND status IN (`+unlimitedLiveStatusSQL+`))`, accountID); err != nil {
 		return AccountFreezeStatus{}, err

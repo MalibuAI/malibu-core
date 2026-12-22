@@ -53,7 +53,9 @@
         "POST /v1/auth/device/start",
         "POST /v1/auth/device/lookup",
         "POST /v1/auth/device/approve",
-        "POST /v1/auth/device/poll"
+        "POST /v1/auth/device/poll",
+        "POST /admin/accounts/deletion/lookup",
+        "POST /admin/accounts/deletion"
       ],
       "state_mutated": [
         "gateway.sqlite:oauth_states",
@@ -65,7 +67,8 @@
         "gateway.sqlite:wallet_auth_challenges",
         "gateway.sqlite:wallet_session_challenges",
         "gateway.sqlite:wallet_sessions",
-        "gateway.sqlite:device_authorizations"
+        "gateway.sqlite:device_authorizations",
+        "gateway.sqlite:account_deletions"
       ],
       "owner_files": [
         "gateway/internal/auth/demo.go",
@@ -86,7 +89,10 @@
         "gateway/internal/storage/email.go",
         "gateway/internal/router/device_auth.go",
         "gateway/internal/storage/sqlite/device_auth.go",
-        "gateway/internal/router/request_body.go"
+        "gateway/internal/router/request_body.go",
+        "gateway/internal/router/account_deletion.go",
+        "gateway/internal/storage/account_deletion.go",
+        "gateway/internal/storage/sqlite/account_deletion.go"
       ],
       "formal_spec": "golden/specs/buyer-auth.spec.json",
       "broken_config": "golden/specs/buyer-auth.broken.json",
@@ -115,7 +121,8 @@
         "gateway/internal/auth/golden_fuzz_test.go",
         "gateway/internal/auth/wallet_login_test.go",
         "gateway/internal/router/wallet_auth_test.go",
-        "gateway/internal/router/instant_signup_test.go"
+        "gateway/internal/router/instant_signup_test.go",
+        "gateway/internal/router/account_deletion_test.go"
       ],
       "adrs": ["ADR-001", "ADR-002", "ADR-003", "ADR-004"]
     },
@@ -313,6 +320,8 @@
         "GET /v1/balance",
         "POST /admin/accounts/freeze",
         "POST /admin/accounts/unfreeze",
+        "GET /internal/prepaid/account-closure",
+        "POST /internal/prepaid/account-closure",
         "POST /v1/balance/topup",
         "POST /v1/balance/deposit-intent",
         "POST /v1/balance/deposit-tx",
@@ -376,6 +385,7 @@
         "billing.sqlite:prepaid_stripe_payments",
         "billing.sqlite:prepaid_stripe_disputes",
         "billing.sqlite:account_freezes",
+        "billing.sqlite:account_closures",
         "billing.sqlite:prepaid_stripe_auto_recharge",
         "billing.sqlite:prepaid_balances",
         "billing.sqlite:prepaid_holds",
@@ -418,6 +428,8 @@
         "coordinator/internal/billing/prepaid_stripe.go",
         "coordinator/internal/billing/account_freeze.go",
         "coordinator/internal/plansapi/account_freeze.go",
+        "coordinator/internal/billing/account_closure.go",
+        "coordinator/internal/prepaid/account_closure.go",
         "coordinator/internal/billing/promo_stripe_payg.go",
         "coordinator/internal/billing/promo_credits.go",
         "coordinator/internal/billing/prepaid_ledger_totals.go",
@@ -493,6 +505,8 @@
         "coordinator/internal/billing/account_freeze_test.go",
         "coordinator/internal/plansapi/account_freeze_test.go",
         "coordinator/internal/prepaid/account_freeze_test.go",
+        "coordinator/internal/billing/account_closure_test.go",
+        "coordinator/internal/prepaid/account_closure_test.go",
         "coordinator/internal/billing/prepaid_base_hd_test.go",
         "coordinator/internal/prepaid/base_hd_test.go",
         "coordinator/internal/prepaid/service_base_hd_test.go",

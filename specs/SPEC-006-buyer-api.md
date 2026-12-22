@@ -1,7 +1,9 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.177 (2026-12-22, operator key scopes)
+**Version:** 0.9.178 (2026-12-23, account deletion by an operator)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.54, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.178 (2026-12-23):** §5.16 (new): permanent account deletion by an operator, `POST /admin/accounts/deletion/lookup` and `POST /admin/accounts/deletion`. An OAuth sign-in to a blocked account now returns `?error=account_blocked` instead of a key that cannot be used. New error codes: `account_deletion_unavailable` (retryable), `account_deletion_blocked`, `deletion_not_confirmed`, `deletion_account_not_found`, `invalid_account_deletion`. New gateway table `account_deletions`.
 
 **Change log v0.9.177 (2026-12-22):** New `SPEC-006-R042`: the gateway's operator routes take one of three keys from a new `admin` config block, each with its own scope: `admin.operator_key` for the general `/admin/*` routes and the operator branch of buyer routes, `admin.replication_key` for replication control (fence, unfence, demote-reset, standby promote) and `GET /admin/replication/status`, and `admin.read_key` for `GET` on the status and metrics routes. A set key holds at least 32 bytes and all keys differ from each other and from `coordinator.operator_key`, or the gateway does not start. `admin.accept_legacy_operator_key` (default `true` in this release) keeps `coordinator.operator_key` accepted on every operator route; with `false` it is only the credential the gateway presents to the coordinator. `/metrics` (internal readers) adds `gateway_admin_auth_failures_total{class}`, `gateway_admin_legacy_key_accepted_total{class}` and `gateway_admin_legacy_key_enabled`. In the TEE production deployment the public origin forwards only `/admin/tickets`, `/admin/tickets/*` and `GET` on three read routes and `/admin/seller/analytics`; every other `/admin/*` path is served on the instance origin only. Buyer routes are unchanged.
 
@@ -3867,6 +3869,17 @@ Asynchronous video generation (`SPEC-006-R033`): create, poll, list, cancel and 
 ### 5.15 `POST /v1/audio/speech`, `POST /v1/audio/transcriptions`, `GET /v1/realtime`
 
 Routed voice (`SPEC-006-R041`) on the operator's configured voice upstreams, billed per character or per second through the media lane. These routes never reach provider Macs.
+
+### 5.16 `/admin/accounts/deletion` permanent account deletion
+
+An owner asks for deletion by email. An operator checks that the account is theirs and deletes it here. There is no buyer route, no waiting period and no undo. Both routes take the general operator key (SPEC-006-R042) and only `POST`.
+
+1. **Lookup.** `POST /admin/accounts/deletion/lookup` with `{"query"}`, which is an account id, a sign-in email (any case) or a wallet address, matched whole. It returns at most 5 `accounts` (`more: true` when there are others), each with its status, sign-ins, `preview` (SPEC-005 §2.1g; `null` when the coordinator cannot be asked) and the state of a started `deletion`. It is a `POST` so that the email stays out of URLs and access logs. For an account with no sign-in the operator needs other proof of ownership: an API key alone is not enough.
+2. **Deletion.** `POST /admin/accounts/deletion` with `{"account_id","confirm","note"}`. `confirm` MUST repeat the account id (`400` `deletion_not_confirmed`). `note` is the operator's reference for the request, at most 200 characters; it is kept for good in the audit event, so a note with an `@` is refused (`400` `invalid_account_deletion`). An unknown account answers `404` `deletion_account_not_found`, a preview with blockers `409` `account_deletion_blocked`, and an unreachable coordinator `503` `account_deletion_unavailable`. Nothing is changed in any of these cases. The gateway adds the blocker `partner_account` for a wholesale account.
+3. **At once, in one transaction:** the account is blocked, its API keys and wallet sessions are revoked, and pending sign-ins and the email address are removed. No request authenticates as the account after that, and an OAuth sign-in to a blocked account returns `?error=account_blocked`.
+4. **Then:** seller offers and seller keys are removed, the coordinator closes the billing side, sticky routing is purged, and the gateway erases the sign-ins, signup IP, key labels, support threads, email log, feedback comments, wallet fingerprints and content hash key. The answer is `status: "deleted"`, or `"in_progress"` with `deletion.waiting_on` naming the step that is left (`open_dispute` while a card dispute holds the records). A worker retries every minute at first and at most every 6 hours later. Repeating the call for a started deletion retries at once and reports its state.
+5. **What stays:** the account id with its usage, quota, payment and key-event rows, and append-only audit events. The same person can open a new account.
+6. **Restores.** After restoring a backup the operator MUST delete again the accounts deleted since it was taken, before serving traffic.
 
 ## 6. Identity and auth
 

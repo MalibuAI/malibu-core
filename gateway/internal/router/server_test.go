@@ -8007,6 +8007,7 @@ var gatewayEmittedErrorCodes = []string{
 	// SPEC-006-R031 instant signup.
 	"invalid_email", "invalid_agent", "email_not_accepted", "email_sign_in_required", "instant_signup_disabled",
 	"promo_signin_required",
+	"deletion_not_confirmed", "account_deletion_blocked", "account_deletion_unavailable", "invalid_account_deletion", "deletion_account_not_found",
 	// SPEC-006 v0.9.166 replication fence.
 	"replication_fenced", "replication_not_primary", "invalid_drain_timeout", "replication_fence_aborted", "replication_fence_prepare_failed",
 	"replication_demote_in_progress", "invalid_demote_confirmation", "replication_not_fenced_drained",

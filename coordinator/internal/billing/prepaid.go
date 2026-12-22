@@ -176,7 +176,7 @@ type PrepaidBalance struct {
 	PromoGranted, PromoSpent, PromoHeld    int64
 	StripeDisputeFrozen                    bool
 	StripeClawbackOwed                     int64
-	// AccountFrozen is an active account_freezes row (operator or Stripe
+	// AccountFrozen is a closed account or an active account_freezes row (operator or Stripe
 	// early fraud warning), independent of disputes.
 	AccountFrozen bool
 }
@@ -230,7 +230,10 @@ func (s *Store) ensurePrepaidTables(ctx context.Context) error {
 	if err := s.ensureAccountFreezeTables(ctx); err != nil {
 		return err
 	}
-	return s.ensurePrepaidStripeTables(ctx)
+	if err := s.ensurePrepaidStripeTables(ctx); err != nil {
+		return err
+	}
+	return s.ensureAccountClosureTables(ctx)
 }
 
 // prepaidBalance reads routed and media prepaid spend from the
@@ -287,7 +290,7 @@ SELECT COALESCE((SELECT paid_credits FROM prepaid_balances WHERE account_id = ?1
               OR EXISTS(SELECT 1 FROM prepaid_stripe_disputes WHERE account_id = ?1 AND status = 'open')
             THEN 1 ELSE 0 END,
        COALESCE((SELECT clawback_owed_credits FROM prepaid_stripe_customers WHERE account_id = ?1), 0),
-       EXISTS(SELECT 1 FROM account_freezes WHERE account_id = ?1 AND released_at_utc = '')`,
+       `+accountFrozenSQL,
 		accountID).Scan(
 		&b.PaidCredits, &b.SpentCredits, &b.HeldCredits,
 		&b.PromoGranted, &b.PromoSpent, &b.PromoHeld,

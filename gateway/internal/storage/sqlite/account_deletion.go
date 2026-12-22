@@ -1,0 +1,294 @@
+package sqlite
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/augstar/macprovider-gateway/internal/storage"
+)
+
+// SPEC-006 §5.16 permanent account deletion. BeginAccountDeletion shuts the
+// account at once; EraseDeletedAccount removes the personal data after the
+// coordinator has closed the billing side. The accounts row, usage, quota and
+// key-event rows stay under the account id, with nothing left that names the
+// person.
+const accountDeletionDDL = `
+CREATE TABLE IF NOT EXISTS account_deletions (
+	account_id TEXT PRIMARY KEY,
+	request_id TEXT NOT NULL DEFAULT '',
+	requested_at INTEGER NOT NULL,
+	erased_at INTEGER NOT NULL DEFAULT 0,
+	attempts INTEGER NOT NULL DEFAULT 0,
+	next_attempt_at INTEGER NOT NULL DEFAULT 0,
+	last_error TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_account_deletions_due ON account_deletions(next_attempt_at) WHERE erased_at = 0;
+CREATE TRIGGER IF NOT EXISTS account_deletions_no_delete BEFORE DELETE ON account_deletions
+BEGIN
+	SELECT RAISE(ABORT, 'account_deletions are permanent');
+END;
+`
+
+// The append-only guards stay, with one opening each: blanking the personal
+// field of a deleted account.
+const feedbackEventsNoUpdateTriggerDDL = `CREATE TRIGGER feedback_events_no_update BEFORE UPDATE ON feedback_events
+WHEN NOT (NEW.comment = '' AND NEW.event_id IS OLD.event_id AND NEW.request_id IS OLD.request_id
+	AND NEW.account_id IS OLD.account_id AND NEW.scope IS OLD.scope AND NEW.rating IS OLD.rating AND NEW.created_at IS OLD.created_at
+	AND EXISTS (SELECT 1 FROM account_deletions d WHERE d.account_id = OLD.account_id))
+BEGIN
+	SELECT RAISE(ABORT, 'feedback_events are append-only');
+END`
+
+const signupEventsNoUpdateTriggerDDL = `CREATE TRIGGER signup_events_no_update BEFORE UPDATE ON signup_events
+WHEN NOT (NEW.client_ip = '' AND NEW.event_id IS OLD.event_id AND NEW.account_id IS OLD.account_id
+	AND NEW.provider IS OLD.provider AND NEW.created_at IS OLD.created_at
+	AND EXISTS (SELECT 1 FROM account_deletions d WHERE d.account_id = OLD.account_id))
+BEGIN
+	SELECT RAISE(ABORT, 'signup_events are append-only');
+END`
+
+func (s *Store) ensureAccountDeletionTables(ctx context.Context) error {
+	if _, err := s.db.ExecContext(ctx, accountDeletionDDL); err != nil {
+		return err
+	}
+	return s.replaceTriggers(ctx, []triggerDDL{
+		{"feedback_events_no_update", feedbackEventsNoUpdateTriggerDDL},
+		{"signup_events_no_update", signupEventsNoUpdateTriggerDDL},
+	})
+}
+
+type accountStatement struct {
+	sql  string
+	args []any
+}
+
+func execAll(ctx context.Context, tx *immediateTx, statements []accountStatement) error {
+	for _, q := range statements {
+		if _, err := tx.ExecContext(ctx, q.sql, q.args...); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// FindAccountsForDeletion returns the accounts an operator's query names: an
+// account id, a sign-in email, or one of the wallet addresses.
+func (s *Store) FindAccountsForDeletion(ctx context.Context, query string, wallets []string, limit int) ([]storage.DeletionCandidate, error) {
+	q := `SELECT account_id FROM accounts WHERE account_id = ?1
+		UNION SELECT account_id FROM account_identities WHERE email != '' AND email = ?1 COLLATE NOCASE`
+	args := []any{query}
+	for _, w := range wallets {
+		q += ` UNION SELECT account_id FROM account_identities WHERE provider IN ('evm', 'solana') AND provider_user_id = ?`
+		args = append(args, w)
+	}
+	rows, err := s.db.QueryContext(ctx, q+` ORDER BY account_id LIMIT ?`, append(args, limit)...)
+	if err != nil {
+		return nil, err
+	}
+	ids, err := scanAccountIDs(rows)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]storage.DeletionCandidate, 0, len(ids))
+	for _, id := range ids {
+		var c storage.DeletionCandidate
+		if c.Account, err = s.LookupAccount(ctx, id); err != nil {
+			return nil, err
+		}
+		if c.SignIns, err = s.listAccountIdentities(ctx, id); err != nil {
+			return nil, err
+		}
+		if c.Deletion, err = s.LookupAccountDeletion(ctx, id); err != nil {
+			return nil, err
+		}
+		out = append(out, c)
+	}
+	return out, nil
+}
+
+// LookupAccountDeletion returns the deletion of the account, or nil.
+func (s *Store) LookupAccountDeletion(ctx context.Context, accountID string) (*storage.AccountDeletionState, error) {
+	var requested, erased int64
+	var d storage.AccountDeletionState
+	err := s.db.QueryRowContext(ctx, `SELECT requested_at, erased_at, last_error FROM account_deletions WHERE account_id = ?`, accountID).
+		Scan(&requested, &erased, &d.LastStep)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	d.RequestedAt = time.Unix(requested, 0).UTC()
+	if erased != 0 {
+		d.ErasedAt = time.Unix(erased, 0).UTC()
+	}
+	return &d, nil
+}
+
+func scanAccountIDs(rows *sql.Rows) ([]string, error) {
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
+}
+
+// listAccountIdentities returns every sign-in of the account.
+func (s *Store) listAccountIdentities(ctx context.Context, accountID string) ([]storage.AccountIdentity, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT account_id, provider, provider_user_id, email, created_at
+		FROM account_identities WHERE account_id = ? ORDER BY provider, provider_user_id`, accountID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []storage.AccountIdentity
+	for rows.Next() {
+		var i storage.AccountIdentity
+		var created string
+		if err := rows.Scan(&i.AccountID, &i.Provider, &i.ProviderUserID, &i.Email, &created); err != nil {
+			return nil, err
+		}
+		i.CreatedAt = decodeTime(created)
+		out = append(out, i)
+	}
+	return out, rows.Err()
+}
+
+// BeginAccountDeletion, in one transaction, blocks the account, revokes its
+// keys and wallet sessions, and drops pending sign-ins and the email address.
+// From its commit on no request authenticates as the account.
+func (s *Store) BeginAccountDeletion(ctx context.Context, req storage.AccountDeletionRequest) error {
+	now := req.Now.UTC()
+	payload, err := json.Marshal(map[string]string{"note": req.Note})
+	if err != nil {
+		return err
+	}
+	tx, err := s.beginImmediate(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var exists, started bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM accounts WHERE account_id = ?1),
+		EXISTS (SELECT 1 FROM account_deletions WHERE account_id = ?1)`, req.AccountID).Scan(&exists, &started); err != nil {
+		return err
+	}
+	if !exists {
+		return storage.ErrNotFound
+	}
+	if started {
+		return storage.ErrAccountDeletionStarted
+	}
+	id, at := req.AccountID, encodeTime(now)
+	statements := []accountStatement{
+		{`INSERT INTO account_deletions(account_id, request_id, requested_at) VALUES(?, ?, ?)`, []any{id, req.RequestID, now.Unix()}},
+		{`UPDATE accounts SET status = 'blocked' WHERE account_id = ?`, []any{id}},
+		{`INSERT INTO api_key_events(key_id, account_id, request_id, event_type, actor, created_at)
+			SELECT key_id, account_id, ?, 'revoked', 'account_deletion', ? FROM api_keys WHERE account_id = ? AND status = 'active'`, []any{req.RequestID, at, id}},
+		{`UPDATE api_keys SET status = 'revoked', revoked_at = ? WHERE account_id = ? AND status = 'active'`, []any{at, id}},
+		{`UPDATE wallet_sessions SET status = 'revoked', revoked_at = ?, revoked_by = 'account_deletion', revoked_reason = 'account_deleted'
+			WHERE account_id = ? AND status = 'active'`, []any{at, id}},
+		{`DELETE FROM oauth_handoffs WHERE account_id = ?`, []any{id}},
+		{`DELETE FROM device_authorizations WHERE account_id = ?`, []any{id}},
+		{`UPDATE account_identities SET email = '' WHERE account_id = ?`, []any{id}},
+	}
+	if err := execAll(ctx, tx, statements); err != nil {
+		return fmt.Errorf("begin account deletion: %w", err)
+	}
+	if err := insertAuditEventTx(ctx, tx, storage.AuditEvent{
+		EventID: req.AuditEventID, RequestID: req.RequestID, AccountID: id, Actor: "operator",
+		Type: "account_deletion_requested", Payload: string(payload), CreatedAt: now,
+	}); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// accountEraseSQL removes the account's personal data; every statement takes
+// the account id. Wallet sessions reference their wallet identity, so both are
+// renamed to a value that says nothing about the wallet.
+var accountEraseSQL = []string{
+	`DELETE FROM wallet_auth_challenges WHERE EXISTS (SELECT 1 FROM account_identities i
+		WHERE i.account_id = ? AND i.provider = wallet_auth_challenges.chain AND i.provider_user_id = wallet_auth_challenges.wallet_address)`,
+	`DELETE FROM wallet_session_challenges WHERE account_id = ?`,
+	`UPDATE wallet_session_replays SET metadata_client_ip = ''
+		WHERE metadata_client_ip != '' AND session_id IN (SELECT session_id FROM wallet_sessions WHERE account_id = ?)`,
+	`UPDATE wallet_sessions SET verification_public_key = x'', session_public_key = x'',
+		wallet_fingerprint = COALESCE((SELECT 'deleted:' || i.account_id || ':' || i.rowid FROM wallet_identities i
+			WHERE i.wallet_namespace = wallet_sessions.wallet_namespace AND i.wallet_fingerprint = wallet_sessions.wallet_fingerprint), wallet_fingerprint)
+		WHERE account_id = ?`,
+	`UPDATE wallet_identities SET status = 'revoked', verification_public_key = x'',
+		wallet_fingerprint = 'deleted:' || account_id || ':' || rowid
+		WHERE account_id = ?`,
+	`DELETE FROM api_key_labels WHERE key_id IN (SELECT key_id FROM api_keys WHERE account_id = ?)`,
+	`DELETE FROM support_ticket_drafts WHERE ticket_id IN (SELECT ticket_id FROM support_tickets WHERE account_id = ?)`,
+	`DELETE FROM support_ticket_messages WHERE ticket_id IN (SELECT ticket_id FROM support_tickets WHERE account_id = ?)`,
+	`DELETE FROM support_tickets WHERE account_id = ?`,
+	`DELETE FROM email_notification_prefs WHERE account_id = ?`,
+	`DELETE FROM email_notification_log WHERE account_id = ?`,
+	`DELETE FROM account_content_hash_keys WHERE account_id = ?`,
+	`UPDATE feedback_events SET comment = '' WHERE comment != '' AND account_id = ?`,
+	`UPDATE signup_events SET client_ip = '' WHERE client_ip != '' AND account_id = ?`,
+	`DELETE FROM account_identities WHERE account_id = ?`,
+}
+
+// EraseDeletedAccount removes the personal data of an account whose deletion
+// has begun. It is idempotent.
+func (s *Store) EraseDeletedAccount(ctx context.Context, accountID string, now time.Time) error {
+	tx, err := s.beginImmediate(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var erasedAt int64
+	if err := tx.QueryRowContext(ctx, `SELECT erased_at FROM account_deletions WHERE account_id = ?`, accountID).Scan(&erasedAt); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return storage.ErrNotFound
+		}
+		return err
+	}
+	if erasedAt != 0 {
+		return nil
+	}
+	statements := []accountStatement{{`PRAGMA defer_foreign_keys = ON`, nil}}
+	for _, q := range accountEraseSQL {
+		statements = append(statements, accountStatement{q, []any{accountID}})
+	}
+	statements = append(statements, accountStatement{
+		`UPDATE account_deletions SET erased_at = ?, last_error = '' WHERE account_id = ?`, []any{now.Unix(), accountID}})
+	if err := execAll(ctx, tx, statements); err != nil {
+		return fmt.Errorf("erase account: %w", err)
+	}
+	return tx.Commit()
+}
+
+// DueAccountDeletions lists deletions whose clean-up should run now.
+func (s *Store) DueAccountDeletions(ctx context.Context, now time.Time, limit int) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT account_id FROM account_deletions
+		WHERE erased_at = 0 AND next_attempt_at <= ? ORDER BY next_attempt_at LIMIT ?`, now.Unix(), limit)
+	if err != nil {
+		return nil, err
+	}
+	return scanAccountIDs(rows)
+}
+
+// DeferAccountDeletion records an unfinished attempt and backs off from one
+// minute to six hours.
+func (s *Store) DeferAccountDeletion(ctx context.Context, accountID, reason string, now time.Time) error {
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE account_deletions
+		SET next_attempt_at = ? + min(21600, 60 * (1 << min(attempts, 9))), attempts = attempts + 1, last_error = ?
+		WHERE account_id = ? AND erased_at = 0`, now.Unix(), reason, accountID)
+	return err
+}

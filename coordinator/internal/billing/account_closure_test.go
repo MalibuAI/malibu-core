@@ -1,0 +1,174 @@
+package billing
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"testing"
+	"time"
+)
+
+func closureCount(t *testing.T, s *Store, query string, args ...any) int {
+	t.Helper()
+	var n int
+	if err := s.db.QueryRowContext(context.Background(), query, args...).Scan(&n); err != nil {
+		t.Fatalf("%s: %v", query, err)
+	}
+	return n
+}
+
+func TestCloseAccountStopsSpendAndErasesPersonalData(t *testing.T) {
+	s := newTestStripeBillingStore(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	freezeDeposit(t, s, "acct_c", "cus_c", "pi_c", 20_000_000, now)
+	freezeDeposit(t, s, "acct_other", "cus_o", "pi_o", 20_000_000, now)
+	for _, a := range []string{"acct_c", "acct_other"} {
+		mx(t, s, `INSERT INTO account_github_links VALUES (?, ?, 'x')`, a, len(a))
+		mx(t, s, `INSERT INTO account_google_links VALUES (?, ?, 'x')`, a, "g-"+a)
+		mx(t, s, `INSERT INTO account_wallet_links VALUES (?, 'evm', ?, ?, 'x')`, a, "0x"+a, "0x"+a)
+		mx(t, s, `INSERT INTO account_payout_wallets (account_id, wallet_address, nonce, sig_hex, digest_hex, bound_at_utc) VALUES (?, '0x1', 'n', 's', 'd', 'x')`, a)
+		mx(t, s, `INSERT INTO prepaid_balance_alerts (account_id, threshold_credits, webhook_url, signing_secret, updated_at_utc) VALUES (?, 1, 'https://hook', 'sec', 'x')`, a)
+		mx(t, s, `INSERT INTO prepaid_key_budgets (account_id, key_id, spend_alert_webhook_url, spend_alert_signing_secret, updated_at_utc) VALUES (?, 'k', 'https://hook', 'sec', 'x')`, a)
+		mx(t, s, `INSERT INTO account_card_fingerprints VALUES (?, ?, 'unlimited_paid', 'x')`, a, "fp-"+a)
+		mx(t, s, `INSERT INTO ad_checkout_attributions (checkout_session_id, account_id, client_ip, created_at_utc, updated_at_utc) VALUES (?, ?, '192.0.2.1', 'x', 'x')`, "cs_"+a, a)
+		if _, err := s.PatchAutoRechargeSettings(ctx, a, AutoRechargePatch{Enabled: new(true)}, AutoRechargeLimits{MinTopUpCredits: 1_000_000, MaxTopUpCredits: 500_000_000, MaxMonthlyCapCredit: 10_000_000_000}, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mx(t, s, `INSERT INTO affiliate_attributions (referred_account_id, referrer_account_id, referral_code, attributed_at_utc, expires_at_utc) VALUES ('acct_other', 'acct_c', 'code', 'x', 'x')`)
+
+	p, err := s.PreviewAccountClosure(ctx, "acct_c", now)
+	if err != nil || p.Closed || p.UnspentPaidCredits != 20_000_000 || p.UnspentCryptoCredits != 0 || len(p.Blockers) != 0 {
+		t.Fatalf("preview %+v err=%v", p, err)
+	}
+	for range 2 { // idempotent
+		c, err := s.CloseAccount(ctx, "acct_c", now)
+		if err != nil || c.RecordsHeld || c.ClosedAtUTC == "" {
+			t.Fatalf("close %+v err=%v", c, err)
+		}
+	}
+	bal, err := s.PrepaidBalanceFor(ctx, "acct_c")
+	if err != nil || !bal.AccountFrozen || bal.Available() != 0 || bal.RawUSDCAvailable() != 20_000_000 {
+		t.Fatalf("closed balance %+v err=%v", bal, err)
+	}
+	if n, err := s.UnfreezeAccount(ctx, "acct_c", "try", 0, now); err != nil || n != 0 {
+		t.Fatalf("unfreeze must not reopen: %d %v", n, err)
+	}
+	if st, err := s.AccountFreezeStatusFor(ctx, "acct_c"); err != nil || !st.Closed || !st.Frozen {
+		t.Fatalf("operator status %+v err=%v", st, err)
+	}
+	if frozen, err := s.AccountFrozen(ctx, "acct_c"); err != nil || !frozen {
+		t.Fatalf("card payments must be refused as for a freeze: %v %v", frozen, err)
+	}
+	c, err := s.EraseClosedAccount(ctx, "acct_c", now)
+	if err != nil || !c.Erased {
+		t.Fatalf("erase %+v err=%v", c, err)
+	}
+	for _, q := range []string{
+		`SELECT COUNT(*) FROM account_github_links WHERE account_id = ?`,
+		`SELECT COUNT(*) FROM account_google_links WHERE account_id = ?`,
+		`SELECT COUNT(*) FROM account_wallet_links WHERE account_id = ?`,
+		`SELECT COUNT(*) FROM account_payout_wallets WHERE account_id = ?`,
+		`SELECT COUNT(*) FROM prepaid_balance_alerts WHERE account_id = ?`,
+		`SELECT COUNT(*) FROM ad_checkout_attributions WHERE account_id = ?`,
+		`SELECT COUNT(*) FROM prepaid_key_budgets WHERE account_id = ? AND (spend_alert_webhook_url <> '' OR spend_alert_signing_secret <> '')`,
+		`SELECT COUNT(*) FROM prepaid_stripe_customers WHERE account_id = ? AND (card_last4 <> '' OR card_brand <> '' OR default_payment_method_id <> '')`,
+		`SELECT COUNT(*) FROM prepaid_stripe_auto_recharge WHERE account_id = ? AND enabled = 1`,
+	} {
+		if n := closureCount(t, s, q, "acct_c"); n != 0 {
+			t.Errorf("left %d after erase: %s", n, q)
+		}
+		if n := closureCount(t, s, q, "acct_other"); n != 1 {
+			t.Errorf("another account was touched (%d): %s", n, q)
+		}
+	}
+	for _, q := range []string{
+		`SELECT COUNT(*) FROM prepaid_stripe_payments WHERE account_id = ?`,
+		`SELECT COUNT(*) FROM account_card_fingerprints WHERE account_id = ?`,
+	} {
+		if n := closureCount(t, s, q, "acct_c"); n != 1 {
+			t.Errorf("record not kept (%d): %s", n, q)
+		}
+	}
+	if n := closureCount(t, s, `SELECT COUNT(*) FROM affiliate_attributions WHERE referrer_account_id = 'acct_c' AND blocked_reason = ''`); n != 0 {
+		t.Error("a closed account still earns commission")
+	}
+	// A late payment webhook must not store the card again, and the row is permanent.
+	mx(t, s, `UPDATE prepaid_stripe_customers SET card_last4 = '4242', card_brand = 'visa', default_payment_method_id = 'pm_2' WHERE account_id = 'acct_c'`)
+	if n := closureCount(t, s, `SELECT COUNT(*) FROM prepaid_stripe_customers WHERE account_id = 'acct_c' AND card_last4 <> ''`); n != 0 {
+		t.Error("late webhook stored the card of a closed account")
+	}
+	if _, err := s.db.ExecContext(ctx, `DELETE FROM account_closures`); err == nil {
+		t.Error("a closure row was deleted")
+	}
+	if _, err := s.db.ExecContext(ctx, `UPDATE account_closures SET erased_at_utc = ''`); err == nil {
+		t.Error("a closure was reopened")
+	}
+}
+
+func TestCloseAccountRefusesNewStripeCustomer(t *testing.T) {
+	s := newTestStripeBillingStore(t)
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	if _, err := s.CloseAccount(context.Background(), "acct_n", now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.BindStripeCustomer(context.Background(), "acct_n", "cus_n", now); !errors.Is(err, ErrStripeAccountFrozen) {
+		t.Fatalf("bind after closure: %v", err)
+	}
+}
+
+func TestEraseClosedAccountWaitsForOpenDispute(t *testing.T) {
+	s := newTestStripeBillingStore(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	freezeDeposit(t, s, "acct_d", "cus_d", "pi_d", 20_000_000, now)
+	mx(t, s, `INSERT INTO account_github_links VALUES ('acct_d', 7, 'x')`)
+	if _, err := s.ApplyStripeDisputeCreated(ctx, "evt_dc", "dp_1", "pi_d", 20_000_000, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CloseAccount(ctx, "acct_d", now); err != nil {
+		t.Fatal(err)
+	}
+	if c, err := s.EraseClosedAccount(ctx, "acct_d", now); err != nil || c.Erased || !c.RecordsHeld {
+		t.Fatalf("erase with an open dispute: %+v %v", c, err)
+	}
+	if err := s.DeferAccountClosure(ctx, "acct_d", "open_dispute", now); err != nil {
+		t.Fatal(err)
+	}
+	if due, err := s.DueAccountClosures(ctx, now, 5); err != nil || len(due) != 0 {
+		t.Fatalf("deferred closure is due: %v %v", due, err)
+	}
+	if _, err := s.ApplyStripeDisputeClosed(ctx, "evt_dl", "dp_1", "lost", now); err != nil {
+		t.Fatal(err)
+	}
+	if due, err := s.DueAccountClosures(ctx, now.Add(time.Hour), 5); err != nil || !slices.Equal(due, []string{"acct_d"}) {
+		t.Fatalf("due: %v %v", due, err)
+	}
+	if c, err := s.EraseClosedAccount(ctx, "acct_d", now); err != nil || !c.Erased || c.RecordsHeld {
+		t.Fatalf("erase after the dispute: %+v %v", c, err)
+	}
+	if n := closureCount(t, s, `SELECT COUNT(*) FROM account_github_links`); n != 0 {
+		t.Fatal("identity link left")
+	}
+}
+
+func TestPreviewAccountClosureBlockers(t *testing.T) {
+	s := newTestStripeBillingStore(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	seedPrepaidAccount(t, s, "acct_b", 5_000_000)
+	mx(t, s, `INSERT INTO affiliate_ledger (referrer_account_id, referred_account_id, source_type, source_ref_id, paid_spend_credits, net_margin_credits, rate_bps, commission_credits, settled_credits, tier_at_accrual, status, accrued_at_utc, mature_at_utc) VALUES ('acct_b', 'r', 'fleet', 'ref1', 100, 10, 10, 9, 2, 'starter', 'pending', 'x', 'x')`)
+	seedSellerEarningRow(t, s, 1, "acct_b", "of", 300, now.Add(-time.Hour), now.Add(time.Hour))
+	if _, err := s.FreezeAccount(ctx, "acct_b", "review", now); err != nil {
+		t.Fatal(err)
+	}
+	p, err := s.PreviewAccountClosure(ctx, "acct_b", now)
+	want := []string{ClosureBlockerUnderReview, ClosureBlockerAffiliateEarnings, ClosureBlockerSellerEarnings}
+	if err != nil || !slices.Equal(p.Blockers, want) || p.AffiliateUnpaidCredits != 7 || p.SellerUnpaidCredits != 300 || p.UnspentCryptoCredits != 5_000_000 {
+		t.Fatalf("preview %+v err=%v", p, err)
+	}
+	if n := closureCount(t, s, `SELECT COUNT(*) FROM prepaid_crypto_headroom WHERE account_id = 'acct_b' AND remaining_credits <> 5000000`); n != 0 {
+		t.Fatal("preview changed the crypto headroom")
+	}
+}

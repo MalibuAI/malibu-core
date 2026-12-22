@@ -1,7 +1,9 @@
 # SPEC-005 - Billing, Settlement, and Provider Rewards
 
-**Version:** 0.6.75 (2026-12-22, completion value of routed with-usage closes that end early)
+**Version:** 0.6.76 (2026-12-23, account closures)
 **Depends on:** SPEC-001 v1.2.4, SPEC-002 v1.6.7, SPEC-003 v0.7, SPEC-004 v0.3.2, SPEC-006 v0.9.39, SPEC-024 v0.2.7 (prefix-cache cache-isolation; its billing sections are superseded by this spec). Lockstep with SPEC-023 v0.18.0 / SPEC-005-R011 / SPEC-005-R013 (SPEC-023-R019) is recorded in prose, not as a CONFORMANCE `depends_on` edge (avoids a cycle through SPEC-017/SPEC-047).
+
+**Change log v0.6.76 (2026-12-23):** §2.1g (new): account closures. `POST /internal/prepaid/account-closure` closes an account for good: `Available()` is `0` and card payments are refused as for a freeze, subscriptions are cancelled, and personal data in the billing store is erased. New table `account_closures`; no `billing_compat_contract` change.
 
 **Change log v0.6.75 (2026-12-22):** §2.1d item 3: states the completion value of a routed with-usage close for a stream that ends before its terminal marker. It applies to every funding type. Gateway-only; no wire, schema or compat change.
 
@@ -1029,6 +1031,18 @@ A freeze stops an account from spending prepaid credits and from paying by card 
 5. **Fraud warnings.** `radar.early_fraud_warning.created` freezes the account that made the payment, found by payment intent in `prepaid_stripe_payments` or `unlimited_subscription_invoices`. A payment not recorded yet answers `503` so Stripe retries. An event without a payment intent is acknowledged and logged. Processing is idempotent on the warning ID: a redelivery never freezes again after a release, and a new warning does. The response carries `account_id` and `recheck_free_tier: true`, so the gateway re-reads the balance. Only an operator releases this freeze; a won dispute does not.
 6. **Buyer surface.** The balance body sets `account_frozen: true`. It MUST NOT set `stripe_dispute_frozen`, which means an open dispute. The gateway treats the account as not spendable and moves a wallet account off the free tier with reason `account_frozen`. Unlike a dispute this is not permanent: after the release the account qualifies again, by deposit at the next balance read or by on-chain proof at the next sign-in. The gateway MUST read the balance before an on-chain grant and refuse it while the account is blocked or the balance is unreadable.
 7. **Compatibility.** No `billing_compat_contract` floor is recorded: the change is additive and every ledger reads the same. Rollout and rollback steps are in the operations manual.
+
+### 2.1g Account closures (v0.6.76)
+
+The billing side of a permanent account deletion (SPEC-006 §5.16). The routes are internal: an operator starts the deletion at the gateway.
+
+1. **Preview.** `GET /internal/prepaid/account-closure` returns what the owner would lose (`unspent_balance`, the part of it from Base deposits as `unspent_crypto`, `promo_credit`, the subscription), `affiliate_unpaid`, `seller_unpaid`, `open_dispute` and `blockers`. A blocker is `account_under_review` (§2.1f freeze), `affiliate_earnings_unpaid`, `seller_earnings_unpaid` or `partner_account`. The gateway MUST NOT close an account with a blocker.
+2. **Closing.** `POST` on the same route writes one `account_closures` row and, in the same transaction, turns off auto-recharge and plan renewal. A closed account is treated as frozen everywhere: `Available()` is `0`, and top-ups, checkouts, renewals and new Stripe customers are refused. A closure cannot be undone and its row cannot be deleted. The call is idempotent.
+3. **Erasure.** Personal data in the billing store is then removed: GitHub, Google and wallet links, the affiliate profile, the payout wallet, balance-alert settings, spend-alert webhooks, saved-card details and ad attribution. Payment, usage and ledger rows stay under the account id. The card fingerprint that stops a second trial also stays.
+4. **Open disputes.** While a card dispute is open, the erasure and the deletion of the Stripe customer wait (`records_held: true`). The account is closed and its subscription is cancelled all the same.
+5. **Stripe.** Live subscriptions are cancelled at once and the Stripe customer is deleted, which removes the saved card. If Stripe is unreachable the coordinator retries with a backoff from 1 minute to 6 hours; the local erasure does not wait for it.
+6. **Late deposits.** A crypto deposit that arrives after the closure is still recorded, but it cannot be spent. Support handles it.
+7. **Restores.** A backup may hold accounts closed after it was taken. After a restore the operator MUST close them again before serving traffic.
 
 ### 2.1b request_log retention and the D1a usage fold (v0.6.24)
 

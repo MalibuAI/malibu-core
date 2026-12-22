@@ -1,0 +1,337 @@
+package billing
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+)
+
+// Account closures (SPEC-005 §2.1g). A closure is the permanent, buyer-made
+// counterpart of a freeze: the account can never spend or pay by card again.
+// Contact, card and identity data is erased. Payment, usage and ledger rows
+// stay, and so do the card fingerprints that stop repeat trials.
+
+const (
+	// Closure blockers: reasons the account cannot be closed yet.
+	ClosureBlockerUnderReview       = "account_under_review"
+	ClosureBlockerAffiliateEarnings = "affiliate_earnings_unpaid"
+	ClosureBlockerSellerEarnings    = "seller_earnings_unpaid"
+	ClosureBlockerPartner           = "partner_account"
+
+	affiliateBlockedReferrerClosed = "referrer_closed"
+
+	accountClosureRetryBase = time.Minute
+	accountClosureRetryMax  = 6 * time.Hour
+)
+
+// The last trigger covers every writer of the card columns: a payment webhook
+// that arrives after the closure must not store the card again.
+const accountClosureSchema = `
+CREATE TABLE IF NOT EXISTS account_closures (
+    account_id TEXT PRIMARY KEY CHECK(account_id <> ''),
+    closed_at_utc TEXT NOT NULL CHECK(closed_at_utc <> ''),
+    erased_at_utc TEXT NOT NULL DEFAULT '',
+    stripe_done_at_utc TEXT NOT NULL DEFAULT '',
+    attempts INTEGER NOT NULL DEFAULT 0 CHECK(attempts >= 0),
+    next_attempt_at_ms INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_account_closures_due ON account_closures(next_attempt_at_ms) WHERE erased_at_utc = '' OR stripe_done_at_utc = '';
+CREATE TRIGGER IF NOT EXISTS account_closures_no_delete
+BEFORE DELETE ON account_closures BEGIN SELECT RAISE(ABORT, 'account_closures rows are permanent'); END;
+CREATE TRIGGER IF NOT EXISTS account_closures_permanent
+BEFORE UPDATE ON account_closures
+WHEN NEW.account_id <> OLD.account_id OR NEW.closed_at_utc <> OLD.closed_at_utc
+  OR (OLD.erased_at_utc <> '' AND NEW.erased_at_utc <> OLD.erased_at_utc)
+  OR (OLD.stripe_done_at_utc <> '' AND NEW.stripe_done_at_utc <> OLD.stripe_done_at_utc)
+BEGIN SELECT RAISE(ABORT, 'account_closures cannot be reopened'); END;
+CREATE TRIGGER IF NOT EXISTS account_closures_no_saved_card
+AFTER UPDATE ON prepaid_stripe_customers
+WHEN (NEW.default_payment_method_id <> '' OR NEW.card_brand <> '' OR NEW.card_last4 <> '')
+  AND EXISTS (SELECT 1 FROM account_closures WHERE account_id = NEW.account_id AND erased_at_utc <> '')
+BEGIN
+    UPDATE prepaid_stripe_customers SET default_payment_method_id = '', card_brand = '', card_last4 = '' WHERE account_id = NEW.account_id;
+END;
+`
+
+// AccountClosure is the state of a closed account.
+type AccountClosure struct {
+	AccountID   string
+	ClosedAtUTC string
+	// Erased reports that contact, card and identity data is gone here.
+	Erased bool
+	// StripeDone reports that the Stripe customers are deleted.
+	StripeDone bool
+	// RecordsHeld reports an open card dispute, which defers the erasure.
+	RecordsHeld bool
+	Attempts    int
+}
+
+// AccountClosurePreview is what closing the account would end.
+type AccountClosurePreview struct {
+	Closed             bool
+	UnspentPaidCredits int64
+	// UnspentCryptoCredits is the part of UnspentPaidCredits that came from
+	// crypto deposits, some of which older Terms let the buyer withdraw.
+	UnspentCryptoCredits   int64
+	PromoCredits           int64
+	AffiliateUnpaidCredits int64
+	SellerUnpaidCredits    int64
+	LiveSubscription       bool
+	SubscriptionEndsMs     int64
+	OpenDispute            bool
+	Blockers               []string
+}
+
+func (s *Store) ensureAccountClosureTables(ctx context.Context) error {
+	if _, err := s.db.ExecContext(ctx, accountClosureSchema); err != nil {
+		return fmt.Errorf("account closure schema: %w", err)
+	}
+	return nil
+}
+
+func accountClosedQ(ctx context.Context, q allowanceDB, accountID string) (bool, error) {
+	return hasRow(ctx, q, "account closure lookup", `SELECT EXISTS(SELECT 1 FROM account_closures WHERE account_id = ?)`, accountID)
+}
+
+func openCardDisputeQ(ctx context.Context, q allowanceDB, accountID string) (bool, error) {
+	return hasRow(ctx, q, "account closure dispute", `SELECT EXISTS(SELECT 1 FROM prepaid_stripe_disputes WHERE account_id = ? AND status = 'open')`, accountID)
+}
+
+// PreviewAccountClosure reads what closing the account would end and what
+// stands in the way. It changes nothing.
+func (s *Store) PreviewAccountClosure(ctx context.Context, accountID string, now time.Time) (AccountClosurePreview, error) {
+	accountID = strings.TrimSpace(accountID)
+	if accountID == "" {
+		return AccountClosurePreview{}, ErrPrepaidInvalid
+	}
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return AccountClosurePreview{}, err
+	}
+	defer func() { _ = conn.Close() }()
+
+	var out AccountClosurePreview
+	if out.Closed, err = accountClosedQ(ctx, conn, accountID); err != nil {
+		return AccountClosurePreview{}, err
+	}
+	_, bal, cryptoPaid, attributed, err := cryptoHeadroomQueryTx(ctx, conn, accountID)
+	if err != nil {
+		return AccountClosurePreview{}, err
+	}
+	out.UnspentPaidCredits, out.PromoCredits = bal.RawUSDCAvailable(), bal.PromoAvailable()
+	var headroom int64
+	err = conn.QueryRowContext(ctx, `SELECT remaining_credits FROM prepaid_crypto_headroom WHERE account_id = ?`, accountID).Scan(&headroom)
+	if errors.Is(err, sql.ErrNoRows) {
+		headroom = cryptoHeadroomSeed(cryptoPaid, bal.SpentCredits, attributed, 0, 0)
+	} else if err != nil {
+		return AccountClosurePreview{}, fmt.Errorf("account closure: crypto headroom: %w", err)
+	}
+	out.UnspentCryptoCredits = min(headroom, out.UnspentPaidCredits)
+
+	if err := conn.QueryRowContext(ctx, `
+SELECT COALESCE(SUM(commission_credits - settled_credits), 0)
+  FROM affiliate_ledger
+ WHERE referrer_account_id = ? AND status IN ('pending', 'available')`, accountID).Scan(&out.AffiliateUnpaidCredits); err != nil {
+		return AccountClosurePreview{}, fmt.Errorf("account closure: affiliate balance: %w", err)
+	}
+	seller, err := sellerBalancesFullTx(ctx, conn, accountID, now)
+	if err != nil {
+		return AccountClosurePreview{}, err
+	}
+	out.SellerUnpaidCredits = seller.Pending + seller.Available + seller.InFlight
+
+	err = conn.QueryRowContext(ctx, `
+SELECT current_period_end_ms FROM unlimited_subscriptions
+ WHERE account_id = ? AND status IN (`+unlimitedLiveStatusSQL+`) ORDER BY id DESC LIMIT 1`, accountID).Scan(&out.SubscriptionEndsMs)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return AccountClosurePreview{}, fmt.Errorf("account closure: subscription: %w", err)
+	}
+	out.LiveSubscription = err == nil
+	if out.OpenDispute, err = openCardDisputeQ(ctx, conn, accountID); err != nil {
+		return AccountClosurePreview{}, err
+	}
+	frozen, err := hasRow(ctx, conn, "account closure freeze", `SELECT EXISTS(SELECT 1 FROM account_freezes WHERE account_id = ? AND released_at_utc = '')`, accountID)
+	if err != nil {
+		return AccountClosurePreview{}, err
+	}
+	if frozen {
+		out.Blockers = append(out.Blockers, ClosureBlockerUnderReview)
+	}
+	if out.AffiliateUnpaidCredits > 0 {
+		out.Blockers = append(out.Blockers, ClosureBlockerAffiliateEarnings)
+	}
+	if out.SellerUnpaidCredits > 0 {
+		out.Blockers = append(out.Blockers, ClosureBlockerSellerEarnings)
+	}
+	partner, err := hasRow(ctx, conn, "account closure partner", `SELECT EXISTS(SELECT 1 FROM partners WHERE account_id = ?)`, accountID)
+	if err != nil {
+		return AccountClosurePreview{}, err
+	}
+	if partner {
+		out.Blockers = append(out.Blockers, ClosureBlockerPartner)
+	}
+	return out, nil
+}
+
+// CloseAccount closes the account for good and stops its renewals. It is
+// idempotent. The caller then runs EraseClosedAccount and the Stripe steps;
+// DueAccountClosures finds closures where either is still missing.
+func (s *Store) CloseAccount(ctx context.Context, accountID string, now time.Time) (AccountClosure, error) {
+	accountID = strings.TrimSpace(accountID)
+	if accountID == "" {
+		return AccountClosure{}, ErrPrepaidInvalid
+	}
+	stamp := now.UTC().Format(time.RFC3339Nano)
+	var out AccountClosure
+	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		if err := txExec(ctx, conn, "close account", `
+INSERT INTO account_closures (account_id, closed_at_utc) VALUES (?, ?) ON CONFLICT(account_id) DO NOTHING`, accountID, stamp); err != nil {
+			return err
+		}
+		if err := txExec(ctx, conn, "close auto-recharge", `
+UPDATE prepaid_stripe_auto_recharge SET enabled = 0, updated_at_utc = ? WHERE account_id = ? AND enabled = 1`, stamp, accountID); err != nil {
+			return err
+		}
+		if err := txExec(ctx, conn, "close plan renewal", `
+UPDATE plan_subscriptions SET auto_renew = 0, updated_at_utc = ? WHERE account_id = ? AND auto_renew = 1`, stamp, accountID); err != nil {
+			return err
+		}
+		// Referred spend must not earn a commission nobody can collect.
+		if err := txExec(ctx, conn, "close referrals", `
+UPDATE affiliate_attributions SET blocked_reason = ? WHERE referrer_account_id = ? AND blocked_reason = ''`, affiliateBlockedReferrerClosed, accountID); err != nil {
+			return err
+		}
+		var err error
+		out, err = accountClosureQ(ctx, conn, accountID)
+		return err
+	})
+	return out, err
+}
+
+func accountClosureQ(ctx context.Context, q allowanceDB, accountID string) (AccountClosure, error) {
+	out := AccountClosure{AccountID: accountID}
+	if err := q.QueryRowContext(ctx, `
+SELECT closed_at_utc, erased_at_utc <> '', stripe_done_at_utc <> '', attempts FROM account_closures WHERE account_id = ?`, accountID).
+		Scan(&out.ClosedAtUTC, &out.Erased, &out.StripeDone, &out.Attempts); err != nil {
+		return AccountClosure{}, fmt.Errorf("account closure: load: %w", err)
+	}
+	if out.Erased {
+		return out, nil
+	}
+	var err error
+	out.RecordsHeld, err = openCardDisputeQ(ctx, q, accountID)
+	return out, err
+}
+
+// closureEraseSQL clears the closed account's contact, card, identity and
+// marketing data. Each statement takes the account ID as its only argument.
+var closureEraseSQL = []string{
+	`DELETE FROM prepaid_balance_alerts WHERE account_id = ?`,
+	`DELETE FROM prepaid_key_spend_alerts WHERE account_id = ?`,
+	`UPDATE prepaid_key_budgets SET spend_alert_webhook_url = '', spend_alert_signing_secret = '', spend_alert_thresholds_json = '[]' WHERE account_id = ?`,
+	`DELETE FROM account_payout_wallet_nonces WHERE account_id = ?`,
+	`DELETE FROM account_payout_wallets WHERE account_id = ?`,
+	`DELETE FROM account_github_links WHERE account_id = ?`,
+	`DELETE FROM account_google_links WHERE account_id = ?`,
+	`DELETE FROM account_wallet_links WHERE account_id = ?`,
+	`DELETE FROM affiliate_profiles WHERE account_id = ?`,
+	`DELETE FROM ad_checkout_attributions WHERE account_id = ?`,
+	`UPDATE ad_conversion_outbox SET payload_json = '{}', status = CASE WHEN status = 'sent' THEN 'sent' ELSE 'dead' END WHERE account_id = ?`,
+	`UPDATE prepaid_stripe_customers SET default_payment_method_id = '', card_brand = '', card_last4 = '' WHERE account_id = ?`,
+}
+
+// EraseClosedAccount erases a closed account's personal data in one
+// transaction. While a card dispute is open it erases nothing and reports
+// RecordsHeld. It is idempotent.
+func (s *Store) EraseClosedAccount(ctx context.Context, accountID string, now time.Time) (AccountClosure, error) {
+	accountID = strings.TrimSpace(accountID)
+	var out AccountClosure
+	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		var err error
+		if out, err = accountClosureQ(ctx, conn, accountID); err != nil || out.Erased || out.RecordsHeld {
+			return err
+		}
+		for _, stmt := range closureEraseSQL {
+			if err := txExec(ctx, conn, "erase closed account", stmt, accountID); err != nil {
+				return err
+			}
+		}
+		out.Erased = true
+		return txExec(ctx, conn, "mark erased", `UPDATE account_closures SET erased_at_utc = ? WHERE account_id = ?`, now.UTC().Format(time.RFC3339Nano), accountID)
+	})
+	return out, err
+}
+
+// ClosureStripeObjects lists the Stripe customers of the account and its
+// subscriptions that the ledger still holds live.
+func (s *Store) ClosureStripeObjects(ctx context.Context, accountID string) (customers, liveSubscriptions []string, err error) {
+	rows, err := s.db.QueryContext(ctx, `
+SELECT 'customer', stripe_customer_id FROM prepaid_stripe_customers WHERE account_id = ?1
+UNION SELECT 'customer', stripe_customer_id FROM unlimited_subscriptions WHERE account_id = ?1
+UNION SELECT 'subscription', stripe_subscription_id FROM unlimited_subscriptions WHERE account_id = ?1 AND status IN (`+unlimitedLiveStatusSQL+`)`, accountID)
+	if err != nil {
+		return nil, nil, fmt.Errorf("account closure: stripe objects: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var kind, id string
+		if err := rows.Scan(&kind, &id); err != nil {
+			return nil, nil, fmt.Errorf("account closure: scan stripe object: %w", err)
+		}
+		switch {
+		case id == "":
+		case kind == "customer":
+			customers = append(customers, id)
+		default:
+			liveSubscriptions = append(liveSubscriptions, id)
+		}
+	}
+	return customers, liveSubscriptions, rows.Err()
+}
+
+// MarkClosureStripeDone records that the account's Stripe customers are gone.
+func (s *Store) MarkClosureStripeDone(ctx context.Context, accountID string, now time.Time) error {
+	return txExecSingle(ctx, s.db, "closure stripe done", `
+UPDATE account_closures SET stripe_done_at_utc = ?, last_error = '' WHERE account_id = ? AND stripe_done_at_utc = ''`, now.UTC().Format(time.RFC3339Nano), accountID)
+}
+
+// DeferAccountClosure schedules the next attempt with exponential backoff.
+// lastError is a short code, never a provider message.
+func (s *Store) DeferAccountClosure(ctx context.Context, accountID, lastError string, now time.Time) error {
+	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		c, err := accountClosureQ(ctx, conn, accountID)
+		if err != nil {
+			return err
+		}
+		wait := min(accountClosureRetryBase<<min(c.Attempts, 10), accountClosureRetryMax)
+		return txExec(ctx, conn, "defer closure", `
+UPDATE account_closures SET attempts = attempts + 1, next_attempt_at_ms = ?, last_error = ? WHERE account_id = ?`, now.Add(wait).UnixMilli(), lastError, accountID)
+	})
+}
+
+// DueAccountClosures lists closed accounts whose erasure or Stripe clean-up
+// is unfinished and due for another attempt, oldest first.
+func (s *Store) DueAccountClosures(ctx context.Context, now time.Time, limit int) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, `
+SELECT account_id FROM account_closures
+ WHERE (erased_at_utc = '' OR stripe_done_at_utc = '') AND next_attempt_at_ms <= ?
+ ORDER BY next_attempt_at_ms, account_id LIMIT ?`, now.UnixMilli(), limit)
+	if err != nil {
+		return nil, fmt.Errorf("account closure: due: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	var out []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("account closure: scan due: %w", err)
+		}
+		out = append(out, id)
+	}
+	return slices.Clip(out), rows.Err()
+}

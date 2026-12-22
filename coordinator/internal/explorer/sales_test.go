@@ -3,6 +3,7 @@ package explorer
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -1180,5 +1181,94 @@ func TestSalesSinglePassHoldsDistinctAccountCount(t *testing.T) {
 	dRow := ds[0].(map[string]any)
 	if dRow["day"] != day || dRow["requests"] != float64(2) || dRow["credits"] != float64(1000) || dRow["accounts"] != float64(1) {
 		t.Fatalf("daily_spend[0]=%v want day=%s requests=2 credits=1000 accounts=1", dRow, day)
+	}
+}
+
+func TestSalesMergeSpendBoundariesAndMultiSource(t *testing.T) {
+	// Verify sinceHour boundary (space vs T separator), multi-account distinct counts,
+	// hold-only/routed-only/media rows, and type-error propagation.
+	holdRows := []map[string]any{
+		{"hour": "2026-12-21T09", "model": "hold-old", "account_id": "a1", "reqs": int64(1), "credits": int64(100)},
+		{"hour": "2026-12-21T10", "model": "hold-edge", "account_id": "a1", "reqs": int64(2), "credits": int64(200)},
+		{"hour": "2026-12-21T10", "model": "hold-edge", "account_id": "a2", "reqs": int64(1), "credits": int64(50)},
+	}
+	hourlyRM := []map[string]any{
+		{"hour": "2026-12-21T10", "model": "hold-edge", "account_id": "a1", "reqs": int64(1), "credits": int64(300)},
+		{"hour": "2026-12-21T11", "model": "media-only", "account_id": "a3", "reqs": int64(1), "credits": int64(400)},
+	}
+	dailyRM := []map[string]any{
+		{"day": "2026-12-21", "account_id": "a1", "reqs": int64(1), "credits": int64(300)},
+		{"day": "2026-12-21", "account_id": "a3", "reqs": int64(1), "credits": int64(400)},
+	}
+	hs, ds, err := mergeSalesSpend(holdRows, hourlyRM, dailyRM, "2026-12-21T10", "2026-12-21")
+	if err != nil {
+		t.Fatalf("mergeSalesSpend: %v", err)
+	}
+	if len(hs) != 2 {
+		t.Fatalf("hourly=%v want 2 rows (09 excluded, 10 merged, 11 media-only)", hs)
+	}
+	if hs[0]["hour"] != "2026-12-21T10" || hs[0]["requests"] != int64(4) || hs[0]["credits"] != int64(550) || hs[0]["accounts"] != int64(2) {
+		t.Fatalf("hs[0]=%v want req=4 credits=550 accounts=2", hs[0])
+	}
+	if hs[1]["model"] != "media-only" || hs[1]["credits"] != int64(400) {
+		t.Fatalf("hs[1]=%v want media-only 400", hs[1])
+	}
+	if len(ds) != 1 || ds[0]["requests"] != int64(6) || ds[0]["credits"] != int64(1050) || ds[0]["accounts"] != int64(3) {
+		t.Fatalf("daily=%v want req=6 credits=1050 accounts=3", ds)
+	}
+	if _, _, err := mergeSalesSpend([]map[string]any{{"hour": "2026-12-21T10", "model": "m", "account_id": "a", "reqs": []byte("bad"), "credits": int64(1)}}, nil, nil, "2026-12-21T10", "2026-12-21"); err == nil {
+		t.Fatal("expected error for unexpected []byte reqs type")
+	}
+}
+
+func TestSalesSinglePassTruncationBetweenDayAndHour(t *testing.T) {
+	old := salesHoldsRowWindow
+	salesHoldsRowWindow = 2
+	t.Cleanup(func() { salesHoldsRowWindow = old })
+	h, db := newTestExplorer(t, nil)
+	now := time.Now().UTC().Truncate(time.Hour)
+	oldInDay := now.Add(-48 * time.Hour).Format(time.RFC3339Nano) // inside 7d daily window, outside 24h hourly window
+	fresh := now.Add(-5 * time.Minute).Format(time.RFC3339Nano)
+	// Insert 1 old row at boundary, then fill salesHoldsRowWindow rows newer than oldInDay.
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stmt, err := tx.Prepare(`INSERT INTO prepaid_holds (account_id, request_id, model, bound_credits, after_credit_id, status, charged_credits, created_at_utc, process_epoch)
+		VALUES ('acct_t', ?, 'm/t', 0, 0, 'charged', 1, ?, 'e')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stmt.Exec("old0", oldInDay); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < salesHoldsRowWindow; i++ {
+		if _, err := stmt.Exec(fmt.Sprintf("r%d", i), fresh); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := stmt.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	bStore, err := billing.NewStore(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := bStore.BackfillRoutedChargeRollupsSync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	resp := requestExplorer(t, h, http.MethodGet, "/admin/explorer/sales?days=7&spend_hours=24", "operator-key")
+	if resp.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", resp.Code, resp.Body.String())
+	}
+	body := decodeObject(t, resp)
+	if body["spend_truncated"] != false {
+		t.Fatalf("spend_truncated=%v want false (boundary row is 48h old, outside 24h hourly window)", body["spend_truncated"])
+	}
+	if body["daily_spend_truncated"] != true {
+		t.Fatalf("daily_spend_truncated=%v want true (boundary row is 48h old, inside 7d daily window)", body["daily_spend_truncated"])
 	}
 }

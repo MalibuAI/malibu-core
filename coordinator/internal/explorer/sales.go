@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"net/http"
 	"regexp"
 	"sort"
@@ -305,13 +306,17 @@ func (Store) Sales(ctx context.Context, q ReadDB, p salesParams) (map[string]any
 		return nil, err
 	}
 	// Single-pass row-bounded scan of prepaid_holds covering both hourly and daily windows.
+	// SQLite applies `rowid > MAX(rowid) - salesHoldsRowWindow` across the table before
+	// date filtering, so scanning once with min(sinceDay, sinceHour[:10]) returns the
+	// exact union of the two previous row-bounded scans while keeping the truncation
+	// boundary lookup identical. sinceHour is always 13-char UTC "2006-01-02T15" (line 184).
 	minHoldsSince := sinceDay
 	if len(sinceHour) >= 10 && sinceHour[:10] < minHoldsSince {
 		minHoldsSince = sinceHour[:10]
 	}
 	holdsArgs := append([]any{salesHoldsRowWindow, minHoldsSince}, exArgs...)
 	holdRows, err := queryMaps(ctx, q, `
-		SELECT substr(created_at_utc, 1, 13) AS hour, model, account_id,
+		SELECT replace(substr(created_at_utc, 1, 13), ' ', 'T') AS hour, model, account_id,
 		       COUNT(*) AS reqs, SUM(charged_credits) AS credits
 		FROM prepaid_holds
 		WHERE rowid > (SELECT COALESCE(MAX(rowid), 0) FROM prepaid_holds) - ?
@@ -423,7 +428,10 @@ func (Store) Sales(ctx context.Context, q ReadDB, p salesParams) (map[string]any
 		return nil, err
 	}
 
-	spend, dailySpend := mergeSalesSpend(holdRows, hourlyRoutedMedia, dailyRoutedMedia, sinceHour, sinceDay)
+	spend, dailySpend, err := mergeSalesSpend(holdRows, hourlyRoutedMedia, dailyRoutedMedia, sinceHour, sinceDay)
+	if err != nil {
+		return nil, err
+	}
 	// The scan is truncated when the newest row it skipped (the boundary row)
 	// is still inside the spend window: older in-window holds were not read.
 	// The boundary lookup is a rowid seek.
@@ -518,28 +526,37 @@ func (b *spendBucket) add(accountID string, reqs, credits int64) {
 	b.accounts[accountID] = struct{}{}
 }
 
-func asString(v any) string {
-	s, _ := v.(string)
-	return s
+func asString(v any, col string) (string, error) {
+	if v == nil {
+		return "", nil
+	}
+	s, ok := v.(string)
+	if !ok {
+		return "", fmt.Errorf("explorer sales: unexpected %s type %T", col, v)
+	}
+	return s, nil
 }
 
-func asInt64(v any) int64 {
+func asInt64(v any, col string) (int64, error) {
+	if v == nil {
+		return 0, nil
+	}
 	switch n := v.(type) {
 	case int64:
-		return n
+		return n, nil
 	case int:
-		return int64(n)
+		return int64(n), nil
 	case float64:
-		return int64(n)
+		return int64(n), nil
 	default:
-		return 0
+		return 0, fmt.Errorf("explorer sales: unexpected %s type %T", col, v)
 	}
 }
 
 func mergeSalesSpend(
 	holdRows, hourlyRoutedMedia, dailyRoutedMedia []map[string]any,
 	sinceHour, sinceDay string,
-) ([]map[string]any, []map[string]any) {
+) ([]map[string]any, []map[string]any, error) {
 	type hourlyKey struct {
 		hour  string
 		model string
@@ -566,11 +583,26 @@ func mergeSalesSpend(
 	}
 
 	for _, r := range holdRows {
-		hour := asString(r["hour"])
-		model := asString(r["model"])
-		acct := asString(r["account_id"])
-		reqs := asInt64(r["reqs"])
-		credits := asInt64(r["credits"])
+		hour, err := asString(r["hour"], "hold.hour")
+		if err != nil {
+			return nil, nil, err
+		}
+		model, err := asString(r["model"], "hold.model")
+		if err != nil {
+			return nil, nil, err
+		}
+		acct, err := asString(r["account_id"], "hold.account_id")
+		if err != nil {
+			return nil, nil, err
+		}
+		reqs, err := asInt64(r["reqs"], "hold.reqs")
+		if err != nil {
+			return nil, nil, err
+		}
+		credits, err := asInt64(r["credits"], "hold.credits")
+		if err != nil {
+			return nil, nil, err
+		}
 		if hour >= sinceHour {
 			addHourly(hour, model, acct, reqs, credits)
 		}
@@ -583,10 +615,46 @@ func mergeSalesSpend(
 		}
 	}
 	for _, r := range hourlyRoutedMedia {
-		addHourly(asString(r["hour"]), asString(r["model"]), asString(r["account_id"]), asInt64(r["reqs"]), asInt64(r["credits"]))
+		hour, err := asString(r["hour"], "hourly.hour")
+		if err != nil {
+			return nil, nil, err
+		}
+		model, err := asString(r["model"], "hourly.model")
+		if err != nil {
+			return nil, nil, err
+		}
+		acct, err := asString(r["account_id"], "hourly.account_id")
+		if err != nil {
+			return nil, nil, err
+		}
+		reqs, err := asInt64(r["reqs"], "hourly.reqs")
+		if err != nil {
+			return nil, nil, err
+		}
+		credits, err := asInt64(r["credits"], "hourly.credits")
+		if err != nil {
+			return nil, nil, err
+		}
+		addHourly(hour, model, acct, reqs, credits)
 	}
 	for _, r := range dailyRoutedMedia {
-		addDaily(asString(r["day"]), asString(r["account_id"]), asInt64(r["reqs"]), asInt64(r["credits"]))
+		day, err := asString(r["day"], "daily.day")
+		if err != nil {
+			return nil, nil, err
+		}
+		acct, err := asString(r["account_id"], "daily.account_id")
+		if err != nil {
+			return nil, nil, err
+		}
+		reqs, err := asInt64(r["reqs"], "daily.reqs")
+		if err != nil {
+			return nil, nil, err
+		}
+		credits, err := asInt64(r["credits"], "daily.credits")
+		if err != nil {
+			return nil, nil, err
+		}
+		addDaily(day, acct, reqs, credits)
 	}
 
 	hourlyKeys := make([]hourlyKey, 0, len(hourly))
@@ -626,7 +694,7 @@ func mergeSalesSpend(
 			"accounts": int64(len(b.accounts)),
 		})
 	}
-	return spendOut, dailyOut
+	return spendOut, dailyOut, nil
 }
 
 func (h *Handler) handleSales(ctx context.Context, w http.ResponseWriter, r *http.Request) {

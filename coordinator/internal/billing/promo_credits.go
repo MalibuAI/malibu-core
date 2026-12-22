@@ -229,6 +229,11 @@ UPDATE promo_credit_holds
 }
 
 func settlePromoHoldTx(ctx context.Context, conn *sql.Conn, accountID, requestID, sourceType string, totalGross int64, now time.Time) (promoCharge int64, usdcCharge int64, err error) {
+	promoCharge, usdcCharge, _, _, err = settlePromoHoldWithIDTx(ctx, conn, accountID, requestID, sourceType, totalGross, now)
+	return promoCharge, usdcCharge, err
+}
+
+func settlePromoHoldWithIDTx(ctx context.Context, conn *sql.Conn, accountID, requestID, sourceType string, totalGross int64, now time.Time) (promoCharge int64, usdcCharge int64, promoID int64, promoPreexisted bool, err error) {
 	if totalGross < 0 {
 		totalGross = 0
 	}
@@ -244,7 +249,7 @@ SELECT bound_credits, status
 	if errors.Is(err, sql.ErrNoRows) {
 		promoBound = 0
 	} else if err != nil {
-		return 0, 0, fmt.Errorf("promo hold lookup: %w", err)
+		return 0, 0, 0, false, fmt.Errorf("promo hold lookup: %w", err)
 	} else if status == "charged" {
 		promoBound = 0
 	}
@@ -261,7 +266,7 @@ UPDATE promo_credit_holds
    AND request_id = ?
    AND source_type = ?`,
 			promoCharge, stamp, accountID, requestID, sourceType); err != nil {
-			return 0, 0, fmt.Errorf("promo hold settle: %w", err)
+			return 0, 0, 0, false, fmt.Errorf("promo hold settle: %w", err)
 		}
 		if promoCharge > 0 {
 			if _, err := conn.ExecContext(ctx, `
@@ -269,7 +274,7 @@ UPDATE promo_credit_balances
    SET spent_credits = spent_credits + ?
  WHERE account_id = ?`,
 				promoCharge, accountID); err != nil {
-				return 0, 0, fmt.Errorf("promo balance debit: %w", err)
+				return 0, 0, 0, false, fmt.Errorf("promo balance debit: %w", err)
 			}
 		}
 	}
@@ -287,26 +292,29 @@ UPDATE promo_credit_charges
  WHERE account_id = ? AND request_id = ? AND source_type = ?`,
 			totalGross, usdcCharge, accountID, requestID, sourceType)
 		if err != nil {
-			return 0, 0, fmt.Errorf("promo credit charge log: %w", err)
+			return 0, 0, 0, false, fmt.Errorf("promo credit charge log: %w", err)
 		}
 		if n, err := res.RowsAffected(); err != nil {
-			return 0, 0, fmt.Errorf("promo credit charge log: %w", err)
+			return 0, 0, 0, false, fmt.Errorf("promo credit charge log: %w", err)
 		} else if n == 0 {
 			if err := addUnloggedUSDCTx(ctx, conn, accountID, usdcCharge); err != nil {
-				return 0, 0, err
+				return 0, 0, 0, false, err
 			}
 		}
-		return promoCharge, usdcCharge, nil
+		return promoCharge, usdcCharge, 0, false, nil
 	}
-	if _, err := conn.ExecContext(ctx, `
+	var returnedGross, returnedPromo int64
+	if err := conn.QueryRowContext(ctx, `
 INSERT INTO promo_credit_charges (account_id, request_id, source_type, gross_credits, promo_credits, usdc_credits, created_at_utc)
 VALUES (?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(account_id, request_id, source_type) DO UPDATE SET
     gross_credits = promo_credit_charges.gross_credits + excluded.gross_credits,
     promo_credits = promo_credit_charges.promo_credits + excluded.promo_credits,
-    usdc_credits = promo_credit_charges.usdc_credits + excluded.usdc_credits`,
-		accountID, requestID, sourceType, totalGross, promoCharge, usdcCharge, stamp); err != nil {
-		return 0, 0, fmt.Errorf("promo credit charge log: %w", err)
+    usdc_credits = promo_credit_charges.usdc_credits + excluded.usdc_credits
+RETURNING id, gross_credits, promo_credits`,
+		accountID, requestID, sourceType, totalGross, promoCharge, usdcCharge, stamp).Scan(&promoID, &returnedGross, &returnedPromo); err != nil {
+		return 0, 0, 0, false, fmt.Errorf("promo credit charge log: %w", err)
 	}
-	return promoCharge, usdcCharge, nil
+	promoPreexisted = returnedGross != totalGross || returnedPromo != promoCharge
+	return promoCharge, usdcCharge, promoID, promoPreexisted, nil
 }

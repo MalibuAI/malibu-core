@@ -31,6 +31,9 @@ VALUES (?, 'base-mainnet', '0xcurrent', 1, ?, ?, ?, '0xhot')`,
 	insert("pending-no-fallback", str(now.Add(time.Hour).Format(time.RFC3339Nano)), sql.NullString{})
 	insert("matured-with-fallback", str(now.Add(-time.Hour).Format(time.RFC3339Nano)), str("0xold"))
 	insert("never-pending", sql.NullString{}, str("0xold"))
+	insert("pending-this-second", str(now.Add(300*time.Millisecond).Format(time.RFC3339Nano)), str("0xold"))
+	insert("pending-with-offset", str(now.Add(time.Hour).In(time.FixedZone("x", 2*3600)).Format(time.RFC3339Nano)), str("0xold"))
+	insert("pending-unparseable", str("not-a-time"), str("0xold"))
 
 	body, err := fs.ReadFile(migrations.FS, "0014_pending_rotation_fallback_reset.sql")
 	if err != nil {
@@ -45,6 +48,9 @@ VALUES (?, 'base-mainnet', '0xcurrent', 1, ?, ?, ?, '0xhot')`,
 		"pending-no-fallback":   false,
 		"matured-with-fallback": true,
 		"never-pending":         true,
+		"pending-this-second":   false,
+		"pending-with-offset":   false,
+		"pending-unparseable":   false,
 	}
 	for providerID, wantSet := range want {
 		var got sql.NullString

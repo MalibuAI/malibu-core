@@ -4,9 +4,11 @@
 -- were written under the earlier wording, so their rotated_from is
 -- cleared once. Such a provider is not selected for payout until the
 -- current address matures (at most one cooling-off period); matured
--- rows and their payouts are not affected.
+-- rows and their payouts are not affected. The comparison is on parsed
+-- time, and a value that does not parse counts as still pending.
 UPDATE provider_payout_addresses
    SET rotated_from = NULL
  WHERE rotated_from IS NOT NULL
    AND pending_until_utc IS NOT NULL
-   AND pending_until_utc > strftime('%Y-%m-%dT%H:%M:%SZ', 'now');
+   AND (julianday(pending_until_utc) IS NULL
+        OR julianday(pending_until_utc) > julianday('now'));

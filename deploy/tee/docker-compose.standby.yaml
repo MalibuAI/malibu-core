@@ -9,8 +9,9 @@
 #     docker-compose.prod.yaml reuses the exact same replicated volumes.
 #   - Does NOT run db-import (seeds fresh volumes over peer mTLS).
 #   - Does NOT publish :443 or :9444 (never accepts buyer TLS or inbound peer).
-#   - Publishes :8080 only (auto_https off, PROXY protocol required, no
-#     NET_BIND_SERVICE) forwarding only bearer-authenticated
+#   - Publishes :8080 only (auto_https off, PROXY protocol required,
+#     cap_add NET_BIND_SERVICE in bounding set for the official caddy binary
+#     under no-new-privileges) forwarding only bearer-authenticated
 #     /admin/replication/{status,promote} and /healthz to 172.30.251.3:9443.
 #   - Derives the shared Ed25519 peer seed from dstack getKey via peer-key-init
 #     into a tmpfs volume (0400). Never accepts env-supplied peer seeds.
@@ -95,6 +96,11 @@ x-malibu-templates:
         signing_secret: env:MACPROVIDER_DEMO_SIGNING_SECRET
       wholesale_account_ids:
     @@WHOLESALE_ACCOUNT_IDS_YAML@@
+
+    cors:
+      allowed_origins:
+        - https://malibu.tech
+        - https://www.malibu.tech
 
     seller_marketplace:
       enabled: true
@@ -311,10 +317,10 @@ services:
 
   caddy:
     image: caddy:2.11.9-alpine@sha256:fc9cbc100585871d18d4e451cca7021785c90a7006087427ae5ceb3e4efe6424
-    # Standby Caddy waits on /healthz and publishes :8080 only (no :443, no
-    # NET_BIND_SERVICE, auto_https off), forwarding only bearer-authenticated
-    # /admin/replication/{status,promote} and /healthz.
-    # Runs as 65532:65532 to match nonroot gateway ownership on caddy-data.
+    # Standby Caddy waits on /healthz and publishes :8080 only (no :443,
+    # auto_https off), forwarding only bearer-authenticated
+    # /admin/replication/{status,promote} and /healthz. It does not mount
+    # caddy-data and writes runtime state under /tmp/caddy-data.
     command: ["/bin/sh", "-c", "trap 'exit 0' TERM; until wget -q -T 2 -O /dev/null http://172.30.251.3:9443/healthz; do sleep 1; done; exec caddy run --config /etc/caddy/Caddyfile --adapter caddyfile"]
     user: "65532:65532"
     depends_on:
@@ -332,14 +338,19 @@ services:
       - "8080:8080"
     stop_grace_period: 75s
     environment:
-      XDG_DATA_HOME: /var/lib/malibu-caddy-data
+      XDG_DATA_HOME: /tmp/caddy-data
       XDG_CONFIG_HOME: /tmp/caddy-config
     volumes:
       - standby-config:/etc/caddy:ro
-      - caddy-data:/var/lib/malibu-caddy-data:ro
     read_only: true
     cap_drop:
       - ALL
+    # Runs as non-root on :8080 and needs no privilege. The official caddy
+    # binary carries file capability cap_net_bind_service, and exec fails with
+    # EPERM unless that capability is in the bounding set; no-new-privileges
+    # keeps a non-root process from actually gaining it.
+    cap_add:
+      - NET_BIND_SERVICE
     ipc: private
     pids_limit: 256
     ulimits:

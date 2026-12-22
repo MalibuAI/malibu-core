@@ -43,6 +43,7 @@ import re
 import stat
 import sys
 import tomllib
+from urllib.parse import urlsplit
 from pathlib import Path
 from typing import Any
 
@@ -344,7 +345,7 @@ STANDBY_ALLOWED_KEYS = {
     "config-init": PROD_ALLOWED_KEYS["config-init"],
     "peer-key-init": PEER_KEY_INIT_ALLOWED_KEYS,
     "netns": ALLOWED_KEYS["netns"] | {"volumes"},
-    "caddy": ALLOWED_KEYS["caddy"] - {"cap_add"},
+    "caddy": ALLOWED_KEYS["caddy"],
     "gateway": ALLOWED_KEYS["gateway"],
 }
 PROD_PEER_KEY_INIT_ENV = {
@@ -1824,7 +1825,7 @@ CANONICAL_STANDBY_PHALA: dict[str, Any] = {
 
 # Pinned canonical hash of deploy/tee/docker-compose.standby.yaml.
 # Update with: python3 scripts/check_tee_compose.py --print-expected standby-hash
-STANDBY_CANONICAL_SHA256 = "f04faa277354355f2ccd682b8f3e07a28dfd1cd7b288c1270258fa55bb84df8f"
+STANDBY_CANONICAL_SHA256 = "4300572e30bbcb2d7a1e15112639f8227744ba7b8470e307c08b41b5fdda62bb"
 
 
 def prod_is_attested(services: Any) -> bool:
@@ -2581,8 +2582,11 @@ def check_standby(
                 errors.append(
                     f"docker-compose.standby.yaml: caddy: ports must be exactly ['{PUBLISHED_PORT}:{PUBLISHED_PORT}'] (never 443)"
                 )
-            if svc.get("cap_add") is not None:
-                errors.append("docker-compose.standby.yaml: caddy: cap_add must not be set on standby")
+            if svc.get("cap_add") != ["NET_BIND_SERVICE"]:
+                errors.append(
+                    "docker-compose.standby.yaml: caddy: cap_add must be ['NET_BIND_SERVICE'] "
+                    "(required in bounding set for official caddy binary under no-new-privileges)"
+                )
         elif svc.get("ports") is not None:
             errors.append(f"docker-compose.standby.yaml: {name}: standby must not publish any ports")
         if svc.get("ipc") != "private":
@@ -2679,10 +2683,10 @@ def check_standby(
         errors.append("docker-compose.standby.yaml: caddy must wait on standby /healthz before starting")
     if services["caddy"].get("user") != "65532:65532":
         errors.append("docker-compose.standby.yaml: caddy must run as user '65532:65532' (matching nonroot gateway caddy-data ownership)")
-    if _env(services["caddy"]).get("XDG_DATA_HOME") != "/var/lib/malibu-caddy-data":
-        errors.append("docker-compose.standby.yaml: caddy must set XDG_DATA_HOME=/var/lib/malibu-caddy-data")
-    if "caddy-data:/var/lib/malibu-caddy-data:ro" not in (services["caddy"].get("volumes") or []):
-        errors.append("docker-compose.standby.yaml: caddy must mount caddy-data:/var/lib/malibu-caddy-data:ro (avoiding root-owned /data seeding)")
+    if _env(services["caddy"]).get("XDG_DATA_HOME") != "/tmp/caddy-data":
+        errors.append("docker-compose.standby.yaml: caddy must set XDG_DATA_HOME=/tmp/caddy-data")
+    if any("caddy-data" in str(v) for v in (services["caddy"].get("volumes") or [])):
+        errors.append("docker-compose.standby.yaml: caddy must not mount caddy-data")
     if "caddy-data:/var/lib/malibu-caddy-data" not in (services["gateway"].get("volumes") or []):
         errors.append("docker-compose.standby.yaml: gateway must mount caddy-data:/var/lib/malibu-caddy-data rw for C1 certs")
     if "peer-key:/run/malibu-peer:ro" not in (services["gateway"].get("volumes") or []):
@@ -2782,8 +2786,26 @@ def check_standby(
                 errors.append(f"docker-compose.standby.yaml: gateway_yaml.proxy.trusted_cidrs must be [{STANDBY_CADDY_IP}/32]")
             if prod_cfg.get("storage") != st_cfg.get("storage"):
                 errors.append("docker-compose.standby.yaml: gateway_yaml.storage must match docker-compose.prod.yaml")
+            if prod_cfg.get("cors") != st_cfg.get("cors"):
+                errors.append("docker-compose.standby.yaml: gateway_yaml.cors must match docker-compose.prod.yaml")
             if prod_cfg.get("seller_marketplace") != st_cfg.get("seller_marketplace"):
                 errors.append("docker-compose.standby.yaml: gateway_yaml.seller_marketplace must match docker-compose.prod.yaml")
+        if st_cfg:
+            cors_cfg = st_cfg.get("cors") if isinstance(st_cfg.get("cors"), dict) else {}
+            allowed_origins = set(cors_cfg.get("allowed_origins") or []) if isinstance(cors_cfg.get("allowed_origins"), list) else set()
+            auth_cfg = st_cfg.get("auth") if isinstance(st_cfg.get("auth"), dict) else {}
+            oauth_cfg = auth_cfg.get("oauth") if isinstance(auth_cfg.get("oauth"), dict) else {}
+            return_to_list = oauth_cfg.get("return_to_allowlist") or []
+            if isinstance(return_to_list, list):
+                for entry in return_to_list:
+                    if not isinstance(entry, str):
+                        continue
+                    parts = urlsplit(entry)
+                    origin = f"{parts.scheme}://{parts.netloc}" if parts.scheme and parts.netloc else entry
+                    if origin not in allowed_origins:
+                        errors.append(
+                            f"docker-compose.standby.yaml: gateway_yaml.auth.oauth.return_to_allowlist origin {origin!r} missing from cors.allowed_origins"
+                        )
     return errors
 
 

@@ -1380,9 +1380,13 @@ class StandbyComposeTest(unittest.TestCase):
                 '      - "8080:8080"\n',
                 '      - "8080:8080"\n      - "443:443"\n',
             ),
-            "caddy cap_add NET_BIND_SERVICE": base.replace(
-                "    cap_drop:\n      - ALL\n    ipc: private\n    pids_limit: 256",
-                "    cap_drop:\n      - ALL\n    cap_add:\n      - NET_BIND_SERVICE\n    ipc: private\n    pids_limit: 256",
+            "caddy missing cap_add NET_BIND_SERVICE": base.replace(
+                "    cap_add:\n      - NET_BIND_SERVICE\n",
+                "",
+            ),
+            "caddy extra cap_add NET_ADMIN": base.replace(
+                "    cap_add:\n      - NET_BIND_SERVICE\n",
+                "    cap_add:\n      - NET_BIND_SERVICE\n      - NET_ADMIN\n",
             ),
             "caddyfile exposes readyz": base.replace(
                 "            path /healthz\n",
@@ -1477,13 +1481,30 @@ class StandbyComposeTest(unittest.TestCase):
                 base.replace("o: \"size=1m,mode=0700,uid=65532,gid=65532\"", "o: \"size=1m,mode=0700,uid=65532,gid=65532,mode=0777\""),
                 "exact driver_opts.o",
             ),
-            "caddy mounts root-owned /data": (
-                base.replace("      - caddy-data:/var/lib/malibu-caddy-data:ro\n", "      - caddy-data:/data:ro\n"),
-                "caddy must mount caddy-data:/var/lib/malibu-caddy-data:ro",
+            "caddy mounts caddy-data": (
+                base.replace(
+                    "      - standby-config:/etc/caddy:ro\n",
+                    "      - standby-config:/etc/caddy:ro\n      - caddy-data:/var/lib/malibu-caddy-data:ro\n",
+                ),
+                "caddy must not mount caddy-data",
             ),
-            "caddy XDG_DATA_HOME /data": (
-                base.replace("      XDG_DATA_HOME: /var/lib/malibu-caddy-data\n", "      XDG_DATA_HOME: /data\n"),
-                "caddy must set XDG_DATA_HOME=/var/lib/malibu-caddy-data",
+            "caddy XDG_DATA_HOME /var/lib/malibu-caddy-data": (
+                base.replace("      XDG_DATA_HOME: /tmp/caddy-data\n", "      XDG_DATA_HOME: /var/lib/malibu-caddy-data\n"),
+                "caddy must set XDG_DATA_HOME=/tmp/caddy-data",
+            ),
+            "standby missing cors block": (
+                base.replace(
+                    "    cors:\n      allowed_origins:\n        - https://malibu.tech\n        - https://www.malibu.tech\n\n",
+                    "",
+                ),
+                "gateway_yaml.cors must match docker-compose.prod.yaml",
+            ),
+            "standby return_to origin missing from cors": (
+                base.replace(
+                    "        - https://www.malibu.tech\n",
+                    "",
+                ),
+                "gateway_yaml.auth.oauth.return_to_allowlist origin 'https://www.malibu.tech' missing from cors.allowed_origins",
             ),
         }
         for label, (mutated, needle) in cases.items():

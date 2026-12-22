@@ -126,7 +126,7 @@ malibu verify --require-app-identity
 # Pin a reviewed compose_hash, RTMR3 release, or Malibu's published CVM image pins:
 malibu verify --require-image-pins --expected-compose-hash <64-hex> --expected-rtmr3 <96-hex>
 
-# Include read-only balance + latest ZDR-safe request summary (key read from env only):
+# Include read-only balance, latest completed request and its receipt status (key read from env only):
 MALIBU_API_KEY="mlbu_..." malibu verify
 ```
 
@@ -134,7 +134,14 @@ What `malibu verify` checks locally:
 - Intel TDX DCAP ECDSA-P256 quote signature, `TD_QE` identity, PCK certificate chain to the pinned Intel SGX Root CA, non-debug/non-migratable TD policy, `report_data` binding to `SHA256(ohttp-keys)`, and `ram_only_key: true`.
 - Full SHA-384 `event_log` replay into all four quote registers (`RTMR0`–`RTMR3`) and cryptographic verification of the dstack v3 `compose-hash` event digest (`SHA384(uint32LE(event_type) || ":" || event || ":" || payload)`).
 - By default, `malibu verify` verifies genuine Intel TDX hardware, non-debug TD policy, key binding, and RTMR0–3 event-log replay (rendering `[HW VERIFIED]` and `Identity: hardware-only`) while reporting `imagePinsMatched` without failing on mismatch so CVM OS image upgrades do not break older CLI installations. Pass `--require-image-pins --expected-rtmr3 <96-hex>` (or pin all 5 registers via `attestationPolicy`) for full code-identity pinning (`codeIdentityPinned: true`, `[VERIFIED]`).
-- Optional balance + latest ZDR-safe activity metadata when `MALIBU_API_KEY` is set (only queried after TEE verification passes; the key is never printed).
+- Optional balance, latest completed request (last 24 hours: model, speed, exact charge) and its receipt status when `MALIBU_API_KEY` is set (only queried after TEE verification passes; the key is never printed).
+
+The receipt line repeats what Malibu recorded in `GET /v1/receipts/{request_id}`. It is not a local signature check: that route returns metadata, not the signed envelope, so `account.receipt.signatureVerifiedLocally` is always `false`.
+
+- `provider-signed`: Malibu settled the request on a valid receipt signed by the provider that served it. You cannot retrieve that settlement receipt.
+- `unsigned`: Malibu's gateway metered the request (router-only models and media jobs). No provider receipt exists.
+- `no settled receipt (<outcome>)`: an attempt is recorded but did not settle on a receipt, for example `pending`.
+- `no provider receipt recorded`: nothing is recorded yet, or the request moved from the provider network to a gateway-metered backend.
 
 Programmatic API (also reusable by plugins such as `@malibu-ai/pi-provider`'s `/malibu-proof`):
 

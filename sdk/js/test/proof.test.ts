@@ -35,6 +35,7 @@ function makeMockFetch(options: {
   attStatus?: number;
   balanceResponse?: Response | (() => Promise<Response>);
   activityResponse?: Response | (() => Promise<Response>);
+  receiptResponse?: Response | (() => Promise<Response>);
   onRequest?: (url: string, init?: RequestInit) => void;
 } = {}): typeof globalThis.fetch {
   const keysBytes = options.keysBytes ?? liveKeysBytes;
@@ -88,7 +89,7 @@ function makeMockFetch(options: {
               completion_tokens: 180,
               cost_usd_micros: 1250,
               cache_savings_usd_micros: 420,
-              status: "completed",
+              status: "ok",
               http_status: 200,
             },
           ],
@@ -98,6 +99,9 @@ function makeMockFetch(options: {
           headers: { "content-type": "application/json" },
         },
       );
+    }
+    if (parsed.pathname.startsWith("/v1/receipts/") && options.receiptResponse) {
+      return typeof options.receiptResponse === "function" ? options.receiptResponse() : options.receiptResponse;
     }
     return new Response("not found", { status: 404 });
   }) as typeof globalThis.fetch;
@@ -415,6 +419,127 @@ describe("verifyMalibuProof", () => {
     assert.equal(report.account?.activityError, "activity request failed");
   });
 
+  describe("latest request receipt", () => {
+    const REQUEST_ID = "req_019b1234567890abcdef";
+    const receiptView = (attempts: unknown[], requestId = REQUEST_ID) =>
+      new Response(JSON.stringify({ request_id: requestId, surface: "metadata", attempts }), { status: 200 });
+    const run = (extra: Parameters<typeof makeMockFetch>[0]) =>
+      verifyMalibuProof({ fetch: makeMockFetch(extra), apiKey: "mlbu_receipt_key", nowMs: FIXTURE_NOW_MS });
+
+    it("asks for the latest completed request and its receipt with the key", async () => {
+      const urls: string[] = [];
+      const report = await run({
+        receiptResponse: receiptView([
+          { attempt_n: 0, settlement_outcome: "quarantined", receipt_result: "invalid", closed: true },
+          {
+            attempt_n: 1,
+            settlement_outcome: "verified",
+            receipt_result: "valid",
+            closed: true,
+            provider_receipt_key_fingerprint: "ab".repeat(32),
+          },
+        ]),
+        onRequest: (url, init) => {
+          urls.push(url);
+          if (url.includes("/v1/receipts/")) {
+            assert.equal((init?.headers as Record<string, string>).Authorization, "Bearer mlbu_receipt_key");
+            assert.equal(init?.redirect, "error");
+          }
+        },
+      });
+      assert.ok(urls.some((u) => u.endsWith("/v1/activity?limit=1&status=ok")));
+      assert.ok(urls.some((u) => u.endsWith(`/v1/receipts/${REQUEST_ID}`)));
+      assert.deepEqual(report.account?.receipt, {
+        requestId: REQUEST_ID,
+        kind: "provider_signed",
+        settlementOutcome: "verified",
+        receiptResult: "valid",
+        closed: true,
+        providerKeyFingerprint: "ab".repeat(32),
+        signatureVerifiedLocally: false,
+      });
+      const card = renderProofCard(report);
+      assert.ok(card.includes("Receipt     : provider-signed, checked by Malibu only · key abababab...abab"));
+      assert.ok(card.split("\n").every((line) => line.length === 80));
+    });
+
+    it("never calls a gateway-metered, pending or missing receipt signed", async () => {
+      const cases: Array<[unknown[], string, string]> = [
+        [
+          [{ settlement_outcome: "gateway_metered", receipt_result: "none", closed: true }],
+          "none",
+          "unsigned, metered by Malibu's gateway",
+        ],
+        [
+          [{ settlement_outcome: "pending", receipt_result: "inconclusive", closed: false }],
+          "not_settled",
+          "no settled receipt (pending, still open)",
+        ],
+        [[{ settlement_outcome: "verified" }], "not_settled", "no settled receipt (verified, still open)"],
+        [
+          [
+            { settlement_outcome: "zero_settled", receipt_result: "valid", closed: true },
+            { settlement_outcome: "quarantined", receipt_result: "invalid", closed: true },
+          ],
+          "not_settled",
+          "no settled receipt (quarantined)",
+        ],
+        [
+          [{ settlement_outcome: "zero_settled", receipt_result: "valid", closed: true }],
+          "not_settled",
+          "no settled receipt (zero_settled)",
+        ],
+        [[], "not_recorded", "no provider receipt recorded"],
+      ];
+      for (const [attempts, kind, text] of cases) {
+        const report = await run({ receiptResponse: receiptView(attempts) });
+        assert.equal(report.valid, true);
+        assert.equal(report.account?.receipt?.kind, kind);
+        const card = renderProofCard(report);
+        assert.ok(card.includes(`Receipt     : ${text}`), card);
+        assert.ok(!card.includes("provider-signed"));
+      }
+    });
+
+    it("keeps the proof valid when the receipt lookup fails or answers for another request", async () => {
+      const cases: Array<[Response | (() => Promise<Response>), string]> = [
+        [new Response("no", { status: 404 }), "HTTP 404"],
+        [() => Promise.reject(new Error("blip")), "receipt request failed"],
+        [new Response("{", { status: 200 }), "invalid response from /v1/receipts"],
+        [receiptView([{ receipt_result: "valid" }], "req_other"), "invalid response from /v1/receipts"],
+      ];
+      for (const [receiptResponse, want] of cases) {
+        const report = await run({ receiptResponse });
+        assert.equal(report.valid, true);
+        assert.equal(report.account?.receipt, null);
+        assert.equal(report.account?.receiptError, want);
+        assert.ok(renderProofCard(report).includes(`Receipt     : unavailable (${want})`));
+      }
+    });
+
+    it("does not build a receipt URL from an unsafe request id, or without a request", async () => {
+      for (const rows of [[{ request_id: ".." }], [{ request_id: "../balance" }], [{ request_id: "" }], []]) {
+        const report = await run({
+          activityResponse: new Response(JSON.stringify({ data: rows }), { status: 200 }),
+          onRequest: (url) => assert.ok(!url.includes("/v1/receipts") && !url.endsWith("/v1/")),
+        });
+        assert.equal(report.account?.receipt, null);
+        assert.equal(report.account?.receiptError, rows.length ? "invalid request id" : undefined);
+      }
+    });
+
+    it("strips terminal escapes from receipt fields", async () => {
+      const report = await run({
+        receiptResponse: receiptView([
+          { receipt_result: "valid", settlement_outcome: "x\u009b31m", provider_receipt_key_fingerprint: "ab\u001b]0;pwn\u0007cd" },
+        ]),
+      });
+      assert.equal(report.account?.receipt?.settlementOutcome, "");
+      assert.equal(report.account?.receipt?.providerKeyFingerprint, "");
+      assert.ok(!renderProofCard(report).includes("\u001b"));
+    });
+  });
+
   it("rejects non-loopback plain HTTP origins", async () => {
     await assert.rejects(() => verifyMalibuProof({ baseURL: "http://api.malibu.tech" }));
   });
@@ -565,7 +690,7 @@ describe("runMalibuCli", () => {
       env: { MALIBU_API_KEY: "mlbu_should_not_be_used" },
       fetch: makeMockFetch({
         onRequest: (url) => {
-          if (url.includes("/v1/balance") || url.includes("/v1/activity")) hitAccount = true;
+          if (/\/v1\/(balance|activity|receipts)/.test(url)) hitAccount = true;
         },
       }),
     });

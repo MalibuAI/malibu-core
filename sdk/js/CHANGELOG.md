@@ -1,7 +1,13 @@
 # Changelog
 
-## Unreleased
+## 0.4.0
 
+- **`malibu verify` receipt status**: with `MALIBU_API_KEY` set, the proof card
+  and `--json` report show what Malibu recorded about the latest request's
+  receipt (`account.receipt`, from `GET /v1/receipts/{request_id}`). This is
+  Malibu's statement; the signature is not checked locally.
+- The latest request on the card is now the latest *completed* one. A failed
+  request no longer takes its place. Its charge is shown to the micro-dollar.
 - **`malibu proxy`**: a local EHBP proxy on 127.0.0.1 for coding agents. It
   verifies each model's TDX attestation, seals OpenAI chat completions, and
   converts Anthropic `/v1/messages` (streaming, tools, thinking) to chat

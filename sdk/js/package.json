@@ -1,6 +1,6 @@
 {
   "name": "@malibu-ai/sdk",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Drop-in RFC 9458 EHBP encrypted inference SDK for Malibu AI (Intel TDX attested)",
   "license": "MIT",
   "type": "module",

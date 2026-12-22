@@ -5,6 +5,11 @@ Probes `<url>/healthz` continuously (and optionally runs authenticated
 non-streaming chat completions and long-lived SSE streams) to prove 0 refused
 connections, 0 TLS errors, 0 timeouts, and 0 5xx/non-2xx responses across a
 gateway handoff. Stdlib only; API keys are never logged or written to reports.
+
+Give the public origin as --url. The instance origin (:8080) of a TEE
+production deployment serves /healthz and /admin/* only, so the /v1/models
+and completion probes answer 404 there; against an instance origin pass
+--no-models and no --model or --stream-model.
 """
 from __future__ import annotations
 
@@ -697,7 +702,7 @@ def run_probe(args: argparse.Namespace) -> dict[str, object]:
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="External zero-downtime probe harness for gateway rolling deploys.")
-    parser.add_argument("--url", required=True, help="Target gateway origin (e.g. https://api.malibu.tech)")
+    parser.add_argument("--url", required=True, help="Target gateway origin; the public origin for the /v1 probes (e.g. https://api.malibu.tech)")
     parser.add_argument("--duration", type=float, default=60.0, help="Probe duration in seconds (0.2..7200)")
     parser.add_argument("--until-signal", action="store_true", help="Run until SIGINT/SIGTERM instead of fixed duration")
     parser.add_argument("--healthz-interval", type=float, default=1.0, help="Seconds between /healthz probes (>= 0.05)")

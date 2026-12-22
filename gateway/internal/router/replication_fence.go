@@ -264,7 +264,7 @@ func (s *Server) writeFenceConflict(w http.ResponseWriter, code string, warnings
 }
 
 func (s *Server) handleAdminReplicationStatus(w http.ResponseWriter, r *http.Request) {
-	if !s.operatorAuthorized(w, r) {
+	if !s.adminReadAuthorized(w, r) {
 		return
 	}
 	if r.Method != http.MethodGet {
@@ -315,7 +315,7 @@ func (s *Server) handleAdminReplicationStatus(w http.ResponseWriter, r *http.Req
 }
 
 func (s *Server) handleAdminReplicationFence(w http.ResponseWriter, r *http.Request) {
-	if !s.operatorAuthorized(w, r) {
+	if !s.replicationAuthorized(w, r) {
 		return
 	}
 	if r.Method != http.MethodPost {
@@ -571,7 +571,7 @@ func (s *Server) handleAdminReplicationFence(w http.ResponseWriter, r *http.Requ
 }
 
 func (s *Server) handleAdminReplicationUnfence(w http.ResponseWriter, r *http.Request) {
-	if !s.operatorAuthorized(w, r) {
+	if !s.replicationAuthorized(w, r) {
 		return
 	}
 	if r.Method != http.MethodPost {
@@ -606,7 +606,7 @@ func (s *Server) handleAdminReplicationUnfence(w http.ResponseWriter, r *http.Re
 const demoteResetConfirmPhrase = "reset-fenced-primary"
 
 func (s *Server) handleAdminReplicationDemoteReset(w http.ResponseWriter, r *http.Request) {
-	if !s.operatorAuthorized(w, r) {
+	if !s.replicationAuthorized(w, r) {
 		return
 	}
 	if r.Method != http.MethodPost {

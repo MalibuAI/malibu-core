@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
+# Never trace: this script holds operator keys in shell variables.
+set +x
 export PYTHONDONTWRITEBYTECODE=1
 
 usage() {
@@ -13,10 +15,12 @@ inside deploy/tee, never passes --confirm-data-wipe, and enforces
 
 Modes:
   preflight       Run compose pin check, env validation, schema check, optional
-                  public image pull check, and primary replication status check.
-  fence           POST /admin/replication/fence and verify drained: true and
-                  all four journal counters equal 0.
-  unfence         POST /admin/replication/unfence on the primary.
+                  public image pull check and Caddyfile parse check (the pinned
+                  Caddy image, when docker is installed), and primary
+                  replication status check.
+  fence           POST /admin/replication/fence on --primary-instance-url and
+                  verify drained: true and all four journal counters equal 0.
+  unfence         POST /admin/replication/unfence on --primary-instance-url.
   deploy-standby  Stage temp dir and run `phala deploy` for docker-compose.standby.yaml.
   deploy-prod     Stage temp dir and run `phala deploy` for docker-compose.prod.yaml.
   demote-primary  POST /admin/replication/demote-reset on a fenced+drained primary
@@ -29,10 +33,45 @@ Modes:
 
 Options:
   --mode MODE                  Required mode (see above)
-  --primary-url URL            Public primary gateway origin (https:// for non-loopback)
-  --primary-instance-url URL   Current primary instance :8080 origin (for zero-SSH roll/demote-primary)
+  --primary-url URL            Public primary gateway origin (https:// for non-loopback).
+                               Used only for GET /healthz and GET /admin/replication/status.
+  --primary-instance-url URL   Current primary instance :8080 origin. Required for every
+                               control call on the primary (fence, unfence, demote-reset):
+                               the public origin does not serve those routes.
   --standby-url URL            Standby instance :8080 origin (for zero-SSH HTTP promote)
-  --operator-key-file PATH     File containing operator bearer key (else GATEWAY_OPERATOR_KEY)
+  --replication-key-file PATH  File with the replication key, sent on control calls
+                               (fence, unfence, promote, demote-reset) and on the
+                               status read that proves it before a fence; else
+                               GATEWAY_REPLICATION_KEY
+  --monitor-key-file PATH      File with the read-only monitor key, sent on status
+                               reads; else GATEWAY_ADMIN_READ_KEY. When no monitor
+                               key is given for a target, its replication key
+                               reads status.
+  --primary-replication-key-file PATH, --standby-replication-key-file PATH,
+  --primary-monitor-key-file PATH, --standby-monitor-key-file PATH
+                               Per-target key files, for instances that hold
+                               different keys; they take precedence for their
+                               target. "primary" is the CVM behind
+                               --primary-instance-url (and behind --primary-url
+                               before promotion), "standby" the CVM behind
+                               --standby-url (and behind --primary-url after
+                               promotion).
+  --primary-operator-key-file PATH, --standby-operator-key-file PATH
+                               Transition only: the single key of an instance that
+                               still accepts one key on every route. Used only
+                               with --allow-transition-key.
+  --allow-transition-key       Allow the per-target single key above to be sent to
+                               its target, after that target answered 401 to the
+                               scoped key or when no scoped key was given. Each use
+                               prints one line that names the key class. Drop this
+                               flag and the two options after the roll that brings
+                               the scoped keys to every instance.
+
+Keys: every key file given is checked once at startup (regular file, no
+symlink, one line; a scoped key holds at least 32 bytes) and a bad one stops
+the script before any request. A call presents only the key of its own class
+for its own target. Keys of one target are never sent to the other, and the
+GATEWAY_OPERATOR_KEY environment variable is not read.
   --standby-cvm-id ID          Target standby CVM UUID (for deploy-standby/roll/rollback)
   --prod-cvm-id ID             Target prod CVM UUID (required for deploy-prod and zero-SSH roll)
   --standby-env PATH           Path to .env.standby (validated by check_env_file.py)
@@ -54,7 +93,8 @@ Options:
   --phala-bin PATH             Phala CLI executable (default: phala)
   --ssh-bin PATH               SSH executable for --roll-marker-ssh (default: ssh)
   --allow-one-way-migration    Allow --mode roll (NEVER rollback) across a non-additive schema
-  --skip-public-check          Skip image_inputs.py check-public during preflight
+  --skip-public-check          Skip the checks that pull images during preflight
+                               (image_inputs.py check-public, check_tee_caddyfile.py)
   --dry-run                    Validate and print planned commands without mutating CVMs
   -h, --help                   Show help
 EOF
@@ -123,6 +163,14 @@ primary_url=""
 primary_instance_url=""
 standby_url=""
 operator_key_file=""
+primary_operator_key_file=""
+standby_operator_key_file=""
+replication_key_file=""
+primary_replication_key_file=""
+standby_replication_key_file=""
+monitor_key_file=""
+primary_monitor_key_file=""
+standby_monitor_key_file=""
 standby_cvm_id=""
 prod_cvm_id=""
 standby_env=""
@@ -142,6 +190,7 @@ standby_exec_cmd=""
 phala_bin="phala"
 ssh_bin="ssh"
 allow_one_way=false
+allow_transition_key=false
 skip_public_check=false
 dry_run=false
 
@@ -152,6 +201,14 @@ while [[ $# -gt 0 ]]; do
     --primary-instance-url) require_value "$#" "$1"; primary_instance_url="${2%/}"; shift 2 ;;
     --standby-url) require_value "$#" "$1"; standby_url="${2%/}"; shift 2 ;;
     --operator-key-file) require_value "$#" "$1"; operator_key_file="$2"; shift 2 ;;
+    --primary-operator-key-file) require_value "$#" "$1"; primary_operator_key_file="$2"; shift 2 ;;
+    --standby-operator-key-file) require_value "$#" "$1"; standby_operator_key_file="$2"; shift 2 ;;
+    --replication-key-file) require_value "$#" "$1"; replication_key_file="$2"; shift 2 ;;
+    --primary-replication-key-file) require_value "$#" "$1"; primary_replication_key_file="$2"; shift 2 ;;
+    --standby-replication-key-file) require_value "$#" "$1"; standby_replication_key_file="$2"; shift 2 ;;
+    --monitor-key-file) require_value "$#" "$1"; monitor_key_file="$2"; shift 2 ;;
+    --primary-monitor-key-file) require_value "$#" "$1"; primary_monitor_key_file="$2"; shift 2 ;;
+    --standby-monitor-key-file) require_value "$#" "$1"; standby_monitor_key_file="$2"; shift 2 ;;
     --standby-cvm-id) require_value "$#" "$1"; standby_cvm_id="$2"; shift 2 ;;
     --prod-cvm-id) require_value "$#" "$1"; prod_cvm_id="$2"; shift 2 ;;
     --standby-env) require_value "$#" "$1"; standby_env="$2"; shift 2 ;;
@@ -169,6 +226,7 @@ while [[ $# -gt 0 ]]; do
     --phala-bin) require_value "$#" "$1"; phala_bin="$2"; shift 2 ;;
     --ssh-bin) require_value "$#" "$1"; ssh_bin="$2"; shift 2 ;;
     --allow-one-way-migration) allow_one_way=true; shift ;;
+    --allow-transition-key) allow_transition_key=true; shift ;;
     --skip-public-check) skip_public_check=true; shift ;;
     --dry-run) dry_run=true; shift ;;
     -h|--help) usage; exit 0 ;;
@@ -208,6 +266,36 @@ fi
 if [[ -n "$standby_url" ]]; then
   validate_origin_url "--standby-url" "$standby_url"
 fi
+if [[ "$mode" == "rollback" && "$allow_one_way" == "true" ]]; then
+  die "--allow-one-way-migration is not allowed with --mode rollback (restore a pre-upgrade -export-db backup instead)"
+fi
+# Control calls (fence, unfence, demote-reset) are served on the instance
+# origin only; the public origin answers 404 for them. Refuse before anything
+# is deployed or fenced.
+require_primary_instance_url() {
+  local what="$1"
+  if [[ -z "$primary_instance_url" ]]; then
+    if [[ -n "$primary_url" ]]; then
+      die "$what needs --primary-instance-url (the primary's :8080 instance origin): --primary-url is the public origin, which serves only GET /healthz and GET /admin/replication/status"
+    fi
+    die "--primary-instance-url is required for $what"
+  fi
+  [[ -n "$primary_url" ]] || return 0
+  python3 -B - "$primary_url" "$primary_instance_url" "$what" <<'PY'
+import sys, urllib.parse
+def canon(raw):
+    p = urllib.parse.urlsplit(raw)
+    port = p.port
+    if port is None:
+        port = 443 if p.scheme == "https" else 80
+    return (p.scheme.lower(), (p.hostname or "").lower().rstrip("."), port)
+if canon(sys.argv[1]) == canon(sys.argv[2]):
+    raise SystemExit(f"[gateway-roll] ERROR: {sys.argv[3]} needs --primary-instance-url to be the instance origin, not the public origin given as --primary-url")
+PY
+}
+case "$mode" in
+  fence|unfence|demote-primary|roll|rollback) require_primary_instance_url "--mode $mode" ;;
+esac
 if [[ -n "$roll_marker" && "$roll_marker" == -* ]]; then
   die "--roll-marker must not start with '-'"
 fi
@@ -220,9 +308,164 @@ if [[ -n "$roll_marker_ssh" ]]; then
     die "--roll-marker must be a clean absolute path without '..' when --roll-marker-ssh is set"
   fi
 fi
-if [[ "$mode" == "rollback" && "$allow_one_way" == "true" ]]; then
-  die "--allow-one-way-migration is not allowed with --mode rollback (restore a pre-upgrade -export-db backup instead)"
+
+# --- operator keys ----------------------------------------------------------
+# Every key is read and checked here, once, in the main shell, so a bad key
+# source stops the script before any request, deploy or fence.
+
+read_key_file() {
+  local flag="$1"
+  local path="$2"
+  local min_bytes="$3"
+  [[ -f "$path" && ! -L "$path" && -r "$path" ]] || \
+    die "$flag must be a readable regular non-symlink file"
+  python3 -B - "$flag" "$path" "$min_bytes" <<'PY'
+import os, stat, sys
+flag, path, min_bytes = sys.argv[1], sys.argv[2], int(sys.argv[3])
+fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+        raise SystemExit(f"[gateway-roll] ERROR: {flag} must be a regular file")
+    with os.fdopen(fd, "r", encoding="utf-8") as f:
+        raw = f.read()
+except SystemExit:
+    raise
+except Exception as e:
+    raise SystemExit(f"[gateway-roll] ERROR: cannot read {flag}: {type(e).__name__}")
+if raw.endswith("\r\n"):
+    raw = raw[:-2]
+elif raw.endswith("\n"):
+    raw = raw[:-1]
+if not raw:
+    raise SystemExit(f"[gateway-roll] ERROR: {flag}: the key file is empty")
+if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 or ch in ('"', "\\") for ch in raw):
+    raise SystemExit(f"[gateway-roll] ERROR: {flag}: key contains disallowed whitespace, control, quote, or backslash characters")
+if len(raw.encode("utf-8")) < min_bytes:
+    raise SystemExit(f"[gateway-roll] ERROR: {flag}: key is shorter than {min_bytes} bytes")
+sys.stdout.write(raw)
+PY
+}
+
+# load_key VAR FLAG PATH MIN_BYTES: sets VAR to the key in PATH, or leaves it
+# empty when PATH is empty. Call it only as a plain top-level command.
+load_key() {
+  [[ -n "$3" ]] || return 0
+  local loaded
+  loaded="$(read_key_file "$2" "$3" "$4")" || exit 1
+  printf -v "$1" '%s' "$loaded"
+}
+
+load_key_env() {
+  local var="$1"
+  local name="$2"
+  local val="${!name:-}"
+  [[ -n "$val" ]] || return 0
+  if [[ "$val" =~ [[:space:][:cntrl:]] || "$val" == *'"'* || "$val" == *'\'* ]]; then
+    die "$name contains disallowed whitespace, control, quote, or backslash characters"
+  fi
+  [[ "${#val}" -ge "$scoped_key_min_bytes" ]] || die "$name is shorter than $scoped_key_min_bytes bytes"
+  printf -v "$var" '%s' "$val"
+}
+
+scoped_key_min_bytes=32
+[[ -z "$operator_key_file" ]] || die "--operator-key-file is no longer read: give the scoped keys (--replication-key-file, --monitor-key-file); for an instance that still takes one key on every route, give --primary-operator-key-file / --standby-operator-key-file together with --allow-transition-key"
+if [[ -n "$primary_operator_key_file$standby_operator_key_file" && "$allow_transition_key" != "true" ]]; then
+  die "--primary-operator-key-file / --standby-operator-key-file are used only with --allow-transition-key"
 fi
+if [[ "$allow_transition_key" == "true" && -z "$primary_operator_key_file$standby_operator_key_file" ]]; then
+  die "--allow-transition-key needs --primary-operator-key-file or --standby-operator-key-file"
+fi
+if [[ -n "${GATEWAY_OPERATOR_KEY:-}" ]]; then
+  printf '[gateway-roll] note: GATEWAY_OPERATOR_KEY is set and is not read by this script\n' >&2
+fi
+
+key_generic_replication=""
+key_generic_monitor=""
+key_replication_primary=""
+key_replication_standby=""
+key_monitor_primary=""
+key_monitor_standby=""
+key_transition_primary=""
+key_transition_standby=""
+load_key_env key_generic_replication GATEWAY_REPLICATION_KEY
+load_key_env key_generic_monitor GATEWAY_ADMIN_READ_KEY
+load_key key_generic_replication --replication-key-file "$replication_key_file" "$scoped_key_min_bytes"
+load_key key_generic_monitor --monitor-key-file "$monitor_key_file" "$scoped_key_min_bytes"
+key_replication_primary="$key_generic_replication"
+key_replication_standby="$key_generic_replication"
+key_monitor_primary="$key_generic_monitor"
+key_monitor_standby="$key_generic_monitor"
+load_key key_replication_primary --primary-replication-key-file "$primary_replication_key_file" "$scoped_key_min_bytes"
+load_key key_replication_standby --standby-replication-key-file "$standby_replication_key_file" "$scoped_key_min_bytes"
+load_key key_monitor_primary --primary-monitor-key-file "$primary_monitor_key_file" "$scoped_key_min_bytes"
+load_key key_monitor_standby --standby-monitor-key-file "$standby_monitor_key_file" "$scoped_key_min_bytes"
+# The transition key is whatever the instance already holds, so only its
+# form is checked, not its length.
+load_key key_transition_primary --primary-operator-key-file "$primary_operator_key_file" 1
+load_key key_transition_standby --standby-operator-key-file "$standby_operator_key_file" 1
+# Child processes never need these.
+unset GATEWAY_OPERATOR_KEY GATEWAY_REPLICATION_KEY GATEWAY_ADMIN_READ_KEY GATEWAY_ADMIN_KEY COORDINATOR_OPERATOR_KEY
+scrub_env=(-u GATEWAY_OPERATOR_KEY -u GATEWAY_REPLICATION_KEY -u GATEWAY_ADMIN_READ_KEY -u GATEWAY_ADMIN_KEY -u COORDINATOR_OPERATOR_KEY)
+
+# call_keys SCOPE TARGET prints "class key" lines, in the order they are
+# tried: the key of the call's own class for that target, then the target's
+# transition key when --allow-transition-key was given. A status read uses
+# the target's replication key only when no monitor key was given for it.
+# Nothing else is ever sent: no key of a stronger class, no key of the other
+# target.
+call_keys() {
+  local scope="$1"
+  local target="$2"
+  local var="key_${scope}_${target}"
+  local own="${!var}"
+  local class="$scope"
+  if [[ -z "$own" && "$scope" == "monitor" ]]; then
+    var="key_replication_${target}"
+    own="${!var}"
+    class="replication"
+  fi
+  if [[ -n "$own" ]]; then
+    printf '%s %s\n' "$class" "$own"
+  fi
+  var="key_transition_${target}"
+  local transition="${!var}"
+  if [[ "$allow_transition_key" == "true" && -n "$transition" && "$transition" != "$own" ]]; then
+    printf 'transition %s\n' "$transition"
+  fi
+}
+
+# require_key SCOPE TARGET stops the script when a call of that scope to that
+# target would have no key. Call it at top level, before the first request.
+require_key() {
+  local scope="$1"
+  local target="$2"
+  [[ -z "$(call_keys "$scope" "$target")" ]] || return 0
+  if [[ "$scope" == "replication" ]]; then
+    die "no key for control calls on the $target: give --${target}-replication-key-file, --replication-key-file or GATEWAY_REPLICATION_KEY"
+  fi
+  die "no key for status reads on the $target: give --${target}-monitor-key-file, --monitor-key-file or GATEWAY_ADMIN_READ_KEY, or a replication key for the $target"
+}
+
+case "$mode" in
+  fence|unfence)
+    [[ "$dry_run" == "true" ]] || require_key replication primary
+    ;;
+  demote-primary)
+    require_key monitor primary
+    [[ "$dry_run" == "true" ]] || require_key replication primary
+    ;;
+  roll|rollback)
+    if [[ "$dry_run" != "true" ]]; then
+      require_key monitor primary
+      require_key replication primary
+      require_key monitor standby
+      if [[ -n "$standby_url" ]]; then
+        require_key replication standby
+      fi
+    fi
+    ;;
+esac
 
 script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 repo_root="$(cd "$script_dir/../.." && pwd -P)"
@@ -250,7 +493,7 @@ if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
 os.unlink(path)
 PY
 )"
-    if ! env -u GATEWAY_OPERATOR_KEY -u COORDINATOR_OPERATOR_KEY "$ssh_bin" -n -o BatchMode=yes -o ConnectTimeout=10 -- "$roll_marker_ssh" \
+    if ! env "${scrub_env[@]}" "$ssh_bin" -n -o BatchMode=yes -o ConnectTimeout=10 -- "$roll_marker_ssh" \
       "python3 -I -B -c 'import base64; exec(base64.b64decode(\"${remote_rm_b64}\"))' '${roll_marker}'" </dev/null; then
       printf '[gateway-roll] WARNING: failed to remove remote roll marker %s on %s\n' "$roll_marker" "$roll_marker_ssh" >&2
       return 1
@@ -288,7 +531,7 @@ validate_env_file() {
   [[ -n "$env_file" ]] || die "env file path is required for $compose_file"
   [[ -e "$env_file" && ! -L "$env_file" && -f "$env_file" && -r "$env_file" ]] || \
     die "env file must be a readable regular non-symlink file: $env_file"
-  env -u GATEWAY_OPERATOR_KEY python3 -B "$tee_dir/check_env_file.py" "$compose_file" "$env_file"
+  env "${scrub_env[@]}" python3 -B "$tee_dir/check_env_file.py" "$compose_file" "$env_file"
 }
 
 validate_cvm_id() {
@@ -298,56 +541,24 @@ validate_cvm_id() {
   [[ "$cid" =~ ^[A-Za-z0-9][A-Za-z0-9-]{5,127}$ ]] || die "$label has invalid characters"
 }
 
-read_operator_key() {
-  if [[ -n "$operator_key_file" ]]; then
-    [[ -f "$operator_key_file" && ! -L "$operator_key_file" && -r "$operator_key_file" ]] || \
-      die "--operator-key-file must be a readable regular non-symlink file"
-    python3 -B - "$operator_key_file" <<'PY'
-import os, stat, sys
-path = sys.argv[1]
-fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
-try:
-    st = os.fstat(fd)
-    if not stat.S_ISREG(st.st_mode):
-        raise SystemExit("--operator-key-file must be a regular file")
-    with os.fdopen(fd, "r", encoding="utf-8") as f:
-        raw = f.read()
-except SystemExit:
-    raise
-except Exception as e:
-    raise SystemExit(f"cannot read --operator-key-file: {type(e).__name__}")
-if raw.endswith("\r\n"):
-    raw = raw[:-2]
-elif raw.endswith("\n"):
-    raw = raw[:-1]
-if any(ch in raw for ch in ("\r", "\n", "\x00", '"', "\\")):
-    raise SystemExit("operator key contains disallowed control, quote, or backslash characters")
-sys.stdout.write(raw)
-PY
-  else
-    local env_key="${GATEWAY_OPERATOR_KEY:-}"
-    if [[ "$env_key" == *$'\n'* || "$env_key" == *$'\r'* || "$env_key" == *'"'* || "$env_key" == *'\'* ]]; then
-      die "operator key contains disallowed control, quote, or backslash characters"
-    fi
-    printf '%s' "$env_key"
-  fi
-}
-
+# curl_with_auth SCOPE TARGET METHOD URL BODY OUT_FILE [MAX_TIME] [EXTRA_FLAG]
+# prints the HTTP status. SCOPE is "replication" or "monitor", TARGET is
+# "primary" or "standby". The keys come from call_keys; a 401 means the
+# instance did nothing, so the call may be repeated with the transition key
+# when that is allowed. Any other status is final.
 curl_with_auth() {
-  local method="$1"
-  local url="$2"
-  local body="${3:-}"
-  local out_file="$4"
-  local max_time="${5:-}"
-  local extra_flag="${6:-}"
-  local key
-  key="$(read_operator_key)"
-  [[ -n "$key" ]] || die "operator key required (--operator-key-file or GATEWAY_OPERATOR_KEY)"
+  local scope="$1"
+  local target="$2"
+  local method="$3"
+  local url="$4"
+  local body="${5:-}"
+  local out_file="$6"
+  local max_time="${7:-}"
+  local extra_flag="${8:-}"
+  local keys
+  keys="$(call_keys "$scope" "$target")"
+  [[ -n "$keys" ]] || die "no key to send on $method $url"
   local cfg="$tmp_root/curl-auth.cfg"
-  (
-    umask 077
-    printf 'header = "Authorization: Bearer %s"\n' "$key" > "$cfg"
-  )
   local -a args=(-q -g -sS -o "$out_file" -w '%{http_code}' -K "$cfg" -X "$method")
   if [[ -n "$extra_flag" ]]; then
     args+=("$extra_flag")
@@ -359,9 +570,20 @@ curl_with_auth() {
   fi
   args+=(--url "$url")
   local code="000"
-  code="$(curl "${args[@]}")" || true
-  rm -f -- "$cfg"
-  [[ -n "$code" ]] || code="000"
+  local class key
+  while IFS=' ' read -r class key <&3; do
+    if [[ "$class" == "transition" ]]; then
+      printf '[gateway-roll] %s %s: sending the transition key (class: single operator key) to the %s\n' "$method" "$url" "$target" >&2
+    fi
+    (
+      umask 077
+      printf 'header = "Authorization: Bearer %s"\n' "$key" > "$cfg"
+    )
+    code="$(curl "${args[@]}")" || true
+    rm -f -- "$cfg"
+    [[ -n "$code" ]] || code="000"
+    [[ "$code" == "401" ]] || break
+  done 3<<< "$keys"
   printf '%s' "$code"
 }
 
@@ -422,7 +644,7 @@ PY
 )"
     marker_written=true
     if ! (
-      cat "$payload_file" | env -u GATEWAY_OPERATOR_KEY -u COORDINATOR_OPERATOR_KEY "$ssh_bin" -o BatchMode=yes -o ConnectTimeout=10 -- "$roll_marker_ssh" \
+      cat "$payload_file" | env "${scrub_env[@]}" "$ssh_bin" -o BatchMode=yes -o ConnectTimeout=10 -- "$roll_marker_ssh" \
         "python3 -I -B -c 'import base64; exec(base64.b64decode(\"${remote_b64}\"))' '${roll_marker}'"
     ); then
       # Keep marker_written=true so cleanup attempts an idempotent unlink in
@@ -522,7 +744,7 @@ check_schema_gate() {
   fi
   local out_file="$tmp_root/schema-check.json"
   local rc=0
-  env -u GATEWAY_OPERATOR_KEY python3 -B "$script_dir/gateway_schema_check.py" \
+  env "${scrub_env[@]}" python3 -B "$script_dir/gateway_schema_check.py" \
     --repo "$repo_root" --from="$chk_from" --to="$chk_to" --json > "$out_file" || rc=$?
   local parsed safe cls
   if ! parsed="$(python3 -B - "$out_file" <<'PY'
@@ -562,10 +784,11 @@ check_primary_status() {
   local target_url="${1:-$primary_url}"
   local save_gens_to="${2:-}"
   local no_keepalive="${3:-}"
+  local key_target="${4:-primary}" # whose keys to send: the CVM that answers at target_url
   [[ -n "$target_url" ]] || die "--primary-url is required"
   local resp_file="$tmp_root/repl-status.json"
   local code
-  code="$(curl_with_auth GET "$target_url/admin/replication/status" "" "$resp_file" "" "$no_keepalive")"
+  code="$(curl_with_auth monitor "$key_target" GET "$target_url/admin/replication/status" "" "$resp_file" "" "$no_keepalive")" || die "could not send the request"
   [[ "$code" == "200" ]] || die "GET $target_url/admin/replication/status returned HTTP $code"
   python3 -B - "$resp_file" "$save_gens_to" <<'PY'
 import json, sys
@@ -597,9 +820,10 @@ PY
 check_standby_status() {
   local target_url="$1"
   local mode_req="${2:-true}" # "true" (verified DBs + parity), "parity" (parity only), "false" (alive only)
+  local key_target="${3:-standby}" # whose keys to try first: "standby" or "primary"
   local resp_file="$tmp_root/standby-status.json"
   local code
-  code="$(curl_with_auth GET "$target_url/admin/replication/status" "" "$resp_file")"
+  code="$(curl_with_auth monitor "$key_target" GET "$target_url/admin/replication/status" "" "$resp_file")" || die "could not send the request"
   [[ "$code" == "200" ]] || return 1
   python3 -B - "$resp_file" "$mode_req" <<'PY'
 import json, sys
@@ -630,12 +854,10 @@ PY
 wait_standby_ready() {
   local target_url="$1"
   local require_verified="${2:-true}"
-  local _op_check
-  _op_check="$(read_operator_key)"
-  [[ -n "$_op_check" ]] || die "operator key required (--operator-key-file or GATEWAY_OPERATOR_KEY)"
+  local key_target="${3:-standby}"
   local attempt
   for attempt in $(seq 1 36); do
-    if check_standby_status "$target_url" "$require_verified" 2>/dev/null; then
+    if check_standby_status "$target_url" "$require_verified" "$key_target" 2>/dev/null; then
       return 0
     fi
     sleep 5
@@ -653,7 +875,7 @@ do_standby_promote_http() {
   if [[ "$dry_flag" == "false" ]]; then
     promoted_live=true
   fi
-  code="$(curl_with_auth POST "$target_url/admin/replication/promote" "{\"dry_run\":$dry_flag,\"sync_final\":true}" "$resp_file" 330)"
+  code="$(curl_with_auth replication standby POST "$target_url/admin/replication/promote" "{\"dry_run\":$dry_flag,\"sync_final\":true}" "$resp_file" 330)" || die "could not send the request"
   if [[ "$code" != "200" ]]; then
     if [[ "$dry_flag" == "false" ]]; then
       if [[ "$code" == "400" || "$code" == "401" || "$code" == "403" || "$code" == "404" || "$code" == "405" ]]; then
@@ -697,7 +919,7 @@ PY
   local body
   body="$(cat "$body_file")"
   local code
-  code="$(curl_with_auth POST "$target_url/admin/replication/demote-reset" "$body" "$resp_file" 60)"
+  code="$(curl_with_auth replication primary POST "$target_url/admin/replication/demote-reset" "$body" "$resp_file" 60)" || die "could not send the request"
   if [[ "$code" != "200" ]]; then
     die "POST $target_url/admin/replication/demote-reset returned HTTP $code: $(head -c 512 "$resp_file" 2>/dev/null || true)"
   fi
@@ -722,7 +944,7 @@ verify_promoted_primary_gens() {
     if [[ "$hz_code" == "200" ]]; then
       local resp_file="$tmp_root/promoted-status.json"
       local st_code
-      st_code="$(curl_with_auth GET "$target_url/admin/replication/status" "" "$resp_file" "" "--no-keepalive")"
+      st_code="$(curl_with_auth monitor standby GET "$target_url/admin/replication/status" "" "$resp_file" "" "--no-keepalive")" || die "could not send the request"
       if [[ "$st_code" == "200" ]] && python3 -B - "$resp_file" "$prev_gens_file" "$out_gens_file" <<'PY'
 import json, sys
 with open(sys.argv[1], encoding="utf-8") as f:
@@ -771,7 +993,8 @@ verify_public_primary_multi() {
     hz_code="$(curl -q -sS --no-keepalive -o /dev/null -w '%{http_code}' --max-time 15 "$target_url/healthz" || true)"
     [[ "$hz_code" == "200" ]] || die "public probe $i/$probes $target_url/healthz returned HTTP ${hz_code:-000}"
     local resp_file="$tmp_root/public-probe-${i}.json"
-    st_code="$(curl_with_auth GET "$target_url/admin/replication/status" "" "$resp_file" "" "--no-keepalive")"
+    # The promoted CVM answers on the public origin now.
+    st_code="$(curl_with_auth monitor standby GET "$target_url/admin/replication/status" "" "$resp_file" "" "--no-keepalive")" || die "could not send the request"
     [[ "$st_code" == "200" ]] || die "public probe $i/$probes $target_url/admin/replication/status returned HTTP ${st_code:-000}"
     python3 -B - "$resp_file" "$expected_gens_file" "$i" "$probes" <<'PY'
 import json, sys
@@ -789,10 +1012,24 @@ PY
   printf '[gateway-roll] public verification OK (%s/%s fresh connections matched promoted primary)\n' "$probes" "$probes"
 }
 
+# prove_control_key TARGET URL: GET replication status with the control key of
+# that target and require 200. A status read changes nothing, and the route
+# accepts the replication key, so this shows the key works before any call
+# that depends on it.
+prove_control_key() {
+  local target="$1"
+  local target_url="$2"
+  local resp_file="$tmp_root/control-key-$target.json"
+  local code
+  code="$(curl_with_auth replication "$target" GET "$target_url/admin/replication/status" "" "$resp_file")" || die "could not send the request"
+  [[ "$code" == "200" ]] || die "the control key for the $target was not accepted on $target_url (GET /admin/replication/status returned HTTP $code); nothing was fenced"
+  printf '[gateway-roll] control key accepted on the %s\n' "$target"
+}
+
 do_fence() {
-  local target_url="${1:-$primary_url}"
+  local target_url="${1:-$primary_instance_url}"
   local save_gens_to="${2:-}"
-  [[ -n "$target_url" ]] || die "--primary-url is required for fence"
+  [[ -n "$target_url" ]] || die "--primary-instance-url is required for fence"
   if [[ "$dry_run" == "true" ]]; then
     printf '[gateway-roll] DRY-RUN POST %s/admin/replication/fence (drain_timeout_seconds=%s skip_full_hash=%s)\n' "$target_url" "$drain_timeout" "$skip_full_hash"
     printf '[gateway-roll] DRY-RUN verify drained=true and journal_{pending,quarantined,malformed,torn_tails}==0\n'
@@ -805,7 +1042,7 @@ do_fence() {
   [[ "$skip_full_hash" != "true" ]] || body="{\"drain_timeout_seconds\":$drain_timeout,\"skip_full_hash\":true}"
   local fenced_before="$fenced_this_run"
   fenced_this_run=true
-  code="$(curl_with_auth POST "$target_url/admin/replication/fence" "$body" "$resp_file" "$((drain_timeout + 15 + fence_prepare_timeout))")"
+  code="$(curl_with_auth replication primary POST "$target_url/admin/replication/fence" "$body" "$resp_file" "$((drain_timeout + 15 + fence_prepare_timeout))")" || die "could not send the request"
   if [[ "$code" != "200" ]]; then
     python3 -B - "$resp_file" "$code" <<'PY' >&2 || true
 import json, sys
@@ -858,14 +1095,14 @@ PY
 }
 
 do_unfence() {
-  [[ -n "$primary_url" ]] || die "--primary-url is required for unfence"
+  [[ -n "$primary_instance_url" ]] || die "--primary-instance-url is required for unfence"
   if [[ "$dry_run" == "true" ]]; then
-    printf '[gateway-roll] DRY-RUN POST %s/admin/replication/unfence\n' "$primary_url"
+    printf '[gateway-roll] DRY-RUN POST %s/admin/replication/unfence\n' "$primary_instance_url"
     return 0
   fi
   local resp_file="$tmp_root/unfence.json"
   local code
-  code="$(curl_with_auth POST "$primary_url/admin/replication/unfence" "{}" "$resp_file")"
+  code="$(curl_with_auth replication primary POST "$primary_instance_url/admin/replication/unfence" "{}" "$resp_file")" || die "could not send the request"
   [[ "$code" == "200" ]] || die "POST /admin/replication/unfence returned HTTP $code"
   fenced_this_run=false
   printf '[gateway-roll] primary unfenced\n'
@@ -885,7 +1122,7 @@ stage_and_deploy() {
   fi
   validate_cvm_id "--${role}-cvm-id" "$cvm_id"
   validate_env_file "$tee_dir/$compose_name" "$env_file"
-  env -u GATEWAY_OPERATOR_KEY python3 -B "$repo_root/scripts/check_tee_compose.py" --require-pinned
+  env "${scrub_env[@]}" python3 -B "$repo_root/scripts/check_tee_compose.py" --require-pinned
 
   local env_abs
   env_abs="$(cd "$(dirname "$env_file")" && pwd -P)/$(basename "$env_file")"
@@ -906,12 +1143,12 @@ stage_and_deploy() {
   printf '[gateway-roll] deploying %s compose to CVM %s from temp dir\n' "$role" "$cvm_id"
   (
     cd "$stage_dir"
-    env -u GATEWAY_OPERATOR_KEY "$phala_bin" deploy -e "$env_abs" --pre-launch-script pre-launch.sh --cvm-id "$cvm_id" --wait
+    env "${scrub_env[@]}" "$phala_bin" deploy -e "$env_abs" --pre-launch-script pre-launch.sh --cvm-id "$cvm_id" --wait
   )
 }
 
 run_preflight() {
-  env -u GATEWAY_OPERATOR_KEY python3 -B "$repo_root/scripts/check_tee_compose.py" --require-pinned
+  env "${scrub_env[@]}" python3 -B "$repo_root/scripts/check_tee_compose.py" --require-pinned
   if [[ -n "$standby_env" ]]; then
     validate_env_file "$tee_dir/docker-compose.standby.yaml" "$standby_env"
   fi
@@ -920,7 +1157,10 @@ run_preflight() {
   fi
   check_schema_gate
   if [[ "$skip_public_check" != "true" ]]; then
-    env -u GATEWAY_OPERATOR_KEY python3 -B - "$tee_dir" <<'PY'
+    # Parses the rendered Caddyfiles with the pinned Caddy image; says so and
+    # goes on when docker is not installed.
+    env "${scrub_env[@]}" python3 -B "$repo_root/scripts/check_tee_caddyfile.py"
+    env "${scrub_env[@]}" python3 -B - "$tee_dir" <<'PY'
 import pathlib, sys
 tee_dir = pathlib.Path(sys.argv[1])
 sys.path.insert(0, str(tee_dir))
@@ -934,16 +1174,13 @@ if errs:
     raise SystemExit("\n".join(errs))
 print("[gateway-roll] standby gateway image is publicly pullable")
 PY
-    env -u GATEWAY_OPERATOR_KEY python3 -B -P "$tee_dir/image_inputs.py" check-public --compose "$tee_dir/docker-compose.prod.yaml"
+    env "${scrub_env[@]}" python3 -B -P "$tee_dir/image_inputs.py" check-public --compose "$tee_dir/docker-compose.prod.yaml"
   fi
   if [[ -n "$primary_url" ]]; then
-    local op_key=""
-    if [[ -n "$operator_key_file" || -n "${GATEWAY_OPERATOR_KEY:-}" ]]; then
-      op_key="$(read_operator_key)"
-    fi
-    if [[ "$dry_run" == "true" && -z "$op_key" ]]; then
-      printf '[gateway-roll] DRY-RUN skip live primary status check (no operator key provided)\n'
+    if [[ "$dry_run" == "true" && -z "$(call_keys monitor primary)" ]]; then
+      printf '[gateway-roll] DRY-RUN skip live primary status check (no key provided)\n'
     else
+      require_key monitor primary
       check_primary_status
     fi
   fi
@@ -954,7 +1191,8 @@ verify_post_roll() {
   for attempt in 1 2 3 4 5 6; do
     hz_code="$(curl -q -sS -o /dev/null -w '%{http_code}' --max-time 15 "$primary_url/healthz" || true)"
     [[ -n "$hz_code" ]] || hz_code="000"
-    if [[ "$hz_code" == "200" ]] && ( check_primary_status ); then
+    # The promoted CVM answers on the public origin now.
+    if [[ "$hz_code" == "200" ]] && ( check_primary_status "$primary_url" "" "" standby ); then
       printf '[gateway-roll] post-roll %s/healthz OK (200) and primary unfenced\n' "$primary_url"
       return 0
     fi
@@ -982,11 +1220,10 @@ case "$mode" in
     remove_roll_marker
     ;;
   demote-primary)
-    target_inst="${primary_instance_url:-$primary_url}"
-    [[ -n "$target_inst" ]] || die "--primary-instance-url (or --primary-url) is required for --mode demote-primary"
+    target_inst="$primary_instance_url"
     gens_file="$tmp_root/demote-gens.json"
     st_file="$tmp_root/demote-precheck.json"
-    st_code="$(curl_with_auth GET "$target_inst/admin/replication/status" "" "$st_file")"
+    st_code="$(curl_with_auth monitor primary GET "$target_inst/admin/replication/status" "" "$st_file")" || die "could not send the request"
     [[ "$st_code" == "200" ]] || die "GET $target_inst/admin/replication/status returned HTTP $st_code"
     python3 -B - "$st_file" "$gens_file" <<'PY'
 import json, sys
@@ -1059,6 +1296,7 @@ PY
         write_roll_marker "$target_lbl"
         stage_and_deploy standby "$standby_cvm_id" "$standby_env"
         printf '[gateway-roll] DRY-RUN wait standby ready on %s\n' "$standby_url"
+        printf '[gateway-roll] DRY-RUN GET /admin/replication/status with the control key on %s and %s\n' "$standby_url" "$primary_instance_url"
         do_fence "$primary_instance_url"
         printf '[gateway-roll] DRY-RUN POST %s/admin/replication/promote (dry_run=true, sync_final=true)\n' "$standby_url"
         printf '[gateway-roll] DRY-RUN POST %s/admin/replication/promote (dry_run=false, sync_final=true)\n' "$standby_url"
@@ -1079,6 +1317,8 @@ PY
       wait_standby_ready "$standby_url" true
       prev_gens_file="$tmp_root/primary-gens.json"
       new_gens_file="$tmp_root/new-primary-gens.json"
+      prove_control_key standby "$standby_url"
+      prove_control_key primary "$primary_instance_url"
       do_fence "$primary_instance_url" "$prev_gens_file"
       do_standby_promote_http "$standby_url" true
       do_standby_promote_http "$standby_url" false
@@ -1086,7 +1326,7 @@ PY
       verify_promoted_primary_gens "$standby_url" "$prev_gens_file" "$new_gens_file"
       do_demote_primary "$primary_instance_url" "$prev_gens_file"
       stage_and_deploy standby "$prod_cvm_id" "$former_primary_standby_env"
-      wait_standby_ready "$primary_instance_url" parity
+      wait_standby_ready "$primary_instance_url" parity primary
       verify_public_primary_multi "$primary_url" "$new_gens_file"
       fenced_this_run=false
       remove_roll_marker
@@ -1095,6 +1335,9 @@ PY
     target_lbl="${roll_target:-$standby_cvm_id}"
     write_roll_marker "$target_lbl"
     stage_and_deploy standby "$standby_cvm_id" "$standby_env"
+    if [[ "$dry_run" != "true" ]]; then
+      prove_control_key primary "$primary_instance_url"
+    fi
     do_fence
     if [[ "$dry_run" == "true" ]]; then
       printf '[gateway-roll] DRY-RUN standby promotion steps (keep netns running; never run phala cvms stop):\n'
@@ -1109,7 +1352,7 @@ PY
     fi
     if [[ -n "$standby_exec_cmd" ]]; then
       printf '[gateway-roll] running standby sync-final and promote hook\n'
-      env -u GATEWAY_OPERATOR_KEY bash -c "$standby_exec_cmd"
+      env "${scrub_env[@]}" bash -c "$standby_exec_cmd"
     else
       die "standby fenced and updated; run stop -> -sync-final -> -promote-dry-run -> -promote with --env-file $standby_env (see deploy/tee/README.md), then re-run with --mode deploy-prod --prod-cvm-id $standby_cvm_id"
     fi

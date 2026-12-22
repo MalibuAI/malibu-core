@@ -139,6 +139,15 @@ x-malibu-templates:
       default_handler_mode: agent_copilot
       console_base_url: https://malibu.tech/console/tickets
 
+    # Operator keys, one per scope (SPEC-006-R042); same names and rules as
+    # docker-compose.prod.yaml. On a standby, replication_key opens promote
+    # and all three open GET /admin/replication/status.
+    admin:
+      operator_key: env:GATEWAY_ADMIN_KEY
+      replication_key: env:GATEWAY_REPLICATION_KEY
+      read_key: env:GATEWAY_ADMIN_READ_KEY
+      accept_legacy_operator_key: true
+
     runtime_policy:
       enabled: true
       poll_interval_s: 20
@@ -395,6 +404,9 @@ services:
       MACPROVIDER_GATEWAY_CADDY_DATA_DIR: "/var/lib/malibu-caddy-data"
       MACPROVIDER_GATEWAY_REPLICATION_INTERVAL_SECONDS: "30"
       COORDINATOR_OPERATOR_KEY: ${COORDINATOR_OPERATOR_KEY:?required}
+      GATEWAY_ADMIN_KEY: ${GATEWAY_ADMIN_KEY:?required}
+      GATEWAY_REPLICATION_KEY: ${GATEWAY_REPLICATION_KEY:?required}
+      GATEWAY_ADMIN_READ_KEY: ${GATEWAY_ADMIN_READ_KEY:?required}
       COORDINATOR_SERVICE_TOKEN: ${COORDINATOR_SERVICE_TOKEN:?required}
       COORDINATOR_CLIENT_CERT_PEM: ${COORDINATOR_CLIENT_CERT_PEM:?required}
       COORDINATOR_CLIENT_KEY_PEM: ${COORDINATOR_CLIENT_KEY_PEM:?required}

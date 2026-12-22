@@ -20,12 +20,10 @@ import (
 	"github.com/augstar/macprovider-gateway/internal/storage"
 )
 
+// operatorAuthorized guards the general operator routes (admin.operator_key;
+// see admin_auth.go for the scopes).
 func (s *Server) operatorAuthorized(w http.ResponseWriter, r *http.Request) bool {
-	if operatorBearerAuthorized(r.Header, s.cfg.Coordinator.OperatorKey) {
-		return true
-	}
-	writeError(w, http.StatusUnauthorized, "authentication_error", "invalid_operator_token", "Invalid operator token")
-	return false
+	return s.adminAuthorized(w, r, adminScopeOperator)
 }
 
 func singleNonEmptyHeaderCredential(h http.Header, name string) (val string, anyPresent bool, duplicate bool) {
@@ -128,7 +126,8 @@ func (s *Server) shouldPersistInternalHeaderAudit(r *http.Request) bool {
 		return false
 	}
 	if strings.HasPrefix(r.URL.Path, "/admin/") {
-		return operatorBearerAuthorized(r.Header, s.cfg.Coordinator.OperatorKey)
+		ok, _ := adminBearerMatch(r.Header, &s.cfg, adminScopeForRequest(r))
+		return ok
 	}
 	if s.publicPaused(r.URL.Path) || s.buyerHeld(r) {
 		return false

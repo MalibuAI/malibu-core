@@ -43,6 +43,8 @@ type Config struct {
 	RuntimePolicy RuntimePolicyConfig `yaml:"runtime_policy"`
 	Notifications NotificationsConfig `yaml:"notifications"`
 	Support       SupportConfig       `yaml:"support"`
+	// Admin holds the inbound operator keys, one per scope (admin.go).
+	Admin AdminConfig `yaml:"admin"`
 	// SellerMarketplace is the SPEC-056 seller marketplace (off by default).
 	SellerMarketplace SellerMarketplaceConfig `yaml:"seller_marketplace"`
 }
@@ -1403,6 +1405,9 @@ func (c *Config) resolveEnv() error {
 	if err := c.Support.resolveEnv(); err != nil {
 		return err
 	}
+	if err := c.Admin.resolveEnv(); err != nil {
+		return err
+	}
 	if err := c.SellerMarketplace.resolveEnv(); err != nil {
 		return err
 	}
@@ -1569,6 +1574,9 @@ func (c Config) Validate() error {
 	if approverToken := strings.TrimSpace(c.Support.ApproverToken); approverToken != "" &&
 		approverToken == strings.TrimSpace(c.Coordinator.OperatorKey) {
 		return fmt.Errorf("support.approver_token must differ from coordinator.operator_key")
+	}
+	if err := c.validateAdmin(); err != nil {
+		return err
 	}
 	if c.Coordinator.PoolzPollInterval <= 0 {
 		return fmt.Errorf("coordinator.poolz_poll_interval_s must be > 0")
@@ -2572,6 +2580,9 @@ func rejectWalletSessionSecretReuse(c Config) error {
 	existing := []namedSecret{
 		{name: "coordinator.operator_key", value: strings.TrimSpace(c.Coordinator.OperatorKey)},
 		{name: "coordinator.service_token", value: strings.TrimSpace(c.Coordinator.ServiceToken)},
+		{name: "admin.operator_key", value: strings.TrimSpace(c.Admin.OperatorKey)},
+		{name: "admin.replication_key", value: strings.TrimSpace(c.Admin.ReplicationKey)},
+		{name: "admin.read_key", value: strings.TrimSpace(c.Admin.ReadKey)},
 		{name: "auth.key_hash_secret", value: strings.TrimSpace(c.Auth.KeyHashSecret)},
 		{name: "auth.demo.signing_secret", value: strings.TrimSpace(c.Auth.Demo.SigningSecret)},
 		{name: "auth.oauth.github.client_secret", value: strings.TrimSpace(c.Auth.OAuth.GitHub.ClientSecret)},

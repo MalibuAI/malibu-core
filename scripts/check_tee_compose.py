@@ -403,7 +403,7 @@ DB_IMPORT_ENV = set(DB_IMPORT_OPTIONAL_ENV)
 # value cannot slip past a check that reads only part of a service. A
 # reviewed prod change updates the hash in the same PR:
 #   python3 scripts/check_tee_compose.py --print-expected prod-hash
-PROD_CANONICAL_SHA256 = "f65e3fd22a22b80412b66b8ead28e4295fd5adc8823c2d99d8cb28bea9f8e7ae"
+PROD_CANONICAL_SHA256 = "79991d823887ddc64d8e2e24ff45b5ef9a4d9bc6a46cf59089478aa19d83b8c5"
 PROD_SEALED_ONLY_LINES = "features:\n  ehbp:\n    tee_sealed_only: true\n"
 PRELAUNCH_BEGIN = "cat >\"$malibu_tmp\" <<'MALIBU_SECCOMP_PROFILE_EOF' || malibu_fail \"write $malibu_tmp\"\n"
 PRELAUNCH_END = "\nMALIBU_SECCOMP_PROFILE_EOF\n"
@@ -1825,7 +1825,7 @@ CANONICAL_STANDBY_PHALA: dict[str, Any] = {
 
 # Pinned canonical hash of deploy/tee/docker-compose.standby.yaml.
 # Update with: python3 scripts/check_tee_compose.py --print-expected standby-hash
-STANDBY_CANONICAL_SHA256 = "4300572e30bbcb2d7a1e15112639f8227744ba7b8470e307c08b41b5fdda62bb"
+STANDBY_CANONICAL_SHA256 = "d57e84d3483b3ba761ab1571b93ad6c2b0e1380225056d36cfd8436df3d1809f"
 
 
 def prod_is_attested(services: Any) -> bool:
@@ -2006,6 +2006,247 @@ def check_compose_escapes(name: str, compose_text: str) -> list[str]:
         yaml.load(compose_text, Loader=_NoDupSafeLoader)
     except yaml.YAMLError as exc:
         errors.append(f"{name}: invalid YAML or duplicate key: {str(exc).splitlines()[0]}")
+    return errors
+
+
+# --- prod Caddyfile routes -------------------------------------------------------
+
+# Which paths each prod site forwards to the gateway. The canonical hash pins
+# the whole file; these literal rules keep the route set reviewable on its own
+# and refuse a wider matcher even when the hash is updated with it.
+PROD_GATEWAY_UPSTREAM = f"{NETNS_IP}:{GATEWAY_PORT}"
+PROD_PUBLIC_GATEWAY_PATHS = ["/v1/*", "/auth/*", "/account", "/docs", "/privacy", "/healthz", "/.well-known/*"]
+# The only /admin paths on the public TLS site (SPEC-006-R042).
+PROD_PUBLIC_ADMIN_MATCHERS: dict[str, list[list[str]]] = {
+    "@admin_tickets": [["path", "/admin/tickets", "/admin/tickets/*"]],
+    "@admin_read": [
+        ["method", "GET"],
+        ["path", "/admin/replication/status", "/admin/signup-metrics", "/admin/signups/summary",
+         "/admin/seller/analytics"],
+    ],
+}
+PROD_INSTANCE_MATCHER = [["path", "/healthz", "/admin/*"]]
+PROD_GATEWAY_HANDLE = [(["import", "gateway_upstream"], None)]
+PROD_ROUTE_DIRECTIVES = {"log", "header", "encode", "handle"}
+PROD_HANDLE_DIRECTIVES = {"header", "respond", "reverse_proxy", "import"}
+# Never forwarded by name on any site matcher: they are reached through the
+# instance site's /admin/* only.
+PROD_FORBIDDEN_ROUTE_STRINGS = (
+    "/admin/replication/fence",
+    "/admin/replication/unfence",
+    "/admin/replication/demote-reset",
+    "/admin/kill-switch",
+)
+
+
+def _parse_caddy_blocks(text: str) -> list[tuple[list[str], Any]]:
+    """Block structure of a Caddyfile as [(tokens, children|None)].
+
+    Like parse_caddyfile, but keeps lines with quotes or backticks (the prod
+    template's header values and JSON bodies) as plain tokens: only the
+    nesting and the first tokens of each line are checked by the callers."""
+    root: list[tuple[list[str], Any]] = []
+    stack = [root]
+    for raw in text.split("\n"):
+        line = raw.strip(" ")
+        if not line or line.startswith("#"):
+            continue
+        if line == "}":
+            if len(stack) == 1:
+                raise ValueError("unbalanced '}' in Caddyfile")
+            stack.pop()
+            continue
+        tokens = line.split()
+        if tokens[-1] == "{":
+            if len(tokens) == 1 and len(stack) > 1:
+                raise ValueError("a block needs a directive or matcher name before '{'")
+            children: list[tuple[list[str], Any]] = []
+            stack[-1].append((tokens[:-1], children))
+            stack.append(children)
+        else:
+            if "{" in tokens[:-1] or "}" in tokens:
+                raise ValueError(f"unsupported Caddyfile line: {line!r}")
+            stack[-1].append((tokens, None))
+    if len(stack) != 1:
+        raise ValueError("unbalanced '{' in Caddyfile")
+    return root
+
+
+def _admin_capable_path(token: str) -> bool:
+    """Whether a `path` matcher token can match a path under /admin.
+
+    Caddy compares paths case-insensitively; `*` at the end is a prefix match
+    and `*` at the start a suffix or substring match."""
+    t = token.lower()
+    if "*" not in t:
+        return t == "/admin" or t.startswith("/admin/")
+    if t.startswith("*"):
+        return True
+    literal = t.split("*", 1)[0]
+    return literal.startswith("/admin") or "/admin/".startswith(literal)
+
+
+def _matcher_lines(tokens: list[str], children: Any) -> list[list[str]] | None:
+    """The matcher directives of a named matcher definition, or None if malformed."""
+    if children is None:
+        return [tokens[1:]] if len(tokens) > 1 else None
+    if len(tokens) != 1 or any(c is not None or not t for t, c in children):
+        return None
+    return [t for t, _ in children]
+
+
+def _check_prod_route_block(label: str, body: list[tuple[list[str], Any]],
+                            admin_matchers: dict[str, list[list[str]]]) -> list[str]:
+    """One prod site's routes: named matchers, one `handle` per matcher, and a
+    final catch-all `handle` that answers 404. `admin_matchers` are the only
+    matchers that may name or cover a path under /admin."""
+    errors: list[str] = []
+    matchers: dict[str, list[list[str]]] = {}
+    used: list[str] = []
+    default_handles = 0
+    for tokens, children in body:
+        if not tokens:
+            errors.append(f"{label}: a block needs a directive or matcher name before '{{'")
+            continue
+        head = tokens[0]
+        if head.startswith("@"):
+            lines = _matcher_lines(tokens, children)
+            if lines is None:
+                errors.append(f"{label}: matcher {head} is malformed")
+                continue
+            if head in matchers:
+                errors.append(f"{label}: matcher {head} is defined more than once")
+            matchers[head] = lines
+            for line in lines:
+                if line[0] not in ("path", "method") or len(line) < 2:
+                    errors.append(f"{label}: matcher {head} may only use `path` and `method`, found {' '.join(line)!r}")
+                    continue
+                if line[0] != "path":
+                    continue
+                for arg in line[1:]:
+                    if "{" in arg or "%" in arg:
+                        errors.append(f"{label}: matcher {head} path {arg!r} may not use placeholders or escapes")
+                    elif head not in admin_matchers and _admin_capable_path(arg):
+                        errors.append(f"{label}: matcher {head} path {arg!r} can match a path under /admin; "
+                                      f"only {sorted(admin_matchers)} may")
+            continue
+        if head not in PROD_ROUTE_DIRECTIVES:
+            errors.append(f"{label}: directive {head!r} is not allowed here "
+                          f"(only {sorted(PROD_ROUTE_DIRECTIVES)} and named matchers)")
+            continue
+        if head == "encode" and (len(tokens) != 3 or not tokens[1].startswith("@")):
+            errors.append(f"{label}: `encode` must name one matcher")
+        if head != "handle":
+            continue
+        if children is None:
+            errors.append(f"{label}: `handle` needs a block")
+            continue
+        for inner, inner_children in children:
+            if inner[0] not in PROD_HANDLE_DIRECTIVES:
+                errors.append(f"{label}: `{inner[0]}` is not allowed inside a handle")
+            if inner[0] == "import" and inner != ["import", "gateway_upstream"]:
+                errors.append(f"{label}: a handle may only import gateway_upstream")
+            if inner[0] == "reverse_proxy" and (len(inner) != 2 or inner[1] == PROD_GATEWAY_UPSTREAM
+                                                or inner_children is None):
+                errors.append(f"{label}: a handle reaches the gateway only through `import gateway_upstream`")
+        to_gateway = any(inner[0] == "import" for inner, _ in children)
+        if len(tokens) == 1:
+            default_handles += 1
+            last = children[-1][0] if children else []
+            if to_gateway or any(inner[0] == "reverse_proxy" for inner, _ in children) \
+                    or last[:1] != ["respond"] or last[-1:] != ["404"] or body[-1] != (tokens, children):
+                errors.append(f"{label}: the catch-all `handle` must come last and only answer 404")
+            continue
+        if len(tokens) != 2 or not tokens[1].startswith("@"):
+            errors.append(f"{label}: `handle` takes one named matcher, found {' '.join(tokens[1:])!r}")
+            continue
+        used.append(tokens[1])
+        if tokens[1] not in matchers:
+            errors.append(f"{label}: handle {tokens[1]} uses a matcher that is not defined above it")
+        if to_gateway and children != PROD_GATEWAY_HANDLE:
+            errors.append(f"{label}: handle {tokens[1]} must be exactly `import gateway_upstream`")
+    if default_handles != 1:
+        errors.append(f"{label}: exactly one catch-all `handle` is required, found {default_handles}")
+    for name in sorted(set(used)):
+        if used.count(name) != 1:
+            errors.append(f"{label}: matcher {name} is handled {used.count(name)} times")
+    for name, want in admin_matchers.items():
+        if matchers.get(name) != want:
+            errors.append(f"{label}: matcher {name} must be exactly {want}, found {matchers.get(name)}")
+        handles = [c for t, c in body if t == ["handle", name]]
+        if handles != [PROD_GATEWAY_HANDLE]:
+            errors.append(f"{label}: exactly one `handle {name} {{ import gateway_upstream }}` is required")
+    return errors
+
+
+def check_prod_caddy_routes(caddyfile: str) -> list[str]:
+    """Literal route rules for the prod Caddyfile template.
+
+    The public TLS site forwards PROD_PUBLIC_GATEWAY_PATHS and the two
+    PROD_PUBLIC_ADMIN_MATCHERS to the gateway; the instance site (:8080)
+    forwards /healthz and /admin/* only; everything else is 404 on both."""
+    label = "docker-compose.prod.yaml: Caddyfile"
+    try:
+        tree = _parse_caddy_blocks(caddyfile)
+    except ValueError as exc:
+        return [f"{label}: {exc}"]
+    errors: list[str] = []
+    for tokens, _ in _walk(tree):
+        if not tokens:
+            continue
+        if tokens[0] in ("path_regexp", "rewrite", "uri", "route", "handle_path", "try_files", "redir",
+                         "not", "expression", "vars", "map", "invoke", "forward_auth", "trusted_proxies"):
+            errors.append(f"{label}: directive {tokens[0]!r} is not allowed")
+    uncommented = "\n".join(ln for ln in caddyfile.splitlines() if not ln.lstrip().startswith("#"))
+    for forbidden in PROD_FORBIDDEN_ROUTE_STRINGS:
+        if forbidden in uncommented.lower():
+            errors.append(f"{label}: {forbidden} must not be named by any matcher")
+    top = {" ".join(t): c for t, c in tree if t}
+    tls_site = f"@@TLS_DOMAIN@@:{PROD_HTTPS_INTERNAL_PORT}"
+    instance_site = f"http://:{PUBLISHED_PORT}"
+    want_top = ["(gateway_upstream)", "(malibu_routes)", tls_site, instance_site]
+    if [" ".join(t) for t, _ in tree if t] != want_top or any(c is None for c in top.values()):
+        errors.append(f"{label}: top-level blocks must be exactly the global options and {want_top}")
+        return errors
+    upstream = top["(gateway_upstream)"]
+    if len(upstream) != 1 or upstream[0][0] != ["reverse_proxy", PROD_GATEWAY_UPSTREAM] or upstream[0][1] is None:
+        errors.append(f"{label}: (gateway_upstream) must hold exactly one `reverse_proxy {PROD_GATEWAY_UPSTREAM} {{...}}`")
+    else:
+        rp_body = upstream[0][1]
+        for header in ("X-Forwarded-For", "X-Real-IP"):
+            if [t for t, _ in rp_body if t[:2] == ["header_up", header]] != [["header_up", header, "{remote_host}"]]:
+                errors.append(f"{label}: (gateway_upstream) must contain exactly `header_up {header} {{remote_host}}`")
+    gateway_proxies = [t for t, _ in _walk(tree) if t[:1] == ["reverse_proxy"] and PROD_GATEWAY_UPSTREAM in t]
+    if len(gateway_proxies) != 1:
+        errors.append(f"{label}: the gateway upstream must appear once, in (gateway_upstream); found {len(gateway_proxies)}")
+    imports = [t for t, _ in _walk(tree) if t[:1] == ["import"]]
+    if sorted(t[1:] for t in imports).count(["malibu_routes"]) != 1 or any(len(t) != 2 for t in imports):
+        errors.append(f"{label}: malibu_routes must be imported exactly once, by the TLS site")
+
+    routes = top["(malibu_routes)"]
+    errors += _check_prod_route_block(f"{label}: (malibu_routes)", routes, PROD_PUBLIC_ADMIN_MATCHERS)
+    gateway_matcher = [_matcher_lines(t, c) for t, c in routes if t[:1] == ["@gateway"]]
+    if gateway_matcher != [[["path", *PROD_PUBLIC_GATEWAY_PATHS]]]:
+        errors.append(f"{label}: (malibu_routes) @gateway must be exactly `path {' '.join(PROD_PUBLIC_GATEWAY_PATHS)}`")
+    if [c for t, c in routes if t == ["handle", "@gateway"]] != [PROD_GATEWAY_HANDLE]:
+        errors.append(f"{label}: (malibu_routes) needs exactly one `handle @gateway {{ import gateway_upstream }}`")
+    to_gateway = sorted(t[1] for t, c in routes if t[:1] == ["handle"] and len(t) == 2 and c == PROD_GATEWAY_HANDLE)
+    want_to_gateway = sorted(["@gateway", *PROD_PUBLIC_ADMIN_MATCHERS])
+    if to_gateway != want_to_gateway:
+        errors.append(f"{label}: (malibu_routes) may forward only {want_to_gateway} to the gateway, found {to_gateway}")
+
+    tls_body = top[tls_site]
+    if [t for t, _ in tls_body] != [["tls"], ["import", "malibu_routes"]]:
+        errors.append(f"{label}: the TLS site must hold exactly `tls {{...}}` and `import malibu_routes`")
+
+    instance = top[instance_site]
+    if any(t == ["import", "malibu_routes"] for t, _ in _walk(instance)):
+        errors.append(f"{label}: the :{PUBLISHED_PORT} site must not import malibu_routes")
+    errors += _check_prod_route_block(f"{label}: :{PUBLISHED_PORT} site", instance, {"@operator": PROD_INSTANCE_MATCHER})
+    if [t[0] for t, _ in instance] != ["log", "@operator", "handle", "handle"]:
+        errors.append(f"{label}: the :{PUBLISHED_PORT} site must hold exactly log, @operator, its handle and the 404 handle")
+    if [c for t, c in instance if t == ["log"]] != [[(["output", "discard"], None)]]:
+        errors.append(f"{label}: the :{PUBLISHED_PORT} site must hold exactly `log {{ output discard }}`")
     return errors
 
 
@@ -2283,6 +2524,7 @@ def check_prod(
     ):
         if required_cf not in cf_tmpl:
             errors.append(f"docker-compose.prod.yaml: caddyfile template missing {required_cf!r}")
+    errors += check_prod_caddy_routes(cf_tmpl)
     for required_gw in (
         "bind_address: 172.30.250.3",
         "port: 9443",
@@ -2349,6 +2591,8 @@ def check_prod(
         for top_k, top_v in gw_cfg.items():
             if top_k != "seller_marketplace" and _has_nested_seller_marketplace(top_v):
                 errors.append(f"docker-compose.prod.yaml: nested seller_marketplace not allowed under {top_k!r}")
+
+        errors += _check_admin_keys_block("docker-compose.prod.yaml", gw_cfg)
 
         auth_cfg = gw_cfg.get("auth")
         if not isinstance(auth_cfg, dict) or auth_cfg.get("google_oauth_enabled") is not True:
@@ -2427,6 +2671,7 @@ def check_prod(
         "MALIBU_SUPPORT_WEBHOOK_SECRET",
         "MALIBU_SUPPORT_AGENT_TOKEN",
         "MALIBU_SUPPORT_APPROVER_TOKEN",
+        *ADMIN_KEY_ENV.values(),
     )
     for env_name in gateway_only_env_names:
         want_ref = f"${{{env_name}:?required}}"
@@ -2439,6 +2684,35 @@ def check_prod(
         for env_name in gateway_only_env_names:
             if env_name in other_env:
                 errors.append(f"docker-compose.prod.yaml: {other_name}: must not receive {env_name}")
+    return errors
+
+
+# The gateway's operator keys, one per scope (SPEC-006-R042): each is its own
+# encrypted env value, required on the gateway service only.
+ADMIN_KEY_ENV = {
+    "operator_key": "GATEWAY_ADMIN_KEY",
+    "replication_key": "GATEWAY_REPLICATION_KEY",
+    "read_key": "GATEWAY_ADMIN_READ_KEY",
+}
+
+
+def _check_admin_keys_block(label: str, gw_cfg: dict[str, Any]) -> list[str]:
+    """gateway_yaml `admin:` names the three scoped keys and states the legacy flag."""
+    errors: list[str] = []
+    admin_cfg = gw_cfg.get("admin")
+    if not isinstance(admin_cfg, dict):
+        return [f"{label}: gateway_yaml template missing 'admin:'"]
+    if set(admin_cfg) != set(ADMIN_KEY_ENV) | {"accept_legacy_operator_key"}:
+        errors.append(f"{label}: gateway_yaml admin must hold exactly "
+                      f"{sorted(set(ADMIN_KEY_ENV) | {'accept_legacy_operator_key'})}")
+    for field, env_name in ADMIN_KEY_ENV.items():
+        if admin_cfg.get(field) != f"env:{env_name}":
+            errors.append(f"{label}: gateway_yaml admin.{field} must be 'env:{env_name}'")
+    if not isinstance(admin_cfg.get("accept_legacy_operator_key"), bool):
+        errors.append(f"{label}: gateway_yaml admin.accept_legacy_operator_key must be an explicit boolean")
+    coordinator_cfg = gw_cfg.get("coordinator")
+    if not isinstance(coordinator_cfg, dict) or coordinator_cfg.get("operator_key") != "env:COORDINATOR_OPERATOR_KEY":
+        errors.append(f"{label}: gateway_yaml coordinator.operator_key must be 'env:COORDINATOR_OPERATOR_KEY'")
     return errors
 
 
@@ -2762,6 +3036,7 @@ def check_standby(
         "MALIBU_SUPPORT_WEBHOOK_SECRET",
         "MALIBU_SUPPORT_AGENT_TOKEN",
         "MALIBU_SUPPORT_APPROVER_TOKEN",
+        *ADMIN_KEY_ENV.values(),
     )
     for env_name in gateway_only_env_names:
         want_ref = f"${{{env_name}:?required}}"
@@ -2797,6 +3072,10 @@ def check_standby(
                 errors.append("docker-compose.standby.yaml: gateway_yaml.cors must match docker-compose.prod.yaml")
             if prod_cfg.get("seller_marketplace") != st_cfg.get("seller_marketplace"):
                 errors.append("docker-compose.standby.yaml: gateway_yaml.seller_marketplace must match docker-compose.prod.yaml")
+            if prod_cfg.get("admin") != st_cfg.get("admin"):
+                errors.append("docker-compose.standby.yaml: gateway_yaml.admin must match docker-compose.prod.yaml")
+        if st_cfg:
+            errors += _check_admin_keys_block("docker-compose.standby.yaml", st_cfg)
         if st_cfg:
             cors_cfg = st_cfg.get("cors") if isinstance(st_cfg.get("cors"), dict) else {}
             allowed_origins = set(cors_cfg.get("allowed_origins") or []) if isinstance(cors_cfg.get("allowed_origins"), list) else set()

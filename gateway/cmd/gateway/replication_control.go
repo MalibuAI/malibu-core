@@ -20,6 +20,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/augstar/macprovider-gateway/internal/config"
 	"github.com/augstar/macprovider-gateway/internal/replica"
 )
 
@@ -84,9 +85,10 @@ func checkRequireExistingDB(dbPath string) error {
 	return nil
 }
 
-// operatorBearerAuthorized mirrors router's constant-time SHA-256 HMAC bearer
-// verification (rejecting duplicate headers and untrimmed empty keys) without
-// modifying router/auth_helpers.go (modeled by buyer-auth drift lock).
+// operatorBearerAuthorized compares the bearer in constant time, like the
+// router's check: both sides are hashed with SHA-256 and compared with
+// hmac.Equal. Unlike the router's, it also refuses a request that carries
+// more than one Authorization header. An empty expected key never authorizes.
 func operatorBearerAuthorized(h http.Header, expectedKey string) bool {
 	expected := strings.TrimSpace(expectedKey)
 	if expected == "" {
@@ -163,11 +165,63 @@ type standbyStatusResponse struct {
 	FollowerHalted bool `json:"follower_halted"`
 }
 
+// standbyControlKeys are the bearer keys of the standby control routes.
+type standbyControlKeys struct {
+	// Replication authorizes promote and status (admin.replication_key).
+	Replication string
+	// Read authorizes status only (admin.read_key).
+	Read string
+	// Operator authorizes status only (admin.operator_key).
+	Operator string
+	// Legacy authorizes both routes: coordinator.operator_key while
+	// admin.accept_legacy_operator_key is on, empty otherwise.
+	Legacy string
+}
+
+func (k standbyControlKeys) any() bool {
+	for _, v := range []string{k.Replication, k.Read, k.Operator, k.Legacy} {
+		if strings.TrimSpace(v) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// promoteAuthorized reports whether the bearer may promote. Every candidate
+// is compared, with no early return.
+func (k standbyControlKeys) promoteAuthorized(h http.Header) bool {
+	replication := operatorBearerAuthorized(h, k.Replication)
+	legacy := operatorBearerAuthorized(h, k.Legacy)
+	return replication || legacy
+}
+
+// statusAuthorized reports whether the bearer may read the standby status.
+func (k standbyControlKeys) statusAuthorized(h http.Header) bool {
+	read := operatorBearerAuthorized(h, k.Read)
+	operator := operatorBearerAuthorized(h, k.Operator)
+	promote := k.promoteAuthorized(h)
+	return read || operator || promote
+}
+
+// standbyControlKeysFromConfig maps the gateway's operator keys onto the
+// standby control routes.
+func standbyControlKeysFromConfig(cfg *config.Config) standbyControlKeys {
+	keys := standbyControlKeys{
+		Replication: cfg.Admin.ReplicationKey,
+		Read:        cfg.Admin.ReadKey,
+		Operator:    cfg.Admin.OperatorKey,
+	}
+	if cfg.Admin.LegacyOperatorKeyAccepted() {
+		keys.Legacy = cfg.Coordinator.OperatorKey
+	}
+	return keys
+}
+
 type standbyController struct {
-	repl        replicationOptions
-	dbs         map[string]string
-	operatorKey string
-	status      *standbyStatus
+	repl   replicationOptions
+	dbs    map[string]string
+	keys   standbyControlKeys
+	status *standbyStatus
 
 	opMu       sync.Mutex
 	passSem    chan struct{}
@@ -185,13 +239,19 @@ type standbyController struct {
 	dirSyncPending map[string]bool
 }
 
+// newStandbyController builds a controller whose single key authorizes both
+// control routes.
 func newStandbyController(repl replicationOptions, dbs map[string]string, operatorKey string, status *standbyStatus) *standbyController {
+	return newStandbyControllerWithKeys(repl, dbs, standbyControlKeys{Legacy: operatorKey}, status)
+}
+
+func newStandbyControllerWithKeys(repl replicationOptions, dbs map[string]string, keys standbyControlKeys, status *standbyStatus) *standbyController {
 	sem := make(chan struct{}, 1)
 	sem <- struct{}{}
 	return &standbyController{
 		repl:           repl,
 		dbs:            dbs,
-		operatorKey:    operatorKey,
+		keys:           keys,
 		status:         status,
 		passSem:        sem,
 		unpauseCh:      make(chan struct{}, 1),
@@ -248,7 +308,7 @@ func (c *standbyController) handler() http.Handler {
 }
 
 func (c *standbyController) handleStatus(w http.ResponseWriter, r *http.Request) {
-	if !operatorBearerAuthorized(r.Header, c.operatorKey) {
+	if !c.keys.statusAuthorized(r.Header) {
 		writeControlError(w, http.StatusUnauthorized, "invalid_operator_token", "Invalid operator token")
 		return
 	}
@@ -273,7 +333,7 @@ func (c *standbyController) handleStatus(w http.ResponseWriter, r *http.Request)
 }
 
 func (c *standbyController) handlePromote(w http.ResponseWriter, r *http.Request) {
-	if !operatorBearerAuthorized(r.Header, c.operatorKey) {
+	if !c.keys.promoteAuthorized(r.Header) {
 		writeControlError(w, http.StatusUnauthorized, "invalid_operator_token", "Invalid operator token")
 		return
 	}

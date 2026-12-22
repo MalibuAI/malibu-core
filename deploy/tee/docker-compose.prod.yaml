@@ -11,12 +11,20 @@
 # Request path:
 #   Phala gateway (L4 SNI passthrough via _dstack-app-address TXT, PROXY v2)
 #     -> caddy :443 (proxy_protocol + Let's Encrypt TLS-ALPN-01)
-#       -> /v1/*, /auth/*, /account, /docs, /privacy, /healthz, /.well-known/*
+#       -> /v1/*, /auth/*, /account, /docs, /privacy, /healthz, /.well-known/*,
+#          /admin/tickets, /admin/tickets/*, and GET on
+#          /admin/replication/status, /admin/signup-metrics,
+#          /admin/signups/summary and /admin/seller/analytics
 #          -> gateway 172.30.250.3:9443 (trusts only caddy 172.30.250.2/32)
 #             -> tee-router 127.0.0.1:18443 (shared netns, RAM-only ZDR)
 #                -> TEE_ROUTER_UPSTREAM_URL (https)
 #       -> /_relay/*, /v1/stats/router.json, /v1/verify/models.json, /ws/provider
 #          -> UPSTREAM_ORIGIN_URL (mTLS client cert, non-gateway origin routes)
+#       -> any other path, every other /admin/* path included: 404
+#   Phala gateway (TLS terminated, PROXY v2)
+#     -> caddy :8080 (the instance URL)
+#       -> /healthz and /admin/* -> gateway 172.30.250.3:9443
+#       -> any other path: 404
 
 name: malibu-tee-prod
 
@@ -270,6 +278,23 @@ x-malibu-templates:
       default_handler_mode: agent_copilot
       console_base_url: https://malibu.tech/console/tickets
 
+    # Operator keys, one per scope (SPEC-006-R042), from the encrypted env
+    # (required on the gateway service below). operator_key opens the
+    # general /admin/* routes; replication_key opens fence, unfence,
+    # demote-reset and standby promote, and GET /admin/replication/status;
+    # read_key opens GET on the status and metrics routes. Each holds at
+    # least 32 bytes and all differ from each other and from
+    # coordinator.operator_key, or the gateway refuses to start. While
+    # accept_legacy_operator_key is true the gateway also
+    # accepts coordinator.operator_key on these routes; with false it is
+    # only the credential the gateway presents to the coordinator. A gateway
+    # image without this block ignores it.
+    admin:
+      operator_key: env:GATEWAY_ADMIN_KEY
+      replication_key: env:GATEWAY_REPLICATION_KEY
+      read_key: env:GATEWAY_ADMIN_READ_KEY
+      accept_legacy_operator_key: true
+
     retry_503:
       enabled: true
       retry_no_provider_available: true
@@ -330,6 +355,25 @@ x-malibu-templates:
                     timeout 5s
                     fallback_policy require
                 }
+            }
+        }
+    }
+
+    (gateway_upstream) {
+        reverse_proxy 172.30.250.3:9443 {
+            flush_interval -1
+            header_up -X-MacProvider-Internal-Conv
+            header_up -X-MacProvider-Internal-Conv-Cache
+            header_up -X-MacProvider-Internal-Source
+            header_up -X-MacProvider-Internal-Wholesale
+            header_up X-Forwarded-For {remote_host}
+            header_up X-Real-IP {remote_host}
+            header_up X-Forwarded-Proto https
+            transport http {
+                read_timeout 1000s
+                write_timeout 1000s
+                keepalive 90s
+                keepalive_idle_conns_per_host 512
             }
         }
     }
@@ -417,25 +461,27 @@ x-malibu-templates:
         }
 
         @gateway {
-            path /v1/* /auth/* /account /docs /privacy /healthz /.well-known/* /admin/*
+            path /v1/* /auth/* /account /docs /privacy /healthz /.well-known/*
         }
         handle @gateway {
-            reverse_proxy 172.30.250.3:9443 {
-                flush_interval -1
-                header_up -X-MacProvider-Internal-Conv
-                header_up -X-MacProvider-Internal-Conv-Cache
-                header_up -X-MacProvider-Internal-Source
-                header_up -X-MacProvider-Internal-Wholesale
-                header_up X-Forwarded-For {remote_host}
-                header_up X-Real-IP {remote_host}
-                header_up X-Forwarded-Proto https
-                transport http {
-                    read_timeout 1000s
-                    write_timeout 1000s
-                    keepalive 90s
-                    keepalive_idle_conns_per_host 512
-                }
-            }
+            import gateway_upstream
+        }
+
+        # The only /admin paths on the public site. Every other /admin path
+        # falls to the 404 below and is served on the instance site (:8080).
+        @admin_tickets {
+            path /admin/tickets /admin/tickets/*
+        }
+        handle @admin_tickets {
+            import gateway_upstream
+        }
+
+        @admin_read {
+            method GET
+            path /admin/replication/status /admin/signup-metrics /admin/signups/summary /admin/seller/analytics
+        }
+        handle @admin_read {
+            import gateway_upstream
         }
 
         handle {
@@ -455,7 +501,21 @@ x-malibu-templates:
     }
 
     http://:8080 {
-        import malibu_routes
+        log {
+            output discard
+        }
+
+        @operator {
+            path /healthz /admin/*
+        }
+        handle @operator {
+            import gateway_upstream
+        }
+
+        handle {
+            header Content-Type application/json
+            respond `{"error":{"message":"Not Found","type":"invalid_request_error","code":"not_found"}}` 404
+        }
     }
 
 services:
@@ -692,6 +752,9 @@ services:
       MACPROVIDER_GATEWAY_CADDY_DATA_DIR: "/var/lib/malibu-caddy-data"
       MACPROVIDER_GATEWAY_REQUIRE_EXISTING_DB: "true"
       COORDINATOR_OPERATOR_KEY: ${COORDINATOR_OPERATOR_KEY:?required}
+      GATEWAY_ADMIN_KEY: ${GATEWAY_ADMIN_KEY:?required}
+      GATEWAY_REPLICATION_KEY: ${GATEWAY_REPLICATION_KEY:?required}
+      GATEWAY_ADMIN_READ_KEY: ${GATEWAY_ADMIN_READ_KEY:?required}
       COORDINATOR_SERVICE_TOKEN: ${COORDINATOR_SERVICE_TOKEN:?required}
       COORDINATOR_CLIENT_CERT_PEM: ${COORDINATOR_CLIENT_CERT_PEM:?required}
       COORDINATOR_CLIENT_KEY_PEM: ${COORDINATOR_CLIENT_KEY_PEM:?required}

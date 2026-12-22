@@ -843,6 +843,58 @@ databases and C1 TLS storage directly under the production compose file.
   Caddy issues a fresh ACME certificate once on boot (brief `:443` gap; counts
   toward Let's Encrypt rate limits), and `gateway` logs a one-time
   `new database identity` message as it initializes `.replica-source`.
+- **Operator keys (prod and standby):** `.env.prod` and every `.env.standby`
+  carry three more required secrets, each at least 32 bytes and all different
+  from each other and from `COORDINATOR_OPERATOR_KEY` (mint each with
+  `openssl rand -hex 32`; `check_env_file.py` checks length and distinctness,
+  and the gateway refuses to start otherwise):
+  - `GATEWAY_ADMIN_KEY` (`admin.operator_key`): the general `/admin/*` routes;
+  - `GATEWAY_REPLICATION_KEY` (`admin.replication_key`): fence, unfence,
+    demote-reset and standby promote, and `GET /admin/replication/status`;
+  - `GATEWAY_ADMIN_READ_KEY` (`admin.read_key`): `GET` on the status and
+    metrics routes (counts and aggregates), for monitoring.
+
+  `COORDINATOR_OPERATOR_KEY` stays the credential the gateway presents to the
+  coordinator. While the measured template says
+  `admin.accept_legacy_operator_key: true`, the gateway also accepts it on its
+  own operator routes; `gateway_admin_legacy_key_accepted_total` on `/metrics`
+  counts such requests, and `gateway_admin_auth_failures_total` counts refused
+  ones. Alert on the rate of the second counter, not on its value: a client
+  with an old key, and the roll script when it is allowed a transition key,
+  each add to it. Setting the flag to `false` is a template change (a new
+  compose hash) and belongs in a later release, after the first counter has
+  stayed flat.
+  The rules are SPEC-006-R042. Add the three names to the env files before
+  deploying a compose file that requires them: Compose refuses to start
+  without them. A gateway image without the `admin` block ignores it: move
+  the gateway image pin to an image built with the block before the roll,
+  otherwise the three keys have no effect and only `COORDINATOR_OPERATOR_KEY`
+  opens the operator routes.
+- **Admin routes per origin (prod):** the public TLS origin forwards, under
+  `/admin`, only `/admin/tickets`, `/admin/tickets/*` and `GET` on
+  `/admin/replication/status`, `/admin/signup-metrics`,
+  `/admin/signups/summary` and `/admin/seller/analytics` (the last takes the
+  general admin key, the others the read key); any other `/admin/*` path
+  answers `404` there.
+  The instance origin (`:8080`) forwards `/healthz` and `/admin/*` and
+  nothing else. Send every other admin call, and every admin call that
+  changes state (kill switch, capacity, fence, unfence, demote-reset, seller
+  administration, support administration), to the instance
+  origin. A primary on this compose is fenced and unfenced on its instance
+  origin only: use this version of `scripts/ops/gateway-roll.sh` with
+  `--primary-instance-url`, or a direct request to that origin.
+  `check_tee_compose.py` pins both route lists, and
+  `check_tee_caddyfile.py` parses the rendered Caddyfiles with the pinned
+  Caddy image (CI, and the roll script's preflight when docker is installed).
+- **Rolling back across this change:** (a) the env names are measured, so a
+  rollback to the previous compose needs the env files that matched it: keep
+  the pre-change `.env.prod` and `.env.standby` until the rollback window has
+  closed. (b) A rollback runs the previous version of the roll script, which
+  sends fence and unfence to `--primary-url`. Against a primary that runs
+  this compose, use the zero-SSH flags (`--primary-instance-url`,
+  `--standby-url`, `--former-primary-standby-env`) or pass the instance
+  origin as `--primary-url`. (c) The gateway image pin and the compose move
+  together: see the image note under *Operator keys* above.
 - **In-enclave peer key:** Both prod and standby derive the peer mTLS Ed25519
   seed from the dstack guest agent via the one-shot `peer-key-init` service
   into a `tmpfs` volume (`peer-key:/run/malibu-peer:ro`, pinned alive by
@@ -856,7 +908,8 @@ databases and C1 TLS storage directly under the production compose file.
   `com.docker.compose.project` mismatch warning and reuses the existing volumes.
   Never run `docker compose down -v` on either stack.
 - **Standby promotion sequence (planned handoff):**
-  1. Fence and drain the primary via `POST /admin/replication/fence`. It first
+  1. Fence and drain the primary via `POST /admin/replication/fence` on its
+     instance origin (`:8080`, replication key). It first
      hashes every database in full (at most 120 s, still serving); `409`
      `replication_fence_prepare_failed` means it is not fenced: retry, or send
      `skip_full_hash: true` when the hash cannot finish. Then wait
@@ -925,6 +978,29 @@ databases and C1 TLS storage directly under the production compose file.
     `--primary-url`), supports remote watchdog marker placement via
     `--roll-marker-ssh`, keeps legacy `--standby-exec-cmd` fallback with
     `--env-file .env.standby`, and unconditionally refuses `cvms stop`.
+    It sends the replication key on control calls (`--replication-key-file`
+    or `GATEWAY_REPLICATION_KEY`) and the monitor key on status reads
+    (`--monitor-key-file` or `GATEWAY_ADMIN_READ_KEY`; the replication key
+    when no monitor key is given), with per-target forms
+    (`--primary-…-key-file`, `--standby-…-key-file`) that take precedence for
+    their target. Every key source is checked once at startup (a scoped key
+    holds at least 32 bytes) and a bad one stops the script before any
+    request. A call carries only the key of its own class for its own
+    target. For the roll that brings the scoped keys to instances which
+    still take one key on every route, give that key per target
+    (`--primary-operator-key-file`, `--standby-operator-key-file`) together
+    with `--allow-transition-key`: the script then repeats a call that
+    answered `401` with that target's key and prints one line naming the key
+    class; each such repeat adds one to `gateway_admin_auth_failures_total`
+    on that instance. Drop the three options after that roll. The
+    `GATEWAY_OPERATOR_KEY` environment variable and `--operator-key-file`
+    are not read. Before the fence, a roll reads replication status on the
+    standby and on the primary's instance origin with the replication key
+    and stops, with nothing fenced, unless both answer `200`. Fence, unfence
+    and demote-reset go to `--primary-instance-url` only; the script stops
+    before any change when only `--primary-url` is given for them.
+    `--primary-url` is used for `GET /healthz` and
+    `GET /admin/replication/status`.
   - Production compose sets `MACPROVIDER_GATEWAY_REQUIRE_EXISTING_DB=true` so a
     freshly replicated CVM with an empty data volume holds without opening
     listeners or creating an empty database until switched to standby compose
@@ -932,7 +1008,8 @@ databases and C1 TLS storage directly under the production compose file.
   - `scripts/ops/gateway-roll-probe.py` probes `/healthz`, optional
     non-streaming completions (sending and recording UUID `X-Request-ID` for
     post-roll reconciliation), and optional SSE streams ending with
-    `data: [DONE]`.
+    `data: [DONE]`. Give it the public origin: the instance origin serves
+    `/healthz` and `/admin/*` only (there, pass `--no-models` and no model).
 
 ## Known limits
 

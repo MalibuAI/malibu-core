@@ -17,7 +17,25 @@ MIN_BYTES = {
     "MALIBU_SUPPORT_WEBHOOK_SECRET": 32,
     "MALIBU_SUPPORT_AGENT_TOKEN": 32,
     "MALIBU_SUPPORT_APPROVER_TOKEN": 32,
+    "GATEWAY_ADMIN_KEY": 32,
+    "GATEWAY_REPLICATION_KEY": 32,
+    "GATEWAY_ADMIN_READ_KEY": 32,
 }
+# The gateway refuses to start when a scoped operator key equals another
+# scoped key or one of the other credentials below (the same pairs as
+# gateway/internal/config/admin.go). Pairs among the other credentials are
+# not compared here.
+SCOPED_KEYS = (
+    "GATEWAY_ADMIN_KEY",
+    "GATEWAY_REPLICATION_KEY",
+    "GATEWAY_ADMIN_READ_KEY",
+)
+OTHER_CREDENTIALS = (
+    "COORDINATOR_OPERATOR_KEY",
+    "COORDINATOR_SERVICE_TOKEN",
+    "MALIBU_SUPPORT_AGENT_TOKEN",
+    "MALIBU_SUPPORT_APPROVER_TOKEN",
+)
 HTTPS_ONLY = ("MALIBU_SUPPORT_WEBHOOK_URL",)
 # In TEE deployments, the peer replication seed is derived in-enclave by
 # peer-key-init from dstack getKey("malibu-gateway-peer/v1") and written to a
@@ -51,6 +69,14 @@ def parse_env(text):
     return dict(parse_env_entries(text))
 
 
+def _unquoted(val):
+    """The value without one pair of surrounding quotes, as the env loader reads it."""
+    val = val.strip()
+    if len(val) >= 2 and val[0] == val[-1] and val[0] in "'\"":
+        return val[1:-1]
+    return val
+
+
 def check(compose_text, env_text):
     required = sorted(set(re.findall(r"\$\{([A-Z][A-Z0-9_]*):?\?[^}]*\}", compose_text)))
     entries = parse_env_entries(env_text)
@@ -71,7 +97,7 @@ def check(compose_text, env_text):
         if not val.strip():
             errors.append(f"{name}: missing or empty")
             continue
-        if name in MIN_BYTES and len(val.strip().encode()) < MIN_BYTES[name]:
+        if name in MIN_BYTES and len(_unquoted(val).encode()) < MIN_BYTES[name]:
             errors.append(f"{name}: shorter than {MIN_BYTES[name]} bytes")
         if name in HTTPS_ONLY:
             u = urlsplit(val.strip())
@@ -80,6 +106,14 @@ def check(compose_text, env_text):
             elif not re.fullmatch(r"[a-z0-9.\-:]+", u.hostname):
                 # Catches template placeholders such as <worker-url>; DNS names, IP literals still pass.
                 errors.append(f"{name}: host has characters outside DNS/IP form (placeholder left in?)")
+    seen = {}
+    for name in OTHER_CREDENTIALS + SCOPED_KEYS:
+        val = _unquoted(env.get(name, ""))
+        if name not in required or not val:
+            continue
+        if name in SCOPED_KEYS and val in seen:
+            errors.append(f"{name}: must differ from {seen[val]}")
+        seen.setdefault(val, name)
     return required, errors
 
 

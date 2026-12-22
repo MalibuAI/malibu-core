@@ -286,6 +286,12 @@ func main() {
 			return
 		}
 		replSources["gateway"] = src
+		if cfg.Storage.BackgroundWALCheckpoint {
+			// Runs until the store closes. SampleWAL does nothing on a closed source.
+			if err := store.StartBackgroundCheckpoint(ctx, cfg.Storage.DBPath, primaryWALAutoCheckpointPages, primaryWALHardLimitPages, src.SampleWAL); err != nil {
+				slog.Warn("replication primary: background WAL checkpoints not started; the write connection checkpoints", "error", err)
+			}
+		}
 	}
 	if err := store.SetOwnerInstance(opts.Instance); err != nil {
 		slog.Error("set gateway instance failed", "error", err)

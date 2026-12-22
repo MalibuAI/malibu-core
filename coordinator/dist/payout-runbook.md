@@ -160,10 +160,16 @@ is still in effect, fund the hot wallet from a treasury wallet:
 Then call the §4.9 record-funding admin endpoint in
 **source='manual'** mode (only legal during the bootstrap
 window, before the first confirmed payout flips
-`payout_bootstrap_complete=1`):
+`payout_bootstrap_complete=1`).
+
+Admin calls in this runbook use the coordinator's loopback port. Run them
+on the coordinator host or through an SSH port forward of that port; the
+public site forwards `/admin/` only for sources on the operator allow-list
+(see the comment above `location = /poolz` in
+`nginx-coordinator.malibu.tech.conf`).
 
 ```bash
-curl -X POST https://coordinator.malibu.tech/admin/payout/record-funding \
+curl -X POST http://127.0.0.1:8444/admin/payout/record-funding \
   -H "Authorization: Bearer <operator_key>" \
   -H "Idempotency-Key: <tx_hash>" \
   -H "Content-Type: application/json" \
@@ -286,7 +292,7 @@ order**. Do NOT shortcut.
 ### Step 1 — Pause registration
 
 ```bash
-curl -X POST https://coordinator.malibu.tech/admin/payout/pause-registration \
+curl -X POST http://127.0.0.1:8444/admin/payout/pause-registration \
   -H "Authorization: Bearer <operator_key>" \
   -d '{"reason": "scheduled hot wallet rotation"}'
 ```
@@ -326,7 +332,7 @@ sed -i 's/payout.enabled: false/payout.enabled: true/' dist/coordinator.yaml
 systemctl restart macprovider-coordinator
 
 # Resume the §3.3 surface.
-curl -X POST https://coordinator.malibu.tech/admin/payout/resume-registration \
+curl -X POST http://127.0.0.1:8444/admin/payout/resume-registration \
   -H "Authorization: Bearer <operator_key>" \
   -d '{"reason": "wallet rotation complete"}'
 ```

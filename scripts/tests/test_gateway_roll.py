@@ -677,6 +677,27 @@ cat > /dev/null
         }
         old_gens = {"gateway": "abcd1234/5", "seller": "ef001122/3"}
         new_gens = {"gateway": "abcd1234/7", "seller": "ef001122/5"}
+        # Files the deploy stub writes; filled in below, before the script runs.
+        flip_files: dict[str, Path] = {}
+        flip_lock = threading.Lock()
+
+        def apply_flips() -> None:
+            """A deploy changes the instance before the deploy command returns:
+            each request applies the stub's files first, so a key set or a role
+            never changes between two requests of one call."""
+            with flip_lock:
+                redeployed_b = flip_files.get("redeployed_b")
+                flip_a = flip_files.get("flip_a")
+                flip_b = flip_files.get("flip_b")
+                if rotate_keys and redeployed_b is not None and redeployed_b.exists():
+                    state["b_keys"] = "new"
+                if flip_a is not None and flip_a.exists():
+                    if rotate_keys:
+                        state["a_keys"] = "new"
+                    state["a_role"] = "standby"
+                if flip_b is not None and flip_b.exists():
+                    state["b_role"] = "primary"
+                    state["public_target"] = "b"
 
         def make_handler(which: str):
             class _H(http.server.BaseHTTPRequestHandler):
@@ -702,6 +723,7 @@ cat > /dev/null
                     return ok
 
                 def do_GET(self) -> None:
+                    apply_flips()
                     t = self._target()
                     if self.path == "/healthz":
                         self._reply(200, {"status": "ok"})
@@ -740,6 +762,7 @@ cat > /dev/null
                     self._reply(404, {})
 
                 def do_POST(self) -> None:
+                    apply_flips()
                     if not self._authorized("control"):
                         self._reply(401, {"ok": False})
                         return
@@ -832,11 +855,12 @@ fi
 """,
                 encoding="utf-8",
             )
-            # Flip mock server roles via side-channel state endpoint isn't needed;
-            # inject tiny python wrapper that writes a marker file the handler watches.
+            # The stub writes a file per deploy; the handlers read them on
+            # every request (apply_flips).
             flip_b = td / "flip_b"
             flip_a = td / "flip_a"
             redeployed_b = td / "redeployed_b"
+            flip_files.update(flip_b=flip_b, flip_a=flip_a, redeployed_b=redeployed_b)
             phala_stub.write_text(
                 f"""#!/usr/bin/env bash
 set -euo pipefail
@@ -855,25 +879,6 @@ fi
                 encoding="utf-8",
             )
             phala_stub.chmod(0o755)
-            stop_watch = threading.Event()
-
-            def watch_flips() -> None:
-                while not stop_watch.is_set():
-                    if rotate_keys and redeployed_b.exists():
-                        state["b_keys"] = "new"
-                    if rotate_keys and flip_a.exists():
-                        state["a_keys"] = "new"
-                    if flip_b.exists() and state["b_role"] != "primary":
-                        state["b_role"] = "primary"
-                        state["public_target"] = "b"
-                    if flip_a.exists() and state["a_role"] != "standby":
-                        state["a_role"] = "standby"
-                    stop_watch.wait(0.05)
-
-            wt = threading.Thread(target=watch_flips, daemon=True)
-            wt.start()
-            self.addCleanup(stop_watch.set)
-
             proc = subprocess.run(
                 [
                     "bash", str(SCRIPT),

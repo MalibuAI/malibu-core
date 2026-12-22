@@ -1,9 +1,22 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.178 (2026-12-23, account deletion by an operator)
+**Version:** 0.9.179 (2026-12-23, account deletion by an operator)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.54, SPEC-003 v0.7, SPEC-004 v0.3.2
 
-**Change log v0.9.178 (2026-12-23):** §5.16 (new): permanent account deletion by an operator, `POST /admin/accounts/deletion/lookup` and `POST /admin/accounts/deletion`. An OAuth sign-in to a blocked account now returns `?error=account_blocked` instead of a key that cannot be used. New error codes: `account_deletion_unavailable` (retryable), `account_deletion_blocked`, `deletion_not_confirmed`, `deletion_account_not_found`, `invalid_account_deletion`, and `seller_account_deleted` when a wallet signs in for a seller key after its seller account was deleted. New gateway table `account_deletions`. `audit_events` stays append-only except that the wallet, device name and network in the payloads of a deleted account are removed.
+**Change log v0.9.179 (2026-12-23):** §5.16 (new): permanent account deletion by an operator, `POST /admin/accounts/deletion/lookup` and `POST /admin/accounts/deletion`. An OAuth sign-in to a blocked account now returns `?error=account_blocked` instead of a key that cannot be used. New error codes: `account_deletion_unavailable` (retryable), `account_deletion_blocked`, `deletion_not_confirmed`, `deletion_account_not_found`, `invalid_account_deletion`, and `seller_account_deleted` when a wallet signs in for a seller key after its seller account was deleted. New gateway table `account_deletions`. `audit_events` stays append-only except that the wallet, device name and network in the payloads of a deleted account are removed.
+
+**Change log v0.9.178 (2026-12-22):** A replication primary checkpoints the gateway database's WAL on a connection of its own instead of the single write connection. Buyer behavior, gateways without a replication role and the seller database are unchanged.
+
+- **Why:** the commit that takes the WAL past `wal_autocheckpoint` copies the pages back and fsyncs the database while it holds the write connection, so on a slow disk every other writer and `/healthz` wait for it.
+- **Background checkpointer:** a second after its last look it asks SQLite how many WAL frames there are and how many are copied (`PRAGMA wal_checkpoint(NOOP)`, which copies nothing). From 4000 frames (about 16 MiB at 4 KiB pages, the former threshold of the write connection) and with frames left to copy, it runs a `PASSIVE` checkpoint, at most ten in a row, because commits during one leave a tail and the WAL restarts only after one without a tail. No pass holds the write connection. `PASSIVE` never waits for the writer or a reader and takes no lock they wait for. The disk is still shared, so its fsyncs can still slow reads and commits.
+- **Page tracking:** the replication source reads new WAL frames right before every such checkpoint. A pass runs only while frames are left to copy, and until they are copied the WAL cannot restart, so it restarts at most once between two reads unless the write connection checkpoints as well.
+- **Write connection:** while the checkpointer works, commits checkpoint by themselves only at 65536 frames (about 256 MiB), so a replication snapshot that closes over a long WAL leaves the copying to the checkpointer. After three failures in a row (errors or panics) the write connection gets its 4000 frames back, and the checkpointer tries on until a pass succeeds. `wal_autocheckpoint` is now limited to 65536 pages and also applies to a write connection opened later; before, a replaced connection fell back to SQLite's 1000.
+- **Hung pass:** nothing else can checkpoint while a pass runs. When one has run for a minute and the WAL has 65536 frames, writes wait until it ends (`limitWAL` in `gateway_db_write_hold_*`).
+- **Remaining limits:** an open read snapshot still keeps the WAL from restarting, whatever its length. When the write connection does checkpoint, after a hand-back or at 65536 frames, that one commit copies and syncs all that is left, which can take longer than a checkpoint at 4000 frames did. A restart cuts the WAL file to `journal_size_limit`, and page tracking is lost as `cut` when the WAL was longer. The write connection's limit is therefore 64 MiB or a quarter more than its checkpoint threshold (about 320 MiB while the checkpointer works), so the file can keep that size on disk. A replication pass that holds its snapshot while more than that is written still loses tracking, and the WAL grows as long as the snapshot is open. A tracking that was lost starts again once the WAL holds less than 64 MiB.
+- **Retention prune:** while the checkpointer works, the prune no longer checkpoints on the write connection. It has the checkpointer copy the whole WAL, whatever its length.
+- **Configuration:** `storage.background_wal_checkpoint` (default `true`). `false` leaves all checkpoints to the write connection at 4000 frames. It has no effect without a replication role. Earlier versions refuse the key, so remove it before a rollback.
+- **Lifecycle:** it stops, and its connection closes, before the store closes, at shutdown and in a demotion. A close that takes a second or longer is logged; it copies what is left in the WAL. If it cannot start, the write connection checkpoints at 4000 pages as before.
+- **Metrics:** next to `gateway_db_write_hold_*`, on a replication primary only: `gateway_db_wal_checkpoint_active` (0 while the write connection has its 4000 frames back), `gateway_db_wal_checkpoint_runs_total`, `_busy_total` (refused because another connection was checkpointing; not a run), `_failures_total`, `_elsewhere_total` (checkpoints of another connection that a look noticed), `_last_seconds`, `_max_seconds` and `_last_complete_timestamp_seconds`; `gateway_db_wal_frames`, `gateway_db_wal_copied_frames` and `gateway_db_wal_bytes` (the file size, which stays when the WAL restarts). Failures in a row are logged once a minute.
 
 **Change log v0.9.177 (2026-12-22):** New `SPEC-006-R042`: the gateway's operator routes take one of three keys from a new `admin` config block, each with its own scope: `admin.operator_key` for the general `/admin/*` routes and the operator branch of buyer routes, `admin.replication_key` for replication control (fence, unfence, demote-reset, standby promote) and `GET /admin/replication/status`, and `admin.read_key` for `GET` on the status and metrics routes. A set key holds at least 32 bytes and all keys differ from each other and from `coordinator.operator_key`, or the gateway does not start. `admin.accept_legacy_operator_key` (default `true` in this release) keeps `coordinator.operator_key` accepted on every operator route; with `false` it is only the credential the gateway presents to the coordinator. `/metrics` (internal readers) adds `gateway_admin_auth_failures_total{class}`, `gateway_admin_legacy_key_accepted_total{class}` and `gateway_admin_legacy_key_enabled`. In the TEE production deployment the public origin forwards only `/admin/tickets`, `/admin/tickets/*` and `GET` on three read routes and `/admin/seller/analytics`; every other `/admin/*` path is served on the instance origin only. Buyer routes are unchanged.
 
@@ -880,7 +893,7 @@ changing them:
 - `SPEC-006-R041` — Routed voice: speech, transcription and realtime
   sessions on the media lane (§5.15, v0.9.170).
 - `SPEC-006-R043` — Permanent account deletion by an operator (§5.16,
-  v0.9.178).
+  v0.9.179).
 - `SPEC-006-R036` — Signed RAM-only dynamic gateway runtime policy plane:
   decoupled operational tuning knobs (`macprovider.gateway-policy.v1`),
   domain-separated Ed25519 verification, monotonic anti-rollback, enclave
@@ -5168,6 +5181,7 @@ coordinator:
 storage:
   driver: sqlite
   db_path: gateway.db
+  background_wal_checkpoint: true
 
 auth:
   key_prefix: mp_

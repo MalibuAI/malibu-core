@@ -85,6 +85,7 @@ func TestEveryCoordinatorChatBuilderNegotiatesSignedFinality(t *testing.T) {
 		"router_backend.go:newRoutedChatRequest":                          true, // POST configured outbound router backend
 		"router_backend.go:doCoordinatorBillingJSON":                      true, // POST/GET coordinator /internal/{routed,media}-billing/*
 		"media_images.go:callImageUpstream":                               true, // POST configured image upstream /v1/images/*
+		"media_audio.go:callAudioUpstream":                                true, // POST configured voice upstream (speech, transcription)
 		"media_videos.go:createUpstreamVideo":                             true, // POST configured video upstream /v1/videos
 		"media_videos.go:pollUpstreamVideo":                               true, // GET configured video upstream /v1/videos/{validated id}
 		"media_videos.go:deleteUpstreamVideo":                             true, // DELETE configured video upstream /v1/videos/{validated id}

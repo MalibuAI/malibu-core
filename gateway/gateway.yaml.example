@@ -388,3 +388,35 @@ cors:
 #     max_images: 4
 #     edits: true
 #     timeout_s: 180
+#   # Voice models (SPEC-006-R041), billed from the credits_per_unit row of
+#   # the same id and kind in the coordinator's billing.media_rate_card.
+#   # Upstreams are tried in order. `path` replaces the default request path
+#   # (/v1/audio/speech, /v1/audio/transcriptions, /v1/realtime).
+#   audio_max_concurrency: 8
+#   realtime_max_sessions: 32
+#   audio_models:
+#   - id: example/speech-model
+#     kind: speech
+#     voices: [alloy, nova]
+#     formats: [mp3, wav, pcm]
+#     max_characters: 4096 # at most 10000
+#     upstreams:
+#     - {base_url: "https://voice.example", api_key: "env:VOICE_API_KEY", upstream_id: example-tts}
+#   - id: example/transcription-model
+#     kind: transcription
+#     max_audio_s: 7200
+#     # The upstream must return duration or usage.seconds. A job without either
+#     # is refunded but still costs you: test one before enabling the model.
+#     # Set this if the upstream returns duration only as verbose_json.
+#     request_verbose_json: false
+#     upstreams:
+#     - {base_url: "https://voice.example", api_key: "env:VOICE_API_KEY", upstream_id: example-stt}
+#   - id: example/realtime-model
+#     kind: realtime
+#     voices: [alloy]
+#     max_session_s: 1800
+#     # Required when the upstream bills tokens: the buyer pays per second.
+#     # At least the model's context plus maximum output.
+#     max_tokens_per_minute: 20000
+#     upstreams:
+#     - {base_url: "https://voice.example", api_key: "env:VOICE_API_KEY", upstream_id: example-realtime}

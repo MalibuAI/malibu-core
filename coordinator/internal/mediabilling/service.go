@@ -53,7 +53,9 @@ type admitRequest struct {
 	Kind      string `json:"kind"`
 	Size      string `json:"size"`
 	Quality   string `json:"quality,omitempty"`
-	// Units is n for images, requested whole seconds for video.
+	// Units is n for images, requested whole seconds for video, input
+	// characters for speech, and audio or session seconds for transcription
+	// and realtime.
 	Units   int64  `json:"units"`
 	Funding string `json:"funding,omitempty"`
 	Day     string `json:"day,omitempty"`

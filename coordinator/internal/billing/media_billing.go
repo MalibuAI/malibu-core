@@ -34,7 +34,7 @@ CREATE TABLE IF NOT EXISTS media_holds (
     account_id TEXT NOT NULL,
     request_id TEXT NOT NULL UNIQUE,
     model TEXT NOT NULL,
-    kind TEXT NOT NULL CHECK(kind IN ('image','video')),
+    kind TEXT NOT NULL CHECK(kind IN ('image','video','speech','transcription','realtime')),
     size TEXT NOT NULL,
     quality TEXT NOT NULL DEFAULT '',
     tier_max_duration_seconds INTEGER NOT NULL DEFAULT 0 CHECK(tier_max_duration_seconds >= 0),
@@ -58,7 +58,7 @@ CREATE TABLE IF NOT EXISTS media_billing_charges (
     request_id TEXT NOT NULL UNIQUE,
     account_id TEXT NOT NULL,
     model TEXT NOT NULL,
-    kind TEXT NOT NULL CHECK(kind IN ('image','video')),
+    kind TEXT NOT NULL CHECK(kind IN ('image','video','speech','transcription','realtime')),
     size TEXT NOT NULL,
     quality TEXT NOT NULL DEFAULT '',
     funding TEXT NOT NULL CHECK(funding IN ('prepaid','allowance')),
@@ -97,6 +97,19 @@ var mediaPromoSourceWidenings = []schemaCheckWidening{
 	{table: "promo_credit_charges", from: promoSourceTypeCheckV1, to: promoSourceTypeCheckV2},
 }
 
+// Media holds and charges gain the voice kinds. As above, only the stored
+// CHECK text changes and existing rows are not rewritten; contract 18 is
+// recorded with the first voice hold.
+const (
+	mediaKindCheckV1 = "CHECK(kind IN ('image','video'))"
+	mediaKindCheckV2 = "CHECK(kind IN ('image','video','speech','transcription','realtime'))"
+)
+
+var mediaVoiceKindWidenings = []schemaCheckWidening{
+	{table: "media_holds", from: mediaKindCheckV1, to: mediaKindCheckV2},
+	{table: "media_billing_charges", from: mediaKindCheckV1, to: mediaKindCheckV2},
+}
+
 var (
 	ErrMediaInvalid      = errors.New("media billing: invalid input")
 	ErrMediaUnpriced     = errors.New("media billing: no media rate-card row")
@@ -122,7 +135,9 @@ const (
 )
 
 // MediaHoldAdmission asks for a hold on one media job. Units is the number of
-// images requested (n) or the requested video duration in whole seconds.
+// images requested (n), the requested video duration in whole seconds, the
+// input characters of a speech request, or the audio or session seconds of a
+// transcription or realtime segment.
 type MediaHoldAdmission struct {
 	HoldID    string
 	AccountID string
@@ -239,6 +254,9 @@ func (s *Store) ensureMediaBillingTables(ctx context.Context) error {
 	if err := s.widenSchemaChecks(ctx, mediaPromoSourceWidenings, 0); err != nil {
 		return fmt.Errorf("media billing: widen promo source_type: %w", err)
 	}
+	if err := s.widenSchemaChecks(ctx, mediaVoiceKindWidenings, 0); err != nil {
+		return fmt.Errorf("media billing: widen media kind: %w", err)
+	}
 	return nil
 }
 
@@ -247,7 +265,7 @@ func (s *Store) ensureMediaBillingTables(ctx context.Context) error {
 func (s *Store) SetMediaRateCard(card config.MediaRateCard) {
 	cp := make(config.MediaRateCard, len(card))
 	for k, v := range card {
-		e := config.MediaRateCardEntry{Kind: v.Kind, CryptoOnly: v.CryptoOnly, Restricted: v.Restricted}
+		e := config.MediaRateCardEntry{Kind: v.Kind, CryptoOnly: v.CryptoOnly, Restricted: v.Restricted, CreditsPerUnit: v.CreditsPerUnit}
 		e.Images = append([]config.MediaImageRate(nil), v.Images...)
 		e.Videos = append([]config.MediaVideoRate(nil), v.Videos...)
 		cp[k] = e
@@ -289,8 +307,20 @@ func ResolveMediaPrice(card config.MediaRateCard, kind, model, size, quality str
 			return config.MediaPrice{}, ErrMediaUnpriced
 		}
 		return p, nil
+	case config.MediaKindSpeech, config.MediaKindTranscription, config.MediaKindRealtime:
+		if limit := config.MaxMediaAudioUnits(kind); units <= 0 || units > limit {
+			return config.MediaPrice{}, fmt.Errorf("%w: %s units must be in [1, %d]", ErrMediaInvalid, kind, limit)
+		}
+		if size != config.MediaAudioSize || strings.TrimSpace(quality) != "" {
+			return config.MediaPrice{}, fmt.Errorf("%w: voice jobs take size %q and no quality", ErrMediaInvalid, config.MediaAudioSize)
+		}
+		p, ok := card.AudioPrice(kind, model)
+		if !ok {
+			return config.MediaPrice{}, ErrMediaUnpriced
+		}
+		return p, nil
 	default:
-		return config.MediaPrice{}, fmt.Errorf("%w: kind must be image or video", ErrMediaInvalid)
+		return config.MediaPrice{}, fmt.Errorf("%w: kind must be image, video, speech, transcription or realtime", ErrMediaInvalid)
 	}
 }
 
@@ -503,6 +533,9 @@ func (s *Store) AdmitMediaHold(ctx context.Context, in MediaHoldAdmission) (Medi
 		compatContract := int64(billingCompatContractMediaBilling)
 		if price.CryptoOnly {
 			compatContract = billingCompatContractCryptoOnlyMedia
+		}
+		if config.IsMediaAudioKind(price.Kind) {
+			compatContract = billingCompatContractVoiceMedia
 		}
 		if err := recordBillingCompatFloorExec(ctx, conn, compatContract); err != nil {
 			return fmt.Errorf("media billing: compat floor: %w", err)

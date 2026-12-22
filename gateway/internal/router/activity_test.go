@@ -302,7 +302,7 @@ func TestValidActivityRow(t *testing.T) {
 		"http 999":        func(r *activityUpstreamRequest) { r.HTTPStatus = n(999) },
 		"http 0":          func(r *activityUpstreamRequest) { r.HTTPStatus = n(0) },
 		"no kind or http": func(r *activityUpstreamRequest) { r.Kind, r.HTTPStatus = "", nil },
-		"bad kind":        func(r *activityUpstreamRequest) { r.Kind = "audio" },
+		"bad kind":        func(r *activityUpstreamRequest) { r.Kind = "<b>" },
 		"negative cost":   func(r *activityUpstreamRequest) { r.CostUSDMicros = i(-1) },
 		"negative ttft":   func(r *activityUpstreamRequest) { r.TTFTMs = i(-1) },
 		"negative total":  func(r *activityUpstreamRequest) { r.TotalLatencyMs = -1 },

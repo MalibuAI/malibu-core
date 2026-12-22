@@ -741,6 +741,8 @@ type mediaBillingError struct {
 	status          int
 	typ, code, msg  string
 	coordinatorCode string
+	// sent is true when an admit was journaled and sent but gave no hold.
+	sent bool
 }
 
 func mediaBillingUnavailable() *mediaBillingError {
@@ -808,11 +810,21 @@ var imageChargeConfirmWindow = 30 * time.Second
 // callMediaBillingRetrying re-sends an identical request on transient
 // failures only, detached from the buyer's connection.
 func (s *Server) callMediaBillingRetrying(ctx context.Context, path string, payload any, out any, waits []time.Duration) *mediaBillingError {
+	return s.callMediaBillingUntil(ctx, path, payload, out, waits, nil)
+}
+
+// callMediaBillingUntil is callMediaBillingRetrying whose retries end when
+// stop closes.
+func (s *Server) callMediaBillingUntil(ctx context.Context, path string, payload any, out any, waits []time.Duration, stop <-chan struct{}) *mediaBillingError {
 	ctx = context.WithoutCancel(ctx)
 	var last *mediaBillingError
 	for _, wait := range waits {
 		if wait > 0 {
-			time.Sleep(wait)
+			select {
+			case <-stop:
+				return last
+			case <-time.After(wait):
+			}
 		}
 		if last = s.callMediaBilling(ctx, path, payload, out); last == nil || last.coordinatorCode != "" {
 			return last
@@ -909,68 +921,91 @@ func (s *Server) closeMediaHold(ctx context.Context, accountID, requestID string
 	}
 }
 
-func (s *Server) runImageJob(w http.ResponseWriter, r *http.Request, job imageJob, release func()) {
-	admitReq := mediaBillingAdmitRequest{
-		AccountID: job.accountID, RequestID: job.mediaRequestID, Model: job.model.ID, Kind: "image",
-		Size: job.size, Quality: job.quality, Units: int64(job.n), Funding: "auto", KeyID: job.keyID,
-	}
-	// The job is tracked before its journal record exists, so recovery can
-	// never re-drive it while it runs here.
+// admitMediaHold journals and admits one synchronous media hold (image or
+// voice). On success the caller owns the hold: it must close it and then call
+// untrack. On a refusal nothing is left open that recovery does not know of.
+func (s *Server) admitMediaHold(ctx context.Context, req mediaBillingAdmitRequest) (hold mediaBillingHold, untrack func(), berr *mediaBillingError) {
 	// A recent final refusal for this account, key or price is answered
 	// again without a journal write or an admit.
-	if berr := s.cachedMediaRefusal(admitReq); berr != nil {
-		writeError(w, berr.status, berr.typ, berr.code, berr.msg)
-		return
+	if berr := s.cachedMediaRefusal(req); berr != nil {
+		return hold, nil, berr
 	}
-	if s.mediaRefusalBudgetSpent(job.accountID) {
-		writeError(w, http.StatusTooManyRequests, "rate_limit_error", "rate_limited", "Too many refused image requests; check your balance and retry in a minute")
-		return
+	if s.mediaRefusalBudgetSpent(req.AccountID) {
+		return hold, nil, &mediaBillingError{status: http.StatusTooManyRequests, typ: "rate_limit_error", code: "rate_limited", msg: "Too many refused " + req.Kind + " requests; check your balance and retry in a minute"}
 	}
-	untrack := s.trackMediaJob(job.mediaRequestID)
-	defer untrack()
+	if hold, untrack, berr = s.admitMediaHoldAttempt(ctx, req, mediaBillingRetryWaits, nil); berr != nil && berr.sent {
+		// Every admit that ended without a hold wrote a journal record, so
+		// it counts toward the account's budget, transient failures too
+		// (e.g. a coordinator without the media routes mid-rollout).
+		s.countMediaRefusal(req.AccountID)
+	}
+	return hold, untrack, berr
+}
+
+// admitMediaHoldAttempt is admitMediaHold without the refusal cache and
+// budget. A running realtime session uses it for its next segment, so other
+// refused requests of the account cannot end the session. Retries end when
+// stop closes.
+func (s *Server) admitMediaHoldAttempt(ctx context.Context, req mediaBillingAdmitRequest, waits []time.Duration, stop <-chan struct{}) (hold mediaBillingHold, untrack func(), berr *mediaBillingError) {
+	// The job is tracked before its journal record exists, so recovery can
+	// never re-drive it while it runs here.
+	untrack = s.trackMediaJob(req.RequestID)
+	defer func() {
+		if berr != nil {
+			untrack()
+			untrack = nil
+		}
+	}()
 	// No admit without a durable record of it (media_journal.go): whatever
 	// happens to this process from here on, recovery can find and close the
 	// hold.
 	if !s.mediaJournalHasRoom() {
 		slog.Error("settlement journal is near its byte cap; refusing new media jobs so chat and routed settlement keep their journal",
-			"account_id", job.accountID, "request_id", job.mediaRequestID)
-		writeError(w, http.StatusServiceUnavailable, "server_error", "media_billing_unavailable", "Image billing is temporarily unavailable; retry shortly")
-		return
+			"account_id", req.AccountID, "request_id", req.RequestID)
+		return hold, untrack, mediaBillingUnavailable()
 	}
-	if err := s.writeMediaAdmitEffect(admitReq); err != nil {
-		slog.Error("media admit journal write failed; refusing the image job before admission",
-			"account_id", job.accountID, "request_id", job.mediaRequestID, "error", err)
-		writeError(w, http.StatusServiceUnavailable, "server_error", "media_billing_unavailable", "Image billing is temporarily unavailable; retry shortly")
-		return
+	if err := s.writeMediaAdmitEffect(req); err != nil {
+		slog.Error("media admit journal write failed; refusing the job before admission",
+			"account_id", req.AccountID, "request_id", req.RequestID, "kind", req.Kind, "error", err)
+		return hold, untrack, mediaBillingUnavailable()
 	}
 	// Admission is detached from the buyer's connection and re-sent on
 	// transient failures (an identical admit returns the stored hold).
-	var hold mediaBillingHold
-	if berr := s.callMediaBillingRetrying(r.Context(), mediaBillingAdmitPath, admitReq, &hold, mediaBillingRetryWaits); berr != nil {
-		if berr.status == http.StatusPaymentRequired && job.accountID != "" {
-			s.maybeProbeAccountFundingAsync(job.accountID)
+	if berr := s.callMediaBillingUntil(ctx, mediaBillingAdmitPath, req, &hold, waits, stop); berr != nil {
+		if berr.status == http.StatusPaymentRequired && req.AccountID != "" {
+			s.maybeProbeAccountFundingAsync(req.AccountID)
 		}
 		if mediaAdmitRefusalIsFinal(berr.coordinatorCode) {
-			s.sealMediaAdmit(job.accountID, job.mediaRequestID)
-			s.rememberMediaRefusal(admitReq, berr)
+			s.sealMediaAdmit(req.AccountID, req.RequestID)
+			s.rememberMediaRefusal(req, berr)
 		}
-		// Every admit that ended without a hold wrote a journal record, so
-		// it counts toward the account's budget, transient failures too
-		// (e.g. a coordinator without the media routes mid-rollout).
-		s.countMediaRefusal(job.accountID)
+		refused := *berr
+		refused.sent = true
 		// Otherwise the record stays unsealed: recovery re-sends the
 		// identical admit and closes any hold that did land.
+		return hold, untrack, &refused
+	}
+	if strings.TrimSpace(hold.HoldID) == "" || hold.Status != "active" || hold.MaxUnits != req.Units {
+		// Never run a job the coordinator did not hold for exactly.
+		if hold.HoldID != "" && hold.Status == "active" {
+			s.closeMediaHold(ctx, req.AccountID, req.RequestID, mediaBillingCloseRequest{HoldID: hold.HoldID, Outcome: "failed"})
+		}
+		return hold, untrack, mediaBillingUnavailable()
+	}
+	return hold, untrack, nil
+}
+
+func (s *Server) runImageJob(w http.ResponseWriter, r *http.Request, job imageJob, release func()) {
+	admitReq := mediaBillingAdmitRequest{
+		AccountID: job.accountID, RequestID: job.mediaRequestID, Model: job.model.ID, Kind: "image",
+		Size: job.size, Quality: job.quality, Units: int64(job.n), Funding: "auto", KeyID: job.keyID,
+	}
+	hold, untrack, berr := s.admitMediaHold(r.Context(), admitReq)
+	if berr != nil {
 		writeError(w, berr.status, berr.typ, berr.code, berr.msg)
 		return
 	}
-	if strings.TrimSpace(hold.HoldID) == "" || hold.Status != "active" || hold.MaxUnits != int64(job.n) {
-		// Never run a job the coordinator did not hold for exactly.
-		if hold.HoldID != "" && hold.Status == "active" {
-			s.closeMediaJob(r.Context(), job, mediaBillingCloseRequest{HoldID: hold.HoldID, Outcome: "failed"})
-		}
-		writeError(w, http.StatusServiceUnavailable, "server_error", "media_billing_unavailable", "Image billing is temporarily unavailable; retry shortly")
-		return
-	}
+	defer untrack()
 
 	// An admitted generation always runs to completion, detached from the
 	// buyer's connection; a completed job is charged even if the buyer left

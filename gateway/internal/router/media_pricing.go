@@ -70,10 +70,16 @@ type mediaRateCardVideoRow struct {
 	CreditsPerSecond   int64  `json:"credits_per_second"`
 }
 
+type mediaRateCardAudio struct {
+	Unit           string `json:"unit"`
+	CreditsPerUnit int64  `json:"credits_per_unit"`
+}
+
 type mediaRateCardModel struct {
 	Kind   string                  `json:"kind"`
 	Images []mediaRateCardImageRow `json:"images,omitempty"`
 	Videos []mediaRateCardVideoRow `json:"videos,omitempty"`
+	Audio  *mediaRateCardAudio     `json:"audio,omitempty"`
 }
 
 // The buyer-host document repeats the coordinator's USD figures, computed
@@ -92,10 +98,17 @@ type publicMediaVideoRow struct {
 	USDPerSecond       float64 `json:"usd_per_second"`
 }
 
+type publicMediaAudio struct {
+	Unit           string  `json:"unit"`
+	CreditsPerUnit int64   `json:"credits_per_unit"`
+	USDPerUnit     float64 `json:"usd_per_unit"`
+}
+
 type publicMediaModel struct {
 	Kind   string                `json:"kind"`
 	Images []publicMediaImageRow `json:"images,omitempty"`
 	Videos []publicMediaVideoRow `json:"videos,omitempty"`
+	Audio  *publicMediaAudio     `json:"audio,omitempty"`
 }
 
 type publicMediaRateCardDoc struct {
@@ -113,6 +126,9 @@ func (p *mediaPricing) publicModel(e mediaRateCardModel) publicMediaModel {
 	}
 	for _, r := range e.Videos {
 		out.Videos = append(out.Videos, publicMediaVideoRow{Resolution: r.Resolution, MaxDurationSeconds: r.MaxDurationSeconds, CreditsPerSecond: r.CreditsPerSecond, USDPerSecond: p.mediaUSD(r.CreditsPerSecond)})
+	}
+	if a := e.Audio; a != nil {
+		out.Audio = &publicMediaAudio{Unit: a.Unit, CreditsPerUnit: a.CreditsPerUnit, USDPerUnit: p.mediaUSD(a.CreditsPerUnit)}
 	}
 	return out
 }
@@ -191,6 +207,9 @@ func validMediaRateCardEntry(id string, m mediaRateCardModel) bool {
 	}
 	seen := map[string]bool{}
 	switch m.Kind {
+	case config.AudioKindSpeech, config.AudioKindTranscription, config.AudioKindRealtime:
+		return len(m.Images) == 0 && len(m.Videos) == 0 && m.Audio != nil &&
+			m.Audio.Unit == audioUnit(m.Kind) && validMediaCredits(m.Audio.CreditsPerUnit)
 	case "image":
 		if len(m.Images) == 0 || len(m.Videos) != 0 {
 			return false
@@ -527,6 +546,34 @@ func (p *mediaPricing) videoPricing(m config.RouterBackendVideoModelConfig) map[
 	return out
 }
 
+// audioUnit is what one billed unit of a voice kind is.
+func audioUnit(kind string) string {
+	if kind == config.AudioKindSpeech {
+		return "character"
+	}
+	return "second"
+}
+
+// audioPricing builds the `pricing` object of a voice model, nil if unpriced.
+func (p *mediaPricing) audioPricing(m config.RouterBackendAudioModelConfig) map[string]any {
+	if p == nil {
+		return nil
+	}
+	e, ok := p.models[strings.ToLower(strings.TrimSpace(m.ID))]
+	if !ok || e.Kind != m.Kind || e.Audio == nil {
+		return nil
+	}
+	c := e.Audio.CreditsPerUnit
+	out := map[string]any{"currency": "usd", "unit": audioUnit(m.Kind)}
+	if m.Kind == config.AudioKindSpeech {
+		out["per_million_characters_usd"] = float64(c) * p.usdPerM
+	} else {
+		out["per_second_usd"] = p.mediaUSD(c)
+		out["per_minute_usd"] = math.Round(float64(c)*60*p.usdPerM) / 1e6
+	}
+	return out
+}
+
 // handlePublicMediaRateCard serves GET /v1/media-rate-card on the buyer
 // host: the coordinator rows of the media models this gateway routes, so a
 // row for a model that is not listed in /v1/models is never published.
@@ -561,6 +608,15 @@ func (s *Server) handlePublicMediaRateCard(w http.ResponseWriter, r *http.Reques
 			}
 			id := strings.ToLower(strings.TrimSpace(m.ID))
 			if e, ok := p.models[id]; ok && e.Kind == "video" {
+				models[id] = p.publicModel(e)
+			}
+		}
+		for _, m := range s.audioModels() {
+			if m.IsRestricted() {
+				continue
+			}
+			id := strings.ToLower(strings.TrimSpace(m.ID))
+			if e, ok := p.models[id]; ok && e.Kind == m.Kind {
 				models[id] = p.publicModel(e)
 			}
 		}

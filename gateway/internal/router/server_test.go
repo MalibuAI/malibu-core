@@ -7907,6 +7907,7 @@ var gatewayEmittedErrorCodes = []string{
 	"seller_withdraw_rate_limited", "seller_key_not_for_inference", "seller_fresh_signin_required", "seller_terms_ack_required",
 	"seller_credit_convert_requires_console_account", "seller_credit_convert_minimum_not_met", "seller_credit_convert_idempotency_conflict",
 	"media_billing_unavailable", "image_upstream_error", "image_upstream_timeout", "image_model_not_found",
+	"audio_upstream_error", "audio_upstream_timeout", "audio_model_not_found", "audio_request_rejected", "websocket_required",
 	"image_edits_unsupported", "image_url_delivery_unsupported", "image_request_rejected", "media_model_unpriced",
 	"media_billing_unsupported", "media_charge_unconfirmed", "crypto_funding_required", "content_policy_violation",
 	"video_store_unavailable", "video_upstream_error", "video_model_not_found", "video_not_found",

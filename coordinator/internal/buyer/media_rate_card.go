@@ -41,11 +41,20 @@ type mediaRateCardVideoRow struct {
 	USDPerSecond       float64 `json:"usd_per_second"`
 }
 
+// mediaRateCardAudio is the price of a voice model: speech per input
+// character, transcription and realtime per second.
+type mediaRateCardAudio struct {
+	Unit           string  `json:"unit"`
+	CreditsPerUnit int64   `json:"credits_per_unit"`
+	USDPerUnit     float64 `json:"usd_per_unit"`
+}
+
 type mediaRateCardModel struct {
 	Kind       string                  `json:"kind"`
 	CryptoOnly bool                    `json:"crypto_only,omitempty"`
 	Images     []mediaRateCardImageRow `json:"images,omitempty"`
 	Videos     []mediaRateCardVideoRow `json:"videos,omitempty"`
+	Audio      *mediaRateCardAudio     `json:"audio,omitempty"`
 }
 
 type mediaRateCardResponse struct {
@@ -110,6 +119,12 @@ func buildMediaRateCardResponse(card config.MediaRateCard, usdPerMillionCredits 
 				}
 				return m.Videos[i].MaxDurationSeconds < m.Videos[j].MaxDurationSeconds
 			})
+		case config.MediaKindSpeech, config.MediaKindTranscription, config.MediaKindRealtime:
+			unit := "second"
+			if e.Kind == config.MediaKindSpeech {
+				unit = "character"
+			}
+			m.Audio = &mediaRateCardAudio{Unit: unit, CreditsPerUnit: e.CreditsPerUnit, USDPerUnit: mediaCreditsUSD(e.CreditsPerUnit, usdPerMillionCredits)}
 		default:
 			continue
 		}

@@ -23,7 +23,7 @@ func annotateModelServingPrecision(body map[string]any) {
 		delete(entry, "quantization")
 		delete(entry, "quantizations")
 		delete(entry, "precision_source")
-		if mod, _ := entry["modality"].(string); mod == "image" || mod == "video" {
+		if mod, _ := entry["modality"].(string); isMediaModality(mod) {
 			continue
 		}
 		id, _ := entry["id"].(string)

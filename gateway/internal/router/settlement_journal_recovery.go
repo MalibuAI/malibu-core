@@ -130,6 +130,9 @@ func (s *Server) recoverSettlementJournalIn(ctx context.Context, j SettlementJou
 	scanGen := s.offlineAdmit.generation()
 	// Taken before the scan: see redriveRoutedOfflineAdmits.
 	inFlight := s.routedHoldsInFlightSnapshot()
+	// A job that ends during the scan writes its close record after its
+	// part was read; without this its admit record would refund a charge.
+	mediaInFlight := s.mediaJobsInFlightSnapshot()
 	scan, err := j.Scan()
 	if err != nil {
 		return SettlementJournalRecoverySummary{}, err
@@ -217,7 +220,8 @@ func (s *Server) recoverSettlementJournalIn(ctx context.Context, j SettlementJou
 			// A job still running in this process is never re-driven. A dead
 			// peer's journal (its lock held by the caller) and a fresh start
 			// have no live job to race.
-			if !startup && !peer && s.isMediaJobInFlight(rec.RequestID) {
+			_, wasInFlight := mediaInFlight[rec.RequestID]
+			if !startup && !peer && (wasInFlight || s.isMediaJobInFlight(rec.RequestID)) {
 				summary.Skipped++
 				continue
 			}

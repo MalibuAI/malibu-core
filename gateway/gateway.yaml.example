@@ -36,7 +36,8 @@ coordinator:
 # admin:
 #   # General /admin/* routes and the operator branch of buyer routes.
 #   operator_key: env:GATEWAY_ADMIN_KEY
-#   # Replication control: fence, unfence, demote-reset, standby promote.
+#   # Replication control: fence, unfence, demote-reset, standby promote,
+#   # and GET /admin/replication/status.
 #   replication_key: env:GATEWAY_REPLICATION_KEY
 #   # GET on the status and metrics routes (monitoring).
 #   read_key: env:GATEWAY_ADMIN_READ_KEY

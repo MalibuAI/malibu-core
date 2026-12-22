@@ -1,6 +1,6 @@
 # SPEC-007 — Internal Operator Protocol Explorer
 
-**Version:** 0.5.5
+**Version:** 0.5.6
 **Status:** Implemented & shipped — the coordinator `internal/explorer` package enforces this spec's read-only + typed-path MUSTs (served at `/admin/explorer/*`). Restored to the canonical `specs/` root on 2026-07-10 (corpus-hygiene pass) from `specs/design/spec-007/`, where the supporting design, operator-decision, and audit records remain.
 
 Dependency lines: depends on `specs/SPEC-002-coordinator.md`, `specs/SPEC-005-billing.md`, `specs/SPEC-006-buyer-api.md`, `specs/design/spec-007/SPEC-007-explorer-design.md`, and `specs/design/spec-007/SPEC-007-operator-decisions.md`.
@@ -12,6 +12,7 @@ settlement mutator. It is not a parallel analytics store.
 ## 1. Change log
 | Version | Date | Author | Summary |
 |---|---|---|---|
+| v0.5.6 | 2026-12-22 | docs | §3.12, §4 flow and the gateway explorer endpoint rules: gateway `/admin/explorer/*` is a general-class operator route of SPEC-006-R042. It takes the gateway's `admin.operator_key`, and `coordinator.operator_key` only while `admin.accept_legacy_operator_key` is `true`. No endpoint, field or coordinator-side rule changes. |
 | v0.5.5 | 2026-12-18 | docs+impl (#368) | Adds §5.16 `GET /admin/explorer/plans-usage`: an operator-only, read-only export without buyer identifiers of plan purchases (Unlimited `plan_fee_charges`, Starter–Max `plan_events`) and their routed usage by UTC day, model and `unlimited_applied`, for per-plan reporting. No change to existing endpoints. |
 | v0.5.4 | 2026-12-14 | docs+impl (#240) | Adds §5.15 `GET /admin/explorer/sales`: an operator-only, read-only direct-sales summary over the coordinator prepaid tables (credited top-ups by rail and UTC day, card refunds, new paying accounts, latest payments, top accounts, dispute totals, prepaid balance totals, charged usage by hour and model) with best-effort gateway buyer counts. The charged-usage scan is row-bounded and reports `spend_truncated`. No change to existing endpoints. |
 | v0.5.3 | 2026-11-16 | docs+impl (Related: #2338) | Multi-model providers (SPEC-002-R011): `pool.models_available` lists every warm-set entry's model, as the `/poolz` summary does, while the provider counts and slot totals stay per provider session. Each provider row in `/admin/explorer/providers` and the provider detail adds `warm_models`, one object per entry (primary first) with `model_id`, `primary`, `state`, `slots_total` and `slots_free`, empty when the provider reports no warm set. The new fields sit behind the same operator bearer as every explorer data route and carry the privacy tags of the neighbouring `model_id` and slot fields. |
@@ -88,10 +89,13 @@ Health view is the read-only snapshot of coordinator health, gateway health, poo
 ### 3.11 Operator bearer
 Operator bearer is the existing coordinator admin bearer used by `/admin/*`. The current coordinator code stores it as `auth.operator_key` in `coordinator/internal/config/config.go`. The current gateway configuration uses `coordinator.operator_key`, commonly loaded through `env:COORDINATOR_OPERATOR_KEY`, when it calls coordinator admin surfaces. SPEC-007 reuses the coordinator operator bearer for coordinator `/admin/explorer/*`.
 ### 3.12 Gateway explorer admin auth
-Gateway explorer admin auth is the existing gateway `/admin/*` authorization model. The
-gateway validates `Authorization: Bearer <coordinator.operator_key>` for
-`/admin/explorer/*` exactly as it does for the rest of the gateway admin surface. SPEC-007
-v0.2 introduces no distinct gateway-only explorer secret.
+Gateway explorer admin auth is the gateway `/admin/*` authorization model of
+SPEC-006-R042. `/admin/explorer/*` is a general-class operator route: the gateway
+accepts `Authorization: Bearer <admin.operator_key>`, and
+`Authorization: Bearer <coordinator.operator_key>` only while
+`admin.accept_legacy_operator_key` is `true`. SPEC-007 introduces no distinct
+gateway-only explorer secret. A deployment that sets the flag to `false` MUST first
+give the coordinator's explorer proxy a credential the gateway accepts on these routes.
 ### 3.13 Outer gate
 Outer gate means Cloudflare Access, Tailscale, or equivalent network-level access control in front of the coordinator admin origin. An outer gate MAY be used. An outer gate MUST NOT replace application bearer checks. An outer gate MUST NOT change the explorer endpoint contract.
 ### 3.14 Bounded window
@@ -128,7 +132,7 @@ operator browser
   -> coordinator /admin/explorer/* with Authorization: Bearer <operator bearer>
        -> local coordinator SQLite reads
        -> live coordinator pool reads
-       -> HTTPS proxy to gateway /admin/explorer/* with Authorization: Bearer <coordinator.operator_key>
+       -> HTTPS proxy to gateway /admin/explorer/* with Authorization: Bearer <gateway explorer admin auth, §3.12>
             -> gateway SQLite reads
 ```
 The operator browser MUST call only the coordinator origin. The operator browser MUST NOT call gateway admin endpoints directly. The coordinator MUST NOT proxy mutating gateway admin endpoints. The coordinator MUST NOT perform verb or query translation for pass-through gateway explorer proxy paths. **Exemption (§5.6):** the session-detail endpoint MAY translate its inbound `int_`-prefixed path-segment (coordinator-internal `request_id`) into the gateway-side composite key — `GET /admin/explorer/sessions/ext_<external_request_id>?account_id=<account_id>` — derived from the resolved `request_log` row. The typed `ext_` prefix is mandatory per §6.4 v0.5. This is the both-or-nothing safety contract required to avoid embedding wrong-account gateway data; the translation is a SPEC-007 requirement, not a verb/query-translation violation.
@@ -1399,8 +1403,8 @@ Error behavior:
 ### 6.1 Common gateway endpoint contract
 Gateway explorer endpoints live under `/admin/explorer/*` on the gateway. Gateway explorer endpoints are explorer-facing only. Gateway explorer endpoints are not part of the public buyer-facing surface in SPEC-006.
 Gateway explorer endpoints MUST require:
-- `Authorization: Bearer <coordinator.operator_key>`.
-Gateway explorer endpoints MUST be side-effect-free. Gateway explorer endpoints MUST be idempotent. Gateway explorer endpoints MUST support only `GET`. Gateway explorer endpoints MUST accept the same coordinator operator bearer as the rest of gateway `/admin/*`. Gateway explorer endpoints MUST NOT accept buyer API keys. Gateway explorer endpoints MUST NOT accept demo tokens. Gateway explorer endpoints MUST NOT be exposed through public CORS.
+- `Authorization: Bearer <key>`, where the key is one that §3.12 accepts.
+Gateway explorer endpoints MUST be side-effect-free. Gateway explorer endpoints MUST be idempotent. Gateway explorer endpoints MUST support only `GET`. Gateway explorer endpoints MUST accept the same keys as the other general-class gateway `/admin/*` routes (§3.12). Gateway explorer endpoints MUST NOT accept buyer API keys. Gateway explorer endpoints MUST NOT accept demo tokens. Gateway explorer endpoints MUST NOT be exposed through public CORS.
 Gateway explorer endpoint error envelope is:
 ```json
 {

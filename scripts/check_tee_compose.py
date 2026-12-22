@@ -403,7 +403,7 @@ DB_IMPORT_ENV = set(DB_IMPORT_OPTIONAL_ENV)
 # value cannot slip past a check that reads only part of a service. A
 # reviewed prod change updates the hash in the same PR:
 #   python3 scripts/check_tee_compose.py --print-expected prod-hash
-PROD_CANONICAL_SHA256 = "2b17192f8654f23bfeb394c4bb9c30f706733caf54819ab0aced1dd2da5376e9"
+PROD_CANONICAL_SHA256 = "79991d823887ddc64d8e2e24ff45b5ef9a4d9bc6a46cf59089478aa19d83b8c5"
 PROD_SEALED_ONLY_LINES = "features:\n  ehbp:\n    tee_sealed_only: true\n"
 PRELAUNCH_BEGIN = "cat >\"$malibu_tmp\" <<'MALIBU_SECCOMP_PROFILE_EOF' || malibu_fail \"write $malibu_tmp\"\n"
 PRELAUNCH_END = "\nMALIBU_SECCOMP_PROFILE_EOF\n"
@@ -2058,6 +2058,8 @@ def _parse_caddy_blocks(text: str) -> list[tuple[list[str], Any]]:
             continue
         tokens = line.split()
         if tokens[-1] == "{":
+            if len(tokens) == 1 and len(stack) > 1:
+                raise ValueError("a block needs a directive or matcher name before '{'")
             children: list[tuple[list[str], Any]] = []
             stack[-1].append((tokens[:-1], children))
             stack.append(children)
@@ -2103,6 +2105,9 @@ def _check_prod_route_block(label: str, body: list[tuple[list[str], Any]],
     used: list[str] = []
     default_handles = 0
     for tokens, children in body:
+        if not tokens:
+            errors.append(f"{label}: a block needs a directive or matcher name before '{{'")
+            continue
         head = tokens[0]
         if head.startswith("@"):
             lines = _matcher_lines(tokens, children)

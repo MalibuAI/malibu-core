@@ -20,17 +20,31 @@ const (
 	// adminScopeReplication covers replication control (fence, unfence,
 	// demote-reset): admin.replication_key.
 	adminScopeReplication
-	// adminScopeRead covers GET on the status and metrics routes:
-	// admin.read_key, admin.operator_key or admin.replication_key.
+	// adminScopeRead covers GET on the metrics routes: admin.read_key or
+	// admin.operator_key.
 	adminScopeRead
 	// adminScopeTickets labels the /admin/tickets* guard in the counters. Its
 	// operator arm takes the adminScopeOperator keys.
 	adminScopeTickets
+	// adminScopeCount is the number of counter classes; the scopes above it
+	// each have a counter, the ones below are counted under another class.
 	adminScopeCount
+	// adminScopeReplicationStatus covers GET /admin/replication/status: the
+	// adminScopeRead keys and admin.replication_key. Counted as
+	// adminScopeRead.
+	adminScopeReplicationStatus
 )
 
+// counted returns the scope whose counters a request of this scope uses.
+func (s adminScope) counted() adminScope {
+	if s == adminScopeReplicationStatus {
+		return adminScopeRead
+	}
+	return s
+}
+
 func (s adminScope) label() string {
-	switch s {
+	switch s.counted() {
 	case adminScopeOperator:
 		return "admin"
 	case adminScopeReplication:
@@ -43,12 +57,14 @@ func (s adminScope) label() string {
 	return "unknown"
 }
 
+// adminReplicationStatusPath is the one read route the replication key opens.
+const adminReplicationStatusPath = "/admin/replication/status"
+
 // adminReadPaths are the routes the read-only key opens, with GET or HEAD.
 var adminReadPaths = map[string]struct{}{
-	"/admin/replication/status":  {},
+	adminReplicationStatusPath:   {},
 	"/admin/signup-metrics":      {},
 	"/admin/signups/summary":     {},
-	"/admin/seller/analytics":    {},
 	"/admin/notifications/stats": {},
 	"/admin/metrics":             {},
 }
@@ -68,6 +84,9 @@ func adminScopeForRequest(r *http.Request) adminScope {
 		return adminScopeReplication
 	}
 	if _, ok := adminReadPaths[path]; ok && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
+		if path == adminReplicationStatusPath {
+			return adminScopeReplicationStatus
+		}
 		return adminScopeRead
 	}
 	return adminScopeOperator
@@ -87,6 +106,10 @@ func adminBearerMatch(headers http.Header, cfg *config.Config, scope adminScope)
 	case adminScopeRead:
 		read := operatorBearerAuthorized(headers, cfg.Admin.ReadKey)
 		operator := operatorBearerAuthorized(headers, cfg.Admin.OperatorKey)
+		scoped = read || operator
+	case adminScopeReplicationStatus:
+		read := operatorBearerAuthorized(headers, cfg.Admin.ReadKey)
+		operator := operatorBearerAuthorized(headers, cfg.Admin.OperatorKey)
 		replication := operatorBearerAuthorized(headers, cfg.Admin.ReplicationKey)
 		scoped = read || operator || replication
 	}
@@ -102,12 +125,14 @@ type adminAuthMetrics struct {
 }
 
 func (m *adminAuthMetrics) recordFailure(scope adminScope) {
+	scope = scope.counted()
 	if scope >= 0 && scope < adminScopeCount {
 		m.failures[scope].Add(1)
 	}
 }
 
 func (m *adminAuthMetrics) recordLegacy(scope adminScope) {
+	scope = scope.counted()
 	if scope >= 0 && scope < adminScopeCount {
 		m.legacy[scope].Add(1)
 	}
@@ -156,14 +181,12 @@ func (s *Server) replicationAuthorized(w http.ResponseWriter, r *http.Request) b
 	return s.adminAuthorized(w, r, adminScopeReplication)
 }
 
-// adminReadAuthorized guards the status and metrics routes. The read-only key
-// is accepted for GET and HEAD only; any other method needs the operator key.
+// adminReadAuthorized guards the status and metrics routes with the scope
+// adminScopeForRequest gives the request. The read-only key is accepted for
+// GET and HEAD on a listed path only; any other request needs the operator
+// key.
 func (s *Server) adminReadAuthorized(w http.ResponseWriter, r *http.Request) bool {
-	scope := adminScopeRead
-	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		scope = adminScopeOperator
-	}
-	return s.adminAuthorized(w, r, scope)
+	return s.adminAuthorized(w, r, adminScopeForRequest(r))
 }
 
 // operatorBearerPresent reports whether a buyer route's optional operator

@@ -85,9 +85,10 @@ func checkRequireExistingDB(dbPath string) error {
 	return nil
 }
 
-// operatorBearerAuthorized mirrors router's constant-time SHA-256 HMAC bearer
-// verification (rejecting duplicate headers and untrimmed empty keys); an
-// empty expected key never authorizes.
+// operatorBearerAuthorized compares the bearer in constant time, like the
+// router's check: both sides are hashed with SHA-256 and compared with
+// hmac.Equal. Unlike the router's, it also refuses a request that carries
+// more than one Authorization header. An empty expected key never authorizes.
 func operatorBearerAuthorized(h http.Header, expectedKey string) bool {
 	expected := strings.TrimSpace(expectedKey)
 	if expected == "" {

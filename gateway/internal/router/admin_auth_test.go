@@ -4,6 +4,10 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
 	"strings"
 	"testing"
 
@@ -35,6 +39,7 @@ func adminTestRoutes() map[string][]adminTestRoute {
 			{method: http.MethodGet, path: "/admin/router-backend/status"},
 			{method: http.MethodGet, path: "/admin/policy"},
 			{method: http.MethodGet, path: "/admin/seller/reports"},
+			{method: http.MethodGet, path: "/admin/seller/analytics"},
 			{method: http.MethodGet, path: "/admin/seller/denylist"},
 			{method: http.MethodGet, path: "/admin/explorer/health"},
 			{method: http.MethodPost, path: "/admin/metrics"},
@@ -57,13 +62,134 @@ func adminTestRoutes() map[string][]adminTestRoute {
 			{method: http.MethodPost, path: "/admin/replication/demote-reset", body: map[string]any{}},
 		},
 		"read": {
-			{method: http.MethodGet, path: "/admin/replication/status"},
 			{method: http.MethodGet, path: "/admin/signup-metrics"},
 			{method: http.MethodGet, path: "/admin/signups/summary"},
-			{method: http.MethodGet, path: "/admin/seller/analytics"},
 			{method: http.MethodGet, path: "/admin/notifications/stats"},
 			{method: http.MethodGet, path: "/admin/metrics"},
 		},
+		// The read routes that the replication key opens too.
+		"status": {
+			{method: http.MethodGet, path: "/admin/replication/status"},
+		},
+	}
+}
+
+// adminRegisteredPatterns lists every /admin pattern the package registers,
+// with the key class that opens it ("tickets" has its own guard). A pattern
+// registered without an entry here fails TestAdminRouteTableCoversRegistrations.
+var adminRegisteredPatterns = map[string]string{
+	"/admin/feedback-summary":         "admin",
+	"/admin/tickets":                  "tickets",
+	"/admin/tickets/":                 "tickets",
+	"/admin/demand-latency":           "admin",
+	"/admin/kill-switch":              "admin",
+	"/admin/buyer-hold":               "admin",
+	"/admin/replication/status":       "status",
+	"/admin/replication/fence":        "replication",
+	"/admin/replication/unfence":      "replication",
+	"/admin/replication/demote-reset": "replication",
+	"/admin/capacity-signal":          "admin",
+	"/admin/signup-metrics":           "read",
+	"/admin/signups/summary":          "read",
+	"/admin/notifications/stats":      "read",
+	"/admin/capacity-tier/evaluate":   "admin",
+	"/admin/settlement/reconcile":     "admin",
+	"/admin/settlement/release-holds": "admin",
+	"/admin/metrics":                  "read",
+	"/admin/router-backend/status":    "admin",
+	"/admin/router-backend/reload":    "admin",
+	"/admin/policy":                   "admin",
+	"/admin/policy/reload":            "admin",
+	"/admin/explorer/buyers":          "admin",
+	"/admin/explorer/buyers/":         "admin",
+	"/admin/explorer/sessions":        "admin",
+	"/admin/explorer/sessions/":       "admin",
+	"/admin/explorer/activity":        "admin",
+	"/admin/explorer/health":          "admin",
+	"/admin/seller/reports":           "admin",
+	"/admin/seller/analytics":         "admin",
+	"/admin/seller/denylist":          "admin",
+	"/admin/seller/denylist/remove":   "admin",
+}
+
+// TestAdminRouteTableCoversRegistrations reads the package source for /admin
+// route registrations and requires each one in adminRegisteredPatterns with
+// the class adminScopeForRequest gives it, so a new operator route cannot be
+// added without a stated key class.
+func TestAdminRouteTableCoversRegistrations(t *testing.T) {
+	files, err := filepath.Glob("*.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Any call that passes a string literal under /admin as its first
+	// argument: mux.Handle, mux.HandleFunc and local route helpers.
+	registration := regexp.MustCompile(`\b(?:Handle|HandleFunc|route)\(\s*"(/admin(?:/[^"]*)?)"`)
+	found := map[string]string{}
+	for _, name := range files {
+		if strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		src, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, m := range registration.FindAllStringSubmatch(string(src), -1) {
+			found[m[1]] = name
+		}
+	}
+	if len(found) == 0 {
+		t.Fatal("found no /admin route registration in the package source")
+	}
+	var missing []string
+	for pattern, file := range found {
+		if _, ok := adminRegisteredPatterns[pattern]; !ok {
+			missing = append(missing, pattern+" ("+file+")")
+		}
+	}
+	sort.Strings(missing)
+	if len(missing) > 0 {
+		t.Errorf("/admin routes registered without a key class in adminRegisteredPatterns: %s", strings.Join(missing, ", "))
+	}
+	for pattern := range adminRegisteredPatterns {
+		if _, ok := found[pattern]; !ok {
+			t.Errorf("adminRegisteredPatterns lists %s, which the package no longer registers", pattern)
+		}
+	}
+
+	wantScope := map[string]adminScope{
+		"admin":       adminScopeOperator,
+		"tickets":     adminScopeOperator,
+		"replication": adminScopeReplication,
+		"read":        adminScopeRead,
+		"status":      adminScopeReplicationStatus,
+	}
+	for pattern, class := range adminRegisteredPatterns {
+		want, ok := wantScope[class]
+		if !ok {
+			t.Errorf("%s has unknown class %q", pattern, class)
+			continue
+		}
+		path := pattern
+		if strings.HasSuffix(path, "/") {
+			path += "item"
+		}
+		if got := adminScopeForRequest(httptest.NewRequest(http.MethodGet, path, nil)); got != want {
+			t.Errorf("GET %s: adminScopeForRequest gives a different key class than the %q listed for %s", path, class, pattern)
+		}
+	}
+	// Each route the behaviour tests call is a registered one of that class.
+	for class, routes := range adminTestRoutes() {
+		for _, route := range routes {
+			listed, ok := adminRegisteredPatterns[route.path]
+			if !ok {
+				t.Errorf("adminTestRoutes calls %s, which is not in adminRegisteredPatterns", route.path)
+				continue
+			}
+			// A read route called with another method needs the admin key.
+			if listed != class && !(class == "admin" && route.method != http.MethodGet && (listed == "read" || listed == "status")) {
+				t.Errorf("adminTestRoutes lists %s %s as %q, adminRegisteredPatterns as %q", route.method, route.path, class, listed)
+			}
+		}
 	}
 }
 
@@ -108,10 +234,10 @@ func TestAdminKeyScopes(t *testing.T) {
 				// opens lists the route classes the key is accepted on.
 				opens map[string]bool
 			}{
-				{"admin key", adminTestOperatorKey, map[string]bool{"admin": true, "read": true}},
-				{"replication key", adminTestReplicationKey, map[string]bool{"replication": true, "read": true}},
-				{"read key", adminTestReadKey, map[string]bool{"read": true}},
-				{"coordinator key", cfg.Coordinator.OperatorKey, map[string]bool{"admin": mode.legacyOpens, "replication": mode.legacyOpens, "read": mode.legacyOpens}},
+				{"admin key", adminTestOperatorKey, map[string]bool{"admin": true, "read": true, "status": true}},
+				{"replication key", adminTestReplicationKey, map[string]bool{"replication": true, "status": true}},
+				{"read key", adminTestReadKey, map[string]bool{"read": true, "status": true}},
+				{"coordinator key", cfg.Coordinator.OperatorKey, map[string]bool{"admin": mode.legacyOpens, "replication": mode.legacyOpens, "read": mode.legacyOpens, "status": mode.legacyOpens}},
 				{"service token", cfg.Coordinator.ServiceToken, map[string]bool{}},
 				{"unknown key", "not-a-configured-key-0123456789abcdef012345", map[string]bool{}},
 				{"no key", "", map[string]bool{}},
@@ -249,6 +375,9 @@ func TestAdminAuthCounters(t *testing.T) {
 		{"admin", adminTestRoute{method: http.MethodPost, path: "/admin/kill-switch"}, adminTestReplicationKey},
 		{"replication", adminTestRoute{method: http.MethodPost, path: "/admin/replication/fence"}, adminTestOperatorKey},
 		{"read", adminTestRoute{method: http.MethodGet, path: "/admin/signup-metrics"}, "wrong"},
+		{"read", adminTestRoute{method: http.MethodGet, path: "/admin/signup-metrics"}, adminTestReplicationKey},
+		{"read", adminTestRoute{method: http.MethodGet, path: "/admin/replication/status"}, "wrong"},
+		{"admin", adminTestRoute{method: http.MethodGet, path: "/admin/seller/analytics"}, adminTestReadKey},
 		{"tickets", adminTestRoute{method: http.MethodGet, path: "/admin/tickets"}, adminTestReadKey},
 	} {
 		if code := adminTestCall(t, h, call.route, call.token); code != http.StatusUnauthorized {
@@ -325,12 +454,12 @@ func TestAdminScopeForRequest(t *testing.T) {
 		{http.MethodPost, "/admin/replication/unfence", adminScopeReplication},
 		{http.MethodPost, "/admin/replication/demote-reset", adminScopeReplication},
 		{http.MethodGet, "/admin/replication/fence", adminScopeReplication},
-		{http.MethodGet, "/admin/replication/status", adminScopeRead},
-		{http.MethodHead, "/admin/replication/status", adminScopeRead},
+		{http.MethodGet, "/admin/replication/status", adminScopeReplicationStatus},
+		{http.MethodHead, "/admin/replication/status", adminScopeReplicationStatus},
 		{http.MethodPost, "/admin/replication/status", adminScopeOperator},
 		{http.MethodGet, "/admin/signup-metrics", adminScopeRead},
 		{http.MethodGet, "/admin/signups/summary", adminScopeRead},
-		{http.MethodGet, "/admin/seller/analytics", adminScopeRead},
+		{http.MethodGet, "/admin/seller/analytics", adminScopeOperator},
 		{http.MethodGet, "/admin/notifications/stats", adminScopeRead},
 		{http.MethodGet, "/admin/metrics", adminScopeRead},
 		{http.MethodGet, "/admin/seller/denylist", adminScopeOperator},
@@ -375,7 +504,11 @@ func TestAdminBearerMatch(t *testing.T) {
 		{"operator key, read scope", adminTestOperatorKey, adminScopeRead, true, false},
 		{"replication key, replication scope", adminTestReplicationKey, adminScopeReplication, true, false},
 		{"replication key, operator scope", adminTestReplicationKey, adminScopeOperator, false, false},
-		{"replication key, read scope", adminTestReplicationKey, adminScopeRead, true, false},
+		{"replication key, read scope", adminTestReplicationKey, adminScopeRead, false, false},
+		{"replication key, replication status scope", adminTestReplicationKey, adminScopeReplicationStatus, true, false},
+		{"read key, replication status scope", adminTestReadKey, adminScopeReplicationStatus, true, false},
+		{"operator key, replication status scope", adminTestOperatorKey, adminScopeReplicationStatus, true, false},
+		{"legacy key, replication status scope", "coordinator-operator-key", adminScopeReplicationStatus, true, true},
 		{"read key, read scope", adminTestReadKey, adminScopeRead, true, false},
 		{"read key, operator scope", adminTestReadKey, adminScopeOperator, false, false},
 		{"read key, replication scope", adminTestReadKey, adminScopeReplication, false, false},
@@ -392,7 +525,7 @@ func TestAdminBearerMatch(t *testing.T) {
 	}
 
 	cfg.Admin.AcceptLegacyOperatorKey = &off
-	for _, scope := range []adminScope{adminScopeOperator, adminScopeReplication, adminScopeRead, adminScopeTickets} {
+	for _, scope := range []adminScope{adminScopeOperator, adminScopeReplication, adminScopeRead, adminScopeTickets, adminScopeReplicationStatus} {
 		if ok, legacy := adminBearerMatch(bearer("coordinator-operator-key"), &cfg, scope); ok || legacy {
 			t.Errorf("legacy key with the flag off on %s scope: ok=%v legacy=%v, want refused", scope.label(), ok, legacy)
 		}
@@ -401,7 +534,7 @@ func TestAdminBearerMatch(t *testing.T) {
 	// An unset scoped key never authorizes, with or without a bearer.
 	empty := config.Config{}
 	empty.Admin.AcceptLegacyOperatorKey = &off
-	for _, scope := range []adminScope{adminScopeOperator, adminScopeReplication, adminScopeRead, adminScopeTickets} {
+	for _, scope := range []adminScope{adminScopeOperator, adminScopeReplication, adminScopeRead, adminScopeTickets, adminScopeReplicationStatus} {
 		for _, token := range []string{"", "anything"} {
 			if ok, _ := adminBearerMatch(bearer(token), &empty, scope); ok {
 				t.Errorf("unset keys authorized %q on %s scope", token, scope.label())

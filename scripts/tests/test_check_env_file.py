@@ -78,6 +78,33 @@ class CheckEnvFileTest(unittest.TestCase):
                          ["GATEWAY_ADMIN_KEY: must differ from COORDINATOR_OPERATOR_KEY"])
         self.assertFalse(any("c" * 32 in e for e in errs_for(GATEWAY_ADMIN_KEY="c" * 32)))
 
+    def test_operator_keys_differ_from_service_and_support_tokens(self):
+        scoped = ("GATEWAY_ADMIN_KEY", "GATEWAY_REPLICATION_KEY", "GATEWAY_ADMIN_READ_KEY")
+        others = ("COORDINATOR_OPERATOR_KEY", "COORDINATOR_SERVICE_TOKEN", "MALIBU_SUPPORT_AGENT_TOKEN",
+                  "MALIBU_SUPPORT_APPROVER_TOKEN")
+        compose = "".join(f"{n}: ${{{n}:?required}}\n" for n in (*others, *scoped))
+        vals = {n: f"{i:02d}" * 16 for i, n in enumerate((*others, *scoped))}
+
+        def errs_for(**over):
+            merged = {**vals, **over}
+            return mod.check(compose, "".join(f"{k}={v}\n" for k, v in merged.items()))[1]
+
+        self.assertEqual(errs_for(), [])
+        for key in scoped:
+            for other in others:
+                self.assertEqual(errs_for(**{key: vals[other]}), [f"{key}: must differ from {other}"], (key, other))
+        # Pairs the gateway does not compare for the scoped keys stay out of this check.
+        self.assertEqual(errs_for(MALIBU_SUPPORT_AGENT_TOKEN=vals["COORDINATOR_OPERATOR_KEY"]), [])
+
+    def test_min_bytes_counts_the_unquoted_value(self):
+        for name in ("GATEWAY_ADMIN_KEY", "MALIBU_SUPPORT_APPROVER_TOKEN"):
+            compose = f"a: ${{{name}:?required}}\n"
+            for quote in ('"', "'"):
+                _, errs = mod.check(compose, f"{name}={quote}{'k' * 30}{quote}\n")
+                self.assertEqual(errs, [f"{name}: shorter than 32 bytes"], (name, quote))
+                _, errs = mod.check(compose, f"{name}={quote}{'k' * 32}{quote}\n")
+                self.assertEqual(errs, [], (name, quote))
+
     def test_rejects_forbidden_peer_seed_envs(self):
         for bad in ("MACPROVIDER_GATEWAY_PEER_KEY_SEED", "MACPROVIDER_GATEWAY_PEER_KEY_SEED_PREVIOUS"):
             _, errs = mod.check("a: ${FOO:?required}\n", f"FOO=1\n{bad}=" + "07" * 32 + "\n")

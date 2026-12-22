@@ -281,10 +281,11 @@ x-malibu-templates:
     # Operator keys, one per scope (SPEC-006-R042), from the encrypted env
     # (required on the gateway service below). operator_key opens the
     # general /admin/* routes; replication_key opens fence, unfence,
-    # demote-reset and standby promote; read_key opens GET on the status and
-    # metrics routes. Each holds at least 32 bytes and all differ from each
-    # other and from coordinator.operator_key, or the gateway refuses to
-    # start. While accept_legacy_operator_key is true the gateway also
+    # demote-reset and standby promote, and GET /admin/replication/status;
+    # read_key opens GET on the status and metrics routes. Each holds at
+    # least 32 bytes and all differ from each other and from
+    # coordinator.operator_key, or the gateway refuses to start. While
+    # accept_legacy_operator_key is true the gateway also
     # accepts coordinator.operator_key on these routes; with false it is
     # only the credential the gateway presents to the coordinator. A gateway
     # image without this block ignores it.

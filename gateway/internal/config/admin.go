@@ -13,7 +13,8 @@ type AdminConfig struct {
 	// branches of buyer routes. Normally env:GATEWAY_ADMIN_KEY.
 	OperatorKey string `yaml:"operator_key"`
 	// ReplicationKey authorizes replication control only: fence, unfence,
-	// demote-reset and standby promote. Normally env:GATEWAY_REPLICATION_KEY.
+	// demote-reset and standby promote, and the replication status read.
+	// Normally env:GATEWAY_REPLICATION_KEY.
 	ReplicationKey string `yaml:"replication_key"`
 	// ReadKey authorizes GET on the status and metrics routes only.
 	// Normally env:GATEWAY_ADMIN_READ_KEY.

@@ -728,8 +728,9 @@ func (s *Server) Handler() http.Handler {
 }
 
 // handleAdminMetrics serves the full /metrics output, internal series
-// included, to an operator key of the read scope only. Deployments whose edge proxy does
-// not route /metrics but forwards /admin/* can scrape it here.
+// included, to an operator key of the read scope only. A deployment whose
+// edge proxy does not route /metrics can scrape it here, on an origin of
+// that proxy that forwards /admin/metrics.
 func (s *Server) handleAdminMetrics(w http.ResponseWriter, r *http.Request) {
 	// Authorize first, so a caller without an operator key gets 401
 	// whatever the method.

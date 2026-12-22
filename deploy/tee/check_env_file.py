@@ -21,14 +21,20 @@ MIN_BYTES = {
     "GATEWAY_REPLICATION_KEY": 32,
     "GATEWAY_ADMIN_READ_KEY": 32,
 }
-# The gateway refuses to start when two of these hold the same value: each
-# operator key has its own scope and none may equal the key the gateway
-# presents to the coordinator.
-DISTINCT_VALUES = (
-    "COORDINATOR_OPERATOR_KEY",
+# The gateway refuses to start when a scoped operator key equals another
+# scoped key or one of the other credentials below (the same pairs as
+# gateway/internal/config/admin.go). Pairs among the other credentials are
+# not compared here.
+SCOPED_KEYS = (
     "GATEWAY_ADMIN_KEY",
     "GATEWAY_REPLICATION_KEY",
     "GATEWAY_ADMIN_READ_KEY",
+)
+OTHER_CREDENTIALS = (
+    "COORDINATOR_OPERATOR_KEY",
+    "COORDINATOR_SERVICE_TOKEN",
+    "MALIBU_SUPPORT_AGENT_TOKEN",
+    "MALIBU_SUPPORT_APPROVER_TOKEN",
 )
 HTTPS_ONLY = ("MALIBU_SUPPORT_WEBHOOK_URL",)
 # In TEE deployments, the peer replication seed is derived in-enclave by
@@ -91,7 +97,7 @@ def check(compose_text, env_text):
         if not val.strip():
             errors.append(f"{name}: missing or empty")
             continue
-        if name in MIN_BYTES and len(val.strip().encode()) < MIN_BYTES[name]:
+        if name in MIN_BYTES and len(_unquoted(val).encode()) < MIN_BYTES[name]:
             errors.append(f"{name}: shorter than {MIN_BYTES[name]} bytes")
         if name in HTTPS_ONLY:
             u = urlsplit(val.strip())
@@ -101,14 +107,13 @@ def check(compose_text, env_text):
                 # Catches template placeholders such as <worker-url>; DNS names, IP literals still pass.
                 errors.append(f"{name}: host has characters outside DNS/IP form (placeholder left in?)")
     seen = {}
-    for name in DISTINCT_VALUES:
+    for name in OTHER_CREDENTIALS + SCOPED_KEYS:
         val = _unquoted(env.get(name, ""))
         if name not in required or not val:
             continue
-        if val in seen:
+        if name in SCOPED_KEYS and val in seen:
             errors.append(f"{name}: must differ from {seen[val]}")
-        else:
-            seen[val] = name
+        seen.setdefault(val, name)
     return required, errors
 
 

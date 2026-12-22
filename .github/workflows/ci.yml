@@ -653,7 +653,7 @@ jobs:
   tee-compose-check:
     name: tee staging compose allowlist check
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -673,13 +673,27 @@ jobs:
       - name: Check deploy/tee compose, phala.toml, pre-launch.sh and README
         run: python3 scripts/check_tee_compose.py
 
+      # The checker above reads the Caddyfile templates as text; this hands
+      # the rendered prod and standby files to the Caddy image the compose pins.
+      - name: Parse the rendered Caddyfiles with the pinned Caddy image
+        run: python3 scripts/check_tee_caddyfile.py --require-docker
+
       - name: Checker mutation tests, image-inputs id, app_compose verifier, PR classifier
         run: |
           PYTHONDONTWRITEBYTECODE=1 python3 -m unittest -v \
             scripts.tests.test_check_tee_compose \
+            scripts.tests.test_check_tee_caddyfile \
             scripts.tests.test_tee_image_inputs \
             scripts.tests.test_verify_app_compose \
             scripts.tests.test_classify_pr_changes
+
+      # bash, curl, git and python only; the HTTP servers and the phala and ssh
+      # commands are stubs.
+      - name: Env-file check and roll-script tests
+        run: |
+          PYTHONDONTWRITEBYTECODE=1 python3 -m unittest -v \
+            scripts.tests.test_check_env_file \
+            scripts.tests.test_gateway_roll
 
   tee-images:
     name: tee images (build + ZDR gate + determinism; pinned-image check when the compose changes)

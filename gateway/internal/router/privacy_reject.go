@@ -58,8 +58,9 @@ func (m *privacyRejectMetrics) prometheus() string {
 }
 
 // privacyMetricsAllowed limits the SPEC-049-R030 privacy reject counters on
-// /metrics to a direct loopback scraper or an operator key of the read scope. A request
-// relayed by a proxy (forwarding headers present) is not loopback.
+// /metrics to a direct loopback scraper or an operator key of the read
+// scope. A request relayed by a proxy (forwarding headers present) is not
+// loopback.
 func (s *Server) privacyMetricsAllowed(r *http.Request) bool {
 	if ok, _ := adminBearerMatch(r.Header, &s.cfg, adminScopeRead); ok {
 		return true

@@ -8,10 +8,13 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/netip"
 	"strings"
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/augstar/macprovider-coordinator/internal/webhook"
 )
 
 const adConversionsSchemaSQL = `
@@ -37,6 +40,7 @@ CREATE TABLE IF NOT EXISTS ad_checkout_attributions (
     marketing_consent INTEGER NOT NULL DEFAULT 0 CHECK(marketing_consent IN (0, 1)),
     email_sha256 TEXT NOT NULL DEFAULT '',
     user_agent TEXT NOT NULL DEFAULT '',
+    client_ip TEXT NOT NULL DEFAULT '',
     created_at_utc TEXT NOT NULL,
     updated_at_utc TEXT NOT NULL
 );
@@ -119,6 +123,7 @@ type AdCheckoutAttribution struct {
 	ConsentExplicit bool
 	EmailSHA256     string
 	UserAgent       string
+	ClientIP        string
 	CreatedAtUTC    string
 	UpdatedAtUTC    string
 }
@@ -200,6 +205,20 @@ func sanitizeUserAgent(raw string, maxLen int) string {
 	return strings.TrimSpace(b.String())
 }
 
+// sanitizeClientIP accepts only canonical, globally routable IPv4/IPv6
+// literals (unmapping IPv4-mapped IPv6 and rejecting IPv6 zone suffixes).
+func sanitizeClientIP(raw string) string {
+	addr, err := netip.ParseAddr(strings.TrimSpace(raw))
+	if err != nil || addr.Zone() != "" {
+		return ""
+	}
+	addr = addr.Unmap()
+	if !webhook.PublicAddr(addr) {
+		return ""
+	}
+	return addr.String()
+}
+
 func sanitizeClickID(raw string, maxLen int) string {
 	if raw == "" || maxLen <= 0 {
 		return ""
@@ -261,6 +280,7 @@ func SanitizeAdAttribution(in AdCheckoutAttribution) AdCheckoutAttribution {
 	out.FBC = sanitizeClickID(in.FBC, adAttrMaxParamLen)
 	out.LandingPath = sanitizeLandingPath(in.LandingPath, adAttrMaxPathLen)
 	out.UserAgent = sanitizeUserAgent(in.UserAgent, adAttrMaxUALen)
+	out.ClientIP = sanitizeClientIP(in.ClientIP)
 	out.EmailSHA256 = strings.ToLower(strings.TrimSpace(in.EmailSHA256))
 	if !isLowerHex64Digest(out.EmailSHA256) {
 		out.EmailSHA256 = ""
@@ -288,6 +308,7 @@ func SanitizeAdAttribution(in AdCheckoutAttribution) AdCheckoutAttribution {
 		out.ClickedAtMs = 0
 		out.EmailSHA256 = ""
 		out.UserAgent = ""
+		out.ClientIP = ""
 	}
 	return out
 }
@@ -309,38 +330,44 @@ func (s *Store) ensureAdConversionTables(ctx context.Context) error {
 
 func (s *Store) ensureAdConversionColumns(ctx context.Context) error {
 	return s.withImmediateTx(ctx, func(conn *sql.Conn) error {
-		rows, err := conn.QueryContext(ctx, `PRAGMA table_info(ad_conversion_outbox)`)
-		if err != nil {
-			return err
-		}
-		var exists bool
-		for rows.Next() {
-			var cid int
-			var name, colType string
-			var notNull int
-			var dflt sql.NullString
-			var pk int
-			if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+		ensureCol := func(table, column, ddl string) error {
+			rows, err := conn.QueryContext(ctx, `PRAGMA table_info(`+table+`)`)
+			if err != nil {
+				return err
+			}
+			var exists bool
+			for rows.Next() {
+				var cid int
+				var name, colType string
+				var notNull int
+				var dflt sql.NullString
+				var pk int
+				if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+					_ = rows.Close()
+					return err
+				}
+				if name == column {
+					exists = true
+					break
+				}
+			}
+			if err := rows.Err(); err != nil {
 				_ = rows.Close()
 				return err
 			}
-			if name == "lease_token" {
-				exists = true
-				break
+			if err := rows.Close(); err != nil {
+				return err
 			}
-		}
-		if err := rows.Err(); err != nil {
-			_ = rows.Close()
+			if exists {
+				return nil
+			}
+			_, err = conn.ExecContext(ctx, ddl)
 			return err
 		}
-		if err := rows.Close(); err != nil {
+		if err := ensureCol("ad_conversion_outbox", "lease_token", `ALTER TABLE ad_conversion_outbox ADD COLUMN lease_token TEXT NOT NULL DEFAULT ''`); err != nil {
 			return err
 		}
-		if exists {
-			return nil
-		}
-		_, err = conn.ExecContext(ctx, `ALTER TABLE ad_conversion_outbox ADD COLUMN lease_token TEXT NOT NULL DEFAULT ''`)
-		return err
+		return ensureCol("ad_checkout_attributions", "client_ip", `ALTER TABLE ad_checkout_attributions ADD COLUMN client_ip TEXT NOT NULL DEFAULT ''`)
 	})
 }
 
@@ -375,13 +402,13 @@ INSERT OR IGNORE INTO ad_checkout_attributions (
     checkout_session_id, account_id, stripe_subscription_id,
     utm_source, utm_medium, utm_campaign, utm_content, utm_term,
     gclid, wbraid, gbraid, fbclid, rdt_cid, twclid, fbp, fbc,
-    landing_path, clicked_at_ms, marketing_consent, email_sha256, user_agent,
+    landing_path, clicked_at_ms, marketing_consent, email_sha256, user_agent, client_ip,
     created_at_utc, updated_at_utc
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			rec.CheckoutSessionID, rec.AccountID, rec.StripeSubscriptionID,
 			rec.UTMSource, rec.UTMMedium, rec.UTMCampaign, rec.UTMContent, rec.UTMTerm,
 			rec.GCLID, rec.WBRAID, rec.GBRAID, rec.FBCLID, rec.RdtCID, rec.TwCLID, rec.FBP, rec.FBC,
-			rec.LandingPath, rec.ClickedAtMs, consent, rec.EmailSHA256, rec.UserAgent,
+			rec.LandingPath, rec.ClickedAtMs, consent, rec.EmailSHA256, rec.UserAgent, rec.ClientIP,
 			ts, ts,
 		)
 		return err
@@ -394,13 +421,13 @@ INSERT INTO ad_checkout_attributions (
     checkout_session_id, account_id, stripe_subscription_id,
     utm_source, utm_medium, utm_campaign, utm_content, utm_term,
     gclid, wbraid, gbraid, fbclid, rdt_cid, twclid, fbp, fbc,
-    landing_path, clicked_at_ms, marketing_consent, email_sha256, user_agent,
+    landing_path, clicked_at_ms, marketing_consent, email_sha256, user_agent, client_ip,
     created_at_utc, updated_at_utc
-) VALUES (?, ?, ?, '', '', '', '', '', '', '', '', '', '', '', '', '', '', 0, 0, '', '', ?, ?)
+) VALUES (?, ?, ?, '', '', '', '', '', '', '', '', '', '', '', '', '', '', 0, 0, '', '', '', ?, ?)
 ON CONFLICT(checkout_session_id) DO UPDATE SET
     utm_source = '', utm_medium = '', utm_campaign = '', utm_content = '', utm_term = '',
     gclid = '', wbraid = '', gbraid = '', fbclid = '', rdt_cid = '', twclid = '', fbp = '', fbc = '',
-    landing_path = '', clicked_at_ms = 0, marketing_consent = 0, email_sha256 = '', user_agent = '',
+    landing_path = '', clicked_at_ms = 0, marketing_consent = 0, email_sha256 = '', user_agent = '', client_ip = '',
     updated_at_utc = excluded.updated_at_utc
 WHERE ad_checkout_attributions.account_id = excluded.account_id
   AND excluded.updated_at_utc >= ad_checkout_attributions.updated_at_utc`,
@@ -413,9 +440,9 @@ INSERT INTO ad_checkout_attributions (
     checkout_session_id, account_id, stripe_subscription_id,
     utm_source, utm_medium, utm_campaign, utm_content, utm_term,
     gclid, wbraid, gbraid, fbclid, rdt_cid, twclid, fbp, fbc,
-    landing_path, clicked_at_ms, marketing_consent, email_sha256, user_agent,
+    landing_path, clicked_at_ms, marketing_consent, email_sha256, user_agent, client_ip,
     created_at_utc, updated_at_utc
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)
 ON CONFLICT(checkout_session_id) DO UPDATE SET
     stripe_subscription_id = CASE WHEN ad_checkout_attributions.stripe_subscription_id = '' AND excluded.stripe_subscription_id <> '' THEN excluded.stripe_subscription_id ELSE ad_checkout_attributions.stripe_subscription_id END,
     utm_source = CASE WHEN excluded.utm_source <> '' THEN excluded.utm_source ELSE ad_checkout_attributions.utm_source END,
@@ -436,6 +463,7 @@ ON CONFLICT(checkout_session_id) DO UPDATE SET
     marketing_consent = 1,
     email_sha256 = CASE WHEN excluded.email_sha256 <> '' THEN excluded.email_sha256 ELSE ad_checkout_attributions.email_sha256 END,
     user_agent = CASE WHEN excluded.user_agent <> '' THEN excluded.user_agent ELSE ad_checkout_attributions.user_agent END,
+    client_ip = CASE WHEN excluded.client_ip <> '' THEN excluded.client_ip ELSE ad_checkout_attributions.client_ip END,
     updated_at_utc = excluded.updated_at_utc
 WHERE ad_checkout_attributions.account_id = excluded.account_id
   AND ad_checkout_attributions.stripe_subscription_id = ''
@@ -443,7 +471,7 @@ WHERE ad_checkout_attributions.account_id = excluded.account_id
 		rec.CheckoutSessionID, rec.AccountID, rec.StripeSubscriptionID,
 		rec.UTMSource, rec.UTMMedium, rec.UTMCampaign, rec.UTMContent, rec.UTMTerm,
 		rec.GCLID, rec.WBRAID, rec.GBRAID, rec.FBCLID, rec.RdtCID, rec.TwCLID, rec.FBP, rec.FBC,
-		rec.LandingPath, rec.ClickedAtMs, rec.EmailSHA256, rec.UserAgent,
+		rec.LandingPath, rec.ClickedAtMs, rec.EmailSHA256, rec.UserAgent, rec.ClientIP,
 		ts, ts,
 	)
 	return err
@@ -491,7 +519,7 @@ const adAttrSelectCols = `
     checkout_session_id, account_id, stripe_subscription_id,
     utm_source, utm_medium, utm_campaign, utm_content, utm_term,
     gclid, wbraid, gbraid, fbclid, rdt_cid, twclid, fbp, fbc,
-    landing_path, clicked_at_ms, marketing_consent, email_sha256, user_agent,
+    landing_path, clicked_at_ms, marketing_consent, email_sha256, user_agent, client_ip,
     created_at_utc, updated_at_utc`
 
 func scanAdCheckoutAttribution(row interface{ Scan(...any) error }) (AdCheckoutAttribution, error) {
@@ -501,7 +529,7 @@ func scanAdCheckoutAttribution(row interface{ Scan(...any) error }) (AdCheckoutA
 		&out.CheckoutSessionID, &out.AccountID, &out.StripeSubscriptionID,
 		&out.UTMSource, &out.UTMMedium, &out.UTMCampaign, &out.UTMContent, &out.UTMTerm,
 		&out.GCLID, &out.WBRAID, &out.GBRAID, &out.FBCLID, &out.RdtCID, &out.TwCLID, &out.FBP, &out.FBC,
-		&out.LandingPath, &out.ClickedAtMs, &consent, &out.EmailSHA256, &out.UserAgent,
+		&out.LandingPath, &out.ClickedAtMs, &consent, &out.EmailSHA256, &out.UserAgent, &out.ClientIP,
 		&out.CreatedAtUTC, &out.UpdatedAtUTC,
 	)
 	if err != nil {

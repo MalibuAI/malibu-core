@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // stripeUnlimitedAPIVersion pins the Stripe API version of every Unlimited
@@ -184,20 +185,24 @@ func (c *stripeAPIClient) RetrieveCoupon(ctx context.Context, id string) (stripe
 }
 
 type stripeInvoice struct {
-	ID                   string `json:"id"`
-	Status               string `json:"status"`
-	Customer             string `json:"customer"`
-	Subscription         string `json:"subscription"`
-	PaymentIntent        string `json:"payment_intent"`
-	BillingReason        string `json:"billing_reason"`
-	Currency             string `json:"currency"`
-	Subtotal             int64  `json:"subtotal"`
-	AmountPaid           int64  `json:"amount_paid"`
-	AmountDue            int64  `json:"amount_due"`
-	AttemptCount         int    `json:"attempt_count"`
-	AutoAdvance          bool   `json:"auto_advance"`
-	CollectionMethod     string `json:"collection_method"`
-	Paid                 bool   `json:"paid"`
+	ID                string `json:"id"`
+	Status            string `json:"status"`
+	Customer          string `json:"customer"`
+	Subscription      string `json:"subscription"`
+	PaymentIntent     string `json:"payment_intent"`
+	BillingReason     string `json:"billing_reason"`
+	Currency          string `json:"currency"`
+	Subtotal          int64  `json:"subtotal"`
+	AmountPaid        int64  `json:"amount_paid"`
+	AmountDue         int64  `json:"amount_due"`
+	AttemptCount      int    `json:"attempt_count"`
+	AutoAdvance       bool   `json:"auto_advance"`
+	CollectionMethod  string `json:"collection_method"`
+	Paid              bool   `json:"paid"`
+	Created           int64  `json:"created"`
+	StatusTransitions struct {
+		PaidAt int64 `json:"paid_at"`
+	} `json:"status_transitions"`
 	TotalDiscountAmounts []struct {
 		Amount int64 `json:"amount"`
 	} `json:"total_discount_amounts"`
@@ -221,6 +226,19 @@ func (inv stripeInvoice) discountCents() int64 {
 		}
 	}
 	return total
+}
+
+func (inv stripeInvoice) paidAtTime(fallback time.Time) time.Time {
+	if inv.StatusTransitions.PaidAt > 0 {
+		return time.Unix(inv.StatusTransitions.PaidAt, 0).UTC()
+	}
+	if inv.Created > 0 {
+		return time.Unix(inv.Created, 0).UTC()
+	}
+	if !fallback.IsZero() {
+		return fallback.UTC()
+	}
+	return time.Now().UTC()
 }
 
 func (inv stripeInvoice) discountCouponID() string {

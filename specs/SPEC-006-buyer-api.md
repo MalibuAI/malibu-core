@@ -1,7 +1,9 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.168 (2026-12-22, OAuth `is_new_account` and Unlimited checkout attribution passthrough)
+**Version:** 0.9.169 (2026-12-22, Unlimited checkout buyer IP forwarding for consent-gated ad attribution)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.54, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.169 (2026-12-22):** `POST /v1/plans/unlimited/checkout` forwards the gateway-derived buyer IP (`s.clientIP(r)`, canonicalized without zone suffix, unmapped IPv4-mapped IPv6) as `X-MacProvider-Buyer-IP` on its own upstream request only on that route (caller-supplied copies are ignored). The coordinator stores and forwards `client_ip` exclusively when `marketing_consent` is true and `webhook.PublicAddr` holds (see SPEC-005 v0.6.72).
 
 **Change log v0.9.168 (2026-12-22):** `POST /auth/handoff/exchange` returns additive boolean `is_new_account` (persisted on `oauth_handoffs`, matching wallet verify). `POST /v1/plans/unlimited/checkout` forwards the buyer's trimmed `User-Agent` header (invalid UTF-8 stripped, truncated on a rune boundary to 512 bytes) only on that route; attribution persistence and webhook dispatch follow in Parts 2–3.
 

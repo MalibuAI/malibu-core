@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
 	"time"
@@ -29,6 +30,10 @@ const (
 	// plansBuyerEmailHeader carries the buyer's sign-in email to the
 	// coordinator on unlimited/checkout, for the Stripe Customer.
 	plansBuyerEmailHeader = "X-MacProvider-Buyer-Email"
+	// plansBuyerClientIPHeader carries the gateway-derived buyer IP on
+	// unlimited/checkout only, for consent-gated Meta CAPI matching (never
+	// derived from Stripe webhook calls).
+	plansBuyerClientIPHeader = "X-MacProvider-Buyer-IP"
 )
 
 // recoverableLoginProviders are the sign-in methods that can get a key back
@@ -103,6 +108,12 @@ func (s *Server) handlePlansProxy(w http.ResponseWriter, r *http.Request) {
 				extraHeaders = map[string]string{}
 			}
 			extraHeaders["User-Agent"] = ua
+		}
+		if addr, err := netip.ParseAddr(strings.TrimSpace(s.clientIP(r))); err == nil && addr.Zone() == "" {
+			if extraHeaders == nil {
+				extraHeaders = map[string]string{}
+			}
+			extraHeaders[plansBuyerClientIPHeader] = addr.Unmap().String()
 		}
 	}
 	s.proxyInternalPlansRoute(w, r, validation.AccountID, method, route, body, extraHeaders, func(_ []byte) {

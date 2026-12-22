@@ -89,6 +89,9 @@ type UnlimitedCheckoutRequest struct {
 	// set on the Stripe Customer (Checkout gets a pre-created customer, so
 	// customer_email cannot be passed) so Stripe can email receipts.
 	BuyerEmail string
+	// Attribution carries optional sanitized paid-traffic attribution and
+	// marketing consent captured at checkout creation.
+	Attribution *billing.AdCheckoutAttribution
 }
 
 // UnlimitedCheckoutResult is the Stripe Checkout session to redirect to.
@@ -388,6 +391,7 @@ func (s *Service) CreateUnlimitedCheckout(ctx context.Context, req UnlimitedChec
 			return UnlimitedCheckoutResult{}, err
 		}
 	}
+	s.saveUnlimitedCheckoutAttribution(ctx, req, sess.ID)
 	return UnlimitedCheckoutResult{SessionID: sess.ID, URL: sess.URL}, nil
 }
 
@@ -709,7 +713,7 @@ func parseUnlimitedSubEventSnapshot(objRaw json.RawMessage) unlimitedSubEventSna
 	}
 }
 
-func (s *Service) handleUnlimitedSubscriptionEvent(ctx context.Context, eventID, eventType, subID string, eventCreatedMs int64, isCancelTransition bool, snap unlimitedSubEventSnapshot) unlimitedEventResult {
+func (s *Service) handleUnlimitedSubscriptionEvent(ctx context.Context, eventID, eventType, subID, checkoutSessionID string, eventCreatedMs int64, isCancelTransition bool, snap unlimitedSubEventSnapshot) unlimitedEventResult {
 	us, _, ok := s.unlimitedCard()
 	if !ok || strings.TrimSpace(subID) == "" {
 		return unlimitedEventResult{}
@@ -820,7 +824,50 @@ func (s *Service) handleUnlimitedSubscriptionEvent(ctx context.Context, eventID,
 		}
 	}
 	recordEv(evStatus, evCanceledMs)
+	if eventType == "checkout.session.completed" {
+		if err := s.bindUnlimitedAttributionSubscription(ctx, accountID, checkoutSessionID, st.ID); err != nil {
+			return unlimitedFail(err)
+		}
+		if res := s.enqueueBoundLatestInvoiceConversions(ctx, us, eventID, st, accountID); res.status != 0 {
+			return res
+		}
+	}
 	return s.healUnlimitedLatestInvoice(ctx, us, eventID, st)
+}
+
+// enqueueBoundLatestInvoiceConversions backfills ad conversions when
+// invoice.paid arrived and was granted before checkout.session.completed bound
+// the subscription to its exact checkout session.
+func (s *Service) enqueueBoundLatestInvoiceConversions(ctx context.Context, us UnlimitedCardStore, eventID string, st stripeSubscription, accountID string) unlimitedEventResult {
+	if !s.cfg.Conversions.AnyEnabled() {
+		return unlimitedEventResult{}
+	}
+	invID := st.latestInvoiceID()
+	if invID == "" {
+		return unlimitedEventResult{}
+	}
+	g, err := us.GetUnlimitedInvoiceGrant(ctx, invID)
+	if err != nil {
+		if errors.Is(err, billing.ErrPlanInvalidInput) {
+			return unlimitedEventResult{}
+		}
+		return unlimitedFail(err)
+	}
+	if !g.Found || !g.Granted || g.Status == "canceled" || st.Status == "canceled" {
+		return unlimitedEventResult{}
+	}
+	inv, err := s.stripeClient.RetrieveInvoice(ctx, invID)
+	if err != nil {
+		return unlimitedFail(err)
+	}
+	if !inv.Paid || inv.Status != "paid" || inv.AmountPaid <= 0 || inv.chargeReversed() {
+		return unlimitedEventResult{}
+	}
+	if err := s.enqueueUnlimitedPaidConversions(ctx, inv, st, accountID, s.now().UTC()); err != nil {
+		s.cfg.Logger.Warn().Err(err).Str("event_id", eventID).Str("invoice_id", invID).Str("subscription_id", st.ID).Msg("unlimited webhook: backfill ad conversions after session bind failed")
+		return unlimitedFail(err)
+	}
+	return unlimitedEventResult{}
 }
 
 // healUnlimitedLatestInvoice mints the subscription's latest invoice when it
@@ -968,6 +1015,7 @@ func (s *Service) handleUnlimitedInvoicePaid(ctx context.Context, eventID, invoi
 	if reject != "" {
 		return s.rejectUnlimitedInvoice(ctx, us, eventID, reject, in, st, !seatInvoice, true)
 	}
+	grantedPaid := false
 	if inv.AmountPaid > 0 {
 		grant, err := us.GetUnlimitedInvoiceGrant(ctx, inv.ID)
 		if err != nil {
@@ -982,6 +1030,8 @@ func (s *Service) handleUnlimitedInvoicePaid(ctx context.Context, eventID, invoi
 				}
 			}
 			s.cfg.Logger.Warn().Str("event_id", eventID).Str("invoice_id", inv.ID).Str("account_id", accountID).Msg("unlimited webhook: invoice granted nothing; refunded")
+		} else if grant.Found && grant.Granted {
+			grantedPaid = true
 		}
 	}
 	if err := s.syncUnlimitedSubscriptionRow(ctx, us, st, accountID, 0); err != nil && !errors.Is(err, billing.ErrUnlimitedStripeSubscriptionActive) {
@@ -990,6 +1040,15 @@ func (s *Service) handleUnlimitedInvoicePaid(ctx context.Context, eventID, invoi
 	}
 	if err := s.enforceUnlimitedCancel(ctx, us, st.ID, &st); err != nil {
 		return unlimitedFail(err)
+	}
+	// Enqueue ad conversions only after the billing grant, subscription sync,
+	// and cancel enforcement have committed. On a transient outbox error,
+	// returning unlimitedFail triggers an idempotent Stripe replay (the grant
+	// lookup above still reports Found=true, Granted=true).
+	if grantedPaid {
+		if err := s.enqueueUnlimitedPaidConversions(ctx, inv, st, accountID, now); err != nil {
+			return unlimitedFail(err)
+		}
 	}
 	return unlimitedEventResult{handled: true}
 }
@@ -1043,7 +1102,7 @@ func (s *Service) handleUnlimitedInvoiceFailed(ctx context.Context, eventID, inv
 	if inv.Subscription == "" {
 		return unlimitedEventResult{}
 	}
-	return s.handleUnlimitedSubscriptionEvent(ctx, eventID, "invoice.payment_failed", inv.Subscription, eventCreatedMs, false, unlimitedSubEventSnapshot{})
+	return s.handleUnlimitedSubscriptionEvent(ctx, eventID, "invoice.payment_failed", inv.Subscription, "", eventCreatedMs, false, unlimitedSubEventSnapshot{})
 }
 
 // unlimitedRenewalChargeTimeout bounds the finalize and pay calls one
@@ -1210,6 +1269,9 @@ func (s *Service) handleUnlimitedRefundOrDispute(ctx context.Context, eventID, e
 	}
 	if !res.Handled {
 		return unlimitedEventResult{}
+	}
+	if err := s.cancelUnlimitedSubscriptionConversions(ctx, res.SubscriptionID, "revoked_before_send"); err != nil {
+		return unlimitedFail(err)
 	}
 	if err := s.enforceUnlimitedCancel(ctx, us, res.SubscriptionID, nil); err != nil {
 		s.cfg.Logger.Warn().Err(err).Str("event_id", eventID).Str("subscription_id", res.SubscriptionID).Msg("unlimited webhook: enforce cancel after refund/dispute failed")

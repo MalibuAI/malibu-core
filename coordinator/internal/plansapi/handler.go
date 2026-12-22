@@ -29,6 +29,10 @@ const (
 	// the Stripe Customer so Stripe can send receipts.
 	BuyerEmailHeader = "X-MacProvider-Buyer-Email"
 
+	// BuyerClientIPHeader carries the gateway-derived buyer IP on
+	// unlimited/checkout only, for consent-gated Meta CAPI matching.
+	BuyerClientIPHeader = "X-MacProvider-Buyer-IP"
+
 	maxRequestBodyBytes = 16 << 10
 )
 

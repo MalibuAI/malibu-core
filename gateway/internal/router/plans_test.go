@@ -328,3 +328,47 @@ func TestGatewayUnlimitedCheckoutForwardsBuyerUserAgent(t *testing.T) {
 		}
 	}
 }
+
+func TestGatewayUnlimitedCheckoutForwardsTrustedBuyerClientIP(t *testing.T) {
+	var (
+		gotPath string
+		gotIP   string
+	)
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		gotPath = r.URL.Path
+		gotIP = r.Header.Get(plansBuyerClientIPHeader)
+		if r.URL.Path == "/internal/plans/unlimited/checkout" {
+			return responseWithBody(http.StatusOK, http.Header{"Content-Type": []string{"application/json"}}, `{"checkout_url":"https://checkout.stripe.com/c/pay/cs_test","session_id":"cs_test","mode":"trial","seats":1}`), nil
+		}
+		return responseWithBody(http.StatusOK, http.Header{"Content-Type": []string{"application/json"}}, `{}`), nil
+	})}
+	h, store, _, cfg := newRetryHarness(t, client, nil)
+	key := createAccountAndKey(t, store, cfg, "acct_ip_forward")
+
+	// Untrusted caller spoofing X-MacProvider-Buyer-IP and X-Real-IP:
+	// gateway must ignore both and forward RemoteAddr.
+	req := httptest.NewRequest(http.MethodPost, "/v1/plans/unlimited/checkout", strings.NewReader(`{"mode":"trial","seats":1}`))
+	req.RemoteAddr = "1.1.1.1:54321"
+	req.Header.Set("Authorization", "Bearer "+key)
+	req.Header.Set("X-MacProvider-Buyer-IP", "8.8.8.8")
+	req.Header.Set("X-Real-IP", "9.9.9.9")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || gotPath != "/internal/plans/unlimited/checkout" {
+		t.Fatalf("checkout status=%d path=%q body=%s", rec.Code, gotPath, rec.Body.String())
+	}
+	if gotIP != "1.1.1.1" {
+		t.Fatalf("upstream %s=%q, want 1.1.1.1 (ignoring spoofed headers)", plansBuyerClientIPHeader, gotIP)
+	}
+
+	// Non-checkout plans routes must not forward buyer IP.
+	gotIP = "sentinel"
+	req2 := httptest.NewRequest(http.MethodGet, "/v1/plans/me", nil)
+	req2.RemoteAddr = "1.1.1.1:54321"
+	req2.Header.Set("Authorization", "Bearer "+key)
+	rec2 := httptest.NewRecorder()
+	h.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusOK || gotIP != "" {
+		t.Fatalf("GET /v1/plans/me status=%d gotIP=%q want empty", rec2.Code, gotIP)
+	}
+}

@@ -241,3 +241,61 @@ func TestAdConversionStoreAttributionAndOutboxLifecycle(t *testing.T) {
 		t.Fatalf("sanitizeAdString U+FFFD = %q, want %q", got, "ok!")
 	}
 }
+
+func TestAdCheckoutAttributionClientIP(t *testing.T) {
+	store := openTestBillingStore(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+
+	// Consented IPv4-mapped public IP is persisted canonicalized.
+	if err := store.SaveAdCheckoutAttribution(ctx, AdCheckoutAttribution{
+		CheckoutSessionID: "cs_ip_ok",
+		AccountID:         "acct_ip",
+		MarketingConsent:  true,
+		ConsentExplicit:   true,
+		ClientIP:          "::ffff:1.1.1.1",
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.BindAdAttributionSubscription(ctx, "acct_ip", "cs_ip_ok", "sub_ip_ok", now); err != nil {
+		t.Fatal(err)
+	}
+	got, found, err := store.LookupAdAttributionForConversion(ctx, "sub_ip_ok", "acct_ip", now)
+	if err != nil || !found || got.ClientIP != "1.1.1.1" {
+		t.Fatalf("expected canonical 1.1.1.1, got found=%v ip=%q err=%v", found, got.ClientIP, err)
+	}
+
+	// Non-public, zoned, and invalid IPs are stripped on sanitize.
+	for _, bad := range []string{"127.0.0.1", "10.0.0.5", "169.254.169.254", "fe80::1%eth0", "not-an-ip"} {
+		s := SanitizeAdAttribution(AdCheckoutAttribution{MarketingConsent: true, ClientIP: bad})
+		if s.ClientIP != "" {
+			t.Fatalf("expected bad IP %q stripped, got %q", bad, s.ClientIP)
+		}
+	}
+
+	// Consented IPv6 is canonicalized and persisted.
+	v6 := SanitizeAdAttribution(AdCheckoutAttribution{MarketingConsent: true, ClientIP: "2606:4700:4700:0000::1111"})
+	if v6.ClientIP != "2606:4700:4700::1111" {
+		t.Fatalf("expected canonical IPv6, got %q", v6.ClientIP)
+	}
+
+	// Unconsented save strips client_ip.
+	noConsent := SanitizeAdAttribution(AdCheckoutAttribution{MarketingConsent: false, ClientIP: "1.1.1.1"})
+	if noConsent.ClientIP != "" {
+		t.Fatalf("expected client_ip cleared without consent, got %q", noConsent.ClientIP)
+	}
+
+	// Explicit consent withdrawal wipes persisted client_ip.
+	if err := store.SaveAdCheckoutAttribution(ctx, AdCheckoutAttribution{
+		CheckoutSessionID: "cs_ip_ok",
+		AccountID:         "acct_ip",
+		MarketingConsent:  false,
+		ConsentExplicit:   true,
+	}, now.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	gotAfter, found, err := store.LookupAdAttributionForConversion(ctx, "sub_ip_ok", "acct_ip", now)
+	if err != nil || !found || gotAfter.ClientIP != "" || gotAfter.MarketingConsent {
+		t.Fatalf("expected client_ip wiped on withdrawal, got found=%v consent=%v ip=%q err=%v", found, gotAfter.MarketingConsent, gotAfter.ClientIP, err)
+	}
+}

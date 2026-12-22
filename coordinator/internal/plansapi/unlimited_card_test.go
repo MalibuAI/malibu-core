@@ -226,3 +226,47 @@ func TestUnlimitedCheckoutBuyerEmailHeader(t *testing.T) {
 		}
 	}
 }
+
+func TestUnlimitedCheckoutBuyerClientIPHeader(t *testing.T) {
+	store := openTestBillingStore(t)
+	cfg := config.DefaultUnlimitedPlanConfig()
+	cfg.SalesEnabled = true
+	store.SetUnlimitedPlanConfig(cfg)
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	card := &fakeCard{}
+	h := NewHandler(Deps{GatewayServiceToken: "gw", Store: store, Card: card, Logger: zerolog.Nop(), Now: func() time.Time { return now }})
+
+	req := httptest.NewRequest(http.MethodPost, PlansPrefix+"unlimited/checkout", bytes.NewReader([]byte(`{"mode":"monthly","attribution":{"marketing_consent":true,"gclid":"g1"}}`)))
+	req.Header.Set("Authorization", "Bearer gw")
+	req.Header.Set(AccountIDHeader, "acct_ip_hdr")
+	req.Header.Set(BuyerClientIPHeader, "1.1.1.1")
+	req.Header.Set("User-Agent", "Mozilla/5.0 Test")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || card.checkout.Attribution == nil || card.checkout.Attribution.ClientIP != "1.1.1.1" {
+		t.Fatalf("expected consented ClientIP=1.1.1.1, status=%d attr=%+v body=%s", rec.Code, card.checkout.Attribution, rec.Body)
+	}
+
+	// Duplicate headers must be ignored.
+	req2 := httptest.NewRequest(http.MethodPost, PlansPrefix+"unlimited/checkout", bytes.NewReader([]byte(`{"mode":"monthly","attribution":{"marketing_consent":true}}`)))
+	req2.Header.Set("Authorization", "Bearer gw")
+	req2.Header.Set(AccountIDHeader, "acct_ip_hdr")
+	req2.Header.Add(BuyerClientIPHeader, "1.1.1.1")
+	req2.Header.Add(BuyerClientIPHeader, "8.8.8.8")
+	rec2 := httptest.NewRecorder()
+	h.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusOK || card.checkout.Attribution == nil || card.checkout.Attribution.ClientIP != "" {
+		t.Fatalf("expected duplicate IP headers ignored, status=%d attr=%+v", rec2.Code, card.checkout.Attribution)
+	}
+
+	// Without marketing consent, ClientIP is stripped.
+	req3 := httptest.NewRequest(http.MethodPost, PlansPrefix+"unlimited/checkout", bytes.NewReader([]byte(`{"mode":"monthly","attribution":{"marketing_consent":false}}`)))
+	req3.Header.Set("Authorization", "Bearer gw")
+	req3.Header.Set(AccountIDHeader, "acct_ip_hdr")
+	req3.Header.Set(BuyerClientIPHeader, "1.1.1.1")
+	rec3 := httptest.NewRecorder()
+	h.ServeHTTP(rec3, req3)
+	if rec3.Code != http.StatusOK || card.checkout.Attribution == nil || card.checkout.Attribution.ClientIP != "" {
+		t.Fatalf("expected unconsented ClientIP stripped, status=%d attr=%+v", rec3.Code, card.checkout.Attribution)
+	}
+}

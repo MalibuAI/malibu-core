@@ -502,6 +502,19 @@ func (s *Service) ChangeUnlimitedSeats(ctx context.Context, accountID string, se
 		return UnlimitedSeatsUnchanged, nil
 	}
 	increase := seats > item.Quantity
+	if increase {
+		// More seats charge the card now; a frozen account may still cancel
+		// or give up seats.
+		_, ss, ok := s.unlimitedCard()
+		if !ok || ss == nil {
+			return "", ErrUnlimitedCardUnavailable
+		}
+		if frozen, err := ss.AccountFrozen(ctx, accountID); err != nil {
+			return "", err
+		} else if frozen {
+			return "", billing.ErrStripeAccountFrozen
+		}
+	}
 	updated, err := s.stripeClient.UpdateSubscriptionSeats(ctx, st.ID, item.ID, seats, increase)
 	if err != nil {
 		return "", fmt.Errorf("%w: update seats: %v", ErrStripeUpstream, err)

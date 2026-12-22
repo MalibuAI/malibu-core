@@ -28,8 +28,9 @@ const (
 var (
 	// ErrStripeCustomerMismatch indicates a webhook's Stripe customer does not match the bound account.
 	ErrStripeCustomerMismatch = errors.New("prepaid: stripe customer does not match account")
-	// ErrStripeAccountFrozen indicates the account is frozen due to an open Stripe dispute.
-	ErrStripeAccountFrozen = errors.New("prepaid: stripe account frozen due to open dispute")
+	// ErrStripeAccountFrozen indicates the account is frozen by an open Stripe
+	// dispute or an account freeze.
+	ErrStripeAccountFrozen = errors.New("prepaid: account frozen")
 	// ErrStripeNoPaymentMethod indicates auto-recharge cannot be enabled without a saved card.
 	ErrStripeNoPaymentMethod = errors.New("prepaid: no saved stripe payment method")
 	// ErrStripeInvalidAutoRecharge indicates invalid auto-recharge bounds.
@@ -1066,7 +1067,11 @@ SELECT default_payment_method_id, card_brand, card_last4, dispute_frozen, clawba
 		return AutoRechargeSettings{}, fmt.Errorf("prepaid stripe: get customer for auto-recharge: %w", err)
 	}
 	out.HasPaymentMethod = strings.TrimSpace(pmID) != ""
-	out.DisputeFrozen = frozen != 0
+	accountFrozen, err := accountFrozenQ(ctx, q, accountID)
+	if err != nil {
+		return AutoRechargeSettings{}, err
+	}
+	out.DisputeFrozen = frozen != 0 || accountFrozen
 	return out, nil
 }
 
@@ -1189,6 +1194,7 @@ SELECT ar.account_id, c.stripe_customer_id, c.default_payment_method_id,
  WHERE ar.enabled = 1
    AND ar.circuit_open = 0
    AND c.dispute_frozen = 0
+   AND NOT EXISTS (SELECT 1 FROM account_freezes f WHERE f.account_id = ar.account_id AND f.released_at_utc = '')
    AND c.clawback_owed_credits = 0
    AND c.default_payment_method_id <> ''
    AND (ar.cooldown_until_utc = '' OR ar.cooldown_until_utc <= ?)

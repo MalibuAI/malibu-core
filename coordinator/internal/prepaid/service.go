@@ -589,8 +589,13 @@ func (s *Service) writeBalance(w http.ResponseWriter, r *http.Request, accountID
 			"auto_recharge_supported": true,
 		}
 	}
-	if b.StripeDisputeFrozen {
+	// An account freeze also sets stripe_dispute_frozen, the flag balance
+	// readers already treat as "blocked"; account_frozen tells them apart.
+	if b.StripeDisputeFrozen || b.AccountFrozen {
 		body["stripe_dispute_frozen"] = true
+	}
+	if b.AccountFrozen {
+		body["account_frozen"] = true
 	}
 	if b.StripeClawbackOwed > 0 {
 		body["stripe_clawback_owed_usd"] = formatUSDC(b.StripeClawbackOwed)

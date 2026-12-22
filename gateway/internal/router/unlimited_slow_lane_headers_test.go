@@ -693,3 +693,48 @@ func TestUnlimitedPaceConcurrentRequestsSerializedFIFO(t *testing.T) {
 		t.Fatalf("admits = %d, want 4 (no extra polling while queued)", admits)
 	}
 }
+
+// Verify head cancellation promotes the waiting follower promptly and
+// releases the routed slot on both the cancelled head and the promoted follower.
+func TestUnlimitedPaceHeadCancelPromotesFollower(t *testing.T) {
+	oldMax := unlimitedPaceMaxWait
+	oldMargin := unlimitedPaceWakeMargin
+	unlimitedPaceMaxWait = 2 * time.Second
+	unlimitedPaceWakeMargin = 10 * time.Millisecond
+	t.Cleanup(func() {
+		unlimitedPaceMaxWait = oldMax
+		unlimitedPaceWakeMargin = oldMargin
+	})
+
+	e := newUnlimitedHarness(t, 4)
+	e.mu.Lock()
+	e.paced, e.paceMs = 2, 100 // both initial admits get paced (100ms); follower's re-admit succeeds
+	e.mu.Unlock()
+
+	ctxHead, cancelHead := context.WithCancel(context.Background())
+	var wg sync.WaitGroup
+	wg.Add(2)
+	var followerCode int
+	go func() {
+		defer wg.Done()
+		_ = e.doCtx(ctxHead, unlimitedTestModel, "head", nil)
+	}()
+	time.Sleep(15 * time.Millisecond)
+	go func() {
+		defer wg.Done()
+		followerCode = e.do(unlimitedTestModel, "follower", nil).Code
+	}()
+	time.Sleep(25 * time.Millisecond)
+	cancelHead()
+	wg.Wait()
+
+	if followerCode != http.StatusOK {
+		t.Fatalf("follower after head cancel: code=%d, want 200", followerCode)
+	}
+	e.srv.unlimitedSlots.mu.Lock()
+	leaked := len(e.srv.unlimitedSlots.accounts)
+	e.srv.unlimitedSlots.mu.Unlock()
+	if leaked != 0 {
+		t.Fatalf("leaked unlimited slot entries after head cancel: %d", leaked)
+	}
+}

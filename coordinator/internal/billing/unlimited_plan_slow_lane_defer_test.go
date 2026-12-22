@@ -487,9 +487,23 @@ ON CONFLICT(account_id) DO UPDATE SET
 				t.Fatalf("turn-3 with openCount=2: err=%v, want busy retry %s", err, unlimitedSlowLaneBusyRetry)
 			}
 
-			// Close Turn 1 and Turn 2 cleanly.
-			closeUnlimitedTest(t, store, h1.HoldID, 0, 0, 100, t1.Add(3*time.Second))
-			closeUnlimitedTest(t, store, h2.HoldID, 0, 0, 100, t1.Add(3*time.Second))
+			// Close Turn 1 and Turn 2 with realistic heavy units and verify
+			// exact unit conservation (sum owed = bal - deferred).
+			lim := unlimitedLimitsFor(cfg, 1)
+			tClose := t1.Add(3 * time.Second)
+			refill := unlimitedRefillUnits(3_000, 400_000)
+			// Half-rate refill while deferred > 0: total bal - deferred increases by refill.
+			beforeSum := int64(1) - int64(200_000) + refill
+			closeUnlimitedTest(t, store, h1.HoldID, 0, 0, 50_000, tClose)
+			closeUnlimitedTest(t, store, h2.HoldID, 0, 0, 50_000, tClose)
+			rAfter := readPaceRow(t, store, acct)
+			dAfter := readDeferred(t, store, acct)
+			if gotSum := rAfter.balance - dAfter; gotSum != beforeSum-100_000 {
+				t.Fatalf("conservation after concurrent closes: bal(%d)-deferred(%d)=%d, want %d", rAfter.balance, dAfter, gotSum, beforeSum-100_000)
+			}
+			if c := lim.closeCapUnits(400_000); rAfter.balance < -c {
+				t.Fatalf("balance %d below -closeCapUnits %d", rAfter.balance, -c)
+			}
 
 			// Now test the deferredMax boundary: set deferred=1_180_000, bal=+1,
 			// ewma=40_000 so Turn 1 admits (deferred <= 1.2M) with provisional=40k,

@@ -50,6 +50,7 @@ type Store struct {
 	// walk starts, per mode (index true = dry run); guarded by
 	// retentionPassMu.
 	retentionConcurrencyCursor [2]int64
+	writeHolds                 writeHolds
 }
 
 const (
@@ -6340,6 +6341,17 @@ type immediateTx struct {
 	ctx  context.Context
 	conn *sql.Conn
 	done bool
+	// holds, op and heldAt time how long tx keeps the connection.
+	holds  *writeHolds
+	op     string
+	heldAt time.Time
+}
+
+// recordHold is deferred by Commit and Rollback with the time they started.
+func (tx *immediateTx) recordHold(ending time.Time) {
+	if tx.holds != nil {
+		tx.holds.record(tx.op, ending.Sub(tx.heldAt), time.Since(ending))
+	}
 }
 
 func (tx *immediateTx) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
@@ -6389,6 +6401,7 @@ func (tx *immediateTx) Commit() error {
 		return nil
 	}
 	tx.done = true
+	defer tx.recordHold(time.Now())
 	err := execTerminal(tx.conn, "COMMIT")
 	if err != nil {
 		// COMMIT failed, so the transaction may still be open. Roll it back on
@@ -6414,6 +6427,7 @@ func (tx *immediateTx) Rollback() {
 		return
 	}
 	tx.done = true
+	defer tx.recordHold(time.Now())
 	if err := execTerminal(tx.conn, "ROLLBACK"); err != nil {
 		// ROLLBACK could not end the transaction; do not return a possibly
 		// mid-transaction connection to the pool.
@@ -6428,6 +6442,7 @@ func (s *Store) beginImmediate(ctx context.Context) (*immediateTx, error) {
 	if err != nil {
 		return nil, err
 	}
+	heldAt := time.Now()
 	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
 		// Discard rather than return the connection to the pool: defends
 		// against a driver/runtime race where BEGIN IMMEDIATE started the
@@ -6436,7 +6451,7 @@ func (s *Store) beginImmediate(ctx context.Context) (*immediateTx, error) {
 		discardConn(conn)
 		return nil, err
 	}
-	return &immediateTx{ctx: ctx, conn: conn}, nil
+	return &immediateTx{ctx: ctx, conn: conn, holds: &s.writeHolds, op: callerOp(1), heldAt: heldAt}, nil
 }
 
 func rollback(tx *sql.Tx) {

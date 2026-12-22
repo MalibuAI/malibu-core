@@ -134,9 +134,10 @@ func (s *Server) recoverSettlementJournalIn(ctx context.Context, j SettlementJou
 	// part was read; without this its admit record would refund a charge.
 	mediaInFlight := s.mediaJobsInFlightSnapshot()
 	// Only this process's own periodic passes are timed: a peer's journal is
-	// part of the peer sweep, and the startup pass runs before serving.
+	// part of the peer sweep, the startup pass runs before serving, and a
+	// fenced pass belongs to a handoff.
 	timed := func(step backgroundStep, start time.Time) {
-		if !peer && !startup {
+		if !peer && !startup && !fenced {
 			s.backgroundSteps.since(step, start)
 		}
 	}

@@ -32,7 +32,7 @@ func (p loopPhase) firstWait(now time.Time, interval time.Duration) time.Duratio
 }
 
 // runEvery calls pass on every tick until ctx ends. Like a time.Ticker, it
-// drops ticks that fall due while a pass is still running.
+// keeps at most one tick that falls due while a pass is still running.
 func runEvery(ctx context.Context, interval time.Duration, phase loopPhase, pass func()) {
 	first := time.NewTimer(phase.firstWait(time.Now(), interval))
 	defer first.Stop()

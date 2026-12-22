@@ -196,7 +196,9 @@ func (s *Server) ReconcileSettlementHolds(ctx context.Context, limit int) (Settl
 		summary.applyResult(result)
 	}
 	s.backgroundSteps.since(stepReconcileHolds, reconcileStart)
+	statsStart := time.Now()
 	s.populateSettlementHoldBacklogStats(ctx, &summary)
+	s.backgroundSteps.since(stepBacklogStats, statsStart)
 	return summary, nil
 }
 
@@ -245,9 +247,7 @@ func (s *Server) CatchUpSettlementHolds(ctx context.Context, limit int) (Settlem
 }
 
 func (s *Server) populateSettlementHoldBacklogStats(ctx context.Context, summary *SettlementReconcileSummary) {
-	start := time.Now()
 	stats, err := s.readStore().SettlementHoldBacklogStats(ctx, s.now())
-	s.backgroundSteps.since(stepBacklogStats, start)
 	if err != nil {
 		slog.Warn("SPEC-022 settlement reconciler backlog stats failed", "error", err)
 		return

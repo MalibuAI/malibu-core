@@ -508,11 +508,13 @@ func main() {
 			slog.Info("seller marketplace enabled", "db_path", cfg.SellerMarketplace.DBPath, "egress_proxy", cfg.SellerMarketplace.ProxyURL != "")
 		}
 	}
-	// The periodic settlement loops share a clock and tick a third of their
-	// interval apart, so their database work does not start together.
+	// The periodic settlement loops share a clock and tick a third of the
+	// shorter interval apart, so their database work does not start together
+	// when the intervals are equal or multiples of each other.
 	loopBase := time.Now()
 	reconcileInterval := time.Duration(cfg.Settlement.ReconcileIntervalSeconds) * time.Second
 	recoveryInterval := time.Duration(cfg.Settlement.JournalRecoveryIntervalSeconds) * time.Second
+	loopStep := min(reconcileInterval, recoveryInterval) / 3
 	// #763: drain whatever the previous process left unsealed BEFORE
 	// listening, then keep draining on a ticker. Startup alone is not
 	// enough — the H7 failure is a logical double-failure inside a running
@@ -546,7 +548,7 @@ func main() {
 	}
 	if cfg.Settlement.ReconcileEnabled {
 		go runSettlementReconciler(bgCtx, gatewayRouter,
-			reconcileInterval, loopPhase{base: loopBase, offset: reconcileInterval / 3},
+			reconcileInterval, loopPhase{base: loopBase, offset: loopStep},
 			cfg.Settlement.ReconcileBatchLimit,
 			time.Duration(cfg.Settlement.ReconcileRequestTimeoutSeconds)*time.Second,
 			bgGuard,
@@ -571,7 +573,7 @@ func main() {
 		observe:        gatewayRouter.RecordPeerSweep,
 	}
 	sweeper.sweepDeadPeers(bgCtx)
-	go runPeerSweeper(bgCtx, sweeper, recoveryInterval, loopPhase{base: loopBase, offset: 2 * recoveryInterval / 3}, bgGuard)
+	go runPeerSweeper(bgCtx, sweeper, recoveryInterval, loopPhase{base: loopBase, offset: 2 * loopStep}, bgGuard)
 	// SPEC-006-R033: advance open video jobs (this gateway's and, once their
 	// lease lapses, a stopped peer's) until shutdown.
 	go gatewayRouter.RunVideoPoller(bgCtx)

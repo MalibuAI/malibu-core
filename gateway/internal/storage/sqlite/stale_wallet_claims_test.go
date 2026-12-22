@@ -37,6 +37,29 @@ func TestStaleWalletClaimRefundPlans(t *testing.T) {
 	}
 }
 
+// Two accounts may use the same request ID: refunding one's stale claim leaves
+// the other's fresh claim and its quota hold alone.
+func TestStaleWalletClaimRefundKeepsOtherAccounts(t *testing.T) {
+	ctx := context.Background()
+	store := newTestStore(t)
+	createWalletSession(t, store, "acct_a", "ws_a", 100, 50)
+	createWalletSession(t, store, "acct_b", "ws_b", 100, 50)
+	for _, id := range []string{"a", "b"} {
+		if _, err := store.AdmitWalletSessionInference(ctx, walletAdmission("acct_"+id, "ws_"+id, "req_same", 20)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := store.db.ExecContext(ctx, `UPDATE wallet_session_replays SET updated_at = ? WHERE session_id = 'ws_b'`, encodeTime(fixedTime().Add(time.Hour))); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := store.RefundStaleWalletSessionClaims(ctx, fixedTime().Add(time.Second), fixedTime().Add(2*time.Second)); err != nil || n != 1 {
+		t.Fatalf("refunded=%d err=%v, want 1", n, err)
+	}
+	if a, b := quotaStatus(t, store, "acct_a", "req_same"), quotaStatus(t, store, "acct_b", "req_same"); a != "refunded" || b != "active" {
+		t.Fatalf("quota holds: stale=%s fresh=%s, want refunded and active", a, b)
+	}
+}
+
 // With no stale claim the pass takes no write lock, so another connection's
 // open write transaction does not delay it.
 func TestStaleWalletClaimPassWithoutClaimsTakesNoWriteLock(t *testing.T) {

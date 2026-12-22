@@ -35,7 +35,9 @@ var backgroundStepNames = [backgroundStepCount]string{
 }
 
 // backgroundStepTimes keeps the last and the longest duration of each step.
-// A duration includes any wait for a database connection.
+// A duration includes any wait for a database connection, so a long step can
+// be the one that waited; gateway_db_write_hold_* names the holder. A
+// reconcile pass an operator starts is timed too.
 type backgroundStepTimes struct {
 	last [backgroundStepCount]atomic.Int64
 	max  [backgroundStepCount]atomic.Int64
@@ -65,9 +67,9 @@ func (b *backgroundStepTimes) prometheus() string {
 		}
 	}
 	write("gateway_background_step_last_seconds",
-		"Duration of the last run of a periodic background step, connection waits included.", &b.last)
+		"Duration of the last run of a settlement background step, connection waits included.", &b.last)
 	write("gateway_background_step_max_seconds",
-		"Longest run of a periodic background step since the process started, connection waits included.", &b.max)
+		"Longest run of a settlement background step since the process started, connection waits included.", &b.max)
 	return out.String()
 }
 

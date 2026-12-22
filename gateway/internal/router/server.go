@@ -75,7 +75,8 @@ type Server struct {
 	cfgPath                string
 	store                  Store
 	// readOnlyStore, when non-nil, backs GET-only handlers (explorer +
-	// /v1/usage). M2-4 / PERF-4: the primary `store` is capped at
+	// /v1/usage) and background reads whose caller re-checks each row
+	// before it writes. M2-4 / PERF-4: the primary `store` is capped at
 	// MaxOpenConns=1 to serialize BEGIN IMMEDIATE writes; a slow explorer
 	// query on the same handle blocks ReserveQuota on the money path.
 	// Routing reads through a second handle (opened by main.go via
@@ -356,7 +357,8 @@ type Store interface {
 }
 
 // ReadStore is the narrow, write-free view of the gateway database used
-// by GET-only handlers (explorer + /v1/usage). M2-4 / PERF-4: the
+// by GET-only handlers (explorer + /v1/usage) and by background reads that
+// tolerate a snapshot: such a caller re-checks before it writes. M2-4 / PERF-4: the
 // router routes reads through ReadStore so a future handler can't
 // accidentally call ReserveQuota / SettleReservation / SetCapacityTier
 // through readStore() — that's a compile error. Bound by what

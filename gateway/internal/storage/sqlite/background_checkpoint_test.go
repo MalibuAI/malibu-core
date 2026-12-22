@@ -613,6 +613,7 @@ func TestHungPassStopsWritesAtTheLimit(t *testing.T) {
 		t.Fatal("writes were stopped below the limit")
 	}
 
+	h.write(t, 1) // restarts the WAL, which is copied
 	h.fill(t, 60)
 	h.c.limitBytes = 1
 	hang = make(chan struct{})
@@ -764,7 +765,13 @@ func TestReplicaTrackingAbove64MiBOfWAL(t *testing.T) {
 	if err := src.FullHash(ctx, 0); err != nil {
 		t.Fatal(err)
 	}
-	if st := src.TrackingStats(); !st.Tracking || len(st.Losses) != 0 || st.Mismatches != 0 {
+	st := src.TrackingStats()
+	for reason, n := range st.Losses {
+		if n != 0 {
+			t.Errorf("tracking lost %d times: %s", n, reason)
+		}
+	}
+	if !st.Tracking || st.Mismatches != 0 {
 		t.Fatalf("a tracked WAL past 64 MiB: %+v", st)
 	}
 

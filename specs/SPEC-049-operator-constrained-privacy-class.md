@@ -602,7 +602,7 @@ The privacy-class X25519 private key MUST exist only in process memory and MUST 
 
 ### SPEC-049-R009 - Native runtime only
 
-Only the native MLX runtime (`native_mlx`) MAY serve privacy-class work, either inside the provider CLI or in the signed `malibu-engine` process of split-engine mode. The provider MUST NOT pass privacy-class plaintext to any other process, a loopback HTTP runtime, or a network socket.
+Only the native MLX runtime (`native_mlx`) MAY serve privacy-class work, either inside the provider CLI or in the signed `malibu-engine` process of split-engine mode. The provider MUST NOT pass privacy-class plaintext to any process other than that signed `malibu-engine`, to a loopback HTTP runtime, or to a network socket.
 
 In split-engine mode the provider CLI decrypts the request and passes it to the engine over a Unix-domain socket that only the owning user can open. Before any privacy-class request crosses it, each side MUST verify from the kernel's audit token that its peer is the expected Malibu program, signed by the same team, with hardened, non-debugged code-signing flags, and both MUST report the same release version. An equal version is not proof of the same build. The request MUST carry its privacy class, and the engine MUST apply SPEC-049-R010 to it. Both sides MUST lock, where the system permits, and zero the plaintext buffers they allocate for this connection. Copies made by system, JSON, and networking libraries are an accepted deviation from SPEC-049-R011, disclosed in §2.8 until the next version of the SPEC-049-R020 strings.
 

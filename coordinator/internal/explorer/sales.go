@@ -344,6 +344,7 @@ func (Store) Sales(ctx context.Context, q ReadDB, p salesParams) (map[string]any
 	// idx_media_charges_charged_at and skips promo probes when gross_credits = 0.
 	// Per-account grouping on routed before HAVING SUM(net_credits) > 0 keeps
 	// requests, credits, and COUNT(DISTINCT account_id) exact across all paths.
+	// Result size is bounded by salesMaxSpendHours (168h) and explorer.query_timeout_ms (3s).
 	hourlyRoutedMedia, err := queryMaps(ctx, q, `
 		SELECT hour_utc AS hour, model, account_id,
 		       SUM(net_pos) AS reqs,
@@ -524,11 +525,21 @@ type spendBucket struct {
 	accounts map[string]struct{}
 }
 
+func addSatInt64(a, b int64) int64 {
+	if b > 0 && a > math.MaxInt64-b {
+		return math.MaxInt64
+	}
+	if b < 0 && a < math.MinInt64-b {
+		return math.MinInt64
+	}
+	return a + b
+}
+
 // Match SQL COUNT(DISTINCT account_id): ignore NULL (hasAccount == false),
 // count non-NULL strings including "" (hasAccount == true).
 func (b *spendBucket) add(accountID string, hasAccount bool, reqs, credits int64) {
-	b.requests += reqs
-	b.credits += credits
+	b.requests = addSatInt64(b.requests, reqs)
+	b.credits = addSatInt64(b.credits, credits)
 	if hasAccount {
 		b.accounts[accountID] = struct{}{}
 	}

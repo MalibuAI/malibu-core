@@ -1354,30 +1354,158 @@ func TestAsInt64(t *testing.T) {
 	}
 }
 
+func TestAddSatInt64(t *testing.T) {
+	if got := addSatInt64(10, 25); got != 35 {
+		t.Fatalf("addSatInt64(10, 25)=%d want 35", got)
+	}
+	if got := addSatInt64(math.MaxInt64-5, 10); got != math.MaxInt64 {
+		t.Fatalf("addSatInt64 overflow=%d want MaxInt64", got)
+	}
+	if got := addSatInt64(math.MinInt64+5, -10); got != math.MinInt64 {
+		t.Fatalf("addSatInt64 underflow=%d want MinInt64", got)
+	}
+}
+
+func TestSalesBalancesGroupedJoinParity(t *testing.T) {
+	h, db := newTestExplorer(t, nil)
+	ctx := context.Background()
+	now := time.Now().UTC()
+	nowMs := now.UnixMilli()
+	endMs := now.Add(30 * 24 * time.Hour).UnixMilli()
+	stamp := now.Format(time.RFC3339Nano)
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := db.ExecContext(ctx, q, args...); err != nil {
+			t.Fatalf("exec failed: %v\n%s", err, q)
+		}
+	}
+	// Four accounts:
+	// 1) acct_bal_rev: balance fee 29M + partial revocation restore 10M -> net fee 19M
+	// 2) acct_bal_only: balance fee 29M, no revocation -> net fee 29M
+	// 3) acct_stripe_rev: stripe_subscription fee 29M + revocation restore 29M -> net fee 0
+	// 4) acct_no_fees: fleet spent_credits 500k, no fee or revocation rows -> 500k
+	for _, b := range []struct {
+		acct        string
+		paid, spent int64
+	}{
+		{"acct_bal_rev", 50 * usd, 0},
+		{"acct_bal_only", 50 * usd, 0},
+		{"acct_stripe_rev", 50 * usd, 0},
+		{"acct_no_fees", 10 * usd, 500_000},
+	} {
+		exec(`INSERT INTO prepaid_balances (account_id, paid_credits, spent_credits)
+			VALUES (?, ?, ?)`, b.acct, b.paid, b.spent)
+	}
+	exec(`INSERT INTO plan_fee_charges (account_id, tier, event_type, model, price_credits, agents, funding, period_start_ms, period_end_ms, idempotency_key, created_at_utc)
+		VALUES ('acct_bal_rev', 'unlimited', 'subscribe', 'm/u', ?, 1, 'balance', ?, ?, 'k_bal_rev', ?)`,
+		29*usd, nowMs, endMs, stamp)
+	var balRevChargeID int64
+	if err := db.QueryRowContext(ctx, `SELECT id FROM plan_fee_charges WHERE account_id = 'acct_bal_rev'`).Scan(&balRevChargeID); err != nil {
+		t.Fatal(err)
+	}
+	exec(`INSERT INTO plan_fee_revocations (charge_id, account_id, reason, restore_credits, actor, idempotency_key, created_at_utc)
+		VALUES (?, 'acct_bal_rev', 'operator_convert_payg', ?, 'operator', 'r_bal_rev', ?)`,
+		balRevChargeID, 10*usd, stamp)
+	exec(`INSERT INTO plan_fee_charges (account_id, tier, event_type, model, price_credits, agents, funding, period_start_ms, period_end_ms, idempotency_key, created_at_utc)
+		VALUES ('acct_bal_only', 'unlimited', 'subscribe', 'm/u', ?, 1, 'balance', ?, ?, 'k_bal_only', ?)`,
+		29*usd, nowMs, endMs, stamp)
+	exec(`INSERT INTO plan_fee_charges (account_id, tier, event_type, model, price_credits, agents, funding, period_start_ms, period_end_ms, idempotency_key, created_at_utc)
+		VALUES ('acct_stripe_rev', 'unlimited', 'subscribe', 'm/u', ?, 1, 'stripe_subscription', ?, ?, 'k_stripe_rev', ?)`,
+		29*usd, nowMs, endMs, stamp)
+	var stripeChargeID int64
+	if err := db.QueryRowContext(ctx, `SELECT id FROM plan_fee_charges WHERE account_id = 'acct_stripe_rev'`).Scan(&stripeChargeID); err != nil {
+		t.Fatal(err)
+	}
+	exec(`INSERT INTO plan_fee_revocations (charge_id, account_id, reason, restore_credits, actor, idempotency_key, created_at_utc)
+		VALUES (?, 'acct_stripe_rev', 'stripe_refund', ?, 'stripe_webhook', 'r_stripe_rev', ?)`,
+		stripeChargeID, 29*usd, stamp)
+
+	bStore, err := billing.NewStore(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := bStore.BackfillRoutedChargeRollupsSync(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	var legacySpent int64
+	if err := db.QueryRowContext(ctx, `
+		SELECT COALESCE(SUM(
+			pb.spent_credits
+		  + MAX(
+				COALESCE((SELECT SUM(c.price_credits) FROM plan_fee_charges c WHERE c.account_id = pb.account_id AND c.funding = 'balance'), 0)
+			  - COALESCE((SELECT SUM(r.restore_credits) FROM plan_fee_revocations r JOIN plan_fee_charges c ON c.id = r.charge_id WHERE r.account_id = pb.account_id AND c.funding = 'balance'), 0),
+				0
+			)
+		), 0)
+		FROM prepaid_balances pb`).Scan(&legacySpent); err != nil {
+		t.Fatal(err)
+	}
+	var billingSpent int64
+	for _, acct := range []string{"acct_bal_rev", "acct_bal_only", "acct_stripe_rev", "acct_no_fees"} {
+		bal, err := bStore.PrepaidBalanceFor(ctx, acct)
+		if err != nil {
+			t.Fatal(err)
+		}
+		billingSpent += bal.SpentCredits
+	}
+	resp := requestExplorer(t, h, http.MethodGet, "/admin/explorer/sales?days=30&spend_hours=24&include_gateway=false", "operator-key")
+	if resp.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", resp.Code, resp.Body.String())
+	}
+	got := decodeObject(t, resp)["balances"].(map[string]any)["spent_credits"]
+	want := float64(19*usd + 29*usd + 500_000)
+	if got != want || got != float64(legacySpent) || got != float64(billingSpent) {
+		t.Fatalf("spent_credits=%v want=%v legacy=%d billing=%d", got, want, legacySpent, billingSpent)
+	}
+}
+
 func TestSalesHourlyCutoffEquivalence(t *testing.T) {
 	h, db := newTestExplorer(t, nil)
+	ctx := context.Background()
 	now := time.Now().UTC().Truncate(time.Hour)
-	// RFC3339 'T' holds before and at sinceHour (24h ago), plus a legacy space-formatted
-	// hold on sinceHour's date (' ' < 'T' lexicographically, so raw created_at_utc >= sinceHour
-	// excluded it from hourly_spend while still counting it in daily_spend).
-	beforeHour := now.Add(-25 * time.Hour).Format(time.RFC3339Nano)
-	atHour := now.Add(-24 * time.Hour).Format(time.RFC3339Nano)
-	spaceSameDate := now.Add(-24 * time.Hour).Format("2006-01-02 15:04:05")
+	sinceDay := now.AddDate(0, 0, -7).Format("2006-01-02")
+	sinceHour := now.Add(-24 * time.Hour).Format("2006-01-02T15")
+
+	// Mixed RFC3339 'T' and legacy space-formatted rows across sinceDay, sinceHour,
+	// and a later date sharing the same hour (both 'T' and ' ' keys stay separate
+	// just like original SQL GROUP BY substr(created_at_utc, 1, 13)).
+	beforeDayT := now.AddDate(0, 0, -8).Format(time.RFC3339Nano)
+	beforeDaySp := now.AddDate(0, 0, -8).Format("2006-01-02 15:04:05")
+	onSinceDayT := sinceDay + "T00:05:00Z"
+	onSinceDaySp := sinceDay + " 00:05:00"
+	beforeHourT := now.Add(-25 * time.Hour).Format(time.RFC3339Nano)
+	beforeHourSp := now.Add(-25 * time.Hour).Format("2006-01-02 15:04:05")
+	atHourT := now.Add(-24 * time.Hour).Format(time.RFC3339Nano)
+	atHourSp := now.Add(-24 * time.Hour).Format("2006-01-02 15:04:05")
+	afterHourT := now.Add(-2 * time.Hour).Format(time.RFC3339Nano)
+	afterHourSp := now.Add(-2 * time.Hour).Format("2006-01-02 15:04:05")
+
 	tx, err := db.Begin()
 	if err != nil {
 		t.Fatal(err)
 	}
 	stmt, err := tx.Prepare(`INSERT INTO prepaid_holds (account_id, request_id, model, bound_credits, after_credit_id, status, charged_credits, created_at_utc, process_epoch)
-		VALUES ('acct_sp', ?, 'm/sp', 0, 0, 'charged', 250, ?, 'e')`)
+		VALUES (?, ?, 'm/sp', 0, 0, 'charged', ?, ?, 'e')`)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, row := range []struct{ id, ts string }{
-		{"t_before", beforeHour},
-		{"t_at", atHour},
-		{"sp_same_date", spaceSameDate},
+	for _, row := range []struct {
+		acct, id, ts string
+		credits      int64
+	}{
+		{"acct_old", "before_day_t", beforeDayT, 11},
+		{"acct_old", "before_day_sp", beforeDaySp, 12},
+		{"acct_d1", "since_day_t", onSinceDayT, 100},
+		{"acct_d2", "since_day_sp", onSinceDaySp, 110},
+		{"acct_h0", "before_hour_t", beforeHourT, 200},
+		{"acct_h0", "before_hour_sp", beforeHourSp, 210},
+		{"acct_h1", "at_hour_t", atHourT, 250},
+		{"acct_h2", "at_hour_sp", atHourSp, 260},
+		{"acct_h3", "after_hour_t", afterHourT, 300},
+		{"acct_h4", "after_hour_sp", afterHourSp, 310},
 	} {
-		if _, err := stmt.Exec(row.id, row.ts); err != nil {
+		if _, err := stmt.Exec(row.acct, row.id, row.credits, row.ts); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -1391,19 +1519,58 @@ func TestSalesHourlyCutoffEquivalence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := bStore.BackfillRoutedChargeRollupsSync(context.Background()); err != nil {
+	if err := bStore.BackfillRoutedChargeRollupsSync(ctx); err != nil {
 		t.Fatal(err)
 	}
+
+	legacyHourly, err := queryMaps(ctx, db, `
+		SELECT substr(created_at_utc, 1, 13) AS hour, model,
+		       COUNT(*) AS requests, SUM(charged_credits) AS credits, COUNT(DISTINCT account_id) AS accounts
+		FROM prepaid_holds
+		WHERE status = 'charged' AND charged_credits > 0 AND created_at_utc >= ?
+		GROUP BY 1, 2 ORDER BY 1, 2`, sinceHour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyDaily, err := queryMaps(ctx, db, `
+		SELECT substr(created_at_utc, 1, 10) AS day,
+		       COUNT(*) AS requests, SUM(charged_credits) AS credits, COUNT(DISTINCT account_id) AS accounts
+		FROM prepaid_holds
+		WHERE status = 'charged' AND charged_credits > 0 AND created_at_utc >= ?
+		GROUP BY 1 ORDER BY 1`, sinceDay)
+	if err != nil {
+		t.Fatal(err)
+	}
+
 	resp := requestExplorer(t, h, http.MethodGet, "/admin/explorer/sales?days=7&spend_hours=24", "operator-key")
 	if resp.Code != http.StatusOK {
 		t.Fatalf("status=%d body=%s", resp.Code, resp.Body.String())
 	}
 	body := decodeObject(t, resp)
 	hs := body["hourly_spend"].([]any)
-	if len(hs) != 1 || hs[0].(map[string]any)["credits"] != float64(250) {
-		t.Fatalf("hourly_spend=%v want only t_at (250 credits), exact parity with raw created_at_utc >= sinceHour", hs)
+	if len(hs) != len(legacyHourly) {
+		t.Fatalf("hourly len=%d want %d (got=%v want=%v)", len(hs), len(legacyHourly), hs, legacyHourly)
 	}
-	if got := sumField(t, body["daily_spend"].([]any), "credits", nil); got != float64(750) {
-		t.Fatalf("daily_spend total=%v want 750 (all three rows >= sinceDay)", got)
+	for i, want := range legacyHourly {
+		got := hs[i].(map[string]any)
+		if got["hour"] != want["hour"] || got["model"] != want["model"] ||
+			got["requests"] != float64(want["requests"].(int64)) ||
+			got["credits"] != float64(want["credits"].(int64)) ||
+			got["accounts"] != float64(want["accounts"].(int64)) {
+			t.Fatalf("hourly[%d]=%v want %v", i, got, want)
+		}
+	}
+	ds := body["daily_spend"].([]any)
+	if len(ds) != len(legacyDaily) {
+		t.Fatalf("daily len=%d want %d (got=%v want=%v)", len(ds), len(legacyDaily), ds, legacyDaily)
+	}
+	for i, want := range legacyDaily {
+		got := ds[i].(map[string]any)
+		if got["day"] != want["day"] ||
+			got["requests"] != float64(want["requests"].(int64)) ||
+			got["credits"] != float64(want["credits"].(int64)) ||
+			got["accounts"] != float64(want["accounts"].(int64)) {
+			t.Fatalf("daily[%d]=%v want %v", i, got, want)
+		}
 	}
 }

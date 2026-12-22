@@ -521,6 +521,69 @@ UPDATE unlimited_pace
 				t.Fatalf("boundary-2 with deferred+provisionalOpen > deferredMax: err=%v, want busy retry %s", err, unlimitedSlowLaneBusyRetry)
 			}
 			closeUnlimitedTest(t, store, hBoundary1.HoldID, 0, 0, 100, t2.Add(2*time.Second))
+
+			// Verify 24h aggregate unit conservation under sustained concurrent
+			// (inflight=2) heavy closes that exceed closeCapUnits and spill into
+			// deferred_units: total settled <= burst + rate*24h + deferredMax + inflight*maxReq.
+			const maxReq int64 = 168_000
+			store24 := openTestBillingStore(t)
+			cfg24 := bucketTestConfig(store24, 400_000)
+			cfg24.SlowLaneBurstUnits = 100_000
+			cfg24.SlowLaneInflightPerSeat = 2
+			cfg24.SlowLaneCloseDebitCapS = closeCapS
+			cfg24.SlowLaneDeferredMaxUnits = 1_200_000
+			store24.SetUnlimitedPlanConfig(cfg24)
+			acct24 := fmt.Sprintf("acct_defer_24h_cap_%d", closeCapS)
+			enterBucketSlowLane(t, store24, acct24, 1, t0)
+			type openH struct {
+				id      string
+				closeAt time.Time
+			}
+			var open []openH
+			var total int64
+			now := t0.Add(time.Second)
+			end := now.Add(24 * time.Hour)
+			for seq := 0; now.Before(end); {
+				kept := open[:0]
+				for _, h := range open {
+					if !h.closeAt.After(now) {
+						closeUnlimitedTest(t, store24, h.id, 672_000, 0, 0, h.closeAt)
+						total += maxReq
+					} else {
+						kept = append(kept, h)
+					}
+				}
+				open = kept
+				var retry time.Duration
+				for {
+					seq++
+					h, err := admitBucketTest(t, store24, acct24, fmt.Sprintf("c-%d", seq), now)
+					if err != nil {
+						retry = paceWait(t, err)
+						break
+					}
+					open = append(open, openH{id: h.HoldID, closeAt: now.Add(30 * time.Second)})
+				}
+				next := now.Add(retry)
+				for _, h := range open {
+					if h.closeAt.Before(next) {
+						next = h.closeAt
+					}
+				}
+				if next.After(end) {
+					now = end
+				} else {
+					now = next
+				}
+			}
+			for _, h := range open {
+				closeUnlimitedTest(t, store24, h.id, 672_000, 0, 0, end)
+				total += maxReq
+			}
+			bound := cfg24.SlowLaneBurstUnits + 400_000*24 + cfg24.SlowLaneDeferredMaxUnits + 2*maxReq
+			if total > bound {
+				t.Fatalf("closeCapS=%d 24h settled %d exceeds conservation bound %d", closeCapS, total, bound)
+			}
 		})
 	}
 

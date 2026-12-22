@@ -334,8 +334,7 @@ func (s *Server) waitUnlimitedPace(r *http.Request, req routedBillingAdmitReques
 		trace.waiterCapped = true
 		return resp, admitErr, trace
 	}
-	admitted := false
-	defer func() { ticket.leave(admitted) }()
+	defer ticket.leave()
 
 	start := time.Now()
 	// The hold counts from the request's arrival, so time already spent
@@ -353,20 +352,17 @@ func (s *Server) waitUnlimitedPace(r *http.Request, req routedBillingAdmitReques
 	releaseSlot()
 	trace.releasedLease = true
 
-	initialWait := admitErr.RetryAfter
-	if initialWait <= 0 {
-		initialWait = time.Second
-	}
-	nextProbeAt := start.Add(initialWait + unlimitedPaceWakeMargin)
-
 	// Wait until this request reaches the head of the per-account FIFO queue.
-	waitedInQueue, promotedAfterAdmit, turnOK := ticket.waitForTurn(r.Context(), deadline)
+	waitedInQueue, turnOK := ticket.waitForTurn(r.Context(), deadline)
 	if !turnOK {
 		trace.waited = time.Since(start)
 		return resp, admitErr, trace
 	}
 
-	probeNow := waitedInQueue && (promotedAfterAdmit || !time.Now().Before(nextProbeAt))
+	// A follower that waited behind another waiter probes immediately upon
+	// promotion so it never sleeps on a stale RetryAfter from arrival (whether
+	// the previous head was admitted, timed out, or disconnected).
+	probeNow := waitedInQueue
 	busyStreak := 0
 	for admitErr != nil && admitErr.Code == "plan_slow_lane_paced" {
 		if !probeNow {
@@ -375,14 +371,7 @@ func (s *Server) waitUnlimitedPace(r *http.Request, req routedBillingAdmitReques
 				break
 			}
 			var wait time.Duration
-			if waitedInQueue && trace.attempts == 0 {
-				wait = max(time.Until(nextProbeAt), 0)
-				if unlimitedPaceBusyRetryThreshold > 0 && admitErr.RetryAfter == unlimitedPaceBusyRetryThreshold {
-					busyStreak = 1
-				}
-			} else {
-				wait, busyStreak = paceWaitDuration(admitErr.RetryAfter, busyStreak)
-			}
+			wait, busyStreak = paceWaitDuration(admitErr.RetryAfter, busyStreak)
 			wait = min(wait, left)
 			if wait > 0 {
 				timer := time.NewTimer(wait)
@@ -403,9 +392,6 @@ func (s *Server) waitUnlimitedPace(r *http.Request, req routedBillingAdmitReques
 		trace.attempts++
 		resp, admitErr = s.admitRoutedBillingWithBalanceClamp(context.Background(), req)
 	}
-	if admitErr == nil {
-		admitted = true
-	}
 	trace.waited = time.Since(start)
 	return resp, admitErr, trace
 }
@@ -419,8 +405,7 @@ type unlimitedSlots struct {
 }
 
 type unlimitedPaceWaiter struct {
-	ready              chan struct{} // closed once when this waiter becomes queue head
-	promotedAfterAdmit bool          // set under u.mu before closing ready
+	ready chan struct{} // closed once when this waiter becomes queue head
 }
 
 type unlimitedPaceTicket struct {
@@ -431,29 +416,29 @@ type unlimitedPaceTicket struct {
 	once      sync.Once
 }
 
-func (t *unlimitedPaceTicket) waitForTurn(ctx context.Context, deadline time.Time) (waitedInQueue bool, promotedAfterAdmit bool, ok bool) {
+func (t *unlimitedPaceTicket) waitForTurn(ctx context.Context, deadline time.Time) (waitedInQueue bool, ok bool) {
 	select {
 	case <-t.w.ready:
-		return false, t.w.promotedAfterAdmit, true
+		return false, true
 	default:
 	}
 	left := time.Until(deadline)
 	if left <= 0 {
-		return true, false, false
+		return true, false
 	}
 	timer := time.NewTimer(left)
 	defer timer.Stop()
 	select {
 	case <-t.w.ready:
-		return true, t.w.promotedAfterAdmit, true
+		return true, true
 	case <-timer.C:
-		return true, false, false
+		return true, false
 	case <-ctx.Done():
-		return true, false, false
+		return true, false
 	}
 }
 
-func (t *unlimitedPaceTicket) leave(admitted bool) {
+func (t *unlimitedPaceTicket) leave() {
 	t.once.Do(func() {
 		t.u.mu.Lock()
 		idx := -1
@@ -469,9 +454,7 @@ func (t *unlimitedPaceTicket) leave(admitted bool) {
 			t.a.paceQueue = t.a.paceQueue[:len(t.a.paceQueue)-1]
 			t.a.pacing--
 			if idx == 0 && len(t.a.paceQueue) > 0 {
-				next := t.a.paceQueue[0]
-				next.promotedAfterAdmit = admitted || t.w.promotedAfterAdmit
-				close(next.ready)
+				close(t.a.paceQueue[0].ready)
 			}
 		}
 		t.u.mu.Unlock()

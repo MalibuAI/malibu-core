@@ -1116,17 +1116,17 @@ func TestUnlimitedPaceWaitersAreBounded(t *testing.T) {
 	if ticket, ok := u.enterPaceWait("b"); !ok {
 		t.Fatal("another account has its own pace waiters")
 	} else {
-		ticket.leave(false)
+		ticket.leave()
 	}
-	tickets[0].leave(false)
-	tickets[0].leave(false) // idempotent
+	tickets[0].leave()
+	tickets[0].leave() // idempotent
 	if ticket, ok := u.enterPaceWait("a"); !ok {
 		t.Fatal("a freed pace waiter place must be reusable")
 	} else {
-		ticket.leave(false)
+		ticket.leave()
 	}
 	for _, ticket := range tickets[1:] {
-		ticket.leave(false)
+		ticket.leave()
 	}
 }
 

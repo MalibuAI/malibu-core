@@ -542,30 +542,29 @@ func TestUnlimitedPaceWaitFIFOOrdering(t *testing.T) {
 	deadline := time.Now().Add(5 * time.Second)
 
 	// t1 is immediately head.
-	waited1, promoted1, ok1 := t1.waitForTurn(context.Background(), deadline)
-	if waited1 || promoted1 || !ok1 {
-		t.Fatalf("t1 waitForTurn = (%v, %v, %v), want (false, false, true)", waited1, promoted1, ok1)
+	waited1, ok1 := t1.waitForTurn(context.Background(), deadline)
+	if waited1 || !ok1 {
+		t.Fatalf("t1 waitForTurn = (%v, %v), want (false, true)", waited1, ok1)
 	}
 
 	// Cancel t2 (middle waiter) before t1 leaves; t2 must exit cleanly.
 	ctx2, cancel2 := context.WithCancel(context.Background())
 	t2Done := make(chan bool, 1)
 	go func() {
-		_, _, ok := t2.waitForTurn(ctx2, deadline)
-		t2.leave(false)
+		_, ok := t2.waitForTurn(ctx2, deadline)
+		t2.leave()
 		t2Done <- ok
 	}()
 
 	// t3 waits behind t1 (and initially t2).
 	type t3Res struct {
-		waited   bool
-		promoted bool
-		ok       bool
+		waited bool
+		ok     bool
 	}
 	t3Done := make(chan t3Res, 1)
 	go func() {
-		w, p, ok := t3.waitForTurn(context.Background(), deadline)
-		t3Done <- t3Res{w, p, ok}
+		w, ok := t3.waitForTurn(context.Background(), deadline)
+		t3Done <- t3Res{w, ok}
 	}()
 
 	time.Sleep(15 * time.Millisecond)
@@ -581,17 +580,17 @@ func TestUnlimitedPaceWaitFIFOOrdering(t *testing.T) {
 	case <-time.After(20 * time.Millisecond):
 	}
 
-	// t1 exits after admission -> t3 is immediately promoted with promotedAfterAdmit=true.
-	t1.leave(true)
+	// t1 exits -> t3 is immediately promoted.
+	t1.leave()
 	select {
 	case r := <-t3Done:
-		if !r.waited || !r.promoted || !r.ok {
-			t.Fatalf("t3 after t1 admitted: got %+v, want {waited:true promoted:true ok:true}", r)
+		if !r.waited || !r.ok {
+			t.Fatalf("t3 after t1 left: got %+v, want {waited:true ok:true}", r)
 		}
 	case <-time.After(time.Second):
 		t.Fatal("t3 was not promoted after t1 left")
 	}
-	t3.leave(true)
+	t3.leave()
 
 	slots.mu.Lock()
 	leaked := len(slots.accounts)
@@ -706,15 +705,18 @@ func TestUnlimitedPaceHeadCancelPromotesFollower(t *testing.T) {
 		unlimitedPaceWakeMargin = oldMargin
 	})
 
+	// Verify head cancellation promotes the waiting follower promptly and probes
+	// immediately instead of sleeping on its stale initial RetryAfter (5s).
 	e := newUnlimitedHarness(t, 4)
 	e.mu.Lock()
-	e.paced, e.paceMs = 2, 100 // both initial admits get paced (100ms); follower's re-admit succeeds
+	e.paced, e.paceMs = 2, 5_000 // both initial admits get 5s paced; follower's post-promotion probe succeeds immediately
 	e.mu.Unlock()
 
 	ctxHead, cancelHead := context.WithCancel(context.Background())
 	var wg sync.WaitGroup
 	wg.Add(2)
 	var followerCode int
+	var followerElapsed time.Duration
 	go func() {
 		defer wg.Done()
 		_ = e.doCtx(ctxHead, unlimitedTestModel, "head", nil)
@@ -722,7 +724,9 @@ func TestUnlimitedPaceHeadCancelPromotesFollower(t *testing.T) {
 	time.Sleep(15 * time.Millisecond)
 	go func() {
 		defer wg.Done()
+		start := time.Now()
 		followerCode = e.do(unlimitedTestModel, "follower", nil).Code
+		followerElapsed = time.Since(start)
 	}()
 	time.Sleep(25 * time.Millisecond)
 	cancelHead()
@@ -730,6 +734,9 @@ func TestUnlimitedPaceHeadCancelPromotesFollower(t *testing.T) {
 
 	if followerCode != http.StatusOK {
 		t.Fatalf("follower after head cancel: code=%d, want 200", followerCode)
+	}
+	if followerElapsed >= 500*time.Millisecond {
+		t.Fatalf("follower waited %s after head cancel instead of probing promptly (stale 5s RetryAfter)", followerElapsed)
 	}
 	e.srv.unlimitedSlots.mu.Lock()
 	leaked := len(e.srv.unlimitedSlots.accounts)

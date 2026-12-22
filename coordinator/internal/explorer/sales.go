@@ -527,10 +527,14 @@ type spendBucket struct {
 	accounts map[string]struct{}
 }
 
+// prepaid_holds.account_id is TEXT NOT NULL (billing/prepaid.go); skip empty
+// account IDs defensively for strict parity with SQL COUNT(DISTINCT account_id).
 func (b *spendBucket) add(accountID string, reqs, credits int64) {
 	b.requests += reqs
 	b.credits += credits
-	b.accounts[accountID] = struct{}{}
+	if accountID != "" {
+		b.accounts[accountID] = struct{}{}
+	}
 }
 
 func asString(v any, col string) (string, error) {

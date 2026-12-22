@@ -1,11 +1,22 @@
 # SPEC-022 - Verified model settlement
 
-Version: v0.4.23
+Version: v0.4.24
 Status: Draft, lock-ready after round-4 closure
 Date drafted: 2026-06-30
 Depends on: SPEC-001, SPEC-002, SPEC-005, SPEC-006, SPEC-008, SPEC-010, SPEC-011, SPEC-015, SPEC-016, SPEC-042, SPEC-046, SPEC-047
 
 ## Change log
+
+### v0.4.24 (2026-12-22)
+
+R-5.6 and R-14.7 state the forwarded completion of a gateway-ended stream of
+encrypted frames. It is the provider-reported completion when
+the clear usage chunk had arrived, and otherwise a delivered-size lower bound
+that the gateway derives from clear frame fields without reading content. The
+rule that the buyer is debited no more than the verified completion is
+unchanged. Under `observe` the gateway debit for such a stream can exceed the
+completion on the coordinator's row, which stays 0 (SPEC-049-R015). No wire,
+schema or receipt change.
 
 ### v0.4.23 (2026-12-18)
 
@@ -1406,7 +1417,11 @@ delivered to the gateway, and the difference is billed to neither party. For
 completion is the provider-reported completion when the provider's usage
 chunk was already forwarded; otherwise it is the gateway's byte-based
 estimate, ceil(forwarded bytes / 4), capped at the request's completion
-limit.
+limit. For a stream of encrypted frames (SPEC-041, SPEC-049) the gateway
+cannot read the forwarded bytes. There the forwarded completion is the
+provider-reported completion once the clear usage chunk has arrived, and
+otherwise a delivered-size lower bound derived from the clear fields of the
+forwarded frames, capped at the reserved output (v0.4.24).
 
 (v0.4.20) Streamed native `buyer_cancel`. The native receipt binds the
 delivered prefix the coordinator fixed (SPEC-015 §N.7 boundary) but signs
@@ -2272,9 +2287,14 @@ a payable row without a `relay_blind_settled` verdict. Under `observe` and
 R-14.7. Partial output. R-5.5 and R-5.6 apply. The receipt binds the emitted
 prefix digest, its byte count, and partial usage. The gateway delivered-only
 bound applies. For the privacy class the gateway cannot count completion
-tokens from ciphertext, so its forwarded-completion estimate is 0
-(SPEC-049-R015) and buyer final debit for a gateway-ended privacy stream is at
-most the verified prompt.
+tokens from ciphertext, so its forwarded completion for a gateway-ended
+privacy stream is the delivered-size lower bound of R-5.6, or the
+provider-reported completion once the clear usage chunk has arrived (v0.4.24).
+The buyer's final debit is the verified prompt plus the smaller of the
+verified completion and that forwarded completion. The coordinator's own
+delivered-output estimate for such a row stays 0 (SPEC-049-R015), so under
+`observe` the gateway debit for these early ends can exceed the completion
+count on the coordinator row.
 
 R-14.8. Rollout and rollback. The order is: coordinator with the outcome
 migration, then gateway, then a provider CLI candidate that advertises the

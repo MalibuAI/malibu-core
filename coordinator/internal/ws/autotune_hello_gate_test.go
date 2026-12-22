@@ -1014,6 +1014,8 @@ func TestInactiveBootstrapIdentityNeverFallsBackToLivePool(t *testing.T) {
 		cfg.Providers = nil
 		cfg.Auth.RequireProviderTokens = true
 		cfg.Auth.AllowTokenlessProvisionalBootstrap = true
+		// Tokenless admission under test is served only with this key false.
+		cfg.Auth.RequireCredentialForAdmission = false
 		cfg.Tier2.RequireEncryptedLeg = true
 	})
 	defer h.HTTP.Close()

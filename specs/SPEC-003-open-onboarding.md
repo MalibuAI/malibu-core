@@ -1,6 +1,8 @@
 # SPEC-003 — Open Onboarding: Distribution, Lifecycle & Onboarding UX
 
-**Version:** 0.12.5 (2026-12-05, revoked provider IDs are not re-claimable tokenless; revoke closes live sessions)
+**Version:** 0.12.6 (2026-12-23, provider admission requires a validated provider token)
+
+**Change log v0.12.6 (2026-12-23):** Adds FR-C9.8 and the key `auth.require_credential_for_admission` (default true). The rule applies only with `auth.require_provider_tokens=true`. A provider WebSocket session is then admitted only with a validated provider token, or through the FR-C9.1 first-message mint when the message carries a referral code that the mint validates and redeems. Under the rule that mint always validates and redeems the code, whatever `referrals.require_for_registration` says. The v2 credential-bootstrap exchange (FR-C9.7) is served as before and admits no session. A tokenless first message with no referral code, and a tokenless sandboxed session (SPEC-032), are closed with `CloseInvalidToken / "provider_token_required"`. With the key false, behavior is unchanged from v0.12.5. FR-C9.5 names the key in the production settings.
 
 **Change log v0.12.5 (2026-12-05):** FR-C9.4 adds (e) and (f). (e) No mint without proof of an existing token (the WebSocket tokenless mint, both app-track register mints) may issue a token for a `provider_id` that has any revoked `provider_tokens` row; only an operator issue (`coordinator-cli issue-token`) gives that `provider_id` a new token. Each such mint checks this inside its insert transaction. `prune-tokens` now revokes ordinary rows instead of deleting them, so pruned `provider_id`s keep revoked history. (f) The coordinator MUST close a live session once the token row it was admitted on is no longer active, checked every 5 seconds. The flag-flip runbook's revoke-and-reconnect option now ends with an operator issue.
 
@@ -813,7 +815,14 @@ Production deployments intending public `curl|bash` provider onboarding MUST run
 auth:
   require_provider_tokens: true
   allow_tokenless_provisional_bootstrap: true
+  require_credential_for_admission: true
 ```
+
+`allow_tokenless_provisional_bootstrap` keeps the tokenless WebSocket upgrade
+open, which the credential-bootstrap exchange needs.
+`require_credential_for_admission` (FR-C9.8, default true) then limits what a
+tokenless connection may do to that exchange and to a referral-backed
+first-message mint.
 
 Invite-only deployments using the legacy operator-token path MAY keep
 `allow_tokenless_provisional_bootstrap=false`, but then each new provider needs an
@@ -877,6 +886,69 @@ code_digest)` consumes no additional capacity; presenting another code for an
 already-attributed provider fails without consuming either issuer. Referral
 semantics, serving qualification, invite balance, and advocacy rewards are owned
 by SPEC-034 and are not duplicated here.
+
+**FR-C9.8. Admission requires a provider credential (v0.12.6).**
+Config key: `auth.require_credential_for_admission` (boolean, default `true`).
+The rule applies only when both `auth.require_provider_tokens` and this key
+are true. When `auth.require_provider_tokens` is false the key has no effect.
+
+Under the rule a provider WebSocket session is admitted in exactly two ways:
+
+1. Its upgrade carried a provider token that the coordinator validated
+   (including a fresh bootstrap token).
+2. It has no token, its first message (`hello` or `auth_request`) carries a
+   non-empty `referral_code`, the session is not sandboxed, and the FR-C9.1
+   mint issues it a token after validating and redeeming that code in the
+   mint transaction. Under the rule the mint MUST validate and redeem the
+   code whatever `referrals.require_for_registration` says. The `pair_ot`
+   that FR-C10 returns is an output of this mint, not an input to it.
+
+The v2 credential-bootstrap exchange (`auth_request` with
+`credential_bootstrap: true`, FR-C9.7) is served without a token as before. It
+mints a credential, admits no session and registers no pool entry. For that
+mint the rule relies on `referrals.require_for_registration`: FR-C9.8 does not
+itself make the credential-bootstrap mint require a code. Config load already
+rejects `auth.allow_tokenless_provisional_bootstrap=true` with
+`referrals.require_for_registration=false`, so wherever the tokenless upgrade
+is open, the credential-bootstrap mint redeems a referral code under FR-C9.7.
+
+Refusals:
+
+- A first message on a connection without a validated token and without a
+  `referral_code` MUST be refused once it is classified as `hello` (v1) or
+  `auth_request` (v2), with `CloseInvalidToken` (4005) and reason
+  `provider_token_required`. On v2 the coordinator first sends an `auth_response`
+  with `status: "rejected"` and error code `provider_token_required`. This happens
+  before admission is evaluated or reserved.
+- A sandboxed session (no verified evidence, or a loopback runtime source;
+  SPEC-032) without a validated token MUST be refused with the same code and
+  reason before admission is reserved, with or without a `referral_code`: the
+  sandbox mints no credential.
+- A mint that does not accept the code (malformed, unknown, expired, revoked
+  or spent) closes with `CloseInvalidToken / "invalid_token"` as in FR-C9.4.
+  Under the rule the session that lost a concurrent mint for the same
+  `provider_id` is closed the same way and is not admitted as
+  `AuthBearerlessDuplicate`.
+- Before the admission is committed the coordinator MUST refuse, with
+  `provider_token_required`, any session that has neither a validated token
+  nor a token minted for it.
+- No refusal above may leave a provisional admission record, a pool entry, a
+  last-known provider row, a token row or a referral redemption, and none
+  consumes the hourly provisional admission budget (SPEC-002 FR-P16).
+
+Also:
+
+- The tokenless WebSocket upgrade itself is still governed by
+  `auth.allow_tokenless_provisional_bootstrap`.
+- Unchanged: the credential-bootstrap exchange and its referral handling
+  (FR-C9.7), v1 and v2 sessions that present a validated token, and FR-C9.4
+  (e) and (f).
+- The connection event for a `provider_token_required` refusal is `auth_rejected`
+  with close code 4005 and close reason `provider_token_required`. The reason
+  is distinct from `invalid_token`, which asks a client to replace a
+  credential it presented.
+
+With the key false, the FR-C9.1 to FR-C9.5 behavior above applies unchanged.
 
 **FR-C10. `pair_ot` minting policy on provisional admission.**
 

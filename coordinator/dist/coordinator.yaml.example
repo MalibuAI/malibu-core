@@ -157,6 +157,12 @@ auth:
   # provider to receive and persist its own provider_token. Tokenless reconnects
   # for provider IDs with a used active token still fail closed.
   allow_tokenless_provisional_bootstrap: true
+  # Applies only with require_provider_tokens: true. A provider session is
+  # admitted only with a validated provider token, or through a first-message
+  # mint backed by a referral code. The v2 credential-bootstrap exchange is
+  # served as before. Other tokenless sessions close with
+  # "provider_token_required".
+  require_credential_for_admission: true
 
 storage:
   db_path: "/var/lib/macprovider/coordinator.db"

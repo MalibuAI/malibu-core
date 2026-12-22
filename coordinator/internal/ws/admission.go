@@ -2,6 +2,8 @@ package ws
 
 import (
 	"context"
+	"net/netip"
+	"strings"
 	"sync"
 	"time"
 
@@ -15,6 +17,44 @@ import (
 // hostname, model_id) persist immediately so dashboards survive a restart.
 const admissionTelemetryPersistInterval = time.Minute
 
+// admissionSourceTrackMax caps the number of source addresses held in the
+// per-source new-ID window. Entries are added only when a new provisional ID
+// is recorded and are dropped once their window has passed. At the cap, a
+// source that is not yet tracked is refused until entries expire.
+const admissionSourceTrackMax = 4096
+
+// admissionSourceUnparsedKey is the one shared per-source key for a source
+// address that is empty or does not parse as an IP address.
+const admissionSourceUnparsedKey = "unparsed"
+
+// admissionSourceKey maps a session's source address to its per-source
+// budget key. An IPv4 address (including an IPv4-mapped IPv6 address) is
+// keyed on the full address, an IPv6 address on its /64 prefix. An empty or
+// unparsable source uses one shared key. A loopback source means no
+// forwarding proxy supplied a client address; it is exempt from the
+// per-source budget and reported with exempt=true.
+func admissionSourceKey(source string) (key string, exempt bool) {
+	addr, err := netip.ParseAddr(strings.TrimSpace(source))
+	if err != nil {
+		return admissionSourceUnparsedKey, false
+	}
+	addr = addr.Unmap().WithZone("")
+	if addr.IsLoopback() {
+		return "", true
+	}
+	if addr.Is4() {
+		return addr.String(), false
+	}
+	return netip.PrefixFrom(addr, 64).Masked().String(), false
+}
+
+// admissionSourceHold identifies in-flight reservations of one provider ID
+// from one per-source key.
+type admissionSourceHold struct {
+	providerID string
+	key        string
+}
+
 type AdmissionManager struct {
 	mu             sync.Mutex
 	cfg            config.AdmissionConfig
@@ -24,6 +64,15 @@ type AdmissionManager struct {
 	records        map[string]*ProvisionalRecord
 	rejected       map[string]string
 	requestWindows map[string][]time.Time
+	// sourceAdmissions holds, per source key (admissionSourceKey), the times
+	// at which a new provisional ID from that source was recorded (rolling 60
+	// minutes). sourcePending counts in-flight reservations per (provider ID,
+	// source key), so each session releases only its own hold. Both are
+	// in-process only and are not part of AdmissionState: a restart starts
+	// every source with an empty window, while the global hourly budget in
+	// admissions is persisted.
+	sourceAdmissions map[string][]time.Time
+	sourcePending    map[admissionSourceHold]int
 	// lastTelemetryPersist is in-process only. Last-seen-only heartbeat
 	// refreshes coalesce to one full-blob SQLite rewrite per interval for the
 	// whole manager (not per provider), so a connected fleet cannot convoy
@@ -83,6 +132,9 @@ func NewAdmissionManager(cfg config.AdmissionConfig, now func() time.Time) *Admi
 		records:        map[string]*ProvisionalRecord{},
 		rejected:       map[string]string{},
 		requestWindows: map[string][]time.Time{},
+
+		sourceAdmissions: map[string][]time.Time{},
+		sourcePending:    map[admissionSourceHold]int{},
 	}
 }
 
@@ -102,21 +154,32 @@ func (a *AdmissionManager) ReserveAdmission(hello Hello, pinned bool, connectedP
 }
 
 func (a *AdmissionManager) AdmitAs(hello Hello, tier pool.Tier, connectedProvisional int) (pool.Tier, gobwas.StatusCode, string) {
+	return a.AdmitAsFromSource(hello, tier, connectedProvisional, "")
+}
+
+// AdmitAsFromSource is AdmitAs with the session's source address, which keys
+// the per-source budget for new provisional IDs (admissionSourceKey).
+func (a *AdmissionManager) AdmitAsFromSource(hello Hello, tier pool.Tier, connectedProvisional int, source string) (pool.Tier, gobwas.StatusCode, string) {
 	if tier == pool.TierPinned {
 		return pool.TierPinned, 0, ""
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return a.evaluateAdmissionLocked(hello, tier, connectedProvisional, true)
+	return a.evaluateAdmissionLocked(hello, source, tier, connectedProvisional, true)
 }
 
 func (a *AdmissionManager) CheckAdmitAs(hello Hello, tier pool.Tier, connectedProvisional int) (pool.Tier, gobwas.StatusCode, string) {
+	return a.CheckAdmitAsFromSource(hello, tier, connectedProvisional, "")
+}
+
+// CheckAdmitAsFromSource is CheckAdmitAs with the session's source address.
+func (a *AdmissionManager) CheckAdmitAsFromSource(hello Hello, tier pool.Tier, connectedProvisional int, source string) (pool.Tier, gobwas.StatusCode, string) {
 	if tier == pool.TierPinned {
 		return pool.TierPinned, 0, ""
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return a.evaluateAdmissionLocked(hello, tier, connectedProvisional, false)
+	return a.evaluateAdmissionLocked(hello, source, tier, connectedProvisional, false)
 }
 
 func (a *AdmissionManager) CheckAdmitAsWithoutCapacity(hello Hello, tier pool.Tier) (pool.Tier, gobwas.StatusCode, string) {
@@ -136,14 +199,26 @@ func (a *AdmissionManager) CheckAdmitAsWithoutCapacity(hello Hello, tier pool.Ti
 }
 
 func (a *AdmissionManager) ReserveAdmissionAs(hello Hello, tier pool.Tier, connectedProvisional int) (pool.Tier, gobwas.StatusCode, string) {
+	return a.ReserveAdmissionAsFromSource(hello, tier, connectedProvisional, "")
+}
+
+// ReserveAdmissionAsFromSource is ReserveAdmissionAs with the session's
+// source address. A reservation for a new provisional ID counts against the
+// source's budget until it is released with ReleasePendingProvisionalFor.
+func (a *AdmissionManager) ReserveAdmissionAsFromSource(hello Hello, tier pool.Tier, connectedProvisional int, source string) (pool.Tier, gobwas.StatusCode, string) {
 	if tier == pool.TierPinned {
 		return pool.TierPinned, 0, ""
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	tier, code, reason := a.evaluateAdmissionLocked(hello, tier, connectedProvisional, false)
+	tier, code, reason := a.evaluateAdmissionLocked(hello, source, tier, connectedProvisional, false)
 	if code == 0 && tier == pool.TierProvisional {
 		a.pending++
+		if _, known := a.records[hello.ProviderID]; !known {
+			if key, active := a.sourceBudgetKey(source); active {
+				a.sourcePending[admissionSourceHold{providerID: hello.ProviderID, key: key}]++
+			}
+		}
 	}
 	return tier, code, reason
 }
@@ -153,6 +228,13 @@ func (a *AdmissionManager) CommitReservedAdmission(hello Hello, pinned bool) poo
 }
 
 func (a *AdmissionManager) CommitReservedAdmissionAs(hello Hello, tier pool.Tier) pool.Tier {
+	return a.CommitReservedAdmissionAsFromSource(hello, tier, "")
+}
+
+// CommitReservedAdmissionAsFromSource is CommitReservedAdmissionAs with the
+// session's source address. Recording a new provisional ID adds one entry to
+// that source's window.
+func (a *AdmissionManager) CommitReservedAdmissionAsFromSource(hello Hello, tier pool.Tier, source string) pool.Tier {
 	if tier == pool.TierPinned {
 		a.RefreshTelemetry(hello.ProviderID, hello.Hostname, hello.ModelID, hello.BinaryVersion)
 		return pool.TierPinned
@@ -163,7 +245,7 @@ func (a *AdmissionManager) CommitReservedAdmissionAs(hello Hello, tier pool.Tier
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	a.recordAdmissionLocked(hello, a.now())
+	a.recordAdmissionLocked(hello, source, a.now())
 	return pool.TierProvisional
 }
 
@@ -230,7 +312,7 @@ func normalizeAdmissionTier(tier pool.Tier) pool.Tier {
 	}
 }
 
-func (a *AdmissionManager) evaluateAdmissionLocked(hello Hello, tier pool.Tier, connectedProvisional int, record bool) (pool.Tier, gobwas.StatusCode, string) {
+func (a *AdmissionManager) evaluateAdmissionLocked(hello Hello, source string, tier pool.Tier, connectedProvisional int, record bool) (pool.Tier, gobwas.StatusCode, string) {
 	tier = normalizeAdmissionTier(tier)
 	if _, ok := a.rejected[hello.ProviderID]; ok {
 		return pool.TierRejected, CloseBanned, "banned: provider " + hello.ProviderID + " has been rejected by operator"
@@ -247,18 +329,81 @@ func (a *AdmissionManager) evaluateAdmissionLocked(hello Hello, tier pool.Tier, 
 	if connectedProvisional+a.pending >= a.cfg.ProvisionalPoolMax {
 		return pool.TierProvisional, CloseProvisionalPoolFull, "provisional_pool_full: max " + itoa(a.cfg.ProvisionalPoolMax) + " provisional providers reached"
 	}
-	if _, known := a.records[hello.ProviderID]; !known && len(a.admissions) >= a.cfg.ProvisionalAdmissionRatePerHour {
+	_, known := a.records[hello.ProviderID]
+	if !known && len(a.admissions) >= a.cfg.ProvisionalAdmissionRatePerHour {
 		return pool.TierProvisional, CloseProvisionalRateLimited, "provisional_rate_limited: max " + itoa(a.cfg.ProvisionalAdmissionRatePerHour) + " admissions per hour"
+	}
+	// Per-source budget for new IDs. A refusal here records nothing, so it
+	// leaves the global hourly budget untouched. Known IDs are not counted.
+	if key, active := a.sourceBudgetKey(source); !known && active && !a.sourceHasBudgetLocked(key, hello.ProviderID, cutoff) {
+		return pool.TierProvisional, CloseProvisionalRateLimited, "provisional_rate_limited: max " + itoa(a.cfg.ProvisionalAdmissionRatePerSourcePerHour) + " admissions per source per hour"
 	}
 	if !record {
 		return pool.TierProvisional, 0, ""
 	}
 	a.pending++
-	a.recordAdmissionLocked(hello, now)
+	a.recordAdmissionLocked(hello, source, now)
 	return pool.TierProvisional, 0, ""
 }
 
-func (a *AdmissionManager) recordAdmissionLocked(hello Hello, now time.Time) {
+// sourceBudgetKey returns the per-source budget key for source and whether
+// the budget applies to it.
+func (a *AdmissionManager) sourceBudgetKey(source string) (string, bool) {
+	if a.cfg.ProvisionalAdmissionRatePerSourcePerHour <= 0 {
+		return "", false
+	}
+	key, exempt := admissionSourceKey(source)
+	return key, !exempt
+}
+
+// sourceHasBudgetLocked reports whether the source key may have one more new
+// provisional ID admitted. It counts the IDs recorded for the key inside the
+// window plus its in-flight reservations for other IDs that are not yet
+// recorded.
+func (a *AdmissionManager) sourceHasBudgetLocked(source, providerID string, cutoff time.Time) bool {
+	window, tracked := a.sourceAdmissions[source]
+	if tracked {
+		window = keepAfter(window, cutoff)
+		if len(window) == 0 {
+			delete(a.sourceAdmissions, source)
+			tracked = false
+		} else {
+			a.sourceAdmissions[source] = window
+		}
+	}
+	used := len(window)
+	for hold := range a.sourcePending {
+		if hold.key != source || hold.providerID == providerID {
+			continue
+		}
+		if _, recorded := a.records[hold.providerID]; !recorded {
+			used++
+		}
+	}
+	if used >= a.cfg.ProvisionalAdmissionRatePerSourcePerHour {
+		return false
+	}
+	if !tracked && len(a.sourceAdmissions) >= admissionSourceTrackMax {
+		a.pruneSourceAdmissionsLocked(cutoff)
+		if len(a.sourceAdmissions) >= admissionSourceTrackMax {
+			return false
+		}
+	}
+	return true
+}
+
+func (a *AdmissionManager) pruneSourceAdmissionsLocked(cutoff time.Time) {
+	for source, window := range a.sourceAdmissions {
+		window = keepAfter(window, cutoff)
+		if len(window) == 0 {
+			delete(a.sourceAdmissions, source)
+			continue
+		}
+		a.sourceAdmissions[source] = window
+	}
+}
+
+func (a *AdmissionManager) recordAdmissionLocked(hello Hello, source string, now time.Time) {
 	rec := a.records[hello.ProviderID]
 	if rec == nil {
 		rec = &ProvisionalRecord{
@@ -268,6 +413,9 @@ func (a *AdmissionManager) recordAdmissionLocked(hello Hello, now time.Time) {
 		}
 		a.records[hello.ProviderID] = rec
 		a.admissions = append(a.admissions, now)
+		if key, active := a.sourceBudgetKey(source); active {
+			a.sourceAdmissions[key] = append(keepAfter(a.sourceAdmissions[key], now.Add(-time.Hour)), now)
+		}
 	}
 	rec.LastSeenAt = now
 	rec.Hostname = hello.Hostname
@@ -282,6 +430,27 @@ func (a *AdmissionManager) ReleasePendingProvisional() {
 	defer a.mu.Unlock()
 	if a.pending > 0 {
 		a.pending--
+	}
+}
+
+// ReleasePendingProvisionalFor releases one pending provisional reservation
+// made for providerID from source, and the one per-source hold that
+// reservation took, if any. Holds of other sessions are left in place.
+func (a *AdmissionManager) ReleasePendingProvisionalFor(providerID, source string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.pending > 0 {
+		a.pending--
+	}
+	key, exempt := admissionSourceKey(source)
+	if exempt {
+		return
+	}
+	hold := admissionSourceHold{providerID: providerID, key: key}
+	if n := a.sourcePending[hold]; n > 1 {
+		a.sourcePending[hold] = n - 1
+	} else if n == 1 {
+		delete(a.sourcePending, hold)
 	}
 }
 
@@ -470,6 +639,7 @@ func (a *AdmissionManager) Prune(cutoff time.Time) (deletedRecords, deletedRejec
 		}
 		deletedTimePoints += before - len(pruned)
 	}
+	a.pruneSourceAdmissionsLocked(a.now().Add(-time.Hour))
 	beforeAdmissions := len(a.admissions)
 	a.admissions = keepAfter(a.admissions, cutoff)
 	deletedTimePoints += beforeAdmissions - len(a.admissions)

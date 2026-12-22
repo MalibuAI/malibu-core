@@ -78,8 +78,8 @@ func TestBuyerCancelBeforeProviderAcceptsIsNotAProviderDisconnect(t *testing.T) 
 				strings.NewReader(`{"model":"model-a","stream":`+tc.stream+`,"messages":[{"role":"user","content":"hello"}]}`)).WithContext(ctx)
 			server.Handler().ServeHTTP(httptest.NewRecorder(), req)
 
-			if len(dispatched) != 1 {
-				t.Fatalf("dispatched to %v, want one attempt and no failover", dispatched)
+			if len(dispatched) != 1 || dispatched[0] != "p1" {
+				t.Fatalf("dispatched to %v, want one attempt on p1 and no failover", dispatched)
 			}
 			rows := queryAllRequestLogRows(t, dbPath)
 			if len(rows) != 1 {

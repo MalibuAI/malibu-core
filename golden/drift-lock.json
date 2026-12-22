@@ -3,7 +3,7 @@
   "paths": {
     "buyer-auth": {
       "spec_file": "golden/specs/buyer-auth.spec.json",
-      "spec_sha256": "f8883904c96f70f658259b67db7a241ce566c3d2712332bd72c57b989d87559d",
+      "spec_sha256": "fa51dc74a9c637a34c5014b760fdc0b2fff4142fde4807320083963a4dbe63ac",
       "broken_config": "golden/specs/buyer-auth.broken.json",
       "broken_sha256": "ef255780de884b7700458cba5be4fe0e70b0db9f7b2d85d03c98223b916e05f8",
       "modeled_files": [
@@ -50,7 +50,7 @@
     },
     "inference-loop": {
       "spec_file": "golden/specs/inference-loop.spec.json",
-      "spec_sha256": "1bc3f13c7cdaefd859d4db8d777f71e6715960fed43c6f250e5e59dce1056661",
+      "spec_sha256": "abb20cc4b8356f4ebbfae128e0689adc79ad17d09855ac107e444df70b3da5b1",
       "broken_config": "golden/specs/inference-loop.broken.json",
       "broken_sha256": "0ba5b48555a47736c33debbe97ed2f4d5442b17fba102ee49ab0c6e1b8cf7ae8",
       "modeled_files": [
@@ -206,7 +206,7 @@
     },
     "receipt-verification": {
       "spec_file": "golden/specs/receipt-verification.spec.json",
-      "spec_sha256": "96423f2fc29e30f428ee9081f83859b7cbc1a8a1ecb7b13a65d69e306bd4e989",
+      "spec_sha256": "8762accfdd15e008e410b02f29edde87dfae5438f62f7d625ca2a040f537d9e6",
       "broken_config": "golden/specs/receipt-verification.broken.json",
       "broken_sha256": "bd2ad03eb805221e714f30666790c2263f09973bb86b9376736f63a68f774916",
       "modeled_files": [

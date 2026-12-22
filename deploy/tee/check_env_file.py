@@ -17,7 +17,19 @@ MIN_BYTES = {
     "MALIBU_SUPPORT_WEBHOOK_SECRET": 32,
     "MALIBU_SUPPORT_AGENT_TOKEN": 32,
     "MALIBU_SUPPORT_APPROVER_TOKEN": 32,
+    "GATEWAY_ADMIN_KEY": 32,
+    "GATEWAY_REPLICATION_KEY": 32,
+    "GATEWAY_ADMIN_READ_KEY": 32,
 }
+# The gateway refuses to start when two of these hold the same value: each
+# operator key has its own scope and none may equal the key the gateway
+# presents to the coordinator.
+DISTINCT_VALUES = (
+    "COORDINATOR_OPERATOR_KEY",
+    "GATEWAY_ADMIN_KEY",
+    "GATEWAY_REPLICATION_KEY",
+    "GATEWAY_ADMIN_READ_KEY",
+)
 HTTPS_ONLY = ("MALIBU_SUPPORT_WEBHOOK_URL",)
 # In TEE deployments, the peer replication seed is derived in-enclave by
 # peer-key-init from dstack getKey("malibu-gateway-peer/v1") and written to a
@@ -51,6 +63,14 @@ def parse_env(text):
     return dict(parse_env_entries(text))
 
 
+def _unquoted(val):
+    """The value without one pair of surrounding quotes, as the env loader reads it."""
+    val = val.strip()
+    if len(val) >= 2 and val[0] == val[-1] and val[0] in "'\"":
+        return val[1:-1]
+    return val
+
+
 def check(compose_text, env_text):
     required = sorted(set(re.findall(r"\$\{([A-Z][A-Z0-9_]*):?\?[^}]*\}", compose_text)))
     entries = parse_env_entries(env_text)
@@ -80,6 +100,15 @@ def check(compose_text, env_text):
             elif not re.fullmatch(r"[a-z0-9.\-:]+", u.hostname):
                 # Catches template placeholders such as <worker-url>; DNS names, IP literals still pass.
                 errors.append(f"{name}: host has characters outside DNS/IP form (placeholder left in?)")
+    seen = {}
+    for name in DISTINCT_VALUES:
+        val = _unquoted(env.get(name, ""))
+        if name not in required or not val:
+            continue
+        if val in seen:
+            errors.append(f"{name}: must differ from {seen[val]}")
+        else:
+            seen[val] = name
     return required, errors
 
 

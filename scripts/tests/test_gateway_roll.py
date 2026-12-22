@@ -26,6 +26,8 @@ def _make_fake_env(compose_path: Path, out_path: Path) -> None:
             lines.append(f"{n}=https://support.example.com/hook")
         elif n.startswith("MALIBU_SUPPORT_"):
             lines.append(f"{n}=" + ("a" * 36))
+        elif n in ("GATEWAY_ADMIN_KEY", "GATEWAY_REPLICATION_KEY", "GATEWAY_ADMIN_READ_KEY"):
+            lines.append(f"{n}={n.lower()}-" + ("k" * 32))
         else:
             lines.append(f"{n}=dummy-value")
     for n in opt_names:
@@ -33,11 +35,22 @@ def _make_fake_env(compose_path: Path, out_path: Path) -> None:
     out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+# The key variables the script reads, emptied so a caller's shell cannot leak in.
+_NO_KEY_ENV = {"GATEWAY_OPERATOR_KEY": "", "GATEWAY_REPLICATION_KEY": "", "GATEWAY_ADMIN_READ_KEY": ""}
+
+
 class _MockPrimary(http.server.ThreadingHTTPServer):
     daemon_threads = True
     fenced = False
     journal_quarantined = 0
     last_auth = ""
+    # Bearer values accepted per route class; tests narrow these.
+    control_auth = frozenset({"Bearer op-secret-token"})
+    status_auth = frozenset({"Bearer op-secret-token"})
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.requests: list[tuple[str, str, str]] = []
 
 
 class _PrimaryHandler(http.server.BaseHTTPRequestHandler):
@@ -52,11 +65,12 @@ class _PrimaryHandler(http.server.BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         self.server.last_auth = self.headers.get("Authorization", "")
+        self.server.requests.append(("GET", self.path, self.server.last_auth))
         if self.path == "/healthz":
             self._reply(200, {"status": "ok"})
             return
         if self.path == "/admin/replication/status":
-            if self.server.last_auth != "Bearer op-secret-token":
+            if self.server.last_auth not in self.server.status_auth:
                 self._reply(401, {"ok": False})
                 return
             self._reply(200, {
@@ -69,13 +83,15 @@ class _PrimaryHandler(http.server.BaseHTTPRequestHandler):
                 "journal_quarantined": self.server.journal_quarantined,
                 "journal_malformed": 0,
                 "journal_torn_tails": 0,
+                "sources": {"gateway": "abcd1234/5"},
             })
             return
         self._reply(404, {})
 
     def do_POST(self) -> None:
         self.server.last_auth = self.headers.get("Authorization", "")
-        if self.server.last_auth != "Bearer op-secret-token":
+        self.server.requests.append(("POST", self.path, self.server.last_auth))
+        if self.server.last_auth not in self.server.control_auth:
             self._reply(401, {"ok": False})
             return
         if self.path == "/admin/replication/fence":
@@ -151,7 +167,7 @@ class GatewayRollScriptTest(unittest.TestCase):
                 [
                     "bash", str(SCRIPT),
                     "--mode", "fence",
-                    "--primary-url", url,
+                    "--primary-instance-url", url,
                     "--operator-key-file", str(key_file),
                 ],
                 capture_output=True,
@@ -167,7 +183,7 @@ class GatewayRollScriptTest(unittest.TestCase):
                 [
                     "bash", str(SCRIPT),
                     "--mode", "fence",
-                    "--primary-url", url,
+                    "--primary-instance-url", url,
                     "--operator-key-file", str(key_file),
                 ],
                 capture_output=True,
@@ -234,6 +250,154 @@ printf 'PWD=%s\\nARGS=%s\\n' "$PWD" "$*" >> "{log_file}"
             self.assertNotEqual(fproc.returncode, 0)
             self.assertFalse(marker.exists(), "roll marker must be cleaned up on failure")
 
+    def _run(self, *args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess:
+        return subprocess.run(["bash", str(SCRIPT), *args], capture_output=True, text=True,
+                              env={**os.environ, **_NO_KEY_ENV, **(env or {})}, timeout=60)
+
+    def test_control_calls_need_the_instance_url(self) -> None:
+        srv, url = self._start_primary()
+        with tempfile.TemporaryDirectory() as tmp:
+            key_file = Path(tmp) / "op.key"
+            key_file.write_text("op-secret-token\n", encoding="utf-8")
+            for mode in ("fence", "unfence", "demote-primary"):
+                with self.subTest(mode=mode, case="public url only"):
+                    proc = self._run("--mode", mode, "--primary-url", url, "--operator-key-file", str(key_file))
+                    self.assertNotEqual(proc.returncode, 0)
+                    self.assertIn(f"--mode {mode} needs --primary-instance-url", proc.stderr)
+                    self.assertIn("--primary-url is the public origin", proc.stderr)
+                with self.subTest(mode=mode, case="no url"):
+                    proc = self._run("--mode", mode, "--operator-key-file", str(key_file))
+                    self.assertNotEqual(proc.returncode, 0)
+                    self.assertIn(f"--primary-instance-url is required for --mode {mode}", proc.stderr)
+                with self.subTest(mode=mode, case="instance url equals public url"):
+                    proc = self._run("--mode", mode, "--primary-url", url, "--primary-instance-url", url + "/",
+                                     "--operator-key-file", str(key_file))
+                    self.assertNotEqual(proc.returncode, 0)
+                    self.assertIn("not the public origin given as --primary-url", proc.stderr)
+            # A roll is refused before anything is validated, deployed or fenced.
+            for mode in ("roll", "rollback"):
+                with self.subTest(mode=mode):
+                    proc = self._run("--mode", mode, "--primary-url", url, "--from-ref", "HEAD", "--to-ref", "HEAD",
+                                     "--standby-cvm-id", "cvm-standby-12345", "--operator-key-file", str(key_file))
+                    self.assertNotEqual(proc.returncode, 0)
+                    self.assertIn(f"--mode {mode} needs --primary-instance-url", proc.stderr)
+            self.assertEqual(srv.requests, [])
+            self.assertFalse(srv.fenced)
+
+    def test_scoped_keys_per_call(self) -> None:
+        srv, url = self._start_primary()
+        repl, mon = "Bearer replication-secret-token", "Bearer monitor-secret-token"
+        srv.control_auth = frozenset({repl})
+        srv.status_auth = frozenset({repl, mon})
+        with tempfile.TemporaryDirectory() as tmp:
+            repl_file = Path(tmp) / "replication.key"
+            repl_file.write_text("replication-secret-token\n", encoding="utf-8")
+            mon_file = Path(tmp) / "monitor.key"
+            mon_file.write_text("monitor-secret-token\n", encoding="utf-8")
+            keys = ["--replication-key-file", str(repl_file), "--monitor-key-file", str(mon_file)]
+
+            # A monitor key alone never reaches a control route.
+            proc = self._run("--mode", "fence", "--primary-instance-url", url, "--monitor-key-file", str(mon_file))
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("no key for control calls on the primary", proc.stderr)
+            self.assertEqual(srv.requests, [])
+
+            proc = self._run("--mode", "fence", "--primary-instance-url", url, *keys)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(srv.requests, [("POST", "/admin/replication/fence", repl)])
+            self.assertTrue(srv.fenced)
+
+            # The status read before a demote-reset carries the monitor key.
+            srv.requests.clear()
+            proc = self._run("--mode", "demote-primary", "--primary-instance-url", url, "--dry-run", *keys)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(srv.requests, [("GET", "/admin/replication/status", mon)])
+            self.assertIn(f"DRY-RUN POST {url}/admin/replication/demote-reset", proc.stdout)
+
+            # Without a monitor key the replication key reads status; keys may come from the environment.
+            srv.requests.clear()
+            proc = self._run("--mode", "demote-primary", "--primary-instance-url", url, "--dry-run",
+                             env={"GATEWAY_REPLICATION_KEY": "replication-secret-token"})
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(srv.requests, [("GET", "/admin/replication/status", repl)])
+
+            srv.requests.clear()
+            proc = self._run("--mode", "unfence", "--primary-instance-url", url,
+                             env={"GATEWAY_REPLICATION_KEY": "replication-secret-token",
+                                  "GATEWAY_ADMIN_READ_KEY": "monitor-secret-token"})
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(srv.requests, [("POST", "/admin/replication/unfence", repl)])
+            self.assertFalse(srv.fenced)
+            self.assertNotIn("secret-token", proc.stdout + proc.stderr)
+
+    def test_per_target_keys_and_repeat_after_401(self) -> None:
+        srv, url = self._start_primary()
+        srv.control_auth = frozenset({"Bearer new-replication-token"})
+        srv.status_auth = frozenset({"Bearer new-monitor-token"})
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            files = {}
+            for name in ("old-replication", "new-replication", "old-monitor", "new-monitor", "single"):
+                files[name] = td / f"{name}.key"
+                files[name].write_text(f"{name}-token\n", encoding="utf-8")
+
+            # The primary's own key is tried first; the standby's key is the repeat after a 401.
+            proc = self._run("--mode", "fence", "--primary-instance-url", url,
+                             "--primary-replication-key-file", str(files["old-replication"]),
+                             "--standby-replication-key-file", str(files["new-replication"]),
+                             "--primary-monitor-key-file", str(files["old-monitor"]))
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(srv.requests, [
+                ("POST", "/admin/replication/fence", "Bearer old-replication-token"),
+                ("POST", "/admin/replication/fence", "Bearer new-replication-token"),
+            ])
+            self.assertIn("answered 401; repeating with the next replication key given", proc.stderr)
+            self.assertNotIn("-token", proc.stdout + proc.stderr)
+
+            # Order for a status read: target monitor key, target replication key,
+            # single key, then the other target's keys of the same kinds.
+            srv.requests.clear()
+            proc = self._run("--mode", "demote-primary", "--primary-instance-url", url, "--dry-run",
+                             "--primary-monitor-key-file", str(files["old-monitor"]),
+                             "--primary-replication-key-file", str(files["old-replication"]),
+                             "--operator-key-file", str(files["single"]),
+                             "--standby-monitor-key-file", str(files["new-monitor"]),
+                             "--standby-replication-key-file", str(files["new-replication"]))
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual([r[2] for r in srv.requests], [
+                "Bearer old-monitor-token", "Bearer old-replication-token", "Bearer single-token",
+                "Bearer new-monitor-token",
+            ])
+
+            # Every key refused: the call fails with 401 and each key was sent once.
+            srv.requests.clear()
+            proc = self._run("--mode", "unfence", "--primary-instance-url", url,
+                             "--primary-replication-key-file", str(files["old-replication"]),
+                             "--operator-key-file", str(files["single"]),
+                             "--replication-key-file", str(files["old-replication"]))
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("unfence returned HTTP 401", proc.stderr)
+            self.assertEqual([r[2] for r in srv.requests],
+                             ["Bearer old-replication-token", "Bearer single-token"])
+            self.assertTrue(srv.fenced)
+
+    def test_key_file_must_be_a_clean_regular_file(self) -> None:
+        srv, url = self._start_primary()
+        with tempfile.TemporaryDirectory() as tmp:
+            bad = Path(tmp) / "bad.key"
+            bad.write_text('line"one\n', encoding="utf-8")
+            link = Path(tmp) / "link.key"
+            link.symlink_to(bad)
+            for flag in ("--replication-key-file", "--primary-replication-key-file", "--operator-key-file"):
+                with self.subTest(flag=flag):
+                    proc = self._run("--mode", "fence", "--primary-instance-url", url, flag, str(bad))
+                    self.assertNotEqual(proc.returncode, 0)
+                    self.assertIn(f"{flag}: key contains disallowed", proc.stderr)
+                    proc = self._run("--mode", "fence", "--primary-instance-url", url, flag, str(link))
+                    self.assertNotEqual(proc.returncode, 0)
+                    self.assertIn(f"{flag} must be a readable regular non-symlink file", proc.stderr)
+            self.assertEqual(srv.requests, [])
+
     def test_roll_dry_run_and_rollback_override_refused(self) -> None:
         proc = subprocess.run(
             ["bash", str(SCRIPT), "--mode", "rollback", "--allow-one-way-migration"],
@@ -255,6 +419,7 @@ printf 'PWD=%s\\nARGS=%s\\n' "$PWD" "$*" >> "{log_file}"
                     "bash", str(SCRIPT),
                     "--mode", "roll",
                     "--primary-url", "https://api.malibu.tech",
+                    "--primary-instance-url", "https://primary-instance.example.com",
                     "--from-ref", "HEAD",
                     "--to-ref", "HEAD",
                     "--standby-cvm-id", "cvm-same-12345",
@@ -275,6 +440,7 @@ printf 'PWD=%s\\nARGS=%s\\n' "$PWD" "$*" >> "{log_file}"
                     "bash", str(SCRIPT),
                     "--mode", "roll",
                     "--primary-url", "https://api.malibu.tech",
+                    "--primary-instance-url", "https://primary-instance.example.com",
                     "--from-ref", "HEAD",
                     "--to-ref", "HEAD",
                     "--standby-cvm-id", "cvm-standby-12345",
@@ -286,7 +452,7 @@ printf 'PWD=%s\\nARGS=%s\\n' "$PWD" "$*" >> "{log_file}"
                 ],
                 capture_output=True,
                 text=True,
-                env={**os.environ, "GATEWAY_OPERATOR_KEY": ""},
+                env={**os.environ, **_NO_KEY_ENV},
             )
             self.assertEqual(dry.returncode, 0, dry.stderr + dry.stdout)
             self.assertIn(f"--env-file {st_env}", dry.stdout)
@@ -353,6 +519,22 @@ cat > /dev/null
             self.assertIn("removed remote roll marker", proc.stdout)
 
     def test_zero_ssh_roll_end_to_end_and_demote_primary(self) -> None:
+        self._zero_ssh_roll(rotate_keys=False)
+
+    def test_zero_ssh_roll_across_a_key_change(self) -> None:
+        self._zero_ssh_roll(rotate_keys=True)
+
+    def _zero_ssh_roll(self, rotate_keys: bool) -> None:
+        """With rotate_keys, an instance accepts the single key until it is
+        redeployed and only the scoped keys afterwards."""
+        single = "Bearer op-secret-token"
+        repl = "Bearer replication-secret-token"
+        mon = "Bearer monitor-secret-token"
+        accepted = {
+            "old": {"status": {single}, "control": {single}},
+            "new": {"status": {mon, repl}, "control": {repl}},
+        }
+        seen: list[tuple[str, str, str, str, bool]] = []
         events: list[str] = []
         state = {
             "a_role": "primary",
@@ -362,6 +544,8 @@ cat > /dev/null
             "b_fenced": False,
             "b_promoted": False,
             "public_target": "a",
+            "a_keys": "old",
+            "b_keys": "old",
         }
         old_gens = {"gateway": "abcd1234/5", "seller": "ef001122/3"}
         new_gens = {"gateway": "abcd1234/7", "seller": "ef001122/5"}
@@ -380,13 +564,19 @@ cat > /dev/null
                 def _target(self) -> str:
                     return state["public_target"] if which == "pub" else which
 
+                def _authorized(self, kind: str) -> bool:
+                    auth = self.headers.get("Authorization", "")
+                    ok = auth in accepted[state[f"{self._target()}_keys"]][kind]
+                    seen.append((which, self.command, self.path, auth, ok))
+                    return ok
+
                 def do_GET(self) -> None:
                     t = self._target()
                     if self.path == "/healthz":
                         self._reply(200, {"status": "ok"})
                         return
                     if self.path == "/admin/replication/status":
-                        if self.headers.get("Authorization") != "Bearer op-secret-token":
+                        if not self._authorized("status"):
                             self._reply(401, {"ok": False})
                             return
                         if state[f"{t}_role"] == "primary":
@@ -419,7 +609,7 @@ cat > /dev/null
                     self._reply(404, {})
 
                 def do_POST(self) -> None:
-                    if self.headers.get("Authorization") != "Bearer op-secret-token":
+                    if not self._authorized("control"):
                         self._reply(401, {"ok": False})
                         return
                     length = int(self.headers.get("Content-Length") or "0")
@@ -484,6 +674,13 @@ cat > /dev/null
             _make_fake_env(REPO_ROOT / "deploy" / "tee" / "docker-compose.prod.yaml", pr_env)
             key_file = td / "op.key"
             key_file.write_text("op-secret-token\n", encoding="utf-8")
+            key_args = ["--operator-key-file", str(key_file)]
+            if rotate_keys:
+                repl_file = td / "replication.key"
+                repl_file.write_text("replication-secret-token\n", encoding="utf-8")
+                mon_file = td / "monitor.key"
+                mon_file.write_text("monitor-secret-token\n", encoding="utf-8")
+                key_args += ["--replication-key-file", str(repl_file), "--monitor-key-file", str(mon_file)]
             marker = td / "roll.json"
             event_log = td / "events.log"
             phala_stub = td / "phala-stub"
@@ -506,12 +703,14 @@ fi
             # inject tiny python wrapper that writes a marker file the handler watches.
             flip_b = td / "flip_b"
             flip_a = td / "flip_a"
+            redeployed_b = td / "redeployed_b"
             phala_stub.write_text(
                 f"""#!/usr/bin/env bash
 set -euo pipefail
 args="$*"
 if [[ "$args" == *"cvm-standby-b"* && -f docker-compose.standby.yaml ]]; then
   printf 'deploy_standby_b\\n' >> "{event_log}"
+  touch "{redeployed_b}"
 elif [[ "$args" == *"cvm-standby-b"* && -f docker-compose.prod.yaml ]]; then
   printf 'deploy_prod_b\\n' >> "{event_log}"
   touch "{flip_b}"
@@ -527,6 +726,10 @@ fi
 
             def watch_flips() -> None:
                 while not stop_watch.is_set():
+                    if rotate_keys and redeployed_b.exists():
+                        state["b_keys"] = "new"
+                    if rotate_keys and flip_a.exists():
+                        state["a_keys"] = "new"
                     if flip_b.exists() and state["b_role"] != "primary":
                         state["b_role"] = "primary"
                         state["public_target"] = "b"
@@ -552,7 +755,7 @@ fi
                     "--prod-env", str(pr_env),
                     "--standby-env", str(st_env),
                     "--former-primary-standby-env", str(a_st_env),
-                    "--operator-key-file", str(key_file),
+                    *key_args,
                     "--phala-bin", str(phala_stub),
                     "--roll-marker", str(marker),
                     "--skip-public-check",
@@ -560,6 +763,7 @@ fi
                 capture_output=True,
                 text=True,
                 timeout=60,
+                env={**os.environ, **_NO_KEY_ENV},
             )
             self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
             self.assertEqual(events, ["fence_a", "promote_b_dry", "promote_b_live", "demote_a"])
@@ -569,6 +773,24 @@ fi
             )
             self.assertIn("5/5 fresh connections matched promoted primary", proc.stdout)
             self.assertFalse(marker.exists())
+            for secret in ("op-secret-token", "replication-secret-token", "monitor-secret-token"):
+                self.assertNotIn(secret, proc.stdout + proc.stderr)
+            # Control calls go to an instance URL only, and never carry the monitor key.
+            posts = [r for r in seen if r[1] == "POST"]
+            self.assertTrue(posts)
+            self.assertFalse([r for r in posts if r[0] == "pub"], posts)
+            self.assertFalse([r for r in posts if r[3] == mon], posts)
+            self.assertFalse([r for r in seen if r[0] == "pub" and r[2] != "/admin/replication/status"], seen)
+            if rotate_keys:
+                # The first key tried is the scoped one; the single key is the
+                # repeat for an instance that has not been redeployed yet.
+                self.assertEqual({r[3] for r in posts if r[4]}, {single, repl})
+                self.assertEqual({r[3] for r in posts if not r[4]}, {repl})
+                self.assertIn((mon, True), {(r[3], r[4]) for r in seen if r[1] == "GET"})
+                self.assertIn("answered 401; repeating with the next replication key given", proc.stderr)
+            else:
+                self.assertEqual({r[3] for r in seen}, {single})
+                self.assertTrue(all(r[4] for r in seen), seen)
 
             # Standalone demote-primary refuses unfenced target.
             state["a_role"] = "primary"
@@ -578,10 +800,11 @@ fi
                     "bash", str(SCRIPT),
                     "--mode", "demote-primary",
                     "--primary-instance-url", url_a,
-                    "--operator-key-file", str(key_file),
+                    *key_args,
                 ],
                 capture_output=True,
                 text=True,
+                env={**os.environ, **_NO_KEY_ENV},
             )
             self.assertNotEqual(unf.returncode, 0)
             self.assertIn("fenced+drained", unf.stderr)

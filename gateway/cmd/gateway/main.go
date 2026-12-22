@@ -169,7 +169,7 @@ func main() {
 			slog.Info("replication standby: options valid", "peer", repl.PeerURL, "databases", len(replDBs))
 			return
 		}
-		os.Exit(runStandbyWithOperatorKey(ctx, repl, replDBs, cfg.Coordinator.OperatorKey))
+		os.Exit(runStandbyWithControlKeys(ctx, repl, replDBs, standbyControlKeysFromConfig(&cfg)))
 	}
 	if err := refuseStandbyCopies(localDatabases(&cfg)); err != nil {
 		slog.Error("refusing to open a standby copy", "error", err)

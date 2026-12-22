@@ -53,6 +53,31 @@ class CheckEnvFileTest(unittest.TestCase):
         _, errs = mod.check(compose, f"MALIBU_SUPPORT_APPROVER_TOKEN={TOK}\n")
         self.assertEqual(errs, [])
 
+    def test_operator_keys_min_bytes_and_distinct(self):
+        names = ("GATEWAY_ADMIN_KEY", "GATEWAY_REPLICATION_KEY", "GATEWAY_ADMIN_READ_KEY")
+        for path in ("deploy/tee/docker-compose.prod.yaml", "deploy/tee/docker-compose.standby.yaml"):
+            req, _ = mod.check((ROOT / path).read_text(), "")
+            for n in names:
+                self.assertIn(n, req, path)
+        compose = "".join(f"{n}: ${{{n}:?required}}\n" for n in ("COORDINATOR_OPERATOR_KEY", *names))
+        vals = {"COORDINATOR_OPERATOR_KEY": "c" * 32, "GATEWAY_ADMIN_KEY": "a" * 32,
+                "GATEWAY_REPLICATION_KEY": "r" * 32, "GATEWAY_ADMIN_READ_KEY": "m" * 32}
+
+        def errs_for(**over):
+            merged = {**vals, **over}
+            return mod.check(compose, "".join(f"{k}={v}\n" for k, v in merged.items()))[1]
+
+        self.assertEqual(errs_for(), [])
+        for n in names:
+            self.assertEqual(errs_for(**{n: "short"}), [f"{n}: shorter than 32 bytes"])
+        self.assertEqual(errs_for(GATEWAY_REPLICATION_KEY="a" * 32),
+                         ["GATEWAY_REPLICATION_KEY: must differ from GATEWAY_ADMIN_KEY"])
+        self.assertEqual(errs_for(GATEWAY_ADMIN_READ_KEY='"' + "c" * 32 + '"'),
+                         ["GATEWAY_ADMIN_READ_KEY: must differ from COORDINATOR_OPERATOR_KEY"])
+        self.assertEqual(errs_for(GATEWAY_ADMIN_KEY="c" * 32),
+                         ["GATEWAY_ADMIN_KEY: must differ from COORDINATOR_OPERATOR_KEY"])
+        self.assertFalse(any("c" * 32 in e for e in errs_for(GATEWAY_ADMIN_KEY="c" * 32)))
+
     def test_rejects_forbidden_peer_seed_envs(self):
         for bad in ("MACPROVIDER_GATEWAY_PEER_KEY_SEED", "MACPROVIDER_GATEWAY_PEER_KEY_SEED_PREVIOUS"):
             _, errs = mod.check("a: ${FOO:?required}\n", f"FOO=1\n{bad}=" + "07" * 32 + "\n")

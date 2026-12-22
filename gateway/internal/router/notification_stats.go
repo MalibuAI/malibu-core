@@ -37,7 +37,7 @@ func (s *Server) handleNotificationStats(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
 		return
 	}
-	if !s.operatorAuthorized(w, r) {
+	if !s.adminReadAuthorized(w, r) {
 		return
 	}
 	store, ok := s.readStore().(notificationStatsStore)

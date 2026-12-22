@@ -299,8 +299,11 @@ restrictions (at most tier 2). Lifting the kill switch at cutover does not
 lower the tier; the operator decides separately whether to let evaluate
 de-escalate it or to keep it.
 
-After that, exactly these authenticated admin actions (operator bearer key)
-can lift any part of the lockdown:
+After that, exactly these authenticated admin actions (operator key,
+`admin.operator_key` of SPEC-006-R042) can lift any part of the lockdown.
+Where a deployment has both a public TLS origin and an instance origin, as
+production does, send them to the instance origin (`:8080`); the public
+origin does not serve them:
 
 1. `POST /admin/kill-switch`: sets any of the four values. This is the
    intended cutover step.

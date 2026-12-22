@@ -31,7 +31,7 @@ func (s *Server) handleBuyerReceipt(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "invalid_request_error", "not_found", "Not Found")
 		return
 	}
-	operator := operatorBearerAuthorized(r.Header, s.cfg.Coordinator.OperatorKey)
+	operator := s.operatorBearerPresent(r)
 	accountID := ""
 	if !operator {
 		authn, ok := s.authenticateAny(w, r)

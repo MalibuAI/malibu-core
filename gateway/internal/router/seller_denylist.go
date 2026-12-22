@@ -111,7 +111,9 @@ func (s *Server) adminSellerMarket(w http.ResponseWriter, r *http.Request, metho
 		writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
 		return nil, false
 	}
-	if !s.operatorAuthorized(w, r) {
+	// Seller analytics is a read route; the deny list and reports need the
+	// operator key (adminScopeForRequest).
+	if !s.adminAuthorized(w, r, adminScopeForRequest(r)) {
 		return nil, false
 	}
 	sm := s.sellerMarket.Load()

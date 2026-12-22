@@ -114,6 +114,7 @@ type Server struct {
 	routingMeta              routingMetaCache
 	retry503Metrics          *retry503Metrics
 	adminMetrics             *adminStateWriteMetrics
+	adminAuth                adminAuthMetrics // operator-route auth counters (admin_auth.go); zero value ready
 	privacyRejectMetrics     *privacyRejectMetrics
 	funnelMetrics            *funnelRejectMetrics
 	chatStartLimits          *requestRateLimiter
@@ -727,12 +728,12 @@ func (s *Server) Handler() http.Handler {
 }
 
 // handleAdminMetrics serves the full /metrics output, internal series
-// included, to the operator bearer only. Deployments whose edge proxy does
+// included, to an operator key of the read scope only. Deployments whose edge proxy does
 // not route /metrics but forwards /admin/* can scrape it here.
 func (s *Server) handleAdminMetrics(w http.ResponseWriter, r *http.Request) {
-	// Authorize first, so a caller without the operator bearer gets 401
+	// Authorize first, so a caller without an operator key gets 401
 	// whatever the method.
-	if !s.operatorAuthorized(w, r) {
+	if !s.adminReadAuthorized(w, r) {
 		return
 	}
 	if r.Method != http.MethodGet {
@@ -787,6 +788,9 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.replicationMetrics != nil && s.privacyMetricsAllowed(r) {
 		_, _ = w.Write([]byte(s.replicationMetrics()))
+	}
+	if s.privacyMetricsAllowed(r) { // operator-route auth outcomes are internal
+		_, _ = w.Write([]byte(s.adminAuth.prometheus(s.cfg.Admin.LegacyOperatorKeyAccepted())))
 	}
 }
 

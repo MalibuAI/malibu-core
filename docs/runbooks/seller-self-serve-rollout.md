@@ -121,7 +121,9 @@ minutes), partners keep their track and every open seller routes at level
 A listed key is refused on discover, create and reactivation with
 `403 credential_reported`, which never says why it was listed. Its offers go
 `system:reported` and stop routing. Every route below needs the operator
-bearer:
+key (`admin.operator_key`, SPEC-006-R042). In the TEE production deployment
+the seller admin routes are served on the Gateway's instance origin
+(`:8080`); the public origin serves `GET /admin/seller/analytics` only:
 
 - `POST /admin/seller/denylist` `{"api_keys": [...]}` imports up to 100
   known leaked keys. Each is fingerprinted and dropped; offers holding one
@@ -161,7 +163,7 @@ for that key gets one:
 - A page logs `CRITICAL: seller stolen-key report needs operator review`
   and sets the case to `needs_review`.
 
-`GET /admin/seller/reports?status=needs_review` (operator bearer) lists cases
+`GET /admin/seller/reports?status=needs_review` (operator key, instance origin) lists cases
 waiting for an operator; `status=pending` lists freezes still retrying.
 The list is history: there is no route to close a case, so note the outcome
 in the incident record. Each

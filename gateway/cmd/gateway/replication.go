@@ -430,6 +430,13 @@ func runStandby(ctx context.Context, o replicationOptions, dbs map[string]string
 // the standby status listener also exposes bearer-authenticated
 // /admin/replication/status and POST /admin/replication/promote control routes.
 func runStandbyWithOperatorKey(ctx context.Context, o replicationOptions, dbs map[string]string, operatorKey string) int {
+	return runStandbyWithControlKeys(ctx, o, dbs, standbyControlKeys{Legacy: operatorKey})
+}
+
+// runStandbyWithControlKeys is runStandbyWithOperatorKey with one key per
+// scope: promote takes the replication key, status also the read-only and
+// operator keys.
+func runStandbyWithControlKeys(ctx context.Context, o replicationOptions, dbs map[string]string, keys standbyControlKeys) int {
 	id, err := o.peerIdentity()
 	if err != nil {
 		slog.Error("replication standby: peer key", "error", err)
@@ -437,7 +444,7 @@ func runStandbyWithOperatorKey(ctx context.Context, o replicationOptions, dbs ma
 	}
 	wantDBs := sortedMapKeys(dbs)
 	status := newStandbyStatus(wantDBs, o.CaddyDataDir != "", version)
-	ctrl := newStandbyController(o, dbs, operatorKey, status)
+	ctrl := newStandbyControllerWithKeys(o, dbs, keys, status)
 	if o.StandbyListen != "" {
 		ln, err := net.Listen("tcp", o.StandbyListen)
 		if err != nil {
@@ -464,7 +471,7 @@ func runStandbyWithOperatorKey(ctx context.Context, o replicationOptions, dbs ma
 			defer cancel()
 			_ = statusSrv.Shutdown(shCtx)
 		}()
-		slog.Info("replication standby: status listener up", "address", o.StandbyListen, "control_enabled", strings.TrimSpace(operatorKey) != "")
+		slog.Info("replication standby: status listener up", "address", o.StandbyListen, "control_enabled", keys.any())
 	}
 	client := id.Client(replicaPassTimeout)
 	followers := make([]*replica.Follower, 0, len(dbs))

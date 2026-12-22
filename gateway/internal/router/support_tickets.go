@@ -995,7 +995,10 @@ const (
 // supportAdminAuthorized distinguishes full operator credentials, the
 // ticket-scoped support approver token, and the narrowly scoped support agent token.
 func (s *Server) supportAdminAuthorized(w http.ResponseWriter, r *http.Request) (supportAdminRole, bool) {
-	if operatorBearerAuthorized(r.Header, s.cfg.Coordinator.OperatorKey) {
+	if ok, legacy := adminBearerMatch(r.Header, &s.cfg, adminScopeTickets); ok {
+		if legacy {
+			s.adminAuth.recordLegacy(adminScopeTickets)
+		}
 		return supportRoleOperator, true
 	}
 	if operatorBearerAuthorized(r.Header, s.cfg.Support.ApproverToken) {
@@ -1004,6 +1007,7 @@ func (s *Server) supportAdminAuthorized(w http.ResponseWriter, r *http.Request) 
 	if operatorBearerAuthorized(r.Header, s.cfg.Support.AgentToken) {
 		return supportRoleAgent, true
 	}
+	s.adminAuth.recordFailure(adminScopeTickets)
 	writeError(w, http.StatusUnauthorized, "authentication_error", "invalid_operator_token", "Invalid operator token")
 	return "", false
 }

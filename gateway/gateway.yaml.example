@@ -13,8 +13,9 @@ public:
 coordinator:
   buyer_url: http://127.0.0.1:8443
   operator_url: http://127.0.0.1:8444
-  # operator_key is the gateway's human-admin credential and remains the
-  # credential used for operator-only upstream endpoints such as /poolz.
+  # operator_key is the credential the gateway presents on operator-only
+  # upstream endpoints such as /poolz. It is also accepted on the gateway's
+  # own operator routes while admin.accept_legacy_operator_key is true.
   operator_key: env:COORDINATOR_OPERATOR_KEY
   # Required service-to-service credential sent on upstream /internal/*
   # calls. It must match coordinator auth.gateway_service_token and differ
@@ -26,6 +27,23 @@ coordinator:
   # coordinator and gateway are both deployed; disable before a coordinator
   # rollback. See docs/runbooks/trusted-pool-production-launch.md section 9.
   require_settlement_trailers: false
+
+# Operator keys for the gateway's own operator routes, one per scope
+# (SPEC-006-R042). Each key holds at least 32 bytes, and all differ from each
+# other and from coordinator.operator_key, coordinator.service_token and the
+# support tokens; otherwise the gateway refuses to start. Mint each with:
+# openssl rand -hex 32. Uncomment to use.
+# admin:
+#   # General /admin/* routes and the operator branch of buyer routes.
+#   operator_key: env:GATEWAY_ADMIN_KEY
+#   # Replication control: fence, unfence, demote-reset, standby promote.
+#   replication_key: env:GATEWAY_REPLICATION_KEY
+#   # GET on the status and metrics routes (monitoring).
+#   read_key: env:GATEWAY_ADMIN_READ_KEY
+#   # true (the default when omitted): coordinator.operator_key is also
+#   # accepted on every operator route. false: only the keys above are, and
+#   # operator_key and replication_key must be set.
+#   accept_legacy_operator_key: true
 
 storage:
   driver: sqlite

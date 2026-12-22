@@ -1256,8 +1256,8 @@ class ProdLockdownTest(unittest.TestCase):
               'cat /tmp/models.yaml >> "$$out/.gateway.yaml.tmp"\n        sed -i s/a/b/ "$$out/.gateway.yaml.tmp"\n'),
              "differs from the reviewed prod file"),
             ("caddyfile serves an env value",
-             ("            reverse_proxy 172.30.250.3:9443 {\n",
-              "            respond /zz 200\n            reverse_proxy 172.30.250.3:9443 {\n"),
+             ("        reverse_proxy 172.30.250.3:9443 {\n",
+              "        respond /zz 200\n        reverse_proxy 172.30.250.3:9443 {\n"),
              "differs from the reviewed prod file"),
             ("config-init entrypoint", ('entrypoint: ["/bin/sh", "-c"]', 'entrypoint: ["/bin/sh", "-c", "true"]'),
              "differs from the reviewed prod file"),
@@ -1359,6 +1359,179 @@ class ProdLockdownTest(unittest.TestCase):
                                  tomllib.loads(ctc.DEFAULT_PHALA.read_text()), text, ctc.DEFAULT_PROFILE.read_bytes(),
                                  allow_registry_login=True)
                 self.assertTrue(errs, label)
+
+
+class ProdCaddyRoutesTest(unittest.TestCase):
+    """Which paths the prod Caddyfile forwards to the gateway, per site."""
+
+    GATEWAY_PATHS = "path /v1/* /auth/* /account /docs /privacy /healthz /.well-known/*"
+    READ_PATHS = ("path /admin/replication/status /admin/signup-metrics /admin/signups/summary "
+                  "/admin/seller/analytics")
+    TICKET_PATHS = "path /admin/tickets /admin/tickets/*"
+
+    def _caddyfile(self) -> str:
+        return yaml.safe_load(ctc.DEFAULT_PROD_COMPOSE.read_text())["x-malibu-templates"]["caddyfile"]
+
+    def test_committed_routes_pass(self) -> None:
+        self.assertEqual(ctc.check_prod_caddy_routes(self._caddyfile()), [])
+
+    def test_route_mutations_fail(self) -> None:
+        base = self._caddyfile()
+        extra_handle = "    @more path {}\n    handle @more {{\n        {}\n    }}\n    handle @admin_tickets {{"
+        cases = [
+            ("public wildcard under /admin", (self.GATEWAY_PATHS, self.GATEWAY_PATHS + " /admin/*"),
+             "can match a path under /admin"),
+            ("public bare /admin", (self.GATEWAY_PATHS, self.GATEWAY_PATHS + " /admin"),
+             "can match a path under /admin"),
+            ("public mixed-case wildcard", (self.GATEWAY_PATHS, self.GATEWAY_PATHS + " /Admin/*"),
+             "can match a path under /admin"),
+            ("public short prefix wildcard", (self.GATEWAY_PATHS, self.GATEWAY_PATHS + " /a*"),
+             "can match a path under /admin"),
+            ("public match-all", (self.GATEWAY_PATHS, self.GATEWAY_PATHS + " *"),
+             "can match a path under /admin"),
+            ("public suffix wildcard", (self.GATEWAY_PATHS, self.GATEWAY_PATHS + " */status"),
+             "can match a path under /admin"),
+            ("public gateway path added", (self.GATEWAY_PATHS, self.GATEWAY_PATHS + " /internal/*"),
+             "@gateway must be exactly"),
+            ("extra read path", (self.READ_PATHS, self.READ_PATHS + " /admin/metrics"),
+             "matcher @admin_read must be exactly"),
+            ("read wildcard", (self.READ_PATHS, "path /admin/seller/*"),
+             "matcher @admin_read must be exactly"),
+            ("named control path", (self.READ_PATHS, self.READ_PATHS + " /admin/replication/unfence"),
+             "/admin/replication/unfence must not be named by any matcher"),
+            ("named switch path", (self.TICKET_PATHS, self.TICKET_PATHS + " /admin/kill-switch"),
+             "/admin/kill-switch must not be named by any matcher"),
+            ("tickets wildcard widened", (self.TICKET_PATHS, "path /admin/t*"),
+             "matcher @admin_tickets must be exactly"),
+            ("read matcher loses its method", ("    @admin_read {\n        method GET\n", "    @admin_read {\n"),
+             "matcher @admin_read must be exactly"),
+            ("read matcher gains a method", ("    @admin_read {\n        method GET\n",
+                                             "    @admin_read {\n        method GET POST\n"),
+             "matcher @admin_read must be exactly"),
+            ("new matcher under /admin",
+             ("    handle @admin_tickets {", extra_handle.format("/admin/seller/*", "import gateway_upstream")),
+             "can match a path under /admin"),
+            ("new matcher forwarded to the gateway",
+             ("    handle @admin_tickets {", extra_handle.format("/internal/*", "import gateway_upstream")),
+             "may forward only ['@admin_read', '@admin_tickets', '@gateway'] to the gateway"),
+            ("inline handle matcher",
+             ("    handle @admin_tickets {", "    handle /admin/* {\n        import gateway_upstream\n    }\n"
+                                             "    handle @admin_tickets {"),
+             "`handle` takes one named matcher"),
+            ("gateway upstream outside the snippet",
+             ("    handle @admin_tickets {", extra_handle.format("/internal/*", "reverse_proxy 172.30.250.3:9443")),
+             "the gateway upstream must appear once"),
+            ("catch-all forwards to the gateway",
+             ("http://:8080 {\n    log {\n        output discard\n    }\n\n    @operator {\n"
+              "        path /healthz /admin/*\n    }\n    handle @operator {",
+              "http://:8080 {\n    log {\n        output discard\n    }\n\n    @operator {\n"
+              "        path /healthz /admin/*\n    }\n    handle {"),
+             "the catch-all `handle` must come last and only answer 404"),
+            ("rewrite into /admin", ("    handle @admin_tickets {", "    rewrite /x /admin/x\n    handle @admin_tickets {"),
+             "directive 'rewrite' is not allowed"),
+            ("regexp matcher", (self.GATEWAY_PATHS, "path_regexp ^/admin"),
+             "directive 'path_regexp' is not allowed"),
+            ("instance site imports the public routes",
+             ("http://:8080 {\n", "http://:8080 {\n    import malibu_routes\n"),
+             "the :8080 site must not import malibu_routes"),
+            ("instance site forwards more", ("path /healthz /admin/*", "path /healthz /admin/* /v1/*"),
+             "matcher @operator must be exactly"),
+            ("instance site logs", ("    log {\n        output discard\n    }\n\n    @operator {",
+                                    "    log {\n        output stdout\n    }\n\n    @operator {"),
+             "must hold exactly `log { output discard }`"),
+            ("unbalanced block", ("    handle @admin_tickets {", "    handle @admin_tickets {\n    }\n    }"),
+             "Caddyfile"),
+        ]
+        for label, (old, new), want in cases:
+            with self.subTest(label):
+                self.assertEqual(base.count(old), 1, label)
+                errs = ctc.check_prod_caddy_routes(base.replace(old, new))
+                self.assertTrue(any(want in e for e in errs), errs)
+
+    def test_check_prod_reports_route_errors(self) -> None:
+        text = ctc.DEFAULT_PROD_COMPOSE.read_text()
+        staging_text = ctc.DEFAULT_COMPOSE.read_text()
+        self.assertEqual(text.count(self.GATEWAY_PATHS), 1)
+        text = text.replace(self.GATEWAY_PATHS, self.GATEWAY_PATHS + " /admin/*")
+        errs = ctc.check_prod(yaml.safe_load(text), text, yaml.safe_load(staging_text),
+                              tomllib.loads(ctc.DEFAULT_PROD_PHALA.read_text()), ctc.DEFAULT_PROFILE.read_bytes(),
+                              require_pinned=True, staging_compose_text=staging_text)
+        self.assertTrue(any("can match a path under /admin" in e for e in errs), errs)
+        self.assertTrue(any("differs from the reviewed prod file" in e for e in errs), errs)
+
+    def test_admin_capable_path(self) -> None:
+        for token in ("/admin", "/admin/x", "/ADMIN/x", "/admin/*", "/admin*", "/adminx/*", "/a*", "/*", "*", "*/x",
+                      "*x*"):
+            self.assertTrue(ctc._admin_capable_path(token), token)
+        for token in ("/v1/*", "/account", "/administrator", "/healthz", "/.well-known/*", "/b*"):
+            self.assertFalse(ctc._admin_capable_path(token), token)
+
+
+class AdminKeyWiringTest(unittest.TestCase):
+    """The three scoped operator keys reach the gateway service only, by env reference."""
+
+    NAMES = ("GATEWAY_ADMIN_KEY", "GATEWAY_REPLICATION_KEY", "GATEWAY_ADMIN_READ_KEY")
+
+    def _prod_errs(self, text: str) -> list[str]:
+        staging_text = ctc.DEFAULT_COMPOSE.read_text()
+        return ctc.check_prod(yaml.safe_load(text), text, yaml.safe_load(staging_text),
+                              tomllib.loads(ctc.DEFAULT_PROD_PHALA.read_text()), ctc.DEFAULT_PROFILE.read_bytes(),
+                              require_pinned=True, staging_compose_text=staging_text)
+
+    def _standby_errs(self, text: str) -> list[str]:
+        return ctc.check_standby(yaml.safe_load(text), text, yaml.safe_load(ctc.DEFAULT_PROD_COMPOSE.read_text()),
+                                 yaml.safe_load(ctc.DEFAULT_COMPOSE.read_text()),
+                                 tomllib.loads(ctc.DEFAULT_STANDBY_PHALA.read_text()), require_pinned=True,
+                                 staging_compose_text=ctc.DEFAULT_COMPOSE.read_text())
+
+    def test_names_match_the_config_fields(self) -> None:
+        self.assertEqual(tuple(ctc.ADMIN_KEY_ENV.values()), self.NAMES)
+
+    def test_missing_or_literal_env_fails(self) -> None:
+        for label, path, errs_of in (("prod", ctc.DEFAULT_PROD_COMPOSE, self._prod_errs),
+                                     ("standby", ctc.DEFAULT_STANDBY_COMPOSE, self._standby_errs)):
+            base = path.read_text()
+            for name in self.NAMES:
+                line = f"      {name}: ${{{name}:?required}}\n"
+                self.assertEqual(base.count(line), 1, (label, name))
+                with self.subTest(target=label, name=name, case="missing"):
+                    self.assertTrue(any(name in e for e in errs_of(base.replace(line, ""))))
+                with self.subTest(target=label, name=name, case="literal"):
+                    self.assertTrue(any(name in e for e in errs_of(base.replace(line, f"      {name}: literal-value\n"))))
+
+    def test_admin_block_mutations_fail(self) -> None:
+        for label, path, errs_of in (("prod", ctc.DEFAULT_PROD_COMPOSE, self._prod_errs),
+                                     ("standby", ctc.DEFAULT_STANDBY_COMPOSE, self._standby_errs)):
+            base = path.read_text()
+            cases = [
+                ("literal key", ("      replication_key: env:GATEWAY_REPLICATION_KEY\n",
+                                 "      replication_key: literal-value\n"),
+                 "admin.replication_key must be 'env:GATEWAY_REPLICATION_KEY'"),
+                ("shared env name", ("      read_key: env:GATEWAY_ADMIN_READ_KEY\n",
+                                     "      read_key: env:GATEWAY_ADMIN_KEY\n"),
+                 "admin.read_key must be 'env:GATEWAY_ADMIN_READ_KEY'"),
+                ("coordinator key reused", ("      operator_key: env:GATEWAY_ADMIN_KEY\n",
+                                            "      operator_key: env:COORDINATOR_OPERATOR_KEY\n"),
+                 "admin.operator_key must be 'env:GATEWAY_ADMIN_KEY'"),
+                ("flag removed", ("      accept_legacy_operator_key: true\n", ""),
+                 "admin.accept_legacy_operator_key must be an explicit boolean"),
+                ("block removed",
+                 ("    admin:\n      operator_key: env:GATEWAY_ADMIN_KEY\n"
+                  "      replication_key: env:GATEWAY_REPLICATION_KEY\n"
+                  "      read_key: env:GATEWAY_ADMIN_READ_KEY\n      accept_legacy_operator_key: true\n", ""),
+                 "gateway_yaml template missing 'admin:'"),
+            ]
+            for name, (old, new), want in cases:
+                with self.subTest(target=label, case=name):
+                    self.assertEqual(base.count(old), 1, (label, name))
+                    errs = errs_of(base.replace(old, new))
+                    self.assertTrue(any(want in e for e in errs), errs)
+
+    def test_standby_flag_must_match_prod(self) -> None:
+        base = ctc.DEFAULT_STANDBY_COMPOSE.read_text()
+        errs = self._standby_errs(base.replace("      accept_legacy_operator_key: true\n",
+                                               "      accept_legacy_operator_key: false\n"))
+        self.assertTrue(any("gateway_yaml.admin must match docker-compose.prod.yaml" in e for e in errs), errs)
 
 
 class StandbyComposeTest(unittest.TestCase):

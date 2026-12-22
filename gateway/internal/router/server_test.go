@@ -5570,7 +5570,7 @@ func TestChatCompletionsAdmissionDeadlineFailsFastPreHeader(t *testing.T) {
 	if elapsed > 2500*time.Millisecond {
 		t.Fatalf("elapsed=%s, want <=2.5s (coordinator_admission_seconds=1)", elapsed)
 	}
-	assertErrorCode(t, resp.Body.String(), "coordinator_unavailable")
+	assertErrorCode(t, resp.Body.String(), "service_unavailable")
 }
 
 // TestNonStreamingStillBoundedByRequestWall pins the non-streaming path to its
@@ -5596,7 +5596,7 @@ func TestNonStreamingStillBoundedByRequestWall(t *testing.T) {
 	if elapsed > 2500*time.Millisecond {
 		t.Fatalf("elapsed=%s, want <=2.5s (non_stream_request_seconds=1)", elapsed)
 	}
-	assertErrorCode(t, resp.Body.String(), "coordinator_unavailable")
+	assertErrorCode(t, resp.Body.String(), "service_unavailable")
 }
 
 func TestChatCompletionsCoordinatorRequestCancelsWithBuyerContext(t *testing.T) {
@@ -5642,7 +5642,7 @@ func TestChatCompletionsCoordinatorRequestCancelsWithBuyerContext(t *testing.T) 
 	if resp.Code != http.StatusServiceUnavailable {
 		t.Fatalf("status=%d body=%s", resp.Code, resp.Body.String())
 	}
-	assertErrorCode(t, resp.Body.String(), "coordinator_unavailable")
+	assertErrorCode(t, resp.Body.String(), "service_unavailable")
 }
 
 // Pre-fix diagnostic captured by fix-stash-test:
@@ -7798,7 +7798,7 @@ func TestGatewayRetryableByCodeClassification(t *testing.T) {
 		"no_provider_available", "provider_error", "provider_timeout",
 		"provider_disconnected", "provider_failed", "provisional_quota_exceeded",
 		"preflight_rejected", "idempotency_unavailable", "rate_limited",
-		"coordinator_unavailable", "upstream_provider_error", "invalid_provider_usage",
+		"service_unavailable", "upstream_provider_error", "invalid_provider_usage",
 		// Round-2 sweep (H-R2 + rate_limit_exceeded-family extension), as
 		// narrowed by round-3's SECURITY MEDIUM revert and runbook item 20:
 		// only the codes that actually ship a Retry-After/reset header stay
@@ -7929,7 +7929,7 @@ var gatewayEmittedErrorCodes = []string{
 	"activity_unavailable", "activity_rate_limited", "ambiguous_key_id",
 	"capacity_signal_load_failed", "capacity_signal_store_failed", "capacity_signup_closed",
 	"capacity_tier_load_failed", "comment_too_long", "concurrency_reservation_failed",
-	"coordinator_models_error", "coordinator_rate_card_error", "media_rate_card_unavailable", "coordinator_receipt_error", "coordinator_sticky_error", "coordinator_unavailable",
+	"models_error", "rate_card_error", "media_rate_card_unavailable", "receipt_error", "sticky_error", "service_unavailable",
 	"creator_identity_lookup_failed", "creator_upstream_error", "demo_creator_forbidden", "wallet_session_creator_forbidden",
 	"stake_identity_lookup_failed", "stake_upstream_error", "balance_upstream_error", "demo_stake_forbidden", "wallet_session_stake_forbidden",
 	"demo_concurrency_exceeded", "demo_paused", "demo_receipt_forbidden", "demo_session_check_failed",
@@ -8052,7 +8052,7 @@ func TestWriteErrorEnvelopeCarriesRetryable(t *testing.T) {
 		code string
 		want bool
 	}{
-		{"coordinator_unavailable", true},
+		{"service_unavailable", true},
 		{"provider_timeout", true},
 		{"upstream_provider_error", true},
 		{"invalid_provider_usage", true},
@@ -8091,7 +8091,7 @@ func TestWriteErrorSetsRetryAfterOnlyForRetryableAvailability(t *testing.T) {
 		code       string
 		wantHeader string
 	}{
-		{"503_transient", http.StatusServiceUnavailable, "coordinator_unavailable", "1"},
+		{"503_transient", http.StatusServiceUnavailable, "service_unavailable", "1"},
 		{"504_transient", http.StatusGatewayTimeout, "provider_timeout", "1"},
 		{"503_permanent_code_absent_from_map", http.StatusServiceUnavailable, "settlement_failed", ""},
 		{"400_not_availability_status", http.StatusBadRequest, "invalid_request", ""},

@@ -1211,7 +1211,7 @@ func (s *Server) admitRoutedBilling(ctx context.Context, req routedBillingAdmitR
 	if strings.TrimSpace(out.HoldID) == "" {
 		return routedBillingAdmitResponse{}, &routedBillingHTTPError{
 			Status: http.StatusServiceUnavailable, Type: "server_error", Code: "routed_billing_unavailable",
-			Message: "Coordinator routed billing returned incomplete admission response", RawStatus: http.StatusOK,
+			Message: "Routed billing returned incomplete admission response", RawStatus: http.StatusOK,
 		}
 	}
 	return out, nil
@@ -1274,7 +1274,7 @@ func (s *Server) admitRoutedBillingWithBalanceClamp(ctx context.Context, req rou
 				Status:  http.StatusServiceUnavailable,
 				Type:    "server_error",
 				Code:    "routed_billing_unavailable",
-				Message: "Coordinator routed billing returned invalid clamped token bound",
+				Message: "Routed billing returned invalid clamped token bound",
 			}
 		}
 		return resp2, nil
@@ -1438,7 +1438,7 @@ func (s *Server) callRoutedBillingJSON(ctx context.Context, path string, payload
 	if call.transportFailed || call.status >= 500 {
 		return &routedBillingHTTPError{
 			Status: http.StatusServiceUnavailable, Type: "server_error", Code: "routed_billing_unavailable",
-			Message: "Coordinator routed billing unavailable", RawStatus: call.status,
+			Message: "Routed billing unavailable", RawStatus: call.status,
 		}
 	}
 	if call.status >= 200 && call.status < 300 {
@@ -1446,7 +1446,7 @@ func (s *Server) callRoutedBillingJSON(ctx context.Context, path string, payload
 			if err := json.Unmarshal(call.body, out); err != nil {
 				return &routedBillingHTTPError{
 					Status: http.StatusServiceUnavailable, Type: "server_error", Code: "routed_billing_unavailable",
-					Message: "Coordinator routed billing response invalid", RawStatus: call.status,
+					Message: "Routed billing response invalid", RawStatus: call.status,
 				}
 			}
 		}
@@ -1455,7 +1455,7 @@ func (s *Server) callRoutedBillingJSON(ctx context.Context, path string, payload
 	if call.status == http.StatusNotFound && path == routedBillingAdmitPath {
 		return &routedBillingHTTPError{
 			Status: http.StatusServiceUnavailable, Type: "server_error", Code: "routed_billing_unavailable",
-			Message: "Coordinator routed billing endpoint unavailable", RawStatus: call.status,
+			Message: "Routed billing endpoint unavailable", RawStatus: call.status,
 		}
 	}
 	var env struct {
@@ -1496,7 +1496,7 @@ func (s *Server) callRoutedBillingJSON(ctx context.Context, path string, payload
 		if path == routedBillingAdmitPath {
 			return &routedBillingHTTPError{
 				Status: http.StatusServiceUnavailable, Type: "server_error", Code: "routed_billing_unavailable",
-				Message:   "Coordinator routed billing rejected admission",
+				Message:   "Routed billing rejected admission",
 				RawStatus: call.status, RawCode: env.Error.Code,
 			}
 		}
@@ -3756,7 +3756,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			return true
 		}
 		demand.markGatewayFailure(http.StatusServiceUnavailable, "routed_billing_unavailable")
-		writeRoutedError(http.StatusServiceUnavailable, "server_error", "routed_billing_unavailable", "Coordinator routed billing returned an unexpected admission")
+		writeRoutedError(http.StatusServiceUnavailable, "server_error", "routed_billing_unavailable", "Routed billing returned an unexpected admission")
 		return true
 	}
 	clamped := false

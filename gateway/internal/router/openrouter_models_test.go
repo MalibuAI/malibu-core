@@ -616,9 +616,7 @@ func TestOpenRouterModelsHandlerFailsClosedOnMissingRateCardRow(t *testing.T) {
 	if resp.Code != http.StatusBadGateway {
 		t.Fatalf("status=%d body=%s", resp.Code, resp.Body.String())
 	}
-	if !strings.Contains(resp.Body.String(), "coordinator_rate_card_error") {
-		t.Fatalf("body=%s", resp.Body.String())
-	}
+	assertErrorCode(t, resp.Body.String(), "rate_card_error")
 }
 
 // #1570: the advertised context is the largest context a serving provider
@@ -788,7 +786,7 @@ func TestOpenRouterModelsHandlerProjectsMaskedCoordinatorCapabilities(t *testing
 				t.Fatalf("status=%d body=%s", resp.Code, resp.Body.String())
 			}
 			if tc.wantStatus != http.StatusOK {
-				assertErrorCode(t, resp.Body.String(), "coordinator_unavailable")
+				assertErrorCode(t, resp.Body.String(), "service_unavailable")
 				return
 			}
 			if tc.name == "unlisted" && strings.Contains(resp.Body.String(), `"is_ready":true`) {

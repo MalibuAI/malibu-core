@@ -485,7 +485,7 @@ func TestModelsRejectsOversizedUpstreamBody(t *testing.T) {
 	})}))
 
 	rec := assertStatus(t, h, http.MethodGet, "/v1/models", "", "", "1.2.3.4", http.StatusBadGateway)
-	assertErrorCode(t, rec.Body.String(), "coordinator_models_error")
+	assertErrorCode(t, rec.Body.String(), "models_error")
 	assertModelsResponseCacheAndVaryHeaders(t, rec.Header())
 }
 

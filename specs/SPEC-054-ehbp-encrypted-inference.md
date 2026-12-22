@@ -1,12 +1,16 @@
 # SPEC-054 - EHBP Encrypted Inference Transport
 
-**Version:** 0.5.0
+**Version:** 0.5.1
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/Augustas11/macprovider/issues/2696
 
 - **Authority Domain**: `ehbp-encrypted-inference`
 - **Depends On**: `SPEC-001`, `SPEC-002`, `SPEC-005`, `SPEC-006`
+
+**Change log v0.5.1 (2026-12-22):**
+Clarification only: §1 states what `boundary: "provider"` covers. No wire,
+routing or requirement change.
 
 **Change log v0.5.0 (2026-12-19, Related: MalibuAI/malibu-core#18):** Adds §8
 (`SPEC-054-R010`): an attested-upstream mode for `tee-router`. The upstream is
@@ -81,6 +85,13 @@ consuming unattested keys.
 (`X-Malibu-Stream`), endpoint family (`X-Malibu-EHBP-Family`), key ID
 (`X-Malibu-EHBP-Key-ID`), ciphertext byte length, and plaintext usage trailers
 (`X-Malibu-Usage-Prompt-Tokens`, `X-Malibu-Usage-Completion-Tokens`).
+
+**Provider boundary:** With `boundary: "provider"`, EHBP hides request and
+response bodies from the gateway and coordinator, not from the operator of the
+Mac that serves them. The metadata listed above, including token counts, stays
+visible to the gateway and coordinator. Routing does not require SIP or a
+security posture for it. Requests that need those checks use the privacy class
+(SPEC-049).
 
 **Precedence with SPEC-042 / SPEC-049:** Accounts with `privacy_required`
 policy MUST use relay-blind mode (`SPEC-049`) and are refused on EHBP (`403`

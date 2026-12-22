@@ -102,6 +102,13 @@ func checkBalance(t *testing.T, h http.Handler, key string) {
 	}
 }
 
+// zeroBalanceClient answers every coordinator call with an unblocked $0 balance.
+func zeroBalanceClient() *http.Client {
+	return &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return responseWithBody(http.StatusOK, nil, `{"paid":"0.000000","available":"0.000000"}`), nil
+	})}
+}
+
 func TestWalletOnChainSignalsAndLookback(t *testing.T) {
 	hasBlk := func(r rpcReq, b string) bool {
 		return len(r.Params) >= 2 && strings.Contains(string(r.Params[1]), `"`+b+`"`)
@@ -205,7 +212,7 @@ func TestWalletOnChainSignalsAndLookback(t *testing.T) {
 				c.Quotas.WalletFreeTier.BaseRPCURL = bURL
 				c.Quotas.WalletFreeTier.SolanaRPCURL = sURL
 				c.Quotas.WalletFreeTier.OnChainTimeoutMS = 500
-			}, WithHTTPClient(noopClient()), WithNow(fixedNow))
+			}, WithHTTPClient(zeroBalanceClient()), WithNow(fixedNow))
 			var res walletVerifyPayload
 			if tc.chain == "evm" {
 				_, _, res = loginNewEVM(t, h)
@@ -251,7 +258,7 @@ func TestWalletOnChainTimeoutRedirectCapsAndThrottle(t *testing.T) {
 			c.Quotas.WalletFreeTier.EthMainnetRPCURL = srv.URL
 			c.Quotas.WalletFreeTier.OnChainTimeoutMS = toMS
 			c.Quotas.WalletFreeTier.OnChainGrantsPerIPPerDay = ipCap
-		}, WithHTTPClient(noopClient()), WithNow(nowFn))
+		}, WithHTTPClient(zeroBalanceClient()), WithNow(nowFn))
 		return hh, ss, cc
 	}
 	h, store, cfg := mkH(2, 40, func() time.Time { return time.Unix(0, nowNano.Load()).UTC() })
@@ -304,6 +311,7 @@ func TestWalletDepositUnlockOptionBAndStripeRevocation(t *testing.T) {
 		{`{"paid":"1.000000"}`, true},
 		{`{"paid":"0.999999"}`, false},
 		{`{"paid":"5.000000","stripe_dispute_frozen":true}`, false},
+		{`{"paid":"5.000000","account_frozen":true}`, false},
 		{`{"paid":"5.000000","stripe_clawback_owed_usd":"0.010000"}`, false},
 	} {
 		if qualifiesForDepositFreeTierUnlock([]byte(tc.body), 1_000_000) != tc.want {
@@ -441,6 +449,17 @@ func TestWalletDepositUnlockOptionBAndStripeRevocation(t *testing.T) {
 	}
 	assertQuota(t, store, wPr.AccountID, "default", "probe")
 
+	// An account freeze (operator or fraud warning) ends the free tier while
+	// it lasts; a release gives it back. A dispute during it stays permanent.
+	const paidOK, paidFrozen = `{"paid":"5.000000","available":"5.000000"}`, `{"paid":"5.000000","available":"0.000000","account_frozen":true}`
+	for _, tc := range []struct{ b, q string }{
+		{paidOK, "default"}, {paidFrozen, "prepaid"}, {paidFrozen, "prepaid"}, {paidOK, "default"},
+	} {
+		balBody.Store(tc.b)
+		checkBalance(t, h, wPr.APIKey)
+		assertQuota(t, store, wPr.AccountID, tc.q, "freeze "+tc.b)
+	}
+
 	// Stripe webhook refund vs dispute revocation & persistent dispute block.
 	postHook := func(srvH http.Handler, resp string) {
 		t.Helper()
@@ -456,6 +475,18 @@ func TestWalletDepositUnlockOptionBAndStripeRevocation(t *testing.T) {
 	balBody.Store(`{"paid":"0.000000","available":"0.000000"}`)
 	postHook(h, `{"received":true,"account_id":"`+wT.AccountID+`","recheck_free_tier":true}`)
 	assertQuota(t, store, wT.AccountID, "prepaid", "refund_revokes_dep")
+	balBody.Store(paidFrozen)
+	postHook(h, `{"received":true,"account_id":"`+wPr.AccountID+`","recheck_free_tier":true}`)
+	assertQuota(t, store, wPr.AccountID, "prepaid", "fraud_warning_revokes")
+	balBody.Store(paidOK)
+	checkBalance(t, h, wPr.APIKey)
+	assertQuota(t, store, wPr.AccountID, "default", "release_restores")
+	for _, b := range []string{`{"paid":"5.000000","available":"0.000000","account_frozen":true,"stripe_dispute_frozen":true}`, paidOK} {
+		balBody.Store(b)
+		checkBalance(t, h, wPr.APIKey)
+		assertQuota(t, store, wPr.AccountID, "prepaid", "dispute_during_freeze_is_permanent")
+	}
+	balBody.Store(`{"paid":"0.000000","available":"0.000000"}`)
 	hRPC, storeR, _, _ := newTestHarnessConfig(t, nil, func(c *config.Config) {
 		c.Quotas.AccountDailyTokens = 1000
 		c.Quotas.WalletFreeTier.EthMainnetRPCURL = rpcOK.URL
@@ -463,6 +494,25 @@ func TestWalletDepositUnlockOptionBAndStripeRevocation(t *testing.T) {
 	privC, addrC, wChain := loginNewEVM(t, hRPC)
 	postHook(hRPC, `{"received":true,"account_id":"`+wChain.AccountID+`","recheck_free_tier":true}`)
 	assertQuota(t, storeR, wChain.AccountID, "default", "refund_keeps_onchain")
+	// On-chain proof does not lift a freeze at sign-in, nor when the balance is
+	// unreadable; it works again after the release.
+	balBody.Store(paidFrozen)
+	postHook(hRPC, `{"received":true,"account_id":"`+wChain.AccountID+`","recheck_free_tier":true}`)
+	for _, tc := range []struct {
+		body   string
+		status int32
+		want   string
+	}{
+		{paidFrozen, http.StatusOK, "prepaid"},
+		{paidOK, http.StatusServiceUnavailable, "prepaid"},
+		{`{"paid":"0.000000","available":"0.000000"}`, http.StatusOK, "default"},
+	} {
+		balBody.Store(tc.body)
+		balStatus.Store(tc.status)
+		if re := loginEVM(t, hRPC, privC, addrC); re.QuotaClass != tc.want {
+			t.Fatalf("sign-in with balance %d %s: %+v want %s", tc.status, tc.body, re, tc.want)
+		}
+	}
 	postHook(hRPC, `{"received":true,"account_id":"`+wChain.AccountID+`","revoke_free_tier":true}`)
 	assertQuota(t, storeR, wChain.AccountID, "prepaid", "dispute_revokes")
 	balBody.Store(`{"paid":"5.000000","available":"5.000000"}`)

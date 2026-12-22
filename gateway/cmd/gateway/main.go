@@ -509,6 +509,13 @@ func main() {
 			slog.Info("seller marketplace enabled", "db_path", cfg.SellerMarketplace.DBPath, "egress_proxy", cfg.SellerMarketplace.ProxyURL != "")
 		}
 	}
+	// The periodic settlement loops share a clock and tick a third of the
+	// shorter interval apart, so their database work does not start together
+	// when the intervals are equal or multiples of each other.
+	loopBase := time.Now()
+	reconcileInterval := time.Duration(cfg.Settlement.ReconcileIntervalSeconds) * time.Second
+	recoveryInterval := time.Duration(cfg.Settlement.JournalRecoveryIntervalSeconds) * time.Second
+	loopStep := min(reconcileInterval, recoveryInterval) / 3
 	// #763: drain whatever the previous process left unsealed BEFORE
 	// listening, then keep draining on a ticker. Startup alone is not
 	// enough — the H7 failure is a logical double-failure inside a running
@@ -534,7 +541,7 @@ func main() {
 			)
 		}
 		go runSettlementJournalRecovery(bgCtx, gatewayRouter,
-			time.Duration(cfg.Settlement.JournalRecoveryIntervalSeconds)*time.Second,
+			recoveryInterval, loopPhase{base: loopBase},
 			cfg.Settlement.JournalRecoveryBatchLimit,
 			settlementJournalRecoveryTimeout,
 			bgGuard,
@@ -542,7 +549,7 @@ func main() {
 	}
 	if cfg.Settlement.ReconcileEnabled {
 		go runSettlementReconciler(bgCtx, gatewayRouter,
-			time.Duration(cfg.Settlement.ReconcileIntervalSeconds)*time.Second,
+			reconcileInterval, loopPhase{base: loopBase, offset: loopStep},
 			cfg.Settlement.ReconcileBatchLimit,
 			time.Duration(cfg.Settlement.ReconcileRequestTimeoutSeconds)*time.Second,
 			bgGuard,
@@ -564,9 +571,10 @@ func main() {
 		recoverer:      gatewayRouter,
 		releaser:       store,
 		now:            time.Now,
+		observe:        gatewayRouter.RecordPeerSweep,
 	}
 	sweeper.sweepDeadPeers(bgCtx)
-	go runPeerSweeper(bgCtx, sweeper, time.Duration(cfg.Settlement.JournalRecoveryIntervalSeconds)*time.Second, bgGuard)
+	go runPeerSweeper(bgCtx, sweeper, recoveryInterval, loopPhase{base: loopBase, offset: 2 * loopStep}, bgGuard)
 	// SPEC-006-R033: advance open video jobs (this gateway's and, once their
 	// lease lapses, a stopped peer's) until shutdown.
 	go gatewayRouter.RunVideoPoller(bgCtx)
@@ -936,7 +944,7 @@ type settlementJournalRecoverer interface {
 // coordinator for reservations that are still held, while this pass only
 // re-drives locally journaled effects — different failure modes, different
 // cadence, and folding them together would make one stall the other.
-func runSettlementJournalRecovery(ctx context.Context, recoverer settlementJournalRecoverer, interval time.Duration, limit int, requestTimeout time.Duration, guard ...func() (func(), bool)) {
+func runSettlementJournalRecovery(ctx context.Context, recoverer settlementJournalRecoverer, interval time.Duration, phase loopPhase, limit int, requestTimeout time.Duration, guard ...func() (func(), bool)) {
 	if interval <= 0 {
 		interval = 30 * time.Second
 	}
@@ -980,16 +988,7 @@ func runSettlementJournalRecovery(ctx context.Context, recoverer settlementJourn
 		}
 	}
 	recoverPass()
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			recoverPass()
-		}
-	}
+	runEvery(ctx, interval, phase, recoverPass)
 }
 
 type settlementReconciler interface {
@@ -997,7 +996,7 @@ type settlementReconciler interface {
 	CatchUpSettlementHolds(context.Context, int) (router.SettlementReconcileSummary, error)
 }
 
-func runSettlementReconciler(ctx context.Context, reconciler settlementReconciler, interval time.Duration, limit int, requestTimeout time.Duration, guard ...func() (func(), bool)) {
+func runSettlementReconciler(ctx context.Context, reconciler settlementReconciler, interval time.Duration, phase loopPhase, limit int, requestTimeout time.Duration, guard ...func() (func(), bool)) {
 	if interval <= 0 {
 		interval = 30 * time.Second
 	}
@@ -1061,16 +1060,7 @@ func runSettlementReconciler(ctx context.Context, reconciler settlementReconcile
 		logSummary(summary)
 	}
 	go startupCatchup()
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			reconcile()
-		}
-	}
+	runEvery(ctx, interval, phase, reconcile)
 }
 
 type orphanedReservationReleaser interface {

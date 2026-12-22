@@ -68,17 +68,21 @@ func mountPromosAdmin(mux *http.ServeMux, cfg *config.Config, billingStore *bill
 	mux.Handle(plansapi.AdminPromosPath+"/", h)
 }
 
-// mountPlansAdmin mounts the operator-only Unlimited Plan revoke route on the
-// provider surface next to /admin/ledger/*.
+// mountPlansAdmin mounts the operator-only Unlimited Plan revoke route and the
+// account freeze routes on the provider surface next to /admin/ledger/*.
 func mountPlansAdmin(mux *http.ServeMux, cfg *config.Config, billingStore *billing.Store, logger zerolog.Logger) {
 	if mux == nil || billingStore == nil || cfg == nil {
 		return
 	}
-	mux.Handle(plansapi.AdminUnlimitedRevokePath, plansapi.NewAdminHandler(plansapi.AdminDeps{
+	deps := plansapi.AdminDeps{
 		OperatorKey: cfg.Auth.OperatorKey,
 		Store:       billingStore,
 		Logger:      logger.With().Str("subsystem", "plans_admin").Logger(),
-	}))
+	}
+	mux.Handle(plansapi.AdminUnlimitedRevokePath, plansapi.NewAdminHandler(deps))
+	freeze := plansapi.NewAccountFreezeHandler(deps)
+	mux.Handle(plansapi.AdminAccountFreezePath, freeze)
+	mux.Handle(plansapi.AdminAccountUnfreezePath, freeze)
 }
 
 // mountPartnersAdmin mounts the operator-only resale partner routes and starts

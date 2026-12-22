@@ -176,18 +176,22 @@ type PrepaidBalance struct {
 	PromoGranted, PromoSpent, PromoHeld    int64
 	StripeDisputeFrozen                    bool
 	StripeClawbackOwed                     int64
+	// AccountFrozen is an active account_freezes row (operator or Stripe
+	// early fraud warning), independent of disputes.
+	AccountFrozen bool
 }
 
 // RawUSDCAvailable returns unspent, unheld paid credits without applying
-// Stripe dispute/clawback freeze checks (used for conservation-safe clawbacks).
+// dispute, clawback or account freeze checks (used for conservation-safe clawbacks).
 func (b PrepaidBalance) RawUSDCAvailable() int64 {
 	return max(b.PaidCredits-b.SpentCredits-b.HeldCredits, 0)
 }
 
-// StripeBlocked reports whether an open Stripe dispute or unpaid clawback
-// shortfall blocks new prepaid inference admissions.
+// StripeBlocked reports whether an open Stripe dispute, an unpaid clawback
+// shortfall or an account freeze (AccountFrozen) blocks new prepaid inference
+// admissions.
 func (b PrepaidBalance) StripeBlocked() bool {
-	return b.StripeDisputeFrozen || b.StripeClawbackOwed > 0
+	return b.StripeDisputeFrozen || b.StripeClawbackOwed > 0 || b.AccountFrozen
 }
 
 // USDCAvailable returns spendable deposited paid credits not yet spent or held.
@@ -223,6 +227,9 @@ func (s *Store) ensurePrepaidTables(ctx context.Context) error {
 	if err := s.ensureUnlimitedPlanTables(ctx); err != nil {
 		return err
 	}
+	if err := s.ensureAccountFreezeTables(ctx); err != nil {
+		return err
+	}
 	return s.ensurePrepaidStripeTables(ctx)
 }
 
@@ -233,7 +240,7 @@ func (s *Store) ensurePrepaidTables(ctx context.Context) error {
 // account).
 func prepaidBalance(ctx context.Context, q allowanceDB, accountID string) (PrepaidBalance, error) {
 	var b PrepaidBalance
-	var disputeFrozen int
+	var disputeFrozen, accountFrozen int
 	err := q.QueryRowContext(ctx, `
 SELECT COALESCE((SELECT paid_credits FROM prepaid_balances WHERE account_id = ?1), 0),
        COALESCE((SELECT spent_credits FROM prepaid_balances WHERE account_id = ?1), 0)
@@ -279,16 +286,18 @@ SELECT COALESCE((SELECT paid_credits FROM prepaid_balances WHERE account_id = ?1
        CASE WHEN COALESCE((SELECT dispute_frozen FROM prepaid_stripe_customers WHERE account_id = ?1), 0) <> 0
               OR EXISTS(SELECT 1 FROM prepaid_stripe_disputes WHERE account_id = ?1 AND status = 'open')
             THEN 1 ELSE 0 END,
-       COALESCE((SELECT clawback_owed_credits FROM prepaid_stripe_customers WHERE account_id = ?1), 0)`,
+       COALESCE((SELECT clawback_owed_credits FROM prepaid_stripe_customers WHERE account_id = ?1), 0),
+       EXISTS(SELECT 1 FROM account_freezes WHERE account_id = ?1 AND released_at_utc = '')`,
 		accountID).Scan(
 		&b.PaidCredits, &b.SpentCredits, &b.HeldCredits,
 		&b.PromoGranted, &b.PromoSpent, &b.PromoHeld,
-		&disputeFrozen, &b.StripeClawbackOwed,
+		&disputeFrozen, &b.StripeClawbackOwed, &accountFrozen,
 	)
 	if err != nil {
 		return PrepaidBalance{}, fmt.Errorf("prepaid: balance: %w", err)
 	}
 	b.StripeDisputeFrozen = disputeFrozen != 0
+	b.AccountFrozen = accountFrozen != 0
 	return b, nil
 }
 

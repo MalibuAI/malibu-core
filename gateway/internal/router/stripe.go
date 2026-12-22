@@ -32,7 +32,7 @@ var stripeAutoRechargeFields = []string{
 	"monthly_spent_usd", "monthly_period", "has_payment_method",
 	"card_brand", "card_last4", "circuit_open", "consecutive_failures",
 	"last_error_code", "cooldown_until", "last_recharged_at",
-	"dispute_frozen", "clawback_owed_usd",
+	"dispute_frozen", "account_frozen", "clawback_owed_usd",
 }
 
 func writeStripeUnavailable(w http.ResponseWriter) {
@@ -183,7 +183,7 @@ func (s *Server) handleStripeCheckout(w http.ResponseWriter, r *http.Request) {
 			writeError(w, status, "invalid_request_error", code, "Promo code could not be applied")
 		}
 	case status == http.StatusForbidden && code == "stripe_account_frozen":
-		writeError(w, http.StatusForbidden, "permission_error", "stripe_account_frozen", "Card top-ups are suspended while a payment dispute is open")
+		writeError(w, http.StatusForbidden, "permission_error", "stripe_account_frozen", "Card payments are suspended while this account is under payment review")
 	case status == http.StatusBadGateway && code == "stripe_upstream_error":
 		writeError(w, http.StatusBadGateway, "api_error", "stripe_upstream_error", "Could not create Stripe checkout session")
 	default:
@@ -252,7 +252,7 @@ func (s *Server) handleAutoRecharge(w http.ResponseWriter, r *http.Request) {
 	case status == http.StatusConflict && code == "no_payment_method":
 		writeError(w, http.StatusConflict, "invalid_request_error", "no_payment_method", "Complete a card top-up with save_payment_method=true before enabling auto-recharge")
 	case status == http.StatusForbidden && code == "stripe_account_frozen":
-		writeError(w, http.StatusForbidden, "permission_error", "stripe_account_frozen", "Auto-recharge is unavailable while a dispute or clawback balance is open")
+		writeError(w, http.StatusForbidden, "permission_error", "stripe_account_frozen", "Auto-recharge is unavailable while this account is under payment review")
 	default:
 		writeStripeUnavailable(w)
 	}

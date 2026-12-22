@@ -1356,6 +1356,8 @@ func (w slowWriter) Write(p []byte) (int, error) { time.Sleep(w.d); return len(p
 func TestRestCountsStreaming(t *testing.T) {
 	h := newHarness(t, 16)
 	fill(t, h.src, 300, 600)
+	HashRest = 9 // the harness turns resting off
+	defer func() { HashRest = 0 }()
 	req := SyncRequest{Version: ProtocolVersionDelta, BlockPages: 16}
 	check(t, h.source.ServeWithRequest(context.Background(), slowWriter{400 * time.Millisecond}, req, nil))
 	st := h.source.TrackingStats()

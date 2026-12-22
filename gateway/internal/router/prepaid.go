@@ -258,12 +258,14 @@ func parsePrepaidBalance(payload []byte) (spendable, positive, ok bool) {
 		Status             string          `json:"status"`
 		StripeFrozen       json.RawMessage `json:"stripe_dispute_frozen"`
 		StripeClawbackOwed json.RawMessage `json:"stripe_clawback_owed_usd"`
+		AccountFrozen      json.RawMessage `json:"account_frozen"`
 	}
 	if json.Unmarshal(payload, &r) != nil {
 		return false, false, false
 	}
 	fr, okF := rawBool(r.StripeFrozen)
-	if !okF {
+	af, okA := rawBool(r.AccountFrozen)
+	if !okF || !okA {
 		return false, false, false
 	}
 	vals := [5]json.RawMessage{r.StripeClawbackOwed, r.Available, r.CreditBalance, r.Held, r.CreditHeld}
@@ -274,7 +276,7 @@ func parsePrepaidBalance(payload []byte) (spendable, positive, ok bool) {
 			return false, false, false
 		}
 	}
-	if fr || positiveDecimal(dec[0]) {
+	if fr || af || positiveDecimal(dec[0]) {
 		return false, false, true
 	}
 	if dec[1] != "" {
@@ -571,7 +573,7 @@ func (s *Server) recheckWalletFreeTierFromBalance(ctx context.Context, accountID
 		if err := s.syncWalletFreeLocked(ctx, accountID, reqID, payload, true, startSeq, &revSeq); err != nil {
 			return err
 		}
-	} else if hasStripeDisputeOrClawback(payload) {
+	} else if balanceBlockReason(payload) != "" {
 		revSeq = s.clearDisputeFundingLocked(ctx, accountID)
 	}
 	if sp, _, ok := parsePrepaidBalance(payload); ok && !sp && revSeq == 0 && !s.wasConfirmedFundingSuperseded(accountID, startSeq) {
@@ -593,7 +595,7 @@ func (s *Server) applyBalanceOutcomeWithWalletSync(ctx context.Context, accountI
 	}
 	if syncWallet && !strings.HasPrefix(accountID, "demo:") && !isPrepaidAccount(accountID) && !isInstantSignupAccount(accountID) && !s.isWholesaleAccount(accountID) {
 		_ = s.syncWalletFreeLocked(ctx, accountID, reqID, payload, false, startSeq, nil)
-	} else if syncWallet && (isPrepaidAccount(accountID) || isInstantSignupAccount(accountID)) && hasStripeDisputeOrClawback(payload) {
+	} else if syncWallet && (isPrepaidAccount(accountID) || isInstantSignupAccount(accountID)) && balanceBlockReason(payload) != "" {
 		s.clearDisputeFundingLocked(ctx, accountID)
 	}
 	return s.applyPrepaidOutcomeLocked(ctx, accountID, payload, startSeq, startSeq, clearOnZero, clearPrepaid)

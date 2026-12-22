@@ -181,6 +181,8 @@ type peerSweeper struct {
 	recoverer      peerJournalRecoverer
 	releaser       peerReservationReleaser
 	now            func() time.Time
+	// observe receives the duration of each periodic sweep; may be nil.
+	observe func(time.Duration)
 }
 
 // sweepDeadPeers adopts the leftovers of every peer instance that is
@@ -273,7 +275,7 @@ func (p peerSweeper) sweepPeer(ctx context.Context, peer string) {
 	}
 }
 
-func runPeerSweeper(ctx context.Context, p peerSweeper, interval time.Duration, guard ...func() (func(), bool)) {
+func runPeerSweeper(ctx context.Context, p peerSweeper, interval time.Duration, phase loopPhase, guard ...func() (func(), bool)) {
 	if interval <= 0 {
 		interval = 30 * time.Second
 	}
@@ -289,16 +291,11 @@ func runPeerSweeper(ctx context.Context, p peerSweeper, interval time.Duration, 
 			}
 			defer leave()
 		}
+		start := time.Now()
 		p.sweepDeadPeers(ctx)
-	}
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			sweep()
+		if p.observe != nil {
+			p.observe(time.Since(start))
 		}
 	}
+	runEvery(ctx, interval, phase, sweep)
 }

@@ -112,7 +112,7 @@ func TestRunSettlementReconcilerRunsImmediately(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		runSettlementReconciler(ctx, fake, time.Hour, 17, time.Second)
+		runSettlementReconciler(ctx, fake, time.Hour, loopPhase{}, 17, time.Second)
 	}()
 
 	select {
@@ -139,7 +139,7 @@ func TestRunSettlementReconcilerRunsOnInterval(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		runSettlementReconciler(ctx, fake, 10*time.Millisecond, 23, time.Second)
+		runSettlementReconciler(ctx, fake, 10*time.Millisecond, loopPhase{}, 23, time.Second)
 	}()
 
 	select {
@@ -188,7 +188,7 @@ func TestRunSettlementJournalRecoveryRunsImmediatelyAndOnInterval(t *testing.T) 
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		runSettlementJournalRecovery(ctx, fake, 10*time.Millisecond, 41, time.Second)
+		runSettlementJournalRecovery(ctx, fake, 10*time.Millisecond, loopPhase{}, 41, time.Second)
 	}()
 	for i := 0; i < 2; i++ {
 		select {

@@ -277,7 +277,10 @@ func TestPeerSweepStopsOnShutdown(t *testing.T) {
 	cancel()
 	newTestSweeper(cfg, "green", rec, rel).sweepDeadPeers(ctx)
 	done := make(chan struct{})
-	go func() { runPeerSweeper(ctx, newTestSweeper(cfg, "green", rec, rel), time.Millisecond); close(done) }()
+	go func() {
+		runPeerSweeper(ctx, newTestSweeper(cfg, "green", rec, rel), time.Millisecond, loopPhase{})
+		close(done)
+	}()
 	select {
 	case <-done:
 	case <-time.After(2 * time.Second):

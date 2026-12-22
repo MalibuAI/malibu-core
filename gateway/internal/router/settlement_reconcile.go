@@ -165,10 +165,15 @@ func (s *Server) ReconcileSettlementHolds(ctx context.Context, limit int) (Settl
 		limit = maxSettlementReconcileLimit
 	}
 	now := s.now()
-	reservations, err := s.store.ListDueSettlementHeldReservations(ctx, limit, now)
+	// Read through the read-only handle: MarkSettlementReconcileAttempt
+	// re-checks each hold under the write lock before anything acts on it.
+	listStart := time.Now()
+	reservations, err := s.readStore().ListDueSettlementHeldReservations(ctx, limit, now)
+	s.backgroundSteps.since(stepListDueHolds, listStart)
 	if err != nil {
 		return SettlementReconcileSummary{}, err
 	}
+	reconcileStart := time.Now()
 	summary := SettlementReconcileSummary{Scanned: len(reservations)}
 	for _, reservation := range reservations {
 		result, err := s.reconcileSettlementReservation(ctx, reservation)
@@ -190,6 +195,7 @@ func (s *Server) ReconcileSettlementHolds(ctx context.Context, limit int) (Settl
 		}
 		summary.applyResult(result)
 	}
+	s.backgroundSteps.since(stepReconcileHolds, reconcileStart)
 	s.populateSettlementHoldBacklogStats(ctx, &summary)
 	return summary, nil
 }
@@ -239,7 +245,9 @@ func (s *Server) CatchUpSettlementHolds(ctx context.Context, limit int) (Settlem
 }
 
 func (s *Server) populateSettlementHoldBacklogStats(ctx context.Context, summary *SettlementReconcileSummary) {
-	stats, err := s.store.SettlementHoldBacklogStats(ctx, s.now())
+	start := time.Now()
+	stats, err := s.readStore().SettlementHoldBacklogStats(ctx, s.now())
+	s.backgroundSteps.since(stepBacklogStats, start)
 	if err != nil {
 		slog.Warn("SPEC-022 settlement reconciler backlog stats failed", "error", err)
 		return

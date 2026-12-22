@@ -49,6 +49,8 @@ type Server struct {
 	readiness readinessState
 	// dbWrite is the /healthz check of the database write connection.
 	dbWrite dbWriteProbe
+	// backgroundSteps times the periodic settlement work.
+	backgroundSteps backgroundStepTimes
 	// replicationMetrics, when set on a replication primary, appends
 	// gateway_replication_* gauges to operator-visible /metrics output.
 	replicationMetrics func() string
@@ -383,6 +385,10 @@ type ReadStore interface {
 	AdminGetSupportTicket(ctx context.Context, ticketID string) (storage.SupportTicket, []storage.SupportTicketMessage, error)
 	AdminListSupportDrafts(ctx context.Context, ticketID string) ([]storage.SupportTicketDraft, error)
 	CountActiveVisitorSupportTickets(ctx context.Context, since time.Time) (int, error)
+	// The settlement reconciler's periodic listing; the store re-checks each
+	// hold in its own write transaction before it is acted on.
+	ListDueSettlementHeldReservations(ctx context.Context, limit int, now time.Time) ([]storage.ActiveReservation, error)
+	SettlementHoldBacklogStats(ctx context.Context, now time.Time) (storage.SettlementHoldBacklogStats, error)
 }
 
 type Option func(*Server)
@@ -784,6 +790,7 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.privacyMetricsAllowed(r) { // database load is internal
 		_, _ = w.Write([]byte(s.dbWritePrometheus()))
+		_, _ = w.Write([]byte(s.backgroundSteps.prometheus()))
 	}
 	if s.replicationMetrics != nil && s.privacyMetricsAllowed(r) {
 		_, _ = w.Write([]byte(s.replicationMetrics()))

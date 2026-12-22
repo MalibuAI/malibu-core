@@ -1,7 +1,13 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.174 (2026-12-22, `/healthz` tolerates a briefly busy database)
+**Version:** 0.9.175 (2026-12-22, lighter periodic settlement work on the write connection, step timings)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.54, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.175 (2026-12-22):** Periodic settlement work uses the single database write connection less, and its steps are timed. No buyer API or settlement outcome changes.
+
+- **Reads off the write connection:** the periodic SPEC-022 reconciler lists due holds and counts its backlog through the read-only handle. Each hold is still re-checked as active and held inside its own write transaction before anything acts on it. The stale wallet-session claim pass first probes `wallet_session_replays(state, updated_at)` and takes no write lock when no stale claim holds an active reservation.
+- **Staggered loops:** journal recovery, the reconciler and the dead-peer sweep tick a third of their interval apart instead of together. Their startup passes and their order are unchanged. The first periodic tick comes between half an interval and one and a half intervals after a loop starts.
+- **Step timings:** `/admin/metrics` adds `gateway_background_step_last_seconds` and `gateway_background_step_max_seconds` with a fixed `step` label (`journal_scan`, `stale_dispatch_arms`, `stale_claims`, `journal_prune`, `list_due_holds`, `reconcile_holds`, `backlog_stats`, `peer_sweep`), shown only where the other operator-only series are. Durations include waits for a database connection.
 
 **Change log v0.9.174 (2026-12-22):** `/healthz` waits up to 4 s, not 1 s, for the single database write connection before it answers `503` `unavailable`, so a prune batch or WAL checkpoint that holds the connection for a second or two no longer reads as an outage. A `200` still means that the connection answered; as before, it does not prove that writes succeed when another process holds SQLite's write lock. At most one ping at a time is queued for the connection; concurrent checks share it. `/metrics` (internal readers) adds `gateway_db_write_probe_busy_total`, `gateway_db_write_conn_waits_total` and `gateway_db_write_conn_wait_seconds_total`. `/readyz` is unchanged.
 

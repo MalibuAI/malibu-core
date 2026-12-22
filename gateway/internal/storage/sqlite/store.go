@@ -3991,9 +3991,34 @@ func (s *Store) HoldStaleWalletSessionDispatchArms(ctx context.Context, before, 
 	return held, tx.Commit()
 }
 
+// staleWalletClaimProbeSQL asks whether a stale claim still holds an active
+// reservation. CROSS JOIN keeps the replay index on (state, updated_at) as
+// the outer loop, so with no stale claim it reads no reservation rows.
+const staleWalletClaimProbeSQL = `
+		SELECT EXISTS (
+			SELECT 1
+			FROM wallet_session_replays r
+			CROSS JOIN wallet_session_reservations sr
+			WHERE r.state = 'claimed'
+				AND r.updated_at < ?
+				AND sr.session_id = r.session_id
+				AND sr.request_id = r.request_id
+				AND sr.status = 'active'
+		)`
+
 func (s *Store) RefundStaleWalletSessionClaims(ctx context.Context, before, refundedAt time.Time) (int64, error) {
 	if refundedAt.IsZero() {
 		refundedAt = time.Now().UTC()
+	}
+	// Runs on every recovery pass and rarely finds anything: probe first, so
+	// the common case takes no write lock. A claim that appears after the
+	// probe waits for the next pass.
+	var stale bool
+	if err := s.db.QueryRowContext(ctx, staleWalletClaimProbeSQL, encodeTime(before.UTC())).Scan(&stale); err != nil {
+		return 0, err
+	}
+	if !stale {
+		return 0, nil
 	}
 	tx, err := s.beginImmediate(ctx)
 	if err != nil {

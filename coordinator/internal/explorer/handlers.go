@@ -947,6 +947,11 @@ func writeExplorerError(w http.ResponseWriter, status int, code, message string)
 }
 
 func writeExplorerStorageError(w http.ResponseWriter, err error) {
+	if errors.Is(err, ErrRollupNotReady) {
+		w.Header().Set("Retry-After", "5")
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": map[string]any{"code": "rollup_not_ready", "message": "routed charge rollups are rebuilding", "source": "coordinator", "retryable": true}})
+		return
+	}
 	if errors.Is(err, sql.ErrNoRows) {
 		writeExplorerError(w, http.StatusNotFound, "not_found", "not found")
 		return

@@ -248,7 +248,10 @@ func TestPlansUsageTruncatesToNewestPurchases(t *testing.T) {
 
 func TestPlansUsageQueryUsesAccountIndex(t *testing.T) {
 	_, db := newTestExplorer(t, nil)
-	rows, err := db.Query(`EXPLAIN QUERY PLAN `+plansUsageSQL, `[{"s":1,"a":"x","c":0,"ld":"2026-01-01","hd":"2026-01-02","l":"2026-01-01T00:00:00","h":"2026-01-02T00:00:00"}]`)
+	dailyArg := `[{"s":1,"a":"x","c":0,"l":"2026-01-02","h":"2026-01-05"}]`
+	hourlyArg := `[{"s":1,"a":"x","c":0,"l":"2026-01-01T15","h":"2026-01-02T00"}]`
+	rawArg := `[{"s":1,"a":"x","c":0,"l":"2026-01-01T14:23:00","h":"2026-01-01T15:00:00","g":1}]`
+	rows, err := db.Query(`EXPLAIN QUERY PLAN `+plansUsageSQL, dailyArg, hourlyArg, rawArg, "2026-01-01", "2026-01-06T24")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -263,11 +266,388 @@ func TestPlansUsageQueryUsesAccountIndex(t *testing.T) {
 		plan = append(plan, detail)
 	}
 	joined := strings.Join(plan, "\n")
-	if !strings.Contains(joined, "idx_routed_charges_account ") && !strings.Contains(joined, "idx_routed_charges_account(") {
-		t.Fatalf("usage query must seek idx_routed_charges_account:\n%s", joined)
+	for _, want := range []string{
+		"idx_rcdr_account_day",
+		"idx_rchr_account_hour",
+		"idx_routed_charges_account_charged_at",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("usage query must seek %s:\n%s", want, joined)
+		}
 	}
-	if strings.Contains(joined, "SCAN c") || strings.Contains(joined, "SCAN routed_billing_charges") {
-		t.Fatalf("usage query scans routed_billing_charges:\n%s", joined)
+	for _, bad := range []string{"idx_routed_charges_charged_at", "SCAN c", "SCAN d", "SCAN h", "SCAN routed_billing_charges", "SCAN routed_charge_daily_rollup", "SCAN routed_charge_hourly_rollup"} {
+		if strings.Contains(joined, bad) {
+			t.Fatalf("usage query performed unexpected scan %q:\n%s", bad, joined)
+		}
+	}
+	if !strings.Contains(joined, "SCAN pd") {
+		t.Fatalf("pending CTE must drive from routed_charge_promo_pending:\n%s", joined)
+	}
+}
+
+func TestAppendPlanUsageWindowPartitionsSecondsExactly(t *testing.T) {
+	base := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name    string
+		start   time.Time
+		end     time.Time
+		clamped bool
+	}{
+		{"same_second_empty", base.Add(10*time.Second + 100*time.Millisecond), base.Add(10*time.Second + 900*time.Millisecond), false},
+		{"same_hour_hist", base.Add(14*time.Hour + 10*time.Minute + 5*time.Second), base.Add(14*time.Hour + 40*time.Minute + 9*time.Second), false},
+		{"same_hour_now", base.Add(14*time.Hour + 10*time.Minute), base.Add(14*time.Hour + 40*time.Minute), true},
+		{"adjacent_hours_hist", base.Add(14*time.Hour + 50*time.Minute), base.Add(15*time.Hour + 10*time.Minute), false},
+		{"adjacent_hours_now", base.Add(14*time.Hour + 50*time.Minute), base.Add(15*time.Hour + 10*time.Minute), true},
+		{"exact_hour_start_to_now", base.Add(15 * time.Hour), base.Add(15*time.Hour + 22*time.Minute + 11*time.Second), true},
+		{"exact_minute_30", base.Add(14*time.Hour + 30*time.Minute), base.Add(16*time.Hour + 30*time.Minute), false},
+		{"non_utc_location", base.Add(14*time.Hour + 10*time.Minute).In(time.FixedZone("ICT", 7*3600)), base.Add(39*time.Hour + 45*time.Minute).In(time.FixedZone("EST", -5*3600)), false},
+		{"exact_day_boundaries", base, base.Add(48 * time.Hour), false},
+		{"multiday_hist", base.Add(14*time.Hour + 23*time.Minute + 45*time.Second), base.Add(72*time.Hour + 8*time.Hour + 11*time.Minute + 2*time.Second), false},
+		{"multiday_now", base.Add(14*time.Hour + 23*time.Minute + 45*time.Second), base.Add(72*time.Hour + 8*time.Hour + 11*time.Minute + 2*time.Second), true},
+		{"multiday_exact_hour_now", base.Add(14 * time.Hour), base.Add(48*time.Hour + 3*time.Hour), true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var daily, hourly []planUsageRange
+			var raw []planUsageRawRange
+			appendPlanUsageWindow(&daily, &hourly, &raw, 1, "acct", 0, tc.start, tc.end, tc.clamped)
+			if tc.name == "same_hour_now" && (len(hourly) != 0 || len(raw) != 1 || raw[0].Sign != 1) {
+				t.Fatalf("same_hour_now should emit a single positive raw range, got hourly=%+v raw=%+v", hourly, raw)
+			}
+
+			lo := tc.start.UTC().Truncate(time.Second)
+			hi := tc.end.UTC().Truncate(time.Second)
+			// Verify every second in [base, base+96h) has net weight 1 iff inside [lo, hi).
+			scanStart := base.Add(-time.Hour)
+			scanEnd := base.Add(96 * time.Hour)
+			for sec := scanStart; sec.Before(scanEnd); sec = sec.Add(time.Second) {
+				d := sec.Format("2006-01-02")
+				h := sec.Format("2006-01-02T15")
+				s := sec.Format(plansUsageSecondLayout)
+				weight := 0
+				for _, r := range daily {
+					if d >= r.Lo && d < r.Hi {
+						weight++
+					}
+				}
+				for _, r := range hourly {
+					if h >= r.Lo && h < r.Hi {
+						weight++
+					}
+				}
+				for _, r := range raw {
+					if s >= r.Lo && s < r.Hi {
+						weight += r.Sign
+					}
+				}
+				want := 0
+				if !sec.Before(lo) && sec.Before(hi) {
+					want = 1
+				}
+				if weight != want {
+					t.Fatalf("at %s: weight=%d want %d (lo=%s hi=%s daily=%+v hourly=%+v raw=%+v)",
+						s, weight, want, lo.Format(plansUsageSecondLayout), hi.Format(plansUsageSecondLayout), daily, hourly, raw)
+				}
+			}
+		})
+	}
+}
+
+func TestPlansUsageBoundarySecondsMatchLegacyQueryAndEndToEndClose(t *testing.T) {
+	_, db := newTestExplorer(t, nil)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	// Ensure now is not at exact :00:00 so the negative-now tail is exercised.
+	if now.Minute() == 0 && now.Second() == 0 {
+		now = now.Add(5 * time.Second)
+	}
+	dayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
+	subStart := dayStart.Add(-3*24*time.Hour + 14*time.Hour + 23*time.Minute + 45*time.Second)
+	subEnd := subStart.Add(planPeriod)
+
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := db.ExecContext(ctx, q, args...); err != nil {
+			t.Fatalf("exec: %v\n%s", err, q)
+		}
+	}
+	exec(`INSERT INTO plan_fee_charges (id, account_id, tier, event_type, model, price_credits, period_start_ms, period_end_ms, created_at_utc)
+		VALUES (1, 'acct_b', 'unlimited', 'subscribe', 'm', ?, ?, ?, ?)`,
+		25*usd, subStart.UnixMilli(), subEnd.UnixMilli(), subStart.Format(time.RFC3339Nano))
+
+	// Place rows around every boundary (start, start hour, midnight, current hour, now, now+1s skew).
+	ch := `INSERT INTO routed_billing_charges (hold_id, request_id, account_id, model, normalized_model, funding, day,
+		prompt_tokens, completion_tokens, cached_prompt_tokens, prompt_rate_per_mtok, prompt_cache_hit_rate_per_mtok,
+		completion_rate_per_mtok, global_multiplier_ppm, gross_credits, operator_credits, settle_reason, charged_at, unlimited_applied)
+		VALUES (?, ?, 'acct_b', 'raw-m', ?, ?, ?, ?, ?, ?, 1000000, 0, 2000000, 1000000, ?, ?, 'ok', ?, ?)`
+	promo := `INSERT INTO promo_credit_charges (account_id, request_id, source_type, gross_credits, promo_credits, usdc_credits, created_at_utc)
+		VALUES ('acct_b', ?, 'routed', ?, ?, ?, ?)`
+
+	curHour := time.Date(now.Year(), now.Month(), now.Day(), now.Hour(), 0, 0, 0, time.UTC)
+	points := []struct {
+		id      string
+		at      time.Time
+		norm    string
+		funding string
+		gross   int64
+		promo   int64
+		unl     int
+	}{
+		{"before_start", subStart.Add(-time.Second), "m/a", "prepaid", 100, 0, 0},
+		{"at_start", subStart, "m/a", "prepaid", 200, 50, 0},
+		{"after_start", subStart.Add(time.Second), "", "prepaid", 300, 300, 0},
+		{"before_next_hr", subStart.Truncate(time.Hour).Add(time.Hour - time.Second), "m/a", "allowance", 400, 0, 0},
+		{"at_next_hr", subStart.Truncate(time.Hour).Add(time.Hour), "m/a", "prepaid", 500, 0, 1},
+		{"interior_mid", dayStart.Add(-24*time.Hour - time.Second), "m/a", "prepaid", 600, 200, 0},
+		{"at_midnight", dayStart, "m/a", "prepaid", 700, 0, 0},
+		{"cur_hour_start", curHour, "m/a", "prepaid", 800, 100, 0},
+		{"just_before_now", now.Add(-time.Second), "m/a", "prepaid", 900, 0, 0},
+		{"at_now_excluded", now, "m/a", "prepaid", 1111, 0, 0},
+		{"after_now_skew", now.Add(2 * time.Second), "m/a", "prepaid", 2222, 0, 0},
+	}
+	for _, pt := range points {
+		// Admission day is 1 day earlier on one row to ensure day != substr(charged_at,1,10) works.
+		admDay := pt.at.Add(-24 * time.Hour).Format("2006-01-02")
+		exec(ch, "h_"+pt.id, "r_"+pt.id, pt.norm, pt.funding, admDay, 100, 20, 10, pt.gross, pt.gross, pt.at.Format(time.RFC3339Nano), pt.unl)
+		if pt.promo > 0 {
+			exec(promo, "r_"+pt.id, pt.gross, pt.promo, pt.gross-pt.promo, pt.at.Format(time.RFC3339Nano))
+		}
+	}
+
+	gotBody, err := (Store{}).PlansUsage(ctx, db, now)
+	if err != nil {
+		t.Fatalf("PlansUsage: %v", err)
+	}
+	// Differential check against the legacy raw-table query for the exact same window.
+	legacyRows, err := queryMaps(ctx, db, `
+		SELECT 1 AS sub,
+		       substr(c.charged_at, 1, 10) AS day,
+		       COALESCE(NULLIF(c.normalized_model, ''), c.model) AS model,
+		       c.unlimited_applied AS unlimited_applied,
+		       COUNT(*) AS requests,
+		       COALESCE(SUM(c.prompt_tokens), 0) AS prompt_tokens,
+		       COALESCE(SUM(c.cached_prompt_tokens), 0) AS cached_prompt_tokens,
+		       COALESCE(SUM(c.completion_tokens), 0) AS completion_tokens,
+		       COALESCE(SUM(CASE WHEN c.funding = 'prepaid' THEN c.gross_credits ELSE 0 END), 0) AS gross_credits,
+		       COALESCE(SUM(CASE WHEN c.funding = 'prepaid' THEN MAX(c.gross_credits - COALESCE(p.promo_credits, 0), 0) ELSE 0 END), 0) AS net_cash_credits
+		FROM routed_billing_charges c
+		LEFT JOIN promo_credit_charges p
+		  ON p.account_id = c.account_id AND p.request_id = c.request_id AND p.source_type = 'routed'
+		WHERE c.account_id = 'acct_b' AND c.funding IN ('prepaid', 'allowance')
+		  AND substr(c.charged_at, 1, 19) >= ? AND substr(c.charged_at, 1, 19) < ?
+		GROUP BY 1, 2, 3, 4 ORDER BY 1, 2, 3, 4`,
+		subStart.Format(plansUsageSecondLayout), now.Format(plansUsageSecondLayout))
+	if err != nil {
+		t.Fatalf("legacy query: %v", err)
+	}
+	gotUsage := gotBody["usage"].([]map[string]any)
+	if len(gotUsage) != len(legacyRows) {
+		t.Fatalf("usage len=%d want %d\ngot=%+v\nwant=%+v", len(gotUsage), len(legacyRows), gotUsage, legacyRows)
+	}
+	for i := range legacyRows {
+		for _, k := range []string{"sub", "day", "model", "unlimited_applied", "requests", "prompt_tokens", "cached_prompt_tokens", "completion_tokens", "gross_credits", "net_cash_credits"} {
+			if gotUsage[i][k] != legacyRows[i][k] {
+				t.Fatalf("row[%d].%s=%v want %v (got=%+v want=%+v)", i, k, gotUsage[i][k], legacyRows[i][k], gotUsage[i], legacyRows[i])
+			}
+		}
+	}
+
+	// Drain pending promo deltas via BackfillRoutedChargeRollupsSync and confirm exact same result.
+	bStore, err := billing.NewStore(db)
+	if err != nil {
+		t.Fatalf("billing.NewStore drain: %v", err)
+	}
+	if err := bStore.BackfillRoutedChargeRollupsSync(ctx); err != nil {
+		t.Fatalf("BackfillRoutedChargeRollupsSync: %v", err)
+	}
+	gotAfterDrain, err := (Store{}).PlansUsage(ctx, db, now)
+	if err != nil {
+		t.Fatalf("PlansUsage after drain: %v", err)
+	}
+	gotUsage2 := gotAfterDrain["usage"].([]map[string]any)
+	if len(gotUsage2) != len(legacyRows) {
+		t.Fatalf("after drain len=%d want %d", len(gotUsage2), len(legacyRows))
+	}
+	for i := range legacyRows {
+		for _, k := range []string{"sub", "day", "model", "unlimited_applied", "requests", "prompt_tokens", "cached_prompt_tokens", "completion_tokens", "gross_credits", "net_cash_credits"} {
+			if gotUsage2[i][k] != legacyRows[i][k] {
+				t.Fatalf("after drain row[%d].%s=%v want %v", i, k, gotUsage2[i][k], legacyRows[i][k])
+			}
+		}
+	}
+}
+
+func TestPlansUsageEndToEndCloseRoutedHoldZeroPending(t *testing.T) {
+	h, db := newTestExplorer(t, nil)
+	bStore, err := billing.NewStore(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Second)
+	subStart := now.Add(-25 * time.Hour)
+	if _, err := db.ExecContext(ctx, `INSERT INTO plan_fee_charges (id, account_id, tier, event_type, model, price_credits, period_start_ms, period_end_ms, created_at_utc)
+		VALUES (1, 'acct_live', 'unlimited', 'subscribe', 'm', ?, ?, ?, ?)`,
+		25*usd, subStart.UnixMilli(), subStart.Add(planPeriod).UnixMilli(), subStart.Format(time.RFC3339Nano)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO prepaid_balances (account_id, paid_credits, spent_credits) VALUES ('acct_live', 50000000, 0)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO promo_credit_balances (account_id, granted_credits, spent_credits) VALUES ('acct_live', 1500, 0)`); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		req string
+		tok int64
+		at  time.Time
+	}{
+		{"live_full", 1000, now.Add(-2 * time.Hour)},
+		{"live_part", 2000, now.Add(-10 * time.Minute)},
+	} {
+		hold, err := bStore.AdmitRoutedHold(ctx, billing.RoutedHoldAdmission{
+			RequestID: tc.req, AccountID: "acct_live", Model: "m", NormalizedModel: "m/norm",
+			Funding: billing.RoutedFundingPrepaid, Day: tc.at.Format("2006-01-02"),
+			MaxPromptTokens: tc.tok, PromptRatePerMtok: 1_000_000, CompletionRateMtok: 2_000_000,
+			GlobalMultiplierPPM: 1_000_000, Now: tc.at,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := bStore.CloseRoutedHold(ctx, billing.RoutedCloseInput{
+			HoldID: hold.HoldID, PromptTokens: tc.tok, SettleReason: "ok", Now: tc.at,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var pending int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM routed_charge_promo_pending`).Scan(&pending); err != nil || pending != 0 {
+		t.Fatalf("pending=%d err=%v want 0", pending, err)
+	}
+	body := decodeObject(t, requestExplorer(t, h, http.MethodGet, "/admin/explorer/plans-usage", "operator-key"))
+	var gross, net float64
+	for _, r := range body["usage"].([]any) {
+		m := r.(map[string]any)
+		gross += m["gross_credits"].(float64)
+		net += m["net_cash_credits"].(float64)
+	}
+	if gross != 3000 || net != 1500 {
+		t.Fatalf("gross=%v net=%v want 3000 / 1500 (body=%v)", gross, net, body["usage"])
+	}
+}
+
+func TestPlansUsageCreditPlanIgnoresPendingUnlimitedPromo(t *testing.T) {
+	_, db := newTestExplorer(t, nil)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Hour).Add(10 * time.Minute)
+	subStart := now.Add(-48 * time.Hour)
+	useAt := now.Add(-24 * time.Hour)
+	day := useAt.Format("2006-01-02")
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := db.ExecContext(ctx, q, args...); err != nil {
+			t.Fatalf("exec: %v\n%s", err, q)
+		}
+	}
+	exec(`INSERT INTO plan_events (account_id, event_type, tier, price_credits, committed_credits, created_at_utc)
+		VALUES ('acct_cu', 'subscribe', 'builder', 19000000, 19000000, ?)`, subStart.Format(time.RFC3339Nano))
+	exec(`INSERT INTO routed_billing_charges (hold_id, request_id, account_id, model, normalized_model, funding, day,
+		prompt_tokens, completion_tokens, cached_prompt_tokens, prompt_rate_per_mtok, prompt_cache_hit_rate_per_mtok,
+		completion_rate_per_mtok, global_multiplier_ppm, gross_credits, operator_credits, settle_reason, charged_at, unlimited_applied)
+		VALUES
+		('h_pay', 'r_pay', 'acct_cu', 'm', 'm/a', 'prepaid', ?, 10, 5, 0, 1000000, 0, 2000000, 1000000, 1000, 1000, 'ok', ?, 0),
+		('h_unl', 'r_unl', 'acct_cu', 'm', 'm/a', 'prepaid', ?, 10, 5, 0, 1000000, 0, 2000000, 1000000, 500, 500, 'ok', ?, 1)`,
+		day, useAt.Format(time.RFC3339Nano), day, useAt.Format(time.RFC3339Nano))
+	exec(`INSERT INTO promo_credit_charges (account_id, request_id, source_type, gross_credits, promo_credits, usdc_credits, created_at_utc)
+		VALUES ('acct_cu', 'r_unl', 'routed', 500, 500, 0, ?)`, useAt.Format(time.RFC3339Nano))
+
+	got, err := (Store{}).PlansUsage(ctx, db, now)
+	if err != nil {
+		t.Fatalf("PlansUsage: %v", err)
+	}
+	usage := got["usage"].([]map[string]any)
+	if len(usage) != 1 || usage[0]["gross_credits"] != int64(1000) || usage[0]["net_cash_credits"] != int64(1000) {
+		t.Fatalf("credit plan usage should ignore unlimited_applied=1 pending promo: %+v", usage)
+	}
+}
+
+func TestAppendPlanUsageWindowLeapDayAndYearRollover(t *testing.T) {
+	start := time.Date(2024, 2, 28, 23, 15, 0, 0, time.UTC)
+	end := time.Date(2024, 3, 1, 0, 45, 0, 0, time.UTC)
+	var daily, hourly []planUsageRange
+	var raw []planUsageRawRange
+	appendPlanUsageWindow(&daily, &hourly, &raw, 1, "acct", 0, start, end, false)
+	if len(daily) != 1 || daily[0].Lo != "2024-02-29" || daily[0].Hi != "2024-03-01" {
+		t.Fatalf("expected leap day 2024-02-29 in daily range, got %+v", daily)
+	}
+	yStart := time.Date(2026, 12, 31, 23, 10, 0, 0, time.UTC)
+	yEnd := time.Date(2027, 1, 2, 0, 20, 0, 0, time.UTC)
+	daily, hourly, raw = nil, nil, nil
+	appendPlanUsageWindow(&daily, &hourly, &raw, 1, "acct", 0, yStart, yEnd, false)
+	if len(daily) != 1 || daily[0].Lo != "2027-01-01" || daily[0].Hi != "2027-01-02" {
+		t.Fatalf("expected year rollover 2027-01-01 in daily range, got %+v", daily)
+	}
+}
+
+func TestPlansUsageOldCreditPlanStartAfterHourlyPrune(t *testing.T) {
+	_, db := newTestExplorer(t, nil)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Hour).Add(15 * time.Minute)
+	// Credit plan starting 179 days ago at :10 whose current expiry runs 60 days
+	// (so end_utc is inside the 120d window and start triggers minute < 30
+	// negative-prefix branch unless retainedFloor falls back to raw Sign: +1).
+	subStart := now.Add(-179 * 24 * time.Hour).Truncate(time.Hour).Add(10 * time.Minute)
+	subEnd := subStart.Add(60 * 24 * time.Hour)
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := db.ExecContext(ctx, q, args...); err != nil {
+			t.Fatalf("exec: %v\n%s", err, q)
+		}
+	}
+	exec(`INSERT INTO plan_events (account_id, event_type, tier, price_credits, committed_credits, created_at_utc) VALUES
+		('acct_179', 'subscribe', 'builder', 19000000, 19000000, ?)`,
+		subStart.Format(time.RFC3339Nano))
+	exec(`INSERT INTO plan_subscriptions (account_id, tier, price_credits, wholesale_tier, daily_bonus_tokens, started_at_utc, expires_at_utc, auto_renew, status, updated_at_utc) VALUES
+		('acct_179', 'builder', 19000000, 't1', 0, ?, ?, 1, 'active', ?)`,
+		subStart.Format(time.RFC3339Nano), subEnd.Format(time.RFC3339Nano), subStart.Format(time.RFC3339Nano))
+
+	ch := `INSERT INTO routed_billing_charges (hold_id, request_id, account_id, model, normalized_model, funding, day,
+		prompt_tokens, completion_tokens, cached_prompt_tokens, prompt_rate_per_mtok, prompt_cache_hit_rate_per_mtok,
+		completion_rate_per_mtok, global_multiplier_ppm, gross_credits, operator_credits, settle_reason, charged_at, unlimited_applied)
+		VALUES (?, ?, 'acct_179', 'm', 'm/a', 'prepaid', ?, 100, 20, 0, 1000000, 0, 2000000, 1000000, ?, ?, 'ok', ?, 0)`
+	points := []struct {
+		id    string
+		at    time.Time
+		gross int64
+	}{
+		{"before", subStart.Add(-5 * time.Minute), 111},
+		{"in_start_hr", subStart.Add(15 * time.Minute), 200},
+		{"later_start_day", subStart.Add(5 * time.Hour), 300},
+		{"recent", now.Add(-150 * 24 * time.Hour), 400},
+	}
+	for _, pt := range points {
+		exec(ch, "h_"+pt.id, "r_"+pt.id, pt.at.Format("2006-01-02"), pt.gross, pt.gross, pt.at.Format(time.RFC3339Nano))
+	}
+	// Simulate aggressive pruning leaving only hourly rows from -150d onward.
+	cutoff := now.Add(-150 * 24 * time.Hour).Format("2006-01-02T15")
+	exec(`DELETE FROM routed_charge_hourly_rollup WHERE hour_utc < ?`, cutoff)
+
+	got, err := (Store{}).PlansUsage(ctx, db, now)
+	if err != nil {
+		t.Fatalf("PlansUsage: %v", err)
+	}
+	var reqs, gross, net int64
+	for _, row := range got["usage"].([]map[string]any) {
+		reqs += row["requests"].(int64)
+		gross += row["gross_credits"].(int64)
+		net += row["net_cash_credits"].(int64)
+	}
+	if reqs != 3 || gross != 900 || net != 900 {
+		t.Fatalf("old pruned credit plan usage=%+v (reqs=%d gross=%d net=%d) want 3/900/900", got["usage"], reqs, gross, net)
+	}
+	// Also verify RoutedChargeHourlyRetentionDays covers 120d + 60d + 1d lookback.
+	if billing.RoutedChargeHourlyRetentionDays <= plansUsageWindowDays+60+1 {
+		t.Fatalf("RoutedChargeHourlyRetentionDays=%d too small for PlansUsage lookback", billing.RoutedChargeHourlyRetentionDays)
 	}
 }
 

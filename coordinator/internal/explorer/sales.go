@@ -3,6 +3,7 @@ package explorer
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"net/http"
 	"regexp"
@@ -137,11 +138,42 @@ func withArgs(head []any, tail ...any) []any {
 	return append(append([]any{}, head...), tail...)
 }
 
+// ErrRollupNotReady is returned by Sales and PlansUsage while the background
+// routed-charge rollup backfill or a force_rebuild reset is still in progress.
+var ErrRollupNotReady = errors.New("routed charge rollups not ready")
+
+func checkRoutedChargeRollupReady(ctx context.Context, q ReadDB) error {
+	var complete, force int64
+	if err := q.QueryRowContext(ctx, `
+		SELECT COALESCE((SELECT value FROM routed_charge_rollup_meta WHERE name = 'backfill_complete'), 0),
+		       COALESCE((SELECT value FROM routed_charge_rollup_meta WHERE name = 'force_rebuild'), 0)`).Scan(&complete, &force); err != nil {
+		return err
+	}
+	if complete != 1 || force != 0 {
+		return ErrRollupNotReady
+	}
+	return nil
+}
+
 // Sales returns the direct-sales aggregates. prepaid_holds is row-bounded;
-// routed_billing_charges, media_billing_charges, promo_credit_charges, and
-// plan_fee_charges use their per-account and charged_at indexes; every query is
-// bounded by explorer.query_timeout_ms.
+// routed spend reads the trigger-maintained hourly/daily rollups (plus any
+// undrained routed_charge_promo_pending deltas), media uses
+// idx_media_charges_charged_at, and plan_fee_charges uses its per-account
+// indexes; every query is bounded by explorer.query_timeout_ms.
 func (Store) Sales(ctx context.Context, q ReadDB, p salesParams) (map[string]any, error) {
+	if db, ok := q.(*sql.DB); ok {
+		// Pin readiness check and rollup reads to one WAL snapshot so a
+		// concurrent force_rebuild reset cannot return 200 OK over empty data.
+		tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = tx.Rollback() }()
+		q = tx
+	}
+	if err := checkRoutedChargeRollupReady(ctx, q); err != nil {
+		return nil, err
+	}
 	ex, exArgs := p.exclusion()
 	exPB, _ := p.exclusionCol("pb.account_id")
 	exR, _ := p.exclusionCol("r.account_id")
@@ -268,34 +300,55 @@ func (Store) Sales(ctx context.Context, q ReadDB, p salesParams) (map[string]any
 	spendArgs = append(spendArgs, exArgs...)
 	spendArgs = append(spendArgs, sinceHour)
 	spendArgs = append(spendArgs, exArgs...)
+	spendArgs = append(spendArgs, sinceHour)
+	spendArgs = append(spendArgs, exArgs...)
 	// The three sources are disjoint billing paths: prepaid_holds is the fleet
-	// path; routed and media charges have their own routed_holds / media_holds
-	// (their hold_id refers to those), so no request appears in two branches.
+	// path; routed reads the trigger-maintained hourly rollup (plus any
+	// undrained routed_charge_promo_pending deltas from raw SQL inserts or
+	// rollback windows) without scanning routed_billing_charges; media uses
+	// idx_media_charges_charged_at and skips promo probes when gross_credits = 0.
+	// Per-account grouping on routed before HAVING SUM(net_credits) > 0 keeps
+	// requests, credits, and COUNT(DISTINCT account_id) exact.
 	spend, err := queryMaps(ctx, q, `
-		SELECT hour, model, COUNT(*) AS requests, SUM(credits) AS credits, COUNT(DISTINCT account_id) AS accounts
+		SELECT hour, model, SUM(reqs) AS requests, SUM(credits) AS credits, COUNT(DISTINCT account_id) AS accounts
 		FROM (
-			SELECT substr(created_at_utc, 1, 13) AS hour, model, charged_credits AS credits, account_id
+			SELECT substr(created_at_utc, 1, 13) AS hour, model, account_id, 1 AS reqs, charged_credits AS credits
 			FROM prepaid_holds
 			WHERE rowid > (SELECT COALESCE(MAX(rowid), 0) FROM prepaid_holds) - ?
 			  AND status = 'charged' AND charged_credits > 0 AND created_at_utc >= ?`+ex+`
 			UNION ALL
-			SELECT substr(r.charged_at, 1, 13) AS hour,
-			       COALESCE(NULLIF(r.normalized_model, ''), r.model) AS model,
-			       MAX(r.gross_credits - COALESCE(p.promo_credits, 0), 0) AS credits,
-			       r.account_id
-			FROM routed_billing_charges r
-			LEFT JOIN promo_credit_charges p
-			  ON p.account_id = r.account_id AND p.request_id = r.request_id AND p.source_type = 'routed'
-			WHERE r.funding = 'prepaid' AND r.charged_at >= ?`+exR+`
-			  AND MAX(r.gross_credits - COALESCE(p.promo_credits, 0), 0) > 0
+			SELECT hour_utc AS hour, model, account_id,
+			       SUM(net_pos) AS reqs,
+			       MAX(SUM(net_credits), 0) AS credits
+			FROM (
+				SELECT hour_utc, model, account_id,
+				       prepaid_gross_positive_requests - prepaid_fully_promo_requests AS net_pos,
+				       prepaid_gross_credits - prepaid_promo_credits AS net_credits
+				FROM routed_charge_hourly_rollup
+				WHERE hour_utc >= ? AND funding = 'prepaid'
+				  AND (prepaid_gross_credits > 0 OR prepaid_promo_credits > 0)`+ex+`
+				UNION ALL
+				SELECT substr(r.charged_at, 1, 13) AS hour_utc,
+				       COALESCE(NULLIF(r.normalized_model, ''), r.model) AS model,
+				       r.account_id,
+				       -pd.delta_full AS net_pos,
+				       -pd.delta_promo AS net_credits
+				FROM routed_charge_promo_pending pd
+				CROSS JOIN promo_credit_charges p ON p.id = pd.promo_id
+				CROSS JOIN routed_billing_charges r ON r.account_id = p.account_id AND r.request_id = p.request_id
+				WHERE r.funding = 'prepaid' AND substr(r.charged_at, 1, 13) >= ?`+exR+`
+			)
+			GROUP BY 1, 2, 3
+			HAVING SUM(net_credits) > 0
 			UNION ALL
 			SELECT substr(m.charged_at, 1, 13) AS hour,
 			       m.model AS model,
-			       MAX(m.gross_credits - COALESCE(p.promo_credits, 0), 0) AS credits,
-			       m.account_id
+			       m.account_id,
+			       1 AS reqs,
+			       MAX(m.gross_credits - COALESCE(p.promo_credits, 0), 0) AS credits
 			FROM media_billing_charges m
 			LEFT JOIN promo_credit_charges p
-			  ON p.account_id = m.account_id AND p.request_id = m.request_id AND p.source_type = 'media'
+			  ON m.gross_credits > 0 AND p.account_id = m.account_id AND p.request_id = m.request_id AND p.source_type = 'media'
 			WHERE m.funding = 'prepaid' AND m.outcome = 'succeeded' AND m.charged_at >= ?`+exM+`
 			  AND MAX(m.gross_credits - COALESCE(p.promo_credits, 0), 0) > 0
 		)
@@ -305,10 +358,9 @@ func (Store) Sales(ctx context.Context, q ReadDB, p salesParams) (map[string]any
 	}
 	// Bounded daily spend (net of promo credits) over the days window using the
 	// same three disjoint billing paths as hourly_spend: prepaid_holds is
-	// rowid-bounded (truncation reported via daily_spend_truncated),
-	// routed_billing_charges uses idx_routed_charges_charged_at, and
-	// promo_credit_charges enforces UNIQUE(account_id, request_id, source_type)
-	// so the LEFT JOIN is at most 1:1 and cannot fan out rows.
+	// rowid-bounded (truncation reported via daily_spend_truncated), routed
+	// reads routed_charge_daily_rollup (plus any undrained promo pending
+	// deltas), and media uses idx_media_charges_charged_at.
 	var dailySpendArgs []any
 	dailySpendArgs = append(dailySpendArgs, salesHoldsRowWindow, sinceDay)
 	dailySpendArgs = append(dailySpendArgs, exArgs...)
@@ -316,29 +368,46 @@ func (Store) Sales(ctx context.Context, q ReadDB, p salesParams) (map[string]any
 	dailySpendArgs = append(dailySpendArgs, exArgs...)
 	dailySpendArgs = append(dailySpendArgs, sinceDay)
 	dailySpendArgs = append(dailySpendArgs, exArgs...)
+	dailySpendArgs = append(dailySpendArgs, sinceDay)
+	dailySpendArgs = append(dailySpendArgs, exArgs...)
 	dailySpend, err := queryMaps(ctx, q, `
-		SELECT day, COUNT(*) AS requests, SUM(credits) AS credits, COUNT(DISTINCT account_id) AS accounts
+		SELECT day, SUM(reqs) AS requests, SUM(credits) AS credits, COUNT(DISTINCT account_id) AS accounts
 		FROM (
-			SELECT substr(created_at_utc, 1, 10) AS day, charged_credits AS credits, account_id
+			SELECT substr(created_at_utc, 1, 10) AS day, account_id, 1 AS reqs, charged_credits AS credits
 			FROM prepaid_holds
 			WHERE rowid > (SELECT COALESCE(MAX(rowid), 0) FROM prepaid_holds) - ?
 			  AND status = 'charged' AND charged_credits > 0 AND created_at_utc >= ?`+ex+`
 			UNION ALL
-			SELECT substr(r.charged_at, 1, 10) AS day,
-			       MAX(r.gross_credits - COALESCE(p.promo_credits, 0), 0) AS credits,
-			       r.account_id
-			FROM routed_billing_charges r
-			LEFT JOIN promo_credit_charges p
-			  ON p.account_id = r.account_id AND p.request_id = r.request_id AND p.source_type = 'routed'
-			WHERE r.funding = 'prepaid' AND r.charged_at >= ?`+exR+`
-			  AND MAX(r.gross_credits - COALESCE(p.promo_credits, 0), 0) > 0
+			SELECT day_utc AS day, account_id,
+			       SUM(net_pos) AS reqs,
+			       MAX(SUM(net_credits), 0) AS credits
+			FROM (
+				SELECT day_utc, account_id,
+				       prepaid_gross_positive_requests - prepaid_fully_promo_requests AS net_pos,
+				       prepaid_gross_credits - prepaid_promo_credits AS net_credits
+				FROM routed_charge_daily_rollup
+				WHERE day_utc >= ? AND funding = 'prepaid'
+				  AND (prepaid_gross_credits > 0 OR prepaid_promo_credits > 0)`+ex+`
+				UNION ALL
+				SELECT substr(r.charged_at, 1, 10) AS day_utc,
+				       r.account_id,
+				       -pd.delta_full AS net_pos,
+				       -pd.delta_promo AS net_credits
+				FROM routed_charge_promo_pending pd
+				CROSS JOIN promo_credit_charges p ON p.id = pd.promo_id
+				CROSS JOIN routed_billing_charges r ON r.account_id = p.account_id AND r.request_id = p.request_id
+				WHERE r.funding = 'prepaid' AND substr(r.charged_at, 1, 10) >= ?`+exR+`
+			)
+			GROUP BY 1, 2
+			HAVING SUM(net_credits) > 0
 			UNION ALL
 			SELECT substr(m.charged_at, 1, 10) AS day,
-			       MAX(m.gross_credits - COALESCE(p.promo_credits, 0), 0) AS credits,
-			       m.account_id
+			       m.account_id,
+			       1 AS reqs,
+			       MAX(m.gross_credits - COALESCE(p.promo_credits, 0), 0) AS credits
 			FROM media_billing_charges m
 			LEFT JOIN promo_credit_charges p
-			  ON p.account_id = m.account_id AND p.request_id = m.request_id AND p.source_type = 'media'
+			  ON m.gross_credits > 0 AND p.account_id = m.account_id AND p.request_id = m.request_id AND p.source_type = 'media'
 			WHERE m.funding = 'prepaid' AND m.outcome = 'succeeded' AND m.charged_at >= ?`+exM+`
 			  AND MAX(m.gross_credits - COALESCE(p.promo_credits, 0), 0) > 0
 		)

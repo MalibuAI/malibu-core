@@ -74,6 +74,10 @@ type Store struct {
 	// lastPacedPruneMs throttles unlimited_paced_hourly retention deletes to
 	// at most once per hour.
 	lastPacedPruneMs atomic.Int64
+	// rcrDrainCursor advances routed_charge_promo_pending drains past orphan
+	// rows; rcrLastOrphanLogNs rate-limits orphan warnings.
+	rcrDrainCursor     atomic.Int64
+	rcrLastOrphanLogNs atomic.Int64
 
 	// routeSnapshotJournalPruneCursor is the journal id the R-15.10 prune
 	// walk resumes after; the mutex serializes prune runs.
@@ -812,6 +816,9 @@ CREATE INDEX IF NOT EXISTS idx_lqr_request_latest ON ledger_quarantine_resolutio
 	// After every table rebuild above: a rebuild of a source table drops its
 	// counter triggers, and this rebuilds the totals when any is missing.
 	if err := s.ensurePrepaidLedgerTotals(ctx); err != nil {
+		return err
+	}
+	if err := s.ensureRoutedChargeRollups(ctx); err != nil {
 		return err
 	}
 	if err := s.ensureSelfDealingLookupIndexes(ctx); err != nil {

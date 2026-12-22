@@ -996,6 +996,9 @@ func newTestExplorer(t *testing.T, mutate func(*config.Config)) (*Handler, *sql.
 	if err != nil {
 		t.Fatalf("billing.NewStore: %v", err)
 	}
+	if err := billing.EnsureRoutedChargeRollupIndexes(context.Background(), reqStore.DB()); err != nil {
+		t.Fatalf("EnsureRoutedChargeRollupIndexes: %v", err)
+	}
 	// SPEC-007 v0.3 §5.6 both-or-nothing: the default fixture row
 	// MUST carry both external_request_id and account_id so the
 	// gateway-proxy path is exercised by existing tests (e.g.

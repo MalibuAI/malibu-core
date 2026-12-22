@@ -945,6 +945,130 @@ func TestHashRest(t *testing.T) {
 	h.assertEqual(t)
 }
 
+func TestIncrementalBypassesFullHashRest(t *testing.T) {
+	prevRest := HashRest
+	HashRest = 1 << 20
+	t.Cleanup(func() { HashRest = prevRest })
+
+	h := newHarness(t, 16)
+	if _, err := h.src.Exec(`PRAGMA wal_autocheckpoint = 10000`); err != nil {
+		t.Fatal(err)
+	}
+	fill(t, h.src, 4000, 1000)
+	h.sync(t)
+
+	h.source.mu.Lock()
+	if h.source.fullHashes != 1 || h.source.hashTook <= 0 {
+		h.source.mu.Unlock()
+		t.Fatalf("expected 1 initial full hash with positive duration, got fullHashes=%d hashTook=%v", h.source.fullHashes, h.source.hashTook)
+	}
+	h.source.mu.Unlock()
+
+	// Modify a row without resetting WAL: incremental pass must succeed despite full-hash cooldown.
+	if _, err := h.src.Exec(`UPDATE a SET x = randomblob(1000) WHERE id = 2000`); err != nil {
+		t.Fatal(err)
+	}
+	h.sync(t)
+	h.assertEqual(t)
+
+	_, _, incrPasses := h.source.IncrementalStats()
+	if incrPasses != 1 {
+		t.Fatalf("incremental passes = %d, want 1", incrPasses)
+	}
+	_, _, fullHashes := h.source.HashStats()
+	if fullHashes != 1 {
+		t.Fatalf("full hashes = %d, want 1 (must not re-hash full DB)", fullHashes)
+	}
+
+	// Reset WAL so the source must fall back to a full hash: full-hash rest must still apply,
+	// and the stale walAnchor must be cleared so subsequent polls skip WAL scanning.
+	if _, err := h.src.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.src.Exec(`UPDATE a SET x = randomblob(1000) WHERE id = 2001`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.follower.SyncOnce(context.Background()); !errors.Is(err, ErrCoolingDown) {
+		t.Fatalf("full-hash fallback inside full rest: %v, want ErrCoolingDown", err)
+	}
+	h.source.mu.Lock()
+	if h.source.walAnchor.valid {
+		h.source.mu.Unlock()
+		t.Fatal("stale walAnchor remained valid after failed tryIncremental during fullResting")
+	}
+	h.source.mu.Unlock()
+}
+
+func TestIncrementalTooDirtyDuringFullRestDefersAndClearsAnchor(t *testing.T) {
+	prevRest := HashRest
+	HashRest = 1 << 20
+	t.Cleanup(func() { HashRest = prevRest })
+
+	// 4000 rows @ blockPages=16 => ~63 blocks (10% = 6, 50% = 31), so updating
+	// id % 200 == 0 touches ~20/63 blocks (~32%), hitting the >10% guard rather
+	// than the >50% fallback guard.
+	h := newHarness(t, 16)
+	if _, err := h.src.Exec(`PRAGMA wal_autocheckpoint = 10000`); err != nil {
+		t.Fatal(err)
+	}
+	fill(t, h.src, 4000, 1000)
+	h.sync(t)
+
+	if _, err := h.src.Exec(`UPDATE a SET x = randomblob(1000) WHERE id % 200 = 0`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.follower.SyncOnce(context.Background()); !errors.Is(err, ErrCoolingDown) {
+		t.Fatalf("expected ErrCoolingDown for >10%% dirty blocks during fullResting, got %v", err)
+	}
+	h.source.mu.Lock()
+	if h.source.fullHashes != 1 {
+		h.source.mu.Unlock()
+		t.Fatalf("expected fullHashes=1 during deferral, got %d", h.source.fullHashes)
+	}
+	if h.source.walAnchor.valid {
+		h.source.mu.Unlock()
+		t.Fatal("expected walAnchor cleared after >10% dirty deferral during fullResting")
+	}
+	h.source.hashEnd = time.Time{}
+	h.source.mu.Unlock()
+
+	h.sync(t)
+	h.assertEqual(t)
+}
+
+func TestExpensiveIncrementalRestAndFenceBypass(t *testing.T) {
+	prevRest := HashRest
+	HashRest = 1 << 20
+	t.Cleanup(func() { HashRest = prevRest })
+
+	h := newHarness(t, DefaultBlockPages)
+	if _, err := h.src.Exec(`PRAGMA wal_autocheckpoint = 10000`); err != nil {
+		t.Fatal(err)
+	}
+	fill(t, h.src, 4000, 1000)
+	h.sync(t)
+
+	h.source.mu.Lock()
+	h.source.incrHashEnd = time.Now()
+	h.source.incrHashTook = time.Second
+	h.source.mu.Unlock()
+
+	if _, err := h.src.Exec(`UPDATE a SET x = randomblob(1000) WHERE id = 2000`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.follower.SyncOnce(context.Background()); !errors.Is(err, ErrCoolingDown) {
+		t.Fatalf("unfenced incremental pass inside incr rest: %v, want ErrCoolingDown", err)
+	}
+
+	h.source.SetFenced(true)
+	h.sync(t)
+	h.assertEqual(t)
+	_, _, incrPasses := h.source.IncrementalStats()
+	if incrPasses != 1 {
+		t.Fatalf("incremental passes after fence bypass = %d, want 1", incrPasses)
+	}
+}
+
 // TestLongCopyIsCutLater: a copy left longer than its database (the cut
 // skipped because a reader kept the checkpoint busy) is cut by a later pass
 // that changes nothing.

@@ -200,19 +200,21 @@ type Source struct {
 	// same connection changes whenever another connection has committed,
 	// so an unchanged database is not hashed again. When WAL-frame tracking
 	// succeeds across commits, only dirty blocks are re-hashed.
-	db         *sql.DB
-	conn       *sql.Conn
-	cached     Manifest
-	cachedVer  int64
-	haveCache  bool
-	walAnchor  walAnchor
-	seq        uint64
-	cachedHash [sha256.Size]byte
-	deltas     []deltaEntry
-	deltaPages int
-	fullHashes int // manifests computed (for tests)
-	hashEnd    time.Time
-	hashTook   time.Duration
+	db           *sql.DB
+	conn         *sql.Conn
+	cached       Manifest
+	cachedVer    int64
+	haveCache    bool
+	walAnchor    walAnchor
+	seq          uint64
+	cachedHash   [sha256.Size]byte
+	deltas       []deltaEntry
+	deltaPages   int
+	fullHashes   int // manifests computed (for tests)
+	hashEnd      time.Time
+	hashTook     time.Duration
+	incrHashEnd  time.Time
+	incrHashTook time.Duration
 
 	statsMu        sync.RWMutex
 	statHashTook   time.Duration
@@ -402,15 +404,15 @@ func (s *Source) deltaSince(baseSeq uint64, baseHash [sha256.Size]byte, blockPag
 	return out, true
 }
 
-func (s *Source) tryIncremental(ctx context.Context, tx *sql.Tx, walPath string, size, count, blockPages int) (Manifest, []int, bool, error) {
+func (s *Source) tryIncremental(ctx context.Context, tx *sql.Tx, walPath string, size, count, blockPages int, allowExpensive bool) (Manifest, []int, int, bool, error) {
 	if !s.haveCache || blockPages != s.cached.BlockPages || size != s.cached.PageSize || count < s.cached.PageCount || !s.walAnchor.valid {
-		return Manifest{}, nil, false, nil
+		return Manifest{}, nil, 0, false, nil
 	}
 	// Scan while tx holds SQLite's read-mark so every commit visible to tx is
 	// guaranteed to lie at or before the scanned tail.
 	walDirty, _, walOK := scanWALDelta(walPath, s.walAnchor)
 	if !walOK {
-		return Manifest{}, nil, false, nil
+		return Manifest{}, nil, 0, false, nil
 	}
 	dirtyPageSet := make(map[int]struct{}, len(walDirty))
 	dirtyBlockSet := make(map[int]struct{})
@@ -422,7 +424,7 @@ func (s *Source) tryIncremental(ctx context.Context, tx *sql.Tx, walPath string,
 	}
 	if count > s.cached.PageCount {
 		if count-s.cached.PageCount > maxWALScanFrames {
-			return Manifest{}, nil, false, nil
+			return Manifest{}, nil, 0, false, nil
 		}
 		// Page 1 carries dbSize (bytes 28..31); mark it dirty defensively on growth.
 		dirtyPageSet[1] = struct{}{}
@@ -438,7 +440,12 @@ func (s *Source) tryIncremental(ctx context.Context, tx *sql.Tx, walPath string,
 		}
 	}
 	if len(s.cached.Hashes) == 0 || len(dirtyBlockSet) > len(s.cached.Hashes)/2 {
-		return Manifest{}, nil, false, nil
+		return Manifest{}, nil, 0, false, nil
+	}
+	// While a full-hash cooldown is active, skip expensive (>10% dirty block)
+	// incremental hashing so combined hashing load stays bounded.
+	if !allowExpensive && len(dirtyBlockSet) > len(s.cached.Hashes)/10 {
+		return Manifest{}, nil, len(dirtyBlockSet), false, nil
 	}
 	dirtyBlocks := make([]int, 0, len(dirtyBlockSet))
 	for bi := range dirtyBlockSet {
@@ -451,7 +458,7 @@ func (s *Source) tryIncremental(ctx context.Context, tx *sql.Tx, walPath string,
 	for _, bi := range dirtyBlocks {
 		h, err := hashBlock(ctx, tx, bi, blockPages, size, count)
 		if err != nil {
-			return Manifest{}, nil, false, err
+			return Manifest{}, nil, 0, false, err
 		}
 		nextHashes[bi] = h
 	}
@@ -475,7 +482,7 @@ func (s *Source) tryIncremental(ctx context.Context, tx *sql.Tx, walPath string,
 		PageCount:  count,
 		BlockPages: blockPages,
 		Hashes:     nextHashes,
-	}, dirtyPages, true, nil
+	}, dirtyPages, len(dirtyBlocks), true, nil
 }
 
 func (s *Source) serve(ctx context.Context, w io.Writer, req SyncRequest, theirs [][sha256.Size]byte) error {
@@ -515,14 +522,21 @@ func (s *Source) serve(ctx context.Context, w io.Writer, req SyncRequest, theirs
 	if s.haveCache {
 		wantPageSize = s.cached.PageSize
 	}
-	resting := !s.fenced.Load() && s.hashTook > 0 && time.Since(s.hashEnd) < min(time.Duration(HashRest)*s.hashTook, MaxHashRest)
+	fenced := s.fenced.Load()
+	fullRestDur := min(time.Duration(HashRest)*s.hashTook, MaxHashRest)
+	fullResting := !fenced && s.hashTook > 0 && time.Since(s.hashEnd) < fullRestDur
+	incrResting := !fenced && s.incrHashTook > 0 && time.Since(s.incrHashEnd) < min(time.Duration(HashRest)*s.incrHashTook, MaxHashRest)
 	walPath := s.path + "-wal"
 	// Sample WAL anchor strictly BEFORE BeginTx (lagging one commit so any
 	// in-flight fdatasync before walIndexWriteHdr is never skipped).
-	// Skip scanning while resting.
+	// Skip scanning while resting on incremental passes, or while resting on
+	// full hashes without a cached WAL anchor to follow incrementally.
 	var walBefore walAnchor
-	if !resting {
+	var walTook time.Duration
+	if !incrResting && (!fullResting || (s.haveCache && s.walAnchor.valid)) {
+		walStart := time.Now()
 		walBefore = readSafeWALAnchorFrom(walPath, s.walAnchor, wantPageSize)
+		walTook = time.Since(walStart)
 	}
 
 	tx, err := s.conn.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
@@ -545,23 +559,42 @@ func (s *Source) serve(ctx context.Context, w io.Writer, req SyncRequest, theirs
 	if s.haveCache && ver == s.cachedVer && s.cached.BlockPages == blockPages && s.cached.PageSize == size && s.cached.PageCount == count {
 		ours = s.cached
 	} else {
-		if resting {
+		if incrResting {
+			return ErrCoolingDown
+		}
+		if fullResting && (!s.haveCache || !s.walAnchor.valid) {
 			return ErrCoolingDown
 		}
 		began := time.Now()
 		var dirtyPages []int
+		var dirtyBlocks int
 		var usedIncr bool
-		ours, dirtyPages, usedIncr, err = s.tryIncremental(ctx, tx, walPath, size, count, blockPages)
+		ours, dirtyPages, dirtyBlocks, usedIncr, err = s.tryIncremental(ctx, tx, walPath, size, count, blockPages, !fullResting)
 		if err != nil {
 			return err
 		}
 		if usedIncr {
 			took := time.Since(began)
+			totalTook := walTook + took
 			now := time.Now()
-			// Apply HashRest duty-cycle pacing to expensive incremental passes
-			// (e.g. heavy churn) while keeping tiny < 250ms deltas immediate.
-			if took >= 250*time.Millisecond || (len(ours.Hashes) > 0 && len(dirtyPages) > len(ours.Hashes)*ours.BlockPages/10) {
-				s.hashEnd, s.hashTook = now, took
+			// Apply HashRest duty-cycle pacing independently to expensive
+			// incremental passes (measured in dirty blocks, not pages) so
+			// full-hash cooldown never starves cheap WAL-frame deltas.
+			// If an incremental pass still runs >= 250ms during fullResting,
+			// hold off further incremental passes until at least fullResting
+			// expires so combined hashing stays within the 1/(1+HashRest) budget.
+			if totalTook >= 250*time.Millisecond || (len(ours.Hashes) > 0 && dirtyBlocks > len(ours.Hashes)/10) {
+				restBase := totalTook
+				if fullResting && HashRest > 0 {
+					rem := fullRestDur - time.Since(s.hashEnd)
+					if rem > 0 {
+						minBase := (rem + time.Duration(HashRest) - 1) / time.Duration(HashRest)
+						if minBase > restBase {
+							restBase = minBase
+						}
+					}
+				}
+				s.incrHashEnd, s.incrHashTook = now, restBase
 			}
 			s.cached, s.cachedVer, s.haveCache = ours, ver, true
 			s.walAnchor = walBefore
@@ -571,11 +604,21 @@ func (s *Source) serve(ctx context.Context, w io.Writer, req SyncRequest, theirs
 			s.statIncrPasses++
 			s.statsMu.Unlock()
 		} else {
+			if fullResting {
+				// Clear the dead anchor so subsequent polls during fullResting
+				// return ErrCoolingDown immediately without re-scanning the WAL.
+				s.walAnchor = walAnchor{}
+				if totalTook := walTook + time.Since(began); totalTook >= 250*time.Millisecond {
+					s.incrHashEnd, s.incrHashTook = time.Now(), totalTook
+				}
+				return ErrCoolingDown
+			}
 			began = time.Now()
 			if ours, err = readManifest(ctx, tx, blockPages); err != nil {
 				return err
 			}
 			s.hashEnd, s.hashTook = time.Now(), time.Since(began)
+			s.incrHashEnd, s.incrHashTook = time.Time{}, 0
 			s.fullHashes++
 			s.statsMu.Lock()
 			s.statHashEnd, s.statHashTook, s.statHashes = s.hashEnd, s.hashTook, s.fullHashes

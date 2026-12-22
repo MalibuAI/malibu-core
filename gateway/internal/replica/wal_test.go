@@ -246,6 +246,52 @@ func TestReadSafeWALAnchorLagsOneCommit(t *testing.T) {
 	}
 }
 
+// scanWALDelta is followWAL with a plain result.
+func scanWALDelta(walPath string, from walAnchor) (dirty []int, last, safe walAnchor, ok bool) {
+	dirty, last, safe, loss := followWAL(walPath, from)
+	return dirty, last, safe, loss == ""
+}
+
+// TestFollowWALSizeTakenAfterHeader: a commit that extends the file and the
+// restart after it both happen between opening the WAL and reading its header.
+// The commit's pages must be reported.
+func TestFollowWALSizeTakenAfterHeader(t *testing.T) {
+	db, p := openWALTestDB(t)
+	walPath := p + "-wal"
+	pages := make(map[int][32]byte)
+	commitPages(t, db, pages, `UPDATE t SET v = randomblob(500) WHERE id = 1`)
+	from := readWALAnchor(walPath, 4096)
+	var want map[int]struct{}
+	hook := func(path string) {
+		if path != walPath || want != nil {
+			return
+		}
+		want = commitPages(t, db, pages, `UPDATE t SET v = randomblob(500) WHERE id = 190`)
+		restartWAL(t, db)
+		if _, err := db.Exec(`UPDATE t SET v = randomblob(500) WHERE id = 1`); err != nil {
+			t.Error(err)
+		}
+	}
+	walOpenedHook.Store(&hook)
+	defer walOpenedHook.Store(nil)
+	dirty, _, safe, loss := followWAL(walPath, from)
+	if loss != "" || safe.salt1 != from.salt1+1 {
+		t.Fatalf("restart not followed: loss %q, salt1 %d -> %d", loss, from.salt1, safe.salt1)
+	}
+	got := make(map[int]bool)
+	for _, pg := range dirty {
+		got[pg] = true
+	}
+	if len(want) == 0 {
+		t.Fatal("the hook did not run")
+	}
+	for pg := range want {
+		if !got[pg] {
+			t.Errorf("page %d of the old generation's last commit was missed", pg)
+		}
+	}
+}
+
 // commitPages runs one write and returns the pages its commit changed,
 // computed from the database content, not from the WAL.
 func commitPages(t *testing.T, db *sql.DB, prev map[int][32]byte, query string, args ...any) map[int]struct{} {
@@ -351,24 +397,24 @@ func TestWALDeltaRefusesWhatItCannotProve(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		run  func(t *testing.T, db *sql.DB, walPath string)
-		ok   bool
+		want walLoss
 	}{
 		{"one restart", func(t *testing.T, db *sql.DB, _ string) {
 			restartWAL(t, db)
 			update(t, db, 20)
-		}, true},
+		}, ""},
 		{"two restarts", func(t *testing.T, db *sql.DB, _ string) {
 			restartWAL(t, db)
 			update(t, db, 20)
 			restartWAL(t, db)
 			update(t, db, 30)
-		}, false},
+		}, lossRestart},
 		{"anchor frame overwritten", func(t *testing.T, db *sql.DB, _ string) {
 			restartWAL(t, db)
 			for i := 0; i < 600; i++ {
 				update(t, db, 1+i%200)
 			}
-		}, false},
+		}, lossOverwritten},
 		{"old generation cut mid-frame", func(t *testing.T, db *sql.DB, walPath string) {
 			restartWAL(t, db)
 			update(t, db, 20)
@@ -379,18 +425,26 @@ func TestWALDeltaRefusesWhatItCannotProve(t *testing.T) {
 			if err := os.Truncate(walPath, fi.Size()-100); err != nil {
 				t.Fatal(err)
 			}
-		}, false},
+		}, lossCut},
+		{"truncated", func(t *testing.T, db *sql.DB, _ string) {
+			if _, err := db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
+				t.Fatal(err)
+			}
+		}, lossCut},
+		{"removed", func(t *testing.T, _ *sql.DB, walPath string) {
+			check(t, os.Rename(walPath, walPath+".gone"))
+		}, lossReadError},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			db, p := openWALTestDB(t)
 			from := readSafeWALAnchorFrom(p+"-wal", walAnchor{}, 4096)
 			update(t, db, 10) // after the anchor, before the restart
 			tc.run(t, db, p+"-wal")
-			dirty, _, safe, ok := scanWALDelta(p+"-wal", from)
-			if ok != tc.ok {
-				t.Fatalf("ok = %v, want %v", ok, tc.ok)
+			dirty, _, safe, loss := followWAL(p+"-wal", from)
+			if loss != tc.want {
+				t.Fatalf("loss = %q, want %q", loss, tc.want)
 			}
-			if ok && (safe.salt1 != from.salt1+1 || len(dirty) == 0) {
+			if loss == "" && (safe.salt1 != from.salt1+1 || len(dirty) == 0) {
 				t.Fatalf("did not follow the restart: %d dirty, salt1 %d -> %d", len(dirty), from.salt1, safe.salt1)
 			}
 		})

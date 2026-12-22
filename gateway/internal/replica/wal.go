@@ -4,9 +4,13 @@ import (
 	"bufio"
 	"encoding/binary"
 	"io"
+	"log/slog"
 	"os"
+	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -143,6 +147,10 @@ func readWALAnchorFrom(walPath string, prev walAnchor, wantPageSize int) walAnch
 // fdatasync before walIndexWriteHdr completes, lagging by one commit guarantees
 // every frame up to the returned anchor is already visible to a subsequent
 // BeginTx snapshot without opening -shm directly.
+//
+// The file size is taken before the header here, unlike in followWALOnce. That
+// is safe for an anchor: a size that is too small only gives an earlier one,
+// and everything after it is read again.
 func readSafeWALAnchorFrom(walPath string, prev walAnchor, wantPageSize int) walAnchor {
 	return readWALAnchorFromOpts(walPath, prev, wantPageSize, true)
 }
@@ -265,24 +273,48 @@ func readWALAnchorFromOpts(walPath string, prev walAnchor, wantPageSize int, lag
 	}
 }
 
-// scanWALDelta returns the unique page numbers committed to walPath after
-// anchor `from`, the anchor at the last verified commit, and a safe anchor one
-// commit earlier (see readSafeWALAnchorFrom). It follows one WAL restart after
-// `from`; see scanWALDeltaOnce for why that cannot miss a page. Anything it
-// cannot prove complete returns ok=false, so the caller falls back to a full
-// manifest hash.
-func scanWALDelta(walPath string, from walAnchor) (dirty []int, last, safe walAnchor, ok bool) {
+// walLoss says why the pages changed since an anchor cannot be proven. The
+// values are fixed: they label a metric. Empty means proven.
+type walLoss string
+
+const (
+	lossRestart     walLoss = "restart"     // the WAL restarted more than once, or while it was read
+	lossOverwritten walLoss = "overwritten" // the anchor's own frame is gone
+	lossCut         walLoss = "cut"         // the file ends before the anchor or inside the old generation
+	lossTooLarge    walLoss = "too_large"   // more to read or to remember than the limits allow
+	lossReadError   walLoss = "read_error"  // the file is missing or not readable as this database's WAL
+	lossGeometry    walLoss = "geometry"    // the database shrank, grew too much, or the block size changed
+	lossPassFailed  walLoss = "pass_failed" // a pass failed and the source starts over
+)
+
+var walLosses = []walLoss{lossRestart, lossOverwritten, lossCut, lossTooLarge, lossReadError, lossGeometry, lossPassFailed}
+
+// followWAL returns the unique page numbers committed to walPath after anchor
+// `from`, the anchor at the last verified commit, and a safe anchor one commit
+// earlier (see readSafeWALAnchorFrom). It follows one WAL restart after `from`;
+// see followWALOnce for why that cannot miss a page. Anything it cannot prove
+// complete returns a loss, so the caller falls back to a full manifest hash.
+func followWAL(walPath string, from walAnchor) (dirty []int, last, safe walAnchor, loss walLoss) {
+	loss = lossReadError
 	// A restart while scanning shows as a changed header or a short read: scan
 	// again, now across it.
 	for attempt := 0; from.valid && attempt < 3; attempt++ {
-		if dirty, last, safe, ok = scanWALDeltaOnce(walPath, from); ok {
-			return dirty, last, safe, true
+		dirty, last, safe, loss = followWALOnce(walPath, from)
+		if loss == "" {
+			return dirty, last, safe, ""
+		}
+		if loss == lossTooLarge {
+			break
 		}
 	}
-	return nil, walAnchor{}, walAnchor{}, false
+	return nil, walAnchor{}, walAnchor{}, loss
 }
 
-// scanWALDeltaOnce is one attempt of scanWALDelta.
+// walOpenedHook, set by tests only, runs after the WAL file is opened and
+// before its header is read.
+var walOpenedHook atomic.Pointer[func(walPath string)]
+
+// followWALOnce is one attempt of followWAL.
 //
 // A restart (wal.c: walRestartHdr) adds one to salt1, picks a new salt2 and
 // writes the next generation over the file from its first frame on, in order.
@@ -292,29 +324,46 @@ func scanWALDelta(walPath string, from walAnchor) (dirty []int, last, safe walAn
 // first. The restart happened after its last commit, so that rest is complete.
 // Two restarts, an overwritten anchor frame, or a file cut short
 // (journal_size_limit, TRUNCATE) inside that rest are refused.
-func scanWALDeltaOnce(walPath string, from walAnchor) (dirty []int, last, safe walAnchor, ok bool) {
-	fail := func() ([]int, walAnchor, walAnchor, bool) { return nil, walAnchor{}, walAnchor{}, false }
-	f, fileSize, ok := openWALRegular(walPath)
+func followWALOnce(walPath string, from walAnchor) (dirty []int, last, safe walAnchor, loss walLoss) {
+	fail := func(l walLoss) ([]int, walAnchor, walAnchor, walLoss) { return nil, walAnchor{}, walAnchor{}, l }
+	f, _, ok := openWALRegular(walPath)
 	if !ok {
-		return fail()
+		return fail(lossReadError)
 	}
 	defer f.Close()
-	raw, ok := readWALHeaderAt0(f)
-	if !ok {
-		return fail()
+	if hook := walOpenedHook.Load(); hook != nil {
+		(*hook)(walPath)
+	}
+	raw, headerOK := readWALHeaderAt0(f)
+	// The size must be taken after the header. Every frame of a generation is
+	// in the file before the next generation's header is, so this size covers
+	// all of the old one; an earlier size could end before its last commits and
+	// look like its end.
+	fi, err := f.Stat()
+	if err != nil {
+		return fail(lossReadError)
+	}
+	fileSize := fi.Size()
+	if fileSize < walHeaderSize {
+		return fail(lossCut)
 	}
 	h, ok := parseWALHeader(raw)
-	if !ok || h.bigEndian != from.bigEndian || h.pageSize != from.pageSize {
-		return fail()
+	if !headerOK || !ok || h.bigEndian != from.bigEndian || h.pageSize != from.pageSize {
+		return fail(lossReadError)
 	}
 	restarted := raw != from.rawHeader
-	if restarted && (h.salt1 != from.salt1+1 || from.frameCount == 0) {
-		return fail()
+	if restarted && h.salt1 != from.salt1+1 {
+		return fail(lossRestart)
+	}
+	if restarted && from.frameCount == 0 {
+		return fail(lossOverwritten) // no frame of the old generation to vouch for the rest
 	}
 	dirtySet := make(map[int]struct{})
-	last, safe, ok = scanWALFrames(f, fileSize, from, restarted, dirtySet)
-	if !ok || !walAnchorInPlace(f, from) {
-		return fail()
+	if last, safe, loss = scanWALFrames(f, fileSize, from, restarted, dirtySet); loss != "" {
+		return fail(loss)
+	}
+	if !walAnchorInPlace(f, from) {
+		return fail(lossOverwritten)
 	}
 	if restarted {
 		// The old generation's last commit was visible to readers before the
@@ -323,19 +372,19 @@ func scanWALDeltaOnce(walPath string, from walAnchor) (dirty []int, last, safe w
 			valid: true, bigEndian: h.bigEndian, pageSize: h.pageSize, checkpointSeq: h.checkpointSeq,
 			salt1: h.salt1, salt2: h.salt2, cksum0: h.cksum0, cksum1: h.cksum1, rawHeader: raw,
 		}
-		if last, safe, ok = scanWALFrames(f, fileSize, start, false, dirtySet); !ok {
-			return fail()
+		if last, safe, loss = scanWALFrames(f, fileSize, start, false, dirtySet); loss != "" {
+			return fail(loss)
 		}
 	}
 	if rawAfter, ok := readWALHeaderAt0(f); !ok || rawAfter != raw {
-		return fail()
+		return fail(lossRestart)
 	}
 	dirty = make([]int, 0, len(dirtySet))
 	for p := range dirtySet {
 		dirty = append(dirty, p)
 	}
 	sort.Ints(dirty)
-	return dirty, last, safe, true
+	return dirty, last, safe, ""
 }
 
 // walAnchorInPlace reports whether the anchor's own frame is still in the file.
@@ -357,14 +406,14 @@ func walAnchorInPlace(f *os.File, a walAnchor) bool {
 // after `from`, and returns the anchors of the last commit and the one before
 // it. It stops at the end of the file or at a frame that is not the
 // generation's next one. A partial last frame is one being written (not
-// committed yet), but in an ended generation it means the file was cut: ok is
-// false, as it is for a failed read and past maxWALScanBytes.
-func scanWALFrames(f *os.File, fileSize int64, from walAnchor, ended bool, dirty map[int]struct{}) (last, safe walAnchor, ok bool) {
+// committed yet), but in an ended generation it means the file was cut. A
+// failed read or more than maxWALScanBytes is refused too.
+func scanWALFrames(f *os.File, fileSize int64, from walAnchor, ended bool, dirty map[int]struct{}) (last, safe walAnchor, loss walLoss) {
 	frameSize := int64(walFrameHeaderSize + from.pageSize)
 	off := int64(walHeaderSize) + int64(from.frameCount)*frameSize
 	last, safe = from, from
 	if fileSize < off {
-		return last, safe, false
+		return last, safe, lossCut
 	}
 	limit := off + maxWALScanBytes
 	r := bufio.NewReaderSize(io.NewSectionReader(f, off, fileSize-off), 256<<10)
@@ -373,27 +422,30 @@ func scanWALFrames(f *os.File, fileSize int64, from walAnchor, ended bool, dirty
 	var pending []int
 	for n := from.frameCount + 1; ; n++ {
 		if off+frameSize > fileSize {
-			return last, safe, off == fileSize || !ended
+			if ended && off != fileSize {
+				return last, safe, lossCut
+			}
+			return last, safe, ""
 		}
 		if off+frameSize > limit {
-			return last, safe, false
+			return last, safe, lossTooLarge
 		}
 		if _, err := io.ReadFull(r, buf); err != nil {
-			return last, safe, false
+			return last, safe, lossReadError
 		}
 		off += frameSize
 		fhdr, data := buf[:walFrameHeaderSize], buf[walFrameHeaderSize:]
 		if binary.BigEndian.Uint32(fhdr[8:12]) != from.salt1 || binary.BigEndian.Uint32(fhdr[12:16]) != from.salt2 {
-			return last, safe, true
+			return last, safe, ""
 		}
 		s0, s1 = walChecksum(from.bigEndian, fhdr[0:8], s0, s1)
 		s0, s1 = walChecksum(from.bigEndian, data, s0, s1)
 		if s0 != binary.BigEndian.Uint32(fhdr[16:20]) || s1 != binary.BigEndian.Uint32(fhdr[20:24]) {
-			return last, safe, true
+			return last, safe, ""
 		}
 		pgno := binary.BigEndian.Uint32(fhdr[0:4])
 		if pgno == 0 || pgno > MaxPageCount {
-			return last, safe, false
+			return last, safe, lossReadError
 		}
 		pending = append(pending, int(pgno))
 		if binary.BigEndian.Uint32(fhdr[4:8]) > 0 { // a commit
@@ -408,8 +460,11 @@ func scanWALFrames(f *os.File, fileSize int64, from walAnchor, ended bool, dirty
 }
 
 // walSampleInterval is how often a source reads new WAL frames between passes.
-// Tracking is lost only when the writer fills a whole WAL generation within
-// one interval.
+// Tracking survives one WAL restart per interval, as long as the new
+// generation is still shorter than the part of the old one already read. Any
+// completed checkpoint lets the next commit restart the WAL, so checkpoints
+// more frequent than the threshold's can lose tracking at any write rate;
+// Source.SampleWAL lets whoever runs them sample first.
 const walSampleInterval = 2 * time.Second
 
 // walTracker collects the pages committed since the source's cached manifest,
@@ -426,6 +481,7 @@ type walTracker struct {
 	dirty, next map[int]struct{}
 	covers      bool
 	stop        chan struct{} // of the running sampler, nil when there is none
+	losses      map[walLoss]uint64
 }
 
 // tracking reports whether the pages changed since the cached manifest are known.
@@ -441,8 +497,12 @@ func (t *walTracker) tracking() bool {
 func (t *walTracker) mark(wantPageSize int) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if !t.advance() || (wantPageSize > 0 && t.pos.pageSize != wantPageSize) {
-		t.drop()
+	ok := t.advance()
+	if ok && wantPageSize > 0 && t.pos.pageSize != wantPageSize {
+		t.lose(lossGeometry)
+		ok = false
+	}
+	if !ok {
 		t.pos = readSafeWALAnchorFrom(t.path, walAnchor{}, wantPageSize)
 	}
 	t.next = make(map[int]struct{})
@@ -453,7 +513,7 @@ func (t *walTracker) mark(wantPageSize int) {
 func (t *walTracker) changed() ([]int, bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if !t.covers || !t.advance() {
+	if !t.covers || !t.advance() || !t.covers {
 		return nil, false
 	}
 	out := make([]int, 0, len(t.dirty))
@@ -468,8 +528,12 @@ func (t *walTracker) changed() ([]int, bool) {
 func (t *walTracker) commit(pageSize int) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if !t.pos.valid || t.pos.pageSize != pageSize || t.next == nil {
-		t.drop()
+	switch {
+	case !t.pos.valid || t.next == nil:
+		t.drop() // lost during the pass, and counted then
+		return
+	case t.pos.pageSize != pageSize:
+		t.lose(lossGeometry)
 		return
 	}
 	t.dirty, t.next, t.covers = t.next, nil, true
@@ -492,6 +556,33 @@ func (t *walTracker) close() {
 	t.drop()
 }
 
+func (t *walTracker) closeLost(why walLoss) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.lose(why)
+}
+
+// lose drops everything and records why. t.mu is held.
+func (t *walTracker) lose(why walLoss) {
+	t.uncover(why)
+	t.drop()
+}
+
+// uncover gives up the pages changed since the cached manifest, so the next
+// pass hashes the whole database. The position and the running pass's mark
+// stay: the caller must have proven them. t.mu is held.
+func (t *walTracker) uncover(why walLoss) {
+	if !t.covers {
+		return
+	}
+	t.dirty, t.covers = nil, false
+	if t.losses == nil {
+		t.losses = make(map[walLoss]uint64)
+	}
+	t.losses[why]++
+	slog.Warn("replica: WAL tracking lost; the next pass hashes the whole database", "db", filepath.Base(strings.TrimSuffix(t.path, "-wal")), "reason", string(why))
+}
+
 // drop forgets everything and ends the sampler. t.mu is held.
 func (t *walTracker) drop() {
 	if t.stop != nil {
@@ -500,12 +591,17 @@ func (t *walTracker) drop() {
 	t.pos, t.dirty, t.next, t.covers, t.stop = walAnchor{}, nil, nil, false, nil
 }
 
-// advance reads the WAL from pos on. If it cannot prove that it saw every
-// commit, it drops the tracking. t.mu is held.
+// advance reads the WAL from pos on and reports whether it saw every commit.
+// If it cannot prove that, it drops everything, the running pass's mark
+// included. If only the page sets got too large, the position is still proven
+// and stays. t.mu is held.
 func (t *walTracker) advance() bool {
-	pages, _, safe, ok := scanWALDelta(t.path, t.pos)
-	if !ok || len(t.dirty)+len(pages) > maxDeltaPages {
-		t.drop()
+	if !t.pos.valid {
+		return false
+	}
+	pages, _, safe, loss := followWAL(t.path, t.pos)
+	if loss != "" {
+		t.lose(loss)
 		return false
 	}
 	t.pos = safe
@@ -517,7 +613,23 @@ func (t *walTracker) advance() bool {
 			t.next[p] = struct{}{}
 		}
 	}
+	if len(t.next) > maxDeltaPages {
+		t.uncover(lossTooLarge)
+		t.next = nil
+	}
+	if len(t.dirty) > maxDeltaPages {
+		t.uncover(lossTooLarge)
+	}
 	return true
+}
+
+// sampleOnce reads new frames if anything needs them.
+func (t *walTracker) sampleOnce() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.covers || t.next != nil {
+		t.advance()
+	}
 }
 
 func (t *walTracker) sample(stop chan struct{}) {
@@ -528,12 +640,7 @@ func (t *walTracker) sample(stop chan struct{}) {
 		case <-stop:
 			return
 		case <-tick.C:
+			t.sampleOnce()
 		}
-		t.mu.Lock()
-		if t.stop != stop || !t.advance() {
-			t.mu.Unlock()
-			return
-		}
-		t.mu.Unlock()
 	}
 }

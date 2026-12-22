@@ -403,7 +403,8 @@ func main() {
 				return primaryReplicationMetrics(replSources)
 			}),
 			router.WithReplicationFence(router.ReplicationFenceHooks{
-				Role: rolePrimary,
+				Role:        rolePrimary,
+				BeforeFence: func(ctx context.Context) error { return fullHashSources(ctx, replSources) },
 				SetFenced: func(fenced bool) {
 					for _, src := range replSources {
 						src.SetFenced(fenced)

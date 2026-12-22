@@ -129,6 +129,8 @@ former_primary_standby_env=""
 from_ref=""
 to_ref=""
 drain_timeout="45"
+# The primary hashes its databases in full before it fences (fencePrepareTimeout).
+fence_prepare_timeout="120"
 roll_marker=""
 roll_marker_ssh=""
 roll_marker_ttl="1200"
@@ -795,7 +797,7 @@ do_fence() {
   local resp_file="$tmp_root/fence.json"
   local code
   fenced_this_run=true
-  code="$(curl_with_auth POST "$target_url/admin/replication/fence" "{\"drain_timeout_seconds\":$drain_timeout}" "$resp_file")"
+  code="$(curl_with_auth POST "$target_url/admin/replication/fence" "{\"drain_timeout_seconds\":$drain_timeout}" "$resp_file" "$((drain_timeout + 15 + fence_prepare_timeout))")"
   if [[ "$code" != "200" ]]; then
     python3 -B - "$resp_file" "$code" <<'PY' >&2 || true
 import json, sys

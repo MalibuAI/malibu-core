@@ -17,12 +17,18 @@ const (
 	maxFenceDrainTimeout      = 300 * time.Second
 	fenceDrainPollInterval    = 25 * time.Millisecond
 	fenceJournalRetryInterval = 500 * time.Millisecond
+	// fencePrepareTimeout bounds the BeforeFence hook. scripts/ops/gateway-roll.sh
+	// allows for it on top of the drain timeout.
+	fencePrepareTimeout = 120 * time.Second
 )
 
 // ReplicationFenceHooks connects the router's operator fence endpoints to the
 // primary replication sources owned by cmd/gateway.
 type ReplicationFenceHooks struct {
-	Role            string
+	Role string
+	// BeforeFence runs while traffic is still served, before a fence request
+	// takes effect. An error refuses the fence.
+	BeforeFence     func(ctx context.Context) error
 	SetFenced       func(bool)
 	Generations     func() map[string]string
 	DemoteReset     func(ctx context.Context) ([]string, error)
@@ -343,6 +349,24 @@ func (s *Server) handleAdminReplicationFence(w http.ResponseWriter, r *http.Requ
 		}
 	}
 
+	// Step 0: whatever takes long and does not need a quiet primary runs before
+	// the fence. A primary that is already fenced (a retry after a drain
+	// timeout) passed this when it was fenced.
+	startEpoch := s.fenceEpoch()
+	if hook := s.replicationFence.hooks.BeforeFence; hook != nil && !s.ReplicationFenced() {
+		prepCtx, prepCancel := context.WithTimeout(r.Context(), fencePrepareTimeout)
+		err := hook(prepCtx)
+		prepCancel()
+		if err == nil {
+			err = r.Context().Err() // the operator gave up: do not fence behind their back
+		}
+		if err != nil {
+			slog.Warn("replication fence refused: preparation failed", "error", err)
+			writeError(w, http.StatusConflict, "invalid_request_error", "replication_fence_prepare_failed", "The primary could not verify its databases before fencing; it is not fenced")
+			return
+		}
+	}
+
 	// Step 1: activate the fence under mu, mint a new drain epoch + cancel func,
 	// and release mu immediately so POST /admin/replication/unfence can abort a
 	// stuck drain without blocking for up to 300s.
@@ -352,6 +376,12 @@ func (s *Server) handleAdminReplicationFence(w http.ResponseWriter, r *http.Requ
 		s.replicationFence.mu.Unlock()
 		cancel()
 		writeError(w, http.StatusConflict, "invalid_request_error", "replication_demote_in_progress", "Primary is demoting or already demoted")
+		return
+	}
+	if s.replicationFence.epoch != startEpoch {
+		s.replicationFence.mu.Unlock()
+		cancel()
+		writeError(w, http.StatusConflict, "invalid_request_error", "replication_fence_aborted", "Replication fence was superseded or cleared while preparing")
 		return
 	}
 	s.replicationFence.epoch++

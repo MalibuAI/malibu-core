@@ -312,6 +312,12 @@ func TestStandbyReadyzMetricsAndManifestParityMismatch(t *testing.T) {
 		`gateway_replication_source_serving{db="gateway"} 1`,
 		`gateway_replication_source_hash_duration_seconds{db="gateway"} `,
 		`gateway_replication_source_full_hashes_total{db="gateway"} 1`,
+		`gateway_replication_source_tracking{db="gateway"} `,
+		`gateway_replication_source_tracking_lost_total{db="gateway",reason="restart"} `,
+		`gateway_replication_source_tracking_lost_total{db="gateway",reason="too_large"} `,
+		`gateway_replication_source_hash_mismatches_total{db="gateway"} 0`,
+		`gateway_replication_source_snapshot_open_seconds{db="gateway"} `,
+		`gateway_replication_source_snapshot_open_max_seconds{db="gateway"} `,
 	} {
 		if !strings.Contains(pMetrics, want) {
 			t.Errorf("primary metrics missing %q:\n%s", want, pMetrics)

@@ -1,11 +1,10 @@
 # SPEC-016 — Provider payout pipeline (USDC on Base)
 
-**Version:** 0.1.27 (2026-12-05, draft — #2617 pre-enable payout fixes:
-§6.3.1 signing payload is the nine-field EIP-1559 form; §4.8b heartbeat
-runs independently of the cycle and a lost lease stops the cycle; §4.3
-step 6 re-reads the attempt for an abandon before broadcast; §5.3 confirm
-fills a missing `broadcast_at_utc`. Prior: 0.1.26 (2026-08-08, #954
-registration-only carve-out).)
+**Version:** 0.1.28 (2026-12-22, draft — §3.3 rotation fallback rule:
+`rotated_from` is always the last address that completed its cooling-off,
+and a request for the unchanged address is a 200 `"status":"unchanged"`
+that leaves the row as it is.
+Prior: 0.1.27 (2026-12-05, #2617 pre-enable payout fixes).)
 **Status:** Draft (IMPL merged via PR #164, default-off — `payout.enabled=false`
 everywhere until the operator funds the hot wallet and discharges the eight
 §9 prerequisites; flipping the flag is an operator decision gated on §9.
@@ -65,6 +64,24 @@ git-history-only). The change-log entries below are one-liners per
 version pointing at the corresponding audit file. Per
 [[feedback-spec-audit-file-convention]], audit narrative does NOT
 live in this SPEC body.
+
+**v0.1.28 (2026-12-22, draft — §3.3 rotation fallback rule):**
+Normative: (1) §3.1/§3.3/§3.5 — on rotation, `rotated_from` is set to the
+current address only when that address has completed its cooling-off
+(`pending_until_utc` NULL or `<= now`); while the current address is
+still pending, the stored `rotated_from` (possibly NULL) is carried over
+unchanged. This replaces the v0.1.1–v0.1.27 wording ("predecessor of the
+most recent rotation"). (2) §3.3 — a request whose address
+equals the row's current address (case-insensitive) and whose row is
+already stamped with the current hot wallet is answered 200 with
+`"status":"unchanged"`; the row is untouched (no cooling-off restart, no
+`rotated_from` change), only the request nonce is recorded, and no
+`provider_payout_address_changed` event is emitted. The same-address
+re-registration required after a §6.4 hot-wallet rotation is still a
+normal rotation. (3) Migration
+0014 clears `rotated_from` once on rows that are inside a cooling-off
+when it runs; such a provider is not selected until the current address
+matures. No schema change; the §4.3 step 1 SELECT is unchanged.
 
 **v0.1.27 (2026-12-05, draft — #2617 pre-enable payout fixes):**
 Normative: (1) §6.3.1 — `unsignedTxBytes` is the nine-field EIP-1559
@@ -647,9 +664,11 @@ constraint is the canary that catches an accidentally-
 broadened IMPL.
 
 `registered_at_utc` is the timestamp of the current row's
-address (rewritten on rotation). `rotated_from` preserves the
-predecessor address for the MOST RECENT rotation only; deeper
-history lives in the §3.4 structured log stream.
+address (rewritten on rotation). `rotated_from` is the fallback
+address of §3.5: the last address on this row that COMPLETED its
+cooling-off, or NULL when no address has yet (v0.1.28; see the
+§3.3 fallback rule). It is not a rotation history; history lives
+in the §3.4 structured log stream.
 
 ### 3.2 Address validation
 
@@ -865,6 +884,13 @@ Response:
   201 Created      — first-ever registration; pending_until_utc
                      = now + 24h (or configured period).
   200 OK           — rotation; pending_until_utc rewritten.
+                     Body `status` is "rotated".
+                     Or the request names the address the row
+                     already holds (v0.1.28, see the rotation
+                     fallback rule below): nothing is written
+                     to the row, body `status` is "unchanged"
+                     and `pending_until_utc` is the row's stored
+                     value (JSON null if the row has none).
   400 Bad Request  — failed §3.2 validation. Body:
                      { "error": "<one of: bad_format,
                                  checksum_mismatch,
@@ -876,7 +902,9 @@ Response:
                                  missing_field>" }
   401 Unauthorized — invalid / missing provider_token.
   403 Forbidden    — provider_token does not own provider_id.
-  409 Conflict     — payout_allowed=0 (operator gate).
+  409 Conflict     — payout_allowed=0 (operator gate). Body:
+                     { "error": "payout_not_allowed" }.
+                     Checked before the unchanged-address case.
   429 Too Many     — provider-scoped rate-limit (default 6/hr).
   503 Service      — runtime.registration_paused == 1 (per §6.4.1
        Unavailable   pause endpoint). Body:
@@ -931,13 +959,62 @@ to both sites symmetrically.
 The 24h `pending_until_utc` cooling-off is the v0.1.1
 defense against stolen-token + immediate-rotation + backlog-
 drain. During the cooling-off, queued `ledger_payout_ready`
-rows for this provider continue to use the PREVIOUS address
-(or remain `ready` indefinitely if no previous). The portal
+rows for this provider continue to use the last address that
+completed its cooling-off (or remain `ready` until the new
+address matures if there is none). The portal
 MUST surface "address change pending until X" as a banner so
 a legitimate provider sees an unexpected rotation in time to
 revoke the token. Operator MAY also receive a webhook /
 email notification — v0.1 does NOT specify the notification
 transport.
+
+**Rotation fallback rule (NORMATIVE, v0.1.28).** The cooling-off
+only protects if the fallback address has itself completed one.
+Inside the same `BEGIN IMMEDIATE` transaction that writes the
+row, the IMPL MUST read the existing row's `address`,
+`pending_until_utc`, `rotated_from` and
+`registered_against_hot_wallet`, and then:
+
+1. **Unchanged address.** If the submitted address equals the
+   existing `address` (case-insensitive) AND the existing
+   `registered_against_hot_wallet` is exactly equal to the
+   current `payout.security.hot_wallet_address` (the same `=`
+   comparison as the §4.3 step 1 SELECT), the IMPL MUST NOT
+   write the `provider_payout_addresses` row: `address`,
+   `pending_until_utc`, `rotated_from`, `registered_at_utc` and
+   `payout_allowed` keep their stored values. The IMPL MUST
+   COMMIT the anti-replay nonce INSERT, so the same signed body
+   is a `nonce_replayed` 400 afterwards, and return 200 with
+   `{ "chain": ..., "pending_until_utc": <stored value or null>,
+   "status": "unchanged" }`. This is not a change, so the IMPL
+   MUST NOT emit `provider_payout_address_changed` (§3.4) or
+   `provider_payout_address_change_rejected`; this result is
+   the one exception to the "every response emits a §7.1 log
+   line" rule above. The `payout_allowed=0` 409 is checked
+   first, so an unchanged address on a disabled row is still
+   409 `payout_not_allowed`. A row stamped against a PRIOR hot
+   wallet is not "unchanged": §6.4 step 5 requires that
+   same-address re-registration, and it follows rule 2 like any
+   other rotation.
+2. **`rotated_from` on rotation.** If the existing address has
+   completed its cooling-off (`pending_until_utc IS NULL` or
+   `pending_until_utc <= now`), the IMPL MUST write
+   `rotated_from = <existing address>`. Otherwise (the existing
+   address is still pending) the IMPL MUST leave `rotated_from`
+   at its stored value, including NULL. A `pending_until_utc`
+   the IMPL cannot parse MUST be treated as still pending.
+3. On a rotation (every case other than rule 1),
+   `pending_until_utc` is rewritten to
+   `now + address_cooling_off_period` for the newly submitted
+   address.
+
+Consequences: a first-ever registration that is rotated before
+its cooling-off ends still has `rotated_from = NULL`, so §3.5
+initiates no payout until the newest address matures; and a
+chain of rotations inside one cooling-off window keeps paying
+the last matured address. The §3.4 `old_address` audit field
+is still the address that was replaced, whatever `rotated_from`
+holds.
 
 ### 3.4 Rotation audit
 
@@ -1009,8 +1086,8 @@ pivot.
 
 A provider with no row in `provider_payout_addresses`, OR
 with `payout_allowed=0`, OR with `pending_until_utc >
-now()` AND no `rotated_from` predecessor that the runner
-could fall back to (first-ever registration during
+now()` AND no matured `rotated_from` fallback (§3.3) that the
+runner could fall back to (first-ever registration during
 cooling-off), OR with `registered_against_hot_wallet !=
 payout.security.hot_wallet_address` (row registered against
 a prior hot wallet pre-§6.4 rotation, awaiting
@@ -1025,8 +1102,9 @@ proof-of-custody state. Their
 
 If a rotation is `pending_until_utc > now()` AND
 `rotated_from` is set, the runner pays to `rotated_from`
-during the cooling-off — the PREVIOUS address remains
-canonical until the cooling-off expires.
+during the cooling-off — the last address that completed its
+own cooling-off (§3.3 fallback rule) remains canonical until
+the cooling-off expires.
 
 The portal MUST surface this state per-provider (SPEC-014
 v0.9 candidate) and the operator MUST be able to count it

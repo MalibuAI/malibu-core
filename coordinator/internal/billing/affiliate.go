@@ -162,6 +162,10 @@ var (
 	ErrAffiliateNotFound          = errors.New("affiliate: referral code not found")
 	ErrAffiliateInsufficientFunds = errors.New("affiliate: insufficient balance")
 	ErrWithdrawalChallengeInvalid = errors.New("payout: wallet challenge is invalid or expired")
+	// ErrAccountPayoutWalletAlreadyBound is returned when an account already
+	// has a different payout wallet bound. A bound wallet is not replaced
+	// through BindAccountPayoutWallet.
+	ErrAccountPayoutWalletAlreadyBound = errors.New("payout: a different payout wallet is already bound")
 )
 
 var referralCodePattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{1,30}[a-z0-9]$`)
@@ -1773,6 +1777,12 @@ UPDATE account_payout_wallet_nonces
 
 // BindAccountPayoutWallet saves a verified EIP-712 Base USDC withdrawal wallet
 // and re-evaluates self-referral guards across any attributions sharing that address.
+//
+// The first bind for an account is accepted; a stored row with a blank address
+// counts as unbound. Binding the wallet that is already bound again is accepted
+// and refreshes the stored proof. Binding a different wallet while one is bound
+// returns ErrAccountPayoutWalletAlreadyBound and changes nothing; the check runs
+// in the same write transaction as the save.
 func (s *Store) BindAccountPayoutWallet(ctx context.Context, accountID string, githubUserID int64, canonicalWallet, nonce, sigHex, digestHex string, now time.Time) (AccountPayoutWallet, error) {
 	accountID = strings.TrimSpace(accountID)
 	canonicalWallet = strings.TrimSpace(canonicalWallet)
@@ -1788,6 +1798,13 @@ func (s *Store) BindAccountPayoutWallet(ctx context.Context, accountID string, g
 	stamp := now.UTC().Format(time.RFC3339Nano)
 	var out AccountPayoutWallet
 	err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		cur, err := accountPayoutWalletTx(ctx, conn, accountID)
+		if err != nil {
+			return err
+		}
+		if cur != nil && !SamePayoutWallet(cur.WalletAddress, canonicalWallet) {
+			return ErrAccountPayoutWalletAlreadyBound
+		}
 		if err := syncAccountGitHubTx(ctx, conn, accountID, githubUserID, now); err != nil {
 			return err
 		}
@@ -1819,6 +1836,29 @@ ON CONFLICT(account_id) DO UPDATE SET
 		return nil
 	})
 	return out, err
+}
+
+// SamePayoutWallet reports whether a bind request for the wallet `requested`
+// is compatible with the stored wallet address `stored`: either nothing is
+// bound (stored is blank after trimming) or both name the same address
+// (trimmed, case-insensitive).
+func SamePayoutWallet(stored, requested string) bool {
+	stored = strings.TrimSpace(stored)
+	return stored == "" || strings.EqualFold(stored, strings.TrimSpace(requested))
+}
+
+// AccountPayoutWalletFor returns the account's stored payout wallet row, or
+// nil when there is none. A row whose address is blank counts as unbound;
+// compare with SamePayoutWallet.
+func (s *Store) AccountPayoutWalletFor(ctx context.Context, accountID string) (*AccountPayoutWallet, error) {
+	accountID = strings.TrimSpace(accountID)
+	if accountID == "" {
+		return nil, ErrPrepaidInvalid
+	}
+	if err := s.ensureAffiliateTables(ctx); err != nil {
+		return nil, err
+	}
+	return accountPayoutWalletTx(ctx, s.db, accountID)
 }
 
 func accountPayoutWalletTx(ctx context.Context, q allowanceDB, accountID string) (*AccountPayoutWallet, error) {

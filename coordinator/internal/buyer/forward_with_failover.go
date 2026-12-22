@@ -162,6 +162,13 @@ func (s *Server) forwardWithFailover(
 		// gating on cancelled). HTTP / WS-non-streaming leave this nil.
 		if tr.committed && tx.renderCommitted != nil {
 			if tx.renderCommitted(w, r, dispatched, state) {
+				if tr.cancelled && tr.attempt.Status == statusClientClosedRequest {
+					// Canceled before the provider accepted: no seat was
+					// consumed, so republishing the route-time slots_free
+					// would free a seat a sibling chat still holds.
+					s.releaseQueuedSlotReservation(state)
+					return false
+				}
 				s.reconcileForwardedSlotAvailable(state)
 				return false
 			}

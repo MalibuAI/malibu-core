@@ -28,6 +28,8 @@ func TestCloseAccountStopsSpendAndErasesPersonalData(t *testing.T) {
 		mx(t, s, `INSERT INTO account_google_links VALUES (?, ?, 'x')`, a, "g-"+a)
 		mx(t, s, `INSERT INTO account_wallet_links VALUES (?, 'evm', ?, ?, 'x')`, a, "0x"+a, "0x"+a)
 		mx(t, s, `INSERT INTO account_payout_wallets (account_id, wallet_address, nonce, sig_hex, digest_hex, bound_at_utc) VALUES (?, '0x1', 'n', 's', 'd', 'x')`, a)
+		mx(t, s, `INSERT INTO seller_payout_wallets VALUES (?, ?, 'x')`, a, "0xpay"+a)
+		mx(t, s, `INSERT INTO seller_payout_wallet_history VALUES (?, ?, 'x')`, a, "0xpay"+a)
 		mx(t, s, `INSERT INTO prepaid_balance_alerts (account_id, threshold_credits, webhook_url, signing_secret, updated_at_utc) VALUES (?, 1, 'https://hook', 'sec', 'x')`, a)
 		mx(t, s, `INSERT INTO prepaid_key_budgets (account_id, key_id, spend_alert_webhook_url, spend_alert_signing_secret, updated_at_utc) VALUES (?, 'k', 'https://hook', 'sec', 'x')`, a)
 		mx(t, s, `INSERT INTO account_card_fingerprints VALUES (?, ?, 'unlimited_paid', 'x')`, a, "fp-"+a)
@@ -70,6 +72,8 @@ func TestCloseAccountStopsSpendAndErasesPersonalData(t *testing.T) {
 		`SELECT COUNT(*) FROM account_google_links WHERE account_id = ?`,
 		`SELECT COUNT(*) FROM account_wallet_links WHERE account_id = ?`,
 		`SELECT COUNT(*) FROM account_payout_wallets WHERE account_id = ?`,
+		`SELECT COUNT(*) FROM seller_payout_wallets WHERE seller_account_id = ?`,
+		`SELECT COUNT(*) FROM seller_payout_wallet_history WHERE seller_account_id = ?`,
 		`SELECT COUNT(*) FROM prepaid_balance_alerts WHERE account_id = ?`,
 		`SELECT COUNT(*) FROM ad_checkout_attributions WHERE account_id = ?`,
 		`SELECT COUNT(*) FROM prepaid_key_budgets WHERE account_id = ? AND (spend_alert_webhook_url <> '' OR spend_alert_signing_secret <> '')`,
@@ -98,6 +102,12 @@ func TestCloseAccountStopsSpendAndErasesPersonalData(t *testing.T) {
 	mx(t, s, `UPDATE prepaid_stripe_customers SET card_last4 = '4242', card_brand = 'visa', default_payment_method_id = 'pm_2' WHERE account_id = 'acct_c'`)
 	if n := closureCount(t, s, `SELECT COUNT(*) FROM prepaid_stripe_customers WHERE account_id = 'acct_c' AND card_last4 <> ''`); n != 0 {
 		t.Error("late webhook stored the card of a closed account")
+	}
+	// Nor may a sign-in that was in flight link the person again.
+	mx(t, s, `INSERT INTO account_github_links VALUES ('acct_c', 6, 'y')`)
+	mx(t, s, `INSERT INTO seller_payout_wallets VALUES ('acct_c', '0xpayacct_c', 'y')`)
+	if n := closureCount(t, s, `SELECT (SELECT COUNT(*) FROM account_github_links WHERE account_id = 'acct_c') + (SELECT COUNT(*) FROM seller_payout_wallets WHERE seller_account_id = 'acct_c')`); n != 0 {
+		t.Error("a late write linked a closed account again")
 	}
 	if _, err := s.db.ExecContext(ctx, `DELETE FROM account_closures`); err == nil {
 		t.Error("a closure row was deleted")
@@ -170,5 +180,23 @@ func TestPreviewAccountClosureBlockers(t *testing.T) {
 	}
 	if n := closureCount(t, s, `SELECT COUNT(*) FROM prepaid_crypto_headroom WHERE account_id = 'acct_b' AND remaining_credits <> 5000000`); n != 0 {
 		t.Fatal("preview changed the crypto headroom")
+	}
+}
+
+func TestPreviewAccountClosureShowsUnlimitedPaidFromBalance(t *testing.T) {
+	s := newTestStripeBillingStore(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	fee := func(start, end time.Time) {
+		mx(t, s, `INSERT INTO plan_fee_charges (account_id, tier, event_type, model, price_credits, period_start_ms, period_end_ms, created_at_utc) VALUES ('acct_u', 'unlimited', 'subscribe', 'm', 1, ?, ?, 'x')`, start.UnixMilli(), end.UnixMilli())
+	}
+	fee(now.AddDate(0, -2, 0), now.AddDate(0, -1, 0))
+	if p, err := s.PreviewAccountClosure(ctx, "acct_u", now); err != nil || p.PlanActive || p.PlanEndsMs != 0 {
+		t.Fatalf("ended period: %+v %v", p, err)
+	}
+	end := now.AddDate(0, 1, 0)
+	fee(now.Add(-time.Hour), end)
+	if p, err := s.PreviewAccountClosure(ctx, "acct_u", now); err != nil || !p.PlanActive || p.PlanEndsMs != end.UnixMilli() {
+		t.Fatalf("paid period: %+v %v", p, err)
 	}
 }

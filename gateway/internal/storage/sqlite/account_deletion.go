@@ -22,11 +22,12 @@ CREATE TABLE IF NOT EXISTS account_deletions (
 	request_id TEXT NOT NULL DEFAULT '',
 	requested_at INTEGER NOT NULL,
 	erased_at INTEGER NOT NULL DEFAULT 0,
+	done_at INTEGER NOT NULL DEFAULT 0,
 	attempts INTEGER NOT NULL DEFAULT 0,
 	next_attempt_at INTEGER NOT NULL DEFAULT 0,
 	last_error TEXT NOT NULL DEFAULT ''
 );
-CREATE INDEX IF NOT EXISTS idx_account_deletions_due ON account_deletions(next_attempt_at) WHERE erased_at = 0;
+CREATE INDEX IF NOT EXISTS idx_account_deletions_due ON account_deletions(next_attempt_at) WHERE done_at = 0;
 CREATE TRIGGER IF NOT EXISTS account_deletions_no_delete BEFORE DELETE ON account_deletions
 BEGIN
 	SELECT RAISE(ABORT, 'account_deletions are permanent');
@@ -34,7 +35,7 @@ END;
 `
 
 // The append-only guards stay, with one opening each: blanking the personal
-// field of a deleted account.
+// fields of a deleted account.
 const feedbackEventsNoUpdateTriggerDDL = `CREATE TRIGGER feedback_events_no_update BEFORE UPDATE ON feedback_events
 WHEN NOT (NEW.comment = '' AND NEW.event_id IS OLD.event_id AND NEW.request_id IS OLD.request_id
 	AND NEW.account_id IS OLD.account_id AND NEW.scope IS OLD.scope AND NEW.rating IS OLD.rating AND NEW.created_at IS OLD.created_at
@@ -51,6 +52,21 @@ BEGIN
 	SELECT RAISE(ABORT, 'signup_events are append-only');
 END`
 
+// auditRedactSQL removes the wallet, device name and network from an audit
+// payload.
+const auditRedactSQL = `json_remove(payload_json, '$.payout_address', '$.wallet_fingerprint', '$.client_name', '$.start_subnet')`
+
+// A payout binding names its account only in the payload.
+const auditEventsNoUpdateTriggerDDL = `CREATE TRIGGER audit_events_no_update BEFORE UPDATE ON audit_events
+WHEN NOT (json_valid(OLD.payload_json)
+	AND NEW.payload_json IS json_remove(OLD.payload_json, '$.payout_address', '$.wallet_fingerprint', '$.client_name', '$.start_subnet')
+	AND NEW.event_id IS OLD.event_id AND NEW.request_id IS OLD.request_id AND NEW.account_id IS OLD.account_id
+	AND NEW.actor IS OLD.actor AND NEW.event_type IS OLD.event_type AND NEW.created_at IS OLD.created_at
+	AND EXISTS (SELECT 1 FROM account_deletions d WHERE d.account_id IN (OLD.account_id, json_extract(OLD.payload_json, '$.seller_account_id'))))
+BEGIN
+	SELECT RAISE(ABORT, 'audit_events are append-only');
+END`
+
 func (s *Store) ensureAccountDeletionTables(ctx context.Context) error {
 	if _, err := s.db.ExecContext(ctx, accountDeletionDDL); err != nil {
 		return err
@@ -58,6 +74,7 @@ func (s *Store) ensureAccountDeletionTables(ctx context.Context) error {
 	return s.replaceTriggers(ctx, []triggerDDL{
 		{"feedback_events_no_update", feedbackEventsNoUpdateTriggerDDL},
 		{"signup_events_no_update", signupEventsNoUpdateTriggerDDL},
+		{"audit_events_no_update", auditEventsNoUpdateTriggerDDL},
 	})
 }
 
@@ -89,7 +106,7 @@ func (s *Store) FindAccountsForDeletion(ctx context.Context, query string, walle
 	if err != nil {
 		return nil, err
 	}
-	ids, err := scanAccountIDs(rows)
+	ids, err := scanIDs(rows)
 	if err != nil {
 		return nil, err
 	}
@@ -112,10 +129,10 @@ func (s *Store) FindAccountsForDeletion(ctx context.Context, query string, walle
 
 // LookupAccountDeletion returns the deletion of the account, or nil.
 func (s *Store) LookupAccountDeletion(ctx context.Context, accountID string) (*storage.AccountDeletionState, error) {
-	var requested, erased int64
+	var requested, erased, done int64
 	var d storage.AccountDeletionState
-	err := s.db.QueryRowContext(ctx, `SELECT requested_at, erased_at, last_error FROM account_deletions WHERE account_id = ?`, accountID).
-		Scan(&requested, &erased, &d.LastStep)
+	err := s.db.QueryRowContext(ctx, `SELECT requested_at, erased_at, done_at, last_error FROM account_deletions WHERE account_id = ?`, accountID).
+		Scan(&requested, &erased, &done, &d.LastStep)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -126,10 +143,13 @@ func (s *Store) LookupAccountDeletion(ctx context.Context, accountID string) (*s
 	if erased != 0 {
 		d.ErasedAt = time.Unix(erased, 0).UTC()
 	}
+	if done != 0 {
+		d.DoneAt = time.Unix(done, 0).UTC()
+	}
 	return &d, nil
 }
 
-func scanAccountIDs(rows *sql.Rows) ([]string, error) {
+func scanIDs(rows *sql.Rows) ([]string, error) {
 	defer rows.Close()
 	var out []string
 	for rows.Next() {
@@ -169,7 +189,11 @@ func (s *Store) listAccountIdentities(ctx context.Context, accountID string) ([]
 // From its commit on no request authenticates as the account.
 func (s *Store) BeginAccountDeletion(ctx context.Context, req storage.AccountDeletionRequest) error {
 	now := req.Now.UTC()
-	payload, err := json.Marshal(map[string]string{"note": req.Note})
+	fields := map[string]string{"note": req.Note}
+	if req.WaivedEarnings != "" {
+		fields["waived_referral_earnings"] = req.WaivedEarnings
+	}
+	payload, err := json.Marshal(fields)
 	if err != nil {
 		return err
 	}
@@ -183,7 +207,7 @@ func (s *Store) BeginAccountDeletion(ctx context.Context, req storage.AccountDel
 		EXISTS (SELECT 1 FROM account_deletions WHERE account_id = ?1)`, req.AccountID).Scan(&exists, &started); err != nil {
 		return err
 	}
-	if !exists {
+	if !exists && !req.WalletSeller {
 		return storage.ErrNotFound
 	}
 	if started {
@@ -200,7 +224,10 @@ func (s *Store) BeginAccountDeletion(ctx context.Context, req storage.AccountDel
 			WHERE account_id = ? AND status = 'active'`, []any{at, id}},
 		{`DELETE FROM oauth_handoffs WHERE account_id = ?`, []any{id}},
 		{`DELETE FROM device_authorizations WHERE account_id = ?`, []any{id}},
-		{`UPDATE account_identities SET email = '' WHERE account_id = ?`, []any{id}},
+		// An instant signup is identified by its email address.
+		{`UPDATE account_identities SET email = '',
+			provider_user_id = CASE WHEN provider = 'instant_email' THEN 'deleted:' || rowid ELSE provider_user_id END
+			WHERE account_id = ?`, []any{id}},
 	}
 	if err := execAll(ctx, tx, statements); err != nil {
 		return fmt.Errorf("begin account deletion: %w", err)
@@ -245,6 +272,12 @@ var accountEraseSQL = []string{
 // EraseDeletedAccount removes the personal data of an account whose deletion
 // has begun. It is idempotent.
 func (s *Store) EraseDeletedAccount(ctx context.Context, accountID string, now time.Time) error {
+	// No index serves this lookup, so it runs before the write lock is taken.
+	// The account is shut and writes no further events.
+	events, err := s.personalAuditEvents(ctx, accountID)
+	if err != nil {
+		return fmt.Errorf("erase account: audit events: %w", err)
+	}
 	tx, err := s.beginImmediate(ctx)
 	if err != nil {
 		return err
@@ -264,6 +297,9 @@ func (s *Store) EraseDeletedAccount(ctx context.Context, accountID string, now t
 	for _, q := range accountEraseSQL {
 		statements = append(statements, accountStatement{q, []any{accountID}})
 	}
+	for _, id := range events {
+		statements = append(statements, accountStatement{`UPDATE audit_events SET payload_json = ` + auditRedactSQL + ` WHERE event_id = ?`, []any{id}})
+	}
 	statements = append(statements, accountStatement{
 		`UPDATE account_deletions SET erased_at = ?, last_error = '' WHERE account_id = ?`, []any{now.Unix(), accountID}})
 	if err := execAll(ctx, tx, statements); err != nil {
@@ -272,23 +308,45 @@ func (s *Store) EraseDeletedAccount(ctx context.Context, accountID string, now t
 	return tx.Commit()
 }
 
+// personalAuditEvents lists the account's events that auditRedactSQL changes.
+func (s *Store) personalAuditEvents(ctx context.Context, accountID string) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT event_id FROM audit_events
+		WHERE (account_id = ?1 OR event_type = 'seller_payout_wallet_bound')
+			AND CASE WHEN json_valid(payload_json)
+				THEN (account_id = ?1 OR json_extract(payload_json, '$.seller_account_id') = ?1) AND payload_json IS NOT `+auditRedactSQL+`
+				ELSE 0 END`, accountID)
+	if err != nil {
+		return nil, err
+	}
+	return scanIDs(rows)
+}
+
+// MarkAccountDeletionDone records that no step is left.
+func (s *Store) MarkAccountDeletionDone(ctx context.Context, accountID string, now time.Time) error {
+	_, err := s.db.ExecContext(ctx, `
+		UPDATE account_deletions SET done_at = ?, last_error = '' WHERE account_id = ? AND erased_at != 0 AND done_at = 0`, now.Unix(), accountID)
+	return err
+}
+
 // DueAccountDeletions lists deletions whose clean-up should run now.
 func (s *Store) DueAccountDeletions(ctx context.Context, now time.Time, limit int) ([]string, error) {
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT account_id FROM account_deletions
-		WHERE erased_at = 0 AND next_attempt_at <= ? ORDER BY next_attempt_at LIMIT ?`, now.Unix(), limit)
+		WHERE done_at = 0 AND next_attempt_at <= ? ORDER BY next_attempt_at LIMIT ?`, now.Unix(), limit)
 	if err != nil {
 		return nil, err
 	}
-	return scanAccountIDs(rows)
+	return scanIDs(rows)
 }
 
 // DeferAccountDeletion records an unfinished attempt and backs off from one
-// minute to six hours.
+// minute to six hours. It also reopens a finished deletion that an operator
+// repeated after a restore.
 func (s *Store) DeferAccountDeletion(ctx context.Context, accountID, reason string, now time.Time) error {
 	_, err := s.db.ExecContext(ctx, `
 		UPDATE account_deletions
-		SET next_attempt_at = ? + min(21600, 60 * (1 << min(attempts, 9))), attempts = attempts + 1, last_error = ?
-		WHERE account_id = ? AND erased_at = 0`, now.Unix(), reason, accountID)
+		SET next_attempt_at = ? + min(21600, 60 * (1 << min(attempts, 9))), attempts = attempts + 1, last_error = ?, done_at = 0
+		WHERE account_id = ?`, now.Unix(), reason, accountID)
 	return err
 }

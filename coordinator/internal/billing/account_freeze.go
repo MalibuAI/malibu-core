@@ -74,7 +74,7 @@ type AccountFreezeStatus struct {
 	AccountID string `json:"account_id"`
 	// Frozen reports an active account freeze, or a closed account.
 	Frozen bool `json:"frozen"`
-	// Closed reports that the owner deleted the account. It is permanent.
+	// Closed reports that the account was deleted. It is permanent.
 	Closed bool `json:"closed"`
 	// SpendBlocked also covers an open dispute or an owed clawback, which
 	// releasing a freeze does not clear.

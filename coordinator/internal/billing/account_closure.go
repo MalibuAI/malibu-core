@@ -10,8 +10,8 @@ import (
 	"time"
 )
 
-// Account closures (SPEC-005 §2.1g). A closure is the permanent, buyer-made
-// counterpart of a freeze: the account can never spend or pay by card again.
+// Account closures (SPEC-005 §2.1g). A closure is the permanent counterpart
+// of a freeze: the account can never spend or pay by card again.
 // Contact, card and identity data is erased. Payment, usage and ledger rows
 // stay, and so do the card fingerprints that stop repeat trials.
 
@@ -30,6 +30,7 @@ const (
 
 // The last trigger covers every writer of the card columns: a payment webhook
 // that arrives after the closure must not store the card again.
+// ensureAccountClosureLateWriteTriggers does the same for links and wallets.
 const accountClosureSchema = `
 CREATE TABLE IF NOT EXISTS account_closures (
     account_id TEXT PRIMARY KEY CHECK(account_id <> ''),
@@ -58,6 +59,36 @@ BEGIN
 END;
 `
 
+// closureErasedTables hold rows that name the account's owner, by the column
+// with the account ID. They are emptied at the erasure and stay empty: a
+// sign-in that was in flight then must not link the person again.
+var closureErasedTables = [][2]string{
+	{"account_github_links", "account_id"},
+	{"account_google_links", "account_id"},
+	{"account_wallet_links", "account_id"},
+	{"affiliate_profiles", "account_id"},
+	{"account_payout_wallets", "account_id"},
+	{"seller_payout_wallets", "seller_account_id"},
+	{"seller_payout_wallet_history", "seller_account_id"},
+}
+
+// ensureAccountClosureLateWriteTriggers runs once every table of
+// closureErasedTables exists.
+func (s *Store) ensureAccountClosureLateWriteTriggers(ctx context.Context) error {
+	var b strings.Builder
+	for _, t := range closureErasedTables {
+		fmt.Fprintf(&b, `
+CREATE TRIGGER IF NOT EXISTS account_closures_no_%[1]s
+AFTER INSERT ON %[1]s
+WHEN EXISTS (SELECT 1 FROM account_closures WHERE account_id = NEW.%[2]s AND erased_at_utc <> '')
+BEGIN DELETE FROM %[1]s WHERE %[2]s = NEW.%[2]s; END;`, t[0], t[1])
+	}
+	if _, err := s.db.ExecContext(ctx, b.String()); err != nil {
+		return fmt.Errorf("account closure triggers: %w", err)
+	}
+	return nil
+}
+
 // AccountClosure is the state of a closed account.
 type AccountClosure struct {
 	AccountID   string
@@ -81,10 +112,14 @@ type AccountClosurePreview struct {
 	PromoCredits           int64
 	AffiliateUnpaidCredits int64
 	SellerUnpaidCredits    int64
-	LiveSubscription       bool
-	SubscriptionEndsMs     int64
-	OpenDispute            bool
-	Blockers               []string
+	// ClawbackOwedCredits is what the account owes after refunds or disputes.
+	ClawbackOwedCredits int64
+	// PlanActive reports a live card subscription, or a plan period paid from
+	// the balance; PlanEndsMs is the end of the paid time.
+	PlanActive  bool
+	PlanEndsMs  int64
+	OpenDispute bool
+	Blockers    []string
 }
 
 func (s *Store) ensureAccountClosureTables(ctx context.Context) error {
@@ -119,19 +154,20 @@ func (s *Store) PreviewAccountClosure(ctx context.Context, accountID string, now
 	if out.Closed, err = accountClosedQ(ctx, conn, accountID); err != nil {
 		return AccountClosurePreview{}, err
 	}
-	_, bal, cryptoPaid, attributed, err := cryptoHeadroomQueryTx(ctx, conn, accountID)
+	bal, err := prepaidBalance(ctx, conn, accountID)
+	if err != nil {
+		return AccountClosurePreview{}, fmt.Errorf("account closure: balance: %w", err)
+	}
+	out.UnspentPaidCredits, out.PromoCredits = bal.RawUSDCAvailable(), bal.PromoAvailable()
+	headroom, err := readCryptoHeadroomTx(ctx, conn, accountID, bal)
 	if err != nil {
 		return AccountClosurePreview{}, err
 	}
-	out.UnspentPaidCredits, out.PromoCredits = bal.RawUSDCAvailable(), bal.PromoAvailable()
-	var headroom int64
-	err = conn.QueryRowContext(ctx, `SELECT remaining_credits FROM prepaid_crypto_headroom WHERE account_id = ?`, accountID).Scan(&headroom)
-	if errors.Is(err, sql.ErrNoRows) {
-		headroom = cryptoHeadroomSeed(cryptoPaid, bal.SpentCredits, attributed, 0, 0)
-	} else if err != nil {
-		return AccountClosurePreview{}, fmt.Errorf("account closure: crypto headroom: %w", err)
-	}
 	out.UnspentCryptoCredits = min(headroom, out.UnspentPaidCredits)
+	if err := conn.QueryRowContext(ctx, `
+SELECT COALESCE(SUM(clawback_owed_credits), 0) FROM prepaid_stripe_customers WHERE account_id = ?`, accountID).Scan(&out.ClawbackOwedCredits); err != nil {
+		return AccountClosurePreview{}, fmt.Errorf("account closure: amount owed: %w", err)
+	}
 
 	if err := conn.QueryRowContext(ctx, `
 SELECT COALESCE(SUM(commission_credits - settled_credits), 0)
@@ -147,11 +183,26 @@ SELECT COALESCE(SUM(commission_credits - settled_credits), 0)
 
 	err = conn.QueryRowContext(ctx, `
 SELECT current_period_end_ms FROM unlimited_subscriptions
- WHERE account_id = ? AND status IN (`+unlimitedLiveStatusSQL+`) ORDER BY id DESC LIMIT 1`, accountID).Scan(&out.SubscriptionEndsMs)
+ WHERE account_id = ? AND status IN (`+unlimitedLiveStatusSQL+`) ORDER BY id DESC LIMIT 1`, accountID).Scan(&out.PlanEndsMs)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return AccountClosurePreview{}, fmt.Errorf("account closure: subscription: %w", err)
 	}
-	out.LiveSubscription = err == nil
+	out.PlanActive = err == nil
+	_, _, paidThroughMs, err := currentUnlimitedPeriodTx(ctx, conn, accountID, now.UnixMilli())
+	if err != nil {
+		return AccountClosurePreview{}, err
+	}
+	if paidThroughMs > now.UnixMilli() {
+		out.PlanActive, out.PlanEndsMs = true, max(out.PlanEndsMs, paidThroughMs)
+	}
+	var tierEndsUTC string
+	err = conn.QueryRowContext(ctx, `SELECT expires_at_utc FROM plan_subscriptions WHERE account_id = ? AND status = 'active'`, accountID).Scan(&tierEndsUTC)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return AccountClosurePreview{}, fmt.Errorf("account closure: plan: %w", err)
+	}
+	if ends, perr := time.Parse(time.RFC3339Nano, tierEndsUTC); perr == nil && ends.After(now) {
+		out.PlanActive, out.PlanEndsMs = true, max(out.PlanEndsMs, ends.UnixMilli())
+	}
 	if out.OpenDispute, err = openCardDisputeQ(ctx, conn, accountID); err != nil {
 		return AccountClosurePreview{}, err
 	}
@@ -228,18 +279,14 @@ SELECT closed_at_utc, erased_at_utc <> '', stripe_done_at_utc <> '', attempts FR
 	return out, err
 }
 
-// closureEraseSQL clears the closed account's contact, card, identity and
-// marketing data. Each statement takes the account ID as its only argument.
+// closureEraseSQL clears the closed account's contact, card and marketing
+// data, next to closureErasedTables. Each statement takes the account ID as its
+// only argument.
 var closureEraseSQL = []string{
 	`DELETE FROM prepaid_balance_alerts WHERE account_id = ?`,
 	`DELETE FROM prepaid_key_spend_alerts WHERE account_id = ?`,
 	`UPDATE prepaid_key_budgets SET spend_alert_webhook_url = '', spend_alert_signing_secret = '', spend_alert_thresholds_json = '[]' WHERE account_id = ?`,
 	`DELETE FROM account_payout_wallet_nonces WHERE account_id = ?`,
-	`DELETE FROM account_payout_wallets WHERE account_id = ?`,
-	`DELETE FROM account_github_links WHERE account_id = ?`,
-	`DELETE FROM account_google_links WHERE account_id = ?`,
-	`DELETE FROM account_wallet_links WHERE account_id = ?`,
-	`DELETE FROM affiliate_profiles WHERE account_id = ?`,
 	`DELETE FROM ad_checkout_attributions WHERE account_id = ?`,
 	`UPDATE ad_conversion_outbox SET payload_json = '{}', status = CASE WHEN status = 'sent' THEN 'sent' ELSE 'dead' END WHERE account_id = ?`,
 	`UPDATE prepaid_stripe_customers SET default_payment_method_id = '', card_brand = '', card_last4 = '' WHERE account_id = ?`,
@@ -256,7 +303,11 @@ func (s *Store) EraseClosedAccount(ctx context.Context, accountID string, now ti
 		if out, err = accountClosureQ(ctx, conn, accountID); err != nil || out.Erased || out.RecordsHeld {
 			return err
 		}
-		for _, stmt := range closureEraseSQL {
+		statements := slices.Clone(closureEraseSQL)
+		for _, t := range closureErasedTables {
+			statements = append(statements, `DELETE FROM `+t[0]+` WHERE `+t[1]+` = ?`)
+		}
+		for _, stmt := range statements {
 			if err := txExec(ctx, conn, "erase closed account", stmt, accountID); err != nil {
 				return err
 			}

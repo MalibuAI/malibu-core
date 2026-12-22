@@ -15,6 +15,7 @@ import (
 	"unicode"
 
 	"github.com/augstar/macprovider-gateway/internal/auth"
+	"github.com/augstar/macprovider-gateway/internal/sellermarket"
 	"github.com/augstar/macprovider-gateway/internal/storage"
 )
 
@@ -22,8 +23,8 @@ import (
 // operator, who has checked that the account is theirs, deletes it here; there
 // is no buyer route. The account is shut at once, the coordinator closes the
 // billing side (SPEC-005 §2.1g), then the personal data is erased. A
-// background worker finishes whatever a failure or an open card dispute left
-// over.
+// background worker finishes whatever a failure, Stripe or an open card dispute
+// left over.
 
 const (
 	adminAccountDeletionPath       = "/admin/accounts/deletion"
@@ -36,7 +37,8 @@ const (
 	deletionsPerTick    = 10
 	deletionStepTimeout = 30 * time.Second
 
-	deletionBlockerPartner = "partner_account"
+	deletionBlockerPartner   = "partner_account"
+	deletionBlockerReferrals = "affiliate_earnings_unpaid"
 )
 
 var errDeletionCoordinator = errors.New("account deletion: coordinator refused or unavailable")
@@ -46,6 +48,7 @@ type accountDeletionStore interface {
 	LookupAccountDeletion(ctx context.Context, accountID string) (*storage.AccountDeletionState, error)
 	BeginAccountDeletion(ctx context.Context, req storage.AccountDeletionRequest) error
 	EraseDeletedAccount(ctx context.Context, accountID string, now time.Time) error
+	MarkAccountDeletionDone(ctx context.Context, accountID string, now time.Time) error
 	DueAccountDeletions(ctx context.Context, now time.Time, limit int) ([]string, error)
 	DeferAccountDeletion(ctx context.Context, accountID, reason string, now time.Time) error
 }
@@ -62,6 +65,7 @@ type accountDeletionPreview struct {
 	PromoCredit         string   `json:"promo_credit"`
 	AffiliateUnpaid     string   `json:"affiliate_unpaid"`
 	SellerUnpaid        string   `json:"seller_unpaid"`
+	AmountOwed          string   `json:"amount_owed"`
 	SubscriptionActive  bool     `json:"subscription_active"`
 	SubscriptionEndsUTC string   `json:"subscription_ends_utc"`
 	OpenDispute         bool     `json:"open_dispute"`
@@ -105,18 +109,22 @@ type deletionSignInView struct {
 	Provider string `json:"provider"`
 	Wallet   string `json:"wallet,omitempty"`
 	Email    string `json:"email,omitempty"`
+	// Unverified marks an address that whoever signed up typed in. It proves
+	// nothing about who owns the account.
+	Unverified bool `json:"unverified,omitempty"`
 }
 
 type deletionStateView struct {
 	RequestedAt string `json:"requested_at"`
 	ErasedAt    string `json:"erased_at,omitempty"`
+	CompletedAt string `json:"completed_at,omitempty"`
 	WaitingOn   string `json:"waiting_on,omitempty"`
 }
 
 type deletionAccountView struct {
 	AccountID string                  `json:"account_id"`
 	Status    string                  `json:"status"`
-	CreatedAt string                  `json:"created_at"`
+	CreatedAt string                  `json:"created_at,omitempty"`
 	SignIns   []deletionSignInView    `json:"sign_ins"`
 	Deletion  *deletionStateView      `json:"deletion"`
 	Preview   *accountDeletionPreview `json:"preview"`
@@ -155,14 +163,21 @@ func (s *Server) handleAdminAccountDeletionLookup(w http.ResponseWriter, r *http
 	if more {
 		found = found[:deletionLookupLimit]
 	}
+	if found, err = s.appendWalletSellers(r.Context(), store, found, query, wallets); err != nil {
+		slog.Error("account deletion seller lookup failed", "request_id", requestID(r), "error", err)
+		writeDeletionUnavailable(w)
+		return
+	}
 	views := make([]deletionAccountView, 0, len(found))
 	for _, c := range found {
 		v := deletionAccountView{
-			AccountID: c.Account.AccountID, Status: c.Account.Status,
-			CreatedAt: c.Account.CreatedAt.UTC().Format(time.RFC3339), SignIns: []deletionSignInView{},
+			AccountID: c.Account.AccountID, Status: c.Account.Status, SignIns: []deletionSignInView{},
+		}
+		if !c.Account.CreatedAt.IsZero() {
+			v.CreatedAt = c.Account.CreatedAt.UTC().Format(time.RFC3339)
 		}
 		for _, i := range c.SignIns {
-			view := deletionSignInView{Provider: i.Provider, Email: i.Email}
+			view := deletionSignInView{Provider: i.Provider, Email: i.Email, Unverified: i.Provider == instantSignupProvider}
 			if i.Provider == auth.WalletAuthChainEVM || i.Provider == auth.WalletAuthChainSolana {
 				view.Wallet = i.ProviderUserID
 			}
@@ -185,17 +200,25 @@ func newDeletionStateView(d *storage.AccountDeletionState) *deletionStateView {
 	if !d.ErasedAt.IsZero() {
 		v.ErasedAt = d.ErasedAt.Format(time.RFC3339)
 	}
+	if !d.DoneAt.IsZero() {
+		v.CompletedAt = d.DoneAt.Format(time.RFC3339)
+	}
 	return v
 }
 
 // handleAdminAccountDeletion serves POST /admin/accounts/deletion
-// {"account_id","confirm","note"}. confirm repeats the account id. Repeating
-// the call for a started deletion retries what is left and reports its state.
+// {"account_id","confirm","note","waive_referral_earnings"}. confirm repeats
+// the account id. Repeating the call for a started deletion, even a finished
+// one, runs every step again: that also closes the billing side again after the
+// coordinator was restored from a backup.
 func (s *Server) handleAdminAccountDeletion(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		AccountID string `json:"account_id"`
 		Confirm   string `json:"confirm"`
 		Note      string `json:"note"`
+		// Referred customers keep earning the owner a commission, so that
+		// blocker may never clear by itself. The owner may give it up.
+		WaiveReferralEarnings bool `json:"waive_referral_earnings"`
 	}
 	store, ok := s.admitAdminDeletion(w, r, &req)
 	if !ok {
@@ -221,21 +244,19 @@ func (s *Server) handleAdminAccountDeletion(w http.ResponseWriter, r *http.Reque
 		writeDeletionUnavailable(w)
 		return
 	}
-	if state == nil && !s.beginAccountDeletion(w, r, store, accountID, note) {
+	if state == nil && !s.beginAccountDeletion(w, r, store, accountID, note, req.WaiveReferralEarnings) {
 		return
 	}
 	// The account is shut. What follows must not stop if the operator leaves.
 	ctx := context.WithoutCancel(r.Context())
-	if state == nil || state.ErasedAt.IsZero() {
-		s.finishAccountDeletion(ctx, store, accountID)
-	}
+	s.finishAccountDeletion(ctx, store, accountID)
 	status := "in_progress"
 	if state, err = store.LookupAccountDeletion(ctx, accountID); err != nil || state == nil {
 		// Begun, but its progress is unreadable; the worker goes on.
 		writeJSON(w, http.StatusOK, map[string]any{"account_id": accountID, "status": status, "deletion": nil})
 		return
 	}
-	if !state.ErasedAt.IsZero() {
+	if !state.DoneAt.IsZero() {
 		status = "deleted"
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"account_id": accountID, "status": status, "deletion": newDeletionStateView(state)})
@@ -243,8 +264,12 @@ func (s *Server) handleAdminAccountDeletion(w http.ResponseWriter, r *http.Reque
 
 // beginAccountDeletion refuses a blocked account and shuts any other. It has
 // answered the request when it returns false.
-func (s *Server) beginAccountDeletion(w http.ResponseWriter, r *http.Request, store accountDeletionStore, accountID, note string) bool {
-	if _, err := s.store.LookupAccount(r.Context(), accountID); err != nil {
+func (s *Server) beginAccountDeletion(w http.ResponseWriter, r *http.Request, store accountDeletionStore, accountID, note string, waiveReferrals bool) bool {
+	walletSeller, err := s.walletSellerKnown(r.Context(), accountID)
+	if err == nil && !walletSeller {
+		_, err = s.store.LookupAccount(r.Context(), accountID)
+	}
+	if err != nil {
 		if errors.Is(err, storage.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "invalid_request_error", "deletion_account_not_found", "No account has this id")
 		} else {
@@ -258,12 +283,21 @@ func (s *Server) beginAccountDeletion(w http.ResponseWriter, r *http.Request, st
 		writeDeletionUnavailable(w)
 		return false
 	}
+	if preview.Closed {
+		// The gateway lost this deletion in a restore; billing did not.
+		preview.Blockers = nil
+	}
+	waived := ""
+	if waiveReferrals && slices.Contains(preview.Blockers, deletionBlockerReferrals) {
+		waived = preview.AffiliateUnpaid
+		preview.Blockers = slices.DeleteFunc(preview.Blockers, func(b string) bool { return b == deletionBlockerReferrals })
+	}
 	if len(preview.Blockers) > 0 {
 		writeError(w, http.StatusConflict, "invalid_request_error", "account_deletion_blocked", "This account cannot be deleted yet: "+strings.Join(preview.Blockers, ", "))
 		return false
 	}
 	err = store.BeginAccountDeletion(r.Context(), storage.AccountDeletionRequest{
-		AccountID: accountID, Note: note, RequestID: requestID(r), AuditEventID: mustID("audit"), Now: s.now(),
+		AccountID: accountID, Note: note, WaivedEarnings: waived, WalletSeller: walletSeller, RequestID: requestID(r), AuditEventID: mustID("audit"), Now: s.now(),
 	})
 	if err != nil && !errors.Is(err, storage.ErrAccountDeletionStarted) {
 		slog.Error("account deletion could not start", "request_id", requestID(r), "error", err)
@@ -278,15 +312,17 @@ func validDeletionNote(note string) bool {
 	return note != "" && len([]rune(note)) <= deletionNoteMax && !strings.Contains(note, "@") && !strings.ContainsFunc(note, unicode.IsControl)
 }
 
-// finishAccountDeletion runs every step after the account is shut and reports
-// whether the personal data is gone. Each step is idempotent; an unfinished
-// one is deferred for the worker.
-func (s *Server) finishAccountDeletion(ctx context.Context, store accountDeletionStore, accountID string) bool {
+// finishAccountDeletion runs every step after the account is shut. Each step is
+// idempotent; an unfinished one is deferred for the worker.
+func (s *Server) finishAccountDeletion(ctx context.Context, store accountDeletionStore, accountID string) {
 	ctx, cancel := context.WithTimeout(ctx, deletionStepTimeout)
 	defer cancel()
 	step, err := s.runAccountDeletionSteps(ctx, store, accountID)
 	if step == "" {
-		return true
+		if err = store.MarkAccountDeletionDone(ctx, accountID, s.now()); err == nil {
+			return
+		}
+		step = "finish"
 	}
 	slog.Warn("account deletion unfinished; retrying", "account_id", accountID, "step", step, "error", err)
 	// The step may have used up the deadline; the retry must be recorded.
@@ -295,38 +331,21 @@ func (s *Server) finishAccountDeletion(ctx context.Context, store accountDeletio
 	if err := store.DeferAccountDeletion(dctx, accountID, step, s.now()); err != nil {
 		slog.Warn("account deletion retry not recorded", "account_id", accountID, "error", err)
 	}
-	return false
 }
 
-// runAccountDeletionSteps returns the step that did not finish, or "".
+// runAccountDeletionSteps returns the step that did not finish, or "". A
+// failure on the seller side never keeps the billing side open: a shut account
+// must not be charged again.
 func (s *Server) runAccountDeletionSteps(ctx context.Context, store accountDeletionStore, accountID string) (string, error) {
-	if sm := s.sellerMarket.Load(); sm != nil {
-		offers, err := sm.Store.CloseSellerAccount(ctx, accountID, s.now())
-		if err != nil {
-			return "seller_market", err
-		}
-		for _, id := range offers {
-			sm.Book.Invalidate(id)
-		}
-	} else if s.cfg.SellerMarketplace.Enabled {
-		return "seller_market", errors.New("seller marketplace is not running")
-	}
-	status, payload, err := s.callStripeInternal(ctx, http.MethodPost, "account-closure", accountID, mustID("req"), "", "", nil)
-	if err != nil {
-		return "billing", err
-	}
-	var closure struct {
-		RecordsHeld bool `json:"records_held"`
-		Erased      bool `json:"erased"`
-	}
-	if status != http.StatusOK || json.Unmarshal(payload, &closure) != nil {
-		return "billing", fmt.Errorf("%w: status %d", errDeletionCoordinator, status)
-	}
-	if closure.RecordsHeld {
-		return "open_dispute", nil
-	}
-	if !closure.Erased {
-		return "billing_erase", nil
+	sellerErr := s.closeSeller(ctx, accountID)
+	closure, err := s.closeBilling(ctx, accountID)
+	switch {
+	case err != nil:
+		return "billing", errors.Join(err, sellerErr)
+	case closure.RecordsHeld:
+		return "open_dispute", sellerErr
+	case !closure.Erased:
+		return "billing_erase", sellerErr
 	}
 	if err := s.purgeStickyRouting(ctx, accountID); err != nil {
 		return "sticky", err
@@ -334,7 +353,123 @@ func (s *Server) runAccountDeletionSteps(ctx context.Context, store accountDelet
 	if err := store.EraseDeletedAccount(ctx, accountID, s.now()); err != nil {
 		return "erase", err
 	}
+	if sellerErr != nil {
+		return "seller_market", sellerErr
+	}
+	if !closure.Complete {
+		// The subscription or customer is still at Stripe; the coordinator
+		// retries that by itself.
+		return "stripe", nil
+	}
 	return "", nil
+}
+
+type billingClosure struct {
+	RecordsHeld bool `json:"records_held"`
+	Erased      bool `json:"erased"`
+	Complete    bool `json:"complete"`
+}
+
+func (s *Server) closeBilling(ctx context.Context, accountID string) (billingClosure, error) {
+	var c billingClosure
+	status, payload, err := s.callStripeInternal(ctx, http.MethodPost, "account-closure", accountID, mustID("req"), "", "", nil)
+	if err != nil {
+		return c, err
+	}
+	if status != http.StatusOK {
+		return c, fmt.Errorf("%w: status %d", errDeletionCoordinator, status)
+	}
+	return c, json.Unmarshal(payload, &c)
+}
+
+func (s *Server) closeSeller(ctx context.Context, accountID string) error {
+	sm := s.sellerMarket.Load()
+	if sm == nil {
+		if s.cfg.SellerMarketplace.Enabled {
+			return errors.New("seller marketplace is not running")
+		}
+		return nil
+	}
+	offers, err := sm.Store.CloseSellerAccount(ctx, accountID, s.now())
+	if err != nil {
+		return err
+	}
+	for _, id := range offers {
+		sm.Book.Invalidate(id)
+	}
+	return nil
+}
+
+// walletSellerKnown reports whether the id is that of a seller who signed in
+// with a wallet only (SPEC-056): such an account has no accounts row.
+func (s *Server) walletSellerKnown(ctx context.Context, accountID string) (bool, error) {
+	sm := s.sellerMarket.Load()
+	if sm == nil || !strings.HasPrefix(accountID, sellermarket.SellerWalletAccountPrefix) {
+		return false, nil
+	}
+	return sm.Store.SellerAccountKnown(ctx, accountID)
+}
+
+// appendWalletSellers adds the wallet-only seller accounts of the query and of
+// the wallets the found accounts sign in with: one person may have both.
+func (s *Server) appendWalletSellers(ctx context.Context, store accountDeletionStore, found []storage.DeletionCandidate, query string, wallets []string) ([]storage.DeletionCandidate, error) {
+	addresses := slices.Clone(wallets)
+	if hex, ok := strings.CutPrefix(query, sellermarket.SellerWalletAccountPrefix); ok {
+		addresses = append(addresses, "0x"+hex)
+	}
+	for _, c := range found {
+		for _, i := range c.SignIns {
+			if i.Provider == auth.WalletAuthChainEVM {
+				addresses = append(addresses, i.ProviderUserID)
+			}
+		}
+	}
+	seen := map[string]bool{}
+	for _, raw := range addresses {
+		address, err := auth.CanonicalizeWalletAddress(auth.WalletAuthChainEVM, raw)
+		if err != nil {
+			continue
+		}
+		id := sellermarket.SellerAccountIDForWallet(address)
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		deletion, err := store.LookupAccountDeletion(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		known, err := s.walletSellerKnown(ctx, id)
+		if err != nil {
+			return nil, err
+		}
+		if !known && deletion == nil {
+			continue
+		}
+		c := storage.DeletionCandidate{Account: storage.Account{AccountID: id, Status: "active"}, Deletion: deletion}
+		if deletion != nil {
+			c.Account.Status = "blocked"
+		} else {
+			c.SignIns = []storage.AccountIdentity{{AccountID: id, Provider: auth.WalletAuthChainEVM, ProviderUserID: address}}
+		}
+		found = append(found, c)
+	}
+	return found, nil
+}
+
+// closeKeyOfDeletedSeller revokes a seller key that was just minted for a
+// deleted wallet seller, whose account id the wallet would bring back.
+func (s *Server) closeKeyOfDeletedSeller(ctx context.Context, sm *SellerMarket, accountID string) (bool, error) {
+	store, ok := s.store.(accountDeletionStore)
+	if !ok {
+		return false, nil
+	}
+	deletion, err := store.LookupAccountDeletion(ctx, accountID)
+	if err != nil || deletion == nil {
+		return false, err
+	}
+	_, err = sm.Store.CloseSellerAccount(ctx, accountID, s.now())
+	return true, err
 }
 
 func (s *Server) purgeStickyRouting(ctx context.Context, accountID string) error {
@@ -374,11 +509,6 @@ func (s *Server) RunAccountDeletionWorker(ctx context.Context, interval time.Dur
 }
 
 func (s *Server) workAccountDeletions(ctx context.Context, store accountDeletionStore) {
-	leave, ok := s.EnterBackgroundWriter()
-	if !ok {
-		return
-	}
-	defer leave()
 	due, err := store.DueAccountDeletions(ctx, s.now(), deletionsPerTick)
 	if err != nil {
 		if ctx.Err() == nil {
@@ -387,9 +517,21 @@ func (s *Server) workAccountDeletions(ctx context.Context, store accountDeletion
 		return
 	}
 	for _, accountID := range due {
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || !s.workAccountDeletion(ctx, store, accountID) {
 			return
 		}
-		s.finishAccountDeletion(ctx, store, accountID)
 	}
+}
+
+// workAccountDeletion holds one writer lease per account, so that a handover
+// waits for one deletion at most. It returns false when this gateway may no
+// longer write.
+func (s *Server) workAccountDeletion(ctx context.Context, store accountDeletionStore, accountID string) bool {
+	leave, ok := s.EnterBackgroundWriter()
+	if !ok {
+		return false
+	}
+	defer leave()
+	s.finishAccountDeletion(ctx, store, accountID)
+	return true
 }

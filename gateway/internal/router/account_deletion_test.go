@@ -14,6 +14,7 @@ import (
 	"github.com/augstar/macprovider-gateway/internal/config"
 	"github.com/augstar/macprovider-gateway/internal/storage"
 	"github.com/augstar/macprovider-gateway/internal/storage/sqlite"
+	"github.com/decred/dcrd/dcrec/secp256k1/v4"
 )
 
 const deletionTestAccount = "acct_deleteme"
@@ -168,8 +169,9 @@ func TestAccountDeletionErasesPersonalData(t *testing.T) {
 		t.Fatal("another account must stay as it is")
 	}
 
-	// Asking again changes nothing, and the lookup shows the finished deletion.
-	if code, out := e.delete(t, deletionTestAccount); code != http.StatusOK || out["status"] != "deleted" || e.closes != 1 {
+	// Asking again closes the billing side again, in case the coordinator was
+	// restored from a backup, and changes nothing here.
+	if code, out := e.delete(t, deletionTestAccount); code != http.StatusOK || out["status"] != "deleted" || e.closes != 2 {
 		t.Fatalf("repeat: %d %v closes=%d", code, out, e.closes)
 	}
 	found := e.lookup(t, deletionTestAccount)
@@ -256,7 +258,7 @@ func TestAccountDeletionFinishesInBackground(t *testing.T) {
 	}
 	e.closeStatus = http.StatusServiceUnavailable
 	e.work(t, fixedNow().Add(2*time.Minute))
-	e.closeStatus, e.closeBody = http.StatusOK, `{"records_held":false,"erased":true}`
+	e.closeStatus, e.closeBody = http.StatusOK, `{"records_held":false,"erased":true,"complete":false}`
 	closes := e.closes
 	e.work(t, fixedNow().Add(3*time.Minute))
 	if e.closes != closes {
@@ -266,8 +268,17 @@ func TestAccountDeletionFinishesInBackground(t *testing.T) {
 	if n := e.count(t, `SELECT COUNT(*) FROM account_identities WHERE account_id = ?`, deletionTestAccount); n != 0 {
 		t.Fatal("the worker must erase once the dispute ends")
 	}
-	closes = e.closes
+	state := e.lookup(t, deletionTestAccount)[0].(map[string]any)["deletion"].(map[string]any)
+	if state["erased_at"] == nil || state["completed_at"] != nil || state["waiting_on"] != "stripe" {
+		t.Fatalf("a deletion is not complete while Stripe is not: %v", state)
+	}
+	e.closeBody = `{"records_held":false,"erased":true,"complete":true}`
 	e.work(t, fixedNow().Add(24*time.Hour))
+	if state = e.lookup(t, deletionTestAccount)[0].(map[string]any)["deletion"].(map[string]any); state["completed_at"] == nil || state["waiting_on"] != nil {
+		t.Fatalf("complete: %v", state)
+	}
+	closes = e.closes
+	e.work(t, fixedNow().Add(48*time.Hour))
 	if e.closes != closes {
 		t.Fatal("a finished deletion must not run again")
 	}
@@ -291,5 +302,154 @@ func TestAccountDeletionRenamesWalletSessionIdentity(t *testing.T) {
 	if n := e.count(t, `SELECT COUNT(*) FROM wallet_sessions s JOIN wallet_identities i USING (wallet_namespace, wallet_fingerprint)
 		WHERE s.status = 'revoked' AND i.status = 'revoked' AND s.wallet_fingerprint LIKE 'deleted:%' AND length(i.verification_public_key) = 0`); n != 1 {
 		t.Fatal("the wallet session must stay linked under a name that says nothing about the wallet")
+	}
+}
+
+func TestAccountDeletionRedactsAuditEvents(t *testing.T) {
+	e := newDeletionEnv(t)
+	ctx := context.Background()
+	for i, ev := range []storage.AuditEvent{
+		{AccountID: deletionTestAccount, Type: "wallet_session_created", Payload: `{"wallet_fingerprint":"fp-secret","session_id":"ws1"}`},
+		{AccountID: deletionTestAccount, Type: "device_authorization_decided", Payload: `{"client_name":"Owner laptop","start_subnet":"203.0.113.0/24","status":"approved"}`},
+		{Type: "seller_payout_wallet_bound", Payload: `{"seller_account_id":"` + deletionTestAccount + `","payout_address":"0xsecret","via":"console"}`},
+		{AccountID: deletionTestAccount, Type: "odd", Payload: `not json`},
+		{Type: "seller_payout_wallet_bound", Payload: `{"seller_account_id":"acct_other","payout_address":"0xother","via":"console"}`},
+	} {
+		ev.EventID, ev.CreatedAt = fmt.Sprintf("aud_%d", i), fixedNow()
+		if err := e.store.InsertAuditEvent(ctx, ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if code, out := e.delete(t, deletionTestAccount); code != http.StatusOK || out["status"] != "deleted" {
+		t.Fatalf("delete: %d %v", code, out)
+	}
+	for id, want := range map[string]string{
+		"aud_0": `{"session_id":"ws1"}`, "aud_1": `{"status":"approved"}`,
+		"aud_2": `{"seller_account_id":"` + deletionTestAccount + `","via":"console"}`, "aud_3": `not json`,
+		"aud_4": `{"seller_account_id":"acct_other","payout_address":"0xother","via":"console"}`,
+	} {
+		var got string
+		if err := e.db.QueryRow(`SELECT payload_json FROM audit_events WHERE event_id = ?`, id).Scan(&got); err != nil || got != want {
+			t.Errorf("%s: %s %v, want %s", id, got, err, want)
+		}
+	}
+	for _, q := range []string{
+		`UPDATE audit_events SET payload_json = '{}' WHERE event_id = 'aud_0'`,
+		`UPDATE audit_events SET actor = 'x' WHERE event_id = 'aud_0'`,
+		`UPDATE audit_events SET payload_json = json_remove(payload_json, '$.payout_address') WHERE event_id = 'aud_4'`,
+		`UPDATE audit_events SET payload_json = '' WHERE event_id = 'aud_3'`,
+	} {
+		if _, err := e.db.Exec(q); err == nil {
+			t.Errorf("audit events must stay append-only: %s", q)
+		}
+	}
+}
+
+func TestAccountDeletionWaivesReferralEarnings(t *testing.T) {
+	e := newDeletionEnv(t)
+	body := `{"account_id":"acct_deleteme","confirm":"acct_deleteme","note":"ticket 41","waive_referral_earnings":true}`
+	e.preview = `{"affiliate_unpaid":"3.20","blockers":["account_under_review","affiliate_earnings_unpaid"]}`
+	if code, out := e.admin(t, adminAccountDeletionPath, body); code != http.StatusConflict || errCode(out) != "account_deletion_blocked" {
+		t.Fatalf("a waiver lifts no other blocker: %d %v", code, out)
+	}
+	e.preview = `{"affiliate_unpaid":"3.20","blockers":["affiliate_earnings_unpaid"]}`
+	if code, out := e.admin(t, adminAccountDeletionPath, body); code != http.StatusOK || out["status"] != "deleted" {
+		t.Fatalf("waived: %d %v", code, out)
+	}
+	if n := e.count(t, `SELECT COUNT(*) FROM audit_events WHERE event_type = 'account_deletion_requested' AND json_extract(payload_json, '$.waived_referral_earnings') = '3.20'`); n != 1 {
+		t.Fatal("the waived amount must be recorded")
+	}
+}
+
+func TestAccountDeletionInstantEmail(t *testing.T) {
+	e := newDeletionEnv(t)
+	e.addAccount(t, "acct_instant", instantSignupProvider, "typed@example.com", "typed@example.com")
+	in := e.lookup(t, "typed@example.com")[0].(map[string]any)["sign_ins"].([]any)[0].(map[string]any)
+	if in["unverified"] != true {
+		t.Fatalf("an instant signup address is unverified: %v", in)
+	}
+	if in = e.lookup(t, deletionTestAccount)[0].(map[string]any)["sign_ins"].([]any)[0].(map[string]any); in["unverified"] != nil {
+		t.Fatalf("a GitHub address is verified: %v", in)
+	}
+	e.closeBody = `{"records_held":true,"erased":false,"complete":false}`
+	if code, out := e.delete(t, "acct_instant"); code != http.StatusOK || out["status"] != "in_progress" {
+		t.Fatalf("delete: %d %v", code, out)
+	}
+	if n := e.count(t, `SELECT COUNT(*) FROM account_identities WHERE account_id = 'acct_instant' AND (email != '' OR provider_user_id LIKE '%@%')`); n != 0 {
+		t.Fatal("the address must go at once")
+	}
+}
+
+func TestAccountDeletionOfWalletSeller(t *testing.T) {
+	e := newSellerAPIEnv(t, true)
+	closes := 0
+	e.srv.client = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		hdr := http.Header{"Content-Type": []string{"application/json"}}
+		if r.URL.Path != "/internal/prepaid/account-closure" {
+			return responseWithBody(http.StatusOK, hdr, `{}`), nil
+		}
+		if r.Method == http.MethodGet {
+			return responseWithBody(http.StatusOK, hdr, `{"blockers":[]}`), nil
+		}
+		closes++
+		return responseWithBody(http.StatusOK, hdr, `{"erased":true,"complete":true}`), nil
+	})}
+	priv, _ := secp256k1.GeneratePrivateKey()
+	mint := func() (int, map[string]any) {
+		addr, nonce, sig := e.signedChallenge(t, priv)
+		return e.do(t, http.MethodPost, "/v1/seller/auth/keys", "", map[string]any{"address": addr, "nonce": nonce, "signature": sig})
+	}
+	status, out := mint()
+	key, _ := out["api_key"].(string)
+	id, _ := out["seller_account_id"].(string)
+	if status/100 != 2 || key == "" {
+		t.Fatalf("mint: %d %v", status, out)
+	}
+	addr, _ := signRouterEVMMessage(t, priv, "address")
+	operator := e.srv.cfg.Coordinator.OperatorKey
+	for _, query := range []string{addr, id} {
+		_, out = e.do(t, http.MethodPost, adminAccountDeletionLookupPath, operator, map[string]any{"query": query})
+		found, _ := out["accounts"].([]any)
+		if len(found) != 1 || found[0].(map[string]any)["account_id"] != id || found[0].(map[string]any)["preview"] == nil {
+			t.Fatalf("lookup %s: %v", query, out)
+		}
+	}
+	// A seller-side fault must not leave the billing side open.
+	broken, err := sql.Open("sqlite", e.smPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = broken.Close() }()
+	if _, err := broken.Exec(`CREATE TRIGGER fault BEFORE UPDATE ON seller_api_keys BEGIN SELECT RAISE(ABORT, 'fault'); END`); err != nil {
+		t.Fatal(err)
+	}
+	del := func(account string) (int, map[string]any) {
+		return e.do(t, http.MethodPost, adminAccountDeletionPath, operator, map[string]any{"account_id": account, "confirm": account, "note": "ticket 42"})
+	}
+	status, out = del(id)
+	if state, _ := out["deletion"].(map[string]any); status != http.StatusOK || out["status"] != "in_progress" || state["waiting_on"] != "seller_market" || closes != 1 {
+		t.Fatalf("seller fault: %d %v closes=%d", status, out, closes)
+	}
+	if _, err := broken.Exec(`DROP TRIGGER fault`); err != nil {
+		t.Fatal(err)
+	}
+	if status, out = del(id); status != http.StatusOK || out["status"] != "deleted" {
+		t.Fatalf("delete: %d %v", status, out)
+	}
+	if status, _ = e.do(t, http.MethodGet, "/v1/seller/offers", key, nil); status != http.StatusUnauthorized {
+		t.Fatalf("the seller key must stop working: %d", status)
+	}
+	if status, out = mint(); status != http.StatusForbidden || errCode(out) != "seller_account_deleted" {
+		t.Fatalf("mint after deletion: %d %v", status, out)
+	}
+	if live, err := e.sm.Store.SellerAccountKnown(context.Background(), id); err != nil || !live {
+		t.Fatalf("known: %v %v", live, err)
+	}
+	var active int
+	if err := broken.QueryRow(`SELECT COUNT(*) FROM seller_api_keys WHERE status = 'active' OR wallet_address != ''`).Scan(&active); err != nil || active != 0 {
+		t.Fatalf("keys left: %d %v", active, err)
+	}
+	if status, out = del("seller_wallet_" + strings.Repeat("0", 40)); status != http.StatusNotFound {
+		t.Fatalf("unknown seller: %d %v", status, out)
 	}
 }

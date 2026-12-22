@@ -1,6 +1,6 @@
 # SPEC-056 - Seller API-Key & Quota Marketplace
 
-**Version:** 0.4.19
+**Version:** 0.4.20
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/MalibuAI/malibu-core/issues/212
@@ -9,7 +9,7 @@ Issue: https://github.com/MalibuAI/malibu-core/issues/212
 {
   "spec_id": "SPEC-056",
   "title": "Seller API-Key & Quota Marketplace",
-  "version": "0.4.19",
+  "version": "0.4.20",
   "path": "specs/SPEC-056-seller-marketplace.md",
   "status": "draft",
   "owner": "@Augustas11",
@@ -268,7 +268,8 @@ Contract for the public routes. On `main` since v0.2.0; no environment enables t
   cap revokes the account's oldest live session keys to make room, so a
   Console seller is never locked out; minting another key at the cap, or a
   session key when every live key is permanent, is refused with
-  `409 too_many_seller_keys`. `DELETE /v1/seller/auth/keys/current` accepts
+  `409 too_many_seller_keys`. A wallet whose seller account was deleted
+  (SPEC-006 §5.16) gets `403 seller_account_deleted`. `DELETE /v1/seller/auth/keys/current` accepts
   only an `ml_seller_` bearer and revokes that key (`200 {"revoked": true,
   "key_id"}`); any other bearer, or a revoked or expired key, gets
   `401 invalid_seller_key`. The Console calls it on Sign out and ignores a
@@ -885,6 +886,8 @@ All commits below are merged on `main` in this repository (`MalibuAI/malibu-core
 
 ## 8. Changelog and history
 
+- 0.4.20 (2026-12-23): The wallet of a deleted seller account (SPEC-006 §5.16)
+  gets `403 seller_account_deleted` instead of a new seller key.
 - 0.4.19 (2026-12-16): Spec-first design for Google OAuth seller sign-in rail
   (R003). Extends `authenticateSeller` to accept Console sessions backed by a
   verified Google OAuth identity (`LookupAccountIdentityByProvider(..., "google")`)

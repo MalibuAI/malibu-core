@@ -60,13 +60,14 @@ func (s *Service) previewAccountClosure(w http.ResponseWriter, r *http.Request, 
 		"promo_credit":          formatUSDC(p.PromoCredits),
 		"affiliate_unpaid":      formatUSDC(p.AffiliateUnpaidCredits),
 		"seller_unpaid":         formatUSDC(p.SellerUnpaidCredits),
-		"subscription_active":   p.LiveSubscription,
+		"amount_owed":           formatUSDC(p.ClawbackOwedCredits),
+		"subscription_active":   p.PlanActive,
 		"subscription_ends_utc": "",
 		"open_dispute":          p.OpenDispute,
 		"blockers":              blockers,
 	}
-	if p.SubscriptionEndsMs > 0 {
-		body["subscription_ends_utc"] = time.UnixMilli(p.SubscriptionEndsMs).UTC().Format(time.RFC3339)
+	if p.PlanEndsMs > 0 {
+		body["subscription_ends_utc"] = time.UnixMilli(p.PlanEndsMs).UTC().Format(time.RFC3339)
 	}
 	writeJSON(w, http.StatusOK, body)
 }

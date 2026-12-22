@@ -881,6 +881,17 @@ func (s *Store) DeleteOffer(ctx context.Context, sellerAccountID, offerID string
 	})
 }
 
+// SellerAccountKnown reports whether the account has or had a seller key or
+// offer.
+func (s *Store) SellerAccountKnown(ctx context.Context, sellerAccountID string) (bool, error) {
+	var known bool
+	err := s.db.QueryRowContext(ctx, `
+SELECT EXISTS (SELECT 1 FROM seller_api_keys WHERE seller_account_id = ?1)
+    OR EXISTS (SELECT 1 FROM seller_offers WHERE seller_account_id = ?1)
+    OR EXISTS (SELECT 1 FROM seller_key_holders WHERE seller_account_id = ?1)`, sellerAccountID).Scan(&known)
+	return known, err
+}
+
 // CloseSellerAccount removes a deleted account's offers with their stored
 // vendor keys, and revokes its seller keys without their wallet and label. It
 // returns the removed offer ids and is idempotent.

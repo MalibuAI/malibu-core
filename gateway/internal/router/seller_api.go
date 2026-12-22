@@ -526,6 +526,13 @@ func (s *Server) handleSellerMintKey(w http.ResponseWriter, r *http.Request, sm 
 		writeSIWEError(w, err)
 		return
 	}
+	if deleted, err := s.closeKeyOfDeletedSeller(r.Context(), sm, key.SellerAccount); err != nil {
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "seller_auth_unavailable", "Could not create the seller key; try again")
+		return
+	} else if deleted {
+		writeError(w, http.StatusForbidden, "permission_error", "seller_account_deleted", "The seller account of this wallet was deleted")
+		return
+	}
 	if len(evicted) > 0 {
 		slog.Info("seller session keys evicted at the key cap", "request_id", requestID(r), "seller_account_id", key.SellerAccount, "evicted", len(evicted))
 	}

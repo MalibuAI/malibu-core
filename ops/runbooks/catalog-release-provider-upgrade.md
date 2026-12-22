@@ -443,7 +443,7 @@ legacy coordinator.
    while :; do
      curl --fail --silent --show-error --max-time 10 \
        --config "$POOLZ_CURL_CONFIG" \
-       https://coordinator.malibu.tech/poolz >"$SAMPLE"
+       http://127.0.0.1:8444/poolz >"$SAMPLE"
      python3 - "$SAMPLE" "$EVIDENCE" "$MIN_READY" "$MIN_FREE_SLOTS" <<'PY'
    import datetime, json, pathlib, sys
    payload = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))

@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"regexp"
 	"strings"
@@ -263,6 +264,15 @@ func (s *Service) UpdateProfile(ctx context.Context, req ProfileUpdateRequest, a
 		return MinerClaimRecord{}, err
 	}
 	return s.store.UpdateProfile(ctx, pubHex, strings.TrimSpace(accountID), ghID, displayHandle, xHandle, s.now().UTC())
+}
+
+// DeleteAccountClaims removes the claims and handles of an account that is
+// being closed (SPEC-005 §2.1g). The leaderboard drops them at its next refresh.
+func (s *Service) DeleteAccountClaims(ctx context.Context, accountID string) error {
+	if s.cfg.StoreUnavailable {
+		return errors.New("flop: campaign store unavailable")
+	}
+	return s.store.DeleteAccountClaims(ctx, strings.TrimSpace(accountID))
 }
 
 // MyMiners lists all active miner claims owned by the authenticated GitHub user.

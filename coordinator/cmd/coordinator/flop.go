@@ -18,8 +18,10 @@ import (
 func setupFlopService(ctx context.Context, billingReadDB *sql.DB, registry *pool.Registry, logger zerolog.Logger) (*flop.Service, func()) {
 	var store flop.Store = flop.NewMemoryStore()
 	cleanup := func() {}
+	storeUnavailable := false
 
 	if dsn := strings.TrimSpace(os.Getenv("MALIBU_FLOP_CAMPAIGN_WRITER_DSN")); dsn != "" {
+		storeUnavailable = true
 		db, err := sql.Open("postgres", dsn)
 		if err != nil {
 			logger.Warn().Err(err).Msg("flop campaign postgres open failed; falling back to in-memory store")
@@ -34,7 +36,7 @@ func setupFlopService(ctx context.Context, billingReadDB *sql.DB, registry *pool
 				logger.Warn().Err(err).Msg("flop campaign postgres ping failed; falling back to in-memory store")
 				_ = db.Close()
 			} else {
-				store = flop.NewPGStore(db)
+				store, storeUnavailable = flop.NewPGStore(db), false
 				cleanup = func() { _ = db.Close() }
 				logger.Info().Msg("flop campaign postgres store connected as flop_campaign_writer")
 			}
@@ -66,6 +68,7 @@ func setupFlopService(ctx context.Context, billingReadDB *sql.DB, registry *pool
 		CatalogURL:           catalogURL,
 		ResolveDNS:           true,
 		Store:                store,
+		StoreUnavailable:     storeUnavailable,
 		BridgeProofSecret:    bridgeProofSecret,
 		BillingReadDB:        billingReadDB,
 		LiveSPEC022Providers: liveSPEC022Fn,

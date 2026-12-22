@@ -184,6 +184,12 @@ func (s *Store) listAccountIdentities(ctx context.Context, accountID string) ([]
 	return out, rows.Err()
 }
 
+// signedOutTicketsSQL finds the tickets without an account that carry a
+// verified sign-in address of the account.
+const signedOutTicketsSQL = `SELECT t.ticket_id FROM support_tickets t JOIN account_identities i
+	ON i.account_id = ? AND i.provider != 'instant_email' AND i.email != '' AND lower(i.email) = lower(t.visitor_email)
+	WHERE t.account_id = ''`
+
 // BeginAccountDeletion, in one transaction, blocks the account, revokes its
 // keys and wallet sessions, and drops pending sign-ins and the email address.
 // From its commit on no request authenticates as the account.
@@ -215,6 +221,10 @@ func (s *Store) BeginAccountDeletion(ctx context.Context, req storage.AccountDel
 	}
 	id, at := req.AccountID, encodeTime(now)
 	statements := []accountStatement{
+		// Chats written while signed out are known by the owner's address only.
+		{`DELETE FROM support_ticket_drafts WHERE ticket_id IN (` + signedOutTicketsSQL + `)`, []any{id}},
+		{`DELETE FROM support_ticket_messages WHERE ticket_id IN (` + signedOutTicketsSQL + `)`, []any{id}},
+		{`DELETE FROM support_tickets WHERE ticket_id IN (` + signedOutTicketsSQL + `)`, []any{id}},
 		{`INSERT INTO account_deletions(account_id, request_id, requested_at) VALUES(?, ?, ?)`, []any{id, req.RequestID, now.Unix()}},
 		{`UPDATE accounts SET status = 'blocked' WHERE account_id = ?`, []any{id}},
 		{`INSERT INTO api_key_events(key_id, account_id, request_id, event_type, actor, created_at)
@@ -248,8 +258,6 @@ var accountEraseSQL = []string{
 	`DELETE FROM wallet_auth_challenges WHERE EXISTS (SELECT 1 FROM account_identities i
 		WHERE i.account_id = ? AND i.provider = wallet_auth_challenges.chain AND i.provider_user_id = wallet_auth_challenges.wallet_address)`,
 	`DELETE FROM wallet_session_challenges WHERE account_id = ?`,
-	`UPDATE wallet_session_replays SET metadata_client_ip = ''
-		WHERE metadata_client_ip != '' AND session_id IN (SELECT session_id FROM wallet_sessions WHERE account_id = ?)`,
 	`UPDATE wallet_sessions SET verification_public_key = x'', session_public_key = x'',
 		wallet_fingerprint = COALESCE((SELECT 'deleted:' || i.account_id || ':' || i.rowid FROM wallet_identities i
 			WHERE i.wallet_namespace = wallet_sessions.wallet_namespace AND i.wallet_fingerprint = wallet_sessions.wallet_fingerprint), wallet_fingerprint)
@@ -270,7 +278,8 @@ var accountEraseSQL = []string{
 }
 
 // EraseDeletedAccount removes the personal data of an account whose deletion
-// has begun. It is idempotent.
+// has begun. It is idempotent and does all of it every time: an operator
+// repeats it after a restore.
 func (s *Store) EraseDeletedAccount(ctx context.Context, accountID string, now time.Time) error {
 	// No index serves this lookup, so it runs before the write lock is taken.
 	// The account is shut and writes no further events.
@@ -278,20 +287,20 @@ func (s *Store) EraseDeletedAccount(ctx context.Context, accountID string, now t
 	if err != nil {
 		return fmt.Errorf("erase account: audit events: %w", err)
 	}
+	if err := s.eraseReplayIPs(ctx, accountID); err != nil {
+		return fmt.Errorf("erase account: session addresses: %w", err)
+	}
 	tx, err := s.beginImmediate(ctx)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	var erasedAt int64
-	if err := tx.QueryRowContext(ctx, `SELECT erased_at FROM account_deletions WHERE account_id = ?`, accountID).Scan(&erasedAt); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return storage.ErrNotFound
-		}
+	var started bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM account_deletions WHERE account_id = ?)`, accountID).Scan(&started); err != nil {
 		return err
 	}
-	if erasedAt != 0 {
-		return nil
+	if !started {
+		return storage.ErrNotFound
 	}
 	statements := []accountStatement{{`PRAGMA defer_foreign_keys = ON`, nil}}
 	for _, q := range accountEraseSQL {
@@ -301,11 +310,29 @@ func (s *Store) EraseDeletedAccount(ctx context.Context, accountID string, now t
 		statements = append(statements, accountStatement{`UPDATE audit_events SET payload_json = ` + auditRedactSQL + ` WHERE event_id = ?`, []any{id}})
 	}
 	statements = append(statements, accountStatement{
-		`UPDATE account_deletions SET erased_at = ?, last_error = '' WHERE account_id = ?`, []any{now.Unix(), accountID}})
+		`UPDATE account_deletions SET erased_at = CASE erased_at WHEN 0 THEN ? ELSE erased_at END, last_error = '' WHERE account_id = ?`, []any{now.Unix(), accountID}})
 	if err := execAll(ctx, tx, statements); err != nil {
 		return fmt.Errorf("erase account: %w", err)
 	}
 	return tx.Commit()
+}
+
+// eraseReplayIPs clears the client address of the account's wallet session
+// requests in small batches: there may be very many, and one update would hold
+// the write lock for all of them. The sessions are revoked and add no more.
+func (s *Store) eraseReplayIPs(ctx context.Context, accountID string) error {
+	const batch = 1000
+	for {
+		res, err := s.db.ExecContext(ctx, `UPDATE wallet_session_replays SET metadata_client_ip = '' WHERE rowid IN (
+			SELECT r.rowid FROM wallet_session_replays r JOIN wallet_sessions ws ON ws.session_id = r.session_id
+			WHERE ws.account_id = ? AND r.metadata_client_ip != '' LIMIT ?)`, accountID, batch)
+		if err != nil {
+			return err
+		}
+		if n, err := res.RowsAffected(); err != nil || n < batch {
+			return err
+		}
+	}
 }
 
 // personalAuditEvents lists the account's events that auditRedactSQL changes.

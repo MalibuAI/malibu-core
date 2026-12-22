@@ -2,10 +2,13 @@ package billing
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"slices"
 	"testing"
 	"time"
+
+	"github.com/augstar/macprovider-coordinator/internal/config"
 )
 
 func closureCount(t *testing.T, s *Store, query string, args ...any) int {
@@ -34,6 +37,8 @@ func TestCloseAccountStopsSpendAndErasesPersonalData(t *testing.T) {
 		mx(t, s, `INSERT INTO prepaid_key_budgets (account_id, key_id, spend_alert_webhook_url, spend_alert_signing_secret, updated_at_utc) VALUES (?, 'k', 'https://hook', 'sec', 'x')`, a)
 		mx(t, s, `INSERT INTO account_card_fingerprints VALUES (?, ?, 'unlimited_paid', 'x')`, a, "fp-"+a)
 		mx(t, s, `INSERT INTO ad_checkout_attributions (checkout_session_id, account_id, client_ip, created_at_utc, updated_at_utc) VALUES (?, ?, '192.0.2.1', 'x', 'x')`, "cs_"+a, a)
+		mx(t, s, `INSERT OR IGNORE INTO allowance_refresh_runs VALUES ('2026-12-21', 0, 0, 0, 'x', 0, 0, 0, 0, 2, 'x')`)
+		mx(t, s, `INSERT INTO allowance_grants VALUES (?, '2026-12-21', 77, 5, 0, 0, 'x')`, a)
 		if _, err := s.PatchAutoRechargeSettings(ctx, a, AutoRechargePatch{Enabled: new(true)}, AutoRechargeLimits{MinTopUpCredits: 1_000_000, MaxTopUpCredits: 500_000_000, MaxMonthlyCapCredit: 10_000_000_000}, now); err != nil {
 			t.Fatal(err)
 		}
@@ -79,6 +84,7 @@ func TestCloseAccountStopsSpendAndErasesPersonalData(t *testing.T) {
 		`SELECT COUNT(*) FROM prepaid_key_budgets WHERE account_id = ? AND (spend_alert_webhook_url <> '' OR spend_alert_signing_secret <> '')`,
 		`SELECT COUNT(*) FROM prepaid_stripe_customers WHERE account_id = ? AND (card_last4 <> '' OR card_brand <> '' OR default_payment_method_id <> '')`,
 		`SELECT COUNT(*) FROM prepaid_stripe_auto_recharge WHERE account_id = ? AND enabled = 1`,
+		`SELECT COUNT(*) FROM allowance_grants WHERE account_id = ? AND github_user_id <> 0`,
 	} {
 		if n := closureCount(t, s, q, "acct_c"); n != 0 {
 			t.Errorf("left %d after erase: %s", n, q)
@@ -108,6 +114,21 @@ func TestCloseAccountStopsSpendAndErasesPersonalData(t *testing.T) {
 	mx(t, s, `INSERT INTO seller_payout_wallets VALUES ('acct_c', '0xpayacct_c', 'y')`)
 	if n := closureCount(t, s, `SELECT (SELECT COUNT(*) FROM account_github_links WHERE account_id = 'acct_c') + (SELECT COUNT(*) FROM seller_payout_wallets WHERE seller_account_id = 'acct_c')`); n != 0 {
 		t.Error("a late write linked a closed account again")
+	}
+	mx(t, s, `INSERT INTO allowance_refresh_runs VALUES ('2026-12-22', 0, 0, 0, 'x', 0, 0, 0, 0, 1, 'x')`)
+	mx(t, s, `INSERT INTO allowance_grants VALUES ('acct_c', '2026-12-22', 77, 5, 0, 0, 'x')`)
+	if n := closureCount(t, s, `SELECT COUNT(*) FROM allowance_grants WHERE account_id = 'acct_c' AND github_user_id = 0 AND stake_units = 5`); n != 2 {
+		t.Errorf("allowance grants without an identity: %d, want 2", n)
+	}
+	// Apart from that, grants stay append-only.
+	for _, q := range []string{
+		`UPDATE allowance_grants SET github_user_id = 0 WHERE account_id = 'acct_other'`,
+		`UPDATE allowance_grants SET github_user_id = 8 WHERE account_id = 'acct_c'`,
+		`UPDATE allowance_grants SET stake_units = 6 WHERE account_id = 'acct_c'`,
+	} {
+		if _, err := s.db.ExecContext(ctx, q); err == nil {
+			t.Errorf("not refused: %s", q)
+		}
 	}
 	if _, err := s.db.ExecContext(ctx, `DELETE FROM account_closures`); err == nil {
 		t.Error("a closure row was deleted")
@@ -198,5 +219,33 @@ func TestPreviewAccountClosureShowsUnlimitedPaidFromBalance(t *testing.T) {
 	fee(now.Add(-time.Hour), end)
 	if p, err := s.PreviewAccountClosure(ctx, "acct_u", now); err != nil || !p.PlanActive || p.PlanEndsMs != end.UnixMilli() {
 		t.Fatalf("paid period: %+v %v", p, err)
+	}
+}
+
+func TestClosedReferrerKeepsReferredCustomersBonus(t *testing.T) {
+	s := newTestStripeBillingStore(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	seedPrepaidAccount(t, s, "acct_ref", 1_000_000)
+	for _, a := range []string{"acct_new", "acct_blocked"} {
+		mx(t, s, `INSERT INTO affiliate_attributions (referred_account_id, referrer_account_id, referral_code, attributed_at_utc, expires_at_utc) VALUES (?, 'acct_ref', 'code', 'x', 'x')`, a)
+	}
+	mx(t, s, `UPDATE affiliate_attributions SET blocked_reason = 'shared_github' WHERE referred_account_id = 'acct_blocked'`)
+	if _, err := s.CloseAccount(ctx, "acct_ref", now); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.AffiliateConfig{Enabled: true, FirstDepositBonusBps: 1000, FirstDepositBonusCap: 5_000_000}
+	for account, want := range map[string]int64{"acct_new": 2_000_000, "acct_blocked": 0} {
+		if err := s.withImmediateTx(ctx, func(conn *sql.Conn) error {
+			for _, pay := range []int64{want, 0} { // once only
+				got, err := maybeGrantReferralFirstDepositBonusTx(ctx, conn, cfg, account, "", 20_000_000, now)
+				if err != nil || got != pay {
+					t.Errorf("%s: bonus %d err=%v, want %d", account, got, err, pay)
+				}
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

@@ -353,3 +353,30 @@ func TestStakeRateBoundCountsEveryAppendedEvent(t *testing.T) {
 		t.Fatalf("single-event lock at 199: %v", err)
 	}
 }
+
+func TestReleaseAllUnlocksTheStakeOfAClosedAccount(t *testing.T) {
+	fx, _ := startPostgres(t)
+	db := openRewardsWriter(t, fx)
+	ctx := context.Background()
+	seedWithdrawableMALIBU(t, db, "p_a", "10")
+	seedWithdrawableMALIBU(t, db, "p_b", "5")
+	ledger, err := rewards.NewStakeLedger(db, 168*time.Hour, staticOwner(map[string]int64{"p_a": 7, "p_b": 7}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ledger.Lock(ctx, rewards.StakeRequest{AccountID: "acct_1", GitHubUserID: 7, OwnedProviderIDs: []string{"p_a", "p_b"}, AmountUnits: mustUnits(t, "12"), IdempotencyKey: "k1"}); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 { // idempotent
+		if err := ledger.ReleaseAll(ctx, "acct_1"); err != nil {
+			t.Fatal(err)
+		}
+		pos, err := ledger.Position(ctx, "acct_1", nil)
+		if err != nil || pos.StakedUnits != 0 || pos.UnlockingUnits != mustUnits(t, "12") {
+			t.Fatalf("position %+v err=%v", pos, err)
+		}
+	}
+	if err := ledger.ReleaseAll(ctx, "acct_never"); err != nil {
+		t.Fatalf("an account without a stake: %v", err)
+	}
+}

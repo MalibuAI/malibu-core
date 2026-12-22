@@ -149,7 +149,9 @@ type Config struct {
 	Stripe              StripeConfig
 	Conversions         conversions.Config
 	LeaseTTL            time.Duration
-	Logger              zerolog.Logger
+	// ClosureSteps end what a closed account holds outside the billing store.
+	ClosureSteps []ClosureStep
+	Logger       zerolog.Logger
 }
 
 type Service struct {

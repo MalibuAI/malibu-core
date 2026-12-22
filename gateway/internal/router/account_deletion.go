@@ -84,6 +84,10 @@ func (s *Server) accountDeletionPreview(ctx context.Context, accountID, reqID st
 	if s.isWholesaleAccount(accountID) && !slices.Contains(p.Blockers, deletionBlockerPartner) {
 		p.Blockers = append(p.Blockers, deletionBlockerPartner)
 	}
+	if p.Closed {
+		// The gateway lost this deletion in a restore; billing did not.
+		p.Blockers = []string{}
+	}
 	return p, nil
 }
 
@@ -283,10 +287,6 @@ func (s *Server) beginAccountDeletion(w http.ResponseWriter, r *http.Request, st
 		writeDeletionUnavailable(w)
 		return false
 	}
-	if preview.Closed {
-		// The gateway lost this deletion in a restore; billing did not.
-		preview.Blockers = nil
-	}
 	waived := ""
 	if waiveReferrals && slices.Contains(preview.Blockers, deletionBlockerReferrals) {
 		waived = preview.AffiliateUnpaid
@@ -457,9 +457,10 @@ func (s *Server) appendWalletSellers(ctx context.Context, store accountDeletionS
 	return found, nil
 }
 
-// closeKeyOfDeletedSeller revokes a seller key that was just minted for a
-// deleted wallet seller, whose account id the wallet would bring back.
-func (s *Server) closeKeyOfDeletedSeller(ctx context.Context, sm *SellerMarket, accountID string) (bool, error) {
+// recloseDeletedSeller removes what a request in flight just wrote for a
+// deleted seller: an offer, or a key, whose account id the wallet would bring
+// back.
+func (s *Server) recloseDeletedSeller(ctx context.Context, sm *SellerMarket, accountID string) (bool, error) {
 	store, ok := s.store.(accountDeletionStore)
 	if !ok {
 		return false, nil

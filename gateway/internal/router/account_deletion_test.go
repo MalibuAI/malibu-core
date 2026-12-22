@@ -131,6 +131,12 @@ func TestAccountDeletionErasesPersonalData(t *testing.T) {
 		storage.SupportTicketMessage{MessageID: "msg_1", TicketID: "tkt_1", SenderRole: "user", Body: "I live at", CreatedAt: fixedNow()}, 10, storage.SupportVisitorLimits{}); err != nil {
 		t.Fatal(err)
 	}
+	for id, email := range map[string]string{"tkt_2": "Owner@Example.com", "tkt_3": "someone@example.com"} {
+		if err := e.store.CreateSupportTicket(ctx, storage.SupportTicket{TicketID: id, VisitorTokenHash: "h" + id, VisitorEmail: email, Channel: "web_chat", Category: "general", Subject: "signed out", Status: "open", Priority: "normal", HandlerMode: "agent_copilot", CreatedAt: fixedNow(), UpdatedAt: fixedNow()},
+			storage.SupportTicketMessage{MessageID: "msg_" + id, TicketID: id, SenderRole: "user", Body: "hello", CreatedAt: fixedNow()}, 10, storage.SupportVisitorLimits{}); err != nil {
+			t.Fatal(err)
+		}
+	}
 	for _, q := range []string{`UPDATE feedback_events SET comment = ''`, `UPDATE signup_events SET client_ip = ''`} {
 		if _, err := e.db.Exec(q); err == nil {
 			t.Fatalf("%s: rows of a live account must stay append-only", q)
@@ -159,8 +165,12 @@ func TestAccountDeletionErasesPersonalData(t *testing.T) {
 			t.Fatalf("%s = %d after deletion", q, n)
 		}
 	}
-	if n := e.count(t, `SELECT COUNT(*) FROM support_ticket_messages`); n != 0 {
+	// The chat of another visitor stays.
+	if n := e.count(t, `SELECT COUNT(*) FROM support_ticket_messages WHERE ticket_id != 'tkt_3'`); n != 0 {
 		t.Fatalf("support messages left: %d", n)
+	}
+	if n := e.count(t, `SELECT COUNT(*) FROM support_tickets`); n != 1 {
+		t.Fatalf("support tickets: %d", n)
 	}
 	if n := e.count(t, `SELECT COUNT(*) FROM audit_events WHERE event_type = 'account_deletion_requested' AND actor = 'operator' AND payload_json LIKE '%ticket 41%' AND account_id = ?`, deletionTestAccount); n != 1 {
 		t.Fatalf("audit events: %d", n)
@@ -169,10 +179,19 @@ func TestAccountDeletionErasesPersonalData(t *testing.T) {
 		t.Fatal("another account must stay as it is")
 	}
 
-	// Asking again closes the billing side again, in case the coordinator was
-	// restored from a backup, and changes nothing here.
+	// Asking again runs every step again, in case a database was restored from a
+	// backup, and keeps the time of the first erasure.
+	if _, err := e.db.Exec(`UPDATE account_deletions SET erased_at = 5`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.db.Exec(`INSERT INTO email_notification_prefs(account_id, updated_at) VALUES(?, 'x')`, deletionTestAccount); err != nil {
+		t.Fatal(err)
+	}
 	if code, out := e.delete(t, deletionTestAccount); code != http.StatusOK || out["status"] != "deleted" || e.closes != 2 {
 		t.Fatalf("repeat: %d %v closes=%d", code, out, e.closes)
+	}
+	if n := e.count(t, `SELECT (SELECT COUNT(*) FROM email_notification_prefs) + (SELECT COUNT(*) FROM account_deletions WHERE erased_at != 5)`); n != 0 {
+		t.Fatal("a repeat must erase again and keep the first erasure time")
 	}
 	found := e.lookup(t, deletionTestAccount)
 	if len(found) != 1 || found[0].(map[string]any)["deletion"].(map[string]any)["erased_at"] == nil {
@@ -451,5 +470,40 @@ func TestAccountDeletionOfWalletSeller(t *testing.T) {
 	}
 	if status, out = del("seller_wallet_" + strings.Repeat("0", 40)); status != http.StatusNotFound {
 		t.Fatalf("unknown seller: %d %v", status, out)
+	}
+}
+
+// After a restore of the gateway alone, billing still knows the closure: its
+// blockers no longer matter, on the screen or for the deletion.
+func TestAccountDeletionAfterGatewayRestore(t *testing.T) {
+	e := newDeletionEnv(t)
+	e.preview = `{"closed":true,"seller_unpaid":"0.40","blockers":["seller_earnings_unpaid","partner_account"]}`
+	p := e.lookup(t, deletionTestAccount)[0].(map[string]any)["preview"].(map[string]any)
+	if blockers, ok := p["blockers"].([]any); !ok || len(blockers) != 0 || p["closed"] != true {
+		t.Fatalf("preview of a closed account: %v", p)
+	}
+	if code, out := e.delete(t, deletionTestAccount); code != http.StatusOK || out["status"] != "deleted" {
+		t.Fatalf("delete: %d %v", code, out)
+	}
+}
+
+func TestSellerOfferInFlightDuringDeletionIsRemoved(t *testing.T) {
+	e := newSellerAPIEnv(t, true)
+	e.pickProvider(t)
+	ctx := context.Background()
+	priv, _ := secp256k1.GeneratePrivateKey()
+	addr, nonce, sig := e.signedChallenge(t, priv)
+	_, out := e.do(t, http.MethodPost, "/v1/seller/auth/keys", "", map[string]any{"address": addr, "nonce": nonce, "signature": sig})
+	key, _ := out["api_key"].(string)
+	id, _ := out["seller_account_id"].(string)
+	if err := e.srv.store.(accountDeletionStore).BeginAccountDeletion(ctx, storage.AccountDeletionRequest{AccountID: id, WalletSeller: true, Note: "t", RequestID: "r", AuditEventID: "a", Now: fixedNow()}); err != nil {
+		t.Fatal(err)
+	}
+	status, out := e.do(t, http.MethodPost, "/v1/seller/offers", key, map[string]any{"provider_id": e.provider, "api_key": sellerAPIKey, "ack_provider_terms": true, "ack_persists_state": true, "model": e.model, "discount_percent": 50})
+	if status != http.StatusForbidden || errCode(out) != "seller_account_deleted" {
+		t.Fatalf("offer during a deletion: %d %v", status, out)
+	}
+	if offers, err := e.sm.Store.ListOffersByAccount(ctx, id); err != nil || len(offers) != 0 {
+		t.Fatalf("offers left: %v %v", offers, err)
 	}
 }

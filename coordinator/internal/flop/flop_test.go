@@ -662,3 +662,21 @@ func TestLiveSnapshotSchemaDecodingAndTelemetryEstimates(t *testing.T) {
 		t.Fatalf("LatencyMs = %v, want 551", m.LatencyMs)
 	}
 }
+
+func TestDeleteAccountClaimsRemovesHandles(t *testing.T) {
+	ctx := context.Background()
+	store := NewMemoryStore()
+	store.claims["pk_a"] = MinerClaimRecord{PubkeyHex: "pk_a", AccountID: "acct_a", GitHubUserID: 7, DisplayHandle: "owner", XHandle: "owner_x", Status: "active"}
+	store.claims["pk_b"] = MinerClaimRecord{PubkeyHex: "pk_b", AccountID: "acct_b", GitHubUserID: 8, DisplayHandle: "other", Status: "active"}
+	store.challenges["n"] = ChallengeRecord{AccountID: "acct_a", GitHubUserID: 7}
+	if err := NewService(Config{Store: store}).DeleteAccountClaims(ctx, "acct_a"); err != nil {
+		t.Fatal(err)
+	}
+	if _, left := store.claims["pk_a"]; left || len(store.claims) != 1 || len(store.challenges) != 0 {
+		t.Fatalf("claims %v challenges %v", store.claims, store.challenges)
+	}
+	// The in-memory store must not pass for a database that is down.
+	if err := NewService(Config{Store: store, StoreUnavailable: true}).DeleteAccountClaims(ctx, "acct_b"); err == nil {
+		t.Fatal("an unreachable campaign database must fail the deletion step")
+	}
+}

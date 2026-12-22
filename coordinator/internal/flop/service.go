@@ -18,13 +18,16 @@ const (
 
 // Config configures the FLOP Pioneer leaderboard poller, scorer, and store.
 type Config struct {
-	CatalogURL           string
-	HTTPClient           *http.Client
-	Resolver             HostResolver
-	ResolveDNS           bool
-	RefreshInterval      time.Duration
-	RefreshTimeout       time.Duration
-	Store                Store
+	CatalogURL      string
+	HTTPClient      *http.Client
+	Resolver        HostResolver
+	ResolveDNS      bool
+	RefreshInterval time.Duration
+	RefreshTimeout  time.Duration
+	Store           Store
+	// StoreUnavailable: Store stands in for a campaign database that is
+	// configured but could not be reached at start.
+	StoreUnavailable     bool
 	BridgeProofSecret    string
 	BillingReadDB        *sql.DB
 	LiveSPEC022Providers func() map[string]bool

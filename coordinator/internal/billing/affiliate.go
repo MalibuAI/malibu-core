@@ -1049,7 +1049,7 @@ SELECT referrer_account_id, blocked_reason, first_deposit_bonus_granted
 	if err != nil {
 		return 0, false, fmt.Errorf("affiliate: deposit bonus lookup: %w", err)
 	}
-	if blockedReason != "" || granted == 1 {
+	if (blockedReason != "" && blockedReason != affiliateBlockedReferrerClosed) || granted == 1 {
 		return 0, false, nil
 	}
 

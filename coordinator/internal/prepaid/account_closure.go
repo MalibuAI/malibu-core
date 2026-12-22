@@ -12,7 +12,15 @@ import (
 const (
 	accountClosuresPerTick  = 5
 	accountClosureCallLimit = 10 * time.Second
+	accountClosureStepLimit = 2 * time.Second
 )
+
+// ClosureStep is one part of an account closure in another store. Run must be
+// idempotent; the erasure waits until it succeeds.
+type ClosureStep struct {
+	Name string
+	Run  func(ctx context.Context, accountID string) error
+}
 
 // AccountClosureStore is optionally implemented by billing.Store to close
 // accounts for good (SPEC-005 §2.1g).
@@ -86,9 +94,7 @@ func (s *Service) closeAccount(w http.ResponseWriter, r *http.Request, accountID
 		s.accountClosureUnavailable(w)
 		return
 	}
-	if !closure.Erased || !closure.StripeDone {
-		closure = s.finishAccountClosure(r.Context(), cs, closure)
-	}
+	closure = s.finishAccountClosure(r.Context(), cs, closure)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"closed_at_utc": closure.ClosedAtUTC,
 		"records_held":  closure.RecordsHeld,
@@ -113,8 +119,8 @@ func (s *Service) reconcileAccountClosures(ctx context.Context, cs AccountClosur
 	}
 }
 
-// finishAccountClosure cancels the subscriptions, erases the local data, then
-// deletes the Stripe customers. Every step is idempotent; a failed or held one
+// finishAccountClosure cancels the subscriptions, runs the closure steps,
+// erases the local data, then deletes the Stripe customers. Every step is idempotent; a failed or held one
 // is deferred for tick. An open card dispute holds the erasure and the Stripe
 // customer, but never the cancellation.
 func (s *Service) finishAccountClosure(ctx context.Context, cs AccountClosureStore, c billing.AccountClosure) billing.AccountClosure {
@@ -131,6 +137,15 @@ func (s *Service) finishAccountClosure(ctx context.Context, cs AccountClosureSto
 		return c
 	}
 	cancelErr := s.cancelClosedSubscriptions(ctx, cs, c.AccountID)
+	for _, step := range s.cfg.ClosureSteps {
+		stepCtx, stepCancel := context.WithTimeout(ctx, accountClosureStepLimit)
+		err := step.Run(stepCtx, c.AccountID)
+		stepCancel()
+		if err != nil {
+			c.Erased = false
+			return fail(step.Name, err)
+		}
+	}
 	erased, err := cs.EraseClosedAccount(ctx, c.AccountID, s.now().UTC())
 	if err != nil {
 		return fail("erase", err)

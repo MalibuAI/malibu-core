@@ -1,6 +1,6 @@
 # SPEC-055 - FLOP Pioneer Leaderboard and Isolated Partner Campaign
 
-**Version:** 0.1.0
+**Version:** 0.1.1
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/MalibuAI/malibu-core/issues/49
@@ -9,7 +9,7 @@ Issue: https://github.com/MalibuAI/malibu-core/issues/49
 {
   "spec_id": "SPEC-055",
   "title": "FLOP Pioneer Leaderboard and Isolated Partner Campaign",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "path": "specs/SPEC-055-flop-pioneer-leaderboard.md",
   "status": "draft",
   "owner": "@Augustas11",
@@ -30,6 +30,8 @@ Issue: https://github.com/MalibuAI/malibu-core/issues/49
   }
 }
 ```
+
+**Change log v0.1.1 (2026-12-23):** R004: closing a Malibu account for good (SPEC-005 §2.1g) deletes its claims, with their handles, and its challenges.
 
 ## 1. Purpose and Scope
 
@@ -123,7 +125,10 @@ GitHub-linked Malibu account (`max 10` active claims per `github_user_id`) with
 optional validated `display_handle` (case-insensitive unique, reserved words
 and `node-`/`flop-` prefixes rejected) and `@`-stripped `x_handle`. Opt-out
 appends an offsetting reversal entry with `status = 'opted_out'` zeroing
-unclaimed balance without mutating historical ledger rows.
+unclaimed balance without mutating historical ledger rows. Closing the Malibu
+account for good (SPEC-005 §2.1g) MUST delete its claims, with their handles, and
+its challenges; points stay with the public miner address, and the public
+projection drops the handles at its next refresh.
 
 ### SPEC-055-R005 - Public Projection & Internal Routing Weights
 

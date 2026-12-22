@@ -22,6 +22,8 @@ const (
 	ClosureBlockerSellerEarnings    = "seller_earnings_unpaid"
 	ClosureBlockerPartner           = "partner_account"
 
+	// affiliateBlockedReferrerClosed ends the commission of a closed referrer.
+	// The referred customer keeps the first-deposit bonus.
 	affiliateBlockedReferrerClosed = "referrer_closed"
 
 	accountClosureRetryBase = time.Minute
@@ -72,6 +74,25 @@ var closureErasedTables = [][2]string{
 	{"seller_payout_wallet_history", "seller_account_id"},
 }
 
+// allowanceGrantClosureTriggers keep allowance_grants append-only, except that
+// the GitHub user ID of a closed account's grants becomes 0, also in a grant
+// written after the erasure. The first statement drops the guard that had no
+// exception.
+const allowanceGrantClosureTriggers = `
+DROP TRIGGER IF EXISTS allowance_grants_append_only_update;
+CREATE TRIGGER IF NOT EXISTS allowance_grants_update_guard
+BEFORE UPDATE ON allowance_grants
+WHEN NEW.github_user_id <> 0 OR NEW.account_id <> OLD.account_id OR NEW.day <> OLD.day
+  OR NEW.stake_units <> OLD.stake_units OR NEW.raw_credits <> OLD.raw_credits
+  OR NEW.granted_credits <> OLD.granted_credits OR NEW.created_at_utc <> OLD.created_at_utc
+  OR NOT EXISTS (SELECT 1 FROM account_closures WHERE account_id = OLD.account_id)
+BEGIN SELECT RAISE(ABORT, 'allowance_grants is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS account_closures_no_allowance_identity
+AFTER INSERT ON allowance_grants
+WHEN NEW.github_user_id <> 0 AND EXISTS (SELECT 1 FROM account_closures WHERE account_id = NEW.account_id AND erased_at_utc <> '')
+BEGIN UPDATE allowance_grants SET github_user_id = 0 WHERE account_id = NEW.account_id AND day = NEW.day; END;
+`
+
 // ensureAccountClosureLateWriteTriggers runs once every table of
 // closureErasedTables exists.
 func (s *Store) ensureAccountClosureLateWriteTriggers(ctx context.Context) error {
@@ -83,6 +104,7 @@ AFTER INSERT ON %[1]s
 WHEN EXISTS (SELECT 1 FROM account_closures WHERE account_id = NEW.%[2]s AND erased_at_utc <> '')
 BEGIN DELETE FROM %[1]s WHERE %[2]s = NEW.%[2]s; END;`, t[0], t[1])
 	}
+	b.WriteString(allowanceGrantClosureTriggers)
 	if _, err := s.db.ExecContext(ctx, b.String()); err != nil {
 		return fmt.Errorf("account closure triggers: %w", err)
 	}
@@ -290,6 +312,7 @@ var closureEraseSQL = []string{
 	`DELETE FROM ad_checkout_attributions WHERE account_id = ?`,
 	`UPDATE ad_conversion_outbox SET payload_json = '{}', status = CASE WHEN status = 'sent' THEN 'sent' ELSE 'dead' END WHERE account_id = ?`,
 	`UPDATE prepaid_stripe_customers SET default_payment_method_id = '', card_brand = '', card_last4 = '' WHERE account_id = ?`,
+	`UPDATE allowance_grants SET github_user_id = 0 WHERE account_id = ? AND github_user_id <> 0`,
 }
 
 // EraseClosedAccount erases a closed account's personal data in one

@@ -3,6 +3,7 @@ package prepaid
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -99,5 +100,28 @@ func TestAccountClosureWithOpenDisputeKeepsStripeCustomer(t *testing.T) {
 	rec := freezeCall(svc, http.MethodPost, "account-closure", "acct_1", "")
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"records_held":true`) || !strings.Contains(rec.Body.String(), `"erased":false`) || len(calls) != 0 {
 		t.Fatalf("close with a dispute: %d %s calls=%v", rec.Code, rec.Body, calls)
+	}
+}
+
+func TestAccountClosureStepsRunBeforeTheErasure(t *testing.T) {
+	svc, _, now := newTestStripeService(t, "http://127.0.0.1:0")
+	fault := errors.New("store down")
+	var ran []string
+	svc.cfg.ClosureSteps = []ClosureStep{{Name: "stake", Run: func(_ context.Context, accountID string) error {
+		ran = append(ran, accountID)
+		return fault
+	}}}
+	if rec := freezeCall(svc, http.MethodPost, "account-closure", "acct_1", ""); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"erased":false`) || !strings.Contains(rec.Body.String(), `"complete":false`) {
+		t.Fatalf("a failed step must hold the erasure: %d %s", rec.Code, rec.Body)
+	}
+	fault = nil
+	*now = now.Add(2 * time.Minute)
+	svc.tick(context.Background())
+	if len(ran) != 2 {
+		t.Fatalf("the worker did not retry: %v", ran)
+	}
+	// A repeat after a restore runs the steps again.
+	if rec := freezeCall(svc, http.MethodPost, "account-closure", "acct_1", ""); !strings.Contains(rec.Body.String(), `"complete":true`) || !slices.Equal(ran, []string{"acct_1", "acct_1", "acct_1"}) {
+		t.Fatalf("repeat: %s ran=%v", rec.Body, ran)
 	}
 }

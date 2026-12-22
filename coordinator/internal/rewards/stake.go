@@ -596,6 +596,28 @@ func (l *StakeLedger) Unlock(ctx context.Context, req StakeRequest) (StakeResult
 	return StakeResult{Events: events}, nil
 }
 
+// ReleaseAll unlocks the whole stake of an account that is being closed
+// (SPEC-005 §2.1g), so that the MALIBU goes back to its providers after the
+// usual cooldown. It is idempotent.
+func (l *StakeLedger) ReleaseAll(ctx context.Context, accountID string) error {
+	present, err := stakeLedgerPresent(ctx, l.db)
+	if err != nil || !present {
+		return err
+	}
+	pos, err := l.Position(ctx, accountID, nil)
+	if err != nil || pos.StakedUnits == 0 {
+		return err
+	}
+	_, err = l.Unlock(ctx, StakeRequest{
+		AccountID: accountID, AmountUnits: min(pos.StakedUnits, MaxStakeAmountUnits),
+		IdempotencyKey: fmt.Sprintf("account-closure-%d", l.now().UnixNano()),
+	})
+	if err == nil && pos.StakedUnits > MaxStakeAmountUnits {
+		return l.ReleaseAll(ctx, accountID)
+	}
+	return err
+}
+
 // Position reports the account's stake for the account view.
 func (l *StakeLedger) Position(ctx context.Context, accountID string, ownedProviderIDs []string) (StakePosition, error) {
 	now := l.now()

@@ -526,7 +526,7 @@ func (s *Server) handleSellerMintKey(w http.ResponseWriter, r *http.Request, sm 
 		writeSIWEError(w, err)
 		return
 	}
-	if deleted, err := s.closeKeyOfDeletedSeller(r.Context(), sm, key.SellerAccount); err != nil {
+	if deleted, err := s.recloseDeletedSeller(r.Context(), sm, key.SellerAccount); err != nil {
 		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "seller_auth_unavailable", "Could not create the seller key; try again")
 		return
 	} else if deleted {
@@ -1052,6 +1052,11 @@ func (s *Server) createSellerOffer(ctx context.Context, sm *SellerMarket, t offe
 		return sellermarket.Offer{}, &sellerFailure{Status: http.StatusBadRequest, Code: "seller_terms_ack_required", Message: "The resale acknowledgements are required"}
 	case err != nil:
 		return sellermarket.Offer{}, &sellerFailure{Status: http.StatusInternalServerError, Code: "offer_create_failed", Message: "Could not create the offer"}
+	}
+	if deleted, err := s.recloseDeletedSeller(ctx, sm, created.SellerAccountID); err != nil {
+		return sellermarket.Offer{}, &sellerFailure{Status: http.StatusInternalServerError, Code: "offer_create_failed", Message: "Could not create the offer"}
+	} else if deleted {
+		return sellermarket.Offer{}, &sellerFailure{Status: http.StatusForbidden, Code: "seller_account_deleted", Message: "This seller account was deleted"}
 	}
 	return created, nil
 }

@@ -7914,6 +7914,7 @@ var gatewayEmittedErrorCodes = []string{
 	"video_not_ready", "video_already_completed", "video_expired", "video_request_rejected",
 	"video_input_unpriced", "invalid_video_input", "video_input_requires_paid_account",
 	"context_length_exceeded",
+	"unsupported_parameter",
 	"invalid_trust_header", "invalid_sort_header", "enclave_cache_route_unsupported", "upstream_response_too_large", "zdr_stateful_unsupported", "conflicting_header_alias",
 	"account_blocked", "account_inactive", "account_concurrency_exceeded", "account_create_failed",
 	"account_lookup_failed", "account_request_rate_exceeded", "admin_state_write_failed",

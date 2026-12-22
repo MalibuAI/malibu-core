@@ -1,7 +1,9 @@
 # SPEC-006 - Buyer API Gateway: Mac Provider's first public buyer surface
 
-**Version:** 0.9.170 (2026-12-22, routed voice: speech, transcription and realtime)
+**Version:** 0.9.171 (2026-12-22, top-level `provider` is refused)
 **Depends on:** SPEC-001 v1.9.56, SPEC-002 v1.6.54, SPEC-003 v0.7, SPEC-004 v0.3.2
+
+**Change log v0.9.171 (2026-12-22, Related: MalibuAI/malibu-core#424):** §5.4.6 item 5: a non-empty top-level `provider` field on `/v1/chat/completions`, `/v1/responses` and `/v1/messages` is `400` `unsupported_parameter`, before any reservation, dispatch or charge. It used to be dropped silently, so a constraint such as `{"data_collection":"deny"}` looked accepted. On `/v1/messages` this is the one exception to ignoring unknown top-level keys (§5.4a).
 
 **Change log v0.9.170 (2026-12-22):** Add `SPEC-006-R041` and §5.15, routed voice: `POST /v1/audio/speech` (per input character), `POST /v1/audio/transcriptions` (per second of audio) and the WebSocket `GET /v1/realtime` (per session second), served by the operator-configured `router_backend.audio_models` and billed on the media lane (SPEC-005 §2.1e item 12). `GET /v1/models` gains the modalities `speech`, `transcription` and `realtime`; the media rate card gains `audio` rows; `GET /v1/activity` accepts the three kinds. New codes: `audio_model_not_found`, `audio_request_rejected`, `audio_upstream_error`, `audio_upstream_timeout`, `websocket_required`. With no `audio_models` configured the voice routes serve nothing (`404` `audio_model_not_found`).
 
@@ -2485,6 +2487,20 @@ NOT establish image qualification.
    text) in a bounded-capacity, bounded-TTL LRU map to keep multi-turn coding
    sessions on the same healthy, unsaturated upstream leg, spilling over
    cleanly when that leg is unhealthy, saturated, or trips a breaker.
+5. **Top-level `provider` is refused (#424).** The gateway does not implement
+   OpenRouter-style `provider` routing preferences (`order`, `only`, `ignore`,
+   `data_collection`, `zdr`, `sort`, `allow_fallbacks`, …). A plaintext request
+   to `/v1/chat/completions`, `/v1/responses` or `/v1/messages` that carries a
+   non-empty top-level `provider` MUST fail closed with HTTP 400
+   `unsupported_parameter` (`param: "provider"` on the two OpenAI-shaped
+   endpoints), before any quota reservation, billing hold or upstream dispatch.
+   `/v1/messages/count_tokens` refuses it too, as it accepts exactly the bodies
+   `/v1/messages` accepts.
+   It MUST NOT be dropped silently. An absent field, `null`, `{}` and `[]`
+   state no preference and are accepted; they are never forwarded to a routed
+   upstream. A repeated or case-variant field name is a 400 like any other
+   schema-owned field. The gateway cannot read the body of an EHBP or
+   relay-blind request, so this item does not apply to them.
 
 #### 5.4.7 `X-Malibu-Trust` trust tiers (`SPEC-006-R035`, malibu-core#40)
 
@@ -2645,7 +2661,8 @@ document, or file content blocks; server tools; malformed or unsupported
 `tool_result.content[]` blocks; `top_k`; and unknown content-block types.
 **v0.9.63:** `Anthropic-Beta` headers, body beta fields and other unknown
 top-level keys are accepted and ignored; `thinking` is supported (change log
-v0.9.63).
+v0.9.63). The exception is a non-empty `provider`, which is refused (§5.4.6
+item 5).
 **v0.9.111 (#155):** `cache_control` breakpoints (`{"type":"ephemeral","ttl"?: "5m"|"1h"}`)
 on `system`, `tools`, and `messages` content blocks are validated. On routed
 Anthropic Claude upstreams (decided by the upstream model id, and switchable off

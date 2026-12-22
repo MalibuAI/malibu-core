@@ -14,8 +14,8 @@ import (
 const slowWriteHold = 500 * time.Millisecond
 
 // writeHolds measures how long BEGIN IMMEDIATE transactions, the demand-event
-// batch insert and the prune's WAL checkpoint keep the write connection, by
-// store function. The clock starts once the connection is held, so waiting
+// batch insert, the prune's WAL checkpoint and the background checkpointer's
+// pause keep the write connection, by store function. The clock starts once the connection is held, so waiting
 // for it is not counted. The phases are:
 //   - begin: BEGIN IMMEDIATE, including a wait for another process's SQLite
 //     write lock; a BEGIN that fails is recorded too.

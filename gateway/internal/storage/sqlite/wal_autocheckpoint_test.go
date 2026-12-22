@@ -13,7 +13,7 @@ func TestSetWALAutoCheckpointBounds(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st.Close()
-	for pages, ok := range map[int]bool{99: false, 100: true, 4000: true, 8192: true, 8193: false} {
+	for pages, ok := range map[int]bool{99: false, 100: true, 4000: true, 12288: true, 12289: false} {
 		if err := st.SetWALAutoCheckpoint(ctx, pages); (err == nil) != ok {
 			t.Errorf("%d pages: err = %v, want ok=%v", pages, err, ok)
 		}

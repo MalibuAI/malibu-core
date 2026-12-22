@@ -483,8 +483,23 @@ func TestRoutedChargeRollupsAnomaliesAndMidBackfillUpdates(t *testing.T) {
 	}
 	assertRollupMatchesExpected(t, h.store.db)
 
-	// Repair over-gross row r1: delta_promo = 80 - 150 = -70, oldPromo = 150 > rGross(100).
+	// Repair over-gross row r1 (changing gross_credits): rcr1_pcc_upd_key sets force_rebuild=1 directly.
 	h.exec(`UPDATE promo_credit_charges SET gross_credits = 100, promo_credits = 80, usdc_credits = 20 WHERE request_id = 'r1'`)
+	if force, err := getRCRMetaTx(ctx, h.store.db, "force_rebuild"); err != nil || force != 1 {
+		t.Fatalf("gross_credits repair should set force_rebuild=1 via trigger, got %d err=%v", force, err)
+	}
+	if err := h.store.BackfillRoutedChargeRollupsSync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	assertRollupMatchesExpected(t, h.store.db)
+
+	// Defense-in-depth: even if a synthetic pending row carries an uncapped over-gross repair diff
+	// (delta_promo=-70 -> oldPromo=150 > rGross=100), drainRoutedChargePromoPendingBatch flags force_rebuild.
+	var r1PromoID int64
+	if err := h.store.db.QueryRowContext(ctx, `SELECT id FROM promo_credit_charges WHERE request_id = 'r1'`).Scan(&r1PromoID); err != nil {
+		t.Fatal(err)
+	}
+	h.exec(`INSERT INTO routed_charge_promo_pending (promo_id, delta_promo, delta_full) VALUES (?, -70, -1)`, r1PromoID)
 	drained, _, _, anomaly, err := h.store.drainRoutedChargePromoPendingBatch(ctx)
 	if err != nil || !anomaly || drained != 0 {
 		t.Fatalf("expected anomaly=true drained=0, got drained=%d anomaly=%t err=%v", drained, anomaly, err)
@@ -499,6 +514,33 @@ func TestRoutedChargeRollupsAnomaliesAndMidBackfillUpdates(t *testing.T) {
 	drained, _, _, anomaly, err = h.store.drainRoutedChargePromoPendingBatch(ctx)
 	if err != nil || !anomaly || drained != 0 {
 		t.Fatalf("expected source_type switch anomaly=true drained=0, got drained=%d anomaly=%t err=%v", drained, anomaly, err)
+	}
+	if err := h.store.BackfillRoutedChargeRollupsSync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	assertRollupMatchesExpected(t, h.store.db)
+
+	// Also verify the exact two over-gross scenarios where pPromo <= rGross but p.gross_credits drops:
+	// (1) 200/100 -> 100/100 and (2) 200/100 -> 100/90 both trigger force_rebuild and keep parity.
+	h.exec(`UPDATE promo_credit_charges SET source_type = 'routed', gross_credits = 200, promo_credits = 100, usdc_credits = 100 WHERE request_id = 'r2'`)
+	if err := h.store.BackfillRoutedChargeRollupsSync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	h.exec(`UPDATE promo_credit_charges SET gross_credits = 100, promo_credits = 100, usdc_credits = 0 WHERE request_id = 'r2'`)
+	if force, err := getRCRMetaTx(ctx, h.store.db, "force_rebuild"); err != nil || force != 1 {
+		t.Fatalf("200/100->100/100 repair should set force_rebuild=1, got %d err=%v", force, err)
+	}
+	if err := h.store.BackfillRoutedChargeRollupsSync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	assertRollupMatchesExpected(t, h.store.db)
+	h.exec(`UPDATE promo_credit_charges SET gross_credits = 200, promo_credits = 100, usdc_credits = 100 WHERE request_id = 'r2'`)
+	if err := h.store.BackfillRoutedChargeRollupsSync(ctx); err != nil {
+		t.Fatal(err)
+	}
+	h.exec(`UPDATE promo_credit_charges SET gross_credits = 100, promo_credits = 90, usdc_credits = 10 WHERE request_id = 'r2'`)
+	if force, err := getRCRMetaTx(ctx, h.store.db, "force_rebuild"); err != nil || force != 1 {
+		t.Fatalf("200/100->100/90 repair should set force_rebuild=1, got %d err=%v", force, err)
 	}
 	if err := h.store.BackfillRoutedChargeRollupsSync(ctx); err != nil {
 		t.Fatal(err)
@@ -604,8 +646,17 @@ func TestRoutedChargeRollupsMultiBatchPruneAndCheckPlan(t *testing.T) {
 		t.Fatalf("remaining=%d err=%v want 0", rem, err)
 	}
 
-	// Verify chunked CheckRoutedChargeRollups query uses idx_routed_charges_charged_at without temp B-tree.
-	rows, err := h.store.db.QueryContext(ctx, `EXPLAIN QUERY PLAN
+	// Verify both chunk 1 and chunk 2+ CheckRoutedChargeRollups queries seek
+	// idx_routed_charges_charged_at without temp B-tree or full-window rescan.
+	for _, tc := range []struct {
+		name string
+		sql  string
+		args []any
+		want string
+	}{
+		{
+			name: "chunk_first",
+			sql: `EXPLAIN QUERY PLAN
 SELECT r.charged_at, r.charge_id,
        r.funding, r.gross_credits,
        r.prompt_tokens, r.cached_prompt_tokens, r.completion_tokens,
@@ -615,24 +666,102 @@ SELECT r.charged_at, r.charge_id,
     ON r.funding = 'prepaid' AND r.gross_credits > 0
    AND p.account_id = r.account_id AND p.request_id = r.request_id AND p.source_type = 'routed'
  WHERE r.charged_at >= ? AND r.charged_at < ?
-   AND (? = '' OR r.charged_at > ? OR (r.charged_at = ? AND r.charge_id > ?))
  ORDER BY r.charged_at, r.charge_id
- LIMIT ?`, "2026-12-21T00", "2026-12-22T03", "", "", "", 0, 10000)
+ LIMIT ?`,
+			args: []any{"2026-12-21T00", "2026-12-22T03", 10000},
+			want: "idx_routed_charges_charged_at",
+		},
+		{
+			name: "chunk_next",
+			sql: `EXPLAIN QUERY PLAN
+SELECT r.charged_at, r.charge_id,
+       r.funding, r.gross_credits,
+       r.prompt_tokens, r.cached_prompt_tokens, r.completion_tokens,
+       COALESCE(p.promo_credits, 0)
+  FROM routed_billing_charges r
+  LEFT JOIN promo_credit_charges p
+    ON r.funding = 'prepaid' AND r.gross_credits > 0
+   AND p.account_id = r.account_id AND p.request_id = r.request_id AND p.source_type = 'routed'
+ WHERE (r.charged_at, r.charge_id) > (?, ?) AND r.charged_at < ?
+ ORDER BY r.charged_at, r.charge_id
+ LIMIT ?`,
+			args: []any{"2026-12-21T12:00:00Z", 5000, "2026-12-22T03", 10000},
+			want: "idx_routed_charges_charged_at",
+		},
+	} {
+		rows, err := h.store.db.QueryContext(ctx, tc.sql, tc.args...)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		var plan []string
+		for rows.Next() {
+			var id, parent, notused int
+			var detail string
+			if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+				_ = rows.Close()
+				t.Fatal(err)
+			}
+			plan = append(plan, detail)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			t.Fatal(err)
+		}
+		_ = rows.Close()
+		joined := strings.Join(plan, "\n")
+		if !strings.Contains(joined, tc.want) || strings.Contains(joined, "TEMP B-TREE") {
+			t.Fatalf("%s unexpected chunk check query plan (want %q):\n%s", tc.name, tc.want, joined)
+		}
+		if tc.name == "chunk_next" {
+			// Verify SQLite seeks the index on ?1 (lastTS), not a full window scan.
+			expSQL := strings.TrimPrefix(tc.sql, "EXPLAIN QUERY PLAN\n")
+			erows, err := h.store.db.QueryContext(ctx, "EXPLAIN\n"+expSQL, tc.args...)
+			if err != nil {
+				t.Fatalf("chunk_next EXPLAIN: %v", err)
+			}
+			sawVar1 := false
+			sawSeek := false
+			for erows.Next() {
+				var addr, p1, p2, p3, p5 int
+				var opcode string
+				var p4, comment sql.NullString
+				if err := erows.Scan(&addr, &opcode, &p1, &p2, &p3, &p4, &p5, &comment); err != nil {
+					_ = erows.Close()
+					t.Fatal(err)
+				}
+				if opcode == "Variable" && p1 == 1 {
+					sawVar1 = true
+				}
+				if (opcode == "SeekGE" || opcode == "SeekGT") && sawVar1 {
+					sawSeek = true
+					break
+				}
+			}
+			_ = erows.Close()
+			if !sawSeek {
+				t.Fatalf("chunk_next EXPLAIN did not seek on Variable 1 (lastTS)")
+			}
+		}
+	}
+
+	// Verify duplicate charged_at timestamps straddling a chunk boundary produce zero drift.
+	oldCS, oldCD := rcrCheckChunkSize, rcrCheckChunkDelay
+	rcrCheckChunkSize, rcrCheckChunkDelay = 2, 0
+	t.Cleanup(func() { rcrCheckChunkSize, rcrCheckChunkDelay = oldCS, oldCD })
+	dupTS := time.Now().UTC().Truncate(time.Hour).Add(-2 * time.Hour).Format(time.RFC3339Nano)
+	dupDay := dupTS[:10]
+	for i := 1; i <= 5; i++ {
+		h.exec(`INSERT INTO routed_billing_charges (hold_id, request_id, account_id, model, normalized_model, funding, day,
+			prompt_tokens, completion_tokens, cached_prompt_tokens, prompt_rate_per_mtok, prompt_cache_hit_rate_per_mtok,
+			completion_rate_per_mtok, global_multiplier_ppm, gross_credits, operator_credits, settle_reason, charged_at, unlimited_applied)
+			VALUES (?, ?, 'acct_dup', 'm', 'm', 'prepaid', ?, 10, 5, 1, 1000000, 0, 2000000, 1000000, 100, 100, 'ok', ?, 0)`,
+			"hd"+string(rune('0'+i)), "rd"+string(rune('0'+i)), dupDay, dupTS)
+	}
+	drift, err := h.store.CheckRoutedChargeRollups(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer rows.Close()
-	var plan []string
-	for rows.Next() {
-		var id, parent, notused int
-		var detail string
-		if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
-			t.Fatal(err)
-		}
-		plan = append(plan, detail)
-	}
-	joined := strings.Join(plan, "\n")
-	if !strings.Contains(joined, "idx_routed_charges_charged_at") || strings.Contains(joined, "TEMP B-TREE") {
-		t.Fatalf("unexpected chunk check query plan:\n%s", joined)
+	if drift.ParitySkipped || drift.DriftedDays != 0 {
+		t.Fatalf("expected clean duplicate-timestamp chunked check, got %+v", drift)
 	}
 }

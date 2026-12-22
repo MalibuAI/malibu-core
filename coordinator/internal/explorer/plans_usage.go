@@ -9,6 +9,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/augstar/macprovider-coordinator/internal/billing"
 )
 
 // Plan usage export for operator reporting: one row per plan purchase and one
@@ -369,7 +371,14 @@ func (Store) PlansUsage(ctx context.Context, q ReadDB, now time.Time) (map[strin
 	retainedFloor := now.Truncate(time.Hour).Add(2 * time.Hour)
 	if len(minHour) >= 13 {
 		if parsed, err := time.Parse("2006-01-02T15", minHour[:13]); err == nil {
-			retainedFloor = parsed.UTC()
+			// Skip the earliest hour itself in case it was partially pruned,
+			// and clamp to the retention horizon so a backdated insert cannot
+			// defeat the fallback across a pruned gap.
+			retainedFloor = parsed.UTC().Add(time.Hour)
+			horizon := now.AddDate(0, 0, -billing.RoutedChargeHourlyRetentionDays).Truncate(time.Hour)
+			if retainedFloor.Before(horizon) {
+				retainedFloor = horizon
+			}
 		}
 	}
 

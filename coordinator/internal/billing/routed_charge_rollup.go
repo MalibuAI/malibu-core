@@ -299,7 +299,7 @@ ON CONFLICT(name) DO UPDATE SET value = 1;`
 	// Only references routed_charge_rollup_meta (preserving RENAME safety).
 	setForceRebuildIfBackfilling := `INSERT INTO routed_charge_rollup_meta (name, value)
 SELECT 'force_rebuild', 1
-WHERE EXISTS (SELECT 1 FROM routed_charge_rollup_meta WHERE name = 'backfill_complete' AND value = 0)
+WHERE COALESCE((SELECT value FROM routed_charge_rollup_meta WHERE name = 'backfill_complete'), 0) = 0
 ON CONFLICT(name) DO UPDATE SET value = 1;`
 	rbcAdd := func(r string, sign int) string {
 		return rcrUpsertCharge("routed_charge_hourly_rollup", "hour_utc", "substr("+r+".charged_at, 1, 13)", r, sign) + "\n" +
@@ -345,7 +345,7 @@ ON CONFLICT(promo_id) DO UPDATE SET
 				`INSERT INTO routed_charge_rollup_meta (name, value)
 SELECT 'force_rebuild', 1
 WHERE (OLD.funding = 'prepaid' AND OLD.gross_credits > 0)
-   OR EXISTS (SELECT 1 FROM routed_charge_rollup_meta WHERE name = 'backfill_complete' AND value = 0)
+   OR COALESCE((SELECT value FROM routed_charge_rollup_meta WHERE name = 'backfill_complete'), 0) = 0
 ON CONFLICT(name) DO UPDATE SET value = 1;`},
 
 		// On fresh insert, delta_promo is guaranteed nonzero by WHEN, so skip
@@ -354,10 +354,10 @@ ON CONFLICT(name) DO UPDATE SET value = 1;`},
 			"NEW.source_type = 'routed' AND NEW.promo_credits <> 0",
 			pccUpsert("NEW.id", "NEW.promo_credits", rcrFullPromoExpr("NEW"))},
 		{v + "pcc_upd", "promo_credit_charges", "UPDATE",
-			"(OLD.source_type = 'routed' OR NEW.source_type = 'routed') AND OLD.id IS NEW.id AND OLD.account_id IS NEW.account_id AND OLD.request_id IS NEW.request_id AND (" + promoDiff + " <> 0 OR " + fullDiff + " <> 0)",
+			"(OLD.source_type = 'routed' OR NEW.source_type = 'routed') AND OLD.id IS NEW.id AND OLD.account_id IS NEW.account_id AND OLD.request_id IS NEW.request_id AND OLD.gross_credits IS NEW.gross_credits AND (" + promoDiff + " <> 0 OR " + fullDiff + " <> 0)",
 			setForceRebuildIfBackfilling + "\n" + pccUpsertIfCompleteAndClean("NEW.id", promoDiff, fullDiff)},
 		{v + "pcc_upd_key", "promo_credit_charges", "UPDATE",
-			"(OLD.source_type = 'routed' OR NEW.source_type = 'routed') AND (OLD.id IS NOT NEW.id OR OLD.account_id IS NOT NEW.account_id OR OLD.request_id IS NOT NEW.request_id)",
+			"(OLD.source_type = 'routed' OR NEW.source_type = 'routed') AND (OLD.id IS NOT NEW.id OR OLD.account_id IS NOT NEW.account_id OR OLD.request_id IS NOT NEW.request_id OR OLD.gross_credits IS NOT NEW.gross_credits)",
 			setForceRebuild},
 		{v + "pcc_del", "promo_credit_charges", "DELETE",
 			"OLD.source_type = 'routed' OR EXISTS (SELECT 1 FROM routed_charge_promo_pending WHERE promo_id = OLD.id)",
@@ -1044,13 +1044,17 @@ SELECT pd.promo_id, pd.delta_promo, pd.delta_full,
 		}
 		scanned++
 		lastPromoID = item.promoID
+		if pSource.Valid && pSource.String != "routed" {
+			anomaly = true
+			continue
+		}
 		if !chargeID.Valid {
 			orphans++
 			continue
 		}
 		validOldPromo := false
 		if pPromo.Valid && rGross.Valid && item.deltaPromo != math.MinInt64 {
-			if oldPromo, ok := checkedAddSigned(pPromo.Int64, -item.deltaPromo); ok && oldPromo <= rGross.Int64 {
+			if oldPromo, ok := checkedAddSigned(pPromo.Int64, -item.deltaPromo); ok && oldPromo >= 0 && oldPromo <= rGross.Int64 {
 				validOldPromo = true
 			}
 		}
@@ -1261,6 +1265,7 @@ type RoutedChargeRollupDrift struct {
 	VersionMismatch   bool
 	ForceRebuild      bool
 	BackfillComplete  bool
+	ParitySkipped     bool
 	PendingRows       int64
 	OrphanPendingRows int64
 	DriftedDays       int64
@@ -1276,15 +1281,40 @@ func (t rcrParityTotals) isZero() bool {
 	return t == rcrParityTotals{}
 }
 
-func (t *rcrParityTotals) add(o rcrParityTotals) {
-	t.requests += o.requests
-	t.grossPos += o.grossPos
-	t.fullPromo += o.fullPromo
-	t.prompt += o.prompt
-	t.cached += o.cached
-	t.completion += o.completion
-	t.gross += o.gross
-	t.promo += o.promo
+func (t *rcrParityTotals) add(o rcrParityTotals) error {
+	var ok bool
+	if t.requests, ok = checkedAddSigned(t.requests, o.requests); !ok {
+		return fmt.Errorf("routed charge rollups check: requests overflow")
+	}
+	if t.grossPos, ok = checkedAddSigned(t.grossPos, o.grossPos); !ok {
+		return fmt.Errorf("routed charge rollups check: gross_pos overflow")
+	}
+	if t.fullPromo, ok = checkedAddSigned(t.fullPromo, o.fullPromo); !ok {
+		return fmt.Errorf("routed charge rollups check: full_promo overflow")
+	}
+	if t.prompt, ok = checkedAddSigned(t.prompt, o.prompt); !ok {
+		return fmt.Errorf("routed charge rollups check: prompt_tokens overflow")
+	}
+	if t.cached, ok = checkedAddSigned(t.cached, o.cached); !ok {
+		return fmt.Errorf("routed charge rollups check: cached_prompt_tokens overflow")
+	}
+	if t.completion, ok = checkedAddSigned(t.completion, o.completion); !ok {
+		return fmt.Errorf("routed charge rollups check: completion_tokens overflow")
+	}
+	if t.gross, ok = checkedAddSigned(t.gross, o.gross); !ok {
+		return fmt.Errorf("routed charge rollups check: gross_credits overflow")
+	}
+	if t.promo, ok = checkedAddSigned(t.promo, o.promo); !ok {
+		return fmt.Errorf("routed charge rollups check: promo_credits overflow")
+	}
+	return nil
+}
+
+func rcrDayFromHour(hr string) string {
+	if len(hr) > 10 {
+		return hr[:10]
+	}
+	return hr
 }
 
 func sleepWithContext(ctx context.Context, d time.Duration) bool {
@@ -1351,6 +1381,7 @@ SELECT COUNT(*),
 	out.ForceRebuild = force != 0
 	out.BackfillComplete = complete == 1
 	if out.MissingTriggers > 0 || out.VersionMismatch || !out.BackfillComplete || out.ForceRebuild || (out.PendingRows-out.OrphanPendingRows) > 0 {
+		out.ParitySkipped = true
 		return out, nil
 	}
 
@@ -1368,17 +1399,10 @@ SELECT COUNT(*),
 		chunkDelay = defaultRCRCheckChunkDelay
 	}
 
-	// Paginate raw charges over closed hours [startHour, endHour) along
-	// idx_routed_charges_charged_at so no single snapshot pins the WAL.
-	wantByHour := map[string]rcrParityTotals{}
-	lastTS := ""
-	lastID := int64(0)
-	for {
-		tx, err := s.reader().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
-		if err != nil {
-			return out, fmt.Errorf("routed charge rollups check: chunk begin: %w", err)
-		}
-		rows, err := tx.QueryContext(ctx, `
+	// Paginate raw charges over closed hours [startHour, endHour) using a
+	// row-value tuple seek on idx_routed_charges_charged_at so every chunk is
+	// O(log N) and no single snapshot pins the WAL.
+	const chunkFirstSQL = `
 SELECT r.charged_at, r.charge_id,
        r.funding, r.gross_credits,
        r.prompt_tokens, r.cached_prompt_tokens, r.completion_tokens,
@@ -1388,9 +1412,35 @@ SELECT r.charged_at, r.charge_id,
     ON r.funding = 'prepaid' AND r.gross_credits > 0
    AND p.account_id = r.account_id AND p.request_id = r.request_id AND p.source_type = 'routed'
  WHERE r.charged_at >= ? AND r.charged_at < ?
-   AND (? = '' OR r.charged_at > ? OR (r.charged_at = ? AND r.charge_id > ?))
  ORDER BY r.charged_at, r.charge_id
- LIMIT ?`, startHour, endHour, lastTS, lastTS, lastTS, lastID, chunkSize)
+ LIMIT ?`
+	const chunkNextSQL = `
+SELECT r.charged_at, r.charge_id,
+       r.funding, r.gross_credits,
+       r.prompt_tokens, r.cached_prompt_tokens, r.completion_tokens,
+       COALESCE(p.promo_credits, 0)
+  FROM routed_billing_charges r
+  LEFT JOIN promo_credit_charges p
+    ON r.funding = 'prepaid' AND r.gross_credits > 0
+   AND p.account_id = r.account_id AND p.request_id = r.request_id AND p.source_type = 'routed'
+ WHERE (r.charged_at, r.charge_id) > (?, ?) AND r.charged_at < ?
+ ORDER BY r.charged_at, r.charge_id
+ LIMIT ?`
+
+	wantByHour := map[string]rcrParityTotals{}
+	lastTS := ""
+	lastID := int64(0)
+	for {
+		tx, err := s.reader().BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+		if err != nil {
+			return out, fmt.Errorf("routed charge rollups check: chunk begin: %w", err)
+		}
+		var rows *sql.Rows
+		if lastTS == "" {
+			rows, err = tx.QueryContext(ctx, chunkFirstSQL, startHour, endHour, chunkSize)
+		} else {
+			rows, err = tx.QueryContext(ctx, chunkNextSQL, lastTS, lastID, endHour, chunkSize)
+		}
 		if err != nil {
 			_ = tx.Rollback()
 			return out, fmt.Errorf("routed charge rollups check: chunk query: %w", err)
@@ -1423,7 +1473,11 @@ SELECT r.charged_at, r.charge_id,
 				d.promo = min(promo, gross)
 			}
 			cur := wantByHour[hr]
-			cur.add(d)
+			if err := cur.add(d); err != nil {
+				_ = rows.Close()
+				_ = tx.Rollback()
+				return out, err
+			}
 			wantByHour[hr] = cur
 		}
 		if err := rows.Err(); err != nil {
@@ -1474,6 +1528,7 @@ SELECT COUNT(*),
 	out.ForceRebuild = force != 0
 	out.BackfillComplete = complete == 1
 	if endEpoch != startEpoch || out.VersionMismatch || out.ForceRebuild || !out.BackfillComplete || (endPending-endOrphans) > 0 {
+		out.ParitySkipped = true
 		return out, nil
 	}
 
@@ -1511,20 +1566,62 @@ SELECT hour_utc,
 
 	driftedDays := map[string]bool{}
 	seenHours := map[string]bool{}
+	var mismatchedHours []string
 	for hr, wt := range wantByHour {
 		seenHours[hr] = true
 		if gotByHour[hr] != wt {
-			driftedDays[hr[:10]] = true
+			mismatchedHours = append(mismatchedHours, hr)
 		}
 	}
 	for hr, gt := range gotByHour {
 		if !seenHours[hr] && !gt.isZero() {
-			driftedDays[hr[:10]] = true
+			mismatchedHours = append(mismatchedHours, hr)
 		}
 	}
+	// Re-verify up to 2 mismatched valid hours inside the final snapshot so a
+	// late commit to a closed hour mid-check does not raise a false positive.
+	for _, hr := range mismatchedHours {
+		if len(mismatchedHours) <= 2 && len(hr) == 13 {
+			hrTime, pErr := time.Parse("2006-01-02T15", hr)
+			if pErr == nil {
+				nextHr := hrTime.Add(time.Hour).Format("2006-01-02T15")
+				var re rcrParityTotals
+				if rErr := tx.QueryRowContext(ctx, `
+SELECT COUNT(*),
+       COALESCE(SUM(CASE WHEN r.funding = 'prepaid' AND r.gross_credits > 0 THEN 1 ELSE 0 END), 0),
+       COALESCE(SUM(CASE WHEN r.funding = 'prepaid' AND r.gross_credits > 0 AND COALESCE(p.promo_credits, 0) >= r.gross_credits THEN 1 ELSE 0 END), 0),
+       COALESCE(SUM(r.prompt_tokens), 0),
+       COALESCE(SUM(r.cached_prompt_tokens), 0),
+       COALESCE(SUM(r.completion_tokens), 0),
+       COALESCE(SUM(CASE WHEN r.funding = 'prepaid' THEN r.gross_credits ELSE 0 END), 0),
+       COALESCE(SUM(CASE WHEN r.funding = 'prepaid' THEN MIN(COALESCE(p.promo_credits, 0), r.gross_credits) ELSE 0 END), 0)
+  FROM routed_billing_charges r
+  LEFT JOIN promo_credit_charges p
+    ON r.funding = 'prepaid' AND r.gross_credits > 0
+   AND p.account_id = r.account_id AND p.request_id = r.request_id AND p.source_type = 'routed'
+ WHERE r.charged_at >= ? AND r.charged_at < ?`, hr, nextHr).Scan(
+					&re.requests, &re.grossPos, &re.fullPromo, &re.prompt, &re.cached, &re.completion, &re.gross, &re.promo); rErr != nil {
+					return out, rErr
+				}
+				if gotByHour[hr] == re {
+					continue
+				}
+			}
+		}
+		driftedDays[rcrDayFromHour(hr)] = true
+	}
 
-	// Cross-check hourly vs daily rollup totals (all 8 columns) for >= yesterday UTC.
+	// Cross-check hourly vs daily rollup totals (all 8 columns) for >= yesterday UTC,
+	// reusing gotByHour for [startHour, endHour) and reading only hour_utc >= endHour.
 	hourlyByDay := map[string]rcrParityTotals{}
+	for hr, ht := range gotByHour {
+		day := rcrDayFromHour(hr)
+		cur := hourlyByDay[day]
+		if err := cur.add(ht); err != nil {
+			return out, err
+		}
+		hourlyByDay[day] = cur
+	}
 	hdRows, err := tx.QueryContext(ctx, `
 SELECT substr(hour_utc, 1, 10),
        SUM(requests),
@@ -1537,7 +1634,7 @@ SELECT substr(hour_utc, 1, 10),
        SUM(prepaid_promo_credits)
   FROM routed_charge_hourly_rollup
  WHERE hour_utc >= ?
- GROUP BY 1`, startHour)
+ GROUP BY 1`, endHour)
 	if err != nil {
 		return out, err
 	}
@@ -1548,7 +1645,12 @@ SELECT substr(hour_utc, 1, 10),
 			_ = hdRows.Close()
 			return out, err
 		}
-		hourlyByDay[day] = t
+		cur := hourlyByDay[day]
+		if err := cur.add(t); err != nil {
+			_ = hdRows.Close()
+			return out, err
+		}
+		hourlyByDay[day] = cur
 	}
 	if err := hdRows.Err(); err != nil {
 		_ = hdRows.Close()
@@ -1657,9 +1759,9 @@ func (s *Store) RunRoutedChargeRollupMaintenance(ctx context.Context, stepDelay,
 				return
 			case err != nil:
 				log.Printf("routed charge rollups check: error: %v", err)
-			case drift.MissingTriggers > 0 || drift.VersionMismatch || drift.ForceRebuild || !drift.BackfillComplete || drift.PendingRows > 0 || drift.DriftedDays > 0:
-				log.Printf("routed charge rollups check: ATTENTION missing_triggers=%d version_mismatch=%t force_rebuild=%t backfill_complete=%t pending=%d orphan_pending=%d drifted_days=%d took=%s",
-					drift.MissingTriggers, drift.VersionMismatch, drift.ForceRebuild, drift.BackfillComplete, drift.PendingRows, drift.OrphanPendingRows, drift.DriftedDays, time.Since(started).Round(time.Millisecond))
+			case drift.MissingTriggers > 0 || drift.VersionMismatch || drift.ForceRebuild || !drift.BackfillComplete || drift.ParitySkipped || drift.PendingRows > 0 || drift.DriftedDays > 0:
+				log.Printf("routed charge rollups check: ATTENTION missing_triggers=%d version_mismatch=%t force_rebuild=%t backfill_complete=%t parity_skipped=%t pending=%d orphan_pending=%d drifted_days=%d took=%s",
+					drift.MissingTriggers, drift.VersionMismatch, drift.ForceRebuild, drift.BackfillComplete, drift.ParitySkipped, drift.PendingRows, drift.OrphanPendingRows, drift.DriftedDays, time.Since(started).Round(time.Millisecond))
 			default:
 				log.Printf("routed charge rollups check: ok took=%s", time.Since(started).Round(time.Millisecond))
 			}

@@ -376,6 +376,8 @@ func (s *Server) handleAdminReplicationFence(w http.ResponseWriter, r *http.Requ
 	// Step 2: wait for all in-flight buyer requests and guarded background DB
 	// writers to complete.
 	for s.InFlightBuyerRequests() > 0 || s.BackgroundWritersInFlight() > 0 {
+		// A realtime session can outlast any drain timeout.
+		s.endRealtimeSessions()
 		if s.fenceEpoch() != myEpoch {
 			writeError(w, http.StatusConflict, "invalid_request_error", "replication_fence_aborted", "Replication fence was superseded or cleared while draining")
 			return

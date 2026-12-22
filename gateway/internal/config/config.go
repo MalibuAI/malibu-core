@@ -88,6 +88,13 @@ type RouterBackendConfig struct {
 	ImageMaxConcurrency int `yaml:"image_max_concurrency,omitempty" json:"image_max_concurrency,omitempty"`
 	// VideoModels are routed asynchronous video models (SPEC-006-R033).
 	VideoModels []RouterBackendVideoModelConfig `yaml:"video_models,omitempty" json:"video_models,omitempty"`
+	// AudioModels are routed voice models (SPEC-006-R041).
+	AudioModels []RouterBackendAudioModelConfig `yaml:"audio_models,omitempty" json:"audio_models,omitempty"`
+	// AudioMaxConcurrency caps speech and transcription jobs in flight per
+	// gateway instance (default 8); RealtimeMaxSessions caps open realtime
+	// sessions (default 32).
+	AudioMaxConcurrency int `yaml:"audio_max_concurrency,omitempty" json:"audio_max_concurrency,omitempty"`
+	RealtimeMaxSessions int `yaml:"realtime_max_sessions,omitempty" json:"realtime_max_sessions,omitempty"`
 	// VideoMaxActivePerAccount and VideoMaxActive cap video jobs that are
 	// not yet terminal (defaults 2 and 32).
 	VideoMaxActivePerAccount int `yaml:"video_max_active_per_account,omitempty" json:"video_max_active_per_account,omitempty"`
@@ -1452,6 +1459,16 @@ func (c *Config) resolveEnv() error {
 		}
 		c.RouterBackend.VideoModels[i].APIKey = resolved
 	}
+	for i := range c.RouterBackend.AudioModels {
+		for j := range c.RouterBackend.AudioModels[i].Upstreams {
+			u := &c.RouterBackend.AudioModels[i].Upstreams[j]
+			resolved, err := resolveEnvValue(fmt.Sprintf("router_backend.audio_models[%d].upstreams[%d].api_key", i, j), u.APIKey)
+			if err != nil {
+				return err
+			}
+			u.APIKey = resolved
+		}
+	}
 	for i := range c.RouterBackend.Discovery.Sources {
 		if strings.TrimSpace(c.RouterBackend.Discovery.Sources[i].APIKey) == "" {
 			continue
@@ -2133,13 +2150,16 @@ func validateRouterBackendConfig(rb RouterBackendConfig, keyHashSecret string) e
 			}
 		}
 	}
-	if len(rb.Models) == 0 && len(rb.ImageModels) == 0 && len(rb.VideoModels) == 0 && strings.TrimSpace(rb.SnapshotPath) == "" && !rb.Discovery.Enabled {
+	if len(rb.Models) == 0 && len(rb.ImageModels) == 0 && len(rb.VideoModels) == 0 && len(rb.AudioModels) == 0 && strings.TrimSpace(rb.SnapshotPath) == "" && !rb.Discovery.Enabled {
 		return fmt.Errorf("router_backend.models must contain at least one model when router_backend.enabled is true")
 	}
 	if err := ValidateRouterBackendImageModels(rb); err != nil {
 		return err
 	}
 	if err := ValidateRouterBackendVideoModels(rb); err != nil {
+		return err
+	}
+	if err := ValidateRouterBackendAudioModels(rb); err != nil {
 		return err
 	}
 	return ValidateRouterBackendModels(rb, rb.Models)

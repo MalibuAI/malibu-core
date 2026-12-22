@@ -949,6 +949,19 @@ class ProdComposeTest(unittest.TestCase):
                 errs = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
                 self.assertTrue(any("router_backend.image_max_concurrency must be an int in [16, 64]" in e for e in errs), errs)
 
+    def test_prod_voice_caps_are_range_checked(self) -> None:
+        old = "  image_max_concurrency: 16\n"
+        for extra, want in (("  audio_max_concurrency: 16\n  realtime_max_sessions: 128\n", None),
+                            ("  audio_max_concurrency: 17\n", "audio_max_concurrency"),
+                            ("  realtime_max_sessions: true\n", "realtime_max_sessions")):
+            with self.subTest(extra=extra):
+                prod_doc, prod_text, staging_doc, prod_phala, profile = self._load()
+                tmpl = prod_doc["x-malibu-templates"]["gateway_yaml"].replace(old, old + extra, 1)
+                prod_doc["x-malibu-templates"]["gateway_yaml"] = tmpl
+                prod_doc["services"]["config-init"]["environment"]["GATEWAY_YAML_TEMPLATE"] = tmpl
+                errs = ctc.check_prod(prod_doc, prod_text, staging_doc, prod_phala, profile, require_pinned=True)
+                self.assertEqual([e for e in errs if "must be an int in [1, " in e and (want is None or want in e)] != [], want is not None, errs)
+
     def test_prod_config_init_drops_fragment_image_cap(self) -> None:
         prod_doc, prod_text, staging_doc, prod_phala, profile = self._load()
         cmd = prod_doc["services"]["config-init"]["command"]

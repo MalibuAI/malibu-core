@@ -108,7 +108,14 @@ func (s *Store) ensureSettlementAttemptOutputUsageSourceVocabulary(ctx context.C
 // pending_promo_grants and append-only promo_credit_clawbacks rows (reversing
 // unspent promo_credit_balances.granted_credits on refunds/disputes). Recorded
 // lazily on the first pending_promo_grants or promo_credit_clawbacks insert.
-const billingCompatContract = billingCompatContractStripePaygPromos
+// 18 = SPEC-005 §2.1e item 12: media_holds and media_billing_charges rows of
+// kind speech, transcription or realtime. A contract-17 binary cannot price or
+// list those kinds. Recorded in the transaction that inserts the first voice
+// hold, not when the CHECKs are widened.
+const billingCompatContract = billingCompatContractVoiceMedia
+
+// billingCompatContractVoiceMedia is contract 18 (SPEC-005 §2.1e item 12).
+const billingCompatContractVoiceMedia = 18
 
 // billingCompatContractStripePaygPromos is contract 17 (Stripe PAYG Spend-to-Unlock & clawbacks).
 const billingCompatContractStripePaygPromos = 17

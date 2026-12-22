@@ -50,7 +50,7 @@
     },
     "inference-loop": {
       "spec_file": "golden/specs/inference-loop.spec.json",
-      "spec_sha256": "f39bc7a81cc9efdba67c4375c1f8660183ff2caa5a533531bd13f17726a4cac3",
+      "spec_sha256": "df19b39de413970a3c36aaa8871e57d7ce5d76a4c7c1e8913652dcb69b84b639",
       "broken_config": "golden/specs/inference-loop.broken.json",
       "broken_sha256": "0ba5b48555a47736c33debbe97ed2f4d5442b17fba102ee49ab0c6e1b8cf7ae8",
       "modeled_files": [
@@ -117,7 +117,7 @@
     },
     "billing-settlement": {
       "spec_file": "golden/specs/billing-settlement.spec.json",
-      "spec_sha256": "ecb27c2c0294c71e8ae9123cfe734f27c799f2e6b2bd608e7f935df64c744a73",
+      "spec_sha256": "e98659a3b8ad713c18c7b7a25d74cc212441331149d8757f6f214bf069c0744e",
       "broken_config": "golden/specs/billing-settlement.broken.json",
       "broken_sha256": "9fd1a2f9ee997b814623b01f27944daa775034cda1680f59fc45eebf231c306a",
       "modeled_files": [
@@ -160,6 +160,10 @@
         "coordinator/internal/routedbilling/service.go",
         "coordinator/internal/mediabilling/service.go",
         "gateway/internal/router/media_images.go",
+        "gateway/internal/router/media_audio.go",
+        "gateway/internal/router/media_audio_length.go",
+        "gateway/internal/router/media_realtime.go",
+        "gateway/internal/router/media_realtime_events.go",
         "gateway/internal/router/media_journal.go",
         "gateway/internal/router/router_seller.go",
         "gateway/internal/router/settlement_journal_recovery.go",

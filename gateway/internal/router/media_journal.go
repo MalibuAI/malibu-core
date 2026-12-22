@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"maps"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/augstar/macprovider-gateway/internal/config"
 	"github.com/augstar/macprovider-gateway/internal/settlement/journal"
 	"github.com/augstar/macprovider-gateway/internal/storage"
 )
@@ -53,6 +55,12 @@ func (s *Server) trackMediaJob(requestID string) func() {
 			s.mediaMu.Unlock()
 		})
 	}
+}
+
+func (s *Server) mediaJobsInFlightSnapshot() map[string]struct{} {
+	s.mediaMu.Lock()
+	defer s.mediaMu.Unlock()
+	return maps.Clone(s.mediaInFlight)
 }
 
 func (s *Server) isMediaJobInFlight(requestID string) bool {
@@ -281,13 +289,18 @@ func mediaCloseAnswerIsFinal(code string) bool {
 
 // mediaKindAbandonsOnRecovery reports a media kind whose job lives inside
 // one HTTP request, so an unsealed admit record with no live job means the
-// job is over and its hold can only be refunded. Synchronous images are.
+// job is over and its hold can only be refunded. Synchronous images are, and
+// so are speech and transcription jobs and realtime session segments.
 // Video (media_videos.go) has its own recovery: its admit record is only
 // refunded when no job row exists (redriveVideoAdmitEffect). Any other
 // async kind must define its own recovery before its records are
 // re-driven.
 func mediaKindAbandonsOnRecovery(kind string) bool {
-	return kind == "image"
+	switch kind {
+	case "image", config.AudioKindSpeech, config.AudioKindTranscription, config.AudioKindRealtime:
+		return true
+	}
+	return false
 }
 
 // videoJobRecorded reports whether a video admit reached its job row. The

@@ -6,9 +6,9 @@ import (
 	"github.com/augstar/macprovider-gateway/internal/config"
 )
 
-// mergeRouterMediaModels appends the configured routed image and video
-// models (router_backend.image_models / video_models) to GET /v1/models so
-// clients can discover them. Entries carry only buyer-facing fields: the
+// mergeRouterMediaModels appends the configured routed image, video and voice
+// models (router_backend.image_models / video_models / audio_models) to
+// GET /v1/models so clients can discover them. Entries carry only buyer-facing fields: the
 // id, owner, aliases and the accepted request tokens. Upstream ids, base
 // URLs and API keys never leave the gateway.
 //
@@ -24,7 +24,8 @@ func (s *Server) mergeRouterMediaModels(body map[string]any, poolID, viewerAccou
 	}
 	images := s.imageModels()
 	videos := s.videoModels()
-	if len(images) == 0 && len(videos) == 0 {
+	audio := s.audioModels()
+	if len(images) == 0 && len(videos) == 0 && len(audio) == 0 {
 		return
 	}
 	visibleImages := make([]config.RouterBackendImageModelConfig, 0, len(images))
@@ -39,7 +40,13 @@ func (s *Server) mergeRouterMediaModels(body map[string]any, poolID, viewerAccou
 			visibleVideos = append(visibleVideos, m)
 		}
 	}
-	if len(visibleImages) == 0 && len(visibleVideos) == 0 {
+	visibleAudio := make([]config.RouterBackendAudioModelConfig, 0, len(audio))
+	for _, m := range audio {
+		if m.AllowsAccount(viewerAccountID) {
+			visibleAudio = append(visibleAudio, m)
+		}
+	}
+	if len(visibleImages) == 0 && len(visibleVideos) == 0 && len(visibleAudio) == 0 {
 		return
 	}
 	var prices *mediaPricing
@@ -54,7 +61,7 @@ func (s *Server) mergeRouterMediaModels(body map[string]any, poolID, viewerAccou
 	if created <= 0 {
 		created = s.now().UTC().Unix()
 	}
-	seen := make(map[string]bool, len(data)*2+len(images)+len(videos))
+	seen := make(map[string]bool, len(data)*2+len(images)+len(videos)+len(audio))
 	reserve := func(id string) {
 		id = strings.ToLower(strings.TrimSpace(id))
 		if id == "" {
@@ -94,7 +101,7 @@ func (s *Server) mergeRouterMediaModels(body map[string]any, poolID, viewerAccou
 		aliases []string
 		build   func(aliases []string) map[string]any
 	}
-	pending := make([]mediaEntry, 0, len(visibleImages)+len(visibleVideos))
+	pending := make([]mediaEntry, 0, len(visibleImages)+len(visibleVideos)+len(visibleAudio))
 	for _, m := range visibleImages {
 		m := m
 		pending = append(pending, mediaEntry{id: m.ID, aliases: m.Aliases, build: func(aliases []string) map[string]any {
@@ -110,6 +117,16 @@ func (s *Server) mergeRouterMediaModels(body map[string]any, poolID, viewerAccou
 		pending = append(pending, mediaEntry{id: m.ID, aliases: m.Aliases, build: func(aliases []string) map[string]any {
 			entry := videoModelEntry(m, created, aliases, s.videoInputReferenceEnabled(m))
 			if p := prices.videoPricing(m); p != nil {
+				entry["pricing"] = p
+			}
+			return entry
+		}})
+	}
+	for _, m := range visibleAudio {
+		m := m
+		pending = append(pending, mediaEntry{id: m.ID, aliases: m.Aliases, build: func(aliases []string) map[string]any {
+			entry := audioModelEntry(m, created, aliases)
+			if p := prices.audioPricing(m); p != nil {
 				entry["pricing"] = p
 			}
 			return entry
@@ -204,5 +221,57 @@ func videoModelEntry(m config.RouterBackendVideoModelConfig, created int64, alia
 			// it from (SPEC-006-R033 item 2a).
 			"input_reference": inputReference,
 		},
+	}
+}
+
+// isMediaModality reports a GET /v1/models modality served by a media route,
+// not by chat.
+func isMediaModality(mod string) bool {
+	switch mod {
+	case "image", "video", config.AudioKindSpeech, config.AudioKindTranscription, config.AudioKindRealtime:
+		return true
+	}
+	return false
+}
+
+func audioModelEntry(m config.RouterBackendAudioModelConfig, created int64, aliases []string) map[string]any {
+	in, out, caps := []string{"text"}, []string{"audio"}, map[string]any{}
+	switch m.Kind {
+	case config.AudioKindSpeech:
+		caps["speech"] = true
+		caps["voices"] = append([]string{}, m.Voices...)
+		caps["response_formats"] = append([]string{}, m.Formats...)
+		caps["max_characters"] = m.CharacterLimit()
+		caps["instructions"] = m.Instructions
+		caps["speed"] = m.Speed
+	case config.AudioKindTranscription:
+		in, out = []string{"audio"}, []string{"text"}
+		caps["transcription"] = true
+		caps["max_audio_seconds"] = m.AudioSecondsLimit()
+	case config.AudioKindRealtime:
+		in, out = []string{"audio", "text"}, []string{"audio", "text"}
+		if m.InputImages {
+			in = append(in, "image")
+		}
+		caps["realtime"] = true
+		caps["voices"] = append([]string{}, m.Voices...)
+		caps["max_session_seconds"] = m.SessionSecondsLimit()
+		caps["input_transcription"] = m.InputTranscriptionModel != ""
+		if m.MaxTokensPerMinute > 0 {
+			caps["max_tokens_per_minute"] = m.MaxTokensPerMinute
+		}
+	}
+	return map[string]any{
+		"id":                m.ID,
+		"object":            "model",
+		"created":           created,
+		"owned_by":          publicOwnedBy(m.OwnedBy),
+		"available":         true,
+		"routed":            true,
+		"modality":          m.Kind,
+		"input_modalities":  in,
+		"output_modalities": out,
+		"aliases":           aliases,
+		"capabilities":      caps,
 	}
 }

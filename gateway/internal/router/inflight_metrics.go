@@ -36,7 +36,8 @@ func inflightClassIndex(path string) int {
 		class = inflightClassResponses
 	case path == "/v1/completions":
 		class = inflightClassCompletions
-	case strings.HasPrefix(path, "/v1/images/") || path == "/v1/videos" || strings.HasPrefix(path, "/v1/videos/"):
+	case strings.HasPrefix(path, "/v1/images/") || path == "/v1/videos" || strings.HasPrefix(path, "/v1/videos/") ||
+		strings.HasPrefix(path, "/v1/audio/") || path == "/v1/realtime":
 		class = inflightClassMedia
 	case path == "/v1/models" || strings.HasPrefix(path, "/v1/models/"):
 		class = inflightClassModels

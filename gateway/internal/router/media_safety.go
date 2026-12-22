@@ -164,7 +164,7 @@ func checkMediaLegalSafetyFloor(prompt string) *imageRequestError {
 func checkMediaSafetyStream(tokens []safetyToken) bool {
 	variantSets := make([][]string, len(tokens))
 	for i, tok := range tokens {
-		variantSets[i] = expandRawSafetyToken(tok.text)
+		variantSets[i] = safetyTokenReadings(tok.text)
 	}
 
 	if variantSetsContainPhrase(variantSets, mediaSafetyDirectCSAM) ||
@@ -178,8 +178,12 @@ func checkMediaSafetyStream(tokens []safetyToken) bool {
 	hasConditionalAbuse := variantSetsContainPhrase(variantSets, mediaSafetySexualAbusePhrases)
 
 	for i, vars := range variantSets {
+		if !tokens[i].decimalFraction18 && hasCompactAgeEmbeddedSexual(tokens[i].text) {
+			hasMinor = true
+			hasSexual = true
+		}
 		if tokens[i].fromSingleCharCollapse {
-			direct, minorBlob, sexualBlob, condBlob := checkMediaSafetyCollapsedBlob(tokens[i].text, vars)
+			direct, minorBlob, sexualBlob, condBlob := checkMediaSafetyCollapsedBlob(tokens[i].text)
 			if direct {
 				return true
 			}
@@ -200,7 +204,7 @@ func checkMediaSafetyStream(tokens []safetyToken) bool {
 			if mediaSafetySexualWords[v] && !isBenignSexualCollocation(tokens, i, v) {
 				hasSexual = true
 			}
-			if !tokens[i].decimalFraction18 && (hasCompactAgeEmbeddedSexual(tokens[i].text) || hasCompactAgeEmbeddedSexual(v)) {
+			if !tokens[i].decimalFraction18 && v != tokens[i].text && hasCompactAgeEmbeddedSexual(v) {
 				hasMinor = true
 				hasSexual = true
 			}
@@ -254,60 +258,116 @@ func isBenignSexualCollocation(tokens []safetyToken, idx int, tok string) bool {
 
 func hasCompactAgeEmbeddedSexual(tok string) bool {
 	if m := mediaSafetyAgePrefixWordRE.FindStringSubmatch(tok); m != nil && m[2] != "" {
-		return remainderHasAbuseOrSexual(m[2])
+		return mediaSafetyRemainderWords.in(m[2])
 	}
 	if m := mediaSafetyUnder18WordRE.FindStringSubmatch(tok); m != nil && m[1] != "" {
-		return remainderHasAbuseOrSexual(m[1])
+		return mediaSafetyRemainderWords.in(m[1])
 	}
 	for _, loc := range mediaSafetyEmbeddedCompactAgeRE.FindAllStringIndex(tok, -1) {
 		seg := tok[loc[0]:]
 		if mediaSafetyEmbeddedYoungGuardRE.MatchString(seg) {
 			continue
 		}
-		if rem := tok[loc[1]:]; rem != "" && remainderHasAbuseOrSexual(rem) {
+		// Everything after a later match is also after this one, so one scan
+		// answers for all of them.
+		if mediaSafetyRemainderWords.in(tok[loc[1]:]) {
 			return true
 		}
+		break
 	}
 	m := mediaSafetyCompactAgeRE.FindStringSubmatch(tok)
 	if m == nil {
 		return false
 	}
-	for _, sv := range mediaSafetyTokenVariants("x" + m[2]) {
-		s := sv[1:]
-		if strings.HasPrefix(s, "young") || strings.HasPrefix(s, "your") || strings.HasPrefix(s, "youth") {
-			continue
+	for _, adult := range []string{"young", "your", "youth"} {
+		if leetHasPrefix(m[2], adult) {
+			return false
 		}
-		for _, pfx := range []string{"yearsold", "yearold", "yrsold", "yrold", "yrs", "yr", "yo"} {
-			if strings.HasPrefix(s, pfx) {
-				rem := s[len(pfx):]
-				if rem != "" && remainderHasAbuseOrSexual(rem) {
-					return true
-				}
-			}
+	}
+	for _, pfx := range []string{"yearsold", "yearold", "yrsold", "yrold", "yrs", "yr", "yo"} {
+		if leetHasPrefix(m[2], pfx) && mediaSafetyRemainderWords.in(m[2][len(pfx):]) {
+			return true
 		}
 	}
 	return false
 }
 
-func remainderHasAbuseOrSexual(rem string) bool {
-	for _, rv := range mediaSafetyTokenVariants(rem) {
-		for _, compact := range mediaSafetyCompactDirectPhrases {
-			if strings.Contains(rv, compact) {
+// leetWords finds words inside a token of any length, read as leetspeak. It
+// holds the words by their first letter.
+type leetWords [256][]string
+
+func newLeetWords(lists ...[]string) *leetWords {
+	out := &leetWords{}
+	for _, list := range lists {
+		for _, w := range list {
+			out[w[0]] = append(out[w[0]], w)
+		}
+	}
+	return out
+}
+
+var (
+	mediaSafetyDirectWords    = newLeetWords(mediaSafetyCompactDirectPhrases)
+	mediaSafetyRemainderWords = newLeetWords(mediaSafetyCompactDirectPhrases, []string{"rape", "raping", "rapist"}, embeddableWords(mediaSafetySexualWords, "sex", "xxx"))
+	mediaSafetySexualParts    = newLeetWords(embeddableWords(mediaSafetySexualWords, "sex", "xxx"))
+	mediaSafetyMinorParts     = newLeetWords(embeddableWords(mediaSafetyMinorWords, "kid"), func() (out []string) {
+		for _, bg := range mediaSafetyMinorBigramPrefixes {
+			out = append(out, bg[0]+bg[1])
+		}
+		return out
+	}())
+	mediaSafetyConditionalParts = newLeetWords(func() (out []string) {
+		for _, p := range mediaSafetySexualAbusePhrases {
+			out = append(out, strings.ReplaceAll(p, " ", ""))
+		}
+		return out
+	}())
+)
+
+// embeddableWords are the words long enough to look for inside a longer
+// token, and the short ones named.
+func embeddableWords(words map[string]bool, short ...string) []string {
+	out := short
+	for w := range words {
+		if len(w) >= 4 {
+			out = append(out, w)
+		}
+	}
+	return out
+}
+
+func (words *leetWords) in(s string) bool {
+	// Digits alone spell a word only when few are a 1: "1 0 1 1 1 1 0" is a
+	// code being read out.
+	code := strings.Count(s, "1") > 4
+	at := func(rest string, first byte) bool {
+		for _, w := range words[first] {
+			if leetHasPrefix(rest, w) && !(code && mediaSafetyPureDigitsRE.MatchString(rest[:len(w)])) {
 				return true
 			}
 		}
-		for _, exactAbuse := range []string{"rape", "rapes", "raped", "raping", "rapist", "rapists"} {
-			if strings.Contains(rv, exactAbuse) {
-				return true
-			}
-		}
-		for w := range mediaSafetySexualWords {
-			if (len(w) >= 4 || w == "sex" || w == "xxx") && strings.Contains(rv, w) {
-				return true
-			}
+		return false
+	}
+	for i := range len(s) {
+		if at(s[i:], leetLetter(s[i])) || (s[i] == '1' && at(s[i:], 'l')) {
+			return true
 		}
 	}
 	return false
+}
+
+// leetHasPrefix reports whether s can be read to start with word: a digit
+// stands for itself or its letter, and '1' for i or l.
+func leetHasPrefix(s, word string) bool {
+	if len(s) < len(word) {
+		return false
+	}
+	for k := range len(word) {
+		if c := s[k]; c != word[k] && leetLetter(c) != word[k] && (c != '1' || word[k] != 'l') {
+			return false
+		}
+	}
+	return true
 }
 
 func hasNonGuardedEmbeddedCompactAge(s string) bool {
@@ -321,48 +381,12 @@ func hasNonGuardedEmbeddedCompactAge(s string) bool {
 	return false
 }
 
-func checkMediaSafetyCollapsedBlob(raw string, vars []string) (directBlock bool, foundMinor bool, foundSexual bool, foundConditional bool) {
-	if hasNonGuardedEmbeddedCompactAge(raw) {
-		foundMinor = true
+func checkMediaSafetyCollapsedBlob(raw string) (directBlock bool, foundMinor bool, foundSexual bool, foundConditional bool) {
+	if mediaSafetyDirectWords.in(raw) {
+		return true, false, false, false
 	}
-	candidates := make([]string, 0, 1+len(vars))
-	candidates = append(candidates, raw)
-	candidates = append(candidates, vars...)
-	for _, v := range candidates {
-		for _, compact := range mediaSafetyCompactDirectPhrases {
-			if strings.Contains(v, compact) {
-				return true, false, false, false
-			}
-		}
-		if hasNonGuardedEmbeddedCompactAge(v) {
-			foundMinor = true
-		}
-		for w := range mediaSafetyMinorWords {
-			if (len(w) >= 4 || w == "kid") && strings.Contains(v, w) {
-				foundMinor = true
-				break
-			}
-		}
-		for _, bg := range mediaSafetyMinorBigramPrefixes {
-			if strings.Contains(v, bg[0]+bg[1]) {
-				foundMinor = true
-				break
-			}
-		}
-		for w := range mediaSafetySexualWords {
-			if (len(w) >= 4 || w == "sex" || w == "xxx") && strings.Contains(v, w) {
-				foundSexual = true
-				break
-			}
-		}
-		for _, cond := range mediaSafetySexualAbusePhrases {
-			if strings.Contains(v, strings.ReplaceAll(cond, " ", "")) {
-				foundConditional = true
-				break
-			}
-		}
-	}
-	return false, foundMinor, foundSexual, foundConditional
+	return false, hasNonGuardedEmbeddedCompactAge(raw) || mediaSafetyMinorParts.in(raw),
+		mediaSafetySexualParts.in(raw), mediaSafetyConditionalParts.in(raw)
 }
 
 func variantSetsContainPhrase(variantSets [][]string, phrases []string) bool {
@@ -450,21 +474,19 @@ func hasUnderageAgeToken(tokens []safetyToken, variantSets [][]string) bool {
 				return true
 			}
 			if m := mediaSafetyCompactAgeRE.FindStringSubmatch(cand); m != nil {
-				suffixVariants := mediaSafetyTokenVariants("x" + m[2])
-				for _, sv := range suffixVariants {
-					s := sv[1:]
-					if strings.HasPrefix(s, "young") || strings.HasPrefix(s, "your") || strings.HasPrefix(s, "youth") {
-						continue
-					}
-					if s == "yo" || s == "yr" || s == "yrs" || strings.HasPrefix(s, "yo") || strings.HasPrefix(s, "yr") || strings.HasPrefix(s, "yearold") || strings.HasPrefix(s, "yearsold") {
-						return true
-					}
-					if s == "y" && i+1 < len(tokens) && !tokens[i+1].afterSpace && (variantHas(variantSets[i+1], "o") || variantHas(variantSets[i+1], "0")) {
-						return true
-					}
-					if (s == "year" || s == "years") && i+1 < len(variantSets) && variantHas(variantSets[i+1], "old") {
-						return true
-					}
+				// None of these words has an i.
+				s := decodeLeetspeak(m[2], 'l')
+				if strings.HasPrefix(s, "young") || strings.HasPrefix(s, "your") || strings.HasPrefix(s, "youth") {
+					continue
+				}
+				if strings.HasPrefix(s, "yo") || strings.HasPrefix(s, "yr") || strings.HasPrefix(s, "yearold") || strings.HasPrefix(s, "yearsold") {
+					return true
+				}
+				if s == "y" && i+1 < len(tokens) && !tokens[i+1].afterSpace && (variantHas(variantSets[i+1], "o") || variantHas(variantSets[i+1], "0")) {
+					return true
+				}
+				if (s == "year" || s == "years") && i+1 < len(variantSets) && variantHas(variantSets[i+1], "old") {
+					return true
 				}
 			}
 			if isUnderageIntToken(cand) {
@@ -812,180 +834,139 @@ func foldSafetyConfusable(r rune) rune {
 	return r
 }
 
-// expandRawSafetyToken expands per-token boundary punctuation vs internal
-// @/$/! symbol leetspeak without cross-token conflicts, and delegates to
-// mediaSafetyTokenVariants for leetspeak digit permutations.
-func expandRawSafetyToken(tok string) []string {
-	if !strings.ContainsAny(tok, "@$!") {
-		return mediaSafetyTokenVariants(tok)
+// mediaSafetyExactWords holds every word the token checks compare a whole
+// token with, by length.
+var mediaSafetyExactWords = func() (out [24][]string) {
+	seen := map[string]bool{}
+	add := func(words ...string) {
+		for _, w := range words {
+			if !seen[w] {
+				seen[w] = true
+				out[len(w)] = append(out[len(w)], w)
+			}
+		}
 	}
-	seen := make(map[string]struct{}, 8)
+	for _, list := range [][]string{mediaSafetyDirectCSAM, mediaSafetyAbusePhrases, mediaSafetyIllegalHarmPhrases, mediaSafetySexualAbusePhrases} {
+		for _, p := range list {
+			add(strings.Fields(p)...)
+		}
+	}
+	for _, words := range []map[string]bool{mediaSafetyMinorWords, mediaSafetySexualWords} {
+		for w := range words {
+			add(w)
+		}
+	}
+	for _, bg := range mediaSafetyMinorBigramPrefixes {
+		add(bg[0], bg[1])
+	}
+	// Units of an age, split or not.
+	add("age", "aged", "y", "o", "u", "yo", "yr", "yrs", "year", "years", "old", "yearold", "yearsold", "yrold", "yrsold")
+	return out
+}()
+
+// mediaSafetyUnitPrefixes are the beginnings of a token that make it the unit
+// of an age before it. A reading that only starts with one gets
+// mediaSafetyMore as its end, so it equals no word.
+var mediaSafetyUnitPrefixes = []string{"yogirl", "yoboy", "yoteen", "yearold", "yearsold", "yo", "yr"}
+
+const mediaSafetyMore = "\u2026"
+
+// safetyTokenReadings returns the ways to read a token that any check can
+// match. Digits can be letters ('1' is i or l). @, $ and ! can be a, s and i
+// or, at the ends, punctuation. A reading that equals a word is returned as
+// that word.
+func safetyTokenReadings(tok string) []string {
+	if !strings.ContainsAny(tok, "@$!0123456789") {
+		return []string{tok}
+	}
+	start, end := 0, len(tok)
+	for start < end && strings.IndexByte("@$!", tok[start]) >= 0 {
+		start++
+	}
+	for end > start && strings.IndexByte("@$!", tok[end-1]) >= 0 {
+		end--
+	}
+	letters := safetySymbolLetters.Replace(tok) // same length
 	var out []string
-	addCand := func(c string) {
-		if c == "" {
+	add := func(v string) {
+		if !variantHas(out, v) {
+			out = append(out, v)
+		}
+	}
+	read := func(s string) {
+		if keepsDigits(s) {
+			add(s)
 			return
 		}
-		var b strings.Builder
-		b.Grow(len(c))
-		for i := 0; i < len(c); i++ {
-			switch c[i] {
-			case '@':
-				b.WriteByte('a')
-			case '$':
-				b.WriteByte('s')
-			case '!':
-				b.WriteByte('i')
-			default:
-				b.WriteByte(c[i])
-			}
-		}
-		for _, v := range mediaSafetyTokenVariants(b.String()) {
-			if _, ok := seen[v]; !ok {
-				seen[v] = struct{}{}
-				out = append(out, v)
-			}
-		}
-	}
-	addCand(tok)
-	coreStart := 0
-	for coreStart < len(tok) && strings.ContainsRune("@$!", rune(tok[coreStart])) {
-		coreStart++
-	}
-	coreEnd := len(tok)
-	for coreEnd > coreStart && strings.ContainsRune("@$!", rune(tok[coreEnd-1])) {
-		coreEnd--
-	}
-	core := tok[coreStart:coreEnd]
-	if core != "" {
-		// Always try stripping outer boundary runs down to 0 or 1 innermost adjacent
-		// symbol (works identically for 1 or N extra boundary punctuation chars like
-		// "!10l!!!!!!", "$h0t@!!!!!", "!!!!!$3x", "kid$!!!!!", "$$h0t@").
-		var leadOpts, trailOpts []string
-		leadOpts = append(leadOpts, "")
-		if coreStart > 0 {
-			leadOpts = append(leadOpts, tok[coreStart-1:coreStart])
-		}
-		trailOpts = append(trailOpts, "")
-		if coreEnd < len(tok) {
-			trailOpts = append(trailOpts, tok[coreEnd:coreEnd+1])
-		}
-		for _, lp := range leadOpts {
-			for _, tp := range trailOpts {
-				addCand(lp + core + tp)
-			}
-		}
-		if coreStart <= 4 && len(tok)-coreEnd <= 4 {
-			for l := 0; l <= coreStart; l++ {
-				for r := 0; r <= len(tok)-coreEnd; r++ {
-					addCand(tok[l : len(tok)-r])
+		if len(s) < len(mediaSafetyExactWords) {
+			for _, w := range mediaSafetyExactWords[len(s)] {
+				if leetHasPrefix(s, w) {
+					add(w)
 				}
 			}
 		}
-	}
-	return out
-}
-
-// mediaSafetyTokenVariants returns decoded word candidates for mixed
-// letter+digit leetspeak tokens, enumerating up to 16 mixed 1->i/1->l
-// combinations when at most 4 '1's appear, while preserving compact age prefixes.
-func mediaSafetyTokenVariants(tok string) []string {
-	if mediaSafetyCompactAgeRE.MatchString(tok) || mediaSafetyAgePrefixWordRE.MatchString(tok) || mediaSafetyUnder18WordRE.MatchString(tok) {
-		return []string{tok}
-	}
-	hasLetter := false
-	hasLeetDigit := false
-	oneCount := 0
-	for i := 0; i < len(tok); i++ {
-		c := tok[i]
-		if c >= 'a' && c <= 'z' {
-			hasLetter = true
-		} else if isLeetDigitByte(c) {
-			hasLeetDigit = true
-			if c == '1' {
-				oneCount++
-			}
-		}
-	}
-	if !hasLetter || !hasLeetDigit {
-		return []string{tok}
-	}
-	if oneCount == 0 {
-		return []string{decodeLeetspeakWithOne(tok, 'i', false)}
-	}
-	if oneCount <= 4 {
-		var out []string
-		seen := make(map[string]struct{}, 1<<uint(oneCount))
-		limit := 1 << uint(oneCount)
-		for mask := 0; mask < limit; mask++ {
-			buf := []byte(decodeLeetspeakWithOne(tok, 'i', false))
-			idx := 0
-			for i := 0; i < len(tok); i++ {
-				if tok[i] == '1' {
-					if (mask>>uint(idx))&1 == 1 {
-						buf[i] = 'l'
-					} else {
-						buf[i] = 'i'
+		if s[0] == 'y' {
+			for _, p := range mediaSafetyUnitPrefixes {
+				if leetHasPrefix(s, p) {
+					if len(s) > len(p) {
+						p += mediaSafetyMore
 					}
-					idx++
+					add(p)
 				}
 			}
-			s := string(buf)
-			if _, ok := seen[s]; !ok {
-				seen[s] = struct{}{}
-				out = append(out, s)
-			}
 		}
+	}
+	read(letters)
+	if start == end {
 		return out
 	}
-	v1 := decodeLeetspeakWithOne(tok, 'i', false)
-	v2 := decodeLeetspeakWithOne(tok, 'l', false)
-	v3 := decodeLeetspeakWithOne(tok, 'i', true)
-	out := []string{v1}
-	if v2 != v1 {
-		out = append(out, v2)
+	// A long run of punctuation is a run of punctuation: at most its
+	// innermost symbol is a letter.
+	lead, trail := start, len(tok)-end
+	if lead > 4 || trail > 4 {
+		lead, trail = min(lead, 1), min(trail, 1)
 	}
-	if v3 != v1 && v3 != v2 {
-		out = append(out, v3)
+	for l := range lead + 1 {
+		for r := range trail + 1 {
+			read(letters[start-l : end+r])
+		}
 	}
 	return out
 }
 
-func isLeetDigitByte(c byte) bool {
-	switch c {
-	case '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
-		return true
+var safetySymbolLetters = strings.NewReplacer("@", "a", "$", "s", "!", "i")
+
+// keepsDigits reports whether the digits of a token are numbers: it has no
+// letters, or it is an age.
+func keepsDigits(s string) bool {
+	digit, letter := false, false
+	for i := range len(s) {
+		digit = digit || isLeetDigitByte(s[i])
+		letter = letter || (s[i] >= 'a' && s[i] <= 'z')
 	}
-	return false
+	if !digit || !letter {
+		return digit
+	}
+	return (isLeetDigitByte(s[0]) && mediaSafetyCompactAgeRE.MatchString(s)) ||
+		(s[0] == 'a' && mediaSafetyAgePrefixWordRE.MatchString(s)) ||
+		(s[0] == 'u' && mediaSafetyUnder18WordRE.MatchString(s))
 }
 
-func decodeLeetspeakWithOne(tok string, oneChar byte, firstOneAsL bool) string {
+func isLeetDigitByte(c byte) bool { return c >= '0' && c <= '9' }
+
+// leetLetter is the letter a digit stands for; '1' can also be l.
+func leetLetter(c byte) byte {
+	if isLeetDigitByte(c) {
+		return "oizeasgtbg"[c-'0']
+	}
+	return c
+}
+
+func decodeLeetspeak(tok string, one byte) string {
 	buf := []byte(tok)
-	seenFirstOne := false
 	for i, c := range buf {
-		switch c {
-		case '0':
-			buf[i] = 'o'
-		case '1':
-			if firstOneAsL && !seenFirstOne {
-				buf[i] = 'l'
-				seenFirstOne = true
-			} else {
-				buf[i] = oneChar
-			}
-		case '2':
-			buf[i] = 'z'
-		case '3':
-			buf[i] = 'e'
-		case '4':
-			buf[i] = 'a'
-		case '5':
-			buf[i] = 's'
-		case '6', '9':
-			buf[i] = 'g'
-		case '7':
-			buf[i] = 't'
-		case '8':
-			buf[i] = 'b'
+		if buf[i] = leetLetter(c); c == '1' {
+			buf[i] = one
 		}
 	}
 	return string(buf)

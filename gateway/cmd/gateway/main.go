@@ -436,7 +436,11 @@ func main() {
 					if rtr != nil {
 						drainCtx, drainCancel := context.WithTimeout(context.Background(), postHTTPDrain)
 						var drainWG sync.WaitGroup
-						drainWG.Add(2)
+						drainWG.Add(3)
+						go func() {
+							defer drainWG.Done()
+							rtr.DrainRealtimeSessions(drainCtx)
+						}()
 						go func() {
 							defer drainWG.Done()
 							rtr.DrainDemandTelemetry(drainCtx)
@@ -674,7 +678,11 @@ func main() {
 	drainHTTPServer(httpServer, opts.ShutdownDrain)
 	postDrainCtx, postDrainCancel := context.WithTimeout(context.Background(), postHTTPDrain)
 	var postDrainWG sync.WaitGroup
-	postDrainWG.Add(2)
+	postDrainWG.Add(3)
+	go func() {
+		defer postDrainWG.Done()
+		gatewayRouter.DrainRealtimeSessions(postDrainCtx)
+	}()
 	go func() {
 		defer postDrainWG.Done()
 		gatewayRouter.DrainDemandTelemetry(postDrainCtx)

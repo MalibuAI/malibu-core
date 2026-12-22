@@ -224,6 +224,11 @@ type Server struct {
 	videoDownloads         imageJobLimiter
 	imageJobs              imageJobLimiter
 	imageDrain             imageDrainState
+	audioJobs              imageJobLimiter
+	realtimeJobs           imageJobLimiter
+	realtimeMu             sync.Mutex
+	realtimeSessions       map[*realtimeSession]struct{}
+	audioStrikes           audioStrikeList
 	fundingStateMu         [64]sync.Mutex
 	fundingCacheMu         [64]sync.Mutex
 	fundingGen             [64]atomic.Uint64
@@ -610,6 +615,10 @@ func (s *Server) Handler() http.Handler {
 	// SPEC-006 §5.12 routed image generation, billed per image (SPEC-005 §2.1e).
 	mux.Handle("/v1/images/generations", s.withCORS(http.MethodPost, http.HandlerFunc(s.handleImageGenerations)))
 	mux.Handle("/v1/images/edits", s.withCORS(http.MethodPost, http.HandlerFunc(s.handleImageEdits)))
+	// SPEC-006-R041 routed voice, billed per character or second.
+	mux.Handle("/v1/audio/speech", s.withCORS(http.MethodPost, http.HandlerFunc(s.handleAudioSpeech)))
+	mux.Handle("/v1/audio/transcriptions", s.withCORS(http.MethodPost, http.HandlerFunc(s.handleAudioTranscriptions)))
+	mux.HandleFunc("/v1/realtime", s.handleRealtime)
 	mux.Handle("/v1/media/charges", s.withCORS(http.MethodGet, http.HandlerFunc(s.handleMediaCharges)))
 	mux.Handle("/v1/videos", s.withCORSMethods([]string{http.MethodGet, http.MethodPost}, http.HandlerFunc(s.handleVideos)))
 	// Start frames for the video upstream: unauthenticated capability URLs,
@@ -1450,7 +1459,7 @@ func publishPublicModelIDsWithPolicy(body map[string]any, disclosure *tier1Discl
 		}
 		// Routed media entries keep their configured id: the image and video
 		// handlers match configured ids and aliases only.
-		if mod, _ := entry["modality"].(string); mod == "image" || mod == "video" {
+		if mod, _ := entry["modality"].(string); isMediaModality(mod) {
 			pubID = ""
 		}
 		proposed := oldID
@@ -1623,7 +1632,7 @@ func normalizeModelsResponse(body map[string]any) {
 				}
 			}
 			// Chat-only default: image and video entries take no tools.
-			if mod, _ := entry["modality"].(string); mod != "image" && mod != "video" {
+			if mod, _ := entry["modality"].(string); !isMediaModality(mod) {
 				if tc, exists := caps["tool_choice"]; !exists || tc == nil {
 					caps["tool_choice"] = []any{}
 				}
@@ -3384,6 +3393,9 @@ var gatewayRetryableByCode = map[string]bool{
 	"media_billing_unavailable": true,
 	"image_upstream_error":      true,
 	"image_upstream_timeout":    true,
+	// SPEC-006-R041 voice: the provider failed; the job was refunded.
+	"audio_upstream_error":   true,
+	"audio_upstream_timeout": true,
 	// SPEC-006-R033 video jobs: the job store or the video provider was
 	// briefly unavailable (a refused create was refunded).
 	"video_store_unavailable": true,
@@ -3451,6 +3463,7 @@ var gatewayPermanentCodes = map[string]bool{
 	"seller_key_not_for_inference": true, "seller_fresh_signin_required": true, "seller_terms_ack_required": true,
 	"seller_credit_convert_requires_console_account": true, "seller_credit_convert_minimum_not_met": true, "seller_credit_convert_idempotency_conflict": true,
 	// SPEC-006 §5.12 image generation refusals that a retry cannot change.
+	"audio_model_not_found": true, "audio_request_rejected": true, "websocket_required": true,
 	"image_model_not_found": true, "image_edits_unsupported": true, "image_url_delivery_unsupported": true,
 	"image_request_rejected": true, "media_model_unpriced": true, "media_billing_unsupported": true,
 	"crypto_funding_required": true, "content_policy_violation": true,

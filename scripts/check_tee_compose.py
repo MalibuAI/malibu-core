@@ -2398,6 +2398,12 @@ def check_prod(
                 "docker-compose.prod.yaml: router_backend.image_max_concurrency must be an int in "
                 f"[{PROD_IMAGE_MAX_CONCURRENCY_MIN}, {IMAGE_MAX_CONCURRENCY_LIMIT}]"
             )
+        # The voice caps are optional (the gateway has defaults) but, when
+        # set, must stay inside what the gateway accepts at startup.
+        for cap, most in (("audio_max_concurrency", 16), ("realtime_max_sessions", 128)):
+            val = rb_cfg.get(cap) if isinstance(rb_cfg, dict) else None
+            if val is not None and (type(val) is not int or not 1 <= val <= most):
+                errors.append(f"docker-compose.prod.yaml: router_backend.{cap} must be an int in [1, {most}]")
     sealed_only = _dig(gw_cfg, ("features", "ehbp", "tee_sealed_only")) if isinstance(gw_cfg, dict) else None
     if attested:
         errors += check_prod_attested(services, prod_compose_text, sealed_only,

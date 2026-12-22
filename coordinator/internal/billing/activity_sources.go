@@ -271,7 +271,10 @@ SELECT c.charge_id, h.created_at, c.charged_at, c.request_id, c.model, h.key_id,
        c.funding, c.gross_credits, c.outcome
   FROM media_billing_charges c
   CROSS JOIN media_holds h ON h.hold_id = c.hold_id AND h.account_id = c.account_id
- WHERE c.account_id = ? AND c.charge_id >= ? AND h.created_at >= ?`)
+ WHERE c.account_id = ? AND c.charge_id >= ? AND h.created_at >= ?
+   AND NOT (c.kind = 'realtime' AND c.outcome = 'cancelled')`)
+	// A cancelled realtime segment is time held ahead and never used, not a
+	// job of the buyer's.
 	args := []any{accountID, low, sinceText(q.Since)}
 	if q.Before > 0 {
 		sb.WriteString(` AND c.charge_id < ?`)

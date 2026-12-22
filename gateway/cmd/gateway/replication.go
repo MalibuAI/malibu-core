@@ -57,8 +57,10 @@ const (
 	defaultReplicationInterval = 30 * time.Second
 	minReplicationInterval     = 5 * time.Second
 	maxReplicationInterval     = time.Hour
-	// primaryWALAutoCheckpointPages (~16 MiB at 4 KiB pages) keeps enough WAL
-	// history for incremental WAL-frame page tracking under steady write load.
+	// primaryWALAutoCheckpointPages (~16 MiB at 4 KiB pages) keeps a WAL
+	// generation much longer than what is written between two reads of the
+	// source's WAL tracking (replica.walTracker), also at SQLite's default of
+	// 1000 on a write connection that was replaced.
 	primaryWALAutoCheckpointPages = 4000
 	// replicaPassTimeout bounds one pass (a first seed of a large database
 	// included). A pass is one write transaction: one that runs out rolls

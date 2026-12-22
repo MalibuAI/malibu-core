@@ -1,11 +1,14 @@
 package replica
 
 import (
+	"bufio"
 	"encoding/binary"
 	"io"
 	"os"
 	"sort"
+	"sync"
 	"syscall"
+	"time"
 )
 
 const (
@@ -262,120 +265,275 @@ func readWALAnchorFromOpts(walPath string, prev walAnchor, wantPageSize int, lag
 	}
 }
 
-// scanWALDelta returns the sorted unique page numbers committed to walPath
-// after anchor `from`, plus the new anchor at the last verified commit frame.
-// Any salt change, checkpoint reset, anchor mismatch, checksum error, frame
-// limit overflow, or concurrent header change returns ok=false so the caller
-// falls back to a full manifest hash.
-func scanWALDelta(walPath string, from walAnchor) ([]int, walAnchor, bool) {
-	if !from.valid {
-		return nil, walAnchor{}, false
+// scanWALDelta returns the unique page numbers committed to walPath after
+// anchor `from`, the anchor at the last verified commit, and a safe anchor one
+// commit earlier (see readSafeWALAnchorFrom). It follows one WAL restart after
+// `from`; see scanWALDeltaOnce for why that cannot miss a page. Anything it
+// cannot prove complete returns ok=false, so the caller falls back to a full
+// manifest hash.
+func scanWALDelta(walPath string, from walAnchor) (dirty []int, last, safe walAnchor, ok bool) {
+	// A restart while scanning shows as a changed header or a short read: scan
+	// again, now across it.
+	for attempt := 0; from.valid && attempt < 3; attempt++ {
+		if dirty, last, safe, ok = scanWALDeltaOnce(walPath, from); ok {
+			return dirty, last, safe, true
+		}
 	}
+	return nil, walAnchor{}, walAnchor{}, false
+}
+
+// scanWALDeltaOnce is one attempt of scanWALDelta.
+//
+// A restart (wal.c: walRestartHdr) adds one to salt1, picks a new salt2 and
+// writes the next generation over the file from its first frame on, in order.
+// So while the header is exactly one restart past `from`, and the anchor's own
+// frame is still in place after the scan, nothing at or beyond that frame was
+// overwritten: the rest of the old generation is still in the file and is read
+// first. The restart happened after its last commit, so that rest is complete.
+// Two restarts, an overwritten anchor frame, or a file cut short
+// (journal_size_limit, TRUNCATE) inside that rest are refused.
+func scanWALDeltaOnce(walPath string, from walAnchor) (dirty []int, last, safe walAnchor, ok bool) {
+	fail := func() ([]int, walAnchor, walAnchor, bool) { return nil, walAnchor{}, walAnchor{}, false }
 	f, fileSize, ok := openWALRegular(walPath)
 	if !ok {
-		return nil, walAnchor{}, false
+		return fail()
 	}
 	defer f.Close()
-	if fileSize < walHeaderSize {
-		return nil, walAnchor{}, false
-	}
 	raw, ok := readWALHeaderAt0(f)
-	if !ok || raw != from.rawHeader {
-		return nil, walAnchor{}, false
+	if !ok {
+		return fail()
 	}
 	h, ok := parseWALHeader(raw)
-	if !ok || h.bigEndian != from.bigEndian || h.pageSize != from.pageSize ||
-		h.checkpointSeq != from.checkpointSeq || h.salt1 != from.salt1 || h.salt2 != from.salt2 {
-		return nil, walAnchor{}, false
+	if !ok || h.bigEndian != from.bigEndian || h.pageSize != from.pageSize {
+		return fail()
 	}
-	frameSize := int64(walFrameHeaderSize + h.pageSize)
-	totalFrames64 := (fileSize - walHeaderSize) / frameSize
-	if totalFrames64 < int64(from.frameCount) || totalFrames64 > maxWALScanFrames {
-		return nil, walAnchor{}, false
+	restarted := raw != from.rawHeader
+	if restarted && (h.salt1 != from.salt1+1 || from.frameCount == 0) {
+		return fail()
 	}
-	totalFrames := int(totalFrames64)
-	if int64(totalFrames-from.frameCount)*frameSize > maxWALScanBytes {
-		return nil, walAnchor{}, false
-	}
-	var fhdr [walFrameHeaderSize]byte
-	if from.frameCount > 0 {
-		off := int64(walHeaderSize) + int64(from.frameCount-1)*frameSize
-		n, err := f.ReadAt(fhdr[:], off)
-		if err != nil || n != walFrameHeaderSize {
-			return nil, walAnchor{}, false
-		}
-		if binary.BigEndian.Uint32(fhdr[8:12]) != from.salt1 ||
-			binary.BigEndian.Uint32(fhdr[12:16]) != from.salt2 ||
-			binary.BigEndian.Uint32(fhdr[16:20]) != from.cksum0 ||
-			binary.BigEndian.Uint32(fhdr[20:24]) != from.cksum1 {
-			return nil, walAnchor{}, false
-		}
-	}
-	startOff := int64(walHeaderSize) + int64(from.frameCount)*frameSize
-	if _, err := f.Seek(startOff, io.SeekStart); err != nil {
-		return nil, walAnchor{}, false
-	}
-
-	data := make([]byte, h.pageSize)
-	s0, s1 := from.cksum0, from.cksum1
-	lastCommitCount := from.frameCount
-	lastCommit0, lastCommit1 := from.cksum0, from.cksum1
 	dirtySet := make(map[int]struct{})
-	var pending []int
-
-	for idx := from.frameCount; idx < totalFrames; idx++ {
-		if _, err := io.ReadFull(f, fhdr[:]); err != nil {
-			break
+	last, safe, ok = scanWALFrames(f, fileSize, from, restarted, dirtySet)
+	if !ok || !walAnchorInPlace(f, from) {
+		return fail()
+	}
+	if restarted {
+		// The old generation's last commit was visible to readers before the
+		// restart, so the new generation's start is a safe anchor.
+		start := walAnchor{
+			valid: true, bigEndian: h.bigEndian, pageSize: h.pageSize, checkpointSeq: h.checkpointSeq,
+			salt1: h.salt1, salt2: h.salt2, cksum0: h.cksum0, cksum1: h.cksum1, rawHeader: raw,
 		}
-		if _, err := io.ReadFull(f, data); err != nil {
-			break
-		}
-		salt1 := binary.BigEndian.Uint32(fhdr[8:12])
-		salt2 := binary.BigEndian.Uint32(fhdr[12:16])
-		if salt1 != h.salt1 || salt2 != h.salt2 {
-			break
-		}
-		want0 := binary.BigEndian.Uint32(fhdr[16:20])
-		want1 := binary.BigEndian.Uint32(fhdr[20:24])
-		s0, s1 = walChecksum(h.bigEndian, fhdr[0:8], s0, s1)
-		s0, s1 = walChecksum(h.bigEndian, data, s0, s1)
-		if s0 != want0 || s1 != want1 {
-			break
-		}
-		pgno := binary.BigEndian.Uint32(fhdr[0:4])
-		if pgno == 0 || pgno > MaxPageCount {
-			break
-		}
-		pending = append(pending, int(pgno))
-		if dbSize := binary.BigEndian.Uint32(fhdr[4:8]); dbSize > 0 {
-			for _, p := range pending {
-				dirtySet[p] = struct{}{}
-			}
-			pending = pending[:0]
-			lastCommitCount = idx + 1
-			lastCommit0, lastCommit1 = s0, s1
+		if last, safe, ok = scanWALFrames(f, fileSize, start, false, dirtySet); !ok {
+			return fail()
 		}
 	}
-
-	rawAfter, ok := readWALHeaderAt0(f)
-	if !ok || rawAfter != raw {
-		return nil, walAnchor{}, false
+	if rawAfter, ok := readWALHeaderAt0(f); !ok || rawAfter != raw {
+		return fail()
 	}
-	dirty := make([]int, 0, len(dirtySet))
+	dirty = make([]int, 0, len(dirtySet))
 	for p := range dirtySet {
 		dirty = append(dirty, p)
 	}
 	sort.Ints(dirty)
-	return dirty, walAnchor{
-		valid:         true,
-		bigEndian:     h.bigEndian,
-		pageSize:      h.pageSize,
-		checkpointSeq: h.checkpointSeq,
-		salt1:         h.salt1,
-		salt2:         h.salt2,
-		frameCount:    lastCommitCount,
-		cksum0:        lastCommit0,
-		cksum1:        lastCommit1,
-		rawHeader:     raw,
-	}, true
+	return dirty, last, safe, true
+}
+
+// walAnchorInPlace reports whether the anchor's own frame is still in the file.
+func walAnchorInPlace(f *os.File, a walAnchor) bool {
+	if a.frameCount == 0 {
+		return true
+	}
+	var fhdr [walFrameHeaderSize]byte
+	off := int64(walHeaderSize) + int64(a.frameCount-1)*int64(walFrameHeaderSize+a.pageSize)
+	n, err := f.ReadAt(fhdr[:], off)
+	return err == nil && n == walFrameHeaderSize &&
+		binary.BigEndian.Uint32(fhdr[8:12]) == a.salt1 &&
+		binary.BigEndian.Uint32(fhdr[12:16]) == a.salt2 &&
+		binary.BigEndian.Uint32(fhdr[16:20]) == a.cksum0 &&
+		binary.BigEndian.Uint32(fhdr[20:24]) == a.cksum1
+}
+
+// scanWALFrames adds to dirty the pages of every commit of from's generation
+// after `from`, and returns the anchors of the last commit and the one before
+// it. It stops at the end of the file or at a frame that is not the
+// generation's next one. A partial last frame is one being written (not
+// committed yet), but in an ended generation it means the file was cut: ok is
+// false, as it is for a failed read and past maxWALScanBytes.
+func scanWALFrames(f *os.File, fileSize int64, from walAnchor, ended bool, dirty map[int]struct{}) (last, safe walAnchor, ok bool) {
+	frameSize := int64(walFrameHeaderSize + from.pageSize)
+	off := int64(walHeaderSize) + int64(from.frameCount)*frameSize
+	last, safe = from, from
+	if fileSize < off {
+		return last, safe, false
+	}
+	limit := off + maxWALScanBytes
+	r := bufio.NewReaderSize(io.NewSectionReader(f, off, fileSize-off), 256<<10)
+	buf := make([]byte, frameSize)
+	s0, s1 := from.cksum0, from.cksum1
+	var pending []int
+	for n := from.frameCount + 1; ; n++ {
+		if off+frameSize > fileSize {
+			return last, safe, off == fileSize || !ended
+		}
+		if off+frameSize > limit {
+			return last, safe, false
+		}
+		if _, err := io.ReadFull(r, buf); err != nil {
+			return last, safe, false
+		}
+		off += frameSize
+		fhdr, data := buf[:walFrameHeaderSize], buf[walFrameHeaderSize:]
+		if binary.BigEndian.Uint32(fhdr[8:12]) != from.salt1 || binary.BigEndian.Uint32(fhdr[12:16]) != from.salt2 {
+			return last, safe, true
+		}
+		s0, s1 = walChecksum(from.bigEndian, fhdr[0:8], s0, s1)
+		s0, s1 = walChecksum(from.bigEndian, data, s0, s1)
+		if s0 != binary.BigEndian.Uint32(fhdr[16:20]) || s1 != binary.BigEndian.Uint32(fhdr[20:24]) {
+			return last, safe, true
+		}
+		pgno := binary.BigEndian.Uint32(fhdr[0:4])
+		if pgno == 0 || pgno > MaxPageCount {
+			return last, safe, false
+		}
+		pending = append(pending, int(pgno))
+		if binary.BigEndian.Uint32(fhdr[4:8]) > 0 { // a commit
+			for _, p := range pending {
+				dirty[p] = struct{}{}
+			}
+			pending = pending[:0]
+			safe = last
+			last.frameCount, last.cksum0, last.cksum1 = n, s0, s1
+		}
+	}
+}
+
+// walSampleInterval is how often a source reads new WAL frames between passes.
+// Tracking is lost only when the writer fills a whole WAL generation within
+// one interval.
+const walSampleInterval = 2 * time.Second
+
+// walTracker collects the pages committed since the source's cached manifest,
+// so a delta survives WAL restarts between two passes. It only reads the WAL
+// file: it takes no SQLite lock and no database connection, and never delays a
+// checkpoint.
+type walTracker struct {
+	path string
+
+	mu  sync.Mutex
+	pos walAnchor // safe: every commit up to it is visible to a new snapshot
+	// dirty holds every page committed after the cached manifest's snapshot
+	// (when covers), next every page committed after the running pass's mark.
+	dirty, next map[int]struct{}
+	covers      bool
+	stop        chan struct{} // of the running sampler, nil when there is none
+}
+
+// tracking reports whether the pages changed since the cached manifest are known.
+func (t *walTracker) tracking() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.covers
+}
+
+// mark is called strictly before a pass opens its snapshot: whatever commits
+// after it, and the last commit before it (which may not be visible yet), is
+// kept for the pass after this one.
+func (t *walTracker) mark(wantPageSize int) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if !t.advance() || (wantPageSize > 0 && t.pos.pageSize != wantPageSize) {
+		t.drop()
+		t.pos = readSafeWALAnchorFrom(t.path, walAnchor{}, wantPageSize)
+	}
+	t.next = make(map[int]struct{})
+}
+
+// changed returns the pages changed since the cached manifest, up to at least
+// the snapshot the caller holds open.
+func (t *walTracker) changed() ([]int, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if !t.covers || !t.advance() {
+		return nil, false
+	}
+	out := make([]int, 0, len(t.dirty))
+	for p := range t.dirty {
+		out = append(out, p)
+	}
+	return out, true
+}
+
+// commit makes the running pass's snapshot the cached manifest and keeps
+// sampling from it.
+func (t *walTracker) commit(pageSize int) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if !t.pos.valid || t.pos.pageSize != pageSize || t.next == nil {
+		t.drop()
+		return
+	}
+	t.dirty, t.next, t.covers = t.next, nil, true
+	if t.stop == nil {
+		t.stop = make(chan struct{})
+		go t.sample(t.stop)
+	}
+}
+
+// abort ends a pass that did not replace the cached manifest.
+func (t *walTracker) abort() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.next = nil
+}
+
+func (t *walTracker) close() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.drop()
+}
+
+// drop forgets everything and ends the sampler. t.mu is held.
+func (t *walTracker) drop() {
+	if t.stop != nil {
+		close(t.stop)
+	}
+	t.pos, t.dirty, t.next, t.covers, t.stop = walAnchor{}, nil, nil, false, nil
+}
+
+// advance reads the WAL from pos on. If it cannot prove that it saw every
+// commit, it drops the tracking. t.mu is held.
+func (t *walTracker) advance() bool {
+	pages, _, safe, ok := scanWALDelta(t.path, t.pos)
+	if !ok || len(t.dirty)+len(pages) > maxDeltaPages {
+		t.drop()
+		return false
+	}
+	t.pos = safe
+	for _, p := range pages {
+		if t.covers {
+			t.dirty[p] = struct{}{}
+		}
+		if t.next != nil {
+			t.next[p] = struct{}{}
+		}
+	}
+	return true
+}
+
+func (t *walTracker) sample(stop chan struct{}) {
+	tick := time.NewTicker(walSampleInterval)
+	defer tick.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-tick.C:
+		}
+		t.mu.Lock()
+		if t.stop != stop || !t.advance() {
+			t.mu.Unlock()
+			return
+		}
+		t.mu.Unlock()
+	}
 }

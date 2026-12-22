@@ -2,7 +2,9 @@ package replica
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"math/rand"
 	"os"
 	"path/filepath"
 	"testing"
@@ -40,7 +42,7 @@ func TestWALAnchorAndDeltaSingleUpdate(t *testing.T) {
 	if _, err := db.Exec(`UPDATE t SET v = randomblob(500) WHERE id = 100`); err != nil {
 		t.Fatal(err)
 	}
-	dirty, a1, ok := scanWALDelta(walPath, a0)
+	dirty, a1, _, ok := scanWALDelta(walPath, a0)
 	if !ok {
 		t.Fatal("scanWALDelta returned ok=false after single update")
 	}
@@ -51,7 +53,7 @@ func TestWALAnchorAndDeltaSingleUpdate(t *testing.T) {
 		t.Fatalf("expected 1..5 dirty pages for single-row update, got %v", dirty)
 	}
 	// No new writes: delta should be empty and still ok.
-	dirty2, a2, ok := scanWALDelta(walPath, a1)
+	dirty2, a2, _, ok := scanWALDelta(walPath, a1)
 	if !ok || len(dirty2) != 0 || a2.frameCount != a1.frameCount {
 		t.Fatalf("expected empty no-op delta, got ok=%v dirty=%v anchor=%+v", ok, dirty2, a2)
 	}
@@ -74,7 +76,7 @@ func TestWALDeltaIgnoresRollbackAndCatchesOverwrite(t *testing.T) {
 	if err := tx.Rollback(); err != nil {
 		t.Fatal(err)
 	}
-	dirty, a1, ok := scanWALDelta(walPath, a0)
+	dirty, a1, _, ok := scanWALDelta(walPath, a0)
 	if !ok {
 		t.Fatal("scanWALDelta failed after rollback")
 	}
@@ -84,7 +86,7 @@ func TestWALDeltaIgnoresRollbackAndCatchesOverwrite(t *testing.T) {
 	if _, err := db.Exec(`UPDATE t SET v = randomblob(500) WHERE id = 180`); err != nil {
 		t.Fatal(err)
 	}
-	dirty, a2, ok := scanWALDelta(walPath, a1)
+	dirty, a2, _, ok := scanWALDelta(walPath, a1)
 	if !ok || len(dirty) == 0 || a2.frameCount <= a1.frameCount {
 		t.Fatalf("subsequent commit after rollback must be detected: ok=%v dirty=%v a1=%d a2=%d", ok, dirty, a1.frameCount, a2.frameCount)
 	}
@@ -120,19 +122,19 @@ func TestWALDeltaCheckpoints(t *testing.T) {
 		_ = rtx.Rollback()
 		t.Fatal(err)
 	}
-	dirty, a1, ok := scanWALDelta(walPath, a0)
+	dirty, a1, _, ok := scanWALDelta(walPath, a0)
 	_ = rtx.Rollback()
 	if !ok || len(dirty) == 0 {
 		t.Fatalf("PASSIVE checkpoint with pinned reader should keep anchor valid: ok=%v dirty=%v", ok, dirty)
 	}
-	// TRUNCATE / RESTART resets the WAL; delta must return ok=false.
+	// TRUNCATE drops the frames after the anchor; delta must return ok=false.
 	if _, err := db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.Exec(`UPDATE t SET v = randomblob(500) WHERE id = 43`); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, ok := scanWALDelta(walPath, a1); ok {
+	if _, _, _, ok := scanWALDelta(walPath, a1); ok {
 		t.Fatal("expected ok=false after TRUNCATE checkpoint")
 	}
 }
@@ -161,7 +163,7 @@ func TestWALRejectsCorruptTruncatedAndSymlink(t *testing.T) {
 	if err := os.WriteFile(corruptPath, corrupt, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	dirty, _, ok := scanWALDelta(corruptPath, a0)
+	dirty, _, _, ok := scanWALDelta(corruptPath, a0)
 	if ok && len(dirty) != 0 {
 		t.Fatalf("corrupted frame must not be reported as committed dirty page: %v", dirty)
 	}
@@ -170,7 +172,7 @@ func TestWALRejectsCorruptTruncatedAndSymlink(t *testing.T) {
 	if err := os.WriteFile(truncPath, raw[:len(raw)-10], 0o600); err != nil {
 		t.Fatal(err)
 	}
-	dirty, _, ok = scanWALDelta(truncPath, a0)
+	dirty, _, _, ok = scanWALDelta(truncPath, a0)
 	if ok && len(dirty) != 0 {
 		t.Fatalf("truncated frame must not be reported as committed dirty page: %v", dirty)
 	}
@@ -182,7 +184,7 @@ func TestWALRejectsCorruptTruncatedAndSymlink(t *testing.T) {
 	if a := readWALAnchor(linkPath, 4096); a.valid {
 		t.Fatal("readWALAnchor accepted symlink WAL")
 	}
-	if _, _, ok := scanWALDelta(linkPath, a0); ok {
+	if _, _, _, ok := scanWALDelta(linkPath, a0); ok {
 		t.Fatal("scanWALDelta accepted symlink WAL")
 	}
 	// Wrong expected page size must be rejected.
@@ -219,7 +221,7 @@ func TestReadSafeWALAnchorLagsOneCommit(t *testing.T) {
 	if !safe.valid || safe.frameCount != afterT1.frameCount || safe.frameCount >= afterT2.frameCount {
 		t.Fatalf("expected safe anchor at T1 (%d), got %+v (T2=%d)", afterT1.frameCount, safe, afterT2.frameCount)
 	}
-	dirty, _, ok := scanWALDelta(walPath, safe)
+	dirty, _, _, ok := scanWALDelta(walPath, safe)
 	if !ok || len(dirty) == 0 {
 		t.Fatalf("expected scanWALDelta from safe anchor to return T2 dirty pages: ok=%v dirty=%v", ok, dirty)
 	}
@@ -241,5 +243,156 @@ func TestReadSafeWALAnchorLagsOneCommit(t *testing.T) {
 	safe2 := readSafeWALAnchorFrom(walPath, safe, 4096)
 	if !safe2.valid || safe2.frameCount != afterT2.frameCount || safe2.frameCount >= afterT3.frameCount {
 		t.Fatalf("expected safe2 at T2 (%d), got %+v (T1=%d, T3=%d)", afterT2.frameCount, safe2, safe.frameCount, afterT3.frameCount)
+	}
+}
+
+// commitPages runs one write and returns the pages its commit changed,
+// computed from the database content, not from the WAL.
+func commitPages(t *testing.T, db *sql.DB, prev map[int][32]byte, query string, args ...any) map[int]struct{} {
+	t.Helper()
+	if _, err := db.Exec(query, args...); err != nil {
+		t.Fatal(err)
+	}
+	changed := make(map[int]struct{})
+	rows, err := db.Query(`SELECT pgno, data FROM sqlite_dbpage`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var pg int
+		var data []byte
+		if err := rows.Scan(&pg, &data); err != nil {
+			t.Fatal(err)
+		}
+		if h := sha256.Sum256(data); prev[pg] != h {
+			prev[pg] = h
+			changed[pg] = struct{}{}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	return changed
+}
+
+// TestWALDeltaNeverMissesAPageAcrossRestarts writes at random through many WAL
+// restarts and samples at random. Every sample must either report every page
+// changed since the previous one or refuse.
+func TestWALDeltaNeverMissesAPageAcrossRestarts(t *testing.T) {
+	db, p := openWALTestDB(t)
+	walPath := p + "-wal"
+	rng := rand.New(rand.NewSource(1))
+	if _, err := db.Exec(`PRAGMA wal_autocheckpoint = 40`); err != nil {
+		t.Fatal(err)
+	}
+	pages := make(map[int][32]byte)
+	commitPages(t, db, pages, `UPDATE t SET v = randomblob(500) WHERE id = 1`)
+	pos := readSafeWALAnchorFrom(walPath, walAnchor{}, 4096)
+	want := make(map[int]struct{})
+	var crossed, refused int
+	for i := 0; i < 1500; i++ {
+		// Now and then a burst longer than a whole WAL generation.
+		span := 1
+		if rng.Intn(40) == 0 {
+			span = 200
+		}
+		id := 1 + rng.Intn(200)
+		for pg := range commitPages(t, db, pages, `UPDATE t SET v = randomblob(500) WHERE id BETWEEN ? AND ?`, id, id+span-1) {
+			want[pg] = struct{}{}
+		}
+		if rng.Intn(12) != 0 {
+			continue
+		}
+		dirty, _, safe, ok := scanWALDelta(walPath, pos)
+		if !ok {
+			refused++
+			pos = readSafeWALAnchorFrom(walPath, walAnchor{}, 4096)
+			clear(want)
+			continue
+		}
+		got := make(map[int]struct{}, len(dirty))
+		for _, pg := range dirty {
+			got[pg] = struct{}{}
+		}
+		for pg := range want {
+			if _, ok := got[pg]; !ok {
+				t.Fatalf("step %d: page %d changed but was not reported (restarted=%v)", i, pg, safe.salt1 != pos.salt1)
+			}
+		}
+		if safe.salt1 != pos.salt1 {
+			crossed++
+		}
+		pos = safe
+		clear(want)
+	}
+	t.Logf("samples across a restart: %d, refused: %d", crossed, refused)
+	if crossed < 10 || refused == 0 {
+		t.Fatalf("want both outcomes exercised, got crossed=%d refused=%d", crossed, refused)
+	}
+}
+
+// restartWAL checkpoints the whole WAL, so the next commit restarts it.
+func restartWAL(t *testing.T, db *sql.DB) {
+	t.Helper()
+	var busy, frames, done int
+	if err := db.QueryRow(`PRAGMA wal_checkpoint(PASSIVE)`).Scan(&busy, &frames, &done); err != nil || busy != 0 || frames != done {
+		t.Fatalf("checkpoint: busy=%d frames=%d done=%d err=%v", busy, frames, done, err)
+	}
+}
+
+func TestWALDeltaRefusesWhatItCannotProve(t *testing.T) {
+	update := func(t *testing.T, db *sql.DB, id int) {
+		t.Helper()
+		if _, err := db.Exec(`UPDATE t SET v = randomblob(500) WHERE id = ?`, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		name string
+		run  func(t *testing.T, db *sql.DB, walPath string)
+		ok   bool
+	}{
+		{"one restart", func(t *testing.T, db *sql.DB, _ string) {
+			restartWAL(t, db)
+			update(t, db, 20)
+		}, true},
+		{"two restarts", func(t *testing.T, db *sql.DB, _ string) {
+			restartWAL(t, db)
+			update(t, db, 20)
+			restartWAL(t, db)
+			update(t, db, 30)
+		}, false},
+		{"anchor frame overwritten", func(t *testing.T, db *sql.DB, _ string) {
+			restartWAL(t, db)
+			for i := 0; i < 600; i++ {
+				update(t, db, 1+i%200)
+			}
+		}, false},
+		{"old generation cut mid-frame", func(t *testing.T, db *sql.DB, walPath string) {
+			restartWAL(t, db)
+			update(t, db, 20)
+			fi, err := os.Stat(walPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Truncate(walPath, fi.Size()-100); err != nil {
+				t.Fatal(err)
+			}
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db, p := openWALTestDB(t)
+			from := readSafeWALAnchorFrom(p+"-wal", walAnchor{}, 4096)
+			update(t, db, 10) // after the anchor, before the restart
+			tc.run(t, db, p+"-wal")
+			dirty, _, safe, ok := scanWALDelta(p+"-wal", from)
+			if ok != tc.ok {
+				t.Fatalf("ok = %v, want %v", ok, tc.ok)
+			}
+			if ok && (safe.salt1 != from.salt1+1 || len(dirty) == 0) {
+				t.Fatalf("did not follow the restart: %d dirty, salt1 %d -> %d", len(dirty), from.salt1, safe.salt1)
+			}
+		})
 	}
 }

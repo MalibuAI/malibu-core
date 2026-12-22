@@ -166,15 +166,20 @@ var ErrCoolingDown = errors.New("replica: source is resting between full hashes"
 
 // HashRest bounds the source's hashing load: after hashing the whole
 // database in d, it serves no pass that needs another full hash for
-// HashRest*d, so hashing takes at most 1/(1+HashRest) of the time (10% at
-// the default 9) and the read snapshot a hash holds is short of most of the
-// time. A large, busy database is therefore copied less often than the
+// HashRest*d, and after an expensive incremental pass of d no pass that needs
+// to hash anything for HashRest*d. Each kind takes at most 1/(1+HashRest) of
+// the time (10% at the default 9), and full hashes are rare while WAL tracking
+// holds. A large, busy database is therefore copied less often than the
 // follower's interval.
 var HashRest = 9
 
 // MaxHashRest caps one rest, so a single slow hash (disk contention) cannot
 // stop the copy for long.
 const MaxHashRest = 5 * time.Minute
+
+// fullHashInterval is how long a source relies on WAL tracking before it hashes
+// the whole database again.
+const fullHashInterval = time.Hour
 
 // ErrEmptySource means the source database has no pages yet.
 var ErrEmptySource = errors.New("replica: source database has no pages yet")
@@ -205,7 +210,7 @@ type Source struct {
 	cached       Manifest
 	cachedVer    int64
 	haveCache    bool
-	walAnchor    walAnchor
+	wal          walTracker
 	seq          uint64
 	cachedHash   [sha256.Size]byte
 	deltas       []deltaEntry
@@ -267,7 +272,9 @@ func (s *Source) IncrementalStats() (lastDuration time.Duration, lastEnd time.Ti
 
 // NewSource returns a Source for the SQLite database at path, serving it
 // under the given identity (from StartGeneration).
-func NewSource(path string, id Identity) *Source { return &Source{path: path, id: id} }
+func NewSource(path string, id Identity) *Source {
+	return &Source{path: path, id: id, wal: walTracker{path: path + "-wal"}}
+}
 
 var readOnlyDSNPathEscaper = strings.NewReplacer("%", "%25", "?", "%3f", "#", "%23")
 
@@ -325,7 +332,7 @@ func (s *Source) closeConn() {
 		_ = s.db.Close()
 	}
 	s.db, s.conn, s.haveCache = nil, nil, false
-	s.walAnchor = walAnchor{}
+	s.wal.close()
 	s.deltas = nil
 	s.deltaPages = 0
 }
@@ -404,13 +411,13 @@ func (s *Source) deltaSince(baseSeq uint64, baseHash [sha256.Size]byte, blockPag
 	return out, true
 }
 
-func (s *Source) tryIncremental(ctx context.Context, tx *sql.Tx, walPath string, size, count, blockPages int, allowExpensive bool) (Manifest, []int, int, bool, error) {
-	if !s.haveCache || blockPages != s.cached.BlockPages || size != s.cached.PageSize || count < s.cached.PageCount || !s.walAnchor.valid {
+func (s *Source) tryIncremental(ctx context.Context, tx *sql.Tx, size, count, blockPages int) (Manifest, []int, int, bool, error) {
+	if !s.haveCache || blockPages != s.cached.BlockPages || size != s.cached.PageSize || count < s.cached.PageCount {
 		return Manifest{}, nil, 0, false, nil
 	}
-	// Scan while tx holds SQLite's read-mark so every commit visible to tx is
+	// Read while tx holds SQLite's read-mark so every commit visible to tx is
 	// guaranteed to lie at or before the scanned tail.
-	walDirty, _, walOK := scanWALDelta(walPath, s.walAnchor)
+	walDirty, walOK := s.wal.changed()
 	if !walOK {
 		return Manifest{}, nil, 0, false, nil
 	}
@@ -439,13 +446,8 @@ func (s *Source) tryIncremental(ctx context.Context, tx *sql.Tx, walPath string,
 			dirtyBlockSet[(pg-1)/blockPages] = struct{}{}
 		}
 	}
-	if len(s.cached.Hashes) == 0 || len(dirtyBlockSet) > len(s.cached.Hashes)/2 {
+	if len(s.cached.Hashes) == 0 {
 		return Manifest{}, nil, 0, false, nil
-	}
-	// While a full-hash cooldown is active, skip expensive (>10% dirty block)
-	// incremental hashing so combined hashing load stays bounded.
-	if !allowExpensive && len(dirtyBlockSet) > len(s.cached.Hashes)/10 {
-		return Manifest{}, nil, len(dirtyBlockSet), false, nil
 	}
 	dirtyBlocks := make([]int, 0, len(dirtyBlockSet))
 	for bi := range dirtyBlockSet {
@@ -526,18 +528,17 @@ func (s *Source) serve(ctx context.Context, w io.Writer, req SyncRequest, theirs
 	fullRestDur := min(time.Duration(HashRest)*s.hashTook, MaxHashRest)
 	fullResting := !fenced && s.hashTook > 0 && time.Since(s.hashEnd) < fullRestDur
 	incrResting := !fenced && s.incrHashTook > 0 && time.Since(s.incrHashEnd) < min(time.Duration(HashRest)*s.incrHashTook, MaxHashRest)
-	walPath := s.path + "-wal"
-	// Sample WAL anchor strictly BEFORE BeginTx (lagging one commit so any
+	// Mark the WAL strictly BEFORE BeginTx (lagging one commit so any
 	// in-flight fdatasync before walIndexWriteHdr is never skipped).
-	// Skip scanning while resting on incremental passes, or while resting on
-	// full hashes without a cached WAL anchor to follow incrementally.
-	var walBefore walAnchor
+	// Skip it while resting on incremental passes, or while resting on full
+	// hashes without tracking to follow incrementally.
 	var walTook time.Duration
-	if !incrResting && (!fullResting || (s.haveCache && s.walAnchor.valid)) {
+	if !incrResting && (!fullResting || (s.haveCache && s.wal.tracking())) {
 		walStart := time.Now()
-		walBefore = readSafeWALAnchorFrom(walPath, s.walAnchor, wantPageSize)
+		s.wal.mark(wantPageSize)
 		walTook = time.Since(walStart)
 	}
+	defer s.wal.abort()
 
 	tx, err := s.conn.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
@@ -547,9 +548,6 @@ func (s *Source) serve(ctx context.Context, w io.Writer, req SyncRequest, theirs
 	size, count, err := pageGeometry(ctx, tx) // starts the snapshot
 	if err != nil {
 		return err
-	}
-	if walBefore.valid && walBefore.pageSize != size {
-		walBefore = walAnchor{}
 	}
 	var ver int64
 	if err := tx.QueryRowContext(ctx, `PRAGMA data_version`).Scan(&ver); err != nil {
@@ -562,42 +560,34 @@ func (s *Source) serve(ctx context.Context, w io.Writer, req SyncRequest, theirs
 		if incrResting {
 			return ErrCoolingDown
 		}
-		if fullResting && (!s.haveCache || !s.walAnchor.valid) {
+		if fullResting && (!s.haveCache || !s.wal.tracking()) {
 			return ErrCoolingDown
 		}
 		began := time.Now()
 		var dirtyPages []int
 		var dirtyBlocks int
 		var usedIncr bool
-		ours, dirtyPages, dirtyBlocks, usedIncr, err = s.tryIncremental(ctx, tx, walPath, size, count, blockPages, !fullResting)
-		if err != nil {
-			return err
+		// The WAL is the only record of what changed, so everything is hashed
+		// again once in a while in case it ever misses a page.
+		rehash := !fenced && !fullResting && s.haveCache && time.Since(s.hashEnd) >= fullHashInterval
+		if !rehash {
+			ours, dirtyPages, dirtyBlocks, usedIncr, err = s.tryIncremental(ctx, tx, size, count, blockPages)
+			if err != nil {
+				return err
+			}
 		}
 		if usedIncr {
 			took := time.Since(began)
 			totalTook := walTook + took
 			now := time.Now()
-			// Apply HashRest duty-cycle pacing independently to expensive
-			// incremental passes (measured in dirty blocks, not pages) so
-			// full-hash cooldown never starves cheap WAL-frame deltas.
-			// If an incremental pass still runs >= 250ms during fullResting,
-			// hold off further incremental passes until at least fullResting
-			// expires so combined hashing stays within the 1/(1+HashRest) budget.
-			if totalTook >= 250*time.Millisecond || (len(ours.Hashes) > 0 && dirtyBlocks > len(ours.Hashes)/10) {
-				restBase := totalTook
-				if fullResting && HashRest > 0 {
-					rem := fullRestDur - time.Since(s.hashEnd)
-					if rem > 0 {
-						minBase := (rem + time.Duration(HashRest) - 1) / time.Duration(HashRest)
-						if minBase > restBase {
-							restBase = minBase
-						}
-					}
-				}
-				s.incrHashEnd, s.incrHashTook = now, restBase
+			// Pace expensive incremental passes by their own cost, not by the
+			// last full hash: a pass put off for a full hash's rest has more
+			// to hash when it runs, and the copy falls behind meanwhile.
+			if totalTook >= 250*time.Millisecond || dirtyBlocks > len(ours.Hashes)/10 {
+				s.incrHashEnd, s.incrHashTook = now, totalTook
 			}
 			s.cached, s.cachedVer, s.haveCache = ours, ver, true
-			s.walAnchor = walBefore
+			s.wal.commit(size)
 			s.appendDelta(ours, dirtyPages)
 			s.statsMu.Lock()
 			s.statIncrEnd, s.statIncrTook = now, took
@@ -605,9 +595,9 @@ func (s *Source) serve(ctx context.Context, w io.Writer, req SyncRequest, theirs
 			s.statsMu.Unlock()
 		} else {
 			if fullResting {
-				// Clear the dead anchor so subsequent polls during fullResting
-				// return ErrCoolingDown immediately without re-scanning the WAL.
-				s.walAnchor = walAnchor{}
+				// Drop tracking that cannot help so later polls during
+				// fullResting return ErrCoolingDown without reading the WAL.
+				s.wal.close()
 				if totalTook := walTook + time.Since(began); totalTook >= 250*time.Millisecond {
 					s.incrHashEnd, s.incrHashTook = time.Now(), totalTook
 				}
@@ -624,7 +614,7 @@ func (s *Source) serve(ctx context.Context, w io.Writer, req SyncRequest, theirs
 			s.statHashEnd, s.statHashTook, s.statHashes = s.hashEnd, s.hashTook, s.fullHashes
 			s.statsMu.Unlock()
 			s.cached, s.cachedVer, s.haveCache = ours, ver, true
-			s.walAnchor = walBefore
+			s.wal.commit(size)
 			s.resetDeltas(ours)
 		}
 	}
@@ -790,7 +780,7 @@ func writePageList(ctx context.Context, tx *sql.Tx, w io.Writer, pages []int, pa
 }
 
 func writeFrames(ctx context.Context, tx *sql.Tx, w io.Writer, first, last, pageSize int) error {
-	rows, err := tx.QueryContext(ctx, `SELECT pgno, data FROM sqlite_dbpage WHERE pgno BETWEEN ? AND ? ORDER BY pgno`, first, last)
+	rows, err := queryPages(ctx, tx, first, last)
 	if err != nil {
 		return fmt.Errorf("replica: read pages: %w", err)
 	}

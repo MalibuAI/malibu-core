@@ -981,7 +981,7 @@ func TestIncrementalBypassesFullHashRest(t *testing.T) {
 	}
 
 	// Reset WAL so the source must fall back to a full hash: full-hash rest must still apply,
-	// and the stale walAnchor must be cleared so subsequent polls skip WAL scanning.
+	// and the tracking must be dropped so subsequent polls skip WAL scanning.
 	if _, err := h.src.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
 		t.Fatal(err)
 	}
@@ -991,48 +991,213 @@ func TestIncrementalBypassesFullHashRest(t *testing.T) {
 	if _, err := h.follower.SyncOnce(context.Background()); !errors.Is(err, ErrCoolingDown) {
 		t.Fatalf("full-hash fallback inside full rest: %v, want ErrCoolingDown", err)
 	}
-	h.source.mu.Lock()
-	if h.source.walAnchor.valid {
-		h.source.mu.Unlock()
-		t.Fatal("stale walAnchor remained valid after failed tryIncremental during fullResting")
+	if h.source.wal.tracking() {
+		t.Fatal("still tracking after failed tryIncremental during fullResting")
 	}
-	h.source.mu.Unlock()
 }
 
-func TestIncrementalTooDirtyDuringFullRestDefersAndClearsAnchor(t *testing.T) {
+// TestWideIncrementalDuringFullRest: a delta that touches many blocks is
+// served inside a full hash's rest, and then rests by its own cost only.
+func TestWideIncrementalDuringFullRest(t *testing.T) {
 	prevRest := HashRest
 	HashRest = 1 << 20
 	t.Cleanup(func() { HashRest = prevRest })
 
-	// 4000 rows @ blockPages=16 => ~63 blocks (10% = 6, 50% = 31), so updating
-	// id % 200 == 0 touches ~20/63 blocks (~32%), hitting the >10% guard rather
-	// than the >50% fallback guard.
 	h := newHarness(t, 16)
-	if _, err := h.src.Exec(`PRAGMA wal_autocheckpoint = 10000`); err != nil {
-		t.Fatal(err)
-	}
 	fill(t, h.src, 4000, 1000)
 	h.sync(t)
-
-	if _, err := h.src.Exec(`UPDATE a SET x = randomblob(1000) WHERE id % 200 = 0`); err != nil {
+	if _, err := h.src.Exec(`UPDATE a SET x = randomblob(1000) WHERE id % 40 = 0`); err != nil {
+		t.Fatal(err)
+	}
+	if st := h.sync(t); !st.Delta {
+		t.Fatalf("want a delta pass inside the full rest, got %+v", st)
+	}
+	h.assertEqual(t)
+	_, _, full := h.source.HashStats()
+	took, _, incr := h.source.IncrementalStats()
+	if full != 1 || incr != 1 {
+		t.Fatalf("full=%d incr=%d, want 1 and 1", full, incr)
+	}
+	h.source.mu.Lock()
+	rest := h.source.incrHashTook
+	h.source.mu.Unlock()
+	if rest < took || rest > took+time.Second {
+		t.Fatalf("incremental rest base %v for a pass of %v", rest, took)
+	}
+	if _, err := h.src.Exec(`UPDATE a SET x = randomblob(1000) WHERE id = 1`); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := h.follower.SyncOnce(context.Background()); !errors.Is(err, ErrCoolingDown) {
-		t.Fatalf("expected ErrCoolingDown for >10%% dirty blocks during fullResting, got %v", err)
+		t.Fatalf("pass inside the incremental rest: %v, want ErrCoolingDown", err)
 	}
-	h.source.mu.Lock()
-	if h.source.fullHashes != 1 {
-		h.source.mu.Unlock()
-		t.Fatalf("expected fullHashes=1 during deferral, got %d", h.source.fullHashes)
-	}
-	if h.source.walAnchor.valid {
-		h.source.mu.Unlock()
-		t.Fatal("expected walAnchor cleared after >10% dirty deferral during fullResting")
-	}
-	h.source.hashEnd = time.Time{}
-	h.source.mu.Unlock()
+}
 
+// TestDeltaAcrossWALRestarts writes steadily and restarts the WAL between
+// passes, several times per pass. With tracking sampled in between, every pass
+// is a delta and the database is hashed in full only once, although full
+// hashes are resting.
+func TestDeltaAcrossWALRestarts(t *testing.T) {
+	prevRest := HashRest
+	t.Cleanup(func() { HashRest = prevRest })
+	h := newHarness(t, 16)
+	// Only this test restarts the WAL.
+	if _, err := h.src.Exec(`PRAGMA wal_autocheckpoint = 0`); err != nil {
+		t.Fatal(err)
+	}
+	fill(t, h.src, 2000, 600)
 	h.sync(t)
+	update := func(id int) {
+		t.Helper()
+		if _, err := h.src.Exec(`UPDATE a SET x = randomblob(600) WHERE id = ?`, 1+id%2000); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tick := func() {
+		t.Helper()
+		h.source.wal.mu.Lock()
+		defer h.source.wal.mu.Unlock()
+		if !h.source.wal.advance() {
+			t.Fatal("tracking lost")
+		}
+	}
+	for pass := 0; pass < 6; pass++ {
+		for restart := 0; restart < 3; restart++ {
+			for i := 0; i < 20; i++ {
+				update(pass*577 + restart*191 + i*37)
+			}
+			tick()
+			update(pass*311 + restart*89 + 1000) // in the old WAL, not sampled yet
+			restartWAL(t, h.src)
+			update(pass*401 + restart*61 + 500)
+			fill(t, h.src, 2, 600)
+			tick()
+		}
+		h.source.mu.Lock()
+		HashRest = 1 << 20 // a full hash is not available
+		h.source.incrHashTook = 0
+		h.source.mu.Unlock()
+		if st := h.sync(t); !st.Delta || !st.Verified {
+			t.Fatalf("pass %d: want a verified delta, got %+v", pass, st)
+		}
+		h.assertEqual(t)
+	}
+	if _, _, full := h.source.HashStats(); full != 1 {
+		t.Fatalf("full hashes = %d, want 1", full)
+	}
+}
+
+// TestTrackedManifestEqualsFullHash runs passes against a concurrent writer
+// whose WAL restarts all the time, with samples in between. After each round
+// the manifest built from tracked pages must equal a fresh hash of everything.
+func TestTrackedManifestEqualsFullHash(t *testing.T) {
+	h := newHarness(t, 16)
+	fill(t, h.src, 1500, 600)
+	if _, err := h.src.Exec(`PRAGMA wal_autocheckpoint = 100`); err != nil {
+		t.Fatal(err)
+	}
+	h.sync(t)
+
+	var stop atomic.Bool
+	var wg sync.WaitGroup
+	var writing sync.Mutex
+	defer func() { stop.Store(true); wg.Wait() }()
+	restarts := 0 // guarded by the tracker's mutex
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; !stop.Load(); i++ {
+			writing.Lock()
+			_, _ = h.src.Exec(`UPDATE a SET x = randomblob(600) WHERE id = ?`, 1+i*487%1500)
+			if i%7 == 0 {
+				_, _ = h.src.Exec(`INSERT INTO a(x) VALUES(randomblob(600))`)
+			}
+			writing.Unlock()
+			time.Sleep(200 * time.Microsecond)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		w := &h.source.wal
+		for !stop.Load() {
+			w.mu.Lock()
+			if w.covers {
+				salt := w.pos.salt1
+				if w.advance() && w.pos.salt1 != salt {
+					restarts++
+				}
+			}
+			w.mu.Unlock()
+			time.Sleep(time.Millisecond)
+		}
+	}()
+	for round := 0; round < 30; round++ {
+		h.sync(t)
+		time.Sleep(20 * time.Millisecond)
+		writing.Lock()
+		h.sync(t)
+		full, err := readManifest(context.Background(), h.src, 16)
+		h.source.mu.Lock()
+		tracked := h.source.cached
+		h.source.mu.Unlock()
+		writing.Unlock()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if manifestDigest(full) != manifestDigest(tracked) {
+			t.Fatalf("round %d: tracked manifest differs from a full hash", round)
+		}
+	}
+	_, _, incr := h.source.IncrementalStats()
+	h.source.wal.mu.Lock()
+	defer h.source.wal.mu.Unlock()
+	t.Logf("incremental passes %d, full %d, restarts followed %d", incr, h.source.fullHashes, restarts)
+	if incr < 10 || restarts < 5 {
+		t.Fatalf("too little exercised: incremental passes %d, restarts followed %d", incr, restarts)
+	}
+}
+
+// TestSamplerKeepsTracking checks that the background sampler itself follows
+// the WAL, and ends with the source.
+func TestSamplerKeepsTracking(t *testing.T) {
+	h := newHarness(t, 16)
+	fill(t, h.src, 200, 600)
+	h.sync(t)
+	pos := func() walAnchor {
+		h.source.wal.mu.Lock()
+		defer h.source.wal.mu.Unlock()
+		return h.source.wal.pos
+	}
+	before := pos()
+	if !before.valid {
+		t.Fatal("not tracking after a pass")
+	}
+	fill(t, h.src, 3, 600)
+	for deadline := time.Now().Add(10 * walSampleInterval); pos() == before; time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the sampler did not advance")
+		}
+	}
+	check(t, h.source.Close())
+	if h.source.wal.tracking() || pos().valid {
+		t.Fatal("still tracking after Close")
+	}
+}
+
+// TestPeriodicFullHash: tracking alone is not trusted forever.
+func TestPeriodicFullHash(t *testing.T) {
+	h := newHarness(t, 16)
+	fill(t, h.src, 500, 600)
+	h.sync(t)
+	// Damage the cached manifest as a missed page would.
+	h.source.mu.Lock()
+	h.source.cached.Hashes[len(h.source.cached.Hashes)-1][0] ^= 1
+	h.source.hashEnd = time.Now().Add(-fullHashInterval)
+	h.source.mu.Unlock()
+	fill(t, h.src, 1, 600)
+	h.sync(t)
+	if _, _, full := h.source.HashStats(); full != 2 {
+		t.Fatalf("full hashes = %d, want 2", full)
+	}
 	h.assertEqual(t)
 }
 

@@ -19,32 +19,38 @@ Modes:
   unfence         POST /admin/replication/unfence on the primary.
   deploy-standby  Stage temp dir and run `phala deploy` for docker-compose.standby.yaml.
   deploy-prod     Stage temp dir and run `phala deploy` for docker-compose.prod.yaml.
-  roll            Full standby-update -> fence -> promote -> prod-deploy flow.
+  demote-primary  POST /admin/replication/demote-reset on a fenced+drained primary
+                  after verifying its exact database generations.
+  roll            Full standby-update -> fence -> promote -> prod-deploy ->
+                  verify B -> demote-reset & standby A -> multi-probe public verify.
                   Promotes --standby-cvm-id onto prod compose.
   rollback        Fail-closed roll back to an older ref; refuses unless
                   schema_rollback_safe is true (no override flag).
 
 Options:
   --mode MODE                  Required mode (see above)
-  --primary-url URL            Primary gateway origin (https:// for non-loopback)
+  --primary-url URL            Public primary gateway origin (https:// for non-loopback)
+  --primary-instance-url URL   Current primary instance :8080 origin (for zero-SSH roll/demote-primary)
+  --standby-url URL            Standby instance :8080 origin (for zero-SSH HTTP promote)
   --operator-key-file PATH     File containing operator bearer key (else GATEWAY_OPERATOR_KEY)
   --standby-cvm-id ID          Target standby CVM UUID (for deploy-standby/roll/rollback)
-  --prod-cvm-id ID             Target prod CVM UUID (required for deploy-prod; in
-                               roll/rollback, if passed, asserted != --standby-cvm-id)
+  --prod-cvm-id ID             Target prod CVM UUID (required for deploy-prod and zero-SSH roll)
   --standby-env PATH           Path to .env.standby (validated by check_env_file.py)
   --prod-env PATH              Path to .env.prod (validated by check_env_file.py)
+  --former-primary-standby-env PATH  Standby .env for demoting former primary onto standby compose
   --from-ref REF               Current deployed git ref/commit for schema check
   --to-ref REF                 Target git ref/commit for schema check (must match HEAD
                                for roll/rollback)
   --drain-timeout SECONDS      Fence drain timeout, 1..300 (default: 45)
   --roll-marker PATH           Optional JSON roll marker path for KPI watchdog muting
+  --roll-marker-ssh HOST       Optional SSH target host where --roll-marker is written/removed
   --roll-marker-ttl SECONDS    Roll marker TTL, 60..1200 (default: 1200; capped at 1200)
   --roll-target NAME           Target replica label stored in the roll marker (default: standby CVM id)
-  --standby-exec-cmd CMD       Optional hook run during roll/rollback to stop standby,
-                               run -sync-final, and run -promote-dry-run / -promote.
+  --standby-exec-cmd CMD       Legacy hook run when --standby-url is omitted.
                                Defense-in-depth refuses cvms stop, --confirm-data-wipe,
                                and `down -v` (cannot fully sanitize arbitrary shell code).
   --phala-bin PATH             Phala CLI executable (default: phala)
+  --ssh-bin PATH               SSH executable for --roll-marker-ssh (default: ssh)
   --allow-one-way-migration    Allow --mode roll (NEVER rollback) across a non-additive schema
   --skip-public-check          Skip image_inputs.py check-public during preflight
   --dry-run                    Validate and print planned commands without mutating CVMs
@@ -112,19 +118,24 @@ PY
 
 mode=""
 primary_url=""
+primary_instance_url=""
+standby_url=""
 operator_key_file=""
 standby_cvm_id=""
 prod_cvm_id=""
 standby_env=""
 prod_env=""
+former_primary_standby_env=""
 from_ref=""
 to_ref=""
 drain_timeout="45"
 roll_marker=""
+roll_marker_ssh=""
 roll_marker_ttl="1200"
 roll_target=""
 standby_exec_cmd=""
 phala_bin="phala"
+ssh_bin="ssh"
 allow_one_way=false
 skip_public_check=false
 dry_run=false
@@ -133,19 +144,24 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --mode) require_value "$#" "$1"; mode="$2"; shift 2 ;;
     --primary-url) require_value "$#" "$1"; primary_url="${2%/}"; shift 2 ;;
+    --primary-instance-url) require_value "$#" "$1"; primary_instance_url="${2%/}"; shift 2 ;;
+    --standby-url) require_value "$#" "$1"; standby_url="${2%/}"; shift 2 ;;
     --operator-key-file) require_value "$#" "$1"; operator_key_file="$2"; shift 2 ;;
     --standby-cvm-id) require_value "$#" "$1"; standby_cvm_id="$2"; shift 2 ;;
     --prod-cvm-id) require_value "$#" "$1"; prod_cvm_id="$2"; shift 2 ;;
     --standby-env) require_value "$#" "$1"; standby_env="$2"; shift 2 ;;
     --prod-env) require_value "$#" "$1"; prod_env="$2"; shift 2 ;;
+    --former-primary-standby-env) require_value "$#" "$1"; former_primary_standby_env="$2"; shift 2 ;;
     --from-ref) require_value "$#" "$1"; from_ref="$2"; shift 2 ;;
     --to-ref) require_value "$#" "$1"; to_ref="$2"; shift 2 ;;
     --drain-timeout) require_value "$#" "$1"; drain_timeout="$2"; shift 2 ;;
     --roll-marker) require_value "$#" "$1"; roll_marker="$2"; shift 2 ;;
+    --roll-marker-ssh) require_value "$#" "$1"; roll_marker_ssh="$2"; shift 2 ;;
     --roll-marker-ttl) require_value "$#" "$1"; roll_marker_ttl="$2"; shift 2 ;;
     --roll-target) require_value "$#" "$1"; roll_target="$2"; shift 2 ;;
     --standby-exec-cmd) require_value "$#" "$1"; standby_exec_cmd="$2"; shift 2 ;;
     --phala-bin) require_value "$#" "$1"; phala_bin="$2"; shift 2 ;;
+    --ssh-bin) require_value "$#" "$1"; ssh_bin="$2"; shift 2 ;;
     --allow-one-way-migration) allow_one_way=true; shift ;;
     --skip-public-check) skip_public_check=true; shift ;;
     --dry-run) dry_run=true; shift ;;
@@ -155,12 +171,15 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "$mode" in
-  preflight|fence|unfence|deploy-standby|deploy-prod|roll|rollback) ;;
-  *) usage; die "--mode must be preflight, fence, unfence, deploy-standby, deploy-prod, roll, or rollback" ;;
+  preflight|fence|unfence|deploy-standby|deploy-prod|demote-primary|roll|rollback) ;;
+  *) usage; die "--mode must be preflight, fence, unfence, deploy-standby, deploy-prod, demote-primary, roll, or rollback" ;;
 esac
 
 if [[ -n "$phala_bin" ]]; then
   refuse_destructive_cmd "--phala-bin" "$phala_bin"
+fi
+if [[ -n "$ssh_bin" ]]; then
+  refuse_destructive_cmd "--ssh-bin" "$ssh_bin"
 fi
 if [[ -n "$standby_exec_cmd" ]]; then
   refuse_destructive_cmd "--standby-exec-cmd" "$standby_exec_cmd"
@@ -177,6 +196,21 @@ fi
 if [[ -n "$primary_url" ]]; then
   validate_origin_url "--primary-url" "$primary_url"
 fi
+if [[ -n "$primary_instance_url" ]]; then
+  validate_origin_url "--primary-instance-url" "$primary_instance_url"
+fi
+if [[ -n "$standby_url" ]]; then
+  validate_origin_url "--standby-url" "$standby_url"
+fi
+if [[ -n "$roll_marker_ssh" ]]; then
+  if [[ "$roll_marker_ssh" == -* || ! "$roll_marker_ssh" =~ ^[A-Za-z0-9._@-]{1,128}$ ]]; then
+    die "--roll-marker-ssh has invalid characters"
+  fi
+  [[ -n "$roll_marker" ]] || die "--roll-marker is required when --roll-marker-ssh is set"
+  if [[ ! "$roll_marker" =~ ^/[A-Za-z0-9._/-]+$ || "$roll_marker" == *".."* ]]; then
+    die "--roll-marker must be a clean absolute path without '..' when --roll-marker-ssh is set"
+  fi
+fi
 if [[ "$mode" == "rollback" && "$allow_one_way" == "true" ]]; then
   die "--allow-one-way-migration is not allowed with --mode rollback (restore a pre-upgrade -export-db backup instead)"
 fi
@@ -189,9 +223,33 @@ tmp_root="$(mktemp -d)"
 chmod 0700 "$tmp_root"
 marker_written=false
 fenced_this_run=false
+promoted_live=false
 
 remove_roll_marker() {
   [[ -n "$roll_marker" && "$marker_written" == "true" ]] || return 0
+  if [[ -n "$roll_marker_ssh" ]]; then
+    local remote_rm_b64
+    remote_rm_b64="$(python3 -B -c 'import base64,sys; print(base64.b64encode(sys.stdin.buffer.read()).decode("ascii"))' <<'PY'
+import os, stat, sys
+path = sys.argv[1]
+try:
+    st = os.lstat(path)
+except FileNotFoundError:
+    raise SystemExit(0)
+if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+    raise SystemExit(f"refusing to unlink non-regular remote roll marker: {path}")
+os.unlink(path)
+PY
+)"
+    if ! env -u GATEWAY_OPERATOR_KEY "$ssh_bin" -n -o BatchMode=yes -o ConnectTimeout=10 -- "$roll_marker_ssh" \
+      "python3 -c 'import base64; exec(base64.b64decode(\"${remote_rm_b64}\"))' '${roll_marker}'" </dev/null; then
+      printf '[gateway-roll] WARNING: failed to remove remote roll marker %s on %s\n' "$roll_marker" "$roll_marker_ssh" >&2
+      return 1
+    fi
+    marker_written=false
+    printf '[gateway-roll] removed remote roll marker %s on %s\n' "$roll_marker" "$roll_marker_ssh"
+    return 0
+  fi
   rm -f "$roll_marker"
   marker_written=false
   printf '[gateway-roll] removed roll marker %s\n' "$roll_marker"
@@ -201,7 +259,9 @@ cleanup() {
   local rc=$?
   remove_roll_marker || true
   rm -rf "$tmp_root" || true
-  if [[ "$rc" -ne 0 && "$fenced_this_run" == "true" ]]; then
+  if [[ "$rc" -ne 0 && "$promoted_live" == "true" ]]; then
+    printf '[gateway-roll] CRITICAL: standby %s WAS PROMOTED; do NOT unfence former primary. Finish deploying prod to %s and demote/standby %s.\n' "${standby_cvm_id:-<standby>}" "${standby_cvm_id:-<standby>}" "${prod_cvm_id:-<former-primary>}" >&2
+  elif [[ "$rc" -ne 0 && "$fenced_this_run" == "true" ]]; then
     printf '[gateway-roll] WARNING: primary remains FENCED. Check promotion state before calling --mode unfence to avoid split-brain.\n' >&2
   fi
 }
@@ -265,6 +325,8 @@ curl_with_auth() {
   local url="$2"
   local body="${3:-}"
   local out_file="$4"
+  local max_time="${5:-}"
+  local extra_flag="${6:-}"
   local key
   key="$(read_operator_key)"
   [[ -n "$key" ]] || die "operator key required (--operator-key-file or GATEWAY_OPERATOR_KEY)"
@@ -273,12 +335,18 @@ curl_with_auth() {
     umask 077
     printf 'header = "Authorization: Bearer %s"\n' "$key" > "$cfg"
   )
-  local code
-  if [[ -n "$body" ]]; then
-    code="$(curl -q -sS -o "$out_file" -w '%{http_code}' -K "$cfg" -X "$method" -H 'Content-Type: application/json' --data "$body" --max-time "$((drain_timeout + 15))" "$url")"
-  else
-    code="$(curl -q -sS -o "$out_file" -w '%{http_code}' -K "$cfg" -X "$method" --max-time 20 "$url")"
+  local -a args=(-q -sS -o "$out_file" -w '%{http_code}' -K "$cfg" -X "$method")
+  if [[ -n "$extra_flag" ]]; then
+    args+=("$extra_flag")
   fi
+  if [[ -n "$body" ]]; then
+    args+=(-H 'Content-Type: application/json' --data "$body" --max-time "${max_time:-$((drain_timeout + 15))}")
+  else
+    args+=(--max-time "${max_time:-20}")
+  fi
+  args+=("$url")
+  local code
+  code="$(curl "${args[@]}")"
   rm -f "$cfg"
   printf '%s' "$code"
 }
@@ -286,6 +354,69 @@ curl_with_auth() {
 write_roll_marker() {
   local target_label="$1"
   [[ -n "$roll_marker" ]] || return 0
+  if [[ -n "$roll_marker_ssh" ]]; then
+    if [[ "$dry_run" == "true" ]]; then
+      printf '[gateway-roll] DRY-RUN write remote roll marker %s on %s (target=%s, mode=%s, ttl=%ss)\n' "$roll_marker" "$roll_marker_ssh" "$target_label" "$mode" "$roll_marker_ttl"
+      return 0
+    fi
+    local payload_file="$tmp_root/roll-marker-payload.json"
+    python3 -B - "$target_label" "$mode" "$roll_marker_ttl" > "$payload_file" <<'PY'
+import datetime as dt, json, sys
+target, mode, ttl = sys.argv[1], sys.argv[2], min(int(sys.argv[3]), 1200)
+now = dt.datetime.now(dt.timezone.utc)
+payload = {
+    "target": target,
+    "mode": mode,
+    "started_at": now.isoformat(timespec="seconds"),
+    "expires_at": (now + dt.timedelta(seconds=ttl)).isoformat(timespec="seconds"),
+    "ttl_seconds": ttl,
+}
+print(json.dumps(payload, indent=2, sort_keys=True))
+PY
+    local remote_b64
+    remote_b64="$(python3 -B -c 'import base64,sys; print(base64.b64encode(sys.stdin.buffer.read()).decode("ascii"))' <<'PY'
+import os, stat, sys, tempfile
+path = sys.argv[1]
+raw = sys.stdin.buffer.read(8193)
+if len(raw) > 8192 or not raw.strip():
+    raise SystemExit("invalid roll marker payload size")
+parent = os.path.dirname(os.path.abspath(path))
+if not os.path.isdir(parent):
+    raise SystemExit(f"remote roll marker parent directory does not exist: {parent}")
+try:
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise SystemExit(f"remote roll marker path is not a regular file: {path}")
+except FileNotFoundError:
+    pass
+tmp_path = ""
+try:
+    with tempfile.NamedTemporaryFile(mode="wb", dir=parent, prefix=".roll-marker.", suffix=".tmp", delete=False) as f:
+        tmp_path = f.name
+        f.write(raw)
+        f.flush()
+        os.fchmod(f.fileno(), 0o644)
+    os.replace(tmp_path, path)
+except Exception:
+    if tmp_path:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+    raise
+PY
+)"
+    marker_written=true
+    if ! (
+      cat "$payload_file" | env -u GATEWAY_OPERATOR_KEY "$ssh_bin" -o BatchMode=yes -o ConnectTimeout=10 -- "$roll_marker_ssh" \
+        "python3 -c 'import base64; exec(base64.b64decode(\"${remote_b64}\"))' '${roll_marker}'"
+    ); then
+      marker_written=false
+      die "failed to write remote roll marker $roll_marker on $roll_marker_ssh"
+    fi
+    printf '[gateway-roll] wrote remote roll marker %s on %s (target=%s, ttl=%ss)\n' "$roll_marker" "$roll_marker_ssh" "$target_label" "$roll_marker_ttl"
+    return 0
+  fi
   if [[ -L "$roll_marker" ]]; then
     die "--roll-marker must not be a symlink: $roll_marker"
   fi
@@ -413,14 +544,18 @@ PY
 }
 
 check_primary_status() {
-  [[ -n "$primary_url" ]] || die "--primary-url is required"
+  local target_url="${1:-$primary_url}"
+  local save_gens_to="${2:-}"
+  local no_keepalive="${3:-}"
+  [[ -n "$target_url" ]] || die "--primary-url is required"
   local resp_file="$tmp_root/repl-status.json"
   local code
-  code="$(curl_with_auth GET "$primary_url/admin/replication/status" "" "$resp_file")"
-  [[ "$code" == "200" ]] || die "GET $primary_url/admin/replication/status returned HTTP $code"
-  python3 -B - "$resp_file" <<'PY'
+  code="$(curl_with_auth GET "$target_url/admin/replication/status" "" "$resp_file" "" "$no_keepalive")"
+  [[ "$code" == "200" ]] || die "GET $target_url/admin/replication/status returned HTTP $code"
+  python3 -B - "$resp_file" "$save_gens_to" <<'PY'
 import json, sys
-with open(sys.argv[1], encoding="utf-8") as f:
+path, save_to = sys.argv[1], sys.argv[2]
+with open(path, encoding="utf-8") as f:
     d = json.load(f)
 if d.get("ok") is not True:
     raise SystemExit("replication status ok != true")
@@ -434,21 +569,201 @@ for k in ("journal_pending", "journal_quarantined", "journal_malformed", "journa
     v = d.get(k)
     if v is not None and (type(v) is not int or v != 0):
         print(f"[gateway-roll] WARNING: primary {k}={v!r} before roll", file=sys.stderr)
+if save_to:
+    sources = d.get("sources")
+    if not isinstance(sources, dict) or not sources:
+        raise SystemExit("primary status did not include non-empty sources map")
+    with open(save_to, "w", encoding="utf-8") as out:
+        json.dump(sources, out, sort_keys=True)
 print("[gateway-roll] primary status OK (role=primary, fenced=false, draining=false)")
 PY
 }
 
+check_standby_status() {
+  local target_url="$1"
+  local require_verified="${2:-true}"
+  local resp_file="$tmp_root/standby-status.json"
+  local code
+  code="$(curl_with_auth GET "$target_url/admin/replication/status" "" "$resp_file")"
+  [[ "$code" == "200" ]] || return 1
+  python3 -B - "$resp_file" "$require_verified" <<'PY'
+import json, sys
+path, req_ver = sys.argv[1], sys.argv[2] == "true"
+with open(path, encoding="utf-8") as f:
+    d = json.load(f)
+if d.get("ok") is not True or d.get("role") != "standby":
+    raise SystemExit(f"unexpected standby status: ok={d.get('ok')!r} role={d.get('role')!r}")
+if not req_ver:
+    print("[gateway-roll] standby alive (role=standby)")
+    raise SystemExit(0)
+for pk in ("manifest_parity", "serving_parity", "certs_parity"):
+    if d.get(pk) is not True:
+        raise SystemExit(f"standby {pk}={d.get(pk)!r}")
+dbs = d.get("databases")
+if not isinstance(dbs, dict) or not dbs:
+    raise SystemExit("standby databases map empty")
+for name, info in dbs.items():
+    if not isinstance(info, dict) or info.get("verified") is not True or info.get("stopped") is True:
+        raise SystemExit(f"standby db {name} not verified/healthy: {info!r}")
+print("[gateway-roll] standby status OK (role=standby, parity=true, all DBs verified)")
+PY
+}
+
+wait_standby_ready() {
+  local target_url="$1"
+  local require_verified="${2:-true}"
+  local attempt
+  for attempt in $(seq 1 36); do
+    if check_standby_status "$target_url" "$require_verified" 2>/dev/null; then
+      return 0
+    fi
+    sleep 5
+  done
+  die "standby at $target_url did not report healthy role=standby within 180s"
+}
+
+do_standby_promote_http() {
+  local target_url="$1"
+  local dry_flag="$2"
+  local resp_file="$tmp_root/standby-promote-${dry_flag}.json"
+  local code
+  code="$(curl_with_auth POST "$target_url/admin/replication/promote" "{\"dry_run\":$dry_flag,\"sync_final\":true}" "$resp_file" 300)"
+  if [[ "$code" != "200" ]]; then
+    die "POST $target_url/admin/replication/promote (dry_run=$dry_flag) returned HTTP $code: $(head -c 512 "$resp_file" 2>/dev/null || true)"
+  fi
+  python3 -B - "$resp_file" "$dry_flag" <<'PY'
+import json, sys
+path, is_dry = sys.argv[1], sys.argv[2] == "true"
+with open(path, encoding="utf-8") as f:
+    d = json.load(f)
+if d.get("ok") is not True:
+    raise SystemExit(f"promote ok != true: {d!r}")
+if not is_dry and d.get("promoted") is not True:
+    raise SystemExit(f"promote promoted != true: {d!r}")
+print(f"[gateway-roll] standby promote (dry_run={str(is_dry).lower()}) OK")
+PY
+  if [[ "$dry_flag" == "false" ]]; then
+    promoted_live=true
+  fi
+}
+
+do_demote_primary() {
+  local target_url="$1"
+  local expected_gens_file="$2"
+  local body_file="$tmp_root/demote-body.json"
+  local resp_file="$tmp_root/demote-resp.json"
+  python3 -B - "$expected_gens_file" "$body_file" <<'PY'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as f:
+    gens = json.load(f)
+if not isinstance(gens, dict) or not gens:
+    raise SystemExit("expected_generations must be a non-empty object")
+with open(sys.argv[2], "w", encoding="utf-8") as out:
+    json.dump({"confirm": "reset-fenced-primary", "expected_generations": gens}, out)
+PY
+  local body
+  body="$(cat "$body_file")"
+  local code
+  code="$(curl_with_auth POST "$target_url/admin/replication/demote-reset" "$body" "$resp_file" 60)"
+  if [[ "$code" != "200" ]]; then
+    die "POST $target_url/admin/replication/demote-reset returned HTTP $code: $(head -c 512 "$resp_file" 2>/dev/null || true)"
+  fi
+  python3 -B - "$resp_file" <<'PY'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as f:
+    d = json.load(f)
+if d.get("ok") is not True or d.get("demoted") is not True:
+    raise SystemExit(f"demote-reset unexpected response: {d!r}")
+print(f"[gateway-roll] former primary demote-reset OK (removed_files={len(d.get('removed_files') or [])})")
+PY
+}
+
+verify_promoted_primary_gens() {
+  local target_url="$1"
+  local prev_gens_file="$2"
+  local out_gens_file="$3"
+  local attempt hz_code
+  for attempt in $(seq 1 24); do
+    hz_code="$(curl -q -sS --no-keepalive -o /dev/null -w '%{http_code}' --max-time 15 "$target_url/healthz" || true)"
+    [[ -n "$hz_code" ]] || hz_code="000"
+    if [[ "$hz_code" == "200" ]]; then
+      local resp_file="$tmp_root/promoted-status.json"
+      local st_code
+      st_code="$(curl_with_auth GET "$target_url/admin/replication/status" "" "$resp_file" "" "--no-keepalive")"
+      if [[ "$st_code" == "200" ]] && python3 -B - "$resp_file" "$prev_gens_file" "$out_gens_file" <<'PY'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as f:
+    d = json.load(f)
+with open(sys.argv[2], encoding="utf-8") as f:
+    prev = json.load(f)
+if d.get("ok") is not True or d.get("role") != "primary" or d.get("fenced") is not False or d.get("draining") is not False:
+    raise SystemExit("promoted primary not healthy/unfenced yet")
+cur = d.get("sources")
+if not isinstance(cur, dict) or not cur:
+    raise SystemExit("promoted primary missing sources")
+def parse_gen(s):
+    ident, gen = s.rsplit("/", 1)
+    return ident, int(gen)
+for name, old_s in prev.items():
+    if name not in cur:
+        raise SystemExit(f"promoted primary missing db {name}")
+    old_id, old_gen = parse_gen(old_s)
+    new_id, new_gen = parse_gen(cur[name])
+    if new_id != old_id or new_gen <= old_gen:
+        raise SystemExit(f"db {name} generation did not advance: {old_s} -> {cur[name]}")
+with open(sys.argv[3], "w", encoding="utf-8") as out:
+    json.dump(cur, out, sort_keys=True)
+print("[gateway-roll] promoted primary verified directly (generations strictly advanced)")
+PY
+      then
+        return 0
+      fi
+    fi
+    sleep 5
+  done
+  die "promoted primary verification failed on $target_url (last /healthz HTTP $hz_code)"
+}
+
+verify_public_primary_multi() {
+  local target_url="$1"
+  local expected_gens_file="$2"
+  local probes=5
+  local i hz_code st_code
+  for i in $(seq 1 "$probes"); do
+    hz_code="$(curl -q -sS --no-keepalive -o /dev/null -w '%{http_code}' --max-time 15 "$target_url/healthz" || true)"
+    [[ "$hz_code" == "200" ]] || die "public probe $i/$probes $target_url/healthz returned HTTP ${hz_code:-000}"
+    local resp_file="$tmp_root/public-probe-${i}.json"
+    st_code="$(curl_with_auth GET "$target_url/admin/replication/status" "" "$resp_file" "" "--no-keepalive")"
+    [[ "$st_code" == "200" ]] || die "public probe $i/$probes $target_url/admin/replication/status returned HTTP ${st_code:-000}"
+    python3 -B - "$resp_file" "$expected_gens_file" "$i" "$probes" <<'PY'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as f:
+    d = json.load(f)
+with open(sys.argv[2], encoding="utf-8") as f:
+    want = json.load(f)
+i, total = sys.argv[3], sys.argv[4]
+if d.get("ok") is not True or d.get("role") != "primary" or d.get("fenced") is not False:
+    raise SystemExit(f"public probe {i}/{total} unhealthy: role={d.get('role')!r} fenced={d.get('fenced')!r}")
+if d.get("sources") != want:
+    raise SystemExit(f"public probe {i}/{total} generation mismatch: got={d.get('sources')!r} want={want!r}")
+PY
+  done
+  printf '[gateway-roll] public verification OK (%s/%s fresh connections matched promoted primary)\n' "$probes" "$probes"
+}
+
 do_fence() {
-  [[ -n "$primary_url" ]] || die "--primary-url is required for fence"
+  local target_url="${1:-$primary_url}"
+  local save_gens_to="${2:-}"
+  [[ -n "$target_url" ]] || die "--primary-url is required for fence"
   if [[ "$dry_run" == "true" ]]; then
-    printf '[gateway-roll] DRY-RUN POST %s/admin/replication/fence (drain_timeout_seconds=%s)\n' "$primary_url" "$drain_timeout"
+    printf '[gateway-roll] DRY-RUN POST %s/admin/replication/fence (drain_timeout_seconds=%s)\n' "$target_url" "$drain_timeout"
     printf '[gateway-roll] DRY-RUN verify drained=true and journal_{pending,quarantined,malformed,torn_tails}==0\n'
     return 0
   fi
   local resp_file="$tmp_root/fence.json"
   local code
   fenced_this_run=true
-  code="$(curl_with_auth POST "$primary_url/admin/replication/fence" "{\"drain_timeout_seconds\":$drain_timeout}" "$resp_file")"
+  code="$(curl_with_auth POST "$target_url/admin/replication/fence" "{\"drain_timeout_seconds\":$drain_timeout}" "$resp_file")"
   if [[ "$code" != "200" ]]; then
     python3 -B - "$resp_file" "$code" <<'PY' >&2 || true
 import json, sys
@@ -466,9 +781,10 @@ if isinstance(d, dict):
 PY
     die "POST /admin/replication/fence returned HTTP $code"
   fi
-  python3 -B - "$resp_file" <<'PY'
+  python3 -B - "$resp_file" "$save_gens_to" <<'PY'
 import json, sys
-with open(sys.argv[1], encoding="utf-8") as f:
+path, save_to = sys.argv[1], sys.argv[2]
+with open(path, encoding="utf-8") as f:
     d = json.load(f)
 counters = ("journal_pending", "journal_quarantined", "journal_malformed", "journal_torn_tails")
 if d.get("drained") is not True:
@@ -477,6 +793,12 @@ for k in counters:
     v = d.get(k)
     if type(v) is not int or v != 0:
         raise SystemExit(f"fence journal not clean: {k}={v!r} (expected int 0)")
+if save_to:
+    sources = d.get("sources")
+    if not isinstance(sources, dict) or not sources:
+        raise SystemExit("fence response did not include non-empty sources map")
+    with open(save_to, "w", encoding="utf-8") as out:
+        json.dump(sources, out, sort_keys=True)
 print("[gateway-roll] primary fenced and drained (all 4 journal counters == 0)")
 PY
 }
@@ -605,9 +927,34 @@ case "$mode" in
     stage_and_deploy standby "$standby_cvm_id" "$standby_env"
     remove_roll_marker
     ;;
+  demote-primary)
+    target_inst="${primary_instance_url:-$primary_url}"
+    [[ -n "$target_inst" ]] || die "--primary-instance-url (or --primary-url) is required for --mode demote-primary"
+    gens_file="$tmp_root/demote-gens.json"
+    st_file="$tmp_root/demote-precheck.json"
+    st_code="$(curl_with_auth GET "$target_inst/admin/replication/status" "" "$st_file")"
+    [[ "$st_code" == "200" ]] || die "GET $target_inst/admin/replication/status returned HTTP $st_code"
+    python3 -B - "$st_file" "$gens_file" <<'PY'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as f:
+    d = json.load(f)
+if d.get("role") != "primary" or d.get("fenced") is not True or d.get("drained") is not True:
+    raise SystemExit(f"primary must be fenced+drained before demote-primary: role={d.get('role')!r} fenced={d.get('fenced')!r} drained={d.get('drained')!r}")
+sources = d.get("sources")
+if not isinstance(sources, dict) or not sources:
+    raise SystemExit("primary status missing non-empty sources")
+with open(sys.argv[2], "w", encoding="utf-8") as out:
+    json.dump(sources, out, sort_keys=True)
+PY
+    if [[ "$dry_run" == "true" ]]; then
+      printf '[gateway-roll] DRY-RUN POST %s/admin/replication/demote-reset (confirm=reset-fenced-primary)\n' "$target_inst"
+      exit 0
+    fi
+    do_demote_primary "$target_inst" "$gens_file"
+    ;;
   deploy-prod)
     stage_and_deploy prod "$prod_cvm_id" "$prod_env"
-    if [[ -n "$roll_marker" && -f "$roll_marker" && ! -L "$roll_marker" ]]; then
+    if [[ -n "$roll_marker" && -z "$roll_marker_ssh" && -f "$roll_marker" && ! -L "$roll_marker" ]]; then
       if [[ "$dry_run" == "true" ]]; then
         printf '[gateway-roll] DRY-RUN remove roll marker %s\n' "$roll_marker"
       else
@@ -628,8 +975,59 @@ case "$mode" in
     fi
     validate_env_file "$tee_dir/docker-compose.standby.yaml" "$standby_env"
     validate_env_file "$tee_dir/docker-compose.prod.yaml" "$prod_env"
+    if [[ -n "$standby_url" ]]; then
+      [[ -n "$primary_instance_url" ]] || die "--primary-instance-url is required for zero-SSH roll (--standby-url)"
+      validate_cvm_id "--prod-cvm-id" "$prod_cvm_id"
+      if [[ "$(printf '%s' "$prod_cvm_id" | tr '[:upper:]' '[:lower:]')" == "$(printf '%s' "$standby_cvm_id" | tr '[:upper:]' '[:lower:]')" ]]; then
+        die "--standby-cvm-id must differ from --prod-cvm-id during --mode $mode"
+      fi
+      validate_env_file "$tee_dir/docker-compose.standby.yaml" "$former_primary_standby_env"
+      if [[ "$standby_url" == "$primary_instance_url" || "$standby_url" == "$primary_url" || "$primary_instance_url" == "$primary_url" ]]; then
+        die "--primary-url, --primary-instance-url, and --standby-url must be distinct origins"
+      fi
+    fi
     check_working_tree_matches_to_ref
     run_preflight
+    if [[ -n "$standby_url" ]]; then
+      if [[ "$dry_run" == "true" ]]; then
+        printf '[gateway-roll] DRY-RUN zero-SSH roll: preflight %s and %s\n' "$primary_instance_url" "$standby_url"
+        target_lbl="${roll_target:-$standby_cvm_id}"
+        write_roll_marker "$target_lbl"
+        stage_and_deploy standby "$standby_cvm_id" "$standby_env"
+        printf '[gateway-roll] DRY-RUN wait standby ready on %s\n' "$standby_url"
+        do_fence "$primary_instance_url"
+        printf '[gateway-roll] DRY-RUN POST %s/admin/replication/promote (dry_run=true, sync_final=true)\n' "$standby_url"
+        printf '[gateway-roll] DRY-RUN POST %s/admin/replication/promote (dry_run=false, sync_final=true)\n' "$standby_url"
+        stage_and_deploy prod "$standby_cvm_id" "$prod_env"
+        printf '[gateway-roll] DRY-RUN verify promoted primary directly on %s (generation > previous)\n' "$standby_url"
+        printf '[gateway-roll] DRY-RUN POST %s/admin/replication/demote-reset (confirm=reset-fenced-primary)\n' "$primary_instance_url"
+        stage_and_deploy standby "$prod_cvm_id" "$former_primary_standby_env"
+        printf '[gateway-roll] DRY-RUN wait former primary standby on %s\n' "$primary_instance_url"
+        printf '[gateway-roll] DRY-RUN verify 5 fresh connections on %s match promoted primary\n' "$primary_url"
+        remove_roll_marker
+        exit 0
+      fi
+      check_primary_status "$primary_instance_url"
+      check_standby_status "$standby_url" true || die "standby preflight failed on $standby_url"
+      target_lbl="${roll_target:-$standby_cvm_id}"
+      write_roll_marker "$target_lbl"
+      stage_and_deploy standby "$standby_cvm_id" "$standby_env"
+      wait_standby_ready "$standby_url" true
+      prev_gens_file="$tmp_root/primary-gens.json"
+      new_gens_file="$tmp_root/new-primary-gens.json"
+      do_fence "$primary_instance_url" "$prev_gens_file"
+      do_standby_promote_http "$standby_url" true
+      do_standby_promote_http "$standby_url" false
+      stage_and_deploy prod "$standby_cvm_id" "$prod_env"
+      verify_promoted_primary_gens "$standby_url" "$prev_gens_file" "$new_gens_file"
+      do_demote_primary "$primary_instance_url" "$prev_gens_file"
+      stage_and_deploy standby "$prod_cvm_id" "$former_primary_standby_env"
+      wait_standby_ready "$primary_instance_url" false
+      verify_public_primary_multi "$primary_url" "$new_gens_file"
+      fenced_this_run=false
+      remove_roll_marker
+      exit 0
+    fi
     target_lbl="${roll_target:-$standby_cvm_id}"
     write_roll_marker "$target_lbl"
     stage_and_deploy standby "$standby_cvm_id" "$standby_env"

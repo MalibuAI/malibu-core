@@ -1377,8 +1377,20 @@ class StandbyComposeTest(unittest.TestCase):
                 '      MACPROVIDER_GATEWAY_PEER_KEY_SEED: ${MACPROVIDER_GATEWAY_PEER_KEY_SEED:?required}\n',
             ),
             "caddy port 443": base.replace(
-                "    stop_grace_period: 75s\n    environment:\n      XDG_DATA_HOME: /var/lib/malibu-caddy-data\n",
-                '    ports:\n      - "443:443"\n    stop_grace_period: 75s\n    environment:\n      XDG_DATA_HOME: /var/lib/malibu-caddy-data\n',
+                '      - "8080:8080"\n',
+                '      - "8080:8080"\n      - "443:443"\n',
+            ),
+            "caddy cap_add NET_BIND_SERVICE": base.replace(
+                "    cap_drop:\n      - ALL\n    ipc: private\n    pids_limit: 256",
+                "    cap_drop:\n      - ALL\n    cap_add:\n      - NET_BIND_SERVICE\n    ipc: private\n    pids_limit: 256",
+            ),
+            "caddyfile exposes readyz": base.replace(
+                "            path /healthz\n",
+                "            path /healthz /readyz\n",
+            ),
+            "caddyfile exposes metrics": base.replace(
+                "            path /healthz\n",
+                "            path /healthz /metrics\n",
             ),
             "caddy root user": base.replace('    user: "65532:65532"\n', ""),
             "acme issuer": base.replace("auto_https off", "auto_https disable_redirects\n        # issuer acme"),
@@ -1450,8 +1462,8 @@ class StandbyComposeTest(unittest.TestCase):
                 "MACPROVIDER_GATEWAY_STANDBY_LISTEN=172.30.251.3:9443",
             ),
             "standby caddy readyz ip": (
-                base.replace("http://172.30.251.3:9443/readyz", "http://172.30.250.3:9443/readyz"),
-                "caddy must wait on standby /readyz",
+                base.replace("http://172.30.251.3:9443/healthz", "http://172.30.250.3:9443/healthz"),
+                "caddy must wait on standby /healthz",
             ),
             "standby gw template listen": (
                 base.replace("      bind_address: 172.30.251.3\n", "      bind_address: 172.30.250.3\n"),
@@ -1552,6 +1564,10 @@ class StandbyComposeTest(unittest.TestCase):
             "gateway missing peer seed file": (
                 base.replace('      MACPROVIDER_GATEWAY_PEER_KEY_SEED_FILE: "/run/malibu-peer/seed"\n', ""),
                 "gateway must read peer seed from /run/malibu-peer/seed",
+            ),
+            "gateway missing require existing db": (
+                base.replace('      MACPROVIDER_GATEWAY_REQUIRE_EXISTING_DB: "true"\n', ""),
+                "MACPROVIDER_GATEWAY_REQUIRE_EXISTING_DB='true'",
             ),
             "gateway missing caddy data dir": (
                 base.replace('      MACPROVIDER_GATEWAY_CADDY_DATA_DIR: "/var/lib/malibu-caddy-data"\n', ""),

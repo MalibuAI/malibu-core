@@ -312,3 +312,86 @@ func TestReplicationUnfenceAbortsActiveDrainImmediately(t *testing.T) {
 	srv.pruneDemandTelemetryRetention(context.Background(), time.Second)
 	srv.SetReplicationFenced(false)
 }
+
+func TestReplicationDemoteResetGuardrailsAndIdempotency(t *testing.T) {
+	var demoteCalls atomic.Int32
+	var shutdownCalls atomic.Int32
+	h, srv := newReadinessHarness(t, func(cfg *config.Config) {
+		cfg.Coordinator.OperatorKey = "op_secret"
+	}, WithReplicationFence(ReplicationFenceHooks{
+		Role: "primary",
+		Generations: func() map[string]string {
+			return map[string]string{"gateway": "abcd1234/5", "seller": "ef001122/3"}
+		},
+		DemoteReset: func(ctx context.Context) ([]string, error) {
+			demoteCalls.Add(1)
+			return []string{"/var/lib/malibu-gateway/gateway.db"}, nil
+		},
+		TriggerShutdown: func() {
+			shutdownCalls.Add(1)
+		},
+	}))
+
+	post := func(path, auth, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, path, bytes.NewBufferString(body))
+		if auth != "" {
+			req.Header.Set("Authorization", auth)
+		}
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, req)
+		return rr
+	}
+
+	validBody := `{"confirm":"reset-fenced-primary","expected_generations":{"gateway":"abcd1234/5","seller":"ef001122/3"}}`
+	if rr := post("/admin/replication/demote-reset", "", validBody); rr.Code != http.StatusUnauthorized {
+		t.Fatalf("no auth = %d, want 401", rr.Code)
+	}
+	if rr := post("/admin/replication/demote-reset", "Bearer op_secret", `{"confirm":"wrong","expected_generations":{"gateway":"abcd1234/5"}}`); rr.Code != http.StatusBadRequest {
+		t.Fatalf("bad confirm = %d, want 400", rr.Code)
+	}
+	if rr := post("/admin/replication/demote-reset", "Bearer op_secret", validBody); rr.Code != http.StatusConflict {
+		t.Fatalf("unfenced demote = %d, want 409", rr.Code)
+	}
+
+	// Fence + drain cleanly first.
+	if rr := post("/admin/replication/fence", "Bearer op_secret", `{"drain_timeout_seconds":2}`); rr.Code != http.StatusOK {
+		t.Fatalf("fence = %d (%s), want 200", rr.Code, rr.Body.String())
+	}
+	// Generation mismatch refused.
+	if rr := post("/admin/replication/demote-reset", "Bearer op_secret", `{"confirm":"reset-fenced-primary","expected_generations":{"gateway":"abcd1234/4","seller":"ef001122/3"}}`); rr.Code != http.StatusConflict {
+		t.Fatalf("gen mismatch = %d, want 409", rr.Code)
+	}
+	// Exact match succeeds and triggers shutdown.
+	rr := post("/admin/replication/demote-reset", "Bearer op_secret", validBody)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("demote-reset = %d (%s), want 200", rr.Code, rr.Body.String())
+	}
+	if demoteCalls.Load() != 1 {
+		t.Fatalf("demoteCalls = %d, want 1", demoteCalls.Load())
+	}
+	// Idempotent retry returns 200 without calling hook again.
+	rr2 := post("/admin/replication/demote-reset", "Bearer op_secret", validBody)
+	if rr2.Code != http.StatusOK || !bytes.Contains(rr2.Body.Bytes(), []byte(`"already_demoted":true`)) {
+		t.Fatalf("idempotent retry = %d (%s), want 200 already_demoted", rr2.Code, rr2.Body.String())
+	}
+	if demoteCalls.Load() != 1 {
+		t.Fatalf("demoteCalls after retry = %d, want 1", demoteCalls.Load())
+	}
+	// Unfence and fence are permanently refused after demote.
+	if rr := post("/admin/replication/unfence", "Bearer op_secret", `{}`); rr.Code != http.StatusConflict {
+		t.Fatalf("unfence after demote = %d, want 409", rr.Code)
+	}
+	if rr := post("/admin/replication/fence", "Bearer op_secret", `{}`); rr.Code != http.StatusConflict {
+		t.Fatalf("fence after demote = %d, want 409", rr.Code)
+	}
+	if !srv.NotReady() {
+		t.Fatal("demote-reset must mark server not ready")
+	}
+	deadline := time.Now().Add(time.Second)
+	for shutdownCalls.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if shutdownCalls.Load() != 1 {
+		t.Fatalf("shutdownCalls = %d, want 1", shutdownCalls.Load())
+	}
+}

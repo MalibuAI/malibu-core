@@ -9,10 +9,13 @@
 #     docker-compose.prod.yaml reuses the exact same replicated volumes.
 #   - Does NOT run db-import (seeds fresh volumes over peer mTLS).
 #   - Does NOT publish :443 or :9444 (never accepts buyer TLS or inbound peer).
+#   - Publishes :8080 only (auto_https off, PROXY protocol required, no
+#     NET_BIND_SERVICE) forwarding only bearer-authenticated
+#     /admin/replication/{status,promote} and /healthz to 172.30.251.3:9443.
 #   - Derives the shared Ed25519 peer seed from dstack getKey via peer-key-init
 #     into a tmpfs volume (0400). Never accepts env-supplied peer seeds.
-#   - Exposes internal-only /readyz (503, role="standby"), /healthz, and /metrics
-#     on 172.30.251.3:9443; Caddy waits on /readyz so it never binds :443.
+#   - Keeps internal /readyz returning 503 (role="standby") on 172.30.251.3:9443
+#     and never exposes /readyz or /metrics on :8080.
 #   - Uses subnet 172.30.251.0/29 (distinct from prod's 172.30.250.0/29) so
 #     switching a replicated CVM from prod to standby never hits pool overlap.
 #   - netns mounts peer-key:/run/malibu-peer:ro so the tmpfs seed stays pinned
@@ -157,13 +160,46 @@ x-malibu-templates:
         persist_config off
         auto_https off
         grace_period 60s
+        servers :8080 {
+            listener_wrappers {
+                proxy_protocol {
+                    timeout 5s
+                    fallback_policy require
+                }
+            }
+        }
     }
 
     http://:8080 {
         log {
             output discard
         }
-        respond "standby" 503
+
+        @admin_repl {
+            path /admin/replication/status /admin/replication/promote
+        }
+        handle @admin_repl {
+            reverse_proxy 172.30.251.3:9443 {
+                header_up X-Forwarded-For {remote_host}
+                header_up X-Real-IP {remote_host}
+                header_up X-Forwarded-Proto https
+            }
+        }
+
+        @health {
+            path /healthz
+        }
+        handle @health {
+            reverse_proxy 172.30.251.3:9443 {
+                header_up X-Forwarded-For {remote_host}
+                header_up X-Real-IP {remote_host}
+                header_up X-Forwarded-Proto https
+            }
+        }
+
+        handle {
+            respond "standby" 503
+        }
     }
 
 services:
@@ -275,10 +311,11 @@ services:
 
   caddy:
     image: caddy:2.11.9-alpine@sha256:fc9cbc100585871d18d4e451cca7021785c90a7006087427ae5ceb3e4efe6424
-    # Standby Caddy waits on /readyz (which always answers 503 on standby) and
-    # publishes no ports, so it never binds :443 and never runs ACME issuance.
+    # Standby Caddy waits on /healthz and publishes :8080 only (no :443, no
+    # NET_BIND_SERVICE, auto_https off), forwarding only bearer-authenticated
+    # /admin/replication/{status,promote} and /healthz.
     # Runs as 65532:65532 to match nonroot gateway ownership on caddy-data.
-    command: ["/bin/sh", "-c", "trap 'exit 0' TERM; until wget -q -T 2 -O /dev/null http://172.30.251.3:9443/readyz; do sleep 1; done; exec caddy run --config /etc/caddy/Caddyfile --adapter caddyfile"]
+    command: ["/bin/sh", "-c", "trap 'exit 0' TERM; until wget -q -T 2 -O /dev/null http://172.30.251.3:9443/healthz; do sleep 1; done; exec caddy run --config /etc/caddy/Caddyfile --adapter caddyfile"]
     user: "65532:65532"
     depends_on:
       config-init:
@@ -291,6 +328,8 @@ services:
     networks:
       edge:
         ipv4_address: 172.30.251.2
+    ports:
+      - "8080:8080"
     stop_grace_period: 75s
     environment:
       XDG_DATA_HOME: /var/lib/malibu-caddy-data
@@ -301,8 +340,6 @@ services:
     read_only: true
     cap_drop:
       - ALL
-    cap_add:
-      - NET_BIND_SERVICE
     ipc: private
     pids_limit: 256
     ulimits:

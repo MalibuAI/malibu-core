@@ -117,7 +117,7 @@ status() {
   docker exec "$CID" sh -c "wget -S -O /dev/null 'http://127.0.0.1:18080$1' 2>&1 | awk '/^  HTTP\\//{print \$2; exit}'"
 }
 
-admin_paths="/admin/ /admin/metrics /admin/explorer/ /admin/explorer/js/dashboard.js /admin//partners /admin/%2e%2e/poolz /admin/ledger/summary?x=1"
+admin_paths="/admin/ /admin/metrics /admin/explorer/ /admin/explorer/js/dashboard.js /admin//partners /admin/%2e%2e/admin/metrics /admin/x/%2e%2e/%2e%2e/admin/metrics /admin/ledger/summary?x=1"
 
 # Allow directory absent (first deploy) and present but empty: /admin/ is
 # refused, /poolz is forwarded.

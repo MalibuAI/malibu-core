@@ -1,6 +1,6 @@
 # SPEC-052 - Prepaid Wallet Balance
 
-**Version:** 0.9.0
+**Version:** 0.9.1
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/Augustas11/macprovider/issues/2644
@@ -9,7 +9,7 @@ Issue: https://github.com/Augustas11/macprovider/issues/2644
 {
   "spec_id": "SPEC-052",
   "title": "Prepaid Wallet Balance",
-  "version": "0.9.0",
+  "version": "0.9.1",
   "path": "specs/SPEC-052-prepaid-wallet-balance.md",
   "status": "draft",
   "owner": "@Augustas11",
@@ -346,7 +346,8 @@ in `deposit_rails` and a `stripe_card` descriptor (`enabled`, `currency`,
 - **One-time card top-up (`POST /v1/balance/stripe/checkout`):**
   - Requires a non-ephemeral API key that is not key-budget locked (`403
     key_budget_locked`). Fails closed with `503 stripe_unavailable` when
-    disabled and `403 stripe_account_frozen` while a dispute is open.
+    disabled and `403 stripe_account_frozen` while a dispute is open or the
+    account is frozen (SPEC-005 §2.1f).
   - Accepts `{"amount_usd": number, "save_payment_method": bool}` in whole
     cents within `[min_topup_credits, max_topup_credits]` (defaults `$9.00` to
     `$500.00`, aligned with the `$9` Starter Plan; `preset_amounts_usd`
@@ -391,12 +392,14 @@ in `deposit_rails` and a `stripe_card` descriptor (`enabled`, `currency`,
     routed, and media prepaid admissions), checkouts are refused, and
     auto-recharge is disabled until resolved (`charge.dispute.closed` `won`
     restores clawed-back credits and unfreezes when no open disputes remain).
+    `radar.early_fraud_warning.created` freezes the account (SPEC-005 §2.1f)
+    until an operator releases it; a won dispute does not release that freeze.
 - **Auto-recharge (`GET` / `PATCH /v1/balance/auto-recharge`):**
   - `PATCH` updates `enabled`, `trigger_usd` (`>= $1.00`), `recharge_usd`
     (within top-up bounds), and `monthly_cap_usd` (`>= recharge_usd`, capped at
     `auto_recharge_max_monthly_cap_usd`, default `$10,000.00`). Key-budget-locked
     keys may `GET` but receive `403 key_budget_locked` on `PATCH`. Enabling
-    requires a saved payment method and `!dispute_frozen`.
+    requires a saved payment method, `!dispute_frozen` and no account freeze.
   - Coordinator sweeps due accounts with an atomic per-account single-flight
     lease (`inflight_attempt_id`, `inflight_until_utc`) and deterministic Stripe
     `Idempotency-Key: autorecharge:<attempt_id>`, enforces the UTC-month cap,
@@ -414,6 +417,7 @@ one wallet top-up followed by one paid request through the Malibu gateway.
 
 ## 5. Changelog
 
+- 0.9.1 - SPEC-052-R008: account freezes (operator or Stripe early fraud warning, SPEC-005 §2.1f) refuse card payments with `stripe_account_frozen`.
 - 0.9.0 - Document optional `base_hd` per-account watch-only BIP-44 Base USDC deposit descriptor on `GET /v1/balance` (cross-referenced to SPEC-053-R007).
 - 0.8.0 - Align SPEC-052-R008 Stripe default minimum top-up to `$9.00` (matching the `$9` Starter Plan), expose bounded Malibu Plans `preset_amounts_usd` (`$9/$19/$49/$149`) on `GET /v1/balance`, and fix fallback Checkout redirect URLs to `/console/balance/?stripe=success|cancel` on allowlisted `malibu.tech` origins.
 - 0.7.1 - Track monotonic unspent crypto headroom (`prepaid_crypto_headroom`) across crypto deposit credits and fleet/routed/media USDC charges for symmetric SPEC-052-R008 affiliate/seller eligibility (`debitCryptoHeadroomTx` / `creditCryptoHeadroomTx`).

@@ -592,6 +592,11 @@ func (s *Service) writeBalance(w http.ResponseWriter, r *http.Request, accountID
 	if b.StripeDisputeFrozen {
 		body["stripe_dispute_frozen"] = true
 	}
+	// Kept apart from stripe_dispute_frozen: the gateway ends a wallet's free
+	// tier for good on a dispute, and a freeze can be released.
+	if b.AccountFrozen {
+		body["account_frozen"] = true
+	}
 	if b.StripeClawbackOwed > 0 {
 		body["stripe_clawback_owed_usd"] = formatUSDC(b.StripeClawbackOwed)
 	}

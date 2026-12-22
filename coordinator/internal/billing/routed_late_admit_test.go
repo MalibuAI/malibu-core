@@ -133,6 +133,7 @@ func TestRoutedOfflineEligibleShapeRules(t *testing.T) {
 		"wholesale": routedOfflineEligibleShape(funded, false, true, "m"),
 		"dispute":   routedOfflineEligibleShape(PrepaidBalance{PaidCredits: 1, StripeDisputeFrozen: true}, false, false, "m"),
 		"clawback":  routedOfflineEligibleShape(PrepaidBalance{PaidCredits: 1, StripeClawbackOwed: 1}, false, false, "m"),
+		"frozen":    routedOfflineEligibleShape(PrepaidBalance{PaidCredits: 1, AccountFrozen: true}, false, false, "m"),
 		"free sku":  routedOfflineEligibleShape(funded, false, false, "llama-3.2-3b-instruct-free"),
 	} {
 		if ok {

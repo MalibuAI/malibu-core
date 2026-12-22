@@ -502,6 +502,19 @@ func (s *Service) ChangeUnlimitedSeats(ctx context.Context, accountID string, se
 		return UnlimitedSeatsUnchanged, nil
 	}
 	increase := seats > item.Quantity
+	if increase {
+		// More seats charge the card now; a frozen account may still cancel
+		// or give up seats.
+		_, ss, ok := s.unlimitedCard()
+		if !ok || ss == nil {
+			return "", ErrUnlimitedCardUnavailable
+		}
+		if frozen, err := ss.AccountFrozen(ctx, accountID); err != nil {
+			return "", err
+		} else if frozen {
+			return "", billing.ErrStripeAccountFrozen
+		}
+	}
 	updated, err := s.stripeClient.UpdateSubscriptionSeats(ctx, st.ID, item.ID, seats, increase)
 	if err != nil {
 		return "", fmt.Errorf("%w: update seats: %v", ErrStripeUpstream, err)
@@ -1166,8 +1179,8 @@ func renewalInvoice(inv stripeInvoice, st stripeSubscription) bool {
 // errors included, for 24 hours). Nothing is minted here; invoice.paid
 // records the payment exactly once.
 func (s *Service) handleUnlimitedInvoiceCreated(ctx context.Context, eventID, invoiceID string) unlimitedEventResult {
-	us, _, ok := s.unlimitedCard()
-	if !ok || strings.TrimSpace(invoiceID) == "" {
+	us, ss, ok := s.unlimitedCard()
+	if !ok || ss == nil || strings.TrimSpace(invoiceID) == "" {
 		return unlimitedEventResult{}
 	}
 	ctx, cancel := context.WithTimeout(ctx, unlimitedRenewalChargeTimeout)
@@ -1210,6 +1223,10 @@ func (s *Service) handleUnlimitedInvoiceCreated(ctx context.Context, eventID, in
 		// The ledger does not know the subscription on this account, or ended
 		// it: never charge early. The subscription paths cancel it.
 		s.cfg.Logger.Warn().Str("event_id", eventID).Str("invoice_id", inv.ID).Str("subscription_id", st.ID).Bool("found", found).Msg("unlimited webhook: renewal not charged early; ledger has no live subscription")
+		return done
+	}
+	if frozen, err := ss.AccountFrozen(ctx, accountID); err != nil || frozen {
+		s.cfg.Logger.Warn().Err(err).Str("event_id", eventID).Str("invoice_id", inv.ID).Str("subscription_id", st.ID).Str("account_id", accountID).Bool("frozen", frozen).Msg("unlimited webhook: renewal not charged early; account frozen or freeze unknown")
 		return done
 	}
 	if inv.Status == "draft" {

@@ -42,6 +42,8 @@ var defaultStripePresetCredits = []int64{
 // top-ups, webhooks, refunds/disputes, and auto-recharge (SPEC-052-R008).
 type StripeStore interface {
 	GetStripeCustomer(ctx context.Context, accountID string) (billing.StripeCustomer, bool, error)
+	AccountFrozen(ctx context.Context, accountID string) (bool, error)
+	FreezeOnFraudWarning(ctx context.Context, warningID, paymentIntentID, fraudType string, now time.Time) (accountID string, frozen bool, err error)
 	BindStripeCustomer(ctx context.Context, accountID, stripeCustomerID string, now time.Time) (billing.StripeCustomer, error)
 	CreditStripeDeposit(ctx context.Context, in billing.StripeDepositInput, now time.Time) (billing.StripeDepositResult, error)
 	ApplyStripeRefund(ctx context.Context, eventID, paymentIntentID string, cumulativeRefundedCredits int64, now time.Time) (bool, error)
@@ -274,8 +276,15 @@ func (s *Service) createStripeCheckout(w http.ResponseWriter, r *http.Request, a
 		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "stripe_unavailable", "Could not initialize card checkout")
 		return
 	}
-	if exists && cust.DisputeFrozen {
-		writeError(w, http.StatusForbidden, "permission_error", "stripe_account_frozen", "Card top-ups are suspended while a payment dispute is open")
+	// A freeze also covers accounts with no Stripe customer yet.
+	accountFrozen, err := ss.AccountFrozen(r.Context(), accountID)
+	if err != nil {
+		s.cfg.Logger.Warn().Err(err).Str("account_id", accountID).Msg("account freeze lookup failed")
+		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "stripe_unavailable", "Could not initialize card checkout")
+		return
+	}
+	if accountFrozen || cust.DisputeFrozen {
+		writeError(w, http.StatusForbidden, "permission_error", "stripe_account_frozen", "Card payments are suspended while this account is under payment review")
 		return
 	}
 	customerID := cust.StripeCustomerID
@@ -591,6 +600,36 @@ func (s *Service) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusOK, resp)
 
+	case "radar.early_fraud_warning.created":
+		var obj struct {
+			ID            string `json:"id"`
+			PaymentIntent string `json:"payment_intent"`
+			FraudType     string `json:"fraud_type"`
+		}
+		if err := json.Unmarshal(event.Data.Object, &obj); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Malformed early fraud warning object")
+			return
+		}
+		if strings.TrimSpace(obj.ID) == "" || strings.TrimSpace(obj.PaymentIntent) == "" {
+			s.cfg.Logger.Warn().Str("event_id", event.ID).Str("warning_id", obj.ID).Msg("stripe early fraud warning without a payment intent; no account frozen")
+			writeJSON(w, http.StatusOK, map[string]any{"received": true, "ignored": true})
+			return
+		}
+		acctID, frozen, err := ss.FreezeOnFraudWarning(r.Context(), obj.ID, obj.PaymentIntent, obj.FraudType, now)
+		if err != nil {
+			msg := "Could not record early fraud warning"
+			if errors.Is(err, billing.ErrStripePaymentNotFound) {
+				msg = "Referenced payment not yet recorded; retry shortly"
+			}
+			s.cfg.Logger.Warn().Err(err).Str("event_id", event.ID).Str("warning_id", obj.ID).Str("payment_intent_id", obj.PaymentIntent).Msg("stripe early fraud warning not applied; requesting retry")
+			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "stripe_unavailable", msg)
+			return
+		}
+		s.cfg.Logger.Warn().Str("event_id", event.ID).Str("warning_id", obj.ID).Str("account_id", acctID).Str("payment_intent_id", obj.PaymentIntent).Bool("frozen", frozen).Msg("stripe early fraud warning received")
+		// The gateway re-reads the balance and sees account_frozen.
+		// revoke_free_tier would record a dispute, which is permanent.
+		writeJSON(w, http.StatusOK, map[string]any{"received": true, "account_id": acctID, "recheck_free_tier": true})
+
 	case "charge.dispute.closed":
 		var obj struct {
 			ID     string `json:"id"`
@@ -684,6 +723,7 @@ func formatAutoRechargeResponse(st billing.AutoRechargeSettings) map[string]any 
 		"cooldown_until":       st.CooldownUntilUTC,
 		"last_recharged_at":    st.LastRechargedAtUTC,
 		"dispute_frozen":       st.DisputeFrozen,
+		"account_frozen":       st.AccountFrozen,
 		"clawback_owed_usd":    formatUSDC(st.ClawbackOwedCredits),
 	}
 }
@@ -765,7 +805,7 @@ func (s *Service) patchAutoRecharge(w http.ResponseWriter, r *http.Request, acco
 	case errors.Is(err, billing.ErrStripeNoPaymentMethod):
 		writeError(w, http.StatusConflict, "invalid_request_error", "no_payment_method", "Complete a card top-up with save_payment_method=true before enabling auto-recharge")
 	case errors.Is(err, billing.ErrStripeAccountFrozen):
-		writeError(w, http.StatusForbidden, "permission_error", "stripe_account_frozen", "Auto-recharge is unavailable while a dispute or clawback balance is open")
+		writeError(w, http.StatusForbidden, "permission_error", "stripe_account_frozen", "Auto-recharge is unavailable while this account is under payment review")
 	default:
 		writeError(w, http.StatusServiceUnavailable, "service_unavailable", "stripe_unavailable", "Could not update auto-recharge settings")
 	}
@@ -790,6 +830,13 @@ func (s *Service) reconcileAutoRecharges(ctx context.Context, ss StripeStore) {
 		amountCents := item.RechargeCredits / 10_000
 		if amountCents <= 0 {
 			_ = ss.CompleteAutoRechargeAttempt(ctx, item.AccountID, item.AttemptID, false, true, true, "invalid_amount", 0, s.now().UTC())
+			continue
+		}
+		// The claim checked the freeze for the whole batch; check again right
+		// before the charge. The lease expires on its own, and the unchanged
+		// attempt runs again after a release.
+		if frozen, fErr := ss.AccountFrozen(ctx, item.AccountID); fErr != nil || frozen {
+			s.cfg.Logger.Warn().Err(fErr).Str("account_id", item.AccountID).Str("attempt_id", item.AttemptID).Bool("frozen", frozen).Msg("stripe auto-recharge skipped before charge")
 			continue
 		}
 		pi, apiErr, callErr := s.stripeClient.CreateOffSessionPaymentIntent(ctx, stripeOffSessionPIReq{

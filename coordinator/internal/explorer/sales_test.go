@@ -1129,3 +1129,56 @@ func TestSalesPendingPromoExcludesAccountAndNegativeUpdateReincludes(t *testing.
 		t.Fatalf("hourly_spend[0]=%v want requests=1 credits=750 accounts=1", row)
 	}
 }
+
+func TestSalesSinglePassHoldsDistinctAccountCount(t *testing.T) {
+	h, db := newTestExplorer(t, nil)
+	now := time.Now().UTC().Truncate(time.Hour).Add(10 * time.Minute)
+	stamp := now.Format(time.RFC3339Nano)
+	day := now.Format("2006-01-02")
+	hour := now.Format("2006-01-02T15")
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := db.Exec(q, args...); err != nil {
+			t.Fatalf("exec: %v\n%s", err, q)
+		}
+	}
+	// Same account has both a fleet prepaid_holds charge and a routed charge in the same hour and day.
+	exec(`INSERT INTO prepaid_holds (account_id, request_id, model, bound_credits, after_credit_id, status,
+		charged_credits, created_at_utc, process_epoch)
+		VALUES ('acct_both', 'fr1', 'm/a', 0, 0, 'charged', 300, ?, 'e')`, stamp)
+	exec(`INSERT INTO routed_billing_charges (hold_id, request_id, account_id, model, normalized_model, funding, day,
+		prompt_tokens, completion_tokens, cached_prompt_tokens, prompt_rate_per_mtok, prompt_cache_hit_rate_per_mtok,
+		completion_rate_per_mtok, global_multiplier_ppm, gross_credits, operator_credits, settle_reason, charged_at, unlimited_applied)
+		VALUES ('rh1', 'rr1', 'acct_both', 'm', 'm/a', 'prepaid', ?, 10, 5, 0, 1000000, 0, 2000000, 1000000, 700, 700, 'ok', ?, 0)`,
+		day, stamp)
+
+	bStore, err := billing.NewStore(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := bStore.BackfillRoutedChargeRollupsSync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+
+	resp := requestExplorer(t, h, http.MethodGet, "/admin/explorer/sales?days=7&spend_hours=24", "operator-key")
+	if resp.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", resp.Code, resp.Body.String())
+	}
+	body := decodeObject(t, resp)
+	hs := body["hourly_spend"].([]any)
+	if len(hs) != 1 {
+		t.Fatalf("hourly_spend=%v want 1 merged row", hs)
+	}
+	hRow := hs[0].(map[string]any)
+	if hRow["hour"] != hour || hRow["model"] != "m/a" || hRow["requests"] != float64(2) || hRow["credits"] != float64(1000) || hRow["accounts"] != float64(1) {
+		t.Fatalf("hourly_spend[0]=%v want hour=%s model=m/a requests=2 credits=1000 accounts=1", hRow, hour)
+	}
+	ds := body["daily_spend"].([]any)
+	if len(ds) != 1 {
+		t.Fatalf("daily_spend=%v want 1 merged row", ds)
+	}
+	dRow := ds[0].(map[string]any)
+	if dRow["day"] != day || dRow["requests"] != float64(2) || dRow["credits"] != float64(1000) || dRow["accounts"] != float64(1) {
+		t.Fatalf("daily_spend[0]=%v want day=%s requests=2 credits=1000 accounts=1", dRow, day)
+	}
+}

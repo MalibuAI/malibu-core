@@ -523,6 +523,19 @@ func (h *Handler) handleWalletChallenge(w http.ResponseWriter, r *http.Request, 
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_wallet", err.Error())
 		return
 	}
+	// A bound payout wallet can be bound again but not replaced here (see
+	// handleBindWallet), so no challenge is issued for a request that the
+	// bind step would refuse. A blank stored address counts as unbound.
+	cur, err := h.deps.Store.AccountPayoutWalletFor(r.Context(), accountID)
+	if err != nil {
+		h.deps.Logger.Warn().Err(err).Msg("wallet challenge lookup failed")
+		writeError(w, http.StatusServiceUnavailable, "server_error", "challenge_failed", "Could not create wallet binding challenge")
+		return
+	}
+	if cur != nil && !billing.SamePayoutWallet(cur.WalletAddress, canon) {
+		writeWalletAlreadyBound(w)
+		return
+	}
 	ch, err := h.deps.Store.CreatePayoutWalletChallenge(r.Context(), accountID, canon, h.deps.Now())
 	if err != nil {
 		h.deps.Logger.Warn().Err(err).Msg("wallet challenge failed")
@@ -569,6 +582,16 @@ func (h *Handler) handleWalletChallenge(w http.ResponseWriter, r *http.Request, 
 	})
 }
 
+// writeWalletAlreadyBound is the 409 for a request to bind a payout wallet
+// that differs from the one the account already has bound.
+func writeWalletAlreadyBound(w http.ResponseWriter) {
+	writeError(w, http.StatusConflict, "invalid_request_error", "wallet_already_bound", "A different payout wallet is already bound to this account. Contact support to change it")
+}
+
+// handleBindWallet binds the account's Base payout wallet from an EIP-712
+// signature by that wallet. The first bind is accepted, and so is binding
+// the already-bound wallet again. A bound wallet is not replaced through
+// this endpoint: a different wallet is refused with 409 wallet_already_bound.
 func (h *Handler) handleBindWallet(w http.ResponseWriter, r *http.Request, accountID string, ghID int64) {
 	if h.verifyingContract == "" {
 		writeError(w, http.StatusServiceUnavailable, "server_error", "verifying_contract_unset", "Payout wallet binding is not configured on this coordinator")
@@ -626,6 +649,10 @@ func (h *Handler) handleBindWallet(w http.ResponseWriter, r *http.Request, accou
 	bound, err := h.deps.Store.BindAccountPayoutWallet(
 		r.Context(), accountID, ghID, canon, req.Nonce, req.Signature, "0x"+hex.EncodeToString(digest[:]), h.deps.Now(),
 	)
+	if errors.Is(err, billing.ErrAccountPayoutWalletAlreadyBound) {
+		writeWalletAlreadyBound(w)
+		return
+	}
 	if err != nil {
 		h.deps.Logger.Warn().Err(err).Msg("bind payout wallet failed")
 		writeError(w, http.StatusServiceUnavailable, "server_error", "bind_wallet_failed", "Could not bind payout wallet")

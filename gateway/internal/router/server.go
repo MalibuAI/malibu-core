@@ -49,6 +49,8 @@ type Server struct {
 	readiness readinessState
 	// dbWrite is the /healthz check of the database write connection.
 	dbWrite dbWriteProbe
+	// backgroundSteps times the periodic settlement work.
+	backgroundSteps backgroundStepTimes
 	// replicationMetrics, when set on a replication primary, appends
 	// gateway_replication_* gauges to operator-visible /metrics output.
 	replicationMetrics func() string
@@ -73,7 +75,8 @@ type Server struct {
 	cfgPath                string
 	store                  Store
 	// readOnlyStore, when non-nil, backs GET-only handlers (explorer +
-	// /v1/usage). M2-4 / PERF-4: the primary `store` is capped at
+	// /v1/usage) and background reads whose caller re-checks each row
+	// before it writes. M2-4 / PERF-4: the primary `store` is capped at
 	// MaxOpenConns=1 to serialize BEGIN IMMEDIATE writes; a slow explorer
 	// query on the same handle blocks ReserveQuota on the money path.
 	// Routing reads through a second handle (opened by main.go via
@@ -355,7 +358,8 @@ type Store interface {
 }
 
 // ReadStore is the narrow, write-free view of the gateway database used
-// by GET-only handlers (explorer + /v1/usage). M2-4 / PERF-4: the
+// by GET-only handlers (explorer + /v1/usage) and by background reads that
+// tolerate a snapshot: such a caller re-checks before it writes. M2-4 / PERF-4: the
 // router routes reads through ReadStore so a future handler can't
 // accidentally call ReserveQuota / SettleReservation / SetCapacityTier
 // through readStore() — that's a compile error. Bound by what
@@ -384,6 +388,10 @@ type ReadStore interface {
 	AdminGetSupportTicket(ctx context.Context, ticketID string) (storage.SupportTicket, []storage.SupportTicketMessage, error)
 	AdminListSupportDrafts(ctx context.Context, ticketID string) ([]storage.SupportTicketDraft, error)
 	CountActiveVisitorSupportTickets(ctx context.Context, since time.Time) (int, error)
+	// The settlement reconciler's periodic listing; the store re-checks each
+	// hold in its own write transaction before it is acted on.
+	ListDueSettlementHeldReservations(ctx context.Context, limit int, now time.Time) ([]storage.ActiveReservation, error)
+	SettlementHoldBacklogStats(ctx context.Context, now time.Time) (storage.SettlementHoldBacklogStats, error)
 }
 
 type Option func(*Server)
@@ -786,6 +794,7 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.privacyMetricsAllowed(r) { // database load is internal
 		_, _ = w.Write([]byte(s.dbWritePrometheus()))
+		_, _ = w.Write([]byte(s.backgroundSteps.prometheus()))
 	}
 	if s.replicationMetrics != nil && s.privacyMetricsAllowed(r) {
 		_, _ = w.Write([]byte(s.replicationMetrics()))
@@ -3705,33 +3714,34 @@ var gatewayPermanentCodes = map[string]bool{
 	"upstream_error":           true,
 	// Wallet sign-in (SIWS / SIWE) auth codes: retrying an identical invalid,
 	// expired, or already-consumed wallet challenge cannot succeed.
-	"invalid_wallet_chain":            true,
-	"invalid_wallet_address":          true,
-	"invalid_wallet_domain":           true,
-	"challenge_generation_failed":     true,
-	"challenge_format_failed":         true,
-	"wallet_challenge_rate_limited":   true,
-	"challenge_store_failed":          true,
-	"invalid_challenge":               true,
-	"challenge_lookup_failed":         true,
-	"challenge_reused":                true,
-	"challenge_expired":               true,
-	"challenge_mismatch":              true,
-	"challenge_message_mismatch":      true,
-	"invalid_signature":               true,
-	"api_key_generation_failed":       true,
-	"wallet_login_failed":             true,
-	"invalid_json":                    true,
-	"replication_not_primary":         true,
-	"invalid_drain_timeout":           true,
-	"replication_fence_aborted":       true,
-	"replication_demote_in_progress":  true,
-	"invalid_demote_confirmation":     true,
-	"replication_not_fenced_drained":  true,
-	"replication_requests_in_flight":  true,
-	"replication_journal_not_empty":   true,
-	"replication_generation_mismatch": true,
-	"demote_reset_failed":             true,
+	"invalid_wallet_chain":             true,
+	"invalid_wallet_address":           true,
+	"invalid_wallet_domain":            true,
+	"challenge_generation_failed":      true,
+	"challenge_format_failed":          true,
+	"wallet_challenge_rate_limited":    true,
+	"challenge_store_failed":           true,
+	"invalid_challenge":                true,
+	"challenge_lookup_failed":          true,
+	"challenge_reused":                 true,
+	"challenge_expired":                true,
+	"challenge_mismatch":               true,
+	"challenge_message_mismatch":       true,
+	"invalid_signature":                true,
+	"api_key_generation_failed":        true,
+	"wallet_login_failed":              true,
+	"invalid_json":                     true,
+	"replication_not_primary":          true,
+	"invalid_drain_timeout":            true,
+	"replication_fence_aborted":        true,
+	"replication_fence_prepare_failed": true,
+	"replication_demote_in_progress":   true,
+	"invalid_demote_confirmation":      true,
+	"replication_not_fenced_drained":   true,
+	"replication_requests_in_flight":   true,
+	"replication_journal_not_empty":    true,
+	"replication_generation_mismatch":  true,
+	"demote_reset_failed":              true,
 }
 
 func gatewayRetryable(code string) bool {

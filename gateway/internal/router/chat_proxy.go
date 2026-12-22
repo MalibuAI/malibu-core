@@ -2107,6 +2107,10 @@ func (s *Server) forwardStreamingChatWithPolicy(w http.ResponseWriter, r *http.R
 	var progressDeadline time.Time
 	var emitted int64
 	var serializedEmitted int64
+	// opaqueDeliveredTokens is the delivered-size lower bound for the
+	// encrypted frames written to the buyer on a relay-blind stream. It is
+	// derived from clear frame fields only; frame content is never read.
+	var opaqueDeliveredTokens int64
 	var reported *tokenUsage
 	var privacyStream relayblind.PrivacyStreamGate
 	if exec := relayBlindExecutionFor(r); exec != nil && exec.Privacy != nil {
@@ -2162,6 +2166,28 @@ func (s *Server) forwardStreamingChatWithPolicy(w http.ResponseWriter, r *http.R
 	gatewaySerializedEstimatedCompletion := func() int64 {
 		return estimateStreamingCompletionTokens(maxInt64(emitted, serializedEmitted), maxTokens)
 	}
+	// deliveredEstimatedCompletion is the delivered completion for a stream
+	// that ends before its terminal marker. On a stream of encrypted frames
+	// it is the provider-reported completion once the clear usage arrived;
+	// before that it is the larger of the clear-text estimate and the
+	// delivered-size lower bound of the frames, capped by the reserved
+	// output.
+	deliveredEstimatedCompletion := func() int64 {
+		if opaqueDeliveredTokens == 0 {
+			return gatewayContentEstimatedCompletion()
+		}
+		if reported != nil && !invalidReportedUsage {
+			return reported.CompletionTokens
+		}
+		completion := maxInt64(gatewayContentEstimatedCompletion(), opaqueDeliveredTokens)
+		if completion > maxStreamingCompletionTokens(maxTokens) {
+			completion = maxStreamingCompletionTokens(maxTokens)
+		}
+		if exec := relayBlindExecutionFor(r); exec != nil && completion > exec.Metadata.MaxOutputTokens {
+			completion = exec.Metadata.MaxOutputTokens
+		}
+		return completion
+	}
 	cleanLengthFallbackCompletion := func(observedBytes int64) int64 {
 		completion := estimateStreamingCompletionTokens(maxInt64(maxInt64(emitted, serializedEmitted), observedBytes), maxTokens)
 		if completion == 0 && maxTokens > 0 {
@@ -2212,7 +2238,7 @@ func (s *Server) forwardStreamingChatWithPolicy(w http.ResponseWriter, r *http.R
 			settleReported("stream_truncated")
 			return
 		}
-		s.settleStreamingAfterCommitWithCoordinatorFinality(r, subject, promptEstimate, gatewaySerializedEstimatedCompletion(), maxUsageTokens, "gateway_estimated", "stream_truncated", reservationWindow, resp)
+		s.settleStreamingAfterCommitWithCoordinatorFinality(r, subject, promptEstimate, maxInt64(gatewaySerializedEstimatedCompletion(), deliveredEstimatedCompletion()), maxUsageTokens, "gateway_estimated", "stream_truncated", reservationWindow, resp)
 	}
 	settleObservedContent := func(outcome string) {
 		if estimateTokensFromBytes(emitted) > maxStreamingCompletionTokens(maxTokens) {
@@ -2225,7 +2251,7 @@ func (s *Server) forwardStreamingChatWithPolicy(w http.ResponseWriter, r *http.R
 				Action:  settlementFinalityHold,
 				Outcome: outcome,
 				Reason:  "gateway_" + outcome,
-			}, resp.Header, promptEstimate, gatewayContentEstimatedCompletion(), maxUsageTokens, "gateway_estimated", outcome, reservationWindow) {
+			}, resp.Header, promptEstimate, deliveredEstimatedCompletion(), maxUsageTokens, "gateway_estimated", outcome, reservationWindow) {
 				slog.Error("gateway failed to persist local terminal streaming settlement hold",
 					"request_id", requestID(r),
 					"account_id", subject.AccountID,
@@ -2234,7 +2260,7 @@ func (s *Server) forwardStreamingChatWithPolicy(w http.ResponseWriter, r *http.R
 			}
 			return
 		}
-		s.settleAfterCommit(r, subject, promptEstimate, gatewayContentEstimatedCompletion(), maxUsageTokens, "gateway_estimated", outcome, reservationWindow)
+		s.settleAfterCommit(r, subject, promptEstimate, deliveredEstimatedCompletion(), maxUsageTokens, "gateway_estimated", outcome, reservationWindow)
 	}
 	settleCancelled := func() {
 		cancelCoordinator()
@@ -2330,6 +2356,9 @@ func (s *Server) forwardStreamingChatWithPolicy(w http.ResponseWriter, r *http.R
 					poisonDedupeCapture(w)
 					settleCancelled()
 					return false
+				}
+				if tokens, final := opaqueStreamFrameDeliveredTokens(data); !final {
+					opaqueDeliveredTokens += tokens
 				}
 				if flusher != nil {
 					flusher.Flush()
@@ -2505,6 +2534,9 @@ func (s *Server) forwardStreamingChatWithPolicy(w http.ResponseWriter, r *http.R
 						settleCancelled()
 						return false
 					}
+					// No sequence gate runs on this path, so every frame counts.
+					tokens, _ := opaqueStreamFrameDeliveredTokens(data)
+					opaqueDeliveredTokens += tokens
 					if flusher != nil {
 						flusher.Flush()
 					}

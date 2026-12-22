@@ -50,6 +50,7 @@ type Store struct {
 	// walk starts, per mode (index true = dry run); guarded by
 	// retentionPassMu.
 	retentionConcurrencyCursor [2]int64
+	writeHolds                 writeHolds
 }
 
 const (
@@ -154,11 +155,13 @@ func (s *Store) WriteConnWaits() (int64, time.Duration) {
 }
 
 // SetWALAutoCheckpoint configures SQLite's wal_autocheckpoint threshold (in
-// pages, bounded to [100, 65536]) so replication primaries can retain a
-// longer WAL history for incremental WAL-frame page tracking.
+// pages, bounded to [100, 8192]) so replication primaries can retain a longer
+// WAL history for incremental WAL-frame page tracking. The upper bound (32 MiB
+// at 4 KiB pages) keeps a WAL generation well under the 64 MiB that tracking
+// reads at once.
 func (s *Store) SetWALAutoCheckpoint(ctx context.Context, pages int) error {
-	if pages < 100 || pages > 65536 {
-		return fmt.Errorf("wal_autocheckpoint %d out of range [100, 65536]", pages)
+	if pages < 100 || pages > 8192 {
+		return fmt.Errorf("wal_autocheckpoint %d out of range [100, 8192]", pages)
 	}
 	_, err := s.db.ExecContext(ctx, fmt.Sprintf("PRAGMA wal_autocheckpoint = %d", pages))
 	return err
@@ -3991,9 +3994,34 @@ func (s *Store) HoldStaleWalletSessionDispatchArms(ctx context.Context, before, 
 	return held, tx.Commit()
 }
 
+// staleWalletClaimProbeSQL asks whether a stale claim still holds an active
+// reservation. CROSS JOIN keeps the replay index on (state, updated_at) as
+// the outer loop, so with no stale claim it reads no reservation rows.
+const staleWalletClaimProbeSQL = `
+		SELECT EXISTS (
+			SELECT 1
+			FROM wallet_session_replays r
+			CROSS JOIN wallet_session_reservations sr
+			WHERE r.state = 'claimed'
+				AND r.updated_at < ?
+				AND sr.session_id = r.session_id
+				AND sr.request_id = r.request_id
+				AND sr.status = 'active'
+		)`
+
 func (s *Store) RefundStaleWalletSessionClaims(ctx context.Context, before, refundedAt time.Time) (int64, error) {
 	if refundedAt.IsZero() {
 		refundedAt = time.Now().UTC()
+	}
+	// Runs on every recovery pass and rarely finds anything: probe first, so
+	// the common case takes no write lock. A claim that appears after the
+	// probe waits for the next pass.
+	var stale bool
+	if err := s.db.QueryRowContext(ctx, staleWalletClaimProbeSQL, encodeTime(before.UTC())).Scan(&stale); err != nil {
+		return 0, err
+	}
+	if !stale {
+		return 0, nil
 	}
 	tx, err := s.beginImmediate(ctx)
 	if err != nil {
@@ -4490,6 +4518,8 @@ func (s *Store) BatchInsertDemandEvents(ctx context.Context, events []storage.De
 		return errors.Join(append(valErrs, err)...)
 	}
 	defer func() { _ = tx.Rollback() }()
+	hold := s.writeHolds.start("BatchInsertDemandEvents")
+	defer hold.stop()
 	stmt, err := tx.PrepareContext(ctx, insertDemandEventSQL)
 	if err != nil {
 		return errors.Join(append(valErrs, err)...)
@@ -4497,7 +4527,9 @@ func (s *Store) BatchInsertDemandEvents(ctx context.Context, events []storage.De
 	for _, args := range validArgs {
 		if _, execErr := stmt.ExecContext(ctx, args...); execErr != nil {
 			_ = stmt.Close()
+			hold.ending()
 			_ = tx.Rollback()
+			hold.stop()
 			if ctx.Err() != nil {
 				return errors.Join(append(valErrs, execErr)...)
 			}
@@ -4518,6 +4550,7 @@ func (s *Store) BatchInsertDemandEvents(ctx context.Context, events []storage.De
 	if err := stmt.Close(); err != nil {
 		return errors.Join(append(valErrs, err)...)
 	}
+	hold.ending()
 	if err := tx.Commit(); err != nil {
 		return errors.Join(append(valErrs, err)...)
 	}
@@ -4600,8 +4633,15 @@ func pauseBetweenPruneBatches(ctx context.Context) error {
 }
 
 func (s *Store) checkpointDemandPruneWALPassive(ctx context.Context) error {
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	hold := s.writeHolds.start("checkpointDemandPruneWALPassive")
+	defer hold.stop()
 	var busy, logFrames, checkpointedFrames int64
-	if err := s.db.QueryRowContext(ctx, `PRAGMA wal_checkpoint(PASSIVE)`).Scan(&busy, &logFrames, &checkpointedFrames); err != nil {
+	if err := conn.QueryRowContext(ctx, `PRAGMA wal_checkpoint(PASSIVE)`).Scan(&busy, &logFrames, &checkpointedFrames); err != nil {
 		return err
 	}
 	_ = busy
@@ -6075,9 +6115,8 @@ func refundClaimedWalletAdmissionsTx(ctx context.Context, tx *immediateTx, accou
 	return nil
 }
 
-func refundStaleWalletSessionClaimsTx(ctx context.Context, q execer, before, refundedAt time.Time) (int64, error) {
-	whenText := encodeTime(refundedAt.UTC())
-	res, err := q.ExecContext(ctx, `
+// Args: settled_at, claim cutoff.
+const refundStaleWalletClaimsSQL = `
 		UPDATE wallet_session_reservations
 		SET status = 'refunded', settled_tokens = 0, settled_at = ?
 		WHERE status = 'active'
@@ -6088,7 +6127,27 @@ func refundStaleWalletSessionClaimsTx(ctx context.Context, q execer, before, ref
 					AND r.request_id = wallet_session_reservations.request_id
 					AND r.state = 'claimed'
 					AND r.updated_at < ?
-			)`,
+			)`
+
+// It starts from the stale claims, not from every active hold.
+// Args: settled_at, claim cutoff, refund settled_at.
+const refundStaleWalletClaimQuotaSQL = `
+		UPDATE quota_reservations
+		SET status = 'refunded', settled_tokens = 0, settled_at = ?, settlement_hold = 0
+		WHERE status = 'active'
+			AND (account_id, request_id) IN (
+				SELECT sr.account_id, sr.request_id
+				FROM wallet_session_replays r
+				JOIN wallet_session_reservations sr ON sr.session_id = r.session_id AND sr.request_id = r.request_id
+				WHERE r.state = 'claimed'
+					AND r.updated_at < ?
+					AND sr.status = 'refunded'
+					AND sr.settled_at = ?
+			)`
+
+func refundStaleWalletSessionClaimsTx(ctx context.Context, q execer, before, refundedAt time.Time) (int64, error) {
+	whenText := encodeTime(refundedAt.UTC())
+	res, err := q.ExecContext(ctx, refundStaleWalletClaimsSQL,
 		whenText, encodeTime(before.UTC()))
 	if err != nil {
 		return 0, err
@@ -6100,22 +6159,8 @@ func refundStaleWalletSessionClaimsTx(ctx context.Context, q execer, before, ref
 	if refunded == 0 {
 		return 0, nil
 	}
-	if _, err := q.ExecContext(ctx, `
-		UPDATE quota_reservations
-		SET status = 'refunded', settled_tokens = 0, settled_at = ?, settlement_hold = 0
-		WHERE status = 'active'
-			AND EXISTS (
-				SELECT 1
-				FROM wallet_session_reservations sr
-				JOIN wallet_session_replays r ON r.session_id = sr.session_id AND r.request_id = sr.request_id
-				WHERE sr.account_id = quota_reservations.account_id
-					AND sr.request_id = quota_reservations.request_id
-					AND sr.status = 'refunded'
-					AND sr.settled_at = ?
-					AND r.state = 'claimed'
-					AND r.updated_at < ?
-			)`,
-		whenText, whenText, encodeTime(before.UTC())); err != nil {
+	if _, err := q.ExecContext(ctx, refundStaleWalletClaimQuotaSQL,
+		whenText, encodeTime(before.UTC()), whenText); err != nil {
 		return 0, err
 	}
 	if _, err := q.ExecContext(ctx, `
@@ -6310,6 +6355,8 @@ type immediateTx struct {
 	ctx  context.Context
 	conn *sql.Conn
 	done bool
+	// hold times how long tx keeps the connection.
+	hold *holdTimer
 }
 
 func (tx *immediateTx) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
@@ -6359,6 +6406,8 @@ func (tx *immediateTx) Commit() error {
 		return nil
 	}
 	tx.done = true
+	tx.hold.ending()
+	defer tx.hold.stop()
 	err := execTerminal(tx.conn, "COMMIT")
 	if err != nil {
 		// COMMIT failed, so the transaction may still be open. Roll it back on
@@ -6384,6 +6433,8 @@ func (tx *immediateTx) Rollback() {
 		return
 	}
 	tx.done = true
+	tx.hold.ending()
+	defer tx.hold.stop()
 	if err := execTerminal(tx.conn, "ROLLBACK"); err != nil {
 		// ROLLBACK could not end the transaction; do not return a possibly
 		// mid-transaction connection to the pool.
@@ -6398,15 +6449,19 @@ func (s *Store) beginImmediate(ctx context.Context) (*immediateTx, error) {
 	if err != nil {
 		return nil, err
 	}
+	hold := s.writeHolds.start(callerOp(1))
 	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
 		// Discard rather than return the connection to the pool: defends
 		// against a driver/runtime race where BEGIN IMMEDIATE started the
 		// transaction before reporting a cancellation, which a plain Close
 		// would hand back to the next borrower mid-transaction.
 		discardConn(conn)
+		hold.begun()
+		hold.stop()
 		return nil, err
 	}
-	return &immediateTx{ctx: ctx, conn: conn}, nil
+	hold.begun()
+	return &immediateTx{ctx: ctx, conn: conn, hold: hold}, nil
 }
 
 func rollback(tx *sql.Tx) {

@@ -8008,7 +8008,7 @@ var gatewayEmittedErrorCodes = []string{
 	"invalid_email", "invalid_agent", "email_not_accepted", "email_sign_in_required", "instant_signup_disabled",
 	"promo_signin_required",
 	// SPEC-006 v0.9.166 replication fence.
-	"replication_fenced", "replication_not_primary", "invalid_drain_timeout", "replication_fence_aborted",
+	"replication_fenced", "replication_not_primary", "invalid_drain_timeout", "replication_fence_aborted", "replication_fence_prepare_failed",
 	"replication_demote_in_progress", "invalid_demote_confirmation", "replication_not_fenced_drained",
 	"replication_requests_in_flight", "replication_journal_not_empty", "replication_generation_mismatch",
 	"demote_reset_failed",

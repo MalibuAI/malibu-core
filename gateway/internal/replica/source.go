@@ -12,7 +12,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/url"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -166,15 +168,28 @@ var ErrCoolingDown = errors.New("replica: source is resting between full hashes"
 
 // HashRest bounds the source's hashing load: after hashing the whole
 // database in d, it serves no pass that needs another full hash for
-// HashRest*d, so hashing takes at most 1/(1+HashRest) of the time (10% at
-// the default 9) and the read snapshot a hash holds is short of most of the
-// time. A large, busy database is therefore copied less often than the
-// follower's interval.
+// HashRest*d, and after an expensive incremental pass of d no pass that needs
+// to hash anything for HashRest*d. Streaming to the follower costs little but
+// keeps the snapshot open, so it adds a rest of its own length. The two budgets are separate: each kind takes at most 1/(1+HashRest)
+// of the time (10% at the default 9), both together about 20%. Full hashes are
+// rare while WAL tracking holds. The share is larger when a pass takes longer
+// than MaxHashRest/HashRest, because the rest is capped. A large, busy
+// database is therefore copied less often than the follower's interval.
 var HashRest = 9
 
-// MaxHashRest caps one rest, so a single slow hash (disk contention) cannot
-// stop the copy for long.
+// MaxHashRest caps one rest, so a single slow pass (disk contention) cannot
+// stop the copy for long. A pass longer than MaxHashRest/HashRest (33 s)
+// therefore takes more than its share of the time.
 const MaxHashRest = 5 * time.Minute
+
+// maxIncrementalRest caps the rest after an incremental pass. Scattered writes
+// touch most blocks, so such a pass can cost nearly as much as a full hash; a
+// long rest would leave the copy minutes behind and the next pass larger.
+const maxIncrementalRest = 2 * time.Minute
+
+// fullHashInterval is how long a source relies on WAL tracking before it hashes
+// the whole database again.
+const fullHashInterval = time.Hour
 
 // ErrEmptySource means the source database has no pages yet.
 var ErrEmptySource = errors.New("replica: source database has no pages yet")
@@ -205,7 +220,7 @@ type Source struct {
 	cached       Manifest
 	cachedVer    int64
 	haveCache    bool
-	walAnchor    walAnchor
+	wal          walTracker
 	seq          uint64
 	cachedHash   [sha256.Size]byte
 	deltas       []deltaEntry
@@ -215,6 +230,7 @@ type Source struct {
 	hashTook     time.Duration
 	incrHashEnd  time.Time
 	incrHashTook time.Duration
+	fullAt       time.Time // when everything was last hashed
 
 	statsMu        sync.RWMutex
 	statHashTook   time.Duration
@@ -223,6 +239,9 @@ type Source struct {
 	statIncrTook   time.Duration
 	statIncrEnd    time.Time
 	statIncrPasses int
+	statOpenLast   time.Duration
+	statOpenMax    time.Duration
+	statMismatches int
 	inFlight       atomic.Bool
 	fenced         atomic.Bool
 }
@@ -265,9 +284,45 @@ func (s *Source) IncrementalStats() (lastDuration time.Duration, lastEnd time.Ti
 	return s.statIncrTook, s.statIncrEnd, s.statIncrPasses
 }
 
+// TrackingStats describes the WAL tracking and the snapshots of a Source.
+type TrackingStats struct {
+	// Tracking is whether the next pass can be incremental.
+	Tracking bool
+	// Losses counts lost tracking since start by reason; every reason is present.
+	Losses map[string]uint64
+	// Mismatches counts periodic full hashes that disagreed with the tracked
+	// manifest: a changed page was missed.
+	Mismatches int
+	// SnapshotLast and SnapshotLongest are how long passes held their read
+	// snapshot, streaming included.
+	SnapshotLast, SnapshotLongest time.Duration
+}
+
+// TrackingStats returns the current tracking state and counters.
+func (s *Source) TrackingStats() TrackingStats {
+	st := TrackingStats{Losses: make(map[string]uint64, len(walLosses))}
+	s.wal.mu.Lock()
+	st.Tracking = s.wal.covers
+	for _, why := range walLosses {
+		st.Losses[string(why)] = s.wal.losses[why]
+	}
+	s.wal.mu.Unlock()
+	s.statsMu.RLock()
+	defer s.statsMu.RUnlock()
+	st.Mismatches, st.SnapshotLast, st.SnapshotLongest = s.statMismatches, s.statOpenLast, s.statOpenMax
+	return st
+}
+
+// SampleWAL reads new WAL frames now. Whoever checkpoints the database outside
+// the writer should call it just before each checkpoint, since a completed one
+// lets the next commit restart the WAL.
+func (s *Source) SampleWAL() { s.wal.sampleOnce() }
+
 // NewSource returns a Source for the SQLite database at path, serving it
 // under the given identity (from StartGeneration).
-func NewSource(path string, id Identity) *Source { return &Source{path: path, id: id} }
+func NewSource(path string, id Identity) *Source {
+	return &Source{path: path, id: id, wal: walTracker{path: path + "-wal"}}
+}
 
 var readOnlyDSNPathEscaper = strings.NewReplacer("%", "%25", "?", "%3f", "#", "%23")
 
@@ -299,9 +354,29 @@ func (s *Source) ServeWithRequest(ctx context.Context, w io.Writer, req SyncRequ
 	}()
 	err := s.serve(ctx, w, req, theirs)
 	if err != nil && !errors.Is(err, ErrEmptySource) && !errors.Is(err, ErrCoolingDown) && !errors.Is(err, ErrNeedFullSync) {
-		s.closeConn() // reopen, and rehash, on the next pass
+		s.passFailed(ctx, err)
 	}
 	return err
+}
+
+// passFailed drops the connection after a failed pass, and everything known
+// about the database with it, so the next pass hashes it again. A pass that was
+// only canceled keeps the cached manifest, its deltas and the tracked pages:
+// they change together, after the last step that can fail, so they still match.
+func (s *Source) passFailed(ctx context.Context, err error) {
+	if ctx.Err() != nil && !errors.Is(err, errBadSnapshot) && s.haveCache && s.wal.tracking() {
+		// database/sql drops a connection whose transaction was canceled, and
+		// data_version belongs to that connection; -1 matches none, so the next
+		// pass goes by the tracked pages.
+		_, _ = s.conn.Close(), s.db.Close()
+		s.db, s.conn = nil, nil
+		if s.openConn(context.WithoutCancel(ctx)) == nil {
+			s.haveCache, s.cachedVer = true, -1
+			return
+		}
+	}
+	s.wal.closeLost(lossPassFailed)
+	s.closeConn()
 }
 
 // Close releases the source's connection. It waits at most a few seconds
@@ -325,7 +400,7 @@ func (s *Source) closeConn() {
 		_ = s.db.Close()
 	}
 	s.db, s.conn, s.haveCache = nil, nil, false
-	s.walAnchor = walAnchor{}
+	s.wal.close()
 	s.deltas = nil
 	s.deltaPages = 0
 }
@@ -404,13 +479,13 @@ func (s *Source) deltaSince(baseSeq uint64, baseHash [sha256.Size]byte, blockPag
 	return out, true
 }
 
-func (s *Source) tryIncremental(ctx context.Context, tx *sql.Tx, walPath string, size, count, blockPages int, allowExpensive bool) (Manifest, []int, int, bool, error) {
-	if !s.haveCache || blockPages != s.cached.BlockPages || size != s.cached.PageSize || count < s.cached.PageCount || !s.walAnchor.valid {
+func (s *Source) tryIncremental(ctx context.Context, tx *sql.Tx, size, count, blockPages int) (Manifest, []int, int, bool, error) {
+	if !s.haveCache || blockPages != s.cached.BlockPages || size != s.cached.PageSize || count < s.cached.PageCount {
 		return Manifest{}, nil, 0, false, nil
 	}
-	// Scan while tx holds SQLite's read-mark so every commit visible to tx is
+	// Read while tx holds SQLite's read-mark so every commit visible to tx is
 	// guaranteed to lie at or before the scanned tail.
-	walDirty, _, walOK := scanWALDelta(walPath, s.walAnchor)
+	walDirty, walOK := s.wal.changed()
 	if !walOK {
 		return Manifest{}, nil, 0, false, nil
 	}
@@ -439,13 +514,8 @@ func (s *Source) tryIncremental(ctx context.Context, tx *sql.Tx, walPath string,
 			dirtyBlockSet[(pg-1)/blockPages] = struct{}{}
 		}
 	}
-	if len(s.cached.Hashes) == 0 || len(dirtyBlockSet) > len(s.cached.Hashes)/2 {
+	if len(s.cached.Hashes) == 0 {
 		return Manifest{}, nil, 0, false, nil
-	}
-	// While a full-hash cooldown is active, skip expensive (>10% dirty block)
-	// incremental hashing so combined hashing load stays bounded.
-	if !allowExpensive && len(dirtyBlockSet) > len(s.cached.Hashes)/10 {
-		return Manifest{}, nil, len(dirtyBlockSet), false, nil
 	}
 	dirtyBlocks := make([]int, 0, len(dirtyBlockSet))
 	for bi := range dirtyBlockSet {
@@ -485,6 +555,161 @@ func (s *Source) tryIncremental(ctx context.Context, tx *sql.Tx, walPath string,
 	}, dirtyPages, len(dirtyBlocks), true, nil
 }
 
+func (s *Source) openConn(ctx context.Context) error {
+	if s.conn != nil {
+		return nil
+	}
+	db, err := sql.Open("sqlite", readOnlyDSN(s.path))
+	if err != nil {
+		return err
+	}
+	db.SetMaxOpenConns(1)
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		_ = db.Close()
+		return err
+	}
+	s.db, s.conn, s.haveCache = db, conn, false
+	return nil
+}
+
+func restFor(took time.Duration) time.Duration {
+	return min(time.Duration(HashRest)*took, MaxHashRest)
+}
+
+func incrementalRestFor(took time.Duration) time.Duration {
+	return min(restFor(took), maxIncrementalRest)
+}
+
+// snapshotClosed sets the rests after a pass that held its snapshot for open.
+// Hashing rests HashRest times its length. The remaining time, mostly streaming
+// to the follower, rests its own length: an open snapshot keeps the WAL from
+// restarting, and this leaves the WAL as long to restart as it was held up.
+// After a full hash only the time beyond the hash rests incremental passes, so
+// the follower's immediate second request is served.
+func (s *Source) snapshotClosed(open, walTook, hashed time.Duration, full, wide, served bool) {
+	now := time.Now()
+	stream := (open - hashed) / time.Duration(max(HashRest, 1)) // restFor multiplies it again
+	spent, rest := walTook+open, walTook+hashed+stream
+	if full {
+		// A canceled hash does not shorten the rest an earlier one earned.
+		if took := hashed + stream; !now.Add(restFor(took)).Before(s.hashEnd.Add(restFor(s.hashTook))) {
+			s.hashEnd, s.hashTook = now, took
+		}
+		spent, rest = walTook+open-hashed, walTook+stream
+	}
+	if (spent >= 250*time.Millisecond || wide) && now.Add(incrementalRestFor(rest)).After(s.incrHashEnd.Add(incrementalRestFor(s.incrHashTook))) {
+		s.incrHashEnd, s.incrHashTook = now, rest
+	}
+	if served {
+		s.statsMu.Lock()
+		s.statOpenLast, s.statOpenMax = open, max(s.statOpenMax, open)
+		s.statsMu.Unlock()
+	}
+}
+
+// hashAll hashes the whole snapshot tx reads and caches the result. If the
+// tracked pages give a manifest of the same snapshot, the two are compared: a
+// difference means that tracking missed a page, and is counted and logged.
+func (s *Source) hashAll(ctx context.Context, tx *sql.Tx, size, count, blockPages int, ver int64) (Manifest, error) {
+	tracked, dirtyPages, _, usedIncr, err := s.tryIncremental(ctx, tx, size, count, blockPages)
+	if err != nil {
+		return Manifest{}, err
+	}
+	began := time.Now()
+	full, err := readManifest(ctx, tx, blockPages)
+	if err != nil {
+		return Manifest{}, err
+	}
+	now := time.Now()
+	differ := 0
+	if usedIncr {
+		for i := range full.Hashes {
+			if tracked.Hashes[i] != full.Hashes[i] {
+				differ++
+			}
+		}
+	}
+	s.fullAt = now
+	s.incrHashEnd, s.incrHashTook = time.Time{}, 0
+	s.fullHashes++
+	s.statsMu.Lock()
+	s.statHashEnd, s.statHashTook, s.statHashes = now, now.Sub(began), s.fullHashes
+	if differ > 0 {
+		s.statMismatches++
+	}
+	s.statsMu.Unlock()
+	if differ > 0 {
+		slog.Error("replica: a full hash disagrees with the tracked pages; a change was missed and is repaired now", "db", filepath.Base(s.path), "blocks", differ)
+	}
+	s.cached, s.cachedVer, s.haveCache = full, ver, true
+	s.wal.commit(size)
+	if usedIncr && differ == 0 {
+		s.appendDelta(full, dirtyPages) // followers of the tracked manifest go on with deltas
+	} else {
+		s.resetDeltas(full)
+	}
+	return full, nil
+}
+
+// FullHash hashes the whole database, unless that was done within maxAge, and
+// repairs the cached manifest if tracking missed a page. The primary calls it
+// before it fences for a handoff, because the fenced final pass leaves the
+// periodic full hash out. It waits for a running pass, and does not rest.
+func (s *Source) FullHash(ctx context.Context, maxAge time.Duration) error {
+	for !s.mu.TryLock() {
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("%w: %w", ErrSourceBusy, ctx.Err())
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+	s.inFlight.Store(true)
+	defer func() {
+		s.inFlight.Store(false)
+		s.mu.Unlock()
+	}()
+	if s.haveCache && time.Since(s.fullAt) < maxAge {
+		return nil
+	}
+	err := s.fullHash(ctx)
+	if err != nil {
+		s.passFailed(ctx, err)
+	}
+	return err
+}
+
+func (s *Source) fullHash(ctx context.Context) error {
+	if err := s.openConn(ctx); err != nil {
+		return err
+	}
+	blockPages, wantPageSize := DefaultBlockPages, 0
+	if s.haveCache {
+		blockPages, wantPageSize = s.cached.BlockPages, s.cached.PageSize
+	}
+	s.wal.mark(wantPageSize) // strictly before BeginTx, see serve
+	defer s.wal.abort()
+	opened := time.Now()
+	tx, err := s.conn.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return fmt.Errorf("replica: begin snapshot: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	size, count, err := pageGeometry(ctx, tx) // starts the snapshot
+	if err != nil {
+		return err
+	}
+	var ver int64
+	if err := tx.QueryRowContext(ctx, `PRAGMA data_version`).Scan(&ver); err != nil {
+		return fmt.Errorf("replica: read data_version: %w", err)
+	}
+	_, err = s.hashAll(ctx, tx, size, count, blockPages, ver)
+	_ = tx.Rollback()
+	open := time.Since(opened)
+	s.snapshotClosed(open, 0, open, true, false, true)
+	return err
+}
+
 func (s *Source) serve(ctx context.Context, w io.Writer, req SyncRequest, theirs [][sha256.Size]byte) error {
 	blockPages := req.BlockPages
 	isDelta := req.isDelta()
@@ -505,127 +730,95 @@ func (s *Source) serve(ctx context.Context, w io.Writer, req SyncRequest, theirs
 			return ErrNeedFullSync
 		}
 	}
-	if s.conn == nil {
-		db, err := sql.Open("sqlite", readOnlyDSN(s.path))
-		if err != nil {
-			return err
-		}
-		db.SetMaxOpenConns(1)
-		conn, err := db.Conn(ctx)
-		if err != nil {
-			_ = db.Close()
-			return err
-		}
-		s.db, s.conn, s.haveCache = db, conn, false
+	if err := s.openConn(ctx); err != nil {
+		return err
 	}
 	wantPageSize := 0
 	if s.haveCache {
 		wantPageSize = s.cached.PageSize
 	}
 	fenced := s.fenced.Load()
-	fullRestDur := min(time.Duration(HashRest)*s.hashTook, MaxHashRest)
-	fullResting := !fenced && s.hashTook > 0 && time.Since(s.hashEnd) < fullRestDur
-	incrResting := !fenced && s.incrHashTook > 0 && time.Since(s.incrHashEnd) < min(time.Duration(HashRest)*s.incrHashTook, MaxHashRest)
-	walPath := s.path + "-wal"
-	// Sample WAL anchor strictly BEFORE BeginTx (lagging one commit so any
+	fullResting := !fenced && s.hashTook > 0 && time.Since(s.hashEnd) < restFor(s.hashTook)
+	incrResting := !fenced && s.incrHashTook > 0 && time.Since(s.incrHashEnd) < incrementalRestFor(s.incrHashTook)
+	// The WAL is the only record of what changed, so everything is hashed
+	// again once in a while in case it ever misses a page. This does not
+	// depend on new commits. A fenced source leaves it out to keep the handoff
+	// short; FullHash ran before the fence.
+	aged := !fenced && !fullResting && !incrResting && s.haveCache && time.Since(s.fullAt) >= fullHashInterval
+	// Mark the WAL strictly BEFORE BeginTx (lagging one commit so any
 	// in-flight fdatasync before walIndexWriteHdr is never skipped).
-	// Skip scanning while resting on incremental passes, or while resting on
-	// full hashes without a cached WAL anchor to follow incrementally.
-	var walBefore walAnchor
+	// Skip it while resting on incremental passes, or while resting on full
+	// hashes without tracking to follow incrementally.
 	var walTook time.Duration
-	if !incrResting && (!fullResting || (s.haveCache && s.walAnchor.valid)) {
+	if !incrResting && (!fullResting || (s.haveCache && s.wal.tracking())) {
 		walStart := time.Now()
-		walBefore = readSafeWALAnchorFrom(walPath, s.walAnchor, wantPageSize)
+		s.wal.mark(wantPageSize)
 		walTook = time.Since(walStart)
 	}
+	defer s.wal.abort()
 
+	var hashed time.Duration // spent hashing
+	var full bool            // everything was hashed
+	var wide bool            // an incremental pass over many blocks
+	opened := time.Now()
 	tx, err := s.conn.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return fmt.Errorf("replica: begin snapshot: %w", err)
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer func() {
+		_ = tx.Rollback()
+		s.snapshotClosed(time.Since(opened), walTook, hashed, full, wide, !errors.Is(err, ErrCoolingDown))
+	}()
 	size, count, err := pageGeometry(ctx, tx) // starts the snapshot
 	if err != nil {
 		return err
-	}
-	if walBefore.valid && walBefore.pageSize != size {
-		walBefore = walAnchor{}
 	}
 	var ver int64
 	if err := tx.QueryRowContext(ctx, `PRAGMA data_version`).Scan(&ver); err != nil {
 		return fmt.Errorf("replica: read data_version: %w", err)
 	}
 	var ours Manifest
-	if s.haveCache && ver == s.cachedVer && s.cached.BlockPages == blockPages && s.cached.PageSize == size && s.cached.PageCount == count {
+	if !aged && s.haveCache && ver == s.cachedVer && s.cached.BlockPages == blockPages && s.cached.PageSize == size && s.cached.PageCount == count {
 		ours = s.cached
 	} else {
-		if incrResting {
-			return ErrCoolingDown
-		}
-		if fullResting && (!s.haveCache || !s.walAnchor.valid) {
-			return ErrCoolingDown
+		if incrResting || (fullResting && (!s.haveCache || !s.wal.tracking())) {
+			err = ErrCoolingDown
+			return err
 		}
 		began := time.Now()
 		var dirtyPages []int
 		var dirtyBlocks int
 		var usedIncr bool
-		ours, dirtyPages, dirtyBlocks, usedIncr, err = s.tryIncremental(ctx, tx, walPath, size, count, blockPages, !fullResting)
-		if err != nil {
-			return err
-		}
-		if usedIncr {
-			took := time.Since(began)
-			totalTook := walTook + took
-			now := time.Now()
-			// Apply HashRest duty-cycle pacing independently to expensive
-			// incremental passes (measured in dirty blocks, not pages) so
-			// full-hash cooldown never starves cheap WAL-frame deltas.
-			// If an incremental pass still runs >= 250ms during fullResting,
-			// hold off further incremental passes until at least fullResting
-			// expires so combined hashing stays within the 1/(1+HashRest) budget.
-			if totalTook >= 250*time.Millisecond || (len(ours.Hashes) > 0 && dirtyBlocks > len(ours.Hashes)/10) {
-				restBase := totalTook
-				if fullResting && HashRest > 0 {
-					rem := fullRestDur - time.Since(s.hashEnd)
-					if rem > 0 {
-						minBase := (rem + time.Duration(HashRest) - 1) / time.Duration(HashRest)
-						if minBase > restBase {
-							restBase = minBase
-						}
-					}
-				}
-				s.incrHashEnd, s.incrHashTook = now, restBase
-			}
-			s.cached, s.cachedVer, s.haveCache = ours, ver, true
-			s.walAnchor = walBefore
-			s.appendDelta(ours, dirtyPages)
-			s.statsMu.Lock()
-			s.statIncrEnd, s.statIncrTook = now, took
-			s.statIncrPasses++
-			s.statsMu.Unlock()
-		} else {
-			if fullResting {
-				// Clear the dead anchor so subsequent polls during fullResting
-				// return ErrCoolingDown immediately without re-scanning the WAL.
-				s.walAnchor = walAnchor{}
-				if totalTook := walTook + time.Since(began); totalTook >= 250*time.Millisecond {
-					s.incrHashEnd, s.incrHashTook = time.Now(), totalTook
-				}
-				return ErrCoolingDown
-			}
-			began = time.Now()
-			if ours, err = readManifest(ctx, tx, blockPages); err != nil {
+		if !aged {
+			ours, dirtyPages, dirtyBlocks, usedIncr, err = s.tryIncremental(ctx, tx, size, count, blockPages)
+			hashed = time.Since(began)
+			if err != nil {
 				return err
 			}
-			s.hashEnd, s.hashTook = time.Now(), time.Since(began)
-			s.incrHashEnd, s.incrHashTook = time.Time{}, 0
-			s.fullHashes++
+		}
+		switch {
+		case usedIncr:
 			s.statsMu.Lock()
-			s.statHashEnd, s.statHashTook, s.statHashes = s.hashEnd, s.hashTook, s.fullHashes
+			s.statIncrEnd, s.statIncrTook = time.Now(), time.Since(began)
+			s.statIncrPasses++
 			s.statsMu.Unlock()
+			wide = dirtyBlocks > len(ours.Hashes)/10
 			s.cached, s.cachedVer, s.haveCache = ours, ver, true
-			s.walAnchor = walBefore
-			s.resetDeltas(ours)
+			s.wal.commit(size)
+			s.appendDelta(ours, dirtyPages)
+		case fullResting:
+			// Drop tracking that cannot help so later polls during
+			// fullResting return ErrCoolingDown without reading the WAL.
+			s.wal.closeLost(lossGeometry)
+			err = ErrCoolingDown
+			return err
+		default:
+			began = time.Now()
+			ours, err = s.hashAll(ctx, tx, size, count, blockPages, ver)
+			hashed, full = time.Since(began), true // a failed one costs the same
+			if err != nil {
+				return err
+			}
 		}
 	}
 	if ours.PageCount == 0 {
@@ -790,7 +983,7 @@ func writePageList(ctx context.Context, tx *sql.Tx, w io.Writer, pages []int, pa
 }
 
 func writeFrames(ctx context.Context, tx *sql.Tx, w io.Writer, first, last, pageSize int) error {
-	rows, err := tx.QueryContext(ctx, `SELECT pgno, data FROM sqlite_dbpage WHERE pgno BETWEEN ? AND ? ORDER BY pgno`, first, last)
+	rows, err := queryPages(ctx, tx, first, last)
 	if err != nil {
 		return fmt.Errorf("replica: read pages: %w", err)
 	}

@@ -524,6 +524,34 @@ func privacyOpaqueStreamFrame(data string) bool {
 	return probe.Object == relayblind.PrivacyFrameObject
 }
 
+// opaqueFrameTagBytes is the AEAD tag at the end of a sealed frame.
+const opaqueFrameTagBytes = 16
+
+// opaqueFrameTokenBytes is the sealed size that counts as one completion
+// token in the delivered-size lower bound of an encrypted stream frame: one
+// response padding bucket, which is what a frame holding a single stream
+// event occupies.
+const opaqueFrameTokenBytes = relayblind.ResponsePaddingBucketBytes
+
+// opaqueStreamFrameDeliveredTokens returns the delivered-size lower bound of
+// one encrypted stream frame, in completion tokens, and whether the frame is
+// marked final (a final frame carries the closing status, not output). The
+// size follows from the length of the clear base64url text. The ciphertext is
+// not decoded, logged or kept. It returns 0 when data is not such a frame.
+func opaqueStreamFrameDeliveredTokens(data string) (tokens int64, final bool) {
+	var frame struct {
+		Object     string `json:"object"`
+		Final      bool   `json:"final"`
+		Ciphertext string `json:"ciphertext"`
+	}
+	if json.Unmarshal([]byte(data), &frame) != nil || frame.Object != relayblind.PrivacyFrameObject {
+		return 0, false
+	}
+	n := len(frame.Ciphertext)
+	sealed := n/4*3 + max(n%4-1, 0)
+	return int64(max((sealed-opaqueFrameTagBytes)/opaqueFrameTokenBytes, 1)), frame.Final
+}
+
 func privacyCountsInBounds(c privacyProviderCounts) bool {
 	return c.CapableProviderCount >= 0 && c.IncapableProviderCount >= 0 &&
 		c.CapableProviderCount <= 100000 && c.IncapableProviderCount <= 100000

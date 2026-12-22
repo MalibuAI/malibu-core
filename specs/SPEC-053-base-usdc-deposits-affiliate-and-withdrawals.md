@@ -1,6 +1,6 @@
 # SPEC-053 - Base USDC Direct Deposits, Promo Credits, Affiliate Revshare, and Payout Account Surface
 
-**Version:** 0.3.1
+**Version:** 0.3.2
 Status: draft
 Owner: @Augustas11
 Issue: https://github.com/Augustas11/macprovider/issues/2710
@@ -9,7 +9,7 @@ Issue: https://github.com/Augustas11/macprovider/issues/2710
 {
   "spec_id": "SPEC-053",
   "title": "Base USDC Direct Deposits, Promo Credits, Affiliate Revshare, and Payout Account Surface",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "path": "specs/SPEC-053-base-usdc-deposits-affiliate-and-withdrawals.md",
   "status": "draft",
   "owner": "@Augustas11",
@@ -174,6 +174,14 @@ added to `prepaid_balances.paid_credits` or withdrawn as USDC.
   under SPEC-053's domain `(name="malibu-payout", version="1", chainId=8453, verifyingContract=<payout hot wallet>)`.
 - Binding MUST fail closed with `503` if `verifyingContract` is unset, and MUST
   reject the zero address and the Base USDC contract address.
+- An account's bound payout wallet is not replaced through these endpoints
+  (v0.3.2). With no wallet bound, the first bind is accepted. Binding the
+  already-bound wallet again (case-insensitive match) is accepted. A challenge
+  or bind request for a different wallet MUST be refused with `409`
+  `wallet_already_bound` and MUST leave the bound wallet unchanged. The refusal MUST be decided in the same write
+  transaction that would save the wallet. Replacing a bound wallet is an
+  operator process until a request format that also proves control of the
+  bound wallet is specified.
 
 ### SPEC-053-R005 - Hardware-verified payout summary and withdrawal gate
 

@@ -44,6 +44,8 @@ class _MockPrimary(http.server.ThreadingHTTPServer):
     fenced = False
     journal_quarantined = 0
     last_auth = ""
+    prepare_fails = False
+    last_body = b""
     # Bearer values accepted per route class; tests narrow these.
     control_auth = frozenset({"Bearer op-secret-token"})
     status_auth = frozenset({"Bearer op-secret-token"})
@@ -94,7 +96,11 @@ class _PrimaryHandler(http.server.BaseHTTPRequestHandler):
         if self.server.last_auth not in self.server.control_auth:
             self._reply(401, {"ok": False})
             return
+        self.server.last_body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
         if self.path == "/admin/replication/fence":
+            if self.server.prepare_fails and b"skip_full_hash" not in self.server.last_body:
+                self._reply(409, {"error": {"code": "replication_fence_prepare_failed"}})
+                return
             if self.server.journal_quarantined:
                 self.server.fenced = True
                 self._reply(409, {
@@ -119,6 +125,7 @@ class _PrimaryHandler(http.server.BaseHTTPRequestHandler):
                 "journal_quarantined": 0,
                 "journal_malformed": 0,
                 "journal_torn_tails": 0,
+                **({"warnings": ["gateway: not tracked"]} if b"skip_full_hash" in self.server.last_body else {}),
             })
             return
         if self.path == "/admin/replication/unfence":
@@ -194,6 +201,26 @@ class GatewayRollScriptTest(unittest.TestCase):
             )
             self.assertEqual(ok.returncode, 0, ok.stderr)
             self.assertIn("all 4 journal counters == 0", ok.stdout)
+
+    def test_fence_refused_before_fencing(self) -> None:
+        srv, url = self._start_primary()
+        srv.prepare_fails = True
+        with tempfile.TemporaryDirectory() as tmp:
+            key_file = Path(tmp) / "op.key"
+            key_file.write_text("op-secret-token\n", encoding="utf-8")
+            cmd = ["bash", str(SCRIPT), "--mode", "fence", "--primary-instance-url", url,
+                   "--primary-operator-key-file", str(key_file), "--allow-transition-key"]
+            proc = subprocess.run(cmd, capture_output=True, text=True, env={**os.environ, **_NO_KEY_ENV})
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("it is NOT fenced", proc.stderr)
+            self.assertNotIn("remains FENCED", proc.stderr)
+            self.assertNotIn(b"skip_full_hash", srv.last_body)
+
+            ok = subprocess.run([*cmd, "--skip-full-hash"], capture_output=True, text=True,
+                                env={**os.environ, **_NO_KEY_ENV})
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+            self.assertIn("WARNING: gateway: not tracked", ok.stderr)
+            self.assertEqual(json.loads(srv.last_body), {"drain_timeout_seconds": 45, "skip_full_hash": True})
 
     def test_deploy_standby_stages_outside_deploy_tee_and_caps_marker_ttl(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -136,6 +136,14 @@ func (h *harness) sync(t *testing.T) Stats {
 	return st
 }
 
+// endIncrementalRest forgets the rest earned by the previous pass's snapshot,
+// for tests about the rest after a full hash.
+func (h *harness) endIncrementalRest() {
+	h.source.mu.Lock()
+	h.source.incrHashTook = 0
+	h.source.mu.Unlock()
+}
+
 func (h *harness) assertEqual(t *testing.T) {
 	t.Helper()
 	sn, sd := contents(t, h.srcPath)
@@ -956,6 +964,7 @@ func TestIncrementalBypassesFullHashRest(t *testing.T) {
 	}
 	fill(t, h.src, 4000, 1000)
 	h.sync(t)
+	h.endIncrementalRest()
 
 	h.source.mu.Lock()
 	if h.source.fullHashes != 1 || h.source.hashTook <= 0 {
@@ -980,8 +989,9 @@ func TestIncrementalBypassesFullHashRest(t *testing.T) {
 		t.Fatalf("full hashes = %d, want 1 (must not re-hash full DB)", fullHashes)
 	}
 
+	h.endIncrementalRest()
 	// Reset WAL so the source must fall back to a full hash: full-hash rest must still apply,
-	// and the stale walAnchor must be cleared so subsequent polls skip WAL scanning.
+	// and the tracking must be dropped so subsequent polls skip WAL scanning.
 	if _, err := h.src.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
 		t.Fatal(err)
 	}
@@ -991,49 +1001,541 @@ func TestIncrementalBypassesFullHashRest(t *testing.T) {
 	if _, err := h.follower.SyncOnce(context.Background()); !errors.Is(err, ErrCoolingDown) {
 		t.Fatalf("full-hash fallback inside full rest: %v, want ErrCoolingDown", err)
 	}
-	h.source.mu.Lock()
-	if h.source.walAnchor.valid {
-		h.source.mu.Unlock()
-		t.Fatal("stale walAnchor remained valid after failed tryIncremental during fullResting")
+	if h.source.wal.tracking() {
+		t.Fatal("still tracking after failed tryIncremental during fullResting")
 	}
-	h.source.mu.Unlock()
 }
 
-func TestIncrementalTooDirtyDuringFullRestDefersAndClearsAnchor(t *testing.T) {
+// TestWideIncrementalDuringFullRest: a delta that touches many blocks is
+// served inside a full hash's rest, and then rests by its own cost only.
+func TestWideIncrementalDuringFullRest(t *testing.T) {
 	prevRest := HashRest
 	HashRest = 1 << 20
 	t.Cleanup(func() { HashRest = prevRest })
 
-	// 4000 rows @ blockPages=16 => ~63 blocks (10% = 6, 50% = 31), so updating
-	// id % 200 == 0 touches ~20/63 blocks (~32%), hitting the >10% guard rather
-	// than the >50% fallback guard.
 	h := newHarness(t, 16)
-	if _, err := h.src.Exec(`PRAGMA wal_autocheckpoint = 10000`); err != nil {
-		t.Fatal(err)
-	}
 	fill(t, h.src, 4000, 1000)
 	h.sync(t)
-
-	if _, err := h.src.Exec(`UPDATE a SET x = randomblob(1000) WHERE id % 200 = 0`); err != nil {
+	h.endIncrementalRest()
+	if _, err := h.src.Exec(`UPDATE a SET x = randomblob(1000) WHERE id % 40 = 0`); err != nil {
+		t.Fatal(err)
+	}
+	if st := h.sync(t); !st.Delta {
+		t.Fatalf("want a delta pass inside the full rest, got %+v", st)
+	}
+	h.assertEqual(t)
+	_, _, full := h.source.HashStats()
+	took, _, incr := h.source.IncrementalStats()
+	if full != 1 || incr != 1 {
+		t.Fatalf("full=%d incr=%d, want 1 and 1", full, incr)
+	}
+	h.source.mu.Lock()
+	rest := h.source.incrHashTook
+	h.source.mu.Unlock()
+	if open := h.source.TrackingStats().SnapshotLast; rest < took || rest > open+time.Second {
+		t.Fatalf("incremental rest base %v for a hash of %v and a snapshot of %v", rest, took, open)
+	}
+	if _, err := h.src.Exec(`UPDATE a SET x = randomblob(1000) WHERE id = 1`); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := h.follower.SyncOnce(context.Background()); !errors.Is(err, ErrCoolingDown) {
-		t.Fatalf("expected ErrCoolingDown for >10%% dirty blocks during fullResting, got %v", err)
+		t.Fatalf("pass inside the incremental rest: %v, want ErrCoolingDown", err)
 	}
-	h.source.mu.Lock()
-	if h.source.fullHashes != 1 {
-		h.source.mu.Unlock()
-		t.Fatalf("expected fullHashes=1 during deferral, got %d", h.source.fullHashes)
-	}
-	if h.source.walAnchor.valid {
-		h.source.mu.Unlock()
-		t.Fatal("expected walAnchor cleared after >10% dirty deferral during fullResting")
-	}
-	h.source.hashEnd = time.Time{}
-	h.source.mu.Unlock()
+}
 
+// TestDeltaAcrossWALRestarts writes steadily and restarts the WAL between
+// passes, several times per pass. With tracking sampled in between, every pass
+// is a delta and the database is hashed in full only once, although full
+// hashes are resting.
+func TestDeltaAcrossWALRestarts(t *testing.T) {
+	prevRest := HashRest
+	t.Cleanup(func() { HashRest = prevRest })
+	h := newHarness(t, 16)
+	// Only this test restarts the WAL.
+	if _, err := h.src.Exec(`PRAGMA wal_autocheckpoint = 0`); err != nil {
+		t.Fatal(err)
+	}
+	fill(t, h.src, 2000, 600)
+	h.sync(t)
+	update := func(id int) {
+		t.Helper()
+		if _, err := h.src.Exec(`UPDATE a SET x = randomblob(600) WHERE id = ?`, 1+id%2000); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tick := func() {
+		t.Helper()
+		h.source.wal.mu.Lock()
+		defer h.source.wal.mu.Unlock()
+		if !h.source.wal.advance() {
+			t.Fatal("tracking lost")
+		}
+	}
+	for pass := 0; pass < 6; pass++ {
+		for restart := 0; restart < 3; restart++ {
+			for i := 0; i < 20; i++ {
+				update(pass*577 + restart*191 + i*37)
+			}
+			tick()
+			update(pass*311 + restart*89 + 1000) // in the old WAL, not sampled yet
+			restartWAL(t, h.src)
+			update(pass*401 + restart*61 + 500)
+			fill(t, h.src, 2, 600)
+			tick()
+		}
+		h.source.mu.Lock()
+		HashRest = 1 << 20 // a full hash is not available
+		h.source.incrHashTook = 0
+		h.source.mu.Unlock()
+		if st := h.sync(t); !st.Delta || !st.Verified {
+			t.Fatalf("pass %d: want a verified delta, got %+v", pass, st)
+		}
+		h.assertEqual(t)
+	}
+	if _, _, full := h.source.HashStats(); full != 1 {
+		t.Fatalf("full hashes = %d, want 1", full)
+	}
+}
+
+// TestTrackedManifestEqualsFullHash runs passes against a concurrent writer
+// whose WAL restarts all the time, with samples in between. After each round
+// the manifest built from tracked pages must equal a fresh hash of everything.
+func TestTrackedManifestEqualsFullHash(t *testing.T) {
+	h := newHarness(t, 16)
+	fill(t, h.src, 1500, 600)
+	if _, err := h.src.Exec(`PRAGMA wal_autocheckpoint = 100`); err != nil {
+		t.Fatal(err)
+	}
+	h.sync(t)
+
+	var stop atomic.Bool
+	var wg sync.WaitGroup
+	var writing sync.Mutex
+	defer func() { stop.Store(true); wg.Wait() }()
+	restarts := 0 // guarded by the tracker's mutex
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; !stop.Load(); i++ {
+			writing.Lock()
+			_, _ = h.src.Exec(`UPDATE a SET x = randomblob(600) WHERE id = ?`, 1+i*487%1500)
+			if i%7 == 0 {
+				_, _ = h.src.Exec(`INSERT INTO a(x) VALUES(randomblob(600))`)
+			}
+			writing.Unlock()
+			time.Sleep(200 * time.Microsecond)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		w := &h.source.wal
+		for !stop.Load() {
+			w.mu.Lock()
+			if w.covers {
+				salt := w.pos.salt1
+				if w.advance() && w.pos.salt1 != salt {
+					restarts++
+				}
+			}
+			w.mu.Unlock()
+			time.Sleep(time.Millisecond)
+		}
+	}()
+	for round := 0; round < 30; round++ {
+		h.sync(t)
+		time.Sleep(20 * time.Millisecond)
+		writing.Lock()
+		h.sync(t)
+		full, err := readManifest(context.Background(), h.src, 16)
+		h.source.mu.Lock()
+		tracked := h.source.cached
+		h.source.mu.Unlock()
+		writing.Unlock()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if manifestDigest(full) != manifestDigest(tracked) {
+			t.Fatalf("round %d: tracked manifest differs from a full hash", round)
+		}
+	}
+	_, _, incr := h.source.IncrementalStats()
+	h.source.wal.mu.Lock()
+	defer h.source.wal.mu.Unlock()
+	t.Logf("incremental passes %d, full %d, restarts followed %d", incr, h.source.fullHashes, restarts)
+	if incr < 10 || restarts < 5 {
+		t.Fatalf("too little exercised: incremental passes %d, restarts followed %d", incr, restarts)
+	}
+}
+
+// TestSamplerKeepsTracking checks that the background sampler itself follows
+// the WAL, and ends with the source.
+func TestSamplerKeepsTracking(t *testing.T) {
+	h := newHarness(t, 16)
+	fill(t, h.src, 200, 600)
+	h.sync(t)
+	pos := func() walAnchor {
+		h.source.wal.mu.Lock()
+		defer h.source.wal.mu.Unlock()
+		return h.source.wal.pos
+	}
+	before := pos()
+	if !before.valid {
+		t.Fatal("not tracking after a pass")
+	}
+	fill(t, h.src, 3, 600)
+	for deadline := time.Now().Add(10 * walSampleInterval); pos() == before; time.Sleep(20 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the sampler did not advance")
+		}
+	}
+	check(t, h.source.Close())
+	if h.source.wal.tracking() || pos().valid {
+		t.Fatal("still tracking after Close")
+	}
+}
+
+// damage makes the source's cached manifest and the copy agree on a wrong
+// block, as after a change that tracking missed and a pass that verified.
+func (h *harness) damage(t *testing.T, row int) {
+	t.Helper()
+	if _, err := h.src.Exec(`UPDATE a SET x = zeroblob(600) WHERE id = ?`, row); err != nil {
+		t.Fatal(err)
+	}
+	w := &h.source.wal
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if !w.advance() {
+		t.Fatal("not tracking")
+	}
+	w.dirty = make(map[int]struct{}) // forget it
+	w.pos = readWALAnchor(w.path, 0)
+}
+
+func (h *harness) age() {
+	h.source.mu.Lock()
+	h.source.fullAt = time.Now().Add(-fullHashInterval)
+	h.source.mu.Unlock()
+}
+
+// TestPeriodicFullHash: tracking alone is not trusted forever. A full hash that
+// confirms it lets deltas go on, one that does not is counted and repairs the
+// copy, and both run on an idle database too.
+func TestPeriodicFullHash(t *testing.T) {
+	h := newHarness(t, 16)
+	fill(t, h.src, 2000, 600)
+	h.sync(t)
+
+	h.age() // idle: nothing was written since the last pass
+	if st := h.sync(t); !st.Delta {
+		t.Fatalf("a confirmed full hash must keep the delta history, got %+v", st)
+	}
+	if _, _, full := h.source.HashStats(); full != 2 || h.source.TrackingStats().Mismatches != 0 {
+		t.Fatalf("full hashes %d, mismatches %d; want 2 and 0", full, h.source.TrackingStats().Mismatches)
+	}
+
+	h.damage(t, 100)
+	h.sync(t) // wrongly verified
+	if _, a := contents(t, h.srcPath); true {
+		if _, b := contents(t, h.dstPath); a == b {
+			t.Fatal("the test did not make a miss")
+		}
+	}
+	h.age()
+	h.sync(t)
+	if n := h.source.TrackingStats().Mismatches; n != 1 {
+		t.Fatalf("mismatches = %d, want 1", n)
+	}
+	h.assertEqual(t)
+}
+
+// TestFullHashBeforeFence: a page missed earlier is found by FullHash before
+// the fence, so the fenced final pass cannot certify a wrong copy.
+func TestFullHashBeforeFence(t *testing.T) {
+	h := newHarness(t, 16)
+	fill(t, h.src, 2000, 600)
+	h.sync(t)
+	h.damage(t, 100)
+	h.sync(t)
+
+	ctx := context.Background()
+	check(t, h.source.FullHash(ctx, time.Hour)) // recent enough: nothing to do
+	if _, _, full := h.source.HashStats(); full != 1 {
+		t.Fatalf("full hashes = %d, want 1", full)
+	}
+	check(t, h.source.FullHash(ctx, 0))
+	if n := h.source.TrackingStats().Mismatches; n != 1 {
+		t.Fatalf("mismatches = %d, want 1", n)
+	}
+	h.source.SetFenced(true)
+	// The final pass is made by a new follower.
+	h.follower = &Follower{Path: h.dstPath, Name: "gateway", BaseURL: h.server.URL, Client: h.follower.Client, BlockPages: 16}
 	h.sync(t)
 	h.assertEqual(t)
+	if _, _, full := h.source.HashStats(); full != 2 {
+		t.Fatalf("full hashes = %d, want 2: the fenced pass must not hash everything again", full)
+	}
+
+	h.source.mu.Lock() // a pass is running
+	ctx, cancel := context.WithTimeout(ctx, 100*time.Millisecond)
+	defer cancel()
+	if err := h.source.FullHash(ctx, 0); !errors.Is(err, ErrSourceBusy) {
+		t.Fatalf("FullHash behind a running pass: %v, want ErrSourceBusy", err)
+	}
+	h.source.mu.Unlock()
+}
+
+// cancelAtPage returns a context that is canceled while a full hash reads page n.
+func cancelAtPage(t *testing.T, n int) context.Context {
+	ctx, cancel := context.WithCancel(context.Background())
+	testHookPageHashed = func(pgno int) {
+		if pgno == n {
+			testHookPageHashed = nil
+			cancel()
+		}
+	}
+	t.Cleanup(func() { testHookPageHashed = nil; cancel() })
+	return ctx
+}
+
+// TestCanceledFullHashKeepsTracking: a full hash that is canceled halfway, or
+// before it starts, leaves the cached manifest and the tracked pages in use, so
+// the next pass is a delta. This holds for the hash before a fence and for the
+// periodic one that a follower waits for.
+func TestCanceledFullHashKeepsTracking(t *testing.T) {
+	h := newHarness(t, 16)
+	fill(t, h.src, 2000, 600)
+	h.sync(t)
+	req := SyncRequest{Version: ProtocolVersionDelta, BlockPages: 16}
+	for i := 0; i < 6; i++ {
+		if _, err := h.src.Exec(`UPDATE a SET x = randomblob(600) WHERE id = ?`, 10+i*300); err != nil {
+			t.Fatal(err)
+		}
+		var err error
+		switch i % 3 {
+		case 0:
+			err = h.source.FullHash(cancelAtPage(t, 100), 0)
+		case 1:
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			err = h.source.FullHash(ctx, 0)
+		case 2:
+			h.source.mu.Lock()
+			h.source.fullAt = time.Time{}
+			h.source.mu.Unlock()
+			err = h.source.ServeWithRequest(cancelAtPage(t, 100), io.Discard, req, nil)
+			h.source.mu.Lock()
+			h.source.fullAt = time.Now()
+			h.source.mu.Unlock()
+		}
+		if err == nil {
+			t.Fatalf("round %d: the canceled hash succeeded", i)
+		}
+		if !h.source.TrackingStats().Tracking {
+			t.Fatalf("round %d: tracking lost after %v", i, err)
+		}
+		if i%2 == 1 {
+			fill(t, h.src, 200, 600) // long enough that the next commit leaves its end in place
+			restartWAL(t, h.src)
+		}
+		if st := h.sync(t); !st.Delta {
+			t.Fatalf("round %d: want a delta pass, got %+v", i, st)
+		}
+		h.assertEqual(t)
+	}
+	check(t, h.source.FullHash(context.Background(), 0))
+	if _, _, full := h.source.HashStats(); full != 2 || h.source.TrackingStats().Mismatches != 0 {
+		t.Fatalf("full hashes %d, mismatches %d; want 2 and 0", full, h.source.TrackingStats().Mismatches)
+	}
+}
+
+// TestFailedFullHashRests: a follower that goes away during a full hash does not
+// get another one at once, and a hash canceled early does not shorten the rest
+// of an earlier one.
+func TestFailedFullHashRests(t *testing.T) {
+	h := newHarness(t, 16)
+	fill(t, h.src, 2000, 600)
+	HashRest = 1 << 20
+	defer func() { HashRest = 0 }()
+	req := SyncRequest{Version: ProtocolVersionDelta, BlockPages: 16}
+	if err := h.source.ServeWithRequest(cancelAtPage(t, 100), io.Discard, req, nil); err == nil {
+		t.Fatal("the canceled hash succeeded")
+	}
+	if err := h.source.ServeWithRequest(context.Background(), io.Discard, req, nil); !errors.Is(err, ErrCoolingDown) {
+		t.Fatalf("pass after a failed full hash: %v, want ErrCoolingDown", err)
+	}
+	HashRest = 9
+	h.source.mu.Lock()
+	defer h.source.mu.Unlock()
+	h.source.snapshotClosed(10*time.Second, 0, 10*time.Second, true, false, true)
+	h.source.snapshotClosed(time.Millisecond, 0, time.Millisecond, true, false, true)
+	if h.source.hashTook != 10*time.Second {
+		t.Fatalf("rest base %v after a canceled hash, want the earlier 10s", h.source.hashTook)
+	}
+}
+
+// TestTrackingLossIsCounted checks the counter, the gauge and that a loss
+// counts once.
+func TestTrackingLossIsCounted(t *testing.T) {
+	h := newHarness(t, 16)
+	fill(t, h.src, 500, 600)
+	h.sync(t)
+	if !h.source.TrackingStats().Tracking {
+		t.Fatal("not tracking after a pass")
+	}
+	for i := 0; i < 2; i++ {
+		restartWAL(t, h.src)
+		fill(t, h.src, 1, 600)
+	}
+	h.source.SampleWAL()
+	h.source.SampleWAL()
+	st := h.source.TrackingStats()
+	if st.Tracking || st.Losses["restart"] != 1 {
+		t.Fatalf("after two restarts: %+v", st)
+	}
+	h.sync(t)
+	h.assertEqual(t)
+	if !h.source.TrackingStats().Tracking {
+		t.Fatal("not tracking again after a full hash")
+	}
+}
+
+// TestOverflowKeepsTheMark: page sets that grow too large during a pass give up
+// the running delta but not the proven mark, so the full hash that follows is
+// the only one.
+func TestOverflowKeepsTheMark(t *testing.T) {
+	h := newHarness(t, 16)
+	fill(t, h.src, 500, 600)
+	h.sync(t)
+	w := &h.source.wal
+	w.mark(0)
+	w.mu.Lock()
+	for p := 1; p <= maxDeltaPages+1; p++ {
+		w.dirty[p] = struct{}{}
+	}
+	w.mu.Unlock()
+	if _, ok := w.changed(); ok {
+		t.Fatal("an overflowed page set was used")
+	}
+	w.commit(4096)
+	if st := h.source.TrackingStats(); !st.Tracking || st.Losses["too_large"] != 1 {
+		t.Fatalf("after an overflow and a full hash: %+v", st)
+	}
+	// A loss that is not proven drops the mark too.
+	w.mark(0)
+	for i := 0; i < 2; i++ {
+		restartWAL(t, h.src)
+		fill(t, h.src, 1, 600)
+	}
+	if _, ok := w.changed(); ok {
+		t.Fatal("two restarts were followed")
+	}
+	w.commit(4096)
+	if h.source.TrackingStats().Tracking {
+		t.Fatal("tracking resumed from an unproven mark")
+	}
+}
+
+// slowWriter delays every write, like a slow follower.
+type slowWriter struct{ d time.Duration }
+
+func (w slowWriter) Write(p []byte) (int, error) { time.Sleep(w.d); return len(p), nil }
+
+// TestRestCountsStreaming: the rest covers the time the snapshot was open, not
+// only the hashing, and does not hold up the request after a bare full hash.
+func TestRestCountsStreaming(t *testing.T) {
+	h := newHarness(t, 16)
+	fill(t, h.src, 300, 600)
+	HashRest = 9 // the harness turns resting off
+	defer func() { HashRest = 0 }()
+	req := SyncRequest{Version: ProtocolVersionDelta, BlockPages: 16}
+	check(t, h.source.ServeWithRequest(context.Background(), slowWriter{400 * time.Millisecond}, req, nil))
+	st := h.source.TrackingStats()
+	if st.SnapshotLast < 400*time.Millisecond || st.SnapshotLongest != st.SnapshotLast {
+		t.Fatalf("snapshot times %+v", st)
+	}
+	h.source.mu.Lock()
+	full, incr := h.source.hashTook, h.source.incrHashTook
+	h.source.mu.Unlock()
+	if restFor(full) < 400*time.Millisecond || restFor(incr) < 400*time.Millisecond {
+		t.Fatalf("rests full %v, incremental %v; want at least the streaming time in both", restFor(full), restFor(incr))
+	}
+	h.source.mu.Lock()
+	h.source.incrHashTook, h.source.incrHashEnd = 0, time.Time{}
+	h.source.snapshotClosed(time.Second, 0, 999*time.Millisecond, true, false, true)
+	incr = h.source.incrHashTook
+	h.source.snapshotClosed(12*time.Second, 0, 2*time.Second, true, false, true)
+	fullRest, fullIncrRest := restFor(h.source.hashTook), restFor(h.source.incrHashTook)
+	h.source.incrHashTook, h.source.incrHashEnd = 0, time.Time{}
+	h.source.snapshotClosed(12*time.Second, 0, 2*time.Second, false, false, true)
+	incrRest := restFor(h.source.incrHashTook)
+	h.source.mu.Unlock()
+	near := func(got, want time.Duration) bool { return (got - want).Abs() < time.Millisecond }
+	if got := incrementalRestFor(time.Minute); got != maxIncrementalRest {
+		t.Fatalf("rest after a minute of incremental hashing: %v, want %v", got, maxIncrementalRest)
+	}
+	if !near(fullRest, 28*time.Second) || !near(fullIncrRest, 10*time.Second) || !near(incrRest, 28*time.Second) {
+		t.Fatalf("2 s of hashing and 10 s of streaming rest %v and %v after a full pass, %v after an incremental one; want 28 s, 10 s and 28 s", fullRest, fullIncrRest, incrRest)
+	}
+	if incr != 0 {
+		t.Fatalf("a full hash without streaming rests incremental passes by %v", incr)
+	}
+}
+
+// TestPassiveCheckpointsFromAnotherConnection: a second connection checkpoints
+// all the time while the writer writes. Tracking may be lost, but the tracked
+// manifest always equals a full hash.
+func TestPassiveCheckpointsFromAnotherConnection(t *testing.T) {
+	h := newHarness(t, 16)
+	fill(t, h.src, 1500, 600)
+	h.sync(t)
+	other, err := sql.Open("sqlite", writableDSN(h.srcPath))
+	check(t, err)
+	defer other.Close()
+	other.SetMaxOpenConns(1)
+
+	var stop atomic.Bool
+	var wg sync.WaitGroup
+	var writing sync.Mutex
+	defer func() { stop.Store(true); wg.Wait() }()
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; !stop.Load(); i++ {
+			writing.Lock()
+			_, _ = h.src.Exec(`UPDATE a SET x = randomblob(600) WHERE id = ?`, 1+i*487%1500)
+			writing.Unlock()
+			time.Sleep(200 * time.Microsecond)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for !stop.Load() {
+			h.source.SampleWAL()
+			_, _ = other.Exec(`PRAGMA wal_checkpoint(PASSIVE)`)
+			time.Sleep(15 * time.Millisecond)
+		}
+	}()
+	for round := 0; round < 30; round++ {
+		h.sync(t)
+		time.Sleep(30 * time.Millisecond)
+		writing.Lock()
+		h.sync(t)
+		full, err := readManifest(context.Background(), h.src, 16)
+		h.source.mu.Lock()
+		tracked := h.source.cached
+		h.source.mu.Unlock()
+		writing.Unlock()
+		check(t, err)
+		if manifestDigest(full) != manifestDigest(tracked) {
+			t.Fatalf("round %d: tracked manifest differs from a full hash", round)
+		}
+	}
+	_, _, incr := h.source.IncrementalStats()
+	_, _, full := h.source.HashStats()
+	t.Logf("incremental passes %d, full %d, %+v", incr, full, h.source.TrackingStats())
+	if incr == 0 {
+		t.Fatal("no incremental pass was exercised")
+	}
 }
 
 func TestExpensiveIncrementalRestAndFenceBypass(t *testing.T) {

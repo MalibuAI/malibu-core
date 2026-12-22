@@ -909,7 +909,10 @@ databases and C1 TLS storage directly under the production compose file.
   Never run `docker compose down -v` on either stack.
 - **Standby promotion sequence (planned handoff):**
   1. Fence and drain the primary via `POST /admin/replication/fence` on its
-     instance origin (`:8080`, replication key) and wait
+     instance origin (`:8080`, replication key). It first
+     hashes every database in full (at most 120 s, still serving); `409`
+     `replication_fence_prepare_failed` means it is not fenced: retry, or send
+     `skip_full_hash: true` when the hash cannot finish. Then wait
      until `GET /admin/replication/status` reports `drained: true` and all four
      settlement-journal counters (`journal_pending`, `journal_quarantined`,
      `journal_malformed`, `journal_torn_tails`) equal `0`.

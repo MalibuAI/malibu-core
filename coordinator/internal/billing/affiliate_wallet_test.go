@@ -91,12 +91,13 @@ func TestAffiliate_PayoutWalletHistoryAndPromoClawback(t *testing.T) {
 	walletA := "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed"
 	walletB := "0x742d35Cc6634C0532925a3b844Bc9e7595f2bD6e"
 
-	// 1. Payout wallet overwrite keeps historical wallets in account_wallet_links for self-referral checks.
+	// 1. A bound payout wallet stays bound when a different wallet is offered, and it
+	// stays in account_wallet_links for self-referral checks.
 	if _, err := store.BindAccountPayoutWallet(ctx, "acct_payout_hist", 701, walletA, "0x01", "0xsig", "0xdig", now); err != nil {
 		t.Fatalf("BindAccountPayoutWallet(A): %v", err)
 	}
-	if _, err := store.BindAccountPayoutWallet(ctx, "acct_payout_hist", 701, walletB, "0x02", "0xsig", "0xdig", now.Add(time.Minute)); err != nil {
-		t.Fatalf("BindAccountPayoutWallet(B): %v", err)
+	if _, err := store.BindAccountPayoutWallet(ctx, "acct_payout_hist", 701, walletB, "0x02", "0xsig", "0xdig", now.Add(time.Minute)); !errors.Is(err, ErrAccountPayoutWalletAlreadyBound) {
+		t.Fatalf("BindAccountPayoutWallet(B) err = %v, want ErrAccountPayoutWalletAlreadyBound", err)
 	}
 	refDash, err := store.GetAffiliateDashboard(ctx, "acct_payout_hist", 701, 20, now)
 	if err != nil {
@@ -168,5 +169,110 @@ func TestRoutedBilling_UnfundedWalletGetsInsufficientPrepaidNotUnsupported(t *te
 	})
 	if !errors.Is(err, ErrRoutedInsufficientPrepaid) {
 		t.Fatalf("expected ErrRoutedInsufficientPrepaid for unfunded wallet-only account, got %v", err)
+	}
+}
+
+// TestAffiliate_BindAccountPayoutWalletKeepsBoundWallet pins the bind rule:
+// the first bind is saved, binding the same wallet again is accepted, and a
+// different wallet is refused without changing the stored row.
+func TestAffiliate_BindAccountPayoutWalletKeepsBoundWallet(t *testing.T) {
+	ctx := context.Background()
+	store := openTestBillingStore(t)
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	const (
+		account = "acct_bind_rule"
+		walletA = "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed"
+		walletB = "0x742d35Cc6634C0532925a3b844Bc9e7595f2bD6e"
+	)
+
+	if got, err := store.AccountPayoutWalletFor(ctx, account); err != nil || got != nil {
+		t.Fatalf("AccountPayoutWalletFor before bind = %+v, %v; want nil, nil", got, err)
+	}
+
+	steps := []struct {
+		name       string
+		wallet     string
+		nonce      string
+		at         time.Time
+		wantErr    error
+		wantWallet string
+		wantNonce  string
+	}{
+		{name: "first bind", wallet: walletA, nonce: "0x01", at: now, wantWallet: walletA, wantNonce: "0x01"},
+		{name: "different wallet refused", wallet: walletB, nonce: "0x02", at: now.Add(time.Minute),
+			wantErr: ErrAccountPayoutWalletAlreadyBound, wantWallet: walletA, wantNonce: "0x01"},
+		{name: "same wallet again", wallet: walletA, nonce: "0x03", at: now.Add(2 * time.Minute), wantWallet: walletA, wantNonce: "0x03"},
+		{name: "same wallet, other letter case", wallet: strings.ToLower(walletA), nonce: "0x04", at: now.Add(3 * time.Minute),
+			wantWallet: strings.ToLower(walletA), wantNonce: "0x04"},
+		{name: "different wallet still refused", wallet: walletB, nonce: "0x05", at: now.Add(4 * time.Minute),
+			wantErr: ErrAccountPayoutWalletAlreadyBound, wantWallet: strings.ToLower(walletA), wantNonce: "0x04"},
+	}
+	for _, step := range steps {
+		_, err := store.BindAccountPayoutWallet(ctx, account, 0, step.wallet, step.nonce, "0xsig", "0xdig", step.at)
+		if !errors.Is(err, step.wantErr) {
+			t.Fatalf("%s: err = %v, want %v", step.name, err, step.wantErr)
+		}
+		var gotWallet, gotNonce string
+		if err := store.db.QueryRowContext(ctx,
+			`SELECT wallet_address, nonce FROM account_payout_wallets WHERE account_id = ?`, account,
+		).Scan(&gotWallet, &gotNonce); err != nil {
+			t.Fatalf("%s: read bound wallet: %v", step.name, err)
+		}
+		if gotWallet != step.wantWallet || gotNonce != step.wantNonce {
+			t.Fatalf("%s: stored wallet = %q nonce = %q, want %q / %q", step.name, gotWallet, gotNonce, step.wantWallet, step.wantNonce)
+		}
+		got, err := store.AccountPayoutWalletFor(ctx, account)
+		if err != nil || got == nil || got.WalletAddress != step.wantWallet {
+			t.Fatalf("%s: AccountPayoutWalletFor = %+v, %v; want wallet %q", step.name, got, err, step.wantWallet)
+		}
+	}
+
+	// Another account is not affected by this account's bound wallet.
+	if _, err := store.BindAccountPayoutWallet(ctx, "acct_bind_rule_other", 0, walletB, "0x06", "0xsig", "0xdig", now); err != nil {
+		t.Fatalf("bind for a second account: %v", err)
+	}
+}
+
+// TestAffiliate_BlankStoredPayoutWalletCountsAsUnbound pins that a stored row
+// whose address is empty or whitespace does not block a bind.
+func TestAffiliate_BlankStoredPayoutWalletCountsAsUnbound(t *testing.T) {
+	ctx := context.Background()
+	store := openTestBillingStore(t)
+	now := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	const wallet = "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed"
+	if err := store.ensureAffiliateTables(ctx); err != nil {
+		t.Fatalf("ensureAffiliateTables: %v", err)
+	}
+
+	for i, blank := range []string{"", "   ", "\t\n"} {
+		account := "acct_blank_wallet_" + string(rune('a'+i))
+		if _, err := store.db.ExecContext(ctx, `
+INSERT INTO account_payout_wallets (account_id, wallet_address, chain, nonce, sig_hex, digest_hex, bound_at_utc)
+VALUES (?, ?, 'base-mainnet', '0x00', '0xsig', '0xdig', ?)`, account, blank, now.Format(time.RFC3339Nano)); err != nil {
+			t.Fatalf("seed blank row %q: %v", blank, err)
+		}
+		if _, err := store.BindAccountPayoutWallet(ctx, account, 0, wallet, "0x01", "0xsig", "0xdig", now); err != nil {
+			t.Fatalf("bind over blank stored address %q: %v", blank, err)
+		}
+		got, err := store.AccountPayoutWalletFor(ctx, account)
+		if err != nil || got == nil || got.WalletAddress != wallet {
+			t.Fatalf("after bind over %q: wallet = %+v, %v; want %q", blank, got, err, wallet)
+		}
+	}
+
+	cases := []struct {
+		stored, requested string
+		want              bool
+	}{
+		{stored: "", requested: wallet, want: true},
+		{stored: "  ", requested: wallet, want: true},
+		{stored: wallet, requested: wallet, want: true},
+		{stored: " " + strings.ToLower(wallet) + " ", requested: wallet, want: true},
+		{stored: wallet, requested: "0x742d35Cc6634C0532925a3b844Bc9e7595f2bD6e", want: false},
+	}
+	for _, tc := range cases {
+		if got := SamePayoutWallet(tc.stored, tc.requested); got != tc.want {
+			t.Errorf("SamePayoutWallet(%q, %q) = %v, want %v", tc.stored, tc.requested, got, tc.want)
+		}
 	}
 }

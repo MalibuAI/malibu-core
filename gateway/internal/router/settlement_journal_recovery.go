@@ -133,7 +133,17 @@ func (s *Server) recoverSettlementJournalIn(ctx context.Context, j SettlementJou
 	// A job that ends during the scan writes its close record after its
 	// part was read; without this its admit record would refund a charge.
 	mediaInFlight := s.mediaJobsInFlightSnapshot()
+	// Only this process's own periodic passes are timed: a peer's journal is
+	// part of the peer sweep, the startup pass runs before serving, and a
+	// fenced pass belongs to a handoff.
+	timed := func(step backgroundStep, start time.Time) {
+		if !peer && !startup && !fenced {
+			s.backgroundSteps.since(step, start)
+		}
+	}
+	start := time.Now()
 	scan, err := j.Scan()
+	timed(stepJournalScan, start)
 	if err != nil {
 		return SettlementJournalRecoverySummary{}, err
 	}
@@ -253,7 +263,10 @@ func (s *Server) recoverSettlementJournalIn(ctx context.Context, j SettlementJou
 		}
 		return summary, nil
 	}
-	if held, err := s.store.HoldStaleWalletSessionDispatchArms(ctx, now.Add(-grace), now); err != nil {
+	start = time.Now()
+	held, err := s.store.HoldStaleWalletSessionDispatchArms(ctx, now.Add(-grace), now)
+	timed(stepStaleDispatchArms, start)
+	if err != nil {
 		summary.Errors++
 		slog.Error("gateway wallet-session stale dispatch-arm recovery failed", "error", err)
 		s.recordWalletSessionAudit(ctx, "", "", "wallet_session_settlement_reconcile_failed", "gateway", map[string]any{
@@ -267,7 +280,10 @@ func (s *Server) recoverSettlementJournalIn(ctx context.Context, j SettlementJou
 	if claimGrace < walletSessionClaimRecoveryMinAge {
 		claimGrace = walletSessionClaimRecoveryMinAge
 	}
-	if refunded, err := s.store.RefundStaleWalletSessionClaims(ctx, now.Add(-claimGrace), now); err != nil {
+	start = time.Now()
+	refunded, err := s.store.RefundStaleWalletSessionClaims(ctx, now.Add(-claimGrace), now)
+	timed(stepStaleClaims, start)
+	if err != nil {
 		summary.Errors++
 		slog.Error("gateway wallet-session stale claim recovery failed", "error", err)
 		s.recordWalletSessionAudit(ctx, "", "", "wallet_session_settlement_reconcile_failed", "gateway", map[string]any{
@@ -279,7 +295,9 @@ func (s *Server) recoverSettlementJournalIn(ctx context.Context, j SettlementJou
 	}
 
 	if retention := time.Duration(s.cfg.Settlement.JournalRetentionHours) * time.Hour; retention > 0 {
+		start = time.Now()
 		pruned, err := j.Prune(now.Add(-retention))
+		timed(stepJournalPrune, start)
 		if err != nil {
 			slog.Warn("gateway settlement journal prune failed", "error", err)
 		}

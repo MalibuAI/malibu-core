@@ -460,12 +460,15 @@ func TestReplicationFencePreparesBeforeFencing(t *testing.T) {
 		cfg.Coordinator.OperatorKey = "op_secret"
 	}, WithReplicationFence(ReplicationFenceHooks{
 		Role: "primary",
-		BeforeFence: func(context.Context) error {
+		BeforeFence: func(_ context.Context, skip bool) ([]string, error) {
+			if skip {
+				return []string{"gateway: not tracked"}, nil
+			}
 			calls++
 			if srv.ReplicationFenced() {
 				t.Error("fenced while preparing")
 			}
-			return prepare()
+			return nil, prepare()
 		},
 	}))
 	srv = s
@@ -496,7 +499,7 @@ func TestReplicationFencePreparesBeforeFencing(t *testing.T) {
 	}
 	srv.SetReplicationFenced(false)
 	body = `{"skip_full_hash":true}`
-	if rr := fence(); rr.Code != http.StatusOK || calls != 3 {
+	if rr := fence(); rr.Code != http.StatusOK || calls != 3 || !strings.Contains(rr.Body.String(), `"warnings":["gateway: not tracked"]`) {
 		t.Fatalf("skipped preparation: %d %s, prepared %d times", rr.Code, rr.Body.String(), calls)
 	}
 }

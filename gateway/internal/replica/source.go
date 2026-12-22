@@ -349,10 +349,29 @@ func (s *Source) ServeWithRequest(ctx context.Context, w io.Writer, req SyncRequ
 	}()
 	err := s.serve(ctx, w, req, theirs)
 	if err != nil && !errors.Is(err, ErrEmptySource) && !errors.Is(err, ErrCoolingDown) && !errors.Is(err, ErrNeedFullSync) {
-		s.wal.closeLost(lossPassFailed)
-		s.closeConn() // reopen, and rehash, on the next pass
+		s.passFailed(ctx, err)
 	}
 	return err
+}
+
+// passFailed drops the connection after a failed pass, and everything known
+// about the database with it, so the next pass hashes it again. A pass that was
+// only canceled keeps the cached manifest, its deltas and the tracked pages:
+// they change together, after the last step that can fail, so they still match.
+func (s *Source) passFailed(ctx context.Context, err error) {
+	if ctx.Err() != nil && !errors.Is(err, errBadSnapshot) && s.haveCache && s.wal.tracking() {
+		// database/sql drops a connection whose transaction was canceled, and
+		// data_version belongs to that connection; -1 matches none, so the next
+		// pass goes by the tracked pages.
+		_, _ = s.conn.Close(), s.db.Close()
+		s.db, s.conn = nil, nil
+		if s.openConn(context.WithoutCancel(ctx)) == nil {
+			s.haveCache, s.cachedVer = true, -1
+			return
+		}
+	}
+	s.wal.closeLost(lossPassFailed)
+	s.closeConn()
 }
 
 // Close releases the source's connection. It waits at most a few seconds
@@ -564,7 +583,10 @@ func (s *Source) snapshotClosed(open, walTook, hashed time.Duration, full, wide,
 	stream := (open - hashed) / time.Duration(max(HashRest, 1)) // restFor multiplies it again
 	spent, rest := walTook+open, walTook+hashed+stream
 	if full {
-		s.hashEnd, s.hashTook = now, hashed+stream
+		// A canceled hash does not shorten the rest an earlier one earned.
+		if took := hashed + stream; !now.Add(restFor(took)).Before(s.hashEnd.Add(restFor(s.hashTook))) {
+			s.hashEnd, s.hashTook = now, took
+		}
 		spent, rest = walTook+open-hashed, walTook+stream
 	}
 	if (spent >= 250*time.Millisecond || wide) && now.Add(restFor(rest)).After(s.incrHashEnd.Add(restFor(s.incrHashTook))) {
@@ -624,8 +646,7 @@ func (s *Source) hashAll(ctx context.Context, tx *sql.Tx, size, count, blockPage
 // FullHash hashes the whole database, unless that was done within maxAge, and
 // repairs the cached manifest if tracking missed a page. The primary calls it
 // before it fences for a handoff, because the fenced final pass leaves the
-// periodic full hash out. It waits for a running pass, and does not rest. When
-// ctx ends first, the cached manifest and the tracked pages stay in use.
+// periodic full hash out. It waits for a running pass, and does not rest.
 func (s *Source) FullHash(ctx context.Context, maxAge time.Duration) error {
 	for !s.mu.TryLock() {
 		select {
@@ -643,23 +664,9 @@ func (s *Source) FullHash(ctx context.Context, maxAge time.Duration) error {
 		return nil
 	}
 	err := s.fullHash(ctx)
-	if err == nil {
-		return nil
+	if err != nil {
+		s.passFailed(ctx, err)
 	}
-	if ctx.Err() != nil && s.haveCache && s.wal.tracking() {
-		// Nothing was replaced: the pages tracked since the cached manifest are
-		// still complete. database/sql drops a connection whose transaction was
-		// canceled, and data_version belongs to that connection; -1 matches
-		// none, so the next pass goes by the tracked pages.
-		_, _ = s.conn.Close(), s.db.Close()
-		s.db, s.conn = nil, nil
-		if s.openConn(context.WithoutCancel(ctx)) == nil {
-			s.haveCache, s.cachedVer = true, -1
-			return err
-		}
-	}
-	s.wal.closeLost(lossPassFailed)
-	s.closeConn()
 	return err
 }
 

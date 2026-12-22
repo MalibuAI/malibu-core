@@ -1284,25 +1284,57 @@ func TestFullHashBeforeFence(t *testing.T) {
 	h.source.mu.Unlock()
 }
 
-// TestFullHashTimeoutKeepsTracking: a full hash that runs out of time leaves the
-// cached manifest and the tracked pages in use, so nothing starts over.
-func TestFullHashTimeoutKeepsTracking(t *testing.T) {
+// cancelAtPage returns a context that is canceled while a full hash reads page n.
+func cancelAtPage(t *testing.T, n int) context.Context {
+	ctx, cancel := context.WithCancel(context.Background())
+	testHookPageHashed = func(pgno int) {
+		if pgno == n {
+			testHookPageHashed = nil
+			cancel()
+		}
+	}
+	t.Cleanup(func() { testHookPageHashed = nil; cancel() })
+	return ctx
+}
+
+// TestCanceledFullHashKeepsTracking: a full hash that is canceled halfway, or
+// before it starts, leaves the cached manifest and the tracked pages in use, so
+// the next pass is a delta. This holds for the hash before a fence and for the
+// periodic one that a follower waits for.
+func TestCanceledFullHashKeepsTracking(t *testing.T) {
 	h := newHarness(t, 16)
 	fill(t, h.src, 2000, 600)
 	h.sync(t)
-	for i := 0; i < 3; i++ {
-		if _, err := h.src.Exec(`UPDATE a SET x = randomblob(600) WHERE id = ?`, 10+i*500); err != nil {
+	req := SyncRequest{Version: ProtocolVersionDelta, BlockPages: 16}
+	for i := 0; i < 6; i++ {
+		if _, err := h.src.Exec(`UPDATE a SET x = randomblob(600) WHERE id = ?`, 10+i*300); err != nil {
 			t.Fatal(err)
 		}
-		ctx, cancel := context.WithCancel(context.Background())
-		cancel()
-		if err := h.source.FullHash(ctx, 0); !errors.Is(err, context.Canceled) {
-			t.Fatalf("FullHash = %v, want context.Canceled", err)
+		var err error
+		switch i % 3 {
+		case 0:
+			err = h.source.FullHash(cancelAtPage(t, 100), 0)
+		case 1:
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			err = h.source.FullHash(ctx, 0)
+		case 2:
+			h.source.mu.Lock()
+			h.source.fullAt = time.Time{}
+			h.source.mu.Unlock()
+			err = h.source.ServeWithRequest(cancelAtPage(t, 100), io.Discard, req, nil)
+			h.source.mu.Lock()
+			h.source.fullAt = time.Now()
+			h.source.mu.Unlock()
+		}
+		if err == nil {
+			t.Fatalf("round %d: the canceled hash succeeded", i)
 		}
 		if !h.source.TrackingStats().Tracking {
-			t.Fatal("tracking lost")
+			t.Fatalf("round %d: tracking lost after %v", i, err)
 		}
-		if i == 1 {
+		if i%2 == 1 {
+			fill(t, h.src, 200, 600) // long enough that the next commit leaves its end in place
 			restartWAL(t, h.src)
 		}
 		if st := h.sync(t); !st.Delta {
@@ -1317,26 +1349,27 @@ func TestFullHashTimeoutKeepsTracking(t *testing.T) {
 }
 
 // TestFailedFullHashRests: a follower that goes away during a full hash does not
-// get another one at once.
+// get another one at once, and a hash canceled early does not shorten the rest
+// of an earlier one.
 func TestFailedFullHashRests(t *testing.T) {
 	h := newHarness(t, 16)
-	fill(t, h.src, 20000, 1000)
+	fill(t, h.src, 2000, 600)
 	HashRest = 1 << 20
 	defer func() { HashRest = 0 }()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Millisecond)
-	defer cancel()
 	req := SyncRequest{Version: ProtocolVersionDelta, BlockPages: 16}
-	if err := h.source.ServeWithRequest(ctx, io.Discard, req, nil); err == nil {
-		t.Skip("the hash finished in 5 ms")
-	}
-	h.source.mu.Lock()
-	took := h.source.hashTook
-	h.source.mu.Unlock()
-	if took == 0 {
-		t.Skip("the pass ended before the hash")
+	if err := h.source.ServeWithRequest(cancelAtPage(t, 100), io.Discard, req, nil); err == nil {
+		t.Fatal("the canceled hash succeeded")
 	}
 	if err := h.source.ServeWithRequest(context.Background(), io.Discard, req, nil); !errors.Is(err, ErrCoolingDown) {
 		t.Fatalf("pass after a failed full hash: %v, want ErrCoolingDown", err)
+	}
+	HashRest = 9
+	h.source.mu.Lock()
+	defer h.source.mu.Unlock()
+	h.source.snapshotClosed(10*time.Second, 0, 10*time.Second, true, false, true)
+	h.source.snapshotClosed(time.Millisecond, 0, time.Millisecond, true, false, true)
+	if h.source.hashTook != 10*time.Second {
+		t.Fatalf("rest base %v after a canceled hash, want the earlier 10s", h.source.hashTook)
 	}
 }
 

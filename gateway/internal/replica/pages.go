@@ -151,6 +151,9 @@ func queryPages(ctx context.Context, q queryer, first, last int) (*sql.Rows, err
 
 // readManifest hashes every block of the database q reads. The caller holds
 // the transaction that pins the snapshot, so geometry and pages agree.
+// testHookPageHashed, when set, runs after each page of a full hash.
+var testHookPageHashed func(pgno int)
+
 func readManifest(ctx context.Context, q queryer, blockPages int) (Manifest, error) {
 	size, count, err := pageGeometry(ctx, q)
 	if err != nil {
@@ -178,6 +181,9 @@ func readManifest(ctx context.Context, q queryer, blockPages int) (Manifest, err
 			return Manifest{}, fmt.Errorf("%w: page %d (want %d) has %d bytes", errBadSnapshot, pgno, want, len(data))
 		}
 		hashPage(h, pgno, data)
+		if testHookPageHashed != nil {
+			testHookPageHashed(pgno)
+		}
 		if pgno%blockPages == 0 || pgno == count {
 			copy(m.Hashes[(pgno-1)/blockPages][:], h.Sum(nil))
 			h.Reset()

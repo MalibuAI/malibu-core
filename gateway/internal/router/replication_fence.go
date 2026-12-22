@@ -27,8 +27,9 @@ const (
 type ReplicationFenceHooks struct {
 	Role string
 	// BeforeFence runs while traffic is still served, before a fence request
-	// takes effect. An error refuses the fence.
-	BeforeFence     func(ctx context.Context) error
+	// takes effect. An error refuses the fence. With skipFullHash it only
+	// checks; warnings go into the answer.
+	BeforeFence     func(ctx context.Context, skipFullHash bool) (warnings []string, err error)
 	SetFenced       func(bool)
 	Generations     func() map[string]string
 	DemoteReset     func(ctx context.Context) ([]string, error)
@@ -322,7 +323,7 @@ func (s *Server) handleAdminReplicationFence(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	timeout := defaultFenceDrainTimeout
-	skipPrepare := false
+	skipFullHash := false
 	if r.Body != nil {
 		var req struct {
 			DrainTimeoutSeconds *int `json:"drain_timeout_seconds"`
@@ -349,18 +350,21 @@ func (s *Server) handleAdminReplicationFence(w http.ResponseWriter, r *http.Requ
 			}
 			timeout = time.Duration(v) * time.Second
 		}
-		skipPrepare = req.SkipFullHash
+		skipFullHash = req.SkipFullHash
 	}
 
 	// Step 0: whatever takes long and does not need a quiet primary runs before
 	// the fence. A primary that is already fenced (a retry after a drain
 	// timeout) passed this when it was fenced.
 	startEpoch := s.fenceEpoch()
-	if hook := s.replicationFence.hooks.BeforeFence; hook != nil && !s.ReplicationFenced() && skipPrepare {
-		slog.Warn("replication fence: the operator skipped the full hash; the final pass relies on tracked pages alone")
-	} else if hook != nil && !s.ReplicationFenced() {
+	var warnings []string
+	if hook := s.replicationFence.hooks.BeforeFence; hook != nil && !s.ReplicationFenced() {
+		if skipFullHash {
+			slog.Warn("replication fence: the operator skipped the full hash; the final pass relies on tracked pages alone")
+		}
 		prepCtx, prepCancel := context.WithTimeout(r.Context(), fencePrepareTimeout)
-		err := hook(prepCtx)
+		var err error
+		warnings, err = hook(prepCtx, skipFullHash)
 		prepCancel()
 		if err == nil {
 			err = r.Context().Err() // the operator gave up: do not fence behind their back
@@ -544,7 +548,7 @@ func (s *Server) handleAdminReplicationFence(w http.ResponseWriter, r *http.Requ
 
 	slog.Info("replication fence complete; primary quiet and ready for final sync")
 	w.Header().Set("Cache-Control", "no-store")
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"ok":                           true,
 		"fenced":                       true,
 		"drained":                      true,
@@ -555,7 +559,11 @@ func (s *Server) handleAdminReplicationFence(w http.ResponseWriter, r *http.Requ
 		"journal_malformed":            0,
 		"journal_torn_tails":           0,
 		"sources":                      s.replicationGenerations(),
-	})
+	}
+	if len(warnings) > 0 {
+		resp["warnings"] = warnings
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleAdminReplicationUnfence(w http.ResponseWriter, r *http.Request) {

@@ -794,7 +794,7 @@ do_fence() {
   local save_gens_to="${2:-}"
   [[ -n "$target_url" ]] || die "--primary-url is required for fence"
   if [[ "$dry_run" == "true" ]]; then
-    printf '[gateway-roll] DRY-RUN POST %s/admin/replication/fence (drain_timeout_seconds=%s)\n' "$target_url" "$drain_timeout"
+    printf '[gateway-roll] DRY-RUN POST %s/admin/replication/fence (drain_timeout_seconds=%s skip_full_hash=%s)\n' "$target_url" "$drain_timeout" "$skip_full_hash"
     printf '[gateway-roll] DRY-RUN verify drained=true and journal_{pending,quarantined,malformed,torn_tails}==0\n'
     return 0
   fi
@@ -824,6 +824,10 @@ PY
       fenced_this_run=false
       die "the primary could not hash its databases before fencing; it is NOT fenced and still serves. Retry, or use --skip-full-hash"
     fi
+    if [[ "$code" == "400" ]]; then
+      fenced_this_run=false
+      die "the primary rejected the fence request (HTTP 400); it is unchanged. An older primary does not know --skip-full-hash"
+    fi
     die "POST /admin/replication/fence returned HTTP $code"
   fi
   python3 -B - "$resp_file" "$save_gens_to" <<'PY'
@@ -838,6 +842,8 @@ for k in counters:
     v = d.get(k)
     if type(v) is not int or v != 0:
         raise SystemExit(f"fence journal not clean: {k}={v!r} (expected int 0)")
+for w in d.get("warnings") or []:
+    print(f"[gateway-roll] WARNING: {w}", file=sys.stderr)
 if save_to:
     sources = d.get("sources")
     if not isinstance(sources, dict) or not sources:

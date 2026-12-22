@@ -361,16 +361,25 @@ func startSource(name, path string) (*replica.Source, error) {
 // full before a primary fences for a handoff.
 const maxFullHashAgeAtFence = 5 * time.Minute
 
-// fullHashSources hashes every served database in full unless that was done
+// prepareFence hashes every served database in full unless that was done
 // recently. The fenced final pass trusts the tracked pages, so a page they
-// missed must be found before the fence.
-func fullHashSources(ctx context.Context, sources map[string]*replica.Source) error {
+// missed must be found before the fence. With skip it hashes nothing, and warns
+// of each database that the final pass must then hash after traffic has stopped.
+func prepareFence(ctx context.Context, sources map[string]*replica.Source, skip bool) ([]string, error) {
+	var warnings []string
 	for name, src := range sources {
+		if skip {
+			if !src.TrackingStats().Tracking {
+				warnings = append(warnings, name+": changed pages are not tracked; the final pass hashes the whole database while traffic is stopped")
+			}
+			continue
+		}
 		if err := src.FullHash(ctx, maxFullHashAgeAtFence); err != nil {
-			return fmt.Errorf("full hash of %s: %w", name, err)
+			return nil, fmt.Errorf("full hash of %s: %w", name, err)
 		}
 	}
-	return nil
+	sort.Strings(warnings)
+	return warnings, nil
 }
 
 // startPeerServer starts the primary's peer listener. The caller closes it;

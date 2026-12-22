@@ -109,6 +109,7 @@ class _PrimaryHandler(http.server.BaseHTTPRequestHandler):
                 "journal_quarantined": 0,
                 "journal_malformed": 0,
                 "journal_torn_tails": 0,
+                **({"warnings": ["gateway: not tracked"]} if b"skip_full_hash" in self.server.last_body else {}),
             })
             return
         if self.path == "/admin/replication/unfence":
@@ -197,6 +198,7 @@ class GatewayRollScriptTest(unittest.TestCase):
 
             ok = subprocess.run([*cmd, "--skip-full-hash"], capture_output=True, text=True)
             self.assertEqual(ok.returncode, 0, ok.stderr)
+            self.assertIn("WARNING: gateway: not tracked", ok.stderr)
             self.assertEqual(json.loads(srv.last_body), {"drain_timeout_seconds": 45, "skip_full_hash": True})
 
     def test_deploy_standby_stages_outside_deploy_tee_and_caps_marker_ttl(self) -> None:

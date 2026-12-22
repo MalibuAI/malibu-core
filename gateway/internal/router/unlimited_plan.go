@@ -39,6 +39,24 @@ var unlimitedPaceMaxWait = 210 * time.Second
 // X-Malibu-Next-Admit-At and the retry is held again on arrival.
 const unlimitedPacedRetryAfterMax = 60 * time.Second
 
+// unlimitedPaceWakeMargin cushions coordinator RetryAfter waits so minor clock
+// skew between gateway and coordinator does not trigger an immediate second
+// paced refusal. A var for tests.
+var unlimitedPaceWakeMargin = 50 * time.Millisecond
+
+// unlimitedPaceBusyRetryThreshold matches the coordinator's 2 s busy-retry
+// interval (unlimitedSlowLaneBusyRetry) so repeated busy polls back off
+// instead of hammering SQLite write locks every 2 s. A var for tests.
+var unlimitedPaceBusyRetryThreshold = 2 * time.Second
+
+// unlimitedPaceBusyBackoff is the backoff schedule for repeated busy-retry
+// responses (2 s -> 4 s -> 5 s). A var for tests.
+var unlimitedPaceBusyBackoff = []time.Duration{
+	2 * time.Second,
+	4 * time.Second,
+	5 * time.Second,
+}
+
 const (
 	// unlimitedSlotsPerSeat is the concurrent slot count per Unlimited seat.
 	unlimitedSlotsPerSeat = 2
@@ -279,26 +297,46 @@ func (s *Server) paceHoldBudget() time.Duration {
 	return max(min(hold, room), 0)
 }
 
+// paceWaitDuration computes the sleep duration for a slow-lane pace retry,
+// backing off repeated busy-retry responses (2 s -> 4 s -> 5 s) and adding
+// unlimitedPaceWakeMargin to avoid clock-skew double-admits.
+func paceWaitDuration(retryAfter time.Duration, busyStreak int) (time.Duration, int) {
+	if retryAfter <= 0 {
+		return time.Second + unlimitedPaceWakeMargin, 0
+	}
+	if unlimitedPaceBusyRetryThreshold > 0 && retryAfter == unlimitedPaceBusyRetryThreshold && len(unlimitedPaceBusyBackoff) > 0 {
+		idx := min(busyStreak, len(unlimitedPaceBusyBackoff)-1)
+		return unlimitedPaceBusyBackoff[idx] + unlimitedPaceWakeMargin, busyStreak + 1
+	}
+	return retryAfter + unlimitedPaceWakeMargin, 0
+}
+
 // waitUnlimitedPace holds a request the coordinator refused with
 // plan_slow_lane_paced and admits again after each wait, until the pace hold
-// has passed since the request arrived and while the client is connected. A wait longer than
-// what is left of the hold is still slept up to the hold's end and admitted
-// once more before giving up, so each client attempt covers a whole hold
-// (agent clients retry a bounded number of times). releaseSlot (idempotent)
-// frees the general routed lease before the first wait. It returns a trace
-// describing whether the lease was released, how long it waited, and how many
-// re-admits ran. X-Wait-For-Slot: false opts out.
+// has passed since the request arrived and while the client is connected.
+// Waiters for the same account are serialized in a FIFO queue so only the head
+// waiter polls the coordinator, avoiding thundering-herd starvation and SQLite
+// lock churn. Repeated busy-retry responses back off (2 s -> 4 s -> 5 s), and
+// waits include a small wake margin (+50 ms) to absorb clock skew. A wait
+// longer than what is left of the hold is still slept up to the hold's end and
+// admitted once more before giving up, so each client attempt covers a whole
+// hold (agent clients retry a bounded number of times). releaseSlot
+// (idempotent) frees the general routed lease before the first wait. It
+// returns a trace describing whether the lease was released, how long it
+// waited, and how many re-admits ran. X-Wait-For-Slot: false opts out.
 func (s *Server) waitUnlimitedPace(r *http.Request, req routedBillingAdmitRequest, resp routedBillingAdmitResponse, admitErr *routedBillingHTTPError, releaseSlot func()) (routedBillingAdmitResponse, *routedBillingHTTPError, unlimitedPaceTrace) {
 	var trace unlimitedPaceTrace
 	if !waitForUnlimitedSlot(r) {
 		return resp, admitErr, trace
 	}
-	leave, ok := s.unlimitedSlots.enterPaceWait(req.AccountID)
+	ticket, ok := s.unlimitedSlots.enterPaceWait(req.AccountID)
 	if !ok {
 		trace.waiterCapped = true
 		return resp, admitErr, trace
 	}
-	defer leave()
+	admitted := false
+	defer func() { ticket.leave(admitted) }()
+
 	start := time.Now()
 	// The hold counts from the request's arrival, so time already spent
 	// before the first admit (the routed slot queue, the admit itself) is
@@ -308,30 +346,65 @@ func (s *Server) waitUnlimitedPace(r *http.Request, req routedBillingAdmitReques
 		hold -= min(max(s.now().Sub(demand.startedAt), 0), hold)
 	}
 	deadline := start.Add(hold)
+	if admitErr == nil || admitErr.Code != "plan_slow_lane_paced" || time.Until(deadline) <= 0 {
+		trace.waited = time.Since(start)
+		return resp, admitErr, trace
+	}
+	releaseSlot()
+	trace.releasedLease = true
+
+	initialWait := admitErr.RetryAfter
+	if initialWait <= 0 {
+		initialWait = time.Second
+	}
+	nextProbeAt := start.Add(initialWait + unlimitedPaceWakeMargin)
+
+	// Wait until this request reaches the head of the per-account FIFO queue.
+	waitedInQueue, promotedAfterAdmit, turnOK := ticket.waitForTurn(r.Context(), deadline)
+	if !turnOK {
+		trace.waited = time.Since(start)
+		return resp, admitErr, trace
+	}
+
+	probeNow := waitedInQueue && (promotedAfterAdmit || !time.Now().Before(nextProbeAt))
+	busyStreak := 0
 	for admitErr != nil && admitErr.Code == "plan_slow_lane_paced" {
-		left := time.Until(deadline)
-		if left <= 0 {
-			break
+		if !probeNow {
+			left := time.Until(deadline)
+			if left <= 0 {
+				break
+			}
+			var wait time.Duration
+			if waitedInQueue && trace.attempts == 0 {
+				wait = max(time.Until(nextProbeAt), 0)
+				if unlimitedPaceBusyRetryThreshold > 0 && admitErr.RetryAfter == unlimitedPaceBusyRetryThreshold {
+					busyStreak = 1
+				}
+			} else {
+				wait, busyStreak = paceWaitDuration(admitErr.RetryAfter, busyStreak)
+			}
+			wait = min(wait, left)
+			if wait > 0 {
+				timer := time.NewTimer(wait)
+				select {
+				case <-timer.C:
+				case <-r.Context().Done():
+					timer.Stop()
+					trace.waited = time.Since(start)
+					return resp, admitErr, trace
+				}
+			}
 		}
-		wait := admitErr.RetryAfter
-		if wait <= 0 {
-			wait = time.Second
-		}
-		wait = min(wait, left)
-		if !trace.releasedLease {
-			releaseSlot()
-			trace.releasedLease = true
-		}
-		timer := time.NewTimer(wait)
-		select {
-		case <-timer.C:
-		case <-r.Context().Done():
-			timer.Stop()
+		probeNow = false
+		if r.Context().Err() != nil {
 			trace.waited = time.Since(start)
 			return resp, admitErr, trace
 		}
 		trace.attempts++
 		resp, admitErr = s.admitRoutedBillingWithBalanceClamp(context.Background(), req)
+	}
+	if admitErr == nil {
+		admitted = true
 	}
 	trace.waited = time.Since(start)
 	return resp, admitErr, trace
@@ -345,13 +418,75 @@ type unlimitedSlots struct {
 	accounts map[string]*unlimitedAccountSlots
 }
 
+type unlimitedPaceWaiter struct {
+	ready              chan struct{} // closed once when this waiter becomes queue head
+	promotedAfterAdmit bool          // set under u.mu before closing ready
+}
+
+type unlimitedPaceTicket struct {
+	u         *unlimitedSlots
+	accountID string
+	a         *unlimitedAccountSlots
+	w         *unlimitedPaceWaiter
+	once      sync.Once
+}
+
+func (t *unlimitedPaceTicket) waitForTurn(ctx context.Context, deadline time.Time) (waitedInQueue bool, promotedAfterAdmit bool, ok bool) {
+	select {
+	case <-t.w.ready:
+		return false, t.w.promotedAfterAdmit, true
+	default:
+	}
+	left := time.Until(deadline)
+	if left <= 0 {
+		return true, false, false
+	}
+	timer := time.NewTimer(left)
+	defer timer.Stop()
+	select {
+	case <-t.w.ready:
+		return true, t.w.promotedAfterAdmit, true
+	case <-timer.C:
+		return true, false, false
+	case <-ctx.Done():
+		return true, false, false
+	}
+}
+
+func (t *unlimitedPaceTicket) leave(admitted bool) {
+	t.once.Do(func() {
+		t.u.mu.Lock()
+		idx := -1
+		for i, w := range t.a.paceQueue {
+			if w == t.w {
+				idx = i
+				break
+			}
+		}
+		if idx >= 0 {
+			copy(t.a.paceQueue[idx:], t.a.paceQueue[idx+1:])
+			t.a.paceQueue[len(t.a.paceQueue)-1] = nil
+			t.a.paceQueue = t.a.paceQueue[:len(t.a.paceQueue)-1]
+			t.a.pacing--
+			if idx == 0 && len(t.a.paceQueue) > 0 {
+				next := t.a.paceQueue[0]
+				next.promotedAfterAdmit = admitted || t.w.promotedAfterAdmit
+				close(next.ready)
+			}
+		}
+		t.u.mu.Unlock()
+		t.u.unref(t.accountID, t.a)
+	})
+}
+
 type unlimitedAccountSlots struct {
-	inUse   int
-	wake    chan struct{} // closed and cleared when a slot frees
-	refs    int
-	waiters int
-	probing int
-	pacing  int
+	inUse     int
+	wake      chan struct{} // closed and cleared when a slot frees
+	refs      int
+	waiters   int
+	probing   int
+	pacing    int
+	paceQueue []*unlimitedPaceWaiter
 }
 
 const unlimitedNegativeEntitlementTTL = 30 * time.Second
@@ -403,9 +538,10 @@ func (u *unlimitedSlots) tryAcquirePreAdmitProbe(accountID string) (func(), bool
 	}, true
 }
 
-// enterPaceWait admits one more slow-lane waiter for accountID, up to
-// unlimitedMaxPaceWaitersPerAccount.
-func (u *unlimitedSlots) enterPaceWait(accountID string) (func(), bool) {
+// enterPaceWait enqueues one more slow-lane waiter for accountID in FIFO order,
+// up to unlimitedMaxPaceWaitersPerAccount. Only the head waiter polls the
+// coordinator; queued waiters wait for promotion via ticket.waitForTurn.
+func (u *unlimitedSlots) enterPaceWait(accountID string) (*unlimitedPaceTicket, bool) {
 	a := u.ref(accountID)
 	u.mu.Lock()
 	if a.pacing >= unlimitedMaxPaceWaitersPerAccount {
@@ -413,16 +549,18 @@ func (u *unlimitedSlots) enterPaceWait(accountID string) (func(), bool) {
 		u.unref(accountID, a)
 		return nil, false
 	}
+	w := &unlimitedPaceWaiter{ready: make(chan struct{})}
+	if len(a.paceQueue) == 0 {
+		close(w.ready)
+	}
+	a.paceQueue = append(a.paceQueue, w)
 	a.pacing++
 	u.mu.Unlock()
-	var once sync.Once
-	return func() {
-		once.Do(func() {
-			u.mu.Lock()
-			a.pacing--
-			u.mu.Unlock()
-			u.unref(accountID, a)
-		})
+	return &unlimitedPaceTicket{
+		u:         u,
+		accountID: accountID,
+		a:         a,
+		w:         w,
 	}, true
 }
 

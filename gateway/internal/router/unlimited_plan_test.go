@@ -1102,26 +1102,31 @@ func TestUnlimitedSlowLaneTooLongOrOptOutReturns429(t *testing.T) {
 
 func TestUnlimitedPaceWaitersAreBounded(t *testing.T) {
 	var u unlimitedSlots
-	var leaves []func()
+	var tickets []*unlimitedPaceTicket
 	for i := 0; i < unlimitedMaxPaceWaitersPerAccount; i++ {
-		leave, ok := u.enterPaceWait("a")
+		ticket, ok := u.enterPaceWait("a")
 		if !ok {
 			t.Fatalf("pace waiter %d refused", i)
 		}
-		leaves = append(leaves, leave)
+		tickets = append(tickets, ticket)
 	}
 	if _, ok := u.enterPaceWait("a"); ok {
 		t.Fatal("pace waiters past the cap must be refused")
 	}
-	if leave, ok := u.enterPaceWait("b"); !ok {
+	if ticket, ok := u.enterPaceWait("b"); !ok {
 		t.Fatal("another account has its own pace waiters")
 	} else {
-		leave()
+		ticket.leave(false)
 	}
-	leaves[0]()
-	leaves[0]() // idempotent
-	if _, ok := u.enterPaceWait("a"); !ok {
+	tickets[0].leave(false)
+	tickets[0].leave(false) // idempotent
+	if ticket, ok := u.enterPaceWait("a"); !ok {
 		t.Fatal("a freed pace waiter place must be reusable")
+	} else {
+		ticket.leave(false)
+	}
+	for _, ticket := range tickets[1:] {
+		ticket.leave(false)
 	}
 }
 

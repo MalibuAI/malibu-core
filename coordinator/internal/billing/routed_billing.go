@@ -1824,6 +1824,11 @@ INSERT INTO routed_billing_charges (
 			if err != nil {
 				return err
 			}
+			if promoCharge > 0 {
+				if err := applyRoutedChargePromoRollupTx(ctx, conn, chargedAt, hold.AccountID, hold.NormalizedModel, hold.Model, hold.Funding, unlimitedAppliedInt, hold.RequestID, grossCredits, promoCharge); err != nil {
+					return err
+				}
+			}
 			if hold.Offline {
 				// The increase in the account's USDC deficit this charge
 				// causes: deficit = max(0, spent + funded held - paid), so

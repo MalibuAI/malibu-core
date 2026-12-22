@@ -814,6 +814,9 @@ CREATE INDEX IF NOT EXISTS idx_lqr_request_latest ON ledger_quarantine_resolutio
 	if err := s.ensurePrepaidLedgerTotals(ctx); err != nil {
 		return err
 	}
+	if err := s.ensureRoutedChargeRollups(ctx); err != nil {
+		return err
+	}
 	if err := s.ensureSelfDealingLookupIndexes(ctx); err != nil {
 		return err
 	}

@@ -65,37 +65,243 @@ const (
 	plansUsageSecondLayout = "2006-01-02T15:04:05"
 )
 
-// plansUsageSQL reads every window's usage in one query: CROSS JOIN keeps the
-// window list as the outer loop, so each window is one
-// idx_routed_charges_account (account_id, funding, day) range scan.
+// plansUsageSQL reads every window's usage in one read snapshot by partitioning
+// each [start_utc, end_utc) window into:
+//   - whole UTC days from routed_charge_daily_rollup (idx_rcdr_account_day),
+//   - whole UTC hours on boundary days from routed_charge_hourly_rollup (idx_rchr_account_hour),
+//   - at most two partial boundary hours from routed_billing_charges via
+//     idx_routed_charges_account_charged_at (account_id, charged_at), avoiding
+//     full-day scans on heavy accounts and skipping promo_credit_charges probes
+//     for non-prepaid or zero-gross rows. When end_utc is clamped to now, the
+//     current hour is read from the rollup minus any rows with charged_at >= now.
+//
+// Any undrained rows in routed_charge_promo_pending (from raw SQL inserts or a
+// rolled-back binary) are materialized once and applied to the rollup branches;
+// in steady state routed_charge_promo_pending is empty.
+//
 // promo_credit_charges enforces UNIQUE(account_id, request_id, source_type),
-// so the LEFT JOIN is at most 1:1 and cannot fan out routed_billing_charges rows.
+// so the raw branch LEFT JOIN is at most 1:1 and cannot fan out rows.
 const plansUsageSQL = `
-	WITH w AS (
-		SELECT json_extract(value, '$.s') AS sub, json_extract(value, '$.a') AS account_id,
+	WITH
+	dw AS (
+		SELECT json_extract(value, '$.s') AS sub,
+		       json_extract(value, '$.a') AS account_id,
 		       json_extract(value, '$.c') AS credit,
-		       json_extract(value, '$.ld') AS lo_day, json_extract(value, '$.hd') AS hi_day,
-		       json_extract(value, '$.l') AS lo, json_extract(value, '$.h') AS hi
+		       json_extract(value, '$.l') AS lo,
+		       json_extract(value, '$.h') AS hi
 		FROM json_each(?)
+	),
+	hw AS (
+		SELECT json_extract(value, '$.s') AS sub,
+		       json_extract(value, '$.a') AS account_id,
+		       json_extract(value, '$.c') AS credit,
+		       json_extract(value, '$.l') AS lo,
+		       json_extract(value, '$.h') AS hi
+		FROM json_each(?)
+	),
+	rw AS (
+		SELECT json_extract(value, '$.s') AS sub,
+		       json_extract(value, '$.a') AS account_id,
+		       json_extract(value, '$.c') AS credit,
+		       json_extract(value, '$.l') AS lo,
+		       json_extract(value, '$.h') AS hi,
+		       json_extract(value, '$.g') AS sign
+		FROM json_each(?)
+	),
+	pending AS MATERIALIZED (
+		SELECT r.account_id AS account_id,
+		       substr(r.charged_at, 1, 10) AS day_utc,
+		       substr(r.charged_at, 1, 13) AS hour_utc,
+		       COALESCE(NULLIF(r.normalized_model, ''), r.model) AS model,
+		       r.unlimited_applied AS unlimited_applied,
+		       pd.delta_promo AS delta_promo
+		FROM routed_charge_promo_pending pd
+		JOIN promo_credit_charges p ON p.id = pd.promo_id
+		JOIN routed_billing_charges r ON r.account_id = p.account_id AND r.request_id = p.request_id
+		WHERE r.funding = 'prepaid'
 	)
-	SELECT w.sub AS sub,
-	       substr(c.charged_at, 1, 10) AS day,
-	       COALESCE(NULLIF(c.normalized_model, ''), c.model) AS model,
-	       c.unlimited_applied AS unlimited_applied,
-	       COUNT(*) AS requests,
-	       COALESCE(SUM(c.prompt_tokens), 0) AS prompt_tokens,
-	       COALESCE(SUM(c.cached_prompt_tokens), 0) AS cached_prompt_tokens,
-	       COALESCE(SUM(c.completion_tokens), 0) AS completion_tokens,
-	       COALESCE(SUM(CASE WHEN c.funding = 'prepaid' THEN c.gross_credits ELSE 0 END), 0) AS gross_credits,
-	       COALESCE(SUM(CASE WHEN c.funding = 'prepaid' THEN MAX(c.gross_credits - COALESCE(p.promo_credits, 0), 0) ELSE 0 END), 0) AS net_cash_credits
-	FROM w CROSS JOIN routed_billing_charges c
-	LEFT JOIN promo_credit_charges p
-	  ON p.account_id = c.account_id AND p.request_id = c.request_id AND p.source_type = 'routed'
-	WHERE c.account_id = w.account_id AND c.funding IN ('prepaid', 'allowance')
-	  AND c.day >= w.lo_day AND c.day <= w.hi_day
-	  AND substr(c.charged_at, 1, 19) >= w.lo AND substr(c.charged_at, 1, 19) < w.hi
-	  AND (w.credit = 0 OR c.unlimited_applied = 0)
-	GROUP BY 1, 2, 3, 4 ORDER BY 1, 2, 3, 4`
+	SELECT sub, day, model, unlimited_applied,
+	       SUM(requests) AS requests,
+	       SUM(prompt_tokens) AS prompt_tokens,
+	       SUM(cached_prompt_tokens) AS cached_prompt_tokens,
+	       SUM(completion_tokens) AS completion_tokens,
+	       SUM(gross_credits) AS gross_credits,
+	       MAX(SUM(net_cash_credits), 0) AS net_cash_credits
+	FROM (
+		SELECT dw.sub AS sub,
+		       d.day_utc AS day,
+		       d.model AS model,
+		       d.unlimited_applied AS unlimited_applied,
+		       d.requests AS requests,
+		       d.prompt_tokens AS prompt_tokens,
+		       d.cached_prompt_tokens AS cached_prompt_tokens,
+		       d.completion_tokens AS completion_tokens,
+		       d.prepaid_gross_credits AS gross_credits,
+		       d.prepaid_gross_credits - d.prepaid_promo_credits AS net_cash_credits
+		FROM dw CROSS JOIN routed_charge_daily_rollup d
+		WHERE d.account_id = dw.account_id
+		  AND d.day_utc >= dw.lo AND d.day_utc < dw.hi
+		  AND d.funding IN ('prepaid', 'allowance')
+		  AND (dw.credit = 0 OR d.unlimited_applied = 0)
+		UNION ALL
+		SELECT dw.sub, pd.day_utc, pd.model, pd.unlimited_applied,
+		       0, 0, 0, 0, 0, -pd.delta_promo
+		FROM pending pd JOIN dw ON dw.account_id = pd.account_id
+		WHERE pd.day_utc >= dw.lo AND pd.day_utc < dw.hi
+		  AND (dw.credit = 0 OR pd.unlimited_applied = 0)
+		UNION ALL
+		SELECT hw.sub,
+		       substr(h.hour_utc, 1, 10),
+		       h.model,
+		       h.unlimited_applied,
+		       h.requests,
+		       h.prompt_tokens,
+		       h.cached_prompt_tokens,
+		       h.completion_tokens,
+		       h.prepaid_gross_credits,
+		       h.prepaid_gross_credits - h.prepaid_promo_credits
+		FROM hw CROSS JOIN routed_charge_hourly_rollup h
+		WHERE h.account_id = hw.account_id
+		  AND h.hour_utc >= hw.lo AND h.hour_utc < hw.hi
+		  AND h.funding IN ('prepaid', 'allowance')
+		  AND (hw.credit = 0 OR h.unlimited_applied = 0)
+		UNION ALL
+		SELECT hw.sub, pd.day_utc, pd.model, pd.unlimited_applied,
+		       0, 0, 0, 0, 0, -pd.delta_promo
+		FROM pending pd JOIN hw ON hw.account_id = pd.account_id
+		WHERE pd.hour_utc >= hw.lo AND pd.hour_utc < hw.hi
+		  AND (hw.credit = 0 OR pd.unlimited_applied = 0)
+		UNION ALL
+		SELECT rw.sub,
+		       substr(c.charged_at, 1, 10),
+		       COALESCE(NULLIF(c.normalized_model, ''), c.model),
+		       c.unlimited_applied,
+		       rw.sign,
+		       rw.sign * c.prompt_tokens,
+		       rw.sign * c.cached_prompt_tokens,
+		       rw.sign * c.completion_tokens,
+		       rw.sign * (CASE WHEN c.funding = 'prepaid' THEN c.gross_credits ELSE 0 END),
+		       rw.sign * (CASE WHEN c.funding = 'prepaid' THEN MAX(c.gross_credits - COALESCE(p.promo_credits, 0), 0) ELSE 0 END)
+		FROM rw CROSS JOIN routed_billing_charges c
+		LEFT JOIN promo_credit_charges p
+		  ON c.funding = 'prepaid' AND c.gross_credits > 0
+		 AND p.account_id = c.account_id AND p.request_id = c.request_id AND p.source_type = 'routed'
+		WHERE c.account_id = rw.account_id
+		  AND c.charged_at >= rw.lo AND c.charged_at < rw.hi
+		  AND c.funding IN ('prepaid', 'allowance')
+		  AND (rw.credit = 0 OR c.unlimited_applied = 0)
+	)
+	GROUP BY 1, 2, 3, 4
+	HAVING SUM(requests) > 0
+	ORDER BY 1, 2, 3, 4`
+
+type planUsageRange struct {
+	Sub     int    `json:"s"`
+	Account string `json:"a"`
+	Credit  int    `json:"c"`
+	Lo      string `json:"l"`
+	Hi      string `json:"h"`
+}
+
+type planUsageRawRange struct {
+	Sub     int    `json:"s"`
+	Account string `json:"a"`
+	Credit  int    `json:"c"`
+	Lo      string `json:"l"`
+	Hi      string `json:"h"`
+	Sign    int    `json:"g"`
+}
+
+func appendPlanUsageWindow(daily, hourly *[]planUsageRange, raw *[]planUsageRawRange, sub int, account string, credit int, start, end time.Time, clampedToNow bool) {
+	lo := start.UTC().Truncate(time.Second)
+	hi := end.UTC().Truncate(time.Second)
+	if !hi.After(lo) {
+		return
+	}
+	dayStart := func(t time.Time) time.Time {
+		return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, time.UTC)
+	}
+	hourStart := func(t time.Time) time.Time {
+		return time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), 0, 0, 0, time.UTC)
+	}
+	addTail := func(tLo, tHi time.Time, rightClamped bool) {
+		if !tHi.After(tLo) {
+			return
+		}
+		loFloor := hourStart(tLo)
+		hiFloor := hourStart(tHi)
+		if !hiFloor.After(loFloor) && !(rightClamped && tHi.After(hiFloor)) {
+			// Same hour (and not clamped to now): scan the sub-hour directly.
+			*raw = append(*raw, planUsageRawRange{
+				Sub: sub, Account: account, Credit: credit,
+				Lo: tLo.Format(plansUsageSecondLayout), Hi: tHi.Format(plansUsageSecondLayout),
+				Sign: 1,
+			})
+			return
+		}
+		hLo := loFloor
+		if tLo.After(loFloor) {
+			if tLo.Minute() < 30 && hiFloor.After(loFloor) {
+				// Early in the hour: include the full hour from the rollup and
+				// subtract the shorter [hourStart, tLo) prefix.
+				*raw = append(*raw, planUsageRawRange{
+					Sub: sub, Account: account, Credit: credit,
+					Lo: loFloor.Format(plansUsageSecondLayout), Hi: tLo.Format(plansUsageSecondLayout),
+					Sign: -1,
+				})
+			} else {
+				hLo = loFloor.Add(time.Hour)
+				*raw = append(*raw, planUsageRawRange{
+					Sub: sub, Account: account, Credit: credit,
+					Lo: tLo.Format(plansUsageSecondLayout), Hi: hLo.Format(plansUsageSecondLayout),
+					Sign: 1,
+				})
+			}
+		}
+		hHi := hiFloor
+		if tHi.After(hiFloor) {
+			// Clamped to now or late in the hour: include the full hour from
+			// the rollup and subtract [tHi, nextHour) (typically zero rows at now).
+			if rightClamped || tHi.Minute() >= 30 {
+				nextHour := hiFloor.Add(time.Hour)
+				*raw = append(*raw, planUsageRawRange{
+					Sub: sub, Account: account, Credit: credit,
+					Lo: tHi.Format(plansUsageSecondLayout), Hi: nextHour.Format(plansUsageSecondLayout),
+					Sign: -1,
+				})
+				hHi = nextHour
+			} else {
+				*raw = append(*raw, planUsageRawRange{
+					Sub: sub, Account: account, Credit: credit,
+					Lo: hiFloor.Format(plansUsageSecondLayout), Hi: tHi.Format(plansUsageSecondLayout),
+					Sign: 1,
+				})
+			}
+		}
+		if hHi.After(hLo) {
+			*hourly = append(*hourly, planUsageRange{
+				Sub: sub, Account: account, Credit: credit,
+				Lo: hLo.Format("2006-01-02T15"), Hi: hHi.Format("2006-01-02T15"),
+			})
+		}
+	}
+
+	dLo := dayStart(lo)
+	if lo.After(dLo) {
+		dLo = dLo.Add(24 * time.Hour)
+	}
+	dHi := dayStart(hi)
+	if dHi.After(dLo) {
+		*daily = append(*daily, planUsageRange{
+			Sub: sub, Account: account, Credit: credit,
+			Lo: dLo.Format("2006-01-02"), Hi: dHi.Format("2006-01-02"),
+		})
+		addTail(lo, dLo, false)
+		addTail(dHi, hi, clampedToNow)
+		return
+	}
+	addTail(lo, hi, clampedToNow)
+}
 
 // plansUsageMaxPurchases is a var so tests can exercise truncation; not
 // configurable at runtime.
@@ -138,17 +344,10 @@ func (Store) PlansUsage(ctx context.Context, q ReadDB, now time.Time) (map[strin
 	}
 	sort.SliceStable(purchases, func(i, j int) bool { return purchases[i].start.Before(purchases[j].start) })
 
-	type window struct {
-		Sub     int    `json:"s"`
-		Account string `json:"a"`
-		Credit  int    `json:"c"`
-		LoDay   string `json:"ld"`
-		HiDay   string `json:"hd"`
-		Lo      string `json:"l"`
-		Hi      string `json:"h"`
-	}
 	subs := make([]map[string]any, 0, len(purchases))
-	windows := make([]window, 0, len(purchases))
+	dailyRanges := make([]planUsageRange, 0, len(purchases))
+	hourlyRanges := make([]planUsageRange, 0, len(purchases)*2)
+	rawRanges := make([]planUsageRawRange, 0, len(purchases)*2)
 	for i, p := range purchases {
 		sub := i + 1
 		subs = append(subs, map[string]any{
@@ -160,8 +359,10 @@ func (Store) PlansUsage(ctx context.Context, q ReadDB, now time.Time) (map[strin
 			"period_end_utc": p.periodEnd.Format(time.RFC3339),
 		})
 		end := p.end
-		if end.After(now) {
+		clampedToNow := false
+		if !end.Before(now) {
 			end = now
+			clampedToNow = true
 		}
 		if !end.After(p.start) {
 			continue
@@ -170,24 +371,24 @@ func (Store) PlansUsage(ctx context.Context, q ReadDB, now time.Time) (map[strin
 		if p.plan != "unlimited" {
 			credit = 1
 		}
-		// day is the admission day, which can be the day before charged_at,
-		// hence the one-day slack; it only narrows the index range. charged_at
-		// is RFC3339Nano UTC: compared on its first 19 characters, a window
-		// boundary resolves to the second.
-		windows = append(windows, window{
-			Sub: sub, Account: p.account, Credit: credit,
-			LoDay: p.start.Add(-24 * time.Hour).Format("2006-01-02"), HiDay: end.Format("2006-01-02"),
-			Lo: p.start.Format(plansUsageSecondLayout), Hi: end.Format(plansUsageSecondLayout),
-		})
+		appendPlanUsageWindow(&dailyRanges, &hourlyRanges, &rawRanges, sub, p.account, credit, p.start, end, clampedToNow)
 	}
 
 	usage := []map[string]any{}
-	if len(windows) > 0 {
-		raw, err := json.Marshal(windows)
+	if len(dailyRanges) > 0 || len(hourlyRanges) > 0 || len(rawRanges) > 0 {
+		dailyJSON, err := json.Marshal(dailyRanges)
 		if err != nil {
 			return nil, err
 		}
-		usage, err = queryMaps(ctx, q, plansUsageSQL, string(raw))
+		hourlyJSON, err := json.Marshal(hourlyRanges)
+		if err != nil {
+			return nil, err
+		}
+		rawJSON, err := json.Marshal(rawRanges)
+		if err != nil {
+			return nil, err
+		}
+		usage, err = queryMaps(ctx, q, plansUsageSQL, string(dailyJSON), string(hourlyJSON), string(rawJSON))
 		if err != nil {
 			return nil, err
 		}

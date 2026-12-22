@@ -1230,9 +1230,12 @@ Window contract:
 - `prepaid_holds` has no time index. The `hourly_spend` scan MUST read at most
   the newest `holds_row_window` rowids before filtering on time. When the
   newest skipped row is still inside the spend window, the response MUST set
-  `spend_truncated=true` and `partial=true`. `hourly_spend` also includes
-  prepaid `routed_billing_charges` (indexed by `charged_at`) and succeeded
-  prepaid `media_billing_charges`, each net of `promo_credit_charges`.
+  `spend_truncated=true` and `partial=true`. `hourly_spend` and `daily_spend`
+  also include prepaid `routed_billing_charges` via the trigger-maintained
+  `routed_charge_hourly_rollup` / `routed_charge_daily_rollup` tables (plus any
+  undrained `routed_charge_promo_pending` deltas) and succeeded prepaid
+  `media_billing_charges` (indexed by `idx_media_charges_charged_at`), each net
+  of `promo_credit_charges`.
 - `balances.spent_credits` drives from `prepaid_balances` using the per-account
   indexes (`idx_routed_charges_account`, `idx_media_charges_account`,
   `idx_plan_fee_charges_account_end`, `idx_plan_fee_revocations_account`) and the `promo_credit_charges`
@@ -1356,8 +1359,12 @@ Usage (`usage`):
   Starter–Max purchases include only `unlimited_applied = 0` rows.
 - `gross_credits` sums `prepaid`-funded rows only, before promo; `allowance`
   rows add requests and tokens but no credits.
-- All windows MUST be read in one query, each window an
-  `idx_routed_charges_account` range seek.
+- All windows MUST be read in one SQL read snapshot, combining whole UTC days
+  from `routed_charge_daily_rollup` (`idx_rcdr_account_day`), whole UTC hours on
+  boundary days from `routed_charge_hourly_rollup` (`idx_rchr_account_hour`),
+  any undrained `routed_charge_promo_pending` deltas, and at most partial
+  boundary hours from `routed_billing_charges` via
+  `idx_routed_charges_account_charged_at`.
 Response schema:
 ```json
 {

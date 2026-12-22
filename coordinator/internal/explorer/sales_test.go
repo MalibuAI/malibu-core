@@ -825,3 +825,189 @@ func TestSalesSummaryReportsUnlimitedDiscounts(t *testing.T) {
 		t.Fatalf("expected 1 daily row after exclude_account, got %d (%v)", len(dailyEx), dailyEx)
 	}
 }
+
+func TestSalesSpendQueryUsesRollupsAndScaleLatency(t *testing.T) {
+	_, db := newTestExplorer(t, nil)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Hour)
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := db.ExecContext(ctx, q, args...); err != nil {
+			t.Fatalf("exec: %v\n%s", err, q)
+		}
+	}
+
+	// Verify EXPLAIN QUERY PLAN for hourly_spend and daily_spend hits the rollup
+	// tables and idx_media_charges_charged_at without scanning routed_billing_charges.
+	sinceHour := now.Add(-168 * time.Hour).Format("2006-01-02T15")
+	sinceDay := now.AddDate(0, 0, -35).Format("2006-01-02")
+	for _, check := range []struct {
+		name  string
+		sql   string
+		args  []any
+		wants []string
+		bads  []string
+	}{
+		{
+			name: "hourly_spend",
+			sql: `EXPLAIN QUERY PLAN
+				SELECT hour_utc, model, account_id,
+				       SUM(prepaid_gross_positive_requests - prepaid_fully_promo_requests),
+				       MAX(SUM(prepaid_gross_credits - prepaid_promo_credits), 0)
+				FROM routed_charge_hourly_rollup
+				WHERE hour_utc >= ? AND funding = 'prepaid'
+				  AND (prepaid_gross_credits > 0 OR prepaid_promo_credits > 0)
+				GROUP BY 1, 2, 3`,
+			args:  []any{sinceHour},
+			wants: []string{"routed_charge_hourly_rollup", "hour_utc>?"},
+			bads:  []string{"SCAN routed_charge_hourly_rollup", "routed_billing_charges"},
+		},
+		{
+			name: "daily_spend",
+			sql: `EXPLAIN QUERY PLAN
+				SELECT day_utc, account_id,
+				       SUM(prepaid_gross_positive_requests - prepaid_fully_promo_requests),
+				       MAX(SUM(prepaid_gross_credits - prepaid_promo_credits), 0)
+				FROM routed_charge_daily_rollup
+				WHERE day_utc >= ? AND funding = 'prepaid'
+				  AND (prepaid_gross_credits > 0 OR prepaid_promo_credits > 0)
+				GROUP BY 1, 2`,
+			args:  []any{sinceDay},
+			wants: []string{"routed_charge_daily_rollup", "day_utc>?"},
+			bads:  []string{"SCAN routed_charge_daily_rollup", "routed_billing_charges"},
+		},
+		{
+			name:  "media_charged_at",
+			sql:   `EXPLAIN QUERY PLAN SELECT model FROM media_billing_charges m WHERE m.funding = 'prepaid' AND m.outcome = 'succeeded' AND m.charged_at >= ?`,
+			args:  []any{sinceDay},
+			wants: []string{"idx_media_charges_charged_at"},
+			bads:  []string{"SCAN m"},
+		},
+	} {
+		rows, err := db.QueryContext(ctx, check.sql, check.args...)
+		if err != nil {
+			t.Fatalf("%s explain: %v", check.name, err)
+		}
+		var lines []string
+		for rows.Next() {
+			var id, parent, notused int
+			var detail string
+			if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+				_ = rows.Close()
+				t.Fatal(err)
+			}
+			lines = append(lines, detail)
+		}
+		_ = rows.Close()
+		plan := strings.Join(lines, "\n")
+		for _, w := range check.wants {
+			if !strings.Contains(plan, w) {
+				t.Fatalf("%s plan missing %q:\n%s", check.name, w, plan)
+			}
+		}
+		for _, b := range check.bads {
+			if strings.Contains(plan, b) {
+				t.Fatalf("%s plan contained %q:\n%s", check.name, b, plan)
+			}
+		}
+	}
+
+	// Seed 25,000 routed charges across 30 days, 40 accounts, 5 models with skew
+	// and promo rows, rebuild rollups as startup does, then confirm exact parity
+	// with legacy SQL and < 200ms execution for both Sales() and PlansUsage().
+	for _, tr := range []string{"rcr1_rbc_ins", "rcr1_pcc_ins"} {
+		exec(`DROP TRIGGER IF EXISTS ` + tr)
+	}
+	const nRows = 25000
+	exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1)
+		INSERT INTO routed_billing_charges (hold_id, request_id, account_id, model, normalized_model, funding, day,
+			prompt_tokens, completion_tokens, cached_prompt_tokens, prompt_rate_per_mtok, prompt_cache_hit_rate_per_mtok,
+			completion_rate_per_mtok, global_multiplier_ppm, gross_credits, operator_credits, settle_reason, charged_at, unlimited_applied)
+		SELECT printf('sh_%08d', i), printf('sr_%08d', i),
+		       CASE WHEN i % 5 = 0 THEN 'acct_heavy' ELSE 'acct_' || printf('%02d', i % 40) END,
+		       'm', 'model/' || (i % 5),
+		       CASE WHEN i % 10 = 0 THEN 'allowance' ELSE 'prepaid' END,
+		       strftime('%Y-%m-%d', ?2, '-' || ((i % 30) * 86400 + (i % 24) * 3600 + (i % 3600)) || ' seconds'),
+		       100 + (i % 500), 20 + (i % 100), i % 50, 1000000, 0, 2000000, 1000000,
+		       CASE WHEN i % 7 = 0 THEN 0 ELSE 100 + (i % 900) END,
+		       CASE WHEN i % 7 = 0 THEN 0 ELSE 100 + (i % 900) END,
+		       'ok',
+		       strftime('%Y-%m-%dT%H:%M:%S.123Z', ?2, '-' || ((i % 30) * 86400 + (i % 24) * 3600 + (i % 3600)) || ' seconds'),
+		       CASE WHEN i % 7 = 0 THEN 1 ELSE 0 END
+		  FROM n`, nRows, now.Format("2006-01-02T15:04:05Z"))
+	exec(`INSERT INTO promo_credit_charges (account_id, request_id, source_type, gross_credits, promo_credits, usdc_credits, created_at_utc)
+		SELECT account_id, request_id, 'routed', gross_credits,
+		       CASE WHEN charge_id % 6 = 0 THEN gross_credits ELSE gross_credits / 2 END,
+		       CASE WHEN charge_id % 6 = 0 THEN 0 ELSE gross_credits - gross_credits / 2 END,
+		       charged_at
+		  FROM routed_billing_charges
+		 WHERE funding = 'prepaid' AND gross_credits > 0 AND charge_id % 3 = 0`)
+	// Seed 40 Unlimited windows (one per account) ending now + 20 days.
+	subStart := now.AddDate(0, 0, -20)
+	subEnd := now.AddDate(0, 0, 10)
+	for a := 0; a < 40; a++ {
+		acct := "acct_" + string([]byte{'0' + byte(a/10), '0' + byte(a%10)})
+		if a == 0 {
+			acct = "acct_heavy"
+		}
+		exec(`INSERT INTO plan_fee_charges (account_id, tier, event_type, model, price_credits, period_start_ms, period_end_ms, created_at_utc)
+			VALUES (?, 'unlimited', 'subscribe', 'model/0', 25000000, ?, ?, ?)`,
+			acct, subStart.UnixMilli(), subEnd.UnixMilli(), subStart.Format(time.RFC3339Nano))
+	}
+	// Rebuild rollups via billing.NewStore (triggers were dropped above).
+	if _, err := billing.NewStore(db); err != nil {
+		t.Fatalf("billing.NewStore rebuild: %v", err)
+	}
+
+	params := salesParams{days: 35, spendHours: 168, includeGateway: false, now: now}
+	t0 := time.Now()
+	salesBody, err := (Store{}).Sales(ctx, db, params)
+	salesDur := time.Since(t0)
+	if err != nil {
+		t.Fatalf("Sales: %v", err)
+	}
+	if salesDur >= 200*time.Millisecond {
+		t.Fatalf("Sales took %s (want < 200ms)", salesDur)
+	}
+
+	t1 := time.Now()
+	plansBody, err := (Store{}).PlansUsage(ctx, db, now)
+	plansDur := time.Since(t1)
+	if err != nil {
+		t.Fatalf("PlansUsage: %v", err)
+	}
+	if plansDur >= 200*time.Millisecond {
+		t.Fatalf("PlansUsage took %s (want < 200ms)", plansDur)
+	}
+	t.Logf("25k routed rows: Sales=%s PlansUsage=%s", salesDur.Round(time.Microsecond), plansDur.Round(time.Microsecond))
+
+	// Differential parity check for daily_spend against legacy raw-table query.
+	legacyDaily, err := queryMaps(ctx, db, `
+		SELECT substr(r.charged_at, 1, 10) AS day,
+		       COUNT(*) AS requests,
+		       SUM(MAX(r.gross_credits - COALESCE(p.promo_credits, 0), 0)) AS credits,
+		       COUNT(DISTINCT r.account_id) AS accounts
+		FROM routed_billing_charges r
+		LEFT JOIN promo_credit_charges p
+		  ON p.account_id = r.account_id AND p.request_id = r.request_id AND p.source_type = 'routed'
+		WHERE r.funding = 'prepaid' AND r.charged_at >= ?
+		  AND MAX(r.gross_credits - COALESCE(p.promo_credits, 0), 0) > 0
+		GROUP BY 1 ORDER BY 1`, sinceDay)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotDaily := salesBody["daily_spend"].([]map[string]any)
+	if len(gotDaily) != len(legacyDaily) {
+		t.Fatalf("daily_spend len=%d want %d", len(gotDaily), len(legacyDaily))
+	}
+	for i := range legacyDaily {
+		for _, k := range []string{"day", "requests", "credits", "accounts"} {
+			if gotDaily[i][k] != legacyDaily[i][k] {
+				t.Fatalf("daily_spend[%d].%s=%v want %v", i, k, gotDaily[i][k], legacyDaily[i][k])
+			}
+		}
+	}
+	if len(plansBody["usage"].([]map[string]any)) == 0 {
+		t.Fatalf("expected non-empty PlansUsage usage rows")
+	}
+}

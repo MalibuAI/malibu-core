@@ -66,6 +66,18 @@ func validateRequestFieldNames(body []byte, names ...string) (map[string]json.Ra
 // let a buyer believe that a constraint such as data_collection:"deny" applies.
 const providerFieldUnsupportedMessage = "provider routing preferences are not supported; remove the provider field"
 
+// refusedProviderField fails decoding when the field states a preference. It
+// is consulted for every occurrence, so a repeated or case-variant name cannot
+// hide one behind a later null.
+type refusedProviderField struct{}
+
+func (*refusedProviderField) UnmarshalJSON(raw []byte) error {
+	if jsonRawIsEmptyValue(raw) {
+		return nil
+	}
+	return errProviderFieldUnsupported
+}
+
 func validateChatRequestFieldNames(body []byte) error {
 	fields, err := validateRequestFieldNames(body,
 		"model", "models", "messages", "max_tokens", "max_completion_tokens", "n", "stream", "stream_options", "response_format", "tools", "prompt_cache_key", "logprobs", "top_logprobs", "provider")

@@ -50,6 +50,8 @@ type swarmAgentSpec struct {
 	Role         string   `json:"role,omitempty"`
 	MaxTokens    int      `json:"max_tokens,omitempty"`
 	Temperature  *float64 `json:"temperature,omitempty"`
+
+	Provider refusedProviderField `json:"provider"`
 }
 
 type swarmCouncilThresholds struct {
@@ -70,6 +72,7 @@ type swarmCompletionRequest struct {
 	MaxTotalTokens   int64                   `json:"max_total_tokens,omitempty"`
 	MaxTotalUSDMicro int64                   `json:"max_total_usd_micro,omitempty"`
 	Thresholds       *swarmCouncilThresholds `json:"thresholds,omitempty"`
+	Provider         refusedProviderField    `json:"provider"`
 }
 
 type swarmBatchCompletionRequest struct {
@@ -85,6 +88,7 @@ type swarmBatchCompletionRequest struct {
 	MaxTotalTokens   int64                   `json:"max_total_tokens,omitempty"`
 	MaxTotalUSDMicro int64                   `json:"max_total_usd_micro,omitempty"`
 	Thresholds       *swarmCouncilThresholds `json:"thresholds,omitempty"`
+	Provider         refusedProviderField    `json:"provider"`
 }
 
 type swarmSeatExecution struct {
@@ -1452,6 +1456,15 @@ func (s *Server) swarmSeatLimit(accountID string) int {
 	return max(1, min(maxSwarmInFlightSeats, s.concurrencyLimitForAccount(accountID)))
 }
 
+func writeSwarmBodyDecodeError(w http.ResponseWriter, r *http.Request, accountID string, err error) {
+	if errors.Is(err, errProviderFieldUnsupported) {
+		logProviderFieldRejected(r, accountID)
+		writeSpec019PreflightError(w, http.StatusBadRequest, "unsupported_parameter", providerFieldUnsupportedMessage, "provider")
+		return
+	}
+	writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Invalid JSON body")
+}
+
 func (s *Server) handleSwarmCompletions(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeError(w, http.StatusMethodNotAllowed, "invalid_request_error", "method_not_allowed", "Method not allowed")
@@ -1493,7 +1506,7 @@ func (s *Server) handleSwarmCompletions(w http.ResponseWriter, r *http.Request) 
 
 	var req swarmCompletionRequest
 	if err := json.Unmarshal(raw, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Invalid JSON body")
+		writeSwarmBodyDecodeError(w, r, buyer.AccountID, err)
 		return
 	}
 	req.Task = strings.TrimSpace(req.Task)
@@ -1572,7 +1585,7 @@ func (s *Server) handleSwarmBatchCompletions(w http.ResponseWriter, r *http.Requ
 
 	var req swarmBatchCompletionRequest
 	if err := json.Unmarshal(raw, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_request_body", "Invalid JSON body")
+		writeSwarmBodyDecodeError(w, r, buyer.AccountID, err)
 		return
 	}
 	if len(req.Tasks) == 0 || len(req.Tasks) > maxSwarmBatchTasks {

@@ -45,6 +45,12 @@ class _Handler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(getattr(self.server, "healthz_body", b'{"status":"ok"}'))
             return
+        if self.path == "/v1/models":
+            self.send_response(getattr(self.server, "models_status", 200))
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(getattr(self.server, "models_body", b'{"object":"list","data":[{"id":"test-model"}]}'))
+            return
         self.send_response(404)
         self.end_headers()
 
@@ -119,6 +125,9 @@ class GatewayRollProbeTest(unittest.TestCase):
             self.assertTrue(rep["pass"])
             self.assertGreaterEqual(rep["healthz"]["ok_200"], 1)
             self.assertEqual(rep["healthz"]["refused"], 0)
+            self.assertTrue(rep["models"]["enabled"])
+            self.assertGreaterEqual(rep["models"]["ok_200"], 1)
+            self.assertEqual(rep["models"]["http_5xx"], 0)
             self.assertGreaterEqual(rep["completions"]["ok_200"], 1)
             self.assertEqual(rep["streams"]["completed_done"], 1)
             self.assertNotIn("test-probe-secret", report_path.read_text(encoding="utf-8"))
@@ -243,6 +252,35 @@ class GatewayRollProbeTest(unittest.TestCase):
         rep = json.loads(proc.stdout)
         self.assertTrue(rep["pass"])
         self.assertEqual(rep["streams"]["completed_done"], 1)
+
+    def test_fail_on_fenced_503_models_while_healthz_200(self) -> None:
+        srv, url = self._start_server(healthz_status=200)
+        srv.models_status = 503
+        srv.models_body = b'{"error":{"message":"briefly handing over"}}'
+        proc = subprocess.run(
+            ["python3", str(SCRIPT), "--url", url, "--duration", "0.3", "--healthz-interval", "0.1", "--models-interval", "0.1"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, 1)
+        rep = json.loads(proc.stdout)
+        self.assertFalse(rep["pass"])
+        self.assertGreaterEqual(rep["healthz"]["ok_200"], 1)
+        self.assertGreaterEqual(rep["models"]["http_5xx"], 1)
+
+    def test_no_models_opt_out(self) -> None:
+        srv, url = self._start_server(healthz_status=200)
+        srv.models_status = 503
+        proc = subprocess.run(
+            ["python3", str(SCRIPT), "--url", url, "--duration", "0.3", "--healthz-interval", "0.1", "--no-models"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+        rep = json.loads(proc.stdout)
+        self.assertTrue(rep["pass"])
+        self.assertFalse(rep["models"]["enabled"])
+        self.assertEqual(rep["models"]["total"], 0)
 
 
 if __name__ == "__main__":

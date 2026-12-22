@@ -195,6 +195,40 @@ def _probe_healthz(base_url: str, timeout: float) -> tuple[str, int, float, str]
         return _classify_exception(e), 0, ms, _safe_error_detail(e)
 
 
+def _probe_models(base_url: str, timeout: float) -> tuple[str, int, float, str]:
+    t0 = time.monotonic()
+    req = urllib.request.Request(
+        base_url + "/v1/models",
+        headers={
+            "User-Agent": "malibu-gateway-roll-probe/1",
+            "Accept": "application/json",
+            "Accept-Encoding": "identity",
+        },
+        method="GET",
+    )
+    try:
+        with _OPENER.open(req, timeout=timeout) as resp:
+            body = resp.read(1024 * 1024)
+            ms = (time.monotonic() - t0) * 1000.0
+            if resp.status != 200:
+                kind = "http_5xx" if resp.status >= 500 else "non_2xx"
+                return kind, resp.status, ms, f"HTTP {resp.status}"
+            try:
+                parsed = json.loads(body.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                return "non_2xx", 200, ms, "/v1/models returned non-JSON 200 body"
+            if not isinstance(parsed, dict) or not isinstance(parsed.get("data"), list):
+                return "non_2xx", 200, ms, "/v1/models returned unexpected JSON 200 shape"
+            return "ok", 200, ms, ""
+    except urllib.error.HTTPError as e:
+        ms = (time.monotonic() - t0) * 1000.0
+        kind = "http_5xx" if e.code >= 500 else "non_2xx"
+        return kind, e.code, ms, f"HTTP {e.code}"
+    except Exception as e:
+        ms = (time.monotonic() - t0) * 1000.0
+        return _classify_exception(e), 0, ms, _safe_error_detail(e)
+
+
 def _probe_completion(base_url: str, api_key: str, model: str, req_id: str, timeout: float) -> tuple[bool, int, float, str, str]:
     payload = json.dumps({
         "model": model,
@@ -396,6 +430,19 @@ def run_probe(args: argparse.Namespace) -> dict[str, object]:
     healthz_latencies: list[float] = []
     healthz_failures: list[dict[str, object]] = []
 
+    models = {
+        "enabled": not args.no_models,
+        "total": 0,
+        "ok_200": 0,
+        "refused": 0,
+        "tls_errors": 0,
+        "timeouts": 0,
+        "http_5xx": 0,
+        "non_2xx": 0,
+    }
+    models_latencies: list[float] = []
+    models_failures: list[dict[str, object]] = []
+
     completions = {
         "enabled": bool(args.model),
         "total": 0,
@@ -461,6 +508,36 @@ def run_probe(args: argparse.Namespace) -> dict[str, object]:
             else:
                 stop_event.wait(args.healthz_interval)
 
+    def _models_loop():
+        while not stop_event.is_set():
+            if deadline is not None and time.monotonic() >= deadline:
+                break
+            kind, status, ms, detail = _probe_models(base_url, args.request_timeout)
+            with lock:
+                models["total"] += 1
+                models_latencies.append(ms)
+                if kind == "ok":
+                    models["ok_200"] += 1
+                elif kind == "refused":
+                    models["refused"] += 1
+                elif kind == "tls_error":
+                    models["tls_errors"] += 1
+                elif kind == "timeout":
+                    models["timeouts"] += 1
+                elif kind == "http_5xx":
+                    models["http_5xx"] += 1
+                else:
+                    models["non_2xx"] += 1
+            if kind != "ok":
+                _record_failure(models_failures, lock, kind, status, detail)
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                stop_event.wait(min(args.models_interval, remaining))
+            else:
+                stop_event.wait(args.models_interval)
+
     def _completion_loop():
         while not stop_event.is_set():
             if deadline is not None and time.monotonic() >= deadline:
@@ -508,6 +585,10 @@ def run_probe(args: argparse.Namespace) -> dict[str, object]:
         t_hz = threading.Thread(target=_healthz_loop, daemon=True)
         t_hz.start()
         threads.append(t_hz)
+        if not args.no_models:
+            t_m = threading.Thread(target=_models_loop, daemon=True)
+            t_m.start()
+            threads.append(t_m)
         if args.model:
             t_c = threading.Thread(target=_completion_loop, daemon=True)
             t_c.start()
@@ -550,6 +631,9 @@ def run_probe(args: argparse.Namespace) -> dict[str, object]:
         hz_snap = dict(healthz)
         hz_lat_snap = list(healthz_latencies)
         hz_fail_snap = list(healthz_failures)
+        models_snap = dict(models)
+        models_lat_snap = list(models_latencies)
+        models_fail_snap = list(models_failures)
         comp_snap = {**completions, "request_ids": list(completions["request_ids"])}
         comp_fail_snap = list(completion_failures)
         stream_snap = {**streams, "request_ids": list(streams["request_ids"])}
@@ -563,6 +647,17 @@ def run_probe(args: argparse.Namespace) -> dict[str, object]:
         and hz_snap["timeouts"] == 0
         and hz_snap["http_5xx"] == 0
         and hz_snap["non_2xx"] == 0
+        and (
+            not models_snap["enabled"]
+            or (
+                models_snap["total"] > 0
+                and models_snap["refused"] == 0
+                and models_snap["tls_errors"] == 0
+                and models_snap["timeouts"] == 0
+                and models_snap["http_5xx"] == 0
+                and models_snap["non_2xx"] == 0
+            )
+        )
         and comp_snap["failed"] == 0
         and (not comp_snap["enabled"] or comp_snap["total"] > 0)
         and stream_snap["failed"] == 0
@@ -582,6 +677,13 @@ def run_probe(args: argparse.Namespace) -> dict[str, object]:
             "max_ms": round(max(hz_lat_snap), 2) if hz_lat_snap else None,
             "failures": hz_fail_snap,
         },
+        "models": {
+            **models_snap,
+            "p50_ms": _percentile(models_lat_snap, 0.5),
+            "p95_ms": _percentile(models_lat_snap, 0.95),
+            "max_ms": round(max(models_lat_snap), 2) if models_lat_snap else None,
+            "failures": models_fail_snap,
+        },
         "completions": {
             **comp_snap,
             "failures": comp_fail_snap,
@@ -599,6 +701,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--duration", type=float, default=60.0, help="Probe duration in seconds (0.2..7200)")
     parser.add_argument("--until-signal", action="store_true", help="Run until SIGINT/SIGTERM instead of fixed duration")
     parser.add_argument("--healthz-interval", type=float, default=1.0, help="Seconds between /healthz probes (>= 0.05)")
+    parser.add_argument("--models-interval", type=float, default=1.0, help="Seconds between /v1/models probes (>= 0.05)")
+    parser.add_argument("--no-models", action="store_true", help="Disable the default unauthenticated /v1/models probe")
     parser.add_argument("--completion-interval", type=float, default=5.0, help="Seconds between completion probes (>= 0.2)")
     parser.add_argument("--model", default="", help="Optional model ID for periodic non-streaming completions")
     parser.add_argument("--stream-model", default="", help="Optional model ID for one SSE stream completion check")
@@ -610,6 +714,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     for name, val in (
         ("--duration", args.duration),
         ("--healthz-interval", args.healthz_interval),
+        ("--models-interval", args.models_interval),
         ("--completion-interval", args.completion_interval),
         ("--request-timeout", args.request_timeout),
         ("--stream-timeout", args.stream_timeout),
@@ -620,6 +725,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--duration must be between 0.2 and 7200 seconds")
     if not (0.05 <= args.healthz_interval <= 3600.0):
         parser.error("--healthz-interval must be between 0.05 and 3600 seconds")
+    if not (0.05 <= args.models_interval <= 3600.0):
+        parser.error("--models-interval must be between 0.05 and 3600 seconds")
     if not (0.2 <= args.completion_interval <= 3600.0):
         parser.error("--completion-interval must be between 0.2 and 3600 seconds")
     if not (0.0 < args.request_timeout <= 3600.0) or not (0.0 < args.stream_timeout <= 86400.0):

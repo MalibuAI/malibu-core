@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Operator endpoints on the coordinator site (/poolz, /admin/): source
-# allow-list and rate limit.
+# Operator endpoints on the coordinator site: source allow-list on /admin/,
+# rate limit on /admin/ and /poolz.
 #
 # Static guards run always. The behavior checks run a real nginx in docker
 # with the two location blocks taken from the committed vhost and a stub
@@ -37,13 +37,6 @@ block() {
 for start in 'location = /poolz {' 'location ^~ /admin/ {'; do
   b="$(block "$start")"
   test -n "$b" || fail "block not found: $start"
-  inc_line="$(grep -n 'include /etc/nginx/coordinator-admin-allow.d/\*.conf;' <<<"$b" | cut -d: -f1)"
-  deny_line="$(grep -n '^[[:space:]]*deny all;' <<<"$b" | cut -d: -f1)"
-  pass_line="$(grep -n 'proxy_pass ' <<<"$b" | cut -d: -f1)"
-  test -n "$inc_line" && test -n "$deny_line" && test -n "$pass_line" \
-    || fail "$start: include, deny all and proxy_pass are all required"
-  test "$inc_line" -lt "$deny_line" || fail "$start: allow include must precede deny all"
-  test "$(grep -c '^[[:space:]]*deny all;' <<<"$b")" -eq 1 || fail "$start: one deny all"
   if grep -qE '^[[:space:]]*(allow |satisfy )' <<<"$b"; then
     fail "$start: no inline allow or satisfy; addresses live in the allow directory"
   fi
@@ -51,6 +44,13 @@ for start in 'location = /poolz {' 'location ^~ /admin/ {'; do
   grep -q 'limit_req_status 429;' <<<"$b" || fail "$start: limit_req_status missing"
   grep -q 'proxy_pass http://127.0.0.1:8444' <<<"$b" || fail "$start: upstream changed"
 done
+
+b="$(block 'location ^~ /admin/ {')"
+inc_line="$(grep -n 'include /etc/nginx/coordinator-admin-allow.d/\*.conf;' <<<"$b" | cut -d: -f1)"
+deny_line="$(grep -n '^[[:space:]]*deny all;' <<<"$b" | cut -d: -f1)"
+test -n "$inc_line" && test -n "$deny_line" || fail "/admin/: allow include and deny all are required"
+test "$inc_line" -lt "$deny_line" || fail "/admin/: allow include must precede deny all"
+test "$(grep -c '^[[:space:]]*deny all;' <<<"$b")" -eq 1 || fail "/admin/: one deny all"
 
 test "$(grep -c 'zone=coordinator_admin_rate:' "$shared")" -eq 1 \
   || fail "coordinator_admin_rate zone must be declared once in stats-shared.conf"
@@ -94,12 +94,17 @@ mkdir -p "$TMP/allow.d"
   echo '}'
 } > "$TMP/nginx.conf"
 
+MOUNT_ALLOW=1
 start_nginx() {
   if [ -n "$CID" ]; then docker rm -f "$CID" >/dev/null 2>&1 || true; fi
-  CID="$(docker run -d \
-    -v "$TMP/nginx.conf:/etc/nginx/nginx.conf:ro" \
-    -v "$TMP/allow.d:/etc/nginx/coordinator-admin-allow.d:ro" \
-    "$NGINX_IMAGE")"
+  if [ "$MOUNT_ALLOW" = 1 ]; then
+    CID="$(docker run -d \
+      -v "$TMP/nginx.conf:/etc/nginx/nginx.conf:ro" \
+      -v "$TMP/allow.d:/etc/nginx/coordinator-admin-allow.d:ro" \
+      "$NGINX_IMAGE")"
+  else
+    CID="$(docker run -d -v "$TMP/nginx.conf:/etc/nginx/nginx.conf:ro" "$NGINX_IMAGE")"
+  fi
   for _ in $(seq 1 50); do
     if [ "$(status /none 2>/dev/null || true)" = "404" ]; then return 0; fi
     sleep 0.2
@@ -112,14 +117,20 @@ status() {
   docker exec "$CID" sh -c "wget -S -O /dev/null 'http://127.0.0.1:18080$1' 2>&1 | awk '/^  HTTP\\//{print \$2; exit}'"
 }
 
-# Empty allow directory: every operator path is refused.
-start_nginx
-for p in /poolz /admin/ /admin/metrics /admin/explorer/ /admin/explorer/js/dashboard.js \
-         '/admin//partners' '/admin/%2e%2e/poolz' '/admin/ledger/summary?x=1'; do
-  s="$(status "$p")"
-  test "$s" = "403" || fail "empty allow list: $p answered $s, want 403"
+admin_paths="/admin/ /admin/metrics /admin/explorer/ /admin/explorer/js/dashboard.js /admin//partners /admin/%2e%2e/poolz /admin/ledger/summary?x=1"
+
+# Allow directory absent (first deploy) and present but empty: /admin/ is
+# refused, /poolz is forwarded.
+for MOUNT_ALLOW in 0 1; do
+  start_nginx
+  for p in $admin_paths; do
+    s="$(status "$p")"
+    test "$s" = "403" || fail "no allow entries (mount=$MOUNT_ALLOW): $p answered $s, want 403"
+  done
+  s="$(status /poolz)"
+  test "$s" = "200" || fail "no allow entries (mount=$MOUNT_ALLOW): /poolz answered $s, want 200"
 done
-ok "empty allow list refuses operator paths"
+ok "no allow entries: /admin/ refused, /poolz forwarded"
 
 # A listed source is proxied.
 echo 'allow 127.0.0.1;' > "$TMP/allow.d/operators.conf"
@@ -130,7 +141,7 @@ for p in /poolz /admin/metrics /admin/explorer/; do
 done
 ok "listed source is proxied"
 
-# A listed source is rate limited (burst 60, then 429).
+# Requests are rate limited (burst 60, then 429).
 codes="$(docker exec "$CID" sh -c 'i=0; while [ $i -lt 90 ]; do wget -S -O /dev/null http://127.0.0.1:18080/admin/metrics 2>&1 | awk "/^  HTTP\\//{print \$2; exit}"; i=$((i+1)); done')"
 grep -q '^429$' <<<"$codes" || fail "listed source was never rate limited in 90 quick requests"
 ok "listed source is rate limited"

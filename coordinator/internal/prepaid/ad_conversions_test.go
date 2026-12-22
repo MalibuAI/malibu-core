@@ -483,6 +483,34 @@ func TestEnqueueGooglePaidAfterTrialOnly(t *testing.T) {
 		t.Fatalf("expected out-of-order month-2 skipped before DB check, got enqueued=%+v calls=%d", store.enqueued, store.firstCheckCalls)
 	}
 
+	// 3b. Missing TrialEnd fails closed BEFORE calling IsFirstPaidPostTrialInvoice.
+	if err := svc.enqueueUnlimitedPaidConversions(
+		context.Background(),
+		makeCycleInv("in_no_trial_end", trialEnd),
+		stripeSubscription{ID: "sub_gt", TrialEnd: 0, Metadata: map[string]string{"mode": "trial"}},
+		"acct_gt",
+		now.Add(24*time.Hour),
+	); err != nil {
+		t.Fatal(err)
+	}
+	if len(store.enqueued) != 0 || store.firstCheckCalls != 0 {
+		t.Fatalf("expected missing TrialEnd skipped before DB check, got enqueued=%+v calls=%d", store.enqueued, store.firstCheckCalls)
+	}
+
+	// 3c. Invoice dated >1h before TrialEnd fails closed BEFORE calling IsFirstPaidPostTrialInvoice.
+	if err := svc.enqueueUnlimitedPaidConversions(
+		context.Background(),
+		makeCycleInv("in_early_skew", trialEnd-7200),
+		stripeSubscription{ID: "sub_gt", TrialEnd: trialEnd, Metadata: map[string]string{"mode": "trial"}},
+		"acct_gt",
+		now.Add(22*time.Hour),
+	); err != nil {
+		t.Fatal(err)
+	}
+	if len(store.enqueued) != 0 || store.firstCheckCalls != 0 {
+		t.Fatalf("expected early-skew invoice skipped before DB check, got enqueued=%+v calls=%d", store.enqueued, store.firstCheckCalls)
+	}
+
 	// 4. First $29 post-trial renewal enqueues with invoice ID as transactionId and per-sub EventKey.
 	day2Inv := makeCycleInv("in_day2_29", trialEnd)
 	if err := svc.enqueueUnlimitedPaidConversions(

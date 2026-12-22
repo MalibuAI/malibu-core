@@ -434,6 +434,27 @@ func TestDispatcherGoogleLegacyPayloadAndDispatchTimeValidateOnly(t *testing.T) 
 	if hits.Load() != 1 || !strings.Contains(receivedBody, `"validateOnly":true`) {
 		t.Fatalf("expected dispatch-time validateOnly injection, hits=%d body=%s", hits.Load(), receivedBody)
 	}
+
+	// JSON null payload fails permanently without panicking or hitting HTTP (both validateOnly false and true).
+	for _, vo := range []bool{false, true} {
+		nullStore := &fakeOutboxStore{
+			rows: []billing.AdConversionEvent{
+				{ID: 62, Provider: ProviderGoogle, EventName: EventPaid, PayloadJSON: `null`},
+			},
+		}
+		dNull := NewDispatcher(Config{
+			GoogleAPIBaseURL:             srv.URL,
+			GoogleCustomerID:             "1234567890",
+			GoogleAccessToken:            "tok",
+			GoogleValidateOnly:           vo,
+			GooglePaidAfterTrialActionID: "9999999999",
+		}, nullStore, zerolog.Nop())
+		dNull.httpClient = srv.Client()
+		dNull.DispatchOnce(context.Background())
+		if hits.Load() != 1 || len(nullStore.failed) != 1 || !nullStore.failed[0].permanent || nullStore.failed[0].errMsg != "google_invalid_payload_json" {
+			t.Fatalf("validateOnly=%v: expected permanent google_invalid_payload_json without HTTP, hits=%d failed=%+v", vo, hits.Load(), nullStore.failed)
+		}
+	}
 }
 
 func TestDispatcherBlocksLoopbackDial(t *testing.T) {

@@ -840,10 +840,12 @@ UPDATE ad_conversion_outbox
 }
 
 // IsFirstPaidPostTrialInvoice reports whether stripeInvoiceID is the earliest
-// granted, unrevoked, non-trial, non-seat invoice recorded for
-// stripeSubscriptionID (ordered by period_start_ms, charge_id, rowid). It
-// queries the writer pool directly so callers immediately after
-// MintUnlimitedSubscriptionInvoice observe the just-committed row.
+// granted non-trial, non-seat invoice recorded for stripeSubscriptionID
+// (ordered by period_start_ms, charge_id, rowid) and is unrevoked. Selecting
+// the earliest row including revoked ones ensures a refunded Day-2 invoice
+// never promotes Month-2+ as a post-trial conversion. It queries the writer
+// pool directly so callers immediately after MintUnlimitedSubscriptionInvoice
+// observe the just-committed row.
 func (s *Store) IsFirstPaidPostTrialInvoice(ctx context.Context, stripeSubscriptionID, stripeInvoiceID string) (bool, error) {
 	subID := unlimTrim(stripeSubscriptionID)
 	invID := unlimTrim(stripeInvoiceID)
@@ -851,28 +853,29 @@ func (s *Store) IsFirstPaidPostTrialInvoice(ctx context.Context, stripeSubscript
 		return false, nil
 	}
 	var firstInvID string
+	var unrevoked bool
 	err := s.db.QueryRowContext(ctx, `
-SELECT i.stripe_invoice_id
+SELECT i.stripe_invoice_id,
+       NOT EXISTS (
+           SELECT 1 FROM plan_fee_revocations r
+            WHERE r.charge_id = i.charge_id
+       )
   FROM unlimited_subscription_invoices i
-  LEFT JOIN plan_fee_charges c ON c.id = i.charge_id
+  INNER JOIN plan_fee_charges c ON c.id = i.charge_id
  WHERE i.stripe_subscription_id = ?
    AND i.charge_id > 0
    AND i.invoice_kind NOT IN ('trial', 'seat')
    AND NOT (i.invoice_kind = '' AND i.amount_cents <= ?)
    AND NOT (i.invoice_kind = '' AND instr(COALESCE(c.idempotency_key, ''), ':seat:') > 0)
-   AND NOT EXISTS (
-       SELECT 1 FROM plan_fee_revocations r
-        WHERE r.charge_id = i.charge_id
-   )
- ORDER BY COALESCE(c.period_start_ms, 0) ASC, i.charge_id ASC, i.rowid ASC
+ ORDER BY c.period_start_ms ASC, i.charge_id ASC, i.rowid ASC
  LIMIT 1`,
 		subID, UnlimitedTrialFeeCents,
-	).Scan(&firstInvID)
+	).Scan(&firstInvID, &unrevoked)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
 	if err != nil {
 		return false, err
 	}
-	return firstInvID == invID, nil
+	return firstInvID == invID && unrevoked, nil
 }

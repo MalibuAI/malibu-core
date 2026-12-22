@@ -3415,7 +3415,6 @@ func (c *Config) resolveEnv() error {
 		{"prepaid.conversions.google_customer_id", &c.Prepaid.Conversions.GoogleCustomerID},
 		{"prepaid.conversions.google_login_customer_id", &c.Prepaid.Conversions.GoogleLoginCustomerID},
 		{"prepaid.conversions.google_quota_project", &c.Prepaid.Conversions.GoogleQuotaProject},
-		{"prepaid.conversions.google_developer_token", &c.Prepaid.Conversions.GoogleDeveloperToken},
 		{"prepaid.conversions.google_access_token", &c.Prepaid.Conversions.GoogleAccessToken},
 		{"prepaid.conversions.google_refresh_token", &c.Prepaid.Conversions.GoogleRefreshToken},
 		{"prepaid.conversions.google_client_id", &c.Prepaid.Conversions.GoogleClientID},

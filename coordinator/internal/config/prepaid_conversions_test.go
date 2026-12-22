@@ -106,6 +106,8 @@ func TestValidatePrepaidConversions(t *testing.T) {
 	}{
 		{"hyphen-only customer id", func(c *PrepaidConversionsConfig) { c.GoogleCustomerID = "---" }},
 		{"alpha customer id", func(c *PrepaidConversionsConfig) { c.GoogleCustomerID = "123-abc-7890" }},
+		{"legacy googleads endpoint", func(c *PrepaidConversionsConfig) { c.GoogleAPIBaseURL = "https://googleads.googleapis.com/v18" }},
+		{"legacy googleads subdomain", func(c *PrepaidConversionsConfig) { c.GoogleAPIBaseURL = "https://eu.googleads.googleapis.com/v18" }},
 		{"bad login customer id", func(c *PrepaidConversionsConfig) { c.GoogleLoginCustomerID = "../bad" }},
 		{"hyphen-only login customer id", func(c *PrepaidConversionsConfig) { c.GoogleLoginCustomerID = "---" }},
 		{"bad quota project", func(c *PrepaidConversionsConfig) { c.GoogleQuotaProject = "bad project" }},

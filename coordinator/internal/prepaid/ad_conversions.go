@@ -193,16 +193,17 @@ func (s *Service) enqueueUnlimitedPaidConversions(ctx context.Context, inv strip
 				googleEventKey = conversions.ProviderGoogle + ":" + eventID
 			}
 		case isPostTrialRenewal && strings.TrimSpace(s.cfg.Conversions.GooglePaidAfterTrialActionID) != "":
-			// Guard against an out-of-order Month-2+ renewal arriving before Day-2
-			// and claiming the per-subscription post-trial outbox key.
-			if line, ok := inv.recurringLine(); ok && st.TrialEnd > 0 && line.Period.Start > 0 {
-				delta := line.Period.Start - st.TrialEnd
-				if delta < 0 {
-					delta = -delta
-				}
-				if delta > 7*24*3600 {
-					break
-				}
+			// Fail closed and guard against an out-of-order Month-2+ renewal
+			// arriving before Day-2 and claiming the per-subscription post-trial key.
+			// Bounds are overflow-safe and asymmetric (-1h skew .. +7d after trial_end).
+			line, ok := inv.recurringLine()
+			if !ok || st.TrialEnd <= 0 || line.Period.Start <= 0 {
+				s.cfg.Logger.Warn().Str("account_id", accountID).Str("invoice_id", inv.ID).Str("subscription_id", st.ID).Msg("unlimited webhook: skipping post-trial google conversion without recurring line or trial_end")
+				break
+			}
+			if line.Period.Start < st.TrialEnd-3600 || line.Period.Start > st.TrialEnd+7*24*3600 {
+				s.cfg.Logger.Info().Str("account_id", accountID).Str("invoice_id", inv.ID).Str("subscription_id", st.ID).Int64("period_start", line.Period.Start).Int64("trial_end", st.TrialEnd).Msg("unlimited webhook: skipping non-initial post-trial renewal cycle for google conversion")
+				break
 			}
 			isFirst, err := store.IsFirstPaidPostTrialInvoice(ctx, st.ID, inv.ID)
 			if err != nil {

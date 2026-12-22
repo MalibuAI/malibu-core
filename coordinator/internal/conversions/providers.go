@@ -50,8 +50,13 @@ func normalizeGoogleActionID(raw string) string {
 	if idx := strings.LastIndex(a, "/conversionActions/"); idx >= 0 {
 		a = strings.TrimSpace(a[idx+len("/conversionActions/"):])
 	}
-	if a == "" || strings.Contains(a, "/") {
+	if a == "" || len(a) > 32 {
 		return ""
+	}
+	for i := 0; i < len(a); i++ {
+		if a[i] < '0' || a[i] > '9' {
+			return ""
+		}
 	}
 	return a
 }
@@ -288,32 +293,36 @@ func (d *Dispatcher) sendReddit(ctx context.Context, payload []byte) (statusCode
 	}, false)
 }
 
-func prepareGooglePayload(payload []byte, validateOnly bool) ([]byte, error) {
+func prepareGooglePayload(payload []byte, validateOnly bool) ([]byte, bool, error) {
 	var m map[string]any
-	if err := json.Unmarshal(payload, &m); err != nil {
-		return nil, fmt.Errorf("google_invalid_payload_json")
+	if err := json.Unmarshal(payload, &m); err != nil || m == nil {
+		return nil, true, fmt.Errorf("google_invalid_payload_json")
 	}
 	// Never send legacy Google Ads v18 payloads to Data Manager API v1 during a
 	// rolling deploy; failing retryably avoids permanently dead-lettering them.
 	if _, hasLegacy := m["conversions"]; hasLegacy {
 		if _, hasDests := m["destinations"]; !hasDests {
-			return nil, fmt.Errorf("google_legacy_payload_format")
+			return nil, false, fmt.Errorf("google_legacy_payload_format")
 		}
 	}
 	if validateOnly {
 		m["validateOnly"] = true
-		return json.Marshal(m)
+		out, err := json.Marshal(m)
+		if err != nil {
+			return nil, true, fmt.Errorf("google_invalid_payload_json")
+		}
+		return out, false, nil
 	}
-	return payload, nil
+	return payload, false, nil
 }
 
 func (d *Dispatcher) sendGoogle(ctx context.Context, payload []byte) (statusCode int, permanent bool, err error) {
 	if !d.cfg.GoogleEnabled() {
 		return 0, false, fmt.Errorf("google_disabled")
 	}
-	sendBody, err := prepareGooglePayload(payload, d.cfg.GoogleValidateOnly)
+	sendBody, perm, err := prepareGooglePayload(payload, d.cfg.GoogleValidateOnly)
 	if err != nil {
-		return 0, false, err
+		return 0, perm, err
 	}
 	usingOAuth := strings.TrimSpace(d.cfg.GoogleAccessToken) == ""
 	endpoint := fmt.Sprintf("%s/events:ingest", d.cfg.googleBaseURL())
@@ -394,14 +403,26 @@ func (d *Dispatcher) doJSONPost(ctx context.Context, endpoint string, payload []
 				return resp.StatusCode, perm, fmt.Errorf("google_api_error_code_%d", code)
 			}
 			if len(parsed.FieldWarnings) > 0 {
-				reasons := make([]string, 0, len(parsed.FieldWarnings))
+				const maxLoggedReasons = 16
+				const maxLoggedLen = 128
+				trunc := func(s string) string {
+					s = strings.TrimSpace(s)
+					if len(s) > maxLoggedLen {
+						return s[:maxLoggedLen]
+					}
+					return s
+				}
+				reasons := make([]string, 0, min(len(parsed.FieldWarnings), maxLoggedReasons))
 				for _, fw := range parsed.FieldWarnings {
-					if r := strings.TrimSpace(fw.Reason); r != "" {
+					if r := trunc(fw.Reason); r != "" {
 						reasons = append(reasons, r)
+						if len(reasons) >= maxLoggedReasons {
+							break
+						}
 					}
 				}
 				d.logger.Warn().
-					Str("request_id", strings.TrimSpace(parsed.RequestID)).
+					Str("request_id", trunc(parsed.RequestID)).
 					Int("warning_count", len(parsed.FieldWarnings)).
 					Strs("warning_reasons", reasons).
 					Msg("ad conversions: google data manager returned field warnings")
@@ -507,7 +528,11 @@ func (d *Dispatcher) googleAccessToken(ctx context.Context) (token string, perma
 		AccessToken string `json:"access_token"`
 		ExpiresIn   int64  `json:"expires_in"`
 	}
-	if err := json.Unmarshal(body, &parsed); err != nil || strings.TrimSpace(parsed.AccessToken) == "" {
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return "", false, d.recordGoogleOAuthFailure("google_oauth_missing_token")
+	}
+	tok := strings.TrimSpace(parsed.AccessToken)
+	if tok == "" {
 		return "", false, d.recordGoogleOAuthFailure("google_oauth_missing_token")
 	}
 	ttl := time.Duration(parsed.ExpiresIn) * time.Second
@@ -516,10 +541,10 @@ func (d *Dispatcher) googleAccessToken(ctx context.Context) (token string, perma
 	}
 	finishedAt := d.now().UTC()
 	d.mu.Lock()
-	d.cachedGoogleToken = parsed.AccessToken
+	d.cachedGoogleToken = tok
 	d.cachedGoogleExpiry = finishedAt.Add(ttl)
 	d.cachedGoogleErr = ""
 	d.cachedGoogleErrUntil = time.Time{}
 	d.mu.Unlock()
-	return parsed.AccessToken, false, nil
+	return tok, false, nil
 }

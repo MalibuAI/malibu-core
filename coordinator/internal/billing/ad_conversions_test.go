@@ -342,7 +342,7 @@ INSERT INTO unlimited_subscription_invoices (
 INSERT INTO plan_fee_revocations (
     charge_id, account_id, reason, restore_credits, actor, idempotency_key, created_at_utc
 ) VALUES (?, ?, 'stripe_refund', 0, 'stripe_webhook', ?, ?)`,
-			chargeID, accountID, "rev_"+time.Now().Format("150405.000000"), now.Format(unlimTSFmt),
+			chargeID, accountID, "rev_"+invIDForCharge(chargeID), now.Format(unlimTSFmt),
 		)
 		if err != nil {
 			t.Fatalf("revoke charge %d: %v", chargeID, err)
@@ -394,13 +394,13 @@ INSERT INTO plan_fee_revocations (
 		t.Fatalf("later period_start_ms invoice %s must not match, got %v %v", invMonth2, ok, err)
 	}
 
-	// Revoked first charge is excluded so a later unrevoked charge becomes first.
+	// Revoked first charge fails closed and MUST NOT promote Month-2+ as first post-trial invoice.
 	revokeCharge(cDay2, "acct_pat")
 	if ok, err := store.IsFirstPaidPostTrialInvoice(ctx, subReal, invDay2); err != nil || ok {
 		t.Fatalf("revoked invoice %s must not match, got %v %v", invDay2, ok, err)
 	}
-	if ok, err := store.IsFirstPaidPostTrialInvoice(ctx, subReal, invMonth2); err != nil || !ok {
-		t.Fatalf("unrevoked invoice %s should match after %s revoked, got %v %v", invMonth2, invDay2, ok, err)
+	if ok, err := store.IsFirstPaidPostTrialInvoice(ctx, subReal, invMonth2); err != nil || ok {
+		t.Fatalf("month-2 invoice %s must NOT be promoted after %s is revoked, got %v %v", invMonth2, invDay2, ok, err)
 	}
 
 	// Legacy empty invoice_kind with amount > trial fee qualifies on another subscription.
@@ -476,4 +476,19 @@ INSERT INTO plan_fee_revocations (
 	if err != nil || n != 0 {
 		t.Fatalf("expected revoked invoice skipped atomically, got n=%d err=%v", n, err)
 	}
+
+	// 3. Active unrevoked subscription & invoice inserts cleanly (n == 1).
+	n, err = store.EnqueueAdConversionEvents(ctx, []AdConversionEvent{{
+		EventKey: "google:paid_after_trial:sub_1ActiveOkAbCdE", Provider: "google",
+		EventName: "unlimited_paid", EventID: "in_1OkInv", AccountID: "acct_ok",
+		StripeSubscriptionID: "sub_1ActiveOkAbCdE", StripeInvoiceID: "in_1OkInv",
+		AmountCents: 2900, Currency: "USD", EventTimeSec: now.Unix(), PayloadJSON: `{}`,
+	}}, now)
+	if err != nil || n != 1 {
+		t.Fatalf("expected active unrevoked invoice inserted, got n=%d err=%v", n, err)
+	}
+}
+
+func invIDForCharge(chargeID int64) string {
+	return time.Unix(chargeID, 0).UTC().Format("20060102150405")
 }

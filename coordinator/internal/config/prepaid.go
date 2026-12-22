@@ -389,6 +389,14 @@ func (c Config) validatePrepaidConversions() error {
 			return err
 		}
 	}
+	if raw := strings.TrimSpace(cv.GoogleAPIBaseURL); raw != "" {
+		if u, err := url.Parse(raw); err == nil {
+			host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+			if host == "googleads.googleapis.com" || strings.HasSuffix(host, ".googleads.googleapis.com") {
+				return fmt.Errorf("prepaid.conversions.google_api_base_url: legacy googleads.googleapis.com is unsupported; omit or use https://datamanager.googleapis.com/v1")
+			}
+		}
+	}
 	for _, pair := range []struct{ name, val string }{
 		{"prepaid.conversions.meta_pixel_id", cv.MetaPixelID},
 		{"prepaid.conversions.reddit_pixel_id", cv.RedditPixelID},

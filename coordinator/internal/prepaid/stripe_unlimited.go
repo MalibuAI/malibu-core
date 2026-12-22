@@ -634,7 +634,6 @@ func (s *Service) enforceUnlimitedCancel(ctx context.Context, us UnlimitedCardSt
 	wasLive := true
 	if st != nil {
 		wasLive = stripeSubscriptionLive(st.Status)
-		st.Status = "canceled"
 	} else {
 		cur, err := s.stripeClient.RetrieveSubscription(ctx, subID)
 		if err != nil {
@@ -643,10 +642,16 @@ func (s *Service) enforceUnlimitedCancel(ctx context.Context, us UnlimitedCardSt
 		wasLive = stripeSubscriptionLive(cur.Status)
 	}
 	if !wasLive {
+		if st != nil {
+			st.Status = "canceled"
+		}
 		return nil
 	}
 	if _, err := s.stripeClient.CancelSubscriptionNow(ctx, subID); err != nil {
 		return fmt.Errorf("%w: cancel subscription: %v", ErrStripeUpstream, err)
+	}
+	if st != nil {
+		st.Status = "canceled"
 	}
 	s.cfg.Logger.Info().Str("subscription_id", subID).Str("account_id", row.AccountID).Msg("unlimited stripe subscription canceled after ledger cancel")
 	return nil

@@ -1284,6 +1284,62 @@ func TestFullHashBeforeFence(t *testing.T) {
 	h.source.mu.Unlock()
 }
 
+// TestFullHashTimeoutKeepsTracking: a full hash that runs out of time leaves the
+// cached manifest and the tracked pages in use, so nothing starts over.
+func TestFullHashTimeoutKeepsTracking(t *testing.T) {
+	h := newHarness(t, 16)
+	fill(t, h.src, 2000, 600)
+	h.sync(t)
+	for i := 0; i < 3; i++ {
+		if _, err := h.src.Exec(`UPDATE a SET x = randomblob(600) WHERE id = ?`, 10+i*500); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if err := h.source.FullHash(ctx, 0); !errors.Is(err, context.Canceled) {
+			t.Fatalf("FullHash = %v, want context.Canceled", err)
+		}
+		if !h.source.TrackingStats().Tracking {
+			t.Fatal("tracking lost")
+		}
+		if i == 1 {
+			restartWAL(t, h.src)
+		}
+		if st := h.sync(t); !st.Delta {
+			t.Fatalf("round %d: want a delta pass, got %+v", i, st)
+		}
+		h.assertEqual(t)
+	}
+	check(t, h.source.FullHash(context.Background(), 0))
+	if _, _, full := h.source.HashStats(); full != 2 || h.source.TrackingStats().Mismatches != 0 {
+		t.Fatalf("full hashes %d, mismatches %d; want 2 and 0", full, h.source.TrackingStats().Mismatches)
+	}
+}
+
+// TestFailedFullHashRests: a follower that goes away during a full hash does not
+// get another one at once.
+func TestFailedFullHashRests(t *testing.T) {
+	h := newHarness(t, 16)
+	fill(t, h.src, 20000, 1000)
+	HashRest = 1 << 20
+	defer func() { HashRest = 0 }()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Millisecond)
+	defer cancel()
+	req := SyncRequest{Version: ProtocolVersionDelta, BlockPages: 16}
+	if err := h.source.ServeWithRequest(ctx, io.Discard, req, nil); err == nil {
+		t.Skip("the hash finished in 5 ms")
+	}
+	h.source.mu.Lock()
+	took := h.source.hashTook
+	h.source.mu.Unlock()
+	if took == 0 {
+		t.Skip("the pass ended before the hash")
+	}
+	if err := h.source.ServeWithRequest(context.Background(), io.Discard, req, nil); !errors.Is(err, ErrCoolingDown) {
+		t.Fatalf("pass after a failed full hash: %v, want ErrCoolingDown", err)
+	}
+}
+
 // TestTrackingLossIsCounted checks the counter, the gauge and that a loss
 // counts once.
 func TestTrackingLossIsCounted(t *testing.T) {

@@ -42,6 +42,8 @@ Options:
   --to-ref REF                 Target git ref/commit for schema check (must match HEAD
                                for roll/rollback)
   --drain-timeout SECONDS      Fence drain timeout, 1..300 (default: 45)
+  --skip-full-hash             Fence without the full hash before it, when that hash cannot
+                               finish (needs a primary that has this option)
   --roll-marker PATH           Optional JSON roll marker path for KPI watchdog muting
   --roll-marker-ssh HOST       Optional SSH target host where --roll-marker is written/removed
   --roll-marker-ttl SECONDS    Roll marker TTL, 60..1200 (default: 1200; capped at 1200)
@@ -131,6 +133,7 @@ to_ref=""
 drain_timeout="45"
 # The primary hashes its databases in full before it fences (fencePrepareTimeout).
 fence_prepare_timeout="120"
+skip_full_hash=false
 roll_marker=""
 roll_marker_ssh=""
 roll_marker_ttl="1200"
@@ -156,6 +159,7 @@ while [[ $# -gt 0 ]]; do
     --former-primary-standby-env) require_value "$#" "$1"; former_primary_standby_env="$2"; shift 2 ;;
     --from-ref) require_value "$#" "$1"; from_ref="$2"; shift 2 ;;
     --to-ref) require_value "$#" "$1"; to_ref="$2"; shift 2 ;;
+    --skip-full-hash) skip_full_hash=true; shift ;;
     --drain-timeout) require_value "$#" "$1"; drain_timeout="$2"; shift 2 ;;
     --roll-marker) require_value "$#" "$1"; roll_marker="$2"; shift 2 ;;
     --roll-marker-ssh) require_value "$#" "$1"; roll_marker_ssh="$2"; shift 2 ;;
@@ -796,8 +800,11 @@ do_fence() {
   fi
   local resp_file="$tmp_root/fence.json"
   local code
+  # Older primaries reject unknown fields, so the option is sent only when set.
+  local body="{\"drain_timeout_seconds\":$drain_timeout}"
+  [[ "$skip_full_hash" != "true" ]] || body="{\"drain_timeout_seconds\":$drain_timeout,\"skip_full_hash\":true}"
   fenced_this_run=true
-  code="$(curl_with_auth POST "$target_url/admin/replication/fence" "{\"drain_timeout_seconds\":$drain_timeout}" "$resp_file" "$((drain_timeout + 15 + fence_prepare_timeout))")"
+  code="$(curl_with_auth POST "$target_url/admin/replication/fence" "$body" "$resp_file" "$((drain_timeout + 15 + fence_prepare_timeout))")"
   if [[ "$code" != "200" ]]; then
     python3 -B - "$resp_file" "$code" <<'PY' >&2 || true
 import json, sys
@@ -813,6 +820,10 @@ if isinstance(d, dict):
     summary = ", ".join(f"{k}={d.get(k)!r}" for k in fields if k in d)
     print(f"[gateway-roll] fence HTTP {code} details: {summary}", file=sys.stderr)
 PY
+    if [[ "$code" == "409" ]] && grep -q '"replication_fence_prepare_failed"' "$resp_file"; then
+      fenced_this_run=false
+      die "the primary could not hash its databases before fencing; it is NOT fenced and still serves. Retry, or use --skip-full-hash"
+    fi
     die "POST /admin/replication/fence returned HTTP $code"
   fi
   python3 -B - "$resp_file" "$save_gens_to" <<'PY'

@@ -322,9 +322,11 @@ func (s *Server) handleAdminReplicationFence(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	timeout := defaultFenceDrainTimeout
+	skipPrepare := false
 	if r.Body != nil {
 		var req struct {
 			DrainTimeoutSeconds *int `json:"drain_timeout_seconds"`
+			SkipFullHash        bool `json:"skip_full_hash"`
 		}
 		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
 		dec.DisallowUnknownFields()
@@ -347,13 +349,16 @@ func (s *Server) handleAdminReplicationFence(w http.ResponseWriter, r *http.Requ
 			}
 			timeout = time.Duration(v) * time.Second
 		}
+		skipPrepare = req.SkipFullHash
 	}
 
 	// Step 0: whatever takes long and does not need a quiet primary runs before
 	// the fence. A primary that is already fenced (a retry after a drain
 	// timeout) passed this when it was fenced.
 	startEpoch := s.fenceEpoch()
-	if hook := s.replicationFence.hooks.BeforeFence; hook != nil && !s.ReplicationFenced() {
+	if hook := s.replicationFence.hooks.BeforeFence; hook != nil && !s.ReplicationFenced() && skipPrepare {
+		slog.Warn("replication fence: the operator skipped the full hash; the final pass relies on tracked pages alone")
+	} else if hook != nil && !s.ReplicationFenced() {
 		prepCtx, prepCancel := context.WithTimeout(r.Context(), fencePrepareTimeout)
 		err := hook(prepCtx)
 		prepCancel()

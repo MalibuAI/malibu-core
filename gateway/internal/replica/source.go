@@ -624,7 +624,8 @@ func (s *Source) hashAll(ctx context.Context, tx *sql.Tx, size, count, blockPage
 // FullHash hashes the whole database, unless that was done within maxAge, and
 // repairs the cached manifest if tracking missed a page. The primary calls it
 // before it fences for a handoff, because the fenced final pass leaves the
-// periodic full hash out. It waits for a running pass, and does not rest.
+// periodic full hash out. It waits for a running pass, and does not rest. When
+// ctx ends first, the cached manifest and the tracked pages stay in use.
 func (s *Source) FullHash(ctx context.Context, maxAge time.Duration) error {
 	for !s.mu.TryLock() {
 		select {
@@ -642,10 +643,23 @@ func (s *Source) FullHash(ctx context.Context, maxAge time.Duration) error {
 		return nil
 	}
 	err := s.fullHash(ctx)
-	if err != nil {
-		s.wal.closeLost(lossPassFailed)
-		s.closeConn()
+	if err == nil {
+		return nil
 	}
+	if ctx.Err() != nil && s.haveCache && s.wal.tracking() {
+		// Nothing was replaced: the pages tracked since the cached manifest are
+		// still complete. database/sql drops a connection whose transaction was
+		// canceled, and data_version belongs to that connection; -1 matches
+		// none, so the next pass goes by the tracked pages.
+		_, _ = s.conn.Close(), s.db.Close()
+		s.db, s.conn = nil, nil
+		if s.openConn(context.WithoutCancel(ctx)) == nil {
+			s.haveCache, s.cachedVer = true, -1
+			return err
+		}
+	}
+	s.wal.closeLost(lossPassFailed)
+	s.closeConn()
 	return err
 }
 
@@ -673,13 +687,11 @@ func (s *Source) fullHash(ctx context.Context) error {
 	if err := tx.QueryRowContext(ctx, `PRAGMA data_version`).Scan(&ver); err != nil {
 		return fmt.Errorf("replica: read data_version: %w", err)
 	}
-	if _, err := s.hashAll(ctx, tx, size, count, blockPages, ver); err != nil {
-		return err
-	}
+	_, err = s.hashAll(ctx, tx, size, count, blockPages, ver)
 	_ = tx.Rollback()
 	open := time.Since(opened)
 	s.snapshotClosed(open, 0, open, true, false, true)
-	return nil
+	return err
 }
 
 func (s *Source) serve(ctx context.Context, w io.Writer, req SyncRequest, theirs [][sha256.Size]byte) error {
@@ -786,10 +798,11 @@ func (s *Source) serve(ctx context.Context, w io.Writer, req SyncRequest, theirs
 			return err
 		default:
 			began = time.Now()
-			if ours, err = s.hashAll(ctx, tx, size, count, blockPages, ver); err != nil {
+			ours, err = s.hashAll(ctx, tx, size, count, blockPages, ver)
+			hashed, full = time.Since(began), true // a failed one costs the same
+			if err != nil {
 				return err
 			}
-			hashed, full = time.Since(began), true
 		}
 	}
 	if ours.PageCount == 0 {

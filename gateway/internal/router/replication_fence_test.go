@@ -469,8 +469,9 @@ func TestReplicationFencePreparesBeforeFencing(t *testing.T) {
 		},
 	}))
 	srv = s
+	body := ""
 	fence := func() *httptest.ResponseRecorder {
-		req := httptest.NewRequest(http.MethodPost, "/admin/replication/fence", nil)
+		req := httptest.NewRequest(http.MethodPost, "/admin/replication/fence", strings.NewReader(body))
 		req.Header.Set("Authorization", "Bearer op_secret")
 		rr := httptest.NewRecorder()
 		h.ServeHTTP(rr, req)
@@ -492,5 +493,10 @@ func TestReplicationFencePreparesBeforeFencing(t *testing.T) {
 	}
 	if calls != 3 {
 		t.Fatalf("prepared %d times, want 3", calls)
+	}
+	srv.SetReplicationFenced(false)
+	body = `{"skip_full_hash":true}`
+	if rr := fence(); rr.Code != http.StatusOK || calls != 3 {
+		t.Fatalf("skipped preparation: %d %s, prepared %d times", rr.Code, rr.Body.String(), calls)
 	}
 }

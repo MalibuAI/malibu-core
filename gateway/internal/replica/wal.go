@@ -580,7 +580,7 @@ func (t *walTracker) uncover(why walLoss) {
 		t.losses = make(map[walLoss]uint64)
 	}
 	t.losses[why]++
-	slog.Warn("replica: WAL tracking lost; the next pass hashes the whole database", "db", filepath.Base(strings.TrimSuffix(t.path, "-wal")), "reason", string(why))
+	slog.Warn("replica: WAL tracking lost; the next pass that is not deferred hashes the whole database", "db", filepath.Base(strings.TrimSuffix(t.path, "-wal")), "reason", string(why))
 }
 
 // drop forgets everything and ends the sampler. t.mu is held.

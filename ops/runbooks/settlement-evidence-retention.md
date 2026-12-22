@@ -177,7 +177,7 @@ got="$(ssh <backup-host> sha256sum "<backup-dir>/$(basename "$archive")" | cut -
 
 ```bash
 curl -fsS -H "Authorization: Bearer $OPERATOR_KEY" \
-  https://<coordinator-host>/admin/ledger/settlement-evidence-retention
+  http://127.0.0.1:8444/admin/ledger/settlement-evidence-retention
 ```
 
 The report has:
@@ -231,9 +231,9 @@ lap cursor and writes nothing.
 
    ```bash
    curl -fsS -X POST -H "Authorization: Bearer $OPERATOR_KEY" \
-     https://<coordinator-host>/admin/ledger/settlement-evidence-retention/run
+     http://127.0.0.1:8444/admin/ledger/settlement-evidence-retention/run
    curl -fsS -H "Authorization: Bearer $OPERATOR_KEY" \
-     "https://<coordinator-host>/admin/ledger/settlement-evidence-retention?report=last"
+     "http://127.0.0.1:8444/admin/ledger/settlement-evidence-retention?report=last"
    ```
 
 4. The run is done when it reports `status: deleted`, with

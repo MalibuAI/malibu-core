@@ -3413,6 +3413,8 @@ func (c *Config) resolveEnv() error {
 		{"prepaid.conversions.reddit_pixel_id", &c.Prepaid.Conversions.RedditPixelID},
 		{"prepaid.conversions.reddit_access_token", &c.Prepaid.Conversions.RedditAccessToken},
 		{"prepaid.conversions.google_customer_id", &c.Prepaid.Conversions.GoogleCustomerID},
+		{"prepaid.conversions.google_login_customer_id", &c.Prepaid.Conversions.GoogleLoginCustomerID},
+		{"prepaid.conversions.google_quota_project", &c.Prepaid.Conversions.GoogleQuotaProject},
 		{"prepaid.conversions.google_developer_token", &c.Prepaid.Conversions.GoogleDeveloperToken},
 		{"prepaid.conversions.google_access_token", &c.Prepaid.Conversions.GoogleAccessToken},
 		{"prepaid.conversions.google_refresh_token", &c.Prepaid.Conversions.GoogleRefreshToken},
@@ -3420,6 +3422,7 @@ func (c *Config) resolveEnv() error {
 		{"prepaid.conversions.google_client_secret", &c.Prepaid.Conversions.GoogleClientSecret},
 		{"prepaid.conversions.google_trial_action_id", &c.Prepaid.Conversions.GoogleTrialActionID},
 		{"prepaid.conversions.google_paid_action_id", &c.Prepaid.Conversions.GooglePaidActionID},
+		{"prepaid.conversions.google_paid_after_trial_action_id", &c.Prepaid.Conversions.GooglePaidAfterTrialActionID},
 	} {
 		if strings.TrimSpace(*field.ptr) != "" {
 			v, err := resolveEnvValue(field.name, *field.ptr)

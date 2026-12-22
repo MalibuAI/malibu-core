@@ -45,12 +45,12 @@ func normalizeCustomerID(raw string) string {
 	return strings.ReplaceAll(strings.TrimSpace(raw), "-", "")
 }
 
-func googleConversionActionResource(customerID, actionID string) string {
-	a := strings.TrimSpace(actionID)
-	if strings.HasPrefix(a, "customers/") {
-		return a
+func normalizeGoogleActionID(raw string) string {
+	a := strings.TrimSpace(raw)
+	if idx := strings.LastIndex(a, "/conversionActions/"); idx >= 0 {
+		a = strings.TrimSpace(a[idx+len("/conversionActions/"):])
 	}
-	return fmt.Sprintf("customers/%s/conversionActions/%s", normalizeCustomerID(customerID), a)
+	return a
 }
 
 // BuildMetaPayload builds a Meta Conversions API JSON body. Maps trial starts
@@ -158,38 +158,77 @@ func BuildRedditPayload(in ConversionInput, testMode bool) ([]byte, error) {
 	return json.Marshal(body)
 }
 
-// BuildGooglePayload builds a Google Ads uploadClickConversions JSON body with
-// explicit DMA consent signals (only consented conversions are ever enqueued).
-func BuildGooglePayload(customerID string, in ConversionInput) ([]byte, error) {
+// BuildGooglePayload builds a Google Data Manager API v1 events:ingest JSON
+// body with explicit DMA consent signals (only consented conversions are ever
+// enqueued).
+func BuildGooglePayload(customerID, loginCustomerID string, in ConversionInput, validateOnly bool) ([]byte, error) {
+	cid := normalizeCustomerID(customerID)
+	if cid == "" {
+		return nil, fmt.Errorf("google_missing_customer_id")
+	}
+	actionID := normalizeGoogleActionID(in.ActionID)
+	if actionID == "" {
+		return nil, fmt.Errorf("google_missing_action_id")
+	}
+	adIDs := map[string]string{}
+	if in.Attribution.GCLID != "" {
+		adIDs["gclid"] = in.Attribution.GCLID
+	} else if in.Attribution.WBRAID != "" {
+		adIDs["wbraid"] = in.Attribution.WBRAID
+	} else if in.Attribution.GBRAID != "" {
+		adIDs["gbraid"] = in.Attribution.GBRAID
+	} else {
+		return nil, fmt.Errorf("google_missing_click_id")
+	}
 	currency := strings.ToUpper(strings.TrimSpace(in.Currency))
 	if currency == "" {
 		currency = "USD"
 	}
-	consentVal := "DENIED"
+	consentVal := "CONSENT_DENIED"
 	if in.Attribution.MarketingConsent {
-		consentVal = "GRANTED"
+		consentVal = "CONSENT_GRANTED"
 	}
-	conv := map[string]any{
-		"conversionAction":   googleConversionActionResource(customerID, in.ActionID),
-		"conversionDateTime": in.EventTime.UTC().Format("2006-01-02 15:04:05+00:00"),
-		"conversionValue":    centsToUSD(in.AmountCents),
-		"currencyCode":       currency,
-		"orderId":            in.EventID,
-		"consent": map[string]string{
-			"adUserData":        consentVal,
-			"adPersonalization": consentVal,
+	consent := map[string]string{
+		"adUserData":        consentVal,
+		"adPersonalization": consentVal,
+	}
+	dest := map[string]any{
+		"operatingAccount": map[string]string{
+			"accountType": "GOOGLE_ADS",
+			"accountId":   cid,
 		},
+		"productDestinationId": actionID,
 	}
-	if in.Attribution.GCLID != "" {
-		conv["gclid"] = in.Attribution.GCLID
-	} else if in.Attribution.WBRAID != "" {
-		conv["wbraid"] = in.Attribution.WBRAID
-	} else if in.Attribution.GBRAID != "" {
-		conv["gbraid"] = in.Attribution.GBRAID
+	if loginCID := normalizeCustomerID(loginCustomerID); loginCID != "" {
+		dest["loginAccount"] = map[string]string{
+			"accountType": "GOOGLE_ADS",
+			"accountId":   loginCID,
+		}
+	}
+	event := map[string]any{
+		"eventTimestamp":  in.EventTime.UTC().Format(time.RFC3339),
+		"eventSource":     "WEB",
+		"transactionId":   in.EventID,
+		"conversionValue": centsToUSD(in.AmountCents),
+		"currency":        currency,
+		"adIdentifiers":   adIDs,
+		"consent":         consent,
 	}
 	body := map[string]any{
-		"conversions":    []any{conv},
-		"partialFailure": true,
+		"destinations": []any{dest},
+		"events":       []any{event},
+		"consent":      consent,
+	}
+	if in.Attribution.EmailSHA256 != "" {
+		event["userData"] = map[string]any{
+			"userIdentifiers": []any{
+				map[string]string{"emailAddress": in.Attribution.EmailSHA256},
+			},
+		}
+		body["encoding"] = "HEX"
+	}
+	if validateOnly {
+		body["validateOnly"] = true
 	}
 	return json.Marshal(body)
 }
@@ -199,30 +238,6 @@ func BuildGooglePayload(customerID string, in ConversionInput) ([]byte, error) {
 // maxAttempts so operator fixes recover queued rows automatically.
 func isPermanentStatus(code int) bool {
 	return code == http.StatusBadRequest || code == http.StatusNotFound
-}
-
-func isRetryableGooglePartialFailure(code int, msg string, details json.RawMessage) bool {
-	switch code {
-	case 4, 8, 10, 13, 14: // DEADLINE_EXCEEDED, RESOURCE_EXHAUSTED, ABORTED, INTERNAL, UNAVAILABLE
-		return true
-	}
-	upper := strings.ToUpper(msg)
-	if strings.Contains(upper, "TOO_RECENT_CLICK") || strings.Contains(upper, "CLICK_NOT_FOUND") {
-		return true
-	}
-	if len(details) > 0 {
-		upperDetails := strings.ToUpper(string(details))
-		if strings.Contains(upperDetails, "TOO_RECENT_CLICK") ||
-			strings.Contains(upperDetails, "CLICK_NOT_FOUND") ||
-			strings.Contains(upperDetails, "INTERNAL_ERROR") ||
-			strings.Contains(upperDetails, "TRANSIENT_ERROR") ||
-			strings.Contains(upperDetails, "RESOURCE_EXHAUSTED") ||
-			strings.Contains(upperDetails, "UNAVAILABLE") ||
-			strings.Contains(upperDetails, "DEADLINE_EXCEEDED") {
-			return true
-		}
-	}
-	return false
 }
 
 func (d *Dispatcher) sendMeta(ctx context.Context, payload []byte) (statusCode int, permanent bool, err error) {
@@ -250,18 +265,20 @@ func (d *Dispatcher) sendGoogle(ctx context.Context, payload []byte) (statusCode
 		return 0, false, fmt.Errorf("google_disabled")
 	}
 	usingOAuth := strings.TrimSpace(d.cfg.GoogleAccessToken) == ""
-	cid := normalizeCustomerID(d.cfg.GoogleCustomerID)
-	endpoint := fmt.Sprintf("%s/customers/%s:uploadClickConversions", d.cfg.googleBaseURL(), url.PathEscape(cid))
+	endpoint := fmt.Sprintf("%s/events:ingest", d.cfg.googleBaseURL())
 
 	for attempt := 0; attempt < 2; attempt++ {
 		accessToken, perm, err := d.googleAccessToken(ctx)
 		if err != nil {
 			return 0, perm, err
 		}
-		code, perm, err := d.doJSONPost(ctx, endpoint, payload, map[string]string{
-			"Authorization":   "Bearer " + accessToken,
-			"developer-token": strings.TrimSpace(d.cfg.GoogleDeveloperToken),
-		}, true)
+		headers := map[string]string{
+			"Authorization": "Bearer " + accessToken,
+		}
+		if qp := strings.TrimSpace(d.cfg.GoogleQuotaProject); qp != "" {
+			headers["x-goog-user-project"] = qp
+		}
+		code, perm, err := d.doJSONPost(ctx, endpoint, payload, headers, true)
 		if code == http.StatusUnauthorized && usingOAuth && attempt == 0 {
 			d.invalidateGoogleToken(accessToken)
 			continue
@@ -271,7 +288,7 @@ func (d *Dispatcher) sendGoogle(ctx context.Context, payload []byte) (statusCode
 	return http.StatusUnauthorized, false, fmt.Errorf("google_oauth_unauthorized")
 }
 
-func (d *Dispatcher) doJSONPost(ctx context.Context, endpoint string, payload []byte, headers map[string]string, checkPartialFailure bool) (statusCode int, permanent bool, err error) {
+func (d *Dispatcher) doJSONPost(ctx context.Context, endpoint string, payload []byte, headers map[string]string, checkGoogleBody bool) (statusCode int, permanent bool, err error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
 	if err != nil {
 		return 0, true, fmt.Errorf("invalid_request")
@@ -303,25 +320,23 @@ func (d *Dispatcher) doJSONPost(ctx context.Context, endpoint string, payload []
 		// Do not persist raw provider response bodies (may echo fields/hints).
 		return resp.StatusCode, isPermanentStatus(resp.StatusCode), fmt.Errorf("provider_http_%d", resp.StatusCode)
 	}
-	if checkPartialFailure {
+	if checkGoogleBody {
 		if len(body) > maxProviderRespBytes {
 			return resp.StatusCode, false, fmt.Errorf("google_response_truncated")
 		}
 		if len(bytes.TrimSpace(body)) > 0 {
 			var parsed struct {
-				PartialFailureError *struct {
-					Code    int             `json:"code"`
-					Message string          `json:"message"`
-					Details json.RawMessage `json:"details"`
-				} `json:"partialFailureError"`
+				Error *struct {
+					Code int `json:"code"`
+				} `json:"error"`
 			}
 			if err := json.Unmarshal(body, &parsed); err != nil {
 				return resp.StatusCode, false, fmt.Errorf("google_response_unparseable")
 			}
-			if parsed.PartialFailureError != nil {
-				code := parsed.PartialFailureError.Code
-				retryable := isRetryableGooglePartialFailure(code, parsed.PartialFailureError.Message, parsed.PartialFailureError.Details)
-				return resp.StatusCode, !retryable, fmt.Errorf("google_partial_failure_code_%d", code)
+			if parsed.Error != nil {
+				code := parsed.Error.Code
+				perm := code == 3 || code == 5 // INVALID_ARGUMENT, NOT_FOUND
+				return resp.StatusCode, perm, fmt.Errorf("google_api_error_code_%d", code)
 			}
 		}
 	}

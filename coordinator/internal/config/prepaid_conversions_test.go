@@ -62,25 +62,62 @@ func TestValidatePrepaidConversions(t *testing.T) {
 		t.Fatal("expected partial Meta config rejected")
 	}
 
-	// Valid Google OAuth config passes.
+	// Valid Google Data Manager API OAuth config passes WITHOUT google_developer_token
+	// and with only google_paid_after_trial_action_id.
 	valid := Config{
 		Prepaid: PrepaidConfig{
 			Conversions: PrepaidConversionsConfig{
-				GoogleCustomerID:     "123-456-7890",
-				GoogleDeveloperToken: "dev",
-				GoogleRefreshToken:   "ref",
-				GoogleClientID:       "cid",
-				GoogleClientSecret:   "csec",
-				GooglePaidActionID:   "999",
-				PollIntervalSeconds:  30,
-				HTTPTimeoutSeconds:   10,
-				LeaseTTLSeconds:      300,
-				BatchSize:            10,
-				MaxAttempts:          8,
+				GoogleCustomerID:             "245-879-1409",
+				GoogleLoginCustomerID:        "123-456-7890",
+				GoogleQuotaProject:           "malibu-quota-1",
+				GoogleValidateOnly:           true,
+				GoogleRefreshToken:           "ref",
+				GoogleClientID:               "cid",
+				GoogleClientSecret:           "csec",
+				GooglePaidAfterTrialActionID: "7957252984",
+				PollIntervalSeconds:          30,
+				HTTPTimeoutSeconds:           10,
+				LeaseTTLSeconds:              300,
+				BatchSize:                    10,
+				MaxAttempts:                  8,
 			},
 		},
 	}
 	if err := valid.validatePrepaidConversions(); err != nil {
-		t.Fatalf("expected valid config to pass: %v", err)
+		t.Fatalf("expected valid Data Manager config to pass: %v", err)
+	}
+
+	// Rejects invalid google_login_customer_id, google_quota_project, and google_paid_after_trial_action_id.
+	for _, tc := range []struct {
+		name string
+		edit func(*PrepaidConversionsConfig)
+	}{
+		{"bad login customer id", func(c *PrepaidConversionsConfig) { c.GoogleLoginCustomerID = "../bad" }},
+		{"bad quota project", func(c *PrepaidConversionsConfig) { c.GoogleQuotaProject = "bad project" }},
+		{"bad paid after trial action id", func(c *PrepaidConversionsConfig) { c.GooglePaidAfterTrialActionID = ".." }},
+		{"missing all action ids", func(c *PrepaidConversionsConfig) { c.GooglePaidAfterTrialActionID = "" }},
+	} {
+		cfg := valid
+		tc.edit(&cfg.Prepaid.Conversions)
+		if err := cfg.validatePrepaidConversions(); err == nil {
+			t.Fatalf("%s: expected validation error", tc.name)
+		}
+	}
+
+	// env: resolution works for the new Google fields.
+	t.Setenv("TEST_G_LOGIN_CID", "111-222-3333")
+	t.Setenv("TEST_G_QUOTA_PROJ", "proj-1")
+	t.Setenv("TEST_G_PAT_ACTION", "7957252984")
+	envCfg := valid
+	envCfg.Prepaid.Conversions.GoogleLoginCustomerID = "env:TEST_G_LOGIN_CID"
+	envCfg.Prepaid.Conversions.GoogleQuotaProject = "env:TEST_G_QUOTA_PROJ"
+	envCfg.Prepaid.Conversions.GooglePaidAfterTrialActionID = "env:TEST_G_PAT_ACTION"
+	if err := envCfg.resolveEnv(); err != nil {
+		t.Fatalf("resolveEnv failed: %v", err)
+	}
+	if envCfg.Prepaid.Conversions.GoogleLoginCustomerID != "111-222-3333" ||
+		envCfg.Prepaid.Conversions.GoogleQuotaProject != "proj-1" ||
+		envCfg.Prepaid.Conversions.GooglePaidAfterTrialActionID != "7957252984" {
+		t.Fatalf("unexpected resolved env values: %+v", envCfg.Prepaid.Conversions)
 	}
 }

@@ -10,6 +10,7 @@ import (
 )
 
 var _ conversions.OutboxStore = (*billing.Store)(nil)
+var _ AdConversionStore = (*billing.Store)(nil)
 
 // AdConversionStore is optionally implemented by billing.Store to persist
 // checkout attribution and enqueue server-side ad conversions.
@@ -17,6 +18,7 @@ type AdConversionStore interface {
 	SaveAdCheckoutAttribution(ctx context.Context, rec billing.AdCheckoutAttribution, now time.Time) error
 	BindAdAttributionSubscription(ctx context.Context, accountID, checkoutSessionID, stripeSubscriptionID string, now time.Time) error
 	LookupAdAttributionForConversion(ctx context.Context, stripeSubscriptionID, accountID string, now time.Time) (billing.AdCheckoutAttribution, bool, error)
+	IsFirstPaidPostTrialInvoice(ctx context.Context, stripeSubscriptionID, stripeInvoiceID string) (bool, error)
 	EnqueueAdConversionEvents(ctx context.Context, events []billing.AdConversionEvent, now time.Time) (int, error)
 	CancelAdConversionsBySubscription(ctx context.Context, stripeSubscriptionID, reason string, now time.Time) (int64, error)
 }
@@ -181,28 +183,58 @@ func (s *Service) enqueueUnlimitedPaidConversions(ctx context.Context, inv strip
 		}
 	}
 	hasGoogleClickID := attr.GCLID != "" || attr.WBRAID != "" || attr.GBRAID != ""
-	googleActionID := s.cfg.Conversions.GoogleActionIDForEvent(eventName)
-	if s.cfg.Conversions.GoogleEnabled() && hasGoogleClickID && googleActionID != "" {
-		gIn := in
-		gIn.ActionID = googleActionID
-		body, err := conversions.BuildGooglePayload(s.cfg.Conversions.GoogleCustomerID, gIn)
-		if err != nil {
-			s.cfg.Logger.Warn().Err(err).Str("invoice_id", inv.ID).Msg("unlimited webhook: google payload marshal failed")
-		} else {
-			rows = append(rows, billing.AdConversionEvent{
-				EventKey:             conversions.ProviderGoogle + ":" + eventID,
-				Provider:             conversions.ProviderGoogle,
-				EventName:            eventName,
-				EventID:              eventID,
-				AccountID:            accountID,
-				StripeSubscriptionID: st.ID,
-				StripeInvoiceID:      inv.ID,
-				CheckoutSessionID:    attr.CheckoutSessionID,
-				AmountCents:          inv.AmountPaid,
-				Currency:             currency,
-				EventTimeSec:         eventTime.Unix(),
-				PayloadJSON:          string(body),
-			})
+	if s.cfg.Conversions.GoogleEnabled() && hasGoogleClickID {
+		isPostTrialRenewal := inv.BillingReason == "subscription_cycle" && mode == billing.UnlimitedModeTrial
+		var googleActionID, googleEventKey string
+		switch {
+		case eventName == conversions.EventTrialStarted:
+			if id := strings.TrimSpace(s.cfg.Conversions.GoogleTrialActionID); id != "" {
+				googleActionID = id
+				googleEventKey = conversions.ProviderGoogle + ":" + eventID
+			}
+		case isPostTrialRenewal && strings.TrimSpace(s.cfg.Conversions.GooglePaidAfterTrialActionID) != "":
+			isFirst, err := store.IsFirstPaidPostTrialInvoice(ctx, st.ID, inv.ID)
+			if err != nil {
+				s.cfg.Logger.Warn().Err(err).Str("account_id", accountID).Str("invoice_id", inv.ID).Msg("unlimited webhook: first post-trial invoice check failed")
+				return err
+			}
+			if isFirst {
+				googleActionID = strings.TrimSpace(s.cfg.Conversions.GooglePaidAfterTrialActionID)
+				googleEventKey = conversions.ProviderGoogle + ":paid_after_trial:" + st.ID
+			}
+		default:
+			if id := strings.TrimSpace(s.cfg.Conversions.GooglePaidActionID); id != "" {
+				googleActionID = id
+				googleEventKey = conversions.ProviderGoogle + ":" + eventID
+			}
+		}
+		if googleActionID != "" {
+			gIn := in
+			gIn.ActionID = googleActionID
+			body, err := conversions.BuildGooglePayload(
+				s.cfg.Conversions.GoogleCustomerID,
+				s.cfg.Conversions.GoogleLoginCustomerID,
+				gIn,
+				s.cfg.Conversions.GoogleValidateOnly,
+			)
+			if err != nil {
+				s.cfg.Logger.Warn().Err(err).Str("invoice_id", inv.ID).Msg("unlimited webhook: google payload marshal failed")
+			} else {
+				rows = append(rows, billing.AdConversionEvent{
+					EventKey:             googleEventKey,
+					Provider:             conversions.ProviderGoogle,
+					EventName:            eventName,
+					EventID:              eventID,
+					AccountID:            accountID,
+					StripeSubscriptionID: st.ID,
+					StripeInvoiceID:      inv.ID,
+					CheckoutSessionID:    attr.CheckoutSessionID,
+					AmountCents:          inv.AmountPaid,
+					Currency:             currency,
+					EventTimeSec:         eventTime.Unix(),
+					PayloadJSON:          string(body),
+				})
+			}
 		}
 	}
 	if len(rows) == 0 {

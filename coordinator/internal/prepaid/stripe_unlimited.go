@@ -1043,7 +1043,7 @@ func (s *Service) handleUnlimitedInvoicePaid(ctx context.Context, eventID, invoi
 				}
 			}
 			s.cfg.Logger.Warn().Str("event_id", eventID).Str("invoice_id", inv.ID).Str("account_id", accountID).Msg("unlimited webhook: invoice granted nothing; refunded")
-		} else if grant.Found && grant.Granted {
+		} else if grant.Found && grant.Granted && grant.Status != "canceled" && st.Status != "canceled" {
 			grantedPaid = true
 		}
 	}

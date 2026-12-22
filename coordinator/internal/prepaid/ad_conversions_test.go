@@ -17,11 +17,14 @@ import (
 
 type fakeAdConvStore struct {
 	Store
-	attr       billing.AdCheckoutAttribution
-	found      bool
-	enqueued   []billing.AdConversionEvent
-	canceled   []string
-	enqueueErr error
+	attr            billing.AdCheckoutAttribution
+	found           bool
+	firstPostTrial  bool
+	firstCheckErr   error
+	firstCheckCalls int
+	enqueued        []billing.AdConversionEvent
+	canceled        []string
+	enqueueErr      error
 }
 
 func (f *fakeAdConvStore) SaveAdCheckoutAttribution(_ context.Context, rec billing.AdCheckoutAttribution, _ time.Time) error {
@@ -37,6 +40,14 @@ func (f *fakeAdConvStore) BindAdAttributionSubscription(_ context.Context, _, _,
 
 func (f *fakeAdConvStore) LookupAdAttributionForConversion(_ context.Context, _, _ string, _ time.Time) (billing.AdCheckoutAttribution, bool, error) {
 	return f.attr, f.found, nil
+}
+
+func (f *fakeAdConvStore) IsFirstPaidPostTrialInvoice(_ context.Context, _, _ string) (bool, error) {
+	f.firstCheckCalls++
+	if f.firstCheckErr != nil {
+		return false, f.firstCheckErr
+	}
+	return f.firstPostTrial, nil
 }
 
 func (f *fakeAdConvStore) EnqueueAdConversionEvents(_ context.Context, events []billing.AdConversionEvent, _ time.Time) (int, error) {
@@ -374,6 +385,115 @@ func TestHandleUnlimitedInvoicePaidRetriesConversionEnqueueOnReplay(t *testing.T
 	}
 	if !strings.Contains(store.enqueued[0].PayloadJSON, `"client_ip_address":"1.1.1.1"`) {
 		t.Fatalf("expected client_ip_address preserved on replay, payload=%s", store.enqueued[0].PayloadJSON)
+	}
+}
+
+func TestEnqueueGooglePaidAfterTrialOnly(t *testing.T) {
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	store := &fakeAdConvStore{
+		found: true,
+		attr: billing.AdCheckoutAttribution{
+			CheckoutSessionID:    "cs_gt",
+			AccountID:            "acct_gt",
+			StripeSubscriptionID: "sub_gt",
+			GCLID:                "gclid_gt",
+			MarketingConsent:     true,
+		},
+	}
+	svc := &Service{
+		cfg: Config{
+			Conversions: conversions.Config{
+				GoogleCustomerID:             "245-879-1409",
+				GoogleAccessToken:            "gtok",
+				GooglePaidAfterTrialActionID: "7957252984",
+			},
+			Logger: zerolog.Nop(),
+		},
+		store: store,
+		now:   func() time.Time { return now },
+	}
+
+	// 1. $1 trial start is skipped (browser sends it).
+	if err := svc.enqueueUnlimitedPaidConversions(
+		context.Background(),
+		stripeInvoice{ID: "in_t", Currency: "usd", AmountPaid: 100, BillingReason: "subscription_create"},
+		stripeSubscription{ID: "sub_gt", Metadata: map[string]string{"mode": "trial"}},
+		"acct_gt",
+		now,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if len(store.enqueued) != 0 {
+		t.Fatalf("expected trial start skipped, got %+v", store.enqueued)
+	}
+
+	// 2. Direct monthly/annual subscription_create is skipped (browser sends it).
+	for _, mode := range []string{"monthly", "annual"} {
+		if err := svc.enqueueUnlimitedPaidConversions(
+			context.Background(),
+			stripeInvoice{ID: "in_dir_" + mode, Currency: "usd", AmountPaid: 2900, BillingReason: "subscription_create"},
+			stripeSubscription{ID: "sub_gt", Metadata: map[string]string{"mode": mode}},
+			"acct_gt",
+			now,
+		); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(store.enqueued) != 0 {
+		t.Fatalf("expected direct create skipped, got %+v", store.enqueued)
+	}
+
+	// 3. First $29 post-trial renewal enqueues with invoice ID as transactionId and per-sub EventKey.
+	store.firstPostTrial = true
+	if err := svc.enqueueUnlimitedPaidConversions(
+		context.Background(),
+		stripeInvoice{ID: "in_day2_29", Currency: "usd", AmountPaid: 2900, BillingReason: "subscription_cycle"},
+		stripeSubscription{ID: "sub_gt", Metadata: map[string]string{"mode": "trial"}},
+		"acct_gt",
+		now.Add(24*time.Hour),
+	); err != nil {
+		t.Fatal(err)
+	}
+	if len(store.enqueued) != 1 {
+		t.Fatalf("expected 1 post-trial google event, got %+v", store.enqueued)
+	}
+	ev := store.enqueued[0]
+	if ev.EventKey != "google:paid_after_trial:sub_gt" || ev.EventID != "in_day2_29" {
+		t.Fatalf("unexpected post-trial event keys: %+v", ev)
+	}
+	if !strings.Contains(ev.PayloadJSON, `"productDestinationId":"7957252984"`) ||
+		!strings.Contains(ev.PayloadJSON, `"transactionId":"in_day2_29"`) ||
+		!strings.Contains(ev.PayloadJSON, `"conversionValue":29`) {
+		t.Fatalf("unexpected Data Manager payload: %s", ev.PayloadJSON)
+	}
+
+	// 4. Month-2+ post-trial renewal is skipped even when GooglePaidActionID is also configured.
+	svc.cfg.Conversions.GooglePaidActionID = "7955483199"
+	store.enqueued = nil
+	store.firstPostTrial = false
+	if err := svc.enqueueUnlimitedPaidConversions(
+		context.Background(),
+		stripeInvoice{ID: "in_month2_29", Currency: "usd", AmountPaid: 2900, BillingReason: "subscription_cycle"},
+		stripeSubscription{ID: "sub_gt", Metadata: map[string]string{"mode": "trial"}},
+		"acct_gt",
+		now.Add(31*24*time.Hour),
+	); err != nil {
+		t.Fatal(err)
+	}
+	if len(store.enqueued) != 0 {
+		t.Fatalf("expected month-2+ renewal skipped without falling through to GooglePaidActionID, got %+v", store.enqueued)
+	}
+
+	// 5. DB error from IsFirstPaidPostTrialInvoice propagates for Stripe 503 replay.
+	store.firstCheckErr = errors.New("sqlite busy")
+	if err := svc.enqueueUnlimitedPaidConversions(
+		context.Background(),
+		stripeInvoice{ID: "in_err_29", Currency: "usd", AmountPaid: 2900, BillingReason: "subscription_cycle"},
+		stripeSubscription{ID: "sub_gt", Metadata: map[string]string{"mode": "trial"}},
+		"acct_gt",
+		now.Add(24*time.Hour),
+	); err == nil {
+		t.Fatal("expected IsFirstPaidPostTrialInvoice error to propagate")
 	}
 }
 

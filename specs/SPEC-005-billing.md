@@ -1,7 +1,9 @@
 # SPEC-005 - Billing, Settlement, and Provider Rewards
 
-**Version:** 0.6.74 (2026-12-22, account freezes)
+**Version:** 0.6.75 (2026-12-22, Google Data Manager API v1 offline conversions)
 **Depends on:** SPEC-001 v1.2.4, SPEC-002 v1.6.7, SPEC-003 v0.7, SPEC-004 v0.3.2, SPEC-006 v0.9.39, SPEC-024 v0.2.7 (prefix-cache cache-isolation; its billing sections are superseded by this spec). Lockstep with SPEC-023 v0.18.0 / SPEC-005-R011 / SPEC-005-R013 (SPEC-023-R019) is recorded in prose, not as a CONFORMANCE `depends_on` edge (avoids a cycle through SPEC-017/SPEC-047).
+
+**Change log v0.6.75 (2026-12-22):** Updates Appendix I.11 Google conversion uploads from the legacy Google Ads API to Google Data Manager API v1 (`POST https://datamanager.googleapis.com/v1/events:ingest`, optional `google_login_customer_id`, `google_quota_project` -> `x-goog-user-project`, and `google_validate_only`; `google_developer_token` is deprecated and no longer required). Adds optional `google_paid_after_trial_action_id` to report only each trial subscription's first granted non-trial/non-seat paid invoice (`billing.Store.IsFirstPaidPostTrialInvoice`, writer pool) using the Stripe invoice ID as `transactionId` and per-subscription outbox key `google:paid_after_trial:<subscription_id>`. Tightens `handleUnlimitedInvoicePaid` to skip conversion enqueue when `grant.Status == "canceled"` or `st.Status == "canceled"`. All ledger, hold, settlement, and conservation invariants are unchanged.
 
 **Change log v0.6.74 (2026-12-22):** §2.1f (new): account freezes. An operator (`POST /admin/accounts/freeze`, `/admin/accounts/unfreeze`) or a Stripe `radar.early_fraud_warning.created` event freezes an account: `Available()` is `0` and card payments are refused, as for an open dispute, until an operator releases it. New table `account_freezes`; no `billing_compat_contract` change.
 

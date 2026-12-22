@@ -299,3 +299,63 @@ func TestAdCheckoutAttributionClientIP(t *testing.T) {
 		t.Fatalf("expected client_ip wiped on withdrawal, got found=%v consent=%v ip=%q err=%v", found, gotAfter.MarketingConsent, gotAfter.ClientIP, err)
 	}
 }
+
+func TestIsFirstPaidPostTrialInvoice(t *testing.T) {
+	store := openTestBillingStore(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+
+	insertInv := func(invID, subID string, chargeID, amountCents int64, kind string) {
+		t.Helper()
+		_, err := store.db.ExecContext(ctx, `
+INSERT INTO unlimited_subscription_invoices (
+    stripe_invoice_id, stripe_subscription_id, account_id, stripe_customer_id,
+    charge_id, payment_intent_id, amount_cents, invoice_kind, created_at_utc
+) VALUES (?, ?, 'acct_pat', 'cus_pat', ?, ?, ?, ?, ?)`,
+			invID, subID, chargeID, "pi_"+invID, amountCents, kind, now.Format(unlimTSFmt),
+		)
+		if err != nil {
+			t.Fatalf("insert invoice %s: %v", invID, err)
+		}
+	}
+
+	// Empty or invalid inputs return false cleanly.
+	if ok, err := store.IsFirstPaidPostTrialInvoice(ctx, "", "in_1"); err != nil || ok {
+		t.Fatalf("expected empty sub false, got %v %v", ok, err)
+	}
+	if ok, err := store.IsFirstPaidPostTrialInvoice(ctx, "sub_pat", ""); err != nil || ok {
+		t.Fatalf("expected empty inv false, got %v %v", ok, err)
+	}
+
+	// Ungranted row (charge_id=0), trial row, and seat row are ignored.
+	insertInv("in_trial", "sub_pat", 1, UnlimitedTrialFeeCents, "trial")
+	insertInv("in_rejected", "sub_pat", 0, UnlimitedMonthlyCentsPerSeat, "monthly")
+	insertInv("in_seat", "sub_pat", 2, UnlimitedMonthlyCentsPerSeat, "seat")
+	insertInv("in_legacy_trial", "sub_pat", 3, UnlimitedTrialFeeCents, "")
+
+	if ok, err := store.IsFirstPaidPostTrialInvoice(ctx, "sub_pat", "in_trial"); err != nil || ok {
+		t.Fatalf("trial invoice must not match, got %v %v", ok, err)
+	}
+	if ok, err := store.IsFirstPaidPostTrialInvoice(ctx, "sub_pat", "in_rejected"); err != nil || ok {
+		t.Fatalf("ungranted invoice must not match, got %v %v", ok, err)
+	}
+	if ok, err := store.IsFirstPaidPostTrialInvoice(ctx, "sub_pat", "in_seat"); err != nil || ok {
+		t.Fatalf("seat invoice must not match, got %v %v", ok, err)
+	}
+
+	// First granted non-trial/non-seat invoice matches; second does not.
+	insertInv("in_first_29", "sub_pat", 4, UnlimitedMonthlyCentsPerSeat, "monthly")
+	insertInv("in_second_29", "sub_pat", 5, UnlimitedMonthlyCentsPerSeat, "monthly")
+	if ok, err := store.IsFirstPaidPostTrialInvoice(ctx, "sub_pat", "in_first_29"); err != nil || !ok {
+		t.Fatalf("first $29 invoice must match, got %v %v", ok, err)
+	}
+	if ok, err := store.IsFirstPaidPostTrialInvoice(ctx, "sub_pat", "in_second_29"); err != nil || ok {
+		t.Fatalf("second $29 invoice must not match, got %v %v", ok, err)
+	}
+
+	// Legacy empty invoice_kind with amount > trial fee qualifies on another subscription.
+	insertInv("in_legacy_paid", "sub_legacy", 10, UnlimitedMonthlyCentsPerSeat, "")
+	if ok, err := store.IsFirstPaidPostTrialInvoice(ctx, "sub_legacy", "in_legacy_paid"); err != nil || !ok {
+		t.Fatalf("legacy paid invoice must match, got %v %v", ok, err)
+	}
+}

@@ -827,3 +827,34 @@ UPDATE ad_conversion_outbox
 	}
 	return res.RowsAffected()
 }
+
+// IsFirstPaidPostTrialInvoice reports whether stripeInvoiceID is the earliest
+// granted, non-trial, non-seat invoice recorded for stripeSubscriptionID. It
+// queries the writer pool directly so callers immediately after
+// MintUnlimitedSubscriptionInvoice observe the just-committed row.
+func (s *Store) IsFirstPaidPostTrialInvoice(ctx context.Context, stripeSubscriptionID, stripeInvoiceID string) (bool, error) {
+	subID := sanitizeClickID(stripeSubscriptionID, adAttrMaxParamLen)
+	invID := sanitizeClickID(stripeInvoiceID, adAttrMaxParamLen)
+	if subID == "" || invID == "" {
+		return false, nil
+	}
+	var firstInvID string
+	err := s.db.QueryRowContext(ctx, `
+SELECT stripe_invoice_id
+  FROM unlimited_subscription_invoices
+ WHERE stripe_subscription_id = ?
+   AND charge_id > 0
+   AND invoice_kind NOT IN ('trial', 'seat')
+   AND NOT (invoice_kind = '' AND amount_cents <= ?)
+ ORDER BY charge_id ASC, rowid ASC
+ LIMIT 1`,
+		subID, UnlimitedTrialFeeCents,
+	).Scan(&firstInvID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return firstInvID == invID, nil
+}

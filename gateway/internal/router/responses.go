@@ -50,6 +50,7 @@ type responsesAdapter struct {
 
 	status      int
 	wroteHeader bool
+	earlySSE    bool
 	body        bytes.Buffer
 	lineBuf     bytes.Buffer
 	prepared    []byte
@@ -182,6 +183,16 @@ func (a *responsesAdapter) Header() http.Header {
 }
 
 func (a *responsesAdapter) WriteHeader(code int) {
+	if a.earlySSE && a.stream && code == http.StatusOK {
+		a.earlySSE = false
+		a.emitResponsesSSE("response.created", map[string]any{
+			"type":            "response.created",
+			"response":        a.responseObject("in_progress", nil),
+			"sequence_number": a.nextSeq(),
+		})
+		a.flush()
+		return
+	}
 	if a.wroteHeader {
 		return
 	}
@@ -234,11 +245,85 @@ func (a *responsesAdapter) Write(p []byte) (int, error) {
 
 // writeSSEComment writes an SSE comment (a keepalive) to a live stream.
 func (a *responsesAdapter) writeSSEComment(p []byte) error {
-	if !a.stream || a.passthrough || a.status != http.StatusOK || a.streamTerminal {
+	if !a.stream || a.passthrough || a.status != http.StatusOK || a.streamTerminal || a.earlySSE {
 		return nil
 	}
 	a.writeBytes(p)
 	return a.writeErr
+}
+
+// startEarlySSEKeepalive flushes HTTP 200 OK with text/event-stream and a raw
+// SSE comment keepalive before response.created.
+func (a *responsesAdapter) startEarlySSEKeepalive() error {
+	if !a.stream || a.passthrough || a.wroteHeader {
+		return nil
+	}
+	a.status = http.StatusOK
+	a.wroteHeader = true
+	a.earlySSE = true
+	h := a.dst.Header()
+	h.Del("Content-Length")
+	h.Set("Content-Type", "text/event-stream; charset=utf-8")
+	h.Set("Cache-Control", "no-store, no-cache, no-transform")
+	h.Set("X-Accel-Buffering", "no")
+	h.Set(unlimitedPriorityHeader, unlimitedLaneSlow)
+	a.dst.WriteHeader(http.StatusOK)
+	a.writeBytes([]byte(": keepalive\n\n"))
+	a.flush()
+	return a.writeErr
+}
+
+// writeRawSSEKeepalive emits a raw SSE comment keepalive during an early hold
+// before response.created.
+func (a *responsesAdapter) writeRawSSEKeepalive() error {
+	if !a.stream || a.passthrough || !a.earlySSE || a.streamTerminal {
+		return nil
+	}
+	a.writeBytes([]byte(": keepalive\n\n"))
+	a.flush()
+	return a.writeErr
+}
+
+// writeEarlySSEError emits a valid Responses SSE response.failed error event
+// when a gateway-owned refusal occurs after early HTTP 200 keepalive commit.
+func (a *responsesAdapter) writeEarlySSEError(_ int, errType, code, msg string) {
+	if !a.stream || a.passthrough || a.streamTerminal {
+		return
+	}
+	a.earlySSE = false
+	a.poisoned = true
+	poisonDedupeCapture(a.dst)
+	if errType == "" {
+		errType = "api_error"
+	}
+	if msg == "" {
+		msg = "Request failed"
+	}
+	errorObject := map[string]any{
+		"code":      code,
+		"message":   msg,
+		"type":      errType,
+		"retryable": gatewayRetryable(code),
+	}
+	response := a.responseObjectWith(a.effectiveResponseID(), a.now().Unix(), "failed", nil, a.streamUsage)
+	response["error"] = errorObject
+	a.emitResponsesSSE("response.failed", map[string]any{
+		"type":            "response.failed",
+		"response":        response,
+		"sequence_number": a.nextSeq(),
+	})
+	a.writeBytes([]byte("data: [DONE]\n\n"))
+	a.flush()
+	a.streamTerminal = true
+}
+
+// markEarlySSEDisconnected marks the stream terminal on client disconnect
+// during an early keepalive hold so finish() does not emit response.failed.
+func (a *responsesAdapter) markEarlySSEDisconnected() {
+	a.earlySSE = false
+	a.poisoned = true
+	poisonDedupeCapture(a.dst)
+	a.streamTerminal = true
 }
 
 func (a *responsesAdapter) Flush() {

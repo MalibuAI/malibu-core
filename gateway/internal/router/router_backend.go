@@ -3625,6 +3625,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 	// request must win it again before dispatch (non-Unlimited branch below).
 	var paceReleasedLease bool
 	var paceTrace unlimitedPaceTrace
+	var earlySSE *earlySSEHold
 	if !spillover && fallbackAttemptLedgerFrom(r) == nil && admitErr != nil && admitErr.Code == "plan_slow_lane_paced" {
 		// Unlimited slow lane: the coordinator refused with no hold and
 		// said when the next request is admitted. Hold the request that
@@ -3633,8 +3634,23 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		// a paced account never pins global, model or account slots.
 		// Skipped on spillover and non-final models fallback candidates so
 		// fallback runs immediately while upCtx is still fresh.
-		admitResp, admitErr, paceTrace = s.waitUnlimitedPace(r, admitReq, admitResp, admitErr, releaseSlot)
+		//
+		// Gated early SSE keepalive hold: enabled ONLY for plaintext
+		// stream: true requests (never stream: false, EHBP, spillover,
+		// X-Wait-For-Slot: false, or non-final models fallback legs).
+		if chat.Stream && waitForUnlimitedSlot(r) {
+			earlySSE = newEarlySSEHold(r.Context(), w)
+			defer earlySSE.stop()
+		}
+		admitResp, admitErr, paceTrace = s.waitUnlimitedPace(r, admitReq, admitResp, admitErr, releaseSlot, earlySSE)
 		paceReleasedLease = paceTrace.releasedLease
+	}
+	writeRoutedError := func(status int, errType, code, msg string) {
+		if earlySSE != nil && earlySSE.isCommitted() {
+			earlySSE.writeError(status, errType, code, msg)
+			return
+		}
+		writeError(w, status, errType, code, msg)
 	}
 	if admitErr != nil && routedOfflineTrigger(admitErr) {
 		// Coordinator admit outage: a funded request may be admitted
@@ -3678,7 +3694,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 				onCommit()
 			}
 			demand.markGatewayFailure(admitErr.Status, admitErr.Code)
-			writeError(w, admitErr.Status, admitErr.Type, admitErr.Code, admitErr.Message)
+			writeRoutedError(admitErr.Status, admitErr.Type, admitErr.Code, admitErr.Message)
 			return true
 		}
 		releaseUncommittedClaim()
@@ -3693,6 +3709,9 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			}
 		}
 		if r.Context().Err() != nil && admitErr.Code == "plan_slow_lane_paced" {
+			if earlySSE != nil && earlySSE.isCommitted() {
+				earlySSE.markDisconnected()
+			}
 			s.logUnlimitedPacedRefusal(r, subject.AccountID, reqID, modelCfg.ID, "plaintext", "client_disconnect", admitErr.RetryAfter, 0, paceTrace)
 			demand.markTerminalOutcome(0, 0, "client_disconnect", true)
 			return true
@@ -3701,16 +3720,20 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			s.noteUnlimitedAdmit(subject.AccountID, modelCfg.ID, false)
 			s.maybeProbeAccountFundingAsync(subject.AccountID)
 		}
-		if admitErr.Code == "plan_slots_busy" {
+		if admitErr.Code == "plan_slots_busy" && (earlySSE == nil || !earlySSE.isCommitted()) {
 			setConcurrencyRateLimitHeaders(w, unlimitedSlotsPerAccount, 0, concurrencyRetryAfterSeconds, s.now())
 		}
 		if admitErr.Code == "plan_slow_lane_paced" {
-			reportedS := setUnlimitedPacedHeaders(w.Header(), admitErr.RetryAfter, s.now())
-			w.Header().Set(unlimitedPriorityHeader, unlimitedLaneSlow)
-			s.logUnlimitedPacedRefusal(r, subject.AccountID, reqID, modelCfg.ID, "plaintext", "http_429", admitErr.RetryAfter, reportedS, paceTrace)
+			if earlySSE != nil && earlySSE.isCommitted() {
+				s.logUnlimitedPacedRefusal(r, subject.AccountID, reqID, modelCfg.ID, "plaintext", "sse_error", admitErr.RetryAfter, 0, paceTrace)
+			} else {
+				reportedS := setUnlimitedPacedHeaders(w.Header(), admitErr.RetryAfter, s.now())
+				w.Header().Set(unlimitedPriorityHeader, unlimitedLaneSlow)
+				s.logUnlimitedPacedRefusal(r, subject.AccountID, reqID, modelCfg.ID, "plaintext", "http_429", admitErr.RetryAfter, reportedS, paceTrace)
+			}
 		}
 		demand.markGatewayFailure(admitErr.Status, admitErr.Code)
-		writeError(w, admitErr.Status, admitErr.Type, admitErr.Code, admitErr.Message)
+		writeRoutedError(admitErr.Status, admitErr.Type, admitErr.Code, admitErr.Message)
 		return true
 	}
 	if durableClaim {
@@ -3733,7 +3756,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			return true
 		}
 		demand.markGatewayFailure(http.StatusServiceUnavailable, "routed_billing_unavailable")
-		writeError(w, http.StatusServiceUnavailable, "server_error", "routed_billing_unavailable", "Coordinator routed billing returned an unexpected admission")
+		writeRoutedError(http.StatusServiceUnavailable, "server_error", "routed_billing_unavailable", "Coordinator routed billing returned an unexpected admission")
 		return true
 	}
 	clamped := false
@@ -3905,7 +3928,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		if rebuildErr != nil {
 			closeHold(0, 0, 0, false, "clamped_rebuild_failed")
 			demand.markGatewayFailure(http.StatusServiceUnavailable, "routed_billing_unavailable")
-			writeError(w, http.StatusServiceUnavailable, "server_error", "routed_billing_unavailable", "Could not rebuild routed request payload")
+			writeRoutedError(http.StatusServiceUnavailable, "server_error", "routed_billing_unavailable", "Could not rebuild routed request payload")
 			return true
 		}
 		upstreamBody = rebuiltBody
@@ -3923,7 +3946,9 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 	if !probedPastAcctCap && accountConc > 0 && subject.AccountID != "" {
 		rlLimit, rlRemaining = accountConc, acctRemaining
 	}
-	setUnlimitedLaneHeaders(w.Header(), admitResp)
+	if earlySSE == nil || !earlySSE.isCommitted() {
+		setUnlimitedLaneHeaders(w.Header(), admitResp)
+	}
 	// Unlimited Plan: release the general routed concurrency lease BEFORE
 	// waiting for an Unlimited slot so waiting never pins globalSem/modelSem
 	// or acctInFlight (releaseSlot is sync.Once-guarded across all held
@@ -3935,7 +3960,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		if len(targets) == 0 {
 			closeHold(0, 0, 0, false, "unlimited_capacity_unavailable")
 			demand.markGatewayFailure(http.StatusServiceUnavailable, "unlimited_capacity_unavailable")
-			writeError(w, http.StatusServiceUnavailable, "server_error", "unlimited_capacity_unavailable", "Unlimited plan capacity is temporarily unavailable")
+			writeRoutedError(http.StatusServiceUnavailable, "server_error", "unlimited_capacity_unavailable", "Unlimited plan capacity is temporarily unavailable")
 			return true
 		}
 		unlimitedLimit := unlimitedSlotLimit(admitResp.UnlimitedAgents)
@@ -3943,12 +3968,17 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		if !ok {
 			closeHold(0, 0, 0, false, "unlimited_slots_busy")
 			if r.Context().Err() != nil {
+				if earlySSE != nil && earlySSE.isCommitted() {
+					earlySSE.markDisconnected()
+				}
 				demand.markTerminalOutcome(0, 0, "client_disconnect", true)
 				return true
 			}
-			setConcurrencyRateLimitHeaders(w, unlimitedLimit, 0, concurrencyRetryAfterSeconds, s.now())
+			if earlySSE == nil || !earlySSE.isCommitted() {
+				setConcurrencyRateLimitHeaders(w, unlimitedLimit, 0, concurrencyRetryAfterSeconds, s.now())
+			}
 			demand.markGatewayFailure(http.StatusTooManyRequests, "plan_slots_busy")
-			writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "plan_slots_busy", "All Unlimited plan agent slots are busy; retry when one finishes")
+			writeRoutedError(http.StatusTooManyRequests, "rate_limit_exceeded", "plan_slots_busy", "All Unlimited plan agent slots are busy; retry when one finishes")
 			return true
 		}
 		defer releaseUnlimited()
@@ -3960,12 +3990,17 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 		if !gmOK {
 			closeHold(0, 0, 0, false, gmCode)
 			if r.Context().Err() != nil {
+				if earlySSE != nil && earlySSE.isCommitted() {
+					earlySSE.markDisconnected()
+				}
 				demand.markTerminalOutcome(0, 0, "client_disconnect", true)
 				return true
 			}
-			s.routerBackend.setRoutedSlotRetryAfter(w, gmCode)
+			if earlySSE == nil || !earlySSE.isCommitted() {
+				s.routerBackend.setRoutedSlotRetryAfter(w, gmCode)
+			}
 			demand.markGatewayFailure(http.StatusTooManyRequests, gmCode)
-			writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", gmCode, "Routed backend capacity temporarily busy")
+			writeRoutedError(http.StatusTooManyRequests, "rate_limit_exceeded", gmCode, "Routed backend capacity temporarily busy")
 			return true
 		}
 		defer releaseGlobalModel()
@@ -3976,12 +4011,17 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			releaseSlot()
 			closeHold(0, 0, 0, false, "account_concurrency_exceeded")
 			if r.Context().Err() != nil {
+				if earlySSE != nil && earlySSE.isCommitted() {
+					earlySSE.markDisconnected()
+				}
 				demand.markTerminalOutcome(0, 0, "client_disconnect", true)
 				return true
 			}
-			setConcurrencyRateLimitHeaders(w, accountConc, 0, concurrencyRetryAfterSeconds, s.now())
+			if earlySSE == nil || !earlySSE.isCommitted() {
+				setConcurrencyRateLimitHeaders(w, accountConc, 0, concurrencyRetryAfterSeconds, s.now())
+			}
 			demand.markGatewayFailure(http.StatusTooManyRequests, "account_concurrency_exceeded")
-			writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", "account_concurrency_exceeded", "Account concurrency limit exceeded")
+			writeRoutedError(http.StatusTooManyRequests, "rate_limit_exceeded", "account_concurrency_exceeded", "Account concurrency limit exceeded")
 			return true
 		}
 		if paceReleasedLease {
@@ -3994,17 +4034,24 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			if !ok {
 				closeHold(0, 0, 0, false, code)
 				if r.Context().Err() != nil {
+					if earlySSE != nil && earlySSE.isCommitted() {
+						earlySSE.markDisconnected()
+					}
 					demand.markTerminalOutcome(0, 0, "client_disconnect", true)
 					return true
 				}
 				msg := "Routed backend concurrency limit reached"
 				if code == "account_concurrency_exceeded" {
-					setConcurrencyRateLimitHeaders(w, accountConc, 0, concurrencyRetryAfterSeconds, s.now())
+					if earlySSE == nil || !earlySSE.isCommitted() {
+						setConcurrencyRateLimitHeaders(w, accountConc, 0, concurrencyRetryAfterSeconds, s.now())
+					}
 					msg = "Account concurrency limit exceeded"
 				}
-				s.routerBackend.setRoutedSlotRetryAfter(w, code)
+				if earlySSE == nil || !earlySSE.isCommitted() {
+					s.routerBackend.setRoutedSlotRetryAfter(w, code)
+				}
 				demand.markGatewayFailure(http.StatusTooManyRequests, code)
-				writeError(w, http.StatusTooManyRequests, "rate_limit_exceeded", code, msg)
+				writeRoutedError(http.StatusTooManyRequests, "rate_limit_exceeded", code, msg)
 				return true
 			}
 			defer rel()
@@ -4016,6 +4063,9 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 
 	if r.Context().Err() != nil {
 		closeHold(0, 0, 0, false, "client_disconnect_pre_dispatch")
+		if earlySSE != nil && earlySSE.isCommitted() {
+			earlySSE.markDisconnected()
+		}
 		demand.markTerminalOutcome(0, 0, "client_disconnect", true)
 		return true
 	}
@@ -4047,7 +4097,7 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			}
 		}
 		demand.markGatewayFailure(http.StatusServiceUnavailable, "routed_billing_unavailable")
-		writeError(w, http.StatusServiceUnavailable, "server_error", "routed_billing_unavailable", "Settlement journal unavailable")
+		writeRoutedError(http.StatusServiceUnavailable, "server_error", "routed_billing_unavailable", "Settlement journal unavailable")
 		return true
 	}
 
@@ -4603,8 +4653,10 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			lastErrType = "rate_limit_error"
 			lastErrCode = "routed_backend_busy"
 			lastErrMsg = "Routed backend capacity temporarily saturated"
-			if retryAfterSec := s.routerBackend.earliestRateLimitRetryAfterSeconds(modelCfg, s.now().UTC()); retryAfterSec > 0 {
-				w.Header().Set("Retry-After", strconv.Itoa(retryAfterSec))
+			if earlySSE == nil || !earlySSE.isCommitted() {
+				if retryAfterSec := s.routerBackend.earliestRateLimitRetryAfterSeconds(modelCfg, s.now().UTC()); retryAfterSec > 0 {
+					w.Header().Set("Retry-After", strconv.Itoa(retryAfterSec))
+				}
 			}
 		}
 		closeHold(0, 0, 0, false, lastCloseReason)
@@ -4614,12 +4666,21 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			s.writeFreeAccessRefusal(w, http.StatusTooManyRequests, errCodeFreeModelUnavailable, max(freeRetryAfter, freeAccessRetryAfterUnavailable))
 			return true
 		}
-		if allowWSFailover && confirmedZeroClose && !admitResp.UnlimitedApplied && !nonFailoverClientRejected {
+		if r.Context().Err() != nil {
+			if earlySSE != nil && earlySSE.isCommitted() {
+				earlySSE.markDisconnected()
+			}
+			demand.markTerminalOutcome(0, 0, "client_disconnect", true)
+			return true
+		}
+		if allowWSFailover && confirmedZeroClose && !admitResp.UnlimitedApplied && !nonFailoverClientRejected && (earlySSE == nil || !earlySSE.isCommitted()) {
 			return false
 		}
 		demand.markGatewayFailure(lastHTTPStatus, lastErrCode)
-		stripFlopHeaders(w.Header())
-		writeError(w, lastHTTPStatus, lastErrType, lastErrCode, lastErrMsg)
+		if earlySSE == nil || !earlySSE.isCommitted() {
+			stripFlopHeaders(w.Header())
+		}
+		writeRoutedError(lastHTTPStatus, lastErrType, lastErrCode, lastErrMsg)
 		return true
 	}
 	defer resp.Body.Close()
@@ -4777,26 +4838,35 @@ func (s *Server) dispatchRoutedChatWithPolicy(
 			adapter.setPromptEstimate(promptBound)
 		}
 	}
-	stripFlopHeaders(w.Header())
 	if adapter := anthropicMessagesAdapterFromContext(r.Context()); adapter != nil {
 		adapter.structuredThinkingAllowed = keepThinkingFor(servedUpstreamID)
 	}
 	if servedSeller == nil && !freeAccess {
 		s.routerBackend.storePrefixAffinity(prefixKey, endpoint, s.now().UTC())
 	}
-	if admitResp.VideoPricingMode != "" {
-		w.Header().Set(videoPricingModeHeader, admitResp.VideoPricingMode)
+	if earlySSE != nil && earlySSE.isCommitted() {
+		earlySSE.stop()
+		if earlySSE.adapter != nil {
+			// Adapter deferred message_start / response.created while raw
+			// `: keepalive\n\n` comments held the stream open.
+			w.WriteHeader(http.StatusOK)
+		}
+	} else {
+		stripFlopHeaders(w.Header())
+		if admitResp.VideoPricingMode != "" {
+			w.Header().Set(videoPricingModeHeader, admitResp.VideoPricingMode)
+		}
+		s.stampRoutedMalibuTEEHeader(w.Header(), modelCfg, endpoint, servedSeller != nil)
+		if rlLimit > 0 {
+			setConcurrencyRateLimitHeaders(w, rlLimit, rlRemaining, 0, s.now())
+		}
+		if shouldEmitServerTiming(r) {
+			setRoutedServerTiming(w.Header(), resp.Header, admitWallMS, attemptHeaderDur.Milliseconds(), preTokenRes.ttft.Milliseconds(), time.Since(reqWallStart).Milliseconds(), hasAttemptHeaderDur)
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusOK)
 	}
-	s.stampRoutedMalibuTEEHeader(w.Header(), modelCfg, endpoint, servedSeller != nil)
-	if rlLimit > 0 {
-		setConcurrencyRateLimitHeaders(w, rlLimit, rlRemaining, 0, s.now())
-	}
-	if shouldEmitServerTiming(r) {
-		setRoutedServerTiming(w.Header(), resp.Header, admitWallMS, attemptHeaderDur.Milliseconds(), preTokenRes.ttft.Milliseconds(), time.Since(reqWallStart).Milliseconds(), hasAttemptHeaderDur)
-	}
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-store")
-	w.WriteHeader(http.StatusOK)
 	flusher, _ := w.(http.Flusher)
 	if flusher != nil {
 		flusher.Flush()

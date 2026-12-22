@@ -47,6 +47,7 @@ type anthropicMessagesAdapter struct {
 
 	status      int
 	wroteHeader bool
+	earlySSE    bool
 	wroteBody   bool
 	body        bytes.Buffer
 	lineBuf     bytes.Buffer
@@ -296,6 +297,24 @@ func (a *anthropicMessagesAdapter) Header() http.Header {
 }
 
 func (a *anthropicMessagesAdapter) WriteHeader(code int) {
+	if a.earlySSE && a.stream && code == http.StatusOK {
+		a.earlySSE = false
+		a.emitSSE("message_start", map[string]any{
+			"type": "message_start",
+			"message": map[string]any{
+				"id":            a.effectiveMessageID(),
+				"type":          "message",
+				"role":          "assistant",
+				"content":       []any{},
+				"model":         a.model,
+				"stop_reason":   nil,
+				"stop_sequence": nil,
+				"usage":         a.startUsage,
+			},
+		})
+		a.flush()
+		return
+	}
 	if a.wroteHeader {
 		return
 	}
@@ -372,11 +391,80 @@ func (a *anthropicMessagesAdapter) Write(p []byte) (int, error) {
 
 // writeSSEComment writes a valid Anthropic SSE ping keepalive to a live stream.
 func (a *anthropicMessagesAdapter) writeSSEComment(_ []byte) error {
-	if !a.stream || a.replayBody || a.status != http.StatusOK || a.streamDone {
+	if !a.stream || a.replayBody || a.status != http.StatusOK || a.streamDone || a.earlySSE {
 		return nil
 	}
 	a.emitSSE("ping", map[string]any{"type": "ping"})
 	return a.writeErr
+}
+
+// startEarlySSEKeepalive flushes HTTP 200 OK with text/event-stream and a raw
+// SSE comment keepalive before message_start (never event: ping before
+// message_start).
+func (a *anthropicMessagesAdapter) startEarlySSEKeepalive() error {
+	if !a.stream || a.replayBody || a.wroteHeader {
+		return nil
+	}
+	a.status = http.StatusOK
+	a.wroteHeader = true
+	a.earlySSE = true
+	h := a.dst.Header()
+	h.Del("Content-Length")
+	h.Set("Content-Type", "text/event-stream; charset=utf-8")
+	h.Set("Cache-Control", "no-store, no-cache, no-transform")
+	h.Set("X-Accel-Buffering", "no")
+	h.Set(unlimitedPriorityHeader, unlimitedLaneSlow)
+	a.dst.WriteHeader(http.StatusOK)
+	a.writeBytes([]byte(": keepalive\n\n"))
+	a.flush()
+	return a.writeErr
+}
+
+// writeRawSSEKeepalive emits a raw SSE comment keepalive during an early hold
+// before message_start.
+func (a *anthropicMessagesAdapter) writeRawSSEKeepalive() error {
+	if !a.stream || a.replayBody || !a.earlySSE || a.streamDone {
+		return nil
+	}
+	a.writeBytes([]byte(": keepalive\n\n"))
+	a.flush()
+	return a.writeErr
+}
+
+// writeEarlySSEError emits a valid Anthropic SSE error frame when a request
+// fails after early HTTP 200 keepalive commit.
+func (a *anthropicMessagesAdapter) writeEarlySSEError(status int, errType, code, msg string) {
+	if !a.stream || a.replayBody || a.streamDone {
+		return
+	}
+	a.earlySSE = false
+	a.poisoned = true
+	poisonDedupeCapture(a.dst)
+	typ := anthropicErrorTypeFromOpenAI(errType, code)
+	if msg == "" {
+		msg = "Request failed"
+	}
+	retryable := gatewayRetryable(code)
+	a.emitSSE("error", map[string]any{
+		"type": "error",
+		"error": map[string]any{
+			"type":      typ,
+			"message":   msg,
+			"code":      code,
+			"retryable": retryable,
+		},
+	})
+	a.streamDone = true
+	a.flush()
+}
+
+// markEarlySSEDisconnected marks the stream done on client disconnect during
+// an early keepalive hold so finish() does not emit a trailing error event.
+func (a *anthropicMessagesAdapter) markEarlySSEDisconnected() {
+	a.earlySSE = false
+	a.poisoned = true
+	poisonDedupeCapture(a.dst)
+	a.streamDone = true
 }
 
 func (a *anthropicMessagesAdapter) hasEmittedContentBlock() bool {

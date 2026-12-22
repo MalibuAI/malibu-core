@@ -85,6 +85,9 @@ def adapt(rendered: str, image: str, docker: str, label: str) -> None:
         os.chmod(path, 0o644)
         cmd = [
             docker, "run", "--rm", "--network", "none", "--read-only", "--cap-drop", "ALL",
+            # The caddy binary carries a bind-service file capability and does not
+            # start without it in the bounding set.
+            "--cap-add", "NET_BIND_SERVICE", "--security-opt", "no-new-privileges",
             "-v", f"{tmp}:/etc/caddy:ro", "--entrypoint", "caddy", image,
             "adapt", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile",
         ]

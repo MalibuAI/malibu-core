@@ -65,6 +65,7 @@ class CheckTeeCaddyfileTest(unittest.TestCase):
             args = log.read_text(encoding="utf-8").splitlines()
             _, image = ctf.load_caddy(compose)
             self.assertEqual(args[:7], ["run", "--rm", "--network", "none", "--read-only", "--cap-drop", "ALL"])
+            self.assertEqual(args[7:11], ["--cap-add", "NET_BIND_SERVICE", "--security-opt", "no-new-privileges"])
             self.assertEqual(args[-7:], ["caddy", image, "adapt", "--config", "/etc/caddy/Caddyfile",
                                          "--adapter", "caddyfile"])
             self.assertEqual(copy.read_text(encoding="utf-8"), ctf.render(ctf.load_caddy(compose)[0]))

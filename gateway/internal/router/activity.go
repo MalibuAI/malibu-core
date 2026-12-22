@@ -337,11 +337,11 @@ func (s *Server) fetchActivity(ctx context.Context, accountID, reqID string, sin
 	return page, nil
 }
 
+var activityKindPattern = regexp.MustCompile(`^[a-z][a-z_]{0,31}$`)
+
 // validActivityRow checks a coordinator row before any of it reaches a
 // buyer: well-formed values only, and under a key filter (including the one
 // a budget-locked key is held to) only rows of that key.
-var activityKindPattern = regexp.MustCompile(`^[a-z][a-z_]{0,31}$`)
-
 func validActivityRow(row activityUpstreamRequest, keyID string) bool {
 	// A missing or unusual model is shown as null (activityRowJSON), never
 	// a reason to fail the page: blank-model rows are normal.

@@ -438,6 +438,30 @@ func TestSpeechDeliveryLimits(t *testing.T) {
 	}
 }
 
+type endless struct{}
+
+func (endless) Read(p []byte) (int, error) { return len(p), nil }
+
+// TestSpeechSizeCap: audio is cut at the cap, which is not a timeout.
+func TestSpeechSizeCap(t *testing.T) {
+	pipe := &speechPipe{}
+	pipe.cond = sync.NewCond(&pipe.mu)
+	clock := time.NewTimer(time.Hour)
+	defer clock.Stop()
+	go pipe.fill(endless{}, clock, time.Now().Add(time.Hour))
+	got := 0
+	for {
+		b := pipe.next()
+		if len(b) == 0 {
+			break
+		}
+		got += len(b)
+	}
+	if !pipe.capped || pipe.late || pipe.err == nil || got > audioSpeechMaxBytes+audioSpeechWindow {
+		t.Fatalf("capped = %v, late = %v, err = %v, %d bytes", pipe.capped, pipe.late, pipe.err, got)
+	}
+}
+
 func TestSpeechDeliveryTime(t *testing.T) {
 	half, slowest := 0.5, 0.25
 	for _, tc := range []struct {

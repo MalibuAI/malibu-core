@@ -13,6 +13,8 @@ const (
 	accountClosuresPerTick  = 5
 	accountClosureCallLimit = 10 * time.Second
 	accountClosureStepLimit = 2 * time.Second
+	// A Stripe that does not answer must leave time for the erasure.
+	accountClosureCancelLimit = 3 * time.Second
 )
 
 // ClosureStep is one part of an account closure in another store. Run must be
@@ -136,7 +138,9 @@ func (s *Service) finishAccountClosure(ctx context.Context, cs AccountClosureSto
 		}
 		return c
 	}
-	cancelErr := s.cancelClosedSubscriptions(ctx, cs, c.AccountID)
+	cancelCtx, cancelDone := context.WithTimeout(ctx, accountClosureCancelLimit)
+	cancelErr := s.cancelClosedSubscriptions(cancelCtx, cs, c.AccountID)
+	cancelDone()
 	for _, step := range s.cfg.ClosureSteps {
 		stepCtx, stepCancel := context.WithTimeout(ctx, accountClosureStepLimit)
 		err := step.Run(stepCtx, c.AccountID)
@@ -157,19 +161,18 @@ func (s *Service) finishAccountClosure(ctx context.Context, cs AccountClosureSto
 	if c.RecordsHeld {
 		return fail("open_dispute", nil)
 	}
-	if c.StripeDone {
-		return c
-	}
-	customers, _, err := cs.ClosureStripeObjects(ctx, c.AccountID)
-	if err != nil {
-		return fail("stripe_objects", err)
-	}
-	for _, id := range customers {
-		if s.stripeClient == nil {
-			return fail("stripe_unavailable", errors.New("stripe is not configured"))
+	if !c.StripeDone {
+		customers, _, err := cs.ClosureStripeObjects(ctx, c.AccountID)
+		if err != nil {
+			return fail("stripe_objects", err)
 		}
-		if err := s.stripeClient.DeleteCustomer(ctx, id); err != nil {
-			return fail("delete_customer", err)
+		for _, id := range customers {
+			if s.stripeClient == nil {
+				return fail("stripe_unavailable", errors.New("stripe is not configured"))
+			}
+			if err := s.stripeClient.DeleteCustomer(ctx, id); err != nil {
+				return fail("delete_customer", err)
+			}
 		}
 	}
 	if err := cs.MarkClosureStripeDone(ctx, c.AccountID, s.now().UTC()); err != nil {

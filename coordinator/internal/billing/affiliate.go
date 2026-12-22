@@ -826,6 +826,13 @@ SELECT referred_account_id, referrer_account_id, referral_code, source,
 		if err != nil {
 			return fmt.Errorf("affiliate: lookup code owner: %w", err)
 		}
+		// The code of a closed account lives on until its erasure, which an
+		// open dispute can hold.
+		if closed, err := accountClosedQ(ctx, conn, referrerAccountID); err != nil {
+			return err
+		} else if closed {
+			return ErrAffiliateNotFound
+		}
 
 		// Block retroactive attribution of already-funded buyer accounts (M4),
 		// including Stripe Unlimited subscribers (paid_credits == 0) and prior

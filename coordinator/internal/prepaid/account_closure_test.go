@@ -125,3 +125,29 @@ func TestAccountClosureStepsRunBeforeTheErasure(t *testing.T) {
 		t.Fatalf("repeat: %s ran=%v", rec.Body, ran)
 	}
 }
+
+// A Stripe that accepts the call and never answers must not hold the erasure.
+func TestAccountClosureErasesWhileStripeHangs(t *testing.T) {
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	defer srv.Close()
+	defer close(release)
+	svc, store, now := newTestStripeService(t, srv.URL)
+	svc.cfg.ClosureSteps = []ClosureStep{{Name: "stake", Run: func(ctx context.Context, _ string) error { return ctx.Err() }}}
+	ctx := context.Background()
+	if err := store.UpsertUnlimitedSubscription(ctx, billing.UnlimitedSubscriptionWrite{
+		AccountID: "acct_1", StripeSubscriptionID: "sub_1", StripeCustomerID: "cus_1", Mode: billing.UnlimitedModeMonthly,
+		Status: "active", Agents: 1, PeriodStartMs: now.UnixMilli(), PeriodEndMs: now.Add(24 * time.Hour).UnixMilli(),
+	}, *now); err != nil {
+		t.Fatal(err)
+	}
+	rec := freezeCall(svc, http.MethodPost, "account-closure", "acct_1", "")
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"erased":true`) || !strings.Contains(rec.Body.String(), `"complete":false`) {
+		t.Fatalf("close while Stripe hangs: %d %s", rec.Code, rec.Body)
+	}
+}

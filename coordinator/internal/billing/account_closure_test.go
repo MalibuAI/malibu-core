@@ -112,7 +112,8 @@ func TestCloseAccountStopsSpendAndErasesPersonalData(t *testing.T) {
 	// Nor may a sign-in that was in flight link the person again.
 	mx(t, s, `INSERT INTO account_github_links VALUES ('acct_c', 6, 'y')`)
 	mx(t, s, `INSERT INTO seller_payout_wallets VALUES ('acct_c', '0xpayacct_c', 'y')`)
-	if n := closureCount(t, s, `SELECT (SELECT COUNT(*) FROM account_github_links WHERE account_id = 'acct_c') + (SELECT COUNT(*) FROM seller_payout_wallets WHERE seller_account_id = 'acct_c')`); n != 0 {
+	mx(t, s, `INSERT INTO ad_checkout_attributions (checkout_session_id, account_id, client_ip, created_at_utc, updated_at_utc) VALUES ('cs_late', 'acct_c', '192.0.2.1', 'x', 'x')`)
+	if n := closureCount(t, s, `SELECT (SELECT COUNT(*) FROM account_github_links WHERE account_id = 'acct_c') + (SELECT COUNT(*) FROM seller_payout_wallets WHERE seller_account_id = 'acct_c') + (SELECT COUNT(*) FROM ad_checkout_attributions WHERE account_id = 'acct_c')`); n != 0 {
 		t.Error("a late write linked a closed account again")
 	}
 	mx(t, s, `INSERT INTO allowance_refresh_runs VALUES ('2026-12-22', 0, 0, 0, 'x', 0, 0, 0, 0, 1, 'x')`)
@@ -247,5 +248,50 @@ func TestClosedReferrerKeepsReferredCustomersBonus(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+// The code of a closed referrer stops at once, also while a dispute holds the
+// erasure of its profile.
+func TestClosedReferrerCodeAttributesNobody(t *testing.T) {
+	s := newTestStripeBillingStore(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	s.SetAffiliateConfig(config.AffiliateConfig{Enabled: true})
+	mx(t, s, `INSERT INTO affiliate_profiles (account_id, code, created_at_utc, updated_at_utc) VALUES ('acct_ref', 'closedcode', 'x', 'x')`)
+	if _, err := s.CloseAccount(ctx, "acct_ref", now); err != nil {
+		t.Fatal(err)
+	}
+	if _, added, err := s.AttributeReferral(ctx, "acct_new", 0, "closedcode", now, "link", now); added || !errors.Is(err, ErrAffiliateNotFound) {
+		t.Fatalf("attributed=%v err=%v", added, err)
+	}
+}
+
+// Erasing the GitHub user must not turn self-dealt traffic into Genesis credits.
+func TestErasedProviderOwnerEarnsNoGenesisCredits(t *testing.T) {
+	s := newTestStripeBillingStore(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	mx(t, s, `CREATE TABLE IF NOT EXISTS provider_ownership (provider_id TEXT PRIMARY KEY, github_user_id INTEGER NOT NULL, claimed_at TEXT NOT NULL DEFAULT '')`)
+	mx(t, s, `INSERT INTO provider_ownership (provider_id, github_user_id) VALUES ('p_own', 7)`)
+	mx(t, s, `INSERT INTO account_github_links VALUES ('acct_owner', 7, 'x'), ('acct_buyer', 8, 'x')`)
+	for _, a := range []string{"acct_owner", "acct_buyer"} {
+		if _, err := s.CloseAccount(ctx, a, now); err != nil {
+			t.Fatal(err)
+		}
+		if c, err := s.EraseClosedAccount(ctx, a, now); err != nil || !c.Erased {
+			t.Fatalf("erase %s: %+v %v", a, c, err)
+		}
+	}
+	closed := map[string]struct{}{}
+	if err := loadClosedProviderOwners(ctx, s.db, closed); err != nil {
+		t.Fatal(err)
+	}
+	sd := genesisSelfDealContext{closedOwners: closed}
+	if !isGenesisBuyerSelfDealingInMem("p_own", "acct_owner", sd, map[selfDealKey]bool{}) {
+		t.Error("traffic of the erased owner counts")
+	}
+	if isGenesisBuyerSelfDealingInMem("p_own", "acct_buyer", sd, map[selfDealKey]bool{}) {
+		t.Error("traffic of an erased buyer without a provider must still count")
 	}
 }

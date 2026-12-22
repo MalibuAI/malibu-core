@@ -211,7 +211,9 @@ locked until `unlock time + unlock_cooldown_hours`. Because each provider's
 MALIBU can be locked once (SPEC-050-R002) and only the current owner's locks
 earn, no MALIBU counts toward two allowances on the same day, across unstake,
 relink, or account churn. Closing an account for good (SPEC-005 §2.1g) MUST
-unlock its whole stake, with the same cooldown.
+unlock its whole stake, with the same cooldown and outside the rate limit of the
+account's own changes. A lock that was in flight is released again (`403`
+`account_closed`).
 
 ### SPEC-050-R005 - Daily allowance refresh
 

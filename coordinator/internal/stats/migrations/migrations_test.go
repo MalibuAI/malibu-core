@@ -58,6 +58,7 @@ func TestEmbeddedMigrationsLoad(t *testing.T) {
 		{35, "routed_billing_charges"},
 		{36, "flop_partner_campaign"},
 		{37, "stats_rollup_hourly_buckets"},
+		{38, "flop_audit_drop_handles"},
 	}
 	if len(all) != len(want) {
 		t.Fatalf("got %d migrations, want %d", len(all), len(want))
@@ -1238,4 +1239,18 @@ func TestStatsRollupHourlyBucketsMigrationShape(t *testing.T) {
 		mustContain(t, body, want, "hourly bucket migration 037")
 	}
 	mustNotContain(t, body, "GRANT SELECT ON stats_lrc_hourly TO stats_reader", "buckets are rollup-internal")
+}
+
+func TestMigration038RemovesHandlesFromFlopAudit(t *testing.T) {
+	all, err := All()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range all {
+		if m.Version == 38 {
+			mustContain(t, m.SQL, "detail_json - 'display_handle'", "migration 038")
+			return
+		}
+	}
+	t.Fatal("migration 038 missing")
 }

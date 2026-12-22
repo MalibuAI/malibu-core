@@ -546,6 +546,10 @@ func accountStakeByProvider(ctx context.Context, q interface {
 // It needs no current GitHub link: the account unlocks under the identity it
 // staked with, whoever owns the providers now.
 func (l *StakeLedger) Unlock(ctx context.Context, req StakeRequest) (StakeResult, error) {
+	return l.unlock(ctx, req, true)
+}
+
+func (l *StakeLedger) unlock(ctx context.Context, req StakeRequest, rateLimited bool) (StakeResult, error) {
 	if err := validateStakeRequest(req, false); err != nil {
 		return StakeResult{}, err
 	}
@@ -574,8 +578,10 @@ func (l *StakeLedger) Unlock(ctx context.Context, req StakeRequest) (StakeResult
 	if err != nil {
 		return StakeResult{}, err
 	}
-	if err := l.checkStakeRate(ctx, tx, req.AccountID, len(alloc)); err != nil {
-		return StakeResult{}, err
+	if rateLimited {
+		if err := l.checkStakeRate(ctx, tx, req.AccountID, len(alloc)); err != nil {
+			return StakeResult{}, err
+		}
 	}
 	now := l.now()
 	release := now.Add(l.cooldown)
@@ -598,7 +604,8 @@ func (l *StakeLedger) Unlock(ctx context.Context, req StakeRequest) (StakeResult
 
 // ReleaseAll unlocks the whole stake of an account that is being closed
 // (SPEC-005 §2.1g), so that the MALIBU goes back to its providers after the
-// usual cooldown. It is idempotent.
+// usual cooldown. It is idempotent and not subject to the rate limit of the
+// account's own changes. Lock keeps the stake within MaxStakeAmountUnits.
 func (l *StakeLedger) ReleaseAll(ctx context.Context, accountID string) error {
 	present, err := stakeLedgerPresent(ctx, l.db)
 	if err != nil || !present {
@@ -608,13 +615,10 @@ func (l *StakeLedger) ReleaseAll(ctx context.Context, accountID string) error {
 	if err != nil || pos.StakedUnits == 0 {
 		return err
 	}
-	_, err = l.Unlock(ctx, StakeRequest{
-		AccountID: accountID, AmountUnits: min(pos.StakedUnits, MaxStakeAmountUnits),
+	_, err = l.unlock(ctx, StakeRequest{
+		AccountID: accountID, AmountUnits: pos.StakedUnits,
 		IdempotencyKey: fmt.Sprintf("account-closure-%d", l.now().UnixNano()),
-	})
-	if err == nil && pos.StakedUnits > MaxStakeAmountUnits {
-		return l.ReleaseAll(ctx, accountID)
-	}
+	}, false)
 	return err
 }
 

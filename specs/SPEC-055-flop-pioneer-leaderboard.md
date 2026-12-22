@@ -128,7 +128,8 @@ appends an offsetting reversal entry with `status = 'opted_out'` zeroing
 unclaimed balance without mutating historical ledger rows. Closing the Malibu
 account for good (SPEC-005 §2.1g) MUST delete its claims, with their handles, and
 its challenges; points stay with the public miner address, and the public
-projection drops the handles at its next refresh.
+projection drops the handles at its next refresh. Audit events MUST NOT hold the
+handles.
 
 ### SPEC-055-R005 - Public Projection & Internal Routing Weights
 

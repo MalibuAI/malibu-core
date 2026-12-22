@@ -380,3 +380,32 @@ func TestReleaseAllUnlocksTheStakeOfAClosedAccount(t *testing.T) {
 		t.Fatalf("an account without a stake: %v", err)
 	}
 }
+
+// The closure's release is not one of the account's own rate-limited changes.
+func TestReleaseAllIgnoresTheStakeRateLimit(t *testing.T) {
+	fx, _ := startPostgres(t)
+	db := openRewardsWriter(t, fx)
+	ctx := context.Background()
+	seedWithdrawableMALIBU(t, db, "p_a", "500")
+	ledger, err := rewards.NewStakeLedger(db, 168*time.Hour, staticOwner(map[string]int64{"p_a": 7}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := rewards.StakeRequest{AccountID: "acct_1", GitHubUserID: 7, OwnedProviderIDs: []string{"p_a"}, AmountUnits: mustUnits(t, "1")}
+	for i := range 200 {
+		req.IdempotencyKey = fmt.Sprintf("k%d", i)
+		if _, err := ledger.Lock(ctx, req); err != nil {
+			t.Fatal(err)
+		}
+	}
+	req.IdempotencyKey = "over"
+	if _, err := ledger.Unlock(ctx, req); !errors.Is(err, rewards.ErrStakeRateLimited) {
+		t.Fatalf("own change over the limit: %v", err)
+	}
+	if err := ledger.ReleaseAll(ctx, "acct_1"); err != nil {
+		t.Fatal(err)
+	}
+	if pos, err := ledger.Position(ctx, "acct_1", nil); err != nil || pos.StakedUnits != 0 {
+		t.Fatalf("position %+v err=%v", pos, err)
+	}
+}

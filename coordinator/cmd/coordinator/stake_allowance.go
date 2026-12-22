@@ -42,6 +42,15 @@ func setupStakeAllowance(ctx context.Context, cfg *config.Config, coordinatorDB,
 		} else {
 			deps.Ledger = ledger
 			closure = append(closure, prepaid.ClosureStep{Name: "stake", Run: ledger.ReleaseAll})
+			if billingStore != nil {
+				deps.ReleaseIfClosed = func(ctx context.Context, accountID string) (bool, error) {
+					closed, err := billingStore.AccountClosed(ctx, accountID)
+					if err != nil || !closed {
+						return false, err
+					}
+					return true, ledger.ReleaseAll(ctx, accountID)
+				}
+			}
 			source = stakeSourceAdapter{ledger: ledger}
 			installRoutingStakeIdentity(billingStore, ledger, logger)
 		}

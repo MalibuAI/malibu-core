@@ -465,11 +465,17 @@ func (s *Server) recloseDeletedSeller(ctx context.Context, sm *SellerMarket, acc
 	if !ok {
 		return false, nil
 	}
+	// The write is committed: the check must not stop with the caller.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), deletionStepTimeout)
+	defer cancel()
 	deletion, err := store.LookupAccountDeletion(ctx, accountID)
 	if err != nil || deletion == nil {
 		return false, err
 	}
-	_, err = sm.Store.CloseSellerAccount(ctx, accountID, s.now())
+	if _, err = sm.Store.CloseSellerAccount(ctx, accountID, s.now()); err != nil {
+		// Reopen the deletion, so that the worker removes it.
+		err = errors.Join(err, store.DeferAccountDeletion(ctx, accountID, "seller_market", s.now()))
+	}
 	return true, err
 }
 

@@ -41,7 +41,8 @@ CREATE TABLE IF NOT EXISTS account_closures (
     stripe_done_at_utc TEXT NOT NULL DEFAULT '',
     attempts INTEGER NOT NULL DEFAULT 0 CHECK(attempts >= 0),
     next_attempt_at_ms INTEGER NOT NULL DEFAULT 0,
-    last_error TEXT NOT NULL DEFAULT ''
+    last_error TEXT NOT NULL DEFAULT '',
+    owned_provider INTEGER NOT NULL DEFAULT 0 CHECK(owned_provider IN (0, 1))
 );
 CREATE INDEX IF NOT EXISTS idx_account_closures_due ON account_closures(next_attempt_at_ms) WHERE erased_at_utc = '' OR stripe_done_at_utc = '';
 CREATE TRIGGER IF NOT EXISTS account_closures_no_delete
@@ -72,6 +73,7 @@ var closureErasedTables = [][2]string{
 	{"account_payout_wallets", "account_id"},
 	{"seller_payout_wallets", "seller_account_id"},
 	{"seller_payout_wallet_history", "seller_account_id"},
+	{"ad_checkout_attributions", "account_id"},
 }
 
 // allowanceGrantClosureTriggers keep allowance_grants append-only, except that
@@ -309,7 +311,6 @@ var closureEraseSQL = []string{
 	`DELETE FROM prepaid_key_spend_alerts WHERE account_id = ?`,
 	`UPDATE prepaid_key_budgets SET spend_alert_webhook_url = '', spend_alert_signing_secret = '', spend_alert_thresholds_json = '[]' WHERE account_id = ?`,
 	`DELETE FROM account_payout_wallet_nonces WHERE account_id = ?`,
-	`DELETE FROM ad_checkout_attributions WHERE account_id = ?`,
 	`UPDATE ad_conversion_outbox SET payload_json = '{}', status = CASE WHEN status = 'sent' THEN 'sent' ELSE 'dead' END WHERE account_id = ?`,
 	`UPDATE prepaid_stripe_customers SET default_payment_method_id = '', card_brand = '', card_last4 = '' WHERE account_id = ?`,
 	`UPDATE allowance_grants SET github_user_id = 0 WHERE account_id = ? AND github_user_id <> 0`,
@@ -326,6 +327,9 @@ func (s *Store) EraseClosedAccount(ctx context.Context, accountID string, now ti
 		if out, err = accountClosureQ(ctx, conn, accountID); err != nil || out.Erased || out.RecordsHeld {
 			return err
 		}
+		if err := markClosedProviderOwnerTx(ctx, conn, accountID); err != nil {
+			return err
+		}
 		statements := slices.Clone(closureEraseSQL)
 		for _, t := range closureErasedTables {
 			statements = append(statements, `DELETE FROM `+t[0]+` WHERE `+t[1]+` = ?`)
@@ -339,6 +343,27 @@ func (s *Store) EraseClosedAccount(ctx context.Context, accountID string, now ti
 		return txExec(ctx, conn, "mark erased", `UPDATE account_closures SET erased_at_utc = ? WHERE account_id = ?`, now.UTC().Format(time.RFC3339Nano), accountID)
 	})
 	return out, err
+}
+
+// markClosedProviderOwnerTx records, before the GitHub user ID goes, that it
+// owned a provider. Without the ID nobody can tell whether past traffic of the
+// account was self-dealt, so Genesis credits then leave all of it out.
+func markClosedProviderOwnerTx(ctx context.Context, conn *sql.Conn, accountID string) error {
+	present, err := tableExistsTx(ctx, conn, "provider_ownership")
+	if err != nil || !present {
+		return err
+	}
+	return txExec(ctx, conn, "mark closed provider owner", `
+UPDATE account_closures SET owned_provider = 1
+ WHERE account_id = ?1 AND EXISTS (
+    SELECT 1 FROM provider_ownership WHERE github_user_id > 0 AND github_user_id IN (
+        SELECT github_user_id FROM account_github_links WHERE account_id = ?1
+        UNION SELECT github_user_id FROM allowance_grants WHERE account_id = ?1))`, accountID)
+}
+
+// AccountClosed reports whether the account was closed for good.
+func (s *Store) AccountClosed(ctx context.Context, accountID string) (bool, error) {
+	return accountClosedQ(ctx, s.db, accountID)
 }
 
 // ClosureStripeObjects lists the Stripe customers of the account and its
@@ -368,10 +393,11 @@ UNION SELECT 'subscription', stripe_subscription_id FROM unlimited_subscriptions
 	return customers, liveSubscriptions, rows.Err()
 }
 
-// MarkClosureStripeDone records that the account's Stripe customers are gone.
+// MarkClosureStripeDone records that the account's Stripe customers are gone
+// and that no error is left. It keeps the time of the first call.
 func (s *Store) MarkClosureStripeDone(ctx context.Context, accountID string, now time.Time) error {
 	return txExecSingle(ctx, s.db, "closure stripe done", `
-UPDATE account_closures SET stripe_done_at_utc = ?, last_error = '' WHERE account_id = ? AND stripe_done_at_utc = ''`, now.UTC().Format(time.RFC3339Nano), accountID)
+UPDATE account_closures SET stripe_done_at_utc = CASE stripe_done_at_utc WHEN '' THEN ? ELSE stripe_done_at_utc END, last_error = '' WHERE account_id = ?`, now.UTC().Format(time.RFC3339Nano), accountID)
 }
 
 // DeferAccountClosure schedules the next attempt with exponential backoff.

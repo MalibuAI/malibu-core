@@ -116,9 +116,10 @@ const plansUsageSQL = `
 		       r.unlimited_applied AS unlimited_applied,
 		       pd.delta_promo AS delta_promo
 		FROM routed_charge_promo_pending pd
-		JOIN promo_credit_charges p ON p.id = pd.promo_id
-		JOIN routed_billing_charges r ON r.account_id = p.account_id AND r.request_id = p.request_id
+		CROSS JOIN promo_credit_charges p ON p.id = pd.promo_id
+		CROSS JOIN routed_billing_charges r ON r.account_id = p.account_id AND r.request_id = p.request_id
 		WHERE r.funding = 'prepaid'
+		  AND r.charged_at >= ? AND r.charged_at < ?
 	)
 	SELECT sub, day, model, unlimited_applied,
 	       SUM(requests) AS requests,
@@ -230,7 +231,7 @@ func appendPlanUsageWindow(daily, hourly *[]planUsageRange, raw *[]planUsageRawR
 		}
 		loFloor := hourStart(tLo)
 		hiFloor := hourStart(tHi)
-		if !hiFloor.After(loFloor) && !(rightClamped && tHi.After(hiFloor)) {
+		if !hiFloor.After(loFloor) && (!rightClamped || tLo.After(loFloor)) {
 			// Same hour (and not clamped to now): scan the sub-hour directly.
 			*raw = append(*raw, planUsageRawRange{
 				Sub: sub, Account: account, Credit: credit,
@@ -318,6 +319,9 @@ type planPurchase struct {
 
 // PlansUsage returns the plan usage export.
 func (Store) PlansUsage(ctx context.Context, q ReadDB, now time.Time) (map[string]any, error) {
+	if err := checkRoutedChargeRollupReady(ctx, q); err != nil {
+		return nil, err
+	}
 	now = now.UTC()
 	since := now.Add(-plansUsageWindowDays * 24 * time.Hour)
 
@@ -376,6 +380,32 @@ func (Store) PlansUsage(ctx context.Context, q ReadDB, now time.Time) (map[strin
 
 	usage := []map[string]any{}
 	if len(dailyRanges) > 0 || len(hourlyRanges) > 0 || len(rawRanges) > 0 {
+		minDay, maxDay := "", ""
+		expandDay := func(lo, hi string) {
+			if len(lo) >= 10 {
+				d := lo[:10]
+				if minDay == "" || d < minDay {
+					minDay = d
+				}
+			}
+			if len(hi) >= 10 {
+				d := hi[:10]
+				if maxDay == "" || d > maxDay {
+					maxDay = d
+				}
+			}
+		}
+		for _, r := range dailyRanges {
+			expandDay(r.Lo, r.Hi)
+		}
+		for _, r := range hourlyRanges {
+			expandDay(r.Lo, r.Hi)
+		}
+		// Add one-day upper slack so any partial hour on maxDay is covered.
+		pendingHi := ""
+		if maxDay != "" {
+			pendingHi = maxDay + "T24"
+		}
 		dailyJSON, err := json.Marshal(dailyRanges)
 		if err != nil {
 			return nil, err
@@ -388,7 +418,7 @@ func (Store) PlansUsage(ctx context.Context, q ReadDB, now time.Time) (map[strin
 		if err != nil {
 			return nil, err
 		}
-		usage, err = queryMaps(ctx, q, plansUsageSQL, string(dailyJSON), string(hourlyJSON), string(rawJSON))
+		usage, err = queryMaps(ctx, q, plansUsageSQL, string(dailyJSON), string(hourlyJSON), string(rawJSON), minDay, pendingHi)
 		if err != nil {
 			return nil, err
 		}

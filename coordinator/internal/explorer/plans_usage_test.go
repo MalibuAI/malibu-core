@@ -251,7 +251,7 @@ func TestPlansUsageQueryUsesAccountIndex(t *testing.T) {
 	dailyArg := `[{"s":1,"a":"x","c":0,"l":"2026-01-02","h":"2026-01-05"}]`
 	hourlyArg := `[{"s":1,"a":"x","c":0,"l":"2026-01-01T15","h":"2026-01-02T00"}]`
 	rawArg := `[{"s":1,"a":"x","c":0,"l":"2026-01-01T14:23:00","h":"2026-01-01T15:00:00","g":1}]`
-	rows, err := db.Query(`EXPLAIN QUERY PLAN `+plansUsageSQL, dailyArg, hourlyArg, rawArg)
+	rows, err := db.Query(`EXPLAIN QUERY PLAN `+plansUsageSQL, dailyArg, hourlyArg, rawArg, "2026-01-01", "2026-01-06T24")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -275,10 +275,13 @@ func TestPlansUsageQueryUsesAccountIndex(t *testing.T) {
 			t.Fatalf("usage query must seek %s:\n%s", want, joined)
 		}
 	}
-	for _, bad := range []string{"SCAN c", "SCAN d", "SCAN h", "SCAN routed_billing_charges", "SCAN routed_charge_daily_rollup", "SCAN routed_charge_hourly_rollup"} {
+	for _, bad := range []string{"idx_routed_charges_charged_at", "SCAN c", "SCAN d", "SCAN h", "SCAN routed_billing_charges", "SCAN routed_charge_daily_rollup", "SCAN routed_charge_hourly_rollup"} {
 		if strings.Contains(joined, bad) {
 			t.Fatalf("usage query performed unexpected scan %q:\n%s", bad, joined)
 		}
+	}
+	if !strings.Contains(joined, "SCAN pd") {
+		t.Fatalf("pending CTE must drive from routed_charge_promo_pending:\n%s", joined)
 	}
 }
 
@@ -296,6 +299,8 @@ func TestAppendPlanUsageWindowPartitionsSecondsExactly(t *testing.T) {
 		{"adjacent_hours_hist", base.Add(14*time.Hour + 50*time.Minute), base.Add(15*time.Hour + 10*time.Minute), false},
 		{"adjacent_hours_now", base.Add(14*time.Hour + 50*time.Minute), base.Add(15*time.Hour + 10*time.Minute), true},
 		{"exact_hour_start_to_now", base.Add(15 * time.Hour), base.Add(15*time.Hour + 22*time.Minute + 11*time.Second), true},
+		{"exact_minute_30", base.Add(14*time.Hour + 30*time.Minute), base.Add(16*time.Hour + 30*time.Minute), false},
+		{"non_utc_location", base.Add(14*time.Hour + 10*time.Minute).In(time.FixedZone("ICT", 7*3600)), base.Add(39*time.Hour + 45*time.Minute).In(time.FixedZone("EST", -5*3600)), false},
 		{"exact_day_boundaries", base, base.Add(48 * time.Hour), false},
 		{"multiday_hist", base.Add(14*time.Hour + 23*time.Minute + 45*time.Second), base.Add(72*time.Hour + 8*time.Hour + 11*time.Minute + 2*time.Second), false},
 		{"multiday_now", base.Add(14*time.Hour + 23*time.Minute + 45*time.Second), base.Add(72*time.Hour + 8*time.Hour + 11*time.Minute + 2*time.Second), true},
@@ -306,6 +311,9 @@ func TestAppendPlanUsageWindowPartitionsSecondsExactly(t *testing.T) {
 			var daily, hourly []planUsageRange
 			var raw []planUsageRawRange
 			appendPlanUsageWindow(&daily, &hourly, &raw, 1, "acct", 0, tc.start, tc.end, tc.clamped)
+			if tc.name == "same_hour_now" && (len(hourly) != 0 || len(raw) != 1 || raw[0].Sign != 1) {
+				t.Fatalf("same_hour_now should emit a single positive raw range, got hourly=%+v raw=%+v", hourly, raw)
+			}
 
 			lo := tc.start.UTC().Truncate(time.Second)
 			hi := tc.end.UTC().Truncate(time.Second)
@@ -444,9 +452,13 @@ func TestPlansUsageBoundarySecondsMatchLegacyQueryAndEndToEndClose(t *testing.T)
 		}
 	}
 
-	// Drain pending promo deltas via billing.NewStore and confirm exact same result.
-	if _, err := billing.NewStore(db); err != nil {
+	// Drain pending promo deltas via BackfillRoutedChargeRollupsSync and confirm exact same result.
+	bStore, err := billing.NewStore(db)
+	if err != nil {
 		t.Fatalf("billing.NewStore drain: %v", err)
+	}
+	if err := bStore.BackfillRoutedChargeRollupsSync(ctx); err != nil {
+		t.Fatalf("BackfillRoutedChargeRollupsSync: %v", err)
 	}
 	gotAfterDrain, err := (Store{}).PlansUsage(ctx, db, now)
 	if err != nil {
@@ -521,6 +533,59 @@ func TestPlansUsageEndToEndCloseRoutedHoldZeroPending(t *testing.T) {
 	}
 	if gross != 3000 || net != 1500 {
 		t.Fatalf("gross=%v net=%v want 3000 / 1500 (body=%v)", gross, net, body["usage"])
+	}
+}
+
+func TestPlansUsageCreditPlanIgnoresPendingUnlimitedPromo(t *testing.T) {
+	_, db := newTestExplorer(t, nil)
+	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Hour).Add(10 * time.Minute)
+	subStart := now.Add(-48 * time.Hour)
+	useAt := now.Add(-24 * time.Hour)
+	day := useAt.Format("2006-01-02")
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := db.ExecContext(ctx, q, args...); err != nil {
+			t.Fatalf("exec: %v\n%s", err, q)
+		}
+	}
+	exec(`INSERT INTO plan_events (account_id, event_type, tier, price_credits, committed_credits, created_at_utc)
+		VALUES ('acct_cu', 'subscribe', 'builder', 19000000, 19000000, ?)`, subStart.Format(time.RFC3339Nano))
+	exec(`INSERT INTO routed_billing_charges (hold_id, request_id, account_id, model, normalized_model, funding, day,
+		prompt_tokens, completion_tokens, cached_prompt_tokens, prompt_rate_per_mtok, prompt_cache_hit_rate_per_mtok,
+		completion_rate_per_mtok, global_multiplier_ppm, gross_credits, operator_credits, settle_reason, charged_at, unlimited_applied)
+		VALUES
+		('h_pay', 'r_pay', 'acct_cu', 'm', 'm/a', 'prepaid', ?, 10, 5, 0, 1000000, 0, 2000000, 1000000, 1000, 1000, 'ok', ?, 0),
+		('h_unl', 'r_unl', 'acct_cu', 'm', 'm/a', 'prepaid', ?, 10, 5, 0, 1000000, 0, 2000000, 1000000, 500, 500, 'ok', ?, 1)`,
+		day, useAt.Format(time.RFC3339Nano), day, useAt.Format(time.RFC3339Nano))
+	exec(`INSERT INTO promo_credit_charges (account_id, request_id, source_type, gross_credits, promo_credits, usdc_credits, created_at_utc)
+		VALUES ('acct_cu', 'r_unl', 'routed', 500, 500, 0, ?)`, useAt.Format(time.RFC3339Nano))
+
+	got, err := (Store{}).PlansUsage(ctx, db, now)
+	if err != nil {
+		t.Fatalf("PlansUsage: %v", err)
+	}
+	usage := got["usage"].([]map[string]any)
+	if len(usage) != 1 || usage[0]["gross_credits"] != int64(1000) || usage[0]["net_cash_credits"] != int64(1000) {
+		t.Fatalf("credit plan usage should ignore unlimited_applied=1 pending promo: %+v", usage)
+	}
+}
+
+func TestAppendPlanUsageWindowLeapDayAndYearRollover(t *testing.T) {
+	start := time.Date(2024, 2, 28, 23, 15, 0, 0, time.UTC)
+	end := time.Date(2024, 3, 1, 0, 45, 0, 0, time.UTC)
+	var daily, hourly []planUsageRange
+	var raw []planUsageRawRange
+	appendPlanUsageWindow(&daily, &hourly, &raw, 1, "acct", 0, start, end, false)
+	if len(daily) != 1 || daily[0].Lo != "2024-02-29" || daily[0].Hi != "2024-03-01" {
+		t.Fatalf("expected leap day 2024-02-29 in daily range, got %+v", daily)
+	}
+	yStart := time.Date(2026, 12, 31, 23, 10, 0, 0, time.UTC)
+	yEnd := time.Date(2027, 1, 2, 0, 20, 0, 0, time.UTC)
+	daily, hourly, raw = nil, nil, nil
+	appendPlanUsageWindow(&daily, &hourly, &raw, 1, "acct", 0, yStart, yEnd, false)
+	if len(daily) != 1 || daily[0].Lo != "2027-01-01" || daily[0].Hi != "2027-01-02" {
+		t.Fatalf("expected year rollover 2027-01-01 in daily range, got %+v", daily)
 	}
 }
 

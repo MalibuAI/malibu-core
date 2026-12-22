@@ -124,15 +124,15 @@ func TestRoutedChargeRollupsCloseRoutedHoldZeroPendingAndParity(t *testing.T) {
 	h.exec(`INSERT INTO prepaid_balances (account_id, paid_credits, spent_credits) VALUES ('acct_rcr', 50000000, 0)`)
 	h.exec(`INSERT INTO promo_credit_balances (account_id, granted_credits, spent_credits) VALUES ('acct_rcr', 300, 0)`)
 
-	admitAndClose := func(reqID string, promptTok, compTok int64, at time.Time) {
+	admitAndClose := func(reqID, normModel, funding string, promptTok, compTok int64, at time.Time) {
 		t.Helper()
 		maxPrompt := promptTok
 		if maxPrompt <= 0 {
 			maxPrompt = 100
 		}
 		hold, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
-			RequestID: reqID, AccountID: "acct_rcr", Model: "m-raw", NormalizedModel: "m/norm",
-			Funding: RoutedFundingPrepaid, Day: at.Format("2006-01-02"),
+			RequestID: reqID, AccountID: "acct_rcr", Model: "m-raw", NormalizedModel: normModel,
+			Funding: funding, Day: at.Format("2006-01-02"),
 			MaxPromptTokens: maxPrompt, MaxOutputTokens: compTok,
 			PromptRatePerMtok: 1_000_000, CompletionRateMtok: 2_000_000, GlobalMultiplierPPM: 1_000_000, Now: at,
 		})
@@ -148,13 +148,15 @@ func TestRoutedChargeRollupsCloseRoutedHoldZeroPendingAndParity(t *testing.T) {
 	}
 
 	// 1. 100% promo (200 credits from 300 promo balance; 100 promo left).
-	admitAndClose("req_full", 200, 0, now)
+	admitAndClose("req_full", "m/norm", RoutedFundingPrepaid, 200, 0, now)
 	// 2. Partial promo (100 promo + 400 cash = 500 credits).
-	admitAndClose("req_part", 500, 0, now.Add(time.Minute))
+	admitAndClose("req_part", "m/norm", RoutedFundingPrepaid, 500, 0, now.Add(time.Minute))
 	// 3. Pure cash (300 credits, no promo).
-	admitAndClose("req_cash", 300, 0, now.Add(2*time.Hour))
+	admitAndClose("req_cash", "m/norm", RoutedFundingPrepaid, 300, 0, now.Add(2*time.Hour))
 	// 4. Zero-cost prepaid charge.
-	admitAndClose("req_zero", 0, 0, now.Add(2*time.Hour+time.Minute))
+	admitAndClose("req_zero", "m/norm", RoutedFundingPrepaid, 0, 0, now.Add(2*time.Hour+time.Minute))
+	// 5. Allowance-funded charge (seeded via direct settle helper).
+	h.settleDirect("routed_billing_charges", "routed", "acct_rcr", "req_allow", RoutedFundingAllowance, 200, 0, now.Add(2*time.Hour+2*time.Minute))
 
 	var pending int
 	if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM routed_charge_promo_pending`).Scan(&pending); err != nil {
@@ -170,92 +172,155 @@ func TestRoutedChargeRollupsCloseRoutedHoldZeroPendingAndParity(t *testing.T) {
 		t.Fatalf("second ensureRoutedChargeRollups: %v", err)
 	}
 	assertRollupMatchesExpected(t, store.db)
+
+	// Direct check on non-prepaid applyRoutedChargePromoRollupTx is a no-op.
+	if err := store.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		return applyRoutedChargePromoRollupTx(ctx, conn, now.Format(time.RFC3339Nano), "acct_rcr", "", "m-raw", RoutedFundingAllowance, 0, 0, false, 100, 100)
+	}); err != nil {
+		t.Fatalf("non-prepaid apply: %v", err)
+	}
+
+	// promoPreexisted sets force_rebuild = 1 instead of silently drifting.
+	if err := store.withImmediateTx(ctx, func(conn *sql.Conn) error {
+		return applyRoutedChargePromoRollupTx(ctx, conn, now.Format(time.RFC3339Nano), "acct_rcr", "m/norm", "m-raw", RoutedFundingPrepaid, 0, 1, true, 100, 50)
+	}); err != nil {
+		t.Fatalf("preexisted apply: %v", err)
+	}
+	force, err := getRCRMetaTx(ctx, store.db, "force_rebuild")
+	if err != nil || force != 1 {
+		t.Fatalf("force_rebuild=%d err=%v want 1", force, err)
+	}
 }
 
-func TestRoutedChargeRollupsPendingDrainRebuildAndMutationGuards(t *testing.T) {
+func TestRoutedChargeRollupsChunkedBackfillConcurrentWriteAndPendingDrain(t *testing.T) {
 	h := newRCRTestHarness(t)
 	ctx := context.Background()
-	stamp := "2026-12-20T10:05:00.123Z"
+	stamp := time.Now().UTC().Add(-2 * time.Hour).Format(time.RFC3339Nano)
+	day := stamp[:10]
 
-	// Raw SQL inserts mimic old binary / test fixtures.
+	oldCB, oldPB, oldDB := rcrBackfillChargeBatch, rcrBackfillPromoBatch, rcrPendingDrainBatch
+	rcrBackfillChargeBatch, rcrBackfillPromoBatch, rcrPendingDrainBatch = 2, 2, 1
+	t.Cleanup(func() {
+		rcrBackfillChargeBatch, rcrBackfillPromoBatch, rcrPendingDrainBatch = oldCB, oldPB, oldDB
+	})
+
+	// Drop triggers to simulate pre-rollup rows, including a row whose promo_credits
+	// exceeds r.gross_credits so Phase B's MIN(promo, gross) clamp is proven.
+	for _, tr := range routedChargeRollupTriggers() {
+		h.exec(`DROP TRIGGER IF EXISTS ` + tr.name)
+	}
 	h.exec(`INSERT INTO routed_billing_charges (hold_id, request_id, account_id, model, normalized_model, funding, day,
 		prompt_tokens, completion_tokens, cached_prompt_tokens, prompt_rate_per_mtok, prompt_cache_hit_rate_per_mtok,
 		completion_rate_per_mtok, global_multiplier_ppm, gross_credits, operator_credits, settle_reason, charged_at, unlimited_applied)
 		VALUES
-		('h1', 'r1', 'acct_a', 'raw-m', '', 'prepaid', '2026-12-20', 100, 50, 20, 1000000, 0, 2000000, 1000000, 1000, 1000, 'ok', ?, 0),
-		('h2', 'r2', 'acct_a', 'raw-m', 'norm/m', 'prepaid', '2026-12-20', 200, 100, 0, 1000000, 0, 2000000, 1000000, 600, 600, 'ok', ?, 0),
-		('h3', 'r3', 'acct_a', 'raw-m', 'norm/m', 'allowance', '2026-12-20', 50, 10, 0, 1000000, 0, 2000000, 1000000, 999, 999, 'ok', ?, 0)`,
-		stamp, stamp, stamp)
+		('h1', 'r1', 'acct_a', 'raw-m', '', 'prepaid', ?, 100, 50, 20, 1000000, 0, 2000000, 1000000, 1000, 1000, 'ok', ?, 0),
+		('h2', 'r2', 'acct_a', 'raw-m', 'norm/m', 'prepaid', ?, 200, 100, 0, 1000000, 0, 2000000, 1000000, 600, 600, 'ok', ?, 0),
+		('h3', 'r3', 'acct_a', 'raw-m', 'norm/m', 'allowance', ?, 50, 10, 0, 1000000, 0, 2000000, 1000000, 999, 999, 'ok', ?, 0),
+		('h4', 'r4', 'acct_b', 'm', 'm', 'prepaid', ?, 10, 5, 0, 1000000, 0, 2000000, 1000000, 400, 400, 'ok', ?, 0),
+		('h5', 'r5', 'acct_b', 'm', 'm', 'prepaid', ?, 20, 10, 0, 1000000, 0, 2000000, 1000000, 0, 0, 'ok', ?, 1)`,
+		day, stamp, day, stamp, day, stamp, day, stamp, day, stamp)
 	h.exec(`INSERT INTO promo_credit_charges (account_id, request_id, source_type, gross_credits, promo_credits, usdc_credits, created_at_utc) VALUES
 		('acct_a', 'r1', 'routed', 1000, 1000, 0, ?),
-		('acct_a', 'r2', 'routed', 600, 200, 400, ?)`, stamp, stamp)
+		('acct_a', 'r2', 'routed', 600, 200, 400, ?),
+		('acct_b', 'r4', 'routed', 900, 900, 0, ?)`, stamp, stamp, stamp)
 
-	var pending int
-	if err := h.store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM routed_charge_promo_pending`).Scan(&pending); err != nil {
-		t.Fatal(err)
-	}
-	if pending != 2 {
-		t.Fatalf("pending=%d want 2 before drain", pending)
-	}
+	// Reinstall triggers via ensureRoutedChargeRollups: O(1) reset leaves backfill_complete = 0.
 	if err := h.store.ensureRoutedChargeRollups(ctx); err != nil {
-		t.Fatalf("drain: %v", err)
+		t.Fatalf("reset: %v", err)
 	}
-	if err := h.store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM routed_charge_promo_pending`).Scan(&pending); err != nil {
-		t.Fatal(err)
+	if complete, err := getRCRMetaTx(ctx, h.store.db, "backfill_complete"); err != nil || complete != 0 {
+		t.Fatalf("backfill_complete=%d err=%v want 0 before stepping", complete, err)
 	}
-	if pending != 0 {
-		t.Fatalf("pending=%d want 0 after drain", pending)
+
+	// Step once (first 2 charges), insert a live charge mid-backfill, then finish.
+	more, err := h.store.BackfillRoutedChargeRollupsStep(ctx)
+	if err != nil || !more {
+		t.Fatalf("first step more=%t err=%v want true/nil", more, err)
+	}
+	h.exec(`INSERT INTO routed_billing_charges (hold_id, request_id, account_id, model, normalized_model, funding, day,
+		prompt_tokens, completion_tokens, cached_prompt_tokens, prompt_rate_per_mtok, prompt_cache_hit_rate_per_mtok,
+		completion_rate_per_mtok, global_multiplier_ppm, gross_credits, operator_credits, settle_reason, charged_at, unlimited_applied)
+		VALUES ('h6', 'r6', 'acct_c', 'm', 'm', 'prepaid', ?, 30, 10, 0, 1000000, 0, 2000000, 1000000, 500, 500, 'ok', ?, 0)`,
+		day, stamp)
+	h.exec(`INSERT INTO promo_credit_charges (account_id, request_id, source_type, gross_credits, promo_credits, usdc_credits, created_at_utc)
+		VALUES ('acct_c', 'r6', 'routed', 500, 150, 350, ?)`, stamp)
+
+	if err := h.store.BackfillRoutedChargeRollupsSync(ctx); err != nil {
+		t.Fatalf("BackfillRoutedChargeRollupsSync: %v", err)
 	}
 	assertRollupMatchesExpected(t, h.store.db)
 
-	// UPDATE promo_credit_charges (partial -> full -> lowered) updates pending and drains cleanly.
+	drift, err := h.store.CheckRoutedChargeRollups(ctx)
+	if err != nil {
+		t.Fatalf("CheckRoutedChargeRollups: %v", err)
+	}
+	if drift.MissingTriggers != 0 || drift.ForceRebuild || !drift.BackfillComplete || drift.PendingRows != 0 || drift.DriftedDays != 0 {
+		t.Fatalf("unexpected drift after backfill: %+v", drift)
+	}
+
+	// Updating promo_credits triggers pending drain (bounded batch of 1).
 	h.exec(`UPDATE promo_credit_charges SET promo_credits = 600, usdc_credits = 0 WHERE account_id = 'acct_a' AND request_id = 'r2'`)
 	h.exec(`UPDATE promo_credit_charges SET promo_credits = 150, usdc_credits = 450 WHERE account_id = 'acct_a' AND request_id = 'r2'`)
-	if err := h.store.ensureRoutedChargeRollups(ctx); err != nil {
+	if err := h.store.BackfillRoutedChargeRollupsSync(ctx); err != nil {
 		t.Fatalf("drain after update: %v", err)
 	}
 	assertRollupMatchesExpected(t, h.store.db)
 
-	// Trigger DROP + rebuild recovers exact state (and also tests Pass 2 caps promo <= gross via MIN).
-	h.exec(`DROP TRIGGER rcr1_rbc_ins`)
-	h.exec(`INSERT INTO routed_billing_charges (hold_id, request_id, account_id, model, normalized_model, funding, day,
-		prompt_tokens, completion_tokens, cached_prompt_tokens, prompt_rate_per_mtok, prompt_cache_hit_rate_per_mtok,
-		completion_rate_per_mtok, global_multiplier_ppm, gross_credits, operator_credits, settle_reason, charged_at, unlimited_applied)
-		VALUES ('h4', 'r4', 'acct_b', 'm', 'm', 'prepaid', '2026-12-20', 10, 5, 0, 1000000, 0, 2000000, 1000000, 400, 400, 'ok', ?, 0)`, stamp)
-	if err := h.store.ensureRoutedChargeRollups(ctx); err != nil {
-		t.Fatalf("rebuild after missing trigger: %v", err)
+	// Anomalous pending row (p.gross_credits != r.gross_credits) flags force_rebuild = 1 and rebuilds cleanly.
+	h.exec(`UPDATE promo_credit_charges SET gross_credits = 950, promo_credits = 500, usdc_credits = 450 WHERE account_id = 'acct_b' AND request_id = 'r4'`)
+	if err := h.store.BackfillRoutedChargeRollupsSync(ctx); err != nil {
+		t.Fatalf("drain + rebuild after anomaly: %v", err)
 	}
 	assertRollupMatchesExpected(t, h.store.db)
 
-	// promo_credit_charges key change sets force_rebuild = 1 and rebuilds cleanly.
-	h.exec(`UPDATE promo_credit_charges SET account_id = 'acct_a', request_id = 'r2' WHERE account_id = 'acct_a' AND request_id = 'r2'`)
-	h.exec(`UPDATE promo_credit_charges SET request_id = 'r4', account_id = 'acct_b' WHERE account_id = 'acct_a' AND request_id = 'r2'`)
-	h.exec(`UPDATE promo_credit_charges SET gross_credits = 400, promo_credits = 100, usdc_credits = 300 WHERE account_id = 'acct_b' AND request_id = 'r4'`)
-	var force int
-	if err := h.store.db.QueryRowContext(ctx, `SELECT COALESCE((SELECT value FROM routed_charge_rollup_meta WHERE name = 'force_rebuild'), 0)`).Scan(&force); err != nil {
-		t.Fatal(err)
-	}
-	if force != 1 {
-		t.Fatalf("force_rebuild=%d want 1 after key mutation", force)
-	}
-	if err := h.store.ensureRoutedChargeRollups(ctx); err != nil {
-		t.Fatalf("force rebuild: %v", err)
+	// rcr1_rbc_upd (non-key token update) updates rollups in place without force_rebuild.
+	h.exec(`DROP TRIGGER routed_billing_charges_no_update`)
+	h.exec(`UPDATE routed_billing_charges SET prompt_tokens = 250 WHERE request_id = 'r2'`)
+	if force, err := getRCRMetaTx(ctx, h.store.db, "force_rebuild"); err != nil || force != 0 {
+		t.Fatalf("non-key token update should not set force_rebuild: %d %v", force, err)
 	}
 	assertRollupMatchesExpected(t, h.store.db)
 
-	// Deleting a routed promo row (with guard dropped) sets force_rebuild = 1 and rebuilds cleanly.
+	// rcr1_rbc_upd_key (gross_credits change) sets force_rebuild = 1.
+	h.exec(`UPDATE routed_billing_charges SET gross_credits = 700, operator_credits = 700 WHERE request_id = 'r2'`)
+	if force, err := getRCRMetaTx(ctx, h.store.db, "force_rebuild"); err != nil || force != 1 {
+		t.Fatalf("gross_credits update should set force_rebuild: %d %v", force, err)
+	}
+	if err := h.store.BackfillRoutedChargeRollupsSync(ctx); err != nil {
+		t.Fatalf("rebuild after gross update: %v", err)
+	}
+	assertRollupMatchesExpected(t, h.store.db)
+
+	// rcr1_rbc_del of a prepaid charge with gross > 0 sets force_rebuild = 1.
+	h.exec(`DROP TRIGGER routed_billing_charges_no_delete`)
+	h.exec(`DELETE FROM routed_billing_charges WHERE request_id = 'r6'`)
+	if force, err := getRCRMetaTx(ctx, h.store.db, "force_rebuild"); err != nil || force != 1 {
+		t.Fatalf("delete prepaid charge should set force_rebuild: %d %v", force, err)
+	}
+	if err := h.store.BackfillRoutedChargeRollupsSync(ctx); err != nil {
+		t.Fatalf("rebuild after charge delete: %v", err)
+	}
+	assertRollupMatchesExpected(t, h.store.db)
+
+	// rcr1_pcc_del fires even after promo_credits was lowered to 0.
+	h.exec(`UPDATE promo_credit_charges SET promo_credits = 0, usdc_credits = 600 WHERE account_id = 'acct_a' AND request_id = 'r2'`)
 	h.exec(`DROP TRIGGER plt1_pcc_del_guard`)
-	h.exec(`DELETE FROM promo_credit_charges WHERE account_id = 'acct_b' AND request_id = 'r4'`)
-	if err := h.store.db.QueryRowContext(ctx, `SELECT COALESCE((SELECT value FROM routed_charge_rollup_meta WHERE name = 'force_rebuild'), 0)`).Scan(&force); err != nil {
-		t.Fatal(err)
+	h.exec(`DELETE FROM promo_credit_charges WHERE account_id = 'acct_a' AND request_id = 'r2'`)
+	if force, err := getRCRMetaTx(ctx, h.store.db, "force_rebuild"); err != nil || force != 1 {
+		t.Fatalf("delete zero-promo routed row should set force_rebuild: %d %v", force, err)
 	}
-	if force != 1 {
-		t.Fatalf("force_rebuild=%d want 1 after promo delete", force)
-	}
-	if err := h.store.ensureRoutedChargeRollups(ctx); err != nil {
+	if err := h.store.BackfillRoutedChargeRollupsSync(ctx); err != nil {
 		t.Fatalf("rebuild after promo delete: %v", err)
 	}
 	assertRollupMatchesExpected(t, h.store.db)
+
+	// Retention pruning deletes only hourly rows strictly older than cutoff.
+	h.exec(`INSERT INTO routed_charge_hourly_rollup (hour_utc, account_id, model, funding, unlimited_applied, requests)
+		VALUES ('2025-01-01T00', 'acct_old', 'm', 'prepaid', 0, 1)`)
+	pruned, err := h.store.PruneRoutedChargeHourlyRollupBatch(ctx, "2025-06-01T00")
+	if err != nil || pruned != 1 {
+		t.Fatalf("pruned=%d err=%v want 1", pruned, err)
+	}
 
 	// Overflow guard rejects REAL promotion.
 	if _, err := h.store.db.ExecContext(ctx, `
@@ -286,36 +351,25 @@ func TestRoutedChargeRollupsSourceRenameSafety(t *testing.T) {
 		VALUES ('hr', 'req_r', 'acct_r', 'm', 'm', 'prepaid', '2026-12-20', 10, 5, 0, 1000000, 0, 2000000, 1000000, 500, 500, 'ok', '2026-12-20T10:00:00Z', 0)`)
 	h.exec(`ALTER TABLE promo_credit_charges_hidden RENAME TO promo_credit_charges`)
 
-	if err := h.store.ensureRoutedChargeRollups(context.Background()); err != nil {
+	if err := h.store.BackfillRoutedChargeRollupsSync(context.Background()); err != nil {
 		t.Fatalf("drain after renames: %v", err)
 	}
 	assertRollupMatchesExpected(t, h.store.db)
 }
 
-func TestRoutedChargeRollupBackfillPromoPassDrivesFromPromoTable(t *testing.T) {
+func TestEnsureRoutedChargeRollupIndexesIdempotent(t *testing.T) {
 	h := newRCRTestHarness(t)
-	rows, err := h.store.db.Query(`EXPLAIN QUERY PLAN
-		SELECT substr(r.charged_at, 1, 13), r.account_id
-		  FROM promo_credit_charges p
-		 CROSS JOIN routed_billing_charges r
-		 WHERE p.source_type = 'routed' AND p.promo_credits > 0
-		   AND r.account_id = p.account_id AND r.request_id = p.request_id
-		   AND r.funding = 'prepaid'`)
-	if err != nil {
-		t.Fatal(err)
+	ctx := context.Background()
+	if err := EnsureRoutedChargeRollupIndexes(ctx, h.store.db); err != nil {
+		t.Fatalf("first EnsureRoutedChargeRollupIndexes: %v", err)
 	}
-	defer rows.Close()
-	var lines []string
-	for rows.Next() {
-		var id, parent, notused int
-		var detail string
-		if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
-			t.Fatal(err)
+	if err := EnsureRoutedChargeRollupIndexes(ctx, h.store.db); err != nil {
+		t.Fatalf("second EnsureRoutedChargeRollupIndexes: %v", err)
+	}
+	for _, idx := range []string{"idx_routed_charges_account_charged_at", "idx_media_charges_charged_at"} {
+		var n int
+		if err := h.store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name=?`, idx).Scan(&n); err != nil || n != 1 {
+			t.Fatalf("expected index %s present (n=%d err=%v)", idx, n, err)
 		}
-		lines = append(lines, detail)
-	}
-	plan := strings.Join(lines, "\n")
-	if !strings.Contains(plan, "SEARCH r USING INDEX") || strings.Contains(plan, "SCAN r") {
-		t.Fatalf("promo backfill pass must seek routed_billing_charges by index:\n%s", plan)
 	}
 }

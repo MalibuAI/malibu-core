@@ -218,3 +218,43 @@ func TestMigrateIndexesCheckHonorsConfigOverlay(t *testing.T) {
 		t.Fatalf("base db was touched despite overlay storage.db_path: stat err=%v", err)
 	}
 }
+
+func TestMigrateIndexesBuildsRoutedChargeRollupIndexes(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "coordinator.db")
+	configPath := filepath.Join(dir, "coordinator.yaml")
+
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open seed db: %v", err)
+	}
+	for _, ddl := range []string{
+		`CREATE TABLE request_log (id INTEGER PRIMARY KEY AUTOINCREMENT, ts_utc TEXT NOT NULL, request_id TEXT NOT NULL, external_request_id TEXT, account_id TEXT, model TEXT NOT NULL)`,
+		`CREATE TABLE routed_billing_charges (charge_id INTEGER PRIMARY KEY AUTOINCREMENT, account_id TEXT NOT NULL, charged_at TEXT NOT NULL)`,
+		`CREATE TABLE media_billing_charges (charge_id INTEGER PRIMARY KEY AUTOINCREMENT, charged_at TEXT NOT NULL)`,
+	} {
+		if _, err := db.ExecContext(context.Background(), ddl); err != nil {
+			t.Fatalf("seed schema: %v", err)
+		}
+	}
+	_ = db.Close()
+
+	if err := os.WriteFile(configPath, []byte("auth:\n  operator_key: 0123456789abcdefABCDEFghijklmnop\n  gateway_service_token: fedcba9876543210PONMLKJIHGFEDCBA\nstorage:\n  db_path: "+dbPath+"\n"), 0o644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	var stdout, stderr bytes.Buffer
+	if rc := runMigrateIndexesIO([]string{"--config", configPath}, &stdout, &stderr); rc != 0 {
+		t.Fatalf("rc=%d stderr=%s", rc, stderr.String())
+	}
+	db, err = sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("reopen db: %v", err)
+	}
+	defer db.Close()
+	for _, idx := range []string{"idx_routed_charges_account_charged_at", "idx_media_charges_charged_at"} {
+		var n int
+		if err := db.QueryRowContext(context.Background(), `SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name=?`, idx).Scan(&n); err != nil || n != 1 {
+			t.Fatalf("expected index %s present (n=%d err=%v)", idx, n, err)
+		}
+	}
+}

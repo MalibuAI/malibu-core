@@ -1364,7 +1364,12 @@ Usage (`usage`):
   boundary days from `routed_charge_hourly_rollup` (`idx_rchr_account_hour`),
   any undrained `routed_charge_promo_pending` deltas, and at most partial
   boundary hours from `routed_billing_charges` via
-  `idx_routed_charges_account_charged_at`.
+  `idx_routed_charges_account_charged_at` (built out-of-band via
+  `coordinator migrate-indexes`).
+- While `routed_charge_rollup_meta.backfill_complete != 1` or
+  `force_rebuild != 0`, both §5.15 and §5.16 MUST fail closed with HTTP `503`
+  (`rollup_not_ready`, `Retry-After: 5`, `retryable: true`) rather than serving
+  incomplete or stale aggregates.
 Response schema:
 ```json
 {

@@ -752,15 +752,31 @@ func TestSalesDailySpendNetOfPromoAcrossMultiDayWindow(t *testing.T) {
 		}
 	}
 
-	// Verify routed_billing_charges uses idx_routed_charges_charged_at (no full table scan).
+	// Verify the legacy raw-table index still exists and the rollup path uses
+	// routed_charge_daily_rollup PK without scanning routed_billing_charges.
 	rows, err := db.QueryContext(ctx, `EXPLAIN QUERY PLAN
-		SELECT substr(r.charged_at, 1, 10) AS day,
-		       MAX(r.gross_credits - COALESCE(p.promo_credits, 0), 0) AS credits,
-		       r.account_id
-		FROM routed_billing_charges r
-		LEFT JOIN promo_credit_charges p
-		  ON p.account_id = r.account_id AND p.request_id = r.request_id AND p.source_type = 'routed'
-		WHERE r.funding = 'prepaid' AND r.charged_at >= ?`, d10)
+		SELECT day_utc AS day, account_id,
+		       SUM(net_pos) AS reqs,
+		       MAX(SUM(net_credits), 0) AS credits
+		FROM (
+			SELECT day_utc, account_id,
+			       prepaid_gross_positive_requests - prepaid_fully_promo_requests AS net_pos,
+			       prepaid_gross_credits - prepaid_promo_credits AS net_credits
+			FROM routed_charge_daily_rollup
+			WHERE day_utc >= ? AND funding = 'prepaid'
+			  AND (prepaid_gross_credits > 0 OR prepaid_promo_credits > 0)
+			UNION ALL
+			SELECT substr(r.charged_at, 1, 10) AS day_utc,
+			       r.account_id,
+			       -pd.delta_full AS net_pos,
+			       -pd.delta_promo AS net_credits
+			FROM routed_charge_promo_pending pd
+			JOIN promo_credit_charges p ON p.id = pd.promo_id
+			JOIN routed_billing_charges r ON r.account_id = p.account_id AND r.request_id = p.request_id
+			WHERE r.funding = 'prepaid' AND substr(r.charged_at, 1, 10) >= ?
+		)
+		GROUP BY 1, 2
+		HAVING SUM(net_credits) > 0`, d10, d10)
 	if err != nil {
 		t.Fatalf("explain: %v", err)
 	}
@@ -775,8 +791,11 @@ func TestSalesDailySpendNetOfPromoAcrossMultiDayWindow(t *testing.T) {
 		planLines = append(planLines, detail)
 	}
 	plan := strings.Join(planLines, "\n")
-	if !strings.Contains(plan, "idx_routed_charges_charged_at") {
-		t.Fatalf("daily_spend routed branch did not use idx_routed_charges_charged_at:\n%s", plan)
+	if !strings.Contains(plan, "SEARCH routed_charge_daily_rollup USING PRIMARY KEY (day_utc>?)") {
+		t.Fatalf("daily_spend routed branch did not seek routed_charge_daily_rollup PK:\n%s", plan)
+	}
+	if strings.Contains(plan, "SCAN r ") || strings.Contains(plan, "SCAN routed_billing_charges") {
+		t.Fatalf("daily_spend routed branch scanned routed_billing_charges:\n%s", plan)
 	}
 }
 
@@ -954,9 +973,17 @@ func TestSalesSpendQueryUsesRollupsAndScaleLatency(t *testing.T) {
 			VALUES (?, 'unlimited', 'subscribe', 'model/0', 25000000, ?, ?, ?)`,
 			acct, subStart.UnixMilli(), subEnd.UnixMilli(), subStart.Format(time.RFC3339Nano))
 	}
-	// Rebuild rollups via billing.NewStore (triggers were dropped above).
-	if _, err := billing.NewStore(db); err != nil {
+	// Reset triggers via billing.NewStore (O(1)) and finish background backfill.
+	bStore, err := billing.NewStore(db)
+	if err != nil {
 		t.Fatalf("billing.NewStore rebuild: %v", err)
+	}
+	// While backfill_complete = 0, Sales() and PlansUsage() fail closed with ErrRollupNotReady.
+	if _, err := (Store{}).Sales(ctx, db, salesParams{days: 35, spendHours: 168, now: now}); err != ErrRollupNotReady {
+		t.Fatalf("expected ErrRollupNotReady during backfill, got %v", err)
+	}
+	if err := bStore.BackfillRoutedChargeRollupsSync(ctx); err != nil {
+		t.Fatalf("BackfillRoutedChargeRollupsSync: %v", err)
 	}
 
 	params := salesParams{days: 35, spendHours: 168, includeGateway: false, now: now}
@@ -981,7 +1008,34 @@ func TestSalesSpendQueryUsesRollupsAndScaleLatency(t *testing.T) {
 	}
 	t.Logf("25k routed rows: Sales=%s PlansUsage=%s", salesDur.Round(time.Microsecond), plansDur.Round(time.Microsecond))
 
-	// Differential parity check for daily_spend against legacy raw-table query.
+	// Differential parity check for both hourly_spend and daily_spend against legacy SQL.
+	legacyHourly, err := queryMaps(ctx, db, `
+		SELECT substr(r.charged_at, 1, 13) AS hour,
+		       COALESCE(NULLIF(r.normalized_model, ''), r.model) AS model,
+		       COUNT(*) AS requests,
+		       SUM(MAX(r.gross_credits - COALESCE(p.promo_credits, 0), 0)) AS credits,
+		       COUNT(DISTINCT r.account_id) AS accounts
+		FROM routed_billing_charges r
+		LEFT JOIN promo_credit_charges p
+		  ON p.account_id = r.account_id AND p.request_id = r.request_id AND p.source_type = 'routed'
+		WHERE r.funding = 'prepaid' AND r.charged_at >= ?
+		  AND MAX(r.gross_credits - COALESCE(p.promo_credits, 0), 0) > 0
+		GROUP BY 1, 2 ORDER BY 1, 2`, sinceHour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotHourly := salesBody["hourly_spend"].([]map[string]any)
+	if len(gotHourly) != len(legacyHourly) {
+		t.Fatalf("hourly_spend len=%d want %d", len(gotHourly), len(legacyHourly))
+	}
+	for i := range legacyHourly {
+		for _, k := range []string{"hour", "model", "requests", "credits", "accounts"} {
+			if gotHourly[i][k] != legacyHourly[i][k] {
+				t.Fatalf("hourly_spend[%d].%s=%v want %v", i, k, gotHourly[i][k], legacyHourly[i][k])
+			}
+		}
+	}
+
 	legacyDaily, err := queryMaps(ctx, db, `
 		SELECT substr(r.charged_at, 1, 10) AS day,
 		       COUNT(*) AS requests,
@@ -1009,5 +1063,69 @@ func TestSalesSpendQueryUsesRollupsAndScaleLatency(t *testing.T) {
 	}
 	if len(plansBody["usage"].([]map[string]any)) == 0 {
 		t.Fatalf("expected non-empty PlansUsage usage rows")
+	}
+}
+
+func TestSalesAndPlansUsageReturn503WhenRollupNotReady(t *testing.T) {
+	h, db := newTestExplorer(t, nil)
+	if _, err := db.Exec(`INSERT INTO routed_charge_rollup_meta (name, value) VALUES ('force_rebuild', 1) ON CONFLICT(name) DO UPDATE SET value = 1`); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"/admin/explorer/sales?days=7", "/admin/explorer/plans-usage"} {
+		resp := requestExplorer(t, h, http.MethodGet, path, "operator-key")
+		if resp.Code != http.StatusServiceUnavailable {
+			t.Fatalf("%s status=%d body=%s want 503", path, resp.Code, resp.Body.String())
+		}
+		if resp.Header().Get("Retry-After") != "5" {
+			t.Fatalf("%s missing Retry-After: 5 header", path)
+		}
+	}
+}
+
+func TestSalesPendingPromoExcludesAccountAndNegativeUpdateReincludes(t *testing.T) {
+	h, db := newTestExplorer(t, nil)
+	now := time.Now().UTC().Truncate(time.Hour).Add(10 * time.Minute)
+	stamp := now.Format(time.RFC3339Nano)
+	day := now.Format("2006-01-02")
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := db.Exec(q, args...); err != nil {
+			t.Fatalf("exec: %v\n%s", err, q)
+		}
+	}
+	// acct_excl has a pending promo row; acct_reinc starts 100% promo then lowered to partial.
+	exec(`INSERT INTO routed_billing_charges (hold_id, request_id, account_id, model, normalized_model, funding, day,
+		prompt_tokens, completion_tokens, cached_prompt_tokens, prompt_rate_per_mtok, prompt_cache_hit_rate_per_mtok,
+		completion_rate_per_mtok, global_multiplier_ppm, gross_credits, operator_credits, settle_reason, charged_at, unlimited_applied)
+		VALUES
+		('he', 're', 'acct_excl', 'm', 'm/a', 'prepaid', ?, 10, 5, 0, 1000000, 0, 2000000, 1000000, 1000, 1000, 'ok', ?, 0),
+		('hr', 'rr', 'acct_reinc', 'm', 'm/a', 'prepaid', ?, 10, 5, 0, 1000000, 0, 2000000, 1000000, 1000, 1000, 'ok', ?, 0)`,
+		day, stamp, day, stamp)
+	exec(`INSERT INTO promo_credit_charges (account_id, request_id, source_type, gross_credits, promo_credits, usdc_credits, created_at_utc) VALUES
+		('acct_excl', 're', 'routed', 1000, 400, 600, ?),
+		('acct_reinc', 'rr', 'routed', 1000, 1000, 0, ?)`, stamp, stamp)
+
+	bStore, err := billing.NewStore(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := bStore.BackfillRoutedChargeRollupsSync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	// Lower promo on acct_reinc via raw SQL (leaves negative delta in pending).
+	exec(`UPDATE promo_credit_charges SET promo_credits = 250, usdc_credits = 750 WHERE account_id = 'acct_reinc' AND request_id = 'rr'`)
+
+	resp := requestExplorer(t, h, http.MethodGet, "/admin/explorer/sales?days=7&spend_hours=24&exclude_account=acct_excl", "operator-key")
+	if resp.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", resp.Code, resp.Body.String())
+	}
+	body := decodeObject(t, resp)
+	hs := body["hourly_spend"].([]any)
+	if len(hs) != 1 {
+		t.Fatalf("hourly_spend=%v want 1 row for acct_reinc", hs)
+	}
+	row := hs[0].(map[string]any)
+	if row["requests"] != float64(1) || row["credits"] != float64(750) || row["accounts"] != float64(1) {
+		t.Fatalf("hourly_spend[0]=%v want requests=1 credits=750 accounts=1", row)
 	}
 }

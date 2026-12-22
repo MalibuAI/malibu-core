@@ -137,12 +137,32 @@ func withArgs(head []any, tail ...any) []any {
 	return append(append([]any{}, head...), tail...)
 }
 
+// ErrRollupNotReady is returned by Sales and PlansUsage while the background
+// routed-charge rollup backfill or a force_rebuild reset is still in progress.
+var ErrRollupNotReady = errors.New("routed charge rollups not ready")
+
+func checkRoutedChargeRollupReady(ctx context.Context, q ReadDB) error {
+	var complete, force int64
+	if err := q.QueryRowContext(ctx, `
+		SELECT COALESCE((SELECT value FROM routed_charge_rollup_meta WHERE name = 'backfill_complete'), 0),
+		       COALESCE((SELECT value FROM routed_charge_rollup_meta WHERE name = 'force_rebuild'), 0)`).Scan(&complete, &force); err != nil {
+		return err
+	}
+	if complete != 1 || force != 0 {
+		return ErrRollupNotReady
+	}
+	return nil
+}
+
 // Sales returns the direct-sales aggregates. prepaid_holds is row-bounded;
 // routed spend reads the trigger-maintained hourly/daily rollups (plus any
 // undrained routed_charge_promo_pending deltas), media uses
 // idx_media_charges_charged_at, and plan_fee_charges uses its per-account
 // indexes; every query is bounded by explorer.query_timeout_ms.
 func (Store) Sales(ctx context.Context, q ReadDB, p salesParams) (map[string]any, error) {
+	if err := checkRoutedChargeRollupReady(ctx, q); err != nil {
+		return nil, err
+	}
 	ex, exArgs := p.exclusion()
 	exPB, _ := p.exclusionCol("pb.account_id")
 	exR, _ := p.exclusionCol("r.account_id")
@@ -303,8 +323,8 @@ func (Store) Sales(ctx context.Context, q ReadDB, p salesParams) (map[string]any
 				       -pd.delta_full AS net_pos,
 				       -pd.delta_promo AS net_credits
 				FROM routed_charge_promo_pending pd
-				JOIN promo_credit_charges p ON p.id = pd.promo_id
-				JOIN routed_billing_charges r ON r.account_id = p.account_id AND r.request_id = p.request_id
+				CROSS JOIN promo_credit_charges p ON p.id = pd.promo_id
+				CROSS JOIN routed_billing_charges r ON r.account_id = p.account_id AND r.request_id = p.request_id
 				WHERE r.funding = 'prepaid' AND substr(r.charged_at, 1, 13) >= ?`+exR+`
 			)
 			GROUP BY 1, 2, 3
@@ -363,8 +383,8 @@ func (Store) Sales(ctx context.Context, q ReadDB, p salesParams) (map[string]any
 				       -pd.delta_full AS net_pos,
 				       -pd.delta_promo AS net_credits
 				FROM routed_charge_promo_pending pd
-				JOIN promo_credit_charges p ON p.id = pd.promo_id
-				JOIN routed_billing_charges r ON r.account_id = p.account_id AND r.request_id = p.request_id
+				CROSS JOIN promo_credit_charges p ON p.id = pd.promo_id
+				CROSS JOIN routed_billing_charges r ON r.account_id = p.account_id AND r.request_id = p.request_id
 				WHERE r.funding = 'prepaid' AND substr(r.charged_at, 1, 10) >= ?`+exR+`
 			)
 			GROUP BY 1, 2

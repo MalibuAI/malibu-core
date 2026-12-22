@@ -1819,13 +1819,14 @@ INSERT INTO routed_billing_charges (
 		var eligibleUSDC int64
 		var overdraftCredits int64
 		if hold.Funding == RoutedFundingPrepaid {
-			var promoCharge int64
-			promoCharge, usdcCharge, err = settlePromoHoldTx(ctx, conn, hold.AccountID, hold.RequestID, "routed", grossCredits, in.Now)
+			var promoCharge, promoID int64
+			var promoPreexisted bool
+			promoCharge, usdcCharge, promoID, promoPreexisted, err = settlePromoHoldWithIDTx(ctx, conn, hold.AccountID, hold.RequestID, "routed", grossCredits, in.Now)
 			if err != nil {
 				return err
 			}
 			if promoCharge > 0 {
-				if err := applyRoutedChargePromoRollupTx(ctx, conn, chargedAt, hold.AccountID, hold.NormalizedModel, hold.Model, hold.Funding, unlimitedAppliedInt, hold.RequestID, grossCredits, promoCharge); err != nil {
+				if err := applyRoutedChargePromoRollupTx(ctx, conn, chargedAt, hold.AccountID, hold.NormalizedModel, hold.Model, hold.Funding, unlimitedAppliedInt, promoID, promoPreexisted, grossCredits, promoCharge); err != nil {
 					return err
 				}
 			}

@@ -20,6 +20,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/augstar/macprovider-coordinator/internal/billing"
 	"github.com/augstar/macprovider-coordinator/internal/config"
 	"github.com/augstar/macprovider-coordinator/internal/requestlog"
 )
@@ -105,6 +106,10 @@ func runMigrateIndexesIO(args []string, stdout, stderr io.Writer) int {
 	started := time.Now()
 	if err := store.MigrateIndexes(ctx); err != nil {
 		fmt.Fprintf(stderr, "MigrateIndexes: %v\n", err)
+		return 1
+	}
+	if err := billing.EnsureRoutedChargeRollupIndexes(ctx, store.DB()); err != nil {
+		fmt.Fprintf(stderr, "EnsureRoutedChargeRollupIndexes: %v\n", err)
 		return 1
 	}
 	fmt.Fprintf(stdout, "migrate-indexes ok (%s)\n", time.Since(started).Round(time.Millisecond))

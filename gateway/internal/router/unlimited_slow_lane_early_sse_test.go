@@ -199,10 +199,10 @@ func TestUnlimitedEarlySSEBoundsAndWaiterCap(t *testing.T) {
 }
 
 // Parity across /v1/chat/completions, /v1/messages, and /v1/responses:
-// - Early HTTP 200 OK + text/event-stream + Cache-Control: no-store +
-//   X-Malibu-Priority: slow + raw `: keepalive\n\n` comments before the first
-//   protocol event.
-// - On /v1/messages, NEVER emits `event: ping` before `message_start`.
+//   - Early HTTP 200 OK + text/event-stream + Cache-Control: no-store +
+//     X-Malibu-Priority: slow + raw `: keepalive\n\n` comments before the first
+//     protocol event.
+//   - On /v1/messages, NEVER emits `event: ping` before `message_start`.
 func TestUnlimitedEarlySSEKeepaliveParityAllSurfaces(t *testing.T) {
 	oldStreamMax := unlimitedPaceStreamMaxWait
 	oldThreshold := unlimitedEarlySSEThreshold

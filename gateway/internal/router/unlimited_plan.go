@@ -355,6 +355,13 @@ func (s *Server) waitUnlimitedPace(r *http.Request, req routedBillingAdmitReques
 	// Wait until this request reaches the head of the per-account FIFO queue.
 	waitedInQueue, turnOK := ticket.waitForTurn(r.Context(), deadline)
 	if !turnOK {
+		// If the hold deadline expired while queued (not client disconnect),
+		// run one final re-admit probe so the client gets a fresh Retry-After /
+		// X-Malibu-Next-Admit-At (or succeeds if capacity just opened).
+		if r.Context().Err() == nil {
+			trace.attempts++
+			resp, admitErr = s.admitRoutedBillingWithBalanceClamp(context.Background(), req)
+		}
 		trace.waited = time.Since(start)
 		return resp, admitErr, trace
 	}

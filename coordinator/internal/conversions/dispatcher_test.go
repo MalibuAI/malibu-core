@@ -358,3 +358,78 @@ func TestBuildMetaPayloadClientIP(t *testing.T) {
 		})
 	}
 }
+
+func TestDispatcherGoogleOAuthFailureCooldownAndCancel(t *testing.T) {
+	var tokenHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/token" {
+			tokenHits.Add(1)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+
+	baseNow := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	store := &fakeOutboxStore{
+		rows: []billing.AdConversionEvent{
+			{ID: 31, Provider: ProviderGoogle, EventName: EventPaid, PayloadJSON: `{}`, Attempts: 0},
+			{ID: 32, Provider: ProviderGoogle, EventName: EventPaid, PayloadJSON: `{}`, Attempts: 0},
+		},
+	}
+	d := NewDispatcher(Config{
+		GoogleAPIBaseURL:     srv.URL,
+		GoogleTokenURL:       srv.URL + "/token",
+		GoogleCustomerID:     "123",
+		GoogleDeveloperToken: "dev",
+		GoogleRefreshToken:   "ref",
+		GoogleClientID:       "cid",
+		GoogleClientSecret:   "csec",
+		GooglePaidActionID:   "1",
+	}, store, zerolog.Nop())
+	d.httpClient = srv.Client()
+	d.now = func() time.Time { return baseNow }
+
+	// Two Google rows in one batch hit /token only once due to cooldown caching.
+	d.DispatchOnce(context.Background())
+	if tokenHits.Load() != 1 {
+		t.Fatalf("expected 1 /token attempt due to failure cooldown, got %d", tokenHits.Load())
+	}
+	if len(store.failed) != 2 || store.failed[0].errMsg != "google_oauth_http_400" || store.failed[1].errMsg != "google_oauth_http_400" {
+		t.Fatalf("expected both rows marked retryable with cached error, got %+v", store.failed)
+	}
+
+	// Cancel during /token refresh releases claim without burning an attempt,
+	// even when the handler returns a non-context error status.
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	slowSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		cancel()
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer slowSrv.Close()
+
+	store2 := &fakeOutboxStore{
+		rows: []billing.AdConversionEvent{
+			{ID: 33, Provider: ProviderGoogle, EventName: EventPaid, PayloadJSON: `{}`, Attempts: 0},
+			{ID: 34, Provider: ProviderGoogle, EventName: EventPaid, PayloadJSON: `{}`, Attempts: 0},
+		},
+	}
+	d2 := NewDispatcher(Config{
+		GoogleAPIBaseURL:     slowSrv.URL,
+		GoogleTokenURL:       slowSrv.URL + "/token",
+		GoogleCustomerID:     "123",
+		GoogleDeveloperToken: "dev",
+		GoogleRefreshToken:   "ref",
+		GoogleClientID:       "cid",
+		GoogleClientSecret:   "csec",
+		GooglePaidActionID:   "1",
+	}, store2, zerolog.Nop())
+	d2.httpClient = slowSrv.Client()
+	d2.now = func() time.Time { return baseNow }
+
+	d2.DispatchOnce(cancelCtx)
+	if len(store2.failed) != 0 || len(store2.released) != 2 {
+		t.Fatalf("expected both rows released on shutdown cancel, failed=%+v released=%v", store2.failed, store2.released)
+	}
+}

@@ -18,8 +18,9 @@ import (
 )
 
 const (
-	maxProviderRespBytes = 256 << 10
-	drainProviderBytes   = 64 << 10
+	maxProviderRespBytes       = 256 << 10
+	drainProviderBytes         = 64 << 10
+	googleOAuthFailureCooldown = 15 * time.Second
 )
 
 // ConversionInput holds the non-PII (hashed email only) fields needed to build
@@ -336,15 +337,31 @@ func (d *Dispatcher) invalidateGoogleToken(badToken string) {
 	d.mu.Unlock()
 }
 
+func (d *Dispatcher) recordGoogleOAuthFailure(errMsg string) error {
+	now := d.now().UTC()
+	d.mu.Lock()
+	d.cachedGoogleErr = errMsg
+	d.cachedGoogleErrUntil = now.Add(googleOAuthFailureCooldown)
+	d.mu.Unlock()
+	d.logger.Error().Str("reason", errMsg).Dur("cooldown", googleOAuthFailureCooldown).Msg("ad conversions: google oauth token refresh failed")
+	return fmt.Errorf("%s", errMsg)
+}
+
 func (d *Dispatcher) googleAccessToken(ctx context.Context) (token string, permanent bool, err error) {
 	if static := strings.TrimSpace(d.cfg.GoogleAccessToken); static != "" {
 		return static, false, nil
 	}
+	now := d.now().UTC()
 	d.mu.Lock()
-	if d.cachedGoogleToken != "" && d.now().UTC().Before(d.cachedGoogleExpiry.Add(-60*time.Second)) {
+	if d.cachedGoogleToken != "" && now.Before(d.cachedGoogleExpiry.Add(-60*time.Second)) {
 		tok := d.cachedGoogleToken
 		d.mu.Unlock()
 		return tok, false, nil
+	}
+	if d.cachedGoogleErr != "" && now.Before(d.cachedGoogleErrUntil) {
+		msg := d.cachedGoogleErr
+		d.mu.Unlock()
+		return "", false, fmt.Errorf("%s", msg)
 	}
 	d.mu.Unlock()
 
@@ -352,11 +369,17 @@ func (d *Dispatcher) googleAccessToken(ctx context.Context) (token string, perma
 	defer d.tokenMu.Unlock()
 
 	// Double-check after acquiring token refresh mutex.
+	now = d.now().UTC()
 	d.mu.Lock()
-	if d.cachedGoogleToken != "" && d.now().UTC().Before(d.cachedGoogleExpiry.Add(-60*time.Second)) {
+	if d.cachedGoogleToken != "" && now.Before(d.cachedGoogleExpiry.Add(-60*time.Second)) {
 		tok := d.cachedGoogleToken
 		d.mu.Unlock()
 		return tok, false, nil
+	}
+	if d.cachedGoogleErr != "" && now.Before(d.cachedGoogleErrUntil) {
+		msg := d.cachedGoogleErr
+		d.mu.Unlock()
+		return "", false, fmt.Errorf("%s", msg)
 	}
 	d.mu.Unlock()
 
@@ -368,7 +391,7 @@ func (d *Dispatcher) googleAccessToken(ctx context.Context) (token string, perma
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, d.cfg.googleTokenURL(), strings.NewReader(form.Encode()))
 	if err != nil {
-		return "", false, fmt.Errorf("google_oauth_invalid_request")
+		return "", false, d.recordGoogleOAuthFailure("google_oauth_invalid_request")
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	resp, err := d.httpClient.Do(req)
@@ -376,7 +399,7 @@ func (d *Dispatcher) googleAccessToken(ctx context.Context) (token string, perma
 		if ctx.Err() != nil {
 			return "", false, ctx.Err()
 		}
-		return "", false, fmt.Errorf("google_oauth_transport_error")
+		return "", false, d.recordGoogleOAuthFailure("google_oauth_transport_error")
 	}
 	defer func() {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, drainProviderBytes))
@@ -387,19 +410,22 @@ func (d *Dispatcher) googleAccessToken(ctx context.Context) (token string, perma
 		if ctx.Err() != nil {
 			return "", false, ctx.Err()
 		}
-		return "", false, fmt.Errorf("google_oauth_read_error")
+		return "", false, d.recordGoogleOAuthFailure("google_oauth_read_error")
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		if ctx.Err() != nil {
+			return "", false, ctx.Err()
+		}
 		// Always retryable so temporary credential rotations never dead-letter
-		// the entire Google outbox queue.
-		return "", false, fmt.Errorf("google_oauth_http_%d", resp.StatusCode)
+		// the entire Google outbox queue; negative cache avoids hammering /token.
+		return "", false, d.recordGoogleOAuthFailure(fmt.Sprintf("google_oauth_http_%d", resp.StatusCode))
 	}
 	var parsed struct {
 		AccessToken string `json:"access_token"`
 		ExpiresIn   int64  `json:"expires_in"`
 	}
 	if err := json.Unmarshal(body, &parsed); err != nil || strings.TrimSpace(parsed.AccessToken) == "" {
-		return "", false, fmt.Errorf("google_oauth_missing_token")
+		return "", false, d.recordGoogleOAuthFailure("google_oauth_missing_token")
 	}
 	ttl := time.Duration(parsed.ExpiresIn) * time.Second
 	if ttl <= 0 {
@@ -409,6 +435,8 @@ func (d *Dispatcher) googleAccessToken(ctx context.Context) (token string, perma
 	d.mu.Lock()
 	d.cachedGoogleToken = parsed.AccessToken
 	d.cachedGoogleExpiry = finishedAt.Add(ttl)
+	d.cachedGoogleErr = ""
+	d.cachedGoogleErrUntil = time.Time{}
 	d.mu.Unlock()
 	return parsed.AccessToken, false, nil
 }

@@ -2,7 +2,6 @@ package conversions
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -33,10 +32,12 @@ type Dispatcher struct {
 	httpClient *http.Client
 	now        func() time.Time
 
-	tokenMu            sync.Mutex
-	mu                 sync.Mutex
-	cachedGoogleToken  string
-	cachedGoogleExpiry time.Time
+	tokenMu              sync.Mutex
+	mu                   sync.Mutex
+	cachedGoogleToken    string
+	cachedGoogleExpiry   time.Time
+	cachedGoogleErr      string
+	cachedGoogleErrUntil time.Time
 }
 
 func NewDispatcher(cfg Config, store OutboxStore, logger zerolog.Logger) *Dispatcher {
@@ -143,7 +144,7 @@ func (d *Dispatcher) DispatchOnce(ctx context.Context) {
 
 		writeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		finNow := d.now().UTC()
-		if sendErr != nil && ctx.Err() != nil && errors.Is(sendErr, context.Canceled) {
+		if sendErr != nil && ctx.Err() != nil {
 			_ = d.store.ReleaseAdConversionClaim(writeCtx, ev.ID, leaseToken, finNow)
 			cancel()
 			d.releaseRemaining(ctx, rows[i+1:], leaseToken)

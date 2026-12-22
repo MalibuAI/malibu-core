@@ -64,6 +64,9 @@ func NewDispatcher(cfg Config, store OutboxStore, logger zerolog.Logger) *Dispat
 		ForceAttemptHTTP2:      true,
 		MaxResponseHeaderBytes: 16 << 10,
 	}
+	if cfg.GoogleValidateOnly {
+		logger.Warn().Msg("ad conversions: google_validate_only is enabled; dry-run HTTP 200 responses mark outbox rows sent without recording conversions")
+	}
 	return &Dispatcher{
 		cfg:    cfg,
 		store:  store,

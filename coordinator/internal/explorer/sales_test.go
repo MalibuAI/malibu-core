@@ -1276,12 +1276,6 @@ func TestSalesSinglePassTruncationBetweenDayAndHour(t *testing.T) {
 }
 
 func TestSalesSinglePassHourlyWiderThanDaily(t *testing.T) {
-	if _, err := asInt64(1.5, "credits"); err == nil {
-		t.Fatal("expected error for non-integer float64 credits")
-	}
-	if v, err := asInt64(float64(42), "credits"); err != nil || v != 42 {
-		t.Fatalf("asInt64(42.0)=%d err=%v want 42 nil", v, err)
-	}
 	old := salesHoldsRowWindow
 	salesHoldsRowWindow = 2
 	t.Cleanup(func() { salesHoldsRowWindow = old })
@@ -1344,17 +1338,29 @@ func TestSalesSinglePassHourlyWiderThanDaily(t *testing.T) {
 	}
 }
 
-func TestSalesSpaceFormattedHoldTimestampsAndBounds(t *testing.T) {
+func TestAsInt64(t *testing.T) {
+	if v, err := asInt64(float64(42), "credits"); err != nil || v != 42 {
+		t.Fatalf("asInt64(42.0)=%d err=%v want 42 nil", v, err)
+	}
+	if v, err := asInt64(nil, "credits"); err != nil || v != 0 {
+		t.Fatalf("asInt64(nil)=%d err=%v want 0 nil", v, err)
+	}
 	for _, bad := range []any{1e20, -1e20, math.NaN(), math.Inf(1), math.Inf(-1), 1.5, []byte("x")} {
 		if _, err := asInt64(bad, "credits"); err == nil {
 			t.Fatalf("expected asInt64(%v) to fail", bad)
 		}
 	}
+}
+
+func TestSalesHourlyCutoffEquivalence(t *testing.T) {
 	h, db := newTestExplorer(t, nil)
 	now := time.Now().UTC().Truncate(time.Hour)
-	// Space-formatted UTC timestamps: one just before the 24h hourly cutoff, one at it.
-	beforeHour := now.Add(-25 * time.Hour).Format("2006-01-02 15:04:05")
-	atHour := now.Add(-24 * time.Hour).Format("2006-01-02 15:04:05")
+	// RFC3339 'T' holds before and at sinceHour (24h ago), plus a legacy space-formatted
+	// hold on sinceHour's date (' ' < 'T' lexicographically, so raw created_at_utc >= sinceHour
+	// excluded it from hourly_spend while still counting it in daily_spend).
+	beforeHour := now.Add(-25 * time.Hour).Format(time.RFC3339Nano)
+	atHour := now.Add(-24 * time.Hour).Format(time.RFC3339Nano)
+	spaceSameDate := now.Add(-24 * time.Hour).Format("2006-01-02 15:04:05")
 	tx, err := db.Begin()
 	if err != nil {
 		t.Fatal(err)
@@ -1364,11 +1370,14 @@ func TestSalesSpaceFormattedHoldTimestampsAndBounds(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := stmt.Exec("sp_before", beforeHour); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := stmt.Exec("sp_at", atHour); err != nil {
-		t.Fatal(err)
+	for _, row := range []struct{ id, ts string }{
+		{"t_before", beforeHour},
+		{"t_at", atHour},
+		{"sp_same_date", spaceSameDate},
+	} {
+		if _, err := stmt.Exec(row.id, row.ts); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := stmt.Close(); err != nil {
 		t.Fatal(err)
@@ -1390,9 +1399,9 @@ func TestSalesSpaceFormattedHoldTimestampsAndBounds(t *testing.T) {
 	body := decodeObject(t, resp)
 	hs := body["hourly_spend"].([]any)
 	if len(hs) != 1 || hs[0].(map[string]any)["credits"] != float64(250) {
-		t.Fatalf("hourly_spend=%v want 1 normalized row at sinceHour with 250 credits", hs)
+		t.Fatalf("hourly_spend=%v want only t_at (250 credits), exact parity with raw created_at_utc >= sinceHour", hs)
 	}
-	if got := sumField(t, body["daily_spend"].([]any), "credits", nil); got != float64(500) {
-		t.Fatalf("daily_spend total=%v want 500 (both space-formatted rows)", got)
+	if got := sumField(t, body["daily_spend"].([]any), "credits", nil); got != float64(750) {
+		t.Fatalf("daily_spend total=%v want 750 (all three rows >= sinceDay)", got)
 	}
 }

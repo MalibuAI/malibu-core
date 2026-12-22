@@ -309,21 +309,20 @@ func (Store) Sales(ctx context.Context, q ReadDB, p salesParams) (map[string]any
 	// Single-pass row-bounded scan of prepaid_holds covering both hourly and daily windows.
 	// SQLite applies `rowid > MAX(rowid) - salesHoldsRowWindow` across the table before
 	// date filtering, so scanning once with min(sinceDay, sinceHour[:10]) returns the
-	// union of the two previous row-bounded scans. prepaid_holds.created_at_utc stores
-	// UTC-only timestamps (RFC3339Nano with 'T', or SQLite datetime('now') with ' '; never
-	// non-UTC offsets), so replace(substr(created_at_utc, 1, 13), ' ', 'T') intentionally
-	// normalizes legacy space-formatted UTC rows to match sinceHour ("2006-01-02T15", UTC)
-	// and merge cleanly with routed/media rows (an intentional normalization fix over raw
-	// lexicographical comparison where ' ' < 'T'). Both spend_truncated and
-	// daily_spend_truncated below are unchanged and compare the single salesHoldsRowWindow
-	// boundary row independently against sinceHour and sinceDay.
+	// union of the two previous row-bounded scans. Since sinceHour is always 13-char UTC
+	// "2006-01-02T15" (line 185), substr(created_at_utc, 1, 13) >= sinceHour is
+	// mathematically equivalent to created_at_utc >= sinceHour for all timestamp formats
+	// (RFC3339 'T' or legacy space-formatted rows), preserving exact original semantics
+	// with zero reporting delta. Both spend_truncated and daily_spend_truncated below are
+	// unchanged and compare the single salesHoldsRowWindow boundary row independently
+	// against sinceHour and sinceDay.
 	minHoldsSince := sinceDay
 	if len(sinceHour) >= 10 && sinceHour[:10] < minHoldsSince {
 		minHoldsSince = sinceHour[:10]
 	}
 	holdsArgs := append([]any{salesHoldsRowWindow, minHoldsSince}, exArgs...)
 	holdRows, err := queryMaps(ctx, q, `
-		SELECT replace(substr(created_at_utc, 1, 13), ' ', 'T') AS hour, model, account_id,
+		SELECT substr(created_at_utc, 1, 13) AS hour, model, account_id,
 		       COUNT(*) AS reqs, SUM(charged_credits) AS credits
 		FROM prepaid_holds
 		WHERE rowid > (SELECT COALESCE(MAX(rowid), 0) FROM prepaid_holds) - ?

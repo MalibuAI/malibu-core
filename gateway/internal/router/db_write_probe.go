@@ -89,5 +89,8 @@ func (s *Server) dbWritePrometheus() string {
 			"# TYPE gateway_db_write_conn_wait_seconds_total counter\n"+
 			"gateway_db_write_conn_wait_seconds_total %.3f\n", count, total.Seconds())
 	}
+	if src, ok := s.store.(interface{ WriteHoldsPrometheus() string }); ok {
+		out += src.WriteHoldsPrometheus()
+	}
 	return out
 }

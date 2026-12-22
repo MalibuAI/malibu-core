@@ -48,6 +48,12 @@ CREATE INDEX IF NOT EXISTS idx_account_freezes_active ON account_freezes(account
 CREATE INDEX IF NOT EXISTS idx_account_freezes_account ON account_freezes(account_id, id);
 CREATE TRIGGER IF NOT EXISTS account_freezes_no_delete
 BEFORE DELETE ON account_freezes BEGIN SELECT RAISE(ABORT, 'account_freezes is append-only'); END;
+CREATE TRIGGER IF NOT EXISTS account_freezes_release_once
+BEFORE UPDATE ON account_freezes
+WHEN OLD.released_at_utc <> '' OR NEW.released_at_utc = '' OR NEW.id <> OLD.id OR NEW.account_id <> OLD.account_id
+  OR NEW.source <> OLD.source OR NEW.warning_id <> OLD.warning_id OR NEW.payment_intent_id <> OLD.payment_intent_id
+  OR NEW.note <> OLD.note OR NEW.frozen_at_utc <> OLD.frozen_at_utc
+BEGIN SELECT RAISE(ABORT, 'account_freezes rows only change by one release'); END;
 `
 
 // AccountFreeze is one freeze; it is active while ReleasedAtUTC is empty.
@@ -126,17 +132,19 @@ ON CONFLICT DO NOTHING`, accountID, note, now.UTC().Format(time.RFC3339Nano))
 	return changed, err
 }
 
-// UnfreezeAccount releases every active freeze of the account and returns how
-// many it released. Disputes and owed clawbacks still block the account.
-func (s *Store) UnfreezeAccount(ctx context.Context, accountID, note string, now time.Time) (released int64, err error) {
+// UnfreezeAccount releases the account's active freezes and returns how many
+// it released. maxFreezeID > 0 keeps freezes newer than that ID, so a warning
+// the operator has not seen is not released; 0 releases all. Disputes and owed
+// clawbacks still block the account.
+func (s *Store) UnfreezeAccount(ctx context.Context, accountID, note string, maxFreezeID int64, now time.Time) (released int64, err error) {
 	accountID, note = strings.TrimSpace(accountID), strings.TrimSpace(note)
-	if accountID == "" || !validAccountFreezeNote(note) {
+	if accountID == "" || maxFreezeID < 0 || !validAccountFreezeNote(note) {
 		return 0, ErrPrepaidInvalid
 	}
 	err = s.withImmediateTx(ctx, func(conn *sql.Conn) error {
 		res, err := conn.ExecContext(ctx, `
 UPDATE account_freezes SET released_at_utc = ?, release_note = ?
- WHERE account_id = ? AND released_at_utc = ''`, now.UTC().Format(time.RFC3339Nano), note, accountID)
+ WHERE account_id = ? AND released_at_utc = '' AND (? = 0 OR id <= ?)`, now.UTC().Format(time.RFC3339Nano), note, accountID, maxFreezeID, maxFreezeID)
 		if err != nil {
 			return fmt.Errorf("account freeze: release: %w", err)
 		}

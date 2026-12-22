@@ -16,7 +16,7 @@ import (
 //	GET  /admin/accounts/freeze               active freezes of all accounts
 //	GET  /admin/accounts/freeze?account_id=X  one account's state and history
 //	POST /admin/accounts/freeze               {"account_id", "note"}
-//	POST /admin/accounts/unfreeze             {"account_id", "note"}
+//	POST /admin/accounts/unfreeze             {"account_id", "note", "max_freeze_id"?}
 const (
 	AdminAccountFreezePath   = "/admin/accounts/freeze"
 	AdminAccountUnfreezePath = "/admin/accounts/unfreeze"
@@ -38,6 +38,8 @@ func NewAccountFreezeHandler(deps AdminDeps) *AccountFreezeHandler {
 type accountFreezeRequest struct {
 	AccountID string `json:"account_id"`
 	Note      string `json:"note"`
+	// MaxFreezeID (unfreeze only, optional) keeps newer freezes active.
+	MaxFreezeID *int64 `json:"max_freeze_id,omitempty"`
 }
 
 func (h *AccountFreezeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -82,13 +84,21 @@ func (h *AccountFreezeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_account", "Invalid account")
 		return
 	}
+	var maxID int64
+	if req.MaxFreezeID != nil {
+		maxID = *req.MaxFreezeID
+		if freeze || maxID <= 0 {
+			writeError(w, http.StatusBadRequest, "invalid_request_error", "invalid_max_freeze_id", "max_freeze_id is a positive freeze id and applies to unfreeze only")
+			return
+		}
+	}
 	var changed bool
 	var err error
 	if freeze {
 		changed, err = h.deps.Store.FreezeAccount(r.Context(), req.AccountID, req.Note, h.deps.Now())
 	} else {
 		var released int64
-		released, err = h.deps.Store.UnfreezeAccount(r.Context(), req.AccountID, req.Note, h.deps.Now())
+		released, err = h.deps.Store.UnfreezeAccount(r.Context(), req.AccountID, req.Note, maxID, h.deps.Now())
 		changed = released > 0
 	}
 	if errors.Is(err, billing.ErrPrepaidInvalid) {
@@ -99,7 +109,7 @@ func (h *AccountFreezeHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 		h.unavailable(w, err, req.AccountID)
 		return
 	}
-	h.deps.Logger.Warn().Str("account_id", req.AccountID).Bool("freeze", freeze).Bool("changed", changed).Msg("account freeze changed by operator")
+	h.deps.Logger.Warn().Str("account_id", req.AccountID).Bool("freeze", freeze).Bool("changed", changed).Msg("operator account freeze request")
 	st, err := h.deps.Store.AccountFreezeStatusFor(r.Context(), req.AccountID)
 	if err != nil {
 		h.unavailable(w, err, req.AccountID)

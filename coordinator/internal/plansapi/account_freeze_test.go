@@ -41,6 +41,8 @@ func TestAccountFreezeAdminRoutes(t *testing.T) {
 		{http.MethodPost, AdminAccountFreezePath, "op-secret", `{"account_id":"bad id","note":"x"}`, http.StatusBadRequest},
 		{http.MethodPost, AdminAccountFreezePath, "op-secret", `{"account_id":"acct_x","note":"x","extra":1}`, http.StatusBadRequest},
 		{http.MethodPost, AdminAccountFreezePath, "op-secret", `{"account_id":"acct_x","note":"` + strings.Repeat("x", 20<<10) + `"}`, http.StatusRequestEntityTooLarge},
+		{http.MethodPost, AdminAccountFreezePath, "op-secret", `{"account_id":"acct_x","note":"x","max_freeze_id":1}`, http.StatusBadRequest},
+		{http.MethodPost, AdminAccountUnfreezePath, "op-secret", `{"account_id":"acct_x","note":"x","max_freeze_id":0}`, http.StatusBadRequest},
 		{http.MethodGet, AdminAccountFreezePath + "?account_id=", "op-secret", "", http.StatusBadRequest},
 	} {
 		if rec := do(tc.method, tc.target, tc.key, tc.body); rec.Code != tc.want {

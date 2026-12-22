@@ -117,7 +117,7 @@
     },
     "billing-settlement": {
       "spec_file": "golden/specs/billing-settlement.spec.json",
-      "spec_sha256": "cf45e71cde8899c1305304546db785eca9c5177956ebd1d8ee821ccec5fb94ad",
+      "spec_sha256": "fcbba20d75d18e9d24516ba280de9a7718979314e72e7eb53273b89caba24358",
       "broken_config": "golden/specs/billing-settlement.broken.json",
       "broken_sha256": "9fd1a2f9ee997b814623b01f27944daa775034cda1680f59fc45eebf231c306a",
       "modeled_files": [
@@ -133,6 +133,7 @@
         "coordinator/internal/billing/prepaid_tron.go",
         "coordinator/internal/billing/prepaid_stripe.go",
         "coordinator/internal/billing/account_freeze.go",
+        "coordinator/internal/plansapi/account_freeze.go",
         "coordinator/internal/billing/promo_stripe_payg.go",
         "coordinator/internal/billing/promo_credits.go",
         "coordinator/internal/billing/prepaid_ledger_totals.go",
@@ -280,7 +281,7 @@
     },
     "unlimited-plan": {
       "spec_file": "golden/specs/unlimited-plan.spec.json",
-      "spec_sha256": "ad6ab182de28975a30fe7a12971968e01215bd271f3e451c59962b52cab120cb",
+      "spec_sha256": "cd56a1cb39ad41fd5c1ff3f221b255232ae87f1d246c5693791229ab56a02550",
       "broken_config": "golden/specs/unlimited-plan.broken.json",
       "broken_sha256": "b42a6c7887774df61a71f750d8264a414e17521a2342649e735744f926bc7eee",
       "modeled_files": [

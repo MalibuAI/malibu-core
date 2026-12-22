@@ -304,6 +304,7 @@ func TestWalletDepositUnlockOptionBAndStripeRevocation(t *testing.T) {
 		{`{"paid":"1.000000"}`, true},
 		{`{"paid":"0.999999"}`, false},
 		{`{"paid":"5.000000","stripe_dispute_frozen":true}`, false},
+		{`{"paid":"5.000000","account_frozen":true}`, false},
 		{`{"paid":"5.000000","stripe_clawback_owed_usd":"0.010000"}`, false},
 	} {
 		if qualifiesForDepositFreeTierUnlock([]byte(tc.body), 1_000_000) != tc.want {
@@ -441,6 +442,17 @@ func TestWalletDepositUnlockOptionBAndStripeRevocation(t *testing.T) {
 	}
 	assertQuota(t, store, wPr.AccountID, "default", "probe")
 
+	// An account freeze (operator or fraud warning) ends the free tier while
+	// it lasts; a release gives it back. A dispute during it stays permanent.
+	const paidOK, paidFrozen = `{"paid":"5.000000","available":"5.000000"}`, `{"paid":"5.000000","available":"0.000000","account_frozen":true}`
+	for _, tc := range []struct{ b, q string }{
+		{paidOK, "default"}, {paidFrozen, "prepaid"}, {paidFrozen, "prepaid"}, {paidOK, "default"},
+	} {
+		balBody.Store(tc.b)
+		checkBalance(t, h, wPr.APIKey)
+		assertQuota(t, store, wPr.AccountID, tc.q, "freeze "+tc.b)
+	}
+
 	// Stripe webhook refund vs dispute revocation & persistent dispute block.
 	postHook := func(srvH http.Handler, resp string) {
 		t.Helper()
@@ -456,6 +468,18 @@ func TestWalletDepositUnlockOptionBAndStripeRevocation(t *testing.T) {
 	balBody.Store(`{"paid":"0.000000","available":"0.000000"}`)
 	postHook(h, `{"received":true,"account_id":"`+wT.AccountID+`","recheck_free_tier":true}`)
 	assertQuota(t, store, wT.AccountID, "prepaid", "refund_revokes_dep")
+	balBody.Store(paidFrozen)
+	postHook(h, `{"received":true,"account_id":"`+wPr.AccountID+`","recheck_free_tier":true}`)
+	assertQuota(t, store, wPr.AccountID, "prepaid", "fraud_warning_revokes")
+	balBody.Store(paidOK)
+	checkBalance(t, h, wPr.APIKey)
+	assertQuota(t, store, wPr.AccountID, "default", "release_restores")
+	for _, b := range []string{`{"paid":"5.000000","available":"0.000000","account_frozen":true,"stripe_dispute_frozen":true}`, paidOK} {
+		balBody.Store(b)
+		checkBalance(t, h, wPr.APIKey)
+		assertQuota(t, store, wPr.AccountID, "prepaid", "dispute_during_freeze_is_permanent")
+	}
+	balBody.Store(`{"paid":"0.000000","available":"0.000000"}`)
 	hRPC, storeR, _, _ := newTestHarnessConfig(t, nil, func(c *config.Config) {
 		c.Quotas.AccountDailyTokens = 1000
 		c.Quotas.WalletFreeTier.EthMainnetRPCURL = rpcOK.URL

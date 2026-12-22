@@ -625,14 +625,10 @@ func (s *Service) handleStripeWebhook(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusServiceUnavailable, "service_unavailable", "stripe_unavailable", msg)
 			return
 		}
-		s.cfg.Logger.Warn().Str("event_id", event.ID).Str("warning_id", obj.ID).Str("account_id", acctID).Str("payment_intent_id", obj.PaymentIntent).Bool("frozen", frozen).Msg("stripe early fraud warning; account frozen")
-		resp := map[string]any{"received": true}
-		// A redelivery after an operator released the freeze changes nothing.
-		if frozen {
-			resp["account_id"] = acctID
-			resp["revoke_free_tier"] = true
-		}
-		writeJSON(w, http.StatusOK, resp)
+		s.cfg.Logger.Warn().Str("event_id", event.ID).Str("warning_id", obj.ID).Str("account_id", acctID).Str("payment_intent_id", obj.PaymentIntent).Bool("frozen", frozen).Msg("stripe early fraud warning received")
+		// The gateway re-reads the balance and sees account_frozen.
+		// revoke_free_tier would record a dispute, which is permanent.
+		writeJSON(w, http.StatusOK, map[string]any{"received": true, "account_id": acctID, "recheck_free_tier": true})
 
 	case "charge.dispute.closed":
 		var obj struct {
@@ -727,6 +723,7 @@ func formatAutoRechargeResponse(st billing.AutoRechargeSettings) map[string]any 
 		"cooldown_until":       st.CooldownUntilUTC,
 		"last_recharged_at":    st.LastRechargedAtUTC,
 		"dispute_frozen":       st.DisputeFrozen,
+		"account_frozen":       st.AccountFrozen,
 		"clawback_owed_usd":    formatUSDC(st.ClawbackOwedCredits),
 	}
 }
@@ -833,6 +830,13 @@ func (s *Service) reconcileAutoRecharges(ctx context.Context, ss StripeStore) {
 		amountCents := item.RechargeCredits / 10_000
 		if amountCents <= 0 {
 			_ = ss.CompleteAutoRechargeAttempt(ctx, item.AccountID, item.AttemptID, false, true, true, "invalid_amount", 0, s.now().UTC())
+			continue
+		}
+		// The claim checked the freeze for the whole batch; check again right
+		// before the charge. The lease expires on its own, and the unchanged
+		// attempt runs again after a release.
+		if frozen, fErr := ss.AccountFrozen(ctx, item.AccountID); fErr != nil || frozen {
+			s.cfg.Logger.Warn().Err(fErr).Str("account_id", item.AccountID).Str("attempt_id", item.AttemptID).Bool("frozen", frozen).Msg("stripe auto-recharge skipped before charge")
 			continue
 		}
 		pi, apiErr, callErr := s.stripeClient.CreateOffSessionPaymentIntent(ctx, stripeOffSessionPIReq{

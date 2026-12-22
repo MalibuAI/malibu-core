@@ -236,8 +236,9 @@ var (
 	// Unlimited Plan period to revoke.
 	ErrUnlimitedNotActive = errors.New("plans: no active unlimited plan period to revoke")
 	// ErrUnlimitedRestoreBlocked refuses to turn a fee back into PAYG credit
-	// while the account has an open Stripe dispute or owes a clawback.
-	ErrUnlimitedRestoreBlocked = errors.New("plans: unlimited fee restore blocked by stripe dispute or clawback")
+	// while the account is frozen, has an open Stripe dispute or owes a
+	// clawback.
+	ErrUnlimitedRestoreBlocked = errors.New("plans: unlimited fee restore blocked by account freeze, stripe dispute or clawback")
 	// ErrUnlimitedUseStripeRefund refuses an operator revoke that restores
 	// nothing (other than for abuse) on an account with Stripe card payments:
 	// refund those through Stripe.
@@ -2112,8 +2113,8 @@ type RevokeUnlimitedResult struct {
 // already admitted under the plan still close at zero cost. With
 // RestoreCredits each revoked fee stops counting as spent, returning exactly
 // price_credits to the PAYG balance; crypto headroom consumed by the fee is not
-// re-credited, and a restore is refused while the account has an open Stripe
-// dispute or owes a clawback. Restoring nothing is refused on accounts with
+// re-credited, and a restore is refused while the account is frozen, has an
+// open Stripe dispute or owes a clawback. Restoring nothing is refused on accounts with
 // Stripe card payments unless the reason is operator_abuse
 // (ErrUnlimitedUseStripeRefund): refund those in Stripe, whose webhook revokes
 // and restores the fee against the refund. operator_convert_payg requires a

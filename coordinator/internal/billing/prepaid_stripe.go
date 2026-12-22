@@ -201,6 +201,7 @@ type AutoRechargeSettings struct {
 	CardBrand               string
 	CardLast4               string
 	DisputeFrozen           bool
+	AccountFrozen           bool
 	ClawbackOwedCredits     int64
 }
 
@@ -1067,11 +1068,10 @@ SELECT default_payment_method_id, card_brand, card_last4, dispute_frozen, clawba
 		return AutoRechargeSettings{}, fmt.Errorf("prepaid stripe: get customer for auto-recharge: %w", err)
 	}
 	out.HasPaymentMethod = strings.TrimSpace(pmID) != ""
-	accountFrozen, err := accountFrozenQ(ctx, q, accountID)
-	if err != nil {
+	if out.AccountFrozen, err = accountFrozenQ(ctx, q, accountID); err != nil {
 		return AutoRechargeSettings{}, err
 	}
-	out.DisputeFrozen = frozen != 0 || accountFrozen
+	out.DisputeFrozen = frozen != 0
 	return out, nil
 }
 
@@ -1118,7 +1118,7 @@ func (s *Store) PatchAutoRechargeSettings(ctx context.Context, accountID string,
 			return ErrStripeInvalidAutoRecharge
 		}
 		if next.Enabled {
-			if cur.DisputeFrozen || cur.ClawbackOwedCredits > 0 {
+			if cur.DisputeFrozen || cur.AccountFrozen || cur.ClawbackOwedCredits > 0 {
 				return ErrStripeAccountFrozen
 			}
 			if !cur.HasPaymentMethod {

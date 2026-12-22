@@ -52,7 +52,7 @@ func TestEarlyFraudWarningFreezesAccount(t *testing.T) {
 	}
 	for range 2 { // the retry, then a redelivery
 		rec := postStripeEvent(t, svc, *now, "evt_w0", typ, warning)
-		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"account_id":"acct_1"`) || !strings.Contains(rec.Body.String(), `"revoke_free_tier":true`) {
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"account_id":"acct_1"`) || !strings.Contains(rec.Body.String(), `"recheck_free_tier":true`) {
 			t.Fatalf("warning: %d %s", rec.Code, rec.Body)
 		}
 	}
@@ -60,13 +60,13 @@ func TestEarlyFraudWarningFreezesAccount(t *testing.T) {
 	if err := json.Unmarshal(freezeCall(svc, http.MethodGet, "balance", "acct_1", "").Body.Bytes(), &bal); err != nil {
 		t.Fatal(err)
 	}
-	if bal["available"] != "0.000000" || bal["paid"] != "20.000000" || bal["account_frozen"] != true || bal["stripe_dispute_frozen"] != true {
+	if bal["available"] != "0.000000" || bal["paid"] != "20.000000" || bal["account_frozen"] != true || bal["stripe_dispute_frozen"] != nil {
 		t.Fatalf("frozen balance body %v", bal)
 	}
 	if rec := freezeCall(svc, http.MethodPost, "stripe/checkout", "acct_1", `{"amount_usd":20}`); rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "stripe_account_frozen") {
 		t.Fatalf("checkout while frozen: %d %s", rec.Code, rec.Body)
 	}
-	if _, err := store.UnfreezeAccount(ctx, "acct_1", "verified", *now); err != nil {
+	if _, err := store.UnfreezeAccount(ctx, "acct_1", "verified", 0, *now); err != nil {
 		t.Fatal(err)
 	}
 	if rec := postStripeEvent(t, svc, *now, "evt_w0", typ, warning); rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), "revoke_free_tier") {
@@ -83,7 +83,7 @@ func TestEarlyFraudWarningFreezesAccount(t *testing.T) {
 	if rec := freezeCall(svc, http.MethodPost, "stripe/checkout", "acct_new", `{"amount_usd":20}`); rec.Code != http.StatusForbidden || stripeCalls != 0 {
 		t.Fatalf("checkout without customer: %d %s calls=%d", rec.Code, rec.Body, stripeCalls)
 	}
-	if _, err := store.UnfreezeAccount(ctx, "acct_new", "ok", *now); err != nil {
+	if _, err := store.UnfreezeAccount(ctx, "acct_new", "ok", 0, *now); err != nil {
 		t.Fatal(err)
 	}
 	if rec := freezeCall(svc, http.MethodPost, "stripe/checkout", "acct_new", `{"amount_usd":20}`); rec.Code >= 400 {
@@ -116,7 +116,71 @@ func TestEarlyFraudWarningOnUnlimitedSubscription(t *testing.T) {
 	if st, err := store.AccountFreezeStatusFor(ctx, "acct_m"); err != nil || !st.Frozen || !st.LiveCardSubscription {
 		t.Fatalf("status %+v %v", st, err)
 	}
+	// Our early renewal charge is skipped; Stripe's own schedule is untouched.
+	*now = end
+	fake.addSub("sub_m", "acct_m", "monthly", "active", 1, end, end.Add(30*24*time.Hour))
+	fake.addDraftRenewal("in_m2", "sub_m", "acct_m", billing.UnlimitedMonthlyCentsPerSeat, end, end.Add(30*24*time.Hour))
+	renew := func(id string) (int, int) {
+		t.Helper()
+		if rec := postStripeEvent(t, svc, *now, id, "invoice.created", map[string]any{"id": "in_m2"}); rec.Code != http.StatusOK {
+			t.Fatalf("invoice.created %d %s", rec.Code, rec.Body)
+		}
+		return fake.invoiceCalls()
+	}
+	if f, p := renew("evt_c1"); f != 0 || p != 0 {
+		t.Fatalf("frozen account charged early: finalize=%d pay=%d", f, p)
+	}
+	if _, err := store.UnfreezeAccount(ctx, "acct_m", "ok", 0, *now); err != nil {
+		t.Fatal(err)
+	}
+	if f, p := renew("evt_c2"); f != 1 || p != 1 {
+		t.Fatalf("renewal after release: finalize=%d pay=%d", f, p)
+	}
+	if _, err := store.FreezeAccount(ctx, "acct_m", "again", *now); err != nil {
+		t.Fatal(err)
+	}
 	if err := svc.CancelUnlimited(ctx, "acct_m"); err != nil {
 		t.Fatalf("a frozen account may still cancel: %v", err)
+	}
+}
+
+func TestAutoRechargeRechecksFreezeBeforeEachCharge(t *testing.T) {
+	var store *billing.Store
+	var now *time.Time
+	charges := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/payment_intents" {
+			charges++
+			// Both claimed accounts are frozen during the first charge.
+			for _, a := range []string{"acct_1", "acct_2"} {
+				if _, err := store.FreezeAccount(context.Background(), a, "review", *now); err != nil {
+					t.Error(err)
+				}
+			}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"id": "pi_auto", "status": "succeeded", "amount_received": 2500, "currency": "usd"})
+	}))
+	defer srv.Close()
+	var svc *Service
+	svc, store, now = newTestStripeService(t, srv.URL)
+	ctx := context.Background()
+	on, monthly := true, int64(200_000_000)
+	for _, a := range []string{"1", "2"} {
+		if _, err := store.BindStripeCustomer(ctx, "acct_"+a, "cus_"+a, *now); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.CreditStripeDeposit(ctx, billing.StripeDepositInput{
+			EventID: "evt_" + a, EventType: "payment_intent.succeeded", PaymentIntentID: "pi_" + a, Source: "checkout",
+			AccountID: "acct_" + a, StripeCustomerID: "cus_" + a, AmountCredits: 1_000_000, SavePaymentMethod: true, PaymentMethodID: "pm_" + a,
+		}, *now); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.PatchAutoRechargeSettings(ctx, "acct_"+a, billing.AutoRechargePatch{Enabled: &on, MonthlyCapCredits: &monthly}, svc.stripeAutoRechargeLimits(), *now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	svc.reconcileAutoRecharges(ctx, store)
+	if charges != 1 {
+		t.Fatalf("charges=%d, want only the one already under way", charges)
 	}
 }

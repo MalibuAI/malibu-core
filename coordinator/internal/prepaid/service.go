@@ -589,11 +589,11 @@ func (s *Service) writeBalance(w http.ResponseWriter, r *http.Request, accountID
 			"auto_recharge_supported": true,
 		}
 	}
-	// An account freeze also sets stripe_dispute_frozen, the flag balance
-	// readers already treat as "blocked"; account_frozen tells them apart.
-	if b.StripeDisputeFrozen || b.AccountFrozen {
+	if b.StripeDisputeFrozen {
 		body["stripe_dispute_frozen"] = true
 	}
+	// Kept apart from stripe_dispute_frozen: the gateway ends a wallet's free
+	// tier for good on a dispute, and a freeze can be released.
 	if b.AccountFrozen {
 		body["account_frozen"] = true
 	}

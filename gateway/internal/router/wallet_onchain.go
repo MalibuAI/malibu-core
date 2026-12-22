@@ -111,30 +111,40 @@ func isZeroUSDCAmount(raw string) bool {
 	return ok && v == 0
 }
 
-func hasStripeDisputeOrClawback(payload []byte) bool {
+// Free-tier revocation reasons read from a balance body. The store treats any
+// reason starting with "stripe_dispute" as a permanent bar; an account freeze
+// can be released, so its reason must not start that way.
+const (
+	revokeReasonStripeDispute = "stripe_dispute_or_clawback"
+	revokeReasonAccountFrozen = "account_frozen"
+)
+
+// balanceBlockReason is why the coordinator blocks the account, or "".
+func balanceBlockReason(payload []byte) string {
 	var b struct {
 		StripeDisputeFrozen bool   `json:"stripe_dispute_frozen"`
 		StripeClawbackOwed  string `json:"stripe_clawback_owed_usd"`
+		AccountFrozen       bool   `json:"account_frozen"`
 	}
-	if json.Unmarshal(payload, &b) != nil {
-		return false
+	switch {
+	case json.Unmarshal(payload, &b) != nil:
+		return ""
+	case b.StripeDisputeFrozen || !isZeroUSDCAmount(b.StripeClawbackOwed):
+		return revokeReasonStripeDispute
+	case b.AccountFrozen:
+		return revokeReasonAccountFrozen
 	}
-	return b.StripeDisputeFrozen || !isZeroUSDCAmount(b.StripeClawbackOwed)
+	return ""
 }
 
 func qualifiesForDepositFreeTierUnlock(payload []byte, minPaidMicros int64) bool {
-	if minPaidMicros <= 0 {
+	if minPaidMicros <= 0 || balanceBlockReason(payload) != "" {
 		return false
 	}
 	var b struct {
-		Paid                string `json:"paid"`
-		StripeDisputeFrozen bool   `json:"stripe_dispute_frozen"`
-		StripeClawbackOwed  string `json:"stripe_clawback_owed_usd"`
+		Paid string `json:"paid"`
 	}
 	if json.Unmarshal(payload, &b) != nil {
-		return false
-	}
-	if b.StripeDisputeFrozen || !isZeroUSDCAmount(b.StripeClawbackOwed) {
 		return false
 	}
 	paidMicros, ok := parseUSDCMicros(b.Paid)
@@ -142,7 +152,7 @@ func qualifiesForDepositFreeTierUnlock(payload []byte, minPaidMicros int64) bool
 }
 
 func depositTxQualifiesPaid(payload []byte, minPaidMicros int64) bool {
-	if minPaidMicros <= 0 || hasStripeDisputeOrClawback(payload) {
+	if minPaidMicros <= 0 || balanceBlockReason(payload) != "" {
 		return false
 	}
 	var b struct {
@@ -269,8 +279,17 @@ func (s *Server) walletMinDepositMicros() (int64, bool) {
 func (s *Server) syncWalletFreeLocked(ctx context.Context, accountID, reqID string, payload []byte, revokeBelowThreshold bool, startSeq uint64, revSeq *uint64) error {
 	ctx, cancel := withFundingStoreTimeout(ctx)
 	defer cancel()
-	if hasStripeDisputeOrClawback(payload) {
-		return s.revokeWalletFreeTierLocked(ctx, accountID, reqID, "stripe_dispute_or_clawback", false, 0, nil)
+	if reason := balanceBlockReason(payload); reason != "" {
+		if reason == revokeReasonAccountFrozen {
+			// Already on prepaid: nothing to revoke, and no audit row per read.
+			if po, err := s.isPrepaidOnlyQuota(ctx, accountID, ""); err != nil {
+				return err
+			} else if po {
+				s.clearDisputeFundingLocked(ctx, accountID)
+				return nil
+			}
+		}
+		return s.revokeWalletFreeTierLocked(ctx, accountID, reqID, reason, false, 0, nil)
 	}
 	minPaidMicros, ok := s.walletMinDepositMicros()
 	if !ok {

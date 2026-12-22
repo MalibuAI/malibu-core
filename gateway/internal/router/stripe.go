@@ -32,7 +32,7 @@ var stripeAutoRechargeFields = []string{
 	"monthly_spent_usd", "monthly_period", "has_payment_method",
 	"card_brand", "card_last4", "circuit_open", "consecutive_failures",
 	"last_error_code", "cooldown_until", "last_recharged_at",
-	"dispute_frozen", "clawback_owed_usd",
+	"dispute_frozen", "account_frozen", "clawback_owed_usd",
 }
 
 func writeStripeUnavailable(w http.ResponseWriter) {

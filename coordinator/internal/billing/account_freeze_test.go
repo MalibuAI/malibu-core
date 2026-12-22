@@ -55,10 +55,10 @@ func TestOperatorFreezeBlocksSpendAndKeepsBalance(t *testing.T) {
 		t.Fatalf("other account frozen: %v %v", other, err)
 	}
 
-	if n, err := store.UnfreezeAccount(ctx, "acct_f", "verified", now.Add(time.Hour)); err != nil || n != 1 {
+	if n, err := store.UnfreezeAccount(ctx, "acct_f", "verified", 0, now.Add(time.Hour)); err != nil || n != 1 {
 		t.Fatalf("unfreeze: %d %v", n, err)
 	}
-	if n, err := store.UnfreezeAccount(ctx, "acct_f", "verified", now.Add(time.Hour)); err != nil || n != 0 {
+	if n, err := store.UnfreezeAccount(ctx, "acct_f", "verified", 0, now.Add(time.Hour)); err != nil || n != 0 {
 		t.Fatalf("repeat unfreeze: %d %v", n, err)
 	}
 	if bal, err := store.PrepaidBalanceFor(ctx, "acct_f"); err != nil || bal.Available() != 9_000_000 {
@@ -76,6 +76,15 @@ func TestOperatorFreezeBlocksSpendAndKeepsBalance(t *testing.T) {
 	if _, err := store.db.Exec(`DELETE FROM account_freezes`); err == nil {
 		t.Fatal("freeze history must not be deletable")
 	}
+	for _, q := range []string{
+		`UPDATE account_freezes SET note = 'x'`,
+		`UPDATE account_freezes SET released_at_utc = '' WHERE released_at_utc <> ''`,
+		`UPDATE account_freezes SET release_note = 'x' WHERE released_at_utc <> ''`,
+	} {
+		if _, err := store.db.Exec(q); err == nil {
+			t.Fatalf("freeze history must not be editable: %s", q)
+		}
+	}
 }
 
 func TestFreezeNoteValidation(t *testing.T) {
@@ -84,7 +93,7 @@ func TestFreezeNoteValidation(t *testing.T) {
 		if _, err := store.FreezeAccount(context.Background(), "acct_n", note, time.Now()); !errors.Is(err, ErrPrepaidInvalid) {
 			t.Fatalf("note %q: %v", note, err)
 		}
-		if _, err := store.UnfreezeAccount(context.Background(), "acct_n", note, time.Now()); !errors.Is(err, ErrPrepaidInvalid) {
+		if _, err := store.UnfreezeAccount(context.Background(), "acct_n", note, 0, time.Now()); !errors.Is(err, ErrPrepaidInvalid) {
 			t.Fatalf("unfreeze note %q: %v", note, err)
 		}
 	}
@@ -125,7 +134,7 @@ func TestFraudWarningFreezeOutlivesWonDispute(t *testing.T) {
 		t.Fatalf("late deposit: %+v", bal)
 	}
 
-	if n, err := store.UnfreezeAccount(ctx, "acct_w", "verified", now.Add(3*time.Hour)); err != nil || n != 1 {
+	if n, err := store.UnfreezeAccount(ctx, "acct_w", "verified", 0, now.Add(3*time.Hour)); err != nil || n != 1 {
 		t.Fatalf("unfreeze: %d %v", n, err)
 	}
 	// A redelivered warning does not undo the release; a new warning freezes.
@@ -174,10 +183,62 @@ func TestFreezePausesAutoRechargeAndCardPlans(t *testing.T) {
 	if _, err := store.UnlimitedCheckoutPrecheck(ctx, "acct_nocus", "monthly", 1, now); !errors.Is(err, ErrStripeAccountFrozen) {
 		t.Fatalf("unlimited checkout without a customer: %v", err)
 	}
-	if _, err := store.UnfreezeAccount(ctx, "acct_ar", "ok", now); err != nil {
+	if _, err := store.UnfreezeAccount(ctx, "acct_ar", "ok", 0, now); err != nil {
 		t.Fatal(err)
 	}
 	if got, err := store.ClaimDueAutoRecharges(ctx, now, 10, time.Minute); err != nil || len(got) != 1 {
 		t.Fatalf("auto-recharge must resume after unfreeze: %+v %v", got, err)
+	}
+}
+
+func TestUnfreezeKeepsNewerFreeze(t *testing.T) {
+	store := newTestStripeBillingStore(t)
+	ctx := context.Background()
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	freezeDeposit(t, store, "acct_u", "cus_u", "pi_u", 20_000_000, now)
+	if _, err := store.FreezeAccount(ctx, "acct_u", "review", now); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.AccountFreezeStatusFor(ctx, "acct_u")
+	if err != nil || len(st.Freezes) != 1 {
+		t.Fatalf("status %+v %v", st, err)
+	}
+	if _, _, err := store.FreezeOnFraudWarning(ctx, "issfr_u", "pi_u", "", now); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := store.UnfreezeAccount(ctx, "acct_u", "ok", st.Freezes[0].ID, now); err != nil || n != 1 {
+		t.Fatalf("bounded unfreeze: %d %v", n, err)
+	}
+	if frozen, err := store.AccountFrozen(ctx, "acct_u"); err != nil || !frozen {
+		t.Fatalf("the unseen warning must keep the account frozen: %v %v", frozen, err)
+	}
+}
+
+// Every prepaid admission lane refuses a frozen account, and a hold admitted
+// before the freeze still closes and charges.
+func TestFreezeRefusesAdmissionAndSettlesOpenHold(t *testing.T) {
+	store := openTestBillingStore(t)
+	ctx := context.Background()
+	seedPrepaidAccount(t, store, "acct_l", 20_000_000)
+	h := admitPrepaidOneToOne(t, store, "acct_l", "open", "", 1_000_000)
+	if _, err := store.FreezeAccount(ctx, "acct_l", "review", lateAdmitNow); err != nil {
+		t.Fatal(err)
+	}
+	for _, clamp := range []bool{false, true} {
+		for _, funding := range []string{RoutedFundingPrepaid, RoutedFundingAuto} {
+			_, err := store.AdmitRoutedHold(ctx, RoutedHoldAdmission{
+				AccountID: "acct_l", RequestID: "r-" + funding, Model: "m", NormalizedModel: "m", Funding: funding, ClampOutputTokens: clamp,
+				MaxPromptTokens: 10, MaxOutputTokens: 10, PromptRatePerMtok: 1_000_000, CompletionRateMtok: 1_000_000, GlobalMultiplierPPM: 1_000_000, Now: lateAdmitNow,
+			})
+			if err == nil {
+				t.Fatalf("frozen account admitted: funding=%s clamp=%v", funding, clamp)
+			}
+		}
+	}
+	if _, err := store.CloseRoutedHold(ctx, RoutedCloseInput{HoldID: h.HoldID, PromptTokens: 1_000_000, Now: lateAdmitNow.Add(time.Minute)}); err != nil {
+		t.Fatalf("close a hold admitted before the freeze: %v", err)
+	}
+	if bal, err := store.PrepaidBalanceFor(ctx, "acct_l"); err != nil || bal.SpentCredits != 1_000_000 || bal.HeldCredits != 0 || bal.RawUSDCAvailable() != 19_000_000 {
+		t.Fatalf("settled balance %+v %v", bal, err)
 	}
 }

@@ -1365,14 +1365,23 @@ func TestRestCountsStreaming(t *testing.T) {
 	h.source.mu.Lock()
 	full, incr := h.source.hashTook, h.source.incrHashTook
 	h.source.mu.Unlock()
-	if full < 400*time.Millisecond || incr < 400*time.Millisecond {
-		t.Fatalf("rest bases full %v, incremental %v; want the streaming time in both", full, incr)
+	if restFor(full) < 400*time.Millisecond || restFor(incr) < 400*time.Millisecond {
+		t.Fatalf("rests full %v, incremental %v; want at least the streaming time in both", restFor(full), restFor(incr))
 	}
 	h.source.mu.Lock()
 	h.source.incrHashTook, h.source.incrHashEnd = 0, time.Time{}
-	h.source.snapshotClosed(time.Second, 0, 999*time.Millisecond, false, true)
+	h.source.snapshotClosed(time.Second, 0, 999*time.Millisecond, true, false, true)
 	incr = h.source.incrHashTook
+	h.source.snapshotClosed(12*time.Second, 0, 2*time.Second, true, false, true)
+	fullRest, fullIncrRest := restFor(h.source.hashTook), restFor(h.source.incrHashTook)
+	h.source.incrHashTook, h.source.incrHashEnd = 0, time.Time{}
+	h.source.snapshotClosed(12*time.Second, 0, 2*time.Second, false, false, true)
+	incrRest := restFor(h.source.incrHashTook)
 	h.source.mu.Unlock()
+	near := func(got, want time.Duration) bool { return (got - want).Abs() < time.Millisecond }
+	if !near(fullRest, 28*time.Second) || !near(fullIncrRest, 10*time.Second) || !near(incrRest, 28*time.Second) {
+		t.Fatalf("2 s of hashing and 10 s of streaming rest %v and %v after a full pass, %v after an incremental one; want 28 s, 10 s and 28 s", fullRest, fullIncrRest, incrRest)
+	}
 	if incr != 0 {
 		t.Fatalf("a full hash without streaming rests incremental passes by %v", incr)
 	}

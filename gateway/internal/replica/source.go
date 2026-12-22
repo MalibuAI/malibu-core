@@ -169,15 +169,15 @@ var ErrCoolingDown = errors.New("replica: source is resting between full hashes"
 // HashRest bounds the source's hashing load: after hashing the whole
 // database in d, it serves no pass that needs another full hash for
 // HashRest*d, and after an expensive incremental pass of d no pass that needs
-// to hash anything for HashRest*d, where d is the time its read snapshot was
-// open. The two budgets are separate: each kind takes at most 1/(1+HashRest)
+// to hash anything for HashRest*d. Streaming to the follower costs little but
+// keeps the snapshot open, so it adds a rest of its own length. The two budgets are separate: each kind takes at most 1/(1+HashRest)
 // of the time (10% at the default 9), both together about 20%. Full hashes are
 // rare while WAL tracking holds. The share is larger when a pass takes longer
 // than MaxHashRest/HashRest, because the rest is capped. A large, busy
 // database is therefore copied less often than the follower's interval.
 var HashRest = 9
 
-// MaxHashRest caps one rest, so a single slow hash (disk contention) cannot
+// MaxHashRest caps one rest, so a single slow pass (disk contention) cannot
 // stop the copy for long. A pass longer than MaxHashRest/HashRest (33 s)
 // therefore takes more than its share of the time.
 const MaxHashRest = 5 * time.Minute
@@ -554,17 +554,20 @@ func restFor(took time.Duration) time.Duration {
 }
 
 // snapshotClosed sets the rests after a pass that held its snapshot for open.
-// The whole time counts, streaming to a slow follower included: an open
-// snapshot keeps the WAL from restarting and so makes checkpoints larger.
+// Hashing rests HashRest times its length. The remaining time, mostly streaming
+// to the follower, rests its own length: an open snapshot keeps the WAL from
+// restarting, and this leaves the WAL as long to restart as it was held up.
 // After a full hash only the time beyond the hash rests incremental passes, so
 // the follower's immediate second request is served.
-func (s *Source) snapshotClosed(open, walTook, fullTook time.Duration, wide, served bool) {
+func (s *Source) snapshotClosed(open, walTook, hashed time.Duration, full, wide, served bool) {
 	now := time.Now()
-	if fullTook > 0 {
-		s.hashEnd, s.hashTook = now, open
+	stream := (open - hashed) / time.Duration(max(HashRest, 1)) // restFor multiplies it again
+	spent, rest := walTook+open, walTook+hashed+stream
+	if full {
+		s.hashEnd, s.hashTook = now, hashed+stream
+		spent, rest = walTook+open-hashed, walTook+stream
 	}
-	rest := walTook + open - fullTook
-	if (rest >= 250*time.Millisecond || wide) && now.Add(restFor(rest)).After(s.incrHashEnd.Add(restFor(s.incrHashTook))) {
+	if (spent >= 250*time.Millisecond || wide) && now.Add(restFor(rest)).After(s.incrHashEnd.Add(restFor(s.incrHashTook))) {
 		s.incrHashEnd, s.incrHashTook = now, rest
 	}
 	if served {
@@ -675,7 +678,7 @@ func (s *Source) fullHash(ctx context.Context) error {
 	}
 	_ = tx.Rollback()
 	open := time.Since(opened)
-	s.snapshotClosed(open, 0, open, false, true)
+	s.snapshotClosed(open, 0, open, true, false, true)
 	return nil
 }
 
@@ -726,8 +729,9 @@ func (s *Source) serve(ctx context.Context, w io.Writer, req SyncRequest, theirs
 	}
 	defer s.wal.abort()
 
-	var fullTook time.Duration // spent hashing everything
-	var wide bool              // an incremental pass over many blocks
+	var hashed time.Duration // spent hashing
+	var full bool            // everything was hashed
+	var wide bool            // an incremental pass over many blocks
 	opened := time.Now()
 	tx, err := s.conn.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
@@ -735,7 +739,7 @@ func (s *Source) serve(ctx context.Context, w io.Writer, req SyncRequest, theirs
 	}
 	defer func() {
 		_ = tx.Rollback()
-		s.snapshotClosed(time.Since(opened), walTook, fullTook, wide, !errors.Is(err, ErrCoolingDown))
+		s.snapshotClosed(time.Since(opened), walTook, hashed, full, wide, !errors.Is(err, ErrCoolingDown))
 	}()
 	size, count, err := pageGeometry(ctx, tx) // starts the snapshot
 	if err != nil {
@@ -759,6 +763,7 @@ func (s *Source) serve(ctx context.Context, w io.Writer, req SyncRequest, theirs
 		var usedIncr bool
 		if !aged {
 			ours, dirtyPages, dirtyBlocks, usedIncr, err = s.tryIncremental(ctx, tx, size, count, blockPages)
+			hashed = time.Since(began)
 			if err != nil {
 				return err
 			}
@@ -784,7 +789,7 @@ func (s *Source) serve(ctx context.Context, w io.Writer, req SyncRequest, theirs
 			if ours, err = s.hashAll(ctx, tx, size, count, blockPages, ver); err != nil {
 				return err
 			}
-			fullTook = time.Since(began)
+			hashed, full = time.Since(began), true
 		}
 	}
 	if ours.PageCount == 0 {
